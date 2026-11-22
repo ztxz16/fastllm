@@ -4,8 +4,17 @@
 
 // Native SM90 MXFP4 EP4/EP8. Preparation owns repacked weights; inference
 // borrows the caller's persistent symmetric arena and never allocates.
+inline constexpr int kFastllmMxfp4LocalMaxRows = 8;
+
 extern "C" {
 const char *fastllm_mxfp4_ep_error();
+// One-rank adapters for H20 TP8. Preparation preflights all scales before
+// transferring ownership, so an unsupported checkpoint can still select Marlin.
+size_t fastllm_mxfp4_tp8_workspace_bytes(int device);
+int fastllm_mxfp4_tp8_validate(const void *const *gate, const void *const *down, int *shifts);
+void *fastllm_mxfp4_tp8_create(const void *const *gate, const void *const *down, const int *shifts,
+    void *workspace, size_t bytes);
+int fastllm_mxfp4_tp8_restore(void *layer, void *staging);
 // Both capacities share the packed weights but have separate persistent arenas.
 int fastllm_mxfp4_ep_capacity();
 int fastllm_mxfp4_ep_prefill_capacity();

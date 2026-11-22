@@ -725,6 +725,12 @@ namespace fastllm {
         }
         std::vector<std::vector<Data *>> moeWeights, moeBiases;
         std::vector<std::shared_ptr<Mxfp4MarlinRank>> tpMarlinRanks;
+        struct TPLocalMega;
+        std::shared_ptr<TPLocalMega> tpLocalMega;
+        bool TryPrepareTPLocalMega();
+        std::vector<Data *> &StageTPLocalPrefill(int rank, int layer);
+        void RunTPLocalMega(int rank, int layer, const Data &input, const Data &index,
+                            const Data &score, Data &output);
     };
 }
 #endif

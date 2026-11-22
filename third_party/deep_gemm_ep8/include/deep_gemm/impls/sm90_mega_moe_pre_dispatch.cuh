@@ -9,7 +9,8 @@
 
 namespace fastllm_ep8_deep_gemm {
 
-template <uint32_t kGroupSize, bool kUsePDL, bool kPowerOfTwoScale = false>
+template <uint32_t kGroupSize, bool kUsePDL, bool kPowerOfTwoScale = false,
+          uint32_t kSfStride = 1, uint32_t kWeightStride = 1>
 __launch_bounds__(1024, 2)
 __global__ void sm90_mega_moe_pre_dispatch_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -46,7 +47,7 @@ __global__ void sm90_mega_moe_pre_dispatch_kernel(
             if (tid < top_k) {
                 const uint32_t off = token_id * top_k + tid;
                 buf_topk_idx[off] = -1;
-                buf_topk_weights[off] = 0.f;
+                buf_topk_weights[off * kWeightStride] = 0.f;
             }
             if constexpr (kUsePDL) cudaTriggerProgrammaticLaunchCompletion();
             return;
@@ -99,14 +100,16 @@ __global__ void sm90_mega_moe_pre_dispatch_kernel(
         const uint32_t group_id = tid / kThreadsPerGroup;
         const uint32_t within_group_id = tid % kThreadsPerGroup;
         if (within_group_id == 0u && group_id < num_groups) {
-            const uint32_t off = token_id * num_groups + group_id;
+            // TP-local descriptors read scales in [K group, token] order.
+            const uint32_t off = kSfStride == 1 ? token_id * num_groups + group_id
+                                                : group_id * kSfStride + token_id * kWeightStride;
             buf_x_sf[off] = raw_scale;
         }
 
         if (tid < top_k) {
             const uint32_t off = token_id * top_k + tid;
             buf_topk_idx[off] = static_cast<int64_t>(topk_idx[off]);
-            buf_topk_weights[off] = topk_weights[off] * routed_scaling_factor;
+            buf_topk_weights[off * kWeightStride] = topk_weights[off] * routed_scaling_factor;
         }
     } else {
         const uint32_t copy_bid = bid - num_tokens;
@@ -115,7 +118,7 @@ __global__ void sm90_mega_moe_pre_dispatch_kernel(
         const uint32_t total = padded_max * top_k;
         if (slot < total) {
             buf_topk_idx[slot] = static_cast<int64_t>(-1);
-            buf_topk_weights[slot] = 0.0f;
+            buf_topk_weights[slot * kWeightStride] = 0.0f;
         }
     }
 

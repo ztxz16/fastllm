@@ -470,6 +470,7 @@ NaiveN05FlashModel::~NaiveN05FlashModel() {
     tpSharedFlex.reset();
     tpEp8MegaState.reset();
     tpFlexMoe.reset();
+    tpLocalMega.reset();
     for (auto &rank : tpPagedCaches) for (auto &pool : rank) {
         if (pool && pool->trieRoot) {
             pool->EvictTrieSubtree(pool->trieRoot);
@@ -2803,6 +2804,13 @@ Data NaiveN05FlashModel::RunTarget(
                     decodeWorkspace ? (const int *)localDP->liveKeys.cudaData : nullptr,
                     decodeWorkspace ? nullptr : &routerInput,
                     !decodeWorkspace && !verifying ? minLocalRows : 0);
+#ifdef FASTLLM_ENABLE_NAIVE_TP_MEGAMOE
+            } else if (tensorParallel && tpLocalMega && length > 0 &&
+                       (verifying || (length == 1 && (decodeWorkspace || batchDecode || (!batch && pastLength > 0))))) {
+                // Each rank owns a column/row shard of all experts. The normal
+                // TP residual path below still reduces their partial outputs.
+                RunTPLocalMega(tpRank, layer, normed, expertIndex, expertScore, moeOutput);
+#endif
             } else if (tensorParallel && tpEp8MegaState) {
                 moeNormReady = FastllmCudaRunMimoEp8Mega(*tpEp8MegaState, tpRank, layer, normed,
                     expertIndex, expertScore, moeOutput, decodeWorkspace || shardMoe,
@@ -2875,7 +2883,11 @@ Data NaiveN05FlashModel::RunTarget(
                                                          rowOutput.cudaData, (size_t)embed_dim * 2);
                 }
             } else {
-                MergeMOEBlock(&normed, &expertIndex, &expertScore, &moeWeights[layer],
+                auto *expertWeights = &moeWeights[layer];
+#ifdef FASTLLM_ENABLE_NAIVE_TP_MEGAMOE
+                if (tensorParallel && tpLocalMega) expertWeights = &StageTPLocalPrefill(tpRank, layer);
+#endif
+                MergeMOEBlock(&normed, &expertIndex, &expertScore, expertWeights,
                               &moeBiases[layer], &w1, &w2, &w3, &tempInput, &tempOutput,
                               0.0f, &moeOutput, layer, DataType::BFLOAT16, moeAtype,
                               &moeInputTemp, &moeOutputTemp);

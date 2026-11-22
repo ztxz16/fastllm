@@ -30,6 +30,9 @@
 #include "devices/cuda/fastllm-fp8-auxiliary.h"
 #include "devices/cuda/fastllm-mimo-ep8-mega.h"
 #include "devices/cuda/fastllm-mxfp4-ep-graph.h"
+#ifndef USE_ROCM
+#include "devices/cuda/fastllm-mxfp4-ep.h"
+#endif
 #include "devices/cuda/fastllm-mxfp4-ep-generic.h"
 #include "devices/cuda/fastllm-moe-weight-owner.h"
 #include "devices/cuda/fastllm-mxfp4-marlin-tp.h"
@@ -252,14 +255,155 @@ bool NaiveN05FlashModel::InitTensorParallel() {
 #endif
 }
 
+#ifdef FASTLLM_ENABLE_NAIVE_TP_MEGAMOE
+struct NaiveN05FlashModel::TPLocalMega {
+    struct Rank {
+        Data workspace{INT8}, staging{INT8};
+        std::vector<std::shared_ptr<void>> layers;
+        std::vector<Data> views;
+        std::vector<Data *> prefillWeights;
+    };
+    std::vector<Rank> ranks;
+};
+
+bool NaiveN05FlashModel::TryPrepareTPLocalMega() {
+    constexpr int experts = 256, hidden = 4096, intermediate = 256;
+    // Larger serving batches retain Marlin's multi-request decode graphs.
+    if (maxBatch != 1 || tpDevices.size() != 8 || embed_dim != hidden || num_experts != experts ||
+        num_experts_per_tok != 8 || !norm_topk_prob || routed_scaling_factor != 1.0f) return false;
+    size_t workspaceBytes = 0;
+    for (int device : tpDevices) {
+        workspaceBytes = fastllm_mxfp4_tp8_workspace_bytes(device);
+        if (!workspaceBytes) return false;
+    }
+
+    struct Source {
+        std::array<const void *, experts> gate, down;
+        std::array<int, 2 * experts> shifts;
+    };
+    std::vector<std::vector<Source>> sources(tpDevices.size(), std::vector<Source>(block_cnt));
+    std::vector<unsigned char> supported(tpDevices.size());
+    std::vector<std::exception_ptr> errors(tpDevices.size());
+    tpWorkers.Run(tpDevices, [&](int rank) {
+        const int device = tpDevices[rank];
+        FastllmCudaSetDevice(device);
+        std::set<const void *> owners;
+        for (int layer = 0; layer < block_cnt; ++layer) if (moeLayers[layer]) {
+            const auto &weights = tpMoeWeights[rank][layer];
+            if (weights.size() != 2 + 2 * experts || weights[0] || weights[1]) return;
+            auto &source = sources[rank][layer];
+            for (int e = 0; e < experts; ++e) for (int leg = 0; leg < 2; ++leg) {
+                const Data *w = weights[2 + 2 * e + leg];
+                if (!w || !FastllmCudaMimoIsMxfp4Expert(*w) || !w->cudaData || w->isFake ||
+                    w->cudaDataBorrowed || !w->extraCudaData.empty() || !w->extraCudaHalfData.empty() ||
+                    w->dims[0] != (leg ? hidden : 2 * intermediate) || w->dims[1] != (leg ? intermediate : hidden) ||
+                    w->dataDevice != DataDevice::CUDA || w->dataDeviceIds != std::vector<int>{device} ||
+                    !owners.insert(w->cudaData).second) return;
+                (leg ? source.down : source.gate)[e] = w->cudaData;
+            }
+            int valid = fastllm_mxfp4_tp8_validate(source.gate.data(), source.down.data(), source.shifts.data());
+            if (valid < 0) throw std::runtime_error(fastllm_mxfp4_ep_error());
+            if (!valid) return;
+        }
+        supported[rank] = true;
+    }, errors);
+    for (auto error : errors) if (error) std::rethrow_exception(error);
+    if (std::find(supported.begin(), supported.end(), 0) != supported.end()) return false;
+
+    // Every source is valid and exclusively owned. Pack and retire one layer
+    // at a time. After the first transfer a failed preparation requires reload.
+    tpMoePreparationFailed = true;
+    auto next = std::make_shared<TPLocalMega>();
+    next->ranks.resize(tpDevices.size());
+    tpWorkers.Run(tpDevices, [&](int rank) {
+        const int device = tpDevices[rank];
+        FastllmCudaSetDevice(device);
+        auto &local = next->ranks[rank];
+        auto allocate = [&](Data &buffer, size_t bytes) {
+            buffer.Resize({static_cast<int>(bytes)});
+            buffer.ToDevice(DataDevice::CUDA, {device}, false);
+            buffer.Allocate(false);
+        };
+        allocate(local.workspace, workspaceBytes);
+        FastllmCudaMemset0(local.workspace.cudaData, workspaceBytes);
+        const size_t gateBytes = GetNVFP4StorageBytes(2 * intermediate, hidden, 1, 32);
+        const size_t downBytes = GetNVFP4StorageBytes(hidden, intermediate, 1, 32);
+        allocate(local.staging, experts * (gateBytes + downBytes));
+        local.views.resize(2 * experts);
+        local.prefillWeights.resize(2 + 2 * experts, nullptr);
+        for (int e = 0; e < experts; ++e) for (int leg = 0; leg < 2; ++leg) {
+            Data &view = local.views[2 * e + leg];
+            view.FakeFrom(local.staging, leg ? experts * gateBytes + e * downBytes : e * gateBytes);
+            view.dataType = NVFP4;
+            view.blockK = 1;
+            view.blockM = 32;
+            view.UpdateUnitSize();
+            view.Resize({leg ? hidden : 2 * intermediate, leg ? intermediate : hidden});
+            local.prefillWeights[2 + 2 * e + leg] = &view;
+        }
+
+        local.layers.resize(block_cnt);
+        for (int layer = 0; layer < block_cnt; ++layer) if (moeLayers[layer]) {
+            const auto &source = sources[rank][layer];
+            void *handle = fastllm_mxfp4_tp8_create(source.gate.data(), source.down.data(),
+                source.shifts.data(), local.workspace.cudaData, workspaceBytes);
+            if (!handle) throw std::runtime_error(fastllm_mxfp4_ep_error());
+            local.layers[layer] = std::shared_ptr<void>(handle, fastllm_mxfp4_ep_destroy);
+            const auto &weights = tpMoeWeights[rank][layer];
+            for (size_t i = 2; i < weights.size(); ++i) {
+                Data &w = *weights[i];
+                if (w.directMemory) FastllmCudaDirectFree(w.cudaData);
+                else FastllmCudaForceFree(w.cudaData);
+                w.cudaData = nullptr;
+                w.FreeSpace();
+            }
+        }
+    }, errors);
+    for (auto error : errors) if (error) std::rethrow_exception(error);
+    tpLocalMega = std::move(next);
+    return true;
+}
+
+std::vector<Data *> &NaiveN05FlashModel::StageTPLocalPrefill(int rank, int layer) {
+    auto &local = tpLocalMega->ranks[rank];
+    if (!fastllm_mxfp4_tp8_restore(local.layers[layer].get(), local.staging.cudaData))
+        throw std::runtime_error(fastllm_mxfp4_ep_error());
+    return local.prefillWeights;
+}
+
+void NaiveN05FlashModel::RunTPLocalMega(int rank, int layer, const Data &input, const Data &index,
+                                        const Data &score, Data &output) {
+    const int rows = input.dims[0];
+    AssertInFastLLM(rows > 0 && input.dataType == BFLOAT16 && input.dims == std::vector<int>({rows, 4096}) &&
+        index.dataType == INT32 && index.Count(0) == rows * 8 && index.cudaData &&
+        score.dataType == FLOAT32 && score.Count(0) == rows * 8 && score.cudaData,
+        "Unexpected TP-local MegaMoE decode inputs.");
+    output.dataType = BFLOAT16;
+    output.Resize({rows, 4096});
+    output.ToDevice(DataDevice::CUDA, {tpDevices[rank]}, false);
+    output.Allocate(false);
+    for (int first = 0; first < rows; first += kFastllmMxfp4LocalMaxRows) {
+        const int count = std::min(kFastllmMxfp4LocalMaxRows, rows - first);
+        if (!fastllm_mxfp4_ep_run(tpLocalMega->ranks[rank].layers[layer].get(),
+                static_cast<const uint16_t *>(input.cudaData) + (size_t)first * 4096,
+                static_cast<uint16_t *>(output.cudaData) + (size_t)first * 4096,
+                static_cast<const int32_t *>(index.cudaData) + first * 8,
+                static_cast<const float *>(score.cudaData) + first * 8, count, count, nullptr))
+            throw std::runtime_error(std::string("TP-local MegaMoE forward: ") + fastllm_mxfp4_ep_error());
+    }
+}
+#else
+bool NaiveN05FlashModel::TryPrepareTPLocalMega() { return false; }
+#endif
+
 void NaiveN05FlashModel::PrepareTensorParallel() {
 #ifdef USE_CUDA
     if (tpMoePreparationFailed)
         throw std::runtime_error("Packed MoE preparation previously failed; reload the model before retrying.");
     if (tpPrepared) {
-        AssertInFastLLM(!(tpSharedFlex || tpFlexMoe || tpEp8MegaState) ||
+        AssertInFastLLM(!(tpSharedFlex || tpFlexMoe || tpEp8MegaState || tpLocalMega) ||
             (dataType == BFLOAT16 && moeAtype == BFLOAT16 && norm_topk_prob && routed_scaling_factor == 1.0f &&
-             (tpEp8MegaState || NaiveMoeGeometrySupported(embed_dim, num_experts, num_experts_per_tok, block_cnt, norm_topk_prob, routed_scaling_factor))),
+             (tpEp8MegaState || tpLocalMega || NaiveMoeGeometrySupported(embed_dim, num_experts, num_experts_per_tok, block_cnt, norm_topk_prob, routed_scaling_factor))),
             "Specialized MoE configuration changed after preparation; reload the model to change routing or activation type.");
         AssertInFastLLM(tpMarlinRanks.empty() || (dataType == BFLOAT16 && moeAtype == BFLOAT16),
                        "Prepared Marlin TP requires BF16 activations.");
@@ -550,7 +694,7 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
     tpMoePreparationFailed = releaseSources || (native && mxfp4Only);
 #ifndef USE_ROCM
     if (tpMoeBackend == NaiveMoeBackend::LegacyTP && dataType == BFLOAT16 && moeAtype == BFLOAT16 &&
-        attentionDP == 1 && NaiveMoeFusionEnabled() && ResidentMoePlacement()) {
+        attentionDP == 1 && NaiveMoeFusionEnabled() && ResidentMoePlacement() && !TryPrepareTPLocalMega()) {
         std::vector<std::shared_ptr<Mxfp4MarlinRank>> prepared(ranks);
         const int previous = FastllmCudaGetDevice();
         for (int r = 0; r < ranks; ++r) {
@@ -593,11 +737,14 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
                 consumed = consumed && !local.cudaData && !local.cpuData;
                 if (local.cudaData || local.cpuData) { ++sourcePointers; sourceBytes += local.GetBytes(); }
             }
-            if (releaseSources && consumed) ReleasePackedMoeSource(root);
+            if ((releaseSources || tpLocalMega) && consumed) ReleasePackedMoeSource(root);
         }
     }
+    const char *backend = NaiveMoeBackendName(tpMoeBackend);
+    if (tpLocalMega) backend = "mega-tp/packed-stage";
+    else if (!tpMarlinRanks.empty()) backend = "marlin-tp/mxfp4-w4a16";
     fprintf(stderr,"[Naive MoE prepared] backend=%s original_payload_pointers=%zu original_payload_bytes=%zu\n",
-        tpMarlinRanks.empty() ? NaiveMoeBackendName(tpMoeBackend) : "marlin-tp/mxfp4-w4a16", sourcePointers, sourceBytes);
+        backend, sourcePointers, sourceBytes);
     tpIndexerPeerAccess = indexerLayerSharding && tpEp8MegaState && FastllmCudaPeerAccessInit(tpDevices);
     tpSwaRingCache = (GetFastllmEnv().cudaGraph || (attentionDP > 1 && !draftEnabled)) &&
         FastllmNaiveKVType(AuxiliaryKVType()) &&
@@ -2518,6 +2665,8 @@ bool NaiveN05FlashModel::PrepareTensorParallelDecode(const Data &inputIds,
     if (tpFlexMoe && !tpEp8MegaState && rows > 8) return false;
     // Decode and verification share the resident EP dispatch arena.
     // Its descriptors and barriers are prepared before capture, as for BS1.
+    const bool indexedExperts = tpMarlinRanks.empty() && !tpEp8MegaState && !tpSharedFlex && !tpFlexMoe &&
+        !(tpLocalMega && (rows == 1 || verifying));
     for (int rank = 0; rank < ranks; ++rank) {
         FastllmCudaSetDevice(tpDevices[rank]);
         if (!FastllmCudaNaiveDecodeGraphSupported()) return false;
@@ -2527,7 +2676,7 @@ bool NaiveN05FlashModel::PrepareTensorParallelDecode(const Data &inputIds,
             it->second->dataType != BFLOAT16) return false;
         // EP8 weights/descriptors were validated when its state was created.
         // The remaining checks apply only to resident indexed TP experts.
-        for (int layer = 0; tpMarlinRanks.empty() && !tpEp8MegaState && !tpSharedFlex && !tpFlexMoe && layer < block_cnt; ++layer) {
+        for (int layer = 0; indexedExperts && layer < block_cnt; ++layer) {
             if (!moeLayers[layer]) continue;
             auto &weights = tpMoeWeights[rank][layer];
             if (weights.size() < 4 || !weights[2] || !weights[3]) return false;

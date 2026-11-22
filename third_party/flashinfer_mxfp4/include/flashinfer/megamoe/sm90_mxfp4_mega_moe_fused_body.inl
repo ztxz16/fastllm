@@ -2,6 +2,8 @@
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900) and (__CUDA_ARCH__ < 1000)) or \
     defined(__CLION_IDE__)
 using Barrier = cutlass::arch::ClusterTransactionBarrier;
+constexpr bool kLocalSlots = kLocalMaxRows > 0;
+const uint32_t localRows = kLocalMaxRows == 1 ? 1u : num_tokens;
 
 // =====================================================================
 // Template checks
@@ -420,6 +422,24 @@ constexpr uint32_t kDispatchGridSyncIndex = 0;
 constexpr uint32_t kEpilogueGridSyncIndex = 1;
 
 const auto for_each_static_selected_block = [&](auto&& func) {
+  if constexpr (kLocalSlots) {
+    static_assert(kNumRanks == 1 && kSwapABRequested && !kUseInterleavedScheduler && BLOCK_M == 8);
+    // Pool block s belongs to top-k slot s at both projections. An inactive
+    // slot has no tasks and makes no contribution in the final reduction.
+    const auto visit = [&](auto phase, auto tiles, auto k_blocks) {
+      for (uint32_t tile = sm_idx; tile < localRows * kNumTopk * tiles; tile += kNumSMs) {
+        const uint32_t slot = tile / tiles;
+        const int expert = static_cast<int>(__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + slot));
+        if (expert >= 0)
+          func(phase, static_cast<uint32_t>(expert), k_blocks, 0u, tile % tiles, slot, 1u);
+      }
+    };
+    visit(std::integral_constant<sched::BlockPhase, sched::BlockPhase::Linear1>{},
+          L1_SHAPE_N / BLOCK_N, L1_SHAPE_K / BLOCK_K);
+    visit(std::integral_constant<sched::BlockPhase, sched::BlockPhase::Linear2>{},
+          L2_SHAPE_N / BLOCK_N, L2_SHAPE_K / BLOCK_K);
+    return;
+  }
   scheduler.fetch_expert_recv_count();
   scheduler.set_expert_idx(0);
   while (true) {
@@ -524,6 +544,8 @@ const auto cleanup_workspace = [&]() {
 if (warp_idx < kNumDispatchWarps) {
   cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
 
+  // Local pre-dispatch has already quantized each input row.
+  if constexpr (kLocalSlots) return;
   FI_MEGAMOE_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of topk");
   constexpr uint32_t kNumActivateLanes = kNumTokensPerWarp * kNumTopk;
   const auto read_topk_idx = [&](const auto& process) {
@@ -744,11 +766,11 @@ if (warp_idx < kNumDispatchWarps) {
 
     // Wait for the pool to be ready.
     if (has_valid_m) {
-      if constexpr (!kBlockIsL2) {
+      if constexpr (!kBlockIsL2 && !kLocalSlots) {
         const auto ptr = workspace.get_l1_arrival_count_ptr(pool_block_idx);
         while (ptx::ld_acq(ptr) != valid_m) {
         }
-      } else {
+      } else if constexpr (kBlockIsL2) {
         const auto ptr = workspace.get_l2_arrival_mask_ptr(pool_block_idx);
         const uint64_t expected =
             (kNumRoutedL1BlockNs >= 64) ? ~0ull : ((1ull << kNumRoutedL1BlockNs) - 1ull);
@@ -761,7 +783,10 @@ if (warp_idx < kNumDispatchWarps) {
 
       if (cute::elect_one_sync()) {
         if (has_valid_m) {
-          const uint32_t m_idx = pool_block_idx * BLOCK_M;
+          const uint32_t m_idx = kLocalSlots && !kBlockIsL2 ? pool_block_idx / kNumTopk : pool_block_idx * BLOCK_M;
+          // The FP32 scale is on the inner TMA axis. Give each local input
+          // an aligned tile of scales even though only row zero is consumed.
+          const uint32_t sf_row = kLocalSlots && !kBlockIsL2 ? m_idx * BLOCK_M : m_idx;
           const uint32_t k_idx = k_block_idx * BLOCK_K;
 
           // TMA load A
@@ -770,7 +795,7 @@ if (warp_idx < kNumDispatchWarps) {
 
           if constexpr (!kBlockIsL2 || !kSplitMDecodedWeightReuse) {
             tma::copy<BLOCK_M, 1, 0, float>(tensor_map_sfa_ptr, full_barriers[stage_idx],
-                                            smem_sfa[stage_idx], m_idx, k_block_idx, 1);
+                                            smem_sfa[stage_idx], sf_row, k_block_idx, 1);
             full_barriers[stage_idx]->arrive_and_expect_tx(SMEM_A_SIZE_PER_STAGE +
                                                            BLOCK_M * sizeof(float));
           } else {
@@ -918,7 +943,7 @@ if (warp_idx < kNumDispatchWarps) {
       "Split-N WGs must each run one M64N128 WGMMA per K-block");
 
   // Sync with dispatch
-  ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+  if constexpr (!kLocalSlots) ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
   const auto run_math_task = [&](const auto& block_phase, const uint32_t& local_expert_idx,
                                  const uint32_t& num_k_blocks, const uint32_t& m_block_idx,
@@ -1420,6 +1445,35 @@ if (warp_idx < kNumDispatchWarps) {
   else
     for_each_static_selected_block(run_math_task);
 
+  if constexpr (kLocalSlots) {
+    // All L2 stores are local. Once the grid has published them, each warp
+    // reduces a different slice of the output rows in original slot order.
+    comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(workspace, sm_idx, epilogue_thread_idx,
+        [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); });
+    if (epilogue_thread_idx == 0)
+      for (uint32_t slot = sm_idx; slot < localRows * kNumTopk; slot += kNumSMs)
+        *workspace.get_l2_arrival_mask_ptr(slot) = 0;
+    if (epilogue_thread_idx < 32) {
+      for (uint32_t vec = sm_idx * 32 + lane_idx; vec < localRows * (kHidden / 8); vec += kNumSMs * 32) {
+        const uint32_t row = kLocalMaxRows == 1 ? 0 : vec / (kHidden / 8);
+        const uint32_t col = vec % (kHidden / 8);
+        float2 sums[4] = {};
+        for (uint32_t s = 0; s < kNumTopk; ++s) {
+          if (__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + row * kNumTopk + s) < 0) continue;
+          uint4 v = combine_token_buffer.get_rank_buffer(s).get_data_buffer(row).get_base_ptr<uint4>()[col];
+          const auto* pairs = reinterpret_cast<const nv_bfloat162*>(&v);
+#pragma unroll
+          for (uint32_t i = 0; i < 4; ++i) ptx::accumulate(sums[i], pairs[i]);
+        }
+        uint4 result;
+        auto* pairs = reinterpret_cast<nv_bfloat162*>(&result);
+#pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) pairs[i] = __float22bfloat162_rn(sums[i]);
+        static_cast<uint4*>(y)[vec] = result;
+      }
+    }
+    return;
+  }
   // ---------------- COMBINE ----------------
   // NVLink barrier first: signals remote ranks that this rank's GEMM
   // outputs (NVLink scatter targets) are fully written.

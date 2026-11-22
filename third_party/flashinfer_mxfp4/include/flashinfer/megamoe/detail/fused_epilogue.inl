@@ -373,7 +373,7 @@ if constexpr (!kBlockIsL2) {
       const uint32_t token = warp_idx_in_wg * 16 + j * 2 + row_in_warp_block;
       if (token >= valid_m) break;
 
-      const auto src_metadata =
+      const auto src_metadata = kLocalSlots ? layout::TokenSrcMetadata{0, pool_block_idx / kNumTopk, pool_block_idx % kNumTopk} :
           *workspace.get_token_src_metadata_ptr(pool_block_idx * BLOCK_M + token);
       const uint32_t dst_rank_idx = src_metadata.rank_idx;
       const uint32_t dst_token_idx = src_metadata.token_idx;

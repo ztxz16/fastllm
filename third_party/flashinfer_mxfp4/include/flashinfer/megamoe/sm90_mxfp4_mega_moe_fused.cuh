@@ -176,7 +176,7 @@ template <uint32_t kNumSMs,
           // on the NVFP4 side when they were runtime-gated -- so the shipped kernel
           // must not contain them at all. Defaulted, so every existing instantiation
           // (and every compile-gate row) keeps its current meaning.
-          bool kPhaseStamps = false>
+          bool kPhaseStamps = false, uint32_t kLocalMaxRows = 0>
 CUTLASS_GLOBAL __launch_bounds__(
     sm90_mxfp4_num_threads(kSwapABRequested, kUseRSOperand, BLOCK_M),
     1) void sm90_mxfp4_mega_moe_fused_impl(void* y, int* cumulative_local_expert_recv_stats,

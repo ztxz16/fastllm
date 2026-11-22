@@ -155,6 +155,16 @@ ctest --test-dir build -R '^naive_n05_(fp4_(kv|vector)|kvmem(_transition|_prefix
 Indexer context parallel，长上下文 prefill/decode 可能变慢，需按负载选择。
 批量 decode 每层只广播一次整批 TopK，支持现有的预捕获 Graph 回放。
 
+### H20 上的 TP8/EP1 MXFP4 单请求解码
+
+Naive Exp18 MXFP4 在 8 张 H20（每卡 78 SM）上使用
+`--tp 8 --ep 1 --attn-dp-size 1 --max_batch 1 --atype bfloat16` 时，
+符合布局和比例范围的专家分片会自动使用 TP-local MegaMoE。解码和 DSpark 验证
+直接读取常驻的重排权重，每层通过 TP all-reduce 合并结果。加载时逐层释放原始权重。
+prefill 在每卡复用的单层缓冲区中还原原始布局，再调用常规 TP 算子。
+启动日志中的 `backend=mega-tp/packed-stage` 表示该后端已就绪。
+更大的服务批量继续使用常规 TP 后端。
+
 ### EP8 与内置 MegaMoE
 
 MiMo FP8 在 8 张 H20 上可直接使用 `--tp 8 --ep 8`：Attention 保持 TP8，
