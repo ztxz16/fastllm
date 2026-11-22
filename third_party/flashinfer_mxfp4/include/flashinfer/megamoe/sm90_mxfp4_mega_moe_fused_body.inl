@@ -542,29 +542,44 @@ if (warp_idx < kNumDispatchWarps) {
     }
   };
 
-  // Count tokens per expert
-  read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
-    atomicAdd_block(smem_expert_count + expert_idx, 1);
-  });
-  ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+  // With a single row, CTA 0 can assign every remote slot locally.
+  // The receiver still waits for kNumSMs contributions from each rank.
+  const bool singleHistogram = kNumRanks == 8 && kNumExperts == 256 &&
+      kNumTopk == 8 && BLOCK_M == 8 && num_tokens == 1;
+  if (singleHistogram) {
+    if (sm_idx == 0) {
+      read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+        const auto slot = atomicAdd_block(smem_expert_count + expert_idx, 1);
+        const auto ptr = workspace.get_src_token_topk_idx_ptr(expert_idx % kNumExpertsPerRank,
+                                                              sym_buffer.rank_idx, slot);
+        *sym_buffer.map(ptr, expert_idx / kNumExpertsPerRank) = token_topk_idx;
+      });
+    }
+  } else {
+    // Count tokens per expert
+    read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+      atomicAdd_block(smem_expert_count + expert_idx, 1);
+    });
+    ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-// Stake out per-expert SM offsets via global atomic
+  // Stake out per-expert SM offsets via global atomic
 #pragma unroll
-  for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
-    const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(smem_expert_count[i]);
-    smem_expert_count[i] =
-        static_cast<uint32_t>(ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
-  }
-  ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+    for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
+      const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(smem_expert_count[i]);
+      smem_expert_count[i] =
+          static_cast<uint32_t>(ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
+    }
+    ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-  // Write source token-topk indices to remote ranks
-  read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
-    const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
-    const auto dst_slot_idx = atomicAdd_block(smem_expert_count + expert_idx, 1);
-    const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(expert_idx % kNumExpertsPerRank,
-                                                              sym_buffer.rank_idx, dst_slot_idx);
-    *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
-  });
+    // Write source token-topk indices to remote ranks
+    read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+      const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
+      const auto dst_slot_idx = atomicAdd_block(smem_expert_count + expert_idx, 1);
+      const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(expert_idx % kNumExpertsPerRank,
+                                                                sym_buffer.rank_idx, dst_slot_idx);
+      *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
+    });
+  }
 
   comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(workspace, sm_idx, thread_idx, [=]() {
     ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
@@ -575,7 +590,9 @@ if (warp_idx < kNumDispatchWarps) {
     for (uint32_t i = thread_idx; i < kNumExperts; i += kNumActiveDispatchThreads) {
       const auto dst_rank_idx = i / kNumExpertsPerRank;
       const auto dst_local_expert_idx = i % kNumExpertsPerRank;
-      const auto expert_status = *workspace.get_expert_send_count_ptr(i);
+      const uint64_t expert_status = singleHistogram
+          ? (static_cast<uint64_t>(kNumSMs) << 32) | smem_expert_count[i]
+          : *workspace.get_expert_send_count_ptr(i);
       *sym_buffer.map(
           workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx),
           dst_rank_idx) = expert_status & 0xffffffff;
