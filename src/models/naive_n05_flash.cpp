@@ -24,6 +24,9 @@
 #include "devices/cuda/naive-n05-dsa-layer.cuh"
 #endif
 #ifdef USE_CUDA
+#ifndef USE_ROCM
+#include <cuda_runtime_api.h>
+#endif
 #include "naive_n05_indexer_tp.h"
 #include "devices/cuda/naive-n05-indexer-attention.cuh"
 #include "devices/cuda/naive-n05-swa-prefill.cuh"
@@ -1407,13 +1410,17 @@ Data NaiveN05FlashModel::RunTarget(
             (ringBatchDecode && decodeWorkspace) || eagerSwa;
         std::vector<FastllmNaiveSWARow> swaRows;
         if (batchedSWA) swaRows.reserve(length);
+        bool nativeIndexNorm = false;
         auto prepareIndexKey = [&](Data &normed, TargetWorkspace &buf, bool alreadyProjected = false) {
             if (!localIndexer) return;
             Data &indexKey = buf.indexKey;
             const std::string ip = ap + "indexer.";
             if (!alreadyProjected) Linear(normed, localWeight(ip + "wk.weight"), Data(), indexKey);
             if (FastllmCudaNaiveIndexerKeyNorm(indexKey,
-                    localWeight(ip + "k_norm.weight"), localWeight(ip + "k_norm.bias"))) return;
+                    localWeight(ip + "k_norm.weight"), localWeight(ip + "k_norm.bias"))) {
+                nativeIndexNorm = true;
+                return;
+            }
             // LayerNorm accumulates in FP32; the generic CUDA operation does
             // not accept BF16 storage, so round only its final result.
             if (decodeWorkspace) {
@@ -1475,6 +1482,40 @@ Data NaiveN05FlashModel::RunTarget(
                         item.first->Allocate(false);
                     }
                 }
+#if CUDART_VERSION >= 11030
+            // The one-row packed indexer and QKV read the same normalized input.
+            // Record their common parent before capturing either projection.
+            auto captureTail = []() -> cudaGraphNode_t {
+                cudaStreamCaptureStatus status;
+                const cudaGraphNode_t *nodes = nullptr;
+                size_t count = 0;
+                auto err = cudaStreamGetCaptureInfo(cudaStreamPerThread, &status, nullptr,
+                                                    nullptr, &nodes,
+#if CUDART_VERSION >= 13000
+                                                    nullptr,
+#endif
+                                                    &count);
+                return err == cudaSuccess && status == cudaStreamCaptureStatusActive &&
+                       count == 1 ? nodes[0] : nullptr;
+            };
+            auto updateCaptureEdge = [](cudaGraphNode_t *node, unsigned int flags) {
+#if CUDART_VERSION >= 13000
+                return cudaStreamUpdateCaptureDependencies(cudaStreamPerThread, node, nullptr, 1, flags);
+#else
+                return cudaStreamUpdateCaptureDependencies(cudaStreamPerThread, node, 1, flags);
+#endif
+            };
+            cudaGraphNode_t parent = nullptr, indexReady = nullptr;
+            if (batchNeedsIndex && localIndexer && separateIndex && mergedQkv &&
+                attentionParallel && AttentionTPSize() == 1 && length == 1 &&
+                FastllmCudaRuntimeArch() == 90) {
+                const Data &projection = localWeight(ap + "mergeqkv.weight");
+                if (projection.dataType == FP8_E4M3 && !projection.IsRepacked &&
+                    projection.blockM == 32 && projection.blockK == 1 &&
+                    localWeight(ap + "mergeqkv.bias").dims.empty())
+                    parent = captureTail();
+            }
+#endif
             if (batchNeedsIndex && localIndexer) {
                 const std::string ip = ap + "indexer.";
                 // O projection is not live yet. Reuse its full-width buffer for
@@ -1524,8 +1565,23 @@ Data NaiveN05FlashModel::RunTarget(
                     slidingLayers[layer] ? window : 0, slidingLayers[layer] && tpSwaRingCache, projected);
 #endif
             if (!batchRopePrepared) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11030
+                if (parent && indexProjectionPrepared && nativeIndexNorm) {
+                    indexReady = captureTail();
+                    if (indexReady && indexReady != parent)
+                        AssertInFastLLM(updateCaptureEdge(&parent, cudaStreamSetCaptureDependencies) == cudaSuccess,
+                            "Could not fork Naive DSA capture.");
+                    else indexReady = nullptr;
+                }
+#endif
                 if (mergedQkv)
                     projectAttention(normed, localWeight(ap + "mergeqkv.weight"), localWeight(ap + "mergeqkv.bias"), qkv, preparedQkv);
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11030
+                // The cache writer consumes both QKV and the normalized index key.
+                if (indexReady)
+                    AssertInFastLLM(updateCaptureEdge(&indexReady, cudaStreamAddCaptureDependencies) == cudaSuccess,
+                        "Could not join Naive DSA projections.");
+#endif
                 batchRopePrepared = FastllmCudaNaiveBatchRopeAppendCache(q, k, v, positions,
                     caches, liveKeys, cfg.heads, cfg.kvHeads, cfg.headDim, cfg.valueDim,
                     rotaryDim, cfg.theta, valueScale, slidingLayers[layer] ? window : 0,
