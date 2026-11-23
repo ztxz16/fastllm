@@ -447,11 +447,20 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
     FastllmNaiveDecodeScratch &scratch, fastllm::Data &liveKeys,
     int contextRank = 0, int contextRanks = 1, fastllm::Data *exchange = nullptr,
     int contextPageLen = 0);
+bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
+    const fastllm::Data &weights,
+    const std::vector<FastllmNaiveVerifyIndexerItem> &items, bool fp8Query,
+    FastllmNaiveDecodeScratch &scratch, fastllm::Data &liveKeys,
+    int contextRank, int contextRanks, fastllm::Data *exchange, int contextPageLen, int directWidth);
 // Complete the same causal rows after exchanging their local TopK candidates.
 void FastllmCudaNaiveMergeVerifyIndexer(
     const std::vector<FastllmNaiveVerifyIndexerItem> &items,
     FastllmNaiveDecodeScratch &scratch, const fastllm::Data &liveKeys,
     const fastllm::Data &exchange, int contextRanks, int contextPageLen);
+void FastllmCudaNaiveMergeVerifyIndexer(
+    const std::vector<FastllmNaiveVerifyIndexerItem> &items,
+    FastllmNaiveDecodeScratch &scratch, const fastllm::Data &liveKeys,
+    const fastllm::Data &exchange, int contextRanks, int contextPageLen, int directWidth);
 // Collective dispatch must agree across the entire TP group, including mixed GPUs.
 bool FastllmCudaNaiveIndexerContextSupported(const std::vector<int> &devices);
 // Merge rank-major (score bits, logical position) pairs after an all-gather.

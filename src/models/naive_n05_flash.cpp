@@ -67,24 +67,37 @@ namespace {
 #ifdef USE_CUDA
     using IndexerGather = std::function<void(const void *, void *, size_t)>;
     void GatherContextCandidates(Data &exchange, int part, int rank, int ranks, int gpu,
-            const IndexerGather &gather, int rowWords = 4096) {
+            const IndexerGather &gather, int rowWords) {
         if (gather) { gather((int *)exchange.cudaData + rank * part, exchange.cudaData, part); return; }
         if (!FastllmCudaCustomAllGatherRows(exchange.cudaData, ranks * part, rowWords, FLOAT32, gpu))
             AssertInFastLLM(FastllmNcclAllGather((int *)exchange.cudaData + rank * part,
                 exchange.cudaData, part, INT32, gpu), "Indexer context all-gather failed.");
     }
+    int ContextExchangeWidth(int capacity, int ranks, int page) {
+        // Bound every replay by its captured capacity, including a partial last page.
+        const int pages = capacity / page + (capacity % page != 0);
+        return std::min(2048, pages * (page / ranks));
+    }
     void RunContextVerifyIndexer(const Data &query, const Data &weights,
             const std::vector<FastllmNaiveVerifyIndexerItem> &items,
             FastllmNaiveDecodeScratch &scratch, Data &live, Data &exchange,
             int rank, int ranks, int page, int gpu, bool fp8Query, const IndexerGather &gather = {}) {
-        int part = 0;
-        for (const auto &item : items) part += item.rows * 2048 * 2;
+        int rows = 0, capacity = 0;
+        for (const auto &item : items) {
+            rows += item.rows;
+            capacity = std::max(capacity, item.capacity ? item.capacity : item.past + item.rows);
+        }
+        const int width = ContextExchangeWidth(capacity, ranks, page);
+        // Retain wide-batch TopK kernels when all 2048 candidates are needed.
+        const int directWidth = width < 2048 || rows < 16 ? width : 0;
+        const int rowWords = 2 * width;
+        const int part = rows * rowWords;
         exchange.dataType = INT32; exchange.Resize({ranks * part});
         exchange.ToDevice(query.dataDevice, query.dataDeviceIds, false); exchange.Allocate(false);
         AssertInFastLLM(FastllmCudaNaiveBatchVerifyIndexer(query, weights, items, fp8Query,
-            scratch, live, rank, ranks, &exchange, page), "Unsupported context-sharded verification layout.");
-        GatherContextCandidates(exchange, part, rank, ranks, gpu, gather);
-        FastllmCudaNaiveMergeVerifyIndexer(items, scratch, live, exchange, ranks, page);
+            scratch, live, rank, ranks, &exchange, page, directWidth), "Unsupported context-sharded verification layout.");
+        GatherContextCandidates(exchange, part, rank, ranks, gpu, gather, rowWords);
+        FastllmCudaNaiveMergeVerifyIndexer(items, scratch, live, exchange, ranks, page, directWidth);
     }
     void RunContextDecodeIndexer(const Data &query, const Data &weights, const Data &live,
             const std::vector<FastllmNaiveIndexerRow> &rows, Data &exchange,
@@ -95,8 +108,7 @@ namespace {
         if (!rows.empty() && rows.size() < 16) {
             int capacity = 0;
             for (const auto &row : rows) capacity = std::max(capacity, row.capacity);
-            const int pages = capacity / page + (capacity % page != 0);
-            directWidth = std::min(2048, pages * (page / ranks));
+            directWidth = ContextExchangeWidth(capacity, ranks, page);
         }
         const int rowWords = (directWidth ? directWidth : 2048) * 2;
         const int part = rows.size() * rowWords;
@@ -1436,7 +1448,19 @@ Data NaiveN05FlashModel::RunTarget(
             }
         };
             bool batchRopePrepared = false, dsaFrontPrepared = false;
+        const bool batchVerifyIndex = !slidingLayers[layer] && batchVerifyDSA && batch &&
+            indexHeads == 16 && indexDim == 128 && indexTopK == 2048;
         bool indexProjectionPrepared = false;
+#ifndef USE_ROCM
+        auto projectIndexer = [&]() {
+            const std::string ip = ap + "indexer.";
+            // The attention output projection has not consumed its workspace yet.
+            return FastllmCudaIndexerProjection(normed,
+                localWeight(ip + "wq.weight"), localWeight(ip + "wk.weight"),
+                localWeight(ip + "weights_proj.weight"), buf.indexQ, buf.indexKey,
+                buf.indexWeights, projected);
+        };
+#endif
         bool batchNeedsIndex = false;
         // DSA needs a second binding for the independent Indexer. Keep SWA's
         // four-pointer row so existing projection/RoPE fusion stays eligible.
@@ -1518,13 +1542,7 @@ Data NaiveN05FlashModel::RunTarget(
             }
 #endif
             if (batchNeedsIndex && localIndexer) {
-                const std::string ip = ap + "indexer.";
-                // O projection is not live yet. Reuse its full-width buffer for
-                // the packed GEMM; graph shapes already share this allocation.
-                indexProjectionPrepared = FastllmCudaIndexerProjection(normed,
-                    localWeight(ip + "wq.weight"), localWeight(ip + "wk.weight"),
-                    localWeight(ip + "weights_proj.weight"), buf.indexQ, buf.indexKey,
-                    buf.indexWeights, projected);
+                indexProjectionPrepared = projectIndexer();
             }
 #endif
                 if (!tryDsaFront) prepareIndexKey(normed, buf, indexProjectionPrepared);
@@ -1601,7 +1619,14 @@ Data NaiveN05FlashModel::RunTarget(
                         item.first->ToDevice(normed.dataDevice, normed.dataDeviceIds, false);
                         item.first->Allocate(false);
                     }
-                } else prepareIndexKey(normed, buf);
+                } else {
+#ifndef USE_ROCM
+                    if (localIndexer && !slidingLayers[layer] &&
+                        (batchVerifyIndex || (decodeWorkspace ? buf.capacity : pastLength + length) > indexTopK))
+                        indexProjectionPrepared = projectIndexer();
+#endif
+                    prepareIndexKey(normed, buf, indexProjectionPrepared);
+                }
             std::vector<FastllmNaiveRopeCacheRow> caches;
             std::vector<Data> indexRows(length);
             caches.reserve(length);
@@ -1688,13 +1713,12 @@ Data NaiveN05FlashModel::RunTarget(
         };
         // SWA has no Indexer: neither stage an unused TopK buffer nor enter
         // the two-phase Indexer/broadcast schedule for its verification rows.
-        const bool batchVerifyIndex = !slidingLayers[layer] && batchVerifyDSA && batch &&
-            indexHeads == 16 && indexDim == 128 && indexTopK == 2048;
         std::vector<FastllmNaiveVerifyIndexerItem> verifyIndexItems;
             bool deferredDsaIndexer = false, fusedDsaPrepared = false;
         const bool batchIndexPrepared = batchRopePrepared && batchNeedsIndex && localIndexer;
         Data &batchIndexQ = buf.indexQ, &batchIndexWeights = buf.indexWeights;
-        if (batchIndexPrepared || (batchVerifyIndex && localIndexer)) {
+        const bool packedVerifyProjection = verifying && indexProjectionPrepared;
+        if (batchIndexPrepared || packedVerifyProjection || (batchVerifyIndex && localIndexer)) {
             if (indexProjectionPrepared)
                 FastllmCudaNaiveRope(batchIndexQ, positions, indexHeads, indexDim, rotaryDim, cfg.theta);
             else prepareIndexQuery(normed, positions, batchIndexQ, batchIndexWeights);
@@ -1997,14 +2021,10 @@ Data NaiveN05FlashModel::RunTarget(
                         (int64_t)(length / ranks) * pastKey.dims[1] >= 1024 * 1024;
                     if ((localIndexer || parallelIndex) && !batchIndexerPrepared) {
                         Data rowIndexQ, rowIndexWeights;
-                        const bool packedQueries = batchIndexPrepared || batchVerifyIndex;
+                        const bool packedQueries = batchIndexPrepared || batchVerifyIndex || packedVerifyProjection;
                         Data &indexQ = packedQueries ? rowIndexQ : buf.indexQ;
                         Data &indexWeights = packedQueries ? rowIndexWeights : buf.indexWeights;
-                        int queryOffset = sequence;
-                        if (batchVerifyIndex) {
-                            queryOffset = 0;
-                            for (int i = 0; i < sequence; ++i) queryOffset += batch->lengths[i];
-                        }
+                        const int queryOffset = firstRow;
                         if (packedQueries) {
                             indexQ.Resize({1, length, indexHeads * indexDim});
                             indexQ.FakeFrom(batchIndexQ, (size_t)queryOffset * indexHeads * indexDim * batchIndexQ.unitSize);

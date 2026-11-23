@@ -6231,7 +6231,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
     if (contextPageLen && (!cp || contextPageLen < contextRanks || contextPageLen % contextRanks)) return false;
     const bool direct = directWidth != 0;
     const int width = direct ? directWidth : naive_topk::kTopK;
-    if (direct && (!contextPageLen || rows.size() >= 16 || width < 1 || width > naive_topk::kTopK)) return false;
+    if (direct && (!contextPageLen || width < 1 || width > naive_topk::kTopK)) return false;
     if (contextRanks < 1 || contextRank < 0 || contextRank >= contextRanks ||
         (cp && (!exchange || exchange->dataType != INT32 ||
          exchange->Count(0) < (size_t)contextRanks * rows.size() * width * 2))) return false;
@@ -6344,7 +6344,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
     for (const auto &row : rows) localCapacity = std::max(localCapacity, row.capacity);
     if (contextPageLen) localCapacity = pagedShardCapacity(localCapacity);
     constexpr size_t localSortBytes = naive_indexer_sortpack::SortBytes<256, 5, true>();
-    const bool compactTopK = nativeScores && contextRanks == 4 && contextPageLen && rows.size() >= 128 &&
+    const bool compactTopK = !direct && nativeScores && contextRanks == 4 && contextPageLen && rows.size() >= 128 &&
         localCapacity > 16384 && localCapacity <= 65536 &&
         BulkKernelSupported(naive_indexer_wide_select::SelectWide<batch::LocalTopKBatch>, 0, 90) &&
         BulkKernelSupported(naive_indexer_sortpack::SortPack<256, 5, true, true, batch::LocalTopKBatch>,
@@ -6675,6 +6675,15 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
         const std::vector<FastllmNaiveVerifyIndexerItem> &items, bool fp8Query,
         FastllmNaiveDecodeScratch &scratch, fastllm::Data &liveKeys,
         int contextRank, int contextRanks, fastllm::Data *exchange, int contextPageLen) {
+    return FastllmCudaNaiveBatchVerifyIndexer(query, weights, items, fp8Query, scratch, liveKeys,
+        contextRank, contextRanks, exchange, contextPageLen, 0);
+}
+
+bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
+        const fastllm::Data &weights,
+        const std::vector<FastllmNaiveVerifyIndexerItem> &items, bool fp8Query,
+        FastllmNaiveDecodeScratch &scratch, fastllm::Data &liveKeys,
+        int contextRank, int contextRanks, fastllm::Data *exchange, int contextPageLen, int directWidth) {
 #ifdef FASTLLM_NAIVE_BATCH_INDEXER
     using namespace fastllm;
     const int count = query.Count(0) / (16 * 128);
@@ -6742,7 +6751,7 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
         }
     }
     return FastllmCudaNaiveBatchDecodeIndexer(query, weights, liveKeys, rows, fp8Query,
-        contextRank, contextRanks, exchange, contextPageLen);
+        contextRank, contextRanks, exchange, contextPageLen, directWidth);
 #else
     return false;
 #endif
@@ -6752,6 +6761,13 @@ void FastllmCudaNaiveMergeVerifyIndexer(
         const std::vector<FastllmNaiveVerifyIndexerItem> &items,
         FastllmNaiveDecodeScratch &scratch, const fastllm::Data &liveKeys,
         const fastllm::Data &exchange, int contextRanks, int contextPageLen) {
+    FastllmCudaNaiveMergeVerifyIndexer(items, scratch, liveKeys, exchange, contextRanks, contextPageLen, 0);
+}
+
+void FastllmCudaNaiveMergeVerifyIndexer(
+        const std::vector<FastllmNaiveVerifyIndexerItem> &items,
+        FastllmNaiveDecodeScratch &scratch, const fastllm::Data &liveKeys,
+        const fastllm::Data &exchange, int contextRanks, int contextPageLen, int directWidth) {
 #ifdef FASTLLM_NAIVE_BATCH_INDEXER
     using namespace fastllm;
     const int count = liveKeys.Count(0), words = sizeof(naive_topk::Workspace) / sizeof(int);
@@ -6766,7 +6782,7 @@ void FastllmCudaNaiveMergeVerifyIndexer(
         indices[offset].FakeFrom(*item.indices, size_t(row) * naive_topk::kTopK * sizeof(int));
         rows.push_back({item.key, &views[offset], &indices[offset], offset, item.capacity, item.cache});
     }
-    FastllmCudaNaiveMergeDecodeIndexer(liveKeys, rows, exchange, contextRanks, contextPageLen);
+    FastllmCudaNaiveMergeDecodeIndexer(liveKeys, rows, exchange, contextRanks, contextPageLen, directWidth);
 #endif
 }
 
@@ -6800,7 +6816,8 @@ void FastllmCudaNaiveMergeDecodeIndexer(const fastllm::Data &liveKeys,
     namespace batch = naive_indexer_batch;
     // Merge uses only live lengths and output pointers. Compact those fields
     // so arbitrary verification widths do not strand a small generic tail.
-    if (contextPageLen && (contextRanks == 4 || contextRanks == 8) && rows.size() >= 64) {
+    if (contextPageLen && (contextRanks == 4 || contextRanks == 8) &&
+        (rows.size() >= 64 || (directWidth && rows.size() >= 16))) {
         namespace merge = merge_chunk_screen;
         const size_t bytes = (contextRanks + contextRanks / 2) * naive_topk::kTopK * sizeof(unsigned long long);
         auto kernel = contextRanks == 8 ? merge::MergeChunked<1024, 4, merge::CompactBatch, 8>
@@ -6817,7 +6834,7 @@ void FastllmCudaNaiveMergeDecodeIndexer(const fastllm::Data &liveKeys,
                     descriptors.rows[i] = {(const int *)liveKeys.cudaData + source.sequence,
                                            (int *)source.indices->cudaData};
                 }
-                kernel<<<count, 1024, bytes>>>(descriptors);
+                kernel<<<count, 1024, bytes>>>(descriptors, directWidth ? directWidth : naive_topk::kTopK);
             }
             CheckLaunch();
             return;
@@ -6855,7 +6872,7 @@ void FastllmCudaNaiveMergeDecodeIndexer(const fastllm::Data &liveKeys,
                     ? merge_chunk_screen::MergeChunked<1024, 4>
                     : merge_chunk_screen::MergeChunked<512, 4>;
                 if (BulkKernelSupported(kernel, mergeSharedBytes, 90)) {
-                    kernel<<<count, count >= 128 ? 1024 : 512, mergeSharedBytes>>>(descriptors);
+                    kernel<<<count, count >= 128 ? 1024 : 512, mergeSharedBytes>>>(descriptors, naive_topk::kTopK);
                     merged = true;
                 } else if (BulkKernelSupported(merge_screen::MergeFour<512, true>, mergeSharedBytes, 90)) {
                     merge_screen::MergeFour<512, true><<<count, 512, mergeSharedBytes>>>(descriptors);
