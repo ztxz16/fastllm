@@ -24,6 +24,13 @@ constexpr int kTaggedPeerThreads = 256;
 constexpr int kTaggedPeerBuffers = 3;
 constexpr uint64_t kTaggedPeerEpochPeriod = 0xffffffffULL;
 
+// A frame can retain a high tag from the preceding generation if message
+// sizes shrink after wrap and grow again. Sweep on both sides so no earlier
+// payload can match a new tag before the current producer publishes it.
+__device__ __forceinline__ bool TaggedPeerClearUnused(uint32_t tag) {
+    return tag <= kTaggedPeerBuffers || tag > kTaggedPeerEpochPeriod - kTaggedPeerBuffers;
+}
+
 __device__ __forceinline__ uint64_t TaggedPeerLoad(const uint64_t *p) {
     uint64_t x = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -53,6 +60,19 @@ __device__ __forceinline__ void TaggedPeerStore(
     }
 #endif
 }
+// Captured by the fused SWA layer on the same ordered TP stream.
+struct TaggedPeerView {
+    TaggedPeerPointers peers;
+    uint64_t *epochs = nullptr;
+    size_t slotBytes = 0, frameBytes = 0;
+    __device__ __forceinline__ void Publish(size_t offset, uint64_t payload) const {
+        if (peers.multicast)
+            TaggedPeerStore<8, true>(offset, payload, peers);
+        else
+            TaggedPeerStore<8>(offset, payload, peers);
+    }
+};
+
 template <int Ranks, bool Float32 = false, bool Multicast = false>
 __global__ void FastllmCustomTaggedAllReduceKernel(
         const void *input, void *output,
@@ -66,10 +86,7 @@ __global__ void FastllmCustomTaggedAllReduceKernel(
     }
     __syncthreads();
     const uint32_t tag = uint32_t(step) + 1;
-    // Clear unused words on the LAST use of each frame before wrap. Clearing
-    // after wrap would let a reader accept an old matching tag before its
-    // producer arrives. The period is divisible by the three-frame ring size.
-    const bool clearUnused = tag >= kTaggedPeerEpochPeriod - 2;
+    const bool clearUnused = TaggedPeerClearUnused(tag);
     const size_t base = (step % kTaggedPeerBuffers) * frameBytes;
     const int first = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
@@ -133,10 +150,7 @@ __global__ void FastllmCustomTaggedReduceGatherKernel(
     }
     __syncthreads();
     const uint32_t tag = uint32_t(step) + 1;
-    // Clear unused words on the LAST use of each frame before wrap. Clearing
-    // after wrap would let a reader accept an old matching tag before its
-    // producer arrives. The period is divisible by the three-frame ring size.
-    const bool clearUnused = tag >= kTaggedPeerEpochPeriod - 2;
+    const bool clearUnused = TaggedPeerClearUnused(tag);
     const size_t base = (step % kTaggedPeerBuffers) * frameBytes;
     const int first = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
@@ -209,7 +223,7 @@ __global__ void FastllmCustomTaggedFloatAllReduceKernel(
     }
     __syncthreads();
     const uint32_t tag = uint32_t(step) + 1;
-    const bool clearUnused = tag >= kTaggedPeerEpochPeriod - 2;
+    const bool clearUnused = TaggedPeerClearUnused(tag);
     const size_t base = (step % kTaggedPeerBuffers) * frameBytes;
     const int first = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
@@ -290,6 +304,13 @@ public:
 
     bool CanUse(int count) const {
         return ready && count > 0 && count <= kTaggedPeerMaxElements && count % 64 == 0;
+    }
+
+    TaggedPeerView View(int rank) const {
+        auto mapped = peers;
+        if (multicast)
+            mapped.multicast = multicast->Broadcast(rank);
+        return {mapped, epochs[rank], slotBytes, frameBytes};
     }
 
     bool Launch(const void *input, void *output, int count, int rank, bool fp32 = false) const {

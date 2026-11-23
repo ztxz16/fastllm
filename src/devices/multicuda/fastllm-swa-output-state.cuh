@@ -28,9 +28,12 @@ class SwaOutputState {
     // GEMM has warmed its process-lifetime BLAS handle outside capture.
     std::atomic<bool> rowsGemmPrepared[8]{};
 public:
-    static std::unique_ptr<SwaOutputState> Create(const std::vector<int> &requested) {
-        const char *enabled = std::getenv("FASTLLM_NAIVE_SWA_FUSION");
-        if ((enabled && std::strcmp(enabled, "1") != 0) || requested.size() != 8) return {};
+    static bool EnabledFromEnv() {
+        const char *value = std::getenv("FASTLLM_NAIVE_SWA_FUSION");
+        return !value || std::strcmp(value, "1") == 0;
+    }
+    static std::unique_ptr<SwaOutputState> Create(const std::vector<int> &requested, bool enabled = EnabledFromEnv()) {
+        if (!enabled || requested.size() != 8) return {};
         auto state = std::unique_ptr<SwaOutputState>(new SwaOutputState);
         if (!state->Initialize(requested)) { cudaGetLastError(); return {}; }
         return state;

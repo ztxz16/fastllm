@@ -583,6 +583,7 @@ if (USE_CUDA)
     if (FASTLLM_DEEPGEMM_FP8_SM90_ENABLED AND NOT CUDA_NO_TENSOR_CORE AND
         CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8 AND
         EXISTS "${FASTLLM_CUTLASS_DIR}/include/cutlass/cutlass.h")
+        set(FASTLLM_NAIVE_SM90_ENABLED ON)
         set(FASTLLM_CUDA_SM90_SOURCES
             src/devices/cuda/linear/fastllm-linear-fp8-sm90.cu
             src/devices/cuda/linear/fastllm-linear-fp8-decode-sm90.cu
@@ -592,6 +593,8 @@ if (USE_CUDA)
             src/devices/cuda/linear/fastllm-linear-fp8.cu
             src/devices/cuda/linear/fastllm-linear-fp8-marlin.cu
             APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DEEPGEMM_FP8_SM90)
+        set_property(SOURCE src/models/naive_n05_flash.cpp src/devices/multicuda/fastllm-custom-allreduce.cu
+            APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_HOPPER_VERIFY)
         message(STATUS "Hopper SM90 DeepGEMM FP8 linear: ON")
     endif()
 
@@ -2792,6 +2795,13 @@ if (UNIT_TEST)
             set_tests_properties(naive_n05_swa_output naive_n05_swa_output_disabled
                 naive_n05_swa_output_mma naive_n05_swa_output_mma_disabled PROPERTIES
                 LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 480)
+            if (FASTLLM_NAIVE_SM90_ENABLED)
+                add_executable(naive_n05_hopper_verify_test test/basic/test_cuda_naive_hopper_verify.cpp)
+                target_link_libraries(naive_n05_hopper_verify_test PRIVATE fastllm)
+                target_include_directories(naive_n05_hopper_verify_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+                add_test(NAME naive_n05_hopper_verify COMMAND naive_n05_hopper_verify_test)
+                set_tests_properties(naive_n05_hopper_verify PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+            endif()
             add_executable(naive_n05_swa_verify_layer_test test/basic/test_cuda_naive_swa_verify_layer.cpp)
             target_link_libraries(naive_n05_swa_verify_layer_test PRIVATE fastllm)
             target_include_directories(naive_n05_swa_verify_layer_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

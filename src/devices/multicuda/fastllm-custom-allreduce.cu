@@ -35,6 +35,15 @@
 #include "fastllm-custom-allreduce-tagged.cuh"
 #include "fastllm-swa-output-state.cuh"
 
+#ifdef FASTLLM_ENABLE_NAIVE_HOPPER_VERIFY
+#include "../cuda/models/naive-n05-mxfp8-projection.cuh"
+#include "../cuda/models/naive-n05-swa-mma.cuh"
+#include "devices/cuda/naive-n05-kv.cuh"
+#include "../cuda/models/naive-n05-verify-softmax.cuh"
+#include <cooperative_groups.h>
+#include <cub/block/block_radix_sort.cuh>
+#endif
+
 namespace {
 
 constexpr int kCustomArMaxRanks = 8;
@@ -1289,6 +1298,7 @@ struct CustomArState {
     CustomArRankScratch allScratch{};
     CustomArPushWorkspaces allPushWorkspaces{};
     std::unique_ptr<CustomArTaggedPeer> taggedPeer;
+    bool swaFusionEnabled = false;
     std::unique_ptr<SwaOutputState> swaOutput;
     void *inplaceScratch[kCustomArMaxRanks]{};
     int pushBlocks = 0;
@@ -2746,7 +2756,188 @@ uint32_t SelectCustomArPaths(CustomArState &state, bool benchmarkPerformance) {
     return enabledPaths;
 }
 
+#ifdef FASTLLM_ENABLE_NAIVE_HOPPER_VERIFY
+#include "fastllm-naive-sm90-verify.cuh"
+#endif
 }  // namespace
+
+#ifdef FASTLLM_ENABLE_NAIVE_HOPPER_VERIFY
+
+bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm::Data &qkvWeight,
+                                       const fastllm::Data &bias, const fastllm::Data &outWeight,
+                                       const fastllm::Data &norm, const fastllm::Data &sink,
+                                       const fastllm::Data &positions, fastllm::Data &q, fastllm::Data &attn,
+                                       fastllm::Data &projected, fastllm::Data &hidden, fastllm::Data &normed,
+                                       fastllm::Data &scratch, const std::vector<FastllmNaiveDSARow> &rows,
+                                       int stride, bool ring, float theta, float valueScale, float eps, int gpu,
+                                       const FastllmNaiveHopperIndexer *indexer,
+                                       const fastllm::Data *routerWeight, fastllm::Data *router) {
+    using namespace fastllm;
+    if (FastllmCudaRuntimeArch() != 90 || (ring == (indexer != nullptr)))
+        return false;
+    CustomArCallLease lease;
+    hopper_verify::Args a{};
+    auto &state = GetCustomArState();
+    if (!lease.Acquire(state, 8192, BFLOAT16, gpu, true, a.rank) || !state.swaFusionEnabled ||
+        state.devices.size() != 8)
+        return false;
+    const int count = rows.size();
+    auto local = [&](const Data &x, int type) {
+        if (x.dims.empty() || x.strides.size() != x.dims.size())
+            return false;
+        size_t stride = 1;
+        for (int i = int(x.dims.size()) - 1; i >= 0; --i) {
+            if (x.dims[i] <= 0 || x.strides[i] != stride)
+                return false;
+            stride *= x.dims[i];
+        }
+        return x.dataDevice == CUDA && x.dataDeviceIds == std::vector<int>{gpu} && x.dataType == type &&
+               x.cudaData && !(reinterpret_cast<uintptr_t>(x.cudaData) & 15);
+    };
+    auto matrix = [&](const Data &w, int n, int k) {
+        return local(w, FP8_E4M3) && w.dims == std::vector<int>({n, k}) && !w.IsRepacked && w.blockM == 32 &&
+               w.blockK == 1 && !w.extraCudaData.empty() && w.extraCudaData[0];
+    };
+    bool eligible = std::isfinite(eps) && eps > 0 && std::isfinite(theta) && theta > 0 &&
+                    std::isfinite(valueScale) && count >= 2 && count <= hopper_verify::RowLimit &&
+                    (ring ? stride == 128 : stride > 0 && stride <= 2048) && local(input, BFLOAT16) &&
+                    input.Count(0) == size_t(count) * 4096 && local(hidden, BFLOAT16) &&
+                    hidden.Count(0) == input.Count(0) && local(norm, FLOAT32) && norm.Count(0) == 4096 &&
+                    (sink.dims.empty() || (local(sink, FLOAT32) && sink.Count(0) == 8)) &&
+                    local(positions, FLOAT32) && positions.Count(0) >= count && bias.dims.empty() &&
+                    matrix(qkvWeight, 1856, 4096) && matrix(outWeight, 4096, 1024);
+    for (const auto &r : rows)
+        eligible = eligible && r.cache && r.liveKeys && r.capacity > 0 && r.keyStride == 192 && !r.fp4 &&
+                   r.key && r.value &&
+                   (ring ? !r.pageLen && r.verifyOffset >= 0 && r.verifyOffset < 8 : r.verifyOffset < 0);
+    if (indexer) {
+        eligible = eligible && indexer->wq && indexer->wk && indexer->weights && indexer->norm &&
+                   indexer->bias && indexer->indices;
+        auto indexWeight = [&](const Data &w, int n) {
+            return local(w, BFLOAT16) && w.dims == std::vector<int>({n, 4096});
+        };
+        eligible = eligible && indexer->rank == a.rank && stride == 2048 &&
+                   indexWeight(*indexer->wq, 2048) && indexWeight(*indexer->wk, 128) &&
+                   indexWeight(*indexer->weights, 16) && local(*indexer->norm, FLOAT32) &&
+                   indexer->norm->Count(0) == 128 && local(*indexer->bias, FLOAT32) &&
+                   indexer->bias->Count(0) == 128;
+        for (const auto &r : rows)
+            eligible = eligible && r.fp8 && r.capacity > 2048 && r.pageLen >= 8 && r.pageLen % 8 == 0 &&
+                       ((r.capacity + r.pageLen - 1) / r.pageLen) * (r.pageLen / 8) <= hopper_verify::ShardWidth;
+    }
+    // A cooperative grid must fit together, including the CTAs waiting for TP peers.
+    auto kernel = routerWeight
+        ? (ring ? hopper_verify::Layer<true, true> : hopper_verify::Layer<false, true>)
+        : (ring ? hopper_verify::Layer<true, false> : hopper_verify::Layer<false, false>);
+    int sm = 0, coop = 0, active = 0;
+    int dynamicBytes = 0;
+    if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, gpu) != cudaSuccess ||
+        cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, gpu) != cudaSuccess || !coop)
+        eligible = false;
+    if (eligible && ring && count <= 8 && !(reinterpret_cast<uintptr_t>(qkvWeight.extraCudaData[0]) & 15)) {
+        // Smaller Hopper partitions can keep the same fused layer and use direct weight reads.
+        constexpr int bytes = hopper_verify::QkvStageBytes;
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess &&
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, hopper_verify::Threads, bytes) ==
+                cudaSuccess &&
+            active * sm >= hopper_verify::QkvTiles) {
+            dynamicBytes = bytes;
+            a.stageWeights = true;
+        } else {
+            cudaGetLastError();
+        }
+    }
+    if ((!dynamicBytes && cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, hopper_verify::Threads,
+                                                                        0) != cudaSuccess) ||
+        active * sm < count)
+        eligible = false;
+    auto output = [&](Data &x, DataType type, std::vector<int> dims) {
+        x.dataType = type;
+        x.UpdateUnitSize();
+        x.Resize(dims);
+        x.ToDevice(CUDA, {gpu}, false);
+        x.Allocate(false);
+    };
+    if (routerWeight || router) {
+        eligible = eligible && routerWeight && router && count == 8 && local(*routerWeight, FLOAT32) &&
+            routerWeight->dims == std::vector<int>({256, 4096}) && router != routerWeight &&
+            router != &input && router != &q && router != &attn && router != &projected &&
+            router != &hidden && router != &normed && router != &scratch;
+    }
+    if (eligible)
+        output(projected, BFLOAT16, {1, count, 4096});
+    if (!FindOrRegisterCustomArPointers(state, a.rank, projected.cudaData, count * 4096, BFLOAT16, eligible,
+                                        a.peers))
+        return false;
+    if (routerWeight) {
+        output(*router, FLOAT32, {1, count, 256});
+        a.routerWeight = static_cast<const float *>(routerWeight->cudaData);
+        a.probabilities = static_cast<float *>(router->cudaData);
+    }
+    output(q, BFLOAT16, {1, count, 1536});
+    output(attn, BFLOAT16, {1, count, 1024});
+    output(normed, BFLOAT16, {1, count, 4096});
+    const int scoreFloats = count * 8 * stride, partialFloats = ring ? 0 : count * ((stride + 63) / 64) * 1024;
+    const int packedFloats = count * 4096 / 4, scaleFloats = count * 128;
+    output(scratch, FLOAT32, {packedFloats + scaleFloats + scoreFloats + partialFloats});
+    a.packed = static_cast<uint8_t *>(scratch.cudaData);
+    a.scales = static_cast<float *>(scratch.cudaData) + packedFloats;
+    a.scores = a.scales + scaleFloats;
+    a.partials = a.scores + scoreFloats;
+    a.input = static_cast<const __nv_bfloat16 *>(input.cudaData);
+    a.qkvWeight = qkvWeight.cudaData;
+    a.outWeight = outWeight.cudaData;
+    a.qkvScales = static_cast<const float *>(qkvWeight.extraCudaData[0]);
+    a.outScales = static_cast<const float *>(outWeight.extraCudaData[0]);
+    a.query = static_cast<__nv_bfloat16 *>(q.cudaData);
+    a.attn = static_cast<__nv_bfloat16 *>(attn.cudaData);
+    a.projection = static_cast<__nv_bfloat16 *>(projected.cudaData);
+    a.hidden = static_cast<__nv_bfloat16 *>(hidden.cudaData);
+    a.normed = static_cast<__nv_bfloat16 *>(normed.cudaData);
+    a.gamma = static_cast<const float *>(norm.cudaData);
+    a.pos = static_cast<const float *>(positions.cudaData);
+    a.sink = sink.dims.empty() ? nullptr : static_cast<const float *>(sink.cudaData);
+    a.rows = count;
+    a.stride = stride;
+    a.theta = theta;
+    a.valueScale = float(__float2bfloat16_rn(valueScale));
+    a.eps = eps;
+    a.signals = state.allSignals;
+    if (count <= 8 && (ring || count == 8) && state.taggedPeer && state.taggedPeer->CanUse(count * 4096))
+        a.transport = state.taggedPeer->View(a.rank);
+    std::copy(rows.begin(), rows.end(), a.batch.rows);
+    if (indexer) {
+        a.iqWeight = static_cast<const __nv_bfloat16 *>(indexer->wq->cudaData);
+        a.ikWeight = static_cast<const __nv_bfloat16 *>(indexer->wk->cudaData);
+        a.iwWeight = static_cast<const __nv_bfloat16 *>(indexer->weights->cudaData);
+        a.indexNorm = static_cast<const float *>(indexer->norm->cudaData);
+        a.indexBias = static_cast<const float *>(indexer->bias->cudaData);
+        // Index scratch expires before sparse attention starts using the value partials.
+        a.indexRaw = reinterpret_cast<__nv_bfloat16 *>(a.partials);
+        a.iqBytes = reinterpret_cast<uint8_t *>(a.indexRaw + count * 2192);
+        a.iqScale = reinterpret_cast<float *>(a.iqBytes + count * 2048);
+        a.indexScores = reinterpret_cast<unsigned *>(a.iqScale + count * 16);
+        a.lists = reinterpret_cast<unsigned long long *>(a.indexScores + count * hopper_verify::ShardWidth);
+        output(*indexer->indices, INT32, {count, stride});
+        a.selected = static_cast<int *>(indexer->indices->cudaData);
+        for (int i = 0; i < count; ++i) {
+            a.batch.rows[i].indices = a.selected + i * stride;
+            a.batch.rows[i].selectedCount = stride;
+        }
+    }
+    const int ringBlocks = a.stageWeights ? hopper_verify::QkvTiles + count * hopper_verify::RingTilesPerRow : 128;
+    const int grid = std::min(active * sm, ring ? ringBlocks : sm);
+    void *args[] = {&a};
+    auto status = cudaLaunchCooperativeKernel((const void *)kernel, grid, hopper_verify::Threads, args,
+                                              dynamicBytes, cudaStreamPerThread);
+    if (status != cudaSuccess) {
+        FastllmCudaSetThreadError();
+        throw std::runtime_error(std::string("Hopper verify launch failed: ") + cudaGetErrorString(status));
+    }
+    return true;
+}
+
+#endif
 
 bool FastllmCudaCustomAllReduceEnabled() {
     CustomArState &state = GetCustomArState();
@@ -2992,7 +3183,8 @@ bool FastllmCudaCustomAllReduceInit(const std::vector<int> &devices) {
     }
     if (ok) {
         state.taggedPeer = CustomArTaggedPeer::Create(devices);
-        state.swaOutput = SwaOutputState::Create(devices);
+        state.swaFusionEnabled = SwaOutputState::EnabledFromEnv();
+        state.swaOutput = SwaOutputState::Create(devices, state.swaFusionEnabled);
     }
     FastllmCudaSetDevice(originalDevice);
     if (!ok) {

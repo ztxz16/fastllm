@@ -1296,6 +1296,73 @@ Data NaiveN05FlashModel::RunTarget(
             }
             pendingMlp = pendingFeature = nullptr;
         }
+#ifdef FASTLLM_ENABLE_NAIVE_HOPPER_VERIFY
+        const bool hopperRing = slidingLayers[layer];
+        // Whole-layer replay needs dynamic cache bindings on every rank. DSA
+        // additionally borrows the eight page shards for the distributed Indexer.
+        if (!attentionLayerReady && !attentionParallel && tensorParallel && AttentionTPSize() == 8 &&
+            FastllmCudaRuntimeArch() == 90 && decodeWorkspace && verifying && batch && capture->ringVerify &&
+            buf.cacheTable && length >= 2 && length <= 32 && cfg.heads == 8 && cfg.kvHeads == 1 &&
+            cfg.headDim == 192 && cfg.valueDim == 128 && rotaryDim == 64 && embed_dim == 4096 &&
+            (hopperRing ? tpSwaRingCache && window == 128
+                        : contextSharded && localIndexer && !sparseLayer && indexHeads == 16 &&
+                              indexDim == 128 && indexTopK == 2048 && indexFp8 && fp8IndexerCache &&
+                              indexerCompute == NaiveIndexerCompute::FP8 && buf.capacity > 2048 &&
+                              buf.capacity <= 8192) &&
+            weight.weight.count(ap + "mergeqkv.weight") &&
+            std::all_of(batch->lengths.begin(), batch->lengths.end(), [](int n) { return n > 0 && n <= 8; })) {
+            std::vector<FastllmNaiveDSARow> bindings;
+            bindings.reserve(length);
+            const int stride = separateIndex ? 8 : 4;
+            const auto table = buf.cacheTable + size_t(layer) * buf.tableRows * (HasSeparateIndexer() ? 8 : 4);
+            for (int seq = 0; seq < batch->Size(); ++seq) {
+                const auto &key = *batch->Key(seq, layer).multiDeviceDatas.at(gpu);
+                const auto &value = *batch->Value(seq, layer).multiDeviceDatas.at(gpu);
+                FastllmNaiveDSARow r{};
+                if (key.isPagedKVCache == value.isPagedKVCache && key.dataType == value.dataType &&
+                    FastllmNaiveKVType(key.dataType) && key.dims.size() == 3 && value.dims.size() == 3 &&
+                    value.dims.back() == 128 &&
+                    (!key.isPagedKVCache ||
+                     (key.pageLen == value.pageLen && key.pagedKVCacheData && value.pagedKVCacheData)) &&
+                    (!hopperRing ||
+                     (!key.isPagedKVCache && key.expansionDims.size() == 3 && value.expansionDims.size() == 3 &&
+                      std::min(key.expansionDims[1], value.expansionDims[1]) >= 128 + batch->lengths[seq]))) {
+                    r.key = key.isPagedKVCache ? key.pagedKVCacheData->cudaData : key.cudaData;
+                    r.value = value.isPagedKVCache ? value.pagedKVCacheData->cudaData : value.cudaData;
+                    r.pageLen = key.isPagedKVCache ? key.pageLen : 0;
+                    r.keyStride = key.dims.back();
+                    r.fp8 = key.dataType == FP8_E4M3;
+                    r.cache = table + seq * stride;
+                    r.capacity = buf.capacity;
+                }
+                for (int j = 0; j < batch->lengths[seq]; ++j) {
+                    r.verifyOffset = hopperRing ? j : -1;
+                    r.liveKeys = static_cast<const int *>(liveKeys.cudaData) + bindings.size();
+                    bindings.push_back(r);
+                }
+            }
+            std::optional<FastllmNaiveHopperIndexer> shard;
+            if (!hopperRing) {
+                const auto ip = ap + "indexer.";
+                shard.emplace(FastllmNaiveHopperIndexer{
+                    &localWeight(ip + "wq.weight"), &localWeight(ip + "wk.weight"),
+                    &localWeight(ip + "weights_proj.weight"), &localWeight(ip + "k_norm.weight"),
+                    &localWeight(ip + "k_norm.bias"), &buf.indexBroadcast, attentionRank});
+            }
+            const bool fuseRouter = tpLocalMega && moeLayers[layer] && batch->Size() == 1 && length == 8 &&
+                length < FastllmCudaGetLinearExactBatchThreshold();
+            attentionLayerReady = FastllmCudaNaiveHopperVerifyLayer(
+                normed, localWeight(ap + "mergeqkv.weight"), localWeight(ap + "mergeqkv.bias"),
+                localWeight(ap + "o_proj.weight"), postAttentionNorm, localWeight(ap + "attention_sink_bias"),
+                positions, q, buf.attn, projected, hidden, normed, buf.decode.attentionPartial, bindings,
+                hopperRing ? 128 : std::min(indexTopK, buf.capacity), hopperRing, cfg.theta, valueScale,
+                rms_norm_eps, gpu, shard ? &*shard : nullptr,
+                fuseRouter ? &localWeight(prefix + ".mlp.gate.weight") : nullptr, fuseRouter ? &router : nullptr);
+            attentionRouterReady = attentionLayerReady && fuseRouter;
+            if (attentionLayerReady)
+                trackCommunication(projected);
+        }
+#endif
         if (!attentionLayerReady) {
             if (initialNormPending) norm(hidden, localWeight(prefix + ".input_layernorm.weight"), normed);
         const auto merged = weight.weight.find(ap + "mergeqkv.weight");

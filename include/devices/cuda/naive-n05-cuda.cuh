@@ -173,6 +173,22 @@ struct FastllmNaiveRopeCacheRow {
     int cacheOffset = -1; // Eager contiguous verification, independent of device length.
     int verifyOffset = -1; // Candidate slot after a retained 128-token SWA ring.
 };
+struct FastllmNaiveHopperIndexer {
+    const fastllm::Data *wq, *wk, *weights, *norm, *bias;
+    fastllm::Data *indices;
+    int rank;
+};
+// TP8 verification for Hopper block-32 FP8 projections. All ranks agree on
+// admission before a single cooperative graph node updates KV and the residual.
+bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm::Data &qkvWeight,
+                                       const fastllm::Data &bias, const fastllm::Data &outWeight,
+                                       const fastllm::Data &norm, const fastllm::Data &sink,
+                                       const fastllm::Data &positions, fastllm::Data &q, fastllm::Data &attn,
+                                       fastllm::Data &projected, fastllm::Data &hidden, fastllm::Data &normed,
+                                       fastllm::Data &scratch, const std::vector<FastllmNaiveDSARow> &rows,
+                                       int stride, bool ring, float theta, float valueScale, float eps, int gpu,
+                                       const FastllmNaiveHopperIndexer *indexer,
+                                       const fastllm::Data *routerWeight, fastllm::Data *router);
 bool FastllmCudaNaiveBatchRopeAppendCache(fastllm::Data &q, const fastllm::Data &k,
     const fastllm::Data &v, const fastllm::Data &positions,
     const std::vector<FastllmNaiveRopeCacheRow> &rows, const fastllm::Data &liveKeys,
