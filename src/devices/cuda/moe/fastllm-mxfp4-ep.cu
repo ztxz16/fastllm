@@ -8,19 +8,22 @@
 #define FI_MEGAMOE_NVLINK_BARRIER_TRAP_ONLY_TIMEOUT 1
 #include <flashinfer/megamoe/sm90_mxfp4_mega_moe_fused.cuh>
 #include <deep_gemm/impls/sm90_mega_moe_pre_dispatch.cuh>
+#include "fastllm-cuda-router-topk.cuh"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 // NVCC emits this spelling in host stubs for floating-point template arguments.
 static constexpr float inf = __builtin_inff();
 namespace {
 namespace fm = flashinfer::megamoe;
-constexpr int H = 4096, DECODE_CAP = 128, MAIN_PREFILL_CAP = 2048, SMS = 78;
+constexpr int H = 4096, DECODE_CAP = 128, MAIN_PREFILL_CAP = 2048;
+constexpr int EP_CTAS = 78;  // EP4/EP8 cross-rank scheduler specialization.
 constexpr int SMEM = 232448;
 thread_local std::string error;
 void check(cudaError_t s) {
@@ -93,6 +96,35 @@ struct Base {
     virtual ~Base() = default;
     virtual void forward(const void *, void *, const int32_t *, const float *, int, int, const int *) = 0;
 };
+struct SelectLocalRoutes {
+    const float *bias;
+    uint8_t *slots = nullptr;
+    float *expertWeights = nullptr;
+    template<uint32_t Stride>
+    __device__ void write(uint32_t row, uint32_t k, const int32_t *, const float *probabilities,
+                          int64_t *outIds, float *, float scale) const {
+        // Each source CTA initializes only its own token column.
+        if (threadIdx.x < 256) {
+            slots[threadIdx.x * 8 + row] = 0;
+            expertWeights[threadIdx.x * 8 + row] = 0.f;
+        }
+        __syncthreads();
+        if (threadIdx.x >= 32) return;
+        __shared__ fastllm::cuda::RouterTopKScratch<8> scratch;
+        __shared__ int32_t ids[8];
+        __shared__ float weights[8];
+        fastllm::cuda::SelectRouterTopK<256,8>(probabilities + row * 256, bias, ids, weights,
+                                              true, true, scale, scratch);
+        __syncwarp();
+        if (threadIdx.x < 8) {
+            const uint32_t slot = row * k + threadIdx.x;
+            outIds[slot] = ids[threadIdx.x];
+            slots[ids[threadIdx.x] * 8 + row] = threadIdx.x + 1;
+            expertWeights[ids[threadIdx.x] * 8 + row] = weights[threadIdx.x];
+        }
+    }
+};
+
 template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
     static constexpr int LE = E / R;
     static constexpr int PREFILL_CAP = E == 128 ? 256 : MAIN_PREFILL_CAP;
@@ -111,11 +143,11 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
             return ((size_t)b.combine_token_buffer.get_end_ptr() + 255) & ~size_t(255);
         }
         static size_t bytes() { return outputOffset() + CAP * H * sizeof(uint16_t); }
-        template<int BM, int STAGES, bool SWAP, bool RS, int LocalRows = (R == 1 ? 1 : 0)> static auto kernel() {
+        template<int BM, int STAGES, bool SWAP, bool RS, int LocalRows = (R == 1 ? 1 : 0), bool Grouped = false> static auto kernel() {
             constexpr int EPW = R == 1 ? LE : BM == 8 ? 16 : LE;
-            return &fm::sm90_mxfp4_mega_moe_fused_impl<SMS, R, H, I, E, K, CAP,
+            return &fm::sm90_mxfp4_mega_moe_fused_impl<EP_CTAS, R, H, I, E, K, CAP,
                 EPW, BM, 256, POOL, SFPOOL, STAGES,
-                cute::numeric_limits<float>::infinity(), true, SWAP, SWAP, true, R != 1, RS, false, LocalRows>;
+                cute::numeric_limits<float>::infinity(), true, SWAP, SWAP, true, R != 1, RS, false, LocalRows, Grouped>;
         }
     };
     using Decode = Plan<DECODE_CAP>;
@@ -123,9 +155,30 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
     // Independent control counters and data arenas let large eager calls and
     // captured decode calls alternate without allocation or counter resets.
     static size_t bytes() { return Decode::bytes() + (R == 1 ? 0 : Prefill::bytes()); }
+    static bool supportsDevice(const cudaDeviceProp &prop) {
+        if (prop.major != 9 || prop.minor != 0 || prop.sharedMemPerBlockOptin < SMEM) return false;
+        return R == 1 ? prop.multiProcessorCount > 0 : prop.multiProcessorCount == EP_CTAS;
+    }
+    // One persistent CTA per visible SM. Check each local variant before a model
+    // commits to packed-only expert weights.
+    static bool configureLocalKernels() {
+        const auto resident = [](auto kernel) {
+            int blocks = 0;
+            constexpr int threads = fm::sm90_mxfp4_num_threads(true, true, 8);
+            if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess ||
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, SMEM) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            return blocks >= 1;
+        };
+        return resident(Decode::template kernel<8,8,true,true>()) &&
+               resident(Decode::template kernel<8,8,true,true,kFastllmMxfp4LocalMaxRows>()) &&
+               resident(Decode::template kernel<8,8,true,true,kFastllmMxfp4LocalMaxRows,true>());
+    }
     struct Descriptors { cute::TmaDescriptor a1, s1, out, a2, s2; };
     struct Layer : Base {
-        int rank;
+        int rank, gridCtas;
         void *workspace;
         std::array<int64_t, R> peers;
         Allocation gate, down, globals;
@@ -150,8 +203,13 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
             throw std::runtime_error("Invalid MXFP4 EP workspace");
         auto l = std::make_unique<Layer>();
         cudaDeviceProp prop{}; check(cudaGetDeviceProperties(&prop, l->device));
-        if (prop.major != 9 || prop.minor != 0 || prop.multiProcessorCount != SMS)
-            throw std::runtime_error("MXFP4 EP adapter requires H20 SM90/78 SMs");
+        if (!supportsDevice(prop))
+            throw std::runtime_error("Unsupported device for this SM90 MXFP4 MegaMoE grid");
+        if constexpr (R == 1) {
+            if (!configureLocalKernels())
+                throw std::runtime_error("SM90 TP-local MXFP4 requires a fully resident grid");
+        }
+        l->gridCtas = R == 1 ? prop.multiProcessorCount : EP_CTAS;
         l->rank = rank; l->workspace = workspace;
         for (int r = 0; r < R; ++r) l->peers[r] = (int64_t)peers[r];
         const size_t gateBytes = (size_t)(2 * I) * H / 32 * 17;
@@ -179,11 +237,8 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
         check(cudaStreamSynchronize(cudaStreamPerThread));
         auto decode = Decode::buffers(workspace);
         prepareDescriptors<DECODE_CAP>(l->decodeDescriptors[0], decode, 8);
-        check(cudaFuncSetAttribute(Decode::template kernel<8, 8, true, true>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
-        if constexpr (R == 1) {
-            check(cudaFuncSetAttribute(Decode::template kernel<8, 8, true, true, kFastllmMxfp4LocalMaxRows>(),
-                                       cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
-        } else {
+        if constexpr (R != 1) {
+            check(cudaFuncSetAttribute(Decode::template kernel<8, 8, true, true>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
             prepareDescriptors<DECODE_CAP>(l->decodeDescriptors[1], decode, DecodeBlock);
             prepareDescriptors<DECODE_CAP>(l->decodeDescriptors[2], decode, 64);
             auto prefill = Prefill::buffers((char *)workspace + Decode::bytes());
@@ -198,35 +253,41 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
         }
         return l.release();
     }
-    template<int CAP, int BM, int STAGES, bool SWAP, bool RS, int LocalRows = (R == 1 ? 1 : 0)>
+    template<int CAP, int BM, int STAGES, bool SWAP, bool RS, int LocalRows = (R == 1 ? 1 : 0), bool Grouped = false>
     static void launch(Layer &l, void *y, int rows, int di) {
         const size_t offset = CAP == DECODE_CAP ? 0 : Decode::bytes();
         const auto &d = (CAP == DECODE_CAP ? l.decodeDescriptors : l.prefillDescriptors)[di];
         auto peers = l.peers;
         for (auto &p : peers) p += offset;
         auto sym = fm::layout::SymBuffer<R>(peers, l.rank);
-        Plan<CAP>::template kernel<BM, STAGES, SWAP, RS, LocalRows>()<<<SMS, fm::sm90_mxfp4_num_threads(SWAP, RS, BM), SMEM, cudaStreamPerThread>>>(
+        Plan<CAP>::template kernel<BM, STAGES, SWAP, RS, LocalRows, Grouped>()<<<l.gridCtas, fm::sm90_mxfp4_num_threads(SWAP, RS, BM), SMEM, cudaStreamPerThread>>>(
             y, nullptr, rows, sym, d.a1, d.s1, d.out, d.a2, d.s2,
             (const uint8_t *)l.gate.p, (const uint8_t *)l.down.p,
             (const float *)l.globals.p, (const float *)l.globals.p + LE, nullptr);
     }
-    template<int CAP> static void runPlan(Layer &l, const void *x, void *y,
-            const int32_t *idx, const float *scores, int rows, int commonRows, const int *live) {
+    template<int CAP, class Routes = fastllm_ep8_deep_gemm::CopySelectedRoutes> static void runPlan(Layer &l, const void *x, void *y,
+            const int32_t *idx, const float *scores, int rows, int commonRows, const int *live, Routes routes = {}) {
         const size_t offset = CAP == DECODE_CAP ? 0 : Decode::bytes();
         auto b = Plan<CAP>::buffers((char *)l.workspace + offset);
         // Clear the entire selected arena's route table, including idle sources.
         constexpr int threads = H / 8;
         const int paddedRows = R == 1 ? rows : CAP;
         const int paddingBlocks = ((paddedRows - rows) * K + threads - 1) / threads;
+        constexpr bool grouped = std::is_same_v<Routes,SelectLocalRoutes>;
+        if constexpr (grouped) {
+            // Local TP does not use the EP exchange arenas.
+            routes.slots = static_cast<uint8_t *>(b.input_token_buffer.base);
+            routes.expertWeights = static_cast<float *>(b.input_sf_buffer.base);
+        }
         fastllm_ep8_deep_gemm::sm90_mega_moe_pre_dispatch_kernel<128, false, true,
-            R == 1 ? Plan<CAP>::SFPOOL : 1, R == 1 ? 8 : 1>
+            R == 1 ? Plan<CAP>::SFPOOL : 1, R == 1 && !grouped ? 8 : 1, Routes>
             <<<rows + paddingBlocks, threads, 0, cudaStreamPerThread>>>(
                 static_cast<const __nv_bfloat16 *>(x), idx, scores,
                 static_cast<__nv_fp8_e4m3 *>(R == 1 ? b.l1_token_buffer.base : b.input_token_buffer.base),
                 static_cast<float *>(R == 1 ? b.l1_sf_buffer.base : b.input_sf_buffer.base),
                 static_cast<int64_t *>(b.input_topk_idx_buffer.base),
                 static_cast<float *>(R == 1 ? b.l1_topk_weights_buffer.base : b.input_topk_weights_buffer.base),
-                rows, paddedRows, H, H / 128, K, 1.0f, live);
+                rows, paddedRows, H, H / 128, K, 1.0f, live, routes);
         // The fused combine writes commonRows via 16-byte-aligned TMA stores.
         // Stage short or unaligned output views to preserve their bounds.
         void *dst = y;
@@ -234,7 +295,9 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
             dst = static_cast<char *>(l.workspace) + offset + Plan<CAP>::outputOffset();
         const int routedRows = commonRows * R * K;
         if constexpr (R == 1) {
-            if (rows == 1) launch<CAP, 8, 8, true, true>(l, dst, rows, 0);
+            if constexpr (grouped)
+                launch<CAP, 8, 8, true, true, kFastllmMxfp4LocalMaxRows, true>(l, dst, rows, 0);
+            else if (rows == 1) launch<CAP, 8, 8, true, true>(l, dst, rows, 0);
             else launch<CAP, 8, 8, true, true, kFastllmMxfp4LocalMaxRows>(l, dst, rows, 0);
         } else if constexpr (CAP == DECODE_CAP) {
             // The cutoff is 24 routed rows per expert for both EP4 and EP8.
@@ -271,7 +334,13 @@ using LocalTPMega = Mega<1, 256, 8, 256>;
 extern "C" size_t fastllm_mxfp4_tp8_workspace_bytes(int device) {
     cudaDeviceProp prop{};
     check(cudaGetDeviceProperties(&prop, device));
-    return prop.major == 9 && prop.minor == 0 && prop.multiProcessorCount == SMS ? LocalTPMega::bytes() : 0;
+    if (!LocalTPMega::supportsDevice(prop)) return 0;
+    int owner;
+    check(cudaGetDevice(&owner));
+    if (owner != device) check(cudaSetDevice(device));
+    const bool resident = LocalTPMega::configureLocalKernels();
+    if (owner != device) check(cudaSetDevice(owner));
+    return resident ? LocalTPMega::bytes() : 0;
 }
 extern "C" int fastllm_mxfp4_tp8_validate(const void *const *gate, const void *const *down, int *shifts) {
     try {
@@ -373,6 +442,18 @@ extern "C" void *fastllm_mxfp4_ep_create_shape(const void *const *gate, const vo
 extern "C" void *fastllm_mxfp4_ep_create(const void *const *gate, const void *const *down,
         void *workspace, size_t bytes, const void *const *peers, int rank, int ranks) {
     return fastllm_mxfp4_ep_create_shape(gate, down, workspace, bytes, peers, rank, ranks, 256, 8);
+}
+extern "C" int fastllm_mxfp4_tp8_run_routed(void *handle, const void *x, void *y,
+        const float *probabilities, const float *bias, int rows) {
+    try {
+        if (!handle || !x || !y || !probabilities || !bias || rows < 1 || rows > kFastllmMxfp4LocalMaxRows)
+            throw std::runtime_error("Invalid TP-local routed MegaMoE inputs");
+        auto &l = *static_cast<LocalTPMega::Layer *>(handle);
+        int device; check(cudaGetDevice(&device));
+        if (device != l.device) throw std::runtime_error("MXFP4 TP device mismatch");
+        LocalTPMega::runPlan<DECODE_CAP>(l,x,y,nullptr,probabilities,rows,rows,nullptr,SelectLocalRoutes{bias});
+        return 1;
+    } catch (const std::exception &e) { error = e.what(); return 0; }
 }
 extern "C" int fastllm_mxfp4_ep_run(void *handle, const void *x, void *y, const int32_t *idx,
         const float *scores, int rows, int commonRows, const int *live) {

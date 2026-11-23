@@ -9,8 +9,20 @@
 
 namespace fastllm_ep8_deep_gemm {
 
+struct CopySelectedRoutes {
+    template<uint32_t Stride>
+    __device__ void write(uint32_t row, uint32_t k, const int32_t *ids, const float *weights,
+                          int64_t *outIds, float *outWeights, float scale) const {
+        if (threadIdx.x < k) {
+            const uint32_t slot = row * k + threadIdx.x;
+            outIds[slot] = ids[slot];
+            outWeights[slot * Stride] = weights[slot] * scale;
+        }
+    }
+};
+
 template <uint32_t kGroupSize, bool kUsePDL, bool kPowerOfTwoScale = false,
-          uint32_t kSfStride = 1, uint32_t kWeightStride = 1>
+          uint32_t kSfStride = 1, uint32_t kWeightStride = 1, class Routes = CopySelectedRoutes>
 __launch_bounds__(1024, 2)
 __global__ void sm90_mega_moe_pre_dispatch_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -26,7 +38,7 @@ __global__ void sm90_mega_moe_pre_dispatch_kernel(
     const uint32_t num_groups,
     const uint32_t top_k,
     const float routed_scaling_factor,
-    const int* __restrict__ live_lengths = nullptr) {
+    const int* __restrict__ live_lengths = nullptr, Routes routes = {}) {
     static_assert(kGroupSize == 128, "SM90 mega-moe pre-dispatch requires per-128 SF");
     constexpr uint32_t kVecElems = 8;  // 16-byte BF16 load per thread
     static_assert(kGroupSize % kVecElems == 0, "kGroupSize must be a multiple of 8");
@@ -106,11 +118,8 @@ __global__ void sm90_mega_moe_pre_dispatch_kernel(
             buf_x_sf[off] = raw_scale;
         }
 
-        if (tid < top_k) {
-            const uint32_t off = token_id * top_k + tid;
-            buf_topk_idx[off] = static_cast<int64_t>(topk_idx[off]);
-            buf_topk_weights[off * kWeightStride] = topk_weights[off] * routed_scaling_factor;
-        }
+        routes.template write<kWeightStride>(token_id, top_k, topk_idx, topk_weights,
+                buf_topk_idx, buf_topk_weights, routed_scaling_factor);
     } else {
         const uint32_t copy_bid = bid - num_tokens;
         const uint32_t pad_base = num_tokens * top_k;

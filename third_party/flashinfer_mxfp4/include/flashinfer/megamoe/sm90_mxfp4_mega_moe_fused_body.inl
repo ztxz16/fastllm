@@ -421,17 +421,62 @@ FI_MEGAMOE_STATIC_ASSERT(kNumLoaderWarpgroupRegisters * 128 +
 constexpr uint32_t kDispatchGridSyncIndex = 0;
 constexpr uint32_t kEpilogueGridSyncIndex = 1;
 
+// Local TP can put all eight verification tokens in one WGMMA M tile per
+// distinct expert. The route producer encodes slot+1 per expert and row.
+// The EP dispatch counters are unused here and hold the compact schedule.
+const auto* localSlotsByExpert = input_token_buffer.get_base_ptr<uint8_t>();
+const auto* localWeightsByExpert = input_sf_buffer.get_base_ptr<float>();
+if constexpr (kGroupLocalRows) {
+  static_assert(kLocalMaxRows == 8 && kNumExperts == 256 && kNumRanks == 1 && kNumTopk == 8);
+  if (threadIdx.x < 32) {
+    const uint64_t active = ~uint64_t(0) >> ((8 - localRows) * 8);
+    uint32_t count = 0;
+#pragma unroll
+    for (uint32_t first = 0; first < kNumExperts; first += 32) {
+      const uint32_t expert = first + lane_idx;
+      const uint64_t slots = reinterpret_cast<const uint64_t *>(localSlotsByExpert)[expert];
+      const uint32_t mask = __ballot_sync(0xffffffffu,(slots & active) != 0);
+      if (slots & active)
+        smem_expert_count[count + __popc(mask & ((1u << lane_idx)-1u))] = expert;
+      count += __popc(mask);
+    }
+    if (!lane_idx) smem_expert_count[64] = count;
+  }
+  __syncthreads();
+}
 const auto for_each_static_selected_block = [&](auto&& func) {
   if constexpr (kLocalSlots) {
     static_assert(kNumRanks == 1 && kSwapABRequested && !kUseInterleavedScheduler && BLOCK_M == 8);
-    // Pool block s belongs to top-k slot s at both projections. An inactive
-    // slot has no tasks and makes no contribution in the final reduction.
+    // Grouped verification owns one pool block per distinct expert.
     const auto visit = [&](auto phase, auto tiles, auto k_blocks) {
-      for (uint32_t tile = sm_idx; tile < localRows * kNumTopk * tiles; tile += kNumSMs) {
+      const uint32_t slots = kGroupLocalRows ? smem_expert_count[64] : localRows * kNumTopk;
+      uint32_t tile = sm_idx;
+      uint32_t stride = gridDim.x;
+      uint32_t prefix = 0;
+      if constexpr (kGroupLocalRows && decltype(phase)::value == sched::BlockPhase::Linear2) {
+        // A partial second gate/up wave leaves these CTAs with an extra
+        // K4096 tile. Give the other CTAs a head start on K256 down tiles
+        // for experts already produced, then resume grid-wide striping.
+        const uint32_t tailCTAs = slots * kNumRoutedL1BlockNs % gridDim.x;
+        if (slots * kNumRoutedL1BlockNs > gridDim.x && tailCTAs != 0) {
+          stride = gridDim.x - tailCTAs;
+          constexpr uint32_t downTilesPerEarlyCTA = 12;
+          prefix = stride * downTilesPerEarlyCTA;
+          tile = sm_idx < tailCTAs ? prefix + sm_idx : sm_idx - tailCTAs;
+        }
+      }
+      while (tile < slots * tiles) {
         const uint32_t slot = tile / tiles;
-        const int expert = static_cast<int>(__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + slot));
+        const int expert = kGroupLocalRows ? int(smem_expert_count[slot]) :
+            static_cast<int>(__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + slot));
         if (expert >= 0)
-          func(phase, static_cast<uint32_t>(expert), k_blocks, 0u, tile % tiles, slot, 1u);
+          func(phase, static_cast<uint32_t>(expert), k_blocks, 0u, tile % tiles, slot, kGroupLocalRows ? localRows : 1u);
+        if (tile < prefix) {
+          tile += stride;
+          if (tile >= prefix) tile = prefix + sm_idx;
+        } else {
+          tile += gridDim.x;
+        }
       }
     };
     visit(std::integral_constant<sched::BlockPhase, sched::BlockPhase::Linear1>{},
@@ -783,7 +828,7 @@ if (warp_idx < kNumDispatchWarps) {
 
       if (cute::elect_one_sync()) {
         if (has_valid_m) {
-          const uint32_t m_idx = kLocalSlots && !kBlockIsL2 ? pool_block_idx / kNumTopk : pool_block_idx * BLOCK_M;
+          const uint32_t m_idx = kLocalSlots && !kBlockIsL2 ? (kGroupLocalRows ? 0u : pool_block_idx / kNumTopk) : pool_block_idx * BLOCK_M;
           // The FP32 scale is on the inner TMA axis. Give each local input
           // an aligned tile of scales even though only row zero is consumed.
           const uint32_t sf_row = kLocalSlots && !kBlockIsL2 ? m_idx * BLOCK_M : m_idx;
@@ -1449,12 +1494,14 @@ if (warp_idx < kNumDispatchWarps) {
     // All L2 stores are local. Once the grid has published them, each warp
     // reduces a different slice of the output rows in original slot order.
     comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(workspace, sm_idx, epilogue_thread_idx,
-        [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); });
+        [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }, gridDim.x);
     if (epilogue_thread_idx == 0)
-      for (uint32_t slot = sm_idx; slot < localRows * kNumTopk; slot += kNumSMs)
+      for (uint32_t slot = sm_idx; slot < localRows * kNumTopk; slot += gridDim.x)
         *workspace.get_l2_arrival_mask_ptr(slot) = 0;
-    if (epilogue_thread_idx < 32) {
-      for (uint32_t vec = sm_idx * 32 + lane_idx; vec < localRows * (kHidden / 8); vec += kNumSMs * 32) {
+    constexpr uint32_t combineLanes = kGroupLocalRows ? 64 : 32;
+    if (epilogue_thread_idx < combineLanes) {
+      for (uint32_t vec = sm_idx * combineLanes + epilogue_thread_idx;
+           vec < localRows * (kHidden / 8); vec += gridDim.x * combineLanes) {
         const uint32_t row = kLocalMaxRows == 1 ? 0 : vec / (kHidden / 8);
         const uint32_t col = vec % (kHidden / 8);
         float2 sums[4] = {};

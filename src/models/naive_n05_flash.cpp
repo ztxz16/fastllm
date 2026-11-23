@@ -2709,7 +2709,7 @@ Data NaiveN05FlashModel::RunTarget(
             auto &executor = *(Executor *)GetExecutor();
             Data *dispatchScratch = nullptr;
             bool hasRouterProbabilities = false;
-            bool sharedRouting = false;
+            bool sharedRouting = false, localRouting = false;
             Data &routerBias = localWeight(prefix + ".mlp.gate.e_score_correction_bias");
             // Every local EP source needs the same arena capacity, even an
             // empty DP group. FP32 router input is dead before MoE dispatch.
@@ -2760,6 +2760,11 @@ Data NaiveN05FlashModel::RunTarget(
                             Linear(fp32Input, routerWeight, Data(), router);
                     }
                     sharedRouting = useSharedFlex && num_experts_per_tok == 8 && tpSharedFlex->CanRoute(length, router, routerBias);
+#ifdef FASTLLM_ENABLE_NAIVE_TP_MEGAMOE
+                    localRouting = tpLocalMega && verifying && hasRouterProbabilities && num_experts_per_tok == 8 &&
+                        norm_topk_prob && routed_scaling_factor == 1.f && routerBias.dataType == FLOAT32 &&
+                        router.dataType == FLOAT32 && router.dims.back() == 256;
+#endif
                     bool fusedRouter = false;
                     // Small decode/verify batches already include sigmoid in their shared
                     // router projection. Other multi-row paths fuse it with selection.
@@ -2775,7 +2780,7 @@ Data NaiveN05FlashModel::RunTarget(
                     }
                     if (!fusedRouter) {
                         if (!hasRouterProbabilities) Sigmoid(router, router);
-                        if (!sharedRouting) SelectExpert(router, expertIndex, expertScore, num_experts_per_tok,
+                        if (!sharedRouting && !localRouting) SelectExpert(router, expertIndex, expertScore, num_experts_per_tok,
                                      norm_topk_prob, routed_scaling_factor, &routerBias);
                     }
                     if (!decodeWorkspace && !hasRouterProbabilities) dispatchScratch = &routerInput;
@@ -2809,7 +2814,8 @@ Data NaiveN05FlashModel::RunTarget(
                        (verifying || (length == 1 && (decodeWorkspace || batchDecode || (!batch && pastLength > 0))))) {
                 // Each rank owns a column/row shard of all experts. The normal
                 // TP residual path below still reduces their partial outputs.
-                RunTPLocalMega(tpRank, layer, normed, expertIndex, expertScore, moeOutput);
+                RunTPLocalMega(tpRank, layer, normed, expertIndex, localRouting ? router : expertScore,
+                               moeOutput, localRouting ? &routerBias : nullptr);
 #endif
             } else if (tensorParallel && tpEp8MegaState) {
                 moeNormReady = FastllmCudaRunMimoEp8Mega(*tpEp8MegaState, tpRank, layer, normed,

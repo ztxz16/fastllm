@@ -372,11 +372,12 @@ std::vector<Data *> &NaiveN05FlashModel::StageTPLocalPrefill(int rank, int layer
 }
 
 void NaiveN05FlashModel::RunTPLocalMega(int rank, int layer, const Data &input, const Data &index,
-                                        const Data &score, Data &output) {
+                                        const Data &score, Data &output, const Data *routerBias) {
     const int rows = input.dims[0];
     AssertInFastLLM(rows > 0 && input.dataType == BFLOAT16 && input.dims == std::vector<int>({rows, 4096}) &&
-        index.dataType == INT32 && index.Count(0) == rows * 8 && index.cudaData &&
-        score.dataType == FLOAT32 && score.Count(0) == rows * 8 && score.cudaData,
+        (routerBias ? (routerBias->dataType == FLOAT32 && routerBias->Count(0) == 256 && routerBias->cudaData)
+                    : (index.dataType == INT32 && index.Count(0) == rows * 8 && index.cudaData)) &&
+        score.dataType == FLOAT32 && score.Count(0) == rows * (routerBias ? 256 : 8) && score.cudaData,
         "Unexpected TP-local MegaMoE decode inputs.");
     output.dataType = BFLOAT16;
     output.Resize({rows, 4096});
@@ -384,11 +385,16 @@ void NaiveN05FlashModel::RunTPLocalMega(int rank, int layer, const Data &input, 
     output.Allocate(false);
     for (int first = 0; first < rows; first += kFastllmMxfp4LocalMaxRows) {
         const int count = std::min(kFastllmMxfp4LocalMaxRows, rows - first);
-        if (!fastllm_mxfp4_ep_run(tpLocalMega->ranks[rank].layers[layer].get(),
-                static_cast<const uint16_t *>(input.cudaData) + (size_t)first * 4096,
-                static_cast<uint16_t *>(output.cudaData) + (size_t)first * 4096,
-                static_cast<const int32_t *>(index.cudaData) + first * 8,
-                static_cast<const float *>(score.cudaData) + first * 8, count, count, nullptr))
+        void *handle = tpLocalMega->ranks[rank].layers[layer].get();
+        const auto *x = static_cast<const uint16_t *>(input.cudaData) + (size_t)first * 4096;
+        auto *y = static_cast<uint16_t *>(output.cudaData) + (size_t)first * 4096;
+        const auto *p = static_cast<const float *>(score.cudaData);
+        const bool ok = routerBias
+            ? fastllm_mxfp4_tp8_run_routed(handle, x, y, p + first * 256,
+                                          static_cast<const float *>(routerBias->cudaData), count)
+            : fastllm_mxfp4_ep_run(handle, x, y, static_cast<const int32_t *>(index.cudaData) + first * 8,
+                                  p + first * 8, count, count, nullptr);
+        if (!ok)
             throw std::runtime_error(std::string("TP-local MegaMoE forward: ") + fastllm_mxfp4_ep_error());
     }
 }

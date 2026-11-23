@@ -730,7 +730,7 @@ namespace fastllm {
         bool TryPrepareTPLocalMega();
         std::vector<Data *> &StageTPLocalPrefill(int rank, int layer);
         void RunTPLocalMega(int rank, int layer, const Data &input, const Data &index,
-                            const Data &score, Data &output);
+                            const Data &score, Data &output, const Data *routerBias);
     };
 }
 #endif

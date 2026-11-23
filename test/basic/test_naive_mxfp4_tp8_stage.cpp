@@ -1,6 +1,7 @@
 #include "devices/cuda/fastllm-mxfp4-ep.h"
 #include <cuda_runtime_api.h>
 #include <array>
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
@@ -27,6 +28,58 @@ Bytes expert(int n, int k, int seed) {
     for (size_t i = values; i < bytes.size(); ++i) bytes[i] = uint8_t(115 + seed + (i % 12));
     return bytes;
 }
+void routedRows(void *layer) {
+    constexpr int hidden = 4096, experts = 256, top = 8;
+    std::vector<uint16_t> x(8 * hidden), expected(x.size()), actual(x.size());
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = uint16_t(0x3c40 + (i * 271 + i / hidden * 13) % 192 + ((i % 3) ? 0 : 0x8000));
+    std::vector<float> probabilities(8 * experts), bias(experts), scores(8 * top);
+    std::vector<int32_t> ids(8 * top);
+    auto in = allocate(x.size() * 2), out = allocate(x.size() * 2), baseline = allocate(x.size() * 2);
+    auto probs = allocate(probabilities.size() * 4), correction = allocate(experts * 4);
+    auto routes = allocate(ids.size() * 4), weights = allocate(scores.size() * 4);
+    check(cudaMemcpy(in.get(), x.data(), x.size() * 2, cudaMemcpyHostToDevice));
+    for (int e = 0; e < experts; ++e) bias[e] = (e % 3 - 1) * 0.001f;
+    check(cudaMemcpy(correction.get(), bias.data(), experts * 4, cudaMemcpyHostToDevice));
+    // Alternate shared, overlapping and disjoint routes while reusing the same
+    // arena. A shorter replay must not consume the preceding call's rows.
+    for (int shift : {0, 3, 8}) for (int rows : {8, 1, 7, 3, 2, 5, 4, 6}) {
+        std::fill(probabilities.begin(), probabilities.end(), 0.05f);
+        for (int r = 0; r < rows; ++r) {
+            float sum = 0.f;
+            for (int t = 0; t < top; ++t) {
+                int e = (251 + shift * r + t * 17) % experts;
+                float v = (16 - t) / 32.f;
+                probabilities[r * experts + e] = v;
+                ids[r * top + t] = e;
+                scores[r * top + t] = v;
+                sum += v;
+            }
+            for (int t = 0; t < top; ++t) scores[r * top + t] /= sum;
+        }
+        check(cudaMemcpy(probs.get(), probabilities.data(), rows * experts * 4, cudaMemcpyHostToDevice));
+        check(cudaMemcpy(routes.get(), ids.data(), rows * top * 4, cudaMemcpyHostToDevice));
+        check(cudaMemcpy(weights.get(), scores.data(), rows * top * 4, cudaMemcpyHostToDevice));
+        if (!fastllm_mxfp4_ep_run(layer, in.get(), baseline.get(),
+                static_cast<int32_t *>(routes.get()), static_cast<float *>(weights.get()), rows, rows, nullptr))
+            throw std::runtime_error(fastllm_mxfp4_ep_error());
+        check(cudaMemsetAsync(out.get(), 0x5a, x.size() * 2, cudaStreamPerThread));
+        if (!fastllm_mxfp4_tp8_run_routed(layer, in.get(), out.get(), static_cast<float *>(probs.get()),
+                static_cast<float *>(correction.get()), rows))
+            throw std::runtime_error(fastllm_mxfp4_ep_error());
+        check(cudaStreamSynchronize(cudaStreamPerThread));
+        check(cudaMemcpy(expected.data(), baseline.get(), rows * hidden * 2, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(actual.data(), out.get(), x.size() * 2, cudaMemcpyDeviceToHost));
+        for (int i = 0; i < rows * hidden; ++i) if (actual[i] != expected[i]) {
+            std::fprintf(stderr, "rows=%d shift=%d element=%d expected=%04x actual=%04x\n",
+                         rows,shift,i,expected[i],actual[i]);
+            throw std::runtime_error("routed expert output differs from explicit TopK");
+        }
+        for (int i = rows * hidden; i < int(x.size()); ++i) if (actual[i] != 0x5a5a)
+            throw std::runtime_error("routed expert output overwrote a padded row");
+    }
+}
+
 }
 
 int main() {
@@ -65,6 +118,7 @@ int main() {
             fastllm_mxfp4_tp8_create(gate.data(), down.data(), shifts.data(), workspace.get(), workspaceBytes),
             fastllm_mxfp4_ep_destroy);
         if (!layer) throw std::runtime_error(fastllm_mxfp4_ep_error());
+        routedRows(layer.get());
         inputs.clear();
         auto staging = allocate(experts * (reference[0].size() + reference[2].size()));
         if (!fastllm_mxfp4_tp8_restore(layer.get(), staging.get()))
