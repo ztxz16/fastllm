@@ -237,7 +237,7 @@ __device__ static void mlp_gate_pages(
   } else if (tid < 256) {
     const int g = lane >> 2, q = lane & 3;
     float accum[Chunks][4] = {};
-    if constexpr (Chunks > 1) {
+    if constexpr (!kLocalNorm) {
       if (lane == 0) {
 #pragma unroll
         for(int chunk=0;chunk<Chunks;++chunk)
@@ -269,7 +269,7 @@ __device__ static void mlp_gate_pages(
 #pragma unroll
           for (int chunk = 0; chunk < Chunks; ++chunk) {
             uint4 b;
-            if constexpr (Chunks == 1)
+            if constexpr (kLocalNorm)
               b = *reinterpret_cast<const uint4*>(x + mlp_input_index(g, page * kGuPageK + k));
             else
               b = mlp_load_normalized((chunk == 0 ? args : second[chunk-1]).resid_out + g * kMlpHidden + page * kGuPageK + k);

@@ -25,9 +25,10 @@ struct D12FinishCoefficients {
 constexpr int kD12FinishOffset = kWindow * kD12WeightStride * 2 + kShellWarps * 128 * sizeof(float);
 static_assert(kD12FinishOffset + sizeof(D12FinishCoefficients) <= kD12WeightOffset);
 static_assert(kThreads - kWindow * 32 == kHeadDim && kHeadDim == kKvRowsR);
+constexpr int kD12CompactOffset = (kD12FinishOffset + sizeof(D12FinishCoefficients) + 127) & ~127;
 struct FcCtxKvBody {
   struct InputMetadata { int rows,position,keep,window; float theta; };
-  template<bool PreparedInput = false, bool PrecomputedFc = false>
+  template<bool PreparedInput = false, bool PrecomputedFc = false, bool Compact = false>
   __device__ static void run(unsigned char* smem_raw,const FcCtxKvArgs& args,
       InputMetadata input = {8,0,0,1024,10000.f}, float fc_value = 0.f) {
     static_assert(kCtas == kCtasD2);
@@ -46,7 +47,7 @@ struct FcCtxKvBody {
     const int bucket = int(blockIdx.x) % kD12CtasPerSplit;
     const int k_begin = split * split_k;
     const int tid = int(threadIdx.x), row = tid / 32, lane = tid % 32;
-    auto* weights_s = reinterpret_cast<__nv_bfloat16*>(smem_raw + kD12WeightOffset);
+    auto* weights_s = reinterpret_cast<__nv_bfloat16*>(smem_raw + (Compact ? kD12CompactOffset : kD12WeightOffset));
     auto prefetch = [&] {
       // Stage KV weights after FC MMA; transport may progress during TP8/RMSNorm.
       // Each copy reads one aligned 16-byte K segment of an original weight row.
@@ -63,7 +64,15 @@ struct FcCtxKvBody {
       }
       cutlass::arch::cp_async_fence();
     };
-    FcCtxBody::run<true,PreparedInput,decltype(prefetch),PrecomputedFc>(smem_raw, args.fc, prefetch,input.rows,fc_value);
+    if constexpr (Compact) {
+      // Reuse the FC activation tile after the last FC reader retires.
+      auto deferred = [] {};
+      FcCtxBody::run<true,PreparedInput,decltype(deferred),PrecomputedFc>(smem_raw,args.fc,deferred,input.rows,fc_value);
+      __syncthreads();
+      prefetch();
+    } else {
+      FcCtxBody::run<true,PreparedInput,decltype(prefetch),PrecomputedFc>(smem_raw,args.fc,prefetch,input.rows,fc_value);
+    }
     auto* ctx_s = reinterpret_cast<__nv_bfloat16*>(smem_raw);
     auto* finish = reinterpret_cast<D12FinishCoefficients*>(smem_raw + kD12FinishOffset);
     // These four warps do not normalize query rows. Immutable finish inputs

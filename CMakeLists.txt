@@ -1065,22 +1065,6 @@ if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
     set_property(SOURCE src/models/naive_n05_flash.cpp src/devices/multicuda/fastllm-custom-allreduce.cu
         APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_DSA_FUSED)
     list(APPEND FASTLLM_NAIVE_FLEX_OBJECTS $<TARGET_OBJECTS:fastllm_naive_dsa_fused>)
-    add_library(fastllm_draft_fused OBJECT src/devices/cuda/models/naive-n05-draft-fused.cu)
-    set_target_properties(fastllm_draft_fused PROPERTIES
-        CUDA_ARCHITECTURES OFF CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
-    target_include_directories(fastllm_draft_fused BEFORE PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/naivert_draft/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/devices/cuda"
-        "${FASTLLM_CUTLASS_DIR}/include")
-    target_compile_options(fastllm_draft_fused PRIVATE
-        "--generate-code=arch=compute_103a,code=sm_103a" "--expt-relaxed-constexpr"
-        "--ftz=false" "--prec-div=true" "--prec-sqrt=true")
-    target_compile_definitions(fastllm_draft_fused PRIVATE
-        NAIVERT_SM_COUNT=148 NAIVERT_TP_RANKS=8 NAIVERT_HIDDEN=4096
-        NAIVERT_VOCAB_SHARD=19072 NAIVERT_NORM_EPS=1e-05)
-    set_property(SOURCE src/models/naive_n05_draft.cpp src/models/naive_n05_tp.cpp
-        APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DRAFT_FUSED)
-    list(APPEND FASTLLM_NAIVE_FLEX_OBJECTS $<TARGET_OBJECTS:fastllm_draft_fused>)
     add_library(fastllm_shared_flex_sm103 OBJECT
         src/devices/cuda/moe/fastllm-shared-flex-ep.cu
         src/devices/cuda/moe/fastllm-shared-flex-tp.cu)
@@ -1094,6 +1078,33 @@ if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
     target_compile_definitions(fastllm_shared_flex_sm103 PRIVATE FM_RELAXED_MAILBOX=1)
     list(APPEND FASTLLM_NAIVE_FLEX_OBJECTS $<TARGET_OBJECTS:fastllm_shared_flex_sm103>)
     message(STATUS "Naive FlexMoE SM103 TP8: built-in, opt-in at runtime")
+endif()
+
+if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS OR FASTLLM_NAIVE_SM90_ENABLED)
+    add_library(fastllm_draft_fused OBJECT src/devices/cuda/models/naive-n05-draft-fused.cu)
+    set_target_properties(fastllm_draft_fused PROPERTIES
+        CUDA_ARCHITECTURES OFF CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(fastllm_draft_fused BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/naivert_draft/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/devices/cuda"
+        "${FASTLLM_CUTLASS_DIR}/include")
+    target_compile_options(fastllm_draft_fused PRIVATE
+        "--expt-relaxed-constexpr"
+        "--ftz=false" "--prec-div=true" "--prec-sqrt=true")
+    if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
+        target_compile_options(fastllm_draft_fused PRIVATE "--generate-code=arch=compute_103a,code=sm_103a")
+        target_compile_definitions(fastllm_draft_fused PRIVATE FASTLLM_DRAFT_HAS_SM103)
+    endif()
+    if (FASTLLM_NAIVE_SM90_ENABLED)
+        target_compile_options(fastllm_draft_fused PRIVATE "--generate-code=arch=compute_90a,code=sm_90a")
+        target_compile_definitions(fastllm_draft_fused PRIVATE FASTLLM_DRAFT_HAS_SM90)
+    endif()
+    target_compile_definitions(fastllm_draft_fused PRIVATE
+        NAIVERT_SM_COUNT=148 NAIVERT_TP_RANKS=8 NAIVERT_HIDDEN=4096
+        NAIVERT_VOCAB_SHARD=19072 NAIVERT_NORM_EPS=1e-05)
+    set_property(SOURCE src/models/naive_n05_draft.cpp src/models/naive_n05_tp.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DRAFT_FUSED)
+    list(APPEND FASTLLM_NAIVE_FLEX_OBJECTS $<TARGET_OBJECTS:fastllm_draft_fused>)
 endif()
 
 if (FASTLLM_GLM53_FLASHINFER_SM120_ENABLED)
@@ -1176,7 +1187,7 @@ endif()
 if (FASTLLM_MIMO_EP8_MEGA_ENABLED)
     target_link_libraries(fastllm INTERFACE ${FASTLLM_MIMO_EP8_MEGA_OBJECTS})
 endif()
-if (TARGET fastllm_naive_flex_sm103)
+if (FASTLLM_NAIVE_FLEX_OBJECTS)
     target_link_libraries(fastllm INTERFACE ${FASTLLM_NAIVE_FLEX_OBJECTS})
 endif()
 if (FASTLLM_CUDA_SM90_SOURCES)
