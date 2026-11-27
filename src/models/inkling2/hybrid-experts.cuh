@@ -131,7 +131,8 @@ void hostProjection(const Projection &w, const std::vector<CpuExpertGroup> &grou
 // The same two indexed MergeMOE projections serve permanent and replaceable slots.
 // Slot pointers are immutable; readers wait for the latest publication for their layer.
 struct HybridExpertRecords {
-    int count = 0, resident = 0;
+    struct Slots { int base, resident, staging; };
+    const int count, resident, slotBase;
     size_t gateBytes = 0, stride = 0;
     Buffer<uint8_t> data;
     Buffer<uint8_t *> weights;
@@ -142,9 +143,10 @@ struct HybridExpertRecords {
     cudaEvent_t start = nullptr, middle = nullptr, done = nullptr;
     cuda::HybridMoeAdmissions::Publication publication;
     static int permanentSlots(int slots) { return slots - std::min(16, std::max(1, slots / 8)); }
-    HybridExpertRecords(int slots, int experts, const Projection &gate, const Projection &down) : count(slots) {
+    HybridExpertRecords(Slots layout, const Projection &gate, const Projection &down)
+        : count(layout.resident + layout.staging), resident(layout.resident), slotBase(layout.base) {
+        const int slots = count;
         if (!slots) return;
-        resident = slots == experts ? slots : permanentSlots(slots);
         gateBytes = gate.recordBytes;
         stride = gateBytes + down.recordBytes;
         data = Buffer<uint8_t>(size_t(slots) * stride);
@@ -173,8 +175,8 @@ struct HybridExpertRecords {
             view.downScales = scales.p + slots;
         }
         staging.keys.assign(count - resident, -1);
-        if (slots == experts) {
-            for (int i = 0; i < experts; ++i) upload(i, i, gate, down);
+        if (!layout.staging) {
+            for (int i = 0; i < slots; ++i) upload(i, i, gate, down);
         }
     }
     void project(const Projection &w, bool gateUp, float *input, const int *slots, float *out,
@@ -256,7 +258,8 @@ struct PrefillExpertUploads {
 struct HybridCacheCycle final : ExpertCacheCycle {
     struct Layer { HybridExpertRecords &records; const Projection &gate, &down; };
     std::vector<Layer> layers;
-    const int experts, resident;
+    const int experts;
+    const std::vector<HybridExpertRecords::Slots> layout;
     MoeFrequencyPolicy policy;
     cuda::HybridMoeAdmissions admissions;
     PrefillExpertUploads prefillUploads;
@@ -271,19 +274,24 @@ struct HybridCacheCycle final : ExpertCacheCycle {
         std::iota(ids.begin(), ids.end(), 0);
         return repeat(ids, each);
     }
-    HybridCacheCycle(const std::vector<uint64_t> &bytes, int experts, int slots)
-        : experts(experts), resident(HybridExpertRecords::permanentSlots(slots)),
-          policy(partitions(bytes.size(), experts), partitions(bytes.size(), resident),
+    static std::vector<int> slotPartitions(const std::vector<HybridExpertRecords::Slots> &layout) {
+        std::vector<int> ids;
+        for (size_t i = 0; i < layout.size(); ++i) ids.insert(ids.end(), layout[i].resident, int(i));
+        return ids;
+    }
+    HybridCacheCycle(const std::vector<uint64_t> &bytes, int experts, std::vector<HybridExpertRecords::Slots> slots)
+        : experts(experts), layout(std::move(slots)),
+          policy(partitions(bytes.size(), experts), slotPartitions(layout),
                  bytes.size(), GetMoeCacheConfig(), repeat(bytes, experts)) {}
     cuda::HybridMoeAdmissions::Publication &uploadAdmission(MoeFrequencyPolicy::Admission a,
             cudaStream_t stream, cuda::ImmutableHostUploadRing *ring = nullptr) {
         const int index = a.key / experts;
         auto &layer = layers.at(index);
-        layer.records.admit(a.key % experts, a.slot - index * resident, layer.gate, layer.down, stream, ring);
+        layer.records.admit(a.key % experts, a.slot - layer.records.slotBase, layer.gate, layer.down, stream, ring);
         return layer.records.publication;
     }
     std::shared_ptr<CudaWorkspace> borrowPrefillWorkspace(size_t bytes, int keep) override {
-        if (!bytes || resident <= keep) return {};
+        if (!bytes) return {};
         // The decoder mutex serializes forwards. The staging suffix stays writable
         // throughout prefill. Prefer wide records so large temporaries fit one region.
         std::vector<int> order(layers.size());
@@ -296,12 +304,13 @@ struct HybridCacheCycle final : ExpertCacheCycle {
         size_t capacity = 0;
         for (int layer : order) {
             auto &records = layers[layer].records;
-            if (records.stride % 256) continue; // CudaWorkspace region alignment
+            const int resident = records.resident;
+            if (resident <= keep || records.stride % 256) continue; // CudaWorkspace region alignment
             const int count = std::min<size_t>(resident - keep, 1 + (bytes - capacity - 1) / records.stride);
             const int first = resident - count;
             const size_t size = size_t(count) * records.stride;
             regions.push_back({records.data.p + size_t(first) * records.stride, size});
-            spans.emplace_back(layer * resident + first, (layer + 1) * resident);
+            spans.emplace_back(records.slotBase + first, records.slotBase + resident);
             records.publication.wait(cudaStreamPerThread, false);
             capacity += size;
             if (capacity >= bytes) break;
@@ -326,22 +335,53 @@ struct HybridCacheCycle final : ExpertCacheCycle {
     }
 };
 
-// Reserve the same number of slots per host layer, charging each format's actual payload.
+// A retained expert can avoid one upload per visit. Redistribute equal-sized
+// records, preserving the byte budget, decode floor and staging capacity.
+static std::vector<HybridExpertRecords::Slots> planHostSlots(const std::vector<uint64_t> &bytes,
+        const std::vector<int> &visits, int slots, int experts, int topK) {
+    const int resident = HybridExpertRecords::permanentSlots(slots), staging = slots - resident;
+    const int floor = std::min(topK, resident);
+    std::vector<HybridExpertRecords::Slots> layout(bytes.size(), {0, floor, staging});
+    std::map<uint64_t, std::vector<int>> bySize;
+    for (int i = 0; i < int(bytes.size()); ++i) bySize[bytes[i]].push_back(i);
+    for (auto &entry : bySize) {
+        auto &layers = entry.second;
+        std::stable_sort(layers.begin(), layers.end(), [&](int a, int b) { return visits[a] > visits[b]; });
+        int remaining = int(layers.size()) * (resident - floor);
+        for (size_t i = 0; remaining && i < layers.size();) {
+            size_t end = i + 1;
+            while (end < layers.size() && visits[layers[end]] == visits[layers[i]]) ++end;
+            const int count = int(end - i);
+            const int share = std::min(remaining, count * (experts - staging - floor));
+            for (size_t j = i; j < end; ++j)
+                layout[layers[j]].resident += share / count + (int(j - i) < share % count);
+            remaining -= share;
+            i = end;
+        }
+    }
+    int base = 0;
+    for (auto &layer : layout) { layer.base = base; base += layer.resident; }
+    return layout;
+}
 std::unique_ptr<HybridCacheCycle> planHybridCache(const Config &c, const Placement &p,
         const std::map<std::string, TensorRange> &files, int &slots) {
     std::vector<uint64_t> recordBytes;
+    std::vector<int> allVisits(c.layers), hostVisits;
+    for (int layer : c.visits) ++allVisits.at(layer);
     for (int i = 0; i < c.layers; ++i) {
         if (p.experts[i] == ExpertDevice::Cuda) continue;
         const auto prefix = "model.llm.layers." + std::to_string(i) + ".mlp.experts.";
+        hostVisits.push_back(allVisits[i]);
         recordBytes.push_back(Projection::hostBytes(files.at(prefix + "w13_weight"), 2 * c.intermediate, c.hidden)
                             + Projection::hostBytes(files.at(prefix + "w2_weight"), c.hidden, c.intermediate));
     }
     const uint64_t bytes = std::accumulate(recordBytes.begin(), recordBytes.end(), uint64_t{0});
     slots = int(std::min<uint64_t>(c.experts, GetMoeCudaCacheDeviceBytes(p.gpu) / bytes));
-    printf("[Inkling] hybrid expert cache: %d/%d slots per host layer, %.1f MiB including staging\n",
+    printf("[Inkling] hybrid expert cache: %d/%d slots per host layer on average, %.1f MiB including staging\n",
            slots, c.experts, double(bytes * slots) / (1024 * 1024));
     if (!slots || slots == c.experts) return nullptr;
-    return std::make_unique<HybridCacheCycle>(recordBytes, c.experts, slots);
+    return std::make_unique<HybridCacheCycle>(recordBytes, c.experts,
+        planHostSlots(recordBytes, hostVisits, slots, c.experts, c.topK));
 }
 
 __global__ void gatherExpertRows(const float *input, const float *scores, const int *order, float *packed,
@@ -546,7 +586,7 @@ class HostExperts final : public RoutedExperts {
                     cache.admit(e, slot, gate, down, cudaStreamPerThread);
                     cache.staging.keys[0] = e;
                 }
-            } else if (policy) slot -= layer * cache.resident;
+            } else if (policy) slot -= cache.slotBase;
             const int group = int(plan.grouped[e].size());
             const uint8_t *record = cache.data.p + size_t(slot) * cache.stride;
             const float gateScale = factored ? gate.hostOuter[e] : 1.f;
@@ -588,7 +628,7 @@ class HostExperts final : public RoutedExperts {
         Buffer<int> ids(routes);
         Matrix scores(rows, top);
         select(c, routeLogits(x, routerWeight), bias, ids, scores);
-        if (cache.count == c.experts) {
+        if (cache.resident == c.experts) {
             Matrix input = prepareInput(x), pair(routes, 2 * inter), mid(routes, inter);
             projectSlots(rows, top, input.p, ids.p, scores.p, result, pair, mid);
             return;
@@ -603,7 +643,7 @@ class HostExperts final : public RoutedExperts {
         check(cudaMemcpy(hostIds.data(), ids.p, routes * sizeof(int), cudaMemcpyDeviceToHost));
         auto &timing = cache.timing;
         auto *frequency = cycle ? &cycle->policy : nullptr;
-        const int keyBase = layer * c.experts, slotBase = layer * cache.resident;
+        const int keyBase = layer * c.experts, slotBase = cache.slotBase;
         HybridMoeRoutes plan(hostIds, c.experts, rows, keyBase, prefill, frequency, timing,
                              cache.count - cache.resident);
         const auto &misses = plan.misses;
@@ -701,7 +741,9 @@ public:
     HostExperts(const std::map<std::string, TensorRange> &files, const std::string &name, const Config &c,
                 ExpertDevice where, ExpertLoadContext &topology, const Data &router, int slots, HybridCacheCycle *cycle,
                 std::shared_ptr<HybridGraphStorage> storage)
-        : RoutedExperts(files, name, c, where, topology, router), graphStorage(std::move(storage)), cache(slots, c.experts, gate, down), cycle(cycle) {
+        : RoutedExperts(files, name, c, where, topology, router), graphStorage(std::move(storage)),
+          cache(cycle ? cycle->layout.at(cycle->layers.size()) : HybridExpertRecords::Slots{0, slots, 0}, gate, down),
+          cycle(cycle) {
         if (cycle) {
             cycle->admissions.attach(cache.publication);
             layer = cycle->layers.size();
