@@ -200,6 +200,9 @@ static void TestGroupedGemvExact(int groups, int columns, int outputs, int token
             Cuda(cudaMemcpy(groupedInput.cudaData,groupValues.data(),groupValues.size()*sizeof(T),cudaMemcpyHostToDevice));
             Data w;
             w.FakeFrom(weight, g*groupBytes); w.ggmlType=GGML_TYPE_Q5_K; w.dims={outputs,columns};
+            // Compare the grouped GEMV to independent MMVQs. Ordinary Linear
+            // can otherwise select MMQ on Blackwell even for eight tokens.
+            w.forceGGUFFp32Dequant = true;
             Cuda(cudaMemset(reference.cudaData,0x5a,reference.GetBytes()));
             if constexpr (std::is_same<T,float>::value)
                 Check(FastllmCudaMatMulFloatGGUF(groupedInput,w,bias,reference,tokens,columns,outputs), "ordinary GEMV");
@@ -280,6 +283,8 @@ int main() {
         const int savedThreshold = fastllm::FastllmCudaGetLinearExactBatchThreshold();
         // Explicit exact-batch mode retains the single-token reduction tree.
         fastllm::FastllmCudaSetLinearExactBatchThreshold(9);
+        TestQuantizedBatchExact<float>(8,256,129);
+        TestQuantizedBatchExact<__nv_bfloat16,GGML_TYPE_Q5_K>(4,1280,5120);
         for (int rows : {1,2,3,4,5,6,7,8}) for (int columns : {256,768,5120}) for (int outputs : {129,512,1280}) {
             TestQuantizedBatchExact<half>(rows,columns,outputs);
             TestQuantizedBatchExact<__nv_bfloat16>(rows,columns,outputs);
@@ -301,6 +306,11 @@ int main() {
                 TestGroupedGemvExact<half>(3, columns, 2049, tokens);
                 TestGroupedGemvExact<__nv_bfloat16>(3, columns, 2049, tokens);
             }
+        }
+        if (prop.major >= 12) {
+            // At the threshold itself, ordinary Blackwell MMQ is still eligible.
+            fastllm::FastllmCudaSetLinearExactBatchThreshold(8);
+            Test<half>(8,256,129);
         }
         fastllm::FastllmCudaSetLinearExactBatchThreshold(savedThreshold);
         for (int tokens : {1,2,3,4,5,6,7,8}) for (int groups : {1,3,8}) {

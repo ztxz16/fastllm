@@ -9,6 +9,7 @@ namespace fastllm_gguf_mmq {
 #include "mmq.cuh"
 #include "../moe/fastllm-moe-gguf-q8.cuh"
 
+constexpr int kMaxMmvqRows = 8;
 constexpr int kBlackwellMinMmqRows = 8;
 constexpr int kDefaultMinMmqRows = 9;
 constexpr size_t kMmqBufferBytes = size_t(128) * 1024 * 1024;
@@ -33,7 +34,7 @@ static bool is_extended_mmvq_type(ggml_type type) {
 // Check the actual weight block size, not only the Q8 activation block.
 // The caller must first establish that the type has an implemented kernel.
 static bool supports_mmvq_shape(ggml_type type, int rows, int columns, int output_rows) {
-    return rows > 0 && rows <= 8 && columns > 0 &&
+    return rows > 0 && rows <= kMaxMmvqRows && columns > 0 &&
            columns % ggml_blck_size(type) == 0 && output_rows > 0;
 }
 
@@ -336,6 +337,10 @@ static bool matmul_shared(
         const ggml_type *types, const int *widths, int jobs,
         int rows, int cols, cudaStream_t stream) {
     if (jobs <= 0 || rows <= 0 || cols <= 0) return false;
+    // Exact batches use MMVQ's single-token reduction order.
+    if (rows <= kMaxMmvqRows && rows < fastllm::FastllmCudaGetLinearExactBatchThreshold()) {
+        return false;
+    }
     const int device = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[device].cc;
     if (!int8_mma_available(cc)) return false;
@@ -349,7 +354,7 @@ static bool matmul_shared(
             (cols % MMQ_ITER_K && type != GGML_TYPE_Q2_0 && type != GGML_TYPE_IQ4_NL)) return false;
         smallQ5[j] = std::is_same_v<InputType, __nv_bfloat16> &&
             std::is_same_v<OutputType, __nv_bfloat16> && type == GGML_TYPE_Q5_K &&
-            rows >= 4 && rows <= 8 && cols >= 1280 && widths[j] >= (rows == 4 ? 5120 : 4096);
+            rows >= 4 && rows <= kMaxMmvqRows && cols >= 1280 && widths[j] >= (rows == 4 ? 5120 : 4096);
         const int minimum = smallQ5[j] ? 4 :
             (cc >= 1200 ? kBlackwellMinMmqRows : kDefaultMinMmqRows);
         if (rows < minimum) return false;
