@@ -64,6 +64,14 @@ cudaError_t project(const CudaMarlinMxfp8Weights &weights, const Buffers &buf, i
     auto *sf = buf.weight + size_t(n) * k * groups;
     unpackMxfp8Weights<<<dim3(k / 128, n / 64, groups), 256, 0, stream>>>(
         weights, reinterpret_cast<uint32_t *>(buf.weight), sf, n, k);
+    auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    return projectPacked(buf, offsets, n, k, groups, sms, stream);
+}
+
+cudaError_t projectPacked(const Buffers &buf, int *offsets, int n, int k,
+                          int groups, int sms, cudaStream_t stream) {
+    auto *sf = buf.weight + size_t(n) * k * groups;
     Metadata meta(buf.metadata, groups);
     flashinfer::group_gemm::compute_sm120_cutlass_nvfp4_group_gemm_args<
         false, 32, Mainloop::Sm1xxBlkScaledConfig>

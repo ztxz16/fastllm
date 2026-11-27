@@ -33,24 +33,33 @@ using BlockMma = cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cute::float_e2m1_
                                                                cute::float_ue4m3_t, 16>;
 #endif
 
-static __global__ void pack(const uint32_t *raw, const uint32_t *scale, uint4 *dst, uint32_t *sf, int n, int k,
-                            bool interleaved) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (n / 16) * (k / 64) * 32) return;
+struct RowMajorFp4 {
+    const uint32_t *codes, *scales;
+    __device__ uint32_t word(size_t i) const { return codes[i]; }
+    __device__ uint32_t factors(size_t i) const { return scales[i]; }
+};
+template<class Source>
+static __device__ void packWeightTile(Source src, uint4 *dst, uint32_t *sf, int n, int k, bool interleaved, int i) {
     const int tile = i / 32, lane = i % 32, band = tile % (k / 64);
     const int row = tile / (k / 64) * 16 + lane / 4;
     const int r0 = interleaved ? (row % (n / 2)) * 2 + row / (n / 2) : row;
     const int r1 = interleaved ? ((row + 8) % (n / 2)) * 2 + (row + 8) / (n / 2) : row + 8;
     const int col = band * 8 + lane % 4;
-    const uint32_t s0 = scale[size_t(r0) * (k / 64) + band], s1 = scale[size_t(r1) * (k / 64) + band];
+    const uint32_t s0 = src.factors(size_t(r0) * (k / 64) + band), s1 = src.factors(size_t(r1) * (k / 64) + band);
     // MMA accepts unsigned scales. Move any E4M3 sign to its sixteen codes.
     const int shift = 8 * ((lane % 4) / 2) + 7;
     auto signMask = [](uint32_t s, int bit) { return ((s >> bit) & 1u) * 0x88888888u; };
-    dst[i] = make_uint4(raw[size_t(r0) * (k / 8) + col] ^ signMask(s0, shift),
-                        raw[size_t(r1) * (k / 8) + col] ^ signMask(s1, shift),
-                        raw[size_t(r0) * (k / 8) + col + 4] ^ signMask(s0, shift + 16),
-                        raw[size_t(r1) * (k / 8) + col + 4] ^ signMask(s1, shift + 16));
+    dst[i] = make_uint4(src.word(size_t(r0) * (k / 8) + col) ^ signMask(s0, shift),
+                        src.word(size_t(r1) * (k / 8) + col) ^ signMask(s1, shift),
+                        src.word(size_t(r0) * (k / 8) + col + 4) ^ signMask(s0, shift + 16),
+                        src.word(size_t(r1) * (k / 8) + col + 4) ^ signMask(s1, shift + 16));
     if (lane % 4 < 2) sf[tile * 16 + lane / 4 * 2 + lane % 4] = (lane % 4 ? s1 : s0) & 0x7f7f7f7fu;
+}
+static __global__ void pack(const uint32_t *raw, const uint32_t *scale, uint4 *dst, uint32_t *sf, int n, int k,
+                            bool interleaved) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (n / 16) * (k / 64) * 32)
+        packWeightTile(RowMajorFp4{raw, scale}, dst, sf, n, k, interleaved, i);
 }
 template <int Rows> struct RouteGroup {
     int expert, count, first, routes[Rows];
