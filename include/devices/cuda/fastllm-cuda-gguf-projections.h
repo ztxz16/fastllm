@@ -12,6 +12,10 @@ class Data;
 std::size_t FastllmCudaQ8ProjectionScratchBytes(int rows, int columns);
 void FastllmCudaProjectQ8_0(const float *input, const void *weight, float *output, void *scratch,
                             int rows, int columns, int outputs);
+// Only for callers that immediately round the intermediate to BF16. Uses the
+// same caller-owned workspace as ProjectQ8_0. False leaves the output untouched.
+bool FastllmCudaTryQ8ProjectionForBF16(const float *input, const void *weight, float *output,
+                                      void *scratch, int rows, int columns, int outputs);
 
 // Resident, bias-free FP16/BF16 projections of the same input.
 // Any number of projections >= 2 may share the call-local Q8 workspace.
