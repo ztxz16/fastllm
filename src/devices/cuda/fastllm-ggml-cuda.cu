@@ -458,13 +458,20 @@ bool FastllmCudaGGUFSingleExpertProjection(int type, const uint8_t *weights, con
 void FastllmCudaProjectQ8_0(const float *input, const void *weight, float *output, void *scratch,
                             int rows, int columns, int outputs) {
     auto q = static_cast<block_q8_1 *>(scratch);
-    ggml_backend_cuda_context ctx;
-    quantize_row_q8_1_cuda(input, q, columns, rows, 1, columns, GGML_TYPE_Q8_1, cudaStreamPerThread);
-    for (int row = 0; row < rows; row += MMVQ_MAX_BATCH_SIZE) {
+    const size_t blocksPerRow = columns / QK8_1;
+    // The quantizer maps rows to grid.y, which is limited to 65535.
+    for (int first = 0; first < rows; ) {
+        const int count = std::min(rows - first, 65535);
+        quantize_row_q8_1_cuda(input + size_t(first) * columns, q + first * blocksPerRow,
+                               columns, count, 1, columns, GGML_TYPE_Q8_1, cudaStreamPerThread);
+        first += count;
+    }
+    for (int row = 0; row < rows; ) {
         const int n = std::min(rows - row, int(MMVQ_MAX_BATCH_SIZE));
-        ggml_cuda_op_mul_mat_vec_q_impl(ctx, GGML_TYPE_Q8_0, columns, outputs, 1, 0, 0, 0, 0,
-            static_cast<const char *>(weight), reinterpret_cast<const char *>(q + size_t(row) * (columns / QK8_1)),
-            output + size_t(row) * outputs, nullptr, 0, outputs, n, columns, cudaStreamPerThread);
+        mul_mat_vec_q_cuda<GGML_TYPE_Q8_0>(weight, q + row * blocksPerRow,
+            output + size_t(row) * outputs, nullptr, columns, outputs, columns, n, outputs,
+            1, 0, 0, 0, 0, cudaStreamPerThread);
+        row += n;
     }
 }
 
