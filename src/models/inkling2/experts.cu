@@ -915,9 +915,7 @@ struct Projection {
     int rows, cols, group;
     bool fp4;
     std::vector<float> hostOuter;
-#ifdef FASTLLM_INKLING_GROUPED_SM75
     bool exactHalfWeights = false;
-#endif
     ExpertDevice device;
     std::vector<std::unique_ptr<Data>> resident;
 #ifdef __linux__
@@ -1035,12 +1033,14 @@ struct Projection {
         }
         auto raw = readRange<uint8_t>(weight, {e, r, fp4 ? c / 2 : c}, fp4 ? "U8" : "F8_E4M3");
         auto scale = readRange<uint8_t>(files.at(name + "_scale"), {e, r, c / group}, fp4 ? "F8_E4M3" : "U8");
+        bool checkHalfWeights = where != ExpertDevice::Cuda && topology.stagePromptWeights;
 #ifdef FASTLLM_INKLING_GROUPED_SM75
-        if (where == ExpertDevice::Cuda && !fp4 && FastllmCudaRuntimeArch() == 75) {
+        checkHalfWeights |= where == ExpertDevice::Cuda && FastllmCudaRuntimeArch() == 75;
+#endif
+        if (!fp4 && checkHalfWeights) {
             // Every finite E4M3 value times 2^exp fits FP16 exactly for -15 <= exp <= 7.
             exactHalfWeights = std::all_of(scale.begin(), scale.end(), [](uint8_t x) { return x >= 112 && x <= 134; });
         }
-#endif
         std::vector<float> outer(e, 1);
         if (fp4) {
             outer = readRange<float>(files.at(name + "_amax"), {e}, "F32");
@@ -1865,10 +1865,7 @@ ExpertLayers loadExperts(const Config &c, const Placement &p, const std::map<std
         if (std::find(p.experts.begin(), p.experts.end(), ExpertDevice::Numa) != p.experts.end())
             topology.enableNuma();
         cache = planHybridCache(c, p, files, hostSlots);
-#if defined(FASTLLM_INKLING_GROUPED_SM120) && defined(__linux__)
-        topology.stagePromptWeights = cache && hostSlots > 1 && topology.nativeFp4 && c.topK == 8 &&
-                                      c.hidden % 128 == 0 && c.intermediate % 128 == 0;
-#endif
+        topology.stagePromptWeights = cache && hostSlots > 1;
         if (hostSlots < c.experts) graphStorage = std::make_shared<HybridGraphStorage>();
     }
     for (int i = 0; i < c.layers; ++i) {
@@ -1891,8 +1888,9 @@ ExpertLayers loadExperts(const Config &c, const Placement &p, const std::map<std
             experts.layers.push_back(std::make_unique<HostExperts>(files, prefix, c, p.experts[i], topology, router,
                                                                    hostSlots, cache.get(), graphStorage));
     }
-#if defined(FASTLLM_INKLING_GROUPED_SM120) && defined(__linux__)
-    if (topology.stagePromptWeights) cache->preparePromptDma();
+#ifdef __linux__
+    if (topology.stagePromptWeights) cache->preparePromptDma(topology.nativeFp4 && c.topK == 8 &&
+            c.hidden % 128 == 0 && c.intermediate % 128 == 0);
 #endif
     experts.cache = std::move(cache);
     return experts;

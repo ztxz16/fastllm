@@ -6,6 +6,7 @@ struct PromptSlot {
     int rawPadding = 0;
 };
 
+#ifdef FASTLLM_INKLING_GROUPED_SM120
 struct CachedFp4Blocks {
     const uint32_t *blocks;
     float outer;
@@ -100,6 +101,8 @@ bool preparePromptTiles(Projection &gate, Projection &down) {
     return true;
 }
 
+#endif
+
 std::vector<int> promptExpertOrder(const HybridMoeRoutes &plan) {
     auto order = plan.hits;
     order.insert(order.end(), plan.misses.begin(), plan.misses.end());
@@ -114,8 +117,8 @@ struct PromptWeightStage {
     const bool separate;
     int capacity = 0, guard = promptDmaAlignment;
     std::shared_ptr<void> lease;
-    PromptWeightStage(HybridExpertRecords &cache, const Projection &gate, int experts)
-        : separate(gate.promptCodes.tiled) {
+    PromptWeightStage(HybridExpertRecords &cache, const Projection &gate, int experts, bool rawLanes = false)
+        : separate(rawLanes || gate.promptCodes.tiled) {
         const size_t values = size_t(gate.rows) * gate.cols;
         const size_t payload = gate.fp4 ? values / 2 + values / 16 : values + values / 32;
         const size_t suffix = cache.staging.keys.size() * cache.stride;
@@ -188,6 +191,7 @@ struct PromptWeightStage {
             pending &= ~(1u << lane);
         }
     }
+#ifdef FASTLLM_INKLING_GROUPED_SM120
     uint8_t *pack(const Projection &w, int groups, int hits, const PromptSlot *deviceSlots, const float *outer,
                   const HybridExpertRecords &cache, bool up) {
         const size_t codes = size_t(w.rows) * w.cols / (w.fp4 ? 2 : 1);
@@ -200,6 +204,7 @@ struct PromptWeightStage {
         if (uploads && !separate) check(cudaEventRecord(uploads->consumed[0], cudaStreamPerThread));
         return output;
     }
+#endif
     void projected(bool up) const {
         // A prepared weight buffer remains live until its GEMM has read it.
         if (uploads && separate) check(cudaEventRecord(uploads->consumed[!up], cudaStreamPerThread));
@@ -223,6 +228,7 @@ struct PromptTables {
     }
     template<class T> T *get(size_t offset) const { return reinterpret_cast<T *>(device.p + offset); }
 };
+#ifdef FASTLLM_INKLING_GROUPED_SM120
 struct PromptGroup {
     static constexpr int tileRows = 32;
     std::vector<int> experts;
@@ -399,3 +405,5 @@ struct PromptExpertBatch {
         scatterPromptExperts<<<rows, 256, 0, stream>>>(sorted, result, tables.get<int>(group.positions), down.rows);
     }
 };
+
+#endif

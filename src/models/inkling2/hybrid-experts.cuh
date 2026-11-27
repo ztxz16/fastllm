@@ -257,12 +257,43 @@ struct PrefillExpertUploads {
 
 // One admission budget covers the entire target forward, including repeated visits
 // to a physical layer. Each partition owns stable local CUDA slot tables.
-#if defined(FASTLLM_INKLING_GROUPED_SM120) && defined(__linux__)
+#ifdef __linux__
 bool hasPromptWeights(const Projection &gate, const Projection &down) {
     return gate.fp4 == down.fp4 && gate.promptCodes.data && gate.promptScales.data &&
            down.promptCodes.data && down.promptScales.data;
 }
+// Host-packed planes are page aligned, so consecutive misses can use bulk DMA
+// even when the original tensor starts at an unaligned file offset.
+bool preparePromptRows(Projection &gate, Projection &down) {
+    PromptWeightPlane planes[4];
+    for (int phase = 0; phase < 2; ++phase) {
+        auto &w = phase ? down : gate;
+        for (int i = 0; i < 2; ++i) {
+            auto &out = planes[phase * 2 + i];
+            const auto &in = i ? w.promptScales : w.promptCodes;
+            const size_t row = w.cols / (i ? w.group : w.fp4 ? 2 : 1);
+            const size_t length = w.host.size() * w.rows * row;
+            if (!out.allocatePinned(length, false)) return false;
+            auto *dst = static_cast<uint8_t *>(out.base);
+            if (phase) std::memcpy(dst, in.data, length);
+            else for (size_t e = 0; e < w.host.size(); ++e) {
+                const size_t first = e * w.rows;
+                for (int j = 0; j < w.rows; ++j) {
+                    const int src = 2 * (j % (w.rows / 2)) + j / (w.rows / 2);
+                    std::memcpy(dst + (first + j) * row, in.data + (first + src) * row, row);
+                }
+            }
+        }
+    }
+    gate.promptCodes.swap(planes[0]);
+    gate.promptScales.swap(planes[1]);
+    down.promptCodes.swap(planes[2]);
+    down.promptScales.swap(planes[3]);
+    return true;
+}
+#ifdef FASTLLM_INKLING_GROUPED_SM120
 bool preparePromptTiles(Projection &gate, Projection &down);
+#endif
 #endif
 struct HybridCacheCycle final : ExpertCacheCycle {
     struct Layer { HybridExpertRecords &records; Projection &gate, &down; };
@@ -335,10 +366,15 @@ struct HybridCacheCycle final : ExpertCacheCycle {
             policy.SetSlotAvailable(i, false);
         return arena;
     }
-#if defined(FASTLLM_INKLING_GROUPED_SM120) && defined(__linux__)
-    bool nativePrompt = false;
-    void preparePromptDma() {
-        nativePrompt = true;
+#ifdef __linux__
+    bool nativePrompt = false, batchedPromptGemm = false;
+    void preparePromptDma(bool native) {
+        batchedPromptGemm = FastllmCudaRuntimeArch() >= 80;
+#ifdef FASTLLM_INKLING_GROUPED_SM120
+        nativePrompt = native;
+#else
+        (void)native;
+#endif
         size_t bytes = 0;
         for (auto &l : layers)
             for (auto *w : {&l.gate, &l.down}) bytes += w->promptCodes.bytes + w->promptScales.bytes;
@@ -349,7 +385,10 @@ struct HybridCacheCycle final : ExpertCacheCycle {
         if (pages > 0 && page > 0 && bytes <= uint64_t(pages) * page / 2) {
             for (auto &l : layers) {
                 if (!hasPromptWeights(l.gate, l.down)) continue;
-                if (preparePromptTiles(l.gate, l.down)) continue;
+#ifdef FASTLLM_INKLING_GROUPED_SM120
+                if (nativePrompt && preparePromptTiles(l.gate, l.down)) continue;
+#endif
+                if (!nativePrompt && (preparePromptRows(l.gate, l.down) || !batchedPromptGemm)) continue;
                 for (auto *w : {&l.gate, &l.down})
                     for (auto *p : {&w->promptCodes, &w->promptScales}) p->pin();
             }
@@ -440,7 +479,7 @@ __global__ void unpackPrefillExpert(const uint8_t *record, T *out, int elements,
     }
 }
 
-__global__ void normalizePrefillFp4(const float *input, half *out, float *scales, int cols) {
+__global__ void normalizePrefillRows(const float *input, half *out, float *scales, int cols, bool fp4) {
     const int row = blockIdx.x;
     const size_t base = size_t(row) * cols;
     float peak = 0.f;
@@ -451,7 +490,9 @@ __global__ void normalizePrefillFp4(const float *input, half *out, float *scales
     __syncthreads();
     peak = maxima[threadIdx.x % 8];
     for (int d = 4; d; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
-    const float scale = peak / 3.f;
+    // MXFP8 reconstruction is already rounded. A power of two keeps its
+    // significand intact when bringing the row into the normal FP16 range.
+    const float scale = fp4 ? peak / 3.f : peak > 0 ? ldexpf(1.f, max(-126, ilogbf(peak) - 14)) : 0.f;
     if (!threadIdx.x) scales[row] = scale;
     for (int j = threadIdx.x; j < cols; j += blockDim.x)
         out[base + j] = __float2half_rn(scale ? input[base + j] / scale : 0.f);
@@ -470,7 +511,7 @@ void projectPrefillExpert(const T *weight, float outer, const float *input, floa
     constexpr auto compute = factored ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
     const void *activations = input;
     if constexpr (factored) {
-        normalizePrefillFp4<<<tokens, 256, 0, cudaStreamPerThread>>>(input, normalized, scales, cols);
+        normalizePrefillRows<<<tokens, 256, 0, cudaStreamPerThread>>>(input, normalized, scales, cols, true);
         activations = normalized;
     }
     const float zero = 0.f;
@@ -496,7 +537,7 @@ __global__ void reduceExpertRows(const float *parts, const int *inverse, float *
 }
 
 #include "hybrid-graph.cuh"
-#if defined(FASTLLM_INKLING_GROUPED_SM120) && defined(__linux__)
+#ifdef __linux__
 #include "hybrid-prefill.cuh"
 #endif
 
@@ -555,7 +596,7 @@ class HostExperts final : public RoutedExperts {
             throw std::runtime_error("Inkling cached expert projection failed");
     }
 
-#if defined(FASTLLM_INKLING_GROUPED_SM120) && defined(__linux__)
+#ifdef __linux__
     void admitPromptMisses(const HybridMoeRoutes &plan, int experts) const {
         // Finish every cache hit before admitting an expert into a permanent slot.
         for (int e : plan.misses) {
@@ -566,6 +607,8 @@ class HostExperts final : public RoutedExperts {
             }
         }
     }
+#endif
+#if defined(FASTLLM_INKLING_GROUPED_SM120) && defined(__linux__)
     bool nativePrefill(const Config &c, const Matrix &x, const Buffer<int> &ids, const Matrix &scores,
                        const HybridMoeRoutes &plan, float *result) const {
         if (!cycle || !hasPromptWeights(gate, down)) return false;
@@ -613,6 +656,12 @@ class HostExperts final : public RoutedExperts {
     }
 #endif
 
+#ifdef __linux__
+    template<class T>
+    bool portablePrefill(const Config &c, const Matrix &x, const Matrix &scores, const HybridMoeRoutes &plan,
+                         float *result) const;
+#endif
+
     // Route once per prompt window. Process hits before changing residency, and
     // reuse each uploaded expert for all its routes before recycling the slot.
     template<class T>
@@ -628,6 +677,14 @@ class HostExperts final : public RoutedExperts {
         HybridMoeRoutes plan(hostIds, c.experts, rows, keyBase, true, policy, cache.timing, 0);
 #if defined(FASTLLM_INKLING_GROUPED_SM120) && defined(__linux__)
         if (cycle && cycle->nativePrompt && nativePrefill(c, x, ids, scores, plan, result)) return;
+#endif
+#ifdef __linux__
+        if (cycle && hasPromptWeights(gate, down) && !gate.promptCodes.tiled) {
+            const bool useHalf = gate.fp4 ? std::is_same_v<T, half>
+                                          : cycle->batchedPromptGemm && gate.exactHalfWeights && down.exactHalfWeights;
+            if (useHalf ? portablePrefill<half>(c, x, scores, plan, result)
+                     : portablePrefill<float>(c, x, scores, plan, result)) return;
+        }
 #endif
         std::vector<int> experts(plan.hits), order, inverse(routes);
         experts.insert(experts.end(), plan.misses.begin(), plan.misses.end());
@@ -866,3 +923,7 @@ public:
         return out;
     }
 };
+
+#ifdef __linux__
+#include "hybrid-prefill-blas.cuh"
+#endif
