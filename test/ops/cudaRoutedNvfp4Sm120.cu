@@ -135,8 +135,11 @@ template <int TileRows> void test(int tokens, bool up, bool skew, bool verify = 
             {
                 const int tile = op::decodeRouteTileRows(tokens, top);
                 if (!tile) throw std::runtime_error("Expected a multi-row decode tile");
-                op::decodeProject<4, true><<<dim3(n / 16, tile * top, (tokens + tile - 1) / tile), 128>>>(
-                    view, xi.p, di.p, y.p, n, k, div, routes, tile * top);
+                // Check both kernel variants against the single-route reference.
+                const auto project = pass == 0 ? op::decodeProject<4, true>
+                                               : op::decodeProject<4, true, op::DecodeDependency::Gate>;
+                project<<<dim3(n / 16, tile * top, (tokens + tile - 1) / tile), 128>>>(
+                    view, xi.p, di.p, y.p, n, k, div, routes, tile * top, 0);
             }
             std::vector<__nv_bfloat16> expected(got.size());
             const size_t bytes = expected.size() * sizeof(__nv_bfloat16);

@@ -544,10 +544,20 @@ static __global__ void decodeProject(Weights w, const Block16 *input, const int 
         }
         cuda_launch::DependencyStart();
     }
+    // Grouped gate/up shares one activation across routes (divisor > 1).
+    // Stream the weights so they do not displace the reused activation.
+    auto loadWeight = [&](const auto &value) {
+        if constexpr (MatchRoutes && Edge == DecodeDependency::Gate && !LocalExperts) {
+            if (divisor > 1) return __ldcs(&value);
+        }
+        return value;
+    };
     float v[4] = {};
     for (int t = warp; t < k / 64; t += Warps) {
-        const uint4 a = Edge == DecodeDependency::Down && t == warp ? firstWeight : w.codes[(base + t) * 32 + lane];
-        const unsigned sa = Edge == DecodeDependency::Down && t == warp ? firstScale : w.scales[(base + t) * 16 + lane / 4 * 2 + (lane & 1)];
+        const uint4 a = Edge == DecodeDependency::Down && t == warp ? firstWeight
+            : loadWeight(w.codes[(base + t) * 32 + lane]);
+        const unsigned sa = Edge == DecodeDependency::Down && t == warp ? firstScale
+            : loadWeight(w.scales[(base + t) * 16 + lane / 4 * 2 + (lane & 1)]);
         const unsigned b0 = x[t * 4 + (lane % 4) / 2].code[lane & 1],
                        b1 = x[t * 4 + 2 + (lane % 4) / 2].code[lane & 1];
         const unsigned sb =
