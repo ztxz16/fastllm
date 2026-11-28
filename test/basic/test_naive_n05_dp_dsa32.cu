@@ -16,13 +16,13 @@ using namespace fastllm;
 using B = __nv_bfloat16;
 #include "naive_n05_dsa_cache_fixture.cuh"
 namespace {
-void VerifyDsaRequests(int owners, bool paged, DataType storage = BFLOAT16, std::vector<int> lengths = {}, bool pair = false) {
+void VerifyDsaRequests(int owners, bool paged, DataType storage = BFLOAT16, std::vector<int> lengths = {}, bool pair = false, int capacity = 0) {
     if (lengths.empty()) lengths.assign(owners, 8);
     std::vector<int> offsets{0};
     for (int n : lengths) offsets.push_back(offsets.back() + n);
     const int rows = offsets.back(), pitch = (rows + 3) / 4 * 4;
     constexpr int cols = 8192;
-    const int capacity = paged ? 16896 : 8192;
+    if (!capacity) capacity = paged ? 16896 : 8192;
     FastllmNaiveVerifyAttentionInput x{};
     FastllmNaiveDecodeScratch work, reference;
     Data hidden, qkv, wq, wk, ww, gamma, bias, sink, positions, live, query, ids, output, pack;
@@ -159,7 +159,13 @@ void VerifyDsaRequests(int owners, bool paged, DataType storage = BFLOAT16, std:
     Init(v, BFLOAT16, {1, rows, 512});
     std::vector<Data> views(rows), selected(owners);
     const int lastPast = capacity - std::max(16, owners + 7);
-    for (int past : {0, 2045, 4230, capacity - 32, lastPast, -1}) {
+    std::vector<int> prefixes{0, 2045};
+    if (owners == 1 && paged && storage == FP8_E4M3) {
+        prefixes.push_back(4098);
+        prefixes.push_back(capacity - 19);
+    }
+    prefixes.insert(prefixes.end(), {4230, capacity - 32, lastPast, -1});
+    for (int past : prefixes) {
         // The projection is tied for the final long replay. Compare the entire ordered list.
         if (past == lastPast) Cuda(cudaMemset(ww.cudaData, 0, ww.GetBytes()));
         const int shift = past == 4230 ? 1 : 0;
@@ -297,6 +303,7 @@ int main() {
     try {
         FastllmCudaSetDevice(0);
         if (FastllmCudaRuntimeArch() != 90) return 77;
+        for (int capacity : {8192, 65536}) VerifyDsaRequests(1, true, FP8_E4M3, {8}, false, capacity);
         for (int n : {1,2,3,7}) VerifyDsaRequests(1, false, FP8_E4M3, {n});
         for (auto lengths : {std::vector<int>{1,8}, {3,5}, {7,2}, {8,8}})
             VerifyDsaRequests(2, false, BFLOAT16, lengths, true);

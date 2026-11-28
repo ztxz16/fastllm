@@ -1203,19 +1203,30 @@ __device__ __forceinline__ uint4 ExpandCache8(uint2 b) {
     return make_uint4(FastllmNaiveKVRow::ConvertPair(b.x), FastllmNaiveKVRow::ConvertPair(b.x >> 16),
                       FastllmNaiveKVRow::ConvertPair(b.y), FastllmNaiveKVRow::ConvertPair(b.y >> 16));
 }
-template<bool FP8, class Cache> __device__ __forceinline__ void StageSwaHistory(BF16 *dst, const Cache *src, bool valid) {
-    if constexpr (FP8)
+template<bool Fp8KV, bool Expand16 = false, class Element, class Cache>
+__device__ __forceinline__ void StageSwaHistory(Element *dst, const Cache *src, bool valid) {
+    if constexpr (Expand16) {
+        const uint4 bytes = valid ? *reinterpret_cast<const uint4 *>(src) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4 *>(dst) = ExpandCache8(make_uint2(bytes.x, bytes.y));
+        *reinterpret_cast<uint4 *>(dst + 8) = ExpandCache8(make_uint2(bytes.z, bytes.w));
+    } else if constexpr (Fp8KV && sizeof(Element) != 1)
         *reinterpret_cast<uint4 *>(dst) = valid ? FastllmNaiveKVRow(src, true).Load8() : make_uint4(0, 0, 0, 0);
     else naive_dsa_decode::Copy<true>(dst, src, valid);
 }
-template<bool FP8, class Cache> __device__ __forceinline__ uint4 SwaCandidate(uint4 v, Cache *dst, bool publish) {
-    if constexpr (FP8) {
-        const uint2 bytes = PackCache8(v);
-        if (publish) *reinterpret_cast<uint2 *>(dst) = bytes;
-        return ExpandCache8(bytes);
+
+// Masked candidates keep their reserved cache slot. Only its owner may
+// publish a live candidate, while all overlapping windows need its value.
+template<bool Fp8KV, class Element, class Cache>
+__device__ __forceinline__ void StageSwaCandidate(Element *tile, Cache *cache, uint4 value, bool live, bool publish) {
+    if constexpr (Fp8KV) {
+        const uint2 bytes = live ? PackCache8(value) : *reinterpret_cast<const uint2 *>(cache);
+        if (publish && live) *reinterpret_cast<uint2 *>(cache) = bytes;
+        if constexpr (sizeof(Element) == 1) *reinterpret_cast<uint2 *>(tile) = bytes;
+        else *reinterpret_cast<uint4 *>(tile) = ExpandCache8(bytes);
     } else {
-        if (publish) *reinterpret_cast<uint4 *>(dst) = v;
-        return v;
+        if (!live) value = *reinterpret_cast<const uint4 *>(cache);
+        else if (publish) *reinterpret_cast<uint4 *>(cache) = value;
+        *reinterpret_cast<uint4 *>(tile) = value;
     }
 }
 
@@ -1235,25 +1246,33 @@ __device__ __forceinline__ void PackedSwaVerifyRow(const BF16 *qkv, const float 
     positions += firstRow;
     live += firstRow;
     BF16 *result = out + size_t(firstRow + row) * heads * 128;
+    constexpr bool compact = Fp8KV && __CUDA_ARCH__ == 900;
+    constexpr bool compactWindow = compact && !Block32;
     // Live lengths, positions and committed KV precede the QKV projection.
     // O can initialize its TMA descriptors while this CTA stages history.
 #if __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
+    // Let QKV finish before admitting O on the single-row-per-block FP8 path.
+    if constexpr (!compactWindow) cudaTriggerProgrammaticLaunchCompletion();
 #endif
     const int length = live[row];
     if (length <= 0) {
 #if __CUDA_ARCH__ >= 900
         cudaGridDependencySynchronize();
+        if constexpr (compactWindow) cudaTriggerProgrammaticLaunchCompletion();
 #endif
         if (t < 128) {
             *reinterpret_cast<uint4 *>(result + col) = make_uint4(0, 0, 0, 0);
-            if constexpr (Block32) StoreSwaBlock32(packed, firstRow + row, col, make_uint4(0, 0, 0, 0));
+            if constexpr (Block32) StoreSwaBlock32<Fp8KV>(packed, firstRow + row, col, make_uint4(0, 0, 0, 0));
             else fastllm_mxfp8::StoreZero8(packed, firstRow + row, col);
         }
         return;
     }
     extern __shared__ __align__(16) unsigned char memory[];
-    auto &s = *reinterpret_cast<SwaQueryStorage<1> *>(memory);
+    using Storage = SwaQueryStorage<1, compact>;
+    auto &s = *reinterpret_cast<Storage *>(memory);
+    auto *valueTile = s.Values();
+    constexpr int elements = 16 / sizeof(typename Storage::Element);
+    constexpr int keyVectors = 192 / elements, valueVectors = 128 / elements;
     __shared__ __align__(16) BF16 cosine[8][32], sine[8][32];
     if (warp <= row) {
         const float angle = positions[warp] * powf(theta, -2.f * lane / 64.f);
@@ -1265,35 +1284,29 @@ __device__ __forceinline__ void PackedSwaVerifyRow(const BF16 *qkv, const float 
     using Cache = std::conditional_t<Fp8KV, __nv_fp8_e4m3, BF16>;
     auto *key = (Cache *)binding[0];
     auto *value = (Cache *)binding[1];
-    auto candidate = [&](uint4 v, Cache *dst, int slot) {
-#if __CUDA_ARCH__ == 900
-        // A masked candidate does not append. A later live query must see the
-        // same reserved KV slot as the separate append and attention kernels.
-        if (slot != row && live[slot] <= 0) return FastllmNaiveKVRow(dst, Fp8KV).Load8();
-#endif
-        return SwaCandidate<Fp8KV>(v, dst, slot == row);
-    };
-    for (int i = t; i < 128 * 24; i += 256 * Teams) {
-        const int slot = i / 24, d = i % 24 * 8;
+    for (int i = t; i < 128 * keyVectors; i += 256 * Teams) {
+        const int slot = i / keyVectors, d = i % keyVectors * elements;
         const Cache *src = key + (((first + slot) & 127) * kvHeads + kh) * 192 + d;
         StageSwaHistory<Fp8KV>(&s.tile.k[slot][d], src, slot < history);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
     // K and V have independent shared tiles. Start both copies before scoring;
     // only K must be resident for the QK MMA.
-    auto *valueTile = reinterpret_cast<BF16 (*)[136]>(memory + sizeof(s));
-    for (int i = t; i < 128 * 16; i += 256 * Teams) {
-        const int slot = i / 16, d = i % 16 * 8;
+    for (int i = t; i < 128 * valueVectors; i += 256 * Teams) {
+        const int slot = i / valueVectors, d = i % valueVectors * elements;
         const Cache *src = value + (((first + slot) & 127) * kvHeads + kh) * 128 + d;
         StageSwaHistory<Fp8KV>(&valueTile[slot][d], src, slot < history);
     }
     asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
-    if (t < 128) s.selected[t] = t < keys ? t : -1;
+    if constexpr (!compactWindow) {
+        if (t < 128) s.selected[t] = t < keys ? t : -1;
+    }
     __syncthreads();
 #if __CUDA_ARCH__ >= 900
     // The candidate vectors, and the borrowed QKV/O activation arena, are shared
     // with the preceding projection. History loads above are independent.
     cudaGridDependencySynchronize();
+    if constexpr (compactWindow) cudaTriggerProgrammaticLaunchCompletion();
 #endif
     if (warp < 8 && lane < 24) {
         uint4 q = reinterpret_cast<const uint4 *>(qkv + size_t(row) * width + (head + warp) * 192)[lane];
@@ -1302,8 +1315,9 @@ __device__ __forceinline__ void PackedSwaVerifyRow(const BF16 *qkv, const float 
         if (warp >= firstCandidate && warp <= row) {
             uint4 k = reinterpret_cast<const uint4 *>(qkv + size_t(warp) * width + (heads + kh) * 192)[lane];
             RotatePackedQK(k, lane, cosine[warp], sine[warp]);
-            *reinterpret_cast<uint4 *>(&s.tile.k[history + warp - firstCandidate][lane * 8]) =
-                    candidate(k, key + ((128 + warp) * kvHeads + kh) * 192 + lane * 8, warp);
+            StageSwaCandidate<Fp8KV>(&s.tile.k[history + warp - firstCandidate][lane * 8],
+                key + ((128 + warp) * kvHeads + kh) * 192 + lane * 8, k,
+                __CUDA_ARCH__ != 900 || warp == row || live[warp] > 0, warp == row);
         }
     }
     __syncthreads();
@@ -1311,7 +1325,7 @@ __device__ __forceinline__ void PackedSwaVerifyRow(const BF16 *qkv, const float 
     naive_attention_small::SwaScores(s.q[0], s.tile.k, s.prob[0], sink, head, keys, warp, lane);
 #else
     const int offsets[] = {0}, lengths[] = {keys};
-    SwaQueryScores<Teams>(s, offsets, lengths, 1, sink, head, warp % 8, lane);
+    SwaQueryScores<Teams, compactWindow>(s, offsets, lengths, 1, sink, head, warp % 8, lane);
 #endif
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
@@ -1319,8 +1333,9 @@ __device__ __forceinline__ void PackedSwaVerifyRow(const BF16 *qkv, const float 
         uint4 v = reinterpret_cast<const uint4 *>(qkv + size_t(warp) * width +
             (heads + kvHeads) * 192 + kh * 128)[lane];
         ScalePackedV(v, scale);
-        *reinterpret_cast<uint4 *>(&valueTile[history + warp - firstCandidate][lane * 8]) =
-                candidate(v, value + ((128 + warp) * kvHeads + kh) * 128 + lane * 8, warp);
+        StageSwaCandidate<Fp8KV>(&valueTile[history + warp - firstCandidate][lane * 8],
+            value + ((128 + warp) * kvHeads + kh) * 128 + lane * 8, v,
+            __CUDA_ARCH__ != 900 || warp == row || live[warp] > 0, warp == row);
     }
     __syncthreads();
     // Q is dead after the score MMA. Reuse its shared tile to emit BF16 and E4M3 together.
@@ -1334,7 +1349,7 @@ __device__ __forceinline__ void PackedSwaVerifyRow(const BF16 *qkv, const float 
     if (t < 128) {
         const auto v = reinterpret_cast<const uint4 *>(tile)[t];
         *reinterpret_cast<uint4 *>(result + col) = v;
-        if constexpr (Block32) StoreSwaBlock32(packed, firstRow + row, col, v);
+        if constexpr (Block32) StoreSwaBlock32<Fp8KV>(packed, firstRow + row, col, v);
         else fastllm_mxfp8::Store8(packed, firstRow + row, col, v);
     }
 #endif
@@ -1387,7 +1402,7 @@ __global__ __launch_bounds__(256 * Teams) void PackedSwaVerifyFour(const BF16 *q
         for (int i = t; i < count * 128; i += 256 * Teams) {
             const int row = firstRow + firstQuery + i / 128, col = head * 128 + i % 128 * 8;
             *reinterpret_cast<uint4 *>(out + size_t(row) * 8192 + col) = make_uint4(0, 0, 0, 0);
-            StoreSwaBlock32(packed, row, col, make_uint4(0, 0, 0, 0));
+            StoreSwaBlock32<Fp8KV>(packed, row, col, make_uint4(0, 0, 0, 0));
         }
         return;
     }
@@ -1396,8 +1411,14 @@ __global__ __launch_bounds__(256 * Teams) void PackedSwaVerifyFour(const BF16 *q
     for (int r = 0; r < count; ++r)
         offsets[r] = max(0, prefix + firstQuery + r + 1 - 128) - first;
     extern __shared__ __align__(16) unsigned char memory[];
-    auto &s = *reinterpret_cast<SwaQueryStorage<group> *>(memory);
-    auto *values = reinterpret_cast<BF16 (*)[136]>(memory + ((sizeof(s) + 15) & ~size_t(15)));
+    // Full-window blocks reuse each K/V tile across eight queries. Convert a
+    // 16-byte cache vector once and share its BF16 values among the queries.
+    constexpr bool expand = Fp8KV && group == 8;
+    using Storage = SwaQueryStorage<group, Fp8KV && !expand>;
+    auto &s = *reinterpret_cast<Storage *>(memory);
+    auto *values = s.Values();
+    constexpr int elements = Fp8KV ? 16 : 8;
+    constexpr int keyVectors = 192 / elements, valueVectors = 128 / elements;
     using Cache = std::conditional_t<Fp8KV, __nv_fp8_e4m3, BF16>;
     auto *key = (Cache *)tile.cache[0];
     auto *value = (Cache *)tile.cache[1];
@@ -1409,16 +1430,16 @@ __global__ __launch_bounds__(256 * Teams) void PackedSwaVerifyFour(const BF16 *q
         sine[w][l] = __float2bfloat16_rn(sinf(angle));
     }
     if (t < span) s.selected[t] = first + t < end ? t : -1;
-    for (int i = t; i < span * 24; i += 256 * Teams) {
-        const int pos = first + i / 24, d = i % 24 * 8;
+    for (int i = t; i < span * keyVectors; i += 256 * Teams) {
+        const int pos = first + i / keyVectors, d = i % keyVectors * elements;
         if (Teams != 1 || pos < prefix || pos >= end)
-            StageSwaHistory<Fp8KV>(&s.tile.k[i / 24][d], key + (((pos & 127) * kvHeads + kh) * 192 + d), pos < prefix);
+            StageSwaHistory<Fp8KV, expand>(&s.tile.k[i / keyVectors][d], key + (((pos & 127) * kvHeads + kh) * 192 + d), pos < prefix);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
-    for (int i = t; i < span * 16; i += 256 * Teams) {
-        const int pos = first + i / 16, d = i % 16 * 8;
+    for (int i = t; i < span * valueVectors; i += 256 * Teams) {
+        const int pos = first + i / valueVectors, d = i % valueVectors * elements;
         if (Teams != 1 || pos < prefix || pos >= end)
-            StageSwaHistory<Fp8KV>(&values[i / 16][d], value + (((pos & 127) * kvHeads + kh) * 128 + d), pos < prefix);
+            StageSwaHistory<Fp8KV, expand>(&values[i / valueVectors][d], value + (((pos & 127) * kvHeads + kh) * 128 + d), pos < prefix);
     }
     if constexpr (Teams == 1) asm volatile("cp.async.commit_group;" ::: "memory");
     else asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
@@ -1437,23 +1458,23 @@ __global__ __launch_bounds__(256 * Teams) void PackedSwaVerifyFour(const BF16 *q
         const int slot = (128 + w) * kvHeads + kh;
         if (l < 24) {
             auto *dst = key + slot * 192 + l * 8;
-            uint4 k;
+            uint4 k{};
             if (length[w] > 0) {
                 k = reinterpret_cast<const uint4 *>(raw + size_t(w) * width + (heads + kh) * 192)[l];
                 RotatePackedQK(k, l, cosine[w], sine[w]);
-                k = SwaCandidate<Fp8KV>(k, dst, w >= firstQuery && w < firstQuery + group);
-            } else k = FastllmNaiveKVRow(dst, Fp8KV).Load8();
-            *reinterpret_cast<uint4 *>(&s.tile.k[at][l * 8]) = k;
+            }
+            StageSwaCandidate<Fp8KV>(&s.tile.k[at][l * 8], dst, k, length[w] > 0,
+                                     w >= firstQuery && w < firstQuery + group);
         }
         if (l < 16) {
             auto *dst = value + slot * 128 + l * 8;
-            uint4 v;
+            uint4 v{};
             if (length[w] > 0) {
                 v = reinterpret_cast<const uint4 *>(raw + size_t(w) * width + (heads + kvHeads) * 192 + kh * 128)[l];
                 ScalePackedV(v, scale);
-                v = SwaCandidate<Fp8KV>(v, dst, w >= firstQuery && w < firstQuery + group);
-            } else v = FastllmNaiveKVRow(dst, Fp8KV).Load8();
-            *reinterpret_cast<uint4 *>(&values[at][l * 8]) = v;
+            }
+            StageSwaCandidate<Fp8KV>(&values[at][l * 8], dst, v, length[w] > 0,
+                                     w >= firstQuery && w < firstQuery + group);
         }
     }
     // The single-team grid decodes candidate slots directly from QKV while the
@@ -1461,7 +1482,7 @@ __global__ __launch_bounds__(256 * Teams) void PackedSwaVerifyFour(const BF16 *q
     if constexpr (Teams == 1) asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     SwaQueryScores<Teams>(s, offsets, lengths, count, sink, head, w, l);
-    SwaQueryValues<true, Teams, true>(s, offsets, out, firstRow + firstQuery, count, heads, head, w, l, lengths, packed, values);
+    SwaQueryValues<true, Teams, true, Fp8KV>(s, offsets, out, firstRow + firstQuery, count, heads, head, w, l, lengths, packed, values);
 #endif
 }
 
@@ -8642,11 +8663,10 @@ bool FastllmCudaTryPackedSwaVerify(const fastllm::Data &qkv, const fastllm::Data
         !resident(positions, FLOAT32) || positions.Count(0) != rows ||
         !resident(live, INT32) || live.Count(0) != rows ||
         (!sink.dims.empty() && (!resident(sink, FLOAT32) || sink.Count(0) != heads))) return false;
-    auto launchGroup = [&](auto teamCount, auto bindings, int tileCount, auto format) {
-        constexpr int group = 4, teams = decltype(teamCount)::value;
+    auto launchGroup = [&](auto teamCount, auto bindings, int tileCount, auto format, auto groupSize) {
+        constexpr int group = decltype(groupSize)::value, teams = decltype(teamCount)::value;
         constexpr auto kernel = PackedSwaVerifyFour<group, teams, decltype(bindings), decltype(format)::value>;
-        constexpr size_t bytes = ((sizeof(naive_prefill_mma::SwaQueryStorage<group>) + 15) & ~size_t(15)) +
-                                 (128 + group - 1) * 136 * sizeof(BF16);
+        constexpr size_t bytes = naive_prefill_mma::SwaQueryStorage<group, decltype(format)::value && group != 8>::VerifyBytes();
         if (!BulkKernelSupported(kernel, bytes, 90)) return false;
         Output(attention, BFLOAT16, {1, rows, heads * 128});
         auto run = [&](auto... args) {
@@ -8661,9 +8681,25 @@ bool FastllmCudaTryPackedSwaVerify(const fastllm::Data &qkv, const fastllm::Data
                    bindings, sink.dims.empty() ? nullptr : (const float *)sink.cudaData, theta,
                    __float2bfloat16_rn(valueScale), packed, (BF16 *)attention.cudaData);
     };
-    // Larger batches supply enough CTAs to use one query team per block.
     if (rows > 16) {
-        constexpr int queriesPerTile = 4;
+        using Four = std::integral_constant<int, 4>;
+        using Eight = std::integral_constant<int, 8>;
+        // Eight queries per block reuse more history but lengthen each wave.
+        // Use them when two waves of four-query blocks collapse into one.
+        bool wideFp8 = false, singleTeam = false;
+        if (kvType == FP8_E4M3) {
+            int fourQueryTiles = 0;
+            for (int i = 0; i < owners; ++i)
+                fourQueryTiles += (tables.offsets[i + 1] - tables.offsets[i] + 3) / 4;
+            const int sms = std::max(1, DeviceSMCount());
+            auto waves = [&](int tiles) { return (tiles * kvHeads + sms - 1) / sms; };
+            const int fourWaves = waves(fourQueryTiles), eightWaves = waves(owners);
+            wideFp8 = fourWaves >= 2 * eightWaves;
+            // Equal multi-wave grids cannot save a launch wave by grouping
+            // eight rows. A smaller block frees resources for the tail CTAs.
+            singleTeam = fourWaves > 1 && fourWaves == eightWaves;
+        }
+        const int queriesPerTile = wideFp8 ? 8 : 4;
         SwaVerifyGroups groups{};
         int tileCount = 0;
         for (int i = 0; i < owners; ++i) {
@@ -8672,13 +8708,20 @@ bool FastllmCudaTryPackedSwaVerify(const fastllm::Data &qkv, const fastllm::Data
                 groups.tiles[tileCount++] = {tables.owner[i], uint8_t(first), uint8_t(q),
                                              uint8_t(std::min(queriesPerTile, length - q)), uint8_t(length)};
         }
-        auto grouped = [&](auto teams) {
-            return kvType == FP8_E4M3 ? launchGroup(teams, groups, tileCount, std::true_type{})
-                                      : launchGroup(teams, groups, tileCount, std::false_type{});
-        };
-        return rows > 32 ? grouped(std::integral_constant<int, 1>{}) : grouped(std::integral_constant<int, 2>{});
+        if (kvType == FP8_E4M3) {
+            if (wideFp8) return launchGroup(Four{}, groups, tileCount, std::true_type{}, Eight{});
+            if (singleTeam) return launchGroup(std::integral_constant<int, 1>{}, groups, tileCount, std::true_type{}, Four{});
+            return launchGroup(Four{}, groups, tileCount, std::true_type{}, Four{});
+        }
+        if (rows > 32)
+            return launchGroup(std::integral_constant<int, 1>{}, groups, tileCount, std::false_type{}, Four{});
+        return launchGroup(std::integral_constant<int, 2>{}, groups, tileCount, std::false_type{}, Four{});
     }
-    constexpr size_t shared = sizeof(naive_prefill_mma::SwaQueryStorage<1>) + 128 * 136 * sizeof(BF16);
+    // With PDL, the projections and verifier share SMs. Reserve the original
+    // block footprint so waiting verifier blocks do not crowd out the GEMMs.
+    const size_t shared = arch == 90 && kvType == FP8_E4M3 && !overlapQkv
+        ? naive_prefill_mma::SwaQueryStorage<1, true>::VerifyBytes()
+        : naive_prefill_mma::SwaQueryStorage<1>::VerifyBytes();
     SwaVerifyBindings<16> rowBindings{};
     std::copy_n(tables.owner, owners, rowBindings.owner);
     std::copy_n(tables.offsets, owners + 1, rowBindings.offsets);

@@ -17,10 +17,17 @@ struct Candidates {
 constexpr size_t SharedBytes = sizeof(Candidates) + sizeof(SortStorage);
 static_assert(SharedBytes >= naive_indexer_sortpack::SortBytes<256, 5, true, false>());
 
+__device__ __forceinline__ void WriteSortedRun(const Candidates &candidates, int start, int count, int keep,
+                                                int bits, SortStorage &sort, int *output) {
+    if (count <= Threads) WriteRun<1>(candidates, start, count, keep, bits, sort, output);
+    else if (count <= 2 * Threads) WriteRun<2>(candidates, start, count, keep, bits, sort, output);
+    else if (count <= 4 * Threads) WriteRun<4>(candidates, start, count, keep, bits, sort, output);
+    else WriteRun<8>(candidates, start, count, keep, bits, sort, output);
+}
+
 // One CTA owns one complete logical score row. Items above the cutoff bucket
 // precede every item inside it, so the two stable sorts write disjoint ranks.
-__global__ void OrderedTopK(const __grid_constant__ LocalTopKBatch batch) {
-    const Row row = TopKRow(batch, blockIdx.x);
+__device__ void OrderedTopKRow(const Row &row) {
     const int t = threadIdx.x, n = row.Count(), top = min(n, kTopK);
     if (n <= 0) {
         for (int i = t; i < kTopK; i += Threads) row.indices[i] = -1;
@@ -116,10 +123,10 @@ __global__ void OrderedTopK(const __grid_constant__ LocalTopKBatch batch) {
     const int bits = max(1, 32 - __clz(min(last, maximum) - low));
     const int keep = top - higher;
     int *output = row.indices + higher;
-    if (boundary <= Threads) WriteRun<1>(candidates, kTopK, boundary, keep, bits, sort, output);
-    else if (boundary <= 2 * Threads) WriteRun<2>(candidates, kTopK, boundary, keep, bits, sort, output);
-    else if (boundary <= 4 * Threads) WriteRun<4>(candidates, kTopK, boundary, keep, bits, sort, output);
-    else WriteRun<8>(candidates, kTopK, boundary, keep, bits, sort, output);
+    WriteSortedRun(candidates, kTopK, boundary, keep, bits, sort, output);
     for (int i = top + t; i < kTopK; i += Threads) row.indices[i] = -1;
+}
+__global__ void OrderedTopK(const __grid_constant__ LocalTopKBatch batch) {
+    OrderedTopKRow(TopKRow(batch, blockIdx.x));
 }
 } // namespace naive_indexer_ordered_topk

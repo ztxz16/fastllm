@@ -7,6 +7,7 @@
 #include "utils/utils.h"
 #include "naive_n05_mxfp8_test.h"
 #include <cuda_runtime_api.h>
+#include <cuda_fp8.h>
 #include <tuple>
 #include <numeric>
 #include <algorithm>
@@ -56,6 +57,8 @@ void Fill(Data &x, unsigned seed, float scale = 1.f, float bias = 0.f) {
         if (x.dataType == BFLOAT16) {
             uint16_t bits = Float32ToBFloat16RNEBits(value);
             std::memcpy(bytes.data() + i * 2, &bits, 2);
+        } else if (x.dataType == FP8_E4M3) {
+            bytes[i] = __nv_fp8_e4m3(value).__x;
         } else
             std::memcpy(bytes.data() + i * 4, &value, 4);
     }
@@ -345,7 +348,7 @@ void Test(int gpu, int rows, bool ring, DataType cacheType = FP8_E4M3, int reque
             Cuda(cudaStreamEndCapture(cudaStreamPerThread, &g));
             size_t nodes = 0;
             Cuda(cudaGraphGetNodes(g, nullptr, &nodes));
-            Require(nodes == (ring && rows <= 8 && !fp8Cache ? 4 : snapshot ? 2 : 1), "unexpected Hopper verify graph node count");
+            Require(nodes == (ring && rows <= 8 ? 4 : 1), "unexpected Hopper verify graph node count");
             Cuda(cudaGraphInstantiate(&graph, g, 0));
             Cuda(cudaGraphDestroy(g));
         }
@@ -467,12 +470,15 @@ void Test(int gpu, int rows, bool ring, DataType cacheType = FP8_E4M3, int reque
 }
 // A short physical pool and a long page table exercise the model's full
 // logical window. Only historical pages alias; appended tokens own new pages.
-void TestReplicated(int gpu) {
+void TestReplicated(int gpu, DataType storage, bool scaled) {
+    const bool fp8 = storage == FP8_E4M3;
+    const int stride = scaled ? 192 + 144 : 192 + 128;
+    const int elementBytes = fp8 ? 1 : 2;
     constexpr int rows = 8, page = 128, pool = 35;
     Data input(BFLOAT16), qw(FP8_E4M3), ow(FP8_E4M3), bias, gamma(FLOAT32), pos(FLOAT32), live(INT32),
         scratch(FLOAT32), q(BFLOAT16), attn(BFLOAT16), projected(BFLOAT16), hidden(BFLOAT16), normed(BFLOAT16),
-        iq(BFLOAT16), ik(BFLOAT16), iw(BFLOAT16), inorm(FLOAT32), ibias(FLOAT32), selected(INT32), keys(BFLOAT16),
-        values(BFLOAT16), pages(INT32), ref(BFLOAT16);
+        iq(BFLOAT16), ik(BFLOAT16), iw(BFLOAT16), inorm(FLOAT32), ibias(FLOAT32), selected(INT32), keys(storage),
+        values(storage), pages(INT32), ref(BFLOAT16);
     Init(input, {1, rows, 4096}, gpu);
     Init(hidden, input.dims, gpu);
     Init(qw, {1856, 4096}, gpu);
@@ -488,7 +494,7 @@ void TestReplicated(int gpu) {
     Init(iw, {16, 4096}, gpu);
     Init(inorm, {128}, gpu);
     Init(ibias, {128}, gpu);
-    Init(keys, {1, pool * page, 320}, gpu);
+    Init(keys, {1, pool * page, stride}, gpu);
     Init(values, {1, pool * page, 128}, gpu);
     Init(pages, {1048576 / page}, gpu);
     Fill(values, 45 + gpu);
@@ -529,7 +535,8 @@ void TestReplicated(int gpu) {
             d.value = values.cudaData;
             d.cache = table;
             d.capacity = cap;
-            d.keyStride = 320;
+            d.keyStride = stride;
+            d.fp8 = fp8;
             d.pageLen = page;
             d.keyPages = d.valuePages = static_cast<const int *>(pages.cudaData);
             d.liveKeys = static_cast<const int *>(live.cudaData) + r;
@@ -548,11 +555,23 @@ void TestReplicated(int gpu) {
                 map[p] = p < prefix / page ? (p * 11 + iter) % 32 : 32 + (p - prefix / page) % 3;
             Cuda(cudaMemcpy(pages.cudaData, map.data(), map.size() * 4, cudaMemcpyHostToDevice));
             // Many equal maxima deliberately cross pages, CTAs and the 2048th position.
-            std::vector<uint16_t> image(pool * page * 320);
-            for (int physical = 0; physical < pool * page; ++physical)
-                for (int h = 0; h < 16; ++h)
-                    image[physical * 320 + 192 + 64 + h] = Float32ToBFloat16RNEBits(float(keyValue(physical, h)));
-            Cuda(cudaMemcpy(keys.cudaData, image.data(), image.size() * 2, cudaMemcpyHostToDevice));
+            std::vector<uint8_t> image(size_t(pool) * page * stride * elementBytes);
+            for (int physical = 0; physical < pool * page; ++physical) {
+                auto *tail = image.data() + (physical * stride + 192) * elementBytes;
+                for (int h = 0; h < 16; ++h) {
+                    const float v = float(keyValue(physical, h));
+                    if (fp8) tail[64 + h] = __nv_fp8_e4m3(v).__x;
+                    else {
+                        const uint16_t bits = Float32ToBFloat16RNEBits(v);
+                        std::memcpy(tail + (64 + h) * 2, &bits, 2);
+                    }
+                }
+                if (scaled) {
+                    const float unit = 1.f;
+                    std::memcpy(tail + 128, &unit, sizeof(unit));
+                }
+            }
+            Cuda(cudaMemcpy(keys.cudaData, image.data(), image.size(), cudaMemcpyHostToDevice));
             std::vector<int> lengths(rows);
             std::vector<float> positions(rows);
             for (int r = 0; r < rows; ++r) {
@@ -583,32 +602,58 @@ void TestReplicated(int gpu) {
                 if (!lengths[row]) continue;
                 const int token = lengths[row] - 1;
                 const int physical = map[token / page] * page + token % page;
-                uint16_t appended[128];
-                Cuda(cudaMemcpy(appended, static_cast<uint16_t *>(keys.cudaData) + physical * 320 + 192,
-                                sizeof(appended), cudaMemcpyDeviceToHost));
+                uint8_t appended[256]{};
+                const int byteCount = scaled ? 144 : 128 * elementBytes;
+                Cuda(cudaMemcpy(appended, static_cast<uint8_t *>(keys.cudaData) + (physical * stride + 192) * elementBytes,
+                                byteCount, cudaMemcpyDeviceToHost));
+                if (scaled) {
+                    float scale;
+                    std::memcpy(&scale, appended + 128, sizeof(scale));
+                    Require(scale == 1.f / 448.f, "replicated Indexer append scale");
+                    for (int i = 132; i < 144; ++i) Require(appended[i] == 0, "replicated Indexer padding");
+                }
                 for (int d = 0; d < 128; ++d) {
                     const float k = d >= 64 && d < 80 ? (d % 2 ? -1.f : 1.f) : 0.f;
-                    Require((k == 0.f ? (appended[d] & 0x7fff) == 0 :
-                             appended[d] == Float32ToBFloat16RNEBits(k)), "replicated Indexer key append");
+                    if (fp8) {
+                        const auto expected = __nv_fp8_e4m3(scaled ? k * 448.f : k).__x;
+                        Require(k == 0.f ? (appended[d] & 127) == 0 : appended[d] == expected, "replicated E4M3 Indexer append");
+                    } else {
+                        uint16_t actual;
+                        std::memcpy(&actual, appended + 2 * d, sizeof(actual));
+                        Require(k == 0.f ? (actual & 0x7fff) == 0 : actual == Float32ToBFloat16RNEBits(k), "replicated BF16 Indexer append");
+                    }
                 }
             }
             if (cap > 2048) {
                 auto raw = Read(selected);
                 for (int r = 0; r < rows; ++r) {
-                    std::vector<int> score(pool * page + 1), expected(2048, -1);
-                    for (int physical = 0; physical <= pool * page; ++physical)
+                    // The appended E4M3 key can have a different scale from the
+                    // seeded pages. Apply its scale after the ordered head sum,
+                    // as in the standalone Indexer, before breaking score ties.
+                    std::vector<float> score(pool * page + 1);
+                    for (int physical = 0; physical <= pool * page; ++physical) {
+                        const bool appended = physical == pool * page;
                         for (int h = 0; h < 16; ++h) {
-                            int k = physical == pool * page ? (h % 2 ? -1 : 1) : keyValue(physical, h);
-                            score[physical] += std::max(0, querySign(r, h) * k) * weight(r, h);
+                            float k = appended ? (h % 2 ? -1.f : 1.f) : float(keyValue(physical, h));
+                            if (scaled && appended) k *= 448.f;
+                            const float dot = float(querySign(r, h)) * 448.f * k;
+                            score[physical] = std::fma(std::max(0.f, dot * (1.f / 448.f)),
+                                                       float(weight(r, h)), score[physical]);
                         }
+                        if (scaled && appended) score[physical] *= 1.f / 448.f;
+                    }
+                    auto levels = score;
+                    std::sort(levels.begin(), levels.end());
+                    levels.erase(std::unique(levels.begin(), levels.end()), levels.end());
+                    std::vector<int> level(score.size()), counts(levels.size()), cursor(levels.size());
+                    for (size_t i = 0; i < score.size(); ++i)
+                        level[i] = int(std::lower_bound(levels.begin(), levels.end(), score[i]) - levels.begin());
                     auto bucket = [&](int t) {
-                        return 64 + score[t >= prefix ? pool * page : map[t / page] * page + t % page];
+                        return level[t >= prefix ? pool * page : map[t / page] * page + t % page];
                     };
-                    // Stable counting sort is the CPU oracle. All products are
-                    // small integers, exactly representable throughout the Indexer.
-                    int counts[129]{}, cursor[129]{};
                     for (int t = 0; t < lengths[r]; ++t) ++counts[bucket(t)];
-                    for (int b = 127; b >= 0; --b) cursor[b] = cursor[b + 1] + counts[b + 1];
+                    for (int i = int(counts.size()) - 2; i >= 0; --i) cursor[i] = cursor[i + 1] + counts[i + 1];
+                    std::vector<int> expected(2048, -1);
                     for (int t = 0; t < lengths[r]; ++t) {
                         int slot = cursor[bucket(t)]++;
                         if (slot < 2048) expected[slot] = t;
@@ -660,12 +705,15 @@ int main() {
                 std::fprintf(stderr, "Testing %s, %d rows\n", ring ? "SWA" : "DSA", rows);
                 Parallel([&](int gpu) { Test(gpu, rows, ring); });
             }
+        for (int rows : {4, 5, 6, 7}) Parallel([=](int gpu) { Test(gpu, rows, true, FP8_E4M3); });
         for (int rows : {1, 3, 4, 5, 7, 8}) Parallel([=](int gpu) { Test(gpu, rows, true, BFLOAT16); });
         Parallel([](int gpu) { Test(gpu, 8, true, BFLOAT16, 4); });
         Parallel([](int gpu) { Test(gpu, 17, true); });
         Parallel([](int gpu) { Test(gpu, 31, true, BFLOAT16); });
         Parallel([](int gpu) { Test(gpu, 35, true, FP8_E4M3, 17); });
-        Parallel(TestReplicated);
+        Parallel([](int gpu) { TestReplicated(gpu, BFLOAT16, false); });
+        Parallel([](int gpu) { TestReplicated(gpu, FP8_E4M3, false); });
+        Parallel([](int gpu) { TestReplicated(gpu, FP8_E4M3, true); });
         FastllmCudaCustomAllReduceReset();
         puts("PASS");
     } catch (const std::exception &e) {

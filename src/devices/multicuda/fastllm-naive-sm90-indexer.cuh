@@ -88,12 +88,11 @@ template<bool Replicated = false, bool KeyOnly = false> __device__ void PrepareI
         }
         __syncthreads();
         if constexpr (Replicated) {
-            if (head == 16) {
+            if (head == 16 && !(r.fp8 && r.keyStride == QDim + FastllmNaiveIndexerBytes)) {
                 if (t < 128) {
                     auto cache = FastllmNaiveResolveDSARow(r);
-                    auto *dest = static_cast<BF *>(const_cast<void *>(cache.key)) +
-                        size_t(FastllmNaivePhysicalRow(cache, live - 1)) * cache.keyStride + QDim;
-                    dest[t] = __float2bfloat16_rn(x);
+                    FastllmNaiveKVWriteRow dest{const_cast<void *>(cache.key), cache.fp8};
+                    dest[size_t(FastllmNaivePhysicalRow(cache, live - 1)) * cache.keyStride + QDim + t] = __float2bfloat16_rn(x);
                 }
                 __syncthreads();
                 continue;
@@ -113,16 +112,24 @@ template<bool Replicated = false, bool KeyOnly = false> __device__ void PrepareI
                 a.iqScale[row * 16 + head] = scale;
             if (t < 128) {
                 auto q = __nv_fp8_e4m3(fminf(448.f, fmaxf(-448.f, x / scale)));
-                if constexpr (Replicated)
-                    a.indexRaw[row * 2192 + head * 128 + t] = __float2bfloat16_rn(float(q));
-                else
+                if constexpr (Replicated) {
+                    auto *dst = a.indexRaw + row * 2192 + head * 128;
+                    if (r.fp8) reinterpret_cast<uint8_t *>(dst)[t] = q.__x;
+                    else dst[t] = __float2bfloat16_rn(float(q));
+                } else
                     a.iqBytes[(row * 16 + head) * 128 + t] = q.__x;
             }
         } else {
             const int logical = live - 1;
-            int physical =
-                static_cast<const int *>(r.cache[2])[logical / page] * localPage + logical % localPage;
-            auto *dst = (uint8_t *)r.cache[4] + size_t(physical) * FastllmNaiveIndexerBytes;
+            uint8_t *dst;
+            if constexpr (Replicated) {
+                const auto cache = FastllmNaiveResolveDSARow(r);
+                dst = static_cast<uint8_t *>(const_cast<void *>(cache.key)) +
+                    size_t(FastllmNaivePhysicalRow(cache, logical)) * cache.keyStride + QDim;
+            } else {
+                const int physical = static_cast<const int *>(r.cache[2])[logical / page] * localPage + logical % localPage;
+                dst = static_cast<uint8_t *>(const_cast<void *>(r.cache[4])) + size_t(physical) * FastllmNaiveIndexerBytes;
+            }
             if (t < 128)
                 dst[t] = __nv_fp8_e4m3(fminf(448.f, fmaxf(-448.f, x / scale))).__x;
             if (!t) {

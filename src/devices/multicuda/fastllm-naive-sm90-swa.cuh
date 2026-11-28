@@ -65,14 +65,34 @@ __device__ void StageRingHistory(const Args &a, int task, BF *keys, BF *values) 
     int live = max(0, min(r.capacity, *r.liveKeys));
     int committed = max(0, min(128, live) - r.verifyOffset - 1);
     FastllmNaiveKV k(r.key, nullptr, 0, r.fp8), v(r.value, nullptr, 0, r.fp8);
-    for (int i = t; i < committed * 24; i += Threads) {
-        const int slot = i / 24, d = i % 24 * 8;
-        reinterpret_cast<uint4 *>(keys)[i] = (k.Row(Token<true>(r, slot, live), r.keyStride) + d).Load8();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    if (r.fp8) {
+        for (int i = t; i < committed * 24; i += Threads) {
+            const int slot = i / 24, d = i % 24 * 8;
+            const auto *src = static_cast<const uint8_t *>(r.key) + size_t(Token<true>(r, slot, live)) * r.keyStride + d;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::
+                "r"(unsigned(__cvta_generic_to_shared(keys + i * 8))), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    } else
+#endif
+    {
+        for (int i = t; i < committed * 24; i += Threads) {
+            const int slot = i / 24, d = i % 24 * 8;
+            reinterpret_cast<uint4 *>(keys)[i] = (k.Row(Token<true>(r, slot, live), r.keyStride) + d).Load8();
+        }
     }
     const int slot = t / 4, vec = t % 4;
     if (slot < committed)
         reinterpret_cast<uint4 *>(values)[slot * 4 + (vec ^ (slot % 4))] =
             (v.Row(Token<true>(r, slot, live), VDim) + first + vec * 8).Load8();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    if (r.fp8) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        for (int i = t; i < committed * 24; i += Threads)
+            reinterpret_cast<uint4 *>(keys)[i] = FastllmNaiveKVRow(keys + i * 8, true).Load8();
+    }
+#endif
 }
 // Every tagged collective advances all 32 epochs on its rank. Borrow the
 // otherwise unused ring score arena for this call's generation.
@@ -268,7 +288,7 @@ __device__ void FinishShardedProjection(const Args &a, float *scratch) {
 
 // Each CTA computes 32 output dimensions for all eight GQA heads. The
 // cache values and the 16-key score tiles are shared by those heads.
-template <bool Cached, bool GroupMajor = false>
+template <bool Cached, bool GroupMajor = false, bool Fp8 = false>
 __device__ void RingAttention(const Args &a, BF *values, float *score, const BF *keys = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int Tile = RingValueTile;
@@ -280,7 +300,7 @@ __device__ void RingAttention(const Args &a, BF *values, float *score, const BF 
         const int row = task / (VDim / Tile), firstCol = task % (VDim / Tile) * Tile;
         const auto r = FastllmNaiveResolveDSARow(a.Row(row));
         const int live = max(0, min(r.capacity, *r.liveKeys)), count = min(128, live);
-        FastllmNaiveKV k(r.key, nullptr, 0, r.fp8), v(r.value, nullptr, 0, r.fp8);
+        FastllmNaiveKV k(r.key, nullptr, 0, Fp8 || r.fp8), v(r.value, nullptr, 0, Fp8 || r.fp8);
         const int slot = t / (Tile / 8), vec = t % (Tile / 8);
         const int committed = Cached ? max(0, count - r.verifyOffset - 1) : 0;
         if (slot >= committed)

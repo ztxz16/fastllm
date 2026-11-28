@@ -49,7 +49,7 @@ struct Args {
     unsigned *indexScores;
     unsigned long long *lists;
     int *selected;
-    int rows, rank, stride, signalSlots, indexCapacity;
+    int rows, rank, stride, signalSlots, indexCapacity, indexKeyStride;
     float theta, valueScale, eps;
 
     __device__ __forceinline__ FastllmNaiveDSARow Row(int i) const {
@@ -58,7 +58,7 @@ struct Args {
         r.cache = b.cache;
         r.liveKeys = b.live;
         r.capacity = b.capacity;
-        r.keyStride = indexCapacity ? QDim + 128 : QDim;
+        r.keyStride = indexCapacity ? indexKeyStride : QDim;
         r.pageLen = b.pageLen;
         r.verifyOffset = b.offset;
         r.fp8 = b.fp8;

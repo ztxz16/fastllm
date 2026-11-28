@@ -1,13 +1,36 @@
 #pragma once
 
-// Four-stage verification for up to eight BF16 ring rows, included inside hopper_verify.
+// Four-stage verification for short ring verification groups, included inside hopper_verify.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 #define FASTLLM_SWA_GRID_ARG const __grid_constant__ Args
 #else
 #define FASTLLM_SWA_GRID_ARG const Args
 #endif
 
+// Fetch the committed cache once per distinct ring while QKV weights are in flight.
+__device__ __forceinline__ void PrefetchCommittedRing(const Args &a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    const int row = blockIdx.x, t = threadIdx.x;
+    if (row >= a.rows) return;
+    const auto binding = a.Row(row);
+    if (row && a.Row(row - 1).cache == binding.cache) return;
+    const auto desc = FastllmNaiveResolveDSARow(binding);
+    const int live = max(0, min(desc.capacity, *desc.liveKeys));
+    const int prefix = max(0, min(128, live) - desc.verifyOffset - 1);
+    const int first = max(0, live - 128);
+    if (t < prefix * 3) {
+        const auto *key = static_cast<const uint8_t *>(desc.key) + ((first + t / 3) & 127) * QDim;
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(key + t % 3 * 64));
+    }
+    if (t < prefix * 2) {
+        const auto *value = static_cast<const uint8_t *>(desc.value) + ((first + t / 2) & 127) * VDim;
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(value + t % 2 * 64));
+    }
+#endif
+}
+
 // The preceding FFN already materialized the residual and input norm on SM90.
+template<bool Fp8>
 __global__ __launch_bounds__(Threads) void SwaPrepare(FASTLLM_SWA_GRID_ARG a, BF *feature) {
     const int i = blockIdx.x * Threads + threadIdx.x;
     const float frequency = i < a.rows * 32 ? powf(a.theta, -2.f * (i % 32) / 64.f) : 0.f;
@@ -18,6 +41,7 @@ __global__ __launch_bounds__(Threads) void SwaPrepare(FASTLLM_SWA_GRID_ARG a, BF
     asm volatile("" :: "f"(frequency));
     cudaGridDependencySynchronize();
 #endif
+    if constexpr (Fp8) PrefetchCommittedRing(a);
     if (feature) {
         for (int i = blockIdx.x * Threads + threadIdx.x; i < a.rows * 512; i += gridDim.x * Threads)
             reinterpret_cast<uint4 *>(feature)[i] = reinterpret_cast<const uint4 *>(a.hidden)[i];
@@ -32,6 +56,7 @@ __global__ __launch_bounds__(Threads) void SwaPrepare(FASTLLM_SWA_GRID_ARG a, BF
 }
 
 // Read immutable QKV weights while the preceding graph node packs activations.
+template<bool Append>
 __global__ __launch_bounds__(Threads) void SwaQkv(FASTLLM_SWA_GRID_ARG a) {
     extern __shared__ __align__(16) uint8_t stage[];
     __shared__ float part[16][128];
@@ -42,7 +67,8 @@ __global__ __launch_bounds__(Threads) void SwaQkv(FASTLLM_SWA_GRID_ARG a) {
     asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
     __syncthreads();
-    Project<true, true, true, 1, true>(a, part, stage);
+    // Append directly while the paired rotary coordinates share a projection tile.
+    Project<true, true, true, 1, !Append>(a, part, stage);
 }
 
 __device__ void RotateAppendSwa(const Args &a) {
@@ -68,6 +94,7 @@ __device__ void RotateAppendSwa(const Args &a) {
     }
 }
 
+template<bool Appended>
 __global__ __launch_bounds__(Threads, 2) void SwaPackedOutput(FASTLLM_SWA_GRID_ARG a) {
     __shared__ __align__(16) BF values[128 * RingValueTile];
     __shared__ float prob[Heads * 128], part[16][128];
@@ -76,9 +103,11 @@ __global__ __launch_bounds__(Threads, 2) void SwaPackedOutput(FASTLLM_SWA_GRID_A
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
-    RotateAppendSwa(a);
-    cooperative_groups::this_grid().sync();
-    RingAttention<false>(a, values, prob);
+    if constexpr (!Appended) {
+        RotateAppendSwa(a);
+        cooperative_groups::this_grid().sync();
+    }
+    RingAttention<false, false, Appended>(a, values, prob);
     cooperative_groups::this_grid().sync();
     ProjectAndReduceOutput<true, true>(a, part);
 }

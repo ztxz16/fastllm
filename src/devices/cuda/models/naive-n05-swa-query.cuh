@@ -1,9 +1,11 @@
 #pragma once
 #include "devices/cuda/fastllm-mxfp8-activation.cuh"
 #include "naive-n05-prefill-mma.cuh"
+#include "naive-n05-sm90-fp8-cache.cuh"
 #include "devices/cuda/naive-n05-swa-prefill.cuh"
 namespace naive_prefill_mma {
 // The Hopper block32 GEMM uses the standalone quantizer's 1e-4 floor and FP32 scale.
+template<bool Pair = false>
 __device__ __forceinline__ void StoreSwaBlock32(FastllmMxfp8Activation dst, int row, int col, uint4 word) {
     const auto *values = reinterpret_cast<const __nv_bfloat16 *>(&word);
     float maximum = 1.e-4f;
@@ -11,6 +13,25 @@ __device__ __forceinline__ void StoreSwaBlock32(FastllmMxfp8Activation dst, int 
     for (int i = 0; i < 8; ++i) maximum = fmaxf(maximum, fabsf(__bfloat162float(values[i])));
     maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1, 4));
     maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 2, 4));
+    if constexpr (Pair) {
+        const unsigned exponent = isinf(maximum) ? 255u : fastllm_mxfp8::ScaleExponent(maximum);
+        const float inv = __uint_as_float(exponent == 255 ? 0u : (254u - exponent) << 23);
+        if (col % 32 == 0) dst.scales[fastllm_mxfp8::ScaleIndex(dst, row, col)] = exponent;
+        // Preserve an all-zero vector explicitly on masked graph replays.
+        if ((word.x | word.y | word.z | word.w) == 0) {
+            *reinterpret_cast<uint2 *>(dst.values + size_t(row) * dst.width + col) = make_uint2(0, 0);
+            return;
+        }
+        auto encode = [inv](unsigned bits) -> unsigned {
+            const float a = __uint_as_float(bits << 16) * inv;
+            const float b = __uint_as_float(bits & 0xffff0000u) * inv;
+            return __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
+        };
+        const uint2 bytes = make_uint2(encode(word.x) | (encode(word.y) << 16),
+                                       encode(word.z) | (encode(word.w) << 16));
+        *reinterpret_cast<uint2 *>(dst.values + size_t(row) * dst.width + col) = bytes;
+        return;
+    }
     const float scale = exp2f(ceilf(log2f(maximum / 448.f)));
     if (col % 32 == 0) dst.scales[fastllm_mxfp8::ScaleIndex(dst, row, col)] = __float_as_uint(scale) >> 23;
     alignas(8) __nv_fp8_e4m3 packed[8];
@@ -18,14 +39,22 @@ __device__ __forceinline__ void StoreSwaBlock32(FastllmMxfp8Activation dst, int 
     for (int i = 0; i < 8; ++i) packed[i] = __nv_fp8_e4m3(__bfloat162float(values[i]) / scale);
     *reinterpret_cast<uint2 *>(dst.values + size_t(row) * dst.width + col) = *reinterpret_cast<uint2 *>(packed);
 }
-template <int Queries> struct SwaQueryStorage {
+template <int Queries, bool Compact = false> struct SwaQueryStorage {
+    using Element = std::conditional_t<Compact, uint8_t, BF>;
+    static constexpr int ValuePitch = Compact ? 144 : 136;
+    using ValueRow = Element[ValuePitch];
     BF q[Queries][8][200];
     union {
-        BF k[128 + Queries - 1][200];
-        BF v[128 + Queries - 1][136];
+        Element k[128 + Queries - 1][Compact ? 208 : 200];
+        ValueRow v[128 + Queries - 1];
     } tile;
     BF prob[Queries][8][136];
     int selected[128 + Queries - 1];
+
+    // The independent V tile follows the aligned end of the score storage.
+    static constexpr size_t ValueOffset() { return (sizeof(SwaQueryStorage) + 15) & ~size_t(15); }
+    static constexpr size_t VerifyBytes() { return ValueOffset() + (128 + Queries - 1) * sizeof(ValueRow); }
+    __device__ ValueRow *Values() { return reinterpret_cast<ValueRow *>(reinterpret_cast<char *>(this) + ValueOffset()); }
 };
 template <int Width, int Pitch, int Rows, int Threads = 256, bool Wait = true, class KV>
 __device__ void LoadSwaUnion(BF (*dst)[Pitch], int *selected, KV kv, int first, int keys, int stride,
@@ -48,8 +77,8 @@ __device__ void LoadSwaUnion(BF (*dst)[Pitch], int *selected, KV kv, int first, 
         __syncthreads();
     }
 }
-template <int Teams = 1, int Queries>
-__device__ __forceinline__ void SwaQueryScores(SwaQueryStorage<Queries> &s, const int *offsets,
+template <int Teams = 1, bool DenseWindow = false, int Queries, bool Compact>
+__device__ __forceinline__ void SwaQueryScores(SwaQueryStorage<Queries, Compact> &s, const int *offsets,
         const int *lengths, int count, const float *sink, int head, int w, int l) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using namespace naive_attention_bulk;
@@ -61,7 +90,8 @@ __device__ __forceinline__ void SwaQueryScores(SwaQueryStorage<Queries> &s, cons
 #pragma unroll
         for (int d = 0; d < 192; d += 16) {
             uint32_t a[4], b[2];
-            ld4(a, &s.tile.k[offsets[r] + w * 16 + ar][d + ac]);
+            if constexpr (Compact) naive_fp8_cache::KeyRegisters(a, s.tile.k, offsets[r] + w * 16, d, l);
+            else ld4(a, &s.tile.k[offsets[r] + w * 16 + ar][d + ac]);
             ld2(b, &s.q[r][l & 7][d + ((l >> 3) & 1) * 8]);
             mma(scores, a, b);
         }
@@ -69,21 +99,22 @@ __device__ __forceinline__ void SwaQueryScores(SwaQueryStorage<Queries> &s, cons
         for (int i = 0; i < 4; ++i) {
             int h = (l % 4) * 2 + i % 2, k = w * 16 + l / 4 + (i / 2) * 8;
             s.prob[r][h][k] = __float2bfloat16(
-                k < lengths[r] && s.selected[offsets[r] + k] >= 0 ? naive_dsa_decode::Round(naive_dsa_decode::Round(scores[i]) * rsqrtf(192.f))
+                k < lengths[r] && (DenseWindow || s.selected[offsets[r] + k] >= 0) ? naive_dsa_decode::Round(naive_dsa_decode::Round(scores[i]) * rsqrtf(192.f))
                                        : -INFINITY);
         }
     }
     __syncthreads();
 #pragma unroll
     for (int base = 0; base < Queries; base += Teams) if (int r = base + team; r < count)
-        Normalize<128, false>(&s.prob[r][0][0], sink, head, lengths[r], w, l);
+        // Every masked slot in the resident window was set to -INFINITY.
+        Normalize<128, false>(&s.prob[r][0][0], sink, head, DenseWindow ? 128 : lengths[r], w, l);
     __syncthreads();
 #endif
 }
-template <bool Pack = false, int Teams = 1, bool Block32 = false, int Queries>
-__device__ __forceinline__ void SwaQueryValues(SwaQueryStorage<Queries> &s, const int *offsets,
+template <bool Pack = false, int Teams = 1, bool Block32 = false, bool Paired = false, int Queries, bool Compact>
+__device__ __forceinline__ void SwaQueryValues(SwaQueryStorage<Queries, Compact> &s, const int *offsets,
         BF *out, int row, int count, int heads, int head, int w, int l, const int *lengths = nullptr,
-        FastllmMxfp8Activation packed = {}, BF (*valueTile)[136] = nullptr) {
+        FastllmMxfp8Activation packed = {}, typename SwaQueryStorage<Queries, Compact>::ValueRow *valueTile = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using namespace naive_attention_bulk;
     const auto values = valueTile ? valueTile : s.tile.v;
@@ -94,7 +125,8 @@ __device__ __forceinline__ void SwaQueryValues(SwaQueryStorage<Queries> &s, cons
 #pragma unroll
         for (int base = 0; base < Queries; base += Teams) if (int r = base + team; r < count) {
             uint32_t a[4], b[2];
-            ldt4(a, &values[offsets[r] + k + (l & 7) + (l >> 4) * 8][w * 16 + ((l >> 3) & 1) * 8]);
+            if constexpr (Compact) naive_fp8_cache::ValueRegisters(a, values, offsets[r] + k, w * 16, l);
+            else ldt4(a, &values[offsets[r] + k + (l & 7) + (l >> 4) * 8][w * 16 + ((l >> 3) & 1) * 8]);
             ld2(b, &s.prob[r][l & 7][k + ((l >> 3) & 1) * 8]);
             mma(acc[base / Teams], a, b);
         }
@@ -104,7 +136,7 @@ __device__ __forceinline__ void SwaQueryValues(SwaQueryStorage<Queries> &s, cons
         if (int r = base + team; r < count) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const int h = (l % 4) * 2 + i % 2, col = w * 16 + l / 4 + (i / 2) * 8;
+                const int h = (l % 4) * 2 + i % 2, col = w * 16 + (Compact ? l / 4 * 2 + i / 2 : l / 4 + (i / 2) * 8);
                 const BF value = __float2bfloat16(lengths && !lengths[r] ? 0.f : acc[base / Teams][i]);
                 if constexpr (Pack) s.q[r][h][col] = value;
                 else out[((size_t)(row + r) * heads + head + h) * 128 + col] = value;
@@ -119,7 +151,7 @@ __device__ __forceinline__ void SwaQueryValues(SwaQueryStorage<Queries> &s, cons
             const uint4 value = *reinterpret_cast<const uint4 *>(&s.q[r][h][col]);
             const int offset = (head + h) * 128 + col;
             *reinterpret_cast<uint4 *>(out + size_t(row + r) * heads * 128 + offset) = value;
-            if constexpr (Block32) StoreSwaBlock32(packed, row + r, offset, value);
+            if constexpr (Block32) StoreSwaBlock32<Paired>(packed, row + r, offset, value);
             else fastllm_mxfp8::Store8(packed, row + r, offset, value);
         }
     }
