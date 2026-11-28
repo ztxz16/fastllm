@@ -1,7 +1,9 @@
 #include "distributed/qwen3_generation.h"
 #include "json11.hpp"
+#include "generation_candidates.h"
 #include <cmath>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -13,9 +15,17 @@ using json11::Json;
 
 /**
  * 用确定的概率边界验证正式 CPU 采样入口，不启动 worker 或 CUDA。
- * @return 所有黄金输出和拒绝路径符合预期时为 0，否则为 1；输出逐例 JSON。
+ * 默认保留原24个采样用例；显式开启候选检查时额外运行8个独立用例。
+ * @param argc 参数数量，允许无选项或单个候选检查选项。
+ * @param argv 命令参数，唯一支持的选项为--with-candidates。
+ * @return 用例全部符合预期为0、用例失败为1、非法命令为2；有效调用输出逐例JSON。
  */
-int main() {
+int main(int argc, char **argv) {
+    const bool includeCandidates = argc == 2 && std::string(argv[1]) == "--with-candidates";
+    if (argc != 1 && !includeCandidates) {
+        std::cerr << "usage: fastllm_tp_sampling_check [--with-candidates]" << std::endl;
+        return 2;
+    }
     Json::array cases;
     bool passed = true;
     auto check = [&](const std::string &name, const std::vector<float> &logits,
@@ -80,6 +90,65 @@ int main() {
     check("large_top_p", {0}, options, 0, -1);
     options.topP = std::numeric_limits<double>::quiet_NaN();
     check("nan_top_p", {0}, options, 0, -1);
+
+    if (includeCandidates) {
+        // 与采样黄金用例分列；只验证同一个正式候选提取函数，不运行模型。
+        auto candidateCheck = [&](const std::string &name, const std::function<void()> &test) {
+            Json::object row{{"case", name}, {"backend", "coordinator_cpu_candidates"}, {"status", "PASS"}};
+            try { test(); }
+            catch (const std::exception &error) {
+                row["status"] = "FAIL";
+                row["reason"] = error.what();
+                passed = false;
+            }
+            cases.push_back(row);
+        };
+        auto require = [](bool ok) { if (!ok) throw std::runtime_error("candidate golden expectation mismatch"); };
+        candidateCheck("candidate_stable_ties", [&] {
+            const auto value = GenerationCandidates({0, 0, 0, 0, 0, 0}, 5);
+            require(value["schema"].string_value() == "raw_logits_top5_v1");
+            require(value["vocab_size"].int_value() == 6 && value["token_id"].int_value() == 5);
+            for (int i = 0; i < 5; ++i) {
+                require(value["top5"][i]["token_id"].int_value() == i);
+                require(std::abs(value["top5"][i]["logprob"].number_value() + std::log(6.0)) < 1e-12);
+            }
+            require(std::abs(value["selected_logprob"].number_value() + std::log(6.0)) < 1e-12);
+        });
+        candidateCheck("candidate_sampling_unmodified", [&] {
+            const std::vector<float> logits{0, 1, 2, 3, 4, 5};
+            Qwen3GenerationOptions sampling;
+            sampling.temperature = 0.7;
+            sampling.topK = 5;
+            const auto token = SampleQwen3(logits, sampling, 0.99);
+            const auto value = GenerationCandidates(logits, token);
+            require(SampleQwen3(logits, sampling, 0.99) == token);
+            require(value["token_id"].int_value() == int(token));
+            for (int i = 0; i < 5; ++i) require(value["top5"][i]["token_id"].int_value() == 5-i);
+        });
+        candidateCheck("candidate_extreme_finite_logits", [&] {
+            const auto value = GenerationCandidates({3.4e38f, -3.4e38f, 0, -1, -2}, 1);
+            require(value["top5"][0]["logprob"].number_value() == 0);
+            require(std::isfinite(value["selected_logprob"].number_value()) && value["selected_logprob"].number_value() < -6e38);
+        });
+        auto reject = [&](const std::vector<float> &logits, uint32_t token) {
+            bool rejected = false;
+            try { GenerationCandidates(logits, token); }
+            catch (const std::runtime_error &) { rejected = true; }
+            require(rejected);
+        };
+        candidateCheck("candidate_small_vocab_rejected", [&] { reject({0, 0, 0, 0}, 0); });
+        candidateCheck("candidate_outside_vocab_rejected", [&] { reject({0, 0, 0, 0, 0}, 5); });
+        candidateCheck("candidate_nan_rejected", [&] { reject({0, 0, 0, 0, std::numeric_limits<float>::quiet_NaN()}, 0); });
+        candidateCheck("candidate_infinity_rejected", [&] { reject({0, 0, 0, 0, std::numeric_limits<float>::infinity()}, 0); });
+        candidateCheck("candidate_optin_boolean_only", [&] {
+            require(!ReturnGenerationCandidates(Json::object{}));
+            require(ReturnGenerationCandidates(Json::object{{"return_candidates", true}}));
+            bool rejected = false;
+            try { ReturnGenerationCandidates(Json::object{{"return_candidates", 1}}); }
+            catch (const std::runtime_error &) { rejected = true; }
+            require(rejected);
+        });
+    }
     std::cout << Json(Json::object{{"status", passed ? "PASS" : "FAIL"}, {"cases", cases}}).dump() << std::endl;
     return passed ? 0 : 1;
 }

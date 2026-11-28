@@ -1,6 +1,7 @@
 #include "distributed/qwen3_generation.h"
 #include "distributed/batch_invariant.h"
 #include "tp_graph_report.h"
+#include "generation_candidates.h"
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -248,7 +249,7 @@ int main(int argc, char **argv) {
         channel.Write(Json::object{{"event", "ready"}, {"status", "PASS"}, {"protocol", 1},
             {"backend", "qwen_moe_attention_dp_ep"}, {"model_load_count", 1}, {"workers", workers},
             {"batch_invariant", mode},
-            {"cancellation", "round_boundary"}, {"token_events", true}, {"pd_storage_protocol", 1}, {"states", States(group)}});
+            {"cancellation", "round_boundary"}, {"token_events", true}, {"pd_storage_protocol", 1}, {"generation_candidates", 1}, {"states", States(group)}});
         Serve(group, channel, options.devices.size(), options.cudaGraph, timeout);
         return 0;
     } catch (const std::exception &error) {

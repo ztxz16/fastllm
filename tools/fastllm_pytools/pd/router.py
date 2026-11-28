@@ -58,6 +58,9 @@ class Router:
         return _core.stream('router.Router._generate_full', locals())
 
     def prepare(self, body):
+        candidates = body.get('return_candidates', False)
+        if type(candidates) is not bool:
+            raise ValueError('return_candidates must be boolean')
         from ..qwen3_process_chat import prepare_request, validate_request
         for field in ("tools", "tool_choice", "response_format", "logit_bias", "suffix"):
             if body.get(field):
@@ -70,11 +73,16 @@ class Router:
                 ("token_ids", []), ("max_new_tokens", 32), ("temperature", 0.0),
                 ("top_k", 0), ("top_p", 1.0), ("seed", 0), ("eos_token_ids", []))}
             validate_request(request, len(self.tokenizer))
+            if candidates:
+                request['return_candidates'] = True
             return request
-        return prepare_request(self.model_path, self.tokenizer, body.get("prompt", ""),
+        request = prepare_request(self.model_path, self.tokenizer, body.get("prompt", ""),
             raw="messages" not in body, messages=body.get("messages"),
             max_new_tokens=body.get("max_tokens", 32), temperature=body.get("temperature", 0.0),
             top_p=body.get("top_p", 1.0), top_k=body.get("top_k", 0), seed=body.get("seed", 0))
+        if candidates:
+            request['return_candidates'] = True
+        return request
 
 
 def serve(router, host, port):
@@ -120,6 +128,9 @@ def serve(router, host, port):
                 if body.get("n", 1) != 1 or body.get("stop") or body.get("logprobs"):
                     raise ValueError("PD endpoint currently supports n=1 without stop strings or logprobs")
                 request = router.prepare(body)
+                include_candidates = request.get('return_candidates', False)
+                from ..generation_candidates import candidate_step, request_digest
+                digest = request_digest(request) if include_candidates else None
                 chat = self.path == "/v1/chat/completions"
                 include_ids = body.get("return_token_ids", False)
                 if type(include_ids) is not bool:
@@ -142,8 +153,17 @@ def serve(router, host, port):
                 from ..qwen3_process_server import IncrementalTextDecoder
                 decoder = IncrementalTextDecoder(router.tokenizer)
                 result, texts, finish = [], [], None
+                candidates, identity, transfer = [], None, None
                 iterator = router.generate(request, budget, session=body.get("session_id"), live=streaming)
                 for event in iterator:
+                    if identity is not None and (identity != event['request'] or transfer != event['transfer']):
+                        raise ValueError('public output request/transfer identity changed')
+                    identity, transfer = event['request'], event['transfer']
+                    evidence = candidate_step(event) if include_candidates else None
+                    if evidence is not None:
+                        if evidence['index'] != len(result):
+                            raise ValueError('public candidate output position mismatch')
+                        candidates.append(evidence)
                     result.extend(event["token_ids"])
                     text = "".join(decoder.push(token) for token in event["token_ids"])
                     texts.append(text)
@@ -160,6 +180,8 @@ def serve(router, host, port):
                                      model=router.model_id, choices=[choice])
                         if include_ids:
                             chunk["token_ids"] = event["token_ids"]
+                        if include_candidates:
+                            chunk.update(transfer_id=transfer, request_digest=digest, candidate_steps=[evidence])
                         self.wfile.write(b"data: " + dumps(chunk) + b"\n\n")
                         self.wfile.flush()
                 tail = decoder.finish()
@@ -174,12 +196,14 @@ def serve(router, host, port):
                     choice = dict(index=0, finish_reason="stop" if finish == "eos" else finish)
                     content = "".join(texts) + tail
                     choice.update(dict(message=dict(role="assistant", content=content)) if chat else dict(text=content))
-                    response = dict(object="chat.completion" if chat else "text_completion", model=router.model_id,
+                    response = dict(id=identity, object="chat.completion" if chat else "text_completion", model=router.model_id,
                         choices=[choice],
                         usage=dict(prompt_tokens=len(request["token_ids"]), completion_tokens=len(result),
                                    total_tokens=len(request["token_ids"]) + len(result)))
                     if include_ids:
                         response["token_ids"] = result
+                    if include_candidates:
+                        response.update(transfer_id=transfer, request_digest=digest, candidate_steps=candidates)
                     self._reply(200, response)
             except (BrokenPipeError, ConnectionResetError):
                 budget.cancelled = True

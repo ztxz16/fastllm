@@ -102,7 +102,8 @@ void BindServiceOutput(Handlers &h) {
             put(r, "admitted", true);
             replica.attr("wait_capacity")(py::len(at(request, "token_ids")), true,
                                           num(at(request, "max_new_tokens")) - 1, until, get(r, "cancelled"));
-            O callback = py::cpp_function([&](O token) {
+            const bool candidates = truth(request.attr("get")("return_candidates", false));
+            auto publish = [&](O token, O evidence) {
                 if (cancelled(r) || truth(closed.attr("is_set")()) || now() >= until) {
                     get(r, "cancelled").attr("set")();
                     fail("complete request cancelled or timed out", PyExc_InterruptedError);
@@ -114,12 +115,24 @@ void BindServiceOutput(Handlers &h) {
                     finish = py::str("length");
                 L ids;
                 ids.append(token);
-                emit(D("event"_a = "token_delta", "index"_a = index++, "token_ids"_a = ids,
-                       "finish_reason"_a = finish, "request"_a = get(id, "request"),
-                       "transfer"_a = get(id, "transfer")));
-            });
-            get(replica, "session")
-                .attr("generate")(request, "cancel_event"_a = get(r, "cancelled"), "on_token"_a = callback);
+                D event("event"_a = "token_delta", "index"_a = index++, "token_ids"_a = ids,
+                        "finish_reason"_a = finish, "request"_a = get(id, "request"),
+                        "transfer"_a = get(id, "transfer"));
+                if (candidates) event["candidates"] = evidence;
+                emit(event);
+            };
+            if (candidates) {
+                O callback = py::cpp_function([&](D step) {
+                    require(equal(at(step, "index"), py::int_(index)), "full candidate position mismatch");
+                    publish(at(step, "token_id"), at(step, "candidates"));
+                });
+                get(replica, "session").attr("generate")(
+                    request, "cancel_event"_a = get(r, "cancelled"), "on_step"_a = callback);
+            } else {
+                O callback = py::cpp_function([&](O token) { publish(token, none()); });
+                get(replica, "session").attr("generate")(
+                    request, "cancel_event"_a = get(r, "cancelled"), "on_token"_a = callback);
+            }
             replica.attr("refresh_cache")();
             emit(D("event"_a = "finished", "request"_a = get(id, "request"),
                    "transfer"_a = get(id, "transfer")));
@@ -151,7 +164,14 @@ void BindServiceOutput(Handlers &h) {
             put(s, "cache_sequence", num(get(s, "cache_sequence")) + 1);
             put(s, "cache_snapshot", cached);
         }
+        bool candidates = true;
+        for (auto replica : get(s, "replicas")) {
+            O ready = py::getattr(get(replica, "session"), "ready", none());
+            candidates = candidates && py::isinstance<D>(ready) &&
+                equal(ready.attr("get")("generation_candidates"), py::int_(1));
+        }
         return D("peer"_a = asdict(get(s, "peer")), "role"_a = get(s, "role"),
+                 "generation_candidates"_a = (candidates ? 1 : 0),
                  "model"_a = get(item(get(s, "replicas"), py::int_(0)), "model_id"), "healthy"_a = healthy,
                  "load"_a = load, "preemptions"_a = preemptions,
                  "pending_control"_a = py::len(get(s, "control_outbox")),

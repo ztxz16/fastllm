@@ -80,7 +80,7 @@ def candidate_check(token, own, other, tolerance):
     """/**
      * 对照vLLM生成候选规则：先查对方集合，再比较本侧分数与对方末位门槛。
      * 这是单侧下限判断，不是同一Token在两边的logprob误差，也不证明实际近同分。
-     * @param token 本侧实际贪心选择。
+     * @param token 本侧实际选择，可为贪心或固定配置采样的结果。
      * @param own 本侧Top-K的Token到归一化logprob映射。
      * @param other 对方Top-K映射。
      * @param tolerance 大于零才启用额外门槛；零表示严格互包含。
@@ -168,6 +168,11 @@ def compare_generation_all(actual, expected):
      * @return 整体状态、接受等级、单项告警和首次分歧；证据非法时抛出异常。
      */"""
     base = _pair(actual, expected, 5)
+    return _cascade(base, lambda: _candidates(actual, expected, base, 5))
+
+
+def _cascade(base, candidate_factory):
+    """/** 共用三级接受逻辑，只有exact未通过才取得候选，不运行numeric。 */"""
     names = ('exact', 'top5', 'top5_near_tie')
     levels = {name: dict(status='SKIP', reason='earlier level accepted', candidate_checks=[],
                         near_tie_accepted_directions=0) for name in names}
@@ -175,7 +180,7 @@ def compare_generation_all(actual, expected):
     accepted = 'exact' if base['exact_match'] else None
     candidates = None
     if accepted is None:
-        candidates = _candidates(actual, expected, base, 5)
+        candidates = candidate_factory()
         levels['top5'] = _level(base, 'top5', _checks(candidates, 0.0))
         if levels['top5']['status'] == 'PASS':
             accepted = 'top5'
@@ -221,3 +226,40 @@ def compare_token_ids(actual, expected, count):
                 first_divergence_token_1based=first,
                 warnings=[] if same else ['exact: generated token IDs differ'],
                 reason='' if same else 'candidate evidence missing; cannot complete generation cascade')
+
+
+def compare_candidate_outputs(actual, expected, request, count):
+    """/**
+     * 比较正式HTTP同一次自由生成的候选证据，支持贪心与固定种子采样。
+     * 两边完整输出和候选链均须有效；只比较首个分歧位置之前相同的输入历史。
+     * @param actual 绑定模型、请求摘要、交接身份和逐位置Top5的实际响应。
+     * @param expected 相同语义请求的Attention或普通完整服务参考响应。
+     * @param request 两边共同的Prompt和Sampling配置，不更换seed或采样器。
+     * @param count 约定输出长度；不接受EOS提前截断或缺失证据。
+     * @return 逐级接受结论；执行证据缺失/串线/非法时抛出ValueError。
+     */"""
+    from fastllm_pytools.generation_candidates import validate_trace
+    token_result = compare_token_ids(actual['token_ids'], expected['token_ids'], count)
+    a, b = validate_trace(actual, request), validate_trace(expected, request)
+    if actual['model'] != expected['model'] or a[0]['vocab_size'] != b[0]['vocab_size']:
+        raise ValueError('candidate model or vocabulary differs')
+    if request.get('temperature', 0) == 0:
+        for steps in (a, b):
+            if any(step['token_id'] != step['top5'][0]['token_id'] for step in steps):
+                raise ValueError('greedy output is not the stable Top5 maximum')
+    first = token_result['first_divergence_token_1based']
+    same = first is None
+    base = dict(exact_match=same, token_match=same, text_match=None,
+                first_divergence_token_1based=first, compared_steps=first or count,
+                uncompared_steps=count-(first or count))
+
+    def candidates():
+        i = first-1
+        return (a[i]['token_id'], b[i]['token_id'],
+                {v['token_id']: v['logprob'] for v in a[i]['top5']},
+                {v['token_id']: v['logprob'] for v in b[i]['top5']})
+
+    result = _cascade(base, candidates)
+    result.update(comparison_scope='actual output token IDs; first divergence on common history',
+                  evidence_schema='raw_logits_top5_v1')
+    return result

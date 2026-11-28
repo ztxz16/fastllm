@@ -91,6 +91,21 @@ def fixture():
 
     def send(value):
         nonlocal saved_prompt
+        if mode.startswith('candidate_'):
+            if value['event'] == 'ready':
+                value['generation_candidates'] = 1
+            if value['event'] == 'token':
+                from test_generation_candidates import evidence
+                value['candidates'] = evidence(value['token_id'])
+                if mode == 'candidate_bad_token':
+                    value['candidates']['token_id'] += 1
+            if value['event'] == 'result' and value.get('status') == 'PASS':
+                from test_generation_candidates import evidence
+                value['steps'] = [dict(token_id=t, candidates=evidence(t)) for t in value['token_ids']]
+                if mode == 'candidate_final_mismatch':
+                    value['steps'][0]['candidates']['vocab_size'] += 1
+                if mode == 'candidate_missing_final':
+                    value['steps'] = []
         if value['event'] == 'ready' and mode != 'load_legacy':
             value.update(load_stats=1, load=load_state())
         if value['event'] not in ('token', 'load') and mode != 'graph_missing':

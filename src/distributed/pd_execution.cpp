@@ -380,6 +380,10 @@ void BindNative(Handlers &h) {
     h["native.NativeReplica.generate"] = [](D a) {
         auto s = self(a), id = at(a, "identity"), cancel = at(a, "cancelled");
         D request = at(a, "request");
+        const bool candidates = truth(request.attr("get")("return_candidates", false));
+        if (candidates)
+            require(equal(get(get(s, "session"), "ready").attr("get")("generation_candidates"), py::int_(1)),
+                    "native candidate evidence unavailable; rebuild coordinator");
         D sampling("temperature"_a = request.attr("get")("temperature", 0.0),
                    "top_k"_a = request.attr("get")("top_k", 0), "top_p"_a = request.attr("get")("top_p", 1.0),
                    "seed"_a = request.attr("get")("seed", 0));
@@ -423,18 +427,21 @@ void BindNative(Handlers &h) {
                         }
                     }
                 }
-                token = at(command(s, "step",
-                                   D("input"_a = token, "sampling"_a = sampling, "first"_a = index == 0,
-                                     "context"_a = get(id, "transfer"))),
-                           "token");
+                D fields("input"_a = token, "sampling"_a = sampling, "first"_a = index == 0,
+                         "context"_a = get(id, "transfer"));
+                if (candidates) fields["return_candidates"] = true;
+                O step = command(s, "step", fields);
+                token = at(step, "token");
                 generated.append(token);
                 O finish = none();
                 if (truth(module("operator").attr("contains")(eos, token)))
                     finish = py::str("eos");
                 else if (index + 1 == maximum)
                     finish = py::str("length");
-                at(a, "_emit")(D("event"_a = "token_delta", "index"_a = index,
-                                 "token_ids"_a = list(py::make_tuple(token)), "finish_reason"_a = finish));
+                D event("event"_a = "token_delta", "index"_a = index,
+                        "token_ids"_a = list(py::make_tuple(token)), "finish_reason"_a = finish);
+                if (candidates) event["candidates"] = at(step, "candidates");
+                at(a, "_emit")(event);
                 if (!finish.is_none())
                     break;
             }
