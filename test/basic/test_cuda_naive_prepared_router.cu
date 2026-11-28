@@ -1,6 +1,7 @@
 // Validate BF16/FP8 preparation and the FP32 router error contract.
 // Includes unprepared four-row reuse, ragged tiles, guards, routing and changing-input Graph replay.
 #include <cuda_runtime.h>
+#include "devices/cuda/fastllm-cuda-launch.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include "../../src/devices/multicuda/fastllm-attention-output-rows.cuh"
@@ -50,6 +51,73 @@ void CheckBlock128(const FastllmMoePreparedInput &p,int rows) {
  for(auto v:read(p.block128-64,64))need(v==0x55,"block128 prefix guard");
  for(auto v:read(p.block128+33920,64))need(v==0x55,"block128 suffix guard");
 }
+#if CUDART_VERSION >= 12000
+static __global__ void DelayedResidual(const uint4 *input, uint4 *hidden) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+    const auto start = clock64();
+    while (clock64() - start < 40000) __nanosleep(64);
+#endif
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    hidden[index] = input[index];
+}
+
+template<bool Prepare>
+static void CheckRouterDependency(BF16 *input, const float *weights, const float *gamma,
+        BF16 *norm[2], float *scores[2], FastllmMoePreparedInput prepared[2]) {
+    constexpr int rows = 8, width = 4096;
+    const void *consumer = Prepare ? (const void *)NormRowsRouterDirect<8, 2, true, 8, false, true>
+                                      : (const void *)NormRowsRouterExperts<8, false, true>;
+    cudaFuncAttributes attributes{};
+    ck(cudaFuncGetAttributes(&attributes, consumer));
+    if (attributes.ptxVersion < 90 || attributes.binaryVersion < 90) return;
+    BF16 *hidden = alloc<BF16>(rows * width);
+    for (int i = 0; i < 2; ++i) {
+        prepared[i].block128 = nullptr;
+        prepared[i].overlapVerifyGate = true;
+        ck(cudaMemset(prepared[i].epoch, 0, sizeof(uint64_t)));
+    }
+    auto stream = cudaStreamPerThread;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    DelayedResidual<<<128, 32, 0, stream>>>((const uint4 *)input, (uint4 *)hidden);
+    if constexpr (Prepare)
+        ck(fastllm::cuda_launch::LaunchProgrammatic<NormRowsRouterDirect<8, 2, true, 8, false, true>>(
+            dim3(32, 4), 256, 0, stream, hidden, weights, scores[1], gamma, norm[1], 1e-6f, rows,
+            prepared[1], (const BF16 *)nullptr, (BF16 *)nullptr));
+    else
+        ck(fastllm::cuda_launch::LaunchProgrammatic<NormRowsRouterExperts<8, false, true>>(
+            dim3(32, 4), 256, 0, stream, hidden, weights, scores[1], gamma, norm[1], 1e-6f, rows,
+            FastllmMoePreparedInput{}));
+    ck(cudaStreamEndCapture(stream, &graph));
+    ck(cudaGraphInstantiate(&exec, graph, 0));
+    std::vector<BF16> values(rows * width);
+    for (int replay = 0; replay < 4; ++replay) {
+        for (int i = 0; i < rows * width; ++i)
+            values[i] = __float2bfloat16_rn(float((i + 7 * replay) % 31 - 15));
+        ck(cudaMemcpyAsync(input, values.data(), values.size() * sizeof(BF16), cudaMemcpyHostToDevice, stream));
+        ck(cudaMemsetAsync(hidden, 0xff, values.size() * sizeof(BF16), stream));
+        if constexpr (!Prepare)
+            NormRowsRouterExperts<4><<<dim3(64, 4), 256, 0, stream>>>(input, weights, scores[0],
+                gamma, norm[0], 1e-6f, rows);
+        else NormRowsRouterDirect<8><<<dim3(32, 4), 256, 0, stream>>>(input, weights, scores[0],
+            gamma, norm[0], 1e-6f, rows, prepared[0]);
+        ck(cudaGraphLaunch(exec, stream));
+        ck(cudaStreamSynchronize(stream));
+        need(SameBits(read(scores[0], rows * 256), read(scores[1], rows * 256)), "PDL router scores");
+        need(SameBits(read(norm[0], values.size()), read(norm[1], values.size())), "PDL normalized rows");
+        if constexpr (!Prepare) continue;
+        need(read(prepared[0].values, rows * width) == read(prepared[1].values, rows * width), "PDL FP8 values");
+        need(read(prepared[0].scales, rows * 128) == read(prepared[1].scales, rows * 128), "PDL FP8 scales");
+        need(read(prepared[0].epoch, 1) == read(prepared[1].epoch, 1), "PDL routing epoch");
+    }
+    ck(cudaGraphExecDestroy(exec));
+    ck(cudaGraphDestroy(graph));
+    ck(cudaFree(hidden));
+}
+#endif
+
 void ValidateWideRouter();
 int main(){try{
  int devices=0;cudaDeviceProp prop{};
@@ -120,6 +188,10 @@ int main(){try{
    ck(cudaGraphExecDestroy(ex));ck(cudaGraphDestroy(g));}
  }
  }
+#if CUDART_VERSION >= 12000
+ CheckRouterDependency<true>(x, w, gamma, norm, out, prepared);
+ CheckRouterDependency<false>(x, w, gamma, norm, out, prepared);
+#endif
  ValidateWideRouter();
  printf("ROUTER_VALIDATE_PASS cases=%d max_row_router_rel_l2=%.9g max_abs=%.9g norm_fp8_scale_guard_bitwise=1 dynamic_graph_rows=%zu\n",cases,maxL2,maxAbs,rowCount);
 }catch(const std::exception&e){fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
@@ -139,16 +211,22 @@ __global__ void ReferenceWide(const BF16*x,int rows,uint8_t*out,int*counts,uint6
  if(k==0&&t<16)out[row*4112+4096+t]=0;
 }
 void ValidateWideRouter(){
- ck(cudaSetDevice(0));constexpr int B=16*4240, Modes=2;
+ ck(cudaSetDevice(0));constexpr int B=16*4240, Modes=3;
  auto*x=alloc<BF16>(16*4096);auto*w=alloc<float>(256*4096);auto*g=alloc<float>(4096);
  BF16*n[Modes];float*y[Modes];FastllmMoePreparedInput p[Modes];uint8_t*buf[Modes];
  for(int j=0;j<Modes;++j){n[j]=alloc<BF16>(17*4096);y[j]=alloc<float>(17*256);buf[j]=alloc<uint8_t>(B+128);p[j].block128=buf[j]+64;p[j].counters=alloc<int>(256);p[j].epoch=alloc<uint64_t>(1);}
  std::mt19937 gen(78912);std::normal_distribution<float>d;std::vector<BF16>hx(16*4096);std::vector<float>hw(256*4096),hg(4096);
  for(auto&v:hw)v=.02f*d(gen);for(auto&v:hg)v=1.f+.2f*d(gen);
  ck(cudaMemcpy(w,hw.data(),hw.size()*4,cudaMemcpyHostToDevice));ck(cudaMemcpy(g,hg.data(),hg.size()*4,cudaMemcpyHostToDevice));
+ auto *delayed=alloc<BF16>(16*4096);
  auto run=[&](int mode,int rows,const float*weight){
   if(mode==0){NormRowsRouterDirect<8,4,false><<<dim3(32,(rows+3)/4),256,0,cudaStreamPerThread>>>(x,weight,y[0],g,n[0],1e-6f,rows,{});ReferenceWide<<<512,128,0,cudaStreamPerThread>>>(n[0],rows,p[0].block128,p[0].counters,p[0].epoch);}
   if(mode==1)NormRowsRouterDirect<8,4,true,16><<<dim3(32,4),256,0,cudaStreamPerThread>>>(x,weight,y[1],g,n[1],1e-6f,rows,p[1]);
+  if(mode==2){
+   DelayedResidual<<<256,32,0,cudaStreamPerThread>>>((const uint4*)x,(uint4*)delayed);
+   ck(fastllm::cuda_launch::LaunchProgrammatic<NormRowsRouterDirect<8,4,true,16,false,true>>(
+       dim3(32,4),256,0,cudaStreamPerThread,delayed,weight,y[2],g,n[2],1e-6f,rows,p[2],(const BF16*)nullptr,(BF16*)nullptr));
+  }
  };
  for(int rows=9;rows<=16;++rows){
   cudaGraph_t graph;cudaGraphExec_t exec;
@@ -157,6 +235,7 @@ void ValidateWideRouter(){
    float amplitude=seed%4==0?0.f:seed%4==1?.01f:seed%4==2?1.f:100.f;
    for(auto&v:hx)v=__float2bfloat16_rn(amplitude*d(gen));ck(cudaMemcpy(x,hx.data(),hx.size()*2,cudaMemcpyHostToDevice));
    for(int j=0;j<Modes;++j){ck(cudaMemset(n[j],0x55,17*4096*2));ck(cudaMemset(y[j],0x55,17*256*4));ck(cudaMemset(buf[j],0x55,B+128));ck(cudaMemset(p[j].counters,0x55,1024));uint64_t ep=123+seed;ck(cudaMemcpy(p[j].epoch,&ep,8,cudaMemcpyHostToDevice));}
+   ck(cudaMemset(delayed,0xff,16*4096*sizeof(BF16)));
    if(seed%2)ck(cudaGraphLaunch(exec,cudaStreamPerThread));else for(int j=0;j<Modes;++j)run(j,rows,w);
    ck(cudaStreamSynchronize(cudaStreamPerThread));
    for(int j=1;j<Modes;++j){need(SameBits(read(n[0],17*4096),read(n[j],17*4096)),"wide norm/guard differs");need(SameBits(read(y[0],17*256),read(y[j],17*256)),"wide router/guard differs");need(read(buf[0],B+128)==read(buf[j],B+128),"wide FP8 block128/guard differs");}
@@ -166,5 +245,5 @@ void ValidateWideRouter(){
  }
  puts("WIDE_ROUTER_PASS rows9..16 seeds32 changing_graph norm_router_block128_guard_bitwise=1");
  for(int j=0;j<Modes;++j){ck(cudaFree(n[j]));ck(cudaFree(y[j]));ck(cudaFree(buf[j]));ck(cudaFree(p[j].counters));ck(cudaFree(p[j].epoch));}
- ck(cudaFree(x));ck(cudaFree(w));ck(cudaFree(g));
+ ck(cudaFree(delayed));ck(cudaFree(x));ck(cudaFree(w));ck(cudaFree(g));
 }

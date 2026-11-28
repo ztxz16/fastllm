@@ -4,45 +4,56 @@
 // logical KV page. Exchange a sorted list per owner through the same registered
 // TP mailbox used later by the output projection. No additional collective node.
 namespace hopper_verify {
-__device__ void ProjectIndex(const Args &a, float (&part)[16][128]) {
+template <bool Wide, bool KeyOnly = false> __device__ void ProjectIndex(const Args &a, float (&part)[16][128]) {
     const int t = threadIdx.x, warp = t / 32, g = t % 32 / 4, quad = t % 4;
-    constexpr int Tiles = 137; // 2048 query + 128 key + 16 head weights
-    for (int task = blockIdx.x; task < ((a.rows + 7) / 8) * Tiles; task += gridDim.x) {
-        const int tile = task % Tiles, first = task / Tiles * 8, row = first + g;
+    // Dense attention only needs the cached 128-channel key for later sparse replays.
+    constexpr int Tiles = KeyOnly ? 8 : 137; // 2048 query + 128 key + 16 head weights
+    constexpr int Groups = Wide ? 2 : 1;
+    for (int task = blockIdx.x; task < (Wide ? Tiles : ((a.rows + 7) / 8) * Tiles); task += gridDim.x) {
+        const int tile = (KeyOnly ? 128 : 0) + task % Tiles, first = task / Tiles * 8;
         const BF *w = tile < 128 ? a.iqWeight : tile < 136 ? a.ikWeight : a.iwWeight;
         const int base = (tile < 128 ? tile : tile < 136 ? tile - 128 : 0) * 16;
-        float acc[4]{};
+        float acc[Groups][4]{};
         for (int group = warp; group < 128; group += 16) {
             int k = group * 32 + quad * 8;
-            uint4 x = row < a.rows ? *reinterpret_cast<const uint4 *>(a.input + row * 4096 + k)
-                                   : make_uint4(0, 0, 0, 0);
-            fastllm_swa_mma::Step(acc, *reinterpret_cast<const uint4 *>(w + (base + g) * 4096 + k),
-                                  *reinterpret_cast<const uint4 *>(w + (base + g + 8) * 4096 + k), x);
+            const uint4 lo = *reinterpret_cast<const uint4 *>(w + (base + g) * 4096 + k);
+            const uint4 hi = *reinterpret_cast<const uint4 *>(w + (base + g + 8) * 4096 + k);
+#pragma unroll
+            for (int half = 0; half < Groups; ++half) {
+                const int row = first + half * 8 + g;
+                const uint4 x = row < a.rows ? *reinterpret_cast<const uint4 *>(a.input + row * 4096 + k)
+                                             : make_uint4(0, 0, 0, 0);
+                fastllm_swa_mma::Step(acc[half], lo, hi, x);
+            }
         }
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            part[warp][(g + j / 2 * 8) * 8 + quad * 2 + j % 2] = acc[j];
-        __syncthreads();
-        if (t < 128 && first + t % 8 < a.rows) {
-            float sum = 0.f;
+        for (int half = 0; half < Groups; ++half) {
 #pragma unroll
-            for (int j = 0; j < 16; ++j)
-                sum += part[j][t];
-            BF rounded = __float2bfloat16_rn(sum);
-            a.indexRaw[(first + t % 8) * 2192 + tile * 16 + t / 8] =
-                tile == 136 ? __float2bfloat16_rn(float(rounded) * .25f) : rounded;
+            for (int j = 0; j < 4; ++j)
+                part[warp][(g + j / 2 * 8) * 8 + quad * 2 + j % 2] = acc[half][j];
+            __syncthreads();
+            if (t < 128 && first + half * 8 + t % 8 < a.rows) {
+                float sum = 0.f;
+#pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    sum += part[j][t];
+                BF rounded = __float2bfloat16_rn(sum);
+                a.indexRaw[(first + half * 8 + t % 8) * 2192 + tile * 16 + t / 8] =
+                    tile == 136 ? __float2bfloat16_rn(float(rounded) * .25f) : rounded;
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 
-__device__ void PrepareIndex(const Args &a, float *mem) {
+template<bool Replicated = false, bool KeyOnly = false> __device__ void PrepareIndex(const Args &a, float *mem) {
     const int t = threadIdx.x;
-    for (int work = blockIdx.x; work < a.rows * 17; work += gridDim.x) {
-        const int row = work / 17, head = work % 17;
-        const auto &r = a.batch.rows[row];
+    constexpr int HeadsPerRow = KeyOnly ? 1 : 17;
+    for (int work = blockIdx.x; work < a.rows * HeadsPerRow; work += gridDim.x) {
+        const int row = work / HeadsPerRow, head = KeyOnly ? 16 : work % HeadsPerRow;
+        const auto &r = a.Row(row);
         const int live = *r.liveKeys, page = r.pageLen, localPage = page / 8;
-        if (live <= 0 || live > r.capacity || (head == 16 && (live - 1) % page / localPage != a.rank))
+        if (live <= 0 || live > r.capacity || (!Replicated && head == 16 && (live - 1) % page / localPage != a.rank))
             continue;
         const BF *input = a.indexRaw + row * 2192 + head * 128;
         float x = t < 128 ? float(input[t]) : 0.f;
@@ -76,6 +87,17 @@ __device__ void PrepareIndex(const Args &a, float *mem) {
                                       CustomArNormRound(mem[t ^ 32] * CustomArNormRound(sinf(angle))));
         }
         __syncthreads();
+        if constexpr (Replicated) {
+            if (head == 16 && !(r.fp8 && r.keyStride == QDim + FastllmNaiveIndexerBytes)) {
+                if (t < 128) {
+                    auto cache = FastllmNaiveResolveDSARow(r);
+                    FastllmNaiveKVWriteRow dest{const_cast<void *>(cache.key), cache.fp8};
+                    dest[size_t(FastllmNaivePhysicalRow(cache, live - 1)) * cache.keyStride + QDim + t] = __float2bfloat16_rn(x);
+                }
+                __syncthreads();
+                continue;
+            }
+        }
         if (t < 128)
             mem[t] = fabsf(x);
         __syncthreads();
@@ -88,14 +110,26 @@ __device__ void PrepareIndex(const Args &a, float *mem) {
         if (head < 16) {
             if (t == 0)
                 a.iqScale[row * 16 + head] = scale;
-            if (t < 128)
-                a.iqBytes[(row * 16 + head) * 128 + t] =
-                    __nv_fp8_e4m3(fminf(448.f, fmaxf(-448.f, x / scale))).__x;
+            if (t < 128) {
+                auto q = __nv_fp8_e4m3(fminf(448.f, fmaxf(-448.f, x / scale)));
+                if constexpr (Replicated) {
+                    auto *dst = a.indexRaw + row * 2192 + head * 128;
+                    if (r.fp8) reinterpret_cast<uint8_t *>(dst)[t] = q.__x;
+                    else dst[t] = __float2bfloat16_rn(float(q));
+                } else
+                    a.iqBytes[(row * 16 + head) * 128 + t] = q.__x;
+            }
         } else {
             const int logical = live - 1;
-            int physical =
-                static_cast<const int *>(r.cache[2])[logical / page] * localPage + logical % localPage;
-            auto *dst = (uint8_t *)r.cache[4] + size_t(physical) * FastllmNaiveIndexerBytes;
+            uint8_t *dst;
+            if constexpr (Replicated) {
+                const auto cache = FastllmNaiveResolveDSARow(r);
+                dst = static_cast<uint8_t *>(const_cast<void *>(cache.key)) +
+                    size_t(FastllmNaivePhysicalRow(cache, logical)) * cache.keyStride + QDim;
+            } else {
+                const int physical = static_cast<const int *>(r.cache[2])[logical / page] * localPage + logical % localPage;
+                dst = static_cast<uint8_t *>(const_cast<void *>(r.cache[4])) + size_t(physical) * FastllmNaiveIndexerBytes;
+            }
             if (t < 128)
                 dst[t] = __nv_fp8_e4m3(fminf(448.f, fmaxf(-448.f, x / scale))).__x;
             if (!t) {
@@ -129,7 +163,7 @@ __device__ void ScoreIndex(const Args &a) {
     const int lane = threadIdx.x % 32, g = lane / 4, quad = lane % 4, tiles = ShardWidth / 16;
     for (int work = blockIdx.x * 16 + threadIdx.x / 32; work < a.rows * tiles; work += gridDim.x * 16) {
         const int row = work / tiles, first = work % tiles * 16;
-        const auto &r = a.batch.rows[row];
+        const auto &r = a.Row(row);
         const int page = r.pageLen, step = page / 8,
                   n = ShardCount(max(0, min(r.capacity, *r.liveKeys)), page, a.rank);
         if (first >= n)
@@ -179,7 +213,7 @@ template <int Items> using ShardSort = cub::BlockRadixSort<unsigned, Threads, It
 template <int Items>
 __device__ void PublishIndexRow(const Args &a, int row, int n,
                                 typename ShardSort<Items>::TempStorage &storage) {
-    int keysPage = a.batch.rows[row].pageLen;
+    int keysPage = a.Row(row).pageLen;
     unsigned keys[Items];
     int positions[Items];
 #pragma unroll
@@ -204,27 +238,29 @@ __device__ void ExchangeIndex(const Args &a) {
         ShardSort<1>::TempStorage shortList;
         ShardSort<2>::TempStorage fullList;
     } sort;
-    const int row = blockIdx.x;
-    if (row >= a.rows)
-        return;
-    const auto &r = a.batch.rows[row];
-    const int live = max(0, min(r.capacity, *r.liveKeys)), n = ShardCount(live, r.pageLen, a.rank);
-    if (n <= 512)
-        PublishIndexRow<1>(a, row, n, sort.shortList);
-    else
-        PublishIndexRow<2>(a, row, n, sort.fullList);
-    __threadfence_system();
-    __syncthreads();
-    CustomArBarrierStart<8>(a.signals, a.signals.signals[a.rank], a.rank);
-    const auto peers = *a.peers;
-    for (int i = threadIdx.x; i < 8192; i += Threads) {
-        int owner = i / 1024, pos = i % 1024;
-        a.lists[row * 8192 + i] =
-            pos < ShardCount(live, r.pageLen, owner)
-                ? reinterpret_cast<const unsigned long long *>(peers.ptrs[owner])[row * 1024 + pos]
-                : 0;
+    const int slots = a.signalSlots;
+    if (blockIdx.x >= slots) return;
+    for (int row = blockIdx.x; row < a.rows; row += slots) {
+        const auto &r = a.Row(row);
+        const int live = max(0, min(r.capacity, *r.liveKeys)), n = ShardCount(live, r.pageLen, a.rank);
+        if (n <= 512)
+            PublishIndexRow<1>(a, row, n, sort.shortList);
+        else
+            PublishIndexRow<2>(a, row, n, sort.fullList);
+        __threadfence_system();
+        __syncthreads();
+        CustomArBarrierStart<8>(a.signals, a.signals.signals[a.rank], a.rank);
+        const auto peers = a.peers.Load();
+        for (int i = threadIdx.x; i < 8192; i += Threads) {
+            int owner = i / 1024, pos = i % 1024;
+            a.lists[row * 8192 + i] =
+                pos < ShardCount(live, r.pageLen, owner)
+                    ? reinterpret_cast<const unsigned long long *>(peers.ptrs[owner])[row * 1024 + pos]
+                    : 0;
+        }
+        CustomArBarrierFinal<8>(a.signals, a.signals.signals[a.rank], a.rank);
+        __syncthreads();
     }
-    CustomArBarrierFinal<8>(a.signals, a.signals.signals[a.rank], a.rank);
 }
 
 // One warp merges the next 32 items from two sorted lists. The 64-bit key
@@ -241,7 +277,7 @@ __device__ void MergeIndexPairs(const Args &a, const unsigned long long *input,
         const int pair = (work / (OutputStride / 32)) % Pairs;
         const int row = work / (Pairs * (OutputStride / 32));
         const int first = work % (OutputStride / 32) * 32;
-        const auto &r = a.batch.rows[row];
+        const auto &r = a.Row(row);
         const int live = max(0,min(r.capacity,*r.liveKeys));
         const int span = (r.pageLen / 8) * Sources, base = (live / r.pageLen) * span;
         const int tail = live % r.pageLen - pair * 2 * span;

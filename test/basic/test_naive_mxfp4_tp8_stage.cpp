@@ -30,25 +30,40 @@ Bytes expert(int n, int k, int seed) {
 }
 void routedRows(void *layer) {
     constexpr int hidden = 4096, experts = 256, top = 8;
-    std::vector<uint16_t> x(8 * hidden), expected(x.size()), actual(x.size());
+    constexpr int maxRows = kFastllmMxfp4LocalRoutedMaxRows;
+    std::vector<uint16_t> x(maxRows * hidden), expected(x.size()), actual(x.size());
     for (size_t i = 0; i < x.size(); ++i)
         x[i] = uint16_t(0x3c40 + (i * 271 + i / hidden * 13) % 192 + ((i % 3) ? 0 : 0x8000));
-    std::vector<float> probabilities(8 * experts), bias(experts), scores(8 * top);
-    std::vector<int32_t> ids(8 * top);
+    std::vector<float> probabilities(maxRows * experts), bias(experts), scores(maxRows * top);
+    std::vector<int32_t> ids(maxRows * top);
     auto in = allocate(x.size() * 2), out = allocate(x.size() * 2), baseline = allocate(x.size() * 2);
     auto probs = allocate(probabilities.size() * 4), correction = allocate(experts * 4);
     auto routes = allocate(ids.size() * 4), weights = allocate(scores.size() * 4);
     check(cudaMemcpy(in.get(), x.data(), x.size() * 2, cudaMemcpyHostToDevice));
     for (int e = 0; e < experts; ++e) bias[e] = (e % 3 - 1) * 0.001f;
     check(cudaMemcpy(correction.get(), bias.data(), experts * 4, cudaMemcpyHostToDevice));
+    // Exercise unaligned BF16 views and replay one graph with changing routes.
+    auto graphInput = allocate((x.size() + 1) * sizeof(uint16_t));
+    auto graphOutput = allocate((x.size() + 2) * sizeof(uint16_t));
+    auto *offsetInput = static_cast<uint16_t *>(graphInput.get()) + 1;
+    auto *offsetOutput = static_cast<uint16_t *>(graphOutput.get()) + 1;
+    check(cudaMemcpy(offsetInput, x.data(), x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t replay = nullptr;
+    std::vector<uint16_t> guarded(x.size() + 2);
     // Alternate shared, overlapping and disjoint routes while reusing the same
     // arena. A shorter replay must not consume the preceding call's rows.
-    for (int shift : {0, 3, 8}) for (int rows : {8, 1, 7, 3, 2, 5, 4, 6}) {
+    std::vector<int> rowCounts;
+    for (int lo = 1, hi = maxRows; lo <= hi; ++lo, --hi) {
+        rowCounts.push_back(hi);
+        if (lo < hi) rowCounts.push_back(lo);
+    }
+    for (int shift : {0, 17, 29, 8, 1}) for (int rows : rowCounts) {
         std::fill(probabilities.begin(), probabilities.end(), 0.05f);
         for (int r = 0; r < rows; ++r) {
             float sum = 0.f;
             for (int t = 0; t < top; ++t) {
-                int e = (251 + shift * r + t * 17) % experts;
+                int e = shift == 1 ? r * top + t : (251 + shift * r + t * 17) % experts;
                 float v = (16 - t) / 32.f;
                 probabilities[r * experts + e] = v;
                 ids[r * top + t] = e;
@@ -60,9 +75,13 @@ void routedRows(void *layer) {
         check(cudaMemcpy(probs.get(), probabilities.data(), rows * experts * 4, cudaMemcpyHostToDevice));
         check(cudaMemcpy(routes.get(), ids.data(), rows * top * 4, cudaMemcpyHostToDevice));
         check(cudaMemcpy(weights.get(), scores.data(), rows * top * 4, cudaMemcpyHostToDevice));
-        if (!fastllm_mxfp4_ep_run(layer, in.get(), baseline.get(),
-                static_cast<int32_t *>(routes.get()), static_cast<float *>(weights.get()), rows, rows, nullptr))
-            throw std::runtime_error(fastllm_mxfp4_ep_error());
+        for (int first = 0; first < rows; first += 8) {
+            const int count = std::min(8, rows - first);
+            if (!fastllm_mxfp4_ep_run(layer, static_cast<uint16_t *>(in.get()) + first * hidden,
+                    static_cast<uint16_t *>(baseline.get()) + first * hidden,
+                    static_cast<int32_t *>(routes.get()) + first * top, static_cast<float *>(weights.get()) + first * top,
+                    count, count, nullptr)) throw std::runtime_error(fastllm_mxfp4_ep_error());
+        }
         check(cudaMemsetAsync(out.get(), 0x5a, x.size() * 2, cudaStreamPerThread));
         if (!fastllm_mxfp4_tp8_run_routed(layer, in.get(), out.get(), static_cast<float *>(probs.get()),
                 static_cast<float *>(correction.get()), rows))
@@ -77,7 +96,26 @@ void routedRows(void *layer) {
         }
         for (int i = rows * hidden; i < int(x.size()); ++i) if (actual[i] != 0x5a5a)
             throw std::runtime_error("routed expert output overwrote a padded row");
+        if (rows == maxRows) {
+            if (!replay) {
+                check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+                if (!fastllm_mxfp4_tp8_run_routed(layer, offsetInput, offsetOutput,
+                        static_cast<float *>(probs.get()), static_cast<float *>(correction.get()), rows))
+                    throw std::runtime_error(fastllm_mxfp4_ep_error());
+                check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+                check(cudaGraphInstantiateWithFlags(&replay, graph, 0));
+            }
+            check(cudaMemsetAsync(graphOutput.get(), 0x5a, guarded.size() * sizeof(uint16_t), cudaStreamPerThread));
+            check(cudaGraphLaunch(replay, cudaStreamPerThread));
+            check(cudaStreamSynchronize(cudaStreamPerThread));
+            check(cudaMemcpy(guarded.data(), graphOutput.get(), guarded.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            if (!std::equal(expected.begin(), expected.end(), guarded.begin() + 1) ||
+                    guarded.front() != 0x5a5a || guarded.back() != 0x5a5a)
+                throw std::runtime_error("graph replay differs from explicit TopK or overwrote an output guard");
+        }
     }
+    check(cudaGraphExecDestroy(replay));
+    check(cudaGraphDestroy(graph));
 }
 
 }

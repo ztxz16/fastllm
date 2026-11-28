@@ -1,5 +1,5 @@
 #include "devices/moe_decode_scheduler.h"
-#include "devices/moe_frequency_policy.h"
+#include "utils/hybrid_moe_routes.h"
 #include "devices/moe_prefill_policy.h"
 #include <random>
 #include <set>
@@ -9,6 +9,82 @@
 
 static void Require(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+static void TestHybridRouteGrouping() {
+    using namespace fastllm;
+    MoeFrequencyPolicy frequency({0,0,0,0}, {0}, 1);
+    int resident = 1;
+    frequency.SetResidents(&resident);
+    MoeDecodeOverlapScheduler scheduler;
+    std::vector<int> ids{3, 1, 0, 3, 2, 1, 3};
+    frequency.BeginStep();
+    HybridMoeRoutes plan(ids, 4, 1, 0, false, &frequency, scheduler, 1);
+    Require(plan.hits == std::vector<int>{1} && plan.residentRows == 2, "resident routes were lost");
+    Require(plan.misses == std::vector<int>({3,0,2}) && plan.staged == 1 && plan.stagedRows == 3,
+            "staging a reused expert must cost a single upload");
+    Require(plan.grouped[3] == std::vector<int>({0,3,6}), "grouping reordered routes within an expert");
+    HybridMoeRoutes coldDecode({1, 0, 2}, 4, 1, 0, false, &frequency, scheduler, 1);
+    Require(coldDecode.staged == 0, "cold single-row decode must measure its CPU subset");
+    HybridMoeRoutes probe({1, 0, 2}, 4, 1, 0, false, &frequency, scheduler, 1, true);
+    HybridMoeRoutes noRoom({1, 0, 2}, 4, 1, 0, false, &frequency, scheduler, 0, true);
+    HybridMoeRoutes allHits({1}, 4, 1, 0, false, &frequency, scheduler, 1, true);
+    Require(probe.staged == 1 && noRoom.staged == 0 && allHits.staged == 0,
+            "timed probes must use real misses and respect the staging budget");
+    HybridMoeRoutes::ObserveCpu(scheduler, 2, 2, 80);
+    Require(!scheduler.decodeCpu[2].initialized, "batched rows polluted single-row CPU costs");
+    HybridMoeRoutes::ObserveCpu(scheduler, 1, 2, 50);
+    HybridMoeRoutes warmDecode({1, 0, 2}, 4, 1, 0, false, &frequency, scheduler, 1);
+    Require(scheduler.DecodeCpuUs(2) == 50 && warmDecode.staged == 1, "decode did not probe a GPU split");
+    HybridMoeRoutes host(ids, 4, 1, 0, true, nullptr, scheduler, 0);
+    Require(host.residentRows == 0 && host.staged == 0 && host.misses.size() == 4,
+            "zero-budget CPU routing dropped experts");
+
+    MoeFrequencyPolicy sparse(std::vector<int>(8, 0), {0}, 1);
+    resident = 7;
+    sparse.SetResidents(&resident);
+    HybridMoeRoutes live({0, 7, 6, 6, 6, 6}, 8, 1, 0, true, &sparse, scheduler, 1);
+    Require(live.selectPrefill(sparse, 0, 6).slot < 0, "prefill evicted an active high-ID expert");
+    HybridMoeRoutes idle({0, 6, 6, 6, 6}, 8, 1, 0, true, &sparse, scheduler, 1);
+    Require(idle.selectPrefill(sparse, 0, 6).slot == 0, "prefill failed to reuse the inactive slot");
+}
+
+static void TestGraphStagingReuse() {
+    using namespace fastllm;
+    MoeFrequencyPolicy frequency(std::vector<int>(8), {0}, 1);
+    int resident = 7;
+    frequency.SetResidents(&resident);
+    frequency.BeginStep();
+    MoeDecodeOverlapScheduler timing;
+    timing.cpuExpert.Observe(100);
+    timing.stagedExpert.Observe(1);
+    timing.copiedExpert.Observe(1000);
+    HybridMoeRoutes plan;
+    HybridMoeGraphSlots slots;
+    slots.keys = {3, 5, 2, 0};
+    auto build = [&](std::vector<int> ids, bool probe) {
+        plan.BuildGraph(ids.data(), ids.size(), 8, 2, 0, &frequency, timing, slots, probe);
+    };
+    // A smaller graph can read any existing slot, but its upload arena only
+    // covers the first two slots. A probe must protect the non-prefix hit.
+    build({0, 1}, false);
+    Require(plan.staged == 1 && plan.misses[0] == 0 && slots.selected == std::vector<int>{3},
+            "reordered cached expert incurred another upload");
+    build({0, 1}, true);
+    Require(plan.staged == 2 && slots.selected[0] == 3 && slots.selected[1] < 2,
+            "small graph refill reused a protected slot or exceeded the upload arena");
+    build({3, 1, 3, 7}, true);
+    Require(slots.selected == std::vector<int>({0, 1}) && plan.stagedRows == 3 &&
+            plan.grouped[3] == std::vector<int>({0, 2}) && plan.residentRows == 1,
+            "refill overwrote an active hit or lost repeated routes");
+    build({7}, false);
+    Require(slots.selected.empty() && plan.staged == 0 && plan.misses.empty() && plan.grouped[3].empty(),
+            "graph replay retained routes from the previous visit");
+    build({3}, false);
+    const int hostOnly[] = {3, 3};
+    plan.BuildGraph(hostOnly, 2, 8, 2, 0, nullptr, timing, slots, true);
+    Require(slots.selected.empty() && plan.staged == 0 && plan.misses == std::vector<int>{3} &&
+            plan.grouped[3].size() == 2, "host-only replay retained a GPU slot");
 }
 
 static void TestFrequencyAdmission() {
@@ -710,6 +786,8 @@ static void TestPrefillCpuFeedback() {
 }
 
 int main() {
+    TestHybridRouteGrouping();
+    TestGraphStagingReuse();
     TestPrefillCpuFeedback();
     TestPrefillThresholdSearch();
     TestWorkspaceSlots();

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -71,7 +72,7 @@ static void TestProjectionContract() {
             "shared projection interface rejected a different consumer");
 }
 
-static void Run(int m, int n, int k, bool invalid = false, bool wideGemv = false, bool borrowScratch = false) {
+static void Run(int m, int n, int k, bool invalid = false, bool wideGemv = false, bool borrowScratch = false, bool block32 = false) {
     std::mt19937 rng(24816);
     std::vector<float> values(size_t(m) * k);
     // All inputs are exactly representable in BF16; ranges differ by both row and K32 block.
@@ -84,17 +85,19 @@ static void Run(int m, int n, int k, bool invalid = false, bool wideGemv = false
     y.Allocate(false);
     Data w(FP8_E4M3, {n, k});
     w.blockM = 32;
-    w.blockK = 1;
+    w.blockK = block32 ? 32 : 1;
     w.Allocate();
     std::vector<uint8_t> bytes(size_t(n) * k);
     for (auto &b : bytes)
         b = uint8_t((rng() % 120) | ((rng() % 2) << 7));
     std::memcpy(w.cpuData, bytes.data(), bytes.size());
-    w.scales.resize(bytes.size() / 32);
+    w.scales.resize(bytes.size() / (32 * w.blockK));
     for (size_t i = 0; i < w.scales.size(); ++i)
         w.scales[i] = std::ldexp(1.f, int(i % 11) - 10);
     if (invalid) w.scales.back() = 1.25f;
     w.ToDevice(CUDA, {0}, true);
+    Data projectionWorkspace;
+
     if (wideGemv) {
         auto *backend = FastllmCudaGetMxfp8ProjectionBackend();
         Require(backend, "expected prepared projection backend");
@@ -117,6 +120,7 @@ static void Run(int m, int n, int k, bool invalid = false, bool wideGemv = false
         Require(FastllmCudaCompactMxfp8(w), "eligible shard did not prepare compact scales");
     }
     auto call = [&] {
+        if (block32 && FastllmCudaTryBlock32Mxfp8Sm103(x, w, y, projectionWorkspace)) return;
         Require(FastllmCudaBFloat16MatMulFP8E4M3(x, w, bias, y, m, k, n), "public entry failed");
     };
     Data scratch;
@@ -133,7 +137,8 @@ static void Run(int m, int n, int k, bool invalid = false, bool wideGemv = false
         Data arena(INT32, {pitch * (k + k / 32) / 4}), projected;
         arena.ToDevice(CUDA, {0}, false); arena.Allocate(false);
         auto view = backend->Borrow(w, m, arena);
-        Require(view.Matches(m, k), "verification projection view");
+        Require(view.Matches(m, k) && view.swizzledRowOffset < 0 && backend->projectPdl,
+                "Blackwell verification needs row-major K32 scales and its PDL projection");
         std::vector<uint8_t> codes(size_t(m) * k), scales(size_t(pitch) * k / 32);
         for (int row = 0; row < m; ++row) for (int col = 0; col < k; col += 32) {
             const size_t start = size_t(row) * k + col;
@@ -145,16 +150,45 @@ static void Run(int m, int n, int k, bool invalid = false, bool wideGemv = false
         }
         Check(cudaMemcpy(view.values, codes.data(), codes.size(), cudaMemcpyHostToDevice));
         Check(cudaMemcpy(view.scales, scales.data(), scales.size(), cudaMemcpyHostToDevice));
-        Require(backend->TryProject(view, x, w, bias, projected), "verification prepared GEMM admission");
+        Require(backend->TryProject(view, x, w, bias, projected, true), "verification prepared GEMM admission");
         std::vector<uint16_t> a(size_t(m) * n), b(a.size());
         Check(cudaMemcpy(a.data(), y.cudaData, y.GetBytes(), cudaMemcpyDeviceToHost));
         Check(cudaMemcpy(b.data(), projected.cudaData, projected.GetBytes(), cudaMemcpyDeviceToHost));
         Require(a == b, "verification prepared GEMM changed BF16 output");
+        if (m > 1024 && n == 8192) {
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+            Require(backend->TryProject(view, x, w, bias, projected), "capture prepared bulk/tail");
+            Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+            size_t nodes = 0;
+            Check(cudaGraphGetNodes(graph, nullptr, &nodes));
+            Require(nodes == 2, "expected bulk and tail projections without requantization");
+            Check(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+            Check(cudaMemsetAsync(projected.cudaData, 0xff, projected.GetBytes(), cudaStreamPerThread));
+            Check(cudaGraphLaunch(exec, cudaStreamPerThread));
+            Check(cudaStreamSynchronize(cudaStreamPerThread));
+            Check(cudaMemcpy(b.data(), projected.cudaData, projected.GetBytes(), cudaMemcpyDeviceToHost));
+            Require(a == b, "captured bulk/tail changed BF16 output");
+            Check(cudaGraphExecDestroy(exec));
+            Check(cudaGraphDestroy(graph));
+        }
     }
-    bool supported = FastllmCudaMxfp8LinearSM103(x.cudaData, w, y.cudaData, m, k, n);
-    const bool quantized = !invalid && (m > 1 || wideGemv);
+    bool supported = block32 ? FastllmCudaTryBlock32Mxfp8Sm103(x, w, y, projectionWorkspace) : FastllmCudaMxfp8LinearSM103(x.cudaData, w, y.cudaData, m, k, n);
+    const bool quantized = !invalid && (m > 1 || wideGemv || block32);
     Require(supported == quantized, "backend eligibility mismatch");
     Check(cudaDeviceSynchronize());
+    if (borrowScratch) {
+        // A serving worker may own prefill scratch without a thread-local cuBLASLt lease.
+        std::async(std::launch::async, [&] {
+            Check(cudaSetDevice(0));
+            CudaLinearScratchScope workerLoan(&scratch);
+            Check(cudaMemsetAsync(y.cudaData, 0, y.GetBytes(), cudaStreamPerThread));
+            Require(FastllmCudaMxfp8LinearSM103(x.cudaData, w, y.cudaData, m, k, n),
+                    "prefill worker rejected its own scratch");
+            Check(cudaStreamSynchronize(cudaStreamPerThread));
+        }).get();
+    }
     std::vector<uint16_t> eager;
     if (m >= 256 && n % 256 == 0) {
         eager.resize(size_t(m) * n);
@@ -207,7 +241,7 @@ static void Run(int m, int n, int k, bool invalid = false, bool wideGemv = false
                 double expected = 0, bf16Expected = 0;
                 for (int i = 0; i < k; i++) {
                     size_t index = size_t(col) * k + i;
-                    const double weight = double(E4M3(bytes[index])) * w.scales[index / 32];
+                    const double weight = double(E4M3(bytes[index])) * w.scales[size_t(col / w.blockK) * (k / 32) + i / 32];
                     expected += a[i] * weight;
                     bf16Expected += values[size_t(row) * k + i] * weight;
                 }
@@ -277,7 +311,11 @@ int main() {
         Run(1, 6784, 4096, false, true);
         std::shared_ptr<void> lease;
         FastllmCudaLinearGraphScope scope(lease);
-        Run(128, 6784, 4096, false, true);
+        for (int rows : {1, 7, 16, 128}) Run(rows, 4096, 1280, false, false, false, true);
+
+        for (int rows : {9, 15, 16, 128, 1025}) Run(rows, 6784, 4096, false, true);
+        // N256 bulk clusters plus a short or multi-tile suffix at the parent scale pitch.
+        for (int rows : {1025, 1101}) Run(rows, 8192, 4096, false, true);
         Run(1, 256, 512);
         Run(3, 192, 256);
         Run(8, 1856, 4096);

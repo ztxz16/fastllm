@@ -1,3 +1,4 @@
+#include "devices/cuda/fastllm-inkling-window.h"
 #include "utils/kernel_registry.h"
 #include "utils/qwen38_hybrid.h"
 #include "models/deepseekv41-indexer.cuh"
@@ -21,6 +22,7 @@
 #include "devices/cuda/cudadevice.h"
 
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
 
@@ -1280,6 +1282,37 @@ namespace fastllm {
         }
         state = 0;
         return false;
+    }
+
+    InklingWindowKernel PrepareInklingWindowKernel(int heads, int group, int window, int extent, int page, bool decode, int splits, bool mappedPages, bool fp8KV) {
+        if (FastllmCudaGraphIsCapturing() || (fp8KV && decode)) return {};
+        const int arch = CudaTritonRuntimeArch();
+        if (!CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_TRITON", arch == 120) || (arch != 120 && arch != 121) ||
+            group < 1 || group > (decode ? 16 : 32) || heads < group || heads % group ||
+            window < 1 || extent < 16 || (extent & (extent - 1)) || page < 1) return {};
+        const std::string dir = CudaTritonCacheDir();
+        const bool split = splits > 1;
+        if (split && (!decode || (splits != 16 && splits != 32) || window > 1024)) return {};
+        const std::string op = split ? "inkling_window_split" : (decode ? "inkling_window_decode" : "inkling_window_verify");
+        const std::string name = "fastllm_" + op;
+        const std::string spec = op + "_v1_sm" + std::to_string(arch) + "_h" + std::to_string(heads) +
+            "_g" + std::to_string(group) + "_w" + std::to_string(window) + "_e" + std::to_string(extent) +
+            "_p" + std::to_string(page) + (split ? "_s" + std::to_string(splits) : "") + (mappedPages ? "_mapped" : "") + (fp8KV ? "_fp8" : "");
+        const std::string cubin = CudaTritonJoinPath(dir, spec + ".cubin");
+        std::string body, error;
+        if (!CudaTritonReadTextFile(CudaTritonJoinPath(dir, spec + ".json"), body) || !CudaTritonFileExists(cubin)) {
+            if (!CudaTritonEnsureServer()) return {};
+            json11::Json request = json11::Json::object{{"op", op}, {"cache_dir", dir}, {"arch", arch},
+                {"heads", heads}, {"group", group}, {"window", window}, {"extent", extent}, {"page", page}, {"splits", splits}, {"mapped_pages", mappedPages}, {"fp8_kv", fp8KV}};
+            int status = 0;
+            if (!CudaTritonHttpRequest("POST", "/compile", request.dump(), &status, body) || status != 200) return {};
+        }
+        auto meta = json11::Json::parse(body, error);
+        int shared = meta["shared"].int_value();
+        if (!error.empty() || !meta["ok"].bool_value() || meta["op"].string_value() != op ||
+            meta["spec"].string_value() != spec || meta["kernel"].string_value() != name ||
+            !meta["shared"].is_number() || shared < 0 || shared > 101376 || meta["num_warps"].int_value() != 4) return {};
+        return {FastllmCudaLoadWindowVerify(cubin.c_str(), name.c_str(), shared), shared};
     }
 
     bool TryCudaTritonSmallProjection(const Data &input, Data &weight, Data &output, int groups) {
@@ -4634,6 +4667,7 @@ namespace fastllm {
             batch, topk, hidden, inter, experts);
     }
 #else
+    InklingWindowKernel PrepareInklingWindowKernel(int, int, int, int, int, bool, int, bool, bool) { return {}; }
     bool CanUseCudaTritonSwigluLinear(int, bool, bool) {
         return false;
     }
@@ -10168,7 +10202,7 @@ namespace fastllm {
             const Data &input, Data &output, const Data &index,
             const Data &score, int batch, int topk, Data &gateOutput,
             Data &activation, Data **weights, int weightsBatch,
-            MoeGateType gateType, float swigluLimit) {
+            MoeGateType gateType, float swigluLimit, const CudaMoeActivation *policy = nullptr) {
         bool hasCandidate =
             weights != nullptr && weightsBatch >= 4 &&
             weights[2] != nullptr &&
@@ -10195,7 +10229,12 @@ namespace fastllm {
             }
             return false;
         }
-        bool success = FastllmCudaMergeMOENVFP4E4M3MarlinIndexedClamped(
+        bool success =
+#ifndef USE_ROCM
+            policy ? RunCudaMarlinMoeWithActivation(input, output, index, score, gateOutput, activation,
+                                                    weights, weightsBatch, *policy) :
+#endif
+            FastllmCudaMergeMOENVFP4E4M3MarlinIndexedClamped(
             input, gateOutput, activation, output, weights, weightsBatch,
             (const int32_t *)index.cudaData, (const float *)score.cudaData,
             batch, topk, swigluLimit);
@@ -10815,6 +10854,39 @@ namespace fastllm {
             FastllmCudaSyncDevice(device);
         }
     }
+
+#ifndef USE_ROCM
+    void DoCudaMergeMOE(const Data &input, Data &output, const Data &index, const Data &score,
+                        Data &gateUp, Data &middle, Data **weights, int count,
+                        const CudaMoeActivation &policy, const CudaGroupedMxfp8Moe *grouped, int *workspace) {
+        if (!weights || count < 4 || (count & 1) || !weights[2] || !weights[3] ||
+            weights[2]->dims.size() != 2 || input.dataDevice != CUDA || output.dataDevice != CUDA ||
+            index.dataDevice != CUDA || score.dataDevice != CUDA || gateUp.dataDevice != CUDA ||
+            middle.dataDevice != CUDA || !input.cudaData || !output.cudaData || input.dims.size() != 2 || input.dims[0] <= 0 || output.dims != input.dims ||
+            (grouped ? (weights[2]->dataType != FP8_E4M3 || input.dataType != BFLOAT16 ||
+                        gateUp.dataType != BFLOAT16 || middle.dataType != BFLOAT16) :
+                 (input.dataType != FLOAT32 && !(input.dataType == FLOAT16 && weights[2]->dataType == NVFP4_BLOCK_16_E4M3))) ||
+            output.dataType != FLOAT32 || !gateUp.cudaData || !middle.cudaData ||
+            index.dims.size() != 2 || index.dims[0] != input.dims[0] || index.dims[1] <= 0 ||
+            !index.cudaData || !score.cudaData || score.dims != index.dims || index.dataType != INT32 ||
+            score.dataType != FLOAT32)
+            throw std::invalid_argument("CUDA MergeMOE received incompatible routed projections");
+        if (grouped) {
+            const int rows = input.dims[0], top = index.dims[1], inter = weights[2]->dims[0] / 2;
+            size_t routes = size_t(rows) * top;
+            if (weights[2]->dims[1] != input.dims[1] || gateUp.Count(0) < routes * std::max(2 * inter, input.dims[1]) ||
+                middle.Count(0) < routes * inter || (!workspace && grouped->WorkspaceInts(rows, top)))
+                throw std::invalid_argument("CUDA MergeMOE grouped MXFP8 workspace or shape mismatch");
+            grouped->Run(input, output, index, score, gateUp, middle, workspace, policy);
+            return;
+        }
+        if (TryCudaMergeMOENVFP4E4M3MarlinIndexed(input, output, index, score, input.dims[0], index.dims[1],
+                gateUp, middle, weights, count, MoeGateSwiglu, 0.f, &policy)) return;
+        if (RunCudaIndexedMoeWithActivation(input, output, index, score, gateUp, middle, weights, count, policy))
+            return;
+        throw std::runtime_error("CUDA MergeMOE cannot run the prepared expert layout");
+    }
+#endif
 
     void DoCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
                         Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch, float swigluLimit, bool deepSeekV41) {

@@ -266,12 +266,13 @@ set(FASTLLM_CXX_SOURCES src/exl3.cpp src/fastllm.cpp src/pd.cpp src/models/naive
         src/models/graphllm.cpp src/models/chatglm.cpp src/models/moss.cpp src/models/llama.cpp src/models/qwen.cpp src/models/basellm.cpp src/kvmem.cpp src/models/basellmkvmem.cpp
         src/models/glm.cpp src/models/minicpm.cpp src/models/minicpm3.cpp src/models/internlm2.cpp src/models/bert.cpp src/models/moe.cpp src/models/deepseekv2.cpp src/models/deepseekv4.cpp
         src/models/deepseekv41.cpp src/models/deepseekv41_execution.cpp src/models/deepseekv41_gpu.cpp src/models/deepseekv41_hybrid.cpp src/models/deepseekv41_vision.cpp src/models/deepseekv41_dspark.cpp src/models/dots3_note.cpp
-        src/models/phi3.cpp src/models/xlmroberta.cpp src/models/cogvlm.cpp src/models/qwen3.cpp src/models/sensenova_loop.cpp src/models/qwen3_moe.cpp src/models/hy_v3.cpp src/models/hy4_flash.cpp src/models/hy4_flash_gpu.cpp src/models/hy4_flash_hybrid.cpp src/models/hy4_flash_kv.cpp src/models/hy4_flash_gguf.cpp src/models/qwen3_next.cpp
+        src/models/phi3.cpp src/models/xlmroberta.cpp src/models/cogvlm.cpp src/models/qwen3.cpp src/models/sensenova_loop.cpp src/models/inkling2/model.cpp src/models/inkling2/gguf.cpp src/models/qwen3_moe.cpp src/models/hy_v3.cpp src/models/hy4_flash.cpp src/models/hy4_flash_gpu.cpp src/models/hy4_flash_hybrid.cpp src/models/hy4_flash_kv.cpp src/models/hy4_flash_gguf.cpp src/models/qwen3_next.cpp
         src/models/qwen4_exp.cpp src/models/qwen4_exp_moe.cpp src/models/qwen4_exp_gpu.cpp
         src/models/qwen4_exp_graph.cpp src/models/qwen4_exp_gpu_graph.cpp src/models/qwen4_exp_hybrid_graph.cpp
         src/models/qwen4_exp_hybrid.cpp src/models/qwen4_exp_hybrid_parallel.cpp src/models/qwen4_exp_tp.cpp
         src/models/qwen4_exp_pp.cpp
         src/utils/hybrid_moe.cpp src/utils/hybrid_parallel.cpp src/models/kimi_k3.cpp src/models/naive_n05_flash.cpp src/models/naive_n05_tp.cpp src/models/naive_n05_history.cpp src/models/naive_n05_draft.cpp src/models/naive_n05_kvmem.cpp
+        src/devices/multicuda/fastllm-naive-draft-execution.cpp
         src/models/minimax.cpp src/models/hunyuan.cpp
         src/models/ernie4_5.cpp src/models/pangu_moe.cpp src/models/glm4_moe.cpp src/models/glm5_moe_dsa.cpp src/models/glm5_next.cpp src/models/glm5_next_gpu.cpp src/models/glm5_next_hybrid.cpp src/models/gpt_oss.cpp
         src/models/clover.cpp src/models/clover_parallel.cpp src/models/clover_sampling.cpp src/models/clover_generation.cpp src/models/minimax_m2.cpp src/models/qwen2.cpp src/models/gemma4.cpp src/models/step3p5.cpp src/models/laguna.cpp
@@ -411,6 +412,16 @@ if (USE_CUDA)
             set(FASTLLM_CUTLASS_FP8_SM121_ENABLED ON)
         endif()
     endforeach()
+    if (NOT CUDA_NO_TENSOR_CORE AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0 AND
+        EXISTS "${FASTLLM_CUTLASS_DIR}/include/cutlass/gemm/device/gemm_grouped.h" AND
+        (FASTLLM_CUDA_ARCHITECTURES MATCHES "(^|;)75(-real|-virtual)?(;|$)" OR
+         ("native" IN_LIST FASTLLM_CUDA_ARCHITECTURES AND CMAKE_CUDA_ARCHITECTURES_NATIVE MATCHES "(^|;)75(-real|-virtual)?(;|$)")))
+        set(FASTLLM_INKLING_GROUPED_SM75 ON)
+        set_property(SOURCE src/models/inkling2/experts.cu test/ops/cudaGroupedMxfp8Sm75.cu APPEND PROPERTY
+            INCLUDE_DIRECTORIES "${FASTLLM_CUTLASS_DIR}/include")
+        set_property(SOURCE src/models/inkling2/experts.cu APPEND PROPERTY
+            COMPILE_DEFINITIONS FASTLLM_INKLING_GROUPED_SM75)
+    endif()
     if (FASTLLM_CUTLASS_FP8_SM89_ENABLED AND
         CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.4)
         set(FASTLLM_CUTLASS_FP8_ARCH_ENABLED ON)
@@ -534,6 +545,7 @@ if (USE_CUDA)
         src/devices/cuda/models/naive-n05-kernels.cu
         src/devices/cuda/models/naive-n05-experts.cu
         src/devices/cuda/models/sensenova-loop.cu
+        src/models/inkling2/runtime.cu src/models/inkling2/experts.cu src/models/inkling2/vision.cu
         src/devices/cuda/models/deepseekv4-kernels.cu
         src/devices/cuda/models/deepseekv41-kernels.cu
         src/devices/cuda/models/deepseekv41-commit.cu
@@ -593,7 +605,8 @@ if (USE_CUDA)
             src/devices/cuda/linear/fastllm-linear-fp8.cu
             src/devices/cuda/linear/fastllm-linear-fp8-marlin.cu
             APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DEEPGEMM_FP8_SM90)
-        set_property(SOURCE src/models/naive_n05_flash.cpp src/devices/multicuda/fastllm-custom-allreduce.cu
+        set_property(SOURCE src/devices/multicuda/fastllm-naive-context-indexer.cpp
+            src/devices/multicuda/fastllm-custom-allreduce.cu
             APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_HOPPER_VERIFY)
         message(STATUS "Hopper SM90 DeepGEMM FP8 linear: ON")
     endif()
@@ -605,11 +618,13 @@ if (USE_CUDA)
           CMAKE_CUDA_ARCHITECTURES_NATIVE MATCHES "(^|;)90(-real|-virtual)?(;|$)")))
         list(APPEND FASTLLM_CUDA_SM90_SOURCES
             src/devices/cuda/models/naive-n05-qkv.cu
+            src/devices/cuda/models/naive-n05-dense-sm90.cu
             src/devices/cuda/models/naive-n05-indexer.cu
             src/devices/cuda/moe/fastllm-moe16-wgmma.cu)
         set_property(SOURCE src/devices/cuda/models/naive-n05-kernels.cu
             APPEND PROPERTY COMPILE_DEFINITIONS
                 FASTLLM_ENABLE_NAIVE_QKV_SM90 FASTLLM_ENABLE_NAIVE_INDEXER_SM90)
+        set_property(SOURCE src/devices/multicuda/fastllm-naive-experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_DENSE_SM90)
         set_property(SOURCE src/devices/cuda/moe/fastllm-moe16.cu
             APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_MOE16_SM90)
     endif()
@@ -662,6 +677,26 @@ if (USE_CUDA)
             src/devices/cuda/linear/fastllm-linear-fp8-mxfp8.cu
             src/devices/cuda/moe/fastllm-moe-mxfp4-sm120.cu
             src/devices/cuda/linear/fastllm-native-nvfp4-tma-sm120.cu)
+        if (NOT CUDA_NO_TENSOR_CORE AND
+            EXISTS "${FASTLLM_CUTLASS_DIR}/include/cutlass/gemm/device/gemm.h")
+            list(APPEND FASTLLM_CUDA_SM120_SOURCES src/devices/cuda/linear/fastllm-bf16-attention-sm120.cu)
+            if (EXISTS "${FASTLLM_CUTLASS_DIR}/tools/util/include/cutlass/util/packed_stride.hpp")
+                set(FASTLLM_INKLING_GROUPED_SOURCES
+                    src/devices/cuda/moe/fastllm-grouped-nvfp4-sm120.cu
+                    src/devices/cuda/moe/fastllm-grouped-mxfp8-sm120.cu)
+                list(APPEND FASTLLM_CUDA_SM120_SOURCES ${FASTLLM_INKLING_GROUPED_SOURCES})
+                set_property(SOURCE ${FASTLLM_INKLING_GROUPED_SOURCES} APPEND PROPERTY
+                    INCLUDE_DIRECTORIES "${FASTLLM_CUTLASS_DIR}/tools/util/include")
+                set_property(SOURCE src/models/inkling2/experts.cu test/ops/cudaRoutedNvfp4Sm120.cu APPEND PROPERTY
+                    COMPILE_DEFINITIONS FASTLLM_INKLING_GROUPED_SM120)
+            endif()
+            set_property(SOURCE src/devices/cuda/linear/fastllm-linear-bf16.cu APPEND PROPERTY
+                COMPILE_DEFINITIONS FASTLLM_HAS_BF16_MMA_SM120)
+        endif()
+        if (";${FASTLLM_CUDA_ARCHITECTURES};" MATCHES ";120[af](-real)?;")
+            set_property(SOURCE src/devices/multicuda/fastllm-custom-allreduce.cu
+                APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_VERIFY_SM120)
+        endif()
         set_property(SOURCE src/fastllm.cpp src/models/deepseekv41.cpp src/models/deepseekv41_dspark.cpp
             src/devices/multicuda/multicudadevice.cpp
             APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_CUTLASS_MXFP8_SM120)
@@ -683,7 +718,8 @@ if (USE_CUDA)
     endif()
 
     # These C++ units include CUDA runtime/driver headers without going through nvcc.
-    set_property(SOURCE src/devices/cuda/models/glm5-next-dsa.cpp src/models/clover.cpp src/models/clover_parallel.cpp
+    set_property(SOURCE src/devices/multicuda/fastllm-naive-experts.cpp
+        src/devices/cuda/models/glm5-next-dsa.cpp src/models/clover.cpp src/models/clover_parallel.cpp
         src/models/naive_n05_flash.cpp src/models/naive_n05_tp.cpp src/models/naive_n05_kvmem.cpp src/models/naive_n05_pd.cpp
         APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
 
@@ -702,9 +738,15 @@ if (USE_CUDA)
     # Keep DSV4.1's pinned headers and architecture-specific cubins isolated.
     if ((FASTLLM_CUTLASS_FP8_SM120_ENABLED OR FASTLLM_CUTLASS_FP8_SM121_ENABLED)
         AND NOT CUDA_NO_TENSOR_CORE AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
-        set(FASTLLM_DSV41_FLASHINFER_ENABLED ON)
+        set(FASTLLM_DSV41_FLASHINFER_SM12X ON)
         set_property(SOURCE src/devices/cuda/models/deepseekv41-kernels.cu
             APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DSV41_FLASHINFER_SM120)
+    endif()
+
+    if (FASTLLM_DSV41_FLASHINFER_SM12X OR "103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
+        set(FASTLLM_DSV41_FLASHINFER_ENABLED ON)
+        set_property(SOURCE src/devices/cuda/models/deepseekv41-kernels.cu
+            APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DSV41_FLASHINFER_DECODE)
     endif()
 
     # Marlin 内核需要 sm_75+，但通过 __CUDA_ARCH__ 宏保护可在低算力（如 sm_70）下编译为占位实现，
@@ -758,12 +800,25 @@ if (USE_CUDA)
     include_directories(include/devices/multicuda)
     set(FASTLLM_CUDA_SOURCES ${FASTLLM_CUDA_SOURCES}
         src/devices/multicuda/multicudadevice.cpp
+        src/devices/multicuda/fastllm-naive-context-indexer.cpp
+        src/devices/multicuda/fastllm-naive-experts.cpp
+        src/devices/multicuda/fastllm-draft-verify.cpp
         src/devices/multicuda/parallel_runtime.cu
         src/devices/multicuda/fastllm-multicuda.cu
         src/devices/multicuda/fastllm-custom-allreduce.cu)
 
     add_compile_definitions(FASTLLM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     set(FASTLLM_LINKED_LIBS ${FASTLLM_LINKED_LIBS} cublasLt cublas nccl cuda)
+    if (MAKE_WHL_X86 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
+        find_library(FASTLLM_WHEEL_LZMA NAMES liblzma.a)
+        if (NOT FASTLLM_WHEEL_LZMA)
+            message(FATAL_ERROR "The Linux wheel build needs liblzma-dev")
+        endif()
+        set_property(SOURCE src/devices/cuda/moe/fastllm-mxfp4-ep-graph.cu APPEND PROPERTY
+            COMPILE_DEFINITIONS FASTLLM_PACKED_EP_CUBINS)
+        list(APPEND FASTLLM_LINKED_LIBS "${FASTLLM_WHEEL_LZMA}")
+        set(BUILD_INFO_PACKED_EP_CUBINS true)
+    endif()
     set(CMAKE_CUDA_ARCHITECTURES ${FASTLLM_CUDA_ARCHITECTURES})
 endif()
 
@@ -817,6 +872,8 @@ if(USE_ROCM)
         src/devices/hip/fastllm-gguf-mmvq-q.hip
         src/devices/hip/fastllm-gguf-mmvq-k.hip
         src/devices/hip/fastllm-gguf-mmvq-iq.hip
+        src/devices/multicuda/fastllm-naive-context-indexer.cpp
+        src/devices/multicuda/fastllm-naive-experts.cpp
         src/devices/multicuda/multicudadevice.cpp src/devices/multihip/fastllm-multihip.hip)
     add_compile_definitions(USE_ROCM)
     add_compile_definitions(USE_CUDA)
@@ -854,6 +911,10 @@ if(USE_ROCM)
         add_compile_definitions(HIP_NO_TENSOR_CORE)
         message(STATUS "MI50 support enabled (USE_MI50_WORKAROUND defined)")
     endif()
+endif()
+
+if (USE_CUDA OR USE_ROCM)
+    list(APPEND FASTLLM_CUDA_SOURCES src/devices/cuda/models/naive-n05-draft-backend.cpp)
 endif()
 
 if (USE_IVCOREX)
@@ -918,6 +979,21 @@ if (FASTLLM_CUDA_SM120_SOURCES)
     target_include_directories(fastllm_cuda_sm120 BEFORE PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
         "${FASTLLM_CUTLASS_DIR}/include")
+    set(dp_dsa_source src/devices/cuda/models/naive-n05-dp-dsa-verify.cu)
+    set(dp_draft_source src/devices/cuda/models/naive-n05-draft-replica.cu)
+    if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS OR FASTLLM_NAIVE_SM90_ENABLED)
+        # Both architectures share one host launcher and one graph node.
+        set_property(SOURCE ${dp_dsa_source} ${dp_draft_source} APPEND PROPERTY COMPILE_OPTIONS
+            "--generate-code=arch=compute_120f,code=sm_120f")
+    else()
+        target_sources(fastllm_cuda_sm120 PRIVATE ${dp_dsa_source} ${dp_draft_source})
+        set_property(SOURCE ${dp_dsa_source} ${dp_draft_source} APPEND PROPERTY COMPILE_OPTIONS
+            "--ftz=false" "--prec-div=true" "--prec-sqrt=true")
+        set_property(SOURCE ${dp_dsa_source} APPEND PROPERTY INCLUDE_DIRECTORIES
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/naivert_dsa/include")
+        set_property(SOURCE ${dp_dsa_source} APPEND PROPERTY COMPILE_OPTIONS
+            "--expt-relaxed-constexpr")
+    endif()
     set(FASTLLM_CUDA_SM120_OBJECTS $<TARGET_OBJECTS:fastllm_cuda_sm120>)
 endif()
 
@@ -927,7 +1003,7 @@ if (FASTLLM_MIMO_EP8_MEGA_ENABLED)
     set_target_properties(fastllm_mimo_mega_dispatch PROPERTIES POSITION_INDEPENDENT_CODE ON)
     set(FASTLLM_MIMO_EP8_MEGA_OBJECTS $<TARGET_OBJECTS:fastllm_mimo_mega_dispatch>)
     if ("90" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
-        set_property(SOURCE src/models/naive_n05_tp.cpp src/models/naive_n05_flash.cpp
+        set_property(SOURCE src/devices/multicuda/fastllm-naive-experts.cpp
             APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_TP_MEGAMOE)
         add_library(fastllm_mimo_ep8_mega OBJECT src/devices/cuda/moe/fastllm-mimo-ep8-mega.cu
             src/devices/cuda/moe/fastllm-mxfp4-ep.cu)
@@ -1010,9 +1086,23 @@ if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
     target_compile_options(fastllm_mxfp8_linear_sm103 PRIVATE
         "--generate-code=arch=compute_103a,code=sm_103a" "--expt-relaxed-constexpr")
     set_property(SOURCE src/devices/cuda/linear/fastllm-linear-fp8.cu
-        src/devices/cuda/linear/fastllm-linear-fp8-marlin.cu
+        src/devices/cuda/linear/fastllm-linear-fp8-marlin.cu src/devices/cuda/linear/fastllm-marlin-fp8-dense.cu
+        src/devices/cuda/models/deepseekv41-kernels.cu
+        src/models/deepseekv41.cpp
         APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_MXFP8_LINEAR_SM103)
-    set(FASTLLM_MXFP8_LINEAR_OBJECTS $<TARGET_OBJECTS:fastllm_mxfp8_linear_sm103>)
+    add_library(fastllm_dsv41_mega_sm103 OBJECT src/devices/cuda/moe/fastllm-dsv41-mega.cu)
+    set_target_properties(fastllm_dsv41_mega_sm103 PROPERTIES
+        CUDA_ARCHITECTURES OFF CUDA_STANDARD 20 POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(fastllm_dsv41_mega_sm103 BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/deep_gemm_blackwell/include"
+        "${FASTLLM_CUTLASS_DIR}/include")
+    target_compile_options(fastllm_dsv41_mega_sm103 PRIVATE
+        "--generate-code=arch=compute_103a,code=sm_103a" "--expt-relaxed-constexpr"
+        "--ptxas-options=--register-usage-level=10")
+    set_property(SOURCE src/devices/multicuda/multicudadevice.cpp src/devices/cuda/fastllm-cuda.cu
+        src/models/deepseekv41_gpu.cpp src/models/deepseekv41_dspark.cpp APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DSV41_SM100_MEGA)
+    set(FASTLLM_MXFP8_LINEAR_OBJECTS $<TARGET_OBJECTS:fastllm_mxfp8_linear_sm103>
+        $<TARGET_OBJECTS:fastllm_dsv41_mega_sm103>)
 endif()
 
 # FlexMoE is a separate optional TP8 backend. Reuse the existing
@@ -1028,8 +1118,7 @@ if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
     target_compile_options(fastllm_naive_flex_sm103 PRIVATE
         "--generate-code=arch=compute_103a,code=sm_103a"
         "--expt-relaxed-constexpr" "--ftz=false" "--prec-div=true" "--prec-sqrt=true")
-    target_compile_definitions(fastllm_naive_flex_sm103 PRIVATE
-        NAIVERT_EXPERT_DOWN_ALLREDUCE_NATIVE_PARALLEL_PEER_POLL=1
+    set(FASTLLM_NAIVE_FLEX_GEOMETRY
         NAIVERT_TP_RANKS=8
         NAIVERT_HIDDEN=4096
         NAIVERT_SM_COUNT=148
@@ -1041,7 +1130,10 @@ if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
         NAIVERT_NORM_EPS=1e-05
         NAIVERT_DENSE_INTER=2048
         NAIVERT_VOCAB_SHARD=19072
-        NAIVERT_EXPERT_WEIGHT_FORMAT=0
+        NAIVERT_EXPERT_WEIGHT_FORMAT=0)
+    target_compile_definitions(fastllm_naive_flex_sm103 PRIVATE
+        ${FASTLLM_NAIVE_FLEX_GEOMETRY}
+        NAIVERT_EXPERT_DOWN_ALLREDUCE_NATIVE_PARALLEL_PEER_POLL=1
         NAIVERT_EXPERT_DOWN_ALLREDUCE_OUTPUTS_PER_TILE=64
         NAIVERT_DOWN_ALLREDUCE_OUTPUTS_PER_TILE=64
         NAIVERT_UNPROJ_O_ALLREDUCE_OUTPUTS_PER_TILE=64
@@ -1049,10 +1141,12 @@ if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
         NAIVERT_EXPERT_DOWN_W8A8=1
         NAIVERT_DSA_INDEX_HEADS=16
         NAIVERT_MLA_ROWS_ENABLE_PHASE_TIMERS=0)
-    set_property(SOURCE src/models/naive_n05_flash.cpp src/models/naive_n05_tp.cpp
+    set_property(SOURCE src/devices/multicuda/fastllm-naive-experts.cpp
+        src/devices/multicuda/fastllm-custom-allreduce.cu
         APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_FLEX_SM103)
     set(FASTLLM_NAIVE_FLEX_OBJECTS $<TARGET_OBJECTS:fastllm_naive_flex_sm103>)
     add_library(fastllm_naive_dsa_fused OBJECT src/devices/cuda/models/naive-n05-dsa-fused.cu
+        src/devices/cuda/models/naive-n05-dp-dsa-blackwell.cu
         src/devices/cuda/models/naive-n05-dsa-layer.cu)
     set_target_properties(fastllm_naive_dsa_fused PROPERTIES
         CUDA_ARCHITECTURES OFF CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
@@ -1062,12 +1156,17 @@ if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
     target_compile_options(fastllm_naive_dsa_fused PRIVATE
         "--generate-code=arch=compute_103a,code=sm_103a" "--expt-relaxed-constexpr"
         "--ftz=false" "--prec-div=true" "--prec-sqrt=true")
-    set_property(SOURCE src/models/naive_n05_flash.cpp src/devices/multicuda/fastllm-custom-allreduce.cu
+    set_property(SOURCE src/devices/multicuda/fastllm-custom-allreduce.cu
         APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_DSA_FUSED)
     list(APPEND FASTLLM_NAIVE_FLEX_OBJECTS $<TARGET_OBJECTS:fastllm_naive_dsa_fused>)
     add_library(fastllm_shared_flex_sm103 OBJECT
         src/devices/cuda/moe/fastllm-shared-flex-ep.cu
-        src/devices/cuda/moe/fastllm-shared-flex-tp.cu)
+        src/devices/cuda/moe/fastllm-shared-flex-tp.cu
+        src/devices/cuda/moe/fastllm-shared-flex-verify8.cu)
+    set_property(SOURCE src/devices/cuda/moe/fastllm-shared-flex-verify8.cu APPEND PROPERTY
+        COMPILE_DEFINITIONS ${FASTLLM_NAIVE_FLEX_GEOMETRY})
+    set_property(SOURCE src/devices/cuda/moe/fastllm-shared-flex-verify8.cu APPEND PROPERTY
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/naivert_flex/include;${CMAKE_CURRENT_SOURCE_DIR}/src/devices/cuda/moe")
     set_target_properties(fastllm_shared_flex_sm103 PROPERTIES
         CUDA_ARCHITECTURES OFF CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
     target_include_directories(fastllm_shared_flex_sm103 BEFORE PRIVATE
@@ -1081,7 +1180,24 @@ if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
 endif()
 
 if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS OR FASTLLM_NAIVE_SM90_ENABLED)
-    add_library(fastllm_draft_fused OBJECT src/devices/cuda/models/naive-n05-draft-fused.cu)
+    add_library(fastllm_dp_dsa_verify OBJECT src/devices/cuda/models/naive-n05-dp-dsa-verify.cu)
+    set_target_properties(fastllm_dp_dsa_verify PROPERTIES
+        CUDA_ARCHITECTURES OFF CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(fastllm_dp_dsa_verify BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/naivert_dsa/include" "${FASTLLM_CUTLASS_DIR}/include")
+    target_compile_options(fastllm_dp_dsa_verify PRIVATE
+        "--expt-relaxed-constexpr" "--ftz=false" "--prec-div=true" "--prec-sqrt=true")
+    if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
+        target_compile_options(fastllm_dp_dsa_verify PRIVATE "--generate-code=arch=compute_103a,code=sm_103a")
+        target_compile_definitions(fastllm_dp_dsa_verify PRIVATE FASTLLM_DP_DSA_SM103)
+    endif()
+    if (FASTLLM_NAIVE_SM90_ENABLED)
+        target_compile_options(fastllm_dp_dsa_verify PRIVATE "--generate-code=arch=compute_90a,code=sm_90a")
+        target_compile_definitions(fastllm_dp_dsa_verify PRIVATE FASTLLM_DP_DSA_SM90)
+    endif()
+    list(APPEND FASTLLM_NAIVE_FLEX_OBJECTS $<TARGET_OBJECTS:fastllm_dp_dsa_verify>)
+    add_library(fastllm_draft_fused OBJECT src/devices/cuda/models/naive-n05-draft-fused.cu
+        src/devices/cuda/models/naive-n05-draft-replica.cu)
     set_target_properties(fastllm_draft_fused PROPERTIES
         CUDA_ARCHITECTURES OFF CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
     target_include_directories(fastllm_draft_fused BEFORE PRIVATE
@@ -1102,9 +1218,16 @@ if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS OR FASTLLM_NAIVE_SM90_ENABLED)
     target_compile_definitions(fastllm_draft_fused PRIVATE
         NAIVERT_SM_COUNT=148 NAIVERT_TP_RANKS=8 NAIVERT_HIDDEN=4096
         NAIVERT_VOCAB_SHARD=19072 NAIVERT_NORM_EPS=1e-05)
-    set_property(SOURCE src/models/naive_n05_draft.cpp src/models/naive_n05_tp.cpp
+    set_property(SOURCE src/devices/multicuda/fastllm-naive-draft-execution.cpp
+        src/devices/cuda/models/naive-n05-draft-backend.cpp
         APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DRAFT_FUSED)
     list(APPEND FASTLLM_NAIVE_FLEX_OBJECTS $<TARGET_OBJECTS:fastllm_draft_fused>)
+endif()
+
+if (TARGET fastllm_draft_fused OR FASTLLM_CUDA_SM120_SOURCES)
+    set_property(SOURCE src/devices/cuda/models/naive-n05-draft-backend.cpp
+        src/devices/multicuda/fastllm-custom-allreduce.cu
+        APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_DP_VERIFY)
 endif()
 
 if (FASTLLM_GLM53_FLASHINFER_SM120_ENABLED)
@@ -1121,18 +1244,75 @@ if (FASTLLM_GLM53_FLASHINFER_SM120_ENABLED)
     set(FASTLLM_GLM53_FLASHINFER_OBJECTS $<TARGET_OBJECTS:fastllm_glm53_flashinfer_sm120>)
 endif()
 
-if (FASTLLM_DSV41_FLASHINFER_ENABLED)
-    add_library(fastllm_dsv41_flashinfer_sm120 OBJECT
-        src/devices/cuda/models/deepseekv41-flashinfer-sm120.cu
-        src/devices/cuda/models/deepseekv41-indexer-sm120.cu)
-    set_target_properties(fastllm_dsv41_flashinfer_sm120 PROPERTIES
-        CUDA_ARCHITECTURES OFF POSITION_INDEPENDENT_CODE ON)
-    target_compile_options(fastllm_dsv41_flashinfer_sm120 PRIVATE
-        "--generate-code=arch=compute_120a,code=sm_120a"
-        "--generate-code=arch=compute_121a,code=sm_121a" "--use_fast_math")
-    target_include_directories(fastllm_dsv41_flashinfer_sm120 BEFORE PRIVATE
+set(FASTLLM_FLASHMLA_ROOT "" CACHE PATH "Optional FlashMLA source checkout (3e081494) with CUTLASS submodule")
+if (FASTLLM_DSV41_FLASHINFER_ENABLED AND "103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS AND FASTLLM_FLASHMLA_ROOT)
+    set(mla_src "${FASTLLM_FLASHMLA_ROOT}/csrc")
+    set(mla_inst "${mla_src}/cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations")
+    option(FASTLLM_FLASHMLA_BF16_EPILOGUE "Enable FastLLM BF16 rounding boundaries in FlashMLA" OFF)
+    if (FASTLLM_FLASHMLA_BF16_EPILOGUE)
+        # Apply the small numerical adapter only inside the build tree.
+        set(mla_rel cuda_kernels/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn)
+        set(mla_overlay "${CMAKE_CURRENT_BINARY_DIR}/flashmla_bf16")
+        set(mla_dir "${mla_overlay}/${mla_rel}")
+        set(mla_patch "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashmla_dsv41/bf16-epilogue.patch")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mla_patch}")
+        foreach(f kernel.h kernel.cuh config.h instantiations/v41_h64_prefill_nonorm.cu
+                  instantiations/v41_h64_decode_nonorm.cu instantiations/v41fp4_h64_decode_nonorm.cu)
+            configure_file("${mla_src}/${mla_rel}/${f}" "${mla_dir}/${f}" COPYONLY)
+        endforeach()
+        find_package(Git REQUIRED)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" apply -p1 "${mla_patch}"
+            WORKING_DIRECTORY "${mla_dir}" RESULT_VARIABLE mla_patch_status)
+        if (NOT mla_patch_status EQUAL 0)
+            message(FATAL_ERROR "FlashMLA BF16 adapter requires checkout 3e081494 and its CUTLASS submodule")
+        endif()
+        set(mla_inst "${mla_dir}/instantiations")
+    endif()
+    add_library(fastllm_dsv41_flashmla OBJECT
+        src/devices/cuda/models/deepseekv41-flashmla-sm103.cu
+        src/devices/cuda/models/deepseekv41-flashmla-launch.cu "${mla_inst}/v41_h64_prefill_nonorm.cu"
+        "${mla_inst}/v41_h64_decode_nonorm.cu" "${mla_inst}/v41fp4_h64_decode_nonorm.cu")
+    set_target_properties(fastllm_dsv41_flashmla PROPERTIES CUDA_ARCHITECTURES OFF
+        CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES POSITION_INDEPENDENT_CODE ON)
+    target_compile_definitions(fastllm_dsv41_flashmla PRIVATE FLASH_MLA_IS_BUILD_ON_CUDA KERUTILS_ENABLE_SM103A)
+    target_compile_options(fastllm_dsv41_flashmla PRIVATE
+        "--generate-code=arch=compute_103a,code=sm_103a" --use_fast_math --expt-relaxed-constexpr --extended-lambda)
+    target_include_directories(fastllm_dsv41_flashmla BEFORE PRIVATE "${mla_src}"
+        "${mla_src}/3rdparty/kerutils/include" "${mla_src}/3rdparty/cutlass/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashinfer_dsv41/include")
-    set(FASTLLM_DSV41_FLASHINFER_OBJECTS $<TARGET_OBJECTS:fastllm_dsv41_flashinfer_sm120>)
+    if (FASTLLM_FLASHMLA_BF16_EPILOGUE)
+        target_compile_definitions(fastllm_dsv41_flashmla PRIVATE FASTLLM_FLASHMLA_BF16_EPILOGUE)
+        target_include_directories(fastllm_dsv41_flashmla BEFORE PRIVATE "${mla_overlay}")
+    endif()
+    set_property(SOURCE src/devices/cuda/models/deepseekv41-kernels.cu
+        APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_DSV41_FLASHMLA)
+    list(APPEND FASTLLM_DSV41_FLASHINFER_OBJECTS $<TARGET_OBJECTS:fastllm_dsv41_flashmla>)
+endif()
+
+if (FASTLLM_DSV41_FLASHINFER_ENABLED)
+    set(dsv41_decode_arch_flags "")
+    if ("103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
+        list(APPEND dsv41_decode_arch_flags "--generate-code=arch=compute_103a,code=sm_103a")
+    endif()
+    if (FASTLLM_DSV41_FLASHINFER_SM12X)
+        set(dsv41_sm12x_flags "--generate-code=arch=compute_120a,code=sm_120a"
+            "--generate-code=arch=compute_121a,code=sm_121a")
+        list(APPEND dsv41_decode_arch_flags ${dsv41_sm12x_flags})
+        add_library(fastllm_dsv41_indexer_sm12x OBJECT src/devices/cuda/models/deepseekv41-indexer-sm120.cu)
+        set_target_properties(fastllm_dsv41_indexer_sm12x PROPERTIES
+            CUDA_ARCHITECTURES OFF POSITION_INDEPENDENT_CODE ON)
+        target_compile_options(fastllm_dsv41_indexer_sm12x PRIVATE ${dsv41_sm12x_flags} "--use_fast_math")
+        target_include_directories(fastllm_dsv41_indexer_sm12x BEFORE PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashinfer_dsv41/include")
+        list(APPEND FASTLLM_DSV41_FLASHINFER_OBJECTS $<TARGET_OBJECTS:fastllm_dsv41_indexer_sm12x>)
+    endif()
+    add_library(fastllm_dsv41_flashinfer_decode OBJECT src/devices/cuda/models/deepseekv41-flashinfer-sm120.cu)
+    set_target_properties(fastllm_dsv41_flashinfer_decode PROPERTIES
+        CUDA_ARCHITECTURES OFF POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(fastllm_dsv41_flashinfer_decode PRIVATE ${dsv41_decode_arch_flags} "--use_fast_math")
+    target_include_directories(fastllm_dsv41_flashinfer_decode BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flashinfer_dsv41/include")
+    list(APPEND FASTLLM_DSV41_FLASHINFER_OBJECTS $<TARGET_OBJECTS:fastllm_dsv41_flashinfer_decode>)
 endif()
 
 # The embedded component follows the framework build; its standalone
@@ -1242,6 +1422,13 @@ if (UNIT_TEST)
         add_executable(exl3_moe_test test/basic/test_exl3_moe.cpp)
         target_link_libraries(exl3_moe_test PRIVATE fastllm)
         target_include_directories(exl3_moe_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        if (USE_NUMAS AND NOT USE_ROCM AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.7)
+            add_executable(exl3_pure_cache_test test/basic/test_exl3_pure_cache.cpp)
+            target_link_libraries(exl3_pure_cache_test PRIVATE fastllm)
+            target_include_directories(exl3_pure_cache_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            add_test(NAME exl3_pure_cache COMMAND exl3_pure_cache_test)
+            set_tests_properties(exl3_pure_cache PROPERTIES LABELS "cuda;moe" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+        endif()
         if (NOT USE_ROCM AND NOT CUDA_NO_TENSOR_CORE)
             add_executable(exl3_maya_streams_test test/basic/test_exl3_maya_streams.cpp)
             target_include_directories(exl3_maya_streams_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -1667,6 +1854,7 @@ if (UNIT_TEST)
             endif()
             add_executable(disk_v41_gguf_cache_test test/basic/test_disk_v41_gguf_cache.cpp)
             target_link_libraries(disk_v41_gguf_cache_test PRIVATE fastllm)
+            target_include_directories(disk_v41_gguf_cache_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
             fastllm_add_checked_test(cuda_v41_gguf_large_prefill disk_v41_gguf_cache_test
                 "PASS: large V4.1 streamed prefill" 300 --large-prefill)
             set_tests_properties(cuda_v41_gguf_large_prefill PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE
@@ -1765,6 +1953,10 @@ if (UNIT_TEST)
     fastllm_add_checked_test(prefill_batch_scheduler prefill_batch_scheduler_test "ALL_PASS" 30)
     set_tests_properties(prefill_batch_scheduler PROPERTIES RUN_SERIAL TRUE)
 
+    add_executable(pd_prefill_placement_test test/basic/test_pd_prefill_placement.cpp)
+    target_include_directories(pd_prefill_placement_test PRIVATE include)
+    fastllm_add_checked_test(pd_prefill_placement pd_prefill_placement_test "PASS PD shared-prefix" 30)
+
     add_executable(naive_prefix_queue_test test/basic/test_naive_prefix_queue.cpp)
     target_link_libraries(naive_prefix_queue_test PRIVATE fastllm)
     fastllm_add_checked_test(naive_prefix_queue naive_prefix_queue_test "ALL_PASS" 30)
@@ -1837,8 +2029,16 @@ if (UNIT_TEST)
     set_tests_properties(reduce_batch PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 
     if (USE_NUMAS)
+        fastllm_add_checked_test(hf_parallel_host_moe hf_parallel_merge_test
+            "PASS parallel host import" 120 --host-moe)
+        set_tests_properties(hf_parallel_host_moe PROPERTIES
+            ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4;FT_PINNED_WEIGHT=0;FASTLLM_ACTIVATE_NUMA=ON" RUN_SERIAL TRUE)
         add_executable(numas_moe_batch_register_test test/basic/test_numas_moe_batch_register.cpp)
         target_link_libraries(numas_moe_batch_register_test PRIVATE fastllm)
+        fastllm_add_checked_test(host_moe_direct_layouts numas_moe_batch_register_test
+            "PASS: direct host expert layouts" 120 --direct-layouts)
+        set_tests_properties(host_moe_direct_layouts PROPERTIES
+            ENVIRONMENT "FT_NUMAS=1;FT_THREADS=4;FT_PINNED_WEIGHT=0" RUN_SERIAL TRUE)
         fastllm_add_checked_test(numas_moe_batch_register numas_moe_batch_register_test "PASS: bounded NUMA arenas" 120)
         fastllm_add_checked_test(numas_moe_batch_register_boundaries numas_moe_batch_register_test "PASS: bounded NUMA arenas" 120 --chunk-boundary)
         fastllm_add_checked_test(numas_moe_batch_register_unpinned numas_moe_batch_register_test "PASS: bounded NUMA arenas" 120)
@@ -2720,6 +2920,9 @@ if (UNIT_TEST)
         set_tests_properties(naive_n05_draft_ops PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 150)
         add_executable(naive_n05_draft_fusion_test test/basic/test_naive_n05_draft_fusion.cpp)
         target_link_libraries(naive_n05_draft_fusion_test PRIVATE fastllm)
+        if (TARGET fastllm_draft_fused OR FASTLLM_CUDA_SM120_SOURCES)
+            target_compile_definitions(naive_n05_draft_fusion_test PRIVATE FASTLLM_ENABLE_DRAFT_FUSED)
+        endif()
         target_include_directories(naive_n05_draft_fusion_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         add_test(NAME naive_n05_draft_fusion COMMAND naive_n05_draft_fusion_test)
         set_tests_properties(naive_n05_draft_fusion PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
@@ -2825,26 +3028,43 @@ if (UNIT_TEST)
                 LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 480)
             if (TARGET fastllm_mxfp8_linear_sm103)
                 add_test(NAME naive_n05_swa_verify_mxfp8 COMMAND naive_n05_swa_verify_layer_test --mxfp8)
-                set_tests_properties(naive_n05_swa_verify_mxfp8 PROPERTIES
+                add_test(NAME naive_n05_swa_verify_fp8_kv COMMAND naive_n05_swa_verify_layer_test --mxfp8 --fp8-kv)
+                set_tests_properties(naive_n05_swa_verify_mxfp8 naive_n05_swa_verify_fp8_kv PROPERTIES
                     LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
             endif()
             add_executable(naive_n05_swa_layer_test test/basic/test_cuda_naive_swa_layer.cpp)
             target_link_libraries(naive_n05_swa_layer_test PRIVATE fastllm)
             target_include_directories(naive_n05_swa_layer_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
             add_test(NAME naive_n05_swa_layer COMMAND naive_n05_swa_layer_test)
+            if (TARGET fastllm_mxfp8_linear_sm103)
+                add_test(NAME naive_n05_swa_output_mxfp8 COMMAND naive_n05_swa_output_test --mxfp8)
+                add_test(NAME naive_n05_swa_layer_mxfp8 COMMAND naive_n05_swa_layer_test --mxfp8)
+                set_tests_properties(naive_n05_swa_layer_mxfp8 naive_n05_swa_output_mxfp8 PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+            endif()
             add_test(NAME naive_n05_swa_layer_disabled COMMAND naive_n05_swa_layer_test --disabled)
             set_tests_properties(naive_n05_swa_layer naive_n05_swa_layer_disabled PROPERTIES
                 LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
         endif()
+        if (FASTLLM_CUDA_SM120_SOURCES)
+            add_executable(sm120_ep8_verify_test test/basic/test_sm120_ep8_verify.cpp)
+            target_link_libraries(sm120_ep8_verify_test PRIVATE fastllm)
+            target_include_directories(sm120_ep8_verify_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            add_test(NAME sm120_ep8_verify COMMAND sm120_ep8_verify_test)
+            set_tests_properties(sm120_ep8_verify PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
+        endif()
         if ("src/devices/cuda/models/naive-n05-qkv.cu" IN_LIST FASTLLM_CUDA_SM90_SOURCES OR
-            "103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS)
+            "103" IN_LIST FASTLLM_MIMO_MEGA_ARCHS OR FASTLLM_CUDA_SM120_SOURCES)
             add_executable(naive_n05_qkv_test test/basic/test_cuda_naive_qkv.cu)
             target_link_libraries(naive_n05_qkv_test PRIVATE fastllm)
+            if (FASTLLM_NAIVE_SM90_ENABLED)
+                target_compile_definitions(naive_n05_qkv_test PRIVATE FASTLLM_ENABLE_NAIVE_HOPPER_VERIFY)
+            endif()
             add_test(NAME naive_n05_qkv COMMAND naive_n05_qkv_test)
+            add_test(NAME naive_n05_packed_swa_verify COMMAND naive_n05_qkv_test --packed-swa)
             add_test(NAME naive_n05_swa_qkv_attention COMMAND naive_n05_qkv_test --attention)
             add_test(NAME naive_n05_swa_qkv_attention_disabled COMMAND naive_n05_qkv_test --attention-disabled)
             add_test(NAME naive_n05_swa_qkv_attention_core_disabled COMMAND naive_n05_qkv_test --attention-core-disabled)
-            set_tests_properties(naive_n05_qkv naive_n05_swa_qkv_attention
+            set_tests_properties(naive_n05_qkv naive_n05_packed_swa_verify naive_n05_swa_qkv_attention
                 naive_n05_swa_qkv_attention_disabled naive_n05_swa_qkv_attention_core_disabled
                 PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
         endif()
@@ -2879,7 +3099,7 @@ if (UNIT_TEST)
         target_link_libraries(naive_n05_topk_threshold_test PRIVATE fastllm)
         target_include_directories(naive_n05_topk_threshold_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         fastllm_add_checked_test(naive_n05_topk_threshold naive_n05_topk_threshold_test
-            "PASS: exact sampled TopK" 120)
+            "PASS: exact TopK" 120)
         set_tests_properties(naive_n05_topk_threshold PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
         add_executable(naive_n05_prefill_split_test test/basic/test_naive_n05_prefill_split.cu)
@@ -3161,6 +3381,10 @@ if (UNIT_TEST)
                         PASS_REGULAR_EXPRESSION "NAIVE PD STATE PASS")
                 endforeach()
             endforeach()
+            add_test(NAME naive_n05_pd_draft_owner_commit COMMAND naive_n05_verify_graph_test 2 pd_owner_commit)
+            set_tests_properties(naive_n05_pd_draft_owner_commit PROPERTIES LABELS "cuda;multigpu"
+                ENVIRONMENT "FASTLLM_CUDA_SERVING_WARMUP=1" RUN_SERIAL TRUE TIMEOUT 300 SKIP_RETURN_CODE 77
+                PASS_REGULAR_EXPRESSION "NAIVE PD OWNER COMMIT PASS")
             add_test(NAME naive_n05_pd_draft_dp COMMAND naive_n05_verify_graph_test 2 pd_draft fp8 replicated tcp 2)
             add_test(NAME naive_n05_pd_state_dp_fp4 COMMAND naive_n05_verify_graph_test 2 pd_state fp4 replicated tcp 2)
             add_test(NAME naive_n05_pd_draft_dp_fp4 COMMAND naive_n05_verify_graph_test 2 pd_draft fp4 replicated tcp 2)
@@ -3524,6 +3748,9 @@ if (UNIT_TEST)
                     PROPERTIES LABELS "cuda;naive;pd" RUN_SERIAL TRUE TIMEOUT 300 SKIP_RETURN_CODE 77
                     PASS_REGULAR_EXPRESSION "NAIVE PD STATE PASS")
             endforeach()
+            add_test(NAME naive_n05_pd_group_draft COMMAND naive_n05_verify_graph_test 2 pd_group_draft)
+            set_tests_properties(naive_n05_pd_group_draft PROPERTIES LABELS "cuda;naive;pd" RUN_SERIAL TRUE
+                TIMEOUT 300 SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "NAIVE PD STATE PASS")
             add_test(NAME naive_n05_pd_group_4_to_8 COMMAND naive_n05_verify_graph_test 4 pd_group 4 fp8 8)
             add_test(NAME naive_n05_pd_group_8_to_4 COMMAND naive_n05_verify_graph_test 8 pd_group 8 fp8 4)
             set_tests_properties(naive_n05_pd_group_4_to_8 naive_n05_pd_group_8_to_4
@@ -3756,7 +3983,13 @@ if (UNIT_TEST)
                 PASS_REGULAR_EXPRESSION "DSA TOPK PASS")
             add_executable(naive_n05_dsa_layer_test test/basic/test_naive_n05_dsa_layer.cu)
             target_link_libraries(naive_n05_dsa_layer_test PRIVATE fastllm Threads::Threads)
+            add_test(NAME naive_n05_dp_dsa_verify COMMAND naive_n05_dsa_layer_test dp)
+            set_tests_properties(naive_n05_dp_dsa_verify PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
             set_target_properties(naive_n05_dsa_layer_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+            if (TARGET fastllm_mxfp8_linear_sm103)
+                add_test(NAME naive_n05_dsa_verify_fp8_kv COMMAND naive_n05_dsa_layer_test fp8-kv tp --mxfp8)
+                set_tests_properties(naive_n05_dsa_verify_fp8_kv PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+            endif()
             foreach(format bf16 fp8)
                 if (TARGET fastllm_mxfp8_linear_sm103)
                     add_test(NAME naive_n05_dsa_mxfp8_${format} COMMAND naive_n05_dsa_layer_test ${format} tp --mxfp8)
@@ -3780,6 +4013,14 @@ if (UNIT_TEST)
             set_tests_properties(naive_n05_dsa_fused_bf16 naive_n05_dsa_fused_fp8 PROPERTIES
                 LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
                 PASS_REGULAR_EXPRESSION "FUSED DSA PASS")
+        endif()
+
+        if (FASTLLM_NAIVE_SM90_ENABLED AND FASTLLM_DEEPGEMM_FP8_SM90_ENABLED)
+            add_executable(naive_n05_dp_dsa32_test test/basic/test_naive_n05_dp_dsa32.cu)
+            target_link_libraries(naive_n05_dp_dsa32_test PRIVATE fastllm)
+            set_target_properties(naive_n05_dp_dsa32_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+            add_test(NAME naive_n05_dp_dsa32 COMMAND naive_n05_dp_dsa32_test)
+            set_tests_properties(naive_n05_dp_dsa32 PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
         endif()
 
         add_executable(naive_n05_dsa_batch_test test/basic/test_naive_n05_dsa_batch.cpp)
@@ -3810,6 +4051,8 @@ if (UNIT_TEST)
         add_test(NAME naive_n05_fp8_kv COMMAND naive_n05_fp8_kv_test)
         set_tests_properties(naive_n05_fp8_kv PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
             PASS_REGULAR_EXPRESSION "ALL FP8 CHECKS PASSED")
+        add_test(NAME naive_n05_fp8_dsa_tp_online COMMAND naive_n05_fp8_kv_test tp_online)
+        set_tests_properties(naive_n05_fp8_dsa_tp_online PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
         add_test(NAME naive_n05_fp8_dsa_wide_heads COMMAND naive_n05_fp8_kv_test wide_heads)
         set_tests_properties(naive_n05_fp8_dsa_wide_heads PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
             PASS_REGULAR_EXPRESSION "WIDE HEAD FP8 DSA PASS")
@@ -3839,6 +4082,12 @@ if (UNIT_TEST)
         set_tests_properties(cuda_moe_source_ownership PROPERTIES RUN_SERIAL TRUE TIMEOUT 120
             SKIP_RETURN_CODE 77 PASS_REGULAR_EXPRESSION "SOURCE_SLAB_PASS gpu=7")
 
+        add_executable(v41_owner_verify_packet_test test/basic/test_v41_owner_verify_packet.cu)
+        target_link_libraries(v41_owner_verify_packet_test PRIVATE fastllm)
+        set_target_properties(v41_owner_verify_packet_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        add_test(NAME v41_owner_verify_packet COMMAND v41_owner_verify_packet_test)
+        set_tests_properties(v41_owner_verify_packet PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 TIMEOUT 60)
+
         add_executable(cuda_verify_multirow_test test/basic/test_cuda_verify_multirow.cu)
         target_link_libraries(cuda_verify_multirow_test PRIVATE fastllm)
         set_target_properties(cuda_verify_multirow_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
@@ -3855,7 +4104,16 @@ if (UNIT_TEST)
             SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 90
             PASS_REGULAR_EXPRESSION "PASS norm linear Data adapter")
 
+        add_executable(cuda_indexer_projection_test test/basic/test_cuda_indexer_projection.cu)
+        target_link_libraries(cuda_indexer_projection_test PRIVATE fastllm)
+        set_target_properties(cuda_indexer_projection_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        add_test(NAME cuda_indexer_projection COMMAND cuda_indexer_projection_test)
+        set_tests_properties(cuda_indexer_projection PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+
         add_executable(cuda_decode_dense_adapter_test test/basic/test_cuda_decode_dense_adapter.cu)
+        if ("src/devices/cuda/models/naive-n05-dense-sm90.cu" IN_LIST FASTLLM_CUDA_SM90_SOURCES)
+            target_compile_definitions(cuda_decode_dense_adapter_test PRIVATE FASTLLM_ENABLE_NAIVE_DENSE_SM90)
+        endif()
         target_include_directories(cuda_decode_dense_adapter_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_link_libraries(cuda_decode_dense_adapter_test PRIVATE fastllm)
         set_target_properties(cuda_decode_dense_adapter_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
@@ -4245,7 +4503,9 @@ if (UNIT_TEST)
                     "FULL_GRAPH_CHAIN_PASS" 180 --fullgraph)
                 fastllm_add_checked_test(cuda_dsv41_moe_pp_fullgraph cuda_dsv41_moe_cache_test
                     "PP_MAILBOX_GRAPH_PASS" 180 --pp-fullgraph)
-                set_tests_properties(cuda_dsv41_moe_pp_fullgraph PROPERTIES
+                fastllm_add_checked_test(cuda_dsv41_moe_pure_fullgraph cuda_dsv41_moe_cache_test
+                    "PP_MAILBOX_GRAPH_PASS" 180 --dual --pure-fullgraph)
+                set_tests_properties(cuda_dsv41_moe_pp_fullgraph cuda_dsv41_moe_pure_fullgraph PROPERTIES
                     LABELS "cuda;moe;numa;multigpu" RUN_SERIAL TRUE
                     ENVIRONMENT "OMP_NUM_THREADS=1;FT_NUMAS=1;FT_THREADS=8")
                 fastllm_add_checked_test(cuda_dsv41_moe_pageable_fullgraph cuda_dsv41_moe_cache_test
@@ -4520,6 +4780,12 @@ if (UNIT_TEST)
         fastllm_add_checked_test(cuda_gguf_t8_register cuda_gguf_t8_register_test "PASS T8 register projections" 600)
         set_tests_properties(cuda_gguf_t8_register PROPERTIES LABELS cuda RUN_SERIAL TRUE)
 
+        add_executable(cuda_gguf_expert_projection_test test/basic/test_cuda_gguf_expert_projection.cu)
+        target_link_libraries(cuda_gguf_expert_projection_test PRIVATE fastllm)
+        set_target_properties(cuda_gguf_expert_projection_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        fastllm_add_checked_test(cuda_gguf_expert_projection cuda_gguf_expert_projection_test "PASS GGUF expert projection" 120)
+        set_tests_properties(cuda_gguf_expert_projection PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
         add_executable(cuda_gguf_embedding_test test/basic/test_cuda_gguf_embedding.cu)
         target_link_libraries(cuda_gguf_embedding_test PRIVATE fastllm)
         set_target_properties(cuda_gguf_embedding_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
@@ -4587,6 +4853,20 @@ if (UNIT_TEST)
         set_tests_properties(cuda_fp4_kv_native_no_split PROPERTIES LABELS cuda SKIP_RETURN_CODE 77
             ENVIRONMENT "FASTLLM_FORCE_NATIVE_ATTN=1;FASTLLM_PAGED_NO_SPLIT=1")
 
+        set(inkling_op_tests cudaInklingRelativeAttention cudaAttnResRegression cudaRoutedNvfp4Sm120)
+        if (FASTLLM_INKLING_GROUPED_SM75)
+            list(APPEND inkling_op_tests cudaGroupedMxfp8Sm75)
+        endif()
+        if (FASTLLM_INKLING_GROUPED_SOURCES)
+            list(APPEND inkling_op_tests cudaGroupedMxfp8Sm120)
+        endif()
+        foreach(op_test IN LISTS inkling_op_tests)
+            add_executable(${op_test} test/ops/${op_test}.cu)
+            target_link_libraries(${op_test} PRIVATE fastllm)
+            add_test(NAME ${op_test} COMMAND ${op_test})
+            set_tests_properties(${op_test} PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        endforeach()
+
         add_executable(cudaGraphPoolMissRegression test/ops/cudaGraphPoolMissRegression.cpp)
         target_link_libraries(cudaGraphPoolMissRegression fastllm)
         target_include_directories(cudaGraphPoolMissRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -4641,7 +4921,8 @@ if (UNIT_TEST)
             add_test(NAME custom_ar_registration COMMAND customArRegistrationRegression)
             add_test(NAME custom_ar_registration_pool_reuse COMMAND customArRegistrationRegression reuse)
             add_test(NAME custom_ar_selftest_upload COMMAND customArRegistrationRegression selftest)
-            set_tests_properties(custom_ar_registration custom_ar_registration_pool_reuse custom_ar_selftest_upload PROPERTIES
+            add_test(NAME custom_ar_transient_inputs COMMAND customArRegistrationRegression transient)
+            set_tests_properties(custom_ar_registration custom_ar_registration_pool_reuse custom_ar_selftest_upload custom_ar_transient_inputs PROPERTIES
                 LABELS cuda TIMEOUT 30 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
         endif()
 
@@ -4739,6 +5020,13 @@ if (UNIT_TEST)
         target_link_libraries(deepseekV41AttentionParallelRegression fastllm)
         target_include_directories(deepseekV41AttentionParallelRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         if(UNIX)
+            if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                # Model-backed check. Pass the checkpoint containing mtp.safetensors.
+                add_executable(inkling2DsparkRegression test/basic/test_inkling_dspark.cpp test/basic/inkling_dspark_test_hooks.cu)
+                target_include_directories(inkling2DsparkRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+                target_link_libraries(inkling2DsparkRegression PRIVATE fastllm_tools fastkv ${FASTLLM_TEST_CUDART} ${CMAKE_DL_LIBS})
+                set_target_properties(inkling2DsparkRegression PROPERTIES ENABLE_EXPORTS ON)
+            endif()
             # Requires the TP fixture and eight otherwise idle GPUs; arguments
             # select DP topology, KV dtype, batch size and admission layout.
             add_executable(deepseekV41DsparkBatchRegression test/basic/test_deepseek_v41_dspark_batch.cpp)
@@ -4843,6 +5131,9 @@ if(FASTLLM_MERGE_MEDIA)
 endif()
 
 set(BUILD_INFO_MERGED_MEDIA "false")
+if (NOT BUILD_INFO_PACKED_EP_CUBINS)
+    set(BUILD_INFO_PACKED_EP_CUBINS false)
+endif()
 if(FASTLLM_MERGE_MEDIA)
     set(BUILD_INFO_MERGED_MEDIA "true")
 endif()
@@ -4871,7 +5162,7 @@ if (USE_IVCOREX)
     set(BUILD_INFO_USE_IVCOREX "true")
 endif()
 file(WRITE ${CMAKE_BINARY_DIR}/build_info.json
-"{\n  \"USE_CUDA\": ${BUILD_INFO_USE_CUDA},\n  \"USE_ROCM\": ${BUILD_INFO_USE_ROCM},\n  \"USE_NUMAS\": ${BUILD_INFO_USE_NUMAS},\n  \"USE_TFACC\": ${BUILD_INFO_USE_TFACC},\n  \"USE_TOPS\": ${BUILD_INFO_USE_TOPS},\n  \"USE_IVCOREX\": ${BUILD_INFO_USE_IVCOREX},\n  \"merged_media\": ${BUILD_INFO_MERGED_MEDIA}\n}\n")
+"{\n  \"USE_CUDA\": ${BUILD_INFO_USE_CUDA},\n  \"USE_ROCM\": ${BUILD_INFO_USE_ROCM},\n  \"USE_NUMAS\": ${BUILD_INFO_USE_NUMAS},\n  \"USE_TFACC\": ${BUILD_INFO_USE_TFACC},\n  \"USE_TOPS\": ${BUILD_INFO_USE_TOPS},\n  \"USE_IVCOREX\": ${BUILD_INFO_USE_IVCOREX},\n  \"packed_ep_cubins\": ${BUILD_INFO_PACKED_EP_CUBINS},\n  \"merged_media\": ${BUILD_INFO_MERGED_MEDIA}\n}\n")
 
 # copy_directory overlays existing files. Replace each shipped EP package so
 # incremental builds cannot bundle CUBINs retired from its manifest.

@@ -5,10 +5,14 @@
 #include "fastllm-linear-scratch.h"
 #include "fastllm-cuda-ordered-reduce.cuh"
 #include "fastllm-bf16-lt.cuh"
+#include "devices/cuda/fastllm-swa-prepare.cuh"
 #include <cuda.h>
 #include "devices/cuda/fastllm-mxfp8-activation.cuh"
 #include <deep_gemm/impls/sm100_fp8_fp4_gemm_1d1d.cuh>
 #include <algorithm>
+#include <array>
+#include <climits>
+#include <cstdlib>
 #include <map>
 #include <cstring>
 #include <stdexcept>
@@ -18,29 +22,8 @@ namespace dg = fastllm_blackwell_mega;
 constexpr int kSMs = 148;
 constexpr size_t kWorkspace = fastllm_bf16_lt::workspaceBytes;
 
-// Copy four consecutive K32 exponents per word; transpose the row and K128
-// indices with a bank-conflict-free shared tile. No persistent packed copy.
-template <int TileRows, int TileGroups, int Threads>
-__device__ __forceinline__ void PackWeightTile(const float4 *src, uint32_t *dst, int n,
-                                               int k, int tilesPerRow, int tileIndex) {
-    __shared__ uint32_t tile[TileRows][TileGroups + 1];
-    const int groups = k / 128, firstGroup = tileIndex % tilesPerRow * TileGroups,
-              firstRow = tileIndex / tilesPerRow * TileRows;
-    for (int i = threadIdx.x; i < TileRows * TileGroups; i += Threads) {
-        const int r = i / TileGroups, g = i % TileGroups;
-        if (firstRow + r < n && firstGroup + g < groups) {
-            const float4 v = src[size_t(firstRow + r) * groups + firstGroup + g];
-            tile[r][g] = (__float_as_uint(v.x) >> 23) | ((__float_as_uint(v.y) >> 23) << 8) |
-                         ((__float_as_uint(v.z) >> 23) << 16) | ((__float_as_uint(v.w) >> 23) << 24);
-        }
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < TileGroups * TileRows; i += Threads) {
-        const int g = i / TileRows, r = i % TileRows;
-        if (firstRow + r < n && firstGroup + g < groups)
-            dst[size_t(firstGroup + g) * n + firstRow + r] = tile[r][g];
-    }
-}
+using fastllm_swa_qkv::PackWeightTile;
+using fastllm_swa_qkv::PrepareSwaQkv;
 
 template <int TileRows, int TileGroups, int Threads>
 __global__ void PrepareOperands(const float4 *src, uint32_t *dst, const __nv_bfloat16 *x, uint8_t *q,
@@ -63,83 +46,10 @@ __global__ void PrepareOperands(const float4 *src, uint32_t *dst, const __nv_bfl
     if (!(item & 3)) s[(size_t(col / 128) * pitch + row) * 4 + (col / 32) % 4] = exponent;
 }
 
-// One CTA per verification row preserves AddRMSNorm's 256-lane reduction and
-// both BF16 rounding points. The other CTAs transpose immutable weight scales.
-__global__ void PrepareSwaQkv(__nv_bfloat16 *hidden, const __nv_bfloat16 *branch,
-                              const float *gamma, float eps, const float4 *weightScales,
-                              uint32_t *packed, uint8_t *qx, uint8_t *sx, int rows, int pitch,
-                              const float *positions, float theta, __nv_bfloat162 *rotary) {
-    // The GEMM can initialize its descriptors and tensor memory while these
-    // CTAs prepare the operands. It waits before issuing its first TMA read.
-    cudaTriggerProgrammaticLaunchCompletion();
-    constexpr int width = 4096, channels = 1856, threads = 512;
-    const int row = blockIdx.x, t = threadIdx.x;
-    if (row == rows + channels / 16) {
-        if (t < rows * 32) {
-            const float angle = positions[t / 32] * powf(theta, -2.f * (t % 32) / 64.f);
-            rotary[t] = __floats2bfloat162_rn(cosf(angle), sinf(angle));
-        }
-        return;
-    }
-    if (row >= rows) {
-        PackWeightTile<16, 32, threads>(weightScales, packed, channels, width, 1, row - rows);
-        return;
-    }
-    using Pair = __nv_bfloat162;
-    union Vector {
-        uint4 words;
-        Pair pairs[4];
-        __device__ Vector() {}
-    };
-    const int col = t * 8, index = row * width + col;
-    Vector residual, addend;
-    residual.words = *reinterpret_cast<const uint4 *>(hidden + index);
-    addend.words = *reinterpret_cast<const uint4 *>(branch + index);
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-        residual.pairs[j] = __hadd2(residual.pairs[j], addend.pairs[j]);
-    *reinterpret_cast<uint4 *>(hidden + index) = residual.words;
-
-    __shared__ __align__(16) __nv_bfloat16 values[width];
-    __shared__ float partial[8];
-    *reinterpret_cast<uint4 *>(values + col) = residual.words;
-    __syncthreads();
-    float square = 0.f;
-    if (t < 256) {
-#pragma unroll
-        for (int j = 0; j < width / 256; ++j) {
-            const float v = float(values[t + j * 256]);
-            square += v * v;
-        }
-        square = fastllm::cuda::WarpSum(square);
-        if ((t & 31) == 0) partial[t / 32] = square;
-    }
-    __syncthreads();
-    if (t < 32) {
-        const float total = fastllm::cuda::WarpSum(t < 8 ? partial[t] : 0.f);
-        if (t == 0) partial[0] = rsqrtf(total / width + eps);
-    }
-    __syncthreads();
-    const float inv = partial[0];
-    const float4 g0 = *reinterpret_cast<const float4 *>(gamma + col);
-    const float4 g1 = *reinterpret_cast<const float4 *>(gamma + col + 4);
-    const float gains[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const float2 v = __bfloat1622float2(residual.pairs[j]);
-        const auto scaled = __floats2bfloat162_rn(v.x * inv, v.y * inv);
-        const float2 z = __bfloat1622float2(scaled);
-        residual.pairs[j] = __floats2bfloat162_rn(z.x * gains[j * 2], z.y * gains[j * 2 + 1]);
-    }
-    uint32_t exponent;
-    *reinterpret_cast<uint2 *>(qx + index) = fastllm_mxfp8::PackActivation(residual.pairs, exponent, __activemask());
-    if ((t & 3) == 0) sx[(col / 128 * pitch + row) * 4 + col / 32 % 4] = exponent;
-}
-
 using Desc = cute::TmaDescriptor;
 bool Descriptor(Desc &d, void *ptr, CUtensorMapDataType type, int inner, int outer, int bytes, int boxX,
-                int boxY, bool swizzle) {
-    const cuuint64_t dims[] = {uint64_t(inner), uint64_t(outer)}, stride[] = {uint64_t(inner) * bytes};
+                int boxY, bool swizzle, int pitch = 0) {
+    const cuuint64_t dims[] = {uint64_t(inner), uint64_t(outer)}, stride[] = {uint64_t(pitch ? pitch : inner) * bytes};
     const cuuint32_t box[] = {uint32_t(boxX), uint32_t(boxY)}, step[] = {1, 1};
     return cuTensorMapEncodeTiled(
                reinterpret_cast<CUtensorMap *>(&d), type, 2, ptr, dims, stride, box, step,
@@ -183,7 +93,7 @@ template <int M, int Cluster, int N = 128> struct Projection {
         Desc a, b, as, bs, c;
         if (!Descriptor(a, q, CU_TENSOR_MAP_DATA_TYPE_UINT8, k, rows, 1, 128, LoadM, true) ||
             !Descriptor(b, w, CU_TENSOR_MAP_DATA_TYPE_UINT8, k, n, 1, 128, LoadN, true) ||
-            !Descriptor(as, sa, CU_TENSOR_MAP_DATA_TYPE_INT32, pitch, k / 128, 4, 128, 1, false) ||
+            !Descriptor(as, sa, CU_TENSOR_MAP_DATA_TYPE_INT32, (rows + 3) / 4 * 4, k / 128, 4, 128, 1, false, pitch) ||
             !Descriptor(bs, sw, CU_TENSOR_MAP_DATA_TYPE_INT32, n, k / 128, 4, ScaleN, 1, false) ||
             !Descriptor(c, y, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, n, rows, 2, 64, LargeTile ? M : 16, true))
             return false;
@@ -204,17 +114,108 @@ template <int M, int Cluster, int N = 128> struct Projection {
         cfg.stream = cudaStreamPerThread;
         cfg.attrs = attrs;
         cfg.numAttrs = Overlap ? 2 : 1;
-        prepare();
+        if (!prepare()) return false;
         auto status = cudaLaunchKernelEx(&cfg, Kernel<Overlap>(), (int *)nullptr, (uint32_t)rows, (uint32_t)n,
                                          (uint32_t)k, dg::EpilogueOperatorArgs{}, a, b, as, bs, c);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
         return true;
     }
     static bool Run(void *q, void *w, void *sa, void *sw, void *y, int rows, int n, int k, int pitch) {
-        return RunPrepared(q, w, sa, sw, y, rows, n, k, pitch, [] {});
+        return RunPrepared(q, w, sa, sw, y, rows, n, k, pitch, [] { return true; });
     }
 
 };
+template <int M, int Cluster, bool FixedQA = false, bool PanelB = false, bool VerifyOB = false, int OutputSlices = 1> struct V41Projection {
+    // Large-M prefill uses the 128x256x128, five-stage Blackwell configuration
+    // with B multicast. Small rows use the transposed MMA and A multicast.
+    static constexpr bool Prefill = M == 128;
+    static constexpr int N = Prefill ? 256 : 128;
+    static constexpr int Grid = VerifyOB ? 5120 / N : FixedQA ? 1792 / N : kSMs;
+    static constexpr int Stages = OutputSlices > 1 ? 11 : FixedQA ? 10 : Prefill ? 5 : M == 16 ? (Cluster == 2 ? 12 : 11) : 10;
+    static constexpr int Shared = Prefill ? 205116 : 230204;
+    static auto Kernel() {
+        return &dg::sm100_fp8_fp4_gemm_1d1d_impl<cute::UMMA::Major::K, cute::UMMA::Major::K, 32, 32, 32, VerifyOB ? 6 : 0, VerifyOB ? 5120 : FixedQA ? 1792 : 0,
+                                                 VerifyOB ? 8192 : FixedQA ? 5120 : 0, M, N, 128, 1, 128, 128, 128, Stages, 2, 128, 128, Cluster,
+                                                 (!Prefill && Cluster == 2), Grid, !Prefill, true, dg::GemmType::Normal, false,
+                                                 cutlass::float_e4m3_t, cutlass::float_e4m3_t,
+                                                 cutlass::bfloat16_t, dg::epilogue::operators::Identity, PanelB, VerifyOB, OutputSlices>;
+    }
+    static bool WeightDescriptor(Desc &map, void *weight, int n, int k) {
+        if constexpr (OutputSlices > 1) {
+            const cuuint64_t dims[] = {128, 128 / OutputSlices, OutputSlices, uint64_t(k / 128), uint64_t(n / 128)};
+            const cuuint64_t strides[] = {128, 16384 / OutputSlices, 16384, uint64_t(128) * k};
+            const cuuint32_t tile[] = {128, 128, 1, 1, 1}, step[] = {1, 1, 1, 1, 1};
+            return cuTensorMapEncodeTiled(reinterpret_cast<CUtensorMap *>(&map), CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                5, weight, dims, strides, tile, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+        }
+        return Descriptor(map, weight, CU_TENSOR_MAP_DATA_TYPE_UINT8, PanelB ? 128 : k,
+                          PanelB ? n * (k / 128) : n, 1, 128, 128, true);
+    }
+    static bool Configure() {
+        return cudaFuncSetAttribute(Kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize, Shared) ==
+               cudaSuccess;
+    }
+    static bool Run(void *q, void *w, void *sa, void *sw, void *y, int rows, int n, int k, int pitch) {
+        Desc a, b, as, bs, c;
+        if (!Descriptor(a, q, CU_TENSOR_MAP_DATA_TYPE_UINT8, k, rows, 1, 128, Prefill ? M : M / Cluster, true) ||
+            !WeightDescriptor(b, w, n, k) ||
+            !Descriptor(as, sa, CU_TENSOR_MAP_DATA_TYPE_INT32, pitch, k / 128, 4, 128, 1, false) ||
+            !Descriptor(bs, sw, CU_TENSOR_MAP_DATA_TYPE_INT32, n, k / 128, 4, N, 1, false) ||
+            !Descriptor(c, y, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, n, rows, 2, 64, Prefill ? M : 16, true))
+            return false;
+        cudaLaunchAttribute attributes[2]{};
+        auto &attr = attributes[0];
+        attr.id = cudaLaunchAttributeClusterDimension;
+        attr.val.clusterDim = {Cluster, 1, 1};
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(Grid, 1, OutputSlices);
+        cfg.blockDim = dim3(256);
+        cfg.dynamicSmemBytes = Shared;
+        cfg.stream = cudaStreamPerThread;
+        cfg.attrs = attributes;
+        cfg.numAttrs = 1;
+        if constexpr (VerifyOB && OutputSlices == 1) {
+            attributes[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attributes[1].val.programmaticStreamSerializationAllowed = 1;
+            cfg.numAttrs = 2;
+        }
+        dg::EpilogueOperatorArgs ep{};
+        if constexpr (VerifyOB) ep.directOutput = y;
+        auto status = cudaLaunchKernelEx(&cfg, Kernel(), (int *)nullptr, (uint32_t)rows, (uint32_t)n,
+                                         (uint32_t)k, ep, a, b, as, bs, c);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        return true;
+    }
+};
+// For these three decode shapes a single CTA per cluster avoids multicast
+// setup. The block-scaled MMA order and BF16 epilogue remain identical.
+bool V41SingleCtaProjection(int rows, int n, int k) {
+    static const bool enabled = [] {
+        const char *value = std::getenv("FASTLLM_DSV41_SINGLE_CTA_PROJECTIONS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled && rows <= 16 && ((n == 1792 && k == 5120) ||
+        (n == 32768 && k == 1280) || (n == 5120 && k == 8192));
+}
+
+bool UseDecodeProjections() {
+    static const bool enabled = std::getenv("FASTLLM_DSV41_TUNED_PROJECTIONS") &&
+        std::strcmp(std::getenv("FASTLLM_DSV41_TUNED_PROJECTIONS"), "1") == 0;
+    return enabled;
+}
+
+bool FixedQAAvailable(int device, bool capturing) {
+    static thread_local std::map<int, bool> ready;
+    const auto it = ready.find(device);
+    if (it != ready.end()) return it->second;
+    if (capturing) return false;
+    const bool ok = V41Projection<16, 1, true>::Configure();
+    if (!ok) cudaGetLastError();
+    ready.emplace(device, ok);
+    return ok;
+}
+
 struct ProjectionSupport {
     bool smallRows = false;
     bool swaSignal = false;
@@ -262,11 +263,11 @@ const float *FastllmCudaVerifyMxfp8Scales(const fastllm::Data &w, int channels, 
 
 bool FastllmCudaMxfp8SwaQkv(void *hidden, const void *branch, const float *gamma, float eps,
                             const fastllm::Data &weight, const float *scales, void *output, int rows,
-                            const float *positions, float theta, void *rotary) {
+                            const float *positions, float theta, void *rotary, bool afterExpertReduce) {
     constexpr int k = 4096, n = 1856;
     constexpr size_t scaleBytes = size_t(n) * k / 32;
-    static_assert(scaleBytes + 8 * (k + k / 32) <= kWorkspace);
-    if (rows < 2 || rows > 8 || !scales || !positions || !rotary) return false;
+    static_assert(scaleBytes + 16 * (k + k / 32) <= kWorkspace);
+    if (rows < 2 || rows > 16 || !scales || !positions || !rotary) return false;
     const int device = FastllmCudaGetDevice();
     const bool capture = FastllmCudaGraphIsCapturing();
     auto *state = fastllm_bf16_lt::GetState(device, true);
@@ -280,12 +281,25 @@ bool FastllmCudaMxfp8SwaQkv(void *hidden, const void *branch, const float *gamma
     // 1856 output channels end on an unpaired N tile. Encode the same
     // descriptors as native Linear before the first residual write.
     return Projection<16, 1>::RunPrepared<true>(qx, weight.cudaData, sx, scratch, output, rows, n, k, pitch, [&] {
-        PrepareSwaQkv<<<rows + n / 16 + 1, 512, 0, cudaStreamPerThread>>>(
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(rows + n / 16 + 1);
+        cfg.blockDim = dim3(512);
+        cfg.stream = cudaStreamPerThread;
+        cudaLaunchAttribute attr{};
+        if (afterExpertReduce) {
+            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr.val.programmaticStreamSerializationAllowed = 1;
+            cfg.attrs = &attr;
+            cfg.numAttrs = 1;
+        }
+        auto kernel = afterExpertReduce ? PrepareSwaQkv<true> : PrepareSwaQkv<false>;
+        const auto status = cudaLaunchKernelEx(&cfg, kernel,
             static_cast<__nv_bfloat16 *>(hidden), static_cast<const __nv_bfloat16 *>(branch),
             gamma, eps, reinterpret_cast<const float4 *>(scales), reinterpret_cast<uint32_t *>(scratch),
-            qx, sx, rows, pitch, positions, theta, static_cast<__nv_bfloat162 *>(rotary));
-        const auto status = cudaGetLastError();
+            qx, sx, rows, pitch, positions, theta, static_cast<__nv_bfloat162 *>(rotary),
+            static_cast<const __nv_bfloat16 *>(nullptr), static_cast<__nv_bfloat16 *>(nullptr));
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        return true;
     });
 }
 
@@ -330,18 +344,14 @@ bool FastllmCudaMxfp8LinearSM103(const void *x, fastllm::Data &w, void *y, int r
     if (w.scales.size() != scaleCount) return false;
     const int device = FastllmCudaGetDevice();
     const bool capturing = FastllmCudaGraphIsCapturing();
-    auto *state = fastllm_bf16_lt::GetState(device, true);
-    // The first eager request on a worker may precede any BF16 Linear. Use
-    // the bounded Linear pool instead of materializing another scale layout.
-    if (compact && !capturing && (!state || !state->eager))
-        state = fastllm_bf16_lt::GetState(device, false);
-    if (!state) return false;
     const auto support = GetProjectionSupport(device, capturing);
     if (!support.smallRows || (!compact && !FastllmCudaHasExactMxfp8Scales(w.extraCudaData[0], device))) return false;
-    auto *base = static_cast<uint8_t *>(capturing      ? fastllm_bf16_lt::CaptureWorkspace(*state)
-                                        : state->eager ? state->eager->data
-                                                       : nullptr);
-    size_t capacity = kWorkspace;
+    uint8_t *base = nullptr;
+    if (auto *state = fastllm_bf16_lt::GetState(device, true)) {
+        if (capturing) base = static_cast<uint8_t *>(fastllm_bf16_lt::CaptureWorkspace(*state));
+        else if (state->eager) base = static_cast<uint8_t *>(state->eager->data);
+    }
+    size_t capacity = base ? kWorkspace : 0;
     const auto *scratch = fastllm::CudaLinearScratchScope::Get();
     if (!capturing && rows >= 1024 && scratch && scratch->cudaData && !scratch->isFake &&
         !scratch->cudaDataBorrowed && (reinterpret_cast<uintptr_t>(scratch->cudaData) & 15) == 0 &&
@@ -349,6 +359,15 @@ bool FastllmCudaMxfp8LinearSM103(const void *x, fastllm::Data &w, void *y, int r
         scratch->dataDeviceIds[0] == device && scratch->expansionBytes > capacity) {
         base = static_cast<uint8_t *>(scratch->cudaData);
         capacity = scratch->expansionBytes;
+    }
+    // A cold eager worker can use the caller's scratch without opening the
+    // Linear pool. Compact weights need that pool only if no four rows fit.
+    if (compact && !capturing && capacity < 4 * (size_t(k) + k / 32)) {
+        auto *state = fastllm_bf16_lt::GetState(device, false);
+        if (state && state->eager) {
+            base = static_cast<uint8_t *>(state->eager->data);
+            capacity = kWorkspace;
+        }
     }
     if (!base || scaleArea >= capacity) return false;
     const size_t maxRows = (capacity - scaleArea) / (size_t(k) + k / 32) / 4 * 4;
@@ -430,10 +449,7 @@ int PreparedProjectionRows(const fastllm::Data &w, bool verifying) {
 
 bool CanPackPrefill(const fastllm::Data &w, int rows) {
     if (!FastllmCudaCompactMxfp8(w) || FastllmCudaGraphIsCapturingFast()) return false;
-    const auto support = GetProjectionSupport(FastllmCudaGetDevice(), false);
-    int count = rows;
-    SelectProjection(count, rows, w.dims[0], false, support);
-    return support.smallRows && count == rows;
+    return rows > 0 && GetProjectionSupport(FastllmCudaGetDevice(), false).smallRows;
 }
 
 bool ProjectPrepared(FastllmMxfp8Activation input, const fastllm::Data &w, void *output) {
@@ -444,14 +460,103 @@ bool ProjectPrepared(FastllmMxfp8Activation input, const fastllm::Data &w, void 
     const auto support = GetProjectionSupport(FastllmCudaGetDevice(), capturing);
     if (!support.smallRows) return false;
     auto run = SelectProjection(count, input.rows, w.dims[0], capturing, support);
-    if (count != input.rows) return false; // Linear handles a separate trailing tile.
-    return run(input.values, w.cudaData, input.scales, scales, output,
-               input.rows, w.dims[0], input.width, input.pitch);
+    const int n = w.dims[0], k = input.width, tail = input.rows - count;
+    auto prefix = [&] {
+        return run(input.values, w.cudaData, input.scales, scales, output, count, n, k, input.pitch);
+    };
+    if (!tail) return prefix();
+    // SelectProjection splits only the N256 bulk cluster, on a complete M pair.
+    // Encode the tail first so an unavailable descriptor cannot leave a partial output.
+    auto *q = input.values + size_t(count) * k;
+    auto *s = input.scales + size_t(count) * sizeof(uint32_t);
+    auto *y = static_cast<__nv_bfloat16 *>(output) + size_t(count) * n;
+    if (tail <= 16)
+        return Projection<16, 2>::RunPrepared(q, w.cudaData, s, scales, y, tail, n, k, input.pitch, prefix);
+    return Projection<32, 2>::RunPrepared(q, w.cudaData, s, scales, y, tail, n, k, input.pitch, prefix);
 }
+bool ProjectPreparedPdl(FastllmMxfp8Activation input, const fastllm::Data &weight, void *output) {
+    auto *scales = const_cast<void *>(FastllmCudaCompactMxfp8(weight));
+    if (!scales || input.rows < 1 || input.rows > 16 ||
+        !GetProjectionSupport(FastllmCudaGetDevice(), FastllmCudaGraphIsCapturing()).swaSignal)
+        return false;
+    return Projection<16, 1>::RunPrepared<true>(input.values, weight.cudaData, input.scales, scales,
+        output, input.rows, weight.dims[0], input.width, input.pitch, [] { return true; });
+}
+
 } // namespace
 
 const FastllmMxfp8ProjectionBackend *FastllmCudaBlackwellMxfp8Projection() {
-    static const FastllmMxfp8ProjectionBackend backend{PrepareCompactScales, PreparedProjectionRows, ProjectPrepared, CanPackPrefill};
+    static const auto backend = [] {
+        FastllmMxfp8ProjectionBackend ops{PrepareCompactScales, PreparedProjectionRows, ProjectPrepared, CanPackPrefill};
+        ops.projectPdl = ProjectPreparedPdl;
+        return ops;
+    }();
     return GetProjectionSupport(FastllmCudaGetDevice(), FastllmCudaGraphIsCapturing()).smallRows
         ? &backend : nullptr;
 }
+
+void *FastllmCudaV41PrepareBlock32Kernel() {
+    return reinterpret_cast<void *>(PrepareOperands<32, 32, 256>);
+}
+
+
+bool FastllmCudaTryBlock32Mxfp8Sm103(const fastllm::Data &x, fastllm::Data &w, fastllm::Data &y, fastllm::Data &workspace) {
+    using namespace fastllm;
+    if (FastllmCudaRuntimeArch() != 103 || &x == &y || &w == &y ||
+        x.multiDeviceData || w.multiDeviceData || y.multiDeviceData || x.dataType != BFLOAT16 ||
+        w.dataType != FP8_E4M3 || w.blockK != 32 || w.blockM != 32 || w.isFake || w.IsRepacked ||
+        x.dataDevice != CUDA || w.dataDevice != CUDA || !x.cudaData || !w.cudaData ||
+        x.dataDeviceIds != std::vector<int>{FastllmCudaGetDevice()} || w.dataDeviceIds != x.dataDeviceIds ||
+        w.dims.size() != 2 || x.dims.empty() || x.dims.back() != w.dims[1]) return false;
+    const int n = w.dims[0], k = w.dims[1];
+    if (k <= 0 || k % 128 || n <= 0 || n % 64 || x.Count(0) / k > INT_MAX) return false;
+    const int rows = x.Count(0) / k;
+    if (!rows || size_t(n) * k < (size_t(4) << 20)) return false;
+    if (w.extraCudaData.empty() || !w.extraCudaData[0]) {
+        if (FastllmCudaGraphIsCapturing()) return false;
+        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(w, *GetEmptyData(), n);
+    }
+    auto dims = x.dims; dims.back() = n;
+    y.dataType = BFLOAT16; y.UpdateUnitSize(); y.Resize(dims);
+    y.ToDevice(CUDA, x.dataDeviceIds); y.Allocate();
+    const int device = FastllmCudaGetDevice();
+    const bool capturing = FastllmCudaGraphIsCapturing();
+    const auto support = GetProjectionSupport(device, capturing);
+    if (!support.smallRows || w.scales.size() != size_t(n / 32) * (k / 32) ||
+        !y.cudaData || ((uintptr_t(x.cudaData) | uintptr_t(w.cudaData) | uintptr_t(y.cudaData) |
+                        uintptr_t(w.extraCudaData[0])) & 15)) return false;
+    const uint32_t *packed = FastllmCudaBlock32PackedScales(w, device, capturing);
+    if (!packed) return false;
+
+    // The graph slot owns this arena until its last replay completes.
+    const int limit = std::min(rows, 256);
+    const int packedRows = (limit + 3) / 4 * 4;
+    const size_t bytes = size_t(packedRows) * (k + k / 32);
+    if (capturing && (!workspace.cudaData || workspace.expansionBytes < bytes)) return false;
+    workspace.dataType = BFLOAT16;
+    workspace.UpdateUnitSize();
+    workspace.Resize({int(bytes / 2)});
+    workspace.ToDevice(CUDA, {device}, false);
+    workspace.Allocate();
+    auto *codes = static_cast<uint8_t *>(workspace.cudaData);
+    auto *scales = codes + size_t(packedRows) * k;
+    const int threads = k >= 8192 ? 128 : 256;
+    const auto prepare = k >= 8192 ? PrepareOperands<16, 16, 128> : PrepareOperands<32, 32, 256>;
+    for (int start = 0; start < rows;) {
+        int count = std::min(rows - start, limit);
+        auto run = SelectProjection(count, rows, n, capturing, support);
+        if (count <= 16 && V41SingleCtaProjection(count, n, k)) run = Projection<16, 1>::Run;
+        if (count <= 16 && n == 1792 && k == 5120 && UseDecodeProjections() && FixedQAAvailable(device, capturing))
+            run = V41Projection<16, 1, true>::Run;
+        const int pitch = (count + 3) / 4 * 4;
+        const size_t tiles = (size_t(count) * k / 8 + threads - 1) / threads;
+        prepare<<<tiles, threads, 0, cudaStreamPerThread>>>(nullptr, nullptr,
+            static_cast<const __nv_bfloat16 *>(x.cudaData) + size_t(start) * k, codes, scales, count, n, k, pitch, 0, 0);
+        if (!run(codes, w.cudaData, scales, const_cast<uint32_t *>(packed),
+                 static_cast<__nv_bfloat16 *>(y.cudaData) + size_t(start) * n, count, n, k, pitch)) return false;
+        start += count;
+    }
+    return true;
+}
+
+#include "fastllm-v41-output-sm103.cuh"

@@ -9,8 +9,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <numeric>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -134,13 +136,69 @@ void DeviceFilterCase() {
         }
         cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
     }
+    // Equal target and draft logits must give identical support even when the k-th logit is tied.
+    // With three equal candidates, k=2 and p=0.6 keeps both surviving candidates, in token-ID order.
+    for (const std::vector<float> scores : {std::vector<float>{2, 1, .7f, .4f, 0}, {1, 1, 1, 0, -1}}) {
+        Buffer input(scores), filtered(scores.size());
+        fastllm::Data workspace;
+        auto expected = Oracle(scores, 1, 2, .6f, true);
+        Require(FastllmCudaMtpSampleDraftDeviceTopKFirst(input.p, filtered.p, 1, 2, .6f,
+                token, scores.size(), workspace), "top-k-first draft sampling failed");
+        auto actual = filtered.Read();
+        for (size_t i = 0; i < actual.size(); ++i)
+            Require(std::fabs(actual[i] - expected[i]) < 2e-5, "draft and target filter support differ");
+        std::vector<float> twoRows(scores);
+        twoRows.insert(twoRows.end(), scores.begin(), scores.end());
+        Buffer target(twoRows);
+        int sampled, out[2], accepted, topKs[2] = {2, 2};
+        float temperatures[2] = {1, 1}, topPs[2] = {.6f, .6f};
+        Check(cudaMemcpy(&sampled, token, sizeof(sampled), cudaMemcpyDeviceToHost));
+        Require(FastllmCudaMtpRejectionSamplingTopKFirst(target.p, filtered.p, temperatures, topKs,
+                topPs, &sampled, out, &accepted, 1, 1, scores.size()) && accepted == 1 && sampled == out[0],
+                "equal filtered logits rejected the draft");
+    }
+    // Wide/misaligned vocabulary, ties at k, stale q rows, and fewer than k finite logits.
+    for (int k : {1, 7, 40, 64, 65}) {
+        const int vocab = 200059;
+        std::vector<float> values(vocab);
+        for (int i = 0; i < vocab; ++i)
+            values[i] = k == 7 && i % 50000 ? -INFINITY : -float(i % 10003) * .25f;
+        Buffer input(values), filtered(std::vector<float>(vocab, 1.f));
+        fastllm::Data workspace;
+        for (float p : {.81f, 1.f}) {
+            auto expected = Oracle(values, .75f, k, p, true);
+            Require(FastllmCudaMtpSampleDraftDeviceTopKFirst(input.p, filtered.p, .75f, k, p,
+                    token, vocab, workspace), "compact proposal failed");
+            auto actual = filtered.Read();
+            int sampled;
+            Check(cudaMemcpy(&sampled, token, sizeof(int), cudaMemcpyDeviceToHost));
+            Require(sampled >= 0 && sampled < vocab && actual[sampled] > 0, "sample outside retained q");
+            double error = 0;
+            for (int i = 0; i < vocab; ++i) {
+                Require((actual[i] > 0) == (expected[i] > 0), "compact proposal support differs");
+                error += std::abs(actual[i] - expected[i]);
+            }
+            Require(error < 1.e-5, "compact proposal probabilities differ");
+        }
+    }
+    {
+        Buffer input(std::vector<float>(129, -INFINITY)), filtered(129);
+        fastllm::Data workspace;
+        Require(FastllmCudaMtpSampleDraftDeviceTopKFirst(input.p, filtered.p, 1.f, 40, .9f,
+                token, 129, workspace), "masked proposal failed");
+        int sampled;
+        Check(cudaMemcpy(&sampled, token, sizeof(int), cudaMemcpyDeviceToHost));
+        auto q = filtered.Read();
+        Require(sampled == 0 && std::all_of(q.begin(), q.end(), [](float p) { return p == 0.f; }),
+                "all-masked compact proposals must retain a safe token index and zero mass");
+    }
     cudaFree(token);
     std::puts("DEVICE_FILTER_GRAPH_PASS 24 distributions, 49152 replays, saved q and RNG checked");
 }
 #ifndef USE_ROCM
-void IndexedBf16ProjectionCase() {
+void IndexedBf16ProjectionCase(int vocab) {
     using namespace fastllm;
-    constexpr int vocab = 131, width = 256;
+    constexpr int width = 256;
     std::vector<float> embed(vocab * width), projection(embed.size());
     for (int i = 0; i < vocab * width; ++i) {
         embed[i] = (i * 13 % 19 - 9) / 32.f;
@@ -180,6 +238,61 @@ void IndexedBf16ProjectionCase() {
 }
 #endif
 
+// Several distinct input scores round to exactly the same softcap. The stable top-k
+// boundary follows token ID across that entire plateau, including after graph replay.
+void MarkovDrawPlateauCase() {
+    using namespace fastllm;
+    constexpr int rows = 3, vocab = 65539, pitch = vocab + 3;
+    const int peaks[rows] = {85, 300, 85};
+    std::vector<float> base(rows * pitch, -300.f);
+    for (int row = 0; row < rows; ++row)
+        for (int i = 0; i < peaks[row]; ++i) base[row * pitch + 10 * i + row] = float(300 + 2 * i);
+    for (DataType type : {BFLOAT16, FLOAT16}) {
+        auto upload = [&](const std::vector<float> &values) {
+            Data x(FLOAT32, {(int)values.size()}, values);
+            x.ToDevice(CUDA, {0}, true);
+            ToDataType(x, type);
+            return x;
+        };
+        auto b = upload(base), correction = upload(std::vector<float>(rows * vocab, -2.f));
+        auto bias = upload(std::vector<float>(vocab, 2.f));
+        Buffer temperature(std::vector<float>{.7f, 1.f, 1.3f}), topP(std::vector<float>(rows, .95f));
+        Buffer k(rows), seed(2), tokens(rows * 2), q(std::vector<float>(rows * pitch, -1.f));
+        Check(cudaMemsetAsync(seed.p, 0, sizeof(uint64_t), cudaStreamPerThread));
+        auto *workspace = FastllmCudaMtpCreateTargetDistribution(rows, vocab);
+        Require(workspace != nullptr, "Markov draw workspace");
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        Require(FastllmCudaMtpGraphDrawMarkov(workspace, b.cudaData, pitch, correction.cudaData, bias.cudaData, 30.f,
+                    type == BFLOAT16, temperature.p, reinterpret_cast<int *>(k.p), topP.p,
+                    reinterpret_cast<uint64_t *>(seed.p), 0, q.p, pitch, reinterpret_cast<int *>(tokens.p), 2),
+                "Markov draw capture");
+        Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        Check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        for (std::vector<int> ks : {std::vector<int>{40, 40, vocab}, std::vector<int>{vocab, 1, 40}}) {
+            Check(cudaMemcpy(k.p, ks.data(), rows * sizeof(int), cudaMemcpyHostToDevice));
+            Check(cudaGraphLaunch(exec, cudaStreamPerThread));
+            auto probs = q.Read();
+            int ids[rows * 2];
+            Check(cudaMemcpy(ids, tokens.p, sizeof(ids), cudaMemcpyDeviceToHost));
+            for (int row = 0; row < rows; ++row) {
+                const int keep = std::min(ks[row], peaks[row]);
+                for (int i = 0; i < vocab; ++i) {
+                    const bool kept = i >= row && (i - row) % 10 == 0 && (i - row) / 10 < keep;
+                    Require(std::abs(probs[row * pitch + i] - (kept ? 1.f / keep : 0.f)) < 1.e-6f,
+                            "Markov draw changed the softcap plateau");
+                }
+                Require(probs[row * pitch + vocab] == -1.f, "Markov draw wrote into q padding");
+                Require(ids[2 * row] >= 0 && ids[2 * row] < vocab && probs[row * pitch + ids[2 * row]] > 0.f,
+                        "Markov draw sampled outside retained q");
+            }
+        }
+        Check(cudaGraphExecDestroy(exec));
+        Check(cudaGraphDestroy(graph));
+        FastllmCudaMtpDestroyTargetDistribution(workspace);
+    }
+}
 void MarkovGraphCase() {
     using namespace fastllm;
     const int vocab = 64, rank = 32;
@@ -355,6 +468,93 @@ void FullVocabularyCase() {
         saved.assign(actual.begin(), actual.begin() + (row + 1) * vocab);
     }
     std::puts("152576-token vocabulary, sequential q rows, temperatures/top-p/ties: PASS");
+}
+void PointMassCase() {
+    // DSpark can compare a nearly certain draft against a singleton target.
+    // Inspect the probabilities directly so a rare rejection draw is unnecessary.
+    const float temperature = .6f, topP = .95f;
+    for (const int vocab : {32768, 152576}) {
+        std::vector<float> values(vocab, -80.f);
+        values[0] = 34.f;
+        Buffer logits(values), q(vocab), token(1);
+        void *draft = FastllmCudaMtpCreateDraftSampler(vocab, temperature, vocab, 1.f);
+        Require(draft && FastllmCudaMtpDraftSamplerSetSeed(draft) &&
+                FastllmCudaMtpDraftSamplerRun(draft, logits.p, q.p, token.p),
+                "point-mass draft sampling failed");
+        Require(q.Read()[0] == 1.f, "rounded draft peak must have unit probability");
+        FastllmCudaMtpDestroyDraftSampler(draft);
+
+        values[0] = 3.f; values[1] = .78125f; values[2] = -1.21875f;
+        Check(cudaMemcpy(logits.p, values.data(), logits.n * sizeof(float), cudaMemcpyHostToDevice));
+        void *target = FastllmCudaMtpCreateTargetDistribution(1, vocab);
+        float *probabilities = nullptr;
+        bool changed = false;
+        Require(target && FastllmCudaMtpPrepareTargetDistribution(target, &temperature, &vocab, &topP, &changed) &&
+                FastllmCudaMtpNormalizeTargetDistribution(target, logits.p, &probabilities),
+                "point-mass target normalization failed");
+        Check(cudaMemcpy(values.data(), probabilities, logits.n * sizeof(float), cudaMemcpyDeviceToHost));
+        Require(values[0] == 1.f && std::all_of(values.begin() + 1, values.end(),
+                [](float p) { return p == 0.f; }), "singleton nucleus must have exactly unit mass");
+        FastllmCudaMtpDestroyTargetDistribution(target);
+    }
+}
+void RoundedResidualCase() {
+    // Same two logits, different FP32 normalization paths. Both p entries
+    // rounded below q even though the proposal and target have full support.
+    Buffer target(std::vector<float>{.5004068613052368f, .4995931088924408f});
+    Buffer proposal(std::vector<float>{.5004069209098816f, .4995931386947632f});
+    Buffer ids(1), output(1);
+    int id = 0, correction = -1;
+    Check(cudaMemcpy(ids.p, &id, sizeof(id), cudaMemcpyHostToDevice));
+    Require(FastllmCudaMtpRecoverRoundedResidual(target.p, proposal.p, (int *)ids.p, (int *)output.p,
+                correction, 0, 0, 1, 2, 42, nullptr) && correction == id,
+            "rounding-induced rejection should emit the supported draft token");
+    // The original draw is near one. After rescaling it still rejects token
+    // zero, and the only positive residual belongs to token one.
+    const float pq[] = {.499999f, .5f};
+    const float qq[] = {.500001f, .5f};
+    Check(cudaMemcpy(target.p, pq, sizeof(pq), cudaMemcpyHostToDevice));
+    Check(cudaMemcpy(proposal.p, qq, sizeof(qq), cudaMemcpyHostToDevice));
+    constexpr unsigned long long seed = 0x70fb98d7a45ca3a6ULL;
+    Require(FastllmCudaMtpRecoverRoundedResidual(target.p, proposal.p, (int *)ids.p, (int *)output.p,
+                correction, 0, 0, 1, 2, seed, nullptr) && correction == 1,
+            "rescaled residual must sample the positive difference");
+    Check(cudaMemset(target.p, 0, 2 * sizeof(float)));
+    Require(!FastllmCudaMtpRecoverRoundedResidual(target.p, proposal.p, (int *)ids.p, (int *)output.p,
+                correction, 0, 0, 1, 2, 42, nullptr) && correction == -1,
+            "an empty target must clear the previous correction");
+}
+void RoundedResidualConsumerCase() {
+    constexpr int batch = 3, drafts = 7, vocab = 2, stride = drafts + 1;
+    const int prefixes[batch] = {0, 3, drafts};
+    std::vector<float> p(batch * stride * vocab, 0.f), q(batch * drafts * vocab, 0.f);
+    std::vector<int> ids(batch * drafts, 1);
+    for (int b = 0; b < batch; ++b) {
+        for (int step = 0; step <= drafts; ++step) p[(b * stride + step) * vocab + 1] = 1.f;
+        for (int step = 0; step < drafts; ++step) q[(b * drafts + step) * vocab + 1] = 1.f;
+        if (prefixes[b] < drafts) {
+            const int i = b * drafts + prefixes[b];
+            ids[i] = 0;
+            q[i * vocab] = 1e-8f;  // In FP32 the other entry still rounds to one.
+        }
+    }
+    Buffer target(p), proposal(q), observed(batch * stride);
+    auto capture = [](const int *counts, void *dst) {
+        const int *rows = FastllmCudaMtpSmallResultRows(counts, batch, drafts);
+        Require(rows != nullptr, "missing small rejection token rows");
+        Check(cudaMemcpyAsync(dst, rows, batch * stride * sizeof(int), cudaMemcpyDeviceToDevice,
+                              cudaStreamPerThread));
+    };
+    std::vector<int> tokens(batch * stride), counts(batch), captured(batch * stride);
+    Require(FastllmCudaMtpRejectionFromHostProbabilities(target.p, proposal.p, ids.data(),
+                tokens.data(), counts.data(), batch, drafts, vocab, capture, observed.p),
+            "rounded probability sampling failed");
+    Check(cudaMemcpy(captured.data(), observed.p, captured.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    Require(captured == tokens, "early consumer observed unfinished token rows");
+    for (int b = 0; b < batch; ++b) {
+        Require(counts[b] == prefixes[b] && tokens[b * stride + counts[b]] == 1,
+                "rounded recovery changed the accepted prefix or correction");
+    }
 }
 void GraphTopPCase() {
     for (int vocab : {65535, 65536, 152576}) {
@@ -598,10 +798,49 @@ void LargeVocabularyCase() {
     std::puts("large-vocabulary dispatch boundaries, masks, ties, joint filtering: PASS");
 }
 
-void AcceptedConsumerCase() {
+// Persistent radix groups alternate between rows that bypass the histogram
+// and rows with a finite top-k. Both the support and its weights must survive.
+void MixedTargetMaskCase() {
+    constexpr int rows = 193, vocab = 65536;
+    std::vector<float> logits(size_t(rows) * vocab, -1000.f), topP(rows);
+    std::vector<int> topK(rows), peaks(rows), support(rows);
+    for (int row = 0; row < rows; ++row) {
+        const int kind = (row + row / 5) % 3;
+        peaks[row] = (row * 977) % (vocab / 4);
+        support[row] = kind == 0 ? 1 : kind == 1 ? 2 : 4;
+        topK[row] = kind == 0 ? 40 : kind == 1 ? 2 : vocab;
+        topP[row] = kind == 0 ? .95f : 1.f;
+        auto *values = logits.data() + size_t(row) * vocab;
+        // Competing bins in different CTA chunks must agree on the same pivot.
+        if (kind == 1) {
+            for (int id = 0; id < vocab; ++id)
+                values[id] = -1.f - ((id * 73 + row) % 997) / 997.f;
+        }
+        for (int i = 0; i < 4; ++i) values[peaks[row] + i * (vocab / 4)] = 0.f;
+        if (kind == 0) values[peaks[row]] = 24.f;
+    }
+    Buffer input(logits), temperature(std::vector<float>(rows, 1.f)), p(topP), k(rows);
+    Check(cudaMemcpy(k.p, topK.data(), rows * sizeof(int), cudaMemcpyHostToDevice));
+    std::unique_ptr<void, decltype(&FastllmCudaMtpDestroyTargetDistribution)> ws(
+        FastllmCudaMtpCreateTargetDistribution(rows, vocab), FastllmCudaMtpDestroyTargetDistribution);
+    float *out = nullptr;
+    Require(ws && FastllmCudaMtpGraphDistribution(ws.get(), input.p, temperature.p,
+            reinterpret_cast<int *>(k.p), p.p, &out), "mixed graph target normalization");
+    Check(cudaMemcpy(logits.data(), out, logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int row = 0; row < rows; ++row) {
+        for (int id = 0; id < vocab; ++id) {
+            bool kept = id % (vocab / 4) == peaks[row] && id / (vocab / 4) < support[row];
+            float expected = kept ? 1.f / support[row] : 0.f;
+            Require(std::abs(logits[size_t(row) * vocab + id] - expected) < 1e-6f,
+                    "mixed radix bypass changed target distribution");
+        }
+    }
+    std::puts("mixed target radix bypass: PASS");
+}
+
+void AcceptedConsumerCase(int vocab, std::initializer_list<int> draftCounts) {
     // Point masses give an exact acceptance oracle, including ragged prefixes.
-    const int vocab = 16384;
-    for (int batch : {1, 2, 4, 8, 9, 16}) for (int drafts : {1, 3, 7, 8}) {
+    for (int batch : {1, 2, 4, 8, 9, 16}) for (int drafts : draftCounts) {
         const int rows = batch * (drafts + 1);
         std::vector<float> logits((size_t)rows * vocab, -INFINITY);
         std::vector<float> probs((size_t)batch * drafts * vocab, 0);
@@ -645,7 +884,7 @@ void AcceptedConsumerCase() {
             Require(deviceCounts == expected, "device prefix counts differ from host results");
         }
     }
-    std::puts("ACCEPTED_CONSUMER_PASS batch 1/2/4/8/9/16, drafts 1/3/7/8, exact ragged prefixes and fallback");
+    std::printf("ACCEPTED_CONSUMER_PASS vocab=%d, exact ragged prefixes and fallback\n", vocab);
 }
 }
 int main() {
@@ -653,19 +892,26 @@ int main() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n) return 77;
     try {
         Check(cudaSetDevice(0));
-        AcceptedConsumerCase();
+        AcceptedConsumerCase(16384, {1, 3, 7, 8});
+        AcceptedConsumerCase(152576, {3}); // Sparse top-p with a singleton nucleus.
         FilterCase();
         DeviceFilterCase();
 #ifndef USE_ROCM
-        IndexedBf16ProjectionCase();
+        IndexedBf16ProjectionCase(131);
+        IndexedBf16ProjectionCase(65539);
 #endif
         MarkovGraphCase();
+        MarkovDrawPlateauCase();
         FullVocabularyCase();
         VerifyProposalLayoutCase();
         LargeVocabularyCase();
+        MixedTargetMaskCase();
         GraphSamplerCase();
         ResizableGraphSamplerCase();
         GraphTopPCase();
+        PointMassCase();
+        RoundedResidualCase();
+        RoundedResidualConsumerCase();
         for (int drafts : {1, 3, 5, 7})
             ChainCase("unfiltered-q filtered-p", {.55f, .30f, .15f}, {.10f, .40f, .50f},
                   drafts, 32, .7f, 2, .8f);

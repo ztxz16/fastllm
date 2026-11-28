@@ -289,6 +289,9 @@ struct NaiveN05PrefixCacheTestAccess {
 #endif
 namespace fastllm {
 struct NaiveN05GraphTestAccess {
+    static std::pair<int, bool> SwaLayout(const NaiveN05FlashModel &model) {
+        return {model.window, model.tpSwaRingCache};
+    }
     static void SamplingIdentity(NaiveN05FlashModel &model, const Data *root, uint64_t identity) {
         std::lock_guard<std::mutex> guard(model.tpRequestMutex);
         model.tpSamplingRequestIds[root] = identity;
@@ -307,6 +310,14 @@ struct NaiveN05GraphTestAccess {
     static void SetDraftDevices(NaiveN05FlashModel &model, int ranks) {
         model.tpDevices.resize(ranks);
         std::iota(model.tpDevices.begin(), model.tpDevices.end(), 0);
+    }
+    static void CheckPrefillIndexSlots(const NaiveN05FlashModel &model) {
+        for (const auto &rank : model.attentionParallel->ranks) {
+            for (const auto &slot : rank.workspace.sequences) {
+                if (slot->indices.cudaData || slot->indexQ.cudaData || slot->indexWeights.cudaData)
+                    throw std::runtime_error("DP prefill retained Indexer storage per sequence slot");
+            }
+        }
     }
     static int &SamplingCapacity(NaiveN05FlashModel &model) { return model.attentionParallel->samplingCapacity; }
     static void InvalidateAll(NaiveN05FlashModel &model) { model.InvalidateTensorParallelCache(); }
@@ -1100,6 +1111,169 @@ class Fixture : public NaiveN05FlashModel {
         draftKVOnly = pdPrefillOnly;
         AddDraftTestWeights(weight, draftLayers, draftKvHeads, 256, true, 256, 32, 512, PDDraftContextWeightNames());
         SetSaveHistoryChat(true);
+    }
+    void CheckPDDraftOwnerCommit(bool checkRing) {
+        pdPrefillOnly = true;
+        SetChunkedPrefillSize(2048);
+        PreparePDGroupFixture(ranks, true);
+        const int keep = draftWindow + GetPageLen() - 1;
+        const std::vector<int> lengths{keep + 11, keep + 73};
+        TargetCapture batch;
+        const int total = lengths[0] + lengths[1];
+        for (int layer : draftTargetLayers) {
+            auto &hidden = batch.hidden[layer];
+            hidden.dataType = BFLOAT16; hidden.UpdateUnitSize();
+            hidden.Resize({1, total, embed_dim}); hidden.Allocate();
+            for (size_t j = 0; j < hidden.Count(0); ++j)
+                reinterpret_cast<uint16_t *>(hidden.cpuData)[j] = Float32ToBFloat16RNEBits(std::sin(j * .013f + layer));
+            hidden.ToDevice(CUDA, {0});
+        }
+        auto &pool = NaiveN05GraphTestAccess::DraftPrefixPool(*this);
+        if (!pool || !pool->draftSlotBytes) throw std::runtime_error("missing draft snapshot pool");
+        auto snapshot = [&](int rank, int length) {
+            auto s = std::make_shared<PrefixSnapshot>();
+            s->pool = pool; s->slot = pool->slots.Take(rank);
+            if (s->slot < 0) throw std::runtime_error("missing test checkpoint slot");
+            s->length = length / GetPageLen() * GetPageLen();
+            return s;
+        };
+        std::vector<std::shared_ptr<DraftContext>> actual, expected;
+        PrefixSnapshots reference;
+        for (int rank = 0; rank < 2; ++rank) {
+            actual.push_back(CreateDraftContext({rank})); expected.push_back(CreateDraftContext({rank}));
+            batch.prefixes.push_back({snapshot(rank, lengths[rank])});
+            reference.push_back(snapshot(rank, lengths[rank]));
+        }
+        if (CommitPrefillDraftOwners(batch, {1, lengths[1]}, {true, true}, actual) ||
+            !CommitPrefillDraftOwners(batch, lengths, {true, false}, actual) ||
+            actual[1]->committed != 0 || !actual[1]->prefixHidden.dims.empty() ||
+            batch.prefixes[1].front()->draftReady ||
+            !CommitPrefillDraftOwners(batch, lengths, {false, true}, actual))
+            throw std::runtime_error("unexpected owner commit dispatch");
+        auto read = [](const Data &tensor) {
+            Data host(tensor); ToDataType(host, FLOAT32); host.ToDevice(CPU);
+            const auto *p = reinterpret_cast<const float *>(host.cpuData);
+            return std::vector<float>(p, p + host.Count(0));
+        };
+        auto checkpoint = [&](const std::shared_ptr<PrefixSnapshot> &s) {
+            if (!s->draftReady) throw std::runtime_error("draft checkpoint unpublished");
+            Data view;
+            view.FakeFrom(pool->DraftShard(s->slot), pool->DraftOffset(s->slot));
+            view.Resize({1, draftWindow - 1, embed_dim});
+            return read(view);
+        };
+        std::vector<std::pair<Data, Data>> unused;
+        for (int rank = 0, offset = 0; rank < 2; offset += lengths[rank++]) {
+            TargetCapture scalar;
+            for (int layer : draftTargetLayers) {
+                auto &view = scalar.hidden[layer];
+                view.FakeFrom(batch.hidden.at(layer), size_t(offset) * embed_dim * sizeof(uint16_t));
+                view.Resize({1, lengths[rank], embed_dim});
+            }
+            scalar.prefixes = {{reference[rank]}};
+            CommitDraftContext(scalar, lengths[rank], *expected[rank], unused);
+            if (actual[rank]->committed != lengths[rank] ||
+                actual[rank]->prefixHidden.dims != expected[rank]->prefixHidden.dims)
+                throw std::runtime_error("incorrect draft length");
+            RequireCloseLogits(read(actual[rank]->prefixHidden).data(), read(expected[rank]->prefixHidden), "draft prefix");
+            RequireCloseLogits(checkpoint(batch.prefixes[rank].front()).data(), checkpoint(reference[rank]), "draft checkpoint");
+            for (int layer = 0; layer < draftLayers; ++layer) {
+                auto &a = actual[rank]->kv[layer], &b = expected[rank]->kv[layer];
+                if (a.first.dims != b.first.dims || a.second.dims != b.second.dims)
+                    throw std::runtime_error("draft KV shape");
+                RequireCloseLogits(read(a.first).data(), read(b.first), "draft K");
+                RequireCloseLogits(read(a.second).data(), read(b.second), "draft V");
+            }
+        }
+        // Replay the published checkpoint into fresh logical requests with
+        // recycled backing, then compare each owner's result to scalar restore.
+        std::vector<PDResidentRestore> jobs(2);
+        std::vector<int> windows(2);
+        for (int rank = 0; rank < 2; ++rank) {
+            for (const auto &ctx : {actual[rank], expected[rank]}) {
+                ctx->committed = 0;
+                ctx->prefixHidden.FreeSpace(); ctx->prefixHidden.dims.clear();
+                for (auto &pair : ctx->kv) for (auto *data : {&pair.first, &pair.second})
+                    data->Resize({1, 0, data->dims[2]});
+            }
+            auto snap = batch.prefixes[rank].front();
+            if (!StageOwnerRestore(jobs[rank], [&, rank] { ++windows[rank]; }, snap, actual[rank], rank))
+                throw std::runtime_error("warmed owner restore unavailable");
+            RestoreDraftPrefix(*snap, snap->length, *expected[rank]);
+        }
+        jobs.front().runRanks([&](int rank) { if (rank < 2) jobs[rank].work(); });
+        for (int rank = 0; rank < 2; ++rank) {
+            if (windows[rank] != 1 || actual[rank]->committed != expected[rank]->committed ||
+                actual[rank]->prefixHidden.dims != expected[rank]->prefixHidden.dims)
+                throw std::runtime_error("incorrect owner restore state");
+            RequireCloseLogits(read(actual[rank]->prefixHidden).data(), read(expected[rank]->prefixHidden), "restored tail");
+            for (int layer = 0; layer < draftLayers; ++layer) {
+                const auto &a = actual[rank]->kv[layer], &b = expected[rank]->kv[layer];
+                if (a.first.dims != b.first.dims || a.second.dims != b.second.dims)
+                    throw std::runtime_error("restored draft KV shape");
+                RequireCloseLogits(read(a.first).data(), read(b.first), "restored K");
+                RequireCloseLogits(read(a.second).data(), read(b.second), "restored V");
+            }
+        }
+        // Check the entire deferred SWA + draft restore, including ring wrap,
+        // against two synchronous restores using the same immutable snapshots.
+        jobs.clear(); jobs.resize(2);
+        for (auto *set : {&actual, &expected})
+            for (auto &ctx : *set) idleDraftContexts.push_back(std::move(ctx));
+        ResponseContext scalarRestore[2], batchedRestore[2];
+        for (int rank = 0; rank < 2; ++rank) {
+            const auto &snap = batch.prefixes[rank].front();
+            auto *source = (uint8_t *)pool->storage.at(rank).cudaData + size_t(pool->slots.Row(snap->slot)) * pool->slotBytes;
+            std::vector<uint8_t> pattern(pool->slotBytes);
+            for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = uint8_t(i * 13 + (i >> 8) + rank * 101);
+            FastllmCudaSetDevice(rank);
+            FastllmCudaCopyFromHostToDevice(source, pattern.data(), pattern.size());
+            for (auto *ctx : {&scalarRestore[rank], &batchedRestore[rank]}) {
+                ctx->Init(block_cnt, dataType, kvCacheDataType);
+                ctx->pdPrefillGroup = rank;
+                OnResponseContextCreated(ctx);
+                if (ctx == &batchedRestore[rank]) {
+                    ctx->prefillPreview = std::make_unique<PrefillPrefixPreview>();
+                    ctx->prefillPreview->restore = &jobs[rank];
+                }
+                if (!RestorePrefixWindow(ctx, snap)) throw std::runtime_error("window restore declined");
+                if (ctx->prefillPreview) ctx->prefillPreview->restore = nullptr;
+            }
+            if (!jobs[rank].work) throw std::runtime_error("SWA comparison did not use owner work");
+        }
+        jobs.front().runRanks([&](int rank) { if (rank < 2) jobs[rank].work(); });
+        for (int rank = 0; rank < 2; ++rank) {
+            FastllmCudaSetDevice(rank);
+            const int length = batch.prefixes[rank].front()->length;
+            const auto [windowSize, ring] = NaiveN05GraphTestAccess::SwaLayout(*this);
+            const int rows = std::min(length, windowSize - 1);
+            const int first = ring ? (length - rows) % windowSize : 0;
+            if (checkRing && (!ring || first + rows <= windowSize))
+                throw std::runtime_error("fixture did not cover a wrapped SWA window");
+            for (int layer = 0; layer < block_cnt; ++layer) if (GetKVCacheRetainedTokens(layer) >= 0)
+                for (int part = 0; part < 2; ++part) {
+                    auto local = [&](ResponseContext &ctx) {
+                        auto &pair = ctx.pastKeyValues[layer];
+                        return (part ? pair.second : pair.first).multiDeviceDatas.at(rank);
+                    };
+                    const auto *a = local(scalarRestore[rank]), *b = local(batchedRestore[rank]);
+                    if (a->dims != b->dims || a->dataType != b->dataType || a->cudaData == b->cudaData)
+                        throw std::runtime_error("owner SWA descriptors differ or alias");
+                    const size_t stride = a->dims[2] * a->unitSize;
+                    const int head = std::min(rows, windowSize - first);
+                    std::vector<uint8_t> left(rows * stride), right(rows * stride);
+                    auto download = [&](const Data *d, std::vector<uint8_t> &out) {
+                        FastllmCudaCopyFromDeviceToHost(out.data(), (char *)d->cudaData + first * stride, head * stride);
+                        if (rows > head) FastllmCudaCopyFromDeviceToHost(out.data() + head * stride, d->cudaData, (rows - head) * stride);
+                    };
+                    download(a, left); download(b, right);
+                    if (left != right) throw std::runtime_error("deferred SWA checkpoint bytes changed");
+                }
+            OnResponseContextRemoved(&scalarRestore[rank]);
+            OnResponseContextRemoved(&batchedRestore[rank]);
+        }
+        std::cout << "NAIVE PD OWNER COMMIT PASS max_relative=" << largestLogitRelative
+                  << " max_abs=" << largestLogitAbsolute << std::endl;
     }
     void PreparePDGroupFixture(int dp, bool draft = false) {
         if (dp > 1) ConfigureAttentionParallel(dp);
@@ -2312,6 +2486,11 @@ class Fixture : public NaiveN05FlashModel {
             auto actual=SampleCudaLogits(logits,cs,&history);
             if (actual!=std::vector<int>({7,7,3,9,9,3}) || logits.dataDevice!=CUDA)
                 throw std::runtime_error("GPU penalty/allow-list/greedy semantics");
+            // Row 1 must still read its own repeated-token history after skipping row 0.
+            for (int row : {0, 2, 5}) cs[row].prefill_chunk_remaining = 1;
+            Data mixed(FLOAT32,{rows,vocab},values); mixed.ToDevice(CUDA,std::vector<int>{0},true);
+            if (SampleCudaLogits(mixed,cs,&history)!=std::vector<int>({0,7,0,9,9,0}))
+                throw std::runtime_error("GPU mixed prefill sampling lost the original row indices");
         }
         // Exercise partial mask words and mixed masked/unmasked rows without
         // involving sampling (an empty support is valid for this mask API).
@@ -3189,6 +3368,31 @@ class Fixture : public NaiveN05FlashModel {
         for (int b = 0; b < 3 && !cacheOnly; ++b) {
             if (actual[b].size() != expected[b].size()) throw std::runtime_error("prefill logits missing");
             RequireCloseLogits(actual[b].data(), expected[b], "packed prefill logits");
+        }
+        if (!longPrefill && !cacheOnly) {
+            // Constrain final rows to distinct tokens, including across an intermediate row.
+            const int vocab = weight["lm_head.weight"].dims[0];
+            for (int middle = 0; middle < 3; ++middle) {
+                std::vector<GenerationConfig> mixed(3);
+                std::vector<std::vector<std::pair<Data, Data>>> caches(3);
+                std::vector<std::pair<Data *, Data *>> bindings;
+                std::vector<int> want(3);
+                for (int row = 0; row < 3; ++row) {
+                    caches[row].resize(block_cnt);
+                    for (auto &layer : caches[row]) bindings.emplace_back(&layer.first, &layer.second);
+                    mixed[row].top_k = vocab;
+                    mixed[row].top_p = 0.95f;
+                    mixed[row].prefill_chunk_remaining = row == middle ? 1 : 0;
+                    auto mask = std::make_shared<std::vector<uint32_t>>((vocab + 31) / 32, 0);
+                    if (row != middle) {
+                        want[row] = 5 + row;
+                        (*mask)[0] = 1u << want[row];
+                    }
+                    mixed[row].tool_call_token_mask = mask;
+                }
+                if (ForwardBatch(3, input, {}, positionPtrs, lengths, bindings, mixed, LastTokensManager()) != want)
+                    throw std::runtime_error("Incorrect first-token row in mixed chunked prefill");
+            }
         }
         // Mixed lengths become a three-request decode batch with independent KV.
         for (int b = 0; b < 3; ++b) {
@@ -4467,6 +4671,8 @@ class Fixture : public NaiveN05FlashModel {
                     offset += lengths[i];
                 }
             }
+            if (batched && !pooled && layoutGroups == ranks && ranks > 1 && turn == 1)
+                NaiveN05GraphTestAccess::CheckPrefillIndexSlots(*this);
             for (size_t i = 0; i < order.size(); ++i) {
                 const int owner = order[i]; past[owner] += lengths[i];
                 results.push_back(logits[i]);
@@ -6308,6 +6514,22 @@ int main(int argc, char **argv) {
             DraftFixture fixture(true, 2, 0, 5); fixture.PrefillCommitChecks(); return 0;
         }
 #endif
+        if (argc > 2 && std::string(argv[2]) == "pd_group_draft") {
+            SetCudaEmbedding(true); SetCudaGraph(true);
+            setenv("FASTLLM_DSPARK_TP", ("dp:" + std::to_string(ranks)).c_str(), 1);
+            Fixture fixture(ranks, false, true, true, true);
+            fixture.SetKVCacheDataType(BFLOAT16); fixture.SetIndexerDataType(FP8_E4M3);
+            fixture.PDStateChecks(false, argc > 3 && std::string(argv[3]) == "rdma", false, true, ranks);
+            unsetenv("FASTLLM_DSPARK_TP"); return 0;
+        }
+        if (argc > 2 && std::string(argv[2]) == "pd_owner_commit") {
+            const bool ring = argc > 3 && std::string(argv[3]) == "ring";
+            if (ring) SetPageLen(32);
+            SetCudaEmbedding(true); SetCudaGraph(ring);
+            Fixture fixture(ranks, false, true, true, true);
+            fixture.CheckPDDraftOwnerCommit(ring);
+            return 0;
+        }
         if (argc > 2 && std::string(argv[2]) == "pd_draft_tp_to_dp") {
             SetCudaEmbedding(true); SetCudaGraph(true);
             const int dst = argc > 3 ? std::stoi(argv[3]) : ranks;

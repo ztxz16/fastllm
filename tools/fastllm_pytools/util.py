@@ -1356,19 +1356,28 @@ def make_normal_llm_model(args, startup_progress = None):
     draft_has_mtp_weights = False
     draft_is_mtp_gguf = False
     draft_is_dspark_gguf = False
+    draft_is_inkling_gguf = False
     if speculative_draft_path:
         speculative_draft_path = os.path.abspath(
             os.path.expanduser(speculative_draft_path))
         draft_is_file = os.path.isfile(speculative_draft_path)
         draft_is_mtp_gguf = draft_is_file and speculative_draft_path.lower().endswith(".gguf")
         if draft_is_mtp_gguf:
-            metadata = read_gguf_metadata(speculative_draft_path, {"general.architecture"})
+            metadata = read_gguf_metadata(speculative_draft_path, {"general.architecture", "dflash.block_size"})
             draft_is_dspark_gguf = metadata.get("general.architecture") == "dflash"
             if draft_is_dspark_gguf:
-                from .deepseek_v41_gguf import dspark_config
-                draft_config = dspark_config(speculative_draft_path)
+                gguf_draft_block = int(metadata.get("dflash.block_size", 0))
+                if gguf_draft_block < 1:
+                    raise ValueError("DSpark GGUF requires a positive block size")
+                draft_is_inkling_gguf = "joint_proj.weight" in read_gguf_tensor_names(speculative_draft_path)
+                if draft_is_inkling_gguf:
+                    if gguf_draft_block < 2:
+                        raise ValueError("Inkling DSpark GGUF requires an anchor and at least one proposal")
+                    requested = int(getattr(args, "speculative_dspark_block_size", -1))
+                    if requested > 0 and requested != gguf_draft_block:
+                        raise ValueError("Inkling DSpark block size must match its GGUF draft")
                 if speculative_algorithm and speculative_algorithm != "dspark":
-                    raise ValueError("DeepSeek DSpark GGUF requires the dspark algorithm")
+                    raise ValueError("DSpark GGUF requires the dspark algorithm")
                 speculative_algorithm = "dspark"
                 draft_is_mtp_gguf = False
         if draft_is_mtp_gguf:
@@ -1534,7 +1543,8 @@ def make_normal_llm_model(args, startup_progress = None):
     elif draft_is_dspark_gguf:
         if draft_tokens > 0 and dspark_tokens > 0 and draft_tokens != dspark_tokens:
             raise ValueError("--draft_tokens and --dspark specify different token counts")
-        dspark_tokens = draft_tokens if draft_tokens > 0 else dspark_tokens or draft_config["dspark_block_size"]
+        default_tokens = gguf_draft_block - 1 if draft_is_inkling_gguf else gguf_draft_block
+        dspark_tokens = draft_tokens if draft_tokens > 0 else dspark_tokens or default_tokens
         args.dspark = dspark_tokens
         args.speculative_draft_model_path = speculative_draft_path
         _configure_dspark(args, dspark_tokens)
@@ -1615,15 +1625,25 @@ def make_normal_llm_model(args, startup_progress = None):
     if os.path.isfile(args.path) and args.path.lower().endswith(".gguf"):
         # --ori may describe HF DSpark weights that are absent from the GGUF.
         # V4.1 startup defaults must follow the actual backbone metadata.
-        if (not os.path.exists(config_path) or
+        if (draft_is_dspark_gguf or not os.path.exists(config_path) or
                 read_gguf_metadata(args.path, {"general.architecture"}).get("general.architecture") == "deepseek41"):
             gguf_config = get_gguf_model_config(args.path)
+    if draft_is_dspark_gguf:
+        if gguf_config is None:
+            raise ValueError("DSpark GGUF requires a GGUF target")
+        if draft_is_inkling_gguf:
+            if gguf_config.get("gguf_architecture") != "inkling2_loop":
+                raise ValueError("Inkling DSpark GGUF requires an Inkling GGUF target")
+        else:
+            from .deepseek_v41_gguf import dspark_config as read_dspark_config
+            gguf_config.update(read_dspark_config(speculative_draft_path, gguf_config))
     is_moe_model = False
     is_thread_tp_moe_model = False
     is_multicuda_tp_model = False
     is_deepseek_v41_model = False
     is_laguna_hybrid_tp_model = False
     is_laguna_model = False
+    is_inkling_model = False
     is_naive_n05_model = False
     is_qwen35_model = False
     is_qwen38_flash_next_model = False
@@ -1639,14 +1659,14 @@ def make_normal_llm_model(args, startup_progress = None):
                     config = json.load(file)
             else:
                 config = gguf_config
-            if draft_is_dspark_gguf:
-                config.update(dspark_config(speculative_draft_path, config))
             if getattr(args, "mmproj", "") and config.get("gguf_architecture") == "deepseek41":
                 from .deepseek_v41_gguf import vision_config
                 config.update(vision_config(args.mmproj, config))
             architectures = config.get("architectures", [])
             architecture = architectures[0] if architectures else ""
             model_type = config.get("model_type", "")
+            is_inkling_model = (architecture == "Inkling2LoopForConditionalGeneration" or
+                                model_type == "inkling2_loop")
             is_clover_model = model_type == "clover_moe"
             is_hy4_flash_model = model_type == "hy_v4_flash"
             is_naive_n05_model = _is_naive_n05_family(config)
@@ -1717,7 +1737,13 @@ def make_normal_llm_model(args, startup_progress = None):
                     speculative_algorithm = args.speculative_algorithm
                     _configure_dspark(args, dspark_tokens)
             if speculative_algorithm == "dspark":
-                if speculative_draft_path and not draft_is_dspark_gguf:
+                if is_inkling_model:
+                    if speculative_draft_path and not draft_is_inkling_gguf:
+                        raise ValueError("Inkling DSpark requires its embedded draft or a matching GGUF draft")
+                    block = gguf_draft_block if draft_is_inkling_gguf else int(config.get("mtp_config", {}).get("block_size", 0))
+                    if not 1 <= dspark_tokens < block:
+                        raise ValueError(f"Inkling DSpark accepts 1 to {block - 1} proposals")
+                elif speculative_draft_path and not draft_is_dspark_gguf:
                     if (architecture != "KimiK3ForConditionalGeneration" and
                             model_type != "kimi_k3" and not is_naive_n05_model):
                         raise ValueError(
@@ -1812,10 +1838,10 @@ def make_normal_llm_model(args, startup_progress = None):
                           text_model_type == 'step3p5')
             is_step3p7 = (architecture == 'Step3p7ForConditionalGeneration' or
                           model_type == 'step3p7')
+            if args.cache_history == "" and (is_moe_model or is_step3p5 or is_inkling_model):
+                args.cache_history = "true"
             if is_step3p5:
                 is_thread_tp_moe_model = True
-                if (args.cache_history == ""):
-                    args.cache_history = "true"
                 if (args.moe_device == "" and not(args.device and args.device != "")):
                     total_mem_gib = _total_memory_gib()
                     can_hold_cpu_moe = total_mem_gib >= 220.0
@@ -1869,8 +1895,6 @@ def make_normal_llm_model(args, startup_progress = None):
                     text_model_type == 'deepseek_v41_text'):
                 is_deepseek_v41_model = True
             if (is_moe_model):
-                if (args.cache_history == ""):
-                    args.cache_history = "true"
                 if ((not(args.device and args.device != ""))):
                     args.device = "cuda"
                     if (not user_set_moe_device):
@@ -2094,7 +2118,7 @@ def make_normal_llm_model(args, startup_progress = None):
             if (atype_was_auto and not is_deepseek_v41_model):
                 # DeepSeek-V4.1 的 SetDataType 只接受 float32（推理精度由模型内部
                 # 自己按 BF16 走），--tp 不能像其它模型那样把 atype 改成 float16。
-                args.atype = "bfloat16" if (is_laguna_model or is_naive_n05_model) else "float16"
+                args.atype = "bfloat16" if (is_laguna_model or is_naive_n05_model or is_inkling_model) else "float16"
             if (not(args.device and args.device != "")):
                 args.device = _first_thread_tp_cuda_device(tp_arg)
     if (args.moe_atype == "" and is_moe_model and args.dtype == "fp8_e4m3"):
@@ -2197,7 +2221,15 @@ def make_normal_llm_model(args, startup_progress = None):
                 llm.set_device_map(args.device)
         except:
             llm.set_device_map(args.device)
-    if (args.moe_device and args.device != ""):
+    placement = (automatic_plan or {}).get("recurrent_expert_placement")
+    if automatic_plan and "autotune_placement" in automatic_plan:
+        disk = automatic_plan["autotune_placement"]
+        placement = dict(front=disk["front"], tail="disk", tail_layers=disk["disk_layers"])
+    if placement:
+        llm.set_device_map(placement["front"], True)
+        llm.set_layered_moe_device_map(placement["tail"])
+        llm.set_moe_device_layers(placement["tail_layers"])
+    elif args.moe_device and args.device:
         front_moe_device = device_map if isinstance(device_map, (list, dict)) else args.device
         if (_uses_thread_tp(tp_arg) and is_thread_tp_moe_model):
             front_moe_device = _thread_tp_cuda_device_spec(tp_arg) or args.device
@@ -2222,11 +2254,6 @@ def make_normal_llm_model(args, startup_progress = None):
                 llm.set_moe_device_layers(args.moe_device_layers)
             else:
                 llm.set_device_map(args.moe_device, True)
-    if automatic_plan and "autotune_placement" in automatic_plan:
-        placement = automatic_plan["autotune_placement"]
-        llm.set_device_map(placement["front"], True)
-        llm.set_layered_moe_device_map("disk")
-        llm.set_moe_device_layers(placement["disk_layers"])
     llm.set_cpu_threads(args.threads)
     llm.set_cpu_low_mem(args.low)
     if (args.cuda_embedding or getattr(args, "low_gpu_mem", False)):
@@ -2393,6 +2420,8 @@ def make_normal_llm_model(args, startup_progress = None):
                                           min_decode_requests=prefill_min_decode_requests)
             else:
                 model.set_prefill_batching(prefill_batch_tokens, prefill_max_wait_ms)
+        elif is_inkling_model and not prefill_batch_auto:
+            model.set_prefill_batching(0)
         if kv_admission_reserve is not None:
             model.set_kv_admission_reserve(kv_admission_reserve)
         if any(prefill_scheduling.values()):
@@ -2404,7 +2433,7 @@ def make_normal_llm_model(args, startup_progress = None):
         llm.report_model_load_progress("weights_finalize", 1, 1)
         llm.report_model_load_progress("warmup", 0, 1)
         if pd_prefill:
-            model.warmup(pd_prefill=True)
+            model.warmup(pd_prefill=pd_options if is_naive_n05_model and attention_dp > 1 else True)
         else:
             model.warmup()
         if l2_enabled:

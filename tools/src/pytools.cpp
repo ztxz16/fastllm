@@ -6,6 +6,7 @@
 #include "models/mimo_tool_grammar.h"
 #include "models/naive_n05_flash.h"
 #include "models/clover.h"
+#include "models/inkling2.h"
 #include "models/hy4_flash.h"
 #include "parallel/model.h"
 #include "devices/disk/diskdevice.h"
@@ -189,6 +190,14 @@ extern "C" {
     DLL_EXPORT bool get_cuda_memory_info(int device, uint64_t *values) {
 #ifdef USE_CUDA
         return values && FastllmCudaGetMemoryInfo(device, values[0], values[1]);
+#else
+        return false;
+#endif
+    }
+
+    DLL_EXPORT bool cuda_supports_compact_nvfp4_moe(int device) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        return FastllmCudaNVFP4E4M3GroupedMoeSupported(device);
 #else
         return false;
 #endif
@@ -864,7 +873,8 @@ extern "C" {
 #ifdef USE_ROCM
             model->SetDataType(fastllm::DataType::FLOAT32);
 #else
-            if (model->model_type == "laguna" ||
+            if (model->model_type == "inkling2_loop" ||
+                model->model_type == "laguna" ||
                 model->model_type == "kimi_k3" ||
                 model->model_type == "dots3_note" ||
                 model->model_type == "naive_n05_flash") {
@@ -1173,6 +1183,16 @@ extern "C" {
 
     static thread_local std::string fastkvPDError;
     DLL_EXPORT const char *get_pd_error() { return fastkvPDError.c_str(); }
+    DLL_EXPORT bool plan_pd_prefill_llm_model(int modelId, const char *options) {
+        try {
+            std::string error;
+            auto config = json11::Json::parse(options ? options : "", error);
+            if (!error.empty()) throw std::invalid_argument(error);
+            auto *model = models.GetModel(modelId);
+            model->PlanPDPrefillMemory(model->GetPDPrefillLimits(config));
+            return true;
+        } catch (const std::exception &e) { fastkvPDError = e.what(); return false; }
+    }
     DLL_EXPORT bool configure_pd_llm_model(int modelId, const char *options) {
         try {
             if (!options) throw std::invalid_argument("PD options required");
@@ -1244,6 +1264,17 @@ extern "C" {
             temperature, repeat_penalty, output_logits, stop_token_len, stop_token_ids, nullptr);
     }
 
+    DLL_EXPORT int prepare_inkling_image_prompt(int modelId, const int *tokens, int n, const int *sizes,
+                                              int images, int *output, int capacity, int *offsets) {
+        const auto *model = dynamic_cast<fastllm::Inkling2Model *>(models.GetModel(modelId));
+        if (!model) return -1;
+        try {
+            return model->PrepareImagePrompt(tokens, n, sizes, images, output, capacity, offsets);
+        } catch (const std::exception &) {
+            return -1;
+        }
+    }
+
     DLL_EXPORT int launch_response_llm_model_multimodal(int modelId, int len, int *values, 
                                   char *multimodal_json, uint8_t *multimodal_data,
                                   int max_length, int min_length, bool do_sample, float top_p, int top_k,
@@ -1265,8 +1296,8 @@ extern "C" {
         std::vector <float> imageInput;
         std::map <std::string, std::vector <fastllm::Data*> > *multimodalInput = new std::map <std::string, std::vector <fastllm::Data*> > ();
         std::string mode = multimodal_config["mode"].string_value();
-        if (mode == "deepseek_v41") {
-            // V4.1 receives already-expanded image token spans. Speculative
+        if (mode == "deepseek_v41" || mode == "inkling2") {
+            // These models receive already-expanded image token spans. Speculative
             // decoding needs the complete prompt length to honor output limits.
             config.input_token_length = input.size();
         }
@@ -1301,7 +1332,8 @@ extern "C" {
             tensorData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, shape, values));
             (*multimodalInput)[name].push_back(tensorData);
         };
-        auto parseDataType = [](const std::string &dtype) {
+        auto parseDataType = [&](const std::string &dtype) {
+            if (mode == "inkling2" && dtype == "uint8") return fastllm::DataType::INT8;
             if (dtype == "float32") {
                 return fastllm::DataType::FLOAT32;
             }
@@ -1319,6 +1351,8 @@ extern "C" {
         };
         auto dataTypeBytes = [](fastllm::DataType dataType) -> int {
             switch (dataType) {
+                case fastllm::DataType::INT8:
+                    return 1;
                 case fastllm::DataType::FLOAT32:
                 case fastllm::DataType::INT32:
                     return 4;
@@ -1376,7 +1410,7 @@ extern "C" {
             fastllm::Data *mmTokenTypeIdsData = new fastllm::Data();
             mmTokenTypeIdsData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, mmTypeShape, mmTokenTypeIds));
             (*multimodalInput)["mm_token_type_ids"].push_back(mmTokenTypeIdsData);
-        } else if (mode == "qwen35" || mode == "deepseek_v41") {
+        } else if (mode == "qwen35" || mode == "deepseek_v41" || mode == "inkling2") {
             if (multimodal_config["tensors"].is_array()) {
                 for (auto &tensorNode : multimodal_config["tensors"].array_items()) {
                     addTypedPayloadTensor(
@@ -1499,9 +1533,9 @@ extern "C" {
         return models.GetModel(modelId)->SupportsKvMemPrefixCache();
     }
 
-    DLL_EXPORT const char *set_kvmem_llm_model(int modelId, bool enabled, int maxTokens,
+    DLL_EXPORT const char *set_kvmem_llm_model_v2(int modelId, bool enabled, int maxTokens,
             int residentTokens, int sinkTokens, int recentTokens, int retrievalTokens,
-            int prefillTokens, unsigned long long hostBytes, int retrievalInterval) {
+            int prefillTokens, unsigned long long hostBytes, int retrievalInterval, int slidingHostTokens) {
         fastllmPytoolsContextResult.clear();
         try {
             fastllm::KvMemConfig config;
@@ -1514,11 +1548,22 @@ extern "C" {
             config.prefillTokens = prefillTokens;
             config.retrievalInterval = retrievalInterval;
             config.hostBytes = hostBytes;
-            models.GetModel(modelId)->ConfigureKvMem(config);
+            config.slidingHostTokens = slidingHostTokens;
+            auto *model = models.GetModel(modelId);
+            if (slidingHostTokens && model->model_type != "inkling2_loop")
+                throw std::invalid_argument("sliding_host_tokens is supported for Inkling KVMem");
+            model->ConfigureKvMem(config);
         } catch (const std::exception &error) {
             fastllmPytoolsContextResult = error.what();
         }
         return fastllmPytoolsContextResult.c_str();
+    }
+
+    DLL_EXPORT const char *set_kvmem_llm_model(int modelId, bool enabled, int maxTokens,
+            int residentTokens, int sinkTokens, int recentTokens, int retrievalTokens,
+            int prefillTokens, unsigned long long hostBytes, int retrievalInterval) {
+        return set_kvmem_llm_model_v2(modelId, enabled, maxTokens, residentTokens, sinkTokens, recentTokens,
+                                      retrievalTokens, prefillTokens, hostBytes, retrievalInterval, 0);
     }
 
     DLL_EXPORT void set_kv_cache_limit_llm_model(int modelId, long long bytes) {

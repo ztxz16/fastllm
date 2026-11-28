@@ -197,17 +197,19 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         for (auto &group : state.groups)
             for (size_t row = 0; row < group.sequenceIndices.size(); ++row) {
                 const int seq = group.sequenceIndices[row];
-                // Sampling/grammar constraints and positions can change without
-                // changing KV ownership. Never cache these request values.
-                group.configs[row] = batch->configs[seq];
                 std::copy_n(pos + seq * width, width, group.positions.begin() + row * width);
             }
     } else {
         for (auto &group : state.groups) {
-            group.batch.reset(); group.kv.clear(); group.configs.clear();
+            group.kv.clear();
             group.lengths.clear(); group.positions.clear(); group.sequenceIndices.clear();
         }
-        std::vector<int> owners;
+        std::vector<int> sequenceOwners;
+        sequenceOwners.reserve(sequences);
+        std::vector<size_t> localOffsets(attentionDP);
+        std::vector<std::pair<Data *, Data *>> roots;
+        roots.reserve(block_cnt);
+        bool sameRows = state.transfer && state.rows.Rows() == total;
         int offset = 0;
         for (int seq = 0; seq < sequences; ++seq) {
             Data &first = key(seq, 0);
@@ -226,7 +228,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                 auto begin = batch->kv.begin() + (size_t)seq * block_cnt;
                 local.kv.insert(local.kv.end(), begin, begin + block_cnt);
             } else {
-                std::vector<std::pair<Data *, Data *>> roots;
+                roots.clear();
                 for (int layer = 0; layer < block_cnt; ++layer) roots.emplace_back(&key(seq, layer), &value(seq, layer));
                 InitAttentionParallelCache(roots, group);
                 if (sparseKv) AttachSparseKv(roots);
@@ -234,28 +236,37 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
             }
             local.lengths.push_back(count);
             local.sequenceIndices.push_back(seq);
-            local.configs.push_back(batch ? batch->configs[seq] : config);
             const float *pos = (const float *)hostPositions.cpuData;
             local.positions.insert(local.positions.end(), pos + offset, pos + offset + count);
-            owners.insert(owners.end(), count, group);
+            sequenceOwners.push_back(group);
+            if (sameRows && count > 0) {
+                // localToGlobal is strictly increasing. Matching both ends of a
+                // contiguous request proves that every row in the range matches.
+                const auto &previous = state.rows.localToGlobal[group];
+                const size_t first = localOffsets[group];
+                sameRows = first + count <= previous.size() && previous[first] == offset &&
+                    previous[first + count - 1] == offset + count - 1;
+            }
+            localOffsets[group] += count;
             offset += count;
         }
         AssertInFastLLM(offset == total, "Naive attention DP row lengths do not match the input");
-        parallel::RowPartition nextRows(attentionDP, owners);
-        if (!state.servingPadded && state.rows.localToGlobal != nextRows.localToGlobal) {
-            // Row-transfer allocations and collective counts are graph operands.
-            // Drop the old graph before changing either; shape misses stay eager.
-            tpDecodeState.reset();
+        if (!sameRows) {
+            std::vector<int> owners;
+            owners.reserve(total);
+            for (int seq = 0; seq < sequences; ++seq)
+                owners.insert(owners.end(), batch ? batch->lengths[seq] : total, sequenceOwners[seq]);
+            parallel::RowPartition nextRows(attentionDP, owners);
+            if (!state.servingPadded && state.rows.localToGlobal != nextRows.localToGlobal)
+                tpDecodeState.reset();
+            state.rows = std::move(nextRows);
+            if (!state.transfer) {
+                state.transfer = std::make_unique<parallel::CudaRowTransfer>(state.runtime, state.rows);
+                if (state.servingPadded)
+                    state.transfer->ReserveFixed(tpServingState->batchBuckets.back() * std::max(1, tpServingState->verifyWidth), size_t(embed_dim) * 2);
+            } else state.transfer->Reset(state.rows);
         }
-        state.rows = std::move(nextRows);
-        if (!state.transfer) {
-            state.transfer = std::make_unique<parallel::CudaRowTransfer>(state.runtime, state.rows);
-            if (state.servingPadded)
-                state.transfer->ReserveFixed(tpServingState->batchBuckets.back() * std::max(1, tpServingState->verifyWidth), size_t(embed_dim) * 2);
-        } else state.transfer->Reset(state.rows);
         state.transfer->Reserve(size_t(embed_dim) * sizeof(uint16_t));
-        for (auto &group : state.groups)
-            group.batch = std::make_unique<TargetBatch>(TargetBatch{group.kv, group.configs, group.lengths, block_cnt});
     }
     if (tpEp8MegaState) {
         const int ranks = tpDevices.size();
@@ -293,11 +304,11 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                                 if (sparseKv) continue;
                                 const int capacity = tpSwaCacheCapacity;
                                 ReserveCache(local, capacity, std::max(1, cfg.kvHeads / AttentionTPSize()) *
-                                    (part ? cfg.valueDim : cfg.headDim), true, &key(seq, 0));
+                                    (part ? cfg.valueDim : cfg.headDim), true, &key(seq, 0), invalidated);
                             } else {
                                 const int past = root.dims.empty() ? 0 : root.dims[1];
                                 PreparePagedCache(local, *tpPagedCaches[rank][layer * 2 + part],
-                                    past + count, &pending, &key(seq, 0), ownedDecode ? &invalidated : nullptr);
+                                    past + count, &pending, &key(seq, 0), &invalidated);
                             }
                         }
                     }
@@ -354,7 +365,8 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         samplingRows.resize(attentionDP);
         for (int group = 0; group < attentionDP; ++group) {
             for (int seq : state.groups[group].sequenceIndices)
-                if (seq < liveRows) samplingRows[group].push_back(seq);
+                if (seq < liveRows && (!batch || batch->Config(seq).prefill_chunk_remaining <= 0))
+                    samplingRows[group].push_back(seq);
             state.samplingLogits[group].Resize({(int)samplingRows[group].size(), vocab});
         }
     }
@@ -407,6 +419,42 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
     if (state.servingPadded && !graphDecode)
         throw AttentionParallelState::UnsupportedServingLayout{};
     if (!graphDecode && tpServingState && tpServingState->preparing) return Data();
+    // Each local MoE owner writes its own draft rows. The ordinary runtime.Run
+    // joins all producer streams before the scheduler consumes the root views.
+    if (!graphDecode && !verifying && batch && !batch->Decode() && total > 64 &&
+        capture && capture->borrowOutputs && capture->collectHidden &&
+        capture->tailRows.size() == size_t(sequences) && AttentionTPSize() == 1 &&
+        tpEp8MegaState && block_cnt > 1 && !moeLayers.front() &&
+        std::all_of(moeLayers.begin() + 1, moeLayers.end(), [](bool m) { return m; }) &&
+        std::find(draftTargetLayers.begin(), draftTargetLayers.end(), 0) == draftTargetLayers.end() &&
+        FastllmCudaPeerAccessInit(tpDevices)) {
+        auto &features = state.ranks.front().workspace.features;
+        for (int layer : draftTargetLayers) {
+            auto &backing = features[layer];
+            backing.dataType = BFLOAT16;
+            backing.UpdateUnitSize();
+            backing.Resize({1, total, embed_dim});
+            backing.ToDevice(CUDA, {tpDevices.front()}, false);
+            backing.Allocate(false);
+            auto &view = captures.front().hidden[layer];
+            view.FakeFrom(backing, 0);
+            view.Resize(backing.dims);
+        }
+        for (size_t rank = 0; rank < captures.size(); ++rank) {
+            auto &out = captures[rank];
+            out.peerFeatures = &features;
+            const auto &group = state.groups[rank];
+            int localEnd = 0;
+            for (size_t i = 0; i < group.lengths.size(); ++i) {
+                localEnd += group.lengths[i];
+                const int count = capture->tailRows[group.sequenceIndices[i]];
+                if (count) {
+                    const int first = localEnd - count;
+                    out.featureSlices.push_back({first, state.rows.localToGlobal[rank][first], count});
+                }
+            }
+        }
+    }
     std::vector<std::vector<CudaDecodeSampling::Request>> samplingRequests;
     bool asyncSampling = graphDecode && state.servingPadded && ownedDecode &&
         distributedSampling && tpServingState && tpServingState->pipelineReady &&
@@ -417,12 +465,12 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         for (int group = 0; group < attentionDP && asyncSampling; ++group) {
             if (samplingRows[group].empty()) continue;
             const bool constrained = std::any_of(samplingRows[group].begin(), samplingRows[group].end(),
-                [&](int seq) { return bool(batch->configs[seq].tool_call_grammar); });
+                [&](int seq) { return bool(batch->Config(seq).tool_call_grammar); });
             if (!state.sampling[group] || !state.sampling[group]->Supports(samplingRows[group].size(), constrained)) {
                 asyncSampling = false; break;
             }
             for (int seq : samplingRows[group]) {
-                const auto &cfg = batch->configs[seq];
+                const auto &cfg = batch->Config(seq);
                 auto identity = tpSamplingRequestIds.find(&key(seq, 0));
                 if (identity == tpSamplingRequestIds.end() || (cfg.tool_call_token_mask && !cfg.tool_call_grammar) ||
                     cfg.tool_call_name_constraint_enabled || cfg.tool_call_parameter_name_constraint_enabled ||
@@ -482,6 +530,9 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         (batch->proposals->rows.empty() || !graphDecode || !tpDecodeState->captured))
         batch->proposals->materialize();
     auto forwardRank = [&](int rank, int device) {
+#ifndef USE_ROCM
+        TransientAllReduceInputs transient(tpServingState && !tpServingState->preparing && !state.servingPadded);
+#endif
         const int group = topology.AttentionOwner(rank);
         auto &local = state.ranks[rank];
         Data logits;
@@ -696,15 +747,30 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                 "Naive attention DP sampling admission changed after submission");
         });
     } else if (!gatherRows.empty()) {
+        const auto *events = state.servingPadded && batch && batch->proposals
+            ? &batch->proposals->logitsReady : nullptr;
+        bool deferred = events && events->size() == gatherRows.size();
+        for (size_t rank = 0; deferred && rank < gatherRows.size(); ++rank)
+            deferred = gatherRows[rank].empty() || (*events)[rank];
         state.runtime.Enqueue(forwardRank);
-        state.runtime.Run([&](int rank, int) {
+        auto gather = [&](int rank, int) {
             const auto &rows = gatherRows[rank];
             if (rows.empty()) return;
             for (const auto &producer : tpDecodeState->ranks)
                 FastllmCudaCurrentThreadStreamWaitEvent(producer->storage->gatherReady);
             AssertInFastLLM(FastllmCudaGatherBf16Logits(logitShards.data(), logitShards.size(),
                 rows.data(), rows.size(), vocab), "Naive verification logits gather failed");
-        });
+            if (deferred) FastllmCudaEventRecordCurrentThread((*events)[rank]);
+        };
+        if (deferred) {
+            state.runtime.Enqueue(gather);
+            capture->ownerLogitsReady = *events;
+        } else state.runtime.Run(gather);
+    } else if (pdPrefillOnly && !graphDecode && !verifying && batch && !batch->Decode() &&
+               AttentionTPSize() == 1 && !sparseKv && !hostPrefixCache && !tpPagedCaches.empty()) {
+        auto run = [&] { state.runtime.Run(forwardRank); };
+        RunWithPDPrefillLookahead(run, [&](const auto &rows, int spare) { PreparePDPrefillTables(rows, spare); },
+                                  !HasSeparateIndexer() && !kvMemConfig.enabled);
     } else state.runtime.Run(forwardRank);
     if (graphDecode) {
         tpDecodeState->warmed = true;
@@ -718,7 +784,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
     const bool deferredVerify = ownedVerify && graphDecode && ringVerify && !preparingVerify;
     const bool committedMetadata = deferredVerify || (!verifying && graphDecode && bindingsUnchanged &&
         state.plan.AdvanceMetadata(window));
-    if (!committedMetadata) ForSequenceRanges(tpWorkers, tpDevices, sequences, graphDecode, [&](int begin, int end) {
+    if (!committedMetadata) ForSequenceRanges(tpWorkers, tpDevices, sequences, graphDecode || (pdPrefillOnly && !verifying), [&](int begin, int end) {
         for (int seq = begin; seq < end; ++seq) {
             if (state.servingPadded && seq >= state.servingLiveRows) continue;
             if (!verifying && graphDecode && !retained.empty() && retained[seq] >= 0 &&
@@ -834,7 +900,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
             const auto &rows = samplingRows[group];
             if (rows.empty()) return;
             std::vector<GenerationConfig> configs;
-            for (int seq : rows) configs.push_back(batch ? batch->configs[seq] : config);
+            for (int seq : rows) configs.push_back(batch ? batch->Config(seq) : config);
             auto tokens = SampleCudaLogits(state.samplingLogits[group], configs);
             for (size_t row = 0; row < rows.size(); ++row) selection->sampledTokens[rows[row]] = tokens[row];
         });

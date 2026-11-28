@@ -5,6 +5,7 @@
 // Native SM90 MXFP4 EP4/EP8. Preparation owns repacked weights; inference
 // borrows the caller's persistent symmetric arena and never allocates.
 inline constexpr int kFastllmMxfp4LocalMaxRows = 8;
+inline constexpr int kFastllmMxfp4LocalRoutedMaxRows = 32;
 
 extern "C" {
 const char *fastllm_mxfp4_ep_error();
@@ -28,6 +29,8 @@ void *fastllm_mxfp4_ep_create(const void *const *gate, const void *const *down,
     void *workspace, size_t bytes, const void *const *peers, int rank, int ranks);
 void *fastllm_mxfp4_ep_create_shape(const void *const *gate, const void *const *down,
     void *workspace, size_t bytes, const void *const *peers, int rank, int ranks, int experts, int topk);
+// Assign logical top-K IDs to the packed slots of an SM90 EP8 target layer.
+int fastllm_mxfp4_ep_set_map(void *layer, const uint8_t *logicalToPhysical);
 // commonRows must match on every peer. Short/idle sources are padded with
 // route -1; only localRows output rows are copied to the caller.
 int fastllm_mxfp4_ep_run(void *, const void *, void *, const int32_t *,

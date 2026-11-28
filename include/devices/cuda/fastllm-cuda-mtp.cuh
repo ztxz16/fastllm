@@ -2,6 +2,16 @@
 #include <cstdint>
 #include <cstddef>
 
+namespace fastllm { class Data; }
+
+// Use the verifier's top-k boundary tie rule and apply top-p on the retained mass.
+extern "C" bool FastllmCudaMtpSampleDraftDeviceTopKFirst(float *logits, float *proposalProbs,
+    float temperature, int topK, float topP, int *output, int vocabSize, fastllm::Data &workspace);
+
+extern "C" bool FastllmCudaMtpRejectionSamplingTopKFirstDeviceIds(float *logits, float *proposalProbs,
+        const float *temperatures, const int *topKs, const float *topPs, const int *deviceTokens,
+        int *output, int *accepted, int batch, int drafts, int vocab);
+
 // Persist q directly into per-request chain storage. A zero stride selects
 // contiguous vocabulary rows. Sampling uses identical probabilities and RNG.
 bool FastllmCudaMtpDraftSamplerRunBatchStrided(void *sampler, float *logits,
@@ -14,10 +24,18 @@ bool FastllmCudaMtpGatherVerifyIds(float *output, int width, const float *const 
 // Reuse the host mirror and event only for sampler graphs of the same shape.
 bool FastllmCudaMtpReadDraftIdsAsync(const float *ids, std::size_t count, float *&host, void *&ready);
 
+uint64_t FastllmCudaNextDraftSamplingSeed();
+uint64_t FastllmCudaPeekDraftSamplingSeed();
+
 // Publish the anchors, temperatures and a fresh seed on the proposal graph's stream.
 // Draft q is the full temperature-softmax; top-k/top-p are applied by the verifier.
 bool FastllmCudaMtpPrepareDraftReplay(void *sampler, float *deviceAnchors, int rows,
     const float *anchors, const float *temperatures);
+
+bool FastllmCudaMtpTryOwnerHead(void *sampler, const void *base, const void *embedding,
+    const void *weight, float *ids, float *probabilities, int vocab, int steps);
+bool FastllmCudaMtpTryOwnerHeadBatch(void *sampler, const void *base, const void *embedding,
+    const void *weight, float *ids, float *probabilities, int vocab, int steps, int rows);
 
 // Fuse BF16 base+bias (with BF16 rounding) and temperature softmax for large
 // unfiltered draft batches. Unsupported cases return false before writing.
@@ -54,6 +72,12 @@ bool FastllmCudaMtpRejectionFromProbs(const float *targetProbs,
     const float *proposalLogits, const float *proposalLogsumexp,
     const int *deviceDraftTokens, int *output, int *accepted,
     int batch, int drafts, int vocab);
+// Retry only a rejected row with an empty FP32 residual. Reuse its output slot
+// and acceptance RNG (the completed small-sampler counter, or the FlashInfer seed).
+bool FastllmCudaMtpRecoverRoundedResidual(const float *p, const float *q, const int *ids,
+    int *deviceOutput, int &output, int row, int step, int drafts, int vocab,
+    unsigned long long seed, const unsigned long long *counter);
+
 // Same rejection law when the proposal is already stored as probabilities.
 // Parallelizes only the first residual/bonus row over vocabulary tiles.
 bool FastllmCudaMtpRejectionFromProbabilities(const float *targetProbs,
@@ -77,6 +101,9 @@ bool FastllmCudaMtpRejectionSamplingLogitsBatch(float *targetLogits,
     const int *topKs, const float *topPs, int *output, int *accepted,
     int batch, int drafts, int vocab);
 
+// Borrow the sampled rows of this small-rejection callback on its producer
+// device. The next use of the sampling workspace may overwrite the rows.
+const int *FastllmCudaMtpSmallResultRows(const int *accepted,int batch,int drafts);
 // Equivalent small-batch path with host token IDs copied into kernel arguments.
 // Supports batch*drafts <= 64, drafts <= 8; larger shapes retain the device API.
 bool FastllmCudaMtpRejectionFromHostProbabilities(const float *targetProbs,
@@ -104,6 +131,9 @@ bool FastllmCudaMtpVerifierResolve(void *plan, int *output, int *accepted);
 
 // Shared implementation between the normalization and rejection CUDA units.
 void *FastllmCudaMtpCreateTargetDistribution(int rows, int vocab);
+// Independent graph arguments over serially reused sampling scratch.
+void *FastllmCudaMtpCreateGraphDistribution(int rows, int vocab, void *reuse);
+void FastllmCudaMtpBindProposalSupport(void *workspace, float *probs, int *ids, int steps);
 void FastllmCudaMtpDestroyTargetDistribution(void *distribution);
 bool FastllmCudaMtpPrepareTargetDistribution(void *distribution,
     const float *temperatures, const int *topKs, const float *topPs, bool *changed);
@@ -125,3 +155,23 @@ bool FastllmCudaMtpRejectionWithAccepted(float *logits, float *proposalProbs,
     const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,
     int *output, int *acceptedDraftTokens, int batch, int draftTokens, int vocabSize,
     FastllmMtpAcceptedCallback callback, void *context);
+
+// Fixed-address graph stages. Parameters and the live proposal count are device
+// inputs, so sampling settings and clipped tails do not change graph topology.
+bool FastllmCudaMtpGraphDrawLogits(void *workspace, const void *logits, bool bf16, const float *temperature,
+                                  int *topK, const float *topP, uint64_t *rng, float *q, int qStride,
+                                  int *tokens, int tokenStride);
+bool FastllmCudaMtpGraphDrawMarkovFloat(void *workspace, const float *base, int baseStride, const float *adjust,
+                                       const float *bias, float cap, const float *temperature, int *topK,
+                                       const float *topP, uint64_t *rng, int step, float *q,
+                                       int qStride, int *tokens, int tokenStride);
+extern "C" bool FastllmCudaMtpGraphDrawMarkov(void *workspace, const void *base, int baseStride, const void *adjust,
+                                              const void *bias, float cap, bool bf16, const float *temperature,
+                                              int *topK, const float *topP, uint64_t *rng, int step, float *q,
+                                              int qStride, int *tokens, int tokenStride);
+bool FastllmCudaMtpGraphDistribution(void *workspace, float *logits, const float *temperature, int *topK,
+                                     const float *topP, float **probs);
+size_t FastllmCudaMtpGraphRejectBytes(int batch, int vocab);
+extern "C" void FastllmCudaMtpGraphReject(const float *p, const float *q, const int *tokens, int *result,
+                                          void *partials, int batch, int drafts, int vocab, const int *live,
+                                          uint64_t seed, unsigned long long *counter);

@@ -6288,15 +6288,55 @@ namespace fastllm {
     int PagedCacheManager::GetUnusedPageIndex(bool pick) {
         std::lock_guard<std::mutex> guard(pageIndexLocker);
         PrepareFreePages(1);
-        int pageIndex = freePages.back();
-        if (pick) {
-            freePages.pop_back();
-            freePageFlags[pageIndex] = 0;
-            pageRefCount[pageIndex] = 1;
-            prefixCheckpoints.erase(pageIndex);
-            pageTimestamp[pageIndex] = ++currentTimestamp;
-        }
+        return pick ? TakeFreePageLocked() : freePages.back();
+    }
+
+    int PagedCacheManager::TakeFreePageLocked() {
+        const int pageIndex = freePages.back();
+        freePages.pop_back();
+        freePageFlags[pageIndex] = 0;
+        pageRefCount[pageIndex] = 1;
+        prefixCheckpoints.erase(pageIndex);
+        pageTimestamp[pageIndex] = ++currentTimestamp;
         return pageIndex;
+    }
+
+    void PagedCacheManager::ExtendPageIndices(std::vector<int> &pages, int total) {
+        if (total <= int(pages.size())) return;
+        pages.reserve(total);
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (total - int(pages.size()) > FreePageCount())
+            throw std::length_error("Insufficient free KV pages.");
+        // Evict only when the next scalar allocation would. Pre-evicting the
+        // entire suffix would reverse the order of recycled physical pages.
+        while (int(pages.size()) < total) {
+            if (freePages.empty()) PrepareFreePages(1);
+            pages.push_back(TakeFreePageLocked());
+        }
+    }
+
+    // Lookahead may consume only genuinely free pages. Keep a forward's headroom
+    // and leave the prefix eviction policy entirely on the normal admission path.
+    bool PagedCacheManager::TryExtendFreePages(std::vector<int> &pages, int total, int spare) {
+        if (total <= int(pages.size())) return true;
+        pages.reserve(total);
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (size_t(total) - pages.size() + size_t(std::max(0, spare)) > freePages.size()) return false;
+        while (int(pages.size()) < total) pages.push_back(TakeFreePageLocked());
+        return true;
+    }
+
+    bool PagedCacheManager::MatchesPinnedPrefix(const std::vector<int> &pages, int count, long long generation) {
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (count <= 0 || size_t(count) > pages.size()) return false;
+        const int last = pages[count - 1];
+        if (last < 0 || last >= maxPages || pageTimestamp[last] != generation) return false;
+        auto *node = pageToTrieNode[last];
+        for (int i = count - 1; i >= 0; --i) {
+            if (!node || node->pageId != pages[i] || node->timestamp != pageTimestamp[pages[i]]) return false;
+            node = node->parent;
+        }
+        return node == trieRoot;
     }
 
     void PagedCacheManager::PreviewUnusedPageIndices(int count, std::vector<int> &pages) {
@@ -6405,12 +6445,17 @@ namespace fastllm {
     }
 
     void PagedCacheManager::RecordPrefix(const std::vector<uint64_t> &hashes, const std::vector<int> &pages) {
+        RecordPrefix(hashes, pages, pages.size());
+    }
+
+    void PagedCacheManager::RecordPrefix(const std::vector<uint64_t> &hashes, const std::vector<int> &pages,
+                                         size_t completePages) {
         auto *detail = inference_trace::CurrentDetail();
         inference_trace::DetailSpan pageTrace("pages.publish.lock", detail);
         std::lock_guard<std::mutex> guard(pageIndexLocker);
         pageTrace.Next("pages.publish.work");
         const long long access = ++currentTimestamp;
-        const int count = std::min(hashes.size(), pages.size());
+        const int count = std::min({hashes.size(), pages.size(), completePages});
         CacheTrieNode *cur = trieRoot;
         for (int i = 0; i < count; ++i) {
             uint64_t hash = hashes[i];

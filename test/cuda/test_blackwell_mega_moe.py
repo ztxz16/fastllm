@@ -69,11 +69,13 @@ def main():
     weights = bind("weights", [ptr, P])
     capacity = bind("decode_capacity", [ctypes.c_int, ctypes.c_int])
     batched = bind("run_batched", [ptr] * 5 + [ctypes.c_int, ctypes.c_int, ptr])
+    single_verify = bind("run_verify", batched.argtypes)
     assert capacity(32 * R, R) == 32 and capacity(32 * R + 1, R) == 128
     assert capacity(128 * R - 1, R) == 128
     assert capacity(128 * R, R) == (256 if R == 8 else 128)
     assert capacity(128 * R + 1, R) == 256
-    assert capacity(256 * R + 1, R) == 256
+    assert capacity(256 * R, R) == 256
+    assert capacity(256 * R + 1, R) == (512 if R == 8 else 256)
     assert capacity(0, 3) == 0
     for runtime in ("libcudart.so.12", "libcudart.so.13"):
         try:
@@ -148,7 +150,7 @@ def main():
             ).reshape(n, k)
         return q.contiguous().view(torch.uint8)
 
-    assert 0 < size <= {4: 45220224, 8: 45174144}[R], ("decode workspace grew", size)
+    assert 0 < size <= {4: 45220224, 8: 51740544}[R], ("decode workspace grew", size)
     print("WORKSPACE", size, flush=True)
     # Three distinct native experts per owner, aliased across its expert IDs.
     # Reference copies stay on GPU0 and the tested packed representation stays local.
@@ -237,6 +239,7 @@ def main():
             )
         )
     peers = (ptr * R)(*[v["allocation"].data_ptr() for v in ranks])
+    test_rows = 512 if R == 8 else 256
     for r, v in enumerate(ranks):
         torch.cuda.set_device(r)
         arrays = [
@@ -262,11 +265,11 @@ def main():
                     i,
                     int((actual != expected).sum()),
                 )
-        v["x"] = torch.empty(2 * C + 2, H, dtype=torch.bfloat16, device=r)
-        v["idx"] = torch.empty(2 * C + 2, K, dtype=torch.int32, device=r)
-        v["score"] = torch.empty(2 * C + 2, K, dtype=torch.float32, device=r)
-        v["live"] = torch.ones(2 * C + 2, dtype=torch.int32, device=r)
-        v["y"] = torch.full((2 * C + 2, H), -123, dtype=torch.bfloat16, device=r)
+        v["x"] = torch.empty(test_rows + 2, H, dtype=torch.bfloat16, device=r)
+        v["idx"] = torch.empty(test_rows + 2, K, dtype=torch.int32, device=r)
+        v["score"] = torch.empty(test_rows + 2, K, dtype=torch.float32, device=r)
+        v["live"] = torch.ones(test_rows + 2, dtype=torch.int32, device=r)
+        v["y"] = torch.full((test_rows + 2, H), -123, dtype=torch.bfloat16, device=r)
         print("LAYER_CREATE_PASS", r, flush=True)
     sync()
 
@@ -277,13 +280,15 @@ def main():
             v["x"].normal_(0, 0.25)
             v["y"].fill_(-123)
             v["live"].fill_(1)
-            ids = torch.argsort(torch.rand(2 * C + 2, E, device=r), dim=-1)[:, :K]
+            ids = torch.argsort(torch.rand(test_rows + 2, E, device=r), dim=-1)[:, :K]
             if scenario == "one_owner":
-                ids = torch.arange(K, device=r).expand(2 * C + 2, K)
+                ids = torch.arange(K, device=r).expand(test_rows + 2, K)
             v["idx"].copy_(ids.int())
-            v["score"].copy_(torch.softmax(torch.randn(2 * C + 2, K, device=r), -1))
+            v["score"].copy_(torch.softmax(torch.randn(test_rows + 2, K, device=r), -1))
             if scenario == "masked":
                 v["live"][::3] = 0
+            if scenario == "verify_owner" and r != seed_offset % R:
+                v["live"].zero_()
             if scenario == "all_masked":
                 v["live"].zero_()
             v["rows"] = 0 if scenario == "idle" and r % 2 else n
@@ -409,19 +414,24 @@ def main():
         (64, "all_masked"),
         (64, "all_idle"),
     ]
+    if R == 8:
+        scenarios.extend([(257, "uneven"), (512, "spread"), (512, "one_owner"), (512, "masked")])
+    if R == 8 and a.mxfp4:
+        scenarios[:0] = [(n, "verify_owner") for n in range(1, 9)] + [(4, "masked"), (8, "masked"), (8, "all_masked"), (8, "uneven"), (8, "all_idle")]
     for n, scenario in scenarios:
+        candidate = single_verify if n == 8 or (R == 8 and a.mxfp4 and n < 8) else batched
         fill(n, scenario)
         launch(n)
         rel = (
             verify(n, scenario)
-            if (n, scenario) in [(1, "spread"), (64, "spread"), (64, "masked"), (256, "masked")]
+            if scenario == "verify_owner" or (n, scenario) in [(1, "spread"), (64, "spread"), (64, "masked"), (256, "masked")]
             else None
         )
         expected = [v["y"].clone() for v in ranks]
         sync()
         for r, v in enumerate(ranks):
             torch.cuda.set_device(r)
-            assert batched(
+            assert candidate(
                 v["handle"],
                 v["x"].data_ptr(),
                 v["y"].data_ptr(),
@@ -452,7 +462,7 @@ def main():
             for repeat in range(3):
                 for start in range(0, n, C):
                     reference_chunk(v, v["old_y"], start)
-                assert batched(
+                assert candidate(
                     v["handle"],
                     v["x"].data_ptr(),
                     v["y"].data_ptr(),
@@ -516,23 +526,27 @@ def main():
             )
             + "\n"
         )
-    def check_prefill(max_rows, uneven):
+    def check_prefill(max_rows, scenario):
         total = max_rows * R
         span = scratch_bytes(total, R)
         if not span:
             # Small router buffers can use the bounded fallback, especially at EP4.
-            assert max_rows <= 512
+            assert max_rows <= (1024 if R == 4 else 512)
             return
         assert span <= total * H * 4
         buffers = []
         for rank in range(R):
             torch.cuda.set_device(rank)
             rows = max_rows
-            if uneven:
+            if scenario == "uneven":
                 rows = [max_rows, 0, 13, max_rows - 1, max_rows // 2, 1, 0, 73][rank]
+            elif scenario == "all_idle":
+                rows = 0
             x = torch.randn(max_rows + 1, H, dtype=torch.bfloat16, device=rank)
             first = torch.randint(E, (max_rows, 1), dtype=torch.int32, device=rank)
             idx = (first + 17 * torch.arange(K, dtype=torch.int32, device=rank)) % E
+            if scenario == "one_owner":
+                idx = torch.arange(K, dtype=torch.int32, device=rank).repeat(max_rows, 1)
             scores = torch.rand(max_rows, K, device=rank).softmax(-1)
             y = torch.full_like(x, -123.)
             reference = torch.full_like(x, -123.)
@@ -557,40 +571,47 @@ def main():
             torch.cuda.set_device(rank)
             handle, arena = ranks[rank]["handle"], record[-1]
             assert prepare_prefill(handle, arena.data_ptr(), span - 1, total) == 0
+            assert prepare_prefill(handle, arena.data_ptr() + 1, span, total) == 0
             capacities.append(prepare_prefill(handle, arena.data_ptr(), span, total))
         capacity = capacities[0]
         assert len(set(capacities)) == 1 and C < capacity <= 32768, capacities
         sync()
-        for start in range(0, max_rows, capacity):
-            for rank, (rows, x, idx, scores, y, _, _) in enumerate(buffers):
-                torch.cuda.set_device(rank)
-                count = min(capacity, max(0, rows - start))
-                assert run_prefill(
-                    ranks[rank]["handle"], peers, x[start].data_ptr(), y[start].data_ptr(),
-                    idx[start].data_ptr(), scores[start].data_ptr(), count
-                ), err()
-        sync()
+        repeats = 2 if scenario in ("one_owner", "all_idle") else 1
+        for _ in range(repeats):
+            for start in range(0, max_rows, capacity):
+                for rank, (rows, x, idx, scores, y, _, _) in enumerate(buffers):
+                    torch.cuda.set_device(rank)
+                    count = min(capacity, max(0, rows - start))
+                    assert run_prefill(
+                        ranks[rank]["handle"], peers, x[start].data_ptr(), y[start].data_ptr(),
+                        idx[start].data_ptr(), scores[start].data_ptr(), count
+                    ), err()
+            sync()
         errors = []
-        for rows, _, _, _, y, reference, arena in buffers:
+        for rank, (rows, _, _, _, y, reference, arena) in enumerate(buffers):
+            assert (ranks[rank]["allocation"][size:] == 165).all()
             assert (arena[span:] == 165).all() and (y[rows:] == -123).all()
             if rows:
                 actual, expected = y[:rows].float(), reference[:rows].float()
                 rel = ((actual - expected).norm() / expected.norm().clamp_min(1e-20)).item()
-                assert rel < 0.015 and actual.isfinite().all(), (max_rows, uneven, rel)
+                assert rel < 0.015 and actual.isfinite().all(), (max_rows, scenario, rel)
                 errors.append(rel)
-        reports.append(dict(prefill_rows=max_rows, capacity=capacity, uneven=uneven,
-                            workspace_bytes=span, max_relative_l2=max(errors)))
+        reports.append(dict(prefill_rows=max_rows, capacity=capacity, scenario=scenario, uneven=scenario == "uneven",
+                            workspace_bytes=span, max_relative_l2=max(errors, default=0.0)))
         print("PREFILL_PASS", reports[-1], flush=True)
 
     if a.prefill:
         scratch_bytes = bind("prefill_workspace_bytes", [ctypes.c_int, ctypes.c_int], ctypes.c_size_t)
         prepare_prefill = bind("prepare_prefill", [ptr, ptr, ctypes.c_size_t, ctypes.c_int])
         run_prefill = bind("run_prefill", [ptr, P, ptr, ptr, ptr, ptr, ctypes.c_int])
-        cases = [(512, False), (2048, True), (4096, False), (4096, True)]
+        assert scratch_bytes(C * R, R) == 0 and scratch_bytes(8192 * R, 3) == 0
+        cases = [(n, "spread") for n in (129, 193, 256, 512, 768, 1024, 4096, 8192)]
+        cases.extend([(2048, "uneven"), (4096, "uneven"), (8192, "one_owner"),
+                      (8192, "uneven"), (8192, "all_idle")])
         if R == 8:
-            cases.extend([(8192, True), (16384, True), (32768, False), (32768, True)])
-        for max_rows, uneven in cases:
-            check_prefill(max_rows, uneven)
+            cases.extend([(16384, "uneven"), (32768, "spread"), (32768, "uneven")])
+        for max_rows, scenario in cases:
+            check_prefill(max_rows, scenario)
         Path(a.out).write_text(json.dumps(dict(
             ranks=R, weight_format="mxfp4" if a.mxfp4 else "fp8", workspace_bytes=size,
             reports=reports, checkpoint_quality=quality

@@ -2,8 +2,7 @@
 
 // SM90 SWA verification. Included inside hopper_verify after the KV accessors.
 __device__ void RingRotary(const Args &a) {
-    const int i = blockIdx.x * Threads + threadIdx.x;
-    if (i < a.rows * 32) {
+    for (int i = blockIdx.x * Threads + threadIdx.x; i < a.rows * 32; i += gridDim.x * Threads) {
         const int row = i / 32, dim = i % 32;
         const float angle = a.pos[row] * powf(a.theta, -2.f * dim / 64.f);
         reinterpret_cast<float2 *>(a.scores + 2)[i] =
@@ -29,23 +28,71 @@ __device__ void StageQkv(const Args &a, uint8_t *stage) {
     asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
 }
+static_assert(RouterPairBytes + 2 * OutStageBytes <= QkvStageBytes);
+
+// Once QKV is complete its shared arena holds the Router pair followed by
+// two 16-channel O tiles. Fetch O during attention. Smaller resident grids
+// read any remaining tile directly.
+__device__ void StageWideOutput(const Args &a, uint8_t *stage) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+    for (int slot = 0; slot < 2; ++slot) {
+        const int tile = blockIdx.x + slot * gridDim.x;
+        if (tile >= 4096 / 16) continue;
+        uint8_t *target = stage + slot * OutStageBytes;
+        for (int i = threadIdx.x; i < 16 * 64; i += Threads) {
+            const int ch = i / 64, col = i % 64 * 16;
+            const auto *src = static_cast<const uint8_t *>(a.outWeight) + (tile * 16 + ch) * 1024 + col;
+            const unsigned dst = __cvta_generic_to_shared(target + ch * 1024 + (col ^ (ch % 8 * 32)));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+        }
+        if (threadIdx.x < 128) {
+            const float *src = a.outScales + tile * 16 * 32 + threadIdx.x * 4;
+            const unsigned dst = __cvta_generic_to_shared(target + 16 * 1024 + threadIdx.x * 16);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+
 static_assert(128 * QDim * sizeof(BF) <= QkvStageBytes);
 // While the projection CTAs produce this round's suffix, separate resident
 // CTAs decode the immutable prefix. The grid join orders the candidate reads.
 __device__ void StageRingHistory(const Args &a, int task, BF *keys, BF *values) {
     const int row = task / RingTilesPerRow, first = task % RingTilesPerRow * RingValueTile, t = threadIdx.x;
-    auto r = FastllmNaiveResolveDSARow(a.batch.rows[row]);
+    auto r = FastllmNaiveResolveDSARow(a.Row(row));
     int live = max(0, min(r.capacity, *r.liveKeys));
     int committed = max(0, min(128, live) - r.verifyOffset - 1);
     FastllmNaiveKV k(r.key, nullptr, 0, r.fp8), v(r.value, nullptr, 0, r.fp8);
-    for (int i = t; i < committed * 24; i += Threads) {
-        const int slot = i / 24, d = i % 24 * 8;
-        reinterpret_cast<uint4 *>(keys)[i] = (k.Row(Token<true>(r, slot, live), r.keyStride) + d).Load8();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    if (r.fp8) {
+        for (int i = t; i < committed * 24; i += Threads) {
+            const int slot = i / 24, d = i % 24 * 8;
+            const auto *src = static_cast<const uint8_t *>(r.key) + size_t(Token<true>(r, slot, live)) * r.keyStride + d;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::
+                "r"(unsigned(__cvta_generic_to_shared(keys + i * 8))), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    } else
+#endif
+    {
+        for (int i = t; i < committed * 24; i += Threads) {
+            const int slot = i / 24, d = i % 24 * 8;
+            reinterpret_cast<uint4 *>(keys)[i] = (k.Row(Token<true>(r, slot, live), r.keyStride) + d).Load8();
+        }
     }
     const int slot = t / 4, vec = t % 4;
     if (slot < committed)
         reinterpret_cast<uint4 *>(values)[slot * 4 + (vec ^ (slot % 4))] =
             (v.Row(Token<true>(r, slot, live), VDim) + first + vec * 8).Load8();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    if (r.fp8) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        for (int i = t; i < committed * 24; i += Threads)
+            reinterpret_cast<uint4 *>(keys)[i] = FastllmNaiveKVRow(keys + i * 8, true).Load8();
+    }
+#endif
 }
 // Every tagged collective advances all 32 epochs on its rank. Borrow the
 // otherwise unused ring score arena for this call's generation.
@@ -71,7 +118,7 @@ __device__ void PrefetchRingOutput(const Args &a) {
 }
 // Preserve each projection's FP32 reduction order. DSA splits K over 16
 // warps. SWA uses two groups of eight warps on adjacent output tiles.
-template <bool Ring>
+template <bool Ring, bool AddResidual = false>
 __device__ void ProjectAndReduceOutput(const Args &a, float (&part)[16][128]) {
     constexpr int warps = Ring ? 8 : 16, cols = Ring ? 32 : 16;
     constexpr int pairs = cols / 2, rowWords = pairs * 8, stepRows = Threads / rowWords;
@@ -163,17 +210,85 @@ __device__ void ProjectAndReduceOutput(const Args &a, float (&part)[16][128]) {
                     sum.y += v.y;
                 }
             }
-            reinterpret_cast<__nv_bfloat162 *>(a.normed)[row * 2048 + tile * pairs + pair] =
-                __floats2bfloat162_rn(sum.x, sum.y);
+            const int offset = row * 2048 + tile * pairs + pair;
+            const auto reduced = __floats2bfloat162_rn(sum.x, sum.y);
+            if constexpr (AddResidual) {
+                auto *hidden = reinterpret_cast<__nv_bfloat162 *>(a.hidden);
+                hidden[offset] = __hadd2(hidden[offset], reduced);
+            } else {
+                reinterpret_cast<__nv_bfloat162 *>(a.normed)[offset] = reduced;
+            }
         }
         if (tile + gridDim.x < 4096 / cols)
             __syncthreads();
     }
 }
 
+// The wide projection writes two rounded channels and their epoch together.
+__device__ void FinishPublishedProjection(const Args &a) {
+    const auto step = *reinterpret_cast<const uint64_t *>(a.scores);
+    const auto tag = uint32_t(step) + 1;
+    const size_t frame = (step % kTaggedPeerBuffers) * a.transport.frameBytes;
+    const int first = blockIdx.x * Threads + threadIdx.x, stride = gridDim.x * Threads;
+    if (TaggedPeerClearUnused(tag)) {
+        for (int word = a.rows * 2048 + first; word < kTaggedPeerMaxElements * 3 / 2; word += stride)
+            a.transport.Publish(frame + a.rank * a.transport.slotBytes + size_t(word) * 8, 0);
+    }
+    for (int word = first; word < a.rows * 2048; word += stride) {
+        const char *local = a.transport.peers.data[a.rank] + frame + size_t(word) * 8;
+        reinterpret_cast<unsigned *>(a.normed)[word] = TaggedPeerReduceBf16Pair(local, a.transport.slotBytes, tag);
+    }
+}
+
+// One contiguous 512-channel shard per owner. Each source writes only to
+// that owner; every GPU reads a single multicast reduction for each pair.
+__device__ void FinishShardedProjection(const Args &a, float *scratch) {
+    constexpr int pairs = 256;
+    const uint64_t step = *reinterpret_cast<const uint64_t *>(a.scores);
+    const uint32_t tag = uint32_t(step) + 1;
+    const size_t frame = (step % kTaggedPeerBuffers) * a.transport.frameBytes;
+    const size_t own = frame + a.rank * a.transport.slotBytes;
+    const int live = a.rows * pairs, t = threadIdx.x;
+    if (TaggedPeerClearUnused(tag)) {
+        // Other tagged collectives reuse these frames with different message
+        // sizes. Sweep both unused ranges on epoch rollover.
+        for (int i = blockIdx.x * Threads + t; i < kTaggedPeerMaxElements * 3 / 2; i += gridDim.x * Threads)
+            if ((i >= live && i < kTaggedPeerMaxElements) || i >= kTaggedPeerMaxElements + live)
+                a.transport.Publish(own + size_t(i) * 8, 0);
+    }
+    // Spread shard reduction over resident CTAs before each row gathers its packets.
+    if (t < 64) {
+        for (int i = blockIdx.x * 64 + t; i < live; i += gridDim.x * 64) {
+            const char *local = a.transport.peers.data[a.rank] + frame + size_t(i) * 8;
+            unsigned bits = TaggedPeerReduceBf16Pair(local, a.transport.slotBytes, tag);
+            a.transport.Publish(own + size_t(kTaggedPeerMaxElements + i) * 8, (uint64_t(bits) << 32) | tag);
+        }
+    }
+    for (int row = blockIdx.x; row < a.rows; row += gridDim.x) {
+        const int owner = t / 64, first = row * pairs + t % 64 * 4;
+        const char *local = a.transport.peers.data[a.rank] + frame + owner * a.transport.slotBytes;
+        const auto *slot = reinterpret_cast<const uint64_t *>(local) + kTaggedPeerMaxElements + first;
+        uint64_t words[4];
+        bool ready;
+        do {
+            ready = true;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                words[i] = TaggedPeerLoad(slot + i);
+                ready &= uint32_t(words[i]) == tag;
+            }
+        } while (!ready);
+        CustomArNormPacketType packet;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) reinterpret_cast<unsigned *>(&packet)[i] = uint32_t(words[i] >> 32);
+        CustomArNormPacket(packet, a.hidden + row * 4096, a.gamma, a.normed + row * 4096, a.eps, scratch, t);
+        if (row + gridDim.x < a.rows) __syncthreads();
+    }
+}
+
 // Each CTA computes 32 output dimensions for all eight GQA heads. The
 // cache values and the 16-key score tiles are shared by those heads.
-template <bool Cached>
+template <bool Cached, bool GroupMajor = false, bool Fp8 = false>
 __device__ void RingAttention(const Args &a, BF *values, float *score, const BF *keys = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int Tile = RingValueTile;
@@ -183,9 +298,9 @@ __device__ void RingAttention(const Args &a, BF *values, float *score, const BF 
     for (int task = Cached ? int(blockIdx.x) - QkvTiles : int(blockIdx.x); task < a.rows * (VDim / Tile);
          task += gridDim.x) {
         const int row = task / (VDim / Tile), firstCol = task % (VDim / Tile) * Tile;
-        const auto r = FastllmNaiveResolveDSARow(a.batch.rows[row]);
+        const auto r = FastllmNaiveResolveDSARow(a.Row(row));
         const int live = max(0, min(r.capacity, *r.liveKeys)), count = min(128, live);
-        FastllmNaiveKV k(r.key, nullptr, 0, r.fp8), v(r.value, nullptr, 0, r.fp8);
+        FastllmNaiveKV k(r.key, nullptr, 0, Fp8 || r.fp8), v(r.value, nullptr, 0, Fp8 || r.fp8);
         const int slot = t / (Tile / 8), vec = t % (Tile / 8);
         const int committed = Cached ? max(0, count - r.verifyOffset - 1) : 0;
         if (slot >= committed)
@@ -266,7 +381,7 @@ __device__ void RingAttention(const Args &a, BF *values, float *score, const BF 
         }
         __syncthreads();
         if (t < Heads * Tile)
-            StoreOutput<true>(a, (row * Heads + warp) * VDim + firstCol + lane, score[t]);
+            StoreOutput<true, GroupMajor>(a, (row * Heads + warp) * VDim + firstCol + lane, score[t]);
         __syncthreads();
     }
 #endif

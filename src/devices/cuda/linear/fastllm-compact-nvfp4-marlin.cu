@@ -23,7 +23,7 @@ Kernel DecodeKernel() {
 #else
     return fastllm_compact_marlin::Marlin<vllm::kBFloat16.id(), vllm::kFE2M1f.id(),
             vllm::kBFloat16.id(), vllm::kFE4M3fn.id(), 256, 1, 8, 8, true, 4, 1, false,
-            true, false, false, false, false, false, true>;
+            true, false, false, false, false, false, false, false, false, true>;
 #endif
 }
 

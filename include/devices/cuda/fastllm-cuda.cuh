@@ -73,32 +73,7 @@ inline cudaError_t FastllmCudaStreamUpdateCaptureDependencies(cudaStream_t strea
 }
 #endif
 
-inline cudaError_t FastllmCudaGraphNodeGetDependencies(cudaGraphNode_t node,
-        cudaGraphNode_t *dependencies, size_t *count) {
-#if CUDART_VERSION >= 13000
-    return cudaGraphNodeGetDependencies(node, dependencies, nullptr, count);
-#else
-    return cudaGraphNodeGetDependencies(node, dependencies, count);
-#endif
-}
-
-inline cudaError_t FastllmCudaGraphNodeGetDependentNodes(cudaGraphNode_t node,
-        cudaGraphNode_t *dependents, size_t *count) {
-#if CUDART_VERSION >= 13000
-    return cudaGraphNodeGetDependentNodes(node, dependents, nullptr, count);
-#else
-    return cudaGraphNodeGetDependentNodes(node, dependents, count);
-#endif
-}
-
-inline cudaError_t FastllmCudaGraphAddDependencies(cudaGraph_t graph,
-        const cudaGraphNode_t *from, const cudaGraphNode_t *to, size_t count) {
-#if CUDART_VERSION >= 13000
-    return cudaGraphAddDependencies(graph, from, to, nullptr, count);
-#else
-    return cudaGraphAddDependencies(graph, from, to, count);
-#endif
-}
+#include "fastllm-cuda-graph-api.cuh"
 #endif
 
 #define CUDA_MAX(a, b) ((a) > (b) ? (a) : (b))
@@ -553,6 +528,9 @@ void FastllmCudaHostUnregister(void *ptr);
 // 将 host 端数据拷到 GPU 临时缓冲区，按数据类型加到 dst（GPU）上，len 为元素个数
 void FastllmCudaAddHostToDevice(void *dst, void *hostSrc, int len, fastllm::DataType dataType);
 void FastllmCudaMemcpyBetweenDevices(int dstId, void *dst, int srcId, void *src, size_t size);
+// Synchronous handoff when both endpoints are exclusively owned or already
+// ordered with the caller's stream on srcId or dstId.
+void FastllmCudaCopyOrderedPeer(int dstId, void *dst, int srcId, void *src, size_t size);
 bool FastllmCudaMemcpyPeerAsyncCurrentThread(
     int dstId, void *dst, int srcId, const void *src, size_t size);
 
@@ -661,6 +639,7 @@ bool FastllmCudaDeepSeekV41MoeHcPost(const fastllm::Data &input,
     const fastllm::Data &post, const fastllm::Data &comb, fastllm::Data &output);
 // Round each FP32 local branch to BF16, then round their sum to BF16.
 // The distinct output is ready for a BF16 collective; inputs are not modified.
+bool FastllmCudaDeepSeekV41JoinTokenRows(const float *routed, const void *shared, void *output, int count);
 bool FastllmCudaDeepSeekV41MoeJoinBFloat16(const float *routed, const float *shared,
                                         void *output, int count);
 // BF16 routed rows: preserve activation rounding before block-32 FP8 quantization.
@@ -2546,6 +2525,9 @@ bool FastllmCudaHalfMergeMOEGGUFBatch1(const fastllm::Data &input, fastllm::Data
                                        bool scoresOnCuda, int topk, int hidden, int inter);
 
 // Gather a single K=256 embedding row and multiply directly into a preallocated BF16 output.
+// Write a BF16 projection into a column range of an already peer-accessible device buffer.
+bool FastllmCudaTryBf16ColumnProjection(const fastllm::Data &input, const fastllm::Data &weight,
+        uint16_t *firstColumn, int rowPitch);
 bool FastllmCudaIndexedBf16Gemv(const fastllm::Data &ids, const fastllm::Data &table,
         const fastllm::Data &weight, fastllm::Data &output);
 bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
@@ -2952,7 +2934,8 @@ bool FastllmChunkGatedDeltaRuleVarlenPrefillNative(
 
 void FastllmCudaSetDevice(int gpu_id);
 // Release only idle transient CUDA buffers; graph-pinned and busy buffers stay alive.
-void FastllmCudaReleaseIdleCachedBuffers(int device = -1);
+// Returns the aligned bytes reclaimed from idle, unpinned blocks.
+size_t FastllmCudaReleaseIdleCachedBuffers(int device = -1);
 int FastllmCudaGetDevice();
 int FastllmCudaRuntimeArch();
 int GetPointerDeviceId(void *ptr);

@@ -55,7 +55,7 @@ class StateModel : public basellm {
     }
     void ImportPDState(ResponseContext &context, const fastkv::Message &message) override {
         PDStateReader reader(message);
-        Check(reader.metadata.U32() == context.allTokens.size() - 1, "prefix length mismatch");
+        Check(reader.metadata.U32() == context.PDTransferLength(), "prefix length mismatch");
         reader.Tensor(context.pastKeyValues[0].first);
         reader.End();
     }
@@ -77,6 +77,7 @@ static void TestAlternateLayout() {
         }
     } producer;
     struct Consumer : StateModel {
+        bool SupportsPDFirstToken() const override { return true; }
         std::string PDLayout() const override { return "alternate"; }
         struct Receive : PDReceiveState {
             std::vector<std::vector<fastkv::Buffer>> Targets(const fastkv::Bytes &,
@@ -113,6 +114,11 @@ static void TestAlternateLayout() {
     try { probe(consumer.PDLayout()); }
     catch (const std::exception &) { rejected = true; }
     Check(rejected, "legacy probe selected a layout it cannot import");
+    fastkv::Writer offer;
+    offer.U32(12); offer.String("alternate-test:gpu-state-v2:" + consumer.PDLayout());
+    offer.Ints({3,7}); offer.String("same");
+    auto reply = client.Call(endpoint, {std::move(offer.bytes), {}});
+    Check(fastkv::Reader(reply.metadata).U32() == 10, "unsupported first-token mode needs a normal route reply");
     consumer.ConfigurePD(json11::Json::object{{"role","decode"},{"model_id","alternate-test"},
         {"transport","tcp"},{"prefill",json11::Json::array{endpoint}}});
     for (int pass = 0; pass < 2; ++pass) {
@@ -127,6 +133,67 @@ static void TestAlternateLayout() {
               "negotiated alternate state did not survive a cold or cached transfer");
     }
     consumer.StopPD(); producer.StopPD();
+}
+
+// Drop the request while a real FastKV worker still holds its receive target.
+// Its last transport reference must never run a GPU-owning destructor.
+static void TestPDReceiveRetirement() {
+    struct Decode : StateModel {
+        std::promise<void> entered, resume;
+        std::promise<std::thread::id> destroyed;
+        bool recycled = false;
+        ~Decode() override { ShutdownRuntime(); }
+        struct Receive : PDReceiveState {
+            Decode &model;
+            explicit Receive(Decode &m) : model(m) {}
+            ~Receive() override { model.destroyed.set_value(std::this_thread::get_id()); }
+            std::vector<std::vector<fastkv::Buffer>> Targets(const fastkv::Bytes &,
+                    const std::vector<size_t> &sizes) override {
+                model.entered.set_value();
+                Check(model.resume.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                      "timed out waiting for receive cancellation");
+                std::vector<std::vector<fastkv::Buffer>> buffers;
+                for (auto size : sizes) buffers.push_back({fastkv::Buffer::Allocate(size)});
+                return buffers;
+            }
+            void Commit(ResponseContext &) override { throw std::logic_error("committed cancelled receive"); }
+            void Recycle() override { model.recycled = true; }
+        };
+        std::shared_ptr<PDReceiveState> PreparePDReceive(ResponseContext &) override {
+            return std::make_shared<Receive>(*this);
+        }
+    };
+    StateModel prefill;
+    Decode decode;
+    fastkv::Service port;
+    port.Start("127.0.0.1:0", [](const fastkv::Message &m) { return m; });
+    auto endpoint = port.Address();
+    port.Stop();
+    prefill.ConfigurePD(json11::Json::object{{"role","prefill"},{"model_id","retire"},
+        {"transport","tcp"},{"listen",endpoint}});
+    decode.ConfigurePD(json11::Json::object{{"role","decode"},{"model_id","retire"},
+        {"transport","tcp"},{"prefill",json11::Json::array{endpoint}}});
+    auto entered = decode.entered.get_future();
+    auto destroyed = decode.destroyed.get_future();
+    ResponseContext ctx;
+    ctx.Init(1, FLOAT32, FLOAT32);
+    ctx.allTokens = {3,7,11}; ctx.inputTokens = ctx.allTokens.size();
+    decode.BeginPD(&ctx);
+    for (int i = 0; i < 3000 && entered.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready; ++i)
+        decode.PollPD(&ctx);
+    Check(entered.wait_for(std::chrono::seconds(0)) == std::future_status::ready, "receive callback did not start");
+    ctx.pdPending.reset();
+    decode.PollPD(&ctx);
+    Check(!decode.recycled && destroyed.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
+          "recycled receive during transport");
+    decode.resume.set_value();
+    for (int i = 0; i < 3000 && destroyed.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready; ++i)
+        decode.PollPD(&ctx);
+    Check(destroyed.wait_for(std::chrono::seconds(0)) == std::future_status::ready,
+          "cancelled receive was retained after transfer");
+    Check(destroyed.get() == std::this_thread::get_id(), "receive destructor ran outside the model lane");
+    Check(decode.recycled, "cancelled receive storage was not recycled");
+    decode.StopPD(); prefill.StopPD();
 }
 
 // Opt-in: this test deliberately fills one GPU. It uses the production PD
@@ -921,23 +988,45 @@ static void TestPrefillBatch() {
     std::cout << "PASS PD real prefill batching, ragged chunks, prefix reuse, token credits and shutdown\n";
 }
 
-static void TestPrefillDPBatch() {
+static void TestPrefillDPBatch(int globalRequests, int perRankRequests, int perRankTokens, bool balance,
+                               bool useSessions = false, bool sharedPrefix = false) {
     class GroupedModel final : public BatchStateModel {
-        int created = 0;
+        std::map<int, int> promptOwners;
         std::map<const Data *, int> owners;
       public:
-        int balancedBatches = 0;
-        int GetPrefillBatchGroups() const override { return 2; }
-        int GetPrefillBatchGroup(const ResponseContext *context) const override {
-            return context->intParams.at("owner");
+        int balancedBatches = 0, firstOwnerTokens = 0, moved = 0;
+        bool sharedPrefix = false;
+        int maxGlobal, maxSequences, maxTokens;
+        int PDGroupCount() const override { return 2; }
+        int PDRequestGroup(const ResponseContext &context) const override {
+            return context.intParams.at("owner");
         }
         void OnResponseContextCreated(ResponseContext *context) override {
             BatchStateModel::OnResponseContextCreated(context);
-            // Deliberately skew arrival order: 0,0,1,1. Each request retains
-            // that resident owner through every subsequent prefill chunk.
-            const int owner = AllocatePrefillGroup((created++ / 2) % 2);
+            int owner = context->pdPrefillGroup;
+            if (context->requestMetadata.sessionKey.empty()) {
+                // Anonymous arrivals start on owners 0,0,1,1, including on retry.
+                const int prompt = context->allTokens.front();
+                owner = sharedPrefix ? 0 : promptOwners.emplace(prompt, (promptOwners.size() / 2) % 2).first->second;
+            }
+            Check(owner == 0 || owner == 1, "missing PD owner");
             context->intParams["owner"] = owner;
             owners[&context->pastKeyValues[0].first] = owner;
+        }
+        int QueryPagedPrefixCacheExtra(ResponseContext *, int) const override {
+            return sharedPrefix ? 1 : 0;
+        }
+        bool SelectPDRequestGroup(ResponseContext &context, const std::vector<size_t> &available,
+                                  size_t required) override {
+            const int owner = PDRequestGroup(context);
+            if (available.at(owner) >= required) return true;
+            if (!sharedPrefix || available.at(1 - owner) < required) return false;
+            Check(context.pdPrefillGroup < 0, "placement moved a session");
+            for (const auto &kv : context.pastKeyValues)
+                Check(kv.first.dims.empty() && kv.second.dims.empty(), "placement migrated live KV");
+            context.intParams["owner"] = owners[&context.pastKeyValues.front().first] = 1 - owner;
+            ++moved;
+            return true;
         }
         void OnResponseContextRemoved(ResponseContext *context) override {
             owners.erase(&context->pastKeyValues[0].first);
@@ -947,10 +1036,19 @@ static void TestPrefillDPBatch() {
                 const std::vector<Data *> &positions, const std::vector<int> &lengths,
                 std::vector<std::pair<Data *, Data *>> &kv, const std::vector<GenerationConfig> &configs,
                 const LastTokensManager &last, std::vector<std::vector<float> *> *logits) override {
-            int tokens[2] = {};
-            for (int i = 0; i < batch; ++i) tokens[owners.at(kv[i].first)] += lengths[i];
-            Check(tokens[0] <= 2 && tokens[1] <= 2, "PD ignored per-DP token budget");
-            if (tokens[0] == 2 && tokens[1] == 2) ++balancedBatches;
+            int sequences[2] = {}, tokens[2] = {};
+            for (int i = 0; i < batch; ++i) {
+                const int owner = owners.at(kv[i].first);
+                ++sequences[owner]; tokens[owner] += lengths[i];
+            }
+            Check(batch <= maxGlobal && tokens[0] + tokens[1] <= 4, "PD ignored global ceiling");
+            for (int g = 0; g < 2; ++g)
+                Check(sequences[g] <= maxSequences && tokens[g] <= maxTokens, "PD ignored rank ceiling");
+            if (batches == 0) {
+                Check(forwards == 0 && tokens[0] && tokens[1], "global cutoff hid the other rank on first forward");
+                firstOwnerTokens = tokens[0];
+            }
+            if (tokens[0] && tokens[1]) ++balancedBatches;
             return BatchStateModel::ForwardBatch(batch, ids, masks, positions, lengths, kv, configs, last, logits);
         }
     } model;
@@ -958,11 +1056,18 @@ static void TestPrefillDPBatch() {
     port.Start("127.0.0.1:0", [](const fastkv::Message &m) { return m; });
     const auto endpoint = port.Address(); port.Stop();
     SetMaxTokens(64);
-    model.SetChunkedPrefillSize(2);
-    Check(model.SetPrefillBatching(4, 5000, 4, 4) && model.SetPrefillScheduling(true, 0, false, 0, 0),
-          "configure DP prefill policy");
-    model.ConfigurePD(json11::Json::object{{"role", "prefill"}, {"model_id", "dp-batch"},
-        {"transport", "tcp"}, {"listen", endpoint}, {"chunk_tokens", 2}, {"device_cache_bytes", 0}});
+    model.SetChunkedPrefillSize(balance ? 2 : 8); // An oversized model chunk cannot raise a global cap.
+    model.sharedPrefix = sharedPrefix;
+    model.maxGlobal = globalRequests;
+    model.maxSequences = perRankRequests ? perRankRequests : globalRequests;
+    model.maxTokens = perRankTokens ? perRankTokens : 2;
+    Check(model.SetPrefillBatching(4, 5000, globalRequests, globalRequests) &&
+          model.SetPrefillScheduling(balance, 0, false, 0, 0), "configure DP prefill policy");
+    json11::Json::object pd{{"role", "prefill"}, {"model_id", "dp-batch"}, {"transport", "tcp"},
+        {"listen", endpoint}, {"chunk_tokens", 2}, {"device_cache_bytes", 0}};
+    if (perRankRequests) pd["max_requests_per_rank"] = perRankRequests;
+    if (perRankTokens) pd["max_new_tokens_per_rank"] = perRankTokens;
+    model.ConfigurePD(pd);
     fastkv::Options options; options.transport = fastkv::Transport::Tcp; options.workers = 8;
     fastkv::Service client(options);
     for (bool fail : {false, true}) {
@@ -974,8 +1079,9 @@ static void TestPrefillDPBatch() {
         std::unique_lock<std::mutex> forwardGuard(model.forwardLocker);
         for (int i = 0; i < 4; ++i) calls.push_back(std::async(std::launch::async, [&, i] {
             fastkv::Writer writer;
-            writer.U32(1); writer.String("dp-batch:gpu-state-v2:test-recurrent-state-v1");
+            writer.U32(useSessions ? 3 : 1); writer.String("dp-batch:gpu-state-v2:test-recurrent-state-v1");
             writer.Ints(std::vector<int>(3 + i, 11 + i));
+            if (useSessions) writer.String("queued-" + std::to_string(11 + i));
             return client.Call(endpoint, {std::move(writer.bytes), {}});
         }));
         fastkv::Writer query;
@@ -1005,6 +1111,9 @@ static void TestPrefillDPBatch() {
         Check(model.live == 0 && model.liveTokens == 0, "DP selection leaked request/credit");
     }
     Check(model.balancedBatches >= 2, "PD did not select across nonadjacent owners");
+    if (sharedPrefix && !useSessions) Check(model.moved > 0, "shared prefix stranded work on one rank");
+    if (!balance && perRankTokens > 2)
+        Check(model.firstOwnerTokens == 3, "explicit rank token budget was clamped to the global average");
     model.StopPD();
     std::cout << "PASS PD balanced owner selection, ragged chunks, exact state and failure cleanup\n";
 }
@@ -1323,13 +1432,339 @@ static void CheckLegacySessionPeer(bool sessionProtocol = false) {
     decode.StopPD(); legacy.Stop();
 }
 
+static void TestDeferredPDResidentRestore() {
+    struct Model : BatchStateModel {
+        PagedCacheManager pool;
+        using basellm::ShutdownRuntime;
+        ~Model() override { ShutdownRuntime(); }
+        std::atomic<bool> failDispatch{false};
+        int PDGroupCount() const override { return 2; }
+        int PDRequestGroup(const ResponseContext &ctx) const override { return ctx.allTokens.back() % 2; }
+        std::vector<std::pair<int, PagedCacheManager *>> GetPagedKVCacheManagersForRequest(
+                int, bool, const ResponseContext *) const override {
+            return {{-1, const_cast<PagedCacheManager *>(&pool)}};
+        }
+        bool RestorePagedPrefixCacheExtra(ResponseContext *ctx, int length) const override {
+            Check(length == 4 && ctx->prefillPreview && ctx->prefillPreview->restore, "missing deferred hit");
+            auto &restore = *ctx->prefillPreview->restore;
+            restore.runRanks = [this](const auto &run) {
+                if (failDispatch) throw std::runtime_error("dispatch failed");
+                run(0); run(1);
+            };
+            restore.work = [ctx] {
+                if (ctx->allTokens.back() == 7) throw std::runtime_error("individual restore failed");
+                ctx->intParams["restored"] = 1;
+            };
+            return true;
+        }
+        int Forward(const Data &, const Data &, const Data &, std::vector<std::pair<Data, Data>> &,
+                    const GenerationConfig &, const LastTokensManager &, std::vector<float> *) override { return 0; }
+        std::vector<int> ForwardBatch(int batch, const Data &, const std::vector<Data *> &,
+                const std::vector<Data *> &, const std::vector<int> &, std::vector<std::pair<Data *, Data *>> &,
+                const std::vector<GenerationConfig> &, const LastTokensManager &,
+                std::vector<std::vector<float> *> *) override { return std::vector<int>(batch); }
+        fastkv::Message ExportPDState(ResponseContext &ctx) override {
+            Check(ctx.intParams.at("restored") == 1, "export preceded resident restore");
+            return {};
+        }
+    } model;
+    const int oldPage = GetPageLen(), oldTokens = GetMaxTokens();
+    SetPageLen(4); SetMaxTokens(64);
+    model.residentHistory = true;
+    model.pool.type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
+    model.pool.pageLen = 4; model.pool.SetMaxPages(16); model.pool.Resize({16, 4, 1, 1});
+    std::vector<int> pages{model.pool.GetUnusedPageIndex(true)};
+    model.pool.Record({1, 2, 3, 4}, pages); model.pool.ReleasePageIndices(pages);
+    fastkv::Service port;
+    port.Start("127.0.0.1:0", [](const fastkv::Message &m) { return m; });
+    const auto endpoint = port.Address(); port.Stop();
+    Check(model.SetPrefillBatching(4, 5, 2, 2), "configure deferred restore batch");
+    model.ConfigurePD(json11::Json::object{{"role","prefill"},{"model_id","restore"},{"transport","tcp"},
+        {"listen",endpoint},{"chunk_tokens",2},{"cache_kv_bytes",0},{"cache_swa_bytes",0}});
+    fastkv::Options options; options.transport = fastkv::Transport::Tcp;
+    fastkv::Service client(options);
+    auto call = [&](int last) {
+        fastkv::Writer writer; writer.U32(1); writer.String("restore:gpu-state-v2:test-recurrent-state-v1");
+        writer.Ints({1,2,3,4,last});
+        return client.Submit(endpoint, {std::move(writer.bytes), {}});
+    };
+    for (bool fail : {false, true, false}) {
+        model.failDispatch = fail;
+        auto bad = call(7), good = call(8);
+        auto succeeded = [](auto &reply) {
+            try { reply.get(); return true; } catch (const std::exception &) { return false; }
+        };
+        Check(!succeeded(bad) && succeeded(good) == !fail, "deferred restore failure isolation");
+    }
+    model.ShutdownRuntime();
+    Check(model.live == 0 && model.pool.FreePageCount() == model.pool.maxPages, "deferred restore leaked a grant or page");
+    SetPageLen(oldPage); SetMaxTokens(oldTokens);
+    std::cout << "PASS PD deferred restore completion and failure isolation\n";
+}
+
+// Two RPCs arrive during the previous forward. A blocked publication extends
+// only matching prompts. Independent rows must run even in a mixed batch.
+static void TestPDPrefillLookahead(int independentRows, bool saturated = true) {
+    struct Model : BatchStateModel {
+        PagedCacheManager pool;
+        std::vector<int> pages;
+        int independentRowsExpected = 0;
+        std::atomic<int> planned{0}, confirmed{0};
+        std::atomic<bool> running{false}, published{false};
+        std::atomic<bool> publishing{false}, allowPublish{false}, secondForward{false};
+        using basellm::ShutdownRuntime;
+        ~Model() override { ShutdownRuntime(); }
+        int PDGroupCount() const override { return 2; }
+        std::vector<int> PDDevices() const override { return {0, 0}; }
+        int PDRequestGroup(const ResponseContext &ctx) const override { return ctx.allTokens.back() % 2; }
+        std::vector<std::pair<int, PagedCacheManager *>> GetPagedKVCacheManagersForRequest(
+                int, bool, const ResponseContext *) const override {
+            return {{-1, const_cast<PagedCacheManager *>(&pool)}};
+        }
+        int Forward(const Data &, const Data &, const Data &, std::vector<std::pair<Data, Data>> &,
+                    const GenerationConfig &, const LastTokensManager &, std::vector<float> *) override {
+            if (!allowPublish) {
+                Check(independentRowsExpected == 1, "dependent singleton entered target before publication");
+                secondForward = true;
+            }
+            return 0;
+        }
+        std::vector<int> ForwardBatch(int batch, const Data &, const std::vector<Data *> &,
+                const std::vector<Data *> &, const std::vector<int> &, std::vector<std::pair<Data *, Data *>> &,
+                const std::vector<GenerationConfig> &, const LastTokensManager &,
+                std::vector<std::vector<float> *> *) override {
+            if (++batches == 1) RunWithPDPrefillLookahead([&] {
+                running = true;
+                for (int i = 0; i < 3000 && planned < 2; ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                Check(planned == 2, "next admission did not overlap the held forward");
+            }, [&](const auto &ranks, int) {
+                for (const auto &rank : ranks) {
+                    Check(rank.size() <= 1, "lookahead exceeded rank row limit");
+                    for (const auto *row : rank) {
+                        Check(!published && row->context->preTokens == 4 && row->end == 9,
+                              "lookahead used unpublished data or exceeded token limit");
+                        ++planned;
+                    }
+                }
+            }, true);
+            else if (!allowPublish) {
+                Check(batch == independentRowsExpected, "dependent row entered target before publication");
+                secondForward = true;
+            }
+            return std::vector<int>(batch);
+        }
+        bool TryRecordPagedPrefixCacheExtra(ResponseContext *ctx) override {
+            if (ctx->allTokens.back() < 20) {
+                publishing = true;
+                for (int i = 0; i < 4000 && !allowPublish; ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                Check(allowPublish, "stalled background FULL publication");
+                pool.Record({1,2,3,4,5,6,7,8}, pages);
+                published = true;
+            }
+            return false;
+        }
+        std::function<fastkv::Message()> PreparePDExport(ResponseContext &ctx) override {
+            return [this, &ctx] {
+                Check(published, "packed a request before its FULL publication");
+                if (ctx.allTokens.back() >= 20) {
+                    Check(ctx.pdCachedInputTokens == (ctx.allTokens[4] == 15 ? 4 : 8), "dependent admission missed published prefix");
+                    ++confirmed;
+                }
+                return fastkv::Message{};
+            };
+        }
+    } model;
+    model.independentRowsExpected = independentRows;
+    const int oldPage = GetPageLen(), oldTokens = GetMaxTokens();
+    SetPageLen(4); SetMaxTokens(96);
+    model.maxBatch = 8; model.residentHistory = true;
+    model.pool.type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
+    model.pool.pageLen = 4; model.pool.SetMaxPages(16); model.pool.Resize({16,4,1,1});
+    model.pool.ExtendPageIndices(model.pages, 2);
+    model.pool.Record({1,2,3,4}, {model.pages.front()});
+    fastkv::Service port;
+    port.Start("127.0.0.1:0", [](const fastkv::Message &m) { return m; });
+    const auto endpoint = port.Address(); port.Stop();
+    Check(model.SetPrefillBatching(16, 100, 2, saturated ? 2 : 4), "configure overlap test");
+    model.ConfigurePD(json11::Json::object{{"role","prefill"},{"model_id","overlap"},{"transport","tcp"},
+        {"listen",endpoint},{"chunk_tokens",8},{"max_requests_per_rank",saturated ? 1 : 2},{"max_new_tokens_per_rank",8},
+        {"cache_kv_bytes",0},{"cache_swa_bytes",0}});
+    fastkv::Options options; options.transport = fastkv::Transport::Tcp;
+    fastkv::Service client(options);
+    auto call = [&](int last) {
+        fastkv::Writer writer; writer.U32(1); writer.String("overlap:gpu-state-v2:test-recurrent-state-v1");
+        writer.Ints({1,2,3,4,last >= 20 && last < 20 + independentRows ? 15 : 5,6,7,8,last});
+        return client.Submit(endpoint, {std::move(writer.bytes), {}});
+    };
+    auto a = call(10), b = call(11);
+    for (int i = 0; i < 2000 && !model.running; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Check(model.running, "first forward missing");
+    auto c = call(20), d = call(21);
+    for (int i = 0; i < 3000 && !model.publishing; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Check(model.publishing, "completed batch never started FULL publication");
+    if (saturated && independentRows) {
+        for (int i = 0; i < 2000 && !model.secondForward; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool enteredBeforePublish = model.secondForward;
+    model.allowPublish = true;
+    a.get(); b.get(); c.get(); d.get();
+    Check(enteredBeforePublish == (saturated && independentRows > 0), "wrong dependency on blocked FULL publication");
+    model.ShutdownRuntime(); model.pool.ReleasePageIndices(model.pages);
+    Check(model.confirmed == 2 && model.live == 0 && model.pool.FreePageCount() == model.pool.maxPages,
+          "lookahead leaked request, grant or page");
+    SetPageLen(oldPage); SetMaxTokens(oldTokens);
+    std::cout << "PASS PD prefill lookahead and gated publication, independent rows=" << independentRows << ", saturated=" << saturated << "\n";
+}
+
+static void TestSampledFirstToken(bool hostCache) {
+    struct Model : StateModel {
+        bool SupportsPDFirstToken() const override { return true; }
+        int Forward(const Data &ids, const Data &mask, const Data &pos,
+                    std::vector<std::pair<Data, Data>> &kv, const GenerationConfig &cfg,
+                    const LastTokensManager &last, std::vector<float> *logits) override {
+            StateModel::Forward(ids, mask, pos, kv, cfg, last, logits);
+            if (cfg.prefill_chunk_remaining == 0) {
+                Check(cfg.do_sample && cfg.top_k == 7 && cfg.temperature == 0.75f &&
+                      cfg.top_p == 0.875f && cfg.repeat_penalty == 1.25f, "first-step sampling changed");
+                Check(cfg.tool_call_token_mask && (cfg.tool_call_token_mask->at(0) == (1u << 17) ||
+                      cfg.tool_call_token_mask->at(0) == (1u << 18)),
+                      "first-step mask changed");
+                return cfg.tool_call_token_mask->at(0) == (1u << 18) ? 18 : 17;
+            }
+            return 17;
+        }
+    } p, d;
+    fastkv::Service port;
+    port.Start("127.0.0.1:0", [](const fastkv::Message &m) { return m; });
+    const auto address = port.Address();
+    port.Stop();
+    p.residentHistory = true;
+    p.max_positions = 6;
+    p.ConfigurePD(json11::Json::object{{"role","prefill"},{"model_id","sample"},{"transport","tcp"},
+                                      {"listen",address},{"cache_bytes",hostCache ? 65536 : 0},{"chunk_tokens",2}});
+    d.ConfigurePD(json11::Json::object{{"role","decode"},{"model_id","sample"},{"transport","tcp"},
+                                      {"prefill",json11::Json::array{address}}});
+    fastkv::Service client;
+    auto waitForHostCheckpoint = [&](const std::vector<int> &tokens) {
+        fastkv::Writer query;
+        query.U32(10); query.String("sample:gpu-state-v2:" + p.PDLayout()); query.Ints(tokens); query.String("");
+        for (int i = 0; i < 1000; ++i) {
+            auto reply = client.Call(address, {query.bytes, {}});
+            fastkv::Reader reader(reply.metadata);
+            Check(reader.U32() == 10, "missing cache usage reply");
+            reader.U64(); reader.U64(); reader.U64(); reader.U64(); reader.String(512);
+            if (reader.U64() == tokens.size()) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        throw std::runtime_error("test host checkpoint was not published");
+    };
+    // First repeat the full prompt with a different sampler. Then publish an
+    // N-1 checkpoint via ordinary decode and require its reuse on the next hit.
+    enum Case { Normal, SingleToken, ReturnLogits, StopToken };
+    for (Case mode : {Normal, SingleToken, ReturnLogits, StopToken}) {
+        ResponseContext ctx;
+        ctx.Init(1, FLOAT32, FLOAT32);
+        ctx.allTokens = ctx.currentTokens = {1, 2, 3, 4, 5};
+        ctx.inputTokens = ctx.allTokens.size();
+        auto &cfg = ctx.generationConfig;
+        cfg.do_sample = true; cfg.top_k = 7; cfg.temperature = 0.75f;
+        cfg.top_p = 0.875f; cfg.repeat_penalty = 1.25f;
+        const int expectedToken = mode == SingleToken ? 18 : 17;
+        cfg.tool_call_token_mask = std::make_shared<std::vector<uint32_t>>(1, 1u << expectedToken);
+        cfg.output_token_limit = mode == SingleToken ? 1 : 3;
+        if (mode == StopToken) cfg.stop_token_ids.insert(17);
+        if (mode == ReturnLogits) cfg.output_logits = true;
+        d.BeginPD(&ctx);
+        for (int i = 0; i < 3000 && ctx.HasPendingPD() && !ctx.isEnding; ++i) {
+            d.PollPD(&ctx);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Check(ctx.error == ResponseContextErrorNone && !ctx.HasPendingPD(), "first-token handoff failed");
+        const bool sampled = mode != ReturnLogits;
+        Check(ctx.preTokens == (sampled ? 5 : 4) && d.forwards == 0, "incorrect first-token KV boundary");
+        Check(((float *)ctx.pastKeyValues[0].first.cpuData)[0] == (sampled ? 55 : 30), "incorrect target state");
+        Check(ctx.isEnding == (mode == SingleToken || mode == StopToken), "incorrect first-token stopping condition");
+        d.PollPD(&ctx);
+        const bool emitted = mode == Normal || mode == SingleToken;
+        Check(ctx.resultTokenQueue.size() == (emitted ? 1 : 0), "unexpected first-token count");
+        if (emitted) Check(ctx.currentTokens == std::vector<int>{expectedToken} && ctx.allTokens.back() == expectedToken &&
+                            ctx.curTokens == 1 && ctx.intParams["index"] == 0, "incorrect next decode input");
+        if (hostCache && (mode == Normal || mode == ReturnLogits))
+            waitForHostCheckpoint(std::vector<int>(ctx.allTokens.begin(), ctx.allTokens.begin() + ctx.preTokens));
+        if (hostCache && mode == StopToken) Check(ctx.pdCachedInputTokens == 4, "sampled request lost its L2 prefix");
+    }
+    // P can process N-1 but cannot accept N. Use ordinary decode without a
+    // failed probe or an overlong model request.
+    fastkv::Writer limit;
+    limit.U32(12); limit.String("sample:gpu-state-v2:" + p.PDLayout()); limit.Ints({1,2,3,4,5}); limit.String("");
+    auto reply = client.Call(address, {std::move(limit.bytes), {}});
+    Check(fastkv::Reader(reply.metadata).U32() == 10, "first-token probe ignored P context limit");
+}
+
+static void TestPDResidentPrefixHints() {
+    struct ResidentModel : StateModel {
+        PagedCacheManager pool;
+        ResidentModel() {
+            pool.type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
+            pool.pageLen = 4;
+            pool.SetMaxPages(8);
+            pool.Resize({8, 4, 1, 1});
+        }
+        std::vector<std::pair<int, PagedCacheManager *>> GetPagedKVCacheManagersForRequest(
+                int, bool, const ResponseContext *) const override {
+            return {{-1, const_cast<PagedCacheManager *>(&pool)}};
+        }
+    } model;
+    PDResidentPrefixHints hints;
+    std::vector<int> input{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    auto publish = [&] {
+        std::vector<int> pages{model.pool.GetUnusedPageIndex(true), model.pool.GetUnusedPageIndex(true)};
+        model.pool.Record(input, pages);
+        model.pool.ReleasePageIndices(pages);
+        return pages;
+    };
+    auto restore = [&](const std::vector<int> &tokens, const std::vector<int> &expected) {
+        ResponseContext ctx;
+        ctx.Init(1, FLOAT32, FLOAT32);
+        ctx.currentTokens = tokens;
+        int match = -1;
+        int restored = model.RestorePDResidentPrefix(&ctx, &match, &hints);
+        Check(restored == int(expected.size()) * model.pool.pageLen && match == restored, "PD prefix length with hint");
+        Check(ctx.pastKeyValues[0].first.pageIndex == expected &&
+              ctx.pastKeyValues[0].second.pageIndex == expected, "PD hint returned stale physical pages");
+    };
+    auto pages = publish();
+    restore(input, pages);
+    auto divergent = input;
+    divergent[4] = 99;
+    restore(divergent, {pages.front()});
+    restore(input, pages);
+    // Replace the physical ancestor while the previous endpoint is still a hint.
+    auto rebound = publish();
+    Check(rebound != pages, "test must exercise a physical rebind");
+    restore(input, rebound);
+    divergent[0] = 37;
+    restore(divergent, {});
+}
+
 int main(int argc, char **argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "gpu_pressure") {
             TestGPUAllocatorPressure();
             return 0;
         }
+        TestSampledFirstToken(false);
+        TestSampledFirstToken(true);
+        TestPDResidentPrefixHints();
+        TestDeferredPDResidentRestore();
+        TestPDPrefillLookahead(0);
+        TestPDPrefillLookahead(1);
+        TestPDPrefillLookahead(2);
+        TestPDPrefillLookahead(2, false);
         TestAdmissionLifetime();
+        TestPDReceiveRetirement();
         CheckLegacySessionPeer();
         CheckLegacySessionPeer(true);
         // Packed FP4 rows include E4M3 scales. Transfer all stored bytes
@@ -1580,7 +2015,12 @@ int main(int argc, char **argv) {
         TestExportBackpressure(false);
         TestExportBackpressure(true);
         TestPrefillBatch();
-        TestPrefillDPBatch();
+        TestPrefillDPBatch(4, 0, 0, true);   // Legacy implicit token split.
+        TestPrefillDPBatch(4, 1, 0, true, true); // Session queues with only the sequence cap overridden.
+        TestPrefillDPBatch(4, 0, 0, true, false, true); // Anonymous requests share one resident owner.
+        TestPrefillDPBatch(4, 0, 1, true);   // Override only the token cap.
+        TestPrefillDPBatch(2, 1, 1, true);   // A hot owner precedes candidates past the global cutoff.
+        TestPrefillDPBatch(3, 2, 3, false);  // Rank cap above the average, independent of balancing.
         TestPreparedPrefill();
         TestQueuedTransfers();
         TestLoadAwareRouting();

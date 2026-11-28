@@ -13,8 +13,16 @@ import importlib.metadata as importlib_metadata
 import logging
 import site
 import sys
+from array import array
 from collections import OrderedDict
 from typing import Optional, Tuple, Union, List, Callable, Dict, Any;
+
+try:
+    from .chat_template import apply_hf_chat_template, normalize_conversation
+    from .inkling2_multimodal import image_messages, image_payload
+except ImportError:
+    from chat_template import apply_hf_chat_template, normalize_conversation
+    from inkling2_multimodal import image_messages, image_payload
 
 try:
     from .generation_errors import PromptTooLongError
@@ -453,6 +461,12 @@ if hasattr(fastllm_lib, "launch_response_clover_llm_model"):
     fastllm_lib.get_clover_error.argtypes = []
     fastllm_lib.get_clover_error.restype = ctypes.c_char_p
 
+if hasattr(fastllm_lib, "prepare_inkling_image_prompt"):
+    fastllm_lib.prepare_inkling_image_prompt.argtypes = [
+        ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    fastllm_lib.prepare_inkling_image_prompt.restype = ctypes.c_int
+
 fastllm_lib.launch_response_llm_model_multimodal.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
                                                             ctypes.c_char_p, ctypes.c_void_p, 
                                                             ctypes.c_int, ctypes.c_int, ctypes.c_bool, ctypes.c_float, ctypes.c_int,
@@ -552,6 +566,9 @@ fastllm_lib.supports_kvmem_prefix_cache_llm_model.restype = ctypes.c_bool
 fastllm_lib.set_kvmem_llm_model.argtypes = (
     [ctypes.c_int, ctypes.c_bool] + [ctypes.c_int] * 6 + [ctypes.c_uint64, ctypes.c_int])
 fastllm_lib.set_kvmem_llm_model.restype = ctypes.c_char_p
+if hasattr(fastllm_lib, "set_kvmem_llm_model_v2"):
+    fastllm_lib.set_kvmem_llm_model_v2.argtypes = fastllm_lib.set_kvmem_llm_model.argtypes + [ctypes.c_int]
+    fastllm_lib.set_kvmem_llm_model_v2.restype = ctypes.c_char_p
 
 fastllm_lib.set_kv_cache_limit_llm_model.argtypes = [ctypes.c_int, ctypes.c_int64]
 
@@ -769,6 +786,14 @@ def get_cuda_memory_info(device: int):
     if not query(int(device), values):
         raise RuntimeError("Cannot measure memory on CUDA device %d" % device)
     return {"free": int(values[0]), "total": int(values[1])}
+
+def cuda_supports_compact_nvfp4_moe(device: int):
+    query = getattr(fastllm_lib, "cuda_supports_compact_nvfp4_moe", None)
+    if query is None:
+        return False
+    query.argtypes = [ctypes.c_int]
+    query.restype = ctypes.c_bool
+    return bool(query(device))
 
 def set_moe_cache_policy(*, half_life=128., update_interval=1, max_replacements=96,
                          max_bytes=0, min_heat=1., margin=1., factor=1.,
@@ -1360,44 +1385,6 @@ def _same_template_input(left, right):
         return (len(left) == len(right) and
                 all(_same_template_input(a, b) for a, b in zip(left, right)))
     return left == right
-
-def apply_hf_chat_template(tokenizer, conversation, add_generation_prompt = True,
-                           tokenize = False, enable_thinking = None, tools = None,
-                           thinking_alias = False, thinking_effort = None,
-                           tool_choice = None, chat_template_kwargs = None):
-    kwargs = {
-        "add_generation_prompt": add_generation_prompt,
-        "tokenize": tokenize,
-    }
-    if chat_template_kwargs:
-        kwargs.update(chat_template_kwargs)
-    if enable_thinking is not None:
-        kwargs["enable_thinking"] = enable_thinking
-        if thinking_alias:
-            kwargs["thinking"] = enable_thinking
-    if tools is not None:
-        kwargs["tools"] = tools
-    if thinking_effort is not None:
-        kwargs["thinking_effort"] = thinking_effort
-    if tool_choice is not None:
-        kwargs["tool_choice"] = tool_choice
-    try:
-        ret = tokenizer.apply_chat_template(conversation, **kwargs)
-    except TypeError:
-        kwargs.pop("thinking", None)
-        try:
-            ret = tokenizer.apply_chat_template(conversation, **kwargs)
-        except TypeError:
-            kwargs.pop("enable_thinking", None)
-            kwargs.pop("thinking_effort", None)
-            kwargs.pop("tool_choice", None)
-            kwargs.pop("tools", None)
-            ret = tokenizer.apply_chat_template(conversation, **kwargs)
-    if tokenize and hasattr(ret, "keys") and "input_ids" in ret.keys():
-        ret = ret["input_ids"]
-    if tokenize and hasattr(ret, "tolist"):
-        ret = ret.tolist()
-    return ret
 
 # transformers 会对这些模型真的去修补 pre_tokenizer 的正则，别去动它们。
 _MISTRAL_TOKENIZER_MODEL_TYPES = {
@@ -2129,6 +2116,31 @@ class model:
         messages.insert(0, {"role": "system", "tools": tools})
         return messages
 
+    def _inkling_image_prompt(self, conversation, images, videos, add_generation_prompt, enable_thinking,
+                              tools, thinking_effort, tool_choice, chat_template_kwargs, count_only=False):
+        if videos:
+            raise ValueError("Inkling 2 Mini accepts still images")
+        if not self._has_hf_chat_template():
+            raise ValueError("Inkling image input requires the checkpoint tokenizer and chat template")
+        messages = image_messages(conversation, images)
+        ids = apply_hf_chat_template(self.hf_tokenizer, messages, tokenize=True,
+                                     add_generation_prompt=add_generation_prompt, enable_thinking=enable_thinking,
+                                     tools=tools, thinking_effort=thinking_effort, tool_choice=tool_choice,
+                                     chat_template_kwargs=chat_template_kwargs)
+        tokens = (ctypes.c_int * len(ids))(*ids)
+        sizes = (ctypes.c_int * (2 * len(images)))(*(dim for image in images for dim in (image.height, image.width)))
+        prepare = fastllm_lib.prepare_inkling_image_prompt
+        length = prepare(self.model, tokens, len(ids), sizes, len(images), None, 0, None)
+        if length < 0:
+            raise ValueError("Inkling image prompt needs matching image placeholders, valid dimensions and vision weights")
+        if count_only:
+            return length
+        expanded = (ctypes.c_int * length)()
+        offsets = (ctypes.c_int * len(images))()
+        if prepare(self.model, tokens, len(ids), sizes, len(images), expanded, length, offsets) != length:
+            raise ValueError("Failed to expand the Inkling image prompt")
+        return expanded, offsets
+
     def _prepare_deepseek_v41_multimodal(self, conversation, images, tools, enable_thinking,
                                          reasoning_effort = None):
         """DeepSeek-V4.1 图文输入：官方 encode_messages 渲染带占位符的 prompt，再展开图像 span。
@@ -2319,44 +2331,15 @@ class model:
             return ctypes.c_int(len(stop_token_ids)), (ctypes.c_int * len(stop_token_ids))(*stop_token_ids)
     
     def trans_conversation(self, conversation: List[Dict[str, str]]) -> List[Dict[str, str]]:
-        model_struct = self.get_struct()
-        if (model_struct in ["minimax", "minimax_m2"]):
-            for i in range(len(conversation)):
-                if ("content" in conversation[i] and isinstance(conversation[i]["content"], str)):
-                    conversation[i]["content"] = [{"type": "text", "text": conversation[i]["content"]}]
-        elif model_struct in ("dots3_note", "glm5_next", "naive_n05_flash"):
-            # These chat templates iterate over argument objects, while the
-            # OpenAI wire protocol stores function.arguments as a JSON string.
-            # Normalize assistant tool-call history before rendering so a
-            # tool-result round trip can be fed back into the model.
-            conversation = copy.deepcopy(conversation)
-            for message in conversation:
-                if (not isinstance(message, dict) or
-                        message.get("role") != "assistant"):
-                    continue
-                for tool_call in message.get("tool_calls") or []:
-                    if not isinstance(tool_call, dict):
-                        continue
-                    function = tool_call.get("function", tool_call)
-                    if not isinstance(function, dict):
-                        continue
-                    arguments = function.get("arguments")
-                    if isinstance(arguments, str):
-                        try:
-                            arguments = (json.loads(arguments)
-                                         if arguments.strip() else {})
-                        except json.JSONDecodeError as error:
-                            raise ValueError(
-                                f"{model_struct} tool-call history contains "
-                                "invalid JSON arguments") from error
-                    elif arguments is None:
-                        arguments = {}
-                    if not isinstance(arguments, dict):
-                        raise ValueError(
-                            f"{model_struct} tool-call arguments must decode to "
-                            "a JSON object")
-                    function["arguments"] = arguments
-        return conversation
+        return normalize_conversation(self.get_struct(), conversation)
+
+    def supports_prepared_chat_ids(self):
+        tokenizer = self.hf_tokenizer
+        return (self._can_apply_hf_chat_template() and
+                getattr(self.trans_conversation, "__func__", None) is model.trans_conversation and
+                not self._uses_hf_deepseek_v4_tokenizer() and
+                not (getattr(tokenizer, "name", None) == "GLMTokenizer" and
+                     hasattr(tokenizer, "build_chat_input")))
 
     def get_input_token_len(self, conversation: List[Dict[str, str]], add_generation_prompt = True,
                             enable_thinking = None, images: List = None, videos: List = None,
@@ -2369,11 +2352,10 @@ class model:
         multimodal_images = list(images or [])
         multimodal_videos = list(videos or [])
         if multimodal_images or multimodal_videos:
-            architecture = ""
-            try:
-                architecture = self.config["architectures"][0]
-            except:
-                architecture = ""
+            architecture = self._get_architecture()
+            if architecture == "Inkling2LoopForConditionalGeneration":
+                return self._inkling_image_prompt(self.trans_conversation(conversation), multimodal_images, multimodal_videos,
+                    add_generation_prompt, enable_thinking, tools, thinking_effort, tool_choice, chat_template_kwargs, count_only=True)
             if self._is_deepseek_v41():
                 if multimodal_videos:
                     raise ValueError("DeepSeek-V4.1 does not support video input.")
@@ -2492,7 +2474,7 @@ class model:
                     cached = self.text_input_token_cache.get(cache_key)
                     if cached is not None:
                         self.text_input_token_cache.move_to_end(cache_key)
-                        input_ids = list(cached)
+                        input_ids = cached
                     else:
                         pending = self.text_input_token_inflight.get(cache_key)
                         if pending is None:
@@ -2502,7 +2484,7 @@ class model:
                             owner = False
 
             if input_ids is None and not owner:
-                input_ids = list(pending.result())
+                input_ids = pending.result()
             elif input_ids is None:
                 try:
                     input_ids = apply_hf_chat_template(
@@ -2516,6 +2498,8 @@ class model:
                         thinking_effort = thinking_effort,
                         tool_choice = tool_choice,
                         chat_template_kwargs = chat_template_kwargs)
+                    # The cache, waiters and launch path only read these native C ints.
+                    input_ids = array('i', input_ids)
                 except BaseException as error:
                     if cache_key is not None:
                         with self.text_input_token_cache_lock:
@@ -2523,15 +2507,14 @@ class model:
                             pending.set_exception(error)
                     raise
                 if cache_key is not None:
-                    cached_input_ids = tuple(input_ids)
                     with self.text_input_token_cache_lock:
-                        self.text_input_token_cache[cache_key] = cached_input_ids
+                        self.text_input_token_cache[cache_key] = input_ids
                         self.text_input_token_cache.move_to_end(cache_key)
                         while (len(self.text_input_token_cache) >
                                self.text_input_token_cache_limit):
                             self.text_input_token_cache.popitem(last = False)
                         self.text_input_token_inflight.pop(cache_key, None)
-                        pending.set_result(cached_input_ids)
+                        pending.set_result(input_ids)
             # The OpenAI server asks for the prompt token count immediately
             # before launching the same request.  Keep that exact tokenization
             # for the launch path instead of rendering and tokenizing the chat
@@ -2545,7 +2528,7 @@ class model:
                 "thinking_effort": thinking_effort,
                 "tool_choice": copy.deepcopy(tool_choice),
                 "chat_template_kwargs": copy.deepcopy(chat_template_kwargs),
-                "input_ids": list(input_ids),
+                "input_ids": input_ids,
             }
             return len(input_ids)
         else:
@@ -2875,7 +2858,7 @@ class model:
                         chat_template_kwargs = None,
                         tool_call_constraint: Optional[Dict[str, Any]] = None,
                         clover_options: Optional[Dict[str, Any]] = None,
-                        session_key: Optional[str] = None):
+                        session_key: Optional[str] = None, _prepared_input_ids = None):
         session_bytes = (session_key or "").encode("utf-8")
         if len(session_bytes) > 512 or b"\0" in session_bytes:
             raise ValueError("session key must contain at most 512 UTF-8 bytes without NUL")
@@ -2906,7 +2889,7 @@ class model:
         self.thread_local_obj.pending_text_input_token_cache = None
         self._apply_tool_call_constraint_to_native(tool_call_constraint)
         conversation = None
-        if (isinstance(query, List)):
+        if _prepared_input_ids is None and isinstance(query, list):
             conversation = query
             conversation = self.trans_conversation(conversation)
 
@@ -2917,16 +2900,22 @@ class model:
         multimodal_images = list(images or [])
         multimodal_videos = list(videos or [])
         if (len(multimodal_images) > 0 or len(multimodal_videos) > 0):
-            architecture = ""
-            try:
-                architecture = self.config["architectures"][0]
-            except:
-                print("Error: can't detect architectures for this model.")
-                exit(0)
+            architecture = self._get_architecture()
+            if architecture == "Inkling2LoopForConditionalGeneration":
+                if conversation is None:
+                    conversation = self._build_messages(query, history)
+                ids, offsets = self._inkling_image_prompt(conversation, multimodal_images, multimodal_videos,
+                    add_generation_prompt, enable_thinking, tools, thinking_effort, tool_choice, chat_template_kwargs)
+                config, payload = image_payload(multimodal_images, offsets)
+                stops, stop_ids = self.stop_token_ctypes(stop_token_ids)
+                return fastllm_lib.launch_response_llm_model_multimodal(
+                    self.model, len(ids), ids,
+                    json.dumps(config).encode(), payload,
+                    max_length, min_length, do_sample, top_p, top_k, temperature, repeat_penalty,
+                    False, stops, stop_ids)
             if (architecture == "CogVLMForCausalLM"):
                 if (len(multimodal_videos) > 0):
-                    print("Error: CogVLM multimodal only supports images.")
-                    exit(0)
+                    raise ValueError("CogVLM does not support video input.")
                 image_channels = int(self.config["vision_config"]["in_channels"])
                 image_size = int(self.config["vision_config"]["image_size"])
                 configs = {
@@ -2983,10 +2972,11 @@ class model:
                 )
                 return handle
             elif (architecture == "Gemma4ForConditionalGeneration"):
+                if multimodal_videos:
+                    raise ValueError("Gemma4 does not support video input.")
                 tokenizer = self.hf_tokenizer
                 if tokenizer is None:
-                    print("Error: Gemma4 multimodal needs a Hugging Face tokenizer.")
-                    exit(0)
+                    raise ValueError("Gemma4 multimodal input requires a Hugging Face tokenizer.")
 
                 gemma_conversation = None
                 if (conversation != None and len(conversation) != 0):
@@ -3105,8 +3095,7 @@ class model:
                 )
                 return handle
             else:
-                print("Error: can't support architectures: " + architecture)
-                exit(0)
+                raise ValueError(f"{architecture or 'This model'} does not support image or video input.")
 
         if (self._can_apply_hf_chat_template() or
                 self._uses_hf_deepseek_v4_tokenizer()):
@@ -3119,7 +3108,10 @@ class model:
             if (not(history)):
                 history = [];
             can_reuse_token_count = False
-            if (type == "ChatGLM3"):
+            if _prepared_input_ids is not None:
+                input = _prepared_input_ids
+                can_reuse_token_count = True
+            elif (type == "ChatGLM3"):
                 input = tokenizer.build_chat_input(query, history=history)["input_ids"].reshape(-1).tolist()
             else:
                 prompt = ""
@@ -3188,7 +3180,10 @@ class model:
                 handle = self._launch_clover(input, max_length, min_length, do_sample, top_p,
                     top_k, temperature, repeat_penalty, stop_token_ids, clover_options)
             else:
-                handle = launch_text("launch_response_llm_model", self.model, len(input), (ctypes.c_int * len(input))(*input),
+                native_type = ctypes.c_int * len(input)
+                native_ids = (native_type.from_buffer(input) if isinstance(input, array) and input.typecode == 'i'
+                              else native_type(*input))
+                handle = launch_text("launch_response_llm_model", self.model, len(input), native_ids,
                                                             max_length, min_length, do_sample, top_p, top_k, temperature, repeat_penalty,
                                                             False, stop_token_len, stop_token_list)
             if (self.save_history):
@@ -3663,7 +3658,14 @@ class model:
         if error:
             raise ValueError(error.decode("utf-8", errors="replace"))
 
-    def warmup(self, *, pd_prefill=False):
+    def warmup(self, pd_prefill=False):
+        if isinstance(pd_prefill, dict):
+            plan = fastllm_lib.plan_pd_prefill_llm_model
+            plan.argtypes = [ctypes.c_int, ctypes.c_char_p]
+            plan.restype = ctypes.c_bool
+            if not plan(self.model, json.dumps(pd_prefill, allow_nan=False).encode()):
+                fastllm_lib.get_pd_error.restype = ctypes.c_char_p
+                raise ValueError(fastllm_lib.get_pd_error().decode())
         warmup = fastllm_lib.warmup_llm_model
         if pd_prefill:
             warmup = getattr(fastllm_lib, "warmup_pd_prefill_llm_model", warmup)
@@ -3680,9 +3682,16 @@ class model:
 
     def set_kvmem(self, *, enabled=True, max_tokens=32768, resident_tokens=8192,
                   sink_tokens=128, recent_tokens=2048, retrieval_tokens=4096,
-                  prefill_tokens=512, host_mib=8192, retrieval_interval=64):
+                  prefill_tokens=512, host_mib=8192, retrieval_interval=64, sliding_host_tokens=0):
         """Opt into host-backed KV before warmup.
 
+        Inkling keeps full global KV and bounded sliding KV in mapped host memory and caches
+        resident_tokens per request and layer on CUDA, sharded under TP. Target
+        KV can be FP16/BF16/FP32/FP8, draft KV is FP16. host_mib budgets all
+        requests and ranks. Target global layers retrieve scored history pages,
+        keeping their original positions. Local attention keeps its window.
+        sliding_host_tokens sets the requested retained history for sliding layers (0 uses their native window).
+        Draft attention follows its native rules.
         Qwen3/3.5 use sparse retrieval on one GPU, changing attention once the
         resident budget is exceeded. Qwen3.5 also supports DFlash/MTP.
         Qwen4/QSA in Hybrid execution mode keeps the original selection and stores
@@ -3710,14 +3719,22 @@ class model:
                   retrieval_tokens, prefill_tokens)
         if not isinstance(enabled, bool):
             raise TypeError("enabled must be bool")
-        if any(type(value) is not int or not 0 <= value <= 2147483647 for value in values):
+        if any(type(value) is not int or not 0 <= value <= 2147483647 for value in (*values, sliding_host_tokens)):
             raise ValueError("KVMem token budgets must be nonnegative 32-bit integers")
         if type(host_mib) is not int or not 0 < host_mib < (1 << 44):
             raise ValueError("host_mib must be a positive integer below 2**44")
         if type(retrieval_interval) is not int or not 1 <= retrieval_interval <= 2147483647:
             raise ValueError("retrieval_interval must be a positive 32-bit integer")
-        error = fastllm_lib.set_kvmem_llm_model(
-            self.model, enabled, *values, host_mib << 20, retrieval_interval)
+        params = (self.model, enabled, *values, host_mib << 20, retrieval_interval)
+        if hasattr(fastllm_lib, "set_kvmem_llm_model_v2"):
+            error = fastllm_lib.set_kvmem_llm_model_v2(*params, sliding_host_tokens)
+        else:
+            if self.get_type() == "inkling2_loop":
+                if enabled and sliding_host_tokens < max_tokens:
+                    raise ValueError("Bounded Inkling host KV requires an updated FastLLM library")
+            elif sliding_host_tokens:
+                raise ValueError("sliding_host_tokens is supported for Inkling KVMem")
+            error = fastllm_lib.set_kvmem_llm_model(*params)
         if error:
             raise ValueError(error.decode("utf-8", errors="replace"))
         self.kvmem_enabled = enabled

@@ -1,12 +1,17 @@
 #include "pd.h"
+#include "devices/cuda/cudaworkspace.h"
 #include "fastkv/host_cache.h"
 #include "json11.hpp"
 #include "models/basellm.h"
 #include <algorithm>
 #include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstring>
 #include <condition_variable>
 #include <deque>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <thread>
 #ifdef USE_CUDA
@@ -36,11 +41,51 @@ uint64_t TensorBytes(const Data &data) {
 constexpr uint32_t PDWireMagic = 0x32564450;
 // This probe negotiates a per-request cache-hit count after the reply's model metadata.
 constexpr uint32_t PDUsageProbe = 10, PDPrefillWithUsage = 9, PDShardPrefill = 11;
+constexpr uint32_t PDFirstTokenProbe = 12, PDFirstTokenPrefill = 13;
+
+// Only the effective first-step distribution crosses the wire. The grammar
+// state machine and its output history remain owned by the decode request.
+void WriteFirstTokenSampling(fastkv::Writer &writer, const GenerationConfig &cfg) {
+    writer.U32(cfg.do_sample);
+    writer.Ints({cfg.top_k});
+    for (float x : {cfg.temperature, cfg.top_p, cfg.repeat_penalty}) {
+        uint32_t bits;
+        std::memcpy(&bits, &x, sizeof(bits));
+        writer.U32(bits);
+    }
+    writer.Ints(cfg.tool_call_allowed_token_ids);
+    const auto &mask = cfg.tool_call_token_mask;
+    writer.U32(mask ? mask->size() : 0);
+    if (mask) for (uint32_t word : *mask) writer.U32(word);
+}
+
+GenerationConfig ReadFirstTokenSampling(fastkv::Reader &reader) {
+    GenerationConfig cfg;
+    const auto sample = reader.U32();
+    const auto top = reader.Ints(1);
+    Check(sample <= 1 && top.size() == 1, "invalid first-token sampler");
+    cfg.do_sample = sample; cfg.top_k = top.front();
+    for (float *out : {&cfg.temperature, &cfg.top_p, &cfg.repeat_penalty}) {
+        const uint32_t bits = reader.U32();
+        std::memcpy(out, &bits, sizeof(bits));
+        Check(std::isfinite(*out), "invalid first-token sampling value");
+    }
+    cfg.tool_call_allowed_token_ids = reader.Ints();
+    const uint32_t words = reader.U32();
+    Check(words <= (1u << 17) && words <= reader.Remaining() / 4, "invalid first-token mask");
+    if (words) {
+        auto mask = std::make_shared<std::vector<uint32_t>>(words);
+        for (auto &word : *mask) word = reader.U32();
+        cfg.tool_call_token_mask = std::move(mask);
+    }
+    return cfg;
+}
+
 template<class Receive>
-Receive WithoutPDUsageTrailer(Receive receive) {
-    return [receive = std::move(receive)](const fastkv::Bytes &metadata, const std::vector<size_t> &sizes) {
-        Check(metadata.size() >= sizeof(uint32_t), "missing PD cache usage");
-        return receive(fastkv::Bytes(metadata.begin(), metadata.end() - sizeof(uint32_t)), sizes);
+Receive WithoutPDUsageTrailer(Receive receive, size_t bytes) {
+    return [receive = std::move(receive), bytes](const fastkv::Bytes &metadata, const std::vector<size_t> &sizes) {
+        Check(metadata.size() >= bytes, "missing PD reply trailer");
+        return receive(fastkv::Bytes(metadata.begin(), metadata.end() - bytes), sizes);
     };
 }
 constexpr size_t PDTransferArenaBytes = size_t(64) << 20;
@@ -415,13 +460,17 @@ struct PDPending {
     std::shared_ptr<fastkv::Cancellation> cancellation = std::make_shared<fastkv::Cancellation>();
     int length = 0;
     size_t reservation = 0;
-    bool committed = false, reportUsage = false, sharded = false;
+    bool committed = false, reportUsage = false, sharded = false, firstToken = false;
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     ~PDPending() {
         cancellation->Cancel();
         for (const auto &probe : probeCancellations) if (probe) probe->Cancel();
     }
 };
+
+int ResponseContext::PDTransferLength() const {
+    return pdPending ? pdPending->length : int(allTokens.size()) - 1;
+}
 
 bool ResponseContext::HasPendingPD() const {
     return pdPending && !pdPending->committed;
@@ -437,6 +486,7 @@ bool ResponseContext::IsPDTransferPending() const {
 }
 
 struct PDRuntime {
+    std::vector<std::shared_ptr<CudaMemoryReservation>> prefillReservations;
     struct Workload {
         std::atomic<uint64_t> tokens{0}, restoreBytes{0};
         std::atomic<double> tokensPerSecond{10000};
@@ -446,12 +496,18 @@ struct PDRuntime {
         RequestMetadata metadata;
         std::promise<fastkv::Message> result;
         bool reportUsage = false;
+        std::optional<GenerationConfig> sampling;
+        int firstToken = -1;
         const basellm *shardAdapter = nullptr;
         void Reply(fastkv::Message state, uint32_t cachedTokens) {
             if (shardAdapter) state = shardAdapter->PDAlternateState(state);
             if (reportUsage) {
                 fastkv::Writer trailer;
                 trailer.bytes = std::move(state.metadata);
+                if (sampling) {
+                    Check(firstToken >= 0, "missing sampled first token");
+                    trailer.U32(firstToken);
+                }
                 trailer.U32(cachedTokens);
                 state.metadata = std::move(trailer.bytes);
             }
@@ -460,6 +516,23 @@ struct PDRuntime {
         std::shared_ptr<fastkv::Cancellation> cancellation;
         std::shared_ptr<void> groupAdmission;
         std::unique_ptr<ResponseContext> context;
+        std::unique_ptr<ResponseContext> preparedInput;
+        std::shared_ptr<void> preparationSlot;
+        bool ahead = false;
+        PDPrefillPagePlan pages;
+
+        std::unique_ptr<ResponseContext> MakeInputContext(const basellm &model) const {
+            auto ctx = std::make_unique<ResponseContext>();
+            ctx->Init(model.block_cnt, model.dataType, model.kvCacheDataType);
+            ctx->currentTokens = ctx->allTokens = input;
+            ctx->inputTokens = input.size();
+            ctx->requestMetadata = metadata;
+            ctx->generationConfig.top_k = 1;
+            ctx->generationConfig.output_token_limit = 1;
+            if (sampling) ctx->generationConfig = *sampling;
+            ctx->generationConfig.input_token_length = input.size() + (sampling ? 0 : 1);
+            return ctx;
+        }
         fastkv::HostCache::Hit hostHit;
         std::future<fastkv::Message> hostRestore;
         std::chrono::steady_clock::time_point restoreBegin;
@@ -467,8 +540,12 @@ struct PDRuntime {
         double prefixRecordMs = 0;
         std::function<fastkv::Message()> pack;
         int exportGroup = 0;
+        size_t publicationOrder = 0;
         std::atomic<bool> exportFinished{false};
         std::chrono::steady_clock::time_point exportQueued;
+        int affinity = -1;
+        uint64_t readyOrder = 0;
+        int branchEnd = 0;
         size_t reservation = 0;
         std::shared_ptr<Workload> work;
         size_t remaining = 0, restoreBytes = 0;
@@ -486,6 +563,9 @@ struct PDRuntime {
         std::chrono::steady_clock::time_point queued = std::chrono::steady_clock::now();
     };
     std::unique_ptr<fastkv::Service> service;
+    // Keep the last owner on the model lane. A cancelled receive may outlive
+    // its request while FastKV finishes DMA or destroys the exchange.
+    std::vector<std::shared_ptr<PDReceiveState>> receivers;
     std::unique_ptr<fastkv::Service> probes;
     std::unique_ptr<fastkv::PrefillRouter> router;
     std::unique_ptr<fastkv::SessionDirectory> sessions;
@@ -505,13 +585,20 @@ struct PDRuntime {
     }
     std::vector<std::string> peers;
     std::atomic<bool> stopping{false};
-    int chunk = 2048;
-    size_t tokenCapacity = 0, totalTokenCapacity = 0;
+    int chunk = 0;
+    size_t tokenCapacity = 0;
     std::unique_ptr<fastkv::Budget> slots;
     std::vector<std::unique_ptr<fastkv::Budget>> groupTokens;
-    std::shared_ptr<void> ReserveGroup(basellm &model, ResponseContext &context, size_t required) {
+    std::shared_ptr<void> ReserveGroup(basellm &model, ResponseContext &context, size_t required,
+                                       int preferred = -1) {
         std::vector<size_t> available;
         for (const auto &budget : groupTokens) available.push_back(tokenCapacity - budget->Used());
+        if (preferred >= 0 && preferred != model.PDRequestGroup(context)) {
+            std::vector<size_t> candidate(available.size(), 0);
+            candidate.at(preferred) = available.at(preferred);
+            if (model.SelectPDRequestGroup(context, candidate, required))
+                return groupTokens.at(model.PDRequestGroup(context))->Reserve(required);
+        }
         if (!model.SelectPDRequestGroup(context, available, required))
             throw fastkv::CapacityBusy("PD request group has no capacity");
         const int group = model.PDRequestGroup(context);
@@ -521,12 +608,16 @@ struct PDRuntime {
     std::unique_ptr<fastkv::PrefixCache> cache;
     std::unique_ptr<fastkv::HostCache> hostCache;
     std::unique_ptr<fastkv::BufferPool> exportPool;
+    std::unique_ptr<fastkv::Budget> preparationSlots;
     bool residentPrefix = false;
+    // Only read during a synchronous model forward, on the prefill execution lane.
+    std::unordered_map<const Data *, int> branchCheckpoints;
     std::mutex prefillMutex, prefillStopMutex;
     std::condition_variable prefillCV;
     std::deque<std::shared_ptr<PrefillRequest>> waiting;
     std::thread prefillThread;
     int batchRequests = 1, batchTokens = 1, targetRequests = 1, waitMs = 0;
+    int rankRequests = 1, rankTokens = 1;
 
     ~PDRuntime() {
         StopPrefill();
@@ -550,6 +641,14 @@ struct PDRuntime {
         }
         return cache ? cache->ProbeTokens(identity, input) : 0;
     }
+    fastkv::HostCache::Hit FindHostPrefix(const PrefillRequest &request) const {
+        // A KV checkpoint has no logits. Leave the final position for this request's sampler.
+        const size_t limit = request.sampling ? request.input.size() - 1 : request.input.size();
+        return hostCache->Find(identity, request.input, limit);
+    }
+    bool CanSampleFirstToken(const basellm &model) const {
+        return residentPrefix && model.SupportsPDFirstToken();
+    }
     double HostRestoreBytesPerSecond() const {
         const double measured = hostCache ? hostCache->RestoreBytesPerSecond() : 0;
         return measured > 0 ? std::max(1.0, measured) : 1e10;
@@ -562,23 +661,40 @@ struct PDRuntime {
     }
     std::future<fastkv::Message> Prefill(basellm &model, std::vector<int> input,
                                         std::shared_ptr<fastkv::Cancellation> cancellation, RequestMetadata metadata,
-                                        uint32_t kind) {
+                                        uint32_t kind, std::optional<GenerationConfig> sampling) {
         auto request = std::make_shared<PrefillRequest>();
         request->input = std::move(input);
         request->metadata = std::move(metadata);
-        request->reportUsage = kind == PDPrefillWithUsage || kind == PDShardPrefill;
+        request->sampling = std::move(sampling);
+        request->reportUsage = request->sampling.has_value() || kind == PDPrefillWithUsage || kind == PDShardPrefill;
         request->shardAdapter = kind == PDShardPrefill ? &model : nullptr;
         request->cancellation = std::move(cancellation);
         request->work = workload;
         // Keep the lease for the final DP placement. Charge the waiting queue
         // for the tier we expect to use, including a recomputed L1 tail.
-        if (hostCache) request->hostHit = hostCache->Find(identity, request->input);
+        if (hostCache) request->hostHit = FindHostPrefix(*request);
         size_t cached = 0;
         if (request->hostHit) {
             cached = CachedTokens(model, request->input, request->metadata.sessionKey);
             if (PreferHostPrefix(cached, request->hostHit, workload->tokensPerSecond.load(), HostRestoreBytesPerSecond())) {
                 cached = request->hostHit.Tokens();
                 request->SetRestoreBytes(request->hostHit.Bytes());
+            }
+        }
+        // RPC workers can prepare immutable input while the model lane runs the
+        // preceding batch. No cache lookup, page reservation or model hook is
+        // performed here; admission observes the latest published state.
+        if (preparationSlots && !request->cancellation->Cancelled()) {
+            try { request->preparationSlot = preparationSlots->Reserve(1); }
+            catch (const fastkv::CapacityBusy &) { }
+            if (request->preparationSlot) {
+                auto ctx = request->MakeInputContext(model);
+                ctx->prefillPreview = std::make_unique<PrefillPrefixPreview>();
+                auto &preview = *ctx->prefillPreview;
+                preview.Reset(request->input);
+                preview.Hashes(ResidentPageTokens());
+                preview.TokenHash(request->input.size());
+                request->preparedInput = std::move(ctx);
             }
         }
         request->SetRemaining(request->input.size() - cached);
@@ -592,6 +708,7 @@ struct PDRuntime {
         return result;
     }
     void RunPrefill(basellm &model);
+    std::function<void(const PDPrefillPageBuilder &, const std::atomic<bool> &, bool)> prepareNext;
     void FlushAnnouncements() {
         if (!probes) return;
         std::lock_guard<std::mutex> lock(announceMutex);
@@ -630,7 +747,7 @@ struct PDRuntime {
         a.complete.resize(peers.size()); a.attempts.resize(peers.size()); a.replies.resize(peers.size());
         for (size_t i = 0; i < peers.size(); ++i) a.complete[i] = pending.probeKinds[i] < 6;
     }
-    bool SelectPeer(PDPending &pending, bool verbose) {
+    bool SelectPeer(PDPending &pending, basellm &model, ResponseContext &context, bool verbose) {
         if (!pending.peer.empty()) return true;
         if (!pending.probes.empty()) {
             bool submissionBusy = false;
@@ -642,8 +759,10 @@ struct PDRuntime {
                         const auto reply = future.get();
                         Check(reply.buffers.empty(), "routing reply contains payload");
                         fastkv::Reader reader(reply.metadata);
-                        const auto kind = pending.probeKinds[i];
-                        Check(reader.U32() == kind, "invalid routing reply");
+                        const auto asked = pending.probeKinds[i];
+                        const auto kind = reader.U32();
+                        Check(kind == asked || (asked == PDFirstTokenProbe && kind == PDUsageProbe),
+                              "invalid routing reply");
                         auto &e = pending.estimates[i];
                         e.cachedTokens = reader.U64(); e.pendingTokens = reader.U64();
                         e.tokensPerSecond = reader.U64();
@@ -670,6 +789,7 @@ struct PDRuntime {
                             if (pending.shardedPeers.empty()) pending.shardedPeers.resize(peers.size());
                             pending.shardedPeers[i] = true;
                         }
+                        pending.probeKinds[i] = kind;
                         e.available = true; pending.probed[i] = true;
                     } catch (const std::exception &) {
                         if (pending.probeKinds[i] > 2)
@@ -716,11 +836,20 @@ struct PDRuntime {
             pending.placement = placement.owner == peers[chosen.peer] ? placement :
                 fastkv::SessionDirectory::Record{placement.version + 1, peers[chosen.peer]};
         }
-        pending.reportUsage = probeKind == PDUsageProbe;
+        pending.firstToken = probeKind == PDFirstTokenProbe;
+        pending.reportUsage = probeKind >= PDUsageProbe;
         pending.sharded = !pending.shardedPeers.empty() && pending.shardedPeers[chosen.peer];
         if (pending.reportUsage || (!pending.sessionKey.empty() && probeKind >= 4)) {
             pending.request.metadata[0] = pending.sharded ? PDShardPrefill : pending.reportUsage ? PDPrefillWithUsage : 3;
             fastkv::Writer suffix; suffix.String(pending.sessionKey);
+            if (pending.firstToken) {
+                pending.request.metadata[0] = PDFirstTokenPrefill;
+                suffix.U32(context.allTokens.back());
+                auto sampling = context.generationConfig;
+                model.PrepareToolCallConstraint(&context, sampling);
+                WriteFirstTokenSampling(suffix, sampling);
+                ++pending.length;
+            }
             pending.request.metadata.insert(pending.request.metadata.end(), suffix.bytes.begin(), suffix.bytes.end());
         }
         pending.peer = peers[chosen.peer]; pending.route = std::move(chosen.lease);
@@ -736,16 +865,151 @@ struct PDRuntime {
     }
 };
 
+namespace {
+// Completed FULL tables publish in FIFO order within each owner. The scheduler
+// checks the producer's ticket before admitting a row that can reuse its prefix.
+class PrefixPublicationLane {
+    using Request = std::shared_ptr<PDRuntime::PrefillRequest>;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<Request> queue;
+    size_t submitted = 0, completed = 0;
+    bool closing = false;
+    std::thread worker;
+
+public:
+    template <class Publish>
+    size_t Submit(const Request &request, const Publish &publish) {
+        if (!worker.joinable()) {
+            try {
+                worker = std::thread([this, publish] {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    for (;;) {
+                        cv.wait(lock, [&] { return closing || !queue.empty(); });
+                        if (queue.empty()) return;
+                        Request next = std::move(queue.front());
+                        queue.pop_front();
+                        lock.unlock();
+                        publish(next);
+                        lock.lock();
+                        ++completed;
+                        cv.notify_all();
+                    }
+                });
+            } catch (const std::system_error &) {
+                publish(request);
+                return 0;
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        queue.push_back(request);
+        cv.notify_all();
+        return ++submitted;
+    }
+
+    bool Published(size_t ticket) {
+        std::lock_guard<std::mutex> lock(mutex);
+        return completed >= ticket;
+    }
+
+    void Wait() {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [&] { return completed == submitted; });
+    }
+
+    ~PrefixPublicationLane() {
+        if (!worker.joinable()) return;
+        { std::lock_guard<std::mutex> lock(mutex); closing = true; }
+        cv.notify_all();
+        worker.join();
+    }
+};
+} // namespace
+
+int basellm::PDBranchCheckpointEnd(const Data &key) const {
+    if (!pdRuntime) return 0;
+    const auto it = pdRuntime->branchCheckpoints.find(&key);
+    return it == pdRuntime->branchCheckpoints.end() ? 0 : it->second;
+}
+
+bool PDPrefillPagePlan::Valid(int past) const {
+    for (const auto &table : tables) {
+        const auto &local = *table.cache;
+        if (!local.pagedKVCacheData->MatchesPinnedPrefix(local.pageIndex, past / local.pageLen,
+                                                         table.prefixGeneration)) return false;
+    }
+    return true;
+}
+
+void PDPrefillPagePlan::Trim(int end) {
+    for (const auto &table : tables) {
+        auto &local = *table.cache;
+        const size_t keep = (size_t(end) + local.pageLen - 1) / local.pageLen;
+        while (local.pageIndex.size() > keep) {
+            local.pagedKVCacheData->ReleasePageIndex(local.pageIndex.back());
+            local.pageIndex.pop_back();
+        }
+    }
+    *this = {};
+}
+
+void basellm::RunWithPDPrefillLookahead(const std::function<void()> &forward, const PDPrefillPageBuilder &build,
+                                       bool independentFullPublication) {
+    if (!pdRuntime || !pdRuntime->prepareNext) { forward(); return; }
+    std::atomic<bool> done{false};
+    auto &runtime = *pdRuntime;
+    auto prepare = std::move(runtime.prepareNext);
+    std::future<void> planner;
+    try { planner = std::async(std::launch::async, [&] { prepare(build, done, independentFullPublication); }); }
+    catch (const std::system_error &) {
+        forward();
+        return;
+    }
+    auto finish = [&] {
+        { std::lock_guard<std::mutex> lock(runtime.prefillMutex); done = true; }
+        runtime.prefillCV.notify_all();
+    };
+    try { forward(); }
+    catch (...) { finish(); planner.wait(); throw; }
+    finish();
+    planner.get();
+}
+
 void PDRuntime::RunPrefill(basellm &model) {
     using Request = std::shared_ptr<PrefillRequest>;
-    // Raw RPCs own no cache. Prepared contexts own the same immutable page
-    // references and private companion state as active contexts, but have not
-    // entered forward yet. Both use one token budget and one retirement path.
-    std::deque<Request> active, prepared, exporting;
-    size_t reserved = 0, preparedTokens = 0;
-    const size_t prepareBudget = totalTokenCapacity / 2;
+    struct RankQueue {
+        std::deque<Request> active, prepared;
+        size_t preparedTokens = 0;
+        std::weak_ptr<PrefillRequest> branchProducer;
+    };
+    const int groups = model.PDGroupCount();
+    std::vector<RankQueue> ranks(groups);
+    // The extra queue holds anonymous RPCs until the model resolves their prefix owner.
+    std::vector<std::deque<Request>> pending(groups + 1);
+    std::deque<Request> exporting;
+    size_t liveContexts = 0;
+    uint64_t readyOrder = 0;
+    size_t nextPending = 0;
+    int firstRank = 0;
+    const size_t prepareBudget = tokenCapacity / 2;
     const size_t page = ResidentPageTokens();
     const size_t contextLimit = std::max(batchRequests, model.maxBatch > 0 ? model.maxBatch : 1);
+    const size_t rankContextLimit = std::max(size_t(rankRequests), (contextLimit + groups - 1) / groups);
+    auto enqueueActive = [&](RankQueue &rank, const Request &request) {
+        rank.active.push_back(request);
+        request->readyOrder = ++readyOrder;
+    };
+    struct AdmissionBudget {
+        std::vector<int> rows, tokens;
+        int totalRows, totalTokens;
+        bool Fits(int group) const { return totalRows > 0 && totalTokens > 0 && rows[group] > 0 && tokens[group] > 0; }
+        int Charge(int group, int desired) {
+            const int count = std::min({desired, tokens[group], totalTokens});
+            --rows[group]; --totalRows; tokens[group] -= count; totalTokens -= count;
+            return count;
+        }
+    };
+    std::vector<Request> published;
     auto startHostRestore = [&](const Request &request) {
         auto placement = PDReceivePlacement(request->hostHit.Metadata(), request->hostHit.Payloads(), model.PDRequestDevices(*request->context));
         if (placement.empty()) placement.assign(request->hostHit.Payloads(), -1);
@@ -753,8 +1017,10 @@ void PDRuntime::RunPrefill(basellm &model) {
                                        request->cancellation);
     };
     auto releaseReservation = [&](const Request &request) {
-        reserved -= request->reservation;
+        if (request->reservation) --liveContexts;
         request->reservation = 0;
+        request->pages = {};
+        request->ahead = false;
         auto context = std::move(request->context);
         if (context) {
             context->isAbort = true;
@@ -767,6 +1033,10 @@ void PDRuntime::RunPrefill(basellm &model) {
         request->SetRemaining(0); request->SetRestoreBytes(0);
         releaseReservation(request);
     };
+    auto deferAdmission = [&](const Request &request, size_t lane) {
+        releaseReservation(request);
+        pending[lane].push_back(request);
+    };
     // Only the model lane retires contexts. The export lane owns no model
     // scheduler state and only sees completed, pinned requests.
     std::mutex exportMutex;
@@ -774,6 +1044,7 @@ void PDRuntime::RunPrefill(basellm &model) {
     std::deque<Request> readyToPack;
     std::thread exportThread;
     std::atomic<bool> closeExports{false};
+    uint64_t exportGeneration = 0; // protected by prefillMutex
     const auto cancelled = std::make_exception_ptr(std::runtime_error("FastKV PD: request cancelled"));
     auto recordPrefix = [&](const Request &request) {
         if (!residentPrefix) return;
@@ -865,17 +1136,52 @@ void PDRuntime::RunPrefill(basellm &model) {
                 it = pending.erase(it);
                 progressed = true;
             }
-            if (progressed) prefillCV.notify_one();
+            if (progressed) {
+                { std::lock_guard<std::mutex> lock(prefillMutex); ++exportGeneration; }
+                prefillCV.notify_one();
+            }
             else if (!pending.empty() && !stopping && !closeExports) {
                 try { exportPool->WaitForRelease(); }
                 catch (const std::runtime_error &) { return; } // StopPrefill closed the pool.
             }
         }
     };
-    auto startExport = [&](const Request &request) {
-        recordPrefix(request);
+    auto queuePack = [&](const Request &request) {
+        { std::lock_guard<std::mutex> lock(exportMutex); readyToPack.push_back(request); }
+        exportCV.notify_one();
+    };
+    auto publish = [&](const Request &request) {
+        try {
+            const auto begin = std::chrono::steady_clock::now();
+            request->context->PublishPagedCacheTables(&model);
+            request->prefixRecordMs += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - begin).count();
+            queuePack(request);
+        } catch (...) {
+            request->result.set_exception(std::current_exception());
+            request->exportFinished.store(true, std::memory_order_release);
+        }
+    };
+    std::vector<PrefixPublicationLane> lanes(std::min(groups, std::max(1, GetThreads())));
+    auto laneFor = [&](const Request &request) -> PrefixPublicationLane & {
+        return lanes[request->exportGroup % lanes.size()];
+    };
+    bool hasPublications = false;
+    auto finishPublication = [&] {
+        if (!hasPublications) return;
+        for (auto &lane : lanes) lane.Wait();
+        hasPublications = false;
+    };
+    auto startExport = [&](const Request &request, bool staged) {
+        if (staged) {
+            const auto begin = std::chrono::steady_clock::now();
+            if (model.DeferHistoryCacheRestore()) model.TryRecordResponseContext(request->context.get());
+            request->prefixRecordMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - begin).count();
+        } else recordPrefix(request);
         request->pack = model.PreparePDExport(*request->context);
         if (!request->pack) {
+            if (staged) request->context->PublishPagedCacheTables(&model);
             try {
                 complete(request, nullptr);
             } catch (const fastkv::CapacityBusy &) {
@@ -889,19 +1195,283 @@ void PDRuntime::RunPrefill(basellm &model) {
         if (!exportThread.joinable()) exportThread = std::thread(runExports);
         exporting.push_back(request);
         try {
-            std::lock_guard<std::mutex> lock(exportMutex);
-            readyToPack.push_back(request);
+            if (staged) {
+                request->publicationOrder = laneFor(request).Submit(request, publish);
+                if (request->publicationOrder) hasPublications = true;
+            } else queuePack(request);
         } catch (...) {
             exporting.pop_back();
             throw;
         }
-        exportCV.notify_one();
+    };
+    // The scheduling lane, including its joined lookahead, owns retirement.
+    // A background pass handles fully packed sources only. A legacy export
+    // that still needs transfer credit stays on the ordinary completion path.
+    auto reapExports = [&](bool retryPending) {
+        for (auto it = exporting.begin(); it != exporting.end();) {
+            const auto request = *it;
+            if (request->pack) {
+                if (request->exportFinished.load(std::memory_order_acquire)) {
+                    retire(request);
+                    it = exporting.erase(it);
+                } else ++it;
+                continue;
+            }
+            if (!retryPending) { ++it; continue; }
+            try {
+                if (request->cancellation->Cancelled()) std::rethrow_exception(cancelled);
+                complete(request, nullptr);
+            } catch (const fastkv::CapacityBusy &) { ++it; continue; }
+            catch (...) {
+                auto error = std::current_exception();
+                retire(request); request->result.set_exception(error);
+            }
+            it = exporting.erase(it);
+        }
+    };
+    auto drainInput = [&] {
+        std::lock_guard<std::mutex> queueLock(prefillMutex);
+        while (!waiting.empty()) {
+            const auto &request = waiting.front();
+            if (request->cancellation->Cancelled()) request->result.set_exception(cancelled);
+            else {
+                request->affinity = sessions->LocalGroup(request->metadata.sessionKey, groups, true);
+                const int lane = request->affinity < 0 ? groups : request->affinity;
+                pending[lane].push_back(request);
+            }
+            waiting.pop_front();
+        }
+    };
+    auto admit = [&](AdmissionBudget *budget) {
+        auto canPrepare = [&](size_t group, size_t count) {
+            const auto &rank = ranks[group];
+            const size_t candidates = rank.active.size() + rank.prepared.size();
+            if (budget && !budget->Fits(group)) return false;
+            return candidates < size_t(rankRequests) || (residentPrefix && candidates < rankContextLimit &&
+                rank.preparedTokens <= prepareBudget && count <= prepareBudget - rank.preparedTokens);
+        };
+        auto canAdmitFrom = [&](size_t lane, int affinity, size_t count) {
+            auto fits = [&](size_t group) {
+                return canPrepare(group, count) && count <= tokenCapacity - groupTokens[group]->Used();
+            };
+            if (affinity >= 0) return fits(affinity);
+            // A deferred anonymous request can still move if its owner's KV budget fills.
+            if (lane < ranks.size() && !canPrepare(lane, count)) return false;
+            for (size_t group = 0; group < ranks.size(); ++group)
+                if (fits(group)) return true;
+            return false;
+        };
+        auto fail = [&](const Request &request, std::exception_ptr error) {
+            if (budget && !request->cancellation->Cancelled()) {
+                try { std::rethrow_exception(error); }
+                catch (const CudaWorkspaceExhausted &) {
+                    const size_t lane = request->affinity < 0 ? groups : request->affinity;
+                    request->branchEnd = 0;
+                    for (auto &rank : ranks)
+                        if (rank.branchProducer.lock() == request) rank.branchProducer.reset();
+                    deferAdmission(request, lane);
+                    return;
+                } catch (...) {}
+            }
+            retire(request);
+            request->result.set_exception(error);
+        };
+        std::vector<size_t> toScan;
+        size_t outstanding = 0;
+        for (auto &queue : pending) {
+            for (auto it = queue.begin(); it != queue.end();) {
+                if ((*it)->cancellation->Cancelled()) {
+                    (*it)->result.set_exception(cancelled);
+                    it = queue.erase(it);
+                } else ++it;
+            }
+            toScan.push_back(queue.size());
+            outstanding += queue.size();
+        }
+        // Snapshot unfinished compute once per admission round. New entries
+        // join the estimate after cache restoration determines their actual work.
+        std::vector<size_t> queuedTokens;
+        if (outstanding && groups > 1 && model.prefillScheduling.balanceDP) {
+            queuedTokens.resize(groups);
+            for (int g = 0; g < groups; ++g)
+                for (const auto *queue : {&ranks[g].active, &ranks[g].prepared})
+                    for (const auto &item : *queue) queuedTokens[g] += item->remaining;
+        }
+        std::vector<PDResidentPrefixHints> prefixHints(residentPrefix && outstanding ? groups : 0);
+        struct RestoreJob {
+            Request request;
+            PDResidentRestore restore;
+            std::exception_ptr error;
+        };
+        std::vector<std::vector<RestoreJob>> restores(groups);
+        std::function<void(const std::function<void(int)> &)> runRestores;
+        // Visit known session owners in turn before allocating a context.
+        // A full rank or an oversized head cannot block another rank.
+        while (outstanding && liveContexts < contextLimit && !stopping) {
+            const size_t lane = nextPending;
+            nextPending = (nextPending + 1) % pending.size();
+            if (!toScan[lane]) continue;
+            --toScan[lane]; --outstanding;
+            auto &queue = pending[lane];
+            Request request = std::move(queue.front());
+            queue.pop_front();
+            const size_t count = std::min(tokenCapacity, ((request->input.size() + page - 1) / page) * page);
+            if (!canAdmitFrom(lane, request->affinity, count)) {
+                queue.push_back(request);
+                continue;
+            }
+            ++liveContexts;
+            request->reservation = count;
+            try {
+                if (request->cancellation->Cancelled()) std::rethrow_exception(cancelled);
+                const auto restoreBegin = std::chrono::steady_clock::now();
+                fastkv::PrefixCache::Hit hit;
+                if (cache) hit = cache->Find(identity, request->input, request->input.size());
+                if (hit.state && hit.tokens == request->input.size()) {
+                    retire(request);
+                    request->Reply(*hit.state, hit.tokens);
+                    continue;
+                }
+                request->context = request->preparedInput ? std::move(request->preparedInput) :
+                    request->MakeInputContext(model);
+                request->preparationSlot.reset();
+                auto &context = *request->context;
+                context.pdPrefillGroup = request->affinity;
+                model.OnResponseContextCreated(&context);
+                int preferred = -1;
+                if (request->affinity < 0 && !queuedTokens.empty()) {
+                    std::vector<size_t> available(groups);
+                    for (int g = 0; g < groups; ++g)
+                        if (canPrepare(g, count)) available[g] = tokenCapacity - groupTokens[g]->Used();
+                    const auto cached = model.QueryPagedPrefixCacheExtra(&context, int(request->input.size()));
+                    preferred = ChoosePDPrefillGroup(model.PDRequestGroup(context), available,
+                        count, queuedTokens, request->input.size(), std::max(0, cached));
+                }
+                try { request->groupAdmission = ReserveGroup(model, context, count, preferred); }
+                catch (const fastkv::CapacityBusy &) {
+                    deferAdmission(request, lane);
+                    continue;
+                }
+                const int owner = model.PDRequestGroup(context);
+                auto &rank = ranks.at(owner);
+                if (!canPrepare(owner, count)) {
+                    deferAdmission(request, owner);
+                    continue;
+                }
+                if (hostCache) {
+                    auto latest = FindHostPrefix(*request);
+                    if (latest.Tokens() > request->hostHit.Tokens()) request->hostHit = std::move(latest);
+                }
+                const size_t residentTokens = request->hostHit && residentPrefix
+                    ? model.PreviewPDResidentPrefix(request->input, model.PDRequestGroup(context)) : hit.tokens;
+                if (request->hostHit && PreferHostPrefix(residentTokens, request->hostHit,
+                        workload->tokensPerSecond.load(), HostRestoreBytesPerSecond())) {
+                    request->restoring = true; request->restoreBegin = restoreBegin;
+                    request->SetRestoreBytes(request->hostHit.Bytes());
+                    request->SetRemaining(request->input.size() - request->hostHit.Tokens());
+                    // Start the private copy before the next forward. A busy
+                    // cache retries from prepared; import remains on this lane.
+                    startHostRestore(request);
+                    rank.prepared.push_back(request); rank.preparedTokens += request->reservation;
+                    if (!queuedTokens.empty()) queuedTokens[owner] += request->remaining;
+                    continue;
+                }
+                request->SetRestoreBytes(0);
+                request->hostHit = {}; // only an actually restored parent may supply inherited bytes
+                if (residentPrefix) {
+                    int fullMatch;
+                    PDResidentRestore restore;
+                    if (!hit.state && !hostCache && groups > 1) {
+                        if (!context.prefillPreview) context.prefillPreview = std::make_unique<PrefillPrefixPreview>();
+                        context.prefillPreview->restore = &restore;
+                    }
+                    // The preview may be replaced if a host restore recycles pages.
+                    struct ClearRestore {
+                        ResponseContext &context;
+                        ~ClearRestore() { if (context.prefillPreview) context.prefillPreview->restore = nullptr; }
+                    } clear{context};
+                    context.preTokens = model.RestorePDResidentPrefix(&context, &fullMatch, &prefixHints[owner]);
+                    if (context.preTokens > 0 && restore.work) {
+                        if (!runRestores) runRestores = std::move(restore.runRanks);
+                        restores[owner].push_back({request, std::move(restore), {}});
+                    }
+                    // The ordinary end checkpoint already covers the last partial page.
+                    // Repair on demand, with at most one producer per attention group.
+                    if (context.preTokens == 0 && fullMatch > 0 && request->input.size() - fullMatch > page &&
+                        rank.branchProducer.expired() && !context.intParams.count("paged_prefix_restore_disabled")) {
+                        request->branchEnd = fullMatch;
+                        rank.branchProducer = request;
+                    }
+                    hit.tokens = context.preTokens;
+                }
+                if (hit.state) {
+                    context.allTokens.resize(hit.tokens);
+                    context.allTokens.push_back(0); // adapter validates the N-1 boundary
+                    model.ImportPDState(context, *hit.state);
+                    context.preTokens = hit.tokens;
+                    context.allTokens = request->input;
+                }
+                request->ahead = budget != nullptr;
+                if (budget) budget->Charge(owner, std::min<size_t>(chunk, request->input.size() - context.preTokens));
+                context.pdCachedInputTokens = context.preTokens;
+                request->SetRemaining(request->input.size() - context.preTokens);
+                if (model.verbose) {
+                    const auto stats = cache ? cache->Stats() : fastkv::PrefixCache::Statistics{};
+                    std::cout << "[FastKV PD] prefix_hit=" << hit.tokens << " prompt=" << request->input.size()
+                              << " cache_entries=" << stats.entries << " cache_bytes=" << stats.bytes
+                              << " cache_logical_bytes=" << stats.logicalBytes
+                              << " cache_evictions=" << stats.evictions
+                              << " resident_gpu=" << residentPrefix << " group=" << model.PDRequestGroup(context) << std::endl;
+                    std::cout << "[FastKV PD timing] restore_ms="
+                              << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - restoreBegin).count()
+                              << std::endl;
+                }
+                if (rank.active.size() < size_t(rankRequests)) enqueueActive(rank, request);
+                else {
+                    rank.prepared.push_back(request);
+                    rank.preparedTokens += request->reservation;
+                }
+                if (!queuedTokens.empty()) queuedTokens[owner] += request->remaining;
+            } catch (...) {
+                auto error = std::current_exception();
+                fail(request, error);
+            }
+        }
+        if (runRestores) {
+            // Each request and its source checkpoint stay alive through the
+            // owner-stream fence, including requests cancelled during restore.
+            try {
+                runRestores([&](int owner) {
+                    for (auto &job : restores.at(owner)) if (job.request->context) {
+                        try { job.restore.work(); }
+                        catch (...) { job.error = std::current_exception(); }
+                    }
+                });
+            } catch (...) {
+                const auto error = std::current_exception();
+                for (auto &jobs : restores) for (auto &job : jobs) job.error = error;
+            }
+            for (int g = 0; g < groups; ++g) for (auto &job : restores[g]) {
+                if (!job.error || !job.request->context) continue;
+                auto &rank = ranks[g];
+                for (auto *queue : {&rank.active, &rank.prepared}) {
+                    auto it = std::find(queue->begin(), queue->end(), job.request);
+                    if (it == queue->end()) continue;
+                    if (queue == &rank.prepared) rank.preparedTokens -= job.request->reservation;
+                    queue->erase(it);
+                    break;
+                }
+                fail(job.request, job.error);
+            }
+            restores.clear();
+        }
     };
     try {
         while (true) {
             {
                 std::unique_lock<std::mutex> lock(prefillMutex);
-                if (active.empty() && prepared.empty() && exporting.empty()) {
+                if (!liveContexts && std::all_of(pending.begin(), pending.end(),
+                        [](const auto &queue) { return queue.empty(); })) {
                     prefillCV.wait(lock, [&] { return stopping || !waiting.empty(); });
                     if (!stopping && waitMs > 0) {
                         const auto deadline = waiting.front()->queued + std::chrono::milliseconds(waitMs);
@@ -914,234 +1484,188 @@ void PDRuntime::RunPrefill(basellm &model) {
                     }
                 }
                 if (stopping) break;
-                for (auto it = waiting.begin(); it != waiting.end();) {
-                    if ((*it)->cancellation->Cancelled()) {
-                        (*it)->result.set_exception(cancelled);
-                        it = waiting.erase(it);
-                    } else ++it;
-                }
             }
             // The model lane owns context mutation and retirement.
             // RPC handlers return futures immediately; network workers never
             // wait for the model or hold forwardLocker.
             std::unique_lock<std::mutex> lock(model.forwardLocker);
-            // Completed contexts retain their pages and admission while waiting
-            // for a whole-message export reservation. Other requests can still
-            // forward; no owner worker waits on a transport buffer lease.
-            for (auto it = exporting.begin(); it != exporting.end();) {
-                const auto request = *it;
-                if (request->pack) {
-                    if (request->exportFinished.load(std::memory_order_acquire)) {
-                        retire(request);
-                        it = exporting.erase(it);
-                    } else ++it;
-                    continue;
+            drainInput();
+            reapExports(true);
+            bool deferredPublication = false;
+            for (auto &rank : ranks) for (auto *queue : {&rank.active, &rank.prepared}) {
+                for (auto it = queue->begin(); it != queue->end();) {
+                    const auto request = *it;
+                    if (request->cancellation->Cancelled() || (!request->ahead &&
+                        (!hasPublications || request->context->preTokens != request->context->pdCachedInputTokens))) {
+                        ++it; continue;
+                    }
+                    auto &ctx = *request->context;
+                    bool stale = !request->pages.Valid(ctx.preTokens);
+                    const size_t next = size_t(ctx.preTokens) + page;
+                    bool matchingSource = false;
+                    if (!stale && next < request->input.size()) for (const auto &previous : published) {
+                        if (request->affinity >= 0 && previous->publicationOrder &&
+                            previous->exportGroup != request->affinity) continue;
+                        if (previous->input.size() < next ||
+                            !std::equal(request->input.begin() + ctx.preTokens, request->input.begin() + next,
+                                        previous->input.begin() + ctx.preTokens) ||
+                            !std::equal(request->input.begin(), request->input.begin() + ctx.preTokens,
+                                        previous->input.begin())) continue;
+                        if (previous->publicationOrder && !laneFor(previous).Published(previous->publicationOrder)) {
+                            // Re-admit this row after its producer publishes. Other
+                            // ready rows can enter target while publication finishes.
+                            deferredPublication = stale = true;
+                            break;
+                        }
+                        matchingSource = true;
+                    }
+                    if (!stale && matchingSource)
+                        stale = model.PreviewPDResidentPrefix(request->input, request->affinity) > ctx.preTokens;
+                    if (!stale) { ++it; continue; }
+                    if (queue == &rank.prepared) rank.preparedTokens -= request->reservation;
+                    if (rank.branchProducer.lock() == request) rank.branchProducer.reset();
+                    request->branchEnd = 0;
+                    releaseReservation(request);
+                    pending[request->affinity < 0 ? groups : request->affinity].push_front(request);
+                    it = queue->erase(it);
                 }
-                try {
-                    if (request->cancellation->Cancelled()) std::rethrow_exception(cancelled);
-                    complete(request, nullptr);
-                } catch (const fastkv::CapacityBusy &) { ++it; continue; }
-                catch (...) {
-                    auto error = std::current_exception();
-                    retire(request); request->result.set_exception(error);
-                }
-                it = exporting.erase(it);
             }
+            published.clear();
             // Cancellation touches model state only on its execution lane,
             // between completed forward calls. The service drains the future.
-            for (auto it = active.begin(); it != active.end();) {
-                if ((*it)->cancellation->Cancelled()) {
-                    retire(*it);
-                    (*it)->result.set_exception(cancelled);
-                    it = active.erase(it);
-                } else ++it;
-            }
-            for (auto it = prepared.begin(); it != prepared.end();) {
-                if ((*it)->cancellation->Cancelled()) {
-                    preparedTokens -= (*it)->reservation;
-                    retire(*it);
-                    (*it)->result.set_exception(cancelled);
-                    it = prepared.erase(it);
-                } else ++it;
-            }
-            for (auto it = prepared.begin(); it != prepared.end();) {
-                const auto request = *it;
-                try {
-                    if (request->restoring) {
-                        if (!request->hostRestore.valid()) {
-                            if (!startHostRestore(request)) { ++it; continue; }
-                        }
-                        if (request->hostRestore.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++it; continue; }
-                        auto state = request->hostRestore.get();
-                        auto &context = *request->context;
-                        context.allTokens.resize(request->hostHit.Tokens()); context.allTokens.push_back(0);
-                        model.ImportPDState(context, state);
-                        context.preTokens = request->hostHit.Tokens(); context.allTokens = request->input;
-                        context.pdCachedInputTokens = context.preTokens;
-                        request->restoring = false; request->SetRestoreBytes(0);
-                        request->SetRemaining(request->input.size() - context.preTokens);
-                        if (model.verbose) {
-                            const auto stats = hostCache->Stats();
-                            std::cout << "[FastKV PD] prefix_hit=" << context.preTokens << " prompt=" << request->input.size()
-                                      << " cache_tier=l2 restore_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - request->restoreBegin).count()
-                                      << " bytes=" << request->hostHit.Bytes() << " cache_bytes=" << stats.bytes
-                                      << " entries=" << stats.entries << " d2h_bytes=" << stats.copiedToHost
-                                      << " reused_bytes=" << stats.reusedBytes << " group=" << model.PDRequestGroup(context) << std::endl;
-                        }
-                        if (size_t(context.preTokens) == request->input.size()) {
-                            const auto reservation = request->reservation;
-                            recordPrefix(request);
-                            complete(request, &state);
-                            preparedTokens -= reservation;
-                            it = prepared.erase(it);
-                            continue;
-                        }
-                    }
-                    if (int(active.size()) < batchRequests) {
-                        preparedTokens -= request->reservation;
-                        active.push_back(request); it = prepared.erase(it);
+            for (auto &rank : ranks) {
+                auto &active = rank.active, &prepared = rank.prepared;
+                auto &preparedTokens = rank.preparedTokens;
+                for (auto it = active.begin(); it != active.end();) {
+                    if ((*it)->cancellation->Cancelled()) {
+                        retire(*it);
+                        (*it)->result.set_exception(cancelled);
+                        it = active.erase(it);
                     } else ++it;
-                } catch (...) {
-                    const auto error = std::current_exception();
-                    // Never import partially restored state or silently continue
-                    // from a damaged checkpoint. Normal request cleanup owns it.
-                    preparedTokens -= request->reservation;
-                    retire(request); request->result.set_exception(error); it = prepared.erase(it);
+                }
+                for (auto it = prepared.begin(); it != prepared.end();) {
+                    const auto request = *it;
+                    try {
+                        if (request->cancellation->Cancelled()) std::rethrow_exception(cancelled);
+                        if (request->restoring) {
+                            if (!request->hostRestore.valid()) {
+                                if (!startHostRestore(request)) { ++it; continue; }
+                            }
+                            if (request->hostRestore.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++it; continue; }
+                            auto state = request->hostRestore.get();
+                            auto &context = *request->context;
+                            context.allTokens.resize(request->hostHit.Tokens()); context.allTokens.push_back(0);
+                            model.ImportPDState(context, state);
+                            context.preTokens = request->hostHit.Tokens(); context.allTokens = request->input;
+                            context.pdCachedInputTokens = context.preTokens;
+                            request->restoring = false; request->SetRestoreBytes(0);
+                            request->SetRemaining(request->input.size() - context.preTokens);
+                            if (model.verbose) {
+                                const auto stats = hostCache->Stats();
+                                std::cout << "[FastKV PD] prefix_hit=" << context.preTokens << " prompt=" << request->input.size()
+                                          << " cache_tier=l2 restore_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - request->restoreBegin).count()
+                                          << " bytes=" << request->hostHit.Bytes() << " cache_bytes=" << stats.bytes
+                                          << " entries=" << stats.entries << " d2h_bytes=" << stats.copiedToHost
+                                          << " reused_bytes=" << stats.reusedBytes << " group=" << model.PDRequestGroup(context) << std::endl;
+                            }
+                            if (size_t(context.preTokens) == request->input.size()) {
+                                const auto reservation = request->reservation;
+                                recordPrefix(request);
+                                complete(request, &state);
+                                preparedTokens -= reservation;
+                                it = prepared.erase(it);
+                                continue;
+                            }
+                        }
+                        if (int(active.size()) < rankRequests) {
+                            preparedTokens -= request->reservation;
+                            enqueueActive(rank, request); it = prepared.erase(it);
+                        } else ++it;
+                    } catch (...) {
+                        const auto error = std::current_exception();
+                        preparedTokens -= request->reservation;
+                        retire(request); request->result.set_exception(error); it = prepared.erase(it);
+                    }
                 }
             }
-            size_t scanned = 0;
-            { std::lock_guard<std::mutex> queueLock(prefillMutex); scanned = waiting.size(); }
-            for (; scanned > 0 && active.size() + prepared.size() + exporting.size() < contextLimit; --scanned) {
-                const bool lookahead = int(active.size()) >= batchRequests;
-                if (lookahead && !residentPrefix) break;
-                Request request;
-                {
-                    std::lock_guard<std::mutex> lock(prefillMutex);
-                    if (stopping || waiting.empty()) break;
-                    const size_t count = std::min(tokenCapacity,
-                        ((waiting.front()->input.size() + page - 1) / page) * page);
-                    // Reserve the FULL final prompt, not merely its cached
-                    // portion. This leaves room to finish every admitted
-                    // request and bounds queued retention independently.
-                    if (count > totalTokenCapacity - reserved ||
-                        (lookahead && (preparedTokens >= prepareBudget || count > prepareBudget - preparedTokens))) break;
-                    request = std::move(waiting.front()); waiting.pop_front();
-                    reserved += count;
-                    request->reservation = count;
-                }
-                try {
-                    if (request->cancellation->Cancelled()) std::rethrow_exception(cancelled);
-                    const auto restoreBegin = std::chrono::steady_clock::now();
-                    fastkv::PrefixCache::Hit hit;
-                    if (cache) hit = cache->Find(identity, request->input, request->input.size());
-                    if (hit.state && hit.tokens == request->input.size()) {
-                        retire(request);
-                        request->Reply(*hit.state, hit.tokens);
-                        continue;
-                    }
-                    request->context.reset(new ResponseContext);
-                    auto &context = *request->context;
-                    context.Init(model.block_cnt, model.dataType, model.kvCacheDataType);
-                    context.requestMetadata = request->metadata;
-                    context.pdPrefillGroup = sessions->LocalGroup(request->metadata.sessionKey, model.PDGroupCount(), true);
-                    context.currentTokens = context.allTokens = request->input;
-                    context.inputTokens = request->input.size();
-                    context.generationConfig.top_k = 1;
-                    context.generationConfig.output_token_limit = 1;
-                    context.generationConfig.input_token_length = request->input.size() + 1;
-                    model.OnResponseContextCreated(&context);
-                    try { request->groupAdmission = ReserveGroup(model, context, request->reservation); }
-                    catch (const fastkv::CapacityBusy &) {
-                        // Still queued: keep its estimated compute and restore work.
-                        releaseReservation(request);
-                        std::lock_guard<std::mutex> queueLock(prefillMutex);
-                        waiting.push_back(request);
-                        continue;
-                    }
-                    if (hostCache) {
-                        auto latest = hostCache->Find(identity, request->input);
-                        if (latest.Tokens() > request->hostHit.Tokens()) request->hostHit = std::move(latest);
-                    }
-                    const size_t residentTokens = request->hostHit && residentPrefix
-                        ? model.PreviewPDResidentPrefix(request->input, model.PDRequestGroup(context)) : hit.tokens;
-                    if (request->hostHit && PreferHostPrefix(residentTokens, request->hostHit,
-                            workload->tokensPerSecond.load(), HostRestoreBytesPerSecond())) {
-                        request->restoring = true; request->restoreBegin = restoreBegin;
-                        request->SetRestoreBytes(request->hostHit.Bytes());
-                        request->SetRemaining(request->input.size() - request->hostHit.Tokens());
-                        // Start the private copy before the next forward. A busy
-                        // cache retries from prepared; import remains on this lane.
-                        startHostRestore(request);
-                        prepared.push_back(request); preparedTokens += request->reservation;
-                        continue;
-                    }
-                    request->SetRestoreBytes(0);
-                    request->hostHit = {}; // only an actually restored parent may supply inherited bytes
-                    if (residentPrefix) {
-                        context.preTokens = model.RestorePDResidentPrefix(&context);
-                        hit.tokens = context.preTokens;
-                    }
-                    if (hit.state) {
-                        context.allTokens.resize(hit.tokens);
-                        context.allTokens.push_back(0); // adapter validates the N-1 boundary
-                        model.ImportPDState(context, *hit.state);
-                        context.preTokens = hit.tokens;
-                        context.allTokens = request->input;
-                    }
-                    context.pdCachedInputTokens = context.preTokens;
-                    request->SetRemaining(request->input.size() - context.preTokens);
-                    if (model.verbose) {
-                        const auto stats = cache ? cache->Stats() : fastkv::PrefixCache::Statistics{};
-                        std::cout << "[FastKV PD] prefix_hit=" << hit.tokens << " prompt=" << request->input.size()
-                                  << " cache_entries=" << stats.entries << " cache_bytes=" << stats.bytes
-                                  << " cache_logical_bytes=" << stats.logicalBytes
-                                  << " cache_evictions=" << stats.evictions
-                                  << " resident_gpu=" << residentPrefix << " group=" << model.PDRequestGroup(context) << std::endl;
-                        std::cout << "[FastKV PD timing] restore_ms="
-                                  << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - restoreBegin).count()
-                                  << std::endl;
-                    }
-                    if (lookahead) {
-                        prepared.push_back(request);
-                        preparedTokens += request->reservation;
-                    } else active.push_back(request);
-                } catch (...) {
-                    auto error = std::current_exception();
-                    retire(request);
-                    request->result.set_exception(error);
-                }
+            // Fresh admission must see every publication. If a dependent row
+            // was deferred, let any remaining ready row enter the target first.
+            const bool dispatchPrepared = hasPublications && (deferredPublication
+                ? std::any_of(ranks.begin(), ranks.end(), [](const RankQueue &rank) {
+                    return !rank.active.empty();
+                })
+                : std::all_of(ranks.begin(), ranks.end(), [&](const RankQueue &rank) {
+                    return rank.active.size() >= size_t(rankRequests);
+                }));
+            if (!dispatchPrepared) {
+                finishPublication();
+                admit(nullptr);
             }
-            if (active.empty()) {
+            // Cold requests can reach this queue before any peer publishes FULL KV.
+            // Only split a real, page-aligned fork visible in the next forward.
+            if (residentPrefix) for (auto &rank : ranks) {
+                if (rank.active.size() < 2 || !rank.branchProducer.expired()) continue;
+                const auto &producer = rank.active[0], &peer = rank.active[1];
+                if (producer->context->preTokens || peer->context->preTokens ||
+                    producer->context->intParams.count("paged_prefix_restore_disabled") ||
+                    peer->context->intParams.count("paged_prefix_restore_disabled")) continue;
+                const auto &a = producer->input, &b = peer->input;
+                const size_t limit = std::min({a.size(), b.size(), size_t(chunk), size_t(rankTokens)});
+                const size_t common = std::mismatch(a.begin(), a.begin() + limit, b.begin()).first - a.begin();
+                const size_t end = common / page * page;
+                if (!end || common == limit || std::min(a.size(), b.size()) - end <= page) continue;
+                producer->branchEnd = int(end);
+                rank.branchProducer = producer;
+            }
+            std::vector<Request> selected;
+            std::vector<int> lengths, sequences(groups), tokens(groups);
+            int budget = batchTokens;
+            while (budget > 0 && selected.size() < size_t(batchRequests)) {
+                int owner = -1;
+                for (int offset = 0; offset < groups; ++offset) {
+                    const int g = (firstRank + offset) % groups;
+                    if (size_t(sequences[g]) >= ranks[g].active.size() || tokens[g] >= rankTokens) continue;
+                    if (owner < 0) owner = g;
+                    else if (model.prefillScheduling.balanceDP) {
+                        if (tokens[g] < tokens[owner]) owner = g;
+                    } else if (ranks[g].active[sequences[g]]->readyOrder <
+                               ranks[owner].active[sequences[owner]]->readyOrder) owner = g;
+                }
+                if (owner < 0) break;
+                firstRank = (owner + 1) % groups;
+                const auto &request = ranks[owner].active[sequences[owner]++];
+                const int end = request->branchEnd ? request->branchEnd : int(request->input.size());
+                const int count = std::min({chunk, budget, rankTokens - tokens[owner],
+                    end - request->context->preTokens});
+                // Draft state can span multiple chunks leading up to this checkpoint.
+                if (request->branchEnd)
+                    branchCheckpoints.emplace(&request->context->pastKeyValues.front().first, end);
+                Check(count > 0, "empty prefill candidate");
+                selected.push_back(request);
+                lengths.push_back(count);
+                tokens[owner] += count;
+                budget -= count;
+            }
+            const int batch = selected.size();
+            if (!batch) {
                 lock.unlock();
                 std::unique_lock<std::mutex> queueLock(prefillMutex);
                 prefillCV.wait_for(queueLock, std::chrono::milliseconds(1));
                 continue;
             }
-
-            std::vector<Request> selected;
-            std::vector<int> lengths;
-            // Placement is fixed by the model's cache/session affinity. Plan
-            // across those owners, just like the ordinary prefill scheduler;
-            // FIFO RPC arrival order need not be balanced across DP groups.
-            const bool balanceDP = model.prefillScheduling.balanceDP;
-            const int groupBudget = std::max(1, batchTokens / std::max(1, model.GetPrefillBatchGroups()));
-            PrefillBatchQueue queue;
-            std::map<int, int> groupTokens;
-            for (int i = 0; i < (int)active.size(); ++i)
-                queue.Push(i, balanceDP ? model.GetPrefillBatchGroup(active[i]->context.get()) : 0);
-            int budget = batchTokens;
-            for (int index; budget && (index = queue.Pop()) >= 0;) {
-                const auto &request = active[index];
-                const int group = balanceDP ? model.GetPrefillBatchGroup(request->context.get()) : 0;
-                const int available = balanceDP ? groupBudget - groupTokens[group] : budget;
-                const int count = std::min({chunk, budget, available,
-                    int(request->input.size()) - request->context->preTokens});
-                if (count <= 0) continue;
-                selected.push_back(request); lengths.push_back(count); budget -= count;
-                groupTokens[group] += count;
-                queue.AddTokens(count);
+            for (int i = 0; i < batch; ++i) {
+                auto &request = *selected[i];
+                const int end = request.context->preTokens + lengths[i];
+                request.pages.Trim(end);
+                request.ahead = false;
             }
-            const int batch = selected.size();
+            for (int g = 0; g < groups; ++g) {
+                auto discard = [](const Request &r) {
+                    if (r->pages.context) r->pages.Trim(r->context->preTokens);
+                };
+                for (size_t i = sequences[g]; i < ranks[g].active.size(); ++i) discard(ranks[g].active[i]);
+                for (const auto &r : ranks[g].prepared) discard(r);
+            }
             std::vector<Data> ids(batch), masks(batch), positions(batch);
             std::vector<Data *> maskRefs, positionRefs;
             std::vector<std::pair<Data *, Data *>> past;
@@ -1149,6 +1673,7 @@ void PDRuntime::RunPrefill(basellm &model) {
             std::vector<float> packed;
             if (batch > 1)
                 packed.reserve(batchTokens - budget);
+            bool sampleFinalRows = false;
             for (int i = 0; i < batch; ++i) {
                 auto &context = *selected[i]->context;
                 const int start = context.preTokens, end = start + lengths[i];
@@ -1168,28 +1693,118 @@ void PDRuntime::RunPrefill(basellm &model) {
                 }
                 maskRefs.push_back(&masks[i]); positionRefs.push_back(&positions[i]);
                 configs.push_back(context.generationConfig);
+                const bool final = selected[i]->sampling && size_t(end) == selected[i]->input.size();
+                configs.back().prefill_chunk_remaining = final ? 0 : std::max(1, int(selected[i]->input.size()) - end);
+                sampleFinalRows |= final;
                 for (auto &kv : context.pastKeyValues) past.emplace_back(&kv.first, &kv.second);
             }
             struct Intermediate {
                 basellm &model;
                 bool previous;
-                explicit Intermediate(basellm &m) : model(m), previous(m.isIntermediateChunkedPrefill) {
-                    model.isIntermediateChunkedPrefill = true;
+                Intermediate(basellm &m, bool intermediate) : model(m), previous(m.isIntermediateChunkedPrefill) {
+                    model.isIntermediateChunkedPrefill = intermediate;
                 }
                 ~Intermediate() { model.isIntermediateChunkedPrefill = previous; }
-            } intermediate(model);
+            } intermediate(model, !sampleFinalRows);
+            struct ResetLookahead {
+                PDRuntime &runtime;
+                ~ResetLookahead() { runtime.prepareNext = {}; }
+            } reset{*this};
+            // Preserve the admission and cache-warming order while a burst
+            // ramps up. Use asynchronous retirement only on saturated forwards
+            // with existing resident prefixes and no new branch checkpoint.
+            bool publishInBackground = false;
+            const bool warmBatchFull = (batch == batchRequests || budget == 0) && branchCheckpoints.empty() &&
+                std::all_of(selected.begin(), selected.end(), [](const Request &row) {
+                    return row->context->pdCachedInputTokens > 0;
+                });
+            if (batch > 1 && residentPrefix && groups > 1 && !hostCache && !cache) {
+                prepareNext = [&](const PDPrefillPageBuilder &build, const std::atomic<bool> &done, bool independentFullPublication) {
+                    publishInBackground = independentFullPublication && warmBatchFull;
+                    // The target is free to compute; admission for its successor
+                    // sees all prefix publications from the previous batch.
+                    finishPublication();
+                    // The target owns only selected contexts until this callback joins.
+                    // Its pages and checkpoint destinations have already been reserved.
+                    AdmissionBudget next{std::vector<int>(groups, rankRequests),
+                        std::vector<int>(groups, rankTokens), batchRequests, batchTokens};
+                    for (int i = 0; i < batch; ++i) {
+                        const auto &req = selected[i];
+                        const int left = int(req->input.size()) - req->context->preTokens - lengths[i];
+                        const int g = model.PDRequestGroup(*req->context);
+                        if (left > 0 && next.Fits(g)) next.Charge(g, std::min(left, chunk));
+                    }
+                    std::vector<size_t> seen(groups);
+                    auto planRows = [&] {
+                        std::vector<std::vector<PDPrefillPagePlan *>> rows(groups);
+                        bool any = false;
+                        for (int g = 0; g < groups; ++g) {
+                            const auto &rank = ranks[g];
+                            const size_t active = rank.active.size() - sequences[g];
+                            while (seen[g] < active + rank.prepared.size() && next.Fits(g)) {
+                                const size_t i = seen[g]++;
+                                const auto &req = i < active ? rank.active[sequences[g] + i] : rank.prepared[i - active];
+                                if (req->cancellation->Cancelled() || req->restoring || !req->context) continue;
+                                auto &ctx = *req->context;
+                                const int count = next.Charge(g, std::min<int>(chunk, req->input.size() - ctx.preTokens));
+                                if (!ctx.preTokens || req->branchEnd || !count) continue;
+                                req->ahead = true;
+                                req->pages.context = &ctx;
+                                req->pages.end = ctx.preTokens + count;
+                                rows[g].push_back(&req->pages);
+                                any = true;
+                            }
+                        }
+                        if (any) build(rows, (rankTokens + int(page) - 1) / int(page) + rankRequests);
+                    };
+                    planRows(); // Existing candidates precede fresh RPCs, including continuing chunks.
+                    std::unique_lock<std::mutex> queueLock(prefillMutex);
+                    auto observedExports = exportGeneration;
+                    while (!done && !stopping) {
+                        queueLock.unlock();
+                        bool room = false;
+                        for (int g = 0; g < groups; ++g) room |= next.Fits(g);
+                        const bool admitInput = room && liveContexts < contextLimit;
+                        if (admitInput) {
+                            drainInput();
+                            auto available = next;
+                            admit(&available);
+                            planRows();
+                        } else {
+                            // Reclaim only after the next batch has filled its
+                            // budget. Returning grants must not expand this
+                            // lookahead's admission window or alter cold routing.
+                            if (room || !publishInBackground || exporting.empty()) break;
+                            reapExports(false);
+                            if (exporting.empty()) break;
+                        }
+                        queueLock.lock();
+                        prefillCV.wait(queueLock, [&] {
+                            return done || stopping || (admitInput && !waiting.empty()) ||
+                                (!admitInput && exportGeneration != observedExports);
+                        });
+                        observedExports = exportGeneration;
+                    }
+                };
+            }
             const auto begin = std::chrono::steady_clock::now();
             LastTokensManager last(batch, 0);
+            std::vector<int> sampled;
             if (batch == 1) {
-                model.Forward(ids[0], masks[0], positions[0], selected[0]->context->pastKeyValues,
-                              configs[0], last, nullptr);
+                sampled = {model.Forward(ids[0], masks[0], positions[0], selected[0]->context->pastKeyValues,
+                              configs[0], last, nullptr)};
             } else {
                 Data inputIds(FLOAT32, {1, int(packed.size())}, packed);
                 if (model.use_new_engine) {
                     if (model.CanUseGPUForward())
-                        model.ForwardGPU(batch, inputIds, maskRefs, positionRefs, lengths, past, configs, last);
-                    else model.ForwardV2(batch, inputIds, maskRefs, positionRefs, lengths, past, configs, last);
-                } else model.ForwardBatch(batch, inputIds, maskRefs, positionRefs, lengths, past, configs, last);
+                        sampled = model.ForwardGPU(batch, inputIds, maskRefs, positionRefs, lengths, past, configs, last);
+                    else sampled = model.ForwardV2(batch, inputIds, maskRefs, positionRefs, lengths, past, configs, last);
+                } else sampled = model.ForwardBatch(batch, inputIds, maskRefs, positionRefs, lengths, past, configs, last);
+            }
+            if (sampleFinalRows) {
+                Check(sampled.size() == selected.size(), "invalid PD first-token batch");
+                for (size_t i = 0; i < selected.size(); ++i)
+                    if (configs[i].prefill_chunk_remaining == 0) selected[i]->firstToken = sampled[i];
             }
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
             if (seconds > 0) workload->tokensPerSecond.store(
@@ -1197,16 +1812,28 @@ void PDRuntime::RunPrefill(basellm &model) {
             if (model.verbose) {
                 size_t queued;
                 { std::lock_guard<std::mutex> lock(prefillMutex); queued = waiting.size(); }
+                size_t activeCount = 0, preparedCount = 0, preparedTokens = 0, reserved = 0;
+                for (const auto &credits : groupTokens) reserved += credits->Used();
+                for (const auto &rank : ranks) {
+                    activeCount += rank.active.size(); preparedCount += rank.prepared.size();
+                    preparedTokens += rank.preparedTokens;
+                }
+                for (const auto &queue : pending) queued += queue.size();
                 std::cout << "[FastKV PD] prefill_batch=" << batch << " tokens=" << batchTokens - budget
                           << " forward_ms=" << seconds * 1000
-                          << " active=" << active.size() << " prepared=" << prepared.size()
+                          << " active=" << activeCount << " prepared=" << preparedCount
                           << " exporting=" << exporting.size()
                           << " queued=" << queued << " reserved_tokens=" << reserved
                           << " prepared_tokens=" << preparedTokens << std::endl;
             }
+            finishPublication(); // also covers a forward without the lookahead callback
+            const bool stageFull = publishInBackground &&
+                std::any_of(ranks.begin(), ranks.end(), [](const RankQueue &rank) { return !rank.prepared.empty(); });
+            std::vector<Request> repairedBranches;
             for (int i = 0; i < batch; ++i) {
                 auto request = selected[i];
-                active.erase(std::find(active.begin(), active.end(), request));
+                auto &rank = ranks[model.PDRequestGroup(*request->context)];
+                rank.active.pop_front();
                 request->context->preTokens += lengths[i];
                 request->SetRemaining(request->input.size() - request->context->preTokens);
                 if (request->cancellation->Cancelled()) {
@@ -1214,22 +1841,62 @@ void PDRuntime::RunPrefill(basellm &model) {
                     request->result.set_exception(cancelled);
                     continue;
                 }
+                if (request->branchEnd && request->context->preTokens == request->branchEnd) {
+                    request->branchEnd = 0;
+                    rank.branchProducer.reset();
+                    // Peers publish FULL pages through their ordinary completion
+                    // path. Adding a window must not rebind their page chains.
+                    model.TryRecordResponseContext(request->context.get());
+                    published.push_back(request);
+                    repairedBranches.push_back(request);
+                }
                 if (size_t(request->context->preTokens) != request->input.size()) {
-                    active.push_back(request); // round-robin chunks, no long-request monopolization
+                    enqueueActive(rank, request); // round-robin chunks, no long-request monopolization
                     continue;
                 }
                 try {
-                    startExport(request);
+                    startExport(request, stageFull);
+                    if (residentPrefix && groups > 1) published.push_back(request);
                 } catch (...) {
                     auto error = std::current_exception();
                     retire(request);
                     request->result.set_exception(error);
                 }
             }
+            branchCheckpoints.clear();
+            // A published window changes the budget only for matching requests that
+            // have not forwarded yet. Readmit to release any shorter restored state.
+            for (const auto &source : repairedBranches) {
+                const int owner = model.PDRequestGroup(*source->context);
+                auto &rank = ranks[owner];
+                const int length = source->context->preTokens;
+                if (model.PreviewPDResidentPrefix(source->input, owner) < length) continue;
+                std::deque<Request> retry;
+                for (auto *queue : {&rank.active, &rank.prepared}) {
+                    for (auto it = queue->begin(); it != queue->end();) {
+                        const auto &r = *it;
+                        const auto &ctx = *r->context;
+                        if (r->restoring || r->hostHit || ctx.preTokens != ctx.pdCachedInputTokens ||
+                            ctx.preTokens >= length || r->input.size() <= size_t(length) ||
+                            !std::equal(source->input.begin(), source->input.begin() + length, r->input.begin())) {
+                            ++it;
+                            continue;
+                        }
+                        if (queue == &rank.prepared) rank.preparedTokens -= r->reservation;
+                        releaseReservation(r);
+                        r->affinity = owner;
+                        retry.push_back(r);
+                        it = queue->erase(it);
+                    }
+                }
+                pending[owner].insert(pending[owner].begin(), retry.begin(), retry.end());
+            }
         }
         throw std::runtime_error("FastKV PD: prefill cancelled by shutdown");
     } catch (...) {
         const auto error = std::current_exception();
+        // Drain publications before destroying the export lane or retiring sources.
+        lanes.clear();
         {
             std::lock_guard<std::mutex> lock(exportMutex);
             closeExports = true;
@@ -1243,14 +1910,14 @@ void PDRuntime::RunPrefill(basellm &model) {
             waiting.clear();
         }
         std::lock_guard<std::mutex> lock(model.forwardLocker);
-        for (const auto &request : active) {
-            retire(request);
-            request->result.set_exception(error);
-        }
-        for (const auto &request : prepared) {
-            retire(request);
-            request->result.set_exception(error);
-        }
+        for (const auto &queue : pending)
+            for (const auto &request : queue) request->result.set_exception(error);
+        for (const auto &rank : ranks)
+            for (const auto *queue : {&rank.active, &rank.prepared})
+                for (const auto &request : *queue) {
+                    retire(request);
+                    request->result.set_exception(error);
+                }
         for (const auto &request : exporting) {
             retire(request);
             if (!request->exportFinished) request->result.set_exception(error);
@@ -1298,7 +1965,36 @@ void basellm::StopPD() {
         pdRuntime->StopPrefill();
         if (pdRuntime->probes) pdRuntime->probes->Stop();
         pdRuntime->service->Stop();
+        std::lock_guard<std::mutex> lock(forwardLocker);
+        pdRuntime->receivers.clear();
     }
+}
+
+PDPrefillLimits basellm::GetPDPrefillLimits(const json11::Json &config) {
+    PDPrefillLimits limits{};
+    limits.chunk = config["chunk_tokens"].is_number() ? config["chunk_tokens"].int_value() : 2048;
+    Check(limits.chunk > 0 && limits.chunk <= max_positions, "invalid prefill chunk size");
+    const int concurrent = maxBatch > 0 ? maxBatch : 1;
+    const bool batching = SupportsPrefillBatching() && canDoBatchForward;
+    limits.batchRequests = batching ? concurrent : 1;
+    if (prefillBatchPolicy.maxRequests > 0)
+        limits.batchRequests = std::min(limits.batchRequests, prefillBatchPolicy.maxRequests);
+    limits.batchTokens = batching ? std::max(limits.chunk, GetBatchedPrefillTokenLimit()) : limits.chunk;
+    if (batching && prefillBatchPolicy.targetTokens > 0)
+        limits.batchTokens = std::min(limits.batchTokens, prefillBatchPolicy.targetTokens);
+    auto rankLimit = [&](const char *key, int fallback) {
+        if (!config.object_items().count(key)) return fallback;
+        const auto &value = config[key];
+        const double n = value.number_value();
+        if (!value.is_number() || n < 1 || n > INT_MAX || n != int(n))
+            throw std::invalid_argument(std::string(key) + " must be a positive 32-bit integer");
+        return int(n);
+    };
+    limits.workspaceLimitMiB = rankLimit("max_workspace_mib_per_rank", 0);
+    limits.rankRequests = rankLimit("max_requests_per_rank", limits.batchRequests);
+    limits.rankTokens = rankLimit("max_new_tokens_per_rank", prefillScheduling.balanceDP ?
+        std::max(1, limits.batchTokens / PDGroupCount()) : limits.batchTokens);
+    return limits;
 }
 
 void basellm::ConfigurePD(const json11::Json &config) {
@@ -1318,6 +2014,8 @@ void basellm::ConfigurePD(const json11::Json &config) {
     Check(!UseModelSpecificScheduler(), "PD requires a supported common scheduler");
     Check(!kvMemConfig.enabled || (runtime->role == "decode" && SupportsPDKvMemDecode()),
           "KVMem PD requires a supported decode adapter; prefill must use GPU KV");
+    Check(runtime->role == "prefill" || !config.object_items().count("max_workspace_mib_per_rank"),
+          "max_workspace_mib_per_rank is only valid for prefill");
     const int concurrent = maxBatch > 0 ? maxBatch : 1;
     runtime->sessionCapacity = size_t(concurrent) * 4;
     runtime->sessions.reset(new fastkv::SessionDirectory(runtime->sessionCapacity));
@@ -1328,7 +2026,6 @@ void basellm::ConfigurePD(const json11::Json &config) {
     const int groups = PDGroupCount();
     Check(groups > 0 && runtime->tokenCapacity > 0 &&
           size_t(groups) <= SIZE_MAX / runtime->tokenCapacity, "invalid PD group capacity");
-    runtime->totalTokenCapacity = runtime->tokenCapacity * groups;
     for (int group = 0; group < groups; ++group)
         runtime->groupTokens.emplace_back(new fastkv::Budget(runtime->tokenCapacity, "PD group token budget"));
     fastkv::Options options;
@@ -1428,9 +2125,6 @@ void basellm::ConfigurePD(const json11::Json &config) {
         }
         runtime->slots.reset(new fastkv::Budget(concurrent, "decode request slots"));
     } else {
-        if (config["chunk_tokens"].is_number())
-            runtime->chunk = config["chunk_tokens"].int_value();
-        Check(runtime->chunk > 0 && runtime->chunk <= max_positions, "invalid prefill chunk size");
         auto cacheLimit = [&](const char *key, int64_t fallback) -> int64_t {
             const auto &value = config[key];
             if (value.is_null()) return fallback;
@@ -1466,11 +2160,18 @@ void basellm::ConfigurePD(const json11::Json &config) {
     try {
         if (runtime->role == "prefill") {
             Check(!config["listen"].string_value().empty(), "prefill listen endpoint is required");
+            const auto limits = GetPDPrefillLimits(config);
+            runtime->chunk = limits.chunk;
+            runtime->batchRequests = limits.batchRequests;
+            runtime->batchTokens = limits.batchTokens;
+            runtime->rankRequests = limits.rankRequests;
+            runtime->rankTokens = limits.rankTokens;
+            if (runtime->residentPrefix && limits.batchRequests > 1)
+                runtime->preparationSlots = std::make_unique<fastkv::Budget>(limits.batchRequests, "prefill input preparation");
+            runtime->prefillReservations = ActivatePDPrefillMemory(limits);
+            Check(!limits.workspaceLimitMiB || !runtime->prefillReservations.empty(),
+                "max_workspace_mib_per_rank requires a warmed GPU Naive attention-DP prefill worker without draft");
             const bool batching = SupportsPrefillBatching() && canDoBatchForward;
-            runtime->batchRequests = batching ? concurrent : 1;
-            if (prefillBatchPolicy.maxRequests > 0)
-                runtime->batchRequests = std::min(runtime->batchRequests, prefillBatchPolicy.maxRequests);
-            runtime->batchTokens = batching ? std::max(runtime->chunk, GetBatchedPrefillTokenLimit()) : runtime->chunk;
             runtime->targetRequests = prefillBatchPolicy.targetRequests > 0 ?
                 std::min(runtime->batchRequests, prefillBatchPolicy.targetRequests) : runtime->batchRequests;
             runtime->waitMs = batching ? prefillBatchPolicy.maxWaitMs : 0;
@@ -1481,25 +2182,33 @@ void basellm::ConfigurePD(const json11::Json &config) {
                 fastkv::Reader reader(request.metadata);
                 const auto kind = reader.U32();
                 const auto requested = reader.String();
-                Check((kind == 1 || kind == 3 || kind == PDPrefillWithUsage || kind == PDShardPrefill) &&
+                Check((kind == 1 || kind == 3 || kind == PDPrefillWithUsage || kind == PDShardPrefill || kind == PDFirstTokenPrefill) &&
                       raw->Accepts(requested) && ((kind == PDShardPrefill) == (requested != raw->identity)),
                       "incompatible checkpoint or state layout");
                 auto tokens = reader.Ints(size_t(max_positions));
                 RequestMetadata metadata;
                 if (kind != 1) metadata.sessionKey = reader.String(512);
+                std::optional<GenerationConfig> sampling;
+                if (kind == PDFirstTokenPrefill) {
+                    Check(raw->CanSampleFirstToken(*this), "sampled PD handoff unsupported");
+                    const auto last = reader.U32();
+                    Check(last <= INT_MAX, "invalid final prompt token");
+                    tokens.push_back(last);
+                    sampling = ReadFirstTokenSampling(reader);
+                }
                 reader.End();
                 Check(request.buffers.empty() && !tokens.empty() && tokens.size() < size_t(max_positions),
                       "invalid prefill request");
                 Check(tokens.size() <= raw->tokenCapacity, "prompt exceeds the prefill token pool");
-                return raw->Prefill(*this, std::move(tokens), std::move(cancellation), std::move(metadata), kind);
+                return raw->Prefill(*this, std::move(tokens), std::move(cancellation), std::move(metadata), kind, std::move(sampling));
             }, [this, raw = runtime.get()](const fastkv::Message &request, fastkv::Message &reply) {
                 if (request.metadata.size() < 4) return false;
                 fastkv::Reader reader(request.metadata);
-                const auto kind = reader.U32();
-                if (kind != 2 && kind != 4 && kind != 6 && kind != 7 && kind != 8 && kind != PDUsageProbe) return false;
+                auto kind = reader.U32();
+                if (kind != 2 && kind != 4 && kind != 6 && kind != 7 && kind != 8 && kind != PDUsageProbe && kind != PDFirstTokenProbe) return false;
                 const auto requested = reader.String();
-                // Only the usage probe can negotiate a sharded response.
-                Check(requested == raw->identity || ((kind == PDUsageProbe || kind == 7) && raw->Accepts(requested)),
+                Check(requested == raw->identity ||
+                      ((kind == PDUsageProbe || kind == PDFirstTokenProbe || kind == 7) && raw->Accepts(requested)),
                       "incompatible routing identity");
                 if (kind == 7) {
                     const auto session = reader.String(512);
@@ -1517,6 +2226,12 @@ void basellm::ConfigurePD(const json11::Json &config) {
                 const auto session = kind >= 6 ? reader.String(512) : std::string(); reader.End();
                 Check(!tokens.empty() && tokens.size() < size_t(max_positions), "invalid routing prompt");
                 Check(tokens.size() <= raw->tokenCapacity, "prompt exceeds routing peer capacity");
+                // Return the usable mode and route estimate in the same reply.
+                // A layout or capacity limit is an ordinary routing decision.
+                if (kind == PDFirstTokenProbe) {
+                    const bool fits = tokens.size() < raw->tokenCapacity && tokens.size() + 1 < size_t(max_positions);
+                    if (requested != raw->identity || !raw->CanSampleFirstToken(*this) || !fits) kind = PDUsageProbe;
+                }
                 fastkv::Writer writer;
                 const size_t resident = raw->CachedTokens(*this, tokens, session);
                 const auto forwardRate = uint64_t(std::max(1.0, raw->workload->tokensPerSecond.load()));
@@ -1581,7 +2296,9 @@ void basellm::BeginPD(ResponseContext *context) {
     pending->probes.resize(pdRuntime->peers.size());
     pending->probeCancellations.resize(pdRuntime->peers.size());
     pending->probed.resize(pdRuntime->peers.size(), false);
-    pending->probeKinds.resize(pdRuntime->peers.size(), PDUsageProbe);
+    const auto &config = context->generationConfig;
+    const bool canSample = SupportsPDFirstToken() && !config.output_logits && config.output_token_least <= 0;
+    pending->probeKinds.resize(pdRuntime->peers.size(), canSample ? PDFirstTokenProbe : PDUsageProbe);
     for (auto &e : pending->estimates) e.available = false;
     pending->request.metadata = std::move(writer.bytes);
     context->pdPending = std::move(pending);
@@ -1589,6 +2306,7 @@ void basellm::BeginPD(ResponseContext *context) {
 
 void basellm::PreparePendingPD(ResponseContext *context) {
     auto pending = context->pdPending;
+    if (pdRuntime->stopping) return;
     // Admission precedes P work and receive allocation. Waiting requests
     // do not consume model pages or block the scheduler on a network call.
     try {
@@ -1599,10 +2317,11 @@ void basellm::PreparePendingPD(ResponseContext *context) {
             context->pdAdmission = admission;
             pending->admission = std::move(admission);
         }
-        if (!pdRuntime->SelectPeer(*pending, verbose)) return;
+        if (!pdRuntime->SelectPeer(*pending, *this, *context, verbose)) return;
         if (!pending->receiver) {
             const auto begin = std::chrono::steady_clock::now();
             pending->receiver = PreparePDReceive(*context);
+            if (pending->receiver) pdRuntime->receivers.push_back(pending->receiver);
             if (pending->receiver && verbose) std::cout << "[FastKV PD timing] receive_prepare_ms="
                 << std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count()
                 << std::endl;
@@ -1613,13 +2332,13 @@ void basellm::PreparePendingPD(ResponseContext *context) {
             target = [receiver = pending->receiver](const fastkv::Bytes &metadata, const std::vector<size_t> &sizes) {
                 return receiver->Targets(metadata, sizes);
             };
-            if (pending->reportUsage) target = WithoutPDUsageTrailer(std::move(target));
+            if (pending->reportUsage) target = WithoutPDUsageTrailer(std::move(target), pending->firstToken ? 8 : 4);
         } else {
             placement = [devices = PDRequestDevices(*context)](const fastkv::Bytes &metadata,
                                                                 const std::vector<size_t> &sizes) {
                 return PDReceivePlacement(metadata, sizes.size(), devices);
             };
-            if (pending->reportUsage) placement = WithoutPDUsageTrailer(std::move(placement));
+            if (pending->reportUsage) placement = WithoutPDUsageTrailer(std::move(placement), pending->firstToken ? 8 : 4);
         }
         // Transient transport pressure must preserve the prompt for retry.
         // The Exchange also holds admission until cancellation/I/O drains.
@@ -1638,8 +2357,29 @@ void basellm::PreparePendingPD(ResponseContext *context) {
     }
 }
 
-bool basellm::PollPD(ResponseContext *context) {
+void basellm::FlushPDAnnouncements() {
     if (pdRuntime) pdRuntime->FlushAnnouncements();
+}
+
+bool basellm::ReapPDReceivers() {
+    if (!IsPDDecode()) return false;
+    std::lock_guard<std::mutex> lock(forwardLocker);
+    auto &receivers = pdRuntime->receivers;
+    receivers.erase(std::remove_if(receivers.begin(), receivers.end(), [](const auto &receiver) {
+        if (receiver.use_count() != 1) return false;
+        receiver->Recycle();
+        return true;
+    }), receivers.end());
+    return !receivers.empty();
+}
+
+bool basellm::PollPD(ResponseContext *context) {
+    ReapPDReceivers();
+    FlushPDAnnouncements();
+    return PollPendingPD(context, 0);
+}
+
+bool basellm::PollPendingPD(ResponseContext *context, int maxTotalLens) {
     if (!context->pdPending)
         return true;
     auto pending = context->pdPending;
@@ -1654,7 +2394,7 @@ bool basellm::PollPD(ResponseContext *context) {
         return false;
     try {
         auto state = pending->result.get();
-        int cachedTokens = -1;
+        int cachedTokens = -1, firstToken = -1;
         if (pending->reportUsage) {
             Check(state.metadata.size() >= sizeof(uint32_t), "missing PD cache usage");
             const size_t size = state.metadata.size() - sizeof(uint32_t);
@@ -1662,6 +2402,13 @@ bool basellm::PollPD(ResponseContext *context) {
             Check(count <= uint32_t(pending->length), "invalid PD cached token count");
             cachedTokens = int(count);
             state.metadata.resize(size);
+            if (pending->firstToken) {
+                Check(size >= 4, "missing sampled PD first token");
+                const auto token = fastkv::Reader(state.metadata.data() + size - 4, 4).U32();
+                Check(token <= INT_MAX, "invalid sampled PD token");
+                firstToken = int(token);
+                state.metadata.resize(size - 4);
+            }
         }
         pending->route.reset();
         std::lock_guard<std::mutex> lock(forwardLocker);
@@ -1678,9 +2425,9 @@ bool basellm::PollPD(ResponseContext *context) {
             << " kv_d2h_bytes=" << fastkv::Buffer::Traffic().deviceToHost
             << " kv_h2d_bytes=" << fastkv::Buffer::Traffic().hostToDevice << std::endl;
         context->preTokens = pending->length;
-        context->currentTokens = {context->allTokens.back()};
+        if (!pending->firstToken) context->currentTokens = {context->allTokens.back()};
         context->intParams = {
-            {"promptLen", context->inputTokens}, {"index", -1}, {"add_special_tokens", 0}};
+            {"promptLen", context->inputTokens}, {"index", pending->firstToken ? 0 : -1}, {"add_special_tokens", 0}};
         if (verbose) {
             double ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pending->start)
@@ -1692,6 +2439,7 @@ bool basellm::PollPD(ResponseContext *context) {
                       << " handoff_ms=" << ms << std::endl;
         }
         pending->committed = true;
+        if (pending->firstToken) CommitGeneratedToken(*context, firstToken, maxTotalLens);
         pdRuntime->CommitPlacement(*pending);
         pdRuntime->FlushAnnouncements();
     } catch (const std::exception &error) {

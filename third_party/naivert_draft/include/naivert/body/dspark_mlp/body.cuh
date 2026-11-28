@@ -105,7 +105,9 @@ template<int Chunks = 1, bool Compact = false> struct MlpRowsBody {
   static_assert(Chunks == 1 || Chunks == 2 || Chunks == 4);
   static constexpr bool kLocalNorm = Chunks == 1 && !Compact;
   static constexpr int kMlpWindow = 8 * Chunks;
-  static constexpr int kDownAccumFloats = 8 * kColsPerCtaD4 * kMlpWindow;
+  // Two 16-row down tiles reuse the warp partials on Hopper's four-request path.
+  static constexpr int kDownChunks = Compact && Chunks == 4 ? 2 : Chunks;
+  static constexpr int kDownAccumFloats = 8 * kColsPerCtaD4 * (8 * kDownChunks);
   static constexpr int kMlpBaseSmem = kLocalNorm ?
       kMlpWindow * kMlpInputStride * 2 + (kMlpWindow * 16 + kMlpWarps * 128 * Chunks) * 4 :
       kMlpWindow * kMlpDownStride * 2 + (kDownAccumFloats + kMlpWindow * kDownStageStride) * 4;
@@ -244,7 +246,10 @@ template<int Chunks = 1, bool Compact = false> struct MlpRowsBody {
       for (int i = tid; i < kMlpWindow*kColsPerCtaD4; i += kMlpThreads) stage[(i/kColsPerCtaD4)*kDownStageStride+i%kColsPerCtaD4]=0.0f;
       __syncthreads();
     } else {
-      mlp_down_tile(sh, weight, down_partials, stage);
+#pragma unroll
+      for (int first = 0; first < Chunks; first += kDownChunks)
+        mlp_down_tile(sh + first * 8 * kMlpDownStride, weight, down_partials,
+                      stage + first * 8 * kDownStageStride);
     }
     if (tid < kMlpWindow * kColsPerCtaD4 / 8) __pipeline_wait_prior(0);
     __syncthreads();

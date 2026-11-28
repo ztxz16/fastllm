@@ -3,16 +3,60 @@
 // BFloat16 Linear: 小规模时使用自定义 GEMV kernel，大规模时使用 cublas (仿照 fastllm-linear-fp16.cu)
 //
 
+#include "devices/cuda/fastllm-cuda-pdl.cuh"
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda-linear-output.h"
 #include "fastllm-bf16-lt.cuh"
+#ifndef USE_ROCM
+#include "devices/cuda/fastllm-cuda-launch.cuh"
+#endif
 #include <stdexcept>
 #include "../fastllm-hybrid-prefill.cuh"
 
 #ifdef __CUDACC__
 #include <cuda_bf16.h>
 #endif
+
+#ifndef FASTLLM_HAS_BF16_MMA_SM120
+const FastllmBf16MmaProjections *FastllmCudaGetBf16MmaProjections() { return nullptr; }
+#endif
+
+bool FastllmCudaBf16ProjectionGemm(const void *input, const void *weight, void *output,
+                                   int rows, int width, int columns, int groups) {
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 11000
+    if (!input || !weight || !output || rows <= 0 || width <= 0 || columns <= 0 || groups <= 0) return false;
+    auto handle = getFastllmCublasFp32ReductionHandle();
+    if (!handle) return false;
+    const float alpha = 1.f, beta = 0.f;
+    cublasStatus_t status;
+    if (groups == 1) {
+        status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, columns, rows, width,
+            &alpha, weight, CUDA_R_16BF, width, input, CUDA_R_16BF, width, &beta,
+            output, CUDA_R_16BF, columns, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    } else {
+        status = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, columns, rows, width,
+            &alpha, weight, CUDA_R_16BF, width, int64_t(columns) * width,
+            input, CUDA_R_16BF, width, int64_t(rows) * width, &beta,
+            output, CUDA_R_16BF, columns, int64_t(rows) * columns, groups,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    }
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) return false;
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("BF16 projection GEMM failed (cuBLAS status " + std::to_string(status) + ")");
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool FastllmCudaBf16HeuristicGemm(const void *input, const void *weight, void *output,
+                                   int rows, int width, int columns) {
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 11000
+    if (fastllm_bf16_lt::Matmul(input, weight, output, rows, width, columns, CUDA_R_16BF, 0, true)) return true;
+#endif
+    return FastllmCudaBf16ProjectionGemm(input, weight, output, rows, width, columns, 1);
+}
 
 FastllmCudaLinearGraphScope::FastllmCudaLinearGraphScope(std::shared_ptr<void> &workspace) {
     if (!workspace) workspace = fastllm_bf16_lt::CreateSerialGraphWorkspace();
@@ -41,8 +85,8 @@ typedef union __align__(16) _union_bf16_8 {
     __nv_bfloat162 out2[4];
 } union_bf16_8;
 
-template <int THREAD_PER_BLOCK, int PART, bool GRID_BATCH = false>
-__global__ void FastllmGemvBf16Bf16Kernel2MultiRow(__nv_bfloat16 *A, __nv_bfloat16 *B, __nv_bfloat16 *C, __nv_bfloat16 *bias, int m, int k) {
+template <int THREAD_PER_BLOCK, int PART, bool GRID_BATCH = false, bool Pdl = false, class Output = __nv_bfloat16>
+__global__ void FastllmGemvBf16Bf16Kernel2MultiRow(__nv_bfloat16 *A, __nv_bfloat16 *B, Output *C, __nv_bfloat16 *bias, int m, int k) {
     __shared__ float sdata[PART][THREAD_PER_BLOCK];
     unsigned int tid = threadIdx.x;
     // Large exact batches use grid.y for independent rows. Small batches
@@ -62,11 +106,26 @@ __global__ void FastllmGemvBf16Bf16Kernel2MultiRow(__nv_bfloat16 *A, __nv_bfloat
     for (int x = 0; x < PART; x++) sdata[x][tid] = 0;
 
     const __nv_bfloat16 *baseB = B + p * m;
-
+    uint4 weights[2];
+    if constexpr (Pdl && PART == 7) {
+        static_assert(!GRID_BATCH);
+#pragma unroll
+        for (int tile = 0; tile < 2; ++tile) {
+            const int col = (tile * THREAD_PER_BLOCK + tid) * 8;
+            if (m % 8 == 0 && col < m) weights[tile] = fastllm::cuda_pdl::ReadWeight(baseB + col);
+        }
+        fastllm::cuda_pdl::Wait();
+    }
+#ifndef USE_ROCM
+    if constexpr (Pdl && PART == 1) fastllm::cuda_launch::DependencyStart();
+#endif
     if (m % 8 == 0) {
 #pragma unroll
         for (int i = tid * 8; i < m; i += THREAD_PER_BLOCK * 8) {
-            regB.in = *reinterpret_cast<const uint4 *>(baseB + i);
+            if constexpr (Pdl && PART == 7) {
+                const int tile = i / (THREAD_PER_BLOCK * 8);
+                regB.in = tile < 2 ? weights[tile] : *reinterpret_cast<const uint4 *>(baseB + i);
+            } else regB.in = *reinterpret_cast<const uint4 *>(baseB + i);
 #pragma unroll
             for (int x = 0; x < PART; x++) {
                 regA.in = *reinterpret_cast<const uint4 *>(A + x * m + i);
@@ -149,14 +208,59 @@ __global__ void FastllmGemvBf16Bf16Kernel2MultiRow(__nv_bfloat16 *A, __nv_bfloat
         if (bias != nullptr) {
 #pragma unroll
             for (int x = 0; x < PART; x++)
-                C[p + k * x] = __float2bfloat16_rn(sdata[x][0] + __bfloat162float(bias[p]));
+                C[p + k * x] = Output(sdata[x][0] + __bfloat162float(bias[p]));
         } else {
 #pragma unroll
             for (int x = 0; x < PART; x++)
-                C[p + k * x] = __float2bfloat16_rn(sdata[x][0]);
+                C[p + k * x] = Output(sdata[x][0]);
         }
     }
     __syncthreads();
+}
+
+#ifndef USE_ROCM
+void *FastllmCudaV41IndexHeadGemvKernel() {
+    return (void *)FastllmGemvBf16Bf16Kernel2MultiRow<256, 6>;
+}
+#endif
+
+// Selected during model initialization, outside CUDA graph capture.
+template<class Output>
+static FastllmBf16MmaProjections::Project GetPdlBf16Gemv() {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    cudaFuncAttributes attributes{};
+    if (cudaFuncGetAttributes(&attributes, FastllmGemvBf16Bf16Kernel2MultiRow<256, 1, false, true, Output>) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    if (attributes.ptxVersion >= 90 && attributes.binaryVersion >= 90)
+        return [](const void *input, const void *weight, void *output, int rows, int width, int columns) {
+            if (rows != 1 || width <= 256 || width > 4096 || width % 8 || columns < 1 ||
+                ((reinterpret_cast<uintptr_t>(weight) | reinterpret_cast<uintptr_t>(input)) & 15)) return false;
+            cudaLaunchAttribute attr{};
+            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t config{};
+            config.gridDim = columns;
+            config.blockDim = 256;
+            config.stream = cudaStreamPerThread;
+            config.attrs = &attr;
+            config.numAttrs = 1;
+            auto status = cudaLaunchKernelEx(&config, FastllmGemvBf16Bf16Kernel2MultiRow<256, 1, false, true, Output>,
+                (__nv_bfloat16 *)input, (__nv_bfloat16 *)weight, (Output *)output, (__nv_bfloat16 *)nullptr, width, columns);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+            return true;
+        };
+#endif
+    return nullptr;
+}
+
+FastllmBf16MmaProjections::Project FastllmCudaGetPdlBf16Gemv() {
+    return GetPdlBf16Gemv<__nv_bfloat16>();
+}
+
+FastllmBf16MmaProjections::Project FastllmCudaGetPdlBf16FloatGemv() {
+    return GetPdlBf16Gemv<float>();
 }
 
 // The scalar reference has 256 leaves. Each leaf sums two eight-product
@@ -170,28 +274,42 @@ __device__ __forceinline__ void FastllmBf16HeadAdd(float &value, float &correcti
 
 // One 64-thread group per vocabulary row. A lane owns four reference leaves
 // spaced 64 apart. Keep their partials in registers and share every weight
-// load across all eight requests. Only the 64-to-32 stage needs shared memory.
-__global__ void FastllmBf16DecodeHead8(const __nv_bfloat16 *__restrict__ input,
-        const __nv_bfloat16 *__restrict__ weight, __nv_bfloat16 *__restrict__ output, int vocab) {
-    constexpr int width = 4096, batch = 8;
+// load across the input rows. Only the 64-to-32 stage needs shared memory.
+template <int FixedWidth, int batch, bool Tail = false, bool Pdl = false, bool Capped = false>
+__device__ __forceinline__ void FastllmBf16ExactTile(const __nv_bfloat16 *__restrict__ input,
+        const __nv_bfloat16 *__restrict__ weight, std::conditional_t<Capped, float, __nv_bfloat16> *__restrict__ output, int vocab,
+        int runtimeWidth, int firstColumn, int live = batch, float cap = 0.f) {
+    const int width = FixedWidth ? FixedWidth : runtimeWidth;
     const int lane = threadIdx.x % 64, group = threadIdx.x / 64;
-    const int column = blockIdx.x * 2 + group;
+    const int column = firstColumn + group;
     const __nv_bfloat16 *row = weight + size_t(column) * width;
+#ifndef USE_ROCM
+    if constexpr (Pdl && batch == 1) fastllm::cuda_launch::DependencyStart();
+#endif
+    uint4 firstWeight;
+    if constexpr (Pdl && batch != 1) {
+        if (lane * 8 < width) firstWeight = fastllm::cuda_pdl::ReadWeight(row + lane * 8);
+        fastllm::cuda_pdl::Wait();
+    }
     float sums[4][batch], corrections[4][batch] = {};
     #pragma unroll
     for (int leaf = 0; leaf < 4; ++leaf) {
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            const int offset = half * (width / 2) + (lane + 64 * leaf) * 8;
+            const int offset = half * 2048 + (lane + 64 * leaf) * 8;
+            if constexpr (FixedWidth != 4096)
+                if (offset >= width) continue;
             union_bf16_8 w;
-            w.in = *reinterpret_cast<const uint4 *>(row + offset);
+            if constexpr (Pdl && batch != 1) {
+                w.in = (leaf == 0 && half == 0) ? firstWeight : *reinterpret_cast<const uint4 *>(row + offset);
+            } else w.in = *reinterpret_cast<const uint4 *>(row + offset);
             float wfp32[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) wfp32[i] = __bfloat162float(w.out[i]);
             #pragma unroll
             for (int b = 0; b < batch; ++b) {
                 union_bf16_8 x;
-                x.in = *reinterpret_cast<const uint4 *>(input + b * width + offset);
+                x.in = *reinterpret_cast<const uint4 *>(input + (Tail ? min(b, live - 1) : b) * width + offset);
                 float partial = 0.0f;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i)
@@ -218,9 +336,148 @@ __global__ void FastllmBf16DecodeHead8(const __nv_bfloat16 *__restrict__ input,
             #pragma unroll
             for (int step = 16; step; step >>= 1)
                 FastllmBf16HeadAdd(value, correction, __shfl_down_sync(0xffffffffu, value, step));
-            if (lane == 0) output[size_t(b) * vocab + column] = __float2bfloat16_rn(value);
+            if (lane == 0 && (!Tail || b < live)) {
+                const auto rounded = __float2bfloat16_rn(value);
+                if constexpr (Capped) output[column] = cap * tanhf(__bfloat162float(rounded) / cap);
+                else output[size_t(b) * vocab + column] = rounded;
+            }
         }
     }
+}
+
+template <int FixedWidth, int batch, bool Tail = false, bool Early = false>
+__global__ void FastllmBf16ExactProjection(const __nv_bfloat16 *input, const __nv_bfloat16 *weight,
+        __nv_bfloat16 *output, int vocab, int width = FixedWidth, int live = batch) {
+    FastllmBf16ExactTile<FixedWidth, batch, Tail, Early>(input + size_t(blockIdx.y) * batch * width, weight,
+        output + size_t(blockIdx.y) * batch * vocab, vocab, width, blockIdx.x * 2, live);
+}
+
+// Packed weights can project separate Q, K and V activations in one grid.
+// Each group retains its own row pitch, including when Q is wider than K/V.
+struct FastllmBf16ProjectionInputs {
+    const __nv_bfloat16 *x[3];
+    int ends[3];
+};
+
+template <int Batch, int FixedWidth = 0>
+__global__ void FastllmBf16GroupedProjection(FastllmBf16ProjectionInputs inputs,
+        const __nv_bfloat16 *weight, __nv_bfloat16 *output, int rows, int width, int firstRow) {
+    const int column = blockIdx.x * 2;
+    const int group = (column >= inputs.ends[0]) + (column >= inputs.ends[1]);
+    const int begin = group ? inputs.ends[group - 1] : 0;
+    const int columns = inputs.ends[group] - begin;
+    const int row = firstRow + blockIdx.y * Batch;
+    FastllmBf16ExactTile<FixedWidth, Batch>(inputs.x[group] + size_t(row) * width, weight + size_t(begin) * width,
+        output + size_t(begin) * rows + size_t(row) * columns, columns, width, column - begin);
+}
+
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+// One-row QKV segments and the vocabulary head retain the BF16 GEMV reduction
+// and its final BF16 rounding. Adjacent columns share one CTA.
+template<bool Capped>
+__global__ void FastllmBf16PdlProjection(FastllmBf16ProjectionInputs in, const __nv_bfloat16 *weight,
+        std::conditional_t<Capped, float, __nv_bfloat16> *out, float cap) {
+    const int column = blockIdx.x * 2;
+    const int group = Capped ? 0 : (column >= in.ends[0]) + (column >= in.ends[1]);
+    FastllmBf16ExactTile<2304, 1, false, true, Capped>(in.x[group], weight, out,
+        in.ends[2], 2304, column, 1, cap);
+}
+#endif
+
+bool FastllmCudaBf16PdlProjection(const void *q, const void *k, const void *v, const void *weights,
+        void *out, int width, int qEnd, int kEnd, int columns, float cap) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    if (width != 2304 || qEnd <= 0 || kEnd < qEnd || columns < kEnd ||
+        ((qEnd | kEnd | columns) & 1) ||
+        ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) |
+          reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(weights)) & 15)) return false;
+    const FastllmBf16ProjectionInputs in{{static_cast<const __nv_bfloat16 *>(q),
+        static_cast<const __nv_bfloat16 *>(k), static_cast<const __nv_bfloat16 *>(v)}, {qEnd, kEnd, columns}};
+    const auto *w = static_cast<const __nv_bfloat16 *>(weights);
+    if (cap > 0.f)
+        return fastllm::cuda_launch::Launch<FastllmBf16PdlProjection<true>>(
+            columns / 2, 128, 0, cudaStreamPerThread, in, w, static_cast<float *>(out), cap);
+    return fastllm::cuda_launch::Launch<FastllmBf16PdlProjection<false>>(
+        columns / 2, 128, 0, cudaStreamPerThread, in, w, static_cast<__nv_bfloat16 *>(out), 0.f);
+#else
+    return false;
+#endif
+}
+
+#include "devices/cuda/fastllm-bf16-warp-dot.cuh"
+
+struct FastllmBf16ProjectionFork {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t inputReady = nullptr, outputReady = nullptr;
+    ~FastllmBf16ProjectionFork() {
+        if (inputReady) cudaEventDestroy(inputReady);
+        if (outputReady) cudaEventDestroy(outputReady);
+        if (stream) cudaStreamDestroy(stream);
+    }
+};
+
+bool FastllmCudaBf16ParallelProjection(const void *input, const void *weight, void *output,
+        int rows, int width, int columns, std::shared_ptr<FastllmBf16ProjectionFork> &storage, const std::function<void()> &siblings) {
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 11000
+    using namespace fastllm_bf16_lt;
+    int device;
+    cudaStreamCaptureStatus capture;
+    CheckCuda(cudaGetDevice(&device));
+    CheckCuda(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
+    auto *state = GetState(device, capture != cudaStreamCaptureStatusNone, false);
+    if (!state) return false;
+    const Key key{rows, columns, width, Alignment(weight), Alignment(input), Alignment(output), CUDA_R_16BF, 0};
+    auto it = state->plans.find(key);
+    if (it == state->plans.end() || !it->second->valid) return false;
+    auto &p = *it->second;
+    cublasLtMatmulHeuristicResult_t checked{};
+    if (!CheckBlas(cublasLtMatmulAlgoCheck(state->handle, p.op, p.a, p.b, p.c, p.c, &p.algo, &checked)) ||
+        checked.state != CUBLAS_STATUS_SUCCESS || checked.workspaceSize != 0) return false;
+    if (!storage) {
+        if (capture != cudaStreamCaptureStatusNone) return false;
+        auto fork = std::make_shared<FastllmBf16ProjectionFork>();
+        CheckCuda(cudaStreamCreateWithFlags(&fork->stream, cudaStreamNonBlocking));
+        CheckCuda(cudaEventCreateWithFlags(&fork->inputReady, cudaEventDisableTiming));
+        CheckCuda(cudaEventCreateWithFlags(&fork->outputReady, cudaEventDisableTiming));
+        storage = fork;
+    }
+    auto &fork = *storage;
+    CheckCuda(cudaEventRecord(fork.inputReady, cudaStreamPerThread));
+    CheckCuda(cudaStreamWaitEvent(fork.stream, fork.inputReady));
+    bool ok = false;
+    try {
+        ok = Run(*state, p, p.algo, weight, input, output, nullptr, fork.stream);
+        if (ok) siblings();
+    } catch (...) {
+        cudaEventRecord(fork.outputReady, fork.stream);
+        cudaStreamWaitEvent(cudaStreamPerThread, fork.outputReady);
+        throw;
+    }
+    CheckCuda(cudaEventRecord(fork.outputReady, fork.stream));
+    CheckCuda(cudaStreamWaitEvent(cudaStreamPerThread, fork.outputReady));
+    return ok;
+#else
+    return false;
+#endif
+}
+
+__device__ __forceinline__ float SmallKDot(const union_bf16_8 &a, const union_bf16_8 &b, int lane) {
+    float value = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        value += __bfloat162float(a.out[i]) * __bfloat162float(b.out[i]);
+    float correction = 0.0f;
+    #pragma unroll
+    for (int step = 16; step; step >>= 1) {
+        float peer = __shfl_down_sync(0xffffffffu, value, step);
+        if (lane < step) {
+            float other = peer - correction;
+            float sum = value + other;
+            correction = (sum - value) - other;
+            value = sum;
+        }
+    }
+    return value;
 }
 
 // At K=256, one warp computes each dot with the original compensated
@@ -234,41 +491,114 @@ __global__ void FastllmGemvBf16SmallK(const __nv_bfloat16 *input,
         const int row = __float2int_rz(*ids);
         input += (size_t)(row >= 0 && row < outputs ? row : 0) * 256;
     }
-    const int lane = threadIdx.x & 31;
-    const int first = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * RowsPerWarp;
-    if (first >= outputs) return;
-    union_bf16_8 a, b[RowsPerWarp];
-    a.in = *reinterpret_cast<const uint4 *>(input + lane * 8);
+    FastllmBf16WarpDot256<RowsPerWarp>(input, weight, outputs, []{}, [&](int id, float value) {
+        if (bias) value += __bfloat162float(bias[id]);
+        output[id] = __float2bfloat16_rn(value);
+    });
+}
+
+namespace {
+constexpr int MarkovSlotBits = 8;
+constexpr int MarkovSlots = 1 << MarkovSlotBits;
+constexpr int MarkovTile = 256;
+
+// One block owns each tile's tag and data. Launches use the same stream
+// and lifetime as the proposal graph's IDs and BF16 output workspace.
+struct MarkovCache {
+    int device, vocab, tiles;
+    const void *embedding, *projection;
+    int *tags = nullptr;
+    __nv_bfloat16 *values = nullptr;
+    ~MarkovCache() {
+        if (!tags) return;
+        int previous;
+        cudaGetDevice(&previous);
+        cudaSetDevice(device);
+        cudaFree(tags);
+        cudaSetDevice(previous);
+    }
+};
+
+__global__ void DraftMarkovCached(const __nv_bfloat16 *table, const __nv_bfloat16 *weight,
+        const float *ids, __nv_bfloat16 *out, int vocab, int tiles,
+        int *tags, __nv_bfloat16 *cached) {
+    int token = __float2int_rz(*ids);
+    if (token < 0 || token >= vocab) token = 0;
+    const unsigned slot = (unsigned(token) * 2654435761u) >> (32 - MarkovSlotBits);
+    const int tile = blockIdx.x, first = tile * MarkovTile;
+    auto *entry = cached + size_t(slot) * vocab;
+    __shared__ int hit;
+    if (threadIdx.x == 0) {
+        int &tag = tags[slot * tiles + tile];
+        hit = tag == token + 1;
+        tag = token + 1;
+    }
+    __syncthreads();
+    if (hit) {
+        const int i = first + threadIdx.x;
+        if (i < vocab) out[i] = entry[i];
+        return;
+    }
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    union_bf16_8 a;
+    a.in = *reinterpret_cast<const uint4 *>(table + size_t(token) * 256 + lane * 8);
     #pragma unroll
-    for (int r = 0; r < RowsPerWarp; ++r)
-        if (first + r < outputs)
-            b[r].in = *reinterpret_cast<const uint4 *>(weight + (size_t)(first + r) * 256 + lane * 8);
-    #pragma unroll
-    for (int r = 0; r < RowsPerWarp; ++r) if (first + r < outputs) {
-        float value = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i)
-            value += __bfloat162float(a.out[i]) * __bfloat162float(b[r].out[i]);
-        float correction = 0.0f;
-        #pragma unroll
-        for (int step = 16; step; step >>= 1) {
-            float peer = __shfl_down_sync(0xffffffffu, value, step);
-            if (lane < step) {
-                float other = peer - correction;
-                float sum = value + other;
-                correction = (sum - value) - other;
-                value = sum;
-            }
-        }
-        if (lane == 0) {
-            if (bias) value += __bfloat162float(bias[first + r]);
-            output[first + r] = __float2bfloat16_rn(value);
+    for (int j = 0; j < MarkovTile; j += 8) {
+        const int i = first + j + warp;
+        if (i < vocab) {
+            union_bf16_8 b;
+            b.in = *reinterpret_cast<const uint4 *>(weight + size_t(i) * 256 + lane * 8);
+            const float v = SmallKDot(a, b, lane);
+            if (lane == 0) out[i] = entry[i] = __float2bfloat16_rn(v);
         }
     }
 }
+} // namespace
 
-bool FastllmCudaIndexedBf16Gemv(const fastllm::Data &ids, const fastllm::Data &table,
-        const fastllm::Data &weight, fastllm::Data &output) {
+
+extern "C" bool FastllmCudaTryBf16ColumnProjection(const fastllm::Data &input, const fastllm::Data &weight,
+        uint16_t *firstColumn, int rowPitch) {
+    using namespace fastllm;
+    if (!firstColumn || !input.cudaData || !weight.cudaData || input.dataType != BFLOAT16 ||
+        weight.dataType != BFLOAT16 || input.dataDevice != CUDA || weight.dataDevice != CUDA ||
+        input.dataDeviceIds != weight.dataDeviceIds || input.dims.size() != 3 || input.dims[0] != 1 ||
+        weight.dims.size() != 2 || input.strides.size() != 3 || weight.strides.size() != 2 || input.dims[2] != weight.dims[1]) return false;
+    const int rows = input.dims[1], width = input.dims[2], columns = weight.dims[0];
+    if (rows <= 1 || width <= 0 || columns <= 0 || rowPitch < columns ||
+        input.strides[1] != width || input.strides[2] != 1 ||
+        weight.strides[0] != width || weight.strides[1] != 1) return false;
+    const float alpha = 1.f, beta = 0.f;
+    return cublasGemmStridedBatchedEx(getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
+        columns, rows, width, &alpha, weight.cudaData, CUDA_R_16BF, width, int64_t(columns) * width,
+        input.cudaData, CUDA_R_16BF, width, int64_t(rows) * width, &beta,
+        firstColumn, CUDA_R_16BF, rowPitch, int64_t(rows) * rowPitch, 1,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+}
+
+std::shared_ptr<void> FastllmCudaCreateDraftMarkovCache(const fastllm::Data &table, const fastllm::Data &w) {
+    int device;
+    if (table.dataType != fastllm::BFLOAT16 || w.dataType != fastllm::BFLOAT16 ||
+        !table.cudaData || !w.cudaData || table.dims != w.dims || w.dims.size() != 2 || w.dims[1] != 256 ||
+        w.dims[0] <= 0 || w.dims[0] > 262144 || FastllmCudaRuntimeArch() != 120 ||
+        cudaGetDevice(&device) != cudaSuccess || FastllmCudaGraphIsCapturingFast()) return {};
+    auto c = std::make_shared<MarkovCache>();
+    c->device = device;
+    c->embedding = table.cudaData;
+    c->projection = w.cudaData;
+    c->vocab = w.dims[0];
+    c->tiles = (c->vocab + MarkovTile - 1) / MarkovTile;
+    size_t tagBytes = size_t(MarkovSlots) * c->tiles * sizeof(int);
+    size_t bytes = tagBytes + size_t(MarkovSlots) * c->vocab * sizeof(__nv_bfloat16);
+    if (cudaMalloc(&c->tags, bytes) != cudaSuccess ||
+        cudaMemsetAsync(c->tags, 0, tagBytes, cudaStreamPerThread) != cudaSuccess) {
+        cudaGetLastError();
+        return {};
+    }
+    c->values = reinterpret_cast<__nv_bfloat16 *>(reinterpret_cast<char *>(c->tags) + tagBytes);
+    return c;
+}
+bool FastllmCudaDraftIndexedBf16Gemv(const fastllm::Data &ids, const fastllm::Data &table,
+        const fastllm::Data &weight, fastllm::Data &output, void *cache) {
     using namespace fastllm;
     if (ids.dataType != FLOAT32 || ids.dims != std::vector<int>{1, 1} ||
         table.dataType != BFLOAT16 || weight.dataType != BFLOAT16 || output.dataType != BFLOAT16 ||
@@ -283,10 +613,30 @@ bool FastllmCudaIndexedBf16Gemv(const fastllm::Data &ids, const fastllm::Data &t
         !output.cudaData || ((uintptr_t(table.cudaData) | uintptr_t(weight.cudaData)) & 15)) return false;
 
     const int rows = table.dims[0];
-    FastllmGemvBf16SmallK<1, true><<<(rows - 1) / 8 + 1, 256>>>(
-        (const __nv_bfloat16 *)table.cudaData, (const __nv_bfloat16 *)weight.cudaData,
-        (__nv_bfloat16 *)output.cudaData, nullptr, rows, (const float *)ids.cudaData);
+    auto *c = static_cast<MarkovCache *>(cache);
+    if (c && c->vocab == rows && c->embedding == table.cudaData && c->projection == weight.cudaData &&
+        c->device == table.dataDeviceIds.front()) {
+        DraftMarkovCached<<<c->tiles, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const __nv_bfloat16 *>(table.cudaData), static_cast<const __nv_bfloat16 *>(weight.cudaData),
+            static_cast<const float *>(ids.cudaData), static_cast<__nv_bfloat16 *>(output.cudaData),
+            rows, c->tiles, c->tags, c->values);
+        return true;
+    }
+    const auto *embedding = static_cast<const __nv_bfloat16 *>(table.cudaData);
+    const auto *weights = static_cast<const __nv_bfloat16 *>(weight.cudaData);
+    auto *result = static_cast<__nv_bfloat16 *>(output.cudaData);
+    const auto *tokens = static_cast<const float *>(ids.cudaData);
+    if (rows >= 65536 && FastllmCudaRuntimeArch() / 10 == 10) {
+        FastllmGemvBf16SmallK<4, true><<<(rows - 1) / 16 + 1, 128>>>(embedding, weights, result, nullptr, rows, tokens);
+    } else {
+        FastllmGemvBf16SmallK<1, true><<<(rows - 1) / 8 + 1, 256>>>(embedding, weights, result, nullptr, rows, tokens);
+    }
     return true;
+}
+
+bool FastllmCudaIndexedBf16Gemv(const fastllm::Data &ids, const fastllm::Data &table,
+        const fastllm::Data &weight, fastllm::Data &output) {
+    return FastllmCudaDraftIndexedBf16Gemv(ids, table, weight, output, nullptr);
 }
 
 // FP16 input × BF16 weight -> FP16 output (用于 FastllmCudaHalfMatMulBFloat16)
@@ -811,7 +1161,10 @@ static void LaunchFastllmGemmBf16Bf16SmallBatch(__nv_bfloat16 *input, __nv_bfloa
     } else if (n == 6) {
         FastllmGemvBf16Bf16Kernel2MultiRow<THREADS, 6> <<<k, THREADS>>>(input, weight, output, bias, m, k);
     } else if (n == 7) {
-        FastllmGemvBf16Bf16Kernel2MultiRow<THREADS, 7> <<<k, THREADS>>>(input, weight, output, bias, m, k);
+        if (THREADS == 256 && fastllm::cuda_pdl::Prepare(fastllm::cuda_pdl::Producer::DraftNorm))
+            FastllmGemvBf16Bf16Kernel2MultiRow<THREADS, 7, false, true><<<k, THREADS>>>(input, weight, output, bias, m, k);
+        else
+            FastllmGemvBf16Bf16Kernel2MultiRow<THREADS, 7><<<k, THREADS>>>(input, weight, output, bias, m, k);
     } else if (n == 8) {
         FastllmGemvBf16Bf16Kernel2MultiRow<THREADS, 8> <<<k, THREADS>>>(input, weight, output, bias, m, k);
     }
@@ -910,7 +1263,8 @@ bool IndexerWeightLayout(const fastllm::Data &wq, const fastllm::Data &wk,
             part.strides.size() != 2 || part.strides[0] != kIndexerInput || part.strides[1] != 1 ||
             part.dataDeviceIds != wq.dataDeviceIds) return false;
     }
-    return FastllmCudaRuntimeArch() == 90;
+    const int arch = FastllmCudaRuntimeArch();
+    return arch == 90 || arch == 103;
 }
 
 bool IndexerWeightsPacked(const fastllm::Data &wq, const fastllm::Data &wk,
@@ -960,9 +1314,8 @@ bool FastllmCudaPackIndexerWeights(fastllm::Data &wq, fastllm::Data &wk, fastllm
     return true;
 }
 
-bool FastllmCudaIndexerProjection(const fastllm::Data &input,
-        const fastllm::Data &wq, const fastllm::Data &wk, const fastllm::Data &weights,
-        fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch) {
+static bool IndexerProjectionLayout(const fastllm::Data &input, const fastllm::Data &wq,
+        const fastllm::Data &wk, const fastllm::Data &weights) {
     if (input.dataType != fastllm::BFLOAT16 || input.dataDevice != fastllm::DataDevice::CUDA ||
         !input.cudaData || input.dims.empty() || input.dims.back() != kIndexerInput ||
         input.strides.size() != input.dims.size() ||
@@ -975,7 +1328,131 @@ bool FastllmCudaIndexerProjection(const fastllm::Data &input,
         if (input.strides[i] != elements || input.dims[i] <= 0) return false;
         elements *= input.dims[i];
     }
-    const size_t rows = elements / kIndexerInput;
+    return true;
+}
+
+static void ProjectIndexerRows(const fastllm::Data &input, const fastllm::Data &wq, size_t rows, void *out,
+                               int width = kIndexerQKW) {
+    const auto *x = (const __nv_bfloat16 *)input.cudaData;
+    const auto *w = (const __nv_bfloat16 *)wq.cudaData;
+    auto handle = getFastllmCublasHandle();
+    if (!fastllm_bf16_lt::Matmul(input.cudaData, wq.cudaData, out, rows, kIndexerInput, width)) {
+        const float alpha = 1.0f, beta = 0.0f;
+        const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, width, rows, kIndexerInput,
+            &alpha, w, CUDA_R_16BF, kIndexerInput, x, CUDA_R_16BF, kIndexerInput, &beta,
+            out, CUDA_R_16BF, width, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("Indexer BF16 projection failed.");
+    }
+}
+
+// Match the split-K reduction of the separate Q, K and score projections.
+// The library chooses their algorithms per device. Decline the packed path if
+// they use different partitions, or if that partition does not fit the packed GEMM.
+static bool PlanVerifyIndexer(int rows, fastllm_bf16_lt::State &state, fastllm_bf16_lt::Plan &packed) {
+    namespace lt = fastllm_bf16_lt;
+    lt::SearchResources search;
+    if (!lt::CheckBlas(cublasLtMatmulPreferenceCreate(&search.preference)) ||
+        !lt::CheckBlas(cublasLtMatmulPreferenceSetAttribute(search.preference,
+            CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt::workspaceBytes, sizeof(lt::workspaceBytes))))
+        return false;
+    auto recommend = [&](lt::Plan &plan, int width, cublasLtMatmulHeuristicResult_t &candidate) {
+        const lt::Key key{rows, width, kIndexerInput, 256, 256, 256, CUDA_R_16BF, 0};
+        int count = 0;
+        return lt::MakeLayouts(plan, key) && lt::CheckBlas(cublasLtMatmulAlgoGetHeuristic(state.handle,
+            plan.op, plan.a, plan.b, plan.c, plan.c, search.preference, 1, &candidate, &count)) &&
+            count == 1 && candidate.state == CUBLAS_STATUS_SUCCESS;
+    };
+    uint32_t split = 0, reduction = 0;
+    for (int width : {kIndexerQ, kIndexerDim, kIndexerHeads}) {
+        lt::Plan reference;
+        cublasLtMatmulHeuristicResult_t candidate{};
+        uint32_t parts = 0, scheme = 0;
+        size_t written = 0;
+        if (!recommend(reference, width, candidate) ||
+            !lt::CheckBlas(cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                &parts, sizeof(parts), &written)) ||
+            !lt::CheckBlas(cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                &scheme, sizeof(scheme), &written))) return false;
+        if (width != kIndexerQ && (parts != split || scheme != reduction)) return false;
+        split = parts;
+        reduction = scheme;
+    }
+    cublasLtMatmulHeuristicResult_t candidate{}, checked{};
+    if (!recommend(packed, kIndexerQKW, candidate)) return false;
+    packed.algo = candidate.algo;
+    return lt::CheckBlas(cublasLtMatmulAlgoConfigSetAttribute(&packed.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+               &split, sizeof(split))) &&
+           lt::CheckBlas(cublasLtMatmulAlgoConfigSetAttribute(&packed.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+               &reduction, sizeof(reduction))) &&
+           lt::CheckBlas(cublasLtMatmulAlgoCheck(state.handle, packed.op, packed.a, packed.b,
+               packed.c, packed.c, &packed.algo, &checked)) &&
+           checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize <= lt::workspaceBytes;
+}
+
+static bool ProjectWideVerifyIndexer(int rows, const fastllm::Data &input, const fastllm::Data &wq, void *out) {
+    namespace lt = fastllm_bf16_lt;
+    if ((reinterpret_cast<uintptr_t>(input.cudaData) | reinterpret_cast<uintptr_t>(wq.cudaData) |
+         reinterpret_cast<uintptr_t>(out)) & 255) return false;
+    const int device = FastllmCudaGetDevice();
+    cudaStreamCaptureStatus capture;
+    lt::CheckCuda(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
+    const bool capturing = capture != cudaStreamCaptureStatusNone;
+    auto *state = lt::GetState(device, capturing);
+    if (!state) return false;
+    static thread_local std::map<std::pair<int,int>, std::unique_ptr<lt::Plan>> plans;
+    const auto key = std::make_pair(device, rows);
+    auto it = plans.find(key);
+    if (it == plans.end()) {
+        if (capturing) return false;
+        auto plan = std::make_unique<lt::Plan>();
+        plan->valid = PlanVerifyIndexer(rows, *state, *plan);
+        it = plans.emplace(key, std::move(plan)).first;
+    }
+    const auto &plan = it->second;
+    if (!plan->valid) return false;
+    void *workspace = capturing ? lt::CaptureWorkspace(*state) : state->eager->data;
+    return workspace && lt::Run(*state, *plan, plan->algo, wq.cudaData, input.cudaData, out, workspace);
+}
+
+bool FastllmCudaSm90ProjectVerifyIndexer(const fastllm::Data &input, const fastllm::Data &wq,
+        const fastllm::Data &wk, const fastllm::Data &weights, fastllm::Data &out, bool &planar) {
+    if (!IndexerProjectionLayout(input, wq, wk, weights)) return false;
+    const auto rows = input.Count(0) / kIndexerInput;
+    if (rows < 1 || rows > 128) return false;
+    out.dataType = fastllm::BFLOAT16;
+    out.UpdateUnitSize();
+    out.Resize({static_cast<int>(rows), kIndexerQKW});
+    out.ToDevice(input.dataDevice, input.dataDeviceIds, false);
+    out.Allocate(false);
+    planar = false;
+    if (rows <= 2) {
+        // Keep the scalar/two-row reduction used by the unfused indexer.
+        auto kernel = rows == 1 ? FastllmGemvBf16Bf16WarpRows<kIndexerInput, 1>
+                                : FastllmGemvBf16Bf16WarpRows<kIndexerInput, 2>;
+        kernel<<<(kIndexerQKW + 3) / 4, 128>>>(static_cast<const __nv_bfloat16 *>(input.cudaData),
+            static_cast<const __nv_bfloat16 *>(wq.cudaData), static_cast<__nv_bfloat16 *>(out.cudaData),
+            nullptr, kIndexerQKW, nullptr, nullptr);
+    } else if (rows <= 64) {
+        ProjectIndexerRows(input, wq, rows, out.cudaData);
+    } else if (!ProjectWideVerifyIndexer(rows, input, wq, out.cudaData)) {
+        // Incompatible reference split-K plans retain the three GEMMs. The consumer
+        // reads their contiguous planes from the same allocation without a repack.
+        planar = true;
+        auto *dst = static_cast<__nv_bfloat16 *>(out.cudaData);
+        for (const auto *weight : {&wq, &wk, &weights}) {
+            const int width = weight->dims[0];
+            ProjectIndexerRows(input, *weight, rows, dst, width);
+            dst += rows * width;
+        }
+    }
+    return true;
+}
+
+bool FastllmCudaIndexerProjection(const fastllm::Data &input,
+        const fastllm::Data &wq, const fastllm::Data &wk, const fastllm::Data &weights,
+        fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch) {
+    if (!IndexerProjectionLayout(input, wq, wk, weights)) return false;
+    const size_t rows = input.Count(0) / kIndexerInput;
     // Limit fusion to measured decode batches; larger GEMMs keep the fallback.
     if (rows == 0 || rows > 256) return false;
     auto prepare = [&](fastllm::Data &output, int width) {
@@ -998,19 +1475,16 @@ bool FastllmCudaIndexerProjection(const fastllm::Data &input,
         FastllmGemvBf16Bf16WarpRows<kIndexerInput, 2, true><<<(kIndexerQKW + 3) / 4, 128>>>(x, w, q, nullptr, kIndexerQKW, k, s);
     } else {
         prepare(scratch, kIndexerQKW);
-        auto handle = getFastllmCublasHandle();
-        if (!fastllm_bf16_lt::Matmul(input.cudaData, wq.cudaData, scratch.cudaData, rows, kIndexerInput, kIndexerQKW)) {
-            const float alpha = 1.0f, beta = 0.0f;
-            const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, kIndexerQKW, rows, kIndexerInput,
-                &alpha, w, CUDA_R_16BF, kIndexerInput, x, CUDA_R_16BF, kIndexerInput, &beta,
-                scratch.cudaData, CUDA_R_16BF, kIndexerQKW, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
-            if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("Indexer BF16 projection failed.");
-        }
+        if (rows <= 64 || rows > 128 || FastllmCudaRuntimeArch() != 103 ||
+            !ProjectWideVerifyIndexer(rows, input, wq, scratch.cudaData))
+            ProjectIndexerRows(input, wq, rows, scratch.cudaData);
         IndexerProjectionUnpack<<<(rows * kIndexerQKW + 255) / 256, 256>>>(
             (const __nv_bfloat16 *)scratch.cudaData, q, k, s, rows);
     }
     return true;
 }
+
+#include "fastllm-bf16-narrow.cuh"
 
 // The narrow GDN gates are sensitive to a single BF16 rounding boundary.
 // Use the single-row decode reduction for every prompt row in one launch.
@@ -1021,6 +1495,11 @@ void FastllmCudaBf16ExactRows(const void *input, const void *weight, void *outpu
     auto *a = (__nv_bfloat16 *)input;
     auto *b = (__nv_bfloat16 *)weight;
     auto *c = (__nv_bfloat16 *)output;
+    if (columns == 4608 && outputs % 8 == 0 && rows <= 4 * 65535 &&
+        size_t(rows / 4) * (outputs / 8) >= 256 && FastllmCudaRuntimeArch() == 120) {
+        FastllmBf16Narrow<4, 8, 4608><<<dim3(outputs / 8, (rows + 3) / 4), 256>>>(a, b, c, rows, outputs);
+        return;
+    }
     int begin = 0;
     if (columns == 4096 && outputs == 64) {
         while (rows - begin >= 4) {
@@ -1028,6 +1507,16 @@ void FastllmCudaBf16ExactRows(const void *input, const void *weight, void *outpu
             FastllmGemvBf16Bf16Kernel2MultiRow<256, 4, true><<<dim3(outputs, groups), 256>>>(
                 a + size_t(begin) * columns, b, c + size_t(begin) * outputs, nullptr, columns, outputs);
             begin += 4 * groups;
+        }
+    }
+    if (columns == 4608 && outputs == 64 && FastllmCudaRuntimeArch() == 120) {
+        // With only 64 output channels, pairs of queries share weights while
+        // leaving enough independent blocks to fill the device.
+        while (rows - begin >= 2) {
+            const int groups = std::min(65535, (rows - begin) / 2);
+            FastllmGemvBf16Bf16Kernel2MultiRow<256, 2, true><<<dim3(outputs, groups), 256>>>(
+                a + size_t(begin) * columns, b, c + size_t(begin) * outputs, nullptr, columns, outputs);
+            begin += 2 * groups;
         }
     }
     while (begin < rows) {
@@ -1038,7 +1527,204 @@ void FastllmCudaBf16ExactRows(const void *input, const void *weight, void *outpu
     }
 }
 
+// Each warp owns four tokens and four output channels. Neighboring dots share
+// both operand loads. A lane holds the eight leaves spaced 32 apart in the
+// original 256-leaf GEMV tree, so its BF16 result is independent of the batch.
+struct FastllmBf16WarpDots {
+    float values[4][4];
+
+    __device__ __forceinline__ void merge(FastllmBf16WarpDots &error, const FastllmBf16WarpDots &peer) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c)
+                FastllmBf16HeadAdd(values[r][c], error.values[r][c], peer.values[r][c]);
+        }
+    }
+};
+
+template <int FixedWidth>
+__device__ __forceinline__ FastllmBf16WarpDots FastllmBf16WarpLeaf(
+        const __nv_bfloat16 *input, const __nv_bfloat16 *weight, int width, int offset, int live) {
+    if constexpr (FixedWidth) width = FixedWidth;
+    FastllmBf16WarpDots dots{};
+    #pragma unroll 2
+    for (int half = 0; half < width; half += 2048) {
+        if (half + offset >= width) break;
+        union_bf16_8 x[4], w[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            x[j].in = *reinterpret_cast<const uint4 *>(input + min(j, live - 1) * width + half + offset);
+            w[j].in = *reinterpret_cast<const uint4 *>(weight + j * width + half + offset);
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float sum = 0;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    sum = fmaf(__bfloat162float(x[r].out[i]), __bfloat162float(w[c].out[i]), sum);
+                dots.values[r][c] += sum;
+            }
+        }
+    }
+    return dots;
+}
+
+template <int FixedWidth, bool Grouped>
+__global__ void FastllmBf16WarpProjection(FastllmBf16ProjectionInputs inputs, const __nv_bfloat16 *weight,
+        __nv_bfloat16 *output, int rows, int width) {
+    if constexpr (FixedWidth) width = FixedWidth;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int row = blockIdx.y * 8 + (warp / 4) * 4;
+    const int column = blockIdx.x * 16 + (warp % 4) * 4;
+    if (row >= rows || column >= inputs.ends[2]) return;
+    const int group = Grouped ? (column >= inputs.ends[0]) + (column >= inputs.ends[1]) : 0;
+    const int begin = group ? inputs.ends[group - 1] : 0;
+    const int pitch = inputs.ends[group] - begin;
+    const auto *x = inputs.x[group] + size_t(row) * width;
+    const auto *w = weight + size_t(column) * width;
+    const int live = rows - row;
+
+    FastllmBf16WarpDots result{}, correction{};
+    #pragma unroll
+    for (int side = 0; side < 2; ++side) {
+        FastllmBf16WarpDots subtree{}, carry{};
+        #pragma unroll
+        for (int child = 0; child < 2; ++child) {
+            const int offset = (lane + 32 * (side + 2 * child)) * 8;
+            auto left = FastllmBf16WarpLeaf<FixedWidth>(x, w, width, offset, live);
+            auto right = FastllmBf16WarpLeaf<FixedWidth>(x, w, width, offset + 1024, live);
+            FastllmBf16WarpDots error{};
+            left.merge(error, right);
+            if (child == 0) { subtree = left; carry = error; }
+            else subtree.merge(carry, left);
+        }
+        if (side == 0) { result = subtree; correction = carry; }
+        else result.merge(correction, subtree);
+    }
+    #pragma unroll
+    for (int step = 16; step; step >>= 1) {
+        FastllmBf16WarpDots peer;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c)
+                peer.values[r][c] = __shfl_down_sync(0xffffffff, result.values[r][c], step);
+        }
+        result.merge(correction, peer);
+    }
+    if (lane == 0) {
+        auto *out = output + size_t(begin) * rows + size_t(row) * pitch + column - begin;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r >= live) break;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) out[r * pitch + c] = __float2bfloat16_rn(result.values[r][c]);
+        }
+    }
+}
+
+template <bool Grouped>
+static bool LaunchBf16WarpProjection(const FastllmBf16ProjectionInputs &inputs, const __nv_bfloat16 *weight,
+                                     __nv_bfloat16 *out, int rows, int width) {
+    if (rows < 8 || rows > 8 * 65535 || width < 2048 || width > 4096 || width % 8 ||
+        (reinterpret_cast<uintptr_t>(weight) & 15)) return false;
+    for (int g = 0; g < (Grouped ? 3 : 1); ++g)
+        if (inputs.ends[g] % 4 || (reinterpret_cast<uintptr_t>(inputs.x[g]) & 15)) return false;
+    dim3 grid((inputs.ends[2] + 15) / 16, (rows + 7) / 8);
+    if (width == 2304)
+        FastllmBf16WarpProjection<2304, Grouped><<<grid, 256>>>(inputs, weight, out, rows, width);
+    else if (width == 3072)
+        FastllmBf16WarpProjection<3072, Grouped><<<grid, 256>>>(inputs, weight, out, rows, width);
+    else
+        FastllmBf16WarpProjection<0, Grouped><<<grid, 256>>>(inputs, weight, out, rows, width);
+    return true;
+}
+
+bool FastllmCudaBf16ExactBatchProjection(const void *input, const void *weight, void *output,
+                                        int rows, int width, int columns) {
+    FastllmBf16ProjectionInputs inputs{{static_cast<const __nv_bfloat16 *>(input)}, {columns, columns, columns}};
+    return LaunchBf16WarpProjection<false>(inputs, static_cast<const __nv_bfloat16 *>(weight),
+                                           static_cast<__nv_bfloat16 *>(output), rows, width);
+}
+
+bool FastllmCudaBf16DecodeProjection(const void *input, const void *weight, void *output,
+                                    int rows, int width, int columns) {
+    return fastllm_bf16_lt::Matmul(input, weight, output, rows, width, columns,
+                                   CUDA_R_16BF, fastllm_bf16_lt::prefillReferenceRows);
+}
+
+bool LaunchFastllmGroupedBf16Projection(const __nv_bfloat16 *const *x, const __nv_bfloat16 *weight,
+        __nv_bfloat16 *out, int rows, int width, const int *columns) {
+    if (width < 2048 || width > 4096 || width % 8 || (reinterpret_cast<uintptr_t>(weight) & 15)) return false;
+    if (rows != 1 && (rows < 4 || rows % 4 || FastllmCudaRuntimeArch() != 120)) return false;
+    FastllmBf16ProjectionInputs inputs{};
+    int total = 0;
+    for (int g = 0; g < 3; ++g) {
+        if (columns[g] < 1024 || columns[g] % 2 || (reinterpret_cast<uintptr_t>(x[g]) & 15)) return false;
+        inputs.x[g] = x[g];
+        inputs.ends[g] = total += columns[g];
+    }
+    if (rows == 1) {
+        // The same compensated dot product as three separate GEMVs. Each CTA
+        // selects its input from its output channels, with no activation copy.
+        if (width == 2304)
+            FastllmBf16GroupedProjection<1, 2304><<<total / 2, 128>>>(inputs, weight, out, rows, width, 0);
+        else
+            FastllmBf16GroupedProjection<1><<<total / 2, 128>>>(inputs, weight, out, rows, width, 0);
+        return true;
+    }
+    if (LaunchBf16WarpProjection<true>(inputs, weight, out, rows, width)) return true;
+    int first = 0;
+    while (rows - first >= 8) {
+        const int tiles = std::min((rows - first) / 8, 65535);
+        if (width == 2304)
+            FastllmBf16GroupedProjection<8, 2304><<<dim3(total / 2, tiles), 128>>>(inputs, weight, out, rows, width, first);
+        else
+            FastllmBf16GroupedProjection<8><<<dim3(total / 2, tiles), 128>>>(inputs, weight, out, rows, width, first);
+        first += tiles * 8;
+    }
+    if (first < rows)
+        FastllmBf16GroupedProjection<4><<<total / 2, 128>>>(inputs, weight, out, rows, width, first);
+    return true;
+}
+
 void LaunchFastllmGemmBf16Bf16(__nv_bfloat16 *input, __nv_bfloat16 *weight, __nv_bfloat16 *output, __nv_bfloat16 *bias, int n, int m, int k) {
+    // Two banks cover 256 eight-value leaves. Keep the singleton FMA and compensated
+    // reduction order while reusing each weight across a tile of independent rows.
+    if (!bias && n >= 4 && m >= 2048 && m <= 4096 && m % 8 == 0 && k >= 1024 && k % 2 == 0 &&
+        !(reinterpret_cast<uintptr_t>(input) & 15) && !(reinterpret_cast<uintptr_t>(weight) & 15) &&
+        FastllmCudaRuntimeArch() == 120) {
+        while (n >= 8) {
+            int tiles = std::min(n / 8, 65535);
+            if (m == 2304)
+                FastllmBf16ExactProjection<2304, 8><<<dim3(k / 2, tiles), 128>>>(input, weight, output, k);
+            else if (m == 3072)
+                FastllmBf16ExactProjection<3072, 8><<<dim3(k / 2, tiles), 128>>>(input, weight, output, k);
+            else
+                FastllmBf16ExactProjection<0, 8><<<dim3(k / 2, tiles), 128>>>(input, weight, output, k, m);
+            n -= tiles * 8;
+            input += size_t(tiles) * 8 * m;
+            output += size_t(tiles) * 8 * k;
+        }
+        if (n > 4) {
+            // A partial tile shares each vocabulary weight across the live rows.
+            if (n == 7 && fastllm::cuda_pdl::Prepare(fastllm::cuda_pdl::Producer::DraftNorm))
+                FastllmBf16ExactProjection<0, 8, true, true><<<k / 2, 128>>>(input, weight, output, k, m, n);
+            else
+                FastllmBf16ExactProjection<0, 8, true><<<k / 2, 128>>>(input, weight, output, k, m, n);
+            return;
+        }
+        if (n >= 4) {
+            FastllmBf16ExactProjection<0, 4><<<k / 2, 128>>>(input, weight, output, k, m);
+            n -= 4;
+            input += size_t(4) * m;
+            output += size_t(4) * k;
+        }
+        if (!n) return;
+    }
     if ((n == 1 || n == 2) && k >= 256 && (m == 1024 || m == 2048 || m == 4096) &&
         (reinterpret_cast<uintptr_t>(input) & 15) == 0 &&
         (reinterpret_cast<uintptr_t>(weight) & 15) == 0 && FastllmCudaRuntimeArch() == 90) {
@@ -1331,7 +2017,7 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
             auto *x = cudaInput + size_t(row) * m;
             auto *y = cudaOutput + size_t(row) * k;
             if (rows == 8 && m == 4096 && k >= 65536 && k % 2 == 0 && !cudaBiasData) {
-                FastllmBf16DecodeHead8<<<k / 2, 128>>>(x, weightPtr, y, k);
+                FastllmBf16ExactProjection<4096, 8><<<k / 2, 128>>>(x, weightPtr, y, k);
             } else {
                 LaunchFastllmGemmBf16Bf16SmallBatch<256>(x, weightPtr, y, cudaBiasData, rows, m, k);
             }

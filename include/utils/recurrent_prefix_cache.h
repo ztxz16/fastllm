@@ -7,6 +7,8 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace fastllm {
@@ -162,6 +164,43 @@ public:
         snapshot->timestamp = ++timestamp;
         items.push_back(snapshot);
         held = std::move(snapshot);
+        return true;
+    }
+
+    // Make room in a bounded payload pool without invalidating active restores.
+    // Reclaim this request's checkpoints before displacing other conversations.
+    template<class Eligible>
+    bool EvictIdle(const Snapshot &incoming, Eligible eligible) {
+        return EvictIdle(incoming, eligible, [](const Snapshot &) { return true; });
+    }
+
+    template<class Eligible, class Reusable>
+    bool EvictIdle(const Snapshot &incoming, Eligible eligible, Reusable reusable) {
+        using Rank = std::pair<bool, int>;
+        auto rank = [&](const Snapshot &s) { return Rank(reusable(s), s.cachedLen); };
+        std::unordered_map<long long, Rank> keep;
+        for (const auto &e : items)
+            keep[e->requestId] = std::max(keep[e->requestId], rank(*e));
+        auto victim = items.end();
+        std::pair<bool, long long> best;
+        for (auto it = items.begin(); it != items.end(); ++it) {
+            const auto &e = *it;
+            if (e.use_count() != 1 || !eligible(*e)) continue;
+            bool continuation = e->requestId == incoming.requestId ||
+                (e->tokens.size() <= incoming.tokens.size() &&
+                 std::equal(e->tokens.begin(), e->tokens.end(), incoming.tokens.begin()));
+            // Preserve a boundary that can also resume a longer tool call.
+            // A tail-only entry cannot supersede the last such boundary.
+            if (rank(*e) == keep.at(e->requestId) &&
+                (!continuation || (reusable(*e) && !reusable(incoming)))) continue;
+            auto order = std::make_pair(!continuation, e->timestamp);
+            if (victim == items.end() || order < best) {
+                victim = it;
+                best = order;
+            }
+        }
+        if (victim == items.end()) return false;
+        items.erase(victim);
         return true;
     }
 

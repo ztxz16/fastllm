@@ -104,6 +104,12 @@ __device__ float Uniform(unsigned int x) {
     return fminf(fmaxf((float)x * 0x1p-32f, 0x1p-32f), 0x1.fffffep-1f);
 }
 __device__ float Gumbel(unsigned int x) { return -logf(-log1pf(-Uniform(x))); }
+__device__ void InitSmallAcceptanceRng(curandStatePhilox4_32_10_t &rng, unsigned long long seed,
+                                       int row, int drafts, unsigned long long round) {
+    // Keep acceptance uniforms disjoint from both draft and residual Gumbels.
+    const uint64_t stride = (uint64_t(drafts) + 15) / 16 * 16;
+    curand_init(seed ^ 0xd2b74407b1ce6e93ULL, row, round * stride, &rng);
+}
 __device__ bool Better(float x, int id, float y, int other) {
     return x > y || (x == y && id < other);
 }
@@ -198,7 +204,7 @@ template<bool Indirect = false, bool Probability = false, bool HostIds = false>
 __global__ void AcceptKernel(const float *p, const float *logits, const float *lse,
         const int *draftIds, int *result, int drafts, int vocab, int batch,
         unsigned long long seed, const unsigned long long *counter,
-        const FastllmMtpProposalView *proposals = nullptr, HostDraftIds hostIds = {}) {
+        const FastllmMtpProposalView *proposals = nullptr, HostDraftIds hostIds = {}, const int *live = nullptr) {
     if (threadIdx.x) return;
     int b = blockIdx.x, offset = b * (drafts + 1), accepted = 0;
     const float *qLogits, *qLse;
@@ -214,16 +220,18 @@ __global__ void AcceptKernel(const float *p, const float *logits, const float *l
     }
     for (int i = 0; i <= drafts; ++i) result[offset + i] = -1;
     curandStatePhilox4_32_10_t rng;
-    // Keep acceptance uniforms disjoint from both draft and residual Gumbels.
-    curand_init(seed ^ 0xd2b74407b1ce6e93ULL, b, *counter * (((uint64_t)drafts + 15) / 16 * 16), &rng);
-    for (int i = 0; i < drafts; ++i) {
+    InitSmallAcceptanceRng(rng, seed, b, drafts, *counter);
+    for (int i = 0; i < (live ? live[b] : drafts); ++i) {
         int token = ids[i];
         if (token < 0 || token >= vocab) break;
         float target = p[(size_t)(offset + i) * vocab + token];
         if constexpr (Probability) {
             float proposal = qLogits[(size_t)i * vocab + token];
             float u = Uniform(curand(&rng));
-            if (!(target > 0 && (target >= proposal || u * proposal < target))) break;
+            // A point-mass target always accepts its own token, even if the
+            // stored proposal rounded slightly above one.
+            if (!(target > 0 && (target >= proposal || (target == 1.f && isfinite(proposal)) ||
+                                u * proposal < target))) break;
         } else {
             float logq = qLogits[(size_t)i * vocab + token] - qLse[i];
             float logp = logf(target);
@@ -236,15 +244,15 @@ __global__ void AcceptKernel(const float *p, const float *logits, const float *l
     }
     result[batch * (drafts + 1) + b] = accepted;
 }
-template<bool Indirect = false, bool Probability = false>
-__global__ void ResidualKernel(const float *p, const float *logits, const float *lse,
-        const int *result, Partial *partials, int drafts, int vocab, int batch,
-        int blocks, unsigned long long seed, const unsigned long long *counter,
-        const FastllmMtpProposalView *proposals = nullptr) {
+template <bool Indirect = false, bool Probability = false>
+__global__ void ResidualKernel(const float *p, const float *logits, const float *lse, const int *result,
+                               Partial *partials, int drafts, int vocab, int batch, int blocks, unsigned long long seed,
+                               const unsigned long long *counter, const FastllmMtpProposalView *proposals = nullptr,
+                               const int *live = nullptr) {
     int b = blockIdx.y, tile = blockIdx.x, tid = threadIdx.x;
     int accepted = result[batch * (drafts + 1) + b];
     const float *target = p + (size_t)(b * (drafts + 1) + accepted) * vocab;
-    bool bonus = accepted == drafts;
+    bool bonus = accepted == (live ? live[b] : drafts);
     const float *proposal = nullptr;
     float normalizer = 0;
     if (!bonus) {
@@ -301,7 +309,110 @@ __global__ void FinishResidualKernel(const Partial *partials, int *result,
         if (b == 0) ++*counter;
     }
 }
+// Normally the residual contains positive mass whenever a draft is rejected.
+// Two separately rounded distributions can instead satisfy p <= q everywhere.
+// Recheck that row with its original acceptance draw and FP64 row masses.
+__device__ int RecoverRoundedResidualRow(const float *p, const float *q, int token,
+        int vocab, int row, int step, int drafts, unsigned long long seed,
+        const unsigned long long *counter) {
+    const int tid = threadIdx.x;
+    double2 sums = make_double2(0, 0);
+    for (int i = tid; i < vocab; i += Threads) {
+        const float x = p[i], y = q[i];
+        sums.x += isfinite(x) && isfinite(y) && x >= 0 && x <= y ? double(x) : NAN;
+        sums.y += y;
+    }
+    __shared__ double2 totals[Threads];
+    totals[tid] = sums;
+    __syncthreads();
+    for (int stride = Threads / 2; stride; stride >>= 1) {
+        if (tid < stride) {
+            totals[tid].x += totals[tid + stride].x;
+            totals[tid].y += totals[tid + stride].y;
+        }
+        __syncthreads();
+    }
+    const double ps = totals[0].x, qs = totals[0].y;
+    if (!(ps > 0 && qs > 0) || token < 0 || token >= vocab || !(q[token] > 0)) return -1;
+    const unsigned long long round = counter ? *counter - 1 : 0;
+    bool accept = false;
+    if (tid == 0) {
+        curandStatePhilox4_32_10_t rng;
+        if (counter) InitSmallAcceptanceRng(rng, seed, row, drafts, round);
+        else curand_init(seed, row, 0, &rng);
+        float u = 0;
+        for (int i = 0; i <= step; ++i) u = counter ? Uniform(curand(&rng)) : curand_uniform(&rng);
+        const double target = double(p[token]) * qs, proposal = double(q[token]) * ps;
+        // Emit the token as the correction. The already submitted KV prefix stays valid.
+        accept = target > 0 && (target >= proposal || double(u) * proposal < target);
+    }
+    if (__syncthreads_or(accept)) return token;
+    curandStatePhilox4_32_10_t rng;
+    curand_init(seed ^ 0x1571c9d23eacf083ULL, (uint64_t)row * Threads + tid, round * 4, &rng);
+    Partial best{-INFINITY, 0, -INFINITY, INT_MAX};
+    for (int i = tid; i < vocab; i += Threads) {
+        const double residual = __dmul_rn(p[i], qs) - __dmul_rn(q[i], ps);
+        if (residual <= 0) continue;
+        const float score = float(log(residual)) + Gumbel(curand(&rng));
+        if (Better(score, i, best.best, best.token)) { best.best = score; best.token = i; }
+    }
+    __shared__ Partial shared[Threads];
+    best = Reduce(best, shared);
+    return isfinite(best.best) ? best.token : -1;
+}
+
+__global__ void RecoverRoundedResidual(const float *p, const float *q, const int *id,
+        int *result, int vocab, int row, int step, int drafts, unsigned long long seed,
+        const unsigned long long *counter) {
+    const int next = RecoverRoundedResidualRow(p, q, *id, vocab, row, step, drafts, seed, counter);
+    if (threadIdx.x == 0) *result = next;
+}
+
+// Finalize rare rounded rows on the producer stream before either the host or
+// an early draft consumer borrows the results. Host IDs travel in the launch packet.
+__global__ void FinalizeSmallProbabilityRows(const float *p, const float *q, HostDraftIds ids,
+        int *results, int batch, int drafts, int vocab, unsigned long long seed,
+        const unsigned long long *counter) {
+    const int row = blockIdx.x;
+    const int step = results[batch * (drafts + 1) + row];
+    if (step < 0 || step >= drafts) return;
+    const size_t target = size_t(row) * (drafts + 1) + step;
+    if (results[target] != -1) return;
+    const size_t proposal = size_t(row) * drafts + step;
+    const int next = RecoverRoundedResidualRow(p + target * vocab, q + proposal * vocab,
+        ids.values[proposal], vocab, row, step, drafts, seed, counter);
+    if (threadIdx.x == 0) results[target] = next;
+}
 } // namespace
+
+bool FastllmCudaMtpRecoverRoundedResidual(const float *p, const float *q, const int *ids,
+        int *deviceOutput, int &output, int row, int step, int drafts, int vocab,
+        unsigned long long seed, const unsigned long long *counter) {
+    if (!p || !q || !ids || !deviceOutput || row < 0 || step < 0 || step >= drafts || vocab <= 0) return false;
+    const size_t target = size_t(row) * (drafts + 1) + step;
+    const size_t proposal = size_t(row) * drafts + step;
+    RecoverRoundedResidual<<<1, Threads, 0, cudaStreamPerThread>>>(p + target * vocab,
+        q + proposal * vocab, ids + proposal, deviceOutput + target, vocab, row, step, drafts, seed, counter);
+    return cudaGetLastError() == cudaSuccess &&
+        cudaMemcpyAsync(&output, deviceOutput + target, sizeof(int), cudaMemcpyDeviceToHost,
+                        cudaStreamPerThread) == cudaSuccess && cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess &&
+        output >= 0 && output < vocab;
+}
+
+size_t FastllmCudaMtpGraphRejectBytes(int batch, int vocab) {
+    return size_t(batch) * ((vocab + Tile - 1) / Tile) * sizeof(Partial);
+}
+
+void FastllmCudaMtpGraphReject(const float *p, const float *q, const int *tokens, int *result, void *scratch, int batch,
+                               int drafts, int vocab, const int *live, uint64_t seed, unsigned long long *counter) {
+    auto *partials = static_cast<Partial *>(scratch);
+    const int blocks = (vocab + Tile - 1) / Tile;
+    AcceptKernel<false, true><<<batch, 32, 0, cudaStreamPerThread>>>(p, q, nullptr, tokens, result, drafts, vocab,
+                                                                     batch, seed, counter, nullptr, {}, live);
+    ResidualKernel<false, true><<<dim3(blocks, batch), Threads, 0, cudaStreamPerThread>>>(
+        p, q, nullptr, result, partials, drafts, vocab, batch, blocks, seed, counter, nullptr, live);
+    FinishResidualKernel<<<batch, Threads, 0, cudaStreamPerThread>>>(partials, result, drafts, batch, blocks, counter);
+}
 
 bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *saved, float *lse,
         int *output, float *floatOutput, const float *temperatures, int batch, int vocab) {
@@ -340,6 +451,9 @@ static bool FastllmMtpReject(const float *p, const float *logits,
         p, logits, lse, ws.results, ws.partials, drafts, vocab, batch, blocks, ws.seed, ws.counter);
     FinishResidualKernel<<<batch, Threads, 0, cudaStreamPerThread>>>(
         ws.partials, ws.results, drafts, batch, blocks, ws.counter);
+    if constexpr (HostIds && Probability)
+        FinalizeSmallProbabilityRows<<<batch, Threads, 0, cudaStreamPerThread>>>(p, logits, hostIds,
+            ws.results, batch, drafts, vocab, ws.seed, ws.counter);
     if (cudaGetLastError() != cudaSuccess ||
         cudaMemcpyAsync(ws.hostResults, ws.results, count * sizeof(int), cudaMemcpyDeviceToHost,
             cudaStreamPerThread) != cudaSuccess) return false;
@@ -354,6 +468,12 @@ static bool FastllmMtpReject(const float *p, const float *logits,
     std::copy_n(ws.hostResults + batch * (drafts + 1), batch, accepted);
     for (int b = 0; b < batch; ++b) {
         if (accepted[b] < 0 || accepted[b] > drafts) return false;
+        if constexpr (Probability && !HostIds) {
+            int &next = output[b * (drafts + 1) + accepted[b]];
+            if (next == -1 && accepted[b] < drafts &&
+                !FastllmCudaMtpRecoverRoundedResidual(p, logits, draftIds, ws.results, next,
+                    b, accepted[b], drafts, vocab, ws.seed, ws.counter)) return false;
+        }
         for (int i = 0; i <= accepted[b]; ++i)
             if (output[b * (drafts + 1) + i] < 0 || output[b * (drafts + 1) + i] >= vocab) return false;
     }
@@ -369,6 +489,14 @@ bool FastllmCudaMtpRejectionFromProbs(const float *p, const float *logits,
 bool FastllmCudaMtpRejectionFromProbabilities(const float *p, const float *q,
         const int *draftIds, int *output, int *accepted, int batch, int drafts, int vocab) {
     return FastllmMtpReject<true>(p, q, nullptr, draftIds, output, accepted, batch, drafts, vocab);
+}
+
+const int *FastllmCudaMtpSmallResultRows(const int *accepted,int batch,int drafts) {
+    if (!accepted || batch <= 0 || drafts < 1 || drafts > 8) return nullptr;
+    auto &ws = GetWorkspace();
+    const size_t tokens = size_t(batch) * (drafts + 1);
+    return ws.results && tokens + batch <= ws.resultCapacity && ws.results + tokens == accepted
+        ? ws.results : nullptr;
 }
 
 bool FastllmCudaMtpRejectionFromHostProbabilities(const float *p, const float *q,

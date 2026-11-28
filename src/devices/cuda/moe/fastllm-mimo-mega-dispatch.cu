@@ -105,6 +105,16 @@ extern "C" int fastllm_ep8_mega_moe_run_masked(void *p, const void *x, void *y, 
 extern "C" int fastllm_ep8_mega_moe_run_batched(void *p, const void *x, void *y, const int32_t *i, const float *s, int rows, int capacity, const int *live) {
     auto *h = handle(p); return h ? h->api->run_batched(h->inner,x,y,i,s,rows,capacity,live) : 0;
 }
+extern "C" int fastllm_ep8_mega_moe_run_verify(void *p, const void *x, void *y,
+        const int32_t *i, const float *s, int rows, int capacity, const int *live) {
+    auto *h = handle(p);
+    if (!h) return 0;
+#ifdef FASTLLM_MIMO_MEGA_SM100
+    if (h->api == &blackwell)
+        return fastllm_sm100_mega_moe_run_verify(h->inner,x,y,i,s,rows,capacity,live);
+#endif
+    return h->api->run_batched(h->inner,x,y,i,s,rows,capacity,live);
+}
 extern "C" size_t fastllm_ep8_mega_moe_prefill_workspace_bytes(int rows, int ranks) {
     const auto *a = select(); return a ? a->prefill_workspace_bytes(rows,ranks) : 0;
 }
@@ -137,7 +147,16 @@ extern "C" int fastllm_ep8_mega_moe_owns_packed_weights() {
 #endif
 }
 extern "C" int fastllm_ep8_mega_moe_group_supported(const int*devices,int ranks) {
-    if(!devices||(ranks!=4&&ranks!=8))return 0;
+    if (!devices) return 0;
+    if (ranks == 1) {
+        int previous = -1;
+        if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(devices[0]) != cudaSuccess) return 0;
+        const auto *api = select();
+        const bool supported = api && api->workspace_bytes(1) > 0 && api->supported();
+        cudaSetDevice(previous);
+        return supported;
+    }
+    if (ranks != 4 && ranks != 8) return 0;
     for(int r=0;r<ranks;++r)for(int q=0;q<ranks;++q)if(q!=r){
         int access=0;
         if(devices[r]==devices[q]||cudaDeviceCanAccessPeer(&access,devices[r],devices[q])!=cudaSuccess||!access){
@@ -164,6 +183,7 @@ extern "C" void *fastllm_mxfp4_ep_create(const void *const *, const void *const 
     const void *const *, int, int) { return nullptr; }
 extern "C" void *fastllm_mxfp4_ep_create_shape(const void *const *, const void *const *, void *, size_t,
     const void *const *, int, int, int, int) { return nullptr; }
+extern "C" int fastllm_mxfp4_ep_set_map(void *, const uint8_t *) { return 0; }
 extern "C" int fastllm_mxfp4_ep_run(void *, const void *, void *, const int32_t *, const float *, int, int, const int *) { return 0; }
 extern "C" void fastllm_mxfp4_ep_destroy(void *) {}
 #endif

@@ -2,6 +2,7 @@
 #include "fastllm-swa-output.cuh"
 #include "fastllm-swa-layer.cuh"
 #include "fastllm-swa-verify-layer.cuh"
+#include "fastllm-cuda-launch.cuh"
 #include "fastllm-attention-output-rows.cuh"
 #ifdef FASTLLM_ENABLE_NAIVE_DSA_FUSED
 #include "devices/cuda/naive-n05-dsa-layer.cuh"
@@ -9,8 +10,7 @@
 #include <atomic>
 #include <memory>
 #include <vector>
-#include <cstdlib>
-#include <cstring>
+#include "devices/cuda/naive-n05-swa-settings.h"
 
 namespace {
 class SwaOutputState {
@@ -18,22 +18,25 @@ class SwaOutputState {
     fastllm_swa_output::Peers peers;
     uint64_t *epochs[8]{};
     const void *const kernel = (const void *)fastllm_swa_output::OutputNorm<32>;
-    bool verifySupported[4]{};
-    bool layerSupported = false, outputRouterSupported = false, rowsSupported = false;
+    enum VerifyVariant { Narrow, StagedWide, DirectWide, MxNarrow, MxFp8Narrow,
+                         MxFp8Wide, MxWide, MxBulk, VerifyVariants };
+    bool verifySupported[VerifyVariants]{};
+    bool layerSupported = false, mxLayerSupported = false, mxOutputSupported = false, outputRouterSupported = false, rowsSupported = false;
     bool rowsRouterExpertsSupported = false, rowsMmaSupported = false;
     bool preparedRouterSupported = false, routedRouterSupported = false;
+    bool swaRouterPdlSupported = false, unpreparedRouterPdlSupported = false;
+    bool wideRouterPdlSupported[2][2]{}; // [FP8 KV][prepared MoE input]
     bool preparedVectorRouterSupported = false, rowsDirectRouterSupported = false;
     bool widePreparedRouterSupported = false;
     // A registered output tuple alone does not establish that the eight-row
     // GEMM has warmed its process-lifetime BLAS handle outside capture.
     std::atomic<bool> rowsGemmPrepared[8]{};
 public:
-    static bool EnabledFromEnv() {
-        const char *value = std::getenv("FASTLLM_NAIVE_SWA_FUSION");
-        return !value || std::strcmp(value, "1") == 0;
+    static bool Enabled() {
+        return fastllm_swa_settings::Enabled("FASTLLM_NAIVE_SWA_FUSION");
     }
-    static std::unique_ptr<SwaOutputState> Create(const std::vector<int> &requested, bool enabled = EnabledFromEnv()) {
-        if (!enabled || requested.size() != 8) return {};
+    static std::unique_ptr<SwaOutputState> Create(const std::vector<int> &requested, bool enabled = Enabled()) {
+        if (requested.size() != 8 || !enabled) return {};
         auto state = std::unique_ptr<SwaOutputState>(new SwaOutputState);
         if (!state->Initialize(requested)) { cudaGetLastError(); return {}; }
         return state;
@@ -46,6 +49,21 @@ public:
                         &eps, &peers, &epochs[rank], &rank};
         return cudaLaunchCooperativeKernel(kernel,
             dim3(128), dim3(256), args, 0, cudaStreamPerThread);
+    }
+    bool MxOutputSupported() const { return mxOutputSupported; }
+    cudaError_t LaunchMxOutput(const void *input, const void *weight, const float *scales,
+            void *projected, void *hidden, const float *gamma, void *normed, float eps,
+            const float *routerWeight, float *router, int rank) {
+        using namespace fastllm_swa_layer;
+        void *standaloneNorm = routerWeight ? nullptr : normed;
+        void *args[] = {&input, &weight, &scales, &projected, &hidden, &peers,
+                        &epochs[rank], &rank, &gamma, &standaloneNorm, &eps};
+        auto status = cudaLaunchCooperativeKernel((const void *)MxOutput,
+            dim3(LayerBlocks), dim3(LayerThreads), args, 0, cudaStreamPerThread);
+        if (status != cudaSuccess || !routerWeight) return status;
+        NormRouter4096<<<Experts, RouterThreads, 0, cudaStreamPerThread>>>(
+            (const BF16 *)hidden, routerWeight, router, gamma, (BF16 *)normed, eps, nullptr);
+        return cudaGetLastError();
     }
     bool OutputRouterSupported() const { return outputRouterSupported; }
     cudaError_t LaunchOutputRouter(const void *input, const void *weight, void *projected,
@@ -95,8 +113,29 @@ public:
     }
     cudaError_t LaunchRowsNorm(const void *hidden, const float *normWeight, void *normed,
             float eps, const float *routerWeight, float *router, int rows,
-            const FastllmMoePreparedInput *prepared = nullptr) {
+            const FastllmMoePreparedInput *prepared = nullptr, bool afterSwa = false) {
         using namespace fastllm_swa_output;
+#if CUDART_VERSION >= 12000
+        if (afterSwa && prepared && rows > 8)
+            return fastllm::cuda_launch::LaunchProgrammatic<NormRowsRouterDirect<8, 4, true, 16, false, true>>(
+                dim3(32, 4), 256, 0, cudaStreamPerThread, (const BF16 *)hidden, routerWeight, router,
+                normWeight, (BF16 *)normed, eps, rows, *prepared, (const BF16 *)nullptr, (BF16 *)nullptr);
+        if (afterSwa && !prepared && rows > 8)
+            return fastllm::cuda_launch::LaunchProgrammatic<NormRowsRouterDirect<8, 4, false, 16, false, true>>(
+                dim3(32, (rows + 3) / 4), 256, 0, cudaStreamPerThread, (const BF16 *)hidden, routerWeight,
+                router, normWeight, (BF16 *)normed, eps, rows, FastllmMoePreparedInput{}, (const BF16 *)nullptr, (BF16 *)nullptr);
+        if (afterSwa && !prepared)
+            return fastllm::cuda_launch::LaunchProgrammatic<NormRowsRouterExperts<8, false, true>>(
+                dim3(32, (rows + 1) / 2), 256, 0, cudaStreamPerThread, (const BF16 *)hidden, routerWeight,
+                router, normWeight, (BF16 *)normed, eps, rows, FastllmMoePreparedInput{});
+#endif
+        if (prepared && prepared->epRank>=0) {
+#ifdef FASTLLM_ENABLE_NAIVE_FLEX_SM103
+            return static_cast<cudaError_t>(fastshared_ep_prepared_norm(hidden,routerWeight,router,normWeight,normed,eps,*prepared,afterSwa));
+#else
+            return cudaErrorNotSupported;
+#endif
+        }
         if (routerWeight && prepared && prepared->routed) {
             FastllmMoePreparedInput input = *prepared;
             void *params[] = {&hidden, &routerWeight, &router, &normWeight,
@@ -115,6 +154,12 @@ public:
                 (reinterpret_cast<uintptr_t>(normWeight) % 16 == 0) &&
                 (reinterpret_cast<uintptr_t>(routerWeight) % 16 == 0) &&
                 (reinterpret_cast<uintptr_t>(prepared->values) % 8 == 0)) {
+#if CUDART_VERSION >= 12000
+                if (afterSwa)
+                    return fastllm::cuda_launch::LaunchProgrammatic<NormRowsRouterDirect<8, 2, true, 8, false, true>>(
+                        dim3(32, 4), 256, 0, cudaStreamPerThread, (const BF16 *)hidden, routerWeight, router,
+                        normWeight, (BF16 *)normed, eps, rows, *prepared, (const BF16 *)nullptr, (BF16 *)nullptr);
+#endif
                 if (rows >= 7)
                     NormRowsRouterDirect<8><<<dim3(32, (rows + 1) / 2), 256, 0, cudaStreamPerThread>>>(
                         (const BF16 *)hidden, routerWeight, router, normWeight, (BF16 *)normed, eps, rows, *prepared);
@@ -142,21 +187,29 @@ public:
         }
         return cudaGetLastError();
     }
-    bool VerifySupported(int rows, bool mx = false) const {
-        if (mx) return rows >= 2 && rows <= 8 && verifySupported[3];
+    bool VerifySupported(int rows, bool mx = false, bool fp8Cache = false) const {
+        if (mx && rows > 8) return rows <= fastllm_swa_verify::RowLimit && verifySupported[fp8Cache ? MxFp8Wide : (fastllm_swa_verify::PackedThreads(rows, false) == 256 ? MxBulk : MxWide)];
+        if (mx) return rows >= 2 && rows <= 8 && verifySupported[fp8Cache ? MxFp8Narrow : MxNarrow];
         return rows >= 1 && rows <= fastllm_swa_verify::RowLimit &&
-            (rows <= 8 ? verifySupported[0] : verifySupported[1] || verifySupported[2]);
+            (rows <= 8 ? verifySupported[Narrow] : verifySupported[StagedWide] || verifySupported[DirectWide]);
     }
     cudaError_t LaunchVerify(fastllm_swa_verify::Args args, int rank,
             const float *normWeight, const float *routerWeight, float *router,
             const FastllmMoePreparedInput *prepared = nullptr) {
         args.peers = peers; args.epochs = epochs[rank]; args.rank = rank;
+        args.overlapRouter = args.rotary && args.rows >= 2 && args.rows <= 8 && routerWeight &&
+            (prepared ? swaRouterPdlSupported && prepared->overlapVerifyGate && (!prepared->routed || prepared->epRank>=0)
+                      : unpreparedRouterPdlSupported);
+        if (args.rotary && args.rows > 8 && args.rows <= 16 && routerWeight &&
+            (!prepared || (!prepared->routed && prepared->Valid(args.rows))))
+            args.overlapRouter = wideRouterPdlSupported[args.fp8Cache][prepared != nullptr] &&
+                UseRowsDirectRouter(args.hidden, normWeight, args.normed, routerWeight, args.rows);
         void *params[] = {&args};
-        const bool wide = args.rows > 8 && verifySupported[2];
+        const bool wide = args.rows > 8 && verifySupported[DirectWide];
         const bool mx = args.outputScales != nullptr;
-        const auto *kernel = fastllm_swa_verify::Kernel(args.rows, wide, mx);
-        const int threads = fastllm_swa_verify::Threads(args.rows);
-        const int shared = fastllm_swa_verify::SharedBytes(args.rows, wide, mx);
+        const auto *kernel = fastllm_swa_verify::Kernel(args.rows, wide, mx, args.fp8Cache);
+        const int threads = mx ? fastllm_swa_verify::PackedThreads(args.rows, args.fp8Cache) : fastllm_swa_verify::Threads(args.rows);
+        const int shared = fastllm_swa_verify::SharedBytes(args.rows, wide, mx, args.fp8Cache);
         cudaError_t status;
 #if CUDART_VERSION >= 12000
         if (args.rotary) {
@@ -175,24 +228,28 @@ public:
             status = cudaLaunchCooperativeKernel(kernel, dim3(128), dim3(threads), params, shared, cudaStreamPerThread);
         if (status != cudaSuccess) return status;
         return LaunchRowsNorm(args.hidden, normWeight, args.normed, args.eps,
-                              routerWeight, router, args.rows, prepared);
+                              routerWeight, router, args.rows, prepared, args.overlapRouter);
     }
 #ifdef FASTLLM_ENABLE_NAIVE_DSA_FUSED
     cudaError_t LaunchDsa(FastllmNaiveDSALayerArgs args, int rank, const float *postNorm,
-                          const float *routerWeight, float *router, const FastllmMoePreparedInput *prepared, bool deferPostNorm = false) {
-        args.rank = rank;
-        args.epochs = epochs[rank];
-        for (int i = 0; i < 8; ++i)
-            args.peers[i] = peers.data[i];
-        auto status = FastllmCudaNaiveDSALayerLaunch(args);
-        if (status != cudaSuccess)
-            return status;
+                          const float *routerWeight, float *router, const FastllmMoePreparedInput *prepared, bool deferPostNorm, const std::vector<FastllmNaiveDSALayerArgs> &tiles) {
+        auto launch = [&](FastllmNaiveDSALayerArgs tile) {
+            tile.rank = rank;
+            tile.epochs = epochs[rank];
+            for (int i = 0; i < 8; ++i) tile.peers[i] = peers.data[i];
+            return FastllmCudaNaiveDSALayerLaunch(tile);
+        };
+        if (tiles.empty()) {
+            if (auto status = launch(args); status != cudaSuccess) return status;
+        } else for (const auto &tile : tiles) {
+            if (auto status = launch(tile); status != cudaSuccess) return status;
+        }
         if(deferPostNorm)return cudaSuccess;
         return LaunchRowsNorm(args.hidden, postNorm, args.normed, args.eps, routerWeight, router, args.rows,
                               prepared);
     }
 #endif
-    bool LayerSupported() const { return layerSupported; }
+    bool LayerSupported(bool mx = false) const { return mx ? mxLayerSupported : layerSupported; }
     cudaError_t LaunchLayer(fastllm_swa_layer::Args args, int rank) {
         using namespace fastllm_swa_layer;
         args.peers = peers;
@@ -200,8 +257,8 @@ public:
         args.rank = rank;
         void *params[] = {&args};
         cudaError_t status = cudaLaunchCooperativeKernel(
-            (const void *)Layer, dim3(LayerBlocks), dim3(LayerThreads),
-            params, StagingBytes, cudaStreamPerThread);
+            args.qkvScales ? (const void *)Layer<true> : (const void *)Layer<false>, dim3(LayerBlocks), dim3(LayerThreads),
+            params, args.qkvScales ? MxStagingBytes : StagingBytes, cudaStreamPerThread);
         if (status != cudaSuccess) return status;
         NormRouter4096<<<Experts, RouterThreads, 0, cudaStreamPerThread>>>(
             args.hidden, args.routerWeight, args.routerOut, args.postNorm,
@@ -235,44 +292,44 @@ private:
         }
         // This optional implementation reuses the output mailbox. A capability
         // miss must not disable the established output-only backend.
-        bool stagesEnabled = true;
-        for (const char *name : {"FASTLLM_NAIVE_SWA_QKV_FUSION", "FASTLLM_NAIVE_SWA_CORE"}) {
-            const char *value = std::getenv(name);
-            if (value && std::strcmp(value, "1") != 0) stagesEnabled = false;
-        }
-        layerSupported = stagesEnabled;
-        if (layerSupported) for (int device : requested) {
+        const bool stagesEnabled = fastllm_swa_settings::QkvEnabled() && fastllm_swa_settings::CoreEnabled();
+        auto canLaunchLayer = [&](const void *full, int shared, int minPtx) {
             using namespace fastllm_swa_layer;
-            const void *full = (const void *)fastllm_swa_layer::Layer;
-            cudaDeviceProp p{}; cudaFuncAttributes attributes{}; int active = 0;
-            if (cudaSetDevice(device) != cudaSuccess ||
-                cudaGetDeviceProperties(&p, device) != cudaSuccess ||
-                cudaFuncSetAttribute(full, cudaFuncAttributeMaxDynamicSharedMemorySize, StagingBytes) != cudaSuccess ||
-                cudaFuncGetAttributes(&attributes, full) != cudaSuccess ||
-                attributes.ptxVersion < 80 ||
-                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, full, LayerThreads, StagingBytes) != cudaSuccess ||
-                active * p.multiProcessorCount < LayerBlocks) {
-                layerSupported = false;
-                cudaGetLastError();
+            if (!stagesEnabled) return false;
+            for (int device : requested) {
+                cudaDeviceProp p{}; cudaFuncAttributes attributes{}; int active = 0;
+                if (cudaSetDevice(device) != cudaSuccess || cudaGetDeviceProperties(&p, device) != cudaSuccess ||
+                    cudaFuncSetAttribute(full, cudaFuncAttributeMaxDynamicSharedMemorySize, shared) != cudaSuccess ||
+                    cudaFuncGetAttributes(&attributes, full) != cudaSuccess || attributes.ptxVersion < minPtx ||
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, full, LayerThreads, shared) != cudaSuccess ||
+                    active * p.multiProcessorCount < LayerBlocks) {
+                    cudaGetLastError();
+                    return false;
+                }
             }
-        }
+            return true;
+        };
+        layerSupported = canLaunchLayer((const void *)fastllm_swa_layer::Layer<false>, fastllm_swa_layer::StagingBytes, 80);
+        mxLayerSupported = canLaunchLayer((const void *)fastllm_swa_layer::Layer<true>, fastllm_swa_layer::MxStagingBytes, 89);
+        mxOutputSupported = canLaunchLayer((const void *)fastllm_swa_layer::MxOutput, 0, 89);
         // Every schedule reuses the established mailbox and must be resident
         // on all ranks. The direct-input query tile falls back to the original
         // N8 staging schedule when its required resources are unavailable.
-        for (int variant = 0; variant < 4; ++variant) {
+        for (int variant = 0; variant < VerifyVariants; ++variant) {
             verifySupported[variant] = stagesEnabled;
             if (!stagesEnabled) continue;
-            const int rows = variant == 1 || variant == 2 ? 64 : 8;
-            const void *entry = fastllm_swa_verify::Kernel(rows, variant == 2, variant == 3);
-            const int threads = fastllm_swa_verify::Threads(rows);
-            const int shared = fastllm_swa_verify::SharedBytes(rows, variant == 2, variant == 3);
+            const int rows = variant == MxWide ? 16 : (variant == StagedWide || variant == DirectWide || variant >= MxFp8Wide ? 64 : 8);
+            const bool fp8Cache = variant == MxFp8Narrow || variant == MxFp8Wide;
+            const void *entry = fastllm_swa_verify::Kernel(rows, variant == DirectWide, variant >= MxNarrow, fp8Cache);
+            const int threads = variant >= MxNarrow ? fastllm_swa_verify::PackedThreads(rows, fp8Cache) : fastllm_swa_verify::Threads(rows);
+            const int shared = fastllm_swa_verify::SharedBytes(rows, variant == DirectWide, variant >= MxNarrow, fp8Cache);
             for (int device : requested) {
                 cudaDeviceProp p{}; cudaFuncAttributes a{}; int active = 0;
                 if (cudaSetDevice(device) != cudaSuccess ||
                     cudaGetDeviceProperties(&p, device) != cudaSuccess ||
                     cudaFuncSetAttribute(entry, cudaFuncAttributeMaxDynamicSharedMemorySize, shared) != cudaSuccess ||
                     cudaFuncGetAttributes(&a, entry) != cudaSuccess || a.ptxVersion < 80 ||
-                    (variant == 3 && (p.major != 10 || p.minor != 3 || a.ptxVersion < 89)) ||
+                    (variant >= MxNarrow && (p.major != 10 || p.minor != 3 || a.ptxVersion < 89)) ||
                     a.maxThreadsPerBlock < threads ||
                     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, entry, threads, shared) != cudaSuccess ||
                     active * p.multiProcessorCount < 128) {
@@ -404,6 +461,45 @@ private:
                 }
             }
         }
+#if CUDART_VERSION >= 12000
+        // Each rank must have PDL instructions in both producer and consumer.
+        auto pdlKernel = [](const void *entry, int threads) {
+            cudaFuncAttributes attr{};
+            if (cudaFuncGetAttributes(&attr, entry) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            return attr.binaryVersion >= 90 && attr.ptxVersion >= 90 && attr.maxThreadsPerBlock >= threads;
+        };
+        swaRouterPdlSupported = verifySupported[MxNarrow] && preparedVectorRouterSupported;
+        for (bool fp8 : {false, true}) for (bool prepare : {false, true}) {
+            const auto *producer = fastllm_swa_verify::Kernel(16, true, true, fp8);
+            const void *consumer = prepare ? (const void *)fastllm_swa_output::NormRowsRouterDirect<8, 4, true, 16, false, true>
+                                           : (const void *)fastllm_swa_output::NormRowsRouterDirect<8, 4, false, 16, false, true>;
+            bool &supported = wideRouterPdlSupported[fp8][prepare];
+            supported = verifySupported[fp8 ? MxFp8Wide : MxWide] && rowsDirectRouterSupported &&
+                (!prepare || widePreparedRouterSupported);
+            for (int device : requested) {
+                if (!supported) break;
+                supported = cudaSetDevice(device) == cudaSuccess && pdlKernel(producer, 1024) && pdlKernel(consumer, 256);
+                if (!supported) cudaGetLastError();
+            }
+        }
+        unpreparedRouterPdlSupported = verifySupported[MxNarrow] && rowsRouterExpertsSupported;
+        for (int device : requested) {
+            if (!swaRouterPdlSupported && !unpreparedRouterPdlSupported) break;
+            if (cudaSetDevice(device) != cudaSuccess ||
+                !pdlKernel(fastllm_swa_verify::Kernel(8, false, true), fastllm_swa_verify::Threads(8))) {
+                swaRouterPdlSupported = unpreparedRouterPdlSupported = false;
+                cudaGetLastError();
+                break;
+            }
+            swaRouterPdlSupported = swaRouterPdlSupported &&
+                pdlKernel((const void *)fastllm_swa_output::NormRowsRouterDirect<8, 2, true, 8, false, true>, 256);
+            unpreparedRouterPdlSupported = unpreparedRouterPdlSupported &&
+                pdlKernel((const void *)fastllm_swa_output::NormRowsRouterExperts<8, false, true>, 256);
+        }
+#endif
         devices = requested;
         for (int r = 0; r < 8; ++r) {
             cudaSetDevice(devices[r]);

@@ -1,5 +1,6 @@
 // Host-only descriptor regression. Fake device addresses are never submitted
 // to CUDA; exercise the real validation, rebinding and request lifecycle code.
+#include "devices/multicuda/fastllm-naive-context-indexer.h"
 #include "naive_n05_tp.h"
 #include "naive_n05_parallel.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
@@ -16,12 +17,33 @@ static void Check(bool ok, const char *message) {
 namespace fastllm {
 struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
     static void CheckAttentionPlan() {
-        Check(AttentionParallelState::SupportsStablePrefillReduction({120, 120}),
+        Check(FastllmCudaStablePrefillReduction({120, 120}),
               "SM120 ranks must share the stable prefill reduction");
         for (const std::vector<int> &archs : std::vector<std::vector<int>>{
                  {120, 90}, {90, 120}, {120, 121}, {120, 0}, {90, 90}, {}}) {
-            Check(!AttentionParallelState::SupportsStablePrefillReduction(archs),
+            Check(!FastllmCudaStablePrefillReduction(archs),
                   "unsupported rank must disable stable prefill for the whole group");
+        }
+        const NaiveVerifyAttentionPlan packed{true, false, false}, whole{false, true, true};
+        Check(packed.ForLayer(true, false, false, true, true, false).packed &&
+              !packed.ForLayer(true, true, false, true, false, false),
+              "packed SWA requires the ring cache");
+        Check(packed.ForLayer(false, false, true, true, false, true).packed &&
+              !packed.ForLayer(false, true, true, true, false, true) &&
+              !packed.ForLayer(false, false, false, true, false, true),
+              "packed DSA requires local context indices and a materialized residual");
+        Check(whole.ForLayer(true, true, false, false, true, false).swa &&
+              !whole.ForLayer(true, false, false, false, true, false) &&
+              whole.ForLayer(false, false, true, false, false, false).dsa,
+              "whole-layer SWA and DSA accept their own producer state");
+        for (int arch : {90, 103, 120}) {
+            NaiveVerifyAttentionPlan replica{};
+            replica.replicaArch = arch;
+            for (int requests : {0, 1, 2, 8, 16}) {
+                const bool supported = requests == 1 || (arch == 90 && requests > 1);
+                Check(replica.ForLayer(true, false, false, requests, true, false).replica == supported,
+                      "replicated SWA must respect the cache request count on each architecture");
+            }
         }
         // The plan must also track large batches and arbitrary request order.
         {
@@ -110,7 +132,7 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
     NaiveN05PrefixCacheTestAccess() {
         for (int groups : {1, 2, 4, 8}) {
             attentionDP = groups;
-            for (int requests : {1, 17, 513, 769, 1024, 1025, 1536, 2048, 2049, 3072, 4097}) {
+            for (int requests : {1, 17, 73, 75, 77, 513, 769, 1024, 1025, 1536, 2048, 2049, 3072, 4097}) {
                 const int peak = (requests + groups - 1) / groups;
                 draftEnabled = false;
                 const auto buckets = LocalServingGraphBuckets(requests);
@@ -121,8 +143,14 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
                 }
                 draftEnabled = true;
                 const int window = std::min(requests, peak + (peak + 3) / 4);
-                Check(LocalServingGraphBuckets(requests) == SpeculativeGraphBuckets(window),
-                      "verification graph must cover the reserved owner window");
+                const auto verify = LocalServingGraphBuckets(requests);
+                const auto base = SpeculativeGraphBuckets(window);
+                for (int live = 1; live <= window; ++live) {
+                    const int expected = groups > 1 && window >= 48 && live > 32 && live <= 48
+                        ? 48 : *std::lower_bound(base.begin(), base.end(), live);
+                    Check(DecodeGraphBatch::Select(live, verify).graphRows == expected,
+                          "verification graph selected the wrong owner batch size");
+                }
             }
         }
         draftEnabled = false;

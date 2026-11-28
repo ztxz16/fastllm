@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 #include "fastllm-custom-allreduce-multicast.cuh"
@@ -39,6 +40,30 @@ __device__ __forceinline__ uint64_t TaggedPeerLoad(const uint64_t *p) {
 #endif
     return x;
 }
+// All eight ranks publish a BF16 pair at the same offset of their own slot.
+__device__ __forceinline__ unsigned TaggedPeerReduceBf16Pair(const char *local, size_t slotBytes, uint32_t tag) {
+    uint64_t packets[8];
+    bool ready;
+    do {
+        ready = true;
+        #pragma unroll
+        for (int rank = 0; rank < 8; ++rank) {
+            packets[rank] = TaggedPeerLoad(reinterpret_cast<const uint64_t *>(local + rank * slotBytes));
+            ready &= uint32_t(packets[rank]) == tag;
+        }
+    } while (!ready);
+    float2 sum{};
+    #pragma unroll
+    for (int rank = 0; rank < 8; ++rank) {
+        unsigned bits = uint32_t(packets[rank] >> 32);
+        float2 value = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&bits));
+        if (rank == 0) sum = value;
+        else { sum.x += value.x; sum.y += value.y; }
+    }
+    const auto rounded = __floats2bfloat162_rn(sum.x, sum.y);
+    return *reinterpret_cast<const unsigned *>(&rounded);
+}
+
 struct TaggedPeerPointers {
     char *data[8]{};
     char *multicast = nullptr;
@@ -302,8 +327,15 @@ public:
         return result;
     }
 
-    bool CanUse(int count) const {
+    bool CanUse(int count, bool fp32 = false) const {
+        if (verifySm103 && (fp32 || count != 6 * 5120)) return false;
         return ready && count > 0 && count <= kTaggedPeerMaxElements && count % 64 == 0;
+    }
+
+    // Direct BF16 publications use one tagged word per pair and no gather
+    // workspace. The rollover sweep covers all payload words in the frame.
+    bool CanUseBf16Publish(int elements) const {
+        return ready && elements > 0 && elements % 64 == 0 && elements / 2 <= kTaggedPeerMaxElements * 3 / 2;
     }
 
     TaggedPeerView View(int rank) const {
@@ -314,7 +346,7 @@ public:
     }
 
     bool Launch(const void *input, void *output, int count, int rank, bool fp32 = false) const {
-        if (!CanUse(count) || rank < 0 || rank >= 8) return false;
+        if (!CanUse(count, fp32) || rank < 0 || rank >= 8) return false;
         if (!fp32 && multicast) {
             TaggedPeerPointers mapped = peers;
             mapped.multicast = multicast->Broadcast(rank);
@@ -372,7 +404,7 @@ public:
     void ReleaseAfterDrain() { Release(false); }
 
 private:
-    bool ready = false;
+    bool ready = false, verifySm103 = false;
     TaggedPeerPointers peers{};
     std::unique_ptr<TaggedMulticastMemory> multicast;
     std::array<uint64_t *, 8> epochs{};
@@ -381,13 +413,20 @@ private:
     static constexpr size_t frameBytes = slotBytes * 8;
 
     bool Initialize(const std::vector<int> &requested) {
-        // This geometry is validated on eight Hopper GPUs with fast peer links.
-        // Other topologies/architectures retain the existing custom/NCCL paths.
+        // SM103 uses the measured BF16 six-row unicast reduction. Hopper also
+        // supports multicast, FP32 and joint collectives.
         if (requested.size() != 8) return false;
+        const char *setting = std::getenv("FASTLLM_DSV41_VERIFY_PEER_AR");
+        const bool enableVerify = setting && setting[0] == '1' && setting[1] == '\0';
         for (int device : requested) {
-            int major = 0, multiprocessors = 0;
-            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
-                                       device) != cudaSuccess || major != 9) return false;
+            int major = 0, minor = 0, multiprocessors = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess)
+                return false;
+            if (major != 9 && !(major == 10 && enableVerify &&
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+                minor == 3)) return false;
+            if (device == requested.front()) verifySm103 = major == 10;
+            if (verifySm103 != (major == 10)) return false;
             // FP32 scatter/reduce/gather has dependencies between CTAs. Keep
             // the bounded grid resident even on devices with reduced SM counts.
             if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount,
@@ -408,7 +447,7 @@ private:
             ~RestoreDevice() { cudaSetDevice(device); }
         } restore{original};
         devices = requested;
-        multicast = TaggedMulticastMemory::Create(devices, frameBytes * kTaggedPeerBuffers);
+        if (!verifySm103) multicast = TaggedMulticastMemory::Create(devices, frameBytes * kTaggedPeerBuffers);
         for (size_t rank = 0; rank < devices.size(); ++rank) {
             if (cudaSetDevice(devices[rank]) != cudaSuccess) return false;
             // A build targeting pre-Volta PTX can run on Hopper via JIT, but

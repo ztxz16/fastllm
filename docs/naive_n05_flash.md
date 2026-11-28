@@ -155,15 +155,32 @@ ctest --test-dir build -R '^naive_n05_(fp4_(kv|vector)|kvmem(_transition|_prefix
 Indexer context parallel，长上下文 prefill/decode 可能变慢，需按负载选择。
 批量 decode 每层只广播一次整批 TopK，支持现有的预捕获 Graph 回放。
 
-### H20 上的 TP8/EP1 MXFP4 单请求解码
+### H20 上的 TP8/EP1 MXFP4 解码
 
-Naive Exp18 MXFP4 在 8 张 H20（每卡 78 SM）上使用
-`--tp 8 --ep 1 --attn-dp-size 1 --max_batch 1 --atype bfloat16` 时，
-符合布局和比例范围的专家分片会自动使用 TP-local MegaMoE。解码和 DSpark 验证
-直接读取常驻的重排权重，每层通过 TP all-reduce 合并结果。加载时逐层释放原始权重。
-prefill 在每卡复用的单层缓冲区中还原原始布局，再调用常规 TP 算子。
-启动日志中的 `backend=mega-tp/packed-stage` 表示该后端已就绪。
-更大的服务批量继续使用常规 TP 后端。
+Naive Exp18 使用 BF16 激活、TP8/EP1 和 `--max_batch` 1 到 4 时，后端会检查八个
+SM90 设备、专家分片、量化比例和内核驻留条件。检查通过后，启动日志会显示
+`backend=mega-tp/packed-stage`。DSpark 7 显式设置 `FASTLLM_NAIVE_MOE_FUSION=1`
+时可使用最多 8 个请求。长 prefill 需要逐层恢复专家权重，因此 5 到 8 个请求默认沿用原有 TP 后端。
+
+解码和验证直接读取常驻的重排专家权重，再通过 TP all-reduce 合并各卡结果。
+加载时逐层释放原始专家分片。长 prefill 在每卡共享的单层缓冲区还原权重，再执行常规 TP 专家计算。
+
+### SM90 上的 DSpark 验证分派
+
+这里的验证行数是一个 Attention rank 在本轮处理的 token 总数。DSpark 7 每个请求占 1 到 8 行。
+例如三个请求分别占 8、3、7 行时，本地 Attention 处理 18 行。CUDA Graph 可以把请求补齐到捕获桶，
+重放时仍从设备读取实际位置、长度和 KV 绑定。PDL 只改变相邻 kernel 的启动依赖。
+
+| 后端入口 | 行数和布局如何影响执行 |
+|---|---|
+| DP SWA | 支持本地 1–128 行、每个请求 1–8 行的 BF16 或 E4M3 ring KV。1–16 行逐查询计算，更大批次在同一请求内共享最多四个查询的 KV。每个请求使用自己的起始行，尾部查询和空位置分别处理。 |
+| DP DSA | BF16 的一个或两个 KV 所有者可用 协作内核，两请求长度可不同。更多所有者及 FP8 KV 走分段融合，支持 1–128 行、Top‑K 2048、缓存容量 2049–65536。容量指图预留空间，重放时 live 长度可低于 2048。不符合分段融合容量条件时，由已有短上下文或通用 DSA 接手。 |
+| DSA Indexer | 打包权重保留 Q、K、权重投影的原有顺序。1–2 行使用小 GEMV，3–64 行使用打包 GEMM，65–128 行按设备和行数检查三个参考 GEMM 的 split‑K 方案。无法共用归约方式时向同一缓冲区写三个连续分区，后续准备核直接读取。BF16 每组最多两个查询，FP8 最多四个，分组以请求边界为限。 |
+| MXFP8 QKV 和 O 投影 | 小批量按 8、16 行 tile 分派，大批量按 32、64、128 行 tile 分派。尾 tile 只发布有效输出。投影依赖权重布局、对齐和可用工作区，单行保留现有投影入口。 |
+| TP8 Attention、Router 和 TP 收尾 | TP 的 SWA 与 DSA 使用本地 head 分片。BF16 ring SWA 在 1–8 行可走四阶段路径，余下形状按布局和 peer 工作区分派。Router 在可用时由 Attention 收尾写出。TP 本地专家到 AllReduce/Add/RMSNorm 的 PDL 在 2–16 行内按实际前驱判断。复制的 DSA 小核要求同一份 KV，上下文分片 DSA 另外检查页布局和容量。 |
+| 首个稠密 MLP | 9–128 行可用 16 行 TMA tile 合并 gate、up 和 SwiGLU，最后一块掩掉多余行。down 投影独立。小行数和更大矩阵沿用对应的稠密计算后端。 |
+| MXFP4 专家 | EP8 的 decode arena 容纳每 rank 1–128 个公共行，按上界 8、16、32、64、128 选择模板。单源行可用更小的 prologue。各 rank 按公共行数选同一集体操作，实际短 rank 和空 rank 屏蔽无效路由。TP8/EP1 已选 MegaMoE 时，内置路由按最多 32 行分块，外部已选路由按最多 8 行分块。 |
+| 草稿 Attention、MLP 和 head | DP 单个本地 KV 所有者的 Attention 支持 1–8 行，多个所有者由已有批处理入口接手。DP 稠密 MLP 在 1–16 行内合并投影、激活、残差及归一化，超过 16 行用批量 GEMM。owner head 可处理 1–8 个本地请求，受词表、采样配置和 cooperative grid 驻留容量约束。此处 head 的计数单位是请求。 |
 
 ### EP8 与内置 MegaMoE
 
@@ -960,3 +977,10 @@ FP8 Tensor Core 计算，输出仍为 BF16。此参数复用已有的 native FP8
 不支持的 CUDA 版本/设备、形状、Graph 捕获及小批量保留原有权重量化实现。
 转换权重和量化激活都会引入数值误差，需要按实际语料评估；关闭激活量化不会还原已量化权重，
 恢复原始精度须移除 dtype 配置后重新加载模型。
+
+### SM90 上的 MXFP4 EP8 专家分布
+
+默认按专家编号连续分到八张卡。对有 256 个专家、每次路由选择 8 个专家的模型，
+可将 `FASTLLM_SM90_EP_PLACEMENT` 设为 JSON 文件路径。以模型层号的十进制字符串为键，
+每个 MoE 层提供 0 到 255 的完整排列。数组下标是逻辑专家编号，值是物理槽位，
+每张卡连续持有 32 个槽位。加载时重排权重，推理时沿用模型原有的逻辑路由编号。

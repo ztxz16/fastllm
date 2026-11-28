@@ -1,4 +1,6 @@
 #include "naive-n05-draft-fused.h"
+#include "naive-n05-draft-attention.cuh"
+#include "fastllm-cuda-graph-api.cuh"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
@@ -44,6 +46,28 @@ thread_local std::string error;
 void Check(cudaError_t result) {
     if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
 }
+// Parent kernels publish immutable-preload work with CUDA's programmatic
+// launch edge. Consumers fence their first dependent read inside the kernel.
+cudaGraphNode_t AddDraftKernel(cudaGraph_t graph,cudaGraphNode_t parent,
+        const cudaKernelNodeParams &params,bool early) {
+    cudaGraphNode_t node;
+#if CUDART_VERSION >= 12030
+    if (parent && early) {
+        Check(cudaGraphAddKernelNode(&node,graph,nullptr,0,&params));
+        cudaGraphEdgeData edge{};
+        edge.type=cudaGraphDependencyTypeProgrammatic;
+        edge.from_port=cudaGraphKernelNodePortProgrammatic;
+#if CUDART_VERSION >= 13000
+        Check(cudaGraphAddDependencies(graph,&parent,&node,&edge,1));
+#else
+        Check(cudaGraphAddDependencies_v2(graph,&parent,&node,&edge,1));
+#endif
+        return node;
+    }
+#endif
+    Check(cudaGraphAddKernelNode(&node,graph,parent?&parent:nullptr,parent?1:0,&params));
+    return node;
+}
 struct Allocation {
     void *ptr = nullptr; int device = -1;
     Allocation(size_t bytes, int gpu) : device(gpu) {
@@ -83,9 +107,7 @@ struct ContextPlans {
         for (auto exec : execs) if (exec) cudaGraphExecDestroy(exec);
     }
 };
-// The device packet includes an optional accepted count without growing the
-// existing allocation. Rows <= 8 and oldLength <= 1023 fit in 16 bits; the
-// public host descriptor ABI and its full-width validation remain unchanged.
+// Compact lengths leave room for the accepted count pointer in each descriptor.
 struct PreparedContextRequest {
     const void *features;
     const void *const *cacheTable;
@@ -101,7 +123,7 @@ struct ContextInputs {
     unsigned *alias=nullptr;
     cudaStream_t stream=nullptr;
     cudaEvent_t ready=nullptr,acceptedReady=nullptr;
-    bool inFlight=false,hasAccepted=false;
+    bool inFlight=false,hasAccepted=false,hasProposal=false;
     explicit ContextInputs(int d):device(d) {}
     ~ContextInputs() {
         cudaSetDevice(device);
@@ -157,8 +179,9 @@ struct State {
     int layers, rows, window, prepared = 0; float eps, theta;
     bool contextReady = false, headReady = false;
     bool programmatic = false, hopper = false;
+    bool hopperBodyPdl = false;
     bool batchMlp = true, batchMlp4 = true;
-    bool batchAttention = true, batchAttention4 = true;
+    bool batchAttention = true, batchAttention4 = true, compactAttentionPair = false;
     bool batchHead = true, batchHead4 = true;
     bool batchContext = true, batchContext4 = true;
 };
@@ -220,37 +243,90 @@ __global__ void ContextTrim(const void *const *table, int count, int request, in
     ContextTrimBody(table,count,request,keep,drop,values);
 }
 constexpr int ContextSmem = kD12WeightOffset + kD12WeightBytes;
+constexpr int ContextQuadBytes(bool hopper) {
+    static_assert(kD12QuadBytes >= ContextBytes(true));
+    return hopper ? kD12QuadBytes : ContextSmem;
+}
+struct WatchdogTile { const unsigned *lanes[4]; };
+
 __global__ __launch_bounds__(kThreads, HopperImage ? 2 : 1) void FusedDraftContext(const __grid_constant__ FcCtxKvArgs a) {
     extern __shared__ __align__(128) unsigned char memory[];
     __syncthreads(); FcCtxKvBody::run<false,false,HopperImage>(memory, a);
 }
+template<bool GridTrim = false>
 __device__ void ContextPreparedBody(unsigned char *memory, const FcCtxKvArgs &base, const PreparedContextRequest *request,
         int window, float theta) {
+    // Kernel entry already retires this rank's previous mailbox readers.
+    // Let peers observe readiness while we retain the rolling KV prefix.
+    if constexpr (GridTrim) {
+        if (blockIdx.x == 0 && threadIdx.x == 0)
+            rendezvous_announce(base.fc.mailbox_peers, base.fc.rank, unsigned(*base.fc.replay_generation));
+    }
     const auto &d = *request;
     const int rows = d.accepted ? *d.accepted+1 : d.rows;
     if (rows < 1 || rows > d.rows) { asm volatile("trap;"); return; }
     const int keep = min(int(d.oldLength),window-1-rows), drop = d.oldLength-keep;
-    static_assert(ContextSmem >= 1024*32*2);
-    if (blockIdx.x < 40 && keep && drop)
-        ContextTrimBody(d.cacheTable,d.tableRequests,d.tableRequest,keep,drop,
-            reinterpret_cast<uint4 *>(memory));
-    // FC consumes the request's immutable features directly and pads in each
-    // CTA's shared memory. No cross-CTA input preparation remains. Join only
-    // local trim readers before reusing shared memory; FC's existing grid join
-    // retires every trim before any later KV output can overwrite its source.
-    __syncthreads();
+    // The singleton grid covers ten caches. Each lane holds its prefix until
+    // FC's existing grid join retires the source reads. New KV starts at keep.
+    constexpr int caches = 5 * 2, vectorsPerRow = 128 / 8;
+    constexpr int minThreads = (kCtas / caches) * kThreads;
+    static_assert(minThreads > 0);
+    constexpr int chunks = (1024 * vectorsPerRow + minThreads - 1) / minThreads;
+    const int cache = blockIdx.x % caches;
+    const int first = (blockIdx.x / caches) * kThreads + threadIdx.x;
+    const int stride = ((kCtas + caches - 1 - cache) / caches) * kThreads;
+    uint4 saved[chunks], *kv = nullptr;
+    if constexpr (GridTrim) {
+        kv = reinterpret_cast<uint4 *>(const_cast<void *>(
+            d.cacheTable[((cache / 2) * d.tableRequests + d.tableRequest) * 2 + cache % 2]));
+#pragma unroll
+        for (int i = 0; i < chunks; ++i) {
+            const int at = first + i * stride;
+            if (drop && at < keep * vectorsPerRow) saved[i] = kv[at + drop * vectorsPerRow];
+        }
+    } else {
+        static_assert(ContextSmem >= 1024 * 32 * 2);
+        if (blockIdx.x < 40 && keep && drop)
+            ContextTrimBody(d.cacheTable, d.tableRequests, d.tableRequest, keep, drop,
+                reinterpret_cast<uint4 *>(memory));
+        __syncthreads();
+    }
     FcCtxKvArgs a = base;
     a.fc.target_hidden=static_cast<const B*>(d.features);
     a.kv.cache_table = request->cacheTable;
     a.kv.table_requests = request->tableRequests; a.kv.table_request = request->tableRequest;
-    FcCtxKvBody::run<true,false,HopperImage>(memory,a,{rows,d.position,keep,window,theta});
+    FcCtxKvBody::run<true,false,HopperImage,GridTrim>(memory,a,{rows,d.position,keep,window,theta});
+    if constexpr (GridTrim) {
+#pragma unroll
+        for (int i = 0; i < chunks; ++i) {
+            const int at = first + i * stride;
+            if (drop && at < keep * vectorsPerRow) kv[at] = saved[i];
+        }
+    }
 }
 __global__ __launch_bounds__(kThreads, HopperImage ? 2 : 1) void FusedDraftContextPrepared(
         const __grid_constant__ FcCtxKvArgs base, const PreparedContextRequest *request,
         int window, float theta,const unsigned *fallback=nullptr) {
     if(fallback && !*fallback)return;
     extern __shared__ __align__(128) unsigned char memory[];
-    ContextPreparedBody(memory,base,request,window,theta);
+    ContextPreparedBody<true>(memory,base,request,window,theta);
+}
+// Stage attention weights while context computes KV. Its dependency wait covers
+// both the KV writes and retirement of this rank's previous mailbox readers.
+__global__ __launch_bounds__(kThreads,HopperImage ? 2 : 1) void ContinuationContext(
+        const __grid_constant__ FcCtxKvArgs base,const PreparedContextRequest *request,int window,float theta) {
+    extern __shared__ __align__(128) unsigned char memory[];
+    naivert::pdl::trigger_dependents<true>();
+    ContextPreparedBody<true>(memory,base,request,window,theta);
+    if (blockIdx.x==0 && threadIdx.x==0) {
+        const auto &fc=base.fc;
+        const unsigned epoch=unsigned(*fc.replay_generation);
+        rendezvous_announce(fc.mailbox_peers,fc.rank,epoch);
+        rendezvous_wait(fc.mailbox_peers[fc.rank],fc.rank,epoch,
+            naivert::MailboxWatchdog{fc.watchdog_limit_ns,fc.watchdog_flag});
+        *fc.replay_generation=int(epoch+1);
+        if (*fc.watchdog_flag & naivert::kMailboxWatchdogTripped) asm volatile("trap;");
+    }
 }
 struct ContextTileArgs { FcCtxKvArgs requests[2]; };
 __device__ bool ContextOverlap(const void *a,size_t na,const void *b,size_t nb) {
@@ -339,7 +415,7 @@ __global__ __launch_bounds__(kThreads,1) void FusedDraftContextTile(
 
 template<int Requests> struct ContextRequests { FcCtxKvArgs lanes[Requests]; };
 template<int Requests>
-__global__ __launch_bounds__(kThreads,1) void FusedDraftContextRequests(
+__global__ __launch_bounds__(kThreads,HopperImage ? 2 : 1) void FusedDraftContextRequests(
         const __grid_constant__ ContextRequests<Requests> tile,const PreparedContextRequest* requests,
         int window,float theta,const unsigned *fallback=nullptr) {
     if(fallback && !*fallback)return;
@@ -381,7 +457,7 @@ __global__ __launch_bounds__(kThreads,1) void FusedDraftContextRequests(
         if(!blockIdx.x && !tid){const auto &a=tile.lanes[request].fc;
             rendezvous_announce(a.mailbox_peers,a.rank,unsigned(*a.replay_generation));}
     }
-    FcCtxKvBody::run_requests<Requests>(memory,tile.lanes,requests,window,theta);
+    FcCtxKvBody::run_requests<Requests,HopperImage>(memory,tile.lanes,requests,window,theta);
 }
 
 struct BeginArgs {
@@ -392,34 +468,40 @@ struct BeginArgs {
     float *samplingParams = nullptr;
     int anchor = 0; uint64_t seed = 0; float inverseTemperature = 1;
 };
-__device__ __forceinline__ void BeginBody(BeginArgs a) {
-    naivert::pdl::trigger_dependents<true>();
-    // The preceding kernel boundary retires every old mailbox reader. Publish
-    // that fact before local preparation so the peer round trip can overlap it.
-    // The next collective still waits for this entire kernel to complete.
-    const unsigned old = !threadIdx.x ? *a.epoch : 0;
-    if (!threadIdx.x) rendezvous_announce(a.peers,a.rank,old);
-    if (a.input) {
-        if (!(reinterpret_cast<uintptr_t>(a.input) & 15) &&
-            !(reinterpret_cast<uintptr_t>(a.output) & 15)) {
-            const auto *input = reinterpret_cast<const uint4 *>(a.input);
-            auto *output = reinterpret_cast<uint4 *>(a.output);
-            for (int i = threadIdx.x; i < 8 * 512; i += blockDim.x)
-                output[i] = i < a.rows * 512 ? input[i] : make_uint4(0,0,0,0);
-        } else {
-            for (int i = threadIdx.x; i < 8 * 4096; i += blockDim.x)
-                a.output[i] = i < a.rows * 4096 ? a.input[i] : __float2bfloat16_rn(0.f);
-        }
-    }
-    if (a.live) for (int i = threadIdx.x; i < 8 * 128; i += blockDim.x) {
+__device__ __forceinline__ void PrepareBodyPositions(const BeginArgs &a,int live,int first,int stride) {
+    for (int i = first; i < 8 * 128; i += stride) {
         int row = i / 128, col = i % 128;
-        int position = *a.live - 1 + row;
+        int position = live - 1 + row;
         float angle = float(position) * powf(a.theta, -2.f * (col % 64) / 128.f);
         a.cosine[i] = float(__float2bfloat16_rn(cosf(angle)));
         a.sine[i] = float(__float2bfloat16_rn(sinf(angle)));
         if (!col) a.positions[row] = position;
     }
-    if (!threadIdx.x) {
+}
+template<bool Distribute = false> __device__ __forceinline__ void BeginBody(BeginArgs a) {
+    naivert::pdl::trigger_dependents<true>();
+    // The preceding kernel boundary retires every old mailbox reader. Publish
+    // that fact before local preparation so the peer round trip can overlap it.
+    // The next collective still waits for this entire kernel to complete.
+    const int block = Distribute ? int(blockIdx.x) : 0;
+    const int first = block * blockDim.x + threadIdx.x;
+    const int stride = (Distribute ? int(gridDim.x) : 1) * blockDim.x;
+    const unsigned old = !first ? *a.epoch : 0;
+    if (!first) rendezvous_announce(a.peers,a.rank,old);
+    if (a.input) {
+        if (!(reinterpret_cast<uintptr_t>(a.input) & 15) &&
+            !(reinterpret_cast<uintptr_t>(a.output) & 15)) {
+            const auto *input = reinterpret_cast<const uint4 *>(a.input);
+            auto *output = reinterpret_cast<uint4 *>(a.output);
+            for (int i = first; i < 8 * 512; i += stride)
+                output[i] = i < a.rows * 512 ? input[i] : make_uint4(0,0,0,0);
+        } else {
+            for (int i = first; i < 8 * 4096; i += stride)
+                a.output[i] = i < a.rows * 4096 ? a.input[i] : __float2bfloat16_rn(0.f);
+        }
+    }
+    if (a.live) PrepareBodyPositions(a,*a.live,first,stride);
+    if (!first) {
         rendezvous_wait(a.peers[a.rank],a.rank,old,
             naivert::MailboxWatchdog{5000000000ull,a.watchdog});
         *a.epoch = int(old + 1);
@@ -429,7 +511,55 @@ __device__ __forceinline__ void BeginBody(BeginArgs a) {
         }
     }
 }
-__global__ void Begin(BeginArgs a) { BeginBody(a); }
+struct EmbeddedInput {
+    const float *ids;
+    const B *embedding, *mask;
+};
+__device__ __forceinline__ void PrepareBodyEmbedding(const BeginArgs &a,EmbeddedInput input,int id) {
+    const int first = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto *token = reinterpret_cast<const uint4 *>(input.embedding + size_t(id) * 4096);
+    const auto *mask = reinterpret_cast<const uint4 *>(input.mask);
+    auto *dst = reinterpret_cast<uint4 *>(a.output);
+    // Sixteen CTAs write the eight padded rows, each in 16-byte vectors.
+    for (int i = first; i < 8 * 512; i += blockDim.x * gridDim.x) {
+        const int row = i / 512, col = i % 512;
+        dst[i] = row == 0 ? token[col] : row < a.rows ? mask[col] : make_uint4(0, 0, 0, 0);
+    }
+}
+__global__ void BeginEmbedded(BeginArgs a, EmbeddedInput input) {
+    PrepareBodyEmbedding(a,input,int(*input.ids));
+    BeginBody<true>(a);
+}
+// Prepared singleton context computes its own RoPE from the descriptor.
+// The next body can therefore fill its padded input and positions while FC
+// and the accepted KV projection are still running on the other stream.
+__global__ void PrepareAcceptedEmbedding(BeginArgs a,EmbeddedInput input,
+        const PreparedContextRequest *request,const FastllmDraftNextInputs *next) {
+    const int accepted = *request->accepted;
+    if (accepted < 0 || accepted >= request->rows || accepted >= next->stride) { asm volatile("trap;"); return; }
+    const int id = next->tokens[accepted];
+    if (id < 0 || id >= kHeadVocab * 8) { asm volatile("trap;"); return; }
+    if (!blockIdx.x && !threadIdx.x) {
+        next->anchors[a.rank][0]=float(id);
+        next->lengths[a.rank][0]=request->position+accepted+2;
+    }
+    PrepareBodyEmbedding(a,input,id);
+    PrepareBodyPositions(a,request->position+accepted+2,blockIdx.x*blockDim.x+threadIdx.x,gridDim.x*blockDim.x);
+}
+__global__ void Begin(BeginArgs a) { BeginBody<true>(a); }
+struct BeginTile { BeginArgs lanes[4]; };
+
+__global__ void BeginRequests(const __grid_constant__ BeginTile tile,
+        const FastllmDraftHeadRequest *requests) {
+    auto a = tile.lanes[blockIdx.x];
+    if (requests) {
+        const auto &request = requests[blockIdx.x];
+        a.anchor = request.anchor;
+        a.seed = request.seed;
+        a.inverseTemperature = __fdiv_rn(1.f, request.temperature);
+    }
+    BeginBody(a);
+}
 __global__ void BeginHeadPrepared(BeginArgs a,const FastllmDraftHeadRequest *request) {
     a.anchor=request->anchor; a.seed=request->seed; a.inverseTemperature=__fdiv_rn(1.f,request->temperature);
     BeginBody(a);
@@ -451,11 +581,16 @@ template<int Ctas> __device__ void DraftAttentionBody(SwaAttnArgs a,
         const_cast<B *>(a.kv_v)[offset] = a.v_blk[i];
     }
 }
-__global__ __launch_bounds__(kAttnThreads, 1) void FusedDraftAttention(
-        SwaAttnArgs a,const void *const *table,const int *live,int request,int requests) {
-    extern __shared__ __align__(128) unsigned char memory[];
-    DraftAttentionBody<HopperImage ? 64 : 128>(a,table,live,request,requests,memory);
-}
+struct ShardedAttention {
+    using Args = SwaAttnArgs;
+    static constexpr int Threads = kAttnThreads, MinBlocks = 1;
+    __device__ static void Run(const Args &a, unsigned char *memory, const void *const *table,
+            const int *live, int request, int requests) {
+        DraftAttentionBody<HopperImage ? 64 : 128>(a, table, live, request, requests, memory);
+    }
+};
+constexpr auto ShardedAttentionKernel =
+    FusedDraftAttention<ShardedAttention, const void *const *, const int *, int, int>;
 struct AttentionTileArgs { SwaAttnArgs requests[2]; };
 __global__ __launch_bounds__(kAttnThreads, 1) void FusedDraftAttentionTile(
         const __grid_constant__ AttentionTileArgs tile,const void *const *table,
@@ -465,40 +600,41 @@ __global__ __launch_bounds__(kAttnThreads, 1) void FusedDraftAttentionTile(
     DraftAttentionBody<64>(tile.requests[blockIdx.y],table,live+request,request,requests,memory);
 }
 template<int Requests> struct AttentionRequests { SwaAttnArgs lanes[Requests]; };
-template<int Requests>
+template<int Requests, int TotalCtas = 128>
 __global__ __launch_bounds__(kAttnThreads,1) void FusedDraftAttentionRequests(
         const __grid_constant__ AttentionRequests<Requests> tile,const void *const *table,
         const int *live,int first,int count) {
     extern __shared__ __align__(128) unsigned char memory[];
-    const int local=blockIdx.x/(128/Requests),request=first+local;
+    const int local=blockIdx.x/(TotalCtas/Requests),request=first+local;
     SwaAttnArgs a=tile.lanes[local];
     a.kv_k=static_cast<const B*>(table[(a.layer*count+request)*2]);
     a.kv_v=static_cast<const B*>(table[(a.layer*count+request)*2+1]);
     a.ncache=max(1,min(live[request]-1,a.window_left));
     a.total_cols=a.ncache+a.valid_rows;a.padded_cols=(a.total_cols+255)/256*256;
-    AttnRowsBody<128/Requests,Requests>::template run<true>(a,memory,tile.lanes);
-    if(blockIdx.x%(128/Requests)==0){
+    AttnRowsBody<TotalCtas/Requests,Requests>::template run<true>(a,memory,tile.lanes);
+    if(blockIdx.x%(TotalCtas/Requests)==0){
         for(int i=threadIdx.x;i<a.valid_rows*128;i+=blockDim.x){
             int at=min(live[request]-1,a.window_left)*128+i;
             const_cast<B*>(a.kv_k)[at]=a.k_blk[i];const_cast<B*>(a.kv_v)[at]=a.v_blk[i];
         }
     }
 }
-__global__ __launch_bounds__(kMlpThreads, 1) void FusedDraftMlp(const __grid_constant__ MlpArgs a) {
-    extern __shared__ __align__(128) unsigned char memory[];
-    MlpRowsBody<1,HopperImage>::run(a, memory);
-}
+struct ShardedMlp {
+    static constexpr int Threads = kMlpThreads, MinBlocks = 1;
+    using Args = MlpArgs;
+    __device__ static void Run(const Args &a, unsigned char *memory) { MlpRowsBody<1, HopperImage>::run(a, memory); }
+};
 struct MlpTileArgs { MlpArgs requests[2]; };
-__global__ __launch_bounds__(kMlpThreads, 1) void FusedDraftMlpTile(
+__global__ __launch_bounds__(kMlpThreads, HopperImage ? 2 : 1) void FusedDraftMlpTile(
         const __grid_constant__ MlpTileArgs tile) {
     extern __shared__ __align__(128) unsigned char memory[];
-    MlpRowsBody<2>::run(tile.requests[0], memory, tile.requests + 1);
+    MlpRowsBody<2,HopperImage>::run(tile.requests[0], memory, tile.requests + 1);
 }
 struct MlpQuadArgs { MlpArgs requests[4]; };
-__global__ __launch_bounds__(kMlpThreads, 1) void FusedDraftMlpQuad(
+__global__ __launch_bounds__(kMlpThreads, HopperImage ? 2 : 1) void FusedDraftMlpQuad(
         const __grid_constant__ MlpQuadArgs tile) {
     extern __shared__ __align__(128) unsigned char memory[];
-    MlpRowsBody<4>::run(tile.requests[0],memory,tile.requests+1);
+    MlpRowsBody<4,HopperImage>::run(tile.requests[0],memory,tile.requests+1);
 }
 __global__ void FinishResult(const B *input, B *output, int count, const unsigned *watchdog) {
     // A timed-out peer exchange cannot fall back after partial writes. Surface
@@ -507,7 +643,7 @@ __global__ void FinishResult(const B *input, B *output, int count, const unsigne
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) output[i] = input[i];
 }
-__global__ void FinishNormalized(const B *input,B *output,B *normalized,
+__device__ __forceinline__ void NormalizeDraftOutput(const B *input,B *output,B *normalized,
         const float *gamma,float eps,const unsigned *watchdog) {
     if (*watchdog & naivert::kMailboxWatchdogTripped) asm volatile("trap;");
     const int row=blockIdx.x,tid=threadIdx.x;
@@ -561,6 +697,22 @@ __global__ void FinishNormalized(const B *input,B *output,B *normalized,
         *reinterpret_cast<uint4*>(normalized+base+part*8)=packed;
     }
 }
+__global__ void FinishNormalized(const B *input,B *output,B *normalized,
+        const float *gamma,float eps,const unsigned *watchdog) {
+    NormalizeDraftOutput(input,output,normalized,gamma,eps,watchdog);
+}
+__global__ void FinishPipelinedNormalized(const B *input,B *output,B *normalized,
+        const float *gamma,float eps,const unsigned *watchdog) {
+    naivert::pdl::trigger_dependents<true>();
+    naivert::pdl::wait_for_primary<true>();
+    NormalizeDraftOutput(input,output,normalized,gamma,eps,watchdog);
+}
+__global__ void FinishNormalizedRequests(const __grid_constant__ BeginTile tile,
+        B *output,B *normalized,const float *gamma,float eps) {
+    const auto &a = tile.lanes[blockIdx.y];
+    const size_t offset = size_t(blockIdx.y) * a.rows * 4096;
+    NormalizeDraftOutput(a.output,output+offset,normalized+offset,gamma,eps,a.watchdog);
+}
 template<class Kernel,class... Args>
 void LaunchDependent(bool enabled,Kernel kernel,dim3 grid,dim3 block,int shared,
         cudaStream_t stream,Args... args) {
@@ -588,23 +740,34 @@ bool ConfigureResidentKernel(int device, Kernel kernel, int threads, int shared,
     return blocks * sms >= ctas;
 }
 bool ConfigureDraftBackbone(int device, bool hopper) {
-    return ConfigureResidentKernel(device, FusedDraftAttention, kAttnThreads,
+    return ConfigureResidentKernel(device, ShardedAttentionKernel, kAttnThreads,
                hopper ? AttnRowsBody<64>::kSharedBytes : kAttnSmem, hopper ? 64 : kAttnCtas) &&
-           ConfigureResidentKernel(device, FusedDraftMlp, kMlpThreads,
+           ConfigureResidentKernel(device, FusedDraftMlp<ShardedMlp>, kMlpThreads,
                hopper ? MlpRowsBody<1,true>::kSharedBytes : kMlpSmem, kMlpCtas);
 }
 HeadGrid HopperHeadGrid(int sms) {
     return HeadGrid::forCtas(std::min(sms, kTiles));
 }
 bool HopperDraftGridsSupported(int device, int sms);
-void Start(State &s, int rank, int request, const int *live, cudaStream_t stream, const B *input) {
+BeginArgs BodyBeginArgs(State &s, int rank, int request, const int *live, const B *input) {
     auto &l = s.ranks[rank].lanes[request];
     BeginArgs a{};
     for (int i = 0; i < 8; ++i) a.peers[i] = s.ranks[i].lanes[request].mailbox;
     a.rank = rank; a.epoch = l.epoch; a.watchdog = l.watchdog; a.live = live;
     a.positions = l.positions; a.cosine = l.cosine; a.sine = l.sine; a.theta = s.theta;
     a.input = input; a.output = l.padded; a.rows = s.rows;
-    Begin<<<1, 256, 0, stream>>>(a);
+    return a;
+}
+void Start(State &s, int rank, int request, const int *live, cudaStream_t stream, const B *input, const EmbeddedInput *embedded = nullptr) {
+    BeginArgs a=BodyBeginArgs(s,rank,request,live,input);
+    if (embedded) {
+        EmbeddedInput local = *embedded;
+        local.ids += request;
+        a.input = nullptr;
+        BeginEmbedded<<<16, 256, 0, stream>>>(a, local);
+    } else {
+        Begin<<<16, 256, 0, stream>>>(a);
+    }
     Check(cudaGetLastError());
 }
 SwaAttnArgs AttentionArguments(State &s,int rank,int request,int layer,const B *input,B *output) {
@@ -624,22 +787,31 @@ SwaAttnArgs AttentionArguments(State &s,int rank,int request,int layer,const B *
     return a;
 }
 void Attention(State &s,int rank,int request,int layer,const B *input,B *output,
-        const int *live,const void *const *table,int requests,cudaStream_t stream) {
-    LaunchDependent(s.programmatic,FusedDraftAttention,s.hopper ? 64 : kAttnCtas,kAttnThreads,
+        const int *live,const void *const *table,int requests,cudaStream_t stream, bool bodyPdl = false) {
+    LaunchDependent(s.programmatic || bodyPdl,ShardedAttentionKernel,s.hopper ? 64 : kAttnCtas,kAttnThreads,
         s.hopper ? AttnRowsBody<64>::kSharedBytes : kAttnSmem,stream,
         AttentionArguments(s,rank,request,layer,input,output),table,live,request,requests);
 }
-template<int Requests>
+template<int Requests, int TotalCtas = 128>
 void AttentionShared(State &s,int rank,int first,int layer,const int *live,
         const void *const *table,int count,cudaStream_t stream) {
     AttentionRequests<Requests> tile{};
     for(int i=0;i<Requests;++i){auto &l=s.ranks[rank].lanes[first+i];
         tile.lanes[i]=AttentionArguments(s,rank,first+i,layer,l.padded,l.attention);}
-    LaunchDependent(s.programmatic,FusedDraftAttentionRequests<Requests>,128,kAttnThreads,
-        AttnRowsBody<128/Requests,Requests>::kSharedBytes,stream,tile,table,live,first,count);
+    LaunchDependent(s.programmatic,FusedDraftAttentionRequests<Requests,TotalCtas>,TotalCtas,kAttnThreads,
+        AttnRowsBody<TotalCtas/Requests,Requests>::kSharedBytes,stream,tile,table,live,first,count);
+}
+void AttentionQuad(State &s,int rank,int first,int layer,const int *live,
+        const void *const *table,int count,cudaStream_t stream) {
+    if (s.hopper) AttentionShared<4,64>(s,rank,first,layer,live,table,count,stream);
+    else AttentionShared<4>(s,rank,first,layer,live,table,count,stream);
 }
 void AttentionTile(State &s,int rank,int first,int layer,const int *live,
         const void *const *table,int requests,cudaStream_t stream) {
+    if (s.compactAttentionPair) {
+        AttentionShared<2,64>(s,rank,first,layer,live,table,requests,stream);
+        return;
+    }
     AttentionTileArgs tile{};
     for(int i=0;i<2;++i) {
         auto &l=s.ranks[rank].lanes[first+i];
@@ -658,10 +830,16 @@ MlpArgs MlpArguments(State &s, int rank, int request, int layer, const B *input,
     a.watchdog_limit_ns = 5000000000ull; a.watchdog_flag = l.watchdog; a.rms_epsilon = s.eps;
     return a;
 }
-void Mlp(State &s, int rank, int request, int layer, const B *input, B *output, cudaStream_t stream) {
-    LaunchDependent(s.programmatic,FusedDraftMlp,kMlpCtas,kMlpThreads,
+void Mlp(State &s, int rank, int request, int layer, const B *input, B *output, cudaStream_t stream, bool bodyPdl = false) {
+    LaunchDependent(s.programmatic || bodyPdl,FusedDraftMlp<ShardedMlp>,kMlpCtas,kMlpThreads,
         s.hopper ? MlpRowsBody<1,true>::kSharedBytes : kMlpSmem,stream,
         MlpArguments(s,rank,request,layer,input,output));
+}
+// The paired Hopper kernel uses the scalar Hopper K partition for the same
+// accumulation order and enough shared memory for two resident CTAs per SM.
+template<int Requests>
+constexpr int MlpTileBytes(bool hopper) {
+    return hopper ? MlpRowsBody<Requests,true>::kSharedBytes : MlpRowsBody<Requests>::kSharedBytes;
 }
 void MlpTile(State &s,int rank,int first,int layer,bool probe,cudaStream_t stream) {
     MlpTileArgs tile{};
@@ -671,7 +849,7 @@ void MlpTile(State &s,int rank,int first,int layer,bool probe,cudaStream_t strea
             probe?lane.padded:lane.attention,probe?lane.attention:lane.padded);
     }
     LaunchDependent(s.programmatic,FusedDraftMlpTile,kMlpCtas,kMlpThreads,
-        MlpRowsBody<2>::kSharedBytes,stream,tile);
+        MlpTileBytes<2>(s.hopper),stream,tile);
 }
 void MlpQuad(State &s,int rank,int first,int layer,bool probe,cudaStream_t stream) {
     MlpQuadArgs tile{};
@@ -681,33 +859,49 @@ void MlpQuad(State &s,int rank,int first,int layer,bool probe,cudaStream_t strea
             probe?lane.padded:lane.attention,probe?lane.attention:lane.padded);
     }
     LaunchDependent(s.programmatic,FusedDraftMlpQuad,kMlpCtas,kMlpThreads,
-        MlpRowsBody<4>::kSharedBytes,stream,tile);
+        MlpTileBytes<4>(s.hopper),stream,tile);
 }
 void RunBody(State &s,int rank,int requests,B *hidden,const int *live,
-        const void *const *table,const float *gamma,B *normalized,cudaStream_t stream) {
+        const void *const *table,const float *gamma,B *normalized,cudaStream_t stream, const EmbeddedInput *embedded = nullptr) {
+    const bool singletonPdl = s.hopperBodyPdl && requests == 1;
     for(int first=0;first<requests;) {
         const int count=s.batchMlp4 && first+3<requests ? 4 :
             (s.batchMlp || s.batchAttention) && first+1<requests ? 2 : 1;
-        for(int request=first;request<first+count;++request)
-            Start(s,rank,request,live+request,stream,hidden+size_t(request)*s.rows*4096);
+        const bool groupLanes = s.hopper && count == 4 && !embedded;
+        BeginTile begin{};
+        for (int i=0; i<count; ++i) {
+            const int request=first+i;
+            B *input=hidden+size_t(request)*s.rows*4096;
+            if (groupLanes) begin.lanes[i]=BodyBeginArgs(s,rank,request,live+request,input);
+            else Start(s,rank,request,live+request,stream,input,embedded);
+        }
+        if (groupLanes) {
+            BeginRequests<<<count,256,0,stream>>>(begin,nullptr);
+            Check(cudaGetLastError());
+        }
         for(int layer=0;layer<s.layers;++layer) {
-            if(count==4 && s.batchAttention4) AttentionShared<4>(s,rank,first,layer,live,table,requests,stream);
+            if(count==4 && s.batchAttention4) AttentionQuad(s,rank,first,layer,live,table,requests,stream);
             else if(count>=2 && s.batchAttention) {
                 for(int offset=0;offset<count;offset+=2)
                     AttentionTile(s,rank,first+offset,layer,live,table,requests,stream);
             }
             else for(int request=first;request<first+count;++request) {
                 auto &l=s.ranks[rank].lanes[request];
-                Attention(s,rank,request,layer,l.padded,l.attention,live+request,table,requests,stream);
+                Attention(s,rank,request,layer,l.padded,l.attention,live+request,table,requests,stream, singletonPdl && layer > 0);
             }
             if(count==4) MlpQuad(s,rank,first,layer,false,stream);
             else if(count==2 && s.batchMlp) MlpTile(s,rank,first,layer,false,stream);
             else for(int request=first;request<first+count;++request) {
                 auto &l=s.ranks[rank].lanes[request];
-                Mlp(s,rank,request,layer,l.attention,l.padded,stream);
+                Mlp(s,rank,request,layer,l.attention,l.padded,stream, singletonPdl);
             }
         }
-        for(int request=first;request<first+count;++request) {
+        if (groupLanes && normalized) {
+            const size_t offset=size_t(first)*s.rows*4096;
+            FinishNormalizedRequests<<<dim3(s.rows,count),256,0,stream>>>(
+                begin,hidden+offset,normalized+offset,gamma,s.eps);
+            Check(cudaGetLastError());
+        } else for(int request=first;request<first+count;++request) {
             auto &l=s.ranks[rank].lanes[request];
             const size_t offset=size_t(request)*s.rows*4096;
             if(normalized)
@@ -760,7 +954,9 @@ extern "C" void *FastllmDraftFusedCreate(const int *devices, int ranks, int laye
         int runtime=0,driver=0;
         Check(cudaRuntimeGetVersion(&runtime));Check(cudaDriverGetVersion(&driver));
         s->programmatic=!s->hopper && runtime>=12030 && driver>=12030;
+        s->hopperBodyPdl = s->hopper && rows == 7 && runtime >= 12030 && driver >= 12030;
 #endif
+        bool compactPairAvailable = s->hopper && window <= AttnRowsBody<32,2>::kMaxHistory;
         for (int rank = 0; rank < ranks; ++rank) {
             auto &r = s->ranks[rank]; r.device = devices[rank];
             Check(cudaSetDevice(r.device));
@@ -772,14 +968,23 @@ extern "C" void *FastllmDraftFusedCreate(const int *devices, int ranks, int laye
                 throw std::runtime_error("fused draft requires a fully resident grid");
             }
             s->batchMlp4 = ConfigureResidentKernel(r.device, FusedDraftMlpQuad,
-                kMlpThreads,MlpRowsBody<4>::kSharedBytes,kMlpCtas) && s->batchMlp4;
+                kMlpThreads,MlpTileBytes<4>(s->hopper),kMlpCtas) && s->batchMlp4;
             s->batchMlp = ConfigureResidentKernel(r.device, FusedDraftMlpTile,
-                kMlpThreads, MlpRowsBody<2>::kSharedBytes, kMlpCtas) && s->batchMlp;
-            s->batchAttention4 = ConfigureResidentKernel(r.device,FusedDraftAttentionRequests<4>,
-                kAttnThreads,AttnRowsBody<32,4>::kSharedBytes,128) && s->batchAttention4 && window<=AttnRowsBody<32,4>::kMaxHistory;
+                kMlpThreads, MlpTileBytes<2>(s->hopper), kMlpCtas) && s->batchMlp;
+            if (s->hopper) {
+                s->batchAttention4 &= window <= AttnRowsBody<16,4>::kMaxHistory &&
+                    ConfigureResidentKernel(r.device,FusedDraftAttentionRequests<4,64>,
+                        kAttnThreads,AttnRowsBody<16,4>::kSharedBytes,64);
+            } else {
+                s->batchAttention4 &= window <= AttnRowsBody<32,4>::kMaxHistory &&
+                    ConfigureResidentKernel(r.device,FusedDraftAttentionRequests<4>,
+                        kAttnThreads,AttnRowsBody<32,4>::kSharedBytes,128);
+            }
             s->batchAttention = ConfigureResidentKernel(r.device, FusedDraftAttentionTile,
                 kAttnThreads, AttnRowsBody<64>::kSharedBytes, kAttnCtas) && s->batchAttention &&
                 window <= AttnRowsBody<64>::kMaxHistory;
+            compactPairAvailable = compactPairAvailable && ConfigureResidentKernel(r.device,
+                FusedDraftAttentionRequests<2,64>, kAttnThreads, AttnRowsBody<32,2>::kSharedBytes, 64);
             for (int peer = 0; peer < ranks; ++peer) if (peer != rank) {
                 auto result = cudaDeviceEnablePeerAccess(devices[peer], 0);
                 if (result == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError(); else Check(result);
@@ -808,6 +1013,8 @@ extern "C" void *FastllmDraftFusedCreate(const int *devices, int ranks, int laye
             }
             Check(cudaDeviceSynchronize());
         }
+        s->compactAttentionPair = !s->batchAttention && compactPairAvailable;
+        s->batchAttention |= s->compactAttentionPair;
         Check(cudaSetDevice(devices[0])); return s.release();
     } catch (const std::exception &e) { error = e.what(); return nullptr; }
 }
@@ -875,8 +1082,8 @@ extern "C" bool FastllmDraftFusedRun(void *opaque, int rank, int requests, void 
         return true;
     } catch (const std::exception &e) { error = e.what(); return false; }
 }
-extern "C" bool FastllmDraftFusedRunNormalized(void *opaque,int rank,int requests,void *hidden,
-        const int *live,const void *const *table,const float *gamma,void *normalized,void *rawStream) {
+static bool RunNormalized(void *opaque,int rank,int requests,void *hidden,
+        const int *live,const void *const *table,const float *gamma,void *normalized,void *rawStream,const EmbeddedInput *embedding) {
     if(!opaque || rank<0 || rank>=8 || !hidden || !live || !table || !gamma || !normalized ||
         hidden==normalized || ((reinterpret_cast<uintptr_t>(hidden)|reinterpret_cast<uintptr_t>(normalized)|
         reinterpret_cast<uintptr_t>(gamma))&15))return false;
@@ -884,9 +1091,21 @@ extern "C" bool FastllmDraftFusedRunNormalized(void *opaque,int rank,int request
         auto &s=*static_cast<State*>(opaque);auto &r=s.ranks[rank];
         if(requests<1 || requests>int(r.lanes.size()))return false;
         auto stream=rawStream?static_cast<cudaStream_t>(rawStream):cudaStreamPerThread;
-        RunBody(s,rank,requests,static_cast<B*>(hidden),live,table,gamma,static_cast<B*>(normalized),stream);
+        RunBody(s,rank,requests,static_cast<B*>(hidden),live,table,gamma,static_cast<B*>(normalized),stream,embedding);
         return true;
     }catch(const std::exception &e){error=e.what();return false;}
+}
+extern "C" bool FastllmDraftFusedRunNormalized(void *opaque,int rank,int requests,void *hidden,
+        const int *live,const void *const *table,const float *gamma,void *normalized,void *rawStream) {
+    return RunNormalized(opaque,rank,requests,hidden,live,table,gamma,normalized,rawStream,nullptr);
+}
+extern "C" bool FastllmDraftFusedRunEmbedded(void *opaque,int rank,int requests,void *hidden,
+        const float *ids,const void *embedding,const void *mask,const int *live,const void *const *table,
+        const float *gamma,void *normalized,void *rawStream) {
+    if (!ids || !embedding || !mask ||
+        ((reinterpret_cast<uintptr_t>(embedding) | reinterpret_cast<uintptr_t>(mask)) & 15)) return false;
+    const EmbeddedInput input{ids, static_cast<const B *>(embedding), static_cast<const B *>(mask)};
+    return RunNormalized(opaque,rank,requests,hidden,live,table,gamma,normalized,rawStream,&input);
 }
 extern "C" bool FastllmDraftFusedMlpProbe(void *opaque, int rank, int request, int layer,
         const void *input, void *output, void *rawStream) {
@@ -949,7 +1168,7 @@ extern "C" bool FastllmDraftFusedAttentionBatchProbe(void *opaque,int rank,int r
             const int count=s.batchAttention4 && first+3<requests?4:s.batchAttention && first+1<requests?2:1;
             for(int request=first;request<first+count;++request)
                 Start(s,rank,request,live+request,stream,static_cast<const B*>(input)+size_t(request)*s.rows*4096);
-            if(count==4) AttentionShared<4>(s,rank,first,layer,live,table,requests,stream);
+            if(count==4) AttentionQuad(s,rank,first,layer,live,table,requests,stream);
             else if(count==2) AttentionTile(s,rank,first,layer,live,table,requests,stream);
             else {
                 auto &l=s.ranks[rank].lanes[first];
@@ -1211,6 +1430,22 @@ void AddWideContext(State &s,int rank,int count,cudaGraph_t graph,cudaGraphNode_
     add((void*)ContextBatchKVFinish,dim3(5*count*8),256,0);
 }
 
+__global__ void FinishDraftContextResult(const PreparedContextRequest *requests,
+        const FastllmDraftNextInputs *next,int rank,int first,WatchdogTile flags) {
+    if (threadIdx.x != 0) return;
+    const int row = first + blockIdx.x;
+    const unsigned *watchdog = flags.lanes[blockIdx.x];
+    if (*watchdog & naivert::kMailboxWatchdogTripped) { asm volatile("trap;"); return; }
+    if (!next->tokens) return;
+    const auto &request = requests[row];
+    const int accepted = *request.accepted;
+    if (accepted < 0 || accepted >= request.rows || accepted >= next->stride) { asm volatile("trap;"); return; }
+    const int token = next->tokens[row*next->stride+accepted];
+    if (token < 0 || token >= kHeadVocab*8) { asm volatile("trap;"); return; }
+    next->anchors[rank][row] = float(token);
+    next->lengths[rank][row] = request.position + accepted + 2;
+}
+
 void PrepareContextPlans(State &s, int requests) {
     // All addresses are per-request lanes. Only this bounded descriptor array
     // changes between launches; graphs never retain caller-owned host memory.
@@ -1218,8 +1453,9 @@ void PrepareContextPlans(State &s, int requests) {
         if(!s.contextInputs) {
             s.contextInputs.reset(new ContextInputs(s.ranks[0].device));
             auto &p=*s.contextInputs;Check(cudaSetDevice(p.device));
-            Check(cudaMallocHost(&p.host,8*64*sizeof(*p.host)));
-            Check(cudaMalloc(&p.gpu,8*64*sizeof(*p.gpu)));
+            const size_t bytes = 8 * 64 * sizeof(*p.host) + sizeof(FastllmDraftNextInputs);
+            Check(cudaMallocHost(&p.host, bytes));
+            Check(cudaMalloc(&p.gpu, bytes));
             Check(cudaMalloc(&p.alias,sizeof(unsigned)));
             Check(cudaStreamCreateWithFlags(&p.stream,cudaStreamNonBlocking));
             Check(cudaEventCreateWithFlags(&p.ready,cudaEventDisableTiming));
@@ -1227,8 +1463,8 @@ void PrepareContextPlans(State &s, int requests) {
         }
         for (int rank=0;rank<8;++rank) {
             Check(cudaSetDevice(s.ranks[rank].device));
-            s.batchContext4=!s.hopper && ConfigureResidentKernel(s.ranks[rank].device,FusedDraftContextRequests<4>,
-                kThreads,ContextSmem,kCtas) && s.batchContext4;
+            s.batchContext4=ConfigureResidentKernel(s.ranks[rank].device,FusedDraftContextRequests<4>,
+                kThreads,ContextQuadBytes(s.hopper),kCtas) && s.batchContext4;
             s.batchContext=!s.hopper && ConfigureResidentKernel(s.ranks[rank].device,FusedDraftContextTile,
                 kThreads,ContextSmem,kCtas) && s.batchContext;
         }
@@ -1280,7 +1516,7 @@ void PrepareContextPlans(State &s, int requests) {
                             ContextRequests<4> tile{};
                             for(int i=0;i<4;++i)tile.lanes[i]=ContextArguments(s,rank,first+i);
                             void *body[]={&tile,&d,&s.window,&s.theta,&fallback};
-                            add((void*)FusedDraftContextRequests<4>,kCtas,kThreads,ContextSmem,body);
+                            add((void*)FusedDraftContextRequests<4>,kCtas,kThreads,ContextQuadBytes(s.hopper),body);
                         } else if(requests==2) {
                             ContextTileArgs tile{{ContextArguments(s,rank,first),ContextArguments(s,rank,first+1)}};
                             void *body[]={&tile,&d,&s.window,&s.theta,&fallback};
@@ -1290,9 +1526,16 @@ void PrepareContextPlans(State &s, int requests) {
                             void *body[]={&a,&d,&s.window,&s.theta,&fallback};
                             add((void*)FusedDraftContextPrepared,kCtas,kThreads,ContextBytes(s.hopper),body);
                         }
-                        for(int request=first;request<first+requests;++request) {
-                            auto &l=r.lanes[request];B *none=nullptr;int zero=0;
-                            void *finish[]={&none,&none,&zero,&l.watchdog};add((void*)FinishResult,1,32,0,finish);
+                        for (int offset = 0; offset < requests;) {
+                            const int n = requests == 4 ? 4 : 1;
+                            int row = first + offset;
+                            WatchdogTile flags{};
+                            for (int i=0; i<n; ++i) flags.lanes[i]=r.lanes[row+i].watchdog;
+                            auto *descriptors=s.contextInputs->gpu+rank*count;
+                            auto *next=reinterpret_cast<FastllmDraftNextInputs *>(s.contextInputs->gpu+8*count);
+                            void *finish[]={&descriptors,&next,&rank,&row,&flags};
+                            add((void*)FinishDraftContextResult,n,32,0,finish);
+                            offset += n;
                         }
                         first+=requests;
                     }
@@ -1356,7 +1599,7 @@ extern "C" bool FastllmDraftFusedContextSharedSupported(void *opaque,int count) 
 }
 namespace {
 bool UploadContextDescriptors(void *opaque,const FastllmDraftContextRequest *requests,
-        int count,const int *accepted,void *producerStream) {
+        int count,const int *accepted,void *producerStream,const FastllmDraftNextInputs *next=nullptr) {
     if(!requests || !FastllmDraftFusedContextSharedSupported(opaque,count))return false;
     for(int i=0;i<8*count;++i) {
         const auto &d=requests[i];
@@ -1371,7 +1614,13 @@ bool UploadContextDescriptors(void *opaque,const FastllmDraftContextRequest *req
             p.host[i]={d.features,d.cacheTable,accepted?accepted+i%count:nullptr,d.position,
                 uint16_t(d.rows),uint16_t(d.oldLength),d.tableRequests,d.tableRequest};
         }
-        Check(cudaMemcpyAsync(p.gpu,p.host,8*count*sizeof(*p.host),cudaMemcpyHostToDevice,p.stream));
+        // The per-rank destinations follow this shape's descriptors and share
+        // their upload. A null token pointer disables all optional outputs.
+        const size_t bytes = 8*count*sizeof(*p.host);
+        const FastllmDraftNextInputs empty{};
+        const size_t extra = next ? sizeof(*next) : sizeof(empty.tokens);
+        std::memcpy(p.host + 8*count, next ? next : &empty, extra);
+        Check(cudaMemcpyAsync(p.gpu,p.host,bytes+extra,cudaMemcpyHostToDevice,p.stream));
         if(count>=8) {
             Check(cudaMemsetAsync(p.alias,0,sizeof(unsigned),p.stream));
             ContextBatchAliases<<<8,256,0,p.stream>>>(p.gpu,count,p.alias);
@@ -1381,6 +1630,7 @@ bool UploadContextDescriptors(void *opaque,const FastllmDraftContextRequest *req
         // peer waits never inherit a newly created per-thread stream dependency.
         Check(cudaEventRecord(p.ready,p.stream));p.inFlight=true;
         p.hasAccepted=accepted!=nullptr;
+        p.hasProposal=next && count==1 && next->stride==8 && next->temperature>0 && std::isfinite(next->temperature);
         if(accepted) {
             auto producer=producerStream?static_cast<cudaStream_t>(producerStream):cudaStreamPerThread;
             Check(cudaEventRecord(p.acceptedReady,producer));
@@ -1396,6 +1646,124 @@ extern "C" bool FastllmDraftFusedContextSharedUpload(void *opaque,
 extern "C" bool FastllmDraftFusedContextSharedUploadAccepted(void *opaque,
         const FastllmDraftContextRequest *requests,int count,const int *accepted,void *producerStream) {
     return accepted && UploadContextDescriptors(opaque,requests,count,accepted,producerStream);
+}
+extern "C" bool FastllmDraftFusedContextUploadNext(void *opaque,const FastllmDraftContextRequest *requests,
+        int count,const int *accepted,const FastllmDraftNextInputs &next,void *producerStream) {
+    if (!accepted || !next.tokens || next.stride < 2 || next.stride > 8) return false;
+    for (int rank = 0; rank < 8; ++rank) if (!next.anchors[rank] || !next.lengths[rank]) return false;
+    return UploadContextDescriptors(opaque,requests,count,accepted,producerStream,&next);
+}
+namespace fastllm_draft_fused {
+__global__ void BeginAcceptedHead(BeginArgs a,const FastllmDraftNextInputs *next) {
+    naivert::pdl::trigger_dependents<true>();
+    a.anchor = int(next->anchors[a.rank][0]);
+    a.seed = next->seed;
+    a.inverseTemperature = __fdiv_rn(1.f, next->temperature);
+    naivert::pdl::wait_for_primary<true>();
+    BeginBody(a);
+}
+void AppendAcceptedHead(State &s,int rank,cudaGraph_t graph,cudaGraphNode_t norm,
+                        const B *normalized,FastllmDraftNextInputs *next);
+}
+// Clone only a captured embedded singleton. The clone shares all tensors with
+// its source graph and is retired whenever that graph's bindings are retired.
+extern "C" void *FastllmDraftFusedAcceptedBodyCreate(void *opaque,int rank,void *body,void *contextDone) {
+    if (!opaque || rank < 0 || rank >= 8 || !body || !contextDone) return nullptr;
+    auto &s = *static_cast<State *>(opaque);
+    if (s.rows!=7 || !s.headReady || !s.programmatic || !s.contextInputs || !FastllmDraftFusedContextSharedSupported(opaque,1)) return nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    try {
+        Check(cudaGraphClone(&graph,static_cast<cudaGraph_t>(body)));
+        size_t n = 0;
+        Check(cudaGraphGetNodes(graph,nullptr,&n));
+        std::vector<cudaGraphNode_t> nodes(n);
+        Check(cudaGraphGetNodes(graph,nodes.data(),&n));
+        cudaGraphNode_t begin = nullptr, norm = nullptr, firstAttention = nullptr;
+        const B *normalized = nullptr;
+        BeginArgs args{};
+        EmbeddedInput embedding{};
+        for (auto node : nodes) {
+            cudaGraphNodeType type;
+            Check(cudaGraphNodeGetType(node,&type));
+            if (type != cudaGraphNodeTypeKernel) continue;
+            cudaKernelNodeParams p{};
+            Check(cudaGraphKernelNodeGetParams(node,&p));
+            if (p.func == reinterpret_cast<void *>(ShardedAttentionKernel) && p.kernelParams &&
+                static_cast<SwaAttnArgs *>(p.kernelParams[0])->layer==0) firstAttention=node;
+            if (p.func == reinterpret_cast<void *>(FinishNormalized)) {
+                if (norm || !p.kernelParams) throw std::runtime_error("Unsupported draft normalization");
+                norm = node;
+                normalized = *static_cast<B **>(p.kernelParams[2]);
+            }
+            if (p.func != reinterpret_cast<void *>(BeginEmbedded)) continue;
+            if (begin || !p.kernelParams) throw std::runtime_error("Unsupported draft body graph");
+            begin = node;
+            args = *static_cast<BeginArgs *>(p.kernelParams[0]);
+            embedding = *static_cast<EmbeddedInput *>(p.kernelParams[1]);
+        }
+        if (!begin) throw std::runtime_error("Draft body has no embedded input");
+        cudaKernelNodeParams p{};
+        auto *request = s.contextInputs->gpu+rank;
+        auto *next = reinterpret_cast<FastllmDraftNextInputs *>(s.contextInputs->gpu+8);
+        void *prepareArgs[] = {&args,&embedding,&request,&next};
+        p.func = reinterpret_cast<void *>(PrepareAcceptedEmbedding);
+        p.gridDim = dim3(16); p.blockDim = dim3(256); p.kernelParams = prepareArgs;
+        if (!firstAttention || !ConfigureResidentKernel(s.ranks[rank].device,ContinuationContext,kThreads,ContextBytes(s.hopper),kCtas))
+            throw std::runtime_error("Draft context overlap unavailable");
+        cudaGraphNode_t prepare, published;
+        Check(cudaGraphAddKernelNode(&prepare,graph,nullptr,0,&p));
+        Check(FastllmCudaGraphAddDependencies(graph,&prepare,&firstAttention,1));
+        auto fc=ContextArguments(s,rank,0);
+        void *contextArgs[]={&fc,&request,&s.window,&s.theta};
+        p.func=reinterpret_cast<void *>(ContinuationContext);
+        p.gridDim=dim3(kCtas);p.blockDim=dim3(kThreads);p.sharedMemBytes=ContextBytes(s.hopper);p.kernelParams=contextArgs;
+        Check(cudaGraphKernelNodeSetParams(begin,&p));
+        Check(cudaGraphAddEventRecordNode(&published,graph,&begin,1,static_cast<cudaEvent_t>(contextDone)));
+        if (!norm || !normalized) throw std::runtime_error("Missing draft normalization");
+        // In a singleton body the final normalization has exactly one producer,
+        // the last MLP. Replace it only in this clone so no unrelated capture or
+        // batch inherits the changed scheduling.
+        size_t parents=0;
+        Check(FastllmCudaGraphNodeGetDependencies(norm,nullptr,&parents));
+        if (parents!=1) throw std::runtime_error("Unsupported draft normalization dependencies");
+        cudaGraphNode_t mlp;
+        Check(FastllmCudaGraphNodeGetDependencies(norm,&mlp,&parents));
+        cudaKernelNodeParams mp{},np{};
+        Check(cudaGraphKernelNodeGetParams(mlp,&mp));
+        Check(cudaGraphKernelNodeGetParams(norm,&np));
+        if (mp.func!=reinterpret_cast<void *>(FusedDraftMlp<ShardedMlp>))
+            throw std::runtime_error("Unsupported last draft MLP");
+        size_t children=0;
+        Check(FastllmCudaGraphNodeGetDependentNodes(norm,nullptr,&children));
+        if (children) throw std::runtime_error("Unsupported draft normalization consumers");
+        np.func=reinterpret_cast<void *>(FinishPipelinedNormalized);
+        auto earlyNorm=AddDraftKernel(graph,mlp,np,true);
+        Check(cudaGraphDestroyNode(norm)); norm=earlyNorm;
+        AppendAcceptedHead(s,rank,graph,norm,normalized,next);
+        Check(cudaGraphInstantiateWithFlags(&exec,graph,0));
+        Check(cudaGraphUpload(exec,cudaStreamPerThread));
+        Check(cudaStreamSynchronize(cudaStreamPerThread));
+        Check(cudaGraphDestroy(graph));
+        return exec;
+    } catch (const std::exception &e) {
+        if (exec) cudaGraphExecDestroy(exec);
+        if (graph) cudaGraphDestroy(graph);
+        error=e.what(); cudaGetLastError(); return nullptr;
+    }
+}
+extern "C" bool FastllmDraftFusedAcceptedBodyRun(void *opaque,void *body,void *rawStream) {
+    if (!opaque || !body || !rawStream) return false;
+    auto *state=static_cast<State *>(opaque);
+    if (!state->contextInputs || !state->contextInputs->hasProposal) return false;
+    auto &inputs=*state->contextInputs;
+    auto stream=static_cast<cudaStream_t>(rawStream);
+    try {
+        Check(cudaStreamWaitEvent(stream,inputs.ready,0));
+        Check(cudaStreamWaitEvent(stream,inputs.acceptedReady,0));
+        Check(cudaGraphLaunch(static_cast<cudaGraphExec_t>(body),stream));
+        return true;
+    } catch (const std::exception &e) { error=e.what(); return false; }
 }
 extern "C" bool FastllmDraftFusedContextSharedRun(void *opaque,int rank,int count,void *rawStream) {
     if(rank<0 || rank>=8 || !FastllmDraftFusedContextSharedSupported(opaque,count))return false;
@@ -1476,6 +1844,39 @@ bool HopperDraftGridsSupported(int device, int sms) {
         ConfigureResidentKernel(device, FusedDraftHeadProposal, kHeadThreads, HeadBytes(grid,1), grid.ctas);
     if (owner != device && cudaSetDevice(owner) != cudaSuccess) return false;
     return supported;
+}
+void BindHeadLane(State &s, int rank, int row, const B *input,
+        BeginArgs &begin, HeadArgs &head, MarkovArgs &markov) {
+    auto &r = s.ranks[rank];
+    auto &lane = r.lanes[row];
+    begin.rank = markov.rank = rank;
+    markov.replay_generation = begin.epoch = lane.epoch;
+    begin.watchdog = head.watchdog_flag = markov.watchdog_flag = lane.watchdog;
+    begin.headIds = markov.block_ids = lane.headIds;
+    markov.sampling_state = begin.sampling = lane.sampling;
+    markov.sampling_params = begin.samplingParams = lane.samplingParams;
+    head.resid_in = input; head.lm_head = r.head; head.logits = lane.headLogits;
+    head.watchdog_limit_ns = markov.watchdog_limit_ns = 5000000000ull;
+    markov.draft_tokens = lane.headIds + 1; markov.prev_token = lane.headIds + 7;
+    markov.logit_trace = lane.corrected; markov.bias_table = r.biasTable; markov.apply_markov = 1;
+    for (int peer = 0; peer < 8; ++peer)
+        begin.peers[peer] = markov.mailbox_peers[peer] = s.ranks[peer].lanes[row].mailbox;
+}
+void AppendAcceptedHead(State &s,int rank,cudaGraph_t graph,cudaGraphNode_t norm,
+        const B *normalized,FastllmDraftNextInputs *next) {
+    auto &l = s.ranks[rank].lanes[0];
+    BeginArgs b{}; HeadArgs h{}; MarkovArgs m{};
+    BindHeadLane(s, rank, 0, normalized, b, h, m);
+    auto add=[&](void *function,int blocks,int threads,unsigned smem,void **args,cudaGraphNode_t parent) {
+        cudaKernelNodeParams p{};p.func=function;p.gridDim=dim3(blocks);p.blockDim=dim3(threads);
+        p.sharedMemBytes=smem;p.kernelParams=args;
+        return AddDraftKernel(graph,parent,p,true);
+    };
+    void *inputs[]={&b,&next};
+    auto begin=add((void*)BeginAcceptedHead,1,32,0,inputs,norm);
+    auto &grid=s.ranks[rank].headGrid;
+    int steps=7;void *head[]={&h,&m,&l.headControl,&steps,&grid};
+    add((void*)FusedDraftHeadProposal,grid.ctas,kHeadThreads,HeadBytes(grid,1),head,begin);
 }
 struct HeadTileArgs {
     HeadArgs head[2];
@@ -1623,8 +2024,8 @@ void AddBlasNodes(cudaGraph_t graph,cudaGraphNode_t &previous,std::vector<cudaGr
         while(!pending.empty()) {
             bool progress=false;
             for(auto it=pending.begin();it!=pending.end();) {
-                size_t n=0;Check(cudaGraphNodeGetDependencies(*it,nullptr,&n));
-                std::vector<cudaGraphNode_t> deps(n);Check(cudaGraphNodeGetDependencies(*it,deps.data(),&n));
+                size_t n=0;Check(FastllmCudaGraphNodeGetDependencies(*it,nullptr,&n));
+                std::vector<cudaGraphNode_t> deps(n);Check(FastllmCudaGraphNodeGetDependencies(*it,deps.data(),&n));
                 bool ready=true;for(auto dep:deps)if(std::find(done.begin(),done.end(),dep)==done.end())ready=false;
                 if(!ready){++it;continue;}
                 cudaGraphNodeType type;Check(cudaGraphNodeGetType(*it,&type));cudaGraphNode_t node;
@@ -1763,13 +2164,25 @@ __global__ void VerificationInput(const int64_t *tokens, float *input, int strid
         reinterpret_cast<int *>(input+2*stride)[offset+row] = position+row+1;
     }
 }
-__global__ void VerificationInputPrepared(const int64_t *tokens,float *input,int stride,int offset,
-        const FastllmDraftHeadRequest *request,int rows) {
-    const int row=threadIdx.x, position=request->position;
+__device__ __forceinline__ void WriteVerificationInput(const int64_t *tokens,float *input,
+        int stride,int offset,int position,int rows) {
+    const int row=threadIdx.x;
     if(row<rows) {
         input[offset+row]=float(tokens[row]); input[stride+offset+row]=float(position+row);
         reinterpret_cast<int *>(input+2*stride)[offset+row]=position+row+1;
     }
+}
+__global__ void VerificationInputPrepared(const int64_t *tokens,float *input,int stride,int offset,
+        const FastllmDraftHeadRequest *request,int rows,const unsigned *watchdog) {
+    if (*watchdog & naivert::kMailboxWatchdogTripped) asm volatile("trap;");
+    WriteVerificationInput(tokens,input,stride,offset,request->position,rows);
+}
+__global__ void VerificationInputs(const __grid_constant__ BeginTile tile,
+        const FastllmDraftHeadRequest *requests,float *input,int stride,int first,int rows) {
+    const int i=blockIdx.x;
+    const auto &lane=tile.lanes[i];
+    if (*lane.watchdog & naivert::kMailboxWatchdogTripped) asm volatile("trap;");
+    WriteVerificationInput(lane.headIds,input,stride,(first+i)*rows,requests[i].position,rows);
 }
 struct VerificationPlan {
     int device,count;
@@ -1778,7 +2191,9 @@ struct VerificationPlan {
     cudaGraphExec_t exec=nullptr;
     cudaGraph_t graph=nullptr;
     std::vector<cudaGraphNode_t> prefix;
-    bool inFlight=false,head=true;
+    bool inFlight=false;
+    int mode=1;
+    cudaGraphNode_t inputOnly=nullptr;
     ~VerificationPlan() {
         cudaSetDevice(device);
         if(inFlight) cudaEventSynchronize(uploaded);
@@ -1801,6 +2216,10 @@ extern "C" void *FastllmDraftFusedVerificationCreate(void *opaque,int rank,int c
     try {
         Check(cudaSetDevice(r.device));
         cudaFuncAttributes attrs{};
+        if (s.hopper && s.batchHead4 && count>=4) {
+            Check(cudaFuncGetAttributes(&attrs,BeginRequests));
+            Check(cudaFuncGetAttributes(&attrs,VerificationInputs));
+        }
         Check(cudaFuncGetAttributes(&attrs,BeginHeadPrepared));
         Check(cudaFuncGetAttributes(&attrs,VerificationInputPrepared));
         Check(cudaFuncGetAttributes(&attrs,BeginHeadBatch));
@@ -1812,13 +2231,12 @@ extern "C" void *FastllmDraftFusedVerificationCreate(void *opaque,int rank,int c
         Check(cudaEventCreateWithFlags(&p->uploaded,cudaEventDisableTiming));
         Check(cudaGraphCreate(&p->graph,0));
         cudaGraphNode_t previous=nullptr;
-        auto add=[&](void *function,dim3 blocks,int threads,int smem,void **args) {
+        auto add=[&](void *function,dim3 blocks,int threads,int smem,void **args, bool dependent = false) {
             cudaKernelNodeParams params{};
             params.func=function;params.gridDim=dim3(blocks);params.blockDim=dim3(threads);
             params.sharedMemBytes=smem;params.kernelParams=args;
-            cudaGraphNode_t node;
-            Check(cudaGraphAddKernelNode(&node,p->graph,previous?&previous:nullptr,previous?1:0,&params));
-            previous=node;p->prefix.push_back(node);
+            previous=AddDraftKernel(p->graph,previous,params,dependent && s.programmatic);
+            p->prefix.push_back(previous);
         };
         if(count>=8 && count<=r.headCapacity && r.headBatch) {
             auto *lanes=r.headBatch;auto *requests=p->gpu;int steps=verifyRows-1;
@@ -1837,24 +2255,27 @@ extern "C" void *FastllmDraftFusedVerificationCreate(void *opaque,int rank,int c
             add((void*)VerificationInputBatch,count,32,0,finish);
         } else for(int first=0;first<count;) {
             const int requests=s.batchHead4 && first+3<count ? 4 : s.batchHead && first+1<count ? 2 : 1;
+            const bool groupLanes = s.hopper && requests == 4;
+            BeginTile beginTile{};
+            auto *requestGroup=p->gpu+first;
             HeadQuadArgs tile{};tile.steps=verifyRows-1;
             for(int requestIndex=0;requestIndex<requests;++requestIndex) {
                 const int row=first+requestIndex;
                 auto &l=r.lanes[row];auto *request=p->gpu+row;
                 BeginArgs b{};
-                for(int peer=0;peer<8;++peer)b.peers[peer]=s.ranks[peer].lanes[row].mailbox;
-                b.rank=rank;b.epoch=l.epoch;b.watchdog=l.watchdog;
-                b.input=static_cast<const B*>(hidden)+size_t(row)*7*4096;b.output=l.padded;b.rows=tile.steps;
-                b.headIds=l.headIds;b.sampling=l.sampling;b.samplingParams=l.samplingParams;
-                void *begin[]={&b,&request};add((void*)BeginHeadPrepared,1,256,0,begin);
-                auto &h=tile.head[requestIndex];h.resid_in=l.padded;h.lm_head=r.head;h.logits=l.headLogits;
-                h.watchdog_limit_ns=5000000000ull;h.watchdog_flag=l.watchdog;h.first_logit_row=0;
-                auto &m=tile.markov[requestIndex];m.block_ids=l.headIds;m.draft_tokens=l.headIds+1;m.prev_token=l.headIds+7;
-                m.logit_trace=l.corrected;m.bias_table=r.biasTable;m.replay_generation=l.epoch;
-                m.rank=rank;m.apply_markov=1;m.watchdog_limit_ns=5000000000ull;m.watchdog_flag=l.watchdog;
-                m.sampling_state=l.sampling;m.sampling_params=l.samplingParams;
-                for(int peer=0;peer<8;++peer)m.mailbox_peers[peer]=s.ranks[peer].lanes[row].mailbox;
+                const B *headInput=static_cast<const B*>(hidden)+size_t(row)*7*4096;
+                b.input=requests==1 ? nullptr : headInput;b.output=l.padded;b.rows=tile.steps;
+                BindHeadLane(s, rank, row, requests==1 ? headInput : l.padded, b,
+                    tile.head[requestIndex], tile.markov[requestIndex]);
+                if (groupLanes) beginTile.lanes[requestIndex]=b;
+                else {
+                    void *begin[]={&b,&request};add((void*)BeginHeadPrepared,1,256,0,begin);
+                }
                 tile.control[requestIndex]=l.headControl;
+            }
+            if (groupLanes) {
+                void *begin[]={&beginTile,&requestGroup};
+                add((void*)BeginRequests,requests,256,0,begin);
             }
             if(requests==4) {
                 void *head[]={&tile,&r.headGrid};add((void*)FusedDraftHeadQuad,r.headGrid.ctas,kHeadThreads,HeadBytes(r.headGrid,4),head);
@@ -1864,15 +2285,18 @@ extern "C" void *FastllmDraftFusedVerificationCreate(void *opaque,int rank,int c
                 void *head[]={&pair,&r.headGrid};add((void*)FusedDraftHeadTile,r.headGrid.ctas,kHeadThreads,HeadBytes(r.headGrid,2),head);
             } else {
                 void *head[]={tile.head,tile.markov,tile.control,&tile.steps,&r.headGrid};
-                add((void*)FusedDraftHeadProposal,r.headGrid.ctas,kHeadThreads,HeadBytes(r.headGrid,1),head);
+                add((void*)FusedDraftHeadProposal,r.headGrid.ctas,kHeadThreads,HeadBytes(r.headGrid,1),head,true);
             }
-            for(int requestIndex=0;requestIndex<requests;++requestIndex) {
+            if (groupLanes) {
+                auto *packed=static_cast<float*>(input);
+                void *args[]={&beginTile,&requestGroup,&packed,&stride,&first,&verifyRows};
+                add((void*)VerificationInputs,requests,32,0,args);
+            } else for(int requestIndex=0;requestIndex<requests;++requestIndex) {
                 const int row=first+requestIndex;auto &l=r.lanes[row];auto *request=p->gpu+row;
-                B *none=nullptr;int zero=0;
-                void *finish[]={&none,&none,&zero,&l.watchdog};add((void*)FinishResult,1,32,0,finish);
                 int offset=row*verifyRows;auto *packed=static_cast<float*>(input);
-                void *adapter[]={&l.headIds,&packed,&stride,&offset,&request,&verifyRows};
+                void *adapter[]={&l.headIds,&packed,&stride,&offset,&request,&verifyRows,&l.watchdog};
                 add((void*)VerificationInputPrepared,1,32,0,adapter);
+                if (count==1) p->inputOnly=previous;
             }
             first+=requests;
         }
@@ -1888,16 +2312,23 @@ extern "C" void *FastllmDraftFusedVerificationCreate(void *opaque,int rank,int c
     }
 }
 extern "C" void FastllmDraftFusedVerificationDestroy(void *p) { delete static_cast<VerificationPlan*>(p); }
-extern "C" void *FastllmDraftFusedVerificationExec(void *opaque,bool head) {
+extern "C" void *FastllmDraftFusedVerificationExecReady(void *opaque,bool head,bool proposed) {
     if(!opaque)return nullptr;
     auto &p=*static_cast<VerificationPlan*>(opaque);
+    const int mode=!head ? 0 : proposed && p.inputOnly ? 2 : 1;
     try {
-        if(p.head!=head) {
-            for(auto node:p.prefix)Check(cudaGraphNodeSetEnabled(p.exec,node,head?1u:0u));
-            p.head=head;
+        if(p.mode!=mode) {
+            for(auto node:p.prefix) {
+                const bool enabled=mode==1 || (mode==2 && node==p.inputOnly);
+                Check(cudaGraphNodeSetEnabled(p.exec,node,enabled));
+            }
+            p.mode=mode;
         }
         return p.exec;
     }catch(const std::exception &e){error=e.what();return nullptr;}
+}
+extern "C" void *FastllmDraftFusedVerificationExec(void *opaque,bool head) {
+    return FastllmDraftFusedVerificationExecReady(opaque,head,false);
 }
 extern "C" bool FastllmDraftFusedVerificationUpload(void *opaque,const FastllmDraftHeadRequest *requests,
         int count,void *rawStream) {
@@ -2006,17 +2437,10 @@ extern "C" bool FastllmDraftFusedHeadRun(void *opaque,int rank,int request,const
         auto &s=*static_cast<State*>(opaque);auto &r=s.ranks[rank];
         if(!s.headReady || request<0 || request>=int(r.lanes.size())) return false;
         auto &l=r.lanes[request];cudaStream_t stream=rawStream?static_cast<cudaStream_t>(rawStream):cudaStreamPerThread;
-        BeginArgs b{};for(int peer=0;peer<8;++peer)b.peers[peer]=s.ranks[peer].lanes[request].mailbox;
-        b.rank=rank;b.epoch=l.epoch;b.watchdog=l.watchdog;b.input=static_cast<const B*>(hidden);b.output=l.padded;b.rows=steps;
-        b.headIds=l.headIds;b.sampling=l.sampling;b.samplingParams=l.samplingParams;b.anchor=anchor;b.seed=seed;b.inverseTemperature=1.f/temperature;
+        BeginArgs b{}; HeadArgs h{}; MarkovArgs m{};
+        BindHeadLane(s, rank, request, static_cast<const B *>(hidden), b, h, m);
+        b.anchor=anchor;b.seed=seed;b.inverseTemperature=1.f/temperature;
         Begin<<<1,256,0,stream>>>(b);
-        HeadArgs h{};h.resid_in=l.padded;h.lm_head=r.head;h.logits=l.headLogits;
-        h.watchdog_limit_ns=5000000000ull;h.watchdog_flag=l.watchdog;h.first_logit_row=0;
-        MarkovArgs m{};m.block_ids=l.headIds;m.draft_tokens=l.headIds+1;m.prev_token=l.headIds+7;
-        m.logit_trace=l.corrected;m.bias_table=r.biasTable;m.replay_generation=l.epoch;
-        m.rank=rank;m.apply_markov=1;m.watchdog_limit_ns=5000000000ull;m.watchdog_flag=l.watchdog;
-        m.sampling_state=l.sampling;m.sampling_params=l.samplingParams;
-        for(int peer=0;peer<8;++peer)m.mailbox_peers[peer]=s.ranks[peer].lanes[request].mailbox;
         FusedDraftHeadProposal<<<r.headGrid.ctas,kHeadThreads,HeadBytes(r.headGrid,1),stream>>>(h,m,l.headControl,steps,r.headGrid);
         FinishResult<<<1,32,0,stream>>>(nullptr,nullptr,0,l.watchdog);
         Check(cudaGetLastError());return true;

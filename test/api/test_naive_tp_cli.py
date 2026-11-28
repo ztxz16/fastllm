@@ -44,6 +44,17 @@ class NaiveTensorParallelCliTest(unittest.TestCase):
             self.model_options = fake.llm.model.call_args.kwargs
             return args
 
+    def test_pd_prefill_warmup_receives_the_scheduler_limits(self):
+        limits = dict(role="prefill", model_id="test", transport="rdma",
+                      listen="127.0.0.1:1234", chunk_tokens=32768,
+                      max_requests_per_rank=16, max_new_tokens_per_rank=32768, max_workspace_mib_per_rank=6144)
+        self.configure(["--tp", "8", "--attn-dp-size", "8", "--pd", json.dumps(limits)])
+        self.loaded_model.warmup.assert_called_once_with(pd_prefill=limits)
+        self.loaded_model.configure_pd.assert_called_once_with(**limits)
+        decode = dict(role="decode", model_id="test", transport="rdma", prefill=["127.0.0.1:1234"])
+        self.configure(["--tp", "8", "--attn-dp-size", "8", "--pd", json.dumps(decode)])
+        self.loaded_model.warmup.assert_called_once_with()
+
     def test_dspark_parallel_placement_before_warmup(self):
         with tempfile.TemporaryDirectory() as draft:
             (Path(draft) / "config.json").write_text(json.dumps({"architectures": ["DSparkDraftModel"], "block_size": 7}))
@@ -318,6 +329,17 @@ class NaiveTensorParallelCliTest(unittest.TestCase):
     def test_saved_explicit_zero(self):
         args = self.configure([], saved={"tp": "8", "cuda_slab": 0})
         self.assertEqual(args.cuda_slab, 0)
+
+    def test_inkling_history_defaults_and_opt_out(self):
+        config = {"architectures": ["Inkling2LoopForConditionalGeneration"]}
+        for option, enabled in (([], True), (["--cache_history", "false"], False)):
+            with self.subTest(option=option):
+                self.configure(["--device", "cuda:0", "--moe_device", "cuda:0", *option],
+                               model_type="inkling2_loop", config=config)
+                if enabled:
+                    self.loaded_model.set_save_history.assert_called_once_with(True)
+                else:
+                    self.loaded_model.set_save_history.assert_not_called()
 
     def test_mimo_dsa_tp_defaults(self):
         args = self.configure(["--tp", "8"], model_type="mimo_v2", config={

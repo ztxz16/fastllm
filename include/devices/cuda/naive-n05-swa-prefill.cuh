@@ -16,5 +16,7 @@ void FastllmCudaNaivePrefillAttention(const fastllm::Data &query, const fastllm:
     bool causal, const fastllm::Data *scratch, std::vector<FastllmNaiveStagedSwa> *pending,
     FastllmMxfp8PrefillOutput packed = {});
 
+bool FastllmCudaTryBlackwellSwa(const FastllmNaiveStagedSwa &item, const float *sink, int heads, int kvHeads);
+
 void FastllmCudaNaiveFlushSwa(const std::vector<FastllmNaiveStagedSwa> &pending,
     const fastllm::Data &sink, int heads, int kvHeads);

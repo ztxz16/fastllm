@@ -13,12 +13,11 @@
 #include "utils/persistent_worker_group.h"
 
 struct FastllmCudaMimoEp8Mega;
+struct FastllmDraftHeadCall;
 namespace fastkv { class HostCache; }
 
 namespace fastllm {
-    struct Mxfp4MarlinRank;
-    struct NaiveFlexMoe;
-    struct NaiveSharedFlexMoe;
+    struct FastllmTpExperts;
     class CudaWorkspace;
     class PDStateWriter;
     class PDStateReader;
@@ -98,9 +97,12 @@ namespace fastllm {
         bool SetSaveHistoryChat(bool save) override;
         void ConfigureHostPrefixCache(size_t bytes, int64_t kvBytes = -1, int64_t swaBytes = -1);
         bool TryRestoreHostPrefix(ResponseContext &context, int gpuTokens, bool &requery) override;
+        void PlanPDPrefillMemory(const PDPrefillLimits &limits) override;
+        std::vector<std::shared_ptr<CudaMemoryReservation>> ActivatePDPrefillMemory(const PDPrefillLimits &limits) override;
         std::string PDLayout() const override;
         std::string PDAlternateLayout() const override;
         fastkv::Message PDAlternateState(const fastkv::Message &state) const override;
+        bool SupportsPDFirstToken() const override { return attentionDP > 1 && !sparseKv; }
         bool SupportsPDKvMemDecode() const override { return true; }
         std::shared_ptr<PDReceiveState> PreparePDReceive(ResponseContext &context) override;
         std::vector<int> PDDevices() const override { return tpDevices; }
@@ -146,6 +148,8 @@ namespace fastllm {
             std::vector<const float *> rows;
             std::vector<int> strides;
             std::vector<void *> ready;
+            // One reusable event per sampling device; inactive ranks leave a null slot.
+            std::vector<void *> logitsReady;
         };
         // Batch-major request descriptors, borrowed only for one forward. KV
         // storage remains owned by each response; weights are shared by all rows.
@@ -155,6 +159,13 @@ namespace fastllm {
             const std::vector<int> &lengths;
             int layers;
             const DraftVerifyInput *proposals = nullptr;
+            // DP groups borrow request sampling state for the duration of a forward.
+            const std::vector<int> *configRows = nullptr;
+            const GenerationConfig *paddingConfig = nullptr;
+            const GenerationConfig &Config(int row) const {
+                if (configRows) row = configRows->at(row);
+                return paddingConfig && size_t(row) >= configs.size() ? *paddingConfig : configs.at(row);
+            }
             int Size() const { return lengths.size(); }
             bool Decode() const {
                 return std::all_of(lengths.begin(), lengths.end(), [](int n) { return n == 1; });
@@ -214,6 +225,9 @@ namespace fastllm {
             // Serialized by historyMutex. Metadata previews never own slots.
             uint64_t historyVersion = 0;
             uint64_t orphanWindows = 0, evictedWindows = 0, recycledWindows = 0, noWindowSlots = 0;
+            // Optional rows are appended after the ordinary pool, one per DP group.
+            int branchStart = -1;
+            WindowSlots branchSlots;
             int SlotCount(int requests, int64_t budget) const {
                 if (!slotBytes) return 0;
                 // Reserve all active checkpoints before spending spare budget
@@ -228,6 +242,7 @@ namespace fastllm {
             int slot = -1, length = 0;
             int ownerDevice = -1;
             bool draftReady = false;
+            bool branchOnly = false;
             std::vector<int> tokens;
             uint64_t tokenHash = 0; // Immutable with tokens after publication.
             // Observe the resident full-prefix endpoint without pinning KV.
@@ -245,11 +260,13 @@ namespace fastllm {
             bool HasResidentPrefix() const {
                 return fullPool && fullPool->IsCachedPage(fullPage, fullGeneration);
             }
+            bool HasDedicatedSlot() const { return branchOnly && pool && pool->branchStart >= 0; }
             ~PrefixSnapshot() {
                 for (const auto &entry : checkpointPages)
                     entry.pool->ReleasePrefixCheckpoint(entry.page, entry.generation);
                 if (pool && slot >= 0) {
-                    pool->slots.Return(slot);
+                    if (HasDedicatedSlot()) pool->branchSlots.Return(slot - pool->branchStart);
+                    else pool->slots.Return(slot);
                 }
             }
         };
@@ -261,6 +278,7 @@ namespace fastllm {
         std::shared_ptr<fastkv::HostCache> hostPrefixCache;
         void PublishHostPrefix(ResponseContext &context, const std::shared_ptr<PrefixSnapshot> &snapshot);
         bool RestorePrefixWindow(ResponseContext *context, const std::shared_ptr<PrefixSnapshot> &snapshot) const;
+        int TryTakePrefixSlot(int group, bool branchOnly);
         int TakeHistorySlot(int group);
         void RetirePrefixSnapshot(std::shared_ptr<PrefixSnapshot> &snapshot);
         PrefixSnapshots BeginPrefixSnapshots(const Data &key, int past, int length);
@@ -303,6 +321,12 @@ namespace fastllm {
             bool borrowOutputs = false;
             bool ringVerify = false; // Candidates are staged after the retained SWA ring.
             std::map<int, Data> hidden;
+            // Internal draft prefill consumes only these suffix lengths. Other
+            // capture callers require all world rows.
+            std::vector<int> tailRows;
+            struct FeatureSlice { int local, world, count; };
+            std::vector<FeatureSlice> featureSlices;
+            const std::map<int, Data> *peerFeatures = nullptr;
             std::vector<std::map<int, Data>> rankHidden;
             std::vector<PrefixSnapshots> prefixes;
             struct DraftInput {
@@ -316,12 +340,14 @@ namespace fastllm {
                 void *inputReady = nullptr;
                 void *fused = nullptr;
                 int rows = 0; // Anchor plus this request's verification prefix.
+                bool proposed = false;
             };
             // Root capture: rank-major requests. Rank capture: its own requests.
             // The proposal owner keeps tokens/events alive until verification joins.
             std::vector<DraftInput> draftInputs;
             bool deferOutputWait = false;
             std::vector<void *> outputReady;
+            std::vector<void *> ownerLogitsReady; // Published only after the rank-local gathers have been enqueued.
             void *draftFused = nullptr;
             bool compositeDraft = false;
             // Synchronous fallback only; cleared before target submission.
@@ -336,13 +362,17 @@ namespace fastllm {
                 int device = -1;
                 int *targetPair = nullptr;
                 void *targetCommit = nullptr;
-                int targetRows = 0;
+                int targetRows = 0, paddingAfter = 0;
             };
             std::vector<FeatureRows> packedRows;
         };
         struct DraftTPState;
         std::shared_ptr<DraftTPState> draftTP;
-        bool draftFusedContextFeatures = false;
+        struct DraftExecution;
+        const DraftExecution *draftExecution = nullptr;
+        const DraftExecution &DraftOps() const;
+        bool RankDraftFeatures() const;
+        bool DraftDeviceVerification() const;
         bool draftSingleDeviceLogged = false;
         struct DraftWorkspace;
         struct DraftMoeScratch;
@@ -358,6 +388,7 @@ namespace fastllm {
         std::map<int, std::shared_ptr<void>> draftLinearGraphWorkspaces;
         struct DraftContext {
             int committed = 0;
+            uint64_t continuationSerial = 0;
             int deviceRank = -1; // Stable draft DP owner; retained with reusable KV storage.
             Data prefixHidden; // Logical prefill tail; backing belongs to the request workspace.
             std::vector<std::pair<Data, Data>> kv;
@@ -389,7 +420,10 @@ namespace fastllm {
         int CacheReserveCapacity(const GenerationConfig &config) const;
         void AppendCache(Data &cache, Data &input, DataType cacheType, int reserveCapacity = 0, bool usePool = true, bool expandFP8 = false);
         void ReserveCache(Data &cache, int capacity, int width, bool usePool = true, const Data *requestKey = nullptr);
+        void ReserveCache(Data &cache, int capacity, int width, bool usePool, const Data *requestKey,
+                          bool &invalidated);
         struct PageTableUpdate { Data *cache; size_t first; };
+        void PreparePDPrefillTables(const std::vector<std::vector<PDPrefillPagePlan *>> &rows, int spare);
         bool PreparePagedCache(Data &cache, PagedCacheManager &manager, int end);
         bool PreparePagedCache(Data &cache, PagedCacheManager &manager, int end,
                                std::vector<PageTableUpdate> *pendingPageTables, const Data *requestKey = nullptr,
@@ -408,9 +442,15 @@ namespace fastllm {
         int DraftContextQueryHeads() const { return draftKVOnly ? 0 : draftHeads; }
         void AppendDraftContext(Data &hidden, int start, DraftContext &context);
         void RestoreDraftPrefix(const PrefixSnapshot &snapshot, int length, DraftContext &context);
+        bool StageOwnerRestore(PDResidentRestore &job, std::function<void()> windowCopy,
+                               const std::shared_ptr<PrefixSnapshot> &snapshot,
+                               const std::shared_ptr<DraftContext> &context, int rank);
         bool AppendDraftContextFused(Data &hidden, int start, DraftContext &context);
+        bool NeedsDraftPrefillHidden(const Data &key, int end, int promptLength) const;
         void CommitDraftContext(TargetCapture &capture, int tokens, DraftContext &context,
-                                std::vector<std::pair<Data, Data>> &kv);
+                                std::vector<std::pair<Data, Data>> &kv, int nextAnchor = -1, bool onOwner = false);
+        bool CommitPackedDraftContext(TargetCapture &capture, int tokens, DraftContext &context,
+                                      std::vector<std::pair<Data, Data>> &kv, int anchor, bool onOwner);
         void ProjectDraftContext(Data &combined, Data &projected, Data &hidden);
         std::shared_ptr<DraftContext> CreateDraftContext(const std::vector<int> &devices = {});
         bool PrepareDraftTP();
@@ -422,8 +462,9 @@ namespace fastllm {
                                     PDExportPlan &plan, bool independent);
         void ExportDraftPDState(PDStateWriter &writer, const DraftContext &context, int length, bool planning = false);
         std::shared_ptr<DraftContext> ImportDraftPDState(PDStateReader &reader, int length, int device = -1);
-        std::shared_ptr<DraftContext> ReservePDDraft(int length, int device);
-        bool AppendDraftContextTP(Data &hidden, int start, DraftContext &context);
+        std::shared_ptr<DraftContext> ReservePDDraft(int length, int device, bool keepTail);
+        bool AppendDraftKVOnRank(Data &input, int start, DraftContext &context, int rank, DraftWorkspace *body = nullptr);
+        bool AppendDraftContextTP(Data &hidden, int start, DraftContext &context, int nextAnchor = -1, bool projectFeatures = false, bool onOwner = false);
         bool RunDraftGraph(int anchor, DraftContext &context, Data &output);
         bool RunDraftSamplingStep(int previous, int step, const Data &baseLogits,
             DraftContext &context, const GenerationConfig &config, int &token);
@@ -434,16 +475,24 @@ namespace fastllm {
         struct DraftHeadShards {
             const std::vector<int> &limits;
             std::vector<Data> &inputs, &logits;
-            bool collectiveDynamicKV = false;
+            bool collectiveDynamicKV = false, ownerBodies = false;
+            Data *ownerLogits = nullptr;
+            std::vector<const void *> gatheredBuffers;
         };
+        void RunDraftShardedHead(DraftHeadShards &head, const std::vector<std::vector<int>> &requests,
+                                 const std::vector<void *> &done, bool waitForOwner);
         bool RunDraftBatch(const std::vector<int> &anchors,
                            const std::vector<DraftContext *> &contexts, Data &normalized, int reserveRows = 0,
-                           DraftHeadShards *headShards = nullptr);
+                           DraftHeadShards *headShards = nullptr, const FastllmDraftHeadCall *headCall = nullptr);
+        bool RunLayerDraftBatch(const std::vector<int> &anchors,
+                           const std::vector<DraftContext *> &contexts, Data &normalized, int reserveRows,
+                           DraftHeadShards *headShards, const FastllmDraftHeadCall *headCall);
         void ApplyDraftDevice();
         Data &DraftWeight(const std::string &name);
         Data RunDraftHead(Data &hidden);
         void RunDraftHead(Data &hidden, Data &output);
         bool CanShardDraftHead() const;
+        bool CanRunSingleOwnerProposal() const;
         bool CanSlideDraftKV() const;
         void UnpackDraftFeatures(TargetCapture &capture, const std::vector<int> &lengths);
         Data RunDraftTarget(const Data &inputIds, const Data &positions,
@@ -459,41 +508,62 @@ namespace fastllm {
         void CommitTargetCaches(const std::vector<std::vector<std::pair<Data, Data>> *> &caches,
             const std::vector<int> &past, const std::vector<int> &counts, bool ringVerify,
             const std::vector<char> *written = nullptr);
+        bool CommitPrefillDraftOwners(TargetCapture &capture, const std::vector<int> &lengths,
+                                      const std::vector<bool> &collect,
+                                      const std::vector<std::shared_ptr<DraftContext>> &owners);
         void SubmitTargetCacheUpdates(const std::vector<std::vector<std::pair<Data, Data>> *> &caches,
             const std::vector<int> &past, const std::vector<int> &counts, int device);
         void PublishTargetCacheLengths(const std::vector<std::vector<std::pair<Data, Data>> *> &caches,
             const std::vector<int> &past, const std::vector<int> &counts);
+        void JoinDraftHeadLookahead();
         void JoinDraftLookahead(DraftContext *context = nullptr);
         bool CommitSpeculativeCaches(TargetCapture &capture, const std::vector<int> &lengths,
             const std::vector<int> &counts, const std::vector<DraftContext *> &contexts,
             const std::vector<std::vector<std::pair<Data, Data>> *> &caches, const std::vector<int> &past,
             const std::vector<int> &nextAnchors = {});
-        bool CommitFusedDraftContexts(TargetCapture &capture, const std::vector<int> &lengths,
-            const std::vector<int> &counts, const std::vector<DraftContext *> &contexts);
-        bool CommitFusedDraftContextsImpl(TargetCapture &capture, const std::vector<int> &lengths,
-            const std::vector<int> &counts, const std::vector<DraftContext *> &contexts,
-            const std::function<void(int)> &enqueueTarget, const std::function<void(int)> &enqueueNext = {},
-            const int *deviceAccepted = nullptr);
+        bool TryCommitDraftContexts(TargetCapture &capture, const std::vector<int> &lengths,
+            const std::vector<int> &counts, const std::vector<DraftContext *> &contexts, int nextAnchor = -1,
+            const int *accepted = nullptr, const std::function<void(int)> &enqueueTarget = {},
+            const std::function<void(int)> &enqueueNext = {});
+        bool CommitRootDraftRows(TargetCapture &capture, const std::vector<int> &lengths,
+            const std::vector<int> &counts, const std::vector<DraftContext *> &contexts, int nextAnchor,
+            const int *accepted, const std::function<void(int)> &enqueueTarget,
+            const std::function<void(int)> &enqueueNext);
+        bool CommitRankDraftRows(TargetCapture &capture, const std::vector<int> &lengths,
+            const std::vector<int> &counts, const std::vector<DraftContext *> &contexts, int nextAnchor,
+            const int *accepted, const std::function<void(int)> &enqueueTarget,
+            const std::function<void(int)> &enqueueNext);
         struct DraftContextFence;
         void DrainPendingDraftContext();
         bool CommitDraftContexts(TargetCapture &capture, const std::vector<int> &lengths,
-            const std::vector<int> &counts, const std::vector<DraftContext *> &contexts);
+            const std::vector<int> &counts, const std::vector<DraftContext *> &contexts, int nextAnchor = -1, int ownerRank = -1);
         struct DraftRound;
+        Data *DraftOwnerLogits(const DraftRound &round, int steps);
+        bool TryDraftProposal(DraftRound &round);
+        bool TryDraftProposal(const std::vector<DraftRound *> &rounds, const Data &normalized);
+        bool TryDraftProposal(const std::vector<std::unique_ptr<DraftRound>> &rounds, const Data &normalized);
+        bool TryDraftHeadProposal(DraftRound &round);
         void PrepareDraftRound(DraftRound &round, const Data *preparedLogits = nullptr, const Data *preparedHidden = nullptr);
         bool PrepareDraftBatch(std::vector<std::unique_ptr<DraftRound>> &rounds, Data &logits,
-                               int reserveRows = 0, bool *backboneReady = nullptr);
+                               int reserveRows = 0, bool *backboneReady = nullptr,
+                               const std::function<void()> &prepareVerify = {});
         bool ProjectDraftKVWeights(Data &input, int device, int heads, int width, Data &raw, Data &pointers);
         bool ProjectVerifyDraftRows(const std::vector<DraftRound *> &rounds, const std::vector<int> &group,
                                     int rank, int rows);
         bool PrepareDraftBatchLocal(const std::vector<DraftRound *> &rounds, const Data &baseLogits, int rank);
         bool PrepareDraftBatchGraph(const std::vector<DraftRound *> &rounds, const Data &baseLogits,
-                                   int rank, int reserveRows = 0);
+                                   int rank, int reserveRows = 0, bool warmGrammar = false);
         bool PrepareFusedDraftProposal(const std::vector<DraftRound *> &rounds, const Data &hidden);
         void JoinDraftVerification(TargetCapture &capture);
-        bool RunDraftLowLatencyBatch(const std::vector<int> &anchors, const std::vector<DraftContext *> &contexts, Data &normalized);
+        bool BorrowDraftLookahead(const std::vector<int> &anchors, const std::vector<DraftContext *> &contexts, Data &hidden);
+        bool RunDraftLowLatencyBatch(const std::vector<int> &anchors, const std::vector<DraftContext *> &contexts,
+                                     Data &normalized, int, DraftHeadShards *, const FastllmDraftHeadCall *);
         bool PrepareLowLatencyProposalGraph(const std::vector<DraftRound *> &rounds, const Data &logits, const Data *hidden = nullptr, int rank = -1);
         void PrepareLowLatencyDraftServingMemory(bool history);
+        void PrepareLayerDraftServingMemory(bool history);
         void PrepareDraftSamplingMemory(int rows, int steps, int vocab, int latentWidth, int rank = -1);
+        bool AcceptDraftOnOwners(std::vector<std::unique_ptr<DraftRound>> &rounds, Data &logits,
+            const std::vector<int> *verifyLengths, TargetCapture *capture);
         void PrepareDraftAcceptance(std::vector<std::unique_ptr<DraftRound>> &rounds, Data &logits,
             const std::vector<int> *verifyLengths = nullptr, TargetCapture *capture = nullptr);
         void PrepareDraftAcceptanceLocal(const std::vector<DraftRound *> &rounds, Data &logits, int rank,
@@ -508,13 +578,15 @@ namespace fastllm {
         int ForwardDraft(const Data &inputIds, const Data &positions,
                          std::vector<std::pair<Data, Data>> &kv,
                          const GenerationConfig &config, const LastTokensManager &lastTokens,
-                         std::vector<float> *retLogits);
+                         std::vector<float> *retLogits, bool allowOwnerProposal = true);
         std::string draftParallelLayout;
         // Set only by WarmUp. Serving may replay these graphs or execute eagerly,
         // but never captures a graph in response to a request or shape change.
         bool preparingGraphs = false, draftCapturing = false;
         int draftPrepareCapacity = 0;
         void PrepareTensorParallelVerification();
+        static void UploadDraftVerifyInputs(const TargetCapture &capture, void *graph, Data &storage, int stride, int rows);
+        static void *DraftVerificationExec(void *graph, const TargetCapture *capture);
         void PrepareDraftVerificationGraphs(void *fused,const std::vector<const void *> &hidden,
                                             const std::vector<void *> &ready);
         bool draftEnabled = false;
@@ -670,12 +742,14 @@ namespace fastllm {
         NaiveMoeBackend tpMoeBackend = NaiveMoeBackend::LegacyTP;
         bool tpPackedMoeSources = false; // Hopper borrows its original layout.
         std::shared_ptr<FastllmCudaMimoEp8Mega> tpEp8MegaState;
-        std::shared_ptr<NaiveFlexMoe> tpFlexMoe;
-        std::shared_ptr<NaiveSharedFlexMoe> tpSharedFlex;
+        std::shared_ptr<FastllmTpExperts> tpExperts;
         std::vector<std::shared_ptr<TargetWorkspace>> tpVerifyWorkspaces;
         std::vector<std::shared_ptr<TargetWorkspace>> tpBatchWorkspaces;
         std::vector<std::shared_ptr<TargetWorkspace>> tpPrefillWorkspaces;
         std::vector<Data> tpPrefillScores;
+        PDPrefillLimits pdPrefillLimits{};
+        std::vector<std::shared_ptr<CudaWorkspace>> pdPrefillArenas;
+        void WarmPDPrefillMemory();
         void PrepareTensorParallelMemory();
         std::vector<Data> tpDraftHeadInputs, tpDraftHeadLogits;
         Data tpDraftHeadOutput;
@@ -724,13 +798,6 @@ namespace fastllm {
             return !HasSeparateIndexer() && HasLocalIndexer(layer, rank) ? IndexerCacheWidth(AuxiliaryKVType()) : 0;
         }
         std::vector<std::vector<Data *>> moeWeights, moeBiases;
-        std::vector<std::shared_ptr<Mxfp4MarlinRank>> tpMarlinRanks;
-        struct TPLocalMega;
-        std::shared_ptr<TPLocalMega> tpLocalMega;
-        bool TryPrepareTPLocalMega();
-        std::vector<Data *> &StageTPLocalPrefill(int rank, int layer);
-        void RunTPLocalMega(int rank, int layer, const Data &input, const Data &index,
-                            const Data &score, Data &output, const Data *routerBias);
     };
 }
 #endif

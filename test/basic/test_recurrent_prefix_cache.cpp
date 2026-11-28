@@ -85,6 +85,50 @@ static void RollingConversations() {
     }
 }
 
+static void PayloadPressure() {
+    RecurrentPrefixStore<Snapshot> store;
+    std::shared_ptr<Snapshot> held, pinned;
+    auto admit = [&](int token, int owner, bool gpu) {
+        Check(store.Publish(Make({token}, owner, gpu), held, 4, 8));
+        held.reset();
+    };
+    admit(1, 1, true);
+    admit(2, 2, true);
+    admit(3, 2, true);
+    admit(4, 2, false);
+    auto gpu = [](const Snapshot &s) { return s.draft; };
+    pinned = store.Find({2}, 1, 1, gpu);
+    auto incoming = Make({5}, 2);
+    Check(store.EvictIdle(*incoming, gpu));
+    Check(!store.Find({3}, 1, 1, gpu) && store.Find({1}, 1, 1, gpu));
+    Check(!store.EvictIdle(*incoming, gpu) && store.Size() == 3 && pinned);
+    // Preserve the only continuation of a different agent. Its older boundary
+    // becomes reclaimable as soon as a longer checkpoint exists.
+    Check(store.Publish(Make({1, 5}, 1, true), held, 4, 8));
+    held.reset();
+    Check(store.EvictIdle(*incoming, gpu));
+    Check(!store.Find({1}, 1, 1, gpu) && store.Find({1, 5}, 2, 2, gpu));
+}
+
+static void KeepExtendableCheckpoint() {
+    RecurrentPrefixStore<Snapshot> store;
+    RecurrentPrefixStore<Snapshot>::Entry held;
+    auto any = [](const Snapshot &) { return true; };
+    auto regular = [](const Snapshot &s) { return s.cachedLen % 2 == 0; };
+    for (int owner : {1, 2}) {
+        Check(store.Publish(Make({owner, 0}, owner), held, 4, 8));
+        Check(store.Publish(Make({owner, 0, 1}, owner), held, 4, 8));
+    }
+    held.reset();
+    auto tail = Make({1, 0, 9}, 1);
+    Check(store.EvictIdle(*tail, any, regular));
+    Check(store.EvictIdle(*tail, any, regular));
+    Check(!store.EvictIdle(*tail, any, regular));
+    Check(store.Find({1, 0}, 2, 2, any) && store.Find({2, 0}, 2, 2, any));
+    Check(store.EvictIdle(*Make({1, 0, 1, 2}, 1), any, regular));
+    Check(!store.Find({1, 0}, 2, 2, any) && store.Find({2, 0}, 2, 2, any));
+}
+
 static void RetainSpareHistory() {
     RecurrentPrefixStore<Snapshot> store;
     RecurrentPrefixStore<Snapshot>::Entry held;
@@ -147,6 +191,8 @@ int main() {
     Check(RecurrentPrefixMaxRecords() == 8 && RecurrentPrefixMaxRecords(13) == 78);
     setenv("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", "3", 1);
     Check(RecurrentPrefixMaxRecords(13) == 3);
+    KeepExtendableCheckpoint();
+    PayloadPressure();
     SharedOwnership();
     RollingConversations();
     RetainSpareHistory();

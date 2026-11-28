@@ -10,6 +10,10 @@
 #include "devices/cuda/naive-n05-cuda.cuh"
 #include "devices/cuda/fastllm-moe-weight-owner.h"
 #include <chrono>
+#include <fstream>
+#include <array>
+#include <iterator>
+#include "json11.hpp"
 #include <condition_variable>
 #include <mutex>
 struct FastllmCudaMimoEp8BuiltinMega {
@@ -65,8 +69,7 @@ bool FastllmCudaMimoEp8BuiltinMegaOwnsPackedWeights(int device) {
     return packed;
 }
 bool FastllmCudaMimoEp8BuiltinMegaSupported(const std::vector<int> &devices) {
-    if ((devices.size() != 4 && devices.size() != 8) ||
-        !fastllm_ep8_mega_moe_group_supported(devices.data(), devices.size())) return false;
+    if (!fastllm_ep8_mega_moe_group_supported(devices.data(), devices.size())) return false;
     int previous = FastllmCudaGetDevice();
     bool ok = true;
     std::string backend;
@@ -82,6 +85,38 @@ bool FastllmCudaMimoEp8BuiltinMegaSupported(const std::vector<int> &devices) {
 size_t FastllmCudaMimoEp8BuiltinPrefillWorkspaceBytes(int rows, int ranks) {
     return fastllm_ep8_mega_moe_prefill_workspace_bytes(rows, ranks);
 }
+struct Sm90EpPlacement {
+    std::array<uint8_t, 256> logicalToPhysical;
+    std::array<uint8_t, 256> physicalToLogical;
+};
+
+static std::vector<Sm90EpPlacement> ReadSm90EpPlacement(
+        const char *path, const std::vector<std::vector<fastllm::Data *>> &layers) {
+    std::ifstream input(path);
+    fastllm::AssertInFastLLM(input.good(), "Cannot open SM90 expert placement.");
+    std::string contents((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()), error;
+    const auto json = json11::Json::parse(contents, error);
+    fastllm::AssertInFastLLM(error.empty() && json.is_object(), "Invalid SM90 expert placement JSON.");
+    std::vector<Sm90EpPlacement> placement(layers.size());
+    for (size_t layer = 0; layer < layers.size(); ++layer) {
+        if (layers[layer].empty()) continue;
+        const auto &ids = json[std::to_string(layer)].array_items();
+        fastllm::AssertInFastLLM(ids.size() == 256, "Expected 256 expert IDs in each routed layer.");
+        std::array<bool, 256> seen{};
+        for (int logical = 0; logical < 256; ++logical) {
+            const double value = ids[logical].number_value();
+            fastllm::AssertInFastLLM(ids[logical].is_number() && value >= 0 && value < 256,
+                                     "Expert placement ID outside [0, 255].");
+            const int physical = static_cast<int>(value);
+            fastllm::AssertInFastLLM(value == physical && !seen[physical], "Expert placement must be a permutation.");
+            seen[physical] = true;
+            placement[layer].logicalToPhysical[logical] = physical;
+            placement[layer].physicalToLogical[physical] = logical;
+        }
+    }
+    return placement;
+}
+
 std::shared_ptr<FastllmCudaMimoEp8BuiltinMega> FastllmCudaCreateMimoEp8BuiltinMega(
         const std::vector<int> &devices,
         const std::vector<std::vector<std::vector<fastllm::Data *>>> &weights, int topk) {
@@ -144,7 +179,7 @@ std::shared_ptr<FastllmCudaMimoEp8BuiltinMega> FastllmCudaCreateMimoEp8BuiltinMe
         auto rank = std::make_unique<FastllmCudaMimoEp8BuiltinMega::Rank>();
         rank->hopperMxfp4 = hopperMxfp4;
         // The builtin MegaMoE prefill path borrows scratch from peer ranks.
-        if (!hopperMxfp4) rank->prefillReady = FastllmCudaEventCreate();
+        if (!hopperMxfp4 && devices.size() > 1) rank->prefillReady = FastllmCudaEventCreate();
         rank->workspace.Resize({(int)bytes});
         rank->workspace.ToDevice(DataDevice::CUDA, {devices[r]}, false);
         rank->workspace.Allocate(false);
@@ -156,6 +191,11 @@ std::shared_ptr<FastllmCudaMimoEp8BuiltinMega> FastllmCudaCreateMimoEp8BuiltinMe
         state->ranks.push_back(std::move(rank));
     }
     const int localExperts = experts / static_cast<int>(devices.size());
+    std::vector<Sm90EpPlacement> placement;
+    if (hopperMxfp4 && experts == 256 && topk == 8 && devices.size() == 8) {
+        const char *path = std::getenv("FASTLLM_SM90_EP_PLACEMENT");
+        if (path && *path) placement = ReadSm90EpPlacement(path, weights.front());
+    }
     for (int r = 0; r < (int)devices.size(); ++r) {
         FastllmCudaSetDevice(devices[r]);
         auto &rank = *state->ranks[r];
@@ -166,10 +206,12 @@ std::shared_ptr<FastllmCudaMimoEp8BuiltinMega> FastllmCudaCreateMimoEp8BuiltinMe
             std::vector<const void *> gate, down, gs, ds;
             for (int e = r * localExperts; e < (r + 1) * localExperts; ++e) {
                 for (int part = 0; part < 2; ++part) {
-                    Data *w = weights[r][l][2 + e * 2 + part];
+                    const int src = placement.empty() ? e : placement[l].physicalToLogical[e];
+                    const int owner = src / localExperts;
+                    Data *w = weights[owner][l][2 + src * 2 + part];
                     const std::vector<int> shape = part ? std::vector<int>{4096, 2048} : std::vector<int>{4096, 4096};
                     AssertInFastLLM(w && w->dims == shape && w->cudaData &&
-                        w->dataDeviceIds == std::vector<int>{devices[r]},
+                        w->dataDeviceIds == std::vector<int>{devices[owner]},
                         "MiMo EP requires complete experts on their assigned device.");
                     (part ? down : gate).push_back(w->cudaData);
                     if (mxfp4) continue;
@@ -195,12 +237,21 @@ std::shared_ptr<FastllmCudaMimoEp8BuiltinMega> FastllmCudaCreateMimoEp8BuiltinMe
             }
             AssertInFastLLM(rank.layers[l] != nullptr,
                 hopperMxfp4 ? fastllm_mxfp4_ep_error() : fastllm_ep8_mega_moe_error());
+            if (!placement.empty())
+                AssertInFastLLM(fastllm_mxfp4_ep_set_map(rank.layers[l], placement[l].logicalToPhysical.data()),
+                                fastllm_mxfp4_ep_error());
             // create() completes packing before the source layer is retired.
             if (ownsPacked) {
                 for (int e = r * localExperts; e < (r + 1) * localExperts; ++e) {
-                    released += ReleasePackedMoeSource(*weights[r][l][2 + e * 2]);
-                    released += ReleasePackedMoeSource(*weights[r][l][3 + e * 2]);
+                    const int src = placement.empty() ? e : placement[l].physicalToLogical[e];
+                    const int owner = src / localExperts;
+                    if (owner != r) FastllmCudaSetDevice(devices[owner]);
+                    released += ReleasePackedMoeSource(*weights[owner][l][2 + src * 2], devices.size() == 1);
+                    released += ReleasePackedMoeSource(*weights[owner][l][3 + src * 2], devices.size() == 1);
+                    if (owner != r) FastllmCudaSetDevice(devices[r]);
                 }
+                // Local model weights may come from the CUDA allocation pool.
+                if (devices.size() == 1) FastllmCudaReleaseIdleCachedBuffers(devices[r]);
                 rank.scales.clear();
             }
         }
@@ -329,7 +380,7 @@ static int PrepareMimoEpPrefill(FastllmCudaMimoEp8BuiltinMega &state, int rank, 
 }
 void FastllmCudaRunMimoEp8BuiltinMegaLocal(FastllmCudaMimoEp8BuiltinMega &state, int rank, int layer,
         const fastllm::Data &input, const fastllm::Data &index, const fastllm::Data &score,
-        fastllm::Data &output, int maxRows, const int *liveKeys, fastllm::Data *prefillScratch) {
+        fastllm::Data &output, int maxRows, const int *liveKeys, fastllm::Data *prefillScratch, bool graphVerify) {
     using namespace fastllm;
     AssertInFastLLM(input.dataType == BFLOAT16 && input.dims.size() == 2 &&
         input.dims[1] == 4096 && input.dims[0] >= 0 && input.dims[0] <= maxRows && maxRows > 0 &&
@@ -351,6 +402,7 @@ void FastllmCudaRunMimoEp8BuiltinMegaLocal(FastllmCudaMimoEp8BuiltinMega &state,
     int capacity = local.hopperMxfp4 ? (maxRows > fastllm_mxfp4_ep_capacity()
         ? state.mxfp4PrefillCapacity : fastllm_mxfp4_ep_capacity())
         : fastllm_ep8_mega_moe_decode_capacity(maxRows * state.devices.size(), state.devices.size());
+    const bool fusedVerify = graphVerify && maxRows <= FastllmMegaVerifyRows;
     const void *prefillPeers[8]{};
     if (prefillScratch && local.prefillReady) {
         // Use a common maximum, including idle sources and unequal DP loads.
@@ -370,7 +422,7 @@ void FastllmCudaRunMimoEp8BuiltinMegaLocal(FastllmCudaMimoEp8BuiltinMega &state,
                 liveKeys ? liveKeys + start : nullptr)
             : prefillPeers[0]
             ? fastllm_ep8_mega_moe_run_prefill(handle, prefillPeers, x, y, idx, scores, count)
-            : fastllm_ep8_mega_moe_run_batched(handle, x, y, idx, scores, count, capacity,
+            : (fusedVerify ? fastllm_ep8_mega_moe_run_verify : fastllm_ep8_mega_moe_run_batched)(handle, x, y, idx, scores, count, capacity,
                 liveKeys ? liveKeys + start : nullptr);
         if (!ok)
             throw std::runtime_error(std::string("Local MiMo EP launch failed: ") +
@@ -508,7 +560,7 @@ struct FastllmCudaMimoEp8BuiltinMega {};
 bool FastllmCudaMimoEp8BuiltinMegaWeights(FastllmCudaMimoEp8BuiltinMega &, int, int, const void **, bool *) { return false; }
 bool FastllmCudaMimoEp8BuiltinMegaOwnsPackedWeights(int) { return false; }
 void FastllmCudaRunMimoEp8BuiltinMegaLocal(FastllmCudaMimoEp8BuiltinMega &, int, int, const fastllm::Data &,
-    const fastllm::Data &, const fastllm::Data &, fastllm::Data &, int, const int *, fastllm::Data *) {
+    const fastllm::Data &, const fastllm::Data &, fastllm::Data &, int, const int *, fastllm::Data *, bool) {
     throw std::runtime_error("MiMo EP MegaMoE local rows require the SM90 backend.");
 }
 void FastllmCudaMimoEp8BuiltinPrefillReduceScatter(FastllmCudaMimoEp8BuiltinMega &, int, fastllm::Data &) {

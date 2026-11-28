@@ -1,6 +1,8 @@
 """Counted chat requests must launch those exact IDs with native KV history on."""
+from array import array
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import json
 from pathlib import Path
 import sys
@@ -104,6 +106,24 @@ class CountedHistoryTokensTest(unittest.TestCase):
         m.set_save_history(True)
         self.messages = [{'role': 'user', 'content': 'ab'}]
 
+    def test_prepared_chat_ids_bypass_old_request_and_keep_native_options(self):
+        m = self.model
+        m.get_input_token_len(self.messages)
+        m.current_tokenizer_cache[42] = [['stale'], [[7]]]
+        self.native.launch_response_llm_model_with_session = Mock(return_value=42)
+        constraint = {'request': 'tool'}
+        with patch.object(m, 'trans_conversation', side_effect=AssertionError('Repeated preparation')), \
+             patch.object(m, '_apply_tool_call_constraint_to_native') as apply:
+            ids = array('i', [9, 8, 7])
+            handle = m.launch_stream_response(self.messages, _prepared_input_ids=ids,
+                                               session_key='session', tool_call_constraint=constraint)
+        args = self.native.launch_response_llm_model_with_session.call_args.args
+        self.assertEqual((handle, args[1], list(args[2]), args[-1]), (42, 3, [9, 8, 7], b'session'))
+        self.assertEqual(ctypes.addressof(args[2]), ids.buffer_info()[0])
+        self.assertNotIn(42, m.current_tokenizer_cache)
+        self.assertIsNone(m.thread_local_obj.pending_text_input_token_cache)
+        apply.assert_called_once_with(constraint)
+
     def test_counted_ids_win_over_old_fragment_cache(self):
         m = self.model
         m.tokenizer_cache.add(['a'], [[ord('a')]])
@@ -125,11 +145,26 @@ class CountedHistoryTokensTest(unittest.TestCase):
                             'name': 'read', 'arguments': '{"path":"/tmp/a"}'}}]}]
         m = self.model
         m.get_input_token_len(messages)
-        expected = m.thread_local_obj.pending_text_input_token_cache['input_ids'][:]
+        expected = list(m.thread_local_obj.pending_text_input_token_cache['input_ids'])
         with patch.object(m.tokenizer_cache, 'tokenize_with_cache',
                           side_effect=AssertionError('Repeated tokenization')):
             m.launch_stream_response(messages)
         self.assertEqual(self.ids[-1], expected)
+
+    def test_exact_cache_hit_reuses_submitted_token_buffer(self):
+        m = self.model
+        launch = Mock(return_value=42)
+        self.native.launch_response_llm_model_with_session = launch
+        with patch.object(m.hf_tokenizer, 'apply_chat_template',
+                          wraps=m.hf_tokenizer.apply_chat_template) as render:
+            for session in ('first', 'second'):
+                self.assertEqual(m.get_input_token_len(self.messages), 1)
+                m.launch_stream_response(self.messages, session_key=session)
+        render.assert_called_once()
+        first, second = (call.args[2] for call in launch.call_args_list)
+        self.assertEqual(first[:], [1000])
+        self.assertEqual(second[:], [1000])
+        self.assertEqual(ctypes.addressof(first), ctypes.addressof(second))
 
     def test_changed_request_rejects_one_shot_ids(self):
         changes = [{'enable_thinking': False}, {'add_generation_prompt': False},

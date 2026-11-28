@@ -1,3 +1,4 @@
+#include <linux/mempolicy.h>
 #include "exl3.h"
 #include "utils/bfloat16_silu.h"
 //
@@ -52,6 +53,7 @@
 #include "utils.h"
 #include "computeutils.h"
 #include "numas.h"
+#include "mxfp4gemv.h"
 #include "gguf.h"
 #include "ggml-iq-batch.h"
 
@@ -1700,76 +1702,23 @@ namespace fastllm {
         }
     }
 
-    void Fp8ToFastllmFP8_E4M3_BLOCK128(int experts, int k, int m, uint8_t *fp8, float *scales, int blockK, int blockM, std::vector <uint8_t> &fp8Packed) {
-        int ks = (k - 1) / blockK + 1;
-        int ms = (m - 1) / blockM + 1;
-        
-        // 计算每行需要的总字节数
-        // 每128个fp8需要1个float的scale，所以需要 (m + 127) / 128 个scale
-        int numScalesPerRow = (m + 127) / 128;
-        int rowSize = m + numScalesPerRow * sizeof(float);
-        fp8Packed.resize((size_t)experts * k * rowSize);
-        for (size_t i = 0; i < experts; i++) {
-            for (size_t j = 0; j < k; j++) {
-                size_t rowIdx = i * k + j;
-                size_t packedOffset = rowIdx * rowSize;
-                
-                // 按照每128个fp8后接一个scale的格式打包
-                size_t currentPos = packedOffset;
-                
-                for (int blockIdx = 0; blockIdx < numScalesPerRow; blockIdx++) {
-                    size_t blockStart = blockIdx * 128;
-                    size_t blockEnd = std::min(blockStart + 128, (size_t)m);
-                    size_t blockSize = blockEnd - blockStart;
-                    
-                    // 复制当前block的fp8数据
-                    for (size_t l = blockStart; l < blockEnd; l++) {
-                        size_t srcIdx = i * k * m + j * m + l;
-                        fp8Packed[currentPos++] = fp8[srcIdx];
-                    }
-                    
-                    // 在这个block后面添加对应的scale
-                    // scale的索引计算：需要根据当前block在整个矩阵中的位置
-                    size_t scaleRow = j / blockK;  // 当前行属于哪个scale行块
-                    size_t scaleCol = blockStart / blockM;  // 当前block属于哪个scale列块
-                    size_t scaleIdx = i * ks * ms + scaleRow * ms + scaleCol;
-                    
-                    float* scalePtr = (float*)(&fp8Packed[currentPos]);
-                    *scalePtr = scales[scaleIdx];
-                    currentPos += sizeof(float);
-                }
-            }
+    static void PackHostFp8Row(int columns, int block, const uint8_t *src, const float *scales, uint8_t *dst) {
+        for (size_t offset = 0; offset < size_t(columns); offset += block) {
+            const size_t length = std::min(size_t(block), size_t(columns) - offset);
+            memcpy(dst, src + offset, length);
+            memcpy(dst + length, scales++, sizeof(float));
+            dst += length + sizeof(float);
         }
     }
 
-    void Fp8PerchannelToFastllmFP8_E4M3_PERCHANNEL(int experts, int k, int m, uint8_t *fp8, float *scales, int blockK, int blockM, std::vector <uint8_t> &fp8Packed) {
-        int ks = (k - 1) / blockK + 1;
-        int ms = (m - 1) / blockM + 1;
-        int rowSize = m + sizeof(float);
-        fp8Packed.resize((size_t)experts * k * rowSize);
-        for (size_t i = 0; i < experts; i++) {
-            for (size_t j = 0; j < k; j++) {
-                size_t rowIdx = i * k + j;
-                size_t packedOffset = rowIdx * rowSize;
-                size_t currentPos = packedOffset;
-                    
-                // 复制当前block的fp8数据
-                for (size_t l = 0; l < m; l++) {
-                    size_t srcIdx = i * k * m + j * m + l;
-                    fp8Packed[currentPos++] = fp8[srcIdx];
-                }
-                    
-                // 在这个block后面添加对应的scale
-                // scale的索引计算：需要根据当前block在整个矩阵中的位置
-                size_t scaleRow = j / blockK;  // 当前行属于哪个scale行块
-                size_t scaleCol = 0;
-                size_t scaleIdx = i * ks * ms + scaleRow * ms + scaleCol;
-                    
-                float* scalePtr = (float*)(&fp8Packed[currentPos]);
-                *scalePtr = scales[scaleIdx];
-                currentPos += sizeof(float);
-            }
-        }
+    static void PackHostFp8Matrix(const Data &weight, std::vector<uint8_t> &packed) {
+        const int rows = weight.dims[0], columns = weight.dims[1];
+        const size_t scaleCols = (columns - 1) / weight.blockM + 1;
+        const size_t rowBytes = columns + scaleCols * sizeof(float);
+        packed.resize(rows * rowBytes);
+        for (int row = 0; row < rows; ++row)
+            PackHostFp8Row(columns, weight.blockM, weight.cpuData + size_t(row) * columns,
+                           weight.scales.data() + (row / weight.blockK) * scaleCols, packed.data() + row * rowBytes);
     }
 
     void Nvfp4ToFastllmNVFP4_BLOCK16(int experts, int k, int m, uint8_t *nvfp4, float *scales, uint8_t *scaleBytes,
@@ -1839,48 +1788,40 @@ namespace fastllm {
         }
     }
 
-    void Nvfp4ToFastllmNVFP4_BLOCK32_E8M0_Rows(
-        int k, int m, uint8_t *nvfp4, uint8_t *scaleBytes,
-        int blockK, int blockM, uint8_t *dst, int dstRowStart,
-        int dstRows, bool isCrossSwiglu,
-        bool *allScalesFuseMagic = nullptr
-    ) {
-        AssertInFastLLM(blockM == 32,
-                        "NVFP4 block32 packing requires blockM = 32.\n");
-        const int packBlockM = 32;
-        const int fp4BytesPerBlock = packBlockM / 2;
-        const int scaleMs = (m - 1) / blockM + 1;
-        const int packedBlocks = (m - 1) / packBlockM + 1;
-        const size_t rawBytesPerRow =
-            GetDataBytes(DataType::NVFP4, 1, m);
-        const size_t packedBytesPerRow =
-            GetDataBytes(DataType::NVFP4_BLOCK_32_E8M0, 1, m);
-
-        for (int localRow = 0; localRow < dstRows; localRow++) {
-            const int dstRow = dstRowStart + localRow;
-            const int srcRow = isCrossSwiglu ?
-                GetCrossSwigluSourceRow(dstRow, k) : dstRow;
-            uint8_t *rowDst =
-                dst + (size_t)localRow * packedBytesPerRow;
-            const uint8_t *src =
-                nvfp4 + (size_t)srcRow * rawBytesPerRow;
-            for (int block = 0; block < packedBlocks; block++) {
-                const int blockStart = block * packBlockM;
-                const int blockElems = std::min(packBlockM, m - blockStart);
-                const int blockBytes = (blockElems + 1) / 2;
-                memset(rowDst, 0, fp4BytesPerBlock);
-                memcpy(rowDst, src + blockStart / 2, blockBytes);
-                rowDst += fp4BytesPerBlock;
-
-                const size_t scaleIdx =
-                    (size_t)(srcRow / blockK) * scaleMs + block;
-                const uint8_t scaleByte = scaleBytes[scaleIdx];
-                *rowDst++ = scaleByte;
-                if (allScalesFuseMagic != nullptr && scaleByte > 190) {
-                    *allScalesFuseMagic = false;
-                }
-            }
+    // Each complete 32-element block stores 16 weight bytes followed by its scale.
+    static inline uint8_t PackHostBlock32Row(int columns, const uint8_t *src,
+                                             const uint8_t *scales, uint8_t *dst) {
+        const int blocks = columns / 32;
+        uint8_t maxScale = 0;
+        for (int block = 0; block < blocks; ++block) {
+            memcpy(dst, src + size_t(block) * 16, 16);
+            dst[16] = scales[block];
+            maxScale = std::max(maxScale, scales[block]);
+            dst += 17;
         }
+        if (columns % 32) {
+            memset(dst, 0, 16);
+            memcpy(dst, src + size_t(blocks) * 16, (columns % 32 + 1) / 2);
+            dst[16] = scales[blocks];
+            maxScale = std::max(maxScale, scales[blocks]);
+        }
+        return maxScale;
+    }
+
+    void Nvfp4ToFastllmNVFP4_BLOCK32_E8M0_Rows(int k, int m, uint8_t *nvfp4, uint8_t *scaleBytes,
+        int blockK, int blockM, uint8_t *dst, int dstRowStart, int dstRows, bool isCrossSwiglu,
+        bool *allScalesFuseMagic = nullptr) {
+        AssertInFastLLM(blockM == 32, "NVFP4 block32 packing requires blockM = 32.\n");
+        const size_t rawRowBytes = GetDataBytes(NVFP4, 1, m);
+        const size_t scaleCols = (m - 1) / 32 + 1;
+        uint8_t maxScale = 0;
+        for (int r = dstRowStart; r < dstRowStart + dstRows; ++r) {
+            const int srcRow = isCrossSwiglu ? GetCrossSwigluSourceRow(r, k) : r;
+            maxScale = std::max(maxScale, PackHostBlock32Row(m, nvfp4 + srcRow * rawRowBytes,
+                scaleBytes + (srcRow / blockK) * scaleCols, dst));
+            dst += scaleCols * 17;
+        }
+        if (allScalesFuseMagic && maxScale > 190) *allScalesFuseMagic = false;
     }
 
     static bool NumasNVFP4Block32AllScalesFuseMagic(
@@ -3148,6 +3089,215 @@ namespace fastllm {
         }
     }
 
+    namespace {
+        using NumaMask = std::unique_ptr<bitmask, decltype(&numa_bitmask_free)>;
+
+        // Each NUMA shard starts on a new page, including when the last row is partial.
+        bool MoeMatrixSpan(size_t shardBytes, int count, size_t &stride, size_t &bytes) {
+            const size_t page = getpagesize();
+            if (count <= 0 || !shardBytes || shardBytes > SIZE_MAX - page) return false;
+            stride = (shardBytes + page - 1) / page * page;
+            if (size_t(count - 1) > (SIZE_MAX - 63 - shardBytes) / stride) return false;
+            bytes = (count - 1) * stride + shardBytes;
+            return true;
+        }
+
+        struct NumasMoeWeightArena {
+            size_t bytes;
+            size_t mappingBytes = 0;
+            NumaMask placement{nullptr, numa_bitmask_free};
+            std::vector<uint8_t*> nodes;
+            std::vector<bool> pinned;
+
+            NumasMoeWeightArena(size_t bytes, int count)
+                : bytes(bytes), nodes(count, nullptr), pinned(count, false) {}
+
+            ~NumasMoeWeightArena() {
+                for (size_t node = 0; node < nodes.size(); ++node) {
+                    if (nodes[node] == nullptr) continue;
+#ifdef USE_CUDA
+                    if (pinned[node]) FastllmCudaHostUnregister(nodes[node]);
+#endif
+                    // allocate_aligned_numa reserves 63 extra bytes for alignment.
+                    if (!mappingBytes) free_aligned_numa(nodes[node], bytes + 63);
+                }
+                if (mappingBytes) free_aligned_numa(nodes[0], mappingBytes + 63);
+            }
+
+            // All copy workers have joined. Changing policy without MPOL_MF_MOVE
+            // coalesces shard VMAs while leaving their resident pages in place.
+            void FinishPlacement() {
+                if (placement) {
+                    mbind(nodes[0], mappingBytes, MPOL_BIND, placement->maskp, placement->size, 0);
+                    placement.reset(); // On failure the per-node bindings remain valid.
+                }
+            }
+        };
+
+        std::shared_ptr<NumasMoeWeightArena> AllocateMoeBatchArena(size_t shardBytes, int count) {
+            size_t stride, span;
+            if (count > 1 && !HostMoeIsUnbound() && MoeMatrixSpan(shardBytes, count, stride, span)) {
+                auto arena = std::make_shared<NumasMoeWeightArena>(shardBytes, count);
+                {
+                    HostMoePlacementScope unbound(true);
+                    arena->nodes[0] = static_cast<uint8_t*>(allocate_aligned_numa(span, 0));
+                }
+                if (arena->nodes[0]) {
+                    arena->mappingBytes = span;
+                    arena->placement.reset(numa_allocate_nodemask());
+                    NumaMask single(numa_allocate_nodemask(), numa_bitmask_free);
+                    bool bound = arena->placement && single;
+#ifdef MADV_NOHUGEPAGE
+                    bound = bound && madvise(arena->nodes[0], span, MADV_NOHUGEPAGE) == 0;
+#endif
+                    for (int i = 0; bound && i < count; ++i) {
+                        const int node = GetNumasPhysicalNode(i);
+                        if (node < 0 || static_cast<unsigned>(node) >= single->size) {
+                            bound = false;
+                            break;
+                        }
+                        arena->nodes[i] = arena->nodes[0] + i * stride;
+                        numa_bitmask_clearall(single.get());
+                        numa_bitmask_setbit(single.get(), node);
+                        numa_bitmask_setbit(arena->placement.get(), node);
+                        const size_t bindBytes = i == 0 ? span : shardBytes;
+                        bound = mbind(arena->nodes[i], bindBytes, MPOL_BIND, single->maskp, single->size, 0) == 0;
+                        // Fault the first page on node zero before splitting policies.
+                        // The split VMAs then inherit one anonymous-memory identity
+                        // and can merge again after parallel workers fault their rows.
+                        if (bound && i == 0) *static_cast<volatile uint8_t*>(arena->nodes[0]) = 0;
+                    }
+                    if (bound) return arena;
+                }
+            }
+            auto arena = std::make_shared<NumasMoeWeightArena>(shardBytes, count);
+            for (int i = 0; i < count; ++i) {
+                arena->nodes[i] = static_cast<uint8_t*>(allocate_aligned_numa(shardBytes, i));
+                if (!arena->nodes[i]) return nullptr;
+            }
+            return arena;
+        }
+
+        struct NumasMoeWeightArenaOwners {
+            std::mutex mutex;
+            std::unordered_map<const Data*, std::shared_ptr<NumasMoeWeightArena>> weights;
+        };
+
+        NumasMoeWeightArenaOwners &GetNumasMoeWeightArenaOwners() {
+            // Data can be destroyed during static teardown. Keep the registry
+            // alive; each arena is released when its last owning Data retires.
+            static auto *owners = new NumasMoeWeightArenaOwners;
+            return *owners;
+        }
+
+        class ScopedMoeThreadPolicy {
+            NumaMask saved{numa_allocate_nodemask(), numa_bitmask_free};
+            int mode = MPOL_DEFAULT;
+            bool changed = false;
+            bool available;
+        public:
+            ScopedMoeThreadPolicy()
+                : available(saved && get_mempolicy(&mode, saved->maskp, saved->size, nullptr, 0) == 0 &&
+                            (mode == MPOL_DEFAULT || mode == MPOL_BIND || mode == MPOL_PREFERRED ||
+                             mode == MPOL_LOCAL)) {}
+
+            bool bind(const bitmask &node) {
+                if (!available || set_mempolicy(MPOL_BIND, node.maskp, node.size) != 0) return false;
+                changed = true;
+                return true;
+            }
+            bool restore() {
+                if (!changed) return true;
+                const bool empty = mode == MPOL_DEFAULT || mode == MPOL_LOCAL;
+                if (set_mempolicy(mode, empty ? nullptr : saved->maskp, empty ? 0 : saved->size) != 0)
+                    return false;
+                changed = false;
+                return true;
+            }
+            ~ScopedMoeThreadPolicy() {
+                if (!restore()) perror("FastLLM: cannot restore MoE loader thread memory policy");
+            }
+        };
+
+        // The CPU packer first-touches each page on its target node. A common policy
+        // on the populated mapping keeps one VMA per matrix and one CUDA registration.
+        template<class WriteShard>
+        bool StoreHostMoeMatrix(Data &weight, size_t shardBytes, int numaShards, bool pin,
+                                const WriteShard &write) {
+            if (shardBytes == 0 || numaShards < 0) return false;
+            const int count = std::max(numaShards, 1);
+            size_t stride, bytes;
+            if (!MoeMatrixSpan(shardBytes, count, stride, bytes)) return false;
+            auto arena = std::make_shared<NumasMoeWeightArena>(bytes, 1);
+            {
+                HostMoePlacementScope unbound(true);
+                arena->nodes[0] = static_cast<uint8_t*>(allocate_aligned_numa(bytes, 0));
+            }
+            if (!arena->nodes[0]) return false;
+#ifdef MADV_NOHUGEPAGE
+            // A transparent huge page must not take in the next node's shard
+            // on its first page fault, even on machines using THP=always.
+            if (count > 1 && madvise(arena->nodes[0], bytes, MADV_NOHUGEPAGE) != 0) return false;
+#endif
+            std::vector<uint8_t*> shards(count);
+            for (int i = 0; i < count; ++i) shards[i] = arena->nodes[0] + i * stride;
+
+            if (numaShards == 0) {
+                write(0, shards[0]);
+            } else {
+                NumaMask nodes(numa_allocate_nodemask(), numa_bitmask_free);
+                NumaMask single(numa_allocate_nodemask(), numa_bitmask_free);
+                if (!nodes || !single) return false;
+                ScopedMoeThreadPolicy policy;
+                for (int i = 0; i < count; ++i) {
+                    int physical = GetNumasPhysicalNode(i);
+                    if (physical < 0 || static_cast<unsigned>(physical) >= nodes->size) return false;
+                    numa_bitmask_setbit(nodes.get(), physical);
+                    numa_bitmask_clearall(single.get());
+                    numa_bitmask_setbit(single.get(), physical);
+                    // Retain explicit shard binding when task policies are restricted.
+                    if (!policy.bind(*single) &&
+                        mbind(shards[i], i == 0 ? bytes : shardBytes, MPOL_BIND, single->maskp, single->size, 0) != 0)
+                        return false;
+                    write(i, shards[i]);
+                }
+                if (!policy.restore()) return false;
+                if (mbind(arena->nodes[0], bytes, MPOL_BIND, nodes->maskp, nodes->size, 0) != 0)
+                    return false;
+            }
+#ifdef USE_CUDA
+            if (pin) {
+                arena->pinned[0] = FastllmCudaHostRegister(arena->nodes[0], bytes);
+                if (!arena->pinned[0] && count > 1) {
+                    // Retry in place. A registration limit must not multiply mappings
+                    // or force another copy of an already placed expert matrix.
+                    arena->pinned.resize(count, false);
+                    arena->nodes = shards;
+                    arena->mappingBytes = bytes;
+                    for (int i = 0; i < count; ++i) {
+                        if (FastllmCudaHostRegister(shards[i], shardBytes)) {
+                            arena->pinned[i] = true;
+                            continue;
+                        }
+                        for (int j = 0; j < i; ++j) {
+                            FastllmCudaHostUnregister(shards[j]);
+                            arena->pinned[j] = false;
+                        }
+                        break;
+                    }
+                }
+            }
+#endif
+            auto &owners = GetNumasMoeWeightArenaOwners();
+            std::lock_guard<std::mutex> lock(owners.mutex);
+            AssertInFastLLM(owners.weights.emplace(&weight, arena).second,
+                            "Host MoE matrix already owns registered storage.");
+            weight.numasData.swap(shards);
+            weight.isPinned = arena->pinned.back();
+            return true;
+        }
+    }
+
     static void RegisterNumasImpl(fastllm::Data *data,
                                   const std::string &weightType,
                                   bool allowPinned) {
@@ -3185,6 +3335,18 @@ namespace fastllm {
                 return ptr;
             };
 
+            auto writeShards = [&](size_t size, const auto &write) {
+                if (allowPinned && !HostMoeIsUnbound() && numaConfig->numaCnt > 1 &&
+                    StoreHostMoeMatrix(*data, size, numaConfig->numaCnt, usePinned, write)) {
+                    allPinned = data->isPinned;
+                    return;
+                }
+                for (int node = 0; node < numaConfig->numaCnt; ++node) {
+                    data->numasData[node] = static_cast<uint8_t*>(allocFunc(size, node));
+                    write(node, data->numasData[node]);
+                }
+            };
+
             if (data->dataType == DataType::DATA_GGUF_FORMAT) {
                 // GGUF格式需要先交错存储，然后再repack
                 // 因为repack会将多行打包在一起，打包后行之间的数据互相依赖，无法再做行交错
@@ -3199,10 +3361,9 @@ namespace fastllm {
                 // repack后bytesPerRow可能变化，重新获取
                 bytesPerRow = GetDataBytes((DataType)((int)data->dataType + data->ggmlType), 1, m);
                 uint8_t *srcData = data->cpuData;
-                for (int i = 0; i < numaConfig->numaCnt; i++) {
-                    data->numasData[i] = (uint8_t*)allocFunc(kPerNuma * bytesPerRow, i);
-                    memcpy(data->numasData[i], srcData + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
-                }
+                writeShards(kPerNuma * bytesPerRow, [&](int i, uint8_t *dst) {
+                    memcpy(dst, srcData + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
+                });
             } else {
                 data->Repack();
 
@@ -3232,32 +3393,29 @@ namespace fastllm {
                             NumasNVFP4Block32AllScalesFuseMagic(
                                 srcData, k, m);
                     }
-                    for (int i = 0; i < numaConfig->numaCnt; i++) {
-                        data->numasData[i] = (uint8_t*)allocFunc(kPerNuma * bytesPerRow, i);
-                        memcpy(data->numasData[i], srcData + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
-                    }
+                    writeShards(kPerNuma * bytesPerRow, [&](int i, uint8_t *dst) {
+                        memcpy(dst, srcData + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
+                    });
                 } else if (data->dataType == DataType::FP8_E4M3) {
                     std::vector <uint8_t> fp8Packed;
                     if (data->blockM == 128) {
                         data->dataType = DataType::FP8_E4M3_BLOCK_128;
-                        Fp8ToFastllmFP8_E4M3_BLOCK128(1, k, m, (uint8_t*)data->cpuData, data->scales.data(), data->blockK, data->blockM, fp8Packed);
                     } else if (data->blockM == m) {
                         data->dataType = DataType::FP8_E4M3_PERCHANNEL;
-                        Fp8PerchannelToFastllmFP8_E4M3_PERCHANNEL(1, k, m, (uint8_t*)data->cpuData, data->scales.data(), data->blockK, data->blockM, fp8Packed);
                     } else {
                         ErrorInFastLLM("RegisterNumas can't support fp8 with blockM = " + std::to_string(data->blockM));    
                     }
 
+                    PackHostFp8Matrix(*data, fp8Packed);
                     size_t bytesPerRow = GetDataBytes(data->dataType, 1, m);
                     if (isCrossSwiglu) {
                         std::vector<uint8_t> reordered;
                         CrossSwigluReorder(fp8Packed.data(), k, bytesPerRow, reordered);
                         fp8Packed.swap(reordered);
                     }
-                    for (int i = 0; i < numaConfig->numaCnt; i++) {
-                        data->numasData[i] = (uint8_t*)allocFunc(kPerNuma * bytesPerRow, i);
-                        memcpy(data->numasData[i], fp8Packed.data() + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
-                    }
+                    writeShards(kPerNuma * bytesPerRow, [&](int i, uint8_t *dst) {
+                        memcpy(dst, fp8Packed.data() + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
+                    });
                 } else if (data->dataType ==
                            DataType::NVFP4_BLOCK_16_E4M3) {
                     uint8_t *scaleBytes = GetNVFP4ScaleData(*data);
@@ -3270,15 +3428,13 @@ namespace fastllm {
                     data->dataType = DataType::NVFP4_BLOCK_16_E4M3_PACKED;
                     const size_t packedBytesPerRow =
                         GetDataBytes(data->dataType, 1, m);
-                    for (int i = 0; i < numaConfig->numaCnt; i++) {
-                        data->numasData[i] = (uint8_t*)allocFunc(
-                            kPerNuma * packedBytesPerRow, i);
+                    writeShards(kPerNuma * packedBytesPerRow, [&](int i, uint8_t *dst) {
                         PackCompactE4M3NVFP4Block16Rows(
                             k, m, data->cpuData, scaleBytes, data->scales,
                             sourceBlockK, sourceBlockM,
-                            data->numasData[i], i * kPerNuma, kPerNuma,
+                            dst, i * kPerNuma, kPerNuma,
                             isCrossSwiglu, false, true);
-                    }
+                    });
                     data->blockK = 1;
                     data->blockM = 16;
                 } else if (data->dataType == DataType::NVFP4) {
@@ -3298,24 +3454,22 @@ namespace fastllm {
                         data->numasNVFP4AllScalesFuseMagic = useBlock32;
                         const size_t packedBytesPerRow =
                             GetDataBytes(data->dataType, 1, m);
-                        for (int i = 0; i < numaConfig->numaCnt; i++) {
-                            data->numasData[i] = (uint8_t*)allocFunc(
-                                kPerNuma * packedBytesPerRow, i);
+                        writeShards(kPerNuma * packedBytesPerRow, [&](int i, uint8_t *dst) {
                             if (useBlock32) {
                                 Nvfp4ToFastllmNVFP4_BLOCK32_E8M0_Rows(
                                     k, m, (uint8_t*)data->cpuData,
                                     scaleBytes, data->blockK, data->blockM,
-                                    data->numasData[i], i * kPerNuma,
+                                    dst, i * kPerNuma,
                                     kPerNuma, isCrossSwiglu,
                                     &data->numasNVFP4AllScalesFuseMagic);
                             } else {
                                 Nvfp4ToFastllmNVFP4_BLOCK16_E8M0_Rows(
                                     k, m, (uint8_t*)data->cpuData,
                                     scaleBytes, data->blockK, data->blockM,
-                                    data->numasData[i], i * kPerNuma,
+                                    dst, i * kPerNuma,
                                     kPerNuma, isCrossSwiglu);
                             }
-                        }
+                        });
                     } else {
                         std::vector<uint8_t> nvfp4Packed;
                         Nvfp4ToFastllmNVFP4_BLOCK16(1, k, m, (uint8_t*)data->cpuData, scaleFloats, scaleBytes, data->blockK, data->blockM, nvfp4Packed);
@@ -3326,10 +3480,9 @@ namespace fastllm {
                             CrossSwigluReorder(nvfp4Packed.data(), k, packedBytesPerRow, reordered);
                             nvfp4Packed.swap(reordered);
                         }
-                        for (int i = 0; i < numaConfig->numaCnt; i++) {
-                            data->numasData[i] = (uint8_t*)allocFunc(kPerNuma * packedBytesPerRow, i);
-                            memcpy(data->numasData[i], nvfp4Packed.data() + (size_t)i * kPerNuma * packedBytesPerRow, kPerNuma * packedBytesPerRow);
-                        }
+                        writeShards(kPerNuma * packedBytesPerRow, [&](int i, uint8_t *dst) {
+                            memcpy(dst, nvfp4Packed.data() + (size_t)i * kPerNuma * packedBytesPerRow, kPerNuma * packedBytesPerRow);
+                        });
                     }
                 } else if (data->dataType == DataType::INT8) {
                     std::vector <uint8_t> int8Packed;
@@ -3342,10 +3495,9 @@ namespace fastllm {
                         CrossSwigluReorder(int8Packed.data(), k, bytesPerRow, reordered);
                         int8Packed.swap(reordered);
                     }
-                    for (int i = 0; i < numaConfig->numaCnt; i++) {
-                        data->numasData[i] = (uint8_t*)allocFunc(kPerNuma * bytesPerRow, i);
-                        memcpy(data->numasData[i], int8Packed.data() + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
-                    }
+                    writeShards(kPerNuma * bytesPerRow, [&](int i, uint8_t *dst) {
+                        memcpy(dst, int8Packed.data() + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
+                    });
                 } else if (data->dataType == DataType::INT4_NOZERO) {
                     std::vector <uint8_t> int4Packed;
                     Int4ToFastllmInt4PerchannelPacked(1, k, m, (uint8_t*)data->cpuData, data->mins.data(), data->scales.data(), int4Packed);
@@ -3357,10 +3509,9 @@ namespace fastllm {
                         CrossSwigluReorder(int4Packed.data(), k, bytesPerRow, reordered);
                         int4Packed.swap(reordered);
                     }
-                    for (int i = 0; i < numaConfig->numaCnt; i++) {
-                        data->numasData[i] = (uint8_t*)allocFunc(kPerNuma * bytesPerRow, i);
-                        memcpy(data->numasData[i], int4Packed.data() + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
-                    }
+                    writeShards(kPerNuma * bytesPerRow, [&](int i, uint8_t *dst) {
+                        memcpy(dst, int4Packed.data() + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
+                    });
                 } else if (data->dataType == DataType::INT4_GROUP) {
                     if (m % data->groupCnt > 0) {
                         ErrorInFastLLM("RegisterNumas can't support data type int4g when m % groupCnt > 0.");
@@ -3389,10 +3540,9 @@ namespace fastllm {
                         CrossSwigluReorder(int4Packed.data(), k, bytesPerRow, reordered);
                         int4Packed.swap(reordered);
                     }
-                    for (int i = 0; i < numaConfig->numaCnt; i++) {
-                        data->numasData[i] = (uint8_t*)allocFunc(kPerNuma * bytesPerRow, i);
-                        memcpy(data->numasData[i], int4Packed.data() + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
-                    }
+                    writeShards(kPerNuma * bytesPerRow, [&](int i, uint8_t *dst) {
+                        memcpy(dst, int4Packed.data() + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
+                    });
                 } else {
                     ErrorInFastLLM("RegisterNumas can't support data type " + GetDataTypeName(data->dataType));
                 }
@@ -3449,37 +3599,7 @@ namespace fastllm {
             }
         };
 
-        struct NumasMoeWeightArena {
-            size_t bytes;
-            std::vector<uint8_t*> nodes;
-            std::vector<bool> pinned;
 
-            NumasMoeWeightArena(size_t bytes, int count)
-                : bytes(bytes), nodes(count, nullptr), pinned(count, false) {}
-
-            ~NumasMoeWeightArena() {
-                for (size_t node = 0; node < nodes.size(); ++node) {
-                    if (nodes[node] == nullptr) continue;
-#ifdef USE_CUDA
-                    if (pinned[node]) FastllmCudaHostUnregister(nodes[node]);
-#endif
-                    // allocate_aligned_numa reserves 63 extra bytes for alignment.
-                    free_aligned_numa(nodes[node], bytes + 63);
-                }
-            }
-        };
-
-        struct NumasMoeWeightArenaOwners {
-            std::mutex mutex;
-            std::unordered_map<const Data*, std::shared_ptr<NumasMoeWeightArena>> weights;
-        };
-
-        NumasMoeWeightArenaOwners &GetNumasMoeWeightArenaOwners() {
-            // Data can be destroyed during static teardown. Keep the registry
-            // alive; each arena is released when its last owning Data retires.
-            static auto *owners = new NumasMoeWeightArenaOwners;
-            return *owners;
-        }
     }
 
     void ReleaseNumasMoeWeightArena(Data *weight) {
@@ -3521,6 +3641,24 @@ namespace fastllm {
             Data *weight;
             size_t offset, shardBytes;
             bool interleave;
+            uint8_t *block32Scales;
+            std::vector<uint8_t> tileScalesSafe;
+        };
+        struct PackBlock32RowsOp : MultiThreadBaseOp {
+            const Entry &entry;
+            uint8_t *dst;
+            int firstRow, rows;
+            uint8_t &scalesSafe;
+
+            PackBlock32RowsOp(const Entry &entry, uint8_t *dst, int firstRow, int rows, uint8_t &scalesSafe)
+                : entry(entry), dst(dst), firstRow(firstRow), rows(rows), scalesSafe(scalesSafe) {}
+            void Run() override {
+                const Data &w = *entry.weight;
+                bool safe = true;
+                Nvfp4ToFastllmNVFP4_BLOCK32_E8M0_Rows(w.dims[0], w.dims[1], w.cpuData,
+                    entry.block32Scales, w.blockK, w.blockM, dst, firstRow, rows, entry.interleave, &safe);
+                scalesSafe = safe;
+            }
         };
         struct PrepareWeightOp : MultiThreadBaseOp {
             Data *weight;
@@ -3574,7 +3712,7 @@ namespace fastllm {
                 std::vector<std::vector<MultiThreadBaseOp*>> ops(config->numaCnt);
                 size_t task = 0;
                 for (const Entry &entry : entries) {
-                    if (interleave && !entry.interleave) continue;
+                    if (entry.block32Scales || (interleave && !entry.interleave)) continue;
                     storage.emplace_back(entry.weight, interleave);
                     ops[task++ % config->numaCnt].push_back(&storage.back());
                 }
@@ -3588,15 +3726,35 @@ namespace fastllm {
                 arenaBytes = (arenaBytes + 63) & ~(size_t)63;
                 entry.offset = arenaBytes;
                 entry.shardBytes = entry.weight->dataType == EXL3 ? entry.weight->GetBytes() / config->numaCnt :
-                    (entry.weight->dims[0] / config->numaCnt) * GetDataBytes(entry.weight->GetDataType(), 1, entry.weight->dims[1]);
+                    (entry.weight->dims[0] / config->numaCnt) * GetDataBytes(entry.block32Scales ? NVFP4_BLOCK_32_E8M0 : entry.weight->GetDataType(), 1, entry.weight->dims[1]);
                 arenaBytes += entry.shardBytes;
             }
-            auto arena = std::make_shared<NumasMoeWeightArena>(arenaBytes, config->numaCnt);
-            for (int node = 0; node < config->numaCnt; ++node) {
-                arena->nodes[node] = (uint8_t*)allocate_aligned_numa(arenaBytes, node);
-                AssertInFastLLM(arena->nodes[node] != nullptr,
-                               "NUMA MoE weight arena allocation failed.\n");
+            // Lazy registration can present just one GGUF or EXL3 matrix. Keep
+            // the single-registration shortcut for eligible individual matrices.
+            if (entries.size() == 1 && config->numaCnt > 1 && !HostMoeIsUnbound() &&
+                (!usePinned || arenaBytes <= batchBytes / config->numaCnt)) {
+                const Entry &entry = entries.front();
+                Data &weight = *entry.weight;
+                auto write = [&](int node, uint8_t *dst) {
+                    if (weight.dataType == EXL3)
+                        Exl3CopyRowShard(weight, dst, node, config->numaCnt);
+                    else
+                        memcpy(dst, weight.cpuData + node * entry.shardBytes, entry.shardBytes);
+                };
+                if (StoreHostMoeMatrix(weight, entry.shardBytes, config->numaCnt, usePinned, write)) {
+                    ReleaseSourceOp release(entries, 0, 1);
+                    release.Run();
+                    retainedReleaseBytes += release.retainedBytes;
+                    trimReleasedBuffers(false);
+                    weight.expansionBytes = weight.GetBytes();
+                    registered = true;
+                    entries.clear();
+                    arenaBytes = 0;
+                    return;
+                }
             }
+            auto arena = AllocateMoeBatchArena(arenaBytes, config->numaCnt);
+            AssertInFastLLM(arena != nullptr, "NUMA MoE weight arena allocation failed.\n");
             // Copy and retire sources in smaller waves. An entire arena still
             // gets one CUDA registration, but no longer needs to coexist with
             // all of its source pages. This leaves headroom for unreleased edge
@@ -3612,7 +3770,21 @@ namespace fastllm {
                 {
                     std::vector<std::vector<MultiThreadBaseOp*>> copyOps(config->numaCnt);
                     for (size_t i = begin; i < end; ++i) {
-                        const Entry &entry = entries[i];
+                        Entry &entry = entries[i];
+                        if (entry.block32Scales) {
+                            // Unbound host weights have one shard. Tile whole rows so that even
+                            // a single tensor can use the decode pool, without a staging buffer.
+                            const int rows = entry.weight->dims[0];
+                            const size_t rowBytes = entry.shardBytes / rows;
+                            const int tileRows = std::max<size_t>(1, (512 * 1024) / rowBytes);
+                            entry.tileScalesSafe.resize((rows + tileRows - 1) / tileRows);
+                            uint8_t *dst = arena->nodes[0] + entry.offset;
+                            for (int row = 0; row < rows; row += tileRows) {
+                                copyOps[0].push_back(new PackBlock32RowsOp(entry, dst + row * rowBytes,
+                                    row, std::min(tileRows, rows - row), entry.tileScalesSafe[row / tileRows]));
+                            }
+                            continue;
+                        }
                         for (int node = 0; node < config->numaCnt; ++node) {
                             if (entry.weight->dataType == EXL3)
                                 copyOps[node].push_back(new NumasBatchRowShardOp(entry.weight,
@@ -3649,6 +3821,7 @@ namespace fastllm {
                 }
                 begin = end;
             }
+            arena->FinishPlacement();
             // Populate pages before pinning the complete arena, as before.
 #ifdef USE_CUDA
             if (usePinned) {
@@ -3677,15 +3850,15 @@ namespace fastllm {
                     const size_t offset = entries[begin].offset;
                     const size_t bytes = entries[end - 1].offset +
                         entries[end - 1].shardBytes - offset;
-                    auto smaller = std::make_shared<NumasMoeWeightArena>(bytes, config->numaCnt);
-                    bool allocated = true;
-                    for (int node = 0; node < config->numaCnt; ++node) {
-                        smaller->nodes[node] = (uint8_t*)allocate_aligned_numa(bytes, node);
-                        if (smaller->nodes[node] == nullptr) { allocated = false; break; }
-                        memcpy(smaller->nodes[node], arena->nodes[node] + offset, bytes);
-                        smaller->pinned[node] = FastllmCudaHostRegister(smaller->nodes[node], bytes);
+                    auto smaller = AllocateMoeBatchArena(bytes, config->numaCnt);
+                    if (smaller) {
+                        for (int node = 0; node < config->numaCnt; ++node)
+                            memcpy(smaller->nodes[node], arena->nodes[node] + offset, bytes);
+                        smaller->FinishPlacement();
+                        for (int node = 0; node < config->numaCnt; ++node)
+                            smaller->pinned[node] = FastllmCudaHostRegister(smaller->nodes[node], bytes);
                     }
-                    if (allocated && allPinned(smaller)) {
+                    if (smaller && allPinned(smaller)) {
                         for (size_t i = begin; i < end; ++i) {
                             entryArenas[i] = smaller;
                             entryOffsets[i] = entries[i].offset - offset;
@@ -3726,7 +3899,10 @@ namespace fastllm {
                     for (int node = 0; node < config->numaCnt; ++node) {
                         weight->numasData[node] = owner->nodes[node] + entryOffsets[i];
                     }
-                    weight->numasNVFP4AllScalesFuseMagic = false;
+                    if (!entry.tileScalesSafe.empty()) weight->dataType = NVFP4_BLOCK_32_E8M0;
+                    weight->numasNVFP4AllScalesFuseMagic = !entry.tileScalesSafe.empty() &&
+                        std::find(entry.tileScalesSafe.begin(), entry.tileScalesSafe.end(), 0) ==
+                        entry.tileScalesSafe.end();
                     weight->expansionBytes = weight->GetBytes();
                     weight->isPinned = allPinned(owner);
                 }
@@ -3742,7 +3918,13 @@ namespace fastllm {
                 continue;
             }
             const std::string &type = weights[i].second;
-            if ((weight->dataType != DATA_GGUF_FORMAT && weight->dataType != EXL3) ||
+            uint8_t *block32Scales = nullptr;
+            if (HostMoeIsUnbound() && weight->dataType == NVFP4 && weight->blockM == 32 &&
+                weight->dims.size() == 2 && weight->dims[0] > 0 && weight->dims[1] > 0 &&
+                !weight->isDiskWeight && NumasNvfp4Block32Available()) {
+                block32Scales = GetNVFP4ScaleData(*weight);
+            }
+            if ((!block32Scales && weight->dataType != DATA_GGUF_FORMAT && weight->dataType != EXL3) ||
                 (type != "linearSwiglu" && type != "linearColumn" && type != "linear")) {
                 flush();
                 RegisterNumas(weight, type);
@@ -3761,14 +3943,15 @@ namespace fastllm {
                     weight->dims[1] % (16 * config->numaCnt) == 0,
                     "EXL3 NUMA requires complete trellis tiles in each row shard.");
             }
-            const size_t sourceBytes = weight->GetBytes();
-            if (!entries.empty() && arenaBytes * config->numaCnt + sourceBytes > batchBytes) {
+            const size_t entryBytes = block32Scales ?
+                weight->dims[0] * GetDataBytes(NVFP4_BLOCK_32_E8M0, 1, weight->dims[1]) : weight->GetBytes();
+            if (!entries.empty() && arenaBytes * config->numaCnt + entryBytes > batchBytes) {
                 flush();
                 if (onProgress) onProgress(i);
             }
             arenaBytes = (arenaBytes + 63) & ~(size_t)63;
-            entries.push_back({weight, 0, 0, type == "linearSwiglu" && weight->dataType != EXL3});
-            arenaBytes += sourceBytes / config->numaCnt;
+            entries.push_back({weight, 0, 0, type == "linearSwiglu" && weight->dataType != EXL3, block32Scales, {}});
+            arenaBytes += entryBytes / config->numaCnt;
         }
         flush();
         if (registered) trimReleasedBuffers(true);
@@ -4301,6 +4484,126 @@ namespace fastllm {
             if (weights[i] && !IsNumasLinearWeightRegistered(weights[i]))
                 pending.push_back({weights[i], i % 2 ? "linear" : "linearSwiglu"});
         if (!pending.empty()) RegisterHostMoeWeightBatch(pending, true);
+    }
+
+    static DataType DirectHostMoeLayout(const Data &src) {
+        if (src.dims.size() != 2 || src.dims[0] <= 0 || src.dims[1] <= 0 || !src.cpuData ||
+            src.strides.size() != 2 || src.strides[0] != uint64_t(src.dims[1]) || src.strides[1] != 1 ||
+            src.dataDevice != CPU || src.isDiskWeight || src.isFake || src.mapFile ||
+            src.multiDeviceData || !src.numasData.empty()) return DATA_AUTO_SOURCE;
+        const int rows = src.dims[0], columns = src.dims[1];
+        switch (src.dataType) {
+            case NVFP4:
+                if (src.blockM == 32 && NumasNvfp4Block32Available() && GetNVFP4ScaleData(src))
+                    return NVFP4_BLOCK_32_E8M0;
+                break;
+            case NVFP4_BLOCK_16_E4M3:
+                if (src.blockM == 16 && !src.scales.empty() && GetNVFP4ScaleData(src))
+                    return NVFP4_BLOCK_16_E4M3_PACKED;
+                break;
+            case FP8_E4M3:
+                if (src.blockK > 0 && (src.blockM == 128 || src.blockM == columns) &&
+                    src.expansionBytes >= uint64_t(rows) * columns &&
+                    src.scales.size() == size_t((rows - 1) / src.blockK + 1) * ((columns - 1) / src.blockM + 1))
+                    return src.blockM == 128 ? FP8_E4M3_BLOCK_128 : FP8_E4M3_PERCHANNEL;
+                break;
+            case EXL3:
+                if (src.blockM == 1 && rows % 128 == 0 && columns % 128 == 0 &&
+                    Exl3BitRateSupported(src.blockK) && src.expansionBytes >= Exl3StorageBytes(src))
+                    return EXL3;
+                break;
+            case FLOAT32: case BFLOAT16: case FLOAT16:
+                if (src.expansionBytes >= src.GetBytes()) return src.dataType;
+                break;
+            default:
+                break;
+        }
+        return DATA_AUTO_SOURCE;
+    }
+
+    bool CanImportHostMoe(const Data &source) { return DirectHostMoeLayout(source) != DATA_AUTO_SOURCE; }
+    bool CanImportHostMoeBlock32(const Data &source) { return DirectHostMoeLayout(source) == NVFP4_BLOCK_32_E8M0; }
+
+    bool TryImportHostMoe(Data &destination, const Data &first, const Data *up, int numaShards) {
+        const auto layout = DirectHostMoeLayout(first);
+        if (layout == DATA_AUTO_SOURCE || !destination.numasData.empty() || numaShards < 0) return false;
+        const int rows = first.dims[0], columns = first.dims[1], nodes = std::max(1, numaShards);
+        if (rows % nodes) return false;
+        if (up) {
+            if (&first == up || &destination == &first || &destination == up || destination.cpuData ||
+                DirectHostMoeLayout(*up) != layout || up->dims != first.dims || up->blockK != first.blockK ||
+                up->blockM != first.blockM || up->scales.size() != first.scales.size() ||
+                rows > INT_MAX / 2 || destination.dims != std::vector<int>{2 * rows, columns}) return false;
+        } else if (&destination != &first) {
+            return false;
+        }
+
+        const int rowsPerNode = rows / nodes;
+        const bool exl = layout == EXL3;
+        if (exl && ((rowsPerNode % first.blockM) || (rowsPerNode / first.blockM) % 16 ||
+                    columns % nodes || (columns / nodes) % 16)) return false;
+        const size_t rowBytes = exl ? 0 : GetDataBytes(layout, 1, columns);
+        const size_t oneShard = exl ? Exl3StorageBytes(first) / nodes : rowsPerNode * rowBytes;
+        const uint8_t *gateScales = GetNVFP4ScaleData(first);
+        const uint8_t *upScales = up ? GetNVFP4ScaleData(*up) : nullptr;
+        uint8_t maxScale = 0;
+        const size_t rawFp4RowBytes = GetNVFP4WeightBytes(1, columns);
+        auto writeRow = [&](const Data &src, const uint8_t *scales, int row, uint8_t *dst) {
+            if (layout == NVFP4_BLOCK_32_E8M0) {
+                maxScale = std::max(maxScale, PackHostBlock32Row(columns,
+                    src.cpuData + size_t(row) * rawFp4RowBytes,
+                    scales + size_t(row / src.blockK) * ((columns - 1) / 32 + 1), dst));
+            } else if (layout == NVFP4_BLOCK_16_E4M3_PACKED) {
+                PackCompactE4M3NVFP4Block16Rows(rows, columns, src.cpuData, scales, src.scales,
+                    src.blockK, src.blockM, dst, row, 1, false, false, true);
+            } else if (src.dataType == FP8_E4M3) {
+                const size_t scaleCols = (columns - 1) / src.blockM + 1;
+                PackHostFp8Row(columns, src.blockM, src.cpuData + size_t(row) * columns,
+                    src.scales.data() + (row / src.blockK) * scaleCols, dst);
+            } else {
+                memcpy(dst, src.cpuData + row * rowBytes, rowBytes);
+            }
+        };
+        auto pack = [&](int node, uint8_t *dst) {
+            if (exl) {
+                // EXL3 concatenates complete projections, each with its own trellis and scales.
+                Exl3CopyRowShard(first, dst, node, nodes);
+                if (up) Exl3CopyRowShard(*up, dst + oneShard, node, nodes);
+                return;
+            }
+            for (int row = node * rowsPerNode; row < (node + 1) * rowsPerNode; ++row) {
+                writeRow(first, gateScales, row, dst);
+                dst += rowBytes;
+                if (up) {
+                    writeRow(*up, upScales, row, dst);
+                    dst += rowBytes;
+                }
+            }
+        };
+        std::vector<float> mergedScales;
+        if (up) {
+            mergedScales = first.scales;
+            mergedScales.insert(mergedScales.end(), up->scales.begin(), up->scales.end());
+        }
+        const size_t shardBytes = oneShard * (up ? 2 : 1);
+        if (!StoreHostMoeMatrix(destination, shardBytes, numaShards,
+                                MoeEnvConfig::GetInstance().GetPinnedWeight(), pack)) return false;
+        if (up) destination.scales.swap(mergedScales);
+        destination.hostMoeUnbound = numaShards == 0;
+        destination.numasNVFP4AllScalesFuseMagic = layout == NVFP4_BLOCK_32_E8M0 && maxScale <= 190;
+        destination.dataType = layout;
+        destination.blockK = layout == NVFP4_BLOCK_16_E4M3_PACKED ? 1 : first.blockK;
+        destination.blockM = exl && up ? first.blockM + up->blockM : first.blockM;
+        destination.expansionSize = destination.Count(0);
+        destination.UpdateUnitSize();
+        destination.expansionBytes = shardBytes * nodes;
+        delete[] destination.cpuData;
+        destination.cpuData = nullptr;
+        return true;
+    }
+
+    bool TryImportHostMoeBlock32(Data &destination, const Data &first, const Data *up, int numaShards) {
+        return CanImportHostMoeBlock32(first) && TryImportHostMoe(destination, first, up, numaShards);
     }
 
     void RegisterHostMoeWeightBatch(const std::vector<std::pair<Data*, std::string>> &weights,
@@ -9374,6 +9677,148 @@ namespace fastllm {
         );
     }
 
+    // Keep gate and down projections in the model's block-32 E4M3 arithmetic.
+    // Each worker owns the same output channels for every routed expert.
+    struct Mxfp4DecodeWorker : MultiThreadBaseOp {
+        Data **weights;
+        const std::vector<std::pair<int, float>> *routes;
+        const uint16_t *input;
+        const Mxfp4GemvInput *expandedInput;
+        Mxfp4GemvInput *expandedDown;
+        uint16_t *middle, *output;
+        int node, localWorker, localWorkers, worker, threads, hidden, intermediate, nodes;
+        enum Phase { Gate, PrepareDown, Down } phase;
+        float limit;
+        std::vector<float> projection, sums;
+
+        void Run() override {
+            if (phase == PrepareDown) {
+                for (size_t r = worker; r < routes->size(); r += threads) {
+                    uint16_t *row = middle + r * intermediate;
+                    QuantizeDeepSeekV4FP8ActivationBFloat16(row, intermediate, 32);
+                    PrepareMxfp4GemvInput(row, intermediate, expandedDown[r]);
+                }
+                return;
+            }
+            bool gate = phase == Gate;
+            int width = (gate ? intermediate : hidden) / nodes;
+            int first = width * localWorker / localWorkers;
+            int last = width * (localWorker + 1) / localWorkers;
+            int count = last - first;
+            if (count == 0) return;
+            if (!gate) std::fill_n(sums.data(), count, 0.0f);
+            for (size_t r = 0; r < routes->size(); ++r) {
+                const auto &route = (*routes)[r];
+                const Data &weight = *weights[2 * route.first + (gate ? 0 : 1)];
+                int columns = gate ? hidden : intermediate;
+                int rowOffset = first * (gate ? 2 : 1);
+                auto *src = gate ? input : middle + r * intermediate;
+                RunMxfp4Avx2Gemv(src, gate ? *expandedInput : expandedDown[r],
+                    weight.numasData[node] + size_t(rowOffset) * (columns / 32 * 17),
+                    projection.data(), columns, count * (gate ? 2 : 1));
+                if (gate) {
+                    auto *dst = middle + r * intermediate + node * width + first;
+                    const auto &silu = GetBFloat16SiluLookup();
+                    for (int j = 0; j < count; ++j) {
+                        uint16_t g = Float32ToBFloat16RNEBits(projection[2 * j]);
+                        float up = RoundFloat32ToBFloat16RNE(projection[2 * j + 1]);
+                        if (limit > 0.0f) {
+                            if (BFloat16BitsToFloat32(g) > limit) g = Float32ToBFloat16RNEBits(limit);
+                            up = std::clamp(up, -limit, limit);
+                        }
+                        dst[j] = Float32ToBFloat16RNEBits(silu[g] * up * route.second);
+                    }
+                } else {
+                    for (int j = 0; j < count; ++j) sums[j] += RoundFloat32ToBFloat16RNE(projection[j]);
+                }
+            }
+            if (!gate) {
+                for (int j = 0; j < count; ++j)
+                    output[node * width + first + j] = Float32ToBFloat16RNEBits(sums[j]);
+            }
+        }
+    };
+
+    static bool TryMxfp4Avx2Decode(Data &input, Data &output, Data **weights, Data **biases,
+            const std::vector<std::pair<int, float>> &routes, float limit) {
+        static const bool supported = GetCPUInstructInfo()->hasAVX2 &&
+            !GetCPUInstructInfo()->hasAVX512F && Mxfp4Avx2GemvAvailable() &&
+            NumasDeepSeekV4FastPathAvailable();
+        if (!supported || HostMoeIsUnbound() || input.dataType != BFLOAT16 || output.dataType != BFLOAT16 ||
+            input.dims.size() != 2 || input.dims[0] != 1 || routes.empty() || !input.cpuData || !output.cpuData ||
+            (limit > 0.0f && RoundFloat32ToBFloat16RNE(limit) != limit)) return false;
+        auto *config = GetNumaConfig();
+        auto *pool = GetHostMoePool();
+        int nodes = config->numaCnt, threads = config->threads, hidden = input.dims[1];
+        if (pool->curActivateThreadInterval.first != 0 || pool->curActivateThreadInterval.second < threads ||
+            nodes <= 0 || threads <= 0 || hidden <= 0 || hidden % 32 || hidden > 32768 || hidden % nodes || output.dims != input.dims) return false;
+        if (!weights[2] || weights[2]->dims.size() != 2) return false;
+        int intermediate = weights[2]->dims[0] / 2;
+        if (intermediate <= 0 || intermediate % 32 || intermediate > 32768 || intermediate % nodes) return false;
+        for (const auto &route : routes) {
+            if (route.first <= 0) return false;
+            for (int p = 0; p < 2; ++p) {
+                int index = 2 * route.first + p;
+                const Data *w = weights[index];
+                if (!w || (biases && biases[index] && !biases[index]->dims.empty()) || w->dataType != NVFP4_BLOCK_32_E8M0 ||
+                    int(w->numasData.size()) != nodes || w->dims.size() != 2 ||
+                    std::find(w->numasData.begin(), w->numasData.end(), nullptr) != w->numasData.end() ||
+                    w->dims[0] != (p ? hidden : 2 * intermediate) ||
+                    w->dims[1] != (p ? intermediate : hidden)) return false;
+            }
+        }
+        thread_local Mxfp4GemvInput expandedInput;
+        thread_local std::vector<Mxfp4GemvInput> expandedDown;
+        thread_local std::vector<Mxfp4DecodeWorker> jobs;
+        thread_local std::vector<uint16_t> middle;
+        thread_local std::vector<uint16_t> quantizedInput;
+        const auto *raw = reinterpret_cast<const uint16_t *>(input.cpuData);
+        quantizedInput.assign(raw, raw + hidden);
+        QuantizeDeepSeekV4FP8ActivationBFloat16(quantizedInput.data(), hidden, 32);
+        const auto *src = quantizedInput.data();
+        PrepareMxfp4GemvInput(src, hidden, expandedInput);
+        expandedDown.resize(routes.size());
+        jobs.resize(threads);
+        middle.resize(routes.size() * intermediate);
+        for (int node = 0; node < nodes; ++node) {
+            const auto &ids = config->numaToCpuDict[node];
+            if (ids.empty()) return false;
+            for (int w = 0; w < int(ids.size()); ++w) {
+                const int id = ids[w].first;
+                auto &job = jobs[id];
+                job.node = node;
+                job.worker = id;
+                job.threads = threads;
+                job.localWorker = w;
+                job.localWorkers = ids.size();
+                job.nodes = nodes;
+                job.hidden = hidden;
+                job.intermediate = intermediate;
+                job.limit = limit;
+                job.weights = weights;
+                job.routes = &routes;
+                job.input = src;
+                job.expandedInput = &expandedInput;
+                job.expandedDown = expandedDown.data();
+                job.middle = middle.data();
+                job.output = reinterpret_cast<uint16_t *>(output.cpuData);
+                int gateRows = (intermediate / nodes + job.localWorkers - 1) / job.localWorkers;
+                int downRows = (hidden / nodes + job.localWorkers - 1) / job.localWorkers;
+                job.projection.resize(std::max(2 * gateRows, downRows));
+                job.sums.resize(downRows);
+            }
+        }
+        for (auto phase : {Mxfp4DecodeWorker::Gate, Mxfp4DecodeWorker::PrepareDown, Mxfp4DecodeWorker::Down}) {
+            int active = phase == Mxfp4DecodeWorker::PrepareDown ? std::min(threads, int(routes.size())) : threads;
+            for (int id = 0; id < active; ++id) {
+                jobs[id].phase = phase;
+                pool->PushOp(id, &jobs[id]);
+            }
+            for (int id = 0; id < active; ++id) pool->Wait(id);
+        }
+        return true;
+    }
+
     void NumasMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
         HostMoePlacementScope placement(datas.at("weights") ? ((Data **)datas.at("weights"))[2] : nullptr);
@@ -9658,6 +10103,7 @@ namespace fastllm {
                               std::getenv("FASTLLM_PROFILE_DEEPSEEKV4") != nullptr ||
                               std::getenv("FASTLLM_PROFILE_NUMAS_MOE") != nullptr);
         double profileLast = NumasProfileNowMs();
+        double profileAvx2Ms = 0.0;
         double profileRegisterMs = 0.0, profileResizeMs = 0.0, profileInputMs = 0.0;
         double profileGatePrepMs = 0.0, profileGateMs = 0.0, profileSwigluConvertMs = 0.0;
         double profileDownPrepMs = 0.0, profileDownMs = 0.0, profileReduceMs = 0.0, profileOutputMs = 0.0;
@@ -9856,6 +10302,16 @@ namespace fastllm {
                     DataType startDataType = GetNumasLinearActDataType(weights[2], 1);
                     DataType downInputDataType = GetNumasLinearActDataType(weights[3], 1);
 
+                    const bool enableDeepSeekV4MoeFast = deepSeekV4Mode &&
+                        std::getenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_FAST") == nullptr;
+                    const bool directGemmEnabled = enableDeepSeekV4MoeFast &&
+                        std::getenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_DIRECT_GEMM") == nullptr;
+                    if (directGemmEnabled && activationQuantBlock == 32 &&
+                        TryMxfp4Avx2Decode(input, *cpuOutput, weights, biass, v, swigluLimit)) {
+                        profileLap(profileAvx2Ms);
+                        continue;
+                    }
+
                     // 从 fastllmMoeDataManagerNumas 获取缓存的 vector，并根据需要调整大小
                     auto& realInput = fastllmMoeDataManagerNumas.realInput;
                     auto& inputFloat32 = fastllmMoeDataManagerNumas.inputFloat32;
@@ -9933,8 +10389,6 @@ namespace fastllm {
                     // 1. gateUp + swiglu
                     auto *numaConfig = GetNumaConfig();
 
-                    const bool enableDeepSeekV4MoeFast = deepSeekV4Mode &&
-                        std::getenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_FAST") == nullptr;
                     const bool useDeepSeekV4MoeFast =
                         enableDeepSeekV4MoeFast &&
                         downInputDataType < DataType::DATA_GGUF_FORMAT &&
@@ -9946,9 +10400,7 @@ namespace fastllm {
                     const bool useParallelPrepare = useDeepSeekV4MoeFast || quantizedPrepareBlock;
                     bool useDirectGemmQueue =
                         useDeepSeekV4MoeFast && originalSharedInput.empty() &&
-                        std::getenv(
-                            "FASTLLM_DSV4_DISABLE_NUMAS_MOE_DIRECT_GEMM") ==
-                            nullptr;
+                        directGemmEnabled;
                     // The direct queue adjusts these preferred widths using
                     // the actual expert count and workers on each NUMA node.
                     int gateRowsPerTask = 208;
@@ -10492,11 +10944,11 @@ namespace fastllm {
                 if (profileDetail) {
                     double total = profileRegisterMs + profileResizeMs + profileInputMs + profileGatePrepMs +
                                    profileGateMs + profileSwigluConvertMs + profileDownPrepMs + profileDownMs +
-                                   profileReduceMs + profileOutputMs;
-                    printf("[fastllm-profile-numas-moe] small_batch bs=%d topk=%d experts=%d register=%.3f resize=%.3f input=%.3f gate_prep=%.3f gate_swiglu=%.3f swiglu_convert=%.3f down_prep=%.3f down=%.3f reduce=%.3f output=%.3f total=%.3f\n",
+                                   profileReduceMs + profileOutputMs + profileAvx2Ms;
+                    printf("[fastllm-profile-numas-moe] small_batch bs=%d topk=%d experts=%d register=%.3f resize=%.3f input=%.3f gate_prep=%.3f gate_swiglu=%.3f swiglu_convert=%.3f down_prep=%.3f down=%.3f reduce=%.3f output=%.3f avx2=%.3f total=%.3f\n",
                            bs, topk, profileExpertCalls, profileRegisterMs, profileResizeMs, profileInputMs,
                            profileGatePrepMs, profileGateMs, profileSwigluConvertMs, profileDownPrepMs,
-                           profileDownMs, profileReduceMs, profileOutputMs, total);
+                           profileDownMs, profileReduceMs, profileOutputMs, profileAvx2Ms, total);
                     fflush(stdout);
                 }
             }

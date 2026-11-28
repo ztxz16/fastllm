@@ -1,5 +1,5 @@
 #pragma once
-#include "fastllm.h"
+#include "devices/multicuda/fastllm-naive-experts.h"
 #include "devices/cuda/fastllm-mimo-ep8-mega.h"
 #include "devices/cuda/fastllm-naive-flex-moe.h"
 #include "devices/cuda/fastllm-moe-weight-owner.h"
@@ -7,11 +7,11 @@
 #include <cstdio>
 
 namespace fastllm {
-struct NaiveSharedFlexMoe {
+struct NaiveSharedFlexMoe final : FastllmExpertHandoff {
     using Weights = std::vector<std::vector<std::vector<Data *>>>;
     using Run = int (*)(void *, int, int, int, const void *, const void *, const void *, void *);
     void *state = nullptr;
-    bool ep = false, routeSupported = false;
+    bool ep = false, routeSupported = false, epMxfp4 = true;
     Run run = nullptr;
     void (*destroy)(void *) = nullptr;
 
@@ -59,12 +59,25 @@ struct NaiveSharedFlexMoe {
             }
         return true;
     }
-    // EP uses MegaMoE's same packed allocation for larger row counts. TP's
-    // ordered eight-row adapter covers all positive row counts itself.
-    bool Supports(int rows) const { return rows > 0 && (!ep || rows <= 8); }
+    bool Supports(int rows) const {
+#ifdef FASTLLM_ENABLE_NAIVE_FLEX_SM103
+        return ep ? fastshared_ep_supports_rows(state, epMxfp4, rows) : rows > 0;
+#else
+        return false;
+#endif
+    }
+
+    bool HasVerifyReduce(int rank, int layer, int rows) const override {
+#ifdef FASTLLM_ENABLE_NAIVE_FLEX_SM103
+        return ep ? fastshared_ep_uses_verify_reduce(state, rank, layer, rows)
+                  : rows > 0 && rows <= 8 && fastshared_tp_uses_verify_reduce(state, rank, layer);
+#else
+        return false;
+#endif
+    }
 
     NaiveSharedFlexMoe(const std::vector<int> &devices, const Weights &weights,
-                       FastllmCudaMimoEp8Mega *mega) : ep(mega != nullptr) {
+                       FastllmCudaMimoEp8Mega *mega, bool preferVerifyPages) : ep(mega != nullptr) {
 #ifdef FASTLLM_ENABLE_NAIVE_FLEX_SM103
         AssertInFastLLM(DeviceSupported(devices) && weights.size() == 8 &&
             (ep || TPWeightsSupported(weights, devices)), "Shared Flex admission was not completed.");
@@ -73,7 +86,7 @@ struct NaiveSharedFlexMoe {
         destroy = ep ? fastshared_ep_destroy : fastshared_tp_destroy;
         AssertInFastLLM(create(devices.data(), weights[0].size(), &state) == 0,
                        "Shared Flex workspace initialization failed.");
-        routeSupported = !ep && fastshared_tp_router_supported(state);
+        routeSupported = ep ? fastshared_ep_router_supported(state) : fastshared_tp_router_supported(state);
         size_t released = 0;
         int layers = 0;
         try {
@@ -86,6 +99,7 @@ struct NaiveSharedFlexMoe {
                         AssertInFastLLM(FastllmCudaMimoEp8MegaWeights(*mega, rank, layer, p, &mxfp4) &&
                             fastshared_ep_bind_format(state, rank, layer, p[0], p[1], p[2], p[3], mxfp4) == 0,
                             "Shared Flex cannot borrow Mega packed weights.");
+                        epMxfp4 &= mxfp4;
                     } else {
                         const auto &ws = weights[rank][layer];
                         const bool mxfp4 = FastllmCudaMimoIsMxfp4Expert(*ws[2]);
@@ -98,8 +112,9 @@ struct NaiveSharedFlexMoe {
                                 scales.insert(scales.end(), ws[i]->scales.begin(), ws[i]->scales.end());
                             }
                         }
+                        auto packMx = preferVerifyPages ? fastshared_tp_pack_mxfp4_verify : fastshared_tp_pack_mxfp4;
                         const int result = mxfp4
-                            ? fastshared_tp_pack_mxfp4(state, rank, layer, pointers.data())
+                            ? packMx(state, rank, layer, pointers.data())
                             : fastshared_tp_pack(state, rank, layer, pointers.data(), gs.data(), ds.data());
                         AssertInFastLLM(result == 0, "Shared Flex TP packing failed.");
                         for (int i = 2; i < 514; ++i) released += ReleasePackedMoeSource(*ws[i]);
@@ -116,7 +131,7 @@ struct NaiveSharedFlexMoe {
 #endif
     }
     ~NaiveSharedFlexMoe() { if (state) destroy(state); }
-    bool CanRoute(int rows, const Data &router, const Data &bias) const {
+    bool CanRoute(int rows, const Data &router, const Data &bias) const override {
         auto dense = [](const Data &x) {
             if (x.strides.empty()) return true;
             if (x.strides.size() != x.dims.size()) return false;
@@ -129,31 +144,31 @@ struct NaiveSharedFlexMoe {
         };
         // Every positive batch is tiled with independent row offsets; the backend
         // retains its small-row and unsupported-format fallbacks.
-        return routeSupported && rows > 1 && router.dataType == FLOAT32 &&
+        return routeSupported && Supports(rows) && rows > 1 && router.dataType == FLOAT32 &&
             router.dataDevice == DataDevice::CUDA && router.cudaData &&
             !router.dims.empty() && router.dims.back() == 256 && router.Count(0) == (size_t)rows * 256 &&
             (reinterpret_cast<uintptr_t>(router.cudaData) & 15) == 0 && dense(router) &&
             bias.dataType == FLOAT32 && bias.dataDevice == DataDevice::CUDA && bias.cudaData &&
             bias.Count(0) == 256 && bias.dataDeviceIds == router.dataDeviceIds && dense(bias);
     }
-    bool PreparedInput(int rank, int rows, FastllmMoePreparedInput &input,
+    bool PreparedInput(int rank, int layer, int rows, FastllmMoePreparedInput &input,
             Data &ids, Data &scores, const Data &bias, const Data &hidden,
-            bool needNorm, float routeScale) const {
+            bool needNorm, float routeScale) const override {
 #ifdef FASTLLM_ENABLE_NAIVE_FLEX_SM103
-        // Keep small-row PDL and batches beyond the prepared tile on their existing paths.
-        if (ep || rows < 4 || rows > 16 ||
-            !fastshared_tp_prepared_input(state, rank, rows, &input)) return false;
+        if (ep) {
+            if (!fastshared_ep_prepared_input(state,rank,layer,rows,&input)) return false;
+        } else if (!fastshared_tp_prepared_input(state,rank,rows,&input)) return false;
         // A grouped consumer can select routes locally without a global
         // router barrier. Keep cooperative routing for the existing consumer.
-        if (rows != 8 || input.preferFusedSelection) return true;
+        if (!ep && (rows > 8 || input.preferFusedSelection)) return true;
         if (bias.dataType != FLOAT32 || bias.dataDevice != DataDevice::CUDA ||
             !bias.cudaData || bias.Count(0) != 256 || bias.dataDeviceIds != hidden.dataDeviceIds)
-            return true; // Preserve the original prepared-activation path.
+            return !ep; // EP requires the router to produce the schedule.
         if (!bias.strides.empty()) {
-            if (bias.strides.size() != bias.dims.size()) return true;
+            if (bias.strides.size() != bias.dims.size()) return !ep;
             size_t stride = 1;
             for (int i = (int)bias.dims.size() - 1; i >= 0; --i) {
-                if (bias.dims[i] <= 0 || bias.strides[i] != stride) return true;
+                if (bias.dims[i] <= 0 || bias.strides[i] != stride) return !ep;
                 stride *= bias.dims[i];
             }
         }
@@ -166,7 +181,7 @@ struct NaiveSharedFlexMoe {
         input.scores = static_cast<float *>(scores.cudaData);
         input.bias = static_cast<const float *>(bias.cudaData);
         input.needNorm = needNorm; input.routeScale = routeScale; input.routed = true;
-        if (!input.Valid(rows)) input.routed = false;
+        if (!input.Valid(rows)) { input.routed=false;return !ep; }
         return true;
 #else
         return false;
@@ -174,7 +189,7 @@ struct NaiveSharedFlexMoe {
     }
     bool PrepareResidualRouter(int rank, int layer, int rows, Data &hidden, const Data &branch,
             const Data &gamma, float eps, Data &normed, const Data &weight, Data &router,
-            const Data &bias, Data &ids, Data &scores, bool needNorm, float routeScale) const {
+            const Data &bias, Data &ids, Data &scores, bool needNorm, float routeScale) const override {
 #ifdef FASTLLM_ENABLE_NAIVE_FLEX_SM103
         if (ep || !fastshared_tp_residual_router_supported(state, rank, layer, rows)) return false;
         auto tensor = [&](const Data &x, DataType type, size_t elements) {
@@ -222,7 +237,7 @@ struct NaiveSharedFlexMoe {
 #endif
     }
     bool PrepareDense(int rank,int rows,Data &input,Data &gate,Data &up,Data &down,
-                      Data &gamma,float eps,Data &silu,Data &out) {
+                      Data &gamma,float eps,Data &silu,Data &out) override {
 #ifdef FASTLLM_ENABLE_NAIVE_FLEX_SM103
         if(ep)return false; // State belongs to the EP backend, not TP.
         bool eligible=rows>=1 && rows<=64 && fastshared_tp_dense_supported(state) &&
@@ -265,14 +280,14 @@ struct NaiveSharedFlexMoe {
 #endif
     }
     void Dense(int rank,int rows,Data &input,Data &gate,Data &up,Data &down,
-               Data &gamma,float eps,Data &silu,Data &out) {
+               Data &gamma,float eps,Data &silu,Data &out) override {
 #ifdef FASTLLM_ENABLE_NAIVE_FLEX_SM103
         AssertInFastLLM(fastshared_tp_run_dense(state,rank,rows,input.cudaData,gate.cudaData,
             up.cudaData,down.cudaData,static_cast<const float*>(gamma.cudaData),eps,silu.cudaData,out.cudaData)==0,
             "Shared Flex dense launch failed.");
 #endif
     }
-    void ForwardRouted(int rank, int layer, int rows, Data &x, Data &router, Data &bias,
+    void ForwardRouted(int rank, int layer, int rows, Data &x, Data &router, const Data &bias,
                        Data &ids, Data &scores, Data &out, bool needNorm, float routeScale, const FastllmMoePreparedInput *prepared = nullptr) {
 #ifdef FASTLLM_ENABLE_NAIVE_FLEX_SM103
         AssertInFastLLM(CanRoute(rows, router, bias) && x.dataType == BFLOAT16 &&
@@ -282,6 +297,18 @@ struct NaiveSharedFlexMoe {
             p->dataType = p == &ids ? INT32 : p == &scores ? FLOAT32 : BFLOAT16;
             p->UpdateUnitSize(); p->Resize({rows, p == &out ? 4096 : 8});
             p->ToDevice(x.dataDevice, x.dataDeviceIds, false); p->Allocate(false);
+        }
+        if (ep && prepared && prepared->epRank==rank && prepared->routed) {
+            AssertInFastLLM(fastshared_ep_run_prepared_rows(state,rank,layer,rows,static_cast<const int*>(ids.cudaData),
+                static_cast<const float*>(scores.cudaData),out.cudaData)==0,"Shared Flex EP prepared launch failed.");
+            return;
+        }
+        if (ep) {
+            AssertInFastLLM(fastshared_ep_run_router(state, rank, layer, rows, x.cudaData,
+                static_cast<const float *>(router.cudaData), static_cast<const float *>(bias.cudaData),
+                static_cast<int *>(ids.cudaData), static_cast<float *>(scores.cudaData), out.cudaData,
+                needNorm, routeScale) == 0, "Shared Flex EP routed launch failed.");
+            return;
         }
         if (prepared && prepared->routed) {
             AssertInFastLLM(fastshared_tp_run_preselected(state, rank, layer, rows,
