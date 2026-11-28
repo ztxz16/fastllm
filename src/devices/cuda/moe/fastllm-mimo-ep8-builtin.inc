@@ -34,6 +34,8 @@ struct FastllmCudaMimoEp8BuiltinMega {
         }
     };
     int topk = 8, mxfp4PrefillCapacity = 0;
+    int wideCapacity = -1; // Untried until a large verification bucket is prepared; zero selects chunking.
+    std::unique_ptr<void,decltype(&fastllm_ep8_mega_moe_destroy_wide)> wide{nullptr,fastllm_ep8_mega_moe_destroy_wide};
     std::vector<int> devices;
     std::vector<std::unique_ptr<Rank>> ranks;
     // Coordinate matching communication/workspace submissions on all ranks.
@@ -57,6 +59,16 @@ struct FastllmCudaMimoEp8BuiltinMega {
         if (exchangeFailed) throw std::runtime_error("MiMo EP output exchange timed out.");
     }
 };
+static void PrepareWideVerify(FastllmCudaMimoEp8BuiltinMega &state, int rows) {
+    if (rows <= 512 || state.wideCapacity >= 0 || state.devices.size() != 8 || state.ranks.front()->hopperMxfp4) return;
+    for (void *layer : state.ranks.front()->layers) {
+        if (!layer) continue;
+        state.wide.reset(fastllm_ep8_mega_moe_create_wide(layer, state.devices.data(), state.devices.size(), &state.wideCapacity));
+        if (state.wideCapacity < 0)
+            throw std::runtime_error(std::string("Cannot prepare graph MegaMoE workspace: ") + fastllm_ep8_mega_moe_error());
+        break;
+    }
+}
 bool FastllmCudaMimoEp8BuiltinMegaWeights(FastllmCudaMimoEp8BuiltinMega &state, int rank, int layer, const void **out, bool *mxfp4) {
     const auto &local = *state.ranks.at(rank);
     return !local.hopperMxfp4 && fastllm_ep8_mega_moe_weight_view(local.layers.at(layer), out, mxfp4);
@@ -411,6 +423,8 @@ void FastllmCudaRunMimoEp8BuiltinMegaLocal(FastllmCudaMimoEp8BuiltinMega &state,
             maxRows * state.devices.size(), prefillScratch, input, prefillPeers);
         if (prefillCapacity) capacity = prefillCapacity;
     }
+    const bool wide = graphVerify && state.wide && maxRows > capacity;
+    if (wide) capacity = state.wideCapacity;
     for (int first = 0; first < maxRows; first += capacity) {
         const int start = std::min(first, rows), count = std::max(0, std::min(capacity, rows - start));
         const void *x = rows ? (const uint16_t *)input.cudaData + (size_t)start * 4096 : output.cudaData;
@@ -419,6 +433,8 @@ void FastllmCudaRunMimoEp8BuiltinMegaLocal(FastllmCudaMimoEp8BuiltinMega &state,
         const float *scores = rows ? (const float *)score.cudaData + start * state.topk : (const float *)output.cudaData;
         const int ok = local.hopperMxfp4
             ? fastllm_mxfp4_ep_run(handle, x, y, idx, scores, count, std::min(capacity, maxRows - first),
+                liveKeys ? liveKeys + start : nullptr)
+            : wide ? fastllm_ep8_mega_moe_run_wide(handle, state.wide.get(), x, y, idx, scores, count,
                 liveKeys ? liveKeys + start : nullptr)
             : prefillPeers[0]
             ? fastllm_ep8_mega_moe_run_prefill(handle, prefillPeers, x, y, idx, scores, count)

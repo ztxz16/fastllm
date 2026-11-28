@@ -274,6 +274,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         for (const auto &local : state.rows.localToGlobal)
             maxRows = std::max(maxRows, (int)local.size());
         FastllmCudaPrepareMimoEp8Mega(*tpEp8MegaState, maxRows);
+        if (verifying && state.servingPadded) FastllmCudaPrepareMimoEp8Verify(*tpEp8MegaState, maxRows);
     }
     // Stable owned requests reuse physical capacity after checking shared tails.
     // Identity/epoch checks cover rebinding and rollback; capacity bounds cover

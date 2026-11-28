@@ -38,6 +38,11 @@ size_t fastllm_ep8_mega_moe_prefill_workspace_bytes(int inputRows, int ranks);
 int fastllm_ep8_mega_moe_prepare_prefill(void *, void *, size_t, int inputRows);
 int fastllm_ep8_mega_moe_run_prefill(void *, const void *const *, const void *, void *,
     const int32_t *, const float *, int);
+// One immutable, optional graph workspace per participating rank, shared by all layers.
+void *fastllm_ep8_mega_moe_create_wide(void *layer, const int *devices, int ranks, int *capacity);
+void fastllm_ep8_mega_moe_destroy_wide(void *plan);
+int fastllm_ep8_mega_moe_run_wide(void *layer, void *plan, const void *x, void *y,
+    const int32_t *index, const float *score, int rows, const int *live);
 void fastllm_ep8_mega_moe_destroy(void *);
 }
 

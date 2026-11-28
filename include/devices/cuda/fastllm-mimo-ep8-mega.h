@@ -31,6 +31,7 @@ std::shared_ptr<FastllmCudaMimoEp8Mega> FastllmCudaCreateMimoEp8Mega(
 // Coordinator only, before rank workers submit collectives. Prepare native
 // graph capacities up to the requested per-rank row bound; cached calls are cheap.
 void FastllmCudaPrepareMimoEp8Mega(FastllmCudaMimoEp8Mega &state, int maxRows);
+void FastllmCudaPrepareMimoEp8Verify(FastllmCudaMimoEp8Mega &state, int maxRows);
 // Eager-only, in-place gather of contiguous row shards. Reuses the existing
 // EP8 peer publication barriers; all data stays on GPUs, with no extra arena.
 void FastllmCudaMimoEp8PrefillAllGather(FastllmCudaMimoEp8Mega &state, int rank,
