@@ -1118,6 +1118,7 @@ void NaiveN05FlashModel::RunDraftShardedHead(DraftHeadShards &head,
             bytes[i] = size_t(head.limits[i]) * embed_dim * sizeof(uint16_t);
         }
     }
+    const auto runs = PlanCudaDraftHiddenGather(rankRequests, head.limits, offsets, sources, embed_dim);
     head.inputs.resize(ranks);
     head.logits.resize(ranks);
     draftTP->Run([&](int rank) {
@@ -1125,7 +1126,7 @@ void NaiveN05FlashModel::RunDraftShardedHead(DraftHeadShards &head,
             FastllmCudaCurrentThreadStreamWaitEvent(done[peer]);
         auto &projection = *weight["lm_head.weight"].multiDeviceDatas.at(devices[rank]);
         ProjectCudaDraftHeadShard({devices[rank], tpVocabRanges[rank], projection, head.inputs[rank],
-            head.logits[rank], head.ownerLogits}, scratch(rank).normalized, embed_dim, sources, offsets, bytes);
+            head.logits[rank], head.ownerLogits}, scratch(rank).normalized, embed_dim, sources, offsets, bytes, runs, draftBlock);
         // Separate from the backbone event: a slower peer can still be enqueueing its input reads.
         scratch(rank).RecordPeerEvent(scratch(rank).done);
     });

@@ -456,6 +456,22 @@ int main() {
             ++checks;
         }
         {
+            // The second grid starts inside a four-row group. Its address must
+            // retain the group phase and the non-zero starting offset.
+            constexpr int count = 65539, rows = 2 + (count / 4 + 1) * 7;
+            Data x = BF({1, rows, 1}, 37), output;
+            const auto values = Bits(x);
+            std::vector<int> selected(count);
+            std::vector<uint16_t> expected(count);
+            for (int i = 0; i < count; ++i) {
+                selected[i] = 2 + (i / 4) * 7 + i % 4;
+                expected[i] = values[selected[i]];
+            }
+            Require(FastllmCudaNaiveDraftConcatRows({&x}, rows, selected, output) &&
+                Bits(output) == expected, "strided draft rows changed at the CUDA grid boundary");
+            ++checks;
+        }
+        {
             Data padded = BF({1, 8, 258}, 31), output = BF({1, 1, 7}, 17);
             // A view keeps the 258-element row stride while exposing only 257
             // columns. The dense fast path must reject it without touching output.

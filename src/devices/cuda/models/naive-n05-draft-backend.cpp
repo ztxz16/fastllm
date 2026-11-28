@@ -54,9 +54,32 @@ void AllocateOutput(Data &x, int device, const std::vector<int> &shape, DataType
 #endif
 } // namespace
 
+DraftHiddenRuns PlanCudaDraftHiddenGather(const std::vector<std::vector<int>> &rankRequests,
+        const std::vector<int> &limits, const std::vector<int> &offsets, const std::vector<const void *> &sources, int hidden) {
+    DraftHiddenRuns runs{};
+#ifdef FASTLLM_ENABLE_NAIVE_DP_VERIFY
+    if (limits.size() <= 128 || hidden % 8) return runs;
+    for (const auto &requests : rankRequests) {
+        for (size_t i = 0; i < requests.size();) {
+            if (runs.count == int(sizeof(runs.runs) / sizeof(runs.runs[0]))) return {};
+            const int first = requests[i], rows = limits[first];
+            const int stride = i + 1 < requests.size() ? offsets[requests[i + 1]] - offsets[first] : 0;
+            size_t end = i + 1;
+            while (end < requests.size() && limits[requests[end]] == rows &&
+                   offsets[requests[end]] - offsets[requests[end - 1]] == stride) ++end;
+            const int count = static_cast<int>(end - i);
+            runs.runs[runs.count++] = {sources[first], offsets[first], stride, rows, count};
+            runs.longest = std::max(runs.longest, count);
+            i = end;
+        }
+    }
+#endif
+    return runs;
+}
+
 void ProjectCudaDraftHeadShard(const DraftVocabShard &shard, const Data &local, int hidden,
         const std::vector<const void *> &sources, const std::vector<int> &offsets,
-        const std::vector<std::size_t> &bytes) {
+        const std::vector<std::size_t> &bytes, const DraftHiddenRuns &runs, int block) {
     const int batch = sources.size();
     Data view;
     const bool borrow = batch == 1 && local.cudaData == sources.front() &&
@@ -69,11 +92,17 @@ void ProjectCudaDraftHeadShard(const DraftVocabShard &shard, const Data &local, 
     } else {
         input.dataType = BFLOAT16; input.UpdateUnitSize(); input.Resize(shape);
         input.ToDevice(CUDA, {shard.device}, false); input.Allocate(false);
-        std::vector<void *> destinations(batch);
-        for (int i = 0; i < batch; ++i)
-            destinations[i] = static_cast<uint16_t *>(input.cudaData) + size_t(offsets[i]) * hidden;
-        AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(destinations.data(),
-            sources.data(), bytes.data(), batch), "Cannot gather DP rows on the draft vocabulary shard.");
+        bool gathered = false;
+#ifdef FASTLLM_ENABLE_NAIVE_DP_VERIFY
+        gathered = TryCudaGatherDraftHidden(runs, block, hidden, input.cudaData);
+#endif
+        if (!gathered) {
+            std::vector<void *> destinations(batch);
+            for (int i = 0; i < batch; ++i)
+                destinations[i] = static_cast<uint16_t *>(input.cudaData) + size_t(offsets[i]) * hidden;
+            AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(destinations.data(),
+                sources.data(), bytes.data(), batch), "Cannot gather DP rows on the draft vocabulary shard.");
+        }
     }
     auto &projection = shard.weight;
     auto *owner = shard.owner;
