@@ -665,7 +665,7 @@ bool NaiveN05FlashModel::AcceptDraftOnOwners(std::vector<std::unique_ptr<DraftRo
             try {
                 RunDraftShardedHead(head, indices, bodyDone, true);
                 // The previous rejection is complete on all owners. Reuse each
-                // owner's existing full-width workspace up to the RNG boundary.
+                // owner's existing full-width workspace for the next head.
                 std::vector<const Data *> shards;
                 for (const auto &logits : head.logits) shards.push_back(&logits);
                 std::vector<const void *> buffers(ranks);
@@ -683,7 +683,35 @@ bool NaiveN05FlashModel::AcceptDraftOnOwners(std::vector<std::unique_ptr<DraftRo
                     for (const auto &worker : draftBatchStorage->tpRanks)
                         FastllmCudaCurrentThreadStreamWaitEvent(worker->done);
                     if (!FastllmCudaNaiveGatherDraftLogits(shards, tpDevices, total, selected, view)) return;
-                    auto &event = draftBatchStorage->tpRanks[rank]->gatheredHeadReady;
+                    auto &worker = *draftBatchStorage->tpRanks[rank];
+                    auto &queued = worker.ownerReplay;
+                    // Reuse exactly the unconstrained, full owner graph that produced this round.
+                    // The acceptance readback has finished on every owner. Publication uses its
+                    // host token mirror; the sampler scratch can now hold a tentative next head.
+                    const auto &group = groups[rank];
+                    auto owner = group.front()->proposalOwner;
+                    if (owner && !owner->sampling.constrained && owner->sampling.rows == int(group.size()) &&
+                        owner->sampling.steps == draftTokens && owner->sampling.base.cudaData == view.cudaData &&
+                        !owner->sampling.graphs.empty() && owner->sampling.graphs.front().exec &&
+                        std::all_of(group.begin(), group.end(), [&](const auto *r) {
+                            return r->proposalOwner == owner && r->deferIds && r->proposalRow >= 0;
+                        })) {
+                        std::lock_guard<std::mutex> lock(queued.mutex);
+                        auto &p = owner->sampling;
+                        std::vector<float> anchors;
+                        anchors.reserve(group.size());
+                        queued.previewTemperatures.resize(group.size());
+                        for (size_t i = 0; i < group.size(); ++i) {
+                            anchors.push_back(queued.slots.at(i).anchor);
+                            queued.previewTemperatures[i] = group[i]->config.temperature;
+                        }
+                        queued.previewSeed = FastllmCudaPeekDraftSamplingSeed();
+                        AssertInFastLLM(FastllmCudaMtpPreviewDraftReplay(p.sampler, static_cast<float *>(p.ids.cudaData),
+                            p.rows, anchors.data(), queued.previewTemperatures.data(), queued.previewSeed) &&
+                            FastllmCudaGraphLaunch(p.graphs.front().exec), "Cannot preview the next owner proposal.");
+                        queued.previewExec = p.graphs.front().exec;
+                    }
+                    auto &event = worker.gatheredHeadReady;
                     if (!event) event = FastllmCudaEventCreate();
                     FastllmCudaEventRecordCurrentThread(event);
                     buffers[rank] = view.cudaData;

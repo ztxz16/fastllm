@@ -32,6 +32,10 @@ uint64_t FastllmCudaPeekDraftSamplingSeed();
 bool FastllmCudaMtpPrepareDraftReplay(void *sampler, float *deviceAnchors, int rows,
     const float *anchors, const float *temperatures);
 
+// Prepare the same graph inputs without advancing the rank worker's RNG.
+bool FastllmCudaMtpPreviewDraftReplay(void *sampler, float *deviceAnchors, int rows,
+    const float *anchors, const float *temperatures, uint64_t seed);
+
 bool FastllmCudaMtpTryOwnerHead(void *sampler, const void *base, const void *embedding,
     const void *weight, float *ids, float *probabilities, int vocab, int steps);
 bool FastllmCudaMtpTryOwnerHeadBatch(void *sampler, const void *base, const void *embedding,

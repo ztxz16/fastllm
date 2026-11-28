@@ -2134,10 +2134,9 @@ bool NaiveN05FlashModel::PrepareDraftBatchGraph(
     if (constrained) p.PrepareConstraintRows(rounds, vocab);
     temperatures.resize(count, 1.0f);
     p.base.FakeFrom(*base, 0); p.base.Resize(base->dims);
-    std::vector<float> anchors;
-    for (auto &r : rounds) anchors.push_back(r->anchor);
-    anchors.resize(count, 0);
     auto prepareReplay = [&] {
+        std::vector<float> anchors(count, 0);
+        for (int row = 0; row < live; ++row) anchors[row] = rounds[row]->anchor;
         return FastllmCudaMtpPrepareDraftReplay(p.sampler, static_cast<float *>(p.ids.cudaData),
             count, anchors.data(), temperatures.data());
     };
@@ -2154,8 +2153,11 @@ bool NaiveN05FlashModel::PrepareDraftBatchGraph(
         body();
         if (!graph.Capture(body, p.disabled)) return false;
     }
-    if (!prepareReplay()) return false;
-    AssertInFastLLM(FastllmCudaGraphLaunch(graph.exec), "Cannot replay batch draft sampling graph.");
+    if (!rounds.front()->gatheredHead ||
+        !draftBatchStorage->tpRanks[rank]->ownerReplay.ConsumeHead(graph.exec, temperatures)) {
+        if (!prepareReplay()) return false;
+        AssertInFastLLM(FastllmCudaGraphLaunch(graph.exec), "Cannot replay batch draft sampling graph.");
+    }
     for (int row = 0; row < live; ++row) {
         auto &r = *rounds[row]; r.vocab = vocab; r.greedy = false;
         r.selection = SelectLogits(r.config, true); r.selection.count = 0; r.selection.cudaLogits = true;
@@ -2493,6 +2495,7 @@ bool NaiveN05FlashModel::PrepareDraftBatch(std::vector<std::unique_ptr<DraftRoun
             AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
                 dst.data(), src.data(), bytes.data(), dst.size()), "Cannot distribute draft proposal logits.");
         }
+        groups[rank].front()->gatheredHead = gathered && gathered == local.cudaData;
         AssertInFastLLM(PrepareDraftBatchLocal(groups[rank], local, rank), "Cannot sample local draft batch.");
         // All consumers finish before this owner prepares another batch.
         // Allocate a fresh descriptor array on growth to avoid copying CUDA views.
