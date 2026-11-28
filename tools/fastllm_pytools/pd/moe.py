@@ -59,5 +59,5 @@ class MoePDView:
     def pd_command(self, request):
         return _core.invoke('moe.MoePDView.pd_command', locals())
 
-    def generate(self, request, *, cancel_event=None, on_token=None, on_step=None):
+    def generate(self, request, *, cancel_event=None, on_token=None):
         return _core.invoke('moe.MoePDView.generate', locals())

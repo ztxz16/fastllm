@@ -77,10 +77,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [PD-V59](#pd-v59) | 第 7 步并行组合：普通 TP2→TP1、push、双端 Eager / Prefix 关闭 | 已接入（C++/CUDA 正式路径；Python 后台编排与证据核查） | 已通过（2026-11-28 用户回传 15/15 exact PASS；在线 TP1 对照、双源 rank、分片合并、Eager、释放、P 推送及模型服务不变核查通过，生成及总退出码 0） | 验收成功 | 本项完成；TP1→TP2 与 TP2→TP1 的 Eager/Prefix 关闭 pull/push 四种组合均通过，下一项混合部署 pull 见 PD-V60；其他配置/规模与策略分别待验 |
 | [PD-V60](#pd-v60) | 第 7 步混合部署：P Attention DP2/EP2 → D 普通 TP1、pull、Eager / Prefix 关闭 | 已接入（C++ 调度/协议/布局适配、CUDA 计算与 IPC；Python 后台编排及证据核查） | 已通过（2026-11-28 用户回传 15/15 exact PASS；双源副本、连续到分页 KV、Eager、完成释放及 D 拉取核查通过，生成及总退出码 0） | 验收成功 | 本项完成；P=[0,2]、D=[3]、完整 TP1=[1]，D/full/8001 不变；同配置 push 另列 PD-V61，其他混合方向/配置待验 |
 | [PD-V61](#pd-v61) | 第 7 步混合部署：P Attention DP2/EP2 → D 普通 TP1、push、Eager / Prefix 关闭 | 已接入（C++/CUDA 正式路径；Python 后台编排与证据核查） | 已通过（2026-11-28 用户回传 15/15 exact PASS；双源副本、连续到分页 KV、Eager、完成释放、P 推送及模型服务不变核查通过，生成及总退出码 0） | 验收成功 | 本方向 pull/push 均通过；下一项反向普通 TP1 → Attention DP2/EP2 pull/push 见 PD-V62/V63，其他配置/规模待验 |
-| [PD-V62](#pd-v62) | 第 7 步混合部署：P 普通 TP1 → D Attention DP2/EP2、pull、Eager / Prefix 关闭 | 已接入（C++/CUDA 正式路径；Python 证据核查与三级规则迁移） | 部分通过（原 13/15 exact PASS；原生贪心对照 Top5 接受见 PD-E02；历史运行核查 6/6 PASS、退出码 0，见 PD-E03） | 未验收 | 运行核查已完成，不重跑；补齐正式 PD 请求及 Attention 基线候选证据，重点为原采样用例。候选链代码已接入，Python 回归通过（PD-E04）；待服务器独立编译与正式候选采集，再收尾生成及 PD-V63 |
+| [PD-V62](#pd-v62) | 第 7 步混合部署：P 普通 TP1 → D Attention DP2/EP2、pull、Eager / Prefix 关闭 | 已接入（既有 C++/CUDA 正式路径；Python 三级接受规则） | 部分通过（原 13/15 exact PASS；原生贪心对照 Top5 接受见 PD-E02；历史运行核查 6/6 PASS、退出码 0，见 PD-E03） | 未验收 | 已通过的运行核查不重跑；按既有输出和候选执行三级判定，采样证据不足仍待确认；撤回超范围候选接口及构建流程 |
 | [PD-E02](#pd-e02) | V62 两条原生贪心候选证据按新规则重判 | 已完成（Python 离线重判，用户回传证据） | 已通过（2/2 Top5 接受；exact WARNING、near-tie SKIP；退出码 0） | 验收成功 | 保留原报告；不替代采样、原 PD 请求候选或 KV/运行核查 |
 | [PD-E03](#pd-e03) | V62 原始运行快照的独立运行核查 | 已完成（Python 离线核查，原 C++/CUDA 服务证据） | 已通过（2026-11-28 用户回传 6/6 PASS、退出码 0；21 次交接完成释放，D 副本请求 [11,10]，D 拉取 504 批/1271660544 字节） | 验收成功 | 本范围完成，不重复启动；生成接受、当前服务状态及 KV 内容逐元素一致性另验 |
-| [PD-E04](#pd-e04) | 正式候选接口的 Python 协议、判定与命令准备回归 | 已实现（Python；生成/编译器使用模拟） | 已通过（7 份后台报告共 67 个检查，退出码均 0；无本地编译或 GPU 执行） | 验收成功 | 仅本地适配/控制范围；C++ 编译、原生检查及正式 PD 候选生成仍待服务器验证 |
+| [PD-E04](#pd-e04) | 历史候选接口的 Python 回归（相关功能已撤回） | 已撤回（代理纠正超范围实现，仅保留历史证据） | 历史版本 67/67 Python PASS；未编译、未运行 GPU | 已撤回 | 不作为当前功能或验收结论；候选接口、配套检查和后台构建工具已删除 |
 | [PD-V63](#pd-v63) | 第 7 步混合部署：P 普通 TP1 → D Attention DP2/EP2、push、Eager / Prefix 关闭 | 已有正式路径；测试编排待准备 | 待验证（15 个生成用例的三级接受及独立运行核查） | 未验收 | 接续 PD-V62；验双目标副本、分页到连续 KV、完成释放及 P 推送 |
 | [PD-E01](#pd-e01) | 普通 TP 冷启动证据：页池初始化后采集页大小 | 已修正（C++ 采集顺序；Python 冷启动回归） | 已通过（2026-11-28 用户回传 evidence 10/10 PASS、退出码 0；冷启动双 rank 页长 256，首次与后续快照一致） | 验收成功 | 本项控制回归完成；真实模型生成已独立通过 PD-V56；该控制回归不替代服务重启后的冷启动 GPU 验证 |
 | [PD-V01](#pd-v01) | C++/CUDA 编译与加载 | 已实现 | 已通过（2026-11-27 用户确认） | 验收成功 | 重装后编译与 protocol 分列 PD-V41/V42，实际加载路径与摘要待归档 |
@@ -128,7 +128,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [PD-03](#pd-03) | MoE KV 使用量 JSON 构建修复 | 已实现 | 已通过（构建检查） | 部分验收 | 核对 KV 使用量响应及真实模型对照 |
 | [PD-04](#pd-04) | GGUF 完整版本升级与 AVX 兼容 | 已接入（上游完整组件） | 部分通过（静态完整性） | 未验收 | 服务器构建，复验元数据、量化及正式模型 |
 | [PD-05](#pd-05) | GGUF IQK R4 指令集兼容 | 已接入（随完整版本升级） | 部分通过（静态 Review） | 未验收 | 与 PD-04 一并验证 CPU 能力选择及普通点积 |
-| [PD-06](#pd-06) | PD 准确性判定规则 | 已接入（C++ 正式候选观察/传递；Python HTTP/Session 证据校验及三级判定） | 本地 Python 检查 67/67 PASS，见 PD-E04；C++ 未编译，服务器候选生成待验 | 部分验收 | 先独立构建及 CPU 原生检查，再采集正式 PD 与 Attention 基线；不运行 numeric |
+| [PD-06](#pd-06) | PD 准确性判定规则 | 已调整（现有 Python 比较器逐级接受；不扩展正式推理接口） | 撤回后 18/18 Python 规则回归通过；PD 缺候选的用例仍未完成比较 | 部分验收 | exact → top5 → top5_near_tie 任一通过即接受，未通过单项 WARNING，不运行 numeric；缺证据如实记录 |
 | [PD-07](#pd-07) | 普通 DP×TP / Attention DP/EP 四种组合 | 已接入 | 部分通过（普通 TP1→TP1 八种执行配置及 TP2→TP2 Eager 无前缀 pull/push、D Graph 无前缀 pull/push、D Graph/双端 Prefix pull/push 及 Eager/双端 Prefix pull/push；TP2 见 PD-V17/V18/V20/V21/V23/V24/V26/V27；普通 DP2×TP1 load、Eager pull/push、D Graph pull/push 及双端 Prefix 开启的 D Graph pull/push 和 Eager pull/push 见 PD-V29/PD-V31/PD-V33/PD-V34/PD-V36/PD-V37/PD-V39/PD-V40；Attention DP2/EP2→Attention DP2/EP2 load、Eager、Prefix 关闭 pull/push 见 PD-V45/V46，D Graph 开启 / Prefix 关闭 pull/push 见 PD-V48/V49；双端 Prefix 开启 / D Graph pull/push 见 PD-V51/V52，双端 Eager/Prefix pull/push 见 PD-V54/V55；普通 TP1→TP2 Eager/Prefix 关闭的 pull/push 见 PD-V56/V57，反向 TP2→TP1 pull/push 见 PD-V58/V59；混合 P Attention DP2/EP2 → D 普通 TP1、Eager/Prefix 关闭 pull/push 见 PD-V60/V61） | 部分验收 | 本轮反向 pull（PD-V62）原 13/15 exact PASS；原生贪心对照已按 Top5 接受，历史运行核查已通过 PD-E03，正式请求候选证据仍待补；push（PD-V63）待验；其余配置/规模/策略另列，不扩大收尾矩阵 |
 | [PD-08](#pd-08) | Qwen2 MoE 普通进程 DP×TP | 已接入 | 已通过（构建、普通 TP1/TP2 基线，含 TP2 Graph/Prefix 开启及 Eager/Prefix 开启；TP1 PD 生成及 TP2 Eager 无前缀 pull/push、D Graph 无前缀 pull/push、D Graph/双端 Prefix pull/push 及 Eager/双端 Prefix pull/push；普通 DP2×TP1 非 PD 基线及双副本实际执行通过，普通 DP2×TP1 load、Eager pull/push、D Graph pull/push 及双端 Prefix 开启的 D Graph pull/push 和 Eager pull/push 也通过，见 PD-V16～V40；普通 TP1→TP2 Eager/Prefix 关闭 pull/push 已通过 PD-V56/V57，反向 TP2→TP1 pull/push 已通过 PD-V58/V59） | 部分验收 | 补异构 TP 其他执行配置、普通 DP 其他规模与策略及混合部署 |
 | [PD-09](#pd-09) | KV 重分片、映射与布局对齐 | 已接入 | 已通过（protocol / IPC 用例；同 TP 的真实模型交接，含 PD-V17/V18 TP2 pull/push；普通 TP1→TP2 Eager/Prefix 关闭 pull/push 的真实分片交接见 PD-V56/V57，TP2→TP1 pull/push 真实分片合并见 PD-V58/V59） | 部分验收 | 其余真实模型重分片、布局互转与副本隔离分别待验 |
@@ -3701,15 +3701,19 @@ Python 离线重判检查回传 Token 长度、首次分歧、两侧候选唯一
 - `generation_acceptance=NOT_EVALUATED`，原生成 `FAIL`、退出码 1 原样保留。
   本项不包含生成准确性、当前在线服务状态或 KV 内容逐元素一致性，不能据此将 PD-V62 整组通过。
 
-本核查已结束，不重复提交。正式 PD 请求及对应 Attention 基线的候选代码现已接入（PD-06），待服务器验证，
-不能用另一执行路径的原生贪心候选替代原 PD 请求候选；补齐后按三级规则完成生成验收，再继续 PD-V63。
+本核查已结束，不重复提交。后续只调整既有输出比对规则（PD-06），超范围候选接口已撤回。
+不能用另一执行路径的原生贪心候选替代原 PD 请求候选；缺失证据仍如实保留，不能据运行核查推定生成通过。
 
 </details>
 
 <a id="pd-e04"></a>
 
 <details>
-<summary>PD-E04｜正式候选接口的 Python 协议、判定与命令准备回归</summary>
+<summary>PD-E04｜历史候选接口回归（相关功能已撤回）</summary>
+
+**范围纠正（2026-11-28）**：用户要求仅放宽输出比对，代理上一轮扩展到正式候选接口和
+后台构建属于超范围实现，现已撤回。下列67项仅是撤回前版本的历史Python结果，
+不是当前功能验收；不执行之前提供的构建命令，不要求因此重编译或重启服务。
 
 **本地执行范围（2026-11-28）**：7 份后台报告，67/67 检查 PASS，退出码均0。
 候选字段/请求摘要/位置/交接身份、采样非最大项、三级短路及全部不通过、首差比较、
@@ -4115,29 +4119,24 @@ PD 分离实现清单。调整方案见 [Pull 校验前移](../docs/pd_disaggreg
 <details>
 <summary>PD-06｜PD 准确性判定规则</summary>
 
-**范围（2026-11-28）**：与 QA-01 共用 exact → top5 → top5_near_tie 三级接受规则，
-任一通过即接受，未通过项 WARNING，其余 SKIP；三项均未通过或功能/证据故障仍 FAIL。
-不追加 numeric，不将其他请求或执行路径的候选代入原 PD 请求。
+**本次范围（2026-11-28）**：仅调整既有输出比较及报告规则：
+exact → top5 → top5_near_tie 逐级比较，任一通过即接受，未通过单项 WARNING，
+后续等级 SKIP；三项均未通过才准确性整体 FAIL，不追加 numeric。
+执行故障、证据缺失或未完成的比较不能伪造通过。
 
-**本次接入**：C++ 协调器从实际采样 Logits 导出固定 Top5、选中项分数与词表范围；
-C++ PD Decode/完整服务沿原事件与资源释放路径传递，普通 TP 和 Attention DP/EP 共用
-观察格式，不改 RNG、采样或 CUDA 算子。Python HTTP/Session 负责可选开关、证据校验和
-SSE/JSON适配，测试比较器增加固定种子采样支持、首个分歧候选比较及离线基线完整性检查。
-实现语言和接口字段见 `docs/pd_disaggregation/README.md` 的正式生成候选接口。
+**范围纠正**：保留 `93d05383` 中的三级接受规则；撤销代理在 `c176e78d` 和 `17ec4c2e`
+超范围增加的正式候选接口、普通 TP/Attention/Session/Router 改动、配套检查及后台构建工具。
+代码恢复至这些扩展之前，不新增采集能力，不安排编译或服务重启；此前给出的构建命令作废。
+用户已回传通过的 PD-E03 运行核查保持验收成功；PD-E04 仅保留撤回前版本的历史记录。
 
-**验证及下一步**：本地 Review、AST 与 diff 检查完成；67 个 Python 检查通过见 PD-E04。
-服务器编译与 GPU 验收尚未执行。已准备 Python 后台构建入口
-`project/pd_test_commands/PD-V62_build_candidates.py`，没有新增/修改 `.sh`：读取原构建工具链，
-在本次结果目录独立编译 TP/MoE 协调器、PD 控制扩展和采样检查；保留原服务产物。
-随后运行 32 项 CPU 采样/候选黄金检查和 6 项正式 C++ Router + HTTP 桩检查；
-构建汇总 3 项连同子报告共 41 行，不超过 50；四格式报告、PID、命令、日志与退出码齐备，
-阶段锁和已有目录检查阻止重复提交。此入口不运行 GPU 或重启服务，原生检查尚未执行。
+**既有验证证据**：QA-02 中 PD 专项 4/4 Python 回归通过；共享比较器使用已有完整输出与
+候选进行三级判定，Token-only 入口 exact 不同时保留 WARNING，并明确说明候选证据缺失。
+两条原生贪心证据按 Top5 接受仍列 PD-E02；不扩大为原采样或完整 PD-V62 通过。
 
-原 PD-V62 已有的运行核查 PD-E03 不重跑；新产物检查通过后，按最新恢复快照核查在线任务、
-服务身份与空闲，再准备切换产物和两侧同输入候选采集。正式生成完整通过前，PD-V62仍未验收，
-PD-V63暂不启动。旧基线无候选时明确报缺证据，历史 FAIL/退出码不改写。
-两条原生贪心对照已单列 PD-E02 按新规则接受，不能替代原采样或正式 PD 候选验收。
-2026-11-26 原规则记录已被后续三级接受指令替代，历史报告原样保留。
+**撤回验证（2026-11-28）**：功能源码与扩展前 `f5e036e1` 完全一致，净差异仅为本待办记录。
+两份后台Python回归14/14、4/4通过，退出码均0；未编译、未运行GPU。四格式证据：
+`test/distributed/results/20261128T141404Z_pd_rules_restore_test_generation_alignment_fa3019d4`、
+`test/distributed/results/20261128T141404Z_pd_rules_restore_test_pd_generation_acceptance_b4fc6405`。
 
 
 </details>

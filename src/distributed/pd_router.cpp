@@ -136,13 +136,6 @@ static void Generate(O s, D a, bool full) {
                         "missing or duplicate output position");
                 for (auto token : tokens)
                     integer(py::reinterpret_borrow<O>(token), "generated token", 0);
-                if (truth(request.attr("get")("return_candidates", false))) {
-                    O candidates = event.attr("get")("candidates");
-                    require(py::len(tokens) == 1 && py::isinstance<D>(candidates) &&
-                                equal(candidates.attr("get")("schema"), py::str("raw_logits_top5_v1")) &&
-                                equal(candidates.attr("get")("token_id"), tokens[py::int_(0)]),
-                            "missing or mismatched native candidate evidence");
-                }
                 index += py::len(tokens);
                 if (live)
                     emit(event);

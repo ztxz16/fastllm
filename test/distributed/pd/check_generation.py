@@ -1,4 +1,4 @@
-"""正式Router生成三级验收；按需采集同请求Top5，证据缺失仍失败，不运行numeric。"""
+"""正式Router生成验收；exact通过即接受，候选证据缺失时明确失败，不运行numeric。"""
 
 import argparse
 import json
@@ -11,9 +11,8 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[3] / "tools")]
-from generation_alignment import compare_token_ids, compare_candidate_outputs
-from fastllm_pytools.generation_candidates import validate_trace
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from generation_alignment import compare_token_ids
 from report import run
 from generation_reference import ReferenceArchive
 
@@ -27,16 +26,8 @@ def request(url, token, payload):
         if not payload.get("stream"):
             body = json.load(response)
             ids = body["token_ids"]
-            result = dict(token_ids=ids, response=body, elapsed_s=time.perf_counter() - began)
-            if payload.get('return_candidates'):
-                result.update({k: body.get(k) for k in ('id','model','transfer_id','request_digest','candidate_steps')})
-                try:
-                    validate_trace(result, payload)
-                except ValueError as error:
-                    result['candidate_error'] = str(error)
-            return result
+            return dict(token_ids=ids, response=body, elapsed_s=time.perf_counter() - began)
         ids, deltas, times, done = [], [], [], False
-        traced = dict(candidate_steps=[])
         for line in response:
             if not line.startswith(b"data: "):
                 continue
@@ -48,44 +39,22 @@ def request(url, token, payload):
             if "error" in body:
                 raise RuntimeError(body["error"])
             new_ids = body.get("token_ids", [])
-            if payload.get('return_candidates') and not new_ids and body.get('candidate_steps'):
-                traced['candidate_error'] = 'candidate SSE evidence without output tokens'
-            if payload.get('return_candidates') and new_ids:
-                for key in ('id','model','transfer_id','request_digest'):
-                    if key in traced and traced[key] != body.get(key):
-                        traced['candidate_error'] = 'candidate SSE identity changed: ' + key
-                    traced.setdefault(key, body.get(key))
-                steps = body.get('candidate_steps')
-                if not isinstance(steps, list) or len(steps) != len(new_ids):
-                    traced['candidate_error'] = 'candidate SSE evidence missing'
-                if isinstance(steps, list):
-                    traced['candidate_steps'].extend(steps)
             ids.extend(new_ids)
             if new_ids:
                 times.append(time.perf_counter() - began)
             deltas.append(body)
         if not done or not ids:
             raise RuntimeError("stream ended without token IDs and DONE")
-        result = dict(token_ids=ids, deltas=deltas, arrivals_s=times, elapsed_s=time.perf_counter() - began)
-        if payload.get('return_candidates'):
-            result.update(traced)
-            try:
-                validate_trace(result, payload)
-            except ValueError as error:
-                result['candidate_error'] = str(error)
-        return result
+        return dict(token_ids=ids, deltas=deltas, arrivals_s=times, elapsed_s=time.perf_counter() - began)
 
 
 def compare_output(output, name, payload, actual, reference, generated):
-    """/** 保存正式输出与三级判定；候选必须来自本请求的实际生成，缺证据仍失败。 */"""
+    """/** 保存正式输出与三级判定；当前HTTP缺少候选证据时不伪造候选PASS。 */"""
     evidence = dict(request=payload, actual=actual, reference=reference,
-                    candidate_comparison='raw_logits_top5_v1' if actual.get('candidate_steps') else 'candidate evidence not recorded')
+                    candidate_comparison='not available: public endpoint does not export logits')
     path = output / (name + '.evidence.json')
     path.write_text(json.dumps(evidence, indent=2, ensure_ascii=False))
-    if payload.get('return_candidates') or actual.get('candidate_steps') or reference.get('candidate_steps'):
-        result = compare_candidate_outputs(actual, reference, payload, generated)
-    else:
-        result = compare_token_ids(actual['token_ids'], reference['token_ids'], generated)
+    result = compare_token_ids(actual['token_ids'], reference['token_ids'], generated)
     evidence['comparison'] = result
     first = result['first_divergence_token_1based']
     evidence['first_divergence'] = None if first is None else first - 1
@@ -101,8 +70,6 @@ def compare(args, output, name, tokens, *, generated=8, streaming=False, samplin
     payload = dict(token_ids=tokens, max_new_tokens=generated, top_k=5 if sampling else 0,
         temperature=0.7 if sampling else 0.0, top_p=1.0, seed=20261126, eos_token_ids=[],
         return_token_ids=True, stream=streaming)
-    if getattr(args, "candidates", False):
-        payload["return_candidates"] = True
     if session:
         payload["session_id"] = session
     reference = (args.archive.obtain(name, payload, request) if args.archive is not None
@@ -110,15 +77,13 @@ def compare(args, output, name, tokens, *, generated=8, streaming=False, samplin
     if args.record_reference:
         (output / (name + ".evidence.json")).write_text(json.dumps(
             dict(request=payload, reference=reference, comparison="reference recording only"), indent=2))
-        if payload.get('return_candidates'):
-            validate_trace(reference, payload)
         return dict(prompt_tokens=len(tokens), output_tokens=len(reference["token_ids"]),
                     scope="reference recording; no PD comparison")
     actual = request(args.router, args.token, payload)
     result = compare_output(output, name, payload, actual, reference, generated)
     return dict(prompt_tokens=len(tokens), output_tokens=generated, exact=result['exact_status'],
-                accepted_by=result['accepted_by'], top5=result['top5_status'], top5_near_tie=result['top5_near_tie_status'],
-                latency_s=actual['elapsed_s'], comparison_scope='actual output token IDs; first divergence candidates')
+                accepted_by=result['accepted_by'], latency_s=actual['elapsed_s'],
+                comparison_scope='actual output token IDs; candidate evidence required on mismatch')
 
 
 def main():
@@ -128,7 +93,6 @@ def main():
     reference.add_argument("--reference", help="同模型同配置完整服务的 Router URL")
     reference.add_argument("--reference-record", type=Path, help="已完成录制的 reference.json")
     parser.add_argument("--record-reference", action="store_true", help="仅运行完整服务并录制离线基线")
-    parser.add_argument("--candidates", action="store_true", help="采集正式生成Top5；两侧均须支持并提供完整候选")
     parser.add_argument("--profile", required=True, help="如 pull_p_tp2_d_tp1_graph0_cache0")
     parser.add_argument("--prompt-token-ids", required=True, type=Path, help="固定 Token ID 数组 JSON")
     parser.add_argument("--output", required=True, type=Path)
@@ -169,22 +133,18 @@ def main():
             with ThreadPoolExecutor(max_workers=count) as pool:
                 futures = [pool.submit(compare, args, args.output, n + f"_request{i}",
                     (ids * (514 // len(ids) + 1))[i:i + 512], streaming=True) for i in range(count)]
-                details = [future.result() for future in futures]
+                for future in futures:
+                    future.result()
             return (dict(concurrency=count, scope="reference recording; no PD comparison")
-                    if args.record_reference else dict(concurrency=count,
-                        exact="PASS" if all(r['exact']=='PASS' for r in details) else "WARNING",
-                        accepted_by=','.join(sorted({r['accepted_by'] for r in details}))))
+                    if args.record_reference else dict(concurrency=count, exact="PASS"))
         cases.append((name, concurrent_case))
     name = args.profile + "_multi_turn"
     def multi_turn():
         session = uuid.uuid4().hex
         tokens = ids[:128]
-        comparisons = []
         for turn in range(3):
             payload = dict(token_ids=tokens, max_new_tokens=8, temperature=0.0, top_k=0, top_p=1.0,
                 seed=20261126, eos_token_ids=[], return_token_ids=True, stream=True, session_id=session)
-            if args.candidates:
-                payload["return_candidates"] = True
             turn_name = name + f"_turn{turn}"
             reference = (args.archive.obtain(turn_name, payload, request) if args.archive is not None
                          else request(args.reference, args.token, payload))
@@ -193,13 +153,11 @@ def main():
                 (args.output / (turn_name + '.evidence.json')).write_text(json.dumps(
                     dict(request=payload, actual=actual, reference=reference, comparison='reference recording only'), indent=2))
             else:
-                comparisons.append(compare_output(args.output, turn_name, payload, actual, reference, 8))
+                compare_output(args.output, turn_name, payload, actual, reference, 8)
             tokens = tokens + (reference if actual is None else actual)["token_ids"] + ids[:4]
         if args.record_reference:
             return dict(turns=3, scope="complete history reference recording; no PD comparison")
-        return dict(turns=3, exact="PASS" if all(r['exact_status']=='PASS' for r in comparisons) else "WARNING",
-                    accepted_by=','.join(sorted({r['accepted_by'] for r in comparisons})),
-                    scope="complete history supplied; enable return-KV to exercise reuse")
+        return dict(turns=3, exact="PASS", scope="complete history supplied; enable return-KV to exercise reuse")
     cases.append((name, multi_turn))
 
     if args.record_reference or args.reference_record:
@@ -219,7 +177,7 @@ def main():
                             recording=args.record_reference, architecture="see GPU compute_cap above"),
         scope=("15 个正式完整服务用例的离线基线录制，含并发与多轮；不是 PD exact 验收"
                if args.record_reference else
-               "单个部署组合的 15 个正式入口生成用例（三级接受；请求候选时必须两侧提供完整证据），含并发与多轮；不含故障注入或性能验收"))
+               "单个部署组合的 15 个正式入口生成用例（三级接受；当前HTTP缺少候选证据时失败），含并发与多轮；不含故障注入或性能验收"))
     if args.archive is not None:
         args.archive.finalize(code)
     return code

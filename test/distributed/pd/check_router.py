@@ -21,7 +21,7 @@ from report import run
 
 
 @contextmanager
-def worker(role, failure, *, candidate=None):
+def worker(role, failure):
     """/** 提供真实 HTTP 故障边界；不假装执行模型或搬运 KV。 */"""
     attempts, cancels = [], []
     peer = Peer(role + "0", "boot", "host")
@@ -63,8 +63,6 @@ def worker(role, failure, *, candidate=None):
             self.end_headers()
             event = dict(event="token_delta", request=identity["request"], transfer=identity["transfer"],
                          index=0, token_ids=[7], finish_reason="length")
-            if candidate is not None:
-                event['candidates'] = candidate
             self.wfile.write(json.dumps(event).encode() + b"\n")
             if first and failure in ("partial", "cancel"):
                 self.wfile.flush()

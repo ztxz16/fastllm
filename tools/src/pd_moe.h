@@ -38,7 +38,6 @@ Json::array MoePDExecute(ProcessGroup &group, const Json::array &requests, bool 
         step.action = QwenMoeAction::Hold;
         if (requests[rank].is_null()) continue;
         const auto &request = requests[rank];
-        ReturnGenerationCandidates(request);
         const auto op = request["action"].string_value();
         if (op == "usage") {
             PDCommand initialize;
@@ -138,10 +137,7 @@ Json::array MoePDExecute(ProcessGroup &group, const Json::array &requests, bool 
             if (found == random.end()) throw std::runtime_error("MoE sampling context missing");
             // 沿用非 PD Attention DP/EP 的 32-bit RNG 与归一化，保持同 seed 的采样序列。
             const auto uniform = double(found->second()) / 4294967296.0;
-            const auto token = SampleQwen3(logits.at(rank), s, uniform);
-            Json::object result{{"token", static_cast<long long>(token)}};
-            if (ReturnGenerationCandidates(request)) result["candidates"] = GenerationCandidates(logits.at(rank), token);
-            output[rank] = result;
+            output[rank] = Json::object{{"token", static_cast<long long>(SampleQwen3(logits.at(rank), s, uniform))}};
         } else if (op == "prefill" || op == "prepared_prefill") output[rank] = Json::object{{"prefill_done", true}};
         else if (op == "end") output[rank] = Json::object{{"ended", true}};
     }

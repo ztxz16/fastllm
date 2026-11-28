@@ -148,16 +148,12 @@ void BindMoe(Handlers &h) {
 
     h["moe.MoePDView.generate"] = [](D a) -> O {
         O s = self(a), request = at(a, "request"), context = uuid(), cancel = at(a, "cancel_event"),
-          callback = at(a, "on_token"), onStep = at(a, "on_step");
+          callback = at(a, "on_token");
         cls("moe", "validate_request")(request, at(get(get(s, "owner"), "config"), "vocab_size"));
-        const bool candidates = truth(request.attr("get")("return_candidates", false));
-        if (candidates)
-            require(equal(get(s, "ready").attr("get")("generation_candidates"), py::int_(1)),
-                    "native candidate evidence unavailable; rebuild coordinator");
         D sampling;
         for (auto pair : D("temperature"_a = 0.0, "top_k"_a = 0, "top_p"_a = 1.0, "seed"_a = 0))
             sampling[pair.first] = request.attr("get")(pair.first, pair.second);
-        L output, steps;
+        L output;
         auto cleanup = [&] {
             if (str(get(s, "state")) == "ready") {
                 s.attr("pd_command")(D("action"_a = "end"));
@@ -176,18 +172,10 @@ void BindMoe(Handlers &h) {
                 command["first"] = py::bool_(index == 0);
                 command["context"] = context;
                 command["sampling"] = sampling;
-                if (candidates) command["return_candidates"] = true;
-                O result = s.attr("pd_command")(command), token = at(result, "token");
+                O token = at(s.attr("pd_command")(command), "token");
                 output.append(token);
-                D step("index"_a = index, "token_id"_a = token);
-                if (candidates) {
-                    step["candidates"] = at(result, "candidates");
-                    steps.append(step);
-                }
                 if (!callback.is_none())
                     callback(token);
-                if (!onStep.is_none())
-                    onStep(step);
                 if (truth(request.attr("get")("eos_token_ids", L()).attr("__contains__")(token)))
                     break;
             }
@@ -196,9 +184,7 @@ void BindMoe(Handlers &h) {
             throw;
         }
         cleanup();
-        D result("token_ids"_a = output);
-        if (candidates) result["steps"] = steps;
-        return result;
+        return D("token_ids"_a = output);
     };
 }
 } // namespace pd

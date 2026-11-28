@@ -272,14 +272,8 @@ class Qwen3ProcessSession:
         self.start()
         return self.wait_ready()
 
-    def generate(self, request, *, cancel_event=None, on_token=None, on_step=None):
-        """/** 正式生成的Token及可选候选观察；回调失败仍取消并排空结果，保持KV清理语义。 */"""
-        stream_events = on_token is not None or on_step is not None
-        if on_step is not None and not callable(on_step):
-            raise ValueError('on_step must be callable')
-        candidates = request.get('return_candidates', False)
-        if type(candidates) is not bool:
-            raise ValueError('return_candidates must be boolean')
+    def generate(self, request, *, cancel_event=None, on_token=None):
+        """同步生成；on_token 必须快速返回，回调异常会取消并排空结果后保留已清理的会话。"""
         if not self._lock.acquire(timeout=self.timeout):
             raise TimeoutError("session busy: waiting for previous request timed out")
         try:
@@ -287,25 +281,23 @@ class Qwen3ProcessSession:
                 raise RuntimeError(f"session is {self.state}")
             if cancel_event is not None and self.ready.get("cancellation") != "request_id_datagram":
                 raise RuntimeError("native session does not support cancellation; rebuild fastllm_tp_generate")
-            if stream_events and ((on_token is not None and not callable(on_token)) or self.ready.get("token_events") is not True or
+            if on_token is not None and (not callable(on_token) or self.ready.get("token_events") is not True or
                                         self.ready.get("cancellation") != "request_id_datagram"):
                 raise ValueError("token callback requires native token events and cancellation support")
-            if candidates and self.ready.get('generation_candidates') != 1:
-                raise ValueError('native candidate evidence unavailable; rebuild fastllm_tp_generate')
             # 先检查本地序列化；尚未提交的非法输入不能破坏正在复用的会话。
             request = json.loads(json.dumps(request, allow_nan=False))
             message = dict(id=self._next_id, op="generate", request=request)
             observer = self.load_observer
             if observer is not None:
                 message['stream_load'] = True
-            if stream_events:
+            if on_token is not None:
                 message["stream_tokens"] = True
             if len(json.dumps(message, ensure_ascii=False).encode("utf-8")) > 1024 * 1024:
                 raise ValueError("session request exceeds 1 MiB")
             path = self.output / f"request-{self._next_id:06d}"
             if self.request_log:
                 path.with_suffix(".json").write_text(json.dumps(request, ensure_ascii=False, indent=2))
-            tokens, candidate_events = [], []
+            tokens = []
             loads = []
 
             def on_load(event):
@@ -328,24 +320,17 @@ class Qwen3ProcessSession:
                         len(tokens) >= request.get("max_new_tokens", 32) or len(tokens) >= 2048 or
                         (tokens and tokens[-1] in request.get("eos_token_ids", []))):
                     raise RuntimeError("invalid or out-of-order token event")
-                if candidates:
-                    from .generation_candidates import validate_candidates
-                    validate_candidates(event.get('candidates'), token)
-                    candidate_events.append(copy.deepcopy(event['candidates']))
                 tokens.append(token)
                 if self._observer_error is None:
                     try:
-                        if on_token is not None:
-                            on_token(token)
-                        if on_step is not None:
-                            on_step(copy.deepcopy(event))
+                        on_token(token)
                     except Exception as error:
                         self._observer_error = error
                         self._send_cancel()
 
             try:
                 self._cancel_event, self._cancel_sent = cancel_event, False
-                result = self._exchange(message, on_event if stream_events else None,
+                result = self._exchange(message, on_event if on_token is not None else None,
                                         on_load if observer is not None else None)
                 if observer is not None:
                     if (not loads or loads[-1]['phase'] != 'complete' or
@@ -375,20 +360,11 @@ class Qwen3ProcessSession:
                 else:
                     raise RuntimeError("invalid session result status")
                 self._check_graph(result, decodes=len(result["token_ids"]) - 1 if result["status"] == "PASS" else None)
-                if stream_events:
+                if on_token is not None:
                     expected = result.get("token_ids") if result["status"] == "PASS" else [step["token_id"] for step in result.get("steps", [])]
                     if (not isinstance(expected, list) or any(type(token) is not int for token in expected) or
                             tokens != expected):
                         raise RuntimeError("token events do not match final result")
-                if candidates and result['status'] == 'PASS':
-                    from .generation_candidates import validate_candidates
-                    steps = result.get('steps')
-                    if not isinstance(steps, list) or len(steps) != len(result['token_ids']):
-                        raise RuntimeError('candidate final steps missing')
-                    for i, (step, token) in enumerate(zip(steps, result['token_ids'])):
-                        validate_candidates(step.get('candidates'), token)
-                        if stream_events and step['candidates'] != candidate_events[i]:
-                            raise RuntimeError('candidate events differ from final result')
             except BaseException:
                 self._dispose("failed")
                 raise

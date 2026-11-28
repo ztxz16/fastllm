@@ -887,42 +887,9 @@ D 拉取已就绪的 KV
 - 不再执行生成 `numeric` 比较；保存实际输出、首次分歧、候选证据及阈值。
   候选通过不能改写为实际输出完全一致。仅有张量输出的算子采用专属检查。
 - 请求执行失败、输出/候选证据缺失、形状非法、交接关联或资源生命周期错误仍为
-  功能 `FAIL`。未开启候选采集的 HTTP 请求仅提供 Token ID；exact 不一致而候选不可取得时，
+  功能 `FAIL`。当前公开 HTTP 仅提供 Token ID；exact 不一致而候选不可取得时，
   保存 exact WARNING 并明确报告候选证据缺失，不能用原生其他请求的候选替代。
 - Python 测试适配层负责比较、报告和退出码；正式推理、调度、KV 和通信仍由原
   C++/CUDA 路径负责。本次规则迁移不改变模型输出或采样。
 - 历史报告保持原样；新规则重判写入独立目录并注明来源和规则版本。具体实现和
   验证范围见 [项目待办 QA-01 / PD-06](../../project/TODO.md#全项目准确性比对规则)。
-
-### 正式生成候选接口（代码已接入，待服务器编译与GPU验收）
-
-Router 的 `/v1/completions` 和 `/v1/chat/completions` 可选请求字段
-`return_candidates: true`，默认关闭；验收同时指定 `return_token_ids: true`。
-普通 TP 与 Attention DP/EP 的 PD Decode、完整服务使用本次正式采样的实际 Logits
-导出候选，不额外推理、不改变 RNG、seed、temperature、top-k/top-p 或 KV 生命周期。
-该观察包含每Token CPU词表遍历和JSON传输，不应用于性能验收计时。
-
-响应字段 `candidate_steps` 为逐输出位置的数组，非流式返回全部，SSE每个Token块返回一项。
-每项包含 `schema=raw_logits_top5_v1`、`vocab_size`、实际 `token_id`、
-`selected_logprob`、五项 `{token_id, logprob}`、从零开始的 `index`、
-`request_id` 和 `transfer_id`。Top5 来自完整原始 FP32 Logits 的 FP64 稳定 log-softmax，
-不应用采样过滤或温度，同分按 Token ID 升序排列；采样选中项允许不是最大值。
-外层 `id`、`transfer_id`、`model` 和 `request_digest` 绑定本次请求；摘要覆盖 Prompt IDs、
-输出长度、seed、EOS及全部采样参数，排除会话号、流式和观察开关。
-
-| 模块 | 实现语言/职责 |
-| --- | --- |
-| 协调器候选观察 | C++：从实际采样Logits计算并封装Top5；不修改CUDA算子或调用RNG |
-| PD/完整服务传递 | C++：沿既有Token事件传递候选，保留请求/交接身份、取消与资源释放 |
-| HTTP与Session适配 | Python：开关校验、SSE/JSON序列化、完整证据与身份校验；不调度或执行模型 |
-| 生成验收与归档 | Python：两侧同请求证据校验、三级判定、四格式报告和非零失败退出码 |
-
-生成验收增加 `--candidates`；在线参考或新录制基线均须提供同请求完整候选。
-旧基线没有候选时不得补入另一原生会话的结果；开启采集后，即使 exact 一致，缺失或串线证据
-仍为功能失败。仅比较首次分歧处的共同历史，后续不同历史不逐位置比较；保留完整输出。
-离线多轮基线仍要求每轮完整输入相同，若上一轮接受的差异改变后续输入，需要在线同输入参考。
-固定种子采样使用同后端参考，不能靠更换RNG或seed消除差异；不追加numeric。
-
-服务器先在独立目录构建协调器/控制扩展，运行32项CPU采样/候选黄金用例与6项C++ Router
-HTTP桩检查。此阶段不停止服务、不发GPU请求；原PD-V62运行核查已完成，不重复提交。
-构建通过后仍须核对在线任务与最新恢复快照，再切换新产物、收集Attention基线及正式PD候选。

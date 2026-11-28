@@ -1,7 +1,6 @@
 #include "distributed/qwen3_generation.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
-#include "generation_candidates.h"
 
 #include <algorithm>
 #include <cmath>
@@ -75,18 +74,17 @@ Json::array EmptyCache(ProcessGroup &group) {
  * @param trace 是否记录有界 FP32 [vocab] logits。
  * @param report 写入实际输出和缓存状态，失败时保留已完成步骤。
  * @param cancelled 可选取消探针，沿用正式生成接口的同步边界和 KV 清理。
- * @param onToken 可选同步 Token 通知，携带实际ID及按需观察的候选；异常沿用KV清理路径。
+ * @param onToken 可选同步 Token 通知，仅发送已采样的 ID；异常沿用 KV 清理路径。
  * @return 正常返回表示生成及 KV 释放成功；非法输入或执行失败抛异常。
  */
 void Generate(ProcessGroup &group, const Json &request, bool trace, Json::object &report,
               const std::function<bool()> &cancelled = {},
-              const std::function<void(const Json::object &)> &onToken = {}) {
+              const std::function<void(uint32_t)> &onToken = {}) {
     if (!request.is_object()) throw std::runtime_error("generation request must be object");
-    const std::set<std::string> fields{"token_ids", "max_new_tokens", "temperature", "top_k", "top_p", "seed", "eos_token_ids", "return_candidates"};
+    const std::set<std::string> fields{"token_ids", "max_new_tokens", "temperature", "top_k", "top_p", "seed", "eos_token_ids"};
     for (const auto &item : request.object_items()) {
         if (!fields.count(item.first)) throw std::runtime_error("unknown generation field: " + item.first);
     }
-    const bool candidates = ReturnGenerationCandidates(request);
     auto prompt = Ids(request["token_ids"]);
     Qwen3GenerationOptions sampling;
     const auto &object = request.object_items();
@@ -114,9 +112,8 @@ void Generate(ProcessGroup &group, const Json &request, bool trace, Json::object
                 step["logits"] = std::move(values);
                 recorded += logits.size();
             }
-            if (candidates) step["candidates"] = GenerationCandidates(logits, token);
             steps.push_back(std::move(step));
-            if (onToken) onToken(steps.back().object_items());
+            if (onToken) onToken(token);
         }, cancelled);
         Json::array ids;
         for (auto token : result.tokenIds) ids.push_back(static_cast<long long>(token));
@@ -298,7 +295,6 @@ std::string PDHex(const uint8_t *bytes, size_t count) {
  */
 Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string, std::mt19937_64> &generators) {
     const auto op = request["action"].string_value();
-    const bool candidates = ReturnGenerationCandidates(request);
     if (op == "usage") {
         PDCommand initialize;
         initialize.action = PDAction::Initialize;
@@ -344,10 +340,7 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
         if (found == generators.end()) throw std::runtime_error("PD sampling context is missing");
         auto logits = group.DecodeQwen3(Integer(request["input"]));
         const double uniform = double(found->second() >> 11) * (1.0 / 9007199254740992.0);
-        const auto token = SampleQwen3(logits, sampling, uniform);
-        Json::object result{{"token", static_cast<long long>(token)}};
-        if (candidates) result["candidates"] = GenerationCandidates(logits, token);
-        return result;
+        return Json::object{{"token", static_cast<long long>(SampleQwen3(logits, sampling, uniform))}};
     }
     PDCommand command;
     if (op == "prepare") command.action = PDAction::Prepare;
@@ -394,7 +387,6 @@ void Serve(ProcessGroup &group, SessionSocket &socket, bool trace, Json::object 
     ready["token_events"] = true;
     ready["load_stats"] = 1;
     ready["pd_storage_protocol"] = 1;
-    ready["generation_candidates"] = 1;
     ready["load"] = LoadState(group);
     socket.Write(ready);
     uint64_t expected = 1;
@@ -456,13 +448,11 @@ void Serve(ProcessGroup &group, SessionSocket &socket, bool trace, Json::object 
             Generate(group, message["request"], trace, result, [&]() {
                 if (socket.Disconnected()) throw std::runtime_error("session client disconnected");
                 return cancellation && cancellation->Requested(id);
-            }, [&](const Json::object &step) {
+            }, [&](uint32_t token) {
                 emitLoad(false);
                 if (streamTokens) {
-                    Json::object event{{"event", "token"}, {"id", static_cast<long long>(id)},
-                        {"index", static_cast<long long>(tokenIndex++)}, {"token_id", step.at("token_id")}};
-                    if (step.count("candidates")) event["candidates"] = step.at("candidates");
-                    socket.Write(event);
+                    socket.Write(Json::object{{"event", "token"}, {"id", static_cast<long long>(id)},
+                        {"index", static_cast<long long>(tokenIndex++)}, {"token_id", static_cast<long long>(token)}});
                 }
             });
             result["status"] = "PASS";

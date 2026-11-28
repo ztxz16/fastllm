@@ -20,8 +20,6 @@ BACKEND = "qwen3_process_generate_cublas_nccl"
 
 def validate_request(request, vocab):
     """拒绝越界输入；不截断 Prompt，不改变 EOS 或采样参数。"""
-    if type(request.get("return_candidates", False)) is not bool:
-        raise ValueError("return_candidates must be boolean")
     for name in ("max_new_tokens", "top_k", "seed"):
         value = request[name]
         if type(value) is not int or not 0 <= value <= 4294967295:

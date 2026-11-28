@@ -48,8 +48,8 @@ def deployment(router, token, role):
 
 
 def canonical_request(payload):
-    # 每轮使用独立会话；观察开关不改变生成语义，候选完整性由消费方另行严格校验。
-    return {key: value for key, value in payload.items() if key not in ("session_id", "return_candidates")}
+    # 每轮测试使用独立会话；除不透明的会话编号之外，请求语义必须完全一致。
+    return {key: value for key, value in payload.items() if key != "session_id"}
 
 
 class ReferenceArchive:
@@ -99,11 +99,6 @@ class ReferenceArchive:
             if (not isinstance(ids, list) or len(ids) != payload["max_new_tokens"] or
                     any(type(token) is not int or token < 0 for token in ids)):
                 raise ValueError("reference token IDs or output length are invalid")
-            if payload.get('return_candidates'):
-                from fastllm_pytools.generation_candidates import validate_trace
-                (self.args.output / (name + '.evidence.json')).write_text(json.dumps(
-                    dict(request=payload, reference=result), ensure_ascii=False, indent=2))
-                validate_trace(result, payload)
             with self.lock:
                 if key in self.records:
                     raise ValueError(f"duplicate reference request: {key}")
