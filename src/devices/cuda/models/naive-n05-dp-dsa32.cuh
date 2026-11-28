@@ -2,6 +2,7 @@
 #if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) && defined(FASTLLM_NAIVE_DSA_MMA) && !defined(USE_ROCM) &&         \
     CUDART_VERSION >= 12080 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
 #include "naive-n05-dsa-gather-sm90.cuh"
+#include "naive-n05-indexer-ordered-topk.cuh"
 namespace {
 struct DsaVerifyBatch { FastllmNaiveDSARow rows[128]; };
 // Prepare the full-width QKV and the packed cuBLAS index projection together.
@@ -84,9 +85,13 @@ template<bool Fp8KV> __global__ void DsaVerifyPrepare32(const __grid_constant__ 
     __syncthreads();
     const float scale = fmaxf(1e-4f, fmaxf(warpMax[0], warpMax[1])) / 448.f;
     if (!t) scales[hrow] = scale;
-    for (int i = t; i < 128; i += 64)
-        indexQuery[hrow * 128 + i] =
-            BF16(float(__nv_fp8_e4m3(fmaxf(-448.f, fminf(448.f, float(rotated[i]) / scale)))));
+    for (int i = t; i < 128; i += 64) {
+        const auto q = __nv_fp8_e4m3(fmaxf(-448.f, fminf(448.f, float(rotated[i]) / scale)));
+        if constexpr (Fp8KV)
+            reinterpret_cast<uint8_t *>(indexQuery + size_t(row) * 2048)[head * 128 + i] = q.__x;
+        else
+            indexQuery[hrow * 128 + i] = BF16(float(q));
+    }
 #endif
 }
 
@@ -111,7 +116,7 @@ template<bool Fp8> void LaunchDsaVerifyScores(const naive_indexer_batch::Batch &
     auto launch = [&](const auto &batch, int groups) {
         using Batch = std::decay_t<decltype(batch)>;
         const int blocks = DecodeIndexerScoreBlocks(groups, keys, Fp8 ? 64 : 32);
-        if constexpr (Fp8) ib::HopperScoresSharedHead<queries, Batch><<<dim3(blocks, groups), 128>>>(weights, batch);
+        if constexpr (Fp8) ib::HopperScoresSharedHead<queries, Batch, true><<<dim3(blocks, groups), 128>>>(weights, batch);
         else ib::HopperScores<false, false, queries, Batch><<<dim3(blocks, groups), 128>>>(weights, batch);
     };
     if (std::all_of(requests.begin(), requests.end(), [](int n) { return n % queries == 0; })) {
@@ -144,6 +149,139 @@ struct DsaOutputWriter32 {
         else fastllm_mxfp8::Store8(packed, row, col, value);
     }
 };
+struct DsaSelectGatherRows {
+    static constexpr int Limit = 16;
+    FastllmNaiveDSARow rows[Limit];
+    naive_indexer_batch::Row index[Limit];
+};
+// Divide the descending score buckets among the eight GQA head groups.
+// A bucket belongs to the group containing its first output rank, so ties
+// stay in a single stable sort. Every group writes a disjoint output range.
+__device__ __forceinline__ void SelectHeadGroup(const naive_indexer_batch::Row &row) {
+    using namespace naive_indexer_ordered_topk;
+    constexpr int groups = 8, ranksPerGroup = naive_topk::kTopK / groups;
+    constexpr int items = Buckets / Threads;
+    static_assert(ranksPerGroup == Threads);
+    const int t = threadIdx.x, group = blockIdx.y, n = row.Count(), top = min(n, naive_topk::kTopK);
+    if (n <= 0) {
+        row.indices[group * ranksPerGroup + t] = -1;
+        return;
+    }
+    extern __shared__ __align__(16) unsigned char bytes[];
+    auto *hist = reinterpret_cast<unsigned *>(bytes);
+    using Scan = cub::BlockScan<unsigned, Threads>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ unsigned lowestBucket, highestBucket, firstRank, pastLastRank, oversizedBucket, maximum;
+    if (!t) {
+        lowestBucket = Buckets;
+        highestBucket = pastLastRank = oversizedBucket = maximum = 0;
+        firstRank = naive_topk::kTopK;
+    }
+    for (int i = t; i < Buckets; i += Threads)
+        hist[i] = 0;
+    __syncthreads();
+    const bool aligned = (reinterpret_cast<uintptr_t>(row.scores) & 15) == 0;
+    unsigned largest = 0;
+    for (int i = t * 4; i < n; i += Threads * 4) {
+        const uint4 v = LoadFour(row.scores, i, n, aligned);
+        const unsigned keys[] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (i + j < n) {
+                atomicAdd(hist + Bucket(keys[j]), 1u);
+                largest = max(largest, keys[j]);
+            }
+    }
+    largest = naive_topk::WarpMax(largest);
+    if (!(t & 31)) atomicMax(&maximum, largest);
+    __syncthreads();
+    unsigned counts[items], before[items];
+#pragma unroll
+    for (int j = 0; j < items; ++j)
+        counts[j] = hist[Buckets - 1 - t * items - j];
+    Scan(scan).ExclusiveSum(counts, before);
+#pragma unroll
+    for (int j = 0; j < items; ++j)
+        if (before[j] < top && counts[j]) {
+            if (counts[j] > naive_topk::kTopK - ranksPerGroup) atomicOr(&oversizedBucket, 1u);
+            if (before[j] / ranksPerGroup == group) {
+                const unsigned bin = Buckets - 1 - t * items - j;
+                atomicMin(&lowestBucket, bin);
+                atomicMax(&highestBucket, bin);
+                atomicMin(&firstRank, before[j]);
+                atomicMax(&pastLastRank, before[j] + counts[j]);
+            }
+        }
+    __syncthreads();
+    // A whole bucket can extend beyond the end of its assigned rank interval.
+    // Use the single-CTA selector when a partition could overflow its stable sort.
+    if (oversizedBucket) {
+        if (!group) naive_indexer_ordered_topk::OrderedTopKRow(row);
+        return;
+    }
+    const int pad = top + group * Threads + t;
+    if (pad < naive_topk::kTopK) row.indices[pad] = -1;
+    if (!pastLastRank) return;
+    const unsigned low = LowerBound(lowestBucket),
+                   high = highestBucket == Buckets - 1 ? maximum : min(maximum, LowerBound(highestBucket + 1) - 1);
+    auto &candidates = *reinterpret_cast<Candidates *>(bytes);
+    auto &sort = *reinterpret_cast<SortStorage *>(bytes + sizeof(Candidates));
+    // Compact in input order to preserve the tie-break on logical position.
+    unsigned offset = 0;
+    for (int base = 0; base < n; base += Threads * 4) {
+        const int i = base + t * 4;
+        const uint4 v = LoadFour(row.scores, i, n, aligned);
+        const unsigned keys[] = {v.x, v.y, v.z, v.w};
+        bool take[4];
+        unsigned count = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            take[j] = i + j < n && keys[j] >= low && keys[j] <= high;
+            count += take[j];
+        }
+        unsigned pos, total;
+        Scan(scan).ExclusiveSum(count, pos, total);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (take[j]) {
+                candidates.keys[offset + pos] = keys[j] - low;
+                candidates.positions[offset + pos] = i + j;
+                ++pos;
+            }
+        offset += total;
+        __syncthreads();
+    }
+    const int count = pastLastRank - firstRank, keep = min(unsigned(top), pastLastRank) - firstRank;
+    const int bits = max(1, 32 - __clz(high - low));
+    WriteSortedRun(candidates, 0, count, keep, bits, sort, row.indices + firstRank);
+}
+
+__global__ __launch_bounds__(256) void DsaSelectGather(const __grid_constant__ DsaSelectGatherRows batch,
+        const BF16 *query, const float *sink, BF16 *out, DsaOutputWriter32 writer) {
+#if __CUDA_ARCH__ == 900
+    SelectHeadGroup(batch.index[blockIdx.x]);
+    cooperative_groups::this_grid().sync();
+    naive_dsa_gather_sm90::GatherRow<8, 128, DsaSelectGatherRows, DsaOutputWriter32, true>(
+        batch, query, sink, out, writer);
+#endif
+}
+static int SelectGatherResidentBlocks() {
+    static thread_local std::map<int, int> byDevice;
+    const int device = FastllmCudaGetDevice();
+    auto it = byDevice.find(device);
+    if (it != byDevice.end()) return it->second;
+    if (FastllmCudaGraphIsCapturingFast()) return 0;
+    constexpr auto kernel = DsaSelectGather;
+    constexpr size_t bytes = sizeof(naive_dsa_gather_sm90::Storage<8, 128, true>);
+    static_assert(bytes >= naive_indexer_ordered_topk::SharedBytes);
+    cudaDeviceProp props{};
+    int blocks = 0;
+    if (BulkKernelSupported(kernel, bytes, 90) && cudaGetDeviceProperties(&props, device) == cudaSuccess &&
+        props.cooperativeLaunch && cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, 256, bytes) == cudaSuccess)
+        return byDevice[device] = blocks * props.multiProcessorCount;
+    cudaGetLastError();
+    return byDevice[device] = 0;
+}
 } // namespace
 #endif
 
@@ -214,10 +352,21 @@ bool FastllmCudaSm90VerifyDsaBatch(const FastllmNaiveVerifyAttentionInput &x, Fa
         r.selectedCount = 2048;
         index.rows[i].key = FastllmNaiveKV(*b.key);
     }
-    auto attentionKernel = fp8
-        ? naive_dsa_gather_sm90::GatherAttention32<16, 128, DsaVerifyBatch, DsaOutputWriter32, true>
-        : naive_dsa_gather_sm90::GatherAttention32<16, 128, DsaVerifyBatch, DsaOutputWriter32>;
-    constexpr size_t attBytes = sizeof(naive_dsa_gather_sm90::Storage<16, 128>);
+    // Eight-head blocks read the same KV for two adjacent groups. Spend that
+    // extra traffic only when the smaller blocks can fill a partial SM wave.
+    const int sms = fp8 ? std::max(1, DeviceSMCount()) : 1;
+    auto waves = [&](int blocks) { return (blocks + sms - 1) / sms; };
+    const bool narrow = fp8 && waves(rows * 8) < 2 * waves(rows * 4);
+    const int headsPerBlock = narrow ? 8 : 16;
+    auto attentionKernel = naive_dsa_gather_sm90::GatherAttention32<16, 128, DsaVerifyBatch, DsaOutputWriter32>;
+    size_t attBytes = sizeof(naive_dsa_gather_sm90::Storage<16, 128>);
+    if (fp8) {
+        attentionKernel = narrow
+            ? naive_dsa_gather_sm90::GatherAttention32<8, 128, DsaVerifyBatch, DsaOutputWriter32, true>
+            : naive_dsa_gather_sm90::GatherAttention32<16, 128, DsaVerifyBatch, DsaOutputWriter32, true>;
+        attBytes = narrow ? sizeof(naive_dsa_gather_sm90::Storage<8, 128, true>)
+                          : sizeof(naive_dsa_gather_sm90::Storage<16, 128, true>);
+    }
     auto select = x.capacity <= 4096 ? sort::SelectSort<2048> : sort::SelectSort<4096>;
     const size_t sortBytes = x.capacity <= 4096 ? sort::SortBytes<256, 5, true, false, 2048>()
                                                 : sort::SortBytes<256, 5, true, false, 4096>();
@@ -256,11 +405,28 @@ bool FastllmCudaSm90VerifyDsaBatch(const FastllmNaiveVerifyAttentionInput &x, Fa
         (float *)s.indexScale.cudaData, (BF16 *)s.windowValue.cudaData);
     if (fp8) LaunchDsaVerifyScores<true>(index, rows, x.requests, x.capacity, (const BF16 *)s.windowValue.cudaData);
     else LaunchDsaVerifyScores<false>(index, rows, x.requests, x.capacity, (const BF16 *)s.windowValue.cudaData);
+    if (fp8 && rows <= DsaSelectGatherRows::Limit && x.capacity <= 16384) {
+        const int resident = SelectGatherResidentBlocks();
+        if (rows * 8 <= resident) {
+            DsaSelectGatherRows tail{};
+            std::copy_n(batch.rows, rows, tail.rows);
+            std::copy_n(index.rows, rows, tail.index);
+            auto *query = static_cast<const BF16 *>(x.query->cudaData);
+            auto *sink = x.sink->dims.empty() ? nullptr : static_cast<const float *>(x.sink->cudaData);
+            auto *output = static_cast<BF16 *>(x.attention->cudaData);
+            DsaOutputWriter32 writer{packed};
+            void *args[] = {&tail, &query, &sink, &output, &writer};
+            fastllm::AssertInFastLLM(cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(DsaSelectGather),
+                dim3(rows, 8), 256, args, sizeof(naive_dsa_gather_sm90::Storage<8, 128, true>), cudaStreamPerThread) == cudaSuccess,
+                "DSA selection/attention cooperative launch failed.");
+            return true;
+        }
+    }
     if (x.capacity <= 16384)
         select<<<rows, 256, sortBytes>>>(index);
     else
         LaunchBatchDecodeIndexerTopK(index, rows, x.capacity);
-    attentionKernel<<<dim3(rows, 4), 512, attBytes>>>(
+    attentionKernel<<<dim3(rows, 64 / headsPerBlock), headsPerBlock * 32, attBytes>>>(
         batch, (const BF16 *)x.query->cudaData, x.sink->dims.empty() ? nullptr : (const float *)x.sink->cudaData,
         (BF16 *)x.attention->cudaData, DsaOutputWriter32{packed});
     CheckLaunch();

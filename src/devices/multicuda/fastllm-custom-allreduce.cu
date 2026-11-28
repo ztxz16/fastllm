@@ -3190,7 +3190,8 @@ bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm
     if (!lease.Acquire(state, 8192, BFLOAT16, gpu, true, a.rank) || !state.swaFusionEnabled ||
         state.devices.size() != 8)
         return false;
-    const bool replicated = indexer && !rows.empty() && !rows[0].fp8 && rows[0].keyStride == 320;
+    const bool replicated = indexer && !rows.empty() &&
+        (rows.front().keyStride == 320 || (rows.front().fp8 && rows.front().keyStride == 192 + FastllmNaiveIndexerBytes));
     const int expectedStride = ring ? 128 : (replicated ? std::min(2048, rows.empty() ? 0 : rows[0].capacity) : 2048);
     const int floatsPerRow = 1152 + 8 * expectedStride + (ring ? 0 : (expectedStride / 64) * 1024);
     // Both element offsets and scratch dimensions use signed 32-bit indexing.
@@ -3220,7 +3221,7 @@ bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm
                     local(positions, FLOAT32) && positions.Count(0) >= count && bias.dims.empty() &&
                     matrix(qkvWeight, 1856, 4096) && matrix(outWeight, 4096, 1024);
     for (const auto &r : rows)
-        eligible = eligible && r.cache && r.liveKeys && r.capacity > 0 && r.keyStride == (replicated ? 320 : 192) && !r.fp4 &&
+        eligible = eligible && r.cache && r.liveKeys && r.capacity > 0 && r.keyStride == (replicated ? rows.front().keyStride : 192) && !r.fp4 &&
                    r.key && r.value &&
                    (ring ? !r.pageLen && r.verifyOffset >= 0 && r.verifyOffset < INT_MAX - 128 : r.verifyOffset < 0);
     if (indexer) {
@@ -3236,7 +3237,7 @@ bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm
                    indexer->bias->Count(0) == 128;
         for (const auto &r : rows)
             eligible = eligible && (replicated
-                ? !r.fp8 && count <= 8 && r.capacity == rows[0].capacity && r.cache == rows[0].cache
+                ? r.fp8 == rows[0].fp8 && count <= 8 && r.capacity == rows[0].capacity && r.cache == rows[0].cache
                 : r.fp8 && r.capacity > 2048 && r.pageLen >= 8 && r.pageLen % 8 == 0 &&
                     ((r.capacity + r.pageLen - 1) / r.pageLen) * (r.pageLen / 8) <= hopper_verify::ShardWidth);
     }
@@ -3256,16 +3257,18 @@ bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm
         ? hopper_verify::WideLayer<true, true, 4> : hopper_verify::WideLayer<true, false, 4>;
     const auto replicatedFront = !rows.empty() && rows.front().capacity <= 2048
         ? hopper_verify::ReplicatedProjection<true> : hopper_verify::ReplicatedProjection<false>;
+    const bool fp8Ring = ring && !rows.empty() && rows.front().fp8;
+    const auto qkvStage = fp8Ring ? hopper_verify::SwaQkv<true> : hopper_verify::SwaQkv<false>;
     bool splitRing = eligible && ring && count <= 8 && routerWeight &&
         state.taggedPeer && state.taggedPeer->CanUse(count * 4096) &&
         !(reinterpret_cast<uintptr_t>(qkvWeight.extraCudaData[0]) & 15) &&
-        std::all_of(rows.begin(), rows.end(), [](const auto &r) { return !r.fp8; });
-    if (splitRing && cudaFuncSetAttribute(hopper_verify::SwaQkv, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        std::all_of(rows.begin(), rows.end(), [&](const auto &r) { return r.fp8 == fp8Ring; });
+    if (splitRing && cudaFuncSetAttribute(qkvStage, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          hopper_verify::QkvStageBytes) != cudaSuccess) {
         cudaGetLastError();
         splitRing = false;
     }
-    if (splitRing) kernel = hopper_verify::SwaPackedOutput;
+    if (splitRing) kernel = fp8Ring ? hopper_verify::SwaPackedOutput<true> : hopper_verify::SwaPackedOutput<false>;
     if (feature) {
         eligible = eligible && ring && local(*feature, BFLOAT16) && feature->dims == hidden.dims;
         for (const auto *data : std::initializer_list<const Data *>{&input, &hidden, &normed, &projected, &q,
@@ -3276,8 +3279,9 @@ bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm
     size_t indexBytes = 0;
     if (replicated) {
         kernel = routerWeight ? hopper_verify::ReplicatedOutput<true> : hopper_verify::ReplicatedOutput<false>;
-        a.indexCapacity = rows.empty() ? 0 : rows[0].capacity;
-        eligible = eligible && FastllmSm90DsaSelectConfig(gpu, count, a.indexCapacity, selectGrid, indexBytes) &&
+        a.indexCapacity = rows.front().capacity;
+        a.indexKeyStride = rows.front().keyStride;
+        eligible = eligible && FastllmSm90DsaSelectConfig(gpu, count, a.indexCapacity, rows.front().fp8, selectGrid, indexBytes) &&
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&frontActive, replicatedFront,
                 hopper_verify::Threads, 0) == cudaSuccess && frontActive > 0;
     }
@@ -3418,12 +3422,16 @@ bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm
         status = cudaMemcpyAsync(feature->cudaData, hidden.cudaData, size_t(count) * 4096 * sizeof(__nv_bfloat16),
                                  cudaMemcpyDeviceToDevice, cudaStreamPerThread);
     if (splitRing) {
-        status = fastllm::cuda_launch::LaunchProgrammatic<hopper_verify::SwaPrepare>(
-            8, hopper_verify::Threads, 0, cudaStreamPerThread, a,
-            feature ? static_cast<__nv_bfloat16 *>(feature->cudaData) : nullptr);
-        if (status == cudaSuccess)
-            status = fastllm::cuda_launch::LaunchProgrammatic<hopper_verify::SwaQkv>(hopper_verify::QkvTiles,
-                hopper_verify::Threads, hopper_verify::QkvStageBytes, cudaStreamPerThread, a);
+        auto launchStages = [&](auto format) {
+            constexpr bool fp8 = decltype(format)::value;
+            auto result = fastllm::cuda_launch::LaunchProgrammatic<hopper_verify::SwaPrepare<fp8>>(
+                8, hopper_verify::Threads, 0, cudaStreamPerThread, a,
+                feature ? static_cast<__nv_bfloat16 *>(feature->cudaData) : nullptr);
+            if (result != cudaSuccess) return result;
+            return fastllm::cuda_launch::LaunchProgrammatic<hopper_verify::SwaQkv<fp8>>(
+                hopper_verify::QkvTiles, hopper_verify::Threads, hopper_verify::QkvStageBytes, cudaStreamPerThread, a);
+        };
+        status = fp8Ring ? launchStages(std::true_type{}) : launchStages(std::false_type{});
     } else if (replicated) {
         status = cudaLaunchCooperativeKernel((const void *)replicatedFront,
             std::min(frontActive * sm, hopper_verify::QkvTiles + 137), hopper_verify::Threads,
@@ -4865,12 +4873,13 @@ static bool RunProjectedVerifyAttention(const FastllmNaiveVerifyAttentionInput &
         c.heads != 64 || c.headDim != 192 || c.valueDim != 128 || c.rotaryDim != 64) return false;
     const auto &cache = x.caches.front();
     if (!cache.key || !cache.value || !cache.cache) return false;
+    const bool fp8Dsa = hopper && cache.key->dataType == fastllm::FP8_E4M3;
     if (x.sliding) {
         if (c.kvHeads != 8 || c.window != 128) return false;
     } else {
 #ifdef FASTLLM_ENABLE_NAIVE_DP_VERIFY
         if (c.kvHeads != 4 || x.indexHeads != 16 || x.indexDim != 128 || x.topK != 2048 ||
-            !x.fp8Query || x.fp8IndexerCache || x.capacity <= (staged ? 2048 : 0) || x.capacity > 65536 ||
+            !x.fp8Query || x.fp8IndexerCache || x.capacity <= ((staged || fp8Dsa) ? 2048 : 0) || x.capacity > 65536 ||
             (FastllmCudaRuntimeArch() != 90 && x.capacity <= 8192)) return false;
 #else
         return false;
@@ -4898,7 +4907,7 @@ static bool RunProjectedVerifyAttention(const FastllmNaiveVerifyAttentionInput &
             c.heads, c.kvHeads, x.theta, x.valueScale, packed, *x.attention, overlap && projection->projectPdl != nullptr,
             x.requests.data(), owners);
 #ifdef FASTLLM_ENABLE_NAIVE_DP_VERIFY
-    else if (hopper && (staged || (owners > 1 && !pair) || cache.key->dataType == fastllm::FP8_E4M3))
+    else if (staged || fp8Dsa || (hopper && owners > 1 && !pair))
         ready = FastllmCudaSm90VerifyDsaBatch(x, packed);
     else
         ready = FastllmCudaTryDpDSAVerify(*x.normed, *x.qkv, *x.indexKeyWeight, *x.indexQueryWeight,

@@ -28,7 +28,7 @@ __device__ __forceinline__ void LoadStagedKey(const Row &r,int first,int n,int t
 // Reuse the released K tile with a 17-float pitch. Every key retains
 // its original ordered sixteen-head FP32 FMA sequence.
 __device__ __forceinline__ int SharedHeadOffset(int row, int head) { return row * 17 + head; }
-template<int Queries = 1, class ScoreBatch = Batch>
+template<int Queries = 1, class ScoreBatch = Batch, bool PackedQueries = false>
 __global__ __launch_bounds__(128, Queries == 4 ? 6 : Queries == 2 ? 8 : 10)
 void HopperScoresSharedHead(const BF16 *weights,ScoreBatch batch) {
     static_assert(Queries == 1 || Queries == 2 || Queries == 4);
@@ -53,9 +53,16 @@ void HopperScoresSharedHead(const BF16 *weights,ScoreBatch batch) {
     for(int q=0;q<Queries;++q) {
         const auto &row=batch.rows[blockIdx.y*Queries+q];
         const bool live=ends[q]>begin;
-        for(int i=t;i<kHeads*kIndexerDim;i+=Threads)
-            qs[q][i/kIndexerDim][i%kIndexerDim]=live?
-                __nv_cvt_float_to_fp8((float)row.query[i],__NV_SATFINITE,__NV_E4M3):0;
+        if constexpr (PackedQueries) {
+            for (int i=t; i<kHeads*kIndexerDim/16; i+=Threads) {
+                const auto *src=reinterpret_cast<const uint8_t *>(row.query)+i*16;
+                LoadScoreVector<false>(&qs[q][i/(kIndexerDim/16)][i%(kIndexerDim/16)*16],src,live);
+            }
+        } else {
+            for(int i=t;i<kHeads*kIndexerDim;i+=Threads)
+                qs[q][i/kIndexerDim][i%kIndexerDim]=live?
+                    __nv_cvt_float_to_fp8((float)row.query[i],__NV_SATFINITE,__NV_E4M3):0;
+        }
         if(t<kHeads){scales[q][t]=live?row.scale[t]:0.f;weightsF[q][t]=(float)weights[row.sequence*kHeads+t];}
     }
     LoadStagedKey(r,first,n,t,&buffers[0][0][0]);

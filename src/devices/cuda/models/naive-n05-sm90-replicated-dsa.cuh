@@ -99,7 +99,7 @@ struct Verify {
 
 // Two warp groups cover the 128 Indexer heads of an eight-row verification.
 // Keep their Q tile resident while the CTA traverses successive pages.
-__device__ void ScoreTiles(const Verify &v) {
+template<bool Fp8> __device__ void ScoreTiles(const Verify &v) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
     using namespace naive_indexer;
     constexpr int M = 8 * 16;
@@ -113,10 +113,15 @@ __device__ void ScoreTiles(const Verify &v) {
     const int firstLength = __shfl_sync(0xffffffffu, length, t / 64);
     const int secondLength = __shfl_sync(0xffffffffu, length, 4 + t / 64);
     if (blockIdx.x * 64 >= longest) return;
-    for (int i = t; i < M * 16; i += 256) {
-        const int head = i / 16, d = i % 16 * 8;
-        const BF *src = v.index + min(head / 16, v.rows - 1) * 2192 + head % 16 * 128 + d;
-        naive_dsa_decode::Copy<true>(sq + offset(head, d, M), src, head / 16 < v.rows);
+    constexpr int chunk = Fp8 ? 16 : 8;
+    constexpr int vectors = 128 / chunk;
+    for (int i = t; i < M * vectors; i += 256) {
+        const int head = i / vectors, d = i % vectors * chunk;
+        const BF *src = v.index + min(head / 16, v.rows - 1) * 2192 + head % 16 * 128;
+        if constexpr (Fp8)
+            naive_dsa_decode::Copy<true>(reinterpret_cast<uint8_t *>(sq) + native_fp8::storageOffset(head, d),
+                reinterpret_cast<const uint8_t *>(src) + d, head / 16 < v.rows);
+        else naive_dsa_decode::Copy<true>(sq + offset(head, d, M), src + d, head / 16 < v.rows);
     }
     if (t < M) {
         sc[t] = t / 16 < v.rows ? v.scales[t] : 0.f;
@@ -127,12 +132,16 @@ __device__ void ScoreTiles(const Verify &v) {
     auto loadKeys = [&](int first, BF *dst) {
         const bool fullPageTile = longest - first >= 64 && r.pageLen > 0 && r.pageLen % 64 == 0;
         const int base = fullPageTile ? FastllmNaivePhysicalRow(r, first) : 0;
-        for (int i = t; i < 64 * 16; i += 256) {
-            const int token = first + i / 16, d = i % 16 * 8;
-            const int physical = fullPageTile ? base + i / 16
+        for (int i = t; i < 64 * vectors; i += 256) {
+            const int token = first + i / vectors, d = i % vectors * chunk;
+            const int physical = fullPageTile ? base + i / vectors
                                               : FastllmNaivePhysicalRow(r, min(token, longest - 1));
-            const BF *src = static_cast<const BF *>(r.key) + size_t(physical) * r.keyStride + 192 + d;
-            naive_dsa_decode::Copy<true>(dst + offset(i / 16, d, 64), src, token < longest);
+            const size_t element = size_t(physical) * r.keyStride + 192 + d;
+            if constexpr (Fp8)
+                naive_dsa_decode::Copy<true>(reinterpret_cast<uint8_t *>(dst) + native_fp8::storageOffset(i / vectors, d),
+                    static_cast<const uint8_t *>(r.key) + element, token < longest);
+            else naive_dsa_decode::Copy<true>(dst + offset(i / vectors, d, 64),
+                    static_cast<const BF *>(r.key) + element, token < longest);
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
@@ -147,8 +156,12 @@ __device__ void ScoreTiles(const Verify &v) {
         asm volatile("fence.proxy.async.shared::cta; wgmma.fence.sync.aligned;" ::: "memory");
         float dot[32]{};
 #pragma unroll
-        for (int d = 0; d < 128; d += 16)
-            mma(dot, descriptor(sq + offset(t / 128 * 64, d, M)), descriptor(sk + phase * 64 * 128 + offset(0, d, 64)));
+        for (int d = 0; d < 128; d += Fp8 ? 32 : 16) {
+            if constexpr (Fp8) {
+                native_fp8::mmaFp8(dot, native_fp8::descriptor(reinterpret_cast<uint8_t *>(sq) + native_fp8::storageOffset(t / 128 * 64, d)),
+                    native_fp8::descriptor(reinterpret_cast<uint8_t *>(sk + phase * 64 * 128) + native_fp8::storageOffset(0, d)));
+            } else mma(dot, descriptor(sq + offset(t / 128 * 64, d, M)), descriptor(sk + phase * 64 * 128 + offset(0, d, 64)));
+        }
         asm volatile("wgmma.commit_group.sync.aligned; wgmma.wait_group.sync.aligned 0;" ::: "memory");
 #pragma unroll
         for (int n = 0; n < 8; ++n)
@@ -167,6 +180,12 @@ __device__ void ScoreTiles(const Verify &v) {
             for (int h = 0; h < 16; ++h) {
                 const int m = row * 16 + h;
                 sum = fmaf(fmaxf(partial[m * 64 + (col ^ ((m & 7) * 8))] * sc[m], 0.f), weights[m], sum);
+            }
+            if constexpr (Fp8) {
+                if (r.keyStride == 192 + FastllmNaiveIndexerBytes) {
+                    const size_t at = size_t(FastllmNaivePhysicalRow(r, first + col)) * r.keyStride + 192 + 128;
+                    sum *= *reinterpret_cast<const float *>(static_cast<const uint8_t *>(r.key) + at);
+                }
             }
             v.scores[size_t(row) * r.capacity + first + col] = naive_topk::OrderedScoreBits(sum);
         }
@@ -507,10 +526,10 @@ __device__ void SelectPartitioned(const Verify &v) {
     }
 }
 
-__global__ __launch_bounds__(256, 1) void SelectAttention(const __grid_constant__ Verify v) {
+template<bool Fp8> __global__ __launch_bounds__(256, 1) void SelectAttention(const __grid_constant__ Verify v) {
     const int index = blockIdx.x;
     if (v.binding[0].indices) {
-        ScoreTiles(v);
+        ScoreTiles<Fp8>(v);
         cooperative_groups::this_grid().sync();
         SelectPartitioned(v);
     } else {
@@ -522,7 +541,7 @@ __global__ __launch_bounds__(256, 1) void SelectAttention(const __grid_constant_
     cooperative_groups::this_grid().sync();
     for (int task = index; task < v.rows * naive_dsa_split::Splits; task += gridDim.x) {
         const int row = task / naive_dsa_split::Splits;
-        naive_dsa_split::Attend(v.query, v.binding[row], v.sink, v.output, v.attention, v.completion, 8, 1, row, 0,
+        naive_dsa_split::Attend<false, PackOutput, Fp8>(v.query, v.binding[row], v.sink, v.output, v.attention, v.completion, 8, 1, row, 0,
                                 task % naive_dsa_split::Splits, v.pack);
         __syncthreads();
     }
@@ -545,17 +564,19 @@ struct ScratchLayout {
 } // namespace naive_sm90_dsa
 } // namespace
 
-bool FastllmSm90DsaSelectConfig(int device, int rows, int capacity, int &grid, size_t &bytes) {
+bool FastllmSm90DsaSelectConfig(int device, int rows, int capacity, bool fp8, int &grid, size_t &bytes) {
     using namespace naive_sm90_dsa;
     if (rows < 1 || rows > 8 || capacity < 1) return false;
-    static thread_local std::unordered_map<int, int> resident;
+    static thread_local std::unordered_map<int, int> configs[2];
+    auto &resident = configs[fp8];
+    auto kernel = fp8 ? SelectAttention<true> : SelectAttention<false>;
     auto it = resident.find(device);
     if (it == resident.end()) {
         if (FastllmCudaGraphIsCapturingFast()) return false;
         int blocks = 0, sm = 0;
-        if (cudaFuncSetAttribute(SelectAttention, cudaFuncAttributeMaxDynamicSharedMemorySize, Shared) !=
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Shared) !=
                 cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, SelectAttention, 256, Shared) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, 256, Shared) != cudaSuccess ||
             cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -597,6 +618,6 @@ cudaError_t FastllmSm90DsaSelectAttention(const std::vector<FastllmNaiveDSARow> 
         v.binding[row].selectedCount = cap > 2048 ? 2048 : 0;
     }
     void *args[] = {&v};
-    return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(SelectAttention), grid, 256, args, Shared,
+    return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(rows.front().fp8 ? SelectAttention<true> : SelectAttention<false>), grid, 256, args, Shared,
                                        cudaStreamPerThread);
 }
