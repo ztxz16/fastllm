@@ -98,6 +98,12 @@ bool FastllmCudaMimoEp8MegaOwnsPackedWeights(int device) {
     return FastllmCudaMimoEp8BuiltinMegaOwnsPackedWeights(device);
 }
 
+void FastllmCudaPrepareMimoEp8Verify(FastllmCudaMimoEp8Mega &state, int maxRows) {
+#if defined(FASTLLM_ENABLE_MIMO_EP8_MEGA) && !defined(_WIN32) && !defined(USE_ROCM)
+    if (state.builtin) PrepareWideVerify(*state.builtin, maxRows);
+#endif
+}
+
 void FastllmCudaPrepareMimoEp8Mega(FastllmCudaMimoEp8Mega &state, int maxRows) {
     if (!state.native || maxRows <= state.preparedRows) return;
     int capacity = 1;

@@ -43,9 +43,21 @@ struct DraftVocabShard {
     Data &weight, &staging, &logits;
     Data *owner; // Optional pitched destination shared by all vocabulary shards.
 };
+// A run of an owner's equally long hidden prefixes in the packed head input.
+struct DraftHiddenRun {
+    const void *source;
+    int first, stride, rows, count;
+};
+struct DraftHiddenRuns {
+    DraftHiddenRun runs[32];
+    int count = 0, longest = 0;
+};
+DraftHiddenRuns PlanCudaDraftHiddenGather(const std::vector<std::vector<int>> &rankRequests,
+    const std::vector<int> &limits, const std::vector<int> &offsets, const std::vector<const void *> &sources, int hidden);
+bool TryCudaGatherDraftHidden(const DraftHiddenRuns &runs, int block, int hidden, void *destination);
 void ProjectCudaDraftHeadShard(const DraftVocabShard &shard, const Data &local, int hidden,
     const std::vector<const void *> &sources, const std::vector<int> &rowOffsets,
-    const std::vector<std::size_t> &bytes);
+    const std::vector<std::size_t> &bytes, const DraftHiddenRuns &runs, int block);
 
 struct DraftProjectedHead {
     const Data &base, &embedding, &projection;

@@ -43,6 +43,17 @@ template<int BM> struct Tile {
 static_assert(Tile<16>::STAGES == 11 && Tile<32>::STAGES == 10);
 thread_local std::string error;
 void check(cudaError_t s) { if (s != cudaSuccess) throw std::runtime_error(cudaGetErrorString(s)); }
+template<typename Kernel>
+bool configureOptionalKernel(Kernel kernel, int sharedBytes) {
+    const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sharedBytes);
+    if (status == cudaErrorInvalidValue || status == cudaErrorInvalidDeviceFunction ||
+        status == cudaErrorNoKernelImageForDevice) {
+        cudaGetLastError();
+        return false;
+    }
+    check(status);
+    return true;
+}
 void *allocate(size_t bytes) { void *p=nullptr; check(cudaMalloc(&p,bytes)); return p; }
 using Desc=cute::TmaDescriptor;
 void descriptor(Desc &out, CUtensorMapDataType type, void *p, int rank,
@@ -182,6 +193,19 @@ template<int R> struct Mega {
             desc2(a2,buffer.l2_token_buffer.base,I,ring,BK,BM/2,1,128);
         }
     };
+    struct BoundArena {
+        void *base = nullptr;
+        ActivationMaps maps;
+        Desc s1, s2;
+        template<int BM, int Capacity> void bind(void *w) {
+            using G = Geometry<R,Capacity,BM>;
+            auto b = G::buffer(w);
+            maps.template bind<BM>(b,G::ring);
+            desc2(s1,b.l1_sf_buffer.base,G::sfRing,H/128,Tile<BM>::SF_M,1,4,0);
+            desc2(s2,b.l2_sf_buffer.base,G::sfRing,I/128,Tile<BM>::SF_M,1,4,0);
+            base = w;
+        }
+    };
     struct PrefillPlan;
     struct Layer:LayerBase {
         Layer():LayerBase{R} {}
@@ -190,9 +214,9 @@ template<int R> struct Mega {
         void *workspace=nullptr,*gate=nullptr,*down=nullptr,*gateSf=nullptr,*downSf=nullptr;
         uint8_t *domains=nullptr;
         std::array<int64_t,R> peers{};
-        ActivationMaps smallMaps, batchMaps, wideMaps, prefillMaps;
-        Desc s1,w1,ws1,s2,w2,ws2,preS1,preS2;
-        void *prefillBase=nullptr;
+        ActivationMaps smallMaps, batchMaps, wideMaps;
+        BoundArena prefillArena;
+        Desc s1,w1,ws1,s2,w2,ws2;
         const PrefillPlan *preparedPrefill=nullptr;
         ~Layer() {
             int previous=0; cudaGetDevice(&previous);
@@ -266,13 +290,7 @@ template<int R> struct Mega {
             check(cudaFuncSetAttribute(selectKernel<16>(mxfp4),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<16>::SMEM));
             check(cudaFuncSetAttribute(selectKernel<32>(mxfp4),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<32>::SMEM));
             if constexpr (R == 1 || R == 8) {
-                if (mxfp4) {
-                    const auto status = cudaFuncSetAttribute(verifyKernel(),
-                        cudaFuncAttributeMaxDynamicSharedMemorySize, Tile<16>::SMEM);
-                    if (status == cudaErrorInvalidValue || status == cudaErrorInvalidDeviceFunction ||
-                        status == cudaErrorNoKernelImageForDevice) cudaGetLastError();
-                    else { check(status); l->verifyReady = true; }
-                }
+                if (mxfp4) l->verifyReady = configureOptionalKernel(verifyKernel(), Tile<16>::SMEM);
             }
             return l.release();
         } catch (const std::exception &e) { error=e.what(); return nullptr; }
@@ -283,7 +301,7 @@ template<int R> struct Mega {
         size_t bytes;
         bool (*bind)(Layer &, void *);
         int (*launch)(void *, const void *, void *, const int32_t *, const float *,
-                      int, const int *, const void *const *);
+                      int, const int *, const void *const *, const BoundArena *);
     };
     template<int BM,int Capacity>
     static PrefillPlan makePrefillPlan(int smallerCapacity) {
@@ -313,19 +331,9 @@ template<int R> struct Mega {
     static bool bindPrefill(Layer &l, void *workspace) {
         using G=Geometry<R,Capacity,BM>;
         auto b=G::buffer(workspace);
-        if (l.prefillBase!=workspace || !l.preparedPrefill || l.preparedPrefill->capacity!=Capacity) {
-            auto status=cudaFuncSetAttribute(selectKernel<BM,Capacity>(l.mxfp4),
-                cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<BM>::SMEM);
-            if (status==cudaErrorInvalidValue || status==cudaErrorInvalidDeviceFunction ||
-                    status==cudaErrorNoKernelImageForDevice) {
-                cudaGetLastError();
-                return false;
-            }
-            check(status);
-            l.prefillMaps.template bind<BM>(b,G::ring);
-            desc2(l.preS1,b.l1_sf_buffer.base,G::sfRing,H/128,Tile<BM>::SF_M,1,4,0);
-            desc2(l.preS2,b.l2_sf_buffer.base,G::sfRing,I/128,Tile<BM>::SF_M,1,4,0);
-            l.prefillBase=workspace;
+        if (l.prefillArena.base!=workspace || !l.preparedPrefill || l.preparedPrefill->capacity!=Capacity) {
+            if (!configureOptionalKernel(selectKernel<BM,Capacity>(l.mxfp4), Tile<BM>::SMEM)) return false;
+            l.prefillArena.template bind<BM,Capacity>(workspace);
         }
         // Router activations overwrite the borrowed control words between layers.
         // The caller publishes an event after this reset on every EP rank.
@@ -342,7 +350,7 @@ template<int R> struct Mega {
             return plan->capacity;
         } catch (const std::exception &e) { error=e.what(); return -1; }
     }
-    template<int BM=16,int Capacity=CAP,bool SingleVerify=false> static int run(void *p,const void *x,void *y,const int32_t *idx,const float *scores,int rows,const int *live,const void *const *peers=nullptr) {
+    template<int BM=16,int Capacity=CAP,bool SingleVerify=false> static int run(void *p,const void *x,void *y,const int32_t *idx,const float *scores,int rows,const int *live,const void *const *peers=nullptr,const BoundArena *wide=nullptr) {
         try {
             if (!p || !x || !y || !idx || !scores || rows<0 || rows>Geometry<R,Capacity,BM>::rows)
                 throw std::runtime_error("Invalid Blackwell MegaMoE pointers/row count");
@@ -350,7 +358,8 @@ template<int R> struct Mega {
             if (device!=l.device) throw std::runtime_error("MegaMoE device mismatch");
             using G=Geometry<R,Capacity,BM>;
             constexpr bool prefill = Capacity!=CAP;
-            auto b=G::buffer(prefill ? l.prefillBase : l.workspace);
+            const auto &arena = wide ? *wide : l.prefillArena;
+            auto b=G::buffer(prefill ? arena.base : l.workspace);
             auto addresses=l.peers;
             if (prefill) for (int r=0;r<R;++r) addresses[r]=reinterpret_cast<int64_t>(peers[r]);
             auto stream=cudaStreamPerThread;
@@ -368,13 +377,13 @@ template<int R> struct Mega {
                 config.numAttrs=2;
             }
             const auto &maps = [&]() -> const ActivationMaps & {
-                if constexpr (prefill) return l.prefillMaps;
+                if constexpr (prefill) return arena.maps;
                 if constexpr (BM == 128) return l.wideMaps;
                 if constexpr (BM == 32) return l.batchMaps;
                 return l.smallMaps;
             }();
-            const auto &s1=prefill ? l.preS1 : l.s1;
-            const auto &s2=prefill ? l.preS2 : l.s2;
+            const auto &s1=prefill ? arena.s1 : l.s1;
+            const auto &s2=prefill ? arena.s2 : l.s2;
             auto launch = [&](auto kernel, auto input) {
                 return cudaLaunchKernelEx(&config,kernel,y,(int *)nullptr,(uint32_t)rows,
                     dg::layout::SymBuffer<R>(addresses,l.rank),
@@ -393,9 +402,67 @@ template<int R> struct Mega {
             const int32_t *idx,const float *scores,int rows) {
         const auto *plan=static_cast<Layer *>(p)->preparedPrefill;
         if (!plan) { error="Unprepared Blackwell MegaMoE prefill"; return 0; }
-        return plan->launch(p,x,y,idx,scores,rows,nullptr,peers);
+        return plan->launch(p,x,y,idx,scores,rows,nullptr,peers,nullptr);
     }
 };
+}
+namespace {
+constexpr int WideRows = 2048, WideTile = 192;
+struct WideVerify {
+    std::array<int,8> devices{};
+    std::array<Mega<8>::BoundArena,8> arenas{};
+    std::array<const void *,8> peers{};
+    ~WideVerify() {
+        int previous;
+        if (cudaGetDevice(&previous) != cudaSuccess) return;
+        for (int r = 0; r < 8; ++r) if (peers[r]) {
+            cudaSetDevice(devices[r]); cudaFree(const_cast<void *>(peers[r]));
+        }
+        cudaSetDevice(previous);
+    }
+};
+}
+extern "C" void *fastllm_sm100_mega_moe_create_wide(void *p,const int *devices,int ranks,int *capacity) {
+    *capacity = 0;
+    if (!p || !devices || ranks != 8 || static_cast<LayerBase *>(p)->ranks != ranks) return nullptr;
+    const auto &layer = *static_cast<Mega<8>::Layer *>(p);
+    const auto bytes = Geometry<8,WideRows,WideTile>::buffer(nullptr).get_num_bytes();
+    int previous;
+    if (cudaGetDevice(&previous) != cudaSuccess) return nullptr;
+    struct Restore { int device; ~Restore() { cudaSetDevice(device); } } restore{previous};
+    try {
+        auto group = std::make_unique<WideVerify>();
+        for (int r = 0; r < ranks; ++r) {
+            check(cudaSetDevice(devices[r]));
+            if (!configureOptionalKernel(Mega<8>::selectKernel<WideTile,WideRows>(layer.mxfp4),
+                                         Tile<WideTile>::SMEM)) return nullptr;
+            void *w = nullptr;
+            auto status = cudaMalloc(&w, bytes);
+            if (status == cudaErrorMemoryAllocation) {
+                cudaGetLastError();
+                return nullptr;
+            }
+            check(status);
+            group->devices[r] = devices[r]; group->peers[r] = w;
+            group->arenas[r].bind<WideTile,WideRows>(w);
+            check(cudaMemsetAsync(w,0,Geometry<8,WideRows,WideTile>::buffer(w).workspace.get_num_bytes(),cudaStreamPerThread));
+            check(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+        *capacity = WideRows;
+        return group.release();
+    } catch (const std::exception &e) {
+        error = e.what();
+        *capacity = -1;
+        return nullptr;
+    }
+}
+extern "C" void fastllm_sm100_mega_moe_destroy_wide(void *plan) { delete static_cast<WideVerify *>(plan); }
+extern "C" int fastllm_sm100_mega_moe_run_wide(void *p,void *plan,const void *x,void *y,
+        const int32_t *i,const float *s,int rows,const int *live) {
+    auto *g = static_cast<WideVerify *>(plan);
+    if (!g || !p || static_cast<LayerBase *>(p)->ranks != 8) return 0;
+    auto &l = *static_cast<Mega<8>::Layer *>(p);
+    return Mega<8>::run<WideTile,WideRows>(p,x,y,i,s,rows,live,g->peers.data(),&g->arenas[l.rank]);
 }
 extern "C" int fastllm_sm100_mega_moe_supported() {
     int device=-1; if (cudaGetDevice(&device)!=cudaSuccess) return 0;

@@ -18726,8 +18726,8 @@ bool FastllmCudaMtpDraftSamplerSetParameters(void *sampler, int rows,
 void FastllmCudaMtpDestroyDraftSampler(void *sampler) {
     delete static_cast<FastllmMtpSamplingWorkspace *>(sampler);
 }
-bool FastllmCudaMtpPrepareDraftReplay(void *sampler, float *deviceAnchors, int rows,
-        const float *anchors, const float *temperatures) {
+static bool PrepareMtpDraftReplay(void *sampler, float *deviceAnchors, int rows,
+        const float *anchors, const float *temperatures, const uint64_t *previewSeed) {
     if (!sampler || !deviceAnchors || !anchors || !temperatures) return false;
     auto &ws = *static_cast<FastllmMtpSamplingWorkspace *>(sampler);
     if (!ws.dedicated || rows < 1 || rows > ws.capacity) return false;
@@ -18735,7 +18735,7 @@ bool FastllmCudaMtpPrepareDraftReplay(void *sampler, float *deviceAnchors, int r
         if (!std::isfinite(temperatures[i]) || temperatures[i] <= 0) return false;
     ws.rows = rows;
     ws.needTopK = ws.needTopP = false;
-    const uint64_t seed = FastllmMtpSamplingSeed();
+    const uint64_t seed = previewSeed ? *previewSeed : FastllmMtpSamplingSeed();
     // Kernel arguments snapshot the host rows. Their lifetime is independent
     // of the caller, even when a peer GEMM is still ahead of us on the stream.
     for (int first = 0; first < rows;) {
@@ -18749,6 +18749,14 @@ bool FastllmCudaMtpPrepareDraftReplay(void *sampler, float *deviceAnchors, int r
         first += count;
     }
     return true;
+}
+bool FastllmCudaMtpPrepareDraftReplay(void *sampler, float *deviceAnchors, int rows,
+        const float *anchors, const float *temperatures) {
+    return PrepareMtpDraftReplay(sampler, deviceAnchors, rows, anchors, temperatures, nullptr);
+}
+bool FastllmCudaMtpPreviewDraftReplay(void *sampler, float *deviceAnchors, int rows,
+        const float *anchors, const float *temperatures, uint64_t seed) {
+    return PrepareMtpDraftReplay(sampler, deviceAnchors, rows, anchors, temperatures, &seed);
 }
 bool FastllmCudaMtpTryOwnerHead(void *sampler, const void *base, const void *embedding,
         const void *weight, float *ids, float *probabilities, int vocab, int steps) {

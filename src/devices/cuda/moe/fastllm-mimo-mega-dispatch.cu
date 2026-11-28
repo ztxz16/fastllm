@@ -124,6 +124,27 @@ extern "C" int fastllm_ep8_mega_moe_prepare_prefill(void *p, void *w, size_t b, 
 extern "C" int fastllm_ep8_mega_moe_run_prefill(void *p, const void *const *peers, const void *x, void *y, const int32_t *i, const float *s, int rows) {
     auto *h = handle(p); return h ? h->api->run_prefill(h->inner,peers,x,y,i,s,rows) : 0;
 }
+extern "C" void *fastllm_ep8_mega_moe_create_wide(void *p,const int *devices,int ranks,int *capacity) {
+    *capacity = 0;
+#ifdef FASTLLM_MIMO_MEGA_SM100
+    auto *h = handle(p);
+    if (h && h->api == &blackwell) return fastllm_sm100_mega_moe_create_wide(h->inner,devices,ranks,capacity);
+#endif
+    return nullptr;
+}
+extern "C" int fastllm_ep8_mega_moe_run_wide(void *p,void *plan,const void *x,void *y,
+        const int32_t *i,const float *s,int rows,const int *live) {
+#ifdef FASTLLM_MIMO_MEGA_SM100
+    auto *h = handle(p);
+    if (h && h->api == &blackwell) return fastllm_sm100_mega_moe_run_wide(h->inner,plan,x,y,i,s,rows,live);
+#endif
+    return 0;
+}
+extern "C" void fastllm_ep8_mega_moe_destroy_wide(void *plan) {
+#ifdef FASTLLM_MIMO_MEGA_SM100
+    fastllm_sm100_mega_moe_destroy_wide(plan);
+#endif
+}
 extern "C" void fastllm_ep8_mega_moe_destroy(void *p) {
     if (!p) return;
     std::unique_ptr<Handle> h(handle(p)); h->api->destroy(h->inner);

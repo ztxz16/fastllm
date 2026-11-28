@@ -1,4 +1,5 @@
 #include <numeric>
+#include "devices/cuda/naive-n05-draft-backend.h"
 #include "devices/cuda/fastllm-cuda-graph-api.cuh"
 #include "devices/cuda/naive-n05-swa-settings.h"
 #include "devices/cuda/naive-n05-verify-groups.cuh"
@@ -9698,17 +9699,47 @@ __global__ void LogitsTopKFinish(const float2 *partial, float2 *output, int bloc
     }
 }
 struct DraftHiddenInputs { const BF16 *ptr[32]; };
-struct DraftRowIndices { int row[256]; };
-template <typename Unit>
-__global__ void DraftConcatRows(DraftHiddenInputs inputs, DraftRowIndices indices,
-        Unit *output, int width, int layers, int first) {
+struct DraftRowIndices {
+    int row[256];
+    __device__ int operator()(int i) const { return row[i]; }
+};
+struct DraftRowSpan {
+    int first, group, stride, offset;
+    __device__ int operator()(int i) const {
+        i += offset;
+        return first + (i / group) * stride + i % group;
+    }
+};
+__global__ void GatherDraftHiddenRuns(fastllm::DraftHiddenRuns runs, uint4 *destination, int block, int width) {
+    const auto &run = runs.runs[blockIdx.z];
+    if (blockIdx.y >= run.count) return;
+    const size_t words = size_t(run.rows) * width;
+    const auto *source = static_cast<const uint4 *>(run.source) + size_t(blockIdx.y) * block * width;
+    auto *out = destination + (size_t(run.first) + size_t(blockIdx.y) * run.stride) * width;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < words; i += size_t(gridDim.x) * blockDim.x)
+        out[i] = source[i];
+}
+template <typename Unit, typename Rows>
+__global__ void DraftConcatRows(DraftHiddenInputs inputs, Rows indices,
+        Unit *output, int width, int layers) {
     const size_t column = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (column >= width) return;
     const int row = blockIdx.z, layer = blockIdx.y;
     const auto *source = reinterpret_cast<const Unit *>(inputs.ptr[layer]);
     output[(size_t(row) * layers + layer) * width + column] =
-        source[size_t(first < 0 ? indices.row[row] : first + row) * width + column];
+        source[size_t(indices(row)) * width + column];
 }
+}
+
+bool fastllm::TryCudaGatherDraftHidden(const DraftHiddenRuns &runs, int block, int hidden, void *destination) {
+    if (!runs.count || runs.longest > 65535 || hidden % 8 || reinterpret_cast<uintptr_t>(destination) % 16)
+        return false;
+    for (int i = 0; i < runs.count; ++i)
+        if (reinterpret_cast<uintptr_t>(runs.runs[i].source) % 16) return false;
+    GatherDraftHiddenRuns<<<dim3(4, runs.longest, runs.count), 256, 0, cudaStreamPerThread>>>(
+        runs, static_cast<uint4 *>(destination), block, hidden / 8);
+    CheckLaunch();
+    return true;
 }
 
 // Shared by sharded selection and the verifier's full-vocabulary Top-1.
@@ -9844,20 +9875,41 @@ static bool ConcatDraftRows(const std::vector<const fastllm::Data *> &inputs,
     } else Output(output, fastllm::BFLOAT16, {1, count, columnsOut});
     vectorized &= reinterpret_cast<uintptr_t>(output.cudaData) % 16 == 0;
     const int columns = vectorized ? width / 8 : width;
-    for (int first = 0; first < count;) {
-        DraftRowIndices indices{};
-        const int n = std::min(count - first, selected.empty() ? 65535 : int(sizeof(indices.row) / sizeof(int)));
-        if (!selected.empty()) std::copy_n(selected.data() + first, n, indices.row);
-        auto *dst = static_cast<BF16 *>(output.cudaData) + size_t(first) * width * inputs.size();
+    // Stable owner layouts are contiguous groups of steps at a fixed stride.
+    // Verify the complete selection before replacing its explicit row indices.
+    DraftRowSpan span{0, 1, 1, 0};
+    bool regular = selected.empty();
+    if (!regular && count > 256) {
+        span.first = selected.front();
+        while (span.group < count && selected[span.group] - span.first == span.group) ++span.group;
+        span.stride = span.group == count ? span.group : selected[span.group] - span.first;
+        regular = span.stride >= span.group;
+        for (int row = span.group; regular && row < count; ++row)
+            regular = selected[row] == int64_t(span.first) + int64_t(row / span.group) * span.stride + row % span.group;
+    }
+    auto launch = [&](auto indices, int first, int n) {
+        auto *dst = static_cast<BF16 *>(output.cudaData) + size_t(first) * columnsOut;
         dim3 grid((unsigned(columns) + 255) / 256, inputs.size(), n);
         if (vectorized)
             DraftConcatRows<<<grid, 256, 0, cudaStreamPerThread>>>(pointers, indices,
-                reinterpret_cast<uint4 *>(dst), columns, int(inputs.size()), selected.empty() ? first : -1);
+                reinterpret_cast<uint4 *>(dst), columns, int(inputs.size()));
         else
-            DraftConcatRows<<<grid, 256, 0, cudaStreamPerThread>>>(pointers, indices,
-                dst, columns, int(inputs.size()), selected.empty() ? first : -1);
+            DraftConcatRows<<<grid, 256, 0, cudaStreamPerThread>>>(pointers, indices, dst, columns, int(inputs.size()));
         CheckLaunch();
-        first += n;
+    };
+    for (int first = 0; first < count;) {
+        if (regular) {
+            const int n = std::min(count - first, 65535);
+            span.offset = first;
+            launch(span, first, n);
+            first += n;
+        } else {
+            DraftRowIndices indices{};
+            const int n = std::min(count - first, int(sizeof(indices.row) / sizeof(int)));
+            std::copy_n(selected.data() + first, n, indices.row);
+            launch(indices, first, n);
+            first += n;
+        }
     }
     return true;
 }

@@ -302,6 +302,18 @@ struct NaiveN05FlashModel::DraftWorkspace {
         std::vector<Slot> slots;
         std::shared_ptr<DraftWorkspace> bucket;
         bool consumed = false;
+        void *previewExec = nullptr;
+        uint64_t previewSeed = 0;
+        std::vector<float> previewTemperatures;
+        bool ConsumeHead(void *exec, const std::vector<float> &temperatures) {
+            std::lock_guard<std::mutex> guard(mutex);
+            if (!consumed || !previewExec) return false;
+            const bool match = previewExec == exec && previewTemperatures == temperatures &&
+                               FastllmCudaPeekDraftSamplingSeed() == previewSeed;
+            previewExec = nullptr;
+            if (match) FastllmCudaNextDraftSamplingSeed();
+            return match;
+        }
         bool Contains(const DraftContext *ctx) const {
             return std::any_of(slots.begin(), slots.end(), [&](const Slot &s) { return s.owner.get() == ctx; });
         }
@@ -319,6 +331,7 @@ struct NaiveN05FlashModel::DraftWorkspace {
         void Join() {
             if (bucket) FastllmCudaEventSynchronize(bucket->done);
             bucket.reset();
+            previewExec = nullptr;
             slots.clear();
             consumed = false;
         }
@@ -490,7 +503,7 @@ struct NaiveN05FlashModel::DraftRound {
     std::shared_ptr<DraftWorkspace> proposalOwner;
     TargetCapture *earlyCapture = nullptr;
     std::function<void(const std::vector<TargetCapture::DraftInput> &,const std::function<void()> &)> enqueueVerification;
-    bool deferIds = false;
+    bool deferIds = false, gatheredHead = false;
     int proposalRow = -1;
     const Data &ProposalStorage() const {
 #ifdef USE_CUDA
