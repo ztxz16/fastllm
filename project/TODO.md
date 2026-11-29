@@ -24,7 +24,7 @@
 随后 TP2→TP2、Graph 关闭 / 双端 Prefix 开启的 pull 回传 15/15 exact PASS；P 各 rank 的 NCCL 增加 504 次、前缀命中增加 2 次、原生复用增加 512 Token，服务级本轮新请求 local_reused=1664；D 各 rank 的 Eager Decode 增加 161 次、NCCL 增加 3864 次。两端 Graph 捕获/回放增量均为 0，D 本轮拉取 1008 批、1290338304 字节，生成及总退出码均为 0。
 同配置 TP2→TP2 push 随后回传 15/15 exact PASS；P 各 rank 的 NCCL 增加 504 次、前缀命中增加 2 次、原生复用增加 768 Token，服务级本轮新请求 local_reused=3584；D 各 rank 的 Eager Decode 增加 161 次、NCCL 增加 3864 次。两端 Graph 捕获/回放增量均为 0，P 本轮推送 1008 批、1290338304 字节，生成及总退出码均为 0。
 以上各自约定范围均标记“验收成功”，直接列在 [PD 分离状态表](#pd-分离) 最前面；依据为用户服务器结果，本地未代跑。
-当前重点：**原计划第 6 步的普通 TP1→TP1 基础矩阵已完成：Graph 关闭/开启 × Prefix 关闭/开启 × pull/push 共 8 种组合，各 15/15 exact PASS（PD-V06/V07/V10/V11/V12/V13/V14/V15）。第 7 步：非 PD TP2 离线基线（PD-V16）及 P=[0,2]、D=[1,3]、Graph/Prefix 关闭的 TP2→TP2 pull（PD-V17）、push（PD-V18）均已通过。Graph 开启 / Prefix 关闭的非 PD TP2 基线（PD-V19）及 D Graph 开启的 TP2→TP2 pull（PD-V20）、push（PD-V21）也已通过；Graph/Prefix 均开启的非 PD TP2 基线（PD-V22）及 P/D 均开启 Prefix、P Eager / D Graph 的 TP2→TP2 pull（PD-V23）、push（PD-V24）均已通过；TP2 Eager/Prefix 非 PD 基线（PD-V25）及对应 pull（PD-V26）、push（PD-V27）均已通过。至此当前 TP2→TP2 部署的 D Graph 开关 × 双端 Prefix 开关 × pull/push 共 8 种配置各 15/15 exact PASS，P 保持 Eager；普通 DP2×TP1 的 load、Graph/Prefix 关闭配置下 pull（PD-V29）与 push（PD-V31）均已通过；普通 DP2 Graph 基线（PD-V32）及 P Eager / D Graph、Prefix 关闭的 pull（PD-V33）与 push（PD-V34）均已通过；普通 DP2 Graph/Prefix 均开启的非 PD 基线（PD-V35）及双端 Prefix 开启、P Eager / D Graph 的 pull（PD-V36）、push（PD-V37）均已由用户确认全部 PASS。普通 DP2 Eager/Prefix 非 PD 基线（PD-V38）及对应 pull（PD-V39）、push（PD-V40）均已由用户确认全部 PASS；至此当前普通 DP2×TP1、load 部署的 D Graph 开关 × 双端 Prefix 开关 × pull/push 共 8 种配置全部通过，P 保持 Eager、回传关闭。Attention DP2/EP2→Attention DP2/EP2 的 load、Eager、Prefix 关闭 pull（PD-V45）与 push（PD-V46）均已通过；对应 D Graph 开启 / Prefix 关闭的 pull（PD-V48）与 push（PD-V49）也均已通过；Graph+Prefix 非 PD 基线（PD-V50）及双端 Prefix 开启的 pull（PD-V51）、push（PD-V52）均已通过，Eager/Prefix 非 PD 基线（PD-V53）也已通过，双端 Eager/Prefix pull（PD-V54）与 push（PD-V55）均已通过；至此 Attention DP2/EP2、load、P Eager 的 D Graph 开关 × 双端 Prefix 开关 × pull/push 八种基础配置全部验收成功。普通 TP1→TP2、Eager/Prefix 关闭的 pull（PD-V56）随后通过：15/15 exact PASS，分片配对、D 双 rank 执行、释放及拉取核查通过。同配置 push（PD-V57）也已通过：15/15 exact PASS，P 推送、双目标 rank、配对、释放及模型服务不变核查通过。反向 TP2→TP1 pull（PD-V58）修正设备分配后续验通过：15/15 exact PASS，双源 rank、分片合并、Eager、释放及 D 拉取核查通过；使用在线同配置普通 TP1 对照。同配置反向 push（PD-V59）随后通过：15/15 exact PASS，双源 rank、分片合并、Eager、释放及 P 推送核查通过。普通 TP1→TP2 与 TP2→TP1、Eager/Prefix 关闭的 pull/push 四种组合均已验收成功；混合部署 P Attention DP2/EP2 → D 普通 TP1、Eager/Prefix 关闭的 pull（PD-V60）随后通过：15/15 exact PASS，双源副本、连续到分页 KV、完成释放及 D 拉取核查通过；同配置 push（PD-V61）随后通过：15/15 exact PASS，双源副本、连续到分页 KV、完成释放、P 推送及模型服务不变核查通过。普通 TP1 → Attention DP2/EP2 pull（PD-V62）原报告 13/15 exact PASS、2 FAIL；2026-11-28 改为三级接受后，两条原生贪心对照已由 Top5 接受（PD-E02），历史运行核查已由用户回传 6/6 PASS、退出码 0（PD-E03），正式请求候选证据仍待补齐。同配置 push（PD-V63）已完成：独立运行核查 6/6 PASS、退出码 0（PD-E06），生成 13/15 exact PASS、两项缺候选证据，生成及总退出码 1；不再以贪心数值或逐层定位作为接受前置，其他配置、规模与策略继续单列待验。第 8 步 Graph/Prefix 关闭的 TP1→TP1 push、pull 各 7/7 已通过；普通 TP1→Attention DP2/EP2、Eager/Prefix 关闭的 pull/push 也已由用户回传各 7/7 PASS，子组及总退出码均为 0（PD-V64/V65）；新机普通 TP1→TP2、Eager/Prefix/回传关闭的 pull/push 随后各 7/7 PASS，运行与清理核查通过，总报告 8/8 PASS（PD-V72/V73）；反向 TP2→TP1 随后也各 7/7 PASS、子组退出码 0、总报告 8/8 PASS（PD-V74/V75），至此本机 TP1↔TP2 四组合共 28 项基础生命周期通过；随后普通 TP1→DP2×TP1、load 的 pull/push 各 11/11 PASS、子组退出码 0、总报告 8/8 PASS（PD-V76/V77），4 个配对/断连场景均覆盖 D 副本 0/1，非目标副本不变、KV 全归还。反向普通 DP2×TP1→TP1 的 pull/push 随后各 11/11 PASS、子组退出码 0、总报告 8/8 PASS（PD-V78/V79），双源副本实际 Prefill、隔离与释放核查通过。随后 Attention DP2/EP2→普通 TP1 的 pull/push 各 11/11 PASS、子组退出码 0、总报告 8/8 PASS（PD-V80/V81），双源实际 Prefill、共享 EP 组身份、请求释放及正常卸载检查通过。本机 V72～V81 十组合累计 94 项生命周期通过；随后 V82/V83 D Graph 各 11/11 生命周期及运行核查通过，但共同收尾缺 D 正常卸载证据，总报告 FAIL，先核对停机路径。其他配置、并发/在途取消、超时、回传、压力、故障及性能仍待验。Attention DP/EP 前缀缓存一致性仍失败。**
+当前重点：**原计划第 6 步的普通 TP1→TP1 基础矩阵已完成：Graph 关闭/开启 × Prefix 关闭/开启 × pull/push 共 8 种组合，各 15/15 exact PASS（PD-V06/V07/V10/V11/V12/V13/V14/V15）。第 7 步：非 PD TP2 离线基线（PD-V16）及 P=[0,2]、D=[1,3]、Graph/Prefix 关闭的 TP2→TP2 pull（PD-V17）、push（PD-V18）均已通过。Graph 开启 / Prefix 关闭的非 PD TP2 基线（PD-V19）及 D Graph 开启的 TP2→TP2 pull（PD-V20）、push（PD-V21）也已通过；Graph/Prefix 均开启的非 PD TP2 基线（PD-V22）及 P/D 均开启 Prefix、P Eager / D Graph 的 TP2→TP2 pull（PD-V23）、push（PD-V24）均已通过；TP2 Eager/Prefix 非 PD 基线（PD-V25）及对应 pull（PD-V26）、push（PD-V27）均已通过。至此当前 TP2→TP2 部署的 D Graph 开关 × 双端 Prefix 开关 × pull/push 共 8 种配置各 15/15 exact PASS，P 保持 Eager；普通 DP2×TP1 的 load、Graph/Prefix 关闭配置下 pull（PD-V29）与 push（PD-V31）均已通过；普通 DP2 Graph 基线（PD-V32）及 P Eager / D Graph、Prefix 关闭的 pull（PD-V33）与 push（PD-V34）均已通过；普通 DP2 Graph/Prefix 均开启的非 PD 基线（PD-V35）及双端 Prefix 开启、P Eager / D Graph 的 pull（PD-V36）、push（PD-V37）均已由用户确认全部 PASS。普通 DP2 Eager/Prefix 非 PD 基线（PD-V38）及对应 pull（PD-V39）、push（PD-V40）均已由用户确认全部 PASS；至此当前普通 DP2×TP1、load 部署的 D Graph 开关 × 双端 Prefix 开关 × pull/push 共 8 种配置全部通过，P 保持 Eager、回传关闭。Attention DP2/EP2→Attention DP2/EP2 的 load、Eager、Prefix 关闭 pull（PD-V45）与 push（PD-V46）均已通过；对应 D Graph 开启 / Prefix 关闭的 pull（PD-V48）与 push（PD-V49）也均已通过；Graph+Prefix 非 PD 基线（PD-V50）及双端 Prefix 开启的 pull（PD-V51）、push（PD-V52）均已通过，Eager/Prefix 非 PD 基线（PD-V53）也已通过，双端 Eager/Prefix pull（PD-V54）与 push（PD-V55）均已通过；至此 Attention DP2/EP2、load、P Eager 的 D Graph 开关 × 双端 Prefix 开关 × pull/push 八种基础配置全部验收成功。普通 TP1→TP2、Eager/Prefix 关闭的 pull（PD-V56）随后通过：15/15 exact PASS，分片配对、D 双 rank 执行、释放及拉取核查通过。同配置 push（PD-V57）也已通过：15/15 exact PASS，P 推送、双目标 rank、配对、释放及模型服务不变核查通过。反向 TP2→TP1 pull（PD-V58）修正设备分配后续验通过：15/15 exact PASS，双源 rank、分片合并、Eager、释放及 D 拉取核查通过；使用在线同配置普通 TP1 对照。同配置反向 push（PD-V59）随后通过：15/15 exact PASS，双源 rank、分片合并、Eager、释放及 P 推送核查通过。普通 TP1→TP2 与 TP2→TP1、Eager/Prefix 关闭的 pull/push 四种组合均已验收成功；混合部署 P Attention DP2/EP2 → D 普通 TP1、Eager/Prefix 关闭的 pull（PD-V60）随后通过：15/15 exact PASS，双源副本、连续到分页 KV、完成释放及 D 拉取核查通过；同配置 push（PD-V61）随后通过：15/15 exact PASS，双源副本、连续到分页 KV、完成释放、P 推送及模型服务不变核查通过。普通 TP1 → Attention DP2/EP2 pull（PD-V62）原报告 13/15 exact PASS、2 FAIL；2026-11-28 改为三级接受后，两条原生贪心对照已由 Top5 接受（PD-E02），历史运行核查已由用户回传 6/6 PASS、退出码 0（PD-E03），正式请求候选证据仍待补齐。同配置 push（PD-V63）已完成：独立运行核查 6/6 PASS、退出码 0（PD-E06），生成 13/15 exact PASS、两项缺候选证据，生成及总退出码 1；不再以贪心数值或逐层定位作为接受前置，其他配置、规模与策略继续单列待验。第 8 步 Graph/Prefix 关闭的 TP1→TP1 push、pull 各 7/7 已通过；普通 TP1→Attention DP2/EP2、Eager/Prefix 关闭的 pull/push 也已由用户回传各 7/7 PASS，子组及总退出码均为 0（PD-V64/V65）；新机普通 TP1→TP2、Eager/Prefix/回传关闭的 pull/push 随后各 7/7 PASS，运行与清理核查通过，总报告 8/8 PASS（PD-V72/V73）；反向 TP2→TP1 随后也各 7/7 PASS、子组退出码 0、总报告 8/8 PASS（PD-V74/V75），至此本机 TP1↔TP2 四组合共 28 项基础生命周期通过；随后普通 TP1→DP2×TP1、load 的 pull/push 各 11/11 PASS、子组退出码 0、总报告 8/8 PASS（PD-V76/V77），4 个配对/断连场景均覆盖 D 副本 0/1，非目标副本不变、KV 全归还。反向普通 DP2×TP1→TP1 的 pull/push 随后各 11/11 PASS、子组退出码 0、总报告 8/8 PASS（PD-V78/V79），双源副本实际 Prefill、隔离与释放核查通过。随后 Attention DP2/EP2→普通 TP1 的 pull/push 各 11/11 PASS、子组退出码 0、总报告 8/8 PASS（PD-V80/V81），双源实际 Prefill、共享 EP 组身份、请求释放及正常卸载检查通过。本机 V72～V81 十组合累计 94 项生命周期通过；随后 V82/V83 D Graph 各 11/11 生命周期及运行核查通过，共同收尾首次缺 D 正常卸载证据；最小入口修正后的 E09 已由用户回传 4/4 PASS，实际 Graph、正常卸载与进程清理通过，约定范围完成，历史 FAIL 原样保留。本机 V72～V83 十二组合累计 116 项生命周期通过；随后 V84/V85 普通 TP1→TP1、P Eager/D Graph 的 pull/push 各 7/7 PASS、子组退出码 0，总编排 8/8 PASS，Graph 实际执行、释放与正常卸载通过。随后 V86/V87 普通 TP1→TP2、P Eager/D Graph 的 pull/push 也各 7/7 PASS、子组退出码 0，总编排 8/8 PASS；双 rank Graph/NCCL、分片、传输方向及正常卸载检查通过。本机 V72～V87 十六组合累计 144 项生命周期通过；此前列明的 108 项 Graph 扩展批次已完成 28 项，剩余 80 项，下一组建议 TP2→TP1。其他配置、并发/在途取消、超时、回传、压力、故障及性能仍待验。Attention DP/EP 前缀缓存一致性仍失败。**
 第 7 步的普通 DP2×TP1 非 PD 离线基线（PD-V28）已由用户回传通过：正式 `load` 调度、Graph/Prefix 关闭，15/15 录制用例 PASS，GPU 1、3 的两个副本各增加 70 次 Eager Decode，基线完整性与 P 保持不变核查通过，录制及总退出码均为 0。该项不代表 DP 的 PD exact 或负载策略全量验收。
 第 7 步普通 DP 的配对缺口已补入正式 C++ 路径：按实际分片传输边筛选候选，再选副本并绑定本次交接；调度预留不提前分配 D 的 KV。用户服务器已完成新核心构建；35 个配对控制用例（PD-V30）补齐测试输入后复验 35/35 PASS、退出码 0，首次缺字段失败保留为历史。随后 P=[0,2]、D=[1,3] 的 DP2×TP1→DP2×TP1、load、pull、Graph/Prefix/回传关闭（PD-V29）回传 15/15 exact PASS；两端各副本承接请求数均为 [11,10]，D 的 Eager Decode 增量为 [81,80]，D 本轮拉取 504 批、1290338304 字节；配对与实际执行核查通过，生成与总退出码均为 0。本机仅 0↔1、2↔3 支持 P2P，本次核查确认请求只走对应可达配对。
 配对修复后的既有回归已由用户回传：protocol 41/41、Router 20/20 全部 PASS，两项退出码均为 0（PD-V02/PD-V03）。上述控制回归与 PD-V29 的真实模型 pull 分别记录验收。同配置普通 DP push（PD-V31）随后由用户回传 15/15 exact PASS；修正核查脚本的角色条件后，对原始快照离线复核 PASS、退出码 0：双方请求分配均为 [10,11]，各 21 次交接均完成并释放，D 的 Eager Decode 增量为 [80,81]，P 推送 504 批、1290338304 字节。原始脚本误报的 FAIL 保留。普通 DP2×TP1、Graph 开启 / Prefix 关闭的非 PD 基线（PD-V32）随后由用户回传 15/15 录制 PASS；两个副本各新增捕获 10 次、回放 70 次，基线完整性与 P 保持不变核查通过，录制及总退出码均为 0。随后普通 DP2、P Eager / D Graph、Prefix 关闭的 pull（PD-V33）由用户回传 15/15 exact PASS；两端请求分配均为 [11,10]，D 捕获增量 [11,10]、回放增量 [81,80]，P 捕获/回放增量均为 0，D 拉取 504 批、1290338304 字节，生成及总退出码均为 0。同配置 push（PD-V34）随后回传 15/15 exact PASS；两端请求分配均为 [10,11]，D 捕获增量 [10,11]、回放增量 [80,81]，P 捕获/回放增量均为 0，P 推送 504 批、1290338304 字节；配对、完成释放及实际执行核查通过，生成及总退出码均为 0。普通 DP2 Graph+Prefix 非 PD 基线（PD-V35）随后由用户明确确认“已经全部pass”，按约定的录制与运行核查范围验收；详细运行目录与计数尚未回传。随后用户明确确认 PD-V36“全部pass”，按双端 Prefix 开启、P Eager / D Graph 的普通 DP2 pull 约定范围验收：15 个 exact 用例及双副本前缀复用、Graph、配对、完成释放和实际拉取核查；详细运行目录与计数尚未回传。同配置 push（PD-V37）随后由用户明确确认“全部pass了”，按约定的 15 个 exact 用例及双副本前缀复用、D Graph、配对、完成释放、P 端实际推送与服务保持不变核查验收；详细运行目录与计数尚未回传。普通 DP2×TP1、Graph 关闭 / Prefix 开启的非 PD 基线（PD-V38）随后由用户明确确认“全部pass”，按约定的 15 个录制用例及双副本 Eager/前缀复用、Graph 关闭、基线完整性和 P/Router 不变核查验收；详细运行目录与计数尚未回传。随后同配置普通 DP pull（PD-V39）由用户明确确认“全部pass”，按约定的 15 个 exact 用例及双副本前缀复用、D Eager、Graph 关闭、配对、完成释放、D 端实际拉取和 P/Router 不变核查验收；详细运行目录与计数尚未回传。同配置普通 DP push（PD-V40）随后由用户明确确认“全部pass”，按约定的 15 个 exact 用例及双副本前缀复用、D Eager、两端 Graph 关闭、配对、完成释放、P 端实际推送与服务保持不变核查验收；详细运行目录与计数尚未回传。当前普通 DP2×TP1、load 的基础八种配置全部通过；异构 TP、Attention DP/EP、其他规模与策略、回传及压力/性能继续保留待验。
@@ -49,7 +49,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 ### PD 分离
 
-**当前执行安排（2026-11-29 用户换机）**：环境与拓扑采集已回传（PD-E07）：4×V100，GPU0/1/2 相互 P2P 读写 OK，GPU3 与其余卡均 TNS，无 NVLink；默认 nvcc 13.0 不支持 SM70。工具链补查后，四个原生目标已由用户回传编译 PASS、退出码 0（PD-V66）；新产物位于本轮独立结果目录的 build 下。V67 新扩展加载与 V68 protocol 41/41 均已由用户回传 PASS，按各自范围验收成功；本轮使用 Python 标准库，无需先安装服务依赖。GPU0/1（PD-V69）、GPU0/2（PD-V70）与 GPU1/2（PD-V71）的真实 IPC 均已由用户回传各 24/24 全部通过，本轮三组共 72/72 PASS；V71 总退出码 0、stderr 为空，三组不重跑。用户已授权第 8 步在当前拓扑可验证的范围继续验证，硬件受限配置留待后续。PD-E08 依赖补齐并修正协调器检查后，用户已回传 10/10 PASS（新目录 20261129T031952Z_pd_e08_dependency_recheck_a5973ea1），部署前核查约定范围验收成功；本次未单独贴出退出码和 stderr，不声称已核对这两份文件。原 7 PASS/3 FAIL、退出码 1 的历史报告保留。普通 TP1→TP2、P=GPU0/D=GPU1/2 的第 8 步生命周期随后已由用户回传 pull/push 各 7/7 PASS（PD-V72/V73），8/8 编排核查全部 PASS，含模型就绪、双 rank 通信、传输方向、释放与进程清理。本组验收成功，不重跑；反向 P=GPU1/2 普通 TP2→D=GPU0 普通 TP1 的 PD-V74/V75 随后也由用户回传 pull/push 各 7/7 PASS、两个子组退出码 0，总报告 8/8 PASS，运行与清理核查通过。至此本机 Eager/Prefix/回传关闭的 TP1↔TP2 四种生命周期组合共 28 项约定范围验收成功；随后普通 TP1→普通 DP2×TP1、load 的 V76/V77 已由用户回传 pull/push 各 11/11 PASS、子组退出码 0、总报告 8/8 PASS，双目标副本覆盖、非目标副本状态不变、KV 全归还、传输方向和进程清理均通过；本机已完成上述六组合共 50 项生命周期。本轮总退出码文件未单独贴出，验收依据为用户完整 PASS 报告。反向 P=GPU1/2 普通 DP2×TP1→D=GPU0 普通 TP1 的 V78/V79 随后也由用户回传 pull/push 各 11/11 PASS、子组退出码 0、总报告 8/8 PASS：四个配对/断连场景覆盖两个 P 源副本，需计算场景实际 Prefill、未选中 P 不变、KV 全归还，传输方向与清理核查通过。本机 V72～V79 八组合累计 72 项生命周期按各自范围验收成功；本次总退出码文件未单独贴出。随后 PD-V80/V81：P=GPU1/2 Attention DP2/EP2→D=GPU0 普通 TP1 的 pull/push 已由用户回传各 11/11 PASS、子组退出码 0、总报告 8/8 PASS。四个配对/断连场景均覆盖双源副本，需计算场景实际 Prefill、共享 EP 组身份、请求释放、传输方向与正常卸载检查通过。本机 V72～V81 十组合累计 94 项生命周期按各自范围验收成功；本次总退出码文件和 shutdown 原文未单独贴出。PD-V82/V83 随后已回传：P Eager/D Graph、Prefix/回传关闭的 pull/push 各 11/11 PASS、子组退出码 0，双源覆盖、Graph 实际捕获/回放及请求释放通过；两个 runtime 均 PASS。总报告 7 PASS/1 FAIL，唯一失败为 process_cleanup 缺少唯一 D 正常卸载证据。用户随后回传总退出码 1、P/D 各 143、外层 cleanup forced/remaining 为空，D 原生日志为空、shutdown.json 为 0 个；与 SIGTERM→SystemExit→普通 TP 异常回收机制吻合。已在正式 PD Python 入口作最小修正：仅已排空的 SIGTERM 延后传播，先正常关闭模型上下文再保留 143；异常及未排空仍沿用原路径。第 8 步 PD-E09 单独补验命令已准备（1 次真实 pull、8 Token 与正常卸载），未在服务器执行；原总 FAIL 和 22 项 PASS 保留，不重跑原 22 项。GPU3 不参与跨卡 PD 传输。旧服务器的 UUID、PID、服务快照及 build 缓存不能直接用于新机部署；旧验收与原始证据保留。第 7 步继续暂停，V62/V63 合计 4 个生成 case 待验；2026-11-28 第 8 步 PD-V64/V65 各 7/7 PASS 的约定范围已完成，不重复提交旧命令。新机编译、PD 扩展加载、protocol、GPU0/1/2 三组 IPC 及 TP1↔TP2 基础生命周期约定范围已通过；Attention 反向 Eager 生命周期也已通过；其他执行配置、并发/在途取消与真实超时仍待验。
+**当前执行安排（2026-11-29 用户换机）**：环境与拓扑采集已回传（PD-E07）：4×V100，GPU0/1/2 相互 P2P 读写 OK，GPU3 与其余卡均 TNS，无 NVLink；默认 nvcc 13.0 不支持 SM70。工具链补查后，四个原生目标已由用户回传编译 PASS、退出码 0（PD-V66）；新产物位于本轮独立结果目录的 build 下。V67 新扩展加载与 V68 protocol 41/41 均已由用户回传 PASS，按各自范围验收成功；本轮使用 Python 标准库，无需先安装服务依赖。GPU0/1（PD-V69）、GPU0/2（PD-V70）与 GPU1/2（PD-V71）的真实 IPC 均已由用户回传各 24/24 全部通过，本轮三组共 72/72 PASS；V71 总退出码 0、stderr 为空，三组不重跑。用户已授权第 8 步在当前拓扑可验证的范围继续验证，硬件受限配置留待后续。PD-E08 依赖补齐并修正协调器检查后，用户已回传 10/10 PASS（新目录 20261129T031952Z_pd_e08_dependency_recheck_a5973ea1），部署前核查约定范围验收成功；本次未单独贴出退出码和 stderr，不声称已核对这两份文件。原 7 PASS/3 FAIL、退出码 1 的历史报告保留。普通 TP1→TP2、P=GPU0/D=GPU1/2 的第 8 步生命周期随后已由用户回传 pull/push 各 7/7 PASS（PD-V72/V73），8/8 编排核查全部 PASS，含模型就绪、双 rank 通信、传输方向、释放与进程清理。本组验收成功，不重跑；反向 P=GPU1/2 普通 TP2→D=GPU0 普通 TP1 的 PD-V74/V75 随后也由用户回传 pull/push 各 7/7 PASS、两个子组退出码 0，总报告 8/8 PASS，运行与清理核查通过。至此本机 Eager/Prefix/回传关闭的 TP1↔TP2 四种生命周期组合共 28 项约定范围验收成功；随后普通 TP1→普通 DP2×TP1、load 的 V76/V77 已由用户回传 pull/push 各 11/11 PASS、子组退出码 0、总报告 8/8 PASS，双目标副本覆盖、非目标副本状态不变、KV 全归还、传输方向和进程清理均通过；本机已完成上述六组合共 50 项生命周期。本轮总退出码文件未单独贴出，验收依据为用户完整 PASS 报告。反向 P=GPU1/2 普通 DP2×TP1→D=GPU0 普通 TP1 的 V78/V79 随后也由用户回传 pull/push 各 11/11 PASS、子组退出码 0、总报告 8/8 PASS：四个配对/断连场景覆盖两个 P 源副本，需计算场景实际 Prefill、未选中 P 不变、KV 全归还，传输方向与清理核查通过。本机 V72～V79 八组合累计 72 项生命周期按各自范围验收成功；本次总退出码文件未单独贴出。随后 PD-V80/V81：P=GPU1/2 Attention DP2/EP2→D=GPU0 普通 TP1 的 pull/push 已由用户回传各 11/11 PASS、子组退出码 0、总报告 8/8 PASS。四个配对/断连场景均覆盖双源副本，需计算场景实际 Prefill、共享 EP 组身份、请求释放、传输方向与正常卸载检查通过。本机 V72～V81 十组合累计 94 项生命周期按各自范围验收成功；本次总退出码文件和 shutdown 原文未单独贴出。PD-V82/V83 随后已回传：P Eager/D Graph、Prefix/回传关闭的 pull/push 各 11/11 PASS、子组退出码 0，双源覆盖、Graph 实际捕获/回放及请求释放通过；两个 runtime 均 PASS。总报告 7 PASS/1 FAIL，唯一失败为 process_cleanup 缺少唯一 D 正常卸载证据。用户随后回传总退出码 1、P/D 各 143、外层 cleanup forced/remaining 为空，D 原生日志为空、shutdown.json 为 0 个；与 SIGTERM→SystemExit→普通 TP 异常回收机制吻合。已在正式 PD Python 入口作最小修正：仅已排空的 SIGTERM 延后传播，先正常关闭模型上下文再保留 143；异常及未排空仍沿用原路径。第 8 步 PD-E09 首次补验已回传启动检查 FAIL：服务器合并 sk 后 Git 提交变化，旧命令仍要求与 E08 完全一致；cleanup 的 pids/forced/remaining 均为空，模型服务和请求未启动。随后按实际代码差异、已审查 sk 版本与修复摘要核查的新目录续验已由用户回传 4/4 PASS（20261129T054318Z_pd_e09_shutdown_retry_fa1d8d0b）：1 次 pull 生成 8 Token，D Graph 捕获 1/回放 8/Eager 0，D 正常卸载记录 PASS、KV/Graph 工作区归零，cleanup 无强杀或残留。E09 验收成功；V82/V83 以原 22 项及本次共同收尾补验组合收尾，原总 FAIL 和 22 项 PASS 均保留，不重跑。本机 V72～V83 十二组合累计 116 项生命周期通过，E09 的 4 项另计。随后 PD-V84/V85 已由用户回传 PASS（20261129T060055Z_pd_v84_v85_tp1_tp1_graph_lifecycle_a224a00c）：普通 TP1→TP1、P=GPU1 Eager/D=GPU0 Graph、Prefix/回传关闭，pull/push 各 7/7 PASS、两个子组退出码 0，总报告 8/8 PASS。两次断连各 Graph 捕获 1/回放 3/warmup 1/Eager 0、重试 0；请求与 KV/Graph 释放、运行方向及正常卸载检查通过，cleanup 的 8 个 PID 无强杀、无残留。随后 PD-V86/V87 已由用户回传 PASS（20261129T071003Z_pd_v86_v87_tp1_tp2_graph_lifecycle_c205a32b）：P=GPU0 TP1 Eager、D=GPU1/2 TP2 Graph，pull/push 各 7/7 PASS、子组退出码 0，总编排 8/8 PASS；断连各捕获 1/回放 3/Eager 0/重试 0，双 rank Graph/NCCL、分片、释放和正常卸载检查通过，cleanup 的 9 个 PID 无强杀或残留。本次总退出码、原始 runtime 和 shutdown 文件未单独贴出，按完整 PASS 报告与子组/清理证据验收。本机 V72～V87 累计 144 项生命周期通过，108 项 Graph 扩展批次剩余 80 项；下一组建议 TP2→TP1、同配置 pull/push 共 14 项，本次仅登记结果，未启动下一任务。E09 回传未单独贴出总退出码、P 卸载及 P/D 退出码原文，按完整 PASS 报告及已贴证据记录，不编造原文。GPU3 不参与跨卡 PD 传输。旧服务器的 UUID、PID、服务快照及 build 缓存不能直接用于新机部署；旧验收与原始证据保留。第 7 步继续暂停，V62/V63 合计 4 个生成 case 待验；2026-11-28 第 8 步 PD-V64/V65 各 7/7 PASS 的约定范围已完成，不重复提交旧命令。新机编译、PD 扩展加载、protocol、GPU0/1/2 三组 IPC 及 TP1↔TP2 基础生命周期约定范围已通过；Attention 反向 Eager 生命周期也已通过；其他执行配置、并发/在途取消与真实超时仍待验。
 
 **PD-V01～PD-V40 的各自约定范围已验收成功；PD-V31 的原始核查脚本 FAIL 保留，PD-V32/V35/V38 仅为非 PD 基线验收，PD-V35～V40 来源为用户明确确认全部 PASS。** PD- 编号行是功能事项；已有通过范围的标记“部分验收”，剩余范围列在“下一步”。
 2026-11-28 服务器重装后，四个原生目标重新编译成功（PD-V41）；随后用户确认 protocol 41 个用例全部 PASS（PD-V42），原生扩展已能执行该组检查，具体加载路径与摘要待报告归档。用户回传新环境四卡两两 NV2、P2P 读写全部 OK，旧机器跨组不可达限制不再适用于新环境；环境检查时无服务监听。Attention 副本证据修正的 9 个回归用例已由用户回传全部 PASS、退出码 0（PD-V43）。Attention DP2/EP2、load、Eager、Prefix 关闭的非 PD 基线随后通过：15 个录制用例全部 PASS，双 rank 的 Eager Decode 各增加 70，归档完整，生成与总退出码均为 0（PD-V44）。同配置 Attention DP2/EP2→Attention DP2/EP2 的 pull 对照随后通过（PD-V45）：15/15 exact PASS，两端副本请求数均为 [11,10]，D 的 Eager Decode 增量为 [81,80]，D 拉取 504 批、1271660544 字节；配对、执行与释放核查通过，生成及总退出码均为 0。同配置 push 随后通过（PD-V46）：15/15 exact PASS，两端副本请求数均为 [10,11]，P 的 Eager Decode 增量为 [0,0]、D 为 [80,81]，P 推送 504 批、1271660544 字节；配对、执行与释放核查通过，生成及总退出码均为 0。Attention DP2/EP2、Graph 开启 / Prefix 关闭的非 PD 基线已通过（PD-V47）：15/15 录制 PASS，双 rank 各捕获 +1、回放 +140，归档完整且 P 不变。同配置 pull / D Graph 对照也已通过（PD-V48）：15/15 exact PASS，D 双 rank 捕获各 +1、回放各 +160，两端副本请求数均为 [11,10]，D 拉取 504 批、1271660544 字节，生成及总退出码均为 0；原端口编排失败证据保留。同配置 push / D Graph 对照随后通过（PD-V49）：15/15 exact PASS，两端副本请求数均为 [10,11]；D 双 rank 各复用已有 1 次捕获，新增捕获均为 0、回放各 +161、Eager Decode 增量均为 0；P 推送 504 批、1271660544 字节，生成及总退出码均为 0。Attention DP2/EP2 Graph+Prefix 非 PD 基线（PD-V50）随后通过：15/15 录制 PASS，两个 rank 各捕获 +1、回放 +140、Eager Decode +0，前缀命中增加 [9,7]、复用 Token 增加 [2190,1674]；归档完整、P/PD Router 不变，生成及总退出码均为 0；本项不代表 PD exact 已通过。同配置双端 Prefix 开启的 pull（PD-V51）随后通过：15/15 exact PASS，两端副本请求数均为 [11,10]，P 原生前缀命中增量 [9,6]、复用 Token 增量 [2190,1163]，另列请求级 local_reused [2045,1023]；D 双 rank 捕获各 +1、回放各 +161，D 拉取 504 批、1271660544 字节，生成及总退出码均为 0。此前验收保留为 2026-11-27 环境的结论，不要求因此重跑全部矩阵；当前 Attention DP2/EP2、load、Prefix 关闭的 D Graph 开关 × pull/push 共四种配置已通过，双端 Prefix 开启 / D Graph 的 pull 也已通过；同配置 push（PD-V52）随后通过：15/15 exact PASS，P/D 请求数均为 [10,11]；P 前缀命中增量 [7,8]、原生复用 Token 增量 [2182,2199]、请求级 local_reused 各 1534；D 各复用 1 次已有捕获、回放各 +161，P 推送 504 批、1271660544 字节，生成与总退出码 0、模型服务保持不变。至此 Attention 基础矩阵六种 PD 配置通过。随后 Eager/Prefix 非 PD 基线（PD-V53）回传 15/15 录制 PASS：双 rank 的 Eager Decode 各 +70、捕获/回放增量均 0，前缀命中增加 [9,7]、复用 Token 增加 [2190,1674]；归档完整、P/PD Router 不变，生成及总退出码均 0。随后双端 Eager/Prefix pull（PD-V54）回传 15/15 exact PASS：两端请求数均 [11,10]；P 前缀命中增加 [9,7]、原生复用 Token 增加 [2710,2182]，请求级 local_reused [2045,1534]；D Eager Decode 增量 [81,80]，两端捕获/回放增量 0，D 拉取 504 批、1271660544 字节，P 不重启，生成与总退出码 0。随后同配置 push（PD-V55）由用户回传 15/15 exact PASS：两端请求数均 [10,11]；P 前缀命中增加 [8,8]、原生复用 Token 增加 [2704,2199]，请求级 local_reused [2045,1534]；D Eager Decode 增量 [80,81]，两端捕获/回放增量 0，P 推送 504 批、1271660544 字节，模型服务保持不变，生成与总退出码 0。当前 Attention 基础矩阵 8/8 配置验收成功；普通 TP1→TP2、Eager/Prefix 关闭的 pull（PD-V56）续验随后通过：15/15 exact PASS，双端各 21 次请求，D 两个 rank 的 Eager Decode 各 +161、NCCL 各 +3864，D 拉取 1008 批、1290338304 字节，生成及总退出码均为 0。同配置 push（PD-V57）随后由用户回传 15/15 exact PASS：双端各 21 次请求，P rank 0 的 NCCL +504、Eager Decode +0，D 双 rank 的 NCCL 各 +3864、Eager Decode 各 +161，P 推送 1008 批、1290338304 字节；配对、释放及模型服务不变核查通过，生成与总退出码均 0。反向 TP2→TP1 pull（PD-V58）随后由用户回传续验成功：15/15 exact PASS；P 双 rank 的 NCCL 各 +504，D 的 Eager Decode +161、完整 TP1 对照 +140；三端各 21 次请求，D 拉取 1008 批、1290338304 字节，配对、释放、在线对照配置一致及 Router 不变核查通过，生成与总退出码均为 0。原 GPU 分配错误导致的启动失败保留为历史。同配置反向 push（PD-V59）随后由用户回传 15/15 exact PASS：P 双 rank 的 NCCL 各 +504、Eager Decode 各 +0；D Eager Decode +161、完整 TP1 对照 +140；三端各 21 次请求，P 推送 1008 批、1290338304 字节，配对、合并、释放、在线对照配置一致及模型服务不变核查通过，生成与总退出码均为 0。至此普通 TP1→TP2 与 TP2→TP1、Eager/Prefix 关闭的 pull/push 共四种组合全部验收成功；普通模式与 Attention DP/EP 混合部署及其他配置、规模与策略仍单独待验。
@@ -62,7 +62,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | --- | --- | --- | --- | --- | --- |
 | [PD-E07](#pd-e07) | 2026-11-29 新服务器环境、任务与拓扑核查 | 已完成（Python 后台采集，用户服务器回传） | 已通过（仅信息采集；各查询退出码 0，GPU 空闲且 PD 端口未监听；默认 CUDA 13.0 与 SM70 不兼容，Python 依赖缺失已识别） | 验收成功 | 本次快照完成；CUDA 12.6 工具链已确认，GPU0/1/2 三组实际 IPC 已通过 V69～V71；模型运行另验 |
 | [PD-E08](#pd-e08) | 第 8 步启动准备：部署前核查 | 已完成（依赖补齐、按产物职责修正检查；用户服务器执行） | 已通过（2026-11-29 用户回传新报告 10/10 PASS，目录及元信息齐；退出码文件未单独贴出） | 验收成功 | 本范围完成，不重跑；启动新机 TP1→TP2 服务后继续第 8 步生命周期，原 FAIL 保留 |
-| [PD-E09](#pd-e09) | 第 8 步 V82/V83 收尾：SIGTERM 排空后正常卸载补验 | 已修正（Python PD 入口延后已排空的 SIGTERM；不改 C++/CUDA 或全局会话类） | 待服务器验证（本地 Review、AST/命令静态检查；1 次 pull 请求与卸载命令已准备） | 待验收 | 复用 V66 产物，8 Token 实际 D Graph 后核查 P/D 原生 shutdown；保留退出码 143，原 22 项不重跑 |
+| [PD-E09](#pd-e09) | 第 8 步 V82/V83 收尾：SIGTERM 排空后正常卸载补验 | 已修正（Python PD 入口；已推送 sk） | 已通过（2026-11-29 用户回传续验 4/4 PASS；8 Token，D Graph 捕获 1/回放 8/Eager 0，正常卸载及进程清理通过） | 验收成功 | 本项完成，不重跑；原 Git 检查 FAIL 保留，总退出码与 P 卸载原文本次未单独贴出；其余配置另验 |
 | [PD-E10](#pd-e10) | 第 8 步主动断连后的 HTTP 错误日志处理 | 未修改 | 待验证（V82/V83 四条断连后出现 InterruptedError→BrokenPipe 日志；资源释放用例已 PASS） | 未验收 | 单独讨论预期断连的日志处理，本轮不扩大修正范围；不将日志噪声当作 Graph 计算失败 |
 | [PD-V66](#pd-v66) | 第 1 步新服务器：四个原生目标编译（2026-11-29） | 复用既有 C++/CUDA 目标 | 已通过（用户回传四目标编译及产物存在性 PASS，阶段 artifacts，退出码 0） | 验收成功 | 构建已结束，不重跑；新产物加载、protocol 及三组 IPC 已通过 V67～V71；模型执行器运行另验 |
 | [PD-V67](#pd-v67) | 第 1 步新服务器：V66 原生 PD 扩展加载 | 复用正式 C++ 扩展与 Python 加载入口 | 已通过（2026-11-29 用户回传 native_load PASS；新扩展路径、摘要、ABI 与 CUDA12 Runtime 已核对） | 验收成功 | 本项完成，不重跑；运行目录与退出码文件待归档，不扩展为模型执行器或 GPU 验收 |
@@ -78,10 +78,14 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [PD-V77](#pd-v77) | 第 8 步取消与资源释放：普通 TP1→DP2×TP1、load、push、Eager/Prefix/回传关闭 | 已接入（正式 C++/CUDA；Python 测试编排） | 已通过（2026-11-29 用户回传 11/11 PASS、子组退出码 0；双副本覆盖、非目标副本不变、KV 全归还、P 推送及进程清理通过，总报告 8/8 PASS） | 验收成功 | 与 V76 共 22 项生命周期通过；并发/在途取消、超时等另验，总退出码文件本次未单独贴出 |
 | [PD-V78](#pd-v78) | 第 8 步取消与资源释放：普通 DP2×TP1→TP1、load、pull、Eager/Prefix/回传关闭 | 已接入（正式 C++/CUDA；Python 测试编排） | 已通过（2026-11-29 用户回传 11/11 PASS、子组退出码 0；四场景覆盖 P 副本 0/1，需计算场景实际 Prefill、未选中 P 不变、KV 全归还和 D 拉取核查通过） | 验收成功 | 本组合完成，不重跑；Attention DP2/EP2→普通 TP1 随后已通过 V80/V81 |
 | [PD-V79](#pd-v79) | 第 8 步取消与资源释放：普通 DP2×TP1→TP1、load、push、Eager/Prefix/回传关闭 | 已接入（正式 C++/CUDA；Python 测试编排） | 已通过（2026-11-29 用户回传 11/11 PASS、子组退出码 0；双源副本、实际 Prefill、P 推送、KV 释放和进程清理通过，总报告 8/8 PASS） | 验收成功 | 与 V78 共 22 项通过；本机 V72～V79 八组合累计 72 项生命周期通过，其余范围独立待验 |
-| [PD-V80](#pd-v80) | 第 8 步取消与资源释放：Attention DP2/EP2→普通 TP1、load、pull、Eager/Prefix/回传关闭 | 已接入（C++/CUDA 正式路径；Python 测试编排） | 已通过（2026-11-29 用户回传 11/11 PASS、子组退出码 0；四场景覆盖 P 副本 0/1，实际 Prefill、共享 EP 组身份、请求释放及 D 拉取核查通过） | 验收成功 | 本组合完成，不重跑；D Graph 的 V82/V83 生命周期通过，正常停机修正与补验见 E09 |
+| [PD-V80](#pd-v80) | 第 8 步取消与资源释放：Attention DP2/EP2→普通 TP1、load、pull、Eager/Prefix/回传关闭 | 已接入（C++/CUDA 正式路径；Python 测试编排） | 已通过（2026-11-29 用户回传 11/11 PASS、子组退出码 0；四场景覆盖 P 副本 0/1，实际 Prefill、共享 EP 组身份、请求释放及 D 拉取核查通过） | 验收成功 | 本组合完成，不重跑；D Graph 的 V82/V83 已结合 E09 正常停机补验收尾 |
 | [PD-V81](#pd-v81) | 第 8 步取消与资源释放：Attention DP2/EP2→普通 TP1、load、push、Eager/Prefix/回传关闭 | 已接入（C++/CUDA 正式路径；Python 测试编排） | 已通过（2026-11-29 用户回传 11/11 PASS、子组退出码 0；P 推送、双源 Prefill、请求释放、EP 正常卸载及本轮进程清理通过，总报告 8/8 PASS） | 验收成功 | 与 V80 共 22 项通过，本机 V72～V81 累计 94 项；总退出码文件与 shutdown 原文本次未单独贴出 |
-| [PD-V82](#pd-v82) | 第 8 步取消与资源释放：Attention DP2/EP2→普通 TP1、load、pull、P Eager/D Graph、Prefix/回传关闭 | 已接入（C++/CUDA 正式路径；Python 测试编排） | 部分通过（2026-11-29 用户回传 11/11 生命周期 PASS、子组退出码 0、runtime PASS；共同收尾缺 D 正常卸载证据，总退出码 1） | 部分验收 | 生命周期、双源覆盖、实际 Graph 及请求释放已通过；退出路径已定位，正常卸载修正与补验见 E09，不重跑 22 项 |
-| [PD-V83](#pd-v83) | 第 8 步取消与资源释放：Attention DP2/EP2→普通 TP1、load、push、P Eager/D Graph、Prefix/回传关闭 | 已接入（C++/CUDA 正式路径；Python 测试编排） | 部分通过（2026-11-29 用户回传 11/11 生命周期 PASS、子组退出码 0、runtime PASS；共同收尾缺 D 正常卸载证据，总退出码 1） | 部分验收 | 生命周期、双源覆盖、实际 Graph 及请求释放已通过；退出路径已定位，正常卸载修正与补验见 E09，不重跑 22 项 |
+| [PD-V82](#pd-v82) | 第 8 步取消与资源释放：Attention DP2/EP2→普通 TP1、load、pull、P Eager/D Graph、Prefix/回传关闭 | 已接入（C++/CUDA 正式路径；Python 入口停机修正） | 已通过（原 11/11 生命周期、子组退出码 0、runtime PASS；2026-11-29 E09 同拓扑共同收尾补验 4/4 PASS） | 验收成功 | 原用例与独立正常卸载补验组合收尾；原总 FAIL/退出码 1 保留，未重跑整组；其他配置及并发/在途取消另验 |
+| [PD-V83](#pd-v83) | 第 8 步取消与资源释放：Attention DP2/EP2→普通 TP1、load、push、P Eager/D Graph、Prefix/回传关闭 | 已接入（C++/CUDA 正式路径；Python 入口停机修正） | 已通过（原 11/11 生命周期、子组退出码 0、runtime PASS；2026-11-29 E09 同拓扑共同收尾补验 4/4 PASS） | 验收成功 | 原用例与独立正常卸载补验组合收尾；原总 FAIL/退出码 1 保留，未重跑整组；其他配置及并发/在途取消另验 |
+| [PD-V84](#pd-v84) | 第 8 步取消与资源释放：普通 TP1→TP1、pull、P Eager/D Graph、Prefix/回传关闭 | 已接入（正式 C++/CUDA；Python 入口与测试编排） | 已通过（2026-11-29 用户回传 7/7 PASS、子组退出码 0；断连 Graph 捕获 1/回放 3/Eager 0，D 拉取/P 未推送、请求释放通过） | 验收成功 | 本组合完成，不重跑；两方向共 14 项、总编排 8/8 PASS；后续 TP1→TP2 D Graph 已由 V86/V87 验收成功 |
+| [PD-V85](#pd-v85) | 第 8 步取消与资源释放：普通 TP1→TP1、push、P Eager/D Graph、Prefix/回传关闭 | 已接入（正式 C++/CUDA；Python 入口与测试编排） | 已通过（2026-11-29 用户回传 7/7 PASS、子组退出码 0；断连 Graph 捕获 1/回放 3/Eager 0，P 推送/D 未拉取、正常卸载及进程清理通过） | 验收成功 | 本组合完成，不重跑；两方向共 14 项、总编排 8/8 PASS；后续 TP1→TP2 D Graph 已由 V86/V87 验收成功 |
+| [PD-V86](#pd-v86) | 第 8 步取消与资源释放：普通 TP1→TP2、pull、P Eager/D Graph、Prefix/回传关闭 | 已接入（正式 C++/CUDA；Python 测试编排） | 已通过（2026-11-29 用户回传 7/7 PASS、子组退出码 0；双 rank Graph/NCCL、分片、D 拉取及释放检查通过；断连捕获 1/回放 3/Eager 0） | 验收成功 | 本组合完成，不重跑；P=GPU0、D=GPU1/2；两方向共 14 项、总编排 8/8 PASS，原始 runtime 统计本次未单独贴出 |
+| [PD-V87](#pd-v87) | 第 8 步取消与资源释放：普通 TP1→TP2、push、P Eager/D Graph、Prefix/回传关闭 | 已接入（正式 C++/CUDA；Python 测试编排） | 已通过（2026-11-29 用户回传 7/7 PASS、子组退出码 0；P 推送、双 rank Graph/NCCL、KV 释放及正常卸载检查通过；9 个进程无强杀/残留） | 验收成功 | 本组总编排 8/8 PASS；本机 V72～V87 累计 144 项生命周期通过；Graph 扩展批次剩余 80 项，下一组建议 TP2→TP1；总退出码及 shutdown 原文未单独贴出 |
 | [PD-V41](#pd-v41) | 第 1 步新环境：四个原生目标编译（2026-11-28） | 已实现（C++/CUDA；Python 扩展绑定） | 已通过（用户回传四个目标编译完成及产物列表） | 验收成功 | 新环境 protocol 已通过（PD-V42）、拓扑已核对；模型运行另验 |
 | [PD-V42](#pd-v42) | 第 2 步新环境：协议与逻辑映射（protocol，2026-11-28） | 已实现（C++ 核心；Python 测试） | 已通过（用户明确确认 41 个用例全部 PASS；详细报告未回传） | 验收成功 | 拓扑已核对；继续第 7 步 Attention DP/EP 基线，证据修正另列 PD-V43 |
 | [PD-V43](#pd-v43) | 第 7 步准备：Attention 副本证据与基线配置回归 | 已修正（C++ 输出副本/组证据；Python 基线适配及 9 个控制用例） | 已通过（用户回传 9/9 PASS、退出码 0；错误 rank/device 拒绝且原生命令提交数为 0，归档区分 TP 与 EP 规模） | 验收成功 | 对应非 PD 基线已通过（PD-V44）；继续真实 PD 模型与传输验证 |
@@ -180,7 +184,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [PD-25](#pd-25) | 长 Prompt 逐层传输 | 已接入 | 待验证 | 未验收 | 验阈值、Graph 同步及真实重叠 |
 | [PD-26](#pd-26) | 推送与拉取的完成判断 | 已接入 | 已通过（缺层/完成用例） | 部分验收 | 补多 rank 通知与首 Token 联动验收 |
 | [PD-27](#pd-27) | 统一入口、输出顺序与断连 | 已接入 | 已通过（Router 20/20；PD-V06/V07/V10/V11/V12/V13/V14/V15 输出 exact；PD-V08/V09 普通 TP1 与 PD-V64/V65 混合部署 push/pull 首输出后断连、释放且 retries=0） | 部分验收 | 补其他组合及重复消息 |
-| [PD-28](#pd-28) | 交接状态机与 KV 占用管理 | 已接入 | 已通过（PD-V08/V09 普通 TP1、PD-V64/V65 混合部署；本机 V72～V75 普通 TP1↔TP2 共 28 项、V76～V79 普通 TP1↔DP2×TP1 共 44 项、V80/V81 Attention DP2/EP2→普通 TP1 共 22 项生命周期） | 部分验收 | V82/V83 各 11 项生命周期与 Graph 运行已通过，SIGTERM 正常卸载修正及单请求补验见 E09；其他配置、并发/在途取消和真实超时待验 |
+| [PD-28](#pd-28) | 交接状态机与 KV 占用管理 | 已接入 | 已通过（PD-V08/V09 普通 TP1、PD-V64/V65 混合部署；本机 V72～V75 普通 TP1↔TP2 共 28 项、V76～V79 普通 TP1↔DP2×TP1 共 44 项、V80/V81 Attention DP2/EP2→普通 TP1 共 22 项生命周期） | 部分验收 | V82/V83 各 11 项生命周期与 Graph 运行、E09 正常卸载补验均已通过；V84/V85 普通 TP1→TP1 与 V86/V87 TP1→TP2 D Graph 各 7 项均已通过；本机累计 144 项生命周期通过，Graph 扩展批次剩余 80 项，下一组建议 TP2→TP1；其他配置、并发/在途取消和真实超时待验 |
 | [PD-29](#pd-29) | FlashInfer/CCCL 在 CUDA 12.6 的依赖构建 | 已接入（固定完整依赖） | 待验证（仅静态检查） | 未验收 | V100 服务器前台重新配置并构建四个目标 |
 | [PD-30](#pd-30) | FT Marlin MoE 的 SM70 编译保护 | 已接入（调用处架构保护） | 待验证（仅静态检查） | 未验收 | V100 服务器继续构建四个原生目标 |
 | [PD-31](#pd-31) | 连续 KV 的 CUDA 设备 UUID 查询兼容 | 已接入（复用设备属性查询） | 待验证（仅静态检查） | 未验收 | CUDA 12.6 服务器继续构建四个原生目标 |
@@ -2860,8 +2864,8 @@ Decode 各 +3。push_runtime、process_cleanup 均 PASS，总报告 8/8 PASS；�
 前缀设备字节归零检查。用户未单独贴出总退出码文件和 shutdown 原文，不声称代理读取过
 这些文件；按完整 PASS 报告的约定范围验收成功，不追加门槛或重跑。
 本机 V72～V81 十组合累计 94 项生命周期通过；本轮没有并发取消、在途取消或性能结论。
-后续同拓扑 D CUDA Graph 的 V82/V83 已回传各 11/11 生命周期 PASS，但 D 正常卸载
-证据检查失败；具体范围与失败证据见对应条目，V80/V81 结论保留。
+后续同拓扑 D CUDA Graph 的 V82/V83 已回传各 11/11 生命周期 PASS，D 正常卸载
+首次失败已通过 E09 独立补验收尾；历史失败证据保留，V80/V81 结论不变。
 
 </details>
 
@@ -2903,7 +2907,9 @@ P 副本 0/1；需计算阶段 Prefill 完成，全部请求释放、D 页/Graph
 归还通过。两次断连各 captures +1、replays +3、warmups +1、eager_decodes +0、
 retries=0。Graph 的实际执行与请求级释放已通过，不因后续停机记录缺失撤销这些结果。
 总编排报告唯一失败为 process_cleanup：RuntimeError: 缺少唯一D正常卸载证据。
-用户随后回传总退出码 1，原总 FAIL 保留，D 正常卸载范围尚未验收，单独补验见 E09。
+用户随后回传总退出码 1，原总 FAIL 保留，当时 D 正常卸载范围尚未验收。
+后续 E09 同拓扑单请求正常停机补验已由用户回传 4/4 PASS，补齐共同收尾范围；
+本项按原生命周期报告与独立补验组合验收成功，未重跑原 11 项，原报告不改写。
 
 </details>
 
@@ -2927,7 +2933,7 @@ V82/V83 共 22 项生命周期，另有 8 项编排/运行/清理检查，共 30
 push_runtime PASS。双源覆盖、实际 Prefill、请求释放、D 页/Graph 归还全部通过；
 两条断连各捕获 +1、回放 +3、warmup +1、Eager Decode +0、retries=0。
 总报告 8 项中 7 PASS，唯一 FAIL 为 process_cleanup 缺少唯一 D 正常卸载证据。
-本轮已执行 22/22 生命周期通过，收尾独立未通过，不把它解释成 Graph 回放失败，
+原运行已执行 22/22 生命周期通过，当时收尾独立未通过，不把它解释成 Graph 回放失败，
 也不能仅凭缺少文件断言存在 GPU 资源泄漏。
 
 **源码定位与服务器日志核对（2026-11-29）**：命令收尾向服务发送 SIGTERM；
@@ -2948,6 +2954,144 @@ D HTTP 日志有四次 InterruptedError 后写回已断连接引发 BrokenPipe�
 正常停机机制已定位：仅改正式 PD Python 服务入口，在服务已确认排空且收到 SIGTERM
 时，先正常退出模型上下文，再传播原 143；其他异常及未排空路径不改。改动与单请求
 补验记录见 E09；不改历史报告、不重跑已通过 22 项，不修改 C++/CUDA 或全局会话类。
+后续 E09 已由用户回传 4/4 PASS，共同 P/D 正常卸载与进程清理检查通过；本项按
+原 push 生命周期/运行报告与独立共同收尾补验组合验收成功，未声称重新执行 push 整组。
+
+</details>
+
+<a id="pd-v84"></a>
+
+<details>
+<summary>PD-V84｜第 8 步普通 TP1→TP1、D Graph pull 生命周期</summary>
+
+2026-11-29 E09 收尾后，用户要求继续下一步。P=物理 GPU1 普通 TP1 Eager、
+D=物理 GPU0 普通 TP1 Graph，双端分页 KV（页长 128、预算 2048 Token）、FP16、
+Prefix/回传关闭。P 可见顺序 1/2/0、D 为 0/1/2，实际模型仅用 GPU1/0；
+GPU2 不部署模型，GPU3 不参加。复用 V66 产物、CUDA12.6/SM70 及已同步停机修正。
+
+本方向 7 项：old_boot、expired、announce_only、source_ready、target_ready、
+transfer_ready、client_disconnect；复用正式生命周期入口。四个配对/断连阶段核对
+P/D 副本均 0、物理 UUID、完整 head 与分页 128 布局；需计算的三个阶段要求实际
+P Prefill 完成。每项核对身份、请求/控制排空、KV 页归还；断连收到实际首 Token 后
+要求 D 新增 Graph 捕获/warmup 各 1、实际回放且无 Eager 回退、Graph 工作区释放。
+独立 runtime 检查本方向统计增量、P 三次 Prefill、D 拉取/P 未推送和服务身份保持。
+
+完整 inline 命令核对 E09 总退出码、4/4 PASS、Graph 与正常卸载/清理记录，校验其
+runner 固定摘要后复制并精确适配。保留已审查代码差异/修复摘要与 V66 产物核查；
+后台实时检查 GPU/端口/任务，阶段锁和公共锁防重复。无需再次更新 Git、编译或改动
+功能源码，不新增 .sh；只在新独立结果目录保存 runner、命令、PID、日志与报告。
+Python 负责测试/编排，正式调度/协议/KV/资源管理由 C++ 执行，GPU 计算和 IPC 为 CUDA。
+命令已 Review，外层/生成脚本 AST、Bash 语法、函数差异、卡位、计数与断言静态核查
+通过；以上为命令交付时记录，本地未编译、未加载原生扩展或运行模型。
+
+**服务器回传（2026-11-29）**：目录
+`/home/project/vllm_fastllm/test/distributed/results/20261129T060055Z_pd_v84_v85_tp1_tp1_graph_lifecycle_a224a00c`。
+用户回传总报告 PASS、8/8 全部 PASS；pull 7/7 PASS、子组退出码 0。四个配对/断连
+阶段均 P/D 副本 0，三个需计算阶段 source_prefill_done=true；全部请求、P/D 页与
+D Graph 已释放，未使用状态不变。断连 retries=0、captures +1、replays +3、
+warmups +1、eager_decodes +0，实际 Graph 和无回退检查通过。pull_runtime PASS，
+按既定检查包含 D 拉取/P 未推送、P 三次 Prefill 和身份保持；未贴传输统计原文，
+不编造传输批次或字节数。Git 为 `5a1a94c3c2bf6e7160226a7f61e6fd4559020161`、
+CUDA12.6/SM70，配置及修复摘要与计划一致。本项按约定范围验收成功，来源为用户
+服务器回传；本组完成，不重跑。
+
+</details>
+
+<a id="pd-v85"></a>
+
+<details>
+<summary>PD-V85｜第 8 步普通 TP1→TP1、D Graph push 生命周期</summary>
+
+V84 生命周期与运行核查均通过后，复用同一 P/D 模型服务，新增 8002 push Router，
+独立执行相同 7 项，改核查 P 推送/D 不拉取；再次要求断连实际 Graph 与 KV/工作区释放。
+最后按 E09 修正路径 SIGTERM 排空 P/D，要求两个普通 TP 原生 shutdown 均 PASS、
+shutdown_complete=true、请求 KV 和 Graph 资源清零，外层退出码均保留 143；
+仅以 pidfd 清理本轮进程，出现强杀或残留则 FAIL。卸载不将仍存在的通信上下文工作区
+当作本项要求清零的 Graph/KV 资源。
+
+两方向共 14 项生命周期，另有 8 项编排/运行/卸载核查，共 22 项，未超 50 项；
+总/子报告分别生成 Markdown/CSV/JSON/XLSX，失败保留证据与非零退出码。
+本组不覆盖生成准确性、并发取消、精确传输在途取消、真实超时或性能；第 7 步仍暂停。
+原 V08/V09 Eager 与 V82/V83 Attention 源端 Graph 组合已通过，不重复执行。
+**服务器回传（2026-11-29）**：与 V84 同目录，push 7/7 PASS、子组退出码 0，
+push_runtime 与 process_cleanup 均 PASS，总报告 8/8 PASS。断连 retries=0，
+D Graph 捕获 +1、回放 +3、warmup +1、Eager Decode +0；全部请求、P/D 页与
+D Graph 已释放，三个需计算阶段均 Prefill 完成。cleanup 记录 8 个 PID，
+forced=[]、remaining=[]；按既定 process_cleanup 检查，P/D 正常卸载和外层
+退出码 143 均通过。本次未单独贴总退出码、P/D shutdown 与服务退出码原文，
+不声称代理读取过这些文件。按完整 PASS 报告与实际用例/清理证据，本项验收成功。
+
+两方向共 14 项生命周期完成；累计本机 V72～V85 十四组合 130 项，E09 四项另计。
+V84/V85 回传时，108 项 Graph 扩展批次剩余 94 项，不代表第 8 步全量剩余数；
+当时建议的普通 TP1→TP2、P Eager/D Graph、Prefix/回传关闭 pull/push 各 7 项，
+随后已由 V86/V87 验收成功。当前剩余范围以主表及 PD-28 盘点为准。
+
+</details>
+
+<a id="pd-v86"></a>
+
+<details>
+<summary>PD-V86｜第 8 步普通 TP1→TP2、D Graph pull 生命周期</summary>
+
+2026-11-29 用户要求继续下一步。P=物理 GPU0 普通 TP1 Eager、D=物理 GPU1/2
+普通 TP2 Graph；两端可见 GPU 顺序均 0/1/2，分别选逻辑设备 0 与 1,2；GPU3 不参与。
+FP16、双端分页 128、预算 2048 Token，Prefix/回传关闭。复用 V66 产物、CUDA12.6/SM70
+与已同步的 E09 停机修正，不更新 Git、不编译、不修改功能源码、不写 .sh。
+
+沿用已通过 V84/V85 的后台编排，在新独立结果目录复制固定摘要 runner 并作精确适配。
+启动前核查前组总退出码、8/8 PASS、两方向 7/7 PASS 与配对覆盖、P/D 正常卸载及清理；
+阶段锁与公共锁避免重复，保留实时 GPU/端口/任务、源码差异与产物摘要核查。原报告不改，
+已通过矩阵不重跑。本方向 7 项为 old_boot、expired、announce_only、source_ready、
+target_ready、transfer_ready、client_disconnect；断连收到实际首 Token 后取消。
+逐项核对身份、请求排空、P 单 rank/D 双 rank KV 页归还；四个配对阶段验证物理 UUID、
+源完整 head、目标两分片无重叠连续覆盖与分页布局。需计算的三个阶段要求 P Prefill 完成。
+断连要求 D 两 rank 实际 Graph 捕获/回放、无 Eager 回退、工作区释放；runtime 分别保存
+两个 rank 的 Graph 与 NCCL 增量，并核查 D 拉取/P 未推送。
+
+Python 仅用于服务入口和测试编排；正式调度、协议、KV 与资源管理由 C++ 实现，
+模型计算、Graph 与 IPC 由 CUDA 路径执行。外层命令、生成 runner 的 Python AST、
+Bash 语法与函数差异已静态核查，双 rank 断言已 Review；本地未编译、未运行原生或 GPU
+测试。以上为命令交付时记录，后续服务器结果如下。
+
+**服务器回传（2026-11-29）**：目录
+`/home/project/vllm_fastllm/test/distributed/results/20261129T071003Z_pd_v86_v87_tp1_tp2_graph_lifecycle_c205a32b`。
+总报告 PASS、8/8 全部 PASS；pull 7/7 PASS、子组退出码 0。配置为 P=GPU0 TP1 Eager、
+D=GPU1/2 TP2 Graph，分页 128/2048 Token，Prefix/回传关闭，与命令一致。四个配对阶段
+P/D 副本索引均 0；需计算的三个阶段 Prefill 完成；全部请求、P/D 页与 D Graph 释放检查
+通过。断连 retries=0，Graph 捕获 +1、回放 +3、warmup +1、Eager Decode +0。
+pull_runtime PASS，按既定 runner 检查包含 D 双 rank Graph 增量一致、两 rank NCCL
+计数增加、D 拉取/P 未推送及身份保持；本次没有单独贴 runtime 原文，不编造 NCCL 次数
+或传输字节数。Git 为 `5a1a94c3c2bf6e7160226a7f61e6fd4559020161`、CUDA12.6/SM70，
+源摘要与既定配置一致。本项按用户服务器回传约定范围验收成功，未由代理本地代跑。
+
+</details>
+
+<a id="pd-v87"></a>
+
+<details>
+<summary>PD-V87｜第 8 步普通 TP1→TP2、D Graph push 生命周期</summary>
+
+V86 的生命周期与 runtime 均通过后，复用同一 P/D，启动临时 push Router，独立执行
+相同 7 项并核查 P 推送/D 未拉取。最后 SIGTERM 排空，检查 P 单 rank、D 双 rank
+正常卸载 PASS、shutdown_complete=true，全部请求 KV 与 Graph 资源归零，服务退出码
+保留 143；pidfd 只管理本轮进程，强杀或残留均 FAIL。通信上下文工作区不混同于本项
+必须释放的 KV/Graph 工作区。
+
+两方向共 14 项生命周期，另 8 项编排/运行/清理核查，共 22 项；生成 Markdown、CSV、
+JSON、XLSX、PID、完整命令、日志与退出码，失败保留部分报告并返回非零。
+不包含生成准确性、并发取消、精确传输在途取消、真实超时或性能；第 7 步仍暂停。
+**服务器回传（2026-11-29）**：与 V86 同目录，push 7/7 PASS、子组退出码 0，
+push_runtime 与 process_cleanup 均 PASS。断连 retries=0，Graph 捕获 +1、回放 +3、
+warmup +1、Eager Decode +0；需计算的三个阶段 Prefill 完成，全部请求与 KV/Graph
+释放检查通过。cleanup 记录 9 个 PID，forced=[]、remaining=[]；按既定收尾断言，
+P 单 rank/D 双 rank 正常卸载与服务退出码 143 检查通过。总退出码、原始 runtime、
+P/D shutdown 和服务退出码文件本次未单独贴出，不声称读取过这些原文。本项按用户
+完整 PASS 报告及实际子组/清理证据验收成功，本组完成，不重跑。
+
+本机 V72～V87 十六组合累计 144 项生命周期通过，E09 四项另计；108 项 Graph 扩展
+批次已完成 28 项，剩余 80 项，即 4 组配置、8 个 pull/push 实验。下一组建议普通
+TP2→TP1、P Eager/D Graph、Prefix/回传关闭的 pull/push 各 7 项。本轮仅登记结果，
+未修改功能代码或启动下一任务。
 
 </details>
 
@@ -2980,7 +3124,55 @@ Token ID 完整性、唯一 P/D 配对、Prefill/传输完成、请求释放、D
 
 命令后台运行，独立目录留存完整命令、PID、日志、退出码、JSON/CSV/Markdown/XLSX。
 已完成代码 Review、Python AST、Bash 语法、生成脚本差异和服务修正字节一致性核查；
-本地未编译、未运行模型或 GPU，服务器补验未启动。通过前不将 V82/V83 总 FAIL 改成 PASS。
+本地未编译、未运行模型或 GPU；以上为首次补验命令交付时记录。V82/V83 原报告的总 FAIL 始终保留，补验另记。
+
+**首次补验回传（2026-11-29）**：目录
+`/home/project/vllm_fastllm/test/distributed/results/20261129T053634Z_pd_e09_shutdown_4772ecee`。
+总报告 FAIL，已执行 2/4 项：preflight 因 `Git与E08准备报告不一致` 失败，
+process_cleanup PASS，但 pids/forced/remaining 均为空；模型服务及 graph_request
+均未执行，request_check.json、d.shutdown.json 缺失是尚未执行的结果，不是新的卸载失败。
+用户本次未单独贴出总退出码，不编造该文件内容。报告 Git 为
+`5a1a94c3c2bf6e7160226a7f61e6fd4559020161`，此前服务器已合并远端 sk；
+代理提供的补验命令仍锁定 E08 的 `7c06b854...`，未适配这次已授权代码同步。
+
+**同范围续验命令**：复用该次已归档 runner，验证固定摘要、仅上述启动失败、
+原退出码与空清理记录后，新建 `pd_e09_shutdown_retry` 目录；保留原 FAIL 和所有归档。
+不再要求新旧 Git 提交号相等，改核对：当前已提交代码与已审查的 sk 提交
+`cc678e5cc159b877377f4707a055601f61395133` 在非 Markdown 文件上相同；
+相对 E08，除已知 Python 入口修正、测试/项目记录外的非文档文件无变化；无未提交
+代码差异；磁盘上 PD 入口摘要为已知修复版本。差异/提交号/摘要保存至 revision_check.json。
+仍核查 V66 四个产物的原摘要及动态库、GPU/端口/已有任务空闲，复用两把锁防重复。
+新旧 Git 不同本身不再阻断；未知源码变化仍停止，不能仅改写旧报告 Git 或删除版本门槛。
+
+本轮仍仅 4 项、1 次正式 pull 生成 8 Token 后验证实际 D Graph 与 P/D 正常卸载，
+不重跑旧 22 项。使用已同步修复，命令不更新 Git、不编译、不改写功能源码或 .sh；
+后台 PID/命令/日志/退出码及四格式报告要求保持。命令 Review、外层和生成脚本 AST、
+Bash 语法、函数差异与本地 Git/修复摘要只读核查已通过；本地未编译或运行模型，
+以上为续验命令交付时记录，后续用户服务器结果如下。
+
+**续验回传（2026-11-29）**：目录
+`/home/project/vllm_fastllm/test/distributed/results/20261129T054318Z_pd_e09_shutdown_retry_fa1d8d0b`。
+用户回传总报告 PASS、4/4 全部 PASS：preflight、model_services_ready、graph_request、
+process_cleanup。实际 Git 为 `5a1a94c3c2bf6e7160226a7f61e6fd4559020161`，
+已审查代码对应 `cc678e5c...`，Python 入口修复摘要与预期一致，CUDA12.6/SM70。
+
+单次正式 pull 生成 8 Token；D Graph captures=1、replays=8、warmups=1、
+eager_decodes=0。D 拉取 24 批、786432 字节，P 两项传输计数均为 0。P 源副本 0
+（GPU1）到 D 副本 0（GPU0），连续到分页 KV；双端 request/transfer/pair 一致、
+released=true、error 为空，P prefill_done=true、D completed=true。pull 的
+P completed=false 符合本方向的记录语义，不追加为失败。准确性明确 NOT_EVALUATED。
+
+cleanup 记录 8 个 PID，forced=[]、remaining=[]。D 原生正常卸载原文已回传：
+status=PASS、event=shutdown、shutdown_complete=true；KV active=false、容量/Token/
+设备字节均为 0，Graph active=false、工作区及捕获/回放/warmup/Eager 计数归零，
+前缀设备/池字节及页计数为 0。allreduce 工作区仍记 388 字节，不将其混写为所有
+设备工作区归零；这不属于约定的 KV/Graph 清零范围，本轮进程最终均已退出。
+
+process_cleanup 的既定检查还覆盖 P EP 正常卸载与两端外层退出码 143；
+本次未单独贴出 P 卸载、P/D 退出码、总退出码或 stderr 原文，不声称直接读取这些文件。
+按完整 PASS 报告与已贴实际执行/卸载证据，E09 约定范围验收成功，来源为用户服务器
+回传；V82/V83 以原 22 项生命周期及本次共同收尾补验组合验收成功，原两次 FAIL
+归档保持原样，不重跑原用例。本次只更新 TODO，未修改功能代码或启动新任务。
 
 </details>
 
@@ -5677,9 +5869,15 @@ DP2×TP1→TP1 也由用户回传各 11/11 PASS、子组退出码 0、总编排 
 总报告 8/8 PASS；双源 Prefill、共享 EP 组身份、请求释放、传输方向和正常卸载检查通过。
 本机十组合累计 94 项。现有 AllReduce 计数不覆盖直接 EP 集合通信，不把它当作通信量。
 随后 V82/V83 同拓扑 D Graph 的 pull/push 各 11/11 生命周期 PASS、子组退出码 0、
-两项 runtime PASS；共 22 项实际 Graph/请求释放通过，独立停机证据检查 FAIL。总报告
-保留失败；后续日志确认总退出码 1、D 143 退出且缺正常卸载记录，最小入口修正和
-单请求补验见 E09，不重跑原 22 项或开启下一配置。
+两项 runtime PASS；共 22 项实际 Graph/请求释放通过，首次独立停机证据检查 FAIL。
+原总报告与退出码 1 保留；最小入口修正后的 E09 已由用户回传 4/4 PASS，实际 Graph、
+正常卸载与进程清理通过，V82/V83 按原用例与补验组合收尾。累计本机 V72～V83
+十二组合 116 项生命周期通过，E09 四项独立另计；原 22 项未重跑。随后 V84/V85
+普通 TP1→TP1 D Graph 的 pull/push 各 7/7 PASS、子组退出码 0，总编排 8/8 PASS；
+实际 Graph、分页 KV/请求释放及正常卸载核查通过。随后 V86/V87 普通 TP1→TP2
+D Graph 的 pull/push 各 7/7 PASS、子组退出码 0，总编排 8/8 PASS；双 rank Graph/NCCL、
+分片、传输方向与正常卸载检查通过，9 个进程无强杀或残留。本机 V72～V87 十六组合
+累计 144 项生命周期通过，本次结果登记未启动下一配置。
 既有 V08/V09、V64/V65 验收保留，不因换机自动重跑全部已通过项。
 传输进行中精确取消、真实超时和其他资源故障需补专门触发及断言；杀 rank/重启等归第 12 步，
 不把现有“传输完成后取消”当作覆盖全部故障。后续依次推进普通 DP2×TP1 与 Attention
@@ -5687,6 +5885,25 @@ DP2/EP2 的可行方向，并在正式入口支持的配置中逐项扩展 Graph
 并发取消等缺少脚本的场景属于待补测试，不能归为拓扑不可验而直接跳过。双端各两卡的
 完整配置、涉及 GPU3 跨卡 P2P 的正常交接等硬件受限组合留待后续，不记 PASS，也不要求
 本轮实现 CPU 中转。各组独立记录范围与状态，已通过项保留；不恢复第 7 步。
+
+**第 8 步剩余量盘点（2026-11-29，V86/V87 回传后）**：本机
+V72～V87 生命周期 144 项、E09 独立补验 4 项均已完成；这只是完成量，未固定第 8 步
+所有扩展矩阵的总数，不能据此给出全量剩余数或完成百分比。
+当前拓扑可列明的下一批建议为 P Eager、D Graph 开启、双端 Prefix/回传关闭，
+pull/push 分别执行：普通 TP1→TP1、TP1→TP2、TP2→TP1 各 2×7=14 项；
+普通 TP1→DP2×TP1、DP2×TP1→TP1、TP1→Attention DP2/EP2 各 2×11=22 项，
+双副本展开方式沿用当前四个配对/断连场景各覆盖两个副本的口径。
+共 6 种部署、12 个传输模式组合、108 项生命周期；已通过的 Attention DP2/EP2→TP1
+D Graph（V82/V83）不再计入，也不因换机重复旧 Eager 验收。108 是上述明确范围的
+此前确定的 Graph 扩展批次数量，不是第 8 步全部剩余量。其中普通 TP1→TP1 的
+14 项（PD-V84/V85）、TP1→TP2 的 14 项（PD-V86/V87）已由用户回传验收成功，
+剩余 80 项：TP2→TP1 的 14 项，TP1→普通 DP2×TP1、普通 DP2×TP1→TP1、
+TP1→Attention DP2/EP2 各 22 项，即 4 组配置、8 个 pull/push 实验。下一组建议
+TP2→TP1 的 14 项；本次仅登记 V86/V87 结果，未启动下一任务。
+Prefix 开启时的实际缓存命中/保留/取消后释放断言、并发取消、传输在途取消及真实超时
+仍需展开并确定独立 case 清单，不能把尚未定义的场景数编造成准确总数，也不能因现有
+脚本尚缺覆盖而当作拓扑不可测。回传/多轮复用归第 10 步，rank/服务故障隔离归第 12 步，
+不混入本次第 8 步计数；双端各两卡的完整部署及 GPU3 跨卡 P2P 正常路径继续留待后续。
 
 原始需求与历史记录：
 
