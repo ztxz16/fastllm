@@ -28,3 +28,10 @@ void FastllmRunGenericEp(FastllmGenericEp &ep, int rank, int layer, const void *
 bool FastllmTryGenericEpRoutedDecode(FastllmGenericEp &ep, int rank, int layer, const void *input,
     const float *probabilities, const float *bias, void *output, const int *live, bool normalize, float scale,
     int rows, int capacity, bool logits);
+
+struct FastllmMxfp4GroupedTp;
+std::shared_ptr<FastllmMxfp4GroupedTp> FastllmCreateMxfp4GroupedTp(int device, int hidden, int intermediate,
+                                                                   int experts, int topk);
+void FastllmBindMxfp4GroupedTp(FastllmMxfp4GroupedTp &tp, int layer, const std::vector<uint64_t> &gateDown);
+void FastllmRunMxfp4GroupedTp(FastllmMxfp4GroupedTp &tp, int layer, const void *input, const int32_t *ids,
+                              const float *scores, void *output, int rows, float gateCap, float upCap);

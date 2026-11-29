@@ -34,7 +34,11 @@ struct Mxfp4MarlinRouter {
                  const Data *gamma, float eps) const;
     bool Select(const Data &probabilities) const;
 };
+struct Mxfp4MarlinSiTU {
+    float gateBeta, linearBeta;
+};
 bool RunMxfp4MarlinTP(Mxfp4MarlinRank &rank, int layer, const Data &input,
         const Data &ids, const Data &scores, Data &activation, Data &output, bool *tpReduced = nullptr,
-        Mxfp4MarlinNorm *norm = nullptr, bool routesReady = false);
+        Mxfp4MarlinNorm *norm = nullptr, bool routesReady = false, const Mxfp4MarlinSiTU *situ = nullptr,
+        bool independentRouteTiles = false);
 }

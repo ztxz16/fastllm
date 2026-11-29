@@ -2,6 +2,7 @@
 // vendored DeepGEMM headers (MIT, third_party/deep_gemm). The P2P exchange,
 // routing and workspace layout below are independent of a particular GPU SKU.
 #include "devices/cuda/fastllm-mxfp4-ep-generic.h"
+#include "devices/cuda/fastllm-cuda-activation.cuh"
 #include "devices/cuda/fastllm-cuda-router-topk.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -618,7 +619,8 @@ __device__ void gatherRows(Buffers b, Shape s) {
 }
 __global__ void gather(Buffers b, Shape s) { gatherRows(b, s); }
 
-__global__ void activate(Buffers b, Shape s) {
+template<bool SiTU = false>
+__global__ void activate(Buffers b, Shape s, float gateCap = 0.f, float upCap = 0.f) {
     int count = b.counts[s.localE];
     for (int job = blockIdx.x; job < count; job += gridDim.x) {
         int2 task = b.tasks[job];
@@ -629,10 +631,13 @@ __global__ void activate(Buffers b, Shape s) {
         for (int chunk = threadIdx.x; chunk < s.i / 4; chunk += blockDim.x) {
             const float4 g = reinterpret_cast<const float4 *>(gate)[chunk];
             const float4 u = reinterpret_cast<const float4 *>(gate + s.i)[chunk];
-            const float4 values = make_float4((g.x / (1.f + __expf(-g.x))) * u.x * score,
-                                              (g.y / (1.f + __expf(-g.y))) * u.y * score,
-                                              (g.z / (1.f + __expf(-g.z))) * u.z * score,
-                                              (g.w / (1.f + __expf(-g.w))) * u.w * score);
+            auto product = [&](float gate, float up) {
+                if constexpr (SiTU)
+                    return float(BF(FastllmSiTUAndMul(float(BF(gate)), float(BF(up)), gateCap, upCap)));
+                return (gate / (1.f + __expf(-gate))) * up * score;
+            };
+            const float4 values = make_float4(product(g.x, u.x), product(g.y, u.y),
+                                              product(g.z, u.z), product(g.w, u.w));
             uint8_t scale;
             activation[chunk] = quantizeFour(values, scale);
             if (chunk % 8 == 0)
@@ -1420,3 +1425,5 @@ bool FastllmTryGenericEpRoutedDecode(FastllmGenericEp &ep, int rank, int layer, 
         {probabilities, bias, ids, normalize, scale, logits});
     return true;
 }
+
+#include "fastllm-mxfp4-grouped-tp.cuh"

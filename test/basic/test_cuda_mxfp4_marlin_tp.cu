@@ -20,6 +20,55 @@ static void Check(bool ok, const char *what) {
 }
 static void Cuda(cudaError_t rc) { Check(rc == cudaSuccess, cudaGetErrorString(rc)); }
 
+// Compare against the same packed weights in W4A16, including a partial workspace chunk.
+static void CheckGroupedSiTU(Mxfp4MarlinRank &rank, int h, int experts, int topk, std::mt19937 &rng) {
+    const Mxfp4MarlinSiTU situ{4.f, 25.f};
+    for (int rows : {512, 4097}) {
+        std::vector<float> x(rows * h), weights(rows * topk);
+        for (auto &v : x) v = float(int(rng() % 201) - 100) / 25.f;
+        Data input(FLOAT32, {rows, h}, x), ids(INT32, {rows, topk});
+        ids.Allocate(false);
+        for (int j = 0; j < rows * topk; ++j) {
+            int expert = ((j % topk) * 3 + j / topk) % experts;
+            // Mask a full token and individual slots in the vectorized top-10 reduction.
+            if (topk == 10 && (j < topk || j % 17 == 0)) expert = -1;
+            ((int32_t *)ids.cpuData)[j] = expert;
+            weights[j] = (1 + j % topk) / 24.f;
+        }
+        Data scores(FLOAT32, {rows, topk}, weights);
+        ToDataType(input, BFLOAT16);
+        for (auto *v : {&input, &ids, &scores}) v->ToDevice(CUDA, {0}, true);
+        for (int layer : {0, 2}) {
+            Data tmp, output;
+            Check(RunMxfp4MarlinTP(rank, layer, input, ids, scores, tmp, output, nullptr, nullptr, false, &situ),
+                  "grouped SiTU prefill failed");
+            std::vector<__nv_bfloat16> got(rows * h), expected(rows * h);
+            Cuda(cudaMemcpy(got.data(), output.cudaData, got.size() * 2, cudaMemcpyDeviceToHost));
+            for (int start = 0; start < rows; start += 128) {
+                int count = std::min(128, rows - start);
+                Data in, routeIds, routeScores, partial, ref;
+                in.FakeFrom(input, size_t(start) * h * 2);
+                in.Resize({count, h});
+                routeIds.FakeFrom(ids, size_t(start) * topk * 4);
+                routeIds.Resize({count, topk});
+                routeScores.FakeFrom(scores, size_t(start) * topk * 4);
+                routeScores.Resize({count, topk});
+                Check(RunMxfp4MarlinTP(rank, layer, in, routeIds, routeScores, partial, ref,
+                                       nullptr, nullptr, false, &situ), "W4A16 SiTU reference failed");
+                Cuda(cudaMemcpy(expected.data() + size_t(start) * h, ref.cudaData, size_t(count) * h * 2,
+                                cudaMemcpyDeviceToHost));
+            }
+            double error = 0, norm = 0;
+            for (size_t j = 0; j < got.size(); ++j) {
+                double v = float(expected[j]), delta = float(got[j]) - v;
+                error += delta * delta;
+                norm += v * v;
+            }
+            Check(norm > 0 && std::sqrt(error / norm) < .001, "grouped SiTU differs from W4A16");
+        }
+    }
+}
+
 int main() {
 #ifdef CUDA_NO_TENSOR_CORE
     return 77;
@@ -130,6 +179,14 @@ int main() {
         }
         Cuda(cudaGraphExecDestroy(exec));
         Cuda(cudaGraphDestroy(graph));
+    }
+    if (FastllmCudaRuntimeArch() == 120) {
+        CheckGroupedSiTU(*rank, h, experts, k, rng);
+        constexpr int ernieTopK = 10;
+        auto ernie = PrepareMxfp4MarlinRank(0, reference, h, experts, ernieTopK);
+        Check(bool(ernie), "top-10 SiTU shards rejected");
+        PackMxfp4MarlinRank(*ernie, reference);
+        CheckGroupedSiTU(*ernie, h, experts, ernieTopK, rng);
     }
     return 0;
 }
