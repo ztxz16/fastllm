@@ -12,7 +12,7 @@ namespace fastllm::cuda {
 // selection while reproducing its max/sum/division order exactly. One warp
 // then performs TopK; exact ties rebuild the original 64-thread lists and
 // merge tree so all supported shapes remain compatible with the legacy path.
-template <bool APPLY_SOFTMAX, int EXPERTS, int TOPK, bool APPLY_SIGMOID = false>
+template <bool APPLY_SOFTMAX, int EXPERTS, int TOPK, bool APPLY_SIGMOID = false, bool BATCH_SOFTMAX = false>
 __device__ __forceinline__ void SelectExpertFixedRow(
         const float *logits, const float *bias, int32_t *index, float *score,
         int hasBias, int needNorm, float routeScale, int token = blockIdx.x) {
@@ -52,6 +52,14 @@ __device__ __forceinline__ void SelectExpertFixedRow(
         }
         __syncthreads();
         probabilityLogits = softmaxProbabilities;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if constexpr (BATCH_SOFTMAX) {
+            static_assert(EXPERTS == 512 && TOPK == 10);
+            fastllm::cuda::SelectSoftmaxShortlist512<TOPK>(probabilityLogits, index, score,
+                needNorm, routeScale, softmaxReduce, scratch);
+            return;
+        }
+#endif
     }
     if constexpr (APPLY_SIGMOID) {
         // Match the standalone FP32 sigmoid, including its double division.

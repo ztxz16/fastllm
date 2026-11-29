@@ -1,5 +1,9 @@
 #include "fastllm-attention-workspace.cuh"
 #include "fastllm-paged-attention-params.cuh"
+#ifdef FASTLLM_ENABLE_FLASHINFER
+#include <cub/block/block_scan.cuh>
+#include <cub/block/block_reduce.cuh>
+#endif
 
 #ifdef FASTLLM_ENABLE_FLASHINFER
 static bool FastllmCanUseFlashInferPagedKV(const fastllm::Data &cache) {
@@ -335,7 +339,7 @@ __device__ __forceinline__ uint64_t FastllmFlashInferCeilDivU64(
     return (value + divisor - 1) / divisor;
 }
 
-__global__ void FastllmFlashInferUpdateDecodePlanKernel(
+__device__ void FastllmFlashInferBuildSerialPlan(
         FastllmFlashInferDecodePlanParams params) {
     if (blockIdx.x != 0 || threadIdx.x != 0) {
         return;
@@ -492,9 +496,92 @@ __global__ void FastllmFlashInferUpdateDecodePlanKernel(
     *params.status = 0;
 }
 
+// Use one lane per request for a one-token decode plan. Ragged queries and
+// batches larger than a CTA use the general planner with the same page rules.
+template<int Threads>
+__global__ void FastllmFlashInferUpdateDecodePlanKernel(FastllmFlashInferDecodePlanParams p) {
+    if constexpr (Threads == 1) {
+        FastllmFlashInferBuildSerialPlan(p);
+        return;
+    }
+    const uint32_t row = threadIdx.x;
+    const bool live = row < p.batchSize;
+    if (!p.qoIndptr || !p.kvIndptr || !p.status || !p.requestIndices || !p.qoTileIndices ||
+        !p.kvTileIndices || !p.mergeIndptr || !p.oIndptr || !p.kvChunkSize || !p.totalNumRows ||
+        !p.blockValidMask || !p.pageSize || !p.ctaTileQ || !p.groupSize || !p.maxBatchSizeIfSplit ||
+        p.qoIndptr[0] || p.kvIndptr[0]) {
+        FastllmFlashInferBuildSerialPlan(p);
+        return;
+    }
+    const bool invalid = live && (p.qoIndptr[row] != row || p.qoIndptr[row + 1] != row + 1 ||
+                                  p.kvIndptr[row + 1] < p.kvIndptr[row]);
+    if (__syncthreads_or(invalid)) {
+        FastllmFlashInferBuildSerialPlan(p);
+        return;
+    }
+
+    using Reduce = cub::BlockReduce<uint64_t, Threads>;
+    using Scan = cub::BlockScan<uint64_t, Threads>;
+    __shared__ typename Reduce::TempStorage reduce;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ uint64_t reduced;
+    const uint64_t tiles = FastllmFlashInferCeilDivU64(p.groupSize, p.ctaTileQ);
+    uint64_t pages = live ? p.kvIndptr[row + 1] - p.kvIndptr[row] : 0;
+    if (p.windowLeft >= 0) {
+        pages = min(pages, FastllmFlashInferCeilDivU64(uint64_t(p.windowLeft) + p.ctaTileQ, p.pageSize));
+    }
+    pages = max(pages, uint64_t(1));
+    const uint64_t maximum = Reduce(reduce).Reduce(pages,
+        [] __device__ (uint64_t a, uint64_t b) { return a > b ? a : b; });
+    if (row == 0) reduced = maximum;
+    __syncthreads();
+    uint64_t high = reduced, low = max(uint64_t(128 / p.pageSize), uint64_t(1));
+    __syncthreads();
+    while (low < high) {
+        const uint64_t mid = (high + low) / 2;
+        const uint64_t sum = Reduce(reduce).Sum(live ? tiles * FastllmFlashInferCeilDivU64(pages, mid) : 0);
+        if (row == 0) reduced = sum;
+        __syncthreads();
+        if (reduced > p.maxBatchSizeIfSplit) low = mid + 1;
+        else high = mid;
+        __syncthreads();
+    }
+
+    const uint64_t chunks = live ? FastllmFlashInferCeilDivU64(pages, low) : 0;
+    uint64_t offset, total;
+    Scan(scan).ExclusiveSum(chunks, offset, total);
+    if (total * tiles > p.paddedBatchSize || low * p.pageSize > UINT32_MAX) {
+        FastllmFlashInferBuildSerialPlan(p);
+        return;
+    }
+    for (uint64_t i = total * tiles + row; i < p.paddedBatchSize; i += Threads) {
+        p.blockValidMask[i] = false;
+    }
+    if (live) {
+        p.mergeIndptr[row] = p.oIndptr[row] = uint32_t(offset);
+        for (uint32_t q = 0; q < tiles; ++q) {
+            for (uint32_t k = 0; k < chunks; ++k) {
+                const uint32_t i = uint32_t(offset * tiles + q * chunks + k);
+                p.requestIndices[i] = row;
+                p.qoTileIndices[i] = q;
+                p.kvTileIndices[i] = k;
+                p.blockValidMask[i] = true;
+            }
+        }
+    }
+    if (row == 0) {
+        p.mergeIndptr[p.batchSize] = p.oIndptr[p.batchSize] = uint32_t(total);
+        *p.totalNumRows = p.batchSize;
+        *p.kvChunkSize = uint32_t(low * p.pageSize);
+        *p.status = 0;
+    }
+}
+
 cudaError_t FastllmFlashInferUpdateDecodePlan(
         const FastllmFlashInferDecodePlanParams &params, cudaStream_t stream) {
-    FastllmFlashInferUpdateDecodePlanKernel<<<1, 1, 0, stream>>>(params);
+    if (params.batchSize > 1 && params.batchSize <= 256 && params.batchSize == params.maxTotalNumRows)
+        FastllmFlashInferUpdateDecodePlanKernel<256><<<1,256,0,stream>>>(params);
+    else FastllmFlashInferUpdateDecodePlanKernel<1><<<1,1,0,stream>>>(params);
     return cudaGetLastError();
 }
 

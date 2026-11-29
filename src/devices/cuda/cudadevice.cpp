@@ -8042,13 +8042,18 @@ namespace fastllm {
         output.Resize(dims);
     }
 
+    // Skip initialization only for a packed output that the following kernel
+    // overwrites in full. Expanded buffers retain their initialization policy.
+    static void AllocateCudaOverwrite(Data &output, uint64_t elementsWritten) {
+        output.Allocate(!output.expansionDims.empty() || elementsWritten > INT_MAX ||
+                        elementsWritten != output.Count(0));
+    }
+
     void CudaMatMulOp::Run(const std::string &opType, const fastllm::DataDict &datas,
                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
-
-        output.Allocate();
 
         float alpha = floatParams.find("alpha") != floatParams.end() ? floatParams.find("alpha")->second : 1.0f;
         int group = intParams.find("group") != intParams.end() ? intParams.find("group")->second : 1;
@@ -8063,6 +8068,7 @@ namespace fastllm {
         int batch1 = input1.Count(0) / input1Spatial;
 
         int outputSpatial = output.Count(output.dims.size() - 2) * group;
+        AllocateCudaOverwrite(output, uint64_t(batch1) * n * k);
         FastllmCudaBatchMatMul(input0, input1, output,
                                input0Spatial, input1Spatial, outputSpatial, input0Stride, input1Stride,
                                batch1, n, m, k, alpha);
@@ -8104,8 +8110,6 @@ namespace fastllm {
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
 
-        output.Allocate();
-
         float alpha = floatParams.find("alpha") != floatParams.end() ? floatParams.find("alpha")->second : 1.0f;
         int group = intParams.find("group") != intParams.end() ? intParams.find("group")->second : 1;
         int input0Spatial = input0.Count(input0.dims.size() - 2) * group;
@@ -8119,6 +8123,7 @@ namespace fastllm {
         int batch1 = input1.Count(0) / input1Spatial;
 
         int outputSpatial = output.Count(output.dims.size() - 2) * group;
+        AllocateCudaOverwrite(output, uint64_t(batch1) * n * k);
         FastllmCudaBatchMatMulTransB(input0, input1, output,
                                      input0Spatial, input1Spatial, outputSpatial, input0Stride, input1Stride,
                                      batch1, n, m, k, alpha);
@@ -8373,7 +8378,7 @@ namespace fastllm {
                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
-        output.Allocate();
+        AllocateCudaOverwrite(output, input.Count(0));
 
         float v = floatParams.find("v") != floatParams.end() ? floatParams.find("v")->second : 1.0;
         AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
@@ -9090,7 +9095,7 @@ namespace fastllm {
                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
-        output.Allocate();
+        AllocateCudaOverwrite(output, input.Count(0) * input.dims.back());
         FastllmCudaMakeDecayMask(input, output);
     }
 

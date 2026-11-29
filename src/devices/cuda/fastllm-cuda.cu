@@ -2265,6 +2265,20 @@ __global__ void FastllmSigmoidMulToKernel(
     }
 }
 
+// Broadcast one FP32 gate over a contiguous row. Only the gate owner
+// evaluates the promoted sigmoid; the vector products retain FP32 rounding.
+__global__ void FastllmSigmoidMulRowsKernel(float4 *input, const float *gate, int vectors) {
+    const int row = blockIdx.x;
+    __shared__ float probability;
+    if (threadIdx.x == 0) probability = FastllmSigmoidMulToProbability(gate[row]);
+    __syncthreads();
+    float4 *values = input + size_t(row) * vectors;
+    for (int i = threadIdx.x; i < vectors; i += blockDim.x) {
+        const float4 v = values[i];
+        values[i] = {v.x * probability, v.y * probability, v.z * probability, v.w * probability};
+    }
+}
+
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 
 // Aligned BF16 vectors preserve the scalar rounding points for residuals and gates.
@@ -7586,7 +7600,13 @@ bool FastllmCudaSigmoidMulTo(fastllm::Data &input,
     const int blocks = (len + threads - 1) / threads;
     const int channelLen = len / gateLen;
     bool launched = false;
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == fastllm::FLOAT32 && gate.dataType == fastllm::FLOAT32 &&
+        gateLen >= 32 && channelLen >= 128 && channelLen % 4 == 0 &&
+        !(reinterpret_cast<uintptr_t>(inputData) % alignof(float4))) {
+        FastllmSigmoidMulRowsKernel<<<gateLen, std::min(256, channelLen / 4)>>>(
+            static_cast<float4 *>(inputData), static_cast<const float *>(gateData), channelLen / 4);
+        launched = true;
+    } else if (input.dataType == fastllm::DataType::FLOAT32) {
         launched = FastllmCudaLaunchSigmoidMulTo(
             (float*)inputData, gateData, gate.dataType,
             len, gateLen, channelLen, blocks, threads);
@@ -12417,10 +12437,10 @@ __global__ void FastllmFusedSigmoidSelectExpert256Top10Kernel(
     }
 }
 
-template <bool Softmax, int Experts, int TopK, bool Sigmoid = false>
+template <bool Softmax, int Experts, int TopK, bool Sigmoid = false, bool BatchSoftmax = false>
 __global__ void FastllmSelectExpertFixedTopKKernel(const float *logits, const float *bias, int32_t *index,
                                                    float *score, int hasBias, int needNorm, float routeScale) {
-    fastllm::cuda::SelectExpertFixedRow<Softmax, Experts, TopK, Sigmoid>(
+    fastllm::cuda::SelectExpertFixedRow<Softmax, Experts, TopK, Sigmoid, BatchSoftmax>(
         logits, bias, index, score, hasBias, needNorm, routeScale);
 }
 
@@ -13547,9 +13567,13 @@ bool FastllmCudaFusedSoftmaxSelectExpert(
             return false;
         }
         const int tokens = (int)(logits.Count(0) / 512);
-        FastllmSelectExpertFixedTopKKernel<true, 512, 10><<<tokens, 256>>>(
-            cudaLogits, cudaBias, cudaIndex, cudaScore,
-            hasBias ? 1 : 0, needNorm ? 1 : 0, routeScale);
+        if (tokens >= 32 && !hasBias) {
+            FastllmSelectExpertFixedTopKKernel<true, 512, 10, false, true><<<tokens, 256>>>(
+                cudaLogits, nullptr, cudaIndex, cudaScore, 0, needNorm, routeScale);
+        } else {
+            FastllmSelectExpertFixedTopKKernel<true, 512, 10><<<tokens, 256>>>(
+                cudaLogits, cudaBias, cudaIndex, cudaScore, hasBias, needNorm, routeScale);
+        }
         const cudaError_t state = cudaGetLastError();
         if (state != cudaSuccess) {
             checkCudaErrors(

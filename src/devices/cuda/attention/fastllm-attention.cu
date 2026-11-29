@@ -1,3 +1,4 @@
+#include <type_traits>
 #include "fastllm-attention-common.cuh"
 
 #ifdef FASTLLM_ENABLE_FLASHINFER
@@ -563,16 +564,6 @@ __global__ void SimpleMask(float* a, float *b, float maskValue, int spatial) {
 }
 
 template <int THREAD_PER_BLOCK>
-__global__ void SimpleMask(half* a, half *b, half maskValue, int spatial) {
-    int i = threadIdx.x + blockIdx.x * blockDim.x;
-    if (i < spatial) {
-        if (__half2float(b[i]) > 0.99) {
-            a[i] = maskValue;
-        }
-    }
-}
-
-template <int THREAD_PER_BLOCK>
 __global__ void FastllmAttentionMaskKernel(float* a, float *b, float maskValue, int n, int m, int spatial) {
     int on = blockIdx.x / m;
     int om = blockIdx.x % m;
@@ -803,6 +794,25 @@ __global__ void FastllmMaskedSoftmaxHalfKernel(
         scoreRow, scoreRow, keys, nullptr, nullptr);
 }
 
+// Keep the reduction tree identical for a single head and pointer-batched GQA.
+static void LaunchHalfAttentionSoftmax(half *scores, const half *mask, int rows, int queries,
+                                      int keys, int headsPerMask, uint64_t maskBatchStride,
+                                      uint64_t maskRowStride) {
+    auto launch = [&](auto block) {
+        constexpr int threads = decltype(block)::value;
+        if (mask) {
+            FastllmMaskedSoftmaxHalfKernel<threads><<<rows, threads>>>(
+                scores, mask, queries, keys, headsPerMask, maskBatchStride, maskRowStride);
+        } else {
+            FastllmSoftmaxKernelInner1<threads><<<rows, threads>>>(scores, scores, rows, keys);
+        }
+    };
+    if (keys < 8) launch(std::integral_constant<int, 1>{});
+    else if (keys < 64) launch(std::integral_constant<int, 8>{});
+    else if (keys < 512) launch(std::integral_constant<int, 64>{});
+    else launch(std::integral_constant<int, 256>{});
+}
+
 __global__ void FastllmMaskedAttentionPointersKernel(
         half **pointers, half *q, half *k, half *v, half *output, half *scores,
         int heads, int group, uint64_t queryStride, uint64_t keyStride,
@@ -874,15 +884,8 @@ static bool TryBatchedMaskedHalfAttention(
     if (status == CUBLAS_STATUS_SUCCESS) {
         const uint64_t maskBatchStride = mask.dims.size() == 3 ? mask.strides[0] : 0;
         const uint64_t maskRowStride = mask.strides[mask.dims.size() - 2];
-#define FASTLLM_MASKED_SOFTMAX(THREADS) \
-        FastllmMaskedSoftmaxHalfKernel<THREADS><<<rows, THREADS>>>( \
-            scores, (const half *)mask.cudaData, queries, keys, heads / batches, \
-            maskBatchStride, maskRowStride)
-        if (keys < 8) { FASTLLM_MASKED_SOFTMAX(1); }
-        else if (keys < 64) { FASTLLM_MASKED_SOFTMAX(8); }
-        else if (keys < 512) { FASTLLM_MASKED_SOFTMAX(64); }
-        else { FASTLLM_MASKED_SOFTMAX(256); }
-#undef FASTLLM_MASKED_SOFTMAX
+        LaunchHalfAttentionSoftmax(scores, static_cast<const half *>(mask.cudaData), rows, queries,
+                                   keys, heads / batches, maskBatchStride, maskRowStride);
         status = cublasHgemmBatched(
             handle, CUBLAS_OP_N, CUBLAS_OP_N,
             v.dims[2], queries, keys, &one,
@@ -1486,20 +1489,8 @@ FastllmCudaPermute(*((fastllm::Data*)&output), {1, 0, 2});
                     CausalMask<256, half> <<<q1, 256>>>(qk, __float2half_rn(0), q1, k1, k1 - q1);
                     FastllmSoftmaxKernelInner1WithCausalMask<128> <<< q1, 128 >>>(qk, qk, q1, k1, k1 - q1);
                 } else {
-                    if (maskd != nullptr) {
-                        SimpleMask<256> <<< (q1 * k1 / 256) + 1, 256>>>(qk, maskd + (i / (q0 / batch)) * maskStride, __float2half_rn(-10000), q1 * k1);
-                    }
-
-                    int outer = q1;
-                    if (k1 < 8) {
-                        FastllmSoftmaxKernelInner1<1> <<< outer, 1 >>>(qk, qk, outer, k1);
-                    } else if (k1 < 64) {
-                        FastllmSoftmaxKernelInner1<8> <<< outer, 8 >>>(qk, qk, outer, k1);
-                    } else if (k1 < 512) {
-                        FastllmSoftmaxKernelInner1<64> <<< outer, 64 >>>(qk, qk, outer, k1);
-                    } else {
-                        FastllmSoftmaxKernelInner1<256> <<< outer, 256 >>>(qk, qk, outer, k1);
-                    }
+                    const half *headMask = maskd ? maskd + (i / (q0 / batch)) * maskStride : nullptr;
+                    LaunchHalfAttentionSoftmax(qk, headMask, q1, q1, k1, 1, 0, k1);
                 }
 
                 status = cublasHgemmStridedBatched(fastllmCublasHandle,

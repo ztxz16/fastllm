@@ -69,7 +69,13 @@ template <typename T> static bool Run(int type) {
     const int counts[] = {16 / int(sizeof(T)), 2560, 10240,
                           std::min(81920, 36 * 512 * 16 / int(sizeof(T))),
                           36 * 512 * 16 / int(sizeof(T))};
-    constexpr int maxBytes = 36 * 512 * 16;
+    bool twoSlice = type == fastllm::FLOAT32;
+    for (int rank : {0, 1}) {
+        cudaDeviceProp prop{};
+        Check(cudaGetDeviceProperties(&prop, rank));
+        twoSlice &= prop.major == 12 && prop.minor == 0;
+    }
+    const int maxBytes = (twoSlice ? 16 : 8) * 1024 * 1024;
     constexpr int iterations = 300;
     std::atomic<bool> passed(true);
     std::vector<std::thread> workers;
@@ -92,6 +98,17 @@ template <typename T> static bool Run(int type) {
                 passed.store(false); return;
             }
             Verify<T><<<64, 256, 0, cudaStreamPerThread>>>(dest, count, iteration, errors);
+        }
+        for (int bytes : {8 * 1024 * 1024, 10 * 1024 * 1024, maxBytes}) {
+            if (bytes > maxBytes) continue;
+            const int count = bytes / sizeof(T);
+            for (T *dest : {inputs[0], output}) {
+                Fill<T><<<256, 256, 0, cudaStreamPerThread>>>(inputs[0], count, rank, iterations);
+                if (!FastllmTryTP2P2PAllReduce(inputs[0], dest, count, type, rank)) {
+                    passed.store(false); return;
+                }
+                Verify<T><<<256, 256, 0, cudaStreamPerThread>>>(dest, count, iterations, errors);
+            }
         }
         // One rank's destination is unaligned. Both must reject together,
         // then resume the sequence with a valid reduction.

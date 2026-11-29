@@ -2751,6 +2751,7 @@ struct FastllmTP2P2PState {
     FastllmTP2P2PSignal *signals[2] = {nullptr, nullptr};
     void *sumInputs[2] = {nullptr, nullptr};
     int maxSumBlocks = FASTLLM_TP2_P2P_MAX_BLOCKS;
+    bool twoSliceFp32 = true;
     std::atomic<uint32_t> sequence[2];
     HostPointerSlot hostPointerSlots[2];
 
@@ -2935,6 +2936,9 @@ bool FastllmInitTP2P2PState(FastllmTP2P2PState &state) {
             cudaGetLastError(); ok = false; break;
         }
         state.maxSumBlocks = std::min(state.maxSumBlocks, multiprocessors);
+        cudaDeviceProp prop{};
+        state.twoSliceFp32 &= cudaGetDeviceProperties(&prop, state.devices[rank]) == cudaSuccess &&
+                              prop.major == 12 && prop.minor == 0;
         cudaError_t peerState = cudaDeviceEnablePeerAccess(state.devices[1 - rank], 0);
         if (peerState == cudaErrorPeerAccessAlreadyEnabled) {
             cudaGetLastError();
@@ -3107,31 +3111,8 @@ void FastllmLaunchTP2P2PReduce(
 
 } // namespace
 
-bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count,
-                             int dataType, int deviceId) {
-    if (!data || !dest || count <= 0 || g_ncclWorldSize != 2 || g_ncclRanks.size() != 2 ||
-        (dataType != fastllm::DataType::FLOAT16 &&
-         dataType != fastllm::DataType::BFLOAT16 &&
-         dataType != fastllm::DataType::FLOAT32) ||
-        FastllmCudaGetNcclForceSync()) return false;
-    const size_t bytes = (size_t)count *
-        (dataType == fastllm::DataType::FLOAT32 ? sizeof(float) : sizeof(uint16_t));
-    if (bytes % 16 || bytes > FASTLLM_TP2_P2P_MAX_BYTES) return false;
-    cudaSetDevice(deviceId);
-    // Graph-enabled models also submit eager prefixes and draft work. Only
-    // actual capture must avoid the host pointer/sequence protocol.
-    if (FastllmCudaGraphIsCapturingFast()) return false;
-    FastllmTP2P2PState &state = FastllmGetTP2P2PState();
-    if (!FastllmInitTP2P2PState(state)) return false;
-    // State belongs to its original device pair. A later model/communicator
-    // must not reuse its peer signals with a different rank mapping.
-    for (int r = 0; r < 2; ++r) {
-        auto it = g_ncclRanks.find(state.devices[r]);
-        if (it == g_ncclRanks.end() || it->second != r) return false;
-    }
-    auto rankIt = g_ncclRanks.find(deviceId);
-    if (rankIt == g_ncclRanks.end()) return false;
-    const int rank = rankIt->second;
+static bool FastllmSubmitTP2P2PSumSlice(void *data, void *dest, int count, size_t bytes,
+        int dataType, int deviceId, FastllmTP2P2PState &state, int rank) {
     bool eligible = (uintptr_t)data % 16 == 0 && (uintptr_t)dest % 16 == 0;
     const void *input = data;
     if (eligible && bytes > state.maxSumBlocks * 512ULL * 16) {
@@ -3155,6 +3136,49 @@ bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count,
         printf("[Fastllm] TP2 P2P sum launch failed on cuda:%d (%s).\n",
                deviceId, cudaGetErrorString(error));
         FastllmCudaSetThreadError();
+    }
+    return true;
+}
+
+bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count,
+                             int dataType, int deviceId) {
+    if (!data || !dest || count <= 0 || g_ncclWorldSize != 2 || g_ncclRanks.size() != 2 ||
+        (dataType != fastllm::DataType::FLOAT16 &&
+         dataType != fastllm::DataType::BFLOAT16 &&
+         dataType != fastllm::DataType::FLOAT32) ||
+        FastllmCudaGetNcclForceSync()) return false;
+    const size_t bytes = (size_t)count *
+        (dataType == fastllm::DataType::FLOAT32 ? sizeof(float) : sizeof(uint16_t));
+    const bool twoSlices = bytes > FASTLLM_TP2_P2P_MAX_BYTES;
+    if (bytes % 16 || (twoSlices && (dataType != fastllm::FLOAT32 ||
+        bytes > 2 * FASTLLM_TP2_P2P_MAX_BYTES || bytes % 32))) return false;
+    cudaSetDevice(deviceId);
+    // Graph-enabled models also submit eager prefixes and draft work. Only
+    // actual capture must avoid the host pointer/sequence protocol.
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+    FastllmTP2P2PState &state = FastllmGetTP2P2PState();
+    if (!FastllmInitTP2P2PState(state)) return false;
+    // State belongs to its original device pair. A later model/communicator
+    // must not reuse its peer signals with a different rank mapping.
+    for (int r = 0; r < 2; ++r) {
+        auto it = g_ncclRanks.find(state.devices[r]);
+        if (it == g_ncclRanks.end() || it->second != r) return false;
+    }
+    auto rankIt = g_ncclRanks.find(deviceId);
+    if (rankIt == g_ncclRanks.end()) return false;
+    const int rank = rankIt->second;
+    if (twoSlices && !state.twoSliceFp32) return false;
+    // Reuse the small collective's immutable staging area on SM120 PCIe
+    // pairs. Both halves are aligned and execute in order on the rank stream.
+    const int slice = twoSlices ? count / 2 : count;
+    const size_t sliceBytes = twoSlices ? bytes / 2 : bytes;
+    if (!FastllmSubmitTP2P2PSumSlice(data, dest, slice, sliceBytes, dataType, deviceId, state, rank))
+        return false;
+    if (twoSlices) {
+        auto *src = static_cast<char *>(data) + sliceBytes;
+        auto *dst = static_cast<char *>(dest) + sliceBytes;
+        if (!FastllmSubmitTP2P2PSumSlice(src, dst, slice, sliceBytes, dataType, deviceId, state, rank))
+            FastllmNcclAllReduceNoCustom(src, dst, slice, dataType, deviceId);
     }
     return true;
 }
