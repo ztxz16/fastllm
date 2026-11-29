@@ -21,6 +21,7 @@
 | 专家计算与有序合并 | 已接入本 rank 专家计算和按专家 ID 顺序合并；见 [README.md:115](README.md#L115)、[qwen_moe_kernels.cuh:234](../../src/distributed/qwen_moe_kernels.cuh#L234) | CUDA C++、cuBLAS；可选 CUTLASS SM70 专家 GEMM | 全链路不变性 [EP-02](../../project/TODO.md#ep-02)；固定 Split-K 评估 [EP-09](../../project/TODO.md#ep-09) |
 | Decode CUDA Graph | 已接入联合轮次的捕获、元数据更新与回放；见 [README.md:94](README.md#L94) | C++ 路径选择；CUDA C++ / CUDA Runtime 资源管理 | 原路径生命周期见 [EP-04](../../project/TODO.md#ep-04)；新通信路径兼容见 [EP-11](#ep-11) |
 | Prefill CUDA Graph | 待实现：为 Prefill 接入图捕获与回放，具体方案待定 | 拟由 C++ 选择执行路径；CUDA C++ / CUDA Runtime 管理图与缓冲区 | 功能范围见 [EP-15](#ep-15) |
+| 混合 Prefill/Decode 轮次的执行模式 | 当前新 Prefill 使整组退回 Eager；与 vLLM / SGLang 的条件化 Graph 协商存在差异 | 当前 C++ 统一选择轮次模式；后续方案待定 | 差异、改进边界及协同验收见 [EP-16](#ep-16) |
 | 按专家目标 rank 按需分发 | 待实现：只向所选专家所在 rank 发送输入，返回对应专家贡献 | C++ 协议与资源管理；CUDA C++ 或 Triton 打包/解包 | 通信、Graph、模型生成、性能分别见 [EP-10](#ep-10)～[EP-13](#ep-13) |
 
 ## 2. 功能改进与验收清单
@@ -45,6 +46,7 @@
 | [EP-13](#ep-13) | 新通信路径的通信量与性能 | 分别测量有效载荷、控制通信、打包/回收开销和端到端收益；如实记录退化场景。 |
 | [EP-14](#ep-14) | Prompt 最多 2048 Token 的硬限制 | 记录当前 Attention DP/EP 路径的 Prompt、上下文与 KV 容量限制；修改方案、目标长度和验收范围待定。 |
 | [EP-15](#ep-15) | Prefill CUDA Graph 支持 | 为正式 Prefill 路径增加图捕获与回放；长度适配、捕获范围、回退策略及验收方案待定。 |
+| [EP-16](#ep-16) | 混合 Prefill/Decode 轮次的 Graph 协商 | 记录当前整组 Eager 与 vLLM / SGLang 的策略差异；讨论按整组能力选择 Graph 或回退，修改方案待定。 |
 
 请求路由统一与默认 `load` 复用 [RT-01](../../project/TODO.md#rt-01)，
 健康副本轮询与排队复用 [RT-02](../../project/TODO.md#rt-02)；
@@ -176,8 +178,8 @@ Prefill、只是每块最多 2048 Token。
 **现状**：当前 Attention DP/EP 仅支持 Decode CUDA Graph。新请求的 Prefill 会关闭该联合
 轮次的 Graph，见 [moe_generate.cpp:154](../../tools/src/moe_generate.cpp#L154)；
 执行器还会拒绝 Prefill 的 Graph 模式，并要求 Graph 轮次中每个活跃 rank 只处理 1 个 Token，见
-[qwen3_layer.cu:1431](../../src/distributed/qwen3_layer.cu#L1431)、
-[qwen3_layer.cu:1488](../../src/distributed/qwen3_layer.cu#L1488)。这是当前实现边界。
+[qwen3_layer.cu:1438](../../src/distributed/qwen3_layer.cu#L1438)、
+[qwen3_layer.cu:1494](../../src/distributed/qwen3_layer.cu#L1494)。这是当前实现边界。
 
 **功能目标与待定方案**：在正式 Prefill 推理路径接入 CUDA Graph 捕获与回放。
 不同 Prompt 长度的适配、完整图或分段图、捕获与缓存策略、固定缓冲区生命周期、
@@ -187,3 +189,38 @@ Prefill、只是每块最多 2048 Token。
 **范围关系**：[EP-11](#ep-11) 跟踪按需通信接入现有 Decode Graph 的兼容性；本项单独扩展
 Prefill Graph。Prompt 长度硬限制仍由 [EP-14](#ep-14) 跟踪，支持 Prefill Graph 不等于解除该限制。
 本次仅记录需求，未修改推理实现或执行 GPU 验证。
+
+<a id="ep-16"></a>
+
+### EP-16｜混合 Prefill/Decode 轮次的 Graph 协商差异
+
+**需求记录（2026-11-29）**：用户要求记录与 vLLM / SGLang 的执行策略差异，修改方案待定。
+汇总与当前状态见 [TODO](../../project/TODO.md#ep-16)。
+
+**当前行为**：例如 GPU0 开始 Prefill、GPU1～3 继续 Decode，只要任一 rank 出现新请求，
+协调器就关闭整轮 Graph，所有 rank 使用 Eager。依据为
+[moe_generate.cpp:154](../../tools/src/moe_generate.cpp#L154)；统一模式下发见
+[moe_generate.cpp:174](../../tools/src/moe_generate.cpp#L174)。因此新请求准入也会影响其他
+rank 的 Decode 执行路径。这是当前实现策略，不是 EP 必须遵守的“有 Prefill 就全组 Eager”规则。
+
+**上游对照（2026-11-29 查阅主分支；受后端、配置与形状限制）**：
+
+| 引擎 | 整组协同与混合轮次行为 | 依据 |
+| --- | --- | --- |
+| vLLM | 在 Eager、分段 Graph、完整 Graph 中统一取各 rank 模式的最低档；任一 rank 只能 Eager 时全组 Eager。Prefill 支持分段 Graph 等路径，混合轮次不必一律 Eager。 | [dp_utils.py:114](https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/dp_utils.py#L114)、[官方 CUDA Graph 模式说明](https://docs.vllm.ai/en/latest/design/cuda_graphs/#cudagraphmodes) |
+| SGLang | 汇总各 rank 对 Decode / Prefill Graph 的投票；出现 Prefill 会禁用整组 Decode Graph。在支持的 breakable Prefill Graph 配置下，符合条件的 Decode 可转换为单 Token Extend，让整组回放 Prefill Graph；否则回退。 | [dp_attn.py:333](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/scheduler_components/dp_attn.py#L333)、[dp_attn.py:413](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/scheduler_components/dp_attn.py#L413)、[dp_attn.py:455](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/scheduler_components/dp_attn.py#L455)、[dp_attn.py:934](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/scheduler_components/dp_attn.py#L934) |
+
+上述是有条件的能力对照，不表示两者在任意部署下都能使用混合轮次 Graph，也不表示各 rank
+可以任意混用执行模式。SGLang 上述 Prefill Graph 路径还会拒绝含无 Token rank 的轮次，见
+[prefill_cuda_graph_runner.py:1572](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py#L1572)。
+
+**待讨论改进**：结合 [EP-15](#ep-15) 的 Prefill Graph 能力，评估按整组可执行能力选择
+完整图、分段图或 Eager；保持各层 EP 通信顺序、数据形状及缓冲区生命周期一致。
+不直接删除现有保护条件；具体模式集合、协商协议、padding 和回退条件待设计。
+
+**职责与验收边界**：拟由 C++ 负责能力汇总与轮次模式选择，CUDA C++ / CUDA Runtime
+负责图回放及缓冲区，Python 仅用于配置和验收编排。本项独立验收混合轮次的模式选择与
+组内协议一致性：覆盖全 Decode、Prefill 与 Decode 混合、含空闲 rank、形状不受支持和模式
+切换，记录各 rank 的实际模式与回退原因，验证通信无错配或死锁。具体支持配置与通过标准
+待设计确认；Prefill 图本身归 EP-15，模型生成回归与性能分别归 EP-03、EP-05。
+本次仅记录差异，未修改推理实现或执行 GPU 验证。
