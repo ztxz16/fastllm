@@ -9357,7 +9357,10 @@ static void RunBatchDSADecode(const fastllm::Data &query,
         fusedFP4 = fusedFP4 && aligned && row.fp4 && !row.fp8 && row.keyStride == kvHeads * dim &&
             (!row.indices || topK);
     }
-    AssertInFastLLM(count <= 2048, "Batched DSA supports at most 2048 selected keys.");
+    // ERNIE includes its 128-token causal window alongside 2048 selected keys.
+    // The 256-wide generic score and value kernels tile the full list.
+    AssertInFastLLM(count <= 2048 || (dim == 256 && valueDim == 256 && count <= 2176),
+                    "Unsupported batched DSA selection size.");
     // A narrow batch can fill the fused kernel across query heads. Below
     // this crossover the split kernels have more parallelism over keys.
     const bool smallFP8 = hopperFP8 && groupHeads <= 16 && rows.size() * heads >= 128;
@@ -9565,7 +9568,10 @@ static void RunBatchDSADecode(const fastllm::Data &query,
                 dsa::Scores<192><<<grid, 256>>>(q, descriptors, scores, heads, kvHeads, dim, count);
             else
                 dsa::Scores<><<<grid, 256>>>(q, descriptors, scores, heads, kvHeads, dim, count);
-            dsa::Softmax<<<batch * heads, 256>>>(scores, bias, descriptors, heads, count);
+            if (count > 2048)
+                dsa::Softmax<9><<<batch * heads, 256>>>(scores, bias, descriptors, heads, count);
+            else
+                dsa::Softmax<8><<<batch * heads, 256>>>(scores, bias, descriptors, heads, count);
             if (valueDim == 128)
                 dsa::Values<128><<<dim3(heads, 16, batch), 128>>>(scores, descriptors, out,
                     heads, kvHeads, count);

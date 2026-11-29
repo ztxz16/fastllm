@@ -8,14 +8,15 @@ __device__ __forceinline__ float WarpSum(float x) {
     return x;
 }
 // Preserve the original 256-lane reduction tree and BF16 probability rounding.
+template<int Items = 8>
 __device__ __forceinline__ void Normalize(const float *input, float *output, const float *sink, int head,
                                           int count, float *scratch, float &maximum, float &denominator,
                                           int t) {
-    float logits[8];
+    float logits[Items];
     float mx = sink ? sink[head] : -INFINITY;
     if (t < 256) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < Items; ++i) {
             logits[i] = t + i * 256 < count ? input[t + i * 256] : -INFINITY;
             mx = fmaxf(mx, logits[i]);
         }
@@ -35,7 +36,7 @@ __device__ __forceinline__ void Normalize(const float *input, float *output, con
     if (t < 256) {
         float sum = 0;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < Items; ++i) {
             logits[i] = t + i * 256 < count ? expf(logits[i] - maximum) : 0;
             sum += logits[i];
         }
@@ -53,7 +54,7 @@ __device__ __forceinline__ void Normalize(const float *input, float *output, con
     }
     __syncthreads();
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < Items; ++i)
         if (t < 256 && t + i * 256 < count)
             output[t + i * 256] = denominator > 0 ? Round(logits[i] / denominator) : 0;
 }

@@ -152,6 +152,51 @@ struct Graph {
 };
 // One long-capacity graph must also handle shorter requests, padding, and
 // dense/sparse transitions. Compare every live row to ordinary eager attention.
+// ERNIE adds 128 causal-window entries to its 2048 indexed keys. Exercise
+// both the final softmax tile and invalid slots in a shorter co-batched row.
+static void TestExtendedDsaWindow() {
+    constexpr int count = 2176, width = 256;
+    Data query(BFLOAT16), key(BFLOAT16), value(BFLOAT16), ids(INT32), sink(FLOAT32), output;
+    auto zero = [](Data &x, std::vector<int> dims) {
+        x.Resize(dims);
+        x.ToDevice(CUDA, {0}, false);
+        x.Allocate(true);
+    };
+    zero(query, {2, 1, width});
+    zero(key, {count, width});
+    zero(value, {count, width});
+    zero(ids, {2, count});
+    zero(sink, {1});
+    std::vector<uint16_t> values(count * width, 0);
+    std::fill_n(values.begin(), width, Float32ToBFloat16RNEBits(1.f));
+    std::fill(values.begin() + 2048 * width, values.end(), Float32ToBFloat16RNEBits(1.f));
+    Cuda(cudaMemcpy(value.cudaData, values.data(), value.GetBytes(), cudaMemcpyHostToDevice));
+    std::vector<int> selected(2 * count, -1);
+    selected[0] = 0;
+    std::iota(selected.begin() + count, selected.end(), 0);
+    Cuda(cudaMemcpy(ids.cudaData, selected.data(), ids.GetBytes(), cudaMemcpyHostToDevice));
+    std::vector<FastllmNaiveDSARow> rows(2);
+    for (int b = 0; b < 2; ++b) {
+        auto &row = rows[b];
+        row.key = key.cudaData;
+        row.value = value.cudaData;
+        row.keyStride = width;
+        row.capacity = row.length = b ? count : 1;
+        row.selectedCount = count;
+        row.indices = static_cast<int *>(ids.cudaData) + b * count;
+    }
+    FastllmNaiveDecodeScratch scratch;
+    FastllmCudaNaiveBatchDSADecode(query, sink, rows, 1, 1, width, width, scratch, output);
+    auto actual = Read<uint16_t>(output);
+    for (int i = 0; i < 2 * width; ++i) {
+        uint32_t bits = uint32_t(actual[i]) << 16;
+        float v;
+        std::memcpy(&v, &bits, sizeof(v));
+        Require(std::abs(v - (i < width ? .5f : 129.f / (count + 1))) < .001f,
+                "batched 2176-key DSA softmax/window mismatch");
+    }
+    ++checks;
+}
 static void TestMixedRegionAttention() {
     constexpr int rows = 4, heads = 64, kvHeads = 4, capacity = 8192, stride = kvHeads * 192 + 128;
     Data q(BFLOAT16), iq(BFLOAT16), iw(BFLOAT16), live(INT32), sink(FLOAT32), actual;
@@ -1096,6 +1141,11 @@ int main(int argc, char **argv) {
         if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
             return 77;
         FastllmCudaSetDevice(0);
+        if (argc == 2 && std::strcmp(argv[1], "--extended-dsa-window") == 0) {
+            TestExtendedDsaWindow();
+            std::puts("EXTENDED DSA WINDOW PASS");
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--router-batch") == 0) {
             TestRouters();
             std::puts("ROUTER BATCH PASS");
@@ -1132,6 +1182,7 @@ int main(int argc, char **argv) {
         for (int rows : {1, 2, 3, 4, 8, 33}) TestIndexerKeyNorm(rows);
         if (!FastllmCudaNaiveDecodeGraphSupported())
             return 77;
+        TestExtendedDsaWindow();
         TestMixedRegionAttention();
         for (int batch : {1, 4, 8, 32, 64})
             for (int heads : {16, 64}) TestPaddedAttention(batch, heads, 192, 128, true, true, true);

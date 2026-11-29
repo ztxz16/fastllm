@@ -38,6 +38,7 @@ __global__ void Scores(const BF16 *q, FastllmNaiveDSABatch batch, float *scores,
     auto r = FastllmNaiveResolveDSARow(batch.rows[b]);
     if (Length(r) == 0) return;
     int length = Length(r), count = r.indices ? r.selectedCount : length, kh = h / (heads / kvHeads);
+    if (first >= count) return;
     __shared__ __align__(16) BF16 keys[64][264];
     __shared__ int selected[64];
     if (t < 64) {
@@ -156,13 +157,14 @@ __global__ void GroupedScores(const BF16 *query, Batch batch, float *scores,
     }
 }
 
+template<int Items = 8>
 static __global__ void Softmax(float *scores, const float *sink, FastllmNaiveDSABatch batch, int heads, int stride) {
     const int row = blockIdx.x;
     auto r = batch.rows[row / heads];
     if (Length(r) == 0) return;
     int count = r.indices ? r.selectedCount : Length(r);
     __shared__ float scratch[256], maximum, denominator;
-    Normalize(scores + (size_t)row * stride, scores + (size_t)row * stride, sink, row % heads, count, scratch,
+    Normalize<Items>(scores + (size_t)row * stride, scores + (size_t)row * stride, sink, row % heads, count, scratch,
               maximum, denominator, threadIdx.x);
 }
 __device__ __forceinline__ void Accumulate8(const float *prob, const BF16 *values, int first, int rows,
