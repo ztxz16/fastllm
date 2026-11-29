@@ -218,6 +218,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [EP-13](#ep-13) | 按需分发的通信量与端到端性能对比 | 待实现（测量入口待接入新后端） | 待验证 | 未验收 | 确认实际后端，分别测量传输量、打包/回收开销与整体收益 |
 | [EP-14](#ep-14) | Prompt 最多 2048 Token 的硬限制 | 待处理（修改方案待定） | 已静态确认现有限制；修改未验证 | 未验收 | 讨论目标长度、改造范围与验收标准；本次仅记录 |
 | [EP-15](#ep-15) | Prefill CUDA Graph 支持 | 待实现（方案待定） | 待验证 | 未验收 | 确定长度适配、捕获范围、回退策略及验收方案；本次仅记录 |
+| [EP-16](#ep-16) | 混合 Prefill/Decode 轮次的 Graph 协商差异 | 待改进（方案待定） | 已核对当前策略及上游代码；改进待验证 | 未验收 | 结合 EP-15 讨论整组能力协商及回退条件；差异见独立功能清单，本次仅记录 |
 
 ### 通用 KV 与实例路由
 
@@ -6131,5 +6132,16 @@ PD 中已有容量、淘汰与恢复代码；不能据此认定与非 PD 已完�
 现有 Decode Graph 边界、Prefill 功能目标与待设计范围见
 [独立功能清单：EP-15](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-15)。
 2026-11-29 用户要求列入功能清单；方案待定，当前状态见上方 Attention DP/EP 汇总表。
+
+</details>
+
+<a id="ep-16"></a>
+
+<details>
+<summary>EP-16｜混合 Prefill/Decode 轮次的 Graph 协商差异</summary>
+
+当前整组 Eager 行为、vLLM / SGLang 对照、待讨论方案及独立验收边界见
+[独立功能清单：EP-16](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-16)。
+2026-11-29 用户要求记录差异；修改方案待定，当前状态见上方 Attention DP/EP 汇总表。
 
 </details>
