@@ -1438,6 +1438,16 @@ def try_load_hf_tokenizer(path):
             try:
                 ret = AutoTokenizer.from_pretrained(
                     path, trust_remote_code = True, **compat_kwargs)
+            except (ValueError, AttributeError):
+                # Transformers versions that lack the model config can still
+                # load the checkpoint's Python tokenizer directly.
+                with open(os.path.join(path, "tokenizer_config.json"), encoding="utf-8") as f:
+                    tokenizer_class = json.load(f).get("tokenizer_class")
+                if tokenizer_class != "ErnieChatTokenizer":
+                    raise
+                from transformers.dynamic_module_utils import get_class_from_dynamic_module
+                cls = get_class_from_dynamic_module("tokenization_ernie.ErnieChatTokenizer", path)
+                ret = cls.from_pretrained(path)
             except TypeError as error:
                 # Newer Qwen2 tokenizers already supply this keyword to their
                 # backend. Retry without our compatibility override.
@@ -2085,15 +2095,15 @@ class model:
         chat_template = getattr(self.hf_tokenizer, "chat_template", None)
         return isinstance(chat_template, str) and chat_template != ""
 
+    def _uses_python_chat_renderer(self) -> bool:
+        return self._is_kimi_k3() or self._get_architecture() == "Ernie5_5_MoeForCausalLM"
+
     def _can_apply_hf_chat_template(self) -> bool:
         if self._has_hf_chat_template():
             return True
-        # Kimi K3 deliberately ships a Python XTML renderer instead of a
-        # Jinja chat_template.  Its tokenizer overrides apply_chat_template,
-        # so a missing tokenizer.chat_template does not mean rendering is
-        # unavailable.
+        # These checkpoint tokenizers implement their conversation format in Python.
         return (
-            self._is_kimi_k3()
+            self._uses_python_chat_renderer()
             and self.hf_tokenizer is not None
             and callable(getattr(self.hf_tokenizer,
                                  "apply_chat_template", None))
@@ -2691,6 +2701,11 @@ class model:
                 history = [];
             if (type == "ChatGLM3"):
                 input = tokenizer.build_chat_input(query, history=history)["input_ids"].reshape(-1).tolist()
+            elif self._get_architecture() == "Ernie5_5_MoeForCausalLM" and (conversation or not self.direct_query):
+                messages = conversation or self._build_messages(query, history)
+                input = apply_hf_chat_template(tokenizer, self.trans_conversation(messages),
+                                               add_generation_prompt=add_generation_prompt,
+                                               tokenize=True, enable_thinking=self.enable_thinking)
             else:
                 prompt = ""
                 if (conversation != None and len(conversation) != 0):
@@ -2889,9 +2904,12 @@ class model:
         self.thread_local_obj.pending_text_input_token_cache = None
         self._apply_tool_call_constraint_to_native(tool_call_constraint)
         conversation = None
-        if _prepared_input_ids is None and isinstance(query, list):
-            conversation = query
-            conversation = self.trans_conversation(conversation)
+        if _prepared_input_ids is None:
+            if isinstance(query, list):
+                conversation = self.trans_conversation(query)
+            elif (isinstance(query, str) and not self.direct_query and
+                  self._get_architecture() == "Ernie5_5_MoeForCausalLM"):
+                conversation = self.trans_conversation(self._build_messages(query, history or []))
 
         #print("query", query)
         #print("conversation", conversation)
@@ -3139,7 +3157,7 @@ class model:
                         prompt = encode_messages(
                             rendered_conversation,
                             thinking_mode=thinking_mode)
-                    elif self._is_kimi_k3():
+                    elif self._uses_python_chat_renderer():
                         direct_template_tokens = apply_hf_chat_template(
                             tokenizer,
                             self.trans_conversation(conversation),

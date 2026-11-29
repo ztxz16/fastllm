@@ -1026,7 +1026,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='禁止自动选择低显存模式；保留正常CUDA embedding和GPU token handoff策略，并按实际显存需求规划')
     parser.add_argument('--dtype', type = str, default = "auto", help = '权重类型（读取HF模型时有效；auto默认使用float16，带缩放因子的FP8源权重保持FP8）')
     parser.add_argument('--moe_dtype', type = str, default = "", help = 'MOE层使用的权重类型（读取HF模型时有效）')
-    parser.add_argument('--moe_atype', type = str, default = "", help = 'MOE层激活类型，可使用auto、float32、float16或bfloat16')
+    parser.add_argument('--moe_atype', type = str, default = "", help = 'MOE层激活类型，可使用auto、float32、float16、bfloat16；ERNIE SM120 TP4 另支持 mxfp8')
     parser.add_argument('--atype', type = str, default = "auto", help = '推理类型，可使用float32或float16')
     parser.add_argument('--indexer_dtype', choices=['auto', 'fp8', 'fp8_e4m3'], default='auto',
                         help='Naive DSA Indexer 类型；fp8 独立量化 Indexer Q/K 并压缩 K 缓存，auto 保持模型默认路径')
@@ -1638,6 +1638,7 @@ def make_normal_llm_model(args, startup_progress = None):
             from .deepseek_v41_gguf import dspark_config as read_dspark_config
             gguf_config.update(read_dspark_config(speculative_draft_path, gguf_config))
     is_moe_model = False
+    is_ernie55_model = False
     is_thread_tp_moe_model = False
     is_multicuda_tp_model = False
     is_deepseek_v41_model = False
@@ -1743,6 +1744,10 @@ def make_normal_llm_model(args, startup_progress = None):
                     block = gguf_draft_block if draft_is_inkling_gguf else int(config.get("mtp_config", {}).get("block_size", 0))
                     if not 1 <= dspark_tokens < block:
                         raise ValueError(f"Inkling DSpark accepts 1 to {block - 1} proposals")
+                elif model_type == "ernie5_5_moe" or architecture == "Ernie5_5_MoeForCausalLM":
+                    block = int(config.get("dspark_block_size", 0))
+                    if speculative_draft_path or not 1 <= dspark_tokens <= block:
+                        raise ValueError(f"ERNIE 5.5 requires its embedded DSpark head and 1 to {block} proposals")
                 elif speculative_draft_path and not draft_is_dspark_gguf:
                     if (architecture != "KimiK3ForConditionalGeneration" and
                             model_type != "kimi_k3" and not is_naive_n05_model):
@@ -1878,8 +1883,11 @@ def make_normal_llm_model(args, startup_progress = None):
                  model_type == 'qwen3_5' or text_model_type == 'qwen3_5_text') and
                 (not user_set_device) and _has_cuda_device()):
                 args.device = "cuda"
+            is_ernie55_model = architecture == 'Ernie5_5_MoeForCausalLM' or model_type == 'ernie5_5_moe'
+            if is_ernie55_model and args.atype == "auto":
+                args.atype = "bfloat16"
             if (architecture == 'Qwen3MoeForCausalLM' or model_type == 'qwen3_moe' or
-                architecture == 'HYV3ForCausalLM' or model_type == 'hy_v3'):
+                architecture == 'HYV3ForCausalLM' or model_type == 'hy_v3' or is_ernie55_model):
                 is_thread_tp_moe_model = True
             if (architecture == 'Qwen3_5MoeForConditionalGeneration' or
                 model_type == 'qwen3_5_moe' or text_model_type == 'qwen3_5_moe_text'):
@@ -2370,6 +2378,9 @@ def make_normal_llm_model(args, startup_progress = None):
             if not history_explicit:
                 history_enabled = _uses_thread_tp(getattr(args, "tp", ""))
             model.set_save_history(history_enabled and role != "decode")
+        elif is_ernie55_model:
+            prefix_enabled = _arg_enabled(os.getenv("FASTLLM_PREFIX_CACHE", "true"))
+            model.set_save_history(prefix_enabled and (history_enabled or not history_explicit))
         elif history_enabled:
             model.set_save_history(True)
             if args.cache_fast in ["", "false", "0", "off"]:
