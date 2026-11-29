@@ -120,11 +120,16 @@ static void Generate(O s, D a, bool full) {
                     if (!full && truth(session) && flag(s, "return_kv")) {
                         Lock lock(get(s, "lock"));
                         O history = event.attr("get")("history");
-                        if (truth(history)) {
+                        O current = get(s, "peers").attr("get")(get(d, "url"));
+                        bool currentIdentity = !current.is_none() &&
+                            equal(get(current, "instance"), get(target, "instance")) &&
+                            equal(get(current, "boot"), get(target, "boot"));
+                        // 旧实例的迟到完成事件不能重新写入已清理的回传历史。
+                        if (currentIdentity && truth(history)) {
                             D saved(module("builtins").attr("dict")(history));
                             saved["url"] = get(d, "url");
                             get(s, "histories")[session] = saved;
-                        } else
+                        } else if (currentIdentity)
                             get(s, "histories").attr("pop")(session, none());
                     }
                     finished = true;
@@ -207,8 +212,12 @@ void BindRouter(Handlers &h) {
     };
 
     h["router.Router._probe"] = [](D a) {
-        O s = self(a), url = at(a, "url"), role = at(a, "role"),
-          info = rpc(s, url, "/health", none(), real(get(s, "health_timeout"))),
+        O s = self(a), url = at(a, "url"), role = at(a, "role"), previous;
+        {
+            Lock lock(get(s, "lock"));
+            previous = get(s, "peers").attr("get")(url);
+        }
+        O info = rpc(s, url, "/health", none(), real(get(s, "health_timeout"))),
           peer = cls("protocol", "Peer")(**at(info, "peer"));
         require(equal(at(info, "role"), role) && equal(at(info, "model"), get(s, "model_id")) &&
                     info.attr("get")("healthy").is(py::bool_(true)),
@@ -216,19 +225,40 @@ void BindRouter(Handlers &h) {
         Lock lock(get(s, "lock"));
         if (!truth(get(s, "services").attr("__contains__")(py::make_tuple(role, url))))
             return none();
+        // 并发探测或注销已经改变此 URL 时，丢弃先前发出的响应，避免恢复旧实例。
+        if (!previous.is(get(s, "peers").attr("get")(url)))
+            return none();
         for (auto pair : D(get(s, "peers")))
             require(equal(pair.first, url) || !equal(get(pair.second, "instance"), get(peer, "instance")),
                     "service instance ID is already registered at another URL");
         O registry = get(s, "registry"), name = get(peer, "instance"), boot = get(peer, "boot");
+        // 固定锁序 Router -> Registry；选路不能观察到同 URL 的新旧登记并存。
+        Lock registryLock(get(registry, "_lock"));
         registry.attr("register")(name, url, role, at(info, "model"), boot);
-        registry.attr("health_result")(name, boot, true);
+        if (!previous.is_none() &&
+            (!equal(get(previous, "instance"), name) || !equal(get(previous, "boot"), boot))) {
+            // 同名重启由 register 清理；更名需要显式注销旧登记及其绑定、历史和缓存。
+            if (!equal(get(previous, "instance"), name))
+                registry.attr("unregister")(get(previous, "instance"));
+            get(s, "cache_versions")
+                .attr("pop")(py::make_tuple(get(previous, "instance"), get(previous, "boot")), none());
+            for (auto session : list(get(s, "histories"))) {
+                O history = item(get(s, "histories"), session);
+                if (equal(history.attr("get")("url"), url))
+                    get(s, "histories").attr("pop")(session, none());
+            }
+        }
+        get(s, "peers")[url] = peer;
+
+        // 新身份只有负载和缓存快照均有效后才累计健康成功次数。
         registry.attr("update_load")(name, boot, at(info, "load"));
         O key = py::make_tuple(name, boot), version = info.attr("get")("cache_version");
-        if (!equal(get(s, "cache_versions").attr("get")(key), version)) {
+        if (!truth(get(s, "cache_versions").attr("__contains__")(key)) ||
+            !equal(get(s, "cache_versions").attr("get")(key), version)) {
             registry.attr("cache_snapshot")(name, boot, info.attr("get")("cache_snapshot", D()));
             get(s, "cache_versions")[key] = version;
         }
-        get(s, "peers")[url] = peer;
+        registry.attr("health_result")(name, boot, true);
         return none();
     };
 

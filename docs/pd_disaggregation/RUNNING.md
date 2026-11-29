@@ -200,6 +200,13 @@ python3 test/distributed/pd/launch.py performance -- \
 Router 的 `/internal/workers/register` 接受 `role`、`url`，注销接口接受 `url`；
 注销会停止继续探测，暂时不健康则继续周期探测。
 
+同一 URL 的实例名或 boot 变化由 C++ Router 处理：在 Router、Registry 锁内
+切换登记，清除旧会话绑定、Worker 历史/缓存、缓存版本索引及该 URL 的回传历史。
+新实例仍须满足连续健康成功门槛；旧探测响应和旧租约不能恢复旧登记或影响新实例。
+Python 仅提供接口适配和 HTTP 测试桩；`check_router_identity.py` 的 15 项控制回归
+覆盖 P/D 更名、同名重启、重复探测、跨 URL 重名拒绝、迟到响应与非法快照，并检查旧D迟到完成事件不恢复回传历史。
+控制回归不替代第9步 C06_d/C06_p 的真实模型服务验收，当前结果以 TODO 为准。
+
 关闭服务时先拒绝新请求，保留控制接口用于完成通知及读取租约归还，再释放原生进程。
 若无法确认在途访问结束，服务保持隔离并记录错误，不因为超时就复用 KV。
 跨进程异常退出、GPU 故障及失联租约的完整恢复还没有验收，不能据此宣称无泄漏。
