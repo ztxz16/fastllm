@@ -366,6 +366,14 @@ static void FastllmCudaGraphPoolAfterAllocLocked(
     }
 }
 
+void FastllmCudaGraphRetainPoolBuffers(void *const *buffers, size_t count) {
+    if (fastllmCudaGraphPoolPhase.load(std::memory_order_acquire) != FASTLLM_CUDA_GRAPH_POOL_CAPTURING) return;
+    const auto identity = FastllmCudaGraphCurrentCaptureIdentity();
+    if (!identity.valid) return;
+    for (size_t i = 0; i < count; ++i)
+        if (buffers[i]) FastllmCudaGraphPoolAfterAllocLocked(buffers[i], identity);
+}
+
 // All ranks keep collective ordering even when buffers happen to be disjoint:
 // custom collectives also share counters and NCCL has communicator ordering.
 void FastllmCudaGraphRecordCollective() {

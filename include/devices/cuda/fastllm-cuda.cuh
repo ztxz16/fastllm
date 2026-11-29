@@ -231,6 +231,8 @@ bool FastllmCudaGraphIsCapturingFast();
 // wrappers. Returns the previous mode so callers can restore it on exit.
 bool FastllmCudaGraphSetManagedCaptureOnly(bool enabled);
 bool FastllmCudaGraphCaptureInvalidated();
+// Register an existing pool allocation used directly by a managed capture.
+void FastllmCudaGraphRetainPoolBuffers(void *const *buffers, size_t count);
 // Give pointer-batched kernels a stable, bounded set of device pointer tables
 // while warming/capturing one whole-step graph. Scopes may be nested and must
 // be balanced on the same host thread.

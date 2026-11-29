@@ -2449,24 +2449,46 @@ struct TritonChunkGdnScaleScratch {
     bool valid = false;
 };
 
-static std::map<int, TritonChunkGdnScaleScratch> &
-TritonChunkGdnScaleScratches() {
-    thread_local static std::map<int, TritonChunkGdnScaleScratch> scratches;
-    return scratches;
-}
+struct TritonChunkGdnPrefillScratch {
+    void *h = nullptr;
+    void *vNew = nullptr;
+    // H computes the next recurrent state here.  The caller commits it only
+    // after O has also been launched, so a failed O launch can safely fall
+    // back without advancing the input state twice.
+    void *nextState = nullptr;
+    size_t hBytes = 0;
+    size_t vNewBytes = 0;
+    size_t stateBytes = 0;
+};
 
-static TritonChunkGdnScaleScratch *FindTritonChunkGdnScaleScratch() {
-    auto &scratches = TritonChunkGdnScaleScratches();
-    auto it = scratches.find(FastllmCudaGetDevice());
-    return it == scratches.end() ? nullptr : &it->second;
+// Work is launched on cudaStreamPerThread. Return the buffers on their
+// owning device before this worker's stream disappears.
+struct TritonChunkGdnScratch {
+    int device = FastllmCudaGetDevice();
+    TritonChunkGdnScaleScratch scale;
+    TritonChunkGdnPrefillScratch prefill;
+
+    ~TritonChunkGdnScratch() {
+        if (!scale.rowScale && !scale.stateScale && !prefill.h && !prefill.vNew && !prefill.nextState) return;
+        int previous;
+        if (cudaGetDevice(&previous) != cudaSuccess || (previous != device && cudaSetDevice(device) != cudaSuccess)) return;
+        if (cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess) {
+            for (void *ptr : {scale.rowScale, scale.stateScale, prefill.h, prefill.vNew, prefill.nextState})
+                FastllmCudaFree(ptr);
+        }
+        if (previous != device) cudaSetDevice(previous);
+    }
+};
+
+static TritonChunkGdnScratch &CurrentTritonChunkGdnScratch() {
+    static thread_local std::map<int, TritonChunkGdnScratch> scratches;
+    return scratches[FastllmCudaGetDevice()];
 }
 
 static bool EnsureTritonChunkGdnScaleScratch(
     size_t rowScaleBytes, size_t stateScaleBytes,
     int batchHeads, int chunks, int chunkSize,
-    TritonChunkGdnScaleScratch *&scratch) {
-    auto &cached =
-        TritonChunkGdnScaleScratches()[FastllmCudaGetDevice()];
+    TritonChunkGdnScaleScratch &cached) {
     cached.valid = false;
     if (cached.rowScaleBytes < rowScaleBytes ||
         cached.stateScaleBytes < stateScaleBytes) {
@@ -2497,7 +2519,8 @@ static bool EnsureTritonChunkGdnScaleScratch(
     cached.batchHeads = batchHeads;
     cached.chunks = chunks;
     cached.chunkSize = chunkSize;
-    scratch = &cached;
+    void *buffers[] = {cached.rowScale, cached.stateScale};
+    FastllmCudaGraphRetainPoolBuffers(buffers, 2);
     return true;
 }
 }
@@ -2570,8 +2593,7 @@ extern "C" bool FastllmCudaTritonChunkGdnRecompute(
     }
 
     int batchHeads = batch * heads;
-    TritonChunkGdnScaleScratch *scaleScratch =
-        FindTritonChunkGdnScaleScratch();
+    auto &scaleScratch = CurrentTritonChunkGdnScratch().scale;
     if (precomputeScale) {
         size_t rowScaleBytes =
             (size_t)batchHeads * chunks * chunkSize * sizeof(float);
@@ -2582,8 +2604,8 @@ extern "C" bool FastllmCudaTritonChunkGdnRecompute(
                 batchHeads, chunks, chunkSize, scaleScratch)) {
             return false;
         }
-    } else if (scaleScratch != nullptr) {
-        scaleScratch->valid = false;
+    } else {
+        scaleScratch.valid = false;
     }
 
     void *attnData = FastllmCudaPrepareInput(attn);
@@ -2622,9 +2644,9 @@ extern "C" bool FastllmCudaTritonChunkGdnRecompute(
     CUdeviceptr vOutputPtr = (CUdeviceptr)vOutputData;
     CUdeviceptr kOutputPtr = (CUdeviceptr)kOutputData;
     CUdeviceptr rowScalePtr = precomputeScale
-        ? (CUdeviceptr)scaleScratch->rowScale : 0;
+        ? (CUdeviceptr)scaleScratch.rowScale : 0;
     CUdeviceptr stateScalePtr = precomputeScale
-        ? (CUdeviceptr)scaleScratch->stateScale : 0;
+        ? (CUdeviceptr)scaleScratch.stateScale : 0;
     int32_t chunksArg = chunks;
     CUdeviceptr globalScratch = 0;
     CUdeviceptr profileScratch = 0;
@@ -2640,33 +2662,16 @@ extern "C" bool FastllmCudaTritonChunkGdnRecompute(
         (unsigned int)(batch * heads), 1,
         (unsigned int)(numWarps * 32),
         (unsigned int)shared, args, stream);
-    if (scaleScratch != nullptr) {
-        scaleScratch->valid =
-            precomputeScale && result == CUDA_SUCCESS;
-    }
+    scaleScratch.valid = precomputeScale && result == CUDA_SUCCESS;
     finishPrepared();
     return CheckCu(result, "cuLaunchKernel chunk_gdn_recompute");
 }
 
 namespace {
-struct TritonChunkGdnPrefillScratch {
-    void *h = nullptr;
-    void *vNew = nullptr;
-    // H computes the next recurrent state here.  The caller commits it only
-    // after O has also been launched, so a failed O launch can safely fall
-    // back without advancing the input state twice.
-    void *nextState = nullptr;
-    size_t hBytes = 0;
-    size_t vNewBytes = 0;
-    size_t stateBytes = 0;
-};
-
 static bool EnsureTritonChunkGdnPrefillScratch(
     size_t hBytes, size_t vNewBytes, size_t stateBytes,
     TritonChunkGdnPrefillScratch *&scratch) {
-    thread_local static std::map<int, TritonChunkGdnPrefillScratch> scratches;
-    int device = FastllmCudaGetDevice();
-    TritonChunkGdnPrefillScratch &cached = scratches[device];
+    auto &cached = CurrentTritonChunkGdnScratch().prefill;
     if (cached.hBytes < hBytes || cached.vNewBytes < vNewBytes ||
         cached.stateBytes < stateBytes) {
         if (cached.h != nullptr || cached.vNew != nullptr ||
@@ -2709,6 +2714,8 @@ static bool EnsureTritonChunkGdnPrefillScratch(
         cached.vNewBytes = vNewBytes;
         cached.stateBytes = stateBytes;
     }
+    void *buffers[] = {cached.h, cached.vNew, cached.nextState};
+    FastllmCudaGraphRetainPoolBuffers(buffers, 3);
     scratch = &cached;
     return true;
 }
@@ -2797,17 +2804,18 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRulePrefill(
         return false;
     }
     const int batchHeads = (int)batchHeads64;
-    TritonChunkGdnScaleScratch *scaleScratch =
-        FindTritonChunkGdnScaleScratch();
+    auto &scaleScratch = CurrentTritonChunkGdnScratch().scale;
     bool usePrecomputedScale =
-        precomputeScale && scaleScratch != nullptr && scaleScratch->valid &&
-        scaleScratch->batchHeads == batchHeads &&
-        scaleScratch->chunks == chunks &&
-        scaleScratch->chunkSize == chunkSize;
+        precomputeScale && scaleScratch.valid &&
+        scaleScratch.batchHeads == batchHeads &&
+        scaleScratch.chunks == chunks &&
+        scaleScratch.chunkSize == chunkSize;
     if (usePrecomputedScale) {
         // Consume the handoff before any later allocation or launch can fail,
         // so a fallback cannot leave stale scales valid for the next layer.
-        scaleScratch->valid = false;
+        scaleScratch.valid = false;
+        void *buffers[] = {scaleScratch.rowScale, scaleScratch.stateScale};
+        FastllmCudaGraphRetainPoolBuffers(buffers, 2);
     }
     size_t hBytes =
         (size_t)batchHeads * chunks * kDim * vDim * sizeof(half);
@@ -2869,9 +2877,9 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRulePrefill(
     CUdeviceptr hPtr = (CUdeviceptr)scratch->h;
     CUdeviceptr vNewPtr = (CUdeviceptr)scratch->vNew;
     CUdeviceptr rowScalePtr = usePrecomputedScale
-        ? (CUdeviceptr)scaleScratch->rowScale : 0;
+        ? (CUdeviceptr)scaleScratch.rowScale : 0;
     CUdeviceptr stateScalePtr = usePrecomputedScale
-        ? (CUdeviceptr)scaleScratch->stateScale : 0;
+        ? (CUdeviceptr)scaleScratch.stateScale : 0;
     CUdeviceptr outputPtr = (CUdeviceptr)outputData;
     CUdeviceptr globalScratch = 0;
     CUdeviceptr profileScratch = 0;
@@ -3041,17 +3049,18 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRuleVarlenPrefill(
         (directOutputQk && oDirectQkKernel == nullptr)) {
         return false;
     }
-    TritonChunkGdnScaleScratch *scaleScratch =
-        FindTritonChunkGdnScaleScratch();
+    auto &scaleScratch = CurrentTritonChunkGdnScratch().scale;
     bool usePrecomputedScale =
-        precomputeScale && scaleScratch != nullptr && scaleScratch->valid &&
-        scaleScratch->batchHeads == heads &&
-        scaleScratch->chunks == totalChunks &&
-        scaleScratch->chunkSize == chunkSize;
+        precomputeScale && scaleScratch.valid &&
+        scaleScratch.batchHeads == heads &&
+        scaleScratch.chunks == totalChunks &&
+        scaleScratch.chunkSize == chunkSize;
     if (usePrecomputedScale) {
         // The recompute kernel produced scales in the same packed
         // [head, global_chunk] order. Consume the one-layer handoff here.
-        scaleScratch->valid = false;
+        scaleScratch.valid = false;
+        void *buffers[] = {scaleScratch.rowScale, scaleScratch.stateScale};
+        FastllmCudaGraphRetainPoolBuffers(buffers, 2);
     }
 
     size_t hBytes =
@@ -3128,9 +3137,9 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRuleVarlenPrefill(
     CUdeviceptr hPtr = (CUdeviceptr)scratch->h;
     CUdeviceptr vNewPtr = (CUdeviceptr)scratch->vNew;
     CUdeviceptr rowScalePtr = usePrecomputedScale
-        ? (CUdeviceptr)scaleScratch->rowScale : 0;
+        ? (CUdeviceptr)scaleScratch.rowScale : 0;
     CUdeviceptr stateScalePtr = usePrecomputedScale
-        ? (CUdeviceptr)scaleScratch->stateScale : 0;
+        ? (CUdeviceptr)scaleScratch.stateScale : 0;
     CUdeviceptr outputPtr = (CUdeviceptr)outputData;
     int32_t totalChunksArg = totalChunks;
     int32_t totalTokensArg = metadata.totalTokens;

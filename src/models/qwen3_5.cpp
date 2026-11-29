@@ -2535,7 +2535,8 @@ namespace fastllm {
             }
 
             std::vector<std::exception_ptr> errors(devices.size());
-            workerGroup.Run(devices, [&](int r) {
+            // Keep non-root ranks on the same PTDS for the upload and forward.
+            workerGroup.RunWithCaller(devices, [&](int r) {
                 int device = devices[r];
                 auto it = hiddenStates.multiDeviceDatas.find(device);
                 AssertInFastLLM(it != hiddenStates.multiDeviceDatas.end() && it->second != nullptr,
