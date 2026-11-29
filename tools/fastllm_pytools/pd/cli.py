@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 
 from .protocol import Peer, new_id
 from .routing import POLICIES, Registry
@@ -100,6 +101,7 @@ def run_service(args):
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_pd_" + new_id()[:8])
     binary = native_binary(getattr(args, "tp_binary", ""), "fastllm_moe_generate" if attention_ep else "fastllm_tp_generate")
     worker = native_binary(getattr(args, "tp_worker", ""), "fastllm_tp_worker")
+    termination = None
     with process_termination_scope(), ExitStack() as stack:
         replicas = []
         if attention_ep:
@@ -127,7 +129,16 @@ def run_service(args):
         service = Service(args.role, peer, replicas, token=args.pd_token, timeout=args.tp_timeout,
                           long_threshold=args.pd_long_threshold, return_kv=args.pd_return_kv, retention=args.pd_retention,
                           routing=plan['dp_routing'])
-        serve(service, args.host, args.port)
+        try:
+            serve(service, args.host, args.port)
+        except SystemExit as error:
+            if error.code != 128 + signal.SIGTERM or not service.closed.is_set():
+                raise
+            # 服务已排空；先正常退出模型上下文，完成原生卸载，再保留 SIGTERM 退出码。
+            termination = error
+
+    if termination is not None:
+        raise termination
 
 
 def run_router(args):
