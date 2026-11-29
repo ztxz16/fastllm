@@ -493,7 +493,7 @@ namespace fastllm {
 #endif
         void PrepareVision();
         void BuildMultimodalTextEmbeddings(const Data &inputIds, Data &hiddenStates);
-        void SplitMultimodalTextEmbeddings(const Data &hiddenStates, int start, int end, Data &chunk);
+        void SplitMultimodalSequenceOnCPU(const Data &hiddenStates, int start, int end, Data &chunk);
         Data BuildFlattenedPositionIds(const std::vector <Data*> &positionIds,
                                       const std::vector <int> &seqLens,
                                       bool all1);
@@ -508,7 +508,7 @@ namespace fastllm {
                                bool isVideo,
                                Data &features,
                                std::vector<std::vector<int>> &gridThwList,
-                               const Data *imageCacheKeys = nullptr);
+                               const Data *imageCacheKeys = nullptr, int cachedImageTokens = 0);
         // Created only when an image request supplies cache keys and caching
         // is enabled. Text-only models never construct a cache pool.
         std::unique_ptr<ImageEmbeddingCache> imageEmbeddingCache;

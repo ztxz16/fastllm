@@ -4833,6 +4833,8 @@ namespace fastllm {
         };
 
         struct Qwen35LinearPrefixSnapshot : RecurrentPrefixKey {
+            std::vector<ResponseContext::PrefixImage> images;
+            int mtpNextToken = -1;
             std::vector<Qwen35LinearPrefixSnapshotLayer> layers;
             bool mtpValid = false;
             int mtpTokens = 0;
@@ -5276,7 +5278,7 @@ namespace fastllm {
 
         static const Qwen35LinearPrefixSnapshot *Qwen35FindLinearPrefixSnapshotLocked(
                 const Qwen3_5Model *model,
-                const std::vector<int> &tokens,
+                const ResponseContext &request,
                 int maxCachedLen,
                 int exactLen = -1,
                 bool requireMtp = false,
@@ -5289,8 +5291,15 @@ namespace fastllm {
             if (it == all.end()) {
                 return nullptr;
             }
-            return FindRecurrentPrefix(it->second, tokens, maxCachedLen, exactLen,
+            return FindRecurrentPrefix(it->second, request.currentTokens, maxCachedLen, exactLen,
                 [&](const Qwen35LinearPrefixSnapshot &snapshot) {
+                    auto end = std::lower_bound(request.prefixImages.begin(), request.prefixImages.end(), snapshot.cachedLen,
+                        [](const ResponseContext::PrefixImage &im, int pos) { return im.first < pos; });
+                    if (!std::equal(request.prefixImages.begin(), end, snapshot.images.begin(), snapshot.images.end())) return false;
+                    // The MTP state at position n already consumed token n as its shifted input.
+                    if (requireMtp && !request.prefixImages.empty() &&
+                        (snapshot.cachedLen >= (int)request.currentTokens.size() ||
+                         snapshot.mtpNextToken != request.currentTokens[snapshot.cachedLen])) return false;
                     if (requireMtp &&
                         (!snapshot.mtpValid || snapshot.mtpTokens != snapshot.cachedLen ||
                          snapshot.mtpKey.dims.size() < 2 || snapshot.mtpValue.dims.size() < 2 ||
@@ -8105,6 +8114,8 @@ namespace fastllm {
         };
 
         struct Qwen35LinearPrefixSnapshot : RecurrentPrefixKey {
+            std::vector<ResponseContext::PrefixImage> images;
+            int mtpNextToken = -1;
             std::vector<Qwen35LinearPrefixSnapshotLayer> layers;
             bool mtpValid = false;
             int mtpTokens = 0;
@@ -8195,7 +8206,7 @@ namespace fastllm {
 
         static const Qwen35LinearPrefixSnapshot *Qwen35FindLinearPrefixSnapshotLocked(
                 const Qwen3_5Model *model,
-                const std::vector<int> &tokens,
+                const ResponseContext &request,
                 int maxCachedLen,
                 int exactLen = -1,
                 bool requireMtp = false,
@@ -8204,7 +8215,7 @@ namespace fastllm {
                 int dflashKvHeads = 0,
                 int dflashHeadDim = 0) {
             (void)model;
-            (void)tokens;
+            (void)request;
             (void)maxCachedLen;
             (void)exactLen;
             (void)requireMtp;
@@ -10154,7 +10165,9 @@ namespace fastllm {
         int pageLen = fastllm::GetPageLen();
         int currentLen = Qwen35CurrentTokenGrowingCacheLen(this, this->block_cnt, context->pastKeyValues);
         if (currentLen <= 0 || currentLen > (int)context->allTokens.size() ||
-            currentLen % pageLen != 0) {
+            currentLen % pageLen != 0 ||
+            (!context->prefixImages.empty() && (currentLen >= context->inputTokens ||
+             currentLen <= context->prefixImages.front().first))) {
             return false;
         }
         int lastSnapshotLen = context->intParams["qwen35_linear_prefix_last_len"];
@@ -10180,6 +10193,13 @@ namespace fastllm {
         snapshot->cachedLen = currentLen;
         snapshot->requestId = requestId;
         snapshot->tokens.assign(context->allTokens.begin(), context->allTokens.begin() + currentLen);
+        if (!context->prefixImages.empty()) {
+            for (const auto &image : context->prefixImages) {
+                if (image.first >= currentLen) break;
+                snapshot->images.push_back(image);
+            }
+            snapshot->mtpNextToken = context->allTokens[currentLen];
+        }
         snapshot->layers.resize(this->block_cnt);
         for (int i = 0; i < this->block_cnt; i++) {
             if (!Qwen35LayerIsLinearAttention(this, i)) {
@@ -10255,7 +10275,7 @@ namespace fastllm {
             for (auto it = items.begin(); it != items.end(); ) {
                 Qwen35LinearPrefixSnapshot *old = it->get();
                 if (old != nullptr && old->cachedLen == snapshot->cachedLen &&
-                    old->tokens == snapshot->tokens) {
+                    old->tokens == snapshot->tokens && old->images == snapshot->images) {
                     // A draft-aware snapshot also contains everything needed
                     // by requests that do not use speculative decoding.
                     if ((old->mtpValid && !snapshot->mtpValid) ||
@@ -10317,7 +10337,7 @@ namespace fastllm {
         std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
         const Qwen35LinearPrefixSnapshot *snapshot =
             Qwen35FindLinearPrefixSnapshotLocked(
-                this, context->currentTokens, maxCachedLen, -1,
+                this, *context, maxCachedLen, -1,
                 requireMtp, requireDFlash, dflashLayers,
                 dflashKvHeads, dflashHeadDim);
         return snapshot == nullptr ? 0 : snapshot->cachedLen;
@@ -10335,7 +10355,7 @@ namespace fastllm {
         {
             std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
             snapshot = Qwen35FindLinearPrefixSnapshotLocked(
-                this, context->currentTokens, cachedLen, cachedLen,
+                this, *context, cachedLen, cachedLen,
                 requireMtp, requireDFlash, dflashLayers,
                 dflashKvHeads, dflashHeadDim);
             if (snapshot == nullptr || (int)snapshot->layers.size() < this->block_cnt) {
@@ -10455,6 +10475,27 @@ namespace fastllm {
     void Qwen3_5Model::OnResponseContextCreated(ResponseContext *context) {
         if (context == nullptr) {
             return;
+        }
+        auto keys = context->multimodalInput.find("image_cache_keys");
+        auto frames = context->multimodalInput.find("image_frames");
+        if (keys != context->multimodalInput.end() && keys->second.size() == 1 &&
+            frames != context->multimodalInput.end() && !frames->second.empty() &&
+            !context->multimodalInput.count("video_frames") && !kvMemConfig.enabled &&
+            UseModelSpecificScheduler() && Qwen35LinearPrefixCacheEnabled()) {
+            const Data *digest = keys->second[0];
+            if (digest && digest->cpuData && digest->dataType == DataType::INT32 &&
+                digest->dims == std::vector<int>({(int)frames->second.size(), 8})) {
+                std::vector<ResponseContext::PrefixImage> images;
+                for (int i = 0; i < (int)context->allTokens.size(); ++i) {
+                    if (context->allTokens[i] != image_token_id || (i && context->allTokens[i - 1] == image_token_id)) continue;
+                    if (images.size() == frames->second.size()) { images.clear(); break; }
+                    ResponseContext::PrefixImage image;
+                    image.first = i;
+                    memcpy(image.second.data(), digest->cpuData + 32 * images.size(), 32);
+                    images.push_back(image);
+                }
+                if (images.size() == frames->second.size()) context->prefixImages = std::move(images);
+            }
         }
         // Paged-prefix restore runs before the first forward.  Mark recurrent
         // state slots now so the generic atomic TP restore plan does not treat
@@ -23218,10 +23259,8 @@ namespace fastllm {
         };
 
         auto tryRestorePrefixCache = [&](ResponseContext *ctx) -> int {
-            // Restoring text-only KV here makes Qwen35ForwardMultimodal take
-            // its decode branch, skipping vision encoding and chunked prefill.
-            // Media-aware cache keys and position state are required first.
-            if (model->kvMemConfig.enabled || ctx == nullptr || !ctx->multimodalInput.empty() ||
+            if (model->kvMemConfig.enabled || ctx == nullptr ||
+                (!ctx->multimodalInput.empty() && ctx->prefixImages.empty()) ||
                 ctx->cacheLen != 0 || ctx->currentTokens.empty()) {
                 return 0;
             }
@@ -23238,11 +23277,24 @@ namespace fastllm {
             }
 
             std::map<PagedCacheManager*, std::vector<int> > queriedPages;
+            std::map<int, std::vector<uint64_t>> mediaHashes;
             auto queryManager = [&](PagedCacheManager *manager) -> std::vector<int>& {
                 auto it = queriedPages.find(manager);
                 if (it == queriedPages.end()) {
                     std::vector<int> pages;
-                    manager->Query(ctx->currentTokens, pages);
+                    if (ctx->prefixImages.empty()) {
+                        manager->Query(ctx->currentTokens, pages);
+                    } else {
+                        const int len = manager->pageLen;
+                        auto inserted = mediaHashes.emplace(len, std::vector<uint64_t>());
+                        auto &hashes = inserted.first->second;
+                        if (inserted.second) {
+                            for (size_t off = 0; off + len <= ctx->currentTokens.size(); off += len)
+                                hashes.push_back(ctx->HashPrefixPage(ctx->currentTokens, off, len));
+                        }
+                        PagedPrefixMatch match;
+                        manager->QueryPrefix(hashes, match, pages);
+                    }
                     it = queriedPages.emplace(manager, std::move(pages)).first;
                 }
                 return it->second;
@@ -27329,7 +27381,7 @@ namespace fastllm {
                                          bool isVideo,
                                          Data &features,
                                          std::vector<std::vector<int>> &gridThwList,
-                                         const Data *imageCacheKeys) {
+                                         const Data *imageCacheKeys, int cachedImageTokens) {
         gridThwList.clear();
         features = Data();
         if (rawInputs.empty()) {
@@ -27382,6 +27434,7 @@ namespace fastllm {
         const float attnScale = powf((float) vision_head_dim, -0.5f);
         std::vector<float> mergedFeatures;
         int totalFeatureCount = 0;
+        int skipFeatureRows = 0;
 
         ImageEmbeddingCache *imageCache = nullptr;
         if (!isVideo && imageCacheKeys != nullptr && imageCacheKeys->cpuData != nullptr &&
@@ -27410,6 +27463,15 @@ namespace fastllm {
                 throw std::runtime_error("Image/video exceeds the startup multimodal patch budget; resize media before encoding");
             }
 
+            if (cachedImageTokens > 0) {
+                const int64_t rows = mediaPatches / vision_spatial_merge_size / vision_spatial_merge_size;
+                if (rows > 0 && cachedImageTokens >= rows) {
+                    cachedImageTokens -= rows;
+                    continue; // The grid is needed for mRoPE, but the KV is already present.
+                }
+                skipFeatureRows = cachedImageTokens;
+                cachedImageTokens = 0;
+            }
             std::string imageCacheKey;
             if (imageCache != nullptr) {
                 // The Python payload hashes the actual FP32 image, shape, grid
@@ -28398,6 +28460,12 @@ namespace fastllm {
 #endif
         }
 
+        AssertInFastLLM(cachedImageTokens == 0 && skipFeatureRows <= totalFeatureCount,
+                        "Invalid cached image feature boundary.");
+        if (skipFeatureRows) {
+            mergedFeatures.erase(mergedFeatures.begin(), mergedFeatures.begin() + size_t(skipFeatureRows) * vision_out_hidden_size);
+            totalFeatureCount -= skipFeatureRows;
+        }
         if (totalFeatureCount > 0) {
             features.CopyFrom(Data(DataType::FLOAT32, {1, totalFeatureCount, vision_out_hidden_size}, mergedFeatures));
         }
@@ -28669,7 +28737,7 @@ namespace fastllm {
         }
     }
 
-    void Qwen3_5Model::SplitMultimodalTextEmbeddings(const Data &hiddenStates,
+    void Qwen3_5Model::SplitMultimodalSequenceOnCPU(const Data &hiddenStates,
                                                     int start, int end, Data &chunk) {
         // lockInCPU is conditional on KV/history cache flags in Executor::Run.
         // Force the CPU operator so text TP only uploads this prefill chunk.
@@ -35265,7 +35333,9 @@ namespace fastllm {
             logits = (*retLogits)[0];
         }
 
-        if (pastKeyValues.size() > 0 && pastKeyValues[0].second.dims.size() > 0) {
+        const int restored = context && context->NeedsPrefill() && !context->prefixImages.empty()
+                ? context->cacheLen : 0;
+        if (!restored && pastKeyValues.size() > 0 && pastKeyValues[0].second.dims.size() > 0) {
             Data adjustedPositionIds;
             auto deltaIt = multimodalInput.find("mrope_position_delta");
             if (deltaIt != multimodalInput.end() && !deltaIt->second.empty()) {
@@ -35325,6 +35395,8 @@ namespace fastllm {
         std::vector<std::vector<int>> imageGridThwList, videoGridThwList;
         if (hasRawMedia) {
             auto imageCacheIt = multimodalInput.find("image_cache_keys");
+            const int cachedImageTokens = restored ? std::count(context->allTokens.begin(),
+                context->allTokens.begin() + restored, image_token_id) : 0;
             EncodeVisualItems(
                 rawImageIt != multimodalInput.end() ? rawImageIt->second : std::vector<Data*>(),
                 (imageGridIt != multimodalInput.end() && !imageGridIt->second.empty()) ? imageGridIt->second[0] : nullptr,
@@ -35332,7 +35404,7 @@ namespace fastllm {
                 imageFeatures,
                 imageGridThwList,
                 (imageCacheIt != multimodalInput.end() && !imageCacheIt->second.empty()) ?
-                    imageCacheIt->second[0] : nullptr
+                    imageCacheIt->second[0] : nullptr, cachedImageTokens
             );
             EncodeVisualItems(
                 rawVideoIt != multimodalInput.end() ? rawVideoIt->second : std::vector<Data*>(),
@@ -35343,8 +35415,15 @@ namespace fastllm {
             );
 
             Data computedMmTokenTypeIds, computedMropePositionIds, computedMropePositionDelta;
+            Data fullInput;
+            if (restored) {
+                const int length = restored + inputIds.dims[1];
+                AssertInFastLLM(length <= (int)context->allTokens.size(), "Invalid restored multimodal prompt.");
+                fullInput.CopyFrom(Data(FLOAT32, {1, length}, std::vector<float>(
+                    context->allTokens.begin(), context->allTokens.begin() + length)));
+            }
             BuildMultimodalPositionData(
-                inputIds,
+                restored ? fullInput : inputIds,
                 imageGridThwList,
                 videoGridThwList,
                 computedMmTokenTypeIds,
@@ -35352,12 +35431,17 @@ namespace fastllm {
                 computedMropePositionDelta
             );
 
-            mutableMultimodalInput["mm_token_type_ids"].clear();
-            mutableMultimodalInput["mrope_position_ids"].clear();
-            mutableMultimodalInput["mrope_position_delta"].clear();
-            mutableMultimodalInput["mm_token_type_ids"].push_back(new Data(computedMmTokenTypeIds));
-            mutableMultimodalInput["mrope_position_ids"].push_back(new Data(computedMropePositionIds));
-            mutableMultimodalInput["mrope_position_delta"].push_back(new Data(computedMropePositionDelta));
+            auto setPositions = [&](const char *name, Data &value, bool slice) {
+                auto &slot = mutableMultimodalInput[name];
+                if (slot.empty()) slot.push_back(new Data());
+                if (restored && slice)
+                    SplitMultimodalSequenceOnCPU(value, restored, value.dims[1], *slot[0]);
+                else
+                    slot[0]->CopyFrom(value);
+            };
+            setPositions("mm_token_type_ids", computedMmTokenTypeIds, true);
+            setPositions("mrope_position_ids", computedMropePositionIds, true);
+            setPositions("mrope_position_delta", computedMropePositionDelta, false);
 
             mmTypeIt = mutableMultimodalInput.find("mm_token_type_ids");
             mropeIt = mutableMultimodalInput.find("mrope_position_ids");
@@ -35414,10 +35498,19 @@ namespace fastllm {
         }
 #ifdef USE_CUDA
         const int totalLen = inputIds.dims[1];
+        // One checkpoint per image prompt avoids copying the growing draft KV
+        // to host after every chunk. Leave a suffix to calculate fresh logits.
+        const int pageLen = fastllm::GetPageLen();
+        const int checkpoint = context && !context->prefixImages.empty() && totalLen > 1 && pageLen > 0
+            ? (totalLen - 1) / pageLen * pageLen : 0;
+        auto chunkLength = [&](int start, int limit) {
+            const int end = checkpoint > start ? checkpoint : totalLen;
+            return std::min(limit > 0 ? limit : totalLen, end - start);
+        };
         std::vector<int> draftDevices;
         std::map<int, int> draftRatios;
         const bool canSeedDraftCache =
-            context != nullptr && context->cacheLen == 0 &&
+            context != nullptr && context->cacheLen == restored &&
             context->preTokens == totalLen && totalLen > 0 &&
             Qwen35MtpSupportsGenerationConfig(generationConfig) &&
             CanUseGPUForward() &&
@@ -35434,7 +35527,7 @@ namespace fastllm {
             hiddenStates.ToDevice(DataDevice::CPU);
             FastllmCudaClearBigBuffer();
 
-            {
+            if (!restored) {
                 std::lock_guard<std::mutex> guard(mtpCacheMutex);
                 mtpCaches.erase(context);
                 dflashContexts.erase(context);
@@ -35577,14 +35670,14 @@ namespace fastllm {
             std::vector<int> dflashDrafts;
             int firstMtpDraft = -1;
             try {
-                for (int st = 0; st < totalLen; st += chunkSize) {
-                    const int curLen = std::min(chunkSize, totalLen - st);
+                for (int st = 0; st < totalLen;) {
+                    const int curLen = chunkLength(st, chunkSize);
                     const bool isLastChunk = st + curLen == totalLen;
                     Data curInputIds, curPositionIds, curHiddenStates;
                     Split(inputIds, 1, st, st + curLen, curInputIds);
                     Split(mropePositionIds, 1, st, st + curLen,
                           curPositionIds);
-                    SplitMultimodalTextEmbeddings(hiddenStates, st, st + curLen,
+                    SplitMultimodalSequenceOnCPU(hiddenStates, st, st + curLen,
                                                   curHiddenStates);
                     std::vector<Data*> curAttentionMasks = {nullptr};
                     std::vector<Data*> curPositionIdVec = {
@@ -35656,7 +35749,7 @@ namespace fastllm {
                         }
                         const bool appended = appendMtpChunk(
                             speculativeHiddenStates, mtpInputTokens,
-                            curPositionIds, st, !isLastChunk,
+                            curPositionIds, restored + st, !isLastChunk,
                             firstMtpDraft);
                         if (!appended) {
                             seedMtp = false;
@@ -35669,9 +35762,9 @@ namespace fastllm {
                                 std::vector<int>{chunkRet.back()}) &&
                             Qwen35DFlashDraftFitsContext(
                                 max_positions, dflashCheckpointBlockSize,
-                                st + curLen);
+                                restored + st + curLen);
                         const bool appended = appendDFlashChunk(
-                            st, curLen, generateDrafts,
+                            restored + st, curLen, generateDrafts,
                             isLastChunk ? chunkRet.back() : -1,
                             dflashDrafts);
                         releaseDFlashHidden();
@@ -35679,6 +35772,8 @@ namespace fastllm {
                             seedDFlash = false;
                         }
                     }
+                    st += curLen;
+                    if (st == checkpoint) context->TryRecordPagedCache(this);
                 }
             } catch (...) {
                 releaseDFlashHidden();
@@ -35721,15 +35816,15 @@ namespace fastllm {
             FastllmCudaClearBigBuffer();
 
             const int chunkSize = GetChunkedPrefillSize();
-            if (chunkSize > 0 && totalLen > chunkSize) {
+            if ((chunkSize > 0 && totalLen > chunkSize) || checkpoint > 0) {
                 std::vector<int> chunkRet;
-                for (int st = 0; st < totalLen; st += chunkSize) {
-                    const int curLen = std::min(chunkSize, totalLen - st);
+                for (int st = 0; st < totalLen;) {
+                    const int curLen = chunkLength(st, chunkSize);
                     Data curInputIds, curPositionIds, curHiddenStates;
                     Split(inputIds, 1, st, st + curLen, curInputIds);
                     Split(mropePositionIds, 1, st, st + curLen,
                           curPositionIds);
-                    SplitMultimodalTextEmbeddings(hiddenStates, st, st + curLen,
+                    SplitMultimodalSequenceOnCPU(hiddenStates, st, st + curLen,
                                                   curHiddenStates);
 
                     std::vector<Data*> curAttentionMasks = {nullptr};
@@ -35756,6 +35851,8 @@ namespace fastllm {
                     }
                     isIntermediateChunkedPrefill =
                         oldIntermediateChunkedPrefill;
+                    st += curLen;
+                    if (st == checkpoint) context->TryRecordPagedCache(this);
                 }
                 return chunkRet;
             }

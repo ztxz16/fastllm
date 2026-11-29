@@ -10,6 +10,7 @@
 #include "template.h"
 #include "utils/prefill_batch.h"
 
+#include <array>
 #include <atomic>
 #include <thread>
 #include <mutex>
@@ -174,6 +175,12 @@ namespace fastllm {
         int cacheLen = 0;
         int originalCachedInputTokens = -1; // Preserve client accounting across KV replay.
         int pdCachedInputTokens = -1; // Usage reported by P, independent of D's local prefix.
+
+        // Native image preprocessing supplies SHA-256 over pixels, grid and processor.
+        // Only models that can resume multimodal positions opt into paged publication.
+        using PrefixImage = std::pair<int, std::array<int, 8>>;
+        std::vector<PrefixImage> prefixImages;
+        uint64_t HashPrefixPage(const std::vector<int> &tokens, size_t offset, int pageLen) const;
 
         ~ResponseContext();
 
