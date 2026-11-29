@@ -188,7 +188,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [PD-07](#pd-07) | 普通 DP×TP / Attention DP/EP 四种组合 | 已接入 | 部分通过（普通 TP1→TP1 八种执行配置及 TP2→TP2 Eager 无前缀 pull/push、D Graph 无前缀 pull/push、D Graph/双端 Prefix pull/push 及 Eager/双端 Prefix pull/push；TP2 见 PD-V17/V18/V20/V21/V23/V24/V26/V27；普通 DP2×TP1 load、Eager pull/push、D Graph pull/push 及双端 Prefix 开启的 D Graph pull/push 和 Eager pull/push 见 PD-V29/PD-V31/PD-V33/PD-V34/PD-V36/PD-V37/PD-V39/PD-V40；Attention DP2/EP2→Attention DP2/EP2 load、Eager、Prefix 关闭 pull/push 见 PD-V45/V46，D Graph 开启 / Prefix 关闭 pull/push 见 PD-V48/V49；双端 Prefix 开启 / D Graph pull/push 见 PD-V51/V52，双端 Eager/Prefix pull/push 见 PD-V54/V55；普通 TP1→TP2 Eager/Prefix 关闭的 pull/push 见 PD-V56/V57，反向 TP2→TP1 pull/push 见 PD-V58/V59；混合 P Attention DP2/EP2 → D 普通 TP1、Eager/Prefix 关闭 pull/push 见 PD-V60/V61） | 部分验收 | 按用户要求暂停第 7 步后续测试与补证；本轮反向 pull（PD-V62）原 13/15 exact PASS；原生贪心对照已按 Top5 接受，历史运行核查已通过 PD-E03，正式请求候选证据仍待补；push（PD-V63）运行核查 6/6 PASS（PD-E06）、生成 13/15 exact PASS，两项缺候选未通过；其余配置/规模/策略另列，不扩大收尾矩阵 |
 | [PD-08](#pd-08) | Qwen2 MoE 普通进程 DP×TP | 已接入 | 已通过（构建、普通 TP1/TP2 基线，含 TP2 Graph/Prefix 开启及 Eager/Prefix 开启；TP1 PD 生成及 TP2 Eager 无前缀 pull/push、D Graph 无前缀 pull/push、D Graph/双端 Prefix pull/push 及 Eager/双端 Prefix pull/push；普通 DP2×TP1 非 PD 基线及双副本实际执行通过，普通 DP2×TP1 load、Eager pull/push、D Graph pull/push 及双端 Prefix 开启的 D Graph pull/push 和 Eager pull/push 也通过，见 PD-V16～V40；普通 TP1→TP2 Eager/Prefix 关闭 pull/push 已通过 PD-V56/V57，反向 TP2→TP1 pull/push 已通过 PD-V58/V59） | 部分验收 | 补异构 TP 其他执行配置、普通 DP 其他规模与策略及混合部署 |
 | [PD-09](#pd-09) | KV 重分片、映射与布局对齐 | 已接入 | 已通过（protocol / IPC 用例；同 TP 的真实模型交接，含 PD-V17/V18 TP2 pull/push；普通 TP1→TP2 Eager/Prefix 关闭 pull/push 的真实分片交接见 PD-V56/V57，TP2→TP1 pull/push 真实分片合并见 PD-V58/V59） | 部分验收 | 其余真实模型重分片、布局互转与副本隔离分别待验 |
-| [PD-10](#pd-10) | Router 服务路由、P/D 配对 | 已接入 | 已通过（配对修复后 Router 20/20；新增副本配对控制 35/35，普通 DP2×TP1 load、Eager pull/push、D Graph pull/push 及双端 Prefix 开启的 D Graph pull/push 和 Eager pull/push 真实配对与生成通过，见 PD-V03/PD-V30/PD-V29/PD-V31/PD-V33/PD-V34/PD-V36/PD-V37/PD-V39/PD-V40） | 部分验收 | 补其他部署和策略的真实配对联调 |
+| [PD-10](#pd-10) | Router 服务路由、P/D 配对 | 已接入 | 已通过（配对修复后 Router 20/20；新增副本配对控制 35/35，普通 DP2×TP1 load、Eager pull/push、D Graph pull/push 及双端 Prefix 开启的 D Graph pull/push 和 Eager pull/push 真实配对与生成通过，见 PD-V03/PD-V30/PD-V29/PD-V31/PD-V33/PD-V34/PD-V36/PD-V37/PD-V39/PD-V40） | 部分验收 | 补其他部署和策略的真实配对联调；按用户要求，第9步缩减为 [28 项主要用例](#pd-step9-case-plan)，其余原规划 73 项暂缓；尚未实施或验收，不扩大为完整服务管理通过 |
 | [PD-11](#pd-11) | 服务注册与健康检查 | 已接入 | 已通过（健康/重启用例；用户确认 full0 实服务就绪） | 部分验收 | 补周期探测、配置覆盖与服务恢复验收 |
 | [PD-12](#pd-12) | 八种服务级 Router 策略 | 已接入 | 已通过（八策略基本用例） | 部分验收 | 核对完整策略语义及 P/D 独立配置 |
 | [PD-13](#pd-13) | 有条件的请求级重试 | 已接入 | 已通过（Router 20/20） | 部分验收 | 补真实服务重选、超时与截止时间边界 |
@@ -6020,6 +6020,60 @@ exact → top5 → top5_near_tie 逐级比较，任一通过即接受，未通�
 **下一步**：正式模型服务 P/D 配对联调。
 
 **本次验证更新（用户确认）**：[PD-V03](#pd-v03) 已验证正式 Router 配合 HTTP 故障注入的重试边界；真实 P/D 模型服务配对尚需集成验收。
+
+<a id="pd-step9-case-plan"></a>
+
+**第9步主要用例筛选（2026-11-29，用户已确认范围）**：用户要求从每类中筛选主要场景，
+并明确回复“ok就按照这个策略来”。本轮范围固定为 **28 个独立 case**，原先未执行的
+101 项规划中其余 73 项暂缓，不自动接着展开。范围确认不等于测试通过，尚未启动任务。
+沿用原编号以便追踪被保留的场景；不重新编号为另一套已通过用例。
+
+下一项为 A 组八策略实际分发的 8 项：先核对正式服务的选路、负载、缓存与会话证据
+接口并补齐集成检查，使用 1P+2D 独立服务布局。服务器执行前核对已有任务、端口、
+GPU 占用及产物身份；以实际返回结果推进后续分组，不重跑已通过的第8步用例。
+
+使用当前 GPU0/1/2，普通 TP1、pull 基础配置，顺序采用 1P+2D、2P+1D 两种部署。
+每个 P/D 都是独立服务。八策略完整主路径优先在 D 端验证一次；P 端不重复全部八策略，
+由独立配置用例验证 P 分发，并保留 P/D 两端的主要可用性和身份管理场景。
+
+| 分组 | 本轮保留的独立 case | 数量 | 通过范围 |
+| --- | --- | --- | --- |
+| A 策略分发 | A01、A02、A03、A05、A11、A13、A14、A15，仅 `_d` | 8 | 八种策略各一条核心实际分发路径 |
+| B 不健康目标排除 | B01、B07，各展开 `_p` / `_d` | 4 | round_robin 和 sticky_least_loaded 排除不健康目标 |
+| C 注册与身份变更 | C01、C03、C06，各展开 `_p` / `_d` | 6 | 新注册可选、注销停止分流、同 URL 更换实例后旧身份清理 |
+| D 健康摘除与恢复 | D04、D05，各展开 `_p` / `_d` | 4 | 连续失败达到阈值后摘除；连续成功达到阈值后恢复 |
+| E 会话绑定 | E02、E04，各展开 `_p` / `_d` | 4 | TTL 到期后重新选择；故障改绑后原服务恢复不强制迁回 |
+| F 配置生效 | F01、F05 | 2 | 默认策略；P/D 显式使用不同策略 |
+| 合计 | 完整名称统一加 `S09-` 前缀 | 28 | 本轮精简范围，尚无执行结果 |
+
+- A 组八项分别验证：轮询顺序；随机分发目标合法；二选一按有效负载选择；
+  cache_aware 优先高前缀匹配；kv_aware 根据真实缓存记录选择；一致性哈希稳定
+  映射；rendezvous 哈希稳定映射；sticky 新会话按活跃会话数选择。
+  随机策略不以少量请求的均匀比例作为通过门槛；不把请求次数统计当作性能结果。
+- B 组保留普通轮询和带绑定的 sticky 两条代表路径，既检查健康候选过滤，也检查
+  旧绑定不能绕过健康过滤；剩余六种策略的不健康场景分别暂缓，不据此宣称已覆盖。
+- C03 同时核查注销对象的绑定/缓存清理，这是该注销操作的预期结果；C06 保留已知
+  PD-34 问题的真实实例替换场景，不以重启 Router 代替旧登记清理。重复注册、显式
+  重新注册、同实例仅 boot 变化分别暂缓。
+- D04/D05 默认失败阈值为 3、恢复阈值为 2，检查达到阈值前后的候选资格和实际
+  新请求去向，故障侧 P/D 分别执行并核对另一侧健康状态隔离。健康变化由真实周期
+  探测触发，不能用直接修改注册表代替；恢复用例也须观察不健康期间继续探测。
+- E02 检查闲置到期清除并重新选择；E04 先形成有效绑定、故障后改绑，再恢复原服务，
+  核查不强制迁回。准备步骤不另计重复请求；结果只覆盖这两个绑定场景。
+- F01 核查未指定策略时 P/D 都采用 cache_aware；F05 使用公共策略 random、
+  显式 P=round_robin、D=cache_aware，在 2P+1D 布局核查配置覆盖与 P 实际轮询。
+  D 多候选的 cache_aware 行为由 A05 独立验证；不宣称 P 端八策略全部通过。
+
+其余 73 项留待后续明确安排：A 组 24 项（P 端策略重复覆盖及策略边界）、B 组
+12 项（其他策略的不健康过滤）、C 组 6 项（其他注册/启动身份场景）、D 组 16 项
+（错误分类、计数重置、忙碌/无候选等独立场景）、E 组 4 项（绑定保持与改绑独立
+用例）、F 组 11 项（单侧覆盖、阈值及健康参数配置）。健康探测路径配置缺口也留在
+暂缓范围；不能将精简验收等同全部服务管理能力通过。
+
+本轮可按六组独立测试，每组按展开数不超过 50 个 case；重复请求和准备步骤不另计。
+实际执行前仍须检查已有任务，后台记录独立运行目录、PID、完整命令、日志与退出码，
+依正式 Router 选路、服务身份、请求完成/释放及结构化报告判断。保留失败证据。
+不交叉展开 push、TP2、DP/EP、Graph/Prefix，不包含 full 模式以及第10～13步测试。
 
 原始需求与历史记录：
 
