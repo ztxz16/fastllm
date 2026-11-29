@@ -1118,9 +1118,19 @@ namespace fastllm {
         MoeGateSwiglu = 0,
         MoeGateGeglu = 1
     };
-    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass, 
+    // Quantizing expert activations changes arithmetic. The ordinary overload preserves
+    // the model's existing activation path; resident callers may opt in per operation.
+    enum class MoeActivationPrecision { Preserve, AllowQuantized };
+    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass,
                 Data &w1, Data &w2, Data &w3, Data &curInput, Data &curOutput,
                 float sharedScale, Data &output, int layer = 0, MoeGateType gateType = MoeGateSwiglu,
+                bool expertParallel = false, float swigluLimit = 0.0f,
+                bool deepSeekV4Mode = false,
+                Data *pairedReduceInput = nullptr, int activationQuantBlock = 128,
+                bool quantizeSharedExpert = false);
+    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass,
+                Data &w1, Data &w2, Data &w3, Data &curInput, Data &curOutput,
+                float sharedScale, Data &output, int layer, MoeActivationPrecision precision, MoeGateType gateType = MoeGateSwiglu,
                 bool expertParallel = false, float swigluLimit = 0.0f,
                 bool deepSeekV4Mode = false,
                 Data *pairedReduceInput = nullptr, int activationQuantBlock = 128,

@@ -39,6 +39,10 @@ struct CudaGroupedMxfp8Moe {
 };
 std::unique_ptr<CudaGroupedMxfp8Moe> PrepareCudaGroupedMxfp8Moe(Data **weights, int count);
 
+bool RunCudaNvfp4MarlinMoe(const Data &input, Data &gateUp, Data &middle, Data &output,
+                           Data **weights, int count, const Data &indices, const Data &scores,
+                           int rows, int topK, float swigluLimit, MoeActivationPrecision precision);
+
 bool PrepareCudaMergeMOE(Data **weights, int weightsBatch);
 void ReleaseCudaMergeMOE(Data **weights, int weightsBatch);
 void DoCudaMergeMOE(const Data &input, Data &output, const Data &indices, const Data &scores,

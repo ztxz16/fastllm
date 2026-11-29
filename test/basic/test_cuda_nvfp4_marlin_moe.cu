@@ -5,6 +5,7 @@
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
+#include "utils/kernel_registry.h"
 #include <algorithm>
 #include "devices/cuda/fastllm-cuda.cuh"
 #include <cuda_bf16.h>
@@ -73,7 +74,7 @@ struct Fixture {
     }
 };
 static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
-                float amplitude = .15f, bool expectMarlin = true, bool spreadRoutes = false) {
+                float amplitude = .15f, bool expectMarlin = true, bool spreadRoutes = false, bool w4a8 = false) {
     const int H=f.hidden,I=f.intermediate,E=f.experts;
     bool bf16 = f.weights[2]->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED;
     DataType dtype = bf16 ? DataType::BFLOAT16 : DataType::FLOAT16;
@@ -99,7 +100,7 @@ static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
         d->dataDevice = DataDevice::CUDA; d->dataDeviceIds = {0};
     }
     auto call = [&]() {
-        if (limit > 0.0f) {
+        if (limit > 0.0f || w4a8) {
             // Exercise the model-facing operator, including limit forwarding
             // and bypass of fast paths that implement only ordinary SwiGLU.
             Move(ids); Move(scores);
@@ -107,7 +108,8 @@ static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
             ((BaseOperator*)&op)->Run("MergeMOE", {{"input",&x},{"output",&y},{"index",&ids},{"score",&scores},
                 {"w1",&a},{"w2",&b},{"w3",&c},{"weights",(Data*)f.weights.data()},{"biass",nullptr}},
                 {{"sharedScale",0.0f},{"swigluLimit",limit}},
-                {{"weights___batch",(int)f.weights.size()},{"gateType",(int)MoeGateSwiglu}});
+                {{"weights___batch",(int)f.weights.size()},{"gateType",(int)MoeGateSwiglu},
+                 {"allowQuantizedExpertActivations", w4a8}});
         } else {
             Check(FastllmCudaMergeMOENVFP4E4M3MarlinIndexed(x,a,b,y,f.weights.data(),f.weights.size(),
                 (int32_t *)ids.cudaData,(float *)scores.cudaData,m,topk), "Marlin rejected supported input");
@@ -121,6 +123,17 @@ static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
         half v; std::memcpy(&v,&bits,2); return __half2float(v);
     };
     Cuda(cudaMemcpy(actual.data(),y.cudaData,actual.size()*2,cudaMemcpyDeviceToHost));
+    if (w4a8) {
+        // The same planar weights must retain Marlin arithmetic for ordinary callers.
+        Data reference(dtype, {m,H});
+        reference.dataDevice = CUDA;
+        reference.dataDeviceIds = {0};
+        Check(FastllmCudaMergeMOENVFP4E4M3MarlinIndexed(x, a, b, reference, f.weights.data(),
+            f.weights.size(), static_cast<int32_t *>(ids.cudaData), static_cast<float *>(scores.cudaData),
+            m, topk), "default NVFP4 dispatch declined");
+        Cuda(cudaMemcpy(replay.data(), reference.cudaData, reference.GetBytes(), cudaMemcpyDeviceToHost));
+        Check(actual != replay, "explicit W4A8 did not select a distinct activation path");
+    }
     double err = 0, norm = 0;
     size_t gateClipped=0, upHighClipped=0, upLowClipped=0;
     for (int r = 0; r < m; ++r) {
@@ -143,24 +156,31 @@ static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
         for (int n = 0; n < H; ++n) { double v = asFloat(actual[r * H + n]); Check(std::isfinite(v), "nonfinite output"); err += (v-ref[n])*(v-ref[n]); norm += ref[n]*ref[n]; }
     }
     double nrmse = std::sqrt(err/norm);
-    Check(nrmse < .01, "FP64 reference NRMSE exceeds 1 percent");
+    Check(nrmse < (w4a8 ? .05 : .01), w4a8 ? "W4A8 exceeds 5% vs unquantized FP64"
+                                          : "FP64 reference NRMSE exceeds 1 percent");
     if (limit > 0.0f) Check(gateClipped && upHighClipped && upLowClipped, "fixture did not exercise all clamp branches");
     std::printf("mode=%s dtype=%s m=%d topk=%d limit=%g FP64_nrmse=%.8g clipped=%zu/%zu/%zu\n",
-        expectMarlin ? "marlin" : "native",bf16 ? "bf16" : "fp16",m,topk,limit,nrmse,gateClipped,upHighClipped,upLowClipped);
+        w4a8 ? "w4a8" : expectMarlin ? "marlin" : "native",bf16 ? "bf16" : "fp16",m,topk,limit,nrmse,gateClipped,upHighClipped,upLowClipped);
     std::fflush(stdout);
     if (!expectMarlin) return; // Native fallback synchronizes routing on CPU.
     cudaGraph_t graph; cudaGraphExec_t exec;
     Cuda(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal)); call();
     Cuda(cudaStreamEndCapture(cudaStreamPerThread,&graph)); Cuda(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
-    std::vector<__nv_bfloat16> changedInput(spreadRoutes ? m * H : 0);
+    std::vector<uint16_t> changedInput(spreadRoutes ? m * H : 0);
     for (int i = 0; i < 3; ++i) {
         if (spreadRoutes) {
             // Replay captured metadata/GEMMs with new routes, scores and input.
             for (auto &expert : ix) expert = (expert + 3) % E;
             for (auto &score : sf) score *= .875f;
             for (int j = 0; j < m * H; ++j) {
-                xf[j] = Round(-xf[j] * .9375f);
-                changedInput[j] = __float2bfloat16_rn(xf[j]);
+                const float value = -xf[j] * .9375f;
+                if (bf16) {
+                    const auto bits = __float2bfloat16_rn(value);
+                    std::memcpy(&changedInput[j], &bits, sizeof(bits));
+                } else {
+                    changedInput[j] = __half_as_ushort(__float2half_rn(value));
+                }
+                xf[j] = asFloat(changedInput[j]);
             }
             Cuda(cudaMemcpyAsync(x.cudaData,changedInput.data(),m*H*2,cudaMemcpyHostToDevice,cudaStreamPerThread));
             Cuda(cudaMemcpyAsync(ids.cudaData,ix.data(),ix.size()*4,cudaMemcpyHostToDevice,cudaStreamPerThread));
@@ -411,12 +431,65 @@ static void CheckLocalPrefill(int rows) {
     ReleaseCudaMergeMOE(fixture.weights.data(), fixture.weights.size());
 }
 
+static void CheckSharedPrefillSum() {
+    constexpr int rows = 129, hidden = 256, topk = 3, experts = 8;
+    Fixture f(17, false, true, hidden, 128, experts, true, true);
+    Data x(FLOAT32, {rows, hidden}), shared(FLOAT32, x.dims), ids(INT32, {rows, topk}),
+        score(FLOAT32, ids.dims), ref, out, gate, middle;
+    for (Data *d : {&x, &shared, &ids, &score}) d->Allocate(false);
+    for (int i = 0; i < rows * hidden; ++i) {
+        ((float *)x.cpuData)[i] = std::sin(i * .021f);
+        ((float *)shared.cpuData)[i] = std::cos(i * .17f);
+    }
+    for (int i = 0; i < rows * topk; ++i) {
+        ((int *)ids.cpuData)[i] = (i / topk + i % topk) % experts;
+        ((float *)score.cpuData)[i] = .2f + .07f * (i % topk);
+    }
+    for (Data *d : {&x, &shared, &ids, &score}) Move(*d);
+    for (Data *d : {&ref, &out, &gate, &middle}) d->ToDevice(CUDA, {0}, false);
+    Check(FastllmCudaMergeMOENVFP4E4M3MarlinIndexed(x, gate, middle, ref, f.weights.data(), f.weights.size(),
+            (int32_t *)ids.cudaData, (float *)score.cudaData, rows, topk), "routed sum failed");
+    Check(FastllmCudaAddTo(ref, shared, 1.f), "shared add failed");
+    std::vector<float> expected(rows * hidden), actual(rows * hidden);
+    Cuda(cudaMemcpy(expected.data(), ref.cudaData, ref.GetBytes(), cudaMemcpyDeviceToHost));
+    Data halfInput;
+    ToDataType(x, halfInput, FLOAT16);
+    for (Data *activation : {&x, &halfInput}) {
+        Check(FastllmCudaTryMarlinPrefillAddShared(*activation, ids, score, shared, out, gate, middle,
+            f.weights.data(), f.weights.size()), "fused prefill add failed");
+        Check(out.dataType == FLOAT32 && out.GetBytes() == expected.size() * sizeof(float), "incorrect FP32 sum");
+        Cuda(cudaMemcpy(actual.data(), out.cudaData, out.GetBytes(), cudaMemcpyDeviceToHost));
+        Check(expected == actual, "fused prefill sum differs");
+        Check(FastllmCudaTryMarlinPrefillAddShared(*activation, ids, score, shared, out, gate, middle,
+            f.weights.data(), f.weights.size(), true), "BF16 prefill sum failed");
+        Check(out.dataType == BFLOAT16 && out.GetBytes() == expected.size() * sizeof(__nv_bfloat16),
+              "incorrect BF16 reduction payload");
+        std::vector<__nv_bfloat16> packed(expected.size());
+        Cuda(cudaMemcpy(packed.data(), out.cudaData, out.GetBytes(), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < packed.size(); ++i)
+            Check(__bfloat162float(packed[i]) == Round(expected[i]), "BF16 prefill sum rounded early");
+    }
+}
+
 int main(int argc, char **argv) { try {
     int devices = 0; cudaDeviceProp prop{};
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0 ||
         cudaGetDeviceProperties(&prop,0) != cudaSuccess || prop.major < 8 ||
         prop.sharedMemPerBlockOptin < 71680) return 77;
     FastllmCudaSetDevice(0); SetThreads(4);
+    CheckSharedPrefillSum();
+    if (argc == 2 && std::strcmp(argv[1], "--block16-shard") == 0) {
+        std::string error;
+        Check(kernels::Configure(R"({"mode":"off"})", error), "cannot disable kernel tuning");
+        if (FastllmCudaNvfp4ExpertShardAlignment({0}) != 64) return 77;
+        Fixture narrow(61, false, true, 256, 320, 8, true, true);
+        Run(narrow, 17, 3, 0.f, .15f, true, true, true);
+        kernels::Bypass reference;
+        for (int rows : {1, 17, 80}) Run(narrow, rows, 3, 0.f, .15f, true, true);
+        return 0;
+    }
+    // These cases exercise the original Marlin kernels directly.
+    kernels::Bypass reference;
     CheckActivation();
     if (argc == 1 || (argc == 2 && std::strcmp(argv[1], "--local-prefill") == 0)) {
         for (int rows : {CudaMarlinDirectMaxRows + 1, 256}) CheckLocalPrefill(rows);

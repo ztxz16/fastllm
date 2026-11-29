@@ -2128,6 +2128,16 @@ bool FastllmCudaMergeMOENVFP4E4M3MarlinIndexedClamped(
         fastllm::Data **weights, int weightsBatch,
         const int32_t *indices, const float *scores,
         int batch, int topk, float swigluLimit);
+// Below this crossover the expert backend can select a small-batch kernel
+// that consumes the original activation. Keep its input and dispatch intact.
+inline bool FastllmCudaCanShareMarlinPrefillInput(fastllm::Data *const *weights, int count, uint64_t routes) {
+    return weights && count >= 4 && count % 2 == 0 && !weights[0] && !weights[1] && weights[2] &&
+        weights[2]->dataType == fastllm::NVFP4_BLOCK_16_E4M3 && routes > uint64_t(count / 2 - 1) * 16;
+}
+bool FastllmCudaTryMarlinPrefillAddShared(const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, const fastllm::Data &shared, fastllm::Data &output,
+        fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, bool bf16Output = false,
+        const fastllm::Data *sharedGate = nullptr);
 // Independent BF16 rows preserve the batch-1 Marlin reduction schedule.
 // Returns false before launching when the shape cannot share bounded scratch.
 bool FastllmCudaMergeMOENVFP4E4M3MarlinRows(
@@ -2613,6 +2623,11 @@ bool FastllmCudaV41MarlinExpertParallelShared(
         float swigluLimit,
         const fastllm::Data *prequantizedInput,
         const fastllm::Data &sharedPartial, fastllm::Data &joinedOutput, int parallelJoinLayer);
+#ifdef USE_ROCM
+inline int FastllmCudaNvfp4ExpertShardAlignment(const std::vector<int> &) { return 128; }
+#else
+int FastllmCudaNvfp4ExpertShardAlignment(const std::vector<int> &devices);
+#endif
 bool FastllmCudaPrepareNVFP4E4M3Moe(fastllm::Data **weights, int weightsBatch);
 void FastllmCudaReleaseMergeMOEVllmMarlinCache(const fastllm::Data *layerKey);
 // Read-only readiness check: no repacking or allocation during graph capture.

@@ -78,9 +78,9 @@ namespace fastllm {
                                                 int layer) {
         const int count = devices.size();
         const int width = axis == 0 ? source.dims[0] / 2 : source.dims[1];
-        // NVFP4 uses 128-column tiles. Packed GGUF only needs its down
-        // projection's block alignment and the 32-value Q8 activation blocks.
-        int splitUnit = 128;
+        // The expert backend owns tile alignment for both the accelerated and fallback paths.
+        int splitUnit = source.dataType == DataType::NVFP4_BLOCK_16_E4M3
+            ? FastllmCudaNvfp4ExpertShardAlignment(devices) : 128;
         if (source.dataType == DataType::DATA_GGUF_FORMAT) {
             AssertInFastLLM(down.dataType == DataType::DATA_GGUF_FORMAT && down.ggmlType >= 0,
                             "Qwen4 TP GGUF expert requires a packed down projection.");

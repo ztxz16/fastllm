@@ -532,6 +532,7 @@ if (USE_CUDA)
         src/devices/cuda/moe/fastllm-moe-gguf-cache.cu
         src/devices/cuda/moe/fastllm-disk-moe-async.cu
         src/devices/cuda/moe/fastllm-moe-v41-gguf.cu
+        src/devices/cuda/moe/fastllm-block16-experts.cu
         src/devices/cuda/moe/fastllm-moe-vllm-marlin.cu
         src/devices/cuda/linear/fastllm-linear-int8.cu
         src/devices/cuda/linear/fastllm-linear-int4.cu
@@ -4358,6 +4359,13 @@ if (UNIT_TEST)
             CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
         add_test(NAME cuda_nvfp4_marlin_moe COMMAND cuda_nvfp4_marlin_moe_test)
         set_tests_properties(cuda_nvfp4_marlin_moe PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+        add_test(NAME cuda_nvfp4_marlin_block16_shard COMMAND cuda_nvfp4_marlin_moe_test --block16-shard)
+        set_tests_properties(cuda_nvfp4_marlin_block16_shard PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+        add_executable(cuda_nvfp4_block16_experts_test test/basic/test_cuda_block16_experts.cu)
+        target_link_libraries(cuda_nvfp4_block16_experts_test PRIVATE fastllm)
+        set_target_properties(cuda_nvfp4_block16_experts_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        add_test(NAME cuda_nvfp4_block16_experts COMMAND cuda_nvfp4_block16_experts_test)
+        set_tests_properties(cuda_nvfp4_block16_experts PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
         add_test(NAME cuda_nvfp4_marlin_clamped_native COMMAND cuda_nvfp4_marlin_moe_test --clamped-native)
         set_tests_properties(cuda_nvfp4_marlin_clamped_native PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
         add_test(NAME cuda_nvfp4_marlin_grouped_rows

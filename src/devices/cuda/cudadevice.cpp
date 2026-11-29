@@ -10207,7 +10207,8 @@ namespace fastllm {
             const Data &input, Data &output, const Data &index,
             const Data &score, int batch, int topk, Data &gateOutput,
             Data &activation, Data **weights, int weightsBatch,
-            MoeGateType gateType, float swigluLimit, const CudaMoeActivation *policy = nullptr) {
+            MoeGateType gateType, float swigluLimit, const CudaMoeActivation *policy = nullptr,
+            MoeActivationPrecision precision = MoeActivationPrecision::Preserve) {
         bool hasCandidate =
             weights != nullptr && weightsBatch >= 4 &&
             weights[2] != nullptr &&
@@ -10234,15 +10235,17 @@ namespace fastllm {
             }
             return false;
         }
-        bool success =
 #ifndef USE_ROCM
-            policy ? RunCudaMarlinMoeWithActivation(input, output, index, score, gateOutput, activation,
-                                                    weights, weightsBatch, *policy) :
+        const bool success = policy
+            ? RunCudaMarlinMoeWithActivation(input, output, index, score, gateOutput, activation,
+                                             weights, weightsBatch, *policy)
+            : RunCudaNvfp4MarlinMoe(input, gateOutput, activation, output, weights, weightsBatch,
+                                    index, score, batch, topk, swigluLimit, precision);
+#else
+        const bool success = FastllmCudaMergeMOENVFP4E4M3MarlinIndexedClamped(input, gateOutput,
+            activation, output, weights, weightsBatch, static_cast<const int32_t *>(index.cudaData),
+            static_cast<const float *>(score.cudaData), batch, topk, swigluLimit);
 #endif
-            FastllmCudaMergeMOENVFP4E4M3MarlinIndexedClamped(
-            input, gateOutput, activation, output, weights, weightsBatch,
-            (const int32_t *)index.cudaData, (const float *)score.cudaData,
-            batch, topk, swigluLimit);
         if (!success &&
             CudaNvfp4E4M3MoeCompactFallbackUnavailable(
                 weights, weightsBatch)) {
@@ -10893,8 +10896,8 @@ namespace fastllm {
     }
 #endif
 
-    void DoCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
-                        Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch, float swigluLimit, bool deepSeekV41) {
+    static void RunCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
+                        Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch, float swigluLimit, bool deepSeekV41, MoeActivationPrecision precision) {
         int curDeviceId = FastllmCudaGetDevice();
         auto clearIfOnOtherDevice = [curDeviceId](Data &data) {
             if (data.cudaData == nullptr) {
@@ -10946,7 +10949,7 @@ namespace fastllm {
 #endif
             if (TryCudaMergeMOENVFP4E4M3MarlinIndexed(
                     input, output, index, score, batch, marlinTopk,
-                    w1, w2, weights, weightsBatch, gateType, swigluLimit)) {
+                    w1, w2, weights, weightsBatch, gateType, swigluLimit, nullptr, precision)) {
                 return;
             }
 #ifndef USE_ROCM
@@ -11201,6 +11204,12 @@ namespace fastllm {
         }
     }
 
+    void DoCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
+                        Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch, float swigluLimit, bool deepSeekV41) {
+        RunCudaMergeMOE(input, output, index, score, w1, w2, w3, weights, biass, sharedScale, gateType,
+                        weightsBatch, swigluLimit, deepSeekV41, MoeActivationPrecision::Preserve);
+    }
+
     void CudaMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
@@ -11224,8 +11233,11 @@ namespace fastllm {
             intParams.at("deepSeekV4Mode") && intParams.count("activationQuantBlock") &&
             (intParams.at("activationQuantBlock") == 32 ||
              (weightsBatch > 2 && weights[2] && weights[2]->dataType == DataType::EXL3));
-        DoCudaMergeMOE (
-            input, output, index, score, w1, w2, w3, weights, biass, sharedScale, gateType, weightsBatch, swigluLimit, deepSeekV41
+        const auto precision = intParams.find("allowQuantizedExpertActivations");
+        const bool allowQuantized = precision != intParams.end() && precision->second != 0;
+        RunCudaMergeMOE(
+            input, output, index, score, w1, w2, w3, weights, biass, sharedScale, gateType, weightsBatch, swigluLimit, deepSeekV41,
+            allowQuantized ? MoeActivationPrecision::AllowQuantized : MoeActivationPrecision::Preserve
         );
     }
 

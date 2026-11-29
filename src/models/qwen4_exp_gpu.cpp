@@ -97,7 +97,8 @@ namespace fastllm {
         Data routed, w1, w2, w3, temporaryInput, temporaryOutput;
         Data &routedOutput = direct ? output : routed;
         MergeMOE(expertInput, index, score, moeWeights, moeBiass, w1, w2, w3,
-                 temporaryInput, temporaryOutput, 1.0f, routedOutput, deviceLayer);
+                 temporaryInput, temporaryOutput, 1.0f, routedOutput, deviceLayer, executionMode == ExecutionMode::Gpu
+                     ? MoeActivationPrecision::AllowQuantized : MoeActivationPrecision::Preserve);
 #ifdef USE_CUDA
         FastllmCudaGraphMarkParallelJoin(deviceLayer);
 #endif
