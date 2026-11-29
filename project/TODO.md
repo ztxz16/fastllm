@@ -188,6 +188,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [EP-11](#ep-11) | 按需分发的 CUDA Graph 与缓冲区生命周期 | 待实现 | 待验证 | 未验收 | 复用现有捕获/回放，验证动态路由、固定地址与资源复用 |
 | [EP-12](#ep-12) | 按需分发的正式模型生成对照 | 待实现（验收入口待接入新后端） | 待验证 | 未验收 | 对照现有通信路径，按三级规则验证 Eager/Graph 和并发场景 |
 | [EP-13](#ep-13) | 按需分发的通信量与端到端性能对比 | 待实现（测量入口待接入新后端） | 待验证 | 未验收 | 确认实际后端，分别测量传输量、打包/回收开销与整体收益 |
+| [EP-14](#ep-14) | Prompt 最多 2048 Token 的硬限制 | 待处理（修改方案待定） | 已静态确认现有限制；修改未验证 | 未验收 | 讨论目标长度、改造范围与验收标准；本次仅记录 |
+| [EP-15](#ep-15) | Prefill CUDA Graph 支持 | 待实现（方案待定） | 待验证 | 未验收 | 确定长度适配、捕获范围、回退策略及验收方案；本次仅记录 |
 
 ### 通用 KV 与实例路由
 
@@ -5134,5 +5136,27 @@ PD 中已有容量、淘汰与恢复代码；不能据此认定与非 PD 已完�
 功能范围、实现职责与验收条件已移至
 [独立功能清单：EP-13](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-13)。
 当前状态见上方 Attention DP/EP 汇总表。
+
+</details>
+
+<a id="ep-14"></a>
+
+<details>
+<summary>EP-14｜Prompt 最多 2048 Token 的硬限制</summary>
+
+限制现状、代码依据和待讨论边界见
+[独立功能清单：EP-14](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-14)。
+2026-11-29 用户要求记录问题，修改方案待定；当前状态见上方 Attention DP/EP 汇总表。
+
+</details>
+
+<a id="ep-15"></a>
+
+<details>
+<summary>EP-15｜Prefill CUDA Graph 支持</summary>
+
+现有 Decode Graph 边界、Prefill 功能目标与待设计范围见
+[独立功能清单：EP-15](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-15)。
+2026-11-29 用户要求列入功能清单；方案待定，当前状态见上方 Attention DP/EP 汇总表。
 
 </details>

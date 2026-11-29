@@ -20,6 +20,7 @@
 | 当前 EP 通信 | 已接入全组 AllGather 隐藏状态和路由信息、ReduceScatter 返回专家贡献；见 [qwen3_layer.cu:743](../../src/distributed/qwen3_layer.cu#L743)、[qwen3_layer.cu:819](../../src/distributed/qwen3_layer.cu#L819) | CUDA C++ 调用 NCCL | 当前路径回归见 [EP-03](../../project/TODO.md#ep-03)；按目标 rank 分发另列 [EP-10](#ep-10) |
 | 专家计算与有序合并 | 已接入本 rank 专家计算和按专家 ID 顺序合并；见 [README.md:115](README.md#L115)、[qwen_moe_kernels.cuh:234](../../src/distributed/qwen_moe_kernels.cuh#L234) | CUDA C++、cuBLAS；可选 CUTLASS SM70 专家 GEMM | 全链路不变性 [EP-02](../../project/TODO.md#ep-02)；固定 Split-K 评估 [EP-09](../../project/TODO.md#ep-09) |
 | Decode CUDA Graph | 已接入联合轮次的捕获、元数据更新与回放；见 [README.md:94](README.md#L94) | C++ 路径选择；CUDA C++ / CUDA Runtime 资源管理 | 原路径生命周期见 [EP-04](../../project/TODO.md#ep-04)；新通信路径兼容见 [EP-11](#ep-11) |
+| Prefill CUDA Graph | 待实现：为 Prefill 接入图捕获与回放，具体方案待定 | 拟由 C++ 选择执行路径；CUDA C++ / CUDA Runtime 管理图与缓冲区 | 功能范围见 [EP-15](#ep-15) |
 | 按专家目标 rank 按需分发 | 待实现：只向所选专家所在 rank 发送输入，返回对应专家贡献 | C++ 协议与资源管理；CUDA C++ 或 Triton 打包/解包 | 通信、Graph、模型生成、性能分别见 [EP-10](#ep-10)～[EP-13](#ep-13) |
 
 ## 2. 功能改进与验收清单
@@ -42,6 +43,8 @@
 | [EP-11](#ep-11) | 新通信路径的 CUDA Graph | 接入现有捕获/回放，验证动态路由、固定缓冲、跨请求复用及释放。 |
 | [EP-12](#ep-12) | 新通信路径的模型生成 | 通过正式推理入口对照现有通信路径，覆盖 Eager/Graph、并发和准入顺序。 |
 | [EP-13](#ep-13) | 新通信路径的通信量与性能 | 分别测量有效载荷、控制通信、打包/回收开销和端到端收益；如实记录退化场景。 |
+| [EP-14](#ep-14) | Prompt 最多 2048 Token 的硬限制 | 记录当前 Attention DP/EP 路径的 Prompt、上下文与 KV 容量限制；修改方案、目标长度和验收范围待定。 |
+| [EP-15](#ep-15) | Prefill CUDA Graph 支持 | 为正式 Prefill 路径增加图捕获与回放；长度适配、捕获范围、回退策略及验收方案待定。 |
 
 请求路由统一与默认 `load` 复用 [RT-01](../../project/TODO.md#rt-01)，
 健康副本轮询与排队复用 [RT-02](../../project/TODO.md#rt-02)；
@@ -139,3 +142,48 @@ EP-02；候选级接受不证明 Token 完全相同，也不自动关闭这些�
 至少独立 5 轮，记录 Median、P95、CV、吞吐或 TTFT/逐 Token 延迟、显存及实际后端。
 加速比为基线耗时 / 新路径耗时，如实保留退化场景；性能提升与功能通过分别判断。
 遵守项目每脚本 ≤50 case、后台运行和独立证据目录规则，输出 Markdown、CSV、JSON、XLSX。
+
+## 4. 已知限制与待定修改
+
+<a id="ep-14"></a>
+
+### EP-14｜Prompt 最多 2048 Token 的硬限制
+
+**记录日期：2026-11-29。修改方案待定。** 用户要求先记录当前硬限制，本次仅更新功能清单。
+汇总与当前状态见 [TODO](../../project/TODO.md#ep-14)。
+
+**现状与影响**：当前 Attention DP/EP 路径拒绝超过 2048 Token 的 Prompt，无法承接更长的
+Prompt；这是现有实现边界，不是 Attention DP/EP 的原理限制，也不能解释成已支持分块
+Prefill、只是每块最多 2048 Token。
+
+- C++ worker 解包时拒绝 `count > 2048`，见 [tp_worker.cpp:336](../../tools/src/tp_worker.cpp#L336)。
+- Prompt 与上下文上限使用同一个 2048 常量，见 [qwen3_limits.h:8](../../include/distributed/qwen3_limits.h#L8)；
+  请求准入同时检查 Prompt 长度与请求容量，见 [qwen3_layer.cu:1447](../../src/distributed/qwen3_layer.cu#L1447)。
+- CUDA C++ 的 Attention 概率缓冲与连续 KV 预留也依赖该上限，见
+  [qwen3_layer.cu:198](../../src/distributed/qwen3_layer.cu#L198)、
+  [qwen3_layer.cu:978](../../src/distributed/qwen3_layer.cu#L978)。仅删除入口检查不能解决这些限制。
+
+**后续边界**：修改方案、目标上下文长度、具体改造范围与验收标准均待讨论确定；
+本次不选定实现方案、不修改运行时代码，不表示长 Prompt 支持已实现或通过验证。
+
+<a id="ep-15"></a>
+
+### EP-15｜Prefill CUDA Graph 支持
+
+**需求记录（2026-11-29）**：用户要求将 Prefill CUDA Graph 纳入功能清单，具体实现方案待定。
+汇总与当前状态见 [TODO](../../project/TODO.md#ep-15)。
+
+**现状**：当前 Attention DP/EP 仅支持 Decode CUDA Graph。新请求的 Prefill 会关闭该联合
+轮次的 Graph，见 [moe_generate.cpp:154](../../tools/src/moe_generate.cpp#L154)；
+执行器还会拒绝 Prefill 的 Graph 模式，并要求 Graph 轮次中每个活跃 rank 只处理 1 个 Token，见
+[qwen3_layer.cu:1431](../../src/distributed/qwen3_layer.cu#L1431)、
+[qwen3_layer.cu:1488](../../src/distributed/qwen3_layer.cu#L1488)。这是当前实现边界。
+
+**功能目标与待定方案**：在正式 Prefill 推理路径接入 CUDA Graph 捕获与回放。
+不同 Prompt 长度的适配、完整图或分段图、捕获与缓存策略、固定缓冲区生命周期、
+多 rank 协同及不适用时的 Eager 回退均待设计；支持范围与验收标准确定后再拆分验收对象。
+核心执行路径与资源管理优先采用 C++ / CUDA C++，Python 仅负责必要的配置、测试与报告。
+
+**范围关系**：[EP-11](#ep-11) 跟踪按需通信接入现有 Decode Graph 的兼容性；本项单独扩展
+Prefill Graph。Prompt 长度硬限制仍由 [EP-14](#ep-14) 跟踪，支持 Prefill Graph 不等于解除该限制。
+本次仅记录需求，未修改推理实现或执行 GPU 验证。
