@@ -650,7 +650,7 @@ struct Qwen3LayerExecutor::Impl {
         half *logits = nullptr, *prob = nullptr, *shared = nullptr, *sharedGate = nullptr;
         int *ids = nullptr, *counts = nullptr;
         float *routed = nullptr;
-        half *norm = nullptr, *gathered = nullptr, *allProb = nullptr;
+        half *normalizedHiddenStates = nullptr, *gatheredHiddenStates = nullptr, *allProb = nullptr;
         half *packed = nullptr, *gateup = nullptr, *activated = nullptr, *expertOutput = nullptr;
         int *allIds = nullptr, *map = nullptr;
         half *contributions = nullptr, *localContributions = nullptr;
@@ -673,8 +673,8 @@ struct Qwen3LayerExecutor::Impl {
         const int m = p.intermediateCount, sharedWidth = p.sharedIntermediateCount;
         const int rows = capacity * (p.model == ShardModel::Qwen2MoeTP ? 1 : p.worldSize);
         auto allocHalf = [&](size_t count) { return static_cast<half*>(Allocate(count * sizeof(half), persistent)); };
-        auto norm = allocHalf(size_t(capacity) * h);
-        auto gathered = allocHalf(size_t(rows) * h);
+        auto normalizedHiddenStates = allocHalf(size_t(capacity) * h);
+        auto gatheredHiddenStates = allocHalf(size_t(rows) * h);
         auto logits = allocHalf(size_t(capacity) * e);
         auto prob = allocHalf(size_t(capacity) * k);
         auto allProb = allocHalf(size_t(rows) * k);
@@ -693,7 +693,7 @@ struct Qwen3LayerExecutor::Impl {
         auto shared = allocHalf(size_t(capacity) * h);
         auto sharedGate = allocHalf(capacity);
 
-        return {logits, prob, shared, sharedGate, ids, counts, routed, norm, gathered,
+        return {logits, prob, shared, sharedGate, ids, counts, routed, normalizedHiddenStates, gatheredHiddenStates,
                 allProb, packed, gateup, activated, expertOutput, allIds, map, contributions, localContributions};
     }
 
@@ -718,29 +718,33 @@ struct Qwen3LayerExecutor::Impl {
         const int rows = capacity * (tensorParallel ? 1 : p.worldSize);
         const std::string prefix = "model.layers." + std::to_string(layer) + ".";
         auto w = prepared ? *prepared : PrepareMoe(capacity);
-        auto norm = w.norm, gathered = w.gathered, logits = w.logits, prob = w.prob, allProb = w.allProb;
+        auto normalizedHiddenStates = w.normalizedHiddenStates, gatheredHiddenStates = w.gatheredHiddenStates,
+             logits = w.logits, prob = w.prob, allProb = w.allProb;
         auto packed = w.packed, gateup = w.gateup, activated = w.activated, expertOutput = w.expertOutput;
         auto shared = w.shared, sharedGate = w.sharedGate;
         auto ids = w.ids, allIds = w.allIds, counts = w.counts, map = w.map;
         auto contributions = w.contributions, localContributions = w.localContributions;
         auto routed = w.routed;
 
-        Cuda(cudaMemsetAsync(norm, 0, size_t(capacity) * h * sizeof(half), stream));
+        Cuda(cudaMemsetAsync(normalizedHiddenStates, 0, size_t(capacity) * h * sizeof(half), stream));
         Cuda(cudaMemsetAsync(logits, 0, size_t(capacity) * e * sizeof(half), stream));
         Cuda(cudaMemsetAsync(contributions, 0, size_t(rows) * k * h * sizeof(half), stream));
         if (tokens) {
             Norm<<<tokens,256,0,stream>>>(x, Weight(prefix + "post_attention_layernorm.weight", {p.hiddenSize}),
-                norm, h, h, 1, 0, p.rmsNormEps);
-            Linear(norm, Weight(prefix + "mlp.gate.weight", {p.expertCount, p.hiddenSize}), logits, tokens, e, h, false);
+                normalizedHiddenStates, h, h, 1, 0, p.rmsNormEps);
+            Linear(normalizedHiddenStates, Weight(prefix + "mlp.gate.weight", {p.expertCount, p.hiddenSize}),
+                   logits, tokens, e, h, false);
         }
         moe::Route<<<capacity,1,0,stream>>>(logits, ids, prob, tokens, capacity, e, k, p.normTopkProb, meta);
         if (tensorParallel) {
             // TP 各 rank 计算同一请求；专家按中间通道分片，不能按 EP 再次拼接 Token。
-            Cuda(cudaMemcpyAsync(gathered, norm, size_t(capacity) * h * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+            Cuda(cudaMemcpyAsync(gatheredHiddenStates, normalizedHiddenStates, size_t(capacity) * h * sizeof(half),
+                                 cudaMemcpyDeviceToDevice, stream));
             Cuda(cudaMemcpyAsync(allIds, ids, size_t(capacity) * k * sizeof(int), cudaMemcpyDeviceToDevice, stream));
             Cuda(cudaMemcpyAsync(allProb, prob, size_t(capacity) * k * sizeof(half), cudaMemcpyDeviceToDevice, stream));
         } else {
-            Nccl(ncclAllGather(norm, gathered, size_t(capacity) * h, ncclHalf, comm, stream));
+            Nccl(ncclAllGather(normalizedHiddenStates, gatheredHiddenStates, size_t(capacity) * h,
+                              ncclHalf, comm, stream));
             Nccl(ncclAllGather(ids, allIds, size_t(capacity) * k, ncclInt32, comm, stream));
             Nccl(ncclAllGather(prob, allProb, size_t(capacity) * k, ncclHalf, comm, stream));
         }
@@ -761,11 +765,11 @@ struct Qwen3LayerExecutor::Impl {
             blockTrace->Attach(Allocate(blockTrace->Bytes()));
             trace = blockTrace.get();
             if (tokens) trace->Capture("input", x, stream);
-            trace->Capture("norm", norm, stream);
+            trace->Capture("norm", normalizedHiddenStates, stream);
             trace->Capture("router_logits", logits, stream);
             trace->Capture("selected_experts", ids, stream);
             trace->Capture("routing_weights", prob, stream);
-            trace->Capture("gathered_norm", gathered, stream);
+            trace->Capture("gathered_norm", gatheredHiddenStates, stream);
             trace->Capture("gathered_experts", allIds, stream);
             trace->Capture("gathered_weights", allProb, stream);
             trace->Capture("expert_counts", counts, stream);
@@ -779,7 +783,7 @@ struct Qwen3LayerExecutor::Impl {
                 // 只替换专家计算节点；沿用 Index、工作区、stream 及既有捕获/回放生命周期。
                 const int *indices = map + expert * rows;
                 moe::PackMasked<<<(rows*h+255)/256,256,0,stream>>>(
-                    gathered, indices, counts + expert, packed, rows, h, k);
+                    gatheredHiddenStates, indices, counts + expert, packed, rows, h, k);
                 Sm70ExpertGemm(packed, gate, nullptr, gateup, rows, 2*m, h, false, stream);
                 Swiglu<<<(rows*m+255)/256,256,0,stream>>>(gateup, activated, rows*m, m);
                 Sm70ExpertGemm(activated, down, nullptr, expertOutput, rows, h, m, false, stream);
@@ -787,14 +791,15 @@ struct Qwen3LayerExecutor::Impl {
                 moe::ScatterMasked<<<(rows*h+255)/256,256,0,stream>>>(
                     expertOutput, indices, counts + expert, allProb, contributions, rows, h);
             } else if (capacity == 1) {
-                moe::DecodeGate<<<(rows*m+255)/256,256,0,stream>>>(gathered, gate, allIds, activated, rows, h, m, k, expert);
+                moe::DecodeGate<<<(rows*m+255)/256,256,0,stream>>>(
+                    gatheredHiddenStates, gate, allIds, activated, rows, h, m, k, expert);
                 moe::DecodeDown<<<(rows*h+255)/256,256,0,stream>>>(activated, down, allIds, allProb, contributions, rows, h, m, k, expert);
             } else if (hostCounts[expert]) {
                 int count = hostCounts[expert];
                 const int *indices = map + expert * rows;
                 const std::string entry = trace ? "expert_" + std::to_string(expert) + "_" : "";
                 if (trace) trace->Capture(entry + "indices", indices, stream);
-                moe::Pack<<<(count*h+255)/256,256,0,stream>>>(gathered, indices, packed, count, h, k);
+                moe::Pack<<<(count*h+255)/256,256,0,stream>>>(gatheredHiddenStates, indices, packed, count, h, k);
                 if (trace) trace->Capture(entry + "packed", packed, stream);
                 if (batchInvariant)
                     Sm70ExpertGemm(packed, gate, nullptr, gateup, count, 2*m, h, false, stream);
@@ -824,7 +829,7 @@ struct Qwen3LayerExecutor::Impl {
         if (trace) trace->Capture("routed", routed, stream);
         if (tokens) {
             std::string name = prefix + "mlp.shared_expert.";
-            Linear(norm, Weight(name + "gateup_proj.weight", {uint64_t(2*sharedWidth), p.hiddenSize}),
+            Linear(normalizedHiddenStates, Weight(name + "gateup_proj.weight", {uint64_t(2*sharedWidth), p.hiddenSize}),
                 gateup, tokens, 2*sharedWidth, h, false);
             if (trace) trace->Capture("shared_gateup", gateup, stream);
             Swiglu<<<(tokens*sharedWidth+255)/256,256,0,stream>>>(gateup, activated, tokens*sharedWidth, sharedWidth);
@@ -834,7 +839,8 @@ struct Qwen3LayerExecutor::Impl {
             if (tensorParallel)
                 Nccl(ncclAllReduce(shared, shared, size_t(tokens) * h, ncclHalf, ncclSum, comm, stream));
             if (trace) trace->Capture("shared_down", shared, stream);
-            Linear(norm, Weight(prefix + "mlp.shared_expert_gate.weight", {1, p.hiddenSize}), sharedGate, tokens, 1, h, false);
+            Linear(normalizedHiddenStates, Weight(prefix + "mlp.shared_expert_gate.weight", {1, p.hiddenSize}),
+                   sharedGate, tokens, 1, h, false);
             if (trace) trace->Capture("shared_gate", sharedGate, stream);
             moe::Finish<<<(tokens*h+255)/256,256,0,stream>>>(x, sharedGate, shared, routed, tokens*h, h, prob, k);
             if (trace) trace->Capture("shared_weighted", shared, stream);
