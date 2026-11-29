@@ -89,12 +89,16 @@ int main(int argc, char **) {
     constexpr size_t bytes=32768;
     void *output=nullptr,*input=nullptr;CHECK(cudaMalloc(&output,bytes));CHECK(cudaMalloc(&input,bytes));
     std::vector<size_t> requests;
+    size_t available = 0;
+    bool owned = false;
     {
+        FastllmCudaGraphPreparation prepare;
         FastllmCudaAllocationRecorder record(&requests);
-        void *scratch=FastllmCudaMalloc(bytes);
+        void *scratch = FastllmBorrowDequantScratch(bytes, &available, &owned);
+        REQUIRE(scratch && owned && available >= bytes);
         CHECK(cudaMemsetAsync(scratch,0x11,bytes,cudaStreamPerThread));
         CHECK(cudaMemcpyAsync(output,scratch,bytes,cudaMemcpyDeviceToDevice,cudaStreamPerThread));
-        FastllmCudaFree(scratch);
+        FastllmReleaseDequantScratch(scratch, owned);
     }
     CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     REQUIRE((requests==std::vector<size_t>{bytes}));
@@ -103,14 +107,21 @@ int main(int argc, char **) {
     REQUIRE(FastllmCudaGraphPrepareCaptureDevice());
     REQUIRE(FastllmCudaGraphMemoryPoolBegin());REQUIRE(FastllmCudaGraphBeginCapture());
     REQUIRE(!FastllmCudaReserveGraphWorkspace(requests));
-    void *scratch=FastllmCudaMalloc(bytes);
+    void *scratch = FastllmBorrowDequantScratch(bytes, &available, &owned);
+    REQUIRE(scratch && owned && available >= bytes);
     CHECK(cudaMemcpyAsync(scratch,input,bytes,cudaMemcpyDeviceToDevice,cudaStreamPerThread));
     CHECK(cudaMemcpyAsync(output,scratch,bytes,cudaMemcpyDeviceToDevice,cudaStreamPerThread));
-    FastllmCudaFree(scratch);
+    FastllmReleaseDequantScratch(scratch, owned);
     void *graph=nullptr,*exec=nullptr;std::vector<void *> pins;
     REQUIRE(FastllmCudaGraphEndCapture(&graph));REQUIRE(graph);
     REQUIRE(FastllmCudaGraphMemoryPoolEnd(pins));REQUIRE(!pins.empty());
     REQUIRE(FastllmCudaGraphInstantiate(graph,&exec));
+    // Eager sampling can grow the shared buffer between decode replays.
+    for (size_t size : {bytes, bytes * 4}) {
+        void *shared = FastllmBorrowCudaTempBuffer(size, &available, &owned);
+        REQUIRE(shared && shared != scratch && available >= size);
+        FastllmReleaseCudaTempBuffer(shared, owned);
+    }
     std::vector<unsigned char> host(bytes);
     for(int n=0;n<8;++n) {
         CHECK(cudaMemsetAsync(input,0x2a+n,bytes,cudaStreamPerThread));

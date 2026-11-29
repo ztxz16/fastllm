@@ -1,4 +1,5 @@
 #include "fastllm-attention-workspace.cuh"
+#include "devices/cuda/fastllm-cuda-graph-workspace.h"
 
 static size_t ParseSizeFromEnv(const char* env_name, size_t default_size) {
     const char* val = std::getenv(env_name);
@@ -170,6 +171,16 @@ void *FastllmBorrowCudaTempBuffer(size_t needBytes, size_t *outBytes, bool *outO
             *outBytes = workspaceBytes;
         }
         return workspace;
+    }
+
+    // The shared buffer below moves when eager sampling or prefill grows it.
+    // Record the allocation during warmup and let capture pin its address.
+    if (outOwn && (FastllmCudaGraphPreparationActive() ||
+                   (FastllmCudaGraphIsCapturingFast() && FastllmCudaGraphMemoryPoolActive()))) {
+        void *data = FastllmCudaMalloc(needBytes);
+        *outOwn = data != nullptr;
+        if (outBytes) *outBytes = data ? needBytes : 0;
+        return data;
     }
 
     std::mutex *deviceLock = nullptr;
