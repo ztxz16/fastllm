@@ -122,6 +122,10 @@ End 结束活动请求，前缀快照可以继续保留；活动请求结束不�
 
 ## 5. 实现与验收边界
 
+功能模块与具体实现范围见 [Attention DP/EP 功能实现清单](IMPLEMENTATION_CHECKLIST.md)。
+按专家目标 rank 按需分发见 [EP-10](IMPLEMENTATION_CHECKLIST.md#ep-10)，
+Graph、模型生成和性能分别见 EP-11～EP-13；[项目 TODO](../../project/TODO.md#attention-dp-ep-checklist) 仅作状态汇总。
+
 - 可选批次不变配置目前只接入路由专家 Gate/Up、Down GEMM。
   固定分块不等于把所有请求补到同一最大长度，也不等于已经完成全模型批次不变性。
 - 路由、共享专家、Attention、其他投影及 KV/前缀恢复等环节继续复用现有实现，

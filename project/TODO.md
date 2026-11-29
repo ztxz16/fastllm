@@ -167,6 +167,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 ### Attention DP/EP
 
+<a id="attention-dp-ep-checklist"></a>
+
+详细功能清单见 [Attention DP/EP 功能实现清单](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md)。
+本节汇总编号、实现状态、验证状态、验收状态和下一步；具体功能范围在独立清单维护。
+已有 PD 范围的验收继续保留在 PD 主表，不扩大为整个 Attention DP/EP 功能通过。
+
 | 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
 | --- | --- | --- | --- | --- | --- |
 | [EP-01](#ep-01) | 前缀缓存命中/未命中输出一致性 | 部分实现（前缀未修复） | 未通过 | 未通过 | 先讨论最小诊断，定位首差 |
@@ -178,6 +184,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [EP-07](#ep-07) | 性能与交付材料汇总 | 已实现（汇总入口） | 未通过（3 组 PASS / 4 组 FAIL） | 未通过 | 核对 2 组缺报及完整测量数值 |
 | [EP-08](#ep-08) | Decode 分页容量边界用例修正 | 已实现（测试修正） | 部分通过（35 项 Python） | 未验收 | 服务器复跑 Eager/Graph 两批 |
 | [EP-09](#ep-09) | 固定 Split-K 专家 GEMM 评估 | 未实现 | 待验证 | 未验收 | 先明确固定归约，再验不变性与性能 |
+| [EP-10](#ep-10) | MoE 按目标 rank 按需分发与回收（Eager 通信正确性） | 待实现 | 待验证 | 未验收 | 设计目标 rank 打包、输入去重、反向映射及空闲 rank 协议 |
+| [EP-11](#ep-11) | 按需分发的 CUDA Graph 与缓冲区生命周期 | 待实现 | 待验证 | 未验收 | 复用现有捕获/回放，验证动态路由、固定地址与资源复用 |
+| [EP-12](#ep-12) | 按需分发的正式模型生成对照 | 待实现（验收入口待接入新后端） | 待验证 | 未验收 | 对照现有通信路径，按三级规则验证 Eager/Graph 和并发场景 |
+| [EP-13](#ep-13) | 按需分发的通信量与端到端性能对比 | 待实现（测量入口待接入新后端） | 待验证 | 未验收 | 确认实际后端，分别测量传输量、打包/回收开销与整体收益 |
 
 ### 通用 KV 与实例路由
 
@@ -461,8 +471,9 @@ FP16；以下区分已确认结果与尚缺当前版本服务器报告的项目�
 
 </details>
 
-Attention DP/EP 的 `load` 路由与保持不变性的 Split-K 属于已记录的后续需求/优化，
-实现、验证状态单列在文末；不自动扩大上述首版验收范围。
+Attention DP/EP 的 `load` 路由统一见 [RT-01](#rt-01)，固定 Split-K 见 [EP-09](#ep-09)，
+按需分发见 [EP-10](#ep-10)～[EP-13](#ep-13)；状态统一维护在主表，详情保留范围与证据。
+这些后续事项不自动扩大上述首版验收范围。
 
 ### 本轮优先事项（2026-11-21）
 
@@ -5062,6 +5073,9 @@ PD 中已有容量、淘汰与恢复代码；不能据此认定与非 PD 已完�
 
 ## Attention DP/EP 后续功能与优化
 
+详细功能范围见 [独立功能清单](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md)，当前状态见 [Attention DP/EP 汇总表](#attention-dp-ep-checklist)。
+以下保留历史记录和原编号入口。
+
 <a id="ep-09"></a>
 
 <details>
@@ -5076,5 +5090,49 @@ PD 中已有容量、淘汰与恢复代码；不能据此认定与非 PD 已完�
   实现：仅记录优化方向，候选未实现；现有严格模式使用不拆分 K 的基线。
   验证：暂无 Split-K 候选的正确性、跨批次一致性或性能结果，现有 GEMM PASS 属于基线。
   下一步：明确固定拆分与合并顺序，先验证不变性，再测量完整开销和实际收益。
+
+</details>
+
+<a id="ep-10"></a>
+
+<details>
+<summary>EP-10｜MoE 按目标 rank 按需分发与回收（Eager 通信正确性）</summary>
+
+功能范围、实现职责与验收条件已移至
+[独立功能清单：EP-10](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-10)。
+当前状态见上方 Attention DP/EP 汇总表。
+
+</details>
+
+<a id="ep-11"></a>
+
+<details>
+<summary>EP-11｜按需分发的 CUDA Graph 与缓冲区生命周期</summary>
+
+功能范围、实现职责与验收条件已移至
+[独立功能清单：EP-11](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-11)。
+当前状态见上方 Attention DP/EP 汇总表。
+
+</details>
+
+<a id="ep-12"></a>
+
+<details>
+<summary>EP-12｜按需分发的正式模型生成对照</summary>
+
+功能范围、实现职责与验收条件已移至
+[独立功能清单：EP-12](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-12)。
+当前状态见上方 Attention DP/EP 汇总表。
+
+</details>
+
+<a id="ep-13"></a>
+
+<details>
+<summary>EP-13｜按需分发的通信量与端到端性能对比</summary>
+
+功能范围、实现职责与验收条件已移至
+[独立功能清单：EP-13](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-13)。
+当前状态见上方 Attention DP/EP 汇总表。
 
 </details>
