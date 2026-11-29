@@ -2009,7 +2009,7 @@ namespace fastllm {
         if (ctx->cacheLen == 0 && ctx->multimodalInput.empty() && model->DeferHistoryCacheRestore() &&
             !ctx->intParams.count("deferred_history_checked")) {
             ctx->intParams["deferred_history_checked"] = 1;
-            if (model->TryRestoreHistoryCache(ctx->currentTokens, ctx->cacheLen))
+            if (model->TryRestoreRequestHistory(ctx))
                 model->OnResponseContextCreated(ctx);
         }
     }
@@ -3510,7 +3510,8 @@ namespace fastllm {
                     // V4.1 inherits the base scalar position formula. Share the
                     // preallocated position views without changing pipeline admission.
                     const char *scalarDecode = std::getenv("FASTLLM_DSV41_SCALAR_DECODE");
-                    const bool scalarPosition = fastDecodeInput || (model->model_struct == "deepseek_v41" &&
+                    const bool ernieDecode = model->model_struct == "ernie5_5_moe";
+                    const bool scalarPosition = fastDecodeInput || ernieDecode || (model->model_struct == "deepseek_v41" &&
                         scalarDecode && std::string(scalarDecode) == "1");
                     std::vector<std::vector<int>> verifiedSuffixes;
                     std::vector<float> decodePositions(scalarPosition ? maxBatch : 0);
@@ -3540,7 +3541,7 @@ namespace fastllm {
                     bool replanEager = false;
                     std::vector<std::pair<Data *, Data *>> pastKeyValues;
                     std::vector<uint64_t> bindingGenerations;
-                    const bool reuseBindings = fastDecodeInput && model->IsPDDecode();
+                    const bool reuseBindings = ernieDecode || (fastDecodeInput && model->IsPDDecode());
                     if (reuseBindings) bindingGenerations.resize(maxBatch);
                     pastKeyValues.reserve(size_t(maxBatch) * model->block_cnt);
                     while (true) {
@@ -4558,7 +4559,7 @@ namespace fastllm {
         // cross-request token-only caches for multimodal prompts.
         bool allowHistoryCache = context->multimodalInput.empty() && !IsPDDecode();
         bool restoredNativeHistory = !IsPDDecode() && !this->DeferHistoryCacheRestore() &&
-            (allowHistoryCache ? this->TryRestoreHistoryCache(context->currentTokens, context->cacheLen) :
+            (allowHistoryCache ? this->TryRestoreRequestHistory(context) :
                                  this->TryRestoreMultimodalHistoryCache(context));
 
         auto cache = !allowHistoryCache || restoredNativeHistory || !this->UseGenericHistoryCache() ?
@@ -5118,6 +5119,7 @@ namespace fastllm {
                             this->model_struct == "glm4_moe" ||
                             this->model_struct == "qwen3_next" ||
                             this->model_struct == "qwen4_exp" ||
+                            this->model_struct == "ernie5_5_moe" ||
                             this->model_struct == "kimi_k3" ||
                             this->model_struct == "gemma4",
                             this->model_struct + " doesn't support bfloat16");

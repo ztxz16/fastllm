@@ -218,9 +218,11 @@ namespace fastllm {
     }
 #endif
 
-    Executor::Executor() : Executor(false) {}
+    Executor::Executor() : Executor(Scope::All) {}
+    Executor::Executor(bool localOnly) : Executor(localOnly ? Scope::Local : Scope::All) {}
 
-    Executor::Executor(bool localOnly) {
+    Executor::Executor(Scope scope) {
+        const bool localOnly = scope != Scope::All;
         this->devices.clear();
 #ifdef USE_CUDA
         if (FastllmCudaGetDeviceCount() > 0) {
@@ -229,6 +231,7 @@ namespace fastllm {
                 this->devices.push_back((BaseDevice*) new MultiCudaDevice((CudaDevice*)this->devices.back()));
         }
 #endif
+        if (scope == Scope::CudaOnly) return;
 #ifdef USE_TOPS
         this->devices.push_back((BaseDevice*) new TopsDevice());
 #endif

@@ -286,7 +286,9 @@ set(FASTLLM_CXX_SOURCES src/exl3.cpp src/fastllm.cpp src/pd.cpp src/models/naive
         src/utils/hybrid_moe.cpp src/utils/hybrid_parallel.cpp src/models/kimi_k3.cpp src/models/naive_n05_flash.cpp src/models/naive_n05_tp.cpp src/models/naive_n05_history.cpp src/models/naive_n05_draft.cpp src/models/naive_n05_draft_pipeline.cpp src/models/naive_n05_kvmem.cpp
         src/devices/multicuda/fastllm-naive-draft-execution.cpp
         src/models/minimax.cpp src/models/hunyuan.cpp
-        src/models/ernie4_5.cpp src/models/pangu_moe.cpp src/models/glm4_moe.cpp src/models/glm5_moe_dsa.cpp src/models/glm5_next.cpp src/models/glm5_next_gpu.cpp src/models/glm5_next_hybrid.cpp src/models/gpt_oss.cpp
+        src/models/ernie4_5.cpp
+        src/models/ernie55/model.cpp
+        src/models/pangu_moe.cpp src/models/glm4_moe.cpp src/models/glm5_moe_dsa.cpp src/models/glm5_next.cpp src/models/glm5_next_gpu.cpp src/models/glm5_next_hybrid.cpp src/models/gpt_oss.cpp
         src/models/clover.cpp src/models/clover_parallel.cpp src/models/clover_sampling.cpp src/models/clover_generation.cpp src/models/minimax_m2.cpp src/models/qwen2.cpp src/models/gemma4.cpp src/models/step3p5.cpp src/models/laguna.cpp
         third_party/json11/json11.cpp
         third_party/gguf/gguf.cpp third_party/gguf/ggml-quant.cpp third_party/gguf/ggml-iqk.cpp third_party/gguf/ggml-dequantize.cpp
@@ -316,7 +318,10 @@ if (USE_SENTENCEPIECE)
 endif()
 
 if (USE_CUDA AND NOT USE_ROCM)
+    set_property(SOURCE src/models/ernie55/model.cpp APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ERNIE55_CUDA)
     list(APPEND FASTLLM_CXX_SOURCES
+        src/models/ernie55/decoder.cpp src/models/ernie55/dspark.cpp
+        src/models/ernie55/prefix.cpp src/models/ernie55/graph.cpp src/models/ernie55/batch.cpp
         src/devices/cuda/ernie55/weights.cpp src/devices/cuda/ernie55/attention.cpp
         src/devices/cuda/ernie55/hca.cpp src/devices/cuda/ernie55/dsa.cpp
         src/devices/cuda/ernie55/mhc.cpp src/devices/cuda/ernie55/moe.cpp

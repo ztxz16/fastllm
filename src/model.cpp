@@ -67,6 +67,7 @@
 #include "cogvlm.h"
 #include "minimax.h"
 #include "ernie4_5.h"
+#include "ernie55.h"
 #include "pangu_moe.h"
 #include "glm4_moe.h"
 #include "gpt_oss.h"
@@ -1063,6 +1064,8 @@ namespace fastllm {
             model = (basellm*)(new MinimaxM2Model());
         } else if (modelType == "hunyuan" || modelType == "hunyuan_v1_dense" || modelType == "hunyuan_v1_moe") {
             model = (basellm*)(new HunyuanModel());
+        } else if (modelType == "ernie5_5_moe" || modelType == "Ernie5_5_MoeForCausalLM") {
+            model = new Ernie55Model();
         } else if (modelType == "ernie4_5_moe" || modelType == "ernie4_5") {
             model = (basellm*)(new Ernie4_5Model());
         } else if (modelType == "PanguProMoE") {
@@ -3059,7 +3062,7 @@ namespace fastllm {
         std::string tokenizerClass = tokenizerConfig["tokenizer_class"].string_value();
         if (tokenizerClass == "PreTrainedTokenizerFast" || tokenizerClass == "LlamaTokenizerFast"
             || tokenizerClass == "Qwen2Tokenizer"
-            || tokenizerClass == "BloomTokenizer"
+            || tokenizerClass == "BloomTokenizer" || tokenizerClass == "ErnieChatTokenizer"
             || tokenizerClass == "LlamaTokenizer" || tokenizerClass == "CodeLlamaTokenizer"
             || tokenizerClass == "MiniCPMTokenizer"
             || tokenizerClass == "GemmaTokenizer" || tokenizerClass == "GemmaTokenizerFast") {

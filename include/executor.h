@@ -17,6 +17,9 @@ namespace fastllm {
         Executor (); // 创建默认的Executor
         explicit Executor(bool localOnly); // Rank worker: no distributed/NUMA redispatch.
 
+        enum class Scope { All, Local, CudaOnly };
+        explicit Executor(Scope scope);
+
         ~Executor(); // 析构
 
         void ClearDevices(); // 清空 devices
