@@ -692,12 +692,15 @@ static void TestSwaBatch(int batch, int heads, int kvHeads) {
     std::vector<int> lengths(batch, 128);
     Cuda(cudaMemcpy(live.cudaData, lengths.data(), batch * sizeof(int), cudaMemcpyHostToDevice));
     PackedOutput packed;
-    if (heads == 64 && batch == 1) packed.Init(batch, heads * 128);
+    if ((heads == 32 || heads == 64) && batch == 1) packed.Init(batch, heads * 128);
+    // The 64-head wide output tile on SM90/120 produces BF16 only.
+    const int arch = FastllmCudaRuntimeArch();
+    const bool expectPacked = packed.view.values && (heads == 32 || (arch != 90 && arch != 120));
     Graph graph;
     graph.Capture([&]() {
         auto view = packed.view;
         FastllmCudaNaiveBatchSWADecode(query, sink, rows, live, heads, kvHeads, actual, &view);
-        if (packed.view.values) Require(view.values, "SWA producer rejected eligible view");
+        Require(view.values == (expectPacked ? packed.view.values : nullptr), "unexpected SWA projection admission");
     });
     for (int prefix : {1, 127, 707}) {
         for (int b = 0; b < batch; ++b) lengths[b] = prefix + b;
@@ -713,10 +716,10 @@ static void TestSwaBatch(int batch, int heads, int kvHeads) {
                 128, heads, kvHeads, 192, 128, 128, scratch, result, true);
         }
         Require(Read<uint16_t>(actual) == Read<uint16_t>(expected), "batched SWA differs from individual rows");
-        if (packed.view.values) packed.Check(actual);
+        if (expectPacked) packed.Check(actual);
         ++checks;
     }
-    if (!packed.view.values) return;
+    if (!expectPacked) return;
     for (Data *cache : {&keys[0], &values[0]}) {
         std::vector<uint8_t> bytes(cache->Count(0));
         for (size_t i = 0; i < bytes.size(); ++i)
@@ -1108,6 +1111,7 @@ int main(int argc, char **argv) {
             TestResidualNorm(4096, 1);
             TestResidualNorm(4096, 8);
             TestResidualNorm(2048, 2); // BF16 fallback clears the requested side output.
+            TestSwaBatch(1, 32, 4);
             TestSwaBatch(1, 64, 8);
             if (FastllmCudaRuntimeArch() == 103) {
                 TestVerifySwaPacking();
