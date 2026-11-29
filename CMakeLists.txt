@@ -315,6 +315,14 @@ if (USE_SENTENCEPIECE)
     set(FASTLLM_LINKED_LIBS ${FASTLLM_LINKED_LIBS} sentencepiece)
 endif()
 
+if (USE_CUDA AND NOT USE_ROCM)
+    list(APPEND FASTLLM_CXX_SOURCES
+        src/devices/cuda/ernie55/weights.cpp src/devices/cuda/ernie55/attention.cpp
+        src/devices/cuda/ernie55/hca.cpp src/devices/cuda/ernie55/dsa.cpp
+        src/devices/cuda/ernie55/mhc.cpp src/devices/cuda/ernie55/moe.cpp
+        src/devices/cuda/ernie55/cache.cpp src/devices/cuda/ernie55/prefix-cache.cpp src/devices/cuda/ernie55/head.cpp)
+endif()
+
 if (USE_CUDA)
     enable_language(CUDA)
     if (CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_CUDA_FLAGS_RELEASE STREQUAL "")
@@ -554,6 +562,8 @@ if (USE_CUDA)
         src/devices/cuda/models/glm5-next-dsa.cpp
         src/devices/cuda/linear/fastllm-hybrid-bf16.cu
         src/devices/cuda/models/glm5-hybrid-prefill.cu
+        src/devices/cuda/ernie55/kernels.cu
+        src/devices/cuda/ernie55/pages.cu
         src/devices/cuda/models/dots3-note-kernels.cu
         src/devices/cuda/models/naive-n05-kernels.cu
         src/devices/cuda/models/naive-n05-experts.cu

@@ -1,3 +1,4 @@
+#include "../ernie55/dispatch.h"
 /*
  * DeepSeek-V4 DSpark WoA projection for NVIDIA SM120.
  *
@@ -412,6 +413,88 @@ __global__ void QuantizeInputKernel(
     cudaTriggerProgrammaticLaunchCompletion();
 }
 
+// Two local groups share a batched FP8 GEMM. Pack the activations group-major
+// for TMA, then write BF16 directly into the caller's token-major output.
+__global__ void PackWoAPrefill(const __nv_bfloat16 *x, const float *weightScales, uint32_t *q,
+                               uint8_t *sa, uint32_t *sb, int rows, int padded) {
+    const int warp = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    const int kg = warp % 32, g = warp / 32 % 2, t = warp / 64;
+    const size_t base = size_t(warp) * 128 + lane * 4;
+    float4 v = make_float4(float(x[base]), float(x[base+1]), float(x[base+2]), float(x[base+3]));
+    float maximum = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    for (int i = 16; i; i >>= 1) maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, i));
+    float inv;
+    uint8_t scale = Ue8m0ScaleByte(maximum, inv);
+    __nv_fp8x4_e4m3 packed(make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv));
+    q[((size_t(g) * rows + t) * kHidden + kg * 128) / 4 + lane] = packed.__x;
+    if (!lane) sa[((g * kScalePacks + kg / 4) * padded + t) * 4 + kg % 4] = scale;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < 2 * kScalePacks * kOutputRank; i += gridDim.x * blockDim.x) {
+        const int row = i % kOutputRank, pack = i / kOutputRank % kScalePacks;
+        const int group = i / (kScalePacks * kOutputRank);
+        const float *w = weightScales + (group * (kOutputRank/128) + row/128) * 32 + 4*pack;
+        uint32_t value = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) value |= ((__float_as_uint(w[j]) >> 23) & 255u) << (8*j);
+        sb[i] = value;
+    }
+}
+
+template<bool decode>
+static bool LaunchTwoGroupWoA(const fastllm::Data &input, const fastllm::Data &weight,
+                             fastllm::Data &output, int rows) {
+    // For short batches, put the 1024 output channels along M and the tokens along N.
+    constexpr int m = 64, n = decode ? 16 : 128, stages = decode ? 9 : 3;
+    constexpr int mathThreads = decode ? 256 : 128;
+    constexpr int shared = decode ? kDynamicSharedBytes : stages * ((m+n)*128 + (m+n)*4 + 16);
+    constexpr auto kernel = &sm120_fp8_fp4_gemm_1d1d_impl<0, decode ? 0 : kOutputRank, kHidden, 128, 128, 2,
+        m, n, 128, 128, 128, 0, stages, 128, mathThreads, 0, GemmType::Batched, false, cutlass::bfloat16_t>;
+    const bool capturing = FastllmCudaGraphIsCapturingFast();
+    if (FastllmCudaRuntimeArch() != 120 || (!decode && rows > 256 && capturing) ||
+        weight.scales.size() != 2 * kOutputRank/128 * (kHidden/128)) return false;
+    // These limits guarantee that the compatibility kernel's FP16 weight
+    // expansion is exact, down to the smallest E4M3 subnormal.
+    for (float v : weight.scales) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        if (bits < 0x38000000u || bits > 0x43000000u || (bits & 0x7fffffu)) return false;
+    }
+    int device = FastllmCudaGetDevice(), sms;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        (!capturing && cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared) != cudaSuccess))
+        return false;
+    const int padded = (rows + 31) / 32 * 32;
+    const int qBytes = 2 * rows * kHidden, saBytes = 2 * kScalePacks * padded * 4;
+    fastllm::Data work(fastllm::INT8, {qBytes + saBytes + 2 * kScalePacks * kOutputRank * 4});
+    work.ToDevice(input.dataDevice, input.dataDeviceIds, false);
+    work.Allocate(false);
+    auto *q = static_cast<uint8_t *>(work.cudaData), *sa = q + qBytes, *sb = sa + saBytes;
+    cute::TmaDescriptor a{}, b{}, as{}, bs{}, d{};
+    auto batched = [](cute::TmaDescriptor &desc, void *ptr, unsigned height, unsigned tile) {
+        const cuuint64_t dims[]{kHidden, height, 2}, strides[]{kHidden, size_t(kHidden) * height};
+        const cuuint32_t box[]{128, tile, 1}, step[]{1, 1, 1};
+        return cuTensorMapEncodeTiled(reinterpret_cast<CUtensorMap *>(&desc), CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            3, ptr, dims, strides, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+    };
+    if (!batched(a, q, rows, decode ? n : m) || !batched(b, weight.cudaData, kOutputRank, decode ? m : n) ||
+        !MakeTma2d(as, CU_TENSOR_MAP_DATA_TYPE_INT32, sa, padded, 2*kScalePacks, padded*4, decode ? n : m, 1, CU_TENSOR_MAP_SWIZZLE_NONE) ||
+        !MakeTma2d(bs, CU_TENSOR_MAP_DATA_TYPE_INT32, sb, kOutputRank, 2*kScalePacks, kOutputRank*4, decode ? m : n, 1, CU_TENSOR_MAP_SWIZZLE_NONE)) return false;
+    auto &w = const_cast<fastllm::Data &>(weight);
+    FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(w, fastllm::Data(), 2*kOutputRank);
+    if (w.extraCudaData.empty() || !w.extraCudaData[0]) return false;
+    PackWoAPrefill<<<rows * 16, 128, 0, cudaStreamPerThread>>>(
+        static_cast<const __nv_bfloat16 *>(input.cudaData), static_cast<const float *>(w.extraCudaData[0]),
+        reinterpret_cast<uint32_t *>(q), sa, reinterpret_cast<uint32_t *>(sb), rows, padded);
+    auto *activation = reinterpret_cast<__nv_fp8_e4m3 *>(q);
+    auto *weights = static_cast<__nv_fp8_e4m3 *>(w.cudaData);
+    kernel<<<sms, 128 + mathThreads, shared, cudaStreamPerThread>>>(
+        static_cast<cutlass::bfloat16_t *>(output.cudaData), nullptr, decode ? weights : activation,
+        decode ? activation : weights, nullptr, nullptr, nullptr, decode ? kOutputRank : rows,
+        decode ? rows : kOutputRank, kHidden, decode ? 1 : 2*kOutputRank, decode ? 2*kOutputRank : 0,
+        kOutputRank, decode ? b : a, decode ? a : b, decode ? bs : as, decode ? as : bs, d);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 static bool Launch(const fastllm::Data &input,
                    const fastllm::Data &weight,
                    fastllm::Data &output,
@@ -506,13 +589,23 @@ static bool Run(const fastllm::Data &input,
         weight.blockM != kScaleGranularity ||
         output.dataDevice != fastllm::DataDevice::CUDA ||
         output.dataType != fastllm::DataType::BFLOAT16 ||
-        output.cudaData == nullptr || groups != 1 ||
+        output.cudaData == nullptr || (groups != 1 && groups != 2) ||
         outputRank != kOutputRank) {
         return false;
     }
 
     const int rows = input.dims[0] * input.dims[1];
     const int localHidden = input.dims[2] * input.dims[3];
+    if (groups == 2) {
+        if (!fastllm::ernie55::ScopedDispatch::Active()) return false;
+        const bool shortDecode = rows >= 2 && rows <= 32;
+        const bool batchDecode = rows >= 64 && rows <= 256 && rows % 64 == 0;
+        return (shortDecode || batchDecode || (rows >= 512 && rows <= 16384)) && localHidden == 2 * kHidden &&
+            weight.dims[0] == 2 * kOutputRank && weight.dims[1] == kHidden &&
+            output.Count(0) == uint64_t(rows) * 2 * kOutputRank &&
+            (shortDecode ? LaunchTwoGroupWoA<true>(input, weight, output, rows)
+                       : LaunchTwoGroupWoA<false>(input, weight, output, rows));
+    }
     if ((rows != kDraftRows && rows != kTargetRows) ||
         localHidden != kHidden ||
         input.Count(0) != (uint64_t)rows * kHidden ||

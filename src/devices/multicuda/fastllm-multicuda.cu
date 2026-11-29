@@ -3376,11 +3376,14 @@ bool FastllmTryTP2P2PAllReduceAdd(void* data, void* dest, int count,
     return true;
 }
 
+int FastllmNcclDeviceRank(int deviceId) {
+    const auto it = g_ncclRanks.find(deviceId);
+    return it == g_ncclRanks.end() ? -1 : it->second;
+}
+
 static int FastllmNcclRootRank(int root) {
-    auto rootRankIt = g_ncclRanks.find(root);
-    if (rootRankIt != g_ncclRanks.end()) {
-        return rootRankIt->second;
-    }
+    const int rank = FastllmNcclDeviceRank(root);
+    if (rank >= 0) return rank;
     return (root >= 0 && root < g_ncclWorldSize) ? root : -1;
 }
 
@@ -3509,7 +3512,8 @@ void FastllmNcclBroadcast(void* data, int count, int dataType, int root, int dev
 // 功能：将所有卡上的 data 数据进行 Sum 求和，结果保存在 dest 中 (支持 in-place，即 data == dest)
 static void FastllmNcclAllReduceImpl(void* data, void* dest, int count,
                                     int dataType, int deviceId,
-                                    bool allowCustomAllReduce, int hostSpinMicroseconds = 0) {
+                                    bool allowCustomAllReduce, int hostSpinMicroseconds = 0,
+                                    cudaStream_t stream = cudaStreamPerThread) {
     if (data == nullptr || dest == nullptr || count <= 0) {
         return;
     }
@@ -3562,7 +3566,6 @@ static void FastllmNcclAllReduceImpl(void* data, void* dest, int count,
 
     // 3. 执行 AllReduce
     // op: ncclSum (求和)
-    cudaStream_t stream = cudaStreamPerThread;
     auto *rendezvous = g_ncclSubmitRendezvous.get();
     int rank = -1;
     if (rendezvous != nullptr) {
@@ -3637,6 +3640,10 @@ void FastllmNcclAllReduce(void* data, void* dest, int count, int dataType, int d
 void FastllmNcclAllReduceNoCustom(void* data, void* dest, int count,
                                   int dataType, int deviceId) {
     FastllmNcclAllReduceImpl(data, dest, count, dataType, deviceId, false);
+}
+
+void FastllmNcclAllReduceInPlaceOnStream(void *data, int count, int dataType, int deviceId, void *stream) {
+    FastllmNcclAllReduceImpl(data, data, count, dataType, deviceId, false, 0, static_cast<cudaStream_t>(stream));
 }
 
 void FastllmNcclAllReduceNoCustomWithSpin(void* data, void* dest, int count,

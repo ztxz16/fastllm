@@ -1,4 +1,5 @@
 #include "devices/cuda/fastllm-inkling-window.h"
+#include "ernie55/dispatch.h"
 #include "utils/kernel_registry.h"
 #include "utils/qwen38_hybrid.h"
 #include "models/deepseekv41-indexer.cuh"
@@ -186,6 +187,13 @@ namespace fastllm {
             return fallback;
         }
         return (int)value;
+    }
+
+    bool CudaCutlassFp8Allowed(int rows) {
+        if (!CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8", true)) return false;
+        return rows >= std::max(CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH",
+                                          ernie55::ScopedDispatch::CutlassMinBatch()),
+                                FastllmCudaGetLinearExactBatchThreshold());
     }
 
     static int CudaEnvIntRange(const char *name, int fallback, int minValue, int maxValue) {
@@ -2684,9 +2692,6 @@ namespace fastllm {
 
     static bool TryCudaCutlassLinearFp8Block128(
         Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k) {
-        if (!CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8", true)) {
-            return false;
-        }
         if (n <= 0 || m <= 0 || k <= 0 || (m % 128) != 0 || (k % 128) != 0 ||
             input.dataDevice != DataDevice::CUDA || input.cudaData == nullptr ||
             weight.dataDevice != DataDevice::CUDA || weight.cudaData == nullptr ||
@@ -2702,10 +2707,7 @@ namespace fastllm {
             return false;
         }
 
-        int minBatch = std::max(
-            CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8),
-            FastllmCudaGetLinearExactBatchThreshold());
-        if (n < minBatch) {
+        if (!CudaCutlassFp8Allowed(n)) {
             return false;
         }
         int arch = CudaTritonRuntimeArch();

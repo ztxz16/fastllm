@@ -1,3 +1,4 @@
+#include "../ernie55/dispatch.h"
 #include "devices/cuda/fastllm-cuda-launch.cuh"
 #include "devices/cuda/fastllm-cuda-linear-output.h"
 #include "devices/cuda/fastllm-kernel-benchmark.cuh"
@@ -2433,7 +2434,7 @@ __global__ void FastllmGemvBf16Block32SplitLoad(const __nv_bfloat16 *__restrict_
 // Group output channels without serializing their two 32-thread partials.
 // The input traversal, FMA order and compensated 64-thread reduction match
 // Kernel1MultiRow. Callers guarantee four-element input/weight alignment.
-template <int ROWS, int PART, bool POWER_OF_TWO_BLOCKS, typename Scale = float>
+template <int ROWS, int PART, bool POWER_OF_TWO_BLOCKS, typename Scale = float, int Unroll = (PART == 1 ? 4 : 1), bool Packed = false>
 __device__ __forceinline__ void FastllmGemvBF16FP8E4M3RegisterRowsBody(
         const __nv_bfloat16 *__restrict__ A, const uint8_t *__restrict__ B,
         __nv_bfloat16 *__restrict__ C, const __nv_bfloat16 *__restrict__ bias,
@@ -2459,7 +2460,7 @@ __device__ __forceinline__ void FastllmGemvBF16FP8E4M3RegisterRowsBody(
     // work across consecutive iterations. Preserve every lane's FMA order
     // and the compensated reduction; other architectures keep the old loop.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200)
-#pragma unroll (PART == 1 ? 4 : 1)
+#pragma unroll Unroll
 #endif
     for (int i = tid * 4; i < m; i += 256) {
         float curScale;
@@ -2472,22 +2473,39 @@ __device__ __forceinline__ void FastllmGemvBF16FP8E4M3RegisterRowsBody(
             curScale = scales[scaleRow + (POWER_OF_TWO_BLOCKS ? i >> shiftM : i / blockM)];
         }
         const uint32_t bb = *(const uint32_t*)(baseB + i);
-        const uint16_t b0Bits =
-            (((bb >> 0) & 0x80) << 8) | (((bb >> 0) & 0x7F) << 4);
-        const uint16_t b1Bits =
-            (((bb >> 8) & 0x80) << 8) | (((bb >> 8) & 0x7F) << 4);
-        const uint16_t b2Bits =
-            (((bb >> 16) & 0x80) << 8) | (((bb >> 16) & 0x7F) << 4);
-        const uint16_t b3Bits =
-            (((bb >> 24) & 0x80) << 8) | (((bb >> 24) & 0x7F) << 4);
-        const float bf0 = (__bfloat162float(
-            *reinterpret_cast<const __nv_bfloat16*>(&b0Bits)) * 0x1p120f);
-        const float bf1 = (__bfloat162float(
-            *reinterpret_cast<const __nv_bfloat16*>(&b1Bits)) * 0x1p120f);
-        const float bf2 = (__bfloat162float(
-            *reinterpret_cast<const __nv_bfloat16*>(&b2Bits)) * 0x1p120f);
-        const float bf3 = (__bfloat162float(
-            *reinterpret_cast<const __nv_bfloat16*>(&b3Bits)) * 0x1p120f);
+        float bf0, bf1, bf2, bf3;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && !defined(USE_ROCM)
+        if constexpr (Packed) {
+            // E4M3 shifted into a half represents w/256. Both lanes scale
+            // exactly, including subnormals and the legacy signed 480 codes.
+            auto decode = [](uint32_t bytes) {
+                uint32_t bits = ((bytes & 0x007f007fu) << 7) | ((bytes & 0x00800080u) << 8);
+                __half2 pair = __halves2half2(__ushort_as_half(bits), __ushort_as_half(bits >> 16));
+                return __half22float2(__hmul2(pair, __float2half2_rn(256.f)));
+            };
+            const float2 lo = decode(__byte_perm(bb, 0, 0x4140));
+            const float2 hi = decode(__byte_perm(bb, 0, 0x4342));
+            bf0 = lo.x; bf1 = lo.y; bf2 = hi.x; bf3 = hi.y;
+        } else
+#endif
+        {
+            const uint16_t b0Bits =
+                (((bb >> 0) & 0x80) << 8) | (((bb >> 0) & 0x7F) << 4);
+            const uint16_t b1Bits =
+                (((bb >> 8) & 0x80) << 8) | (((bb >> 8) & 0x7F) << 4);
+            const uint16_t b2Bits =
+                (((bb >> 16) & 0x80) << 8) | (((bb >> 16) & 0x7F) << 4);
+            const uint16_t b3Bits =
+                (((bb >> 24) & 0x80) << 8) | (((bb >> 24) & 0x7F) << 4);
+            bf0 = (__bfloat162float(
+                *reinterpret_cast<const __nv_bfloat16*>(&b0Bits)) * 0x1p120f);
+            bf1 = (__bfloat162float(
+                *reinterpret_cast<const __nv_bfloat16*>(&b1Bits)) * 0x1p120f);
+            bf2 = (__bfloat162float(
+                *reinterpret_cast<const __nv_bfloat16*>(&b2Bits)) * 0x1p120f);
+            bf3 = (__bfloat162float(
+                *reinterpret_cast<const __nv_bfloat16*>(&b3Bits)) * 0x1p120f);
+        }
 #pragma unroll
         for (int x = 0; x < PART; x++) {
             regA.in = *reinterpret_cast<const uint2*>(
@@ -2519,12 +2537,12 @@ __device__ __forceinline__ void FastllmGemvBF16FP8E4M3RegisterRowsBody(
     }
 }
 
-template <int ROWS, int PART, bool POWER_OF_TWO_BLOCKS, typename Scale = float>
+template <int ROWS, int PART, bool POWER_OF_TWO_BLOCKS, typename Scale = float, int Unroll = (PART == 1 ? 4 : 1), bool Packed = false>
 __global__ void FastllmGemvBF16FP8E4M3KernelRegisterRows(
         const __nv_bfloat16 *__restrict__ A, const uint8_t *__restrict__ B,
         __nv_bfloat16 *__restrict__ C, const __nv_bfloat16 *__restrict__ bias,
         const Scale *__restrict__ scales, int m, int k, int blockM, int blockK) {
-    FastllmGemvBF16FP8E4M3RegisterRowsBody<ROWS, PART, POWER_OF_TWO_BLOCKS>(
+    FastllmGemvBF16FP8E4M3RegisterRowsBody<ROWS, PART, POWER_OF_TWO_BLOCKS, Scale, Unroll, Packed>(
         A, B, C, bias, scales, m, k, blockM, blockK, blockIdx.x);
 }
 
@@ -2558,6 +2576,21 @@ static void LaunchFastllmGemmBF16FP8E4M3SmallBatch(
         blockK > 0 && (blockK & (blockK - 1)) == 0 &&
         CanVectorizeBf16Fp8Rows(input, weight, m, blockM);
     if (alignedPowerOfTwoBlocks) {
+        if constexpr (PART == 4) {
+            // Overlap consecutive loads on the SM120 block-128 projections
+            // without changing any dot product or compensated reduction.
+            if (fastllm::ernie55::ScopedDispatch::Active() && FastllmCudaRuntimeArch() == 120) {
+                if (blockM == 128 && blockK == 128 &&
+                    (m == 2048 || m == 4096) && (k == 2048 || k == 4096)) {
+                    FastllmGemvBF16FP8E4M3KernelRegisterRows<2, PART, true, float, 4, true>
+                        <<<k / 2, 128>>>(input, weight, output, bias, scales, m, k, blockM, blockK);
+                } else {
+                    FastllmGemvBF16FP8E4M3KernelRegisterRows<2, PART, true, float, 1, true>
+                        <<<(k + 1) / 2, 128>>>(input, weight, output, bias, scales, m, k, blockM, blockK);
+                }
+                return;
+            }
+        }
         if constexpr (PART == 2 || PART == 3) {
             // Short batches benefit from parallel input traversal with the
             // existing per-channel block layout.

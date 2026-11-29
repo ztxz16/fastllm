@@ -202,9 +202,12 @@ bool FastllmNcclAllReduceMaxUint64(void *data, int count, int deviceId);
 // Multi-rank eager calls rendezvous before and after NCCL host submission;
 // callers do not need another pair of host barriers. Capture bypasses both.
 void FastllmNcclAllReduceNoCustom(void* data, void* dest, int count, int dataType, int deviceId);
+void FastllmNcclAllReduceInPlaceOnStream(void *data, int count, int dataType, int deviceId, void *stream);
 // Bounded host spin for callers with spare submission cores (nonpositive uses the default wait).
 void FastllmNcclAllReduceNoCustomWithSpin(void* data, void* dest, int count, int dataType,
                                        int deviceId, int hostSpinMicroseconds);
+// Communicator order can differ from model order when an existing group is reused.
+int FastllmNcclDeviceRank(int deviceId);
 // Requires an initialized TP communicator and matching submissions on every rank.
 bool FastllmNcclAllGather(const void* data, void* dest, int count, int dataType, int deviceId);
 // Variable counts in communicator-rank order, identical on every rank. Each

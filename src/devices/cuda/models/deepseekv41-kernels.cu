@@ -24,6 +24,7 @@ SOFTWARE.
 #include <cooperative_groups.h>
 #endif
 #include "deepseekv41-router.cuh"
+#include "../ernie55/kernels.h"
 #include "deepseekv41-indexer.cuh"
 #ifndef USE_ROCM
 #include "devices/cuda/fastllm-v41-route-order.cuh"
@@ -2934,11 +2935,11 @@ namespace {
         }
     };
 
-    template <bool BATCHED = false, int LEVEL = 0, int THREADS = kSelThreads>
+    template <bool BATCHED = false, int LEVEL = 0, int THREADS = kSelThreads, bool ORDERED = false>
     __device__ void V41TopKSelect(const float *score, const uint8_t *candidates, int seqlen, int m,
                                   int numBlocks, int blockSize, int blockShift, int width,
                                   int ratio, int startPos, int listCap, int32_t *out,
-                                  const V41DecodeIndexDescriptor *items, V41TopKWorkspace workspace) {
+                                  const V41DecodeIndexDescriptor *items, V41TopKWorkspace workspace, unsigned keyOffset = 0) {
         typedef cub::BlockScan<int, THREADS> BlockScan;
         __shared__ typename BlockScan::TempStorage scanStorage;
         __shared__ unsigned hist[256];
@@ -3021,13 +3022,17 @@ namespace {
 #define V41_TOPK_OK(j)    ((j) < visible && (compact || cand == nullptr || \
                            ((j) / blockSize < numBlocks && cand[(j) / blockSize] != 0)))
 
+        auto readKey = [&](int j) {
+            if constexpr (ORDERED) return reinterpret_cast<const unsigned *>(row)[j] + keyOffset;
+            else return V41FloatKey(row[j]);
+        };
         // ---- 第 1 趟：全量直方图（高 8 bit），同时得到可用元素总数 ----
         if (threadIdx.x < 256) hist[threadIdx.x] = 0;
         __syncthreads();
         for (int p = threadIdx.x; p < nDomain; p += THREADS) {
             const int j = V41_TOPK_INDEX(p);
             if (V41_TOPK_OK(j)) {
-                V41HistogramIncrement(hist, V41FloatKey(row[j]) >> 24, nDomain >= 8192);
+                V41HistogramIncrement(hist, readKey(j) >> 24, nDomain >= 8192);
             }
         }
         __syncthreads();
@@ -3067,7 +3072,7 @@ namespace {
                 for (int p = threadIdx.x; p < nDomain; p += THREADS) {
                     const int j = V41_TOPK_INDEX(p);
                     if (V41_TOPK_OK(j)) {
-                        const unsigned key = V41FloatKey(row[j]);
+                        const unsigned key = readKey(j);
                         if ((key >> 24) == (unsigned)digit) {
                             const unsigned pos = atomicAdd((unsigned*)&meta[3], 1u);
                             if (pos < (unsigned)kTopKSurvivorCap) {
@@ -3093,7 +3098,7 @@ namespace {
                     for (int p = threadIdx.x; p < nDomain; p += THREADS) {
                         const int j = V41_TOPK_INDEX(p);
                         if (V41_TOPK_OK(j)) {
-                            const unsigned key = V41FloatKey(row[j]);
+                            const unsigned key = readKey(j);
                             if ((key & mask) == prefix) {
                                 V41HistogramIncrement(hist, (key >> shift) & 255, nDomain >= 8192);
                             }
@@ -3135,7 +3140,7 @@ namespace {
             if (p >= nDomain) return {0, 0};
             const int j = V41_TOPK_INDEX(p);
             if (!V41_TOPK_OK(j)) return {0, 0};
-            const unsigned key = V41FloatKey(row[j]);
+            const unsigned key = readKey(j);
             if (key <= negInf) return {0, 0};
             if (selectAll || key > threshold) return {1, 0};
             return {0, key == threshold ? 1 : 0};
@@ -6088,6 +6093,178 @@ extern "C" bool FastllmCudaDeepSeekV41Compress(const fastllm::Data &kv, const fa
     }
     return V41CheckLaunch("Compress");
 }
+
+namespace fastllm::ernie55 {
+namespace {
+constexpr int kLocalHistoryKeys = 8192;
+
+// One warp scores sixteen index heads against eight keys, as in Naive's
+// decode indexer. Four warp groups cover ERNIE's 64 heads simultaneously.
+__global__ void HistoryIndexScores(const GraphStep *step, int layer, const __nv_bfloat16 *q,
+                                   const float *headWeights, unsigned *scores, int *parallelCount) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using B = __nv_bfloat16;
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid & 31;
+    const int count = max(1, step->length - 128);
+    if (blockIdx.x == 0 && tid == 0) *parallelCount = count > kLocalHistoryKeys ? count : 0;
+    const auto *keys = static_cast<const uint4 *>(step->layers[layer].ptr[2]);
+    if (int(blockIdx.x) * 64 >= count) return;
+    __shared__ __align__(16) B query[64][136];
+    __shared__ union alignas(16) {
+        B keys[64][136];
+        float dots[64][64];
+    } tile;
+    __shared__ float weights[64];
+    for (int v = tid; v < 64 * 16; v += 256)
+        *reinterpret_cast<uint4 *>(&query[v / 16][v % 16 * 8]) =
+            reinterpret_cast<const uint4 *>(q)[v];
+    if (tid < 64) weights[tid] = headWeights[tid];
+    __syncthreads();
+    const int head = (warp / 2) * 16, group = (warp % 2) * 8;
+    uint32_t a[8][4];
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        V41LdmX4(a[k], &query[head + (lane & 15)][k * 16 + (lane >> 4) * 8]);
+    for (int first = blockIdx.x * 64; first < count; first += gridDim.x * 64) {
+        for (int v = tid; v < 64 * 16; v += 256) {
+            const int key = first + v / 16;
+            *reinterpret_cast<uint4 *>(&tile.keys[v / 16][v % 16 * 8]) = key < count ?
+                keys[size_t(first) * 16 + v] : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        float dot[4][4]{};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t b[2];
+                V41LdmX2(b, &tile.keys[group + j * 16 + (lane & 7)][k * 16 + ((lane >> 3) & 1) * 8]);
+                V41MmaBf16(dot[j], a[k], b);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int h = head + lane / 4, key = group + j * 16 + (lane % 4) * 2;
+            tile.dots[h][key] = dot[j][0]; tile.dots[h][key + 1] = dot[j][1];
+            tile.dots[h + 8][key] = dot[j][2]; tile.dots[h + 8][key + 1] = dot[j][3];
+        }
+        __syncthreads();
+        if (tid < 64 && first + tid < count) {
+            float total = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 64; ++h) total += fmaxf(tile.dots[h][tid], 0.0f) * weights[h];
+            scores[first + tid] = V41FloatKey(total);
+        }
+        __syncthreads();
+    }
+#endif
+}
+// On short histories select directly. The cooperative pass returns at most
+// 4096 candidates in token order; the same exact selector can finish that row.
+__global__ void __launch_bounds__(1024) HistoryTopKIndices(const GraphStep *step, const unsigned *scores, HistoryCandidates candidates,
+                                   int *ids) {
+    constexpr int top = 2048, window = 128;
+    const int length = step->length, history = length - window, t = threadIdx.x;
+    if (history <= top) {
+        for (int i = t; i < top + window; i += blockDim.x) ids[i] = i < length ? i : -1;
+        return;
+    }
+    if (t < window) ids[top + t] = history + t;
+    int count = history;
+    unsigned offset = 0;
+    const bool compacted = history > kLocalHistoryKeys;
+    if (compacted) {
+        count = *candidates.count;
+        if (*candidates.uniform || count == top) {
+            for (int i = t; i < top; i += blockDim.x) ids[i] = *candidates.uniform ? i : candidates.positions[i];
+            return;
+        }
+        scores = candidates.keys;
+        offset = *candidates.prefix;
+        for (int i = t; i < top; i += blockDim.x) ids[i] = -1;
+        __syncthreads();
+    }
+    V41TopKSelect<false, 0, 1024, true>(reinterpret_cast<const float *>(scores), nullptr, 1, count, 0, 1, 0,
+                                        top, 1, count - 1, 0, ids, nullptr, {}, offset);
+    if (compacted) {
+        __syncthreads();
+        for (int i = t; i < top; i += blockDim.x) {
+            const int j = ids[i];
+            if (j >= 0) ids[i] = candidates.positions[j];
+        }
+    }
+}
+__global__ void BindHistory(const GraphStep *step, int layer, const __nv_bfloat16 *q, const float *weights,
+                            float *scores, int *selected, V41DecodeIndexDescriptor *items, int scoreStride) {
+    const int row = blockIdx.x;
+    step += row;
+    const int history = max(1, step->length - 128);
+    V41DecodeIndexDescriptor desc{};
+    desc.query = q + size_t(row) * 64 * 128;
+    desc.keys = static_cast<const __nv_bfloat16 *>(step->layers[layer].ptr[2]);
+    desc.weights = weights + row * 64;
+    desc.scores = scores + size_t(row) * scoreStride;
+    desc.output = selected + row * 2176;
+    desc.heads = 64;
+    desc.count = history;
+    desc.width = min(2048, history);
+    desc.position = history - 1;
+    items[row] = desc;
+}
+__global__ void AppendSelectedWindow(const GraphStep *step, int *selected) {
+    step += blockIdx.y;
+    selected += blockIdx.y * 2176;
+    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= 2176) return;
+    if (step->length <= 2176)
+        selected[slot] = slot < step->length ? slot : -1;
+    else if (slot >= 2048)
+        selected[slot] = step->length - 2176 + slot;
+}
+} // namespace
+void GraphSelectHistory(const GraphStep *step, int layer, const Data &q, const Data &weights,
+                        int capacity, Data &scratch, Data &selected) {
+    const int batch = q.dims[0];
+    const size_t topKBytes = batch == 1 ? HistoryTopKWorkspaceBytes() : 0;
+    const int scoreWords = (capacity + 1) & ~1; // Both scratch layouts contain 8-byte aligned members.
+    const int extraWords = topKBytes ? int(topKBytes / 4) + 1 : int(sizeof(V41DecodeIndexDescriptor) / 4);
+    if (scratch.dims.empty()) {
+        scratch.dataType = FLOAT32;
+        scratch.UpdateUnitSize();
+        scratch.Resize({batch, scoreWords + extraWords});
+        scratch.ToDevice(CUDA, q.dataDeviceIds, false);
+        scratch.Allocate(false);
+    }
+    auto *scores = static_cast<float *>(scratch.cudaData);
+    auto *ids = static_cast<int *>(selected.cudaData);
+    if (topKBytes) {
+        auto *ordered = reinterpret_cast<unsigned *>(scores);
+        void *workspace = scores + scoreWords;
+        auto *parallelCount = reinterpret_cast<int *>(static_cast<char *>(workspace) + topKBytes);
+        HistoryIndexScores<<<std::min(512, (capacity + 63) / 64), 256, 0, cudaStreamPerThread>>>(
+            step, layer, static_cast<const __nv_bfloat16 *>(q.cudaData), static_cast<const float *>(weights.cudaData),
+            ordered, parallelCount);
+        const auto candidates = CompactHistoryTopK(ordered, parallelCount, workspace);
+        HistoryTopKIndices<<<1, 1024, 0, cudaStreamPerThread>>>(step, ordered, candidates, ids);
+        return;
+    }
+    auto *desc = reinterpret_cast<V41DecodeIndexDescriptor *>(scores + size_t(batch) * scoreWords);
+    BindHistory<<<batch, 1, 0, cudaStreamPerThread>>>(step, layer, (const __nv_bfloat16 *)q.cudaData,
+                                                   (const float *)weights.cudaData, scores, ids, desc, scoreWords);
+    if (FastllmCudaRuntimeArch() >= 80) {
+        V41IndexerScoreDecodeMmaKernel<true, true><<<dim3(64, batch), 256, 0, cudaStreamPerThread>>>(
+            nullptr, nullptr, nullptr, 0, 0, 1, 0, nullptr, nullptr, 0, 0, 0, desc);
+    } else {
+        V41IndexerScoreKernel<__nv_bfloat16, __nv_bfloat16, true><<<dim3((capacity + 127) / 128, batch),
+            kIdxThreads, (64 * 128 + 64) * sizeof(float), cudaStreamPerThread>>>(
+            nullptr, nullptr, nullptr, 1, 64, 128, 0, nullptr, nullptr, 0, 0, desc);
+    }
+    V41TopKKernel<true, 0, 1024><<<batch, 1024, 0, cudaStreamPerThread>>>(
+        nullptr, nullptr, 1, 0, 0, 1, 0, 0, 1, 0, 0, nullptr, desc, {});
+    AppendSelectedWindow<<<dim3(9, batch), 256, 0, cudaStreamPerThread>>>(step, ids);
+}
+} // namespace fastllm::ernie55
 
 extern "C" bool FastllmCudaDeepSeekV41IndexerScore(const fastllm::Data &q, const fastllm::Data &weights,
                                                    const fastllm::Data &k, int ratio, int startPos,

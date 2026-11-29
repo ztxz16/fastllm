@@ -1,3 +1,5 @@
+#include "../ernie55/kernels.h"
+#include "../ernie55/dispatch.h"
 #include "devices/cuda/fastllm-kernel-benchmark.cuh"
 #include "../fastllm-bfloat16-silu.cuh"
 #include "exl3.h"
@@ -8,6 +10,7 @@
 #include "deepseekv41-compact-woa.cuh"
 #ifndef USE_ROCM
 #include "deepseekv4-woa-small.cuh"
+#include "../../../../third_party/flashinfer/mma.cuh"
 #endif
 
 #include <algorithm>
@@ -19,6 +22,8 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <stdexcept>
+#include <type_traits>
 #include <cuda_fp8.h>
 #include <cooperative_groups.h>
 #include <cub/block/block_scan.cuh>
@@ -39,6 +44,10 @@ extern "C" bool FastllmCudaDeepSeekV4IndexerLogitsSm120Raw(
 #endif
 
 namespace {
+
+bool DeepSeekV4Bf16SparsePrefillEnabled() {
+    return std::getenv("FASTLLM_DSV4_DISABLE_BF16_SPARSE_PREFILL_GEMM") == nullptr;
+}
 
 __device__ __forceinline__ bool DeepSeekV4DsparkGreedyIsBetter(
         float value, int id, float bestValue, int bestId) {
@@ -1627,6 +1636,10 @@ __device__ __forceinline__ float DeepSeekV4InvFreq(int idx, int ropeDim, float b
     return inv;
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+#include "deepseekv4-hca-prefill.cuh"
+#endif
+
 template <typename T>
 __global__ void DeepSeekV4ScaleQRotaryKernel(T *q, int rows, int seqlen, int heads, int dim,
                                              int ropeDim, float ropeBase, int startPos,
@@ -1667,7 +1680,7 @@ __global__ void DeepSeekV4ScaleQRotaryBlockKernel(T *q, int rows, int seqlen, in
                                                   int ropeDim, float ropeBase, int startPos,
                                                   int originalSeqLen, float ropeFactor,
                                                   int betaFast, int betaSlow, float eps,
-                                                  const int32_t *decodeMeta) {
+                                                  const int32_t *decodeMeta, int metaStride = 0) {
     extern __shared__ float partial[];
     int row = blockIdx.x;
     if (row >= rows) {
@@ -1698,7 +1711,7 @@ __global__ void DeepSeekV4ScaleQRotaryBlockKernel(T *q, int rows, int seqlen, in
     __syncthreads();
 
     int s = (row / heads) % seqlen;
-    int dynamicStartPos = decodeMeta == nullptr ? startPos : decodeMeta[0];
+    int dynamicStartPos = decodeMeta == nullptr ? startPos : decodeMeta[(row / heads) * metaStride];
     int pos = dynamicStartPos + s;
     int off = dim - ropeDim;
     for (int i = threadIdx.x * 2; i < ropeDim; i += blockDim.x * 2) {
@@ -1712,6 +1725,42 @@ __global__ void DeepSeekV4ScaleQRotaryBlockKernel(T *q, int rows, int seqlen, in
         ptr[off + i + 1] = Dsv4FromFloat<T>(a * sn + b * c);
     }
 }
+
+#ifndef USE_ROCM
+// One warp owns a 512-channel query. Pairing channels 256 apart first
+// preserves the reduction tree of the 256-thread kernel.
+__global__ void HcaPrefillQNormRope(__nv_bfloat162 *q, int heads, int seqlen, int start, float base,
+                                   int original, float factor, int fast, int slow, float eps) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int row = blockIdx.x * 8 + warp;
+    auto *ptr = q + size_t(row) * 256 + lane;
+    float2 v[8], partial[4];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = __bfloat1622float2(ptr[i * 32]);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        partial[i].x = fmaf(v[i + 4].x, v[i + 4].x, v[i].x * v[i].x);
+        partial[i].y = fmaf(v[i + 4].y, v[i + 4].y, v[i].y * v[i].y);
+    }
+    float2 ss = make_float2((partial[0].x + partial[2].x) + (partial[1].x + partial[3].x),
+                            (partial[0].y + partial[2].y) + (partial[1].y + partial[3].y));
+    #pragma unroll
+    for (int stride = 16; stride; stride >>= 1) {
+        ss.x += __shfl_down_sync(0xffffffff, ss.x, stride);
+        ss.y += __shfl_down_sync(0xffffffff, ss.y, stride);
+    }
+    const float norm = rsqrtf(__shfl_sync(0xffffffff, ss.x + ss.y, 0) / 512.f + eps);
+    #pragma unroll
+    for (int i = 0; i < 7; ++i) ptr[i * 32] = __floats2bfloat162_rn(v[i].x * norm, v[i].y * norm);
+    // The original operation rounds normalized Q to BF16 before rotation.
+    const float2 last = __bfloat1622float2(__floats2bfloat162_rn(v[7].x * norm, v[7].y * norm));
+    const float angle = (start + (row / heads) % seqlen) * DeepSeekV4InvFreq(lane, 64, base, original, factor, fast, slow);
+    float s, c;
+    sincosf(angle, &s, &c);
+    const float y = fmaf(last.y, c, __fmul_rn(last.x, s));
+    ptr[7 * 32] = __floats2bfloat162_rn(last.x * c - last.y * s, y);
+}
+#endif
 
 template <typename T>
 __global__ void DeepSeekV4RotaryQuantKernel(T *x, int rows, int seqlen, int heads, int dim,
@@ -1760,7 +1809,7 @@ __global__ void DeepSeekV4RotaryQuantBlockKernel(T *x, int rows, int seqlen, int
                                                  int betaFast, int betaSlow, int quantDim,
                                                  int blockSize, int posStep,
                                                  const int32_t *decodeMeta,
-                                                 bool realFp8) {
+                                                 bool realFp8, int metaStride = 0) {
     extern __shared__ float partial[];
     int row = blockIdx.x;
     if (row >= rows) {
@@ -1768,7 +1817,7 @@ __global__ void DeepSeekV4RotaryQuantBlockKernel(T *x, int rows, int seqlen, int
     }
     T *ptr = x + (uint64_t)row * dim;
     int s = (row / heads) % seqlen;
-    int dynamicStartPos = decodeMeta == nullptr ? startPos : decodeMeta[0];
+    int dynamicStartPos = decodeMeta == nullptr ? startPos : decodeMeta[(row / heads) * metaStride];
     int pos = dynamicStartPos + s * posStep;
     int off = dim - ropeDim;
     for (int i = threadIdx.x * 2; i < ropeDim; i += blockDim.x * 2) {
@@ -2957,36 +3006,14 @@ __global__ void DeepSeekV4StoreGraphCompressorRawKernel(const T *kv, const T *sc
 }
 
 template <typename T, typename WT>
-__global__ void DeepSeekV4UpdateCompressedKVGraphKernel(
-                                                        const T *kvRing, const T *scoreRing,
-                                                        const float *ape, const WT *normWeight,
-                                                        const int32_t *decodeMeta,
-                                                        __nv_bfloat16 *compressedKV,
-                                                        int bsz, int ringCapacity,
-                                                        int compressedCapacity,
-                                                        int seqlen,
-                                                        int compressRatio, int headDim,
-                                                        int wideDim, int ropeDim,
-                                                        float ropeBase, int originalSeqLen,
-                                                        float ropeFactor, int betaFast,
-                                                        int betaSlow, bool realFp8) {
+__device__ __forceinline__ void DeepSeekV4CompressGraphBlock(
+        const T *kvRing, const T *scoreRing, const float *ape, const WT *normWeight,
+        __nv_bfloat16 *outRow, int ringCapacity, int block,
+        int compressRatio, int headDim, int wideDim, int ropeDim, float ropeBase, int originalSeqLen,
+        float ropeFactor, int betaFast, int betaSlow, bool realFp8) {
     extern __shared__ float shared[];
     float *values = shared;
     float *red = values + headDim;
-    int s = blockIdx.x % seqlen;
-    int b = blockIdx.x / seqlen;
-    if (b >= bsz) {
-        return;
-    }
-    int startPos = decodeMeta[0] + s;
-    int totalLen = startPos + 1;
-    if (totalLen <= 0 || totalLen % compressRatio != 0) {
-        return;
-    }
-    int block = totalLen / compressRatio - 1;
-    if (block < 0 || block >= compressedCapacity) {
-        return;
-    }
     bool overlap = compressRatio == 4;
 
     for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
@@ -2995,7 +3022,7 @@ __global__ void DeepSeekV4UpdateCompressedKVGraphKernel(
             for (int r = 0; r < compressRatio; r++) {
                 int token = (block - 1) * compressRatio + r;
                 int slot = token % ringCapacity;
-                uint64_t off = ((uint64_t)b * ringCapacity + slot) * wideDim + d;
+                uint64_t off = (uint64_t)slot * wideDim + d;
                 mx = fmaxf(mx, Dsv4ToFloat(scoreRing[off]) + ape[(uint64_t)r * wideDim + d]);
             }
         }
@@ -3004,7 +3031,7 @@ __global__ void DeepSeekV4UpdateCompressedKVGraphKernel(
         for (int r = 0; r < compressRatio; r++) {
             int token = currentBase + r;
             int slot = token % ringCapacity;
-            uint64_t off = ((uint64_t)b * ringCapacity + slot) * wideDim + currentDimOffset + d;
+            uint64_t off = (uint64_t)slot * wideDim + currentDimOffset + d;
             mx = fmaxf(mx, Dsv4ToFloat(scoreRing[off]) +
                             ape[(uint64_t)r * wideDim + currentDimOffset + d]);
         }
@@ -3014,7 +3041,7 @@ __global__ void DeepSeekV4UpdateCompressedKVGraphKernel(
             for (int r = 0; r < compressRatio; r++) {
                 int token = (block - 1) * compressRatio + r;
                 int slot = token % ringCapacity;
-                uint64_t off = ((uint64_t)b * ringCapacity + slot) * wideDim + d;
+                uint64_t off = (uint64_t)slot * wideDim + d;
                 float e = expf(Dsv4ToFloat(scoreRing[off]) +
                                ape[(uint64_t)r * wideDim + d] - mx);
                 sum += e;
@@ -3024,7 +3051,7 @@ __global__ void DeepSeekV4UpdateCompressedKVGraphKernel(
         for (int r = 0; r < compressRatio; r++) {
             int token = currentBase + r;
             int slot = token % ringCapacity;
-            uint64_t off = ((uint64_t)b * ringCapacity + slot) * wideDim + currentDimOffset + d;
+            uint64_t off = (uint64_t)slot * wideDim + currentDimOffset + d;
             float e = expf(Dsv4ToFloat(scoreRing[off]) +
                            ape[(uint64_t)r * wideDim + currentDimOffset + d] - mx);
             sum += e;
@@ -3098,9 +3125,29 @@ __global__ void DeepSeekV4UpdateCompressedKVGraphKernel(
     }
 
     for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-        compressedKV[((uint64_t)b * compressedCapacity + block) * headDim + d] =
-            __float2bfloat16_rn(values[d]);
+        auto value = __float2bfloat16_rn(values[d]);
+        outRow[d] = value;
     }
+}
+
+template <typename T, typename WT>
+__global__ void DeepSeekV4UpdateCompressedKVGraphKernel(
+        const T *kvRing, const T *scoreRing, const float *ape, const WT *normWeight,
+        const int32_t *decodeMeta, __nv_bfloat16 *compressedKV, int bsz, int ringCapacity,
+        int compressedCapacity, int seqlen, int compressRatio, int headDim, int wideDim, int ropeDim,
+        float ropeBase, int originalSeqLen, float ropeFactor, int betaFast, int betaSlow, bool realFp8) {
+    const int b = blockIdx.x / seqlen;
+    const int length = decodeMeta[0] + blockIdx.x % seqlen + 1;
+    if (b >= bsz || length <= 0 || length % compressRatio != 0)
+        return;
+    const int block = length / compressRatio - 1;
+    if (block >= compressedCapacity)
+        return;
+    const uint64_t offset = (uint64_t)b * ringCapacity * wideDim;
+    auto *outRow = compressedKV + ((uint64_t)b * compressedCapacity + block) * headDim;
+    DeepSeekV4CompressGraphBlock(kvRing + offset, scoreRing + offset, ape, normWeight, outRow, ringCapacity,
+        block, compressRatio, headDim, wideDim, ropeDim, ropeBase, originalSeqLen,
+        ropeFactor, betaFast, betaSlow, realFp8);
 }
 
 __device__ __forceinline__ float DeepSeekV4Sigmoid(float x) {
@@ -3636,7 +3683,7 @@ __global__ void DeepSeekV4HcPreSqSumKernel(const XT *x, float *dots,
     }
 }
 
-template <typename XT>
+template <bool epsOutsideSqrt, typename XT>
 __global__ void DeepSeekV4HcPreFinishKernel(const XT *x, const float *dots, const float *scale,
                                             const float *base, XT *y, float *post, float *comb,
                                             int tokens, int dim, int hcMult, int sinkhornIters,
@@ -3661,7 +3708,7 @@ __global__ void DeepSeekV4HcPreFinishKernel(const XT *x, const float *dots, cons
         for (int part = 0; part < dotParts; part++) {
             sqSum += dots[sqBase + part];
         }
-        rowStats[0] = rsqrtf(sqSum / flatDim + normEps);
+        rowStats[0] = epsOutsideSqrt ? 1.f / (sqrtf(sqSum / flatDim) + normEps) : rsqrtf(sqSum / flatDim + normEps);
     }
     __syncthreads();
     float rsqrt = rowStats[0];
@@ -3826,7 +3873,7 @@ DeepSeekV4HcPreRoundedPair4x4096(
 // their rounded square sums in one pass.  It still launches 1024 threads so
 // the 32-warps reduction tree and the latency-hiding behavior stay identical
 // to the generic path.
-template <int finishThreads, bool optimized, bool parallelNorm = false>
+template <int finishThreads, bool optimized, bool parallelNorm = false, bool pairedDots = false, bool epsOutsideSqrt = false>
 __device__ __forceinline__ void DeepSeekV4HcPreFinishNorm4x4096Body(
         const __nv_bfloat16 *x, const float *dots, const float *scale,
         const float *base, const float *normWeight, __nv_bfloat16 *normOutput,
@@ -3853,22 +3900,48 @@ __device__ __forceinline__ void DeepSeekV4HcPreFinishNorm4x4096Body(
     }
     const __nv_bfloat16 *xrow = x + (uint64_t)token * flatDim;
 
-    if (threadIdx.x == 0) {
+    if constexpr (pairedDots) {
+        // Stage the four residual streams once for the square sum and the mix.
+        __shared__ __align__(16) __nv_bfloat16 saved[flatDim];
+        __shared__ float squares[256];
+        for (int i = threadIdx.x; i < flatDim / 8; i += finishThreads)
+            reinterpret_cast<uint4 *>(saved)[i] = reinterpret_cast<const uint4 *>(xrow)[i];
+        __syncthreads();
+        xrow = saved;
+        if (threadIdx.x < 256) {
+            float sum = 0.f;
+#pragma unroll
+            for (int i = threadIdx.x; i < flatDim; i += 256) {
+                const float v = Dsv4ToFloat(saved[i]);
+                sum = __fmaf_rn(v, v, sum);
+            }
+            squares[threadIdx.x] = sum;
+        }
+        // Preserve the former 256-lane reduction tree.
+        for (int stride = 128; stride; stride >>= 1) {
+            __syncthreads();
+            if (threadIdx.x < stride) squares[threadIdx.x] += squares[threadIdx.x + stride];
+        }
+        if (!threadIdx.x) normScale = 1.f / (sqrtf(squares[0] / flatDim) + normEps);
+    } else if (threadIdx.x == 0) {
         float sqSum = 0.0f;
         uint64_t sqBase = ((uint64_t)token * dotsStride + mixHc) * dotParts;
         for (int part = 0; part < dotParts; part++) {
             sqSum += dots[sqBase + part];
         }
-        normScale = rsqrtf(sqSum / flatDim + normEps);
+        normScale = epsOutsideSqrt ? 1.f / (sqrtf(sqSum / flatDim) + normEps) : rsqrtf(sqSum / flatDim + normEps);
     }
     __syncthreads();
 
     if (threadIdx.x < mixHc) {
         int m = threadIdx.x;
         float dotSum = 0.0f;
-        uint64_t dotBase = ((uint64_t)token * dotsStride + m) * dotParts;
-        for (int part = 0; part < dotParts; part++) {
-            dotSum += dots[dotBase + part];
+        if constexpr (pairedDots) {
+            const float *products = dots + size_t(token) * 2 * mixHc;
+            dotSum = products[m] + products[m + mixHc];
+        } else {
+            const uint64_t dotBase = ((uint64_t)token * dotsStride + m) * dotParts;
+            for (int part = 0; part < dotParts; ++part) dotSum += dots[dotBase + part];
         }
         mixes[m] = dotSum * normScale;
     }
@@ -4232,13 +4305,13 @@ __device__ __forceinline__ void DeepSeekV4HcPreFinishNorm4x4096Body(
     }
 }
 
-template <int finishThreads, bool optimized, bool parallelNorm = false>
+template <int finishThreads, bool optimized, bool parallelNorm = false, bool pairedDots = false, bool epsOutsideSqrt = false>
 __global__ void DeepSeekV4HcPreFinishNorm4x4096Kernel(
         const __nv_bfloat16 *x, const float *dots, const float *scale,
         const float *base, const float *normWeight, __nv_bfloat16 *normOutput,
         float *post, float *comb, int tokens, int sinkhornIters,
         float eps, float normEps, int dotsStride, int dotParts, bool roundBeforeWeight = false) {
-    DeepSeekV4HcPreFinishNorm4x4096Body<finishThreads, optimized, parallelNorm>(
+    DeepSeekV4HcPreFinishNorm4x4096Body<finishThreads, optimized, parallelNorm, pairedDots, epsOutsideSqrt>(
         x, dots, scale, base, normWeight, normOutput, post, comb, tokens, sinkhornIters,
         eps, normEps, dotsStride, dotParts, roundBeforeWeight, blockIdx.x);
 }
@@ -4290,6 +4363,7 @@ bool Glm5HybridLaunchHcPreCooperative(
     return true;
 }
 
+template <bool epsOutsideSqrt = false>
 void DeepSeekV4LaunchHcPreFinishNorm4x4096(
         const __nv_bfloat16 *x, const float *dots, const float *scale,
         const float *base, const float *normWeight,
@@ -4304,20 +4378,20 @@ void DeepSeekV4LaunchHcPreFinishNorm4x4096(
         std::getenv("FASTLLM_DSV4_REFERENCE_HC_PRE_FINISH") == nullptr;
     constexpr int finishThreads = 1024;
     if (!useOptimized) {
-        DeepSeekV4HcPreFinishNorm4x4096Kernel<finishThreads, false>
+        DeepSeekV4HcPreFinishNorm4x4096Kernel<finishThreads, false, false, false, epsOutsideSqrt>
             <<<tokens, finishThreads>>>(
                 x, dots, scale, base, normWeight, normOutput, post, comb,
                 tokens, sinkhornIters, eps, normEps, dotsStride, dotParts, roundBeforeWeight);
         return;
     }
 
-    DeepSeekV4HcPreFinishNorm4x4096Kernel<finishThreads, true>
+    DeepSeekV4HcPreFinishNorm4x4096Kernel<finishThreads, true, false, false, epsOutsideSqrt>
         <<<tokens, finishThreads>>>(
             x, dots, scale, base, normWeight, normOutput, post, comb,
             tokens, sinkhornIters, eps, normEps, dotsStride, dotParts, roundBeforeWeight);
 }
 
-template <typename XT>
+template <bool epsOutsideSqrt, typename XT>
 __global__ void DeepSeekV4HcHeadFinishKernel(const XT *x, const float *dots,
                                              const float *scale, const float *base,
                                              XT *output, int tokens, int dim,
@@ -4333,7 +4407,7 @@ __global__ void DeepSeekV4HcHeadFinishKernel(const XT *x, const float *dots,
     int dotsStride = hcMult + 1;
     if (threadIdx.x == 0) {
         float sqSum = dots[(uint64_t)token * dotsStride + hcMult];
-        rsqrtValue[0] = rsqrtf(sqSum / flatDim + normEps);
+        rsqrtValue[0] = epsOutsideSqrt ? 1.f / (sqrtf(sqSum / flatDim) + normEps) : rsqrtf(sqSum / flatDim + normEps);
         for (int h = 0; h < hcMult; h++) {
             pre[h] = DeepSeekV4Sigmoid(
                 dots[(uint64_t)token * dotsStride + h] * rsqrtValue[0] * scale[0] + base[h]) + eps;
@@ -5512,18 +5586,9 @@ static void DeepSeekV4LaunchSparsePrefillRotaryCast(
         int ropeDim, float ropeBase, int startPos,
         int originalSeqLen, float ropeFactor,
         int betaFast, int betaSlow,
-        const int32_t *decodeMeta = nullptr) {
-    // DSpark verifies at most a handful of consecutive tokens.  Giving one
-    // CUDA thread a complete attention row leaves only a few blocks active
-    // and serializes every cast and RoPE pair inside that thread.  The decode
-    // kernel assigns one thread to each independent output item and evaluates
-    // the exact same expression, so reuse it for small static prefill shapes.
-    // Keep the established row kernel for larger prefills: this makes the
-    // optimization independent of GPU architecture without creating a very
-    // large grid for unrelated prompt processing.
-    constexpr int kParallelPrefillMaxTokens = 8;
-    const bool parallel = decodeMeta != nullptr ||
-        seqlen <= kParallelPrefillMaxTokens;
+        const int32_t *decodeMeta = nullptr, bool parallelTile = false) {
+    // A short sequence or a sliced HCA tile exposes too few independent rows.
+    const bool parallel = parallelTile || decodeMeta != nullptr || seqlen <= 8;
     if (parallel) {
         constexpr int threads = 256;
         const int workPerRow = dim - ropeDim + (ropeDim >> 1);
@@ -7272,9 +7337,12 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
         return false;
     }
     bool useBf16TensorGemm = q.dataType == fastllm::DataType::BFLOAT16 &&
-                             std::getenv("FASTLLM_DSV4_DISABLE_BF16_SPARSE_PREFILL_GEMM") == nullptr;
+                             DeepSeekV4Bf16SparsePrefillEnabled();
 
-    int tokenBlock = 64;
+    const bool tp4Hca = useBf16TensorGemm && heads == 16 && dim == 512 && ropeDim == 64 &&
+                        compressRatio == 128 && windowSize == 128 && fastllm::ernie55::ScopedDispatch::Active() &&
+                        FastllmCudaRuntimeArch() == 120;
+    int tokenBlock = tp4Hca ? 256 : 64;
     if (const char *env = std::getenv("FASTLLM_DSV4_CUBLAS_SPARSE_PREFILL_LOCAL_TOKENS")) {
         tokenBlock = std::max(1, std::atoi(env));
     }
@@ -7405,7 +7473,7 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
             }
             DeepSeekV4LaunchSparsePrefillRotaryCast(
                 cudaTemp, (__nv_bfloat16 *)output.cudaData, rows, rowOffset, seqlen, heads, dim,
-                ropeDim, ropeBase, startPos, originalSeqLen, ropeFactor, betaFast, betaSlow);
+                ropeDim, ropeBase, startPos, originalSeqLen, ropeFactor, betaFast, betaSlow, nullptr, tp4Hca && tokenBlock <= 256);
         }
     }
     if (ok) {
@@ -7506,7 +7574,7 @@ bool DeepSeekV4LaunchHcPreCublasDots(const fastllm::Data &x, const fastllm::Data
     return true;
 }
 
-template <typename XT>
+template <bool epsOutsideSqrt, typename XT>
 bool DeepSeekV4LaunchHcPreByWeight(const fastllm::Data &x, const fastllm::Data &hcFn,
                                    const fastllm::Data &hcScale, const fastllm::Data &hcBase,
                                    fastllm::Data &y, fastllm::Data &post, fastllm::Data &comb,
@@ -7541,13 +7609,13 @@ bool DeepSeekV4LaunchHcPreByWeight(const fastllm::Data &x, const fastllm::Data &
     } else {
         return false;
     }
-    DeepSeekV4HcPreFinishKernel<<<finishGrid, threads, finishSharedBytes>>>(
+    DeepSeekV4HcPreFinishKernel<epsOutsideSqrt><<<finishGrid, threads, finishSharedBytes>>>(
         xData, dotsData, scaleData, baseData, yData, postData, combData,
         tokens, dim, hcMult, sinkhornIters, eps, normEps, dotsStride, dotParts);
     return true;
 }
 
-template <typename XT>
+template <bool epsOutsideSqrt, typename XT>
 bool DeepSeekV4LaunchHcPreCublasByWeight(const fastllm::Data &x, const fastllm::Data &hcFn,
                                          const fastllm::Data &hcScale, const fastllm::Data &hcBase,
                                          fastllm::Data &y, fastllm::Data &post, fastllm::Data &comb,
@@ -7568,7 +7636,7 @@ bool DeepSeekV4LaunchHcPreCublasByWeight(const fastllm::Data &x, const fastllm::
     int finishParts = DeepSeekV4HcPreFinishParts(dim, threads);
     dim3 finishGrid(tokens, finishParts);
     size_t finishSharedBytes = (size_t)(mixHc + hcMult + hcMult * hcMult + hcMult * 2) * sizeof(float);
-    DeepSeekV4HcPreFinishKernel<<<finishGrid, threads, finishSharedBytes>>>(
+    DeepSeekV4HcPreFinishKernel<epsOutsideSqrt><<<finishGrid, threads, finishSharedBytes>>>(
         (const XT *)x.cudaData, dotsData,
         (const float *)hcScale.cudaData, (const float *)hcBase.cudaData,
         (XT *)y.cudaData, (float *)post.cudaData, (float *)comb.cudaData,
@@ -7801,10 +7869,10 @@ extern "C" bool FastllmCudaDeepSeekV4DsparkPrepareDraftPeer(
     return cudaGetLastError() == cudaSuccess;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4HcPre(const fastllm::Data &x, fastllm::Data &hcFn,
-                                           fastllm::Data &hcScale, fastllm::Data &hcBase,
-                                           int hcMult, int sinkhornIters, float eps, float normEps,
-                                           fastllm::Data &y, fastllm::Data &post, fastllm::Data &comb) {
+template <bool epsOutsideSqrt>
+static bool MhcPreImpl(const fastllm::Data &x, fastllm::Data &hcFn, fastllm::Data &hcScale, fastllm::Data &hcBase,
+                       int hcMult, int sinkhornIters, float eps, float normEps,
+                       fastllm::Data &y, fastllm::Data &post, fastllm::Data &comb) {
     if (x.dataDevice != fastllm::DataDevice::CUDA || hcFn.dataDevice != fastllm::DataDevice::CUDA ||
         hcScale.dataDevice != fastllm::DataDevice::CUDA || hcBase.dataDevice != fastllm::DataDevice::CUDA ||
         x.dims.size() != 4 || hcMult <= 0 || sinkhornIters <= 0 ||
@@ -7836,15 +7904,15 @@ extern "C" bool FastllmCudaDeepSeekV4HcPre(const fastllm::Data &x, fastllm::Data
         if (cublasDots != nullptr) {
             bool cublasOk = false;
             if (x.dataType == fastllm::DataType::BFLOAT16) {
-                cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<__nv_bfloat16>(
+                cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<epsOutsideSqrt, __nv_bfloat16>(
                     x, hcFn, hcScale, hcBase, y, post, comb, cublasDots,
                     tokens, dim, hcMult, sinkhornIters, eps, normEps);
             } else if (x.dataType == fastllm::DataType::FLOAT16) {
-                cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<half>(
+                cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<epsOutsideSqrt, half>(
                     x, hcFn, hcScale, hcBase, y, post, comb, cublasDots,
                     tokens, dim, hcMult, sinkhornIters, eps, normEps);
             } else if (x.dataType == fastllm::DataType::FLOAT32) {
-                cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<float>(
+                cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<epsOutsideSqrt, float>(
                     x, hcFn, hcScale, hcBase, y, post, comb, cublasDots,
                     tokens, dim, hcMult, sinkhornIters, eps, normEps);
             }
@@ -7864,15 +7932,15 @@ extern "C" bool FastllmCudaDeepSeekV4HcPre(const fastllm::Data &x, fastllm::Data
 
     bool ok = false;
     if (x.dataType == fastllm::DataType::BFLOAT16) {
-        ok = DeepSeekV4LaunchHcPreByWeight<__nv_bfloat16>(
+        ok = DeepSeekV4LaunchHcPreByWeight<epsOutsideSqrt, __nv_bfloat16>(
             x, hcFn, hcScale, hcBase, y, post, comb, dotsData,
             tokens, dim, hcMult, sinkhornIters, eps, normEps);
     } else if (x.dataType == fastllm::DataType::FLOAT16) {
-        ok = DeepSeekV4LaunchHcPreByWeight<half>(
+        ok = DeepSeekV4LaunchHcPreByWeight<epsOutsideSqrt, half>(
             x, hcFn, hcScale, hcBase, y, post, comb, dotsData,
             tokens, dim, hcMult, sinkhornIters, eps, normEps);
     } else if (x.dataType == fastllm::DataType::FLOAT32) {
-        ok = DeepSeekV4LaunchHcPreByWeight<float>(
+        ok = DeepSeekV4LaunchHcPreByWeight<epsOutsideSqrt, float>(
             x, hcFn, hcScale, hcBase, y, post, comb, dotsData,
             tokens, dim, hcMult, sinkhornIters, eps, normEps);
     }
@@ -7881,6 +7949,136 @@ extern "C" bool FastllmCudaDeepSeekV4HcPre(const fastllm::Data &x, fastllm::Data
     return ok;
 }
 
+bool fastllm::ernie55::MhcPre(const Data &x, Data &fn, Data &scale, Data &base,
+                             Data &output, Data &post, Data &comb) {
+    return MhcPreImpl<true>(x, fn, scale, base, 4, 20, 1e-6f, 1e-6f, output, post, comb);
+}
+
+extern "C" bool FastllmCudaDeepSeekV4HcPre(const fastllm::Data &x, fastllm::Data &hcFn,
+                                           fastllm::Data &hcScale, fastllm::Data &hcBase,
+                                           int hcMult, int sinkhornIters, float eps, float normEps,
+                                           fastllm::Data &y, fastllm::Data &post, fastllm::Data &comb) {
+    return MhcPreImpl<false>(x, hcFn, hcScale, hcBase, hcMult, sinkhornIters, eps, normEps, y, post, comb);
+}
+
+namespace {
+// Preserve the FP32 mapping weights with two BF16 terms in one tensor-core GEMM.
+__global__ void SplitHcMapping(const float *mapping, __nv_bfloat16 *packed, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float value = mapping[i];
+    auto hi = __float2bfloat16_rn(value);
+    packed[i] = hi;
+    packed[count + i] = __float2bfloat16_rn(value - __bfloat162float(hi));
+}
+
+// Map the 24 mHC coefficients and eight row norms onto two m16n8 tiles.
+constexpr int ErnieHcDotParts = 32;
+template<bool FullMapping>
+__global__ void ErnieHcDecodeDots(const __nv_bfloat16 *x, const float *weight, float *dots, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int width = 16384, warps = 8, span = width / ErnieHcDotParts;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int first = blockIdx.z * 8;
+    const int valid = min(8, rows - first);
+    x += first * width;
+    dots += first * 25 * ErnieHcDotParts;
+    const int row = blockIdx.y * 16 + lane / 4, token = min(lane / 4, valid - 1);
+    const int start = blockIdx.x * span + warp * (span / warps);
+    float acc[4]{}, low[4]{};
+    auto tf32 = [](float f) {
+        unsigned v;
+        asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(v) : "f"(f));
+        return v;
+    };
+    if constexpr (FullMapping) {
+        // Split each FP32 coefficient into two BF16 terms. One instruction
+        // consumes 16 K values, and the BF16 activation is already packed.
+        auto bits = [](__nv_bfloat162 pair) {
+            __nv_bfloat162_raw raw = pair;
+            return unsigned(raw.x) | (unsigned(raw.y) << 16);
+        };
+        auto mma = [](float (&sum)[4], const unsigned (&a)[4], const unsigned (&b)[2]) {
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+        };
+#pragma unroll
+        for (int offset = 0; offset < span / warps; offset += 16) {
+            const int k = start + offset + 2 * (lane % 4);
+            unsigned high[4], residual[4], b[2];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int m = row + (j % 2) * 8, col = k + (j / 2) * 8;
+                if (m < 24) {
+                    const float2 v = *reinterpret_cast<const float2 *>(weight + m * width + col);
+                    const auto hi = __floats2bfloat162_rn(v.x, v.y);
+                    const float2 h = __bfloat1622float2(hi);
+                    high[j] = bits(hi);
+                    residual[j] = bits(__floats2bfloat162_rn(v.x - h.x, v.y - h.y));
+                } else {
+                    high[j] = *reinterpret_cast<const unsigned *>(x + min(m - 24, valid - 1) * width + col);
+                    residual[j] = 0;
+                }
+            }
+            b[0] = *reinterpret_cast<const unsigned *>(x + token * width + k);
+            b[1] = *reinterpret_cast<const unsigned *>(x + token * width + k + 8);
+            mma(acc, high, b);
+            mma(low, residual, b);
+        }
+    } else {
+#pragma unroll
+        for (int offset = 0; offset < span / warps; offset += 8) {
+            const int k = start + offset + lane % 4;
+            unsigned a[4], b[2];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int m = row + (j % 2) * 8, col = k + (j / 2) * 4;
+                const float value = m < 24 ? weight[m * width + col] : float(x[min(m - 24, valid - 1) * width + col]);
+                a[j] = tf32(value);
+            }
+            b[0] = __float_as_uint(float(x[token * width + k]));
+            b[1] = __float_as_uint(float(x[token * width + k + 4]));
+            asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+
+        }
+    }
+    __shared__ float partial[warps][128];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) partial[warp][j * 32 + lane] = FullMapping ? acc[j] + low[j] : acc[j];
+    __syncthreads();
+    if (threadIdx.x < 128) {
+        const int j = threadIdx.x / 32, m = row + (j / 2) * 8, n = (lane % 4) * 2 + j % 2;
+        if (n < valid && (m < 24 || m == 24 + n)) {
+            float sum = 0;
+#pragma unroll
+            for (int w = 0; w < warps; ++w) sum += partial[w][threadIdx.x];
+            dots[(n * 25 + min(m, 24)) * ErnieHcDotParts + blockIdx.x] = sum;
+        }
+    }
+#endif
+}
+
+constexpr int ErnieHcWidth = 16384, ErnieHcColumns = 24;
+constexpr size_t ErnieHcPackedBytes = 2 * ErnieHcColumns * ErnieHcWidth * sizeof(__nv_bfloat16);
+
+bool ErniePrefillHcDots(const fastllm::Data &x, const fastllm::Data &fn, int tokens, float *products, uint8_t *work) {
+    constexpr int width = ErnieHcWidth, cols = ErnieHcColumns, elements = cols * width;
+    auto *packed = reinterpret_cast<__nv_bfloat16 *>(work);
+    SplitHcMapping<<<(elements + 255) / 256, 256>>>(static_cast<const float *>(fn.cudaData), packed, elements);
+    const float one = 1.f, zero = 0.f;
+    const auto status = cublasGemmEx(getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
+        2 * cols, tokens, width, &one, packed, CUDA_R_16BF, width, x.cudaData, CUDA_R_16BF, width,
+        &zero, products, CUDA_R_32F, 2 * cols, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    return status == CUBLAS_STATUS_SUCCESS;
+}
+} // namespace
+
+template <bool ernie = false>
 static bool DeepSeekV4HcPreNormImpl(const fastllm::Data &x,
                                                 fastllm::Data &hcFn,
                                                 fastllm::Data &hcScale,
@@ -7891,12 +8089,17 @@ static bool DeepSeekV4HcPreNormImpl(const fastllm::Data &x,
                                                 fastllm::Data &normOutput,
                                                 fastllm::Data &post,
                                                 fastllm::Data &comb, bool roundBeforeWeight,
-                                                bool hybridSm75 = false) {
+                                                bool hybridSm75 = false, bool batchDecode = false) {
     // The fused finish processes each row independently. Cover small decode
     // batches, including shrinking batches, and eight-row target verification.
+    const bool decodeDots = ernie && x.dims.size() == 4 && (x.dims[1] == 8 ||
+                            (batchDecode && x.dims[1] >= 3 && x.dims[1] < 64)) &&
+                            hcFn.dataType == fastllm::FLOAT32 && FastllmCudaRuntimeArch() == 120;
+    const bool groupedDots = ernie && x.dims.size() == 4 && x.dims[1] >= 64 &&
+                             hcFn.dataType == fastllm::FLOAT32 && FastllmCudaRuntimeArch() == 120;
     const bool supportedRows =
         x.dims.size() == 4 && x.dims[0] == 1 &&
-        x.dims[1] >= 1 && (x.dims[1] <= 8 || (hybridSm75 && x.dims[1] >= 64));
+        x.dims[1] >= 1 && (x.dims[1] <= 8 || decodeDots || groupedDots || (hybridSm75 && x.dims[1] >= 64));
     if (x.dataDevice != fastllm::DataDevice::CUDA ||
         hcFn.dataDevice != fastllm::DataDevice::CUDA ||
         hcScale.dataDevice != fastllm::DataDevice::CUDA ||
@@ -7920,7 +8123,7 @@ static bool DeepSeekV4HcPreNormImpl(const fastllm::Data &x,
     constexpr int flatDim = 4 * dim;
     constexpr int mixHc = 24;
     constexpr int dotsStride = mixHc + 1;
-    int dotParts = DeepSeekV4HcPreDotParts(flatDim, 256);
+    int dotParts = decodeDots ? ErnieHcDotParts : groupedDots ? 1 : DeepSeekV4HcPreDotParts(flatDim, 256);
     if (tokens <= 0 || hcFn.Count(0) != (uint64_t)mixHc * flatDim ||
         hcScale.Count(0) < 3 || hcBase.Count(0) < mixHc ||
         normWeight.Count(0) < dim) {
@@ -7935,8 +8138,11 @@ static bool DeepSeekV4HcPreNormImpl(const fastllm::Data &x,
         return false;
     }
 
-    size_t dotsBytes = (size_t)tokens * dotsStride * dotParts * sizeof(float);
-    float *dots = (float *)FastllmCudaMalloc(dotsBytes);
+    const size_t dotsBytes = size_t(tokens) * (groupedDots ? 2 * mixHc : dotsStride * dotParts) * sizeof(float);
+    const size_t workOffset = (dotsBytes + 255) & ~size_t(255);
+    const size_t bytes = groupedDots ? workOffset + ErnieHcPackedBytes
+                                     : dotsBytes;
+    float *dots = static_cast<float *>(FastllmCudaMalloc(bytes));
     if (dots == nullptr) {
         return false;
     }
@@ -7973,12 +8179,29 @@ static bool DeepSeekV4HcPreNormImpl(const fastllm::Data &x,
             (const __nv_bfloat16 *)x.cudaData, fn, dots, tokens, flatDim,
             mixHc, dotsStride, dotParts);
     };
-    if (hcFn.dataType == fastllm::DataType::BFLOAT16)
+    if (groupedDots) {
+        if (!ErniePrefillHcDots(x, hcFn, tokens, dots, reinterpret_cast<uint8_t *>(dots) + workOffset)) {
+            FastllmCudaFree(dots);
+            return false;
+        }
+    } else if (decodeDots) {
+        const dim3 grid(ErnieHcDotParts, 2, (tokens + 7) / 8);
+        const auto *input = static_cast<const __nv_bfloat16 *>(x.cudaData);
+        const auto *mapping = static_cast<const float *>(hcFn.cudaData);
+        if (tokens == 8) ErnieHcDecodeDots<false><<<grid, 256>>>(input, mapping, dots, tokens);
+        else ErnieHcDecodeDots<true><<<grid, 256>>>(input, mapping, dots, tokens);
+    } else if (hcFn.dataType == fastllm::DataType::BFLOAT16)
         launchDots((const __nv_bfloat16*)hcFn.cudaData);
     else
         launchDots((const float*)hcFn.cudaData);
 
-    if (hybridDecode) {
+    if (groupedDots) {
+        DeepSeekV4HcPreFinishNorm4x4096Kernel<1024, true, false, true, true><<<tokens, 1024>>>(
+            (const __nv_bfloat16 *)x.cudaData, dots, (const float *)hcScale.cudaData,
+            (const float *)hcBase.cudaData, (const float *)normWeight.cudaData,
+            (__nv_bfloat16 *)normOutput.cudaData, (float *)post.cudaData, (float *)comb.cudaData,
+            tokens, sinkhornIters, eps, normEps, dotsStride, dotParts, false);
+    } else if (hybridDecode) {
         // Norm does not depend on Sinkhorn's comb matrix. Let its eight warps
         // finish independently, preserving GLM's BF16 rounding and FP32 tree.
         DeepSeekV4HcPreFinishNorm4x4096Kernel<288, true, true><<<tokens, 288>>>(
@@ -7988,7 +8211,7 @@ static bool DeepSeekV4HcPreNormImpl(const fastllm::Data &x,
             (float *)post.cudaData, (float *)comb.cudaData,
             tokens, sinkhornIters, eps, normEps, dotsStride, dotParts, true);
     } else {
-        DeepSeekV4LaunchHcPreFinishNorm4x4096(
+        DeepSeekV4LaunchHcPreFinishNorm4x4096<ernie>(
             (const __nv_bfloat16 *)x.cudaData, dots,
             (const float *)hcScale.cudaData, (const float *)hcBase.cudaData,
             (const float *)normWeight.cudaData,
@@ -7999,6 +8222,15 @@ static bool DeepSeekV4HcPreNormImpl(const fastllm::Data &x,
     DeviceSync();
     FastllmCudaFree(dots);
     return true;
+}
+
+#include "../ernie55/hca-decode.cuh"
+
+bool FastllmCudaErnie55HcPreNorm(const fastllm::Data &x, fastllm::Data &fn, fastllm::Data &scale,
+                                 fastllm::Data &base, fastllm::Data &norm, fastllm::Data &output,
+                                 fastllm::Data &post, fastllm::Data &comb, bool batchDecode) {
+    return DeepSeekV4HcPreNormImpl<true>(x, fn, scale, base, norm, 4, 20, 1e-6f, 1e-6f,
+                                   output, post, comb, false, false, batchDecode);
 }
 
 extern "C" bool FastllmCudaDeepSeekV4HcPreNorm(
@@ -8206,12 +8438,9 @@ extern "C" bool FastllmCudaDeepSeekV4HcPreDots(const fastllm::Data &x, const fas
     return ok;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4HcHead(const fastllm::Data &x,
-                                             const fastllm::Data &hcFn,
-                                             const fastllm::Data &hcScale,
-                                             const fastllm::Data &hcBase,
-                                             int hcMult, float eps, float normEps,
-                                             fastllm::Data &output) {
+template <bool epsOutsideSqrt>
+static bool MhcHeadImpl(const fastllm::Data &x, const fastllm::Data &hcFn, const fastllm::Data &hcScale,
+                        const fastllm::Data &hcBase, int hcMult, float eps, float normEps, fastllm::Data &output) {
     if (x.dataDevice != fastllm::DataDevice::CUDA ||
         hcFn.dataDevice != fastllm::DataDevice::CUDA ||
         hcScale.dataDevice != fastllm::DataDevice::CUDA ||
@@ -8259,21 +8488,21 @@ extern "C" bool FastllmCudaDeepSeekV4HcHead(const fastllm::Data &x,
     if (x.dataType == fastllm::DataType::BFLOAT16) {
         DeepSeekV4HcPreSqSumKernel<<<tokens, threads, threads * sizeof(float)>>>(
             (const __nv_bfloat16 *)x.cudaData, dots, tokens, flatDim, dotsStride);
-        DeepSeekV4HcHeadFinishKernel<<<tokens, threads, (hcMult + 1) * sizeof(float)>>>(
+        DeepSeekV4HcHeadFinishKernel<epsOutsideSqrt><<<tokens, threads, (hcMult + 1) * sizeof(float)>>>(
             (const __nv_bfloat16 *)x.cudaData, dots,
             (const float *)hcScale.cudaData, (const float *)hcBase.cudaData,
             (__nv_bfloat16 *)output.cudaData, tokens, dim, hcMult, eps, normEps);
     } else if (x.dataType == fastllm::DataType::FLOAT16) {
         DeepSeekV4HcPreSqSumKernel<<<tokens, threads, threads * sizeof(float)>>>(
             (const half *)x.cudaData, dots, tokens, flatDim, dotsStride);
-        DeepSeekV4HcHeadFinishKernel<<<tokens, threads, (hcMult + 1) * sizeof(float)>>>(
+        DeepSeekV4HcHeadFinishKernel<epsOutsideSqrt><<<tokens, threads, (hcMult + 1) * sizeof(float)>>>(
             (const half *)x.cudaData, dots,
             (const float *)hcScale.cudaData, (const float *)hcBase.cudaData,
             (half *)output.cudaData, tokens, dim, hcMult, eps, normEps);
     } else if (x.dataType == fastllm::DataType::FLOAT32) {
         DeepSeekV4HcPreSqSumKernel<<<tokens, threads, threads * sizeof(float)>>>(
             (const float *)x.cudaData, dots, tokens, flatDim, dotsStride);
-        DeepSeekV4HcHeadFinishKernel<<<tokens, threads, (hcMult + 1) * sizeof(float)>>>(
+        DeepSeekV4HcHeadFinishKernel<epsOutsideSqrt><<<tokens, threads, (hcMult + 1) * sizeof(float)>>>(
             (const float *)x.cudaData, dots,
             (const float *)hcScale.cudaData, (const float *)hcBase.cudaData,
             (float *)output.cudaData, tokens, dim, hcMult, eps, normEps);
@@ -8283,6 +8512,19 @@ extern "C" bool FastllmCudaDeepSeekV4HcHead(const fastllm::Data &x,
     DeviceSync();
     FastllmCudaFree(dots);
     return ok;
+}
+
+bool fastllm::ernie55::MhcHead(const Data &x, const Data &fn, const Data &scale, const Data &base, Data &output) {
+    return MhcHeadImpl<true>(x, fn, scale, base, 4, 1e-6f, 1e-6f, output);
+}
+
+extern "C" bool FastllmCudaDeepSeekV4HcHead(const fastllm::Data &x,
+                                             const fastllm::Data &hcFn,
+                                             const fastllm::Data &hcScale,
+                                             const fastllm::Data &hcBase,
+                                             int hcMult, float eps, float normEps,
+                                             fastllm::Data &output) {
+    return MhcHeadImpl<false>(x, hcFn, hcScale, hcBase, hcMult, eps, normEps, output);
 }
 
 static bool FastllmCudaDeepSeekV4ScaleQRotaryImpl(fastllm::Data &q, int ropeDim, float ropeBase,
@@ -8299,6 +8541,16 @@ static bool FastllmCudaDeepSeekV4ScaleQRotaryImpl(fastllm::Data &q, int ropeDim,
     int blocks = rows;
     size_t sharedBytes = (size_t)threads * sizeof(float);
     if (q.dataType == fastllm::DataType::BFLOAT16) {
+#ifndef USE_ROCM
+        if (!decodeMeta && heads == 16 && seqlen >= 64 && dim == 512 && ropeDim == 64 &&
+            reinterpret_cast<uintptr_t>(q.cudaData) % alignof(__nv_bfloat162) == 0 && fastllm::ernie55::ScopedDispatch::Active()) {
+            HcaPrefillQNormRope<<<rows / 8, 256, 0, cudaStreamPerThread>>>(
+                (__nv_bfloat162 *)q.cudaData, heads, seqlen, startPos, ropeBase,
+                originalSeqLen, ropeFactor, betaFast, betaSlow, eps);
+            DeviceSync();
+            return true;
+        }
+#endif
         DeepSeekV4ScaleQRotaryBlockKernel<<<blocks, threads, sharedBytes>>>(
             (__nv_bfloat16 *)q.cudaData, rows, seqlen, heads, dim, ropeDim, ropeBase, startPos,
             originalSeqLen, ropeFactor, betaFast, betaSlow, eps, decodeMeta);
@@ -9204,6 +9456,24 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionPrefill(const fastllm::Data 
                                      {bsz, seqlen, heads, dim})) {
         return false;
     }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (!nonCausalBlock && !decodeMeta && bsz == 1 && seqlen >= 64 && heads == 16 && dim == 512 &&
+        ropeDim == 64 && windowSize == 128 && compressRatio == 128 && compressedCount <= 128 &&
+        q.dataType == fastllm::BFLOAT16 && kv.dataType == fastllm::BFLOAT16 &&
+        fastllm::ernie55::ScopedDispatch::Active() && FastllmCudaRuntimeArch() == 120) {
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, HcaPrefill<false>) == cudaSuccess && attr.ptxVersion >= 80) {
+            HcaPrefill<false><<<seqlen, 256, 0, cudaStreamPerThread>>>(
+                static_cast<const __nv_bfloat16 *>(q.cudaData), static_cast<const __nv_bfloat16 *>(kv.cudaData),
+                static_cast<const float *>(attnSink.cudaData), static_cast<__nv_bfloat16 *>(output.cudaData),
+                seqlen, realPrefixLen, startPos, compressedCount, softmaxScale,
+                ropeBase, originalSeqLen, ropeFactor, betaFast, betaSlow);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            DeviceSync();
+            return true;
+        }
+    }
+#endif
     if (!nonCausalBlock && DeepSeekV4RunSparsePrefillLocalCublas(
             q, kv, (const float *)attnSink.cudaData, output,
             bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos, realPrefixLen,
@@ -10336,9 +10606,9 @@ extern "C" bool FastllmCudaDeepSeekV41CompactWoA(const fastllm::Data &input,
     return cudaGetLastError() == cudaSuccess && FastllmCudaDeepSeekV4WoA(input, restored, groups, rank, output, false);
 }
 
-extern "C" bool FastllmCudaDeepSeekV4WoA(const fastllm::Data &o, const fastllm::Data &woA,
+static bool DeepSeekV4WoAImpl(const fastllm::Data &o, const fastllm::Data &woA,
                                          int groups, int oRank, fastllm::Data &output,
-                                         bool allowTriton) {
+                                         bool allowTriton, bool batchDecode) {
     if (o.dataDevice != fastllm::DataDevice::CUDA || woA.dataDevice != fastllm::DataDevice::CUDA ||
         o.dims.size() != 4 || groups <= 0 || oRank <= 0) {
         return false;
@@ -10369,8 +10639,10 @@ extern "C" bool FastllmCudaDeepSeekV4WoA(const fastllm::Data &o, const fastllm::
     // UE8M0 scales directly from the inverse-RoPE BF16 tensor.  Calling it
     // before the compatibility round-trip avoids quantizing the same values
     // twice; all unsupported shapes continue through the generic path below.
-    if (woA.dataType == fastllm::DataType::FP8_E4M3 &&
-        FastllmCudaRuntimeArch() >= 120 &&
+    const int rows = bsz * seqlen;
+    if ((groups != 2 || (fastllm::ernie55::ScopedDispatch::Active() &&
+                         ((batchDecode && rows >= 4) || rows == 8 || rows > 32))) &&
+        woA.dataType == fastllm::DataType::FP8_E4M3 && FastllmCudaRuntimeArch() >= 120 &&
         FastllmCudaDeepSeekV4WoADeepGemmSm120(
             o, woA, groups, oRank, output)) {
         DeviceSync();
@@ -10425,6 +10697,14 @@ extern "C" bool FastllmCudaDeepSeekV4WoA(const fastllm::Data &o, const fastllm::
     }
     DeviceSync();
     return true;
+}
+
+extern "C" bool FastllmCudaDeepSeekV4WoA(const fastllm::Data &o, const fastllm::Data &weight,
+                                         int groups, int rank, fastllm::Data &output, bool allowTriton) {
+    return DeepSeekV4WoAImpl(o, weight, groups, rank, output, allowTriton, false);
+}
+bool fastllm::ernie55::ErnieWoA(const Data &o, const Data &weight, int groups, Data &output, bool batchDecode) {
+    return DeepSeekV4WoAImpl(o, weight, groups, 1024, output, false, batchDecode);
 }
 
 extern "C" bool FastllmCudaDeepSeekV4HcPost(const fastllm::Data &x, const fastllm::Data &residual,

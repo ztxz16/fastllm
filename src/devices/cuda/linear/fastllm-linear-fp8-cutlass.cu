@@ -987,7 +987,7 @@ static bool FastllmDispatchCutlassFp8Blockwise(
 
 static bool FastllmCudaCutlassLinearFP8E4M3Block128Impl(
     const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias,
-    fastllm::Data &output, int n, int m, int k, bool exactResidual) {
+    fastllm::Data &output, int n, int m, int k, bool exactResidual, fastllm::Data *second = nullptr) {
 #if defined(FASTLLM_ENABLE_CUTLASS_FP8) && \
     (defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) || defined(FASTLLM_CUTLASS_FP8_ENABLE_SM121))
     using namespace fastllm_cuda_cutlass_fp8;
@@ -1072,9 +1072,17 @@ static bool FastllmCudaCutlassLinearFP8E4M3Block128Impl(
             ok = cudaGetLastError() == cudaSuccess;
         }
     } else {
+        const int width = second ? output.dims.back() : k;
         ok = FastllmDispatchCutlassFp8Blockwise(
             scratch->input, cache->weightTN, scratch->inputScales, cache->weightScales,
-            (cutlass::bfloat16_t*)outputData, n, k, m, stream);
+            (cutlass::bfloat16_t*)outputData, n, width, m, stream);
+        if (ok && second) {
+            // The joined weight and its scale plane have the same row-block boundary.
+            ok = FastllmDispatchCutlassFp8Blockwise(
+                scratch->input, cache->weightTN + size_t(width) * m, scratch->inputScales,
+                cache->weightScales + size_t(width / 128) * (m / 128),
+                static_cast<cutlass::bfloat16_t *>(second->cudaData), n, k - width, m, stream);
+        }
         if (ok && bias.dims.size() > 0) {
             int threads = 256;
             int blocks = (int)std::min<size_t>(4096, ((size_t)n * k + threads - 1) / threads);
@@ -1105,6 +1113,17 @@ bool FastllmCudaCutlassLinearFP8E4M3Block128(
     fastllm::Data &output, int n, int m, int k) {
     return FastllmCudaCutlassLinearFP8E4M3Block128Impl(
         input, weight, bias, output, n, m, k, false);
+}
+
+bool FastllmCudaCutlassBf16Fp8Split(const fastllm::Data &input, fastllm::Data &weight,
+                                    fastllm::Data &left, fastllm::Data &right) {
+    if (input.dims.size() != 2 || weight.dims.size() != 2 || left.dims.size() != 2 || right.dims.size() != 2 ||
+        input.dataType != fastllm::BFLOAT16 || left.dataType != input.dataType || right.dataType != input.dataType ||
+        !left.cudaData || !right.cudaData || input.dims[0] != left.dims[0] || input.dims[0] != right.dims[0] ||
+        input.dims[1] != weight.dims[1] || left.dims[1] + right.dims[1] != weight.dims[0] ||
+        left.dims[1] <= 0 || right.dims[1] <= 0 || left.dims[1] % 128 || right.dims[1] % 128) return false;
+    return FastllmCudaCutlassLinearFP8E4M3Block128Impl(
+        input, weight, fastllm::Data(), left, input.dims[0], input.dims[1], weight.dims[0], false, &right);
 }
 
 bool FastllmCudaCutlassLinearFP8E4M3Block128Add(

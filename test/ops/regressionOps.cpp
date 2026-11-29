@@ -12,6 +12,8 @@
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 #include <cuda_runtime_api.h>
+#include "../../src/devices/cuda/ernie55/kernels.h"
+#include "../../src/devices/cuda/ernie55/dispatch.h"
 #endif
 
 #ifdef USE_CUDA
@@ -6814,6 +6816,81 @@ namespace {
         FastllmCudaSetDevice(originalDevice);
         std::cout << "DeepSeek-V4 multi-CUDA sparse prefill regression: PASS\n";
     }
+
+#ifndef USE_ROCM
+    void RunErnie55ProjectionSplitRegression() {
+        constexpr int width = 16, leftWidth = 8;
+        std::vector<float> identity(width * width, 0);
+        for (int i = 0; i < width; ++i) identity[i * width + i] = 1.f;
+        auto weight = MakeCudaTensor(fastllm::BFLOAT16, {width, width}, identity);
+        for (int rows : {65535, 65536, 65537}) {
+            std::vector<float> values(size_t(rows) * width);
+            for (size_t i = 0; i < values.size(); ++i) values[i] = float(int(i % 61) - 30);
+            auto input = MakeCudaTensor(fastllm::BFLOAT16, {rows, width}, values);
+            fastllm::Data left, right;
+            fastllm::ernie55::ProjectSplit(input, weight, leftWidth, left, right);
+            Expect(cudaGetLastError() == cudaSuccess, "ERNIE projection split launch");
+            auto a = ToFloatVector(left), b = ToFloatVector(right);
+            for (int r = 0; r < rows; ++r) for (int c = 0; c < leftWidth; ++c) {
+                if (a[r * leftWidth + c] != values[r * width + c] ||
+                    b[r * leftWidth + c] != values[r * width + leftWidth + c])
+                    throw std::runtime_error("ERNIE projection split row or column mismatch");
+            }
+        }
+    }
+
+    void RunCudaDeepSeekV4HcaPrefillRegression() {
+        constexpr int rows = 129, heads = 16, dim = 512, prefix = 127, start = 16255;
+        constexpr int raw = prefix + rows, compressed = (start + rows) / 128;
+        std::vector<float> q(rows * heads * dim), kv((raw + compressed) * dim), sink(heads);
+        for (int h = 0; h < heads; ++h) {
+            sink[h] = float(h - 8);
+            for (int r = 0; r < rows; ++r) q[(r * heads + h) * dim] = float(h - 4) / 8;
+        }
+        for (int k = 0; k < raw + compressed; ++k) {
+            kv[k * dim] = float(k % 7 - 3);
+            kv[k * dim + 448] = k < raw ? float(k % 5 - 2) : 4.f;
+            kv[k * dim + 449] = k < raw ? -1.f : float(k % 3);
+        }
+        auto query = MakeCudaTensor(fastllm::BFLOAT16, {1, rows, heads, dim}, q);
+        auto keys = MakeCudaTensor(fastllm::BFLOAT16, {1, raw + compressed, dim}, kv);
+        auto sinks = MakeCudaTensor(fastllm::FLOAT32, {heads}, sink);
+        fastllm::Data output;
+        constexpr float scale = 0.125f;
+        fastllm::ernie55::ScopedDispatch dispatch;
+        Expect(FastllmCudaDeepSeekV4SparseAttentionPrefill(query, keys, sinks, 128, start, 128,
+                   64, 160000.f, 0, 1.f, 32, 1, scale, output, prefix), "HCA prefill dispatch");
+        const auto result = ToFloatVector(output);
+        auto bf16 = [](float x) {
+            return fastllm::BFloat16BitsToFloat32(fastllm::Float32ToBFloat16RNEBits(x));
+        };
+        for (int r = 0; r < rows; ++r) {
+            const int compressedVisible = (start + r + 1) / 128;
+            for (int h : {0, 7, 15}) {
+                const int offset = (r * heads + h) * dim;
+                std::vector<double> weights(128 + compressedVisible);
+                auto key = [&](int i) { return i < 128 ? r + i : raw + i - 128; };
+                double sum = std::exp(double(sink[h]));
+                for (int i = 0; i < int(weights.size()); ++i) {
+                    weights[i] = std::exp(double(q[offset]) * kv[key(i) * dim] * scale);
+                    sum += weights[i];
+                }
+                double x = 0., y = 0.;
+                for (int i = 0; i < int(weights.size()); ++i) {
+                    const float prob = bf16(float(weights[i] / sum));
+                    x += prob * kv[key(i) * dim + 448];
+                    y += prob * kv[key(i) * dim + 449];
+                }
+                // The first rotary pair has unit frequency.
+                const double c = std::cos(double(start + r)), sn = std::sin(double(start + r));
+                Expect(std::abs(result[offset + 448] - bf16(float(x * c + y * sn))) < 0.009f &&
+                       std::abs(result[offset + 449] - bf16(float(y * c - x * sn))) < 0.009f,
+                       "HCA causal window, compressed keys, sink or inverse RoPE mismatch");
+            }
+        }
+    }
+
+#endif
 
     void RunCudaDeepSeekV4HashRouteCacheRegression() {
         FastllmCudaSetDevice(0);
@@ -15435,6 +15512,8 @@ int main(int argc, char **argv) {
         if (fastllm::HasDeviceType("cuda")) {
 #ifdef USE_CUDA
 #ifndef USE_ROCM
+            RunErnie55ProjectionSplitRegression();
+            RunCudaDeepSeekV4HcaPrefillRegression();
             RunCudaFp8Sm70TurboMindRegression();
             RunCudaNVFP4Sm70TurboMindRegression();
             RunCudaNVFP4MarlinRegression();

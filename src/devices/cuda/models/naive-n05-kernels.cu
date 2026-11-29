@@ -1,5 +1,6 @@
 #include <numeric>
 #include "devices/cuda/naive-n05-draft-backend.h"
+#include "../ernie55/kernels.h"
 #include "devices/cuda/fastllm-cuda-graph-api.cuh"
 #include "devices/cuda/naive-n05-swa-settings.h"
 #include "devices/cuda/naive-n05-verify-groups.cuh"
@@ -2127,8 +2128,8 @@ __device__ int KeyIndex(const int *indices, int query, int slot, int count,
     return window ? max(0, past + query - window + 1) + slot : slot;
 }
 
-template <typename Length = int, typename Count = int>
-__global__ void AttentionScores(const BF16 *q, FastllmNaiveKV k, const int *indices,
+template <typename Length = int, typename Count = int, typename KV = FastllmNaiveKV>
+__global__ void AttentionScores(const BF16 *q, KV k, const int *indices,
                                 float *scores, int heads, int kvHeads, int dim,
                                 int keyStride, Length liveKeys, Count liveCount, int past, int window, bool causal) {
     int count = liveCount;
@@ -6170,6 +6171,58 @@ void FastllmCudaNaiveBatchIndexerAttention(const std::vector<FastllmNaivePrefill
     NaiveBatchAttention(items, sink, heads, kvHeads, dim, valueDim, &scratch);
 }
 
+namespace fastllm::ernie55 {
+namespace {
+struct BoundKV {
+    void *const *address;
+    __device__ const BF16 *Row(int token, int stride) const {
+        return static_cast<const BF16 *>(*address) + size_t(token) * stride;
+    }
+};
+// A CTA reads 64 selected V rows with a coalesced load across channels.
+constexpr int ErnieValueTile = 64;
+__global__ void SelectedValues(BoundKV values, const int *ids, const float *weights, float *partials, int heads) {
+    constexpr int count = 2176, dim = 256;
+    const int h = blockIdx.x, part = blockIdx.y, d = threadIdx.x;
+    __shared__ int rows[ErnieValueTile];
+    __shared__ float prob[ErnieValueTile];
+    if (d < ErnieValueTile) {
+        int slot = part * ErnieValueTile + d;
+        rows[d] = ids[slot];
+        prob[d] = weights[h * count + slot];
+    }
+    __syncthreads();
+    float sum = 0;
+    for (int i = 0; i < ErnieValueTile; ++i)
+        if (rows[i] >= 0)
+            sum = fmaf(prob[i], float(values.Row(rows[i], heads * dim)[h * dim + d]), sum);
+    partials[(part * heads + h) * dim + d] = sum;
+}
+__global__ void MergeSelectedValues(const float *partials, BF16 *out, int heads) {
+    int column = blockIdx.x * 256 + threadIdx.x;
+    float sum = 0;
+    for (int i = 0; i < 2176 / ErnieValueTile; ++i)
+        sum += partials[i * heads * 256 + column];
+    out[column] = __float2bfloat16_rn(sum);
+}
+} // namespace
+void GraphSelectedAttention(const GraphStep *step, int layer, const Data &q, const Data &sink,
+                            const Data &selected, Data &scores, Data &output) {
+    constexpr int count = 2176, dim = 256;
+    int heads = q.dims[1];
+    auto *indices = static_cast<const int *>(selected.cudaData);
+    auto *prob = static_cast<float *>(scores.cudaData);
+    auto *ptr = step->layers[layer].ptr;
+    AttentionScores<<<dim3(heads, 1, count / 64), 256>>>(
+        (const BF16 *)q.cudaData, BoundKV{ptr}, indices, prob, heads, heads, dim,
+        heads * dim, DecodeKeys{&step->length, 0}, count, 0, 0, false);
+    AttentionSoftmax<<<heads, 256>>>(prob, (const float *)sink.cudaData, heads, count);
+    auto *partials = prob + heads * count;
+    SelectedValues<<<dim3(heads, count / ErnieValueTile), dim>>>(BoundKV{ptr + 1}, indices, prob, partials, heads);
+    MergeSelectedValues<<<heads, dim>>>(partials, (BF16 *)output.cudaData, heads);
+}
+} // namespace fastllm::ernie55
+
 void FastllmCudaNaiveAttention(const fastllm::Data &query, const fastllm::Data &key,
                               const fastllm::Data &value, const fastllm::Data &indices,
                               const fastllm::Data &sink, int heads, int kvHeads,
@@ -7544,6 +7597,17 @@ void LaunchDecodeIndexerTopK(const unsigned *scores, DecodeKeys keys, naive_topk
     }
 }
 }
+
+namespace fastllm::ernie55 {
+size_t HistoryTopKWorkspaceBytes() {
+    return DecodeTopKBlocks() > 0 ? sizeof(naive_topk::Workspace) : 0;
+}
+HistoryCandidates CompactHistoryTopK(const unsigned *scores, const int *parallelCount, void *workspace) {
+    auto *w = static_cast<naive_topk::Workspace *>(workspace);
+    LaunchDecodeIndexerTopK(scores, {parallelCount, 0}, w);
+    return {w->candidates.keys, &w->state.prefix, w->candidates.positions, &w->state.selected, &w->state.uniform};
+}
+} // namespace fastllm::ernie55
 
 void FastllmCudaNaiveDecodeIndexer(const fastllm::Data &query,
         const fastllm::Data &weights, const fastllm::Data &packedKeys,
