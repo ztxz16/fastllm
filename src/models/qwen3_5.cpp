@@ -13009,6 +13009,9 @@ namespace fastllm {
                                         precomputedHiddenStates)) {
             return;
         }
+        // Eager operands belong to this forward. Registering each distinct
+        // peer pointer tuple would retain device tables until TP teardown.
+        TransientAllReduceInputs transientInputs(tensorParallel && mtpVerifyGraphDeviceState == nullptr);
         if (precomputedHiddenStates != nullptr) {
             hiddenStatesPtr = requireLocal(*precomputedHiddenStates, "precomputedHiddenStates");
         } else {
@@ -32704,6 +32707,7 @@ namespace fastllm {
         threadTpWorkerGroup.RunWithCaller(
             devices,
             [&](int rank) {
+                TransientAllReduceInputs transientInputs(true);
                 const int gpu = devices[rank];
                 FastllmCudaSetDevice(gpu);
                 Qwen35ScopedGenericExecutor localExecutor("cuda:" + std::to_string(gpu));
