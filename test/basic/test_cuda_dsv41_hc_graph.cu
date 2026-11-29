@@ -1,7 +1,9 @@
 #include "fastllm.h"
 #include "utils.h"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "devices/cuda/fastllm-v41-decode.cuh"
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cmath>
@@ -49,6 +51,60 @@ __global__ void Consume(const float *p, const float *post, const float *c, const
     if (i < 5120)
         out[i] = (mid[i] + p[i % 4]) + post[i % 4] + c[i % 16];
 }
+
+static void CheckOpaqueFallback() {
+    // Loading through the driver gives this kernel no host-side runtime symbol.
+    const char *ptx = ".version 5.0\n.target sm_50\n.address_size 64\n"
+        ".visible .entry write_result(.param .u64 dest) { .reg .u64 p; .reg .u32 v; "
+        "ld.param.u64 p, [dest]; mov.u32 v, 42; st.global.u32 [p], v; ret; }";
+    float *scratch = nullptr;
+    Check(cudaMalloc(&scratch, 32 * sizeof(float)));
+    CUmodule module{};
+    CUfunction function{};
+    CUgraph child{};
+    CUgraphNode node{};
+    Require(cuModuleLoadData(&module, ptx) == CUDA_SUCCESS &&
+            cuModuleGetFunction(&function, module, "write_result") == CUDA_SUCCESS, "driver kernel");
+    void *args[] = {&scratch};
+    CUDA_KERNEL_NODE_PARAMS params{};
+    params.func = function;
+    params.gridDimX = params.gridDimY = params.gridDimZ = 1;
+    params.blockDimX = params.blockDimY = params.blockDimZ = 1;
+    params.kernelParams = args;
+    Require(cuGraphCreate(&child, 0) == CUDA_SUCCESS &&
+            cuGraphAddKernelNode(&node, child, nullptr, 0, &params) == CUDA_SUCCESS, "driver graph");
+    cudaGraphExec_t childExec = nullptr;
+    Check(cudaGraphInstantiate(&childExec, child, nullptr, nullptr, 0));
+    const void *parts[] = {child, child};
+    int start = 0, join = 1;
+    void *graph = nullptr, *exec = nullptr;
+    auto checkFallback = [&](cudaError_t expected) {
+        Require(!FastllmCudaV41ComposeHcGraph(parts, 2, &start, &join, 1, scratch, &graph, &exec) &&
+                !graph && !exec, "opaque graph fallback");
+        Require(cudaPeekAtLastError() == expected, "HC composition changed CUDA error state");
+        Require(!FastllmCudaV41CloneSingleAttentionMix(child, scratch), "opaque single attention mix");
+        Require(cudaPeekAtLastError() == expected, "attention mix clone changed CUDA error state");
+        Require(!FastllmCudaMtpRebindTargetDistribution(child, childExec, scratch), "opaque logits rebind");
+        Require(cudaPeekAtLastError() == expected, "logits rebind changed CUDA error state");
+    };
+    checkFallback(cudaSuccess);
+    Require(cudaSetDevice(-1) == cudaErrorInvalidDevice, "set prior error");
+    checkFallback(cudaErrorInvalidDevice);
+    cudaGetLastError(); // Clear the error injected by this test before replay.
+    Require(FastllmCudaGraphCompose(parts, 2, &graph, &exec), "compose original graph");
+    Check(cudaMemset(scratch, 0, sizeof(int)));
+    Require(FastllmCudaGraphLaunch(exec), "replay original graph");
+    Check(cudaDeviceSynchronize());
+    int result = 0;
+    Check(cudaMemcpy(&result, scratch, sizeof(result), cudaMemcpyDeviceToHost));
+    Require(result == 42, "driver node did not run");
+    FastllmCudaGraphExecDestroy(exec);
+    FastllmCudaGraphDestroy(graph);
+    Check(cudaGraphExecDestroy(childExec));
+    Require(cuGraphDestroy(child) == CUDA_SUCCESS && cuModuleUnload(module) == CUDA_SUCCESS, "driver cleanup");
+    Check(cudaFree(scratch));
+}
+
 int main() {
     try {
         int devices = 0;
@@ -58,11 +114,12 @@ int main() {
         }
         cudaDeviceProp prop{};
         Check(cudaGetDeviceProperties(&prop, 0));
-        if (prop.major != 12 || prop.minor != 0) {
-            std::puts("FASTLLM_TEST_SKIP_NO_DEVICE: mHC graph optimization requires SM120");
-            return 77;
-        }
         FastllmCudaSetDevice(0);
+        CheckOpaqueFallback();
+        if (prop.major != 12 || prop.minor != 0) {
+            std::puts("HC_GRAPH_PASS opaque graph fallback");
+            return 0;
+        }
         int comparisons = 0;
         for (bool quant : {false, true}) {
             Data x(BFLOAT16, {1, 1, 4, 5120}), fn(FLOAT32, {24, 20480}), prev(FLOAT32, {1, 1, 4}),

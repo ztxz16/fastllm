@@ -1,6 +1,16 @@
 #pragma once
 #include <cuda_runtime.h>
 
+// Callers check for a pending CUDA error before scanning the graph. A driver-loaded
+// kernel can replay without a runtime host symbol. Clear just that lookup error
+// so the caller can fall back to the original graph.
+inline bool FastllmCudaGraphInspectKernel(cudaGraphNode_t node, cudaKernelNodeParams &params) {
+    const cudaError_t status = cudaGraphKernelNodeGetParams(node, &params);
+    if (status == cudaErrorInvalidDeviceFunction)
+        cudaGetLastError();
+    return status == cudaSuccess;
+}
+
 // CUDA 13 adds an edge metadata argument to the ordinary graph APIs.
 inline cudaError_t FastllmCudaGraphNodeGetDependencies(cudaGraphNode_t node,
         cudaGraphNode_t *dependencies, size_t *count) {
