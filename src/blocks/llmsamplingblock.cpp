@@ -1,8 +1,10 @@
 #include "baseblock.h"
 #include "models/basellm.h"
 
-#include <cstdlib>
 #include <algorithm>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -14,11 +16,95 @@
 
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "utils/cuda_row_sampling.h"
 #include "devices/cuda/fastllm-cuda-sampling.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
 
 namespace fastllm {
+#ifdef USE_CUDA
+    void SampleCudaLogitsRows(Data &logits, const GenerationConfig *configs, int rows,
+                             const LastTokensUnit *histories, int historyCount, int *tokens) {
+        const int vocab = logits.dims.back();
+        std::vector<float> temperatures(rows), topPs(rows);
+        std::vector<int> topKs(rows, vocab);
+        for (int row = 0; row < rows; ++row) {
+            temperatures[row] = configs[row].top_k <= 1 ? 1.0f : configs[row].temperature;
+            topPs[row] = configs[row].top_p;
+            topKs[row] = std::max(1, configs[row].top_k);
+        }
+        // Combine explicit allow-lists with grammar masks before GPU selection.
+        // An empty standalone allow-list intersection keeps the established
+        // unconstrained fallback; an impossible grammar remains an error.
+        std::vector<GenerationConfig> masked(configs, configs + rows);
+        for (int row = 0; row < rows; ++row) if (!configs[row].tool_call_allowed_token_ids.empty()) {
+            auto mask = std::make_shared<std::vector<uint32_t>>((vocab + 31) / 32, 0);
+            bool any = false;
+            for (int id : configs[row].tool_call_allowed_token_ids)
+                if (id >= 0 && id < vocab && configs[row].AllowsToolToken(id)) {
+                    (*mask)[id / 32] |= uint32_t(1) << (id % 32); any = true;
+                }
+            AssertInFastLLM(any || !configs[row].tool_call_token_mask, "Empty tool grammar sampling support.");
+            if (any) masked[row].tool_call_token_mask = std::move(mask);
+        }
+        ApplyToolTokenMasks(logits, masked);
+        std::vector<std::vector<std::pair<int, float>>> penalties(rows);
+        size_t maxPenalty = 0;
+        for (int row = 0; row < historyCount; ++row) {
+            if (std::abs(configs[row].repeat_penalty - 1.0f) <= 1e-8f) continue;
+            std::map<int, int> counts;
+            for (int id : histories[row].tokenSet) if (id >= 0 && id < vocab) ++counts[id];
+            for (auto entry : counts) penalties[row].push_back({entry.first,
+                std::pow(configs[row].repeat_penalty, configs[row].last_n <= 0 ? 1 : entry.second)});
+            maxPenalty = std::max(maxPenalty, penalties[row].size());
+        }
+        if (maxPenalty) {
+            // Reuse GPU buffers; only small request parameters cross from the CPU.
+            struct Workspace { Data probs, params, output, floatOutput, topK; };
+            static thread_local std::map<int, Workspace> workspaces;
+            const int device = logits.dataDeviceIds.front(); FastllmCudaSetDevice(device);
+            auto &w = workspaces[device];
+            const size_t fields = size_t(rows) * (3 + 2 * maxPenalty);
+            AssertInFastLLM(fields <= INT_MAX, "Sampling parameter buffer too large.");
+            auto prepare = [&](Data &data, DataType type, std::vector<int> dims) {
+                data.dataType = type; data.UpdateUnitSize(); data.Resize(dims);
+                data.ToDevice(CUDA, {device}, false); data.Allocate();
+            };
+            prepare(w.probs, FLOAT32, {rows, vocab}); prepare(w.params, INT32, {int(fields)});
+            prepare(w.output, INT32, {rows}); prepare(w.floatOutput, FLOAT32, {rows});
+            prepare(w.topK, INT8, {int(FastllmCudaTopKFirstSamplingWorkspaceBytes(rows))});
+            std::vector<uint32_t> params(fields, 0);
+            std::memcpy(params.data(), temperatures.data(), rows * sizeof(float));
+            std::memcpy(params.data() + rows, topKs.data(), rows * sizeof(int));
+            std::memcpy(params.data() + 2 * rows, topPs.data(), rows * sizeof(float));
+            int *ids = (int *)(params.data() + 3 * rows);
+            float *factors = (float *)(ids + rows * maxPenalty);
+            std::fill(ids, ids + rows * maxPenalty, -1);
+            std::fill(factors, factors + rows * maxPenalty, 1.f);
+            for (int row = 0; row < rows; ++row) for (size_t j = 0; j < penalties[row].size(); ++j) {
+                ids[row * maxPenalty + j] = penalties[row][j].first;
+                factors[row * maxPenalty + j] = penalties[row][j].second;
+            }
+            FastllmCudaCopyFromHostToDevice(w.params.cudaData, params.data(), fields * sizeof(uint32_t));
+            auto *gpu = (uint32_t *)w.params.cudaData;
+            AssertInFastLLM(FastllmCudaTopKFirstSamplingToDeviceWithRng((float *)logits.cudaData,
+                (float *)w.probs.cudaData, (float *)gpu, (int *)gpu + rows, (float *)gpu + 2 * rows,
+                (int *)gpu + 3 * rows, (float *)gpu + 3 * rows + rows * maxPenalty, int(maxPenalty),
+                (int *)w.output.cudaData, (float *)w.floatOutput.cudaData, rows, vocab,
+                nullptr, nullptr, w.topK.cudaData, w.topK.GetBytes()), "GPU penalized sampling failed.");
+            FastllmCudaCopyFromDeviceToHost(tokens, w.output.cudaData, rows * sizeof(int));
+        } else {
+            AssertInFastLLM(FastllmCudaTopKFirstSampling((float *)logits.cudaData,
+                temperatures.data(), topKs.data(), topPs.data(), tokens, rows, vocab),
+                "CUDA top-p sampling failed.");
+        }
+        for (int row = 0; row < rows; ++row) {
+            if (masked[row].tool_call_token_mask)
+                AssertInFastLLM(masked[row].AllowsToolToken(tokens[row]), "Empty tool grammar sampling support.");
+        }
+    }
+#endif
+
     namespace {
         static bool NeedRepeatPenalty(const GenerationConfig &config) {
             float diff = config.repeat_penalty - 1.0f;

@@ -1,5 +1,4 @@
 #include "utils/decode_graph.h"
-#include <cstring>
 #include "naive_n05_flash.h"
 #include "naive_n05_tp.h"
 #include "naive_n05_parallel.h"
@@ -19,6 +18,7 @@
 #include "devices/multicuda/fastllm-naive-verify.h"
 #endif
 #ifdef USE_CUDA
+#include "utils/cuda_row_sampling.h"
 #include "devices/multicuda/fastllm-naive-experts.h"
 #include "naive_n05_indexer_tp.h"
 #include "devices/multicuda/fastllm-naive-context-indexer.h"
@@ -3136,85 +3136,6 @@ bool NaiveN05FlashModel::SupportsCudaRejectionSampling(const GenerationConfig &c
     return config.top_k > 1 && GetLogitsOptions(config, false).cudaSampling;
 }
 
-#ifdef USE_CUDA
-static void SampleNaiveCudaRows(Data &logits, const GenerationConfig *configs, int rows,
-                                const LastTokensManager *lastTokens, int firstRow, int *tokens) {
-    const int vocab = logits.dims.back();
-    std::vector<float> temperatures(rows), topPs(rows);
-    std::vector<int> topKs(rows, vocab);
-    for (int row = 0; row < rows; ++row) {
-        temperatures[row] = configs[row].top_k <= 1 ? 1.0f : configs[row].temperature;
-        topPs[row] = configs[row].top_p;
-        topKs[row] = std::max(1, configs[row].top_k);
-    }
-    // Combine explicit allow-lists with grammar masks before GPU selection.
-    // An empty standalone allow-list intersection keeps the established
-    // unconstrained fallback; an impossible grammar remains an error.
-    std::vector<GenerationConfig> masked(configs, configs + rows);
-    for (int row = 0; row < rows; ++row) if (!configs[row].tool_call_allowed_token_ids.empty()) {
-        auto mask = std::make_shared<std::vector<uint32_t>>((vocab + 31) / 32, 0);
-        bool any = false;
-        for (int id : configs[row].tool_call_allowed_token_ids)
-            if (id >= 0 && id < vocab && configs[row].AllowsToolToken(id)) {
-                (*mask)[id / 32] |= uint32_t(1) << (id % 32); any = true;
-            }
-        AssertInFastLLM(any || !configs[row].tool_call_token_mask, "Empty tool grammar sampling support.");
-        if (any) masked[row].tool_call_token_mask = std::move(mask);
-    }
-    ApplyToolTokenMasks(logits, masked);
-    std::vector<std::vector<std::pair<int, float>>> penalties(rows);
-    size_t maxPenalty = 0;
-    if (lastTokens) for (int row = 0; row < rows && firstRow + row < (int)lastTokens->units.size(); ++row) {
-        if (std::abs(configs[row].repeat_penalty - 1.0f) <= 1e-8f) continue;
-        std::map<int, int> counts;
-        for (int id : lastTokens->units[firstRow + row].tokenSet) if (id >= 0 && id < vocab) ++counts[id];
-        for (auto entry : counts) penalties[row].push_back({entry.first,
-            std::pow(configs[row].repeat_penalty, configs[row].last_n <= 0 ? 1 : entry.second)});
-        maxPenalty = std::max(maxPenalty, penalties[row].size());
-    }
-    if (maxPenalty) {
-        // Reuse GPU buffers; only small request parameters cross from the CPU.
-        struct Workspace { Data probs, params, output, floatOutput, topK; };
-        static thread_local std::map<int, Workspace> workspaces;
-        const int device = logits.dataDeviceIds.front(); FastllmCudaSetDevice(device);
-        auto &w = workspaces[device];
-        const size_t fields = size_t(rows) * (3 + 2 * maxPenalty);
-        AssertInFastLLM(fields <= INT_MAX, "Sampling parameter buffer too large.");
-        auto prepare = [&](Data &data, DataType type, std::vector<int> dims) {
-            data.dataType = type; data.UpdateUnitSize(); data.Resize(dims);
-            data.ToDevice(CUDA, {device}, false); data.Allocate();
-        };
-        prepare(w.probs, FLOAT32, {rows, vocab}); prepare(w.params, INT32, {int(fields)});
-        prepare(w.output, INT32, {rows}); prepare(w.floatOutput, FLOAT32, {rows});
-        prepare(w.topK, INT8, {int(FastllmCudaTopKFirstSamplingWorkspaceBytes(rows))});
-        std::vector<uint32_t> params(fields, 0);
-        std::memcpy(params.data(), temperatures.data(), rows * sizeof(float));
-        std::memcpy(params.data() + rows, topKs.data(), rows * sizeof(int));
-        std::memcpy(params.data() + 2 * rows, topPs.data(), rows * sizeof(float));
-        int *ids = (int *)(params.data() + 3 * rows);
-        float *factors = (float *)(ids + rows * maxPenalty);
-        std::fill(ids, ids + rows * maxPenalty, -1);
-        std::fill(factors, factors + rows * maxPenalty, 1.f);
-        for (int row = 0; row < rows; ++row) for (size_t j = 0; j < penalties[row].size(); ++j) {
-            ids[row * maxPenalty + j] = penalties[row][j].first;
-            factors[row * maxPenalty + j] = penalties[row][j].second;
-        }
-        FastllmCudaCopyFromHostToDevice(w.params.cudaData, params.data(), fields * sizeof(uint32_t));
-        auto *gpu = (uint32_t *)w.params.cudaData;
-        AssertInFastLLM(FastllmCudaTopKFirstSamplingToDeviceWithRng((float *)logits.cudaData,
-            (float *)w.probs.cudaData, (float *)gpu, (int *)gpu + rows, (float *)gpu + 2 * rows,
-            (int *)gpu + 3 * rows, (float *)gpu + 3 * rows + rows * maxPenalty, int(maxPenalty),
-            (int *)w.output.cudaData, (float *)w.floatOutput.cudaData, rows, vocab,
-            nullptr, nullptr, w.topK.cudaData, w.topK.GetBytes()), "GPU penalized sampling failed.");
-        FastllmCudaCopyFromDeviceToHost(tokens, w.output.cudaData, rows * sizeof(int));
-        return;
-    }
-    AssertInFastLLM(FastllmCudaTopKFirstSampling((float *)logits.cudaData,
-        temperatures.data(), topKs.data(), topPs.data(), tokens, rows, vocab),
-        "Naive CUDA top-p sampling failed.");
-}
-#endif
-
 std::vector<int> NaiveN05FlashModel::SampleCudaLogits(
         Data &logits, const std::vector<GenerationConfig> &configs, const LastTokensManager *lastTokens) {
 #ifdef USE_CUDA
@@ -3234,7 +3155,11 @@ std::vector<int> NaiveN05FlashModel::SampleCudaLogits(
         Data view;
         view.FakeFrom(logits, size_t(first) * vocab * sizeof(float));
         view.Resize({end - first, vocab});
-        SampleNaiveCudaRows(view, configs.data() + first, end - first, lastTokens, first, tokens.data() + first);
+        const int historyEnd = lastTokens ? std::min(end, int(lastTokens->units.size())) : 0;
+        const int historyCount = std::max(0, historyEnd - first);
+        SampleCudaLogitsRows(view, configs.data() + first, end - first,
+                             historyCount ? lastTokens->units.data() + first : nullptr, historyCount,
+                             tokens.data() + first);
         first = end;
     }
     return tokens;
