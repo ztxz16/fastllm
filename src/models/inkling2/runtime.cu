@@ -604,8 +604,16 @@ class Decoder final : public Runtime {
         const size_t bytes = FastllmCudaQ8ProjectionScratchBytes(x.rows, x.cols);
         Buffer<uint8_t> scratch(bytes);
         const auto stride = w.GetBytes() / w.dims[0];
-        FastllmCudaProjectQ8_0(input.p, static_cast<const uint8_t *>(w.cudaData) + offset * stride,
-                               dst, scratch.p, x.rows, x.cols, out.cols);
+        const void *weight = static_cast<const uint8_t *>(w.cudaData) + offset * stride;
+        bool projected = false;
+#if !defined(USE_ROCM)
+        if constexpr (std::is_same_v<U, __nv_bfloat16>) {
+            if (experts.cache && !DecodeGraphScratch::active && cap == 0.f)
+                projected = FastllmCudaTryQ8ProjectionForBF16(input.p, weight, dst, scratch.p,
+                                                             x.rows, x.cols, out.cols);
+        }
+#endif
+        if (!projected) FastllmCudaProjectQ8_0(input.p, weight, dst, scratch.p, x.rows, x.cols, out.cols);
         if (cap > 0.f) {
             const size_t n = size_t(out.rows) * out.cols;
             softcap<<<(n + 255) / 256, 256, 0, cudaStreamPerThread>>>(dst, dst, n, cap);

@@ -51,6 +51,9 @@ void Register(const Family *family);
 int Select(const Call &call);
 bool NeedsPreparation(const Signature &signature);
 bool CandidateAllowed(const char *id);
+// Returns the backend default outside tuning, the reference when bypassed or denied,
+// and -1 when the active policy should benchmark this family.
+int UntunedChoice(const Family &family, int backendDefault);
 bool Configure(const std::string &json, std::string &error);
 void Freeze();
 std::string Report();

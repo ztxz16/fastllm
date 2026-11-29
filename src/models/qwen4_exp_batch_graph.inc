@@ -9,22 +9,101 @@ struct Qwen4ExpModel::BatchGraph {
         int previous = 0, rows = 0, validRows = 0, width = 0;
     };
     struct Layer {
-        Data input, injection, output, afterAttention, residual, readInput, readInjection;
+        Data input, injection, output, afterAttention, residual, readInput, readInjection, pagedQsaMeta;
         MoEPrepared moe;
     };
     int device = -1, firstLayer = 0, endLayer = 0;
     std::vector<uint64_t> signature;
     std::vector<std::unique_ptr<Request>> requests;
     std::map<int, Layer> layers;
-    Data hidden, logits, finalHidden, embeddings;
+    Data hidden, logits, finalHidden, embeddings, pleEmbeddings;
+    Data samplingScratch, samplingTopK;
+    PinnedInputStaging pleUpload, decodeUpload;
+    static constexpr int packetWords = 1 + FastllmQwen4PagedDecodeMeta::words;
+    std::vector<int32_t> stagedNextInputs;
+
+    static void FillDecodeMeta(int32_t *meta, bool paged, int previous, int rows, int budget, int ratio) {
+        if (paged) {
+            const auto params = FastllmQwen4PagedDecodeMeta::ForToken(previous, budget, ratio);
+            std::memcpy(meta, &params, sizeof(params));
+        } else {
+            meta[0] = previous;
+            meta[1] = rows;
+        }
+    }
+
+    void StageNextInputs(const std::vector<ForwardState*> &frames, int budget, int ratio) {
+        if (decodeUpload.device < 0) return;
+        stagedNextInputs.assign(requests.size()*packetWords, 0);
+        for (size_t i = 0; i < frames.size(); ++i) {
+            const auto &position = frames[i]->work->positionIds;
+            if (position.dataDevice != CPU || !position.cpuData || position.multiDeviceData) {
+                stagedNextInputs.clear();
+                return;
+            }
+            const auto &a = *requests[i];
+            const float nextPosition = *reinterpret_cast<const float*>(position.cpuData) + 1.f;
+            auto *packet = stagedNextInputs.data() + i*packetWords;
+            std::memcpy(packet, &nextPosition, sizeof(nextPosition));
+            FillDecodeMeta(packet+1, a.attention.decodeMeta.Count(0) == FastllmQwen4PagedDecodeMeta::words,
+                           a.previous+1, 1, budget, ratio);
+        }
+        // Same stream as the graph and its host-mirror transfers. Only scratch
+        // is updated: EOS, cancellation or another batch commits no extra KV.
+        decodeUpload.Upload(decodeUpload.storage, stagedNextInputs.data(), stagedNextInputs.size()*sizeof(int32_t));
+    }
+    // The graph owns the preview, never the request. A later wave with
+    // different tokens or a rolled-back history just fills pleEmbeddings anew.
+    PinnedInputStaging rawPle;
+    std::vector<std::array<int,3>> nextPleKeys;
+
+    static std::array<int,3> PleKey(const RequestState &state, int token, int eos) {
+        return {token, state.previousToken1 < 0 ? eos : state.previousToken1,
+                       state.previousToken2 < 0 ? eos : state.previousToken2};
+    }
+
+    void StageSampledPLE(Qwen4ExpModel &model, const std::vector<ForwardState*> &frames) {
+        if (model.threadTpRank != 0 || !complete || !pleEmbeddings.cudaData ||
+            frames.empty() || !frames.front()->work->batchSampledToken ||
+            int64_t(model.ngramHeads)*model.ngramHeadDim != model.pleEmbedDim) return;
+        std::vector<std::array<int,3>> keys;
+        keys.reserve(frames.size());
+        for (const auto *frame : frames) {
+            const auto &f = *frame->work;
+            if (!f.batchSampledToken || *f.batchSampledToken < 0) return;
+            keys.push_back(PleKey(*f.requestState, *f.batchSampledToken, model.eosToken));
+        }
+        if (!model.StagePackedPLE(keys, rawPle, pleEmbeddings, pleEmbeddings.dims, device)) return;
+        nextPleKeys.swap(keys);
+    }
+
+    bool ConsumeSampledPLE(const std::vector<ForwardState*> &frames, int eos) {
+        std::vector<std::array<int,3>> keys;
+        keys.swap(nextPleKeys);
+        if (keys.size() != frames.size()) return false;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto &f = *frames[i]->work;
+            if (keys[i] != PleKey(*f.requestState, f.hostInputTokens->front(), eos)) return false;
+        }
+        for (size_t i = 0; i < keys.size(); ++i) {
+            auto &s = *frames[i]->work->requestState;
+            s.processedTokens.push_back(keys[i][0]);
+            AdvancePLEHistory(keys[i][0], eos, keys[i][1], keys[i][2]);
+            s.previousToken1 = keys[i][1];
+            s.previousToken2 = keys[i][2];
+        }
+        return true;
+    }
     MtpDraftCudaGraphState recorder;
     HybridMoeGraph complete;
     std::vector<const void*> children;
     std::vector<void*> handles;
-    bool ready = true;
+    bool ready = true, changed = false;
+    Qwen4ExpModel *tpModel = nullptr;
     ~BatchGraph() { Reset(); }
     void Reset() {
         complete.Reset();
+        stagedNextInputs.clear(); nextPleKeys.clear();
         for (void *h : handles) FastllmCudaReleaseNativeMoeFullGraph(h);
         handles.clear(); children.clear();
         recorder.Reset(device);
@@ -32,7 +111,7 @@ struct Qwen4ExpModel::BatchGraph {
     void Begin() { children.clear(); ready = true; }
     template<class F> void Dense(int key, F &&body) {
         auto &segment = recorder.segments[key];
-        recorder.RunPrefix(segment, body, true);
+        recorder.RunPrefix(segment, body, true, tpModel);
         ready &= segment.captured;
         if (segment.captured) children.push_back(segment.graph);
     }
@@ -73,11 +152,13 @@ struct Qwen4ExpModel::BatchGraph {
         layer.output.Reshape({1, layer.input.dims[1], m.embed_dim});
     }
     void Route(Qwen4ExpModel &m, const MoEExecutionPlan &plan, Layer &layer) {
+#ifndef USE_ROCM
         if (!FastllmCudaCanRunMoeHybrid(plan.weights->data(), plan.weights->size())) return;
         Data x, logits;
         x.FakeFrom(layer.input, 0); x.Resize({layer.input.dims[1], m.embed_dim});
         Linear(x, m.weight[plan.mlpPrefix + "gate.weight"], Data(), logits);
         ToDataType(logits, FLOAT32); m.SelectMoEExperts(logits, layer.moe.index, layer.moe.score);
+#endif
     }
     void Join(Layer &layer) {
         if (!layer.moe.result.sharedOutput.dims.empty()) {
@@ -86,7 +167,9 @@ struct Qwen4ExpModel::BatchGraph {
         }
     }
     void Seal(const char *phase, int rows) {
-        if (ready && complete.Compose(children, std::move(handles)))
+        bool sealed = ready && complete.Compose(children, std::move(handles));
+        if (tpModel && !tpModel->ThreadTpAllTrue(sealed)) { complete.Reset(); sealed = false; }
+        if (sealed)
             std::fprintf(stderr, "[Fastllm] Qwen cross-request %s full graph ready: requests=%zu rows=%d cuda:%d.\n",
                 phase, requests.size(), rows, device);
         for (void *h : handles) FastllmCudaReleaseNativeMoeFullGraph(h);

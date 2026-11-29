@@ -266,10 +266,35 @@ static void RunFusedOutput(int batch, int keyHeads, int valueHeads,
                 FastllmCudaGetDevice(), batch, keyHeads, valueHeads, tiled, graph);
 }
 
+static void CheckChunkOutput(int sequence, int padded) {
+    constexpr int batch = 2, heads = 5, dim = 128;
+    std::vector<float> core(batch * heads * padded * dim), gates(batch * sequence * heads * dim),
+        ordered(gates.size()), w(dim);
+    for (size_t i = 0; i < core.size(); ++i) core[i] = std::sin(i * .0129);
+    for (size_t i = 0; i < gates.size(); ++i) gates[i] = std::cos(i * .913) * 6;
+    for (int i = 0; i < dim; ++i) w[i] = std::sin(i * .27);
+    for (int b = 0; b < batch; ++b)
+        for (int t = 0; t < sequence; ++t)
+            for (int h = 0; h < heads; ++h)
+                std::copy_n(core.data() + ((b * heads + h) * padded + t) * dim, dim,
+                    ordered.data() + ((b * sequence + t) * heads + h) * dim);
+    Data x(FLOAT16), z(FLOAT16), weight(FLOAT32), ref(FLOAT16), out;
+    Init(x, {batch, heads, padded, dim}, core);
+    Init(z, {batch, sequence, heads, dim}, gates);
+    Init(ref, z.dims, ordered);
+    Init(weight, {dim}, w);
+    Require(FastllmCudaRMSNorm(ref, weight, ref, 1e-6f) &&
+            FastllmCudaSigmoidMulTo(ref, z), "reference chunk gate failed");
+    Require(FastllmCudaQwen4TryGdnChunkOutput(x, z, weight, out, 1e-6f), "chunk gate declined");
+    Require(out.dims == ref.dims && ReadHalf(out) == ReadHalf(ref), "chunk output mismatch");
+}
+
 int main() {
     try {
         if (FastllmCudaGetDeviceCount() < 1) return 77;
         FastllmCudaSetDevice(0); SetThreads(2);
+        CheckChunkOutput(64, 64);
+        CheckChunkOutput(67, 128);
         for (DataType dtype : {FLOAT32, FLOAT16, BFLOAT16})
             for (bool outOfPlace : {false, true})
                 for (int sequence : {1, 2, 3, 5, 9, 17, 33})

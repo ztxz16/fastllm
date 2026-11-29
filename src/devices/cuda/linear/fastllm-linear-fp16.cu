@@ -3,13 +3,17 @@
 //
 
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-conv.cuh"
 #include "fastllm.h"
+#include "utils.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "fastllm-kernel-benchmark.cuh"
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 #include "fastllm-bf16-lt.cuh"
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <vector>
 
@@ -816,11 +820,15 @@ __global__ void FastllmGemvFp16Fp16AddToNoBiasKernel2MultiRow(half *A, half *B, 
 }
 
 template <int THREAD_PER_BLOCK, int PART, int FIXED_INPUT_SIZE = 0,
-          bool EXTRA_GATE = false, bool GATED = false>
+          bool EXTRA_GATE = false, bool GATED = false, bool ROW_TILES = false>
 __global__ void FastllmGemvFp32Fp16Kernel2MultiRow(
         float *A, half *B, float *C, float *bias, int m, int k,
         const half *gateWeight = nullptr, float *gateOutput = nullptr,
         const float *outputGate = nullptr) {
+    if constexpr (ROW_TILES) {
+        A += size_t(blockIdx.y) * PART * m;
+        C += size_t(blockIdx.y) * PART * k;
+    }
     __shared__ float sdata[PART][THREAD_PER_BLOCK];
     unsigned int tid = threadIdx.x;
     const half zero = __float2half_rn(0.0);
@@ -1419,6 +1427,37 @@ static void LaunchFastllmGemmFp32Fp16SmallRows(
     }
 }
 
+// A tile reuses each FP16 weight across independent FP32 rows. Keep the
+// single-row FP32 reduction tree (including its compensation) for each dot.
+bool FastllmCudaFp32Fp16IndependentRows(const fastllm::Data &input, const fastllm::Data &weight,
+        fastllm::Data &output) {
+    using namespace fastllm;
+    if (input.dims.empty() || weight.dims.size() != 2 || input.dims.back() != weight.dims[1] ||
+        input.dataType != FLOAT32 || weight.dataType != FLOAT16 || output.dataType != FLOAT32 ||
+        input.dataDevice != CUDA || weight.dataDevice != CUDA || output.dataDevice != CUDA ||
+        !input.cudaData || !weight.cudaData || !output.cudaData) return false;
+    const int m = weight.dims[1], k = weight.dims[0];
+    if (m <= 512 || m == 640 || k <= 0 || input.Count(0)/m > INT_MAX) return false;
+    const int rows = input.Count(0) / m;
+    if (rows < 1 || output.Count(0) != size_t(rows)*k) return false;
+    for (int first = 0; first < rows;) {
+        const int tileRows = rows-first >= 4 ? 4 : 1;
+        const int blocks = std::min((rows-first) / tileRows, 65535);
+        auto launch = [&](auto tile) {
+            constexpr int part = decltype(tile)::value;
+            FastllmGemvFp32Fp16Kernel2MultiRow<256,part,0,false,false,true>
+                <<<dim3(k,blocks),256,0,cudaStreamPerThread>>>(
+                    static_cast<float*>(input.cudaData)+size_t(first)*m, static_cast<half*>(weight.cudaData),
+                    static_cast<float*>(output.cudaData)+size_t(first)*k,nullptr,m,k);
+        };
+        if (tileRows == 4) launch(std::integral_constant<int,4>{});
+        else launch(std::integral_constant<int,1>{});
+        if (cudaGetLastError() != cudaSuccess) return false;
+        first += blocks*tileRows;
+    }
+    return true;
+}
+
 void LaunchFastllmGemmFp32Fp16(float *input, half *weight, float *output, float *bias, int n, int m, int k) {
     switch (n) {
         case 1: LaunchFastllmGemmFp32Fp16SmallRows<1>(input, weight, output, bias, m, k); break;
@@ -1547,6 +1586,131 @@ bool FastllmCudaQwen4SharedExpert(
 #undef LAUNCH_DOWN
     return true;
 }
+
+#ifndef USE_ROCM
+#ifndef CUDA_NO_TENSOR_CORE
+namespace {
+__global__ void SharedSwigluToHalf(const half *gateUp, half *hidden, int width) {
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < width) {
+        const half *gate = gateUp + size_t(row) * 2 * width;
+        const float x = __half2float(gate[col]);
+        hidden[size_t(row) * width + col] =
+            __float2half_rz((x / (1.0f + expf(-x))) * __half2float(gate[width + col]));
+    }
+}
+
+__global__ void SharedGateToFloat(const half2 *down, const half *gate, float2 *out, int pairs) {
+    const int row = blockIdx.y;
+    __shared__ float probability;
+    if (threadIdx.x == 0) probability = 1.0 / (1.0 + expf(-__half2float(gate[row])));
+    __syncthreads();
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < pairs) {
+        const int i = row * pairs + col;
+        const float2 value = __half22float2(down[i]);
+        out[i] = {value.x * probability, value.y * probability};
+    }
+}
+} // namespace
+#endif
+
+namespace fastllm::qwen4 {
+namespace {
+bool SharesStorage(const Data &a, const Data &b) {
+    if (&a == &b) return true;
+    if (!a.cudaData || !b.cudaData || a.dims.empty() || b.dims.empty() ||
+        a.dataDeviceIds != b.dataDeviceIds) return false;
+    const auto x = reinterpret_cast<uintptr_t>(a.cudaData), y = reinterpret_cast<uintptr_t>(b.cudaData);
+    return x <= y ? y - x < a.GetBytes() : x - y < b.GetBytes();
+}
+} // namespace
+} // namespace fastllm::qwen4
+
+void fastllm::qwen4::SharedExpertTerms::Materialize(Data &output) const {
+#ifndef CUDA_NO_TENSOR_CORE
+    if (!gate.cudaData) return;
+    const int rows = down.dims[0], pairs = down.dims[1] / 2;
+    AssertInFastLLM(PrepareOutput(output, FLOAT32, down.dims, down.dataDeviceIds.front()),
+                    "Qwen shared expert gate output allocation failed.");
+    SharedGateToFloat<<<dim3((pairs - 1) / 256 + 1, rows), 256>>>(
+        (const half2 *)down.cudaData, (const half *)gate.cudaData, (float2 *)output.cudaData, pairs);
+#endif
+}
+
+bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &router, const Data &gateUp,
+        const Data &down, const Data &gate, Data &routerLogits, Data &sharedOutput, Data *halfInput, SharedExpertTerms *terms) {
+#ifdef CUDA_NO_TENSOR_CORE
+    return false;
+#else
+    const auto &devices = input.dataDeviceIds;
+    if (input.dims.size() != 2 || input.dims[0] < 32 || input.dims[0] > 65535 ||
+        devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
+        input.dataType != FLOAT32 || !DenseOn(input, devices) || FastllmCudaGraphIsCapturing()) return false;
+    const int rows = input.dims[0], width = input.dims[1];
+    for (const Data *w : {&router, &gateUp, &down, &gate}) {
+        if (w->dataType != FLOAT16 || w->dims.size() != 2 || !DenseOn(*w, devices)) return false;
+    }
+    const int inner = down.dims[1], experts = router.dims[0];
+    if (width % 2 || inner > INT_MAX/2 || down.dims[0] != width ||
+        router.dims[1] != width || gate.dims != std::vector<int>{1, width} ||
+        gateUp.dims != std::vector<int>{2 * inner, width} ||
+        rows > INT_MAX / std::max({width, experts, 2 * inner})) return false;
+
+    if (terms && (terms->down.cudaData || terms->gate.cudaData)) return false;
+    if (SharesStorage(routerLogits, sharedOutput) || (halfInput &&
+        (SharesStorage(*halfInput, routerLogits) || SharesStorage(*halfInput, sharedOutput)))) return false;
+    for (const Data *out : {&routerLogits, &sharedOutput, halfInput}) {
+        if (!out) continue;
+        if (out->isFake || out->multiDeviceData) return false;
+        for (const Data *read : {&input, &router, &gateUp, &down, &gate})
+            if (SharesStorage(*out, *read)) return false;
+    }
+    auto allocate = [&](Data &dst, DataType type, int columns) {
+        AssertInFastLLM(PrepareOutput(dst, type, {rows, columns}, devices.front()),
+                        "Qwen shared expert prefill allocation failed.");
+    };
+    allocate(routerLogits, FLOAT32, experts);
+    if (terms) allocate(terms->down, FLOAT16, width);
+    else allocate(sharedOutput, FLOAT32, width);
+    Data localActivation, projected, hidden, localScalar;
+    Data &scalar = terms ? terms->gate : localScalar;
+    Data &activation = halfInput ? *halfInput : localActivation;
+    allocate(activation, FLOAT16, width);
+    allocate(projected, FLOAT16, std::max({2 * inner, experts, halfInput && !terms ? width : 0}));
+    allocate(hidden, FLOAT16, inner);
+    allocate(scalar, FLOAT16, 1);
+    // Use the same contraction and rounding points as the independent FP32 Linear calls.
+    auto handle = getFastllmCublasHandle();
+    const half alpha = __float2half_rn(1.f), beta = __float2half_rn(0.f);
+    auto project = [&](const Data &w, const Data &from, Data &to) {
+        const int k = w.dims[0], m = w.dims[1];
+        const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, k, rows, m, &alpha,
+            w.cudaData, CUDA_R_16F, m, from.cudaData, CUDA_R_16F, m, &beta, to.cudaData,
+            CUDA_R_16F, k, CUDA_R_16F, CUBLAS_GEMM_DEFAULT);
+        AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS, "Qwen shared expert prefill GEMM failed.");
+    };
+
+    const int n = rows * width, r = rows * experts;
+    FastllmCudaFloat2HalfKernel<<<(n-1)/256+1, 256>>>((float *)input.cudaData, (half *)activation.cudaData, n);
+    project(router, activation, projected);
+    FastllmCudaHalf2FloatKernel<<<(r-1)/256+1, 256>>>((half *)projected.cudaData, (float *)routerLogits.cudaData, r);
+    project(gate, activation, scalar);
+    project(gateUp, activation, projected);
+    SharedSwigluToHalf<<<dim3((inner-1)/256+1, rows), 256>>>(
+        (half *)projected.cudaData, (half *)hidden.cudaData, inner);
+    // The up projection has been consumed. Reuse its storage when routed
+    // experts will read the converted input after the shared expert.
+    Data &downOutput = terms ? terms->down : (halfInput ? projected : activation);
+    project(down, hidden, downOutput);
+    if (terms) return true;
+    SharedGateToFloat<<<dim3((width/2-1)/256+1, rows), 256>>>(
+        (half2 *)downOutput.cudaData, (half *)scalar.cudaData, (float2 *)sharedOutput.cudaData, width/2);
+    return true;
+#endif
+}
+#endif
 
 bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaFP16EnsureBiasOnDevice(weight, bias, k);
@@ -1802,7 +1966,7 @@ __global__ void FastllmQwen4HyperMixDecodeKernel(
     }
 }
 
-bool FastllmCudaQwen4HyperMixProjected(
+static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Data *weight,
         const fastllm::Data &normalized,
         const fastllm::Data &lowRank,
         fastllm::Data &upWeight,
@@ -1815,7 +1979,7 @@ bool FastllmCudaQwen4HyperMixProjected(
         upWeight.dataDevice != fastllm::DataDevice::CUDA ||
         output.dataDevice != fastllm::DataDevice::CUDA ||
         normalized.dataType != fastllm::DataType::FLOAT32 ||
-        lowRank.dataType != fastllm::DataType::FLOAT32 ||
+        (lowRank.dataType != fastllm::FLOAT32 && lowRank.dataType != fastllm::FLOAT16) ||
         upWeight.dataType != fastllm::DataType::FLOAT16 ||
         normalized.dims.empty() || lowRank.dims.empty() ||
         upWeight.dims.size() != 2 || groups <= 0 ||
@@ -1830,7 +1994,7 @@ bool FastllmCudaQwen4HyperMixProjected(
     if (normalized.Count(0) != (uint64_t)n * k) {
         return false;
     }
-    if (n == 1 && m == 320 && k == 10240 && groups == 4) {
+    if (n == 1 && lowRank.dataType == fastllm::FLOAT32 && m == 320 && k == 10240 && groups == 4) {
         if (output.dataType != fastllm::DataType::FLOAT32 ||
             output.Count(0) != 2560 || normalized.cudaData == nullptr ||
             lowRank.cudaData == nullptr || upWeight.cudaData == nullptr) {
@@ -1849,9 +2013,10 @@ bool FastllmCudaQwen4HyperMixProjected(
         return false;
     }
 
-    float *cudaInput = (float*)FastllmCudaPrepareInput(lowRank);
+    void *cudaInput = FastllmCudaPrepareInput(lowRank);
+    const bool convert = lowRank.dataType == fastllm::FLOAT32;
     half *cudaFp16Input =
-        (half*)FastllmCudaMalloc((size_t)n * m * sizeof(half));
+        convert ? (half*)FastllmCudaMalloc((size_t)n * m * sizeof(half)) : (half*)cudaInput;
     fastllm::Data projected(fastllm::DataType::FLOAT16);
     projected.Resize(normalized.dims);
     projected.ToDevice(fastllm::DataDevice::CUDA,
@@ -1867,27 +2032,34 @@ bool FastllmCudaQwen4HyperMixProjected(
         if (cudaProjected != nullptr) {
             FastllmCudaFinishOutput(projected, cudaProjected);
         }
-        if (cudaFp16Input != nullptr) {
+        if (convert && cudaFp16Input != nullptr) {
             FastllmCudaFree(cudaFp16Input);
         }
         return false;
     }
 
-    const int inputLength = n * m;
-    const int threads = std::min(256, inputLength);
-    FastllmCudaFloat2HalfKernel<<<
-        (inputLength - 1) / threads + 1, threads>>>(
-        cudaInput, cudaFp16Input, inputLength);
+    if (convert) {
+        const int inputLength = n * m;
+        const int threads = std::min(256, inputLength);
+        FastllmCudaFloat2HalfKernel<<<(inputLength-1)/threads+1, threads>>>(
+            static_cast<float *>(cudaInput), cudaFp16Input, inputLength);
+    }
     const half alpha = __float2half_rn(1.0f);
     const half beta = __float2half_rn(0.0f);
-    const cublasStatus_t status = cublasGemmEx(
+    bool projectedWithLt = false;
+#ifndef USE_ROCM
+    if (scales) projectedWithLt = fastllm_bf16_lt::Matmul(cudaFp16Input, upWeight.cudaData, cudaProjected,
+        n, m, k, CUDA_R_16F, 0, true, CUBLAS_COMPUTE_16F);
+#endif
+    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    if (!projectedWithLt) status = cublasGemmEx(
         getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
         k, n, m, &alpha,
         (half*)upWeight.cudaData, CUDA_R_16F, m,
         cudaFp16Input, CUDA_R_16F, m, &beta,
         cudaProjected, CUDA_R_16F, k, CUDA_R_16F,
         static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
-    FastllmCudaFree(cudaFp16Input);
+    if (convert) FastllmCudaFree(cudaFp16Input);
     FastllmCudaFinishInput(lowRank, cudaInput);
     FastllmCudaFinishOutput(projected, cudaProjected);
     if (status != CUBLAS_STATUS_SUCCESS ||
@@ -1895,10 +2067,36 @@ bool FastllmCudaQwen4HyperMixProjected(
         return false;
     }
     output.Allocate(false);
-    return FastllmCudaQwen4HyperMixPromotedFloatLogits(
-        normalized, projected, output, groups);
+#ifndef USE_ROCM
+    if (scales) return fastllm::qwen4::FinishFactoredMix(normalized, *scales, *weight, projected, groups, output);
+#endif
+    return FastllmCudaQwen4HyperMixPromotedFloatLogits(normalized, projected, output, groups);
 #endif
 }
+
+bool FastllmCudaQwen4HyperMixProjected(const fastllm::Data &normalized, const fastllm::Data &lowRank,
+                                      fastllm::Data &upWeight, fastllm::Data &output, int groups) {
+    return Qwen4RunProjectedMix(nullptr, nullptr, normalized, lowRank, upWeight, output, groups);
+}
+
+#ifndef USE_ROCM
+bool fastllm::qwen4::TryFactoredMix(const Data &residual, const Data &scales, const Data &weight,
+                                   const Data &lowRank, Data &up, int groups, Data &mixed) {
+    if (groups != 4 || !residual.cudaData || residual.dims.empty() || residual.dims.back() % 16 ||
+        residual.dataType != FLOAT32 || !scales.cudaData || !weight.cudaData || !up.cudaData ||
+        lowRank.dataType != FLOAT32 || up.dataType != FLOAT16 || weight.dataType != FLOAT32 ||
+        up.dataDeviceIds != residual.dataDeviceIds || weight.dataDeviceIds != residual.dataDeviceIds ||
+        scales.dataDeviceIds != residual.dataDeviceIds || lowRank.dataDeviceIds != residual.dataDeviceIds ||
+        scales.dims != std::vector<int>{int(residual.Count(0) / residual.dims.back()), groups} ||
+        scales.dims.front() < 32 || !DenseOn(residual, residual.dataDeviceIds) ||
+        !DenseOn(scales, residual.dataDeviceIds) || !DenseOn(weight, residual.dataDeviceIds) ||
+        !DenseOn(lowRank, residual.dataDeviceIds) || !DenseOn(up, residual.dataDeviceIds)) return false;
+    auto dims = residual.dims;
+    dims.back() /= groups;
+    return PrepareOutput(mixed, FLOAT32, dims, FastllmCudaGetDevice()) &&
+           Qwen4RunProjectedMix(&scales, &weight, residual, lowRank, up, mixed, groups);
+}
+#endif
 
 static bool Qwen4HyperProjectReference(
         const fastllm::Data &input, fastllm::Data &downWeight,
@@ -2041,14 +2239,19 @@ static bool Qwen4HyperProjectReference(
 namespace {
 // Keep the vendor GEMM's FP16 output boundary, then promote and apply both
 // nonlinear epilogues in one launch without FP32 projection temporaries.
+template<typename Activation>
 __global__ void FastllmHyperProjectHalfActivate(const half *down,const half *inject,
-        float *activated,float *injection,int rows,int downRows,int groups) {
+        Activation *activated,float *injection,int rows,int downRows,int groups) {
     const int total=downRows+groups;
     for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<size_t(rows)*total;i+=size_t(gridDim.x)*blockDim.x) {
         const int row=i/total,col=i%total;
         if(col<downRows) {
             const float scaled=__fmul_rn(__half2float(down[size_t(row)*downRows+col]),1.0f/groups);
-            activated[size_t(row)*downRows+col]=scaled/(1.0+expf(-scaled));
+            // Preserve the up projection's existing round-toward-zero conversion.
+            if constexpr (std::is_same_v<Activation, half>)
+                activated[size_t(row)*downRows+col] = fastllm::cuda_conv::SiluHalfRZ(scaled);
+            else
+                activated[size_t(row)*downRows+col] = scaled / (1.0 + expf(-scaled));
         } else {
             const float scaled=__half2float(inject[size_t(row)*groups+col-downRows])/groups;
             injection[size_t(row)*groups+col-downRows]=(1.0/(1.0+expf(-scaled)))*2.0f;
@@ -2056,7 +2259,52 @@ __global__ void FastllmHyperProjectHalfActivate(const half *down,const half *inj
     }
 }
 
-struct HyperProjectCase {const fastllm::Data *input;fastllm::Data *down,*inject,*activated,*injection;int groups;};
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+struct HyperProjectionStream {
+    int device;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ready = nullptr, finished = nullptr;
+    cublasHandle_t handle = nullptr;
+
+    explicit HyperProjectionStream(int device) : device(device) {}
+    ~HyperProjectionStream() {
+        int previous = -1;
+        if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(device) != cudaSuccess) return;
+        if (handle) cublasDestroy(handle);
+        if (finished) cudaEventDestroy(finished);
+        if (ready) cudaEventDestroy(ready);
+        if (stream) cudaStreamDestroy(stream);
+        if (previous != device) cudaSetDevice(previous);
+    }
+};
+
+HyperProjectionStream *GetHyperProjectionStream() {
+    if (FastllmCudaGraphIsCapturing()) return nullptr;
+    const int device = FastllmCudaGetDevice();
+    static thread_local std::map<int, std::unique_ptr<HyperProjectionStream>> streams;
+    auto [it, inserted] = streams.try_emplace(device);
+    if (inserted) {
+        auto side = std::make_unique<HyperProjectionStream>(device);
+        auto available = [](cudaError_t status) {
+            if (status == cudaErrorMemoryAllocation) {
+                cudaGetLastError();
+                return false;
+            }
+            fastllm_bf16_lt::CheckCuda(status);
+            return true;
+        };
+        if (available(cudaStreamCreateWithFlags(&side->stream, cudaStreamNonBlocking)) &&
+            available(cudaEventCreateWithFlags(&side->ready, cudaEventDisableTiming)) &&
+            available(cudaEventCreateWithFlags(&side->finished, cudaEventDisableTiming)) &&
+            fastllm_bf16_lt::CheckBlas(cublasCreate(&side->handle)) &&
+            fastllm_bf16_lt::CheckBlas(cublasSetStream(side->handle, side->stream)))
+            it->second = std::move(side);
+    }
+    return it->second.get();
+}
+#endif
+
+struct HyperProjectCase {const fastllm::Data *input;fastllm::Data *down,*inject,*activated,*injection;int groups;bool parallel = false;};
 const fastllm::kernels::Family hyperProjectFamily{7,"linear.hyper_project.fp16",__DATE__ " " __TIME__,{
     {"cuda.hyper_project.reference",KernelJson::object{{"backend","cuda"},{"operation","down/injection + activations reference"},{"rows","arbitrary"}}},
     {"cuda.hyper_project.tile4",KernelJson::object{{"backend","cuda"},{"operation","fused down/injection/Silu/Sigmoid; 4-row tile"},{"rows","arbitrary, masked tail"}}},
@@ -2094,21 +2342,54 @@ bool RunHyperProject(void *opaque,int impl) {
         // Bound only the launch/API integer products; no logical batch cap.
         const int chunk=std::min(rows,INT_MAX/std::max(inner,down+c.groups));
         Data input(FLOAT16,{chunk,inner}),projected(FLOAT16,{chunk,down}),gate(FLOAT16,{chunk,c.groups});
-        for(Data *v:{&input,&projected,&gate}) {v->dataDevice=CUDA;v->dataDeviceIds=c.input->dataDeviceIds;v->Allocate(false);}
+        for (Data *v : {&input, &projected, &gate}) {
+            if (v == &input && c.input->dataType == FLOAT16) continue;
+            v->dataDevice = CUDA;
+            v->dataDeviceIds = c.input->dataDeviceIds;
+            v->Allocate(false);
+        }
         const half alpha=__float2half_rn(1),beta=__float2half_rn(0);
         for(int first=0;first<rows;) {
             const int count=std::min(rows-first,chunk),elements=count*inner;
-            FastllmCudaFloat2HalfKernel<<<(elements+255)/256,256,0,cudaStreamPerThread>>>(
-                (float*)c.input->cudaData+size_t(first)*inner,(half*)input.cudaData,elements);
-            auto project=[&](Data *weight,Data &out,int width) {
-                return cublasGemmEx(getFastllmCublasHandle(),CUBLAS_OP_T,CUBLAS_OP_N,width,count,inner,
-                    &alpha,weight->cudaData,CUDA_R_16F,inner,input.cudaData,CUDA_R_16F,inner,
+            const half *activation;
+            if (c.input->dataType == FLOAT16) {
+                activation = static_cast<const half*>(c.input->cudaData) + size_t(first) * inner;
+            } else {
+                FastllmCudaFloat2HalfKernel<<<(elements+255)/256,256,0,cudaStreamPerThread>>>(
+                    static_cast<float*>(c.input->cudaData)+size_t(first)*inner,
+                    static_cast<half*>(input.cudaData), elements);
+                activation = static_cast<const half*>(input.cudaData);
+            }
+            auto project=[&](cublasHandle_t handle,Data *weight,Data &out,int width) {
+                return cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,width,count,inner,
+                    &alpha,weight->cudaData,CUDA_R_16F,inner,activation,CUDA_R_16F,inner,
                     &beta,out.cudaData,CUDA_R_16F,width,CUDA_R_16F,CUBLAS_GEMM_DEFAULT)==CUBLAS_STATUS_SUCCESS;
             };
-            if(!project(c.down,projected,down)||!project(c.inject,gate,c.groups))return false;
-            FastllmHyperProjectHalfActivate<<<std::min<uint64_t>(65535,(uint64_t(count)*(down+c.groups)+255)/256),256,0,cudaStreamPerThread>>>(
-                (half*)projected.cudaData,(half*)gate.cudaData,(float*)c.activated->cudaData+size_t(first)*down,
-                (float*)c.injection->cudaData+size_t(first)*c.groups,count,down,c.groups);
+            const auto main = getFastllmCublasHandle();
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+            auto *side = c.parallel ? GetHyperProjectionStream() : nullptr;
+            if (side) {
+                // Preserve each original GEMM shape and accumulation order.
+                auto check = fastllm_bf16_lt::CheckCuda;
+                check(cudaEventRecord(side->ready, cudaStreamPerThread));
+                check(cudaStreamWaitEvent(side->stream, side->ready));
+                const bool injected = project(side->handle, c.inject, gate, c.groups);
+                check(cudaEventRecord(side->finished, side->stream));
+                const bool projectedDown = project(main, c.down, projected, down);
+                check(cudaStreamWaitEvent(cudaStreamPerThread, side->finished));
+                if (!injected || !projectedDown) return false;
+            } else
+#endif
+            if (!project(main, c.down, projected, down) || !project(main, c.inject, gate, c.groups)) return false;
+            const int blocks = std::min<uint64_t>(65535, (uint64_t(count)*(down+c.groups)+255)/256);
+            auto activate = [&](auto *out) {
+                FastllmHyperProjectHalfActivate<<<blocks,256,0,cudaStreamPerThread>>>(
+                    static_cast<half *>(projected.cudaData), static_cast<half *>(gate.cudaData),
+                    out + size_t(first)*down, static_cast<float *>(c.injection->cudaData) + size_t(first)*c.groups,
+                    count, down, c.groups);
+            };
+            if (c.activated->dataType == FLOAT16) activate(static_cast<half *>(c.activated->cudaData));
+            else activate(static_cast<float *>(c.activated->cudaData));
             first+=count;
         }
     }
@@ -2118,7 +2399,7 @@ bool RunHyperProject(void *opaque,int impl) {
 bool FastllmCudaQwen4HyperProject(const fastllm::Data &input,fastllm::Data &downWeight,
         fastllm::Data &injectionWeight,fastllm::Data &activated,fastllm::Data &injection,int groups) {
     using namespace fastllm;
-    if(!kernels::Enabled() || input.dataType!=FLOAT32 || input.dataDevice!=CUDA ||
+    if((input.dataType!=FLOAT32 && input.dataType!=FLOAT16) || input.dataDevice!=CUDA ||
        input.dims.empty() || input.dims.back()<=0 || downWeight.dataDevice!=CUDA ||
        injectionWeight.dataDevice!=CUDA || downWeight.dataType!=FLOAT16 || injectionWeight.dataType!=FLOAT16 ||
        downWeight.dims.size()!=2 || injectionWeight.dims.size()!=2 || groups<=0 ||
@@ -2129,10 +2410,17 @@ bool FastllmCudaQwen4HyperProject(const fastllm::Data &input,fastllm::Data &down
         return Qwen4HyperProjectReference(input,downWeight,injectionWeight,activated,injection,groups);
     const uint64_t rows=input.Count(0)/input.dims.back();
     if(!rows || rows>INT_MAX || activated.Count(0)!=rows*downWeight.dims[0] || injection.Count(0)!=rows*groups)return false;
+    HyperProjectCase operation{&input,&downWeight,&injectionWeight,&activated,&injection,groups};
+#ifndef CUDA_NO_TENSOR_CORE
+    // The normalization producer already rounded this activation to FP16.
+    // Keep both GEMM outputs in FP16 until the combined SiLU/sigmoid epilogue.
+    if (input.dataType == FLOAT16 && rows >= 8) return RunHyperProject(&operation, 3);
+#endif
+    if (input.dataType != FLOAT32 || !kernels::Enabled())
+        return Qwen4HyperProjectReference(input,downWeight,injectionWeight,activated,injection,groups);
     Data emptyBias;
     FastllmCudaFP16EnsureBiasOnDevice(downWeight,emptyBias,downWeight.dims[0]);
     FastllmCudaFP16EnsureBiasOnDevice(injectionWeight,emptyBias,groups);
-    HyperProjectCase operation{&input,&downWeight,&injectionWeight,&activated,&injection,groups};
     kernels::Signature sig{{7,FastllmCudaRuntimeArch(),FastllmCudaGetDevice(),(int64_t)rows,
         input.dims.back(),downWeight.dims[0],groups}};
     kernels::CudaOutputsCase c{{&operation,RunHyperProject,HyperProjectUnsupported,nullptr,0,false},
@@ -2906,3 +3194,5 @@ bool FastllmCudaBFloat16MatMulFloat16(const fastllm::Data &input, fastllm::Data 
     FastllmCudaFinishOutput(output, cudaOutput);
     return true;
 }
+
+#include "qwen4-hyper-mix.cuh"

@@ -34,7 +34,8 @@ struct Request {
     half *output;
 };
 struct Requests {
-    static constexpr int CAPACITY = 32;
+    // Reserve the trailing kernel parameters within the portable 4 KiB argument limit.
+    static constexpr int CAPACITY = (4096 - 256) / sizeof(Request);
     Request items[CAPACITY];
 };
 // FastLLM adapter: [head,K,V] state and grouped value heads, explicit

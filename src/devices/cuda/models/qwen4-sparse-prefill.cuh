@@ -63,7 +63,7 @@ __global__ void Qwen4SparseQK(const half *query, const half *key, const int32_t 
 #endif
 }
 
-template <bool DECODE = false, typename Output = half, bool STAGED = false, bool BATCHED_SPLIT = false>
+template <bool DECODE = false, typename Output = half, bool STAGED = false, bool BATCHED_SPLIT = false, bool Physical = false>
 __global__ void Qwen4SparsePV(const half *probabilities, const half *value, const int32_t *indices,
                               Output *output, int sequence, int queryHeads, int groups, int length,
                               int dim, int width, int rowStart, uint64_t valueStride,
@@ -102,11 +102,11 @@ __global__ void Qwen4SparsePV(const half *probabilities, const half *value, cons
         for (int i = threadIdx.x; i < 16 * 8; i += blockDim.x) {
             const int column = blockIdx.x * 64 + (i % 8) * 8;
             const int index = selected + i / 8;
-            const int token = index < width ? indices[uint64_t(row) * width + index] : -1;
+            const int token = index < width ? indices[uint64_t(Physical ? localRow : row) * width + index] : -1;
             *reinterpret_cast<uint4 *>(v + (i / 8) * 72 + (i % 8) * 8) =
-                column < dim && token >= 0 && token < length
+                column < dim && token >= 0 && (Physical || token < length)
                     ? *reinterpret_cast<const uint4 *>(
-                          (STAGED ? staged + (uint64_t(token) * address.heads + kvHead) * dim
+                          (Physical ? value + (uint64_t(token) * address.heads + kvHead) * dim : STAGED ? staged + (uint64_t(token) * address.heads + kvHead) * dim
                                   : address.Read(true, value, kvHead, token, valueStride)) + column)
                     : make_uint4(0, 0, 0, 0);
         }

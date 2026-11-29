@@ -93,7 +93,7 @@ inline double CudaOutputValue(const unsigned char *p, fastllm::DataType type) {
     return (h&0x8000) ? -v : v;
 }
 inline bool ValidateCudaOutputs(CudaCase &operation,const CudaOutput *outputs,size_t count,
-        int implementation,double &l2,std::string &reason) {
+        int implementation,double &l2,std::string &reason, bool requireSignal = false) {
     std::vector<std::vector<unsigned char>> original,reference,actual;
     for (size_t i=0;i<count;++i) {
         const auto &v=outputs[i];
@@ -127,6 +127,7 @@ inline bool ValidateCudaOutputs(CudaCase &operation,const CudaOutput *outputs,si
             if(!std::isfinite(x)||!std::isfinite(y)){reason="non-finite output";return false;}
             square+=x*x;error+=(x-y)*(x-y);
         }
+        if (requireSignal && square == 0) { reason="zero reference cannot validate reduced precision"; return false; }
         l2=std::max(l2,square>0?std::sqrt(error/square):std::sqrt(error));
     }
     return true;

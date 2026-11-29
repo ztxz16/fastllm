@@ -9,6 +9,7 @@ namespace fastllm_gguf_mmq {
 #include "mmq.cuh"
 #include "../moe/fastllm-moe-gguf-q8.cuh"
 
+constexpr int kMaxMmvqRows = 8;
 constexpr int kBlackwellMinMmqRows = 8;
 constexpr int kDefaultMinMmqRows = 9;
 constexpr size_t kMmqBufferBytes = size_t(128) * 1024 * 1024;
@@ -33,7 +34,7 @@ static bool is_extended_mmvq_type(ggml_type type) {
 // Check the actual weight block size, not only the Q8 activation block.
 // The caller must first establish that the type has an implemented kernel.
 static bool supports_mmvq_shape(ggml_type type, int rows, int columns, int output_rows) {
-    return rows > 0 && rows <= 8 && columns > 0 &&
+    return rows > 0 && rows <= kMaxMmvqRows && columns > 0 &&
            columns % ggml_blck_size(type) == 0 && output_rows > 0;
 }
 
@@ -185,6 +186,7 @@ static bool gate_up_mmvq(
 }
 
 #include "fastllm-gguf-mmq-quantize.cuh"
+#include "fastllm-gguf-q8-rounding.cuh"
 
 static bool is_supported_type(ggml_type type) {
     return type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
@@ -201,19 +203,19 @@ static bool is_supported_type(ggml_type type) {
            type == GGML_TYPE_IQ1_S;
 }
 
-template <typename InputType>
+template <bool MatchQ8Projection, typename InputType>
 static void launch_quantize(
         ggml_type type, const InputType *input,
         block_q8_1_mmq *quantized,
         int rows, int cols, int padded_cols, cudaStream_t stream,
-        bool q5MmvqSum = false) {
+        bool q5MmvqSum) {
     const dim3 blocks((padded_cols + 4 * kQuantizeBlockSize - 1) /
                           (4 * kQuantizeBlockSize),
                       rows, 1);
     const dim3 threads(kQuantizeBlockSize, 1, 1);
     switch (mmq_get_q8_1_ds_layout(type)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, InputType>
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, InputType, false, MatchQ8Projection>
                 <<<blocks, threads, 0, stream>>>(
                     input, quantized, cols, rows, padded_cols);
             break;
@@ -330,12 +332,16 @@ static void launch_mmq(
     }
 }
 
-template <typename InputType, typename OutputType>
+template <bool MatchQ8Projection = false, typename InputType, typename OutputType>
 static bool matmul_shared(
         const InputType *input, const void *const *weights, OutputType *const *outputs,
         const ggml_type *types, const int *widths, int jobs,
-        int rows, int cols, cudaStream_t stream) {
+        int rows, int cols, cudaStream_t stream, float *q8ProjectionNorms = nullptr) {
     if (jobs <= 0 || rows <= 0 || cols <= 0) return false;
+    // Exact batches use MMVQ's single-token reduction order.
+    if (rows <= kMaxMmvqRows && rows < fastllm::FastllmCudaGetLinearExactBatchThreshold()) {
+        return false;
+    }
     const int device = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[device].cc;
     if (!int8_mma_available(cc)) return false;
@@ -349,7 +355,7 @@ static bool matmul_shared(
             (cols % MMQ_ITER_K && type != GGML_TYPE_Q2_0 && type != GGML_TYPE_IQ4_NL)) return false;
         smallQ5[j] = std::is_same_v<InputType, __nv_bfloat16> &&
             std::is_same_v<OutputType, __nv_bfloat16> && type == GGML_TYPE_Q5_K &&
-            rows >= 4 && rows <= 8 && cols >= 1280 && widths[j] >= (rows == 4 ? 5120 : 4096);
+            rows >= 4 && rows <= kMaxMmvqRows && cols >= 1280 && widths[j] >= (rows == 4 ? 5120 : 4096);
         const int minimum = smallQ5[j] ? 4 :
             (cc >= 1200 ? kBlackwellMinMmqRows : kDefaultMinMmqRows);
         if (rows < minimum) return false;
@@ -394,6 +400,10 @@ static bool matmul_shared(
     }
 
     mmq_args args{};
+    if constexpr (MatchQ8Projection) {
+        q8_projection_norms<true><<<widths[0], 128, 0, stream>>>(
+            weights[0], q8ProjectionNorms, widths[0], cols / QK8_1);
+    }
     args.y = reinterpret_cast<const char *>(quantized);
     args.dst = float_output;
     args.ne00 = padded_cols;
@@ -410,7 +420,7 @@ static bool matmul_shared(
             bool already = false;
             for (int j = 0; j < first; ++j) already |= sameQuantizer(first, j);
             if (already) continue;
-            launch_quantize(types[first], input + size_t(offset) * cols,
+            launch_quantize<MatchQ8Projection>(types[first], input + size_t(offset) * cols,
                 quantized, count, cols, padded_cols, stream, smallQ5[first]);
             for (int j = first; j < jobs; ++j) if (sameQuantizer(first, j)) {
                 args.x = static_cast<const char *>(weights[j]);
@@ -418,6 +428,13 @@ static bool matmul_shared(
                 args.stride01 = ggml_row_size(types[j], cols);
                 launch_mmq(types[j], context, args,
                     outputs[j] + size_t(offset) * widths[j], stream);
+                if constexpr (MatchQ8Projection) {
+                    float *inputNorms = q8ProjectionNorms + widths[j];
+                    q8_projection_norms<false><<<count, 128, 0, stream>>>(quantized, inputNorms, count, cols / QK8_1);
+                    refine_q8_bf16_rounding<<<dim3((widths[j] + 127) / 128, count), 128, 0, stream>>>(
+                        static_cast<const block_q8_0 *>(weights[j]), quantized, outputs[j] + size_t(offset) * widths[j],
+                        inputNorms, q8ProjectionNorms, count, cols / QK8_1, widths[j]);
+                }
             }
         }
     }
@@ -436,6 +453,24 @@ static bool matmul(const InputType *input, const void *weight, OutputType *outpu
 
 
 } // namespace fastllm_gguf_mmq
+
+bool FastllmCudaTryQ8ProjectionForBF16(const float *input, const void *weight, float *output,
+                                      void *scratch, int rows, int columns, int outputs) {
+    using namespace fastllm_gguf_mmq;
+    if (rows < 2 * kMaxMmvqRows || !scratch || columns <= 0 || outputs <= 0 ||
+        fastllm::FastllmCudaGetLinearExactBatchThreshold() > kMaxMmvqRows ||
+        (size_t(rows) + outputs) * sizeof(float) > FastllmCudaQ8ProjectionScratchBytes(rows, columns) ||
+        FastllmCudaGraphIsCapturing()) return false;
+    const int mainRows = rows / kMaxMmvqRows * kMaxMmvqRows;
+    const ggml_type type = GGML_TYPE_Q8_0;
+    if (!matmul_shared<true>(input, &weight, &output, &type, &outputs, 1, mainRows, columns,
+                       cudaStreamPerThread, static_cast<float *>(scratch))) return false;
+    // The short tail uses a different warp grouping in MMVQ.
+    if (mainRows < rows)
+        FastllmCudaProjectQ8_0(input + size_t(mainRows) * columns, weight, output + size_t(mainRows) * outputs,
+                               scratch, rows - mainRows, columns, outputs);
+    return true;
+}
 
 bool FastllmCudaFloatMatMulGGUFMMQ(
         const void *input, const void *weight, void *output, int weight_type,

@@ -1,3 +1,6 @@
+#ifndef USE_ROCM
+#include "devices/cuda/qwen4-fusion-backend.h"
+#endif
 /* #include <thrust/device_vector.h>
 #include <thrust/sort.h>
 #include <thrust/sequence.h>
@@ -2265,6 +2268,20 @@ __global__ void FastllmSigmoidMulToKernel(
     }
 }
 
+// Broadcast one FP32 gate over a contiguous row. Only the gate owner
+// evaluates the promoted sigmoid; the vector products retain FP32 rounding.
+__global__ void FastllmSigmoidMulRowsKernel(float4 *input, const float *gate, int vectors) {
+    const int row = blockIdx.x;
+    __shared__ float probability;
+    if (threadIdx.x == 0) probability = FastllmSigmoidMulToProbability(gate[row]);
+    __syncthreads();
+    float4 *values = input + size_t(row) * vectors;
+    for (int i = threadIdx.x; i < vectors; i += blockDim.x) {
+        const float4 v = values[i];
+        values[i] = {v.x * probability, v.y * probability, v.z * probability, v.w * probability};
+    }
+}
+
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 
 // Aligned BF16 vectors preserve the scalar rounding points for residuals and gates.
@@ -3913,13 +3930,28 @@ void FastllmRMSNormHalf4096Kernel(
 // The legacy hidden=128 launch uses two warps.  One physical warp can evaluate
 // both reductions independently and combine the two old warp sums in the exact
 // same final addition, avoiding block-wide shared-memory barriers.
+template<bool PackedIndexer = false>
 __global__ __launch_bounds__(32) void FastllmRMSNormHalf128ExactKernel(
-        const half *input, const float *weight, half *output, float eps) {
+        const half *input, const float *weight, half *output, float eps,
+        half *rawKey = nullptr, const float *positions = nullptr, int sequence = 0, int posStride = 0,
+        int heads = 0, int rotary = 0, float theta = 0.f) {
     constexpr int CHANNELS = 128;
     int row = blockIdx.x;
     int lane = threadIdx.x;
     input += (size_t)row * CHANNELS;
-    output += (size_t)row * CHANNELS;
+    int token = 0;
+    if constexpr (PackedIndexer) {
+        token = row / (heads + 1);
+        const int head = row % (heads + 1);
+        if (head == heads) {
+            for (int col = lane; col < CHANNELS; col += 32)
+                rawKey[size_t(token) * CHANNELS + col] = input[col];
+            return;
+        }
+        output += (size_t(token) * heads + head) * CHANNELS;
+    } else {
+        output += (size_t)row * CHANNELS;
+    }
     const half2 *input2 = reinterpret_cast<const half2 *>(input);
 
     float2 value0 = __half22float2(input2[lane]);
@@ -3943,9 +3975,53 @@ __global__ __launch_bounds__(32) void FastllmRMSNormHalf128ExactKernel(
     normalized0.y = value0.y * scale * __ldg(weight + lane * 2 + 1);
     normalized1.x = value1.x * scale * __ldg(weight + (lane + 32) * 2);
     normalized1.y = value1.y * scale * __ldg(weight + (lane + 32) * 2 + 1);
-    output2[lane] = __float22half2_rn(normalized0);
-    output2[lane + 32] = __float22half2_rn(normalized1);
+    if constexpr (PackedIndexer) {
+        __shared__ half normalized[CHANNELS];
+        auto *pairs = reinterpret_cast<half2 *>(normalized);
+        pairs[lane] = __float22half2_rn(normalized0);
+        pairs[lane + 32] = __float22half2_rn(normalized1);
+        __syncwarp();
+        const float position = float(int(positions[token / sequence * posStride + token % sequence]));
+        for (int col = lane; col < rotary / 2; col += 32) {
+            const float angle = FastllmPreciseRopeAngle(position, col, rotary, theta);
+            // Match eager FP16 RoPE: round both products of the high half
+            // before fusing the low half into the corresponding component.
+            const float x = __half2float(normalized[col]), y = __half2float(normalized[col + rotary / 2]);
+            const float c = cosf(angle), sn = sinf(angle);
+            output[col] = __float2half_rn(__fmaf_rn(x, c, -__fmul_rn(y, sn)));
+            output[col + rotary / 2] = __float2half_rn(__fmaf_rn(x, sn, __fmul_rn(y, c)));
+        }
+        for (int col = rotary + lane; col < CHANNELS; col += 32) output[col] = normalized[col];
+    } else {
+        output2[lane] = __float22half2_rn(normalized0);
+        output2[lane + 32] = __float22half2_rn(normalized1);
+    }
 }
+
+#ifndef USE_ROCM
+bool fastllm::qwen4::TryPrepareIndexer(const Data &packed, const Data &weight, const Data &positions,
+        int heads, int channels, int rotary, float eps, float theta, Data &query, Data &key) {
+    const auto &devices = packed.dataDeviceIds;
+    if (devices.size() != 1 || packed.dims.size() != 3 || packed.dims[1] < 2 ||
+        heads < 1 || channels != 128 || rotary <= 0 ||
+        rotary % 2 || rotary > channels || packed.dims.back() != (int64_t(heads) + 1) * channels ||
+        packed.dataType != FLOAT16 || weight.dataType != FLOAT32 || positions.dataType != FLOAT32 ||
+        positions.dims.size() != 2 || positions.dims[0] == 3 || positions.dims[0] != packed.dims[0] ||
+        positions.dims[1] < packed.dims[1] || weight.dims != std::vector<int>{channels} ||
+        !DenseOn(packed, devices) || !DenseOn(weight, devices) || !DenseOn(positions, devices) ||
+        uintptr_t(packed.cudaData) % alignof(half2)) return false;
+    const uint64_t blocks = packed.Count(0) / channels;
+    if (blocks > INT_MAX) return false;
+    const int batch = packed.dims[0], sequence = packed.dims[1];
+    if (!PrepareOutput(query, FLOAT16, {batch, sequence, heads, channels}, devices[0]) ||
+        !PrepareOutput(key, FLOAT16, {batch, sequence, channels}, devices[0])) return false;
+    FastllmRMSNormHalf128ExactKernel<true><<<blocks, 32>>>(
+        (const half *)packed.cudaData, (const float *)weight.cudaData, (half *)query.cudaData, eps,
+        (half *)key.cudaData, (const float *)positions.cudaData, sequence, positions.dims[1], heads, rotary, theta);
+    checkCudaErrors("Qwen4 indexer preparation", cudaGetLastError());
+    return true;
+}
+#endif
 
 // Normalize Q and K directly from the token-major combined convolution
 // output. Each Q/K row uses the same lane mapping, reduction order, rsqrt,
@@ -7586,7 +7662,13 @@ bool FastllmCudaSigmoidMulTo(fastllm::Data &input,
     const int blocks = (len + threads - 1) / threads;
     const int channelLen = len / gateLen;
     bool launched = false;
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == fastllm::FLOAT32 && gate.dataType == fastllm::FLOAT32 &&
+        gateLen >= 32 && channelLen >= 128 && channelLen % 4 == 0 &&
+        !(reinterpret_cast<uintptr_t>(inputData) % alignof(float4))) {
+        FastllmSigmoidMulRowsKernel<<<gateLen, std::min(256, channelLen / 4)>>>(
+            static_cast<float4 *>(inputData), static_cast<const float *>(gateData), channelLen / 4);
+        launched = true;
+    } else if (input.dataType == fastllm::DataType::FLOAT32) {
         launched = FastllmCudaLaunchSigmoidMulTo(
             (float*)inputData, gateData, gate.dataType,
             len, gateLen, channelLen, blocks, threads);
@@ -12417,10 +12499,10 @@ __global__ void FastllmFusedSigmoidSelectExpert256Top10Kernel(
     }
 }
 
-template <bool Softmax, int Experts, int TopK, bool Sigmoid = false>
+template <bool Softmax, int Experts, int TopK, bool Sigmoid = false, bool BatchSoftmax = false>
 __global__ void FastllmSelectExpertFixedTopKKernel(const float *logits, const float *bias, int32_t *index,
                                                    float *score, int hasBias, int needNorm, float routeScale) {
-    fastllm::cuda::SelectExpertFixedRow<Softmax, Experts, TopK, Sigmoid>(
+    fastllm::cuda::SelectExpertFixedRow<Softmax, Experts, TopK, Sigmoid, BatchSoftmax>(
         logits, bias, index, score, hasBias, needNorm, routeScale);
 }
 
@@ -13547,9 +13629,13 @@ bool FastllmCudaFusedSoftmaxSelectExpert(
             return false;
         }
         const int tokens = (int)(logits.Count(0) / 512);
-        FastllmSelectExpertFixedTopKKernel<true, 512, 10><<<tokens, 256>>>(
-            cudaLogits, cudaBias, cudaIndex, cudaScore,
-            hasBias ? 1 : 0, needNorm ? 1 : 0, routeScale);
+        if (tokens >= 32 && !hasBias) {
+            FastllmSelectExpertFixedTopKKernel<true, 512, 10, false, true><<<tokens, 256>>>(
+                cudaLogits, nullptr, cudaIndex, cudaScore, 0, needNorm, routeScale);
+        } else {
+            FastllmSelectExpertFixedTopKKernel<true, 512, 10><<<tokens, 256>>>(
+                cudaLogits, cudaBias, cudaIndex, cudaScore, hasBias, needNorm, routeScale);
+        }
         const cudaError_t state = cudaGetLastError();
         if (state != cudaSuccess) {
             checkCudaErrors(

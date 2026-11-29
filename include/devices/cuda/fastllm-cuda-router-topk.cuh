@@ -234,4 +234,111 @@ __device__ __forceinline__ void SelectRouterTopK(const float *probabilityLogits,
         }
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+// Thirty-two groups contribute a maximum each. Their Kth maximum is a lower
+// bound on the row's Kth probability, so discarding smaller values is exact.
+template<int K>
+__device__ __forceinline__ void SelectSoftmaxShortlist512(const float *probabilities, int *ids,
+        float *scores, bool normalize, float scale, float *groupMaxima, RouterTopKScratch<K> &scratch) {
+    static_assert(K >= 8 && K < 32); // Each legacy list starts with eight experts.
+    constexpr unsigned full = 0xffffffffu;
+    __shared__ int count, candidates[32];
+    __shared__ float floor;
+    const int tid = threadIdx.x, lane = tid % 32;
+    const float a = probabilities[tid], b = probabilities[tid + 256];
+    float peak = fmaxf(isfinite(a) ? a : -FLT_MAX, isfinite(b) ? b : -FLT_MAX);
+#pragma unroll
+    for (int offset = 4; offset; offset /= 2)
+        peak = fmaxf(peak, __shfl_xor_sync(full, peak, offset));
+    if (tid % 8 == 0) groupMaxima[tid / 8] = peak;
+    if (tid == 0) count = 0;
+    __syncthreads();
+
+    if (tid < 32) {
+        float value = groupMaxima[lane];
+#pragma unroll
+        for (int size = 2; size <= 32; size *= 2) {
+#pragma unroll
+            for (int step = size/2; step; step /= 2) {
+                const float other = __shfl_xor_sync(full, value, step);
+                const bool takeMin = bool(lane & step) != bool(lane & size);
+                value = takeMin ? fminf(value, other) : fmaxf(value, other);
+            }
+        }
+        if (lane == K-1) floor = value;
+    }
+    __syncthreads();
+    const unsigned first = __ballot_sync(full, a >= floor), second = __ballot_sync(full, b >= floor);
+    const unsigned preceding = (1u << lane) - 1;
+    int base = 0;
+    if (lane == 0) base = atomicAdd(&count, __popc(first) + __popc(second));
+    base = __shfl_sync(full, base, 0);
+    const int posA = base + __popc(first & preceding);
+    const int posB = base + __popc(first) + __popc(second & preceding);
+    if (a >= floor && posA < 32) candidates[posA] = tid;
+    if (b >= floor && posB < 32) candidates[posB] = tid + 256;
+    __syncthreads();
+    if (tid >= 32) return;
+    if (count < K || count > 32 || floor == -FLT_MAX) {
+        SelectRouterTopK<512,K>(probabilities, nullptr, ids, scores, 0, normalize, scale, scratch);
+        return;
+    }
+
+    int expert = lane < count ? candidates[lane] : 0;
+    float key = lane < count ? probabilities[expert] : -FLT_MAX;
+    // The 64 legacy lists merge at strides 32,16,...,1. Among retained ties
+    // the left list comes first, followed by increasing position in that list.
+    unsigned priority = (__brev(unsigned(expert) & 63u) >> 26) * 8 + unsigned(expert / 64);
+#pragma unroll
+    for (int size = 2; size <= 32; size *= 2) {
+#pragma unroll
+        for (int step = size/2; step; step /= 2) {
+            const float other = __shfl_xor_sync(full, key, step);
+            const unsigned otherPriority = __shfl_xor_sync(full, priority, step);
+            const bool takeMin = bool(lane & step) != bool(lane & size);
+            const bool swap = takeMin ? (other < key || (other == key && otherPriority > priority))
+                                      : (other > key || (other == key && otherPriority < priority));
+            if (swap) { key = other; priority = otherPriority; }
+        }
+    }
+    expert = int(__brev(priority / 8) >> 26) + int(priority % 8) * 64;
+    unsigned winners = (1u << K) - 1;
+    const float cutoff = __shfl_sync(full, key, K-1);
+    if (cutoff == __shfl_sync(full, key, K)) {
+        // At each truncation the right list gets first choice of the remaining
+        // slots. Preserve this rule even when ties span several merge levels.
+        unsigned alive = __ballot_sync(full, lane < count);
+        const unsigned above = __ballot_sync(full, key > cutoff);
+        const unsigned equal = __ballot_sync(full, key == cutoff);
+#pragma unroll
+        for (int stride = 32; stride; stride /= 2) {
+            const unsigned group = __match_any_sync(full, expert & (stride-1));
+            const unsigned right = __ballot_sync(full, (expert & stride) != 0);
+            const unsigned tied = equal & group & alive;
+            const int before = __popc(above & group) + ((expert & stride) ? __popc(tied & right & preceding)
+                                           : __popc(tied & right) + __popc(tied & ~right & preceding));
+            alive = __ballot_sync(full, (alive & (1u << lane)) &&
+                                        (key > cutoff || (key == cutoff && before < K)));
+        }
+        winners = alive;
+    }
+    float denominator = 1.f;
+    if (normalize) {
+        denominator = 0.f;
+        unsigned remaining = winners;
+#pragma unroll
+        for (int i = 0; i < K; ++i) {
+            denominator += __shfl_sync(full, key, __ffs(remaining)-1);
+            remaining &= remaining-1;
+        }
+        if (!isfinite(denominator) || fabsf(denominator) < 1e-20f) denominator = 1.f;
+    }
+    if (winners & (1u << lane)) {
+        const int rank = __popc(winners & preceding);
+        ids[rank] = expert;
+        scores[rank] = key / denominator * scale;
+    }
+}
+#endif
 }} // namespace fastllm::cuda

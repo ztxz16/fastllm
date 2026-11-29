@@ -1,0 +1,417 @@
+#include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/fastllm-cuda-gguf-projections.h"
+#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-device-scope.h"
+#include "utils/kernel_registry.h"
+#include "utils.h"
+#include <climits>
+
+namespace fastllm::qwen4 {
+#ifndef USE_ROCM
+bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &router, Data &gateUp,
+        Data &down, Data &gate, std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared) {
+    const bool reuse = prefill && FastllmCudaCanShareMarlinPrefillInput(
+        experts.data(), experts.size(), uint64_t(input.dims.front()) * topK);
+    const bool deferGate = reuse && experts[2]->dims.size() == 2 && experts[2]->dims[0] > 0;
+    return TryRouterSharedPrefill(input, router, gateUp, down, gate, logits, shared,
+                                  reuse ? &halfInput : nullptr, deferGate ? &terms : nullptr);
+}
+
+bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
+        std::vector<Data*> &experts, bool bf16Output, Data &output, Data &gateUp, Data &middle) {
+    return FastllmCudaTryMarlinPrefillAddShared(halfInput.cudaData ? halfInput : input, index, score,
+        terms.gate.cudaData ? terms.down : shared, output, gateUp, middle, experts.data(), experts.size(),
+        bf16Output, terms.gate.cudaData ? &terms.gate : nullptr);
+}
+
+void ResidentExpertPrefill::FinishShared(Data &output) const {
+    if (terms.gate.cudaData) {
+        CudaDeviceScope guard(terms.down.dataDeviceIds);
+        terms.Materialize(output);
+    }
+}
+
+bool TryGdnDecayMask(Data &decay, const Data &kkt, Data &mask, Data &attention) {
+    const auto &devices = decay.dataDeviceIds;
+    if (devices.size() != 1 || decay.dataType != FLOAT16 || kkt.dataType != FLOAT16 ||
+        !DenseOn(decay, devices) || !DenseOn(kkt, devices)) return false;
+    auto dims = decay.dims;
+    dims.push_back(dims.back());
+    if (kkt.dims != dims) return false;
+    CudaDeviceScope guard(devices);
+    return PrepareOutput(mask, FLOAT16, dims, devices[0]) &&
+           PrepareOutput(attention, FLOAT16, dims, devices[0]) &&
+           FastllmCudaCumSumDecayMaskNegMulCausal(decay, kkt, mask, attention);
+}
+
+bool TryGdnQkMask(Data &attention, const Data &mask) {
+    const auto &devices = attention.dataDeviceIds;
+    if (devices.size() != 1 || attention.dataType != FLOAT16 || mask.dataType != FLOAT16 ||
+        !DenseOn(attention, devices) || !DenseOn(mask, devices)) return false;
+    CudaDeviceScope guard(devices);
+    return FastllmCudaMulToCausalMask(attention, mask, 1.f, 1, 0.f);
+}
+#endif
+
+bool DenseOn(const Data &tensor, const std::vector<int> &devices) {
+    if (tensor.dataDevice != CUDA || !tensor.cudaData || tensor.multiDeviceData ||
+        tensor.dataDeviceIds != devices || tensor.dims.empty() ||
+        tensor.strides.size() != tensor.dims.size()) return false;
+    uint64_t stride = 1;
+    for (int i = int(tensor.dims.size()) - 1; i >= 0; --i) {
+        if (tensor.dims[i] <= 0 || tensor.strides[i] != stride) return false;
+        stride *= tensor.dims[i];
+    }
+    return true;
+}
+
+bool PrepareOutput(Data &workspace, DataType dataType,
+                   const std::vector<int> &dims, int device) {
+    const bool reset = workspace.isFake ||
+        workspace.dataDevice != DataDevice::CUDA ||
+        workspace.dataType != dataType ||
+        workspace.cudaData == nullptr ||
+        (!workspace.dataDeviceIds.empty() &&
+         workspace.dataDeviceIds[0] != device);
+    if (!reset && workspace.dims == dims &&
+        workspace.expansionBytes >= workspace.GetBytes()) return true;
+    if (reset) {
+        if (workspace.isFake) {
+            workspace.isFake = false;
+            workspace.cpuData = nullptr;
+            workspace.cudaData = nullptr;
+            workspace.deviceData = nullptr;
+            workspace.expansionSize = 0;
+            workspace.expansionBytes = 0;
+        } else {
+            workspace.FreeSpace();
+        }
+        workspace.dataType = dataType;
+        workspace.UpdateUnitSize();
+        workspace.dataDevice = DataDevice::CUDA;
+        workspace.dataDeviceIds = {device};
+        workspace.multiDeviceData = false;
+    }
+    workspace.Resize(dims);
+    workspace.Allocate(false);
+    return workspace.cudaData != nullptr;
+}
+
+static bool TrySharedQuantizedProjections(const Data &input, Data *const *weights, Data *const *outputs,
+                                   int count, const FastllmCudaGGUFProjectionHooks &hooks) {
+    if (input.dataDevice != CUDA || input.dataType != FLOAT16 || input.dims.empty() || count < 2)
+        return false;
+    for (int i = 0; i < count; ++i) {
+        if (!weights[i] || !outputs[i] || weights[i]->dataType != DATA_GGUF_FORMAT ||
+            weights[i]->dims.size() != 2 || weights[i]->dims[1] != input.dims.back()) return false;
+    }
+    CudaDeviceScope guard(input.dataDeviceIds);
+    auto dims = input.dims;
+    for (int i = 0; i < count; ++i) {
+        dims.back() = weights[i]->dims[0];
+        if (!PrepareOutput(*outputs[i], input.dataType, dims, FastllmCudaGetDevice())) return false;
+    }
+    return FastllmCudaGGUFLinearShared(input, weights, outputs, count, hooks);
+}
+
+static bool TryMultiLinear(const Data &input, const Data *const *weights,
+                    Data *const *outputs, int count, bool independent) {
+    if (!independent && (input.dims.size() < 2 || input.dims[1] != 1) && !kernels::Enabled()) return false;
+    if (weights == nullptr || outputs == nullptr ||
+        count < 2 || count > 4 ||
+        input.dataDevice != DataDevice::CUDA ||
+        input.dataType != DataType::FLOAT16 ||
+        input.cudaData == nullptr || input.multiDeviceData ||
+        input.dims.empty() || input.dims.back() <= 0) {
+        return false;
+    }
+    const int columns = input.dims.back();
+    const uint64_t inputCount = input.Count(0);
+    if (inputCount / columns > INT_MAX) return false;
+    const int rows = (int)(inputCount / columns);
+    if (rows < 1 ||
+        inputCount != (uint64_t)rows * columns) {
+        return false;
+    }
+    const int device = input.dataDeviceIds.empty()
+        ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+    for (int i = 0; i < count; i++) {
+        const Data *weight = weights[i];
+        if (weight == nullptr || outputs[i] == nullptr ||
+            weight->dataDevice != DataDevice::CUDA ||
+            weight->dataType != DataType::FLOAT16 ||
+            weight->cudaData == nullptr ||
+            weight->multiDeviceData || weight->dims.size() != 2 ||
+            weight->dims[0] <= 0 || weight->dims[1] != columns ||
+            (!weight->dataDeviceIds.empty() &&
+             weight->dataDeviceIds[0] != device)) {
+            return false;
+        }
+    }
+
+    CudaDeviceScope deviceGuard(input.dataDeviceIds);
+    for (int i = 0; i < count; i++) {
+        std::vector<int> dims = input.dims;
+        dims.back() = weights[i]->dims[0];
+        if (!PrepareOutput(
+                *outputs[i], DataType::FLOAT16, dims, device)) {
+            return false;
+        }
+    }
+    return FastllmCudaHalfMultiLinear(
+        input, weights, outputs, count);
+}
+
+void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, Data &alphaWeight,
+                Data &qkv, Data &z, Data &beta, Data &alpha, bool decodeEquivalent, bool independentRegions,
+                const std::function<void()> &qkvReady) {
+    const Data *weights[] = {
+        &qkvWeight, &zWeight, &betaWeight, &alphaWeight};
+    Data *outputs[] = {&qkv, &z, &beta, &alpha};
+    if (TryMultiLinear(input, weights, outputs, 4, decodeEquivalent)) {
+        if (qkvReady) qkvReady();
+        return;
+    }
+    auto projectGates = [&] {
+        const Data *weights[] = {&betaWeight, &alphaWeight};
+        Data *outputs[] = {&beta, &alpha};
+        if (!TryMultiLinear(input, weights, outputs, 2, true)) {
+            Linear(input, betaWeight, Data(), beta);
+            Linear(input, alphaWeight, Data(), alpha);
+        }
+    };
+    // A/B does not consume Q8. Overlap it with quantization, then fork
+    // QKV+convolution and Z only after their shared activations are ready.
+    int gatesRegion = 0, projectionRegion = 0;
+    auto beginGates = [&] {
+        if (independentRegions)
+            gatesRegion = FastllmCudaGraphBeginIndependentRegion();
+        projectGates();
+        if (gatesRegion) {
+            FastllmCudaGraphMarkParallelFirstDone(gatesRegion);
+            FastllmCudaGraphMarkParallelSecondBegin(gatesRegion);
+        }
+    };
+    auto beginProjections = [&] {
+        if (gatesRegion) projectionRegion = FastllmCudaGraphBeginIndependentRegion();
+    };
+    auto qkvDone = [&] {
+        if (qkvReady) qkvReady();
+        if (projectionRegion) {
+            FastllmCudaGraphMarkParallelFirstDone(projectionRegion);
+            FastllmCudaGraphMarkParallelSecondBegin(projectionRegion);
+        }
+    };
+    auto join = [&] {
+        if (projectionRegion) FastllmCudaGraphMarkParallelJoin(projectionRegion);
+        if (gatesRegion) FastllmCudaGraphMarkParallelJoin(gatesRegion);
+    };
+    Data *quantizedWeights[] = {&qkvWeight, &zWeight}, *quantizedOutputs[] = {&qkv, &z};
+    FastllmCudaGGUFProjectionHooks hooks{beginProjections,
+        [&](int index) { if (index == 0) qkvDone(); else join(); }, beginGates};
+    if (TrySharedQuantizedProjections(input, quantizedWeights, quantizedOutputs, 2, hooks)) return;
+    beginGates();
+    beginProjections();
+    Linear(input, qkvWeight, Data(), qkv);
+    qkvDone();
+    Linear(input, zWeight, Data(), z);
+    join();
+}
+
+bool TryProjectQsa(const Data &input, Data *const *weights, Data *const *outputs, bool decodeEquivalent) {
+    return TrySharedQuantizedProjections(input, weights, outputs, 3, {}) ||
+           TryMultiLinear(input, weights, outputs, 3, decodeEquivalent);
+}
+
+bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows) {
+    return input.dataDevice == CUDA && input.dataType == FLOAT32 && rows >= 8 &&
+           down.dataType == FLOAT16 && inject.dataType == FLOAT16;
+}
+bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int groups, Data &mixed) {
+#ifdef CUDA_NO_TENSOR_CORE
+    return false;
+#else
+    if (normalized.dataDevice != CUDA || normalized.dataType != FLOAT32 ||
+        normalized.dims.empty() || normalized.dims.back() <= 0 ||
+        lowRank.dataType != FLOAT32 || up.dataType != FLOAT16) return false;
+    const auto rows = normalized.Count(0) / normalized.dims.back();
+    if (rows < 8 && !(rows == 1 && groups == 4 && up.dims == std::vector<int>{10240, 320})) return false;
+    Qwen4HyperMixProjected(normalized, lowRank, up, groups, mixed);
+    return true;
+#endif
+}
+
+#ifdef USE_ROCM
+bool TryHyperMix(bool, const Data &, const Data *, Data &, Data &, Data &, int, DataType, Data &, Data &) {
+    return false;
+}
+#endif
+
+bool TryHyperRead(const Data &input, const Data *block, const Data *previousInjection,
+                  Data &norm, Data &down, Data &up, Data *inject, Data *residual, Data &mixed,
+                  Data *injection, DataType mixedType, int groups, float eps, bool referenceMode,
+                  const std::function<void()> &reference) {
+    if (kernels::Enabled() && groups > 0 && input.dataDevice == CUDA && input.dataType == FLOAT32 &&
+        !input.dims.empty() && input.dims.back() > 0 && input.dims.back() % groups == 0 && down.dataType == FLOAT16 && up.dataType == FLOAT16 &&
+        down.dims.size() == 2 && norm.dataType == FLOAT32 &&
+        (!inject || inject->dataType == FLOAT16)) {
+        CudaDeviceScope guard(input.dataDeviceIds);
+        for (Data *w : {&norm, &down, &up, inject})
+            if (w) w->ToDevice(CUDA, input.dataDeviceIds);
+        auto mixedDims = input.dims; mixedDims.back() /= groups;
+        auto injectDims = input.dims; injectDims.back() = groups;
+        const int device = FastllmCudaGetDevice();
+        bool ready = PrepareOutput(mixed, mixedType, mixedDims, device);
+        if (residual) ready = ready && PrepareOutput(*residual, FLOAT32, input.dims, device);
+        if (injection) ready = ready && PrepareOutput(*injection, FLOAT32, injectDims, device);
+        if (ready && FastllmCudaQwen4SelectHyperRead(input, block, previousInjection,
+                norm, down, up, inject, residual, mixed, injection,
+                groups, eps, referenceMode, reference)) return true;
+    }
+    return false;
+}
+
+bool SupportsGdnDimensions(int keyDim, int valueDim) {
+    return keyDim == 128 && valueDim == 128;
+}
+GdnPrefill SelectGdnPrefill(const Data &qkv, int keyDim, int valueDim, int chunkSize) {
+    if (qkv.dataDevice != CUDA || qkv.dims.size() < 2 || chunkSize <= 0) return GdnPrefill::Chunk;
+    const int batch = qkv.dims[0], sequence = qkv.dims[1];
+    if (qkv.dataType == FLOAT16 && FastllmCudaCanUseTritonChunkGdnPrefill(batch,
+            (sequence + chunkSize - 1) / chunkSize, chunkSize, keyDim, valueDim, true))
+        return GdnPrefill::MixedChunk;
+    if (sequence >= 64 && SupportsGdnDimensions(keyDim, valueDim)) return GdnPrefill::Recurrent;
+    return GdnPrefill::Chunk;
+}
+
+bool TryDecodeGdn(const Data &qkv, const Data &alpha, const Data &beta, const Data &aLog,
+                  const Data &dt, const Data &norm, const Data &z, Data &state, GdnHeads heads,
+                  DataType activation, float normEps, bool tiled, Data &output) {
+    if (qkv.dataDevice != CUDA || activation != FLOAT16 || z.dims.size() != 3 ||
+        !SupportsGdnDimensions(heads.keyDim, heads.valueDim))
+        return false;
+    CudaDeviceScope guard(qkv.dataDeviceIds);
+    return PrepareOutput(output, FLOAT16, {z.dims[0], z.dims[1], heads.values * heads.valueDim},
+                         FastllmCudaGetDevice()) &&
+           FastllmCudaQwen4GatedDeltaRuleDecodeOutput(qkv, alpha, beta, aLog, dt, norm, z, state, output,
+                                                      heads.keys, heads.values, 1e-6f, normEps, tiled);
+}
+
+bool TryCaptureGdn(const Data &qkv, const Data &alpha, const Data &beta, const Data &aLog,
+                   const Data &dt, Data &state, Data &nextState, GdnHeads heads, Data &core, Data &updates) {
+    if (qkv.dataDevice != CUDA || alpha.dims.size() != 3 || !SupportsGdnDimensions(heads.keyDim, heads.valueDim))
+        return false;
+    CudaDeviceScope guard(qkv.dataDeviceIds);
+    const int device = FastllmCudaGetDevice(), batch = alpha.dims[0], sequence = alpha.dims[1];
+    if (PrepareOutput(core, FLOAT32, {batch, sequence, heads.values * heads.valueDim}, device) &&
+        PrepareOutput(updates, FLOAT32, {batch, sequence, heads.values, heads.keyDim + heads.valueDim + 1}, device) &&
+        FastllmCudaQwen4GatedDeltaRuleCaptureUpdates(qkv, alpha, beta, aLog, dt, state, nextState,
+                                                     core, updates, heads.keys, heads.values, 1e-6f))
+        return true;
+    updates.Resize({0});
+    return false;
+}
+
+bool TryGdnOutputGate(const Data &core, const Data &z, const Data &weight, DataType activation,
+                      float eps, Data &output) {
+    if (activation != FLOAT16 || core.dataDevice != CUDA || core.dataType != FLOAT32 ||
+        z.dataDevice != CUDA || z.dataType != FLOAT16) return false;
+    CudaDeviceScope guard(core.dataDeviceIds);
+    return PrepareOutput(output, FLOAT16, core.dims, FastllmCudaGetDevice()) &&
+           FastllmCudaQwen4GdnOutputGateExact(core, weight, z, output, eps);
+}
+
+bool CanBatchGdn(const Data &input, int keyDim, int valueDim) {
+    return input.dataDevice == CUDA && input.dataType == FLOAT16 && SupportsGdnDimensions(keyDim, valueDim);
+}
+bool TryBatchGdnConvolution(const Data &qkv, const Data &weight, const std::vector<Data*> &states,
+                            int taps, Data &output) {
+    CudaDeviceScope guard(qkv.dataDeviceIds);
+    return PrepareOutput(output, FLOAT32, qkv.dims, FastllmCudaGetDevice()) &&
+           FastllmCudaCausalDepthwiseConv1DDecodeBatch(qkv, weight, states, output, taps, true);
+}
+
+bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &alpha, const Data &beta,
+                       const Data &z, const Data &aLog, const Data &dtBias, const Data &norm,
+                       int keyHeads, int valueHeads, int valueDim, float normEps, Data &output) {
+    const int rows = int(requests.size());
+    if (rows < 1 || z.dims != std::vector<int>{1, rows, valueHeads * valueDim} ||
+        alpha.dims != std::vector<int>{1, rows, valueHeads} || beta.dims != alpha.dims) return false;
+    CudaDeviceScope guard(z.dataDeviceIds);
+    if (!PrepareOutput(output, FLOAT16, z.dims, FastllmCudaGetDevice())) return false;
+    std::vector<Data> gates(rows), alphas(rows), betas(rows), outputs(rows);
+    std::vector<FastllmCudaQwen4GdnDecodeRequest> native;
+    native.reserve(rows);
+    auto view = [](Data &out, const Data &source, int row) {
+        out.FakeFrom(source, size_t(row) * source.dims.back() * source.unitSize);
+        out.Resize({1, 1, source.dims.back()});
+    };
+    for (int i = 0; i < rows; ++i) {
+        view(gates[i], z, i);
+        view(alphas[i], alpha, i);
+        view(betas[i], beta, i);
+        view(outputs[i], output, i);
+        native.push_back({requests[i].convolved, &alphas[i], &betas[i], &gates[i],
+                          requests[i].state, &outputs[i]});
+    }
+    return FastllmCudaQwen4GatedDeltaRuleDecodeOutputBatch(native, aLog, dtBias, norm,
+                                                           keyHeads, valueHeads, 1e-6f, normEps);
+}
+
+bool CanBatchQsa(const Data &input, DataType activation, int indexKvHeads, int headDim) {
+    return input.dataDevice == CUDA && activation == FLOAT16 && indexKvHeads == 1 &&
+           (headDim == 128 || headDim == 256);
+}
+bool CanCompressQsa(int sequence, int ratio, int headDim, int rotaryDim) {
+    return sequence > 0 && sequence <= ratio && ratio == 4 && headDim == 128 && rotaryDim == 64;
+}
+bool TrySelectExperts(const Data &logits, int topK, bool normalize, float scale, Data &ids, Data &scores) {
+    if (logits.dataDevice != CUDA || logits.dataType != FLOAT32 || logits.dims.empty() ||
+        logits.dims.back() != 512 || topK != 10) return false;
+    FusedSoftmaxSelectExpert(logits, ids, scores, topK, normalize, scale, nullptr);
+    return true;
+}
+static bool SupportsPleProjection(const Data &weight, int inputWidth) {
+    return weight.dataType == FLOAT16 && weight.dims.size() == 2 &&
+           weight.dims[1] == inputWidth && inputWidth > 512 && inputWidth != 640;
+}
+bool TryPleProjection(const Data &input, Data &weight, Data &out) {
+    if (input.dataDevice != CUDA || input.dataType != FLOAT32 || input.dims.size() < 2 ||
+        input.dims[1] <= 1 || !SupportsPleProjection(weight, input.dims.back())) return false;
+    CudaDeviceScope guard(input.dataDeviceIds);
+    auto dims = input.dims;
+    dims.back() = weight.dims.front();
+    weight.ToDevice(CUDA, input.dataDeviceIds);
+    return PrepareOutput(out, FLOAT32, dims, FastllmCudaGetDevice()) &&
+           FastllmCudaFp32Fp16IndependentRows(input, weight, out);
+}
+bool TryBatchPle(Data &residual, const Data &key, const Data &value, const Data &conv,
+                 const Data &norm, const std::vector<const Data *> &histories, int embed, int groups,
+                 int kernel, int dilation, float eps, const std::function<void(Data &, Data &, Data &)> &project) {
+    if (histories.empty() || residual.dims.size() != 3 || residual.dims[0] != 1 ||
+        residual.dims[1] != histories.size() || !residual.cudaData || groups <= 0 ||
+        kernel < 2 || dilation <= 0) return false;
+    const int channels = residual.dims.back();
+    if (residual.dataType != FLOAT32 || residual.dataDevice != CUDA ||
+        !SupportsPleProjection(key, embed) || !SupportsPleProjection(value, embed) ||
+        conv.dataDevice != CUDA || conv.dataDeviceIds != residual.dataDeviceIds ||
+        conv.dataType != FLOAT32 || !conv.cudaData || conv.Count(0) != size_t(channels)*kernel)
+        return false;
+    const std::vector<int> shape{(kernel - 1) * dilation, channels};
+    for (auto *h : histories)
+        if (!h || h->dims != shape || h->dataDevice != CUDA || h->dataDeviceIds != residual.dataDeviceIds ||
+            h->dataType != FLOAT32 || !h->cudaData) return false;
+    std::vector<float *> pointers;
+    pointers.reserve(histories.size());
+    for (auto *h : histories) pointers.push_back(static_cast<float *>(h->cudaData));
+    Data k, q, v, gated, normalized;
+    project(k, q, v);
+    ToDataType(q, k.dataType);
+    ToDataType(v, k.dataType);
+    Qwen4PLEGate(k, q, v, groups, gated);
+    Qwen4GroupedRMSNorm(gated, norm, eps, groups, normalized);
+    AssertInFastLLM(FastllmCudaQwen4PLEDecodeBatch(normalized, gated, conv, pointers, residual, kernel, dilation),
+                    "Qwen batch PLE history update failed.");
+    return true;
+}
+}

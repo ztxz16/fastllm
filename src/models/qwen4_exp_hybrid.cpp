@@ -7,6 +7,7 @@
 #include "devices/disk/diskdevice.h"
 #include "utils.h"
 #ifdef USE_CUDA
+#include "devices/cuda/qwen4-fusion-backend.h"
 #ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-moe-prefetch.h"
@@ -198,7 +199,7 @@ namespace fastllm {
                 batch * sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
                 (prepared->outputTarget->cudaData == nullptr ||
                  prepared->outputTarget->dataType == DataType::FLOAT32) &&
-                Qwen4PrepareCudaWorkspaceOnCurrentDevice(*prepared->outputTarget, DataType::FLOAT32,
+                qwen4::PrepareOutput(*prepared->outputTarget, DataType::FLOAT32,
                                                          flattened.dims, FastllmCudaGetDevice())) {
                 borrowed.FakeFrom(*prepared->outputTarget, 0);
                 borrowed.Resize(flattened.dims);
@@ -617,7 +618,7 @@ namespace fastllm {
         if (batch == 1 && inputIds.dims == std::vector<int>({1, 1}) &&
             !DiskMoeLayerIndices(weights).empty() &&
             !prefill && !threadTpState && threadTpRank < 0 && Qwen4MtpDraftsPerStep() == 0 &&
-            std::getenv("FASTLLM_QWEN4_DUMP_DIR") == nullptr && Qwen4CudaOnlyDeviceMap(deviceMap)) {
+            Qwen4TensorDumpDirectory() == nullptr && Qwen4CudaOnlyDeviceMap(deviceMap)) {
             std::map<int, int> ratios;
             const auto devices = ParseDeviceIds(SelectDeviceFromMap(deviceMap, 1, block_cnt), "cuda", ratios);
             asyncDisk = devices.size() == 1;
@@ -647,6 +648,7 @@ namespace fastllm {
             const int action = frame.BeginLayer(layer);
             if (action == ForwardState::Complete) break;
             if (action == ForwardState::Skip) continue;
+            if (frame.RunAttention(layer) == ForwardState::Complete) break;
             frame.RunExperts(layer);
             frame.PrefetchExperts(layer + 1);
             frame.EndLayer(layer);

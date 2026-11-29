@@ -3738,6 +3738,11 @@ namespace fastllm {
             fallbackConfig.tool_call_allowed_token_ids.clear();
             return LLMSampling(logits, outerOffset, fallbackConfig, tokens);
         }
+        return LLMSamplingSortedCandidates(v, topk, config.top_p);
+    }
+
+    int LLMSamplingSortedCandidates(const std::vector<std::pair<float, int>> &v, int topk, float topP) {
+        AssertInFastLLM(topk > 0 && !v.empty(), "Sampling requires at least one candidate.");
         topk = std::min(topk, (int)v.size());
         float psum = 0.0, maxValue = v.begin()->first;
         std::vector <float> ps;
@@ -3749,7 +3754,7 @@ namespace fastllm {
         for (int i = 0; i < topk; i++) {
             ps[i] /= psum;
             curSum += ps[i];
-            if (curSum > config.top_p) {
+            if (curSum > topP) {
                 topk = i + 1;
                 break;
             }
@@ -4529,9 +4534,19 @@ namespace fastllm {
              {"biass___batch", (int)biass.size()}});
     }
 
-    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass, 
+    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass,
                 Data &w1, Data &w2, Data &w3, Data &curInput, Data &curOutput,
                 float sharedScale, Data &output, int layer, MoeGateType gateType,
+                bool expertParallel, float swigluLimit, bool deepSeekV4Mode,
+                Data *pairedReduceInput, int activationQuantBlock, bool quantizeSharedExpert) {
+        MergeMOE(input, index, score, weights, biass, w1, w2, w3, curInput, curOutput, sharedScale, output,
+                 layer, MoeActivationPrecision::Preserve, gateType, expertParallel, swigluLimit, deepSeekV4Mode,
+                 pairedReduceInput, activationQuantBlock, quantizeSharedExpert);
+    }
+
+    void MergeMOE(const Data &input, const Data &index, const Data &score, std::vector <Data*> &weights, std::vector <Data*> &biass,
+                Data &w1, Data &w2, Data &w3, Data &curInput, Data &curOutput,
+                float sharedScale, Data &output, int layer, MoeActivationPrecision precision, MoeGateType gateType,
                 bool expertParallel, float swigluLimit, bool deepSeekV4Mode,
                 Data *pairedReduceInput, int activationQuantBlock, bool quantizeSharedExpert) {
         DataDict datas = {
@@ -4544,14 +4559,13 @@ namespace fastllm {
         if (pairedReduceInput != nullptr) {
             datas["pairedReduceInput"] = pairedReduceInput;
         }
-        curExecutor->Run("MergeMOE", datas,
-                                        {{"sharedScale", sharedScale}, {"swigluLimit", swigluLimit}},
-                                        {{"weights___batch", (int)weights.size()}, {"biass___batch", (int)biass.size()},
-                                         {"layer", layer}, {"gateType", (int)gateType},
-                                         {"expertParallel", expertParallel ? 1 : 0},
-                                         {"deepSeekV4Mode", deepSeekV4Mode ? 1 : 0},
-                                         {"activationQuantBlock", activationQuantBlock},
-                                         {"quantizeSharedExpert", quantizeSharedExpert ? 1 : 0}});
+        IntDict options = {{"weights___batch", (int)weights.size()}, {"biass___batch", (int)biass.size()},
+                           {"layer", layer}, {"gateType", (int)gateType}, {"expertParallel", expertParallel},
+                           {"deepSeekV4Mode", deepSeekV4Mode}, {"activationQuantBlock", activationQuantBlock},
+                           {"quantizeSharedExpert", quantizeSharedExpert}};
+        if (precision == MoeActivationPrecision::AllowQuantized)
+            options.emplace("allowQuantizedExpertActivations", 1);
+        curExecutor->Run("MergeMOE", datas, {{"sharedScale", sharedScale}, {"swigluLimit", swigluLimit}}, options);
     }
 
     void FusedMOE(const Data &input, const Data &index, const Data &score,

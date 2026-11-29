@@ -1,0 +1,113 @@
+#pragma once
+#include "fastllm.h"
+
+namespace fastllm::qwen4 {
+void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, Data &alphaWeight,
+                Data &qkv, Data &z, Data &beta, Data &alpha, bool decodeEquivalent, bool independentRegions,
+                const std::function<void()> &qkvReady);
+bool TryProjectQsa(const Data &input, Data *const *weights, Data *const *outputs, bool decodeEquivalent);
+
+// Down + injection -> SiLU / sigmoid -> up -> grouped residual mix.
+// A decline precedes all output writes. An error after submission propagates.
+bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *halfNormalized, Data &down,
+                 Data &inject, Data &up, int groups, DataType mixedType, Data &mixed, Data &injection);
+bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows);
+#if !defined(USE_ROCM)
+struct PrefillL2Policy {
+    struct Rank { int device; size_t original, candidate; };
+    int rows;
+    std::vector<Rank> ranks;
+};
+
+// The limit belongs to a CUDA context. Change all participating ranks together
+// and restore their incoming limits before returning to the scheduler.
+class PrefillL2Scope {
+public:
+    PrefillL2Scope() = default;
+    PrefillL2Scope(const PrefillL2Scope &) = delete;
+    PrefillL2Scope &operator=(const PrefillL2Scope &) = delete;
+    ~PrefillL2Scope();
+    void Enter(const PrefillL2Policy &policy);
+private:
+    friend std::shared_ptr<const PrefillL2Policy> TunePrefillL2(
+        const std::vector<int> &, int, int, int, const std::function<double()> &);
+    bool Acquire(const PrefillL2Policy &policy);
+    bool Apply();
+    void Restore();
+    const PrefillL2Policy *policy = nullptr;
+    size_t changed = 0;
+};
+std::shared_ptr<const PrefillL2Policy> TunePrefillL2(const std::vector<int> &devices,
+    int rows, int groups, int width, const std::function<double()> &measurePrefillMs);
+
+struct SharedExpertTerms {
+    Data down, gate;
+    void Materialize(Data &output) const;
+};
+
+struct ResidentExpertPrefill {
+    bool ProjectRouterAndShared(const Data &input, Data &router, Data &gateUp, Data &down, Data &gate,
+            std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared);
+    bool TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
+            std::vector<Data*> &experts, bool bf16Output, Data &output, Data &gateUp, Data &middle);
+    void FinishShared(Data &output) const;
+private:
+    Data halfInput;
+    SharedExpertTerms terms;
+};
+
+bool TryRouterSharedPrefill(const Data &input, const Data &router, const Data &gateUp, const Data &down,
+                            const Data &gate, Data &routerLogits, Data &sharedOutput, Data *halfInput = nullptr,
+                            SharedExpertTerms *terms = nullptr);
+bool TryGdnDecayMask(Data &decay, const Data &kkt, Data &mask, Data &attention);
+bool TryPrepareIndexer(const Data &packed, const Data &weight, const Data &positions,
+                       int heads, int channels, int rotary, float eps, float theta, Data &query, Data &key);
+bool TryGdnQkMask(Data &attention, const Data &mask);
+bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Data &scales, const Data &affine,
+                         Data &down, Data &inject, Data &up, int groups, Data &mixed, Data &injection,
+                         DataType mixedType = FLOAT32);
+bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection, const Data &weight,
+                     int groups, float eps, Data &residual, Data &scales, Data &projection);
+bool TryFactoredMix(const Data &residual, const Data &scales, const Data &weight, const Data &lowRank,
+                    Data &up, int groups, Data &mixed);
+bool FinishFactoredMix(const Data &residual, const Data &scales, const Data &weight,
+                       const Data &logits, int groups, Data &mixed);
+#endif
+bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int groups, Data &mixed);
+
+bool DenseOn(const Data &tensor, const std::vector<int> &devices);
+bool PrepareOutput(Data &output, DataType type, const std::vector<int> &dims, int device);
+bool TryPleProjection(const Data &input, Data &weight, Data &output);
+bool TryHyperRead(const Data &input, const Data *block, const Data *previousInjection,
+                  Data &norm, Data &down, Data &up, Data *inject, Data *residual, Data &mixed,
+                  Data *injection, DataType mixedType, int groups, float eps, bool referenceMode,
+                  const std::function<void()> &reference);
+
+bool SupportsGdnDimensions(int keyDim, int valueDim);
+enum class GdnPrefill { Chunk, MixedChunk, Recurrent };
+GdnPrefill SelectGdnPrefill(const Data &qkv, int keyDim, int valueDim, int chunkSize);
+struct GdnHeads { int keys, values, keyDim, valueDim; };
+bool TryDecodeGdn(const Data &qkv, const Data &alpha, const Data &beta, const Data &aLog,
+                  const Data &dt, const Data &norm, const Data &z, Data &state, GdnHeads heads,
+                  DataType activation, float normEps, bool tiled, Data &output);
+bool TryCaptureGdn(const Data &qkv, const Data &alpha, const Data &beta, const Data &aLog,
+                   const Data &dt, Data &state, Data &nextState, GdnHeads heads, Data &core, Data &updates);
+bool TryGdnOutputGate(const Data &core, const Data &z, const Data &weight, DataType activation,
+                      float eps, Data &output);
+struct GdnDecodeRow {
+    const Data *convolved;
+    Data *state;
+};
+bool TryBatchGdnConvolution(const Data &qkv, const Data &weight, const std::vector<Data*> &states,
+                            int taps, Data &output);
+bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &alpha, const Data &beta,
+                       const Data &z, const Data &aLog, const Data &dtBias, const Data &norm,
+                       int keyHeads, int valueHeads, int valueDim, float normEps, Data &output);
+bool CanBatchGdn(const Data &input, int keyDim, int valueDim);
+bool CanBatchQsa(const Data &input, DataType activation, int indexKvHeads, int headDim);
+bool CanCompressQsa(int sequence, int ratio, int headDim, int rotaryDim);
+bool TrySelectExperts(const Data &logits, int topK, bool normalize, float scale, Data &ids, Data &scores);
+bool TryBatchPle(Data &residual, const Data &keyWeight, const Data &valueWeight, const Data &conv,
+                 const Data &norm, const std::vector<const Data *> &histories, int embed, int groups,
+                 int kernel, int dilation, float eps, const std::function<void(Data &, Data &, Data &)> &project);
+}

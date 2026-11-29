@@ -267,7 +267,8 @@ set(FASTLLM_CXX_SOURCES src/exl3.cpp src/fastllm.cpp src/pd.cpp src/models/naive
         src/models/glm.cpp src/models/minicpm.cpp src/models/minicpm3.cpp src/models/internlm2.cpp src/models/bert.cpp src/models/moe.cpp src/models/deepseekv2.cpp src/models/deepseekv4.cpp
         src/models/deepseekv41.cpp src/models/deepseekv41_execution.cpp src/models/deepseekv41_gpu.cpp src/models/deepseekv41_hybrid.cpp src/models/deepseekv41_vision.cpp src/models/deepseekv41_dspark.cpp src/models/dots3_note.cpp
         src/models/phi3.cpp src/models/xlmroberta.cpp src/models/cogvlm.cpp src/models/qwen3.cpp src/models/sensenova_loop.cpp src/models/inkling2/model.cpp src/models/inkling2/gguf.cpp src/models/qwen3_moe.cpp src/models/hy_v3.cpp src/models/hy4_flash.cpp src/models/hy4_flash_gpu.cpp src/models/hy4_flash_hybrid.cpp src/models/hy4_flash_kv.cpp src/models/hy4_flash_gguf.cpp src/models/qwen3_next.cpp
-        src/models/qwen4_exp.cpp src/models/qwen4_exp_moe.cpp src/models/qwen4_exp_gpu.cpp
+        src/models/qwen4_exp.cpp src/models/qwen4_exp_gdn.cpp src/models/qwen4_exp_qsa.cpp
+        src/models/qwen4_exp_hc.cpp src/models/qwen4_exp_moe.cpp src/models/qwen4_exp_gpu.cpp
         src/models/qwen4_exp_graph.cpp src/models/qwen4_exp_gpu_graph.cpp src/models/qwen4_exp_hybrid_graph.cpp
         src/models/qwen4_exp_hybrid.cpp src/models/qwen4_exp_hybrid_parallel.cpp src/models/qwen4_exp_tp.cpp
         src/models/qwen4_exp_pp.cpp
@@ -532,6 +533,7 @@ if (USE_CUDA)
         src/devices/cuda/moe/fastllm-moe-gguf-cache.cu
         src/devices/cuda/moe/fastllm-disk-moe-async.cu
         src/devices/cuda/moe/fastllm-moe-v41-gguf.cu
+        src/devices/cuda/moe/fastllm-block16-experts.cu
         src/devices/cuda/moe/fastllm-moe-vllm-marlin.cu
         src/devices/cuda/linear/fastllm-linear-int8.cu
         src/devices/cuda/linear/fastllm-linear-int4.cu
@@ -914,7 +916,8 @@ if(USE_ROCM)
 endif()
 
 if (USE_CUDA OR USE_ROCM)
-    list(APPEND FASTLLM_CUDA_SOURCES src/devices/cuda/models/naive-n05-draft-backend.cpp)
+    list(APPEND FASTLLM_CUDA_SOURCES src/devices/cuda/models/naive-n05-draft-backend.cpp
+        src/devices/cuda/models/qwen4-fusion-backend.cpp)
 endif()
 
 if (USE_IVCOREX)
@@ -4358,6 +4361,13 @@ if (UNIT_TEST)
             CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
         add_test(NAME cuda_nvfp4_marlin_moe COMMAND cuda_nvfp4_marlin_moe_test)
         set_tests_properties(cuda_nvfp4_marlin_moe PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+        add_test(NAME cuda_nvfp4_marlin_block16_shard COMMAND cuda_nvfp4_marlin_moe_test --block16-shard)
+        set_tests_properties(cuda_nvfp4_marlin_block16_shard PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+        add_executable(cuda_nvfp4_block16_experts_test test/basic/test_cuda_block16_experts.cu)
+        target_link_libraries(cuda_nvfp4_block16_experts_test PRIVATE fastllm)
+        set_target_properties(cuda_nvfp4_block16_experts_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        add_test(NAME cuda_nvfp4_block16_experts COMMAND cuda_nvfp4_block16_experts_test)
+        set_tests_properties(cuda_nvfp4_block16_experts PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
         add_test(NAME cuda_nvfp4_marlin_clamped_native COMMAND cuda_nvfp4_marlin_moe_test --clamped-native)
         set_tests_properties(cuda_nvfp4_marlin_clamped_native PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
         add_test(NAME cuda_nvfp4_marlin_grouped_rows

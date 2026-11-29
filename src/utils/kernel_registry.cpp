@@ -219,6 +219,12 @@ bool NeedsPreparation(const Signature &signature) {
     auto it=Families().find(int(signature.fields[0]));
     return it!=Families().end() && Included(*it->second) && plans.find(signature)==plans.end();
 }
+int UntunedChoice(const Family &family, int backendDefault) {
+    if (bypassDepth) return 0;
+    if (!Enabled()) return backendDefault;
+    if (Included(family)) return -1;
+    return Disabled(family.implementations[backendDefault].id) ? 0 : backendDefault;
+}
 bool CandidateAllowed(const char *id) {
     if(!enabled.load(std::memory_order_relaxed))return false;
     // Policy is configured before model loading and immutable while a model is active.

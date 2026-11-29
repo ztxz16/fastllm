@@ -90,6 +90,10 @@ FP8 源权重仍使用其既有主机/GPU 后端；选择 Hybrid 或设置缓存
 | 职责 | 实现 |
 | --- | --- |
 | GPU / Hybrid 普通前向与专家执行 | `qwen4_exp_gpu.cpp` / `qwen4_exp_hybrid.cpp` |
+| GDN 层的投影、卷积、递推与验证状态 | `qwen4_exp_gdn.cpp` |
+| QSA 层的投影、稀疏索引、分页 KV 与注意力 | `qwen4_exp_qsa.cpp` |
+| HC 的归一化、混合、残差注入 | `qwen4_exp_hc.cpp` |
+| CUDA 融合入口、形状/类型判断与投影分派 | `devices/cuda/qwen4-fusion-backend.h` / `devices/cuda/models/qwen4-fusion-backend.cpp` |
 | 每层及草稿的专家执行计划、路由与公共共享专家数学 | `qwen4_exp_moe.cpp` |
 | GPU 图编排 | `qwen4_exp_gpu_graph.cpp` |
 | Hybrid 图段与段外专家编排 | `qwen4_exp_hybrid_graph.cpp` |
@@ -97,6 +101,9 @@ FP8 源权重仍使用其既有主机/GPU 后端；选择 Hybrid 或设置缓存
 | 混合专家协作、绑核与执行生命周期 | `qwen4_exp_hybrid_parallel.cpp` / `qwen4_exp_hybrid.h` |
 | 分层 prefill 流水 | `qwen4_exp_pp.cpp` |
 | TP 线程、通信与共享请求状态 | `qwen4_exp_tp.cpp` / `qwen4_exp_tp.h` |
+
+目标网络按 checkpoint 的层类型选择 GDN 或 QSA。每层按 HC 读取、Attention、HC 读取、MoE、残差提交的顺序执行。跨请求批处理把每个请求的行区间、缓存和验证状态传给同一层模块，图持有的状态继续由图工作区管理。
+新增 CUDA 实现时，在对应后端入口检查 dtype、形状、设备能力和捕获条件。快速路径拒绝输入时，层模块继续执行通用实现。
 
 全模型模式负责配置检查和 forward 选择；`MoEExecutionPlan` 另按实际设备为目标各层和草稿选择专家后端。
 主模型专家在 NUMA、草稿专家在 GPU 时，两者分别调用对应后端。该计划记录后端、层号、前缀和原权重/偏置表；格式、形状和 Graph 能力仍由运行时检查，不是“权重在 GPU 即可进图”的承诺。

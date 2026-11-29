@@ -70,6 +70,7 @@ static void Test(int rows, int columns, int outputs, ggml_type type = GGML_TYPE_
 
     auto validate = [&]() {
         std::vector<T> actual(size_t(rows + 1) * outputs);
+        Cuda(cudaStreamSynchronize(cudaStreamPerThread));
         Cuda(cudaMemcpy(actual.data(), output.cudaData, actual.size() * sizeof(T), cudaMemcpyDeviceToHost));
         for (int r = 0; r < rows; ++r) {
             for (int c = 0; c < outputs; ++c) {
@@ -91,6 +92,16 @@ static void Test(int rows, int columns, int outputs, ggml_type type = GGML_TYPE_
     // used by GLM-5.3 KDA; K = 384 catches partial tiles beyond the first one.
     bool accepted;
     if constexpr (fp32) {
+        if (type == GGML_TYPE_Q8_0) {
+            const size_t bytes = FastllmCudaQ8ProjectionScratchBytes(rows, columns);
+            fastllm::Data scratch(fastllm::INT8, {int(bytes)});
+            scratch.ToDevice(fastllm::CUDA, {0}, false);
+            scratch.Allocate();
+            FastllmCudaProjectQ8_0(static_cast<const float *>(input.cudaData), weight.cudaData,
+                static_cast<float *>(output.cudaData), scratch.cudaData, rows, columns, outputs);
+            validate();
+            Cuda(cudaMemset(output.cudaData, 0x5a, output.GetBytes()));
+        }
         accepted = FastllmCudaFloatMatMulGGUFMMQ(input.cudaData, weight.cudaData,
             output.cudaData, type, rows, columns, outputs, cudaStreamPerThread);
     } else if constexpr (bf16) {
@@ -102,7 +113,6 @@ static void Test(int rows, int columns, int outputs, ggml_type type = GGML_TYPE_
     }
     Check(accepted == (columns % 256 == 0),
         "MMQ partial K tile admission is incorrect");
-    Cuda(cudaDeviceSynchronize());
     if (accepted) validate();
     for (int pass = 0; pass < 2; ++pass) {
         if constexpr (fp32) {
@@ -115,7 +125,6 @@ static void Test(int rows, int columns, int outputs, ggml_type type = GGML_TYPE_
             Check(FastllmCudaHalfMatMulGGUF(input, weight, bias, output,
                 rows, columns, outputs), "FP16 GGUF linear failed");
         }
-        Cuda(cudaDeviceSynchronize());
         validate();
     }
 }
@@ -200,6 +209,9 @@ static void TestGroupedGemvExact(int groups, int columns, int outputs, int token
             Cuda(cudaMemcpy(groupedInput.cudaData,groupValues.data(),groupValues.size()*sizeof(T),cudaMemcpyHostToDevice));
             Data w;
             w.FakeFrom(weight, g*groupBytes); w.ggmlType=GGML_TYPE_Q5_K; w.dims={outputs,columns};
+            // Compare the grouped GEMV to independent MMVQs. Ordinary Linear
+            // can otherwise select MMQ on Blackwell even for eight tokens.
+            w.forceGGUFFp32Dequant = true;
             Cuda(cudaMemset(reference.cudaData,0x5a,reference.GetBytes()));
             if constexpr (std::is_same<T,float>::value)
                 Check(FastllmCudaMatMulFloatGGUF(groupedInput,w,bias,reference,tokens,columns,outputs), "ordinary GEMV");
@@ -264,6 +276,52 @@ static void TestQuantizedBatchExact(int rows,int columns,int outputs) {
     for(size_t i=expected.size();i<actual.size();++i)Check(actual[i]==0x5a,"GGUF batch overwrote output guard");
 }
 
+static void TestQ8ProjectionBf16Rounding() {
+    using namespace fastllm;
+    constexpr int rows = 131, columns = 2304, outputs = 1025;
+    Data x(FLOAT32, {rows, columns}), w(DATA_GGUF_FORMAT, GGML_TYPE_Q8_0, {outputs, columns});
+    Data y(FLOAT32, {rows + 1, outputs}), scratch(INT8, {int(FastllmCudaQ8ProjectionScratchBytes(rows, columns))});
+    x.Allocate();
+    w.Allocate();
+    const auto packed = Weights(GGML_TYPE_Q8_0, outputs, columns);
+    std::memcpy(w.cpuData, packed.data(), packed.size());
+    auto *values = reinterpret_cast<float *>(x.cpuData);
+    for (int i = 0; i < rows * columns; ++i)
+        values[i] = i < columns ? 0.f : std::ldexp(std::sin(i * .37f), (i / 32) % 7 - 3);
+    x.ToDevice(CUDA, {0}, true);
+    w.ToDevice(CUDA, {0}, true);
+    y.ToDevice(CUDA, {0}, false);
+    scratch.ToDevice(CUDA, {0}, false);
+    y.Allocate();
+    scratch.Allocate();
+    auto *input = static_cast<const float *>(x.cudaData);
+    auto *out = static_cast<float *>(y.cudaData);
+    std::vector<float> reference(size_t(rows) * outputs), result(size_t(rows + 1) * outputs);
+    FastllmCudaProjectQ8_0(input, w.cudaData, out, scratch.cudaData, rows, columns, outputs);
+    Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+    Cuda(cudaMemcpy(reference.data(), out, reference.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    Cuda(cudaMemset(out, 0x5a, y.GetBytes()));
+    const int threshold = FastllmCudaGetLinearExactBatchThreshold();
+    FastllmCudaSetLinearExactBatchThreshold(9);
+    Check(!FastllmCudaTryQ8ProjectionForBF16(input, w.cudaData, out, scratch.cudaData, rows, columns, outputs),
+          "BF16 MMQ bypassed exact projection policy");
+    Cuda(cudaMemcpy(result.data(), out, y.GetBytes(), cudaMemcpyDeviceToHost));
+    const auto *unchanged = reinterpret_cast<const unsigned char *>(result.data());
+    Check(std::all_of(unchanged, unchanged + y.GetBytes(), [](unsigned char v) { return v == 0x5a; }),
+          "declined Q8 projection wrote output");
+    FastllmCudaSetLinearExactBatchThreshold(0);
+    Check(FastllmCudaTryQ8ProjectionForBF16(input, w.cudaData, out, scratch.cudaData, rows, columns, outputs),
+          "BF16 prefill projection declined");
+    FastllmCudaSetLinearExactBatchThreshold(threshold);
+    Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+    Cuda(cudaMemcpy(result.data(), out, y.GetBytes(), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < reference.size(); ++i)
+        Check(__bfloat16_as_ushort(__float2bfloat16(reference[i])) == __bfloat16_as_ushort(__float2bfloat16(result[i])),
+              "Q8 prefill changed BF16 rounding");
+    const auto *guard = reinterpret_cast<const unsigned char *>(result.data() + reference.size());
+    for (size_t i = 0; i < outputs * sizeof(float); ++i) Check(guard[i] == 0x5a, "Q8 prefill overwrote output guard");
+}
+
 int main() {
     try {
         int count = 0;
@@ -280,6 +338,8 @@ int main() {
         const int savedThreshold = fastllm::FastllmCudaGetLinearExactBatchThreshold();
         // Explicit exact-batch mode retains the single-token reduction tree.
         fastllm::FastllmCudaSetLinearExactBatchThreshold(9);
+        TestQuantizedBatchExact<float>(8,256,129);
+        TestQuantizedBatchExact<__nv_bfloat16,GGML_TYPE_Q5_K>(4,1280,5120);
         for (int rows : {1,2,3,4,5,6,7,8}) for (int columns : {256,768,5120}) for (int outputs : {129,512,1280}) {
             TestQuantizedBatchExact<half>(rows,columns,outputs);
             TestQuantizedBatchExact<__nv_bfloat16>(rows,columns,outputs);
@@ -302,7 +362,13 @@ int main() {
                 TestGroupedGemvExact<__nv_bfloat16>(3, columns, 2049, tokens);
             }
         }
+        if (prop.major >= 12) {
+            // At the threshold itself, ordinary Blackwell MMQ is still eligible.
+            fastllm::FastllmCudaSetLinearExactBatchThreshold(8);
+            Test<half>(8,256,129);
+        }
         fastllm::FastllmCudaSetLinearExactBatchThreshold(savedThreshold);
+        if (prop.major >= 8) TestQ8ProjectionBf16Rounding();
         for (int tokens : {1,2,3,4,5,6,7,8}) for (int groups : {1,3,8}) {
             TestGroupedGemvExact<float>(groups, 256, 129, tokens);
             TestGroupedGemvExact<half>(groups, 768, 257, tokens);
@@ -331,6 +397,8 @@ int main() {
         // the narrow output keeps the FP32 scratch well below its limit.
         Test<__nv_bfloat16>(4097, 32768, 129);
         Test<__nv_bfloat16>(65537, 256, 129);
+        // Partial K forces Q8 projection through MMVQ across the grid.y boundary.
+        Test<float>(65537, 128, 17);
         for (auto type : {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_K, GGML_TYPE_Q5_K}) {
             std::fprintf(stderr, "CHECK: long and chunked packed type=%d\n", int(type));
             Test<float>(2057, 256, 129, type);

@@ -11,6 +11,8 @@ namespace fastllm {
         std::vector<int> devices;
         HybridTpState hybrid;
         bool mtpGpuExperts = false;
+        bool bf16MoeReduce = false;
+        bool bf16PrefillMoeReduce = false;
         int loadingExpertLayer = -1;
         std::vector<std::string> loadingReplicas;
         std::vector<int> votes;
@@ -60,10 +62,12 @@ namespace fastllm {
         // Destroy workers before the rank models and synchronization state.
         PersistentWorkerGroup workers;
 
+        void RunRanks(const std::function<void(int)> &run);
         void ReleaseCache(const Data *key, std::unique_ptr<RequestCache> &cache);
 
         ~ThreadTpState();
 
         void Barrier();
+        std::shared_ptr<PinnedInputStaging> prefillPleUpload;
     };
 } // namespace fastllm

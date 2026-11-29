@@ -1,4 +1,5 @@
 #include "fastllm.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "models/qwen4_kvmem.h"
 #include <numeric>
 #include "devices/cuda/fastllm-cuda.cuh"
@@ -78,9 +79,9 @@ static void Equal(const Data &a, const Data &b, const char *name, bool capacity 
     throw std::runtime_error("fused attention differs from separate operators");
 }
 
-static void Run(DataType type, int batch, int sequence, int dim, bool mrope) {
+static void Run(DataType type, int batch, int sequence, int dim, bool mrope, int rotaryWidth = 0) {
     const int qHeads = 6, kvHeads = 2, previous = 11;
-    const int rotary = dim / 2, sectionH = rotary / 8, sectionW = rotary / 8;
+    const int rotary = rotaryWidth ? rotaryWidth : dim / 2, sectionH = rotary / 8, sectionW = rotary / 8;
     Data qgate(type), key(type), value(type), qnorm(FLOAT32), knorm(FLOAT32), positions(FLOAT32);
     Init(qgate, {batch, sequence, qHeads * dim * 2}, 1);
     Init(key, {batch, sequence, kvHeads * dim}, 7);
@@ -197,10 +198,83 @@ static void Run(DataType type, int batch, int sequence, int dim, bool mrope) {
                 type == FLOAT32 ? "FP32_TOLERANCE" : "EXACT");
 }
 
+static void CheckPrefillIndexCompression() {
+    constexpr int rows = 133, groups = rows / 4, dim = 128;
+    Data keys(FLOAT32), positions(FLOAT32), norm(FLOAT32), actual(FLOAT32);
+    Init(keys, {rows, dim}, 13);
+    Init(norm, {dim}, 41);
+    std::vector<float> pos(rows);
+    std::iota(pos.begin(), pos.end(), 131072.f);
+    positions.CopyFrom(Data(FLOAT32, {rows}, pos));
+    positions.ToDevice(CUDA, {0});
+    Require(FastllmCudaQwen4CompressPrefillGroups(keys, positions, norm, 4, 64, 1e-6f, 1e7f, actual),
+            "prefill index compression rejected");
+    Data complete, pooled, averaged, reference, posGroups, first;
+    Split(keys, 0, 0, groups * 4, complete);
+    complete.Reshape({groups, 4, dim});
+    Split(complete, 1, 0, 1, pooled);
+    pooled.Reshape({groups, dim});
+    for (int member = 1; member < 4; ++member) {
+        Data part;
+        Split(complete, 1, member, member + 1, part);
+        part.Reshape({groups, dim});
+        AddTo(pooled, part);
+    }
+    Mul(pooled, .25f, averaged);
+    RMSNorm(averaged, norm, 1e-6f, reference);
+    Split(positions, 0, 0, groups * 4, posGroups);
+    posGroups.Reshape({groups, 4});
+    Split(posGroups, 1, 0, 1, first);
+    first.Reshape({1, groups});
+    reference.Reshape({1, groups, 1, dim});
+    RopeEncoding(reference, first, 64, 1e7f, 1.f, true);
+    reference.Reshape({groups, dim});
+    Require(actual.dims == reference.dims && Read(actual) == Read(reference), "prefill compressed keys differ");
+}
+
+#ifndef USE_ROCM
+// A one-ULP change in RoPE can change the indexer's selected KV pages.
+static void CheckPackedIndexer() {
+    constexpr int rows = 3, heads = 2, width = 128;
+    Data input(FLOAT16, {1, rows, (heads + 1) * width}), reference(FLOAT16, {1, rows, heads, width});
+    Data norm(FLOAT32, {width}), positions(FLOAT32, {1, rows}, {162.f, 215.f, 350.f});
+    Data query, key;
+    input.Allocate(); reference.Allocate(); norm.Allocate();
+    auto *packed = reinterpret_cast<uint16_t *>(input.cpuData);
+    auto *ref = reinterpret_cast<uint16_t *>(reference.cpuData);
+    auto *weight = reinterpret_cast<float *>(norm.cpuData);
+    std::fill_n(packed, input.Count(0), float_to_half(1.f));
+    std::fill_n(ref, reference.Count(0), float_to_half(1.f));
+    std::fill_n(weight, width, 1.f);
+    weight[5] = half_to_float(15515); weight[37] = half_to_float(47332);
+    weight[10] = half_to_float(13822); weight[42] = half_to_float(49215);
+    weight[24] = half_to_float(16440); weight[56] = half_to_float(14626);
+    for (int row = 0; row < rows; ++row)
+        std::fill_n(packed + ((heads + 1) * row + heads) * width, width, float_to_half(float(row + 2)));
+    for (auto *tensor : {&input, &reference, &norm, &positions}) tensor->ToDevice(CUDA, {0}, true);
+    Require(qwen4::TryPrepareIndexer(input, norm, positions, heads, width, 64, 1e-6f, 1e7f, query, key),
+            "packed prefill indexer declined");
+    FastllmCudaRMSNorm(reference, norm, reference, 1e-6f);
+    FastllmCudaRopeEncoding(reference, positions, 64, 1e7f, 1.f, true);
+    Require(Read(query) == Read(reference), "packed indexer changed rounded query");
+    key.ToDevice(CPU);
+    for (int row = 0; row < rows; ++row)
+        for (int col = 0; col < width; ++col)
+            Require(reinterpret_cast<uint16_t *>(key.cpuData)[row * width + col] == float_to_half(float(row + 2)),
+                    "packed indexer changed raw key");
+}
+#endif
+
 int main() {
     try {
         if (FastllmCudaGetDeviceCount() < 1) return 77;
         FastllmCudaSetDevice(0); SetThreads(2);
+#ifndef USE_ROCM
+        CheckPackedIndexer();
+#endif
+        CheckPrefillIndexCompression();
+        Run(FLOAT16, 2, 129, 256, false, 64);
+        Run(FLOAT16, 1, 129, 256, true, 64);
         for (auto type : {FLOAT16, BFLOAT16, FLOAT32}) {
             for (int dim : {32, 64, 96, 128, 192, 256, 384, 508}) {
                 for (int seq : {1, 2, 5, 9, 17})

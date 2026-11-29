@@ -117,6 +117,7 @@ struct Buffers {
     void *metadata, *workspace;
 };
 grouped_sm120::Scratch scratchSize(int experts, int smCount);
+cudaError_t projectPacked(const Buffers &buffers, int *offsets, int n, int k, int experts, int smCount, cudaStream_t stream);
 cudaError_t project(const CudaMarlinMxfp8Weights &weight, const Buffers &buffers, int *offsets,
                     int n, int k, int experts, int smCount, cudaStream_t stream);
 }

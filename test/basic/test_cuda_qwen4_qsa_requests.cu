@@ -46,23 +46,53 @@ struct Request {
     std::vector<float> k,v,t,p,b;
     int rows,valid,previous,kcap,vcap,bcap,start;
 };
-static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,int ratio,int budget,bool paged=false){
+static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,int ratio,int budget,bool paged=false,int initialLength=-1,bool pagedDecode=false){
+    PagedCacheManager sharedKeys, sharedValues;
     const int rotary=std::min(64,id);std::vector<std::unique_ptr<Request>> owned;
     std::vector<FastllmCudaQwen4QSARequest> requests;int total=0;
     auto cache=[&](Data &d,int heads,int capacity,int previous,int width){d.Expansion({heads,capacity,width});d.Resize({heads,previous,width});d.ToDevice(CUDA,{0},false);d.Allocate(false);};
-    for(int i=0;i<count;++i){owned.emplace_back(new Request);auto &r=*owned.back();r.rows=sequence+(i%3);r.valid=r.rows-(i%2);r.previous=budget+17+i*3;r.kcap=r.previous+3*r.rows+17;r.vcap=r.kcap+11;r.bcap=(r.kcap+ratio-1)/ratio;r.start=total;total+=r.rows;
+    for(int i=0;i<count;++i){owned.emplace_back(new Request);auto &r=*owned.back();r.rows=pagedDecode?1:sequence+(i%3);r.valid=pagedDecode?1:r.rows-(i%2);r.previous=(initialLength<0?budget+17:initialLength)+i*3;r.kcap=r.previous+3*r.rows+17;r.vcap=r.kcap+11;r.bcap=(r.kcap+ratio-1)/ratio;r.start=total;total+=r.rows;
         cache(r.key,kh,r.kcap,r.previous,dim);cache(r.value,kh,r.vcap,r.previous,dim);
-        r.tail.Resize({ratio,id});r.tailPos.Resize({ratio});r.blocks.Expansion({r.bcap,id});r.blocks.Resize({r.previous/ratio,id});r.pos.Resize({1,r.rows});r.meta.Resize({2});r.scores.Resize({r.rows,r.bcap});r.selected.Resize({r.rows,budget/ratio});r.capture.Resize({r.rows,id});
+        r.tail.Resize({ratio,id});r.tailPos.Resize({ratio});r.blocks.Expansion({r.bcap,id});r.blocks.Resize({r.previous/ratio,id});r.pos.Resize({1,r.rows});r.meta.Resize({pagedDecode ? FastllmQwen4PagedDecodeMeta::words : 2});r.scores.Resize({r.rows,r.bcap});r.selected.Resize({r.rows,budget/ratio});r.capture.Resize({r.rows,id});
         for(Data*d:{&r.tail,&r.tailPos,&r.blocks,&r.pos,&r.meta,&r.scores,&r.selected,&r.capture})Allocate(*d);
         r.k=Random(size_t(kh)*r.kcap*dim,11+i,true);r.v=Random(size_t(kh)*r.vcap*dim,29+i,true);r.t=Random(ratio*id,47+i);r.p.resize(ratio);for(int j=0;j<ratio;++j)r.p[j]=r.previous-r.previous%ratio+j;r.b=Random(r.bcap*id,67+i);
         Upload(r.key,r.k);Upload(r.value,r.v);Upload(r.tail,r.t);Upload(r.tailPos,r.p);Upload(r.blocks,r.b);
-        if(paged){auto convert=[&](Data &d,PagedCacheManager &pool,const std::vector<float>&x,int capacity){const int pageLen=13,pages=(capacity+pageLen-1)/pageLen;
+        if(paged){auto convert=[&](Data &d,PagedCacheManager &pool,const std::vector<float>&x,int capacity){const int pageLen=pagedDecode?16:13,pages=((pagedDecode?r.vcap:capacity)+pageLen-1)/pageLen;
             pool.dataType=FLOAT16;pool.UpdateUnitSize();pool.pageLen=pageLen;pool.Resize({pages+3,pageLen,kh,dim});Allocate(pool);pool.SetMaxPages(pages+3);
             d.FreeSpace();d.isPagedKVCache=true;d.pagedKVCacheData=&pool;d.pageLen=pageLen;d.pageIndex.resize(pages);for(int j=0;j<pages;++j)d.pageIndex[j]=pages+1-j;pool.Pick(d.pageIndex);
             std::vector<float>physical(pool.Count(0),.125f);for(int h=0;h<kh;++h)for(int t=0;t<capacity;++t)for(int k=0;k<dim;++k)physical[((size_t(d.pageIndex[t/pageLen])*pageLen+t%pageLen)*kh+h)*dim+k]=x[(size_t(h)*capacity+t)*dim+k];Upload(pool,physical);
+            // FreeSpace preserves the old expanded cache's direct allocation
+            // policy. The replacement page table belongs to the CUDA pool.
+            d.directMemory=false;
             d.cudaData=FastllmCudaMalloc(pages*4);Cuda(cudaMemcpy(d.cudaData,d.pageIndex.data(),pages*4,cudaMemcpyHostToDevice));};
             convert(r.key,r.keyPool,r.k,r.kcap);convert(r.value,r.valuePool,r.v,r.vcap);}
         requests.push_back({&r.key,&r.value,&r.tail,&r.tailPos,&r.blocks,&r.pos,&r.meta,&r.scores,&r.selected,&r.capture,r.rows});
+    }
+    Data pagedMeta(INT32);
+    if (pagedDecode && count > 1) {
+        // Give every request distinct, noncontiguous pages in the same pool,
+        // as production serving does. Keep their page tables independent.
+        int pages = 0;
+        for (auto &p : owned) pages += p->keyPool.maxPages;
+        for (auto *pool : {&sharedKeys,&sharedValues}) {
+            pool->dataType=FLOAT16; pool->UpdateUnitSize(); pool->pageLen=owned[0]->key.pageLen;
+            pool->Resize({pages,pool->pageLen,kh,dim}); Allocate(*pool); pool->SetMaxPages(pages);
+        }
+        int base = 0;
+        for (auto &p : owned) {
+            for (auto *d : {&p->key,&p->value}) {
+                auto &src=*d->pagedKVCacheData;
+                auto &dst=d==&p->key ? sharedKeys : sharedValues;
+                Cuda(cudaMemcpy((half*)dst.cudaData+size_t(base)*dst.pageLen*kh*dim,
+                    src.cudaData,src.GetBytes(),cudaMemcpyDeviceToDevice));
+                src.ReleasePageIndices(d->pageIndex);
+                for (int &id : d->pageIndex) id += base;
+                dst.Pick(d->pageIndex); d->pagedKVCacheData=&dst;
+                Cuda(cudaMemcpy(d->cudaData,d->pageIndex.data(),d->pageIndex.size()*sizeof(int),cudaMemcpyHostToDevice));
+            }
+            base+=p->keyPool.maxPages;
+        }
+        pagedMeta.Resize({count,FastllmQwen4PagedDecodeMeta::batchStride}); Allocate(pagedMeta);
     }
     Data qg(FLOAT16,{1,total,2*heads*dim}),key(FLOAT16,{1,total,kh*dim}),value(FLOAT16,key.dims),index(FLOAT16,{1,total,(ih+1)*id}),qn(FLOAT32,{dim}),kn(FLOAT32,{dim}),iqn(FLOAT32,{id}),ikn(FLOAT32,{id}),output(FLOAT16);
     auto qw=Random(dim,101),kw=Random(dim,107),iqw=Random(id,109),ikw=Random(id,113);
@@ -71,8 +101,17 @@ static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,i
     Upload(qn,qw);Upload(kn,kw);Upload(iqn,iqw);Upload(ikn,ikw);
     std::vector<float> qv,kv,vv,iv;
     auto inputs=[&](int seed){qv=Random(qg.Count(0),seed,true);kv=Random(key.Count(0),seed+2,true);vv=Random(value.Count(0),seed+4,true);iv=Random(index.Count(0),seed+6,true);Upload(qg,qv);Upload(key,kv);Upload(value,vv);Upload(index,iv);
-        for(auto &p:owned){auto&r=*p;std::vector<float>positions(r.rows);for(int j=0;j<r.rows;++j)positions[j]=r.previous+j;Upload(r.pos,positions);int32_t meta[]={r.previous,r.valid};Cuda(cudaMemcpy(r.meta.cudaData,meta,sizeof(meta),cudaMemcpyHostToDevice));}};
-    auto run=[&]{return FastllmCudaQwen4QSABatchGraph(requests,qg,key,value,index,qn,kn,iqn,ikn,output,heads,kh,dim,ih,id,ratio,budget,rotary,1000000.f,1e-6f);};
+        for(auto &p:owned){auto&r=*p;std::vector<float>positions(r.rows);for(int j=0;j<r.rows;++j)positions[j]=r.previous+j;Upload(r.pos,positions);
+            if (pagedDecode) {
+                const auto meta = FastllmQwen4PagedDecodeMeta::ForToken(r.previous,budget,ratio);
+                Cuda(cudaMemcpy(r.meta.cudaData,&meta,sizeof(meta),cudaMemcpyHostToDevice));
+            } else {
+                int32_t meta[]={r.previous,r.valid};
+                Cuda(cudaMemcpy(r.meta.cudaData,meta,sizeof(meta),cudaMemcpyHostToDevice));
+            }
+        }
+    };
+    auto run=[&]{return FastllmCudaQwen4QSABatchGraph(requests,qg,key,value,index,qn,kn,iqn,ikn,output,heads,kh,dim,ih,id,ratio,budget,rotary,1000000.f,1e-6f,pagedMeta.cudaData ? &pagedMeta : nullptr);};
     auto oracle=[&]{std::vector<float> result(size_t(total)*heads*dim),query(size_t(total)*heads*dim),iq(size_t(total)*ih*id);
         for(auto &ptr:owned){auto &r=*ptr;std::vector<float>raw(size_t(r.rows)*id);
             for(int t=0;t<r.rows;++t){int row=r.start+t,pos=r.previous+t;const float *x=iv.data()+size_t(row)*(ih+1)*id+ih*id;std::copy(x,x+id,raw.begin()+size_t(t)*id);if(t>=r.valid)continue;
@@ -115,4 +154,14 @@ int main(int argc,char**argv){try{FastllmCudaSetDevice(0);const bool reference=a
     for(int count:{1,2,3,4,8,17})Case(count,count%2?7:2,6,2,128,2,128,4,128);
     Case(2,17,2,1,128,1,64,3,96);Case(3,4,40,2,256,4,256,8,128);
     Case(4,1,24,2,256,4,128,4,2048,true);Case(3,4,6,2,128,2,128,4,128,true);Case(17,2,2,1,128,1,64,3,96,true);
+    // A short cache can hold fewer than budget/ratio blocks. Replay across
+    // the selection boundary with the same captured graph and new metadata.
+    Case(1,1,4,1,128,2,128,4,128,true,17);
+    Case(2,3,4,1,128,2,128,4,128,true,126);
+    if (FastllmCudaFlashInferSupported()) {
+        Case(1,1,4,1,128,2,128,4,128,true,17,true);
+        Case(1,1,4,1,128,2,128,4,128,true,130,true);
+        Case(19,1,4,1,128,2,128,4,128,true,126,true);
+        Case(64,1,4,1,128,2,128,4,128,true,126,true);
+    }
     return 0;}catch(const std::exception&e){fprintf(stderr,"FAIL %s\n",e.what());return 1;}}

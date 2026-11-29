@@ -3,33 +3,13 @@
 #include "fastllm.h"
 #include "utils.h"
 #ifdef USE_CUDA
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "models/qwen4_kvmem.h"
 #endif
 
 namespace fastllm {
 #ifdef USE_CUDA
-    class Qwen4CudaDeviceGuard {
-    public:
-        Qwen4CudaDeviceGuard()
-            : previousDevice(FastllmCudaGetDevice()), changed(true) {}
-
-        explicit Qwen4CudaDeviceGuard(const std::vector<int> &deviceIds)
-            : previousDevice(FastllmCudaGetDevice()), changed(false) {
-            if (!deviceIds.empty() && deviceIds[0] != previousDevice) {
-                FastllmCudaSetDevice(deviceIds[0]);
-                changed = true;
-            }
-        }
-
-        ~Qwen4CudaDeviceGuard() {
-            if (changed) FastllmCudaSetDevice(previousDevice);
-        }
-
-    private:
-        int previousDevice;
-        bool changed;
-    };
+    using Qwen4CudaDeviceGuard = CudaDeviceScope;
 #endif
     inline bool Qwen4IsPagedKV(const Data &cache) {
         return cache.isPagedKVCache && !cache.isLinearAttention &&
@@ -128,15 +108,28 @@ namespace fastllm {
 #endif
     }
 
-    inline void Qwen4ReservePagedAppend(Data &cache, int end) {
-        auto &pool = *cache.pagedKVCacheData;
+    // A batch belongs to one rank and its current stream. Flush on all graph
+    // preparation exits, including an eager fallback after partial reservation.
+    class Qwen4PageTableBatch {
+    public:
 #ifdef USE_CUDA
-        Qwen4CudaDeviceGuard deviceGuard(cache.dataDeviceIds);
+        std::vector<FastllmPageTableEntry> entries;
+        ~Qwen4PageTableBatch() {
+            if (!entries.empty() && !FastllmCudaWritePageTableEntries(entries.data(), entries.size())) {
+                for (auto &entry : entries)
+                    FastllmCudaCopyFromHostToDevice(entry.destination, &entry.value, sizeof(int));
+            }
+        }
 #endif
+    };
+
+    inline void Qwen4ReservePagedAppend(Data &cache, int end, Qwen4PageTableBatch *updates = nullptr) {
+        auto &pool = *cache.pagedKVCacheData;
         const int previous = cache.dims[1];
         AssertInFastLLM(end >= previous && end <= pool.maxPages * cache.pageLen,
                         "Qwen4 paged cache capacity exceeded.\n");
-        bool changed = cache.cudaData == nullptr;
+        size_t firstChanged = cache.pageIndex.size();
+        const bool newTable = cache.cudaData == nullptr;
         // Snapshots share committed pages. Only the partially filled last page
         // can be overwritten by append; detach that one page, not the history.
         if (end > previous && previous % cache.pageLen != 0) {
@@ -150,6 +143,7 @@ namespace fastllm {
                 const int old = cache.pageIndex[last];
                 const int page = pool.GetUnusedPageIndex(true);
 #ifdef USE_CUDA
+                Qwen4CudaDeviceGuard deviceGuard(cache.dataDeviceIds);
                 const size_t bytes = pool.GetBytes() / pool.maxPages;
                 FastllmCudaCopyFromDeviceToDevice(
                     (uint8_t*)pool.cudaData + page * bytes,
@@ -157,16 +151,47 @@ namespace fastllm {
 #endif
                 cache.pageIndex[last] = page;
                 pool.ReleasePageIndex(old);
-                changed = true;
+                firstChanged = last;
             }
         }
         const int pages = (end + cache.pageLen - 1) / cache.pageLen;
         while ((int)cache.pageIndex.size() < pages) {
             cache.pageIndex.push_back(pool.GetUnusedPageIndex(true));
-            changed = true;
         }
-        if (changed) Qwen4UpdatePageTable(cache);
+        if (newTable || firstChanged < cache.pageIndex.size()) {
+#ifdef USE_CUDA
+            if (updates && !newTable) {
+                auto *table = static_cast<int*>(cache.cudaData);
+                for (size_t i = firstChanged; i < cache.pageIndex.size(); ++i)
+                    updates->entries.push_back({table+i, cache.pageIndex[i]});
+            } else
+#endif
+                Qwen4UpdatePageTable(cache);
+        }
     }
+
+#ifdef USE_CUDA
+    // Publish all page IDs before the first attention read. The layers still
+    // advance their logical lengths only after writing K/V.
+    inline void Qwen4ReservePrefillPages(std::vector<std::pair<Data, Data>> &layers,
+                                         int firstLayer, int endLayer, int tokens) {
+        std::map<int, std::vector<Data *>> byDevice;
+        for (int layer = firstLayer; layer < endLayer; ++layer) {
+            for (Data *cache : {&layers[layer].first, &layers[layer].second}) {
+                if (Qwen4IsPagedKV(*cache) && cache->dataDevice == DataDevice::CUDA &&
+                    cache->dataDeviceIds.size() == 1) {
+                    byDevice[cache->dataDeviceIds.front()].push_back(cache);
+                }
+            }
+        }
+        for (const auto &group : byDevice) {
+            Qwen4CudaDeviceGuard guard(group.second.front()->dataDeviceIds);
+            Qwen4PageTableBatch updates;
+            for (Data *cache : group.second)
+                Qwen4ReservePagedAppend(*cache, cache->dims[1] + tokens, &updates);
+        }
+    }
+#endif
 
     inline void Qwen4ResizeKVCache(Data &cache, int length) {
 #ifdef USE_CUDA

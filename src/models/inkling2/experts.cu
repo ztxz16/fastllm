@@ -4,6 +4,11 @@
 // Reference for the NVFP4 reconstruction policy and the position of the routing weights:
 // https://github.com/vllm-project/vllm/tree/fc1443152c0eb655f5c2762f56b540bebe93b196/vllm/models/inkling2/nvidia
 #include "runtime.cuh"
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #ifdef FASTLLM_INKLING_GROUPED_SM75
 #include "mxfp8-sm75.cuh"
 #endif
@@ -834,7 +839,7 @@ struct ExpertLoadContext {
     std::vector<std::shared_ptr<TensorRank>> ranks;
     Buffer<float> situFactors;
     int nodes = 1, smCount = 0;
-    bool marlin = false, nativeFp4 = false;
+    bool marlin = false, nativeFp4 = false, stagePromptWeights = false;
     int firstExpert = 0, localExperts = 0;
     void enableNuma() {
 #ifdef USE_NUMAS
@@ -847,16 +852,75 @@ struct ExpertLoadContext {
     }
 };
 
+// The NUMA decoder keeps its CPU-native rows. Prefill can DMA the immutable
+// compact checkpoint planes directly. Page registration is optional.
+#ifdef __linux__
+struct PromptWeightPlane {
+    void *base = nullptr;
+    size_t bytes = 0;
+    bool pinned = false, owned = false, tiled = false;
+    PromptWeightPlane() = default;
+    PromptWeightPlane(const PromptWeightPlane &) = delete;
+    PromptWeightPlane &operator=(const PromptWeightPlane &) = delete;
+    ~PromptWeightPlane() {
+        if (owned) cudaFreeHost(base);
+        else if (base) {
+            if (pinned) cudaHostUnregister(base);
+            munmap(base, bytes);
+        }
+    }
+    bool allocatePinned(size_t length, bool tileLayout) {
+        const auto status = cudaHostAlloc(&base, length, cudaHostAllocDefault);
+        if (status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported) {
+            cudaGetLastError();
+            return false;
+        }
+        check(status);
+        bytes = length;
+        data = static_cast<const uint8_t *>(base);
+        owned = pinned = true;
+        tiled = tileLayout;
+        return true;
+    }
+    void swap(PromptWeightPlane &other) {
+        std::swap(base, other.base);
+        std::swap(bytes, other.bytes);
+        std::swap(data, other.data);
+        std::swap(tiled, other.tiled);
+        std::swap(owned, other.owned);
+        std::swap(pinned, other.pinned);
+    }
+    void pin() {
+        pinned = cudaHostRegister(base, bytes, cudaHostRegisterReadOnly) == cudaSuccess;
+        if (!pinned) cudaGetLastError();
+    }
+    const uint8_t *data = nullptr;
+    void open(const TensorRange &r) {
+        const auto page = sysconf(_SC_PAGESIZE);
+        if (page <= 0) return;
+        const size_t offset = r.start % page, length = r.end - r.start + offset;
+        int fd = ::open(r.file.c_str(), O_RDONLY);
+        if (fd < 0) return;
+        void *p = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd, r.start - offset);
+        close(fd);
+        if (p == MAP_FAILED) return;
+        base = p;
+        bytes = length;
+        data = static_cast<const uint8_t *>(p) + offset;
+    }
+};
+#endif
 struct Projection {
     std::vector<WeightShard> tensorShards;
     int rows, cols, group;
     bool fp4;
     std::vector<float> hostOuter;
-#ifdef FASTLLM_INKLING_GROUPED_SM75
     bool exactHalfWeights = false;
-#endif
     ExpertDevice device;
     std::vector<std::unique_ptr<Data>> resident;
+#ifdef __linux__
+    PromptWeightPlane promptCodes, promptScales;
+#endif
     Buffer<uint4> nativeCodes;
     Buffer<unsigned> nativeScales;
     Buffer<float> nativeOuter;
@@ -969,12 +1033,14 @@ struct Projection {
         }
         auto raw = readRange<uint8_t>(weight, {e, r, fp4 ? c / 2 : c}, fp4 ? "U8" : "F8_E4M3");
         auto scale = readRange<uint8_t>(files.at(name + "_scale"), {e, r, c / group}, fp4 ? "F8_E4M3" : "U8");
+        bool checkHalfWeights = where != ExpertDevice::Cuda && topology.stagePromptWeights;
 #ifdef FASTLLM_INKLING_GROUPED_SM75
-        if (where == ExpertDevice::Cuda && !fp4 && FastllmCudaRuntimeArch() == 75) {
+        checkHalfWeights |= where == ExpertDevice::Cuda && FastllmCudaRuntimeArch() == 75;
+#endif
+        if (!fp4 && checkHalfWeights) {
             // Every finite E4M3 value times 2^exp fits FP16 exactly for -15 <= exp <= 7.
             exactHalfWeights = std::all_of(scale.begin(), scale.end(), [](uint8_t x) { return x >= 112 && x <= 134; });
         }
-#endif
         std::vector<float> outer(e, 1);
         if (fp4) {
             outer = readRange<float>(files.at(name + "_amax"), {e}, "F32");
@@ -1025,6 +1091,12 @@ struct Projection {
         }
         const int nodes = where == ExpertDevice::Numa ? topology.nodes : 1;
         if (where != ExpertDevice::Cuda) allocateHost(e, nodes, bytes + groups * sizeof(float));
+#ifdef __linux__
+        if (where != ExpertDevice::Cuda && topology.stagePromptWeights) {
+            promptCodes.open(weight);
+            promptScales.open(files.at(name + "_scale"));
+        }
+#endif
         std::vector<float> decoded(groups);
         for (int id = 0; id < e; ++id) {
             for (size_t i = 0; i < groups; ++i) {
@@ -1768,15 +1840,13 @@ ExpertLayers loadExperts(const Config &c, const Placement &p, const std::map<std
     }
     check(cudaDeviceGetAttribute(&topology.smCount, cudaDevAttrMultiProcessorCount, p.gpu));
     const int cudaLayers = std::count(p.experts.begin(), p.experts.end(), ExpertDevice::Cuda);
-    if (cudaLayers) {
-        if (FastllmCudaRuntimeArch() == 120 && c.hidden % 64 == 0 && c.intermediate % 64 == 0) {
-            int image = 0;
-            check(cudaMemcpyFromSymbol(&image, native::nativeImage, sizeof(image)));
-            topology.nativeFp4 = image != 0;
-        }
-        topology.marlin = !topology.nativeFp4 && c.hidden % 128 == 0 && c.intermediate % 128 == 0 && c.topK <= 16 &&
-                          FastllmCudaNVFP4E4M3GroupedMoeSupported(p.gpu);
+    if (FastllmCudaRuntimeArch() == 120 && c.hidden % 64 == 0 && c.intermediate % 64 == 0) {
+        int image = 0;
+        check(cudaMemcpyFromSymbol(&image, native::nativeImage, sizeof(image)));
+        topology.nativeFp4 = image != 0;
     }
+    topology.marlin = cudaLayers && !topology.nativeFp4 && c.hidden % 128 == 0 && c.intermediate % 128 == 0 &&
+                      c.topK <= 16 && FastllmCudaNVFP4E4M3GroupedMoeSupported(p.gpu);
     if (!p.tensorDevices.empty()) {
         if (!topology.nativeFp4 || cudaLayers != c.layers)
             throw std::runtime_error("Inkling expert tensor parallelism requires native NVFP4 CUDA placement");
@@ -1795,6 +1865,7 @@ ExpertLayers loadExperts(const Config &c, const Placement &p, const std::map<std
         if (std::find(p.experts.begin(), p.experts.end(), ExpertDevice::Numa) != p.experts.end())
             topology.enableNuma();
         cache = planHybridCache(c, p, files, hostSlots);
+        topology.stagePromptWeights = cache && hostSlots > 1;
         if (hostSlots < c.experts) graphStorage = std::make_shared<HybridGraphStorage>();
     }
     for (int i = 0; i < c.layers; ++i) {
@@ -1817,6 +1888,10 @@ ExpertLayers loadExperts(const Config &c, const Placement &p, const std::map<std
             experts.layers.push_back(std::make_unique<HostExperts>(files, prefix, c, p.experts[i], topology, router,
                                                                    hostSlots, cache.get(), graphStorage));
     }
+#ifdef __linux__
+    if (topology.stagePromptWeights) cache->preparePromptDma(topology.nativeFp4 && c.topK == 8 &&
+            c.hidden % 128 == 0 && c.intermediate % 128 == 0);
+#endif
     experts.cache = std::move(cache);
     return experts;
 }

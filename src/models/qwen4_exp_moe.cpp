@@ -3,6 +3,10 @@
 #include "qwen4_exp_tp.h"
 #include "utils.h"
 #include "executor.h"
+#ifdef USE_CUDA
+#include "devices/cuda/qwen4-fusion-backend.h"
+#endif
+
 namespace fastllm {
     void Qwen4ExpModel::PrepareMoEExecutionPlans() {
         auto prepare = [&](int layer, const std::string &prefix, std::vector<Data *> &weights,
@@ -41,14 +45,8 @@ namespace fastllm {
     }
     void Qwen4ExpModel::SelectMoEExperts(Data &routerLogits, Data &expertIndex, Data &expertScore) {
 #ifdef USE_CUDA
-        if (routerLogits.dataDevice == DataDevice::CUDA &&
-            routerLogits.dataType == DataType::FLOAT32 && !routerLogits.dims.empty() &&
-            routerLogits.dims.back() == 512 && this->num_experts_per_tok == 10) {
-            FusedSoftmaxSelectExpert(routerLogits, expertIndex, expertScore,
-                                     this->num_experts_per_tok, this->norm_topk_prob,
-                                     this->routed_scaling_factor, nullptr);
-            return;
-        }
+        if (qwen4::TrySelectExperts(routerLogits, num_experts_per_tok, norm_topk_prob,
+                                    routed_scaling_factor, expertIndex, expertScore)) return;
 #endif
         Softmax(routerLogits, routerLogits, -1);
         SelectExpert(routerLogits, expertIndex, expertScore, this->num_experts_per_tok,

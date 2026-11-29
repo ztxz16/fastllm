@@ -2,7 +2,7 @@
 // Included inside fastllm_gguf_mmq. Shared MMQ activation packing for LLM and image backends.
 constexpr int kQuantizeBlockSize = 128;
 
-template <mmq_q8_1_ds_layout layout, typename InputType, bool QuantizedSum = false>
+template <mmq_q8_1_ds_layout layout, typename InputType, bool QuantizedSum = false, bool MatchQ8Projection = false>
 static __global__ void quantize_mmq_q8_1(
         const InputType *__restrict__ input, void *__restrict__ quantized,
         int64_t cols, int64_t rows, int64_t padded_cols) {
@@ -57,11 +57,12 @@ static __global__ void quantize_mmq_q8_1(
 
     float scale = abs_max / 127.0f;
     const float inverse_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
-    char4 quants;
-    quants.x = static_cast<int8_t>(roundf(values.x * inverse_scale));
-    quants.y = static_cast<int8_t>(roundf(values.y * inverse_scale));
-    quants.z = static_cast<int8_t>(roundf(values.z * inverse_scale));
-    quants.w = static_cast<int8_t>(roundf(values.w * inverse_scale));
+    const auto quantize = [&](float v) {
+        if constexpr (MatchQ8Projection)
+            return static_cast<int8_t>(abs_max == 0.f ? 0.f : roundf(v / scale));
+        return static_cast<int8_t>(roundf(v * inverse_scale));
+    };
+    const char4 quants = make_char4(quantize(values.x), quantize(values.y), quantize(values.z), quantize(values.w));
     reinterpret_cast<char4 *>(output[block].qs)[quant_index / 4] = quants;
     if constexpr (QuantizedSum) {
         // Q5_K MMVQ applies the minimum term to quantized activations. Match
@@ -91,7 +92,8 @@ static __global__ void quantize_mmq_q8_1(
             output[block].ds4[quant_index / 32] =
                 make_half2(__float2half(scale), __float2half(sum));
         } else {
-            output[block].d4[quant_index / 32] = scale;
+            // Match the Q8_1 FP16 block scale even though MMQ stores it in a float plane.
+            output[block].d4[quant_index / 32] = MatchQ8Projection ? __half2float(__float2half(scale)) : scale;
         }
     }
 }

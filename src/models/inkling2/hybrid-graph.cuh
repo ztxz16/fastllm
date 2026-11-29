@@ -91,7 +91,7 @@ struct HybridGraphStorage {
                             sample && sample->probeUpload());
             if (sample) sample->routes(plan);
             for (int e : plan.hits)
-                for (int r : plan.grouped[e]) slots[routes + r] = slots[r] = policy->Slot(base + e) - layer * cache.resident;
+                for (int r : plan.grouped[e]) slots[routes + r] = slots[r] = policy->Slot(base + e) - cache.slotBase;
             for (size_t i = 0; i < plan.misses.size(); ++i) {
                 const int expert = plan.misses[i];
                 const auto &group = plan.grouped[expert];

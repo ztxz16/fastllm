@@ -1,0 +1,604 @@
+#include "qwen4_exp_execution.h"
+#include "utils.h"
+#include "qwen4_exp_tp.h"
+#ifdef USE_CUDA
+#include "fastllm-cuda.cuh"
+#include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/fastllm-prefill-workspace.h"
+#include "models/qwen4_paged_cache.h"
+#endif
+#include <cmath>
+
+namespace fastllm {
+    namespace { constexpr int kGdnChunkSize = 64; }
+
+    bool Qwen4ExpModel::GdnOutputUsesTiledLayout(const Data &projection) const {
+        const auto architecture = weight.dicts.find("gguf_architecture");
+        return architecture != weight.dicts.end() && architecture->second == "qwen4exp" &&
+               projection.isGGUFData && projection.dataType == DataType::DATA_GGUF_FORMAT;
+    }
+
+    void Qwen4ExpModel::RunGdnOutputProjection(Data &input, Data &projection, Data &output) {
+        if (GdnOutputUsesTiledLayout(projection)) {
+            const std::vector<int> dims = input.dims;
+            Data grouped, tiled;
+            grouped.FakeFrom(input, 0);
+            grouped.Resize(input.dims);
+            grouped.Reshape({-1, num_k_heads, num_v_heads / num_k_heads, head_v_dim});
+#ifdef USE_CUDA
+            if (input.dataDevice == DataDevice::CUDA) {
+                Qwen4CudaDeviceGuard deviceGuard(input.dataDeviceIds);
+                const int device = input.dataDeviceIds.empty()
+                    ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+                AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(tiled, input.dataType,
+                        {grouped.dims[0], grouped.dims[2], grouped.dims[1], grouped.dims[3]}, device) &&
+                    FastllmCudaPermuteTo(grouped, tiled, {0, 2, 1, 3}),
+                    "Qwen4 GGUF GDN activation permutation failed.");
+            } else
+#endif
+            {
+                Permute(grouped, {0, 2, 1, 3}, tiled);
+            }
+            tiled.Reshape(dims);
+            Linear(tiled, projection, Data(), output);
+        } else {
+            Linear(input, projection, Data(), output);
+        }
+    }
+
+    void Qwen4ExpModel::ProjectLinearAttention(int layer, Data &input,
+                                               LinearAttentionProjections &projections,
+                                               const std::function<void()> &qkvReady) {
+        const std::string linear = languagePrefix + "layers." + std::to_string(layer) + ".linear_attn.";
+        auto &qkv = *projections.qkv;
+        auto &z = *projections.z;
+        auto &beta = *projections.beta;
+        auto &alpha = *projections.alpha;
+        Data &qkvWeight = this->weight[linear + "in_proj_qkv.weight"];
+        Data &zWeight = this->weight[linear + "in_proj_z.weight"];
+        Data &betaWeight = this->weight[linear + "in_proj_b.weight"];
+        Data &alphaWeight = this->weight[linear + "in_proj_a.weight"];
+#ifdef USE_CUDA
+        qwen4::ProjectGdn(input, qkvWeight, zWeight, betaWeight, alphaWeight, qkv, z, beta, alpha,
+                          qwen4MtpDecodeEquivalentTarget, threadTpRank < 0 && !threadTpState, qkvReady);
+#else
+        Linear(input, qkvWeight, Data(), qkv);
+        if (qkvReady) qkvReady();
+        Linear(input, betaWeight, Data(), beta);
+        Linear(input, alphaWeight, Data(), alpha);
+        Linear(input, zWeight, Data(), z);
+#endif
+    }
+
+    void Qwen4ExpModel::ConvolveLinearAttention(int layer, Data &qkv, Data &pastConv,
+            LinearAttentionConvolution &convolution, Data *convInputCapture) {
+        const std::string linear = languagePrefix + "layers." + std::to_string(layer) + ".linear_attn.";
+        const int batch = qkv.dims[0], sequence = qkv.dims[1];
+        const bool fusedDecode = sequence == 1;
+        // Speculative target verification evaluates only a handful of new
+        // tokens.  Advance the recurrent GDN with the exact decode operation
+        // for each row so accepted logits are bit-equivalent to ordinary
+        // one-token decoding instead of switching to the chunk-prefill
+        // numerical path.
+        const bool sequentialMtpDecode =
+            sequence > 1 && sequence <= 9 &&
+            qwen4MtpDecodeEquivalentTarget;
+        bool mixedGdnPrefill = false;
+        bool sequentialGdn = sequentialMtpDecode;
+#ifdef USE_CUDA
+        if (!fusedDecode && !sequentialMtpDecode) {
+            const auto path = qwen4::SelectGdnPrefill(qkv, head_k_dim, head_v_dim, kGdnChunkSize);
+            mixedGdnPrefill = path == qwen4::GdnPrefill::MixedChunk;
+            sequentialGdn = path == qwen4::GdnPrefill::Recurrent;
+        }
+#endif
+        if (!fusedDecode && !mixedGdnPrefill) {
+            ToDataType(qkv, DataType::FLOAT32);
+        }
+
+        qkv.Reshape({batch, sequence, -1});
+#ifdef USE_CUDA
+        if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) {
+            return;
+        }
+#endif
+        if (convInputCapture) convInputCapture->CopyFrom(qkv);
+        pastConv.isKVCache = true;
+        pastConv.isLinearAttention = true;
+        if (pastConv.dims.empty() && pastConv.dataType != DataType::FLOAT32) {
+            pastConv.dataType = DataType::FLOAT32;
+            pastConv.UpdateUnitSize();
+        }
+        if (GetKVCacheInCPU()) {
+            pastConv.lockInCPU = true;
+        }
+
+        Data &currentConvolved = convolution.values;
+        Qwen4PrefillTemporaries({&currentConvolved});
+        if (fusedDecode) {
+            PermuteSelf(qkv, {0, 2, 1});
+            fastllm::CausalDepthwiseConv1DDecode(
+                qkv, this->weight[linear + "conv1d.weight"],
+                pastConv, this->linearConvKernel, true, currentConvolved);
+        } else if (sequentialMtpDecode) {
+            // The standard token-major operation evaluates the identical
+            // causal convolution for every speculative row and advances the
+            // float32 history once, without per-row Split/Cat launches.
+            fastllm::CausalDepthwiseConv1DPrefill(
+                qkv, this->weight[linear + "conv1d.weight"],
+                pastConv, this->linearConvKernel, true,
+                currentConvolved);
+        } else {
+            // Keep Q/K/V token-major during prefill.  The standard fused op is
+            // mathematically identical to the old permute + Cat + Conv1D +
+            // Split + SiLU chain and updates the four-value history in place.
+            fastllm::CausalDepthwiseConv1DPrefill(
+                qkv, this->weight[linear + "conv1d.weight"],
+                pastConv, this->linearConvKernel, true, currentConvolved,
+                mixedGdnPrefill
+                    ? DataType::FLOAT16 : DataType::FLOAT32);
+        }
+        pastConv.expansionDims = pastConv.dims;
+
+#ifdef USE_CUDA
+        if (Qwen4ReusePrefillWorkspace(sequence) && !convInputCapture)
+            ReleasePrefillTemporary(qkv);
+#endif
+
+        convolution.mixedPrefill = mixedGdnPrefill;
+        convolution.sequential = sequentialGdn;
+    }
+
+    void Qwen4ExpModel::RunLinearAttention(int layer, const Data &input, Data &pastConv,
+            Data &pastRecurrent, Data &output, TargetVerificationCapture *capture, bool saveRecurrentState,
+            const LinearAttentionProjections *projections, Data *outputProjectionInput) {
+        Data *convInputCapture = capture ? &capture->linearConvInputs[layer] : nullptr;
+        Data *alphaCapture = capture ? &capture->linearAlphas[layer] : nullptr;
+        Data *betaCapture = capture ? &capture->linearBetas[layer] : nullptr;
+        Data *recurrentUpdates = capture ? &capture->linearUpdates[layer] : nullptr;
+        Data *recurrentStateOutput = capture && saveRecurrentState && capture->runtimeCheckpoint &&
+            layer < int(capture->runtimeCheckpoint->linearSecond.size())
+            ? &capture->runtimeCheckpoint->linearSecond[layer] : nullptr;
+        const std::string linear = languagePrefix + "layers." +
+            std::to_string(layer) + ".linear_attn.";
+        const int batch = input.dims[0];
+        const int sequence = input.dims[1];
+
+        if (convInputCapture != nullptr) {
+            AssertInFastLLM(
+                qwen4MtpDecodeEquivalentTarget && sequence <= 9,
+                "Qwen4-Exp can capture GDN replay inputs only during MTP verification.");
+        }
+        if (recurrentStateOutput != nullptr) {
+            AssertInFastLLM(
+                qwen4MtpDecodeEquivalentTarget && sequence > 1 &&
+                sequence <= 9,
+                "Qwen4-Exp can use out-of-place GDN state only for batched MTP verification.");
+        }
+
+        if (recurrentUpdates) recurrentUpdates->Resize({0});
+
+        Data typedInput;
+        Qwen4PrefillTemporaries({&typedInput});
+        if (!projections) Qwen4AttentionInput(input, typedInput, this->dataType);
+        Data qkv, z, localBeta, localAlpha;
+        Qwen4PrefillTemporaries({&qkv, &z, &localBeta, &localAlpha});
+        // The projection is FP16 but verifier replay consumes FP32. Keep
+        // its capture destination separate so repeated graph warmup/capture
+        // does not free and change the dtype of a persistent graph output.
+        Data &beta = betaCapture == nullptr ? localBeta : *betaCapture;
+        Data &alpha = alphaCapture == nullptr ? localAlpha : *alphaCapture;
+        LinearAttentionConvolution localConvolution;
+        LinearAttentionConvolution &convolution = projections && projections->convolution
+            ? *projections->convolution : localConvolution;
+        if (projections) {
+            z.CopyFrom(*projections->z);
+            beta.CopyFrom(*projections->beta); alpha.CopyFrom(*projections->alpha);
+            if (!projections->convolution) {
+                qkv.CopyFrom(*projections->qkv);
+                ConvolveLinearAttention(layer, qkv, pastConv, convolution, convInputCapture);
+            }
+        } else {
+            LinearAttentionProjections prepared{&qkv, &z, &beta, &alpha};
+            ProjectLinearAttention(layer, typedInput, prepared, [&] {
+                ConvolveLinearAttention(layer, qkv, pastConv, convolution, convInputCapture);
+            });
+        }
+        const bool fusedDecode = sequence == 1;
+        const bool sequentialGdn = convolution.sequential;
+        const bool mixedGdnPrefill = convolution.mixedPrefill;
+        Data &currentConvolved = convolution.values;
+#ifdef USE_CUDA
+        if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
+#endif
+        pastRecurrent.isKVCache = true;
+        pastRecurrent.isLinearAttention = true;
+        if (pastRecurrent.dims.empty() && pastRecurrent.dataType != FLOAT32) {
+            pastRecurrent.dataType = FLOAT32;
+            pastRecurrent.UpdateUnitSize();
+        }
+        if (GetKVCacheInCPU()) pastRecurrent.lockInCPU = true;
+
+        if (pastRecurrent.dims.empty()) {
+            pastRecurrent.Resize({batch, this->num_v_heads,
+                                  this->head_k_dim, this->head_v_dim});
+            pastRecurrent.ToDevice(currentConvolved.dataDevice);
+            pastRecurrent.Allocate(0.0f);
+        }
+
+        // Decode is dominated by the many small Q/K normalization, head
+        // repeat, recurrent-state and output-gate launches.  Keep the state in
+        // float32 as required by the checkpoint. Single-token FP16 decode
+        // also fuses the output norm/gate and its optional GGUF head layout,
+        // retaining the established rounding boundaries.
+        if (fusedDecode || sequentialGdn) {
+#ifdef USE_CUDA
+            const qwen4::GdnHeads heads{num_k_heads, num_v_heads, head_k_dim, head_v_dim};
+            if (fusedDecode) {
+                Data gated;
+                Data &projection = weight[linear + "out_proj.weight"];
+                if (qwen4::TryDecodeGdn(currentConvolved, alpha, beta, weight[linear + "A_log"],
+                        weight[linear + "dt_bias"], weight[linear + "norm.weight"], z, pastRecurrent, heads,
+                        dataType, rms_norm_eps, !outputProjectionInput && GdnOutputUsesTiledLayout(projection), gated)) {
+                    Qwen4CudaDeviceGuard guard(gated.dataDeviceIds);
+                    if (outputProjectionInput) outputProjectionInput->CopyFrom(gated);
+                    else {
+                        Linear(gated, projection, Data(), output);
+                        ThreadTpAllReduce(output);
+                    }
+                    return;
+                }
+            }
+#endif
+            Data core;
+            Qwen4PrefillTemporaries({&core});
+            if (fusedDecode) {
+                fastllm::GatedDeltaRuleDecode(
+                    currentConvolved, alpha, beta,
+                    this->weight[linear + "A_log"],
+                    this->weight[linear + "dt_bias"],
+                    pastRecurrent, this->num_k_heads,
+                    this->num_v_heads, this->head_k_dim,
+                    this->head_v_dim, 1e-6f, core);
+            } else {
+                bool capturedUpdates = false;
+#ifdef USE_CUDA
+                if (recurrentUpdates && recurrentStateOutput) {
+                    capturedUpdates = qwen4::TryCaptureGdn(currentConvolved, alpha, beta, weight[linear + "A_log"],
+                        weight[linear + "dt_bias"], pastRecurrent, *recurrentStateOutput, heads, core, *recurrentUpdates);
+                }
+#endif
+                if (!capturedUpdates) fastllm::GatedDeltaRuleSequence(
+                    currentConvolved, alpha, beta,
+                    this->weight[linear + "A_log"],
+                    this->weight[linear + "dt_bias"],
+                    pastRecurrent, this->num_k_heads,
+                    this->num_v_heads, this->head_k_dim,
+                    this->head_v_dim, 1e-6f, core,
+                    recurrentStateOutput);
+            }
+#ifdef USE_CUDA
+            if (Qwen4ReusePrefillWorkspace(sequence) && !convInputCapture) {
+                ReleasePrefillTemporary(currentConvolved);
+                ReleasePrefillTemporary(alpha);
+                ReleasePrefillTemporary(beta);
+            }
+#endif
+            core.Reshape({-1, this->head_v_dim});
+            z.Reshape({-1, this->head_v_dim});
+            Data gatedCore;
+            Qwen4PrefillTemporaries({&gatedCore});
+            Data *outputCore = &core;
+#ifdef USE_CUDA
+            if (qwen4::TryGdnOutputGate(core, z, weight[linear + "norm.weight"], dataType,
+                                        rms_norm_eps, gatedCore)) outputCore = &gatedCore;
+#endif
+            if (outputCore == &core) {
+                ToDataType(core, this->dataType);
+                RMSNorm(core, this->weight[linear + "norm.weight"],
+                        this->rms_norm_eps, core);
+                SigmoidMulTo(core, z);
+            }
+            outputCore->Reshape({batch, sequence,
+                                 this->num_v_heads * this->head_v_dim});
+            if (outputProjectionInput) {
+                outputProjectionInput->CopyFrom(*outputCore);
+                return;
+            }
+            RunGdnOutputProjection(*outputCore,
+                   this->weight[linear + "out_proj.weight"], output);
+            ThreadTpAllReduce(output);
+            return;
+        }
+
+        if (mixedGdnPrefill) {
+            ToDataType(beta, DataType::FLOAT16);
+            ToDataType(alpha, DataType::FLOAT16);
+        } else {
+            ToDataType(beta, DataType::FLOAT32);
+            ToDataType(alpha, DataType::FLOAT32);
+        }
+
+        const int keyDimension = this->num_k_heads * this->head_k_dim;
+        const int valueDimension = this->num_v_heads * this->head_v_dim;
+        const float inverseHead = 1.0f / std::sqrt((float)this->head_k_dim);
+        Data decay;
+        if (mixedGdnPrefill) {
+            SigmoidMambaSoftplus(beta, alpha, this->weight[linear + "A_log"],
+                                 this->weight[linear + "dt_bias"], decay);
+        } else {
+            Sigmoid(beta, beta);
+            MambaSoftplus(alpha, this->weight[linear + "A_log"],
+                          this->weight[linear + "dt_bias"], decay);
+        }
+
+        // Qwen3.5 and Qwen4 share this standard chunk-GDN operation.  CUDA
+        // prefill keeps the projected activations in float16 and uses the
+        // operation's layer-wide mixed path, while the checkpoint-required
+        // recurrent state remains float32.  CPU and unsupported activation
+        // types retain the float32 reference path.
+        const int padding = (kGdnChunkSize - sequence % kGdnChunkSize) % kGdnChunkSize;
+        Data query, key, value;
+        Data normalizedQuery, normalizedKey;
+        Data scaledQuery, paddedKey, paddedValue, paddedBeta, paddedDecay;
+        Data keyBeta, valueBeta;
+        Data *chunkKey = nullptr;
+        Data *chunkDecay = nullptr;
+        bool fusedPostConv = false;
+
+        Data *invScale = &this->linearInvScaleData;
+        if (currentConvolved.dataDevice == DataDevice::CUDA && !currentConvolved.dataDeviceIds.empty()) {
+            const auto it = prefillLinearInvScales.find(currentConvolved.dataDeviceIds.front());
+            if (it != prefillLinearInvScales.end()) invScale = &it->second;
+        }
+        if (invScale->dataDevice !=
+                currentConvolved.dataDevice ||
+            invScale->dataDeviceIds !=
+                currentConvolved.dataDeviceIds) {
+            invScale->ToDevice(
+                currentConvolved.dataDevice,
+                currentConvolved.dataDeviceIds);
+        }
+#ifdef USE_CUDA
+        if (mixedGdnPrefill) {
+            fusedPostConv = FastllmCudaTryTritonChunkGdnPostConv(
+                currentConvolved, *invScale,
+                decay, beta,
+                batch, sequence, this->num_k_heads, this->num_v_heads,
+                this->head_k_dim, this->head_v_dim,
+                1e-6f, inverseHead,
+                normalizedQuery, normalizedKey,
+                scaledQuery, paddedKey, paddedValue,
+                paddedDecay, paddedBeta, keyBeta, valueBeta);
+        }
+#endif
+        if (fusedPostConv) {
+            chunkKey = &paddedKey;
+            chunkDecay = &paddedDecay;
+        } else {
+            Split(currentConvolved, -1, 0, keyDimension, query);
+            Split(currentConvolved, -1, keyDimension, 2 * keyDimension, key);
+            Split(currentConvolved, -1, 2 * keyDimension,
+                  2 * keyDimension + valueDimension, value);
+            query.Reshape(
+                {batch, sequence, this->num_k_heads, this->head_k_dim});
+            key.Reshape(
+                {batch, sequence, this->num_k_heads, this->head_k_dim});
+            value.Reshape(
+                {batch, sequence, this->num_v_heads, this->head_v_dim});
+
+            const int repeat = this->num_v_heads / this->num_k_heads;
+            if (repeat > 1) {
+                Data expandedQuery, expandedKey;
+                query.Reshape({batch, sequence, this->num_k_heads, 1,
+                               this->head_k_dim});
+                key.Reshape({batch, sequence, this->num_k_heads, 1,
+                             this->head_k_dim});
+                Repeat(query, 3, repeat, expandedQuery);
+                Repeat(key, 3, repeat, expandedKey);
+                expandedQuery.Reshape(
+                    {batch, sequence, this->num_v_heads, this->head_k_dim});
+                expandedKey.Reshape(
+                    {batch, sequence, this->num_v_heads, this->head_k_dim});
+                query.CopyFrom(expandedQuery);
+                key.CopyFrom(expandedKey);
+            }
+
+            RMSNorm(query, *invScale, 1e-6f, query);
+            RMSNorm(key, *invScale, 1e-6f, key);
+            if (!mixedGdnPrefill) {
+                ToDataType(query, DataType::FLOAT32);
+                ToDataType(key, DataType::FLOAT32);
+                ToDataType(value, DataType::FLOAT32);
+                ToDataType(beta, DataType::FLOAT32);
+                ToDataType(decay, DataType::FLOAT32);
+            }
+
+            PermuteSelf(query, {0, 2, 1, 3});
+            PermuteSelf(key, {0, 2, 1, 3});
+            PermuteSelf(value, {0, 2, 1, 3});
+            PermuteSelf(beta, {0, 2, 1});
+            PermuteSelf(decay, {0, 2, 1});
+
+            Data *chunkBeta = nullptr;
+            Data *chunkValue = nullptr;
+            if (padding > 0) {
+                Data paddedQuery;
+                Pad(query, 2, padding, paddedQuery);
+                Pad(key, 2, padding, paddedKey);
+                Pad(value, 2, padding, paddedValue);
+                Pad(beta, 2, padding, paddedBeta);
+                Pad(decay, 2, padding, paddedDecay);
+                Mul(paddedQuery, inverseHead, scaledQuery);
+                chunkKey = &paddedKey;
+                chunkValue = &paddedValue;
+                chunkBeta = &paddedBeta;
+                chunkDecay = &paddedDecay;
+            } else {
+                Mul(query, inverseHead, scaledQuery);
+                chunkKey = &key;
+                chunkValue = &value;
+                chunkBeta = &beta;
+                chunkDecay = &decay;
+            }
+
+            chunkBeta->Resize({chunkBeta->dims[0], chunkBeta->dims[1],
+                               chunkBeta->dims[2], 1});
+            Mul(*chunkKey, 1.0f, keyBeta);
+            Mul(*chunkValue, 1.0f, valueBeta);
+            MulTo(keyBeta, *chunkBeta);
+            MulTo(valueBeta, *chunkBeta);
+        }
+
+        scaledQuery.Reshape({scaledQuery.dims[0], scaledQuery.dims[1], -1,
+                             kGdnChunkSize, scaledQuery.dims.back()});
+        chunkKey->Reshape({chunkKey->dims[0], chunkKey->dims[1], -1,
+                           kGdnChunkSize, chunkKey->dims.back()});
+        keyBeta.Reshape({keyBeta.dims[0], keyBeta.dims[1], -1,
+                         kGdnChunkSize, keyBeta.dims.back()});
+        valueBeta.Reshape({valueBeta.dims[0], valueBeta.dims[1], -1,
+                           kGdnChunkSize, valueBeta.dims.back()});
+        chunkDecay->Reshape({chunkDecay->dims[0], chunkDecay->dims[1], -1,
+                             kGdnChunkSize});
+
+        Data decayMask;
+        Data attention, negativeKeyAttention;
+        MatMulTransB(keyBeta, *chunkKey, negativeKeyAttention);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!qwen4::TryGdnDecayMask(*chunkDecay, negativeKeyAttention, decayMask, attention))
+#endif
+        {
+            CumSumLastDim(*chunkDecay);
+            MakeDecayMask(*chunkDecay, decayMask);
+            Mul(negativeKeyAttention, -1.0f, attention);
+            MulTo(attention, decayMask);
+            CausalMask(attention, 0, 0.0f);
+        }
+        TransferAttn(attention);
+
+        Data chunkValueOutput;
+        MatMul(attention, valueBeta, chunkValueOutput);
+        Data decayExp, keyCumDecay;
+        Exp(*chunkDecay, decayExp);
+        MulTo(keyBeta, decayExp);
+        MatMul(attention, keyBeta, keyCumDecay);
+
+        MatMulTransB(scaledQuery, *chunkKey, attention);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!qwen4::TryGdnQkMask(attention, decayMask))
+#endif
+        {
+            MulTo(attention, decayMask);
+            CausalMask(attention, 1, 0.0f);
+        }
+
+        Data allCore;
+        ChunkGatedDeltaRulePrefill(scaledQuery, *chunkKey, chunkValueOutput,
+                                   *chunkDecay, attention, keyCumDecay,
+                                   pastRecurrent, allCore);
+        allCore.Reshape({allCore.dims[0], allCore.dims[1], -1,
+                         allCore.dims.back()});
+        z.Reshape({batch, sequence, this->num_v_heads, this->head_v_dim});
+        Data fusedCore;
+        Data *gatedCore = &allCore;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (mixedGdnPrefill && this->dataType == FLOAT16 &&
+            FastllmCudaQwen4TryGdnChunkOutput(allCore, z, this->weight[linear + "norm.weight"],
+                fusedCore, this->rms_norm_eps)) {
+            gatedCore = &fusedCore;
+        } else
+#endif
+        {
+            if (padding > 0) {
+                Data unpaddedCore;
+                Split(allCore, 2, 0, sequence, unpaddedCore);
+                PermuteSelf(unpaddedCore, {0, 2, 1, 3});
+                allCore.CopyFrom(unpaddedCore);
+            } else {
+                PermuteSelf(allCore, {0, 2, 1, 3});
+            }
+
+            ToDataType(allCore, this->dataType);
+            allCore.Reshape({-1, this->head_v_dim});
+            z.Reshape({-1, this->head_v_dim});
+            RMSNorm(allCore, this->weight[linear + "norm.weight"],
+                    this->rms_norm_eps, allCore);
+            // Qwen4-Exp's released checkpoint explicitly chooses a sigmoid output
+            // gate; Qwen3-Next's default SiLU here would noticeably change logits.
+            SigmoidMulTo(allCore, z);
+        }
+        gatedCore->Reshape({batch, sequence, valueDimension});
+        if (outputProjectionInput) {
+            outputProjectionInput->CopyFrom(*gatedCore);
+            return;
+        }
+        RunGdnOutputProjection(*gatedCore, this->weight[linear + "out_proj.weight"], output);
+        ThreadTpAllReduce(output);
+    }
+
+    void Qwen4ExpModel::RunBatchGdn(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
+                                    bool independentDecode, Data &output) {
+        const auto prefix = languagePrefix + "layers." + std::to_string(layer) + ".linear_attn.";
+        Data typed, qkv, z, beta, alpha, convolvedRows, core;
+        Qwen4AttentionInput(input, typed, dataType);
+        LinearAttentionProjections projections{&qkv, &z, &beta, &alpha};
+        std::vector<LinearAttentionConvolution> convolutions(batch.size());
+        ProjectLinearAttention(layer, typed, projections, [&] {
+#ifdef USE_CUDA
+            if (independentDecode && !GetKVCacheInCPU() && typed.dataDevice == CUDA) {
+                std::vector<Data*> histories;
+                histories.reserve(batch.size());
+                for (const auto &row : batch) histories.push_back(&row.cache[layer].first);
+                if (qwen4::TryBatchGdnConvolution(qkv, weight[prefix + "conv1d.weight"],
+                                                  histories, linearConvKernel, convolvedRows)) {
+                    for (size_t i = 0; i < batch.size(); ++i)
+                        Qwen4BatchView(convolutions[i].values, convolvedRows, batch[i].start, 1);
+                    return;
+                }
+            }
+#endif
+            for (size_t i = 0; i < batch.size(); ++i) {
+                const auto &row = batch[i];
+                Data view, owned;
+                Qwen4BatchView(view, qkv, row.start, row.length);
+                owned.CopyFrom(view);
+                ConvolveLinearAttention(layer, owned, row.cache[layer].first, convolutions[i],
+                                        row.capture ? &row.capture->linearConvInputs[layer] : nullptr);
+            }
+        });
+        bool batched = false;
+#ifdef USE_CUDA
+        if (independentDecode && qwen4::CanBatchGdn(typed, head_k_dim, head_v_dim)) {
+            std::vector<qwen4::GdnDecodeRow> requests;
+            requests.reserve(batch.size());
+            for (size_t i = 0; i < batch.size(); ++i)
+                requests.push_back({&convolutions[i].values, &batch[i].cache[layer].second});
+            batched = qwen4::TryBatchGdnOutput(requests, alpha, beta, z, weight[prefix + "A_log"],
+                weight[prefix + "dt_bias"], weight[prefix + "norm.weight"], num_k_heads, num_v_heads,
+                head_v_dim, rms_norm_eps, core);
+        }
+#endif
+        if (!batched) {
+            std::vector<Data> contexts(batch.size());
+            std::vector<Data*> parts;
+            parts.reserve(batch.size());
+            for (size_t i = 0; i < batch.size(); ++i) {
+                const auto &row = batch[i];
+                Data part, q, gate, b, a, unused;
+                Qwen4BatchView(part, input, row.start, row.length);
+                Qwen4BatchView(q, qkv, row.start, row.length);
+                Qwen4BatchView(gate, z, row.start, row.length);
+                Qwen4BatchView(b, beta, row.start, row.length);
+                Qwen4BatchView(a, alpha, row.start, row.length);
+                LinearAttentionProjections sliced{&q, &gate, &b, &a, &convolutions[i]};
+                auto &kv = row.cache[layer];
+                RunLinearAttention(layer, part, kv.first, kv.second, unused, row.capture, row.length > 1,
+                                   &sliced, &contexts[i]);
+                parts.push_back(&contexts[i]);
+            }
+            Qwen4BatchPack(parts, core);
+        }
+        RunGdnOutputProjection(core, weight[prefix + "out_proj.weight"], output);
+        ThreadTpAllReduce(output);
+    }
+}

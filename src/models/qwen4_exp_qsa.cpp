@@ -1,0 +1,1581 @@
+#include "qwen4_exp_execution.h"
+#include "utils.h"
+#include "qwen4_exp_qsa.h"
+#include "qwen4_exp_graph.h"
+#include "models/qwen4_paged_cache.h"
+#include "devices/cpu/alivethreadpool.h"
+#ifdef USE_CUDA
+#include "devices/cuda/qwen4-fusion-backend.h"
+#include "fastllm-cuda.cuh"
+#endif
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <numeric>
+
+namespace fastllm {
+    namespace {
+        constexpr int kQwen4SparsePrefillMinContext = 4096;
+
+        class Qwen4RangeTask final : public MultiThreadBaseOp {
+        public:
+            Qwen4RangeTask(int start, int end,
+                           const std::function<void(int, int)> &function)
+                : start(start), end(end), function(function) {}
+
+            void Run() override {
+                function(start, end);
+            }
+
+        private:
+            int start;
+            int end;
+            std::function<void(int, int)> function;
+        };
+
+        void Qwen4ParallelFor(int count,
+                              const std::function<void(int, int)> &function) {
+            if (count <= 0) {
+                return;
+            }
+            // The process-wide CPU pool has one producer. Independent TP
+            // workers must not overwrite one another's fallback tasks.
+            if (qwen4ThreadTpExecution) {
+                function(0, count);
+                return;
+            }
+            AliveThreadPool *pool = GetAlivePool();
+            const int firstThread = pool->curActivateThreadInterval.first;
+            const int availableThreads = std::max(
+                1, pool->curActivateThreadInterval.second - firstThread);
+            const int threadCount = std::min(count, availableThreads);
+            if (threadCount == 1) {
+                function(0, count);
+                return;
+            }
+
+            std::vector<Qwen4RangeTask*> tasks;
+            tasks.reserve(threadCount);
+            for (int thread = 0; thread < threadCount; thread++) {
+                const int start = (int)((int64_t)count * thread / threadCount);
+                const int end = (int)((int64_t)count * (thread + 1) /
+                                      threadCount);
+                tasks.push_back(new Qwen4RangeTask(start, end, function));
+                pool->PushOp(firstThread + thread, tasks.back());
+            }
+            for (int thread = 0; thread < threadCount; thread++) {
+                pool->Wait(firstThread + thread);
+                delete tasks[thread];
+            }
+        }
+    }
+
+    std::shared_ptr<Qwen4ExpModel::QsaHostMirrorTransfer> &
+    Qwen4ExpModel::GetQsaHostMirror(RequestState &state, int layer) {
+        auto &mirror = state.indexerHostMirrorTransfers[layer];
+        if (!mirror && servingCache) {
+            std::lock_guard<std::mutex> guard(servingCache->qsaHostMirrorMutex);
+            auto &spares = servingCache->qsaHostMirrors;
+            const auto found = spares.find(layer);
+            if (found != spares.end()) {
+                mirror = std::move(found->second);
+                spares.erase(found);
+            }
+        }
+        if (!mirror) mirror = std::make_shared<QsaHostMirrorTransfer>();
+        return mirror;
+    }
+
+#ifdef USE_CUDA
+    void Qwen4ExpModel::RecycleQsaHostMirrors(const Data *key) {
+        if (!servingCache) return;
+        const auto state = requestStates.find(key);
+        if (state == requestStates.end()) return;
+        Qwen4CudaDeviceGuard deviceGuard;
+        for (auto &item : state->second.indexerHostMirrorTransfers) {
+            auto &mirror = item.second;
+            if (!mirror || mirror.use_count() != 1 || !mirror->CanReuse(kQwen4DenseCacheMaxGrowth)) continue;
+            // Rollback waits for this mirror's producer, including writes
+            // issued by another worker. Do not hold the pool lock while waiting.
+            mirror->Rollback(0);
+            std::lock_guard<std::mutex> guard(servingCache->qsaHostMirrorMutex);
+            servingCache->qsaHostMirrors.try_emplace(item.first, std::move(mirror));
+        }
+    }
+#endif
+
+    void Qwen4ExpModel::MaterializeQsaHostHistory(
+            int layer, int length, RequestState &state) {
+        AssertInFastLLM(
+            length >= 0 && this->indexerCompressRatio > 0,
+            "Qwen4-Exp QSA host history received an invalid length.");
+        std::vector<float> &rawKeys = state.indexerRawKeys[layer];
+        std::vector<float> &positions = state.indexerPositions[layer];
+        const size_t fullRawCount =
+            (size_t)length * this->indexerHeadDim;
+        const auto hasFullPositions = [&]() {
+            return positions.size() == (size_t)length ||
+                positions.size() == (size_t)length * 3;
+        };
+        if (rawKeys.size() == fullRawCount && hasFullPositions()) {
+            return;
+        }
+#ifdef USE_CUDA
+        const auto transfer =
+            state.indexerHostMirrorTransfers.find(layer);
+        if (transfer != state.indexerHostMirrorTransfers.end() &&
+            transfer->second != nullptr) {
+            transfer->second->Materialize(rawKeys, positions);
+        }
+#endif
+        if (rawKeys.size() == fullRawCount && hasFullPositions()) {
+            return;
+        }
+
+        const int tailCount = length % this->indexerCompressRatio;
+        const int completedLength = length - tailCount;
+        AssertInFastLLM(
+            rawKeys.size() ==
+                    (size_t)completedLength * this->indexerHeadDim &&
+                positions.size() == (size_t)completedLength &&
+                tailCount > 0,
+            "Qwen4-Exp QSA host history is missing completed rows.");
+        const auto tailKeys = state.indexerTailKeyTensors.find(layer);
+        const auto tailPositions =
+            state.indexerTailPositionTensors.find(layer);
+        AssertInFastLLM(
+            tailKeys != state.indexerTailKeyTensors.end() &&
+                tailKeys->second != nullptr &&
+                tailKeys->second->dataType == DataType::FLOAT32 &&
+                tailKeys->second->dims ==
+                    std::vector<int>({tailCount,
+                                      this->indexerHeadDim}) &&
+                tailPositions !=
+                    state.indexerTailPositionTensors.end() &&
+                tailPositions->second != nullptr &&
+                tailPositions->second->dataType == DataType::FLOAT32 &&
+                tailPositions->second->dims ==
+                    std::vector<int>({tailCount}),
+            "Qwen4-Exp QSA device tail cannot restore its host history.");
+
+        Data rawTail, positionTail;
+#ifdef USE_CUDA
+        if (tailKeys->second->dataDevice == DataDevice::CUDA) {
+            Qwen4BorrowCudaStorage(rawTail, *tailKeys->second);
+        } else
+#endif
+        {
+            rawTail.CopyFrom(*tailKeys->second);
+        }
+#ifdef USE_CUDA
+        if (tailPositions->second->dataDevice == DataDevice::CUDA) {
+            Qwen4BorrowCudaStorage(positionTail,
+                                   *tailPositions->second);
+        } else
+#endif
+        {
+            positionTail.CopyFrom(*tailPositions->second);
+        }
+        rawTail.ToDevice(DataDevice::CPU);
+        positionTail.ToDevice(DataDevice::CPU);
+        const float *rawValues =
+            reinterpret_cast<const float *>(rawTail.cpuData);
+        const float *positionValues =
+            reinterpret_cast<const float *>(positionTail.cpuData);
+        rawKeys.insert(
+            rawKeys.end(), rawValues,
+            rawValues + (size_t)tailCount * this->indexerHeadDim);
+        positions.insert(positions.end(), positionValues,
+                         positionValues + tailCount);
+    }
+
+    void Qwen4ExpModel::BuildQSAMask(int layer,
+                                      const std::string &attentionPrefix,
+                                      const Data &input,
+                                      const Data &baseMask,
+                                      const Data &positionIds,
+                                      int previousLength,
+                                      bool deviceCompatibleMask,
+                                      RequestState &state,
+                                      Data &qsaMask,
+                                      Data &qsaIndices,
+                                      Data *rawKeyCapture,
+                                      bool fixedCausalWidth) {
+        const int batch = input.dims[0];
+        const int sequence = input.dims[1];
+        AssertInFastLLM(batch == 1 && sequence > 0,
+                        "Qwen4-Exp QSA currently expects one non-empty request.");
+
+        const std::string indexer = attentionPrefix + "indexer.";
+        Data typedInput, projected, query, currentRawKeys;
+        Qwen4AttentionInput(input, typedInput, this->dataType);
+        Linear(typedInput,
+               this->weight[indexer + "index_qk_proj.weight"],
+               Data(), projected);
+        const int queryColumns =
+            this->indexerHeads * this->indexerHeadDim;
+        Data &indexNorm = this->weight[indexer + "q_layernorm.weight"];
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        bool prepared = false;
+        if (projected.dataDevice == DataDevice::CUDA && sequence > 1 && this->indexerKvHeads == 1) {
+            Qwen4CudaDeviceGuard guard(projected.dataDeviceIds);
+            prepared = qwen4::TryPrepareIndexer(projected, indexNorm, positionIds,
+                this->indexerHeads, this->indexerHeadDim, this->rotary_dim,
+                this->rms_norm_eps, this->rope_base, query, currentRawKeys);
+        }
+        if (!prepared)
+#endif
+        {
+            Split(projected, -1, 0, queryColumns, query);
+            Split(projected, -1, queryColumns,
+                  queryColumns +
+                      this->indexerKvHeads * this->indexerHeadDim,
+                  currentRawKeys);
+            query.Reshape({batch, sequence, this->indexerHeads,
+                           this->indexerHeadDim});
+            currentRawKeys.Reshape(
+                {batch, sequence, this->indexerHeadDim});
+            RMSNorm(query, indexNorm,
+                    this->rms_norm_eps, query);
+            ApplyTextRotary(query, positionIds);
+        }
+
+        qsaIndices = Data();
+        const int keyLength = previousLength + sequence;
+        const int completeKeyBlocks = keyLength /
+                                      this->indexerCompressRatio;
+
+        // Preserve the raw history needed by the generic mask path: completed
+        // groups are mirrored asynchronously and the unfinished group stays
+        // in the device tail. Arbitrary visible-token regrouping cannot be
+        // reconstructed from compressed block keys alone.
+        std::vector<float> &rawKeyCache = state.indexerRawKeys[layer];
+        std::vector<float> &positionCache = state.indexerPositions[layer];
+        std::vector<float> &blockKeys = state.indexerBlockKeys[layer];
+        auto normIt = this->qsaKeyNormValues.find(layer);
+        AssertInFastLLM(normIt != this->qsaKeyNormValues.end() &&
+                        normIt->second.size() ==
+                            (size_t)this->indexerHeadDim,
+                        "Qwen4-Exp QSA key norm host cache is unavailable.");
+        const float *keyNorm = normIt->second.data();
+        AssertInFastLLM(this->rotary_dim > 0 && this->rotary_dim % 2 == 0 &&
+                        this->rotary_dim <= this->indexerHeadDim,
+                        "Qwen4-Exp QSA received invalid rotary dimensions.");
+        auto rotaryAngle = [&](int position, int column) {
+            const float inverse = (float)(1.0 / ::pow((double)this->rope_base,
+                (double)((float)(2 * column) / this->rotary_dim)));
+            return (float)position * inverse;
+        };
+        const int rotaryHalf = this->rotary_dim / 2;
+
+        auto updateHostBlockCache = [&](int hostKeyLength) {
+            const int hostCompleteKeyBlocks =
+                hostKeyLength / this->indexerCompressRatio;
+            const bool mropePositions =
+                positionCache.size() == (size_t)hostKeyLength * 3;
+            AssertInFastLLM(
+                rawKeyCache.size() ==
+                        (size_t)hostKeyLength * this->indexerHeadDim &&
+                    (positionCache.size() == (size_t)hostKeyLength ||
+                     mropePositions),
+                "Qwen4-Exp QSA host mirror is inconsistent with the attention cache.");
+            AssertInFastLLM(
+                blockKeys.size() % this->indexerHeadDim == 0,
+                "Qwen4-Exp compressed QSA cache has an invalid shape.");
+            const int cachedBlocks = (int)(blockKeys.size() /
+                                           this->indexerHeadDim);
+            AssertInFastLLM(
+                cachedBlocks <= hostCompleteKeyBlocks,
+                "Qwen4-Exp compressed QSA cache is ahead of raw keys.");
+            blockKeys.resize((size_t)hostCompleteKeyBlocks *
+                             this->indexerHeadDim);
+            Qwen4ParallelFor(hostCompleteKeyBlocks - cachedBlocks,
+                             [&](int start, int end) {
+                std::vector<float> pooled(this->indexerHeadDim);
+                for (int relative = start; relative < end; relative++) {
+                    const int block = cachedBlocks + relative;
+                    std::fill(pooled.begin(), pooled.end(), 0.0f);
+                    const int groupStart =
+                        block * this->indexerCompressRatio;
+                    for (int member = 0;
+                         member < this->indexerCompressRatio; member++) {
+                        const float *source = rawKeyCache.data() +
+                            (size_t)(groupStart + member) *
+                                this->indexerHeadDim;
+                        for (int column = 0;
+                             column < this->indexerHeadDim; column++) {
+                            pooled[column] += source[column];
+                        }
+                    }
+                    float squareSum = 0.0f;
+                    for (float value : pooled) {
+                        const float averaged = value /
+                            (float)this->indexerCompressRatio;
+                        squareSum += averaged * averaged;
+                    }
+                    const float inverseRms = 1.0f / std::sqrt(
+                        squareSum / this->indexerHeadDim +
+                        this->rms_norm_eps);
+                    for (int column = 0;
+                         column < this->indexerHeadDim; column++) {
+                        pooled[column] = pooled[column] /
+                            (float)this->indexerCompressRatio * inverseRms *
+                            keyNorm[column];
+                    }
+                    float *destination = blockKeys.data() +
+                        (size_t)block * this->indexerHeadDim;
+                    std::copy(pooled.begin(), pooled.end(), destination);
+                    for (int column = 0; column < rotaryHalf; column++) {
+                        int positionAxis = 0;
+                        if (mropePositions && column % 3 == 1 &&
+                            column < this->mropeSections[1] * 3) {
+                            positionAxis = 1;
+                        } else if (mropePositions && column % 3 == 2 &&
+                                   column < this->mropeSections[2] * 3) {
+                            positionAxis = 2;
+                        }
+                        const int position = (int)(
+                            positionCache[mropePositions
+                                ? (size_t)groupStart * 3 + positionAxis
+                                : (size_t)groupStart] + 0.01f);
+                        AssertInFastLLM(position >= 0, "Qwen4-Exp QSA received a negative position.");
+                        const float angle = rotaryAngle(position, column);
+                        const float sine = ::sin(angle);
+                        const float cosine = ::cos(angle);
+                        destination[column] =
+                            pooled[column] * cosine -
+                            pooled[column + rotaryHalf] * sine;
+                        destination[column + rotaryHalf] =
+                            pooled[column + rotaryHalf] * cosine +
+                            pooled[column] * sine;
+                    }
+                }
+            });
+        };
+
+        // The ordinary single-request CUDA path keeps QSA construction on
+        // the execution device. Only the incomplete compression group is
+        // retained there as raw keys; completed groups are pooled, normalized
+        // and rotated immediately. A pinned host mirror preserves the raw
+        // fallback history without synchronizing between attention layers.
+        const bool useDeviceQsa =
+            deviceCompatibleMask &&
+            query.dataDevice == DataDevice::CUDA &&
+            currentRawKeys.dataDevice == DataDevice::CUDA &&
+            positionIds.dataDevice == DataDevice::CUDA &&
+            !(previousLength > 0 &&
+              positionCache.size() == (size_t)previousLength * 3) &&
+            !(positionIds.dims.size() == 2 && positionIds.dims[0] == 3);
+        if (useDeviceQsa) {
+            const int ratio = this->indexerCompressRatio;
+            AssertInFastLLM(ratio > 0,
+                            "Qwen4-Exp QSA compression ratio must be positive.");
+            const int oldTailCount = previousLength % ratio;
+            const int cachedBlocks = previousLength / ratio;
+#ifdef USE_CUDA
+            std::shared_ptr<QsaHostMirrorTransfer> &hostTransfer =
+                GetQsaHostMirror(state, layer);
+            hostTransfer->Prepare(
+                rawKeyCache, positionCache,
+                previousLength - oldTailCount,
+                this->indexerHeadDim);
+#endif
+
+            Data currentKeysFloat, currentPositionsFloat;
+            ToDataType(currentRawKeys, currentKeysFloat,
+                       DataType::FLOAT32);
+            currentKeysFloat.Reshape(
+                {sequence, this->indexerHeadDim});
+            if (rawKeyCapture != nullptr) {
+                if (rawKeyCapture->dims.empty() ||
+                    rawKeyCapture->dims[0] == 0) {
+                    if (rawKeyCapture->dims.empty()) {
+                        rawKeyCapture->CopyFrom(currentKeysFloat);
+                        const int capacity = std::max(
+                            sequence, Qwen4MtpDraftsPerStep() + 1);
+                        if (capacity > sequence) {
+                            rawKeyCapture->Expansion(
+                                {capacity, this->indexerHeadDim});
+                        } else {
+                            // CatDirect needs capacity metadata when this
+                            // buffer is reset to zero rows and reused.
+                            rawKeyCapture->expansionDims = rawKeyCapture->dims;
+                        }
+                        rawKeyCapture->Resize(
+                            {sequence, this->indexerHeadDim});
+                    } else {
+                        CatDirect(
+                            *rawKeyCapture, currentKeysFloat, 0);
+                    }
+                } else {
+                    CatDirect(*rawKeyCapture, currentKeysFloat, 0);
+                }
+            }
+            if (positionIds.dataType == DataType::FLOAT32) {
+                currentPositionsFloat.FakeFrom(positionIds, 0);
+                currentPositionsFloat.Resize(positionIds.dims);
+            } else {
+                ToDataType(positionIds, currentPositionsFloat,
+                           DataType::FLOAT32);
+            }
+            currentPositionsFloat.Reshape({sequence});
+
+            auto sameDevice = [&](const Data &data) {
+                if (data.dataDevice != DataDevice::CUDA ||
+                    data.cudaData == nullptr) {
+                    return false;
+                }
+                if (data.dataDeviceIds.empty() ||
+                    currentKeysFloat.dataDeviceIds.empty()) {
+                    return true;
+                }
+                return data.dataDeviceIds[0] ==
+                    currentKeysFloat.dataDeviceIds[0];
+            };
+            auto reserveFirstAxis = [](Data &data, int capacity) {
+                if (data.dims.empty() || capacity <= Qwen4AxisCapacity(data, 0)) {
+                    return;
+                }
+                std::vector<int> expanded = data.dims;
+                expanded[0] = capacity;
+                data.Expansion(expanded);
+            };
+
+            std::shared_ptr<Data> &tailKeys =
+                state.indexerTailKeyTensors[layer];
+            std::shared_ptr<Data> &tailPositions =
+                state.indexerTailPositionTensors[layer];
+            std::shared_ptr<Data> &blockCache =
+                state.indexerBlockKeyTensors[layer];
+            const bool validTailKeys = oldTailCount == 0 ||
+                (tailKeys != nullptr && sameDevice(*tailKeys) &&
+                 tailKeys->dataType == DataType::FLOAT32 &&
+                 tailKeys->dims ==
+                     std::vector<int>({oldTailCount,
+                                       this->indexerHeadDim}));
+            const bool validTailPositions = oldTailCount == 0 ||
+                (tailPositions != nullptr && sameDevice(*tailPositions) &&
+                 tailPositions->dataType == DataType::FLOAT32 &&
+                 tailPositions->dims ==
+                     std::vector<int>({oldTailCount}));
+            const bool validBlocks = cachedBlocks == 0 ||
+                (blockCache != nullptr && sameDevice(*blockCache) &&
+                 blockCache->dataType == DataType::FLOAT32 &&
+                 blockCache->dims ==
+                     std::vector<int>({cachedBlocks,
+                                       this->indexerHeadDim}));
+
+            // Device changes and snapshots created by an older runtime can
+            // still materialize from the established host representation.
+            // Normal CUDA requests never enter this compatibility branch.
+            if (!validTailKeys || !validTailPositions || !validBlocks) {
+                MaterializeQsaHostHistory(
+                    layer, previousLength, state);
+                updateHostBlockCache(previousLength);
+                const auto raw = state.indexerRawKeys.find(layer);
+                const auto positions = state.indexerPositions.find(layer);
+                const auto blocks = state.indexerBlockKeys.find(layer);
+                const size_t expectedRaw = (size_t)previousLength *
+                    this->indexerHeadDim;
+                const size_t expectedBlocks = (size_t)cachedBlocks *
+                    this->indexerHeadDim;
+                AssertInFastLLM(
+                    raw != state.indexerRawKeys.end() &&
+                    raw->second.size() == expectedRaw &&
+                    positions != state.indexerPositions.end() &&
+                    positions->second.size() == (size_t)previousLength &&
+                    blocks != state.indexerBlockKeys.end() &&
+                    blocks->second.size() == expectedBlocks,
+                    "Qwen4-Exp QSA device cache is inconsistent with the attention cache.");
+
+                if (oldTailCount > 0) {
+                    const size_t rawOffset =
+                        (size_t)(previousLength - oldTailCount) *
+                        this->indexerHeadDim;
+                    std::vector<float> rawTail(
+                        raw->second.begin() + rawOffset,
+                        raw->second.end());
+                    std::vector<float> positionTail(
+                        positions->second.end() - oldTailCount,
+                        positions->second.end());
+                    tailKeys = std::make_shared<Data>(
+                        DataType::FLOAT32,
+                        std::vector<int>({oldTailCount,
+                                          this->indexerHeadDim}),
+                        rawTail);
+                    tailPositions = std::make_shared<Data>(
+                        DataType::FLOAT32,
+                        std::vector<int>({oldTailCount}),
+                        positionTail);
+                    tailKeys->ToDevice(
+                        DataDevice::CUDA, currentKeysFloat.dataDeviceIds);
+                    tailPositions->ToDevice(
+                        DataDevice::CUDA, currentKeysFloat.dataDeviceIds);
+                } else {
+                    tailKeys.reset();
+                    tailPositions.reset();
+                }
+                if (cachedBlocks > 0) {
+                    blockCache = std::make_shared<Data>(
+                        DataType::FLOAT32,
+                        std::vector<int>({cachedBlocks,
+                                          this->indexerHeadDim}),
+                        blocks->second);
+                    blockCache->ToDevice(
+                        DataDevice::CUDA, currentKeysFloat.dataDeviceIds);
+                } else {
+                    blockCache.reset();
+                }
+            }
+
+            // Prefix snapshots store compact tails. Restore append capacity
+            // before either the fused or generic path reuses those tensors.
+            if (tailKeys != nullptr) reserveFirstAxis(*tailKeys, ratio);
+            if (tailPositions != nullptr) reserveFirstAxis(*tailPositions, ratio);
+
+            auto finishDeviceQsa = [&]() {
+                const int completeKeyBlocks = keyLength / ratio;
+                AssertInFastLLM(
+                    completeKeyBlocks == 0 ||
+                    (blockCache != nullptr &&
+                     blockCache->dims ==
+                         std::vector<int>({completeKeyBlocks,
+                                           this->indexerHeadDim})),
+                    "Qwen4-Exp QSA compressed device cache is incomplete.");
+
+                if (keyLength <= this->indexerBudget) {
+                    if (baseMask.dims.empty()) {
+                        qsaMask = Data();
+                    } else {
+                        // CUDA Attention interprets the mask in the Q/K/V
+                        // activation type.  MTP builds its compact causal
+                        // mask in float32, so cast it before handing it to the
+                        // fp16 attention kernel.
+                        ToDataType(baseMask, qsaMask, input.dataType);
+                    }
+                    return;
+                }
+
+                const int sparsePrefillMinContext = std::max(
+                    this->indexerBudget,
+                    kQwen4SparsePrefillMinContext);
+                const bool useSparseAttention = sequence == 1 ||
+                    (sequence > 1 &&
+                     keyLength > sparsePrefillMinContext);
+                Qwen4QSASelect(
+                    query, *blockCache, keyLength,
+                    this->indexerHeads, this->indexerHeadDim,
+                    this->indexerBudget, ratio, qsaIndices,
+                    fixedCausalWidth || sequence > 1
+                        ? previousLength : -1);
+                if (useSparseAttention) {
+                    qsaMask = Data();
+                } else {
+                    Qwen4QSABuildMask(
+                        qsaIndices, input, keyLength, qsaMask);
+                    // Data assignment does not release owned storage. The
+                    // dense fallback no longer needs these selected indices.
+                    qsaIndices.FreeSpace();
+                    qsaIndices = Data();
+                }
+            };
+
+#ifdef USE_CUDA
+            // Decode and small verification batches append at most one
+            // group. Reuse its tail storage and compress directly when the
+            // incoming rows complete it, keeping the exact CUDA arithmetic.
+            if (qwen4::CanCompressQsa(sequence, ratio, indexerHeadDim, rotary_dim)) {
+                const int device = currentKeysFloat.dataDeviceIds.empty()
+                    ? FastllmCudaGetDevice()
+                    : currentKeysFloat.dataDeviceIds[0];
+                auto allocateCache = [&](std::shared_ptr<Data> &cache,
+                                         const std::vector<int> &capacity,
+                                         const std::vector<int> &logical) {
+                    cache = std::make_shared<Data>();
+                    cache->dataType = DataType::FLOAT32;
+                    cache->UpdateUnitSize();
+                    cache->dataDevice = DataDevice::CUDA;
+                    cache->dataDeviceIds = {device};
+                    cache->Expansion(capacity);
+                    cache->Resize(logical);
+                };
+                if (oldTailCount == 0 && tailKeys == nullptr) {
+                    allocateCache(
+                        tailKeys, {ratio, this->indexerHeadDim},
+                        {0, this->indexerHeadDim});
+                }
+                if (oldTailCount == 0 && tailPositions == nullptr) {
+                    allocateCache(tailPositions, {ratio}, {0});
+                }
+                if (cachedBlocks == 0 && blockCache == nullptr) {
+                    allocateCache(
+                        blockCache, {256, this->indexerHeadDim},
+                        {0, this->indexerHeadDim});
+                }
+
+                const int completedBlocks = (oldTailCount + sequence) / ratio;
+                const int remainingRows = (oldTailCount + sequence) % ratio;
+                const int requiredBlocks = cachedBlocks + completedBlocks;
+                if (blockCache != nullptr && sameDevice(*blockCache) &&
+                    blockCache->dataType == DataType::FLOAT32 &&
+                    blockCache->dims.size() == 2 &&
+                    blockCache->dims[1] == this->indexerHeadDim &&
+                    Qwen4AxisCapacity(*blockCache, 0) < requiredBlocks) {
+                    const int capacity =
+                        ((requiredBlocks + 255) / 256) * 256;
+                    blockCache->Expansion(
+                        {capacity, this->indexerHeadDim});
+                }
+
+                Data &normWeight =
+                    this->weight[indexer + "k_layernorm.weight"];
+                const bool canFuse =
+                    tailKeys != nullptr && tailPositions != nullptr &&
+                    blockCache != nullptr && sameDevice(*tailKeys) &&
+                    sameDevice(*tailPositions) && sameDevice(*blockCache) &&
+                    sameDevice(normWeight) &&
+                    tailKeys->dataType == DataType::FLOAT32 &&
+                    tailPositions->dataType == DataType::FLOAT32 &&
+                    blockCache->dataType == DataType::FLOAT32 &&
+                    normWeight.dataType == DataType::FLOAT32 &&
+                    Qwen4AxisCapacity(*tailKeys, 0) >= ratio &&
+                    Qwen4AxisCapacity(*tailPositions, 0) >= ratio &&
+                    Qwen4AxisCapacity(*blockCache, 0) >= requiredBlocks &&
+                    tailKeys->strides.size() == 2 &&
+                    tailKeys->strides[0] == this->indexerHeadDim &&
+                    blockCache->strides.size() == 2 &&
+                    blockCache->strides[0] == this->indexerHeadDim;
+                if (canFuse) {
+                    // Preserve rows before rotation only when a new partial
+                    // group will overwrite them. If no rows remain, the
+                    // completed group stays in the tail and can be mirrored
+                    // in two contiguous copies after the kernel.
+                    int mirroredRows = previousLength - oldTailCount;
+                    if (completedBlocks > 0 && remainingRows > 0 && oldTailCount > 0) {
+                        Data oldKeys, oldPositions;
+                        oldKeys.FakeFrom(*tailKeys, 0);
+                        oldKeys.Resize(
+                            {oldTailCount, this->indexerHeadDim});
+                        oldPositions.FakeFrom(*tailPositions, 0);
+                        oldPositions.Resize({oldTailCount});
+                        hostTransfer->Queue(
+                            oldKeys, oldPositions, mirroredRows,
+                            oldTailCount, this->indexerHeadDim);
+                        mirroredRows += oldTailCount;
+                    }
+                    if (completedBlocks > 0 && remainingRows > 0) {
+                        const int newRows = ratio - oldTailCount;
+                        Data newKeys, newPositions;
+                        newKeys.FakeFrom(currentKeysFloat, 0);
+                        newKeys.Resize({newRows, this->indexerHeadDim});
+                        newPositions.FakeFrom(currentPositionsFloat, 0);
+                        newPositions.Resize({newRows});
+                        hostTransfer->Queue(
+                            newKeys, newPositions, mirroredRows,
+                            newRows, this->indexerHeadDim);
+                    }
+
+                    const bool fused =
+                        FastllmCudaQwen4QSAAppendCompress4(
+                            currentKeysFloat, currentPositionsFloat,
+                            normWeight, this->rope_base,
+                            previousLength, *tailKeys, *tailPositions,
+                            *blockCache, this->rms_norm_eps);
+                    AssertInFastLLM(
+                        fused,
+                        "Qwen4-Exp exact QSA compression rejected a validated input.");
+                    if (completedBlocks > 0 && remainingRows == 0) {
+                        hostTransfer->Queue(
+                            *tailKeys, *tailPositions, mirroredRows,
+                            ratio, this->indexerHeadDim);
+                    }
+                    tailKeys->Resize({remainingRows, this->indexerHeadDim});
+                    tailPositions->Resize({remainingRows});
+                    blockCache->Resize(
+                        {requiredBlocks, this->indexerHeadDim});
+                    finishDeviceQsa();
+                    return;
+                }
+            }
+#endif
+
+            // Most decode steps merely extend the incomplete group. Reuse
+            // its small reserved buffer directly; constructing and then
+            // splitting a temporary concatenation would add four D2D copies
+            // per full-attention layer without producing a compressed row.
+            if (oldTailCount + sequence < ratio) {
+                if (tailKeys == nullptr) {
+                    tailKeys = std::make_shared<Data>();
+                    tailKeys->CopyFrom(currentKeysFloat);
+                    reserveFirstAxis(*tailKeys, ratio);
+                } else {
+                    CatDirect(*tailKeys, currentKeysFloat, 0);
+                }
+                if (tailPositions == nullptr) {
+                    tailPositions = std::make_shared<Data>();
+                    tailPositions->CopyFrom(currentPositionsFloat);
+                    reserveFirstAxis(*tailPositions, ratio);
+                } else {
+                    CatDirect(*tailPositions,
+                              currentPositionsFloat, 0);
+                }
+                finishDeviceQsa();
+                return;
+            }
+
+            Data combinedKeysStorage, combinedPositionsStorage;
+            Data *combinedKeys = &currentKeysFloat;
+            Data *combinedPositions = &currentPositionsFloat;
+            if (oldTailCount > 0) {
+                Cat(*tailKeys, currentKeysFloat, 0,
+                    combinedKeysStorage);
+                Cat(*tailPositions, currentPositionsFloat, 0,
+                    combinedPositionsStorage);
+                combinedKeys = &combinedKeysStorage;
+                combinedPositions = &combinedPositionsStorage;
+            }
+
+            const int combinedCount = oldTailCount + sequence;
+            const int newBlockCount = combinedCount / ratio;
+            const int tailCount = combinedCount % ratio;
+            if (newBlockCount > 0) {
+                Data normalized;
+                bool compressed = false;
+#ifdef USE_CUDA
+                if (sequence > 1 && combinedKeys->dataDevice == DataDevice::CUDA) {
+                    Qwen4CudaDeviceGuard guard(combinedKeys->dataDeviceIds);
+                    compressed = FastllmCudaQwen4CompressPrefillGroups(*combinedKeys, *combinedPositions,
+                        this->weight[indexer + "k_layernorm.weight"], ratio, this->rotary_dim,
+                        this->rms_norm_eps, this->rope_base, normalized);
+                }
+#endif
+                if (!compressed) {
+                    Data completeKeys;
+                    Split(*combinedKeys, 0, 0,
+                          newBlockCount * ratio, completeKeys);
+                    completeKeys.Reshape(
+                        {newBlockCount, ratio, this->indexerHeadDim});
+
+                    Data pooled;
+                    Split(completeKeys, 1, 0, 1, pooled);
+                    pooled.Reshape(
+                        {newBlockCount, this->indexerHeadDim});
+                    for (int member = 1; member < ratio; member++) {
+                        Data memberKeys;
+                        Split(completeKeys, 1, member, member + 1,
+                              memberKeys);
+                        memberKeys.Reshape(
+                            {newBlockCount, this->indexerHeadDim});
+                        AddTo(pooled, memberKeys);
+                    }
+
+                    Data averaged;
+                    Mul(pooled, 1.0f / (float)ratio, averaged);
+                    RMSNorm(
+                        averaged,
+                        this->weight[indexer + "k_layernorm.weight"],
+                        this->rms_norm_eps, normalized);
+
+                    Data completePositions;
+                    Data firstPositions;
+                    Split(*combinedPositions, 0, 0,
+                          newBlockCount * ratio, completePositions);
+                    completePositions.Reshape({newBlockCount, ratio});
+                    Split(completePositions, 1, 0, 1,
+                          firstPositions);
+                    firstPositions.Reshape({1, newBlockCount});
+                    normalized.Reshape(
+                        {1, newBlockCount, 1, this->indexerHeadDim});
+                    RopeEncoding(normalized, firstPositions,
+                        this->rotary_dim, this->rope_base, 1.0f, true);
+                    normalized.Reshape(
+                        {newBlockCount, this->indexerHeadDim});
+                }
+#ifdef USE_CUDA
+                // Both compression paths commit the same complete raw prefix.
+                hostTransfer->Queue(*combinedKeys, *combinedPositions, previousLength - oldTailCount,
+                    newBlockCount * ratio, this->indexerHeadDim);
+#endif
+                AssertInFastLLM(
+                    cachedBlocks == 0 ||
+                    (blockCache != nullptr &&
+                     blockCache->dims ==
+                         std::vector<int>({cachedBlocks,
+                                           this->indexerHeadDim})),
+                    "Qwen4-Exp QSA compressed cache append is inconsistent.");
+                const bool reusableEmptyBlocks = (threadTpRank >= 0 ||
+                    state.reusableGraphRequest) &&
+                    blockCache != nullptr && sameDevice(*blockCache) &&
+                    blockCache->dataType == DataType::FLOAT32 &&
+                    blockCache->dims == std::vector<int>({0, this->indexerHeadDim}) &&
+                    Qwen4AxisCapacity(*blockCache, 0) >= newBlockCount;
+                if (reusableEmptyBlocks) {
+                    CatDirect(*blockCache, normalized, 0);
+                } else if (blockCache == nullptr || blockCache->dims.empty() ||
+                           blockCache->dims[0] == 0) {
+                    AssertInFastLLM(
+                        cachedBlocks == 0,
+                        "Qwen4-Exp QSA lost a committed compressed block.");
+                    blockCache = std::make_shared<Data>();
+                    blockCache->CopyFrom(normalized);
+                } else {
+                    const int requiredBlocks =
+                        cachedBlocks + newBlockCount;
+                    if (blockCache->expansionDims.empty() ||
+                        blockCache->expansionDims[0] < requiredBlocks) {
+                        const int capacity =
+                            ((requiredBlocks + 255) / 256) * 256;
+                        blockCache->Expansion(
+                            {capacity, this->indexerHeadDim});
+                    }
+                    CatDirect(*blockCache, normalized, 0);
+                }
+            }
+
+            auto storeTail = [&](Data &source,
+                                 std::shared_ptr<Data> &cache,
+                                 const std::vector<int> &emptyShape) {
+                if (tailCount == 0) {
+                    if (cache != nullptr) {
+                        cache->Resize(emptyShape);
+                    }
+                    return;
+                }
+                Data newTail;
+                Split(source, 0, newBlockCount * ratio,
+                      combinedCount, newTail);
+                if (cache == nullptr || !sameDevice(*cache) ||
+                    cache->dataType != DataType::FLOAT32) {
+                    cache = std::make_shared<Data>();
+                    cache->CopyFrom(newTail);
+                    reserveFirstAxis(*cache, ratio);
+                } else {
+                    cache->Resize(emptyShape);
+                    CatDirect(*cache, newTail, 0);
+                }
+            };
+            storeTail(*combinedKeys, tailKeys,
+                      {0, this->indexerHeadDim});
+            storeTail(*combinedPositions, tailPositions, {0});
+
+            const int completeKeyBlocks = keyLength / ratio;
+            AssertInFastLLM(
+                completeKeyBlocks == cachedBlocks + newBlockCount &&
+                (completeKeyBlocks == 0 ||
+                 (blockCache != nullptr &&
+                  blockCache->dims ==
+                      std::vector<int>({completeKeyBlocks,
+                                        this->indexerHeadDim}))),
+                "Qwen4-Exp QSA compressed device cache is incomplete.");
+
+            finishDeviceQsa();
+            return;
+        }
+
+        MaterializeQsaHostHistory(layer, previousLength, state);
+#ifdef USE_CUDA
+        // Host appends invalidate this mirror. A startup reservation keeps its
+        // storage alive; the next CUDA step imports the complete host prefix.
+        state.indexerHostMirrorTransfers.erase(layer);
+#endif
+
+        Data rawKeysCpu, positionsCpu;
+        ToDataType(currentRawKeys, rawKeysCpu, DataType::FLOAT32);
+        ToDataType(positionIds, positionsCpu, DataType::FLOAT32);
+        rawKeysCpu.ToDevice(DataDevice::CPU);
+        positionsCpu.ToDevice(DataDevice::CPU);
+        const float *rawKeyValues =
+            reinterpret_cast<const float *>(rawKeysCpu.cpuData);
+        const float *currentPositions =
+            reinterpret_cast<const float *>(positionsCpu.cpuData);
+
+        const bool cachedMrope = previousLength > 0 &&
+            positionCache.size() == (size_t)previousLength * 3;
+        const bool currentMrope = positionsCpu.dims.size() == 2 &&
+            positionsCpu.dims[0] == 3;
+        AssertInFastLLM(
+            rawKeyCache.size() % this->indexerHeadDim == 0 &&
+                (int)(rawKeyCache.size() / this->indexerHeadDim) ==
+                    previousLength &&
+                (positionCache.size() == (size_t)previousLength ||
+                 cachedMrope) &&
+                (!currentMrope || previousLength == 0 || cachedMrope),
+            "Qwen4-Exp QSA cache is inconsistent with the attention cache.");
+        rawKeyCache.insert(rawKeyCache.end(), rawKeyValues,
+                           rawKeyValues + (size_t)sequence *
+                                              this->indexerHeadDim);
+        if (currentMrope) {
+            for (int token = 0; token < sequence; token++) {
+                for (int axis = 0; axis < 3; axis++) {
+                    positionCache.push_back(
+                        currentPositions[(size_t)axis * sequence + token]);
+                }
+            }
+        } else if (cachedMrope) {
+            for (int token = 0; token < sequence; token++) {
+                for (int axis = 0; axis < 3; axis++) {
+                    positionCache.push_back(currentPositions[token]);
+                }
+            }
+        } else {
+            positionCache.insert(positionCache.end(), currentPositions,
+                                 currentPositions + sequence);
+        }
+
+        // vLLM's QSA cache writes one compressed row only when a group is
+        // completed. Keep the same invariant here: old rows are immutable and
+        // a decode step computes at most one new 4-token row.
+        updateHostBlockCache(keyLength);
+
+        // Up to the configured token budget every complete block is selected,
+        // so QSA is exactly the caller's ordinary causal/padding mask.  We
+        // still ran the projection above because raw index keys must be cached
+        // for a later decode step that crosses the budget.
+        if (keyLength <= this->indexerBudget) {
+            if (baseMask.dims.empty()) {
+                qsaMask = Data();
+            } else {
+                qsaMask.CopyFrom(baseMask);
+            }
+            return;
+        }
+
+        // Compatibility path for callers that execute QSA projection on CUDA
+        // but provide host-side position IDs (or otherwise cannot retain the
+        // incremental device cache). Keep selection and mask construction on
+        // CUDA after building the snapshot-safe host representation.
+        const bool useLegacyDeviceQsa =
+            baseMask.dims.empty() &&
+            query.dataDevice == DataDevice::CUDA;
+        if (useLegacyDeviceQsa) {
+            std::shared_ptr<Data> &cacheTensor =
+                state.indexerBlockKeyTensors[layer];
+            bool rebuild = cacheTensor == nullptr ||
+                cacheTensor->dataDevice != query.dataDevice ||
+                cacheTensor->dataType != DataType::FLOAT32 ||
+                cacheTensor->dims.size() != 2 ||
+                cacheTensor->dims[1] != this->indexerHeadDim ||
+                cacheTensor->dims[0] > completeKeyBlocks;
+            if (rebuild) {
+                cacheTensor = std::make_shared<Data>(
+                    DataType::FLOAT32,
+                    std::vector<int>({completeKeyBlocks,
+                                      this->indexerHeadDim}),
+                    blockKeys);
+                cacheTensor->ToDevice(
+                    query.dataDevice, query.dataDeviceIds);
+                if (completeKeyBlocks > 0) {
+                    const int capacity =
+                        ((completeKeyBlocks + 255) / 256) * 256;
+                    if (capacity > completeKeyBlocks) {
+                        cacheTensor->Expansion(
+                            {capacity, this->indexerHeadDim});
+                    }
+                }
+            } else if (cacheTensor->dims[0] < completeKeyBlocks) {
+                const int tensorBlocks = cacheTensor->dims[0];
+                std::vector<float> deltaValues(
+                    blockKeys.begin() +
+                        (size_t)tensorBlocks *
+                            this->indexerHeadDim,
+                    blockKeys.end());
+                Data delta(
+                    DataType::FLOAT32,
+                    {completeKeyBlocks - tensorBlocks,
+                     this->indexerHeadDim},
+                    deltaValues);
+                delta.ToDevice(
+                    query.dataDevice, query.dataDeviceIds);
+                if (cacheTensor->expansionDims.empty() ||
+                    cacheTensor->expansionDims[0] <
+                        completeKeyBlocks) {
+                    const int capacity =
+                        ((completeKeyBlocks + 255) / 256) * 256;
+                    cacheTensor->Expansion(
+                        {capacity, this->indexerHeadDim});
+                }
+                CatDirect(*cacheTensor, delta, 0);
+            }
+            const int sparsePrefillMinContext = std::max(
+                this->indexerBudget,
+                kQwen4SparsePrefillMinContext);
+            const bool useSparseAttention = sequence == 1 ||
+                (sequence > 1 &&
+                 keyLength > sparsePrefillMinContext);
+            Qwen4QSASelect(
+                query, *cacheTensor, keyLength,
+                this->indexerHeads, this->indexerHeadDim,
+                this->indexerBudget,
+                this->indexerCompressRatio, qsaIndices,
+                sequence > 1 ? previousLength : -1);
+            if (useSparseAttention) {
+                qsaMask = Data();
+            } else {
+                Qwen4QSABuildMask(
+                    qsaIndices, input, keyLength, qsaMask);
+                qsaIndices.FreeSpace();
+                qsaIndices = Data();
+            }
+            return;
+        }
+
+        Data maskCpu;
+        const float *baseMaskValues = nullptr;
+        if (!baseMask.dims.empty()) {
+            ToDataType(baseMask, maskCpu, DataType::FLOAT32);
+            maskCpu.ToDevice(DataDevice::CPU);
+            baseMaskValues = reinterpret_cast<const float *>(maskCpu.cpuData);
+            AssertInFastLLM(baseMask.dims.back() == keyLength,
+                            "Qwen4-Exp QSA mask length differs from its KV cache.");
+        }
+
+        Data queryCpu;
+        ToDataType(query, queryCpu, DataType::FLOAT32);
+        queryCpu.ToDevice(DataDevice::CPU);
+        const float *queryValues =
+            reinterpret_cast<const float *>(queryCpu.cpuData);
+
+        auto isVisible = [&](int queryIndex, int keyIndex) {
+            if (baseMaskValues == nullptr) {
+                return keyIndex <= previousLength + queryIndex;
+            }
+            int maskOffset = keyIndex;
+            if (maskCpu.Count(0) >= sequence * keyLength) {
+                maskOffset += queryIndex * keyLength;
+            }
+            return std::fabs(baseMaskValues[maskOffset]) < 0.5f;
+        };
+
+        const int blockTopK = this->indexerBudget /
+                              this->indexerCompressRatio;
+        const float inverseSqrtIndex =
+            1.0f / std::sqrt((float)this->indexerHeadDim);
+        std::vector<float> maskValues((size_t)sequence * keyLength, 1.0f);
+
+        // An ordinary single-request prefill has a contiguous causal mask.
+        // The compressed block key is independent of the query, but the
+        // original reference rebuilt it inside every query/block pair and ran
+        // the whole QSA scorer serially.  Past the 2048-token budget that made
+        // index construction quadratic on one CPU core and dominated the
+        // complete forward.  Build every block key once, then score independent
+        // query rows across FastLLM's CPU pool.  The arithmetic and TopK
+        // tie-break remain identical to the reference path below.
+        if (baseMaskValues == nullptr) {
+            AssertInFastLLM(
+                blockKeys.size() == (size_t)completeKeyBlocks *
+                                        this->indexerHeadDim,
+                "Qwen4-Exp incremental compressed cache is incomplete.");
+
+            Qwen4ParallelFor(sequence, [&](int start, int end) {
+                std::vector<std::pair<float, int>> blockScores;
+                blockScores.reserve(completeKeyBlocks);
+                for (int taskIndex = start; taskIndex < end; taskIndex++) {
+                    // Pair early cheap rows with late expensive rows so every
+                    // worker receives a similar number of scored blocks.
+                    const int queryIndex = (taskIndex & 1) == 0
+                        ? taskIndex / 2
+                        : sequence - 1 - taskIndex / 2;
+                    const int visibleTokens = previousLength + queryIndex + 1;
+                    const int completeBlocks = visibleTokens /
+                                               this->indexerCompressRatio;
+                    float *maskRow = maskValues.data() +
+                                     (size_t)queryIndex * keyLength;
+                    if (completeBlocks <= blockTopK) {
+                        std::fill(maskRow, maskRow + visibleTokens, 0.0f);
+                        continue;
+                    }
+
+                    blockScores.clear();
+                    for (int block = 0; block < completeBlocks; block++) {
+                        const float *blockKey = blockKeys.data() +
+                            (size_t)block * this->indexerHeadDim;
+                        float score = 0.0f;
+                        for (int head = 0; head < this->indexerHeads; head++) {
+                            const float *headQuery = queryValues +
+                                ((size_t)queryIndex * this->indexerHeads + head) *
+                                    this->indexerHeadDim;
+                            float headScore = 0.0f;
+                            for (int column = 0;
+                                 column < this->indexerHeadDim; column++) {
+                                headScore += headQuery[column] * blockKey[column];
+                            }
+                            score += std::max(headScore, 0.0f);
+                        }
+                        blockScores.push_back(
+                            {score * inverseSqrtIndex, block});
+                    }
+
+                    std::partial_sort(
+                        blockScores.begin(),
+                        blockScores.begin() + blockTopK,
+                        blockScores.end(),
+                        [](const std::pair<float, int> &left,
+                           const std::pair<float, int> &right) {
+                            if (left.first != right.first) {
+                                return left.first > right.first;
+                            }
+                            return left.second < right.second;
+                        });
+                    for (int rank = 0; rank < blockTopK; rank++) {
+                        const int tokenStart =
+                            blockScores[rank].second *
+                            this->indexerCompressRatio;
+                        std::fill(maskRow + tokenStart,
+                                  maskRow + tokenStart +
+                                      this->indexerCompressRatio,
+                                  0.0f);
+                    }
+                    std::fill(maskRow +
+                                  completeBlocks * this->indexerCompressRatio,
+                              maskRow + visibleTokens, 0.0f);
+                }
+            });
+
+            Data maskFloat(DataType::FLOAT32,
+                           {batch, sequence, keyLength}, maskValues);
+            ToDataType(maskFloat, qsaMask, input.dataType);
+            return;
+        }
+
+        std::vector<int> visibleIndices;
+        std::vector<float> pooled(this->indexerHeadDim);
+        std::vector<float> rotated(this->indexerHeadDim);
+
+        for (int queryIndex = 0; queryIndex < sequence; queryIndex++) {
+            visibleIndices.clear();
+            for (int keyIndex = 0; keyIndex < keyLength; keyIndex++) {
+                if (isVisible(queryIndex, keyIndex)) {
+                    visibleIndices.push_back(keyIndex);
+                }
+            }
+
+            const int completeBlocks = (int)visibleIndices.size() /
+                                       this->indexerCompressRatio;
+            std::vector<std::pair<float, int>> blockScores;
+            blockScores.reserve(completeBlocks);
+            for (int block = 0; block < completeBlocks; block++) {
+                std::fill(pooled.begin(), pooled.end(), 0.0f);
+                for (int member = 0; member < this->indexerCompressRatio;
+                     member++) {
+                    const int token = visibleIndices[
+                        block * this->indexerCompressRatio + member];
+                    const float *source = rawKeyCache.data() +
+                        (size_t)token * this->indexerHeadDim;
+                    for (int column = 0; column < this->indexerHeadDim;
+                         column++) {
+                        pooled[column] += source[column];
+                    }
+                }
+                float squareSum = 0.0f;
+                for (float value : pooled) {
+                    const float averaged = value /
+                        (float)this->indexerCompressRatio;
+                    squareSum += averaged * averaged;
+                }
+                const float inverseRms = 1.0f / std::sqrt(
+                    squareSum / this->indexerHeadDim + this->rms_norm_eps);
+                for (int column = 0; column < this->indexerHeadDim;
+                     column++) {
+                    rotated[column] = pooled[column] /
+                        (float)this->indexerCompressRatio * inverseRms *
+                        keyNorm[column];
+                }
+
+                const int groupStart = visibleIndices[
+                    block * this->indexerCompressRatio];
+                const int position = (int)(positionCache[groupStart] + 0.01f);
+                AssertInFastLLM(position >= 0, "Qwen4-Exp QSA received a negative position.");
+                std::copy(rotated.begin(), rotated.end(), pooled.begin());
+                for (int column = 0; column < rotaryHalf; column++) {
+                    const float angle = rotaryAngle(position, column);
+                    const float sine = ::sin(angle), cosine = ::cos(angle);
+                    rotated[column] = pooled[column] * cosine -
+                        pooled[column + rotaryHalf] * sine;
+                    rotated[column + rotaryHalf] =
+                        pooled[column + rotaryHalf] * cosine + pooled[column] * sine;
+                }
+
+                float score = 0.0f;
+                for (int head = 0; head < this->indexerHeads; head++) {
+                    const float *headQuery = queryValues +
+                        ((size_t)queryIndex * this->indexerHeads + head) *
+                            this->indexerHeadDim;
+                    float headScore = 0.0f;
+                    for (int column = 0; column < this->indexerHeadDim;
+                         column++) {
+                        headScore += headQuery[column] * rotated[column];
+                    }
+                    score += std::max(headScore, 0.0f);
+                }
+                blockScores.push_back({score * inverseSqrtIndex, block});
+            }
+
+            const int selectedBlockCount = std::min(blockTopK, completeBlocks);
+            std::partial_sort(
+                blockScores.begin(),
+                blockScores.begin() + selectedBlockCount,
+                blockScores.end(),
+                [](const std::pair<float, int> &left,
+                   const std::pair<float, int> &right) {
+                    if (left.first != right.first) {
+                        return left.first > right.first;
+                    }
+                    return left.second < right.second;
+                });
+            for (int rank = 0; rank < selectedBlockCount; rank++) {
+                const int block = blockScores[rank].second;
+                for (int member = 0; member < this->indexerCompressRatio;
+                     member++) {
+                    const int token = visibleIndices[
+                        block * this->indexerCompressRatio + member];
+                    maskValues[(size_t)queryIndex * keyLength + token] = 0.0f;
+                }
+            }
+            for (int index = completeBlocks * this->indexerCompressRatio;
+                 index < (int)visibleIndices.size(); index++) {
+                maskValues[(size_t)queryIndex * keyLength +
+                           visibleIndices[index]] = 0.0f;
+            }
+        }
+
+        Data maskFloat(DataType::FLOAT32,
+                       {batch, sequence, keyLength}, maskValues);
+        // CUDA Attention reads its mask in the Q/K/V activation type. Keep
+        // the QSA fallback on that same contract; leaving this temporary
+        // float32 buffer uncast makes the half kernel reinterpret each float
+        // as two unrelated fp16 mask entries.
+        ToDataType(maskFloat, qsaMask, input.dataType);
+    }
+
+    void Qwen4ExpModel::ProjectFullAttention(const std::string &attention, Data &input,
+                                             FullAttentionProjections &projections) {
+        auto &qGate = *projections.queryGate;
+        auto &key = *projections.key;
+        auto &value = *projections.value;
+        Data &qWeight = this->weight[attention + "q_proj.weight"];
+        Data &kWeight = this->weight[attention + "k_proj.weight"];
+        Data &vWeight = this->weight[attention + "v_proj.weight"];
+        bool fusedQkvProjections = false;
+#ifdef USE_CUDA
+        Data *weights[] = {&qWeight, &kWeight, &vWeight};
+        Data *outputs[] = {&qGate, &key, &value};
+        fusedQkvProjections = qwen4::TryProjectQsa(input, weights, outputs, qwen4MtpDecodeEquivalentTarget);
+#endif
+        if (!fusedQkvProjections) {
+            Linear(input, qWeight, Data(), qGate);
+            Linear(input, kWeight, Data(), key);
+            Linear(input, vWeight, Data(), value);
+        }
+    }
+
+    void Qwen4ExpModel::RunFullAttention(int layer,
+                                          const Data &input,
+                                          const Data &attentionMask,
+                                          const Data &positionIds,
+                                          bool qsaDeviceCompatibleMask,
+                                          Data &pastKey,
+                                          Data &pastValue,
+                                          RequestState &state,
+                                          Data &output,
+                                          Data *qsaRawKeyCapture,
+                                          int decodeReserveTokens,
+                                          const FullAttentionProjections *projections,
+                                          Data *outputProjectionInput) {
+        RunFullAttentionWithPrefix(
+            layer,
+            languagePrefix + "layers." + std::to_string(layer) +
+                ".self_attn.",
+            input, attentionMask, positionIds,
+            qsaDeviceCompatibleMask, pastKey, pastValue, state, output,
+            qsaRawKeyCapture, decodeReserveTokens, projections, outputProjectionInput);
+    }
+
+    void Qwen4ExpModel::RunFullAttentionWithPrefix(
+                                          int stateLayer,
+                                          const std::string &attention,
+                                          const Data &input,
+                                          const Data &attentionMask,
+                                          const Data &positionIds,
+                                          bool qsaDeviceCompatibleMask,
+                                          Data &pastKey,
+                                          Data &pastValue,
+                                          RequestState &state,
+                                          Data &output,
+                                          Data *qsaRawKeyCapture,
+                                          int decodeReserveTokens,
+                                          const FullAttentionProjections *projections,
+                                          Data *outputProjectionInput) {
+        const int batch = input.dims[0];
+        const int sequence = input.dims[1];
+        const int previousLength = pastKey.dims.empty() ? 0 : pastKey.dims[1];
+        Data typedInput;
+        Qwen4PrefillTemporaries({&typedInput});
+        Qwen4AttentionInput(input, typedInput, this->dataType);
+        Data qsaMask, qsaIndices;
+        Qwen4PrefillTemporaries({&qsaMask, &qsaIndices});
+        BuildQSAMask(stateLayer, attention, typedInput,
+                     attentionMask, positionIds,
+                     previousLength, qsaDeviceCompatibleMask,
+                     state, qsaMask, qsaIndices, qsaRawKeyCapture);
+
+        Data qGate, query, key, value, gate;
+        Qwen4PrefillTemporaries({&qGate, &query, &key, &value, &gate});
+        if (projections) {
+            qGate.CopyFrom(*projections->queryGate);
+            key.CopyFrom(*projections->key);
+            value.CopyFrom(*projections->value);
+        } else {
+            FullAttentionProjections prepared{&qGate, &key, &value};
+            ProjectFullAttention(attention, typedInput, prepared);
+        }
+        // Reserve using the final head-major shape before preparing Q/K/V.
+        // This lets the fused path write K/V directly into the existing cache.
+        Data keyCacheDesc(key.dataType);
+        keyCacheDesc.Resize({batch * key.dims.back() / this->head_dim,
+                             sequence, this->head_dim});
+        keyCacheDesc.dataDevice = key.dataDevice;
+        if (GetKVCacheInCPU()) {
+            pastKey.lockInCPU = true;
+            pastValue.lockInCPU = true;
+        }
+        if (pastKey.dims.empty() && pastKey.dataType != keyCacheDesc.dataType) {
+            pastKey.dataType = keyCacheDesc.dataType;
+            pastKey.UpdateUnitSize();
+        }
+        if (pastValue.dims.empty() && pastValue.dataType != value.dataType) {
+            pastValue.dataType = value.dataType;
+            pastValue.UpdateUnitSize();
+        }
+        if (executionMode == ExecutionMode::Hybrid && kvMemConfig.enabled && previousLength == 0)
+            PrepareHybridKvMemCache(stateLayer, key, keyCacheDesc.dims[0], pastKey, pastValue);
+        const int unitLength = !GetKVCacheInCPU() &&
+            keyCacheDesc.dataDevice == DataDevice::CUDA ? 128 : 64;
+        const bool geometricGrowth =
+            state.geometricCacheGrowthReadyLayers.count(stateLayer) != 0;
+        // Reserve decode headroom during final prefill without changing the
+        // logical cache length or attention shape.
+        Qwen4EnsureAppendCapacity(
+            pastKey, keyCacheDesc, 1, unitLength,
+            kQwen4DenseCacheMaxGrowth, geometricGrowth, decodeReserveTokens);
+        Qwen4EnsureAppendCapacity(
+            pastValue, keyCacheDesc, 1, unitLength,
+            kQwen4DenseCacheMaxGrowth, geometricGrowth, decodeReserveTokens);
+        bool fusedPrepared = false;
+#ifdef USE_CUDA
+        if (!GetKVCacheInCPU() && key.dataDevice == DataDevice::CUDA &&
+            value.dataDevice == DataDevice::CUDA) {
+            pastKey.ToDevice(DataDevice::CUDA, key.dataDeviceIds, previousLength > 0);
+            pastValue.ToDevice(DataDevice::CUDA, value.dataDeviceIds, previousLength > 0);
+        }
+        if (!GetKVCacheInCPU() && qGate.dataDevice == DataDevice::CUDA) {
+            Qwen4CudaDeviceGuard deviceGuard(qGate.dataDeviceIds);
+            Data &qNorm = this->weight[attention + "q_norm.weight"];
+            Data &kNorm = this->weight[attention + "k_norm.weight"];
+            qNorm.ToDevice(DataDevice::CUDA, qGate.dataDeviceIds);
+            kNorm.ToDevice(DataDevice::CUDA, qGate.dataDeviceIds);
+            const Data *positions = &positionIds;
+            Data cudaPositions;
+            if (positionIds.dataDevice != DataDevice::CUDA) {
+                cudaPositions.CopyFrom(positionIds);
+                cudaPositions.ToDevice(DataDevice::CUDA, qGate.dataDeviceIds);
+                positions = &cudaPositions;
+            }
+            fusedPrepared = FastllmCudaQwen4AttentionPrepare(
+                qGate, key, value, qNorm, kNorm, *positions,
+                query, gate, pastKey, pastValue, this->head_dim, this->rotary_dim,
+                this->mropeSections[1], this->mropeSections[2],
+                this->rms_norm_eps, this->rope_base, previousLength);
+        }
+#endif
+        bool appendedWithStridedCudaCache = fusedPrepared;
+        if (!fusedPrepared) {
+            qGate.Reshape({batch, sequence, -1, this->head_dim * 2});
+            Split(qGate, -1, 0, this->head_dim, query);
+            Split(qGate, -1, this->head_dim, this->head_dim * 2, gate);
+            gate.Reshape({batch, sequence, -1});
+
+            key.Reshape({batch, sequence, -1, this->head_dim});
+            value.Reshape({batch, sequence, -1, this->head_dim});
+
+            RMSNorm(query, this->weight[attention + "q_norm.weight"],
+                    this->rms_norm_eps, query);
+            RMSNorm(key, this->weight[attention + "k_norm.weight"],
+                    this->rms_norm_eps, key);
+            ApplyTextRotary(query, positionIds);
+            ApplyTextRotary(key, positionIds);
+
+            PermuteSelf(query, {0, 2, 1, 3});
+            PermuteSelf(key, {0, 2, 1, 3});
+            PermuteSelf(value, {0, 2, 1, 3});
+            query.Reshape({-1, sequence, this->head_dim});
+            key.Reshape({-1, sequence, this->head_dim});
+            value.Reshape({-1, sequence, this->head_dim});
+
+#ifdef USE_CUDA
+            if (!GetKVCacheInCPU() &&
+                key.dataDevice == DataDevice::CUDA &&
+                value.dataDevice == DataDevice::CUDA &&
+                pastKey.dataDevice == DataDevice::CUDA &&
+                pastValue.dataDevice == DataDevice::CUDA) {
+                appendedWithStridedCudaCache = FastllmCudaQwen4KVAppend(
+                    key, value, previousLength, pastKey, pastValue);
+            }
+#endif
+        }
+        if (appendedWithStridedCudaCache) {
+            if (pastKey.dims.empty()) pastKey.Resize({keyCacheDesc.dims[0], 0, this->head_dim});
+            if (pastValue.dims.empty()) pastValue.Resize({keyCacheDesc.dims[0], 0, this->head_dim});
+            Qwen4ResizeKVCache(pastKey, previousLength + sequence);
+            Qwen4ResizeKVCache(pastValue, previousLength + sequence);
+        } else {
+            AssertInFastLLM(!Qwen4IsPagedKV(pastKey) && !pastKey.kvMemCache, "Qwen4 KV append failed.\n");
+            CatDirect(pastKey, key, 1);
+            CatDirect(pastValue, value, 1);
+        }
+        if (sequence == 1) {
+            state.geometricCacheGrowthReadyLayers.insert(stateLayer);
+        }
+
+        Data context, gatedContext;
+        Qwen4PrefillTemporaries({&context, &gatedContext});
+        bool fusedOutput = false;
+        const int attentionGroup = query.dims[0] / pastKey.dims[0];
+        const float attentionScale =
+            1.0f / std::sqrt((float)this->head_dim);
+        if (!qsaIndices.dims.empty()) {
+            bool splitCausalAttention = false;
+#ifdef USE_CUDA
+            if (batch == 1 && qsaDeviceCompatibleMask && query.dataDevice == DataDevice::CUDA) {
+                Qwen4CudaDeviceGuard deviceGuard(query.dataDeviceIds);
+                splitCausalAttention = FastllmCudaQwen4CausalPrefill(
+                    query, pastKey, pastValue, qsaIndices, context, attentionGroup,
+                    attentionScale, previousLength,
+                    std::max(this->indexerBudget, kQwen4SparsePrefillMinContext));
+                if (!splitCausalAttention && sequence > 1)
+                    fusedOutput = FastllmCudaQwen4GatedSparsePrefill(
+                        query, pastKey, pastValue, qsaIndices, gate, gatedContext, attentionScale);
+            }
+#endif
+            if (!splitCausalAttention && !fusedOutput) {
+                Qwen4SparseAttention(query, pastKey, pastValue,
+                                     qsaIndices, attentionGroup,
+                                     attentionScale, context);
+            }
+        } else if (Qwen4IsPagedKV(pastKey) || pastKey.kvMemCache) {
+            if (!pastKey.kvMemCache && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
+                pastKey.pageIndex == pastValue.pageIndex && query.dataType == FLOAT16) {
+                Data qs, ps, pages, last;
+                GeneratePagedBatchParams(query, {&pastKey}, 1, qs, ps, pages, last, {sequence});
+                AttentionPagedBatch(query, pastKey, pastValue, qs, ps, pages, last,
+                                    context, attentionGroup, attentionScale, 1);
+                // Paged attention returns [tokens, heads, dim]; Qwen4's output
+                // fusion consumes the same head-major layout as dense attention.
+                PermuteSelf(context, {1, 0, 2});
+            } else {
+#ifdef USE_CUDA
+                // Arbitrary masks and short masked QSA use the original dense
+                // operation. Materialize logical rows, never the reserved capacity.
+                Data indices(INT32, {1, pastKey.dims[1]});
+                indices.Allocate();
+                std::iota((int*)indices.cpuData, (int*)indices.cpuData + pastKey.dims[1], 0);
+                indices.ToDevice(DataDevice::CUDA, pastKey.dataDeviceIds);
+                Data denseKey(pastKey.dataType, pastKey.dims), denseValue(pastValue.dataType, pastValue.dims);
+                denseKey.ToDevice(DataDevice::CUDA, pastKey.dataDeviceIds, false);
+                denseValue.ToDevice(DataDevice::CUDA, pastValue.dataDeviceIds, false);
+                denseKey.Allocate();
+                denseValue.Allocate();
+                AssertInFastLLM(FastllmCudaQwen4GatherKV(pastKey, pastValue, indices, denseKey, denseValue),
+                                "Qwen4 masked paged attention gather failed.\n");
+                Attention(query, denseKey, denseValue, qsaMask, context, attentionGroup, attentionScale, 1);
+#endif
+            }
+        } else {
+            Attention(query, pastKey, pastValue, qsaMask, context,
+                      attentionGroup, attentionScale, 1);
+        }
+#ifdef USE_CUDA
+        if (!fusedOutput && context.dataDevice == DataDevice::CUDA) {
+            Qwen4CudaDeviceGuard deviceGuard(context.dataDeviceIds);
+            fusedOutput = FastllmCudaQwen4AttentionOutput(context, gate, gatedContext);
+        }
+#endif
+        if (!fusedOutput) {
+            PermuteSelf(context, {1, 0, 2});
+            context.Reshape({sequence, batch, -1});
+            PermuteSelf(context, {1, 0, 2});
+            SigmoidMulTo(context, gate);
+        }
+        if (outputProjectionInput) {
+            outputProjectionInput->CopyFrom(fusedOutput ? gatedContext : context);
+            return;
+        }
+        Linear(fusedOutput ? gatedContext : context,
+               this->weight[attention + "o_proj.weight"], Data(), output);
+        ThreadTpAllReduce(output);
+    }
+
+    void Qwen4ExpModel::RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
+                                    Data *pagedMeta, Data &output) {
+        const auto prefix = languagePrefix + "layers." + std::to_string(layer) + ".self_attn.";
+        Data typed, qGate, key, value, unprojected;
+        Qwen4AttentionInput(input, typed, dataType);
+        FullAttentionProjections projections{&qGate, &key, &value};
+#ifdef USE_CUDA
+        if (pagedMeta) {
+            std::vector<FullAttentionGraphRequest> requests;
+            requests.reserve(batch.size());
+            for (const auto &row : batch) {
+                auto &kv = row.cache[layer];
+                requests.push_back({&kv.first, &kv.second, &row.state, row.graph,
+                                    &row.graph->verification, row.length});
+            }
+            if (RunFullAttentionBatchGraph(layer, prefix, typed, requests, projections, unprojected,
+                                           false, pagedMeta)) {
+                Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
+                ThreadTpAllReduce(output);
+                return;
+            }
+        }
+#endif
+        ProjectFullAttention(prefix, typed, projections);
+        std::vector<Data> contexts(batch.size());
+        std::vector<Data*> parts;
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto &row = batch[i];
+            auto &kv = row.cache[layer];
+            Data part, q, k, v, unused;
+            Qwen4BatchView(part, input, row.start, row.length);
+            Qwen4BatchView(q, qGate, row.start, row.length);
+            Qwen4BatchView(k, key, row.start, row.length);
+            Qwen4BatchView(v, value, row.start, row.length);
+            FullAttentionProjections sliced{&q, &k, &v};
+#ifdef USE_CUDA
+            if (row.graph) {
+                AssertInFastLLM(RunFullAttentionGraph(layer, prefix, part, kv.first, kv.second,
+                    row.state, row.graph, row.graphDevice, row.width, false, true,
+                    &row.graph->verification, unused, &sliced, &contexts[i]),
+                    "Qwen batch target graph attention failed");
+            } else
+#endif
+            {
+                Data causal, positions;
+                positions.CopyFrom(row.positions);
+                positions.ToDevice(part.dataDevice, part.dataDeviceIds);
+                const Data *mask = &row.mask;
+                if (row.length > 1 && mask->dims.empty() &&
+                    !(part.dataDevice == CUDA && row.previous >= indexerBudget)) {
+                    causal.CopyFrom(Qwen4BuildCausalMask(row.previous, row.length));
+                    mask = &causal;
+                }
+                RunFullAttention(layer, part, *mask, positions, row.compatibleMask, kv.first, kv.second,
+                    row.state, unused, row.capture ? &row.capture->qsaRawKeys[layer] : nullptr,
+                    row.reserve, &sliced, &contexts[i]);
+            }
+            parts.push_back(&contexts[i]);
+        }
+        Qwen4BatchPack(parts, unprojected);
+        Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
+        ThreadTpAllReduce(output);
+    }
+}

@@ -169,17 +169,22 @@ static void Sparse(int rows, int kh, int group, int dim, int width, int length, 
             ++bad;
     }
     // Independent high-precision dot products with the framework's FP16
-    // score and probability boundaries. Sample output channels, not intermediates.
+    // score and probability boundaries. Check every channel for smaller cases.
+    // Large cases use sampled channels here and the full staged GPU result below.
     std::vector<half> hq(q.Count(0)), hk(k.expansionBytes / 2), hv(v.expansionBytes / 2);
     C(cudaMemcpy(hq.data(), q.cudaData, hq.size() * 2, cudaMemcpyDeviceToHost));
     C(cudaMemcpy(hk.data(), k.cudaData, hk.size() * 2, cudaMemcpyDeviceToHost));
     C(cudaMemcpy(hv.data(), v.cudaData, hv.size() * 2, cudaMemcpyDeviceToHost));
-    double cpuOld2 = 0, cpuNew2 = 0;
+    double cpuOld2 = 0, cpuNew2 = 0, cpuRef2 = 0;
     float cpuMax = 0;
     const float hs = __half2float(__float2half_rn(scale));
-    for (int sample = 0; sample < 32; ++sample) {
-        int row = (sample * 97 + 3) % rows, head = (sample * 11 + 1) % qh,
-            col = (sample * 17 + 5) % dim;
+    const bool fullCpuReference = av.size() <= 65536;
+    const int samples = fullCpuReference ? rows * qh : 32;
+    const int channels = fullCpuReference ? dim : 1;
+    for (int sample = 0; sample < samples; ++sample) {
+        const int row = fullCpuReference ? sample % rows : (sample * 97 + 3) % rows;
+        const int head = fullCpuReference ? sample / rows : (sample * 11 + 1) % qh;
+        const int firstChannel = fullCpuReference ? 0 : (sample * 17 + 5) % dim;
         std::vector<float> scores(width), p(width);
         float maximum = -INFINITY;
         for (int t = 0; t < width; ++t) {
@@ -199,25 +204,33 @@ static void Sparse(int rows, int kh, int group, int dim, int width, int length, 
             p[t] = expf(scores[t] - maximum);
             denominator += p[t];
         }
-        double expected = 0;
+        std::vector<double> expected(channels, 0.0);
         for (int t = 0; t < width; ++t) {
             int token = ix[row * width + t];
-            if (token >= 0 && token < length)
-                expected += double(__half2float(__float2half_rn(float(p[t] / denominator)))) *
-                            __half2float(hv[(head / group) * v.strides[0] + token * dim + col]);
+            if (token < 0 || token >= length) continue;
+            const double probability = __half2float(__float2half_rn(float(p[t] / denominator)));
+            const half *values = hv.data() + (head / group) * v.strides[0] + token * dim + firstChannel;
+            for (int c = 0; c < channels; ++c)
+                expected[c] += probability * __half2float(values[c]);
         }
-        float reference = __half2float(__float2half_rn(float(expected)));
-        size_t i = (head * rows + row) * dim + col;
-        float oldError = std::abs(__half2float(av[i]) - reference),
-              newError = std::abs(__half2float(bv[i]) - reference);
-        cpuOld2 += double(oldError) * oldError;
-        cpuNew2 += double(newError) * newError;
-        cpuMax = std::max(cpuMax, newError);
-        Check(newError < 0.0005f + 0.001f * std::abs(reference),
-              "independent sparse CPU oracle mismatch");
+        for (int c = 0; c < channels; ++c) {
+            const float reference = __half2float(__float2half_rn(float(expected[c])));
+            const size_t i = (head * rows + row) * dim + firstChannel + c;
+            const float oldError = std::abs(__half2float(av[i]) - reference);
+            const float newError = std::abs(__half2float(bv[i]) - reference);
+            cpuOld2 += double(oldError) * oldError;
+            cpuNew2 += double(newError) * newError;
+            cpuRef2 += double(reference) * reference;
+            cpuMax = std::max(cpuMax, newError);
+            Check(newError < 0.0005f + 0.001f * std::abs(reference),
+                  "independent sparse CPU oracle mismatch");
+        }
     }
-    printf("CPU_ORACLE rows=%d heads=%d dim=%d width=%d new_max=%g old_rmse=%g new_rmse=%g PASS\n",
-           rows, qh, dim, width, cpuMax, std::sqrt(cpuOld2 / 32), std::sqrt(cpuNew2 / 32));
+    const int checked = samples * channels;
+    const double cpuNrms = std::sqrt(cpuNew2 / std::max(cpuRef2, 1e-30));
+    printf("CPU_ORACLE rows=%d heads=%d dim=%d width=%d checked=%d new_max=%g old_rmse=%g new_rmse=%g new_nrms=%g PASS\n",
+           rows, qh, dim, width, checked, cpuMax, std::sqrt(cpuOld2 / checked),
+           std::sqrt(cpuNew2 / checked), cpuNrms);
     // Fragmented K and V page tables differ, including a partial final page.
     const int pageLen = 17, pages = (length + pageLen - 1) / pageLen;
     PagedCacheManager kp, vp;
@@ -257,6 +270,21 @@ static void Sparse(int rows, int kh, int group, int dim, int width, int length, 
     std::vector<half> pagedValues(bv.size());
     C(cudaMemcpy(pagedValues.data(), pagedOut.cudaData, pagedValues.size() * 2,
                  cudaMemcpyDeviceToHost));
+    if (!decode && FastllmCudaRuntimeArch() == 120 && rows >= 1024 && dim == 256 &&
+        width >= 512 && group >= 8 && group <= 16) {
+        Data gate(FLOAT16, {1, rows, qh * dim}), expected(FLOAT16), actual(FLOAT16);
+        GPU(gate);
+        Fill(gate, 97);
+        Check(FastllmCudaQwen4AttentionOutput(pagedOut, gate, expected), "reference output gate");
+        Check(FastllmCudaQwen4GatedSparsePrefill(q, pk, pv, ids, gate, actual, scale), "paged gated prefill");
+        Check(actual.dims == expected.dims, "paged gated output shape");
+        std::vector<half> reference(expected.Count(0)), result(reference.size());
+        C(cudaMemcpy(reference.data(), expected.cudaData, reference.size() * 2, cudaMemcpyDeviceToHost));
+        C(cudaMemcpy(result.data(), actual.cudaData, result.size() * 2, cudaMemcpyDeviceToHost));
+        Check(std::memcmp(result.data(), reference.data(), result.size() * sizeof(half)) == 0,
+              "paged gated output differs from the staged operators");
+        printf("GATED rows=%d heads=%d width=%d EXACT PASS\n", rows, qh, width);
+    }
     pk.isPagedKVCache = false;
     pv.isPagedKVCache = false;
     Check(std::memcmp(pagedValues.data(), bv.data(), bv.size() * 2) == 0,
@@ -320,7 +348,7 @@ static void Sparse(int rows, int kh, int group, int dim, int width, int length, 
     printf("SPARSE decode=%d rows=%d kh=%d group=%d dim=%d width=%d max=%g nrms=%g bad=%d", int(decode), rows, kh, group,
            dim, width, max, nrms, bad);
     fflush(stdout);
-    Check(!bad && nrms < 0.003, "sparse numerical mismatch");
+    Check(!bad && (fullCpuReference ? cpuNrms : nrms) < 0.003, "sparse numerical mismatch");
     float before = Time(old, rounds), after = Time(now, rounds);
     printf(" before_ms=%.5f after_ms=%.5f speedup=%.3f PASS\n", before, after, before / after);
     fflush(stdout);
@@ -417,6 +445,9 @@ int main(int argc, char **argv) {
         Sparse(32, 1, 1, 16, 1, 37, 3);
         Sparse(33, 2, 7, 48, 129, 171, 3);
         Sparse(65, 2, 24, 128, 257, 1024, 3);
+        // Partial GQA head and index tiles, with independently permuted K/V pages.
+        Sparse(1024, 1, 12, 256, 2051, 8192, 2);
+        Sparse(1024, 2, 8, 256, 1025, 2048, 2);
         Sparse(128, 1, 16, 256, 2064, 16384, 5);
         Sparse(2048, 1, 16, 256, 2064, 16384, 3);
         Sparse(2048, 1, 32, 256, 2064, 16384, 3);

@@ -2,7 +2,6 @@
 #include "qwen4_exp.h"
 namespace fastllm {
     struct Qwen4QsaMirrorCompletion;
-    void Qwen4AttentionInput(const Data &input, Data &output, DataType type);
     struct Qwen4ExpModel::QsaHostMirrorTransfer {
 #ifdef USE_CUDA
         ~QsaHostMirrorTransfer();
@@ -27,6 +26,8 @@ namespace fastllm {
         void ReserveForPrefill(int promptRows, int outputLimit, int rowWidth);
 
         void Materialize(std::vector<float> &rawKeys, std::vector<float> &positions);
+
+        bool CanReuse(int maxRows) const { return rowCapacity > 0 && rowCapacity <= maxRows; }
 
         void MarkDeviceSynchronized();
 
