@@ -3738,6 +3738,11 @@ namespace fastllm {
             fallbackConfig.tool_call_allowed_token_ids.clear();
             return LLMSampling(logits, outerOffset, fallbackConfig, tokens);
         }
+        return LLMSamplingSortedCandidates(v, topk, config.top_p);
+    }
+
+    int LLMSamplingSortedCandidates(const std::vector<std::pair<float, int>> &v, int topk, float topP) {
+        AssertInFastLLM(topk > 0 && !v.empty(), "Sampling requires at least one candidate.");
         topk = std::min(topk, (int)v.size());
         float psum = 0.0, maxValue = v.begin()->first;
         std::vector <float> ps;
@@ -3749,7 +3754,7 @@ namespace fastllm {
         for (int i = 0; i < topk; i++) {
             ps[i] /= psum;
             curSum += ps[i];
-            if (curSum > config.top_p) {
+            if (curSum > topP) {
                 topk = i + 1;
                 break;
             }

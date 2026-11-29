@@ -29,4 +29,38 @@ static void Case(DataType type,int rows,int groups,int width){
     Check(worst<.003,"PLE L2");printf("PASS PLE dtype=%d rows=%d groups=%d width=%d max_l2=%.8g changed-input graph\n",int(type),rows,groups,width,worst);
     Cuda(cudaGraphExecDestroy(exec));Cuda(cudaGraphDestroy(graph));
 }
-int main(int,char**){try{FastllmCudaSetDevice(0);for(auto type:{FLOAT32,FLOAT16,BFLOAT16}){for(int rows:{1,2,4,7,17,65})Case(type,rows,3,37);Case(type,1,4,2560);Case(type,4,4,2560);Case(type,9,2,257);}return 0;}catch(const std::exception&e){fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
+static void CheckDecodeHistory() {
+    constexpr int rows = 131, channels = 37, taps = 4, dilation = 3, length = (taps - 1) * dilation;
+    const std::vector<int> shape{1, rows, channels};
+    Data input(FLOAT32,shape), gated(FLOAT32,shape), residual(FLOAT32,shape);
+    Data weight(FLOAT32,{channels,1,taps}), history(FLOAT32,{rows,length,channels});
+    for (Data *d : {&input,&gated,&residual,&weight,&history}) {d->ToDevice(CUDA,{0},false);d->Allocate(false);}
+    std::vector<float> state(history.Count(0)), w(weight.Count(0)), x(input.Count(0)), g(x), reference(x);
+    auto fill=[](auto &v,int seed) {for(size_t i=0;i<v.size();++i) v[i]=float(int((i*7+seed)%37)-18)/31;};
+    fill(state,9); fill(w,2); fill(g,3); fill(reference,12);
+    Upload(history,state); Upload(weight,w); Upload(gated,g); Upload(residual,reference);
+    std::vector<float*> slots(rows);
+    for(int r=0;r<rows;++r) slots[r]=static_cast<float*>(history.cudaData)+size_t(r)*length*channels;
+    cudaGraph_t graph; cudaGraphExec_t exec;
+    Cuda(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal));
+    Check(FastllmCudaQwen4PLEDecodeBatch(input,gated,weight,slots,residual,taps,dilation),"packed PLE launch");
+    Cuda(cudaStreamEndCapture(cudaStreamPerThread,&graph)); Cuda(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+    for (int step=0;step<length+2;++step) {
+        fill(x,step); Upload(input,x); Cuda(cudaGraphLaunch(exec,cudaStreamPerThread)); Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+        for(int r=0;r<rows;++r) for(int c=0;c<channels;++c) {
+            float *h=state.data()+size_t(r)*length*channels+c;
+            const int i=r*channels+c; float sum=0;
+            for(int t=0;t<taps;++t) sum=std::fma(t==taps-1?x[i]:h[t*dilation*channels],w[c*taps+t],sum);
+            reference[i]+=g[i]+sum/(1+std::exp(-sum));
+            for(int t=1;t<length;++t) h[(t-1)*channels]=h[t*channels];
+            h[(length-1)*channels]=x[i];
+        }
+    }
+    std::vector<float> y(reference.size()), h(state.size());
+    Cuda(cudaMemcpy(y.data(),residual.cudaData,residual.GetBytes(),cudaMemcpyDeviceToHost));
+    Cuda(cudaMemcpy(h.data(),history.cudaData,history.GetBytes(),cudaMemcpyDeviceToHost));
+    Check(h==state,"packed PLE state mismatch");
+    for(size_t i=0;i<y.size();++i) Check(std::abs(y[i]-reference[i])<3e-6f,"packed PLE residual mismatch");
+    Cuda(cudaGraphExecDestroy(exec)); Cuda(cudaGraphDestroy(graph)); puts("PASS packed PLE history");
+}
+int main(int,char**){try{FastllmCudaSetDevice(0);CheckDecodeHistory();for(auto type:{FLOAT32,FLOAT16,BFLOAT16}){for(int rows:{1,2,4,7,17,65})Case(type,rows,3,37);Case(type,1,4,2560);Case(type,4,4,2560);Case(type,9,2,257);}return 0;}catch(const std::exception&e){fprintf(stderr,"FAIL %s\n",e.what());return 1;}}

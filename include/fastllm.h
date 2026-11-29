@@ -1097,6 +1097,9 @@ namespace fastllm {
 
     void ApplyDeviceMap(const std::map <std::string, int> &deviceMap, int current, int total); // 执行到了current, 一共total，使用deviceMap切换设备
 
+    // Candidates are already temperature-scaled and ranked by score, then token ID.
+    int LLMSamplingSortedCandidates(const std::vector<std::pair<float, int>> &scores, int topK, float topP);
+
     int LLMSamplingOnly(Data &logits, int outerOffset, const GenerationConfig &config);
 
     int LLMSampling(Data &logits, int outerOffset,

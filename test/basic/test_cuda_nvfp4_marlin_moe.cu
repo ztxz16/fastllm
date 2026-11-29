@@ -5,6 +5,7 @@
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "utils/kernel_registry.h"
 #include <algorithm>
 #include "devices/cuda/fastllm-cuda.cuh"
@@ -469,6 +470,30 @@ static void CheckSharedPrefillSum() {
         for (size_t i = 0; i < packed.size(); ++i)
             Check(__bfloat162float(packed[i]) == Round(expected[i]), "BF16 prefill sum rounded early");
     }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    qwen4::SharedExpertTerms terms;
+    ToDataType(shared, terms.down, FLOAT16);
+    terms.gate.dataType = FLOAT16;
+    terms.gate.UpdateUnitSize();
+    terms.gate.Resize({rows, 1});
+    terms.gate.Allocate(false);
+    for (int i = 0; i < rows; ++i)
+        reinterpret_cast<half *>(terms.gate.cpuData)[i] = __float2half(float(i % 33 - 16) * .35f);
+    Move(terms.gate);
+    Data materialized;
+    terms.Materialize(materialized);
+    for (bool reduced : {false, true}) {
+        auto run = [&](const Data &branch, const Data *scalar) {
+            Check(FastllmCudaTryMarlinPrefillAddShared(halfInput, ids, score, branch, out, gate, middle,
+                f.weights.data(), f.weights.size(), reduced, scalar), "gated shared prefill rejected");
+            std::vector<uint8_t> bytes(out.GetBytes());
+            Cuda(cudaMemcpy(bytes.data(), out.cudaData, bytes.size(), cudaMemcpyDeviceToHost));
+            return bytes;
+        };
+        const auto eager = run(materialized, nullptr);
+        Check(run(terms.down, &terms.gate) == eager, "shared gate fusion changed reduction");
+    }
+#endif
 }
 
 int main(int argc, char **argv) { try {

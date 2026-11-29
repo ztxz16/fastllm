@@ -4,8 +4,14 @@ namespace fastllm {
     inline constexpr int kQwen4DenseCacheMaxGrowth = 8192;
     inline const std::string kQwen4MtpExpertPrefix = "mtp.layers.0.mlp.experts.";
     extern thread_local bool qwen4MtpDecodeEquivalentTarget;
+    extern thread_local bool qwen4IndependentDecode;
     extern thread_local bool qwen4ThreadTpExecution;
+    void Qwen4BatchView(Data &view, const Data &source, int start, int rows);
+    void Qwen4BatchPack(const std::vector<Data*> &parts, Data &output);
+    void Qwen4AttentionInput(const Data &input, Data &output, DataType type);
+    void Qwen4PrefillTemporaries(std::initializer_list<Data *> tensors);
     int Qwen4MtpDraftsPerStep();
+    const char *Qwen4TensorDumpDirectory();
     bool Qwen4PrefixCacheEnabled();
     bool Qwen4StartsWith(const std::string &value, const std::string &prefix);
     bool Qwen4EndsWith(const std::string &value, const std::string &suffix);
@@ -19,8 +25,8 @@ namespace fastllm {
     Data Qwen4BuildCausalMask(int previousLength, int sequence);
     float Qwen4TopProbability(Data &logits, float maxLogit);
 #ifdef USE_CUDA
-    bool Qwen4PrepareCudaWorkspaceOnCurrentDevice(Data &workspace, DataType dataType,
-                                                  const std::vector<int> &dims, int device);
+    bool Qwen4RemoteResidentExpert(const std::vector<Data *> &weights, int device);
+    bool Qwen4ReusePrefillWorkspace(int sequence);
     bool Qwen4PrepareDecodeGraphTensor(Data &destination, const Data &source, int device);
     bool Qwen4PrepareDecodeGraphWorkspace(Data &workspace, DataType dataType,
                                           const std::vector<int> &dims, int device);
@@ -30,7 +36,7 @@ namespace fastllm {
 #endif
     // Forward orchestration depends on this interface, not on graph/KV internals.
     struct Qwen4ExpModel::ForwardState {
-        enum Action { Skip, Experts, Complete };
+        enum Action { Skip, Continue, Complete };
         std::unique_ptr<ForwardWorkspace> work;
         ForwardState(Qwen4ExpModel &model, ExecutionMode graphMode, int batch, const Data &inputIds,
                      const Data &attentionMask, const Data &positionIds,
@@ -48,6 +54,7 @@ namespace fastllm {
         int FirstLayer() const;
         int EndLayer() const;
         int BeginLayer(int &layer);
+        Action RunAttention(int layer);
         void EndLayer(int layer);
         void RunExperts(int layer);
         void BeginHybridStep();

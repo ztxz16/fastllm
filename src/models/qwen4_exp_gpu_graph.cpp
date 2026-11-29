@@ -53,22 +53,8 @@ namespace fastllm {
                 AssertInFastLLM(
                     model.IsLinearAttentionLayer(layer),
                     "Qwen4 decode graph can only enter before a linear-attention layer.");
-                model.RunLinearAttention(
-                    layer, linearAttentionInput, pastKeyValues[layer].first,
-                    pastKeyValues[layer].second, linearAttentionOutput,
-                    verificationCapture == nullptr ? nullptr
-                                                   : &verificationCapture->linearConvInputs[layer],
-                    verificationCapture == nullptr ? nullptr
-                                                   : &verificationCapture->linearAlphas[layer],
-                    verificationCapture == nullptr ? nullptr
-                                                   : &verificationCapture->linearBetas[layer],
-                    verificationCapture == nullptr || graphSequence <= 1 ||
-                            verificationCapture->runtimeCheckpoint == nullptr ||
-                            layer >=
-                                (int)verificationCapture->runtimeCheckpoint->linearSecond.size()
-                        ? nullptr
-                        : &verificationCapture->runtimeCheckpoint->linearSecond[layer], nullptr, nullptr,
-                    verificationCapture ? &verificationCapture->linearUpdates[layer] : nullptr);
+                model.RunLinearAttention(layer, linearAttentionInput, pastKeyValues[layer].first,
+                    pastKeyValues[layer].second, linearAttentionOutput, verificationCapture, graphSequence > 1);
                 currentAttentionOutput = &linearAttentionOutput;
                 currentAttentionInjection = &linearAttentionInjection;
             }

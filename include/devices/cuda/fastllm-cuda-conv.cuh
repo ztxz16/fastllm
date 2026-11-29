@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <cuda_fp16.h>
 
 namespace fastllm { namespace cuda_conv {
 // Preserve float(x / (1.0 + expf(-x))) including its promoted denominator.
@@ -31,6 +32,21 @@ __device__ __forceinline__ float SiluPromoted(float x) {
     return rounded;
 #endif
 }
+// The FP32 denominator and correctly rounded division differ from the
+// promoted result by at most a few FP32 ulps for normal finite values.
+// At FP16 truncation boundaries, use the original promoted division.
+__device__ __forceinline__ half SiluHalfRZ(float x) {
+    const float e = expf(-x);
+#ifndef USE_ROCM
+    const float y = __fdiv_rn(x, __fadd_rn(1.f, e));
+    const unsigned bits = __float_as_uint(y) & 0x7fffffffU;
+    const unsigned tail = bits & 8191U;
+    if (bits >= 0x38800000U && bits < 0x477fe000U && tail > 4 && tail < 8192 - 4)
+        return __float2half_rz(y);
+#endif
+    return __float2half_rz(float(double(x) / (1.0 + double(e))));
+}
+
 // Precision is independent of state layout: some checkpoints round products
 // to the activation dtype, while others accumulate full FP32 products.
 template<class Activation, bool RoundProduct>

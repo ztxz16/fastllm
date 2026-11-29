@@ -10,6 +10,7 @@
 #include "models/qwen4_paged_cache.h"
 #include "utils.h"
 #ifdef USE_CUDA
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "fastllm-cuda-mtp.cuh"
@@ -126,10 +127,9 @@ namespace fastllm {
 #ifdef USE_CUDA
     bool Qwen4ExpModel::RunFullAttentionBatchGraph(int layer, const std::string &attention,
             const Data &input, const std::vector<FullAttentionGraphRequest> &requests,
-            FullAttentionProjections projections, Data &unprojected, bool projectionsReady) {
-        if (requests.empty() || input.dataDevice != CUDA || dataType != FLOAT16 ||
-            indexerKvHeads != 1 || kvMemConfig.enabled ||
-            (head_dim != 128 && head_dim != 256) || threadTpState || threadTpRank >= 0)
+            FullAttentionProjections projections, Data &unprojected, bool projectionsReady, Data *pagedBatchMeta) {
+        if (requests.empty() || kvMemConfig.enabled || threadTpState ||
+            !qwen4::CanBatchQsa(input, dataType, indexerKvHeads, head_dim))
             return false;
         std::vector<FastllmCudaQwen4QSARequest> batch;
         for (const auto &r : requests) {
@@ -174,10 +174,16 @@ namespace fastllm {
         auto &iqn = weight[indexer + "q_layernorm.weight"];
         auto &ikn = weight[indexer + "k_layernorm.weight"];
         for (Data *norm : {&qn,&kn,&iqn,&ikn}) norm->ToDevice(CUDA, input.dataDeviceIds);
+        if (pagedBatchMeta && batch.size() > 1 && std::all_of(batch.begin(), batch.end(), [](const auto &r) {
+                return r.meta->Count(0) == FastllmQwen4PagedDecodeMeta::words;
+            })) {
+            if (!Qwen4PrepareDecodeGraphWorkspace(*pagedBatchMeta, INT32, {int(batch.size()), FastllmQwen4PagedDecodeMeta::batchStride},
+                    FastllmCudaGetDevice())) return false;
+        } else pagedBatchMeta = nullptr;
         return FastllmCudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
             *projections.value, projected, qn, kn, iqn, ikn, unprojected,
             num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
-            indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps);
+            indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta);
     }
 
     bool Qwen4ExpModel::RunFullAttentionGraph(
@@ -189,9 +195,7 @@ namespace fastllm {
             const FullAttentionProjections *projections, Data *outputProjectionInput) {
         // The same operator handles one request, concurrent target verification
         // and the draft. Unsupported storage/geometry keeps the original path.
-        if (!wholeDenseGraph && dataType == FLOAT16 && !threadTpState && threadTpRank < 0 &&
-            !kvMemConfig.enabled && indexerKvHeads == 1 && (head_dim == 128 || head_dim == 256) &&
-            pastKey.dataType == FLOAT16 && pastValue.dataType == FLOAT16) {
+        if (!wholeDenseGraph && threadTpRank < 0) {
             Data q, k, v, localContext;
             Data &context = outputProjectionInput ? *outputProjectionInput : localContext;
             FullAttentionProjections prepared{&q,&k,&v};
@@ -277,8 +281,7 @@ namespace fastllm {
         // fixed; the device-side base length selects the tail slot and
         // conditionally commits completed groups. Keep all per-row views
         // and work tensors alive until the QSA/attention join below.
-        const bool fusedCompress = sequence > 0 && sequence <= ratio && ratio == 4 &&
-                                   this->indexerHeadDim == 128 && this->rotary_dim == 64;
+        const bool fusedCompress = qwen4::CanCompressQsa(sequence, ratio, indexerHeadDim, rotary_dim);
         if (fusedCompress) {
             // Short draft warmup may not have completed its first QSA group;
             // eager attention has therefore never uploaded this norm yet.
@@ -453,7 +456,7 @@ namespace fastllm {
     bool Qwen4ExpModel::PrepareFullAttentionGraphStorage(
             int layer, Data &pastKey, Data &pastValue, RequestState &requestState,
             int graphSequence, int device, TargetVerificationCapture *verificationCapture,
-            std::vector<uint64_t> &fullCacheSignature) {
+            std::vector<uint64_t> &fullCacheSignature, Qwen4PageTableBatch *pageTables) {
         auto appendSignature = [&](const void *pointer, int capacity, uint64_t stride) {
             fullCacheSignature.push_back((uint64_t)(uintptr_t)pointer);
             fullCacheSignature.push_back((uint64_t)capacity);
@@ -512,10 +515,13 @@ namespace fastllm {
                          {pastKey.dims[0], graphSequence, pastKey.dims[2]});
         const bool geometricGrowth =
             requestState.geometricCacheGrowthReadyLayers.count(layer) != 0;
-        Qwen4EnsureAppendCapacity(pastKey, appendShape, 1, 128, kQwen4DenseCacheMaxGrowth,
-                                  geometricGrowth);
-        Qwen4EnsureAppendCapacity(pastValue, appendShape, 1, 128, kQwen4DenseCacheMaxGrowth,
-                                  geometricGrowth);
+        for (Data *cache : {&pastKey, &pastValue}) {
+            if (pageTables && Qwen4IsPagedKV(*cache) && !cache->kvMemConfig)
+                Qwen4ReservePagedAppend(*cache, previousLength + graphSequence, pageTables);
+            else
+                Qwen4EnsureAppendCapacity(*cache, appendShape, 1, 128, kQwen4DenseCacheMaxGrowth,
+                                          geometricGrowth);
+        }
         if (!sameCudaDevice(pastKey) || !sameCudaDevice(pastValue)) {
             return false;
         }
@@ -536,9 +542,14 @@ namespace fastllm {
             return false;
         }
 
-        const int kvCapacity =
+        int kvCapacity =
             std::min(Qwen4AxisCapacity(pastKey, 1), Qwen4AxisCapacity(pastValue, 1));
-        const int blockCapacity = std::max(oldBlocks, (kvCapacity + ratio - 1) / ratio);
+        // Paged KV advertises the pool for all serving slots. This index is
+        // private to one request; its address only needs to cover one context.
+        if (Qwen4IsPagedKV(pastKey) && max_positions > 0) {
+            kvCapacity = std::min(kvCapacity, std::max(max_positions, previousLength + graphSequence));
+        }
+        const int blockCapacity = std::max(oldBlocks, kvCapacity / ratio + int(kvCapacity % ratio != 0));
         if (Qwen4AxisCapacity(*blockCache, 0) < blockCapacity) {
             blockCache->Expansion({blockCapacity, this->indexerHeadDim});
         }
@@ -637,7 +648,7 @@ namespace fastllm {
                                        attentionInjection.dataDevice != DataDevice::CUDA ||
                                        attentionInjection.cudaData == nullptr)) ||
             GetKVCacheInCPU() || (!boundedStage && this->pleLayer >= firstFullAttentionLayer) ||
-            std::getenv("FASTLLM_QWEN4_DUMP_DIR") != nullptr ||
+            Qwen4TensorDumpDirectory() != nullptr ||
             !Qwen4CudaOnlyDeviceMap(this->deviceMap) || !policy.eligible) {
             return false;
         }

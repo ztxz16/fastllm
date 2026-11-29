@@ -1,5 +1,6 @@
 // Hybrid graph boundaries, expert overlap and output joins.
 #include "qwen4_exp_tp.h"
+#include <cstdlib>
 #include <cstring>
 #include "qwen4_exp_graph.h"
 #include "qwen4_exp_execution.h"
@@ -14,6 +15,15 @@
 #include "fastllm-cuda-mtp.cuh"
 #endif
 namespace fastllm {
+#ifdef USE_CUDA
+    bool Qwen4RemoteResidentExpert(const std::vector<Data *> &weights, int device) {
+        if (weights.size() <= 2 || !weights[2] || weights[2]->dataDevice != CUDA ||
+            weights[2]->dataDeviceIds.size() != 1 || weights[2]->dataDeviceIds.front() == device) return false;
+        const char *option = std::getenv("FASTLLM_QWEN38_REMOTE_GRAPH");
+        return option && std::strcmp(option, "1") == 0;
+    }
+#endif
+
     bool Qwen4ExpModel::UseFullHybridGraph() const {
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
         // Match the measured Qwen3.8 Flash Next architecture. An environment
@@ -31,7 +41,7 @@ namespace fastllm {
 
     Qwen4ExpModel::DecodeGraphPolicy
     Qwen4ExpModel::HybridDecodeGraphPolicy(const Data &hiddenStates, bool mtpTargetGraph) {
-#ifndef USE_CUDA
+#if !defined(USE_CUDA) || defined(USE_ROCM)
         return {};
 #else
         // Check the supported cache shape before querying availability,
@@ -77,7 +87,7 @@ namespace fastllm {
 
     Qwen4ExpModel::DraftGraphPolicy Qwen4ExpModel::HybridDraftGraphPolicy(int sequence) {
         DraftGraphPolicy policy;
-#ifdef USE_CUDA
+#if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool hostExperts = threadTpOwner && threadTpOwner->hybrid.hostMoe &&
                                  !threadTpOwner->mtpGpuExperts;
         const bool hybridExperts =
@@ -133,15 +143,8 @@ namespace fastllm {
             model.HyperRead(graphState->hiddenStates[0], attentionHyperPrefix, input, &injection,nullptr,nullptr,nullptr,model.dataType);
         }
         if (model.IsLinearAttentionLayer(layer)) {
-            model.RunLinearAttention(
-                layer, input, pastKeyValues[layer].first, pastKeyValues[layer].second, output,
-                verificationCapture ? &verificationCapture->linearConvInputs[layer] : nullptr,
-                verificationCapture ? &verificationCapture->linearAlphas[layer] : nullptr,
-                verificationCapture ? &verificationCapture->linearBetas[layer] : nullptr,
-                mtpTargetGraph && verificationCapture->runtimeCheckpoint
-                    ? &verificationCapture->runtimeCheckpoint->linearSecond[layer]
-                    : nullptr, nullptr, nullptr,
-                verificationCapture ? &verificationCapture->linearUpdates[layer] : nullptr);
+            model.RunLinearAttention(layer, input, pastKeyValues[layer].first, pastKeyValues[layer].second,
+                                     output, verificationCapture, mtpTargetGraph);
             if (FastllmCudaGetThreadError())
                 return;
         } else if (hybridEagerAttention) {
@@ -337,12 +340,8 @@ namespace fastllm {
                     ToDataType(boundary.moe.result.sharedOutput, DataType::FLOAT32);
                 });
             };
-            const char *remoteOption = std::getenv("FASTLLM_QWEN38_REMOTE_GRAPH");
             auto &weights = model.weights[layer];
-            const bool remoteResident = remoteOption && std::strcmp(remoteOption,"1") == 0 &&
-                model.threadTpRank < 0 && weights.size() > 2 && weights[2] &&
-                weights[2]->dataDevice == CUDA && weights[2]->dataDeviceIds.size() == 1 &&
-                weights[2]->dataDeviceIds.front() != device;
+            const bool remoteResident = model.threadTpRank < 0 && Qwen4RemoteResidentExpert(weights, device);
             const bool localResident = model.UseFullHybridGraph() && weights.size() > 2 && weights[2] &&
                 weights[2]->dataDevice == CUDA && weights[2]->dataDeviceIds == std::vector<int>{device};
             const bool captureResident = localResident || remoteResident;

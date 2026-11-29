@@ -55,7 +55,7 @@ static void Case(int count,int vh,bool tiled,const std::string&candidate){
  compare();
  auto report=kernels::Report();Check(report.find(candidate.empty()?"selected":candidate)!=std::string::npos,"missing plan");
  cudaGraph_t graph;cudaGraphExec_t exec;Cuda(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal));Launch(false,all,al,bias,norm,kh,vh,tiled);Cuda(cudaStreamEndCapture(cudaStreamPerThread,&graph));
- size_t nodes=0;Cuda(cudaGraphGetNodes(graph,nullptr,&nodes));Check(nodes==size_t((count+31)/32),"graph launch count");Cuda(cudaGraphInstantiate(&exec,graph,0,0,0));
+ size_t nodes=0;Cuda(cudaGraphGetNodes(graph,nullptr,&nodes));Check((count <= 64 ? nodes == 1 : nodes < size_t(count)),"graph launch count");Cuda(cudaGraphInstantiate(&exec,graph,0,0,0));
  for(int step=0;step<(count==1?128:3);++step){for(int i=0;i<count;++i){Fill(all[i]->q,step*73+i);Fill(all[i]->a,step*79+i,2);Fill(all[i]->b,step*83+i,2);Fill(all[i]->g,step*89+i,2);}
   Launch(true,all,al,bias,norm,kh,vh,tiled);Cuda(cudaGraphLaunch(exec,cudaStreamPerThread));compare();}
  printf("PASS requests=%d heads=%d tiled=%d candidate=%s output_l2=%.9g state_l2=%.9g nodes=%zu\n",count,vh,int(tiled),candidate.c_str(),outL2,stateL2,nodes);fflush(stdout);Check(outL2<.0032&&stateL2<.0032,"L2");
@@ -63,7 +63,7 @@ static void Case(int count,int vh,bool tiled,const std::string&candidate){
 }
 int main(int,char**){try{FastllmCudaSetDevice(0);
  for(const char* candidate:{"cuda.gdn.register.rg1","cuda.gdn.register.rg2","cuda.gdn.register.rg4"}){
-  for(int count:{1,2,4,7,33})Case(count,count<=4?48:6,false,candidate);
+  for(int count:{1,2,4,7,33,64,97})Case(count,count<=4?48:6,false,candidate);
   Case(1,48,true,candidate);
  }
  Case(3,12,false,"");

@@ -2,6 +2,7 @@
 #include "utils/decode_graph.h"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cublasLt.h>
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 namespace fastllm_bf16_lt {
 constexpr size_t workspaceBytes = 8ull << 20;
 constexpr size_t maxPlans = 64;
+constexpr int halfPrefillPlan = -3; // FP16 accumulation, unsplit GEMM, zero workspace
 constexpr int prefillReferenceRows = 2048;
 constexpr size_t maxWorkspacesPerDevice = 16; // 128 MiB, including graph-held buffers
 constexpr int maxCandidates = 8;
@@ -294,17 +296,21 @@ inline int Alignment(const void *p) {
 }
 
 inline bool Run(State &s, Plan &p, const cublasLtMatmulAlgo_t &algo,
-                const void *weight, const void *input, void *output, void *workspace, cudaStream_t stream = cudaStreamPerThread) {
-    float alpha = 1.0f, beta = 0.0f;
-    return CheckBlas(cublasLtMatmul(s.handle, p.op, &alpha, weight, p.a, input, p.b,
-        &beta, output, p.c, output, p.c, &algo, workspace, workspace ? workspaceBytes : 0, stream));
+                const void *weight, const void *input, void *output, void *workspace, cudaStream_t stream = cudaStreamPerThread,
+                bool halfScalars = false) {
+    const float alpha = 1.0f, beta = 0.0f;
+    const half one = __float2half(1.0f), zero = __float2half(0.0f);
+    return CheckBlas(cublasLtMatmul(s.handle, p.op, halfScalars ? static_cast<const void *>(&one) : &alpha, weight, p.a, input, p.b,
+        halfScalars ? static_cast<const void *>(&zero) : &beta, output, p.c, output, p.c, &algo, workspace, workspace ? workspaceBytes : 0, stream));
 }
 
 inline bool MakeLayouts(Plan &p, const Key &key) {
     const int M = key[0], N = key[1], K = key[2];
     const auto dtype = static_cast<cudaDataType_t>(key[6]);
     cublasOperation_t trans = CUBLAS_OP_T;
-    if (!CheckBlas(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F)) ||
+    const bool halfCompute = key[7] == halfPrefillPlan;
+    if (!CheckBlas(cublasLtMatmulDescCreate(&p.op, halfCompute ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F,
+                                            halfCompute ? CUDA_R_16F : CUDA_R_32F)) ||
         !CheckBlas(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans))) ||
         !CheckBlas(cublasLtMatrixLayoutCreate(&p.a, dtype, K, N, K)) ||
         !CheckBlas(cublasLtMatrixLayoutCreate(&p.b, dtype, K, M, K)) ||
@@ -340,7 +346,9 @@ inline void MakePlan(State &s, Plan &p, const Key &key,
     if (!CheckBlas(cublasLtMatmulPreferenceCreate(&search.preference))) return;
     // Allow unsplit GEMM or split-K with FP32 intermediate results. This avoids
     // BF16 partial-sum rounding, but does NOT reproduce the single-row GEMV tree.
-    const size_t limit = heuristicOnly ? 0 : workspaceBytes;
+    // The search budget also affects the order of workspace-free algorithms.
+    // The FP16 path only executes an unsplit candidate requiring zero bytes.
+    const size_t limit = key[7] == halfPrefillPlan ? (16ull << 20) : (heuristicOnly ? 0 : workspaceBytes);
     uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
     if (!CheckBlas(cublasLtMatmulPreferenceSetAttribute(search.preference,
             CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit))) ||
@@ -461,11 +469,15 @@ inline void MakePlan(State &s, Plan &p, const Key &key,
 }
 
 inline bool Matmul(const void *input, const void *weight, void *output, int M, int K, int N,
-                   cudaDataType_t storage = CUDA_R_16BF, int referenceRows = 0, bool heuristicOnly = false) {
+                   cudaDataType_t storage = CUDA_R_16BF, int referenceRows = 0, bool heuristicOnly = false,
+                   cublasComputeType_t compute = CUBLAS_COMPUTE_32F) {
     // This bounds tuning cost, not model/architecture-specific dispatch.
     const bool prefill = referenceRows == prefillReferenceRows;
     if (M <= 0 || N <= 0 || K <= 0) return false;
-    if (storage == CUDA_R_16BF) {
+    const bool halfCompute = compute == CUBLAS_COMPUTE_16F;
+    if (halfCompute) {
+        if (storage != CUDA_R_16F || referenceRows || !heuristicOnly || M < 32 || N % 8 || K % 8) return false;
+    } else if (storage == CUDA_R_16BF) {
         if (!prefill && !heuristicOnly && (M > (referenceRows ? 256 : 32) ||
             (referenceRows && (referenceRows != 32 || M % referenceRows)))) return false;
     } else if (storage == CUDA_R_16F) {
@@ -479,8 +491,8 @@ inline bool Matmul(const void *input, const void *weight, void *output, int M, i
     int device = 0;
     CheckCuda(cudaGetDevice(&device));
     State *s = GetState(device, capture != cudaStreamCaptureStatusNone, !prefill && !heuristicOnly);
-    if (!s || (referenceRows && s->arch != (prefill ? 120 : 90))) return false;
-    Key key{M, N, K, Alignment(weight), Alignment(input), Alignment(output), static_cast<int>(storage), heuristicOnly ? -2 : referenceRows};
+    if (!s || (halfCompute && s->arch != 120) || (referenceRows && s->arch != (prefill ? 120 : 90))) return false;
+    Key key{M, N, K, Alignment(weight), Alignment(input), Alignment(output), static_cast<int>(storage), halfCompute ? halfPrefillPlan : heuristicOnly ? -2 : referenceRows};
     if (prefill) {
         if (std::min({key[3], key[4], key[5]}) < 16) return false;
         key[3] = key[4] = key[5] = 16;
@@ -518,7 +530,7 @@ inline bool Matmul(const void *input, const void *weight, void *output, int M, i
     Plan &p = *found->second;
     p.lastUse = ++s->planClock;
     if (!p.valid) return false;
-    if (prefill || heuristicOnly) return Run(*s, p, p.algo, weight, input, output, nullptr);
+    if (prefill || heuristicOnly) return Run(*s, p, p.algo, weight, input, output, nullptr, cudaStreamPerThread, halfCompute);
     void *workspace = capture == cudaStreamCaptureStatusNone
         ? s->eager->data : CaptureWorkspace(*s);
     return workspace && Run(*s, p, p.algo, weight, input, output, workspace);

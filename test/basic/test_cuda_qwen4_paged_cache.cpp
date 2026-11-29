@@ -134,6 +134,64 @@ void TestCache(int device, DataType type, int heads) {
     kp->ReleasePageIndices(heldK); vp->ReleasePageIndices(heldV);
     std::cout << "CACHE_PASS device=" << device << " type=" << type << " heads=" << heads << '\n';
 }
+void TestBatchedPageTableAppend(int device) {
+    constexpr int requests = 211;
+    auto pool = Pool(FLOAT16, device, requests * 3, 4, 1, 8);
+    std::vector<Data> active(requests), snapshots(requests);
+    std::vector<void*> tables(requests);
+    for (int i = 0; i < requests; ++i) {
+        Qwen4AttachPagedCache(*pool, active[i]);
+        Qwen4ReservePagedAppend(active[i], 3);
+        Qwen4ResizeKVCache(active[i], 3);
+        Qwen4SharePagedCache(active[i], snapshots[i]);
+        tables[i] = active[i].cudaData;
+    }
+    {
+        Qwen4PageTableBatch updates;
+        for (auto &cache : active) Qwen4ReservePagedAppend(cache, 5, &updates);
+    }
+    for (int i = 0; i < requests; ++i) {
+        int updated[2], shared;
+        FastllmCudaCopyFromDeviceToHost(updated, active[i].cudaData, sizeof(updated));
+        FastllmCudaCopyFromDeviceToHost(&shared, snapshots[i].cudaData, sizeof(shared));
+        Check(active[i].cudaData == tables[i], "batched append moved the device page table");
+        Check(shared == snapshots[i].pageIndex[0] && updated[0] != shared,
+              "batched append overwrote a shared partial page");
+        Check(std::equal(updated, updated + 2, active[i].pageIndex.begin()),
+              "batched append did not publish the detached and appended pages");
+    }
+    std::cout << "BATCHED_PAGE_TABLE_PASS device=" << device << '\n';
+}
+void TestPrefillPageReservation(int device) {
+    auto pool = Pool(FLOAT16, device, 16, 128, 1, 128);
+    std::vector<std::pair<Data, Data>> layers(3);
+    for (int layer : {0, 2}) {
+        auto &kv = layers[layer];
+        Qwen4AttachPagedCache(*pool, kv.first);
+        Qwen4AttachPagedCache(*pool, kv.second);
+        Append(kv.first, kv.second, 127, device);
+    }
+    auto &kv = layers[2];
+    Data sharedK, sharedV;
+    Qwen4SharePagedCache(kv.first, sharedK);
+    Qwen4SharePagedCache(kv.second, sharedV);
+    Qwen4ReservePrefillPages(layers, 1, 3, 2);
+    Check(layers[0].first.pageIndex.size() == 1 && layers[0].second.pageIndex.size() == 1,
+          "prefill reserved pages outside its layer range");
+    for (Data *cache : {&kv.first, &kv.second}) {
+        int entries[2];
+        FastllmCudaCopyFromDeviceToHost(entries, cache->cudaData, sizeof(entries));
+        Check(cache->dims[1] == 127 && cache->pageIndex.size() == 2 &&
+              std::equal(entries, entries + 2, cache->pageIndex.begin()),
+              "prefill failed to publish pages ahead of logical append");
+    }
+    const auto keys = kv.first.pageIndex, values = kv.second.pageIndex;
+    Append(kv.first, kv.second, 2, device);
+    Check(kv.first.pageIndex == keys && kv.second.pageIndex == values,
+          "layer append replaced pages reserved for the chunk");
+    Verify(kv.first, kv.second, device);
+    Verify(sharedK, sharedV, device);
+}
 void TestAttention(int device) {
     auto kp = Pool(FLOAT16, device, 8, 128, 2, 128), vp = Pool(FLOAT16, device, 8, 128, 2, 128);
     Data k, v; Qwen4AttachPagedCache(*kp, k); Qwen4AttachPagedCache(*vp, v);
@@ -366,7 +424,26 @@ struct Qwen4PrefixCacheTestAccess {
             checkHistory(first, expected);
             checkHistory(peer, std::vector<float>(8, 7.0f));
         }
-        Check(warmed.expired(), "consumed startup QSA storage outlived its request");
+        Check(warmed.expired(), "unpooled warmup owner outlived its request");
+        Data k1, k2, k3;
+        auto &first = model.requestStates[&k1];
+        auto &peer = model.requestStates[&k2];
+        append(first, 0, 8, 3.f);
+        append(peer, 0, 8, 7.f);
+        std::weak_ptr<Qwen4ExpModel::QsaHostMirrorTransfer> old = first.indexerHostMirrorTransfers.at(0);
+        model.RecycleQsaHostMirrors(&k1);
+        model.RecycleQsaHostMirrors(&k2);
+        model.requestStates.erase(&k1);
+        model.requestStates.erase(&k2);
+        Check(model.servingCache->qsaHostMirrors.size() == 1, "spare QSA ownership is unbounded");
+        auto &next = model.requestStates[&k3];
+        append(next, 0, 6, 11.f);
+        Check(next.indexerHostMirrorTransfers.at(0) == old.lock(), "returned QSA mirror was not reused");
+        checkHistory(next, std::vector<float>(6, 11.f));
+        auto &mirror = next.indexerHostMirrorTransfers.at(0);
+        mirror->ReserveForPrefill(16384, 1, 128);
+        model.RecycleQsaHostMirrors(&k3);
+        Check(model.servingCache->qsaHostMirrors.empty(), "oversized mirror retained");
         std::cout << "WARMUP_MIRRORS_PASS device=" << device << '\n';
     }
 
@@ -457,6 +534,8 @@ int main() {
                 for (int heads : {1, 2}) TestCache(device, type, heads);
                 TestFused(device, type);
             }
+            TestBatchedPageTableAppend(device);
+            TestPrefillPageReservation(device);
             TestSlots(device); TestGraph(device); TestAttention(device);
             Qwen4PrefixCacheTestAccess::TestPrefillMirrorReservation(device);
             Qwen4PrefixCacheTestAccess::TestWarmupMirrors(device);

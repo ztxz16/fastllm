@@ -795,6 +795,9 @@ bool FastllmCudaQwen4PLEGate(const fastllm::Data &key,
                              const fastllm::Data &query,
                              const fastllm::Data &value,
                              fastllm::Data &output, int groups);
+bool FastllmCudaQwen4PLEDecodeBatch(const fastllm::Data &normalized, const fastllm::Data &gated,
+        const fastllm::Data &weight, const std::vector<float*> &histories, fastllm::Data &residual,
+        int kernel, int dilation);
 bool FastllmCudaQwen4PLECausalConv(
         const fastllm::Data &normalized, const fastllm::Data &gated,
         const fastllm::Data &weight, const fastllm::Data &history,
@@ -812,6 +815,8 @@ bool FastllmCudaQwen4HyperMixProjected(
         const fastllm::Data &lowRank,
         fastllm::Data &upWeight,
         fastllm::Data &output, int groups);
+bool FastllmCudaFp32Fp16IndependentRows(const fastllm::Data &input, const fastllm::Data &weight,
+        fastllm::Data &output);
 bool FastllmCudaQwen4HyperProject(const fastllm::Data &normalized,
                                   fastllm::Data &downWeight,
                                   fastllm::Data &injectionWeight,
@@ -846,8 +851,32 @@ bool FastllmCudaQwen4TopProbability(const float *logits, float *output,
 // Preserve TopK's token id and compute confidence without a host round trip.
 bool FastllmCudaQwen4TopProbabilityFromTopK(const float *logits, float *output,
                                            int vocabulary, const float *top);
+// Convert resident FP8 embedding rows with the model's exact scaled CPU lookup table.
+bool FastllmCudaDecodeFp8Lookup(const uint8_t *input, float *output, int count, const float *lookup);
+struct FastllmPageTableEntry {
+    int *destination;
+    int value;
+};
+// The launch copies the host descriptors before returning.
+bool FastllmCudaWritePageTableEntries(const FastllmPageTableEntry *entries, int count);
+// Single-row paged QSA adds the FlashInfer indptrs to the same stable
+// graph input as the live length. Virtual pages are one compression group.
+struct FastllmQwen4PagedDecodeMeta {
+    static constexpr int words = 7;
+    // A physical pack of N needs (N+1) query offsets, (N+1) page offsets and N tail lengths.
+    static constexpr int batchStride = 5;
+    int32_t previous, rows, queries[2], pages[2], last;
+
+    static FastllmQwen4PagedDecodeMeta ForToken(int previous, int budget, int ratio) {
+        const int length = previous + 1;
+        const int tail = length % ratio;
+        const int pages = std::min(length / ratio, budget / ratio) + (tail != 0);
+        return {previous, 1, {0, 1}, {0, pages}, tail ? tail : ratio};
+    }
+};
+static_assert(sizeof(FastllmQwen4PagedDecodeMeta) == FastllmQwen4PagedDecodeMeta::words * sizeof(int32_t));
 // Independent request storage with packed projection rows. Device metadata is
-// [previous_length, valid_rows]; the second field is optional for ordinary decode.
+// [previous_length, valid_rows] (valid_rows is optional), or FastllmQwen4PagedDecodeMeta.
 struct FastllmCudaQwen4QSARequest {
     fastllm::Data *key, *value, *tailKeys, *tailPositions, *blocks;
     const fastllm::Data *positions, *meta;
@@ -861,7 +890,7 @@ bool FastllmCudaQwen4QSABatchGraph(
     const fastllm::Data &keyNorm, const fastllm::Data &indexQueryNorm,
     const fastllm::Data &indexKeyNorm, fastllm::Data &output,
     int heads, int keyHeads, int headDim, int indexHeads, int indexDim,
-    int ratio, int budget, int rotaryDim, float theta, float eps);
+    int ratio, int budget, int rotaryDim, float theta, float eps, fastllm::Data *pagedBatchMeta = nullptr);
 
 bool FastllmCudaQwen4QSASelect(const fastllm::Data &query,
                                const fastllm::Data &compressedKeys,
@@ -934,6 +963,9 @@ bool FastllmCudaQwen4KVAppend(
         fastllm::Data &keyCache, fastllm::Data &valueCache);
 // Token-major projections -> normalized/rotated head-major Q and strided KV
 // cache. Preserve the separate RMSNorm and RoPE rounding boundaries.
+bool FastllmCudaQwen4CompressPrefillGroups(const fastllm::Data &keys, const fastllm::Data &positions,
+    const fastllm::Data &norm, int ratio, int rotary, float eps, float theta, fastllm::Data &output);
+
 bool FastllmCudaQwen4AttentionPrepare(
         const fastllm::Data &qGate, const fastllm::Data &key,
         const fastllm::Data &value, const fastllm::Data &qNorm,
@@ -977,6 +1009,10 @@ bool FastllmCudaQwen4SparsePrefill(
     const fastllm::Data &value, const fastllm::Data &indices,
     fastllm::Data &output, int groups, float scale);
 
+bool FastllmCudaQwen4GatedSparsePrefill(
+    const fastllm::Data &query, const fastllm::Data &key, const fastllm::Data &value,
+    const fastllm::Data &indices, const fastllm::Data &gate, fastllm::Data &output, float scale);
+
 // Causal QSA indices are unique per row. Select the attention implementation
 // for the early queries independently of the enclosing projection/MoE batch.
 bool FastllmCudaQwen4CausalPrefill(
@@ -1001,6 +1037,9 @@ bool FastllmCudaQwen4PrepareSparseBatchGraph(
 bool FastllmCudaQwen4UnpackSparseBatch(
         const fastllm::Data &packedOutput, fastllm::Data &output,
         int rowStart, int rows);
+// One token per row, packed [1, requests, channels], independent FP32 histories.
+bool FastllmCudaCausalDepthwiseConv1DDecodeBatch(const fastllm::Data &input, const fastllm::Data &weight,
+        const std::vector<fastllm::Data *> &histories, fastllm::Data &output, int taps, bool silu);
 bool FastllmCudaCausalDepthwiseConv1DDecode(
         const fastllm::Data &input, const fastllm::Data &weight,
         fastllm::Data &state, fastllm::Data &output,
@@ -1048,6 +1087,8 @@ bool FastllmCudaQwen4GatedDeltaRuleDecodeOutputBatch(
 // FP16 sigmoid and FP16 multiply retain the same boundaries as the four
 // standard operations while sharing one launch. Unsupported layouts return
 // false without modifying output.
+bool FastllmCudaQwen4TryGdnChunkOutput(const fastllm::Data &core, const fastllm::Data &gate,
+        const fastllm::Data &weight, fastllm::Data &output, float eps);
 bool FastllmCudaQwen4GdnOutputGateExact(
         const fastllm::Data &input, const fastllm::Data &normWeight,
         const fastllm::Data &gate, fastllm::Data &output, float eps);

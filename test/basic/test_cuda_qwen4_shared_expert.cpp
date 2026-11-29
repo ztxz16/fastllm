@@ -1,4 +1,5 @@
 #include "fastllm.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "utils/utils.h"
 #include <cuda_runtime_api.h>
@@ -40,7 +41,7 @@ static void Equal(const Data &actual, const Data &expected, bool exact) {
                        cudaMemcpyDeviceToHost) == cudaSuccess, "read reference output");
     if (exact) {
         Require(std::memcmp(a.data(), b.data(), actual.GetBytes()) == 0,
-                "shared expert changed ordinary decode output bits");
+                "shared expert changed reference output bits");
     }
     for (size_t i = 0; i < a.size(); ++i) {
         Require(std::isfinite(a[i]) && std::isfinite(b[i]) &&
@@ -133,6 +134,118 @@ static void CheckFallbacks(int device) {
     output.isFake = false;
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+static void CheckSharedPrefill(int device, int rows, int width, int intermediate, int experts) {
+    Data input(FLOAT32), router(FLOAT16), up(FLOAT16), down(FLOAT16), gate(FLOAT16);
+    Init(input, {rows, width}, 1, device);
+    Init(router, {experts, width}, 3, device);
+    Init(up, {2 * intermediate, width}, 5, device);
+    Init(down, {width, intermediate}, 7, device);
+    Init(gate, {1, width}, 9, device);
+    Data logits, shared, upRef, hiddenRef, gateRef, sharedRef, logitsRef, bias;
+    auto workspace = [&](Data &d, int columns) {
+        d.Resize({rows, columns});
+        d.ToDevice(CUDA, {device}, false);
+        d.Allocate(false);
+    };
+    workspace(upRef, 2 * intermediate);
+    workspace(hiddenRef, intermediate);
+    workspace(gateRef, 1);
+    workspace(sharedRef, width);
+    workspace(logitsRef, experts);
+    Require(FastllmCudaMatMulFloat16(input, router, bias, logitsRef, rows, width, experts) &&
+            FastllmCudaMatMulFloat16(input, up, bias, upRef, rows, width, 2 * intermediate) &&
+            FastllmCudaSwiglu(upRef, hiddenRef) &&
+            FastllmCudaMatMulFloat16(hiddenRef, down, bias, sharedRef, rows, intermediate, width) &&
+            FastllmCudaMatMulFloat16(input, gate, bias, gateRef, rows, width, 1) &&
+            FastllmCudaSigmoidMulTo(sharedRef, gateRef), "shared prefill reference failed");
+    Require(qwen4::TryRouterSharedPrefill(input, router, up, down, gate, logits, shared),
+            "shared prefill rejected contiguous projections");
+    Equal(logits, logitsRef, true);
+    Equal(shared, sharedRef, true);
+    Data halfInput, referenceHalf;
+    ToDataType(input, referenceHalf, FLOAT16);
+    Require(qwen4::TryRouterSharedPrefill(input, router, up, down, gate, logits, shared, &halfInput) &&
+            halfInput.dims == input.dims && halfInput.dataType == FLOAT16, "shared prefill FP16 input reuse");
+    Equal(logits, logitsRef, true);
+    Equal(shared, sharedRef, true);
+    qwen4::SharedExpertTerms terms;
+    Data materialized;
+    Require(qwen4::TryRouterSharedPrefill(input, router, up, down, gate, logits, materialized, &halfInput, &terms),
+            "deferred shared gate declined");
+    Require(!materialized.cudaData, "deferred gate materialized before its consumer");
+    terms.Materialize(materialized);
+    Equal(materialized, sharedRef, true);
+    std::vector<uint16_t> actual(halfInput.Count(0)), expected(actual.size());
+    Require(cudaMemcpy(actual.data(), halfInput.cudaData, halfInput.GetBytes(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(expected.data(), referenceHalf.cudaData, referenceHalf.GetBytes(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+            actual == expected, "shared expert overwrote the routed FP16 input");
+    Require(!qwen4::TryRouterSharedPrefill(input, router, up, down, gate, logits, shared, &input),
+            "shared prefill accepted aliased FP16 workspace");
+    Require(!qwen4::TryRouterSharedPrefill(input, router, up, down, gate, shared, shared),
+            "shared prefill accepted aliased outputs");
+    Require(!qwen4::TryRouterSharedPrefill(input, router, up, down, gate, logits, input),
+            "shared prefill accepted an input as output");
+}
+
+// Batch and small-row dispatch must agree even when truncation splits a tie.
+static void CheckPrefillRouter(int device) {
+    constexpr int rows = 64, experts = 512, top = 10;
+    std::vector<float> values(rows * experts);
+    for (int row = 0; row < rows; ++row) {
+        for (int e = 0; e < experts; ++e) {
+            int col = (e * 59 + row) % experts;
+            values[row * experts + col] = row % 4 == 0 ? 0.f : e < row % 19 + 7 ? 5.f :
+                                           -float(e % (11 + row));
+        }
+    }
+    auto select = [&](int first, int count, bool normalize, int *ids, float *scores) {
+        auto start = values.begin() + first * experts;
+        Data input(FLOAT32, {count, experts}, std::vector<float>(start, start + count * experts));
+        input.ToDevice(CUDA, {device}, true);
+        Data index(INT32, {count, top}), score(FLOAT32, {count, top});
+        for (Data *out : {&index, &score}) {
+            out->ToDevice(CUDA, {device}, false);
+            out->Allocate(false);
+        }
+        Require(FastllmCudaFusedSoftmaxSelectExpert(input, nullptr, index, score, top, normalize, 1.75f),
+                "prefill softmax selector rejected inputs");
+        Require(cudaMemcpy(ids, index.cudaData, index.GetBytes(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(scores, score.cudaData, score.GetBytes(), cudaMemcpyDeviceToHost) == cudaSuccess,
+                "prefill router readback failed");
+    };
+    for (bool normalize : {false, true}) {
+        std::vector<int> ids(rows*top), expected(rows*top);
+        std::vector<float> scores(rows*top), reference(rows*top);
+        select(0, rows, normalize, ids.data(), scores.data());
+        for (int r = 0; r < rows; r += 16)
+            select(r, 16, normalize, expected.data()+r*top, reference.data()+r*top);
+        Require(ids == expected && scores == reference, "batched router changed expert order or score");
+    }
+}
+#endif
+
+static void CheckRowGate(int device) {
+    for (int width : {127, 128, 2560}) {
+        constexpr int rows = 35;
+        Data x(FLOAT32), ref(FLOAT32), gates(FLOAT32), expanded(FLOAT32);
+        Init(x, {rows, width}, 13, device);
+        Init(ref, {rows, width}, 13, device);
+        std::vector<float> g(rows), full(rows * width);
+        for (int r = 0; r < rows; ++r) {
+            g[r] = (r - rows / 2) * .73f;
+            std::fill_n(full.begin() + r * width, width, g[r]);
+        }
+        gates.CopyFrom(Data(FLOAT32, {rows, 1}, g));
+        expanded.CopyFrom(Data(FLOAT32, {rows, width}, full));
+        gates.ToDevice(CUDA, {device}, true);
+        expanded.ToDevice(CUDA, {device}, true);
+        Require(FastllmCudaSigmoidMulTo(x, gates) && FastllmCudaSigmoidMulTo(ref, expanded),
+                "broadcast sigmoid failed");
+        Equal(x, ref, true);
+    }
+}
+
 int main() {
     try {
         SetThreads(2);
@@ -148,6 +261,12 @@ int main() {
                 }
             }
             CheckFallbacks(device);
+            CheckRowGate(device);
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+            CheckSharedPrefill(device, 33, 128, 32, 160);
+            CheckSharedPrefill(device, 64, 2560, 320, 512);
+            CheckPrefillRouter(device);
+#endif
         }
         std::puts("ALL_PASS");
         return 0;

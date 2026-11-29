@@ -33,7 +33,7 @@ static void Case(int count,int heads){
     if(count>1){invalid=requests;invalid.back().state=invalid.front().state;Check(!FastllmCudaQwen4GatedDeltaRuleDecodeOutputBatch(invalid,log,bias,norm,keys,heads,1e-6f,1e-6f),"shared state accepted");}
     cudaGraph_t graph;cudaGraphExec_t exec;
     Cuda(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal));batch();Cuda(cudaStreamEndCapture(cudaStreamPerThread,&graph));
-    size_t nodes=0;Cuda(cudaGraphGetNodes(graph,nullptr,&nodes));Check(nodes==size_t((count+31)/32),"unexpected launch count");Cuda(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+    size_t nodes=0;Cuda(cudaGraphGetNodes(graph,nullptr,&nodes));Check((count <= 64 ? nodes == 1 : nodes < size_t(count)),"unexpected launch count");Cuda(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
     for(int step=0;step<3;++step){
         for(int i=0;i<count;++i){auto&r=*owned[i];Fill(r.q,step*73+i);Fill(r.a,step*79+i);Fill(r.b,step*83+i);Fill(r.g,step*89+i);
             Check(FastllmCudaQwen4GatedDeltaRuleDecodeOutput(r.q,r.a,r.b,log,bias,norm,r.g,r.referenceState,r.referenceOut,keys,heads,1e-6f,1e-6f,false),"reference rejected");}
@@ -43,4 +43,4 @@ static void Case(int count,int heads){
     Cuda(cudaGraphExecDestroy(exec));Cuda(cudaGraphDestroy(graph));
     printf("PASS requests=%d value_heads=%d nodes=%zu state/output bitwise after three changed-input replays\n",count,heads,nodes);fflush(stdout);
 }
-int main(int,char**){try{FastllmCudaSetDevice(0);for(int n:{1,2,3,4,7,33})Case(n,n<=4?48:6);return 0;}catch(const std::exception&e){fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
+int main(int,char**){try{FastllmCudaSetDevice(0);for(int n:{1,2,3,4,7,33,64,97})Case(n,n<=4?48:6);return 0;}catch(const std::exception&e){fprintf(stderr,"FAIL %s\n",e.what());return 1;}}

@@ -39,7 +39,72 @@ static void Case(int batch,int channels,int taps,DataType type,bool silu,bool in
  Check(maxL2<1e-5,"output L2");Cuda(cudaGraphExecDestroy(exec));Cuda(cudaGraphDestroy(graph));
  printf("PASS batch=%d channels=%d taps=%d type=%d silu=%d init=%d candidate=%s output_l2=%.9g history=exact\n",batch,channels,taps,int(type),int(silu),int(initialize),candidate,maxL2);fflush(stdout);
 }
+// Compare the packed graph to independent scalar updates on the same stream.
+// Reverse the history pointers to keep request ownership independent of row order.
+static void BatchedCase(int rows, int channels, int taps, DataType type, bool silu) {
+    Data input(type, {1, rows, channels}), weight(FLOAT32, {channels, taps});
+    Data output(FLOAT32, input.dims), reference(FLOAT32, input.dims);
+    Data state(FLOAT32, {rows, channels, taps}), referenceState(FLOAT32, state.dims);
+    for (auto *d : {&input, &weight, &output, &reference, &state, &referenceState}) Alloc(*d);
+    Fill(weight, 13, 3.f);
+    Fill(state, 47);
+    Cuda(cudaMemcpy(referenceState.cudaData, state.cudaData, state.GetBytes(), cudaMemcpyDeviceToDevice));
+    std::vector<Data> history(rows), refHistory(rows), inputs(rows), outputs(rows);
+    std::vector<Data*> histories;
+    for (int i = 0; i < rows; ++i) {
+        size_t offset = size_t(rows - 1 - i) * channels * taps * sizeof(float);
+        history[i].FakeFrom(state, offset);
+        history[i].Resize({1, channels, taps});
+        refHistory[i].FakeFrom(referenceState, offset);
+        refHistory[i].Resize(history[i].dims);
+        inputs[i].FakeFrom(input, size_t(i) * channels * input.unitSize);
+        inputs[i].Resize({1, channels, 1});
+        outputs[i].FakeFrom(reference, size_t(i) * channels * sizeof(float));
+        outputs[i].Resize({1, 1, channels});
+        histories.push_back(&history[i]);
+    }
+    if (rows > 1) {
+        auto invalid = histories;
+        invalid.back() = invalid.front();
+        Check(!FastllmCudaCausalDepthwiseConv1DDecodeBatch(input, weight, invalid, output, taps, silu),
+              "overlapping histories accepted");
+        Check(Bytes(state) == Bytes(referenceState), "rejected batch advanced a history");
+    }
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    Cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    Check(FastllmCudaCausalDepthwiseConv1DDecodeBatch(input, weight, histories, output, taps, silu),
+          "packed convolution rejected");
+    Cuda(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    size_t nodes = 0;
+    Cuda(cudaGraphGetNodes(graph, nullptr, &nodes));
+    Check(rows <= 64 ? nodes == 1 : nodes < size_t(rows), "convolution dispatched per request");
+    Cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    kernels::Bypass bypass;
+    double error = 0;
+    for (int step = 0; step < 3; ++step) {
+        Fill(input, 71 + step, 5.f);
+        for (int i = 0; i < rows; ++i)
+            Check(FastllmCudaCausalDepthwiseConv1DDecode(inputs[i], weight, refHistory[i],
+                      outputs[i], taps, silu, false), "scalar reference rejected");
+        Cuda(cudaGraphLaunch(exec, cudaStreamPerThread));
+        Cuda(cudaDeviceSynchronize());
+        Check(Bytes(state) == Bytes(referenceState), "packed history differs");
+        error = std::max(error, L2(output, reference));
+    }
+    Check(error < 1e-6, "packed convolution output differs");
+    Cuda(cudaGraphExecDestroy(exec));
+    Cuda(cudaGraphDestroy(graph));
+    printf("PASS packed requests=%d channels=%d taps=%d type=%d nodes=%zu output_l2=%.9g history=exact\n",
+           rows, channels, taps, int(type), nodes, error);
+}
 int main(int,char**){try{FastllmCudaSetDevice(0);
+ for(auto type:{FLOAT32,FLOAT16,BFLOAT16}) {
+    BatchedCase(1,17,1,type,false);
+    BatchedCase(7,129,3,type,true);
+    BatchedCase(64,641,4,type,true);
+    BatchedCase(257,17,7,type,true);
+ }
  for(auto type:{FLOAT32,FLOAT16,BFLOAT16})for(const char*candidate:{"cuda.conv.decode.vec4.block64","cuda.conv.decode.vec4.block128","cuda.conv.decode.vec4.block256"}){
   Case(1,10240,4,type,true,false,candidate);Case(2,10240,4,type,true,true,candidate);Case(4,10240,4,type,true,false,candidate);
   Case(7,129,4,type,false,true,candidate);Case(33,17,4,type,true,false,candidate);
