@@ -1,4 +1,5 @@
 #include "fastkv/fastkv.h"
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -100,7 +101,20 @@ int main(int argc, char **argv) {
             Check(metadata == Bytes{19} && sizes == std::vector<size_t>{123457,4099}, "wire descriptor"); return spans;
         };
         Message request; std::future<Message> future;
-        Check(client.TrySubmit(server.Address(), request, future, {}, {}, target), "submit");
+        std::promise<void> finishEntered, release;
+        auto enteredFuture = finishEntered.get_future();
+        auto releaseFuture = release.get_future();
+        Check(client.TrySubmit(server.Address(), request, future, {}, {}, target, {}, [&] {
+            unsigned char got[7]{};
+            host.Read(got, 8192, sizeof(got));
+            Check(std::equal(got, got + sizeof(got), bytes.begin()), "finish ran before transport writes");
+            finishEntered.set_value();
+            releaseFuture.wait();
+        }), "submit with private response staging");
+        bool ran = enteredFuture.wait_for(5s) == std::future_status::ready;
+        bool waiting = future.wait_for(0s) != std::future_status::ready;
+        release.set_value();
+        Check(ran && waiting, "response was published before private staging finished");
         auto reply = future.get();
         Check(reply.buffers.size() == 4, "target result must preserve spans");
         size_t at = 0;
@@ -116,6 +130,14 @@ int main(int argc, char **argv) {
         }), "bad submit");
         bool rejected = false; try { (void)failed.get(); } catch (const std::exception &) { rejected = true; }
         Check(rejected, "invalid target was accepted");
+        Message finishRequest; std::future<Message> failedFinish;
+        Check(client.TrySubmit(server.Address(), finishRequest, failedFinish, {}, {}, target, {}, [] {
+            throw std::runtime_error("private stage failed");
+        }), "submit failing finish");
+        rejected = false;
+        try { (void)failedFinish.get(); }
+        catch (const std::runtime_error &e) { rejected = std::string(e.what()) == "private stage failed"; }
+        Check(rejected, "private stage failure was not delivered to its request");
         Check(client.Call(server.Address(),{}).buffers.size() == 2, "default receive regressed");
         // Per-request maps must survive asynchronous submission independently
         // of the service default and other in-flight requests.

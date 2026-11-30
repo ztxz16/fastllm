@@ -255,6 +255,11 @@ class Service {
     bool TrySubmit(const std::string &peer, Message &request, std::future<Message> &result,
                    std::shared_ptr<Cancellation> cancellation = {}, std::shared_ptr<void> lifetime = {},
                    ReceiveTarget target = {}, ReceivePlacement placement = {});
+    // Finish private response storage on the receiving worker, after transport
+    // completion and before publishing the result. Exceptions fail this request.
+    bool TrySubmit(const std::string &peer, Message &request, std::future<Message> &result,
+                   std::shared_ptr<Cancellation> cancellation, std::shared_ptr<void> lifetime,
+                   ReceiveTarget target, ReceivePlacement placement, std::function<void()> finishReceive);
     Metrics Stats() const;
     static bool HasRdma();
     static bool HasCuda();

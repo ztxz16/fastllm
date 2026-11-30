@@ -284,6 +284,7 @@ struct Service::Impl {
         Message request;
         ReceiveTarget target;
         ReceivePlacement placement;
+        std::function<void()> finishReceive;
         std::future<Message> result;
         std::promise<Message> completion;
         std::string peer;
@@ -682,6 +683,7 @@ struct Service::Impl {
                     idleClients.emplace(c->peer, c->channel);
             }
             c->channel.reset();
+            if (c->finishReceive) c->finishReceive();
             c->completion.set_value(std::move(reply));
         } catch (...) { Fail(c, std::current_exception()); }
     }
@@ -866,6 +868,12 @@ std::future<Message> Service::Submit(const std::string &peer, Message m) {
 bool Service::TrySubmit(const std::string &peer, Message &request, std::future<Message> &result,
                         std::shared_ptr<Cancellation> cancellation, std::shared_ptr<void> lifetime, ReceiveTarget target,
                         ReceivePlacement placement) {
+    return TrySubmit(peer, request, result, std::move(cancellation), std::move(lifetime),
+                     std::move(target), std::move(placement), {});
+}
+bool Service::TrySubmit(const std::string &peer, Message &request, std::future<Message> &result,
+                        std::shared_ptr<Cancellation> cancellation, std::shared_ptr<void> lifetime,
+                        ReceiveTarget target, ReceivePlacement placement, std::function<void()> finishReceive) {
     Require(!impl->stopped, "FastKV: service stopped");
     Require(!result.valid(), "FastKV: result already holds a submission");
     std::shared_ptr<void> slot;
@@ -876,6 +884,7 @@ bool Service::TrySubmit(const std::string &peer, Message &request, std::future<M
     c->lifetime = std::move(lifetime);
     c->target = std::move(target);
     c->placement = std::move(placement);
+    c->finishReceive = std::move(finishReceive);
     c->peer = peer;
     auto future = c->completion.get_future();
     {
