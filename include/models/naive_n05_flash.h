@@ -614,7 +614,7 @@ namespace fastllm {
             std::function<void()> *collect = nullptr);
         int FinishDraftRound(DraftRound &round, Data &logits, TargetCapture &capture,
                              std::vector<std::pair<Data, Data>> &kv);
-        static bool DeviceContinuationEnabled();
+        bool DeviceContinuationEnabled() const;
         struct SubmittedDraftBatch;
         struct QueuedVerification;
         std::mutex queuedVerificationMutex;

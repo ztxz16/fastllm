@@ -23,7 +23,7 @@ std::shared_ptr<NaiveN05FlashModel::TPDecodeState> NaiveN05FlashModel::SelectAtt
     // Leave room on each owner for handoffs arriving during verification. The
     // continuation replays this collective layout before the next roster is known.
     if (!serving.preparing && serving.verifyWidth && verifiedResultConsumer && IsPDDecode() &&
-        DeviceContinuationEnabled() && peak >= 16 && !serving.batchBuckets.empty() &&
+        peak >= 16 && !serving.batchBuckets.empty() &&
         requested <= serving.batchBuckets.back()) {
         requested += std::min(4 * attentionDP, serving.batchBuckets.back() - requested);
         longest += std::min(2 * serving.verifyWidth, max_positions - longest);

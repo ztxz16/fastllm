@@ -2904,7 +2904,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
             }
             // The FC output is dead after hidden norm, and its stream orders
             // that read before this descriptor upload. No extra GPU workspace.
-            if (masked && DeviceContinuationEnabled() && verifiedResultConsumer) {
+            if (masked && verifiedResultConsumer) {
                 const size_t bytes = slots.size() * sizeof(slots.front());
                 masked = bytes && ws.projected.GetBytes() >= bytes &&
                     FastllmCudaUploadHostSnapshot(ws.projected.cudaData, slots.data(), bytes);
@@ -2949,7 +2949,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                 output[b * rows + keep] = (int)((float *)top.cpuData)[(b * rows + keep) * 2];
             }
         } else if (masked) {
-            if (DeviceContinuationEnabled() && count == int(rounds.size()) && verifiedResultConsumer) {
+            if (count == int(rounds.size()) && verifiedResultConsumer) {
                 write.submit = [&](const int *prefix, const int *output) {
                     for (auto *r : rounds) r->targetPayloadWritten = write.targetGraph != nullptr;
                     if (SubmitAcceptedDraftBody(rounds, rank, write.slots, prefix, output, rows, vocab))
@@ -3175,7 +3175,7 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
 std::vector<int> NaiveN05FlashModel::ReceiveDraftBatch(const std::shared_ptr<SubmittedDraftBatch> &ticket) {
     // The target is in flight. Retire the preceding ticket and prepare PD arrivals
     // while the device executes; input descriptors remain immutable until collection.
-    if (verifiedResultConsumer && DeviceContinuationEnabled()) {
+    if (verifiedResultConsumer) {
 #ifdef USE_CUDA
         // Sampling stays on the original producer, including rank zero's CUDA
         // stream and RNG. Only prior output and private PD receivers use the
@@ -3390,7 +3390,7 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
         [](const auto &owner) { return owner->pending.empty(); });
     auto &selected = state->selected;
     std::vector<int> limits, acceptedCaps;
-    const bool padOutputTails = DeviceContinuationEnabled() && verifiedResultConsumer && IsPDDecode() &&
+    const bool padOutputTails = verifiedResultConsumer && IsPDDecode() &&
         !saveHistoryChat && !HasPDResidentPrefixCache();
     // Requests drain one token per scheduler turn but accept different amounts
     // per round. Allow one batch worth of bounded lookahead to absorb that
@@ -3481,7 +3481,7 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
     capture.verifying = capture.borrowOutputs = true;
     capture.selection = &selection;
 #ifdef USE_CUDA
-    if (DeviceContinuationEnabled() && fullBatch && verifiedResultConsumer &&
+    if (fullBatch && verifiedResultConsumer &&
         AdoptContinuedVerification(rounds, caches, capture)) {
         state->inFlight = true;
         lengths.assign(rounds.size(), verifyRows);
@@ -3608,7 +3608,7 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
         // Draft DP established peer access for this device domain. Target DP
         // consumes global scheduler order even when owners are interleaved.
         if (proposals.rows.size() != rounds.size()) proposals.rows.clear();
-        if (DeviceContinuationEnabled() && verifiedResultConsumer && proposals.rows.size() == rounds.size()) {
+        if (verifiedResultConsumer && proposals.rows.size() == rounds.size()) {
             std::set<void *> ready;
             for (size_t i = 0; i < rounds.size(); ++i) {
                 const auto &r = *rounds[i];
@@ -3649,12 +3649,10 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
     std::vector<std::pair<Data, Data>> unused;
     auto &logits = state->logits;
     if (earlyVerified) {
-        if (verifiedResultConsumer && !DeviceContinuationEnabled()) (*verifiedResultConsumer)();
         JoinDraftVerification(capture);
         logits.FakeFrom(earlyLogits, 0); logits.Resize(earlyLogits.dims);
     } else {
         logits = RunDraftTarget(input, positions, unused, requests.configs.front(), capture, &requests);
-        if (verifiedResultConsumer && !DeviceContinuationEnabled()) (*verifiedResultConsumer)();
     }
     if (requests.proposals) requests.proposals->materialize();
     // Target submission consumed all temporary input descriptors. Only the
@@ -3668,7 +3666,7 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
         ticket = std::move(state);
         return {};
     }
-    if (verifiedResultConsumer && DeviceContinuationEnabled()) (*verifiedResultConsumer)();
+    if (verifiedResultConsumer) (*verifiedResultConsumer)();
     result = CollectDraftBatch(*state);
     for (int i = 0; i < batch; ++i) if (result[i] < 0) result[i] = single(i);
     return result;
@@ -3689,7 +3687,7 @@ void NaiveN05FlashModel::AcceptSubmittedDraftBatch(SubmittedDraftBatch &state) {
             auto &r = *rounds[i];
             if (!r.greedy && r.samplingRank >= 0 && r.samplingRank == r.context.deviceRank &&
                 feature.data && ((feature.targetCommit && feature.targetRows > kFastllmMtpSmallRejectionMaxBatch) ||
-                    (DeviceContinuationEnabled() && verifiedResultConsumer && !feature.targetCommit)) &&
+                    (verifiedResultConsumer && !feature.targetCommit)) &&
                 r.oldLength == r.context.committed && feature.device == tpDevices.at(r.samplingRank)) {
                 r.feature = feature;
                 r.bodyOwnerKey = caches[selected[i]];

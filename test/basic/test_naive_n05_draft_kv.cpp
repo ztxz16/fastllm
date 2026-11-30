@@ -171,14 +171,12 @@ static void CheckSlidingCommit() {
     }
     Check(moved && wraps >= 2, "sliding commit did not cross two physical boundaries");
     void *base = actual->kvBacking[0].first.cudaData;
-    if (const char *enabled = std::getenv("FASTLLM_DSPARK_DEVICE_CONTINUATION"); enabled && std::string(enabled) == "1") {
-        actual->retiringReaders.store(1);
-        auto fresh = model.Reuse(actual);
-        Check(fresh->kv.empty() && !actual->kv.empty(), "outstanding GPU reader lost its draft KV");
-        actual->retiringReaders.store(0);
-        actual = model.Reuse(fresh);
-        Check(!actual->kv.empty() && actual->kv.front().first.cudaData == base, "retired draft KV was not recycled");
-    }
+    actual->retiringReaders.store(1);
+    auto fresh = model.Reuse(actual);
+    Check(fresh->kv.empty() && !actual->kv.empty(), "outstanding GPU reader lost its draft KV");
+    actual->retiringReaders.store(0);
+    actual = model.Reuse(fresh);
+    Check(!actual->kv.empty() && actual->kv.front().first.cudaData == base, "retired draft KV was not recycled");
     auto reused = model.Reuse(actual);
     Check(actual->kv.empty() && reused->kv[0].first.cudaData == base && !reused->kv[0].first.cudaDataBorrowed &&
         reused->kv[0].first.dims[1] == 0, "recycled request lost its KV allocation");

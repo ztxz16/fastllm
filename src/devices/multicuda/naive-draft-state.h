@@ -598,8 +598,8 @@ struct NaiveN05FlashModel::DraftRound {
         int remaining = std::min(model.draftTokens,model.max_positions-committed-1);
         if (config.output_token_limit > 0)
             remaining = std::min(remaining,config.output_token_limit-(committed-config.input_token_length)-1);
-        if (remaining < model.draftTokens && !(remaining >= 0 && model.DeviceContinuationEnabled() &&
-            model.verifiedResultConsumer && model.IsPDDecode() && !model.saveHistoryChat &&
+        if (remaining < model.draftTokens && !(remaining >= 0 && model.verifiedResultConsumer &&
+            model.IsPDDecode() && !model.saveHistoryChat &&
             !model.HasPDResidentPrefixCache() && model.max_positions - committed - 1 >= model.draftTokens))
             return -1;
         auto terminal = [&](int token) {

@@ -1349,7 +1349,7 @@ bool NaiveN05FlashModel::AdoptContinuedVerification(const std::vector<std::uniqu
 
 void NaiveN05FlashModel::DrainContinuedVerification(const Data *key) {
 #ifdef USE_CUDA
-    if (!DeviceContinuationEnabled()) return;
+    // An already submitted GPU read must drain even if graph mode was disabled.
     std::lock_guard<std::mutex> lock(queuedVerificationMutex);
     if (key) {
         auto it = retiringVerificationReads.find(key);
@@ -1431,7 +1431,6 @@ bool NaiveN05FlashModel::RetireVerifiedWindow(ResponseContext &context) {
 
 void NaiveN05FlashModel::FinishVerificationRetirements() {
 #ifdef USE_CUDA
-    if (!DeviceContinuationEnabled()) return;
     DrainContinuedVerification();
     std::lock_guard<std::mutex> guard(queuedVerificationMutex);
     for (const auto &item : retiringVerificationReads) FastllmCudaEventSynchronize(item.second.get());
@@ -1613,7 +1612,7 @@ bool NaiveN05FlashModel::AcceptDraftOnOwners(std::vector<std::unique_ptr<DraftRo
             else if (capture && rounds.size() == 1)
                 for (void *event : capture->outputReady) FastllmCudaCurrentThreadStreamWaitEvent(event);
             PrepareDraftAcceptanceLocal(groups[rank], local, rank, nullptr, nullptr,
-                DeviceContinuationEnabled() && verifiedResultConsumer ? &collect[rank] : nullptr);
+                verifiedResultConsumer ? &collect[rank] : nullptr);
             if (!collect[rank]) {
                 finishOwner(rank);
                 return;
@@ -1644,7 +1643,7 @@ bool NaiveN05FlashModel::AcceptDraftOnOwners(std::vector<std::unique_ptr<DraftRo
                 }
                 const bool partial = appended || available != int(rounds.size()) ||
                     std::any_of(projected.begin(), projected.end(), [](const auto &rows) { return rows.empty(); });
-                if (!available || (partial && (!DeviceContinuationEnabled() || !verifiedResultConsumer))) return;
+                if (!available || (partial && !verifiedResultConsumer)) return;
                 if (partial) {
                     int offset = 0;
                     for (auto &rankRows : projected) for (int &row : rankRows) row = offset++;
@@ -1670,7 +1669,7 @@ bool NaiveN05FlashModel::AcceptDraftOnOwners(std::vector<std::unique_ptr<DraftRo
                     draftTP->Run([&](int rank) {
                         auto &output = draftSamplingRanks[rank]->sampling.verifyProposal;
                         const auto &selectedOwner = projected[rank];
-                        if (selectedOwner.empty() || (DeviceContinuationEnabled() && verifiedResultConsumer &&
+                        if (selectedOwner.empty() || (verifiedResultConsumer &&
                             !groups[rank].front()->submittedBody && std::any_of(groups[rank].begin(), groups[rank].end(),
                                 [](const auto *r) { return r->maxAccepted < r->limit; }))) return;
                         const int rows = selectedOwner.size() * draftTokens;
@@ -1757,7 +1756,7 @@ bool NaiveN05FlashModel::AcceptDraftOnOwners(std::vector<std::unique_ptr<DraftRo
                     });
                     draftBatchStorage->gatheredHeadBuffers = std::move(buffers);
                     draftBatchStorage->projectedHeadRows = std::move(projected);
-                    if ((!partial || appended) && capture && DeviceContinuationEnabled() && verifiedResultConsumer &&
+                    if ((!partial || appended) && capture && verifiedResultConsumer &&
                         std::all_of(collect.begin(), collect.end(), [](const auto &f) { return bool(f); }))
                         QueueContinuedVerification(rounds, *capture);
                 } catch (...) {
@@ -1800,7 +1799,7 @@ void NaiveN05FlashModel::JoinDraftHeadLookahead() {
 
 bool NaiveN05FlashModel::TargetWaitsForDraftOnDevice(const TargetCapture *capture, const TargetBatch *batch) {
 #ifdef USE_CUDA
-    if (!DeviceContinuationEnabled() || !verifiedResultConsumer || !capture || !capture->verifying ||
+    if (!verifiedResultConsumer || !capture || !capture->verifying ||
         !batch || !batch->proposals || batch->proposals->ready.empty() ||
         batch->proposals->rows.size() != size_t(batch->Size()) || !draftBatchStorage ||
         !draftTP || !draftTP->dataParallel || draftTP->devices != tpDevices || draftExperts) return false;
@@ -2360,7 +2359,7 @@ bool NaiveN05FlashModel::RunLayerDraftBatch(const std::vector<int> &anchors,
                 else ready = false;
             }
             const auto &previous = draftBatchStorage->projectedHeadRows;
-            if ((!ready || previous != rankRequests) && DeviceContinuationEnabled() && verifiedResultConsumer && headShards &&
+            if ((!ready || previous != rankRequests) && verifiedResultConsumer && headShards &&
                 !headShards->ownerLogits && previous.size() == size_t(ranks) && !reserveRows) {
                 retained.assign(batch, -1);
                 std::vector<const void *> gathered(ranks);
@@ -2400,7 +2399,7 @@ bool NaiveN05FlashModel::RunLayerDraftBatch(const std::vector<int> &anchors,
                 draftBatchStorage->projectedHeadRows.clear();
                 headRepaired = true;
             } else draftBatchStorage->DrainProjectedHead();
-            if (DeviceContinuationEnabled() && !ready && headShards && verifiedResultConsumer && !draftExperts && !reserveRows) {
+            if (!ready && headShards && verifiedResultConsumer && !draftExperts && !reserveRows) {
                 draftTP->Run([&](int rank) {
                     if (done[rank] || rankRequests[rank].empty()) return;
                     auto &queued = draftBatchStorage->tpRanks[rank]->ownerReplay;

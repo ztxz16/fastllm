@@ -941,6 +941,16 @@ context shared memory 中，复用原 lane 工作区。每请求的接受长度�
 这些分派不新增 GPU 工作区、权重副本或环境变量。测试覆盖独立请求、
 尾块、32 行边界、较大行数、动态长度、KV/page 换绑及并行 CUDA Graph；
 DSA 另检查 64K 容量仍可使用原融合路径。
+### DSpark 解码重叠
+
+Naive DSpark 使用 CUDA Graph、attention DP 大于 1 且草稿置信阈值为 0 时，默认开启解码重叠。
+当至少两个解码请求满足调度条件时，GPU 会将验证得到的 token 和长度传给下一轮草稿。
+仅做 prefill 的服务和不满足条件的请求沿用普通调度。可在启动前设置
+`FASTLLM_DSPARK_DECODE_OVERLAP=0` 关闭重叠。
+
+`FASTLLM_NAIVE_ALL_SPECULATIVE_GRAPH_BATCHES=1` 可单独启用逐 batch 抓图。
+它会增加预热时间和显存占用，解码重叠也可使用默认的稀疏图档位。
+
 ### DSpark 工具约束采样图
 
 CUDA 的非贪婪 DSpark 采样支持 MiMo 工具语法约束，无需额外开关。

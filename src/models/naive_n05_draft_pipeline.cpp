@@ -12,22 +12,22 @@
 
 namespace fastllm {
 
-bool NaiveN05FlashModel::DeviceContinuationEnabled() {
+bool NaiveN05FlashModel::DeviceContinuationEnabled() const {
+#ifdef USE_CUDA
     static const bool enabled = [] {
-        const char *value = std::getenv("FASTLLM_DSPARK_DEVICE_CONTINUATION");
-        return value && std::string(value) == "1";
+        const char *value = std::getenv("FASTLLM_DSPARK_DECODE_OVERLAP");
+        return !value || std::string(value) == "1";
     }();
-    return enabled;
+    return enabled && draftEnabled && !pdPrefillOnly && attentionDP > 1 &&
+        draftConfidenceThreshold == 0 && GetFastllmEnv().cudaGraph;
+#else
+    return false;
+#endif
 }
 
 int NaiveN05FlashModel::VerifiedDecodeWidth() const {
 #ifdef USE_CUDA
-    static const bool enabled = [] {
-        const char *value = std::getenv("FASTLLM_DSPARK_DECODE_OVERLAP");
-        return value && std::string(value) == "1";
-    }();
-    if (enabled && draftEnabled && attentionDP > 1 && GetFastllmEnv().cudaGraph &&
-        draftConfidenceThreshold == 0 && tpServingState && !isIntermediateChunkedPrefill)
+    if (DeviceContinuationEnabled() && tpServingState && !isIntermediateChunkedPrefill)
         return draftTokens + 1;
 #endif
     return 0;
@@ -39,6 +39,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
     // A warm decode row has stable KV ownership until this scheduler publishes
     // its terminal status. Prefill, first handoff, history-dependent sampling and
     // special output modes retain the normal scheduler's admission/commit path.
+    // Only this scheduler installs verifiedResultConsumer, after checking overlap eligibility.
     const int width = VerifiedDecodeWidth();
     if (!width || contexts.size() < 2) return false;
     const bool prepareReceives = IsPDDecode() && attentionParallel && !sparseKv && !tpPagedCaches.empty();
@@ -149,12 +150,11 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
         NotifyResponseReady();
     };
 
-    const bool privateRoster = DeviceContinuationEnabled() && prepareReceives &&
+    const bool privateRoster = prepareReceives &&
         AttentionTPSize() == 1 && !HasPDResidentPrefixCache();
     if (hasTransfer && !privateRoster) budget = std::min(budget, 16LL * width);
     int lastPrivateReceive = -1;
     int lastPrivateSubmission = -1;
-    static const bool traceScheduler = std::getenv("FASTLLM_DSPARK_TRACE_SCHEDULER") != nullptr;
     bool running = !isFree;
     auto observedGeneration = responseContextDict.nextGeneration;
     lock.unlock();
@@ -187,7 +187,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
     try {
         for (;;) {
             Ticket &previous = tickets[1 - slot], &result = tickets[slot];
-            const char *schedulerReason = nullptr;
+            bool needsScheduler = false;
             bool stagedDuringVerify = false, haveRoster = false, retirePendingAbort = false;
             std::vector<char> aborted;
             std::vector<ResponseContext *> available;
@@ -246,10 +246,10 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                                 retirePendingAbort = true;
                                 continue;
                             }
-                            if (c->isAbort && DeviceContinuationEnabled() && !c->HasPendingPD() &&
+                            if (c->isAbort && !c->HasPendingPD() &&
                                 !HasPDResidentPrefixCache()) continue;
                             if (c->isAbort || (c->generation > observedGeneration && !c->HasPendingPD())) {
-                                schedulerReason = "abort or non-PD arrival";
+                                needsScheduler = true;
                                 continue;
                             }
                             if (!c->HasPendingPD()) continue;
@@ -258,7 +258,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                                 PreparePendingPD(c);
                             if (c->isEnding || (privateRoster && !c->NeedsPDSubmission() &&
                                 !c->IsPDTransferPending() && !CanStageNextVerify(*c) &&
-                                !std::binary_search(staged.begin(), staged.end(), entry.first))) schedulerReason = "receive needs general import";
+                                !std::binary_search(staged.begin(), staged.end(), entry.first))) needsScheduler = true;
                         }
                         hasTransfer = pending;
                     };
@@ -283,7 +283,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                             // A first token can finish this request before any target uses its
                             // slot. Its normal retirement leaves the running cohort intact.
                             OnResponseContextFinished(ctx);
-                        } else if (!canJoin(*ctx)) schedulerReason = "ineligible published arrival";
+                        } else if (!canJoin(*ctx)) needsScheduler = true;
                         else {
                             noteOwner(*ctx);
                             admitted.emplace_back(handle, ctx->generation);
@@ -301,7 +301,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                         for (const auto &[handle, gen] : items) {
                             auto it = responseContextDict.dicts.find(handle);
                             if (it == responseContextDict.dicts.end() || it->second->generation != gen) continue;
-                            if (it->second->isEnding || it->second->isAbort) schedulerReason = "cancelled admitted arrival";
+                            if (it->second->isEnding || it->second->isAbort) needsScheduler = true;
                             else available.push_back(it->second);
                         }
                     };
@@ -345,19 +345,18 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                 throw std::runtime_error("DSpark verification returned an incomplete batch.");
             result.grammarState.resize(active.size());
             size_t live = 0;
-            bool retired = false, sawAbort = false;
+            bool sawAbort = false;
             std::unordered_set<ResponseContext *> cancelled;
             vacated.clear();
             for (size_t row = 0; row < active.size(); ++row) {
                 auto *ctx = active[row];
                 if (haveRoster ? aborted[row] : ctx->isAbort) {
-                    if (DeviceContinuationEnabled() && !ctx->HasPendingPD() && !HasPDResidentPrefixCache())
+                    if (!ctx->HasPendingPD() && !HasPDResidentPrefixCache())
                         cancelled.insert(ctx);
                     else sawAbort = true;
                     result.owners[row] = nullptr;
                     active[row] = nullptr;
                     vacated.push_back(row);
-                    retired = true;
                     continue;
                 }
                 const auto &tail = result.suffix[row];
@@ -374,7 +373,6 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                     result.owners[row] = nullptr;
                     active[row] = nullptr;
                     vacated.push_back(row);
-                    retired = true;
                     continue;
                 }
                 if (cfg.tool_call_grammar) {
@@ -424,13 +422,13 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                 }
             };
             budget -= width;
-            if (retired) NotifyResponseReady();
+            if (!vacated.empty()) NotifyResponseReady();
             if (!haveRoster && prepareReceives && responseContextDict.nextGeneration != observedGeneration) {
                 for (const auto &entry : responseContextDict.dicts) {
                     const auto *ctx = entry.second;
                     if (ctx->isEnding || ctx->generation <= observedGeneration) continue;
                     if (privateRoster && CanRetireAbortedPDReceive(*ctx)) retirePendingAbort = true;
-                    else if (ctx->isAbort || !ctx->HasPendingPD()) schedulerReason = "arrival without private roster";
+                    else if (ctx->isAbort || !ctx->HasPendingPD()) needsScheduler = true;
                     else hasTransfer = true;
                 }
                 observedGeneration = responseContextDict.nextGeneration;
@@ -449,10 +447,10 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
             // arrival goes into the first unsubmitted batch, with all survivors.
             // A waiting arrival prevents submitting a second generation ahead.
             std::set<const Data *> queuedArrivals;
-            const bool alreadySubmitted = DeviceContinuationEnabled() && HasQueuedVerification(queuedArrivals);
+            const bool alreadySubmitted = HasQueuedVerification(queuedArrivals);
             if (haveRoster) for (auto *ctx : available) {
                 if (alreadySubmitted && !queuedArrivals.count(&ctx->pastKeyValues.front().first)) continue;
-                if (active.size() == capacity) { schedulerReason = "full roster"; break; }
+                if (active.size() == capacity) { needsScheduler = true; break; }
                 appendRow(ctx);
             }
             if (!alreadySubmitted && !haveRoster) for (const auto &[handle, generation] : pendingAdmission) {
@@ -460,7 +458,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                 if (it == responseContextDict.dicts.end() || it->second->generation != generation) continue;
                 auto *ctx = it->second;
                 if (ctx->isEnding || ctx->isAbort || active.size() == capacity) {
-                    schedulerReason = "ineligible deferred arrival";
+                    needsScheduler = true;
                     continue;
                 }
                 appendRow(ctx);
@@ -485,7 +483,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                         [&](const auto &a) { return queuedArrivals.count(&a.cache->front().first); }), rows.end());
                 }
             }
-            if (!haveRoster && hasTransfer && !isFree && !sawAbort && budget >= width && !schedulerReason) {
+            if (!haveRoster && hasTransfer && !isFree && !sawAbort && budget >= width && !needsScheduler) {
                 forward.unlock();
                 ReapPDReceivers();
                 for (auto &entry : responseContextDict.dicts) {
@@ -501,11 +499,11 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                         continue;
                     }
                     if (ctx->isAbort) {
-                        schedulerReason = "cancelled general arrival";
+                        needsScheduler = true;
                         break;
                     }
                     if (!PollPendingPD(ctx, totalLimit) || ctx->isEnding || !canJoin(*ctx)) {
-                        schedulerReason = "general import or eligibility";
+                        needsScheduler = true;
                         break;
                     }
                     if (alreadySubmitted) pendingAdmission.emplace_back(entry.first, ctx->generation);
@@ -514,8 +512,8 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                 forward.lock();
             }
             const bool continueChain = running && active.size() >= 2 && budget >= width && !sawAbort &&
-                !schedulerReason && (haveRoster || responseContextDict.nextGeneration == observedGeneration);
-            if (DeviceContinuationEnabled() && prepareReceives && continueChain) {
+                !needsScheduler && (haveRoster || responseContextDict.nextGeneration == observedGeneration);
+            if (prepareReceives && continueChain) {
                 // Membership is authoritative here, including this turn's new PD
                 // rows. Submit their single combined target before processing client
                 // output or statistics. Receive it on the next scheduler iteration.
@@ -554,13 +552,6 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                 }
             }
             if (!continueChain) {
-                if (traceScheduler) {
-                    const auto stamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::system_clock::now().time_since_epoch()).count();
-                    fprintf(stderr, "[DSpark scheduler] %lld live=%zu budget=%lld generation_changed=%d abort=%d reason=%s\n",
-                        (long long)stamp, active.size(), budget, int(responseContextDict.nextGeneration != observedGeneration),
-                        int(sawAbort), schedulerReason ? schedulerReason : "chain boundary");
-                }
                 // A saturated receiver or an uncalled continuation must get a full
                 // admission pass even if warm decoders could start another chain.
                 pollPDBeforeVerifiedDecode = hasTransfer || responseContextDict.nextGeneration != observedGeneration;

@@ -172,7 +172,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
     const bool sameRequests = compatiblePlan && matchesPlan();
     std::vector<int> continuationReserve;
     const std::vector<int> *reserveCounts = state.verifyLengths;
-    if (ownedVerify && DeviceContinuationEnabled() && verifiedResultConsumer && IsPDDecode() &&
+    if (ownedVerify && verifiedResultConsumer && IsPDDecode() &&
         !saveHistoryChat && !sparseKv && AttentionTPSize() == 1) {
         continuationReserve = *state.verifyLengths;
         for (int seq = 0; seq < liveRows; ++seq) {
