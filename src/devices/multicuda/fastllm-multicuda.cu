@@ -1998,91 +1998,60 @@ bool PlaceMultiCudaWeightOnDevice(fastllm::Data &weight, std::vector <int> &mult
 }
 
 bool SplitMultiCudaWeight1D(fastllm::Data &bias, std::vector <int> &multiCudaCurrentDevices, DivisionScheme divisionScheme) {
-    int deviceNum = multiCudaCurrentDevices.size();
-    int rootDevice = deviceNum > 0 ? multiCudaCurrentDevices[0] : 0;
-    if (bias.dims.size() > 0 &&
-        (bias.dataDevice != fastllm::DataDevice::CUDA || bias.cudaData == nullptr ||
-         bias.dataDeviceIds.size() == 0 || bias.dataDeviceIds[0] != rootDevice)) {
-        bias.ToDevice(fastllm::DataDevice::CUDA, {rootDevice}, true);
+    if (bias.multiDeviceData) return true;
+    if (bias.dims.size() != 1 || multiCudaCurrentDevices.empty() || bias.unitSizeDiv != 1)
+        return false;
+    const int root = multiCudaCurrentDevices.front();
+    for (int device : multiCudaCurrentDevices) {
+        for (const auto &range : divisionScheme[device]) {
+            if (range.first < 0 || range.second < range.first || range.second > bias.dims[0])
+                return false;
+        }
     }
-    for (int i = 0; i < deviceNum; i++) {
-        if (specialDeviceIds.find(multiCudaCurrentDevices[i]) == specialDeviceIds.end()) {
-            cudaSetDevice(multiCudaCurrentDevices[i]);
-        } 
-        for (int j = 0; j < deviceNum; j++) {
-            if (i != j) {
-                if (specialDeviceIds.find(multiCudaCurrentDevices[j]) == specialDeviceIds.end()) {
-                    int canPeerAccess = 0;
-                    cudaError_t peerState = cudaDeviceCanAccessPeer(&canPeerAccess,
-                                                                    multiCudaCurrentDevices[i],
-                                                                    multiCudaCurrentDevices[j]);
-                    if (peerState == cudaSuccess && canPeerAccess) {
-                        peerState = cudaDeviceEnablePeerAccess(multiCudaCurrentDevices[j], 0);
-                        if (peerState == cudaErrorPeerAccessAlreadyEnabled) {
-                            cudaGetLastError();
-                        }
-                    }
+    const int previous = FastllmCudaGetDevice();
+    bias.ToDevice(fastllm::DataDevice::CUDA, {root}, true);
+    FastllmCudaSetDevice(root);
+    // Snapshot the small 1D weight before switching devices. Peer copies on
+    // different device streams must not race reuse of a pooled staging buffer.
+    std::vector<uint8_t> source(bias.GetBytes());
+    if (!source.empty())
+        FastllmCudaCopyFromDeviceToHost(source.data(), bias.cudaData, source.size());
+    std::map<int, std::unique_ptr<fastllm::Data>> shards;
+    for (int device : multiCudaCurrentDevices) {
+        int mallocType = 0;
+        std::string specialId;
+        SwitchDeviceAndGetInfos(device, specialId, mallocType);
+        const auto &ranges = divisionScheme[device];
+        int length = 0;
+        for (const auto &range : ranges) length += range.second - range.first;
+        auto shard = std::make_unique<fastllm::Data>(bias.dataType, std::vector<int>{length});
+        shard->dataDevice = mallocType == 0 ? fastllm::DataDevice::CPU : fastllm::DataDevice::CUDA;
+        shard->dataDeviceIds = {device};
+        shard->name = bias.name;
+        shard->isModelWeight = bias.isModelWeight;
+        shard->Allocate();
+        size_t offset = 0;
+        for (const auto &range : ranges) {
+            const size_t bytes = size_t(range.second - range.first) * bias.unitSize;
+            if (!bytes) continue;
+            const auto *src = source.data() + size_t(range.first) * bias.unitSize;
+            if (mallocType == 0) {
+                std::memcpy(shard->cpuData + offset, src, bytes);
+            } else {
+                auto state = cudaMemcpy(static_cast<uint8_t *>(shard->cudaData) + offset, src, bytes, cudaMemcpyHostToDevice);
+                if (state != cudaSuccess) {
+                    FastllmCudaSetDevice(previous);
+                    checkCudaErrors("Error: CUDA error when splitting a 1D weight!", state);
+                    return false;
                 }
             }
+            offset += bytes;
         }
+        shards[device] = std::move(shard);
     }
-    cudaSetDevice(0);
-
-    if (bias.multiDeviceData) {
-        return true;
-    }
+    FastllmCudaSetDevice(previous);
+    for (auto &entry : shards) bias.multiDeviceDatas[entry.first] = entry.second.release();
     bias.multiDeviceData = true;
-    int k = bias.dims[0];
-    cudaError_t state = cudaSuccess;
-    float *cudaBiasData = (float*)FastllmCudaMalloc(k * sizeof(float));
-    if (bias.dims.size() > 0) {
-        state = cudaMemcpy(cudaBiasData, (uint8_t *) bias.cudaData, k * sizeof(float), cudaMemcpyDeviceToDevice);
-    } else {
-        state = cudaMemset(cudaBiasData, 0, k * sizeof(float));
-    }
-        
-    for (int i = 0; i < multiCudaCurrentDevices.size(); i++) {
-        int deviceId = multiCudaCurrentDevices[i], mallocType = 0;
-        std::string specialId = "";
-        SwitchDeviceAndGetInfos(deviceId, specialId, mallocType);
-        fastllm::DataDevice dataDevice = (mallocType == 0 ? fastllm::DataDevice::CPU :fastllm::DataDevice::CUDA);
-
-        auto &div = divisionScheme[deviceId];
-        int len = 0;
-        for (auto &it : div) {
-            len += it.second - it.first;
-        }
-
-        void *deviceWeightData;
-        float *deviceBiasData;
-        cudaError_t state = cudaSuccess;
-        {
-            bias.multiDeviceDatas[deviceId] = new fastllm::Data(bias.dataType, {len});
-            bias.multiDeviceDatas[deviceId]->dataDevice = dataDevice;
-            bias.multiDeviceDatas[deviceId]->dataDeviceIds = {deviceId};
-            bias.multiDeviceDatas[deviceId]->name = bias.name;
-            bias.multiDeviceDatas[deviceId]->isModelWeight = bias.isModelWeight;
-            bias.multiDeviceDatas[deviceId]->Allocate();
-            deviceBiasData = (float*)(mallocType == 0 ? bias.multiDeviceDatas[deviceId]->cpuData : bias.multiDeviceDatas[deviceId]->cudaData);
-            int curLen = 0;
-            for (auto &it : div) {
-                state = cudaMemcpy(deviceBiasData + curLen, cudaBiasData + it.first, (it.second - it.first) * sizeof(float), GetCudaMemcpyType(mallocType, 1));
-                curLen += (it.second - it.first);
-            }
-        }
-
-        if (cudaSuccess != state) {
-            checkCudaErrors("Error: CUDA error when split weight!", state);
-            return false;
-        }
-    }
-    if (cudaSuccess != state) {
-        checkCudaErrors("Error: CUDA error when split weight!", state);
-        return false;
-    }
-
-    cudaSetDevice(0);
-    FastllmCudaFree(cudaBiasData);
     bias.tpLayout = fastllm::TP_LAYOUT_SHARDED;
     bias.tpAxis = 0;
     bias.tpGlobalDims = bias.dims;
