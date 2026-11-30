@@ -204,8 +204,22 @@ bool NaiveN05FlashModel::ForwardAttentionParallelServing(const Data &inputIds,
         if (all.cudaSampling) selection->sampledTokens = std::move(all.sampledTokens);
         else {
             logits.Resize({batch->Size(), weight["lm_head.weight"].dims[0]});
-            output.CopyFrom(logits);
-            if (!(selection && selection->cudaLogits)) output.ToDevice(CPU);
+            if (logits.dataDevice == CUDA && !(selection && selection->cudaLogits)) {
+                // Host consumers need only the live rows, without a GPU copy.
+                output.dataType = logits.dataType;
+                output.Resize(logits.dims);
+                output.Allocate(false);
+                FastllmCudaSetDevice(tpDevices.front());
+                FastllmCudaCopyFromDeviceToHost(output.cpuData, logits.cudaData, output.GetBytes());
+            } else if (!draftEnabled && logits.dataDevice == CUDA && logits.cudaData == tpSamplingLogits.cudaData) {
+                // Ordinary target sampling consumes these rows before the
+                // next replay overwrites the model-owned logits buffer.
+                output.FakeFrom(tpSamplingLogits, 0);
+                output.Resize(logits.dims);
+            } else {
+                output.CopyFrom(logits);
+                if (!(selection && selection->cudaLogits)) output.ToDevice(CPU);
+            }
         }
         return true;
     } catch (const AttentionParallelState::UnsupportedServingLayout &) {

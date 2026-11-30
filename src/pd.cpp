@@ -2106,9 +2106,13 @@ void basellm::ConfigurePD(const json11::Json &config) {
     runtime->exportPool.reset(new fastkv::BufferPool(options.maxInflightBytes,
         options.deviceBufferBytes, options.allocateBuffer));
 #ifdef USE_CUDA
-    if (runtime->role == "prefill" && groups > 1 && groups == int(devices.size()) &&
-        options.transport == fastkv::Transport::Rdma)
-        runtime->exportPool->Preallocate(devices, fastkv::EnableCudaPeerAccess(devices));
+    if (groups > 1 && groups == int(devices.size()) && options.transport == fastkv::Transport::Rdma &&
+        (runtime->role == "prefill" || (runtime->role == "decode" && !kvMemConfig.enabled))) {
+        // DP decode receives its SWA window on the destination GPU. Reserve
+        // its share of the existing transfer budget before accepting requests.
+        const bool peerExport = runtime->role == "prefill" && fastkv::EnableCudaPeerAccess(devices);
+        runtime->exportPool->Preallocate(devices, peerExport);
+    }
 #endif
     runtime->residentPrefix = HasPDResidentPrefixCache();
     for (const auto &peer : config["prefill"].array_items()) {

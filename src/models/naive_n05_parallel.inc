@@ -125,10 +125,12 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         for (auto &pair : kv) singleKV.emplace_back(&pair.first, &pair.second);
         singleConfigs.push_back(config); singleLengths.push_back(inputIds.dims.at(1)); batch = &singleBatch;
     }
+    // Use the same return object for graph and eager results. Data's copy
+    // constructor materializes device storage, including for graph views.
+    Data output;
     if (!capture || capture->verifying || !capture->collectHidden) {
-        Data servingOutput;
-        if (ForwardAttentionParallelServing(inputIds, positions, kv, config, selection, batch, servingOutput, capture))
-            return servingOutput;
+        if (ForwardAttentionParallelServing(inputIds, positions, kv, config, selection, batch, output, capture))
+            return output;
         AssertInFastLLM(state.servingPadded || !tpServingState || tpServingState->pipelineOutputSlot < 0,
             "Naive DP pipeline lost its admitted serving graph");
     }
@@ -419,7 +421,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
     state.reuseBindings = false;
     if (state.servingPadded && !graphDecode)
         throw AttentionParallelState::UnsupportedServingLayout{};
-    if (!graphDecode && tpServingState && tpServingState->preparing) return Data();
+    if (!graphDecode && tpServingState && tpServingState->preparing) return output;
     // Each local MoE owner writes its own draft rows. The ordinary runtime.Run
     // joins all producer streams before the scheduler consumes the root views.
     if (!graphDecode && !verifying && batch && !batch->Decode() && total > 64 &&
@@ -877,7 +879,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         capture->hidden = std::move(captures.front().hidden);
         capture->prefixes = std::move(prefixes);
     }
-    if (isIntermediateChunkedPrefill || distributedVerification || preparingVerify) return Data();
+    if (isIntermediateChunkedPrefill || distributedVerification || preparingVerify) return output;
     if (distributedSampling) {
         if (asyncSampling) {
             if (!pipelined) {
@@ -892,7 +894,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
             // In pipeline mode TargetDecodePipeline owns collection/draining;
             // do not allocate an unused host result on each submitted step.
             pendingSampling.active = false;
-            return Data();
+            return output;
         }
         selection->sampledTokens.resize(liveRows);
         state.runtime.Run([&](int rank, int) {
@@ -905,7 +907,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
             auto tokens = SampleCudaLogits(state.samplingLogits[group], configs);
             for (size_t row = 0; row < rows.size(); ++row) selection->sampledTokens[rows[row]] = tokens[row];
         });
-        return Data();
+        return output;
     }
     FastllmCudaSetDevice(tpDevices.front());
     if (selection && selection->cudaSampling && !selection->cudaLogits) {
@@ -914,9 +916,8 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         selection->sampledTokens = SampleCudaLogits(logits, batch
             ? std::vector<GenerationConfig>(batch->configs.begin(), batch->configs.begin() + liveRows)
             : std::vector<GenerationConfig>{config});
-        return Data();
+        return output;
     }
-    Data output;
     if (state.servingPadded) {
         output.FakeFrom(joined, 0); output.Resize(joined.dims);
     } else output.CopyFrom(joined);
