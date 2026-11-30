@@ -66,6 +66,14 @@ async def check(args):
             status, raw = await post(args.url, path, request)
             assert status == 200, (path, status, raw[:300])
             result = json.loads(raw)
+            if path == "/v1/messages":
+                count_status, count_body = await post(args.url, path + "/count_tokens", request)
+                usage = result["usage"]
+                assert count_status == 200, count_body
+                assert json.loads(count_body)["input_tokens"] == (
+                    usage["input_tokens"] + usage.get("cache_read_input_tokens", 0)
+                    + usage.get("cache_creation_input_tokens", 0)
+                )
             request["stream"] = True
             request["stream_options"] = {"include_usage": True}
             status, raw = await post(args.url, path, request)

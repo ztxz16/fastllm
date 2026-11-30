@@ -401,7 +401,7 @@ struct Service::Impl {
             }
         }
     }
-    void submit(Api api, const Json &body, const ClientPtr &client) {
+    void submit(Api api, const Json &body, const ClientPtr &client, bool countOnly = false) {
         if (!input || opt.role == "prefill")
             throw Error(422, "This endpoint requires a generation replica");
         auto r = parseRequest(api, body, opt, generation);
@@ -410,6 +410,10 @@ struct Service::Impl {
             throw Error(400, "Session ID is too long");
         auto ids = input->encode(prompt, client->session);
         auto media = prepareMedia(cfg, r.vars.at("messages"), ids, client, opt.get("media_host"));
+        if (countOnly) {
+            client->send({200, Json({{"input_tokens", ids.size()}}).dump()});
+            return;
+        }
         if (ids.empty() || ids.size() >= size_t(model->max_positions))
             throw Error(400, "Prompt too long: input exceeds the context window");
         auto a = std::make_shared<Active>();
@@ -587,6 +591,8 @@ struct Service::Impl {
             submit(Api::Chat, j, client);
         else if (path == "/v1/messages")
             submit(Api::Messages, j, client);
+        else if (path == "/v1/messages/count_tokens")
+            submit(Api::Messages, j, client, true);
         else if (path == "/v1/responses" || path == "/v1/response")
             submit(Api::Responses, j, client);
         else if (path == "/v1/embed" || path == "/v1/embeddings" || path == "/v1/rerank")
