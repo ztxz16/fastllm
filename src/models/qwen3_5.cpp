@@ -8801,6 +8801,7 @@ namespace fastllm {
         mergeData = Data(input0.dataType, {dim0Len, input0.dims[1]});
         mergeData.name = mergeName;
         mergeData.isModelWeight = true;
+        mergeData.isGGUFData = input0.isGGUFData && input1.isGGUFData;
         mergeData.perChannelAxis = input0.perChannelAxis;
         mergeData.group = input0.group;
         mergeData.groupCnt = input0.groupCnt;

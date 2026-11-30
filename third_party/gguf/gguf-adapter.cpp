@@ -630,6 +630,8 @@ namespace fastllm {
             {
                 "qwen3_5",
                 {
+                    GGUFWeightReplaceRule(std::regex(R"(^(.+)\.scale$)"), "$1.weight",
+                        GGUFWeightReplaceRule::GGUFWeightReplaceTensorScale),
                     // UD quants intentionally assign different GGML types to
                     // Q, K and V.  Keep those packed types: Qwen3.5's CUDA
                     // path can execute the three projections separately when

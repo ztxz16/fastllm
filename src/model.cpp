@@ -4500,6 +4500,8 @@ namespace fastllm {
             }
         }
         uint64_t totalLoadBytes = 0;
+        const auto nvfp4Scales = arch == "qwen3_5" ? TakeGGUFNVFP4Scales(readGGUFTasks) :
+            std::map<std::string, float>{};
         const char *glmMtp = std::getenv("FASTLLM_GLM5_NEXT_ENABLE_MTP");
         const int loadedLayerCount = ggufMainLayerCount +
             (arch == "glm5_next" && glmMtp && std::atoi(glmMtp) > 0 ? ggufMtpLayerCount : 0);
@@ -4818,12 +4820,14 @@ namespace fastllm {
                             tensorBytes = ggml_nbytes(&task->tensor);
                             const WeightType diskType = GetDiskLazyWeightType(model, weightName, tensorBytes, mergeIndex);
                             if (diskType != WeightType::NONE && task->tensor.type != GGML_TYPE_MXFP4 &&
+                                task->tensor.type != GGML_TYPE_NVFP4 &&
                                 task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect) {
                                 SetDiskGGUFWeightMeta(*task->weight, task->tensor, task->fileName, task->offset);
                                 task->weight->weightType = diskType;
                             } else {
-                                WeightImportGGUFTensor(task->weight, &task->tensor, task->fileName,
-                                                       task->offset, task->replaceType);
+                                const auto scale = nvfp4Scales.find(task->tensor.name);
+                                WeightImportGGUFTensor(task->weight, &task->tensor, task->fileName, task->offset,
+                                                       task->replaceType, scale == nvfp4Scales.end() ? 1.f : scale->second);
                             }
                         } else if (externalMtpReadTaskDict.find(weightName) !=
                                    externalMtpReadTaskDict.end()) {

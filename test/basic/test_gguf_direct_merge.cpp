@@ -15,9 +15,80 @@ struct Files {
     }
     ~Files() { unlink(a.c_str()); unlink(b.c_str()); rmdir(dir.c_str()); }
 };
+static void CheckDenseNVFP4(Files &files) {
+    using Rule = GGUFWeightReplaceRule;
+    const uint8_t scales[] = {0x01, 0x38, 0x7e, 0x7f};
+    const float decoded[] = {1.f / 512, 1, 448, 0};
+    const float values[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
+    ggml_tensor tensor{};
+    tensor.type = GGML_TYPE_NVFP4;
+    tensor.dims = {2, 128};
+    tensor.name = "blk.0.attn_q.weight";
+    {
+        std::ofstream output(files.a, std::ios::binary);
+        for (unsigned block = 0; block < 4; ++block) {
+            uint8_t bytes[36];
+            for (int g = 0; g < 4; ++g) {
+                bytes[g] = scales[(block + g) % 4];
+                for (int j = 0; j < 8; ++j)
+                    bytes[4 + 8 * g + j] = j | ((15 - j) << 4);
+            }
+            output.write(reinterpret_cast<const char *>(bytes), sizeof(bytes));
+        }
+    }
+    const float outer = .25f;
+    {
+        std::ofstream output(files.b, std::ios::binary);
+        auto write = [&](auto value) { output.write(reinterpret_cast<const char *>(&value), sizeof(value)); };
+        output.write("GGUF", 4);
+        write(uint32_t{3});
+        write(uint64_t{1});  // One tensor, no metadata.
+        write(uint64_t{0});
+        const std::string name = "blk.0.attn_q.scale";
+        write(uint64_t(name.size()));
+        output.write(name.data(), name.size());
+        write(uint32_t{1});
+        write(uint64_t{1});
+        write(uint32_t{GGML_TYPE_F32});
+        write(uint64_t{0});
+        output.seekp(GGML_PAD(std::streamoff(output.tellp()), GGUF_DEFAULT_ALIGNMENT));
+        write(outer);
+    }
+    std::vector<ReadGGUFTask> tasks;
+    AppendGGUFTasks("qwen3_5", files.b, tasks);
+    Check(tasks.size() == 1 && tasks.front().replaceType == Rule::GGUFWeightReplaceTensorScale &&
+          tasks.front().name == tensor.name, "NVFP4 scale must produce only one sidecar task");
+    tasks.emplace_back(tensor.name, nullptr, tensor, files.a, 0);
+    const auto multipliers = TakeGGUFNVFP4Scales(tasks);
+    Check(tasks.size() == 1 && multipliers.at(tensor.name) == outer, "cross-shard NVFP4 scale");
+    Data packed, floats;
+    WeightImportGGUFTensor(&packed, &tensor, files.a, 0, Rule::GGUFWeightReplaceDirect, outer);
+    WeightImportGGUFTensor(&floats, &tensor, files.a, 0, Rule::GGUFWeightReplaceForceFP32, outer);
+    const size_t pitch = 4 + 8 * 9;
+    Check(packed.isGGUFData && packed.dataType == NVFP4_BLOCK_16_E4M3_PACKED &&
+          packed.GetBytes() == 2 * pitch, "NVFP4 row layout");
+    for (int row = 0; row < 2; ++row) {
+        const uint8_t *src = packed.cpuData + row * pitch;
+        float global;
+        std::memcpy(&global, src, sizeof(global));
+        Check(global == outer, "NVFP4 global multiplier");
+        for (int col = 0; col < 128; ++col) {
+            const int group = col / 16;
+            const int scale = (2 * row + group / 4 + group % 4) % 4;
+            const uint8_t *q = src + 4 + group * 9;
+            const int i = col % 16;
+            const int code = i < 8 ? i : 23 - i;
+            Check(((q[i / 2] >> (4 * (i % 2))) & 15) == code, "NVFP4 column order");
+            Check(q[8] == (scales[scale] == 0x7f ? 0 : scales[scale]), "NVFP4 block scale");
+            Check(reinterpret_cast<float *>(floats.cpuData)[row * 128 + col] ==
+                  values[code] * decoded[scale] * outer, "NVFP4 floating-point import");
+        }
+    }
+}
 int main() {
     try {
         Files files;
+        CheckDenseNVFP4(files);
         {
             // Exercise every FP4 code and two exponent values. Import must
             // preserve values while changing half-block pairs to adjacent pairs.
