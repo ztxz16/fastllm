@@ -5,6 +5,63 @@
 
 ## 接手后的第一件事
 
+**页池8项通过确认与模型续验（2026-11-30用户回传）**：132543Z目录的
+paged_check.exit_code为0，stdout为CPU信息行＋完整多行JSON，8个正式CPU页池用例均PASS，
+其中含3个新增LRU用例，各误差字段为0。原解析把末行`}`当JSON，确认是编排解析错误。
+已在TODO独立对象KV-01A标记验收成功；不替代S11-06模型复验，第11步仍01～05通过。
+本地run_ft_paged_cache.py已改用现有parse_report解析完整对象；7项Python/AST/输出替身
+检查PASS，未编译或执行原生/GPU。服务器此次无需更新Git或重编worker。
+新命令仅读取并复制原页池PASS证据到新报告，保留来源和摘要，不再运行页池程序；仅续验
+S11-06～08，压力/LRU/输出断言不变，08辅助库仍按原用例编译。防重复阶段为
+`*_pd_s11_lru_cases_resume_????????`，完整明文命令：
+`test/distributed/results/20261130T133352Z_pd_s11_report_static_3d71cbc7/server_command.txt`。
+原父报告解析FAIL保留；命令交付时新服务器任务尚未启动，目前尚未收到其结果。
+本轮用户要求推送页池解析修复及记录到sk。该命令校验旧源码摘要，使用它续验时无需
+先拉取本次更新；若服务器已更新，须核对差异并适配新续验清单，不能覆盖旧证据。
+推送不核查服务器实时任务；接续仍须先确认已有任务，避免重复启动。以下为历史。
+
+**页池输出解析失败（2026-11-30用户回传）**：
+`test/distributed/results/20261130T132543Z_pd_s11_lru_ready_resume_7cfb0733`exit_code=1。
+已越过依赖核查并调用页池程序，随后driver第162行把stdout最后一行当JSON解析而失败。
+尚未看到页池子进程退出码和原始输出，不能认定8项通过或LRU失败；S11-06～08未启动。
+该末行假设由代理沿用到编排中，已有run_ft_paged_cache.py也采用此假设。下一步只读
+提取本次paged_check.exit_code、paged_check.stdout.log、paged_check.stderr.log，先确认
+是否已有完整结果或原生异常；不直接重跑、不再新增未经真实证据支持的前置门槛。
+原报告保留，01～05通过不变；本轮未编译或执行原生/GPU。以下为历史。
+
+**符号门槛失败与修正（2026-11-30用户回传）**：服务器任务
+`test/distributed/results/20261130T131838Z_pd_s11_lru_link_resume_774f22ed`退出码1，仍在准备
+阶段失败，8项页池及S11-06～08未运行。失败是代理新增的`nm -g --defined-only`必须匹配
+全局`cudaMalloc`断言；该要求没有作为静态链接检查器准入门槛的充分依据，不能将未匹配
+解释成CUDA Runtime缺失。此前替身按全局符号假设构造，未证明此门槛必要性。
+已移除nm查询和特定全局符号断言，不伪造符号PASS；保留ldd缺库/版本/路径、静态链接
+命令及库归档、源码和二进制摘要核查；实际页池回归通过后才运行S11-06～08。
+新目录`*_pd_s11_lru_ready_resume_????????`复用125010Z构建，原报告保留，01～05不重跑。
+6项本地Python/AST/文件替身检查PASS，确认原测试流程与其他检查不变；未编译或运行
+原生/GPU，新服务器任务尚未启动。完整命令：
+`test/distributed/results/20261130T132104Z_pd_s11_ready_static_1afb6fa7/server_command.txt`。
+无需更新Git或重编worker；08辅助库仍按原用例编译。以下为历史。
+
+**链接误报确认与续验准备（2026-11-30用户回传）**：125010Z目录的
+`link_diag_20261130T130739Z_0dc2fcd3.log`证明configure/build_worker均exit0；worker正确
+加载CUDA12.6动态Runtime，页池检查器链接`-lcudart_static`，两个ldd均exit0、无not found
+或CUDA13库。原命令强制两个产物都出现libcudart.so.12导致误报，不需要重编worker。
+已准备新目录`*_pd_s11_lru_link_resume_????????`后台命令，复用原build并保存摘要/来源；
+分别核对动态库和检查器静态Runtime链接/已定义符号。随后先执行8项页池回归，再运行
+S11-06～08，01～05不重跑，原压力/LRU/输出断言不变。08辅助等待库仍按原用例编译。
+9项本地Python/AST/文件替身检查PASS；未编译或执行原生/GPU，服务器新任务尚未启动。
+完整明文命令为`test/distributed/results/20261130T131034Z_pd_s11_link_static_2e3f1803/server_command.txt`。
+本次只修正运行目录中的编排命令，无需更新Git；原125010Z FAIL保留。以下为定位历史。
+
+**LRU准备失败回传（2026-11-30）**：用户服务器目录
+`test/distributed/results/20261130T125010Z_pd_s11_lru_resume_5a2ee2a5`已结束，exit_code=1，
+Git为`57b7340d39cd604539622ddc7817fc2a5173062f`。driver在编译返回成功及源码核对之后，
+检查新产物动态库时失败；尚未运行8项页池回归或S11-06～08，不能认定LRU修复失败或通过。
+该断言混合了not found、缺少libcudart.so.12和出现CUDA13库三个条件，汇总未指出产物及
+具体条件。worker显式链接CUDA Runtime，检查器经公共核心链接，不能仅凭汇总认定缺库。
+下一步只读提取本轮两个ldd日志、链接命令及CMake配置，确认是否实际缺库/版本混用或检查
+误报；先保留已编译产物，不重编、不启动服务、不绕过依赖校验。01～05通过结论保留。
+
 **最新续验回传（2026-11-30）**：用户服务器任务
 `test/distributed/results/20261130T103902Z_pd_s11_cache_resume_c60d7af4`已结束，总退出码1，
 执行2/4；S11-05 PASS/exact，18输出Token含对照，主表已按约定范围验收成功，
