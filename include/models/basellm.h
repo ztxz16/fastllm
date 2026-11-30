@@ -996,6 +996,9 @@ namespace fastllm {
         // Opt in only if routed gate/up/down sources can retire before a load
         // callback, and execution consumes the registered host layout.
         virtual bool SupportsDirectHostMoeImport(bool /*unbound*/) const { return false; }
+
+        // True when consuming the entire media prefix on P leaves self-contained decode state.
+        virtual bool SupportsPDMedia(const ResponseContext * = nullptr) const { return false; }
     };
 }
 

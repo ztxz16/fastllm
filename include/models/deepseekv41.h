@@ -259,6 +259,9 @@ namespace fastllm {
         void OnModelWeightsLoaded() override;
 
         bool MoveSpecialWeightToCudaIfNeeded(const std::string &weightName, Data &data) const override;
+        bool SupportsPDMedia(const ResponseContext *context = nullptr) const override {
+            return !context || (!context->allTokens.empty() && context->allTokens.back() != image_token_id);
+        }
         std::string PDLayout() const override;
         std::vector<int> PDDevices() const override;
         fastkv::Message ExportPDState(ResponseContext &context) override;

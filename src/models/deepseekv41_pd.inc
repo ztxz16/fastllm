@@ -1,6 +1,23 @@
 // Included inside namespace fastllm, alongside the existing request-state
 // lifecycle and scheduler marker helpers.
-std::vector<int> DeepSeekV41Model::PDDevices() const { return V41TpDevices(deviceMap); }
+std::vector<int> DeepSeekV41Model::PDDevices() const {
+    auto ranks = V41TpDevices(deviceMap);
+#ifdef USE_CUDA
+    // TP discovery deliberately returns no group for one GPU. FastKV still
+    // needs the physical receive device for rank zero in that layout.
+    if (ranks.empty() && deviceMap.size() == 1) {
+        const auto &spec = deviceMap.begin()->first;
+        for (const std::string type : {"cuda", "multicuda"}) {
+            if (!V41DeviceSpecUsesType(spec, type)) continue;
+            std::map<int, int> ratios;
+            ranks = ParseDeviceIds(spec, type, ratios);
+            if (ranks.empty()) ranks.push_back(FastllmCudaGetDevice());
+            break;
+        }
+    }
+#endif
+    return ranks;
+}
 
 std::string DeepSeekV41Model::PDLayout() const {
     return "deepseek-v41-state-v1:" + std::to_string(block_cnt) + ":" + std::to_string(dataType) + ":" +
