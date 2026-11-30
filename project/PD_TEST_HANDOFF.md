@@ -5,6 +5,34 @@
 
 ## 接手后的第一件事
 
+**模型续验最终回传（2026-11-30用户服务器执行）**：
+`test/distributed/results/20261130T133845Z_pd_s11_lru_cases_resume_61ed437a`已结束，
+exit_code=1，执行2/3；S11-06 PASS/exact，48输出Token含对照，按约定P侧压力/LRU/
+释放/输出范围验收成功。S11-07在逐请求三级输出比较汇总处FAIL，S11-08未执行；
+第11步已确认01～06共6/8通过，不重跑这些项。此前controller心跳是运行中快照，
+不能继续当作当前状态。父driver的controller失败是子用例失败的传播，不是新增编译故障。
+用户随后回传`s11_07_comparison_diag_20261130T140950Z_83ed9ff8.log`：warm_history
+64输出exact PASS；target两侧各640输出，第182个首次分歧（PD=99965，full=108471）。
+两侧temperature=0.8/top_k=20/top_p=1/seed=20261130一致，Top5名单及顺序一致，
+但两个实际采样Token均不在两侧Top5内；exact/top5 WARNING，near-tie因实际Token
+分数缺失为NOT_RUN，整体仍FAIL。cleanup无强杀/残留/错误。不是三项均已完成比较后
+不通过，亦不能将Top5名单一致当作已选Token互包含通过；输出分歧原因仍待定位。
+当前普通TP两侧都用mt19937_64，不能套用旧Attention与普通TP随机引擎不同的结论。
+取证只保存Top5而采样允许Top20是已有命令的覆盖缺口；原FAIL保留。
+**用户随后授权完全对齐vLLM并复验本项（2026-11-30）**：C++候选协调器现额外记录
+正式采样Token的原始分数，Python比较器构造Top5与实际Token的去重集合。strict双向
+互包含，near-tie使用对方完整返回集合的最低logprob，容差仍为已约定的0.1（非vLLM
+默认值）；只比较首次分歧，不执行numeric。采样器、压力与抢占重算断言不变。
+45项纯Python规则检查通过，含4项直接调用归档的vLLM官方比较函数；另10项命令/
+AST/文件替身检查通过，确认仅调度07、原断言保留及防重复启动。未本地编译或运行GPU。
+明文服务器命令：`test/distributed/results/20261130T145138Z_pd_s11_vllm_static_c404f15a/server_command.txt`。
+命令自带已核查修正，在新结果目录编译CPU候选协调器，复用原LRU worker；服务器
+工作区无需更新（原源码摘要检查仍保留）。防重复阶段`*_pd_s11_vllm_sample_????????`。
+只复验S11-07，不自动执行08；当前尚未启动服务器新任务或收到复验结果。
+用户随后要求将正式修正推送sk。若合入master并更新服务器，须改用适配新源码的复验命令；
+上述临时副本命令校验旧源码摘要，不应在更新后原样执行，也不能删除校验强行放行。
+以下为准备与历史记录。
+
 **页池8项通过确认与模型续验（2026-11-30用户回传）**：132543Z目录的
 paged_check.exit_code为0，stdout为CPU信息行＋完整多行JSON，8个正式CPU页池用例均PASS，
 其中含3个新增LRU用例，各误差字段为0。原解析把末行`}`当JSON，确认是编排解析错误。
