@@ -6,6 +6,9 @@
 #include <limits>
 #include <climits>
 #if CUDART_VERSION >= 12080
+#ifndef CUDA_NO_TENSOR_CORE
+#include "fastllm-compact-nvfp4-gemv.cuh"
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cublasLt.h>
@@ -632,8 +635,88 @@ static __global__ void FinishCompactFp4(const float *products, half *output, con
     *reinterpret_cast<half2 *>(dest + 2) = hi;
 }
 
+#ifndef CUDA_NO_TENSOR_CORE
+static int CompactGemvArch(const half *input, const uint8_t *weight, const half *output) {
+    if (!input || !weight || !output || uintptr_t(input) % 16 || uintptr_t(weight) % 4) return 0;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return 0;
+    static thread_local std::map<int, int> images;
+    auto it = images.find(device);
+    if (it == images.end()) {
+        cudaFuncAttributes attr{};
+        const auto status = cudaFuncGetAttributes(&attr, fastllm_compact_gemv::CompactNvfp4Gemv<>);
+        if (status != cudaSuccess) cudaGetLastError();
+        // A lower virtual-architecture PTX image can also JIT on a newer card.
+        // Its Dot16 only contains MMA if it was compiled for compute_75 or up.
+        int arch = status == cudaSuccess ?
+            std::min(FastllmCudaRuntimeArch(), std::min(attr.binaryVersion, attr.ptxVersion)) : 0;
+        it = images.emplace(device, arch >= 75 ? arch : 0).first;
+    }
+    return it->second;
+}
+#endif
+bool Fp4CompactSwiGLU(const half *input, const uint8_t *weight, half *output, int n, int k) {
+#ifndef CUDA_NO_TENSOR_CORE
+    if (!CompactDecodeShape(n, k) || n % 8 || !CompactGemvArch(input, weight, output)) return false;
+    using namespace fastllm_compact_gemv;
+    CompactNvfp4Gemv<false, false, 1, true><<<n / Channels, Warps * 32, 0, cudaStreamPerThread>>>(
+        input, weight, nullptr, output, k, 0, 0, 1, n / 2);
+    CheckCuda(cudaGetLastError(), "compact NVFP4 SwiGLU");
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool Fp4CompactAdd(const half *input, const uint8_t *weight, half *output, int n, int k,
+                   int keyHeads, int valueHeads, int headDim) {
+#ifndef CUDA_NO_TENSOR_CORE
+    if (n < 2048 || k < 2048 || n % 8 || k % 64 || !CompactGemvArch(input, weight, output)) return false;
+    using namespace fastllm_compact_gemv;
+    if (keyHeads) {
+        const int headTiles = headDim / 64;
+        if (keyHeads < 1 || (keyHeads & (keyHeads - 1)) || valueHeads < keyHeads || valueHeads % keyHeads ||
+            headDim < 64 || headDim % 64 || (headTiles & (headTiles - 1)) || int64_t(valueHeads) * headDim != k)
+            return false;
+        auto shift = [](int powerOfTwo) {
+            int bits = 0;
+            while (powerOfTwo > 1) { powerOfTwo >>= 1; ++bits; }
+            return bits;
+        };
+        CompactNvfp4Gemv<true, true><<<n / Channels, Warps * 32, 0, cudaStreamPerThread>>>(
+            input, weight, nullptr, output, k, shift(headTiles), shift(keyHeads), valueHeads / keyHeads);
+    } else if (k / 2 >= n && k % 128 == 0) {
+        CompactNvfp4Gemv<true, false, 2><<<n / (Channels / 2), Warps * 32, 0, cudaStreamPerThread>>>(
+            input, weight, nullptr, output, k);
+    } else {
+        CompactNvfp4Gemv<true><<<n / Channels, Warps * 32, 0, cudaStreamPerThread>>>(input, weight, nullptr, output, k);
+    }
+    CheckCuda(cudaGetLastError(), "compact NVFP4 residual projection");
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool Fp4Compact(const half *input, const uint8_t *weight, const half *bias, half *output,
                 int M, int N, int K) {
+#ifndef CUDA_NO_TENSOR_CORE
+    if (M == 1 && CompactDecodeShape(N, K)) {
+        const int arch = CompactGemvArch(input, weight, output);
+        // Software FP4 unpacking needs a wider projection to beat the
+        // existing one-channel GEMV when there is no epilogue to fuse.
+        if (!arch || (arch < 120 && N / 2 < K)) return false;
+        using namespace fastllm_compact_gemv;
+        if (N % Channels == 0)
+            CompactNvfp4Gemv<><<<N / Channels, Warps * 32, 0, cudaStreamPerThread>>>(input, weight, bias, output, K);
+        else
+            CompactNvfp4Gemv<false, false, 1, false, true>
+                <<<(N - 1) / Channels + 1, Warps * 32, 0, cudaStreamPerThread>>>(
+                    input, weight, bias, output, K, 0, 0, 1, 0, N);
+        CheckCuda(cudaGetLastError(), "compact NVFP4 decode projection");
+        return true;
+    }
+#endif
     if (M < 128 || N <= 0 || N % 4 || N > INT_MAX - 127 || K <= 0 || K % 64 ||
         !input || !weight || !output || uintptr_t(weight) % 4 || uintptr_t(output) % 4 ||
         (bias && uintptr_t(bias) % 4) ||
@@ -855,6 +938,8 @@ bool Fp8BFloat16(const __nv_bfloat16 *, const uint8_t *, const float *, __nv_bfl
 bool Fp8(const half *, const uint8_t *, const float *, const half *, half *, int, int, int, int) {
     return false;
 }
+bool Fp4CompactSwiGLU(const half *, const uint8_t *, half *, int, int) { return false; }
+bool Fp4CompactAdd(const half *, const uint8_t *, half *, int, int, int, int, int) { return false; }
 bool Fp4Compact(const half *, const uint8_t *, const half *, half *, int, int, int) { return false; }
 bool Fp4(const half *, const uint32_t *, const uint8_t *, const float *, const half *, half *, int, int, int,
          int, int, bool) {

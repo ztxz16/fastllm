@@ -2,6 +2,7 @@
 #include "fastllm-cuda-gguf-projections.h"
 #include "fastllm-cuda-gguf-planar.h"
 #include "fastllm-cuda-gguf-linear-add.h"
+#include "devices/cuda/fastllm-cuda-native-prefill.h"
 #include "fastllm-gguf-store.cuh"
 //
 // Created by huangyuyang on 8/6/25.
@@ -754,6 +755,8 @@ static bool GgufTryPlanarProjection(const void *input, const void *weight, void 
 static bool FastllmGGUFLinearAddImpl(const fastllm::Data &input, fastllm::Data &weight,
         const fastllm::Data &bias, fastllm::Data &output, int keyHeads, int valueHeads, int headDim) {
     using namespace fastllm;
+    if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED)
+        return FastllmCudaTryCompactNvfp4LinearAdd(input, weight, bias, output, keyHeads, valueHeads, headDim);
     if (!bias.dims.empty() || !GgufSharedProjectionCanRun(input, weight, output)) return false;
     const int m = input.dims.back(), k = weight.dims[0], n = input.Count(0) / m;
     const bool permuted = keyHeads != 0;

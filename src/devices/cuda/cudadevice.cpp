@@ -6988,6 +6988,8 @@ namespace fastllm {
     }
 
     bool DoCudaLinearSwiglu(Data &input, Data &weight, const Data &bias, Data &middle, Data &output) {
+        if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED &&
+            FastllmCudaTryCompactNvfp4LinearSwiglu(input, weight, bias, output)) return true;
         int n = input.Count(0) / input.dims.back();
         int m = input.dims.back();
         int k = weight.dims[0];

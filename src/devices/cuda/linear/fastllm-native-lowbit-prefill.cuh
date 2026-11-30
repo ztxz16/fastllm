@@ -23,6 +23,13 @@ bool Fp8BFloat16(const __nv_bfloat16 *input, const uint8_t *weight, const float 
 bool Fp8BFloat16(const __nv_bfloat16 *input, const uint8_t *weight, const float *bias,
                 __nv_bfloat16 *output, int m, int n, int k, const float *rowScales);
 // Row-major NVFP4 groups with a separate FP32 multiplier in each row header.
+// Wide single-row projections keep FP16 activations and can be graph-captured.
+inline bool CompactDecodeShape(int n, int k) {
+    return k >= 2048 && k % 64 == 0 && n >= k;
+}
+bool Fp4CompactSwiGLU(const half *input, const uint8_t *weight, half *output, int n, int k);
+bool Fp4CompactAdd(const half *input, const uint8_t *weight, half *output, int n, int k,
+                   int keyHeads, int valueHeads, int headDim);
 bool Fp4Compact(const half *input, const uint8_t *weight, const half *bias, half *output,
                 int m, int n, int k);
 bool Fp4(const half *input, const uint32_t *weight, const uint8_t *scales, const float *global,

@@ -16,8 +16,137 @@ int si(int n) {
     int t = ((n & 7) << 3) | ((n & 63) >> 3), l = t & 3;
     return (n & ~63) + (t & ~3) + ((l & 1) << 1) + (l >> 1);
 }
-int main() {
+#ifndef CUDA_NO_TENSOR_CORE
+static __global__ void SwiGLUReference(half *projected, int mid) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < mid) {
+        half gate = projected[i];
+        projected[i] = __hmul(__hdiv(gate, __hadd(__float2half(1.f), hexp(-gate))), projected[mid + i]);
+    }
+}
+
+static bool CheckCompactDecode(int k, int n, bool expectProjection = true) {
+    using fastllm_native_prefill::Fp4Compact;
+    const int pitch = 4 + 9 * (k / 16);
+    std::mt19937 rng(37);
+    std::vector<half> x(k), bias(n), y(n);
+    std::vector<uint8_t> packed(size_t(n) * pitch);
+    std::vector<double> reference(n);
+    for (auto &v : x) v = __float2half((int(rng() % 257) - 128) / 128.f);
+    for (int row = 0; row < n; ++row) {
+        auto *p = packed.data() + size_t(row) * pitch;
+        float outer = float(row % 9) / 64;
+        memcpy(p, &outer, sizeof(outer));
+        bias[row] = __float2half(float(row % 7 - 3) / 8);
+        for (int col = 0; col < k; col += 16) {
+            uint8_t *block = p + 4 + (col / 16) * 9;
+            uint8_t code = block[8] = rng();
+            __nv_fp8_e4m3 fp8;
+            fp8.__x = code;
+            float scale = (code & 127) == 127 ? (code & 128 ? -480.f : 480.f) : float(fp8);
+            for (int pair = 0; pair < 8; ++pair) {
+                uint8_t q = block[pair] = rng();
+                reference[row] += double(outer * scale) *
+                    (float(x[col + 2 * pair]) * decode(q & 15) + float(x[col + 2 * pair + 1]) * decode(q >> 4));
+            }
+        }
+    }
+    half *dx, *db, *dy;
+    uint8_t *dw;
+    if (cudaMalloc(&dx, k * sizeof(half)) || cudaMalloc(&db, n * sizeof(half)) ||
+        cudaMalloc(&dy, n * sizeof(half)) || cudaMalloc(&dw, packed.size()) ||
+        cudaMemcpy(dx, x.data(), k * sizeof(half), cudaMemcpyHostToDevice) ||
+        cudaMemcpy(db, bias.data(), n * sizeof(half), cudaMemcpyHostToDevice) ||
+        cudaMemcpy(dw, packed.data(), packed.size(), cudaMemcpyHostToDevice)) return false;
+    bool ok = !Fp4Compact(dx, dw, db, dy, 1, n, k - 1) && !Fp4Compact(dx + 1, dw, db, dy, 1, n, k);
+    if (!expectProjection) {
+        ok &= !Fp4Compact(dx, dw, db, dy, 1, n, k);
+        cudaFree(dx); cudaFree(db); cudaFree(dy); cudaFree(dw);
+        return ok;
+    }
+    for (bool withBias : {false, true}) {
+        if (!Fp4Compact(dx, dw, withBias ? db : nullptr, dy, 1, n, k) ||
+            cudaMemcpy(y.data(), dy, n * sizeof(half), cudaMemcpyDeviceToHost)) return false;
+        double diff = 0, norm = 0;
+        for (int row = 0; row < n; ++row) {
+            double expected = reference[row] + (withBias ? float(bias[row]) : 0.f);
+            double error = float(y[row]) - expected;
+            diff += error * error;
+            norm += expected * expected;
+            ok &= std::isfinite(error) && std::abs(error) <= 0.02 + 0.001 * std::abs(expected);
+        }
+        printf("compact decode bias=%d relative L2=%g\n", int(withBias), sqrt(diff / norm));
+        ok &= sqrt(diff / norm) < .0004;
+    }
+    if (n - 1 >= k) {
+        // Drop one logical row, with a sentinel immediately after the output.
+        half sentinel = __float2half(17.f), after;
+        if (cudaMemcpy(dy + n - 1, &sentinel, sizeof(half), cudaMemcpyHostToDevice) ||
+            !Fp4Compact(dx, dw, db, dy, 1, n - 1, k) ||
+            cudaMemcpy(&after, dy + n - 1, sizeof(half), cudaMemcpyDeviceToHost)) return false;
+        ok &= !memcmp(&after, &sentinel, sizeof(half));
+        std::vector<half> tail(n - 1);
+        if (cudaMemcpy(tail.data(), dy, tail.size() * sizeof(half), cudaMemcpyDeviceToHost)) return false;
+        ok &= !memcmp(tail.data(), y.data(), tail.size() * sizeof(half));
+    }
+    std::vector<half> gateInput(k), gateReference(n/2);
+    for (int i = 0; i < k; ++i) gateInput[i] = __float2half(float(x[i]) / 32.f);
+    if (cudaMemcpy(dx, gateInput.data(), k*sizeof(half), cudaMemcpyHostToDevice) ||
+        !Fp4Compact(dx, dw, nullptr, dy, 1, n, k) ||
+        !fastllm_native_prefill::Fp4CompactSwiGLU(dx, dw, db, n, k)) return false;
+    SwiGLUReference<<<(n/2 + 255)/256, 256, 0, cudaStreamPerThread>>>(dy, n/2);
+    if (cudaMemcpy(gateReference.data(), dy, n/2*sizeof(half), cudaMemcpyDeviceToHost) ||
+        cudaMemcpy(y.data(), db, n/2*sizeof(half), cudaMemcpyDeviceToHost)) return false;
+    int mismatches = 0;
+    for (int i = 0; i < n/2; ++i)
+        if (!std::isfinite(float(y[i])) || std::memcmp(&y[i], &gateReference[i], sizeof(half))) ++mismatches;
+    printf("compact SwiGLU: %d of %d mismatched\n", mismatches, n/2);
+    ok &= mismatches == 0;
+    // Preserve the projected FP16 rounding before adding a residual. Feed the
+    // same logical row in native head order to check the grouped-load mapping.
+    std::vector<half> native(k);
+    for (bool permuted : {false, true}) {
+        const int headDim = 128, valueHeads = k / headDim, keyHeads = 2;
+        const int groups = valueHeads / keyHeads;
+        for (int col = 0; col < k; ++col) {
+            int head = col / headDim;
+            int sourceHead = (head % keyHeads) * groups + head / keyHeads;
+            native[permuted ? sourceHead * headDim + col % headDim : col] = x[col];
+        }
+        constexpr int outputs = 2048;
+        if (cudaMemcpy(dx, native.data(), k * sizeof(half), cudaMemcpyHostToDevice) ||
+            cudaMemcpy(dy, bias.data(), outputs * sizeof(half), cudaMemcpyHostToDevice) ||
+            !fastllm_native_prefill::Fp4CompactAdd(dx, dw, dy, outputs, k, permuted ? keyHeads : 0,
+                                                   permuted ? valueHeads : 0, permuted ? headDim : 0) ||
+            cudaMemcpy(y.data(), dy, outputs * sizeof(half), cudaMemcpyDeviceToHost)) return false;
+        double diff = 0, norm = 0;
+        for (int row = 0; row < outputs; ++row) {
+            double expected = float(__float2half(float(__float2half(reference[row])) + float(bias[row])));
+            double error = float(y[row]) - expected;
+            diff += error * error;
+            norm += expected * expected;
+            ok &= std::isfinite(error) && std::abs(error) <= .025 + .002 * std::abs(expected);
+        }
+        printf("compact residual grouped=%d relative L2=%g\n", int(permuted), sqrt(diff / norm));
+        ok &= sqrt(diff / norm) < .0005;
+    }
+    ok &= !fastllm_native_prefill::Fp4CompactAdd(dx, dw, dy, 2048, k, 5, k / 128, 128);
+    cudaFree(dx); cudaFree(db); cudaFree(dy); cudaFree(dw);
+    return ok;
+}
+#endif
+int main(int argc, char **argv) {
     using namespace fastllm_native_prefill;
+#ifndef CUDA_NO_TENSOR_CORE
+    if (FastllmCudaRuntimeArch() >= 75) {
+        cudaFuncAttributes image{};
+        if (cudaFuncGetAttributes(&image, SwiGLUReference) != cudaSuccess) return 7;
+        bool narrow = FastllmCudaRuntimeArch() >= 120 && image.binaryVersion >= 120 && image.ptxVersion >= 120;
+        if (!CheckCompactDecode(3072, 3840, narrow) || !CheckCompactDecode(4096, 4096, narrow) ||
+            !CheckCompactDecode(4352, 2 * 4352 + 8) || !CheckCompactDecode(5120, 14336)) return 7;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--compact-decode-only")) return 0;
+#endif
     setenv("FASTLLM_CUDA_NATIVE_NVFP4_PREFILL", "1", 1);
     const int M = 128, N = 128, K = 256, G = K / 16;
     std::mt19937 rng(42);

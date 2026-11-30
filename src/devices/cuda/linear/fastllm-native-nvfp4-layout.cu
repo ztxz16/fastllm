@@ -192,11 +192,40 @@ void Fallback(const half *x, Data &w, const half *bias, half *out, int M) {
     }
     FastllmReleaseDequantScratch(tmp, own);
 }
+bool CompactFusedCanRun(const Data &input, const Data &weight, const Data &bias, const Data &output, bool gate) {
+    if (weight.dataType != NVFP4_BLOCK_16_E4M3_PACKED || !weight.isGGUFData || weight.IsRepacked ||
+        !bias.dims.empty() || weight.dims.size() != 2 || input.dataType != FLOAT16 || output.dataType != FLOAT16 ||
+        input.dims.empty() || output.dims.empty()) return false;
+    const int n = weight.dims[0], k = weight.dims[1];
+    const int width = gate ? n / 2 : n;
+    if (n <= 0 || k <= 0 || input.dims.back() != k || output.dims.back() != width ||
+        input.Count(0) != k || output.Count(0) != width) return false;
+    const int device = FastllmCudaGetDevice();
+    if (!Dense(input, device) || !Dense(weight, device) || !Dense(output, device)) return false;
+    const uintptr_t x = uintptr_t(input.cudaData), y = uintptr_t(output.cudaData);
+    if (x < y + size_t(width) * sizeof(half) && y < x + size_t(k) * sizeof(half)) return false;
+    return true;
+}
 } // namespace
+
+bool FastllmCudaTryCompactNvfp4LinearSwiglu(const Data &input, const Data &weight, const Data &bias, Data &output) {
+    return CompactFusedCanRun(input, weight, bias, output, true) &&
+        fastllm_native_prefill::Fp4CompactSwiGLU(static_cast<const half *>(input.cudaData),
+            static_cast<const uint8_t *>(weight.cudaData), static_cast<half *>(output.cudaData),
+            weight.dims[0], weight.dims[1]);
+}
+
+bool FastllmCudaTryCompactNvfp4LinearAdd(const Data &input, const Data &weight, const Data &bias, Data &output,
+                                        int keyHeads, int valueHeads, int headDim) {
+    if (!CompactFusedCanRun(input, weight, bias, output, false)) return false;
+    return fastllm_native_prefill::Fp4CompactAdd(static_cast<const half *>(input.cudaData),
+        static_cast<const uint8_t *>(weight.cudaData), static_cast<half *>(output.cudaData),
+        weight.dims[0], weight.dims[1], keyHeads, valueHeads, headDim);
+}
 
 bool FastllmCudaTryNativeNvfp4Linear(const Data &input, Data &weight, const Data &bias, Data &output, int M,
                                      int K, int N) {
-    if (M >= 128 &&
+    if ((M >= 128 || (M == 1 && fastllm_native_prefill::CompactDecodeShape(N, K))) &&
         weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED && weight.isGGUFData &&
         !weight.IsRepacked && weight.dims.size() == 2 && weight.dims[0] == N && weight.dims[1] == K &&
         input.dataType == FLOAT16 && output.dataType == FLOAT16) {
@@ -278,6 +307,8 @@ void FastllmCudaRestoreNativeNvfp4(Data &weight) {
 } // namespace fastllm
 #else
 namespace fastllm {
+bool FastllmCudaTryCompactNvfp4LinearAdd(const Data &, const Data &, const Data &, Data &, int, int, int) { return false; }
+bool FastllmCudaTryCompactNvfp4LinearSwiglu(const Data &, const Data &, const Data &, Data &) { return false; }
 bool FastllmCudaTryNativeNvfp4Linear(const Data &, Data &, const Data &, Data &, int, int, int) {
     return false;
 }
