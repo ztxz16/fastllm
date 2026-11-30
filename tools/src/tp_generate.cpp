@@ -70,13 +70,14 @@ bool TraceTop5(const Json &request) {
  * 从实际采样的完整 FP32 词表生成有界候选证据，不修改 logits 或随机状态。
  *
  * Top5 按分数降序、同分 Token ID 升序选择；全词表使用 FP64 补偿求和
- * 计算稳定 log-softmax 的归一化项。每步只返回五项及归一化证据，
+ * 计算稳定 log-softmax 的归一化项。每步返回五项、实际采样 Token 及归一化证据，
  * 不保留完整词表历史；非法形状或非有限分数直接失败。
  * @param logits 当前自由生成步骤使用的完整一维 FP32 词表。
+ * @param token 已由正式采样器选中的 Token；额外记录其分数，不进行二次采样。
  * @return 原始候选分数、最大值与 log(sum(exp(logit-max)))，供两侧统一比较。
  */
-Json Top5Evidence(const std::vector<float> &logits) {
-    if (logits.size() < 5 || logits.size() > std::numeric_limits<uint32_t>::max())
+Json Top5Evidence(const std::vector<float> &logits, uint32_t token) {
+    if (logits.size() < 5 || logits.size() > std::numeric_limits<uint32_t>::max() || token >= logits.size())
         throw std::runtime_error("invalid Top5 vocabulary size");
     for (float value : logits)
         if (!std::isfinite(value)) throw std::runtime_error("nonfinite Top5 logits");
@@ -100,7 +101,9 @@ Json Top5Evidence(const std::vector<float> &logits) {
                                          {"logit", double(logits[order[i]])}});
     return Json::object{{"format", "native_top5_v1"}, {"vocab_size", static_cast<long long>(logits.size())},
                         {"logits_max", maximum}, {"log_sum_exp", std::log(sum)},
-                        {"candidates", std::move(candidates)}};
+                        {"candidates", std::move(candidates)},
+                        {"sampled_token", Json::object{{"token_id", static_cast<long long>(token)},
+                                                       {"logit", double(logits[token])}}}};
 }
 
 /** 读取真实 KV 状态，生成完成和卸载后都要求完全释放。 */
@@ -153,7 +156,7 @@ void Generate(ProcessGroup &group, const Json &request, bool trace, Json::object
     try {
         auto result = GenerateQwen3(group, prompt, sampling, [&](uint32_t token, const std::vector<float> &logits) {
             Json::object step{{"token_id", static_cast<long long>(token)}};
-            if (traceTop5) step["top5"] = Top5Evidence(logits);
+            if (traceTop5) step["top5"] = Top5Evidence(logits, token);
             if (trace) {
                 if (logits.size() > 8388608ULL - recorded) {
                     throw std::runtime_error("generation trace exceeds 8M logit elements");
@@ -395,7 +398,7 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
         const double uniform = double(found->second() >> 11) * (1.0 / 9007199254740992.0);
         const auto token = SampleQwen3(logits, sampling, uniform);
         Json::object result{{"token", static_cast<long long>(token)}};
-        if (traceTop5) result["top5"] = Top5Evidence(logits);
+        if (traceTop5) result["top5"] = Top5Evidence(logits, token);
         return result;
     }
     PDCommand command;

@@ -80,18 +80,20 @@ def candidate_check(token, own, other, tolerance):
     """/**
      * 对照vLLM生成候选规则：先查对方集合，再比较本侧分数与对方末位门槛。
      * 这是单侧下限判断，不是同一Token在两边的logprob误差，也不证明实际近同分。
-     * @param token 本侧实际贪心选择。
-     * @param own 本侧Top-K的Token到归一化logprob映射。
-     * @param other 对方Top-K映射。
+     * @param token 本侧实际输出的Token。
+     * @param own 本侧返回集合：Top-K与实际采样Token的归一化logprob映射。
+     * @param other 对方返回集合；最低分取整个集合，不重新裁剪为Top-K。
      * @param tolerance 大于零才启用额外门槛；零表示严格互包含。
      * @return 包含通过原因、实际分数及门槛的可审计记录。
      */"""
-    cutoff = min(other.values())
+    cutoff = min(other.values(), default=None)
     present = token in other
-    near = not present and tolerance > 0 and token in own and own[token] >= cutoff - tolerance
+    near = (not present and tolerance > 0 and token in own and cutoff is not None
+            and own[token] >= cutoff - tolerance)
     return dict(token_id=token, accepted=present or near, in_other_topk=present,
                 near_tie_accepted=near, own_logprob=own.get(token),
-                other_cutoff_logprob=cutoff, relaxed_cutoff_logprob=cutoff - tolerance)
+                other_cutoff_logprob=cutoff,
+                relaxed_cutoff_logprob=None if cutoff is None else cutoff - tolerance)
 
 
 def _pair(actual, expected, topk):
@@ -288,6 +290,107 @@ def compare_generation_top5(actual, expected):
     result = _cascade(base, candidates)
     result.update(candidate_evidence_format='native_top5_v1',
                   normalization='FP64 log-softmax; native compensated sum over complete vocabulary')
+    return result
+
+
+def _native_sampled_logprobs(step, token, vocabulary):
+    """/**
+     * 校验Top5和实际采样Token，并构造与vLLM返回字典相同的去重集合。
+     * @param step 正式自由生成的一步；sampled_token必须来自该步完整词表。
+     * @param token HTTP实际输出的Token ID，允许不在Top5中。
+     * @param vocabulary 当前模型词表大小。
+     * @return Top5并上实际Token的logprob映射；分数缺失或非法直接失败。
+     */"""
+    if type(step.get('token_id')) is not int or step['token_id'] != token:
+        raise ValueError('candidate token differs from generated token')
+    info = step['top5']
+    candidates = info.get('candidates')
+    if not isinstance(candidates, list) or len(candidates) != 5:
+        raise ValueError('missing five candidates')
+    # 复用严格Top5排序、有限值、归一化与质量检查，不把采样Token伪装成Top1。
+    first = candidates[0]['token_id']
+    scores = _native_top5(dict(token_id=first, top5=info), first, vocabulary)
+    selected = info.get('sampled_token')
+    if (not isinstance(selected, dict) or type(selected.get('token_id')) is not int
+            or selected['token_id'] != token):
+        raise ValueError('missing or mismatched sampled token evidence')
+    value = selected.get('logit')
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError('nonfinite sampled token score')
+    if token in scores:
+        if value != next(c['logit'] for c in candidates if c['token_id'] == token):
+            raise ValueError('sampled token score conflicts with Top5')
+    else:
+        last = candidates[-1]
+        if value > last['logit'] or (value == last['logit'] and token < last['token_id']):
+            raise ValueError('sampled token contradicts Top5 ordering')
+    scores[token] = (value - info['logits_max']) - info['log_sum_exp']
+    if math.fsum(math.exp(v) for v in scores.values()) > 1 + 1e-12:
+        raise ValueError('returned candidate probabilities exceed one')
+    return scores
+
+
+def compare_generation_sampled_top5(actual, expected):
+    """/**
+     * 以vLLM的Top5加实际采样Token集合执行双向比较，保留项目三级接受。
+     *
+     * strict使用返回集合互包含；near-tie使用对方完整集合最低logprob减0.1。
+     * 只比较首个分歧的共同历史，不执行numeric，不接受缺失采样分数的旧记录。
+     * @param actual 实际完整输出、请求、解码文本和逐步原生候选证据。
+     * @param expected 同配置独立自由生成的对照，不能提供教师强制轨迹。
+     * @return 逐级结论及实际候选字典；非法证据抛ValueError，不能直接判通过。
+     */"""
+    normalized, vocabularies = [], []
+    for report in (actual, expected):
+        body = report['request']
+        temperature, top_p, top_k, seed = (body[k] for k in ('temperature', 'top_p', 'top_k', 'seed'))
+        if (type(temperature) not in (int, float) or not math.isfinite(temperature) or temperature < 0
+                or type(top_p) not in (int, float) or not math.isfinite(top_p) or not 0 < top_p <= 1
+                or type(top_k) is not int or not 0 <= top_k <= 4294967295
+                or type(seed) is not int or not 0 <= seed <= 4294967295
+                or body['eos_token_ids'] != [] or type(body['max_new_tokens']) is not int
+                or body['max_new_tokens'] < 1):
+            raise ValueError('invalid fixed-length sampling request')
+        if report.get('status') != 'PASS' or report.get('finish_reason') != 'length':
+            raise ValueError('generation did not complete at the requested length')
+        if report.get('teacher_forced_tokens') is not None:
+            raise ValueError('teacher-forced traces are not independent generation')
+        tokens, steps, prompt = report['token_ids'], report['steps'], body['token_ids']
+        if (not isinstance(tokens, list) or not isinstance(steps, list)
+                or not isinstance(prompt, list) or not prompt
+                or len(tokens) != body['max_new_tokens'] or len(steps) != len(tokens)
+                or not isinstance(report['text'], str)):
+            raise ValueError('missing output, decoded text or candidate steps')
+        vocabulary = steps[0]['top5']['vocab_size']
+        if type(vocabulary) is not int or vocabulary < 5:
+            raise ValueError('invalid candidate vocabulary')
+        if any(type(t) is not int or not 0 <= t < vocabulary for t in tokens + prompt):
+            raise ValueError('token outside vocabulary')
+        scores = [_native_sampled_logprobs(s, t, vocabulary) for s, t in zip(steps, tokens)]
+        if temperature == 0 and any(t != s['top5']['candidates'][0]['token_id']
+                                    for s, t in zip(steps, tokens)):
+            raise ValueError('greedy output is not Top1')
+        normalized.append(scores)
+        vocabularies.append(vocabulary)
+    if vocabularies[0] != vocabularies[1] or actual['request'] != expected['request']:
+        raise ValueError('vocabulary or request configuration differ')
+    left, right = actual['token_ids'], expected['token_ids']
+    first = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b), None)
+    base = dict(exact_match=left == right and actual['text'] == expected['text'],
+                token_match=left == right, text_match=actual['text'] == expected['text'],
+                first_divergence_token_1based=None if first is None else first + 1,
+                compared_steps=len(left) if first is None else first + 1,
+                uncompared_steps=0 if first is None else len(left) - first - 1)
+    pair = None if first is None else (left[first], right[first], normalized[0][first], normalized[1][first])
+    result = _cascade(base, pair)
+    result.update(policy_version='generation_cascade_vllm_sampled_20261130',
+                  policy_source=dict(POLICY_SOURCE,
+                      utils_blob_sha='fd9889d1d88ffef5442e96e662f56f5d1ef78869',
+                      scope='returned Top5 union sampled token; mutual membership or near-tie; first divergence'),
+                  candidate_scope='first divergence; Top5 union sampled token; minimum over complete returned set',
+                  candidate_evidence_format='native_top5_v1+sampled_token',
+                  normalization='raw log-softmax over complete vocabulary',
+                  returned_logprobs=None if first is None else dict(actual=pair[2], reference=pair[3]))
     return result
 
 
