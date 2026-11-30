@@ -1,0 +1,10 @@
+{
+  "name": "fastllm-native-server",
+  "version-string": "1",
+  "dependencies": [
+    "boost-beast",
+    { "name": "curl", "default-features": false, "features": ["openssl"] },
+    "icu",
+    "openssl"
+  ]
+}

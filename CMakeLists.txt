@@ -1,5 +1,16 @@
 cmake_minimum_required(VERSION 3.5)
 
+option(BUILD_NATIVE_SERVER "Build the native HTTP inference server" OFF)
+if(BUILD_NATIVE_SERVER)
+    if(CMAKE_VERSION VERSION_LESS 3.24)
+        message(FATAL_ERROR "The source-built native server requires CMake 3.24 or newer")
+    endif()
+    include(server/deps/bootstrap.cmake)
+elseif(VCPKG_MANIFEST_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/server/deps")
+    # Reusing a build tree after disabling the server should not reinstall its packages.
+    set(VCPKG_MANIFEST_INSTALL OFF)
+endif()
+
 project(fastllm LANGUAGES CXX)
 
 option(USE_NUMAS "use numas" ON)
@@ -5278,4 +5289,11 @@ if (USE_CUDA AND NOT USE_ROCM AND NOT CUDA_NO_TENSOR_CORE)
 endif()
 
 
+endif()
+
+if(BUILD_NATIVE_SERVER)
+    if(BUILD_TESTING OR UNIT_TEST)
+        enable_testing()
+    endif()
+    add_subdirectory(server)
 endif()

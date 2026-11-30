@@ -1,0 +1,41 @@
+#pragma once
+#include "shared.h"
+namespace serving {
+enum class Api { Chat, Responses, Messages };
+struct Request {
+    Api api;
+    Json vars;
+    std::string model, id;
+    std::vector<std::string> stops;
+    bool stream = false, includeUsage = false;
+    int maxTokens, minTokens, topK;
+    double topP, temperature, repetition;
+};
+Request parseRequest(Api, const Json &, const Options &, const Json &generation);
+class Output {
+    Request req;
+    ClientPtr client;
+    int prompt, generated = 0, cached = 0, block = -1, sequence = 0;
+    bool started = false, done = false, reasoning = false, inTool = false;
+    std::string pending, tool, toolBegin, toolEnd, matchedStop, kind, text, thought;
+    Json calls = Json::array(), items = Json::array();
+    std::string batch;
+    long long created;
+    void event(const std::string &name, Json obj);
+    void start();
+    void delta(const std::string &type, const std::string &value);
+    void closeBlock();
+    Json envelope(const std::string &status) const;
+    void openBlock(const std::string &type);
+    void toolCall();
+    void emitTool(const std::string &name, const Json &args);
+    void drain(bool final);
+
+  public:
+    Output(Request, ClientPtr, int prompt, bool reasoning);
+    void openStream();
+    bool append(std::string bytes, int tokenCount, int cacheHits);
+    void finish(const std::string &reason);
+    void fail(const std::string &why);
+};
+} // namespace serving
