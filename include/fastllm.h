@@ -781,9 +781,13 @@ namespace fastllm {
 
             int FreePageCount() const { return (int)freePages.size() + (int)triePages.size(); }
 
-            // 每个页面的使用时间戳
+            // 页面内容版本，仅用于校验前缀索引是否仍对应当前内容。
             std::vector<long long> pageTimestamp;
             long long currentTimestamp = 0;
+
+            // 最近实际使用顺序；与内容版本分离，只读查询不更新LRU。
+            std::vector<uint64_t> pageLastUsed;
+            uint64_t currentUse = 0;
 
             // 每个页面的引用计数
             std::vector<int> pageRefCount;

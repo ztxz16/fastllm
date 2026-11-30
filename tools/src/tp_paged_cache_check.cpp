@@ -15,12 +15,16 @@ static void Require(bool value, const char *reason) {
     if (!value) throw std::runtime_error(reason);
 }
 
-/** 在CPU页池写入可独立核对的[page,token,head,dim]浮点值。 */
-static std::unique_ptr<PagedCacheManager> Pool() {
+/**
+ * 在CPU页池写入可独立核对的[page,token,head,dim]浮点值。
+ * @param pages 页数；每页4 Token、1 head、2维，FP32。
+ * @return 使用正式分配入口创建并初始化的独立页池。
+ */
+static std::unique_ptr<PagedCacheManager> Pool(int pages = 3) {
     Data desc(DataType::FLOAT32, {1, 0, 2});
     auto pool = std::unique_ptr<PagedCacheManager>(CreatePagedCacheManager(
-        PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, 4, 3));
-    for (int i = 0; i < 24; ++i) reinterpret_cast<float*>(pool->cpuData)[i] = float(i + 1);
+        PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, 4, pages));
+    for (int i = 0; i < pages * 8; ++i) reinterpret_cast<float*>(pool->cpuData)[i] = float(i + 1);
     return pool;
 }
 
@@ -174,6 +178,95 @@ int main(int argc, char **argv) {
         Require(pool->evictedPages >= 3, "full page pool did not evict");
         std::vector<int> pages; pool->Query(std::vector<int>(5, 6), pages);
         Require(pages.size() == 1 && pool->FreePageCount() == 3, "latest prefix or free-page accounting incorrect");
+    });
+    run("paged_lru_oldest_suffix", [] {
+        auto pool = Pool(16); Data cache(DataType::FLOAT32);
+        const std::vector<int> older(24, 1), newer(24, 2);
+        Fill(cache, *pool, 24); RecordPagedCachePrefix(cache, older);
+        ReleasePagedCacheReferences(cache, true);
+        Fill(cache, *pool, 24); RecordPagedCachePrefix(cache, newer);
+        const auto newerPages = cache.pageIndex;
+        ReleasePagedCacheReferences(cache, true);
+
+        // 两份六页缓存后分配七页，先用四页空闲空间，再回收旧前缀的三个尾页。
+        Fill(cache, *pool, 28);
+        Require(pool->evictedPages == 3, "did not use free pages before prefix eviction");
+        std::vector<int> pages;
+        pool->Query(older, pages);
+        Require(pages.size() == 3, "old prefix suffix was not evicted first");
+        pool->Query(newer, pages);
+        Require(pages == newerPages, "newer prefix was shortened");
+        for (int page : cache.pageIndex) for (int i = 0; i < 8; ++i)
+            reinterpret_cast<float*>(pool->cpuData)[page * 8 + i] = -1;
+        for (int page : newerPages) for (int i = 0; i < 8; ++i)
+            Require(reinterpret_cast<float*>(pool->cpuData)[page * 8 + i] == float(page * 8 + i + 1),
+                    "allocation overwrote retained prefix values");
+        ReleasePagedCacheReferences(cache, true);
+        Require(pool->FreePageCount() == 16, "LRU eviction leaked page references");
+    });
+    run("paged_lru_reuse_and_observation", [] {
+        auto pool = Pool(); Data cache(DataType::FLOAT32), restored(DataType::FLOAT32);
+        for (int token : {1, 2, 3}) {
+            Fill(cache, *pool, 4); RecordPagedCachePrefix(cache, std::vector<int>(4, token));
+            ReleasePagedCacheReferences(cache, true);
+        }
+        const auto versions = pool->pageTimestamp;
+        const auto usage = pool->pageLastUsed;
+        std::vector<int> oldest, next;
+        pool->Query(std::vector<int>(4, 1), oldest);
+        pool->Query(std::vector<int>(4, 2), next);
+        Require(oldest.size() == 1 && next.size() == 1, "prefix setup failed");
+        pool->PrefixDirectory();
+        Require(pool->GetUnusedPageIndex(false) == oldest.front() &&
+                pool->pageLastUsed == usage && pool->evictedPages == 0 && pool->FreePageCount() == 3,
+                "observation changed LRU order or allocated a page");
+
+        RestorePagedCachePages(restored, *pool, oldest, 1);
+        ReleasePagedCacheReferences(restored, true);
+        Require(pool->pageTimestamp == versions, "reuse changed prefix content versions");
+        Require(pool->GetUnusedPageIndex(false) == next.front(), "actual reuse did not refresh LRU");
+        int page = pool->GetUnusedPageIndex(true);
+        Require(page == next.front() && pool->evictedPages == 1, "preview and allocation disagree");
+        pool->Query(std::vector<int>(4, 1), next);
+        Require(next == oldest, "refreshed prefix was invalidated");
+        pool->ReleasePageIndex(page);
+        pool->ClearPrefix();
+        Require(pool->FreePageCount() == 3, "LRU clear leaked pages");
+        pool->SetMaxPages(3);
+        Require(pool->currentUse == 0 && pool->pageLastUsed == std::vector<uint64_t>(3, 0),
+                "page pool reset retained stale LRU state");
+    });
+    run("paged_lru_protected_descendant", [] {
+        auto pool = Pool(); Data cache(DataType::FLOAT32);
+        const std::vector<int> ids{1,2,3,4,5,6,7,8};
+        Fill(cache, *pool, 8); RecordPagedCachePrefix(cache, ids);
+        const auto branch = cache.pageIndex;
+        ReleasePagedCacheReferences(cache, true);
+        Fill(cache, *pool, 4); RecordPagedCachePrefix(cache, std::vector<int>(4, 9));
+        int newer = cache.pageIndex.front();
+        ReleasePagedCacheReferences(cache, true);
+
+        // 单独持有后代页，检验无引用祖先也不能触发递归回收受保护的子树。
+        std::vector<int> pin{branch.back()};
+        pool->Pick(pin); pool->Pick(pin);
+        pool->ReleasePageIndices(pin);
+        int allocated = pool->GetUnusedPageIndex(true);
+        Require(allocated == newer, "pinned branch was selected instead of a safe leaf");
+        const auto evictions = pool->evictedPages;
+        bool rejected = false;
+        try { (void)pool->GetUnusedPageIndex(true); }
+        catch (const std::runtime_error &) { rejected = true; }
+        Require(rejected && pool->evictedPages == evictions && pool->pageRefCount[pin.front()] == 1,
+                "protected descendant was evicted or unpinned");
+        std::vector<int> found; pool->Query(ids, found);
+        Require(found == branch, "rejected allocation damaged prefix index");
+        for (int page : branch) for (int i = 0; i < 8; ++i)
+            Require(reinterpret_cast<float*>(pool->cpuData)[page * 8 + i] == float(page * 8 + i + 1),
+                    "protected prefix values changed");
+        pool->ReleasePageIndices(pin);
+        pool->ReleasePageIndex(allocated);
+        pool->ClearPrefix();
+        Require(pool->FreePageCount() == 3, "final pin release leaked pages");
     });
     if (cuda) for (auto type : {DataType::FLOAT16, DataType::BFLOAT16}) {
         ErrorMetrics metrics;

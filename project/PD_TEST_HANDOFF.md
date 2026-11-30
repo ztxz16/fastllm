@@ -5,6 +5,52 @@
 
 ## 接手后的第一件事
 
+**最新续验回传（2026-11-30）**：用户服务器任务
+`test/distributed/results/20261130T103902Z_pd_s11_cache_resume_c60d7af4`已结束，总退出码1，
+执行2/4；S11-05 PASS/exact，18输出Token含对照，主表已按约定范围验收成功，
+01～05不重跑。S11-06在“未证明优先淘汰较冷前缀并保留较新前缀”断言处FAIL，07～08未执行。
+用户随后回传`eviction_diag_20261130T121839Z_2e8d49fd.log`：evictions 0→144（所有层
+K/V池汇总），旧cache0仍768 Token，新cache1从768缩至384，新cache2为768；
+三请求各完成8 Token、活动引用归零、cleanup无强杀/残留/错误，原PID已退出。
+确认淘汰顺序不符合既有LRU要求；当前分页代码从可回收列表尾部优先选叶子，与观测一致。
+保留原断言与FAIL，06冷对照未执行。用户随后授权执行下一步，已修改正式公共分页LRU：
+C++独立使用序号，空闲优先、无引用叶子按LRU，观测不刷新；删除分配时递归淘汰后代回退，
+没有安全候选明确失败，GPU同步/引用解除不变。已有原生页池检查新增3项，待服务器执行。
+新命令先编译worker和检查器、运行8项CPU页池检查，再复验06并续验07～08；01～05不重跑。
+实际进程必须加载新worker，原压力/LRU/输出断言保持。3项本地AST/文件替身检查PASS，
+完整明文命令：`test/distributed/results/20261130T123905Z_pd_s11_lru_push_static_f0a2b8bf/server_command.txt`。
+命令在编译前核对续验脚本结构，编译与用例进度分别保存。用户本轮要求推送sk，随后按既有
+流程合入远端master并更新服务器master；源码摘要检查拒绝旧版本。当前未本地编译或运行
+原生/GPU，未启动服务器任务；提交推送不代表服务器验收通过。
+实际归档三份脚本摘要见TODO本次定位记录；以下为历史。
+
+**最新结果（2026-11-30）**：用户任务
+`test/distributed/results/20261130T101752Z_pd_s11_record_resume_f44be9e1`已结束，退出码1，
+S11-05在新增原生日志分类检查处FAIL，06～08未执行。已发现白名单遗漏正常cache查询：
+正式evidence调用usage/cache，但旧规则仅允许usage/end。本地替身漏覆盖该取证路径。
+独立修正副本已补入只读cache并保存具体拒绝事件，24项本地Python检查PASS，归档
+`test/distributed/results/20261130T102802Z_pd_s11_cache_audit_static_1d1a747c`；未编译或执行GPU。
+用户已回传`native_audit_20261130T103357Z_abdfdff1.log`：P目标usage228/cache1/end1，
+唯一旧拒绝事件为正常cache查询，身份正确、error为空；D无目标原生命令，补入cache后
+P/D没有其他异常。cleanup无强杀/残留/错误，确认白名单误报，但05输出对照仍未完成。
+最新后台命令仅续验05～08，新阶段`*_pd_s11_cache_resume_????????`，保留01～04与原FAIL。
+命令按回传摘要核对三份实际归档，仅修改日志分类与具体失败事件留证；无需Git更新或
+重编主程序，08仍按原计划编译辅助库。3项本地命令接入/归档/防重复替身检查PASS；
+明文命令：`test/distributed/results/20261130T103631Z_pd_s11_cache_resume_static_445e555f/server_command.txt`。
+未本地编译或执行原生/GPU；新服务器任务尚未启动。以下为此前定位和准备历史。
+
+**最新四项续验回传（2026-11-30）**：用户服务器任务
+`test/distributed/results/20261130T085528Z_pd_s11_timeout_resume_3ab32da3`已结束，总退出码1，
+执行1/4，S11-05因`TypeError: 'NoneType' object is not subscriptable`失败，06～08未执行。
+用户随后回传`null_diag_20261130T100801Z_4f7d73a0.log`：run.py第396行在恢复输出后
+访问已由正式服务清理的超时记录，返回None而失败。12秒超时证明已保存，占用/恢复
+请求分别完成1/8 Token；输出对照尚未执行，不判05通过。cleanup无强杀/残留/错误，
+原PID均已退出。已准备新目录`*_pd_s11_record_resume_????????`后台续验05～08，
+以保存的超时证明、原生日志、恢复后资源验证已回收记录无迟到执行，保留原输出对照；
+不是简单放行None。01～04不重跑，原FAIL保留。21项本地Python/AST/启动器替身检查PASS，
+最新明文命令为`test/distributed/results/20261130T101425Z_pd_s11_record_static_3edcdce9/server_command.txt`。
+本地未编译或运行原生/GPU；新命令尚未服务器执行。以下保留此前准备与诊断历史。
+
 **最新接续（2026-11-30用户最终回传）**：第11步S11-01候选复验目录
 `test/distributed/results/20261130T065047Z_pd_s11_top5_5f943198`已结束，总退出码0、
 execution_complete=true、1/1 PASS，accepted_by=`exact,top5`，1408输出Token含PD及对照。

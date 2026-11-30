@@ -19,6 +19,7 @@
 #include <atomic>
 #include <algorithm>
 #include <queue>
+#include <stdexcept>
 
 #if defined(USE_CUDA) && (defined(__linux__) || defined(__APPLE__))
 #include <execinfo.h>
@@ -5913,8 +5914,10 @@ namespace fastllm {
             this->freePagesSet.insert(i);
         }
         this->pageTimestamp.assign(maxPages, 0);
+        this->pageLastUsed.assign(maxPages, 0);
         this->pageRefCount.assign(maxPages, 0);
         this->currentTimestamp = 0;
+        this->currentUse = 0;
         this->pageToTrieNode.clear();
         auto destroy = [&](auto &&self, CacheTrieNode *node) -> void {
             if (!node) return;
@@ -5957,6 +5960,15 @@ namespace fastllm {
         delete node;
     }
 
+    /**
+     * 优先分配空闲页，耗尽时按LRU回收无引用的前缀叶子页。
+     *
+     * 只读预览与实际分配采用相同选择规则，预览不修改引用、索引或使用顺序。
+     * 仅删除选中的叶子，保留其余前缀及活动引用；没有安全候选时明确失败，
+     * 不递归淘汰仍有活动后代的子树。调用方仍负责在GPU访问完成后解除引用。
+     * @param pick true表示取得一个页面引用；false仅预览页面编号。
+     * @return 可用页编号；没有可用页或可安全淘汰的叶子时报告错误。
+     */
     int PagedCacheManager::GetUnusedPageIndex(bool pick) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
 
@@ -5976,89 +5988,36 @@ namespace fastllm {
             return pageIndex;
         }
 
-        // freePages 已为空：只检查 triePages 末尾，最多迁移一个失效页。
-        // 末尾仍有树记录就不迁移，不在这里扫描整个列表。
-        if (!this->triePages.empty()) {
-            int candidate = this->triePages.back();
-            auto it = this->pageToTrieNode.find(candidate);
-            if (it == this->pageToTrieNode.end()) {
-                this->triePages.pop_back();
-                this->triePagesSet.erase(candidate);
-                this->freePages.push_back(candidate);
-                this->freePagesSet.insert(candidate);
-            }
-        }
-
-        // 如果迁移得到空闲页，就使用该页。
-        if (!this->freePages.empty()) {
-            int pageIndex = this->freePages.back();
-            if (pick) {
-                this->freePages.pop_back();
-                this->freePagesSet.erase(pageIndex);
-                this->pageRefCount[pageIndex] = 1;
-            }
-            return pageIndex;
-        }
-
-        // 仍无空闲页，沿用原来的前缀缓存选页和清理逻辑。
-        int pageIndex;
-        if (!pick) {
-            pageIndex = this->triePages.back();
-            return pageIndex;
-        }
-
-        // pick 模式：从 triePages 中淘汰，优先选叶子节点
-        pageIndex = -1;
-        for (int i = (int)this->triePages.size() - 1; i >= 0; i--) {
+        // 无索引的页先复用；有效叶子按实际使用顺序选择，不能按容器尾部顺序淘汰。
+        int selected = -1;
+        for (int i = 0; i < (int)this->triePages.size(); ++i) {
             int candidate = this->triePages[i];
+            if (this->pageRefCount[candidate] != 0) continue;
             auto it = this->pageToTrieNode.find(candidate);
             if (it == this->pageToTrieNode.end()) {
-                // stale 条目：页面已不在 Trie 中，直接用
-                pageIndex = candidate;
-                this->triePages[i] = this->triePages.back();
-                this->triePages.pop_back();
-                this->triePagesSet.erase(pageIndex);
+                selected = i;
                 break;
             }
-            if (it->second->children.empty()) {
-                pageIndex = candidate;
-                this->triePages[i] = this->triePages.back();
-                this->triePages.pop_back();
-                this->triePagesSet.erase(pageIndex);
-                ++evictedPages;
-                RemoveTrieLeaf(it->second, pageIndex, this->pageToTrieNode);
-                break;
+            if (it->second->children.empty() &&
+                (selected < 0 || this->pageLastUsed[candidate] < this->pageLastUsed[this->triePages[selected]] ||
+                 (this->pageLastUsed[candidate] == this->pageLastUsed[this->triePages[selected]] &&
+                  candidate < this->triePages[selected]))) {
+                selected = i;
             }
         }
+        if (selected < 0) {
+            throw std::runtime_error("PagedCacheManager::GetUnusedPageIndex: no unreferenced prefix leaf");
+        }
+        const int pageIndex = this->triePages[selected];
+        if (!pick) return pageIndex;
 
-        if (pageIndex == -1) {
-            // 没有叶子可淘汰，选一个非叶子，递归清理其整个子树
-            pageIndex = this->triePages.back();
-            this->triePages.pop_back();
-            this->triePagesSet.erase(pageIndex);
-            auto it = this->pageToTrieNode.find(pageIndex);
-            if (it != this->pageToTrieNode.end()) {
-                CacheTrieNode *node = it->second;
-                for (auto &childKv : node->children) {
-                    EvictTrieSubtree(childKv.second);
-                }
-                node->children.clear();
-                if (node->parent) {
-                    node->parent->children.erase(node->edgeHash);
-                }
-                this->pageToTrieNode.erase(it);
-                ++evictedPages;
-                delete node;
-            }
-            // EvictTrieSubtree 可能将子树页面从 triePages 迁移到 freePages，
-            // 过滤 triePages 中已不在 triePagesSet 的脏条目
-            int w = 0;
-            for (int i = 0; i < (int)this->triePages.size(); i++) {
-                if (this->triePagesSet.count(this->triePages[i])) {
-                    this->triePages[w++] = this->triePages[i];
-                }
-            }
-            this->triePages.resize(w);
+        this->triePages[selected] = this->triePages.back();
+        this->triePages.pop_back();
+        this->triePagesSet.erase(pageIndex);
+        auto it = this->pageToTrieNode.find(pageIndex);
+        if (it != this->pageToTrieNode.end()) {
+            ++evictedPages;
+            RemoveTrieLeaf(it->second, pageIndex, this->pageToTrieNode);
         }
 
         this->pageRefCount[pageIndex] = 1;
@@ -6070,6 +6029,7 @@ namespace fastllm {
         this->pageRefCount[pageIndex]--;
         if (this->pageRefCount[pageIndex] <= 0) {
             this->pageRefCount[pageIndex] = 0;
+            this->pageLastUsed[pageIndex] = ++this->currentUse;
             if (this->pageToTrieNode.find(pageIndex) != this->pageToTrieNode.end()) {
                 if (this->triePagesSet.find(pageIndex) == this->triePagesSet.end()) {
                     this->triePages.push_back(pageIndex);
@@ -6086,10 +6046,12 @@ namespace fastllm {
 
     void PagedCacheManager::ReleasePageIndices(const std::vector<int> &pageIndices) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        const auto used = ++this->currentUse;
         for (int pageIndex : pageIndices) {
             this->pageRefCount[pageIndex]--;
             if (this->pageRefCount[pageIndex] <= 0) {
                 this->pageRefCount[pageIndex] = 0;
+                this->pageLastUsed[pageIndex] = used;
                 if (this->pageToTrieNode.find(pageIndex) != this->pageToTrieNode.end()) {
                     if (this->triePagesSet.find(pageIndex) == this->triePagesSet.end()) {
                         this->triePages.push_back(pageIndex);
@@ -6107,9 +6069,11 @@ namespace fastllm {
 
     void PagedCacheManager::Pick(std::vector<int> &pageIds) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        const auto used = ++this->currentUse;
         bool needRebuildFree = false, needRebuildTrie = false;
         for (int pageIndex : pageIds) {
             this->pageRefCount[pageIndex]++;
+            this->pageLastUsed[pageIndex] = used;
             if (this->freePagesSet.erase(pageIndex)) {
                 needRebuildFree = true;
             } else if (this->triePagesSet.erase(pageIndex)) {
@@ -6149,6 +6113,7 @@ namespace fastllm {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
         this->currentTimestamp++;
         long long ts = this->currentTimestamp;
+        const auto used = ++this->currentUse;
 
         int numPages = (int)tokens.size() / this->pageLen;
         if ((int)pages.size() < numPages) {
@@ -6216,6 +6181,7 @@ namespace fastllm {
             child->pageId = pid;
             child->timestamp = ts;
             this->pageTimestamp[pid] = ts;
+            this->pageLastUsed[pid] = used;
             this->pageToTrieNode[pid] = child;
 
             cur = child;
