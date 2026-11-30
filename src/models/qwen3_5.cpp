@@ -12086,28 +12086,34 @@ namespace fastllm {
                         this, gpuId, i, QWEN35_LINEAR_SLOT_RECURRENT,
                         linearSlotCapacity);
                     bool fusedBatchRecurrentFromConvBa = false;
+                    bool recurrentIncludesGate = false;
+                    Data &gateNormWeight = *requireLocal(weight[outNormWeightName], outNormWeightName);
                     if (linearStatePool != nullptr && workspace.linearSlotIds.cudaData != nullptr) {
+                        Data &invScale = *requireLocal(inv_scale_data, "linear_attn.inv_scale");
+                        Data &aLog = *requireLocal(weight[aLogName], aLogName);
+                        Data &dtBias = *requireLocal(weight[dtBiasName], dtBiasName);
                         float recurrentQScale = 1.0f / std::sqrt((float)head_k_dim);
                         if (computeType == DataType::BFLOAT16) {
                             fusedBatchRecurrentFromConvBa = FastllmRecurrentGatedDeltaRuleBFloat16Slots(
-                                buf.convOutput, activeBa,
-                                *requireLocal(inv_scale_data, "linear_attn.inv_scale"),
-                                *requireLocal(weight[aLogName], aLogName),
-                                *requireLocal(weight[dtBiasName], dtBiasName),
+                                buf.convOutput, activeBa, invScale, aLog, dtBias,
                                 *linearStatePool, workspace.linearSlotIds, buf.coreAttnOut,
                                 batch, localKeyHeads, localValueHeads, rms_norm_eps, recurrentQScale);
                             AssertInFastLLM(fusedBatchRecurrentFromConvBa,
                                 "Qwen3.5 BF16 graph requires slot-indexed recurrent state.\n");
-                        } else fusedBatchRecurrentFromConvBa =
-                            FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedSlots(
-                                buf.convOutput, activeBa,
-                                *requireLocal(inv_scale_data, "linear_attn.inv_scale"),
-                                *requireLocal(weight[aLogName], aLogName),
-                                *requireLocal(weight[dtBiasName], dtBiasName),
-                                linearStatePool->cudaData, workspace.linearSlotIds.cudaData, batch,
-                                buf.coreAttnOut,
-                                localKeyHeads, localValueHeads, head_k_dim, head_v_dim,
-                                rms_norm_eps, recurrentQScale);
+                        } else {
+                            recurrentIncludesGate = FastllmCudaTryGdnRecurrentGate(
+                                buf.convOutput, activeBa, invScale, aLog, dtBias, activeZ, gateNormWeight,
+                                *linearStatePool,
+                                workspace.linearSlotIds, buf.coreAttnOut, batch, localKeyHeads, localValueHeads,
+                                head_k_dim, head_v_dim, rms_norm_eps, recurrentQScale);
+                            fusedBatchRecurrentFromConvBa = recurrentIncludesGate ||
+                                FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedSlots(
+                                    buf.convOutput, activeBa, invScale, aLog, dtBias,
+                                    linearStatePool->cudaData, workspace.linearSlotIds.cudaData, batch,
+                                    buf.coreAttnOut,
+                                    localKeyHeads, localValueHeads, head_k_dim, head_v_dim,
+                                    rms_norm_eps, recurrentQScale);
+                        }
                     }
                     if (fusedBatchRecurrentFromConvBa) {
                         for (int rb = 0; rb < batch; rb++) {
@@ -12163,14 +12169,14 @@ namespace fastllm {
                     std::vector<int> zShape = activeZ.dims;
                     buf.coreAttnOut.Reshape({-1, buf.coreAttnOut.dims.back()});
                     activeZ.Reshape({-1, activeZ.dims.back()});
-                    bool fusedPostLinearAttn =
+                    bool fusedPostLinearAttn = recurrentIncludesGate ||
                         Qwen35TryCudaRMSNormSiluMul(
                             buf.coreAttnOut,
-                            *requireLocal(weight[outNormWeightName], outNormWeightName),
+                            gateNormWeight,
                             activeZ, buf.coreAttnOut, rms_norm_eps);
                     if (!fusedPostLinearAttn) {
                         Qwen3CudaRMSNorm(cudaRunner, buf.coreAttnOut,
-                                         *requireLocal(weight[outNormWeightName], outNormWeightName),
+                                         gateNormWeight,
                                          rms_norm_eps, buf.coreAttnOut);
                         Qwen35CudaSilu(cudaRunner, activeZ, activeZ);
                         if (activeZ.dataType != buf.coreAttnOut.dataType) {

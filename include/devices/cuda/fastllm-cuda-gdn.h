@@ -27,6 +27,11 @@ class CudaGdnInputConvOp : public BaseOperator {
     void Reshape(const std::string &, const DataDict &, const FloatDict &, const IntDict &) override;
     void Run(const std::string &, const DataDict &, const FloatDict &, const IntDict &) override;
 };
+bool FastllmCudaTryGdnRecurrentGate(const Data &conv, const Data &ba, const Data &norm, const Data &aLog,
+                                  const Data &dt, const Data &z, const Data &gateWeight, Data &pool,
+                                  const Data &slots, Data &output, int batch, int kh, int vh,
+                                  int keyDim, int valueDim, float eps, float qScale);
+
 // Returns whether fusion was selected. Both branches produce identical layouts
 // and update cache exactly once. Scratch is only used by the fallback.
 bool CudaGdnInputConvBlock(Data &input, Data &weight, const Data &bias, const Data &convWeight,
