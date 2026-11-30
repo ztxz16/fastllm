@@ -6,6 +6,7 @@
 namespace fastllm {
 
 struct ResponseContext;
+class basellm;
 // Prepared by the model scheduler. Transfer workers only fill its private
 // ranges; Commit runs under forwardLocker after successful transfer.
 class PDReceiveState {
@@ -17,7 +18,21 @@ class PDReceiveState {
     virtual void CommitShards(ResponseContext &, const fastkv::Message &);
     // Called on the model lane after the request and transport release their leases.
     virtual void Recycle() {}
+    // Only private destinations may be written while another batch is verifying.
+    // StagePrivate returns with its stream complete, before any lease can be released.
+    virtual bool StagePrivate() { return false; }
+    // Called before the successful reply future becomes ready. Only detached
+    // receive buffers may be touched here, including if the client has left.
+    virtual void FinishPrivateReceive() {}
 };
+
+bool StageReadyPDReceive(ResponseContext &context);
+// Requires both scheduler locks. Only a successfully staged, private receiver may publish here.
+bool PublishStagedPDReceive(basellm &model, ResponseContext &context, int limit,
+                            const std::unique_lock<std::mutex> &forward);
+bool CanStageNextVerify(const ResponseContext &context);
+// An unopened direct receive owns its DMA reservation independently of this context.
+bool CanRetireAbortedPDReceive(const ResponseContext &context);
 
 // Logical payload metadata contains placement ranks, never allocator pointers.
 // The receiving model resolves those ranks to its own device map.

@@ -493,6 +493,18 @@ namespace fastllm {
         virtual bool PopPendingResponseToken(ResponseContext *context, int previousToken,
                                               int &token) { return false; }
 
+        // Take verified suffixes up to each request's first stop or length limit.
+        // The caller still commits each token in order, including the terminal token.
+        virtual bool TakeVerifiedSuffixes(const std::vector<ResponseContext *> &contexts,
+            const std::vector<int> &first, int totalLimit, std::vector<std::vector<int>> &suffixes) {
+            return false;
+        }
+
+        virtual int VerifiedDecodeWidth() const { return 0; }
+        bool pollPDBeforeVerifiedDecode = false;
+        virtual bool RunVerifiedDecode(const std::vector<ResponseContext *> &, std::unique_lock<std::mutex> &,
+            int, long long, long long *, std::chrono::system_clock::time_point *) { return false; }
+
         // Submit may overlap the next GPU step with collection of the prior
         // token. A false submission must leave model/cache state untouched.
         struct DecodePipeline {
@@ -856,6 +868,7 @@ namespace fastllm {
         bool PollPD(ResponseContext *context);
         void FlushPDAnnouncements();
         bool ReapPDReceivers();
+        bool ReapPDReceiversLocked(); // forwardLocker is already held by the scheduler.
         bool PollPendingPD(ResponseContext *context, int maxTotalLens);
         bool CommitGeneratedToken(ResponseContext &context, int token, int maxTotalLens);
         // Submit an unstarted transfer under dictLocker and forwardLocker.

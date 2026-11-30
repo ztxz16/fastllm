@@ -27,6 +27,7 @@
 #include "fastllm-cuda-gdn-step.cuh"
 #include "devices/cuda/cudaworkspace.h"
 #include "fastllm-cuda-mtp.cuh"
+#include <optional>
 #ifndef USE_ROCM
 #include <cooperative_groups.h>
 #include "fastllm-cuda-ordered-reduce.cuh"
@@ -994,6 +995,33 @@ bool FastllmCudaEventComplete(void *event) {
     if (state == cudaErrorNotReady) return false;
     checkCudaErrors("Error: CUDA error when querying event!", state);
     return state == cudaSuccess;
+}
+
+void FastllmCudaRetirementEvents::Reserve(size_t count) {
+    std::lock_guard<std::mutex> lock(mutex);
+    events.reserve(count);
+    while (events.size() < count)
+        events.emplace_back(FastllmCudaEventCreate(), FastllmCudaEventDestroy);
+}
+
+std::shared_ptr<void> FastllmCudaRetirementEvents::Record(void *stream, void *lastUse) {
+    std::shared_ptr<void> fence;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto &event : events) {
+            if (event.use_count() == 1 && FastllmCudaEventComplete(event.get())) {
+                fence = event;
+                break;
+            }
+        }
+        if (!fence) {
+            fence.reset(FastllmCudaEventCreate(), FastllmCudaEventDestroy);
+            events.push_back(fence);
+        }
+    }
+    FastllmCudaStreamWaitEvent(stream, lastUse);
+    FastllmCudaEventRecord(fence.get(), stream);
+    return fence;
 }
 
 float FastllmCudaEventElapsedTime(void *start, void *end) {
@@ -6780,6 +6808,101 @@ void FastllmCudaCopyFromHostToDevice(void *dst, void *src, size_t size) {
     }
     checkCudaErrors("Error: CUDA error when copy from memory to GPU!", state);
     //cudaDeviceSynchronize();
+}
+
+namespace {
+struct HostSnapshotSlot {
+    void *host = nullptr;
+    size_t capacity = 0;
+    cudaEvent_t copied = nullptr;
+    ~HostSnapshotSlot() {
+        if (copied) { cudaEventSynchronize(copied); cudaEventDestroy(copied); }
+        if (host) cudaFreeHost(host);
+    }
+};
+
+struct HostSnapshotPool {
+    explicit HostSnapshotPool(int device) : device(device) {}
+    ~HostSnapshotPool() {
+        int previous = device;
+        cudaGetDevice(&previous);
+        cudaSetDevice(device);
+        slots.clear();
+        cudaSetDevice(previous);
+    }
+
+    int device;
+    std::mutex mutex;
+    std::vector<std::unique_ptr<HostSnapshotSlot>> slots;
+
+    // Keep smaller slots available for other packets. Releasing even a
+    // completed pinned allocation can stall submissions on a busy device.
+    HostSnapshotSlot *Add(size_t size) {
+        size_t bytes = 4096;
+        while (bytes < size && bytes <= SIZE_MAX / 2) bytes *= 2;
+        if (bytes < size) return nullptr;
+        auto slot = std::make_unique<HostSnapshotSlot>();
+        if (cudaEventCreateWithFlags(&slot->copied, cudaEventDisableTiming) != cudaSuccess ||
+            cudaMallocHost(&slot->host, bytes) != cudaSuccess) return nullptr;
+        slot->capacity = bytes;
+        slots.push_back(std::move(slot));
+        return slots.back().get();
+    }
+};
+
+HostSnapshotPool &CurrentHostSnapshots() {
+    // Rank zero can be submitted by a different thread after graph capture.
+    // A device owns its warm slots and each copy records the caller's stream.
+    const int device = FastllmCudaGetDevice();
+    static std::mutex mutex;
+    static std::map<int, HostSnapshotPool> devices;
+    static thread_local std::map<int, HostSnapshotPool *> local;
+    auto &pool = local[device];
+    if (!pool) {
+        std::lock_guard<std::mutex> lock(mutex);
+        pool = &devices.try_emplace(device, device).first->second;
+    }
+    return *pool;
+}
+} // namespace
+
+bool FastllmCudaMtpReserveHostSnapshots(size_t maxPacketBytes) {
+    auto &pool = CurrentHostSnapshots();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    // A verification can stage SWA clears, KV descriptors, budgets and
+    // arrivals while the previous round still owns its four DMA sources.
+    int available = std::count_if(pool.slots.begin(), pool.slots.end(),
+        [&](const auto &slot) { return slot->capacity >= maxPacketBytes; });
+    while (available < 8) {
+        if (!pool.Add(maxPacketBytes)) return false;
+        ++available;
+    }
+    return true;
+}
+
+bool FastllmCudaUploadHostSnapshot(void *dst, const void *src, size_t size) {
+    if (!size) return true;
+    if (!src || !dst) return false;
+    auto &pool = CurrentHostSnapshots();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    HostSnapshotSlot *available = nullptr;
+    for (const auto &slot : pool.slots) {
+        if (slot->capacity < size) continue;
+        const auto result = cudaEventQuery(slot->copied);
+        if (result == cudaErrorNotReady) continue;
+        if (result != cudaSuccess) return false;
+        available = slot.get();
+        break;
+    }
+    if (!available) available = pool.Add(size);
+    if (!available) return false;
+    std::memcpy(available->host, src, size);
+    if (cudaMemcpyAsync(dst, available->host, size, cudaMemcpyHostToDevice, cudaStreamPerThread) != cudaSuccess)
+        return false;
+    if (cudaEventRecord(available->copied, cudaStreamPerThread) == cudaSuccess) return true;
+    // An unrecorded copy must finish before another submitter can reuse its source.
+    if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) available->capacity = 0;
+    return false;
 }
 
 void FastllmCudaCopyFromPinnedHostToDevice(void *dst, void *src, size_t size) {
@@ -18633,7 +18756,11 @@ struct FastllmMtpSamplingWorkspace {
     ~FastllmMtpSamplingWorkspace() {
         if (dedicated) FastllmCudaCheckedFree(scratch);
         else if (!resident) FastllmReleaseDequantScratch(scratch, own);
-        cudaFreeHost(pinnedParameters);
+        if (pinnedParameters) cudaFreeHost(pinnedParameters);
+    }
+    bool ReserveParameterUpload() {
+        return pinnedParameters || cudaMallocHost(&pinnedParameters,
+            size_t(capacity) * 3 * sizeof(uint32_t)) == cudaSuccess;
     }
     bool UploadParameters(const float *hostTemperatures,
                  const int *hostTopKs, const float *hostTopPs, int rows, int vocab) {
@@ -18663,8 +18790,7 @@ struct FastllmMtpSamplingWorkspace {
         }
         if (resident) {
             if (params == savedParameters) return true;
-            if (!pinnedParameters && cudaMallocHost(&pinnedParameters,
-                    size_t(capacity) * 3 * sizeof(uint32_t)) != cudaSuccess) return false;
+            if (!ReserveParameterUpload()) return false;
             // The owning verifier resolves its previous event before reusing
             // this request's pinned parameters, even on another host worker.
             std::copy(params.begin(), params.end(), pinnedParameters);
@@ -18759,11 +18885,11 @@ struct FastllmDraftReplayRows {
 };
 __global__ void FastllmMtpWriteDraftReplay(FastllmDraftReplayRows values, int first, int count,
         float *anchors, float *temperatures, int *topKs, float *topPs, int vocab,
-        uint64_t *deviceSeed, uint64_t seed) {
+        uint64_t *deviceSeed, uint64_t seed, const float *continuedAnchors) {
     const int i = threadIdx.x;
     if (i >= count) return;
     const int row = first + i;
-    anchors[row] = values.anchors[i];
+    anchors[row] = continuedAnchors ? continuedAnchors[row] : values.anchors[i];
     temperatures[row] = values.temperatures[i];
     topKs[row] = vocab;
     topPs[row] = 1.0f;
@@ -18813,8 +18939,9 @@ void FastllmCudaMtpDestroyDraftSampler(void *sampler) {
     delete static_cast<FastllmMtpSamplingWorkspace *>(sampler);
 }
 static bool PrepareMtpDraftReplay(void *sampler, float *deviceAnchors, int rows,
-        const float *anchors, const float *temperatures, const uint64_t *previewSeed) {
-    if (!sampler || !deviceAnchors || !anchors || !temperatures) return false;
+        const float *anchors, const float *temperatures, const uint64_t *previewSeed,
+        const float *continuedAnchors = nullptr) {
+    if (!sampler || !deviceAnchors || (!anchors && !continuedAnchors) || !temperatures) return false;
     auto &ws = *static_cast<FastllmMtpSamplingWorkspace *>(sampler);
     if (!ws.dedicated || rows < 1 || rows > ws.capacity) return false;
     for (int i = 0; i < rows; ++i)
@@ -18827,10 +18954,11 @@ static bool PrepareMtpDraftReplay(void *sampler, float *deviceAnchors, int rows,
     for (int first = 0; first < rows;) {
         FastllmDraftReplayRows values{};
         const int count = std::min(rows - first, FastllmDraftReplayRows::capacity);
-        std::copy_n(anchors + first, count, values.anchors);
+        if (anchors) std::copy_n(anchors + first, count, values.anchors);
         std::copy_n(temperatures + first, count, values.temperatures);
         FastllmMtpWriteDraftReplay<<<1, FastllmDraftReplayRows::capacity, 0, cudaStreamPerThread>>>(
-            values, first, count, deviceAnchors, ws.temperatures, ws.topKs, ws.topPs, ws.vocab, ws.seed, seed);
+            values, first, count, deviceAnchors, ws.temperatures, ws.topKs, ws.topPs, ws.vocab, ws.seed, seed,
+            continuedAnchors);
         if (cudaGetLastError() != cudaSuccess) return false;
         first += count;
     }
@@ -18841,8 +18969,8 @@ bool FastllmCudaMtpPrepareDraftReplay(void *sampler, float *deviceAnchors, int r
     return PrepareMtpDraftReplay(sampler, deviceAnchors, rows, anchors, temperatures, nullptr);
 }
 bool FastllmCudaMtpPreviewDraftReplay(void *sampler, float *deviceAnchors, int rows,
-        const float *anchors, const float *temperatures, uint64_t seed) {
-    return PrepareMtpDraftReplay(sampler, deviceAnchors, rows, anchors, temperatures, &seed);
+        const float *anchors, const float *temperatures, uint64_t seed, const float *continuedAnchors) {
+    return PrepareMtpDraftReplay(sampler, deviceAnchors, rows, anchors, temperatures, &seed, continuedAnchors);
 }
 bool FastllmCudaMtpTryOwnerHead(void *sampler, const void *base, const void *embedding,
         const void *weight, float *ids, float *probabilities, int vocab, int steps) {
@@ -19229,24 +19357,77 @@ bool FastllmCudaMtpSampleDraftDevice(float *logits, float *proposalProbs,
                                               output, 1, vocabSize, vocabSize, 1, workspace);
 }
 
+namespace {
+struct MtpRelayReadback {
+    int *tokens = nullptr;
+    size_t capacity = 0;
+    bool Reserve(size_t count) {
+        if (count <= capacity) return true;
+        int *next = nullptr;
+        if (cudaMallocHost(&next, count * sizeof(int)) != cudaSuccess) return false;
+        if (tokens) cudaFreeHost(tokens);
+        tokens = next;
+        capacity = count;
+        return true;
+    }
+    ~MtpRelayReadback() { if (tokens) cudaFreeHost(tokens); }
+};
+
+struct MtpRelayTicket {
+    std::unique_ptr<FastllmMtpSamplingWorkspace> workspace;
+    MtpRelayReadback hostIds, result;
+    cudaEvent_t released = nullptr;
+    int batch = 0, drafts = 0, vocab = 0;
+    bool pending = false, issued = false;
+
+    ~MtpRelayTicket() {
+        if (issued) cudaEventSynchronize(released);
+        if (released) cudaEventDestroy(released);
+    }
+    bool Prepare(int rows, int vocabulary) {
+        if (pending) return false;
+        if (!released && cudaEventCreateWithFlags(&released, cudaEventDisableTiming) != cudaSuccess) return false;
+        if (!workspace || workspace->capacity < rows || workspace->vocab != vocabulary) {
+            if (issued && cudaEventSynchronize(released) != cudaSuccess) return false;
+            workspace.reset();
+            workspace.reset(new FastllmMtpSamplingWorkspace(rows, vocabulary, false, true));
+            if (!workspace->scratch) { workspace.reset(); return false; }
+        } else if (issued && cudaStreamWaitEvent(cudaStreamPerThread, released, 0) != cudaSuccess) return false;
+        workspace->rows = rows;
+        // The compact host snapshot and the residual repair kernel expect
+        // the prefix counts immediately after this round's live output.
+        workspace->emitted = workspace->output + rows;
+        return workspace->ReserveParameterUpload() && hostIds.Reserve(rows) && result.Reserve(size_t(rows) * 2);
+    }
+};
+}
 static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalProbs,
                                     const float *temperatures, const int *topKs,
                                     const float *topPs, const int *draftTokenIds,
                                     int *output, int *acceptedDraftTokens,
                                     int batch, int draftTokens, int vocabSize, bool topKFirst,
                                     FastllmMtpAcceptedCallback callback = nullptr, void *context = nullptr,
-                                    void (*smallConsumer)(const int *, void *) = nullptr, bool deviceIds = false) {
+                                    void (*smallConsumer)(const int *, void *) = nullptr, bool deviceIds = false,
+                                    FastllmMtpRelayCallback relay = nullptr, unsigned char *recovered = nullptr,
+                                    MtpRelayTicket *deferred = nullptr, const int *caps = nullptr) {
+    auto failed = [&](const char *stage, int row = -1, int value = -1) {
+        if (relay) fprintf(stderr, "[DSpark] verification failed at %s: batch=%d drafts=%d row=%d value=%d cuda=%s\n",
+            stage, batch, draftTokens, row, value, cudaGetErrorString(cudaPeekAtLastError()));
+        return false;
+    };
     if (!logits || !proposalProbs || !temperatures || !topKs || !topPs ||
-        !draftTokenIds || !output || !acceptedDraftTokens || batch <= 0 ||
-        draftTokens <= 0 || vocabSize <= 0) return false;
+        !draftTokenIds || (!deferred && (!output || !acceptedDraftTokens)) || batch <= 0 ||
+        draftTokens <= 0 || vocabSize <= 0) return failed("arguments");
     const int rows = batch * (draftTokens + 1);
     if (!deviceIds) {
         for (int i = 0; i < batch * draftTokens; ++i)
-            if (draftTokenIds[i] < 0 || draftTokenIds[i] >= vocabSize) return false;
+            if (draftTokenIds[i] < 0 || draftTokenIds[i] >= vocabSize) return failed("proposal id", i / draftTokens, draftTokenIds[i]);
     }
-    FastllmMtpSamplingWorkspace ws(rows, vocabSize);
+    std::optional<FastllmMtpSamplingWorkspace> temporary;
+    if (!deferred) temporary.emplace(rows, vocabSize);
+    auto &ws = deferred ? *deferred->workspace : *temporary;
     ws.topKFirst = topKFirst;
-    if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize)) return false;
+    if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize)) return failed("normalize");
     if (FastllmMtpUsesSmallRejection(batch, draftTokens, vocabSize)) {
         if (deviceIds)
             return FastllmCudaMtpRejectionFromProbabilities(ws.a, proposalProbs,
@@ -19254,7 +19435,11 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
         return FastllmCudaMtpRejectionFromHostProbabilities(ws.a, proposalProbs,
             draftTokenIds, output, acceptedDraftTokens, batch, draftTokens, vocabSize, smallConsumer, context);
     }
-    if (!deviceIds) FastllmCudaCopyFromHostToDevice(ws.draftIds, (void*)draftTokenIds, batch * draftTokens * sizeof(int));
+    if (deferred) {
+        std::copy_n(draftTokenIds, size_t(batch) * draftTokens, deferred->hostIds.tokens);
+        if (cudaMemcpyAsync(ws.draftIds, deferred->hostIds.tokens, size_t(batch) * draftTokens * sizeof(int),
+                cudaMemcpyHostToDevice, cudaStreamPerThread) != cudaSuccess) return false;
+    } else if (!deviceIds) FastllmCudaCopyFromHostToDevice(ws.draftIds, (void*)draftTokenIds, batch * draftTokens * sizeof(int));
     int *ids = deviceIds ? const_cast<int *>(draftTokenIds) : ws.draftIds;
     cudaStream_t stream = cudaStreamPerThread;
     const uint64_t seed = FastllmMtpSamplingSeed();
@@ -19267,25 +19452,52 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
             batch, draftTokens, vocabSize, true, nullptr, seed,
             nullptr, 0, stream);
     }
-    if (state != cudaSuccess) return false;
+    if (state != cudaSuccess) return failed("chain sampling", -1, state);
     // emitted counts the accepted prefix; accepted also counts later positions
     // after the first rejection and must never be used as the commit length.
-    if (callback) callback(context, ws.emitted);
-    std::vector<int> result(rows + batch);
-    FastllmCudaCopyFromDeviceToHost(result.data(), ws.output, result.size() * sizeof(int));
-    DeviceSync();
-    std::copy_n(result.data(), rows, output);
-    std::copy_n(result.data() + rows, batch, acceptedDraftTokens);
+    if (relay) {
+        static thread_local MtpRelayReadback inbox;
+        const size_t count = size_t(rows) + batch;
+        auto &host = deferred ? deferred->result : inbox;
+        if (caps) {
+            if (std::any_of(caps, caps + batch, [=](int n) { return n < 0 || n > draftTokens; }) ||
+                !FastllmCudaUploadHostSnapshot(ws.accepted, caps, size_t(batch) * sizeof(int)))
+                return failed("publish output budgets");
+        }
+        if (!host.Reserve(count) || !FastllmCudaMtpFinalizeRelayRows(ws.a, proposalProbs, ids,
+            ws.output, batch, draftTokens, vocabSize, seed, caps ? ws.accepted : nullptr)) return failed("finalize output");
+        // Snapshot accepted output before the next backbone borrows graph scratch.
+        // The producer stream's last read also fences reuse of the sampler workspace.
+        if (cudaMemcpyAsync(host.tokens, ws.output, count * sizeof(int), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+            return failed("submit result copy");
+        relay(context, ws.emitted, ws.output);
+        if (deferred) {
+            if (cudaEventRecord(deferred->released, stream) != cudaSuccess) return false;
+            deferred->pending = deferred->issued = true;
+            return true;
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return failed("collect output");
+        std::copy_n(inbox.tokens, rows, output);
+        std::copy_n(inbox.tokens + rows, batch, acceptedDraftTokens);
+    } else {
+        if (callback) callback(context, ws.emitted);
+        std::vector<int> result(rows + batch);
+        FastllmCudaCopyFromDeviceToHost(result.data(), ws.output, result.size() * sizeof(int));
+        DeviceSync();
+        std::copy_n(result.data(), rows, output);
+        std::copy_n(result.data() + rows, batch, acceptedDraftTokens);
+    }
     for (int b = 0; b < batch; ++b) {
         int n = acceptedDraftTokens[b];
-        if (n < 0 || n > draftTokens) return false;
+        if (n < 0 || n > draftTokens) return failed("accepted prefix", b, n);
         int &next = output[b * (draftTokens + 1) + n];
-        if (next == -1 && n < draftTokens &&
+        if (recovered) recovered[b] = next == -1;
+        if (!relay && next == -1 && n < draftTokens &&
             !FastllmCudaMtpRecoverRoundedResidual(ws.a, proposalProbs, ids, ws.output, next,
-                b, n, draftTokens, vocabSize, seed, nullptr)) return false;
+                b, n, draftTokens, vocabSize, seed, nullptr)) return failed("rounded residual", b, n);
         for (int i = 0; i <= n; ++i)
             if (output[b * (draftTokens + 1) + i] < 0 ||
-                output[b * (draftTokens + 1) + i] >= vocabSize) return false;
+                output[b * (draftTokens + 1) + i] >= vocabSize) return failed("output token", b, output[b * (draftTokens + 1) + i]);
     }
     return true;
 }
@@ -19295,6 +19507,92 @@ bool FastllmCudaMtpRejectionSamplingTopKFirstDeviceIds(float *logits, float *pro
         int *output, int *accepted, int batch, int drafts, int vocab) {
     return FastllmCudaMtpRejectionSamplingImpl(logits, proposalProbs, temperatures, topKs, topPs,
         deviceTokens, output, accepted, batch, drafts, vocab, true, nullptr, nullptr, nullptr, true);
+}
+
+bool FastllmCudaMtpRejectionWithRelay(float *logits, float *proposalProbs,
+        const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,
+        int *output, int *accepted, int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue,
+        void *context, unsigned char *recovered, const int *caps) {
+    if (!enqueue || FastllmMtpUsesSmallRejection(batch, drafts, vocab)) return false;
+    return FastllmCudaMtpRejectionSamplingImpl(logits, proposalProbs, temperatures, topKs, topPs,
+        draftTokenIds, output, accepted, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, recovered, nullptr, caps);
+}
+
+bool FastllmCudaMtpReserveRelay(void *&ticket, int batch, int drafts, int vocab) {
+    if (batch <= 0 || drafts < 1 || drafts >= INT_MAX || batch > INT_MAX / (drafts + 1) || vocab < 1)
+        return false;
+    if (!ticket) ticket = new MtpRelayTicket;
+    auto &state = *static_cast<MtpRelayTicket *>(ticket);
+    const int width = drafts + 1;
+    if (state.workspace && state.workspace->capacity >= batch * width && state.workspace->vocab == vocab)
+        return !state.pending;
+    // Avoid reallocating the two full-vocabulary arrays at every admission.
+    const int aligned = batch <= (INT_MAX / width) - 7 ? (batch + 7) / 8 * 8 : batch;
+    if (state.Prepare(aligned * width, vocab)) return true;
+    return aligned != batch && state.Prepare(batch * width, vocab);
+}
+
+bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
+        const float *temperatures, const int *topKs, const float *topPs, const int *ids,
+        int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue, void *context, const int *caps) {
+    if (!enqueue || batch <= 0 || drafts < 1 || drafts >= INT_MAX || batch > INT_MAX / (drafts + 1) ||
+        vocab < 1 || FastllmMtpUsesSmallRejection(batch, drafts, vocab)) return false;
+    if (!ticket) ticket = new MtpRelayTicket;
+    auto &state = *static_cast<MtpRelayTicket *>(ticket);
+    if (!state.Prepare(batch * (drafts + 1), vocab)) return false;
+    state.batch = batch; state.drafts = drafts; state.vocab = vocab;
+    try {
+        if (FastllmCudaMtpRejectionSamplingImpl(logits, proposal, temperatures, topKs, topPs, ids,
+            nullptr, nullptr, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, nullptr, &state, caps))
+            return true;
+    } catch (...) {
+        cudaStreamSynchronize(cudaStreamPerThread);
+        throw;
+    }
+    cudaStreamSynchronize(cudaStreamPerThread);
+    return false;
+}
+
+bool FastllmCudaMtpResolveRelay(void *ticket, int *output, int *accepted) {
+    auto *state = static_cast<MtpRelayTicket *>(ticket);
+    if (!state || !state->pending || !output || !accepted) {
+        fprintf(stderr, "[DSpark] Missing pending owner acceptance result.\n");
+        return false;
+    }
+    const auto status = cudaEventSynchronize(state->released);
+    if (status != cudaSuccess) {
+        fprintf(stderr, "[DSpark] Owner result event failed: %s\n", cudaGetErrorString(status));
+        return false;
+    }
+    state->pending = false;
+    const int width = state->drafts + 1, rows = state->batch * width;
+    const int *tokens = state->result.tokens;
+    for (int b = 0; b < state->batch; ++b) {
+        const int prefix = tokens[rows + b];
+        if (prefix < 0 || prefix >= width) {
+            fprintf(stderr, "[DSpark] Invalid owner prefix: batch=%d row=%d prefix=%d width=%d\n",
+                    state->batch, b, prefix, width);
+            return false;
+        }
+        for (int i = 0; i <= prefix; ++i) {
+            const int token = tokens[b * width + i];
+            if (token >= 0 && token < state->vocab) continue;
+            fprintf(stderr, "[DSpark] Invalid owner result: batch=%d row=%d step=%d prefix=%d token=%d vocab=%d\n",
+                    state->batch, b, i, prefix, token, state->vocab);
+            return false;
+        }
+    }
+    std::copy_n(tokens, rows, output);
+    std::copy_n(tokens + rows, state->batch, accepted);
+    return true;
+}
+void FastllmCudaMtpDestroyRelay(void *ticket) { delete static_cast<MtpRelayTicket *>(ticket); }
+void FastllmCudaMtpDiscardRelay(void *ticket) {
+    auto *state = static_cast<MtpRelayTicket *>(ticket);
+    if (state && state->pending) {
+        cudaEventSynchronize(state->released);
+        state->pending = false;
+    }
 }
 
 bool FastllmCudaMtpRejectionWithAccepted(float *logits, float *proposalProbs,
@@ -27246,13 +27544,20 @@ struct TokenConstraintDeviceProgram {
     std::shared_ptr<const fastllm::TokenConstraintProgram> source;
     fastllm::Data next, maskIds, masks, offsets, bytes, stops;
     TokenConstraintDeviceView view;
-    explicit TokenConstraintDeviceProgram(std::shared_ptr<const fastllm::TokenConstraintProgram> p)
+    TokenConstraintDeviceProgram(std::shared_ptr<const fastllm::TokenConstraintProgram> p,
+                                 const std::shared_ptr<fastllm::CudaWorkspace> &arena)
         : source(std::move(p)) {
-        auto upload = [](fastllm::Data &data, const void *src, size_t size) {
+        auto upload = [&](fastllm::Data &data, const void *src, size_t size) {
             data.dataType = fastllm::INT32; data.UpdateUnitSize();
             data.Resize({(int)((size + 3) / 4 + 1)});
             data.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{FastllmCudaGetDevice()}, false);
-            data.Allocate(false);
+            if (arena) data.cudaData = fastllm::AllocateCudaWorkspace(arena, data.GetBytes(), false);
+            if (data.cudaData) {
+                data.expansionSize = data.Count(0);
+                data.expansionBytes = data.GetBytes();
+            } else {
+                data.Allocate(false);
+            }
             if (size) FastllmCudaCopyFromHostToDevice(data.cudaData, const_cast<void *>(src), size);
         };
         upload(next, source->transitions.data(), source->transitions.size() * sizeof(int));
@@ -27266,22 +27571,101 @@ struct TokenConstraintDeviceProgram {
             (int)source->maskIds.size()};
     }
 };
+// Batches on the same device share immutable grammar tables. A private PD
+// receiver can populate them while the current decode target is still running.
+struct TokenConstraintProgramCache {
+    using Program = std::shared_ptr<TokenConstraintDeviceProgram>;
+    static constexpr size_t budget = 128 * 1024 * 1024;
+    std::shared_ptr<fastllm::CudaWorkspace> arena;
+    std::mutex mutex;
+    std::vector<Program> entries;
+    size_t bytes = 0;
+
+    std::once_flag reserveOnce;
+    void Reserve(int device) {
+        // Reserve while creating the first batch. A new tool schema can then
+        // arrive on a transport thread without draining the running model for cudaMalloc.
+        if (FastllmCudaGraphIsCapturingFast()) return;
+        std::call_once(reserveOnce, [&] {
+            try {
+                auto storage = std::make_shared<fastllm::CudaWorkspace>(device, budget, 1024 * 1024);
+                std::lock_guard<std::mutex> lock(mutex);
+                arena = std::move(storage);
+            } catch (const std::runtime_error &) {
+                if (FastllmCudaGetThreadError()) throw;
+                // A small device can still upload individual tables through its ordinary pool.
+            }
+        });
+    }
+
+    Program FindLocked(const std::shared_ptr<const fastllm::TokenConstraintProgram> &source) {
+        auto it = std::find_if(entries.begin(), entries.end(), [&](const auto &p) { return p->source == source; });
+        if (it == entries.end()) return {};
+        auto result = *it;
+        std::rotate(it, it + 1, entries.end());
+        return result;
+    }
+    Program Get(const std::shared_ptr<const fastllm::TokenConstraintProgram> &source) {
+        std::shared_ptr<fastllm::CudaWorkspace> storage;
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            if (auto p = FindLocked(source)) return p;
+            storage = arena;
+        }
+        // Allocation, synchronous upload, and destruction must not block a
+        // different request looking up an already resident program.
+        auto uploaded = std::make_shared<TokenConstraintDeviceProgram>(source, storage);
+        // A pageable H2D can return after staging on this thread's stream.
+        // Publish only after every table is visible to all device streams.
+        checkCudaErrors("Error publishing tool grammar tables", cudaStreamSynchronize(cudaStreamPerThread));
+        std::vector<Program> evicted;
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            if (auto p = FindLocked(source)) return p;
+            entries.push_back(uploaded);
+            bytes += source->Bytes();
+            while (entries.size() > 1 && bytes > budget) {
+                bytes -= entries.front()->source->Bytes();
+                evicted.push_back(std::move(entries.front()));
+                entries.erase(entries.begin());
+            }
+        }
+        return uploaded;
+    }
+};
+std::shared_ptr<TokenConstraintProgramCache> ConstraintCacheForDevice(int device, bool create) {
+    static std::mutex mutex;
+    static std::map<int, std::weak_ptr<TokenConstraintProgramCache>> caches;
+    std::lock_guard<std::mutex> guard(mutex);
+    auto &entry = caches[device];
+    auto result = entry.lock();
+    if (!result && create) entry = result = std::make_shared<TokenConstraintProgramCache>();
+    return result;
+}
 struct TokenConstraintBatch {
     int capacity, steps, count = 0, vocab = 0, device;
-    fastllm::Data descriptors, states;
+    fastllm::Data descriptors, states, nextStates;
+    std::shared_ptr<TokenConstraintProgramCache> programCache;
+    cudaEvent_t previewDone[2]{};
+    int previewSlot = 1, staged = 0;
+    ~TokenConstraintBatch() {
+        for (auto event : previewDone) if (event) { cudaEventSynchronize(event); cudaEventDestroy(event); }
+    }
     std::vector<std::shared_ptr<TokenConstraintDeviceProgram>> leases;
     struct Upload {
         void *host = nullptr;
         std::vector<std::shared_ptr<TokenConstraintDeviceProgram>> previous;
         ~Upload() { if (host) FastllmCudaHostFree(host); }
     } uploads[2];
-    TokenConstraintBatch(int capacity, int steps) : capacity(capacity), steps(steps), device(FastllmCudaGetDevice()) {
+    TokenConstraintBatch(int capacity, int steps) : capacity(capacity), steps(steps), device(FastllmCudaGetDevice()),
+            programCache(ConstraintCacheForDevice(device, true)) {
         fastllm::AssertInFastLLM(capacity > 0 && steps > 0, "Invalid constraint batch capacity.");
         auto allocate = [&](fastllm::Data &data, size_t bytes) {
             data.dataType = fastllm::INT32; data.UpdateUnitSize(); data.Resize({(int)((bytes + 3) / 4)});
             data.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{device}, false); data.Allocate(false);
         };
         allocate(descriptors, capacity * sizeof(TokenConstraintDeviceView));
+        allocate(nextStates, size_t(capacity) * sizeof(int));
         allocate(states, (size_t)capacity * (steps + 1) * sizeof(int));
     }
 };
@@ -27296,6 +27680,24 @@ __global__ void TokenConstraintMaskKernel(const TokenConstraintDeviceView *progr
     if (row < rows && word < words) mask[(size_t)row * words + word] =
         TokenConstraintWord(programs[row], states[row], word, words);
 }
+__device__ int TokenConstraintStep(const TokenConstraintDeviceView &p, int state, int token, int vocab) {
+    if (token < 0 || token >= vocab) return -1;
+    if (!p.next) return state;
+    if (!(TokenConstraintWord(p, state, token / 32, (vocab + 31) / 32) & (uint32_t(1) << (token % 32)))) return -1;
+    if (!p.stops[token]) for (int i = p.offsets[token]; i < p.offsets[token + 1] && state >= 0; ++i)
+        state = p.next[(size_t)state * 256 + p.bytes[i]];
+    return state;
+}
+struct AcceptedConstraintRows { int sources[128]; };
+__global__ void StageAcceptedConstraintRows(AcceptedConstraintRows source, int first, int count,
+        const TokenConstraintDeviceView *programs, const int *states, int stride, int vocab,
+        const int *prefix, const int *output, int width, int *next) {
+    const int i = threadIdx.x;
+    if (i >= count) return;
+    const int row = first + i, slot = source.sources[i], k = prefix[row];
+    next[row] = k < 0 || k >= width ? -1 : TokenConstraintStep(programs[slot],
+        states[size_t(k) * stride + slot], output[size_t(row) * width + k], vocab);
+}
 __global__ void TokenConstraintAdvanceKernel(const TokenConstraintDeviceView *programs,
         const int *before, int *after, float *tokens, int rows, int vocab, bool finalStep,
         int *sampledTokens = nullptr) {
@@ -27304,12 +27706,7 @@ __global__ void TokenConstraintAdvanceKernel(const TokenConstraintDeviceView *pr
     auto p = programs[row]; int state = before[row];
     float value = tokens[row];
     if (!(value >= 0 && value < vocab) || value != (int)value) state = -1;
-    else if (p.next) {
-        int token = (int)value;
-        if (!(TokenConstraintWord(p, state, token / 32, (vocab + 31) / 32) & (uint32_t(1) << (token % 32)))) state = -1;
-        else if (!p.stops[token]) for (int i = p.offsets[token]; i < p.offsets[token + 1] && state >= 0; ++i)
-            state = p.next[(size_t)state * 256 + p.bytes[i]];
-    }
+    else state = TokenConstraintStep(p, state, (int)value, vocab);
     after[row] = state;
     // Do not feed an invalid sampled ID to a later embedding in this graph.
     // The terminal sentinel is checked by the existing bulk result readback.
@@ -27342,9 +27739,19 @@ __global__ void TokenConstraintApplyKernel(const TokenConstraintDeviceView *prog
 std::shared_ptr<void> FastllmCudaCreateTokenConstraintBatch(int capacity, int steps) {
     return std::make_shared<TokenConstraintBatch>(capacity, steps);
 }
+void FastllmCudaReserveTokenConstraintPrograms(void *handle) {
+    auto &b = *static_cast<TokenConstraintBatch *>(handle);
+    b.programCache->Reserve(b.device);
+}
+std::shared_ptr<void> FastllmCudaPreloadTokenConstraintProgram(
+        const std::shared_ptr<const fastllm::TokenConstraintProgram> &program) {
+    auto cache = ConstraintCacheForDevice(FastllmCudaGetDevice(), false);
+    return cache && program ? cache->Get(program) : nullptr;
+}
 void FastllmCudaInitTokenConstraintUploads(void *handle) {
     auto &b = *static_cast<TokenConstraintBatch *>(handle);
     for (auto &upload : b.uploads) {
+        if (upload.host) continue;
         upload.host = FastllmCudaHostMalloc(size_t(b.capacity) * (sizeof(TokenConstraintDeviceView) + sizeof(int)));
         fastllm::AssertInFastLLM(upload.host != nullptr, "Cannot reserve constraint upload staging");
     }
@@ -27367,8 +27774,6 @@ static void PrepareTokenConstraintRows(void *handle,
     }
     b.leases.resize(programs.size());
     b.count = programs.size(); b.vocab = vocab;
-    static thread_local std::map<int, std::vector<std::shared_ptr<TokenConstraintDeviceProgram>>> caches;
-    auto &cache = caches[b.device];
     std::vector<TokenConstraintDeviceView> synchronousViews(upload ? 0 : programs.size());
     auto *views = upload ? static_cast<TokenConstraintDeviceView *>(upload->host) : synchronousViews.data();
     int *pinnedStates = upload ? reinterpret_cast<int *>(views + b.capacity) : nullptr;
@@ -27402,18 +27807,8 @@ static void PrepareTokenConstraintRows(void *handle,
         }
         fastllm::AssertInFastLLM(source->vocab == vocab && states[row] >= 0 &&
             states[row] < (int)source->maskIds.size(), "Invalid compiled constraint state.");
-        if (!lease || lease->source != source) {
-            auto it = std::find_if(cache.begin(), cache.end(), [&](const auto &p) { return p->source == source; });
-            if (it == cache.end()) lease = std::make_shared<TokenConstraintDeviceProgram>(source);
-            else { lease = *it; cache.erase(it); }
-            cache.push_back(lease);
-        }
+        if (!lease || lease->source != source) lease = b.programCache->Get(source);
         views[row] = lease->view;
-    }
-    size_t bytes = 0;
-    for (const auto &p : cache) bytes += p->source->Bytes();
-    while (cache.size() > 1 && bytes > 128 * 1024 * 1024) {
-        bytes -= cache.front()->source->Bytes(); cache.erase(cache.begin());
     }
     if (upload) flush(b.count);
     else {
@@ -27435,6 +27830,62 @@ void FastllmCudaUpdateTokenConstraintRows(void *handle, int slot,
 void FastllmCudaReleaseTokenConstraintUpload(void *handle, int slot) {
     auto &b = *static_cast<TokenConstraintBatch *>(handle);
     b.uploads[slot].previous.clear();
+}
+bool FastllmCudaStageAcceptedConstraintRows(void *handle, const std::vector<int> &sourceRows,
+        const int *prefix, const int *output, int width) {
+    auto &b = *static_cast<TokenConstraintBatch *>(handle);
+    b.staged = 0;
+    if (!prefix || !output || width <= 1 || width > b.steps + 1 || sourceRows.empty() ||
+        sourceRows.size() > size_t(b.capacity) || std::any_of(sourceRows.begin(), sourceRows.end(),
+            [&](int index) { return index < 0 || index >= b.count; })) return false;
+    for (size_t first = 0; first < sourceRows.size();) {
+        AcceptedConstraintRows src{};
+        const int n = std::min<size_t>(128, sourceRows.size() - first);
+        std::copy_n(sourceRows.data() + first, n, src.sources);
+        StageAcceptedConstraintRows<<<1, 128, 0, cudaStreamPerThread>>>(src, int(first), n,
+            static_cast<const TokenConstraintDeviceView *>(b.descriptors.cudaData),
+            static_cast<const int *>(b.states.cudaData), b.capacity, b.vocab, prefix, output, width,
+            static_cast<int *>(b.nextStates.cudaData));
+        checkCudaErrors("Stage accepted constraint rows", cudaGetLastError());
+        first += n;
+    }
+    b.staged = int(sourceRows.size());
+    return true;
+}
+
+bool FastllmCudaBindContinuedConstraints(void *handle,
+        const std::vector<std::shared_ptr<const fastllm::TokenConstraintProgram>> &programs,
+        const std::vector<int> &initialStates, const std::vector<int> &sourceRows, int vocab) {
+    auto &b = *static_cast<TokenConstraintBatch *>(handle);
+    if (sourceRows.size() > programs.size() || (!sourceRows.empty() && int(sourceRows.size()) != b.staged))
+        return false;
+    for (size_t i = 0; i < sourceRows.size(); ++i) {
+        int old = sourceRows[i];
+        if (old < 0 || old >= int(b.leases.size()) || (b.leases[old] ? b.leases[old]->source : nullptr) != programs[i])
+            return false;
+    }
+    FastllmCudaInitTokenConstraintUploads(handle);
+    const int slot = b.previewSlot ^= 1;
+    auto &event = b.previewDone[slot];
+    if (event) checkCudaErrors("Reuse constraint upload", cudaEventSynchronize(event));
+    else checkCudaErrors("Create constraint upload fence", cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    const std::vector<char> retain(programs.size(), false);
+    PrepareTokenConstraintRows(handle, programs, initialStates, vocab, slot, &retain);
+    // An eager fallback may install another program before this graph finishes.
+    // Keep both displaced and new device programs alive through the preview.
+    auto &leases = b.uploads[slot].previous;
+    leases.insert(leases.end(), b.leases.begin(), b.leases.end());
+    if (!sourceRows.empty()) checkCudaErrors("Bind accepted constraint cursors",
+        cudaMemcpyAsync(b.states.cudaData, b.nextStates.cudaData, sourceRows.size() * sizeof(int),
+                        cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    b.staged = 0;
+    checkCudaErrors("Record constraint upload", cudaEventRecord(event, cudaStreamPerThread));
+    return true;
+}
+
+void FastllmCudaSealContinuedConstraints(void *handle) {
+    auto &b = *static_cast<TokenConstraintBatch *>(handle);
+    checkCudaErrors("Fence constrained proposal", cudaEventRecord(b.previewDone[b.previewSlot], cudaStreamPerThread));
 }
 void FastllmCudaTokenConstraintMask(void *handle, int step, uint32_t *mask) {
     auto &b = *static_cast<TokenConstraintBatch *>(handle);

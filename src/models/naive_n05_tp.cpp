@@ -897,6 +897,7 @@ bool NaiveN05FlashModel::CommitBoundVerifyCaches(
             const auto &key = caches[row]->front().first;
             auto id = tpRequestIds.find(&key);
             if (id == tpRequestIds.end() || id->second != request.identity || request.key != &key ||
+                request.ownerDevice != AttentionParallelState::RequestPlan::Request::Owner(key) ||
                 request.length != past[row] || key.dims[1] != past[row] || counts[row] < 0 ||
                 counts[row] > tpServingState->verifyWidth) return false;
         }
@@ -982,7 +983,7 @@ std::vector<int> NaiveN05FlashModel::LocalServingGraphBuckets(int maxRequests) c
     // Speculative verification also uses the owner's reserved window slots.
     if (!draftEnabled) return DecodeGraphBatchBuckets(RunningRequestsPerGroup(maxRequests));
     auto buckets = SpeculativeGraphBuckets(WindowRequestsPerGroup(maxRequests));
-    if (attentionDP > 1 && buckets.back() > 48)
+    if (attentionDP > 1 && buckets.back() > 48 && !NaiveAllSpeculativeGraphBatches())
         buckets.insert(std::lower_bound(buckets.begin(), buckets.end(), 48), 48);
     return buckets;
 }
@@ -2772,6 +2773,14 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
     for (size_t i = 0; i < sequenceCount && i < buf.sequences.size(); ++i)
         buf.sequences[i]->capacity = state.sequenceCapacities[localSequences ? localSequences->at(i) : i];
     const int actualRows = state.verifying ? inputIds.dims[1] : batch ? batch->Size() : state.rows;
+    const size_t localInputBytes = attentionParallel ? sizeof(int) * size_t(state.rows / attentionDP) : 0;
+    const bool deviceVerifyInputs = state.mode == TPDecodeState::Replay && state.verifying &&
+        attentionParallel && attentionParallel->servingPadded && batch && batch->proposals &&
+        !batch->proposals->continuationRows.empty() && !storage.inputStorage.dims.empty() &&
+        attentionParallel->ranks[rank].positions.cudaData && attentionParallel->ranks[rank].liveKeys.cudaData &&
+        attentionParallel->ranks[rank].positions.expansionBytes >= localInputBytes &&
+        attentionParallel->ranks[rank].liveKeys.expansionBytes >= localInputBytes &&
+        tpServingState->pipelineInputSlot < 0 && (!capture || (!capture->compositeDraft && capture->draftInputs.empty()));
     auto liveLengths = [&]() {
         std::vector<int> lengths(state.rows);
         if (attentionParallel && attentionParallel->verifyLengths) {
@@ -2833,6 +2842,10 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
             } else FastllmCudaCurrentThreadStreamWaitEvent(tpServingState->sampling->Ready(inputSlot));
             // DP replays the original model graph after the device input
             // update; TP uses its prepared input/model/gather composite.
+        } else if (deviceVerifyInputs) {
+            buf.inputIds.Resize({1, state.rows});
+            buf.positions.Resize({1, state.rows});
+            buf.liveKeys.Resize({state.rows});
         } else if (hostInputs && !storage.inputStorage.dims.empty()) {
             // Copy integer lengths as bytes, preserving their representation.
             buf.inputIds.Resize({1, state.rows});
@@ -2889,7 +2902,7 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
             }
             FastllmCudaCopyFromHostToDevice(buf.liveKeys.cudaData, lengths.data(), state.rows * sizeof(int));
         }
-        if (attentionParallel && inputSlot < 0) {
+        if (attentionParallel && inputSlot < 0 && !deviceVerifyInputs) {
             auto &local = attentionParallel->ranks[rank];
             auto &group = attentionParallel->groups[attentionParallel->runtime.Layout().AttentionOwner(rank)];
             if (!group.positions.empty()) {
@@ -2902,12 +2915,16 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
             }
         }
         if (storage.cacheDirty) {
-            FastllmCudaCopyFromHostToDevice(storage.cacheTable.cudaData,
+            if (deviceVerifyInputs) AssertInFastLLM(FastllmCudaUploadHostSnapshot(storage.cacheTable.cudaData,
+                storage.hostCache.data(), storage.hostCache.size() * sizeof(void *)), "Cannot upload verification cache bindings.");
+            else FastllmCudaCopyFromHostToDevice(storage.cacheTable.cudaData,
                 storage.hostCache.data(), storage.hostCache.size() * sizeof(void *));
             storage.cacheDirty = false;
         }
         if (storage.mapsDirty) {
-            FastllmCudaCopyFromHostToDevice(storage.cacheMaps.cudaData,
+            if (deviceVerifyInputs) AssertInFastLLM(FastllmCudaUploadHostSnapshot(storage.cacheMaps.cudaData,
+                storage.hostMaps.data(), storage.hostMaps.size()), "Cannot upload verification cache mapping.");
+            else FastllmCudaCopyFromHostToDevice(storage.cacheMaps.cudaData,
                 storage.hostMaps.data(), storage.hostMaps.size());
             storage.mapsDirty = false;
         }
@@ -2918,7 +2935,29 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
                 !batch->proposals->rows.empty()) {
             const auto &src = *batch->proposals;
             for (auto event : src.ready) FastllmCudaCurrentThreadStreamWaitEvent(event);
-            AssertInFastLLM(FastllmCudaMtpGatherVerifyIds((float *)buf.inputIds.cudaData,
+            if (deviceVerifyInputs) {
+                const int width = tpServingState->verifyWidth;
+                auto &local = attentionParallel->ranks[rank];
+                const int localSlots = localSequences->size();
+                const int slots = state.rows / width;
+                AssertInFastLLM(src.rows.size() == src.continuationRows.size() &&
+                    src.rows.size() == src.promptPositions.size() && src.rows.size() <= size_t(slots) &&
+                    local.positions.cudaData && local.liveKeys.cudaData &&
+                    local.positions.expansionBytes >= size_t(localSlots) * width * sizeof(float) &&
+                    local.liveKeys.expansionBytes >= size_t(localSlots) * width * sizeof(int),
+                    "Invalid continued verification storage.");
+                local.positions.Resize({1, localSlots * width});
+                local.liveKeys.Resize({localSlots * width});
+                std::vector<FastllmMtpVerifyRow> rows(slots, {nullptr, nullptr, 0, 0, 0, -1});
+                for (size_t i = 0; i < src.rows.size(); ++i)
+                    rows[i] = {src.rows[i], src.continuationRows[i], src.strides[i],
+                        attentionParallel->verifyLengths->at(i), src.promptPositions[i], -1};
+                for (int i = 0; i < localSlots; ++i) rows.at(localSequences->at(i)).localSlot = i;
+                AssertInFastLLM(FastllmCudaMtpGatherVerifyInputs((float *)buf.inputIds.cudaData,
+                    (float *)buf.positions.cudaData, (int *)buf.liveKeys.cudaData, (float *)local.positions.cudaData,
+                    (int *)local.liveKeys.cudaData, rows.data(), slots, localSlots, width, weight["lm_head.weight"].dims[0]),
+                    "Cannot assemble continued verification inputs.");
+            } else AssertInFastLLM(FastllmCudaMtpGatherVerifyIds((float *)buf.inputIds.cudaData,
                 tpServingState->verifyWidth, src.rows.data(), src.strides.data(),
                 attentionParallel->verifyLengths->data(), src.rows.size(), weight["lm_head.weight"].dims[0]),
                 "Cannot assemble draft verification tokens.");
@@ -3083,7 +3122,7 @@ Data NaiveN05FlashModel::ForwardTensorParallel(const Data &inputIds, const Data 
     // Only the proposal continuation installs per-rank body dependencies.
     // Other target work (notably a short tail after a batched subgroup) must
     // not race a prefetched collective on independent multi-GPU streams.
-    if (!capture || !capture->prepareDraft) JoinDraftLookahead();
+    if ((!capture || !capture->prepareDraft) && !TargetWaitsForDraftOnDevice(capture, batch)) JoinDraftLookahead();
 
     auto *trace = inference_trace::CurrentForward();
     PrepareTensorParallel();

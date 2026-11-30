@@ -9,6 +9,8 @@
 #include "naive_n05_tp.h"
 #include "naive_n05_parallel.h"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-token-constraint.h"
+#include "models/mimo_tool_grammar.h"
 #endif
 
 namespace fastllm {
@@ -309,6 +311,7 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
     Data transientTail;
     Data &WireTail() { return transientTail.cudaData ? transientTail : draft->prefixHidden; }
     std::vector<std::pair<fastkv::Buffer, fastkv::Buffer>> draftCopies;
+    std::function<void()> preloadGrammar;
     int length;
     bool received = false, committed = false;
 
@@ -316,9 +319,7 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
         // Commit transfers the draft to the live request. Only an abandoned
         // receive still owns it here, and all transport writes have finished.
         if (!draft) return;
-        std::lock_guard<std::mutex> guard(model.historyMutex);
-        if (model.idleDraftContexts.size() < size_t(model.maxBatch > 0 ? model.maxBatch : 512))
-            model.idleDraftContexts.push_back(std::move(draft));
+        model.RecycleDraftContext(std::move(draft), false);
     }
 
     GpuPDReceive(NaiveN05FlashModel &m, ResponseContext &context)
@@ -327,27 +328,7 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
         CheckPD(length > 0 && length <= model.max_positions, "invalid GPU receive length");
         if (!model.pdReceivePools) model.pdReceivePools = std::make_shared<GpuPDPools>();
         const int rows = std::min(length, model.window - 1), ranks = devices.size();
-        reservation->Init(model.block_cnt, model.dataType, model.kvCacheDataType);
-        // Direct DMA can outlive a cancelled request. Keep the window grant
-        // with the receive buffers until their last transport lease retires.
         if (!model.TryAdmitResponseContext(&context)) throw fastkv::CapacityBusy("PD window slots exhausted");
-        reservation->pastKeyValues.front().first.kvStorageOwner = context.pastKeyValues.front().first.kvStorageOwner;
-        fastkv::Writer metadata;
-        metadata.String(model.PDLayout()); metadata.U32(length);
-        for (int layer = 0; layer < model.block_cnt; ++layer) for (int part = 0; part < 2; ++part) {
-            const bool swa = model.slidingLayers[layer]; const auto &cfg = swa ? model.sliding : model.full;
-            auto &root = part ? reservation->pastKeyValues[layer].second : reservation->pastKeyValues[layer].first;
-            root.dataType = model.LayerKVType(layer); root.UpdateUnitSize();
-            root.Resize({1, swa ? rows : length, cfg.kvHeads * (part ? cfg.valueDim : cfg.headDim) +
-                (!swa && !part ? model.PackedIndexerWidth() : 0)});
-            root.dataDevice = CUDA; root.dataDeviceIds = devices; root.multiDeviceData = true;
-            metadata.Ints(root.dims);
-            for (int device : devices) {
-                auto *local = new Data(root.dataType);
-                local->dataDevice = CUDA; local->dataDeviceIds = {device}; local->isKVCache = true;
-                root.multiDeviceDatas[device] = local;
-            }
-        }
         // Check page availability before mutating any pool. Admission on the
         // model lane serializes these checks with forward and other receives.
         std::vector<std::pair<int, size_t>> windowPlan;
@@ -378,6 +359,40 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
         std::vector<fastkv::Buffer> arenas;
         if (model.PDExportPool()) arenas = model.PDExportPool()->AcquireBatch(windowPlan);
         else for (const auto &item : windowPlan) arenas.push_back(fastkv::Buffer::Allocate(item.second,item.first));
+        // Waiting for a staging lease is normal under load. Allocate the per-layer
+        // descriptors only once the transfer can actually reserve that lease.
+        if (ranks == 1 && model.draftEnabled && model.DeviceContinuationEnabled() &&
+            context.generationConfig.tool_call_grammar) {
+            // Targets runs on the transport worker before this request can be
+            // published to decode. Only immutable tables are shared with the sampler.
+            preloadGrammar = [this, cfg = context.generationConfig]() mutable {
+                RestorePDDevice restore;
+                FastllmCudaSetDevice(devices.front());
+                model.PrepareToolCallConstraint(cfg);
+                auto program = cfg.tool_call_grammar->Compile(cfg.tool_call_grammar_state).first;
+                FastllmCudaPreloadTokenConstraintProgram(program);
+            };
+        }
+        reservation->Init(model.block_cnt, model.dataType, model.kvCacheDataType);
+        // Direct DMA can outlive a cancelled request. Keep the window grant
+        // with the receive buffers until their last transport lease retires.
+        reservation->pastKeyValues.front().first.kvStorageOwner = context.pastKeyValues.front().first.kvStorageOwner;
+        fastkv::Writer metadata;
+        metadata.String(model.PDLayout()); metadata.U32(length);
+        for (int layer = 0; layer < model.block_cnt; ++layer) for (int part = 0; part < 2; ++part) {
+            const bool swa = model.slidingLayers[layer]; const auto &cfg = swa ? model.sliding : model.full;
+            auto &root = part ? reservation->pastKeyValues[layer].second : reservation->pastKeyValues[layer].first;
+            root.dataType = model.LayerKVType(layer); root.UpdateUnitSize();
+            root.Resize({1, swa ? rows : length, cfg.kvHeads * (part ? cfg.valueDim : cfg.headDim) +
+                (!swa && !part ? model.PackedIndexerWidth() : 0)});
+            root.dataDevice = CUDA; root.dataDeviceIds = devices; root.multiDeviceData = true;
+            metadata.Ints(root.dims);
+            for (int device : devices) {
+                auto *local = new Data(root.dataType);
+                local->dataDevice = CUDA; local->dataDeviceIds = {device}; local->isKVCache = true;
+                root.multiDeviceDatas[device] = local;
+            }
+        }
         windows.resize(ranks);
         for (int rank = 0; rank < ranks; ++rank) {
             const int device = devices[rank]; FastllmCudaSetDevice(device);
@@ -425,7 +440,19 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
                         add(local.dataType,rows,width,false,{view});
                     } else {
                         auto &pool = *model.tpPagedCaches[worldRank][layer * 2 + part];
-                        if (model.PreparePagedCache(local,pool,length,&tables,&context.pastKeyValues.front().first))
+                        int reserveEnd = length;
+                        if (model.DeviceContinuationEnabled() && model.attentionDP > 1 && ranks == 1) {
+                            // RDMA writes only the prompt. Keep one private page ahead so the
+                            // first verification can join the running graph near a page boundary.
+                            const int limit = std::min(model.max_positions, model.tokensLimit > 0 ? model.tokensLimit : INT_MAX);
+                            const int spare = model.WindowRequestsPerGroup(model.maxBatch) + 1;
+                            std::lock_guard<std::mutex> guard(pool.pageIndexLocker);
+                            const int promptPages = (length - 1) / pool.pageLen + 1;
+                            if (pool.FreePageCount() >= promptPages + spare)
+                                reserveEnd += std::max(0, std::min({pool.pageLen, limit - length,
+                                    int(std::min<int64_t>(INT_MAX, int64_t(pool.maxPages) * pool.pageLen)) - length}));
+                        }
+                        if (model.PreparePagedCache(local,pool,reserveEnd,&tables,&context.pastKeyValues.front().first))
                             tables.back().first = 0;
                         // Private unwritten pages may be reordered before their
                         // first upload, reducing scatter spans without copying.
@@ -506,6 +533,10 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
             for (auto &span : result[i]) { bytes += span.Size(); span = span.WithLease(reservation); }
             CheckPD(bytes == sizes[i], "invalid GPU state bytes");
         }
+        if (preloadGrammar) {
+            preloadGrammar();
+            preloadGrammar = {};
+        }
         received = true; return result;
     }
     void CommitShards(ResponseContext &context, const fastkv::Message &wire) override {
@@ -550,6 +581,44 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
         received = true;
         Commit(context);
     }
+    void FinishPrivateReceive() override {
+        if (devices.size() == 1 && model.draftEnabled && model.DeviceContinuationEnabled() &&
+            !model.HasPDResidentPrefixCache()) StagePrivate();
+    }
+    bool privateCopiesReady = false;
+    void CopyPrivateRank(int rank) {
+        StateCopies copies; const int rows = std::min(length,model.window - 1);
+        for (int layer = 0; layer < model.block_cnt; ++layer) if (model.slidingLayers[layer])
+            for (int part = 0; part < 2; ++part) {
+                auto &root = part ? reservation->pastKeyValues[layer].second : reservation->pastKeyValues[layer].first;
+                auto &local = *root.multiDeviceDatas.at(devices[rank]);
+                const size_t rowBytes = GetDataBytes(local.dataType,1,local.dims.back());
+                const int first = model.tpSwaRingCache ? (length - rows) % model.window : 0;
+                const int count = std::min(rows,model.window-first);
+                const char *source = static_cast<const char *>(windows[rank][layer * 2 + part].Data());
+                copies.Add(static_cast<char *>(local.cudaData)+first*rowBytes,source,count*rowBytes);
+                if (count < rows) copies.Add(local.cudaData,source+count*rowBytes,(rows-count)*rowBytes);
+            }
+        bool ok = true;
+        for (const auto &copy : draftCopies) {
+            const auto &to = copy.first, &from = copy.second;
+            if (to.Device() == from.Device()) copies.Add(to.MutableData(), from.Data(), from.Size());
+            else if (ok) ok = FastllmCudaMemcpyPeerAsyncCurrentThread(
+                to.Device(), to.MutableData(), from.Device(), from.Data(), from.Size());
+        }
+        copies.Submit();
+        CheckPD(ok, "draft prefix transfer failed");
+    }
+    bool StagePrivate() override {
+        if (devices.size() != 1) return false;
+        if (privateCopiesReady) return true;
+        CheckPD(received && !committed, "staging an incomplete GPU transfer");
+        RestorePDDevice restore;
+        FastllmCudaSetDevice(devices.front());
+        CopyPrivateRank(0);
+        privateCopiesReady = true;
+        return true;
+    }
     void Commit(ResponseContext &context) override {
         CheckPD(received && !committed && context.pastKeyValues.size() == reservation->pastKeyValues.size(),
                 "GPU transfer not ready");
@@ -559,29 +628,9 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
             for (const auto &local : root->multiDeviceDatas)
                 CheckPD(local.second->dims.empty() && local.second->pageIndex.empty(), "GPU receive overwrites state");
         }
-        RunPDWorkers(model.attentionParallel ? &model.attentionParallel->runtime : nullptr,model.tpWorkers,devices,[&](int rank) {
-            StateCopies copies; const int rows = std::min(length,model.window - 1);
-            for (int layer = 0; layer < model.block_cnt; ++layer) if (model.slidingLayers[layer])
-                for (int part = 0; part < 2; ++part) {
-                    auto &root = part ? reservation->pastKeyValues[layer].second : reservation->pastKeyValues[layer].first;
-                    auto &local = *root.multiDeviceDatas.at(devices[rank]);
-                    const size_t rowBytes = GetDataBytes(local.dataType,1,local.dims.back());
-                    const int first = model.tpSwaRingCache ? (length - rows) % model.window : 0;
-                    const int count = std::min(rows,model.window-first);
-                    const char *source = static_cast<const char *>(windows[rank][layer * 2 + part].Data());
-                    copies.Add(static_cast<char *>(local.cudaData)+first*rowBytes,source,count*rowBytes);
-                    if (count < rows) copies.Add(local.cudaData,source+count*rowBytes,(rows-count)*rowBytes);
-                }
-            bool ok = true;
-            for (const auto &copy : draftCopies) {
-                const auto &to = copy.first, &from = copy.second;
-                if (to.Device() == from.Device()) copies.Add(to.MutableData(), from.Data(), from.Size());
-                else if (ok) ok = FastllmCudaMemcpyPeerAsyncCurrentThread(
-                    to.Device(), to.MutableData(), from.Device(), from.Data(), from.Size());
-            }
-            copies.Submit();
-            CheckPD(ok, "draft prefix transfer failed");
-        });
+        if (!privateCopiesReady)
+            RunPDWorkers(model.attentionParallel ? &model.attentionParallel->runtime : nullptr, model.tpWorkers,
+                         devices, [&](int rank) { CopyPrivateRank(rank); });
         model.InvalidateTensorParallelCache(model.attentionParallel ? &context.pastKeyValues.front().first : nullptr);
         for (int layer = 0; layer < model.block_cnt; ++layer) for (int part = 0; part < 2; ++part) {
             auto &source = part ? reservation->pastKeyValues[layer].second : reservation->pastKeyValues[layer].first;
@@ -634,14 +683,31 @@ bool NaiveN05FlashModel::SelectPDRequestGroup(ResponseContext &context,
         const std::vector<size_t> &available, size_t required) {
     CheckPD(available.size() == size_t(attentionDP), "invalid PD group budgets");
     const int previous = PDRequestGroup(context);
-    if (available.at(previous) >= required && TryAdmitResponseContext(&context)) return true;
+    int group = -1;
+    // All DP ranks replay the graph sized for the fullest rank. Place an
+    // unpinned receiver before it owns pages; count in-flight reservations as
+    // well as decoding requests. Round-robin placement breaks occupancy ties.
+    if (IsPDDecode() && VerifiedDecodeWidth() && activeWindowSlots && !saveHistoryChat &&
+        context.pdPrefillGroup < 0 && !context.pastKeyValues.front().first.kvStorageOwner) {
+        const auto &slots = *activeWindowSlots;
+        std::lock_guard<std::mutex> guard(activeWindowSlots->mutex);
+        for (int offset = 0; offset < attentionDP; ++offset) {
+            const int g = (previous + offset) % attentionDP;
+            if (available[g] < required || (int)slots.free[g].size() <= slots.spareRows) continue;
+            if (group < 0 || slots.free[g].size() > slots.free[group].size()) group = g;
+        }
+    }
+    if ((group < 0 || group == previous) && available.at(previous) >= required &&
+        TryAdmitResponseContext(&context)) return true;
     // A full session lane queues until its budget or SWA slot is released.
     if (context.pdPrefillGroup >= 0) return false;
     if (!context.pastKeyValues.empty() && context.pastKeyValues.front().first.kvStorageOwner) return false;
-    int group = -1;
-    for (int g = 0; g < attentionDP; ++g)
-        if (available[g] >= required && (!activeWindowSlots || activeWindowSlots->Available(g)) &&
-            (group < 0 || available[g] > available[group])) group = g;
+    if (group < 0 || group == previous) {
+        group = -1;
+        for (int g = 0; g < attentionDP; ++g)
+            if (available[g] >= required && (!activeWindowSlots || activeWindowSlots->Available(g)) &&
+                (group < 0 || available[g] > available[group])) group = g;
+    }
     if (group < 0) return false;
     // Only an unadmitted, empty context can change owner. Drop the queued
     // prefix hint; no page or cached SWA state has been borrowed yet.

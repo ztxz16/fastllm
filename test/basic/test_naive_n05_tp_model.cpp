@@ -15,6 +15,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 #include <iostream>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -289,6 +290,22 @@ struct NaiveN05PrefixCacheTestAccess {
 #endif
 namespace fastllm {
 struct NaiveN05GraphTestAccess {
+    static void CheckIndependentPDReservation(NaiveN05FlashModel &model, int device, void *expectedKV) {
+        // Verification can own historyMutex for the whole next-graph submission.
+        // A warm PD receive must still acquire storage on its target rank.
+        std::unique_lock<std::mutex> verification(model.historyMutex);
+        auto receive = std::async(std::launch::async, [&] {
+            FastllmCudaSetDevice(device);
+            return model.ReservePDDraft(16, device, false);
+        });
+        const bool independent = receive.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        verification.unlock();
+        auto context = receive.get();
+        if (!independent || context->committed != 16 || context->kv.empty() ||
+            context->kv.front().first.cudaData != expectedKV)
+            throw std::runtime_error("PD reservation blocked on verification or lost its warm rank-local KV");
+        model.RecycleDraftContext(std::move(context));
+    }
     static std::pair<int, bool> SwaLayout(const NaiveN05FlashModel &model) {
         return {model.window, model.tpSwaRingCache};
     }
@@ -1219,7 +1236,7 @@ class Fixture : public NaiveN05FlashModel {
         // against two synchronous restores using the same immutable snapshots.
         jobs.clear(); jobs.resize(2);
         for (auto *set : {&actual, &expected})
-            for (auto &ctx : *set) idleDraftContexts.push_back(std::move(ctx));
+            for (auto &ctx : *set) RecycleDraftContext(std::move(ctx));
         ResponseContext scalarRestore[2], batchedRestore[2];
         for (int rank = 0; rank < 2; ++rank) {
             const auto &snap = batch.prefixes[rank].front();
@@ -2226,7 +2243,7 @@ class Fixture : public NaiveN05FlashModel {
         ShutdownRuntime();
         if (batching && !batchedPrefills) throw std::runtime_error("prefill batching was never exercised");
 #ifdef FASTLLM_TEST_VERIFY_GRAPH_HOOKS
-        idleDraftContexts.clear();
+        SetIdleDraftContexts({});
         inspectDraftPrefixAllocations = false;
         std::lock_guard<std::mutex> guard(draftPrefixAllocationMutex);
         if (!draftPrefixAllocations.empty())
@@ -5825,8 +5842,8 @@ class DraftFixture : public NaiveN05FlashModel {
                     throw std::runtime_error("TP context input reuse");
                 ++checks;
             }
-            reference.idleDraftContexts.push_back(std::move(a));
-            candidate.idleDraftContexts.push_back(std::move(b));
+            reference.RecycleDraftContext(std::move(a));
+            candidate.RecycleDraftContext(std::move(b));
         }
         if (!failVerifyBegin && !failVerifyInstantiate && verifyGraphLaunches == 0) throw std::runtime_error("no TP graph replay");
         if ((failVerifyBegin || failVerifyInstantiate) && verifyGraphLaunches != 0) throw std::runtime_error("TP graph failure not rolled back");
@@ -5876,7 +5893,7 @@ class DraftFixture : public NaiveN05FlashModel {
         }
         for (auto &old : contexts) {
             const int rank = old->deviceRank; void *pointer = old->kv[0].first.cudaData;
-            idleDraftContexts.push_back(std::move(old));
+            RecycleDraftContext(std::move(old));
             auto reused = CreateDraftContext();
             if (reused->committed || reused->deviceRank != rank || reused->kv[0].first.cudaData != pointer)
                 throw std::runtime_error("draft DP replacement lost storage ownership");
@@ -5893,24 +5910,25 @@ class DraftFixture : public NaiveN05FlashModel {
         NaiveN05GraphTestAccess::SetDraftDevices(*this, ranks);
         auto otherOwner = std::make_shared<DraftContext>();
         otherOwner->deviceRank = 0;
-        idleDraftContexts.push_back(otherOwner);
+        RecycleDraftContext(otherOwner);
         auto local = CreateDraftContext({1});
-        if (local->deviceRank != 1 || idleDraftContexts.size() != 1 || idleDraftContexts.front() != otherOwner)
+        if (local->deviceRank != 1 || TakeIdleDraftContext(0) != otherOwner)
             throw std::runtime_error("an idle cache displaced the target KV owner");
         AppendDraftContext(h, 0, *local);
         void *localKV = local->kv.front().first.cudaData;
-        idleDraftContexts.insert(idleDraftContexts.begin(), std::move(local));
+        RecycleDraftContext(std::move(local));
+        RecycleDraftContext(otherOwner);
+        NaiveN05GraphTestAccess::CheckIndependentPDReservation(*this, 1, localKV);
         auto reused = CreateDraftContext({1});
         if (reused->committed || reused->deviceRank != 1 || reused->kv.empty() ||
-            reused->kv.front().first.cudaData != localKV || idleDraftContexts.size() != 1 ||
-            idleDraftContexts.front() != otherOwner)
+            reused->kv.front().first.cudaData != localKV || TakeIdleDraftContext(1))
             throw std::runtime_error("draft DP failed to reuse the matching owner's KV");
         maxBatch = 1;
         ResponseContext released;
         draftContexts[&released.pastKeyValues] = std::move(reused);
         OnResponseContextRemoved(&released);
-        if (idleDraftContexts.size() != 1 || idleDraftContexts.back()->kv.empty() ||
-            idleDraftContexts.back()->kv.front().first.cudaData != localKV)
+        auto retired = TakeIdleDraftContext(1);
+        if (!retired || retired->kv.empty() || retired->kv.front().first.cudaData != localKV || TakeIdleDraftContext(-1))
             throw std::runtime_error("draft DP failed to recycle within the request limit");
         draftEnabled = true;
         bool rejected = false;
@@ -6125,7 +6143,7 @@ class DraftFixture : public NaiveN05FlashModel {
         if (!failVerifyBegin && !failVerifyInstantiate) {
             for (bool lowLatency : {false, true}) {
                 auto run = [&](const std::vector<int> &ids, const std::vector<DraftContext *> &rows, Data &result) {
-                    return lowLatency ? RunDraftLowLatencyBatch(ids, rows, result) : RunDraftBatch(ids, rows, result);
+                    return lowLatency ? RunDraftLowLatencyBatch(ids, rows, result, -1, nullptr, nullptr) : RunDraftBatch(ids, rows, result);
                 };
                 // Prepare a long/long pair once, then serve mixed, reordered,
                 // short/short and original owners with capture disabled.
@@ -6273,7 +6291,7 @@ class DraftFixture : public NaiveN05FlashModel {
                 ++checks;
             }
             // Exercise the same bounded storage transfer as request removal.
-            idleDraftContexts.push_back(std::move(candidate));
+            RecycleDraftContext(std::move(candidate));
         }
         if (!failVerifyBegin && !failVerifyInstantiate && verifyGraphLaunches == 0)
             throw std::runtime_error("draft did not replay a graph");

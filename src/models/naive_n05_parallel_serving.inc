@@ -18,8 +18,17 @@ std::shared_ptr<NaiveN05FlashModel::TPDecodeState> NaiveN05FlashModel::SelectAtt
         if (length <= 1 || length > max_positions) return nullptr;
         longest = std::max(longest, length);
     }
-    const auto shape = DecodeGraphBatch::Select(
-        *std::max_element(counts.begin(), counts.end()) * attentionDP, serving.batchBuckets);
+    const int peak = *std::max_element(counts.begin(), counts.end());
+    int requested = peak * attentionDP;
+    // Leave room on each owner for handoffs arriving during verification. The
+    // continuation replays this collective layout before the next roster is known.
+    if (!serving.preparing && serving.verifyWidth && verifiedResultConsumer && IsPDDecode() &&
+        DeviceContinuationEnabled() && peak >= 16 && !serving.batchBuckets.empty() &&
+        requested <= serving.batchBuckets.back()) {
+        requested += std::min(4 * attentionDP, serving.batchBuckets.back() - requested);
+        longest += std::min(2 * serving.verifyWidth, max_positions - longest);
+    }
+    const auto shape = DecodeGraphBatch::Select(requested, serving.batchBuckets);
     if (!shape) return nullptr;
     // Captured kernels read each row's live length. A long-capacity graph also
     // handles shorter rows (Indexer selects all valid keys when length <= K),
@@ -232,6 +241,56 @@ bool NaiveN05FlashModel::ForwardAttentionParallelServing(const Data &inputIds,
 #endif
 }
 
+#ifdef USE_CUDA
+bool NaiveN05FlashModel::ReadServingCacheBindings(const Data &key, const Data &value, int rank, int layer,
+        int past, int count, int paddedWidth, bool verifying, bool preparing, bool privateWrite, void **bindings) {
+    for (int part = 0; part < 2; ++part) {
+        const Data &root = part ? value : key;
+        auto it = root.multiDeviceDatas.find(tpDevices[rank]);
+        if (it == root.multiDeviceDatas.end() || !it->second) return false;
+        const Data &local = *it->second;
+        const auto &cfg = slidingLayers[layer] ? sliding : full;
+        const int width = std::max(1, cfg.kvHeads / AttentionTPSize()) *
+            (part ? cfg.valueDim : cfg.headDim) + (!part ? LocalIndexerCacheWidth(layer, rank) : 0);
+        const int required = slidingLayers[layer] ? (verifying ?
+            std::min(past, window - 1) + count : std::min(past + count, window)) : past + count;
+        if (verifying && slidingLayers[layer] && (local.expansionDims.size() != 3 ||
+            local.expansionDims[1] < window + paddedWidth)) return false;
+        const int rootWidth = cfg.kvHeads * (part ? cfg.valueDim : cfg.headDim) +
+            (!part && !slidingLayers[layer] ? PackedIndexerWidth() : 0);
+        // A DP root is metadata only and may retain the caller's
+        // default dtype. Captured reads/writes use the local payload.
+        if (root.dims.size() != 3 || root.dims[0] != 1 || root.dims[2] != rootWidth ||
+            root.expansionDims.size() != 3 || root.expansionDims[1] < required) return false;
+        // Graph descriptors retain dtype, strides and page geometry.
+        // Only payload/page-table addresses are dynamically rebound.
+        const bool paged = !slidingLayers[layer] && !tpPagedCaches.empty();
+        if (local.isPagedKVCache != paged || (paged &&
+            (local.pagedKVCacheData != tpPagedCaches[rank][layer * 2 + part].get() ||
+             local.pageLen != local.pagedKVCacheData->pageLen))) return false;
+        if (!local.cudaData || local.dataDevice != CUDA || local.dataType != LayerKVType(layer) ||
+            (uintptr_t)local.cudaData % 16 || local.strides.size() != 3 ||
+            local.strides[1] != width || local.strides[2] != 1 ||
+            !FastllmNaiveCanResizeKVLength(local, required, width) ||
+            (!preparing && local.isPagedKVCache &&
+             (int64_t)local.pageIndex.size() * local.pageLen < required)) return false;
+        if (privateWrite && paged) {
+            auto &pool = *local.pagedKVCacheData;
+            std::lock_guard<std::mutex> lock(pool.pageIndexLocker);
+            for (int page = past / local.pageLen; page <= (required - 1) / local.pageLen; ++page)
+                if (pool.pageRefCount.at(local.pageIndex.at(page)) != 1) return false;
+        }
+        bindings[part] = local.isPagedKVCache ? local.pagedKVCacheData->cudaData : local.cudaData;
+        bindings[part + 2] = local.isPagedKVCache ? local.cudaData : nullptr;
+        if (!part && HasSeparateIndexer() && !slidingLayers[layer] && HasLocalIndexer(layer, rank)) {
+            bindings[4] = IndexerStorage(layer, rank).cudaData;
+            bindings[6] = bindings[2];
+        }
+    }
+    return true;
+}
+#endif
+
 bool NaiveN05FlashModel::PrepareAttentionParallelServingDecode(const TargetBatch *batch) {
 #ifdef USE_CUDA
     auto &dp = *attentionParallel;
@@ -239,9 +298,9 @@ bool NaiveN05FlashModel::PrepareAttentionParallelServingDecode(const TargetBatch
     auto &graph = *tpDecodeState;
     const bool preparing = tpServingState->preparing;
     // The owned scheduler already checked live request identities, order and
-    // lengths both before and after page reservation. A graph change, COW or
-    // allocation invalidates this path; padding has no independent KV state.
-    if (!preparing && dp.reuseBindings && dp.plan.graph.lock() == tpDecodeState)
+    // lengths, physical owners, page capacity and sharing for this table.
+    // Extra padding slots have no bindings of their own.
+    if (!preparing && dp.reuseBindings)
         return graph.active = true;
     auto prepareRank = [&](int rank) {
         const auto &group = dp.groups[dp.runtime.Layout().AttentionOwner(rank)];
@@ -281,45 +340,9 @@ bool NaiveN05FlashModel::PrepareAttentionParallelServingDecode(const TargetBatch
                 continue;
             }
             void *bindings[8] = {};
-            if (live) for (int part = 0; part < 2; ++part) {
-                Data &root = part ? batch->Value(seq, layer) : batch->Key(seq, layer);
-                auto it = root.multiDeviceDatas.find(tpDevices[rank]);
-                if (it == root.multiDeviceDatas.end() || !it->second) return false;
-                const Data &local = *it->second;
-                const auto &cfg = slidingLayers[layer] ? sliding : full;
-                const int width = std::max(1, cfg.kvHeads / AttentionTPSize()) *
-                    (part ? cfg.valueDim : cfg.headDim) + (!part ? LocalIndexerCacheWidth(layer, rank) : 0);
-                const int past = batch->Key(seq, 0).dims[1];
-                const int count = dp.verifyLengths ? dp.verifyLengths->at(seq) : 1;
-                const int required = slidingLayers[layer] ? (graph.verifying ?
-                    std::min(past, window - 1) + count : std::min(past + count, window)) : past + count;
-                if (graph.verifying && slidingLayers[layer] && (local.expansionDims.size() != 3 ||
-                    local.expansionDims[1] < window + batch->lengths[seq])) return false;
-                const int rootWidth = cfg.kvHeads * (part ? cfg.valueDim : cfg.headDim) +
-                    (!part && !slidingLayers[layer] ? PackedIndexerWidth() : 0);
-                // A DP root is metadata only and may retain the caller's
-                // default dtype. Captured reads/writes use the local payload.
-                if (root.dims.size() != 3 || root.dims[0] != 1 || root.dims[2] != rootWidth ||
-                    root.expansionDims.size() != 3 || root.expansionDims[1] < required) return false;
-                // Graph descriptors retain dtype, strides and page geometry.
-                // Only payload/page-table addresses are dynamically rebound.
-                const bool paged = !slidingLayers[layer] && !tpPagedCaches.empty();
-                if (local.isPagedKVCache != paged || (paged &&
-                    (local.pagedKVCacheData != tpPagedCaches[rank][layer * 2 + part].get() ||
-                     local.pageLen != local.pagedKVCacheData->pageLen))) return false;
-                if (!local.cudaData || local.dataDevice != CUDA || local.dataType != LayerKVType(layer) ||
-                    (uintptr_t)local.cudaData % 16 || local.strides.size() != 3 ||
-                    local.strides[1] != width || local.strides[2] != 1 ||
-                    !FastllmNaiveCanResizeKVLength(local, required, width) ||
-                    (!preparing && local.isPagedKVCache &&
-                     (int64_t)local.pageIndex.size() * local.pageLen < required)) return false;
-                bindings[part] = local.isPagedKVCache ? local.pagedKVCacheData->cudaData : local.cudaData;
-                bindings[part + 2] = local.isPagedKVCache ? local.cudaData : nullptr;
-                if (!part && stride == 8 && HasLocalIndexer(layer, rank)) {
-                    bindings[4] = IndexerStorage(layer, rank).cudaData;
-                    bindings[6] = bindings[2];
-                }
-            }
+            if (live && !ReadServingCacheBindings(batch->Key(seq, layer), batch->Value(seq, layer), rank, layer,
+                batch->Key(seq, 0).dims[1], dp.verifyLengths ? dp.verifyLengths->at(seq) : 1,
+                batch->lengths[seq], graph.verifying, preparing, false, bindings)) return false;
             for (int part = 0; part < stride; ++part)
                 if (storage.hostCache[slot + part] != bindings[part]) {
                     storage.hostCache[slot + part] = bindings[part]; storage.cacheDirty = true;

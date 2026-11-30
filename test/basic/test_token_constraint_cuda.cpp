@@ -4,6 +4,7 @@
 #include "naive-n05-cuda.cuh"
 #include <cuda_runtime.h>
 #include <chrono>
+#include <future>
 #include <limits>
 #include <iostream>
 #include <stdexcept>
@@ -126,6 +127,13 @@ static void RejectionPositions() {
     grammar.Bind(Vocabulary(vocab), {260});
     auto compiled = grammar.Compile(0);
     auto constraints = FastllmCudaCreateTokenConstraintBatch(batch, steps);
+    int device = FastllmCudaGetDevice();
+    auto received = std::async(std::launch::async, [device, program = compiled.first] {
+        FastllmCudaSetDevice(device);
+        return FastllmCudaPreloadTokenConstraintProgram(program);
+    }).get();
+    Check(received && received == FastllmCudaPreloadTokenConstraintProgram(compiled.first),
+          "PD transport and sampler must share the uploaded grammar program");
     FastllmCudaPrepareTokenConstraintBatch(constraints.get(),
         std::vector<std::shared_ptr<const TokenConstraintProgram>>(batch, compiled.first), std::vector<int>(batch, compiled.second), vocab);
     const int path[] = {256, 257, 258, int('z'), 259};
@@ -170,6 +178,48 @@ static void RejectionPositions() {
         int state = 0;
         for (int step = 0; step < accepted[row]; ++step) state = grammar.AdvanceToken(state, path[step]);
         Check(grammar.AdvanceToken(state, expected[row]) >= 0, "correction committed from wrong grammar state");
+    }
+    // Compact the previous owner rows, keep different rejection depths and add
+    // a PD arrival with its own grammar. Check the very next sampling mask.
+    const std::vector<int> source{5, 3, 0};
+    std::vector<int> compactPrefix, compactOutput, nextCpu;
+    for (int old : source) {
+        compactPrefix.push_back(accepted[old]);
+        const auto first = sampled.begin() + old * (steps + 1);
+        compactOutput.insert(compactOutput.end(), first, first + steps + 1);
+        int state = 0;
+        for (int k = 0; k <= accepted[old]; ++k) state = grammar.AdvanceToken(state, first[k]);
+        nextCpu.push_back(state);
+    }
+    Data prefix, output, nextMask;
+    Allocate(prefix, INT32, {int(source.size())});
+    Allocate(output, INT32, {int(source.size()), steps + 1});
+    FastllmCudaCopyFromHostToDevice(prefix.cudaData, compactPrefix.data(), prefix.GetBytes());
+    FastllmCudaCopyFromHostToDevice(output.cudaData, compactOutput.data(), output.GetBytes());
+    Check(FastllmCudaStageAcceptedConstraintRows(constraints.get(), source, (int *)prefix.cudaData,
+        (int *)output.cudaData, steps + 1), "stage accepted grammar cursors");
+    MimoToolGrammar arrival({{"B", {"x"}}}, true, false);
+    arrival.Bind(Vocabulary(vocab), {260});
+    const int arrivalState = arrival.AdvanceToken(0, 256);
+    const auto incoming = arrival.Compile(arrivalState);
+    std::vector<std::shared_ptr<const TokenConstraintProgram>> programs(source.size(), compiled.first);
+    std::vector<int> initial(source.size(), compiled.second);
+    programs.push_back(incoming.first); initial.push_back(incoming.second);
+    auto wrong = programs; wrong.front() = incoming.first;
+    Check(!FastllmCudaBindContinuedConstraints(constraints.get(), wrong, initial, source, vocab),
+          "reused a cursor from a different program");
+    Check(FastllmCudaBindContinuedConstraints(constraints.get(), programs, initial, source, vocab), "bind continued cursors");
+    const int words = (vocab + 31) / 32;
+    Allocate(nextMask, INT32, {int(programs.size()), words});
+    FastllmCudaTokenConstraintMask(constraints.get(), 0, (uint32_t *)nextMask.cudaData);
+    FastllmCudaSealContinuedConstraints(constraints.get());
+    std::vector<uint32_t> got(programs.size() * words);
+    FastllmCudaCopyFromDeviceToHost(got.data(), nextMask.cudaData, nextMask.GetBytes());
+    for (size_t row = 0; row < programs.size(); ++row) {
+        auto mask = row < source.size() ? grammar.Mask(nextCpu[row]) : arrival.Mask(arrivalState);
+        for (int token = 0; token < vocab; ++token)
+            Check((got[row * words + token / 32] >> (token % 32) & 1) ==
+                  (!mask || ((*mask)[token / 32] >> (token % 32) & 1)), "wrong continued grammar mask");
     }
     Cuda(cudaGraphExecDestroy(exec)); Cuda(cudaGraphDestroy(graph));
 }
@@ -278,10 +328,35 @@ static void Benchmark(int count, bool header = false) {
         << " graph_constraint_ms=" << graphMs[1] << " old_verify_mask_ms=" << oldVerify
         << " new_verify_mask_ms=" << newVerify << '\n';
 }
+static void FrozenUpload() {
+    const int vocab = 4097, words = (vocab + 31) / 32;
+    Check(GetFastllmEnv().cudaMemCheck, "frozen-upload requires FASTLLM_CUDA_MEM_CHECK=1");
+    auto batch = FastllmCudaCreateTokenConstraintBatch(1, 2);
+    FastllmCudaReserveTokenConstraintPrograms(batch.get());
+    Data mask;
+    Allocate(mask, INT32, {words});
+    MimoToolGrammar grammar({{"NewTool", {"path"}}}, false, true);
+    grammar.Bind(Vocabulary(vocab), {260});
+    const auto compiled = grammar.Compile(0);
+    const auto expected = grammar.Mask(0);
+    DisableCudaMalloc();
+    auto lease = std::async(std::launch::async, [&] {
+        FastllmCudaSetDevice(0);
+        return FastllmCudaPreloadTokenConstraintProgram(compiled.first);
+    }).get();
+    Check(bool(lease), "could not preload new grammar after freezing allocations");
+    FastllmCudaPrepareTokenConstraintBatch(batch.get(), {compiled.first}, {compiled.second}, vocab);
+    FastllmCudaTokenConstraintMask(batch.get(), 0, (uint32_t *)mask.cudaData);
+    mask.ToDevice(DataDevice::CPU);
+    Check(std::equal(expected->begin(), expected->end(), (uint32_t *)mask.cpuData),
+          "preloaded grammar changed its mask");
+    std::cout << "PASS frozen cold grammar upload\n";
+}
 int main(int argc, char **argv) {
     int count; if (cudaGetDeviceCount(&count) != cudaSuccess || !count) return 77;
     try {
         FastllmCudaSetDevice(0);
+        if (argc > 1 && std::string(argv[1]) == "--frozen-upload") { FrozenUpload(); return 0; }
         for (int steps = 2; steps <= 8; ++steps) Correctness(steps);
         InvalidBranch(); RejectionPositions();
         if (argc > 1 && std::string(argv[1]) == "--benchmark") { for (int batch : {1, 16, 64, 128}) Benchmark(batch); Benchmark(128, true); }

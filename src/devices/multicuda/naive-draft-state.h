@@ -32,6 +32,7 @@
 namespace fastllm {
 namespace naive_draft_detail {
 inline int DraftGraphBucket(int count, int limit) {
+    if (NaiveAllSpeculativeGraphBatches()) return std::max(1, count);
     int bucket = 1;
     while (bucket < count && bucket <= INT_MAX / 2) bucket *= 2;
     return std::max(count, std::min(bucket, limit));
@@ -298,11 +299,16 @@ struct NaiveN05FlashModel::DraftWorkspace {
         struct Slot {
             std::shared_ptr<DraftContext> owner;
             int anchor, length;
+            std::shared_ptr<void> lease;
+            float arrivalTemperature = -1.f;
+            std::shared_ptr<MimoToolGrammar> grammar;
+            int grammarState = 0;
         };
         std::vector<Slot> slots;
         std::shared_ptr<DraftWorkspace> bucket;
         bool consumed = false;
         void *previewExec = nullptr;
+        bool stagedConstraints = false;
         uint64_t previewSeed = 0;
         std::vector<float> previewTemperatures;
         bool ConsumeHead(void *exec, const std::vector<float> &temperatures) {
@@ -328,14 +334,68 @@ struct NaiveN05FlashModel::DraftWorkspace {
             }
             return true;
         }
-        void Join() {
-            if (bucket) FastllmCudaEventSynchronize(bucket->done);
+        void Reset() {
+            stagedConstraints = false;
             bucket.reset();
             previewExec = nullptr;
             slots.clear();
             consumed = false;
         }
+        void Join() {
+            if (bucket) FastllmCudaEventSynchronize(bucket->done);
+            Reset();
+        }
     } ownerReplay;
+    // Completing a request can race its already-enqueued read-only draft
+    // backbone. Drop ownership off the scheduler thread once that read ends.
+    struct RetirementQueue {
+        struct Entry { int device; std::shared_ptr<void> done; OwnerReplay::Slot slot; };
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::deque<Entry> pending;
+        bool closing = false;
+        std::thread worker;
+        RetirementQueue() : worker([this] {
+            for (;;) {
+                std::unique_lock<std::mutex> lock(mutex);
+                changed.wait(lock, [&] { return closing || !pending.empty(); });
+                if (pending.empty()) return;
+                auto item = std::move(pending.front());
+                pending.pop_front();
+                lock.unlock();
+                FastllmCudaSetDevice(item.device);
+                FastllmCudaEventSynchronize(item.done.get());
+                if (item.slot.owner) item.slot.owner->retiringReaders.fetch_sub(1, std::memory_order_release);
+            }
+        }) {}
+        ~RetirementQueue() {
+            { std::lock_guard<std::mutex> lock(mutex); closing = true; }
+            changed.notify_one();
+            worker.join();
+        }
+        void Add(int device, std::shared_ptr<void> done, OwnerReplay::Slot &slot) {
+            { std::lock_guard<std::mutex> lock(mutex);
+              pending.push_back({device, std::move(done), slot});
+              if (slot.owner) slot.owner->retiringReaders.fetch_add(1, std::memory_order_relaxed); }
+            slot.owner.reset();
+            slot.lease.reset();
+            changed.notify_one();
+        }
+    };
+    std::unique_ptr<RetirementQueue> retirements;
+    FastllmCudaRetirementEvents retirementEvents;
+    std::shared_ptr<void> RecordRetirement(void *lastUse) {
+        const int previous = FastllmCudaGetDevice();
+        FastllmCudaSetDevice(device);
+        try {
+            auto event = retirementEvents.Record(continuationStream, lastUse);
+            FastllmCudaSetDevice(previous);
+            return event;
+        } catch (...) {
+            FastllmCudaSetDevice(previous);
+            throw;
+        }
+    }
     // A speculative projection uses the normal vocabulary-shard buffers. The
     // request registry lock protects its row order and the generation of done.
     std::vector<std::vector<int>> projectedHeadRows;
@@ -418,6 +478,10 @@ struct NaiveN05FlashModel::DraftWorkspace {
     std::vector<std::pair<Data, Data>> tpKV;
     void *ready = nullptr, *done = nullptr, *verifyLogitsReady = nullptr;
     void *readySource = nullptr, *readyStream = nullptr;
+    Data continuation, reorderedBody;
+    Data repairedHead;
+    void *continuationStream = nullptr, *continuationReady = nullptr;
+    void *acceptTicket = nullptr;
     // A different device may wait after the producer changes CPU threads.
     // Publish from a stable explicit stream on the owning device.
     void RecordPeerEvent(void *&event) {
@@ -485,9 +549,13 @@ struct NaiveN05FlashModel::DraftRound {
         return lastTokens ? *lastTokens : LastTokensUnit(config.last_n);
     }
     int anchor, limit, oldLength, vocab = 0;
+    int maxAccepted; // Logical output budget, excluding the final token.
     bool greedy = false;
     int sampledAccepted = -1, sampledNext = -1;
     std::vector<std::pair<Data, Data>> *ownerCommitKV = nullptr;
+    int continuationSlot = -1;
+    void *continuationReady = nullptr;
+    bool recoveredAnchor = false, submittedBody = false;
     const std::vector<std::pair<Data, Data>> *bodyOwnerKey = nullptr;
     bool targetCommitted = false, draftCommitted = false, singleOwnerBody = false;
     bool collectiveDynamicKV = false;
@@ -518,7 +586,7 @@ struct NaiveN05FlashModel::DraftRound {
     DraftRound(NaiveN05FlashModel &model, DraftContext &context, const GenerationConfig &config,
                int anchor, int limit)
         : model(model), context(context), config(config),
-          anchor(anchor), limit(limit), oldLength(context.committed) {}
+          anchor(anchor), limit(limit), oldLength(context.committed), maxAccepted(limit) {}
 
     int NextBackboneAnchor(int accepted, int next) const {
         // This lookahead advances neither sampling state nor committed KV.
@@ -530,7 +598,10 @@ struct NaiveN05FlashModel::DraftRound {
         int remaining = std::min(model.draftTokens,model.max_positions-committed-1);
         if (config.output_token_limit > 0)
             remaining = std::min(remaining,config.output_token_limit-(committed-config.input_token_length)-1);
-        if (remaining < model.draftTokens) return -1;
+        if (remaining < model.draftTokens && !(remaining >= 0 && model.DeviceContinuationEnabled() &&
+            model.verifiedResultConsumer && model.IsPDDecode() && !model.saveHistoryChat &&
+            !model.HasPDResidentPrefixCache() && model.max_positions - committed - 1 >= model.draftTokens))
+            return -1;
         auto terminal = [&](int token) {
             return token == model.eos_token_id || model.eos_token_ids.count(token) || config.stop_token_ids.count(token);
         };
@@ -541,7 +612,7 @@ struct NaiveN05FlashModel::DraftRound {
     }
     int Publish(int accepted, int next) {
         ++context.rounds;
-        context.proposed += proposed.size();
+        context.proposed += std::min(int(proposed.size()), maxAccepted);
         context.accepted += accepted;
         for (int i = 1; i < accepted; ++i)
             context.pending.emplace_back(proposed[i - 1], proposed[i]);

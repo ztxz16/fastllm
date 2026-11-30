@@ -113,6 +113,20 @@ struct NaiveN05FlashModel::TPDecodeState {
     // A failed capture can still execute the successfully warmed verification
     // kernels eagerly, using the same bounded buffers and dynamic KV bindings.
     bool preparedEager = false;
+    // The KV table stride belongs to Storage. Batch and context buckets in
+    // one serving family can replay against the same physical slots.
+    bool SharesServingBindings(const TPDecodeState &other) const {
+        if (!captured || !other.captured || disabled || other.disabled ||
+            verifying != other.verifying || dynamicCache != other.dynamicCache ||
+            ncclGeneration != other.ncclGeneration || devices != other.devices ||
+            ranks.empty() || ranks.size() != other.ranks.size()) return false;
+        if (verifying && (sequenceRows.empty() || other.sequenceRows.empty() ||
+            sequenceRows.front() != other.sequenceRows.front())) return false;
+        for (size_t i = 0; i < ranks.size(); ++i)
+            if (!ranks[i] || !other.ranks[i] || !ranks[i]->storage ||
+                ranks[i]->storage != other.ranks[i]->storage) return false;
+        return true;
+    }
     // Only scheduler-owned requests may reuse these validated host bindings.
     // Physical page/COW preparation still runs on every verification forward.
     struct VerificationBindings {

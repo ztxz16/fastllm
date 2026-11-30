@@ -483,6 +483,7 @@ bool FastllmCudaTryMarlinHalfMatMulFloatNVFP4Block16(
         int n, int m, int k);
 
 void FastllmCudaCopyFromHostToDevice(void *dst, void *src, size_t size);
+bool FastllmCudaUploadHostSnapshot(void *dst, const void *src, size_t size);
 void FastllmCudaCopyFromPinnedHostToDevice(void *dst, void *src, size_t size);
 void FastllmCudaCopyFromHostToDeviceAsync(void *dst, void *src, size_t size, void *stream);
 void FastllmCudaCopyFromPinnedHostToDeviceAsync(void *dst, void *src, size_t size, void *stream);

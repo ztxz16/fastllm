@@ -52,7 +52,7 @@ struct Workspace {
             partialCapacity = partialCount;
         }
         if (resultCount > resultCapacity) {
-            cudaFree(results); cudaFreeHost(hostResults);
+            cudaFree(results); if (hostResults) cudaFreeHost(hostResults);
             results = nullptr; hostResults = nullptr; resultCapacity = 0;
             if (cudaMalloc(&results, resultCount * sizeof(int)) != cudaSuccess ||
                 cudaMallocHost(&hostResults, resultCount * sizeof(int)) != cudaSuccess) return false;
@@ -309,49 +309,87 @@ __global__ void FinishResidualKernel(const Partial *partials, int *result,
         if (b == 0) ++*counter;
     }
 }
-// Normally the residual contains positive mass whenever a draft is rejected.
-// Two separately rounded distributions can instead satisfy p <= q everywhere.
-// Recheck that row with its original acceptance draw and FP64 row masses.
+// If the sampler left a correction empty, renormalize valid probabilities in
+// FP64 and reuse the original acceptance draw. A missing bonus uses p directly.
 __device__ int RecoverRoundedResidualRow(const float *p, const float *q, int token,
         int vocab, int row, int step, int drafts, unsigned long long seed,
         const unsigned long long *counter) {
     const int tid = threadIdx.x;
     double2 sums = make_double2(0, 0);
+    // Select the largest p/q using exact products of two FP32 values. This
+    // also handles a target-only token (positive p and zero q).
+    auto betterRatio = [](float2 a, float2 b) {
+        return a.x > 0.f && (b.x <= 0.f || double(a.x) * b.y > double(b.x) * a.y);
+    };
+    float2 pivot = make_float2(0, 0);
     for (int i = tid; i < vocab; i += Threads) {
-        const float x = p[i], y = q[i];
-        sums.x += isfinite(x) && isfinite(y) && x >= 0 && x <= y ? double(x) : NAN;
-        sums.y += y;
+        const float x = p[i], y = q ? q[i] : 0.f;
+        sums.x += isfinite(x) && x >= 0.f ? double(x) : NAN;
+        sums.y += isfinite(y) && y >= 0.f ? double(y) : NAN;
+        const float2 pair = make_float2(x, y);
+        if (q && betterRatio(pair, pivot)) pivot = pair;
     }
     __shared__ double2 totals[Threads];
+    __shared__ float2 peaks[Threads];
     totals[tid] = sums;
+    peaks[tid] = pivot;
     __syncthreads();
     for (int stride = Threads / 2; stride; stride >>= 1) {
         if (tid < stride) {
             totals[tid].x += totals[tid + stride].x;
             totals[tid].y += totals[tid + stride].y;
+            if (betterRatio(peaks[tid + stride], peaks[tid])) peaks[tid] = peaks[tid + stride];
         }
         __syncthreads();
     }
     const double ps = totals[0].x, qs = totals[0].y;
-    if (!(ps > 0 && qs > 0) || token < 0 || token >= vocab || !(q[token] > 0)) return -1;
+    if (!(ps > 0) || (q && (!(qs > 0) || token < 0 || token >= vocab || !(q[token] > 0)))) {
+        if (!tid) printf("[DSpark] Invalid correction distribution: row=%d step=%d draft=%d p_sum=%.17g q_sum=%.17g p_id=%.9g q_id=%.9g\n",
+            row, step, token, ps, qs, token >= 0 && token < vocab ? p[token] : -1.f,
+            q && token >= 0 && token < vocab ? q[token] : -1.f);
+        return -1;
+    }
+    pivot = peaks[0];
+    // Subtract the common peak before summing. The deficits are nonnegative,
+    // so even a tail smaller than an ULP of sum(p) or sum(q) survives.
+    // p_i * sum(deficit) - sum(p) * deficit_i is exactly
+    // pivot.p * (p_i * sum(q) - q_i * sum(p)), with a common positive scale.
+    auto deficit = [&](int i) {
+        return __dmul_rn(pivot.x, q[i]) - __dmul_rn(pivot.y, p[i]);
+    };
+    __shared__ double deficits[Threads];
+    if (q) {
+        double part = 0;
+        for (int i = tid; i < vocab; i += Threads) part += deficit(i);
+        deficits[tid] = part;
+        __syncthreads();
+        for (int stride = Threads / 2; stride; stride >>= 1) {
+            if (tid < stride) deficits[tid] += deficits[tid + stride];
+            __syncthreads();
+        }
+    }
+    auto residualMass = [&](int i) {
+        return __dmul_rn(p[i], deficits[0]) - __dmul_rn(ps, deficit(i));
+    };
     const unsigned long long round = counter ? *counter - 1 : 0;
     bool accept = false;
-    if (tid == 0) {
+    if (q && tid == 0) {
         curandStatePhilox4_32_10_t rng;
         if (counter) InitSmallAcceptanceRng(rng, seed, row, drafts, round);
         else curand_init(seed, row, 0, &rng);
         float u = 0;
         for (int i = 0; i <= step; ++i) u = counter ? Uniform(curand(&rng)) : curand_uniform(&rng);
-        const double target = double(p[token]) * qs, proposal = double(q[token]) * ps;
+        const double difference = residualMass(token);
+        const double proposal = double(q[token]) * ps * pivot.x;
         // Emit the token as the correction. The already submitted KV prefix stays valid.
-        accept = target > 0 && (target >= proposal || double(u) * proposal < target);
+        accept = p[token] > 0 && (difference >= 0 || (1.0 - u) * proposal > -difference);
     }
     if (__syncthreads_or(accept)) return token;
     curandStatePhilox4_32_10_t rng;
     curand_init(seed ^ 0x1571c9d23eacf083ULL, (uint64_t)row * Threads + tid, round * 4, &rng);
     Partial best{-INFINITY, 0, -INFINITY, INT_MAX};
     for (int i = tid; i < vocab; i += Threads) {
-        const double residual = __dmul_rn(p[i], qs) - __dmul_rn(q[i], ps);
+        const double residual = q ? residualMass(i) : double(p[i]);
         if (residual <= 0) continue;
         const float score = float(log(residual)) + Gumbel(curand(&rng));
         if (Better(score, i, best.best, best.token)) { best.best = score; best.token = i; }
@@ -383,7 +421,40 @@ __global__ void FinalizeSmallProbabilityRows(const float *p, const float *q, Hos
         ids.values[proposal], vocab, row, step, drafts, seed, counter);
     if (threadIdx.x == 0) results[target] = next;
 }
+__global__ void FinalizeRelayRows(const float *p, const float *q, const int *ids, int *results,
+        int batch, int drafts, int vocab, unsigned long long seed, const int *caps) {
+    const int row = blockIdx.x;
+    int *prefix = results + batch * (drafts + 1) + row;
+    __shared__ int remaining;
+    int step;
+    if (caps) {
+        if (!threadIdx.x) {
+            remaining = *prefix;
+            if (remaining > caps[row]) {
+                // The cutoff token is already accepted. Publish only its predecessors as KV.
+                *prefix = caps[row];
+                remaining = -1;
+            }
+        }
+        __syncthreads();
+        step = remaining;
+    } else step = *prefix;
+    if (step < 0 || step > drafts) return;
+    const size_t target = size_t(row) * (drafts + 1) + step;
+    if (results[target] != -1) return;
+    const size_t proposal = size_t(row) * drafts + step;
+    const bool bonus = step == drafts;
+    const int next = RecoverRoundedResidualRow(p + target * vocab, bonus ? nullptr : q + proposal * vocab,
+        bonus ? -1 : ids[proposal], vocab, row, step, drafts, seed, nullptr);
+    if (!threadIdx.x) results[target] = next;
+}
 } // namespace
+
+bool FastllmCudaMtpFinalizeRelayRows(const float *p, const float *q, const int *ids, int *results,
+        int batch, int drafts, int vocab, unsigned long long seed, const int *caps) {
+    FinalizeRelayRows<<<batch, Threads, 0, cudaStreamPerThread>>>(p, q, ids, results, batch, drafts, vocab, seed, caps);
+    return cudaGetLastError() == cudaSuccess;
+}
 
 bool FastllmCudaMtpRecoverRoundedResidual(const float *p, const float *q, const int *ids,
         int *deviceOutput, int &output, int row, int step, int drafts, int vocab,
@@ -430,6 +501,13 @@ bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *saved, float *l
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool FastllmCudaMtpReserveSmallRejection(int vocab) {
+    const size_t blocks = (size_t(vocab) + Tile - 1) / Tile;
+    // Small rejection supports up to eight proposals plus the bonus and count.
+    return GetWorkspace().Prepare(kFastllmMtpSmallRejectionMaxBatch * blocks,
+                                  kFastllmMtpSmallRejectionMaxBatch * (8 + 2));
+}
+
 template<bool Probability, bool HostIds = false>
 static bool FastllmMtpReject(const float *p, const float *logits,
         const float *lse, const int *draftIds, int *output, int *accepted,
@@ -439,7 +517,10 @@ static bool FastllmMtpReject(const float *p, const float *logits,
         batch <= 0 || drafts <= 0 || drafts > 8 || vocab <= 0) return false;
     auto &ws = GetWorkspace();
     int blocks = (vocab + Tile - 1) / Tile, count = batch * (drafts + 2);
-    if (!ws.Prepare((size_t)batch * blocks, count)) return false;
+    if (FastllmMtpUsesSmallRejection(batch, drafts, vocab)) {
+        // A new caller thread can take over rank zero after model warmup.
+        if (!FastllmCudaMtpReserveSmallRejection(vocab)) return false;
+    } else if (!ws.Prepare((size_t)batch * blocks, count)) return false;
     HostDraftIds hostIds;
     if constexpr (HostIds) {
         if (batch > int(sizeof(hostIds.values) / sizeof(int)) / drafts) return false;
@@ -831,6 +912,58 @@ bool FastllmCudaMtpGatherVerifyIds(float *output, int width, const float *const 
             sources, output + size_t(first) * width, width, n, vocab);
         if (cudaGetLastError() != cudaSuccess) return false;
         first += n;
+    }
+    return true;
+}
+
+namespace {
+struct VerifyInputRows {
+    FastllmMtpVerifyRow rows[96];
+};
+__global__ void GatherVerifyInputs(VerifyInputRows batch, int start, int count, int width, int vocab,
+        float *ids, float *positions, int *lengths, float *localPositions, int *localLengths) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count * width) return;
+    const auto &row = batch.rows[i / width];
+    const int step = i % width;
+    int position = -1;
+    float id = 0;
+    if (step < row.length) {
+        position = (row.continuation ? row.continuation[1] : row.promptPosition) + step;
+        id = !step && row.continuation ? float(row.continuation[0]) : row.ids[size_t(step) * row.stride];
+    }
+    const int global = start * width + i;
+    ids[global] = id >= 0 && id < vocab && id == truncf(id) ? id : 0;
+    positions[global] = float(position);
+    lengths[global] = position + 1;
+    if (row.localSlot >= 0) {
+        const int local = row.localSlot * width + step;
+        localPositions[local] = float(position);
+        localLengths[local] = position + 1;
+    }
+}
+}
+
+bool FastllmCudaMtpGatherVerifyInputs(float *ids, float *positions, int *lengths,
+        float *localPositions, int *localLengths, const FastllmMtpVerifyRow *rows,
+        int slots, int localSlots, int width, int vocab) {
+    if (!ids || !positions || !lengths || !localPositions || !localLengths || !rows ||
+        width <= 0 || slots < 1 || slots > INT_MAX / width || localSlots < 1 || localSlots > slots ||
+        vocab <= 0) return false;
+    for (int i = 0; i < slots; ++i) {
+        const auto &row = rows[i];
+        if (row.length < 0 || row.length > width || row.localSlot < -1 || row.localSlot >= localSlots ||
+            (row.length && (!row.ids || row.stride < 1 || (!row.continuation &&
+                (row.promptPosition < 0 || row.promptPosition > INT_MAX - width))))) return false;
+    }
+    for (int first = 0; first < slots;) {
+        VerifyInputRows batch{};
+        const int count = std::min(slots - first, int(sizeof(batch.rows) / sizeof(batch.rows[0])));
+        std::copy_n(rows + first, count, batch.rows);
+        GatherVerifyInputs<<<(count * width - 1) / 128 + 1, 128, 0, cudaStreamPerThread>>>(
+            batch, first, count, width, vocab, ids, positions, lengths, localPositions, localLengths);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        first += count;
     }
     return true;
 }

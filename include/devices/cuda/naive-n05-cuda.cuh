@@ -274,7 +274,17 @@ struct FastllmNaiveDraftKVSlot {
     int position;
     int *targetPair = nullptr;
     int paddingAfter = 0;
+    int retained = 0, ownerSlot = -1;
 };
+struct FastllmNaiveBindingPatch {
+    int offset, columns;
+    void *pointers[8];
+};
+void FastllmCudaNaivePatchKVSlots(void *table, const std::vector<FastllmNaiveBindingPatch> &patches);
+// The sampled anchor and absolute committed length remain indexed by the physical lease.
+void FastllmCudaNaiveBindAcceptedBody(const void *slots, const int *emitted, const int *output,
+    int *state, void *packet, int batch, int rows, int layers, int width, int window, int vocab,
+    int nextBatch = 0);
 bool FastllmCudaNaivePrepareDraftKVSlots(const std::vector<FastllmNaiveDraftKVSlot> &slots, fastllm::Data &scratch);
 void FastllmCudaNaiveWriteAcceptedDraftKV(const fastllm::Data &raw, const void *slots, const int *emitted,
     int batch, int rows, int layers, int heads, int dim, float eps, float theta);

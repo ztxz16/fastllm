@@ -146,6 +146,7 @@ void NaiveN05FlashModel::ReleaseKVForReplay(ResponseContext *context) {
 
 void NaiveN05FlashModel::OnResponseContextRemoved(ResponseContext *context) {
     const Data *key = context->pastKeyValues.empty() ? nullptr : &context->pastKeyValues.front().first;
+    if (key && !RetireVerifiedWindow(*context)) DrainContinuedVerification(key);
     {
         std::lock_guard<std::mutex> guard(tpRequestMutex);
         tpRequestIds.erase(key);
@@ -170,13 +171,9 @@ void NaiveN05FlashModel::OnResponseContextRemoved(ResponseContext *context) {
             std::cout << "[Naive DSpark] rounds=" << s.rounds << " proposed=" << s.proposed
                       << " accepted=" << s.accepted << " acceptance=" << (double)s.accepted / s.proposed
                       << " tokens_per_round=" << 1.0 + (double)s.accepted / s.rounds << std::endl;
-        if (s.workspace || !s.kv.empty()) {
-            if (idleDraftContexts.size() < (size_t)(maxBatch > 0 ? maxBatch : 512))
-                idleDraftContexts.push_back(std::move(draft->second));
-            else
-                idleDraftContexts.back() = std::move(draft->second);
-        }
+        auto retired = std::move(draft->second);
         draftContexts.erase(draft);
+        if (retired->workspace || !retired->kv.empty()) RecycleDraftContext(std::move(retired));
     }
 }
 

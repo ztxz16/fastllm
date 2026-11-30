@@ -1,4 +1,7 @@
 #include "models/naive_n05_flash.h"
+#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-event.h"
+#include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "devices/cuda/naive-n05-cuda.cuh"
 #include "utils/utils.h"
 #include <cuda_runtime_api.h>
@@ -7,6 +10,8 @@
 #include <climits>
 #include <stdexcept>
 #include <algorithm>
+#include <condition_variable>
+#include <thread>
 using namespace fastllm;
 static int device = 0;
 void Check(bool ok, const char *s) {
@@ -166,10 +171,126 @@ static void CheckSlidingCommit() {
     }
     Check(moved && wraps >= 2, "sliding commit did not cross two physical boundaries");
     void *base = actual->kvBacking[0].first.cudaData;
+    if (const char *enabled = std::getenv("FASTLLM_DSPARK_DEVICE_CONTINUATION"); enabled && std::string(enabled) == "1") {
+        actual->retiringReaders.store(1);
+        auto fresh = model.Reuse(actual);
+        Check(fresh->kv.empty() && !actual->kv.empty(), "outstanding GPU reader lost its draft KV");
+        actual->retiringReaders.store(0);
+        actual = model.Reuse(fresh);
+        Check(!actual->kv.empty() && actual->kv.front().first.cudaData == base, "retired draft KV was not recycled");
+    }
     auto reused = model.Reuse(actual);
     Check(actual->kv.empty() && reused->kv[0].first.cudaData == base && !reused->kv[0].first.cudaDataBorrowed &&
         reused->kv[0].first.dims[1] == 0, "recycled request lost its KV allocation");
 }
+static void CheckTemporaryTargetBindings() {
+    // Cover more layers than one parameter packet. Neighbouring live rows must
+    // remain readable across install, captured work, and retirement of the added row.
+    constexpr int layers = 39;
+    Data storage(INT32, {layers * 16 * int(sizeof(void *) / sizeof(int))});
+    storage.Allocate();
+    storage.ToDevice(CUDA, std::vector<int>{device});
+    auto **table = static_cast<void **>(storage.cudaData);
+    std::vector<void *> initial(layers * 16), expected, actual(initial.size());
+    for (int layer = 0; layer < layers; ++layer) initial[layer * 16] = table + layer;
+    for (int layer = 1; layer < layers; layer += 2) initial[16 * layer + 8] = table + layer;
+    expected = initial;
+    std::vector<FastllmNaiveBindingPatch> patches, restore;
+    for (int layer = 0; layer < layers; ++layer) {
+        FastllmNaiveBindingPatch p{16 * layer + 8, layer % 2 ? 4 : 8, {}};
+        for (int j = 0; j < p.columns; ++j) expected[p.offset + j] = p.pointers[j] = table + p.offset + j;
+        patches.push_back(p);
+        std::copy_n(initial.begin() + p.offset, p.columns, p.pointers);
+        restore.push_back(p);
+    }
+    const size_t bytes = initial.size() * sizeof(void *);
+    Check(cudaMemcpy(table, initial.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess, "seed target bindings");
+    Data observed(INT32, storage.dims);
+    observed.Allocate(); observed.ToDevice(CUDA, std::vector<int>{device});
+    FastllmCudaNaivePatchKVSlots(table, restore);
+    Check(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess, "warm target binding kernel");
+    cudaGraph_t graph;
+    cudaGraphExec_t replay;
+    Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+          cudaMemcpyAsync(observed.cudaData, table, bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread) == cudaSuccess &&
+          cudaStreamEndCapture(cudaStreamPerThread, &graph) == cudaSuccess &&
+          cudaGraphInstantiateWithFlags(&replay, graph, 0) == cudaSuccess, "capture target binding reader");
+    cudaEvent_t complete;
+    Check(cudaEventCreateWithFlags(&complete, cudaEventDisableTiming) == cudaSuccess, "create binding fence");
+    FastllmCudaRetirementEvents fences;
+    fences.Reserve(3);
+    cudaStream_t retirement;
+    Check(cudaStreamCreateWithFlags(&retirement, cudaStreamNonBlocking) == cudaSuccess, "create retirement stream");
+    // The owner may move to a different CPU thread. Both PTDS uploads must
+    // keep their own host data even while the first transfer is blocked.
+    constexpr int packetWords = 121 * 11 * 2;
+    Data packets(INT32, {2, packetWords});
+    // Both streams write their entire packet. A host initialization copy could race the second writer.
+    packets.ToDevice(CUDA, std::vector<int>{device}, false);
+    packets.Allocate(false);
+    Check(FastllmCudaMtpReserveHostSnapshots(packetWords * sizeof(int)), "reserve owner snapshots");
+    std::vector<int> source(packetWords, 41);
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool release = false, expired = false;
+        void Open() {
+            { std::lock_guard<std::mutex> lock(mutex); release = true; }
+            changed.notify_one();
+        }
+        ~Gate() { Open(); cudaStreamSynchronize(cudaStreamPerThread); }
+    } gate;
+    Check(cudaLaunchHostFunc(cudaStreamPerThread, [](void *p) {
+        auto &g = *static_cast<Gate *>(p);
+        std::unique_lock<std::mutex> lock(g.mutex);
+        g.expired = !g.changed.wait_for(lock, std::chrono::seconds(10), [&] { return g.release; });
+    }, &gate) == cudaSuccess, "delay previous result");
+    Check(FastllmCudaUploadHostSnapshot(packets.cudaData, source.data(), source.size() * sizeof(int)),
+          "upload on gated stream");
+    std::fill(source.begin(), source.end(), 73);
+    bool uploaded = false;
+    std::thread other([&] {
+        FastllmCudaSetDevice(device);
+        uploaded = FastllmCudaUploadHostSnapshot(static_cast<int *>(packets.cudaData) + packetWords,
+                                                  source.data(), source.size() * sizeof(int));
+    });
+    other.join();
+    Check(uploaded, "upload on second owner thread");
+    std::fill(source.begin(), source.end(), -1);
+    FastllmCudaNaivePatchKVSlots(table, patches);
+    Check(cudaGraphLaunch(replay, cudaStreamPerThread) == cudaSuccess, "enqueue target binding consumer");
+    FastllmCudaNaivePatchKVSlots(table, restore);
+    Check(cudaEventRecord(complete, cudaStreamPerThread) == cudaSuccess, "enqueue binding retirement");
+    const auto pending = cudaEventQuery(complete);
+    auto first = fences.Record(retirement, complete);
+    auto shared = first;
+    void *original = first.get();
+    first.reset();
+    auto second = fences.Record(retirement, complete);
+    shared.reset();
+    auto third = fences.Record(retirement, complete);
+    gate.Open();
+    Check(cudaStreamSynchronize(retirement) == cudaSuccess && second.get() != original &&
+          third.get() != original && second != third, "retirement reused a leased or pending generation");
+    auto reused = fences.Record(retirement, complete);
+    Check(reused.get() == original && cudaStreamSynchronize(retirement) == cudaSuccess &&
+          cudaStreamDestroy(retirement) == cudaSuccess, "completed retirement fence was not recycled");
+    Check(cudaEventSynchronize(complete) == cudaSuccess && cudaEventDestroy(complete) == cudaSuccess &&
+          pending == cudaErrorNotReady && !gate.expired, "target submission waited for previous output");
+    Check(cudaMemcpy(actual.data(), observed.cudaData, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+          actual == expected, "mixed target bindings");
+    Check(cudaMemcpyAsync(actual.data(), table, bytes, cudaMemcpyDeviceToHost, cudaStreamPerThread) == cudaSuccess &&
+          cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess && actual == initial, "restored target bindings");
+    std::vector<int> received(2 * packetWords);
+    Check(cudaDeviceSynchronize() == cudaSuccess &&
+          cudaMemcpy(received.data(), packets.cudaData, received.size() * sizeof(int),
+                     cudaMemcpyDeviceToHost) == cudaSuccess &&
+          std::all_of(received.begin(), received.begin() + packetWords, [](int v) { return v == 41; }) &&
+          std::all_of(received.begin() + packetWords, received.end(), [](int v) { return v == 73; }),
+          "pinned packet was reused before DMA completion");
+    Check(cudaGraphExecDestroy(replay) == cudaSuccess && cudaGraphDestroy(graph) == cudaSuccess, "release test graph");
+}
+
 static void CheckMaskedCommit() {
     // Distinct owner, layer and row values catch cross-request aliasing as well
     // as off-by-one writes after a first-token rejection.
@@ -180,6 +301,11 @@ static void CheckMaskedCommit() {
     norm.ToDevice(CUDA, std::vector<int>{device});
     Data scratch = BF({1, 512}, 123);
     constexpr int bucket = batch + 3;
+    Data state(INT32, {bucket, 2}), packet(INT32, {2 * bucket * (2 * layers + 1)});
+    for (auto *buf : {&state, &packet}) {
+        buf->Allocate();
+        buf->ToDevice(CUDA, std::vector<int>{device});
+    }
     Data targetPairs(INT32, {bucket, 2}); targetPairs.Allocate();
     targetPairs.ToDevice(CUDA, std::vector<int>{device});
     for (int i = 0; i < batch; ++i) {
@@ -217,7 +343,8 @@ static void CheckMaskedCommit() {
                 auto off = (size_t)pair.first.dims[1] * width;
                 auto *v = (uint16_t *)pair.second.cudaData + off;
                 slots.push_back({(uint16_t *)pair.first.cudaData + off, v, (float *)norm.cudaData,
-                                 live[i].committed, (int *)targetPairs.cudaData + 2 * i, i + 1 == batch ? bucket - batch : 0});
+                                 live[i].committed, (int *)targetPairs.cudaData + 2 * i, i + 1 == batch ? bucket - batch : 0,
+                                 pair.first.dims[1], (turn + i) % bucket});
                 if (emitted[i] == 0 && !l) probe = v + width;
                 auto &ref = reference[i].kv[l];
                 updates.push_back({&slices[l], &norm, &ref.first, &ref.second, live[i].committed,
@@ -229,6 +356,45 @@ static void CheckMaskedCommit() {
         Check(FastllmCudaNaivePrepareDraftKVSlots(slots, scratch), "masked slots upload");
         FastllmCudaNaiveWriteAcceptedDraftKV(raw, scratch.cudaData, (const int *)counts.cudaData, batch,
             rows, layers, heads, dim, 1e-5f, 10000.0f);
+        Data sampled(INT32, {batch, rows});
+        sampled.Allocate();
+        auto *tokens = (int *)sampled.cpuData;
+        std::fill_n(tokens, batch * rows, -1);
+        for (int i = 0; i < batch; ++i)
+            tokens[i * rows + emitted[i]] = i == turn % batch ? -1 : turn * batch + i;
+        sampled.ToDevice(CUDA, std::vector<int>{device});
+        const int nextBatch = batch + turn % (bucket - batch + 1);
+        std::vector<uint64_t> seeded(size_t(nextBatch) * (2 * layers + 1));
+        for (size_t i = 0; i < seeded.size(); ++i) seeded[i] = 0xbadd00000000ULL + i + turn;
+        auto *seedTail = reinterpret_cast<unsigned char *>(seeded.data() + 2 * layers * nextBatch);
+        for (int i = batch; i < nextBatch; ++i) {
+            const float token = 900 + i;
+            const int position = 2000 + turn + i;
+            std::memcpy(seedTail + i * sizeof(float), &token, sizeof(token));
+            std::memcpy(seedTail + nextBatch * sizeof(float) + i * sizeof(int), &position, sizeof(position));
+        }
+        Check(FastllmCudaUploadHostSnapshot(packet.cudaData, seeded.data(), seeded.size() * sizeof(uint64_t)),
+              "stage private incoming rows");
+        FastllmCudaNaiveBindAcceptedBody(scratch.cudaData, (const int *)counts.cudaData,
+            (const int *)sampled.cudaData, (int *)state.cudaData, packet.cudaData,
+            batch, rows, layers, width, window, 1024, nextBatch);
+        std::vector<uint64_t> bindings(seeded.size());
+        int published[bucket][2];
+        Check(cudaMemcpy(bindings.data(), packet.cudaData, bindings.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(published, state.cudaData, sizeof(published), cudaMemcpyDeviceToHost) == cudaSuccess,
+              "read next-round bindings");
+        std::vector<float> nextToken(nextBatch);
+        std::vector<int> nextLength(nextBatch);
+        auto *tail = reinterpret_cast<const unsigned char *>(bindings.data() + 2 * layers * nextBatch);
+        std::memcpy(nextToken.data(), tail, nextBatch * sizeof(float));
+        std::memcpy(nextLength.data(), tail + nextBatch * sizeof(float), nextBatch * sizeof(int));
+        for (int i = batch; i < nextBatch; ++i) {
+            Check(nextToken[i] == 900 + i && nextLength[i] == 2000 + turn + i, "overwrote incoming anchor or length");
+            for (int l = 0; l < layers; ++l) {
+                const size_t at = 2 * (l * nextBatch + i);
+                Check(bindings[at] == seeded[at] && bindings[at + 1] == seeded[at + 1], "overwrote incoming KV");
+            }
+        }
         Check(cudaMemcpy(&after, probe, sizeof(after), cudaMemcpyDeviceToHost) == cudaSuccess && guard == after,
               "rejected row overwritten");
         Check(FastllmCudaNaiveBatchDraftKV(updates, heads, dim, window, reserve, 1e-5f, 10000.0f),
@@ -246,6 +412,14 @@ static void CheckMaskedCommit() {
             for (int l = 0; l < layers; ++l) {
                 auto &a = live[i].kv[l]; auto &b = reference[i].kv[l];
                 a.first.dims[1] += n; a.second.dims[1] += n;
+                const int slot = (turn + i) % bucket;
+                const int token = i == turn % batch ? 0 : turn * batch + i;
+                Check(published[slot][0] == token && published[slot][1] == live[i].committed &&
+                      nextToken[i] == token && nextLength[i] == live[i].committed + 1,
+                      "next round read a stale lease or token");
+                Check(bindings[2 * (l * nextBatch + i)] == reinterpret_cast<uintptr_t>(a.first.cudaData) &&
+                      bindings[2 * (l * nextBatch + i) + 1] == reinterpret_cast<uintptr_t>(a.second.cudaData),
+                      "next round did not follow the CPU sliding KV view");
                 Check(Bits(a.first) == Bits(b.first) && Bits(a.second) == Bits(b.second), "masked KV bits differ");
             }
         }
@@ -409,6 +583,7 @@ int main() {
         if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
             return 77;
         ApplyDeviceMap({{"cuda:0", 1}}, 1, 1);
+        CheckTemporaryTargetBindings();
         CheckOwnerKVBody();
         for (int n : {2, 8, 80, 81, 640}) for (int window : {17, 1024, 1152}) MixedBatch(n, window);
         for (int n : {81, 256, 380, 1280, 1900}) MixedBatch(n, 17, true);

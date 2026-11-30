@@ -36,23 +36,48 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
               !whole.ForLayer(true, false, false, false, true, false) &&
               whole.ForLayer(false, false, true, false, false, false).dsa,
               "whole-layer SWA and DSA accept their own producer state");
-        for (int arch : {90, 103, 120}) {
+        for (int arch : {90, 100, 103, 120}) {
             NaiveVerifyAttentionPlan replica{};
             replica.replicaArch = arch;
             for (int requests : {0, 1, 2, 8, 16}) {
-                const bool supported = requests == 1 || (arch == 90 && requests > 1);
+                const bool supported = requests == 1 || (arch != 120 && requests > 1);
                 Check(replica.ForLayer(true, false, false, requests, true, false).replica == supported,
                       "replicated SWA must respect the cache request count on each architecture");
             }
         }
         // The plan must also track large batches and arbitrary request order.
         {
+            TPDecodeState a, b;
+            a.captured = b.captured = a.verifying = b.verifying = true;
+            a.devices = b.devices = {0, 1};
+            a.rows = 512; b.rows = 520; a.capacity = 2047; b.capacity = 200000;
+            a.sequenceRows.assign(64, 8); b.sequenceRows.assign(65, 8);
+            for (int i = 0; i < 2; ++i) {
+                a.ranks.emplace_back(new TPDecodeState::Rank());
+                b.ranks.emplace_back(new TPDecodeState::Rank(a.ranks[i]->storage));
+            }
+            Check(a.SharesServingBindings(b), "batch/context switch lost shared KV table");
+            b.sequenceRows.assign(130, 4);
+            Check(!a.SharesServingBindings(b), "incompatible verification widths shared a binding");
+            b.sequenceRows.assign(65, 8);
+            ++b.ncclGeneration;
+            Check(!a.SharesServingBindings(b), "reused KV plan across communicator generations");
+            --b.ncclGeneration;
+            b.ranks.back().reset(new TPDecodeState::Rank());
+            Check(!a.SharesServingBindings(b), "reused a different rank's KV table");
+        }
+        {
             AttentionParallelState::RequestPlan plan;
             PagedCacheManager pool;
             pool.SetMaxPages(8);
             std::vector<Data> keys(3);
+            std::vector<std::pair<Data *, Data *>> kv;
+            std::unordered_map<const Data *, uint64_t> live;
             for (int row = 0; row < 3; ++row) {
                 Data &key = keys[row];
+                key.Resize({1, 13, 1});
+                kv.emplace_back(&key, &key);
+                live[&key] = row + 1;
                 key.pagedKVCacheData = &pool; key.pageLen = 16;
                 key.pageIndex = {pool.GetUnusedPageIndex(true)};
                 plan.pageTails[&pool].emplace_back(&key, row);
@@ -63,6 +88,15 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
             Check(plan.RetainInOrder(&counts) == std::vector<int>({0, -1, -1}), "stable batch missed growth or shared tail");
             pool.ReleasePageIndices(keys[2].pageIndex);
             Check(plan.RetainInOrder(&counts) == std::vector<int>({0, -1, 2}), "stable batch retained stale sharing");
+            std::vector<GenerationConfig> configs(3);
+            TargetBatch batch{kv, configs, counts, 1};
+            std::swap(kv.front(), kv.back());
+            pool.Pick(keys[2].pageIndex);
+            Check(plan.Reorder(batch, 3, live, &counts) == std::vector<int>({-1, -1, 0}),
+                  "compaction lost a valid source slot or reused growth/COW rows");
+            Check(plan.pageTails.at(&pool).size() == 1 && plan.pageTails.at(&pool).front().second == 2,
+                  "stale page tail survived reordering");
+            pool.ReleasePageIndices(keys[2].pageIndex);
             for (auto &key : keys) { pool.ReleasePageIndices(key.pageIndex); key.pagedKVCacheData = nullptr; }
         }
         for (int count : {1, 256, 512, 513, 1024, 1025}) {
@@ -107,7 +141,14 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
             if (count > 1) {
                 std::swap(kv.front(), kv.back());
                 Check(!plan.Matches(batch, 7, live, batch.Size()), "DP reorder missed");
+                roots.back().dataDeviceIds = {1};
+                const auto retained = plan.Reorder(batch, count, live, nullptr);
+                Check(retained.front() == -1 && retained.back() == 0, "moved owner retained a physical binding");
+                for (int i = 1; i + 1 < count; ++i)
+                    Check(retained[i] == i, "one owner change discarded an unrelated binding");
+                roots.back().dataDeviceIds.clear();
                 std::swap(kv.front(), kv.back());
+                Check(plan.Remember(batch, 7, live, count, &limits), "failed to restore test batch");
             }
             kv.pop_back(); lengths.pop_back(); configs.pop_back();
             Check(!plan.Matches(batch, 7, live, batch.Size()), "DP compaction missed");
@@ -146,7 +187,8 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
                 const auto verify = LocalServingGraphBuckets(requests);
                 const auto base = SpeculativeGraphBuckets(window);
                 for (int live = 1; live <= window; ++live) {
-                    const int expected = groups > 1 && window >= 48 && live > 32 && live <= 48
+                    const int expected = NaiveAllSpeculativeGraphBatches() ? live :
+                        groups > 1 && window >= 48 && live > 32 && live <= 48
                         ? 48 : *std::lower_bound(base.begin(), base.end(), live);
                     Check(DecodeGraphBatch::Select(live, verify).graphRows == expected,
                           "verification graph selected the wrong owner batch size");

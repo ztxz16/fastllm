@@ -61,7 +61,8 @@ std::vector<double> Oracle(const std::vector<float> &logits, float t, int k, flo
     return p;
 }
 void FilterCase() {
-    const int groups = 5, repeats = 4096, rows = groups * repeats, vocab = 32;
+    // At p=0.5 the 3.5 percentage point guard is over six standard errors.
+    const int groups = 5, repeats = 8192, rows = groups * repeats, vocab = 32;
     std::vector<float> l(rows * vocab, -80), t(rows), pp(rows);
     std::vector<int> k(rows), sampled(rows), ordinary(rows);
     const float ts[] = {1, .7f, 1.5f, 1, 1};
@@ -91,9 +92,15 @@ void FilterCase() {
                         "saved q disagrees with the joint top-k/top-p CPU oracle");
             Require(sampled[b] >= 0 && sampled[b] < vocab && expected[g][sampled[b]] > 0,
                     "proposal outside its saved support");
+            Require(ordinary[b] >= 0 && ordinary[b] < vocab && expected[g][ordinary[b]] > 0,
+                    "ordinary sample outside the joint filter support");
             ++counts[sampled[b]]; ++normalCounts[ordinary[b]];
         }
         for (int i = 0; i < vocab; ++i) {
+            if (std::max(std::fabs(double(counts[i])/repeats - expected[g][i]),
+                         std::fabs(double(normalCounts[i])/repeats - expected[g][i])) >= .035)
+                std::fprintf(stderr, "group %d token %d expected %.6f, proposal %d/%d ordinary %d/%d\n",
+                             g, i, expected[g][i], counts[i], repeats, normalCounts[i], repeats);
             Require(std::fabs(double(counts[i])/repeats - expected[g][i]) < .035,
                     "proposal frequency disagrees with q");
             Require(std::fabs(double(normalCounts[i])/repeats - expected[g][i]) < .035,
@@ -509,6 +516,24 @@ void RoundedResidualCase() {
     Require(FastllmCudaMtpRecoverRoundedResidual(target.p, proposal.p, (int *)ids.p, (int *)output.p,
                 correction, 0, 0, 1, 2, 42, nullptr) && correction == id,
             "rounding-induced rejection should emit the supported draft token");
+    // One unresolved row, one already sampled correction, and one full acceptance.
+    // The GPU future must publish the same correction without touching the other rows.
+    {
+        Buffer targets(std::vector<float>{.5004068613052368f, .4995931088924408f, 0, 1,
+                                          0, 1, 0, 1, 1, 0, 0, 1});
+        Buffer proposals(std::vector<float>{.5004069209098816f, .4995931386947632f, 0, 1, 1, 0});
+        Buffer tokens(3), packet(9);
+        const int draftIds[] = {0, 1, 0};
+        int result[] = {-1, -1, 1, -1, 0, -1, 0, 0, 1};
+        Check(cudaMemcpy(tokens.p, draftIds, sizeof(draftIds), cudaMemcpyHostToDevice));
+        Check(cudaMemcpy(packet.p, result, sizeof(result), cudaMemcpyHostToDevice));
+        Require(FastllmCudaMtpFinalizeRelayRows(targets.p, proposals.p, (int *)tokens.p,
+            (int *)packet.p, 3, 1, 2, 42), "device continuation finalization failed");
+        Check(cudaMemcpy(result, packet.p, sizeof(result), cudaMemcpyDeviceToHost));
+        const int expected[] = {0, -1, 1, -1, 0, 1, 0, 0, 1};
+        Require(std::equal(std::begin(expected), std::end(expected), result),
+                "device continuation changed a valid token or accepted prefix");
+    }
     // The original draw is near one. After rescaling it still rejects token
     // zero, and the only positive residual belongs to token one.
     const float pq[] = {.499999f, .5f};
@@ -519,6 +544,16 @@ void RoundedResidualCase() {
     Require(FastllmCudaMtpRecoverRoundedResidual(target.p, proposal.p, (int *)ids.p, (int *)output.p,
                 correction, 0, 0, 1, 2, seed, nullptr) && correction == 1,
             "rescaled residual must sample the positive difference");
+    // A legal draw from a tiny proposal tail can be rejected by a singleton
+    // target. Even double precision rounds both total masses to exactly one.
+    const float peak[] = {1.f, 0.f}, tail[] = {1.f, 1e-23f};
+    id = 1;
+    Check(cudaMemcpy(ids.p, &id, sizeof(id), cudaMemcpyHostToDevice));
+    Check(cudaMemcpy(target.p, peak, sizeof(peak), cudaMemcpyHostToDevice));
+    Check(cudaMemcpy(proposal.p, tail, sizeof(tail), cudaMemcpyHostToDevice));
+    Require(FastllmCudaMtpRecoverRoundedResidual(target.p, proposal.p, (int *)ids.p, (int *)output.p,
+                correction, 0, 0, 1, 2, seed, nullptr) && correction == 0,
+            "a rejected sub-ULP proposal tail must return the supported target token");
     Check(cudaMemset(target.p, 0, 2 * sizeof(float)));
     Require(!FastllmCudaMtpRecoverRoundedResidual(target.p, proposal.p, (int *)ids.p, (int *)output.p,
                 correction, 0, 0, 1, 2, 42, nullptr) && correction == -1,
@@ -555,6 +590,32 @@ void RoundedResidualConsumerCase() {
         Require(counts[b] == prefixes[b] && tokens[b * stride + counts[b]] == 1,
                 "rounded recovery changed the accepted prefix or correction");
     }
+}
+
+void SubUlpResidualDistribution() {
+    constexpr int batch = 4096, drafts = 1, vocab = 3;
+    std::vector<float> p(batch * 2 * vocab, 0.f), q(batch * vocab, 0.f);
+    std::vector<int> ids(batch, 2), packet(batch * 3, -1);
+    for (int b = 0; b < batch; ++b) {
+        p[b * 2 * vocab] = q[b * vocab] = .25f;
+        p[b * 2 * vocab + 1] = q[b * vocab + 1] = .75f;
+        q[b * vocab + 2] = 1e-23f;
+        packet[batch * 2 + b] = 0;
+    }
+    Buffer target(p), proposal(q), tokens(batch), output(packet.size());
+    Check(cudaMemcpy(tokens.p, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+    Check(cudaMemcpy(output.p, packet.data(), packet.size() * sizeof(int), cudaMemcpyHostToDevice));
+    Require(FastllmCudaMtpFinalizeRelayRows(target.p, proposal.p, (int *)tokens.p,
+                (int *)output.p, batch, drafts, vocab, 42, nullptr), "could not finalize tiny residual");
+    Check(cudaMemcpy(packet.data(), output.p, packet.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    int first = 0;
+    for (int b = 0; b < batch; ++b) {
+        Require((packet[2*b] == 0 || packet[2*b] == 1) && packet[batch*2+b] == 0,
+                "tiny residual escaped target support or altered its prefix");
+        first += packet[2*b] == 0;
+    }
+    Require(std::fabs(double(first) / batch - .25) < .035,
+            "tiny residual must retain the target proportions across both valid tokens");
 }
 void GraphTopPCase() {
     for (int vocab : {65535, 65536, 152576}) {
@@ -887,11 +948,90 @@ void AcceptedConsumerCase(int vocab, std::initializer_list<int> draftCounts) {
     std::printf("ACCEPTED_CONSUMER_PASS vocab=%d, exact ragged prefixes and fallback\n", vocab);
 }
 }
+namespace {
+void ContinuedVerifyInputsCase() {
+    constexpr int slots = 104, width = 3, localSlots = slots / 2;
+    std::vector<float> ids(slots * width);
+    std::iota(ids.begin(), ids.end(), 1.f);
+    Buffer proposals(ids), state(slots * 2), tokens(slots * width), positions(slots * width),
+        lengths(slots * width), localPositions(localSlots * width), localLengths(localSlots * width);
+    std::vector<int> futures(slots * 2);
+    std::vector<FastllmMtpVerifyRow> rows;
+    for (int i = 0; i < slots; ++i) {
+        const int slot = slots - 1 - i;
+        futures[2 * slot] = 400 + i;
+        futures[2 * slot + 1] = 1000 + i;
+        rows.push_back({proposals.p + i, i % 3 ? reinterpret_cast<int *>(state.p) + 2 * slot : nullptr,
+            slots, i % 4, 2000 + i, i % 2 ? -1 : localSlots - 1 - i / 2});
+    }
+    Check(cudaMemcpy(state.p, futures.data(), futures.size() * sizeof(int), cudaMemcpyHostToDevice));
+    Require(FastllmCudaMtpGatherVerifyInputs(tokens.p, positions.p, reinterpret_cast<int *>(lengths.p),
+        localPositions.p, reinterpret_cast<int *>(localLengths.p), rows.data(), slots, localSlots, width, 2048),
+        "continued target input gather");
+    const auto token = tokens.Read(), pos = positions.Read(), localPos = localPositions.Read();
+    std::vector<int> live(slots * width), localLive(localSlots * width);
+    Check(cudaMemcpy(live.data(), lengths.p, live.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    Check(cudaMemcpy(localLive.data(), localLengths.p, localLive.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < slots; ++i) for (int j = 0; j < width; ++j) {
+        const bool active = j < i % 4;
+        const int position = active ? (i % 3 ? 1000 : 2000) + i + j : -1;
+        const float expected = !active ? 0 : i % 3 && !j ? 400 + i : ids[j * slots + i];
+        Require(token[i * width + j] == expected && pos[i * width + j] == position &&
+            live[i * width + j] == position + 1, "global continuation row mismatch");
+        if (!(i % 2)) {
+            const int index = rows[i].localSlot * width + j;
+            Require(localPos[index] == position && localLive[index] == position + 1, "owner continuation row mismatch");
+        }
+    }
+}
+
+void DeferredRelayCase() {
+    constexpr int drafts = 3, vocab = 64;
+    void *ticket = nullptr;
+    for (int batch : {17, 11, 23, 104, 105, 159, 160, 19}) {
+        if (batch == 104)
+            Require(FastllmCudaMtpReserveRelay(ticket, 160, drafts, vocab), "preallocate owner relay");
+        const int rows = batch * (drafts + 1);
+        std::vector<float> logits(rows * vocab, -1000.f), proposal(batch * drafts * vocab);
+        std::vector<int> ids(batch * drafts), out(rows), accepted(batch), ks(rows), caps(batch);
+        std::vector<float> ts(rows, 1.f), ps(rows, 1.f);
+        for (int row = 0; row < batch; ++row) {
+            caps[row] = batch == 17 ? drafts : row % 3;
+            for (int j = 0; j <= drafts; ++j)
+                logits[(row * (drafts + 1) + j) * vocab + (row + j) % vocab] = 0;
+            for (int j = 0; j < drafts; ++j) {
+                const int token = (row + j + int(j == row % (drafts + 1))) % vocab;
+                ids[row * drafts + j] = token;
+                proposal[(row * drafts + j) * vocab + token] = 1;
+            }
+        }
+        Buffer p(logits), q(proposal), prefix(batch);
+        auto copy = [](void *ctx, const int *accepted, const int *) {
+            auto &dest = *static_cast<Buffer *>(ctx);
+            Check(cudaMemcpyAsync(dest.p, accepted, dest.n * sizeof(int), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        };
+        Require(FastllmCudaMtpReserveRelay(ticket, batch, drafts, vocab) &&
+            FastllmCudaMtpSubmitRelay(ticket, p.p, q.p, ts.data(), ks.data(), ps.data(), ids.data(),
+                                     batch, drafts, vocab, copy, &prefix, batch == 17 ? nullptr : caps.data()), "submit deferred relay");
+        Require(FastllmCudaMtpResolveRelay(ticket, out.data(), accepted.data()), "resolve deferred relay");
+        std::vector<int> devicePrefix(batch);
+        Check(cudaMemcpy(devicePrefix.data(), prefix.p, batch * sizeof(int), cudaMemcpyDeviceToHost));
+        for (int row = 0; row < batch; ++row) {
+            Require(devicePrefix[row] == accepted[row] && accepted[row] == std::min(caps[row], row % (drafts + 1)),
+                    "deferred accepted prefix mismatch after workspace resize");
+            Require(out[row * (drafts + 1) + accepted[row]] == (row + accepted[row]) % vocab, "incorrect deferred anchor");
+        }
+    }
+    FastllmCudaMtpDestroyRelay(ticket);
+}
+}
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n) return 77;
     try {
         Check(cudaSetDevice(0));
+        ContinuedVerifyInputsCase();
+        DeferredRelayCase();
         AcceptedConsumerCase(16384, {1, 3, 7, 8});
         AcceptedConsumerCase(152576, {3}); // Sparse top-p with a singleton nucleus.
         FilterCase();
@@ -912,6 +1052,7 @@ int main() {
         PointMassCase();
         RoundedResidualCase();
         RoundedResidualConsumerCase();
+        SubUlpResidualDistribution();
         for (int drafts : {1, 3, 5, 7})
             ChainCase("unfiltered-q filtered-p", {.55f, .30f, .15f}, {.10f, .40f, .50f},
                   drafts, 32, .7f, 2, .8f);

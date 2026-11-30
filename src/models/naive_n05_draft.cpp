@@ -138,11 +138,7 @@ void NaiveN05FlashModel::ExportDraftPDState(PDStateWriter &writer, const DraftCo
 
 std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ImportDraftPDState(
         PDStateReader &reader, int length, int device) {
-    std::shared_ptr<DraftContext> context;
-    {
-        std::lock_guard<std::mutex> guard(historyMutex);
-        context = CreateDraftContext({device});
-    }
+    auto context = CreateDraftContext({device});
 #ifdef USE_CUDA
     ApplyDraftDevice();
     if (draftTP) PrepareDraftContextTP(*context);
@@ -189,11 +185,7 @@ std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ImportDraf
 
 #ifdef USE_CUDA
 std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ReservePDDraft(int length, int device, bool keepTail) {
-    std::shared_ptr<DraftContext> draft;
-    {
-        std::lock_guard<std::mutex> guard(historyMutex);
-        draft = CreateDraftContext({device});
-    }
+    auto draft = CreateDraftContext({device});
     PrepareDraftContextTP(*draft);
     const std::vector<int> shape{1, std::min(length, draftWindow - 1), draftKvHeads * draftHeadDim};
     for (auto &pair : draft->kv) {
@@ -214,9 +206,56 @@ std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ReservePDD
 }
 #endif
 
+std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::TakeIdleDraftContext(int rank) {
+    std::lock_guard<std::mutex> guard(draftPoolMutex);
+    auto range = rank < 0 ? std::make_pair(idleDraftContexts.begin(), idleDraftContexts.end())
+                          : idleDraftContexts.equal_range(rank);
+    auto selected = idleDraftContexts.end();
+    for (auto it = range.second; it != range.first;) {
+        const auto &entry = (--it)->second;
+        if (entry.context->retiringReaders.load(std::memory_order_acquire) != 0) continue;
+        if (selected == idleDraftContexts.end() || entry.order > selected->second.order) selected = it;
+        // Equal keys retain insertion order. An unbound request can use any rank.
+        if (rank >= 0) break;
+    }
+    if (selected == idleDraftContexts.end()) return {};
+    auto context = std::move(selected->second.context);
+    idleDraftContexts.erase(selected);
+    return context;
+}
+
+void NaiveN05FlashModel::RecycleDraftContext(std::shared_ptr<DraftContext> context, bool replaceWhenFull) {
+    const size_t limit = maxBatch > 0 ? size_t(maxBatch) : 512;
+    const int rank = context->deviceRank;
+    std::shared_ptr<DraftContext> displaced;
+    std::lock_guard<std::mutex> guard(draftPoolMutex);
+    auto victim = idleDraftContexts.end();
+    if (idleDraftContexts.size() >= limit) {
+        if (!replaceWhenFull) return;
+        victim = std::max_element(idleDraftContexts.begin(), idleDraftContexts.end(),
+            [](const auto &a, const auto &b) { return a.second.order < b.second.order; });
+    }
+    idleDraftContexts.emplace(rank, IdleDraft{++draftPoolOrder, std::move(context)});
+    if (victim != idleDraftContexts.end()) {
+        displaced = std::move(victim->second.context);
+        idleDraftContexts.erase(victim);
+    }
+}
+
+void NaiveN05FlashModel::SetIdleDraftContexts(std::vector<std::shared_ptr<DraftContext>> contexts) {
+    decltype(idleDraftContexts) warmed;
+    uint64_t order = 0;
+    for (auto &context : contexts) {
+        const int rank = context->deviceRank;
+        warmed.emplace(rank, IdleDraft{++order, std::move(context)});
+    }
+    std::lock_guard<std::mutex> guard(draftPoolMutex);
+    idleDraftContexts.swap(warmed);
+    draftPoolOrder = order;
+}
+
 std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::CreateDraftContext(const std::vector<int> &devices) {
-    // The request lifecycle and caller hold historyMutex. Reuse storage only;
-    // reset every logical prefix, proposal and sampling state for a new request.
+    // Transfer only idle allocations. Logical prefix and sampling state belong to the new request.
     auto context = std::make_shared<DraftContext>();
     int owner = -1;
 #ifdef USE_CUDA
@@ -226,16 +265,8 @@ std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::CreateDraf
     }
 #endif
     context->deviceRank = owner;
-    if (idleDraftContexts.empty()) return context;
-    auto slot = std::prev(idleDraftContexts.end());
-    if (owner >= 0 && (*slot)->deviceRank != owner) {
-        auto match = std::find_if(idleDraftContexts.begin(), slot,
-            [owner](const auto &idle) { return idle->deviceRank == owner; });
-        if (match == slot) return context;
-        std::iter_swap(match, slot);
-    }
-    auto idle = std::move(*slot);
-    idleDraftContexts.pop_back();
+    auto idle = TakeIdleDraftContext(owner);
+    if (!idle) return context;
     context->deviceRank = idle->deviceRank;
     auto &storage = idle->kvBacking.empty() ? idle->kv : idle->kvBacking;
     context->kv.swap(storage);
@@ -677,27 +708,28 @@ void NaiveN05FlashModel::CommitTargetCaches(const std::vector<std::vector<std::p
     auto commit = [&](int device) {
         std::map<int, std::vector<FastllmNaiveCacheCommit>> updates;
         auto group = deviceRows.find(device);
-        if (group == deviceRows.end()) return;
+        if (group == deviceRows.end()) return false;
         for (size_t i : group->second) for (int layer = 0; layer < block_cnt; ++layer) {
             auto &pair = caches[i]->at(layer);
             Data &key = device < 0 ? pair.first : *pair.first.multiDeviceDatas.at(device);
             Data &value = device < 0 ? pair.second : *pair.second.multiDeviceDatas.at(device);
-            if (slidingLayers[layer]) updates[key.dataDeviceIds.at(0)].push_back({&key, &value, past[i], counts[i]});
+            if (slidingLayers[layer] && (!written || !written->at(i)))
+                updates[key.dataDeviceIds.at(0)].push_back({&key, &value, past[i], counts[i]});
             else for (Data *cache : {&key, &value}) {
-                const int length = past[i] + counts[i];
+                const int length = slidingLayers[layer] ? std::min(past[i] + counts[i], window - 1) : past[i] + counts[i];
                 FastllmNaiveResizeKVLength(*cache, length, cache->dims[2]);
                 if (cache->isPagedKVCache) cache->lastPageLen = length ? (length - 1) % cache->pageLen + 1 : 0;
             }
         }
         for (auto &entry : updates) { FastllmCudaSetDevice(entry.first); FastllmCudaNaiveBatchCommitSwaVerify(entry.second); }
+        return !updates.empty();
     };
     if (tpDevices.empty()) { ApplyDraftDevice(); commit(-1); }
     else {
         std::vector<std::exception_ptr> errors(tpDevices.size());
         tpWorkers.Run(tpDevices, [&](int rank) {
             FastllmCudaSetDevice(tpDevices[rank]);
-            commit(tpDevices[rank]);
-            FastllmCudaSyncCurrentThreadStream();
+            if (commit(tpDevices[rank])) FastllmCudaSyncCurrentThreadStream();
         }, errors);
         for (auto error : errors) if (error) std::rethrow_exception(error);
         // Local CUDA work is complete. Partition the independent root metadata
@@ -2003,6 +2035,17 @@ void NaiveN05FlashModel::PrepareDraftSamplingMemory(int count, int steps, int vo
     allocate(shared.mask, INT32, {rows, words});
     allocate(shared.plainMask, INT32, {rows, words});
     shared.constraints = FastllmCudaCreateTokenConstraintBatch(rows, steps);
+    if (rank >= 0 && DeviceContinuationEnabled() && !pdPrefillOnly) {
+        FastllmCudaReserveTokenConstraintPrograms(shared.constraints.get());
+        if (draftTP->dataParallel && GetFastllmEnv().cudaGraph) {
+            // The owner can fill its spare SWA slots as well as its even share.
+            // Reserve before sizing KV, so growing a live verify batch never
+            // replaces both full-vocabulary arrays on the sampler stream.
+            const int ownerLimit = WindowRequestsPerGroup(rows, draftTP->devices.size());
+            if (!FastllmMtpUsesSmallRejection(ownerLimit, steps, vocab))
+                FastllmCudaMtpReserveRelay(storage->acceptTicket, ownerLimit, steps, vocab);
+        }
+    }
     allocate(shared.target, FLOAT32, {rows * (steps + 1), vocab});
     allocate(shared.verifyProposal, FLOAT32, {rows * steps, vocab});
     if (rank >= 0) {
@@ -2153,7 +2196,15 @@ bool NaiveN05FlashModel::PrepareDraftBatchGraph(
         body();
         if (!graph.Capture(body, p.disabled)) return false;
     }
-    if (!rounds.front()->gatheredHead ||
+    // A captured bucket may first be used for a newly admitted request while
+    // the preceding verification is still running. Prepare its host mirror at
+    // capture time so the first lookahead has the same resources as later ones.
+    if (preparingGraphs && bucketed && rank >= 0 && DeviceContinuationEnabled() && !p.idsReady &&
+        !FastllmCudaMtpReadDraftIdsAsync(static_cast<const float *>(p.ids.cudaData) + count,
+            size_t(steps) * count, p.hostIds, p.idsReady)) return false;
+    // The private verified frame also checks grammar ownership. A fallback
+    // replays constrained draws from its authoritative host cursors.
+    if (constrained || !rounds.front()->gatheredHead ||
         !draftBatchStorage->tpRanks[rank]->ownerReplay.ConsumeHead(graph.exec, temperatures)) {
         if (!prepareReplay()) return false;
         AssertInFastLLM(FastllmCudaGraphLaunch(graph.exec), "Cannot replay batch draft sampling graph.");
@@ -2409,10 +2460,12 @@ bool NaiveN05FlashModel::PrepareDraftBatch(std::vector<std::unique_ptr<DraftRoun
     std::vector<std::vector<DraftRound *>> groups(ranks);
     std::vector<std::vector<int>> offsets(ranks);
     int offset = 0;
-    for (auto &round : rounds) {
+    for (size_t row = 0; row < rounds.size(); ++row) {
+        auto &round = rounds[row];
         round->collectiveDynamicKV = headShards.collectiveDynamicKV;
         const int rank = round->context.deviceRank;
-        groups[rank].push_back(round.get()); offsets[rank].push_back(offset);
+        groups[rank].push_back(round.get());
+        offsets[rank].push_back(headShards.sourceOffsets.empty() ? offset : headShards.sourceOffsets[row]);
         offset += round->limit;
     }
     std::vector<const Data *> shards;
@@ -2460,7 +2513,8 @@ bool NaiveN05FlashModel::PrepareDraftBatch(std::vector<std::unique_ptr<DraftRoun
         Data &input = fixed ? storage.sampling.verifyProposal : storage.samplingInput;
         Data local;
         local.FakeFrom(input, 0); local.dataType = BFLOAT16; local.UpdateUnitSize(); local.Resize({1, rows, vocab});
-        if (sharded && !headShards.ownerLogits && gathered != local.cudaData && !FastllmCudaNaiveGatherDraftLogits(shards, tpDevices, total, sourceRows, local)) {
+        if (sharded && !headShards.ownerLogits && gathered != local.cudaData && !FastllmCudaNaiveGatherDraftLogits(
+                shards, tpDevices, headShards.sourceRows ? headShards.sourceRows : total, sourceRows, local)) {
             // Unequal vocabulary shards and wider topologies keep the pitched copies.
             std::vector<void *> dst;
             std::vector<const void *> src;
@@ -2688,7 +2742,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptance(std::vector<std::unique_ptr<Draf
 }
 
 void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRound *> &rounds, Data &logits, int rank,
-        const std::vector<int> *verifyLengths, TargetCapture *capture) {
+        const std::vector<int> *verifyLengths, TargetCapture *capture, std::function<void()> *collect) {
 #ifdef USE_CUDA
     if (logits.dataDevice != DataDevice::CUDA || logits.dataType != FLOAT32 || rounds.empty()) return;
     const int vocab = logits.dims.back();
@@ -2800,18 +2854,38 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
             void *targetGraph = nullptr;
             int count, rows, layers, heads, dim;
             float eps, theta;
+            std::function<void(const int *, const int *)> submit;
+            std::shared_ptr<std::function<void(bool)>> bindTarget;
+            void Append(const int *emitted, const int *output) {
+                FastllmCudaNaiveWriteAcceptedDraftKV(*raw, slots, emitted, count, rows, layers, heads, dim, eps, theta);
+                if (targetGraph) {
+                    if (bindTarget) (*bindTarget)(true);
+                    const bool launched = FastllmCudaGraphLaunch(targetGraph);
+                    if (bindTarget) (*bindTarget)(false);
+                    AssertInFastLLM(launched, "Cannot replay accepted SWA commit.");
+                }
+                if (submit) submit(emitted, output);
+            }
         } write{nullptr, nullptr, nullptr, count, rows, draftLayers, draftKvHeads, draftHeadDim, draftEps, draftTheta};
         std::vector<FastllmNaiveDraftKVSlot> slots;
         if (masked) {
             auto &ws = *draftContextStorage->tpRanks[rank];
             const auto &first = rounds[entry.second.front()]->feature;
-            if (first.targetCommit && first.targetRows == count &&
+            if (first.targetCommit && (first.targetRows == count || first.sparseTargetTable) &&
                 std::all_of(entry.second.begin(), entry.second.end(), [&](int i) {
                     const auto &r = *rounds[i];
                     return r.feature.device == draftTP->devices[rank] && r.feature.targetCommit == first.targetCommit &&
+                           r.feature.bindTargetCommit == first.bindTargetCommit &&
                            r.oldLength == r.context.committed;
-                }))
+                })) {
+                if (first.sparseTargetTable) {
+                    std::vector<int> zeros(size_t(2) * first.sparseTargetRows);
+                    AssertInFastLLM(FastllmCudaUploadHostSnapshot(first.sparseTargetTable, zeros.data(),
+                        zeros.size() * sizeof(int)), "Cannot clear retired SWA rows.");
+                }
                 write.targetGraph = first.targetCommit;
+                write.bindTarget = first.bindTargetCommit;
+            }
             slots.reserve((size_t)draftLayers * count);
             for (int l = 0; l < draftLayers; ++l) {
                 auto name = "dspark.layers." + std::to_string(l) + ".self_attn.k_norm.weight";
@@ -2825,14 +2899,47 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                     const size_t offset = (size_t)pair.first.dims[1] * kvWidth;
                     slots.push_back({(uint16_t *)pair.first.cudaData + offset, (uint16_t *)pair.second.cudaData + offset,
                                      (const float *)norm.cudaData, c.committed, write.targetGraph ? rounds[i]->feature.targetPair : nullptr,
-                                     rounds[i]->feature.paddingAfter});
+                                     rounds[i]->feature.paddingAfter, pair.first.dims[1], rounds[i]->continuationSlot});
                 }
             }
             // The FC output is dead after hidden norm, and its stream orders
             // that read before this descriptor upload. No extra GPU workspace.
-            masked = masked && FastllmCudaNaivePrepareDraftKVSlots(slots, ws.projected);
+            if (masked && DeviceContinuationEnabled() && verifiedResultConsumer) {
+                const size_t bytes = slots.size() * sizeof(slots.front());
+                masked = bytes && ws.projected.GetBytes() >= bytes &&
+                    FastllmCudaUploadHostSnapshot(ws.projected.cudaData, slots.data(), bytes);
+            } else masked = masked && FastllmCudaNaivePrepareDraftKVSlots(slots, ws.projected);
             write.raw = &ws.contextRaw; write.slots = ws.projected.cudaData;
         }
+        auto publish = [this, group = [&] {
+            std::vector<DraftRound *> group;
+            for (int i : entry.second) group.push_back(rounds[i]);
+            return group;
+        }(), rows, masked, kvWidth, written = write.targetGraph != nullptr]
+                (const std::vector<int> &tokens, const std::vector<int> &prefix,
+                 const std::vector<unsigned char> &recovered) {
+            for (size_t b = 0; b < group.size(); ++b) {
+                auto &r = *group[b];
+                r.sampledAccepted = std::min(prefix[b], r.maxAccepted);
+                r.sampledNext = tokens[b * rows + r.sampledAccepted];
+                r.recoveredAnchor = !recovered.empty() && recovered[b];
+                if (!masked) continue;
+                const int n = r.sampledAccepted + 1;
+                r.context.SlideKV(n, draftWindow, draftWindow + draftBlock, kvWidth);
+                for (auto &pair : r.context.kv) {
+                    pair.first.dims[1] += n;
+                    pair.second.dims[1] += n;
+                }
+                r.context.committed += n;
+                r.draftCommitted = true;
+                r.targetPayloadWritten = written;
+                ClearDraftPrefixHidden(r.context.prefixHidden);
+            }
+        };
+        std::vector<int> caps;
+        for (int i : entry.second) caps.push_back(std::min(drafts, rounds[i]->maxAccepted));
+        const bool capped = std::any_of(caps.begin(), caps.end(), [=](int cap) { return cap < drafts; });
+        std::vector<unsigned char> recovered(count);
         if (greedy) {
             Data top; TopK(target, top, 1); top.ToDevice(DataDevice::CPU);
             for (int b = 0; b < count; ++b) {
@@ -2842,20 +2949,48 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                 output[b * rows + keep] = (int)((float *)top.cpuData)[(b * rows + keep) * 2];
             }
         } else if (masked) {
-            auto append = [](void *opaque, const int *emitted) {
-                auto &w = *static_cast<Write *>(opaque);
-                FastllmCudaNaiveWriteAcceptedDraftKV(*w.raw, w.slots, emitted, w.count, w.rows, w.layers,
-                                                     w.heads, w.dim, w.eps, w.theta);
-                if (w.targetGraph)
-                    AssertInFastLLM(FastllmCudaGraphLaunch(w.targetGraph), "Cannot replay local accepted SWA commit");
-            };
-            AssertInFastLLM(FastllmCudaMtpRejectionWithAccepted((float *)target.cudaData, (float *)proposal.cudaData,
-                temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(),
-                count, drafts, vocab, append, &write), "Device draft KV acceptance failed");
+            if (DeviceContinuationEnabled() && count == int(rounds.size()) && verifiedResultConsumer) {
+                write.submit = [&](const int *prefix, const int *output) {
+                    for (auto *r : rounds) r->targetPayloadWritten = write.targetGraph != nullptr;
+                    if (SubmitAcceptedDraftBody(rounds, rank, write.slots, prefix, output, rows, vocab))
+                        for (auto *r : rounds) r->submittedBody = true;
+                };
+            }
+            if (DeviceContinuationEnabled()) {
+                auto append = [](void *w, const int *prefix, const int *output) {
+                    static_cast<Write *>(w)->Append(prefix, output);
+                };
+                // Draft KV and its successor body are private to this owner. They
+                // can run while the host collects a target without a bound SWA commit.
+                if (collect && count == int(rounds.size()) && write.submit &&
+                    FastllmCudaMtpReserveRelay(storage->acceptTicket, count, drafts, vocab)) {
+                    void *&ticket = storage->acceptTicket;
+                    if (!FastllmCudaMtpSubmitRelay(ticket, (float *)target.cudaData, (float *)proposal.cudaData,
+                        temperatures.data(), ks.data(), ps.data(), ids.data(), count, drafts, vocab, append, &write, capped ? caps.data() : nullptr))
+                        throw std::runtime_error("Cannot submit owner rejection.");
+                    std::shared_ptr<void> outstanding(ticket, FastllmCudaMtpDiscardRelay);
+                    *collect = [outstanding, publish = std::move(publish), count, rows] {
+                        std::vector<int> output(size_t(count) * rows), accepted(count);
+                        if (!FastllmCudaMtpResolveRelay(outstanding.get(), output.data(), accepted.data()))
+                            throw std::runtime_error("Cannot collect owner rejection.");
+                        publish(output, accepted, {});
+                    };
+                    continue;
+                }
+                if (!FastllmCudaMtpRejectionWithRelay((float *)target.cudaData, (float *)proposal.cudaData,
+                    temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(),
+                    count, drafts, vocab, append, &write, recovered.data(), capped ? caps.data() : nullptr))
+                    throw std::runtime_error("Device draft continuation sampling failed.");
+            } else {
+                auto append = [](void *w, const int *prefix) { static_cast<Write *>(w)->Append(prefix, nullptr); };
+                AssertInFastLLM(FastllmCudaMtpRejectionWithAccepted((float *)target.cudaData, (float *)proposal.cudaData,
+                    temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(),
+                    count, drafts, vocab, append, &write), "Device draft KV acceptance failed.");
+            }
         } else if (capture && FastllmMtpUsesSmallRejection(count, drafts, vocab) &&
                    std::all_of(ks.begin(), ks.end(), [&](int k) { return k <= 0 || k >= vocab; })) {
             std::function<void(const int *)> ready;
-            if (capture && count == (int)rounds.size()) ready = [&](const int *deviceAccepted) {
+            if (!capped && capture && count == (int)rounds.size()) ready = [&](const int *deviceAccepted) {
                 std::lock_guard<std::mutex> guard(historyMutex);
                 std::vector<DraftContext *> contexts;
                 std::vector<int> lengths;
@@ -2873,22 +3008,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         else AssertInFastLLM(FastllmCudaMtpRejectionSamplingTopKFirst((float *)target.cudaData, (float *)proposal.cudaData,
             temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(), count, drafts, vocab),
             "Batch rejection sampling failed.");
-        for (int b = 0; b < count; ++b) {
-            auto &r = *rounds[entry.second[b]];
-            r.sampledAccepted = accepted[b]; r.sampledNext = output[b * rows + accepted[b]];
-        }
-        if (masked) for (int b = 0; b < count; ++b) {
-            auto &r = *rounds[entry.second[b]];
-            const int n = accepted[b] + 1;
-            r.context.SlideKV(n, draftWindow, draftWindow + draftBlock, kvWidth);
-            for (auto &pair : r.context.kv) {
-                pair.first.dims[1] += n; pair.second.dims[1] += n;
-            }
-            r.context.committed += n;
-            r.draftCommitted = true;
-            r.targetPayloadWritten = write.targetGraph != nullptr;
-            ClearDraftPrefixHidden(r.context.prefixHidden);
-        }
+        publish(output, accepted, recovered);
     }
 #endif
 }
@@ -2954,7 +3074,7 @@ int NaiveN05FlashModel::FinishDraftRound(DraftRound &round, Data &logits,
                 std::lock_guard<std::mutex> guard(historyMutex);
                 TryCommitDraftContexts(capture,{rows},{rows},{&context},-1,deviceAccepted);
             };
-            const bool fused = DraftDeviceVerification() && config.top_k >= vocab;
+            const bool fused = DraftDeviceVerification() && config.top_k >= vocab && round.maxAccepted >= int(proposed.size());
             auto consume = [](const int *counts, void *arg) { (*static_cast<std::function<void(const int *)> *>(arg))(counts); };
             AssertInFastLLM(fused ? FastllmCudaMtpRejectionSamplingWithConsumer((float *)logits.cudaData,
                 round.ProposalData(), temperatures.data(), topKs.data(), topPs.data(),
@@ -3001,6 +3121,10 @@ int NaiveN05FlashModel::FinishDraftRound(DraftRound &round, Data &logits,
             }
         }
     }
+    if (accepted > round.maxAccepted) {
+        accepted = round.maxAccepted;
+        next = proposed.at(accepted);
+    }
     int committed = accepted + 1;
     const int nextAnchor = round.NextBackboneAnchor(accepted, next);
     if (!round.targetCommitted && !round.draftCommitted &&
@@ -3012,28 +3136,104 @@ int NaiveN05FlashModel::FinishDraftRound(DraftRound &round, Data &logits,
     return round.Publish(accepted, next);
 }
 
+// The scheduler owns the request configs and KV dictionary until collection.
+struct NaiveN05FlashModel::SubmittedDraftBatch {
+    std::vector<std::shared_ptr<DraftContext>> owners;
+    std::vector<std::vector<std::pair<Data, Data>> *> caches;
+    std::vector<std::unique_ptr<DraftRound>> rounds;
+    std::deque<GenerationConfig> grammarConfigs;
+    std::vector<int> selected, lengths, pending;
+    TargetCapture capture;
+    LogitsSelection selection;
+    Data logits;
+    bool inFlight = false, accepted = false;
+    const std::vector<int> &devices;
+    explicit SubmittedDraftBatch(const std::vector<int> &devices) : devices(devices) {}
+    ~SubmittedDraftBatch() {
+#ifdef USE_CUDA
+        if (inFlight) {
+            const int saved = FastllmCudaGetDevice();
+            for (int device : devices) { FastllmCudaSetDevice(device); ForceDeviceSync(); }
+            FastllmCudaSetDevice(saved);
+        }
+#endif
+    }
+};
+
 std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &inputIds,
         const std::vector<Data *> &positionIds, const std::vector<int> &seqLens,
         std::vector<std::pair<Data *, Data *>> &pastKeyValues,
         const std::vector<GenerationConfig> &configs, const LastTokensManager &lastTokens,
         std::vector<std::vector<float> *> *retLogits) {
+    std::shared_ptr<SubmittedDraftBatch> ticket;
+    auto result = SubmitDraftBatch(batch, inputIds, positionIds, seqLens, pastKeyValues,
+                                   configs, lastTokens, retLogits, ticket);
+    if (!ticket) return result;
+    return ReceiveDraftBatch(ticket);
+}
+
+std::vector<int> NaiveN05FlashModel::ReceiveDraftBatch(const std::shared_ptr<SubmittedDraftBatch> &ticket) {
+    // The target is in flight. Retire the preceding ticket and prepare PD arrivals
+    // while the device executes; input descriptors remain immutable until collection.
+    if (verifiedResultConsumer && DeviceContinuationEnabled()) {
+#ifdef USE_CUDA
+        // Sampling stays on the original producer, including rank zero's CUDA
+        // stream and RNG. Only prior output and private PD receivers use the
+        // other lane. Their unopened contexts own independent KV descriptors.
+        const bool privatePD = IsPDDecode() && AttentionTPSize() == 1 && !HasPDResidentPrefixCache() &&
+            draftTP && draftTP->dataParallel && !draftExperts && ticket->capture.packedRows.size() == ticket->rounds.size() &&
+            std::all_of(ticket->rounds.begin(), ticket->rounds.end(), [](const auto &r) { return r->samplingRank >= 0; });
+        if (privatePD) {
+            static thread_local PersistentWorkerGroup publication;
+            static const std::vector<int> lanes{0, 1};
+            std::vector<std::exception_ptr> errors(2);
+            std::vector<int> result;
+            publication.RunWithCaller(lanes, [&](int lane) {
+                if (lane) (*verifiedResultConsumer)();
+                else result = CollectDraftBatch(*ticket);
+            }, errors);
+            for (const auto &error : errors) if (error) std::rethrow_exception(error);
+            return result;
+        } else
+#endif
+            (*verifiedResultConsumer)();
+    }
+    return CollectDraftBatch(*ticket);
+}
+
+std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inputIds,
+        const std::vector<Data *> &positionIds, const std::vector<int> &seqLens,
+        std::vector<std::pair<Data *, Data *>> &pastKeyValues,
+        const std::vector<GenerationConfig> &configs, const LastTokensManager &lastTokens,
+        std::vector<std::vector<float> *> *retLogits,
+        std::shared_ptr<SubmittedDraftBatch> &ticket, const std::vector<ResponseContext *> *roster) {
     AssertInFastLLM(batch > 0 && (int)seqLens.size() == batch &&
         (int)configs.size() == batch && (int)positionIds.size() == batch &&
         (int)pastKeyValues.size() == batch * block_cnt &&
         std::all_of(seqLens.begin(), seqLens.end(), [](int n) { return n > 0; }),
         "DSpark batch expects complete nonempty request descriptors.");
-    std::vector<std::vector<std::pair<Data, Data>> *> caches(batch, nullptr);
-    std::vector<std::shared_ptr<DraftContext>> owners(batch);
+    auto state = std::make_shared<SubmittedDraftBatch>(tpDevices);
+    auto &caches = state->caches;
+    auto &owners = state->owners;
+    caches.resize(batch);
+    owners.resize(batch);
     {
         std::lock_guard<std::mutex> guard(historyMutex);
         std::unordered_map<const Data *, decltype(draftContexts)::iterator> byFirstKey;
-        byFirstKey.reserve(draftContexts.size());
-        for (auto it = draftContexts.begin(); it != draftContexts.end(); ++it)
-            if (!it->first->empty()) byFirstKey.emplace(&it->first->front().first, it);
+        if (!roster) {
+            byFirstKey.reserve(draftContexts.size());
+            for (auto it = draftContexts.begin(); it != draftContexts.end(); ++it)
+                if (!it->first->empty()) byFirstKey.emplace(&it->first->front().first, it);
+        }
         for (int i = 0; i < batch; ++i) {
-            auto found = byFirstKey.find(pastKeyValues[i * block_cnt].first);
-            if (found == byFirstKey.end()) continue;
-            auto &entry = *found->second;
+            auto item = draftContexts.end();
+            if (roster) item = draftContexts.find(&roster->at(i)->pastKeyValues);
+            else {
+                auto found = byFirstKey.find(pastKeyValues[i * block_cnt].first);
+                if (found != byFirstKey.end()) item = found->second;
+            }
+            if (item == draftContexts.end()) continue;
+            auto &entry = *item;
             caches[i] = const_cast<std::vector<std::pair<Data, Data>> *>(entry.first);
             if (!entry.second) entry.second = CreateDraftContext(entry.first->front().first.dataDeviceIds);
             owners[i] = entry.second;
@@ -3047,13 +3247,17 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
                        "DSpark request has no registered draft context.");
         const auto &cache = *caches[i];
         const auto first = pastKeyValues.begin() + size_t(i) * block_cnt;
-        AssertInFastLLM(cache.size() == size_t(block_cnt) &&
+        // The private scheduler copies every layer from the same owner and
+        // compacts complete rows. Other callers supply arbitrary layer lists.
+        AssertInFastLLM(cache.size() == size_t(block_cnt) && (roster ?
+            first->first == &cache.front().first && (first + block_cnt - 1)->second == &cache.back().second :
             std::equal(cache.begin(), cache.end(), first, [](const auto &layer, const auto &binding) {
                 return binding.first == &layer.first && binding.second == &layer.second;
-            }), "DSpark batch mixed request KV descriptors.");
+            })), "DSpark batch mixed request KV descriptors.");
         prefill |= configs[i].prefill_chunk_remaining >= 0 || seqLens[i] != 1 || owners[i]->committed == 0 || owners[i]->kv.empty();
     }
     if (prefill) {
+        DrainContinuedVerification();
         // Preserve the scheduler's coalescing target while reusing KVMem's
         // existing bounded prefill workspace. All projections/MoE still batch
         // within each group; oversized single requests use the normal path.
@@ -3157,8 +3361,12 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         }
         return tokens;
     }
-    Data ids(inputIds);
-    ids.ToDevice(DataDevice::CPU);
+    Data downloaded;
+    if (inputIds.dataDevice != DataDevice::CPU) {
+        downloaded.CopyFrom(inputIds);
+        downloaded.ToDevice(DataDevice::CPU);
+    }
+    const auto &ids = inputIds.dataDevice == DataDevice::CPU ? inputIds : downloaded;
     AssertInFastLLM(ids.dataType == FLOAT32 && ids.Count(0) == (size_t)batch,
                    "DSpark batch token count mismatch.");
     std::vector<int> anchors(batch), result(batch);
@@ -3180,7 +3388,10 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
     };
     const bool needRound = std::any_of(owners.begin(), owners.end(),
         [](const auto &owner) { return owner->pending.empty(); });
-    std::vector<int> selected, limits;
+    auto &selected = state->selected;
+    std::vector<int> limits, acceptedCaps;
+    const bool padOutputTails = DeviceContinuationEnabled() && verifiedResultConsumer && IsPDDecode() &&
+        !saveHistoryChat && !HasPDResidentPrefixCache();
     // Requests drain one token per scheduler turn but accept different amounts
     // per round. Allow one batch worth of bounded lookahead to absorb that
     // skew, while retaining the existing two-round limit for small batches.
@@ -3207,23 +3418,33 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
             if (config.output_token_limit > 0)
                 limit = std::min(limit, config.output_token_limit -
                     (context.committed - config.input_token_length) - 1);
-            if (limit > 0) { selected.push_back(i); limits.push_back(limit); }
+            int physical = limit;
+            // Keep a near-terminal PD row in the single combined target graph.
+            // Its output budget clips the accepted prefix before both KV writes.
+            if (padOutputTails && !DraftIsGreedy(config) && config.output_token_limit > 0 && limit >= 0 && context.pending.empty() &&
+                max_positions - context.committed - 1 >= draftTokens)
+                physical = draftTokens;
+            if (physical > 0) {
+                selected.push_back(i); limits.push_back(physical); acceptedCaps.push_back(limit);
+            }
         }
     }
     if (selected.empty() || (selected.size() == 1 && !CanRunSingleOwnerProposal())) {
+        DrainContinuedVerification();
         for (int i = 0; i < batch; ++i) result[i] = single(i);
         return result;
     }
-    std::vector<std::unique_ptr<DraftRound>> rounds;
+    auto &rounds = state->rounds;
     rounds.reserve(selected.size());
 #ifdef USE_CUDA
     const bool deferIds = attentionDP > 1 && tpServingState && !GetLowMemMode() &&
         draftTP && draftTP->dataParallel && draftTP->devices == tpDevices;
 #endif
     // Only grammar cursors advance privately. Other rounds borrow the caller's config.
-    std::deque<GenerationConfig> grammarConfigs;
+    auto &grammarConfigs = state->grammarConfigs;
     const bool fullBatch = selected.size() == size_t(batch);
-    std::vector<int> pending, lengths;
+    auto &pending = state->pending;
+    auto &lengths = state->lengths;
     std::vector<float> verifyIds, verifyPositions;
     std::vector<GenerationConfig> verifyConfigs;
     std::vector<std::pair<Data *, Data *>> verifyCaches;
@@ -3235,7 +3456,7 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         const int i = selected[row];
         auto &context = *owners[i];
         const GenerationConfig *config = &configs[i];
-        if (config->tool_call_grammar) {
+        if (config->tool_call_grammar && (!verifiedResultConsumer || !context.pending.empty())) {
             auto &cursor = grammarConfigs.emplace_back(*config);
             for (const auto &item : context.pending) AdvanceToolCallGrammar(cursor, item.second);
             PrepareToolCallConstraint(cursor);
@@ -3243,6 +3464,7 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         }
         int anchor = context.pending.empty() ? anchors[i] : context.pending.back().second;
         rounds.emplace_back(new DraftRound(*this, context, *config, anchor, limits[row]));
+        rounds.back()->maxAccepted = acceptedCaps[row];
 #ifdef USE_CUDA
         rounds.back()->deferIds = deferIds;
 #endif
@@ -3253,11 +3475,22 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
     }
     const int verifyRows = draftTokens + 1;
     const bool fullVerificationBudget = std::all_of(limits.begin(), limits.end(), [&](int n) { return n == draftTokens; });
-    TargetCapture capture;
-    LogitsSelection selection;
+    auto &capture = state->capture;
+    auto &selection = state->selection;
     selection.cudaLogits = true;
     capture.verifying = capture.borrowOutputs = true;
     capture.selection = &selection;
+#ifdef USE_CUDA
+    if (DeviceContinuationEnabled() && fullBatch && verifiedResultConsumer &&
+        AdoptContinuedVerification(rounds, caches, capture)) {
+        state->inFlight = true;
+        lengths.assign(rounds.size(), verifyRows);
+        pending.assign(rounds.size(), 0);
+        ticket = std::move(state);
+        return {};
+    }
+    DrainContinuedVerification();
+#endif
     Data earlyLogits;
     bool earlyVerified = false;
     if (DraftDeviceVerification() && !preparingGraphs && fullVerificationBudget && HasVerificationGraph(selected.size(),verifyRows)) {
@@ -3375,6 +3608,21 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         // Draft DP established peer access for this device domain. Target DP
         // consumes global scheduler order even when owners are interleaved.
         if (proposals.rows.size() != rounds.size()) proposals.rows.clear();
+        if (DeviceContinuationEnabled() && verifiedResultConsumer && proposals.rows.size() == rounds.size()) {
+            std::set<void *> ready;
+            for (size_t i = 0; i < rounds.size(); ++i) {
+                const auto &r = *rounds[i];
+                const auto &saved = r.context.verifyContinuation;
+                const auto &key = caches[selected[i]]->front().first;
+                const bool valid = saved.deviceRow && saved.round == r.context.rounds &&
+                    saved.position == r.oldLength && saved.anchor == r.anchor &&
+                    key.kvStorageOwner && saved.lease.lock() == key.kvStorageOwner;
+                proposals.continuationRows.push_back(valid ? saved.deviceRow : nullptr);
+                proposals.promptPositions.push_back(r.oldLength);
+                if (valid) ready.insert(saved.ready);
+            }
+            proposals.ready.insert(proposals.ready.end(), ready.begin(), ready.end());
+        }
         requests.proposals = &proposals;
     }
 #endif
@@ -3396,29 +3644,43 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
             proposals.logitsReady[rank] = event;
         }
     }
-    struct DeferredVerifyGuard {
-        const std::vector<int> &devices;
-        bool armed;
-        ~DeferredVerifyGuard() {
-            if (armed) {
-                const int device = FastllmCudaGetDevice();
-                for (int rankDevice : devices) { FastllmCudaSetDevice(rankDevice); ForceDeviceSync(); }
-                FastllmCudaSetDevice(device);
-            }
-        }
-    } verifyGuard{tpDevices, !proposals.logitsReady.empty()};
+    state->inFlight = !proposals.logitsReady.empty() || earlyVerified;
 #endif
     std::vector<std::pair<Data, Data>> unused;
-    Data logits;
+    auto &logits = state->logits;
     if (earlyVerified) {
+        if (verifiedResultConsumer && !DeviceContinuationEnabled()) (*verifiedResultConsumer)();
         JoinDraftVerification(capture);
         logits.FakeFrom(earlyLogits, 0); logits.Resize(earlyLogits.dims);
     } else {
         logits = RunDraftTarget(input, positions, unused, requests.configs.front(), capture, &requests);
+        if (verifiedResultConsumer && !DeviceContinuationEnabled()) (*verifiedResultConsumer)();
     }
     if (requests.proposals) requests.proposals->materialize();
-    const int vocab = rounds.front()->vocab;
-    int offset = 0;
+    // Target submission consumed all temporary input descriptors. Only the
+    // captured outputs, owners, config cursors and proposal values cross this boundary.
+    capture.prepareDraft = {};
+    for (auto &round : rounds) {
+        round->earlyCapture = nullptr;
+        round->enqueueVerification = {};
+    }
+    if (fullBatch) {
+        ticket = std::move(state);
+        return {};
+    }
+    if (verifiedResultConsumer && DeviceContinuationEnabled()) (*verifiedResultConsumer)();
+    result = CollectDraftBatch(*state);
+    for (int i = 0; i < batch; ++i) if (result[i] < 0) result[i] = single(i);
+    return result;
+}
+
+void NaiveN05FlashModel::AcceptSubmittedDraftBatch(SubmittedDraftBatch &state) {
+    auto &rounds = state.rounds;
+    auto &capture = state.capture;
+    auto &lengths = state.lengths;
+    auto &caches = state.caches;
+    auto &selected = state.selected;
+    const bool fullBatch = selected.size() == state.owners.size();
 #ifdef USE_CUDA
     // The sampler checks the entire local group before submitting its commit graph.
     if (fullBatch && capture.packedRows.size() == rounds.size()) {
@@ -3426,10 +3688,17 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
             const auto &feature = capture.packedRows[i];
             auto &r = *rounds[i];
             if (!r.greedy && r.samplingRank >= 0 && r.samplingRank == r.context.deviceRank &&
-                feature.targetCommit && feature.targetRows > kFastllmMtpSmallRejectionMaxBatch &&
+                feature.data && ((feature.targetCommit && feature.targetRows > kFastllmMtpSmallRejectionMaxBatch) ||
+                    (DeviceContinuationEnabled() && verifiedResultConsumer && !feature.targetCommit)) &&
                 r.oldLength == r.context.committed && feature.device == tpDevices.at(r.samplingRank)) {
                 r.feature = feature;
                 r.bodyOwnerKey = caches[selected[i]];
+                const auto &key = r.bodyOwnerKey->front().first;
+                if (activeWindowSlots && key.kvStorageOwner && attentionDP == int(tpDevices.size())) {
+                    const auto lease = std::static_pointer_cast<WindowLease>(key.kvStorageOwner);
+                    if (lease->slots == activeWindowSlots && lease->id >= 0 && lease->id % attentionDP == r.samplingRank)
+                        r.continuationSlot = lease->id / attentionDP;
+                }
             }
         }
     }
@@ -3446,11 +3715,27 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         }
     }
 #endif
-    DraftContextFence contextFence{*this};
-    PrepareDraftAcceptance(rounds, logits, &lengths, &capture);
+    PrepareDraftAcceptance(rounds, state.logits, &lengths, &capture);
 #ifdef USE_CUDA
-    verifyGuard.armed = false;
+    state.inFlight = false;
 #endif
+    state.accepted = true;
+}
+
+std::vector<int> NaiveN05FlashModel::CollectDraftBatch(SubmittedDraftBatch &state) {
+    auto &rounds = state.rounds;
+    auto &capture = state.capture;
+    auto &lengths = state.lengths;
+    auto &owners = state.owners;
+    auto &caches = state.caches;
+    auto &selected = state.selected;
+    auto &logits = state.logits;
+    const auto &pending = state.pending;
+    std::vector<int> result(owners.size(), -1);
+    const int vocab = rounds.front()->vocab;
+    int offset = 0;
+    DraftContextFence contextFence{*this};
+    if (!state.accepted) AcceptSubmittedDraftBatch(state);
     const bool singlePacked = rounds.size() == 1 && capture.packedRows.size() == 1;
     if (std::all_of(rounds.begin(), rounds.end(), [](const auto &r) { return r->sampledAccepted >= 0; })) {
         std::vector<int> past, counts;
@@ -3491,7 +3776,6 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
     }
     if (!singlePacked && std::any_of(rounds.begin(), rounds.end(), [](const auto &r) { return !r->draftCommitted; }))
         UnpackDraftFeatures(capture, lengths);
-    std::vector<bool> handled(batch, false);
     for (size_t row = 0; row < selected.size(); ++row) {
         const int i = selected[row], count = lengths[row];
         auto &context = *owners[i];
@@ -3499,6 +3783,15 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
         int token;
         if (round.sampledAccepted >= 0 && round.targetCommitted && round.draftCommitted) {
             token = round.Publish(round.sampledAccepted, round.sampledNext);
+#ifdef USE_CUDA
+            if (round.submittedBody && !round.recoveredAnchor) {
+                const auto &worker = *draftBatchStorage->tpRanks.at(round.samplingRank);
+                context.verifyContinuation = {
+                    static_cast<const int *>(worker.continuation.cudaData) + 2 * round.continuationSlot,
+                    round.continuationReady, caches[i]->front().first.kvStorageOwner,
+                    context.rounds, round.sampledNext, context.committed};
+            }
+#endif
         } else {
             Data rows(FLOAT32, {count, vocab});
             if (rounds[row]->samplingRank >= 0) rows.FakeFrom(*rounds[row]->targetLogits, 0);
@@ -3519,11 +3812,39 @@ std::vector<int> NaiveN05FlashModel::ForwardDraftBatch(int batch, const Data &in
             context.pending.pop_front();
         }
         result[i] = token;
-        handled[i] = true;
         offset += count;
     }
-    for (int i = 0; i < batch; ++i) if (!handled[i]) result[i] = single(i);
     return result;
+}
+
+bool NaiveN05FlashModel::TakeVerifiedSuffixes(const std::vector<ResponseContext *> &contexts,
+        const std::vector<int> &first, int totalLimit, std::vector<std::vector<int>> &suffixes) {
+    if (!draftEnabled || first.size() != contexts.size()) return false;
+    suffixes.resize(contexts.size());
+    std::lock_guard<std::mutex> guard(historyMutex);
+    for (size_t row = 0; row < contexts.size(); ++row) {
+        auto &block = suffixes[row];
+        block.clear();
+        const auto &ctx = *contexts[row];
+        if (ctx.generationConfig.output_logits || ctx.isEnding) continue;
+        auto owner = draftContexts.find(&ctx.pastKeyValues);
+        if (owner == draftContexts.end() || !owner->second) continue;
+        auto &pending = owner->second->pending;
+        int budget = (totalLimit > 0 ? std::min(totalLimit, max_positions) : max_positions)
+                     - (int)ctx.allTokens.size() - 1;
+        const auto &config = ctx.generationConfig;
+        if (config.output_token_limit > 0)
+            budget = std::min(budget, config.output_token_limit - ctx.curTokens - 1);
+        int previous = first[row];
+        while (!pending.empty() && budget-- > 0 && previous != eos_token_id &&
+               !eos_token_ids.count(previous) && !config.stop_token_ids.count(previous)) {
+            AssertInFastLLM(pending.front().first == previous, "DSpark published token chain is out of sync.");
+            previous = pending.front().second;
+            block.push_back(previous);
+            pending.pop_front();
+        }
+    }
+    return true;
 }
 
 bool NaiveN05FlashModel::PopPendingResponseToken(ResponseContext *response,

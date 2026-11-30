@@ -3853,6 +3853,65 @@ bool FastllmCudaNaivePrepareDraftKVSlots(const std::vector<FastllmNaiveDraftKVSl
     return cudaMemcpyAsync(scratch.cudaData, slots.data(), bytes, cudaMemcpyHostToDevice, cudaStreamPerThread) == cudaSuccess;
 }
 
+namespace {
+__global__ void PublishDraftContinuation(const FastllmNaiveDraftKVSlot *slots, const int *emitted,
+        const int *output, int2 *state, int batch, int rows, int vocab) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= batch) return;
+    const auto &slot = slots[row];
+    const int prefix = emitted[row];
+    const int token = prefix >= 0 && prefix < rows ? output[row * rows + prefix] : -1;
+    // A rounded residual may need host repair. Its preview is discarded on collection.
+    state[slot.ownerSlot] = make_int2(token >= 0 && token < vocab ? token : 0,
+                                     slot.position + max(0, min(prefix, rows - 1)) + 1);
+}
+struct KVSlotPatches {
+    FastllmNaiveBindingPatch entries[32];
+};
+__global__ void PatchKVSlots(void **table, KVSlotPatches patches, int count) {
+    const int row = threadIdx.x / 8, column = threadIdx.x % 8;
+    if (row < count && column < patches.entries[row].columns)
+        table[patches.entries[row].offset + column] = patches.entries[row].pointers[column];
+}
+__global__ void BindDraftContinuation(const FastllmNaiveDraftKVSlot *slots, const int2 *state,
+        uint64_t *packet, int batch, int layers, int width, int window, int nextBatch) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= batch * layers) return;
+    const auto &slot = slots[index];
+    const int2 next = state[slot.ownerSlot];
+    const int added = next.y - slot.position;
+    const int keep = min(slot.retained, window - 1 - added);
+    const int dst = nextBatch == batch ? index : index + (index / batch) * (nextBatch - batch);
+    packet[2 * dst] = reinterpret_cast<uintptr_t>(static_cast<const BF16 *>(slot.key) - ptrdiff_t(keep) * width);
+    packet[2 * dst + 1] = reinterpret_cast<uintptr_t>(static_cast<const BF16 *>(slot.value) - ptrdiff_t(keep) * width);
+    if (index < batch) {
+        auto *anchor = reinterpret_cast<float *>(packet + 2 * layers * nextBatch);
+        anchor[index] = next.x;
+        reinterpret_cast<int *>(anchor + nextBatch)[index] = next.y + 1;
+    }
+}
+}
+void FastllmCudaNaivePatchKVSlots(void *table, const std::vector<FastllmNaiveBindingPatch> &patches) {
+    for (size_t first = 0; first < patches.size();) {
+        KVSlotPatches chunk{};
+        const int count = std::min<size_t>(32, patches.size() - first);
+        std::copy_n(patches.begin() + first, count, chunk.entries);
+        PatchKVSlots<<<1, 256, 0, cudaStreamPerThread>>>(static_cast<void **>(table), chunk, count);
+        CheckLaunch();
+        first += count;
+    }
+}
+void FastllmCudaNaiveBindAcceptedBody(const void *slots, const int *emitted, const int *output,
+        int *state, void *packet, int batch, int rows, int layers, int width, int window, int vocab, int nextBatch) {
+    auto descriptors = static_cast<const FastllmNaiveDraftKVSlot *>(slots);
+    auto continuation = reinterpret_cast<int2 *>(state);
+    PublishDraftContinuation<<<(batch + 127) / 128, 128, 0, cudaStreamPerThread>>>(
+        descriptors, emitted, output, continuation, batch, rows, vocab);
+    BindDraftContinuation<<<(batch * layers + 127) / 128, 128, 0, cudaStreamPerThread>>>(
+        descriptors, continuation, static_cast<uint64_t *>(packet), batch, layers, width, window, nextBatch ? nextBatch : batch);
+    CheckLaunch();
+}
+
 void FastllmCudaNaiveWriteAcceptedDraftKV(const fastllm::Data &raw, const void *slots, const int *emitted,
         int batch, int rows, int layers, int heads, int dim, float eps, float theta) {
     DraftNormRopeWriteAccepted<<<dim3(batch * rows * heads, layers), 256, 0, cudaStreamPerThread>>>(

@@ -454,6 +454,9 @@ void PDStateReader::End() {
 struct PDPending {
     struct Admission { std::shared_ptr<void> slot, tokens; };
     std::future<fastkv::Message> result;
+    std::optional<fastkv::Message> arrived;
+    std::exception_ptr receiveError;
+    bool privateImported = false;
     fastkv::Message request;
     std::shared_ptr<PDReceiveState> receiver;
     std::string peer, sessionKey;
@@ -486,12 +489,61 @@ bool ResponseContext::HasPendingPD() const {
 }
 
 bool ResponseContext::NeedsPDSubmission() const {
-    return HasPendingPD() && !pdPending->result.valid();
+    return HasPendingPD() && !pdPending->result.valid() && !pdPending->arrived && !pdPending->receiveError;
 }
 
 bool ResponseContext::IsPDTransferPending() const {
     return HasPendingPD() && pdPending->result.valid() &&
         pdPending->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+}
+
+static void ReadPDUsage(const PDPending &pending, const fastkv::Message &state,
+                        int &cachedTokens, int &firstToken) {
+    if (!pending.reportUsage) return;
+    const size_t trailer = pending.firstToken ? 8 : 4;
+    Check(state.metadata.size() >= trailer, "missing PD cache usage or first token");
+    const auto *end = state.metadata.data() + state.metadata.size();
+    const auto count = fastkv::Reader(end - 4, 4).U32();
+    Check(count <= uint32_t(pending.length), "invalid PD cached token count");
+    cachedTokens = int(count);
+    if (pending.firstToken) {
+        const auto token = fastkv::Reader(end - 8, 4).U32();
+        Check(token <= INT_MAX, "invalid sampled PD first token");
+        firstToken = int(token);
+    }
+}
+
+bool CanStageNextVerify(const ResponseContext &ctx) {
+    const auto &p = ctx.pdPending;
+    return p && !p->sharded && p->receiver && p->result.valid();
+}
+
+bool CanRetireAbortedPDReceive(const ResponseContext &ctx) {
+    const auto &p = ctx.pdPending;
+    return ctx.isAbort && !ctx.preTokens && !ctx.curTokens && !ctx.replayingKV &&
+        p && !p->committed && !p->privateImported && !p->sharded;
+}
+
+bool StageReadyPDReceive(ResponseContext &ctx) {
+    auto &p = ctx.pdPending;
+    if (!p || p->committed || p->sharded || !p->receiver || !p->result.valid() ||
+        p->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    try {
+        // Consume a successful transport completion before touching its private buffers.
+        p->arrived.emplace(p->result.get());
+        if (p->receiver->StagePrivate()) {
+            int cached = -1, token = -1;
+            ReadPDUsage(*p, *p->arrived, cached, token);
+            // These roots belong to an unadmitted request. No active graph
+            // references them. Keep tokens, session placement and notification
+            // on the scheduler publication path, including immediate EOS.
+            p->receiver->Commit(ctx);
+            p->privateImported = true;
+        }
+    } catch (...) {
+        p->receiveError = std::current_exception();
+    }
+    return p->privateImported && !p->receiveError;
 }
 
 struct PDRuntime {
@@ -2368,10 +2420,12 @@ void basellm::PreparePendingPD(ResponseContext *context) {
         }
         fastkv::ReceiveTarget target;
         fastkv::ReceivePlacement placement;
+        std::function<void()> finishReceive;
         if (pending->receiver && !pending->sharded) {
             target = [receiver = pending->receiver](const fastkv::Bytes &metadata, const std::vector<size_t> &sizes) {
                 return receiver->Targets(metadata, sizes);
             };
+            finishReceive = [receiver = pending->receiver] { receiver->FinishPrivateReceive(); };
             if (pending->reportUsage) target = WithoutPDUsageTrailer(std::move(target), pending->firstToken ? 8 : 4);
         } else {
             placement = [devices = PDRequestDevices(*context)](const fastkv::Bytes &metadata,
@@ -2385,7 +2439,8 @@ void basellm::PreparePendingPD(ResponseContext *context) {
         auto lifetime = std::make_shared<std::pair<std::shared_ptr<PDPending::Admission>,
                                                    std::shared_ptr<void>>>(pending->admission, pending->route);
         pdRuntime->service->TrySubmit(pending->peer, pending->request, pending->result,
-            pending->cancellation, std::move(lifetime), std::move(target), std::move(placement));
+            pending->cancellation, std::move(lifetime), std::move(target), std::move(placement),
+            std::move(finishReceive));
     } catch (const fastkv::CapacityBusy &) {
         return;
     } catch (const std::exception &error) {
@@ -2404,6 +2459,10 @@ void basellm::FlushPDAnnouncements() {
 bool basellm::ReapPDReceivers() {
     if (!IsPDDecode()) return false;
     std::lock_guard<std::mutex> lock(forwardLocker);
+    return ReapPDReceiversLocked();
+}
+
+bool basellm::ReapPDReceiversLocked() {
     auto &receivers = pdRuntime->receivers;
     receivers.erase(std::remove_if(receivers.begin(), receivers.end(), [](const auto &receiver) {
         if (receiver.use_count() != 1) return false;
@@ -2419,48 +2478,29 @@ bool basellm::PollPD(ResponseContext *context) {
     return PollPendingPD(context, 0);
 }
 
-bool basellm::PollPendingPD(ResponseContext *context, int maxTotalLens) {
-    if (!context->pdPending)
-        return true;
+static bool CompletePDReceive(basellm &model, ResponseContext *context, int maxTotalLens,
+                              bool forwardHeld) {
     auto pending = context->pdPending;
-    if (pending->committed)
-        return true;
-    if (!pending->result.valid()) {
-        std::lock_guard<std::mutex> lock(forwardLocker);
-        PreparePendingPD(context);
-        return false;
-    }
-    if (pending->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-        return false;
     try {
-        auto state = pending->result.get();
+        if (pending->receiveError) std::rethrow_exception(pending->receiveError);
+        auto state = pending->arrived ? std::move(*pending->arrived) : pending->result.get();
+        pending->arrived.reset();
         int cachedTokens = -1, firstToken = -1;
-        if (pending->reportUsage) {
-            Check(state.metadata.size() >= sizeof(uint32_t), "missing PD cache usage");
-            const size_t size = state.metadata.size() - sizeof(uint32_t);
-            const auto count = fastkv::Reader(state.metadata.data() + size, sizeof(uint32_t)).U32();
-            Check(count <= uint32_t(pending->length), "invalid PD cached token count");
-            cachedTokens = int(count);
-            state.metadata.resize(size);
-            if (pending->firstToken) {
-                Check(size >= 4, "missing sampled PD first token");
-                const auto token = fastkv::Reader(state.metadata.data() + size - 4, 4).U32();
-                Check(token <= INT_MAX, "invalid sampled PD token");
-                firstToken = int(token);
-                state.metadata.resize(size - 4);
-            }
-        }
+        ReadPDUsage(*pending, state, cachedTokens, firstToken);
+        if (pending->reportUsage) state.metadata.resize(state.metadata.size() - (pending->firstToken ? 8 : 4));
         pending->route.reset();
-        std::lock_guard<std::mutex> lock(forwardLocker);
+        std::unique_lock<std::mutex> acquire(model.forwardLocker, std::defer_lock);
+        if (!forwardHeld) acquire.lock();
         const auto importBegin = std::chrono::steady_clock::now();
         if (pending->sharded) {
             Check(bool(pending->receiver), "missing destination for PD shards");
             pending->receiver->CommitShards(*context, state);
-        } else if (pending->receiver) pending->receiver->Commit(*context);
-        else ImportPDState(*context, state);
+        } else if (pending->receiver) {
+            if (!pending->privateImported) pending->receiver->Commit(*context);
+        } else model.ImportPDState(*context, state);
         pending->receiver.reset();
         context->pdCachedInputTokens = cachedTokens;
-        if (verbose) std::cout << "[FastKV PD timing] import_ms="
+        if (model.verbose) std::cout << "[FastKV PD timing] import_ms="
             << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - importBegin).count()
             << " kv_d2h_bytes=" << fastkv::Buffer::Traffic().deviceToHost
             << " kv_h2d_bytes=" << fastkv::Buffer::Traffic().hostToDevice << std::endl;
@@ -2468,7 +2508,7 @@ bool basellm::PollPendingPD(ResponseContext *context, int maxTotalLens) {
         if (!pending->firstToken) context->currentTokens = {context->allTokens.back()};
         context->intParams = {
             {"promptLen", context->inputTokens}, {"index", pending->firstToken ? 0 : -1}, {"add_special_tokens", 0}};
-        if (verbose) {
+        if (model.verbose) {
             double ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pending->start)
                     .count();
@@ -2484,9 +2524,9 @@ bool basellm::PollPendingPD(ResponseContext *context, int maxTotalLens) {
             context->multimodalInput.clear();
         }
         pending->committed = true;
-        if (pending->firstToken) CommitGeneratedToken(*context, firstToken, maxTotalLens);
-        pdRuntime->CommitPlacement(*pending);
-        pdRuntime->FlushAnnouncements();
+        if (pending->firstToken) model.CommitGeneratedToken(*context, firstToken, maxTotalLens);
+        model.pdRuntime->CommitPlacement(*pending);
+        model.pdRuntime->FlushAnnouncements();
     } catch (const std::exception &error) {
         std::cerr << "[FastKV PD] request failed: " << error.what() << std::endl;
         context->error = ResponseContextErrorRuntime;
@@ -2494,7 +2534,35 @@ bool basellm::PollPendingPD(ResponseContext *context, int maxTotalLens) {
     }
     if (context->isEnding)
         context->pdPending.reset();
-    NotifyResponseReady();
+    model.NotifyResponseReady();
     return !context->isEnding;
+}
+
+bool PublishStagedPDReceive(basellm &model, ResponseContext &context, int limit,
+                            const std::unique_lock<std::mutex> &forward) {
+    const auto &pending = context.pdPending;
+    if (!forward.owns_lock() || !pending || !pending->privateImported || !pending->arrived ||
+        pending->receiveError || context.isEnding || context.isAbort || model.HasPDResidentPrefixCache())
+        return false;
+    // The scheduler owns the lock throughout verification. Shared ownership
+    // ends here only for the unopened request, after its private stream completed.
+    CompletePDReceive(model, &context, limit, true);
+    return true;
+}
+
+bool basellm::PollPendingPD(ResponseContext *context, int maxTotalLens) {
+    if (!context->pdPending)
+        return true;
+    auto pending = context->pdPending;
+    if (pending->committed)
+        return true;
+    if (context->NeedsPDSubmission()) {
+        std::lock_guard<std::mutex> lock(forwardLocker);
+        PreparePendingPD(context);
+        return false;
+    }
+    if (context->IsPDTransferPending())
+        return false;
+    return CompletePDReceive(*this, context, maxTotalLens, false);
 }
 } // namespace fastllm

@@ -20,6 +20,10 @@ struct NaiveN05FlashModel::AttentionParallelState {
             uint64_t identity = 0;
             int length = 0;
             int reservedUntil = 0;
+            int ownerDevice = -1;
+            static int Owner(const Data &root) {
+                return root.dataDeviceIds.empty() ? -1 : root.dataDeviceIds.front();
+            }
         };
         std::vector<Request> requests;
         std::map<PagedCacheManager *, std::vector<std::pair<const Data *, int>>> pageTails;
@@ -97,6 +101,7 @@ struct NaiveN05FlashModel::AttentionParallelState {
                 const int index = old->second;
                 const auto &request = requests[index];
                 if (request.identity != id->second || request.length != key.dims[1] ||
+                    request.ownerDevice != Request::Owner(key) ||
                     request.reservedUntil - request.length < (append ? (*append)[row] : 1)) continue;
                 source[row] = index;
                 destination[index] = row;
@@ -107,10 +112,11 @@ struct NaiveN05FlashModel::AttentionParallelState {
             // without changing the descriptor. Only that row needs reservation.
             for (auto &group : pageTails) {
                 std::lock_guard<std::mutex> guard(group.first->pageIndexLocker);
+                const bool shared = group.first->HasSharedPages();
                 for (auto &tail : group.second) {
                     const int row = destination[tail.second];
                     tail.second = row;
-                    if (row >= 0 && source[row] >= 0 && HasSharedTail(*tail.first, next[row].length))
+                    if (shared && row >= 0 && source[row] >= 0 && HasSharedTail(*tail.first, next[row].length))
                         source[row] = -1;
                 }
             }
@@ -133,7 +139,8 @@ struct NaiveN05FlashModel::AttentionParallelState {
                 auto id = live.find(&root);
                 const auto &request = requests[row];
                 if (&root != request.key || id == live.end() || id->second != request.identity ||
-                    root.dims.size() != 3 || root.dims[1] != request.length) return false;
+                    root.dims.size() != 3 || root.dims[1] != request.length ||
+                    Request::Owner(root) != request.ownerDevice) return false;
             }
             return true;
         }
@@ -149,9 +156,11 @@ struct NaiveN05FlashModel::AttentionParallelState {
                 auto id = live.find(&root);
                 if (id == live.end() || root.dims.size() != 3) return false;
                 const auto &old = requests[row];
+                const int owner = Request::Owner(root);
                 const int limit = limits ? (*limits)[row] :
-                    sameEpoch && old.key == &root && old.identity == id->second ? old.reservedUntil : 0;
-                requests[row] = {&root, id->second, root.dims[1], limit};
+                    sameEpoch && old.key == &root && old.identity == id->second && old.ownerDevice == owner
+                        ? old.reservedUntil : 0;
+                requests[row] = {&root, id->second, root.dims[1], limit, owner};
             }
             return true;
         }

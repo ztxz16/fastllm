@@ -412,6 +412,10 @@ struct CudaRowTransfer::Impl {
         int *select = nullptr, *unpack = nullptr;
         void *send = nullptr, *gather = nullptr;
         size_t capacity = 0, selectCapacity = 0, unpackCapacity = 0;
+        int *hostMaps[2]{};
+        cudaEvent_t mapsCopied[2]{};
+        unsigned nextMap = 0;
+        bool mapsPending = false;
     };
     CudaRuntime &runtime;
     RowPartition rows;
@@ -443,6 +447,7 @@ struct CudaRowTransfer::Impl {
                 }
                 Check(cudaMemcpyAsync(s.unpack, this->rows.globalToPadded.data(), this->rows.Rows() * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
             }
+            s.mapsPending = false;
         });
     }
     ~Impl() {
@@ -450,6 +455,10 @@ struct CudaRowTransfer::Impl {
             auto &s = scratch[rank];
             FastllmCudaDirectFree(s.select); FastllmCudaDirectFree(s.unpack);
             FastllmCudaDirectFree(s.send); FastllmCudaDirectFree(s.gather);
+            for (int i = 0; i < 2; ++i) {
+                if (s.mapsCopied[i]) cudaEventDestroy(s.mapsCopied[i]);
+                if (s.hostMaps[i]) cudaFreeHost(s.hostMaps[i]);
+            }
         });
     }
 };
@@ -462,9 +471,51 @@ void CudaRowTransfer::Reset(RowPartition rows) {
         throw std::invalid_argument("row partition does not match topology");
     if (impl->fixedRows && size_t(rows.Rows()) > impl->fixedRows)
         throw std::invalid_argument("row partition exceeds fixed transfer capacity");
-    if (rows.localToGlobal == impl->rows.localToGlobal) return;
+    if (rows.localToGlobal == impl->rows.localToGlobal &&
+        std::none_of(impl->scratch.begin(), impl->scratch.end(),
+                     [](const auto &s) { return s.mapsPending; })) return;
     impl->rows = std::move(rows);
     impl->Initialize();
+}
+void CudaRowTransfer::ResetForReplay(RowPartition rows) {
+    if (!impl->fixedRows || size_t(rows.Rows()) > impl->fixedRows ||
+        rows.localToGlobal.size() != size_t(impl->runtime.Layout().attentionDP))
+        throw std::invalid_argument("invalid fixed replay row partition");
+    if (rows.localToGlobal == impl->rows.localToGlobal) return;
+    impl->rows = std::move(rows);
+    for (auto &s : impl->scratch) s.mapsPending = true;
+}
+void CudaRowTransfer::PublishReplayRows(int rank) {
+    auto &s = impl->scratch.at(rank);
+    if (!s.mapsPending) return;
+    if (activeRuntime != impl->runtime.impl.get() || activeRank != rank)
+        throw std::logic_error("row upload outside owning worker");
+    const auto &local = impl->rows.localToGlobal[impl->runtime.Layout().AttentionOwner(rank)];
+    const auto &global = impl->rows.globalToPadded;
+    const unsigned i = s.nextMap;
+    // The maps on device are overwritten in stream order. Keep an in-flight
+    // host buffer intact when the next roster is ready before its earlier DMA.
+    const auto copied = cudaEventQuery(s.mapsCopied[i]);
+    if (copied == cudaErrorNotReady) {
+        if (!FastllmCudaUploadHostSnapshot(s.select, local.data(), local.size() * sizeof(int)) ||
+            !FastllmCudaUploadHostSnapshot(s.unpack, global.data(), global.size() * sizeof(int)))
+            throw std::runtime_error("Cannot submit the next rank row map");
+        s.mapsPending = false;
+        return;
+    }
+    Check(copied);
+    int *host = s.hostMaps[i];
+    if (!local.empty()) {
+        std::copy(local.begin(), local.end(), host);
+        Check(cudaMemcpyAsync(s.select, host, local.size() * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    }
+    if (!global.empty()) {
+        std::copy(global.begin(), global.end(), host + impl->fixedRows);
+        Check(cudaMemcpyAsync(s.unpack, host + impl->fixedRows, global.size() * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    }
+    Check(cudaEventRecord(s.mapsCopied[i], cudaStreamPerThread));
+    s.nextMap ^= 1;
+    s.mapsPending = false;
 }
 void CudaRowTransfer::Reserve(size_t maxRowBytes) {
     if (impl->fixedRows && maxRowBytes > impl->fixedRowBytes)
@@ -506,6 +557,10 @@ void CudaRowTransfer::ReserveFixed(size_t maxRows, size_t maxRowBytes) {
             if (*entry.second >= maxRows) continue;
             FastllmCudaDirectFree(*entry.first); *entry.first = nullptr; *entry.second = 0;
             Check(FastllmCudaCheckedMalloc((void **)entry.first, indexBytes, __FILE__, __LINE__)); *entry.second = maxRows;
+        }
+        for (int i = 0; i < 2; ++i) {
+            Check(cudaMallocHost((void **)&s.hostMaps[i], Bytes(indexBytes, 2)));
+            Check(cudaEventCreateWithFlags(&s.mapsCopied[i], cudaEventDisableTiming));
         }
     });
     impl->reserved = capacity;

@@ -1981,6 +1981,12 @@ int main(int argc, char **argv) {
             cancelled.allTokens = {1, 2, 3};
             decode.BeginPD(&cancelled);
             decode.PollPD(&cancelled);
+            Check(!CanRetireAbortedPDReceive(cancelled), "live private input was eligible for cancellation");
+            cancelled.isAbort = true;
+            Check(CanRetireAbortedPDReceive(cancelled), "unopened aborted handoff required a full scheduler pass");
+            cancelled.curTokens = 1;
+            Check(!CanRetireAbortedPDReceive(cancelled), "a published decode row bypassed its retirement fence");
+            cancelled.curTokens = 0;
         }
         // An overlong D prompt must reach API consumers as a context limit
         // error before routing or claiming a remote prefill slot.

@@ -54,6 +54,10 @@ public:
     // A captured transfer requires unchanged per-group row counts/capacities;
     // its storage owner must outlive every graph referencing the buffers.
     void Reset(RowPartition rows);
+    // Stage a fixed-capacity layout on the host. Each owning worker publishes
+    // its permutation on the graph's stream immediately before replay.
+    void ResetForReplay(RowPartition rows);
+    void PublishReplayRows(int rank);
     // Coordinator call at a drained plan boundary, before Collect on any rank.
     void Reserve(size_t maxRowBytes);
     // Reserve the worst DP skew before graph capture/serving. Later layouts

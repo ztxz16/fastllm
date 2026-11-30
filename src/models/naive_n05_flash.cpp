@@ -459,6 +459,7 @@ NaiveN05FlashModel::NaiveN05FlashModel() {
 
 NaiveN05FlashModel::~NaiveN05FlashModel() {
     ShutdownRuntime();
+    FinishVerificationRetirements();
     hostPrefixCache.reset(); // Drain async readers before retiring the page managers.
     JoinDraftLookahead();
     activePrefixes.clear();

@@ -116,6 +116,31 @@ static void TestPlanMembershipOnFallback() {
     }
 }
 
+static void TestVerifiedAdmissionYield() {
+    struct Verified : Model {
+        Verified() : Model(2, 8) {}
+        int VerifiedDecodeWidth() const override { return 8; }
+        bool RunVerifiedDecode(const std::vector<ResponseContext *> &, std::unique_lock<std::mutex> &,
+                int, long long, long long *, std::chrono::system_clock::time_point *) override {
+            ++submits;
+            return true;
+        }
+    } m;
+    std::unique_lock<std::mutex> lock(m.dictLocker);
+    m.pollPDBeforeVerifiedDecode = true;
+    // The first scan could not run a verified target even without the yield.
+    auto *arrival = m.responseContextDict.dicts.at(0);
+    arrival->currentTokens.clear();
+    Check(!m.RunDecodePipeline(lock, 64, 100), "verified chain skipped PD admission");
+    arrival->currentTokens = {7};
+    std::set<int> waiting;
+    Check(m.RunDecodePipeline(lock, 64, 100, nullptr, nullptr, nullptr, &waiting) && m.submits == 1,
+          "first post-admission verification was forced through eager forward");
+    m.pollPDBeforeVerifiedDecode = true;
+    Check(m.RunDecodePipeline(lock, 64, 100, nullptr, nullptr, nullptr, &waiting) && m.submits == 2,
+          "an already-polled admission was forced to yield twice");
+}
+
 static void TestKVAdmissionReserve() {
     struct ReplayModel : Model {
         mutable PagedCacheManager pool;
@@ -144,6 +169,7 @@ static void TestKVAdmissionReserve() {
 }
 
 int main() {
+    TestVerifiedAdmissionYield();
     TestKVAdmissionReserve();
     TestPlanMembershipOnFallback();
     for (bool history : {false, true}) for (int batch : {1,2,3,5,8,17}) for (int limit : {2,3,7}) {

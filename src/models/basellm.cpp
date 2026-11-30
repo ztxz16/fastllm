@@ -3174,8 +3174,16 @@ namespace fastllm {
                                     const std::set<int> *admittedPD, const std::set<int> *waitingPD) {
         // Cache snapshots require an explicit adapter contract. Sampling that
         // depends on published CPU history still uses the ordinary path below.
-        if (!SupportsDecodePipeline() || isFree ||
+        const int verifiedWidth = VerifiedDecodeWidth();
+        if ((!verifiedWidth && !SupportsDecodePipeline()) || isFree ||
             (saveHistoryChat && !SupportsDecodePipelineHistory())) return false;
+        if (verifiedWidth && pollPDBeforeVerifiedDecode) {
+            // A ready receiver can itself make the eligibility scan decline.
+            // Consume the yield here so the post-admission retry does not lose
+            // another target round after the scheduler has already polled PD.
+            pollPDBeforeVerifiedDecode = false;
+            if (!admittedPD && !waitingPD) return false;
+        }
         std::vector<ResponseContext *> contexts;
         bool preparePD = false;
         for (auto &entry : responseContextDict.dicts) {
@@ -3214,6 +3222,10 @@ namespace fastllm {
                 safeDecodeSteps = (pagesPerRow - 1) * pool->pageLen;
                 if (safeDecodeSteps <= 0) return false;
             }
+        }
+        if (verifiedWidth) {
+            if (safeDecodeSteps < verifiedWidth) return false;
+            return RunVerifiedDecode(contexts, dictLock, totalLimit, safeDecodeSteps, generatedTokens, lastRecordTime);
         }
         auto pipeline = CreateDecodePipeline(contexts);
         if (!pipeline || (preparePD && !pipeline->CanPreparePDReceive())) return false;
@@ -3500,6 +3512,7 @@ namespace fastllm {
                     const char *scalarDecode = std::getenv("FASTLLM_DSV41_SCALAR_DECODE");
                     const bool scalarPosition = fastDecodeInput || (model->model_struct == "deepseek_v41" &&
                         scalarDecode && std::string(scalarDecode) == "1");
+                    std::vector<std::vector<int>> verifiedSuffixes;
                     std::vector<float> decodePositions(scalarPosition ? maxBatch : 0);
                     std::vector<Data> decodePositionIds;
                     if (scalarPosition) decodePositionIds.reserve(maxBatch);
@@ -4430,6 +4443,8 @@ namespace fastllm {
 
                             if (trace) trace->Mark("legacy_decode_log_ms");
                             inference_trace::DetailRegion postRegion("postprocess");
+                            const bool haveSuffixes = !prefillTokens && model->TakeVerifiedSuffixes(
+                                selectedContexts, ret, maxTotalLens, verifiedSuffixes);
                             if (detail) detail->Count("requests", handles.size());
                             for (int i = 0; i < handles.size(); i++) {
                                 inference_trace::DetailSpan tokenTrace("lookup", detail);
@@ -4443,11 +4458,16 @@ namespace fastllm {
                                 it.second->prefillOffset = 0;
                                 it.second->replayingKV = false;
                                 int curRet = ret[i];
+                                size_t suffixIndex = 0;
                                 do {
                                     tokenTrace.Next("token_state_and_queue");
                                     if (model->CommitGeneratedToken(*it.second, curRet, maxTotalLens))
                                         QueueGeneratedResultLogits(it.second, logits, i);
-                                    if (it.second->isEnding || !model->PopPendingResponseToken(it.second, curRet, curRet)) break;
+                                    if (it.second->isEnding) break;
+                                    if (haveSuffixes) {
+                                        if (suffixIndex == verifiedSuffixes[i].size()) break;
+                                        curRet = verifiedSuffixes[i][suffixIndex++];
+                                    } else if (!model->PopPendingResponseToken(it.second, curRet, curRet)) break;
                                     ++it.second->intParams["index"];
                                     ++it.second->preTokens;
                                     if (model->verbose) ++genTokens;
