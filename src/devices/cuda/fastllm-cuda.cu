@@ -9522,7 +9522,8 @@ bool FastllmCudaCumSumDecayMaskNegMulCausal(
 template <class T>
 static bool TryLaunchFastllmRMSNormDecode(const T *input, const float *weight, T *output,
                                         int outer, int channels, float eps) {
-    if (outer < 1 || outer > 8 || channels != 5120 ||
+    using namespace fastllm::normdecode;
+    if (outer < 1 || channels < 4096 || channels % 2 ||
         reinterpret_cast<uintptr_t>(input) % alignof(uint32_t) ||
         reinterpret_cast<uintptr_t>(output) % alignof(uint32_t) ||
         reinterpret_cast<uintptr_t>(weight) % alignof(float2)) {
@@ -9533,27 +9534,37 @@ static bool TryLaunchFastllmRMSNormDecode(const T *input, const float *weight, T
         !FastllmCudaEnvFlagEnabled("FASTLLM_CUDA_RMSNORM_DECODE")) {
         return false;
     }
-    // Query the actual specialization once per host thread/device/type. No tensor
-    // allocation or writes occur here, including during graph capture.
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess) {
-        return false;
-    }
-    static thread_local std::map<int, bool> available;
-    auto it = available.find(device);
-    if (it == available.end()) {
-        cudaFuncAttributes attributes{};
-        cudaError_t status = cudaFuncGetAttributes(&attributes, fastllm::normdecode::Kernel<T>);
-        bool supported = status == cudaSuccess && attributes.maxThreadsPerBlock >= 512;
-        if (status != cudaSuccess) {
-            cudaGetLastError(); // Do not leave an unavailable-image error on the fallback path.
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    static thread_local std::map<int, int> smCounts;
+    auto it = smCounts.find(device);
+    if (it == smCounts.end()) {
+        cudaFuncAttributes attr{};
+        int sms = 0;
+        if (cudaFuncGetAttributes(&attr, Kernel<T, true, 0>) != cudaSuccess ||
+            attr.maxThreadsPerBlock < Threads ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+            cudaGetLastError();
+            sms = 0;
         }
-        it = available.emplace(device, supported).first;
+        it = smCounts.emplace(device, sms).first;
     }
-    if (!it->second) {
-        return false;
+    // Split disjoint rows only while their tiles fit in one wave. Once the
+    // rows themselves fill the device a single reduction per row is cheaper.
+    const int tiles = 1 + (channels - 1) / Threads;
+    const uintptr_t x = reinterpret_cast<uintptr_t>(input), y = reinterpret_cast<uintptr_t>(output);
+    if (outer <= it->second / tiles && (x < y ? y - x : x - y) >= size_t(outer) * channels * sizeof(T)) {
+        const dim3 grid(outer, tiles);
+        if (channels == 5120)
+            Kernel<T, true><<<grid, Threads>>>(input, weight, output, eps);
+        else if (channels / 2 <= VirtualThreads * UnrolledPairs)
+            Kernel<T, true, 0><<<grid, Threads>>>(input, weight, output, eps, channels);
+        else
+            Kernel<T, true, 0, 0><<<grid, Threads>>>(input, weight, output, eps, channels);
+        return true;
     }
-    fastllm::normdecode::Kernel<T><<<outer, 512>>>(input, weight, output, eps);
+    if (!__is_same(T, half) || channels != 5120 || outer > 8 || it->second == 0) return false;
+    Kernel<T><<<outer, Threads>>>(input, weight, output, eps);
     return true;
 }
 #endif
@@ -9625,11 +9636,6 @@ static bool LaunchFastllmRMSNormBFloat16(
         fastllm::cuda_norm::RMSNorm<__nv_bfloat16><<<outer, 256>>>(input, weight, output, channels, eps);
         return true;
     }
-    if (threadCount == 0 && channels == 5120 && outer > 0 &&
-        (outer <= 8 || (outer <= 128 && FastllmCudaRuntimeArch() == 90))) {
-        FastllmRMSNormBFloat16Decode5120Kernel<512><<<outer, 512>>>(input, weight, output, eps);
-        return true;
-    }
     if (channels == 3072 && threadCount == 256) {
         FastllmRMSNormBFloat16Hidden3072ExactKernel<<<outer, 256>>>(
             input, weight, output, eps);
@@ -9641,6 +9647,11 @@ static bool LaunchFastllmRMSNormBFloat16(
     }
 #ifndef USE_ROCM
     if (TryLaunchFastllmRMSNormDecode(input, weight, output, outer, channels, eps)) {
+        return true;
+    }
+    if (channels == 5120 && outer > 0 &&
+        (outer <= 8 || (outer <= 128 && FastllmCudaRuntimeArch() == 90))) {
+        FastllmRMSNormBFloat16Decode5120Kernel<512><<<outer, 512>>>(input, weight, output, eps);
         return true;
     }
 #endif

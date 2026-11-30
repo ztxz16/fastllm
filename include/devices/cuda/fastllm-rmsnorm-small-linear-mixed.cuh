@@ -4,7 +4,7 @@
 
 namespace fastllm {
 namespace rmssmall {
-// Match normdecode::Kernel<half,5120,512> and the FP16 x BF16 GEMV's
+// Match the single-row RMSNorm and the FP16 x BF16 GEMV's
 // accumulation tree. Each CTA produces two rows and shares their norm; CTA zero publishes
 // the rounded FP16 activation for the large GGUF projections that follow.
 // The B8 fallback also rounds the dot input/output through BF16; retain that

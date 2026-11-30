@@ -8,7 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 using namespace fastllm;
-static bool expectSpecialized = true;
+static int sms;
 void Check(cudaError_t e) {
     if (e != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(e));
@@ -25,7 +25,7 @@ template <class T> std::vector<T> Read(Data &d) {
     Check(cudaMemcpy(v.data(), d.cudaData, v.size() * sizeof(T), cudaMemcpyDeviceToHost));
     return v;
 }
-template <class T> void Run(DataType type, int D, int M, bool inplace) {
+template <class T> void Run(DataType type, int D, int M, bool inplace, bool enableDecode = true) {
     Data x(type, {M, D}, std::vector<float>(M * D, 0)), y(type, {M, D}, std::vector<float>(M * D, 0)),
         ref(type, {M, D}, std::vector<float>(M * D, 0));
     std::vector<float> hw(D);
@@ -35,7 +35,7 @@ template <class T> void Run(DataType type, int D, int M, bool inplace) {
     for (Data *d : {&x, &y, &ref, &w})
         d->ToDevice(CUDA, std::vector<int>{0});
     Data &out = inplace ? x : y;
-    setenv("FASTLLM_CUDA_RMSNORM_DECODE", "1", 1);
+    setenv("FASTLLM_CUDA_RMSNORM_DECODE", enableDecode ? "1" : "0", 1);
     constexpr float eps = 1e-6f;
     FastllmCudaRMSNorm(x, w, out, eps);
     Check(cudaDeviceSynchronize());
@@ -49,25 +49,31 @@ template <class T> void Run(DataType type, int D, int M, bool inplace) {
     std::vector<cudaGraphNode_t> nodes(count);
     Check(cudaGraphGetNodes(graph, nodes.data(), &count));
     bool specialized = false;
+    bool splitOutput = false;
     for (auto node : nodes) {
         cudaGraphNodeType nt;
         Check(cudaGraphNodeGetType(node, &nt));
         if (nt == cudaGraphNodeTypeKernel) {
             cudaKernelNodeParams p;
             Check(cudaGraphKernelNodeGetParams(node, &p));
+            splitOutput |= p.blockDim.x == 512 && p.gridDim.y > 1;
 #if CUDART_VERSION >= 13000
             const char *name = nullptr;
             Check(cudaFuncGetName(&name, p.func));
             if (std::strstr(name, "normdecode"))
                 specialized = true;
 #else
-            if (type == FLOAT16 && D == 5120 && M >= 1 && M <= 8 && p.gridDim.x == unsigned(M) && p.blockDim.x == 512)
+            if (splitOutput || (type == FLOAT16 && D == 5120 && M >= 1 && M <= 8 &&
+                                p.gridDim.x == unsigned(M) && p.blockDim.x == 512))
                 specialized = true;
 #endif
         }
     }
-    // BF16 already has a dedicated 5120-wide dispatch before normdecode.
-    Require(specialized == (expectSpecialized && type == FLOAT16 && D == 5120 && M >= 1 && M <= 8), "specialization/fallback selection incorrect");
+    const bool expectSplit = enableDecode && !inplace && D >= 4096 && D % 2 == 0 &&
+                             M * ((D + 511) / 512) <= sms;
+    Require(splitOutput == expectSplit, "incorrect RMSNorm output tiling");
+    Require(specialized == (expectSplit || (enableDecode && type == FLOAT16 && D == 5120 && M <= 8)),
+            "specialization/fallback selection incorrect");
     Check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     for (int step = 0; step < 5; ++step) {
         std::vector<T> hx(M * D);
@@ -77,11 +83,10 @@ template <class T> void Run(DataType type, int D, int M, bool inplace) {
         Upload(x, hx);
         setenv("FASTLLM_CUDA_RMSNORM_DECODE", "0", 1);
         Require(FastllmCudaRMSNorm(x, w, ref, eps), "fallback failed");
-        setenv("FASTLLM_CUDA_RMSNORM_DECODE", "1", 1);
         Check(cudaGraphLaunch(exec, cudaStreamPerThread));
         Check(cudaDeviceSynchronize());
         auto a = Read<T>(out), b = Read<T>(ref);
-        if (type == FLOAT16 && D == 5120 && M <= 8)
+        if (specialized && (D != 4096 || type != FLOAT16))
             Require(memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0,
                     "decode RMSNorm differs bitwise from the generic reduction");
         double sq = 0, den = 0, ce = 0, cd = 0;
@@ -104,9 +109,11 @@ template <class T> void Run(DataType type, int D, int M, bool inplace) {
             }
         }
         double r = sqrt(sq / (den + 1e-30)), c = sqrt(ce / (cd + 1e-30));
-        printf("type=%d D=%d M=%d inplace=%d step=%d fallback_rms=%.9g cpu_rms=%.9g\n", int(type), D, M,
-               inplace, step, r, c);
-        Require(r < .001 && c < .001, "numerical disagreement");
+        if (!(r < .001 && c < .001)) {
+            fprintf(stderr, "type=%d D=%d M=%d inplace=%d step=%d fallback_rms=%.9g cpu_rms=%.9g\n",
+                    int(type), D, M, inplace, step, r, c);
+            throw std::runtime_error("numerical disagreement");
+        }
         if (!inplace) {
             auto after = Read<T>(x);
             Require(memcmp(after.data(), hx.data(), hx.size() * sizeof(T)) == 0, "input changed");
@@ -118,11 +125,12 @@ template <class T> void Run(DataType type, int D, int M, bool inplace) {
 }
 int main() {
     try {
-        const char *expect = std::getenv("EXPECT_NORM_DECODE");
-        expectSpecialized = !expect || std::strcmp(expect, "0");
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || !n)
             return 77;
+        cudaDeviceProp gpu{};
+        Check(cudaGetDeviceProperties(&gpu, 0));
+        sms = gpu.multiProcessorCount;
         Executor ex;
         ex.SetFirstDevice("cuda:0");
         Run<half>(FLOAT16, 5120, 1, false);
@@ -141,6 +149,16 @@ int main() {
         }
         Run<__nv_bfloat16>(BFLOAT16, 5120, 9, false);
         Run<__nv_bfloat16>(BFLOAT16, 4096, 1, false);
+        for (int width : {4098, 6144, 7168, 8192, 8194, 12288, 16384, 32768, 49152}) {
+            Run<half>(FLOAT16, width, 3, false);
+            Run<__nv_bfloat16>(BFLOAT16, width, 3, false);
+        }
+        Run<half>(FLOAT16, 6144, 3, true);
+        Run<half>(FLOAT16, 6144, 32, false);
+        Run<half>(FLOAT16, 49152, 1, false);
+        Run<half>(FLOAT16, 4097, 3, false);
+        Run<half>(FLOAT16, 5120, 1, false, false);
+        Run<__nv_bfloat16>(BFLOAT16, 5120, 1, false, false);
         puts("PASS");
         return 0;
     } catch (const std::exception &e) {
