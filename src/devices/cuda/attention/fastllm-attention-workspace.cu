@@ -172,6 +172,15 @@ void *FastllmBorrowCudaTempBuffer(size_t needBytes, size_t *outBytes, bool *outO
         return workspace;
     }
 
+    // A later eager call may grow and free the shared buffer. Captured
+    // kernels must keep the same address until their executable is released.
+    if (outOwn && FastllmCudaGraphIsCapturingFast() && FastllmCudaGraphMemoryPoolActive()) {
+        void *ptr = FastllmCudaMalloc(needBytes);
+        *outOwn = ptr != nullptr;
+        if (outBytes) *outBytes = ptr ? needBytes : 0;
+        return ptr;
+    }
+
     std::mutex *deviceLock = nullptr;
     FastllmCudaTempDeviceBuffer *holderPtr = FastllmGetCudaTempBufferHolder(id, &deviceLock);
     std::lock_guard<std::mutex> guard(*deviceLock);
