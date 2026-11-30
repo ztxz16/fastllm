@@ -26,7 +26,7 @@ def main():
                     git=capture(['git', 'rev-parse', 'HEAD']), seed=0, warmup=0, iterations=1, repeats=1,
                     gpu=capture(['nvidia-smi', '--query-gpu=name,driver_version', '--format=csv,noheader']),
                     cuda=capture(['nvcc', '--version']), build_cache=None, compile_architecture=None,
-                    expected_case_count=7 if args.cuda else 5, report_title='FT shared paged cache manager correctness')
+                    expected_case_count=10 if args.cuda else 8, report_title='FT shared paged cache manager correctness')
     rows = []
     try:
         cache = args.build_cache.read_text()
