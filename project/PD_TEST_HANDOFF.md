@@ -19,7 +19,45 @@ S11-08沿用末层等待并在服务器编译辅助库。固定seed采样参数�
 先核对已有任务与空闲，避免重复启动；每30秒输出进度，原压力/恢复断言不变。
 本地22项纯Python/AST/替身检查PASS，命令归档于
 `test/distributed/results/20261130T071615Z_pd_s11_remaining_static_e4c4a9ca/server_command.txt`。
-未本地编译或运行GPU，七项尚未启动；第12步命令准备目标保留。
+未本地编译或运行GPU；第12步命令准备目标保留。
+**七项续验最终回传（2026-11-30用户服务器执行）**：
+`test/distributed/results/20261130T072040Z_pd_s11_remaining_ef34bf58`已结束，总退出码1。
+S11-02 PASS/exact（130输出Token）、03 PASS/exact,top5（1408）、04 PASS/exact（144），
+数量含对照；主表按约定范围验收成功，结合此前01共4/8通过，不重跑这些项。
+S11-05在P请求错误文本deadline/timeout断言处FAIL：`没有容量截止时间错误证据`；
+06～08未执行，原报告保留。恢复请求与输出比较尚未执行，不能直接放行05。
+用户随后回传诊断`test/distributed/results/20261130T081824Z_pd_s11_05_timeout_diag_49c44d3c`：
+P需4页、空闲2/16页，等待11.924秒后HTTP503 timed out；P记录容量等待被取消，
+目标已释放、无Prefill/输出，cleanup无强杀/残留。已定位为测试只查P的deadline/timeout
+文字，漏掉Router超时后取消容量等待路径；仍缺恢复与输出对照，不直接重判05通过。
+已准备`*_pd_s11_timeout_resume_????????`新目录后台命令，仅续验05～08；原生截止
+或Router超时取消均须联合证明时间、实际压力、身份与释放，不能接受普通取消。
+原压力/恢复/生成比较保留，已通过01～04不重跑；复用产物，08按原计划编译辅助库。
+本地18项Python/AST检查PASS，明文命令归档于
+`test/distributed/results/20261130T082438Z_pd_s11_timeout_static_94b515e3/server_command.txt`。
+用户执行该命令在第46行固定文本摘要校验处退出；原归档自校验已通过，尚未创建新目录
+或启动任务。撤回该启动版本；本地Python3.10生成的文本摘要不能直接锁定服务器3.12生成脚本。
+具体差异尚未回传，不能直接认定只有格式差异。新版保留原归档摘要，再验证完整规范化AST
+（只兼容空type_params及格式/注释差异），改用AST唯一节点匹配；实质逻辑差异仍明确停止。
+新版22项本地Python/AST检查PASS，完整明文命令归档于
+`test/distributed/results/20261130T083316Z_pd_s11_timeout_ast_static_e8b81fc7/server_command.txt`。
+用户执行新版仍在启动前第64行退出，run.py实际规范化AST摘要为
+`8dffafee55c3161326396eeb3d7965620d65c3362087c2ae7a4cb0be192d32c1`，与本地不符。
+该启动版本也撤回；不能再以格式/Python版本差异解释尚未核对的结构差异，更不能
+直接把实际摘要填入期望值放行。下一步一次性只读提取服务器原run.py、observe.py、
+controller.py及source.json（带行号/摘要），按真实归档Review后再给适配命令。
+两次均在创建新运行目录/Popen前停止；05～08未续验，01～04通过结论保持。
+**实际原文已回传并核对（2026-11-30）**：完整恢复四个文件且SHA256与用户输出一致，
+副本/diff位于`test/distributed/results/20261130T084700Z_pd_s11_received_sources_8f8aaaab`。
+run.py唯一AST差异为第392行：服务器直接调用evidence，本地额外赋给未使用的final；
+其余差异为格式，observe.py完整AST一致，controller.py逐字一致。此前使用了不同本地副本，
+现在已按实收原文审阅并设置实际文件摘要，保留归档自校验与AST唯一节点修改。
+用户确认已有续验目录为无；最新命令仍只运行05～08，保留01～04与原FAIL。
+21项本地Python/AST/完整启动器替身检查PASS；最新明文命令位于
+`test/distributed/results/20261130T085017Z_pd_s11_received_resume_static_c3d175f3/server_command.txt`。
+Popen为替身，未本地编译、运行Python3.12或GPU；服务器最新续验尚未启动，第12步尚未启动。
+此前07:42:43无汇总是运行中快照，已由本次结果取代；每项串行重载服务耗时大，
+不能把旧进度当作当前仍在运行。
 
 **以下为2026-11-30准备及中间观测历史，不能覆盖上述最终回传**：用户服务器已更换为C.63100518；当时接续第10/11步，
 下文PD-V62及旧GPU UUID/部署均为历史，不应据此启动服务。第10步原任务
