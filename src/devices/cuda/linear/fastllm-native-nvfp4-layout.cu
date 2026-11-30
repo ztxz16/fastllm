@@ -193,8 +193,20 @@ void Fallback(const half *x, Data &w, const half *bias, half *out, int M) {
     FastllmReleaseDequantScratch(tmp, own);
 }
 } // namespace
+
 bool FastllmCudaTryNativeNvfp4Linear(const Data &input, Data &weight, const Data &bias, Data &output, int M,
                                      int K, int N) {
+    if (M >= 128 &&
+        weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED && weight.isGGUFData &&
+        !weight.IsRepacked && weight.dims.size() == 2 && weight.dims[0] == N && weight.dims[1] == K &&
+        input.dataType == FLOAT16 && output.dataType == FLOAT16) {
+        int device = FastllmCudaGetDevice();
+        if (Dense(input, device) && Dense(weight, device) && Dense(output, device)) {
+            auto *b = bias.dims.empty() ? nullptr : static_cast<const half *>(weight.extraCudaHalfData[0]);
+            return fastllm_native_prefill::Fp4Compact(static_cast<const half *>(input.cudaData),
+                static_cast<const uint8_t *>(weight.cudaData), b, static_cast<half *>(output.cudaData), M, N, K);
+        }
+    }
     if (!weight.cudaNativeNvfp4Layout && !Prepare(weight))
         return false;
     if (!(weight.dims == std::vector<int>({N, K}) && input.dataType == DataType::FLOAT16 &&

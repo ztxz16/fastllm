@@ -24,9 +24,11 @@ inline bool AutomaticGdnPrepare(int major, int minor, int batch, int heads, int 
     return major == 12 && minor == 0 && batch == 1 && heads == 48 &&
            chunks >= 1 && chunks <= 64 && chunkSize == 64 && headDim == 128;
 }
+inline const char *LinearPrefillOverride(int bits) {
+    return std::getenv(bits == 8 ? "FASTLLM_CUDA_NATIVE_FP8_PREFILL" : "FASTLLM_CUDA_NATIVE_NVFP4_PREFILL");
+}
 inline bool LinearPrefillEnabled(int bits, int m, int n, int k) {
-    const char *value = std::getenv(bits == 8 ? "FASTLLM_CUDA_NATIVE_FP8_PREFILL" :
-                                             "FASTLLM_CUDA_NATIVE_NVFP4_PREFILL");
+    const char *value = LinearPrefillOverride(bits);
     if (value) return ResolvePrefillSwitch(value, false);
     // Reject decode and unvalidated shapes without querying the CUDA device.
     if (!AutomaticLinearPrefill(bits, 12, 0, m, n, k)) return false;

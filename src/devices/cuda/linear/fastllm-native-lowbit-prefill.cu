@@ -4,6 +4,7 @@
 #include "fastllm-native-nvfp4-tma.cuh"
 #endif
 #include <limits>
+#include <climits>
 #if CUDART_VERSION >= 12080
 #include <cstdio>
 #include <cstdlib>
@@ -525,12 +526,19 @@ static __global__ void RepackFp4(const uint32_t *weight, const uint8_t *scales, 
                 reinterpret_cast<const uint4 *>(tile)[(i / 8) * (sharedPitch / 16) + i % 8];
     }
 }
-template <bool TmaScale = false>
-static __global__ void QuantFp4(const half *input, uint8_t *output, uint8_t *scales, float *global, int K, int inputRows) {
+template <bool TmaScale = false, bool Residual = false>
+static __global__ void QuantFp4(const half *input, uint8_t *output, uint8_t *scales, float *global,
+                                int K, int inputRows, uint8_t *correction = nullptr, uint8_t *correctionScales = nullptr) {
     int row = blockIdx.x;
     if (row >= inputRows) {
-        for (int i = threadIdx.x; i < K / 2; i += blockDim.x) output[size_t(row) * K / 2 + i] = 0;
-        for (int g = threadIdx.x; g < K / 16; g += blockDim.x) scales[ScaleIndex(row, g, K / 16)] = 0;
+        for (int i = threadIdx.x; i < K / 2; i += blockDim.x) {
+            output[size_t(row) * K / 2 + i] = 0;
+            if constexpr (Residual) correction[size_t(row) * K / 2 + i] = 0;
+        }
+        for (int g = threadIdx.x; g < K / 16; g += blockDim.x) {
+            scales[ScaleIndex(row, g, K / 16)] = 0;
+            if constexpr (Residual) correctionScales[ScaleIndex(row, g, K / 16)] = 0;
+        }
         if (!threadIdx.x) global[row] = 1.f;
         return;
     }
@@ -561,7 +569,128 @@ static __global__ void QuantFp4(const half *input, uint8_t *output, uint8_t *sca
         else
             scaleOffset = ScaleIndex(row, g, K / 16);
         scales[scaleOffset] = sf.__x;
+        if constexpr (Residual) {
+            float residualMax = 0;
+            for (int j = 0; j < 8; ++j) {
+                __nv_fp4x2_e2m1 pair;
+                pair.__x = uint8_t(q >> (8 * j));
+                float2 approx = static_cast<float2>(pair);
+                v[j * 2] -= approx.x * denom;
+                v[j * 2 + 1] -= approx.y * denom;
+                residualMax = fmaxf(residualMax, fmaxf(fabsf(v[j * 2]), fabsf(v[j * 2 + 1])));
+            }
+            __nv_fp8_e4m3 rs(residualMax / (6 * scale));
+            const float rdenom = float(rs) * scale, rinv = rdenom > 0 ? 1.f / rdenom : 0.f;
+            uint64_t rq = 0;
+            for (int j = 0; j < 8; ++j)
+                rq |= uint64_t(__nv_cvt_float2_to_fp4x2(make_float2(v[j * 2] * rinv, v[j * 2 + 1] * rinv),
+                                                       __NV_E2M1, cudaRoundNearest)) << (8 * j);
+            reinterpret_cast<uint64_t *>(correction)[size_t(row) * (K / 16) + g] = rq;
+            correctionScales[scaleOffset] = rs.__x;
+        }
     }
+}
+// Preserve the E2M1 codes and E4M3 block scales. Merged projections can
+// have different outer scales, so the epilogue applies one per output column.
+static __global__ void UnpackCompactFp4(const uint8_t *weight, uint64_t *codes, uint8_t *scales,
+                                        float *outer, int groups, int rows) {
+    int row = blockIdx.x, group = blockIdx.y * blockDim.x + threadIdx.x;
+    if (group >= groups) return;
+    if (row >= rows) {
+        codes[size_t(row) * groups + group] = 0;
+        scales[ScaleIndex(row, group, groups)] = 0;
+        return;
+    }
+    const uint8_t *header = weight + size_t(row) * (sizeof(float) + 9 * groups);
+    const uint8_t *src = header + sizeof(float) + 9 * group;
+    uint64_t code;
+    memcpy(&code, src, sizeof(code));
+    codes[size_t(row) * groups + group] = code;
+    scales[ScaleIndex(row, group, groups)] = src[8];
+    if (group == 0) outer[row] = *reinterpret_cast<const float *>(header);
+}
+
+// The two FP4 components form adjacent row tiles of one GEMM. Combine them
+// before rounding to FP16, skipping any padded output columns or input rows.
+static __global__ void FinishCompactFp4(const float *products, half *output, const float *rowScales,
+                                       const float *outer, const half *bias, int tile, int paddedN, int N) {
+    int row = blockIdx.y, n = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (n >= N) return;
+    const float *p = products + size_t(row) * paddedN + n;
+    float4 a = *reinterpret_cast<const float4 *>(p);
+    float4 b = *reinterpret_cast<const float4 *>(p + size_t(tile) * paddedN);
+    float4 w = *reinterpret_cast<const float4 *>(outer + n);
+    float scale = rowScales[row];
+    half2 lo = __floats2half2_rn((a.x + b.x) * scale * w.x, (a.y + b.y) * scale * w.y);
+    half2 hi = __floats2half2_rn((a.z + b.z) * scale * w.z, (a.w + b.w) * scale * w.w);
+    if (bias) {
+        lo = __hadd2(lo, *reinterpret_cast<const half2 *>(bias + n));
+        hi = __hadd2(hi, *reinterpret_cast<const half2 *>(bias + n + 2));
+    }
+    half *dest = output + size_t(row) * N + n;
+    *reinterpret_cast<half2 *>(dest) = lo;
+    *reinterpret_cast<half2 *>(dest + 2) = hi;
+}
+
+bool Fp4Compact(const half *input, const uint8_t *weight, const half *bias, half *output,
+                int M, int N, int K) {
+    if (M < 128 || N <= 0 || N % 4 || N > INT_MAX - 127 || K <= 0 || K % 64 ||
+        !input || !weight || !output || uintptr_t(weight) % 4 || uintptr_t(output) % 4 ||
+        (bias && uintptr_t(bias) % 4) ||
+        !ResolvePrefillSwitch(LinearPrefillOverride(4), FastllmCudaRuntimeArch() == 120) ||
+        !Supported(4)) return false;
+    cudaStreamCaptureStatus capture;
+    if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) return false;
+
+    // Reuse the device arena. Pick one tile size for every part of this
+    // projection, including the padded tail, so a single Lt plan suffices.
+    const int paddedN = (N + 127) / 128 * 128;
+    const size_t codesBytes = size_t(paddedN) * K / 2, scaleBytes = codesBytes / 8;
+    const size_t fixedBytes = codesBytes + scaleBytes + size_t(paddedN) * sizeof(float);
+    const size_t perRow = 2 * (size_t(K) / 2 + K / 16 + size_t(paddedN) * sizeof(float)) + sizeof(float);
+    if (fixedBytes >= State::capacity) return false;
+    const int maxRows = int(std::min<size_t>(65535, (State::capacity - fixedBytes) / perRow) / 128) * 128;
+    if (maxRows < 128) return false;
+    const int tiles = 1 + (M - 1) / maxRows;
+    const int tile = ((M - 1) / tiles / 128 + 1) * 128;
+    State *s = GetState();
+    if (!s) return false;
+    std::lock_guard<std::mutex> lock(s->mutex);
+    Plan *p = GetPlan(*s, 4, 2 * tile, paddedN, K);
+    if (!p) return false;
+    uint8_t *qw = s->scratch, *sw = qw + codesBytes, *qx = sw + scaleBytes;
+    uint8_t *rx = qx + size_t(tile) * K / 2, *sx = rx + size_t(tile) * K / 2;
+    uint8_t *rs = sx + size_t(tile) * K / 16;
+    float *gx = reinterpret_cast<float *>(rs + size_t(tile) * K / 16);
+    float *outer = gx + tile, *tmp = outer + paddedN;
+    if (cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sw, sizeof(sw)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sx, sizeof(sx)) != CUBLAS_STATUS_SUCCESS) return false;
+
+    CheckCuda(cudaStreamWaitEvent(cudaStreamPerThread, s->ready, 0), "compact FP4 scratch dependency");
+    const int groups = K / 16;
+    UnpackCompactFp4<<<dim3(paddedN, (groups + 127) / 128), 128, 0, cudaStreamPerThread>>>(
+        weight, reinterpret_cast<uint64_t *>(qw), sw, outer, groups, N);
+    CheckCuda(cudaGetLastError(), "compact FP4 repack");
+    const float one = 1, zero = 0;
+    bool ok = true;
+    for (int first = 0; first < M; ) {
+        const int rows = std::min(tile, M - first);
+        QuantFp4<false, true><<<tile, 256, 0, cudaStreamPerThread>>>(
+            input + size_t(first) * K, qx, sx, gx, K, rows, rx, rs);
+        CheckCuda(cudaGetLastError(), "compact FP4 activation quantization");
+        if (cublasLtMatmul(s->handle, p->op, &one, qw, p->a, qx, p->b, &zero, tmp, p->c, tmp, p->c,
+                           &p->algo, s->workspace, State::workspaceBytes, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) {
+            ok = false;
+            break;
+        }
+        FinishCompactFp4<<<dim3((N + 1023) / 1024, rows), 256, 0, cudaStreamPerThread>>>(
+            tmp, output + size_t(first) * N, gx, outer, bias, tile, paddedN, N);
+        CheckCuda(cudaGetLastError(), "compact FP4 output");
+        first += rows;
+    }
+    CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "compact FP4 completion");
+    return ok;  // Plain Linear fallback overwrites all output rows.
 }
 template <int Mode>
 static __global__ void ScaleFp4Output(const float *input, half *output, const float *xs, const float *global,
@@ -726,6 +855,7 @@ bool Fp8BFloat16(const __nv_bfloat16 *, const uint8_t *, const float *, __nv_bfl
 bool Fp8(const half *, const uint8_t *, const float *, const half *, half *, int, int, int, int) {
     return false;
 }
+bool Fp4Compact(const half *, const uint8_t *, const half *, half *, int, int, int) { return false; }
 bool Fp4(const half *, const uint32_t *, const uint8_t *, const float *, const half *, half *, int, int, int,
          int, int, bool) {
     return false;
