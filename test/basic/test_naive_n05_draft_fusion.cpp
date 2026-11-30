@@ -531,7 +531,28 @@ static void ReplicaAttentionReplay() {
             req,&bindings,normed,{&qkvWeight,wo,qn,kn,gamma},hidden,raw,att,branch,scratch);};
         reset(0,0);
         Require(!run(2) && raw.dims.empty() && scratch.dims.empty(),"declined attention changed workspace");
+        // Model a failed capture without allowing a regressed kernel to write out of bounds.
+        // The borrowed address is backed by a full guard allocation, but the tensor owns zero elements.
+        Data guard;
+        if (rows == 7) {
+            Require(FastllmDraftLocalAttentionPlan(0, rows, 32, 4, 128, 1024, &scratchSize) > 0,
+                    "replica attention scratch plan");
+            guard.dataType = FLOAT32;
+            guard.Resize({scratchSize});
+            guard.ToDevice(CUDA, devices, false);
+            guard.Allocate(false);
+            scratch.dataType = FLOAT32;
+            scratch.Resize(guard.dims);
+            scratch.dataDevice = CUDA;
+            scratch.dataDeviceIds = devices;
+            scratch.cudaData = guard.cudaData;
+            scratch.cudaDataBorrowed = true;
+            scratch.expansionBytes = guard.expansionBytes;
+        }
         Require(run(1),"warmup replica attention");
+        if (rows == 7)
+            Require(!scratch.cudaDataBorrowed && scratch.cudaData != guard.cudaData &&
+                    scratch.expansionSize >= size_t(scratchSize), "capture placeholder reused for attention scratch");
         cudaGraph_t graph; cudaGraphExec_t exec;
         Require(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal)==cudaSuccess &&
             run(1) && cudaStreamEndCapture(cudaStreamPerThread,&graph)==cudaSuccess,"capture replica attention");

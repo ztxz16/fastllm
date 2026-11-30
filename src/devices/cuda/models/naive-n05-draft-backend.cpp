@@ -43,11 +43,14 @@ bool CanWrite(const Data &x, int device, const std::vector<int> &shape, DataType
 }
 
 void AllocateOutput(Data &x, int device, const std::vector<int> &shape, DataType type = BFLOAT16) {
-    if (x.cudaData) return;
-    x.dataType = type;
-    x.UpdateUnitSize();
-    x.Resize(shape);
-    x.ToDevice(CUDA, {device}, false);
+    if (!x.cudaData) {
+        x.dataType = type;
+        x.UpdateUnitSize();
+        x.Resize(shape);
+        x.ToDevice(CUDA, {device}, false);
+    }
+    // A failed capture leaves a borrowed placeholder with zero element capacity.
+    // Allocate retries that buffer on the next call and keeps valid graph addresses stable.
     x.Allocate(false);
 }
 
