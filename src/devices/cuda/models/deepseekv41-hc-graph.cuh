@@ -17,7 +17,8 @@ __global__ void NormOnly(const __nv_bfloat16 *x, const float *, float *, const f
 // attention residual consumes the new coefficients after the child has joined.
 inline void *CloneSingleAttentionMix(void *source, float *scratch) {
     cudaGraph_t graph = nullptr;
-    if (!source || !scratch || cudaGraphClone(&graph, static_cast<cudaGraph_t>(source)) != cudaSuccess)
+    if (!source || !scratch || cudaPeekAtLastError() != cudaSuccess ||
+        cudaGraphClone(&graph, static_cast<cudaGraph_t>(source)) != cudaSuccess)
         return nullptr;
     auto reject = [&]() -> void * { cudaGraphDestroy(graph); return nullptr; };
     size_t count = 0;
@@ -32,7 +33,7 @@ inline void *CloneSingleAttentionMix(void *source, float *scratch) {
         if (cudaGraphNodeGetType(node, &type) != cudaSuccess) return reject();
         if (type != cudaGraphNodeTypeKernel) continue;
         cudaKernelNodeParams p{};
-        if (cudaGraphKernelNodeGetParams(node, &p) != cudaSuccess) return reject();
+        if (!FastllmCudaGraphInspectKernel(node, p)) return reject();
         if (p.func == reinterpret_cast<void *>(V41HcWarpDots5120)) {
             if (dots || p.gridDim.x != 25 || p.gridDim.y != 1 || p.gridDim.z != 8) return reject();
             dots = node; dotParams = p;
@@ -747,6 +748,8 @@ inline bool Compose(const void *const *children, int count, const int *start, co
         return false;
     *outGraph = nullptr;
     *outExec = nullptr;
+    if (cudaPeekAtLastError() != cudaSuccess)
+        return false;
     std::vector<int> branchAt(count, -1);
     for (int b = 0; b < branches; ++b) {
         if (start[b] < 0 || start[b] >= count || join[b] <= start[b] || join[b] >= count ||
@@ -796,7 +799,7 @@ inline bool Compose(const void *const *children, int count, const int *start, co
                 if (type != cudaGraphNodeTypeKernel)
                     continue;
                 cudaKernelNodeParams candidate{};
-                if (cudaGraphKernelNodeGetParams(node, &candidate) != cudaSuccess) {
+                if (!FastllmCudaGraphInspectKernel(node, candidate)) {
                     return fail();
                 }
                 if (candidate.func == reinterpret_cast<void *>(V41HcDotsPreNormKernel<false>) ||

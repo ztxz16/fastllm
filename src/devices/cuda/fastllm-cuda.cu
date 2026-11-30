@@ -27487,6 +27487,7 @@ void FastllmCudaTokenConstraintAdvanceInPlace(void *handle, int *tokens,
 
 #ifndef USE_ROCM
 bool FastllmCudaMtpRebindTargetDistribution(void *graph, void *exec, float *logits) {
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
     size_t count = 0;
     if (cudaGraphGetNodes(static_cast<cudaGraph_t>(graph), nullptr, &count) != cudaSuccess) return false;
     std::vector<cudaGraphNode_t> nodes(count);
@@ -27497,7 +27498,7 @@ bool FastllmCudaMtpRebindTargetDistribution(void *graph, void *exec, float *logi
         if (cudaGraphNodeGetType(node, &type) != cudaSuccess) return false;
         if (type != cudaGraphNodeTypeKernel) continue;
         cudaKernelNodeParams params{};
-        if (cudaGraphKernelNodeGetParams(node, &params) != cudaSuccess) return false;
+        if (!FastllmCudaGraphInspectKernel(node, params)) return false;
         // These are the only normalization kernels that read target logits.
         // Their first argument is the input pointer. GetParams owns the
         // argument storage; change its value without replacing that storage.
