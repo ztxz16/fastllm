@@ -168,14 +168,18 @@ def compare_generation_all(actual, expected):
      * @return 整体状态、接受等级、单项告警和首次分歧；证据非法时抛出异常。
      */"""
     base = _pair(actual, expected, 5)
+    candidates = None if base['exact_match'] else _candidates(actual, expected, base, 5)
+    return _cascade(base, candidates)
+
+
+def _cascade(base, candidates):
+    """/** 对已校验的同历史证据执行原三级规则，不增加numeric或其他接受门槛。 */"""
     names = ('exact', 'top5', 'top5_near_tie')
     levels = {name: dict(status='SKIP', reason='earlier level accepted', candidate_checks=[],
                         near_tie_accepted_directions=0) for name in names}
     levels['exact'] = _level(base, 'exact')
     accepted = 'exact' if base['exact_match'] else None
-    candidates = None
     if accepted is None:
-        candidates = _candidates(actual, expected, base, 5)
         levels['top5'] = _level(base, 'top5', _checks(candidates, 0.0))
         if levels['top5']['status'] == 'PASS':
             accepted = 'top5'
@@ -196,6 +200,94 @@ def compare_generation_all(actual, expected):
     for name, level in levels.items():
         result[name + '_status'] = level['status']
         result[name + '_reason'] = level['reason']
+    return result
+
+
+def _native_top5(step, token, vocabulary):
+    """/**
+     * 校验原生有界候选证据并按共享公式计算FP64归一化分数。
+     * @param step 实际自由生成的一步，含token_id和native_top5_v1证据。
+     * @param token 对外实际输出的Token；本入口仅接受贪心生成。
+     * @param vocabulary 已固定的模型词表大小；各步必须一致。
+     * @return 五个候选ID到logprob的映射；缺失、非法或非贪心证据抛异常。
+     */"""
+    if type(step.get('token_id')) is not int or step['token_id'] != token:
+        raise ValueError('candidate token differs from generated token')
+    info = step['top5']
+    if (info.get('format') != 'native_top5_v1' or type(info.get('vocab_size')) is not int
+            or info['vocab_size'] != vocabulary):
+        raise ValueError('candidate format or vocabulary differs')
+    maximum, normalizer = info['logits_max'], info['log_sum_exp']
+    if any(type(x) not in (int, float) or not math.isfinite(x) for x in (maximum, normalizer)):
+        raise ValueError('nonfinite candidate normalization')
+    if not 0 <= normalizer <= math.log(vocabulary) + 1e-12:
+        raise ValueError('invalid candidate normalization')
+    candidates = info['candidates']
+    if not isinstance(candidates, list) or len(candidates) != 5:
+        raise ValueError('missing five candidates')
+    ids, values = [], []
+    for entry in candidates:
+        index, value = entry['token_id'], entry['logit']
+        if type(index) is not int or not 0 <= index < vocabulary:
+            raise ValueError('invalid candidate token ID')
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError('nonfinite candidate score')
+        ids.append(index)
+        values.append(value)
+    if len(set(ids)) != 5 or list(zip(ids, values)) != sorted(zip(ids, values), key=lambda x: (-x[1], x[0])):
+        raise ValueError('duplicate or unordered candidates')
+    if ids[0] != token or values[0] != maximum:
+        raise ValueError('output is not the recorded greedy maximum')
+    # 仅检查概率证据结构是否自洽，不比较两侧数值误差。
+    if math.fsum(math.exp(v - maximum - normalizer) for v in values) > 1 + 1e-12:
+        raise ValueError('candidate probabilities exceed one')
+    return {i: (v - maximum) - normalizer for i, v in zip(ids, values)}
+
+
+def compare_generation_top5(actual, expected):
+    """/**
+     * 用正式生成过程采集的有界Top5证据执行exact→top5→near-tie。
+     *
+     * 两侧必须完整自由生成，逐步关联实际输出；仅在首个分歧位置比较候选，
+     * 后续不同历史不参与候选判定。先验证全程证据，拒绝教师强制轨迹。
+     * @param actual 实际完整输出、原请求、解码文本及每步原生Top5。
+     * @param expected 同输入/配置/词表的完整对照证据。
+     * @return 与完整logits入口相同的三级结论；证据非法抛异常，不执行numeric。
+     */"""
+    normalized, vocabularies = [], []
+    for report in (actual, expected):
+        validate_request(report['request'])
+        if report.get('status') != 'PASS' or report.get('finish_reason') != 'length':
+            raise ValueError('generation did not complete successfully at the requested length')
+        if report.get('teacher_forced_tokens') is not None:
+            raise ValueError('teacher-forced traces are diagnostics, not independent generation')
+        tokens, steps = report['token_ids'], report['steps']
+        if (not isinstance(tokens, list) or not isinstance(steps, list) or
+                len(tokens) != report['request']['max_new_tokens'] or len(steps) != len(tokens)):
+            raise ValueError('missing generated tokens or candidate steps')
+        if not isinstance(report['text'], str):
+            raise ValueError('decoded text is required for exact comparison')
+        vocabulary = steps[0]['top5']['vocab_size']
+        if type(vocabulary) is not int or vocabulary < 5:
+            raise ValueError('invalid candidate vocabulary')
+        if any(type(t) is not int or not 0 <= t < vocabulary for t in tokens + report['request']['token_ids']):
+            raise ValueError('invalid generated or prompt token ID')
+        normalized.append([_native_top5(step, token, vocabulary) for step, token in zip(steps, tokens)])
+        vocabularies.append(vocabulary)
+    if vocabularies[0] != vocabularies[1] or actual['request'] != expected['request']:
+        raise ValueError('model vocabulary, prompt IDs or generation configuration differ')
+    token_match = actual['token_ids'] == expected['token_ids']
+    text_match = actual['text'] == expected['text']
+    first = next((i + 1 for i, (a, b) in enumerate(zip(actual['token_ids'], expected['token_ids'])) if a != b), None)
+    compared = first or len(actual['token_ids'])
+    base = dict(exact_match=token_match and text_match, token_match=token_match, text_match=text_match,
+                first_divergence_token_1based=first, compared_steps=compared,
+                uncompared_steps=len(actual['token_ids']) - compared)
+    candidates = None if first is None else (actual['token_ids'][first-1], expected['token_ids'][first-1],
+                                            normalized[0][first-1], normalized[1][first-1])
+    result = _cascade(base, candidates)
+    result.update(candidate_evidence_format='native_top5_v1',
+                  normalization='FP64 log-softmax; native compensated sum over complete vocabulary')
     return result
 
 

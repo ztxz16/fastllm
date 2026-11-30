@@ -11,7 +11,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <set>
 #include <sstream>
@@ -53,6 +55,54 @@ std::vector<uint32_t> Ids(const Json &value) {
     return ids;
 }
 
+/**
+ * 读取内部候选观测开关；默认关闭，非法类型在执行模型前拒绝。
+ * @param request 本地生成或 PD step 请求；trace_top5 仅接受布尔值。
+ * @return 是否导出同一步实际采样使用的 Top5，不影响采样参数。
+ */
+bool TraceTop5(const Json &request) {
+    if (!request.object_items().count("trace_top5")) return false;
+    if (!request["trace_top5"].is_bool()) throw std::runtime_error("trace_top5 must be boolean");
+    return request["trace_top5"].bool_value();
+}
+
+/**
+ * 从实际采样的完整 FP32 词表生成有界候选证据，不修改 logits 或随机状态。
+ *
+ * Top5 按分数降序、同分 Token ID 升序选择；全词表使用 FP64 补偿求和
+ * 计算稳定 log-softmax 的归一化项。每步只返回五项及归一化证据，
+ * 不保留完整词表历史；非法形状或非有限分数直接失败。
+ * @param logits 当前自由生成步骤使用的完整一维 FP32 词表。
+ * @return 原始候选分数、最大值与 log(sum(exp(logit-max)))，供两侧统一比较。
+ */
+Json Top5Evidence(const std::vector<float> &logits) {
+    if (logits.size() < 5 || logits.size() > std::numeric_limits<uint32_t>::max())
+        throw std::runtime_error("invalid Top5 vocabulary size");
+    for (float value : logits)
+        if (!std::isfinite(value)) throw std::runtime_error("nonfinite Top5 logits");
+
+    std::vector<uint32_t> order(logits.size());
+    std::iota(order.begin(), order.end(), uint32_t(0));
+    std::partial_sort(order.begin(), order.begin() + 5, order.end(), [&](uint32_t a, uint32_t b) {
+        return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+    });
+    const double maximum = logits[order[0]];
+    double sum = 0, correction = 0;
+    for (float value : logits) {
+        const double adjusted = std::exp(double(value) - maximum) - correction;
+        const double next = sum + adjusted;
+        correction = (next - sum) - adjusted;
+        sum = next;
+    }
+    Json::array candidates;
+    for (size_t i = 0; i < 5; ++i)
+        candidates.push_back(Json::object{{"token_id", static_cast<long long>(order[i])},
+                                         {"logit", double(logits[order[i]])}});
+    return Json::object{{"format", "native_top5_v1"}, {"vocab_size", static_cast<long long>(logits.size())},
+                        {"logits_max", maximum}, {"log_sum_exp", std::log(sum)},
+                        {"candidates", std::move(candidates)}};
+}
+
 /** 读取真实 KV 状态，生成完成和卸载后都要求完全释放。 */
 Json::array EmptyCache(ProcessGroup &group) {
     Json::array states;
@@ -81,10 +131,11 @@ void Generate(ProcessGroup &group, const Json &request, bool trace, Json::object
               const std::function<bool()> &cancelled = {},
               const std::function<void(uint32_t)> &onToken = {}) {
     if (!request.is_object()) throw std::runtime_error("generation request must be object");
-    const std::set<std::string> fields{"token_ids", "max_new_tokens", "temperature", "top_k", "top_p", "seed", "eos_token_ids"};
+    const std::set<std::string> fields{"token_ids", "max_new_tokens", "temperature", "top_k", "top_p", "seed", "eos_token_ids", "trace_top5"};
     for (const auto &item : request.object_items()) {
         if (!fields.count(item.first)) throw std::runtime_error("unknown generation field: " + item.first);
     }
+    const bool traceTop5 = TraceTop5(request);
     auto prompt = Ids(request["token_ids"]);
     Qwen3GenerationOptions sampling;
     const auto &object = request.object_items();
@@ -102,6 +153,7 @@ void Generate(ProcessGroup &group, const Json &request, bool trace, Json::object
     try {
         auto result = GenerateQwen3(group, prompt, sampling, [&](uint32_t token, const std::vector<float> &logits) {
             Json::object step{{"token_id", static_cast<long long>(token)}};
+            if (traceTop5) step["top5"] = Top5Evidence(logits);
             if (trace) {
                 if (logits.size() > 8388608ULL - recorded) {
                     throw std::runtime_error("generation trace exceeds 8M logit elements");
@@ -326,6 +378,7 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
             generators.erase(context);
             return Json::object{{"released", true}};
         }
+        const bool traceTop5 = TraceTop5(request);
         const auto &options = request["sampling"];
         Qwen3GenerationOptions sampling;
         sampling.temperature = Number(options["temperature"]);
@@ -340,7 +393,10 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
         if (found == generators.end()) throw std::runtime_error("PD sampling context is missing");
         auto logits = group.DecodeQwen3(Integer(request["input"]));
         const double uniform = double(found->second() >> 11) * (1.0 / 9007199254740992.0);
-        return Json::object{{"token", static_cast<long long>(SampleQwen3(logits, sampling, uniform))}};
+        const auto token = SampleQwen3(logits, sampling, uniform);
+        Json::object result{{"token", static_cast<long long>(token)}};
+        if (traceTop5) result["top5"] = Top5Evidence(logits);
+        return result;
     }
     PDCommand command;
     if (op == "prepare") command.action = PDAction::Prepare;
