@@ -5662,26 +5662,52 @@ void FastllmCudaNaiveVerifyAttention(const fastllm::Data &query,
     }
 }
 
-static bool NaivePrefillStageFits(const fastllm::Data &key, const fastllm::Data &value) {
-    return (uint64_t)key.dims[1] * (key.dims[2] + value.dims[2]) * sizeof(BF16) <= (size_t(256) << 20);
+// Attention consumes this loan on the calling stream after the Indexer has finished.
+static size_t NaivePrefillScratchBytes(const fastllm::Data *scratch, const fastllm::Data &query) {
+    if (!scratch || !scratch->cudaData || scratch->cudaDataBorrowed || scratch->dataDevice != fastllm::CUDA ||
+        scratch->dataDeviceIds != query.dataDeviceIds || (uintptr_t(scratch->cudaData) & 255)) return 0;
+    return scratch->isFake ? scratch->GetBytes() : scratch->expansionBytes;
+}
+
+static size_t NaiveStagedKVBytes(const fastllm::Data &cache) {
+    const size_t bytes = size_t(cache.dims[1]) * cache.dims[2] * sizeof(BF16);
+    return (bytes + 255) / 256 * 256;
+}
+
+static void NaivePrefillBuffer(fastllm::Data &data, fastllm::DataType type, const std::vector<int> &shape,
+                               const fastllm::Data *scratch, size_t offset = 0) {
+    if (scratch) {
+        data.FakeFrom(*scratch, offset);
+        data.dataType = type;
+        data.Resize(shape);
+    } else {
+        Output(data, type, shape);
+    }
+}
+
+static bool NaivePrefillStageFits(const fastllm::Data &key, const fastllm::Data &value,
+                                  size_t scratchBytes, size_t probabilityRowBytes) {
+    if (scratchBytes)
+        return NaiveStagedKVBytes(key) + NaiveStagedKVBytes(value) + probabilityRowBytes <= scratchBytes;
+    return uint64_t(key.dims[1]) * (key.dims[2] + value.dims[2]) * sizeof(BF16) <= (size_t(256) << 20);
 }
 
 // Expand the cache once when multiple gathers amortize reading it. Keep the
 // original SIMT arithmetic for small 16:1 shards that do not use MMA.
 static bool StageHopperSparseFP8(const fastllm::Data &key, const fastllm::Data &value,
-        int queries, int count, int heads, int kvHeads, int arch) {
-    return arch == 90 && count == 2048 && queries >= 64 &&
+        int queries, int count, int heads, int kvHeads, int arch, bool canStage) {
+    return canStage && arch == 90 && count == 2048 && queries >= 64 &&
         (heads != kvHeads * 16 || (uint64_t)queries * heads >= 2048) &&
         key.dataType == fastllm::FP8_E4M3 && value.dataType == key.dataType &&
         !key.kvCacheFp8Indexer && !value.kvCacheFp8Indexer &&
-        (uint64_t)key.dims[1] * 2 <= (uint64_t)queries * count && NaivePrefillStageFits(key, value);
+        (uint64_t)key.dims[1] * 2 <= (uint64_t)queries * count;
 }
 
 static bool LaunchNaivePrefillAttention(const fastllm::Data &query,
         const fastllm::Data &key, const fastllm::Data &value,
         const fastllm::Data &indices, const fastllm::Data &sink,
         int heads, int kvHeads, int pastLength, bool causal, int indexTile,
-        fastllm::Data &output) {
+        fastllm::Data &output, const fastllm::Data *scratch = nullptr) {
     using namespace fastllm;
     namespace mma = naive_prefill_mma;
     const int queries = query.dims[1], keys = key.dims[1];
@@ -5689,7 +5715,11 @@ static bool LaunchNaivePrefillAttention(const fastllm::Data &query,
     if (count <= 0 || count > 2048 || (size_t)query.cudaData % 16 != 0) return false;
     const int arch = FastllmCudaRuntimeArch();
     const bool blackwellBF16 = arch == 120 && key.dataType == BFLOAT16;
-    const bool stageFP8 = StageHopperSparseFP8(key, value, queries, count, heads, kvHeads, arch);
+    const size_t scratchBytes = NaivePrefillScratchBytes(scratch, query);
+    const size_t probabilityRowBytes = size_t(heads) * 2056 * sizeof(BF16);
+    const bool canStage = key.dataType == BFLOAT16 || NaivePrefillStageFits(key, value, scratchBytes,
+        heads == kvHeads * 16 ? probabilityRowBytes : 0);
+    const bool stageFP8 = StageHopperSparseFP8(key, value, queries, count, heads, kvHeads, arch, canStage);
     const int minRows = blackwellBF16 ? 32 : (key.dataType == FP8_E4M3 ? 2048 : 1024);
     if (heads == kvHeads * 16 && ((!stageFP8 && queries < minRows) ||
         count != 2048 || (arch != 90 && !blackwellBF16) ||
@@ -5709,8 +5739,17 @@ static bool LaunchNaivePrefillAttention(const fastllm::Data &query,
         kernel = mma::Hopper<FastllmNaiveKV>;
         shared = sizeof(mma::HopperStorage);
     }
-    const size_t probabilityRowBytes = size_t(heads) * 2056 * sizeof(BF16);
-    const int tileRows = std::min<size_t>(queries, (size_t(512) << 20) / probabilityRowBytes);
+    const bool stagedHopper = groupedHeads == 8 && stageFP8 &&
+        BulkKernelSupported(mma::Hopper<mma::SplitBF16KV>, sizeof(mma::HopperStorage), 90);
+    const bool stageKV = key.dataType != BFLOAT16 && (groupedHeads == 16 || stagedHopper);
+    if (stageKV && !canStage) return false;
+    const size_t keyBytes = stageKV ? NaiveStagedKVBytes(key) : 0;
+    const size_t stageBytes = stageKV ? keyBytes + NaiveStagedKVBytes(value) : 0;
+    const size_t legacyTileBudget = size_t(512) << 20;
+    const bool borrow = scratchBytes && (groupedHeads == 16 || stagedHopper);
+    if (borrow && groupedHeads == 16 && scratchBytes - stageBytes < probabilityRowBytes) return false;
+    const size_t probabilityBytes = borrow ? std::min(legacyTileBudget, scratchBytes - stageBytes) : legacyTileBudget;
+    const int tileRows = std::min<size_t>(queries, probabilityBytes / probabilityRowBytes);
     const bool split = groupedHeads == 16 && count == 2048 && tileRows > 0;
     // Check each split kernel against its own shared-memory requirement.
     if (split) {
@@ -5720,15 +5759,11 @@ static bool LaunchNaivePrefillAttention(const fastllm::Data &query,
     } else if (!BulkKernelSupported(kernel, shared, 80)) return false;
     Data stagedKey, stagedValue;
     const Data *readKey = &key, *readValue = &value;
-    const bool stagedHopper = groupedHeads == 8 && stageFP8 &&
-        BulkKernelSupported(mma::Hopper<mma::SplitBF16KV>, sizeof(mma::HopperStorage), 90);
     if (stagedHopper) shared = sizeof(mma::HopperStorage);
-    if ((groupedHeads == 16 || stagedHopper) && key.dataType != BFLOAT16) {
-        // Expand each cached value once, instead of repeating packed KV
-        // conversion for every query's gathered tile. Storage stays quantized.
-        if (!NaivePrefillStageFits(key, value)) return false;
-        Output(stagedKey, BFLOAT16, key.dims);
-        Output(stagedValue, BFLOAT16, value.dims);
+    if (stageKV) {
+        // Expand each cached value once for all query tiles.
+        NaivePrefillBuffer(stagedKey, BFLOAT16, key.dims, borrow ? scratch : nullptr);
+        NaivePrefillBuffer(stagedValue, BFLOAT16, value.dims, borrow ? scratch : nullptr, keyBytes);
         FastllmCudaNaiveReadCache({{&key, stagedKey.cudaData, 0, keys}, {&value, stagedValue.cudaData, 0, keys}});
         readKey = &stagedKey; readValue = &stagedValue;
     }
@@ -5737,7 +5772,7 @@ static bool LaunchNaivePrefillAttention(const fastllm::Data &query,
     // shared memory. Preserve the exact normalized BF16 values and PV order.
     if (split) {
         Data probabilities;
-        Output(probabilities, BFLOAT16, {tileRows, heads, 2056});
+        NaivePrefillBuffer(probabilities, BFLOAT16, {tileRows, heads, 2056}, borrow ? scratch : nullptr, stageBytes);
         auto *p = (BF16 *)probabilities.cudaData;
         const auto *ids = indices.dims.empty() ? nullptr : (const int *)indices.cudaData;
         const auto *bias = sink.dims.empty() ? nullptr : (const float *)sink.cudaData;
@@ -5807,10 +5842,15 @@ static void NaiveBatchAttention(const std::vector<FastllmNaivePrefillAttentionIt
 #ifdef FASTLLM_NAIVE_DSA_MMA
     naive_dsa_mma::PrefillAttentionBatch batch{};
     Data scores;
-    const int tileRows = heads > 0 ? std::max<size_t>(1, (size_t(1) << 30) / (size_t(heads) * 2048 * sizeof(BF16))) : 1;
+    if (items.empty()) return;
+    const size_t scratchBytes = NaivePrefillScratchBytes(indexerScratch, *items.front().query);
+    const size_t scoreRowBytes = size_t(std::max(heads, 1)) * 2048 * sizeof(BF16);
+    const bool borrowScores = scratchBytes >= scoreRowBytes;
+    const size_t budget = scratchBytes ? std::min(scratchBytes, size_t(1) << 30) : size_t(128) << 20;
+    const int tileRows = std::max<size_t>(1, budget / scoreRowBytes);
     auto flush = [&] {
         if (!batch.count) return;
-        Output(scores, BFLOAT16, {batch.rows, heads, 2048});
+        NaivePrefillBuffer(scores, BFLOAT16, {batch.rows, heads, 2048}, borrowScores ? indexerScratch : nullptr);
         if (batch.count == 1) {
             const auto &e = batch.entries[0];
             naive_dsa_mma::ScoresBF16<<<dim3(batch.rows, heads / 16, 32), 256>>>(e.query, e.key, e.indices,
@@ -5846,10 +5886,11 @@ static void NaiveBatchAttention(const std::vector<FastllmNaivePrefillAttentionIt
             ids.dataDevice == DataDevice::CUDA && ids.dataDeviceIds == q.dataDeviceIds && ids.cudaData &&
             FastllmCudaFlashInferDataTypeSupported(BFLOAT16);
         // Do not replace the faster fused/split dispatch or change its arithmetic.
-        const bool canStage = k.dataType == BFLOAT16 || NaivePrefillStageFits(k, v);
+        const bool canStage = k.dataType == BFLOAT16 || NaivePrefillStageFits(k, v, scratchBytes,
+            size_t(heads) * 2056 * sizeof(BF16));
         const int arch = FastllmCudaRuntimeArch();
         if (heads == kvHeads * 16 && (rows >= (k.dataType == FP8_E4M3 ? 2048 : 1024) ||
-            StageHopperSparseFP8(k, v, rows, 2048, heads, kvHeads, arch)) &&
+            StageHopperSparseFP8(k, v, rows, 2048, heads, kvHeads, arch, canStage)) &&
             arch == 90 && k.dataType == v.dataType &&
             FastllmNaiveAttentionKVType(k.dataType) && !k.kvCacheFp8Indexer && !v.kvCacheFp8Indexer && canStage)
             supported = false;
@@ -5872,7 +5913,7 @@ static void NaiveBatchAttention(const std::vector<FastllmNaivePrefillAttentionIt
         flush();
 #endif
         FastllmCudaNaiveAttention(*item.query, *item.key, *item.value, *item.indices, sink,
-            heads, kvHeads, dim, valueDim, item.past, 0, *item.output);
+            heads, kvHeads, dim, valueDim, item.past, 0, *item.output, true, indexerScratch);
     }
 #ifdef FASTLLM_NAIVE_DSA_MMA
     flush();
@@ -6167,115 +6208,131 @@ void FastllmCudaNaivePrefillAttention(const fastllm::Data &query, const fastllm:
     const bool tiledPrefill = prefillShape && heads / kvHeads == naive_prefill::Heads;
     if (prefillShape && (tiledPrefill || heads == kvHeads * 16) &&
         LaunchNaivePrefillAttention(query, key, value, indices, sink,
-            heads, kvHeads, pastLength, causal, 0, output)) return;
+            heads, kvHeads, pastLength, causal, 0, output, prefillScratch)) return;
+    // Tile query rows only. Kernel selection uses the original shape so a short
+    // final tile retains the same score, softmax and PV reduction order.
+    const Data *loan = window == 0 ? prefillScratch : nullptr;
+    const size_t scratchBytes = NaivePrefillScratchBytes(loan, query);
+    const size_t scoreRowBytes = size_t(heads) * count * sizeof(float);
+    const bool borrowScores = scratchBytes >= scoreRowBytes;
+    const size_t budget = scratchBytes ? scratchBytes : size_t(128) << 20;
+    const int tileRows = std::min<size_t>(queries, std::max<size_t>(1, budget / scoreRowBytes));
     Data scores;
-    Output(scores, DataType::FLOAT32, {queries, heads, count});
-    if (tiledPrefill) {
-        naive_prefill::Scores<<<dim3(queries, heads / naive_prefill::ScoreHeads, (count + 63) / 64), 128>>>(
-            (const BF16 *)query.cudaData, FastllmNaiveKV(key), selected, (float *)scores.cudaData,
-            heads, kvHeads, key.dims[2], keys, count, pastLength, causal);
-        AttentionSoftmax<<<queries * heads, 256>>>((float *)scores.cudaData,
-            sink.dims.empty() ? nullptr : (const float *)sink.cudaData, heads, count);
-        naive_prefill::Values<<<dim3(queries, heads / naive_prefill::Heads), 256>>>(
-            (const float *)scores.cudaData, FastllmNaiveKV(value), selected, (BF16 *)output.cudaData,
-            heads, kvHeads, keys, count, pastLength, causal);
-        CheckLaunch();
-        return;
-    }
-#ifdef FASTLLM_NAIVE_DSA_MMA
-    // Sixteen Q heads share each gathered K/V tile. Preserve materialized
-    // BF16-rounded logits/probabilities; MMA changes FP32 reduction order.
-    const bool useMma = queries >= 32 && (size_t)queries * heads >= 2048 && window == 0 &&
-        heads % kvHeads == 0 && (heads / kvHeads) % naive_dsa_mma::kHeads == 0 &&
-        dim == naive_dsa_mma::kQkDim && valueDim == naive_dsa_mma::kValueDim &&
-        key.dims[2] % 8 == 0 && (size_t)query.cudaData % 16 == 0 &&
-        (size_t)key.cudaData % 16 == 0 && (size_t)value.cudaData % 16 == 0 &&
-        FastllmCudaFlashInferDataTypeSupported(DataType::BFLOAT16);
-    if (useMma) {
-        naive_dsa_mma::Scores<<<dim3(queries, heads / naive_dsa_mma::kHeads,
-            (count + naive_dsa_mma::kKeys - 1) / naive_dsa_mma::kKeys), naive_dsa_mma::kThreads>>>(
-            (const BF16 *)query.cudaData, FastllmNaiveKV(key), selected, (float *)scores.cudaData,
-            heads, kvHeads, key.dims[2], keys, count, pastLength, causal);
-    } else
-#endif
-    // Each shared tile must stay within one KV head and have aligned vector loads.
-    if (sharedDecode && dim == kDecodeQkDim && key.dims[2] % 8 == 0 &&
-        (size_t)key.cudaData % 16 == 0) {
-        AttentionScoresDecodeShared<<<dim3(heads / kDecodeSharedHeads, count / kDecodeQkKeyTile), kDecodeSharedThreads>>>(
-            (const BF16 *)query.cudaData, FastllmNaiveKV(key), selected,
-            (float *)scores.cudaData, heads, kvHeads, dim, key.dims[2],
-            keys, count, pastLength, causal);
-    } else if (groupedDecode && dim <= kDecodeQkDim) {
-        AttentionScoresDecodeGrouped<4, kDecodeQkDim><<<dim3(heads / 4, count / 32), 128>>>(
-            (const BF16 *)query.cudaData, FastllmNaiveKV(key), selected,
-            (float *)scores.cudaData, heads, kvHeads, dim, key.dims[2],
-            keys, count, pastLength, causal);
-    } else
-    // Small query blocks need the original per-head CTA count for occupancy.
-    if (queries >= 32 && dim <= 192 && heads / kvHeads >= 2) {
-        AttentionScoresPrefillGrouped<<<dim3(kvHeads, queries, (heads / kvHeads + 1) / 2), 128>>>(
-            (const BF16 *)query.cudaData, FastllmNaiveKV(key), selected, (float *)scores.cudaData,
-            heads, kvHeads, dim, key.dims[2], keys, count, pastLength, window, causal);
-    } else if (queries > 1 && dim <= 256) {
-        auto kernel = dim <= 192 ? AttentionScoresPrefill<192> : AttentionScoresPrefill<256>;
-        kernel<<<dim3(heads, queries), 128>>>((const BF16 *)query.cudaData,
-            FastllmNaiveKV(key), selected, (float *)scores.cudaData,
-            heads, kvHeads, dim, key.dims[2], keys, count, pastLength, window, causal);
-    } else {
-        AttentionScores<<<dim3(heads, queries, queries == 1 ? (count + 63) / 64 : 1), 256>>>((const BF16 *)query.cudaData,
-            FastllmNaiveKV(key), selected, (float *)scores.cudaData,
-            heads, kvHeads, dim, key.dims[2], keys, count, pastLength, window, causal);
-    }
-    if (sharedDecode) {
-        AttentionSoftmaxDecode<<<heads, kDecodeSharedThreads>>>((float *)scores.cudaData,
-            sink.dims.empty() ? nullptr : (const float *)sink.cudaData);
-    } else {
-        AttentionSoftmax<<<queries * heads, 256>>>((float *)scores.cudaData,
-            sink.dims.empty() ? nullptr : (const float *)sink.cudaData, heads, count);
-    }
-#ifdef FASTLLM_NAIVE_DSA_MMA
-    if (useMma) {
-        naive_dsa_mma::Values<<<dim3(queries, heads / naive_dsa_mma::kHeads), naive_dsa_mma::kThreads>>>(
-            (const float *)scores.cudaData, FastllmNaiveKV(value), selected, (BF16 *)output.cudaData,
-            heads, kvHeads, keys, count, pastLength, causal);
-    } else
-#endif
-    if (splitDecode && valueDim == kDecodePVValueDim) {
-        Data partial;
-        Output(partial, FLOAT32, {heads, kDecodePVParts, kDecodePVValueDim});
-        if (sharedDecode && (size_t)value.cudaData % 16 == 0) {
-            AttentionValuesDecodeShared<<<dim3(heads / kDecodeSharedHeads, kDecodePVParts,
-                kDecodePVValueDim / kDecodeValueTile), kDecodeSharedThreads>>>(
-                (const float *)scores.cudaData, FastllmNaiveKV(value),
-                selected, (float *)partial.cudaData, heads, kvHeads, keys, pastLength, causal);
-        } else if (groupedDecode) {
-            AttentionValuesDecodeGrouped<4><<<dim3(heads / 4, kDecodePVParts), kDecodePVValueDim>>>(
-                (const float *)scores.cudaData, FastllmNaiveKV(value),
-                selected, (float *)partial.cudaData, heads, kvHeads, keys, pastLength, causal);
-        } else {
-            AttentionValuesDecodePartial<<<dim3(heads, kDecodePVParts), kDecodePVValueDim>>>(
-                (const float *)scores.cudaData, FastllmNaiveKV(value),
-                selected, (float *)partial.cudaData, heads, kvHeads, keys, pastLength, causal);
+    NaivePrefillBuffer(scores, FLOAT32, {tileRows, heads, count}, borrowScores ? loan : nullptr);
+    for (int first = 0; first < queries; first += tileRows) {
+        const int rows = std::min(queries - first, tileRows), tilePast = pastLength + first;
+        const int *tileIndices = selected ? selected + size_t(first) * count : nullptr;
+        const BF16 *qTile = (const BF16 *)query.cudaData + size_t(first) * heads * dim;
+        BF16 *outTile = (BF16 *)output.cudaData + size_t(first) * heads * valueDim;
+        if (tiledPrefill) {
+            naive_prefill::Scores<<<dim3(rows, heads / naive_prefill::ScoreHeads, (count + 63) / 64), 128>>>(
+                qTile, FastllmNaiveKV(key), tileIndices, (float *)scores.cudaData,
+                heads, kvHeads, key.dims[2], keys, count, tilePast, causal);
+            AttentionSoftmax<<<rows * heads, 256>>>((float *)scores.cudaData,
+                sink.dims.empty() ? nullptr : (const float *)sink.cudaData, heads, count);
+            naive_prefill::Values<<<dim3(rows, heads / naive_prefill::Heads), 256>>>(
+                (const float *)scores.cudaData, FastllmNaiveKV(value), tileIndices, outTile,
+                heads, kvHeads, keys, count, tilePast, causal);
+            continue;
         }
-        AttentionValuesDecodeReduce<<<(heads * kDecodePVValueDim + 255) / 256, 256>>>(
-            (const float *)partial.cudaData, (BF16 *)output.cudaData, heads);
-    } else if (queries == 1) {
-        AttentionValuesTiled<<<dim3(heads, queries, (valueDim + 31) / 32), 256>>>((const float *)scores.cudaData,
-            FastllmNaiveKV(value), selected, (BF16 *)output.cudaData,
-            heads, kvHeads, valueDim, keys, count, pastLength, window, causal);
-    } else if (valueDim % 4 == 0 && (size_t)value.cudaData % alignof(uint2) == 0) {
-        // The cooperative page lookup requires all 32 lanes to own columns.
-        if (value.isPagedKVCache && valueDim % 128 == 0)
-            AttentionValuesPrefill<int, int, true><<<dim3((heads + 3) / 4, queries), 128>>>((const float *)scores.cudaData,
-                FastllmNaiveKV(value), selected, (BF16 *)output.cudaData,
-                heads, kvHeads, valueDim, keys, count, pastLength, window, causal);
-        else AttentionValuesPrefill<<<dim3((heads + 3) / 4, queries), 128>>>((const float *)scores.cudaData,
-            FastllmNaiveKV(value), selected, (BF16 *)output.cudaData,
-            heads, kvHeads, valueDim, keys, count, pastLength, window, causal);
-    } else {
-        AttentionValues<<<dim3(heads, queries), 256>>>((const float *)scores.cudaData,
-            FastllmNaiveKV(value), selected, (BF16 *)output.cudaData,
-            heads, kvHeads, valueDim, keys, count, pastLength, window, causal);
+#ifdef FASTLLM_NAIVE_DSA_MMA
+        // Sixteen Q heads share each gathered K/V tile. Preserve materialized
+        // BF16-rounded logits/probabilities; MMA changes FP32 reduction order.
+        const bool useMma = queries >= 32 && (size_t)queries * heads >= 2048 && window == 0 &&
+            heads % kvHeads == 0 && (heads / kvHeads) % naive_dsa_mma::kHeads == 0 &&
+            dim == naive_dsa_mma::kQkDim && valueDim == naive_dsa_mma::kValueDim &&
+            key.dims[2] % 8 == 0 && (size_t)query.cudaData % 16 == 0 &&
+            (size_t)key.cudaData % 16 == 0 && (size_t)value.cudaData % 16 == 0 &&
+            FastllmCudaFlashInferDataTypeSupported(DataType::BFLOAT16);
+        if (useMma) {
+            naive_dsa_mma::Scores<<<dim3(rows, heads / naive_dsa_mma::kHeads,
+                (count + naive_dsa_mma::kKeys - 1) / naive_dsa_mma::kKeys), naive_dsa_mma::kThreads>>>(
+                qTile, FastllmNaiveKV(key), tileIndices, (float *)scores.cudaData,
+                heads, kvHeads, key.dims[2], keys, count, tilePast, causal);
+        } else
+#endif
+        // Each shared tile must stay within one KV head and have aligned vector loads.
+        if (sharedDecode && dim == kDecodeQkDim && key.dims[2] % 8 == 0 &&
+            (size_t)key.cudaData % 16 == 0) {
+            AttentionScoresDecodeShared<<<dim3(heads / kDecodeSharedHeads, count / kDecodeQkKeyTile), kDecodeSharedThreads>>>(
+                qTile, FastllmNaiveKV(key), tileIndices,
+                (float *)scores.cudaData, heads, kvHeads, dim, key.dims[2],
+                keys, count, tilePast, causal);
+        } else if (groupedDecode && dim <= kDecodeQkDim) {
+            AttentionScoresDecodeGrouped<4, kDecodeQkDim><<<dim3(heads / 4, count / 32), 128>>>(
+                qTile, FastllmNaiveKV(key), tileIndices,
+                (float *)scores.cudaData, heads, kvHeads, dim, key.dims[2],
+                keys, count, tilePast, causal);
+        } else
+        // Small query blocks need the original per-head CTA count for occupancy.
+        if (queries >= 32 && dim <= 192 && heads / kvHeads >= 2) {
+            AttentionScoresPrefillGrouped<<<dim3(kvHeads, rows, (heads / kvHeads + 1) / 2), 128>>>(
+                qTile, FastllmNaiveKV(key), tileIndices, (float *)scores.cudaData,
+                heads, kvHeads, dim, key.dims[2], keys, count, tilePast, window, causal);
+        } else if (queries > 1 && dim <= 256) {
+            auto kernel = dim <= 192 ? AttentionScoresPrefill<192> : AttentionScoresPrefill<256>;
+            kernel<<<dim3(heads, rows), 128>>>(qTile,
+                FastllmNaiveKV(key), tileIndices, (float *)scores.cudaData,
+                heads, kvHeads, dim, key.dims[2], keys, count, tilePast, window, causal);
+        } else {
+            AttentionScores<<<dim3(heads, rows, queries == 1 ? (count + 63) / 64 : 1), 256>>>(qTile,
+                FastllmNaiveKV(key), tileIndices, (float *)scores.cudaData,
+                heads, kvHeads, dim, key.dims[2], keys, count, tilePast, window, causal);
+        }
+        if (sharedDecode) {
+            AttentionSoftmaxDecode<<<heads, kDecodeSharedThreads>>>((float *)scores.cudaData,
+                sink.dims.empty() ? nullptr : (const float *)sink.cudaData);
+        } else {
+            AttentionSoftmax<<<rows * heads, 256>>>((float *)scores.cudaData,
+                sink.dims.empty() ? nullptr : (const float *)sink.cudaData, heads, count);
+        }
+#ifdef FASTLLM_NAIVE_DSA_MMA
+        if (useMma) {
+            naive_dsa_mma::Values<<<dim3(rows, heads / naive_dsa_mma::kHeads), naive_dsa_mma::kThreads>>>(
+                (const float *)scores.cudaData, FastllmNaiveKV(value), tileIndices, outTile,
+                heads, kvHeads, keys, count, tilePast, causal);
+        } else
+#endif
+        if (splitDecode && valueDim == kDecodePVValueDim) {
+            Data partial;
+            const size_t partialBytes = size_t(heads) * kDecodePVParts * kDecodePVValueDim * sizeof(float);
+            const size_t offset = (scoreRowBytes + 255) / 256 * 256;
+            NaivePrefillBuffer(partial, FLOAT32, {heads, kDecodePVParts, kDecodePVValueDim},
+                               scratchBytes >= offset + partialBytes ? loan : nullptr, offset);
+            if (sharedDecode && (size_t)value.cudaData % 16 == 0) {
+                AttentionValuesDecodeShared<<<dim3(heads / kDecodeSharedHeads, kDecodePVParts,
+                    kDecodePVValueDim / kDecodeValueTile), kDecodeSharedThreads>>>(
+                    (const float *)scores.cudaData, FastllmNaiveKV(value),
+                    tileIndices, (float *)partial.cudaData, heads, kvHeads, keys, tilePast, causal);
+            } else if (groupedDecode) {
+                AttentionValuesDecodeGrouped<4><<<dim3(heads / 4, kDecodePVParts), kDecodePVValueDim>>>(
+                    (const float *)scores.cudaData, FastllmNaiveKV(value),
+                    tileIndices, (float *)partial.cudaData, heads, kvHeads, keys, tilePast, causal);
+            } else {
+                AttentionValuesDecodePartial<<<dim3(heads, kDecodePVParts), kDecodePVValueDim>>>(
+                    (const float *)scores.cudaData, FastllmNaiveKV(value),
+                    tileIndices, (float *)partial.cudaData, heads, kvHeads, keys, tilePast, causal);
+            }
+            AttentionValuesDecodeReduce<<<(heads * kDecodePVValueDim + 255) / 256, 256>>>(
+                (const float *)partial.cudaData, outTile, heads);
+        } else if (queries == 1) {
+            AttentionValuesTiled<<<dim3(heads, rows, (valueDim + 31) / 32), 256>>>((const float *)scores.cudaData,
+                FastllmNaiveKV(value), tileIndices, outTile,
+                heads, kvHeads, valueDim, keys, count, tilePast, window, causal);
+        } else if (valueDim % 4 == 0 && (size_t)value.cudaData % alignof(uint2) == 0) {
+            // The cooperative page lookup requires all 32 lanes to own columns.
+            if (value.isPagedKVCache && valueDim % 128 == 0)
+                AttentionValuesPrefill<int, int, true><<<dim3((heads + 3) / 4, rows), 128>>>((const float *)scores.cudaData,
+                    FastllmNaiveKV(value), tileIndices, outTile,
+                    heads, kvHeads, valueDim, keys, count, tilePast, window, causal);
+            else AttentionValuesPrefill<<<dim3((heads + 3) / 4, rows), 128>>>((const float *)scores.cudaData,
+                FastllmNaiveKV(value), tileIndices, outTile,
+                heads, kvHeads, valueDim, keys, count, tilePast, window, causal);
+        } else {
+            AttentionValues<<<dim3(heads, rows), 256>>>((const float *)scores.cudaData,
+                FastllmNaiveKV(value), tileIndices, outTile,
+                heads, kvHeads, valueDim, keys, count, tilePast, window, causal);
+        }
     }
     CheckLaunch();
 }

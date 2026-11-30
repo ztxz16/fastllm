@@ -60,6 +60,24 @@ static void TestAttentionGroupedScores() {
                                   s.valueDim,past,0,output,causal);
         auto actual=Read<uint16_t>(output),qbits=Read<uint16_t>(query),
              kbits=Read<uint16_t>(key),vbits=Read<uint16_t>(value);
+        if (s.queries == 65 && s.selected == 2048 && causal && withSink) {
+            // Seven rows per tile leave a two-row tail. The loan may be a slice
+            // of a much larger allocation, so protect both ends of that slice.
+            constexpr int guard = 256;
+            const int bytes = 7 * s.heads * s.selected * sizeof(float);
+            Data owner(INT32, {(bytes + 2 * guard) / 4}), scratch(INT32, {bytes / 4}), tiled;
+            owner.ToDevice(DataDevice::CUDA, {0}, false);
+            owner.Allocate(false);
+            Require(cudaMemset(owner.cudaData, 0xa5, owner.GetBytes()) == cudaSuccess, "DSA loan guard setup");
+            scratch.FakeFrom(owner, guard);
+            FastllmCudaNaiveAttention(query, key, value, indices, sink, s.heads, s.kvHeads, s.dim,
+                                     s.valueDim, past, 0, tiled, causal, &scratch);
+            Require(Read<uint16_t>(tiled) == actual, "DSA row tiling changed BF16 output bits");
+            auto words = Read<uint32_t>(owner);
+            for (int j = 0; j < guard / 4; ++j)
+                Require(words[j] == 0xa5a5a5a5 && words[words.size() - 1 - j] == 0xa5a5a5a5,
+                        "DSA row tiling overran the workspace loan");
+        }
         auto copyHead = [](Data &dst, const std::vector<uint16_t> &src,
                            int rows, int stride, int offset, int width) {
             dst.Resize({1,rows,width}); dst.Allocate();

@@ -2304,7 +2304,7 @@ Data NaiveN05FlashModel::RunTarget(
                         FastllmCudaNaivePrefillAttention(q, attentionKey, attentionValue, *selected, sink,
                             cfg.heads, cfg.kvHeads, cfg.headDim, cfg.valueDim,
                             localPast, slidingLayers[layer] ? window : 0, attn, true,
-                            slidingLayers[layer] ? &normed : nullptr,
+                            slidingLayers[layer] ? &normed : prefillScores,
                             batch && batch->Size() > 1 && !verifying && q.isFake && attn.isFake && normed.isFake
                                 ? &stagedSwa : nullptr,
                             FastllmMxfp8PrefillOutput::ForRows(preparedO, firstRow, length, packedPrefillRows));

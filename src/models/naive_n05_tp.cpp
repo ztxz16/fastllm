@@ -757,8 +757,17 @@ void NaiveN05FlashModel::PrepareTensorParallelMemory() {
     // Keep the requested placement visible when reserving Graph bindings.
     // Balanced prefill caps at 512 MiB. The generic path caps at 256 MiB
     // plus one partial 64-query tile at the configured context limit.
-    const size_t scoreBytes = std::max(size_t(512) << 20,
+    size_t scoreBytes = std::max(size_t(512) << 20,
         (size_t(256) << 20) + size_t(63) * contextLimit * sizeof(float));
+    // The Indexer and DSA attention run serially on each rank. Reuse one
+    // allocation for both, with bounded BF16 KV staging and a probability tile.
+    if (pdPrefillLimits.chunk && kvCacheDataType != BFLOAT16 && full.kvHeads > 0) {
+        const size_t localKVHeads = std::max(1, full.kvHeads / AttentionTPSize());
+        const size_t staging = size_t(contextLimit) * localKVHeads * (full.headDim + full.valueDim) * sizeof(uint16_t);
+        const size_t tile = size_t(pdPrefillLimits.rankTokens) * std::max(1, full.heads / AttentionTPSize()) *
+                            (indexTopK + 8) * sizeof(uint16_t);
+        scoreBytes = std::max(scoreBytes, std::min(staging, size_t(512) << 20) + std::min(tile, size_t(128) << 20));
+    }
     tpPrefillScores.resize(tpDevices.size());
     for (size_t rank = 0; rank < tpDevices.size(); ++rank) {
         FastllmCudaSetDevice(tpDevices[rank]);
