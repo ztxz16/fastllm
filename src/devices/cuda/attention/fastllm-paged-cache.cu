@@ -1,4 +1,5 @@
 #include "fastllm-attention-common.cuh"
+#include "fastllm-packed-page-table.cuh"
 
 template <typename Launch>
 static bool FastllmDispatchPagedCacheCopyTypes(
@@ -256,30 +257,10 @@ namespace {
         int token = headToken % totalTokens;
         int head = headToken / totalTokens;
 
-        // qSizes is monotonic and verify chains are short. Binary search keeps
-        // the same kernel practical for larger scheduler batches as well.
-        int left = 0;
-        int right = batch;
-        while (left + 1 < right) {
-            int middle = (left + right) >> 1;
-            if (token < qSizes[middle]) {
-                right = middle;
-            } else {
-                left = middle;
-            }
-        }
-        int request = left;
-        int requestToken = token - qSizes[request];
-        int absoluteToken = baseTokenLens[request] + requestToken;
-        int logicalPage = absoluteToken / pageLen;
-        int pageOffset = absoluteToken - logicalPage * pageLen;
-        int page = pageIndexs[pageSizes[request] + logicalPage];
-
-        int64_t pageStride = (int64_t)pageLen * numHeads * headDim;
-        int64_t tokenStride = (int64_t)numHeads * headDim;
-        int64_t dstIndex = (int64_t)page * pageStride +
-            (int64_t)pageOffset * tokenStride +
-            (int64_t)head * headDim + dim;
+        const int64_t slot = FastllmPackedPageSlot(
+            {qSizes, pageSizes, pageIndexs, baseTokenLens, batch, pageLen}, token);
+        const int64_t pageStride = int64_t(pageLen) * numHeads * headDim;
+        const int64_t dstIndex = (slot * numHeads + head) * headDim + dim;
         FastllmWritePagedKV(pagedData, inputData + index, dstIndex, pageStride);
     }
 

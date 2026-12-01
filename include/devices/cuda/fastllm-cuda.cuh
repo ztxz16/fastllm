@@ -1764,6 +1764,11 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
     fastllm::Data &weight, fastllm::Data &bias, fastllm::Data &output,
     const std::vector<fastllm::Data*> &tokenCaches, int numTokenCaches,
     int tokenMajorInputOffset = 0);
+bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointersWithTable(
+    const std::vector<fastllm::Data*> &caches, const fastllm::Data &newTokens,
+    fastllm::Data &weight, fastllm::Data &bias, fastllm::Data &output,
+    const std::vector<fastllm::Data*> &tokenCaches, int numTokenCaches,
+    int tokenMajorInputOffset, void **liveTable);
 bool FastllmCudaShiftAppendConv1DPerChannelSiluRaggedPrefillFloat16BatchPointers(
     const std::vector<fastllm::Data*> &caches, const fastllm::Data &newTokens,
     const std::vector<int> &seqLens, fastllm::Data &weight,
@@ -1877,6 +1882,10 @@ bool FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache(
     int pageLen, fastllm::DataType pagedDataType, int batch,
     int doQKNorm, int useYarn = 0, float yarnFactor = 1, float yarnAttentionFactor = 1,
     float yarnCorrectionLow = 0, float yarnCorrectionHigh = 1);
+struct FastllmPackedPageTable {
+    const int32_t *qSizes, *pageSizes, *pageIndices, *baseTokenLens;
+    int batch, pageLen;
+};
 bool FastllmCudaQwen35QGateKVPrefill(
     const fastllm::Data &qgatekv,
     const fastllm::Data &qNormWeight,
@@ -1886,7 +1895,8 @@ bool FastllmCudaQwen35QGateKVPrefill(
     fastllm::Data &kOutput, fastllm::Data &vOutput,
     int qHeads, int kHeads, int headDim,
     int rotaryDim, int sectionT, int sectionH, int sectionW,
-    float eps, float ropeTheta, float ropeScale);
+    float eps, float ropeTheta, float ropeScale,
+    FastllmPackedPageTable pages = {});
 bool FastllmCudaAdvanceDecodeMeta(
     int32_t *insertPositions, int32_t *lastPageLens, int batch);
 bool FastllmCudaRepeatPenalty (fastllm::Data &input, fastllm::Data &penalty, fastllm::Data &penaltyScale);
@@ -2939,6 +2949,27 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
     fastllm::Data **tokenStates, int numTokenStates,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale = 1.0f);
+struct FastllmGdnSequenceOutputGate {
+    const fastllm::Data &input, &weight;
+    int offset;
+    bool applied = false;
+    // Keep the first prefix as a full state and record subsequent rank-one updates.
+    bool recordPrefixUpdates = false;
+};
+struct FastllmGdnPrefixCommit {
+    const fastllm::Data *firstState;
+    fastllm::Data *destination;
+    std::vector<const fastllm::Data*> updates;
+};
+bool FastllmCudaCommitGdnPrefixes(const std::vector<FastllmGdnPrefixCommit> &layers);
+bool FastllmCudaGdnVerifySequenceWithGate(
+    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
+    fastllm::Data &aLog, fastllm::Data &dtBias,
+    fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out,
+    fastllm::Data **tokenStates, int numTokenStates,
+    int numKHeads, int numVHeads, int headKDim, int headVDim,
+    float eps, float qScale, FastllmGdnSequenceOutputGate *gate,
+    int baOffset = 0);
 // Restore independent accepted prefixes from cached verify activations. Full
 // prefixes are untouched; rollback states remain read-only. Memory is O(B*T*D).
 bool FastllmCudaDFlashRestoreLinearPrefixes(
@@ -2969,6 +3000,25 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale,
     const std::vector<fastllm::Data*> &outputStates);
+bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshotsWithOutputWithTable(
+    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
+    fastllm::Data &aLog, fastllm::Data &dtBias,
+    const std::vector<fastllm::Data*> &lastRecurrentStates,
+    fastllm::Data &coreAttnOut,
+    const std::vector<fastllm::Data*> &tokenStates, int numTokenStates,
+    int numKHeads, int numVHeads, int headKDim, int headVDim,
+    float eps, float qScale,
+    const std::vector<fastllm::Data*> &outputStates, void **liveTable, void **liveOutputs = nullptr);
+bool FastllmCudaGdnVerifyBatchWithGate(
+    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
+    fastllm::Data &aLog, fastllm::Data &dtBias,
+    const std::vector<fastllm::Data*> &lastRecurrentStates,
+    fastllm::Data &coreAttnOut,
+    const std::vector<fastllm::Data*> &tokenStates, int numTokenStates,
+    int numKHeads, int numVHeads, int headKDim, int headVDim,
+    float eps, float qScale,
+    const std::vector<fastllm::Data*> &outputStates, void **liveTable, void **liveOutputs,
+    FastllmGdnSequenceOutputGate *gate);
 void FastllmRecurrentGatedDeltaRuleBatch(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g, fastllm::Data &b, std::vector<fastllm::Data*> &last_recurrent_states, fastllm::Data &core_attn_out, float qScale = 1.0f);
 bool FastllmRecurrentGatedDeltaRuleBatchDevicePointers(
     fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g, fastllm::Data &b,

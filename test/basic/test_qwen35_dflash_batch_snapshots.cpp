@@ -1,4 +1,5 @@
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "utils/utils.h"
 
 #include <cmath>
@@ -216,10 +217,30 @@ void Run(int device, int batch, int length, int kHeads = 2,
         Require(FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshots(
                     convSequence, baSequence, norm, aLog, dtBias, referencePtrs, referenceOutput,
                     {}, 0, kHeads, vHeads, kDim, vDim, 1e-6f, scale), "reference sequence rejected");
-        Require(FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshotsWithOutput(
+        Data table(INT8);
+        void **inputs = nullptr, **outputs = nullptr;
+        if (round == 1 && batch > 1) {
+            // The graph keeps the address of the table while the live and
+            // verified allocations change roles on the second verification.
+            std::vector<void *> pointers;
+            for (auto *value : livePtrs) pointers.push_back(value->cudaData);
+            for (auto *value : scratchPtrs) pointers.push_back(value->cudaData);
+            table.Resize({int(pointers.size() * sizeof(void *))});
+            table.ToDevice(DataDevice::CUDA, std::vector<int>{device});
+            table.Allocate(false);
+            FastllmCudaCopyFromHostToDevice(table.cudaData, pointers.data(), table.GetBytes());
+            inputs = static_cast<void **>(table.cudaData);
+            outputs = inputs + batch;
+        }
+        FastllmGdnSequenceOutputGate gate{input, norm, 16};
+        Require(FastllmCudaGdnVerifyBatchWithGate(
                     convSequence, baSequence, norm, aLog, dtBias, livePtrs, separateOutput,
-                    {}, 0, kHeads, vHeads, kDim, vDim, 1e-6f, scale, scratchPtrs),
+                    {}, 0, kHeads, vHeads, kDim, vDim, 1e-6f, scale, scratchPtrs, inputs, outputs, &gate),
                 "separate state sequence rejected");
+        if (gate.applied) {
+            Require(FastllmCudaRMSNormSiluMulFloat16CombinedGate(referenceOutput, norm, input,
+                        gate.offset, vHeads, referenceOutput, 1e-6f), "reference gate rejected");
+        }
         Require(Read(separateOutput) == Read(referenceOutput), "separate output not exact");
         for (int b = 0; b < batch; ++b) {
             Require(Read(liveStates[b]) == original[b], "separate sequence modified input state");
@@ -253,16 +274,23 @@ void Run(int device, int batch, int length, int kHeads = 2,
     }
     // Bit-exact against the original sequence snapshots, including a complete
     // prefix (must remain untouched) and prefix zero (pure rollback).
+    FastllmDFlashRestoreBindings bindings;
     for (int rotation = 0; rotation <= length; ++rotation) {
         std::vector<int> accepted(batch);
         for (int b = 0; b < batch; ++b) {
             convKeys[b].CopyFrom(finalKeys[b]); states[b].CopyFrom(finalStates[b]);
+            for (auto *state : {keyPtrs[b], statePtrs[b], initialKeyPtrs[b], initialStatePtrs[b]}) {
+                state->isKVCache = true;
+                state->cacheUid = b + 1;
+            }
             accepted[b] = (b + rotation) % (length + 1);
         }
-        Require(FastllmCudaDFlashRestoreLinearPrefixes(
+        FastllmDFlashRestoreGroup group{};
+        Require(FastllmCudaQueueDFlashRestore(
                     input, convSequence, baSequence, norm, aLog, dtBias,
                     keyPtrs, statePtrs, initialKeyPtrs, initialStatePtrs, accepted,
-                    kHeads, vHeads, kDim, vDim, 1e-6f), "compact recovery rejected");
+                    kHeads, vHeads, kDim, vDim, 1e-6f, &bindings, &group), "compact recovery rejected");
+        FastllmCudaFlushDFlashRestore(group);
         FastllmCudaSyncCurrentThreadStream();
         for (int b = 0; b < batch; ++b) {
             int n = accepted[b];
@@ -278,6 +306,21 @@ void Run(int device, int batch, int length, int kHeads = 2,
             }
         }
     }
+    Require(bindings.next != 0, "owned state bindings were not validated");
+    auto checkBindings = [&](const std::vector<Data *> &sources) {
+        return FastllmCudaQueueDFlashRestore(input, convSequence, baSequence, norm, aLog, dtBias,
+            keyPtrs, statePtrs, initialKeyPtrs, sources, std::vector<int>(batch, length),
+            kHeads, vHeads, kDim, vDim, 1e-6f, &bindings, nullptr);
+    };
+    Require(checkBindings(initialStatePtrs), "reusing validated bindings failed");
+    const auto validated = bindings.next;
+    Require(checkBindings(initialStatePtrs) && bindings.next == validated, "unchanged bindings revalidated");
+    Require(!checkBindings(statePtrs), "alias accepted with cached bindings");
+    ++initialStates[0].cacheUid;
+    Require(checkBindings(initialStatePtrs) && bindings.next != validated, "changed request reused old bindings");
+    initialStates[0].dataDeviceIds = {device + 1};
+    Require(!checkBindings(initialStatePtrs), "stale device metadata accepted with cached bindings");
+    initialStates[0].dataDeviceIds = {device};
     // Reject malformed input before changing either cache.
     std::vector<int> badLengths(batch, length + 1);
     Require(!FastllmCudaDFlashRestoreLinearPrefixes(
