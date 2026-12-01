@@ -961,7 +961,7 @@ Data NaiveN05FlashModel::RunTarget(
         tpEp8MegaState && (decodeWorkspace || localPrefillRows || localVerifyRows) && block_cnt > 1 && !moeLayers[0] &&
         std::all_of(moeLayers.begin() + 1, moeLayers.end(), [](bool moe) { return moe; });
     const bool compactPrefillHead = localMoeRows && !decodeWorkspace && !verifying &&
-        (!capture || !capture->collectHidden);
+        (!capture || !capture->collectHidden || capture->peerFeatures);
     // A request must keep the same FFN reduction and local router when another
     // KV owner joins a prefill batch.
     const bool stablePrefill = attentionParallel && attentionParallel->stablePrefillReduction &&
@@ -2738,6 +2738,7 @@ Data NaiveN05FlashModel::RunTarget(
             attentionNormReady = reduce(projected, decodeWorkspace ? &hidden : nullptr,
                 &postAttentionNorm, &normed);
         }
+        if (capture && capture->peerFeatures) FastllmCudaWaitPeerCopyCurrentThread();
         if (shardPrefillNorm) {
             const int first = (int)((int64_t)length * tpRank / epRanks);
             const int rows = (int)((int64_t)length * (tpRank + 1) / epRanks) - first;
@@ -3126,12 +3127,18 @@ Data NaiveN05FlashModel::RunTarget(
         const bool draftRankFeature = RankDraftFeatures() && capture && capture->verifying &&
             tpRank > 0 && tpRank < (int)draftTargetLayers.size() && layer == draftTargetLayers[tpRank];
         if (captureHidden && capture->peerFeatures) {
-            auto *dest = static_cast<uint16_t *>(capture->peerFeatures->at(layer).cudaData);
             const auto *source = static_cast<const uint16_t *>(hidden.cudaData);
-            for (const auto &slice : capture->featureSlices)
-                AssertInFastLLM(FastllmCudaMemcpyPeerAsyncCurrentThread(tpDevices.front(),
+            FastllmCudaWaitPeerCopyCurrentThread();
+            FastllmCudaBeginPeerCopyCurrentThread();
+            for (const auto &slice : capture->featureSlices) {
+                const auto *features = capture->peerFeaturesByRank.empty() ? capture->peerFeatures :
+                    capture->peerFeaturesByRank.at(slice.destRank);
+                auto *dest = static_cast<uint16_t *>(features->at(layer).cudaData);
+                AssertInFastLLM(FastllmCudaMemcpyPeerAsyncPeerStream(tpDevices.at(slice.destRank),
                     dest + size_t(slice.world) * embed_dim, gpu, source + size_t(slice.local) * embed_dim,
                     size_t(slice.count) * embed_dim * sizeof(*source)), "Cannot copy local draft prefill rows");
+            }
+            FastllmCudaEndPeerCopyCurrentThread();
         } else if (captureHidden && !featureWritten && capture->packedOutput) {
             const size_t column = featureLayer - draftTargetLayers.begin();
             auto dst = (uint16_t *)capture->packedOutput->cudaData + column * embed_dim;
@@ -3161,6 +3168,7 @@ Data NaiveN05FlashModel::RunTarget(
             } else Copy(featureHidden, capture->hidden[layer]);
         }
     }
+    if (capture && capture->peerFeatures) FastllmCudaWaitPeerCopyCurrentThread();
     if (isIntermediateChunkedPrefill) return Data();
     Data localLogits;
     Data &last = buf.last, &logits = decodeWorkspace ? buf.logits : localLogits;

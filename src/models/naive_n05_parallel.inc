@@ -567,29 +567,82 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         std::all_of(moeLayers.begin() + 1, moeLayers.end(), [](bool m) { return m; }) &&
         std::find(draftTargetLayers.begin(), draftTargetLayers.end(), 0) == draftTargetLayers.end() &&
         FastllmCudaPeerAccessInit(tpDevices)) {
-        auto &features = state.ranks.front().workspace.features;
-        for (int layer : draftTargetLayers) {
-            auto &backing = features[layer];
-            backing.dataType = BFLOAT16;
-            backing.UpdateUnitSize();
-            backing.Resize({1, total, embed_dim});
-            backing.ToDevice(CUDA, {tpDevices.front()}, false);
-            backing.Allocate(false);
-            auto &view = captures.front().hidden[layer];
-            view.FakeFrom(backing, 0);
-            view.Resize(backing.dims);
-        }
-        for (size_t rank = 0; rank < captures.size(); ++rank) {
-            auto &out = captures[rank];
-            out.peerFeatures = &features;
-            const auto &group = state.groups[rank];
-            int localEnd = 0;
-            for (size_t i = 0; i < group.lengths.size(); ++i) {
-                localEnd += group.lengths[i];
-                const int count = capture->tailRows[group.sequenceIndices[i]];
-                if (count) {
-                    const int first = localEnd - count;
-                    out.featureSlices.push_back({first, state.rows.localToGlobal[rank][first], count});
+        const bool directOwner = capture->tailDevices.size() == size_t(sequences) &&
+            std::any_of(capture->tailDevices.begin(), capture->tailDevices.end(),
+                        [&](int d) { return d >= 0 && size_t(d) < tpDevices.size(); });
+        if (directOwner) {
+            std::vector<int> rankTailRows(tpDevices.size(), 0);
+            capture->ownerTailOffset.assign(sequences, 0);
+            for (int seq = 0; seq < sequences; ++seq) {
+                const int count = capture->tailRows[seq];
+                const int destRank = capture->tailDevices[seq];
+                if (count > 0 && destRank >= 0 && size_t(destRank) < tpDevices.size()) {
+                    capture->ownerTailOffset[seq] = rankTailRows[destRank];
+                    rankTailRows[destRank] += count;
+                }
+            }
+            capture->ownerHidden.assign(tpDevices.size(), {});
+            std::vector<const std::map<int, Data> *> peerPtrs(tpDevices.size(), nullptr);
+            for (size_t r = 0; r < tpDevices.size(); ++r) {
+                auto &rFeatures = state.ranks[r].workspace.features;
+                peerPtrs[r] = &rFeatures;
+                if (rankTailRows[r] <= 0) continue;
+                FastllmCudaSetDevice(tpDevices[r]);
+                for (int layer : draftTargetLayers) {
+                    auto &backing = rFeatures[layer];
+                    backing.dataType = BFLOAT16;
+                    backing.UpdateUnitSize();
+                    backing.Resize({1, rankTailRows[r], embed_dim});
+                    backing.ToDevice(CUDA, {tpDevices[r]}, false);
+                    backing.Allocate(false);
+                    auto &view = capture->ownerHidden[r][layer];
+                    view.FakeFrom(backing, 0);
+                    view.Resize(backing.dims);
+                }
+            }
+            FastllmCudaSetDevice(tpDevices.front());
+            for (size_t rank = 0; rank < captures.size(); ++rank) {
+                auto &out = captures[rank];
+                out.peerFeatures = &state.ranks.front().workspace.features;
+                out.peerFeaturesByRank = peerPtrs;
+                const auto &group = state.groups[rank];
+                int localEnd = 0;
+                for (size_t i = 0; i < group.lengths.size(); ++i) {
+                    localEnd += group.lengths[i];
+                    const int seq = group.sequenceIndices[i];
+                    const int count = capture->tailRows[seq];
+                    const int destRank = capture->tailDevices[seq];
+                    if (count > 0 && destRank >= 0 && size_t(destRank) < tpDevices.size()) {
+                        const int first = localEnd - count;
+                        out.featureSlices.push_back({first, capture->ownerTailOffset[seq], count, destRank});
+                    }
+                }
+            }
+        } else {
+            auto &features = state.ranks.front().workspace.features;
+            for (int layer : draftTargetLayers) {
+                auto &backing = features[layer];
+                backing.dataType = BFLOAT16;
+                backing.UpdateUnitSize();
+                backing.Resize({1, total, embed_dim});
+                backing.ToDevice(CUDA, {tpDevices.front()}, false);
+                backing.Allocate(false);
+                auto &view = captures.front().hidden[layer];
+                view.FakeFrom(backing, 0);
+                view.Resize(backing.dims);
+            }
+            for (size_t rank = 0; rank < captures.size(); ++rank) {
+                auto &out = captures[rank];
+                out.peerFeatures = &features;
+                const auto &group = state.groups[rank];
+                int localEnd = 0;
+                for (size_t i = 0; i < group.lengths.size(); ++i) {
+                    localEnd += group.lengths[i];
+                    const int count = capture->tailRows[group.sequenceIndices[i]];
+                    if (count) {
+                        const int first = localEnd - count;
+                        out.featureSlices.push_back({first, state.rows.localToGlobal[rank][first], count, 0});
+                    }
                 }
             }
         }
@@ -805,6 +858,8 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
             if (asyncSampling)
                 FastllmCudaEventRecordCurrentThread(tpDecodeState->ranks[rank]->storage->gatherReady);
             else FastllmCudaSyncCurrentThreadStream();
+        } else if (!captures[rank].peerFeaturesByRank.empty()) {
+            FastllmCudaSyncCurrentThreadStream();
         }
     };
     if (graphDecode && tpDecodeState->warmed && !tpDecodeState->captured && !tpDecodeState->disabled &&

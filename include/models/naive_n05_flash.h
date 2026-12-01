@@ -352,9 +352,13 @@ namespace fastllm {
             // Internal draft prefill consumes only these suffix lengths. Other
             // capture callers require all world rows.
             std::vector<int> tailRows;
-            struct FeatureSlice { int local, world, count; };
+            std::vector<int> tailDevices;
+            struct FeatureSlice { int local, world, count, destRank = 0; };
             std::vector<FeatureSlice> featureSlices;
             const std::map<int, Data> *peerFeatures = nullptr;
+            std::vector<const std::map<int, Data> *> peerFeaturesByRank;
+            std::vector<std::map<int, Data>> ownerHidden;
+            std::vector<int> ownerTailOffset;
             std::vector<std::map<int, Data>> rankHidden;
             std::vector<PrefixSnapshots> prefixes;
             struct DraftInput {

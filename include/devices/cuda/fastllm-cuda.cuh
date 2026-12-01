@@ -534,6 +534,11 @@ void FastllmCudaMemcpyBetweenDevices(int dstId, void *dst, int srcId, void *src,
 void FastllmCudaCopyOrderedPeer(int dstId, void *dst, int srcId, void *src, size_t size);
 bool FastllmCudaMemcpyPeerAsyncCurrentThread(
     int dstId, void *dst, int srcId, const void *src, size_t size);
+void FastllmCudaBeginPeerCopyCurrentThread();
+bool FastllmCudaMemcpyPeerAsyncPeerStream(
+    int dstId, void *dst, int srcId, const void *src, size_t size);
+void FastllmCudaEndPeerCopyCurrentThread();
+void FastllmCudaWaitPeerCopyCurrentThread();
 
 void FastllmCudaMemcpy2DDeviceToDeviceAuto(void * 	dst, size_t 	dpitch, const void * 	src,
     size_t 	spitch, size_t 	width, size_t 	height, int dstDeviceId, int srcDeviceId);

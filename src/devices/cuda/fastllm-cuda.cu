@@ -7007,10 +7007,10 @@ __global__ void BatchCopy2DKernel(
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12010 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
         const __grid_constant__
 #endif
-        BatchCopy2DParams<Capacity> p) {
-    const int i = blockIdx.x / 8;
-    const size_t start = size_t(blockIdx.x % 8) * blockDim.x + threadIdx.x;
-    const size_t stride = 8 * blockDim.x;
+        BatchCopy2DParams<Capacity> p, int blocksPerCopy) {
+    const int i = blockIdx.x / blocksPerCopy;
+    const size_t start = size_t(blockIdx.x % blocksPerCopy) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(blocksPerCopy) * blockDim.x;
     const uint8_t *srcBase = p.src[i];
     uint8_t *dstBase = p.dst[i];
     const size_t srcPitch = p.srcPitch[i], dstPitch = p.dstPitch[i], width = p.width[i], height = p.height[i];
@@ -7055,7 +7055,9 @@ bool LaunchBatchCopy2D(
             p.srcPitch[j] = srcPitch[i]; p.dstPitch[j] = dstPitch[i];
             p.width[j] = widths[i]; p.height[j] = heights[i];
         }
-        BatchCopy2DKernel<<<n * 8, 256, 0, cudaStreamPerThread>>>(p);
+        const int arch = FastllmCudaRuntimeArch();
+        const int blocksPerCopy = (arch == 100 || arch == 103) ? std::max(8, (296 + n - 1) / n) : 8;
+        BatchCopy2DKernel<<<n * blocksPerCopy, 256, 0, cudaStreamPerThread>>>(p, blocksPerCopy);
         if (cudaGetLastError() != cudaSuccess) return false;
     }
     return true;
@@ -7557,6 +7559,80 @@ void FastllmCudaMemcpyBetweenDevices(int dstId, void *dst, int srcId, void *src,
 
 void FastllmCudaCopyOrderedPeer(int dstId, void *dst, int srcId, void *src, size_t size) {
     CopyBetweenDevices(dstId, dst, srcId, src, size, true);
+}
+
+namespace {
+struct ThreadPeerCopyState {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t readyEvent = nullptr, doneEvent = nullptr;
+    int device = -1;
+    bool pending = false;
+
+    void Initialize(int dev) {
+        device = dev;
+        if (!stream) stream = static_cast<cudaStream_t>(FastllmCudaStreamCreate(true));
+        fastllm::AssertInFastLLM(stream != nullptr, "Cannot create draft peer copy stream.");
+        if (!readyEvent) fastllm::AssertInFastLLM(
+            cudaEventCreateWithFlags(&readyEvent, cudaEventDisableTiming) == cudaSuccess,
+            "Cannot create draft peer copy ready event.");
+        if (!doneEvent) fastllm::AssertInFastLLM(
+            cudaEventCreateWithFlags(&doneEvent, cudaEventDisableTiming) == cudaSuccess,
+            "Cannot create draft peer copy completion event.");
+    }
+
+    ~ThreadPeerCopyState() {
+        if (!stream && !readyEvent && !doneEvent) return;
+        int previous;
+        if (cudaGetDevice(&previous) != cudaSuccess ||
+            (previous != device && cudaSetDevice(device) != cudaSuccess)) return;
+        if (doneEvent) cudaEventDestroy(doneEvent);
+        if (readyEvent) cudaEventDestroy(readyEvent);
+        if (stream) cudaStreamDestroy(stream);
+        if (previous != device) cudaSetDevice(previous);
+    }
+};
+
+ThreadPeerCopyState &GetThreadPeerCopyState() {
+    static thread_local std::map<int, ThreadPeerCopyState> states;
+    const int dev = FastllmCudaGetDevice();
+    fastllm::AssertInFastLLM(dev >= 0, "Cannot determine draft peer copy device.");
+    return states[dev];
+}
+} // namespace
+
+void FastllmCudaBeginPeerCopyCurrentThread() {
+    auto &st = GetThreadPeerCopyState();
+    if (!st.stream || !st.readyEvent || !st.doneEvent) st.Initialize(FastllmCudaGetDevice());
+    FastllmCudaEventRecordCurrentThread(st.readyEvent);
+    FastllmCudaStreamWaitEvent(st.stream, st.readyEvent);
+}
+
+bool FastllmCudaMemcpyPeerAsyncPeerStream(
+        int dstId, void *dst, int srcId, const void *src, size_t size) {
+    if (size == 0 || (dstId == srcId && dst == src)) return true;
+    auto &st = GetThreadPeerCopyState();
+    cudaError_t err = cudaMemcpyPeerAsync(dst, dstId, src, srcId, size, st.stream);
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        // Earlier copies in this batch still own their buffers on the peer stream.
+        FastllmCudaStreamSynchronize(st.stream);
+        return false;
+    }
+    return true;
+}
+
+void FastllmCudaEndPeerCopyCurrentThread() {
+    auto &st = GetThreadPeerCopyState();
+    FastllmCudaEventRecord(st.doneEvent, st.stream);
+    st.pending = true;
+}
+
+void FastllmCudaWaitPeerCopyCurrentThread() {
+    auto &st = GetThreadPeerCopyState();
+    if (st.pending) {
+        FastllmCudaCurrentThreadStreamWaitEvent(st.doneEvent);
+        st.pending = false;
+    }
 }
 
 bool FastllmCudaMemcpyPeerAsyncCurrentThread(
