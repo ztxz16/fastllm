@@ -48,6 +48,7 @@ template <class T> void Run(DataType type, int D, int M, bool inplace, bool enab
     Check(cudaGraphGetNodes(graph, nullptr, &count));
     std::vector<cudaGraphNode_t> nodes(count);
     Check(cudaGraphGetNodes(graph, nodes.data(), &count));
+    const bool cachedRow = M <= 8 || (FastllmCudaRuntimeArch() == 120 && M <= sms / 2);
     bool specialized = false;
     bool splitOutput = false;
     for (auto node : nodes) {
@@ -63,7 +64,7 @@ template <class T> void Run(DataType type, int D, int M, bool inplace, bool enab
             if (std::strstr(name, "normdecode"))
                 specialized = true;
 #else
-            if (splitOutput || (type == FLOAT16 && D == 5120 && M >= 1 && M <= 8 &&
+            if (splitOutput || (type == FLOAT16 && D == 5120 && M >= 1 && cachedRow &&
                                 p.gridDim.x == unsigned(M) && p.blockDim.x == 512))
                 specialized = true;
 #endif
@@ -72,7 +73,7 @@ template <class T> void Run(DataType type, int D, int M, bool inplace, bool enab
     const bool expectSplit = enableDecode && !inplace && D >= 4096 && D % 2 == 0 &&
                              M * ((D + 511) / 512) <= sms;
     Require(splitOutput == expectSplit, "incorrect RMSNorm output tiling");
-    Require(specialized == (expectSplit || (enableDecode && type == FLOAT16 && D == 5120 && M <= 8)),
+    Require(specialized == (expectSplit || (enableDecode && type == FLOAT16 && D == 5120 && cachedRow)),
             "specialization/fallback selection incorrect");
     Check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     for (int step = 0; step < 5; ++step) {
@@ -139,7 +140,10 @@ int main() {
             Run<half>(FLOAT16, 5120, rows, false);
             Run<half>(FLOAT16, 5120, rows, true);
         }
-        Run<half>(FLOAT16, 5120, 9, false);
+        for (int rows : {9, 16, 24, 32}) {
+            Run<half>(FLOAT16, 5120, rows, false);
+            Run<half>(FLOAT16, 5120, rows, true);
+        }
         Run<half>(FLOAT16, 4096, 1, false);
         Run<__nv_bfloat16>(BFLOAT16, 5120, 1, false);
         Run<__nv_bfloat16>(BFLOAT16, 5120, 1, true);

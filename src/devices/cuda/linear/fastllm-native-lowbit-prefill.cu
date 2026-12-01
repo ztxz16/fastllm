@@ -4,6 +4,7 @@
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "fastllm-native-lowbit-prefill.cuh"
+#include "fastllm-nvfp4-scale-layout.cuh"
 #ifdef FASTLLM_NATIVE_PREFILL_SM120
 #include "fastllm-native-nvfp4-tma.cuh"
 #endif
@@ -51,6 +52,9 @@ struct Plan {
 };
 struct State {
     std::mutex mutex;
+#ifdef FASTLLM_NATIVE_PREFILL_SM120
+    int narrowProjectionSms = -1;
+#endif
     cublasLtHandle_t handle = nullptr;
     void *workspace = nullptr;
     uint8_t *scratch = nullptr;
@@ -586,10 +590,7 @@ bool Fp8BFloat16(const __nv_bfloat16 *input, const uint8_t *weight, const float 
     CheckCuda(cudaEventRecord(s->ready,cudaStreamPerThread), "FP8 BF16 completion");
     return ok;
 }
-__device__ inline size_t ScaleIndex(int row, int group, int groups) {
-    return (size_t(row / 128) * (groups / 4) + group / 4) * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 +
-           group % 4;
-}
+using fastllm_native_layout::ScaleIndex;
 __device__ inline int MarlinScaleIndex(int n) {
     int t = ((n & 7) << 3) | ((n & 63) >> 3), lo = t & 3;
     return (n & ~63) + (t & ~3) + ((lo & 1) << 1) + (lo >> 1);
@@ -634,32 +635,56 @@ static __global__ void RepackFp4(const uint32_t *weight, const uint8_t *scales, 
                 reinterpret_cast<const uint4 *>(tile)[(i / 8) * (sharedPitch / 16) + i % 8];
     }
 }
-template <bool TmaScale = false, bool Residual = false>
+template <bool TmaScale = false, bool Residual = false, bool ParallelGroups = false>
 static __global__ void QuantFp4(const half *input, uint8_t *output, uint8_t *scales, float *global,
-                                int K, int inputRows, uint8_t *correction = nullptr, uint8_t *correctionScales = nullptr) {
-    int row = blockIdx.x;
+                                int K, int inputRows, uint8_t *correction = nullptr,
+                                uint8_t *correctionScales = nullptr, int correctionRowOffset = 0) {
+    const int row = ParallelGroups ? blockIdx.y : blockIdx.x;
+    const int first = (ParallelGroups ? blockIdx.x * 256 : 0) + threadIdx.x;
+    const int stride = ParallelGroups ? gridDim.x * 256 : 256;
     if (row >= inputRows) {
-        for (int i = threadIdx.x; i < K / 2; i += blockDim.x) {
+        for (int i = first; i < K / 2; i += stride) {
             output[size_t(row) * K / 2 + i] = 0;
             if constexpr (Residual) correction[size_t(row) * K / 2 + i] = 0;
         }
-        for (int g = threadIdx.x; g < K / 16; g += blockDim.x) {
+        for (int g = first; g < K / 16; g += stride) {
             scales[ScaleIndex(row, g, K / 16)] = 0;
-            if constexpr (Residual) correctionScales[ScaleIndex(row, g, K / 16)] = 0;
+            if constexpr (Residual) correctionScales[ScaleIndex(row + correctionRowOffset, g, K / 16)] = 0;
         }
-        if (!threadIdx.x) global[row] = 1.f;
+        if (!first) global[row] = 1.f;
         return;
     }
     float maxv = 0;
-    for (int k = threadIdx.x; k < K; k += 256)
-        maxv = fmaxf(maxv, fabsf(__half2float(input[size_t(row) * K + k])));
+    const half *src = input + size_t(row) * K;
+    if constexpr (ParallelGroups) {
+        // Each CTA derives the same row scale, then encodes disjoint groups.
+        // This avoids a second launch or a cross-CTA reduction for short batches.
+        half2 mx = __float2half2_rn(0.f);
+        for (int i = threadIdx.x; i < K / 8; i += 256) {
+            uint4 values = reinterpret_cast<const uint4 *>(src)[i];
+            const half2 *pairs = reinterpret_cast<const half2 *>(&values);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) mx = __hmax2(mx, __habs2(pairs[j]));
+        }
+        float2 v = __half22float2(mx);
+        maxv = fmaxf(v.x, v.y);
+    } else {
+        for (int k = threadIdx.x; k < K; k += 256) maxv = fmaxf(maxv, fabsf(__half2float(src[k])));
+    }
     float scale = fmaxf(RowMax(maxv) / (448.f * 6), 1.e-12f);
-    if (!threadIdx.x)
+    if (!first)
         global[row] = scale;
-    for (int g = threadIdx.x; g < K / 16; g += 256) {
+    for (int g = first; g < K / 16; g += stride) {
+        const half *group = src + g * 16;
+        uint4 packed[2];
+        if constexpr (ParallelGroups) {
+            packed[0] = reinterpret_cast<const uint4 *>(group)[0];
+            packed[1] = reinterpret_cast<const uint4 *>(group)[1];
+            group = reinterpret_cast<const half *>(packed);
+        }
         float v[16], mx = 0;
         for (int j = 0; j < 16; j++) {
-            v[j] = __half2float(input[size_t(row) * K + g * 16 + j]);
+            v[j] = __half2float(group[j]);
             mx = fmaxf(mx, fabsf(v[j]));
         }
         __nv_fp8_e4m3 sf(mx / (6 * scale));
@@ -694,10 +719,57 @@ static __global__ void QuantFp4(const half *input, uint8_t *output, uint8_t *sca
                 rq |= uint64_t(__nv_cvt_float2_to_fp4x2(make_float2(v[j * 2] * rinv, v[j * 2 + 1] * rinv),
                                                        __NV_E2M1, cudaRoundNearest)) << (8 * j);
             reinterpret_cast<uint64_t *>(correction)[size_t(row) * (K / 16) + g] = rq;
-            correctionScales[scaleOffset] = rs.__x;
+            correctionScales[ScaleIndex(row + correctionRowOffset, g, K / 16)] = rs.__x;
         }
     }
 }
+// Each lane owns one 16-value scale group. Retain both 128-bit loads across
+// the row reduction so quantization reads the activation row only once.
+static __global__ void QuantFp4TmaRows(const half *input, uint8_t *output, uint8_t *scales,
+                                      float *global, int k) {
+    constexpr int groupsPerThread = 2;
+    const int row = blockIdx.x, groups = k / 16;
+    uint4 values[groupsPerThread][2];
+    float maxima[groupsPerThread], rowMax = 0;
+    const uint4 *src = reinterpret_cast<const uint4 *>(input + size_t(row) * k);
+#pragma unroll
+    for (int i = 0; i < groupsPerThread; ++i) {
+        const int g = threadIdx.x + i * blockDim.x;
+        if (g >= groups) continue;
+        values[i][0] = src[g * 2];
+        values[i][1] = src[g * 2 + 1];
+        const half2 *pair = reinterpret_cast<const half2 *>(values[i]);
+        float mx = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 v = __half22float2(pair[j]);
+            mx = fmaxf(mx, fmaxf(fabsf(v.x), fabsf(v.y)));
+        }
+        maxima[i] = mx;
+        rowMax = fmaxf(rowMax, mx);
+    }
+    const float scale = fmaxf(RowMax(rowMax) / (448.f * 6), 1.e-12f);
+    if (!threadIdx.x) global[row] = scale;
+#pragma unroll
+    for (int i = 0; i < groupsPerThread; ++i) {
+        const int g = threadIdx.x + i * blockDim.x;
+        if (g >= groups) continue;
+        const __nv_fp8_e4m3 sf(maxima[i] / (6 * scale));
+        const float denom = float(sf) * scale;
+        const float inv = denom > 0 ? 1.f / denom : 0;
+        const half2 *pair = reinterpret_cast<const half2 *>(values[i]);
+        uint64_t q = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float2 v = __half22float2(pair[j]);
+            q |= uint64_t(__nv_cvt_float2_to_fp4x2(make_float2(v.x * inv, v.y * inv),
+                          __NV_E2M1, cudaRoundNearest)) << (8 * j);
+        }
+        reinterpret_cast<uint64_t *>(output)[size_t(row) * groups + g] = q;
+        scales[(size_t(row / 256) * (groups / 16) + g / 16) * 4096 + (row % 256) * 16 + g % 16] = sf.__x;
+    }
+}
+
 // Preserve the E2M1 codes and E4M3 block scales. Merged projections can
 // have different outer scales, so the epilogue applies one per output column.
 static __global__ void UnpackCompactFp4(const uint8_t *weight, uint64_t *codes, uint8_t *scales,
@@ -720,22 +792,39 @@ static __global__ void UnpackCompactFp4(const uint8_t *weight, uint64_t *codes, 
 
 // The two FP4 components form adjacent row tiles of one GEMM. Combine them
 // before rounding to FP16, skipping any padded output columns or input rows.
-static __global__ void FinishCompactFp4(const float *products, half *output, const float *rowScales,
-                                       const float *outer, const half *bias, int tile, int paddedN, int N) {
-    int row = blockIdx.y, n = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    if (n >= N) return;
-    const float *p = products + size_t(row) * paddedN + n;
-    float4 a = *reinterpret_cast<const float4 *>(p);
-    float4 b = *reinterpret_cast<const float4 *>(p + size_t(tile) * paddedN);
-    float4 w = *reinterpret_cast<const float4 *>(outer + n);
-    float scale = rowScales[row];
-    half2 lo = __floats2half2_rn((a.x + b.x) * scale * w.x, (a.y + b.y) * scale * w.y);
-    half2 hi = __floats2half2_rn((a.z + b.z) * scale * w.z, (a.w + b.w) * scale * w.w);
+__device__ __forceinline__ void CompactFp4Values(const float *p, size_t offset, const float *outer,
+                                                const half *bias, float scale, half2 &lo, half2 &hi) {
+    const float4 a = *reinterpret_cast<const float4 *>(p);
+    const float4 b = *reinterpret_cast<const float4 *>(p + offset);
+    const float4 w = *reinterpret_cast<const float4 *>(outer);
+    lo = __floats2half2_rn((a.x + b.x) * scale * w.x, (a.y + b.y) * scale * w.y);
+    hi = __floats2half2_rn((a.z + b.z) * scale * w.z, (a.w + b.w) * scale * w.w);
     if (bias) {
-        lo = __hadd2(lo, *reinterpret_cast<const half2 *>(bias + n));
-        hi = __hadd2(hi, *reinterpret_cast<const half2 *>(bias + n + 2));
+        lo = __hadd2(lo, *reinterpret_cast<const half2 *>(bias));
+        hi = __hadd2(hi, *reinterpret_cast<const half2 *>(bias + 2));
     }
-    half *dest = output + size_t(row) * N + n;
+}
+
+static __global__ void FinishCompactFp4(const float *products, half *output, const float *rowScales,
+                                       const float *outer, const half *bias, int tile, int paddedN, int N, int mode) {
+    const int row = blockIdx.y, n = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int width = mode == 1 ? N / 2 : N;
+    if (n >= width) return;
+    const float *p = products + size_t(row) * paddedN + n;
+    const size_t offset = size_t(tile) * paddedN;
+    half *dest = output + size_t(row) * width + n;
+    half2 lo, hi;
+    CompactFp4Values(p, offset, outer + n, bias ? bias + n : nullptr, rowScales[row], lo, hi);
+    if (mode == 1) {
+        half2 upLo, upHi, one = __float2half2_rn(1.f);
+        CompactFp4Values(p + width, offset, outer + n + width, bias ? bias + n + width : nullptr,
+                         rowScales[row], upLo, upHi);
+        lo = __hmul2(__h2div(lo, __hadd2(one, h2exp(__hneg2(lo)))), upLo);
+        hi = __hmul2(__h2div(hi, __hadd2(one, h2exp(__hneg2(hi)))), upHi);
+    } else if (mode == 2) {
+        lo = __hadd2(*reinterpret_cast<const half2 *>(dest), lo);
+        hi = __hadd2(*reinterpret_cast<const half2 *>(dest + 2), hi);
+    }
     *reinterpret_cast<half2 *>(dest) = lo;
     *reinterpret_cast<half2 *>(dest + 2) = hi;
 }
@@ -774,9 +863,12 @@ bool Fp4CompactSwiGLU(const half *input, const uint8_t *weight, half *output, in
 }
 
 bool Fp4CompactAdd(const half *input, const uint8_t *weight, half *output, int n, int k,
-                   int keyHeads, int valueHeads, int headDim) {
+                   int keyHeads, int valueHeads, int headDim, int rows) {
 #ifndef CUDA_NO_TENSOR_CORE
-    if (n < 2048 || k < 2048 || n % 8 || k % 64 || !CompactGemvArch(input, weight, output)) return false;
+    if (rows < 1 || (rows > 1 && (!keyHeads || !CompactSmallBatchShape(rows, n, k)))) return false;
+    if (n < 2048 || k < 2048 || n % 8 || k % 64) return false;
+    const int arch = CompactGemvArch(input, weight, output);
+    if (!arch) return false;
     using namespace fastllm_compact_gemv;
     if (keyHeads) {
         const int headTiles = headDim / 64;
@@ -788,8 +880,20 @@ bool Fp4CompactAdd(const half *input, const uint8_t *weight, half *output, int n
             while (powerOfTwo > 1) { powerOfTwo >>= 1; ++bits; }
             return bits;
         };
-        CompactNvfp4Gemv<true, true><<<n / Channels, Warps * 32, 0, cudaStreamPerThread>>>(
-            input, weight, nullptr, output, k, shift(headTiles), shift(keyHeads), valueHeads / keyHeads);
+        if (rows > 1) {
+            const int hShift = shift(headTiles), kShift = shift(keyHeads), groups = valueHeads / keyHeads;
+            auto launch = [&](auto rowTiles) {
+                constexpr int tiles = decltype(rowTiles)::value;
+                const dim3 grid(n / (2 * Channels), (rows + 8 * tiles - 1) / (8 * tiles));
+                CompactNvfp4Gemm<2, Warps, false, 2, tiles, true><<<grid, Warps * 32, 0, cudaStreamPerThread>>>(
+                    input, weight, nullptr, output, rows, n, k, hShift, kShift, groups);
+            };
+            if (arch == 120 && rows >= 16) launch(std::integral_constant<int, 2>{});
+            else launch(std::integral_constant<int, 1>{});
+        } else {
+            CompactNvfp4Gemv<true, true><<<n / Channels, Warps * 32, 0, cudaStreamPerThread>>>(
+                input, weight, nullptr, output, k, shift(headTiles), shift(keyHeads), valueHeads / keyHeads);
+        }
     } else if (k / 2 >= n && k % 128 == 0) {
         CompactNvfp4Gemv<true, false, 2><<<n / (Channels / 2), Warps * 32, 0, cudaStreamPerThread>>>(
             input, weight, nullptr, output, k);
@@ -803,9 +907,78 @@ bool Fp4CompactAdd(const half *input, const uint8_t *weight, half *output, int n
 #endif
 }
 
-bool Fp4Compact(const half *input, const uint8_t *weight, const half *bias, half *output,
-                int M, int N, int K) {
 #ifndef CUDA_NO_TENSOR_CORE
+static bool UseWeightMajorGemm(int mode, int rows, int columns, int width, int arch) {
+    const bool widePlain = mode == 0 && rows < 16 && columns >= width && int64_t(columns) * width >= (64LL << 20);
+    return arch == 120 && width >= 4096 && (columns / 4 >= width || widePlain);
+}
+
+template<int Mode>
+static void LaunchCompactGemm(const half *input, const uint8_t *weight, const half *bias, half *output,
+                              int M, int N, int K, int arch) {
+    using namespace fastllm_compact_gemv;
+    const dim3 grid(N / (2 * Channels), (M + 7) / 8);
+    if (UseWeightMajorGemm(Mode, M, N, K, arch)) {
+        if (Mode == 1 && M >= 16) {
+            // Share unpacked gate/up weights across four eight-row MMA fragments.
+            CompactNvfp4Gemm<2, 16, true, Mode, 4><<<dim3(grid.x, (M + 31) / 32), 16 * 32, 0, cudaStreamPerThread>>>(
+                input, weight, bias, output, M, N, K);
+        } else {
+            CompactNvfp4Gemm<2, 16, true, Mode><<<grid, 16 * 32, 0, cudaStreamPerThread>>>(
+                input, weight, bias, output, M, N, K);
+        }
+    } else if (Mode != 1 && arch == 120 && M >= 16) {
+        CompactNvfp4Gemm<2, Warps, false, Mode, 2><<<dim3(grid.x, (M + 15) / 16), Warps * 32, 0, cudaStreamPerThread>>>(
+            input, weight, bias, output, M, N, K);
+    } else {
+        CompactNvfp4Gemm<2, Warps, false, Mode><<<grid, Warps * 32, 0, cudaStreamPerThread>>>(
+            input, weight, bias, output, M, N, K);
+    }
+}
+#endif
+
+bool CanProjectAfterNorm(const half *normalized, const uint8_t *weight, const half *output,
+                         int rows, int columns, int width) {
+#ifndef CUDA_NO_TENSOR_CORE
+    return CompactSmallBatchShape(rows, columns, width) && rows < 16 &&
+           UseWeightMajorGemm(0, rows, columns, width, CompactGemvArch(normalized, weight, output));
+#else
+    return false;
+#endif
+}
+
+void ProjectAfterNorm(const half *normalized, const uint8_t *weight, half *output,
+                      int rows, int columns, int width) {
+#ifndef CUDA_NO_TENSOR_CORE
+    using namespace fastllm_compact_gemv;
+    cudaLaunchAttribute attribute{};
+    attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attribute.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(columns / (2 * Channels), (rows + 7) / 8);
+    config.blockDim = dim3(16 * 32);
+    config.stream = cudaStreamPerThread;
+    config.attrs = &attribute;
+    config.numAttrs = 1;
+    CheckCuda(cudaLaunchKernelEx(&config, CompactNvfp4Gemm<2, 16, true, 0, 1, false, true>,
+                                 normalized, weight, static_cast<const half *>(nullptr), output,
+                                 rows, columns, width, 0, 0, 1), "compact NVFP4 projection after RMSNorm");
+#endif
+}
+
+bool Fp4Compact(const half *input, const uint8_t *weight, const half *bias, half *output,
+                int M, int N, int K, int mode) {
+    if (mode < 0 || mode > 2 || (mode && M <= 1)) return false;
+#ifndef CUDA_NO_TENSOR_CORE
+    if (CompactSmallBatchShape(M, N, K)) {
+        const int arch = CompactGemvArch(input, weight, output);
+        if (!arch || (mode == 0 && M >= 32 && arch != 120)) return false;
+        if (mode == 1) LaunchCompactGemm<1>(input, weight, bias, output, M, N, K, arch);
+        else if (mode == 2) LaunchCompactGemm<2>(input, weight, bias, output, M, N, K, arch);
+        else LaunchCompactGemm<0>(input, weight, bias, output, M, N, K, arch);
+        CheckCuda(cudaGetLastError(), "compact NVFP4 batched projection");
+        return true;
+    }
     if (M == 1 && CompactDecodeShape(N, K)) {
         const int arch = CompactGemvArch(input, weight, output);
         // Software FP4 unpacking needs a wider projection to beat the
@@ -822,7 +995,7 @@ bool Fp4Compact(const half *input, const uint8_t *weight, const half *bias, half
         return true;
     }
 #endif
-    if (M < 128 || N <= 0 || N % 4 || N > INT_MAX - 127 || K <= 0 || K % 64 ||
+    if (M < 128 || N <= 0 || N % (mode == 1 ? 8 : 4) || N > INT_MAX - 127 || K <= 0 || K % 64 ||
         !input || !weight || !output || uintptr_t(weight) % 4 || uintptr_t(output) % 4 ||
         (bias && uintptr_t(bias) % 4) ||
         !ResolvePrefillSwitch(LinearPrefillOverride(4), FastllmCudaRuntimeArch() == 120) ||
@@ -861,34 +1034,47 @@ bool Fp4Compact(const half *input, const uint8_t *weight, const half *bias, half
         weight, reinterpret_cast<uint64_t *>(qw), sw, outer, groups, N);
     CheckCuda(cudaGetLastError(), "compact FP4 repack");
     const float one = 1, zero = 0;
-    bool ok = true;
-    for (int first = 0; first < M; ) {
+    int first = 0;
+    for (; first < M; ) {
         const int rows = std::min(tile, M - first);
         QuantFp4<false, true><<<tile, 256, 0, cudaStreamPerThread>>>(
             input + size_t(first) * K, qx, sx, gx, K, rows, rx, rs);
         CheckCuda(cudaGetLastError(), "compact FP4 activation quantization");
         if (cublasLtMatmul(s->handle, p->op, &one, qw, p->a, qx, p->b, &zero, tmp, p->c, tmp, p->c,
                            &p->algo, s->workspace, State::workspaceBytes, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) {
-            ok = false;
             break;
         }
-        FinishCompactFp4<<<dim3((N + 1023) / 1024, rows), 256, 0, cudaStreamPerThread>>>(
-            tmp, output + size_t(first) * N, gx, outer, bias, tile, paddedN, N);
+        const int width = mode == 1 ? N / 2 : N;
+        FinishCompactFp4<<<dim3((width + 1023) / 1024, rows), 256, 0, cudaStreamPerThread>>>(
+            tmp, output + size_t(first) * width, gx, outer, bias, tile, paddedN, N, mode);
         CheckCuda(cudaGetLastError(), "compact FP4 output");
         first += rows;
     }
     CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "compact FP4 completion");
-    return ok;  // Plain Linear fallback overwrites all output rows.
+    if (mode == 2 && first > 0 && first < M)
+        throw std::runtime_error("compact NVFP4 residual matmul failed after a partial write");
+    return first == M;
 }
-template <int Mode>
+template <bool Correct>
+static __device__ __forceinline__ float4 LoadFp4Product(const float *p, size_t offset) {
+    float4 v = *reinterpret_cast<const float4 *>(p);
+    if constexpr (Correct) {
+        const float4 r = *reinterpret_cast<const float4 *>(p + offset);
+        v.x += r.x; v.y += r.y; v.z += r.z; v.w += r.w;
+    }
+    return v;
+}
+template <int Mode, bool Correct = false>
 static __global__ void ScaleFp4Output(const float *input, half *output, const float *xs, const float *global,
-                                      const half *bias, int M, int N) {
+                                      const half *bias, int M, int N, int correctionRows = 0) {
     int width = Mode == 1 ? N / 2 : N, row = blockIdx.y, n = (blockIdx.x * 256 + threadIdx.x) * 4;
     if (n >= width)
         return;
     size_t i = size_t(row) * width + n;
     float factor = xs[row] * (*global / 128);
-    float4 v = *reinterpret_cast<const float4 *>(input + size_t(row) * N + n);
+    const size_t offset = size_t(correctionRows) * N;
+    const float *product = input + size_t(row) * N + n;
+    float4 v = LoadFp4Product<Correct>(product, offset);
     half2 lo = __floats2half2_rn(v.x * factor, v.y * factor),
           hi = __floats2half2_rn(v.z * factor, v.w * factor);
     if (bias) {
@@ -896,7 +1082,7 @@ static __global__ void ScaleFp4Output(const float *input, half *output, const fl
         hi = __hadd2(hi, *reinterpret_cast<const half2 *>(bias + n + 2));
     }
     if constexpr (Mode == 1) {
-        float4 u = *reinterpret_cast<const float4 *>(input + size_t(row) * N + n + width);
+        float4 u = LoadFp4Product<Correct>(product + width, offset);
         half2 ul = __floats2half2_rn(u.x * factor, u.y * factor),
               uh = __floats2half2_rn(u.z * factor, u.w * factor);
         if (bias) {
@@ -914,39 +1100,87 @@ static __global__ void ScaleFp4Output(const float *input, half *output, const fl
     *reinterpret_cast<half2 *>(output + i + 2) = hi;
 }
 bool Fp4(const half *input, const uint32_t *weight, const uint8_t *scales, const float *global,
-         const half *bias, half *output, int M, int N, int packedN, int K, int mode, bool nativeLayout) {
+         const half *bias, half *output, int M, int N, int packedN, int K, int mode, bool nativeLayout,
+         bool correctActivation) {
     if (!LinearPrefillEnabled(4, M, N, K) || !Supported(4) || !input || !weight || !scales ||
         !global || !output || N <= 0 || K <= 0 || packedN < N || packedN % 64 || mode < 0 || mode > 2 ||
         uintptr_t(weight) % 16 || uintptr_t(input) % 4)
         return false;
     cudaStreamCaptureStatus capture;
-    if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess ||
-        capture != cudaStreamCaptureStatusNone)
-        return false;
-    State *s = GetState();
+    if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess) return false;
+    const bool captured = capture != cudaStreamCaptureStatusNone;
+    if (captured && !FastllmCudaGraphMemoryPoolActive()) return false;
+    State *s = GetState(!captured);
     if (!s || N % 128 || K % 64 || uintptr_t(output) % 4 || (bias && uintptr_t(bias) % 4))
         return false;
     std::lock_guard<std::mutex> lock(s->mutex);
-    CheckCuda(cudaStreamWaitEvent(cudaStreamPerThread, s->ready, 0), "native FP4 scratch dependency");
     const int outputRows = M;
+    if (correctActivation && (!nativeLayout || M <= 16 || M >= 128 || (mode != 1 && mode != 2)))
+        return false;
+#ifdef FASTLLM_NATIVE_PREFILL_SM120
+    // Down tiles occupy most of one SM. Gate tiles pair columns of gate and up
+    // in each CTA and amortize launch overhead on wide expansion projections.
+    const bool narrowGate = mode == 1 && K >= 4096 && K % 256 == 0 && N / 4 >= K;
+    const bool narrowDown = mode == 2 && N >= 4096 && K % 512 == 0 && K / 2 >= N;
+    if (correctActivation && (narrowGate || narrowDown) && !bias && M <= 32 &&
+        uintptr_t(input) % 16 == 0 && uintptr_t(scales) % 4 == 0 && FastllmCudaRuntimeArch() == 120) {
+        if (s->narrowProjectionSms < 0 && !captured) s->narrowProjectionSms = PrepareNvfp4NarrowProjection();
+        const int blocks = N / 64, sms = s->narrowProjectionSms;
+        if (sms > 0 && (narrowGate ? blocks >= 2 * sms : blocks <= sms && 2 * blocks >= sms)) {
+            constexpr int componentRows = 32;
+            const size_t codesBytes = size_t(2 * componentRows) * K / 2;
+            // Block scales are interleaved in groups of 128 rows.
+            const size_t scalesBytes = size_t(128) * K / 16;
+            const size_t bytes = codesBytes + scalesBytes + componentRows * sizeof(float);
+            if (bytes <= State::capacity) {
+                ProjectionArena arena(*s, bytes, captured, 0);
+                auto *q = arena.scratch, *sf = q + codesBytes;
+                auto *gx = reinterpret_cast<float *>(sf + scalesBytes);
+                int shards = std::min(4, (K / 16 + 255) / 256);
+                QuantFp4<false, true, true><<<dim3(shards, componentRows), 256, 0, cudaStreamPerThread>>>(
+                    input, q, sf, gx, K, M, q + codesBytes / 2, sf, componentRows);
+                CheckCuda(cudaGetLastError(), "narrow NVFP4 quantization");
+                Nvfp4NarrowProjection(q, sf, reinterpret_cast<const uint8_t *>(weight), scales, gx,
+                                global, output, M, N, K, narrowGate);
+                CheckCuda(cudaGetLastError(), "narrow NVFP4 projection");
+                if (!captured) CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "narrow NVFP4 completion");
+                return true;
+            }
+        }
+    }
+#endif
     // Native-layout small/unaligned prefills can pad the quantized activations,
     // without materializing a second FP16 weight matrix. Decode stays W4A16.
-    if (nativeLayout && M > 8 && M <= 4096) M = (M + 127) / 128 * 128;
+    if (nativeLayout && M > 8 && M <= 4096) {
+        const int productRows = correctActivation ? 2 * M : M;
+        M = (productRows + 127) / 128 * 128;
+    }
     if (M < 128 || M > 4096 || M % 128)
         return false;
     bool useTma = false;
 #ifdef FASTLLM_NATIVE_PREFILL_SM120
-    useTma = !bias && Nvfp4TmaCanRun(outputRows, N, K, mode);
+    // Graph preparation must choose the same workspace and scale layout as
+    // capture. The fused gate epilogue pays off for well-filled 256-row tiles.
+    const bool graphPath = captured || FastllmCudaGraphPreparationActive();
+    const int tiledRows = (outputRows + 255) / 256 * 256;
+    useTma = !correctActivation && !bias && (!graphPath || (nativeLayout && mode == 1 && tiledRows > 256 &&
+                                      outputRows * 8 >= tiledRows * 7)) &&
+             Nvfp4TmaCanRun(outputRows, N, K, mode);
 #endif
     auto aligned = [](size_t n) { return (n + 255) & ~size_t(255); };
     size_t wb = aligned(size_t(N) * K / 2), wsb = aligned(size_t(N) * K / 16),
            xb = aligned(size_t(M) * K / 2), xsb = aligned(size_t(useTma ? (M + 255) / 256 * 256 : M) * K / 16), xgb = aligned(size_t(M) * 4),
            ob = size_t(M) * N * 4;
+    if (nativeLayout) wb = wsb = 0;
     size_t inputBytes = wb + wsb + xb + xsb + xgb;
     if (inputBytes > State::capacity || (!useTma && inputBytes + ob > State::capacity))
         return false;
-    uint8_t *qw = s->scratch, *sw = qw + wb, *qx = sw + wsb, *sx = qx + xb;
+    if (captured && !useTma && !s->plans.count({4, M, N, K, CUDA_R_32F})) return false;
+    ProjectionArena arena(*s, inputBytes + (useTma ? 0 : ob), captured, useTma ? 0 : State::workspaceBytes);
+    uint8_t *qw = arena.scratch, *sw = qw + wb, *qx = sw + wsb, *sx = qx + xb;
     float *gx = reinterpret_cast<float *>(sx + xsb), *tmp = reinterpret_cast<float *>(sx + xsb + xgb);
+    void *gemmWorkspace = arena.workspace;
+    std::optional<ProjectionArena> fallbackArena;
     if (nativeLayout) {
         qw = const_cast<uint8_t *>(reinterpret_cast<const uint8_t *>(weight));
         sw = const_cast<uint8_t *>(scales);
@@ -957,44 +1191,70 @@ bool Fp4(const half *input, const uint32_t *weight, const uint8_t *scales, const
     }
 #ifdef FASTLLM_NATIVE_PREFILL_SM120
     if (useTma) {
-        QuantFp4<true><<<outputRows, 256, 0, cudaStreamPerThread>>>(input, qx, sx, gx, K, outputRows);
+        // Two 16-value groups per lane fit in registers across the row reduction.
+        if (K <= 256 * 2 * 16 && uintptr_t(input) % 16 == 0)
+            QuantFp4TmaRows<<<outputRows, 256, 0, cudaStreamPerThread>>>(input, qx, sx, gx, K);
+        else
+            QuantFp4<true><<<outputRows, 256, 0, cudaStreamPerThread>>>(input, qx, sx, gx, K, outputRows);
         CheckCuda(cudaGetLastError(), "native FP4 TMA quantization");
         if (TryNvfp4Tma(qx, sx, qw, sw, gx, global, output, outputRows, N, K, mode)) {
-            CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP4 TMA completion");
+            if (!captured) CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP4 TMA completion");
             return true;
+        }
+        if (captured && !s->plans.count({4, M, N, K, CUDA_R_32F})) return false;
+        if (arena.allocation && inputBytes + ob <= State::capacity) {
+            // TMA reserved only its packed inputs. The fallback also needs a
+            // product buffer and cuBLAS workspace for this invocation.
+            fallbackArena.emplace(*s, ob, captured);
+            tmp = reinterpret_cast<float *>(fallbackArena->scratch);
+            gemmWorkspace = fallbackArena->workspace;
         }
         // A descriptor/layout miss must regenerate the cuBLAS scale layout;
         // the packed activation values and model weights are unchanged.
     }
 #endif
     if (inputBytes + ob > State::capacity) {
-        CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP4 capacity fallback");
+        if (!captured) CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP4 capacity fallback");
         return false;
     }
     Plan *p = GetPlan(*s, 4, M, N, K);
     if (!p) {
-        CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP4 plan fallback");
+        if (!captured) CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP4 plan fallback");
         return false;
     }
     if (cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sw, sizeof(sw)) !=
             CUBLAS_STATUS_SUCCESS ||
         cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sx, sizeof(sx)) !=
             CUBLAS_STATUS_SUCCESS) {
-        CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP4 descriptor fallback");
+        if (!captured) CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP4 descriptor fallback");
         return false;
     }
-    QuantFp4<false><<<M, 256, 0, cudaStreamPerThread>>>(input, qx, sx, gx, K, outputRows);
+    // The first half of the product holds the main component, the second its
+    // quantized residual. Both use the same weights and cuBLASLt invocation.
+    if (correctActivation) {
+        const int halfTile = M / 2;
+        QuantFp4<false, true><<<halfTile, 256, 0, cudaStreamPerThread>>>(
+            input, qx, sx, gx, K, outputRows, qx + size_t(halfTile) * K / 2, sx, halfTile);
+    } else {
+        QuantFp4<false><<<M, 256, 0, cudaStreamPerThread>>>(input, qx, sx, gx, K, outputRows);
+    }
     CheckCuda(cudaGetLastError(), "native FP4 quantization");
-    Tune(*s, *p, qw, qx, tmp);
+    if (!captured) Tune(*s, *p, qw, qx, tmp);
     if (!p->valid) {
-        CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP4 fallback event");
+        if (!captured) CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP4 fallback event");
         return false;
     }
     const float alpha = 1, beta = 0;
     auto status = cublasLtMatmul(s->handle, p->op, &alpha, qw, p->a, qx, p->b, &beta, tmp, p->c, tmp, p->c,
-                                 &p->algo, s->workspace, State::workspaceBytes, cudaStreamPerThread);
+                                 &p->algo, gemmWorkspace, State::workspaceBytes, cudaStreamPerThread);
     if (status == CUBLAS_STATUS_SUCCESS) {
-        if (mode == 1)
+        if (correctActivation && mode == 1)
+            ScaleFp4Output<1, true><<<dim3((N / 2 + 1023) / 1024, outputRows), 256, 0, cudaStreamPerThread>>>(
+                tmp, output, gx, global, bias, outputRows, N, M / 2);
+        else if (correctActivation)
+            ScaleFp4Output<2, true><<<dim3((N + 1023) / 1024, outputRows), 256, 0, cudaStreamPerThread>>>(
+                tmp, output, gx, global, bias, outputRows, N, M / 2);
+        else if (mode == 1)
             ScaleFp4Output<1><<<dim3((N / 2 + 1023) / 1024, outputRows), 256, 0, cudaStreamPerThread>>>(
                 tmp, output, gx, global, bias, outputRows, N);
         else if (mode == 2)
@@ -1005,7 +1265,7 @@ bool Fp4(const half *input, const uint32_t *weight, const uint8_t *scales, const
                 tmp, output, gx, global, bias, outputRows, N);
     }
     CheckCuda(cudaGetLastError(), "native prefill output");
-    CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native prefill completion event");
+    if (!captured) CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native prefill completion event");
     return status == CUBLAS_STATUS_SUCCESS;
 }
 static size_t Fp8HeadScratchBytes(int m, int n, int k, bool draft, const char *setting) {
@@ -1159,14 +1419,22 @@ bool Fp8(const half *, const uint8_t *, const float *, const half *, half *, int
     return false;
 }
 bool Fp4CompactSwiGLU(const half *, const uint8_t *, half *, int, int) { return false; }
-bool Fp4CompactAdd(const half *, const uint8_t *, half *, int, int, int, int, int) { return false; }
-bool Fp4Compact(const half *, const uint8_t *, const half *, half *, int, int, int) { return false; }
+bool Fp4CompactAdd(const half *, const uint8_t *, half *, int, int, int, int, int, int) { return false; }
+bool CanProjectAfterNorm(const half *, const uint8_t *, const half *, int, int, int) { return false; }
+void ProjectAfterNorm(const half *, const uint8_t *, half *, int, int, int) {}
+bool Fp4Compact(const half *, const uint8_t *, const half *, half *, int, int, int, int) { return false; }
 bool Fp4(const half *, const uint32_t *, const uint8_t *, const float *, const half *, half *, int, int, int,
-         int, int, bool) {
+         int, int, bool, bool) {
     return false;
 }
 } // namespace fastllm_native_prefill
 #endif
+
+bool fastllm_native_prefill::Fp4(const half *input, const uint32_t *weight, const uint8_t *scales,
+        const float *global, const half *bias, half *output, int m, int n, int packedN, int k,
+        int mode, bool nativeLayout) {
+    return Fp4(input, weight, scales, global, bias, output, m, n, packedN, k, mode, nativeLayout, false);
+}
 
 bool fastllm_native_prefill::Fp8BFloat16(const __nv_bfloat16 *input, const uint8_t *weight, const float *bias,
                 __nv_bfloat16 *output, int m, int n, int k) {

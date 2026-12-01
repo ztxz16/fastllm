@@ -12,10 +12,14 @@ constexpr int UnrolledPairs = 4;
 // Keep the generic 1024-thread kernel's reduction tree while using 512 physical
 // threads. A single block per row also supports in-place output. Each warp
 // repeats the final reduction, avoiding a second block barrier.
-template <class T, bool SplitOutput = false, int FixedChannels = 5120, int PairBound = UnrolledPairs>
+template <class T, bool SplitOutput = false, int FixedChannels = 5120, int PairBound = UnrolledPairs,
+          bool ReleaseDependent = false>
 __global__ __launch_bounds__(Threads) void Kernel(const T *input, const float *weight, T *output, float eps,
                                                  int channels = 5120) {
     static_assert(__is_same(T, half) || __is_same(T, __nv_bfloat16));
+#if CUDART_VERSION >= 12000 && __CUDA_ARCH__ >= 900
+    if constexpr (ReleaseDependent) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     constexpr int B = Threads;
     static_assert(FixedChannels || SplitOutput);
     const int D = FixedChannels ? FixedChannels : channels;
@@ -111,5 +115,8 @@ __global__ __launch_bounds__(Threads) void Kernel(const T *input, const float *w
         }
     }
 }
+// Launch only the disjoint split-output kernel; a successful call must be
+// followed on the same stream by a consumer that waits before reading output.
+bool TryReleaseHalf(const half *input, const float *weight, half *output, int rows, int channels, float eps);
 } // namespace normdecode
 } // namespace fastllm

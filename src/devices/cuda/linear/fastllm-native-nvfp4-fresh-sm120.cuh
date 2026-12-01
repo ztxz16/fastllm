@@ -102,12 +102,16 @@ __global__ __launch_bounds__(WARPS * 32 + 128,
                                             const float *GX, const float *GW, const half *R, half *Y, int M,
                                             int unusedN, int unusedK, int group) {
     constexpr int N = MODE == 1 ? 34816 : 5120, K = MODE == 1 ? 5120 : 17408;
-    constexpr int WM = BM / (WARPS / 2), WN = BN / 2, MM = WM / 16, NN = WN / 8,
+    // Each gate/up warp accumulates matching halves of both projections.
+    // Four warp columns reduce the number of live weight fragments per warp.
+    constexpr int warpColumns = MODE == 1 ? 4 : 2;
+    constexpr int WM = BM / (WARPS / warpColumns), WN = BN / warpColumns, MM = WM / 16, NN = WN / 8,
                   STRIDE = (BM + BN) * 64 + BM * 16 + (MODE == 1 ? 2 : (BN + 127) / 128) * 1024;
     extern __shared__ __align__(128) uint8_t shared[];
     int startM = blockIdx.x * BM, startN = blockIdx.y * (MODE == 1 ? BN / 2 : BN);
     int validRows = TAIL ? min(BM, M - startM) : BM;
-    int warp = (int(threadIdx.x) - 128) / 32, lane = threadIdx.x % 32, wm = warp / 2, wn = warp % 2;
+    int warp = (int(threadIdx.x) - 128) / 32, lane = threadIdx.x % 32;
+    int wm = warp / warpColumns, wn = warp % warpColumns;
     uint64_t *bars = reinterpret_cast<uint64_t *>(
                  shared + ((STRIDE * STAGES > BM * ((MODE == 1 ? BN / 2 : BN) + 8) * 2)
                                ? STRIDE * STAGES
@@ -126,7 +130,7 @@ __global__ __launch_bounds__(WARPS * 32 + 128,
 #pragma unroll
         for (int i = 0; i < STAGES; i++) {
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem(bars + i)) : "memory");
-            asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem(empty + i)), "r"(WARPS * 32)
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem(empty + i)), "r"(MODE == 1 ? WARPS : WARPS * 32)
                          : "memory");
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -148,7 +152,8 @@ __global__ __launch_bounds__(WARPS * 32 + 128,
     }
     asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" ::: "memory");
     float acc[MM][NN][4] = {};
-#pragma unroll 1
+    // Gate/up has a fixed K tile count. Group iterations to fold repeated stage addressing.
+#pragma unroll (MODE == 1 ? 8 : 1)
     for (int tile = 0; tile < K / 128; tile++) {
         wait(bars + tile % STAGES, (tile / STAGES) & 1);
         uint8_t *sa = shared + (tile % STAGES) * STRIDE;
@@ -192,9 +197,10 @@ __global__ __launch_bounds__(WARPS * 32 + 128,
                     mma(acc[i][j], af[i], bf[j], as[i], bs[j]);
             }
         }
-        __syncwarp(); // Publish all lanes' shared reads before releasing the slot.
-        asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem(empty + tile % STAGES))
-                     : "memory");
+        __syncwarp(); // Every lane finishes reading before its warp releases the slot.
+        if (MODE != 1 || lane == 0)
+            asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem(empty + tile % STAGES))
+                         : "memory");
     }
     // Reuse the finished input ring for coalesced output staging.
     asm volatile("bar.sync 1, %0;" ::"r"(WARPS * 32) : "memory");
@@ -262,7 +268,7 @@ static const void *Function(int mode, bool tail) {
     return tail ? (const void *)kernel<256, 128, 8, 2, 2, true>
                 : (const void *)kernel<256, 128, 8, 2, 2, false>;
 }
-static bool CanRun(int m, int n, int k, int mode) {
+static bool CanRun(int m, int n, int k, int mode, bool allowSetup = true) {
     const char *flag = std::getenv("FASTLLM_CUDA_NATIVE_NVFP4_FRESH");
     if (flag && (!std::strcmp(flag, "0") || !std::strcmp(flag, "false")))
         return false;
@@ -279,6 +285,7 @@ static bool CanRun(int m, int n, int k, int mode) {
     auto it = ready.find(device);
     if (it != ready.end())
         return it->second;
+    if (!allowSetup) return false;
     int shared = 0;
     bool valid =
         cudaDeviceGetAttribute(&shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess;
@@ -301,12 +308,13 @@ static bool Run(const uint8_t *x, const uint8_t *xs, const uint8_t *w, const uin
     if (!CanRun(m, n, k, mode))
         return false;
     Descriptors desc{};
-    auto encode = [](CUtensorMap *d, const void *p, int width, int height, int rows) {
+    auto encode = [mode](CUtensorMap *d, const void *p, int width, int height, int rows) {
         uint64_t shape[] = {uint64_t(width), uint64_t(height)}, strides[] = {uint64_t(width)};
         uint32_t box[] = {64, uint32_t(rows)}, elem[] = {1, 1};
         return cuTensorMapEncodeTiled(d, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void *>(p), shape,
                                       strides, box, elem, CU_TENSOR_MAP_INTERLEAVE_NONE,
-                                      CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                      CU_TENSOR_MAP_SWIZZLE_64B,
+                                      mode == 1 ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE,
                                       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
     };
     if (!encode(&desc.a, x, k / 2, m, 256) || !encode(&desc.b, w, k / 2, n, mode == 1 ? 64 : 128))

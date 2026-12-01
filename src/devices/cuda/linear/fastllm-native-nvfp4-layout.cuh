@@ -1,14 +1,11 @@
 #pragma once
 #include <cstdint>
+#include "fastllm-nvfp4-scale-layout.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 namespace fastllm_native_layout {
-__host__ __device__ inline size_t ScaleIndex(int row, int group, int groups) {
-    return (size_t(row / 128) * (groups / 4) + group / 4) * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 +
-           group % 4;
-}
 __device__ inline float Scale(uint8_t b) {
     __nv_fp8_e4m3 v;
     v.__x = b;

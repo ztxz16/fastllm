@@ -61,6 +61,36 @@ int main(){
   if(Nvfp4TmaCanRun(128,N,K,mode) || Nvfp4TmaCanRun(M,N+128,K,mode))return 6;
   if(Fp4(x,w,sf,global,nullptr,out,127,N,N,K,mode))return 7;
   CK(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal));bool captured=Fp4(x,w,sf,global,nullptr,out,M,N,N,K,mode);cudaGraph_t graph;CK(cudaStreamEndCapture(cudaStreamPerThread,&graph));CK(cudaGraphDestroy(graph));if(captured)return 8;
+  if (mode == 1 || mode == 2) {
+   // A zero bias selects the compensated cuBLASLt path with the same arithmetic.
+   // Compare the entire output and preserve the untouched row after each tail.
+   half *zeroBias;
+   CK(cudaMalloc(&zeroBias, N * sizeof(half)));
+   CK(cudaMemset(zeroBias, 0, N * sizeof(half)));
+   for (int rows : {17, 24, 32, 33, 64, 65, 96, 127}) {
+    const size_t count = size_t(rows) * width, bytes = (count + width) * sizeof(half);
+    std::vector<half> expected(count + width), actual(count + width);
+    CK(cudaMemcpy(reference, residual.data(), bytes, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(out, residual.data(), bytes, cudaMemcpyHostToDevice));
+    // Build the reference out of calls that fit both components in a single tile.
+    int first = rows > 64 ? rows / 2 : rows;
+    if (!Fp4(x,w,sf,global,zeroBias,reference,first,N,N,K,mode,true,true)) return 10;
+    if (first < rows && !Fp4(x + size_t(first) * K,w,sf,global,zeroBias,
+                             reference + size_t(first) * width,rows-first,N,N,K,mode,true,true)) return 10;
+    if (!Fp4(x,w,sf,global,nullptr,out,rows,N,N,K,mode,true,true)) return 10;
+    CK(cudaMemcpy(expected.data(), reference, bytes, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(actual.data(), out, bytes, cudaMemcpyDeviceToHost));
+    double error = 0, norm = 0;
+    for (size_t i = 0; i < count; ++i) {
+     const double ref = float(expected[i]), diff = float(actual[i]) - ref;
+     error += diff * diff;
+     norm += ref * ref;
+    }
+    if (!(error <= 1.e-8 * norm) ||
+        memcmp(actual.data() + count, residual.data() + count, width * sizeof(half))) return 11;
+   }
+   CK(cudaFree(zeroBias));
+  }
   for(void *p:{(void*)x,(void*)reference,(void*)out,(void*)w,(void*)sf,(void*)global})CK(cudaFree(p));
  }
  return badTotal?1:0;

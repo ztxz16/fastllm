@@ -36,16 +36,16 @@ bool DenseMixedWeight(const Data &w, int dev) {
     return t && t->type == GGML_TYPE_BF16 && t->ne[0] == w.dims[1] && t->ne[1] == w.dims[0] &&
         t->nb[0] == 2 && t->nb[1] == size_t(w.dims[1])*2;
 }
-bool MixedAvailable() {
+template<auto Kernel, int Threads> bool HasImage() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     static thread_local std::map<int, bool> cache;
     auto it = cache.find(dev);
     if (it == cache.end()) {
         cudaFuncAttributes a{};
-        const auto status = cudaFuncGetAttributes(&a, rmssmall::Mixed5120<false>);
+        const auto status = cudaFuncGetAttributes(&a, Kernel);
         if (status != cudaSuccess) cudaGetLastError();
-        it = cache.emplace(dev, status == cudaSuccess && a.maxThreadsPerBlock >= 512).first;
+        it = cache.emplace(dev, status == cudaSuccess && a.maxThreadsPerBlock >= Threads).first;
     }
     return it->second;
 }
@@ -102,12 +102,15 @@ bool FastllmCudaRMSNormSmallLinearCanRun(const Data &x, const Data &g, const Dat
         return false;
     int D = w.dims[1], N = w.dims[0];
     if (mixed && (D != 5120 || !b.dims.empty())) return false;
+    const int rows = D > 0 ? x.Count(0) / D : 0;
+    const bool batchedRows = rows > 8 && !mixed && x.dataType == FLOAT16 && D == 5120 &&
+        rows <= 32 && N <= 128 && FastllmCudaRuntimeArch() == 120;
     if (D < 1024 || D > 8192 || D % 1024 || N < 1 || N > 256 || x.dims.back() != D || x.Count(0) % D ||
-        x.Count(0) / D < 1 || x.Count(0) / D > 8 || g.dims != std::vector<int>{D})
+        rows < 1 || (rows > 8 && !batchedRows) || g.dims != std::vector<int>{D})
         return false;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || !Dense(x, dev, mixed ? 16 : 4) || !Dense(g, dev, mixed ? 16 : 8) ||
-        !(mixed ? DenseMixedWeight(w, dev) : Dense(w, dev, 4)) ||
+    if (cudaGetDevice(&dev) != cudaSuccess || !Dense(x, dev, mixed || batchedRows ? 16 : 4) || !Dense(g, dev, mixed ? 16 : 8) ||
+        !(mixed ? DenseMixedWeight(w, dev) : Dense(w, dev, batchedRows ? 16 : 4)) ||
         (!b.dims.empty() && (b.dataType != FLOAT32 || b.dims != std::vector<int>{N} || !Dense(b, dev, 4))))
         return false;
     // Reject aliases before Reshape/Allocate can change any caller-owned tensor.
@@ -133,11 +136,20 @@ bool FastllmCudaRMSNormSmallLinearCanRun(const Data &x, const Data &g, const Dat
         if (a < c + o.GetBytes() && c < a + y.GetBytes())
             return false;
     }
-    return mixed ? MixedAvailable() : (x.dataType == FLOAT16 ? Available<half>(D) : Available<__nv_bfloat16>(D));
+    if (batchedRows)
+        return (!y.cudaData || (reinterpret_cast<uintptr_t>(y.cudaData) % 16 == 0)) &&
+            HasImage<rmssmall::BatchedRows<5120>, 256>();
+    return mixed ? HasImage<rmssmall::Mixed5120<false>, 512>() : (x.dataType == FLOAT16 ? Available<half>(D) : Available<__nv_bfloat16>(D));
 }
 void FastllmCudaRMSNormSmallLinear(const Data &x, const Data &g, const Data &w, const Data &b, Data &y,
                                    Data &o, float eps) {
-    if (MixedWeight(x, w)) {
+    if (x.Count(0) / w.dims[1] > 8) {
+        const int rows = x.Count(0) / w.dims[1], channels = w.dims[0];
+        rmssmall::BatchedRows<5120><<<dim3((channels + 3) / 4, (rows + 1) / 2), 256, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(x.cudaData), static_cast<const float *>(g.cudaData),
+            static_cast<const half *>(w.cudaData), b.dims.empty() ? nullptr : static_cast<const float *>(b.cudaData),
+            static_cast<half *>(y.cudaData), static_cast<half *>(o.cudaData), channels, rows, eps);
+    } else if (MixedWeight(x, w)) {
         const bool bf16Dot = x.Count(0)/5120 == 8 && FastllmCudaGetLinearExactBatchThreshold() <= 8;
         auto kernel = bf16Dot ? rmssmall::Mixed5120<true> : rmssmall::Mixed5120<false>;
         kernel<<<dim3((w.dims[0]+1)/2, x.Count(0)/5120), 512, 0, cudaStreamPerThread>>>(

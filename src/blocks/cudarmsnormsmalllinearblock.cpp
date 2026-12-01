@@ -50,8 +50,9 @@ void CudaRMSNormSmallLinearOp::Reshape(const std::string &, const DataDict &d, c
 }
 void CudaRMSNormSmallLinearOp::Run(const std::string &, const DataDict &d, const FloatDict &f,
                                    const IntDict &) {
-    d.at("normalized")->Allocate();
-    d.at("output")->Allocate();
+    // Both outputs are fully written, including the final partial channel tile.
+    d.at("normalized")->Allocate(false);
+    d.at("output")->Allocate(false);
     FastllmCudaRMSNormSmallLinear(*d.at("input"), *d.at("norm"), *d.at("weight"), *d.at("bias"),
                                   *d.at("normalized"), *d.at("output"), f.at("eps"));
 }

@@ -947,12 +947,21 @@ extern "C" bool FastllmCudaMarlinHalfNVFP4Gemm(
         if (!SelectFp4Tile(chunkM, size_n, size_k, threadK, threadN)) {
             return false;
         }
+        // Narrow outputs have too few N stripes to use one CTA per SM
+        // without spending most of the step combining partial K reductions.
+        const int stripes = size_n / 64;
+        int blocks = sms;
+        if (arch == 120 && chunkM <= 8 && size_n % 64 == 0 && size_k >= 1024 &&
+            size_k % 128 == 0 && stripes >= 1 && stripes <= sms / 3) {
+            threadN = 64;
+            threadK = 128;
+            blocks = stripes * 3;
+        }
         int threads = 0;
         KernelFn kernel = PickFp4Kernel(
             chunkM, threadK, threadN, chunkM <= 8, stages, threads);
         if (kernel == nullptr) return false;
 
-        int blocks = sms;
         int launchShared = maxShared;
         if (size_m <= 8) {
             TuneSm75Nvfp4DecodeLaunch(

@@ -139,6 +139,10 @@ int main() {
     Run<T>(TY, 1536, 96, 1, false, false);                                                                   \
     Run<T>(TY, 1024, 257, 1, false, false);                                                                  \
     Run<T>(TY, 1024, 96, 9, false, false)
+        if (FastllmCudaRuntimeArch() == 120) {
+            Run<half>(FLOAT16, 5120, 96, 16, false, true);
+            Run<half>(FLOAT16, 5120, 97, 17, true, true);
+        }
         RUN(FLOAT16, half);
         RUN(BFLOAT16, __nv_bfloat16);
         for (int width : {2048, 3072, 6144, 7168}) {

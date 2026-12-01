@@ -9519,7 +9519,7 @@ bool FastllmCudaCumSumDecayMaskNegMulCausal(
 #ifndef USE_ROCM
 // The existing generic kernels remain the fallback for all other shapes,
 // explicit thread-count overrides, alignments, and opt-out configurations.
-template <class T>
+template <class T, bool ReleaseDependent = false>
 static bool TryLaunchFastllmRMSNormDecode(const T *input, const float *weight, T *output,
                                         int outer, int channels, float eps) {
     using namespace fastllm::normdecode;
@@ -9556,16 +9556,24 @@ static bool TryLaunchFastllmRMSNormDecode(const T *input, const float *weight, T
     if (outer <= it->second / tiles && (x < y ? y - x : x - y) >= size_t(outer) * channels * sizeof(T)) {
         const dim3 grid(outer, tiles);
         if (channels == 5120)
-            Kernel<T, true><<<grid, Threads>>>(input, weight, output, eps);
+            Kernel<T, true, 5120, UnrolledPairs, ReleaseDependent><<<grid, Threads>>>(input, weight, output, eps);
         else if (channels / 2 <= VirtualThreads * UnrolledPairs)
-            Kernel<T, true, 0><<<grid, Threads>>>(input, weight, output, eps, channels);
+            Kernel<T, true, 0, UnrolledPairs, ReleaseDependent><<<grid, Threads>>>(input, weight, output, eps, channels);
         else
-            Kernel<T, true, 0, 0><<<grid, Threads>>>(input, weight, output, eps, channels);
+            Kernel<T, true, 0, 0, ReleaseDependent><<<grid, Threads>>>(input, weight, output, eps, channels);
         return true;
     }
-    if (!__is_same(T, half) || channels != 5120 || outer > 8 || it->second == 0) return false;
+    if constexpr (ReleaseDependent) return false;
+    if (!__is_same(T, half) || channels != 5120 || it->second == 0) return false;
+    // The register-cached row avoids reloading the row and the second barrier of
+    // the 1024-thread kernel during small SM120 verification batches.
+    if (outer > 8 && (outer > it->second / 2 || FastllmCudaRuntimeArch() != 120)) return false;
     Kernel<T><<<outer, Threads>>>(input, weight, output, eps);
     return true;
+}
+bool fastllm::normdecode::TryReleaseHalf(const half *input, const float *weight, half *output,
+                                        int rows, int channels, float eps) {
+    return TryLaunchFastllmRMSNormDecode<half, true>(input, weight, output, rows, channels, eps);
 }
 #endif
 
