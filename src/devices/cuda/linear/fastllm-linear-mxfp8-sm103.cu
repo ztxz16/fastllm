@@ -46,6 +46,45 @@ __global__ void PrepareOperands(const float4 *src, uint32_t *dst, const __nv_bfl
     if (!(item & 3)) s[(size_t(col / 128) * pitch + row) * 4 + (col / 32) % 4] = exponent;
 }
 
+// Coalesced 2D-tiled MXFP8 activation packer: 32 rows x 128 cols per CTA.
+// Writes one full 128-byte cache line of packed uint32_t exponents per (col/128, rowTile).
+__global__ void __launch_bounds__(256, 4) PrepareActivations2D(
+        const __nv_bfloat16 *__restrict__ x, uint8_t *__restrict__ q,
+        uint8_t *__restrict__ s, int rows, int k, int pitch) {
+    const int colTile = blockIdx.x;
+    const int colBase = colTile * 128;
+    const int rowBase = blockIdx.y * 32;
+    const int inRow = threadIdx.x & 15;   // 16 lanes x 8 BF16 = 128 cols
+    const int subRow = threadIdx.x >> 4;  // 16 rows per pass, 2 passes = 32 rows
+    __shared__ uint32_t smemScales[32];
+
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int r = pass * 16 + subRow;
+        const int row = rowBase + r;
+        const int safeRow = row < rows ? row : (rows - 1);
+        const size_t offset = size_t(safeRow) * k + colBase + inRow * 8;
+        uint4 raw = *reinterpret_cast<const uint4 *>(x + offset);
+        uint32_t exp;
+        const uint2 encoded = fastllm_mxfp8::PackActivation(
+            reinterpret_cast<const __nv_bfloat162 *>(&raw), exp, 0xffffffffu);
+        const uint32_t e1 = __shfl_down_sync(0xffffffffu, exp, 4, 16);
+        const uint32_t e2 = __shfl_down_sync(0xffffffffu, exp, 8, 16);
+        const uint32_t e3 = __shfl_down_sync(0xffffffffu, exp, 12, 16);
+        if (row < rows) {
+            *reinterpret_cast<uint2 *>(q + offset) = encoded;
+            if (inRow == 0)
+                smemScales[r] = (exp & 0xffu) | ((e1 & 0xffu) << 8) |
+                                ((e2 & 0xffu) << 16) | ((e3 & 0xffu) << 24);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 32 && rowBase + threadIdx.x < rows) {
+        reinterpret_cast<uint32_t *>(s)[size_t(colTile) * pitch + rowBase + threadIdx.x] =
+            smemScales[threadIdx.x];
+    }
+}
+
 using Desc = cute::TmaDescriptor;
 bool Descriptor(Desc &d, void *ptr, CUtensorMapDataType type, int inner, int outer, int bytes, int boxX,
                 int boxY, bool swizzle, int pitch = 0) {
@@ -387,11 +426,14 @@ bool FastllmCudaMxfp8LinearSM103(const void *x, fastllm::Data &w, void *y, int r
         auto run = SelectProjection(count, rows, n, capturing, support);
         const int pitch = (count + 3) / 4 * 4;
         const int weightTiles = !compact && start == 0 ? tilesPerRow * ((n + tile - 1) / tile) : 0;
-        const int activationTiles = (size_t(count) * k / 8 + threads - 1) / threads;
-        prepare<<<weightTiles + activationTiles, threads, 0, cudaStreamPerThread>>>(
-            static_cast<const float4 *>(w.extraCudaData[0]), packed,
-            static_cast<const __nv_bfloat16 *>(x) + size_t(start) * k, qx, sx, count, n, k, pitch, tilesPerRow,
-            weightTiles);
+        if (weightTiles > 0) {
+            prepare<<<weightTiles, threads, 0, cudaStreamPerThread>>>(
+                static_cast<const float4 *>(w.extraCudaData[0]), packed,
+                static_cast<const __nv_bfloat16 *>(x) + size_t(start) * k, qx, sx, 0, n, k, pitch, tilesPerRow,
+                weightTiles);
+        }
+        PrepareActivations2D<<<dim3(k / 128, (count + 31) / 32), 256, 0, cudaStreamPerThread>>>(
+            static_cast<const __nv_bfloat16 *>(x) + size_t(start) * k, qx, sx, count, k, pitch);
         if (!run(qx, w.cudaData, sx, packed, static_cast<__nv_bfloat16 *>(y) + size_t(start) * n, count, n, k,
                  pitch))
             return false;

@@ -58,6 +58,12 @@ namespace {
         return result;
     }
 #ifdef USE_CUDA
+    void SiluMulInPlace(Data &gate, Data &up) {
+        if (FastllmCudaSiluMulTo(gate, up)) return;
+        Silu(gate, gate);
+        MulTo(gate, up);
+    }
+
     // Copy stored KV bits between a request's window and chronological scratch.
     // At most one side wraps; copies are ordered with attention on the rank stream.
     void CopySwaWindow(const Data &key, const Data &value, Data &targetKey, Data &targetValue,
@@ -976,7 +982,8 @@ Data NaiveN05FlashModel::RunTarget(
     // A TP worker keeps its device; layer-mapped execution can switch devices between calls.
     const auto rankCaps = tensorParallel ? FastllmCudaNaiveAttentionCapabilities() : NaiveAttentionCapabilities{};
     auto attentionCaps = [&] { return tensorParallel ? rankCaps : FastllmCudaNaiveAttentionCapabilities(); };
-    const bool localDense = pdPrefillLimits.chunk && compactPrefillHead && workspace &&
+    const bool localDense = (pdPrefillLimits.chunk || (!decodeWorkspace && inputIds.dims.size() >= 2 && inputIds.dims[1] >= 1024)) &&
+        compactPrefillHead && !stablePrefill && workspace &&
         !embedding && inputIds.dataDevice == CPU && inputIds.dataType == FLOAT32 &&
         GetCudaEmbedding() && !GetLowMemMode() && attentionCaps().compactIndexer;
     Data &hidden = localDense ? attentionParallel->ranks[tpRank].hidden : buf.hidden;
@@ -2812,8 +2819,11 @@ Data NaiveN05FlashModel::RunTarget(
                 featureWritten = true;
                 return;
             }
+            const bool skipNormOutput = !decodeWorkspace && !verifying && layer + 1 < block_cnt &&
+                slidingLayers[layer + 1] && nextQkv.values &&
+                localWeight("model.layers." + std::to_string(layer + 1) + ".self_attn.mergeqkv.bias").dims.empty();
             FastllmCudaNaiveAddDecodeRMSNorm(hidden, branch, *mlpNormWeight,
-                rms_norm_eps, *mlpNormOutput, &nextQkv);
+                rms_norm_eps, *mlpNormOutput, &nextQkv, skipNormOutput);
         };
         auto reservePrefillArena = [&]() {
             const int dispatchRows = localMoe || localDense ? maxLocalRows * epRanks : length;
@@ -2847,8 +2857,7 @@ Data NaiveN05FlashModel::RunTarget(
                 size_t(embed_dim) * sizeof(uint16_t));
             Linear(world, localWeight(prefix + ".mlp.gate_proj.weight"), Data(), q);
             Linear(world, localWeight(prefix + ".mlp.up_proj.weight"), Data(), qkv);
-            Silu(q, q);
-            MulTo(q, qkv);
+            SiluMulInPlace(q, qkv);
             Linear(q, localWeight(prefix + ".mlp.down_proj.weight"), Data(), world);
             reduce(world);
             if (length) {
@@ -2871,8 +2880,7 @@ Data NaiveN05FlashModel::RunTarget(
                 };
                 project(normed, localWeight(prefix + ".mlp.gate_proj.weight"), w1);
                 project(normed, localWeight(prefix + ".mlp.up_proj.weight"), w3);
-                Silu(w1, w1);
-                MulTo(w1, w3);
+                SiluMulInPlace(w1, w3);
                 project(w1, localWeight(prefix + ".mlp.down_proj.weight"), w2);
             }
             // NCCL BF16 may round partial sums at different ranks as the message
@@ -2909,7 +2917,13 @@ Data NaiveN05FlashModel::RunTarget(
                     attentionRouterReady, routerNeedsNorm ? &hidden : nullptr,
                     routerNeedsNorm ? &postAttentionNorm : nullptr, rms_norm_eps, first);
                 if (routerNeedsNorm && !selected) norm(hidden, postAttentionNorm, normed);
-                if (!selected) {
+                const bool localRouterSelected = !selected && localMoe && !decodeWorkspace && !verifying &&
+                    !routes.CanRouteInExpert(length) &&
+                    FastllmCudaNaivePrefillRouterSelect(routerSource, routerWeight, routerBias, routerInput,
+                        expertIndex, expertScore, num_experts_per_tok, norm_topk_prob, routed_scaling_factor);
+                if (localRouterSelected) {
+                    dispatchScratch = &routerInput;
+                } else if (!selected) {
                     const bool localRouter = localMoe && !decodeWorkspace && !verifying &&
                         FastllmCudaNaivePrefillRouter(routerSource, routerWeight, routerInput, router);
                     if (!localRouter && canonicalPrefillRouter)

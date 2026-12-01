@@ -671,6 +671,7 @@ bool FastllmCudaRepeatAddTo(fastllm::Data &input0,
                             int outer, int outputStride,
                             int inputStride, float alpha);
 bool FastllmCudaMulTo(fastllm::Data &input0, const fastllm::Data &input1, float alpha);
+bool FastllmCudaSiluMulTo(fastllm::Data &gate, const fastllm::Data &up);
 bool FastllmCudaMulToCausalMask(fastllm::Data &input0,
                                 const fastllm::Data &input1,
                                 float alpha, int base, float maskValue);

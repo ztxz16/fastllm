@@ -489,6 +489,9 @@ void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden,
 void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden,
     const fastllm::Data &branch, const fastllm::Data &weight,
     float eps, fastllm::Data &output, FastllmMxfp8Activation *packed);
+void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden,
+    const fastllm::Data &branch, const fastllm::Data &weight,
+    float eps, fastllm::Data &output, FastllmMxfp8Activation *packed, bool skipOutput);
 
 bool FastllmCudaNaiveTryAddRMSNormFeature(fastllm::Data &hidden, const fastllm::Data &branch,
         const fastllm::Data &weight, float eps, fastllm::Data &output, FastllmMxfp8Activation packed,
@@ -646,6 +649,9 @@ void FastllmCudaNaiveClearExpertPrefill();
 // an independent, dead MoE arena until expert dispatch on this stream.
 bool FastllmCudaNaivePrefillRouter(const fastllm::Data &input, const fastllm::Data &weight,
     fastllm::Data &scratch, fastllm::Data &output);
+bool FastllmCudaNaivePrefillRouterSelect(const fastllm::Data &input, const fastllm::Data &weight,
+    const fastllm::Data &bias, fastllm::Data &scratch, fastllm::Data &indices, fastllm::Data &scores,
+    int topk, bool normalize, float scale);
 // Large verification rows use transient BF16 terms in the rank's idle attention arena.
 bool FastllmCudaNaiveVerifyRouter(const fastllm::Data &input, const fastllm::Data &weight,
     const fastllm::Data &bias, const fastllm::Data &scratch, fastllm::Data &indices, fastllm::Data &scores,

@@ -7225,6 +7225,137 @@ bool FastllmCudaNaivePrefillRouter(const fastllm::Data &input, const fastllm::Da
 #endif
 }
 
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+namespace {
+// Fuses SumRouterTerms + FP32 Sigmoid + bias + Top-8 selection for 256 experts.
+// 8 warps = 8 rows per CTA, zero shared memory, coalesced float4 loads.
+__global__ void __launch_bounds__(256, 6) PrefillRouterSelect256Top8(
+        const float *__restrict__ products, const float *__restrict__ bias,
+        int32_t *__restrict__ indices, float *__restrict__ scores,
+        int rows, bool normalize, float scale) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const size_t plane = size_t(rows) * 256;
+    const size_t rowBase = size_t(row) * 256;
+
+    const int c0 = lane * 4;
+    const int c1 = 128 + lane * 4;
+    const float4 p0a = *reinterpret_cast<const float4 *>(products + rowBase + c0);
+    const float4 p1a = *reinterpret_cast<const float4 *>(products + plane + rowBase + c0);
+    const float4 p2a = *reinterpret_cast<const float4 *>(products + 2 * plane + rowBase + c0);
+    const float4 ba  = *reinterpret_cast<const float4 *>(bias + c0);
+
+    const float4 p0b = *reinterpret_cast<const float4 *>(products + rowBase + c1);
+    const float4 p1b = *reinterpret_cast<const float4 *>(products + plane + rowBase + c1);
+    const float4 p2b = *reinterpret_cast<const float4 *>(products + 2 * plane + rowBase + c1);
+    const float4 bb  = *reinterpret_cast<const float4 *>(bias + c1);
+
+    float probs[8], keys[8];
+    auto init4 = [&](float4 a, float4 b, float4 c, float4 bi, int base) {
+        const float pa[4] = {a.x, a.y, a.z, a.w};
+        const float pb[4] = {b.x, b.y, b.z, b.w};
+        const float pc[4] = {c.x, c.y, c.z, c.w};
+        const float bv[4] = {bi.x, bi.y, bi.z, bi.w};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float logit = (pa[i] + pb[i]) + pc[i];
+            const float prob = 1.0f / (1.0f + expf(-logit));
+            probs[base + i] = isfinite(prob) ? prob : 0.0f;
+            const float key = prob + bv[i];
+            keys[base + i] = isfinite(key) ? key : -FLT_MAX;
+        }
+    };
+    init4(p0a, p1a, p2a, ba, 0);
+    init4(p0b, p1b, p2b, bb, 4);
+
+    int outId = 0;
+    float outProb = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float bestKey = keys[0];
+        float bestProb = probs[0];
+        int bestId = c0;
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            const int eid = (i < 4 ? c0 : c1 - 4) + i;
+            if (keys[i] > bestKey || (keys[i] == bestKey && eid < bestId)) {
+                bestKey = keys[i];
+                bestProb = probs[i];
+                bestId = eid;
+            }
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float oKey = __shfl_xor_sync(0xffffffffu, bestKey, offset);
+            const float oProb = __shfl_xor_sync(0xffffffffu, bestProb, offset);
+            const int oId = __shfl_xor_sync(0xffffffffu, bestId, offset);
+            if (oKey > bestKey || (oKey == bestKey && oId < bestId)) {
+                bestKey = oKey;
+                bestProb = oProb;
+                bestId = oId;
+            }
+        }
+        if (lane == k) {
+            outId = bestId;
+            outProb = bestProb;
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int eid = (i < 4 ? c0 : c1 - 4) + i;
+            if (eid == bestId) keys[i] = -CUDART_INF_F;
+        }
+    }
+
+    float sum = 1.0f;
+    if (normalize) {
+        sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k)
+            sum += __shfl_sync(0xffffffffu, outProb, k);
+        if (!isfinite(sum) || fabsf(sum) < 1.0e-20f) sum = 1.0f;
+    }
+    if (lane < 8) {
+        indices[size_t(row) * 8 + lane] = outId;
+        scores[size_t(row) * 8 + lane] = outProb / sum * scale;
+    }
+}
+}
+#endif
+
+bool FastllmCudaNaivePrefillRouterSelect(const fastllm::Data &input, const fastllm::Data &weight,
+        const fastllm::Data &bias, fastllm::Data &scratch, fastllm::Data &indices,
+        fastllm::Data &scores, int topk, bool normalize, float scale) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    using namespace fastllm;
+    const int arch = FastllmCudaRuntimeArch();
+    if ((arch != 100 && arch != 103) || FastllmCudaGraphIsCapturingFast()) return false;
+    const int rows = RouterRows(input, weight, indices);
+    if (rows < 128 || topk != 8 || weight.dims[0] != 256 ||
+        bias.dims.size() != 1 || bias.dims[0] != 256 || bias.dataType != FLOAT32 ||
+        bias.dataDevice != CUDA || bias.dataDeviceIds != input.dataDeviceIds ||
+        !bias.cudaData || bias.strides.size() != 1 || bias.strides[0] != 1 ||
+        (uintptr_t(bias.cudaData) & 15) != 0) return false;
+    if (&indices == &scores || (indices.cudaData && indices.cudaData == scores.cudaData)) return false;
+    for (const Data *source : {&input, &weight, &bias, static_cast<const Data *>(&scratch)}) {
+        for (const Data *output : {&indices, &scores})
+            if (source == output || (source->cudaData && source->cudaData == output->cudaData)) return false;
+    }
+    if (indices.isFake || scores.isFake || InRouterScratch(scratch, bias)) return false;
+    float *products = RouterProducts(input, weight, scratch, rows);
+    if (!products || (uintptr_t(products) & 15) != 0) return false;
+    Output(indices, INT32, {rows, 8});
+    Output(scores, FLOAT32, {rows, 8});
+    PrefillRouterSelect256Top8<<<(rows + 7) / 8, 256>>>(
+        products, (const float *)bias.cudaData, (int32_t *)indices.cudaData,
+        (float *)scores.cudaData, rows, normalize, scale);
+    CheckLaunch();
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool FastllmCudaNaiveVerifyRouter(const fastllm::Data &input, const fastllm::Data &weight,
         const fastllm::Data &bias, const fastllm::Data &scratch, fastllm::Data &indices,
         fastllm::Data &scores, int topk, bool normalize, float scale) {
@@ -7508,6 +7639,70 @@ __global__ void AddRMSNorm4096Fast(BF16 *hidden, const BF16 *branch, const float
         }
     }
 }
+
+// 1 row per 256-thread CTA: only 8 vector regs (100% occupancy), zero 8KB residual SMEM,
+// packed uint32_t scale writes, and optional BF16 output elision for SWA consumers.
+template <bool WriteOutput>
+__global__ void __launch_bounds__(256, 6) AddRMSNormPackedRowsFast(
+        BF16 *__restrict__ hidden, const BF16 *__restrict__ branch,
+        const float *__restrict__ gamma, BF16 *__restrict__ output,
+        float eps, FastllmMxfp8Activation packed) {
+    constexpr int width = 4096, threads = 256, parts = width / (threads * 8);
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const size_t base = size_t(row) * width;
+    __shared__ float partial[8];
+    uint4 values[parts];
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < parts; ++j) {
+        const int col = (tid + j * threads) * 8;
+        uint4 a = *reinterpret_cast<const uint4 *>(hidden + base + col);
+        uint4 b = *reinterpret_cast<const uint4 *>(branch + base + col);
+        auto *pairs = reinterpret_cast<__nv_bfloat162 *>(&a);
+        const auto *bp = reinterpret_cast<const __nv_bfloat162 *>(&b);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            pairs[i] = __hadd2(pairs[i], bp[i]);
+            float2 f = __bfloat1622float2(pairs[i]);
+            sum += f.x * f.x + f.y * f.y;
+        }
+        values[j] = a;
+        *reinterpret_cast<uint4 *>(hidden + base + col) = a;
+    }
+    sum = fastllm::cuda::WarpSum(sum);
+    if ((tid & 31) == 0) partial[tid >> 5] = sum;
+    __syncthreads();
+    sum = fastllm::cuda::WarpSum((tid & 31) < 8 ? partial[tid & 31] : 0.f);
+    const float inv = rsqrtf(sum / width + eps);
+#pragma unroll
+    for (int j = 0; j < parts; ++j) {
+        const int col = (tid + j * threads) * 8;
+        float4 g0 = *reinterpret_cast<const float4 *>(gamma + col);
+        float4 g1 = *reinterpret_cast<const float4 *>(gamma + col + 4);
+        uint4 value = values[j];
+        auto *pairs = reinterpret_cast<__nv_bfloat162 *>(&value);
+        const float2 w[4] = {{g0.x, g0.y}, {g0.z, g0.w}, {g1.x, g1.y}, {g1.z, g1.w}};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 x = __bfloat1622float2(pairs[i]);
+            x = __bfloat1622float2(__floats2bfloat162_rn(x.x * inv, x.y * inv));
+            pairs[i] = __floats2bfloat162_rn(x.x * w[i].x, x.y * w[i].y);
+        }
+        if constexpr (WriteOutput)
+            __stcs(reinterpret_cast<uint4 *>(output + base + col), value);
+        uint32_t exp;
+        const uint2 encoded = fastllm_mxfp8::PackActivation(pairs, exp, 0xffffffffu, false);
+        __stcs(reinterpret_cast<uint2 *>(packed.values + base + col), encoded);
+        const uint32_t e1 = __shfl_down_sync(0xffffffffu, exp, 4, 16);
+        const uint32_t e2 = __shfl_down_sync(0xffffffffu, exp, 8, 16);
+        const uint32_t e3 = __shfl_down_sync(0xffffffffu, exp, 12, 16);
+        if ((tid & 15) == 0) {
+            const uint32_t packedScale = (exp & 0xffu) | ((e1 & 0xffu) << 8) |
+                                         ((e2 & 0xffu) << 16) | ((e3 & 0xffu) << 24);
+            reinterpret_cast<uint32_t *>(packed.scales)[size_t(col >> 7) * packed.pitch + row] = packedScale;
+        }
+    }
+}
 template<bool ExportFeature>
 __device__ __forceinline__ void AddRMSNormMxfp8Body(BF16 *hidden, const BF16 *branch, const float *gamma, BF16 *output,
                                 float eps, FastllmMxfp8Activation packed, BF16 *feature, size_t featureStride) {
@@ -7585,6 +7780,23 @@ bool FastllmCudaNaiveTryAddRMSNormFeature(fastllm::Data &hidden, const fastllm::
     CheckLaunch();
     return true;
 }
+// Long prefill rows can write the packed activation without materializing a second BF16 copy.
+static bool TryAddRMSNormPackedPrefill(fastllm::Data &hidden, const fastllm::Data &branch,
+        const fastllm::Data &weight, float eps, fastllm::Data &output, FastllmMxfp8Activation &packed,
+        bool skipOutput) {
+    if (hidden.dims.back() != 4096 || packed.swizzledRowOffset >= 0) return false;
+    const int rows = hidden.Count(0) / 4096;
+    const auto addresses = uintptr_t(hidden.cudaData) | uintptr_t(branch.cudaData) |
+                           uintptr_t(output.cudaData) | uintptr_t(weight.cudaData);
+    if (rows < FastllmNaivePackedNormMinPrefillRows || !packed.Matches(rows, 4096) ||
+        (addresses & 15) || (uintptr_t(packed.values) & 7) || (uintptr_t(packed.scales) & 3)) return false;
+    auto kernel = skipOutput ? AddRMSNormPackedRowsFast<false> : AddRMSNormPackedRowsFast<true>;
+    kernel<<<rows, 256>>>((BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
+        (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, packed);
+    CheckLaunch();
+    return true;
+}
+
 void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden, const fastllm::Data &branch,
         const fastllm::Data &weight, float eps, fastllm::Data &output) {
     FastllmCudaNaiveAddDecodeRMSNorm(hidden, branch, weight, eps, output, nullptr);
@@ -7592,7 +7804,13 @@ void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden, const fastllm::Data
 
 void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden, const fastllm::Data &branch,
         const fastllm::Data &weight, float eps, fastllm::Data &output, FastllmMxfp8Activation *packed) {
+    FastllmCudaNaiveAddDecodeRMSNorm(hidden, branch, weight, eps, output, packed, false);
+}
+
+void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden, const fastllm::Data &branch,
+        const fastllm::Data &weight, float eps, fastllm::Data &output, FastllmMxfp8Activation *packed, bool skipOutput) {
     Output(output, fastllm::BFLOAT16, hidden.dims);
+    if (packed && TryAddRMSNormPackedPrefill(hidden, branch, weight, eps, output, *packed, skipOutput)) return;
     const int channels = hidden.dims.back();
     const int rows = hidden.Count(0) / channels;
     const auto addresses = uintptr_t(hidden.cudaData) | uintptr_t(branch.cudaData) |
@@ -7631,6 +7849,15 @@ void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden, const fastllm::Data
         }
         AddRMSNorm4096Fast<false, false, false><<<rows, 256>>>((BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
             (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, FastllmMxfp8Activation{}, nullptr, 0);
+        CheckLaunch();
+        return;
+    }
+    if (channels == 4096 && rows >= 128 &&
+        ((uintptr_t)hidden.cudaData | (uintptr_t)branch.cudaData |
+         (uintptr_t)output.cudaData | (uintptr_t)weight.cudaData) % 16 == 0) {
+        fastllm::cuda_norm::AddRMSNormVec8BF16<4096><<<rows, 256>>>(
+            (BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
+            (const float *)weight.cudaData, (BF16 *)output.cudaData, eps);
         CheckLaunch();
         return;
     }

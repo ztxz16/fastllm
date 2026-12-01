@@ -8236,6 +8236,49 @@ void FastllmCudaAddHostToDevice(void *dst, void *hostSrc, int len, fastllm::Data
     DeviceSync();
 }
 
+
+__global__ void FastllmSiluMulToBf16Vec8Kernel(__nv_bfloat16 *__restrict__ gate,
+                                               const __nv_bfloat16 *__restrict__ up,
+                                               size_t vecCount) {
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    uint4 *g4 = reinterpret_cast<uint4 *>(gate);
+    const uint4 *u4 = reinterpret_cast<const uint4 *>(up);
+    for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < vecCount; idx += stride) {
+        uint4 gv = g4[idx];
+        const uint4 uv = u4[idx];
+        __nv_bfloat16 *gp = reinterpret_cast<__nv_bfloat16 *>(&gv);
+        const __nv_bfloat16 *up_p = reinterpret_cast<const __nv_bfloat16 *>(&uv);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float x = __bfloat162float(gp[i]);
+            const float y = __bfloat162float(up_p[i]);
+            const float silu = x / (1.0f + __expf(-x));
+            gp[i] = __float2bfloat16_rn(silu * y);
+        }
+        g4[idx] = gv;
+    }
+}
+
+bool FastllmCudaSiluMulTo(fastllm::Data &gate, const fastllm::Data &up) {
+    if (gate.dataType != fastllm::DataType::BFLOAT16 || up.dataType != fastllm::DataType::BFLOAT16 ||
+        gate.dims != up.dims || gate.dataDevice != fastllm::DataDevice::CUDA ||
+        up.dataDevice != fastllm::DataDevice::CUDA || !gate.cudaData || !up.cudaData) {
+        return false;
+    }
+    const size_t n = gate.Count(0);
+    if ((n & 7) != 0 || ((uintptr_t(gate.cudaData) | uintptr_t(up.cudaData)) & 15) != 0) {
+        return false;
+    }
+    const size_t vecCount = n >> 3;
+    if (vecCount == 0) return true;
+    const int threads = 256;
+    const int blocks = int(std::min<size_t>((vecCount + threads - 1) / threads, 65535));
+    FastllmSiluMulToBf16Vec8Kernel<<<blocks, threads, 0, cudaStreamPerThread>>>(
+        static_cast<__nv_bfloat16 *>(gate.cudaData),
+        static_cast<const __nv_bfloat16 *>(up.cudaData), vecCount);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool FastllmCudaMulTo(fastllm::Data &input0, const fastllm::Data &input1, float alpha) {
     int len = input0.Count(0);
     float *cudaData = (float *) FastllmCudaPrepareInput(input0);

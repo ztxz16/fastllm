@@ -152,6 +152,56 @@ __global__ void AddRMSNormPairs(T *residual, const T *input, const float *weight
             Cast2<T>(x.x * affine[j].x, x.y * affine[j].y);
     }
 }
+// 128-bit vectorized fused residual add + RMSNorm for 16-byte aligned 4096-wide BF16 rows.
+template<int Width>
+__global__ void __launch_bounds__(256, 4) AddRMSNormVec8BF16(
+        __nv_bfloat16 *__restrict__ residual, const __nv_bfloat16 *__restrict__ input,
+        const float *__restrict__ weight, __nv_bfloat16 *__restrict__ output, float eps) {
+    static_assert(Width % (256 * 8) == 0, "Vec8 norm requires multiple of 2048 columns");
+    constexpr int Parts = Width / (256 * 8);
+    const int tid = threadIdx.x;
+    const size_t offset = (size_t)blockIdx.x * Width;
+    __shared__ float partial[8];
+    uint4 values[Parts];
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < Parts; ++j) {
+        const int col = (tid + j * 256) * 8;
+        uint4 a = *reinterpret_cast<const uint4 *>(residual + offset + col);
+        uint4 b = *reinterpret_cast<const uint4 *>(input + offset + col);
+        auto *ap = reinterpret_cast<__nv_bfloat162 *>(&a);
+        const auto *bp = reinterpret_cast<const __nv_bfloat162 *>(&b);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            ap[i] = __hadd2(ap[i], bp[i]);
+            float2 f = __bfloat1622float2(ap[i]);
+            sum += f.x * f.x + f.y * f.y;
+        }
+        values[j] = a;
+        *reinterpret_cast<uint4 *>(residual + offset + col) = a;
+    }
+    sum = WarpSum(sum);
+    if ((tid & 31) == 0) partial[tid >> 5] = sum;
+    __syncthreads();
+    const float inv = rsqrtf(WarpSum((tid & 31) < 8 ? partial[tid & 31] : 0.f) / Width + eps);
+#pragma unroll
+    for (int j = 0; j < Parts; ++j) {
+        const int col = (tid + j * 256) * 8;
+        float4 g0 = *reinterpret_cast<const float4 *>(weight + col);
+        float4 g1 = *reinterpret_cast<const float4 *>(weight + col + 4);
+        uint4 v = values[j];
+        auto *vp = reinterpret_cast<__nv_bfloat162 *>(&v);
+        const float2 w[4] = {{g0.x, g0.y}, {g0.z, g0.w}, {g1.x, g1.y}, {g1.z, g1.w}};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 x = __bfloat1622float2(vp[i]);
+            x = __bfloat1622float2(__floats2bfloat162_rn(x.x * inv, x.y * inv));
+            vp[i] = __floats2bfloat162_rn(x.x * w[i].x, x.y * w[i].y);
+        }
+        *reinterpret_cast<uint4 *>(output + offset + col) = v;
+    }
+}
+
 // Two adjacent columns per lane preserve the original 256-thread RMS
 // reduction while using vectorized 16-bit accesses and only one CTA barrier.
 template<typename T, bool Add>

@@ -125,6 +125,45 @@ __global__ void prepare(const __nv_bfloat16 *x,const int32_t *idx,const float *s
     prepareGroup(x,idx,score,qx,sf,qi,qs,live,group);
 }
 
+// One CTA packs one prefill row. Four lanes share a 32-value scale and
+// each lane reads 16 bytes of BF16 and writes eight adjacent FP8 bytes.
+struct alignas(16) PrefillValues { __nv_bfloat162 pairs[4]; };
+__global__ void preparePrefillRows(const PrefillValues *x, const int32_t *idx, const float *scores,
+        uint2 *qx, uint8_t *sf, int64_t *qi, float *qs, uint64_t *combineReady, int ranks) {
+    const int row = blockIdx.x;
+    if (row == 0 && threadIdx.x < ranks) combineReady[threadIdx.x] = 0;
+    if (threadIdx.x < K) {
+        const int slot = row * K + threadIdx.x;
+        qi[slot] = idx[slot];
+        qs[slot] = scores[slot];
+    }
+    for (int col = threadIdx.x; col < H / 8; col += blockDim.x) {
+        const int offset = row * (H / 8) + col;
+        const PrefillValues values = x[offset];
+        float2 pairs[4];
+        float amax = fabsf(__low2float(values.pairs[0]));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            pairs[i] = __bfloat1622float2(values.pairs[i]);
+            amax = fmaxf(amax, fmaxf(fabsf(pairs[i].x), fabsf(pairs[i].y)));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const uint32_t exp = dg::math::get_ue8m0_sf_exp(amax);
+        const float inverse = dg::math::get_ue8m0_sf_inv<float>(exp);
+        uint32_t packed[2];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float2 a = pairs[2 * i], b = pairs[2 * i + 1];
+            const uint32_t lo = __nv_fp8x2_e4m3(make_float2(a.x * inverse, a.y * inverse)).__x;
+            const uint32_t hi = __nv_fp8x2_e4m3(make_float2(b.x * inverse, b.y * inverse)).__x;
+            packed[i] = lo | (hi << 16);
+        }
+        qx[offset] = make_uint2(packed[0], packed[1]);
+        if ((col & 3) == 0) sf[offset / 4] = exp;
+    }
+}
+
 // Masked verification rows share one histogram tile per source rank.
 // Dispatch may inspect routes before other CTAs have published their payload.
 template<int R> struct VerifyInput {
@@ -154,11 +193,14 @@ template<int R, int Capacity, int BM> struct Geometry {
     // All decode tiles use one layout so small and large graphs can alternate.
     static constexpr int rows = Capacity == CAP && R == 8 ? EP8_CAP : Capacity;
     static constexpr int maxBlocks = (rows*R*K+BM-1)/BM + E/R;
+    static constexpr int liveBlocks = dg::sched::get_num_max_live_pool_blocks(maxBlocks, SMS, H, I);
+    // The large EP8 prefill tile uses a 16-slot ring (4096 rows of scales).
+    // Both projections reuse these slots as their expert blocks advance.
     static constexpr int ring = Capacity == CAP ? RING :
-        BM * dg::sched::get_num_max_live_pool_blocks(maxBlocks, SMS, H, I);
+        BM * (R == 8 && BM == 240 ? std::max(16, liveBlocks) : liveBlocks);
     static constexpr int sfRing = Capacity == CAP ? SFRING :
         dg::layout::get_num_sf_ring_tokens(ring,BM);
-    static_assert(ring % BM == 0 && ring / BM >= dg::sched::get_num_max_live_pool_blocks(maxBlocks, SMS, H, I));
+    static_assert(ring % BM == 0 && ring / BM >= liveBlocks);
     static_assert(sfRing >= dg::layout::get_num_sf_ring_tokens(ring, BM));
     static_assert(ring <= dg::layout::MegaMoESignals::kNumMaxRingBlocks * dg::layout::kMinCandidateBlockM);
     static dg::layout::MegaMoEBuffer buffer(void *p) { return {p,H,I,R,E,rows,K,ring,sfRing,true,0}; }
@@ -363,10 +405,21 @@ template<int R> struct Mega {
             auto addresses=l.peers;
             if (prefill) for (int r=0;r<R;++r) addresses[r]=reinterpret_cast<int64_t>(peers[r]);
             auto stream=cudaStreamPerThread;
-            if constexpr (!SingleVerify) prepare<<<rows ? (rows*H+127)/128 : 1,128,0,stream>>>((const __nv_bfloat16 *)x,idx,scores,
-                b.input_token_buffer.template get_base_ptr<uint8_t>(),b.input_sf_buffer.template get_base_ptr<uint8_t>(),
-                b.input_topk_idx_buffer.template get_base_ptr<int64_t>(),b.input_topk_weights_buffer.template get_base_ptr<float>(),rows,live,
-                b.workspace.signals->combine_ready_grid_idx,R);
+            if constexpr (!SingleVerify) {
+                auto *qx = b.input_token_buffer.template get_base_ptr<uint8_t>();
+                auto *scales = b.input_sf_buffer.template get_base_ptr<uint8_t>();
+                auto *ids = b.input_topk_idx_buffer.template get_base_ptr<int64_t>();
+                auto *weights = b.input_topk_weights_buffer.template get_base_ptr<float>();
+                auto *ready = b.workspace.signals->combine_ready_grid_idx;
+                if (prefill && !wide && rows >= 128 && uintptr_t(x) % alignof(PrefillValues) == 0) {
+                    preparePrefillRows<<<rows, 128, 0, stream>>>(static_cast<const PrefillValues *>(x), idx,
+                        scores, reinterpret_cast<uint2 *>(qx), scales, ids, weights, ready, R);
+                } else {
+                    prepare<<<rows ? (rows * H + 127) / 128 : 1, 128, 0, stream>>>(
+                        static_cast<const __nv_bfloat16 *>(x), idx, scores, qx, scales, ids, weights,
+                        rows, live, ready, R);
+                }
+            }
             cudaLaunchAttribute attrs[2]{};
             attrs[0].id=cudaLaunchAttributeClusterDimension; attrs[0].val.clusterDim={2,1,1};
             cudaLaunchConfig_t config{}; config.gridDim=dim3(SMS); config.blockDim=dim3(512);
