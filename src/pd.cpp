@@ -1058,6 +1058,33 @@ void PDRuntime::RunPrefill(basellm &model) {
         std::deque<Request> active, prepared;
         size_t preparedTokens = 0;
         std::weak_ptr<PrefillRequest> branchProducer;
+        unsigned bypassedRounds = 0;
+
+        // Move a runnable, fully restored continuation into the next dispatch
+        // position. Every preceding selected row stays at its original index.
+        bool PromoteShort(size_t pos, size_t budget) {
+            const auto ready = [&](const Request &r) {
+                return !r->restoring && r->media.empty() && !r->branchEnd &&
+                    r->context->pdCachedInputTokens > 0 &&
+                    r->context->preTokens == r->context->pdCachedInputTokens &&
+                    r->remaining <= budget;
+            };
+            auto head = active.begin() + pos;
+            if ((*head)->branchEnd || !(*head)->media.empty() || ready(*head)) return false;
+            auto next = std::find_if(head + 1, active.end(), ready);
+            if (next != active.end()) {
+                std::rotate(head, next, next + 1);
+                return true;
+            }
+            auto it = std::find_if(prepared.begin(), prepared.end(), ready);
+            if (it == prepared.end()) return false;
+            // The caller dispatches this entire row immediately. Do not evict
+            // an older active request or release its already-owned pages.
+            active.insert(head, *it);
+            preparedTokens -= (*it)->reservation;
+            prepared.erase(it);
+            return true;
+        }
     };
     const int groups = model.PDGroupCount();
     std::vector<RankQueue> ranks(groups);
@@ -1696,12 +1723,14 @@ void PDRuntime::RunPrefill(basellm &model) {
             }
             std::vector<Request> selected;
             std::vector<int> lengths, sequences(groups), tokens(groups);
+            std::vector<Request> bypassedHead(groups);
             int budget = batchTokens;
             while (budget > 0 && selected.size() < size_t(batchRequests)) {
                 int owner = -1;
                 for (int offset = 0; offset < groups; ++offset) {
                     const int g = (firstRank + offset) % groups;
-                    if (size_t(sequences[g]) >= ranks[g].active.size() || tokens[g] >= rankTokens) continue;
+                    if (sequences[g] >= rankRequests || size_t(sequences[g]) >= ranks[g].active.size() ||
+                        tokens[g] >= rankTokens) continue;
                     if (owner < 0) owner = g;
                     else if (model.prefillScheduling.balanceDP) {
                         if (tokens[g] < tokens[owner]) owner = g;
@@ -1710,8 +1739,24 @@ void PDRuntime::RunPrefill(basellm &model) {
                 }
                 if (owner < 0) break;
                 firstRank = (owner + 1) % groups;
-                const auto &request = ranks[owner].active[sequences[owner]];
-                if (!selected.empty() && (!request->media.empty() || !selected.front()->media.empty())) break;
+                auto &rank = ranks[owner];
+                const size_t pos = sequences[owner];
+                const auto head = rank.active[pos];
+                if (!selected.empty() && (!head->media.empty() || !selected.front()->media.empty())) break;
+                // Leave all remaining rank capacity available to ordinary work.
+                // Two consecutive bypasses of the FIFO head force its next turn.
+                if (residentPrefix && model.prefillScheduling.balanceDP && pos < 2 && rank.bypassedRounds < 2) {
+                    int available = std::min(budget, rankTokens - tokens[owner]);
+                    // A second promotion may fill slack but must not split a
+                    // previously fitting chunk or force it into another batch.
+                    if (pos == 1) {
+                        const int oldestChunk = std::min<size_t>(head->remaining, chunk);
+                        available -= oldestChunk;
+                    }
+                    const int limit = std::min({2048, chunk, available});
+                    if (limit > 0 && rank.PromoteShort(pos, limit) && !bypassedHead[owner]) bypassedHead[owner] = head;
+                }
+                const auto &request = rank.active[pos];
                 ++sequences[owner];
                 const int end = request->branchEnd ? request->branchEnd : int(request->input.size());
                 const int count = std::min({chunk, budget, rankTokens - tokens[owner],
@@ -1724,6 +1769,12 @@ void PDRuntime::RunPrefill(basellm &model) {
                 lengths.push_back(count);
                 tokens[owner] += count;
                 budget -= count;
+            }
+            for (int g = 0; g < groups; ++g) {
+                if (!sequences[g]) continue;
+                const auto &q = ranks[g].active;
+                const bool missed = size_t(sequences[g]) < q.size() && q[sequences[g]] == bypassedHead[g];
+                ranks[g].bypassedRounds = missed ? ranks[g].bypassedRounds + 1 : 0;
             }
             const int batch = selected.size();
             if (!batch) {
