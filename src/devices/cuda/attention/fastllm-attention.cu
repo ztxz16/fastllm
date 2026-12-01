@@ -1,4 +1,5 @@
 #include <type_traits>
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "fastllm-attention-common.cuh"
 
 #ifdef FASTLLM_ENABLE_FLASHINFER
@@ -1619,6 +1620,11 @@ __global__ void FastllmDFlashImplicitAttentionMaskKernel(
 
 #ifdef FASTLLM_ENABLE_FLASHINFER
 namespace fastllm_dflash_attention {
+static bool FusedAttentionEnabled() {
+    const char *setting = std::getenv("FASTLLM_DFLASH_ATTENTION");
+    return !setting || std::strcmp(setting, "1") == 0;
+}
+
 // Reuse FlashInfer's attention and split-KV merge kernels. DFlash is
 // bidirectional within the draft block; inactive draft
 // slots are masked, and each query has its own sliding-window boundary.
@@ -1652,8 +1658,9 @@ __global__ void ToHnd(const uint4 *input, uint4 *output, int heads, int queries)
 }
 
 // Saturate the device without growing the split-KV workspace with context.
-inline int SplitCount(int visibleKeys) {
-    return std::min(128, 1 + (visibleKeys - 1) / 128);
+__host__ __device__ inline int SplitCount(int visibleKeys) {
+    const int splits = 1 + (visibleKeys - 1) / 128;
+    return splits < 128 ? splits : 128;
 }
 
 template <int TileQ = 64>
@@ -1717,6 +1724,8 @@ inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, h
 } // namespace fastllm_dflash_attention
 #endif
 
+#include "fastllm-dflash-graph.cuh"
+
 bool FastllmCudaDFlashAttention(
         const fastllm::Data &q, const fastllm::Data &k,
         const fastllm::Data &v, fastllm::Data &output,
@@ -1770,9 +1779,7 @@ bool FastllmCudaDFlashAttention(
 #ifdef FASTLLM_ENABLE_FLASHINFER
     const auto capability = flashinfer::GetCudaComputeCapability();
     const bool isSm75 = capability.first == 7 && capability.second == 5;
-    const char *attentionFlag = std::getenv("FASTLLM_DFLASH_ATTENTION");
-    const bool useFusedAttention = attentionFlag ?
-        std::strcmp(attentionFlag, "1") == 0 : (isSm75 || capability.first >= 8);
+    const bool useFusedAttention = fastllm_dflash_attention::FusedAttentionEnabled();
     const bool useSm75Tile = isSm75 && useFusedAttention;
     const bool useSm80Tile = capability.first >= 8 && useFusedAttention;
     // One switch controls both tiles: 0 restores cuBLAS, 1 opts in on

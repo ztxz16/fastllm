@@ -5,6 +5,7 @@
 #ifndef FASTLLM_QWEN3_5_H
 #define FASTLLM_QWEN3_5_H
 #include "basellm.h"
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "cmath"
 #include "utils/persistent_worker_group.h"
 #include "utils/image_embedding_cache.h"
@@ -23,6 +24,8 @@ namespace fastllm {
     class CudaWorkspace;
     int Qwen35ConfiguredMtpDrafts();
     int Qwen35MtpProfileInterval();
+    struct Qwen35DFlashDeviceProposal;
+    struct Qwen35DFlashBatchReadback;
     struct Qwen35VisionTPState;
     struct Qwen35DFlashTpMlpWorkspace;
 
@@ -295,6 +298,9 @@ namespace fastllm {
                                     const Data &value, int device) const;
         bool SnapshotMtpPagedCache(const MtpKvCache &cache, Data &key, Data &value) const;
         struct DFlashContext {
+            std::shared_ptr<Qwen35DFlashDeviceProposal> deviceProposal;
+            std::shared_ptr<Qwen35DFlashBatchReadback> batchReadback;
+            int readbackRow = 0;
             int committedTokens = 0;
             std::vector <std::pair <Data, Data> > draftKeyValues;
             std::vector <int> proposalTokens;
@@ -329,10 +335,19 @@ namespace fastllm {
         // recurrent matrix per candidate token. Entries are rank-local and
         // prepared before TP workers run; workers never mutate the map itself.
         struct DFlashLinearReplay {
+            FastllmDFlashRestoreBindings restoreBindings;
             Data input, conv, ba;
-            // Eager verification writes these owned scratch states, then swaps
+            // Verification writes these owned scratch states, then swaps
             // their buffers with the live states. Scratch retains the originals.
             std::vector<Data*> stateOutputs;
+            // Per rank and per live batch slot. The recurrent allocation can
+            // alternate between two owned buffers after a verification.
+            struct Placement {
+                const Data *owner = nullptr;
+                long long uid = 0;
+                void *last = nullptr, *previous = nullptr;
+            };
+            std::vector<std::pair<Placement, Placement>> placements;
             bool statesExchanged = false;
             Data *norm = nullptr, *aLog = nullptr, *dtBias = nullptr;
             int keyHeads = 0, valueHeads = 0;
@@ -548,11 +563,17 @@ namespace fastllm {
         void PrepareDFlashRotary(int device);
         void AppendDFlashTargetHidden(int device, int tokens,
                                       DFlashContext &context);
+        bool GatherDFlashAcceptedHidden(int device, const std::vector<int> &offsets,
+                const std::vector<int> &lengths, const std::vector<DFlashContext*> &contexts,
+                Data &packet, Data &combined);
+        void AppendDFlashAcceptedBatch(int device, const std::vector<int> &lengths,
+                const std::vector<DFlashContext*> &contexts, Data &packet, Data &combined);
+        void FinishDFlashAppend(DFlashContext &context, int tokens);
         std::vector<int> RunDFlashDraft(int device,
                                        const std::vector<int> &devices,
                                        int anchorToken,
                                        const GenerationConfig &generationConfig,
-                                       DFlashContext &context);
+                                       DFlashContext &context, bool allowDeviceProposal = false);
         std::vector<std::vector<int> > RunDFlashDraftBatch(
                 int device, const std::vector<int> &devices,
                 const std::vector<int> &anchorTokens,
@@ -615,7 +636,7 @@ namespace fastllm {
                 const std::vector <GenerationConfig> &generationConfigs,
                 std::vector <std::vector <int> > &acceptedTokens,
                 std::vector <std::vector <int> > &nextInputTokens,
-                std::vector <int> &keptInputLens);
+                std::vector <int> &keptInputLens, bool allowDeviceProposal = false);
         std::vector <int> Qwen35ForwardMultimodal(
                 ResponseContext *context,
                 const Data &inputIds,

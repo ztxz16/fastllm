@@ -1,4 +1,6 @@
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include "devices/cuda/fastllm-dflash-graph.h"
 #define FASTLLM_CUDA_NO_MALLOC_CHECK_MACRO
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda.cuh"
@@ -8,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -115,6 +118,116 @@ static void runCase(int queries,int cached,int runtime,int window,int group,int 
     }
 }
 
+// One executable must follow both a resized request and a different request.
+static void testDynamicGraph(int device) {
+    constexpr int heads=8, kvHeads=2, rows=8, window=2048, active=6;
+    if (!FastllmCudaDFlashGraphAttentionSupported(heads,kvHeads,rows,window)) return;
+    const float scale=1.f/std::sqrt(128.f);
+    Data q(FLOAT16), pk(FLOAT16), pv(FLOAT16), output(BFLOAT16), scratch(INT8), view(INT8);
+    init(q,heads,rows,rows,device,qvalue);
+    init(pk,kvHeads,rows,rows,device,kvalue);
+    init(pv,kvHeads,rows,rows,device,vvalue);
+    for (auto *d : {&view,&scratch,&output}) {d->dataDevice=CUDA;d->dataDeviceIds={device};}
+    view.Resize({(int)sizeof(FastllmDFlashKvView)});view.Allocate(false);
+    auto launch=[&] { FastllmCudaDFlashGraphAttention(q,pk,pv,
+        static_cast<const FastllmDFlashKvView*>(view.cudaData),scratch,output,active,window,scale); };
+    cudaGraph_t graph; cudaGraphExec_t exec;
+    std::vector<std::unique_ptr<Data>> live;
+    for (int cached : {1,127,128,519,520,2047,2600,35}) {
+        const int keys=cached+rows;
+        auto &k=*live.emplace_back(new Data(FLOAT16));
+        auto &v=*live.emplace_back(new Data(FLOAT16));
+        init(k,kvHeads,keys,keys+17,device,[&](int h,int t,int d){return kvalue(h,t<cached?t:t-cached,d);});
+        init(v,kvHeads,keys,keys+33,device,[&](int h,int t,int d){return vvalue(h,t<cached?t:t-cached,d);});
+        FastllmDFlashKvView meta{k.cudaData,v.cudaData,(int)k.strides[0],(int)v.strides[0],cached};
+        CUDA(cudaMemcpy(view.cudaData,&meta,sizeof(meta),cudaMemcpyHostToDevice));
+        Data ref(FLOAT16);ref.dataDevice=CUDA;ref.dataDeviceIds={device};ref.Resize({heads,rows,128});ref.Allocate();
+        CHECK(FastllmCudaDFlashAttention(q,k,v,ref,heads/kvHeads,scale,active,window));
+        auto expected=read(ref);
+        // Poison the proposal slots: replay must append K and V to the current address.
+        for (Data *d : {&k,&v}) for(int h=0;h<kvHeads;++h)
+            CUDA(cudaMemsetAsync(static_cast<uint16_t*>(d->cudaData)+h*d->strides[0]+cached*128,0xff,
+                                 rows*128*2,cudaStreamPerThread));
+        if (cached==1) {
+            launch();CUDA(cudaDeviceSynchronize());
+            CUDA(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal));
+            launch();CUDA(cudaStreamEndCapture(cudaStreamPerThread,&graph));
+            CUDA(cudaGraphInstantiateWithFlags(&exec,graph,0));
+        }
+        CUDA(cudaGraphLaunch(exec,cudaStreamPerThread));
+        std::vector<__nv_bfloat16> got(heads*rows*128);
+        FastllmCudaCopyFromDeviceToHost(got.data(),output.cudaData,got.size()*2);
+        for(int t=0;t<rows;++t) for(int h=0;h<heads;++h) for(int d=0;d<128;++d) {
+            float a=float(got[(t*heads+h)*128+d]),b=float(__float2bfloat16(expected[(h*rows+t)*128+d]));
+            CHECK(std::abs(a-b)<=1.e-4f+std::abs(b)*0.008f);
+        }
+    }
+    CUDA(cudaGraphExecDestroy(exec));CUDA(cudaGraphDestroy(graph));
+    puts("PASS single DFlash attention graph across growth, trim, address and request changes");
+}
+
+// Use independent single-request attention as the reference. Change all three
+// cache addresses and lengths between replays, including different split counts.
+static void testBatchedProposalGraph(int device) {
+    constexpr int batch = 3, rows = 8, heads = 8, kvHeads = 2, window = 2048;
+    if (!FastllmCudaDFlashGraphAttentionSupported(heads, kvHeads, rows, window)) return;
+    const float scale = 1.f / std::sqrt(128.f);
+    Data q(FLOAT16), k(FLOAT16), v(FLOAT16), meta(INT8), scratch(INT8), out(BFLOAT16);
+    init(q, heads, batch * rows, batch * rows, device, qvalue);
+    init(k, kvHeads, batch * rows, batch * rows, device, kvalue);
+    init(v, kvHeads, batch * rows, batch * rows, device, vvalue);
+    for (Data *d : {&meta, &scratch, &out}) { d->dataDevice = CUDA; d->dataDeviceIds = {device}; }
+    meta.Resize({batch * int(sizeof(FastllmDFlashKvView))});
+    meta.Allocate(false);
+    auto run = [&] {
+        FastllmCudaDFlashGraphAttention(q, k, v, (const FastllmDFlashKvView *)meta.cudaData,
+                                        scratch, out, rows, window, scale, batch);
+    };
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    for (int pass = 0; pass < 2; ++pass) {
+        const int lengths[] = {127, 520, 2090};
+        std::vector<std::unique_ptr<Data>> caches;
+        std::vector<FastllmDFlashKvView> views;
+        std::vector<std::vector<float>> expected;
+        for (int b = 0; b < batch; ++b) {
+            int n = lengths[(b + pass) % batch];
+            Data query(FLOAT16), reference(FLOAT16);
+            init(query, heads, rows, rows, device, [&](int h,int t,int d){return qvalue(h,b*rows+t,d);});
+            auto &key = *caches.emplace_back(new Data(FLOAT16));
+            auto &value = *caches.emplace_back(new Data(FLOAT16));
+            auto position = [&](int t){return t < n ? t + 13*b : b*rows + t-n;};
+            init(key, kvHeads, n+rows, n+rows+5, device, [&](int h,int t,int d){return kvalue(h,position(t),d);});
+            init(value, kvHeads, n+rows, n+rows+11, device, [&](int h,int t,int d){return vvalue(h,position(t),d);});
+            reference.dataDevice=CUDA; reference.dataDeviceIds={device};
+            reference.Resize({heads,rows,128}); reference.Allocate(false);
+            CHECK(FastllmCudaDFlashAttention(query,key,value,reference,heads/kvHeads,scale,rows,window));
+            expected.push_back(read(reference));
+            views.push_back({key.cudaData,value.cudaData,int(key.strides[0]),int(value.strides[0]),n});
+            for (Data *cache : {&key,&value}) for (int h=0; h<kvHeads; ++h)
+                CUDA(cudaMemsetAsync((half*)cache->cudaData + h*cache->strides[0]+n*128,
+                                     0xff,rows*128*sizeof(half),cudaStreamPerThread));
+        }
+        CUDA(cudaMemcpy(meta.cudaData,views.data(),views.size()*sizeof(views[0]),cudaMemcpyHostToDevice));
+        if (pass == 0) {
+            run(); CUDA(cudaDeviceSynchronize());
+            CUDA(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal));
+            run(); CUDA(cudaStreamEndCapture(cudaStreamPerThread,&graph));
+            CUDA(cudaGraphInstantiateWithFlags(&exec,graph,0));
+        }
+        CUDA(cudaGraphLaunch(exec,cudaStreamPerThread));
+        std::vector<__nv_bfloat16> got(batch*rows*heads*128);
+        FastllmCudaCopyFromDeviceToHost(got.data(),out.cudaData,got.size()*sizeof(got[0]));
+        for (int b=0;b<batch;++b) for (int t=0;t<rows;++t) for (int h=0;h<heads;++h) for (int d=0;d<128;++d) {
+            float actual=float(got[((b*rows+t)*heads+h)*128+d]);
+            float ref=float(__float2bfloat16(expected[b][(h*rows+t)*128+d]));
+            CHECK(std::abs(actual-ref) <= 1.e-4f + std::abs(ref)*0.008f);
+        }
+    }
+    CUDA(cudaGraphExecDestroy(exec)); CUDA(cudaGraphDestroy(graph));
+    puts("PASS batched DFlash proposal graph with changing request caches");
+}
+
 int main(int argc,char **argv) {
     try {
         int count = 0;
@@ -122,6 +235,8 @@ int main(int argc,char **argv) {
         int device=argc>1?std::atoi(argv[1]):0;CUDA(cudaSetDevice(device));
         cudaDeviceProp prop;CUDA(cudaGetDeviceProperties(&prop,device));
         if(!((prop.major==7 && prop.minor==5) || prop.major>=8)) return 77;
+        testBatchedProposalGraph(device);
+        testDynamicGraph(device);
         // Capacity padding poisons all unused slots. These cases cover growing
         // caches, window crossing, and rollback represented by partial blocks.
         for(int q:{1,2,3,4,5,6,7,8,16}) for(int cached:{0,1,127,128,129,2047,2048,2177})

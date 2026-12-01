@@ -2137,14 +2137,18 @@ cudaError_t RadixTopKRaggedTransformMultiCTA(DType* input, IdType* output_indice
  * \param row_states_buffer Buffer for inter-CTA synchronization
  * \param stream CUDA stream
  */
-template <typename DType, typename IdType, int DETERMINISTIC_POLICY = -1>
+template <typename DType, typename IdType, int DETERMINISTIC_POLICY = -1,
+          typename PartitionType = DType>
 cudaError_t RadixTopKMultiCTA(DType* input, IdType* output_indices, DType* output_values,
                               IdType* top_k_arr, uint32_t batch_size, uint32_t top_k_val,
                               uint32_t vocab_size, RadixRowState* row_states_buffer,
                               bool deterministic, cudaStream_t stream = 0) {
   using OrderedType = typename RadixTopKTraits<DType>::OrderedType;
   constexpr uint32_t BLOCK_THREADS = 1024;
-  const uint32_t vec_size = std::gcd(16 / sizeof(DType), vocab_size);
+  // Deterministic collection breaks cutoff ties in CTA partition order.
+  // Narrow logits can retain the partitioning of their widened equivalent.
+  static_assert(sizeof(PartitionType) >= sizeof(DType));
+  const uint32_t vec_size = std::gcd(16 / sizeof(PartitionType), vocab_size);
 
   int device;
   FLASHINFER_CUDA_CALL(cudaGetDevice(&device));
@@ -2164,7 +2168,7 @@ cudaError_t RadixTopKMultiCTA(DType* input, IdType* output_indices, DType* outpu
     return cudaErrorInvalidValue;
   }
 
-  uint32_t max_chunk_elements = available_for_ordered / sizeof(OrderedType);
+  uint32_t max_chunk_elements = available_for_ordered / sizeof(PartitionType);
   max_chunk_elements = round_down(max_chunk_elements, vec_size);
   const uint32_t min_chunk_size = vec_size * BLOCK_THREADS;
   max_chunk_elements = std::max(max_chunk_elements, min_chunk_size);

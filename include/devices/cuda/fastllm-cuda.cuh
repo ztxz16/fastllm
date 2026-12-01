@@ -540,6 +540,7 @@ bool FastllmCudaExpandPackedBf16Slices(const FastllmCudaPackedBf16Slice *slices,
                                        int count, int rowStride);
 
 void *FastllmCudaHostMalloc(size_t size);
+void *FastllmCudaTryHostMalloc(size_t size);
 void FastllmCudaHostFree(void *ptr);
 void FastllmCudaHostFreeSafe(void *ptr);
 bool FastllmCudaHostRegister(void *ptr, size_t size);
@@ -1991,7 +1992,27 @@ bool FastllmCudaDFlashRejectionSampling(
                                   int *acceptedDraftTokens,
                                   int batch, int draftTokens,
                                   int selectorTopK, int vocabSize);
+bool FastllmCudaDFlashRejectionSamplingWithProposal(
+                                  float *logits,
+                                  const float *temperatures,
+                                  const int *topKArr,
+                                  const float *topPArr,
+                                  const int *draftTokenIds,
+                                  const int *draftCandidateIds,
+                                  const float *draftCandidateProbs,
+                                  int *outputTokenIds,
+                                  int *acceptedDraftTokens,
+                                  int batch, int draftTokens,
+                                  int selectorTopK, int vocabSize, bool deviceProposal);
 bool FastllmCudaDFlashDynamicConv(
+                                  const fastllm::Data &source,
+                                  const fastllm::Data &dynamicProjection,
+                                  const fastllm::Data &baseKernel,
+                                  fastllm::Data &output,
+                                  int side, int blockSize,
+                                  int hiddenSize, int groupSize,
+                                  int kernelSize);
+bool FastllmCudaDFlashDynamicConvAdd(
                                   const fastllm::Data &source,
                                   const fastllm::Data &dynamicProjection,
                                   const fastllm::Data &baseKernel,

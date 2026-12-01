@@ -1,0 +1,119 @@
+// Fixed graph topology over FlashInfer's DFlash prefill math. Only the active
+// splits execute. Both the cache address and logical length are replay inputs.
+#ifdef FASTLLM_ENABLE_FLASHINFER
+namespace fastllm_dflash_attention {
+__global__ void WriteProposalKv(const uint4 *k, const uint4 *v, const FastllmDFlashKvView *cache,
+                                int rows, int kvHeads) {
+    int i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= rows * kvHeads * 16) return;
+    const int request = blockIdx.y;
+    const auto view = cache[request];
+    int head = i / (rows * 16), offset = view.tokens * 16 + i % (rows * 16);
+    static_cast<uint4 *>(view.key)[size_t(head) * (view.keyStride / 8) + offset] = k[(size_t(head) * gridDim.y + request) * rows * 16 + i % (rows * 16)];
+    static_cast<uint4 *>(view.value)[size_t(head) * (view.valueStride / 8) + offset] = v[(size_t(head) * gridDim.y + request) * rows * 16 + i % (rows * 16)];
+}
+
+using GraphTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kCustom, 64, 1, 2, 8, 8,
+            4, 1, flashinfer::PosEncodingMode::kNone, half, half, half, float, int, Attention<false>>;
+
+__global__ __launch_bounds__(GraphTraits::NUM_THREADS) void GraphAttention(
+        Params p, const FastllmDFlashKvView *cache, int maxStates) {
+    const int request = blockIdx.x;
+    const auto view = cache[request];
+    p.q += size_t(request) * p.qo_len * 128;
+    p.o += size_t(request) * maxStates * 128;
+    p.lse += size_t(request) * maxStates;
+    const int trim = max(0, view.tokens - p.slidingWindow + 1);
+    p.kv_len = view.tokens - trim + p.qo_len;
+    const int splits = SplitCount(p.kv_len);
+    if (blockIdx.y >= splits) return;
+    p.partition_kv = splits > 1;
+    if (splits == 1) p.lse = nullptr;
+    p.k = static_cast<half *>(view.key) + trim * 128;
+    p.v = static_cast<half *>(view.value) + trim * 128;
+    p.k_stride_h = view.keyStride;
+    p.v_stride_h = view.valueStride;
+    extern __shared__ uint8_t smem[];
+    auto &shared = *reinterpret_cast<GraphTraits::SharedStorageSingle *>(smem);
+    flashinfer::SinglePrefillWithKVCacheDevice<GraphTraits>(p, shared, threadIdx, 0,
+                                blockIdx.y, blockIdx.z, splits, gridDim.z);
+}
+
+// Merge in FlashInfer's order and retain the FP16 -> BF16 rounding boundary
+// of the O projection. The projection consumes token-major rows.
+__global__ void MergeDraftRows(const half *partials, const float *lse, __nv_bfloat16 *out,
+        const FastllmDFlashKvView *cache, int heads, int rows, int window, int maxStates) {
+    const int request = blockIdx.z;
+    partials += size_t(request) * maxStates * 128;
+    lse += size_t(request) * maxStates;
+    out += size_t(request) * rows * heads * 128;
+    const int splits = SplitCount(min(cache[request].tokens, window - 1) + rows);
+    const int head = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
+    flashinfer::vec_t<float, 4> value;
+    if (splits == 1) {
+        value.cast_load(partials + (row * heads + head) * 128 + lane * 4);
+    } else {
+        flashinfer::state_t<4> state;
+        for (int split = 0; split < splits; ++split) {
+            int i = (row * splits + split) * heads + head;
+            value.cast_load(partials + i * 128 + lane * 4);
+            state.merge(value, lse[i], 1.f);
+        }
+        state.normalize();
+        value = state.o;
+    }
+    flashinfer::vec_t<__nv_bfloat16, 4> rounded;
+    for (int d = 0; d < 4; ++d)
+        rounded[d] = __float2bfloat16_rn(__half2float(__float2half_rn(value[d])));
+    rounded.store(out + (row * heads + head) * 128 + lane * 4);
+}
+} // namespace fastllm_dflash_attention
+#endif
+
+bool FastllmCudaDFlashGraphAttentionSupported(int heads, int kvHeads, int rows, int window) {
+#ifdef FASTLLM_ENABLE_FLASHINFER
+    return fastllm_dflash_attention::FusedAttentionEnabled() &&
+           rows > 0 && rows <= 16 && kvHeads > 0 && kvHeads <= 65535 && heads % kvHeads == 0 &&
+           heads > 0 && heads / kvHeads <= 64 / rows && window >= rows &&
+           window <= INT_MAX - rows && int64_t(rows) * heads *
+               fastllm_dflash_attention::SplitCount(window - 1 + rows) * 260 <= INT_MAX &&
+           FastllmCudaRuntimeArch() >= 80 && FastllmCudaFlashInferSupported();
+#else
+    return false;
+#endif
+}
+
+void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data &k,
+        const fastllm::Data &v, const FastllmDFlashKvView *cache, fastllm::Data &scratch,
+        fastllm::Data &output, int activeRows, int window, float scale, int batch) {
+#ifdef FASTLLM_ENABLE_FLASHINFER
+    using namespace fastllm_dflash_attention;
+    const int rows = q.dims[1] / batch, heads = q.dims[0], kvHeads = k.dims[0];
+    const int maxSplits = SplitCount(window - 1 + rows);
+    const int states = rows * heads * maxSplits;
+    scratch.dataType = fastllm::INT8;
+    scratch.Resize({batch, states * (128 * int(sizeof(half)) + int(sizeof(float)))});
+    scratch.Allocate(false);
+    auto *partials = static_cast<half *>(scratch.cudaData);
+    auto *lse = reinterpret_cast<float *>(partials + size_t(batch) * states * 128);
+    output.dataType = fastllm::BFLOAT16;
+    output.Resize({1, batch * rows, heads * 128});
+    output.Allocate(false);
+    Params params;
+    static_cast<flashinfer::SinglePrefillParams<half, half, half> &>(params) =
+        flashinfer::SinglePrefillParams<half, half, half>(
+            static_cast<half *>(q.cudaData), nullptr, nullptr, nullptr, partials, lse, nullptr,
+            heads, kvHeads, rows, rows, 128, q.dims[1] * 128, 128, 0, 128, window - 1, 0, scale, 1, 10000);
+    params.runtimeBlockSize = activeRows;
+    params.slidingWindow = window;
+    WriteProposalKv<<<dim3((rows * kvHeads * 16 + 127) / 128, batch), 128, 0, cudaStreamPerThread>>>(
+        static_cast<const uint4 *>(k.cudaData), static_cast<const uint4 *>(v.cudaData), cache, rows, kvHeads);
+    GraphAttention<<<dim3(batch, maxSplits, kvHeads), dim3(32, 4, 1),
+        sizeof(GraphTraits::SharedStorageSingle), cudaStreamPerThread>>>(params, cache, states);
+    MergeDraftRows<<<dim3(heads, rows, batch), 32, 0, cudaStreamPerThread>>>(
+        partials, lse, static_cast<__nv_bfloat16 *>(output.cudaData), cache, heads, rows, window, states);
+    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DFlash graph attention launch failed");
+#else
+    throw std::runtime_error("DFlash graph attention requires FlashInfer");
+#endif
+}
