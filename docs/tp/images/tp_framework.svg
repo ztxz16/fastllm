@@ -1,0 +1,223 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1760" height="1570" viewBox="0 0 1760 1570" role="img" aria-labelledby="title desc">
+<title id="title">FastLLM TP 框架：四张 GPU 共同计算一个模型副本</title>
+<desc id="desc">以普通进程 TP 的稠密 Qwen3 为例，Python 服务经 Unix socket 调用 C++ 协调器，协调器管理四个 GPU worker。每个 rank 计算本地 QKV、Attention、O 投影及 MLP 分片，每层做两次 AllReduce；KV 按本地头保存。词表分片 logits 回到协调器拼接并在 CPU 采样。右侧说明线程后端、切分规则与适用边界。</desc>
+<defs>
+  <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/></marker>
+  <marker id="green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#16846b"/></marker>
+  <style>
+    text { font-family: "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif; fill: #172e46; }
+    .title { font-size: 40px; font-weight: 700; }
+    .subtitle { font-size: 21px; fill: #53677c; }
+    .section { font-size: 24px; font-weight: 700; }
+    .label { font-size: 21px; font-weight: 600; }
+    .body { font-size: 19px; }
+    .small { font-size: 17px; fill: #53677c; }
+    .tiny { font-size: 16px; fill: #53677c; }
+    .flow { fill: none; stroke: #64748b; stroke-width: 2; marker-end: url(#arrow); }
+    .result { fill: none; stroke: #16846b; stroke-width: 2.5; marker-end: url(#green); }
+  </style>
+</defs>
+<rect x="0" y="0" width="1760" height="1570" rx="0" fill="#f5f8fc" stroke="#f5f8fc" />
+<rect x="48" y="44" width="7" height="87" rx="3" fill="#167eac" stroke="#167eac" />
+<text x="76" y="83" class="title" text-anchor="start">TP 框架｜多卡共同计算一个模型副本</text>
+<text x="76" y="121" class="subtitle" text-anchor="start">Tensor Parallel · 主图：普通进程 TP / 稠密 Qwen3 / DP=1、TP=4（示意）</text>
+<text x="64" y="174" class="section" text-anchor="start">01  请求入口与原生控制</text>
+<rect x="64" y="195" width="1136" height="66" rx="12" fill="#edf4ff" stroke="#b9cee9" />
+<text x="632.0" y="223.0" class="label" text-anchor="middle">服务入口 / 模型工厂 / Tokenizer</text>
+<text x="632.0" y="250.0" class="small" text-anchor="middle">Python · 选择 process 后端，配置设备与请求参数</text>
+<path d="M 632 261 V 286" class="flow"/>
+<rect x="64" y="288" width="1136" height="68" rx="12" fill="#edf4ff" stroke="#b9cee9" />
+<text x="632.0" y="317.0" class="label" text-anchor="middle">常驻进程会话</text>
+<text x="632.0" y="344.0" class="small" text-anchor="middle">Python · 经 Unix socket 传递请求、取消、Token 与状态</text>
+<path d="M 632 356 V 381" class="flow"/>
+<rect x="64" y="383" width="1136" height="84" rx="12" fill="#eaf1f7" stroke="#b9cadb" />
+<text x="632.0" y="420.0" class="label" text-anchor="middle">C++ 原生协调器</text>
+<text x="632.0" y="447.0" class="small" text-anchor="middle">Prefill / Decode 生成循环 · 拼接词表 logits · CPU 采样 · worker 生命周期</text>
+<path d="M 632 467 V 495 H 197 V 533" class="flow"/>
+<path d="M 632 495 H 487 V 533" class="flow"/>
+<path d="M 632 495 H 777 V 533" class="flow"/>
+<path d="M 632 495 H 1067 V 533" class="flow"/>
+<text x="648" y="489" class="tiny" text-anchor="start">同一请求、同一生成步 → 所有 rank（Unix socket）</text>
+<rect x="64" y="535" width="266" height="810" rx="14" fill="#ffffff" stroke="#bdd0e1" />
+<rect x="64" y="535" width="266" height="55" rx="12" fill="#e7f0fa" stroke="#bdd0e1" />
+<text x="197.0" y="569.5" class="label" text-anchor="middle">Worker 0  /  GPU 0</text>
+<text x="197" y="615" class="small" text-anchor="middle">rank 0 · C++ / CUDA C++</text>
+<rect x="76" y="632" width="242" height="56" rx="12" fill="#ffffff" stroke="#d6e0eb" />
+<text x="197.0" y="655.0" class="label" text-anchor="middle">Embedding</text>
+<text x="197.0" y="682.0" class="small" text-anchor="middle">输入 Token / 隐藏状态相同</text>
+<path d="M 197 688 V 730" class="flow"/>
+<rect x="76" y="732" width="242" height="56" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="197.0" y="755.0" class="label" text-anchor="middle">Norm → QKV 分片</text>
+<text x="197.0" y="782.0" class="small" text-anchor="middle">按 Q / KV 头分配</text>
+<path d="M 197 788 V 808" class="flow"/>
+<rect x="76" y="810" width="242" height="62" rx="12" fill="#eef8f5" stroke="#a4d2c2" />
+<text x="197.0" y="836.0" class="label" text-anchor="middle">本地 Attention</text>
+<text x="197.0" y="863.0" class="small" text-anchor="middle">+ 本地 KV（按头持有）</text>
+<path d="M 197 872 V 892" class="flow"/>
+<rect x="76" y="894" width="242" height="52" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="197.0" y="927.0" class="label" text-anchor="middle">O 投影 → 局部贡献</text>
+<path d="M 197 946 V 964" class="flow"/>
+<path d="M 197 1024 V 1044" class="flow"/>
+<rect x="76" y="1046" width="242" height="56" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="197.0" y="1069.0" class="label" text-anchor="middle">Norm → Gate / Up</text>
+<text x="197.0" y="1096.0" class="small" text-anchor="middle">中间维分片 → SwiGLU</text>
+<path d="M 197 1102 V 1122" class="flow"/>
+<rect x="76" y="1124" width="242" height="52" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="197.0" y="1157.0" class="label" text-anchor="middle">Down → 局部贡献</text>
+<path d="M 197 1176 V 1194" class="flow"/>
+<path d="M 197 1254 V 1280" class="flow"/>
+<rect x="76" y="1282" width="242" height="50" rx="12" fill="#eef8f5" stroke="#a4d2c2" />
+<text x="197.0" y="1314.0" class="label" text-anchor="middle">最终 Norm / 词表分片</text>
+<path d="M 197 1332 V 1365" class="result"/>
+<rect x="354" y="535" width="266" height="810" rx="14" fill="#ffffff" stroke="#bdd0e1" />
+<rect x="354" y="535" width="266" height="55" rx="12" fill="#e7f0fa" stroke="#bdd0e1" />
+<text x="487.0" y="569.5" class="label" text-anchor="middle">Worker 1  /  GPU 1</text>
+<text x="487" y="615" class="small" text-anchor="middle">rank 1 · C++ / CUDA C++</text>
+<rect x="366" y="632" width="242" height="56" rx="12" fill="#ffffff" stroke="#d6e0eb" />
+<text x="487.0" y="655.0" class="label" text-anchor="middle">Embedding</text>
+<text x="487.0" y="682.0" class="small" text-anchor="middle">输入 Token / 隐藏状态相同</text>
+<path d="M 487 688 V 730" class="flow"/>
+<rect x="366" y="732" width="242" height="56" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="487.0" y="755.0" class="label" text-anchor="middle">Norm → QKV 分片</text>
+<text x="487.0" y="782.0" class="small" text-anchor="middle">按 Q / KV 头分配</text>
+<path d="M 487 788 V 808" class="flow"/>
+<rect x="366" y="810" width="242" height="62" rx="12" fill="#eef8f5" stroke="#a4d2c2" />
+<text x="487.0" y="836.0" class="label" text-anchor="middle">本地 Attention</text>
+<text x="487.0" y="863.0" class="small" text-anchor="middle">+ 本地 KV（按头持有）</text>
+<path d="M 487 872 V 892" class="flow"/>
+<rect x="366" y="894" width="242" height="52" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="487.0" y="927.0" class="label" text-anchor="middle">O 投影 → 局部贡献</text>
+<path d="M 487 946 V 964" class="flow"/>
+<path d="M 487 1024 V 1044" class="flow"/>
+<rect x="366" y="1046" width="242" height="56" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="487.0" y="1069.0" class="label" text-anchor="middle">Norm → Gate / Up</text>
+<text x="487.0" y="1096.0" class="small" text-anchor="middle">中间维分片 → SwiGLU</text>
+<path d="M 487 1102 V 1122" class="flow"/>
+<rect x="366" y="1124" width="242" height="52" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="487.0" y="1157.0" class="label" text-anchor="middle">Down → 局部贡献</text>
+<path d="M 487 1176 V 1194" class="flow"/>
+<path d="M 487 1254 V 1280" class="flow"/>
+<rect x="366" y="1282" width="242" height="50" rx="12" fill="#eef8f5" stroke="#a4d2c2" />
+<text x="487.0" y="1314.0" class="label" text-anchor="middle">最终 Norm / 词表分片</text>
+<path d="M 487 1332 V 1365" class="result"/>
+<rect x="644" y="535" width="266" height="810" rx="14" fill="#ffffff" stroke="#bdd0e1" />
+<rect x="644" y="535" width="266" height="55" rx="12" fill="#e7f0fa" stroke="#bdd0e1" />
+<text x="777.0" y="569.5" class="label" text-anchor="middle">Worker 2  /  GPU 2</text>
+<text x="777" y="615" class="small" text-anchor="middle">rank 2 · C++ / CUDA C++</text>
+<rect x="656" y="632" width="242" height="56" rx="12" fill="#ffffff" stroke="#d6e0eb" />
+<text x="777.0" y="655.0" class="label" text-anchor="middle">Embedding</text>
+<text x="777.0" y="682.0" class="small" text-anchor="middle">输入 Token / 隐藏状态相同</text>
+<path d="M 777 688 V 730" class="flow"/>
+<rect x="656" y="732" width="242" height="56" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="777.0" y="755.0" class="label" text-anchor="middle">Norm → QKV 分片</text>
+<text x="777.0" y="782.0" class="small" text-anchor="middle">按 Q / KV 头分配</text>
+<path d="M 777 788 V 808" class="flow"/>
+<rect x="656" y="810" width="242" height="62" rx="12" fill="#eef8f5" stroke="#a4d2c2" />
+<text x="777.0" y="836.0" class="label" text-anchor="middle">本地 Attention</text>
+<text x="777.0" y="863.0" class="small" text-anchor="middle">+ 本地 KV（按头持有）</text>
+<path d="M 777 872 V 892" class="flow"/>
+<rect x="656" y="894" width="242" height="52" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="777.0" y="927.0" class="label" text-anchor="middle">O 投影 → 局部贡献</text>
+<path d="M 777 946 V 964" class="flow"/>
+<path d="M 777 1024 V 1044" class="flow"/>
+<rect x="656" y="1046" width="242" height="56" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="777.0" y="1069.0" class="label" text-anchor="middle">Norm → Gate / Up</text>
+<text x="777.0" y="1096.0" class="small" text-anchor="middle">中间维分片 → SwiGLU</text>
+<path d="M 777 1102 V 1122" class="flow"/>
+<rect x="656" y="1124" width="242" height="52" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="777.0" y="1157.0" class="label" text-anchor="middle">Down → 局部贡献</text>
+<path d="M 777 1176 V 1194" class="flow"/>
+<path d="M 777 1254 V 1280" class="flow"/>
+<rect x="656" y="1282" width="242" height="50" rx="12" fill="#eef8f5" stroke="#a4d2c2" />
+<text x="777.0" y="1314.0" class="label" text-anchor="middle">最终 Norm / 词表分片</text>
+<path d="M 777 1332 V 1365" class="result"/>
+<rect x="934" y="535" width="266" height="810" rx="14" fill="#ffffff" stroke="#bdd0e1" />
+<rect x="934" y="535" width="266" height="55" rx="12" fill="#e7f0fa" stroke="#bdd0e1" />
+<text x="1067.0" y="569.5" class="label" text-anchor="middle">Worker 3  /  GPU 3</text>
+<text x="1067" y="615" class="small" text-anchor="middle">rank 3 · C++ / CUDA C++</text>
+<rect x="946" y="632" width="242" height="56" rx="12" fill="#ffffff" stroke="#d6e0eb" />
+<text x="1067.0" y="655.0" class="label" text-anchor="middle">Embedding</text>
+<text x="1067.0" y="682.0" class="small" text-anchor="middle">输入 Token / 隐藏状态相同</text>
+<path d="M 1067 688 V 730" class="flow"/>
+<rect x="946" y="732" width="242" height="56" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="1067.0" y="755.0" class="label" text-anchor="middle">Norm → QKV 分片</text>
+<text x="1067.0" y="782.0" class="small" text-anchor="middle">按 Q / KV 头分配</text>
+<path d="M 1067 788 V 808" class="flow"/>
+<rect x="946" y="810" width="242" height="62" rx="12" fill="#eef8f5" stroke="#a4d2c2" />
+<text x="1067.0" y="836.0" class="label" text-anchor="middle">本地 Attention</text>
+<text x="1067.0" y="863.0" class="small" text-anchor="middle">+ 本地 KV（按头持有）</text>
+<path d="M 1067 872 V 892" class="flow"/>
+<rect x="946" y="894" width="242" height="52" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="1067.0" y="927.0" class="label" text-anchor="middle">O 投影 → 局部贡献</text>
+<path d="M 1067 946 V 964" class="flow"/>
+<path d="M 1067 1024 V 1044" class="flow"/>
+<rect x="946" y="1046" width="242" height="56" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="1067.0" y="1069.0" class="label" text-anchor="middle">Norm → Gate / Up</text>
+<text x="1067.0" y="1096.0" class="small" text-anchor="middle">中间维分片 → SwiGLU</text>
+<path d="M 1067 1102 V 1122" class="flow"/>
+<rect x="946" y="1124" width="242" height="52" rx="12" fill="#edf5ff" stroke="#c1d6ee" />
+<text x="1067.0" y="1157.0" class="label" text-anchor="middle">Down → 局部贡献</text>
+<path d="M 1067 1176 V 1194" class="flow"/>
+<path d="M 1067 1254 V 1280" class="flow"/>
+<rect x="946" y="1282" width="242" height="50" rx="12" fill="#eef8f5" stroke="#a4d2c2" />
+<text x="1067.0" y="1314.0" class="label" text-anchor="middle">最终 Norm / 词表分片</text>
+<path d="M 1067 1332 V 1365" class="result"/>
+<rect x="68" y="709" width="1128" height="553" rx="10" fill="none" stroke="#98aec7" stroke-dasharray="7 5"/>
+<rect x="83" y="696" width="490" height="26" rx="0" fill="#f5f8fc" stroke="#f5f8fc" />
+<text x="94" y="715" class="small" text-anchor="start">02  Transformer block × L · 每层两次规约</text>
+<rect x="77" y="966" width="1110" height="58" rx="12" fill="#fff3dc" stroke="#dfba70" />
+<text x="632.0" y="990.0" class="label" text-anchor="middle">AllReduce SUM ① → 各 rank 得到相同的 Attention 结果，再加残差</text>
+<text x="632.0" y="1017.0" class="small" text-anchor="middle">GPU 集体通信 · 默认 NCCL · 此处传递激活贡献</text>
+<rect x="77" y="1196" width="1110" height="58" rx="12" fill="#fff3dc" stroke="#dfba70" />
+<text x="632.0" y="1220.0" class="label" text-anchor="middle">AllReduce SUM ② → 各 rank 得到相同的 MLP 结果，再加残差</text>
+<text x="632.0" y="1247.0" class="small" text-anchor="middle">继续下一层；完成全部 L 层后进入最终 Norm 与词表投影</text>
+<path d="M 197 1365 H 1067" class="result"/>
+<path d="M 632 1365 V 1390" class="result"/>
+<rect x="64" y="1392" width="1136" height="80" rx="12" fill="#e6f5ee" stroke="#97c9b5" />
+<text x="632.0" y="1427.0" class="label" text-anchor="middle">03  分片 logits → 协调器拼接完整词表 → CPU 采样 → Token</text>
+<text x="632.0" y="1454.0" class="small" text-anchor="middle">Token 返回服务；若继续生成，将同一个 Token 下发所有 rank 进入下一步 Decode</text>
+<path d="M 64 1432 H 29 V 424 H 62" class="result"/>
+<rect x="1240" y="160" width="472" height="327" rx="12" fill="#ffffff" stroke="#d6e0eb" />
+<text x="1264" y="199" class="section" text-anchor="start">另一条路径：线程 TP（默认）</text>
+<rect x="1264" y="223" width="424" height="62" rx="12" fill="#edf4ff" stroke="#b9cee9" />
+<text x="1476.0" y="249.0" class="label" text-anchor="middle">一个进程内的模型执行器</text>
+<text x="1476.0" y="276.0" class="small" text-anchor="middle">Python 入口 → C++ 模型运行时</text>
+<path d="M 1476 285 V 311" class="flow"/>
+<rect x="1264" y="313" width="424" height="64" rx="12" fill="#eaf1f7" stroke="#b9cadb" />
+<text x="1476.0" y="340.0" class="label" text-anchor="middle">常驻线程 → 各 GPU 的本地分片</text>
+<text x="1476.0" y="367.0" class="small" text-anchor="middle">共享进程地址空间；各卡保留本地 KV</text>
+<text x="1264" y="410" class="body" text-anchor="start">右侧以线程 Qwen3 路径为例。</text>
+<text x="1264" y="439" class="body" text-anchor="start">线程与进程后端各有执行和资源管理流程；</text>
+<text x="1264" y="468" class="small" text-anchor="start">不能将主图的 socket / CPU 采样套用到线程。</text>
+<rect x="1240" y="511" width="472" height="372" rx="12" fill="#ffffff" stroke="#d6e0eb" />
+<text x="1264" y="551" class="section" text-anchor="start">如何切分这个模型</text>
+<text x="1264" y="591" class="body" text-anchor="start">复制：Embedding、归一化权重</text>
+<text x="1264" y="624" class="body" text-anchor="start">按输出维切分：QKV、Gate / Up</text>
+<text x="1264" y="657" class="body" text-anchor="start">按输入维切分：O、Down</text>
+<text x="1264" y="690" class="body" text-anchor="start">按词表切分：最终词表投影</text>
+<rect x="1264" y="714" width="424" height="143" rx="12" fill="#f0f8f5" stroke="#c4ded4" />
+<text x="1280" y="744" class="label" text-anchor="start">KV 不按请求拆给不同卡</text>
+<text x="1280" y="777" class="body" text-anchor="start">各 rank 保存同一请求的本地 KV 头。</text>
+<text x="1280" y="808" class="body" text-anchor="start">当 TP 数大于 KV 头数时，部分 KV 头</text>
+<text x="1280" y="839" class="body" text-anchor="start">会复制到多个 rank；具体取决于头布局。</text>
+<rect x="1240" y="907" width="472" height="350" rx="12" fill="#ffffff" stroke="#d6e0eb" />
+<text x="1264" y="947" class="section" text-anchor="start">阅读边界</text>
+<text x="1264" y="986" class="body" text-anchor="start">• TP=4 表示一个副本由四卡共同计算。</text>
+<text x="1264" y="1021" class="body" text-anchor="start">• 主图展示稠密层；MoE / EP 另见文档。</text>
+<text x="1264" y="1056" class="body" text-anchor="start">• KV 与可复用前缀由各 worker 管理。</text>
+<text x="1264" y="1091" class="body" text-anchor="start">• 可选 Decode CUDA Graph 捕获 / 回放。</text>
+<text x="1264" y="1126" class="small" text-anchor="start">• 可选自定义 AllReduce 限符合条件的双卡。</text>
+<text x="1280" y="1155" class="small" text-anchor="start">图示四卡使用 NCCL；不暗示双卡路径适用。</text>
+<text x="1264" y="1196" class="small" text-anchor="start">逻辑数据流示意，省略残差旁路与部分算子；</text>
+<text x="1264" y="1225" class="small" text-anchor="start">不表示已验证计算 / 通信重叠或性能收益。</text>
+<rect x="1240" y="1281" width="472" height="191" rx="12" fill="#ffffff" stroke="#d6e0eb" />
+<text x="1264" y="1320" class="section" text-anchor="start">图例</text>
+<path d="M 1268 1355 H 1325" class="flow"/>
+<text x="1343" y="1362" class="body" text-anchor="start">控制 / 局部计算推进</text>
+<path d="M 1268 1390 H 1325" class="result"/>
+<text x="1343" y="1397" class="body" text-anchor="start">logits 与 Token 返回</text>
+<rect x="1268" y="1420" width="57" height="23" rx="5" fill="#fff3dc" stroke="#dfba70" />
+<text x="1343" y="1441" class="body" text-anchor="start">GPU 跨 rank 集体通信</text>
+<text x="64" y="1524" class="small" text-anchor="start">FastLLM · 2026-11-30 工作区静态架构快照 · 实现位置、技术职责与适用边界见同目录 README</text>
+<text x="1696" y="1524" class="small" text-anchor="end">docs/tp</text>
+</svg>

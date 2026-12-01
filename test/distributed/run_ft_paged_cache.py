@@ -2,14 +2,13 @@
 """运行已有的FT页管理器检查程序并输出四种报告；不触发编译。"""
 import argparse
 from datetime import datetime, timezone
-import json
 from pathlib import Path
 import shlex
 import subprocess
 import sys
 import uuid
 
-from run_process_tp import capture, save_report
+from run_process_tp import capture, parse_report, save_report
 
 
 def main():
@@ -35,7 +34,7 @@ def main():
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
         (output/'native.stdout.log').write_text(result.stdout)
         (output/'native.stderr.log').write_text(result.stderr)
-        native = json.loads(result.stdout.strip().splitlines()[-1])
+        native = parse_report(result.stdout)
         rows = native['results']
         if result.returncode or native['status'] != 'PASS':
             raise RuntimeError(f'native page checks failed: exit={result.returncode}')
