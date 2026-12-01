@@ -55,10 +55,45 @@ template <int Max, bool FastMath>
 __device__ inline void Normalize(BF *prob, const float *sink, int head, int n, int w, int l) {
     using naive_dsa_decode::WarpSum;
     constexpr int Parts = (Max + 255) / 256;
-    float e[8][Parts];
+    constexpr int Rows = Max >= 256 ? 8 : (Max / 32);
+    if constexpr (Parts > 1) {
+        if (n <= 256) {
+            float e[8];
+            float mx = sink ? sink[head + w] : -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                int slot = l + j * 32;
+                e[j] = slot < n ? (float)prob[w * (Max + 8) + slot] : -INFINITY;
+                mx = fmaxf(mx, e[j]);
+            }
+#pragma unroll
+            for (int d = 16; d; d >>= 1)
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d));
+            float sums[8];
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                e[j] = l + j * 32 < n ? (FastMath ? __expf(e[j] - mx) : expf(e[j] - mx)) : 0.f;
+                sums[j] = e[j];
+            }
+            if (l == 0 && sink)
+                sums[0] += (FastMath ? __expf(sink[head + w] - mx) : expf(sink[head + w] - mx));
+            float den = WarpSum(((sums[0] + sums[4]) + (sums[2] + sums[6])) +
+                                ((sums[1] + sums[5]) + (sums[3] + sums[7])));
+            den = __shfl_sync(0xffffffff, den, 0);
+            const float inv = den > 0 ? __fdividef(1.f, den) : 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                int slot = l + j * 32;
+                prob[w * (Max + 8) + slot] =
+                    __float2bfloat16(den > 0 ? (FastMath ? e[j] * inv : e[j] / den) : 0.f);
+            }
+            return;
+        }
+    }
+    float e[Rows][Parts];
     float mx = sink ? sink[head + w] : -INFINITY;
 #pragma unroll
-    for (int j = 0; j < 8; j++) {
+    for (int j = 0; j < Rows; j++) {
 #pragma unroll
         for (int i = 0; i < Parts; i++) {
             int slot = l + j * 32 + i * 256;
@@ -69,9 +104,9 @@ __device__ inline void Normalize(BF *prob, const float *sink, int head, int n, i
 #pragma unroll
     for (int d = 16; d; d >>= 1)
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d));
-    float sums[8] = {};
+    float sums[Rows] = {};
 #pragma unroll
-    for (int j = 0; j < 8; j++) {
+    for (int j = 0; j < Rows; j++) {
 #pragma unroll
         for (int i = 0; i < Parts; i++) {
             e[j][i] = l + j * 32 + i * 256 < n
@@ -82,12 +117,18 @@ __device__ inline void Normalize(BF *prob, const float *sink, int head, int n, i
     }
     if (l == 0 && sink)
         sums[0] += (FastMath ? __expf(sink[head + w] - mx) : expf(sink[head + w] - mx));
-    float den = WarpSum(((sums[0] + sums[4]) + (sums[2] + sums[6])) +
-                        ((sums[1] + sums[5]) + (sums[3] + sums[7])));
+    float rowSum;
+    if constexpr (Rows == 4) {
+        rowSum = (sums[0] + sums[2]) + (sums[1] + sums[3]);
+    } else {
+        rowSum = ((sums[0] + sums[4]) + (sums[2] + sums[6])) +
+                 ((sums[1] + sums[5]) + (sums[3] + sums[7]));
+    }
+    float den = WarpSum(rowSum);
     den = __shfl_sync(0xffffffff, den, 0);
     const float inv = den > 0 ? __fdividef(1.f, den) : 0.f;
 #pragma unroll
-    for (int j = 0; j < 8; j++) {
+    for (int j = 0; j < Rows; j++) {
 #pragma unroll
         for (int i = 0; i < Parts; i++) {
             int slot = l + j * 32 + i * 256;
@@ -123,14 +164,72 @@ __device__ __forceinline__ void DecodeRow(const BF *q, FastllmNaiveDSARow r,
     r.fp8 = FP8;
     int len = Ring ? (r.liveKeys ? *r.liveKeys : r.length) : Length(r);
     int n = Ring ? min(len, 128) : (r.indices ? r.selectedCount : len);
-    for (int i = t; i < 8 * 24; i += 256) {
-        int h = i / 24, d = i % 24 * 8;
-        *(uint4 *)&s.qs[h][d] = *(const uint4 *)(q + ((size_t)row * heads + head + h) * 192 + d);
-    }
     const int ar = (l & 7) + ((l >> 3) & 1) * 8, ac = (l >> 4) * 8;
+    if constexpr (Ring && !FP8) {
+        // Single-tile BF16 SWA fast path: overlap Q load with K cp.async and
+        // overlap softmax Normalize with V cp.async, clamping to active rows.
+        const int copyRows = min(128, (n + 15) & ~15);
+        if (t < 128)
+            s.selected[t] = t < copyRows ? index(r, t, len, true) : -1;
+        __syncthreads();
+        for (int i = t; i < copyRows * 24; i += 256) {
+            int k = s.selected[i / 24], d = i % 24 * 8;
+            Copy<true>(&s.tile.keys[i / 24][d],
+                       FastllmNaiveKVRow(r.key, false) + (size_t)max(k, 0) * r.keyStride + kh * 192 + d, k >= 0);
+        }
+        asm volatile("cp.async.commit_group;");
+        for (int i = t; i < 8 * 24; i += 256) {
+            int h = i / 24, d = i % 24 * 8;
+            *(uint4 *)&s.qs[h][d] = *(const uint4 *)(q + ((size_t)row * heads + head + h) * 192 + d);
+        }
+        asm volatile("cp.async.wait_group 0;");
+        __syncthreads();
+        if (w * 16 < copyRows) {
+            float acc[4] = {};
+#pragma unroll
+            for (int d = 0; d < 192; d += 16) {
+                uint32_t a[4], b[2];
+                ld4(a, &s.tile.keys[w * 16 + ar][d + ac]);
+                ld2(b, &s.qs[l & 7][d + ((l >> 3) & 1) * 8]);
+                mma(acc, a, b);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                int h = (l % 4) * 2 + i % 2, k = w * 16 + l / 4 + (i / 2) * 8;
+                if (k < Max)
+                    s.prob[h][k] = __float2bfloat16(
+                        s.selected[k] >= 0 ? Round(Round(acc[i]) * rsqrtf(192.f)) : -INFINITY);
+            }
+        }
+        __syncthreads();
+        // s.tile.keys is now dead; stage V into the same union while Normalize runs.
+        for (int i = t; i < copyRows * 16; i += 256) {
+            int k = s.selected[i / 16], d = i % 16 * 8;
+            Copy<true>(&s.tile.values[i / 16][d],
+                       FastllmNaiveKVRow(r.value, false) + ((size_t)max(k, 0) * kvHeads + kh) * 128 + d, k >= 0);
+        }
+        asm volatile("cp.async.commit_group;");
+        Normalize<Max, false>(&s.prob[0][0], sink, head, n, w, l);
+        asm volatile("cp.async.wait_group 0;");
+        __syncthreads();
+        float acc[4] = {};
+        for (int k = 0; k < copyRows; k += 16) {
+            uint32_t a[4], b[2];
+            ldt4(a, &s.tile.values[k + (l & 7) + (l >> 4) * 8][w * 16 + ((l >> 3) & 1) * 8]);
+            ld2(b, &s.prob[l & 7][k + ((l >> 3) & 1) * 8]);
+            mma(acc, a, b);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            out[((size_t)row * heads + head + (l % 4) * 2 + i % 2) * 128 + w * 16 + l / 4 +
+                (i / 2) * 8] = __float2bfloat16(acc[i]);
+        return;
+    }
+    bool qLoaded = false;
     for (int first = 0; first < n; first += 128) {
+        const int copyRows = min(128, (n - first + 15) & ~15);
         if (t < 128) {
-            int k = index(r, first + t, len, Ring);
+            int k = t < copyRows ? index(r, first + t, len, Ring) : -1;
             if constexpr (!Ring)
                 if (k >= 0) k = FastllmNaivePhysicalRow(r, k);
             s.selected[t] = k;
@@ -138,40 +237,58 @@ __device__ __forceinline__ void DecodeRow(const BF *q, FastllmNaiveDSARow r,
         __syncthreads();
         if constexpr (FP8 && AsyncFP8) {
             // Stage packed bytes asynchronously; expand only this shared tile.
-            for (int i = t; i < 128 * 12; i += 256) {
+            for (int i = t; i < copyRows * 12; i += 256) {
                 int k = s.selected[i / 12], d = i % 12 * 16;
                 Copy<true>(&s.packed[i / 12][d],
                     (const unsigned char *)r.key + (size_t)max(k, 0) * r.keyStride + kh * 192 + d, k >= 0);
             }
-            asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+            asm volatile("cp.async.commit_group;");
+            if (!qLoaded) {
+                for (int i = t; i < 8 * 24; i += 256) {
+                    int h = i / 24, d = i % 24 * 8;
+                    *(uint4 *)&s.qs[h][d] = *(const uint4 *)(q + ((size_t)row * heads + head + h) * 192 + d);
+                }
+                qLoaded = true;
+            }
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
-            for (int i = t; i < 128 * 24; i += 256) {
+            for (int i = t; i < copyRows * 24; i += 256) {
                 int row = i / 24, d = i % 24 * 8;
                 *(uint4 *)&s.tile.keys[row][d] = FastllmNaiveKVRow(&s.packed[row][d], true).Load8();
             }
         } else {
-            for (int i = t; i < 128 * 24; i += 256) {
+            for (int i = t; i < copyRows * 24; i += 256) {
                 int k = s.selected[i / 24], d = i % 24 * 8;
                 Copy<true>(&s.tile.keys[i / 24][d],
                            FastllmNaiveKVRow(r.key, r.fp8) + (size_t)max(k, 0) * r.keyStride + kh * 192 + d, k >= 0);
             }
-            asm volatile("cp.async.commit_group; cp.async.wait_group 0;");
+            asm volatile("cp.async.commit_group;");
+            if (!qLoaded) {
+                for (int i = t; i < 8 * 24; i += 256) {
+                    int h = i / 24, d = i % 24 * 8;
+                    *(uint4 *)&s.qs[h][d] = *(const uint4 *)(q + ((size_t)row * heads + head + h) * 192 + d);
+                }
+                qLoaded = true;
+            }
+            asm volatile("cp.async.wait_group 0;");
         }
         __syncthreads();
-        float acc[4] = {};
+        if (w * 16 < copyRows) {
+            float acc[4] = {};
 #pragma unroll
-        for (int d = 0; d < 192; d += 16) {
-            uint32_t a[4], b[2];
-            ld4(a, &s.tile.keys[w * 16 + ar][d + ac]);
-            ld2(b, &s.qs[l & 7][d + ((l >> 3) & 1) * 8]);
-            mma(acc, a, b);
-        }
+            for (int d = 0; d < 192; d += 16) {
+                uint32_t a[4], b[2];
+                ld4(a, &s.tile.keys[w * 16 + ar][d + ac]);
+                ld2(b, &s.qs[l & 7][d + ((l >> 3) & 1) * 8]);
+                mma(acc, a, b);
+            }
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            int h = (l % 4) * 2 + i % 2, k = w * 16 + l / 4 + (i / 2) * 8;
-            if (first + k < Max)
-                s.prob[h][first + k] = __float2bfloat16(
-                    s.selected[k] >= 0 ? Round(Round(acc[i]) * rsqrtf(192.f)) : -INFINITY);
+            for (int i = 0; i < 4; i++) {
+                int h = (l % 4) * 2 + i % 2, k = w * 16 + l / 4 + (i / 2) * 8;
+                if (first + k < Max)
+                    s.prob[h][first + k] = __float2bfloat16(
+                        s.selected[k] >= 0 ? Round(Round(acc[i]) * rsqrtf(192.f)) : -INFINITY);
+            }
         }
         __syncthreads();
     }
@@ -180,8 +297,9 @@ __device__ __forceinline__ void DecodeRow(const BF *q, FastllmNaiveDSARow r,
     __syncthreads();
     float acc[4] = {};
     for (int first = 0; first < n; first += 128) {
+        const int copyRows = min(128, (n - first + 15) & ~15);
         if (t < 128) {
-            int k = index(r, first + t, len, Ring);
+            int k = t < copyRows ? index(r, first + t, len, Ring) : -1;
             if constexpr (!Ring)
                 if (k >= 0) k = FastllmNaivePhysicalRow(r, k, true);
             s.selected[t] = k;
@@ -189,19 +307,19 @@ __device__ __forceinline__ void DecodeRow(const BF *q, FastllmNaiveDSARow r,
         __syncthreads();
         if constexpr (FP8 && AsyncFP8) {
             // Stage packed bytes asynchronously; expand only this shared tile.
-            for (int i = t; i < 128 * 8; i += 256) {
+            for (int i = t; i < copyRows * 8; i += 256) {
                 int k = s.selected[i / 8], d = i % 8 * 16;
                 Copy<true>(&s.packed[i / 8][d],
                     (const unsigned char *)r.value + ((size_t)max(k, 0) * kvHeads + kh) * 128 + d, k >= 0);
             }
             asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
-            for (int i = t; i < 128 * 16; i += 256) {
+            for (int i = t; i < copyRows * 16; i += 256) {
                 int row = i / 16, d = i % 16 * 8;
                 *(uint4 *)&s.tile.values[row][d] = FastllmNaiveKVRow(&s.packed[row][d], true).Load8();
             }
         } else {
-            for (int i = t; i < 128 * 16; i += 256) {
+            for (int i = t; i < copyRows * 16; i += 256) {
                 int k = s.selected[i / 16], d = i % 16 * 8;
                 Copy<true>(&s.tile.values[i / 16][d],
                            FastllmNaiveKVRow(r.value, r.fp8) + ((size_t)max(k, 0) * kvHeads + kh) * 128 + d, k >= 0);
@@ -209,8 +327,7 @@ __device__ __forceinline__ void DecodeRow(const BF *q, FastllmNaiveDSARow r,
             asm volatile("cp.async.commit_group; cp.async.wait_group 0;");
         }
         __syncthreads();
-#pragma unroll
-        for (int k = 0; k < 128; k += 16) {
+        for (int k = 0; k < copyRows; k += 16) {
             uint32_t a[4], b[2];
             ldt4(a, &s.tile.values[k + (l & 7) + (l >> 4) * 8][w * 16 + ((l >> 3) & 1) * 8]);
             ld2(b, &s.prob[l & 7][first + k + ((l >> 3) & 1) * 8]);

@@ -235,6 +235,45 @@ __global__ void RouterPairs4096(const BF16 *input, const float *weight,
     }
 }
 
+// 128-thread vectorized single-row router matching RouterSigmoidSingle bit-for-bit.
+// Load each expert's weights before waiting for the input activation.
+template<bool WaitPdl = false>
+__global__ void RouterSingle128Vec2(const BF16 *__restrict__ input, const float *__restrict__ weight,
+                                    float *__restrict__ output, int experts) {
+    const int t = threadIdx.x, expert = blockIdx.x, row = blockIdx.y;
+    const float *__restrict__ wRow = weight + size_t(expert) * 4096 + t * 2;
+    float2 weights[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+        weights[i] = *reinterpret_cast<const float2 *>(wRow + i * 256);
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (WaitPdl) {
+        cudaGridDependencySynchronize();
+        if (t == 0) cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+    float2 p = {0.f, 0.f};
+    const BF16 *__restrict__ xRow = input + size_t(row) * 4096 + t * 2;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(xRow + i * 256));
+        p.x = fmaf(x.x, weights[i].x, p.x);
+        p.y = fmaf(x.y, weights[i].y, p.y);
+    }
+    __shared__ float sums[8];
+    float v = p.x + p.y;
+#pragma unroll
+    for (int d = 1; d < 16; d *= 2) v += __shfl_down_sync(~0u, v, d);
+    if ((t & 15) == 0) sums[t >> 4] = v;
+    __syncthreads();
+    if (t < 32) {
+        v = t < 8 ? sums[t] : 0.f;
+#pragma unroll
+        for (int d = 1; d < 8; d *= 2) v += __shfl_down_sync(~0u, v, d);
+        if (t == 0) output[size_t(row) * experts + expert] = 1.0 / (1.0 + expf(-(v + 0.0f)));
+    }
+}
+
 constexpr int kRouterTileRows = 8, kRouterTileExperts = 4;
 // Four adjacent columns per lane preserve the original 256 partial sums.
 __global__ void RouterTile(const BF16 *input, const float *weight, float *output,
@@ -324,6 +363,59 @@ __global__ void RouterTile4096(const BF16 *__restrict__ input, const float *__re
         if (t % 8 == 0 && row >= ownedRow)
             output[size_t(row) * experts + firstExpert + group % Experts] =
                 1.0 / (1.0 + expf(-(value + 0.f)));
+    }
+}
+
+// 64-thread float4/uint2 outer-product router preserving exact 256-lane accumulation order.
+template <int Rows, int Experts>
+__global__ void RouterTile64Vec4(const BF16 *__restrict__ input, const float *__restrict__ weight,
+                                  float *__restrict__ output, int rows, int experts) {
+    const int t = threadIdx.x, firstExpert = blockIdx.x * Experts;
+    const int ownedRow = blockIdx.y * Rows;
+    const int firstRow = min(ownedRow, rows - Rows);
+    __shared__ float sums[Rows * Experts][8];
+    float4 partial[Rows][Experts]{};
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int col = t * 4 + i * 256;
+        float4 w[Experts];
+        #pragma unroll
+        for (int e = 0; e < Experts; ++e)
+            w[e] = *reinterpret_cast<const float4 *>(weight + size_t(firstExpert + e) * 4096 + col);
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const uint2 pack = *reinterpret_cast<const uint2 *>(input + size_t(firstRow + r) * 4096 + col);
+            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pack.x));
+            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pack.y));
+            #pragma unroll
+            for (int e = 0; e < Experts; ++e) {
+                partial[r][e].x = fmaf(a.x, w[e].x, partial[r][e].x);
+                partial[r][e].y = fmaf(a.y, w[e].y, partial[r][e].y);
+                partial[r][e].z = fmaf(b.x, w[e].z, partial[r][e].z);
+                partial[r][e].w = fmaf(b.y, w[e].w, partial[r][e].w);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        #pragma unroll
+        for (int e = 0; e < Experts; ++e) {
+            float v = (partial[r][e].x + partial[r][e].y) + (partial[r][e].z + partial[r][e].w);
+            #pragma unroll
+            for (int d = 1; d < 8; d *= 2) v += __shfl_down_sync(~0u, v, d);
+            if ((t & 7) == 0) sums[r * Experts + e][t >> 3] = v;
+        }
+    }
+    __syncthreads();
+    for (int g = t >> 3; g < Rows * Experts; g += 8) {
+        float v = sums[g][t & 7];
+        const unsigned mask = 0xffu << (t & 24);
+        #pragma unroll
+        for (int d = 1; d < 8; d *= 2) v += __shfl_down_sync(mask, v, d, 8);
+        const int row = firstRow + g / Experts;
+        if ((t & 7) == 0 && row >= ownedRow)
+            output[size_t(row) * experts + firstExpert + g % Experts] =
+                1.0 / (1.0 + expf(-(v + 0.f)));
     }
 }
 
@@ -2756,6 +2848,7 @@ __global__ void AttentionShortDecode(const BF16 *q, FastllmNaiveKV k, FastllmNai
         return Ring ? (Verify && row >= prefixEnd ? kSwaWindow + row - prefixEnd
                                                   : row & (kSwaWindow - 1)) : slot;
     };
+    bool useAsyncV = false;
     if constexpr (localCandidates) {
         const FastllmNaiveKVRow history{liveKeys.cache[1], Length::fp8};
         for (int i = t; i < keys * (128 / 8); i += Threads) {
@@ -2771,6 +2864,25 @@ __global__ void AttentionShortDecode(const BF16 *q, FastllmNaiveKV k, FastllmNai
             *(uint4 *)&values[row][col] = (v.Row(physical, kvHeads * kSwaValueDim) +
                 kvHead * kSwaValueDim + firstDim + col).Load8();
         }
+    } else if (OutputTile % 8 == 0 && !v.pages && !v.fp4 &&
+               ((uintptr_t)(v.base + v.offset) & 15) == 0) {
+        const BF16 *vBase = v.base + v.offset + kvHead * kSwaValueDim + firstDim;
+        const int vStride = kvHeads * kSwaValueDim;
+        constexpr int tileVecs = OutputTile / 8;
+        for (int i = t; i < keys * tileVecs; i += Threads) {
+            const int row = i / tileVecs, col = (i % tileVecs) * 8;
+            const BF16 *src = vBase + size_t(cacheRow(row)) * vStride + col;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(&values[row][col]));
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src) : "memory");
+#else
+            *reinterpret_cast<uint4 *>(&values[row][col]) = *reinterpret_cast<const uint4 *>(src);
+#endif
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        useAsyncV = true;
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     } else {
         for (int i = t; i < keys * OutputTile; i += Threads) {
             int row = i / OutputTile, col = i % OutputTile;
@@ -2781,6 +2893,8 @@ __global__ void AttentionShortDecode(const BF16 *q, FastllmNaiveKV k, FastllmNai
     float query[kSwaQkDim / 32];
     #pragma unroll
     for (int i = 0; i < kSwaQkDim / 32; ++i) query[i] = (float)q[(size_t)h * kSwaQkDim + lane + i * 32];
+    const bool directBf16K = !localCandidates && !k.fp8 && !k.fp4 && !k.pages;
+    const BF16 *kBase = directBf16K ? reinterpret_cast<const BF16 *>(k.base) + k.offset : nullptr;
     for (int slot = warp; slot < keys; slot += Threads / 32) {
         const int physical = cacheRow(slot);
         float dot = 0;
@@ -2789,6 +2903,10 @@ __global__ void AttentionShortDecode(const BF16 *q, FastllmNaiveKV k, FastllmNai
                 : FastllmNaiveKVRow{candidateKeys + (physical - 128) * 192, false};
             #pragma unroll
             for (int i = 0; i < kSwaQkDim / 32; ++i) dot += query[i] * float(src[lane + i * 32]);
+        } else if (directBf16K) {
+            const BF16 *kRow = kBase + (size_t)physical * keyStride + kvHead * kSwaQkDim + lane;
+            #pragma unroll
+            for (int i = 0; i < kSwaQkDim / 32; ++i) dot += query[i] * float(__ldg(kRow + i * 32));
         } else {
             #pragma unroll
             for (int i = 0; i < kSwaQkDim / 32; ++i)
@@ -2799,37 +2917,70 @@ __global__ void AttentionShortDecode(const BF16 *q, FastllmNaiveKV k, FastllmNai
     }
     __syncthreads();
     float bias = sink ? sink[h] : -INFINITY;
-    if (t < kSwaThreads) scratch[t] = t < keys ? fmaxf(bias, scores[t]) : bias;
-    __syncthreads();
-    // Fold the first three stages of the original 256-lane tree into
-    // warp-local work; separate scalars keep scratch reuse race-free.
-    if (t < 32) {
-        float a = fmaxf(scratch[t], scratch[t + 128]);
-        float b = fmaxf(scratch[t + 64], scratch[t + 192]);
-        float c = fmaxf(scratch[t + 32], scratch[t + 160]);
-        float d = fmaxf(scratch[t + 96], scratch[t + 224]);
-        float m = fmaxf(fmaxf(a, b), fmaxf(c, d));
-        #pragma unroll
-        for (int offset = 16; offset; offset >>= 1)
-            m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, offset));
-        if (t == 0) maximum = m;
+    if constexpr (MaxKeys == 128) {
+        // One warp reproduces the exact 256-lane softmax tree in registers,
+        // eliminating 4 full-block barriers while V cp.async finishes in parallel.
+        if (t < 32) {
+            float vals[4];
+            float m = bias;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int slot = t + i * 32;
+                vals[i] = slot < keys ? scores[slot] : -INFINITY;
+                m = fmaxf(m, vals[i]);
+            }
+            #pragma unroll
+            for (int offset = 16; offset; offset >>= 1)
+                m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, offset));
+            m = __shfl_sync(0xffffffffu, m, 0);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                vals[i] = t + i * 32 < keys ? expf(vals[i] - m) : 0.f;
+            float firstVal = vals[0];
+            if (t == 0 && sink) firstVal += expf(bias - m);
+            float total = WarpSum((firstVal + vals[2]) + (vals[1] + vals[3]));
+            total = __shfl_sync(0xffffffffu, total, 0);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                if (t + i * 32 < keys)
+                    scores[t + i * 32] = total > 0 ? RoundBF16(vals[i] / total) : 0.f;
+        }
+    } else {
+        if (t < kSwaThreads) scratch[t] = t < keys ? fmaxf(bias, scores[t]) : bias;
+        __syncthreads();
+        // Fold the first three stages of the original 256-lane tree into
+        // warp-local work; separate scalars keep scratch reuse race-free.
+        if (t < 32) {
+            float a = fmaxf(scratch[t], scratch[t + 128]);
+            float b = fmaxf(scratch[t + 64], scratch[t + 192]);
+            float c = fmaxf(scratch[t + 32], scratch[t + 160]);
+            float d = fmaxf(scratch[t + 96], scratch[t + 224]);
+            float m = fmaxf(fmaxf(a, b), fmaxf(c, d));
+            #pragma unroll
+            for (int offset = 16; offset; offset >>= 1)
+                m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, offset));
+            if (t == 0) maximum = m;
+        }
+        __syncthreads();
+        float probability = t < keys ? expf(scores[t] - maximum) : 0;
+        float sum = probability;
+        if (t == 0 && sink) sum += expf(bias - maximum);
+        if (t < kSwaThreads) scratch[t] = sum;
+        __syncthreads();
+        if (t < 32) {
+            float a = scratch[t] + scratch[t + 128];
+            float b = scratch[t + 64] + scratch[t + 192];
+            float c = scratch[t + 32] + scratch[t + 160];
+            float d = scratch[t + 96] + scratch[t + 224];
+            float total = WarpSum((a + b) + (c + d));
+            if (t == 0) denominator = total;
+        }
+        __syncthreads();
+        if (t < keys) scores[t] = denominator > 0 ? RoundBF16(probability / denominator) : 0;
     }
-    __syncthreads();
-    float probability = t < keys ? expf(scores[t] - maximum) : 0;
-    float sum = probability;
-    if (t == 0 && sink) sum += expf(bias - maximum);
-    if (t < kSwaThreads) scratch[t] = sum;
-    __syncthreads();
-    if (t < 32) {
-        float a = scratch[t] + scratch[t + 128];
-        float b = scratch[t + 64] + scratch[t + 192];
-        float c = scratch[t + 32] + scratch[t + 160];
-        float d = scratch[t + 96] + scratch[t + 224];
-        float total = WarpSum((a + b) + (c + d));
-        if (t == 0) denominator = total;
-    }
-    __syncthreads();
-    if (t < keys) scores[t] = denominator > 0 ? RoundBF16(probability / denominator) : 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (useAsyncV) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
     __syncthreads();
     if (t < OutputTile) {
         float result = 0;
@@ -2838,18 +2989,20 @@ __global__ void AttentionShortDecode(const BF16 *q, FastllmNaiveKV k, FastllmNai
 #pragma unroll 8
             for (int slot = 0; slot < MaxKeys; ++slot)
                 result = fmaf(scores[slot], float(values[slot][t]), result);
-        } else for (int first = 0; first < keys; first += 8) {
-            float p[8], value[8];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (first + i < keys) {
+        } else {
+            const int full = keys & ~7;
+            for (int first = 0; first < full; first += 8) {
+                float p[8], value[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
                     p[i] = scores[first + i];
                     value[i] = (float)values[first + i][t];
                 }
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) result += p[i] * value[i];
             }
-            #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                if (first + i < keys) result += p[i] * value[i];
+            for (int slot = full; slot < keys; ++slot)
+                result += scores[slot] * (float)values[slot][t];
         }
         const BF16 v[] = {__float2bfloat16(result)};
         out[(size_t)h * kSwaValueDim + firstDim + t] = v[0];
@@ -4600,19 +4753,20 @@ bool FastllmCudaNaiveBatchRopeAppendCache(fastllm::Data &q, const fastllm::Data 
         const int batchSize = std::min(kRopeCacheBatch, count - first);
         RopeCacheBatch batch{};
         std::copy_n(descriptors.begin() + first, batchSize, batch.rows);
-        // One CTA per request amortizes angle calculation for sufficiently
-        // large batches. Keep the original launch for small or wider shapes.
-        const bool requestFusion = !staged && batchSize >= 80 && rotaryDim > 0 &&
+        // Tiled RequestRope launches batchSize * (heads/8) CTAs, saturating SM90
+        // from batchSize >= 8 while amortizing RoPE angles and vectorizing KV writes.
+        const bool ropeEligible = !staged && rotaryDim > 0 &&
             std::none_of(batch.rows, batch.rows + batchSize, [](const auto &r) { return r.fp4; }) &&
             rotaryDim <= 192 && rotaryDim % 2 == 0 && rotaryDim <= dim &&
             (!indexDim || (indexDim == 128 && rotaryDim <= indexDim));
-        if (requestFusion && canTileQueryHeads(batch.rows, batchSize)) {
+        if (ropeEligible && batchSize >= 8 && canTileQueryHeads(batch.rows, batchSize)) {
             auto tiled = packedQkv ? RequestRope<true, RopeCacheBatch, 0, false, queryHeadsPerTile>
                                    : RequestRope<false, RopeCacheBatch, 0, false, queryHeadsPerTile>;
             tiled<<<dim3(batchSize, (heads + queryHeadsPerTile - 1) / queryHeadsPerTile), 128>>>(batch, heads, kvHeads, dim, valueDim,
                 indexDim, rotaryDim, theta, __float2bfloat16_rn(valueScale), window, ring);
             continue;
         }
+        const bool requestFusion = ropeEligible && batchSize >= 80;
         auto kernel = requestFusion ? (packedQkv ? RequestRope<true> : RequestRope<false>)
                                     : (packedQkv ? BatchRopeAppendCache<true> : BatchRopeAppendCache<false>);
         const dim3 grid = requestFusion ? dim3(batchSize)
@@ -6648,6 +6802,25 @@ bool FastllmCudaNaiveRouterFP32(const fastllm::Data &input,
 }
 
 namespace {
+template<auto PdlKernel, decltype(PdlKernel) Kernel, int Threads, typename... Extra>
+bool LaunchHopperRouter(const fastllm::Data &input, const fastllm::Data &weight, fastllm::Data &output,
+                        dim3 grid, Extra... extra) {
+    using namespace fastllm;
+    auto dims = input.dims;
+    dims.back() = weight.dims[0];
+    Output(output, FLOAT32, dims);
+    const auto *x = static_cast<const BF16 *>(input.cudaData);
+    const auto *w = static_cast<const float *>(weight.cudaData);
+    auto *y = static_cast<float *>(output.cudaData);
+    if (!cuda_launch::Launch<PdlKernel>(grid, Threads, 0, cudaStreamPerThread, x, w, y, extra...)) {
+        cudaGetLastError();
+        Kernel<<<grid, Threads, 0, cudaStreamPerThread>>>(x, w, y, extra...);
+        CheckLaunch();
+    }
+    cuda_pdl::Mark(cuda_pdl::Producer::VerifyRouter);
+    return true;
+}
+
 template<auto Kernel, int Threads, decltype(Kernel) SwaConsumer = nullptr, typename... Extra>
 bool TryRouterKernel(const fastllm::Data &input, const fastllm::Data &weight, fastllm::Data &output,
                      dim3 grid, Extra... extra) {
@@ -6720,24 +6893,16 @@ bool FastllmCudaNaiveRouterSigmoid(const fastllm::Data &input,
     const int rowTiles = 1 + (rows - 1) / kRouterTileRows;
     const bool blackwell = arch == 100 || arch == 103;
     const bool hopperVerify = arch == 90 && rows <= 8 && experts == 256;
-    if (hopperVerify && rows >= 2 && ((uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) & 7) == 0) {
-        auto dims = input.dims;
-        dims.back() = experts;
-        Output(output, FLOAT32, dims);
-        const dim3 grid(experts, 1);
-        const bool launched = cuda_launch::Launch<RouterPairs4096<8, true>>(
-            grid, 128, 0, cudaStreamPerThread,
-            (const BF16 *)input.cudaData, (const float *)weight.cudaData,
-            (float *)output.cudaData, rows, experts);
-        if (!launched) {
-            cudaGetLastError();
-            RouterPairs4096<8, false><<<grid, 128, 0, cudaStreamPerThread>>>(
-                (const BF16 *)input.cudaData, (const float *)weight.cudaData,
-                (float *)output.cudaData, rows, experts);
-            CheckLaunch();
-        }
-        cuda_pdl::Mark(cuda_pdl::Producer::VerifyRouter);
-        return true;
+    if (hopperVerify) {
+        if (rows == 1)
+            return LaunchHopperRouter<RouterSigmoidSingle<4096, true>, RouterSigmoidSingle<4096>, 256>(
+                input, weight, output, dim3(experts));
+        if (rows < 8 && ((uintptr_t)input.cudaData & 3) == 0 && ((uintptr_t)weight.cudaData & 7) == 0)
+            return LaunchHopperRouter<RouterSingle128Vec2<true>, RouterSingle128Vec2<false>, 128>(
+                input, weight, output, dim3(experts, rows), experts);
+        if (rows == 8 && ((uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) & 7) == 0)
+            return LaunchHopperRouter<RouterPairs4096<8, true>, RouterPairs4096<8>, 128>(
+                input, weight, output, dim3(experts), rows, experts);
     }
     if (blackwell && rows >= 2 && ((uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) & 7) == 0) {
         constexpr int wideRows = 8, wideExperts = 4;
@@ -6761,6 +6926,14 @@ bool FastllmCudaNaiveRouterSigmoid(const fastllm::Data &input,
             dim3(experts / kRouterTileExperts, rowTiles), rows, experts)) return true;
     if (rows == 1)
         return TryRouterKernel<RouterSigmoidSingle<4096>, 256, RouterSigmoidSingle<4096, true>>(input, weight, output, dim3(experts));
+    if (rows >= 48 && arch == 90 && experts % 4 == 0 &&
+        ((uintptr_t)input.cudaData & 7) == 0 && ((uintptr_t)weight.cudaData & 7) == 0 &&
+        TryRouterKernel<RouterTile4096<8, 4>, 128>(input, weight, output,
+            dim3(experts / 4, (rows + 7) / 8), rows, experts)) return true;
+    if (rows >= 12 && arch == 90 && experts % 4 == 0 &&
+        ((uintptr_t)input.cudaData & 7) == 0 && ((uintptr_t)weight.cudaData & 15) == 0 &&
+        TryRouterKernel<RouterTile64Vec4<4, 4>, 64>(input, weight, output,
+            dim3(experts / 4, (rows + 3) / 4), rows, experts)) return true;
     if (rows >= 3 && arch == 90 &&
         (uintptr_t)input.cudaData % 4 == 0 && (uintptr_t)weight.cudaData % 8 == 0 &&
         TryRouterKernel<BatchRouterSigmoid4096Vector, 128>(input, weight, output,
@@ -6973,7 +7146,7 @@ void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden, const fastllm::Data
         *packed = {};
     }
     if (channels == 4096 && rows < 128 && (addresses & 15) == 0) {
-        if (rows <= 8 && FastllmCudaRuntimeArch() == 90) {
+        if (FastllmCudaRuntimeArch() == 90) {
             const bool launched = fastllm::cuda_launch::Launch<AddRMSNorm4096Fast<false, false, true>>(
                 rows, 256, 0, cudaStreamPerThread, (BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
                 (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, FastllmMxfp8Activation{},
@@ -9567,7 +9740,7 @@ void FastllmCudaNaiveBatchSWADecode(const fastllm::Data &query,
             CheckLaunch(); return;
         }
     }
-    if (ringRows && rows.size() < 32 && rows.size() * heads >= 512 && (heads / kvHeads) % 8 == 0 &&
+    if (ringRows && rows.size() < 32 && rows.size() * heads >= (ringArch == 90 ? 256 : 512) && (heads / kvHeads) % 8 == 0 &&
         std::all_of(rows.begin(), rows.end(), [](const auto &r) {
             return r.key && r.value && (uintptr_t)r.key % 16 == 0 && (uintptr_t)r.value % 16 == 0;
         }) && BulkKernelSupported(naive_attention_small::Swa, sizeof(naive_attention_small::SwaStorage), 90)) {
@@ -9612,7 +9785,7 @@ void FastllmCudaNaiveBatchSWADecode(const fastllm::Data &query,
         const int64_t work = (int64_t)heads * count;
         const bool wideTile = WideSwaOutputTile(work);
         const int outputTile = wideTile ? 128 : kSwaOutputTile;
-        const int threads = wideTile ? (work > 128 ? 512 : 1024)
+        const int threads = wideTile ? ((work > 128 || ringArch == 90) ? 512 : 1024)
             : (heads == 8 || heads == 16 ? 1024 : kSwaThreads);
         auto kernel = wideTile
             ? (threads == 512

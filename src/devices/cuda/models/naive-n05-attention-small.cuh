@@ -154,8 +154,8 @@ __device__ __forceinline__ void SwaValues(const BF (*values)[136], const BF (*pr
                                           int n, int w, int l) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     float sums[4] = {}, errors[4] = {};
-#pragma unroll
-    for (int k = 0; k < 128; k += 16) {
+    const int copyRows = min(128, (n + 15) & ~15);
+    for (int k = 0; k < copyRows; k += 16) {
         uint32_t a[4], b[2];
         ldt4(a, &values[k + (l & 7) + (l >> 4) * 8][w * 16 + ((l >> 3) & 1) * 8]);
         ld2(b, &prob[l & 7][k + ((l >> 3) & 1) * 8]);
@@ -220,20 +220,46 @@ __global__ __launch_bounds__(256) void Swa(const BF *query, FastllmNaiveDSABatch
     }
     extern __shared__ __align__(16) unsigned char bytes[];
     auto &s = *(SwaStorage *)bytes;
+    const int copyRows = min(128, (n + 15) & ~15);
     if (t < 128)
-        s.selected[t] = index(r, t, length, true);
+        s.selected[t] = t < copyRows ? index(r, t, length, true) : -1;
+    __syncthreads();
+    if (!r.fp8) {
+        for (int i = t; i < copyRows * 24; i += 256) {
+            int k = s.selected[i / 24], d = i % 24 * 8;
+            naive_dsa_decode::Copy<true>(&s.keys[i / 24][d],
+                FastllmNaiveKVRow(r.key, false) + (size_t)max(k, 0) * r.keyStride + kh * 192 + d, k >= 0);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        for (int i = t; i < 8 * 24; i += 256) {
+            int h = i / 24, d = i % 24 * 8;
+            *(uint4 *)&s.query[h][d] = *(const uint4 *)(query + ((size_t)row * heads + head + h) * 192 + d);
+        }
+        for (int i = t; i < copyRows * 16; i += 256) {
+            int k = s.selected[i / 16], d = i % 16 * 8;
+            naive_dsa_decode::Copy<true>(&s.values[i / 16][d],
+                FastllmNaiveKVRow(r.value, false) + ((size_t)max(k, 0) * kvHeads + kh) * 128 + d, k >= 0);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        __syncthreads();
+        SwaScores(s.query, s.keys, s.prob, sink, head, n, w, l);
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+        SwaValues(s.values, s.prob, out + (size_t(row) * heads + head) * 128, n, w, l);
+        return;
+    }
     for (int i = t; i < 8 * 24; i += 256) {
         int h = i / 24, d = i % 24 * 8;
         *(uint4 *)&s.query[h][d] = *(const uint4 *)(query + ((size_t)row * heads + head + h) * 192 + d);
     }
-    __syncthreads();
     FastllmNaiveKV key(r.key, nullptr, 0, r.fp8), value(r.value, nullptr, 0, r.fp8);
-    for (int i = t; i < 128 * 24; i += 256) {
+    for (int i = t; i < copyRows * 24; i += 256) {
         int k = s.selected[i / 24], d = i % 24 * 8;
         naive_dsa_decode::Copy<false>(&s.keys[i / 24][d], key.Row(max(k, 0), r.keyStride) + kh * 192 + d,
                                       k >= 0);
     }
-    for (int i = t; i < 128 * 16; i += 256) {
+    for (int i = t; i < copyRows * 16; i += 256) {
         int k = s.selected[i / 16], d = i % 16 * 8;
         naive_dsa_decode::Copy<false>(&s.values[i / 16][d],
                                       value.Row(max(k, 0), kvHeads * 128) + kh * 128 + d, k >= 0);
