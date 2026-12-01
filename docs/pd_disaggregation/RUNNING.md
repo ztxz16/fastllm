@@ -115,6 +115,25 @@ P/D 服务无需重启，传输模式随交接身份指定。需要同时保留�
 再启动 `router "$MODEL_PATH" --worker http://127.0.0.1:8300 --port 8001`。
 不带 `--router-managed` 的原有完整 `serve` 入口保持原路径。
 
+## Router 请求模型名
+
+`/v1/chat/completions`、`/v1/completions` 的 `model` 必须与 Router 配置的模型标识
+完全一致。不匹配返回 HTTP 404 和 `error.code=model_not_found`；空字符串或非字符串
+返回 HTTP 400 和 `error.code=invalid_model`。省略或 `null` 沿用当前模型。
+两种错误都在分词和路由前返回，流式请求同样返回 JSON 错误，不开始 SSE。
+
+默认标识是配置/权重指纹，不能直接将模型目录名当成该标识。
+需要使用可读名称时，在 Router、P、D（或完整后端）启动参数中统一添加
+`--pd-model-id Qwen3-production-v1`，然后在请求中填写：
+
+```json
+{"model":"Qwen3-production-v1","messages":[{"role":"user","content":"你好"}],"max_tokens":32}
+```
+
+指定标识不会切换或加载其他权重；部署者仍须保证同标识服务使用相同模型版本。
+接口校验采用 Python，正式选路及 P/D 交接采用 C++，GPU 拷贝采用 CUDA C++。
+字段检查见 [router.py:68](../../tools/fastllm_pytools/pd/router.py#L68)。
+
 ## 并行模式与部署矩阵
 
 Qwen2 MoE 普通 DP×TP 显式使用 `--moe-parallel-mode tp`，协调器为
@@ -154,6 +173,7 @@ CPU 协议脚本与 GPU 正式入口脚本分开运行；下面的 launcher 使�
 ```bash
 python3 test/distributed/pd/launch.py protocol
 python3 test/distributed/pd/launch.py router
+python3 test/distributed/pd/launch.py router_model
 python3 test/distributed/pd/launch.py ipc -- --devices 0,1
 python3 test/distributed/pd/launch.py generation -- \
   --router http://127.0.0.1:8000 --reference http://127.0.0.1:8001 \
@@ -193,6 +213,11 @@ python3 test/distributed/pd/launch.py performance -- \
 完整异常矩阵还需要服务器故障演练：在隔离测试部署中终止某个 rank，观察相关组停止、
 其他独立组继续；取消/断连发生在等待空间、逐层传输、Decode 和回传各阶段；同时记录
 请求、GPU 页池、在途访问与释放证据。不得把控制面桩测试当作这些场景已通过。
+
+`router_model` 是独立的 40 项 HTTP 适配测试，不需要模型、GPU 或原生扩展；
+使用正式请求准备和 HTTP 响应代码，分词、生成及原生重试预算使用替身。
+核验合法请求的响应及非法模型在分词/生成前被拒绝，不替代 `router` 原生路由测试。
+结果按既有规范保存 Markdown、CSV、JSON、XLSX 和退出码。
 
 ## 控制面与退出
 

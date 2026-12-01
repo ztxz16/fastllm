@@ -19,6 +19,14 @@ from .protocol import Identity, Peer, MAX_META_BYTES, new_id
 from .retry import RetryBudget
 
 
+class ModelRequestError(ValueError):
+    def __init__(self, message, *, status, error_type, code):
+        """/** 保存模型字段错误及对应的 OpenAI 风格 HTTP 响应。 */"""
+        super().__init__(message)
+        self.status = status
+        self.detail = dict(message=message, type=error_type, param="model", code=code)
+
+
 class Router:
     def __init__(self, registry, services, *, token, model_id, tokenizer, model_path,
                  mode="pull", timeout=300, attempts=1, health_interval=60, health_timeout=5, long_threshold=512,
@@ -58,6 +66,19 @@ class Router:
         return _core.stream('router.Router._generate_full', locals())
 
     def prepare(self, body):
+        """/** 校验对外请求后准备 Token；模型名错误不得进入分词、选路或重试。 */"""
+        if not isinstance(body, dict):
+            raise ValueError("request must be a JSON object")
+        model = body.get("model")
+        if model is not None:
+            if not isinstance(model, str) or not model:
+                raise ModelRequestError("model must be a nonempty string or null",
+                    status=400, error_type="InvalidRequestError", code="invalid_model")
+            if model != self.model_id:
+                raise ModelRequestError(
+                    f"The model {model[:256]!r} does not exist. Expected {self.model_id!r}.",
+                    status=404, error_type="NotFoundError", code="model_not_found")
+
         from ..qwen3_process_chat import prepare_request, validate_request
         for field in ("tools", "tool_choice", "response_format", "logit_bias", "suffix"):
             if body.get(field):
@@ -111,6 +132,8 @@ def serve(router, host, port):
                 if not 0 < size <= MAX_META_BYTES:
                     return self._reply(413, dict(error="invalid body size"))
                 body = json.loads(self.rfile.read(size))
+                if not isinstance(body, dict):
+                    raise ValueError("request must be a JSON object")
                 if self.path == "/internal/workers/register":
                     router.register(body["role"], body["url"])
                     return self._reply(200, dict(registered=True))
@@ -183,6 +206,9 @@ def serve(router, host, port):
                     self._reply(200, response)
             except (BrokenPipeError, ConnectionResetError):
                 budget.cancelled = True
+            except ModelRequestError as error:
+                if not responded:
+                    self._reply(error.status, dict(error=error.detail))
             except Exception as error:
                 if not responded:
                     self._reply(400 if isinstance(error, (ValueError, KeyError)) else 503, dict(error=str(error)))

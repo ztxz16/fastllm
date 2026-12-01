@@ -26,6 +26,7 @@ Router 选择 P/D 服务、协调交接并统一输出；KV 数据由 P/D 之间
 |---|---|
 | [并行模式](#并行模式)与 [KV 重分片](#kv-重分片) | P/D 部署组合、分片映射及职责边界。 |
 | [Router 与现有调度](#routerproxy-与现有调度复用) | 服务选择、策略、健康检查、重试和容量背压。 |
+| [Router 请求模型校验](#router-request-model) | 请求模型名与当前部署一致；不匹配返回 404，实施项 PD-42。 |
 | [PD 单副本连续批处理](#pd-continuous-batching) | 同副本多请求合批、逐轮加入与退出，以及真实运行请求数评分；实施项 PD-39、PD-40。 |
 | [普通 TP 副本 KV 统一管理](#tp-kv-coordination) | 统一容量、请求预算、整组分配与释放确认；实施项 PD-41。 |
 | [请求交接流程（图 2）](#kv-推送与拉取) | 短 Prompt 推送/拉取，以及长 Prompt 逐层传输。 |
@@ -121,6 +122,34 @@ D 副本 2 所需的 KV 和原始请求就绪后，从首个输出 Token 开始�
   入口只转交请求和交接元数据。
 
 记录日期：2026-11-24。状态：需求已确认，待实现。具体接口与复用方案后续补充。
+
+<a id="router-request-model"></a>
+
+## Router 请求模型校验
+
+一个 Router 对应一个已配置模型。`/v1/chat/completions` 和 `/v1/completions`
+收到显式 `model` 时，必须与 Router 的模型标识完全一致；大小写与空格不做转换。
+同一入口用于 PD pull、push 及完整服务路由，流式与非流式执行相同检查。
+
+| 请求中的 `model` | 行为 |
+| --- | --- |
+| 等于当前模型标识 | 继续准备请求并路由 |
+| 其他非空字符串 | HTTP 404；`error.type=NotFoundError`，`error.code=model_not_found` |
+| 空字符串或非字符串值 | HTTP 400；`error.type=InvalidRequestError`，`error.code=invalid_model` |
+| 省略或 `null` | 使用当前模型，兼容现有调用 |
+
+两种模型字段错误均返回 JSON，`error.param=model`；即使请求了流式输出，也不会先发送
+成功响应或 SSE。校验先于分词、服务选择、生成与请求级重试。
+模型标识默认由模型配置/权重生成，也可在 Router 和全部后端统一使用 `--pd-model-id`；
+该选项原有的权重一致性责任仍适用。运行方式见 [运行说明](RUNNING.md#router-请求模型名)。
+
+实现边界：Python 在既有 HTTP 接口适配层校验请求字段和构造错误响应，见
+[router.py:68](../../tools/fastllm_pytools/pd/router.py#L68)；
+C++ 继续负责服务选择、P/D 配对及 KV 元信息中的模型一致性检查，CUDA C++ 负责实际 GPU 传输。
+本项不提供多模型加载、动态切换或多模型路由。
+独立回归调用正式 Python HTTP 入口，替换分词器、生成器与原生重试预算，覆盖两个接口、
+流式开关、Token ID 输入和字段拒绝；不将该结果解释为 C++ 选路或 GPU 生成验收。
+当前验收状态统一见 [PD-42](../../project/TODO.md#pd-42)。
 
 ## Router 服务健康检查
 

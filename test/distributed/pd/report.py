@@ -39,6 +39,17 @@ def run(cases, output, *, backend, metadata_extra=None, scope="控制与映射�
         native_core=native_metadata,
         seed=20261126, warmup=0, iterations=1, repeats=1)
     metadata.update(metadata_extra or {})
+    return run_cases(cases, output, metadata=metadata, scope=scope)
+
+
+def run_cases(cases, output, *, metadata, scope):
+    """/** 保存独立用例的结果；调用方明确实际后端，原生校验仍由 run 强制执行。 */"""
+    if not 1 <= len(cases) <= 50 or len({name for name, _ in cases}) != len(cases):
+        raise ValueError("each script requires 1..50 uniquely named cases")
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / "summary.json").exists():
+        raise ValueError("refusing to overwrite a historical test run")
     rows = []
     try:
         for name, case in cases:
