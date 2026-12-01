@@ -26,6 +26,7 @@ Router 选择 P/D 服务、协调交接并统一输出；KV 数据由 P/D 之间
 |---|---|
 | [并行模式](#并行模式)与 [KV 重分片](#kv-重分片) | P/D 部署组合、分片映射及职责边界。 |
 | [Router 与现有调度](#routerproxy-与现有调度复用) | 服务选择、策略、健康检查、重试和容量背压。 |
+| [PD 单副本连续批处理](#pd-continuous-batching) | 同副本多请求合批、逐轮加入与退出，以及真实运行请求数评分；实施项 PD-39、PD-40。 |
 | [请求交接流程（图 2）](#kv-推送与拉取) | 短 Prompt 推送/拉取，以及长 Prompt 逐层传输。 |
 | [P→D 前缀命中免重复传输](#p-to-d-prefix-reuse) | D 复用本地匹配前缀，push/pull 仅传缺少的 KV；实施项 PD-36。 |
 | [Pull 元信息检查（图 5）](#pull-metadata-checks)与 [传输 ID（图 6）](#pull-transfer-id) | 当前短 Prompt Pull 的检查阶段、ID 生成与分发时机。 |
@@ -246,6 +247,46 @@ FT 的 PD Router 采用以下命令行配置项与默认值：
 [退避规则，REFERENCE.md:268](https://github.com/sgl-project/sglang/blob/main/sgl-router/REFERENCE.md#L268)。
 
 记录日期：2026-11-24。状态：需求已确认，待实现。具体配置名、错误上报与状态接口后续补充。
+
+<a id="pd-continuous-batching"></a>
+
+## PD 单副本连续批处理
+
+记录来源：2026-12-01 用户要求将同副本多请求连续批处理加入功能实现清单。
+当前状态统一见 [PD-39 连续批处理](../../project/TODO.md#pd-39)和
+[PD-40 多请求负载评分](../../project/TODO.md#pd-40)。
+
+**当前限制（本次源码核查）**：PD 原生执行适配在副本已有请求持有执行权时等待，见
+[pd_execution.cpp:190](../../src/distributed/pd_execution.cpp#L190)；评分中的运行占用仅按
+0/1 计数，见 [pd_execution.cpp:176](../../src/distributed/pd_execution.cpp#L176)。
+HTTP 并发、多个 DP 副本并行以及多份 KV 驻留，都不能作为同副本多请求合批的证据。
+
+**目标行为**：
+
+- P、D 各自在一个副本内调度多个请求；P 按 Token 预算组织 Prefill 批次，D 将 KV 已就绪的
+  请求合入 Decode 批次。请求数、每轮 Token 预算和可用 KV 容量共同限制准入。
+- 普通 Decode 中，A、B、C 可以在同一批次各推进一个 Token；A 完成后单独退出，
+  有容量时加入新就绪请求 E，B、C 继续推进，不等待整批请求全部结束才接纳新请求。
+- 普通 DP4TP2 是 4 个副本各自组织批次，每批由该副本的 2 个 TP worker 协作；
+  DP8TP1 是 8 个副本各自组织批次。Attention DP/EP 接入时保留 EP 组共同轮次和通信顺序，
+  按后端与部署组合分别验收，不将普通 DP 的通过结果扩大为 Attention DP/EP 已支持。
+- 每请求独立维护 KV、交接身份、采样状态和输出进度；兼容 push/pull 的就绪判断。
+  完成、取消、超时或抢占只处理对应请求，回收仍须等待实际在途计算和传输结束。
+- `load` 保留“基础分 + KV 附加分”结构；基础分使用实际等待请求数与运行请求数，
+  不再把整个副本的运行请求数压成忙闲 0/1。状态转换时计数不重复、不遗漏，与
+  [实例内路由统一 RT-01](../../project/TODO.md#rt-01)衔接；跨服务 Router 策略仍独立管理。
+
+**计划职责**：C++ 实现批次调度、负载计数及逐请求 KV/采样/输出生命周期；CUDA C++ 接入
+正式批计算、流同步及既有 Graph 流程；Python 仅负责服务入口、配置适配与测试编排。
+模型执行器必须真正接收多请求批次，不能仅移除互斥或修改评分中的数字。
+
+功能验收须记录同一副本、同一模型计算轮次的多个请求 ID 与实际批大小，并验证动态加入、
+完成退出、取消隔离、容量等待恢复及逐请求输出。Eager/Graph、并行组合和性能按各自范围
+登记；既有生成、生命周期和并发入口 PASS 保留，不据此认定连续批处理已验收。
+
+参考（2026-12-01 查阅）：[vLLM scheduler.py:815](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/scheduler.py#L815)、
+[SGLang PD decode.py:4250](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/disaggregation/decode.py#L4250)。
+参考其逐轮合批行为，不将 FT 评分系数声明为两者的通用公式。
 
 ## P/D 路由与背压
 
