@@ -608,9 +608,16 @@ void CudaRowTransfer::Collect(int rank, const Field *fields, size_t count) {
         if (rows.localToGlobal[group].size() == size_t(rows.Rows())) { owner = group; break; }
     }
     auto *broadcastSlot = static_cast<unsigned char *>(s.gather) + (owner < 0 ? 0 : size_t(owner) * sendBytes);
+    const bool tryCustomAllGather = owner < 0 && topology.attentionTP == 1 &&
+        topology.attentionDP == topology.Size() && topology.attentionDP > 1 &&
+        (rowBytes & 15) == 0 && (sendBytes & 15) == 0 &&
+        gatherBytes / 2 <= size_t(std::numeric_limits<int>::max()) &&
+        FastllmCudaCustomAllReduceMatches(topology.devices);
     if (topology.AttentionRank(rank) == 0) {
+        void *gatherInput = tryCustomAllGather
+            ? static_cast<unsigned char *>(s.gather) + size_t(rank) * sendBytes : s.send;
         if (owner < 0 || localRows) {
-            void *target = owner < 0 ? s.send : broadcastSlot;
+            void *target = owner >= 0 ? broadcastSlot : gatherInput;
             if (!TransferFourFields<true>(fields, count, rowBytes, target, nullptr, rows.bucket, localRows)) {
                 if (localRows < size_t(rows.bucket))
                     Check(cudaMemsetAsync(static_cast<unsigned char *>(target) + localRows * rowBytes, 0,
@@ -623,10 +630,13 @@ void CudaRowTransfer::Collect(int rank, const Field *fields, size_t count) {
                 }
             }
         }
-        if (owner >= 0)
+        if (owner >= 0) {
             impl->runtime.Broadcast(topology.leaders, rank, broadcastSlot, sendBytes, ScalarType::Byte, owner);
-        else
-            impl->runtime.AllGather(topology.leaders, rank, s.send, s.gather, sendBytes, ScalarType::Byte);
+        } else if (!tryCustomAllGather ||
+                   !FastllmCudaCustomAllGatherRows(s.gather, int(gatherBytes / 2), int(rowBytes / 2),
+                       BFLOAT16, topology.devices[rank])) {
+            impl->runtime.AllGather(topology.leaders, rank, gatherInput, s.gather, sendBytes, ScalarType::Byte);
+        }
     }
     impl->runtime.Broadcast(topology.attention[topology.AttentionOwner(rank)], rank,
         owner < 0 ? s.gather : broadcastSlot, owner < 0 ? gatherBytes : sendBytes, ScalarType::Byte);

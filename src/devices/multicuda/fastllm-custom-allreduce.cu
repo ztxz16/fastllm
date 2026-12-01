@@ -3707,6 +3707,17 @@ bool FastllmCudaCustomAllReduceEnabled() {
         state.ncclGeneration == FastllmGetNcclGeneration();
 }
 
+bool FastllmCudaCustomAllReduceMatches(const std::vector<int>& devices) {
+    CustomArState &state = GetCustomArState();
+    if (!state.runtimeEnabled.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return !state.resetting && state.initialized &&
+        state.ncclGeneration == FastllmGetNcclGeneration() &&
+        state.devices == devices;
+}
+
 bool FastllmCudaCustomAllReduceCanRun(int count, int dataType,
                                       int deviceId) {
     if (count <= 0) {

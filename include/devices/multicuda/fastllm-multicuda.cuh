@@ -39,6 +39,7 @@ bool FastllmCudaPeerAccessInit(const std::vector<int>& devices);
 // paths without the startup tests; 0 disables custom. Unsupported, disabled,
 // or capture-registration-missing calls return false so NCCL remains the fallback.
 bool FastllmCudaCustomAllReduceEnabled();
+bool FastllmCudaCustomAllReduceMatches(const std::vector<int>& devices);
 bool FastllmCudaCustomAllReduceCanRun(int count, int dataType, int deviceId);
 bool FastllmCudaCustomAllReduceInit(const std::vector<int>& devices);
 // Disable the published policy, drain the old device group and release all
