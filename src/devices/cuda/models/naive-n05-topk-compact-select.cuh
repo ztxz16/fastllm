@@ -1,12 +1,10 @@
 #pragma once
-#include "naive-n05-topk.cuh"
+#include "naive-n05-topk-common.cuh"
+#include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include <cstdint>
 
 namespace naive_topk {
-__device__ inline unsigned long long TopKOrder(unsigned scoreBits, int index) {
-    return ((unsigned long long)scoreBits << 32) | (0xffffffffu - (unsigned)index);
-}
-
 // Select a bounded superset of the top K before sorting it. A radix prefix can
 // stop as soon as at most capacity entries remain; no possible winner is lost.
 // If equal scores straddle a full candidate buffer, retain the lowest indices.

@@ -162,6 +162,21 @@ void FastllmCudaNaiveRopeQKScaleV(fastllm::Data &q, fastllm::Data &k,
     fastllm::Data &v, const fastllm::Data &positions,
     int heads, int kvHeads, int dim, int valueDim,
     int rotaryDim, float theta, float valueScale, const fastllm::Data *packedQkv = nullptr);
+struct FastllmNaiveSwaBatchItem {
+    int length, localPast, globalPast;
+    void *cacheKey, *cacheValue;
+};
+bool FastllmCudaNaiveSwaBatchPrepare(fastllm::Data &q, const fastllm::Data &packedQkv,
+    const fastllm::Data &positions, void *stagedKey, void *stagedValue,
+    const FastllmNaiveSwaBatchItem *items, int batchSize,
+    int heads, int kvHeads, int dim, int valueDim,
+    int rotaryDim, float theta, float valueScale, int window, bool ringCache);
+struct FastllmNaiveSwaPrefixSave {
+    int srcRow, rows;
+    void *dstKey, *dstValue;
+};
+bool FastllmCudaNaiveSwaSavePrefixes(const void *stagedKey, const void *stagedValue,
+    const FastllmNaiveSwaPrefixSave *saves, int count);
 // Decode/verify: rotate Q in place and write rotated K/indexer K and scaled V
 // directly to reserved caches. Inputs K/V remain unchanged; no metadata update.
 // An empty indexKey denotes SWA. Unsupported layouts return false before writes.
@@ -344,6 +359,9 @@ void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerIt
     int heads, int dim, int topK, bool fp8Query, fastllm::Data *scoreScratch = nullptr, bool fp8Compute = false);
 void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerItem> &items,
     int heads, int dim, int topK, bool fp8Query, fastllm::Data *scoreScratch, fastllm::NaiveIndexerCompute compute);
+void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerItem> &items,
+    int heads, int dim, int topK, bool fp8Query, fastllm::Data *scoreScratch, fastllm::NaiveIndexerCompute compute,
+    bool sortOutput);
 
 void FastllmCudaNaiveIndexer(const fastllm::Data &query,
                             const fastllm::Data &weights,

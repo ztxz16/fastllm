@@ -40,6 +40,8 @@
 #include "../../../math.cuh"
 #include "fmha_fusion.hpp"
 #include "sm100_fmha_load_tma_warpspecialized.hpp"
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 namespace cutlass::fmha::collective {
 
@@ -53,8 +55,10 @@ template <class Element_, class ElementQK_, class ElementPV_, class TileShapeQK_
           // (1, 2, 1) means they sit side by side (best for small Q / large K)
           class ThreadShape = Shape<_2, _1, _1>,
           // Asymmetric head dimensions can leave room for one additional K or V stage.
-          int ExtraK = 0, int ExtraV = 0, bool ApproximateExp2 = false, bool DelayRescale = false>
+          int ExtraK = 0, int ExtraV = 0, bool ApproximateExp2 = false, bool DelayRescale = false,
+          bool ReleasePreviousVEarly = false, bool PairedHeads = false>
 struct Sm100FmhaFwdMainloopTmaWarpspecialized {
+  static constexpr bool kPairedHeads = PairedHeads;
   using Element = Element_;
   using ElementQK = ElementQK_;
   using ElementPV = ElementPV_;
@@ -168,7 +172,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
   using Load = Sm100FmhaLoadTmaWarpspecialized<Element, CollectiveMmaQK, CollectiveMmaPV,
                                                SmemLayoutQ, SmemLayoutK, SmemLayoutV, TensorStorage,
-                                               PipelineQ, PipelineK, PipelineV, Mask, TileShape>;
+                                               PipelineQ, PipelineK, PipelineV, Mask, TileShape, PairedHeads>;
   using LayoutQ = typename Load::LayoutQ;
   using LayoutK = typename Load::LayoutK;
   using LayoutV = typename Load::LayoutV;
@@ -375,40 +379,53 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     // loop:
     mask_tile_count -= 1;
     for (; mask_tile_count > 0; mask_tile_count -= 1) {
-      // wait for Ki
-      k_index = (pipeline_k_consumer_state.index());
-      pipeline_k.consumer_wait(pipeline_k_consumer_state);
-      ++pipeline_k_consumer_state;
+      auto compute_first_scores = [&] {
+        // wait for Ki
+        k_index = (pipeline_k_consumer_state.index());
+        pipeline_k.consumer_wait(pipeline_k_consumer_state);
+        ++pipeline_k_consumer_state;
 
-      // gemm Q1 * Ki -> S1
-      gemm_zero_acc(mma_qk, tSrQ0, tSrK(_, _, _, k_index), tStS0);
+        // gemm Q1 * Ki -> S1
+        gemm_zero_acc(mma_qk, tSrQ0, tSrK(_, _, _, k_index), tStS0);
 
-      pipeline_s0.producer_commit(pipeline_s0_producer_state);
-      ++pipeline_s0_producer_state;
+        pipeline_s0.producer_commit(pipeline_s0_producer_state);
+        ++pipeline_s0_producer_state;
 
-      if constexpr (get<1>(ThreadShape{}) > 1) {
-        pipeline_k.consumer_release(pipeline_k_release_state);
-        ++pipeline_k_release_state;
+        if constexpr (get<1>(ThreadShape{}) > 1) {
+          pipeline_k.consumer_release(pipeline_k_release_state);
+          ++pipeline_k_release_state;
+        }
+      };
+      auto finish_previous_value = [&] {
+        // gemm P2 * V(i-1) -> O2
+        if constexpr (get<1>(ThreadShape{}) > 1) {
+          v_index = pipeline_v_consumer_state.index();
+          pipeline_v.consumer_wait(pipeline_v_consumer_state);
+          ++pipeline_v_consumer_state;
+        }
+
+        pipeline_corr.producer_acquire(pipeline_corr_producer_state);
+        pipeline_s1.producer_acquire(pipeline_s1_producer_state);
+
+        gemm_reset_zero_acc(mma_pv_ts, tOrP1, tOrV(_, _, _, v_index), tOtO1);
+
+        pipeline_corr.producer_commit(pipeline_corr_producer_state);
+        ++pipeline_corr_producer_state;
+
+        // release V(i-1)
+        pipeline_v.consumer_release(pipeline_v_release_state);
+        ++pipeline_v_release_state;
+      };
+
+      // With one V stage, releasing V(i-1) here lets the loader gather Vi during Q0 * Ki.
+      if constexpr (ReleasePreviousVEarly) {
+        static_assert(get<1>(ThreadShape{}) == 1);
+        finish_previous_value();
+        compute_first_scores();
+      } else {
+        compute_first_scores();
+        finish_previous_value();
       }
-
-      // gemm P2 * V(i-1) -> O2
-      if constexpr (get<1>(ThreadShape{}) > 1) {
-        v_index = pipeline_v_consumer_state.index();
-        pipeline_v.consumer_wait(pipeline_v_consumer_state);
-        ++pipeline_v_consumer_state;
-      }
-
-      pipeline_corr.producer_acquire(pipeline_corr_producer_state);
-      pipeline_s1.producer_acquire(pipeline_s1_producer_state);
-
-      gemm_reset_zero_acc(mma_pv_ts, tOrP1, tOrV(_, _, _, v_index), tOtO1);
-
-      pipeline_corr.producer_commit(pipeline_corr_producer_state);
-      ++pipeline_corr_producer_state;
-
-      // release V(i-1)
-      pipeline_v.consumer_release(pipeline_v_release_state);
-      ++pipeline_v_release_state;
 
       if constexpr (get<1>(ThreadShape{}) > 1) {
         k_index = (pipeline_k_consumer_state.index());
@@ -601,9 +618,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     NumericArrayConverter<Element, ElementQK, kConversionsPerStep> convert;
 
-    const int kReleasePipeCount = 10;  // must be multiple of 2
-
-    order_s.wait();
+    // Concurrent Softmax0 + Softmax1 on B300 (matches FA4 s0_s1_barrier=False).
 
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < size(tTMEM_LOADrS); i += 2) {
@@ -625,9 +640,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
       }
       tTMEM_STORErS_x4_e[i / kConversionsPerStep] = convert(in_conv);
 
-      if (i == size(tTMEM_LOADrS) - kReleasePipeCount) {
-        order_s.arrive();
-      }
+      // No S0->S1 order barrier.
 
       // this prevents register spills in fp16
       if constexpr (size<2>(tTMEM_STORErS_x4) == _2{}) {
@@ -649,38 +662,39 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     pipeline_s.consumer_release(pipeline_s_consumer_state);
     ++pipeline_s_consumer_state;
 
-    pipeline_c.producer_acquire(pipeline_c_producer_state);
-
-    ElementQK acc_scale = 0.5f * ::exp2f(scale * (old_row_max - row_max_safe));
-    row_sum *= acc_scale;
-    // row_sum = sum(reg_S)
-    float2 local_row_sum_f32x2 = make_float2(row_sum, row_sum);
-    float2 local_row_sum_1 = make_float2(0, 0);
-    float2 local_row_sum_2 = make_float2(0, 0);
-    float2 local_row_sum_3 = make_float2(0, 0);
+    // Overlap row_sum reduction with Correction before waiting on pipeline_c!
+    if (old_row_max != row_max_safe) {
+      ElementQK acc_scale;
+      if constexpr (ApproximateExp2) {
+        acc_scale = ::flashinfer::math::ptx_exp2(scale * (old_row_max - row_max_safe));
+      } else {
+        acc_scale = ::exp2f(scale * (old_row_max - row_max_safe));
+      }
+      row_sum *= acc_scale;
+    }
+    float2 local_row_sum_0 = make_float2(0.5f * row_sum, 0.5f * row_sum);
+    float2 local_row_sum_1 = make_float2(0.f, 0.f);
+    float2 local_row_sum_2 = make_float2(0.f, 0.f);
+    float2 local_row_sum_3 = make_float2(0.f, 0.f);
 
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < size(tTMEM_LOADrS); i += 8) {
-      // row_sum += tTMEM_LOADrS(i);
       float2 in = make_float2(tTMEM_LOADrS(i), tTMEM_LOADrS(i + 1));
-      cute::add(local_row_sum_f32x2, local_row_sum_f32x2, in);
-
-      in = make_float2(tTMEM_LOADrS(i + 2), tTMEM_LOADrS(i + 2 + 1));
+      cute::add(local_row_sum_0, local_row_sum_0, in);
+      in = make_float2(tTMEM_LOADrS(i + 2), tTMEM_LOADrS(i + 3));
       cute::add(local_row_sum_1, local_row_sum_1, in);
-
-      in = make_float2(tTMEM_LOADrS(i + 4), tTMEM_LOADrS(i + 4 + 1));
+      in = make_float2(tTMEM_LOADrS(i + 4), tTMEM_LOADrS(i + 5));
       cute::add(local_row_sum_2, local_row_sum_2, in);
-
-      in = make_float2(tTMEM_LOADrS(i + 6), tTMEM_LOADrS(i + 6 + 1));
+      in = make_float2(tTMEM_LOADrS(i + 6), tTMEM_LOADrS(i + 7));
       cute::add(local_row_sum_3, local_row_sum_3, in);
     }
 
-    cute::add(local_row_sum_f32x2, local_row_sum_f32x2, local_row_sum_1);
+    cute::add(local_row_sum_0, local_row_sum_0, local_row_sum_1);
     cute::add(local_row_sum_2, local_row_sum_2, local_row_sum_3);
-    cute::add(local_row_sum_f32x2, local_row_sum_f32x2, local_row_sum_2);
-    float local_row_sum = local_row_sum_f32x2.x + local_row_sum_f32x2.y;
+    cute::add(local_row_sum_0, local_row_sum_0, local_row_sum_2);
+    row_sum = local_row_sum_0.x + local_row_sum_0.y;
 
-    row_sum = local_row_sum;
+    pipeline_c.producer_acquire(pipeline_c_producer_state);
 
     if (final_call) {
       // re-acquire the S part in the final step
@@ -714,12 +728,25 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     ElementQK row_max = -INFINITY;
     ElementQK row_sum = 0;
-    init_softmax(Mask{}, blk_coord, problem_shape, params.scale_softmax, row_max, row_sum, 0);
+    if constexpr (PairedHeads) {
+      auto blk_coord_stage = blk_coord;
+      get<2, 0>(blk_coord_stage) = 2 * get<2, 0>(blk_coord) + int(stage);
+      init_softmax(Mask{}, blk_coord_stage, problem_shape, params.scale_softmax, row_max, row_sum, 0);
+    } else {
+      init_softmax(Mask{}, blk_coord, problem_shape, params.scale_softmax, row_max, row_sum, 0);
+    }
 
     Tensor cS_base = make_identity_tensor(select<0, 1>(TileShapeQK{}));
-    auto logical_offset = make_coord(get<0>(blk_coord) * get<0>(TileShape{}) +
-                                         (stage % get<0>(ThreadShape{})) * get<0>(TileShapeQK{}),
-                                     0 + (stage % get<1>(ThreadShape{})) * get<1>(TileShapeQK{}));
+    auto logical_offset = [&] {
+      if constexpr (PairedHeads) {
+        return make_coord(get<0>(blk_coord) * get<0>(TileShapeQK{}),
+                          0 + (stage % get<1>(ThreadShape{})) * get<1>(TileShapeQK{}));
+      } else {
+        return make_coord(get<0>(blk_coord) * get<0>(TileShape{}) +
+                              (stage % get<0>(ThreadShape{})) * get<0>(TileShapeQK{}),
+                          0 + (stage % get<1>(ThreadShape{})) * get<1>(TileShapeQK{}));
+      }
+    }();
     Tensor cS = domain_offset(logical_offset, cS_base);
 
     pipeline_c.producer_acquire(pipeline_c_producer_state);
@@ -758,7 +785,8 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
   }
 
   template <class Stage, class TensorO>
-  CUTLASS_DEVICE auto correction_epilogue(float scale, Stage stage, TensorO const& sO_01) {
+  CUTLASS_DEVICE auto correction_epilogue(float scale, Stage stage, TensorO const& sO_01,
+                                          uint32_t* out_mxfp8_scale = nullptr) {
     using ElementOut = typename TensorO::value_type;
 
     int thread_idx = threadIdx.x % (4 * cutlass::NumThreadsPerWarp);
@@ -803,9 +831,57 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     float2 scale_f32x2 = make_float2(scale, scale);
 
-    // loop:
-    //   TMEM_LOAD, FMUL2 scale, TMEM_STORE
-    CUTLASS_PRAGMA_UNROLL
+    if constexpr (std::is_same_v<ElementOut, cutlass::float_e4m3_t>) {
+      if (out_mxfp8_scale != nullptr) {
+        static_assert(kCorrectionTileSize == 32);
+        uint32_t packed_scales = 0;
+        CUTLASS_PRAGMA_NO_UNROLL
+        for (int i = 0; i < get<1>(TileShapePV{}) / 32; i++) {
+          Tensor tTMEM_LOADtO_i = tTMEM_LOADtO(_, _0{}, _0{}, i);
+          Tensor tTMEM_LOADsO_i = tTMEM_LOADsO(_, _0{}, _0{}, i);
+          Tensor tTMrO = make_tensor<ElementPV>(shape(tTMEM_LOADcO(_, _0{}, _0{}, i)));
+          copy(tiled_tmem_load, tTMEM_LOADtO_i, tTMrO);
+
+          __nv_bfloat162 max_pair = __floats2bfloat162_rn(0.f, 0.f);
+          CUTLASS_PRAGMA_UNROLL
+          for (int j = 0; j < 16; j++) {
+            float2 in = make_float2(tTMrO(2 * j), tTMrO(2 * j + 1));
+            float2 out;
+            cute::mul(out, scale_f32x2, in);
+            __nv_bfloat162 b = __floats2bfloat162_rn(out.x, out.y);
+            max_pair = __hmax2(max_pair, __habs2(b));
+            tTMrO(j) = __uint_as_float(*reinterpret_cast<const uint32_t*>(&b));
+          }
+          float2 mp = __bfloat1622float2(max_pair);
+          float maximum = fmaxf(0.f, fmaxf(mp.x, mp.y));
+          uint32_t bits = __float_as_uint(maximum / 448.f);
+          uint32_t raw_exp = (bits >> 23) + ((bits & 0x7fffffu) != 0);
+          uint32_t exponent = raw_exp < 1u ? 1u : (raw_exp > 254u ? 254u : raw_exp);
+          packed_scales |= (exponent & 0xffu) << (8 * i);
+          float inv = __uint_as_float(exponent == 254u ? 0x00400000u : (254u - exponent) << 23);
+
+          Tensor tSMrO = make_tensor_like<ElementOut>(tTMrO);
+          Tensor tSMrO_p = recast<__nv_fp8x2_storage_t>(tSMrO);
+          CUTLASS_PRAGMA_UNROLL
+          for (int j = 0; j < 16; j++) {
+            uint32_t raw = __float_as_uint(tTMrO(j));
+            float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
+            f.x *= inv;
+            f.y *= inv;
+            tSMrO_p(j) = __nv_cvt_float2_to_fp8x2(f, __NV_SATFINITE, __NV_E4M3);
+          }
+          Tensor tSMsO_i = recast<uint32_t>(tTMEM_LOADsO_i);
+          Tensor tSMrO_i = recast<uint32_t>(tSMrO);
+          copy(AutoVectorizingCopyWithAssumedAlignment<128>{}, tSMrO_i, tSMsO_i);
+        }
+        *out_mxfp8_scale = packed_scales;
+        cutlass::arch::fence_view_async_shared();
+        return;
+      }
+    }
+
+    // Keep loop non-unrolled so 64-register Correction warpgroup never spills.
+    CUTLASS_PRAGMA_NO_UNROLL
     for (int i = 0; i < get<1>(TileShapePV{}) / kCorrectionTileSize; i++) {
       Tensor tTMEM_LOADtO_i = tTMEM_LOADtO(_, _0{}, _0{}, i);
       Tensor tTMEM_LOADsO_i = tTMEM_LOADsO(_, _0{}, _0{}, i);
@@ -881,48 +957,25 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     float2 scale_f32x2 = make_float2(scale, scale);
 
-    Tensor tTMrO = make_tensor<ElementPV>(
-        make_shape(shape(tTMEM_LOADcO), Int<get<1>(TileShapePV{}) / kCorrectionTileSize>{}));
-
-    auto copy_in = [&](int i) {
+    // Single 16-column buffer in a non-unrolled loop: 16 regs live -> 0 spills in 64-reg Correction WG.
+    constexpr int count = get<1>(TileShapePV{}) / kCorrectionTileSize;
+    CUTLASS_PRAGMA_NO_UNROLL
+    for (int i = 0; i < count; i++) {
       Tensor tTMEM_LOADtO_i = tTMEM_LOADtO;
       tTMEM_LOADtO_i.data() = tTMEM_LOADtO_i.data().get() + uint32_t(i * kCorrectionTileSize);
-      Tensor tTMrO_i = tTMrO(_, i).compose(make_layout(shape<0>(tTMrO)));
-      copy(tiled_tmem_load, tTMEM_LOADtO_i, tTMrO_i);
-    };
-
-    auto copy_out = [&](int i) {
       Tensor tTMEM_STOREtO_i = tTMEM_STOREtO;
       tTMEM_STOREtO_i.data() = tTMEM_STOREtO_i.data().get() + uint32_t(i * kCorrectionTileSize);
-      Tensor tTMrO_i = tTMrO(_, i).compose(make_layout(shape<0>(tTMrO)));
-      copy(tiled_tmem_store, tTMrO_i, tTMEM_STOREtO_i);
-    };
-
-    // sequence: LLMSLMSLMSS
-
-    // loop:
-    //   TMEM_LOAD, FMUL2 scale, TMEM_STORE
-    copy_in(0);
-
-    int count = get<1>(TileShapePV{}) / kCorrectionTileSize;
-
-    CUTLASS_PRAGMA_UNROLL
-    for (int i = 0; i < count; i++) {
-      if (i != count - 1) {
-        copy_in(i + 1);
-      }
-
-      Tensor tTMrO_i = tTMrO(_, i).compose(make_layout(shape<0>(tTMrO)));
+      Tensor tTMrO = make_tensor<ElementPV>(shape(tTMEM_LOADcO));
+      copy(tiled_tmem_load, tTMEM_LOADtO_i, tTMrO);
       CUTLASS_PRAGMA_UNROLL
-      for (int j = 0; j < size(tTMrO_i); j += 2) {
-        float2 in = make_float2(tTMrO_i(j), tTMrO_i(j + 1));
+      for (int j = 0; j < size(tTMrO); j += 2) {
+        float2 in = make_float2(tTMrO(j), tTMrO(j + 1));
         float2 out;
         cute::mul(out, scale_f32x2, in);
-        tTMrO_i(j) = out.x;
-        tTMrO_i(j + 1) = out.y;
+        tTMrO(j) = out.x;
+        tTMrO(j + 1) = out.y;
       }
-
-      copy_out(i);
+      copy(tiled_tmem_store, tTMrO, tTMEM_STOREtO_i);
     }
   }
 
@@ -1054,7 +1107,22 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     Tensor sO = make_tensor(make_smem_ptr(shared_storage_epi.smem_o.data()),
                             typename TensorStorageEpi::SmemLayoutO{});
     Tensor gLSE = make_tensor(make_gmem_ptr(epilogue.params.ptr_LSE), epilogue.params.layout_LSE);
-    correction_epilogue(params.scale_output / tTMEM_LOADVrS(kIdxFinalRowSum), _0{}, sO);
+    uint32_t packed_mxfp8_0 = 0;
+    correction_epilogue(params.scale_output / tTMEM_LOADVrS(kIdxFinalRowSum), _0{}, sO,
+                        epilogue.params.ptr_mxfp8_scales != nullptr ? &packed_mxfp8_0 : nullptr);
+    if (epilogue.params.ptr_mxfp8_scales != nullptr) {
+      int qo_tile_idx = get<0>(blk_coord);
+      int qo_head_idx = PairedHeads ? (2 * get<2, 0>(blk_coord)) : get<2, 0>(blk_coord);
+      int batch_idx = get<2, 1>(blk_coord);
+      int qo_len = get<0>(problem_shape);
+      int segment_offset = get<0>(params_problem_shape).segment_offsets[batch_idx];
+      int row_idx = get<0>(tTMEM_LOADVcS(_0{})) +
+                    (PairedHeads ? int(get<0>(TileShapeQK{})) : int(get<0>(TileShape{}))) * qo_tile_idx;
+      if (row_idx < qo_len) {
+        epilogue.params.ptr_mxfp8_scales[size_t(qo_head_idx) * epilogue.params.mxfp8_scale_pitch +
+                                         segment_offset + row_idx] = packed_mxfp8_0;
+      }
+    }
     if (epilogue.params.ptr_LSE != nullptr) {
       int qo_tile_idx = get<0>(blk_coord);
       int qo_head_idx = get<2, 0>(blk_coord);
@@ -1091,7 +1159,23 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     pipeline_o.consumer_wait(pipeline_o_consumer_state);
     pipeline_epi.producer_acquire(pipeline_epi_producer_state);
 
-    correction_epilogue(params.scale_output / tTMEM_LOADVrS(kIdxFinalRowSum), _1{}, sO);
+    uint32_t packed_mxfp8_1 = 0;
+    correction_epilogue(params.scale_output / tTMEM_LOADVrS(kIdxFinalRowSum), _1{}, sO,
+                        epilogue.params.ptr_mxfp8_scales != nullptr ? &packed_mxfp8_1 : nullptr);
+    if (epilogue.params.ptr_mxfp8_scales != nullptr) {
+      int qo_tile_idx = get<0>(blk_coord);
+      int qo_head_idx = PairedHeads ? (2 * get<2, 0>(blk_coord) + 1) : get<2, 0>(blk_coord);
+      int batch_idx = get<2, 1>(blk_coord);
+      int qo_len = get<0>(problem_shape);
+      int segment_offset = get<0>(params_problem_shape).segment_offsets[batch_idx];
+      int row_idx = get<0>(tTMEM_LOADVcS(_0{})) +
+                    (PairedHeads ? (int(get<0>(TileShapeQK{})) * qo_tile_idx)
+                                 : (int(get<0>(TileShape{})) * qo_tile_idx + int(get<0>(TileShapeQK{}))));
+      if (row_idx < qo_len) {
+        epilogue.params.ptr_mxfp8_scales[size_t(qo_head_idx) * epilogue.params.mxfp8_scale_pitch +
+                                         segment_offset + row_idx] = packed_mxfp8_1;
+      }
+    }
 
     if (epilogue.params.ptr_LSE != nullptr) {
       int qo_tile_idx = get<0>(blk_coord);
@@ -1147,6 +1231,18 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     copy(tiled_copy, tOrO, tOgO(_, _, _, _0{}));
 
+    if (epilogue.params.ptr_mxfp8_scales != nullptr) {
+      int qo_tile_idx = get<0>(blk_coord);
+      int qo_head_idx = PairedHeads ? (2 * get<2, 0>(blk_coord)) : get<2, 0>(blk_coord);
+      int batch_idx = get<2, 1>(blk_coord);
+      int qo_len = get<0>(problem_shape);
+      int segment_offset = get<0>(params_problem_shape).segment_offsets[batch_idx];
+      int row_idx = thread_idx + (PairedHeads ? int(get<0>(TileShapeQK{})) : int(get<0>(TileShape{}))) * qo_tile_idx;
+      if (row_idx < qo_len) {
+        epilogue.params.ptr_mxfp8_scales[size_t(qo_head_idx) * epilogue.params.mxfp8_scale_pitch +
+                                         segment_offset + row_idx] = 0x01010101u;
+      }
+    }
     if (epilogue.params.ptr_LSE != nullptr) {
       int qo_tile_idx = get<0>(blk_coord);
       int qo_head_idx = get<2, 0>(blk_coord);
@@ -1167,6 +1263,19 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     cutlass::arch::fence_view_async_shared();
     pipeline_epi.producer_acquire(pipeline_epi_producer_state);
 
+    if (epilogue.params.ptr_mxfp8_scales != nullptr) {
+      int qo_tile_idx = get<0>(blk_coord);
+      int qo_head_idx = PairedHeads ? (2 * get<2, 0>(blk_coord) + 1) : get<2, 0>(blk_coord);
+      int batch_idx = get<2, 1>(blk_coord);
+      int qo_len = get<0>(problem_shape);
+      int segment_offset = get<0>(params_problem_shape).segment_offsets[batch_idx];
+      int row_idx = thread_idx + (PairedHeads ? (int(get<0>(TileShapeQK{})) * qo_tile_idx)
+                                              : (int(get<0>(TileShape{})) * qo_tile_idx + int(get<0>(TileShapeQK{}))));
+      if (row_idx < qo_len) {
+        epilogue.params.ptr_mxfp8_scales[size_t(qo_head_idx) * epilogue.params.mxfp8_scale_pitch +
+                                         segment_offset + row_idx] = 0x01010101u;
+      }
+    }
     if (epilogue.params.ptr_LSE != nullptr) {
       int qo_tile_idx = get<0>(blk_coord);
       int qo_head_idx = get<2, 0>(blk_coord);

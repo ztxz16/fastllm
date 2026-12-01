@@ -92,8 +92,11 @@ struct Length {
         CUTE_HOST_DEVICE int operator[](int batch) const { return batch * length; }
     } segment_offsets;
 };
+struct VarLength {
+    int segment_offsets[33];
+};
 constexpr int UnionRows = 16;
-constexpr int DenseRows = -1, DirectRows = -2;
+constexpr int DenseRows = -1;
 struct TileSpan { int first, count; };
 struct Membership {
     const uint32_t *bits;
@@ -106,9 +109,11 @@ struct Membership {
 }
 namespace cutlass::fmha::collective {
 template<> struct is_variable_length<blackwell_dsa::Length> : std::true_type {};
+template<> struct is_variable_length<blackwell_dsa::VarLength> : std::true_type {};
 }
 namespace cute {
 template<> struct is_integral<blackwell_dsa::Length> : true_type {};
+template<> struct is_integral<blackwell_dsa::VarLength> : true_type {};
 }
 #include "attention/blackwell/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp"
 #include "attention/blackwell/collective/sm100_fmha_fwd_epilogue_tma_warpspecialized.hpp"
@@ -159,17 +164,62 @@ struct TopKMask {
     }
 };
 
+// 1-CTA serpentine LPT scheduler for DSA UnionKernel: exact 256-bin descending
+// counting sort on union KV tile count, then snake-assign across SM wave slots so
+// every SM receives near-equal total KV tiles and the shortest groups fill any tail wave.
+__global__ void ScheduleUnionLPT(const int *__restrict__ lengths, int *__restrict__ order,
+        int groups, int slotsPerWave) {
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ int hist[256];
+    __shared__ int sorted[2048];
+    const int t = threadIdx.x;
+    hist[t] = 0;
+    __syncthreads();
+    for (int g = t; g < groups; g += 256) {
+        const int len = lengths[g];
+        const int trips = len > 0 ? min(256, (len + 127) >> 7) : 1;
+        atomicAdd(&hist[256 - trips], 1);
+    }
+    __syncthreads();
+    int before = 0;
+    Scan(scan).ExclusiveSum(hist[t], before);
+    hist[t] = before;
+    __syncthreads();
+    for (int g = t; g < groups; g += 256) {
+        const int len = lengths[g];
+        const int trips = len > 0 ? min(256, (len + 127) >> 7) : 1;
+        const int pos = atomicAdd(&hist[256 - trips], 1);
+        sorted[pos] = g;
+    }
+    __syncthreads();
+    const int fullWaves = groups / slotsPerWave;
+    const int rem = groups - fullWaves * slotsPerWave;
+    for (int r = t; r < groups; r += 256) {
+        const int w = r / slotsPerWave;
+        int s = r - w * slotsPerWave;
+        if (w < fullWaves) {
+            const bool flip = (rem > 0) ? ((w & 1) == ((fullWaves - 1) & 1)) : ((w & 1) != 0);
+            if (flip) s = (slotsPerWave - 1) - s;
+        }
+        order[w * slotsPerWave + s] = sorted[r];
+    }
+}
+
 struct TileScheduler {
     enum class Work { All, Compact, Dense };
     struct Arguments {
         int tiles, heads;
         const int *lengths;
         Work workType;
+        bool independentTiles = false;
+        const int *order = nullptr;
     };
     struct Params {
         int tiles, heads, work, grid;
         const int *lengths;
         Work workType;
+        const int *order;
     };
     Params params;
     int index;
@@ -177,7 +227,8 @@ struct TileScheduler {
     CUTLASS_DEVICE void skip() {
         if (params.workType == Work::All) return;
         while (index < params.work) {
-            const int tile = params.tiles - 1 - index / params.heads;
+            const int slot = index / params.heads;
+            const int tile = params.order ? params.order[slot] : (params.tiles - 1 - slot);
             const int length = params.lengths[tile];
             if (params.workType == Work::Dense ? length == DenseRows : length >= 0) break;
             index += params.grid;
@@ -185,14 +236,15 @@ struct TileScheduler {
     }
     static Params to_underlying_arguments(const Arguments &args, cutlass::KernelHardwareInfo hw) {
         int work = args.tiles * args.heads;
-        return {args.tiles, args.heads, work, std::min(work, hw.sm_count), args.lengths, args.workType};
+        const int grid = args.independentTiles ? work : std::min(work, hw.sm_count);
+        return {args.tiles, args.heads, work, grid, args.lengths, args.workType, args.order};
     }
     static dim3 get_grid_shape(const Params &p) { return dim3(p.grid); }
     CUTLASS_DEVICE bool is_valid() const { return index < params.work; }
     CUTLASS_DEVICE auto get_block_coord() const {
-        // Later query tiles traverse more causal keys. Issue them first so the
-        // last partial wave contains the least work across all KV heads.
-        return make_coord(params.tiles - 1 - index / params.heads, _0{}, make_coord(index % params.heads, 0));
+        const int slot = index / params.heads;
+        const int tile = params.order ? params.order[slot] : (params.tiles - 1 - slot);
+        return make_coord(tile, _0{}, make_coord(index % params.heads, 0));
     }
     CUTLASS_DEVICE TileScheduler &operator++() { index += params.grid; skip(); return *this; }
 };
@@ -219,11 +271,13 @@ struct UnionSchedule : cutlass::fmha::kernel::Sm100FmhaCtxKernelWarpspecializedS
 };
 using UnionKernel = cutlass::fmha::kernel::Sm100FmhaFwdKernelTmaWarpspecialized<
     UnionProblem, UnionMainloop, Epilogue, TileScheduler, UnionSchedule>;
+static_assert(UnionKernel::SharedStorageSize <= 232448);
 
 template<class ActiveKernel, class MaskData>
 cudaError_t Attention(BF16 *q, BF16 *k, BF16 *v, BF16 *out, MaskData mask,
         int rows, int keys, int kvHeads, int sms, cudaStream_t stream,
-        const int *lengths = nullptr, TileScheduler::Work work = TileScheduler::Work::All) {
+        const int *lengths = nullptr, TileScheduler::Work work = TileScheduler::Work::All,
+        bool independentTiles = false, const int *order = nullptr) {
     int m = rows * Group;
     auto p = make_tuple(Length{{m}}, Length{{keys}}, QKDim, make_tuple(make_tuple(1, kvHeads), 1),
                            mask);
@@ -244,7 +298,7 @@ cudaError_t Attention(BF16 *q, BF16 *k, BF16 *v, BF16 *out, MaskData mask,
     using ActiveOp = cutlass::fmha::device::FMHA<ActiveKernel>;
     typename ActiveOp::Arguments args{p, {(Element *)q, lq, (Element *)k, lk, (Element *)v, lv,
         1.f / sqrtf(float(QKDim)), 1.f, 1.f, 1.f, 1.f}, {outputBase, lo, nullptr, ll, m},
-        {(m + 255) / 256, kvHeads, lengths, work}, hw};
+        {(m + 255) / 256, kvHeads, lengths, work, independentTiles, order}, hw};
     auto params = ActiveKernel::to_underlying_arguments(args, nullptr);
     return ActiveOp::run(params, stream, false) == cutlass::Status::kSuccess ? cudaSuccess : cudaErrorLaunchFailure;
 }
@@ -257,9 +311,27 @@ __global__ void GatherKV(FastllmNaiveKV key, FastllmNaiveKV value, BF16 *k, BF16
     auto keyRow = key.Row(row, keyStride) + firstHead * QKDim;
     auto valueRow = value.Row(row, kvHeads * ValueDim) + firstHead * ValueDim;
     for (int i = threadIdx.x * 8; i < keyWidth; i += blockDim.x * 8)
-        *(uint4 *)(k + size_t(row) * keyWidth + i) = (keyRow + i).Load8();
+        __stcs((uint4 *)(k + size_t(row) * keyWidth + i), (keyRow + i).Load8());
     for (int i = threadIdx.x * 8; i < valueWidth; i += blockDim.x * 8)
-        *(uint4 *)(v + size_t(row) * valueWidth + i) = (valueRow + i).Load8();
+        __stcs((uint4 *)(v + size_t(row) * valueWidth + i), (valueRow + i).Load8());
+}
+
+// Specialized zero-idle-thread GatherKV for 4-head DSA stripes (96 K + 64 V = 160 threads/row, 2 rows/CTA).
+__global__ void __launch_bounds__(320, 4) GatherKV4Heads(
+        FastllmNaiveKV key, FastllmNaiveKV value, BF16 *__restrict__ k, BF16 *__restrict__ v,
+        int keys, int kvHeads, int keyStride, int firstHead) {
+    const int sub = threadIdx.x >= 160 ? 1 : 0;
+    const int t = sub ? (threadIdx.x - 160) : threadIdx.x;
+    const int row = blockIdx.x * 2 + sub;
+    if (row >= keys) return;
+    if (t < 96) {
+        auto keyRow = key.Row(row, keyStride) + firstHead * QKDim;
+        __stcs((uint4 *)(k + size_t(row) * (4 * QKDim)) + t, (keyRow + t * 8).Load8());
+    } else {
+        const int vi = t - 96;
+        auto valueRow = value.Row(row, kvHeads * ValueDim) + firstHead * ValueDim;
+        __stcs((uint4 *)(v + size_t(row) * (4 * ValueDim)) + vi, (valueRow + vi * 8).Load8());
+    }
 }
 
 __global__ void BuildTopKMask(const int *indices, uint32_t *bits, int keys, int count, int past,
@@ -308,35 +380,38 @@ __global__ void FindTileSpans(const uint32_t *bits, int stride, int rows, TileSp
     if (!threadIdx.x) spans[blockIdx.x] = hi < 0 ? TileSpan{0,1} : TileSpan{lo,hi-lo+1};
 }
 
-// One CTA attends two adjacent KV heads of a single query. The union
-// builder publishes the decision on the same stream for all sixteen rows.
-template<bool Pack>
-__global__ void __launch_bounds__(256, 2) DirectPrefill(const BF16 *q, FastllmNaiveDSARow base,
-        const int *routes, BF16 *out, int heads, FastllmMxfp8Activation packed, int firstRow) {
-    const int row = blockIdx.x;
-    if (routes[row / UnionRows] != DirectRows) return;
-    base.indices += size_t(row) * base.selectedCount;
-    base.length += row;
-    blackwell_decode::AttendRow<false, 2, true, Pack>(q, base, nullptr, out, heads, nullptr, nullptr, packed, firstRow);
-}
-
 // Model layout [row, KV head, group, dim]; FMHA layout [row, group, KV head, dim].
 template<bool Output, bool Pack = false>
-__global__ void ReorderHeads(const BF16 *src, BF16 *dst, const uint32_t *bits, int stride, int kvHeads, int firstHead = 0,
-        FastllmMxfp8Activation projection = {}, int firstRow = 0, const int *routes = nullptr) {
-    if (routes && routes[blockIdx.x / UnionRows] == DirectRows) return;
+__global__ void __launch_bounds__(128, 8) ReorderHeads(const BF16 *__restrict__ src, BF16 *__restrict__ dst,
+        const uint32_t *__restrict__ bits, int stride, int kvHeads, int firstHead = 0,
+        FastllmMxfp8Activation projection = {}, int firstRow = 0) {
     constexpr int dim = Output ? ValueDim : QKDim;
-    int row = blockIdx.x, kv = blockIdx.y;
-    bool valid = !Output || bits[row * stride + stride - 1] != 0;
+    const int row = blockIdx.x, kv = blockIdx.y;
+    const bool valid = !Output || bits[row * stride + stride - 1] != 0;
+    const bool coalescedScale = Pack && projection.swizzledRowOffset < 0;
     for (int i = threadIdx.x; i < Group * dim / 8; i += blockDim.x) {
-        int group = i / (dim / 8), col = i % (dim / 8);
-        size_t native = ((size_t(row) * kvHeads + kv + firstHead) * Group + group) * (dim / 8) + col;
-        size_t packed = ((size_t(row) * Group + group) * gridDim.y + kv) * (dim / 8) + col;
-        uint4 value = valid ? ((const uint4 *)src)[Output ? packed : native] : make_uint4(0,0,0,0);
-        ((uint4 *)dst)[Output ? native : packed] = value;
+        const int group = i / (dim / 8), col = i % (dim / 8);
+        const size_t native = ((size_t(row) * kvHeads + kv + firstHead) * Group + group) * (dim / 8) + col;
+        const size_t packed = ((size_t(row) * Group + group) * gridDim.y + kv) * (dim / 8) + col;
+        const uint4 value = valid ? __ldcs((const uint4 *)src + (Output ? packed : native)) : make_uint4(0,0,0,0);
+        __stcs((uint4 *)dst + (Output ? native : packed), value);
         if constexpr (Pack) {
             const int column = (((kv + firstHead) * Group + group) * dim) + col * 8;
-            fastllm_mxfp8::Store8(projection, firstRow + row, column, value);
+            if (coalescedScale) {
+                uint32_t exp;
+                const uint2 bytes = fastllm_mxfp8::PackActivation(
+                    reinterpret_cast<const __nv_bfloat162 *>(&value), exp, 0xffffffffu, false);
+                __stcs(reinterpret_cast<uint2 *>(projection.values + size_t(firstRow + row) * projection.width + column), bytes);
+                const uint32_t e1 = __shfl_down_sync(0xffffffffu, exp, 4, 16);
+                const uint32_t e2 = __shfl_down_sync(0xffffffffu, exp, 8, 16);
+                const uint32_t e3 = __shfl_down_sync(0xffffffffu, exp, 12, 16);
+                if ((col & 15) == 0) {
+                    reinterpret_cast<uint32_t *>(projection.scales)[size_t(column / 128) * projection.pitch + (firstRow + row)] =
+                        (exp & 0xffu) | ((e1 & 0xffu) << 8) | ((e2 & 0xffu) << 16) | ((e3 & 0xffu) << 24);
+                }
+            } else {
+                fastllm_mxfp8::Store8(projection, firstRow + row, column, value);
+            }
         }
     }
 }
@@ -395,6 +470,110 @@ using WindowLoop = Sm100FmhaFwdMainloopTmaWarpspecialized<Element, float, float,
 using WindowEpilogue = Sm100FmhaFwdEpilogueTmaWarpspecialized<Element, float, typename WindowLoop::TileShapePV, true>;
 using WindowKernel = cutlass::fmha::kernel::Sm100FmhaFwdKernelTmaWarpspecialized<
     WindowProblem, WindowLoop, WindowEpilogue, TileScheduler>;
+
+struct VarWindow {
+    const float *sink;
+};
+struct VarWindowMask {
+    template<class C, class P>
+    CUTLASS_DEVICE int kv_tile(int tile, const C &coord, const P &p) const {
+        int past = int(get<1>(p)) - int(get<0>(p));
+        return tile + max(0, int(get<0>(coord)) * 128 + past - 127) / 128;
+    }
+    template<class C, class T, class P>
+    CUTLASS_DEVICE int get_trip_count(const C &coord, const T &, const P &p) {
+        int past = int(get<1>(p)) - int(get<0>(p));
+        int end = min(int(get<1>(p)), (int(get<0>(coord)) + 1) * 128 + past);
+        return (end + 127) / 128 - kv_tile(0, coord, p);
+    }
+    template<class C, class T, class P>
+    CUTLASS_DEVICE int get_unmasked_trip_count(const C &, const T &, const P &) { return 0; }
+    template<class C, class T, class P>
+    CUTLASS_DEVICE int get_masked_trip_count(const C &c, const T &t, const P &p) { return get_trip_count(c, t, p); }
+    template<class Acc, class Coords, class P>
+    CUTLASS_DEVICE void apply_mask(Acc &a, const Coords &c, const P &p) {
+        int past = int(get<1>(p)) - int(get<0>(p));
+        int row = get<0>(c(0)), end = row + past;
+        int first = max(0, row / 128 * 128 + past - 127) / 128 * 128 + get<1>(c(0));
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size(a); ++i)
+            if (first + i > end || first + i < end - 127) a(i) = -INFINITY;
+    }
+    template<class C, class P>
+    CUTLASS_DEVICE void init_softmax(const C &coord, const P &p, float scale, float &maximum, float &sum) const {
+        if (auto sink = get<4>(p).sink) {
+            maximum = sink[int(get<2,0>(coord))] / scale;
+            sum = 1;
+        }
+    }
+};
+struct VarWindowScheduler {
+    struct Arguments {
+        int tileOffsets[33];
+        int batchSize, heads;
+    };
+    struct Params {
+        int tileOffsets[33];
+        int batchSize, heads, totalTiles, work, grid;
+    };
+    const Params &params;
+    int index;
+    CUTLASS_DEVICE VarWindowScheduler(const Params &p) : params(p), index(blockIdx.x) {}
+    static Params to_underlying_arguments(const Arguments &args, cutlass::KernelHardwareInfo hw) {
+        Params p{};
+        for (int i = 0; i <= args.batchSize; ++i) p.tileOffsets[i] = args.tileOffsets[i];
+        p.batchSize = args.batchSize;
+        p.heads = args.heads;
+        p.totalTiles = args.tileOffsets[args.batchSize];
+        p.work = p.totalTiles * args.heads;
+        p.grid = std::min(p.work, hw.sm_count);
+        return p;
+    }
+    static dim3 get_grid_shape(const Params &p) { return dim3(p.grid); }
+    CUTLASS_DEVICE bool is_valid() const { return index < params.work; }
+    CUTLASS_DEVICE auto get_block_coord() const {
+        const int globalTile = index / params.heads;
+        const int head = index % params.heads;
+        int batchIdx = 0;
+        while (batchIdx + 1 < params.batchSize && params.tileOffsets[batchIdx + 1] <= globalTile)
+            ++batchIdx;
+        const int localTile = globalTile - params.tileOffsets[batchIdx];
+        return make_coord(localTile, _0{}, make_coord(head, batchIdx));
+    }
+    CUTLASS_DEVICE VarWindowScheduler &operator++() { index += params.grid; return *this; }
+};
+using VarWindowProblem = tuple<VarLength, VarLength, int, tuple<tuple<int,int>,int>, VarWindow>;
+using VarWindowLoop = Sm100FmhaFwdMainloopTmaWarpspecialized<Element, float, float, Shape<_256,_128,_192>,
+    Shape<_256,_128,_128>, StrideQ, StrideK, StrideV, VarWindowMask, Shape<_2,_1,_1>, 1, 0, true, false, true, true>;
+using VarWindowMxfp8Epilogue = Sm100FmhaFwdEpilogueTmaWarpspecialized<
+    cutlass::float_e4m3_t, float, typename VarWindowLoop::TileShapePV, false, true>;
+using VarWindowMxfp8Kernel = cutlass::fmha::kernel::Sm100FmhaFwdKernelTmaWarpspecialized<
+    VarWindowProblem, VarWindowLoop, VarWindowMxfp8Epilogue, VarWindowScheduler>;
+static_assert(VarWindowMxfp8Kernel::SharedStorageSize <= 232448);
+
+bool PrepareVarWindowMxfp8Kernel(int device, int &smCount) {
+    static thread_local int cachedDevice = -1, cachedSms = 0;
+    static thread_local bool cachedReady = false;
+    if (cachedDevice == device && cachedReady) {
+        smCount = cachedSms;
+        return true;
+    }
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0)
+        return false;
+    auto attr = cudaFuncSetAttribute(cutlass::device_kernel<VarWindowMxfp8Kernel>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     VarWindowMxfp8Kernel::SharedStorageSize);
+    if (attr != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    cachedDevice = device;
+    cachedSms = sms;
+    cachedReady = true;
+    smCount = sms;
+    return true;
+}
 }
 
 bool FastllmCudaTryBlackwellSwa(const FastllmNaiveStagedSwa &item, const float *sink, int heads, int kvHeads) {
@@ -427,6 +606,81 @@ bool FastllmCudaTryBlackwellSwa(const FastllmNaiveStagedSwa &item, const float *
     return true;
 }
 
+bool FastllmCudaCanBlackwellSwaBatchMxfp8(int batchSize, int totalQo, int maxQo,
+        int heads, int kvHeads, FastllmMxfp8Activation output) {
+    using namespace blackwell_dsa;
+    if (batchSize <= 0 || batchSize > 32 || totalQo <= 0 || maxQo <= 0 ||
+        kvHeads <= 0 || heads != kvHeads * 8 ||
+        !FastllmCudaHasBlackwellIndexerAttention() || FastllmCudaGraphIsCapturingFast() ||
+        !output.Matches(totalQo, heads * ValueDim) || output.swizzledRowOffset >= 0 ||
+        uintptr_t(output.values) <= size_t(maxQo) * heads * ValueDim ||
+        (uintptr_t(output.values) % 16) != 0 || (uintptr_t(output.scales) % 4) != 0)
+        return false;
+    int sms = 0;
+    return PrepareVarWindowMxfp8Kernel(FastllmCudaGetDevice(), sms);
+}
+
+bool FastllmCudaTryBlackwellSwaBatchMxfp8(
+        const void *query, const void *key, const void *value, const float *sink,
+        const int *qOffsets, const int *kvOffsets, int batchSize,
+        int heads, int kvHeads, FastllmMxfp8Activation output) {
+    using namespace blackwell_dsa;
+    if (!query || !key || !value || !qOffsets || !kvOffsets ||
+        batchSize <= 0 || batchSize > 32 || kvHeads <= 0 || heads != kvHeads * 8 ||
+        !FastllmCudaHasBlackwellIndexerAttention() || FastllmCudaGraphIsCapturingFast())
+        return false;
+    VarLength qLen{}, kvLen{};
+    VarWindowScheduler::Arguments schedArgs{};
+    schedArgs.batchSize = batchSize;
+    schedArgs.heads = heads / 2;
+    schedArgs.tileOffsets[0] = 0;
+    int maxQo = 0;
+    for (int i = 0; i <= batchSize; ++i) {
+        qLen.segment_offsets[i] = qOffsets[i];
+        kvLen.segment_offsets[i] = kvOffsets[i];
+    }
+    if (qLen.segment_offsets[0] != 0 || kvLen.segment_offsets[0] != 0) return false;
+    for (int i = 0; i < batchSize; ++i) {
+        const int qo = qOffsets[i + 1] - qOffsets[i];
+        const int kv = kvOffsets[i + 1] - kvOffsets[i];
+        if (qo <= 0 || kv < qo || kv - qo > 127) return false;
+        maxQo = std::max(maxQo, qo);
+        schedArgs.tileOffsets[i + 1] = schedArgs.tileOffsets[i] + (qo + 127) / 128;
+    }
+    const int totalQo = qOffsets[batchSize], totalKv = kvOffsets[batchSize];
+    if (!output.Matches(totalQo, heads * ValueDim) || output.swizzledRowOffset >= 0 ||
+        uintptr_t(output.values) <= size_t(maxQo) * heads * ValueDim ||
+        (uintptr_t(output.values) % 16) != 0 || (uintptr_t(output.scales) % 4) != 0)
+        return false;
+    int sms = 0;
+    if (!PrepareVarWindowMxfp8Kernel(FastllmCudaGetDevice(), sms)) return false;
+
+    const int group = heads / kvHeads;
+    auto h = make_shape(group, kvHeads);
+    auto p = make_tuple(qLen, kvLen, QKDim, make_tuple(h, batchSize), VarWindow{sink});
+    auto lq = make_layout(make_shape(totalQo, QKDim, h), StrideQ{heads * QKDim, _1{}, {QKDim, group * QKDim}});
+    auto lk = make_layout(make_shape(totalKv, QKDim, h), StrideK{kvHeads * QKDim, _1{}, {_0{}, QKDim}});
+    auto lv = make_layout(make_shape(ValueDim, totalKv, h), StrideV{_1{}, kvHeads * ValueDim, {_0{}, ValueDim}});
+    auto lo = make_layout(make_shape(maxQo, ValueDim, make_shape(h, maxQo + totalQo)),
+        make_stride(heads * ValueDim, _1{}, make_stride(make_stride(ValueDim, group * ValueDim), heads * ValueDim)));
+    auto ll = make_layout(make_shape(totalQo, make_shape(heads, 1)), make_stride(heads, make_stride(_1{}, 1)));
+    cutlass::KernelHardwareInfo hw{};
+    hw.sm_count = sms;
+    auto *outputBase = reinterpret_cast<cutlass::float_e4m3_t *>(output.values) - size_t(maxQo) * heads * ValueDim;
+    using Op = cutlass::fmha::device::FMHA<VarWindowMxfp8Kernel>;
+    typename Op::Arguments args{
+        p,
+        {(Element *)query, lq, (Element *)key, lk, (Element *)value, lv,
+         1.f / sqrtf(float(QKDim)), 1.f, 1.f, 1.f, 1.f},
+        {outputBase, lo, nullptr, ll, maxQo, reinterpret_cast<uint32_t *>(output.scales), output.pitch},
+        schedArgs,
+        hw};
+    auto params = VarWindowMxfp8Kernel::to_underlying_arguments(args, nullptr);
+    auto result = Op::run(params, cudaStreamPerThread, false);
+    fastllm::AssertInFastLLM(result == cutlass::Status::kSuccess, "Naive Blackwell SWA batch MXFP8 prefill launch failed.");
+    return true;
+}
+
 static bool BlackwellAttention(const FastllmNaivePrefillAttentionItem &item,
         const fastllm::Data &sink, int heads, int kvHeads, int dim, int valueDim,
         const fastllm::Data &scratch, const fastllm::Data *scores) {
@@ -443,10 +697,11 @@ static bool BlackwellAttention(const FastllmNaivePrefillAttentionItem &item,
     int rows = q.dims[1], keys = k.dims[1];
     // Scanning logical tiles is efficient while the causal span is comparable
     // to TopK. Longer histories traverse the union of selected positions.
-    if (rows < 128 || int64_t(item.past) + rows > keys || ids.dataType != INT32 || ids.dims.size() != 2 ||
+    if (rows < 16 || int64_t(item.past) + rows > keys || ids.dataType != INT32 || ids.dims.size() != 2 ||
         ids.dims[0] != rows || ids.dims[1] <= 0) return false;
     const bool sparse = keys > 16384 || keys > int64_t(ids.dims[1]) * 8 ||
                         (ids.dims[1] == UnionKeys && keys > (scores ? 8192 : 3 * UnionKeys));
+    if (!sparse && rows < 128) return false;
     if (sparse && (ids.dims[1] > UnionKeys || (scores && (keys <= 8192 || ids.dims[1] != UnionKeys)))) return false;
     const int device = FastllmCudaGetDevice();
     auto resident = [device](const Data &d) {
@@ -458,7 +713,10 @@ static bool BlackwellAttention(const FastllmNaivePrefillAttentionItem &item,
         scratch.isPagedKVCache || (&scratch == item.output)) return false;
     // Never grow the caller's storage. A view lends only its logical slice.
     size_t bytes = scratch.isFake || scratch.cudaDataBorrowed ? scratch.GetBytes() : scratch.expansionBytes;
-    bytes = std::min(bytes, size_t(256) << 20);
+    // Long indexed requests can admit all KV heads in one stripe using the
+    // caller's existing loan. Short and score-fused requests keep their budget.
+    const bool longIndexed = sparse && !scores && keys > 16384;
+    bytes = std::min(bytes, size_t(longIndexed ? 2048 : 256) << 20);
     int maskStride = (keys - 1) / 32 + 2;
     if (scores && (keys > 16384 || (keys > 8192 && !sparse) || maskStride > ids.dims[1] ||
         scores->dataType != FLOAT32 || scores->dims != std::vector<int>({rows, keys}) ||
@@ -470,21 +728,31 @@ static bool BlackwellAttention(const FastllmNaivePrefillAttentionItem &item,
     const int words = (keys - 1) / 32 + 1;
     // A union contains at most one entry per logical key. Pad positions
     // to a full MMA tile and preserve 16-byte alignment of membership rows.
-    const int positionStride = std::min<int64_t>(UnionCapacity, ((int64_t(keys) + 127) / 128) * 128);
+    const bool pack = item.packed.Accepts(rows, heads * valueDim);
+    const int fullStride = std::min<int64_t>(UnionCapacity, ((int64_t(keys) + 127) / 128) * 128);
+    const bool useAdaptive = !longIndexed && words <= MaxBitmapWords;
+    auto bitmapWords = [words, sparse, useAdaptive](int positions) {
+        return sparse && useAdaptive && words > positions / UnionRows ? words : 0;
+    };
+    auto metadataBytes = [&](int positions) {
+        return sizeof(int) * (positions / UnionRows + positions / 32 + 4 + 2 + bitmapWords(positions));
+    };
+    const size_t perHead = Group * (dim + valueDim) * sizeof(BF16);
+    const int positionStride = fullStride;
     const int unionStride = positionStride / 32 + 4;
     const int denseStride = positionStride / UnionRows;
-    const bool externalBitmap = sparse && words > denseStride && words <= MaxBitmapWords;
+    const bool externalBitmap = bitmapWords(positionStride) != 0;
     // Span storage is per tile. Two words per row also cover alignment of each metadata plane.
     constexpr size_t metadataPadding = sizeof(TileSpan) + 2 * sizeof(uint32_t);
     int stripeHeads = kvHeads;
     size_t rowBytes = size_t(heads) * (dim + valueDim) * sizeof(BF16) + (scores ? 0 : maskStride * sizeof(uint32_t));
     if (sparse) {
         // Independent KV heads can share the same staging allocation in turns.
-        const size_t metadata = sizeof(int) * (positionStride / UnionRows + unionStride + 1 + (externalBitmap ? words : 0));
-        const size_t perHead = Group * (dim + valueDim) * sizeof(BF16);
-        const size_t reserve = 128 * metadata;
+        const size_t metadata = metadataBytes(positionStride);
+        const size_t minRows = std::min<size_t>(128, (rows + UnionRows - 1) / UnionRows * UnionRows);
+        const size_t reserve = minRows * metadata;
         int fit = std::min<size_t>(kvHeads, bytes > reserve ?
-            (bytes - reserve) / (kvPerHead * sizeof(BF16) + 128 * perHead) : 0);
+            (bytes - reserve) / (kvPerHead * sizeof(BF16) + minRows * perHead) : 0);
         // Equal stripes share a tensor map, including when the KV head count is odd.
         while (fit && kvHeads % fit) --fit;
         // Leave room for at least one wave of query tiles when a full-head
@@ -559,48 +827,32 @@ static bool BlackwellAttention(const FastllmNaivePrefillAttentionItem &item,
     cudaStream_t stream = cudaStreamPerThread;
     auto *spans = reinterpret_cast<TileSpan *>(out + outElems);
     auto *metadata = reinterpret_cast<uint32_t *>((uintptr_t(spans + (chunk + UnionRows - 1) / UnionRows) + 15) & ~uintptr_t(15));
-    const bool pack = item.packed.Accepts(rows, heads * valueDim);
     auto reorderOutput = pack ? ReorderHeads<true, true> : ReorderHeads<true>;
     if (sparse) {
         auto *positions = reinterpret_cast<int *>(metadata);
         int groups = chunk / UnionRows;
         auto *lengths = positions + size_t(groups) * positionStride;
-        auto *bits = (uint32_t *)(lengths + ((groups + 3) & ~3));
+        auto *order = lengths + ((groups + 3) & ~3);
+        auto *bits = (uint32_t *)(order + ((groups + 3) & ~3));
         auto *logical = externalBitmap ? bits + size_t(chunk) * unionStride : reinterpret_cast<uint32_t *>(positions);
-        UnionKV u{positions, lengths, bits, FastllmNaiveKV(k), FastllmNaiveKV(v), k.dims[2], kvHeads, positionStride, unionStride, kvElems != 0, {}};
-        if (u.staged) {
-            for (int i = 0; i < 2; ++i) {
-                const int width = stripeHeads * (i ? ValueDim : QKDim);
-                cuuint64_t shape[] = {cuuint64_t(width), cuuint64_t(keys)}, strides[] = {cuuint64_t(width * sizeof(BF16))};
-                cuuint32_t box[] = {64,1}, steps[] = {1,1};
-                if (cuTensorMapEncodeTiled(&u.maps[i], CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, i ? value : key,
-                        shape, strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                        CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-                    return false;
-            }
-        }
+        UnionKV u{positions, lengths, bits, FastllmNaiveKV(k), FastllmNaiveKV(v),
+                  key, value, k.dims[2], kvHeads, activeHeads, positionStride, unionStride, kvElems != 0};
         // The private index buffer survives staging, even when the score
         // matrix and the KV workspace are the same allocation.
         auto *rowMask = static_cast<uint32_t *>(ids.cudaData);
         if (scores) SelectScoreMask<512><<<rows,512,0,stream>>>(static_cast<const float *>(scores->cudaData),
             rowMask, keys, item.past, ids.dims[1], maskStride);
-        bool direct = !scores && keys > 16384 && k.dataType == FP8_E4M3 && kvHeads % 2 == 0 &&
-            ids.dims[1] == UnionKeys && k.dims[2] % 16 == 0 && u.staged && words <= MaxBitmapWords &&
-            k.isPagedKVCache == v.isPagedKVCache && (!k.isPagedKVCache || k.pageLen == v.pageLen);
-        constexpr int directBytes = blackwell_decode::Layout<2>::Bytes;
-        auto directKernel = pack ? DirectPrefill<true> : DirectPrefill<false>;
-        if (direct && cudaFuncSetAttribute(directKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          directBytes) != cudaSuccess) {
-            cudaGetLastError();
-            direct = false;
-        }
         for (int head = 0; head < kvHeads; head += activeHeads) {
-            if (u.staged) GatherKV<<<keys,128,0,stream>>>(u.key, u.value, key, value, kvHeads, k.dims[2],
-                                                         head, activeHeads);
+            if (u.staged) {
+                if (activeHeads == 4)
+                    GatherKV4Heads<<<(keys + 1) / 2, 320, 0, stream>>>(u.key, u.value, key, value, keys, kvHeads, k.dims[2], head);
+                else
+                    GatherKV<<<keys,128,0,stream>>>(u.key, u.value, key, value, kvHeads, k.dims[2], head, activeHeads);
+            }
             for (int first = 0; first < rows; first += chunk) {
                 int count = std::min(chunk, rows - first);
                 // A dense group reuses its compact-position storage for the logical bitmap.
-                const bool adaptive = u.staged && words <= MaxBitmapWords;
+                const bool adaptive = u.staged && useAdaptive;
                 const auto *selected = (const int*)ids.cudaData + size_t(first) * ids.dims[1];
                 const int windowWords = std::min(words, MaxBitmapWords);
                 const size_t shared = (2 * windowWords + UnionRows * UnionWords) * sizeof(uint32_t);
@@ -610,22 +862,18 @@ static bool BlackwellAttention(const FastllmNaivePrefillAttentionItem &item,
                         maskStride, positions, lengths, bits, spans, count, positionStride, unionStride, adaptive);
                 else
                     BuildUnion<<<(count + UnionRows - 1) / UnionRows,512,shared,stream>>>(selected, positions, lengths,
-                    bits, spans, count, item.past + first, ids.dims[1], windowWords, adaptive, direct, positionStride, unionStride);
-                if (direct && head == 0) {
-                    FastllmNaiveDSARow row{};
-                    row.key = u.key.base; row.value = u.value.base; row.indices = selected;
-                    row.keyPages = u.key.pages; row.valuePages = u.value.pages; row.pageLen = u.key.pageLen;
-                    row.fp8 = true; row.keyStride = u.keyStride; row.selectedCount = UnionKeys;
-                    row.length = item.past + first + 1; row.capacity = keys;
-                    directKernel<<<dim3(count, kvHeads / 2), 256, directBytes, stream>>>(
-                        (const BF16*)q.cudaData + size_t(first) * heads * dim, row, lengths,
-                        (BF16*)output.cudaData + size_t(first) * heads * valueDim, heads, item.packed.slice, first);
-                }
+                    bits, spans, count, item.past + first, ids.dims[1], windowWords, adaptive, positionStride, unionStride);
                 dim3 grid(count, activeHeads);
                 ReorderHeads<false><<<grid,128,0,stream>>>((const BF16*)q.cudaData + size_t(first) * heads * dim,
-                    query, nullptr, 0, kvHeads, head, {}, 0, direct ? lengths : nullptr);
+                    query, nullptr, 0, kvHeads, head);
+                const int chunkGroups = (count + UnionRows - 1) / UnionRows;
+                const int slotsPerWave = (activeHeads > 0 && sms % activeHeads == 0) ? (sms / activeHeads) : 0;
+                const bool useLpt = !adaptive && slotsPerWave > 0 && chunkGroups > slotsPerWave && chunkGroups <= 2048;
+                if (useLpt)
+                    ScheduleUnionLPT<<<1, 256, 0, stream>>>(lengths, order, chunkGroups, slotsPerWave);
                 status = Attention<UnionKernel>(query, query, query, out, u, count, 1, activeHeads, sms, stream,
-                    lengths, adaptive ? TileScheduler::Work::Compact : TileScheduler::Work::All);
+                    lengths, adaptive ? TileScheduler::Work::Compact : TileScheduler::Work::All, false,
+                    useLpt ? order : nullptr);
                 AssertInFastLLM(status == cudaSuccess, std::string("DSA compact prefill: ") + cudaGetErrorString(status));
                 if (adaptive) {
                     // Bound the descriptor to this chunk, including a partial final group.
@@ -639,7 +887,7 @@ static bool BlackwellAttention(const FastllmNaivePrefillAttentionItem &item,
                     AssertInFastLLM(status == cudaSuccess, std::string("DSA dense prefill: ") + cudaGetErrorString(status));
                 }
                 reorderOutput<<<grid,128,0,stream>>>(out, (BF16*)item.output->cudaData + size_t(first) * heads * valueDim,
-                    bits, unionStride, kvHeads, head, item.packed.slice, first, direct ? lengths : nullptr);
+                    bits, unionStride, kvHeads, head, item.packed.slice, first);
             }
         }
         status = cudaGetLastError();
@@ -653,7 +901,10 @@ static bool BlackwellAttention(const FastllmNaivePrefillAttentionItem &item,
         SelectScoreMask<256><<<rows, 256, 0, stream>>>((const float *)scores->cudaData,
             bitmap, keys, item.past, ids.dims[1], maskStride);
     }
-    GatherKV<<<keys,128,0,stream>>>(FastllmNaiveKV(k), FastllmNaiveKV(v), key, value, kvHeads, k.dims[2]);
+    if (kvHeads == 4)
+        GatherKV4Heads<<<(keys + 1) / 2, 320, 0, stream>>>(FastllmNaiveKV(k), FastllmNaiveKV(v), key, value, keys, kvHeads, k.dims[2], 0);
+    else
+        GatherKV<<<keys,128,0,stream>>>(FastllmNaiveKV(k), FastllmNaiveKV(v), key, value, kvHeads, k.dims[2]);
     for (int first = 0; first < rows; first += chunk) {
         int count = std::min(chunk, rows - first);
         auto *mask = scores ? bitmap + size_t(first) * maskStride : bitmap;
@@ -668,7 +919,7 @@ static bool BlackwellAttention(const FastllmNaivePrefillAttentionItem &item,
         status = Attention<Kernel>(query, key, value, out, Membership{mask, maskStride, item.past + first, trim ? spans : nullptr}, count, keys, kvHeads, sms, stream);
         AssertInFastLLM(status == cudaSuccess, std::string("DSA Blackwell prefill: ") + cudaGetErrorString(status));
         reorderOutput<<<grid,128,0,stream>>>(out, (BF16 *)item.output->cudaData + size_t(first) * heads * valueDim,
-            mask, maskStride, kvHeads, 0, item.packed.slice, first, nullptr);
+            mask, maskStride, kvHeads, 0, item.packed.slice, first);
     }
     status = cudaGetLastError();
     AssertInFastLLM(status == cudaSuccess, std::string("DSA Blackwell prefill: ") + cudaGetErrorString(status));

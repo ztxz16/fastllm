@@ -3,13 +3,16 @@
 // Reads existing standalone FP8 or BF16-plus-FP8 KV rows without repacking.
 // K and scales share each pipeline stage; rebound bases use cp.async fallback.
 #include "naive-n05-indexer-sm100.cuh"
+#include "naive-n05-prefill-set.cuh"
 #include <cuda.h>
 #include <cute/arch/mma_sm100_umma.hpp>
 #include <cute/arch/tmem_allocator_sm100.hpp>
 #include <cute/arch/copy_sm100.hpp>
 #include <cub/block/block_scan.cuh>
 #include <algorithm>
+#include <atomic>
 #include <map>
+#include <type_traits>
 namespace naive_indexer_sm100 {
 // A verify CTA shares one KV binding across four queries. Only the length,
 // query, weights index and destinations vary within the group.
@@ -60,10 +63,7 @@ __device__ uint64_t descriptor(void *p) {
     d.stride_byte_offset_ = 1024 >> 4;
     return d;
 }
-__device__ unsigned OrderedScoreBits(float value) {
-    unsigned bits = value == 0.f ? 0u : __float_as_uint(value);
-    return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
-}
+using naive_topk::OrderedScoreBits;
 __device__ void LoadVector(void *dst, const void *src, bool valid) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(address(dst)), "l"(src),
                  "r"(valid ? 16 : 0)
@@ -351,6 +351,35 @@ __global__ void PrepareVerify(const __grid_constant__ TmaBatch<VerifyQueries> ba
     }
 }
 
+static bool EncodeIndexerMaps(const void *data, size_t rowBytes, bool scaled,
+                              CUtensorMap &map, CUtensorMap &scaleMap) {
+    cuuint64_t shape[] = {128, 2147483647}, strides[] = {(cuuint64_t)rowBytes};
+    cuuint32_t box[] = {128, 128}, steps[] = {1, 1};
+    void *base = (char *)data + rowBytes - (scaled ? 144 : 128);
+    if (cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, base, shape, strides, box, steps,
+                               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                               CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+        return false;
+    shape[0] = 16;
+    box[0] = 16;
+    if (scaled && cuTensorMapEncodeTiled(&scaleMap, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, (char *)base + 128,
+                                         shape, strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                         CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+        return false;
+    return true;
+}
+
+struct PackedPrefillKeys {
+    const unsigned char *keys;
+    const float *scales;
+};
+struct PagedPrefillKeys {
+    FastllmNaiveKV key;
+    CUtensorMap map, scaleMap;
+};
+
 __global__ void GatherPrefillIndexKeys(FastllmNaiveKV cache, int stride, int first, int count, uint4 *packed, float *scales) {
     const int row = blockIdx.x * 16 + threadIdx.x / 8, lane = threadIdx.x % 8;
     if (row >= count) return;
@@ -359,17 +388,26 @@ __global__ void GatherPrefillIndexKeys(FastllmNaiveKV cache, int stride, int fir
     if (cache.scaledIndexer && lane == 0) scales[row] = cache.IndexScale(first + row, stride);
 }
 
+constexpr int SampleKeys = 2048;
+__global__ void GatherSampleKeys(FastllmNaiveKV cache, int stride, int length, uint4 *packed, float *scales) {
+    int row = blockIdx.x * 16 + threadIdx.x / 8, lane = threadIdx.x % 8;
+    int col = int(int64_t(row) * length / SampleKeys);
+    packed[row * 8 + lane] = static_cast<const uint4 *>(cache.IndexRow(col, stride).data)[lane];
+    if (cache.scaledIndexer && !lane) scales[row] = cache.IndexScale(col, stride);
+}
+
 // Eight groups of 16 query heads form the N dimension of one 128 x 128
 // UMMA. Each CTA reuses that Q tile across up to eight consecutive K tiles.
 constexpr int PrefillQueries = 8, PrefillKeys = 128, PrefillTiles = 8;
+template<class KeyInput>
 __global__ __launch_bounds__(128) void PrefillScores(const unsigned char *queries, const float *queryScales,
-        const __nv_bfloat16 *weights, const unsigned char *keys, const float *keyScales, float *scores,
+        const __nv_bfloat16 *weights, const __grid_constant__ KeyInput input, float *scores,
         int rows, int cols, int past, int keyOffset, int keyCount) {
     const int t = threadIdx.x, firstQ = PrefillQueries * blockIdx.y;
     const int firstK = PrefillKeys * PrefillTiles * blockIdx.x;
     const int end = min(keyCount, past + min(rows, firstQ + PrefillQueries) - keyOffset);
     const int liveTiles = min(PrefillTiles, (max(0, end - firstK) + PrefillKeys - 1) / PrefillKeys);
-    // Preserve the dense score contract for both the ordered and bitmap selectors.
+    // Dense scores include the masked suffix after the causal prefix.
     for (int n = liveTiles; n < PrefillTiles; ++n) {
         const int col = firstK + n * PrefillKeys + t;
         if (col >= keyCount) break;
@@ -378,7 +416,11 @@ __global__ __launch_bounds__(128) void PrefillScores(const unsigned char *querie
             if (firstQ + i < rows) scores[size_t(firstQ + i) * cols + keyOffset + col] = -INFINITY;
     }
     if (!liveTiles) return;
-    __shared__ __align__(1024) unsigned char q[128 * 128], k[128 * 128];
+    constexpr bool paged = std::is_same_v<KeyInput, PagedPrefillKeys>;
+    __shared__ __align__(1024) unsigned char q[128 * 128], packedK[paged ? 1 : 128 * 128];
+    extern __shared__ __align__(1024) unsigned char pageTile[];
+    auto *k = paged ? pageTile : packedK;
+    __shared__ uint64_t keyReady;
     __shared__ __align__(16) float factors[128];
     __shared__ uint64_t barrier;
     __shared__ uint32_t tmem;
@@ -388,6 +430,9 @@ __global__ __launch_bounds__(128) void PrefillScores(const unsigned char *querie
         allocator.release_allocation_lock();
     }
     if (!t) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(address(&barrier)));
+    if constexpr (paged) {
+        if (!t) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(address(&keyReady)));
+    }
     const size_t head = size_t(firstQ) * 16 + t;
     // Per-head activation scales are nonnegative, so they can be folded
     // into the weight before the paired FP32 dot-product reduction.
@@ -400,15 +445,25 @@ __global__ __launch_bounds__(128) void PrefillScores(const unsigned char *querie
     asm volatile("cp.async.commit_group;" ::: "memory");
     const uint64_t instruction = cute::UMMA::make_runtime_instr_desc<cutlass::float_e4m3_t,
         cutlass::float_e4m3_t, float, 128, 128, cute::UMMA::Major::K, cute::UMMA::Major::K>();
+    if constexpr (paged) {
+        asm volatile("cp.async.wait_all; fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
+    }
     for (int tile = 0; tile < liveTiles; ++tile) {
         const int first = firstK + tile * PrefillKeys;
-        for (int j = t; j < 128 * 8; j += 128) {
-            const int h = j / 8, offset = j % 8 * 16;
-            LoadVector(k + h * 128 + (offset ^ ((h & 7) * 16)),
-                keys + size_t(min(first + h, keyCount - 1)) * 128 + offset, first + h < keyCount);
+        if constexpr (paged) {
+            load_tma(input, first, k, &input.map, &input.scaleMap, k + 16384, &keyReady);
+            wait_bar(&keyReady, tile & 1);
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        } else {
+            for (int j = t; j < 128 * 8; j += 128) {
+                const int h = j / 8, offset = j % 8 * 16;
+                LoadVector(k + h * 128 + (offset ^ ((h & 7) * 16)),
+                    input.keys + size_t(min(first + h, keyCount - 1)) * 128 + offset, first + h < keyCount);
+            }
+            asm volatile("cp.async.commit_group; cp.async.wait_all; fence.proxy.async.shared::cta;" ::: "memory");
+            __syncthreads();
         }
-        asm volatile("cp.async.commit_group; cp.async.wait_all; fence.proxy.async.shared::cta;" ::: "memory");
-        __syncthreads();
         if (t < 32) {
             const auto kd = descriptor(k), qd = descriptor(q);
             #pragma unroll
@@ -420,7 +475,12 @@ __global__ __launch_bounds__(128) void PrefillScores(const unsigned char *querie
         wait_bar(&barrier, tile & 1);
         asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
         const int col = first + t;
-        const float ks = keyScales && col < keyCount ? keyScales[col] : 1.f;
+        float ks = 1.f;
+        if constexpr (paged) {
+            if (input.key.scaledIndexer) ks = reinterpret_cast<const float *>(k + 16384)[4 * t];
+        } else if (input.scales && col < keyCount) {
+            ks = input.scales[col];
+        }
         #pragma unroll
         for (int i = 0; i < PrefillQueries; ++i) {
             uint32_t v[16];
@@ -437,9 +497,11 @@ __global__ __launch_bounds__(128) void PrefillScores(const unsigned char *querie
                 asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(sum2) : "l"(values), "l"(factors2), "l"(sum2));
             }
             float sum = __uint_as_float(uint32_t(sum2)) + __uint_as_float(uint32_t(sum2 >> 32));
-            if (firstQ + i < rows && col < keyCount)
-                scores[size_t(firstQ + i) * cols + keyOffset + col] =
-                    keyOffset + col <= past + firstQ + i ? sum * ks : -INFINITY;
+            int row = firstQ + i;
+            float value = sum * ks;
+            if (row < rows && col < keyCount)
+                scores[size_t(row) * cols + keyOffset + col] =
+                    keyOffset + col <= past + row ? value : -INFINITY;
         }
         __syncthreads();
     }
@@ -496,23 +558,8 @@ bool Score(const Row *rows, int count, int capacity, const __nv_bfloat16 *weight
     const int rowBytes = rows[0].stride * (rows[0].key.fp8 ? 1 : 2);
     const bool scaled = rows[0].key.scaledIndexer;
     if (cached.base != rows[0].key.base || cached.rowBytes != rowBytes || cached.scaled != scaled) {
-        CUtensorMap map{};
-        cuuint64_t shape[] = {128, 2147483647}, strides[] = {(cuuint64_t)rowBytes};
-        cuuint32_t box[] = {128, 128}, steps[] = {1, 1};
-        void *base = (char *)rows[0].key.base + rowBytes - (scaled ? 144 : 128);
-        if (cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, base, shape, strides, box, steps,
-                                   CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                                   CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-                                   CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-            return false;
-        CUtensorMap scaleMap{};
-        shape[0] = 16;
-        box[0] = 16;
-        if (scaled && cuTensorMapEncodeTiled(&scaleMap, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, (char *)base + 128,
-                                             shape, strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE,
-                                             CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
-                                             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-            return false;
+        CUtensorMap map{}, scaleMap{};
+        if (!EncodeIndexerMaps(rows[0].key.base, rowBytes, scaled, map, scaleMap)) return false;
         cached.base = rows[0].key.base;
         cached.rowBytes = rowBytes;
         cached.scaled = scaled;
@@ -574,8 +621,12 @@ bool FastllmCudaNaivePrefillIndexerSm100(const __nv_bfloat16 *query, const __nv_
     const size_t qBytes = size_t(rows) * 16 * 128;
     const bool gather = cache.pages || rowBytes != 128 || cache.scaledIndexer;
     if (scratchBytes < qBytes) return false;
+    PagedPrefillKeys paged{};
+    // A 128-row TMA must fit in one physical page, including the final partial tile.
+    const bool readPages = cache.pages && cache.pageLen % PrefillKeys == 0 &&
+        EncodeIndexerMaps(cache.base, rowBytes, cache.scaledIndexer, paged.map, paged.scaleMap);
     int blockKeys = keys;
-    if (gather) {
+    if (gather && !readPages) {
         const size_t packedRowBytes = 128 + (cache.scaledIndexer ? sizeof(float) : 0);
         blockKeys = std::min<size_t>(keys, (scratchBytes - qBytes) / packedRowBytes);
         if (blockKeys < keys) blockKeys -= blockKeys % PrefillKeys;
@@ -583,14 +634,22 @@ bool FastllmCudaNaivePrefillIndexerSm100(const __nv_bfloat16 *query, const __nv_
     }
     // An SM-specific fatbin may not contain the active Blackwell variant.
     cudaFuncAttributes attr{};
-    if (cudaFuncGetAttributes(&attr, PrefillScores) != cudaSuccess || attr.binaryVersion < 100) {
+    if (cudaFuncGetAttributes(&attr, PrefillScores<PackedPrefillKeys>) != cudaSuccess || attr.binaryVersion < 100) {
         cudaGetLastError();
         return false;
     }
     auto *packedQ = static_cast<unsigned char *>(scratch);
+    PackPrefillQueries<<<(rows * 16 + 7) / 8, 256, 0, stream>>>(query, reinterpret_cast<unsigned *>(packedQ), queryScales, rows * 16);
+    if (readPages) {
+        paged.key = cache;
+        dim3 grid(1 + (keys - 1) / (PrefillKeys * PrefillTiles), (rows + PrefillQueries - 1) / PrefillQueries);
+        const size_t shared = 16384 + (cache.scaledIndexer ? 2048 : 0);
+        PrefillScores<<<grid, 128, shared, stream>>>(packedQ, queryScales, weights, paged, scores,
+                                                    rows, keys, past, 0, keys);
+        return cudaGetLastError() == cudaSuccess;
+    }
     auto *packedK = packedQ + qBytes;
     auto *keyScales = cache.scaledIndexer ? reinterpret_cast<float *>(packedK + size_t(blockKeys) * 128) : nullptr;
-    PackPrefillQueries<<<(rows * 16 + 7) / 8, 256, 0, stream>>>(query, reinterpret_cast<unsigned *>(packedQ), queryScales, rows * 16);
     // The quantized Q is shared by all K blocks. Dense scores retain their
     // full logical stride so causal masking and ordered selection are unchanged.
     for (int first = 0; first < keys;) {
@@ -599,9 +658,761 @@ bool FastllmCudaNaivePrefillIndexerSm100(const __nv_bfloat16 *query, const __nv_
             cache, stride, first, count, reinterpret_cast<uint4 *>(packedK), keyScales);
         dim3 grid(1 + (count - 1) / (PrefillKeys * PrefillTiles), (rows + PrefillQueries - 1) / PrefillQueries);
         PrefillScores<<<grid, 128, 0, stream>>>(packedQ, queryScales, weights,
-            gather ? packedK : reinterpret_cast<const unsigned char *>(cache.base), keyScales, scores,
+            PackedPrefillKeys{gather ? packedK : reinterpret_cast<const unsigned char *>(cache.base), keyScales}, scores,
             rows, keys, past, first, count);
         first += count;
     }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+
+namespace {
+
+__device__ __forceinline__ uint64_t MakeSmemDesc(void *p) {
+    cute::UMMA::SmemDescriptor d{};
+    d.version_ = 1;
+    d.layout_type_ = uint8_t(cute::UMMA::LayoutType::SWIZZLE_128B);
+    d.start_address_ = naive_indexer_sm100::address(p) >> 4;
+    d.stride_byte_offset_ = 1024 >> 4;
+    return d;
+}
+
+__device__ __forceinline__ float DecodeOrderedScore(unsigned bits) {
+    unsigned raw = (bits & 0x80000000u) ? (bits ^ 0x80000000u) : ~bits;
+    return __uint_as_float(raw);
+}
+
+__device__ __forceinline__ uint64_t Relu2xF32x2(uint32_t lo_u, uint32_t hi_u) {
+    float lo = __uint_as_float(lo_u), hi = __uint_as_float(hi_u);
+    float alo, ahi;
+    asm("abs.f32 %0, %1;" : "=f"(alo) : "f"(lo));
+    asm("abs.f32 %0, %1;" : "=f"(ahi) : "f"(hi));
+    uint64_t a, b, res;
+    asm("mov.b64 %0, {%1, %2};" : "=l"(a) : "f"(lo), "f"(hi));
+    asm("mov.b64 %0, {%1, %2};" : "=l"(b) : "f"(alo), "f"(ahi));
+    asm("add.f32x2 %0, %1, %2;" : "=l"(res) : "l"(b), "l"(a));
+    return res;
+}
+
+__device__ __forceinline__ void Dot16Pair2Acc(
+        const uint32_t *va, const uint64_t *fA,
+        const uint32_t *vb, const uint64_t *fB,
+        float ks, float &outA, float &outB) {
+    uint64_t a0, a1, b0, b1;
+    uint64_t ra0 = Relu2xF32x2(va[0], va[1]), ra1 = Relu2xF32x2(va[2], va[3]);
+    uint64_t rb0 = Relu2xF32x2(vb[0], vb[1]), rb1 = Relu2xF32x2(vb[2], vb[3]);
+    asm("mul.f32x2 %0, %1, %2;" : "=l"(a0) : "l"(ra0), "l"(fA[0]));
+    asm("mul.f32x2 %0, %1, %2;" : "=l"(a1) : "l"(ra1), "l"(fA[1]));
+    asm("mul.f32x2 %0, %1, %2;" : "=l"(b0) : "l"(rb0), "l"(fB[0]));
+    asm("mul.f32x2 %0, %1, %2;" : "=l"(b1) : "l"(rb1), "l"(fB[1]));
+    #pragma unroll
+    for (int k = 2; k < 8; k += 2) {
+        uint64_t xa0 = Relu2xF32x2(va[2 * k],     va[2 * k + 1]);
+        uint64_t xa1 = Relu2xF32x2(va[2 * k + 2], va[2 * k + 3]);
+        uint64_t xb0 = Relu2xF32x2(vb[2 * k],     vb[2 * k + 1]);
+        uint64_t xb1 = Relu2xF32x2(vb[2 * k + 2], vb[2 * k + 3]);
+        asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(a0) : "l"(xa0), "l"(fA[k]),     "l"(a0));
+        asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(a1) : "l"(xa1), "l"(fA[k + 1]), "l"(a1));
+        asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(b0) : "l"(xb0), "l"(fB[k]),     "l"(b0));
+        asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(b1) : "l"(xb1), "l"(fB[k + 1]), "l"(b1));
+    }
+    asm("add.f32x2 %0, %1, %2;" : "=l"(a0) : "l"(a0), "l"(a1));
+    asm("add.f32x2 %0, %1, %2;" : "=l"(b0) : "l"(b0), "l"(b1));
+    float alo, ahi, blo, bhi;
+    asm("mov.b64 {%0, %1}, %2;" : "=f"(alo), "=f"(ahi) : "l"(a0));
+    asm("mov.b64 {%0, %1}, %2;" : "=f"(blo), "=f"(bhi) : "l"(b0));
+    outA = (alo + ahi) * ks;
+    outB = (blo + bhi) * ks;
+}
+
+__device__ __forceinline__ void LoadTmem32(uint32_t addr, uint32_t *v) {
+    cute::SM100::TMEM::LOAD::SM100_TMEM_LOAD_32dp32b32x::copy(addr,
+        v[0],  v[1],  v[2],  v[3],  v[4],  v[5],  v[6],  v[7],
+        v[8],  v[9],  v[10], v[11], v[12], v[13], v[14], v[15],
+        v[16], v[17], v[18], v[19], v[20], v[21], v[22], v[23],
+        v[24], v[25], v[26], v[27], v[28], v[29], v[30], v[31]);
+}
+
+__device__ __forceinline__ void TmaLoadPagedKeyTile(
+        const naive_indexer_sm100::PagedPrefillKeys &p, int first,
+        unsigned char *kDst, unsigned char *sDst, uint64_t *bar) {
+    const int physical = p.key.PhysicalRow(first);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(naive_indexer_sm100::address(bar)),
+                    "r"(p.key.scaledIndexer ? 18432 : 16384) : "memory");
+    asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                 :: "r"(naive_indexer_sm100::address(kDst)), "l"(&p.map), "r"(0), "r"(physical),
+                    "r"(naive_indexer_sm100::address(bar)) : "memory");
+    if (p.key.scaledIndexer) {
+        asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                     :: "r"(naive_indexer_sm100::address(sDst)), "l"(&p.scaleMap), "r"(0), "r"(physical),
+                        "r"(naive_indexer_sm100::address(bar)) : "memory");
+    }
+}
+
+__global__ __launch_bounds__(128) void PrefillScoresSample16(
+        const unsigned char *queries, const float *queryScales, const __nv_bfloat16 *weights,
+        const unsigned char *sampleK, const float *sampleScales, float *samples, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    using namespace naive_indexer_sm100;
+    const int t = threadIdx.x, firstQ = 16 * blockIdx.y;
+    const int firstK = 1024 * blockIdx.x;
+    extern __shared__ __align__(1024) unsigned char sampleSmem[];
+    unsigned char *q = sampleSmem, *k = sampleSmem + 256 * 128;
+    __shared__ __align__(16) float factors[256];
+    __shared__ uint64_t barrier;
+    __shared__ uint32_t tmem;
+    if (t < 32) {
+        cute::TMEM::Allocator1Sm a;
+        a.allocate(256, &tmem);
+        a.release_allocation_lock();
+    }
+    if (!t) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(address(&barrier)));
+    for (int j = t; j < 256; j += 128) {
+        const int r = firstQ + (j >> 4);
+        const size_t head = size_t(r) * 16 + (j & 15);
+        factors[j] = r < rows ? 0.5f * float(weights[head]) * queryScales[head] : 0.f;
+    }
+    for (int j = t; j < 256 * 8; j += 128) {
+        const int h = j >> 3, off = (j & 7) << 4, r = firstQ + (h >> 4);
+        LoadVector(q + h * 128 + (off ^ ((h & 7) << 4)),
+                   queries + (size_t(min(rows - 1, r)) * 16 + (h & 15)) * 128 + off, r < rows);
+    }
+    asm volatile("cp.async.commit_group; cp.async.wait_all; fence.mbarrier_init.release.cluster; fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+    const uint64_t instr = cute::UMMA::make_runtime_instr_desc<cutlass::float_e4m3_t,
+        cutlass::float_e4m3_t, float, 128, 256, cute::UMMA::Major::K, cute::UMMA::Major::K>();
+    const uint64_t qd = MakeSmemDesc(q), kd = MakeSmemDesc(k);
+    const uint32_t dpOff = uint32_t(t >> 5) << 21;
+    for (int sub = 0; sub < 8; ++sub) {
+        for (int j = t; j < 128 * 8; j += 128) {
+            const int r = j >> 3, off = (j & 7) << 4;
+            LoadVector(k + r * 128 + (off ^ ((r & 7) << 4)),
+                       sampleK + (firstK + sub * 128 + r) * 128 + off, true);
+        }
+        asm volatile("cp.async.commit_group; cp.async.wait_all; fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
+        if (t < 32) {
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+            #pragma unroll
+            for (int d = 0; d < 128; d += 32)
+                cute::SM100_MMA_F8F6F4_SS::fma(kd + d / 16, qd + d / 16, tmem, d != 0, instr);
+            if (!t)
+                asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];"
+                             :: "r"(address(&barrier)) : "memory");
+        }
+        wait_bar(&barrier, sub & 1);
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        const int col = firstK + sub * 128 + t;
+        const float ks = sampleScales ? sampleScales[col] : 1.f;
+        for (int i = 0; i < 16; i += 2) {
+            uint32_t v[32];
+            LoadTmem32(tmem + dpOff + i * 16, v);
+            asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+            float v0, v1;
+            Dot16Pair2Acc(v, reinterpret_cast<const uint64_t *>(factors + i * 16),
+                          v + 16, reinterpret_cast<const uint64_t *>(factors + (i + 1) * 16), ks, v0, v1);
+            if (firstQ + i < rows) samples[size_t(firstQ + i) * SampleKeys + col] = v0;
+            if (firstQ + i + 1 < rows) samples[size_t(firstQ + i + 1) * SampleKeys + col] = v1;
+        }
+        __syncthreads();
+    }
+    if (t < 32) {
+        cute::TMEM::Allocator1Sm a;
+        a.free(tmem, 256);
+    }
+#endif
+}
+
+__global__ void SampleCutoffHist(const float *samples, unsigned *cut, int past, int length) {
+    using namespace naive_indexer_sm100;
+    constexpr int threads = 256, items = SampleKeys / threads;
+    using Scan = cub::BlockScan<int, threads>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ unsigned hist[256], prefix;
+    __shared__ int rank;
+    const int row = blockIdx.x, t = threadIdx.x, lane = t & 31;
+    const int valid = int((int64_t(past + row + 1) * SampleKeys + length - 1) / length);
+    const int target = min(valid - 1, max(0, int(int64_t(3800) * SampleKeys / length) - 1));
+    unsigned keys[items];
+    const float *src = samples + size_t(row) * SampleKeys;
+    #pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const int j = t + i * threads;
+        keys[i] = j < valid ? naive_topk::OrderedScoreBits(src[j]) : 0u;
+    }
+    if (!t) { prefix = 0; rank = target + 1; }
+    __syncthreads();
+    unsigned mask = 0;
+    #pragma unroll
+    for (int shift = 24; shift >= 16; shift -= 8) {
+        const unsigned prev = prefix;
+        const int wanted = rank;
+        hist[t] = 0;
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < items; ++i) {
+            const int bucket = ((keys[i] & mask) == prev) ? int((keys[i] >> shift) & 255u) : 256;
+            const unsigned peers = __match_any_sync(0xffffffff, bucket);
+            if (bucket < 256 && lane == __ffs(peers) - 1) atomicAdd(&hist[bucket], __popc(peers));
+        }
+        __syncthreads();
+        const int bin = 255 - t;
+        const int n = int(hist[bin]);
+        int before;
+        Scan(scan).ExclusiveSum(n, before);
+        if (before < wanted && before + n >= wanted) {
+            prefix = prev | (unsigned(bin) << shift);
+            rank = wanted - before;
+        }
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    if (!t) cut[row] = prefix;
+}
+
+// 4-Warpgroup (640-thread) zero-dense-write SM100/103 Indexer prefill scorer.
+// - 16 queries/CTA (4 queries/WG -> 4 active epilogue warps/SMSP, 0 reg spills)
+// - 6-stage paged TMA K/scale pipeline + double-buffered 128x256 FP8 UMMA
+// - Zero bar.sync inside K-tile loop; warp-private 64-entry SMEM ring buffers
+//   flushed as 256B coalesced streaming stores (st.global.cs.u64)
+template <int Stages>
+__global__ __launch_bounds__(640) void PrefillScoresSet4WG(
+        const unsigned char *queries, const float *queryScales, const __nv_bfloat16 *weights,
+        const __grid_constant__ naive_indexer_sm100::PagedPrefillKeys paged, const unsigned *cut,
+        unsigned long long *pairs, int *counts,
+        int rows, int past, int length) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    using namespace naive_indexer_sm100;
+    constexpr int QPerCTA = 16;
+    constexpr int Outputs = 2;
+
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int qGroup = (gridDim.y - 1) - int(blockIdx.y);
+    const int qBase = qGroup * QPerCTA;
+    constexpr int keyBegin = 0;
+    const int keyEnd = length;
+    const int maxKey = min(keyEnd, past + min(rows, qBase + QPerCTA));
+    const int liveTiles = (max(0, maxKey - keyBegin) + 127) / 128;
+
+    if (liveTiles <= 0) {
+        if (t < QPerCTA && qBase + t < rows) counts[qBase + t] = 0;
+        return;
+    }
+
+    extern __shared__ __align__(1024) unsigned char smem[];
+    unsigned char *qSmem = smem;
+    unsigned char *kSmem = qSmem + 32768;
+    unsigned char *sSmem = kSmem + Stages * 16384;
+    uint64_t *ringBase = reinterpret_cast<uint64_t *>(sSmem + Stages * 2048);
+
+    __shared__ __align__(16) float factors[4][4][16];
+    __shared__ float qCutF[4][4];
+    __shared__ int smemWp[16];
+    __shared__ uint64_t fullK[Stages], emptyK[Stages], fullC[Outputs], emptyC[Outputs];
+    __shared__ uint32_t tmem;
+
+    if (warp == 0) {
+        cute::TMEM::Allocator1Sm a;
+        a.allocate(Outputs * 256, &tmem);
+        a.release_allocation_lock();
+    }
+    if (t == 0) {
+        for (int s = 0; s < Stages; ++s) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(address(&fullK[s])));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 16;" :: "r"(address(&emptyK[s])));
+        }
+        for (int o = 0; o < Outputs; ++o) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(address(&fullC[o])));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 16;" :: "r"(address(&emptyC[o])));
+        }
+    }
+    for (int j = t; j < 256 * 8; j += 640) {
+        const int h = j >> 3, off = (j & 7) << 4, r = qBase + (h >> 4);
+        LoadVector(qSmem + h * 128 + (off ^ ((h & 7) << 4)),
+                   queries + (size_t(min(rows - 1, r)) * 16 + (h & 15)) * 128 + off, r < rows);
+    }
+    if (t < 256) {
+        const int r = qBase + (t >> 4), head = t & 15;
+        const int wg = (t >> 6) & 3, qi = (t >> 4) & 3;
+        factors[wg][qi][head] = r < rows ? 0.5f * float(weights[size_t(r) * 16 + head]) * queryScales[size_t(r) * 16 + head] : 0.f;
+    }
+    if (t < QPerCTA) {
+        const int wg = t >> 2, qi = t & 3, r = qBase + t;
+        qCutF[wg][qi] = r < rows ? DecodeOrderedScore(cut[r]) : INFINITY;
+        smemWp[t] = 0;
+    }
+    asm volatile("cp.async.commit_group; cp.async.wait_all; fence.mbarrier_init.release.cluster; fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+    if (t < 16) {
+        #pragma unroll
+        for (int s = 0; s < Stages; ++s) arrive_bar(&emptyK[s]);
+        #pragma unroll
+        for (int o = 0; o < Outputs; ++o) arrive_bar(&emptyC[o]);
+    }
+    __syncthreads();
+
+    if (warp >= 16) {
+        if (warp == 16) {
+            if (lane == 0) {
+                for (int tile = 0; tile < liveTiles; ++tile) {
+                    const int s = tile % Stages, kPhase = (tile / Stages) & 1;
+                    wait_bar(&emptyK[s], kPhase);
+                    TmaLoadPagedKeyTile(paged, keyBegin + tile * 128,
+                                        kSmem + s * 16384, sSmem + s * 2048, &fullK[s]);
+                }
+            }
+        } else if (warp == 17) {
+            const uint64_t instr = cute::UMMA::make_runtime_instr_desc<cutlass::float_e4m3_t,
+                cutlass::float_e4m3_t, float, 128, 256, cute::UMMA::Major::K, cute::UMMA::Major::K>();
+            const uint64_t qd = MakeSmemDesc(qSmem);
+            for (int tile = 0; tile < liveTiles; ++tile) {
+                const int s = tile % Stages, kPhase = (tile / Stages) & 1;
+                const int out = tile & 1, cPhase = (tile >> 1) & 1;
+                if (lane == 0) {
+                    wait_bar(&fullK[s], kPhase);
+                    wait_bar(&emptyC[out], cPhase);
+                }
+                __syncwarp();
+                asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+                const uint64_t kd = MakeSmemDesc(kSmem + s * 16384);
+                const uint32_t tmemAddr = tmem + out * 256;
+                #pragma unroll
+                for (int d = 0; d < 128; d += 32)
+                    cute::SM100_MMA_F8F6F4_SS::fma(kd + d / 16, qd + d / 16, tmemAddr, d != 0, instr);
+                if (lane == 0) {
+                    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];"
+                                 :: "r"(address(&fullC[out])) : "memory");
+                }
+            }
+        }
+    } else {
+        const int wg = t >> 7, row = t & 127, warpInWg = row >> 5;
+        const uint32_t dpOff = uint32_t(warpInWg) << 21;
+        const unsigned earlierMask = (1u << lane) - 1u;
+        const int qWgBase = qBase + wg * 4, qWgLocal = wg * 4;
+        uint64_t *wBuf = ringBase + (warp * 4) * 64;
+        const float c0 = qCutF[wg][0], c1 = qCutF[wg][1], c2 = qCutF[wg][2], c3 = qCutF[wg][3];
+        uint32_t ringState = 0;
+
+        auto push_and_maybe_flush = [&](int qi, float val, float cutF, int col, auto checkCausalTag) {
+            constexpr bool CheckCausal = decltype(checkCausalTag)::value;
+            bool hit = (val >= cutF);
+            if constexpr (CheckCausal) hit = hit && (col < keyEnd) && (col <= past + qWgBase + qi);
+            const unsigned m = __ballot_sync(0xffffffff, hit);
+            if (m) {
+                int rByte = int((ringState >> (qi * 8)) & 0xffu);
+                int rHead = (rByte >> 7) << 5, rCnt = rByte & 0x3f;
+                const int nHit = __popc(m);
+                if (hit) {
+                    const int slot = (rHead + rCnt + __popc(m & earlierMask)) & 63;
+                    wBuf[qi * 64 + slot] = naive_topk::TopKOrder(naive_topk::OrderedScoreBits(val), col);
+                }
+                rCnt += nHit;
+                if (rCnt >= 32) {
+                    const int qIdx = qWgBase + qi;
+                    int base = 0;
+                    if (lane == 0) {
+                        base = atomicAdd(&smemWp[qWgLocal + qi], 32);
+                    }
+                    base = __shfl_sync(0xffffffff, base, 0);
+                    __syncwarp();
+                    const int dstSlot = base + lane;
+                    if (dstSlot < PrefillSetCapacity) {
+                        const uint64_t v = wBuf[qi * 64 + rHead + lane];
+                        uint64_t *dstPtr = reinterpret_cast<uint64_t *>(&pairs[size_t(qIdx) * PrefillSetCapacity + dstSlot]);
+                        asm volatile("st.global.cs.u64 [%0], %1;" :: "l"(dstPtr), "l"(v) : "memory");
+                    }
+                    rHead ^= 32;
+                    rCnt -= 32;
+                }
+                ringState = (ringState & ~(0xffu << (qi * 8))) | (uint32_t(((rHead >> 5) << 7) | rCnt) << (qi * 8));
+            }
+        };
+
+        const int minValidEnd = min(keyEnd, past + qWgBase + 1);
+        const int fullTiles = min(liveTiles, max(0, (minValidEnd - keyBegin) / 128));
+
+        auto run_tile = [&](int tile, auto checkCausalTag) {
+            const int s = tile % Stages, out = tile & 1, cPhase = (tile >> 1) & 1;
+            const int col = keyBegin + tile * 128 + row;
+            if (lane == 0) wait_bar(&fullC[out], cPhase);
+            __syncwarp();
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+            const float ks = paged.key.scaledIndexer ? reinterpret_cast<const float *>(sSmem + s * 2048)[4 * row] : 1.f;
+            const uint32_t baseTmem = tmem + out * 256 + wg * 64 + dpOff;
+            uint32_t va[32], vb[32];
+            LoadTmem32(baseTmem + 0, va);
+            LoadTmem32(baseTmem + 32, vb);
+            asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+            if (lane == 0) {
+                arrive_bar(&emptyC[out]);
+                arrive_bar(&emptyK[s]);
+            }
+            float v0, v1, v2, v3;
+            Dot16Pair2Acc(va,      reinterpret_cast<const uint64_t *>(factors[wg][0]),
+                          va + 16, reinterpret_cast<const uint64_t *>(factors[wg][1]), ks, v0, v1);
+            push_and_maybe_flush(0, v0, c0, col, checkCausalTag);
+            push_and_maybe_flush(1, v1, c1, col, checkCausalTag);
+            Dot16Pair2Acc(vb,      reinterpret_cast<const uint64_t *>(factors[wg][2]),
+                          vb + 16, reinterpret_cast<const uint64_t *>(factors[wg][3]), ks, v2, v3);
+            push_and_maybe_flush(2, v2, c2, col, checkCausalTag);
+            push_and_maybe_flush(3, v3, c3, col, checkCausalTag);
+        };
+
+        for (int tile = 0; tile < fullTiles; ++tile) run_tile(tile, std::false_type{});
+        for (int tile = fullTiles; tile < liveTiles; ++tile) run_tile(tile, std::true_type{});
+
+        for (int qi = 0; qi < 4; ++qi) {
+            const int rByte = int((ringState >> (qi * 8)) & 0xffu);
+            const int rHead = (rByte >> 7) << 5, rCnt = rByte & 0x3f;
+            if (rCnt > 0) {
+                const int qIdx = qWgBase + qi;
+                int base = 0;
+                if (lane == 0) {
+                    base = atomicAdd(&smemWp[qWgLocal + qi], rCnt);
+                }
+                base = __shfl_sync(0xffffffff, base, 0);
+                __syncwarp();
+                if (lane < rCnt && base + lane < PrefillSetCapacity) {
+                    const uint64_t v = wBuf[qi * 64 + ((rHead + lane) & 63)];
+                    uint64_t *dstPtr = reinterpret_cast<uint64_t *>(&pairs[size_t(qIdx) * PrefillSetCapacity + base + lane]);
+                    asm volatile("st.global.cs.u64 [%0], %1;" :: "l"(dstPtr), "l"(v) : "memory");
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (t < QPerCTA && qBase + t < rows) counts[qBase + t] = smemWp[t];
+    if (warp == 0) {
+        cute::TMEM::Allocator1Sm a;
+        a.free(tmem, Outputs * 256);
+    }
+#endif
+}
+
+// Persistent 148-CTA dynamic work-queue variant of PrefillScoresSet4WG.
+// Eliminates wave-tail quantization for non-wave-aligned request sizes by splitting
+// each 16-query group across `splits` K-chunks and dynamically load-balancing in
+// reverse causal order (longest K prefixes first).
+template <int Stages>
+__global__ __launch_bounds__(640) void PrefillScoresSet4WGPersistent(
+        const unsigned char *queries, const float *queryScales, const __nv_bfloat16 *weights,
+        const __grid_constant__ naive_indexer_sm100::PagedPrefillKeys paged, const unsigned *cut,
+        unsigned long long *pairs, int *counts, int *workCounter,
+        int rows, int past, int length, int splits, int tilesPerSplit) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    using namespace naive_indexer_sm100;
+    constexpr int QPerCTA = 16;
+    constexpr int Outputs = 2;
+
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int qGroups = (rows + QPerCTA - 1) / QPerCTA;
+    const int totalWork = qGroups * splits;
+
+    extern __shared__ __align__(1024) unsigned char smem[];
+    unsigned char *qSmem = smem;
+    unsigned char *kSmem = qSmem + 32768;
+    unsigned char *sSmem = kSmem + Stages * 16384;
+    uint64_t *ringBase = reinterpret_cast<uint64_t *>(sSmem + Stages * 2048);
+
+    __shared__ __align__(16) float factors[4][4][16];
+    __shared__ float qCutF[4][4];
+    __shared__ uint64_t fullK[Stages], emptyK[Stages], fullC[Outputs], emptyC[Outputs];
+    __shared__ uint32_t tmem;
+    __shared__ int smemWid;
+
+    if (warp == 0) {
+        cute::TMEM::Allocator1Sm a;
+        a.allocate(Outputs * 256, &tmem);
+        a.release_allocation_lock();
+    }
+    __syncthreads();
+
+    while (true) {
+        if (t == 0) smemWid = atomicAdd(workCounter, 1);
+        __syncthreads();
+        const int wid = smemWid;
+        if (wid >= totalWork) break;
+
+        const int qGroup = (qGroups - 1) - (wid / splits);
+        const int split = wid % splits;
+        const int qBase = qGroup * QPerCTA;
+        const int keyBegin = split * tilesPerSplit * 128;
+        const int keyEnd = min(length, keyBegin + tilesPerSplit * 128);
+        const int maxKey = min(keyEnd, past + min(rows, qBase + QPerCTA));
+        const int liveTiles = (max(0, maxKey - keyBegin) + 127) / 128;
+        if (liveTiles <= 0) {
+            __syncthreads();
+            continue;
+        }
+
+        if (t == 0) {
+            for (int s = 0; s < Stages; ++s) {
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(address(&fullK[s])));
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 16;" :: "r"(address(&emptyK[s])));
+            }
+            for (int o = 0; o < Outputs; ++o) {
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(address(&fullC[o])));
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 16;" :: "r"(address(&emptyC[o])));
+            }
+        }
+        for (int j = t; j < 256 * 8; j += 640) {
+            const int h = j >> 3, off = (j & 7) << 4, r = qBase + (h >> 4);
+            LoadVector(qSmem + h * 128 + (off ^ ((h & 7) << 4)),
+                       queries + (size_t(min(rows - 1, r)) * 16 + (h & 15)) * 128 + off, r < rows);
+        }
+        if (t < 256) {
+            const int r = qBase + (t >> 4), head = t & 15;
+            const int wg = (t >> 6) & 3, qi = (t >> 4) & 3;
+            factors[wg][qi][head] = r < rows ? 0.5f * float(weights[size_t(r) * 16 + head]) * queryScales[size_t(r) * 16 + head] : 0.f;
+        }
+        if (t < QPerCTA) {
+            const int wg = t >> 2, qi = t & 3, r = qBase + t;
+            qCutF[wg][qi] = r < rows ? DecodeOrderedScore(cut[r]) : INFINITY;
+        }
+        asm volatile("cp.async.commit_group; cp.async.wait_all; fence.mbarrier_init.release.cluster; fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
+        if (t < 16) {
+            #pragma unroll
+            for (int s = 0; s < Stages; ++s) arrive_bar(&emptyK[s]);
+            #pragma unroll
+            for (int o = 0; o < Outputs; ++o) arrive_bar(&emptyC[o]);
+        }
+        __syncthreads();
+
+        if (warp >= 16) {
+            if (warp == 16) {
+                if (lane == 0) {
+                    for (int tile = 0; tile < liveTiles; ++tile) {
+                        const int s = tile % Stages, kPhase = (tile / Stages) & 1;
+                        wait_bar(&emptyK[s], kPhase);
+                        TmaLoadPagedKeyTile(paged, keyBegin + tile * 128,
+                                            kSmem + s * 16384, sSmem + s * 2048, &fullK[s]);
+                    }
+                }
+            } else if (warp == 17) {
+                const uint64_t instr = cute::UMMA::make_runtime_instr_desc<cutlass::float_e4m3_t,
+                    cutlass::float_e4m3_t, float, 128, 256, cute::UMMA::Major::K, cute::UMMA::Major::K>();
+                const uint64_t qd = MakeSmemDesc(qSmem);
+                for (int tile = 0; tile < liveTiles; ++tile) {
+                    const int s = tile % Stages, kPhase = (tile / Stages) & 1;
+                    const int out = tile & 1, cPhase = (tile >> 1) & 1;
+                    if (lane == 0) {
+                        wait_bar(&fullK[s], kPhase);
+                        wait_bar(&emptyC[out], cPhase);
+                    }
+                    __syncwarp();
+                    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+                    const uint64_t kd = MakeSmemDesc(kSmem + s * 16384);
+                    const uint32_t tmemAddr = tmem + out * 256;
+                    #pragma unroll
+                    for (int d = 0; d < 128; d += 32)
+                        cute::SM100_MMA_F8F6F4_SS::fma(kd + d / 16, qd + d / 16, tmemAddr, d != 0, instr);
+                    if (lane == 0) {
+                        asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];"
+                                     :: "r"(address(&fullC[out])) : "memory");
+                    }
+                }
+            }
+        } else {
+            const int wg = t >> 7, row = t & 127, warpInWg = row >> 5;
+            const uint32_t dpOff = uint32_t(warpInWg) << 21;
+            const unsigned earlierMask = (1u << lane) - 1u;
+            const int qWgBase = qBase + wg * 4;
+            uint64_t *wBuf = ringBase + (warp * 4) * 64;
+            const float c0 = qCutF[wg][0], c1 = qCutF[wg][1], c2 = qCutF[wg][2], c3 = qCutF[wg][3];
+            uint32_t ringState = 0;
+
+            auto push_and_maybe_flush = [&](int qi, float val, float cutF, int col, auto checkCausalTag) {
+                constexpr bool CheckCausal = decltype(checkCausalTag)::value;
+                bool hit = (val >= cutF);
+                if constexpr (CheckCausal) hit = hit && (col < keyEnd) && (col <= past + qWgBase + qi);
+                const unsigned m = __ballot_sync(0xffffffff, hit);
+                if (m) {
+                    int rByte = int((ringState >> (qi * 8)) & 0xffu);
+                    int rHead = (rByte >> 7) << 5, rCnt = rByte & 0x3f;
+                    const int nHit = __popc(m);
+                    if (hit) {
+                        const int slot = (rHead + rCnt + __popc(m & earlierMask)) & 63;
+                        wBuf[qi * 64 + slot] = naive_topk::TopKOrder(naive_topk::OrderedScoreBits(val), col);
+                    }
+                    rCnt += nHit;
+                    if (rCnt >= 32) {
+                        const int qIdx = qWgBase + qi;
+                        int base = 0;
+                        if (lane == 0) base = atomicAdd(&counts[qIdx], 32);
+                        base = __shfl_sync(0xffffffff, base, 0);
+                        __syncwarp();
+                        const int dstSlot = base + lane;
+                        if (dstSlot < PrefillSetCapacity) {
+                            const uint64_t v = wBuf[qi * 64 + rHead + lane];
+                            uint64_t *dstPtr = reinterpret_cast<uint64_t *>(&pairs[size_t(qIdx) * PrefillSetCapacity + dstSlot]);
+                            asm volatile("st.global.cs.u64 [%0], %1;" :: "l"(dstPtr), "l"(v) : "memory");
+                        }
+                        rHead ^= 32;
+                        rCnt -= 32;
+                    }
+                    ringState = (ringState & ~(0xffu << (qi * 8))) | (uint32_t(((rHead >> 5) << 7) | rCnt) << (qi * 8));
+                }
+            };
+
+            const int minValidEnd = min(keyEnd, past + qWgBase + 1);
+            const int fullTiles = min(liveTiles, max(0, (minValidEnd - keyBegin) / 128));
+
+            auto run_tile = [&](int tile, auto checkCausalTag) {
+                const int s = tile % Stages, out = tile & 1, cPhase = (tile >> 1) & 1;
+                const int col = keyBegin + tile * 128 + row;
+                if (lane == 0) wait_bar(&fullC[out], cPhase);
+                __syncwarp();
+                asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+                const float ks = paged.key.scaledIndexer ? reinterpret_cast<const float *>(sSmem + s * 2048)[4 * row] : 1.f;
+                const uint32_t baseTmem = tmem + out * 256 + wg * 64 + dpOff;
+                uint32_t va[32], vb[32];
+                LoadTmem32(baseTmem + 0, va);
+                LoadTmem32(baseTmem + 32, vb);
+                asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+                if (lane == 0) {
+                    arrive_bar(&emptyC[out]);
+                    arrive_bar(&emptyK[s]);
+                }
+                float v0, v1, v2, v3;
+                Dot16Pair2Acc(va,      reinterpret_cast<const uint64_t *>(factors[wg][0]),
+                              va + 16, reinterpret_cast<const uint64_t *>(factors[wg][1]), ks, v0, v1);
+                push_and_maybe_flush(0, v0, c0, col, checkCausalTag);
+                push_and_maybe_flush(1, v1, c1, col, checkCausalTag);
+                Dot16Pair2Acc(vb,      reinterpret_cast<const uint64_t *>(factors[wg][2]),
+                              vb + 16, reinterpret_cast<const uint64_t *>(factors[wg][3]), ks, v2, v3);
+                push_and_maybe_flush(2, v2, c2, col, checkCausalTag);
+                push_and_maybe_flush(3, v3, c3, col, checkCausalTag);
+            };
+
+            for (int tile = 0; tile < fullTiles; ++tile) run_tile(tile, std::false_type{});
+            for (int tile = fullTiles; tile < liveTiles; ++tile) run_tile(tile, std::true_type{});
+
+            for (int qi = 0; qi < 4; ++qi) {
+                const int rByte = int((ringState >> (qi * 8)) & 0xffu);
+                const int rHead = (rByte >> 7) << 5, rCnt = rByte & 0x3f;
+                if (rCnt > 0) {
+                    const int qIdx = qWgBase + qi;
+                    int base = 0;
+                    if (lane == 0) base = atomicAdd(&counts[qIdx], rCnt);
+                    base = __shfl_sync(0xffffffff, base, 0);
+                    __syncwarp();
+                    if (lane < rCnt && base + lane < PrefillSetCapacity) {
+                        const uint64_t v = wBuf[qi * 64 + ((rHead + lane) & 63)];
+                        uint64_t *dstPtr = reinterpret_cast<uint64_t *>(&pairs[size_t(qIdx) * PrefillSetCapacity + base + lane]);
+                        asm volatile("st.global.cs.u64 [%0], %1;" :: "l"(dstPtr), "l"(v) : "memory");
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp == 0) {
+        cute::TMEM::Allocator1Sm a;
+        a.free(tmem, Outputs * 256);
+    }
+#endif
+}
+
+} // namespace
+
+bool FastllmCudaNaivePrefillSetSm100(const __nv_bfloat16 *query, const __nv_bfloat16 *weights,
+        FastllmNaiveKV cache, int stride, int rows, int keys, int past, void *scratch, size_t scratchBytes,
+        float *queryScales, float *workspace, size_t workspaceBytes, int *indices, cudaStream_t stream,
+        bool sortOutput) {
+    using namespace naive_indexer_sm100;
+    if (rows < 1 || rows > 65535 || past < 16384 || int64_t(past) + rows > keys ||
+            !cache.pages || cache.pageLen <= 0 || cache.pageLen % PrefillKeys || cache.fp4 || cache.offset ||
+            (!cache.fp8 && !cache.scaledIndexer) || !query || !weights || !workspace || !indices ||
+            !queryScales || !scratch || !cache.base || stride <= 0 ||
+            ((uintptr_t(query) | uintptr_t(cache.base) | uintptr_t(scratch) | uintptr_t(workspace)) & 15))
+        return false;
+    size_t rowBytes = size_t(stride) * (cache.fp8 ? 1 : 2);
+    PagedPrefillKeys paged{};
+    if (rowBytes < (cache.scaledIndexer ? FastllmNaiveIndexerBytes : 128) || rowBytes % 16 ||
+            !EncodeIndexerMaps(cache.base, rowBytes, cache.scaledIndexer, paged.map, paged.scaleMap)) return false;
+
+    const int length = past + rows;
+    const size_t qBytes = size_t(rows) * 16 * 128;
+    const size_t scratchNeeded = qBytes + size_t(rows) * (sizeof(unsigned) + 2 * sizeof(int)) + 32;
+    const size_t sampleBytes = size_t(SampleKeys) * (128 + sizeof(float) + size_t(rows) * sizeof(float));
+    const size_t pairsBytes = size_t(rows) * PrefillSetCapacity * sizeof(unsigned long long);
+    const size_t needed = std::max(sampleBytes, pairsBytes);
+    if (scratchBytes < scratchNeeded || workspaceBytes < needed) return false;
+
+    constexpr int Stages = 6;
+    constexpr size_t scoreSmem = 32768 + Stages * 18432 + 32768; // 176 KB
+    constexpr size_t sampleSmem = 49152;
+    static std::atomic<uint64_t> smemReadyMask{0};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint64_t devBit = (dev >= 0 && dev < 64) ? (1ull << dev) : 0ull;
+    if (!devBit || !(smemReadyMask.load(std::memory_order_acquire) & devBit)) {
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, PrefillScoresSet4WG<Stages>) != cudaSuccess ||
+                attr.binaryVersion < 100) {
+            cudaGetLastError();
+            return false;
+        }
+        if (cudaFuncSetAttribute(PrefillScoresSample16, cudaFuncAttributeMaxDynamicSharedMemorySize, sampleSmem) != cudaSuccess ||
+                cudaFuncSetAttribute(PrefillScoresSet4WG<Stages>, cudaFuncAttributeMaxDynamicSharedMemorySize, scoreSmem) != cudaSuccess ||
+                cudaFuncSetAttribute(PrefillScoresSet4WGPersistent<Stages>, cudaFuncAttributeMaxDynamicSharedMemorySize, scoreSmem) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (devBit) smemReadyMask.fetch_or(devBit, std::memory_order_release);
+    }
+
+    auto *q = static_cast<unsigned char *>(scratch);
+    auto *cut = reinterpret_cast<unsigned *>(q + qBytes);
+    auto *retryCount = reinterpret_cast<int *>(cut + rows);
+    auto *workCounter = retryCount + 1;
+    auto *counts = workCounter + 1;
+    auto *retryRows = counts + rows;
+    auto *sampleK = reinterpret_cast<unsigned char *>(workspace);
+    auto *scales = reinterpret_cast<float *>(sampleK + SampleKeys * 128);
+    auto *samples = scales + SampleKeys;
+    auto *pairs = reinterpret_cast<unsigned long long *>(workspace);
+    paged.key = cache;
+
+    PackPrefillQueries<<<(rows * 16 + 7) / 8, 256, 0, stream>>>(query, reinterpret_cast<unsigned *>(q), queryScales, rows * 16);
+    GatherSampleKeys<<<SampleKeys / 16, 128, 0, stream>>>(cache, stride, length, reinterpret_cast<uint4 *>(sampleK), scales);
+    const int qGroups = (rows + 15) / 16;
+    PrefillScoresSample16<<<dim3(2, qGroups), 128, sampleSmem, stream>>>(
+        q, queryScales, weights, sampleK, cache.scaledIndexer ? scales : nullptr, samples, rows);
+    SampleCutoffHist<<<rows, 256, 0, stream>>>(samples, cut, past, length);
+
+    const int totalTiles = (length + 127) / 128;
+    // Use persistent 148-CTA dynamic SplitK whenever qGroups is not already >=95% wave-aligned.
+    const int rem = qGroups % 148;
+    const bool wellAligned = qGroups >= 148 && (rem == 0 || rem >= 136);
+    int splits = 1;
+    if (!wellAligned && totalTiles >= 16) {
+        const int targetWork = 4 * 148;
+        splits = std::min(32, std::min(totalTiles / 4, (targetWork + qGroups - 1) / qGroups));
+        splits = std::max(2, splits);
+    }
+    if (splits > 1) {
+        // Zero retryCount, workCounter, and counts[0..rows-1] in one contiguous memset!
+        cudaMemsetAsync(retryCount, 0, (size_t(rows) + 2) * sizeof(int), stream);
+        const int tilesPerSplit = (totalTiles + splits - 1) / splits;
+        const int grid = std::min(148, qGroups * splits);
+        PrefillScoresSet4WGPersistent<Stages><<<grid, 640, scoreSmem, stream>>>(
+            q, queryScales, weights, paged, cut, pairs, counts, workCounter,
+            rows, past, length, splits, tilesPerSplit);
+    } else {
+        cudaMemsetAsync(retryCount, 0, sizeof(int), stream);
+        PrefillScoresSet4WG<Stages><<<dim3(1, qGroups), 640, scoreSmem, stream>>>(
+            q, queryScales, weights, paged, cut, pairs, counts, rows, past, length);
+    }
+    if (sortOutput)
+        SelectPrefillSetUnordered<true><<<rows, 512, 0, stream>>>(pairs, counts, indices, retryRows, retryCount);
+    else
+        SelectPrefillSetUnordered<false><<<rows, 512, 0, stream>>>(pairs, counts, indices, retryRows, retryCount);
+    RetryPrefillRowsSm100<<<std::min(rows, 148), 512, 0, stream>>>(
+        q, queryScales, weights, cache, stride, length, past, retryRows, retryCount, indices);
     return cudaGetLastError() == cudaSuccess;
 }

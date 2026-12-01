@@ -45,7 +45,7 @@ using namespace cute;
 
 template <class Element, class CollectiveMmaQK, class CollectiveMmaPV, class SmemLayoutQ,
           class SmemLayoutK, class SmemLayoutV, class TensorStorage, class PipelineQ,
-          class PipelineK, class PipelineV, class Mask, class TileShape>
+          class PipelineK, class PipelineV, class Mask, class TileShape, bool PairedHeads = false>
 struct Sm100FmhaLoadTmaWarpspecialized {
   using TileShapeQK = typename CollectiveMmaQK::TileShape;
   using TileShapePV = typename CollectiveMmaPV::TileShape;
@@ -175,39 +175,41 @@ struct Sm100FmhaLoadTmaWarpspecialized {
     Tensor sK = make_tensor(make_smem_ptr(storage.smem_k.data()), SmemLayoutK{});
     Tensor sV = make_tensor(make_smem_ptr(storage.smem_v.data()), SmemLayoutV{});
 
-    auto gQ = get_local_tile_tensor(mQ, select<0, 2>(TileShapeQK{}), qo_head_idx, qo_segment_offset,
-                                    qo_len);  // (Q, D, _)
-    auto gK = get_local_tile_tensor(mK, select<1, 2>(TileShapeQK{}), qo_head_idx, kv_segment_offset,
+    const int qo_head0 = PairedHeads ? (2 * qo_head_idx) : qo_head_idx;
+    const int qo_head1 = PairedHeads ? (2 * qo_head_idx + 1) : qo_head_idx;
+    auto gQ0 = get_local_tile_tensor(mQ, select<0, 2>(TileShapeQK{}), qo_head0, qo_segment_offset,
+                                     qo_len);  // (Q, D, _)
+    auto gQ1 = get_local_tile_tensor(mQ, select<0, 2>(TileShapeQK{}), qo_head1, qo_segment_offset,
+                                     qo_len);  // (Q, D, _)
+    auto gK = get_local_tile_tensor(mK, select<1, 2>(TileShapeQK{}), qo_head0, kv_segment_offset,
                                     kv_len);  // (K, D, _)
     auto gV =
-        get_local_tile_t_tensor(mV, select<1, 2>(TileShapePV{}), qo_head_idx, kv_segment_offset,
+        get_local_tile_t_tensor(mV, select<1, 2>(TileShapePV{}), qo_head0, kv_segment_offset,
                                 kv_len);  // (K, D, _)
 
     int warp_idx = cutlass::canonical_warp_idx_sync();
-    Tensor tSgQ_qdl = mma_qk.partition_A(gQ);
+    Tensor tSgQ0_qdl = mma_qk.partition_A(gQ0);
+    Tensor tSgQ1_qdl = mma_qk.partition_A(gQ1);
     Tensor tSgK_kdl = mma_qk.partition_B(gK);
     Tensor tOgV_dkl = mma_pv.partition_B(gV);
-    auto [tQgQ, tQsQ] = tma_partition(params.tma_load_Q, _0{}, Layout<_1>{}, group_modes<0, 3>(sQ),
-                                      group_modes<0, 3>(tSgQ_qdl));  // (TMA, q), (TMA, PIPE)
+    auto [tQgQ0, tQsQ] = tma_partition(params.tma_load_Q, _0{}, Layout<_1>{}, group_modes<0, 3>(sQ),
+                                       group_modes<0, 3>(tSgQ0_qdl));  // (TMA, q), (TMA, PIPE)
+    auto [tQgQ1, tQsQ1_unused] = tma_partition(params.tma_load_Q, _0{}, Layout<_1>{}, group_modes<0, 3>(sQ),
+                                               group_modes<0, 3>(tSgQ1_qdl));
     auto [tKgK, tKsK] = tma_partition(params.tma_load_K, _0{}, Layout<_1>{}, group_modes<0, 3>(sK),
                                       group_modes<0, 3>(tSgK_kdl));  // (TMA, k), (TMA, PIPE)
     auto [tVgV, tVsV] = tma_partition(params.tma_load_V, _0{}, Layout<_1>{}, group_modes<0, 3>(sV),
                                       group_modes<0, 3>(tOgV_dkl));  // (TMA, k), (TMA, PIPE)
 
-    // blk_coord in decomposed in terms of TileShape, not TileShapeQK
-    // As such, it needs to be transformed as
-    // (a,b,c): a -> 2*a (Q0) 2*a+1 (Q1)
-    //          b -> 2*a (Ki i even) 2*a+1 (Ki i odd)
-
     uint32_t lane_predicate = cute::elect_one_sync();
 
     // Q1
-    int q0_index = 2 * get<0>(blk_coord);
-    int q1_index = 2 * get<0>(blk_coord) + 1;
+    int q0_index = PairedHeads ? get<0>(blk_coord) : (2 * get<0>(blk_coord));
+    int q1_index = PairedHeads ? get<0>(blk_coord) : (2 * get<0>(blk_coord) + 1);
     pipeline_q.producer_acquire(pipeline_q_producer_state);
     if (lane_predicate) {
       auto tma_barrier = pipeline_q.producer_get_barrier(pipeline_q_producer_state);
-      copy(params.tma_load_Q.with(*tma_barrier, 0), tQgQ(_, q0_index),
+      copy(params.tma_load_Q.with(*tma_barrier, 0), tQgQ0(_, q0_index),
            tQsQ(_, pipeline_q_producer_state.index()));
     }
     ++pipeline_q_producer_state;
@@ -228,8 +230,13 @@ struct Sm100FmhaLoadTmaWarpspecialized {
     pipeline_q.producer_acquire(pipeline_q_producer_state);
     if (lane_predicate) {
       auto tma_barrier = pipeline_q.producer_get_barrier(pipeline_q_producer_state);
-      copy(params.tma_load_Q.with(*tma_barrier, 0), tQgQ(_, q1_index),
-           tQsQ(_, pipeline_q_producer_state.index()));
+      if constexpr (PairedHeads) {
+        copy(params.tma_load_Q.with(*tma_barrier, 0), tQgQ1(_, q1_index),
+             tQsQ(_, pipeline_q_producer_state.index()));
+      } else {
+        copy(params.tma_load_Q.with(*tma_barrier, 0), tQgQ0(_, q1_index),
+             tQsQ(_, pipeline_q_producer_state.index()));
+      }
     }
     ++pipeline_q_producer_state;
 

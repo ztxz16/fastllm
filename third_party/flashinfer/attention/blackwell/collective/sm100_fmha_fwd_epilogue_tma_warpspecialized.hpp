@@ -38,7 +38,7 @@
 
 namespace cutlass::fmha::collective {
 
-template <class Element, class ElementAcc, class TileShape, bool SingleSequence = false>
+template <class Element, class ElementAcc, class TileShape, bool SingleSequence = false, bool PairedHeads = false>
 struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
   using ElementOut = Element;
   using Pipeline = cutlass::PipelineAsync<2>;
@@ -74,6 +74,8 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     ElementAcc* ptr_LSE;
     LayoutLSE layout_LSE;
     int max_qo_len;
+    uint32_t* ptr_mxfp8_scales = nullptr;
+    int mxfp8_scale_pitch = 0;
   };
 
   using TMA_O = decltype(make_tma_copy(
@@ -86,6 +88,8 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     ElementAcc* ptr_LSE;
     LayoutLSE layout_LSE;
     int max_qo_len;
+    uint32_t* ptr_mxfp8_scales = nullptr;
+    int mxfp8_scale_pitch = 0;
   };
 
   template <class ProblemShape>
@@ -98,7 +102,7 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     auto tma_store_o =
         make_tma_copy(SM90_TMA_STORE{}, make_tensor(ptr_O, layout_O), SmemLayoutO{}(_, _, _0{}));
 
-    return {tma_store_o, layout_O, args.ptr_LSE, args.layout_LSE, args.max_qo_len};
+    return {tma_store_o, layout_O, args.ptr_LSE, args.layout_LSE, args.max_qo_len, args.ptr_mxfp8_scales, args.mxfp8_scale_pitch};
   }
 
   CUTLASS_DEVICE
@@ -124,25 +128,31 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
 
     using X = Underscore;
 
-    int o0_index = 2 * get<0>(blk_coord);
-    int o1_index = 2 * get<0>(blk_coord) + 1;
+    int o0_index = PairedHeads ? get<0>(blk_coord) : (2 * get<0>(blk_coord));
+    int o1_index = PairedHeads ? get<0>(blk_coord) : (2 * get<0>(blk_coord) + 1);
 
     int offs_0 = params.max_qo_len - qo_len;
     int offs_2_1 = SingleSequence ? 0 : qo_segment_offset + qo_len;
-    BlkCoord blk_coord_updated = blk_coord;
-    get<2, 1>(blk_coord_updated) = 0;
+    BlkCoord blk_coord_0 = blk_coord;
+    get<2, 0>(blk_coord_0) = PairedHeads ? (2 * qo_head_idx) : qo_head_idx;
+    get<2, 1>(blk_coord_0) = 0;
+    BlkCoord blk_coord_1 = blk_coord;
+    get<2, 0>(blk_coord_1) = PairedHeads ? (2 * qo_head_idx + 1) : qo_head_idx;
+    get<2, 1>(blk_coord_1) = 0;
 
     Tensor mO = params.tma_store_o.get_tma_tensor(params.layout_O.shape());
 
     Tensor mO_qdl = domain_offset(make_coord(offs_0, _0{}, make_coord(_0{}, offs_2_1)), mO);
 
     Tensor gO_qdl = local_tile(mO_qdl, TileShape{}, make_coord(_, _, _), Step<_1, _1, X>{});
-    Tensor gO = gO_qdl(_, _, _, _0{}, get<2>(blk_coord_updated));
+    Tensor gO0 = gO_qdl(_, _, _, _0{}, get<2>(blk_coord_0));
+    Tensor gO1 = gO_qdl(_, _, _, _0{}, get<2>(blk_coord_1));
 
     Tensor sO = make_tensor(make_smem_ptr(shared_storage.smem_o.data()), SmemLayoutO{});
     auto block_tma = params.tma_store_o.get_slice(0);
     Tensor tOsO = block_tma.partition_S(sO);
-    Tensor tOgO = block_tma.partition_D(gO);
+    Tensor tOgO0 = block_tma.partition_D(gO0);
+    Tensor tOgO1 = block_tma.partition_D(gO1);
 
     auto pipeline_release_state = pipeline_consumer_state;
 
@@ -153,7 +163,7 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     ++pipeline_consumer_state;
 
     if (lane_predicate) {
-      copy(params.tma_store_o, tOsO(_, _, _, _0{}), tOgO(_, _, _, o0_index));
+      copy(params.tma_store_o, tOsO(_, _, _, _0{}), tOgO0(_, _, _, o0_index));
     }
     tma_store_arrive();
 
@@ -161,7 +171,11 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     ++pipeline_consumer_state;
 
     if (lane_predicate) {
-      copy(params.tma_store_o, tOsO(_, _, _, _1{}), tOgO(_, _, _, o1_index));
+      if constexpr (PairedHeads) {
+        copy(params.tma_store_o, tOsO(_, _, _, _1{}), tOgO1(_, _, _, o1_index));
+      } else {
+        copy(params.tma_store_o, tOsO(_, _, _, _1{}), tOgO0(_, _, _, o1_index));
+      }
     }
     tma_store_arrive();
 

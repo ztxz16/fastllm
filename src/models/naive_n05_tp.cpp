@@ -1,3 +1,6 @@
+#ifdef USE_CUDA
+#include <cuda_runtime_api.h>
+#endif
 #include "utils/decode_graph.h"
 #include "models/naive_n05_flash.h"
 #include "naive_n05_tp.h"
@@ -761,12 +764,17 @@ void NaiveN05FlashModel::PrepareTensorParallelMemory() {
         (size_t(256) << 20) + size_t(63) * contextLimit * sizeof(float));
     // The Indexer and DSA attention run serially on each rank. Reuse one
     // allocation for both, with bounded BF16 KV staging and a probability tile.
-    if (pdPrefillLimits.chunk && kvCacheDataType != BFLOAT16 && full.kvHeads > 0) {
+    if ((pdPrefillLimits.chunk || chunk >= 16384) && kvCacheDataType != BFLOAT16 && full.kvHeads > 0) {
         const size_t localKVHeads = std::max(1, full.kvHeads / AttentionTPSize());
         const size_t staging = size_t(contextLimit) * localKVHeads * (full.headDim + full.valueDim) * sizeof(uint16_t);
-        const size_t tile = size_t(pdPrefillLimits.rankTokens) * std::max(1, full.heads / AttentionTPSize()) *
+        const size_t rankTokens = pdPrefillLimits.chunk ? size_t(pdPrefillLimits.rankTokens) : size_t(chunk);
+        const size_t tile = rankTokens * std::max(1, full.heads / AttentionTPSize()) *
                             (indexTopK + 8) * sizeof(uint16_t);
-        scoreBytes = std::max(scoreBytes, std::min(staging, size_t(512) << 20) + std::min(tile, size_t(128) << 20));
+        size_t freeMem = 0, totalMem = 0;
+        FastllmCudaSetDevice(tpDevices[0]);
+        const bool highVram = (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess && freeMem >= (size_t(64) << 30));
+        const size_t tileCap = highVram ? (size_t(768) << 20) : (size_t(128) << 20);
+        scoreBytes = std::max(scoreBytes, std::min(staging, size_t(512) << 20) + std::min(tile, tileCap));
     }
     tpPrefillScores.resize(tpDevices.size());
     for (size_t rank = 0; rank < tpDevices.size(); ++rank) {

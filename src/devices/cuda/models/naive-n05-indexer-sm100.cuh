@@ -32,3 +32,8 @@ bool FastllmCudaNaiveVerifyIndexerSm100(const naive_indexer_sm100::VerifyBatch &
 bool FastllmCudaNaivePrefillIndexerSm100(const __nv_bfloat16 *query, const __nv_bfloat16 *weights,
         FastllmNaiveKV cache, int stride, int rows, int keys, int past, void *scratch, size_t scratchBytes,
         float *queryScales, float *scores, cudaStream_t stream);
+
+bool FastllmCudaNaivePrefillSetSm100(const __nv_bfloat16 *query, const __nv_bfloat16 *weights,
+        FastllmNaiveKV cache, int stride, int rows, int keys, int past, void *scratch, size_t scratchBytes,
+        float *queryScales, float *workspace, size_t workspaceBytes, int *indices, cudaStream_t stream,
+        bool sortOutput = true);

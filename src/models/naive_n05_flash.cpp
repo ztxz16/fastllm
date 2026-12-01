@@ -1876,6 +1876,9 @@ Data NaiveN05FlashModel::RunTarget(
         std::vector<FastllmNaiveStagedSwa> stagedSwa;
         bool pairedPrefill = false;
         int attendPhase = 0;
+        const bool rankRopePrepared = tensorParallel && batch && mergedQkv && !decodeWorkspace &&
+            !verifying && !batchRopePrepared && !swaRopePrepared && !(capture && capture->ringVerify) &&
+            !attentionBatchDecode && length > 0;
         std::vector<FastllmNaivePrefillIndexerItem> prefillItems;
         std::vector<std::unique_ptr<Data>> prefillViews;
         // Retain non-owning metadata until both deferred launches have consumed it.
@@ -1978,8 +1981,9 @@ Data NaiveN05FlashModel::RunTarget(
                     }
                 }
                 if (!fusedCache) {
-                    FastllmCudaNaiveRopeQKScaleV(q, k, v, positions, cfg.heads, cfg.kvHeads,
-                        cfg.headDim, cfg.valueDim, rotaryDim, cfg.theta, valueScale, mergedQkv ? &qkv : nullptr);
+                    if (!rankRopePrepared)
+                        FastllmCudaNaiveRopeQKScaleV(q, k, v, positions, cfg.heads, cfg.kvHeads,
+                            cfg.headDim, cfg.valueDim, rotaryDim, cfg.theta, valueScale, mergedQkv ? &qkv : nullptr);
                     Data *cacheInput = &k;
                     if (localIndexer && !separateIndex) {
                         FastllmCudaNaiveRope(indexKey, positions, 1, indexDim, rotaryDim, cfg.theta);
@@ -2337,11 +2341,132 @@ Data NaiveN05FlashModel::RunTarget(
             }
         };
         if (batch) {
-            attn.dataType = BFLOAT16;
-            attn.Resize({1, length, cfg.heads * cfg.valueDim});
-            attn.ToDevice(q.dataDevice, q.dataDeviceIds, false);
-            attn.Allocate(false);
-            for (int phase = 0; phase < (batchPrefillIndex || batchVerifyIndex || dpPrefill ? 2 : 1); ++phase) {
+            bool batchSwaFused = false;
+#ifndef USE_ROCM
+            if (tensorParallel && slidingLayers[layer] && batch->Size() >= 1 && batch->Size() <= 32 &&
+                !decodeWorkspace && !verifying && !attentionBatchDecode && !batchedSWA && !batchedDSA &&
+                mergedQkv && !batchRopePrepared && !swaRopePrepared && !tpSwaPrefillWorkspaces.empty() &&
+                !(capture && capture->ringVerify) &&
+                window == 128 && cfg.heads == 64 && cfg.kvHeads == 8 && cfg.headDim == 192 &&
+                cfg.valueDim == 128 && rotaryDim == 64 && LayerKVType(layer) == FP8_E4M3 &&
+                length > 0 && normed.cudaData && projectionBackend) {
+                if (!preparedO.values) {
+                    attn.dataType = BFLOAT16;
+                    attn.UpdateUnitSize();
+                    attn.Resize({1, length, cfg.heads * cfg.valueDim});
+                    attn.ToDevice(q.dataDevice, q.dataDeviceIds, false);
+                    attn.Allocate(false);
+                    preparedO = projectionBackend->Borrow(localWeight(ap + "o_proj.weight"), length, attn, true);
+                }
+                const bool ringCache = tpSwaRingCache;
+                const int B = batch->Size();
+                FastllmNaiveSwaBatchItem items[32];
+                std::vector<FastllmNaiveSwaPrefixSave> prefixSaves;
+                int qOffsets[33], kvOffsets[33];
+                qOffsets[0] = 0;
+                kvOffsets[0] = 0;
+                int maxQo = 0;
+                bool ok = preparedO.Matches(length, cfg.heads * cfg.valueDim) && preparedO.swizzledRowOffset < 0;
+                for (int s = 0; ok && s < B; ++s) {
+                    const int count = batch->lengths[s];
+                    Data &ck = *batch->Key(s, layer).multiDeviceDatas.at(gpu);
+                    Data &cv = *batch->Value(s, layer).multiDeviceDatas.at(gpu);
+                    const int localPast = ck.dims.empty() ? 0 : ck.dims[1];
+                    const int globalPast = batch->Key(s, 0).dims.empty() ? 0 : batch->Key(s, 0).dims[1];
+                    const int retained = std::min(localPast + count, window - 1);
+                    const int needCap = ringCache ? window : retained;
+                    if (count <= 0 || localPast < 0 || localPast >= window ||
+                        (!ringCache && count < window - 1 && localPast + count > window - 1) ||
+                        !ck.cudaData || !cv.cudaData || ck.isPagedKVCache || cv.isPagedKVCache ||
+                        ck.dataType != FP8_E4M3 || cv.dataType != FP8_E4M3 || ck.kvCacheFp8Indexer ||
+                        ck.expansionDims.size() != 3 || cv.expansionDims.size() != 3 ||
+                        ck.expansionDims[2] != cfg.kvHeads * cfg.headDim ||
+                        cv.expansionDims[2] != cfg.kvHeads * cfg.valueDim ||
+                        ck.expansionDims[1] < needCap || cv.expansionDims[1] < needCap ||
+                        ((uintptr_t)ck.cudaData | (uintptr_t)cv.cudaData) % 8 != 0) {
+                        ok = false;
+                        break;
+                    }
+                    items[s] = {count, localPast, globalPast, ck.cudaData, cv.cudaData};
+                    if (capture && !capture->prefixes.empty()) {
+                        const int seqIdx = attentionParallel
+                            ? attentionParallel->groups[dpGroup].sequenceIndices[s] : s;
+                        for (const auto &snapshot : capture->prefixes[seqIdx]) {
+                            const int rows = std::min(snapshot->length, window - 1);
+                            const int first = localPast + snapshot->length - globalPast - rows;
+                            if (rows <= 0 || first < 0 || first + rows > localPast + count ||
+                                !snapshot->pool || AuxiliaryKVType() != FP8_E4M3) {
+                                ok = false;
+                                break;
+                            }
+                            const size_t base = (size_t)snapshot->pool->slots.Row(snapshot->slot) * snapshot->pool->slotBytes;
+                            auto *poolBase = (uint8_t *)snapshot->pool->storage.at(tpRank).cudaData + base;
+                            void *dstK = poolBase + snapshot->pool->offsets.at(layer * 2);
+                            void *dstV = poolBase + snapshot->pool->offsets.at(layer * 2 + 1);
+                            if (((uintptr_t)dstK | (uintptr_t)dstV) % 8 != 0) {
+                                ok = false;
+                                break;
+                            }
+                            prefixSaves.push_back({kvOffsets[s] + first, rows, dstK, dstV});
+                        }
+                    }
+                    qOffsets[s + 1] = qOffsets[s] + count;
+                    kvOffsets[s + 1] = kvOffsets[s] + localPast + count;
+                    maxQo = std::max(maxQo, count);
+                }
+                const int totalKv = ok ? kvOffsets[B] : 0;
+                const size_t keyElems = size_t(totalKv) * cfg.kvHeads * cfg.headDim;
+                const size_t valElems = size_t(totalKv) * cfg.kvHeads * cfg.valueDim;
+                const size_t needBytes = (keyElems + valElems) * sizeof(uint16_t);
+                const size_t availBytes = normed.isFake ? normed.GetBytes()
+                    : std::max<size_t>(normed.GetBytes(), normed.expansionBytes);
+                if (ok && qOffsets[B] == length && needBytes <= availBytes &&
+                    FastllmCudaCanBlackwellSwaBatchMxfp8(B, length, maxQo, cfg.heads, cfg.kvHeads, preparedO)) {
+                    Data &sink = localWeight(ap + "attention_sink_bias");
+                    if (!sink.dims.empty()) {
+                        ToDataType(sink, DataType::FLOAT32);
+                        sink.ToDevice(q.dataDevice, q.dataDeviceIds);
+                    }
+                    attn.dataType = BFLOAT16;
+                    attn.UpdateUnitSize();
+                    attn.Resize({1, length, cfg.heads * cfg.valueDim});
+                    attn.ToDevice(q.dataDevice, q.dataDeviceIds, false);
+                    attn.Allocate(false);
+                    void *stagedKey = normed.cudaData;
+                    void *stagedValue = static_cast<uint16_t *>(normed.cudaData) + keyElems;
+                    if (FastllmCudaNaiveSwaBatchPrepare(q, qkv, positions, stagedKey, stagedValue,
+                            items, B, cfg.heads, cfg.kvHeads, cfg.headDim, cfg.valueDim,
+                            rotaryDim, cfg.theta, valueScale, window, ringCache)) {
+                        // Preparation updates the live KV cache, so replaying the fallback is unsafe here.
+                        AssertInFastLLM(FastllmCudaNaiveSwaSavePrefixes(stagedKey, stagedValue,
+                            prefixSaves.data(), (int)prefixSaves.size()), "Cannot save prepared SWA prefixes.");
+                        AssertInFastLLM(FastllmCudaTryBlackwellSwaBatchMxfp8(q.cudaData, stagedKey, stagedValue,
+                            sink.dims.empty() ? nullptr : static_cast<const float *>(sink.cudaData),
+                            qOffsets, kvOffsets, B, cfg.heads, cfg.kvHeads, preparedO),
+                            "Cannot run prevalidated Blackwell SWA attention.");
+                        for (int s = 0; s < B; ++s) {
+                            Data &ck = *batch->Key(s, layer).multiDeviceDatas.at(gpu);
+                            Data &cv = *batch->Value(s, layer).multiDeviceDatas.at(gpu);
+                            const int retained = std::min(items[s].localPast + items[s].length, window - 1);
+                            ck.Resize({1, retained, cfg.kvHeads * cfg.headDim});
+                            cv.Resize({1, retained, cfg.kvHeads * cfg.valueDim});
+                        }
+                        packedPrefillRows = length;
+                        batchSwaFused = true;
+                    }
+                }
+            }
+#endif
+            if (!batchSwaFused) {
+                if (rankRopePrepared)
+                    FastllmCudaNaiveRopeQKScaleV(q, k, v, positions, cfg.heads, cfg.kvHeads,
+                        cfg.headDim, cfg.valueDim, rotaryDim, cfg.theta, valueScale, &qkv);
+                attn.dataType = BFLOAT16;
+                attn.Resize({1, length, cfg.heads * cfg.valueDim});
+                attn.ToDevice(q.dataDevice, q.dataDeviceIds, false);
+                attn.Allocate(false);
+            }
+            for (int phase = 0; !batchSwaFused && phase < (batchPrefillIndex || batchVerifyIndex || dpPrefill ? 2 : 1); ++phase) {
                 attendPhase = batchPrefillIndex || batchVerifyIndex || dpPrefill ? phase + 1 : 0;
                 int offset = 0;
                 for (int sequence = 0; sequence < batch->Size(); ++sequence) {
@@ -2408,9 +2533,12 @@ Data NaiveN05FlashModel::RunTarget(
                         prefillItems.size() == packedIndices.size();
                     for (size_t i = 0; pairedPrefill && i < prefillItems.size(); ++i)
                         pairedPrefill = prefillItems[i].indices == &packedIndices[i];
-                    if (!pairedPrefill)
+                    if (!pairedPrefill) {
+                        const int arch = FastllmCudaRuntimeArch();
+                        const bool sortIds = !(arch == 100 || arch == 103);
                         FastllmCudaNaiveBatchIndexer(prefillItems, indexHeads, indexDim, indexTopK,
-                            indexFp8, prefillScores, indexerCompute);
+                            indexFp8, prefillScores, indexerCompute, sortIds);
+                    }
                 }
                 if (batchPrefillIndex && phase == 0) {
                     AssertInFastLLM((int)prefillItems.size() == batch->Size(), "Incomplete prefill Indexer batch.");

@@ -16,7 +16,7 @@ using CompactTopKSort = cub::BlockRadixSort<unsigned long long, Threads, Items,
 // Keep all score bits but compress the inverse index to its actual width.
 // Skipping constant index bits reduces radix passes without changing score
 // order or lower-index tie breaking, including signed zero and NaNs.
-template<int Items, bool RawScores = false, int Threads = 256, int RadixBits = kCompactTopKRadixBits>
+template<int Items, bool RawScores = false, int Threads = 256, int RadixBits = kCompactTopKRadixBits, bool TrimPrefix = false>
 __device__ void SortTopKCompactRow(const unsigned long long *input, const int *ends,
         int *indices, int queries, int stride, int topK, int keyCount,
         typename CompactTopKSort<Items, Threads, RadixBits>::TempStorage &storage, int outputRow = -1, int row = blockIdx.x) {
@@ -36,12 +36,12 @@ __device__ void SortTopKCompactRow(const unsigned long long *input, const int *e
         keys[i] = col < count ? ((key >> 32) << indexBits) | (mask - index) : 0;
     }
     int scoreBits = 32;
-    if constexpr (RawScores) {
+    if constexpr (RawScores || TrimPrefix) {
         // Refined candidates normally share the sign/exponent prefix. Find
         // exactly which score bits differ, so radix sort can skip constant
         // passes without rounding scores or changing index-based tie breaks.
-        const unsigned firstScore = count ? OrderedScoreBits(__uint_as_float(
-            unsigned(input[(size_t)row * stride] >> 32))) : 0;
+        unsigned firstScore = count ? unsigned(input[(size_t)row * stride] >> 32) : 0;
+        if constexpr (RawScores) firstScore = OrderedScoreBits(__uint_as_float(firstScore));
         unsigned different = 0;
         #pragma unroll
         for (int i = 0; i < Items; ++i) if (threadIdx.x + i * Threads < count)
@@ -84,11 +84,11 @@ __global__ void SortTopKCompact(const unsigned long long *input, const int *ends
     __shared__ Storage storage;
     const int count = ends[queries + blockIdx.x] - blockIdx.x * stride;
     if (count <= 2048)
-        SortTopKCompactRow<2048 / Threads, RawScores, Threads, RadixBits>(input, ends, indices, queries, stride, topK, keyCount, storage.small);
+        SortTopKCompactRow<2048 / Threads, RawScores, Threads, RadixBits, WideRadix>(input, ends, indices, queries, stride, topK, keyCount, storage.small);
     else if (count <= 3072)
-        SortTopKCompactRow<3072 / Threads, RawScores, Threads, RadixBits>(input, ends, indices, queries, stride, topK, keyCount, storage.medium);
+        SortTopKCompactRow<3072 / Threads, RawScores, Threads, RadixBits, WideRadix>(input, ends, indices, queries, stride, topK, keyCount, storage.medium);
     else
-        SortTopKCompactRow<4096 / Threads, RawScores, Threads, RadixBits>(input, ends, indices, queries, stride, topK, keyCount, storage.large);
+        SortTopKCompactRow<4096 / Threads, RawScores, Threads, RadixBits, WideRadix>(input, ends, indices, queries, stride, topK, keyCount, storage.large);
 }
 
 } // namespace naive_topk

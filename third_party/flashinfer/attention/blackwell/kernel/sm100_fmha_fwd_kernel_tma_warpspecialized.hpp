@@ -65,18 +65,22 @@ struct Sm100FmhaCtxKernelWarpspecializedSchedule {
   static const int NumWarpsLoad = 1;
 
   static const bool kDebugUsingPrintf = false;
-  static const int NumRegsSoftmax = 192;
-  static const int NumRegsCorrection = 64;  // 96 - (kDebugUsingPrintf ? 16 : 0);
-  static const int NumRegsOther = 64;       // 32 + (kDebugUsingPrintf ? 16 : 0);
+  static const int NumRegsSoftmax = 184;
+  static const int NumRegsCorrection = 80;
+  static const int NumRegsOther = 64;
   static const int NumRegsEmpty = 24;
 
   static const int NumWarps = 16;
 };
 
 template <class ProblemShapeIn, class CollectiveMainloop, class CollectiveEpilogue,
-          class TileScheduler, class KernelSchedule = Sm100FmhaCtxKernelWarpspecializedSchedule>
+          class TileScheduler, class KernelSchedule = Sm100FmhaCtxKernelWarpspecializedSchedule,
+          bool NonOverlappingEpilogue = false>
 struct Sm100FmhaFwdKernelTmaWarpspecialized {
   using TileShape = typename CollectiveMainloop::TileShape;
+  static constexpr int QueryTileRows =
+      CollectiveMainloop::kPairedHeads ? int(get<0>(typename CollectiveMainloop::TileShapeQK{}))
+                                       : int(get<0>(TileShape{}));
   using ProblemShape = ProblemShapeIn;
 
   using WarpRole = typename KernelSchedule::WarpRole;
@@ -101,11 +105,17 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
 
   using TmemAllocator = cute::TMEM::Allocator1Sm;
 
+  struct SplitTensorStorage {
+    typename CollectiveMainloop::TensorStorage mainloop;
+    typename CollectiveEpilogue::TensorStorage epilogue;
+  };
+  union UnionTensorStorage {
+    typename CollectiveMainloop::TensorStorage mainloop;
+    typename CollectiveEpilogue::TensorStorage epilogue;
+  };
+
   struct SharedStorage {
-    union {
-      typename CollectiveMainloop::TensorStorage mainloop;
-      typename CollectiveEpilogue::TensorStorage epilogue;
-    };
+    std::conditional_t<NonOverlappingEpilogue, SplitTensorStorage, UnionTensorStorage> tensors;
 
     struct PipelineStorage {
       alignas(16) typename CollectiveMainloop::PipelineQ::SharedStorage load_q;
@@ -381,7 +391,7 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
         auto logical_problem_shape =
             apply_batch(params, params.problem_shape, get<2, 1>(blk_coord));
 
-        if (get<0>(blk_coord) * get<0>(TileShape{}) >= get<0>(logical_problem_shape)) {
+        if (get<0>(blk_coord) * QueryTileRows >= get<0>(logical_problem_shape)) {
           continue;
         }
 
@@ -409,19 +419,19 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
         auto logical_problem_shape =
             apply_batch(params, params.problem_shape, get<2, 1>(blk_coord));
 
-        if (get<0>(blk_coord) * get<0>(TileShape{}) >= get<0>(logical_problem_shape)) {
+        if (get<0>(blk_coord) * QueryTileRows >= get<0>(logical_problem_shape)) {
           continue;
         }
 
         if (get<1>(logical_problem_shape) == 0) {  // kv_len == 0
           mainloop.correction_empty(blk_coord, params.mainloop, logical_problem_shape,
-                                    params.problem_shape, shared_storage.epilogue,
+                                    params.problem_shape, shared_storage.tensors.epilogue,
                                     pipeline_corr_epi, pipeline_corr_epi_producer_state, epilogue);
           continue;
         }
 
         mainloop.correction(blk_coord, params.mainloop, params.problem_shape, logical_problem_shape,
-                            shared_storage.epilogue, pipeline_s0_corr,
+                            shared_storage.tensors.epilogue, pipeline_s0_corr,
                             pipeline_s0_corr_consumer_state, pipeline_s1_corr,
                             pipeline_s1_corr_consumer_state, pipeline_mma_corr,
                             pipeline_mma_corr_consumer_state, pipeline_corr_epi,
@@ -449,7 +459,7 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
         auto logical_problem_shape =
             apply_batch(params, params.problem_shape, get<2, 1>(blk_coord));
 
-        if (get<0>(blk_coord) * get<0>(TileShape{}) >= get<0>(logical_problem_shape)) {
+        if (get<0>(blk_coord) * QueryTileRows >= get<0>(logical_problem_shape)) {
           continue;
         }
 
@@ -458,7 +468,7 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
         }
 
         mainloop.mma(
-            blk_coord, params.mainloop, logical_problem_shape, shared_storage.mainloop,
+            blk_coord, params.mainloop, logical_problem_shape, shared_storage.tensors.mainloop,
             pipeline_load_q, pipeline_load_q_consumer_state, pipeline_load_k,
             pipeline_load_k_consumer_state, pipeline_load_v, pipeline_load_v_consumer_state,
             pipeline_mma_s0, pipeline_mma_s0_producer_state, pipeline_mma_s1,
@@ -471,13 +481,15 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
 
       CUTLASS_PRAGMA_NO_UNROLL
       for (; tile_scheduler.is_valid(); ++tile_scheduler) {
-        shared_storage.barrier_O.wait((work_idx + 1) % 2);
+        if constexpr (!NonOverlappingEpilogue) {
+          shared_storage.barrier_O.wait((work_idx + 1) % 2);
+        }
         auto blk_coord = tile_scheduler.get_block_coord();
 
         auto logical_problem_shape =
             apply_batch(params, params.problem_shape, get<2, 1>(blk_coord));
 
-        if (get<0>(blk_coord) * get<0>(TileShape{}) >= get<0>(logical_problem_shape)) {
+        if (get<0>(blk_coord) * QueryTileRows >= get<0>(logical_problem_shape)) {
           continue;
         }
 
@@ -487,7 +499,7 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
         }
 
         mainloop.load(blk_coord, logical_problem_shape, params.mainloop, params.problem_shape,
-                      shared_storage.mainloop, pipeline_load_q, pipeline_load_q_producer_state,
+                      shared_storage.tensors.mainloop, pipeline_load_q, pipeline_load_q_producer_state,
                       pipeline_load_k, pipeline_load_k_producer_state, pipeline_load_v,
                       pipeline_load_v_producer_state);
 
@@ -499,9 +511,11 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
       int work_idx = 0;
       CUTLASS_PRAGMA_NO_UNROLL
       for (; tile_scheduler.is_valid(); ++tile_scheduler) {
-        if (work_idx != 0) {
-          if (lane_predicate) {
-            shared_storage.barrier_O.arrive(0, lane_predicate);
+        if constexpr (!NonOverlappingEpilogue) {
+          if (work_idx != 0) {
+            if (lane_predicate) {
+              shared_storage.barrier_O.arrive(0, lane_predicate);
+            }
           }
         }
         auto blk_coord = tile_scheduler.get_block_coord();
@@ -509,12 +523,12 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
         auto logical_problem_shape =
             apply_batch(params, params.problem_shape, get<2, 1>(blk_coord));
 
-        if (get<0>(blk_coord) * get<0>(TileShape{}) >= get<0>(logical_problem_shape)) {
+        if (get<0>(blk_coord) * QueryTileRows >= get<0>(logical_problem_shape)) {
           continue;
         }
 
         epilogue.store(blk_coord, logical_problem_shape, params.epilogue, params.problem_shape,
-                       shared_storage.epilogue, pipeline_corr_epi,
+                       shared_storage.tensors.epilogue, pipeline_corr_epi,
                        pipeline_corr_epi_consumer_state);
 
         work_idx++;

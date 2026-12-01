@@ -148,6 +148,8 @@ int main() {
     try {
         for (int keys : {4096, 4097, 7335, 8191, 8192, 16384, 82001, 131072, 131073, 200000})
             AdversarialSamples(keys, keys - 5);
+        // Exercise the wide Blackwell prefill selector, including index 65535 at a tie.
+        AdversarialSamples(65536, 65536 - 128, 128);
         AdversarialSamples(16342, 14208, 32);
         AdversarialSamples(8193, 8161, 32);
         AdversarialSamples(8704, 8192, 32);

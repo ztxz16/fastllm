@@ -866,12 +866,17 @@ void LaunchSelectTopKCompact(const float *scores, unsigned long long *selected, 
         // A wider vectorized scan amortizes its histogram over a long live
         // prefix. The sample only proposes a cutoff; all candidates are checked.
         const int arch = FastllmCudaRuntimeArch();
-        const bool wide = queries >= 128 && ((topK > capacity / 2 && keys >= 32768 && arch == 90) ||
-            (topK == 2048 && capacity == 4096 && queryStart >= 32768 && (arch == 90 || arch == 100 || arch == 103)));
-        if ((int64_t)keys > 32LL * capacity && !wide)
+        const bool wideBlackwell = (arch == 100 || arch == 103) && queries >= 128 &&
+            topK == 2048 && capacity == 4096 && queryStart >= 32768;
+        const bool wideHopper = arch == 90 && queries >= 128 && ((topK > capacity / 2 && keys >= 32768) ||
+            (topK == 2048 && capacity == 4096 && queryStart >= 32768));
+        if (wideBlackwell)
+            SelectTopKCompact<true, 4, 1024><<<queries, 1024>>>(scores, selected, offsets, queries,
+                keys, queryStart, topK, capacity, partRows, gap);
+        else if (int64_t(keys) > 32LL * capacity && !wideHopper)
             SelectTopKCompact<false><<<queries, 256>>>(scores, selected, offsets, queries,
                 keys, queryStart, topK, capacity, partRows, gap);
-        else if (wide)
+        else if (wideHopper)
             SelectTopKCompact<true, 2, 1024><<<queries, 1024>>>(scores, selected, offsets, queries,
                 keys, queryStart, topK, capacity, partRows, gap);
         else if (topK > capacity / 2)
@@ -1064,7 +1069,7 @@ __device__ __forceinline__ void ScalePackedV(uint4 &data, BF16 scale) {
     for (int j = 0; j < 4; ++j) a[j] = __hmul2_rn(a[j], __halves2bfloat162(scale, scale));
 }
 
-__global__ void RopePackedPrefill(BF16 *q, BF16 *k, BF16 *v, const float *positions,
+__global__ void RopePackedPrefillTiled(BF16 *q, BF16 *k, BF16 *v, const float *positions,
         int heads, int kvHeads, float theta, BF16 scale, const BF16 *packed) {
     __shared__ __align__(16) BF16 cosine[32], sine[32];
     int token = blockIdx.x, t = threadIdx.x;
@@ -1084,6 +1089,291 @@ __global__ void RopePackedPrefill(BF16 *q, BF16 *k, BF16 *v, const float *positi
         dst = (uint4 *)v + size_t(token) * vWidth + col - qWidth - kWidth;
     }
     *dst = data;
+}
+
+struct RopeInvFreq32 { float v[32]; };
+
+// One 192-thread (8-head) CTA per token: computes sin/cos once with precomputed invFreq,
+// keeps rotary angles in registers, and streams coalesced 128-bit Q/K/V vectors.
+__global__ void __launch_bounds__(192, 8) RopePackedPrefill(
+        BF16 *__restrict__ q, BF16 *__restrict__ k, BF16 *__restrict__ v,
+        const float *__restrict__ positions, int heads, int kvHeads,
+        RopeInvFreq32 invFreq, BF16 scale, const BF16 *__restrict__ packed) {
+    __shared__ __align__(16) BF16 cosine[32], sine[32];
+    const int token = blockIdx.x, t = threadIdx.x;
+    if (t < 32) {
+        float s, c;
+        sincosf(positions[token] * invFreq.v[t], &s, &c);
+        cosine[t] = __float2bfloat16_rn(c);
+        sine[t] = __float2bfloat16_rn(s);
+    }
+    __syncthreads();
+
+    const int inHead = t % 24;
+    const bool rotary = inHead < 8;
+    uint4 cv{}, sv{};
+    unsigned active = 0;
+    if (rotary) {
+        cv = ((const uint4 *)cosine)[inHead & 3];
+        sv = ((const uint4 *)sine)[inHead & 3];
+        active = 0xffu << ((t & 31) / 8 * 8);
+    }
+    auto rotate = [&](uint4 &data) {
+        if (rotary) {
+            uint4 other = make_uint4(
+                __shfl_xor_sync(active, data.x, 4, 8),
+                __shfl_xor_sync(active, data.y, 4, 8),
+                __shfl_xor_sync(active, data.z, 4, 8),
+                __shfl_xor_sync(active, data.w, 4, 8));
+            auto *a = reinterpret_cast<__nv_bfloat162 *>(&data);
+            const auto *b = reinterpret_cast<const __nv_bfloat162 *>(&other);
+            const auto *c = reinterpret_cast<const __nv_bfloat162 *>(&cv);
+            const auto *s = reinterpret_cast<const __nv_bfloat162 *>(&sv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                auto x = __hmul2_rn(a[j], c[j]), y = __hmul2_rn(b[j], s[j]);
+                a[j] = inHead < 4 ? __hsub2_rn(x, y) : __hadd2_rn(x, y);
+            }
+        }
+    };
+
+    const int qWidth = heads * 24, kWidth = kvHeads * 24, vWidth = kvHeads * 16;
+    const int width = qWidth + kWidth + vWidth;
+    const uint4 *src = (const uint4 *)packed + size_t(token) * width;
+    uint4 *dstQ = (uint4 *)q + size_t(token) * qWidth;
+    uint4 *dstK = (uint4 *)k + size_t(token) * kWidth;
+    uint4 *dstV = (uint4 *)v + size_t(token) * vWidth;
+
+    if (qWidth == 1536) {
+        #pragma unroll
+        for (int g = 0; g < 8; g += 4) {
+            uint4 d0 = __ldcs(src + g * 192 + t);
+            uint4 d1 = __ldcs(src + (g + 1) * 192 + t);
+            uint4 d2 = __ldcs(src + (g + 2) * 192 + t);
+            uint4 d3 = __ldcs(src + (g + 3) * 192 + t);
+            rotate(d0); __stcs(dstQ + g * 192 + t, d0);
+            rotate(d1); __stcs(dstQ + (g + 1) * 192 + t, d1);
+            rotate(d2); __stcs(dstQ + (g + 2) * 192 + t, d2);
+            rotate(d3); __stcs(dstQ + (g + 3) * 192 + t, d3);
+        }
+    } else {
+        for (int base = 0; base < qWidth; base += 192) {
+            const int col = base + t;
+            if (col < qWidth) {
+                uint4 data = __ldcs(src + col);
+                rotate(data);
+                __stcs(dstQ + col, data);
+            }
+        }
+    }
+    if (kWidth + vWidth <= 192) {
+        if (t < kWidth) {
+            uint4 data = __ldcs(src + qWidth + t);
+            rotate(data);
+            __stcs(dstK + t, data);
+        } else if (t < kWidth + vWidth) {
+            uint4 data = __ldcs(src + qWidth + t);
+            ScalePackedV(data, scale);
+            __stcs(dstV + t - kWidth, data);
+        }
+    } else {
+        for (int base = 0; base < kWidth; base += 192) {
+            const int col = base + t;
+            if (col < kWidth) {
+                uint4 data = src[qWidth + col];
+                rotate(data);
+                dstK[col] = data;
+            }
+        }
+        for (int col = t; col < vWidth; col += 192) {
+            uint4 data = src[qWidth + kWidth + col];
+            ScalePackedV(data, scale);
+            dstV[col] = data;
+        }
+    }
+}
+
+struct SwaBatchDesc {
+    int batchSize, window, ringCache;
+    int qOffsets[33];
+    int kvOffsets[33];
+    int localPast[32];
+    int globalPast[32];
+    uint8_t *cacheKey[32];
+    uint8_t *cacheValue[32];
+};
+
+// Stage up to (window - 1) retained FP8 KV rows per request straight into the
+// rank-wide BF16 attention staging buffer without bouncing through workspace.
+__global__ void __launch_bounds__(192, 4) LoadSwaPrefixBatch(
+        SwaBatchDesc desc, BF16 *__restrict__ stagedKey, BF16 *__restrict__ stagedValue) {
+    const int b = blockIdx.y, r = blockIdx.x, t = threadIdx.x;
+    const int past = desc.localPast[b];
+    if (r >= past) return;
+    const int srcRow = desc.ringCache ? ((desc.globalPast[b] - past + r) & (desc.window - 1)) : r;
+    const int dstRow = desc.kvOffsets[b] + r;
+    {
+        uint2 packed = ((const uint2 *)desc.cacheKey[b])[size_t(srcRow) * 192 + t];
+        ((uint4 *)stagedKey)[size_t(dstRow) * 192 + t] = make_uint4(
+            FastllmNaiveKVRow::ConvertPair(packed.x), FastllmNaiveKVRow::ConvertPair(packed.x >> 16),
+            FastllmNaiveKVRow::ConvertPair(packed.y), FastllmNaiveKVRow::ConvertPair(packed.y >> 16));
+    }
+    if (t < 128) {
+        uint2 packed = ((const uint2 *)desc.cacheValue[b])[size_t(srcRow) * 128 + t];
+        ((uint4 *)stagedValue)[size_t(dstRow) * 128 + t] = make_uint4(
+            FastllmNaiveKVRow::ConvertPair(packed.x), FastllmNaiveKVRow::ConvertPair(packed.x >> 16),
+            FastllmNaiveKVRow::ConvertPair(packed.y), FastllmNaiveKVRow::ConvertPair(packed.y >> 16));
+    }
+}
+
+// Single-CTA-per-token fused SWA prefill prepare (heads=64, kvHeads=8, headDim=192, valueDim=128):
+// streams packed QKV once, writes rotated Q, writes FP8-rounded BF16 K/V directly into
+// stagedKey/stagedValue, and persists only the final <= (window - 1) FP8 rows to each request cache.
+__global__ void __launch_bounds__(192, 8) RopePackedSwaBatch(
+        BF16 *__restrict__ q, BF16 *__restrict__ stagedKey, BF16 *__restrict__ stagedValue,
+        const float *__restrict__ positions, RopeInvFreq32 invFreq, BF16 scale,
+        const BF16 *__restrict__ packed, SwaBatchDesc desc) {
+    __shared__ __align__(16) BF16 cosine[32], sine[32];
+    const int token = blockIdx.x, t = threadIdx.x;
+    if (t < 32) {
+        float s, c;
+        sincosf(positions[token] * invFreq.v[t], &s, &c);
+        cosine[t] = __float2bfloat16_rn(c);
+        sine[t] = __float2bfloat16_rn(s);
+    }
+    __syncthreads();
+
+    const int inHead = t % 24;
+    const bool rotary = inHead < 8;
+    uint4 cv{}, sv{};
+    unsigned active = 0;
+    if (rotary) {
+        cv = ((const uint4 *)cosine)[inHead & 3];
+        sv = ((const uint4 *)sine)[inHead & 3];
+        active = 0xffu << ((t & 31) / 8 * 8);
+    }
+    auto rotate = [&](uint4 &data) {
+        if (rotary) {
+            uint4 other = make_uint4(
+                __shfl_xor_sync(active, data.x, 4, 8),
+                __shfl_xor_sync(active, data.y, 4, 8),
+                __shfl_xor_sync(active, data.z, 4, 8),
+                __shfl_xor_sync(active, data.w, 4, 8));
+            auto *a = reinterpret_cast<__nv_bfloat162 *>(&data);
+            const auto *b = reinterpret_cast<const __nv_bfloat162 *>(&other);
+            const auto *c = reinterpret_cast<const __nv_bfloat162 *>(&cv);
+            const auto *s = reinterpret_cast<const __nv_bfloat162 *>(&sv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                auto x = __hmul2_rn(a[j], c[j]), y = __hmul2_rn(b[j], s[j]);
+                a[j] = inHead < 4 ? __hsub2_rn(x, y) : __hadd2_rn(x, y);
+            }
+        }
+    };
+
+    constexpr int qWidth = 64 * 24, kWidth = 8 * 24, vWidth = 8 * 16;
+    constexpr int width = qWidth + kWidth + vWidth;
+    const uint4 *src = (const uint4 *)packed + size_t(token) * width;
+    uint4 *dstQ = (uint4 *)q + size_t(token) * qWidth;
+
+    #pragma unroll
+    for (int g = 0; g < 8; g += 4) {
+        uint4 d0 = __ldcs(src + g * 192 + t);
+        uint4 d1 = __ldcs(src + (g + 1) * 192 + t);
+        uint4 d2 = __ldcs(src + (g + 2) * 192 + t);
+        uint4 d3 = __ldcs(src + (g + 3) * 192 + t);
+        rotate(d0); __stcs(dstQ + g * 192 + t, d0);
+        rotate(d1); __stcs(dstQ + (g + 1) * 192 + t, d1);
+        rotate(d2); __stcs(dstQ + (g + 2) * 192 + t, d2);
+        rotate(d3); __stcs(dstQ + (g + 3) * 192 + t, d3);
+    }
+
+    int b = 0;
+    while (b + 1 < desc.batchSize && desc.qOffsets[b + 1] <= token) ++b;
+    const int localTok = token - desc.qOffsets[b];
+    const int seqLen = desc.qOffsets[b + 1] - desc.qOffsets[b];
+    const int past = desc.localPast[b];
+    const int dstKvRow = desc.kvOffsets[b] + past + localTok;
+    const int saveCount = min(seqLen, desc.window - 1);
+    const int saveStart = seqLen - saveCount;
+    const bool saveToCache = localTok >= saveStart;
+    int cacheRow = 0;
+    if (saveToCache) {
+        cacheRow = desc.ringCache
+            ? ((desc.globalPast[b] + localTok) & (desc.window - 1))
+            : ((seqLen >= desc.window - 1) ? (localTok - saveStart) : (past + localTok));
+    }
+
+    {
+        uint4 data = __ldcs(src + qWidth + t);
+        rotate(data);
+        unsigned short pairs[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            pairs[j] = __nv_cvt_bfloat16raw2_to_fp8x2(reinterpret_cast<__nv_bfloat162 *>(&data)[j],
+                __NV_SATFINITE, __NV_E4M3);
+        uint4 rounded = make_uint4(
+            FastllmNaiveKVRow::ConvertPair(pairs[0]), FastllmNaiveKVRow::ConvertPair(pairs[1]),
+            FastllmNaiveKVRow::ConvertPair(pairs[2]), FastllmNaiveKVRow::ConvertPair(pairs[3]));
+        __stcs((uint4 *)stagedKey + size_t(dstKvRow) * kWidth + t, rounded);
+        if (saveToCache) {
+            ((uint2 *)desc.cacheKey[b])[size_t(cacheRow) * kWidth + t] = make_uint2(
+                unsigned(pairs[0]) | (unsigned(pairs[1]) << 16),
+                unsigned(pairs[2]) | (unsigned(pairs[3]) << 16));
+        }
+    }
+    if (t < vWidth) {
+        uint4 data = __ldcs(src + qWidth + kWidth + t);
+        ScalePackedV(data, scale);
+        unsigned short pairs[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            pairs[j] = __nv_cvt_bfloat16raw2_to_fp8x2(reinterpret_cast<__nv_bfloat162 *>(&data)[j],
+                __NV_SATFINITE, __NV_E4M3);
+        uint4 rounded = make_uint4(
+            FastllmNaiveKVRow::ConvertPair(pairs[0]), FastllmNaiveKVRow::ConvertPair(pairs[1]),
+            FastllmNaiveKVRow::ConvertPair(pairs[2]), FastllmNaiveKVRow::ConvertPair(pairs[3]));
+        __stcs((uint4 *)stagedValue + size_t(dstKvRow) * vWidth + t, rounded);
+        if (saveToCache) {
+            ((uint2 *)desc.cacheValue[b])[size_t(cacheRow) * vWidth + t] = make_uint2(
+                unsigned(pairs[0]) | (unsigned(pairs[1]) << 16),
+                unsigned(pairs[2]) | (unsigned(pairs[3]) << 16));
+        }
+    }
+}
+
+struct SwaPrefixSaveBatch {
+    FastllmNaiveSwaPrefixSave items[32];
+};
+
+__global__ void __launch_bounds__(192, 4) SaveSwaPrefixSnapshots(
+        SwaPrefixSaveBatch batch, const BF16 *__restrict__ stagedKey, const BF16 *__restrict__ stagedValue) {
+    const auto &s = batch.items[blockIdx.y];
+    const int r = blockIdx.x, t = threadIdx.x;
+    if (r >= s.rows) return;
+    const int srcRow = s.srcRow + r;
+    {
+        uint4 data = ((const uint4 *)stagedKey)[size_t(srcRow) * 192 + t];
+        unsigned short pairs[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            pairs[j] = __nv_cvt_bfloat16raw2_to_fp8x2(reinterpret_cast<__nv_bfloat162 *>(&data)[j],
+                __NV_SATFINITE, __NV_E4M3);
+        ((uint2 *)s.dstKey)[size_t(r) * 192 + t] = make_uint2(
+            unsigned(pairs[0]) | (unsigned(pairs[1]) << 16),
+            unsigned(pairs[2]) | (unsigned(pairs[3]) << 16));
+    }
+    if (t < 128) {
+        uint4 data = ((const uint4 *)stagedValue)[size_t(srcRow) * 128 + t];
+        unsigned short pairs[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            pairs[j] = __nv_cvt_bfloat16raw2_to_fp8x2(reinterpret_cast<__nv_bfloat162 *>(&data)[j],
+                __NV_SATFINITE, __NV_E4M3);
+        ((uint2 *)s.dstValue)[size_t(r) * 128 + t] = make_uint2(
+            unsigned(pairs[0]) | (unsigned(pairs[1]) << 16),
+            unsigned(pairs[2]) | (unsigned(pairs[3]) << 16));
+    }
 }
 #endif
 
@@ -4414,10 +4704,20 @@ void FastllmCudaNaiveRopeQKScaleV(fastllm::Data &q, fastllm::Data &k,
         (uintptr_t)v.cudaData | (packedQkv ? (uintptr_t)packedQkv->cudaData : 0);
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12080
     const int ropeArch = FastllmCudaRuntimeArch();
-    if (packedQkv && dim == 192 && valueDim == 128 && rotaryDim == 64 && q.dims[1] >= (ropeArch == 90 ? 64 : 1024) &&
-        addresses % 16 == 0 && (ropeArch == 90 || ropeArch == 100 || ropeArch == 103)) {
+    if (packedQkv && dim == 192 && valueDim == 128 && rotaryDim == 64 && q.dims[1] >= 1 &&
+        addresses % 16 == 0 && (ropeArch == 100 || ropeArch == 103)) {
+        RopeInvFreq32 invFreq;
+        for (int i = 0; i < 32; ++i) invFreq.v[i] = powf(theta, -2.f * i / 64.f);
+        RopePackedPrefill<<<q.dims[1], 192>>>(
+            (BF16 *)q.cudaData, (BF16 *)k.cudaData, (BF16 *)v.cudaData, (const float *)positions.cudaData,
+            heads, kvHeads, invFreq, __float2bfloat16_rn(valueScale), (const BF16 *)packedQkv->cudaData);
+        CheckLaunch();
+        return;
+    }
+    if (packedQkv && dim == 192 && valueDim == 128 && rotaryDim == 64 &&
+        ropeArch == 90 && q.dims[1] >= 64 && addresses % 16 == 0) {
         const int vectors = (heads + kvHeads) * 24 + kvHeads * 16;
-        RopePackedPrefill<<<dim3(q.dims[1], (vectors + 127) / 128), 128>>>(
+        RopePackedPrefillTiled<<<dim3(q.dims[1], (vectors + 127) / 128), 128>>>(
             (BF16 *)q.cudaData, (BF16 *)k.cudaData, (BF16 *)v.cudaData, (const float *)positions.cudaData,
             heads, kvHeads, theta, __float2bfloat16_rn(valueScale), (const BF16 *)packedQkv->cudaData);
         CheckLaunch();
@@ -4434,6 +4734,91 @@ void FastllmCudaNaiveRopeQKScaleV(fastllm::Data &q, fastllm::Data &k,
         (const float *)positions.cudaData, heads, kvHeads, dim, valueDim,
         rotaryDim, theta, __float2bfloat16_rn(valueScale), packedQkv ? (const BF16 *)packedQkv->cudaData : nullptr);
     CheckLaunch();
+}
+
+bool FastllmCudaNaiveSwaBatchPrepare(fastllm::Data &q, const fastllm::Data &packedQkv,
+        const fastllm::Data &positions, void *stagedKey, void *stagedValue,
+        const FastllmNaiveSwaBatchItem *items, int batchSize,
+        int heads, int kvHeads, int dim, int valueDim,
+        int rotaryDim, float theta, float valueScale, int window, bool ringCache) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    using namespace fastllm;
+    if (heads != 64 || kvHeads != 8 || dim != 192 || valueDim != 128 || rotaryDim != 64 ||
+        window != 128 || batchSize <= 0 || batchSize > 32 || !items ||
+        !q.cudaData || !packedQkv.cudaData || !positions.cudaData || !stagedKey || !stagedValue ||
+        (FastllmCudaRuntimeArch() != 100 && FastllmCudaRuntimeArch() != 103))
+        return false;
+    const uintptr_t aligned16 = (uintptr_t)q.cudaData | (uintptr_t)packedQkv.cudaData |
+        (uintptr_t)stagedKey | (uintptr_t)stagedValue;
+    if (aligned16 % 16 != 0) return false;
+    SwaBatchDesc desc{};
+    desc.batchSize = batchSize;
+    desc.window = window;
+    desc.ringCache = ringCache ? 1 : 0;
+    desc.qOffsets[0] = 0;
+    desc.kvOffsets[0] = 0;
+    int maxPast = 0;
+    for (int i = 0; i < batchSize; ++i) {
+        const auto &it = items[i];
+        if (it.length <= 0 || it.localPast < 0 || it.localPast >= window ||
+            !it.cacheKey || !it.cacheValue ||
+            ((uintptr_t)it.cacheKey | (uintptr_t)it.cacheValue) % 8 != 0)
+            return false;
+        desc.qOffsets[i + 1] = desc.qOffsets[i] + it.length;
+        desc.kvOffsets[i + 1] = desc.kvOffsets[i] + it.localPast + it.length;
+        desc.localPast[i] = it.localPast;
+        desc.globalPast[i] = it.globalPast;
+        desc.cacheKey[i] = (uint8_t *)it.cacheKey;
+        desc.cacheValue[i] = (uint8_t *)it.cacheValue;
+        maxPast = std::max(maxPast, it.localPast);
+    }
+    const int totalTokens = desc.qOffsets[batchSize];
+    if (q.dims != std::vector<int>({1, totalTokens, heads * dim}) ||
+        packedQkv.dims != std::vector<int>({1, totalTokens, (heads + kvHeads) * dim + kvHeads * valueDim}))
+        return false;
+    if (maxPast > 0) {
+        LoadSwaPrefixBatch<<<dim3(maxPast, batchSize), 192>>>(desc, (BF16 *)stagedKey, (BF16 *)stagedValue);
+        CheckLaunch();
+    }
+    RopeInvFreq32 invFreq;
+    for (int i = 0; i < 32; ++i) invFreq.v[i] = powf(theta, -2.f * i / 64.f);
+    RopePackedSwaBatch<<<totalTokens, 192>>>(
+        (BF16 *)q.cudaData, (BF16 *)stagedKey, (BF16 *)stagedValue,
+        (const float *)positions.cudaData, invFreq, __float2bfloat16_rn(valueScale),
+        (const BF16 *)packedQkv.cudaData, desc);
+    CheckLaunch();
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool FastllmCudaNaiveSwaSavePrefixes(const void *stagedKey, const void *stagedValue,
+        const FastllmNaiveSwaPrefixSave *saves, int count) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    if (count <= 0) return true;
+    if (!stagedKey || !stagedValue || !saves ||
+        ((uintptr_t)stagedKey | (uintptr_t)stagedValue) % 16 != 0)
+        return false;
+    for (int base = 0; base < count; base += 32) {
+        const int n = std::min(32, count - base);
+        SwaPrefixSaveBatch batch{};
+        int maxRows = 0;
+        for (int i = 0; i < n; ++i) {
+            const auto &s = saves[base + i];
+            if (s.rows <= 0 || s.srcRow < 0 || !s.dstKey || !s.dstValue ||
+                ((uintptr_t)s.dstKey | (uintptr_t)s.dstValue) % 8 != 0)
+                return false;
+            batch.items[i] = s;
+            maxRows = std::max(maxRows, s.rows);
+        }
+        SaveSwaPrefixSnapshots<<<dim3(maxRows, n), 192>>>(batch, (const BF16 *)stagedKey, (const BF16 *)stagedValue);
+        CheckLaunch();
+    }
+    return true;
+#else
+    return false;
+#endif
 }
 
 static bool RopeResident(const fastllm::Data &x, int device, fastllm::DataType type) {
@@ -5335,7 +5720,7 @@ struct PairedIndexerAttention {
 static bool NaiveIndexer(const fastllm::Data &query, const fastllm::Data &weights,
                             const fastllm::Data &packedKeys, int heads, int dim,
                             int queryStart, int topK, bool fp8Query, fastllm::Data &indices, bool peerKeys, fastllm::Data *scoreScratch, fastllm::NaiveIndexerCompute compute,
-        const PairedIndexerAttention *paired, bool longPrefill = false) {
+        const PairedIndexerAttention *paired, bool longPrefill = false, bool sortOutput = true) {
     using namespace fastllm;
     // Indexer quantization is defined on 128-element blocks. The score kernel
     // has a general head-count path, but a different block width is unsupported.
@@ -5351,6 +5736,53 @@ static bool NaiveIndexer(const fastllm::Data &query, const fastllm::Data &weight
         weights.cudaData && weights.Count(0) == (uint64_t)query.dims[1] * heads,
         "Invalid Naive-N0.5 Indexer layout (requires 128-element BF16 blocks).");
     int queries = query.dims[1], keys = packedKeys.dims[1];
+#if defined(FASTLLM_NAIVE_DSA_MMA) && defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100)
+    const bool usePrefillSet = longPrefill && topK == 2048 && queryStart >= 16384;
+    if (usePrefillSet && !peerKeys && fp8Query && heads == 16 && queries >= 16 &&
+            FastllmCudaFlashInferDataTypeSupported(DataType::BFLOAT16)) {
+        const int arch = FastllmCudaRuntimeArch();
+        if (arch == 100 || arch == 103) {
+            constexpr int maxSetChunk = 4736; // 2 full waves (296 CTAs x 16 queries), ~233 MB workspace
+            const int numChunks = (queries + maxSetChunk - 1) / maxSetChunk;
+            const int eqChunk = std::min(maxSetChunk, ((queries + numChunks - 1) / numChunks + 15) / 16 * 16);
+            const int eqGroups = (eqChunk + 15) / 16;
+            const int eqRem = eqGroups % 148;
+            const int chunkRows = (eqGroups >= 148 && (eqRem == 0 || eqRem >= 132)) ? eqChunk : maxSetChunk;
+            const int maxChunk = std::min(queries, chunkRows);
+            const int stride = packedKeys.dims[2];
+            const size_t pairsBytes = size_t(maxChunk) * 6144 * sizeof(unsigned long long);
+            const size_t sampleBytes = size_t(2048) * (128 + sizeof(float) + size_t(maxChunk) * sizeof(float));
+            const size_t wsBytes = std::max(pairsBytes, sampleBytes);
+            Data q, qScale, localScores;
+            Data &scores = scoreScratch ? *scoreScratch : localScores;
+            Output(indices, INT32, {queries, topK});
+            Output(q, DataType::BFLOAT16, {maxChunk, heads, dim});
+            Output(qScale, DataType::FLOAT32, {maxChunk, heads});
+            Output(scores, DataType::FLOAT32, {1, (int)((wsBytes + sizeof(float) - 1) / sizeof(float))});
+            bool allOk = true;
+            for (int first = 0; first < queries; first += chunkRows) {
+                const int count = std::min(chunkRows, queries - first);
+                if (!FastllmCudaNaivePrefillSetSm100(
+                        static_cast<const BF16 *>(query.cudaData) + size_t(first) * heads * dim,
+                        static_cast<const BF16 *>(weights.cudaData) + size_t(first) * heads,
+                        FastllmNaiveKV(packedKeys), stride, count, keys, queryStart + first,
+                        q.cudaData, q.GetBytes(),
+                        static_cast<float *>(qScale.cudaData),
+                        static_cast<float *>(scores.cudaData),
+                        scores.isFake || scores.cudaDataBorrowed ? scores.GetBytes() : scores.expansionBytes,
+                        static_cast<int *>(indices.cudaData) + size_t(first) * topK,
+                        cudaStreamPerThread, sortOutput)) {
+                    allOk = false;
+                    break;
+                }
+            }
+            if (allOk) {
+                CheckLaunch();
+                return false;
+            }
+        }
+    }
+#endif
     // Bound prefill score storage even when a ragged tail cannot use TP
     // query sharding. Keep 64-row boundaries and merge a short final tile
     // so splitting does not switch its score arithmetic to the decode or
@@ -5370,7 +5802,7 @@ static bool NaiveIndexer(const fastllm::Data &query, const fastllm::Data &weight
             tileIndices.FakeFrom(indices, size_t(first) * topK * sizeof(int));
             NaiveIndexer(tileQuery, tileWeights, packedKeys, heads, dim,
                 queryStart + first, topK, fp8Query, tileIndices, peerKeys, scoreScratch, compute,
-                nullptr, longPrefill);
+                nullptr, longPrefill, sortOutput);
             first += count;
         }
         return false;
@@ -5401,8 +5833,7 @@ static bool NaiveIndexer(const fastllm::Data &query, const fastllm::Data &weight
         if (!peerKeys && (arch == 100 || arch == 103)) {
             void *packed = q.cudaData;
             size_t packedBytes = q.GetBytes();
-            // On long paged histories the query allocation only fits a small
-            // slice of K. Borrow the dead score tail to pack a larger K tile;
+            // Layouts that need packed K can borrow the dead score tail for a larger tile.
             // TopK can reuse it as soon as scoring finishes on this stream.
             const size_t used = (scores.GetBytes() + 127) & ~size_t(127);
             if (longPrefill && scoreScratch && !scores.isFake && !scores.cudaDataBorrowed &&
@@ -5411,6 +5842,18 @@ static bool NaiveIndexer(const fastllm::Data &query, const fastllm::Data &weight
                 if (available > packedBytes) {
                     packed = static_cast<char *>(scores.cudaData) + used;
                     packedBytes = available;
+                }
+            }
+            if (usePrefillSet && queries >= 128) {
+                Output(indices, INT32, {queries, topK});
+                if (FastllmCudaNaivePrefillSetSm100(static_cast<const BF16 *>(query.cudaData),
+                        static_cast<const BF16 *>(weights.cudaData), FastllmNaiveKV(packedKeys),
+                        stride, queries, keys, queryStart, q.cudaData, q.GetBytes(),
+                        static_cast<float *>(qScale.cudaData), static_cast<float *>(scores.cudaData),
+                        scores.isFake || scores.cudaDataBorrowed ? scores.GetBytes() : scores.expansionBytes,
+                        static_cast<int *>(indices.cudaData), cudaStreamPerThread, sortOutput)) {
+                    CheckLaunch();
+                    return false; // Indices are ready; the caller still runs attention.
                 }
             }
             scored = FastllmCudaNaivePrefillIndexerSm100(static_cast<const BF16 *>(query.cudaData),
@@ -5554,11 +5997,19 @@ void FastllmCudaNaivePrefillIndexedAttention(const FastllmNaivePrefillIndexerIte
         int heads, int kvHeads, int dim, int valueDim, fastllm::Data *scoreScratch,
         const fastllm::Data &attentionScratch) {
     const PairedIndexerAttention paired{attention, sink, attentionScratch, heads, kvHeads, dim, valueDim};
+    // The scheduler retains a second Data view for deferred attention. Its
+    // indices have the same allocation, offset, device and logical shape.
+    const bool sharedIndices = index.indices == attention.indices ||
+        (attention.indices && index.indices->cudaData && index.indices->cudaData == attention.indices->cudaData &&
+         index.indices->dataType == fastllm::INT32 && attention.indices->dataType == fastllm::INT32 &&
+         index.indices->dataDeviceIds == attention.indices->dataDeviceIds &&
+         index.indices->dims == attention.indices->dims && index.indices->dims.size() == 2 &&
+         index.indices->dims[0] == index.query->dims[1] && index.indices->dims[1] == topK);
     const bool longPrefill = topK == 2048 && index.keys->dims[1] > 16384 &&
-        index.indices == attention.indices && FastllmCudaHasBlackwellIndexerAttention();
+        sharedIndices && FastllmCudaHasBlackwellIndexerAttention();
     const bool consumed = NaiveIndexer(*index.query, *index.weights, *index.keys, indexHeads, indexDim,
         index.past, topK, fp8Query, *index.indices, false, scoreScratch, compute,
-        longPrefill ? nullptr : &paired, longPrefill);
+        longPrefill ? nullptr : &paired, longPrefill, !longPrefill);
     if (!consumed) FastllmCudaNaiveBatchIndexerAttention({attention}, sink, heads, kvHeads, dim, valueDim, attentionScratch);
 }
 
@@ -5771,6 +6222,12 @@ void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerIt
 
 void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerItem> &items,
         int heads, int dim, int topK, bool fp8Query, fastllm::Data *scratch, fastllm::NaiveIndexerCompute compute) {
+    FastllmCudaNaiveBatchIndexer(items, heads, dim, topK, fp8Query, scratch, compute, true);
+}
+
+void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerItem> &items,
+        int heads, int dim, int topK, bool fp8Query, fastllm::Data *scratch, fastllm::NaiveIndexerCompute compute,
+        bool sortOutput) {
     using namespace fastllm;
     std::vector<FastllmNaivePrefillIndexerItem> tiles;
     std::vector<std::unique_ptr<Data>> views;
@@ -5779,8 +6236,8 @@ void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerIt
         if (tiles.empty()) return;
         if (tiles.size() == 1 || !BatchPrefillIndexer(tiles, 0, 1, fp8Query, false, scratch, compute))
             for (const auto &item : tiles)
-                FastllmCudaNaiveIndexer(*item.query, *item.weights, *item.keys, heads, dim,
-                    item.past, topK, fp8Query, *item.indices, false, scratch, compute);
+                NaiveIndexer(*item.query, *item.weights, *item.keys, heads, dim,
+                    item.past, topK, fp8Query, *item.indices, false, scratch, compute, nullptr, true, sortOutput);
         tiles.clear(); views.clear(); bytes = 0;
     };
     for (const auto &item : items) {
@@ -5792,8 +6249,8 @@ void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerIt
 #endif
         if (!supported) {
             flush();
-            FastllmCudaNaiveIndexer(*item.query, *item.weights, *item.keys, heads, dim,
-                item.past, topK, fp8Query, *item.indices, false, scratch, compute);
+            NaiveIndexer(*item.query, *item.weights, *item.keys, heads, dim,
+                item.past, topK, fp8Query, *item.indices, false, scratch, compute, nullptr, true, sortOutput);
             continue;
         }
         const int rows = item.query->dims[1], keys = item.keys->dims[1];

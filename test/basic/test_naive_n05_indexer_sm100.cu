@@ -299,9 +299,9 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
     printf("PASS batch=%d capacity=%d stride=%d page=%d scaled=%d L2=%.9g graph/rebinding/TopK\n", count,
            capacity, stride, page, int(scaled), worst);
 }
-static void PrefillCase(int rows, int keys, bool paged, bool scaled, int keep, int rowBytes) {
+static void PrefillCase(int rows, int keys, bool paged, bool scaled, int keep, int rowBytes, int page = 64) {
     Check(keep <= keys - rows + 1, "TopK must fit every reference row");
-    const int page = 64, pages = (keys + page - 1) / page;
+    const int pages = (keys + page - 1) / page;
     const int stride = scaled ? rowBytes / 2 : rowBytes;
     const int past = keys - rows;
     unsigned seed = 718913;
@@ -343,7 +343,8 @@ static void PrefillCase(int rows, int keys, bool paged, bool scaled, int keep, i
             rounded.p, bytesAvailable, scales.p, actual.p, stream);
     };
     Check(!run(1), "prefill scorer accepted undersized scratch");
-    Check(run(rounded.n * sizeof(__nv_bfloat16)), "prefill scorer declined supported layout");
+    const size_t scratchBytes = paged && page % 128 == 0 ? rounded.n : rounded.n * sizeof(__nv_bfloat16);
+    Check(run(scratchBytes), "prefill scorer declined supported layout");
     Cuda(cudaStreamSynchronize(stream));
     auto old = ref.Get(), now = actual.Get();
     double error = 0, norm = 0;
@@ -373,6 +374,46 @@ static void PrefillCase(int rows, int keys, bool paged, bool scaled, int keep, i
         for (int i = 0; i < keep; ++i)
             matched += std::binary_search(original.begin(), original.begin() + keep, selected[i]);
     }
+    if (paged && page % 128 == 0 && keep == 2048 && past >= 16384) {
+        Buffer<int> ids(size_t(rows) * keep);
+        Buffer<float> workspace(ref.n + size_t(rows) * (keys / 32 + 20000));
+        auto index = [&](size_t bytes, bool sortOutput) {
+            return FastllmCudaNaivePrefillSetSm100(query.p, weights.p, cache, stride, rows, keys, past,
+                rounded.p, rounded.n * sizeof(__nv_bfloat16), scales.p, workspace.p, bytes, ids.p, stream, sortOutput);
+        };
+        Check(!index(1, true), "attention TopK accepted undersized workspace");
+        for (bool ties : {false, true}) {
+            if (ties) Cuda(cudaMemsetAsync(weights.p, 0, weights.n * sizeof(__nv_bfloat16), stream));
+            Check(index(workspace.n * sizeof(float), true), "attention TopK declined paged prefill");
+            Cuda(cudaStreamSynchronize(stream));
+            const auto result = ids.Get();
+            Check(index(workspace.n * sizeof(float), false), "unsorted attention TopK declined paged prefill");
+            Cuda(cudaStreamSynchronize(stream));
+            auto unsorted = ids.Get();
+            std::vector<unsigned char> seen(keys);
+            for (int r = 0; r < rows; ++r) {
+                const size_t offset = size_t(r) * keep;
+                auto first = unsorted.begin() + offset;
+                std::sort(first, first + keep);
+                Check(std::equal(first, first + keep, result.begin() + offset),
+                    "unsorted attention TopK selected different positions");
+                std::fill(seen.begin(), seen.end(), 0);
+                const int live = past + r + 1;
+                const float *score = now.data() + size_t(r) * keys;
+                float lowest = INFINITY;
+                for (int j = 0; j < keep; ++j) {
+                    int id = result[size_t(r) * keep + j];
+                    Check(id >= 0 && id < live && !seen[id], "invalid or duplicate attention position");
+                    if (j) Check(result[size_t(r) * keep + j - 1] < id, "unordered attention positions");
+                    if (ties) Check(id == j, "boundary tie did not keep lowest positions");
+                    seen[id] = 1;
+                    lowest = std::min(lowest, score[id]);
+                }
+                if (!ties) for (int j = 0; j < live; ++j)
+                    Check(seen[j] || score[j] <= lowest, "attention TopK omitted a higher score");
+            }
+        }
+    }
     const double l2 = std::sqrt(error / norm), overlap = double(matched) / (rows * keep);
     printf("Prefill rows=%d keys=%d paged=%d scaled=%d topK=%d score L2=%.9g TopK overlap=%.9f\n",
         rows, keys, paged, scaled, keep, l2, overlap);
@@ -386,7 +427,11 @@ int main() {
     Cuda(cudaGetDeviceProperties(&prop, 0));
     if (prop.major != 10 || (prop.minor != 0 && prop.minor != 3)) return 77;
     try {
+        PrefillCase(131, 2053, true, false, 128, 896, 128);
+        PrefillCase(131, 2053, true, true, 128, 400, 256);
         PrefillCase(129, 65539, true, true, 2048, 400);
+        PrefillCase(131, 32773, true, true, 2048, 400, 128);
+        PrefillCase(129, 65539, true, false, 2048, 896, 256);
         PrefillCase(137, 1109, false, false, 128, 128);
         PrefillCase(259, 2053, true, true, 128, 400);
         PrefillCase(259, 2053, true, true, 128, FastllmNaiveIndexerBytes);
