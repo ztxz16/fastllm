@@ -26,6 +26,9 @@ Router 选择 P/D 服务、协调交接并统一输出；KV 数据由 P/D 之间
 |---|---|
 | [并行模式](#并行模式)与 [KV 重分片](#kv-重分片) | P/D 部署组合、分片映射及职责边界。 |
 | [Router 与现有调度](#routerproxy-与现有调度复用) | 服务选择、策略、健康检查、重试和容量背压。 |
+| [Router 请求模型校验](#router-request-model) | 请求模型名与当前部署一致；不匹配返回 404，实施项 PD-42。 |
+| [PD 单副本连续批处理](#pd-continuous-batching) | 同副本多请求合批、逐轮加入与退出，以及真实运行请求数评分；实施项 PD-39、PD-40。 |
+| [普通 TP 副本 KV 统一管理](#tp-kv-coordination) | 统一容量、请求预算、整组分配与释放确认；实施项 PD-41。 |
 | [请求交接流程（图 2）](#kv-推送与拉取) | 短 Prompt 推送/拉取，以及长 Prompt 逐层传输。 |
 | [P→D 前缀命中免重复传输](#p-to-d-prefix-reuse) | D 复用本地匹配前缀，push/pull 仅传缺少的 KV；实施项 PD-36。 |
 | [Pull 元信息检查（图 5）](#pull-metadata-checks)与 [传输 ID（图 6）](#pull-transfer-id) | 当前短 Prompt Pull 的检查阶段、ID 生成与分发时机。 |
@@ -119,6 +122,34 @@ D 副本 2 所需的 KV 和原始请求就绪后，从首个输出 Token 开始�
   入口只转交请求和交接元数据。
 
 记录日期：2026-11-24。状态：需求已确认，待实现。具体接口与复用方案后续补充。
+
+<a id="router-request-model"></a>
+
+## Router 请求模型校验
+
+一个 Router 对应一个已配置模型。`/v1/chat/completions` 和 `/v1/completions`
+收到显式 `model` 时，必须与 Router 的模型标识完全一致；大小写与空格不做转换。
+同一入口用于 PD pull、push 及完整服务路由，流式与非流式执行相同检查。
+
+| 请求中的 `model` | 行为 |
+| --- | --- |
+| 等于当前模型标识 | 继续准备请求并路由 |
+| 其他非空字符串 | HTTP 404；`error.type=NotFoundError`，`error.code=model_not_found` |
+| 空字符串或非字符串值 | HTTP 400；`error.type=InvalidRequestError`，`error.code=invalid_model` |
+| 省略或 `null` | 使用当前模型，兼容现有调用 |
+
+两种模型字段错误均返回 JSON，`error.param=model`；即使请求了流式输出，也不会先发送
+成功响应或 SSE。校验先于分词、服务选择、生成与请求级重试。
+模型标识默认由模型配置/权重生成，也可在 Router 和全部后端统一使用 `--pd-model-id`；
+该选项原有的权重一致性责任仍适用。运行方式见 [运行说明](RUNNING.md#router-请求模型名)。
+
+实现边界：Python 在既有 HTTP 接口适配层校验请求字段和构造错误响应，见
+[router.py:68](../../tools/fastllm_pytools/pd/router.py#L68)；
+C++ 继续负责服务选择、P/D 配对及 KV 元信息中的模型一致性检查，CUDA C++ 负责实际 GPU 传输。
+本项不提供多模型加载、动态切换或多模型路由。
+独立回归调用正式 Python HTTP 入口，替换分词器、生成器与原生重试预算，覆盖两个接口、
+流式开关、Token ID 输入和字段拒绝；不将该结果解释为 C++ 选路或 GPU 生成验收。
+当前验收状态统一见 [PD-42](../../project/TODO.md#pd-42)。
 
 ## Router 服务健康检查
 
@@ -246,6 +277,87 @@ FT 的 PD Router 采用以下命令行配置项与默认值：
 [退避规则，REFERENCE.md:268](https://github.com/sgl-project/sglang/blob/main/sgl-router/REFERENCE.md#L268)。
 
 记录日期：2026-11-24。状态：需求已确认，待实现。具体配置名、错误上报与状态接口后续补充。
+
+<a id="pd-continuous-batching"></a>
+
+## PD 单副本连续批处理
+
+记录来源：2026-12-01 用户要求将同副本多请求连续批处理加入功能实现清单。
+当前状态统一见 [PD-39 连续批处理](../../project/TODO.md#pd-39)和
+[PD-40 多请求负载评分](../../project/TODO.md#pd-40)。
+
+**当前限制（本次源码核查）**：PD 原生执行适配在副本已有请求持有执行权时等待，见
+[pd_execution.cpp:190](../../src/distributed/pd_execution.cpp#L190)；评分中的运行占用仅按
+0/1 计数，见 [pd_execution.cpp:176](../../src/distributed/pd_execution.cpp#L176)。
+HTTP 并发、多个 DP 副本并行以及多份 KV 驻留，都不能作为同副本多请求合批的证据。
+
+**目标行为**：
+
+- P、D 各自在一个副本内调度多个请求；P 按 Token 预算组织 Prefill 批次，D 将 KV 已就绪的
+  请求合入 Decode 批次。请求数、每轮 Token 预算和可用 KV 容量共同限制准入。
+- 普通 Decode 中，A、B、C 可以在同一批次各推进一个 Token；A 完成后单独退出，
+  有容量时加入新就绪请求 E，B、C 继续推进，不等待整批请求全部结束才接纳新请求。
+- 普通 DP4TP2 是 4 个副本各自组织批次，每批由该副本的 2 个 TP worker 协作；
+  DP8TP1 是 8 个副本各自组织批次。Attention DP/EP 接入时保留 EP 组共同轮次和通信顺序，
+  按后端与部署组合分别验收，不将普通 DP 的通过结果扩大为 Attention DP/EP 已支持。
+- 每请求独立维护 KV、交接身份、采样状态和输出进度；兼容 push/pull 的就绪判断。
+  完成、取消、超时或抢占只处理对应请求，回收仍须等待实际在途计算和传输结束。
+- `load` 保留“基础分 + KV 附加分”结构；基础分使用实际等待请求数与运行请求数，
+  不再把整个副本的运行请求数压成忙闲 0/1。状态转换时计数不重复、不遗漏，与
+  [实例内路由统一 RT-01](../../project/TODO.md#rt-01)衔接；跨服务 Router 策略仍独立管理。
+
+**计划职责**：C++ 实现批次调度、负载计数及逐请求 KV/采样/输出生命周期；CUDA C++ 接入
+正式批计算、流同步及既有 Graph 流程；Python 仅负责服务入口、配置适配与测试编排。
+模型执行器必须真正接收多请求批次，不能仅移除互斥或修改评分中的数字。
+
+功能验收须记录同一副本、同一模型计算轮次的多个请求 ID 与实际批大小，并验证动态加入、
+完成退出、取消隔离、容量等待恢复及逐请求输出。Eager/Graph、并行组合和性能按各自范围
+登记；既有生成、生命周期和并发入口 PASS 保留，不据此认定连续批处理已验收。
+
+参考（2026-12-01 查阅）：[vLLM scheduler.py:815](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/scheduler.py#L815)、
+[SGLang PD decode.py:4250](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/disaggregation/decode.py#L4250)。
+参考其逐轮合批行为，不将 FT 评分系数声明为两者的通用公式。
+
+<a id="tp-kv-coordination"></a>
+
+## 普通 TP 副本 KV 统一管理
+
+记录来源：2026-12-01 用户要求将 TP worker 容量判断与分配一致性的改进纳入功能实现清单。
+当前状态统一见 [PD-41](../../project/TODO.md#pd-41)。
+
+**范围**：P、D 的普通 DP×TP 副本。DP4TP2 是 4 套独立的副本管理，每套协调 2 个 TP rank；
+DP8TP1 是 8 套各含 1 个 worker 的管理。副本之间不共用容量账本，Attention DP/EP 的
+协同调度另行适配、验收，不能直接套用普通 TP 的同请求分片规则。
+
+**当前基础与边界**：当前容量等待逐 worker 检查，全部满足才放行，见
+[pd_execution.cpp:217](../../src/distributed/pd_execution.cpp#L217)；改写为取最小空闲页数
+不能替代统一分配与生命周期管理。正式容量查询已先初始化页池，见
+[tp_generate.cpp:353](../../tools/src/tp_generate.cpp#L353)。普通 TP 已整组发送存储命令，见
+[process_group.cpp:1300](../../src/distributed/process_group.cpp#L1300)，并已有页大小及总页数
+一致性检查，见 [process_group.cpp:630](../../src/distributed/process_group.cpp#L630)；后续应复用
+这些边界，补齐准入预留、分配失败回滚及整组释放确认，不把现状描述为完全没有组内协调。
+
+| 环节 | 目标行为 |
+|---|---|
+| 容量初始化 | 固定配置在副本对外可用前确认各 rank 页大小、逻辑总页数一致且实际分配成功；增加自动容量探测时，按各 rank 可承受的最小逻辑容量建池，不能静默缩减显式配置。 |
+| 副本统一记账 | C++ 统一维护请求所需逻辑容量、已分配页、增长预留及传输占用；与真实页池和引用计数衔接，共享前缀页不重复扣减，预留转实际分配时不重复记账。 |
+| 准入与整组分配 | 在同一受保护的操作中完成容量判断及预算预留；所有 rank 准备成功后才允许本次请求进入计算或传输。任一 rank 失败，撤销其他 rank 本次已完成的分配和预留；已被在途操作访问的资源须等待完成后再回收。 |
+| 整组释放确认 | 完成、取消、超时与失败均按请求身份幂等收尾；相关计算和传输完成且各 rank 确认解除对应占用后，才归还副本预算，不提前复用 KV。 |
+| 等待与异常 | 正常容量不足继续等待，保留取消、截止时间和超过总容量的拒绝行为；同一操作确认点出现无法解释的逻辑占用分歧时，报告 rank/请求/操作信息并停止该副本新准入，不能无限等待或伪造一致计数。 |
+
+一致性指请求的逻辑 Token 范围、预算和占用生命周期；不要求各 rank 物理地址、页编号或
+可淘汰前缀缓存完全相同，现有边界见
+[process_group.cpp:637](../../src/distributed/process_group.cpp#L637)。各 worker 真实状态继续用于
+诊断与保护检查，上层采用副本统一准入结果；不能只增加一份与页池脱节的计数。
+
+**计划职责**：C++ 负责副本容量、请求预算、整组操作与异常收尾；CUDA C++ 负责实际 KV
+存储及计算/传输完成同步，保留既有 IPC 和 Graph 地址生命周期；Python 仅作入口、配置与测试。
+与 [PD-39 连续批处理](../../project/TODO.md#pd-39)衔接，先形成统一准入接口，后续多请求合批
+复用该接口；本项通过不代表连续批处理、Attention DP/EP 或性能已通过。
+
+验收覆盖容量配置不一致、单 rank 空间不足或分配失败、释放延迟与重复取消、在途传输占用、
+跨 DP 副本隔离，以及正常等待后恢复。控制回归与真实模型/GPU 的 push/pull、Prefix/Graph
+组合分别登记；核对整组状态、真实 KV 内容、生成输出和无重复/提前释放，不能只看接口返回。
 
 ## P/D 路由与背压
 
