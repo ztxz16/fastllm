@@ -20,13 +20,20 @@ constexpr int kMaxRows = 4096;
 // Four lanes quantize one K32 group; padded rows are zeroed for swapped GEMM.
 __global__ void QuantizeBlock32(const __nv_bfloat16 *input, __nv_fp8_e4m3 *output,
                               float *scales, int rows, int inner, int paddedRows) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     const int group = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
     const int lane = threadIdx.x % 4;
     const int row = group / (inner / 32), col = group % (inner / 32) * 32 + lane * 8;
     if (row >= paddedRows) return;
-    alignas(16) __nv_bfloat16 values[8]{};
-    if (row < rows)
-        *reinterpret_cast<uint4 *>(values) = *reinterpret_cast<const uint4 *>(input + size_t(row) * inner + col);
+    if (row >= rows) {
+        if (lane == 0) scales[size_t(col / 32) * paddedRows + row] = 0.0f;
+        *reinterpret_cast<uint2 *>(output + size_t(row) * inner + col) = make_uint2(0u, 0u);
+        return;
+    }
+    alignas(16) __nv_bfloat16 values[8];
+    *reinterpret_cast<uint4 *>(values) = *reinterpret_cast<const uint4 *>(input + size_t(row) * inner + col);
     float amax = 1.0e-4f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(__bfloat162float(values[i])));
@@ -58,7 +65,7 @@ bool MakeTma(cute::TmaDescriptor &desc, CUtensorMapDataType type, void *ptr,
 template<int BM, int BN, int Stages, bool Swapped, bool Split, bool Packed = false, bool Pdl = false,
          bool BlockSplit = false>
 struct Projection {
-    static constexpr int TeamBytes = (BM * BN * 2 + 1023) / 1024 * 1024 +
+    static constexpr int TeamBytes = (Swapped ? 0 : (BM * BN * 2 + 1023) / 1024 * 1024) +
         Stages * (BM * 128 + BN * 128 + BM * 16 + BN * 16) + Stages * 16;
     static constexpr int Shared = BlockSplit ? 2 * ((TeamBytes + 1023) / 1024 * 1024) + BM * BN * sizeof(float) : TeamBytes;
     static auto Kernel() {
@@ -87,13 +94,13 @@ struct Projection {
                 !MakeTma(tsb, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, sb, inner / 32, channels, inner / 8, 4, BN) ||
                 !MakeTma(td, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, out, channels, rows, channels * 2, 64, BM, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
         }
-        constexpr bool separateSplit = Split && !Packed;
+        constexpr bool separateSplit = Split && !Packed && !BlockSplit;
         void *result = separateSplit ? static_cast<void *>(partial) : static_cast<void *>(out);
         auto kernel = Kernel();
         constexpr int threads = (128 + (BM <= 64 ? 128 : BM == 192 ? 384 : 256)) * (BlockSplit ? 2 : 1);
         const dim3 grid(kWorkers, separateSplit ? 2 : 1);
         cudaError_t error;
-        if constexpr (Pdl) {
+        if constexpr (Pdl || !Packed) {
             cudaLaunchAttribute attribute{};
             attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
             attribute.val.programmaticStreamSerializationAllowed = 1;
@@ -116,31 +123,55 @@ struct Projection {
 // SM count. These kernels are valid on all SM90 devices, including H100/H800.
 using Small8 = Projection<256, 8, 6, true, false>;
 using Small16 = Projection<256, 16, 5, true, false>;
+using Wide8 = Projection<192, 8, 6, true, false>;
+using Wide16 = Projection<192, 16, 5, true, false>;
+using Wide32 = Projection<192, 32, 5, true, false>;
+using Wide64 = Projection<192, 64, 5, true, false>;
+using Wide80 = Projection<192, 80, 5, true, false>;
+using Wide96 = Projection<192, 96, 5, true, false>;
 using Split8 = Projection<128, 8, 6, true, true>;
 using Split16 = Projection<128, 16, 6, true, true>;
+using BlockSplit8 = Projection<64, 8, 6, true, true, false, false, true>;
+using BlockSplit16 = Projection<64, 16, 6, true, true, false, false, true>;
+using BlockSplit32 = Projection<64, 32, 5, true, true, false, false, true>;
+using BlockSplit64 = Projection<64, 64, 5, true, true, false, false, true>;
+using BlockSplit80 = Projection<64, 80, 4, true, true, false, false, true>;
+using BlockSplit96 = Projection<64, 96, 4, true, true, false, false, true>;
 using Swapped32 = Projection<128, 32, 6, true, false>;
 using Swapped64 = Projection<128, 64, 4, true, false>;
-using Split32 = Projection<128, 32, 4, true, true>;
-using Split64 = Projection<128, 64, 4, true, true>;
 using Medium32 = Projection<32, 64, 4, false, false>;
 using Medium64 = Projection<64, 64, 4, false, false>;
 using Large = Projection<128, 64, 6, false, false>;
 
 auto SelectProjection(int rows, int inner, int channels, bool splitFits) {
-    const bool canSplit = splitFits && inner >= 2048 && inner % 256 == 0;
+    const bool kEven = inner >= 2048 && inner % 256 == 0;
+    const bool canSplit = splitFits && kEven;
     if (rows <= 16) {
+        if (kEven && channels == 4096)
+            return rows <= 8 ? BlockSplit8::Run : BlockSplit16::Run;
         if (canSplit && channels <= 8192)
             return rows <= 8 ? Split8::Run : Split16::Run;
+        if (channels >= 8192)
+            return rows <= 8 ? Wide8::Run : Wide16::Run;
         return rows <= 8 ? Small8::Run : Small16::Run;
     }
     if (inner >= 2048 && channels >= 4096) {
         // Put the short token dimension on WGMMA N. Narrow, long-K
-        // outputs also benefit from two CTAs working on the same tile.
+        // outputs use in-CTA BlockSplit to avoid global split-K reduction.
+        if (kEven && channels == 4096 && inner >= (rows <= 32 ? 4096 : 8192) && rows <= 128) {
+            if (rows <= 32) return BlockSplit32::Run;
+            if (rows <= 64) return BlockSplit64::Run;
+            if (rows <= 80) return BlockSplit80::Run;
+            if (rows <= 96) return BlockSplit96::Run;
+            return BlockSplit64::Run;
+        }
         if (rows <= 64) {
-            if (canSplit && channels == 4096 && inner >= (rows <= 32 ? 4096 : 8192))
-                return rows <= 32 ? Split32::Run : Split64::Run;
+            if (channels >= 8192)
+                return rows <= 32 ? Wide32::Run : Wide64::Run;
             return Swapped32::Run;
         }
+        if (rows <= 96 && channels >= 8192)
+            return rows <= 80 ? Wide80::Run : Wide96::Run;
         // A second 128-row M tile would be at most half full.
         if (rows > 128 && rows <= 192 && channels >= 8192)
             return Swapped64::Run;
@@ -159,10 +190,14 @@ bool PrepareKernels() {
     auto found = ready.find(device);
     if (found != ready.end()) return found->second;
     if (FastllmCudaGraphIsCapturingFast()) return false;
-    const bool ok = Small8::Configure() && Small16::Configure() && Split8::Configure() &&
-        Split16::Configure() && Swapped32::Configure() && Swapped64::Configure() &&
-        Split32::Configure() && Split64::Configure() && Medium32::Configure() &&
-        Medium64::Configure() && Large::Configure();
+    const bool ok = Small8::Configure() && Small16::Configure() &&
+        Wide8::Configure() && Wide16::Configure() && Wide32::Configure() &&
+        Wide64::Configure() && Wide80::Configure() && Wide96::Configure() &&
+        Split8::Configure() && Split16::Configure() &&
+        BlockSplit8::Configure() && BlockSplit16::Configure() && BlockSplit32::Configure() &&
+        BlockSplit64::Configure() && BlockSplit80::Configure() && BlockSplit96::Configure() &&
+        Swapped32::Configure() && Swapped64::Configure() &&
+        Medium32::Configure() && Medium64::Configure() && Large::Configure();
     if (!ok) cudaGetLastError();
     ready.emplace(device, ok);
     return ok;

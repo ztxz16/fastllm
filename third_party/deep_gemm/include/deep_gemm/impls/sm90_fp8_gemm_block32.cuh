@@ -41,7 +41,7 @@ sm90_fp8_gemm_block32_impl(void* output, uint32_t logical_rows,
     constexpr uint32_t kNumMathThreads = BLOCK_M <= 64 ? 128 : BLOCK_M == 192 ? 384 : 256;
     constexpr uint32_t kSwizzleAMode = 128, kSwizzleBMode = 128;
     constexpr uint32_t kScaleGroupsPerStage = BLOCK_K / SF_GRAN;
-    constexpr uint32_t kAccumBanks = 2;
+    constexpr uint32_t kAccumBanks = (kNumMathThreads == 384 && BLOCK_N > 80) ? 1 : 2;
     DG_STATIC_ASSERT(BLOCK_N % 8 == 0, "Unaligned N tile");
     DG_STATIC_ASSERT(not Split or Swapped, "Split-K uses the direct FP32 epilogue");
 
@@ -52,7 +52,8 @@ sm90_fp8_gemm_block32_impl(void* output, uint32_t logical_rows,
     constexpr uint32_t WAVE_BLOCK_M = BLOCK_M <= WGMMA::M ? BLOCK_M : WGMMA::M * (kNumMathThreads / 128);
     DG_STATIC_ASSERT(BLOCK_M % WAVE_BLOCK_M == 0, "Invalid block sizes");
     // Shared memory
-    static constexpr uint32_t SMEM_D_SIZE = math::constexpr_align(BLOCK_M * BLOCK_N * static_cast<uint32_t>(sizeof(__nv_bfloat16)), 1024u);
+    static constexpr uint32_t SMEM_D_SIZE =
+        Swapped ? 0u : math::constexpr_align(BLOCK_M * BLOCK_N * static_cast<uint32_t>(sizeof(__nv_bfloat16)), 1024u);
     static constexpr uint32_t SMEM_A_SIZE_PER_STAGE = BLOCK_M * BLOCK_K * sizeof(__nv_fp8_e4m3);
     static constexpr uint32_t SMEM_B_SIZE_PER_STAGE = BLOCK_N * BLOCK_K * sizeof(__nv_fp8_e4m3);
     static constexpr uint32_t SMEM_SFA_SIZE_PER_STAGE = BLOCK_M * kScaleGroupsPerStage * sizeof(float);
@@ -64,8 +65,8 @@ sm90_fp8_gemm_block32_impl(void* output, uint32_t logical_rows,
     DG_STATIC_ASSERT(WGMMA_A_SIZE_PER_STAGE <= SMEM_A_SIZE_PER_STAGE + SMEM_B_SIZE_PER_STAGE * kNumStages, "Memory Out of bound for WGMMA");
 
     // Configs
-    constexpr bool separateSplit = Split && !PackedActivation;
-    static_assert(!BlockSplit || (Swapped && Split && PackedActivation && BLOCK_M == 64));
+    constexpr bool separateSplit = Split && !PackedActivation && !BlockSplit;
+    static_assert(!BlockSplit || (Swapped && Split && BLOCK_M == 64));
     constexpr int teamThreads = 128 + kNumMathThreads;
     const int team = BlockSplit ? threadIdx.x / teamThreads : 0;
     const int localThread = BlockSplit ? threadIdx.x % teamThreads : threadIdx.x;
@@ -329,13 +330,18 @@ sm90_fp8_gemm_block32_impl(void* output, uint32_t logical_rows,
                             #pragma unroll
                             for (uint32_t i = 0; i < WGMMA::kNumAccum; ++ i)
                                 ptx::warpgroup_fence_operand(partial[i]);
-                            if (sub_k > 0) {
+                            if constexpr (kAccumBanks == 1) {
+                                ptx::warpgroup_wait<0>();
+                                promote(sub_k, partial);
+                            } else if (sub_k > 0) {
                                 ptx::warpgroup_wait<1>();
                                 promote(sub_k - 1, accum + ((sub_k - 1) % kAccumBanks) * WGMMA::kNumAccum);
                             }
                         }
-                        ptx::warpgroup_wait<0>();
-                        promote(kScaleGroupsPerStage - 1, accum + (kAccumBanks - 1) * WGMMA::kNumAccum);
+                        if constexpr (kAccumBanks > 1) {
+                            ptx::warpgroup_wait<0>();
+                            promote(kScaleGroupsPerStage - 1, accum + (kAccumBanks - 1) * WGMMA::kNumAccum);
+                        }
                         if (local_idx == BLOCK_M / WAVE_BLOCK_M - 1) {
                             __syncwarp();
                             empty_barrier_arrive();
