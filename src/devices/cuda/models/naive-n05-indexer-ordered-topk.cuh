@@ -104,6 +104,7 @@ __device__ void OrderedTopKRow(const Row &row) {
             above[j] = take[j] && keys[j] > last;
             count += above[j] ? 1u << 16 : unsigned(take[j]);
         }
+        if (!__syncthreads_or(count)) continue;
         unsigned cursor, total;
         Scan(scan).ExclusiveSum(count, cursor, total);
         __syncthreads();

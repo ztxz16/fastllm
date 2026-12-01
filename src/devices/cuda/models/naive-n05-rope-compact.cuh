@@ -49,12 +49,14 @@ inline bool PackRope(const RopeCacheRow *rows,int count,CompactRopeRequests &bat
 }
 
 // Staged verification has contiguous projections, but independently rebound KV.
-// Preserve the original head-per-CTA calculation while reducing argument size.
+// Supports both graph-bound cache tables and eager direct KV pointers.
 struct VerifyRopeBinding {
     const void *const *cache;
+    BF16 *key;
+    BF16 *value;
     int offset;
 };
-constexpr int kVerifyRopeRows = 1024;
+constexpr int kVerifyRopeRows = 512;
 struct VerifyRopeBatch {
     RopeCacheRow geometry;
     VerifyRopeBinding rows[kVerifyRopeRows];
@@ -65,7 +67,7 @@ inline bool CanPackVerifyRope(const std::vector<RopeCacheRow> &rows,
     const auto &first = rows.front();
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto &r = rows[i];
-        if (!r.cache || !r.length || !r.ringVerify || r.pageLen || r.keyPages ||
+        if ((!r.cache && (!r.key || !r.value)) || !r.length || !r.ringVerify || r.pageLen || r.keyPages ||
             r.valuePages || r.indexKey || r.indexCache || r.separateIndex || r.scaledIndexer ||
             r.keyRows != first.keyRows || r.valueRows != first.valueRows || r.fp8 != first.fp8 ||
             r.fp4 != first.fp4 || r.q != first.q + i * heads * dim || r.k != first.k + i * kvHeads * dim ||
@@ -86,6 +88,8 @@ __device__ __forceinline__ RopeCacheRow VerifyRopeRow(const VerifyRopeBatch &bat
     r.positions += i;
     r.length += i;
     r.cache = batch.rows[i].cache;
+    r.key = batch.rows[i].key;
+    r.value = batch.rows[i].value;
     r.verifyOffset = batch.rows[i].offset;
     return r;
 }

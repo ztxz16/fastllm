@@ -599,7 +599,7 @@ template<bool Pack, int Queries>
 __device__ __forceinline__ void SwaVerifyFP8(const BF *q, const FastllmNaiveDSARow &row,
         int startRow, int count, const int *lengths, const int *offsets, int first, int end,
         int prefix, const float *sink, BF *out, int heads, int kvHeads, int blockHead, FastllmMxfp8Activation packed) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 12080
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12080
     using namespace naive_attention_bulk;
     extern __shared__ __align__(16) char buffer[];
     auto &s = *reinterpret_cast<SwaFP8VerifyStorage<Queries> *>(buffer);

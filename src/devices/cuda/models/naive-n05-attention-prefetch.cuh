@@ -7,6 +7,7 @@
 // No global score or partial-output workspace is required.
 #include "naive-n05-attention-batch.cuh"
 #include "naive-n05-dsa-decode.cuh"
+#include "naive-n05-sm90-fp8-cache.cuh"
 #include <cstdint>
 #include <type_traits>
 #include <cuda_bf16.h>
@@ -401,6 +402,349 @@ __global__ __launch_bounds__(Share16Heads ? 512 : 256) void Decode(const BF *q,
         out[((size_t)row * heads + head + g * 8 + (l % 4) * 2 + i % 2) * 128 + w * 16 + l / 4 +
             (i / 2) * 8] = __float2bfloat16(acc[i]);
 
+#endif
+}
+
+// Compact SM90 FP8 attention: direct register FP8->BF16 conversion via
+// naive_fp8_cache eliminates the 50 KB BF16 KV staging tile and halves shared
+// memory to ~104.5 KB (2 CTAs/SM on Hopper), while sharing V dequant across
+// both 8-head groups and overlapping V[0] prefetch with softmax.
+template <int Max, int Tile = 64, int Heads = 16>
+struct CompactFP8Storage {
+    __align__(16) BF qs[Heads][200];
+    __align__(16) BF prob[Heads][Max + 8];
+    union {
+        __align__(16) uint8_t key[2][Tile][208];
+        __align__(16) uint8_t value[2][Tile][144];
+    } tile;
+    int physIdx[Max];
+};
+
+template <int Max, int DescriptorLimit = MaxBatchLimit>
+__global__ __launch_bounds__(256, 2) void DecodeCompactFP8(const BF *q,
+        BatchT<DescriptorLimit, FastllmNaiveDSARow> batch,
+        const float *sink, BF *out, int heads, int kvHeads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    using namespace naive_dsa_decode;
+    constexpr int Tile = 64, Heads = 16, Threads = 256;
+    extern __shared__ __align__(16) char buffer[];
+    auto &s = *reinterpret_cast<CompactFP8Storage<Max, Tile, Heads> *>(buffer);
+    const int group = blockIdx.x, row = blockIdx.y;
+    const int head = group * Heads, t = threadIdx.x, l = t & 31, w = t >> 5;
+    const int kh = head / (heads / kvHeads);
+    auto r = FastllmNaiveResolveDSARow(batch.rows[row]);
+    if (ZeroInactive(r, out + ((size_t)row * heads + head) * 128, Heads * 128)) return;
+    r.fp8 = true;
+    const int len = Length(r);
+    const int n = min(Max, r.indices ? r.selectedCount : len);
+    for (int i = t; i < Heads * 24; i += Threads) {
+        const int h = i / 24, d = (i % 24) * 8;
+        *reinterpret_cast<uint4 *>(&s.qs[h][d]) =
+            *reinterpret_cast<const uint4 *>(q + ((size_t)row * heads + head + h) * 192 + d);
+    }
+    for (int i = t; i < n; i += Threads) {
+        const int k = index(r, i, len, false);
+        s.physIdx[i] = k >= 0 ? FastllmNaivePhysicalRow(r, k, false) : -1;
+    }
+    __syncthreads();
+    auto stageTile = [&](auto isVal, int bank, int first) {
+        constexpr bool Value = decltype(isVal)::value;
+        constexpr int Width = Value ? 128 : 192;
+        constexpr int Vecs = Width / 16;
+        for (int i = t; i < Tile * Vecs; i += Threads) {
+            const int slot = i / Vecs, col = (i % Vecs) * 16;
+            const int k = first + slot < n ? s.physIdx[first + slot] : -1;
+            const uint8_t *src = Value
+                ? static_cast<const uint8_t *>(r.value) + ((size_t)max(k, 0) * kvHeads + kh) * 128 + col
+                : static_cast<const uint8_t *>(r.key) + (size_t)max(k, 0) * r.keyStride + kh * 192 + col;
+            uint8_t *dst = Value ? &s.tile.value[bank][slot][col] : &s.tile.key[bank][slot][col];
+            Copy<true>(dst, src, k >= 0);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    if (n > 0) stageTile(std::false_type{}, 0, 0);
+    const int part = (w >> 2) * 8, base = (w & 3) * 16;
+    uint32_t savedQ[12][2];
+#pragma unroll
+    for (int d = 0; d < 192; d += 16)
+        ld2(savedQ[d / 16], &s.qs[part + (l & 7)][d + ((l >> 3) & 1) * 8]);
+    for (int first = 0; first < n; first += Tile) {
+        const int bank = (first / Tile) & 1;
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (first + Tile < n) stageTile(std::false_type{}, bank ^ 1, first + Tile);
+        float scores[4]{};
+#pragma unroll
+        for (int d = 0; d < 192; d += 16) {
+            uint32_t a[4];
+            naive_fp8_cache::KeyRegisters(a, s.tile.key[bank], base, d, l);
+            mma(scores, a, savedQ[d / 16]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int k = first + base + (l >> 2) + (j >> 1) * 8;
+            if (k < Max)
+                s.prob[part + (l & 3) * 2 + (j & 1)][k] = __float2bfloat16(
+                    k < n && s.physIdx[k] >= 0 ? Round(Round(scores[j]) * rsqrtf(192.f)) : -INFINITY);
+        }
+    }
+    __syncthreads();
+    if (n > 0 && r.valuePages != r.keyPages) {
+        for (int i = t; i < n; i += Threads) {
+            const int k = index(r, i, len, false);
+            s.physIdx[i] = k >= 0 ? FastllmNaivePhysicalRow(r, k, true) : -1;
+        }
+        __syncthreads();
+    }
+    if (n > 0) stageTile(std::true_type{}, 0, 0);
+    Normalize<Max, false>(&s.prob[0][0], sink, head, n, w, l);
+    Normalize<Max, false>(&s.prob[8][0], sink, head + 8, n, w, l);
+    float acc[2][4]{};
+    for (int first = 0; first < n; first += Tile) {
+        const int bank = (first / Tile) & 1;
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (first + Tile < n) stageTile(std::true_type{}, bank ^ 1, first + Tile);
+#pragma unroll
+        for (int k = 0; k < Tile; k += 16) {
+            uint32_t a[4], b0[2], b1[2];
+            naive_fp8_cache::ValueRegisters(a, s.tile.value[bank], k, w * 16, l);
+            ld2(b0, &s.prob[(l & 7)][first + k + ((l >> 3) & 1) * 8]);
+            ld2(b1, &s.prob[8 + (l & 7)][first + k + ((l >> 3) & 1) * 8]);
+            mma(acc[0], a, b0);
+            mma(acc[1], a, b1);
+        }
+    }
+    // Reuse s.qs to transpose ValueRegisters output into coalesced uint4 global stores.
+    __syncthreads();
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int h = g * 8 + (l & 3) * 2 + (j & 1);
+            const int col = w * 16 + (l >> 2) * 2 + (j >> 1);
+            s.qs[h][col] = __float2bfloat16(acc[g][j]);
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < Heads * 16; i += Threads) {
+        *reinterpret_cast<uint4 *>(out + ((size_t)row * heads + head + i / 16) * 128 + (i % 16) * 8) =
+            *reinterpret_cast<const uint4 *>(&s.qs[i / 16][(i % 16) * 8]);
+    }
+#endif
+}
+
+// High-occupancy online-softmax SM90 FP8 DSA attention (Tile=64, 128 threads,
+// ~31.2 KB SMEM -> 6 CTAs/SM). Eliminates the 66 KB global prob matrix, halves
+// FP8->BF16 K dequantization (each of 4 warps owns 16 keys across all 16 heads),
+// halves prob SMEM loads in PV, and overlaps V[t] with QK and K[t+1] with PV.
+struct FlashFP8Storage {
+    __align__(16) BF qs[16][200];
+    __align__(16) uint8_t key[64][208];
+    __align__(16) uint8_t val[64][144];
+    __align__(16) BF prob[16][72];
+    int phys[64];
+    float reduce[16][4];
+    float runningMax[16];
+    float runningSum[16];
+    float tileScale[16];
+};
+
+template <int DescriptorLimit = MaxBatchLimit>
+__global__ __launch_bounds__(128, 6) void DecodeFlashFP8(const BF *q,
+        BatchT<DescriptorLimit, FastllmNaiveDSARow> batch,
+        const float *sink, BF *out, int heads, int kvHeads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    using namespace naive_dsa_decode;
+    constexpr int Tile = 64, Heads = 16, Threads = 128;
+    extern __shared__ __align__(16) char buffer[];
+    auto &s = *reinterpret_cast<FlashFP8Storage *>(buffer);
+    const int group = blockIdx.x, row = blockIdx.y;
+    const int head = group * Heads, t = threadIdx.x, l = t & 31, w = t >> 5;
+    const int kh = head / (heads / kvHeads);
+    auto r = FastllmNaiveResolveDSARow(batch.rows[row]);
+    if (ZeroInactive(r, out + ((size_t)row * heads + head) * 128, Heads * 128)) return;
+    r.fp8 = true;
+    const int len = Length(r);
+    const int n = r.indices ? r.selectedCount : len;
+    for (int i = t; i < Heads * 24; i += Threads) {
+        const int h = i / 24, d = (i % 24) * 8;
+        *reinterpret_cast<uint4 *>(&s.qs[h][d]) =
+            *reinterpret_cast<const uint4 *>(q + ((size_t)row * heads + head + h) * 192 + d);
+    }
+    if (t < Heads) {
+        s.runningMax[t] = sink ? sink[head + t] : -INFINITY;
+        s.runningSum[t] = sink ? 1.f : 0.f;
+    }
+    auto fillPhys = [&](int first, bool forValue) {
+        if (t < Tile) {
+            const int idx = first + t;
+            const int k = idx < n ? index(r, idx, len, false) : -1;
+            s.phys[t] = k >= 0 ? FastllmNaivePhysicalRow(r, k, forValue) : -1;
+        }
+    };
+    auto stageK = [&]() {
+        for (int i = t; i < Tile * 12; i += Threads) {
+            const int slot = i / 12, col = (i % 12) * 16;
+            const int k = s.phys[slot];
+            const uint8_t *src = static_cast<const uint8_t *>(r.key) +
+                (size_t)max(k, 0) * r.keyStride + kh * 192 + col;
+            Copy<true>(&s.key[slot][col], src, k >= 0);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    auto stageV = [&]() {
+        for (int i = t; i < Tile * 8; i += Threads) {
+            const int slot = i / 8, col = (i % 8) * 16;
+            const int k = s.phys[slot];
+            const uint8_t *src = static_cast<const uint8_t *>(r.value) +
+                ((size_t)max(k, 0) * kvHeads + kh) * 128 + col;
+            Copy<true>(&s.val[slot][col], src, k >= 0);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    if (n > 0) fillPhys(0, false);
+    __syncthreads();
+    if (n > 0) stageK();
+
+    float acc[2][2][4]{};
+    const int base = w * 16;
+    const int k0 = base + (l >> 2), k1 = k0 + 8;
+    const int h0 = (l & 3) * 2, h1 = h0 + 1;
+    const float invSqrt = rsqrtf(192.f);
+    for (int first = 0; first < n; first += Tile) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (r.valuePages != r.keyPages) {
+            fillPhys(first, true);
+            __syncthreads();
+        }
+        stageV();
+        float sc0[4]{}, sc1[4]{};
+#pragma unroll
+        for (int d = 0; d < 192; d += 16) {
+            uint32_t a[4], q0[2], q1[2];
+            naive_fp8_cache::KeyRegisters(a, s.key, base, d, l);
+            ld2(q0, &s.qs[l & 7][d + ((l >> 3) & 1) * 8]);
+            ld2(q1, &s.qs[8 + (l & 7)][d + ((l >> 3) & 1) * 8]);
+            mma(sc0, a, q0);
+            mma(sc1, a, q1);
+        }
+        const bool v0 = (first + k0 < n) && (s.phys[k0] >= 0);
+        const bool v1 = (first + k1 < n) && (s.phys[k1] >= 0);
+        sc0[0] = v0 ? sc0[0] * invSqrt : -INFINITY;
+        sc0[1] = v0 ? sc0[1] * invSqrt : -INFINITY;
+        sc0[2] = v1 ? sc0[2] * invSqrt : -INFINITY;
+        sc0[3] = v1 ? sc0[3] * invSqrt : -INFINITY;
+        sc1[0] = v0 ? sc1[0] * invSqrt : -INFINITY;
+        sc1[1] = v0 ? sc1[1] * invSqrt : -INFINITY;
+        sc1[2] = v1 ? sc1[2] * invSqrt : -INFINITY;
+        sc1[3] = v1 ? sc1[3] * invSqrt : -INFINITY;
+        float m00 = fmaxf(sc0[0], sc0[2]), m01 = fmaxf(sc0[1], sc0[3]);
+        float m10 = fmaxf(sc1[0], sc1[2]), m11 = fmaxf(sc1[1], sc1[3]);
+#pragma unroll
+        for (int d = 4; d <= 16; d <<= 1) {
+            m00 = fmaxf(m00, __shfl_xor_sync(0xffffffffu, m00, d));
+            m01 = fmaxf(m01, __shfl_xor_sync(0xffffffffu, m01, d));
+            m10 = fmaxf(m10, __shfl_xor_sync(0xffffffffu, m10, d));
+            m11 = fmaxf(m11, __shfl_xor_sync(0xffffffffu, m11, d));
+        }
+        if (l < 4) {
+            s.reduce[h0][w] = m00;
+            s.reduce[h1][w] = m01;
+            s.reduce[8 + h0][w] = m10;
+            s.reduce[8 + h1][w] = m11;
+        }
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (first + Tile < n) fillPhys(first + Tile, false);
+        if (t < Heads) {
+            const float mt = fmaxf(fmaxf(s.reduce[t][0], s.reduce[t][1]),
+                                   fmaxf(s.reduce[t][2], s.reduce[t][3]));
+            const float mo = s.runningMax[t], mn = fmaxf(mo, mt);
+            s.tileScale[t] = (mo > -INFINITY && mn > -INFINITY) ? __expf(mo - mn) : 0.f;
+            s.runningMax[t] = mn;
+        }
+        __syncthreads();
+        if (first + Tile < n) stageK();
+        const float rm00 = s.runningMax[h0], rm01 = s.runningMax[h1];
+        const float rm10 = s.runningMax[8 + h0], rm11 = s.runningMax[8 + h1];
+        auto probExp = [](float x, float m) { return (x > -INFINITY && m > -INFINITY) ? __expf(x - m) : 0.f; };
+        const float p00 = probExp(sc0[0], rm00), p01 = probExp(sc0[1], rm01);
+        const float p02 = probExp(sc0[2], rm00), p03 = probExp(sc0[3], rm01);
+        const float p10 = probExp(sc1[0], rm10), p11 = probExp(sc1[1], rm11);
+        const float p12 = probExp(sc1[2], rm10), p13 = probExp(sc1[3], rm11);
+        s.prob[h0][k0] = __float2bfloat16(p00);
+        s.prob[h1][k0] = __float2bfloat16(p01);
+        s.prob[h0][k1] = __float2bfloat16(p02);
+        s.prob[h1][k1] = __float2bfloat16(p03);
+        s.prob[8 + h0][k0] = __float2bfloat16(p10);
+        s.prob[8 + h1][k0] = __float2bfloat16(p11);
+        s.prob[8 + h0][k1] = __float2bfloat16(p12);
+        s.prob[8 + h1][k1] = __float2bfloat16(p13);
+        float s00 = p00 + p02, s01 = p01 + p03, s10 = p10 + p12, s11 = p11 + p13;
+#pragma unroll
+        for (int d = 4; d <= 16; d <<= 1) {
+            s00 += __shfl_xor_sync(0xffffffffu, s00, d);
+            s01 += __shfl_xor_sync(0xffffffffu, s01, d);
+            s10 += __shfl_xor_sync(0xffffffffu, s10, d);
+            s11 += __shfl_xor_sync(0xffffffffu, s11, d);
+        }
+        if (l < 4) {
+            s.reduce[h0][w] = s00;
+            s.reduce[h1][w] = s01;
+            s.reduce[8 + h0][w] = s10;
+            s.reduce[8 + h1][w] = s11;
+        }
+        const float ts00 = s.tileScale[h0], ts01 = s.tileScale[h1];
+        const float ts10 = s.tileScale[8 + h0], ts11 = s.tileScale[8 + h1];
+#pragma unroll
+        for (int dh = 0; dh < 2; ++dh) {
+            acc[0][dh][0] *= ts00; acc[0][dh][2] *= ts00;
+            acc[0][dh][1] *= ts01; acc[0][dh][3] *= ts01;
+            acc[1][dh][0] *= ts10; acc[1][dh][2] *= ts10;
+            acc[1][dh][1] *= ts11; acc[1][dh][3] *= ts11;
+        }
+        __syncthreads();
+        if (t < Heads) {
+            s.runningSum[t] = s.runningSum[t] * s.tileScale[t] +
+                ((s.reduce[t][0] + s.reduce[t][1]) + (s.reduce[t][2] + s.reduce[t][3]));
+        }
+#pragma unroll
+        for (int k = 0; k < Tile; k += 16) {
+            uint32_t a0[4], a1[4], b0[2], b1[2];
+            ld2(b0, &s.prob[l & 7][k + ((l >> 3) & 1) * 8]);
+            ld2(b1, &s.prob[8 + (l & 7)][k + ((l >> 3) & 1) * 8]);
+            naive_fp8_cache::ValueRegisters(a0, s.val, k, w * 32, l);
+            mma(acc[0][0], a0, b0);
+            mma(acc[1][0], a0, b1);
+            naive_fp8_cache::ValueRegisters(a1, s.val, k, w * 32 + 16, l);
+            mma(acc[0][1], a1, b0);
+            mma(acc[1][1], a1, b1);
+        }
+    }
+    __syncthreads();
+    const float inv00 = s.runningSum[h0] > 0.f ? __fdividef(1.f, s.runningSum[h0]) : 0.f;
+    const float inv01 = s.runningSum[h1] > 0.f ? __fdividef(1.f, s.runningSum[h1]) : 0.f;
+    const float inv10 = s.runningSum[8 + h0] > 0.f ? __fdividef(1.f, s.runningSum[8 + h0]) : 0.f;
+    const float inv11 = s.runningSum[8 + h1] > 0.f ? __fdividef(1.f, s.runningSum[8 + h1]) : 0.f;
+#pragma unroll
+    for (int dh = 0; dh < 2; ++dh) {
+        const int col0 = w * 32 + dh * 16 + (l >> 2) * 2;
+        s.qs[h0][col0 + 0] = __float2bfloat16(acc[0][dh][0] * inv00);
+        s.qs[h1][col0 + 0] = __float2bfloat16(acc[0][dh][1] * inv01);
+        s.qs[h0][col0 + 1] = __float2bfloat16(acc[0][dh][2] * inv00);
+        s.qs[h1][col0 + 1] = __float2bfloat16(acc[0][dh][3] * inv01);
+        s.qs[8 + h0][col0 + 0] = __float2bfloat16(acc[1][dh][0] * inv10);
+        s.qs[8 + h1][col0 + 0] = __float2bfloat16(acc[1][dh][1] * inv11);
+        s.qs[8 + h0][col0 + 1] = __float2bfloat16(acc[1][dh][2] * inv10);
+        s.qs[8 + h1][col0 + 1] = __float2bfloat16(acc[1][dh][3] * inv11);
+    }
+    __syncthreads();
+    for (int i = t; i < Heads * 16; i += Threads) {
+        *reinterpret_cast<uint4 *>(out + ((size_t)row * heads + head + i / 16) * 128 + (i % 16) * 8) =
+            *reinterpret_cast<const uint4 *>(&s.qs[i / 16][(i % 16) * 8]);
+    }
 #endif
 }
 } // namespace pipeline_bulk

@@ -27,4 +27,18 @@ bool StageRefinementKeys(const FP8Entry &entry, int consumedRows);
 // Rescore the selected candidate IDs with the original BF16 arithmetic.
 void RefineFP8(const FP8Entry &entry, unsigned long long *candidates, const int *ends, int count,
               const __nv_bfloat16 *expanded);
+
+// Native Hopper SM90a WGMMA (m64n64k32) decode/verify FP8 indexer scoring.
+struct WgmmaGroup {
+    FastllmNaiveKV key;
+    const void *const *cache;
+    int stride;
+    const __nv_bfloat16 *query[8];
+    const float *scale[8];
+    unsigned *scores[8];
+    const int *live[8];
+    int sequence[8];
+};
+bool LaunchWgmmaScores(const WgmmaGroup *groups, int groupCount, int queries,
+                       int scoreBlocks, const __nv_bfloat16 *weights);
 }
