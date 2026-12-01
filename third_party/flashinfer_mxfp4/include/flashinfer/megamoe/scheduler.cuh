@@ -318,6 +318,31 @@ struct alignas(16) TaskInfo {
 
 FI_MEGAMOE_STATIC_ASSERT(sizeof(TaskInfo) == 32, "Invalid task payload layout");
 
+// Bitonic sort 32 lanes descending by key = (tokens << 5) | (31u - expert_idx),
+// preserving ascending expert_idx order on ties while carrying each expert's original pool offset.
+template <uint32_t NumExperts, uint32_t BlockM>
+CUTLASS_DEVICE void warp_sort_experts_desc(uint32_t tokens, uint32_t& key, uint32_t& pool_offset) {
+  const uint32_t lane = ptx::get_lane_idx();
+  const uint32_t blocks = lane < NumExperts ? math::ceil_div(tokens, BlockM) : 0u;
+  pool_offset = math::warp_inclusive_sum(blocks, lane) - blocks;
+  key = lane < NumExperts ? ((tokens << 5) | (31u - lane)) : 0u;
+#pragma unroll
+  for (uint32_t k = 2; k <= 32; k <<= 1) {
+    const bool ascending = (lane & k) != 0;
+#pragma unroll
+    for (uint32_t j = k >> 1; j > 0; j >>= 1) {
+      const uint32_t other_key = __shfl_xor_sync(0xffffffffu, key, j);
+      const uint32_t other_off = __shfl_xor_sync(0xffffffffu, pool_offset, j);
+      const bool partner_hi = (lane & j) != 0;
+      const bool take_other = (ascending == partner_hi) ? (other_key > key) : (other_key < key);
+      if (take_other) {
+        key = other_key;
+        pool_offset = other_off;
+      }
+    }
+  }
+}
+
 // SM90 one-CTA dynamic scheduler from Aichen dev-m.  The weight-loader warp
 // is the sole task producer and publishes work through a two-stage shared
 // mailbox.  The static scheduler above remains intact for bigM split and the
@@ -334,6 +359,7 @@ struct InterleavedMegaMoEScheduler {
 
   static constexpr uint32_t kNumScheduleStages = 2;
   static constexpr uint32_t kNumL1WavesDone = 0xffffffffu;
+  static constexpr bool kSortExpertsLPT = (kNumExpertsPerRank <= 32 && BLOCK_M >= 32);
 
   FI_MEGAMOE_STATIC_ASSERT(L1_SHAPE_N % BLOCK_N == 0, "Invalid L1 shape");
   FI_MEGAMOE_STATIC_ASSERT(L2_SHAPE_N % BLOCK_N == 0, "Invalid L2 shape");
@@ -351,6 +377,8 @@ struct InterleavedMegaMoEScheduler {
   uint32_t sched_stage_idx = 0;
   uint32_t sched_phase = 0;
   uint32_t stored_num_tokens_per_expert[kNumExpertsPerLane] = {};
+  uint32_t sorted_expert_key = 0;
+  uint32_t sorted_pool_block_offset = 0;
   uint32_t num_total_m_blocks = 0;
   uint32_t num_l1_warmup_waves = 0;
 
@@ -422,6 +450,10 @@ struct InterleavedMegaMoEScheduler {
     __syncwarp();
 
     num_total_m_blocks = get_pool_block_offset(kNumExpertsPerRank);
+    if constexpr (kSortExpertsLPT) {
+      warp_sort_experts_desc<kNumExpertsPerRank, BLOCK_M>(
+          stored_num_tokens_per_expert[0], sorted_expert_key, sorted_pool_block_offset);
+    }
     const uint32_t num_total_l1_tasks = num_total_m_blocks * kNumL1BlockNs;
     const uint32_t num_total_l1_waves = math::ceil_div(num_total_l1_tasks, kNumSMs);
     const uint32_t min_l1_warmup_waves =
@@ -433,10 +465,31 @@ struct InterleavedMegaMoEScheduler {
                                          const uint32_t& num_n_blocks, const uint32_t& shape_n,
                                          const uint32_t& shape_k) const {
     const uint32_t lane_idx = ptx::get_lane_idx();
-    const uint32_t pool_block_idx = task_idx / num_n_blocks;
+    const uint32_t order_block_idx = task_idx / num_n_blocks;
     const uint32_t n_block_idx = task_idx % num_n_blocks;
 
-    task_info_t result(block_phase, 0, 0, n_block_idx, pool_block_idx, 0, shape_n, shape_k);
+    task_info_t result(block_phase, 0, 0, n_block_idx, order_block_idx, 0, shape_n, shape_k);
+    if constexpr (kSortExpertsLPT) {
+      const uint32_t num_tokens = sorted_expert_key >> 5;
+      const uint32_t expert_idx = 31u - (sorted_expert_key & 31u);
+      const uint32_t num_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
+      const uint32_t inclusive_num_m_blocks = math::warp_inclusive_sum(num_m_blocks, lane_idx);
+      const uint32_t lane_order_offset = inclusive_num_m_blocks - num_m_blocks;
+      const bool is_owner = num_m_blocks > 0 && order_block_idx >= lane_order_offset &&
+                            order_block_idx < lane_order_offset + num_m_blocks;
+      const uint32_t owner_mask = __ballot_sync(0xffffffff, is_owner);
+      if (owner_mask) {
+        const uint32_t owner_lane_idx = static_cast<uint32_t>(__ffs(owner_mask) - 1);
+        const uint32_t owner_m_block_idx = order_block_idx - lane_order_offset;
+        const uint32_t owner_pool_block_idx = sorted_pool_block_offset + owner_m_block_idx;
+        const uint32_t owner_valid_m = cute::min(num_tokens - owner_m_block_idx * BLOCK_M, BLOCK_M);
+        result.local_expert_idx = ptx::exchange(expert_idx, owner_lane_idx);
+        result.m_block_idx = ptx::exchange(owner_m_block_idx, owner_lane_idx);
+        result.pool_block_idx = ptx::exchange(owner_pool_block_idx, owner_lane_idx);
+        result.valid_m = ptx::exchange(owner_valid_m, owner_lane_idx);
+      }
+      return result;
+    }
     uint32_t block_offset = 0;
 #pragma unroll
     for (uint32_t i = 0; i < kNumExpertsPerLane; ++i) {
@@ -446,13 +499,13 @@ struct InterleavedMegaMoEScheduler {
       const uint32_t inclusive_num_m_blocks = math::warp_inclusive_sum(num_m_blocks, lane_idx);
       const uint32_t lane_pool_block_offset = block_offset + inclusive_num_m_blocks - num_m_blocks;
       const bool is_owner = expert_idx < kNumExpertsPerRank &&
-                            pool_block_idx >= lane_pool_block_offset &&
-                            pool_block_idx < lane_pool_block_offset + num_m_blocks;
+                            order_block_idx >= lane_pool_block_offset &&
+                            order_block_idx < lane_pool_block_offset + num_m_blocks;
       const uint32_t owner_mask = __ballot_sync(0xffffffff, is_owner);
 
       if (owner_mask) {
         const uint32_t owner_lane_idx = static_cast<uint32_t>(__ffs(owner_mask) - 1);
-        const uint32_t owner_m_block_idx = pool_block_idx - lane_pool_block_offset;
+        const uint32_t owner_m_block_idx = order_block_idx - lane_pool_block_offset;
         const uint32_t owner_valid_m = cute::min(num_tokens - owner_m_block_idx * BLOCK_M, BLOCK_M);
         result.local_expert_idx = ptx::exchange(expert_idx, owner_lane_idx);
         result.m_block_idx = ptx::exchange(owner_m_block_idx, owner_lane_idx);
@@ -488,7 +541,8 @@ struct InterleavedMegaMoEScheduler {
 
       auto task_info =
           create_task(BlockPhase::Linear2, task_idx, kNumL2BlockNs, L2_SHAPE_N, L2_SHAPE_K);
-      const uint32_t num_required_l1_tasks = (task_info.pool_block_idx + 1) * kNumL1BlockNs;
+      const uint32_t order_block_idx = task_idx / kNumL2BlockNs;
+      const uint32_t num_required_l1_tasks = (order_block_idx + 1) * kNumL1BlockNs;
       while (ptx::ld_volatile(workspace.get_l1_task_count_ptr()) < num_required_l1_tasks) {
       }
       return task_info;

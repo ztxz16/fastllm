@@ -155,7 +155,10 @@ constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;        // post-SwiGLU tile N
 constexpr uint32_t WG_L1_OUT_BLOCK_N = WG_BLOCK_N / 2;  // post-SwiGLU per-WG N
 constexpr uint32_t kSwapABTokenChunks = BLOCK_M / 8;
 constexpr uint32_t kSwapABWeightHalves = WG_BLOCK_N / 64;
-constexpr uint32_t kSwapABHalfAccumPerThread = 64 * 64 / 128;
+constexpr uint32_t kSwapABHalfAccumPerThread =
+    kSwapABRequested ? (64 * BLOCK_M / 128) : (64 * 64 / 128);
+FI_MEGAMOE_STATIC_ASSERT(!kSwapABRequested || kSwapABHalfAccumPerThread == kSwapABTokenChunks * 4,
+                         "Invalid swapAB half accum count");
 FI_MEGAMOE_STATIC_ASSERT(!kSwapABRequested || WG_L1_OUT_BLOCK_N == 64,
                          "swapAB expects BN256 split-N with 64 L1 output columns per WG");
 // Both dispatch warps participate in CTA-wide barriers. Selected plans may
@@ -440,12 +443,12 @@ constexpr uint32_t kBeforeCombineReduceBarrierTag = 2;
 constexpr uint32_t kAfterWorkspaceCleanBarrierTag = 3;
 
 // Register reconfiguration counts (chosen to fit in 64512 reg budget).
-constexpr uint32_t kNumDispatchRegisters = 48;
+constexpr uint32_t kNumDispatchRegisters = kUseInterleavedScheduler ? 64 : 48;
 constexpr uint32_t kNumNonEpilogueRegisters = kUseInterleavedScheduler ? 64 : 40;
 constexpr uint32_t kNumDecodeRegisters = 48;
 // The decode warps take their share out of the epilogue's budget, so the
 // split runs the math warps leaner.
-constexpr uint32_t kNumEpilogueRegisters = kSplitDecodeWarps ? 152 : 208;
+constexpr uint32_t kNumEpilogueRegisters = kSplitDecodeWarps ? 152 : 216;
 // The register file is handed out per warp in 256-register granules, so
 // what setmaxnreg can redistribute is not 64K but what the launch could
 // actually reserve at this width -- 64512 at 384 threads, 61440 at 640.
@@ -904,9 +907,17 @@ if (warp_idx < kNumDispatchWarps) {
     const auto pull_mbarrier = dispatch_barriers[warp_idx];
 
     scheduler.fetch_expert_recv_count();
+    constexpr bool kDispatchSortLPT = kUseInterleavedScheduler && interleaved_scheduler_t::kSortExpertsLPT;
+    uint32_t dispatch_sorted_key = 0;
+    uint32_t dispatch_sorted_pool_off = 0;
+    if constexpr (kDispatchSortLPT) {
+      sched::warp_sort_experts_desc<kNumExpertsPerRank, BLOCK_M>(
+          scheduler.stored_num_tokens_per_expert[0], dispatch_sorted_key, dispatch_sorted_pool_off);
+    }
 
     constexpr uint32_t kNumRanksPerLane = math::constexpr_ceil_div(kNumRanks, 32u);
     int current_expert_idx = -1;
+    int current_order_idx = -1;
     uint32_t stored_rank_count[kNumRanksPerLane] = {};
     uint32_t expert_start_idx = 0, expert_end_idx = 0;
     uint32_t expert_pool_block_offset = 0;
@@ -915,11 +926,25 @@ if (warp_idx < kNumDispatchWarps) {
     for (uint32_t token_idx = sm_idx * kNumActiveDispatchWarps + warp_idx;;
          token_idx += kNumGlobalWarps) {
       int old_expert_idx = current_expert_idx;
-      while (token_idx >= expert_end_idx) {
-        if (++current_expert_idx >= kNumExpertsPerRank) break;
-        expert_pool_block_offset += math::ceil_div(expert_end_idx - expert_start_idx, BLOCK_M);
-        expert_start_idx = expert_end_idx;
-        expert_end_idx += scheduler.get_num_tokens(current_expert_idx);
+      if constexpr (kDispatchSortLPT) {
+        while (token_idx >= expert_end_idx) {
+          if (++current_order_idx >= static_cast<int>(kNumExpertsPerRank)) {
+            current_expert_idx = kNumExpertsPerRank;
+            break;
+          }
+          const uint32_t key = ptx::exchange(dispatch_sorted_key, current_order_idx);
+          current_expert_idx = static_cast<int>(31u - (key & 31u));
+          expert_pool_block_offset = ptx::exchange(dispatch_sorted_pool_off, current_order_idx);
+          expert_start_idx = expert_end_idx;
+          expert_end_idx += (key >> 5);
+        }
+      } else {
+        while (token_idx >= expert_end_idx) {
+          if (++current_expert_idx >= kNumExpertsPerRank) break;
+          expert_pool_block_offset += math::ceil_div(expert_end_idx - expert_start_idx, BLOCK_M);
+          expert_start_idx = expert_end_idx;
+          expert_end_idx += scheduler.get_num_tokens(current_expert_idx);
+        }
       }
       if (current_expert_idx >= kNumExpertsPerRank) break;
 
@@ -1100,6 +1125,18 @@ if (warp_idx < kNumDispatchWarps) {
     constexpr uint32_t kNumTileLoads = LOAD_BLOCK_N / kBTileRows;
     constexpr uint32_t kNumNTiles = shape_n / kBTileRows;
 
+    const bool weight_reused = [&]() -> bool {
+      if constexpr (kPrepareInput && kLocalMaxRows == 8)
+        return false;
+      if constexpr (BLOCK_M < 32)
+        return true;
+      if constexpr (kUseInterleavedScheduler)
+        return interleaved_scheduler.get_num_tokens(local_expert_idx) > (m_block_idx + 1) * BLOCK_M;
+      return true;
+    }();
+    const auto hint = weight_reused ? cute::TMA::CacheHintSm90::EVICT_NORMAL
+                                    : cute::TMA::CacheHintSm90::EVICT_FIRST;
+
     for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
       empty_barriers[stage_idx]->wait(phase ^ 1);
 
@@ -1109,10 +1146,6 @@ if (warp_idx < kNumDispatchWarps) {
         for (uint32_t i = 0; i < kNumTileLoads; ++i) {
           const uint64_t tile_idx =
               static_cast<uint64_t>(n_tile_idx + i) * num_k_blocks + k_block_idx;
-          // Both small verification plans read each distinct expert tile once. Prefer
-          // keeping reusable activations in L2; larger plans share weight tiles.
-          constexpr auto hint = kPrepareInput && (kLocalMaxRows == 8 || (kNumRanks == 8 && BLOCK_M == 8)) ?
-              cute::TMA::CacheHintSm90::EVICT_FIRST : cute::TMA::CacheHintSm90::EVICT_NORMAL;
           ptx::tma_load_1d(smem_packed_b[stage_idx] + i * kBTileBytes,
                            b_base + tile_idx * kBTileBytes, full_barriers[stage_idx], kBTileBytes,
                            hint);
@@ -1209,10 +1242,15 @@ if (warp_idx < kNumDispatchWarps) {
   // Sync with dispatch
   if constexpr (!kLocalSlots) ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
+  constexpr bool kHoistedSwapABRS =
+      kSwapABRequested && kUseRSOperand && !kSplitDecodeWarps &&
+      !(kPrepareInput && BLOCK_M == 8 &&
+        (kLocalMaxRows == 8 || (kNumRanks == 8 && kNumStages >= 8)) && kNumStages >= 4);
+
   const auto run_math_width = [&]<uint32_t FixedM>(const auto& block_phase, const uint32_t& local_expert_idx,
                                  const uint32_t& num_k_blocks, const uint32_t& m_block_idx,
                                  const uint32_t& n_block_idx, const uint32_t& pool_block_idx,
-                                 const uint32_t& valid_m) {
+                                 const uint32_t& valid_m, const bool is_l2_runtime = false) __attribute__((always_inline)) {
     const unsigned long long task_t0 = stamp_now();
     if (epilogue_thread_idx == 0) stamp_min(3);
     const auto sourceRow = [&](uint32_t token) -> uint32_t {
@@ -1228,7 +1266,11 @@ if (warp_idx < kNumDispatchWarps) {
     const uint32_t row_offset_r0 = row_block_offset + r_0;
     const uint32_t row_offset_r1 = row_block_offset + r_1;
     using BlockPhaseTag = std::remove_cv_t<std::remove_reference_t<decltype(block_phase)>>;
-    constexpr bool kBlockIsL2 = BlockPhaseTag::value == sched::BlockPhase::Linear2;
+    constexpr bool kRuntimePhase = std::is_same_v<BlockPhaseTag, std::integral_constant<int, -1>>;
+    constexpr bool kBlockIsL2 = [] {
+      if constexpr (kRuntimePhase) return false;
+      else return BlockPhaseTag::value == sched::BlockPhase::Linear2;
+    }();
     const float l2_global_scale =
         l2_global_scales == nullptr ? 1.0f : __ldg(l2_global_scales + local_expert_idx);
     const auto cast_l2_scaled_bf16_pair = [&](float x, float y) -> uint32_t {
@@ -1240,7 +1282,9 @@ if (warp_idx < kNumDispatchWarps) {
     // ---------------- GEMM ----------------
     using WGMMA = L1WGMMA;
     constexpr uint32_t kAccumPerThread = WGMMA::kNumAccum;  // 64 for M=64,N=128
-    float final_accum[kAccumPerThread] = {};
+    constexpr uint32_t kFinalAccumPerThread =
+        kSwapABRequested ? (kSwapABWeightHalves * kSwapABHalfAccumPerThread) : kAccumPerThread;
+    float final_accum[kFinalAccumPerThread] = {};
     const auto decode_b_stage = [&](const uint32_t& packed_stage, const uint32_t& decoded_slot) {
       if constexpr (kSplitMDecodedWeightReuse) {
         // Both M64 consumers share the same decoded N128 tile.
@@ -1270,7 +1314,7 @@ if (warp_idx < kNumDispatchWarps) {
     // packed words plus one shuffle. Nothing lands in shared memory, so
     // this path allocates no decoded-B tile at all.
     const auto decode_rs_half = [&](const uint32_t& rs_stage, const uint32_t& half,
-                                    uint32_t(&a_frag)[4][4]) {
+                                    uint32_t(&a_frag)[4][4]) __attribute__((always_inline)) {
       const uint32_t frag_row0 = wg_n_idx + half * 64u + warp_idx_in_wg * 16u + row_idx;
       if constexpr (kLanePackedWeights) {
         const auto *packed = reinterpret_cast<const uint8_t*>(smem_packed_b[rs_stage]);
@@ -1319,7 +1363,180 @@ if (warp_idx < kNumDispatchWarps) {
         for (uint32_t i = 0; i < 4; ++i) mma::sm90::warpgroup_fence_operand(a_frag[slice][i]);
       }
     };
-    for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+    if constexpr (kHoistedSwapABRS) {
+      FI_MEGAMOE_STATIC_ASSERT(kL2ActsSFGranK == 128,
+                               "L2 swap-AB requires per-128 activation scales");
+      auto run_swap_ab_rs_loop = [&]<uint32_t N_SWAP>() __attribute__((always_inline)) {
+        using RSWGMMA = typename mma::sm90::FP8RSMMASelector<N_SWAP>::type;
+        constexpr uint32_t kSwapAccum = RSWGMMA::kNumAccum;
+        // Single-bank swap_accum for N_SWAP == 64 saves 32 regs/thread and eliminates
+        // register spilling in BM64 while still overlapping both halves' RS decode with WGMMA.
+        constexpr bool kDualSwapAccum = (N_SWAP <= 48);
+        FI_MEGAMOE_STATIC_ASSERT(kSwapABWeightHalves == 2,
+                                 "BN256 swapAB splits the weight tile into two halves");
+        FI_MEGAMOE_STATIC_ASSERT(kNumStages >= 2,
+                                 "Cross-K-block pre-decode requires at least two pipeline stages");
+
+        float swap_accum[kDualSwapAccum ? 2 : 1][kSwapAccum];
+        uint32_t a_frags[2][4][4];
+
+        const auto issue_half = [&](const uint32_t cur_stage, const uint32_t half) __attribute__((always_inline)) {
+          auto& a_frag = a_frags[half];
+          auto* acc = swap_accum[kDualSwapAccum ? half : 0];
+#pragma unroll
+          for (uint32_t i = 0; i < kSwapAccum; ++i) ptx::warpgroup_fence_operand(acc[i]);
+          ptx::warpgroup_arrive();
+#pragma unroll
+          for (uint32_t k = 0; k < BLOCK_K / RSWGMMA::K; ++k) {
+            auto desc_b = mma::sm90::make_smem_desc(smem_a[cur_stage] + k * RSWGMMA::K, 1);
+            RSWGMMA::wgmma(a_frag[k], desc_b, acc, k);
+          }
+          ptx::warpgroup_commit_batch();
+#pragma unroll
+          for (uint32_t i = 0; i < kSwapAccum; ++i) ptx::warpgroup_fence_operand(acc[i]);
+        };
+        const auto fence_frags = [&](const uint32_t half) __attribute__((always_inline)) {
+          auto& a_frag = a_frags[half];
+#pragma unroll
+          for (uint32_t slice = 0; slice < 4; ++slice)
+#pragma unroll
+            for (uint32_t i = 0; i < 4; ++i) mma::sm90::warpgroup_fence_operand(a_frag[slice][i]);
+        };
+        const auto accumulate_half = [&](const uint32_t cur_stage, const uint32_t half) __attribute__((always_inline)) {
+          const auto* acc = swap_accum[kDualSwapAccum ? half : 0];
+#pragma unroll
+          for (uint32_t i = 0; i < kSwapAccum / 4; ++i) {
+            const uint32_t accum_offset = half * kSwapABHalfAccumPerThread + i * 4;
+            const uint32_t token_0 = i * 8 + col_idx * 2;
+            const uint32_t token_1 = token_0 + 1;
+            if (token_0 < valid_m) {
+              const float scale_0 = ptx::ld_shared(smem_sfa[cur_stage] + token_0);
+              final_accum[accum_offset + 0] += scale_0 * acc[i * 4 + 0];
+              final_accum[accum_offset + 2] += scale_0 * acc[i * 4 + 2];
+            }
+            if (token_1 < valid_m) {
+              const float scale_1 = ptx::ld_shared(smem_sfa[cur_stage] + token_1);
+              final_accum[accum_offset + 1] += scale_1 * acc[i * 4 + 1];
+              final_accum[accum_offset + 3] += scale_1 * acc[i * 4 + 3];
+            }
+          }
+        };
+
+        if (num_k_blocks > 0) {
+          {
+            const unsigned long long w0 = stamp_now();
+            full_barriers[stage_idx]->wait(phase);
+            if (epilogue_thread_idx == 0) stamp_add(26, stamp_now() - w0);
+          }
+          if constexpr (kUseInterleavedScheduler) interleaved_scheduler.release_task_info(lane_idx);
+          decode_rs_half(stage_idx, 0, a_frags[0]);
+        }
+
+        for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks;) {
+          const uint32_t cur_stage = stage_idx;
+          advance_pipeline(k_block_idx);
+
+          if constexpr (kDualSwapAccum) {
+            issue_half(cur_stage, 0);
+            decode_rs_half(cur_stage, 1, a_frags[1]);
+            issue_half(cur_stage, 1);
+            ptx::warpgroup_wait<1>();
+            fence_frags(0);
+            accumulate_half(cur_stage, 0);
+            if (k_block_idx < num_k_blocks) {
+              const unsigned long long w0 = stamp_now();
+              full_barriers[stage_idx]->wait(phase);
+              if (epilogue_thread_idx == 0) stamp_add(26, stamp_now() - w0);
+              decode_rs_half(stage_idx, 0, a_frags[0]);
+            }
+            ptx::warpgroup_wait<0>();
+            fence_frags(1);
+            accumulate_half(cur_stage, 1);
+            arrive_empty_barrier(cur_stage);
+          } else {
+            issue_half(cur_stage, 0);
+            decode_rs_half(cur_stage, 1, a_frags[1]);
+            ptx::warpgroup_wait<0>();
+            fence_frags(0);
+            accumulate_half(cur_stage, 0);
+            issue_half(cur_stage, 1);
+            if (k_block_idx < num_k_blocks) {
+              const unsigned long long w0 = stamp_now();
+              full_barriers[stage_idx]->wait(phase);
+              if (epilogue_thread_idx == 0) stamp_add(26, stamp_now() - w0);
+              decode_rs_half(stage_idx, 0, a_frags[0]);
+            }
+            ptx::warpgroup_wait<0>();
+            fence_frags(1);
+            accumulate_half(cur_stage, 1);
+            arrive_empty_barrier(cur_stage);
+          }
+        }
+      };
+
+      if (valid_m == 0) {
+        for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+          full_barriers[stage_idx]->wait(phase);
+          if constexpr (kUseInterleavedScheduler) {
+            if (k_block_idx == 0) interleaved_scheduler.release_task_info(lane_idx);
+          }
+          arrive_empty_barrier(stage_idx);
+        }
+      } else {
+        if constexpr (FixedM != 0) {
+          run_swap_ab_rs_loop.template operator()<FixedM>();
+        } else if constexpr (BLOCK_M == 8) {
+          run_swap_ab_rs_loop.template operator()<8>();
+        } else if constexpr (BLOCK_M == 16) {
+          if (valid_m <= 8) {
+            run_swap_ab_rs_loop.template operator()<8>();
+          } else {
+            run_swap_ab_rs_loop.template operator()<16>();
+          }
+        } else if constexpr (BLOCK_M == 24) {
+          if (valid_m <= 8) {
+            run_swap_ab_rs_loop.template operator()<8>();
+          } else if (valid_m <= 16) {
+            run_swap_ab_rs_loop.template operator()<16>();
+          } else {
+            run_swap_ab_rs_loop.template operator()<24>();
+          }
+        } else if constexpr (BLOCK_M == 32) {
+          if (valid_m <= 8) {
+            run_swap_ab_rs_loop.template operator()<8>();
+          } else if (valid_m <= 16) {
+            run_swap_ab_rs_loop.template operator()<16>();
+          } else if (valid_m <= 24) {
+            run_swap_ab_rs_loop.template operator()<24>();
+          } else {
+            run_swap_ab_rs_loop.template operator()<32>();
+          }
+        } else if constexpr (BLOCK_M == 64) {
+          if (valid_m <= 8) {
+            run_swap_ab_rs_loop.template operator()<8>();
+          } else if (valid_m <= 16) {
+            run_swap_ab_rs_loop.template operator()<16>();
+          } else if (valid_m <= 24) {
+            run_swap_ab_rs_loop.template operator()<24>();
+          } else if (valid_m <= 32) {
+            run_swap_ab_rs_loop.template operator()<32>();
+          } else if (valid_m <= 40) {
+            run_swap_ab_rs_loop.template operator()<40>();
+          } else if (valid_m <= 48) {
+            run_swap_ab_rs_loop.template operator()<48>();
+          } else if (valid_m <= 56) {
+            run_swap_ab_rs_loop.template operator()<56>();
+          } else {
+            run_swap_ab_rs_loop.template operator()<64>();
+          }
+        } else {
+          FI_MEGAMOE_STATIC_ASSERT(
+              BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 24 || BLOCK_M == 32 || BLOCK_M == 64,
+              "swapAB tile has no N_SWAP arm");
+        }
+      }
+    } else {
+      for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
       if constexpr (kPrepareInput && BLOCK_M == 8 && kUseRSOperand &&
                     (kLocalMaxRows == 8 || (kNumRanks == 8 && kNumStages >= 8)) && kNumStages >= 4) {
         // Each K128 produces two independent RS WGMMA groups. Queue up to the
@@ -1814,6 +2031,7 @@ if (warp_idx < kNumDispatchWarps) {
         }
       }
     }
+    }
 
     // Skip epilogue when block is past valid M (the GEMM loop already
     // released its pipeline stages). Drain any prior L1 async store.
@@ -1822,11 +2040,21 @@ if (warp_idx < kNumDispatchWarps) {
       return;
     }
 
+    const auto finish_epilogue = [&]<bool kEpilogueIsL2>() __attribute__((always_inline)) {
+      constexpr bool kBlockIsL2 = kEpilogueIsL2;
 #include <flashinfer/megamoe/detail/fused_epilogue.inl>
-
-    if (epilogue_thread_idx == 0) {
-      stamp_add(kBlockIsL2 ? 22u : 20u, stamp_now() - task_t0);
-      stamp_max(kBlockIsL2 ? 5u : 4u);
+      if (epilogue_thread_idx == 0) {
+        stamp_add(kBlockIsL2 ? 22u : 20u, stamp_now() - task_t0);
+        stamp_max(kBlockIsL2 ? 5u : 4u);
+      }
+    };
+    if constexpr (kRuntimePhase) {
+      if (is_l2_runtime)
+        finish_epilogue.template operator()<true>();
+      else
+        finish_epilogue.template operator()<false>();
+    } else {
+      finish_epilogue.template operator()<kBlockIsL2>();
     }
   };
   const auto run_math_task = [&](auto phase, uint32_t expert, uint32_t kBlocks,
@@ -1840,7 +2068,17 @@ if (warp_idx < kNumDispatchWarps) {
       run_math_width.template operator()<0>(phase, expert, kBlocks, mBlock, nBlock, pool, rows);
     }
   };
-  if constexpr (kUseInterleavedScheduler)
+  if constexpr (kUseInterleavedScheduler && kHoistedSwapABRS) {
+    task_info_t task_info;
+    while (interleaved_scheduler.get_published_task(task_info)) {
+      const bool is_l2 = task_info.block_phase != sched::BlockPhase::Linear1;
+      const uint32_t kBlocks = is_l2 ? (L2_SHAPE_K / BLOCK_K) : (L1_SHAPE_K / BLOCK_K);
+      run_math_width.template operator()<0>(
+          std::integral_constant<int, -1>{}, task_info.local_expert_idx, kBlocks,
+          task_info.m_block_idx, task_info.n_block_idx, task_info.pool_block_idx,
+          task_info.valid_m, is_l2);
+    }
+  } else if constexpr (kUseInterleavedScheduler)
     for_each_published_block(run_math_task);
   else
     for_each_static_selected_block(run_math_task);
@@ -1897,11 +2135,11 @@ if (warp_idx < kNumDispatchWarps) {
   // dispatch may now safely clean workspace state.
   ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
-  if constexpr (kPrepareInput && kNumRanks == 8 && BLOCK_M == 8) {
+  if constexpr (kPrepareInput && kNumRanks == 8) {
     if (epilogue_thread_idx == 0) cudaTriggerProgrammaticLaunchCompletion();
-    // Spread small-row combine across up to 64 SMs (64 threads/SM = 2 warps = 1 KB/SM)
-    // instead of running all rows through CTA 0 alone in combine.inl.
-    constexpr uint32_t combineLanes = 64;
+    // Spread EP combine across all SMs so combine runs at full HBM bandwidth
+    // instead of idling SMs in combine.inl.
+    constexpr uint32_t combineLanes = BLOCK_M == 8 ? 64u : kNumEpilogueThreads;
     if (epilogue_thread_idx < combineLanes) {
       for (uint32_t vec = sm_idx * combineLanes + epilogue_thread_idx;
            vec < num_tokens * (kHidden / 8); vec += kNumSMs * combineLanes) {

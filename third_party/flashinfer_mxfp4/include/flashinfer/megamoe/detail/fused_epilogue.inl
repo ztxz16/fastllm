@@ -31,6 +31,18 @@ if constexpr (!kBlockIsL2) {
 
       float v0_amax = 0.0f;
       float v1_amax = 0.0f;
+      const float weight_0 =
+          token_0 < valid_m
+              ? (kGroupLocalRows ? localWeightsByExpert[local_expert_idx * kLocalMaxRows + sourceRow(token_0)]
+                                 : *l1_topk_weights_buffer.get_data_buffer(m_idx + token_0)
+                                        .template get_base_ptr<float>())
+              : 0.0f;
+      const float weight_1 =
+          token_1 < valid_m
+              ? (kGroupLocalRows ? localWeightsByExpert[local_expert_idx * kLocalMaxRows + sourceRow(token_1)]
+                                 : *l1_topk_weights_buffer.get_data_buffer(m_idx + token_1)
+                                        .template get_base_ptr<float>())
+              : 0.0f;
 #pragma unroll
       for (uint32_t half = 0; half < kSwapABWeightHalves; ++half) {
         const uint32_t accum_offset = half * kSwapABHalfAccumPerThread + i * 4;
@@ -40,9 +52,6 @@ if constexpr (!kBlockIsL2) {
           float u0 = final_accum[accum_offset + 2] * l1_global_scale;
           clamp_gate(g0);
           clamp_up(u0);
-          const float weight_0 = kGroupLocalRows ? localWeightsByExpert[local_expert_idx * kLocalMaxRows + sourceRow(token_0)] :
-              *l1_topk_weights_buffer.get_data_buffer(m_idx + token_0)
-                                      .template get_base_ptr<float>();
           v0 = silu(g0) * u0 * weight_0;
           swap_v0[half][i] = v0;
           v0_amax = cute::max(v0_amax, cute::abs(v0));
@@ -54,9 +63,6 @@ if constexpr (!kBlockIsL2) {
           float u1 = final_accum[accum_offset + 3] * l1_global_scale;
           clamp_gate(g1);
           clamp_up(u1);
-          const float weight_1 = kGroupLocalRows ? localWeightsByExpert[local_expert_idx * kLocalMaxRows + sourceRow(token_1)] :
-              *l1_topk_weights_buffer.get_data_buffer(m_idx + token_1)
-                                      .template get_base_ptr<float>();
           v1 = silu(g1) * u1 * weight_1;
           swap_v1[half][i] = v1;
           v1_amax = cute::max(v1_amax, cute::abs(v1));
@@ -104,22 +110,27 @@ if constexpr (!kBlockIsL2) {
 
 #pragma unroll
     for (uint32_t i = 0; i < kSwapABTokenChunks; ++i) {
+      if (i >= num_swap_token_chunks) break;
       const uint32_t token_0 = i * 8 + col_idx * 2;
       const uint32_t token_1 = token_0 + 1;
+      const float sf_inv_0 =
+          token_0 < valid_m
+              ? smem_cd_l1_shared_sf[token_0 * kNumEpilogueWarps + reduce_warp_start]
+              : 0.0f;
+      const float sf_inv_1 =
+          token_1 < valid_m
+              ? smem_cd_l1_shared_sf[token_1 * kNumEpilogueWarps + reduce_warp_start]
+              : 0.0f;
 #pragma unroll
       for (uint32_t half = 0; half < kSwapABWeightHalves; ++half) {
         const uint32_t out_col_base = wg_l1_out_n_idx + half * 32u + warp_idx_in_wg * 8 + row_idx;
         if (token_0 < valid_m) {
-          const float sf_inv =
-              smem_cd_l1_shared_sf[token_0 * kNumEpilogueWarps + reduce_warp_start];
-          const __nv_fp8_e4m3 q(swap_v0[half][i] * sf_inv);
+          const __nv_fp8_e4m3 q(swap_v0[half][i] * sf_inv_0);
           reinterpret_cast<uint8_t*>(smem_cd_l1)[token_0 * L1_OUT_BLOCK_N + out_col_base] =
               *reinterpret_cast<const uint8_t*>(&q);
         }
         if (token_1 < valid_m) {
-          const float sf_inv =
-              smem_cd_l1_shared_sf[token_1 * kNumEpilogueWarps + reduce_warp_start];
-          const __nv_fp8_e4m3 q(swap_v1[half][i] * sf_inv);
+          const __nv_fp8_e4m3 q(swap_v1[half][i] * sf_inv_1);
           reinterpret_cast<uint8_t*>(smem_cd_l1)[token_1 * L1_OUT_BLOCK_N + out_col_base] =
               *reinterpret_cast<const uint8_t*>(&q);
         }

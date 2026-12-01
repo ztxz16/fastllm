@@ -39,28 +39,16 @@ CUTLASS_GLOBAL __launch_bounds__(384, 1) void sm90_mxfp4_ep8_verify(
   }
   ptx::sync_aligned(threads, tileChoiceBarrier);
 
-  // Each lane reads one local expert's final count, including all eight source ranks.
-  // A 64-row tile saves weight reads when the wider plan removes at least a third of the tiles.
-  uint64_t count;
-  do {
-    count = ptx::ld_volatile(workspace.get_expert_recv_count_sum_ptr(lane));
-  } while (static_cast<uint32_t>(count >> 32) != kNumSMs * kNumRanks);
-  const uint32_t rows = static_cast<uint32_t>(count);
-  const uint32_t tiles32 = __reduce_add_sync(0xffffffffu, (rows + 31) / 32);
-  const uint32_t tiles64 = __reduce_add_sync(0xffffffffu, (rows + 63) / 64);
+  // Always use BLOCK_M=64 with adaptive N_SWAP (8/16/24/32/48/64): experts with <=32 tokens
+  // execute identical N_SWAP WGMMA shapes as BM32, while 33..64-token experts halve weight reads.
   const auto runTile = [&]<uint32_t BLOCK_M, uint32_t kNumStages, bool kSwapABRequested, bool kUseRSOperand>(
       const cute::TmaDescriptor& tensor_map_l1_acts, const cute::TmaDescriptor& tensor_map_l1_acts_sf,
       const cute::TmaDescriptor& tensor_map_l1_output, const cute::TmaDescriptor& tensor_map_l2_acts,
-      const cute::TmaDescriptor& tensor_map_l2_acts_sf) {
+      const cute::TmaDescriptor& tensor_map_l2_acts_sf) __attribute__((always_inline)) {
     static_assert(sm90_mxfp4_num_threads(kSwapABRequested, kUseRSOperand, BLOCK_M) == threads);
 #include <flashinfer/megamoe/sm90_mxfp4_mega_moe_fused_body.inl>
   };
-  if (tiles32 * 2 < tiles64 * 3) {
-    const auto& maps = prologue.narrowMaps;
-    runTile.template operator()<32, 6, true, true>(maps.a1, maps.s1, maps.out, maps.a2, maps.s2);
-  } else {
-    runTile.template operator()<64, 6, true, true>(wideA1, wideS1, wideOut, wideA2, wideS2);
-  }
+  runTile.template operator()<64, 6, true, true>(wideA1, wideS1, wideOut, wideA2, wideS2);
 #endif
 }
 
