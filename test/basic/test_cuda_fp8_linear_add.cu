@@ -182,7 +182,7 @@ template <class T> void Run(DataType type, int K, bool hasBias, int N = 5120, in
     cudaGraphDestroy(graph);
     // Unsupported batches must remain in the original complete LinearAdd path.
     const int fallbackRows = type == DataType::FLOAT16 && K % 256 == 0 &&
-                                     fastllm::fp8small::UseSm75Mma(0) ? 33 : 9;
+                                     (fastllm::fp8small::UseSm75Mma(0) || fastllm::fp8small::IsSm120(0)) ? 33 : 9;
     Data bx(type, {1, fallbackRows, K}), bo(type, {1, fallbackRows, N}), bm(type);
     Allocate(bx);
     Allocate(bo);
@@ -231,7 +231,7 @@ template <class T> void Run(DataType type, int K, bool hasBias, int N = 5120, in
            hasBias, worst, baseRms);
     fflush(stdout);
 }
-template <class T> void SmallRows(DataType type, int M, int N = 5120, int K = 6144) {
+template <class T> void SmallRows(DataType type, int M, int N = 5120, int K = 6144, bool forceBias = false) {
     Data w(DataType::FP8_E4M3, {N, K}), x(type, {1, M, K}), o(type, {1, M, N}), bias(DataType::FLOAT32),
         middle(type);
     w.blockK = 1;
@@ -244,7 +244,8 @@ template <class T> void SmallRows(DataType type, int M, int N = 5120, int K = 61
         hb[n] = (n % 7 - 3) * .007f;
         std::fill(codes.begin() + size_t(n) * K, codes.begin() + size_t(n + 1) * K, n % 2 ? 0xb8 : 0x38);
     }
-    if (M % 2) {
+    bool hasBias = forceBias || M % 2;
+    if (hasBias) {
         bias.Resize({N});
         Allocate(bias);
         Upload(bias, hb);
@@ -285,7 +286,7 @@ template <class T> void SmallRows(DataType type, int M, int N = 5120, int K = 61
             sum += float(hx[t * K + k]);
         for (int n = 0; n < N; ++n) {
             float ref =
-                float(T(.125f + float(T(sum * (n % 2 ? -1 : 1) * w.scales[n] + (M % 2 ? hb[n] : 0.f)))));
+                float(T(.125f + float(T(sum * (n % 2 ? -1 : 1) * w.scales[n] + (hasBias ? hb[n] : 0.f)))));
             Require(std::abs(float(out[t * N + n]) - ref) < .01f * (1 + std::abs(ref)),
                     "small rows reference");
         }
@@ -323,10 +324,15 @@ int main(int argc, char **argv) {
             SmallRows<__nv_bfloat16>(DataType::BFLOAT16, M);
         }
         SmallRows<half>(DataType::FLOAT16, 5, 513, 768);
+        SmallRows<half>(DataType::FLOAT16, 8, 4096, 8192, true);
         SmallRows<__nv_bfloat16>(DataType::BFLOAT16, 7, 513, 768);
-        if (fastllm::fp8small::UseSm75Mma(0)) {
+        if (fastllm::fp8small::UseSm75Mma(0) || fastllm::fp8small::IsSm120(0)) {
             for (int M = 9; M <= 32; ++M)
                 SmallRows<half>(DataType::FLOAT16, M, 513, 768);
+        }
+        if (fastllm::fp8small::IsSm120(0)) {
+            SmallRows<half>(DataType::FLOAT16, 17, 4097, 16640, true);
+            SmallRows<half>(DataType::FLOAT16, 29, 4097, 4352, true);
         }
         puts("ALL PASS");
     } catch (const std::exception &e) {

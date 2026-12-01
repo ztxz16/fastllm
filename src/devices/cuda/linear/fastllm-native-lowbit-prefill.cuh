@@ -4,7 +4,6 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 namespace fastllm_native_prefill {
-bool Enabled(const char *name);
 bool Supported(int bits);
 // Full FP32 prefill using an already reserved native arena. Unsupported devices,
 // layouts, capture or missing arena retain the caller's original GEMM.
@@ -16,6 +15,16 @@ bool Fp32(const float *input, const float *weight, float *output, int m, int n, 
 // writes throw instead of falling back and applying residual a second time.
 bool Fp8(const half *input, const uint8_t *weight, const float *scales, const half *bias, half *output, int m,
          int n, int k, int mode = 0);
+// E4M3 operands have one FP32 scale per input row and output channel.
+bool Fp8ScaledHalfSm120(const uint8_t *input, const uint8_t *weight, const float *xs, const float *ws,
+                        half *output, int m, int n, int k, int device, int sms, cudaStream_t stream);
+bool Fp8ScaledLogitsSm120(const uint8_t *input, const uint8_t *weight, const float *xs, const float *ws,
+                          float *logits, int m, int n, int k, int device, int sms, cudaStream_t stream);
+bool Fp8DraftScores(const __nv_bfloat16 *input, const uint8_t *weight, const float *scales, half *out,
+                    int m, int n, int k, void *scratch, size_t bytes);
+size_t Fp8VerifyScratchBytes(int m, int n, int k, bool draft = false);
+bool Fp8VerifyLogits(const half *input, const uint8_t *weight, const float *scales, float *logits,
+                     int m, int n, int k, void *scratch, size_t bytes);
 // Packed per-output-channel E4M3 weights; FP32 bias and BF16 output.
 bool Fp8BFloat16(const __nv_bfloat16 *input, const uint8_t *weight, const float *bias,
                 __nv_bfloat16 *output, int m, int n, int k);

@@ -3,10 +3,12 @@
 #include "devices/cuda/fastllm-fp8-linear-add.cuh"
 #include "devices/cuda/fastllm-fp8-row.cuh"
 #include "fastllm-cuda.cuh"
+#include "fastllm-fp8-down.cuh"
 #include "utils.h"
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <type_traits>
 extern void FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(fastllm::Data &, const fastllm::Data &, int);
 namespace fastllm {
 namespace {
@@ -36,6 +38,22 @@ template <class T, int K> void Launch(Data &input, Data &weight, const Data &bia
 template <class T> void Dispatch(Data &input, Data &weight, const Data &bias, Data &output) {
     int tokens = int(input.Count(0) / weight.dims[1]);
     if (tokens > 1) {
+        if constexpr (std::is_same_v<T, half>) {
+            const int k = weight.dims[1], n = weight.dims[0];
+            if (tokens == fp8add::DownTile::rows && n % fp8add::DownTile::channels == 0 &&
+                k >= 8192 && k >= 2 * n && k % 1024 == 0) {
+                int device = 0;
+                if (cudaGetDevice(&device) == cudaSuccess &&
+                    fp8add::UsePipelinedDown(device, n / fp8add::DownTile::channels)) {
+                    fp8add::PipelinedDown<<<n / fp8add::DownTile::channels, 128, 0, cudaStreamPerThread>>>(
+                        static_cast<const half *>(input.cudaData), static_cast<const uint8_t *>(weight.cudaData),
+                        static_cast<const float *>(weight.extraCudaData[0]),
+                        bias.dims.empty() ? nullptr : static_cast<const float *>(bias.cudaData),
+                        static_cast<half *>(output.cudaData), k, n);
+                    return;
+                }
+            }
+        }
         fp8small::Dispatch<T,true,float>((const T*)input.cudaData, (const uint8_t*)weight.cudaData,
             (const float*)weight.extraCudaData[0], bias.dims.empty() ? nullptr : (const float*)bias.cudaData,
             (T*)output.cudaData, weight.dims[1], weight.dims[0], tokens, cudaStreamPerThread);

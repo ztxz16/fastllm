@@ -1,4 +1,8 @@
+#include <optional>
+#include <type_traits>
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-native-prefill.h"
+#include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "fastllm-native-lowbit-prefill.cuh"
 #ifdef FASTLLM_NATIVE_PREFILL_SM120
 #include "fastllm-native-nvfp4-tma.cuh"
@@ -23,10 +27,6 @@
 
 // Optional activation quantization. Decode retains its existing weight-only path.
 namespace fastllm_native_prefill {
-bool Enabled(const char *name) {
-    return ResolvePrefillSwitch(std::getenv(name), false);
-}
-
 void CheckCuda(cudaError_t error, const char *operation) {
     if (error != cudaSuccess)
         throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(error));
@@ -56,7 +56,7 @@ struct State {
     uint8_t *scratch = nullptr;
     cudaEvent_t ready = nullptr;
     static constexpr size_t workspaceBytes = 32ull << 20, capacity = 384ull << 20;
-    std::map<std::tuple<int, int, int, int>, std::unique_ptr<Plan>> plans;
+    std::map<std::tuple<int, int, int, int, cudaDataType_t>, std::unique_ptr<Plan>> plans;
 };
 inline State *GetState(bool initialize = true, bool borrowed = false) {
     int dev = 0;
@@ -79,6 +79,7 @@ inline State *GetState(bool initialize = true, bool borrowed = false) {
     if (!borrowed && (!initialize || !FastllmCudaGetNcclForceSync()))
         return nullptr;
     if (!s->handle) {
+        if (FastllmCudaGraphIsCapturingFast()) return nullptr;
         if (cublasLtCreate(&s->handle) != CUBLAS_STATUS_SUCCESS) return nullptr;
         if (cudaEventCreateWithFlags(&s->ready, cudaEventDisableTiming) != cudaSuccess) {
             cublasLtDestroy(s->handle);
@@ -110,8 +111,8 @@ inline bool SameReduction(const cublasLtMatmulAlgo_t &a, const cublasLtMatmulAlg
     }
     return true;
 }
-inline Plan *GetPlan(State &s, int bits, int M, int N, int K) {
-    auto key = std::make_tuple(bits, M, N, K);
+inline Plan *GetPlan(State &s, int bits, int M, int N, int K, cudaDataType_t outputType = CUDA_R_32F) {
+    auto key = std::make_tuple(bits, M, N, K, outputType);
     auto found = s.plans.find(key);
     if (found != s.plans.end())
         return found->second->valid ? found->second.get() : nullptr;
@@ -145,7 +146,7 @@ inline Plan *GetPlan(State &s, int bits, int M, int N, int K) {
     auto type = bits == 32 ? CUDA_R_32F : bits == 8 ? CUDA_R_8F_E4M3 : CUDA_R_4F_E2M1;
     if (cublasLtMatrixLayoutCreate(&p->a, type, K, N, K) != CUBLAS_STATUS_SUCCESS ||
         cublasLtMatrixLayoutCreate(&p->b, type, K, M, K) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(&p->c, CUDA_R_32F, N, M, N) != CUBLAS_STATUS_SUCCESS)
+        cublasLtMatrixLayoutCreate(&p->c, outputType, N, M, N) != CUBLAS_STATUS_SUCCESS)
         return nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
     if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS)
@@ -195,7 +196,7 @@ inline Plan *GetPlan(State &s, int bits, int M, int N, int K) {
     p->valid = true;
     return p;
 }
-inline void Tune(State &s, Plan &p, const void *a, const void *b, float *c) {
+inline void Tune(State &s, Plan &p, const void *a, const void *b, void *c, void *workspace = nullptr) {
     if (p.tuned)
         return;
     p.tuned = true;
@@ -210,7 +211,7 @@ inline void Tune(State &s, Plan &p, const void *a, const void *b, float *c) {
     for (auto &candidate : p.candidates) {
         auto run = [&]() {
             return cublasLtMatmul(s.handle, p.op, &alpha, a, p.a, b, p.b, &beta, c, p.c, c, p.c, &candidate,
-                                  s.workspace, State::workspaceBytes, cudaStreamPerThread);
+                                  workspace ? workspace : s.workspace, State::workspaceBytes, cudaStreamPerThread);
         };
         if (run() != CUBLAS_STATUS_SUCCESS)
             continue;
@@ -247,7 +248,7 @@ bool Fp32(const float *input, const float *weight, float *output, int M, int N, 
     std::lock_guard<std::mutex> lock(s->mutex);
     // In a serving workload each ragged prefill can have a new M. A model
     // lending its MoE arena only needs plans for the current/recent forwards.
-    if (!s->workspace && s->plans.size() >= 64 && !s->plans.count(std::make_tuple(32, M, N, K)))
+    if (!s->workspace && s->plans.size() >= 64 && !s->plans.count(std::make_tuple(32, M, N, K, CUDA_R_32F)))
         s->plans.clear();
     Plan *p = GetPlan(*s, 32, M, N, K);
     if (!p) return false;
@@ -280,7 +281,8 @@ __device__ inline float RowMax(float value) {
     __syncthreads();
     return warp[0];
 }
-static __global__ void QuantFp8(const half *input, uint8_t *output, float *scales, int K) {
+template <bool Compensate>
+__device__ __forceinline__ void QuantizeFp8Row(const half *input, uint8_t *output, float *scales, int K, uint8_t *residual) {
     int row = blockIdx.x, t = threadIdx.x;
     float maxv = 0;
     const half2 *source = reinterpret_cast<const half2 *>(input + size_t(row) * K);
@@ -293,10 +295,56 @@ static __global__ void QuantFp8(const half *input, uint8_t *output, float *scale
         scales[row] = scale;
     for (int k = t; k < K / 2; k += 256) {
         float2 v = __half22float2(source[k]);
-        reinterpret_cast<uint16_t *>(output)[size_t(row) * (K / 2) + k] =
-            __nv_cvt_float2_to_fp8x2(make_float2(v.x / scale, v.y / scale), __NV_SATFINITE, __NV_E4M3);
+        const float2 normalized = make_float2(v.x / scale, v.y / scale);
+        const auto packed = __nv_cvt_float2_to_fp8x2(normalized, __NV_SATFINITE, __NV_E4M3);
+        const size_t index = size_t(row) * (K / 2) + k;
+        reinterpret_cast<uint16_t *>(output)[index] = packed;
+        if constexpr (Compensate) {
+            const half2 rounded = __nv_cvt_fp8x2_to_halfraw2(packed, __NV_E4M3);
+            const float2 high = __half22float2(rounded);
+            reinterpret_cast<uint16_t *>(residual)[index] = __nv_cvt_float2_to_fp8x2(
+                make_float2((normalized.x - high.x) * 16, (normalized.y - high.y) * 16),
+                __NV_SATFINITE, __NV_E4M3);
+        }
     }
 }
+static __global__ void QuantFp8(const half *input, uint8_t *output, float *scales, int k) {
+    QuantizeFp8Row<false>(input, output, scales, k, nullptr);
+}
+static __global__ void SplitFp8(const half *input, uint8_t *output, float *scales, int k, uint8_t *residual) {
+    QuantizeFp8Row<true>(input, output, scales, k, residual);
+}
+// The two products share the final logits buffer. The low component was
+// multiplied by 16 before quantization so that it retains its mantissa bits.
+__global__ void ScaleRoundedLogits(float *output, const float *xs, const float *ws, int channels) {
+    const int col = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (col >= channels) return;
+    auto row = reinterpret_cast<float4 *>(output + size_t(blockIdx.y) * channels);
+    float4 v = row[col / 4];
+    const float4 w = reinterpret_cast<const float4 *>(ws)[col / 4];
+    const float scale = xs[blockIdx.y];
+    const float2 lo = __half22float2(__floats2half2_rn(v.x * scale * w.x, v.y * scale * w.y));
+    const float2 hi = __half22float2(__floats2half2_rn(v.z * scale * w.z, v.w * scale * w.w));
+    row[col / 4] = make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+static __device__ __forceinline__ half2 GateTimesUp(half2 gate, half2 up) {
+    const half2 one = __float2half2_rn(1.f);
+    return __hmul2(__h2div(gate, __hadd2(one, h2exp(__hneg2(gate)))), up);
+}
+#ifdef FASTLLM_HAS_FP8_SCALED_HALF_SM120
+struct alignas(16) GatePack { half2 pairs[4]; };
+
+static __global__ void SwiGLUFromScaledHalf(const GatePack *gateUp, GatePack *output, int packsPerHalf) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= packsPerHalf) return;
+    const size_t base = size_t(blockIdx.y) * 2 * packsPerHalf + col;
+    const GatePack gate = gateUp[base], up = gateUp[base + packsPerHalf];
+    GatePack result;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) result.pairs[i] = GateTimesUp(gate.pairs[i], up.pairs[i]);
+    output[size_t(blockIdx.y) * packsPerHalf + col] = result;
+}
+#endif
 template <int Mode>
 static __global__ void ScaleOutput(const float *input, half *output, const float *xs, const float *ws,
                                    const half *bias, int M, int N) {
@@ -322,9 +370,8 @@ static __global__ void ScaleOutput(const float *input, half *output, const float
             ul = __hadd2(ul, *reinterpret_cast<const half2 *>(bias + n + width));
             uh = __hadd2(uh, *reinterpret_cast<const half2 *>(bias + n + width + 2));
         }
-        half2 one = __float2half2_rn(1.f);
-        lo = __hmul2(__h2div(lo, __hadd2(one, h2exp(__hneg2(lo)))), ul);
-        hi = __hmul2(__h2div(hi, __hadd2(one, h2exp(__hneg2(hi)))), uh);
+        lo = GateTimesUp(lo, ul);
+        hi = GateTimesUp(hi, uh);
     } else if constexpr (Mode == 2) {
         lo = __hadd2(*reinterpret_cast<const half2 *>(output + i), lo);
         hi = __hadd2(*reinterpret_cast<const half2 *>(output + i + 2), hi);
@@ -332,40 +379,98 @@ static __global__ void ScaleOutput(const float *input, half *output, const float
     *reinterpret_cast<half2 *>(output + i) = lo;
     *reinterpret_cast<half2 *>(output + i + 2) = hi;
 }
+// Captures cannot share the eager arena: the host mutex is not held at replay.
+struct ProjectionArena {
+    uint8_t *scratch;
+    void *workspace;
+    void *allocation = nullptr;
+    ProjectionArena(State &state, size_t bytes, bool captured, size_t workBytes = State::workspaceBytes) :
+        scratch(state.scratch), workspace(state.workspace) {
+        if (captured || FastllmCudaGraphPreparationActive()) {
+            allocation = FastllmCudaMalloc(workBytes + bytes);
+            if (!allocation) throw std::bad_alloc();
+            workspace = allocation;
+            scratch = static_cast<uint8_t *>(allocation) + workBytes;
+        } else {
+            CheckCuda(cudaStreamWaitEvent(cudaStreamPerThread, state.ready, 0), "projection scratch dependency");
+        }
+    }
+    ~ProjectionArena() { if (allocation) FastllmCudaFree(allocation); }
+};
 bool Fp8(const half *input, const uint8_t *weight, const float *scales, const half *bias, half *output, int M,
          int N, int K, int mode) {
     if (!LinearPrefillEnabled(8, M, N, K) || !Supported(8) || !input || !weight || !scales ||
         !output || N <= 0 || K <= 0 || mode < 0 || mode > 2 || uintptr_t(weight) % 16 || uintptr_t(input) % 4)
         return false;
     cudaStreamCaptureStatus capture;
-    if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess ||
-        capture != cudaStreamCaptureStatusNone)
-        return false;
-    State *s = GetState();
+    if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess) return false;
+    const bool captured = capture != cudaStreamCaptureStatusNone;
+    if (captured && !FastllmCudaGraphMemoryPoolActive()) return false;
+    State *s = GetState(!captured);
     if (!s || M < 32 || M > 4096 || N % 16 || K % 16 || uintptr_t(output) % 4 || uintptr_t(scales) % 16 ||
         (bias && uintptr_t(bias) % 4))
         return false;
     const size_t qbytes = (size_t(M) * K + 255) & ~size_t(255), sbytes = (size_t(M) * 4 + 255) & ~size_t(255),
                  outbytes = size_t(M) * N * 4;
-    if (qbytes + sbytes + outbytes > State::capacity)
-        return false;
+#ifdef FASTLLM_HAS_FP8_SCALED_HALF_SM120
+    const size_t scaledBytes = qbytes + sbytes + (mode == 1 ? size_t(M) * N * sizeof(half) : 0);
+    if ((mode == 0 || mode == 1) && !bias && M >= 128 && N >= K && M % 4 == 0 && K % 128 == 0 &&
+        N % 128 == 0 && uintptr_t(output) % 16 == 0 && scaledBytes <= State::capacity &&
+        FastllmCudaRuntimeArch() == 120) {
+        const int device = FastllmCudaGetDevice();
+        int sms;
+        CheckCuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device), "FP8 scaled GEMM SM count");
+        std::lock_guard<std::mutex> lock(s->mutex);
+        ProjectionArena arena(*s, scaledBytes, captured, 0);
+        float *xs = reinterpret_cast<float *>(arena.scratch + qbytes);
+        half *scaled = mode == 1 ? reinterpret_cast<half *>(arena.scratch + qbytes + sbytes) : output;
+        QuantFp8<<<M, 256, 0, cudaStreamPerThread>>>(input, arena.scratch, xs, K);
+        CheckCuda(cudaGetLastError(), "FP8 scaled GEMM quantize");
+        const bool projected = Fp8ScaledHalfSm120(arena.scratch, weight, xs, scales, scaled, M, N, K,
+                                                  device, sms, cudaStreamPerThread);
+        if (projected && mode == 1) {
+            const int packs = N / 16;  // 8 FP16 values per pack in each half
+            SwiGLUFromScaledHalf<<<dim3((packs + 255) / 256, M), 256, 0, cudaStreamPerThread>>>(
+                reinterpret_cast<const GatePack *>(scaled), reinterpret_cast<GatePack *>(output), packs);
+            CheckCuda(cudaGetLastError(), "FP8 scaled GEMM SwiGLU");
+        }
+        if (!captured) CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "FP8 scaled GEMM completion");
+        if (projected) return true;
+    }
+#endif
+    if (qbytes + sbytes + outbytes > State::capacity) {
+        // Row scales are independent. Split a wide, opt-in W8A8 projection
+        // along the activation rows, leaving the FP8 matrix untouched.
+        const size_t bytesPerRow = size_t(K) + sizeof(float) + size_t(N) * sizeof(float);
+        int tile = int((State::capacity - 512) / bytesPerRow / 32) * 32;
+        if (mode != 0 || tile < 32 || M < 64) return false;
+        for (int row = 0; row < M;) {
+            int count = std::min(tile, M - row);
+            if (M - row > count && M - row - count < 32) count = M - row - 32;
+            if (!Fp8(input + size_t(row) * K, weight, scales, bias,
+                     output + size_t(row) * N, count, N, K, mode)) return false;
+            row += count;
+        }
+        return true;
+    }
     std::lock_guard<std::mutex> lock(s->mutex);
+    if (captured && !s->plans.count({8, M, N, K, CUDA_R_32F})) return false;
     Plan *p = GetPlan(*s, 8, M, N, K);
     if (!p)
         return false;
-    CheckCuda(cudaStreamWaitEvent(cudaStreamPerThread, s->ready, 0), "native prefill scratch dependency");
-    uint8_t *q = s->scratch;
+    ProjectionArena arena(*s, qbytes + sbytes + outbytes, captured);
+    uint8_t *q = arena.scratch;
     float *xs = reinterpret_cast<float *>(q + qbytes), *tmp = reinterpret_cast<float *>(q + qbytes + sbytes);
     QuantFp8<<<M, 256, 0, cudaStreamPerThread>>>(input, q, xs, K);
     CheckCuda(cudaGetLastError(), "native FP8 quantize");
-    Tune(*s, *p, weight, q, tmp);
+    if (!captured) Tune(*s, *p, weight, q, tmp);
     if (!p->valid) {
-        CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP8 fallback event");
+        if (!captured) CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native FP8 fallback event");
         return false;
     }
     const float alpha = 1, beta = 0;
     auto status = cublasLtMatmul(s->handle, p->op, &alpha, weight, p->a, q, p->b, &beta, tmp, p->c, tmp, p->c,
-                                 &p->algo, s->workspace, State::workspaceBytes, cudaStreamPerThread);
+                                 &p->algo, arena.workspace, State::workspaceBytes, cudaStreamPerThread);
     if (status == CUBLAS_STATUS_SUCCESS) {
         if (mode == 1)
             ScaleOutput<1><<<dim3((N / 2 + 1023) / 1024, M), 256, 0, cudaStreamPerThread>>>(
@@ -378,7 +483,7 @@ bool Fp8(const half *input, const uint8_t *weight, const float *scales, const ha
                                                                                         scales, bias, M, N);
     }
     CheckCuda(cudaGetLastError(), "native prefill output");
-    CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native prefill completion event");
+    if (!captured) CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native prefill completion event");
     return status == CUBLAS_STATUS_SUCCESS;
 }
 // Repack existing per-channel weights without changing their values/scales.
@@ -435,7 +540,7 @@ bool Fp8BFloat16(const __nv_bfloat16 *input, const uint8_t *weight, const float 
                 __nv_bfloat16 *output, int M, int N, int K, const float *rowScales) {
     // Reuse the existing opt-in for activation quantization. Weight-only FP8
     // and all existing BF16 defaults retain their original arithmetic.
-    if (!Enabled("FASTLLM_CUDA_NATIVE_FP8_PREFILL")) return false;
+    if (!ResolvePrefillSwitch(LinearPrefillOverride(8), false)) return false;
     // One-token warmup must reserve the arena before KV sizing, even though
     // decode itself retains its weight-only kernel.
     if (FastllmCudaGetNcclForceSync() && !FastllmCudaGraphIsCapturingFast() && Supported(8)) GetState();
@@ -903,6 +1008,116 @@ bool Fp4(const half *input, const uint32_t *weight, const uint8_t *scales, const
     CheckCuda(cudaEventRecord(s->ready, cudaStreamPerThread), "native prefill completion event");
     return status == CUBLAS_STATUS_SUCCESS;
 }
+static size_t Fp8HeadScratchBytes(int m, int n, int k, bool draft, const char *setting) {
+#ifdef CUDA_NO_TENSOR_CORE
+    return 0;
+#endif
+    // The weight-only row kernel wins at up to 16 rows. Above that, a
+    // scaled GEMM can read the wide FP8 vocabulary without unpacking it.
+    bool useScaledHead = false;
+#ifdef FASTLLM_HAS_FP8_SCALED_HALF_SM120
+    useScaledHead = !draft && m > 16 && m % 4 == 0 && k % 128 == 0 && n % 128 == 0;
+#endif
+    if ((!useScaledHead && m < 256) || m > 65535 || k <= 0 || k % 16 || n < 32768 || n % 16 ||
+        !ResolvePrefillSwitch(setting, true) ||
+        FastllmCudaRuntimeArch() != 120 || !Supported(8)) return 0;
+    const size_t qbytes = (size_t(m) * k + 255) & ~size_t(255);
+    const bool single = draft || ResolvePrefillSwitch(setting, false);
+    return State::workspaceBytes + (single ? 1 : 2) * qbytes + size_t(m) * sizeof(float);
+}
+
+size_t Fp8VerifyScratchBytes(int m, int n, int k, bool draft) {
+    return Fp8HeadScratchBytes(m, n, k, draft, LinearPrefillOverride(8));
+}
+
+// The draft owns only FP16 scores. Scale the raw FP32 accumulator by a
+// power of two before its first FP16 write, then restore the exponent in place.
+static __global__ void ScaleDraftScores(half *out, const float *xs, const float *ws, int n, float undo) {
+    const int col = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (col >= n) return;
+    half2 *row = reinterpret_cast<half2 *>(out + size_t(blockIdx.y) * n);
+    const float2 v = __half22float2(row[col / 2]);
+    const float2 scales = reinterpret_cast<const float2 *>(ws)[col / 2];
+    const float x = xs[blockIdx.y] * undo;
+    row[col / 2] = __floats2half2_rn(v.x * x * scales.x, v.y * x * scales.y);
+}
+
+bool Fp8DraftScores(const __nv_bfloat16 *input, const uint8_t *weight, const float *scales, half *out,
+                    int m, int n, int k, void *scratch, size_t bytes) {
+    const size_t qbytes = (size_t(m) * k + 255) & ~size_t(255);
+    if (bytes < State::workspaceBytes + qbytes + size_t(m) * sizeof(float)) return false;
+    const bool captured = FastllmCudaGraphIsCapturingFast();
+    State *s = GetState(!captured, true);
+    if (!s) return false;
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (captured && !s->plans.count({8, m, n, k, CUDA_R_16F})) return false;
+    Plan *p = GetPlan(*s, 8, m, n, k, CUDA_R_16F);
+    if (!p) return false;
+    auto q = static_cast<uint8_t *>(scratch) + State::workspaceBytes;
+    auto xs = reinterpret_cast<float *>(q + qbytes);
+    QuantFp8BFloat16<<<m, 256, 0, cudaStreamPerThread>>>(input, q, xs, k);
+    if (!captured) Tune(*s, *p, weight, q, out, scratch);
+    if (!p->valid) return false;
+    // Each product is at most 448^2. Dividing by >=4*K bounds FP16 below 50176.
+    const float undo = std::exp2(std::ceil(std::log2(4.0 * k)));
+    const float alpha = 1.f / undo, zero = 0;
+    if (cublasLtMatmul(s->handle, p->op, &alpha, weight, p->a, q, p->b, &zero, out, p->c,
+                       out, p->c, &p->algo, scratch, State::workspaceBytes, cudaStreamPerThread) !=
+        CUBLAS_STATUS_SUCCESS) return false;
+    ScaleDraftScores<<<dim3((n + 511) / 512, m), 256, 0, cudaStreamPerThread>>>(out, xs, scales, n, undo);
+    CheckCuda(cudaGetLastError(), "FP8 draft scores");
+    return true;
+}
+
+bool Fp8VerifyLogits(const half *input, const uint8_t *weight, const float *scales, float *out,
+                     int m, int n, int k, void *scratch, size_t bytes) {
+    const char *setting = LinearPrefillOverride(8);
+    const size_t required = Fp8HeadScratchBytes(m, n, k, false, setting);
+    if (!required || bytes < required || !input || !weight || !scales || !out || !scratch ||
+        uintptr_t(scales) % 16 || uintptr_t(scratch) % 256 || uintptr_t(out) % 16) return false;
+    const size_t qbytes = (size_t(m) * k + 255) & ~size_t(255);
+    auto q = static_cast<uint8_t *>(scratch) + State::workspaceBytes;
+    auto low = q + qbytes;
+    const bool single = ResolvePrefillSwitch(setting, false);
+    auto xs = reinterpret_cast<float *>(single ? low : low + qbytes);
+#ifdef FASTLLM_HAS_FP8_SCALED_HALF_SM120
+    // One W8A8 projection for a wide batched verification head. Its epilogue
+    // applies both scales and writes directly into the sampler's FP32 buffer.
+    if (m % 4 == 0 && k % 128 == 0 && n % 128 == 0 && uintptr_t(weight) % 16 == 0) {
+        const int device = FastllmCudaGetDevice();
+        int sms;
+        CheckCuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device), "FP8 verify GEMM SM count");
+        QuantFp8<<<m, 256, 0, cudaStreamPerThread>>>(input, q, xs, k);
+        CheckCuda(cudaGetLastError(), "FP8 verify GEMM quantize");
+        if (Fp8ScaledLogitsSm120(q, weight, xs, scales, out, m, n, k, device, sms, cudaStreamPerThread))
+            return true;
+    }
+#endif
+    const bool captured = FastllmCudaGraphIsCapturingFast();
+    State *s = GetState(!captured, true);
+    if (!s) return false;
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (captured && !s->plans.count({8, m, n, k, CUDA_R_32F})) return false;
+    Plan *p = GetPlan(*s, 8, m, n, k);
+    if (!p) return false;
+    if (single) QuantFp8<<<m, 256, 0, cudaStreamPerThread>>>(input, q, xs, k);
+    else SplitFp8<<<m, 256, 0, cudaStreamPerThread>>>(input, q, xs, k, low);
+    if (!captured) Tune(*s, *p, weight, q, out, scratch);
+    if (!p->valid) return false;
+    const float inv = 1.f / 16, zero = 0, one = 1;
+    auto project = [&](const uint8_t *act, const float &alpha, const float &beta) {
+        return cublasLtMatmul(s->handle, p->op, &alpha, weight, p->a, act, p->b, &beta,
+            out, p->c, out, p->c, &p->algo, scratch, State::workspaceBytes, cudaStreamPerThread);
+    };
+    if ((!single && project(low, inv, zero) != CUBLAS_STATUS_SUCCESS) ||
+        project(q, one, single ? zero : one) != CUBLAS_STATUS_SUCCESS)
+        return false;
+    ScaleRoundedLogits<<<dim3((n + 1023) / 1024, m), 256, 0, cudaStreamPerThread>>>(
+        out, xs, scales, n);
+    CheckCuda(cudaGetLastError(), "FP8 verification logits");
+    return true;
+}
+
 bool Supported(int bits) {
     int dev = 0, major = 0, minor = 0;
     if (cudaGetDevice(&dev) != cudaSuccess ||
@@ -929,7 +1144,12 @@ bool Supported(int bits) {
 
 #else
 namespace fastllm_native_prefill {
-bool Enabled(const char *) { return false; }
+size_t Fp8VerifyScratchBytes(int, int, int, bool) { return 0; }
+bool Fp8DraftScores(const __nv_bfloat16 *, const uint8_t *, const float *, half *,
+                    int, int, int, void *, size_t) { return false; }
+bool Fp8VerifyLogits(const half *, const uint8_t *, const float *, float *, int, int, int, void *, size_t) {
+    return false;
+}
 bool Supported(int) { return false; }
 bool Fp32(const float *, const float *, float *, int, int, int, void *, size_t) { return false; }
 bool Fp8BFloat16(const __nv_bfloat16 *, const uint8_t *, const float *, __nv_bfloat16 *, int, int, int, const float *) {
@@ -951,4 +1171,25 @@ bool Fp4(const half *, const uint32_t *, const uint8_t *, const float *, const h
 bool fastllm_native_prefill::Fp8BFloat16(const __nv_bfloat16 *input, const uint8_t *weight, const float *bias,
                 __nv_bfloat16 *output, int m, int n, int k) {
     return Fp8BFloat16(input, weight, bias, output, m, n, k, nullptr);
+}
+
+size_t fastllm::FastllmCudaNativeFp8GraphScratchBytes(const Data &weight, int rows) {
+#if CUDART_VERSION >= 12080
+    using namespace fastllm_native_prefill;
+    if (rows <= 16 || weight.dataType != DataType::FP8_E4M3 ||
+        weight.dims.size() != 2 || weight.IsRepacked || weight.blockK != 1) return 0;
+    const int n = weight.dims[0], k = weight.dims[1];
+    if (n < 16 || k < 16 || n % 16 || k % 16 || weight.blockM < k) return 0;
+    const size_t headBytes = Fp8VerifyScratchBytes(rows, n, k);
+    // A head with an unsupported bias or view can still select the generic
+    // projection. Reserve the larger scratch request for either dispatch.
+    if (rows < 32 || rows > 4096 || !LinearPrefillEnabled(8, rows, n, k) || !Supported(8)) return headBytes;
+    const size_t bytesPerRow = size_t(k) + sizeof(float) + size_t(n) * sizeof(float);
+    const size_t tile = (State::capacity - 512) / bytesPerRow / 32 * 32;
+    if (!tile) return headBytes;
+    const size_t tiles = (rows + tile - 1) / tile;
+    return std::max(headBytes, rows * bytesPerRow + tiles * (State::workspaceBytes + 512));
+#else
+    return 0;
+#endif
 }

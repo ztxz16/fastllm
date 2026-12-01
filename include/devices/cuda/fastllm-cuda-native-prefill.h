@@ -1,6 +1,9 @@
 #pragma once
 #include "fastllm.h"
 namespace fastllm {
+bool FastllmCudaTryFp8DraftScores(const Data &input, Data &weight, const Data &bias, Data &scores);
+bool FastllmCudaTryFp8VerifyLogits(const Data &input, Data &weight, const Data &bias, Data &logits);
+size_t FastllmCudaNativeFp8GraphScratchBytes(const Data &weight, int rows);
 // Optional activation-quantized prefill, with complete Linear fallback.
 bool FastllmCudaNativeFp8FusedCanRun(const Data &, const Data &, const Data &, const Data &, bool);
 bool FastllmCudaNativeFp8Fused(Data &, Data &, Data &, bool);

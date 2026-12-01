@@ -1109,7 +1109,8 @@ static bool CanRunFastllmRowFP8(const T *input, const uint8_t *weight, const T *
         return false;
     if (batch > 1) {
         if (N > 65536 && batch != 8 &&
-            (!__is_same(T, half) || !fastllm::fp8small::UseSm75Mma(device)))
+            (!__is_same(T, half) || !(fastllm::fp8small::UseSm75Mma(device) ||
+                                      (batch > 8 && fastllm::fp8small::IsSm120(device)))))
             return false;
         return fastllm::fp8small::CanRun<T>(device, K, N, batch);
     }
@@ -1770,6 +1771,71 @@ static void FastllmCudaFP8E4M3EnsureScalesOnDevice(fastllm::Data &weight) {
     }
 }
 
+namespace fastllm {
+static bool TryFp8Head(const Data &input, Data &weight, const Data &bias, Data &logits, bool draft) {
+    using namespace fastllm_native_prefill;
+    if (weight.dataType != FP8_E4M3 || weight.IsRepacked || weight.dims.size() != 2 ||
+        weight.blockK != 1 || weight.blockM < weight.dims[1] || !bias.dims.empty() ||
+        input.dataType != (draft ? BFLOAT16 : FLOAT16) || input.dims.empty() || (!draft && logits.dataType != FLOAT32) ||
+        (draft && logits.cudaData && logits.dataType != FLOAT16) ||
+        input.dims.back() != weight.dims[1] || logits.isFake || logits.cudaDataBorrowed ||
+        logits.cpuData || logits.multiDeviceData || logits.isPagedKVCache || !logits.expansionDims.empty() ||
+        &input == &logits || &weight == &logits) return false;
+    const int k = weight.dims[1], n = weight.dims[0];
+    if (k <= 0 || input.Count(0) / k > 65535) return false;
+    const int m = input.Count(0) / k;
+    const size_t bytes = Fp8VerifyScratchBytes(m, n, k, draft);
+    if (!bytes) return false;
+    const int dev = FastllmCudaGetDevice();
+    auto local = [dev](const Data &d) {
+        return d.cudaData && d.dataDevice == DataDevice::CUDA && !d.multiDeviceData &&
+               (d.dataDeviceIds.empty() || (d.dataDeviceIds.size() == 1 && d.dataDeviceIds[0] == dev));
+    };
+    auto contiguous = [](const Data &d) {
+        if (d.strides.size() != d.dims.size()) return false;
+        uint64_t stride = 1;
+        for (int i = int(d.dims.size()) - 1; i >= 0; --i) {
+            if (d.dims[i] <= 0 || d.strides[i] != stride) return false;
+            stride *= d.dims[i];
+        }
+        return true;
+    };
+    if (!local(input) || !local(weight) || !contiguous(input) || !contiguous(weight) ||
+        uintptr_t(input.cudaData) % 4 || uintptr_t(weight.cudaData) % 16 ||
+        (logits.cudaData && (!local(logits) || uintptr_t(logits.cudaData) % 16))) return false;
+    const bool captured = FastllmCudaGraphIsCapturingFast();
+    if (captured && !FastllmCudaGraphMemoryPoolActive()) return false;
+    if (weight.extraCudaData.empty() || !weight.extraCudaData[0]) {
+        if (captured || weight.scales.size() != size_t(n)) return false;
+        FastllmCudaFP8E4M3EnsureScalesOnDevice(weight);
+    }
+    void *scratch = nullptr;
+    if (FastllmCudaTryMalloc(&scratch, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+    std::unique_ptr<void, decltype(&FastllmCudaFree)> arena(scratch, FastllmCudaFree);
+    auto shape = input.dims;
+    shape.back() = n;
+    logits.dataDevice = DataDevice::CUDA;
+    logits.dataDeviceIds = input.dataDeviceIds;
+    logits.dataType = draft ? FLOAT16 : FLOAT32;
+    logits.Resize(shape);
+    logits.Allocate(false);
+    if (draft)
+        return Fp8DraftScores(static_cast<const __nv_bfloat16 *>(input.cudaData),
+                              static_cast<const uint8_t *>(weight.cudaData),
+                              static_cast<const float *>(weight.extraCudaData[0]), static_cast<half *>(logits.cudaData),
+                              m, n, k, scratch, bytes);
+    return Fp8VerifyLogits(static_cast<const half *>(input.cudaData), static_cast<const uint8_t *>(weight.cudaData),
+                           static_cast<const float *>(weight.extraCudaData[0]), static_cast<float *>(logits.cudaData),
+                           m, n, k, scratch, bytes);
+}
+bool FastllmCudaTryFp8VerifyLogits(const Data &input, Data &weight, const Data &bias, Data &logits) {
+    return TryFp8Head(input, weight, bias, logits, false);
+}
+bool FastllmCudaTryFp8DraftScores(const Data &input, Data &weight, const Data &bias, Data &scores) {
+    return TryFp8Head(input, weight, bias, scores, true);
+}
+} // namespace fastllm
+
 void FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
     FastllmCudaFP8E4M3EnsureScalesOnDevice(weight);
     if (weight.extraCudaData[1] == nullptr) {
@@ -2094,19 +2160,20 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
 
         size_t wsBytes = 0;
         bool ownScratch = false;
-        half *cudaFp16Weight = (half *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(half), &wsBytes, &ownScratch);
-        size_t bytesPerRow = (size_t)m * sizeof(half);
-        int blockK = weight.blockK;
-        int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
-        if (blockK > 0) {
-            maxRowsPerChunk = (maxRowsPerChunk / blockK) * blockK;
-            if (maxRowsPerChunk < blockK) {
-                FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
-                cudaFp16Weight = (half *) FastllmCudaMalloc((size_t)k * m * sizeof(half));
-                ownScratch = true;
-                maxRowsPerChunk = k;
-            }
-        }
+        const size_t bytesPerRow = (size_t)m * sizeof(half);
+        const int blockK = std::max(weight.blockK, 1);
+        // Use the same bounded staging tile in warmup and graph capture.
+        // Capturing a vocabulary head must not reserve a second full matrix.
+        const size_t tileBytes = std::max(size_t(32) << 20, bytesPerRow * blockK);
+        const size_t requestBytes = std::min(bytesPerRow * k, tileBytes);
+        half *cudaFp16Weight = (half *)FastllmBorrowDequantScratch(requestBytes, &wsBytes, &ownScratch);
+        if (!cudaFp16Weight || wsBytes < requestBytes)
+            throw std::runtime_error("FP8 dequantization workspace unavailable");
+        const int rows = std::min<size_t>(k, requestBytes / bytesPerRow);
+        // Keep each output slice aligned for Tensor Core GEMM. The last
+        // slice can be shorter without shifting any subsequent destination.
+        const int rowAlignment = (128 % blockK == 0 && rows >= 128) ? 128 : blockK;
+        const int maxRowsPerChunk = rows == k ? k : rows / rowAlignment * rowAlignment;
         int ms = (m - 1) / weight.blockM + 1;
 
         __half h_alpha = __float2half_rn(exp2f(8.0f));
