@@ -1771,10 +1771,24 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
   // stopping condition
   // - f(low) >= p, f(min_gt_low) == f(max_le_high) == f(high) < p
   do {
-    // Use IEEE-754 arithmetic (no FTZ) to prevent -use_fast_math from flushing
-    // subnormal pivots to zero, which would stall the search (#769, #774).
+    // Use IEEE-754 uint32 bit-space trisection for strictly positive probability
+    // ranges (logarithmic convergence across multi-decade softmax distributions),
+    // falling back to IEEE-754 linear trisection whenever the range is tiny.
     float pivot_0 = ieee_div(ieee_add(high, ieee_mul(2.f, low)), 3.f);
     float pivot_1 = ieee_div(ieee_add(ieee_mul(2.f, high), low), 3.f);
+    if (low >= 0.f && high > low) {
+      const uint32_t u_lo = (low == 0.f && high > 1e-9f) ? __float_as_uint(1e-9f) : __float_as_uint(low);
+      const uint32_t u_hi = __float_as_uint(high);
+      if (u_hi > u_lo + 2u) {
+        const uint32_t step = (u_hi - u_lo) / 3u;
+        const float b0 = __uint_as_float(u_lo + step);
+        const float b1 = __uint_as_float(u_lo + step * 2u);
+        if (b0 > low && b1 > b0 && b1 < high) {
+          pivot_0 = b0;
+          pivot_1 = b1;
+        }
+      }
+    }
 
     float aggregate_gt_pivot_0 = 0, aggregate_gt_pivot_1 = 0;
     min_gt_low = high;
