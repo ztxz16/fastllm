@@ -37,13 +37,18 @@ bool Resident(const Data &x, int device, DataType type, const std::vector<int> &
 #endif
 #ifdef FASTLLM_ENABLE_NAIVE_DP_VERIFY
 bool CanWrite(const Data &x, int device, const std::vector<int> &shape, DataType type = BFLOAT16) {
-    return (!x.cudaData && (x.dims.empty() || x.dims == shape) && x.expansionDims.empty() &&
-            !x.multiDeviceData && !x.isFake) ||
-        Resident(x, device, type, shape, 16);
+    if (x.multiDeviceData || x.isFake) return false;
+    if (!x.cudaData) return (x.dims.empty() || x.dims == shape) && x.expansionDims.empty();
+    if (Resident(x, device, type, shape, 16)) return true;
+    // Resize recomputes dense strides only for tensors without an explicit expansion.
+    return x.dims != shape && x.expansionDims.empty() && !x.cudaDataBorrowed &&
+        x.dataType == type && x.dataDevice == CUDA &&
+        x.dataDeviceIds.size() == 1 && x.dataDeviceIds.front() == device &&
+        (reinterpret_cast<uintptr_t>(x.cudaData) & 15) == 0 && !x.isKVCache && !x.isPagedKVCache;
 }
 
 void AllocateOutput(Data &x, int device, const std::vector<int> &shape, DataType type = BFLOAT16) {
-    if (!x.cudaData) {
+    if (!x.cudaData || x.dims != shape) {
         x.dataType = type;
         x.UpdateUnitSize();
         x.Resize(shape);

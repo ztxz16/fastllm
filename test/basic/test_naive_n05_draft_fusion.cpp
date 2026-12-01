@@ -633,11 +633,25 @@ static void ReplicaMlpReplay() {
         Data input = BF(dims, 1), middle = BF(dims, 2), branch = BF(dims, 3);
         Data hidden = BF(dims, 4), tail = BF(dims, 5);
         Data &output = rows == 7 ? input : tail;
+        const DraftMlpWeights weights{&gu, down};
+        void *outputAddress = output.cudaData;
+        if (rows == 8) {
+            Data padded(BFLOAT16, dims);
+            padded.dataDevice = CUDA;
+            padded.dataDeviceIds = devices;
+            padded.Expansion({1, rows, 4104});
+            for (int logicalRows : {rows, rows - 1}) {
+                padded.Resize({1, logicalRows, 4096});
+                Require(!TryCudaDraftMlp(local, 1, input, weights, hidden, gamma, 1e-5f, middle, branch, padded),
+                        "replica MLP accepted a padded output");
+                Require(padded.dims[1] == logicalRows && padded.strides[1] == 4104, "padded output layout changed");
+            }
+            output.Resize({rows, 4096});
+        }
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         Require(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
                 "capture replica MLP");
-        const DraftMlpWeights weights{&gu, down};
         Require(!TryCudaDraftMlp({devices, 0, 2}, 1, input, weights, hidden, gamma,
                     1e-5f, middle, branch, output) &&
                 !TryCudaDraftMlp(local, rows + 1, input, weights, hidden, gamma, 1e-5f, middle, branch, output),
@@ -653,6 +667,7 @@ static void ReplicaMlpReplay() {
         }
         Require(TryCudaDraftMlp(local, (rows + 7) / 8, input, weights, hidden,
             gamma, 1e-5f, middle, branch, output), "replica MLP dispatch");
+        if (rows == 8) Require(output.cudaData == outputAddress && output.dims == dims, "dense MLP output reuse");
         Require(cudaStreamEndCapture(cudaStreamPerThread, &graph) == cudaSuccess, "end replica MLP capture");
         size_t nodes = 0;
         Require(cudaGraphGetNodes(graph, nullptr, &nodes) == cudaSuccess && nodes == 1, "replica MLP node count");

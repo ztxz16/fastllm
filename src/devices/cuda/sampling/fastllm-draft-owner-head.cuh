@@ -20,6 +20,17 @@ struct Proposal {
     int vocab, steps;
 };
 
+__device__ __forceinline__ uint4 LoadU4Stream(const void *ptr) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+__device__ __forceinline__ void StoreF2Stream(void *ptr, float2 v) {
+    asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};" : : "l"(ptr), "f"(v.x), "f"(v.y));
+}
+
 // The already allocated sampler buffer holds tile statistics.
 // Each step publishes the same normalized distribution from which it draws the next ID.
 template<int TilesPerBlock, int Rows = 1>
@@ -28,6 +39,7 @@ __device__ __forceinline__ void Propose(Proposal a) {
     auto grid = cooperative_groups::this_grid();
     __shared__ union { Reduce::TempStorage reduce; Scan::TempStorage scan; } scratch;
     __shared__ float logits[Rows][Tile], tileMax, globalMax;
+    __shared__ uint4 latentSmem[Rows][32];
     __shared__ int selectedTile;
     __shared__ double selectedOffset, drawMass;
     const int tid = threadIdx.x, lane = tid % 32;
@@ -39,40 +51,60 @@ __device__ __forceinline__ void Propose(Proposal a) {
         for (int row = 0; row < Rows; ++row) curand_init(*a.seed, row, 0, &rng[row]);
     }
     for (int step = 0; step < a.steps; ++step) {
-        int prev = int(a.ids[step * Rows + inputRow]);
-        if (prev < 0 || prev >= a.vocab) prev = 0;
-        const B *latent = a.embedding + size_t(prev) * 256;
+        if (tid < Rows * 32) {
+            const int r = tid / 32, c = tid % 32;
+            int prev = int(a.ids[step * Rows + r]);
+            if (prev < 0 || prev >= a.vocab) prev = 0;
+            latentSmem[r][c] = *reinterpret_cast<const uint4 *>(a.embedding + size_t(prev) * 256 + c * 8);
+        }
+        __syncthreads();
         float2 values[Rows][TilesPerBlock];
 #pragma unroll
         for (int slot = 0; slot < TilesPerBlock; ++slot) {
             const int tile = blockIdx.x + slot * gridDim.x;
             if (tile >= tiles) break;
             const int begin = tile * Tile, end = min(begin + Tile, a.vocab);
+            // Keep the first ~44 MiB of the 74.5 MiB weight table pinned in Hopper's 50 MiB L2
+            // across all draft steps by streaming the remaining tiles with evict-first (.cs).
             // The MMA query columns interleave request embeddings and share the vocabulary weight load.
             // Keep the reference's two BF16 rounding boundaries around the base addition.
-            for (int group = begin + tid / 32 * 16; group < end; group += (Threads / 32) * 16) {
-                const int n = group + lane / 4;
-                const B *w = a.weight + size_t(n) * 256;
-                float sum[4] = {};
-                #pragma unroll
-                for (int k0 = 0; k0 < 256; k0 += 32) {
-                    const int k = k0 + (lane % 4) * 8;
-                    const auto lo = *reinterpret_cast<const uint4 *>(w + k);
-                    const auto hi = *reinterpret_cast<const uint4 *>(w + 8 * 256 + k);
-                    const auto v = *reinterpret_cast<const uint4 *>(latent + k);
-                    using fastllm::cuda::low_latency::projection::mma_bf16_16816;
-                    mma_bf16_16816(sum, lo.x,hi.x,lo.y,hi.y,v.x,v.y);
-                    mma_bf16_16816(sum, lo.z,hi.z,lo.w,hi.w,v.z,v.w);
-                }
-                if (lane % 4 == 0) {
+            auto projectTile = [&](auto streamWeight) {
+                for (int group = begin + tid / 32 * 16; group < end; group += (Threads / 32) * 16) {
+                    const int n = group + lane / 4;
+                    const B *w = a.weight + size_t(n) * 256;
+                    float sum[4] = {};
+                    #pragma unroll
+                    for (int k0 = 0; k0 < 256; k0 += 32) {
+                        const int k = k0 + (lane % 4) * 8;
+                        uint4 lo, hi;
+                        if constexpr (decltype(streamWeight)::value) {
+                            lo = LoadU4Stream(w + k);
+                            hi = LoadU4Stream(w + 8 * 256 + k);
+                        } else {
+                            lo = *reinterpret_cast<const uint4 *>(w + k);
+                            hi = *reinterpret_cast<const uint4 *>(w + 8 * 256 + k);
+                        }
+                        const uint4 v = latentSmem[inputRow][k / 8];
+                        using fastllm::cuda::low_latency::projection::mma_bf16_16816;
+                        mma_bf16_16816(sum, lo.x,hi.x,lo.y,hi.y,v.x,v.y);
+                        mma_bf16_16816(sum, lo.z,hi.z,lo.w,hi.w,v.z,v.w);
+                    }
+                    if (lane % 4 == 0) {
 #pragma unroll
-                    for (int row = 0; row < Rows; ++row) {
-                        const B *base = a.base + size_t(row * a.steps + step) * a.vocab;
-                        const float scale = 1.f / a.temperature[row];
-                        logits[row][n - begin] = float(B(float(base[n]) + float(B(sum[row])))) * scale;
-                        logits[row][n + 8 - begin] = float(B(float(base[n + 8]) + float(B(sum[2 + row])))) * scale;
+                        for (int row = 0; row < Rows; ++row) {
+                            const B *base = a.base + size_t(row * a.steps + step) * a.vocab;
+                            const float scale = 1.f / a.temperature[row];
+                            logits[row][n - begin] = float(B(float(base[n]) + float(B(sum[row])))) * scale;
+                            logits[row][n + 8 - begin] = float(B(float(base[n + 8]) + float(B(sum[2 + row])))) * scale;
+                        }
                     }
                 }
+            };
+            if constexpr (TilesPerBlock == 2 && Rows == 1) {
+                if (slot == 1 && tile >= 352) projectTile(std::true_type{});
+                else projectTile(std::false_type{});
+            } else {
+                projectTile(std::false_type{});
             }
             __syncthreads();
 #pragma unroll
@@ -142,7 +174,12 @@ __device__ __forceinline__ void Propose(Proposal a) {
                 float x = values[row][slot].x, y = values[row][slot].y;
                 const float factor = float(expf(stats[tile].x - globalMax) / total);
                 x *= factor; y *= factor;
-                if (col < end) *reinterpret_cast<float2 *>(q + col) = make_float2(x, y);
+                if (col < end) {
+                    if constexpr (TilesPerBlock == 2 && Rows == 1)
+                        StoreF2Stream(q + col, make_float2(x, y));
+                    else
+                        *reinterpret_cast<float2 *>(q + col) = make_float2(x, y);
+                }
                 if (tile == selectedTile) {
                     Scan(scratch.scan).ExclusiveSum(double(x) + y, prefix);
                     __shared__ int picked;
