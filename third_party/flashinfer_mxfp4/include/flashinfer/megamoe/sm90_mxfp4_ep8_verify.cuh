@@ -19,7 +19,7 @@ CUTLASS_GLOBAL __launch_bounds__(384, 1) void sm90_mxfp4_ep8_verify(
   constexpr uint32_t kNumRanks = 8, kNumExperts = 256, kNumTopk = 8, kNumExpertsPerWave = 32;
   constexpr uint32_t BLOCK_N = 256, kLocalMaxRows = 0;
   constexpr bool kFastMath = true, kUseMode2RowDecoder = true, kUseInterleavedScheduler = true;
-  constexpr bool kPhaseStamps = false, kGroupLocalRows = false, kLanePackedWeights = false;
+  constexpr bool kPhaseStamps = false, kGroupLocalRows = false, kLanePackedWeights = true;
   constexpr bool kSingleActiveDispatchWarp = false, kRoutesPublished = true;
   constexpr float kActivationClamp = cute::numeric_limits<float>::infinity();
   constexpr unsigned threads = 384, publishWarps = 4, dispatchThreads = 64;
@@ -59,7 +59,7 @@ CUTLASS_GLOBAL __launch_bounds__(384, 1) void sm90_mxfp4_ep8_verify(
     const auto& maps = prologue.narrowMaps;
     runTile.template operator()<32, 6, true, true>(maps.a1, maps.s1, maps.out, maps.a2, maps.s2);
   } else {
-    runTile.template operator()<64, 3, false, false>(wideA1, wideS1, wideOut, wideA2, wideS2);
+    runTile.template operator()<64, 6, true, true>(wideA1, wideS1, wideOut, wideA2, wideS2);
   }
 #endif
 }

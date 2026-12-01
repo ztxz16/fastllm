@@ -63,9 +63,11 @@ FI_MEGAMOE_STATIC_ASSERT(BLOCK_M != 128 || kNumStages == 6,
                          "BM128 split-M is only validated at stage depth 6");
 FI_MEGAMOE_STATIC_ASSERT((BLOCK_M == 128) == (BLOCK_N == 128),
                          "BM128 is paired with the BN128 split-M topology");
-// FP8MMASelector takes N=32, and the N_SWAP ladder below has a BM32 arm.
-FI_MEGAMOE_STATIC_ASSERT(!kSwapABRequested || BLOCK_M <= 32,
+// FP8MMASelector/FP8RSMMASelector support N up to 64; the N_SWAP ladder has BM32/BM64 arms.
+FI_MEGAMOE_STATIC_ASSERT(!kSwapABRequested || BLOCK_M <= 64,
                          "swap-AB packs tokens into the WGMMA N dimension");
+FI_MEGAMOE_STATIC_ASSERT(!kLanePackedWeights || kUseRSOperand,
+                         "lane-packed weights require register-source WGMMA");
 
 // =====================================================================
 // Thread / warp identification
@@ -1271,7 +1273,6 @@ if (warp_idx < kNumDispatchWarps) {
                                     uint32_t(&a_frag)[4][4]) {
       const uint32_t frag_row0 = wg_n_idx + half * 64u + warp_idx_in_wg * 16u + row_idx;
       if constexpr (kLanePackedWeights) {
-        static_assert(kLocalMaxRows > 0 && kUseRSOperand);
         const auto *packed = reinterpret_cast<const uint8_t*>(smem_packed_b[rs_stage]);
         const auto *base = packed + (frag_row0 / mxfp4::kBTileRows) * mxfp4::kBTileBytes;
         const auto *tile = reinterpret_cast<const uint4*>(base);
@@ -1319,11 +1320,12 @@ if (warp_idx < kNumDispatchWarps) {
       }
     };
     for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-      if constexpr (kPrepareInput && kLocalMaxRows == 8 && kNumStages >= 4) {
+      if constexpr (kPrepareInput && BLOCK_M == 8 && kUseRSOperand &&
+                    (kLocalMaxRows == 8 || (kNumRanks == 8 && kNumStages >= 8)) && kNumStages >= 4) {
         // Each K128 produces two independent RS WGMMA groups. Queue up to the
         // hardware limit of eight, then release each stage in original K order.
         using RS = typename mma::sm90::FP8RSMMASelector<8>::type;
-        constexpr int groups = kBlockIsL2 ? 2 : 4;
+        constexpr int groups = (kBlockIsL2 || kNumRanks == 8) ? 2 : 4;
         static_assert(kLanePackedWeights && kUseRSOperand && BLOCK_M == 8 &&
                       BLOCK_K == 4 * RS::K && RS::kNumAccum == 4 &&
                       (kBlockIsL2 ? L2_SHAPE_K : L1_SHAPE_K) % (groups * BLOCK_K) == 0);
@@ -1339,9 +1341,19 @@ if (warp_idx < kNumDispatchWarps) {
           auto &tile = staged[i];
           tile.index = stage_idx;
           full_barriers[stage_idx]->wait(phase);
+          if constexpr (kUseInterleavedScheduler) {
+            if (k_block_idx == 0 && i == 0) interleaved_scheduler.release_task_info(lane_idx);
+          }
 #pragma unroll
-          for (int r = 0; r < 2; ++r)
-            tile.scale[r] = ptx::ld_shared(smem_sfa[stage_idx] + col_idx * 2 + r);
+          for (int r = 0; r < 2; ++r) {
+            if constexpr (kLocalMaxRows == 8) {
+              tile.scale[r] = ptx::ld_shared(smem_sfa[stage_idx] + col_idx * 2 + r);
+            } else {
+              tile.scale[r] = (col_idx * 2 + r < valid_m)
+                                  ? ptx::ld_shared(smem_sfa[stage_idx] + col_idx * 2 + r)
+                                  : 0.f;
+            }
+          }
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             decode_rs_half(stage_idx, h, tile.fragment[h]);
@@ -1546,12 +1558,20 @@ if (warp_idx < kNumDispatchWarps) {
             } else {
               run_swap_ab_l1.template operator()<32>();
             }
+          } else if constexpr (BLOCK_M == 64) {
+            if (valid_m <= 16) {
+              run_swap_ab_l1.template operator()<16>();
+            } else if (valid_m <= 32) {
+              run_swap_ab_l1.template operator()<32>();
+            } else {
+              run_swap_ab_l1.template operator()<64>();
+            }
           } else {
             // A tile with no arm here never runs the mainloop,
             // so nothing releases the stage and the loader
             // hangs. Fail at compile time instead.
             FI_MEGAMOE_STATIC_ASSERT(
-                BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 24 || BLOCK_M == 32,
+                BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 24 || BLOCK_M == 32 || BLOCK_M == 64,
                 "swapAB tile has no N_SWAP arm");
           }
         } else {
@@ -1716,12 +1736,20 @@ if (warp_idx < kNumDispatchWarps) {
             } else {
               run_swap_ab_l2.template operator()<32>();
             }
+          } else if constexpr (BLOCK_M == 64) {
+            if (valid_m <= 16) {
+              run_swap_ab_l2.template operator()<16>();
+            } else if (valid_m <= 32) {
+              run_swap_ab_l2.template operator()<32>();
+            } else {
+              run_swap_ab_l2.template operator()<64>();
+            }
           } else {
             // A tile with no arm here never runs the mainloop,
             // so nothing releases the stage and the loader
             // hangs. Fail at compile time instead.
             FI_MEGAMOE_STATIC_ASSERT(
-                BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 24 || BLOCK_M == 32,
+                BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 24 || BLOCK_M == 32 || BLOCK_M == 64,
                 "swapAB tile has no N_SWAP arm");
           }
         } else {
@@ -1869,6 +1897,34 @@ if (warp_idx < kNumDispatchWarps) {
   // dispatch may now safely clean workspace state.
   ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
+  if constexpr (kPrepareInput && kNumRanks == 8 && BLOCK_M == 8) {
+    if (epilogue_thread_idx == 0) cudaTriggerProgrammaticLaunchCompletion();
+    // Spread small-row combine across up to 64 SMs (64 threads/SM = 2 warps = 1 KB/SM)
+    // instead of running all rows through CTA 0 alone in combine.inl.
+    constexpr uint32_t combineLanes = 64;
+    if (epilogue_thread_idx < combineLanes) {
+      for (uint32_t vec = sm_idx * combineLanes + epilogue_thread_idx;
+           vec < num_tokens * (kHidden / 8); vec += kNumSMs * combineLanes) {
+        const uint32_t row = vec / (kHidden / 8);
+        const uint32_t col = vec % (kHidden / 8);
+        float2 sums[4] = {};
+#pragma unroll
+        for (uint32_t s = 0; s < kNumTopk; ++s) {
+          if (__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + row * kNumTopk + s) < 0) continue;
+          uint4 v = combine_token_buffer.get_rank_buffer(s).get_data_buffer(row).get_base_ptr<uint4>()[col];
+          const auto* pairs = reinterpret_cast<const nv_bfloat162*>(&v);
+#pragma unroll
+          for (uint32_t i = 0; i < 4; ++i) ptx::accumulate(sums[i], pairs[i]);
+        }
+        uint4 result;
+        auto* pairs = reinterpret_cast<nv_bfloat162*>(&result);
+#pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) pairs[i] = __float22bfloat162_rn(sums[i]);
+        static_cast<uint4*>(y)[vec] = result;
+      }
+    }
+    return;
+  } else {
 // A wide EP rank divides each output row across four independent combine warps.
 constexpr uint32_t kCombineStripes = kWideEpVerify ? 4 : 1;
 
@@ -1877,6 +1933,7 @@ constexpr uint32_t kCombineStripes = kWideEpVerify ? 4 : 1;
 #include <flashinfer/megamoe/detail/combine_config.inl>
 #include <flashinfer/megamoe/detail/combine.inl>
   // clang-format on
+  }
 }
 #else
 if (blockIdx.x == 0 and threadIdx.x == 0)

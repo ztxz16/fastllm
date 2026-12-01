@@ -291,8 +291,9 @@ template<int Rows, int ScaleStride> struct PrepareVerificationInput {
 template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
     static constexpr int LE = E / R;
     static constexpr int PREFILL_CAP = E == 128 ? 256 : MAIN_PREFILL_CAP;
+    static constexpr bool kLanePacked = (R == 1 || R == 8);
     static constexpr int DecodeBlock = R == 8 ? 32 : 24;
-    static constexpr int DecodeStages = R == 4 ? 4 : 3;
+    static constexpr int DecodeStages = R == 8 ? 6 : 4;
     using Buffers = fm::layout::MegaMoEBuffers;
     template<int CAP> struct Plan {
         static constexpr int POOL = R == 1 ? kFastllmMxfp4LocalMaxRows * K * 8 : fm::layout::get_num_max_pool_tokens(R, CAP, K, LE);
@@ -314,8 +315,8 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
             } else {
                 return &fm::sm90_mxfp4_mega_moe_fused_impl<EP_CTAS, R, H, I, E, K, CAP,
                     EPW, BM, 256, POOL, SFPOOL, STAGES,
-                    cute::numeric_limits<float>::infinity(), true, SWAP, SWAP, true, R != 1 && !std::is_same_v<Prologue, PrepareEpSource>,
-                    RS, false, LocalRows, Grouped, R == 1, Prologue>;
+                    cute::numeric_limits<float>::infinity(), true, SWAP, SWAP && BM <= 32, true, R != 1 && !std::is_same_v<Prologue, PrepareEpSource>,
+                    RS, false, LocalRows, Grouped, kLanePacked, Prologue>;
             }
         }
     };
@@ -429,7 +430,7 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
             gs[leg * LE + e] = std::ldexp(1.0f, -shift);
             size_t packedBytes = leg ? downBytes : gateBytes;
             auto *dst = (uint8_t *)(leg ? l->down.p : l->gate.p) + e * packedBytes;
-            pack<R == 1><<<(packedBytes + 255) / 256, 256, 0, cudaStreamPerThread>>>(src, dst, n, k, shift, !leg);
+            pack<kLanePacked><<<(packedBytes + 255) / 256, 256, 0, cudaStreamPerThread>>>(src, dst, n, k, shift, !leg);
             check(cudaGetLastError());
         }
         check(cudaMemcpyAsync(l->globals.p, gs.data(), gs.size() * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -445,13 +446,13 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
                                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
                 check(cudaFuncSetAttribute(Decode::template kernel<64, 3, false, false, 0, false, PrepareEpVerify<128>>(),
                                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
-                check(cudaFuncSetAttribute(Decode::template kernel<32,3,true,false,0,false,PrepareEpRows<16>>(),
+                check(cudaFuncSetAttribute(Decode::template kernel<DecodeBlock, DecodeStages, true, R == 8, 0, false, PrepareEpRows<16>>(),
                                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
-                check(cudaFuncSetAttribute(Decode::template kernel<32,3,true,false,0,false,PrepareEpRows<32>>(),
+                check(cudaFuncSetAttribute(Decode::template kernel<DecodeBlock, DecodeStages, true, R == 8, 0, false, PrepareEpRows<32>>(),
                                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
-                check(cudaFuncSetAttribute(Decode::template kernel<8,4,true,true,0,false,PrepareEpRows<8>>(),
+                check(cudaFuncSetAttribute(Decode::template kernel<8,8,true,true,0,false,PrepareEpRows<8>>(),
                                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
-                check(cudaFuncSetAttribute(Decode::template kernel<8,4,true,true,0,false,PrepareEpSource>(),
+                check(cudaFuncSetAttribute(Decode::template kernel<8,8,true,true,0,false,PrepareEpSource>(),
                                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
             }
             check(cudaFuncSetAttribute(Decode::template kernel<8, 8, true, true>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
@@ -461,11 +462,11 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
             if constexpr (R == 4)
                 prepareDescriptors<PREFILL_CAP>(l->prefillDescriptors[1], prefill, 24);
             prepareDescriptors<PREFILL_CAP>(l->prefillDescriptors[2], prefill, 64);
-            check(cudaFuncSetAttribute(Decode::template kernel<DecodeBlock, DecodeStages, true, false>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
-            check(cudaFuncSetAttribute(Decode::template kernel<64, 3, false, false>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+            check(cudaFuncSetAttribute(Decode::template kernel<DecodeBlock, DecodeStages, true, R == 8>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+            check(cudaFuncSetAttribute(Decode::template kernel<64, R == 8 ? 6 : 3, R == 8, R == 8>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
             if constexpr (R == 4)
                 check(cudaFuncSetAttribute(Prefill::template kernel<24, 3, true, false>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
-            check(cudaFuncSetAttribute(Prefill::template kernel<64, 3, false, false>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+            check(cudaFuncSetAttribute(Prefill::template kernel<64, R == 8 ? 6 : 3, R == 8, R == 8>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
         }
         return l.release();
     }
@@ -504,15 +505,15 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
             void *dst = stage ? static_cast<char *>(l.workspace) + off : y;
             PrepareEpSource source{rows ? static_cast<const __nv_bfloat16 *>(x) : nullptr, idx, scores, live, static_cast<const uint8_t *>(l.expertMap.p)};
             if (commonRows == 1)
-                launch<CAP, 8, 4, true, true, 0, false, PrepareEpSource>(l, dst, 1, 0, source);
+                launch<CAP, 8, 8, true, true, 0, false, PrepareEpSource>(l, dst, 1, 0, source);
             else if (commonRows <= 8)
-                launch<CAP, 8, 4, true, true, 0, false, PrepareEpRows<8>>(l, dst, commonRows, 0,
+                launch<CAP, 8, 8, true, true, 0, false, PrepareEpRows<8>>(l, dst, commonRows, 0,
                     PrepareEpRows<8>{source, static_cast<unsigned>(rows)});
             else if (commonRows <= 16)
-                launch<CAP, DecodeBlock, DecodeStages, true, false, 0, false, PrepareEpRows<16>>(l, dst, commonRows, 1,
+                launch<CAP, DecodeBlock, DecodeStages, true, R == 8, 0, false, PrepareEpRows<16>>(l, dst, commonRows, 1,
                     PrepareEpRows<16>{source, static_cast<unsigned>(rows)});
             else if (commonRows <= 32)
-                launch<CAP, DecodeBlock, DecodeStages, true, false, 0, false, PrepareEpRows<32>>(l, dst, commonRows, 1,
+                launch<CAP, DecodeBlock, DecodeStages, true, R == 8, 0, false, PrepareEpRows<32>>(l, dst, commonRows, 1,
                     PrepareEpRows<32>{source, static_cast<unsigned>(rows)});
             else if (commonRows <= 64)
                 launch<CAP, 64, 3, false, false, 0, false, PrepareEpVerify<64>>(l, dst, commonRows, 2,
@@ -568,12 +569,12 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
         } else if constexpr (CAP == DECODE_CAP) {
             // The cutoff is 24 routed rows per expert for both EP4 and EP8.
             if (commonRows <= 16) launch<CAP, 8, 8, true, true>(l, dst, commonRows, 0);
-            else if (routedRows <= 24 * E) launch<CAP, DecodeBlock, DecodeStages, true, false>(l, dst, commonRows, 1);
-            else launch<CAP, 64, 3, false, false>(l, dst, commonRows, 2);
+            else if (routedRows <= 24 * E) launch<CAP, DecodeBlock, DecodeStages, true, R == 8>(l, dst, commonRows, 1);
+            else launch<CAP, 64, R == 8 ? 6 : 3, R == 8, R == 8>(l, dst, commonRows, 2);
         } else if constexpr (R == 4) {
             if (routedRows <= 24 * E) launch<CAP, 24, 3, true, false>(l, dst, commonRows, 1);
             else launch<CAP, 64, 3, false, false>(l, dst, commonRows, 2);
-        } else launch<CAP, 64, 3, false, false>(l, dst, commonRows, 2);
+        } else launch<CAP, 64, R == 8 ? 6 : 3, R == 8, R == 8>(l, dst, commonRows, 2);
         check(cudaGetLastError());
         if (rows && dst != y) check(cudaMemcpyAsync(y, dst,
             (size_t)rows * H * 2, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
