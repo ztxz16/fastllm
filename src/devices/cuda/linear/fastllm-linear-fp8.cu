@@ -28,6 +28,7 @@
 #include "fastllm-native-lowbit-prefill.cuh"
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 #include "../fastllm-hybrid-prefill.cuh"
+#include "../fastllm-gguf-dequant.cuh"
 #ifndef USE_ROCM
 #include "../fastllm-mxfp4-math.cuh"
 #endif
@@ -369,20 +370,91 @@ __global__ void FastllmQuantizeLinearWeightNVFP4Block16Kernel(
     }
 }
 
+// GGUF loaders describe packed rows with ggml byte strides. Data::strides
+// can contain only the trailing 1 even for a contiguous vocabulary matrix.
+static to_fp16_cuda_t FastllmGgufDraftDequant(const fastllm::Data &input) {
+    const auto *t = static_cast<const ggml_tensor *>(input.ggmlTensor);
+    if (!t || input.ggmlType < 0 || input.ggmlType >= GGML_TYPE_COUNT ||
+        t->type != input.ggmlType || t->ne[0] != input.dims[1] ||
+        t->ne[1] != input.dims[0] || t->ne[2] != 1 || t->ne[3] != 1) return nullptr;
+    auto dequant = ggml_get_to_fp16_cuda(t->type);
+    if (!dequant || t->ne[0] % ggml_blck_size(t->type) ||
+        t->ne[1] % FastllmGGUFDequantRowGroup(t->type) ||
+        t->nb[0] != ggml_type_size(t->type) ||
+        t->nb[1] != ggml_row_size(t->type, t->ne[0]) ||
+        t->nb[1] * t->ne[1] != input.GetBytes()) return nullptr;
+    return dequant;
+}
+
+static cudaError_t FastllmQuantizeGgufDraftHead(const fastllm::Data &input,
+        to_fp16_cuda_t dequant, uint8_t *output, unsigned int *maximumScaleBits,
+        const std::vector<int> &selectedRows, int maxGrid) {
+    const auto *t = static_cast<const ggml_tensor *>(input.ggmlTensor);
+    const int rows = input.dims[0], columns = input.dims[1], blocksPerRow = columns / 16;
+    const size_t packedRowBytes = size_t(blocksPerRow) * (8 + sizeof(float));
+    const size_t halfRowBytes = size_t(columns) * sizeof(half);
+    const int group = FastllmGGUFDequantRowGroup(t->type);
+    // A full head writes directly to its final allocation. A shortlist also
+    // stages packed rows so repeated/reordered IDs share the full tensor scale.
+    const size_t scratchPerRow = halfRowBytes + (selectedRows.empty() ? 0 : packedRowBytes);
+    const int chunkRows = std::min(rows, std::max(group,
+        int((8U << 20) / scratchPerRow) / group * group));
+    std::vector<std::vector<int>> destinations;
+    if (!selectedRows.empty()) {
+        destinations.resize(1 + (rows - 1) / chunkRows);
+        for (int i = 0; i < int(selectedRows.size()); ++i)
+            destinations[selectedRows[i] / chunkRows].push_back(i);
+    }
+    uint8_t *scratch = nullptr;
+    cudaError_t state = cudaMalloc(&scratch, size_t(chunkRows) * scratchPerRow);
+    if (state != cudaSuccess) return state;
+    auto *decoded = reinterpret_cast<half *>(scratch);
+    for (int start = 0; start < rows && state == cudaSuccess;) {
+        const int count = std::min(rows - start, chunkRows);
+        const int blocks = count * blocksPerRow;
+        uint8_t *packed = selectedRows.empty() ? output + size_t(start) * packedRowBytes
+                                               : scratch + size_t(chunkRows) * halfRowBytes;
+        dequant(static_cast<const uint8_t *>(input.cudaData) + size_t(start) * t->nb[1],
+                decoded, count, columns, cudaStreamPerThread);
+        state = cudaGetLastError();
+        if (state != cudaSuccess) break;
+        FastllmQuantizeLinearWeightNVFP4Block16Kernel<<<std::min(blocks, maxGrid), 256, 0, cudaStreamPerThread>>>(
+            decoded, packed, maximumScaleBits, columns, int(packedRowBytes), blocksPerRow, blocks);
+        state = cudaGetLastError();
+        if (!selectedRows.empty() && state == cudaSuccess) {
+            const auto &ids = destinations[start / chunkRows];
+            std::vector<void *> dst;
+            std::vector<const void *> src;
+            std::vector<size_t> sizes(ids.size(), packedRowBytes);
+            for (int i : ids) {
+                dst.push_back(output + size_t(i) * packedRowBytes);
+                src.push_back(packed + size_t(selectedRows[i] - start) * packedRowBytes);
+            }
+            if (!FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                    dst.data(), src.data(), sizes.data(), int(ids.size())))
+                state = cudaErrorUnknown;
+        }
+        start += count;
+    }
+    const cudaError_t freed = cudaFree(scratch);
+    return state == cudaSuccess ? freed : state;
+}
+
 bool FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(
         const fastllm::Data &input, fastllm::Data &output,
         const std::vector<int> &selectedRows) {
     const bool int4Input = input.dataType == fastllm::DataType::INT4 ||
         input.dataType == fastllm::DataType::INT4_NOZERO ||
         input.dataType == fastllm::DataType::INT4_GROUP;
+    const bool ggufInput = input.dataType == fastllm::DataType::DATA_GGUF_FORMAT;
     if (input.dataDevice != fastllm::DataDevice::CUDA ||
         input.cudaData == nullptr || input.dims.size() != 2 ||
         input.dims[0] <= 0 || input.dims[1] <= 0 ||
         input.dims[1] % 16 != 0 ||
-        input.strides.size() != 2 || input.strides[1] != 1 ||
-        input.strides[0] != (uint64_t)input.dims[1] ||
+        (!ggufInput && (input.strides.size() != 2 || input.strides[1] != 1 ||
+                       input.strides[0] != (uint64_t)input.dims[1])) ||
         input.IsRepacked || input.multiDeviceData ||
-        (!int4Input && input.dataType != fastllm::DataType::FLOAT16 &&
+        (!ggufInput && !int4Input && input.dataType != fastllm::DataType::FLOAT16 &&
          input.dataType != fastllm::DataType::BFLOAT16 &&
          !(input.dataType == fastllm::DataType::FP8_E4M3 &&
            input.blockK == 1 && input.blockM >= input.dims[1] &&
@@ -391,6 +463,8 @@ bool FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(
         return false;
     }
 
+    const auto dequant = ggufInput ? FastllmGgufDraftDequant(input) : nullptr;
+    if (ggufInput && !dequant) return false;
     if (selectedRows.size() > size_t(input.dims[0])) return false;
     for (int row : selectedRows) {
         if (row < 0 || row >= input.dims[0]) return false;
@@ -439,7 +513,7 @@ bool FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(
         int *ptr = nullptr;
         ~RowIdsAllocation() { if (ptr) cudaFree(ptr); }
     } rowIds;
-    if (!selectedRows.empty() &&
+    if (!ggufInput && !selectedRows.empty() &&
         (cudaMalloc(reinterpret_cast<void **>(&rowIds.ptr), selectedRows.size() * sizeof(int)) != cudaSuccess ||
          cudaMemcpy(rowIds.ptr, selectedRows.data(), selectedRows.size() * sizeof(int),
                     cudaMemcpyHostToDevice) != cudaSuccess)) {
@@ -483,7 +557,10 @@ bool FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(
     const int totalBlocks = rows * blocksPerRow;
     cudaDeviceProp properties;
     state = cudaGetDeviceProperties(&properties, device);
-    if (state == cudaSuccess) {
+    if (state == cudaSuccess && ggufInput) {
+        state = FastllmQuantizeGgufDraftHead(input, dequant, static_cast<uint8_t *>(output.cudaData),
+                deviceMaximumScaleBits, selectedRows, properties.multiProcessorCount * 8);
+    } else if (state == cudaSuccess) {
         auto launchQuantization = [&](int count, uint8_t *destination, const int *indices) {
             const int grid = std::max(1, std::min(count, properties.multiProcessorCount * 8));
             if (int4Input) {

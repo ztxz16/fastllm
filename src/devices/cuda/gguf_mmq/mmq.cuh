@@ -161,6 +161,11 @@ static constexpr int get_mmq_y_host(const int cc) {
     return cc >= CC_OFFSET_AMD ? (cc == CC_RDNA1 ? 64 : 128) : (cc >= CC_VOLTA ? 128 : 64);
 }
 
+// Direct tiles accumulate all K blocks in order; stream-K changes the reduction tree.
+static constexpr bool blackwell_direct_tiles(int cc, int64_t tiles) {
+    return cc >= 1200 && tiles >= 1000;
+}
+
 static constexpr __device__ int get_mmq_y_device() {
 #if defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)
 #if defined(RDNA1)
@@ -1933,7 +1938,7 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_dp4a(
     }
 }
 
-template <int mmq_x, int mmq_y, int nwarps>
+template <int mmq_x, int mmq_y, int nwarps, bool apply_block_scale = true>
 static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int & k00) {
 #ifdef INT8_MMA_AVAILABLE
@@ -2032,7 +2037,9 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(
         for (int n = 0; n < ntx; ++n) {
 #pragma unroll
             for (int l = 0; l < mma_C::ne; ++l) {
-                sum[(j0/mma_C::J + n)*mma_C::ne + l] += tmp[n][l]*dA[n][l/2];
+                const int index = (j0/mma_C::J + n)*mma_C::ne + l;
+                if constexpr (apply_block_scale) sum[index] += tmp[n][l]*dA[n][l/2];
+                else sum[index] = tmp[n][l];
             }
         }
     }

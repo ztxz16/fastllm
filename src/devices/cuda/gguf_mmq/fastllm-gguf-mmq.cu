@@ -450,9 +450,116 @@ static bool matmul(const InputType *input, const void *weight, OutputType *outpu
     return matmul_shared(input, &weight, &output, &type, &output_cols, 1, rows, cols, stream);
 }
 
-
+// One CTA handles sixteen output channels and eight verifier rows. Its two warps
+// decode adjacent K blocks. Fold the two 128-element dots from each block in
+// the same order as ordinary MMQ, including its final FP16 rounding.
+static __global__ void q6_verify_logits(const char *weight, const block_q8_1_mmq *input,
+                                        float *output, int blocks, int channels) {
+#if defined(INT8_MMA_AVAILABLE)
+    using Fragment = mma_int_C_I16J8;
+    constexpr int warps = 2;
+    __shared__ int tiles[warps][16 * MMQ_MMA_TILE_X_K_Q6_K];
+    __shared__ float dots[warps][2][Fragment::ne][WARP_SIZE];
+    const int lane = threadIdx.x, warp = threadIdx.z;
+    const int stride = blocks * sizeof(block_q6_K);
+    weight += size_t(blockIdx.x) * 16 * stride;
+    float sum[Fragment::ne / warps] = {};
+    for (int first = 0; first < blocks; first += warps) {
+        const int block = first + warp;
+        if (block < blocks) {
+            load_tiles_q6_K<16, 1, false>(weight, tiles[warp], block, 15, stride);
+            __syncwarp();
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                float values[Fragment::ne];
+                const auto *q = reinterpret_cast<const int *>(input + (block * 2 + h) * 8);
+                vec_dot_q6_K_q8_1_mma<8, 16, 1, false>(tiles[warp], q, values, h * WARP_SIZE);
+                #pragma unroll
+                for (int j = 0; j < Fragment::ne; ++j) dots[warp][h][j][lane] = values[j];
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < Fragment::ne / warps; ++j) {
+            const int element = warp + j * warps;
+            const int offset = Fragment::get_i(element) * MMQ_MMA_TILE_X_K_Q6_K + 2 * WARP_SIZE;
+            #pragma unroll
+            for (int w = 0; w < warps; ++w) {
+                if (first + w >= blocks) continue;
+                const float scale = __int_as_float(tiles[w][offset]);
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) sum[j] = __fmaf_rn(dots[w][h][element][lane], scale, sum[j]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int j = 0; j < Fragment::ne / warps; ++j) {
+        const int element = warp + j * warps;
+        output[size_t(Fragment::get_j(element)) * channels + blockIdx.x * 16 + Fragment::get_i(element)] =
+            __half2float(__float2half_rn(sum[j]));
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
 
 } // namespace fastllm_gguf_mmq
+
+bool FastllmCudaTryGGUFRoundedLogits(const fastllm::Data &input, const fastllm::Data &weight,
+                                    const fastllm::Data &bias, fastllm::Data &output) {
+    using namespace fastllm;
+    using namespace fastllm_gguf_mmq;
+    if (weight.dataType != DATA_GGUF_FORMAT || weight.ggmlType != GGML_TYPE_Q6_K ||
+        weight.forceGGUFFp32Dequant || weight.dims.size() != 2 || !bias.dims.empty() ||
+        input.dataType != FLOAT16 || input.dims.empty() || input.dims.size() != input.strides.size() ||
+        output.dataType != FLOAT32 || output.isFake || output.cudaDataBorrowed || output.multiDeviceData ||
+        output.isPagedKVCache || !output.expansionDims.empty() || &output == &input || &output == &weight)
+        return false;
+    const int columns = weight.dims[1], channels = weight.dims[0];
+    if (columns < 256 || columns % 256 || channels <= 0 || channels % 16 ||
+        !blackwell_direct_tiles(1200, 1 + (channels - 1) / get_mmq_y_host(1200)) ||
+        input.dims.back() != columns || input.Count(0) != size_t(8) * columns ||
+        FastllmCudaGetLinearExactBatchThreshold() > 8 || FastllmCudaRuntimeArch() != 120) return false;
+    uint64_t stride = 1;
+    for (int i = int(input.dims.size()) - 1; i >= 0; --i) {
+        if (input.dims[i] <= 0 || input.strides[i] != stride) return false;
+        stride *= input.dims[i];
+    }
+    const int device = FastllmCudaGetDevice();
+    auto local = [device](const Data &data) {
+        return data.cudaData && data.dataDevice == DataDevice::CUDA && !data.multiDeviceData &&
+               data.dataDeviceIds.size() == 1 && data.dataDeviceIds.front() == device;
+    };
+    if (!local(input) || !local(weight) || output.cpuData || (output.cudaData && !local(output))) return false;
+    // An older PTX image can be JIT-compiled on Blackwell without containing INT8 MMA.
+    static thread_local std::unordered_map<int, bool> available;
+    auto it = available.find(device);
+    if (it == available.end()) {
+        cudaFuncAttributes attributes{};
+        const auto status = cudaFuncGetAttributes(&attributes, q6_verify_logits);
+        if (status != cudaSuccess) cudaGetLastError();
+        it = available.emplace(device, status == cudaSuccess && attributes.ptxVersion >= 75).first;
+    }
+    if (!it->second) return false;
+    auto shape = input.dims;
+    shape.back() = channels;
+    if (output.cudaData && output.dims != shape) return false;
+    block_q8_1_mmq *packed = nullptr;
+    const size_t bytes = size_t(columns / 128) * 8 * sizeof(*packed);
+    if (FastllmCudaTryMalloc(reinterpret_cast<void **>(&packed), bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+    output.dataDevice = DataDevice::CUDA;
+    output.dataDeviceIds = input.dataDeviceIds;
+    output.Resize(shape);
+    output.Allocate(false);
+    launch_quantize<false>(GGML_TYPE_Q6_K, static_cast<const half *>(input.cudaData), packed, 8,
+                           columns, columns, cudaStreamPerThread, false);
+    q6_verify_logits<<<channels / 16, dim3(32, 1, 2), 0, cudaStreamPerThread>>>(
+        static_cast<const char *>(weight.cudaData), packed, static_cast<float *>(output.cudaData), columns / 256, channels);
+    CUDA_CHECK(cudaGetLastError());
+    FastllmCudaFree(packed);
+    return true;
+}
 
 bool FastllmCudaTryQ8ProjectionForBF16(const float *input, const void *weight, float *output,
                                       void *scratch, int rows, int columns, int outputs) {

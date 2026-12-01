@@ -1729,7 +1729,8 @@ bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &we
 bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
     const fastllm::Data &input, fastllm::Data &output);
 // Requires dense, unrepacked weights on a single CUDA device.
-// Supports FP16/BF16, per-row FP8, and INT4/INT4_NOZERO/INT4_GROUP.
+// Supports FP16/BF16, per-row FP8, INT4/INT4_NOZERO/INT4_GROUP, and contiguous
+// GGUF weights with a CUDA FP16 decoder. GGUF conversion uses bounded staging.
 // INT4 uses FP16 dequantization semantics, with FP16 group metadata for INT4_GROUP.
 // Empty selection quantizes all rows; nonempty selection preserves its row order.
 bool FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(
