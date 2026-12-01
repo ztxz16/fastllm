@@ -2588,11 +2588,11 @@ __global__ void FastllmAddKernel(half* a, half *b, half v, int len) {
     }
 }
 
-__global__ void FastllmCopyKernel(uint8_t* a, uint8_t *b, uint64_t len) {
-    uint64_t idx = (uint64_t)threadIdx.x + (uint64_t)blockIdx.x * blockDim.x;
-    if (idx < len) {
-        b[idx] = a[idx];
-    }
+template <typename T>
+__global__ void FastllmCopyKernel(const T *src, T *dst, uint64_t count) {
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride)
+        dst[i] = src[i];
 }
 
 __global__ void FastllmMulKernel(float* a, float *b, float v, int len) {
@@ -6997,33 +6997,57 @@ bool FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
 }
 
 namespace {
-struct BatchCopy2DParams {
-    const uint8_t *src[64];
-    uint8_t *dst[64];
-    size_t srcPitch[64], dstPitch[64], width[64], height[64];
+template<int Capacity> struct BatchCopy2DParams {
+    const uint8_t *src[Capacity];
+    uint8_t *dst[Capacity];
+    size_t srcPitch[Capacity], dstPitch[Capacity], width[Capacity], height[Capacity];
 };
-__global__ void BatchCopy2DKernel(BatchCopy2DParams p) {
+static_assert(sizeof(BatchCopy2DParams<64>) <= 4096);
+template<int Capacity>
+__global__ void BatchCopy2DKernel(
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12010 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+        const __grid_constant__
+#endif
+        BatchCopy2DParams<Capacity> p) {
     const int i = blockIdx.x / 8;
     const size_t start = size_t(blockIdx.x % 8) * blockDim.x + threadIdx.x;
-    const bool vectorized = ((uintptr_t(p.src[i]) | uintptr_t(p.dst[i]) |
-                              p.srcPitch[i] | p.dstPitch[i] | p.width[i]) & 15) == 0;
-    const size_t unit = vectorized ? 16 : 1, columns = p.width[i] / unit;
-    for (size_t at = start; at < columns * p.height[i]; at += 8 * blockDim.x) {
-        const size_t row = at / columns, column = at % columns;
-        const auto *src = p.src[i] + row * p.srcPitch[i] + column * unit;
-        auto *dst = p.dst[i] + row * p.dstPitch[i] + column * unit;
-        if (vectorized) *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(src);
-        else *dst = *src;
+    const size_t stride = 8 * blockDim.x;
+    const uint8_t *srcBase = p.src[i];
+    uint8_t *dstBase = p.dst[i];
+    const size_t srcPitch = p.srcPitch[i], dstPitch = p.dstPitch[i], width = p.width[i], height = p.height[i];
+    const bool vectorized = ((uintptr_t(srcBase) | uintptr_t(dstBase) | srcPitch | dstPitch | width) & 15) == 0;
+    if (vectorized) {
+        const size_t cols = width >> 4;
+        if (cols >= stride) {
+            for (size_t row = 0; row < height; ++row) {
+                const auto *srow = reinterpret_cast<const uint4 *>(srcBase + row * srcPitch);
+                auto *drow = reinterpret_cast<uint4 *>(dstBase + row * dstPitch);
+                for (size_t col = start; col < cols; col += stride)
+                    drow[col] = srow[col];
+            }
+        } else {
+            const size_t total = cols * height;
+            for (size_t at = start; at < total; at += stride) {
+                const size_t row = at / cols, col = at - row * cols;
+                reinterpret_cast<uint4 *>(dstBase + row * dstPitch)[col] =
+                    reinterpret_cast<const uint4 *>(srcBase + row * srcPitch)[col];
+            }
+        }
+    } else {
+        const size_t total = width * height;
+        for (size_t at = start; at < total; at += stride) {
+            const size_t row = at / width, col = at - row * width;
+            dstBase[row * dstPitch + col] = srcBase[row * srcPitch + col];
+        }
     }
 }
-}
-bool FastllmCudaBatchCopy2DAsyncCurrentThread(
+template<int Capacity>
+bool LaunchBatchCopy2D(
         void *const *dsts, const void *const *srcs, const size_t *dstPitch,
         const size_t *srcPitch, const size_t *widths, const size_t *heights, int count) {
-    if (count < 0 || (count && (!dsts || !srcs || !dstPitch || !srcPitch || !widths || !heights))) return false;
-    for (int begin = 0; begin < count; begin += 64) {
-        BatchCopy2DParams p{};
-        const int n = std::min(64, count - begin);
+    for (int begin = 0; begin < count; begin += Capacity) {
+        BatchCopy2DParams<Capacity> p{};
+        const int n = std::min(Capacity, count - begin);
         for (int j = 0; j < n; ++j) {
             const int i = begin + j;
             if (!srcs[i] || !dsts[i] || !widths[i] || widths[i] > srcPitch[i] || widths[i] > dstPitch[i] ||
@@ -7036,6 +7060,19 @@ bool FastllmCudaBatchCopy2DAsyncCurrentThread(
         if (cudaGetLastError() != cudaSuccess) return false;
     }
     return true;
+}
+}
+bool FastllmCudaBatchCopy2DAsyncCurrentThread(
+        void *const *dsts, const void *const *srcs, const size_t *dstPitch,
+        const size_t *srcPitch, const size_t *widths, const size_t *heights, int count) {
+    if (count < 0 || (count && (!dsts || !srcs || !dstPitch || !srcPitch || !widths || !heights))) return false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12010 && !defined(FASTLLM_CUDA_LEGACY_ONLY) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    static_assert(sizeof(BatchCopy2DParams<256>) <= 32764);
+    if (count > 64 && FastllmCudaRuntimeArch() >= 90)
+        return LaunchBatchCopy2D<256>(dsts, srcs, dstPitch, srcPitch, widths, heights, count);
+#endif
+    return LaunchBatchCopy2D<64>(dsts, srcs, dstPitch, srcPitch, widths, heights, count);
 }
 
 namespace {
@@ -8073,7 +8110,15 @@ bool FastllmCudaCopy(const fastllm::Data &input, fastllm::Data &output) {
     uint8_t *cudaOutput = (uint8_t *) FastllmCudaPrepareOutput(output);
     int threadPerBlock = 256;
 
-    FastllmCopyKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, len);
+    if (len >= 256 && (((uintptr_t)cudaInput | (uintptr_t)cudaOutput | len) & 15) == 0) {
+        const uint64_t vecCount = len >> 4;
+        const uint64_t blocks = std::min<uint64_t>((vecCount + threadPerBlock - 1) / threadPerBlock, 65535);
+        FastllmCopyKernel <<< (unsigned)blocks, threadPerBlock >>>(
+            (const uint4 *)cudaInput, (uint4 *)cudaOutput, vecCount);
+    } else {
+        const auto blocks = std::min<uint64_t>((len - 1) / threadPerBlock + 1, 65535);
+        FastllmCopyKernel<<<blocks, threadPerBlock>>>(cudaInput, cudaOutput, len);
+    }
 
     FastllmCudaFinishInput(input, cudaInput);
     FastllmCudaFinishOutput(output, cudaOutput);
