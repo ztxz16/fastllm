@@ -254,6 +254,9 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         std::vector<size_t> localOffsets(attentionDP);
         std::vector<std::pair<Data *, Data *>> roots;
         roots.reserve(block_cnt);
+        std::vector<int> validateExisting;
+        const bool deferValidate = batch && !sparseKv && sequences >= 32;
+        if (deferValidate) validateExisting.reserve(sequences);
         bool sameRows = state.transfer && state.rows.Rows() == total;
         int offset = 0;
         for (int seq = 0; seq < sequences; ++seq) {
@@ -269,9 +272,19 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                 group = AllocatePrefillGroup();
             }
             auto &local = state.groups[group];
-            if (!retained.empty() && (seq >= liveRows || retained[seq] >= 0)) {
+            const bool reuse = !retained.empty() && (seq >= liveRows || retained[seq] >= 0);
+            // Only fully initialized roots can be validated concurrently. A partially
+            // initialized cache must be completed on the caller before sharing its views.
+            auto initialized = [&] {
+                auto begin = batch->kv.begin() + (size_t)seq * block_cnt;
+                return std::all_of(begin, begin + block_cnt, [](const auto &kv) {
+                    return kv.first->multiDeviceData && kv.second->multiDeviceData;
+                });
+            };
+            if (reuse || (deferValidate && first.multiDeviceData && initialized())) {
                 auto begin = batch->kv.begin() + (size_t)seq * block_cnt;
                 local.kv.insert(local.kv.end(), begin, begin + block_cnt);
+                if (!reuse) validateExisting.push_back(seq);
             } else {
                 roots.clear();
                 for (int layer = 0; layer < block_cnt; ++layer) roots.emplace_back(&key(seq, layer), &value(seq, layer));
@@ -294,6 +307,19 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
             }
             localOffsets[group] += count;
             offset += count;
+        }
+        if (!validateExisting.empty()) {
+            ForSequenceRanges(tpWorkers, tpDevices, (int)validateExisting.size(), true, [&](int begin, int end) {
+                std::vector<std::pair<Data *, Data *>> seqRoots;
+                seqRoots.reserve(block_cnt);
+                for (int idx = begin; idx < end; ++idx) {
+                    const int seq = validateExisting[idx];
+                    seqRoots.clear();
+                    for (int layer = 0; layer < block_cnt; ++layer)
+                        seqRoots.emplace_back(&key(seq, layer), &value(seq, layer));
+                    InitAttentionParallelCache(seqRoots, sequenceOwners[seq]);
+                }
+            });
         }
         AssertInFastLLM(offset == total, "Naive attention DP row lengths do not match the input");
         if (!sameRows) {
@@ -568,12 +594,22 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
     bool ringVerify = verifying && tpSwaRingCache &&
         (batch ? std::all_of(batch->lengths.begin(), batch->lengths.end(),
             [](int count) { return count > 0 && count <= 8; }) : total > 0 && total <= 8);
-    for (int seq = 0; !state.servingPadded && ringVerify && seq < liveRows; ++seq)
-        for (int layer = 0; layer < block_cnt; ++layer) if (slidingLayers[layer])
-            for (const Data *root : {&key(seq, layer), &value(seq, layer)})
-                for (const auto &entry : root->multiDeviceDatas)
-                    ringVerify = ringVerify && entry.second->expansionDims.size() == 3 &&
-                        entry.second->expansionDims[1] >= window + (batch ? batch->lengths[seq] : total);
+    if (!state.servingPadded && ringVerify) {
+        std::atomic<bool> ringOk{true};
+        ForSequenceRanges(tpWorkers, tpDevices, liveRows, true, [&](int begin, int end) {
+            for (int seq = begin; seq < end && ringOk.load(std::memory_order_relaxed); ++seq)
+                for (int layer = 0; layer < block_cnt; ++layer)
+                    if (slidingLayers[layer])
+                        for (const Data *root : {&key(seq, layer), &value(seq, layer)})
+                            for (const auto &entry : root->multiDeviceDatas)
+                                if (entry.second->expansionDims.size() != 3 ||
+                                    entry.second->expansionDims[1] < window + (batch ? batch->lengths[seq] : total)) {
+                                    ringOk.store(false, std::memory_order_relaxed);
+                                    return;
+                                }
+        });
+        ringVerify = ringOk.load(std::memory_order_relaxed);
+    }
     if (verifying && tpSwaRingCache && !ringVerify)
         state.runtime.Run([&](int rank, int device) {
             for (int seq : state.groups[topology.AttentionOwner(rank)].sequenceIndices) {
@@ -592,6 +628,10 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         (batch->proposals->rows.empty() || !graphDecode || !tpDecodeState->captured))
         batch->proposals->materialize();
     auto forwardRank = [&](int rank, int device) {
+        struct ManagedCaptureScope {
+            bool previous = FastllmCudaGraphSetManagedCaptureOnly(true);
+            ~ManagedCaptureScope() { FastllmCudaGraphSetManagedCaptureOnly(previous); }
+        } managedCapture;
         if (graphDecode && state.servingPadded && tpDecodeState->captured && !tpServingState->preparing)
             state.transfer->PublishReplayRows(rank);
 #ifndef USE_ROCM
@@ -848,7 +888,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
     const bool deferredVerify = ownedVerify && graphDecode && ringVerify && !preparingVerify;
     const bool committedMetadata = deferredVerify || (!verifying && graphDecode && bindingsUnchanged &&
         state.plan.AdvanceMetadata(window));
-    if (!committedMetadata) ForSequenceRanges(tpWorkers, tpDevices, sequences, graphDecode || (pdPrefillOnly && !verifying), [&](int begin, int end) {
+    if (!committedMetadata) ForSequenceRanges(tpWorkers, tpDevices, sequences, true, [&](int begin, int end) {
         for (int seq = begin; seq < end; ++seq) {
             if (state.servingPadded && seq >= state.servingLiveRows) continue;
             if (!verifying && graphDecode && !retained.empty() && retained[seq] >= 0 &&

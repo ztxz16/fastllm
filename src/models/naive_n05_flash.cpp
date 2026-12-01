@@ -940,16 +940,19 @@ Data NaiveN05FlashModel::RunTarget(
     Data *prefillScores = tensorParallel && !tpPrefillScores.empty() ? &tpPrefillScores.at(tpRank) : nullptr;
     // Raw fused kernels require the TP path's prebound CUDA norm weights.
     // The generic path keeps the dispatcher that transfers weights on demand.
-    const bool fusePrefillNorm = tensorParallel && !decodeWorkspace && !verifying && length > 1;
+    const bool localVerifyRows = attentionParallel && AttentionTPSize() == 1 &&
+        tensorParallel && tpEp8MegaState && !decodeWorkspace && verifying && length > 1;
+    const bool fusePrefillNorm = tensorParallel && !decodeWorkspace && length > 1 &&
+        (!verifying || localVerifyRows);
     bool prefillNormReady = false, prefillResidualSharded = false;
     // Fully data-parallel attention can keep activations local through the
-    // consecutive MoE layers, including graph verification. Hybrid attention-TP
-    // and unsupported layer layouts retain the existing world-row path.
+    // consecutive MoE layers, including graph verification and eager verification.
+    // Hybrid attention-TP and unsupported layer layouts retain the world-row path.
     // Each owner keeps its real rows, including empty owners. The shared EP
     // arena and dispatch rounds use the maximum local row count on every rank.
     const bool localPrefillRows = attentionParallel && fusePrefillNorm && shardPrefillRouter;
     const bool localMoeRows = attentionParallel && AttentionTPSize() == 1 &&
-        tpEp8MegaState && (decodeWorkspace || localPrefillRows) && block_cnt > 1 && !moeLayers[0] &&
+        tpEp8MegaState && (decodeWorkspace || localPrefillRows || localVerifyRows) && block_cnt > 1 && !moeLayers[0] &&
         std::all_of(moeLayers.begin() + 1, moeLayers.end(), [](bool moe) { return moe; });
     const bool compactPrefillHead = localMoeRows && !decodeWorkspace && !verifying &&
         (!capture || !capture->collectHidden);
@@ -957,9 +960,10 @@ Data NaiveN05FlashModel::RunTarget(
     // KV owner joins a prefill batch.
     const bool stablePrefill = attentionParallel && attentionParallel->stablePrefillReduction &&
         !decodeWorkspace && !verifying && (batch ? !batchDecode : length > 1);
-    const bool canonicalPrefillRouter = localMoeRows && !decodeWorkspace && !stablePrefill &&
+    const bool canonicalPrefillRouter = localMoeRows && !decodeWorkspace && !verifying && !stablePrefill &&
         std::any_of(attentionParallel->rows.localToGlobal.begin(), attentionParallel->rows.localToGlobal.end(),
             [&](const auto &rows) { return rows.size() != attentionParallel->rows.localToGlobal.front().size(); });
+    const bool localVerifyNormHead = localMoeRows && localVerifyRows;
     int maxLocalRows = 0;
     int minLocalRows = 0;
     if (localMoeRows && !attentionParallel->rows.localToGlobal.empty()) {
@@ -2633,7 +2637,7 @@ Data NaiveN05FlashModel::RunTarget(
         }
         Data *mlpNormWeight = nullptr, *mlpNormOutput = nullptr;
         if ((decodeWorkspace && !(fusedHead && layer + 1 == block_cnt)) ||
-            (fusePrefillNorm && layer + 1 < block_cnt)) {
+            (fusePrefillNorm && (layer + 1 < block_cnt || localVerifyNormHead))) {
             const bool lastLayer = layer + 1 == block_cnt;
             const std::string name = lastLayer ? "model.norm.weight" :
                 "model.layers." + std::to_string(layer + 1) + ".input_layernorm.weight";
@@ -2760,7 +2764,9 @@ Data NaiveN05FlashModel::RunTarget(
                 num_experts_per_tok, norm_topk_prob, routed_scaling_factor, verifyTpPacked && !localMoe};
             // Every local EP source needs the same arena capacity, even an
             // empty DP group. FP32 router input is dead before MoE dispatch.
-            if (localMoe && !decodeWorkspace) reservePrefillArena();
+            const bool usePrefillEpArena = localMoe && !decodeWorkspace &&
+                !(localVerifyRows && maxLocalRows <= 512);
+            if (usePrefillEpArena) reservePrefillArena();
             if (!localMoe || length) {
                 Data routedInput;
                 const int first = shardRouter ? (int)((int64_t)length * tpRank / epRanks) : -1;
@@ -2864,7 +2870,7 @@ Data NaiveN05FlashModel::RunTarget(
                 if (!routedMoeReady) FastllmCudaRunMimoEp8MegaLocal(*tpEp8MegaState, tpRank, layer, normed,
                     expertIndex, expertScore, moeOutput, maxLocalRows,
                     decodeWorkspace ? (const int *)localDP->liveKeys.cudaData : nullptr,
-                    decodeWorkspace ? nullptr : &routerInput,
+                    usePrefillEpArena ? &routerInput : nullptr,
                     !decodeWorkspace && !verifying ? minLocalRows : 0,
                     graphVerify);
             } else if (tensorParallel && tpEp8MegaState) {
@@ -2954,7 +2960,7 @@ Data NaiveN05FlashModel::RunTarget(
         if (localMoe) {
             // The vocabulary head and draft feature consumers require world
             // order. No intermediate attention or MoE layer needs that gather.
-            if (layer + 1 == block_cnt && decodeWorkspace) {
+            if (layer + 1 == block_cnt && (decodeWorkspace || localVerifyNormHead)) {
                 buf.last.dataType = BFLOAT16; buf.last.UpdateUnitSize();
                 buf.last.Resize({1, inputIds.dims[1], embed_dim});
                 buf.last.ToDevice(CUDA, {gpu}, false); buf.last.Allocate(false);
@@ -2963,7 +2969,7 @@ Data NaiveN05FlashModel::RunTarget(
             // Feature capture needs every row. Ordinary prefill passes only
             // the last local row of each sequence to the vocabulary head.
             if ((captureHidden && !capture->packedOutput && !capture->peerFeatures) ||
-                (layer + 1 == block_cnt && !decodeWorkspace && !compactPrefillHead)) {
+                (layer + 1 == block_cnt && !decodeWorkspace && !compactPrefillHead && !localVerifyNormHead)) {
                 Data &world = collectIntoFeature ? buf.features[layer] : buf.hidden;
                 if (collectIntoFeature) {
                     world.dataType = buf.hidden.dataType;
@@ -3016,7 +3022,7 @@ Data NaiveN05FlashModel::RunTarget(
     if (isIntermediateChunkedPrefill) return Data();
     Data localLogits;
     Data &last = buf.last, &logits = decodeWorkspace ? buf.logits : localLogits;
-    if (!decodeWorkspace) {
+    if (!decodeWorkspace && !localVerifyNormHead) {
         if (verifying) Copy(hidden, last);
         else if (compactPrefillHead || batch) {
             const int sequences = batch ? batch->Size() : 1;
