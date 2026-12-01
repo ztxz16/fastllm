@@ -2005,6 +2005,24 @@ __global__ void FastllmCudaBF162FloatKernel(uint16_t* a, float *b, int len) {
     }
 }
 
+__global__ void FastllmCudaBF162FloatVec8Kernel(const uint4 *a, uint4 *b, int vecs) {
+    int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx < vecs) {
+        uint4 v = a[idx];
+        uint4 lo, hi;
+        lo.x = (v.x & 0xffffu) << 16;
+        lo.y = (v.x & 0xffff0000u);
+        lo.z = (v.y & 0xffffu) << 16;
+        lo.w = (v.y & 0xffff0000u);
+        hi.x = (v.z & 0xffffu) << 16;
+        hi.y = (v.z & 0xffff0000u);
+        hi.z = (v.w & 0xffffu) << 16;
+        hi.w = (v.w & 0xffff0000u);
+        b[idx * 2] = lo;
+        b[idx * 2 + 1] = hi;
+    }
+}
+
 __global__ void FastllmCudaFloat2Bf16Kernel(float* a, __nv_bfloat16* b, int len) {
     int idx = threadIdx.x + blockIdx.x * blockDim.x;
     if (idx < len) {
@@ -7141,14 +7159,16 @@ namespace {
         uint8_t *dsts[Capacity];
         size_t sizes[Capacity];
         int count;
+        int blocksPerSeg;
     };
 
     static_assert(sizeof(FastllmCudaBatchCopyParams<FASTLLM_CUDA_BATCH_COPY_WIDE_SEGMENTS>) <= 4096);
 
     template<int Capacity>
     __global__ void FastllmCudaBatchCopyKernel(FastllmCudaBatchCopyParams<Capacity> params) {
-        int segment = blockIdx.x / FASTLLM_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT;
-        int segmentBlock = blockIdx.x % FASTLLM_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT;
+        int bps = params.blocksPerSeg;
+        int segment = blockIdx.x / bps;
+        int segmentBlock = blockIdx.x % bps;
         if (segment >= params.count) {
             return;
         }
@@ -7157,14 +7177,21 @@ namespace {
         uint8_t *dst = params.dsts[segment];
         size_t bytes = params.sizes[segment];
         size_t first = (size_t)segmentBlock * blockDim.x + threadIdx.x;
-        size_t stride = (size_t)FASTLLM_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT * blockDim.x;
-        bool vectorAligned = (((uintptr_t)src | (uintptr_t)dst | bytes) & 15) == 0;
-        if (vectorAligned) {
+        size_t stride = (size_t)bps * blockDim.x;
+        uintptr_t alignMask = (uintptr_t)src | (uintptr_t)dst | bytes;
+        if ((alignMask & 15) == 0) {
             const uint4 *vectorSrc = reinterpret_cast<const uint4*>(src);
             uint4 *vectorDst = reinterpret_cast<uint4*>(dst);
             size_t vectors = bytes / sizeof(uint4);
             for (size_t i = first; i < vectors; i += stride) {
                 vectorDst[i] = vectorSrc[i];
+            }
+        } else if ((alignMask & 3) == 0) {
+            const uint32_t *wordSrc = reinterpret_cast<const uint32_t*>(src);
+            uint32_t *wordDst = reinterpret_cast<uint32_t*>(dst);
+            size_t words = bytes / sizeof(uint32_t);
+            for (size_t i = first; i < words; i += stride) {
+                wordDst[i] = wordSrc[i];
             }
         } else {
             for (size_t i = first; i < bytes; i += stride) {
@@ -7177,16 +7204,19 @@ namespace {
 template<int Capacity>
 static bool FastllmCudaLaunchBatchCopy(void *const *dsts, const void *const *srcs,
         const size_t *sizes, int count, void *stream) {
-    // Keep the by-value kernel parameter bounded, but allow callers to submit
-    // an arbitrary number of independent state tensors.  Large requests are
-    // split into a few launches on the same stream, preserving
-    // ordering without falling back to one cudaMemcpy per tensor.
+    // Rotate segment order by device id so multi-GPU DP all-to-all scatters
+    // hit distinct destination ranks concurrently instead of 7-to-1 NVLink incast.
+    int device = 0;
+    const int startOffset = (count >= 8 && cudaGetDevice(&device) == cudaSuccess)
+                                ? ((device * (count / 8)) % count)
+                                : 0;
     for (int begin = 0; begin < count;) {
-        int end = begin + std::min(
-            Capacity, count - begin);
+        int chunk = std::min(Capacity, count - begin);
         FastllmCudaBatchCopyParams<Capacity> params;
         params.count = 0;
-        for (int i = begin; i < end; i++) {
+        size_t maxBytes = 0;
+        for (int k = 0; k < chunk; k++) {
+            int i = (startOffset + begin + k) % count;
             if (sizes[i] == 0 || dsts[i] == srcs[i]) {
                 continue;
             }
@@ -7197,13 +7227,21 @@ static bool FastllmCudaLaunchBatchCopy(void *const *dsts, const void *const *src
             params.srcs[index] = reinterpret_cast<const uint8_t*>(srcs[i]);
             params.dsts[index] = reinterpret_cast<uint8_t*>(dsts[i]);
             params.sizes[index] = sizes[i];
+            if (sizes[i] > maxBytes) maxBytes = sizes[i];
         }
-        begin = end;
+        begin += chunk;
         if (params.count == 0) {
             continue;
         }
 
-        int blocks = params.count * FASTLLM_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT;
+        int bps = FASTLLM_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT;
+        if (params.count >= 64) {
+            if (maxBytes <= 8192) bps = 1;
+            else if (maxBytes <= 131072) bps = 2;
+            else if (maxBytes <= 262144) bps = 4;
+        }
+        params.blocksPerSeg = bps;
+        int blocks = params.count * bps;
         FastllmCudaBatchCopyKernel<<<
             blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(params);
         cudaError_t state = cudaGetLastError();
@@ -7223,6 +7261,14 @@ bool FastllmCudaBatchCopyFromDeviceToDeviceAsync(
         return false;
     }
 
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12010 && !defined(FASTLLM_CUDA_LEGACY_ONLY) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    // Keep the 24 KiB kernel parameter out of legacy device images in a multi-arch build.
+    constexpr int largeSegments = 1024;
+    static_assert(sizeof(FastllmCudaBatchCopyParams<largeSegments>) <= 32764);
+    if (count > FASTLLM_CUDA_BATCH_COPY_WIDE_SEGMENTS && FastllmCudaRuntimeArch() >= 90)
+        return FastllmCudaLaunchBatchCopy<largeSegments>(dsts, srcs, sizes, count, stream);
+#endif
     // A Hopper draft-cache trim can submit 144 segments on one stream.
     if (count > FASTLLM_CUDA_BATCH_COPY_MAX_SEGMENTS && count <= FASTLLM_CUDA_BATCH_COPY_WIDE_SEGMENTS &&
         FastllmCudaRuntimeArch() == 90)
@@ -14153,8 +14199,14 @@ bool FastllmHalfToFloat(void *a, void *b, int len) {
 }
 
 bool FastllmBF16ToFloat(void *a, void *b, int len) {
-    int threadPerBlock = std::min(256, len);
-    FastllmCudaBF162FloatKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((uint16_t*)a, (float*)b, len);
+    if (len >= 65536 && (len & 7) == 0 && (((uintptr_t)a | (uintptr_t)b) & 15) == 0) {
+        int vecs = len / 8;
+        FastllmCudaBF162FloatVec8Kernel<<<(vecs + 255) / 256, 256>>>(
+            reinterpret_cast<const uint4 *>(a), reinterpret_cast<uint4 *>(b), vecs);
+    } else {
+        int threadPerBlock = std::min(256, len);
+        FastllmCudaBF162FloatKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((uint16_t*)a, (float*)b, len);
+    }
     DeviceSync();
     return true;
 }
@@ -16721,6 +16773,35 @@ __device__ __forceinline__ void MtpRowStats(const float2 *partials, int tiles, f
 
 __global__ void FastllmMtpSoftmaxPartialKernel(const float *input, const float *temperatures,
                                                float2 *partials, int vocab, int tiles) {
+    const int base = blockIdx.x * 4096;
+    if (base + 4096 <= vocab && (vocab & 3) == 0 && ((uintptr_t)input & 15) == 0) {
+        const float invTemp = temperatures ? 1.0f / temperatures[blockIdx.y] : 1.0f;
+        const float4 *rowVec = reinterpret_cast<const float4 *>(input + (size_t)blockIdx.y * vocab + base);
+        float values[16], maximum = -1e30f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float4 v = rowVec[threadIdx.x + j * 256];
+            values[j * 4 + 0] = __fmul_rn(v.x, invTemp);
+            values[j * 4 + 1] = __fmul_rn(v.y, invTemp);
+            values[j * 4 + 2] = __fmul_rn(v.z, invTemp);
+            values[j * 4 + 3] = __fmul_rn(v.w, invTemp);
+            maximum = fmaxf(maximum, fmaxf(fmaxf(values[j * 4 + 0], values[j * 4 + 1]),
+                                           fmaxf(values[j * 4 + 2], values[j * 4 + 3])));
+        }
+        using Reduce = cub::BlockReduce<float, 256>;
+        __shared__ typename Reduce::TempStorage storage;
+        __shared__ float tileMax;
+        maximum = Reduce(storage).Reduce(maximum, MaxReduceOp{});
+        if (threadIdx.x == 0) tileMax = maximum;
+        __syncthreads();
+        float sum = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) sum += expf(values[j] - tileMax);
+        __syncthreads();
+        sum = Reduce(storage).Sum(sum);
+        if (threadIdx.x == 0) partials[blockIdx.y * tiles + blockIdx.x] = make_float2(tileMax, sum);
+        return;
+    }
     float values[16];
     MtpTileStats(FastllmFloatSoftmaxInput{input}, temperatures, partials, vocab, tiles, values);
 }
@@ -16730,7 +16811,23 @@ __global__ void FastllmMtpSoftmaxNormalizeKernel(const float *input, const float
     MtpRowStats(partials + blockIdx.y * tiles, tiles, rowMax, invSum);
     const float invTemp = temperatures ? 1.0f / temperatures[blockIdx.y] : 1.0f;
     const auto row = (long long)blockIdx.y * vocab;
-    for (int i = blockIdx.x * 4096 + threadIdx.x; i < min((int)(blockIdx.x + 1) * 4096, vocab); i += 256)
+    const int base = blockIdx.x * 4096;
+    if (base + 4096 <= vocab && (vocab & 3) == 0 && (((uintptr_t)input | (uintptr_t)probs) & 15) == 0) {
+        const float4 *inVec = reinterpret_cast<const float4 *>(input + row + base);
+        float4 *outVec = reinterpret_cast<float4 *>(probs + row + base);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float4 v = inVec[threadIdx.x + j * 256];
+            float4 o;
+            o.x = expf(__fmul_rn(v.x, invTemp) - rowMax) * invSum;
+            o.y = expf(__fmul_rn(v.y, invTemp) - rowMax) * invSum;
+            o.z = expf(__fmul_rn(v.z, invTemp) - rowMax) * invSum;
+            o.w = expf(__fmul_rn(v.w, invTemp) - rowMax) * invSum;
+            outVec[threadIdx.x + j * 256] = o;
+        }
+        return;
+    }
+    for (int i = base + threadIdx.x; i < min(base + 4096, vocab); i += 256)
         probs[row + i] = expf(__fmul_rn(input[row + i], invTemp) - rowMax) * invSum;
 }
 
@@ -16949,6 +17046,19 @@ __global__ void ScaleTopKFirstLogits(const float *input, float *output,
             input[size_t(row) * vocab + col] * (1.f / temperatures[row]);
     }
 }
+__global__ void ScaleTopKFirstLogitsVec4(const float *input, float *output,
+        const float *temperatures, int batch, int vocab) {
+    const int vecs = vocab / 4;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    for (unsigned row = blockIdx.y; row < (unsigned)batch; row += gridDim.y) {
+        if (col < vecs) {
+            const float inv = 1.f / temperatures[row];
+            const float4 v = reinterpret_cast<const float4 *>(input + size_t(row) * vocab)[col];
+            reinterpret_cast<float4 *>(output + size_t(row) * vocab)[col] =
+                make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+        }
+    }
+}
 // After radix masking, only the smallest finite score can have excess ties.
 // Summaries over contiguous token ranges let each CTA determine its exact
 // share of that score, keeping ascending token ID as the tie breaker.
@@ -17043,8 +17153,13 @@ bool RadixMaskTopKLogits(const float *logits, float *filtered, const float *temp
         int batch, int vocab, flashinfer::sampling::RadixRowState *states) {
     if (!logits || !filtered || !temperatures || !topKs || !states || batch <= 0 || vocab <= 0) return false;
     cudaStream_t stream = cudaStreamPerThread;
-    ScaleTopKFirstLogits<<<dim3((vocab + 255) / 256, std::min(batch, 65535)), 256, 0, stream>>>(
-        logits, filtered, temperatures, batch, vocab);
+    if ((vocab & 3) == 0 && (((uintptr_t)logits | (uintptr_t)filtered) & 15) == 0) {
+        ScaleTopKFirstLogitsVec4<<<dim3((vocab / 4 + 255) / 256, std::min(batch, 65535)), 256, 0, stream>>>(
+            logits, filtered, temperatures, batch, vocab);
+    } else {
+        ScaleTopKFirstLogits<<<dim3((vocab + 255) / 256, std::min(batch, 65535)), 256, 0, stream>>>(
+            logits, filtered, temperatures, batch, vocab);
+    }
     if (cudaGetLastError() != cudaSuccess) return false;
     cudaError_t status = cudaMemsetAsync(states, 0, size_t(batch) * sizeof(*states), stream);
     if (status == cudaSuccess)
@@ -17057,7 +17172,7 @@ bool TrimMaskedTopK(float *filtered, const int *topKs, int batch, int vocab, fla
     // Reuse the radix workspace after its last read. Limit scratch, not vocab
     // or batch: the tile ranges grow to cover arbitrarily wide rows.
     constexpr int maxTiles = std::min<size_t>(TopKTieThreads, sizeof(*states) / sizeof(TopKBoundary));
-    const int tiles = std::min(maxTiles, 1 + (vocab - 1) / 1024);
+    const int tiles = std::min(maxTiles, 1 + (vocab - 1) / 4096);
     if (tiles == 1) {
         TrimTopKBoundaryTies<true><<<batch, TopKTieThreads, 0, stream>>>(filtered, topKs, vocab, nullptr);
     } else {
@@ -17109,9 +17224,10 @@ static bool FastllmCudaTopKTopPSamplingImpl(
                         actualTypicalCount * (sizeof(int) + sizeof(int) + sizeof(int) +
                                               sizeof(unsigned char)) +
                         batch * sizeof(bool);
-    const size_t topKWorkspaceBytes = topKFirst ? FastllmCudaTopKFirstSamplingWorkspaceBytes(batch) : 0;
+    const bool needTopKMask = topKFirst && std::any_of(topKArr, topKArr + batch,
+        [vocabSize](int k) { return k > 0 && k < vocabSize; });
     const size_t topKWorkspaceOffset = FastllmCudaAlignBytes(paramBytes, 256);
-    if (topKFirst) paramBytes = topKWorkspaceOffset + topKWorkspaceBytes;
+    if (needTopKMask) paramBytes = topKWorkspaceOffset + FastllmCudaTopKFirstSamplingWorkspaceBytes(batch);
     size_t alignedProbsBytes = FastllmCudaAlignBytes(probsBytes, 256);
     size_t alignedParamBytes = FastllmCudaAlignBytes(paramBytes, 256);
     size_t scratchBytes = 0;
@@ -17164,7 +17280,7 @@ static bool FastllmCudaTopKTopPSamplingImpl(
         }
     }
 
-    if (topKFirst) {
+    if (needTopKMask) {
         auto *states = reinterpret_cast<flashinfer::sampling::RadixRowState *>(cudaParamBuf + topKWorkspaceOffset);
         if (!MaskTopKFirstLogits(logits, cudaProbs, cudaTemperatures, cudaTopKArr, batch, vocabSize, states)) {
             FastllmReleaseDequantScratch(scratch, scratchOwn);
@@ -18476,9 +18592,8 @@ __global__ void FastllmSamplingCommitKernel(const int *input, float *output,
 }
 
 size_t FastllmCudaSamplingSoftmaxWorkspaceSize(int batch, int vocabSize) {
-    // Extra launches lose on short rows. Larger batches already expose enough
-    // independent CTAs; retain their established implementation.
-    if (batch <= 0 || batch > 64 || vocabSize < 65536) return 0;
+    // Extra launches lose on short rows; multi-CTA tiling wins up to 256 rows on Hopper.
+    if (batch <= 0 || batch > 256 || vocabSize < 65536) return 0;
     return (size_t)batch * (1 + (vocabSize - 1) / 4096) * sizeof(float2);
 }
 
