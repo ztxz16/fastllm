@@ -5,6 +5,107 @@
 
 ## 接手后的第一件事
 
+**第13步首项FAIL及可见性续验准备（2026-12-01，用户回传）**：
+`test/distributed/results/20261201T060440Z_pd_s13_performance_aaababdf`汇总FAIL，1/6，
+`prompt128_output64_concurrency1`报“输出异常、缺失或长度错误”，其余5项未执行。
+该断言合并done/error/输出数量，父回溯仅传播失败；原始响应尚未回传，不能仅据汇总认定
+实际HTTP错误、具体失败阶段或性能高低。metadata.cleanup_error为空；根退出码、独立cleanup尚未提供。
+源码核查确定上一条命令存在配置错误：把服务CUDA_VISIBLE_DEVICES设为GPUS[gpu]单卡，
+当前正式IPC拓扑/提交要求源、目标均可见；这与第12步已验的三卡可见、指定计算卡排首位不一致。
+代理先前Python检查遗漏了可见设备与IPC要求的组合；该配置错误归测试编排，不是已证明的硬件不互通。
+已准备新目录续验命令：先打印保存的PD响应与原回溯；只在原请求0 Token/未完成、HTTP400或
+明确不可达错误、无后续取证/计时文件、实际P/D单卡可见以及原任务完整退出/清理时继续；不符则停止取证。
+仅恢复GPUS轮转全可见（首卡不变、TP1不变）、补充原始输出错误详情和续验标题，其他语法树完全保持。
+无需更新Git/编译，保留原FAIL；使用新目录`*_pd_s13_visibility_resume_????????`及原阶段/PD共享锁，
+尚无通过项，仍串行执行原6项，每端5轮。GPU时间线继续待验。
+命令及10项Python/AST/文件与进程替身检查PASS：
+`test/distributed/results/20261201T061857Z_pd_s13_visibility_static_6715576d/server_command.txt`。
+该检查不代表CUDA IPC或模型复验成功；未本地编译/运行GPU，尚未收到服务器续验结果。
+
+**第13步六项性能命令准备（2026-12-01，历史；现已回传上述FAIL）**：用户要求可执行命令。
+先按已讨论范围执行128/512/1024输入×并发1/4、固定64输出，共6项，每端预热1批、正式5轮。
+P=GPU0、D=GPU2、完整服务=GPU1，TP1/pull/Eager、Prefix/回传关闭，复用第12步已验产物；
+不更新Git、不编译。PD占2 GPU、完整服务占1 GPU，倍率仅是部署延迟比，不是同GPU数量加速比。
+先在实际并发下逐请求采候选并按三级规则接受，随后移除候选方法包装、关闭请求文件日志；
+计时请求逐一核对与本端已验输出序列一致，不把取证请求的耗时当性能。偏离已验序列且缺候选时失败，
+不凭其他请求通过放行。SSE逐Token时间戳、每轮原始样本与两端统计保留；GPU重叠仍另待时间线取证。
+明文命令及16项Python检查：`test/distributed/results/20261201T055820Z_pd_s13_command_static_52320862`，
+检查PASS，仅正式CLI参数及进程/HTTP替身、统计、切换和守卫；未本地编译、运行模型或GPU。
+防重复目录`*_pd_s13_performance_????????`，共享锁`.pd_tp2_tp1_pull.lock`；启动前检查S12完成、
+清理、PID、源码/产物、GPU空闲与端口。每30秒父进程显示当前阶段，子进程每用例/每轮输出进度；
+最终以根exit_code及summary报告为准，运行中不判最终失败或成功。该命令的可见性缺陷见上方最新记录。
+
+**第12步服务器完成报告已回传（2026-12-01，用户执行，非代理运行）**：
+`test/distributed/results/20261201T025201Z_pd_s12_router_resume_6105bb0a`报告8/8 PASS、
+execution_complete=true，S12-01～08成功输出均按exact接受；已在TODO主表逐项标记验收成功。
+TP1/Eager，06与08为push，其余pull；01～06使用故障侧双副本，07/08隔离受影响PD对后重建。
+约定八项完成，不重复启动。此前三次启动FAIL和退出码保持历史；本报告不扩大为其他
+多rank/Graph/EP、独立双PD组并行可用性、长期压力、性能或GPU重叠验收。
+本次未提供根exit_code或独立cleanup文件，不推断其值；以用户回传完整PASS报告登记。
+下一步可准备第13步已讨论的6个端到端性能case与另行GPU时间线取证，尚未启动。
+开始任何服务器任务前仍须核查已有任务和资源占用。第11步07继续按用户要求停止复验，
+01～06/08通过结论保留。本轮仅更新验收记录，未编译、重跑测试或推送。
+
+**第12步第三次回传：Router未就绪（2026-12-01，用户执行；历史）**：
+`test/distributed/results/20261201T022913Z_pd_s12_startup_resume_49cdae94`根exit_code=1，
+报告S12-01 FAIL、1/8，原因改为`RuntimeError: Router未就绪`。按已归档执行顺序，
+本项已越过p0/p1/d0模型服务就绪检查，尚未进入故障注入；02～08未执行。
+本次未回传cleanup与Router健康响应，不把前一次清理状态当成本次证明。
+源码核查发现确定的测试入参错误：cfg.services经过JSON读取成为列表的列表，直接传入Router；
+正式C++探测用(role,url)元组做services成员检查，列表不能匹配，健康响应被丢弃而无法登记。
+PD-34构建对应源码也有该检查；正式CLI提供元组列表。仅在新目录恢复tuple(pair)，
+保留正式注册/健康校验、就绪等待120、请求/故障时限与原8项断言；另记录实际health响应/异常。
+无需更新Git/编译，保留原FAIL，续验前强制检查原cleanup、进程、归档/产物和共享锁。
+防重复阶段`*_pd_s12_router_resume_????????`；命令归档
+`test/distributed/results/20261201T024529Z_pd_s12_router_command_static_e344a175/server_command.txt`。
+13项本地Python检查PASS（实际Router适配边界、JSON成员匹配、就绪拒绝及命令守卫）；
+原生dispatch与IO/进程使用替身，未编译或运行C++/GPU，不代表第12步验收；命令交付时服务器续验未启动。
+随后用户执行并回传025201Z完整PASS报告，见上方最新记录。
+
+**第12步第二次启动失败及启动等待修正（2026-12-01，用户执行；历史）**：
+`test/distributed/results/20261201T020439Z_pd_s12_timeout_fix_9f4ffdee`汇总FAIL、1/8，
+仍为S12-01的`服务提前退出：p0; 清理失败`，故障注入未开始，02～08未执行。
+随后用户回传`startup_detail_20261201T021736Z_1d5ebd62.log`：P/D/full参数核查通过，
+实际两项timeout均60；首次参数冲突已解决。新错误为Qwen3ProcessSession.wait_ready
+等待原生ready超过60秒（session response deadline exceeded）。原生stdout/stderr为空，
+目前只能确认启动等待超时，不能据此断言模型健康或加载慢的具体原因。
+cleanup的error仍为服务退出1触发正常SIGTERM检查，forced/remaining/injections为空；
+下次启动仍须检查已有任务、PID、GPU和端口，不沿用旧时刻的空闲判断。
+已准备新目录续验：仅在测试服务包装中把原生ready等待设为600秒，调用原正式就绪校验，
+成功/异常均恢复运行timeout60；request60、Router120及8项故障/输出/释放断言保持。
+每30秒进度增加各服务startup_wait状态与等待秒数。复用已验二进制，不更新Git、不编译；
+原FAIL保留，01～08串行，首项FAIL停止。防重复阶段`*_pd_s12_startup_resume_????????`。
+11项本地Python检查PASS，含正式ready协议/worker/KV拒绝和就绪后实际_exchange时限恢复；
+仅IO/进程替身，未加载原生库/模型、未执行GPU，不是第12步验收。
+明文命令归档`test/distributed/results/20261201T022233Z_pd_s12_startup_command_static_7ceabd21/server_command.txt`；
+该续验命令已由用户执行，结果见上方022913Z记录。以下首次定位及修正保留为历史。
+
+**第12步首次回传FAIL（2026-12-01，用户执行）**：
+`test/distributed/results/20261201T015318Z_pd_s12_core_a6d04c23`报告1/8，S12-01在P服务启动
+阶段报`服务提前退出：p0; 清理失败`；尚未进入故障注入，02～08未执行。父supervisor回溯
+仅传播首项失败。随后用户回传015723Z诊断：tp-timeout显式60、tp-request-timeout遗漏而
+默认120，不满足正式校验，P在加载模型前退出1。cleanup.error是正常退出码检查重复报错；
+forced/remaining/injections均为空，已记录PID均不存在，GPU进程查询为空。
+修正续验命令只在新目录run.py补`--tp-request-timeout 60`，P/D/full共用此服务参数，
+其余故障、输出、释放及120秒Router截止时间保持。无需更新Git、编译或终止旧进程。
+原FAIL保留，01～08从头串行（原批次未进入故障测试）；首项FAIL停止后续。
+防重复阶段`*_pd_s12_timeout_fix_????????`，同时持有原第12步和PD共享锁；核对原错误、
+无注入/残留、源码与产物摘要，并在启动前做正式CLI参数校验。
+12项本地Python检查PASS，含旧参数实际拒绝及新P/D/full实际校验；未执行原生/GPU。
+明文续验命令：`test/distributed/results/20261201T020117Z_pd_s12_timeout_command_static_2668a705/server_command.txt`。
+该续验命令已由用户执行，结果见上方020439Z记录；不能将本地参数检查记为第12步验收成功。
+
+**第12步命令准备记录（2026-12-01，现已收到上述首次结果）**：用户要求给出8项真实故障隔离的完整服务器命令。
+先核查`*_pd_s12_core_????????`及共享任务锁，已有目录不重复提交。
+命令明文归档与29项Python/AST/进程替身检查报告位于
+`test/distributed/results/20261201T014221Z_pd_s12_command_static_75000c36`；本地未编译/运行GPU。
+沿用S11-08产物（候选协调器、LRU worker、末层CUDA等待辅助库）与PD-34核心，核对摘要，
+无需先更新Git或重新编译；生产代码未修改。只使用GPU0/1/2，TP1/Eager、Prefix/回传关闭。
+01～04验worker/服务故障及健康副本请求，05验旧boot消息，06用push验真实重试后旧完成通知，
+07/08分别终止pull接收方D/push发送方P的实际拷贝所有者。07/08整对隔离重建，不代表两套
+独立PD组的并行可用性；完整范围见TODO。每项独立日志，首项FAIL停止后续，每30秒显示阶段。
+收到结果前不标验收成功。已有第11步01～06/08结论保留，07停止复验；本轮不重跑第11步。
+
 **S11-08服务器结果回传（2026-12-01，用户执行，非代理运行）**：
 `test/distributed/results/20261201T005941Z_pd_s11_08_inflight_1e39fb24`报告1/1 PASS，
 execution_complete=true，输出按exact接受，130输出Token含实际请求及完整服务对照。
