@@ -124,7 +124,8 @@ const int *FastllmCudaMtpSmallResultRows(const int *accepted,int batch,int draft
 bool FastllmCudaMtpRejectionFromHostProbabilities(const float *targetProbs,
     const float *proposalProbs, const int *hostDraftTokens,
     int *output, int *accepted, int batch, int drafts, int vocab,
-    void (*enqueue)(const int *, void *) = nullptr, void *context = nullptr);
+    void (*enqueue)(const int *, void *) = nullptr, void *context = nullptr,
+    const float *fallbackTargetProbs = nullptr, const void *topPCuts = nullptr);
 // Request-owned target sampling, with stable normalization/scratch storage.
 // Enqueue borrows logits/proposals until Resolve and may replay a CUDA graph.
 // Resolve is the only host-result fence. A plan must not have overlapping calls;

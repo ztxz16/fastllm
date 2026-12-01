@@ -16562,13 +16562,30 @@ __global__ void FastllmNormalizeProposal(const float *sums, float *probs, int *s
         probs[size_t(row) * stride + i] *= inverse;
 }
 
+// Compact only large probabilities. This is an exact top-p shortcut when the
+// retained mass covers p: omitted values are strictly below the cutoff. Broad
+// distributions, overflowing candidate lists, and numerically ambiguous
+// boundaries use the original full-vocabulary implementation.
+constexpr int kMtpTopPFastCapacity = 1024;
+constexpr int kMtpTopPCapacity = 4096;
+constexpr float kMtpTopPMinProbability = 1e-5f;
+struct FastllmMtpTopPState {
+    int count;
+    float values[kMtpTopPCapacity];
+};
+
 // Small decode batches cannot fill the GPU with one CTA per vocabulary row.
 // Keep compact per-tile statistics in the second probability scratch buffer;
 // the following normalization pass reuses those statistics from cache.
 template<int THREADS, int TILE>
 __global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, float2 *partials,
-        const float *temperatures, float temperature, int vocab, int chunks, const int *done = nullptr) {
+        const float *temperatures, float temperature, int vocab, int chunks, const int *done = nullptr,
+        FastllmMtpTopPState *topPState = nullptr, float2 *topPCuts = nullptr) {
     const int row = blockIdx.y, begin = blockIdx.x * TILE;
+    if (topPState && blockIdx.x == 0 && threadIdx.x == 0) {
+        topPState[row].count = 0;
+        topPCuts[row] = make_float2(done && done[row] ? INFINITY : 0.f, 0.f);
+    }
     if (done && done[row]) return;
     const float invTemp = 1.0f / (temperatures ? temperatures[row] : temperature);
     float values[TILE / THREADS], maximum = -INFINITY;
@@ -16594,7 +16611,8 @@ __global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, floa
 
 template<int THREADS, int TILE>
 __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, float *probs,
-        const float2 *partials, const float *temperatures, float temperature, int vocab, int chunks, const int *done = nullptr) {
+        const float2 *partials, const float *temperatures, float temperature, int vocab, int chunks,
+        const int *done = nullptr, FastllmMtpTopPState *topPState = nullptr) {
     const int row = blockIdx.y, begin = blockIdx.x * TILE;
     if (done && done[row]) return;
     const float invTemp = 1.0f / (temperatures ? temperatures[row] : temperature);
@@ -16602,22 +16620,58 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
     float maximum = -INFINITY;
     for (int i = threadIdx.x; i < chunks; i += THREADS) maximum = fmaxf(maximum, stats[i].x);
     typedef cub::BlockReduce<float, THREADS> Reduce;
-    __shared__ typename Reduce::TempStorage storage;
+    typedef cub::BlockScan<int, THREADS> Scan;
+    __shared__ union {
+        typename Reduce::TempStorage reduce;
+        typename Scan::TempStorage scan;
+    } storage;
     __shared__ float rowMax, inverseSum;
-    maximum = Reduce(storage).Reduce(maximum, MaxReduceOp{});
+    __shared__ int compactStart;
+    maximum = Reduce(storage.reduce).Reduce(maximum, MaxReduceOp{});
     if (threadIdx.x == 0) rowMax = maximum;
     __syncthreads();
     float sum = 0;
     for (int i = threadIdx.x; i < chunks; i += THREADS)
         if (stats[i].y > 0) sum += stats[i].y * expf((stats[i].x - rowMax) * invTemp);
-    sum = Reduce(storage).Sum(sum);
+    sum = Reduce(storage.reduce).Sum(sum);
     if (threadIdx.x == 0) inverseSum = sum > 0 ? 1.0f / sum : 0;
     __syncthreads();
+    if (!topPState) {
+        #pragma unroll
+        for (int i = 0; i < TILE / THREADS; ++i) {
+            const int v = begin + threadIdx.x + i * THREADS;
+            if (v < vocab) probs[(size_t)row * vocab + v] =
+                expf((logits[(size_t)row * vocab + v] - rowMax) * invTemp) * inverseSum;
+        }
+        return;
+    }
+    float values[TILE / THREADS];
+    int count = 0;
     #pragma unroll
     for (int i = 0; i < TILE / THREADS; ++i) {
         const int v = begin + threadIdx.x + i * THREADS;
-        if (v < vocab) probs[(size_t)row * vocab + v] =
-            expf((logits[(size_t)row * vocab + v] - rowMax) * invTemp) * inverseSum;
+        float p = 0.f;
+        if (v < vocab) {
+            p = expf((logits[(size_t)row * vocab + v] - rowMax) * invTemp) * inverseSum;
+            probs[(size_t)row * vocab + v] = p;
+        }
+        values[i] = p;
+        count += p >= kMtpTopPMinProbability;
+    }
+    __syncthreads();
+    int offset, total;
+    Scan(storage.scan).ExclusiveSum(count, offset, total);
+    if (threadIdx.x == 0 && total > 0) compactStart = atomicAdd(&topPState[row].count, total);
+    __syncthreads();
+    if (total > 0) {
+        int position = compactStart + offset;
+        #pragma unroll
+        for (int i = 0; i < TILE / THREADS; ++i) {
+            if (values[i] >= kMtpTopPMinProbability) {
+                if (position < kMtpTopPCapacity) topPState[row].values[position] = values[i];
+                ++position;
+            }
+        }
     }
 }
 
@@ -18565,16 +18619,6 @@ bool FastllmCudaTopKTopPSampling(float *logits, float *temperatures,
 }
 
 namespace {
-// Compact only large probabilities. This is an exact top-p shortcut when the
-// retained mass covers p: omitted values are strictly below the cutoff. Broad
-// distributions, overflowing candidate lists, and numerically ambiguous
-// boundaries use the original full-vocabulary implementation.
-constexpr int kMtpTopPCapacity = 1024;
-constexpr float kMtpTopPMinProbability = 1e-5f;
-struct FastllmMtpTopPState {
-    int count;
-    float values[kMtpTopPCapacity];
-};
 __global__ void FastllmMtpTopPInit(FastllmMtpTopPState *states, float2 *cuts, const int *done = nullptr) {
     states[blockIdx.x].count = 0;
     cuts[blockIdx.x] = make_float2(done && done[blockIdx.x] ? INFINITY : 0.f, 0.f);
@@ -18595,42 +18639,38 @@ __global__ void FastllmMtpTopPCompact(const float *probs, FastllmMtpTopPState *s
     __shared__ int start;
     int offset, total;
     Scan(temp).ExclusiveSum(count, offset, total);
-    if (threadIdx.x == 0) start = atomicAdd(&states[row].count, total);
+    if (threadIdx.x == 0 && total > 0) start = atomicAdd(&states[row].count, total);
     __syncthreads();
-    int position = start + offset;
+    if (total > 0) {
+        int position = start + offset;
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        if (values[j] >= kMtpTopPMinProbability) {
-            if (position < kMtpTopPCapacity) states[row].values[position] = values[j];
-            ++position;
+        for (int j = 0; j < 16; ++j) {
+            if (values[j] >= kMtpTopPMinProbability) {
+                if (position < kMtpTopPCapacity) states[row].values[position] = values[j];
+                ++position;
+            }
         }
     }
 }
-__global__ void FastllmMtpTopPCut(FastllmMtpTopPState *states, const float *topPs, float topP, float2 *cuts) {
-    const int row = blockIdx.x, count = states[row].count;
-    const float p = topPs ? topPs[row] : topP;
-    if (count <= 0 || count > kMtpTopPCapacity || p >= 1) return;
-    using Sort = cub::BlockRadixSort<float, 256, 4>;
+template <int Items, typename TempUnion>
+__device__ __forceinline__ void FastllmMtpTopPCutBody(
+        const FastllmMtpTopPState &state, int count, float p, float2 &cutOut,
+        TempUnion &temp, float &threshold) {
+    using Sort = cub::BlockRadixSort<float, 256, Items>;
     using Scan = cub::BlockScan<double, 256>;
     using Reduce = cub::BlockReduce<double, 256>;
     using Max = cub::BlockReduce<float, 256>;
-    __shared__ union {
-        typename Sort::TempStorage sort;
-        typename Scan::TempStorage scan;
-        typename Reduce::TempStorage reduce;
-        typename Max::TempStorage max;
-    } temp;
-    float values[4];
+    float values[Items];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int index = threadIdx.x * 4 + i;
-        values[i] = index < count ? states[row].values[index] : 0;
+    for (int i = 0; i < Items; ++i) {
+        int index = threadIdx.x * Items + i;
+        values[i] = index < count ? state.values[index] : 0.f;
     }
     Sort(temp.sort).SortDescending(values);
     __syncthreads();
     double subtotal = 0;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) subtotal += values[i];
+    for (int i = 0; i < Items; ++i) subtotal += values[i];
     double prefix, total;
     Scan(temp.scan).ExclusiveSum(subtotal, prefix, total);
     __syncthreads();
@@ -18639,18 +18679,17 @@ __global__ void FastllmMtpTopPCut(FastllmMtpTopPState *states, const float *topP
     if (total < double(p) + margin) return;
     float cutoff = 0;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < Items; ++i) {
         double next = prefix + values[i];
         if (prefix < p && next >= p) cutoff = values[i];
         prefix = next;
     }
     float limit = Max(temp.max).Reduce(cutoff, MaxReduceOp{});
-    __shared__ float threshold;
     if (threadIdx.x == 0) threshold = limit;
     __syncthreads();
     double above = 0, included = 0;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < Items; ++i) {
         if (values[i] > threshold) above += values[i];
         if (values[i] >= threshold) included += values[i];
     }
@@ -18660,7 +18699,36 @@ __global__ void FastllmMtpTopPCut(FastllmMtpTopPState *states, const float *topP
     if (threadIdx.x == 0 && threshold > 0 &&
         fabs(higherMass - p) > margin && fabs(keptMass - p) > margin)
         // A zero scale marks a singleton nucleus, whose probability is exactly one.
-        cuts[row] = make_float2(threshold, keptMass == threshold ? 0.0f : float(1 / keptMass));
+        cutOut = make_float2(threshold, keptMass == threshold ? 0.0f : float(1 / keptMass));
+}
+__global__ void FastllmMtpTopPCut(FastllmMtpTopPState *states, const float *topPs, float topP, float2 *cuts) {
+    const int row = blockIdx.x, count = states[row].count;
+    const float p = topPs ? topPs[row] : topP;
+    if (count <= 0 || count > kMtpTopPCapacity || p >= 1) return;
+    __shared__ float threshold;
+    __shared__ union {
+        struct {
+            union {
+                typename cub::BlockRadixSort<float, 256, 4>::TempStorage sort;
+                typename cub::BlockScan<double, 256>::TempStorage scan;
+                typename cub::BlockReduce<double, 256>::TempStorage reduce;
+                typename cub::BlockReduce<float, 256>::TempStorage max;
+            };
+        } fast;
+        struct {
+            union {
+                typename cub::BlockRadixSort<float, 256, 16>::TempStorage sort;
+                typename cub::BlockScan<double, 256>::TempStorage scan;
+                typename cub::BlockReduce<double, 256>::TempStorage reduce;
+                typename cub::BlockReduce<float, 256>::TempStorage max;
+            };
+        } wide;
+    } temp;
+    if (count <= kMtpTopPFastCapacity) {
+        FastllmMtpTopPCutBody<4>(states[row], count, p, cuts[row], temp.fast, threshold);
+    } else {
+        FastllmMtpTopPCutBody<16>(states[row], count, p, cuts[row], temp.wide, threshold);
+    }
 }
 __global__ void FastllmMtpTopPApply(const float *probs, float *output, const float2 *cuts, int vocab) {
     const int row = blockIdx.y;
@@ -18684,6 +18752,7 @@ struct FastllmMtpSamplingWorkspace {
     uint8_t *scratch = nullptr;
     bool own = false, dedicated = false, resident = false, needTopP = false, needTopK = false;
     bool topKFirst = false;
+    bool lazyTopP = false, usedLazyTopP = false;
     bool uniformTemperature = true, uniformTopP = true, uniformTopK = true;
     float scalarTemperature = 1.0f, scalarTopP = 1.0f;
     int scalarTopK = 0;
@@ -18692,7 +18761,7 @@ struct FastllmMtpSamplingWorkspace {
     uint32_t *pinnedParameters = nullptr;
     std::vector<uint32_t> savedParameters;
     uint64_t parameterVersion = 0;
-    float *a, *bufferA, *bufferB, *temperatures, *topPs;
+    float *a, *bufferA, *bufferB, *lazyFallback = nullptr, *temperatures, *topPs;
     uint64_t *seed;
     int *topKs, *output, *draftIds, *accepted, *emitted;
     bool *valid;
@@ -18787,7 +18856,6 @@ struct FastllmMtpSamplingWorkspace {
         static_assert(sizeof(float) == sizeof(uint32_t) && sizeof(int) == sizeof(uint32_t),
                       "MTP sampling parameter layout requires 32-bit scalars.");
         if (rows <= 0 || rows > capacity || vocab != this->vocab) return false;
-        std::vector<uint32_t> params((size_t)capacity * 3);
         needTopP = needTopK = false;
         uniformTemperature = uniformTopP = uniformTopK = true;
         scalarTemperature = hostTemperatures[0];
@@ -18801,11 +18869,23 @@ struct FastllmMtpSamplingWorkspace {
             int topK = hostTopKs[i] <= 0 ? vocab : std::min(hostTopKs[i], vocab);
             uniformTopP &= hostTopPs[i] == scalarTopP;
             uniformTopK &= topK == scalarTopK;
+            needTopP |= hostTopPs[i] < 1;
+            needTopK |= topK < vocab;
+        }
+        if (!resident && !dedicated) {
+            // Preserve the ordinary sampler's uniform-temperature fast path without heap allocation.
+            const bool tiled = rows <= 64 && vocab >= 16384;
+            const bool needTempCopy = !tiled || !uniformTemperature || (needTopK && topKFirst);
+            const bool needTopKCopy = needTopK && (!uniformTopK || topKFirst);
+            const bool needTopPCopy = needTopP && !uniformTopP;
+            if (!needTempCopy && !needTopKCopy && !needTopPCopy) return true;
+        }
+        std::vector<uint32_t> params((size_t)capacity * 3);
+        for (int i = 0; i < rows; ++i) {
+            int topK = hostTopKs[i] <= 0 ? vocab : std::min(hostTopKs[i], vocab);
             memcpy(&params[i], &hostTemperatures[i], sizeof(float));
             memcpy(&params[capacity + i], &topK, sizeof(int));
             memcpy(&params[2 * capacity + i], &hostTopPs[i], sizeof(float));
-            needTopP |= hostTopPs[i] < 1;
-            needTopK |= topK < vocab;
         }
         if (resident) {
             if (params == savedParameters) return true;
@@ -18832,13 +18912,16 @@ struct FastllmMtpSamplingWorkspace {
         return true;
     }
     cudaError_t RenormTopP(float *input, float *output, float *thresholds, int rows, const int *done = nullptr, float scalar = 1.f,
-                           cudaStream_t stream = cudaStreamPerThread) {
+                           cudaStream_t stream = cudaStreamPerThread, bool precompacted = false, bool skipApply = false) {
         if (topPState) {
-            FastllmMtpTopPInit<<<rows, 1, 0, stream>>>(topPState, topPCuts, done);
             dim3 grid((vocab + 4095) / 4096, rows);
-            FastllmMtpTopPCompact<<<grid, 256, 0, stream>>>(input, topPState, vocab, done);
+            if (!precompacted) {
+                FastllmMtpTopPInit<<<rows, 1, 0, stream>>>(topPState, topPCuts, done);
+                FastllmMtpTopPCompact<<<grid, 256, 0, stream>>>(input, topPState, vocab, done);
+            }
             FastllmMtpTopPCut<<<rows, 256, 0, stream>>>(topPState, thresholds, scalar, topPCuts);
-            FastllmMtpTopPApply<<<grid, 256, 0, stream>>>(input, output, topPCuts, vocab);
+            if (!skipApply)
+                FastllmMtpTopPApply<<<grid, 256, 0, stream>>>(input, output, topPCuts, vocab);
         }
         return flashinfer::sampling::TopPRenormProb<float>(input, output, thresholds, rows, scalar, vocab, stream,
                                                            topPCuts);
@@ -18846,7 +18929,10 @@ struct FastllmMtpSamplingWorkspace {
     bool Normalize(float *logits, int rows, int vocab, float *output = nullptr) {
         a = output ? output : bufferA;
         float *b = bufferB;
+        usedLazyTopP = false;
+        lazyFallback = nullptr;
         cudaStream_t stream = cudaStreamPerThread;
+        bool precompactedTopP = false;
         if (topKFirst && needTopK) {
             // Match ordinary Naive sampling, including deterministic ties at the k-th logit.
             if (!MaskTopKFirstLogits(logits, b, temperatures, topKs, rows, vocab, rowStates))
@@ -18855,10 +18941,13 @@ struct FastllmMtpSamplingWorkspace {
         } else if (!dedicated && rows <= 64 && vocab >= 16384) {
             const int chunks = (vocab + 4095) / 4096;
             const float *tsDevice = uniformTemperature ? nullptr : temperatures;
+            precompactedTopP = needTopP && topPState != nullptr;
             FastllmTemperatureSoftmaxPartialKernel<256, 4096><<<dim3(chunks, rows), 256, 0, stream>>>(
-                logits, (float2*)b, tsDevice, scalarTemperature, vocab, chunks);
+                logits, (float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
+                precompactedTopP ? topPState : nullptr, precompactedTopP ? topPCuts : nullptr);
             FastllmTemperatureSoftmaxNormalizeKernel<256, 4096><<<dim3(chunks, rows), 256, 0, stream>>>(
-                logits, a, (const float2*)b, tsDevice, scalarTemperature, vocab, chunks);
+                logits, a, (const float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
+                precompactedTopP ? topPState : nullptr);
         } else if (softmaxTiles && rows <= 32) {
             dim3 grid(softmaxTiles, rows);
             FastllmMtpSoftmaxPartialKernel<<<grid, 256, 0, stream>>>(
@@ -18873,8 +18962,14 @@ struct FastllmMtpSamplingWorkspace {
         if (state == cudaSuccess && needTopP) {
             // Dedicated samplers retain device parameters across graph replays.
             float *ps = !dedicated && !resident && uniformTopP ? nullptr : topPs;
-            state = RenormTopP(a, b, ps, rows, nullptr, scalarTopP);
-            std::swap(a, b);
+            const bool skipApply = lazyTopP && topPState != nullptr && (!needTopK || topKFirst);
+            state = RenormTopP(a, b, ps, rows, nullptr, scalarTopP, stream, precompactedTopP, skipApply);
+            if (skipApply) {
+                usedLazyTopP = true;
+                lazyFallback = b;
+            } else {
+                std::swap(a, b);
+            }
         }
         if (state == cudaSuccess && needTopK && !topKFirst) {
             state = cudaMemsetAsync(rowStates, 0,
@@ -19446,13 +19541,15 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
     if (!deferred) temporary.emplace(rows, vocabSize);
     auto &ws = deferred ? *deferred->workspace : *temporary;
     ws.topKFirst = topKFirst;
+    ws.lazyTopP = FastllmMtpUsesSmallRejection(batch, draftTokens, vocabSize) && !deviceIds;
     if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize)) return failed("normalize");
     if (FastllmMtpUsesSmallRejection(batch, draftTokens, vocabSize)) {
         if (deviceIds)
             return FastllmCudaMtpRejectionFromProbabilities(ws.a, proposalProbs,
                 draftTokenIds, output, acceptedDraftTokens, batch, draftTokens, vocabSize);
         return FastllmCudaMtpRejectionFromHostProbabilities(ws.a, proposalProbs,
-            draftTokenIds, output, acceptedDraftTokens, batch, draftTokens, vocabSize, smallConsumer, context);
+            draftTokenIds, output, acceptedDraftTokens, batch, draftTokens, vocabSize, smallConsumer, context,
+            ws.usedLazyTopP ? ws.lazyFallback : nullptr, ws.usedLazyTopP ? ws.topPCuts : nullptr);
     }
     if (deferred) {
         std::copy_n(draftTokenIds, size_t(batch) * draftTokens, deferred->hostIds.tokens);
@@ -19689,17 +19786,21 @@ bool FastllmCudaMtpNormalizeTargetDistribution(void *distribution,
 
 static bool NormalizeMaskedGraphRows(FastllmMtpSamplingWorkspace &ws, const float *topP,
                                      float **probs, const int *done = nullptr, cudaStream_t stream = cudaStreamPerThread) {
+    bool precompacted = false;
     if (ws.softmaxTiles && ws.rows <= 65535) {
         dim3 grid(ws.softmaxTiles, ws.rows);
-        FastllmTemperatureSoftmaxPartialKernel<256, 4096>
-            <<<grid, 256, 0, stream>>>(ws.bufferB, ws.softmaxPartials, nullptr, 1.f, ws.vocab, ws.softmaxTiles, done);
+        precompacted = ws.topPState != nullptr;
+        FastllmTemperatureSoftmaxPartialKernel<256, 4096><<<grid, 256, 0, stream>>>(
+            ws.bufferB, ws.softmaxPartials, nullptr, 1.f, ws.vocab, ws.softmaxTiles, done,
+            precompacted ? ws.topPState : nullptr, precompacted ? ws.topPCuts : nullptr);
         FastllmTemperatureSoftmaxNormalizeKernel<256, 4096><<<grid, 256, 0, stream>>>(
-            ws.bufferB, ws.bufferA, ws.softmaxPartials, nullptr, 1.f, ws.vocab, ws.softmaxTiles, done);
+            ws.bufferB, ws.bufferA, ws.softmaxPartials, nullptr, 1.f, ws.vocab, ws.softmaxTiles, done,
+            precompacted ? ws.topPState : nullptr);
     } else {
         FastllmTemperatureSoftmaxKernel<1024><<<ws.rows, 1024, 0, stream>>>(ws.bufferB, ws.bufferA, nullptr, ws.vocab);
     }
     *probs = ws.bufferB;
-    return ws.RenormTopP(ws.bufferA, ws.bufferB, const_cast<float *>(topP), ws.rows, done, 1.f, stream) == cudaSuccess;
+    return ws.RenormTopP(ws.bufferA, ws.bufferB, const_cast<float *>(topP), ws.rows, done, 1.f, stream, precompacted) == cudaSuccess;
 }
 
 namespace {
