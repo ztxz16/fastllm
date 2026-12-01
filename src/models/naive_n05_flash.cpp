@@ -3661,8 +3661,15 @@ void NaiveN05FlashModel::InitTensorParallelKVPool() {
         const int extraDraftRows = PrefixPool::DraftShardSlots(totalSlots + attentionDP, 0, ranks) -
                                    PrefixPool::DraftShardSlots(totalSlots, 0, ranks);
         const int64_t extra = prefixes->slotBytes + extraDraftRows * prefixes->draftSlotBytes;
-        // Preserve the entire computed FULL capacity and every ordinary window.
-        // When the startup budget is tight, use only reclaimable spare slots.
+        // With automatic sizing, free only enough FULL capacity for the branch window.
+        const int64_t shortfall = extra - (budget - bytes);
+        if (GetMaxTokens() <= 0 && shortfall > 0) {
+            const int64_t release = 1 + (shortfall - 1) / fullBytesPerToken;
+            if (tokens - release >= 128) {
+                bytes -= release * fullBytesPerToken;
+                tokens -= release;
+            }
+        }
         if (extra <= budget - bytes) {
             prefixes->branchStart = totalSlots;
             prefixes->branchSlots.Init(attentionDP, 1);
