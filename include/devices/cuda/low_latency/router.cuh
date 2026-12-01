@@ -23,6 +23,7 @@ __global__ void RouterSigmoidSingle(const BF16 *input, const float *weight,
         for (int i = 0; i < Hidden/256; ++i) weights[i] = row[t + i * 256];
 #if CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         cudaGridDependencySynchronize();
+        cudaTriggerProgrammaticLaunchCompletion();
 #endif
     }
     #pragma unroll

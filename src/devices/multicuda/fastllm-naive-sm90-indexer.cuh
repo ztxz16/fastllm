@@ -4,12 +4,14 @@
 // logical KV page. Exchange a sorted list per owner through the same registered
 // TP mailbox used later by the output projection. No additional collective node.
 namespace hopper_verify {
-template <bool Wide, bool KeyOnly = false> __device__ void ProjectIndex(const Args &a, float (&part)[16][128]) {
+template <bool Wide, bool KeyOnly = false, bool Reverse = false>
+__device__ void ProjectIndex(const Args &a, float (&part)[16][128]) {
     const int t = threadIdx.x, warp = t / 32, g = t % 32 / 4, quad = t % 4;
     // Dense attention only needs the cached 128-channel key for later sparse replays.
     constexpr int Tiles = KeyOnly ? 8 : 137; // 2048 query + 128 key + 16 head weights
     constexpr int Groups = Wide ? 2 : 1;
-    for (int task = blockIdx.x; task < (Wide ? Tiles : ((a.rows + 7) / 8) * Tiles); task += gridDim.x) {
+    const int start = Reverse ? int(gridDim.x) - 1 - int(blockIdx.x) : int(blockIdx.x);
+    for (int task = start; task < (Wide ? Tiles : ((a.rows + 7) / 8) * Tiles); task += gridDim.x) {
         const int tile = (KeyOnly ? 128 : 0) + task % Tiles, first = task / Tiles * 8;
         const BF *w = tile < 128 ? a.iqWeight : tile < 136 ? a.ikWeight : a.iwWeight;
         const int base = (tile < 128 ? tile : tile < 136 ? tile - 128 : 0) * 16;

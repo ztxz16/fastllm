@@ -493,6 +493,9 @@ __device__ __forceinline__ void FinishLayer(const Args &a, float (&part)[16][128
                 FinishPublishedProjection(a);
             } else ProjectAndReduceOutput<Ring>(a, part);
             grid.sync();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            if constexpr (!Ring && !WithRouter) cudaTriggerProgrammaticLaunchCompletion();
+#endif
             for (int row = blockIdx.x; row < a.rows; row += gridDim.x) {
                 int t = threadIdx.x;
                 auto v = reinterpret_cast<const CustomArNormPacketType *>(a.normed)[row * 512 + t];
@@ -633,7 +636,7 @@ __device__ __forceinline__ void LayerBody(const Args &a) {
 
 #include "fastllm-naive-sm90-swa-stages.cuh"
 
-template<bool KeyOnly> __global__ __launch_bounds__(Threads, 1) void ReplicatedProjection(
+template<bool KeyOnly> __global__ __launch_bounds__(Threads, 2) void ReplicatedProjection(
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     const __grid_constant__
 #else
@@ -646,12 +649,12 @@ template<bool KeyOnly> __global__ __launch_bounds__(Threads, 1) void ReplicatedP
     Pack<false>(a.input, 4096, a);
     grid.sync();
     Project<true, false>(a, part);
-    ProjectIndex<false, KeyOnly>(a, part);
+    ProjectIndex<false, KeyOnly, true>(a, part);
     grid.sync();
     PrepareIndex<true, KeyOnly>(a, &part[0][0]);
 }
 
-template<bool WithRouter> __global__ __launch_bounds__(Threads, 1)
+template<bool WithRouter> __global__ __launch_bounds__(Threads, 2)
 void ReplicatedOutput(
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     const __grid_constant__

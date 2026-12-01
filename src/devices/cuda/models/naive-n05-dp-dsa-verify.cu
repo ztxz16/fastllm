@@ -298,7 +298,9 @@ template<bool Pair> __device__ __forceinline__ void FinishVerify(const Input &fi
         const int work = tile / splits, r = work / Groups - owner * first.core.activeRows;
         const auto *query = Pair ? a.pairQuery : reinterpret_cast<const B *>(core.workspace + Query);
         auto descriptor = core.rows[r];
-        descriptor.indices = a.selected + r * 2048;
+        const int length = max(0, min(descriptor.capacity, *descriptor.liveKeys));
+        descriptor.indices = descriptor.capacity <= 2048 ? nullptr : (a.selected + r * 2048);
+        descriptor.selectedCount = min(length, 2048);
         native::Attend<true, native::Phase::Produce, splits, 128, 256, true, false,
                        native::NoOutputEpilogue, GroupHeads>(
             query, descriptor, core.sink, core.output, reinterpret_cast<float *>(core.workspace + owner * PartialBytes), nullptr, Heads, KvHeads, r,
@@ -322,9 +324,11 @@ template<bool Pair> __device__ __forceinline__ void FinishVerify(const Input &fi
         const auto *part = reinterpret_cast<const float *>(core.workspace + owner * PartialBytes) +
             size_t(block) * native::Splits * GroupHeads * (128 + 2);
         const auto *stats = part + native::Splits * GroupHeads * 128;
-        const bool activeRow = *core.rows[row].liveKeys > 0;
+        const int length = max(0, min(core.rows[row].capacity, *core.rows[row].liveKeys));
+        const int count = min(length, 2048);
+        const int active = count ? min((count + 15) / 16, splits) : 0;
         float maximum = -INFINITY, sum = 0.f;
-        if (lane < splits && activeRow) {
+        if (lane < active) {
             const float2 state = reinterpret_cast<const float2 *>(stats)[lane * GroupHeads + head];
             maximum = state.x; sum = state.y;
         }
@@ -336,9 +340,9 @@ template<bool Pair> __device__ __forceinline__ void FinishVerify(const Input &fi
         maximum = fmaxf(maximum, sink);
         const float correction = maximum == -INFINITY ? 0.f : __expf(ownMax - maximum);
         float denominator = 0.f, values[4 / segments] = {};
-        if (activeRow) {
+        if (active > 0) {
 #pragma unroll
-            for (int k = 0; k < splits; ++k) {
+            for (int k = 0; k < active; ++k) {
                 const float c = __shfl_sync(0xffffffff, correction, k);
                 denominator = fmaf(__shfl_sync(0xffffffff, sum, k), c, denominator);
 #pragma unroll
@@ -373,11 +377,18 @@ template<bool Fp8KV, bool Pair = false> __device__ __forceinline__ void VerifyRe
     // data when every candidate is inactive.
     bool active = false;
     for (int i = 0; i < core.activeRows; ++i) active |= *core.rows[i].liveKeys > 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    const bool denseShort = !Fp8KV && core.rows[0].capacity <= 2048;
+#else
+    constexpr bool denseShort = false;
+#endif
     cudaTriggerProgrammaticLaunchCompletion();
     if (!active) {
         cudaGridDependencySynchronize();
-        for (int i = blockIdx.x * Threads + t; i < core.activeRows * 2048; i += gridDim.x * Threads)
-            a.selected[i] = -1;
+        if (!denseShort) {
+            for (int i = blockIdx.x * Threads + t; i < core.activeRows * 2048; i += gridDim.x * Threads)
+                a.selected[i] = -1;
+        }
         for (int i = blockIdx.x * Threads + t; i < core.activeRows * Heads * 128 / 8;
              i += gridDim.x * Threads) {
             reinterpret_cast<uint4 *>(core.output)[i] = make_uint4(0, 0, 0, 0);
@@ -385,44 +396,57 @@ template<bool Fp8KV, bool Pair = false> __device__ __forceinline__ void VerifyRe
         }
         return;
     }
-    Core::initialize(core);
-    // Populate all scorer lanes on short/partially live replays. Inactive
-    // heads use a zero query and never enter the shortlist.
-    for (int head = blockIdx.x * (Threads / 32) + warp; head < 8 * 16; head += gridDim.x * (Threads / 32)) {
-        if (head / 16 >= core.activeRows || *core.rows[head / 16].liveKeys <= 0) {
-            auto *dst = reinterpret_cast<B *>(core.workspace + Arena::kIqPackedOffset);
-            for (int k = lane; k < 128; k += 32) {
-                if constexpr (Workstation && Fp8KV) reinterpret_cast<unsigned char *>(dst)[head * 128 + k] = 0;
-                else if constexpr (Workstation) dst[head * 128 + k] = B(0.f);
-                else dst[Core::ImageOffset(head, k, 128) / 2] = B(0.f);
+    if (!denseShort) {
+        Core::initialize(core);
+        // Populate all scorer lanes on short/partially live replays. Inactive
+        // heads use a zero query and never enter the shortlist.
+        for (int head = blockIdx.x * (Threads / 32) + warp; head < 8 * 16; head += gridDim.x * (Threads / 32)) {
+            if (head / 16 >= core.activeRows || *core.rows[head / 16].liveKeys <= 0) {
+                auto *dst = reinterpret_cast<B *>(core.workspace + Arena::kIqPackedOffset);
+                for (int k = lane; k < 128; k += 32) {
+                    if constexpr (Workstation && Fp8KV) reinterpret_cast<unsigned char *>(dst)[head * 128 + k] = 0;
+                    else if constexpr (Workstation) dst[head * 128 + k] = B(0.f);
+                    else dst[Core::ImageOffset(head, k, 128) / 2] = B(0.f);
+                }
+                if (!lane) reinterpret_cast<float *>(core.workspace + Arena::kIndexWeightsScaledOffset)[head] = 0;
             }
-            if (!lane) reinterpret_cast<float *>(core.workspace + Arena::kIndexWeightsScaledOffset)[head] = 0;
         }
     }
-    if (blockIdx.x < ProjectionBlocks) {
+    constexpr int WkBlocks = 8;
+    const int projBlocks = denseShort ? WkBlocks : ProjectionBlocks;
+    if (blockIdx.x < projBlocks) {
         LoadProjectionInput<8, 4096>(a.normed, core.activeRows, s.projection.input);
-        auto source = [&](int col) {
-            if (col < 128) return a.wk + size_t(col) * 4096;
-            if (col < 2176) return a.wq + size_t(col - 128) * 4096;
-            return a.weight + size_t(col - 2176) * 4096;
-        };
-        auto emit = [&](int col, int row, float x) {
-            if (row >= core.activeRows) return;
-            if (col < 128)
-                ik[row * 128 + col] = __float2bfloat16_rn(x);
-            else if (col < 2176)
-                iq[row * 2048 + col - 128] = __float2bfloat16_rn(x);
-            else
-                iw[row * 16 + col - 2176] = __float2bfloat16_rn(Round(x) * .25f);
-        };
-        fastllm_dsa_projection::project_rows_mma<8, 4096, 4, 2, 12>(0, ProjectionTiles, source, s.projection.input,
-                                                                    s.projection.partial, emit);
+        if (denseShort) {
+            auto source = [&](int col) { return a.wk + size_t(col) * 4096; };
+            auto emit = [&](int col, int row, float x) {
+                if (row < core.activeRows) ik[row * 128 + col] = __float2bfloat16_rn(x);
+            };
+            fastllm_dsa_projection::project_rows_mma<8, 4096, 4, 1, 12>(0, WkBlocks, source, s.projection.input,
+                                                                        s.projection.partial, emit);
+        } else {
+            auto source = [&](int col) {
+                if (col < 128) return a.wk + size_t(col) * 4096;
+                if (col < 2176) return a.wq + size_t(col - 128) * 4096;
+                return a.weight + size_t(col - 2176) * 4096;
+            };
+            auto emit = [&](int col, int row, float x) {
+                if (row >= core.activeRows) return;
+                if (col < 128)
+                    ik[row * 128 + col] = __float2bfloat16_rn(x);
+                else if (col < 2176)
+                    iq[row * 2048 + col - 128] = __float2bfloat16_rn(x);
+                else
+                    iw[row * 16 + col - 2176] = __float2bfloat16_rn(Round(x) * .25f);
+            };
+            fastllm_dsa_projection::project_rows_mma<8, 4096, 4, 2, 12>(0, ProjectionTiles, source, s.projection.input,
+                                                                        s.projection.partial, emit);
+        }
     }
     // The Indexer uses normalized BF16 input. Main Q/K/V and the borrowed
     // O activation arena belong to the preceding full-width projection.
     cudaGridDependencySynchronize();
     // Projection of the Indexer and publication of main Q/K/V use disjoint data.
-    const int reserved = gridDim.x > ProjectionBlocks ? ProjectionBlocks : 0;
+    const int reserved = gridDim.x > projBlocks ? projBlocks : 0;
     for (int row = int(blockIdx.x) - reserved; row >= 0 && row < core.activeRows * 8; row += int(gridDim.x) - reserved) {
         const int rId = row / 8, group = row % 8;
         auto r = FastllmNaiveResolveDSARow(core.rows[rId]);
@@ -465,87 +489,91 @@ template<bool Fp8KV, bool Pair = false> __device__ __forceinline__ void VerifyRe
                     FastllmNaiveKVWriteRow{const_cast<void *>(r.key), Fp8KV} + size_t(physical) * r.keyStride + KeyWidth;
                 RotateWarp(ik + row * 128, index, 128, cs, sn);
             }
-            // Rotate and pack directly into the tensor-core scorer image.
-            auto *packed = reinterpret_cast<B *>(core.workspace + Arena::kIqPackedOffset);
-            auto *scales = reinterpret_cast<float *>(core.workspace + Arena::kIndexWeightsScaledOffset);
-            for (int h = warp; h < 16; h += Threads / 32) {
-                const B *p = iq + row * 2048 + h * 128;
-                float x = float(p[lane]), y = float(p[32 + lane]);
-                const float vals[] = {Round(Round(x * cs) - Round(y * sn)), Round(Round(y * cs) + Round(x * sn)),
-                                      float(p[64 + lane]), float(p[96 + lane])};
-                float mx = 0;
-                for (float v : vals) mx = fmaxf(mx, fabsf(v));
-                for (int step = 16; step; step >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, step));
-                const float scale = fmaxf(mx, 1e-4f) / 448.f;
-                const int head = row * 16 + h;
-                if (!lane) scales[head] = scale;
-                for (int i = 0; i < 4; ++i) {
-                    const auto value = __nv_fp8_e4m3(fmaxf(-448.f,fminf(448.f,vals[i] / scale)));
-                    if constexpr (Workstation && Fp8KV)
-                        reinterpret_cast<unsigned char *>(packed)[head * 128 + i * 32 + lane] = value.__x;
-                    else if constexpr (Workstation) packed[head * 128 + i * 32 + lane] = B(float(value));
-                    else packed[Core::ImageOffset(head, i * 32 + lane, 128) / 2] = __float2bfloat16(float(value));
+            if (!denseShort) {
+                // Rotate and pack directly into the tensor-core scorer image.
+                auto *packed = reinterpret_cast<B *>(core.workspace + Arena::kIqPackedOffset);
+                auto *scales = reinterpret_cast<float *>(core.workspace + Arena::kIndexWeightsScaledOffset);
+                for (int h = warp; h < 16; h += Threads / 32) {
+                    const B *p = iq + row * 2048 + h * 128;
+                    float x = float(p[lane]), y = float(p[32 + lane]);
+                    const float vals[] = {Round(Round(x * cs) - Round(y * sn)), Round(Round(y * cs) + Round(x * sn)),
+                                          float(p[64 + lane]), float(p[96 + lane])};
+                    float mx = 0;
+                    for (float v : vals) mx = fmaxf(mx, fabsf(v));
+                    for (int step = 16; step; step >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, step));
+                    const float scale = fmaxf(mx, 1e-4f) / 448.f;
+                    const int head = row * 16 + h;
+                    if (!lane) scales[head] = scale;
+                    for (int i = 0; i < 4; ++i) {
+                        const auto value = __nv_fp8_e4m3(fmaxf(-448.f,fminf(448.f,vals[i] / scale)));
+                        if constexpr (Workstation && Fp8KV)
+                            reinterpret_cast<unsigned char *>(packed)[head * 128 + i * 32 + lane] = value.__x;
+                        else if constexpr (Workstation) packed[head * 128 + i * 32 + lane] = B(float(value));
+                        else packed[Core::ImageOffset(head, i * 32 + lane, 128) / 2] = __float2bfloat16(float(value));
+                    }
                 }
             }
         }
     }
     grid.sync();
+    if (!denseShort) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
-    ScoreOwner<Fp8KV>(a, s);
+        ScoreOwner<Fp8KV>(a, s);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-    const bool directSort = Pair &&
-        reinterpret_cast<const int *>(core.workspace + Arena::kRadixControlOffset)[8] <= Threads * ShortItems;
-    HopperIndex(core, s, directSort);
+        const bool directSort =
+            reinterpret_cast<const int *>(core.workspace + Arena::kRadixControlOffset)[8] <= Threads * ShortItems;
+        HopperIndex(core, s, directSort);
 #else
-    Core::run<false>(core, s.core, true, true);
+        Core::run<false>(core, s.core, true, true);
 #endif
-    // Core publishes its candidates before returning. Sort directly from that scratch.
-    // The sharded selector emits exact members in token order. Stable radix
-    // sorting preserves the baseline score order and lower-token tie break.
+        // Core publishes its candidates before returning. Sort directly from that scratch.
+        // The sharded selector emits exact members in token order. Stable radix
+        // sorting preserves the baseline score order and lower-token tie break.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-    if (directSort) {
-        if (blockIdx.x < core.activeRows) {
-            const int row = blockIdx.x, length = max(0, *core.rows[row].liveKeys);
-            const float *scores = reinterpret_cast<const float *>(core.workspace + Arena::kIndexLogitsOffset)
-                                + size_t(row) * Arena::kMaxSeqLen;
-            unsigned keys[ShortItems];
-            int ids[ShortItems];
+        if (directSort) {
+            if (blockIdx.x < core.activeRows) {
+                const int row = blockIdx.x, length = max(0, *core.rows[row].liveKeys);
+                const float *scores = reinterpret_cast<const float *>(core.workspace + Arena::kIndexLogitsOffset)
+                                    + size_t(row) * Arena::kMaxSeqLen;
+                unsigned keys[ShortItems];
+                int ids[ShortItems];
 #pragma unroll
-            for (int i = 0; i < ShortItems; ++i) {
-                int token = t * ShortItems + i;
-                ids[i] = token < length ? token : -1;
-                keys[i] = token < length ? Core::ordered_float_key(scores[token]) : 0;
+                for (int i = 0; i < ShortItems; ++i) {
+                    int token = t * ShortItems + i;
+                    ids[i] = token < length ? token : -1;
+                    keys[i] = token < length ? Core::ordered_float_key(scores[token]) : 0;
+                }
+                ShortSort(s.shortSort).SortDescending(keys, ids);
+#pragma unroll
+                for (int i = 0; i < ShortItems; ++i)
+                    if (t * ShortItems + i < 2048) a.selected[row * 2048 + t * ShortItems + i] = ids[i];
             }
-            ShortSort(s.shortSort).SortDescending(keys, ids);
-#pragma unroll
-            for (int i = 0; i < ShortItems; ++i)
-                if (t * ShortItems + i < 2048) a.selected[row * 2048 + t * ShortItems + i] = ids[i];
-        }
-    } else
+        } else
 #endif
-    if (blockIdx.x < core.activeRows) {
-        const int row = blockIdx.x, count = min(2048, max(0, *core.rows[row].liveKeys));
-        const auto *candidates = reinterpret_cast<const int *>(core.workspace + Arena::kIndexSelectsOffset) + row * 2048;
-        auto *ids = a.selected + row * 2048;
-        auto *logits =
-            (const float *)(core.workspace + Arena::kIndexLogitsOffset) + size_t(row) * Arena::kMaxSeqLen;
-        unsigned keys[6];
-        int tokens[6];
-        for (int i = 0; i < 6; ++i) {
-            int slot = t * 6 + i;
+        if (blockIdx.x < core.activeRows) {
+            const int row = blockIdx.x, count = min(2048, max(0, *core.rows[row].liveKeys));
+            const auto *candidates = reinterpret_cast<const int *>(core.workspace + Arena::kIndexSelectsOffset) + row * 2048;
+            auto *ids = a.selected + row * 2048;
+            auto *logits =
+                (const float *)(core.workspace + Arena::kIndexLogitsOffset) + size_t(row) * Arena::kMaxSeqLen;
+            unsigned keys[6];
+            int tokens[6];
+            for (int i = 0; i < 6; ++i) {
+                int slot = t * 6 + i;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-            int token = slot < count ? (*core.rows[row].liveKeys <= 2048 ? slot : candidates[slot]) : -1;
+                int token = slot < count ? (*core.rows[row].liveKeys <= 2048 ? slot : candidates[slot]) : -1;
 #else
-            int token = slot < count ? (Workstation && *core.rows[row].liveKeys <= 2048 ? slot : candidates[slot]) : -1;
+                int token = slot < count ? (Workstation && *core.rows[row].liveKeys <= 2048 ? slot : candidates[slot]) : -1;
 #endif
-            tokens[i] = token;
-            keys[i] = token >= 0 ? Core::ordered_float_key(logits[token]) : 0;
+                tokens[i] = token;
+                keys[i] = token >= 0 ? Core::ordered_float_key(logits[token]) : 0;
+            }
+            ScoreSort(s.radix).SortDescending(keys, tokens);
+            for (int i = 0; i < 6; ++i)
+                if (t * 6 + i < 2048) ids[t * 6 + i] = tokens[i];
         }
-        ScoreSort(s.radix).SortDescending(keys, tokens);
-        for (int i = 0; i < 6; ++i)
-            if (t * 6 + i < 2048) ids[t * 6 + i] = tokens[i];
+        grid.sync();
     }
-    grid.sync();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
     if constexpr (Fp8KV) {
         ExactFp8Attention(a, s, query);

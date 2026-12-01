@@ -32,6 +32,8 @@
 #include <cooperative_groups.h>
 #include "fastllm-cuda-ordered-reduce.cuh"
 #include "fastllm-cuda-router-topk.cuh"
+#include "devices/cuda/fastllm-cuda-launch.cuh"
+#include "devices/cuda/fastllm-cuda-pdl.cuh"
 #include "fastllm-rmsnorm-decode.cuh"
 #include "fastllm-cuda-norm.cuh"
 #include "attention/fastllm-kda-prefill.cuh"
@@ -12634,19 +12636,24 @@ __global__ void FastllmSelectExpertFixedTopKKernel(const float *logits, const fl
 namespace {
 // Sort one warp's 32 keys, then merge the upper halves. Keeping 16 per
 // warp preserves the ninth key, needed to detect a tie across the cutoff.
+template<bool WaitPdl = false>
 __global__ void SelectExpertEightRows(const float *probability, const float *bias,
         int32_t *ids, float *scores, int normalize, float scale) {
     constexpr int top = 8, experts = 256;
+    const int row = blockIdx.x, thread = threadIdx.x, lane = thread % 32, warp = thread / 32;
+    const float biasVal = bias[thread];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (WaitPdl) {
+        cudaGridDependencySynchronize();
+    }
     // The verify expert can initialize its per-CTA barriers and tensor memory
     // before its grid dependency wait, while this CTA selects the routes.
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
-    const int row = blockIdx.x, thread = threadIdx.x, lane = thread % 32, warp = thread / 32;
     probability += row * experts;
     ids += row * top;
     scores += row * top;
-    float key = probability[thread] + bias[thread];
+    float key = probability[thread] + biasVal;
     if (!isfinite(key)) key = -FLT_MAX;
     int id = thread;
     auto exchange = [&](int distance, bool keepHigh) {
@@ -13885,9 +13892,21 @@ bool FastllmCudaSelectExpert(const fastllm::Data &logits, const fastllm::Data *g
         FastllmSelectExpertFixedTopKKernel<false, 384, 6><<<n, 32>>>(
             cudaLogits, cudaBias, cudaIndex, cudaScore,
             hasBias, needNorm, routeScale);
+    } else if (numExperts == 256 && topk == 8 && n <= 8 && hasBias &&
+               FastllmCudaRuntimeArch() == 90) {
+        bool launched = false;
+        if (fastllm::cuda_pdl::Follows(fastllm::cuda_pdl::Producer::VerifyRouter)) {
+            launched = fastllm::cuda_launch::Launch<SelectExpertEightRows<true>>(
+                n, 256, 0, cudaStreamPerThread, cudaLogits, cudaBias, cudaIndex, cudaScore, needNorm, routeScale);
+            if (!launched) cudaGetLastError();
+        }
+        if (!launched) {
+            SelectExpertEightRows<false><<<n, 256>>>(cudaLogits, cudaBias, cudaIndex, cudaScore, needNorm, routeScale);
+        }
+        fastllm::cuda_pdl::Mark(fastllm::cuda_pdl::Producer::VerifyRouter);
     } else if (numExperts == 256 && topk == 8 && n == 8 && hasBias &&
                (FastllmCudaRuntimeArch() == 100 || FastllmCudaRuntimeArch() == 103)) {
-        SelectExpertEightRows<<<n, 256>>>(cudaLogits, cudaBias, cudaIndex, cudaScore, needNorm, routeScale);
+        SelectExpertEightRows<false><<<n, 256>>>(cudaLogits, cudaBias, cudaIndex, cudaScore, needNorm, routeScale);
     } else if (numExperts == 256 && topk == 8) {
         // Each CTA handles one row; this specialization has no batch-size limit.
         FastllmSelectExpertFixedTopKKernel<false, 256, 8><<<n, 32>>>(

@@ -148,8 +148,8 @@ auto SelectProjection(int rows, int inner, int channels, bool splitFits) {
     return rows <= 32 ? Medium32::Run : rows <= 64 ? Medium64::Run : Large::Run;
 }
 
-using Packed8 = Projection<256, 8, 6, true, false, true>;
-using PackedSplit8 = Projection<64, 8, 6, true, true, true>;
+using Packed8 = Projection<192, 8, 6, true, false, true>;
+using PackedSplit8 = Projection<64, 8, 6, true, true, true, false, true>;
 using Packed16 = Projection<256, 16, 5, true, false, true>;
 using PackedSplit16 = Projection<64, 16, 6, true, true, true>;
 
@@ -237,8 +237,8 @@ template<bool Pdl> bool ProjectPackedVerify(FastllmMxfp8Activation x, const fast
     const auto run = x.rows > 8
         ? (split ? Projection<64, 16, 6, true, true, true, Pdl>::Run
                  : Projection<256, 16, 5, true, false, true, Pdl>::Run)
-        : split ? Projection<64, 8, 6, true, true, true, Pdl>::Run
-                           : Projection<256, 8, 6, true, false, true, Pdl>::Run;
+        : split ? Projection<64, 8, 6, true, true, true, Pdl, true>::Run
+                : Projection<192, 8, 6, true, false, true, Pdl>::Run;
     return run(x.values, w.cudaData, reinterpret_cast<float *>(x.scales), static_cast<float *>(w.extraCudaData[0]),
                static_cast<__nv_bfloat16 *>(out), nullptr, x.rows, x.width, w.dims[0], x.pitch);
 }

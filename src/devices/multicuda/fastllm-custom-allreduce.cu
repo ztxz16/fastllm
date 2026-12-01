@@ -1485,6 +1485,9 @@ void FastllmCustomAllGatherRMSNormKernel(CustomArPointers data,
         const float *weight, CustomArNormBF16 *output, float eps, int rank, int rows) {
     __shared__ float sums[RowsPerBlock][8];
     CustomArRankData pointers = data.Load();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
     CustomArBarrierStart<Ranks>(signals, self, rank);
     // The launcher fits all row groups into the existing collective signal
     // slots. Each group keeps the same 256-lane RMSNorm reduction tree.
@@ -3258,8 +3261,8 @@ bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm
     const auto replicatedFront = !rows.empty() && rows.front().capacity <= 2048
         ? hopper_verify::ReplicatedProjection<true> : hopper_verify::ReplicatedProjection<false>;
     const bool fp8Ring = ring && !rows.empty() && rows.front().fp8;
-    const auto qkvStage = fp8Ring ? hopper_verify::SwaQkv<true> : hopper_verify::SwaQkv<false>;
-    bool splitRing = eligible && ring && count <= 8 && routerWeight &&
+    const auto qkvStage = hopper_verify::SwaQkv<true>;
+    bool splitRing = eligible && ring && count <= 8 &&
         state.taggedPeer && state.taggedPeer->CanUse(count * 4096) &&
         !(reinterpret_cast<uintptr_t>(qkvWeight.extraCudaData[0]) & 15) &&
         std::all_of(rows.begin(), rows.end(), [&](const auto &r) { return r.fp8 == fp8Ring; });
@@ -3268,7 +3271,7 @@ bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm
         cudaGetLastError();
         splitRing = false;
     }
-    if (splitRing) kernel = fp8Ring ? hopper_verify::SwaPackedOutput<true> : hopper_verify::SwaPackedOutput<false>;
+    if (splitRing) kernel = fp8Ring ? hopper_verify::SwaPackedOutput<true, true> : hopper_verify::SwaPackedOutput<true, false>;
     if (feature) {
         eligible = eligible && ring && local(*feature, BFLOAT16) && feature->dims == hidden.dims;
         for (const auto *data : std::initializer_list<const Data *>{&input, &hidden, &normed, &projected, &q,
@@ -3428,7 +3431,7 @@ bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm
                 8, hopper_verify::Threads, 0, cudaStreamPerThread, a,
                 feature ? static_cast<__nv_bfloat16 *>(feature->cudaData) : nullptr);
             if (result != cudaSuccess) return result;
-            return fastllm::cuda_launch::LaunchProgrammatic<hopper_verify::SwaQkv<fp8>>(
+            return fastllm::cuda_launch::LaunchProgrammatic<hopper_verify::SwaQkv<true>>(
                 hopper_verify::QkvTiles, hopper_verify::Threads, hopper_verify::QkvStageBytes, cudaStreamPerThread, a);
         };
         status = fp8Ring ? launchStages(std::true_type{}) : launchStages(std::false_type{});
@@ -3453,9 +3456,14 @@ bool FastllmCudaNaiveHopperVerifyLayer(const fastllm::Data &input, const fastllm
         cfg.attrs = attrs;
         cfg.numAttrs = 2;
         status = cudaLaunchKernelExC(&cfg, (const void *)kernel, args);
-        if (status == cudaSuccess)
-            status = fastllm::cuda_launch::LaunchProgrammatic<hopper_verify::SwaNormRouter>(((count + 3) / 4) * 64,
-                hopper_verify::Threads, 0, cudaStreamPerThread, a);
+        if (status == cudaSuccess) {
+            if (routerWeight)
+                status = fastllm::cuda_launch::LaunchProgrammatic<hopper_verify::SwaNormRouter>(((count + 3) / 4) * 64,
+                    hopper_verify::Threads, 0, cudaStreamPerThread, a);
+            else
+                status = fastllm::cuda_launch::LaunchProgrammatic<hopper_verify::SwaPostNorm>(
+                    count, hopper_verify::Threads, 0, cudaStreamPerThread, a);
+        }
     } else if (status == cudaSuccess) {
         status = cudaLaunchCooperativeKernel((const void *)kernel, grid, hopper_verify::Threads, args,
                                             dynamicBytes, cudaStreamPerThread);
@@ -4988,6 +4996,7 @@ FastllmVerifyOutput FastllmCudaVerifyAttention(const FastllmNaiveVerifyAttention
                 x.sliding, x.theta, x.valueScale, x.eps, device, x.sliding ? nullptr : &index,
                 x.routerWeight, x.router, table, x.feature)) return Result::Unsupported;
         if (x.sliding && x.router) fastllm::cuda_pdl::Mark(fastllm::cuda_pdl::Producer::VerifyRouter);
+        else if (!x.router) fastllm::cuda_pdl::Mark(fastllm::cuda_pdl::Producer::SwaOutput);
         return x.router ? Result::Router : Result::Normalized;
     }
 #endif

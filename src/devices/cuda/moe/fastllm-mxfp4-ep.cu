@@ -221,6 +221,9 @@ template<unsigned MaxRows> struct PrepareEpRows : PrepareEpSource {
     __device__ int expert(unsigned slot) const { return active(slot / 8) ? physicalEpExpert(ids[slot], map) : -1; }
     template<unsigned Threads = 32>
     __device__ void prepareSource(const fm::layout::MegaMoEBuffers &b) const {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (MaxRows == 8) cudaGridDependencySynchronize();
+#endif
         const unsigned t = blockIdx.x * Threads + threadIdx.x;
         if (t < slots) {
             static_cast<int64_t *>(b.input_topk_idx_buffer.base)[t] = expert(t);
@@ -479,7 +482,8 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
         auto sym = fm::layout::SymBuffer<R>(peers, l.rank);
         constexpr auto kernel = Plan<CAP>::template kernel<BM, STAGES, SWAP, RS, LocalRows, Grouped, Prologue>();
         constexpr int threads = fm::sm90_mxfp4_num_threads(SWAP, RS, BM);
-        if constexpr (R == 1 && std::is_same_v<Prologue, VerifyInput<8>>) {
+        if constexpr ((R == 1 && std::is_same_v<Prologue, VerifyInput<8>>) ||
+                      (R == 8 && std::is_same_v<Prologue, PrepareEpRows<8>>)) {
             if (fastllm::cuda_pdl::Follows(fastllm::cuda_pdl::Producer::VerifyRouter)) {
                 check(fastllm::cuda_launch::LaunchProgrammatic<kernel>(l.gridCtas, threads, SMEM, cudaStreamPerThread,
                     y, static_cast<int *>(nullptr), uint32_t(rows), sym, d.a1, d.s1, d.out, d.a2, d.s2,
@@ -523,6 +527,7 @@ template<int R, int E = 256, int K = 8, int I = 2048> struct Mega {
                     PrepareEpVerify<128>{{source, static_cast<unsigned>(rows)}, l.decodeDescriptors[1]});
             check(cudaGetLastError());
             if (stage && rows) check(cudaMemcpyAsync(y, dst, size_t(rows) * H * sizeof(uint16_t), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            else if (commonRows <= 8) fastllm::cuda_pdl::Mark(fastllm::cuda_pdl::Producer::VerifyExperts);
             return;
         }
         const size_t offset = CAP == DECODE_CAP ? 0 : Decode::bytes();

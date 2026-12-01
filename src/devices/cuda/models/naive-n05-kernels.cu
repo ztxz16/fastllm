@@ -185,15 +185,28 @@ __global__ void BatchRouterSigmoid4096Vector(const BF16 *input, const float *wei
 
 // Each lane owns two adjacent partials of the reference GEMV. Combining the
 // pair before the warp reduction preserves every FP32 accumulation and tie.
-template<int Rows> __global__ void RouterPairs4096(const BF16 *input, const float *weight,
-                                                    float *output, int rows, int experts) {
+template<int Rows, bool WaitPdl = false>
+__global__ void RouterPairs4096(const BF16 *input, const float *weight,
+                                float *output, int rows, int experts) {
     const int t = threadIdx.x, first = blockIdx.y * Rows, expert = blockIdx.x;
     __shared__ float sums[Rows][8];
     float partial[Rows][2]{};
+    const float *wRow = weight + size_t(expert) * 4096;
+    float2 preW[WaitPdl ? 4 : 1];
+    if constexpr (WaitPdl) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            preW[i] = *reinterpret_cast<const float2 *>(wRow + t * 2 + i * 256);
+        }
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        cudaGridDependencySynchronize();
+        if (t == 0) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int col = t * 2 + i * 256;
-        const float2 w = *reinterpret_cast<const float2 *>(weight + size_t(expert) * 4096 + col);
+        const float2 w = WaitPdl && i < 4 ? preW[i] : *reinterpret_cast<const float2 *>(wRow + col);
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
             const auto *x = reinterpret_cast<const __nv_bfloat162 *>(
@@ -211,13 +224,15 @@ template<int Rows> __global__ void RouterPairs4096(const BF16 *input, const floa
         if (t % 16 == 0) sums[r][t / 16] = value;
     }
     __syncthreads();
-    const int r = t / 32, lane = t % 32;
-    if (r >= Rows) return;
-    float value = lane < 8 ? sums[r][lane] : 0.f;
+    const int lane = t % 32;
 #pragma unroll
-    for (int d = 1; d < 8; d *= 2) value += __shfl_down_sync(~0u, value, d);
-    if (lane == 0 && first + r < rows)
-        output[size_t(first + r) * experts + expert] = 1.0 / (1.0 + expf(-(value + 0.0f)));
+    for (int r = t / 32; r < Rows; r += 4) {
+        float value = lane < 8 ? sums[r][lane] : 0.f;
+#pragma unroll
+        for (int d = 1; d < 8; d *= 2) value += __shfl_down_sync(~0u, value, d);
+        if (lane == 0 && first + r < rows)
+            output[size_t(first + r) * experts + expert] = 1.0 / (1.0 + expf(-(value + 0.0f)));
+    }
 }
 
 constexpr int kRouterTileRows = 8, kRouterTileExperts = 4;
@@ -6660,7 +6675,17 @@ bool TryRouterKernel(const fastllm::Data &input, const fastllm::Data &weight, fa
     Output(output, FLOAT32, dims);
     auto kernel = Kernel;
     if constexpr (SwaConsumer != nullptr) {
-        if (FastllmCudaRuntimeArch() == 120 && cuda_pdl::Prepare(cuda_pdl::Producer::SwaOutput))
+        const int arch = FastllmCudaRuntimeArch();
+        if (arch == 90 && cuda_pdl::Follows(cuda_pdl::Producer::SwaOutput)) {
+            const bool launched = cuda_launch::Launch<SwaConsumer>(
+                grid, Threads, 0, cudaStreamPerThread,
+                (const BF16 *)input.cudaData, (const float *)weight.cudaData,
+                (float *)output.cudaData, extra...);
+            AssertInFastLLM(launched, "Failed to launch the Hopper router after SWA output.");
+            cuda_pdl::Mark(cuda_pdl::Producer::VerifyRouter);
+            return true;
+        }
+        if (arch == 120 && cuda_pdl::Prepare(cuda_pdl::Producer::SwaOutput))
             kernel = SwaConsumer;
     }
     kernel<<<grid, Threads>>>((const BF16 *)input.cudaData, (const float *)weight.cudaData,
@@ -6695,7 +6720,26 @@ bool FastllmCudaNaiveRouterSigmoid(const fastllm::Data &input,
     const int rowTiles = 1 + (rows - 1) / kRouterTileRows;
     const bool blackwell = arch == 100 || arch == 103;
     const bool hopperVerify = arch == 90 && rows <= 8 && experts == 256;
-    if ((blackwell || hopperVerify) && rows >= 2 && ((uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) & 7) == 0) {
+    if (hopperVerify && rows >= 2 && ((uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) & 7) == 0) {
+        auto dims = input.dims;
+        dims.back() = experts;
+        Output(output, FLOAT32, dims);
+        const dim3 grid(experts, 1);
+        const bool launched = cuda_launch::Launch<RouterPairs4096<8, true>>(
+            grid, 128, 0, cudaStreamPerThread,
+            (const BF16 *)input.cudaData, (const float *)weight.cudaData,
+            (float *)output.cudaData, rows, experts);
+        if (!launched) {
+            cudaGetLastError();
+            RouterPairs4096<8, false><<<grid, 128, 0, cudaStreamPerThread>>>(
+                (const BF16 *)input.cudaData, (const float *)weight.cudaData,
+                (float *)output.cudaData, rows, experts);
+            CheckLaunch();
+        }
+        cuda_pdl::Mark(cuda_pdl::Producer::VerifyRouter);
+        return true;
+    }
+    if (blackwell && rows >= 2 && ((uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) & 7) == 0) {
         constexpr int wideRows = 8, wideExperts = 4;
         const int rowTiles = (rows + wideRows - 1) / wideRows;
         // Keep the narrow launch when a wider tile would leave too few blocks.
@@ -6741,13 +6785,27 @@ struct SaveNormalized {
 };
 // Vectorize global transfers, then read the rounded residual from shared
 // memory in the original 256-lane order for an identical FP32 reduction.
-__global__ void AddRMSNormPackedRows(BF16 *hidden, const BF16 *branch, const float *gamma, BF16 *output,
-                                     float eps, FastllmMxfp8Activation packed) {
+template <bool HasPacked, bool ExportFeature = false, bool WaitPdl = false>
+__global__ void AddRMSNorm4096Fast(BF16 *hidden, const BF16 *branch, const float *gamma, BF16 *output,
+                                   float eps, FastllmMxfp8Activation packed, BF16 *feature, size_t featureStride) {
     constexpr int width = 4096, threads = 256, parts = width / (threads * 8);
     const int row = blockIdx.x, tid = threadIdx.x;
     const size_t base = size_t(row) * width;
     __shared__ __align__(16) BF16 residual[width];
     __shared__ float partial[8];
+    float4 affine[parts][2];
+#pragma unroll
+    for (int j = 0; j < parts; ++j) {
+        const int col = (tid + j * threads) * 8;
+        affine[j][0] = *reinterpret_cast<const float4 *>(gamma + col);
+        affine[j][1] = *reinterpret_cast<const float4 *>(gamma + col + 4);
+    }
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (WaitPdl) cudaGridDependencySynchronize();
+    if constexpr (WaitPdl || HasPacked) {
+        if (tid == 0 && (!HasPacked || packed.rows <= 8)) cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
     uint4 values[parts];
 #pragma unroll
     for (int j = 0; j < parts; ++j) {
@@ -6761,6 +6819,9 @@ __global__ void AddRMSNormPackedRows(BF16 *hidden, const BF16 *branch, const flo
         values[j] = a;
         *reinterpret_cast<uint4 *>(residual + col) = a;
         *reinterpret_cast<uint4 *>(hidden + base + col) = a;
+        if constexpr (ExportFeature) {
+            *reinterpret_cast<uint4 *>(feature + size_t(row) * featureStride + col) = a;
+        }
     }
     __syncthreads();
     float sum = 0.f;
@@ -6777,19 +6838,26 @@ __global__ void AddRMSNormPackedRows(BF16 *hidden, const BF16 *branch, const flo
 #pragma unroll
     for (int j = 0; j < parts; ++j) {
         const int col = (tid + j * threads) * 8;
-        float4 affine[2] = {*reinterpret_cast<const float4 *>(gamma + col),
-                            *reinterpret_cast<const float4 *>(gamma + col + 4)};
         uint4 value = values[j];
         auto *pairs = reinterpret_cast<__nv_bfloat162 *>(&value);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             float2 x = __bfloat1622float2(pairs[i]);
             x = __bfloat1622float2(__floats2bfloat162_rn(x.x * inv, x.y * inv));
-            const float2 w = reinterpret_cast<const float2 *>(affine)[i];
+            const float2 w = reinterpret_cast<const float2 *>(affine[j])[i];
             pairs[i] = __floats2bfloat162_rn(x.x * w.x, x.y * w.y);
         }
         *reinterpret_cast<uint4 *>(output + base + col) = value;
-        fastllm_mxfp8::Store8(packed, row, col, value);
+        if constexpr (HasPacked) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+            if (packed.swizzledRowOffset < 0 &&
+                ((packed.rows > 16 && packed.rows <= 32) || (packed.rows > 64 && packed.rows <= 128))) {
+                naive_prefill_mma::StoreSwaBlock32(packed, row, col, value);
+                continue;
+            }
+#endif
+            fastllm_mxfp8::Store8(packed, row, col, value);
+        }
     }
 }
 template<bool ExportFeature>
@@ -6846,9 +6914,26 @@ bool FastllmCudaNaiveTryAddRMSNormFeature(fastllm::Data &hidden, const fastllm::
     if (rows > 64 || !packed.Matches(rows, width) || packed.swizzledRowOffset >= 0 ||
         size_t(rows) > features.Count(0) / stride) return false;
     Output(output, BFLOAT16, hidden.dims);
-    AddRMSNormMxfp8Feature<<<rows, 256>>>((BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
-        (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, packed,
-        (BF16 *)features.cudaData + size_t(column) * width, stride);
+    const auto addresses = uintptr_t(hidden.cudaData) | uintptr_t(branch.cudaData) |
+                           uintptr_t(output.cudaData) | uintptr_t(weight.cudaData) |
+                           uintptr_t(features.cudaData);
+    if ((addresses & 15) == 0 && (stride & 7) == 0) {
+        if (rows <= 8 && fastllm::cuda_pdl::Follows(fastllm::cuda_pdl::Producer::VerifyExperts)) {
+            const bool launched = cuda_launch::Launch<AddRMSNorm4096Fast<true, true, true>>(
+                rows, 256, 0, cudaStreamPerThread, (BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
+                (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, packed,
+                (BF16 *)features.cudaData + size_t(column) * width, stride);
+            if (launched) return true;
+            cudaGetLastError();
+        }
+        AddRMSNorm4096Fast<true, true, false><<<rows, 256>>>((BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
+            (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, packed,
+            (BF16 *)features.cudaData + size_t(column) * width, stride);
+    } else {
+        AddRMSNormMxfp8Feature<<<rows, 256>>>((BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
+            (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, packed,
+            (BF16 *)features.cudaData + size_t(column) * width, stride);
+    }
     CheckLaunch();
     return true;
 }
@@ -6862,18 +6947,44 @@ void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden, const fastllm::Data
     Output(output, fastllm::BFLOAT16, hidden.dims);
     const int channels = hidden.dims.back();
     const int rows = hidden.Count(0) / channels;
+    const auto addresses = uintptr_t(hidden.cudaData) | uintptr_t(branch.cudaData) |
+                           uintptr_t(output.cudaData) | uintptr_t(weight.cudaData);
     if (packed) {
         if (channels == 4096 && packed->Matches(rows, channels)) {
-            const auto addresses = uintptr_t(hidden.cudaData) | uintptr_t(branch.cudaData) |
-                                   uintptr_t(output.cudaData) | uintptr_t(weight.cudaData);
-            auto kernel = (rows >= FastllmNaivePackedNormMinPrefillRows || packed->swizzledRowOffset >= 0) && (addresses & 15) == 0
-                ? AddRMSNormPackedRows : AddRMSNormMxfp8;
-            kernel<<<rows, 256>>>((BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
-                (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, *packed);
+            if ((addresses & 15) == 0) {
+                if (rows <= 8 && FastllmCudaRuntimeArch() == 90 &&
+                    fastllm::cuda_pdl::Follows(fastllm::cuda_pdl::Producer::VerifyExperts)) {
+                    const bool launched = fastllm::cuda_launch::Launch<AddRMSNorm4096Fast<true, false, true>>(
+                        rows, 256, 0, cudaStreamPerThread, (BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
+                        (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, *packed,
+                        static_cast<BF16 *>(nullptr), size_t(0));
+                    if (launched) return;
+                    cudaGetLastError();
+                }
+                AddRMSNorm4096Fast<true, false, false><<<rows, 256>>>((BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
+                    (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, *packed, nullptr, 0);
+            } else {
+                AddRMSNormMxfp8<<<rows, 256>>>((BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
+                    (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, *packed);
+            }
             CheckLaunch();
             return;
         }
         *packed = {};
+    }
+    if (channels == 4096 && rows < 128 && (addresses & 15) == 0) {
+        if (rows <= 8 && FastllmCudaRuntimeArch() == 90) {
+            const bool launched = fastllm::cuda_launch::Launch<AddRMSNorm4096Fast<false, false, true>>(
+                rows, 256, 0, cudaStreamPerThread, (BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
+                (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, FastllmMxfp8Activation{},
+                static_cast<BF16 *>(nullptr), size_t(0));
+            if (launched) return;
+            cudaGetLastError();
+        }
+        AddRMSNorm4096Fast<false, false, false><<<rows, 256>>>((BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
+            (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, FastllmMxfp8Activation{}, nullptr, 0);
+        CheckLaunch();
+        return;
     }
     if (channels == 4096 && rows >= 128 &&
         ((uintptr_t)hidden.cudaData | (uintptr_t)branch.cudaData | (uintptr_t)output.cudaData) % 4 == 0 &&
