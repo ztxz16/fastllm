@@ -1,5 +1,7 @@
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/naive-n05-indexer-attention.cuh"
 #include "naive-n05-indexer.cuh"
+#include "naive-n05-dsa-flash-sm90.cuh"
 #include <unordered_set>
 
 namespace naive_indexer {
@@ -330,3 +332,77 @@ bool LaunchWgmmaScores(const WgmmaGroup *groups, int groupCount, int queries,
     return true;
 }
 } // namespace naive_indexer
+
+bool FastllmCudaTrySm90FlashDsaPrefill(const std::vector<FastllmNaivePrefillAttentionItem> &items,
+        const fastllm::Data &sink, int heads, int kvHeads, int dim, int valueDim) {
+    using namespace fastllm;
+    if (items.empty() || FastllmCudaRuntimeArch() != 90) return false;
+    if (heads <= 0 || kvHeads <= 0 || heads % kvHeads != 0 || (heads / kvHeads) % 16 != 0 ||
+        dim != 192 || valueDim != 128) return false;
+    const float *sinkPtr = nullptr;
+    if (!sink.dims.empty()) {
+        if (sink.dataType != FLOAT32 || sink.dataDevice != DataDevice::CUDA || !sink.cudaData ||
+            sink.Count(0) < (uint64_t)heads) return false;
+        sinkPtr = (const float *)sink.cudaData;
+    }
+    const DataType kvType = items.front().key ? items.front().key->dataType : DATA_AUTO_NONE;
+    if (kvType != FP8_E4M3 && kvType != BFLOAT16) return false;
+    for (const auto &item : items) {
+        if (!item.query || !item.key || !item.value || !item.indices || !item.output || item.past < 0 ||
+            item.packed.completedRows != nullptr) return false;
+        const auto &q = *item.query, &k = *item.key, &v = *item.value, &ids = *item.indices;
+        if (q.dims.size() != 3 || q.dims[0] != 1 || q.dims[1] <= 0 || q.dims[2] != (int64_t)heads * 192 ||
+            k.dims.size() != 3 || k.dims[0] != 1 || k.dims[1] <= 0 || k.dims[2] < (int64_t)kvHeads * 192 ||
+            k.dims[2] % 8 != 0 ||
+            v.dims.size() != 3 || v.dims[0] != 1 || v.dims[1] != k.dims[1] || v.dims[2] != (int64_t)kvHeads * 128 ||
+            q.dataType != BFLOAT16 || k.dataType != kvType || v.dataType != kvType ||
+            q.dataDevice != DataDevice::CUDA || k.dataDevice != DataDevice::CUDA || v.dataDevice != DataDevice::CUDA ||
+            q.dataDeviceIds != k.dataDeviceIds || q.dataDeviceIds != v.dataDeviceIds ||
+            !q.cudaData || !k.cudaData || !v.cudaData ||
+            (size_t)q.cudaData % 16 != 0 ||
+            ids.dataType != INT32 || ids.dims.size() != 2 || ids.dims[0] != q.dims[1] || ids.dims[1] <= 0 ||
+            ids.dataDevice != DataDevice::CUDA || ids.dataDeviceIds != q.dataDeviceIds || !ids.cudaData)
+            return false;
+        if (q.dataDeviceIds.size() != 1 || q.dataDeviceIds.front() != FastllmCudaGetDevice() ||
+            (sinkPtr && sink.dataDeviceIds != q.dataDeviceIds)) return false;
+        if ((k.isPagedKVCache && (!k.pagedKVCacheData || k.pageLen <= 0)) ||
+            (v.isPagedKVCache && (!v.pagedKVCacheData || v.pageLen <= 0))) return false;
+        FastllmNaiveKV kvK(k), kvV(v);
+        if (!kvK.base || !kvV.base || kvK.fp4 || kvV.fp4 ||
+            (size_t)kvK.base % 16 != 0 || (size_t)kvV.base % 16 != 0) return false;
+    }
+    const bool fp8 = (kvType == FP8_E4M3);
+    naive_dsa_sm90::Batch batch{};
+    auto flush = [&]() -> bool {
+        if (!batch.count) return true;
+        bool ok = naive_dsa_sm90::LaunchFlashPrefill(batch, fp8, sinkPtr, heads, kvHeads);
+        batch.count = 0;
+        batch.rows = 0;
+        return ok;
+    };
+    for (const auto &item : items) {
+        const auto &q = *item.query, &k = *item.key, &v = *item.value, &ids = *item.indices;
+        const int rows = q.dims[1];
+        auto &out = *item.output;
+        out.dataType = BFLOAT16; out.UpdateUnitSize();
+        out.Resize({1, rows, heads * 128});
+        out.ToDevice(DataDevice::CUDA, q.dataDeviceIds, false);
+        out.Allocate(false);
+        if (batch.count == naive_dsa_sm90::kMaxBatchEntries) {
+            if (!flush()) return false;
+        }
+        auto &e = batch.entries[batch.count++];
+        e.query = (const __nv_bfloat16 *)q.cudaData;
+        e.key = FastllmNaiveKV(k);
+        e.value = FastllmNaiveKV(v);
+        e.indices = (const int *)ids.cudaData;
+        e.output = (__nv_bfloat16 *)out.cudaData;
+        e.rowOffset = batch.rows;
+        e.keys = k.dims[1];
+        e.topK = ids.dims[1];
+        e.past = item.past;
+        e.keyStride = k.dims[2];
+        batch.rows += rows;
+    }
+    return flush();
+}

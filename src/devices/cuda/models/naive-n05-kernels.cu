@@ -6079,10 +6079,16 @@ bool FastllmCudaTryNaiveIndexerAttention(const FastllmNaivePrefillAttentionItem 
 static void NaiveBatchAttention(const std::vector<FastllmNaivePrefillAttentionItem> &items,
         const fastllm::Data &sink, int heads, int kvHeads, int dim, int valueDim, const fastllm::Data *indexerScratch) {
     using namespace fastllm;
+    if (items.empty()) return;
+#ifdef FASTLLM_ENABLE_NAIVE_INDEXER_SM90
+    if (indexerScratch && FastllmCudaTrySm90FlashDsaPrefill(items, sink, heads, kvHeads, dim, valueDim)) {
+        CheckLaunch();
+        return;
+    }
+#endif
 #ifdef FASTLLM_NAIVE_DSA_MMA
     naive_dsa_mma::PrefillAttentionBatch batch{};
     Data scores;
-    if (items.empty()) return;
     const size_t scratchBytes = NaivePrefillScratchBytes(indexerScratch, *items.front().query);
     const size_t scoreRowBytes = size_t(std::max(heads, 1)) * 2048 * sizeof(BF16);
     const bool borrowScores = scratchBytes >= scoreRowBytes;
@@ -6115,7 +6121,9 @@ static void NaiveBatchAttention(const std::vector<FastllmNaivePrefillAttentionIt
 #ifdef FASTLLM_NAIVE_DSA_MMA
         const auto &q = *item.query, &k = *item.key, &v = *item.value, &ids = *item.indices;
         const int rows = q.dims[1], keys = k.dims[1];
-        bool supported = rows >= 32 && (size_t)rows * heads >= 2048 && heads > 0 && kvHeads > 0 &&
+        bool supported = ((rows >= 32 && (size_t)rows * heads >= 2048) ||
+                (indexerScratch && rows > 0 && FastllmCudaRuntimeArch() == 90)) &&
+            heads > 0 && kvHeads > 0 &&
             heads % kvHeads == 0 && (heads / kvHeads) % 16 == 0 && dim == 192 && valueDim == 128 &&
             q.dataType == BFLOAT16 && FastllmNaiveKVType(k.dataType) && FastllmNaiveKVType(v.dataType) &&
             q.dataDevice == DataDevice::CUDA && k.dataDevice == DataDevice::CUDA && v.dataDevice == DataDevice::CUDA &&

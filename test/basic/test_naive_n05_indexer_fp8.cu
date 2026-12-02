@@ -1,6 +1,6 @@
 #include "../../src/devices/cuda/models/naive-n05-indexer.cuh"
 #include "devices/cuda/fastllm-cuda.cuh"
-#include "devices/cuda/naive-n05-cuda.cuh"
+#include "devices/cuda/naive-n05-indexer-attention.cuh"
 #include "fastllm.h"
 #include <algorithm>
 #include <cmath>
@@ -237,6 +237,57 @@ static void BalancedCase() {
     }
     puts("PASS balanced two-part and multi-entry FP8 TopK overlap");
 }
+// Compare the online WGMMA reduction to independently dispatched ordinary attention.
+static void SparsePrefillCase(DataType kvType, int rows, int topK, int past, int batch, bool withSink) {
+    constexpr int heads = 32, kvHeads = 2, dim = 192, valueDim = 128;
+    const int keys = past + rows;
+    unsigned seed = 37;
+    auto random = [&] {
+        seed = 1664525u * seed + 1013904223u;
+        return float(int(seed >> 16) - 32768) / 16384.f;
+    };
+    auto upload = [&](Data &data) {
+        data.Allocate();
+        for (size_t i = 0; i < data.Count(0); ++i) {
+            if (data.dataType == FP8_E4M3) data.cpuData[i] = __nv_fp8_e4m3(random()).__x;
+            else reinterpret_cast<__nv_bfloat16 *>(data.cpuData)[i] = __float2bfloat16(random());
+        }
+        data.ToDevice(DataDevice::CUDA, {0}, true);
+    };
+    Data q(BFLOAT16, {1, rows, heads * dim}), k(kvType, {1, keys, kvHeads * dim + 8});
+    Data v(kvType, {1, keys, kvHeads * valueDim}), idx(INT32, {rows, topK}), sink, reference;
+    upload(q); upload(k); upload(v);
+    if (withSink) {
+        sink.dataType = FLOAT32; sink.UpdateUnitSize(); sink.Resize({heads}); sink.Allocate();
+        for (int h = 0; h < heads; ++h) reinterpret_cast<float *>(sink.cpuData)[h] = random();
+        sink.ToDevice(DataDevice::CUDA, {0}, true);
+    }
+    idx.Allocate();
+    auto *indices = reinterpret_cast<int *>(idx.cpuData);
+    for (int r = 0; r < rows; ++r)
+        for (int j = 0; j < topK; ++j)
+            indices[r * topK + j] = r == 0 || j % 17 == 0 ? -1 : (31 * r + 13 * j) % keys;
+    idx.ToDevice(DataDevice::CUDA, {0}, true);
+    std::vector<Data> outputs(batch);
+    std::vector<FastllmNaivePrefillAttentionItem> items;
+    for (auto &out : outputs) items.push_back({&q, &k, &v, &idx, &out, past});
+    Check(FastllmCudaTrySm90FlashDsaPrefill(items, sink, heads, kvHeads, dim, valueDim), "SM90 prefill unavailable");
+    FastllmCudaNaiveBatchAttention({{&q, &k, &v, &idx, &reference, past}}, sink, heads, kvHeads, dim, valueDim);
+    reference.ToDevice(CPU);
+    for (auto &out : outputs) {
+        out.ToDevice(CPU);
+        double error = 0, norm = 0;
+        for (size_t i = 0; i < reference.Count(0); ++i) {
+            const float expected = float(reinterpret_cast<const __nv_bfloat16 *>(reference.cpuData)[i]);
+            const float actual = float(reinterpret_cast<const __nv_bfloat16 *>(out.cpuData)[i]);
+            Check(std::abs(actual - expected) < 0.04f, "SM90 prefill element error");
+            error += (actual - expected) * (actual - expected);
+            norm += expected * expected;
+        }
+        Check(error < 0.0001 * norm, "SM90 prefill relative L2 exceeds one percent");
+    }
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n)
@@ -255,6 +306,10 @@ int main() {
         Case(65, 65536, 0, 0, true, true);
         Case(64, 4096, 32, 3072, true, false);
         BalancedCase();
+        for (auto kv : {BFLOAT16, FP8_E4M3}) {
+            SparsePrefillCase(kv, 7, 77, 40, 17, true);
+            SparsePrefillCase(kv, 32, 2048, 2100, 1, false);
+        }
         puts("PASS native FP8 Indexer scores TopK causal ties fallback");
     } catch (const std::exception &e) {
         fprintf(stderr, "%s\n", e.what());
