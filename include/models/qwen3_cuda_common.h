@@ -492,6 +492,10 @@ namespace fastllm {
         int n = gateUpResult.Count(0) / gateUpResult.dims.back();
         int m = gateUpResult.dims.back() / 2;
         int k = down.dims[0];
+        if (cutlass && FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluAdd(
+                gateUpResult, down, downBias, hiddenStates, n, m, k)) {
+            return true;
+        }
         if (!(cutlass && FastllmCudaCutlassLinearFP8E4M3Block128FromSwiglu(
                 gateUpResult, down, downBias, middle, n, m, k)) &&
             !(triton && DoCudaTritonSwigluLinear(gateUpResult, down, downBias, middle))) {

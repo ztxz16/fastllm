@@ -2683,7 +2683,7 @@ namespace fastllm {
 #endif
 
     static bool TryCudaCutlassLinearFp8Block128(
-        Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k) {
+        Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k, bool addResidual = false) {
         if (!CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8", true)) {
             return false;
         }
@@ -2712,7 +2712,9 @@ namespace fastllm {
         if (arch != 120 && arch != 121) {
             return false;
         }
-        bool ok = FastllmCudaCutlassLinearFP8E4M3Block128(input, weight, bias, output, n, m, k);
+        bool ok = addResidual
+            ? FastllmCudaCutlassLinearFP8E4M3Block128Add(input, weight, bias, output, n, m, k)
+            : FastllmCudaCutlassLinearFP8E4M3Block128(input, weight, bias, output, n, m, k);
         if (ok) {
             TraceCudaLinearFp8Path("cutlass-fp8-e4m3-block128", n, m, k);
         }
@@ -6844,15 +6846,21 @@ namespace fastllm {
             CudaNvfp4LinearAddBlock(input, weight, bias, middle, output);
             return;
         }
-        if (DoCudaLinearAdd(input, weight, bias, output)) { 
+        if (DoCudaLinearAdd(input, weight, bias, output)) {
             return;
-        } else {
-            DoCudaLinearReshape(input, weight, middle);
-            DoCudaLinear(input, weight, bias, middle);
-
-            // output += middle
-            FastllmCudaAddTo(output, middle, 1.0f);
         }
+        DoCudaLinearReshape(input, weight, middle);
+        if (weight.dataType == DataType::FP8_E4M3) {
+            // Smaller captures may need the unfused scratch at this same address.
+            middle.Allocate(false);
+            int m = input.dims.back();
+            int n = input.Count(0) / m;
+            if (TryCudaCutlassLinearFp8Block128(input, weight, bias, output, n, m, weight.dims[0], true)) {
+                return;
+            }
+        }
+        DoCudaLinear(input, weight, bias, middle);
+        FastllmCudaAddTo(output, middle, 1.0f);
     }
 
     bool CanUseCudaCutlassSwigluLinear(int rows, bool tensorParallel) {

@@ -178,11 +178,11 @@ struct FastllmSm120Fp8PingpongConfig {
         KernelSchedule, false, ExactResidual>;
 };
 
-template <typename OutType, bool ExactResidual = false>
+template <typename OutType, bool ExactResidual, int TileRows>
 struct FastllmSm120Fp8SwapABConfig {
     using KernelSchedule = cutlass::gemm::KernelTmaWarpSpecializedBlockwiseCooperativeSm120;
     using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
-    using TileShape = Shape<_128, _32, _128>;
+    using TileShape = Shape<_128, Int<TileRows>, _128>;
     using ClusterShape = Shape<_1, _1, _1>;
     using Gemm = FastllmCutlassFp8BlockwiseGemm<
         OutType, 128, 1, 128, TileShape, ClusterShape, EpilogueSchedule,
@@ -970,8 +970,15 @@ static bool FastllmDispatchCutlassFp8Blockwise(
     // for Qwen3.5's wide projections (for example a 92-token prefill), which
     // is enough to change greedy decoding. Use the deterministic SwapAB path.
     if (batch <= 256) {
+        // Wide projections can fill the device with fewer CTAs and reuse each
+        // weight tile across more rows. Keep narrow and short GEMMs on 32 rows.
+        if (batch >= 192 && outFeatures >= 4096 && inFeatures >= 4096) {
+            using Gemm = typename FastllmSm120Fp8SwapABConfig<OutType, ExactResidual, 64>::Gemm;
+            return FastllmRunCutlassFp8Blockwise<Gemm>(
+                input, weightTN, inputScales, weightScales, output, batch, outFeatures, inFeatures, stream);
+        }
         using Gemm =
-            typename FastllmSm120Fp8SwapABConfig<OutType, ExactResidual>::Gemm;
+            typename FastllmSm120Fp8SwapABConfig<OutType, ExactResidual, 32>::Gemm;
         return FastllmRunCutlassFp8Blockwise<Gemm>(
             input, weightTN, inputScales, weightScales, output, batch, outFeatures, inFeatures, stream);
     }
@@ -999,8 +1006,9 @@ static bool FastllmCudaCutlassLinearFP8E4M3Block128Impl(
         output.dataType != input.dataType ||
         (input.dataType != fastllm::DataType::FLOAT16 &&
          input.dataType != fastllm::DataType::BFLOAT16) ||
-        (exactResidual && (input.dataType != fastllm::DataType::FLOAT16 ||
-                           !bias.dims.empty())) ||
+        (exactResidual && (input.dataType != fastllm::DataType::FLOAT16 || !bias.dims.empty() ||
+                           output.dataDevice != fastllm::DataDevice::CUDA || output.cudaData == nullptr ||
+                           output.Count(0) != (uint64_t)n * k)) ||
         (bias.dims.size() > 0 && bias.dataType != fastllm::DataType::FLOAT32)) {
         return false;
     }
@@ -1483,8 +1491,9 @@ static bool FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluImpl(
         output.dataType != input.dataType ||
         (input.dataType != fastllm::DataType::FLOAT16 &&
          input.dataType != fastllm::DataType::BFLOAT16) ||
-        (exactResidual && (input.dataType != fastllm::DataType::FLOAT16 ||
-                           !bias.dims.empty())) ||
+        (exactResidual && (input.dataType != fastllm::DataType::FLOAT16 || !bias.dims.empty() ||
+                           output.dataDevice != fastllm::DataDevice::CUDA || output.cudaData == nullptr ||
+                           output.Count(0) != (uint64_t)n * k)) ||
         (bias.dims.size() > 0 && bias.dataType != fastllm::DataType::FLOAT32)) {
         return false;
     }
