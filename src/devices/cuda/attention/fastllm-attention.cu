@@ -1663,6 +1663,11 @@ __host__ __device__ inline int SplitCount(int visibleKeys) {
     return splits < 128 ? splits : 128;
 }
 
+template <int TileQ>
+using DraftTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kCustom, TileQ, 1, 2, 8, 8,
+    TileQ / 16, 64 / TileQ, flashinfer::PosEncodingMode::kNone, half, half, half, float, int,
+    Attention<TileQ == 32>>;
+
 template <int TileQ = 64>
 inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, half *scratch,
                        int heads, int kvHeads, int queries, int keys, int kStrideH, int vStrideH,
@@ -1671,15 +1676,11 @@ inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, h
     // exactly fills that tile; it avoids the 64-row tile's inactive Q work.
     // FlashInfer's half MMA uses m16n8k8 and synchronous shared loads on
     // SM75. Keep FP32 QK/softmax accumulation and the custom window mask.
-    constexpr int MmaKV = 2;
     int trim = std::max(0, keys - queries - window + 1);
     k += trim * 128;
     v += trim * 128;
     keys -= trim;
-    constexpr int WQ = TileQ / 16, WK = 4 / WQ;
-    using Traits = flashinfer::KernelTraits<flashinfer::MaskMode::kCustom, TileQ, 1, MmaKV, 8, 8,
-                                            WQ, WK, flashinfer::PosEncodingMode::kNone, half, half,
-                                            half, float, int, Attention<TileQ == 32>>;
+    using Traits = DraftTraits<TileQ>;
     // IsInvalid also prunes Q=32 for the *generic* prefill tile selector,
     // which never selects it for head_dim=128. This fixed DFlash tile is
     // instantiated directly: two Q warps, two KV warps, one MMA Q tile,
@@ -1688,7 +1689,7 @@ inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, h
         (Traits::NUM_THREADS == 128 && Traits::NUM_MMA_Q == 1 &&
          Traits::HEAD_DIM_QK == 128 && Traits::HEAD_DIM_VO == 128 &&
          Traits::NUM_MMA_Q * (8 * Traits::NUM_MMA_D_VO_TILE +
-                             2 * sizeof(float) * MmaKV) < 256) :
+                             2 * sizeof(float) * Traits::NUM_MMA_KV) < 256) :
         !Traits::IsInvalid());
     static_assert(sizeof(typename Traits::SharedStorageSingle) <= 49152);
     int splits = SplitCount(keys);
@@ -1707,7 +1708,7 @@ inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, h
                        : nullptr;
     flashinfer::SinglePrefillWithKVCacheKernel<Traits, Params>
         <<<dim3((queries * (heads / kvHeads) + TileQ - 1) / TileQ, splits, kvHeads),
-           dim3(32, WQ, WK), sizeof(typename Traits::SharedStorageSingle), stream>>>(p);
+           dim3(32, Traits::NUM_WARPS_Q, Traits::NUM_WARPS_KV), sizeof(typename Traits::SharedStorageSingle), stream>>>(p);
     auto status = cudaGetLastError();
     if (status != cudaSuccess)
         return status;

@@ -168,8 +168,8 @@ static void testDynamicGraph(int device) {
 
 // Use independent single-request attention as the reference. Change all three
 // cache addresses and lengths between replays, including different split counts.
-static void testBatchedProposalGraph(int device) {
-    constexpr int batch = 3, rows = 8, heads = 8, kvHeads = 2, window = 2048;
+static void testBatchedProposalGraph(int device, int heads) {
+    constexpr int batch = 3, rows = 8, kvHeads = 2, window = 2048;
     if (!FastllmCudaDFlashGraphAttentionSupported(heads, kvHeads, rows, window)) return;
     const float scale = 1.f / std::sqrt(128.f);
     Data q(FLOAT16), k(FLOAT16), v(FLOAT16), meta(INT8), scratch(INT8), out(BFLOAT16);
@@ -235,7 +235,8 @@ int main(int argc,char **argv) {
         int device=argc>1?std::atoi(argv[1]):0;CUDA(cudaSetDevice(device));
         cudaDeviceProp prop;CUDA(cudaGetDeviceProperties(&prop,device));
         if(!((prop.major==7 && prop.minor==5) || prop.major>=8)) return 77;
-        testBatchedProposalGraph(device);
+        testBatchedProposalGraph(device, 8);
+        testBatchedProposalGraph(device, 16); // Two Q32 tiles per request on SM75.
         testDynamicGraph(device);
         // Capacity padding poisons all unused slots. These cases cover growing
         // caches, window crossing, and rollback represented by partial blocks.

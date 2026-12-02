@@ -13,12 +13,14 @@ __global__ void WriteProposalKv(const uint4 *k, const uint4 *v, const FastllmDFl
     static_cast<uint4 *>(view.value)[size_t(head) * (view.valueStride / 8) + offset] = v[(size_t(head) * gridDim.y + request) * rows * 16 + i % (rows * 16)];
 }
 
-using GraphTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kCustom, 64, 1, 2, 8, 8,
-            4, 1, flashinfer::PosEncodingMode::kNone, half, half, half, float, int, Attention<false>>;
-
-__global__ __launch_bounds__(GraphTraits::NUM_THREADS) void GraphAttention(
-        Params p, const FastllmDFlashKvView *cache, int maxStates) {
-    const int request = blockIdx.x;
+template <class Traits>
+__global__ __launch_bounds__(Traits::NUM_THREADS) void GraphAttention(
+        Params p, const FastllmDFlashKvView *cache, int maxStates, int queryTiles) {
+    // The capability check bounds rows * GQA at 64. Turing may need two
+    // Q32 tiles for one request; the Q64 kernel always needs only one.
+    const int tiles = Traits::CTA_TILE_Q == 32 ? queryTiles : 1;
+    const int request = blockIdx.x / tiles;
+    const int queryTile = blockIdx.x % tiles;
     const auto view = cache[request];
     p.q += size_t(request) * p.qo_len * 128;
     p.o += size_t(request) * maxStates * 128;
@@ -34,9 +36,19 @@ __global__ __launch_bounds__(GraphTraits::NUM_THREADS) void GraphAttention(
     p.k_stride_h = view.keyStride;
     p.v_stride_h = view.valueStride;
     extern __shared__ uint8_t smem[];
-    auto &shared = *reinterpret_cast<GraphTraits::SharedStorageSingle *>(smem);
-    flashinfer::SinglePrefillWithKVCacheDevice<GraphTraits>(p, shared, threadIdx, 0,
+    auto &shared = *reinterpret_cast<typename Traits::SharedStorageSingle *>(smem);
+    flashinfer::SinglePrefillWithKVCacheDevice<Traits>(p, shared, threadIdx, queryTile,
                                 blockIdx.y, blockIdx.z, splits, gridDim.z);
+}
+
+template <int TileQ>
+static void LaunchGraphAttention(Params params, const FastllmDFlashKvView *cache, int states,
+                                 int batch, int splits, int kvHeads, int groupedRows) {
+    using Traits = DraftTraits<TileQ>;
+    const int tiles = (groupedRows + TileQ - 1) / TileQ;
+    GraphAttention<Traits><<<dim3(batch * tiles, splits, kvHeads),
+        dim3(32, Traits::NUM_WARPS_Q, Traits::NUM_WARPS_KV),
+        sizeof(typename Traits::SharedStorageSingle), cudaStreamPerThread>>>(params, cache, states, tiles);
 }
 
 // Merge in FlashInfer's order and retain the FP16 -> BF16 rounding boundary
@@ -77,7 +89,7 @@ bool FastllmCudaDFlashGraphAttentionSupported(int heads, int kvHeads, int rows, 
            heads > 0 && heads / kvHeads <= 64 / rows && window >= rows &&
            window <= INT_MAX - rows && int64_t(rows) * heads *
                fastllm_dflash_attention::SplitCount(window - 1 + rows) * 260 <= INT_MAX &&
-           FastllmCudaRuntimeArch() >= 80 && FastllmCudaFlashInferSupported();
+           FastllmCudaRuntimeArch() >= 75 && FastllmCudaFlashInferSupported();
 #else
     return false;
 #endif
@@ -108,8 +120,12 @@ void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data
     params.slidingWindow = window;
     WriteProposalKv<<<dim3((rows * kvHeads * 16 + 127) / 128, batch), 128, 0, cudaStreamPerThread>>>(
         static_cast<const uint4 *>(k.cudaData), static_cast<const uint4 *>(v.cudaData), cache, rows, kvHeads);
-    GraphAttention<<<dim3(batch, maxSplits, kvHeads), dim3(32, 4, 1),
-        sizeof(GraphTraits::SharedStorageSingle), cudaStreamPerThread>>>(params, cache, states);
+    const int groupedRows = rows * (heads / kvHeads);
+    if (FastllmCudaRuntimeArch() == 75) {
+        LaunchGraphAttention<32>(params, cache, states, batch, maxSplits, kvHeads, groupedRows);
+    } else {
+        LaunchGraphAttention<64>(params, cache, states, batch, maxSplits, kvHeads, groupedRows);
+    }
     MergeDraftRows<<<dim3(heads, rows, batch), 32, 0, cudaStreamPerThread>>>(
         partials, lse, static_cast<__nv_bfloat16 *>(output.cudaData), cache, heads, rows, window, states);
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DFlash graph attention launch failed");
