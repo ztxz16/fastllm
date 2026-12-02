@@ -7650,6 +7650,51 @@ static bool ScalarBatchDecodeIndexer(const fastllm::Data &query, const fastllm::
 
 #endif
 
+#if defined(FASTLLM_NAIVE_BATCH_INDEXER) && (defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) || defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100)) && CUDART_VERSION >= 12040
+// Covers 1M+ model contexts (with verifyWidth headroom) without changing
+// cooperative-launch kMaxKeys (256K) or captured CUDA Graph shapes.
+constexpr int kMaxLongKeys = 1 << 21;
+template <class Batch>
+static bool LaunchSm90TopKSplits(const Batch &sel, int count, int splits) {
+    namespace ordered = naive_indexer_ordered_topk;
+    if (!BulkKernelSupported(ordered::OrderedTopKMultiHist<Batch>, 0, 90) ||
+        !BulkKernelSupported(ordered::OrderedTopKMultiCutoff<Batch>, 0, 90) ||
+        !BulkKernelSupported(ordered::OrderedTopKMultiCompact<Batch>, 0, 90) ||
+        !BulkKernelSupported(ordered::OrderedTopKMultiSort<Batch>, ordered::SharedBytes, 90)) return false;
+    const dim3 grid(splits, count);
+    ordered::OrderedTopKMultiHist<Batch><<<grid, ordered::Threads>>>(sel, splits);
+    ordered::OrderedTopKMultiCutoff<Batch><<<count, ordered::Threads>>>(sel, splits);
+    ordered::OrderedTopKMultiCompact<Batch><<<grid, ordered::Threads>>>(sel, splits);
+    ordered::OrderedTopKMultiSort<Batch><<<count, ordered::Threads, ordered::SharedBytes>>>(sel);
+    return true;
+}
+
+static void LaunchSm90OrderedTopK(const naive_indexer_batch::LocalTopKRow *rows, int totalRows, int capacity) {
+    namespace batch = naive_indexer_batch;
+    namespace ordered = naive_indexer_ordered_topk;
+    const bool multi = capacity > ordered::kSingleCtaMax && (totalRows < DeviceSMCount() * 2 || capacity >= 65536);
+    const int splits = std::min(ordered::kMaxSplits, std::max(2, (capacity + 8191) / 8192));
+    for (int first = 0; first < totalRows; first += batch::kLocalTopKLimit) {
+        const int n = std::min(batch::kLocalTopKLimit, totalRows - first);
+        if (n <= ordered::kCompactTopKLimit) {
+            ordered::CompactTopKBatch<ordered::kCompactTopKLimit> sel{};
+            sel.ranks = 1;
+            std::copy_n(rows + first, n, sel.rows);
+            if (multi && LaunchSm90TopKSplits(sel, n, splits)) continue;
+            if (BulkKernelSupported(ordered::OrderedTopKCompact, ordered::SharedBytes, 90)) {
+                ordered::OrderedTopKCompact<<<n, ordered::Threads, ordered::SharedBytes>>>(sel);
+                continue;
+            }
+        }
+        batch::LocalTopKBatch sel{};
+        sel.ranks = 1;
+        std::copy_n(rows + first, n, sel.rows);
+        if (n > ordered::kCompactTopKLimit && multi && LaunchSm90TopKSplits(sel, n, splits)) continue;
+        ordered::OrderedTopK<<<n, ordered::Threads, ordered::SharedBytes>>>(sel);
+    }
+}
+#endif
+
 bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         const fastllm::Data &weights, const fastllm::Data &liveKeys,
         const std::vector<FastllmNaiveIndexerRow> &rows, bool fp8Query,
@@ -7699,6 +7744,11 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
     // Paged shards scan local keys and exchange at most kTopK pairs per rank.
     // Only contiguous CP retains the old capacity limit.
     const int maxCapacity = cp && !contextPageLen ? naive_topk::kMaxKeys : INT_MAX / 2;
+#if (defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) || defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100)) && CUDART_VERSION >= 12040
+    const int nativeMaxKeys = (!cp && arch == 90) ? kMaxLongKeys : naive_topk::kMaxKeys;
+#else
+    const int nativeMaxKeys = naive_topk::kMaxKeys;
+#endif
     bool nativeScores = arch == 90 || (blackwell && rows.size() >= 8 &&
         (cacheType == BFLOAT16 || cacheType == FP8_E4M3) &&
         BulkKernelSupported(batch::HopperScores<false>, 0, 80));
@@ -7715,7 +7765,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         // cp.async copies 16 bytes; FP8 therefore needs twice as many elements.
         // Above the former batch limit the single-row path used BF16 MMA on
         // quantized keys. Keep its accumulation order, including TopK ties.
-        nativeScores = nativeScores && row.capacity <= naive_topk::kMaxKeys && row.key->dataType == cacheType &&
+        nativeScores = nativeScores && row.capacity <= nativeMaxKeys && row.key->dataType == cacheType &&
             row.key->kvCacheFp8Indexer == rows.front().key->kvCacheFp8Indexer &&
             row.key->dims[2] % (cacheType == FP8_E4M3 ? 16 : 8) == 0 &&
             (uintptr_t)FastllmNaiveKV(*row.key).base % 16 == 0 &&
@@ -7803,8 +7853,9 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
                             localSortBytes, 90) &&
         BulkKernelSupported(batch::CopyPacked<batch::LocalTopKBatch>, 0, 90);
 #if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) || defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100)
-    const bool sm90OrderedTopK = arch == 90 && !cp && !direct && nativeScores && rows.size() >= 48 &&
-        localCapacity > naive_topk::kTopK && localCapacity <= naive_topk::kMaxKeys &&
+    const bool sm90OrderedTopK = arch == 90 && !cp && !direct && nativeScores &&
+        (rows.size() >= 48 || localCapacity > naive_indexer_ordered_topk::kSingleCtaMax) &&
+        localCapacity > naive_topk::kTopK && localCapacity <= kMaxLongKeys &&
         BulkKernelSupported(naive_indexer_ordered_topk::OrderedTopK, naive_indexer_ordered_topk::SharedBytes, 90);
 #else
     constexpr bool sm90OrderedTopK = false;
@@ -8136,17 +8187,12 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
 #if CUDART_VERSION >= 12040
 #if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) || defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100)
     if (sm90OrderedTopK) {
-        namespace ordered = naive_indexer_ordered_topk;
-        for (int first = 0; first < (int)rows.size(); first += batch::kLocalTopKLimit) {
-            const int count = std::min(batch::kLocalTopKLimit, (int)rows.size() - first);
-            batch::LocalTopKBatch descriptors{};
-            descriptors.ranks = 1;
-            for (int i = 0; i < count; ++i) {
-                const auto &r = compactRows[first + i];
-                descriptors.rows[i] = {r.live, r.scores, r.workspace, r.indices};
-            }
-            ordered::OrderedTopK<<<count, ordered::Threads, ordered::SharedBytes>>>(descriptors);
+        std::vector<batch::LocalTopKRow> topkRows(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto &r = compactRows[i];
+            topkRows[i] = {r.live, r.scores, r.workspace, r.indices};
         }
+        LaunchSm90OrderedTopK(topkRows.data(), (int)topkRows.size(), localCapacity);
         CheckLaunch();
         return true;
     }
@@ -8241,7 +8287,22 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
     };
     int capacity = 0;
     const bool dynamic = items.front().capacity > 0;
-    for (const auto &item : items) {
+#if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) && CUDART_VERSION >= 12040
+    // Only owning Hopper eager buffers can be resized to the active row lengths.
+    // Captured graphs and caller-provided scratch retain their fixed row stride.
+    const bool packedScores = !dynamic && !sharded && contextRanks == 1 && !scratch.indexScores.isFake &&
+        FastllmCudaRuntimeArch() == 90;
+    const int verifyMaxKeys = packedScores ? kMaxLongKeys : naive_topk::kMaxKeys;
+#else
+    constexpr bool packedScores = false;
+    const int verifyMaxKeys = naive_topk::kMaxKeys;
+#endif
+    std::vector<int> itemCap(items.size());
+    std::vector<int> itemScoreStride(packedScores ? items.size() : 0);
+    std::vector<size_t> itemScoreBase(packedScores ? items.size() : 0);
+    int64_t totalScoreElems = 0;
+    for (size_t g = 0; g < items.size(); ++g) {
+        const auto &item = items[g];
         if (!item.key || !item.indices || item.offset < 0 || item.rows < 1 ||
             item.offset + item.rows > count || item.past < 0 || item.key->dims.size() != 3 ||
             (dynamic != (item.capacity > 0)) ||
@@ -8250,8 +8311,18 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
                 localLength(item.capacity) > item.key->expansionDims[1])) ||
             !FastllmNaiveKVType(item.key->dataType) || item.key->dims[2] <
                 (sharded && item.key->kvCacheFp8Indexer ? FastllmNaiveIndexerBytes / item.key->unitSize : 128) ||
-            (!sharded && item.key->dims[1] <= 0) || limit(item) > naive_topk::kMaxKeys) return false;
-        capacity = std::max(capacity, limit(item));
+            (!sharded && item.key->dims[1] <= 0)) return false;
+        const int cap = packedScores ? std::max(1, item.past + item.rows) : limit(item);
+        if (cap > verifyMaxKeys) return false;
+        itemCap[g] = cap;
+        if (packedScores) {
+            const int alignedStride = (cap + 15) & ~15;
+            itemScoreStride[g] = alignedStride;
+            itemScoreBase[g] = (size_t)totalScoreElems;
+            totalScoreElems += (int64_t)item.rows * alignedStride;
+            if (totalScoreElems > INT_MAX) return false;
+        }
+        capacity = std::max(capacity, cap);
     }
     if (dynamic && (liveKeys.dataType != INT32 || liveKeys.Count(0) != count || !liveKeys.cudaData)) return false;
     if (!dynamic) Output(liveKeys, INT32, {count});
@@ -8265,45 +8336,61 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
         }
         VerifyIndexerLengths<<<size, 32>>>(lengths, (int *)liveKeys.cudaData);
     }
-    const int scoreStride = !dynamic ? std::min(naive_topk::kMaxKeys, (capacity + 15) & ~15) : capacity;
-    FastllmCudaNaivePrepareVerifyIndexerScratch(count, scoreStride, fp8Query, scratch);
+    const int scoreStride = !dynamic ? std::min(verifyMaxKeys, (capacity + 15) & ~15) : capacity;
+    if (packedScores) {
+#ifdef FASTLLM_NAIVE_DSA_MMA
+        const bool mma = fp8Query && FastllmCudaFlashInferDataTypeSupported(BFLOAT16);
+#else
+        const bool mma = false;
+#endif
+        Output(scratch.indexQuery, mma ? BFLOAT16 : FLOAT32, {count, 16, 128});
+        Output(scratch.indexScale, FLOAT32, {count, 16});
+        const int allocScoreElems = (int)std::min<int64_t>(INT_MAX, (totalScoreElems + 65535) & ~65535LL);
+        Output(scratch.indexScores, INT32, {allocScoreElems});
+        Output(scratch.topk, INT32, {count, (int)(sizeof(naive_topk::Workspace) / sizeof(int))});
+    } else {
+        FastllmCudaNaivePrepareVerifyIndexerScratch(count, scoreStride, fp8Query, scratch);
+    }
 #if defined(FASTLLM_NAIVE_DSA_MMA) && defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) && CUDART_VERSION >= 12040
-    // Build scoring and selection descriptors directly in uniform verification batches.
+    // Build scoring and selection descriptors directly in uniform verification batches,
+    // including mixed short+long batches where short requests (<= kTopK) are omitted from items,
+    // and ultra-long eager contexts up to verifyMaxKeys (1M+ tokens).
     if (contextRanks == 1 && contextRank == 0 && !sharded && !directWidth && fp8Query &&
-        (count > 128 || (!dynamic && count >= 32)) &&
-        capacity > naive_topk::kTopK && capacity <= naive_topk::kMaxKeys &&
+        (count > 128 || !dynamic) &&
+        capacity > naive_topk::kTopK && capacity <= verifyMaxKeys &&
         FastllmCudaRuntimeArch() == 90 && FastllmCudaFlashInferDataTypeSupported(BFLOAT16) &&
         liveKeys.dataType == INT32 && liveKeys.cudaData &&
         BulkKernelSupported(naive_indexer_ordered_topk::OrderedTopK, naive_indexer_ordered_topk::SharedBytes, 90)) {
         const int qPerGroup = items.front().rows;
         bool directWgmma = (qPerGroup == 8 || qPerGroup == 4) &&
             items.front().key->dataType == FP8_E4M3 &&
-            (int)items.size() * qPerGroup == count;
+            (int)items.size() * qPerGroup <= count;
         const bool firstScaled = items.front().key->kvCacheFp8Indexer;
         if (directWgmma) {
-            int expectedOffset = 0;
+            int prevEnd = 0;
             for (const auto &item : items) {
-                if (item.offset != expectedOffset || item.rows != qPerGroup || item.key->dataType != FP8_E4M3 ||
+                if (item.offset < prevEnd || item.rows != qPerGroup || item.key->dataType != FP8_E4M3 ||
                     item.key->kvCacheFp8Indexer != firstScaled ||
                     item.key->dims[2] % 16 != 0 ||
                     (uintptr_t)FastllmNaiveKV(*item.key).base % 16 != 0) {
                     directWgmma = false;
                     break;
                 }
-                expectedOffset += item.rows;
+                prevEnd = item.offset + item.rows;
             }
         }
         if (directWgmma) {
             namespace batch = naive_indexer_batch;
-            namespace ordered = naive_indexer_ordered_topk;
             const int groupCount = (int)items.size();
+            const int activeRows = groupCount * qPerGroup;
             auto *const qScratch = (BF16 *)scratch.indexQuery.cudaData;
             auto *const sScratch = (float *)scratch.indexScale.cudaData;
             auto *const scScratch = (unsigned *)scratch.indexScores.cudaData;
             auto *const wsScratch = (naive_topk::Workspace *)scratch.topk.cudaData;
             const auto *const livePtr = (const int *)liveKeys.cudaData;
             std::vector<naive_indexer::WgmmaGroup> wgmmaGroups(groupCount);
-            std::vector<batch::LocalTopKRow> topkRows(count);
+            std::vector<batch::LocalTopKRow> topkRows;
+            topkRows.reserve(activeRows);
             batch::Batch qDesc{};
             int qCnt = 0;
             for (int g = 0; g < groupCount; ++g) {
@@ -8314,16 +8401,15 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
                 wg.key = kv;
                 wg.cache = item.cache;
                 wg.stride = stride;
-
-
-
                 Output(*item.indices, INT32, {item.rows, naive_topk::kTopK});
                 int *const idxBase = (int *)item.indices->cudaData;
                 for (int r = 0; r < qPerGroup; ++r) {
                     const int off = item.offset + r;
                     BF16 *const qPtr = qScratch + (size_t)off * 2048;
                     float *const scPtr = sScratch + (size_t)off * 16;
-                    unsigned *const scoresPtr = scScratch + (size_t)off * scoreStride;
+                    unsigned *const scoresPtr = packedScores
+                        ? (scScratch + itemScoreBase[g] + (size_t)r * itemScoreStride[g])
+                        : (scScratch + (size_t)off * scoreStride);
                     naive_topk::Workspace *const wsPtr = wsScratch + off;
                     int *const idxPtr = idxBase + (size_t)r * naive_topk::kTopK;
                     wg.query[r] = qPtr;
@@ -8331,7 +8417,7 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
                     wg.scores[r] = scoresPtr;
                     wg.live[r] = livePtr + off;
                     wg.sequence[r] = off;
-                    topkRows[off] = {livePtr + off, scoresPtr, wsPtr, idxPtr};
+                    topkRows.push_back({livePtr + off, scoresPtr, wsPtr, idxPtr});
                     qDesc.rows[qCnt++] = {kv, livePtr + off, qPtr, scPtr, scoresPtr, wsPtr, idxPtr, off, stride, item.cache};
                     if (qCnt == batch::BatchLimit) {
                         batch::Quantize<<<dim3(16, qCnt), 128>>>((const BF16 *)query.cudaData, qDesc);
@@ -8343,13 +8429,7 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
             const int tiles = (capacity + naive_dsa_mma::kKeys - 1) / naive_dsa_mma::kKeys;
             if (naive_indexer::LaunchWgmmaScores(
                     wgmmaGroups.data(), groupCount, qPerGroup, tiles, (const BF16 *)weights.cudaData)) {
-                for (int first = 0; first < count; first += batch::kLocalTopKLimit) {
-                    const int n = std::min(batch::kLocalTopKLimit, count - first);
-                    batch::LocalTopKBatch sel{};
-                    sel.ranks = 1;
-                    for (int i = 0; i < n; ++i) sel.rows[i] = topkRows[first + i];
-                    ordered::OrderedTopK<<<n, ordered::Threads, ordered::SharedBytes>>>(sel);
-                }
+                LaunchSm90OrderedTopK(topkRows.data(), activeRows, capacity);
                 CheckLaunch();
                 return true;
             }
@@ -8361,7 +8441,8 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
     std::vector<Data> indices(count);
     std::vector<FastllmNaiveIndexerRow> rows;
     rows.reserve(count);
-    for (const auto &item : items) {
+    for (size_t g = 0; g < items.size(); ++g) {
+        const auto &item = items[g];
         Output(*item.indices, INT32, {item.rows, naive_topk::kTopK});
         for (int row = 0; row < item.rows; ++row) {
             const int offset = item.offset + row;
@@ -8371,10 +8452,13 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
             };
             view(v.indexQuery, scratch.indexQuery, (size_t)offset * 2048, {16, 128});
             view(v.indexScale, scratch.indexScale, (size_t)offset * 16, {16});
-            view(v.indexScores, scratch.indexScores, (size_t)offset * scoreStride, {limit(item)});
+            const size_t scoreOff = packedScores
+                ? (itemScoreBase[g] + (size_t)row * itemScoreStride[g])
+                : ((size_t)offset * scoreStride);
+            view(v.indexScores, scratch.indexScores, scoreOff, {itemCap[g]});
             view(v.topk, scratch.topk, (size_t)offset * words, {words});
             view(indices[offset], *item.indices, (size_t)row * naive_topk::kTopK, {1, naive_topk::kTopK});
-            rows.push_back({item.key, &v, &indices[offset], offset, limit(item), item.cache});
+            rows.push_back({item.key, &v, &indices[offset], offset, itemCap[g], item.cache});
         }
     }
     return FastllmCudaNaiveBatchDecodeIndexer(query, weights, liveKeys, rows, fp8Query,

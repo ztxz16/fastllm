@@ -1,5 +1,6 @@
 #include "../../src/devices/cuda/models/naive-n05-indexer.cuh"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/naive-n05-cuda.cuh"
 #include "devices/cuda/naive-n05-indexer-attention.cuh"
 #include "fastllm.h"
 #include <algorithm>
@@ -288,6 +289,43 @@ static void SparsePrefillCase(DataType kvType, int rows, int topK, int past, int
     }
 }
 
+// Eager verification can omit whole query groups and mix histories beyond 256K
+// with short rows. Equal scores must still resolve in ascending logical position.
+static void LongEagerVerifyCase() {
+    constexpr int width = 4, rows = width * 3, keys = 262144 + width + 1, dim = 128, top = 2048;
+    Data q(BFLOAT16, {1, rows, 2048}, std::vector<float>(rows * 2048, 1.f));
+    Data w(BFLOAT16, {1, rows, 16}, std::vector<float>(rows * 16, 1.f));
+    Data key(FP8_E4M3, {1, keys, dim});
+    auto bucket = [](int i) { return i % 257 == 0 ? 2 : (i % 257 <= 2 ? 1 : 0); };
+    std::vector<uint8_t> packed(size_t(keys) * dim);
+    for (int i = 0; i < keys; ++i)
+        std::fill_n(packed.data() + size_t(i) * dim, dim, __nv_fp8_e4m3(1.f + bucket(i)).__x);
+    for (Data *d : {&q, &w}) d->ToDevice(DataDevice::CUDA, {0}, true);
+    key.ToDevice(DataDevice::CUDA, {0}, false);
+    key.Allocate(false);
+    Check(cudaMemcpy(key.cudaData, packed.data(), packed.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+          "copy long eager indexer keys");
+
+    FastllmNaiveDecodeScratch scratch;
+    Data live, longIndices, shortIndices;
+    const std::vector<FastllmNaiveVerifyIndexerItem> items = {
+        {&key, &longIndices, 0, width, keys - width},
+        {&key, &shortIndices, 2 * width, width, 4095}
+    };
+    Check(FastllmCudaNaiveBatchVerifyIndexer(q, w, items, true, scratch, live), "long eager dispatch");
+    FastllmCudaSyncCurrentThreadStream();
+    for (const auto &item : items) {
+        item.indices->ToDevice(CPU);
+        for (int r = 0; r < width; ++r) {
+            const int *actual = reinterpret_cast<const int *>(item.indices->cpuData) + r * top;
+            int k = 0;
+            for (int b = 2; b >= 0 && k < top; --b)
+                for (int i = 0; i <= item.past + r && k < top; ++i)
+                    if (bucket(i) == b) Check(actual[k++] == i, "long eager TopK order mismatch");
+        }
+    }
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n)
@@ -306,6 +344,7 @@ int main() {
         Case(65, 65536, 0, 0, true, true);
         Case(64, 4096, 32, 3072, true, false);
         BalancedCase();
+        LongEagerVerifyCase();
         for (auto kv : {BFLOAT16, FP8_E4M3}) {
             SparsePrefillCase(kv, 7, 77, 40, 17, true);
             SparsePrefillCase(kv, 32, 2048, 2100, 1, false);
