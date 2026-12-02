@@ -9525,12 +9525,21 @@ bool VerifySwaQueryReuse(const fastllm::Data &query, const float *bias,
                 shared = bytes;
                 supported = true;
             }
-            // Eight queries reuse the ring reads but halve the number of thread
-            // blocks. Keep four-query tiles when the wider grid lacks parallelism.
-            const size_t wideBlocks = std::min(rows.size() / 8, size_t(swa::SwaVerifyLimit)) * (heads / 8);
-            bool wideRows = wideBlocks >= 128 && rows.size() % 8 == 0;
+            // Wide (5..8) queries reuse the ring reads and halve the number of thread
+            // blocks vs splitting into 4+k. Keep four-query tiles when the wider grid lacks parallelism.
+            int reqWidth = 0;
+            if (!rows.empty() && rows[0].fp8 && rows[0].verifyOffset == 0) {
+                reqWidth = 1;
+                while (reqWidth < 8 && size_t(reqWidth) < rows.size() &&
+                       rows[reqWidth].fp8 && rows[reqWidth].verifyOffset == reqWidth) ++reqWidth;
+            }
+            const bool wideEligible = reqWidth >= 5 && reqWidth <= 8 && rows.size() % size_t(reqWidth) == 0;
+            const size_t wideBlocks = wideEligible
+                ? std::min(rows.size() / size_t(reqWidth), size_t(swa::SwaVerifyLimit)) * (heads / 8)
+                : 0;
+            bool wideRows = wideEligible && wideBlocks >= 128;
             for (size_t i = 0; wideRows && i < rows.size(); ++i)
-                wideRows = rows[i].fp8 && rows[i].verifyOffset == int(i % 8);
+                wideRows = rows[i].fp8 && rows[i].verifyOffset == int(i % size_t(reqWidth));
             if (wideRows) {
                 auto wide = pack ? swa::SwaVerifyQueries<8, true, true, true> : swa::SwaVerifyQueries<8, true, true>;
                 constexpr auto wideBytes = sizeof(swa::SwaFP8VerifyStorage<8>);
@@ -11187,13 +11196,17 @@ __global__ void GatherDraftHiddenRuns(fastllm::DraftHiddenRuns runs, uint4 *dest
 }
 template <typename Unit, typename Rows>
 __global__ void DraftConcatRows(DraftHiddenInputs inputs, Rows indices,
-        Unit *output, int width, int layers) {
-    const size_t column = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (column >= width) return;
-    const int row = blockIdx.z, layer = blockIdx.y;
+        Unit *output, int width, int layers, int startLayer) {
+    const int row = blockIdx.z;
+    const int layer = (int(blockIdx.y) + startLayer) % layers;
     const auto *source = reinterpret_cast<const Unit *>(inputs.ptr[layer]);
-    output[(size_t(row) * layers + layer) * width + column] =
-        source[size_t(indices(row)) * width + column];
+    const size_t srcBase = size_t(indices(row)) * width;
+    const size_t dstBase = (size_t(row) * layers + layer) * width;
+    const size_t step = size_t(gridDim.x) * blockDim.x;
+    for (size_t column = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         column < size_t(width); column += step) {
+        output[dstBase + column] = source[srcBase + column];
+    }
 }
 }
 
@@ -11353,14 +11366,21 @@ static bool ConcatDraftRows(const std::vector<const fastllm::Data *> &inputs,
         for (int row = span.group; regular && row < count; ++row)
             regular = selected[row] == int64_t(span.first) + int64_t(row / span.group) * span.stride + row % span.group;
     }
+    int startLayer = 0;
+    if (peerDevices) {
+        for (size_t i = 0; i < peerDevices->size(); ++i)
+            if ((*peerDevices)[i] == device) { startLayer = int(i); break; }
+    }
     auto launch = [&](auto indices, int first, int n) {
         auto *dst = static_cast<BF16 *>(output.cudaData) + size_t(first) * columnsOut;
-        dim3 grid((unsigned(columns) + 255) / 256, inputs.size(), n);
+        const unsigned colBlocks = (unsigned(columns) + 255) / 256;
+        dim3 grid(colBlocks, inputs.size(), n);
         if (vectorized)
             DraftConcatRows<<<grid, 256, 0, cudaStreamPerThread>>>(pointers, indices,
-                reinterpret_cast<uint4 *>(dst), columns, int(inputs.size()));
+                reinterpret_cast<uint4 *>(dst), columns, int(inputs.size()), startLayer);
         else
-            DraftConcatRows<<<grid, 256, 0, cudaStreamPerThread>>>(pointers, indices, dst, columns, int(inputs.size()));
+            DraftConcatRows<<<grid, 256, 0, cudaStreamPerThread>>>(pointers, indices, dst, columns,
+                int(inputs.size()), startLayer);
         CheckLaunch();
     };
     for (int first = 0; first < count;) {

@@ -3026,7 +3026,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptance(std::vector<std::unique_ptr<Draf
 }
 
 void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRound *> &rounds, Data &logits, int rank,
-        const std::vector<int> *verifyLengths, TargetCapture *capture, std::function<void()> *collect) {
+        const std::vector<int> *verifyLengths, TargetCapture *capture, std::function<void()> *collect, void *featureReady) {
 #ifdef USE_CUDA
     if (logits.dataDevice != DataDevice::CUDA || logits.dataType != FLOAT32 || rounds.empty()) return;
     const int vocab = logits.dims.back();
@@ -3078,9 +3078,35 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         bool masked = !greedy && rank >= 0 && rounds[entry.second.front()]->feature.data &&
             !FastllmMtpUsesSmallRejection(count, drafts, vocab) && draftContextStorage &&
             (rounds[entry.second.front()]->collectiveDynamicKV || CanSlideDraftKV());
-        // Launch the two shape-only projections while the host packs sampling
-        // parameters and checks where each accepted prefix may be appended.
-        if (masked) masked = ProjectVerifyDraftRows(rounds, entry.second, rank, rows);
+        // Launch the two shape-only projections on a helper stream so they
+        // overlap on GPU with logit gather and rejection sampling.
+        bool asyncProjected = false;
+        DraftWorkspace *projWs = nullptr;
+        struct AsyncProjectGuard {
+            DraftWorkspace *ws = nullptr;
+            bool active = false;
+            ~AsyncProjectGuard() { if (active && ws) { try { ws->asyncProject.Join(); } catch (...) {} } }
+        } asyncGuard;
+        if (masked) {
+            if (groups.size() == 1 && verifiedResultConsumer && draftTP && draftTP->dataParallel &&
+                rank >= 0 && draftContextStorage) {
+                projWs = draftContextStorage->tpRanks.at(rank).get();
+                void *waitEv = featureReady;
+                if (!waitEv) {
+                    if (!projWs->asyncProject.startEvent) projWs->asyncProject.startEvent = FastllmCudaEventCreate();
+                    FastllmCudaEventRecordCurrentThread(projWs->asyncProject.startEvent);
+                    waitEv = projWs->asyncProject.startEvent;
+                }
+                projWs->asyncProject.Start(draftTP->devices[rank], waitEv, [&, rank, rows]() {
+                    return ProjectVerifyDraftRows(rounds, entry.second, rank, rows);
+                });
+                asyncProjected = true;
+                asyncGuard.ws = projWs;
+                asyncGuard.active = true;
+            } else {
+                masked = ProjectVerifyDraftRows(rounds, entry.second, rank, rows);
+            }
+        }
         Data target(FLOAT32, {count * rows, vocab}), proposal(FLOAT32, {count * drafts, vocab});
         const int first = entry.second.front();
         bool targetView = true, proposalView = !greedy && rounds[first]->proposalOwner;
@@ -3141,11 +3167,13 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
             Data *raw = nullptr;
             void *slots = nullptr;
             void *targetGraph = nullptr;
+            void *projectDone = nullptr;
             int count, rows, layers, heads, dim;
             float eps, theta;
             std::function<void(const int *, const int *)> submit;
             std::shared_ptr<std::function<void(bool)>> bindTarget;
             void Append(const int *emitted, const int *output) {
+                if (projectDone) FastllmCudaCurrentThreadStreamWaitEvent(projectDone);
                 FastllmCudaNaiveWriteAcceptedDraftKV(*raw, slots, emitted, count, rows, layers, heads, dim, eps, theta);
                 if (targetGraph) {
                     if (bindTarget) (*bindTarget)(true);
@@ -3155,7 +3183,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                 }
                 if (submit) submit(emitted, output);
             }
-        } write{nullptr, nullptr, nullptr, count, rows, draftLayers, draftKvHeads, draftHeadDim, draftEps, draftTheta};
+        } write{nullptr, nullptr, nullptr, nullptr, count, rows, draftLayers, draftKvHeads, draftHeadDim, draftEps, draftTheta};
         std::vector<FastllmNaiveDraftKVSlot> slots;
         if (masked) {
             auto &ws = *draftContextStorage->tpRanks[rank];
@@ -3191,14 +3219,29 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                                      rounds[i]->feature.paddingAfter, pair.first.dims[1], rounds[i]->continuationSlot});
                 }
             }
-            // The FC output is dead after hidden norm, and its stream orders
-            // that read before this descriptor upload. No extra GPU workspace.
+            // Keep slot descriptors in a tiny dedicated buffer so they never alias
+            // ws.projected while ProjectVerifyDraftRows runs on the helper stream.
             if (masked && verifiedResultConsumer) {
                 const size_t bytes = slots.size() * sizeof(slots.front());
-                masked = bytes && ws.projected.GetBytes() >= bytes &&
-                    FastllmCudaUploadHostSnapshot(ws.projected.cudaData, slots.data(), bytes);
-            } else masked = masked && FastllmCudaNaivePrepareDraftKVSlots(slots, ws.projected);
-            write.raw = &ws.contextRaw; write.slots = ws.projected.cudaData;
+                if (bytes) {
+                    const int words = int((bytes + sizeof(int) - 1) / sizeof(int));
+                    if (ws.kvSlots.GetBytes() < bytes || ws.kvSlots.dataDevice != CUDA) {
+                        ws.kvSlots.dataType = INT32; ws.kvSlots.UpdateUnitSize();
+                        ws.kvSlots.Resize({words});
+                        ws.kvSlots.ToDevice(CUDA, std::vector<int>{draftTP->devices[rank]}, false);
+                        ws.kvSlots.Allocate(false);
+                    }
+                    masked = ws.kvSlots.GetBytes() >= bytes &&
+                        FastllmCudaUploadHostSnapshot(ws.kvSlots.cudaData, slots.data(), bytes);
+                } else masked = false;
+            } else masked = masked && FastllmCudaNaivePrepareDraftKVSlots(slots, ws.kvSlots);
+            write.raw = &ws.contextRaw; write.slots = ws.kvSlots.cudaData;
+        }
+        if (asyncProjected) {
+            const bool projOk = projWs->asyncProject.Join();
+            asyncGuard.active = false;
+            if (!projOk) masked = false;
+            else write.projectDone = projWs->asyncProject.doneEvent;
         }
         auto publish = [this, group = [&] {
             std::vector<DraftRound *> group;

@@ -381,6 +381,7 @@ namespace fastllm {
             bool deferOutputWait = false;
             std::vector<void *> outputReady;
             std::vector<void *> ownerLogitsReady; // Published only after the rank-local gathers have been enqueued.
+            std::vector<void *> ownerFeaturesReady; // Published when each rank verify graph finishes.
             void *draftFused = nullptr;
             bool compositeDraft = false;
             // Synchronous fallback only; cleared before target submission.
@@ -628,7 +629,7 @@ namespace fastllm {
             const std::vector<int> *verifyLengths = nullptr, TargetCapture *capture = nullptr);
         void PrepareDraftAcceptanceLocal(const std::vector<DraftRound *> &rounds, Data &logits, int rank,
             const std::vector<int> *verifyLengths = nullptr, TargetCapture *capture = nullptr,
-            std::function<void()> *collect = nullptr);
+            std::function<void()> *collect = nullptr, void *featureReady = nullptr);
         int FinishDraftRound(DraftRound &round, Data &logits, TargetCapture &capture,
                              std::vector<std::pair<Data, Data>> &kv);
         bool DeviceContinuationEnabled() const;

@@ -483,8 +483,8 @@ __device__ int RecoverRoundedResidualRow(const float *p, const float *q, int tok
 
 __global__ void RecoverRoundedResidual(const float *p, const float *q, const int *id,
         int *result, int vocab, int row, int step, int drafts, unsigned long long seed,
-        const unsigned long long *counter) {
-    const int next = RecoverRoundedResidualRow(p, q, *id, vocab, row, step, drafts, seed, counter);
+        const unsigned long long *counter, const float *fallbackP = nullptr, const float2 *cuts = nullptr) {
+    const int next = RecoverRoundedResidualRow(p, q, *id, vocab, row, step, drafts, seed, counter, fallbackP, cuts);
     if (threadIdx.x == 0) *result = next;
 }
 
@@ -505,7 +505,8 @@ __global__ void FinalizeSmallProbabilityRows(const float *p, const float *q, Hos
     if (threadIdx.x == 0) results[target] = next;
 }
 __global__ void FinalizeRelayRows(const float *p, const float *q, const int *ids, int *results,
-        int batch, int drafts, int vocab, unsigned long long seed, const int *caps) {
+        int batch, int drafts, int vocab, unsigned long long seed, const int *caps,
+        const float *fallbackP = nullptr, const float2 *cuts = nullptr) {
     const int row = blockIdx.x;
     int *prefix = results + batch * (drafts + 1) + row;
     __shared__ int remaining;
@@ -528,14 +529,17 @@ __global__ void FinalizeRelayRows(const float *p, const float *q, const int *ids
     const size_t proposal = size_t(row) * drafts + step;
     const bool bonus = step == drafts;
     const int next = RecoverRoundedResidualRow(p + target * vocab, bonus ? nullptr : q + proposal * vocab,
-        bonus ? -1 : ids[proposal], vocab, row, step, drafts, seed, nullptr);
+        bonus ? -1 : ids[proposal], vocab, row, step, drafts, seed, nullptr,
+        fallbackP ? fallbackP + target * vocab : nullptr, cuts ? cuts + target : nullptr);
     if (!threadIdx.x) results[target] = next;
 }
 } // namespace
 
 bool FastllmCudaMtpFinalizeRelayRows(const float *p, const float *q, const int *ids, int *results,
-        int batch, int drafts, int vocab, unsigned long long seed, const int *caps) {
-    FinalizeRelayRows<<<batch, Threads, 0, cudaStreamPerThread>>>(p, q, ids, results, batch, drafts, vocab, seed, caps);
+        int batch, int drafts, int vocab, unsigned long long seed, const int *caps,
+        const float *fallbackP, const void *cuts) {
+    FinalizeRelayRows<<<batch, Threads, 0, cudaStreamPerThread>>>(p, q, ids, results, batch, drafts, vocab, seed, caps,
+        fallbackP, static_cast<const float2 *>(cuts));
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -568,12 +572,15 @@ __global__ void FinishAndFinalizeSingletonResidualKernel(const Partial *partials
 
 bool FastllmCudaMtpRecoverRoundedResidual(const float *p, const float *q, const int *ids,
         int *deviceOutput, int &output, int row, int step, int drafts, int vocab,
-        unsigned long long seed, const unsigned long long *counter) {
+        unsigned long long seed, const unsigned long long *counter,
+        const float *fallbackP, const void *cuts) {
     if (!p || !q || !ids || !deviceOutput || row < 0 || step < 0 || step >= drafts || vocab <= 0) return false;
     const size_t target = size_t(row) * (drafts + 1) + step;
     const size_t proposal = size_t(row) * drafts + step;
+    const auto *typedCuts = static_cast<const float2 *>(cuts);
     RecoverRoundedResidual<<<1, Threads, 0, cudaStreamPerThread>>>(p + target * vocab,
-        q + proposal * vocab, ids + proposal, deviceOutput + target, vocab, row, step, drafts, seed, counter);
+        q + proposal * vocab, ids + proposal, deviceOutput + target, vocab, row, step, drafts, seed, counter,
+        fallbackP ? fallbackP + target * vocab : nullptr, typedCuts ? typedCuts + target : nullptr);
     return cudaGetLastError() == cudaSuccess &&
         cudaMemcpyAsync(&output, deviceOutput + target, sizeof(int), cudaMemcpyDeviceToHost,
                         cudaStreamPerThread) == cudaSuccess && cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess &&
@@ -1049,10 +1056,12 @@ bool FastllmCudaMtpGatherVerifyIds(float *output, int width, const float *const 
 }
 
 namespace {
-struct VerifyInputRows {
-    FastllmMtpVerifyRow rows[96];
+template <int Cap>
+struct VerifyInputRowsT {
+    FastllmMtpVerifyRow rows[Cap];
 };
-__global__ void GatherVerifyInputs(VerifyInputRows batch, int start, int count, int width, int vocab,
+template <int Cap>
+__global__ void GatherVerifyInputs(VerifyInputRowsT<Cap> batch, int start, int count, int width, int vocab,
         float *ids, float *positions, int *lengths, float *localPositions, int *localLengths) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count * width) return;
@@ -1074,6 +1083,21 @@ __global__ void GatherVerifyInputs(VerifyInputRows batch, int start, int count, 
         localLengths[local] = position + 1;
     }
 }
+template <int Cap>
+bool LaunchGatherVerifyInputs(float *ids, float *positions, int *lengths,
+        float *localPositions, int *localLengths, const FastllmMtpVerifyRow *rows,
+        int slots, int width, int vocab) {
+    for (int first = 0; first < slots;) {
+        VerifyInputRowsT<Cap> batch{};
+        const int count = std::min(slots - first, Cap);
+        std::copy_n(rows + first, count, batch.rows);
+        GatherVerifyInputs<Cap><<<(count * width - 1) / 128 + 1, 128, 0, cudaStreamPerThread>>>(
+            batch, first, count, width, vocab, ids, positions, lengths, localPositions, localLengths);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        first += count;
+    }
+    return true;
+}
 }
 
 bool FastllmCudaMtpGatherVerifyInputs(float *ids, float *positions, int *lengths,
@@ -1088,14 +1112,13 @@ bool FastllmCudaMtpGatherVerifyInputs(float *ids, float *positions, int *lengths
             (row.length && (!row.ids || row.stride < 1 || (!row.continuation &&
                 (row.promptPosition < 0 || row.promptPosition > INT_MAX - width))))) return false;
     }
-    for (int first = 0; first < slots;) {
-        VerifyInputRows batch{};
-        const int count = std::min(slots - first, int(sizeof(batch.rows) / sizeof(batch.rows[0])));
-        std::copy_n(rows + first, count, batch.rows);
-        GatherVerifyInputs<<<(count * width - 1) / 128 + 1, 128, 0, cudaStreamPerThread>>>(
-            batch, first, count, width, vocab, ids, positions, lengths, localPositions, localLengths);
-        if (cudaGetLastError() != cudaSuccess) return false;
-        first += count;
-    }
-    return true;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12010 && !defined(FASTLLM_CUDA_LEGACY_ONLY) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    static_assert(sizeof(VerifyInputRowsT<768>) <= 32000);
+    int dev = 0, major = 0;
+    if (slots > 96 && cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 7)
+        return LaunchGatherVerifyInputs<768>(ids, positions, lengths, localPositions, localLengths, rows, slots, width, vocab);
+#endif
+    return LaunchGatherVerifyInputs<96>(ids, positions, lengths, localPositions, localLengths, rows, slots, width, vocab);
 }

@@ -86,12 +86,14 @@ bool FastllmCudaMtpRejectionFromProbs(const float *targetProbs,
     const int *deviceDraftTokens, int *output, int *accepted,
     int batch, int drafts, int vocab);
 bool FastllmCudaMtpFinalizeRelayRows(const float *p, const float *q, const int *ids, int *results,
-    int batch, int drafts, int vocab, unsigned long long seed, const int *caps = nullptr);
+    int batch, int drafts, int vocab, unsigned long long seed, const int *caps = nullptr,
+    const float *fallbackP = nullptr, const void *cuts = nullptr);
 // Retry only a rejected row with an empty FP32 residual. Reuse its output slot
 // and acceptance RNG (the completed small-sampler counter, or the FlashInfer seed).
 bool FastllmCudaMtpRecoverRoundedResidual(const float *p, const float *q, const int *ids,
     int *deviceOutput, int &output, int row, int step, int drafts, int vocab,
-    unsigned long long seed, const unsigned long long *counter);
+    unsigned long long seed, const unsigned long long *counter,
+    const float *fallbackP = nullptr, const void *cuts = nullptr);
 
 // Same rejection law when the proposal is already stored as probabilities.
 // Parallelizes only the first residual/bonus row over vocabulary tiles.
@@ -166,7 +168,7 @@ bool FastllmCudaMtpReserveHostSnapshots(size_t maxPacketBytes);
 void FastllmCudaCopyMtpHostInput(void *dst, const void *src, size_t bytes);
 bool FastllmCudaMtpReserveSmallRejection(int vocab);
 
-constexpr int kFastllmMtpSmallRejectionMaxBatch = 8;
+constexpr int kFastllmMtpSmallRejectionMaxBatch = 1;
 inline bool FastllmMtpUsesSmallRejection(int batch, int draftTokens, int vocabSize) {
     return batch <= kFastllmMtpSmallRejectionMaxBatch && draftTokens <= 8 && vocabSize >= 16384;
 }

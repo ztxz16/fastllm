@@ -39,6 +39,7 @@ namespace {
 NaiveN05FlashModel::DraftWorkspace::~DraftWorkspace() {
     int previous = FastllmCudaGetDevice();
     if (device >= 0) FastllmCudaSetDevice(device);
+    asyncProject.Stop();
     retirements.reset();
     ownerReplay.Join();
     FastllmCudaMtpDestroyRelay(acceptTicket);
@@ -753,6 +754,7 @@ struct NaiveN05FlashModel::QueuedVerification {
     };
     std::vector<Row> rows;
     std::vector<void *> done;
+    std::vector<void *> featuresReady;
     std::vector<uint64_t> seeds;
     std::vector<TargetCapture::FeatureRows> features;
     std::shared_ptr<TPDecodeState> graph, bindingGraph;
@@ -856,6 +858,8 @@ void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::uniqu
     frame->privateLayout = inherited || graph != bindingGraph;
     frame->features = capture.packedRows;
     frame->done = capture.ownerLogitsReady;
+    frame->featuresReady.resize(ranks);
+    for (int rank = 0; rank < ranks; ++rank) frame->featuresReady[rank] = graph->ranks[rank]->storage->gatherReady;
     const int vocab = frame->vocab = rounds.front()->vocab;
     std::vector<FastllmMtpVerifyRow> sources(slots, {nullptr, nullptr, 0, 0, 0, -1});
     std::vector<void *> ready;
@@ -1133,7 +1137,9 @@ void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::uniqu
             if (resized) dp.servingTransfer->PublishReplayRows(rank);
             for (const auto &r : graph->ranks) FastllmCudaCurrentThreadStreamWaitEvent(r->storage->gatherReady);
             const auto &dst = destinations[rank];
-            AssertInFastLLM(FastllmCudaGatherBf16Logits(shards.data(), ranks, dst.data(), dst.size(), vocab),
+            std::vector<FastllmCudaLogitShard> rotated(ranks);
+            for (int i = 0; i < ranks; ++i) rotated[i] = shards[(rank + i) % ranks];
+            AssertInFastLLM(FastllmCudaGatherBf16Logits(rotated.data(), ranks, dst.data(), dst.size(), vocab),
                             "Cannot gather continued verification.");
             FastllmCudaEventRecordCurrentThread(frame->done[rank]);
         });
@@ -1342,6 +1348,7 @@ bool NaiveN05FlashModel::AdoptContinuedVerification(const std::vector<std::uniqu
     capture.consumePacked = capture.ringVerify = true;
     capture.packedRows = std::move(features);
     capture.ownerLogitsReady = frame->done;
+    capture.ownerFeaturesReady = frame->featuresReady;
     queuedVerification.reset();
     return true;
 }
@@ -1616,8 +1623,10 @@ bool NaiveN05FlashModel::AcceptDraftOnOwners(std::vector<std::unique_ptr<DraftRo
                 FastllmCudaCurrentThreadStreamWaitEvent(capture->ownerLogitsReady.at(rank));
             else if (capture && rounds.size() == 1)
                 for (void *event : capture->outputReady) FastllmCudaCurrentThreadStreamWaitEvent(event);
+            void *featureReady = (capture && size_t(rank) < capture->ownerFeaturesReady.size())
+                ? capture->ownerFeaturesReady[rank] : nullptr;
             PrepareDraftAcceptanceLocal(groups[rank], local, rank, nullptr, nullptr,
-                verifiedResultConsumer ? &collect[rank] : nullptr);
+                verifiedResultConsumer ? &collect[rank] : nullptr, featureReady);
             if (!collect[rank]) {
                 finishOwner(rank);
                 return;

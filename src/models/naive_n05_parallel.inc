@@ -1043,6 +1043,11 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
         if (deferred) {
             state.runtime.Enqueue(gather);
             capture->ownerLogitsReady = *events;
+            if (graphDecode) {
+                capture->ownerFeaturesReady.resize(tpDecodeState->ranks.size());
+                for (size_t r = 0; r < tpDecodeState->ranks.size(); ++r)
+                    capture->ownerFeaturesReady[r] = tpDecodeState->ranks[r]->storage->gatherReady;
+            }
         } else state.runtime.Run(gather);
     } else if (pdPrefillOnly && !graphDecode && !verifying && batch && !batch->Decode() &&
                AttentionTPSize() == 1 && !sparseKv && !hostPrefixCache && !tpPagedCaches.empty()) {
