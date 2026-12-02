@@ -28515,7 +28515,10 @@ bool FastllmCudaGdnVerifyBatchWithGate(
         return value == nullptr || value[0] == '\0' ||
             FastllmCudaEnvFlagEnabled("FASTLLM_CUDA_GDN_SEQUENCE_PREPARE");
     }();
-    const bool prepare = prepareEnabled && batch >= 4 && headVDim == 128 &&
+    // Small Turing verify batches also reuse normalized Q/K across the value
+    // tiles. The prepared kernel consumes the same live state pointer table.
+    const bool prepare = prepareEnabled && headVDim == 128 &&
+        (batch >= 4 || (batch > 1 && !numTokenStates && FastllmCudaRuntimeArch() == 75)) &&
         (liveTable || (fastllmCudaGraphPointerTableScopes.empty() && !FastllmCudaGraphIsCapturingFast()));
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE) && CUDART_VERSION >= 12000
     if (!prepare && gate && devicePointers && numTokenStates == 0 && headVDim == 128 &&

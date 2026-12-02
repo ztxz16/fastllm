@@ -822,7 +822,14 @@ __global__ void Marlin(
   constexpr int sh_s_size = has_act_order ? (act_s_max_num_groups * s_sh_stride)
                                           : (stages * s_sh_stage);
   int4* sh_s = sh_zp + (stages * zp_sh_stage);
-  int4* sh_a = sh_s + sh_s_size;
+  // On Turing the two A/B stages of M64/N128/K128 occupy the entire 64 KiB
+  // block budget. Each K tile has one FP16 scale vector per lane group.
+  // Fetch those scales directly into registers and leave all shared space to A/B.
+  constexpr bool register_scales = a_type == vllm::kFloat16 && b_type == vllm::kFE4M3fn &&
+      s_type == vllm::kFloat16 && group_blocks == 8 && thread_m_blocks == 4 &&
+      thread_n_blocks == 8 && thread_k_blocks == 8 && stages == 2;
+  int4 scale_pipe[register_scales ? stages : 1];
+  int4* sh_a = sh_s + (register_scales ? 0 : sh_s_size);
 
   // Register storage for double buffer of shared memory reads.
   FragA frag_a[2][thread_m_blocks];
@@ -953,7 +960,9 @@ __global__ void Marlin(
 
           // Only fetch scales if this tile starts a new group
           if (pipe % div_ceil(group_blocks, thread_k_blocks) == 0) {
-            if (s_sh_wr_pred) {
+            if constexpr (register_scales) {
+              scale_pipe[pipe] = scales_ptr[s_gl_rd - threadIdx.x + s_sh_rd];
+            } else if (s_sh_wr_pred) {
               int scale_idx = s_gl_rd;
               if constexpr (fuse_swiglu) {
                 // The same pairing for the eight int4 scale values.
@@ -1061,7 +1070,10 @@ __global__ void Marlin(
           if (pipe % g == 0) {
             if (k % b_sh_wr_iters == 0) {
               int4* sh_s_stage = sh_s + s_sh_stage * (g * (pipe / g));
-              reinterpret_cast<int4*>(&frag_s[k % 2])[0] = sh_s_stage[s_sh_rd];
+              if constexpr (register_scales)
+                reinterpret_cast<int4*>(&frag_s[k % 2])[0] = scale_pipe[pipe];
+              else
+                reinterpret_cast<int4*>(&frag_s[k % 2])[0] = sh_s_stage[s_sh_rd];
             } else {
               reinterpret_cast<int4*>(&frag_s[1])[0] =
                   reinterpret_cast<int4*>(&frag_s[0])[0];
@@ -2118,7 +2130,9 @@ __global__ void Marlin(
         __syncthreads();
       }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-      if constexpr (bf16_output || (m_block_size_8 && b_type == vllm::kFE2M1f &&
+      constexpr bool deep_fp8 = !m_block_size_8 && b_type == vllm::kFE4M3fn &&
+          s_type == vllm::kFloat16 && group_blocks == 8 && thread_n_blocks == 8 && thread_k_blocks == 8;
+      if constexpr (bf16_output || deep_fp8 || (m_block_size_8 && b_type == vllm::kFE2M1f &&
                     s_type == vllm::kFE4M3fn)) {
         // sh_red aliases the B pipeline. On SM75 cp_async_wait is a no-op:
         // every warp must finish its final shared B load before another

@@ -145,10 +145,17 @@ static KernelFn PickKernel(int sizeM, int threadK, int threadN, int groupBlocks,
             if (tm == 4) RET_K(128, 4, 4, 8, false, -1);
         }
     }
-    if (threadK == 128 && threadN == 128 && tm == 1) {
+    if (threadK == 128 && threadN == 128) {
         threads = 256;
-        if (groupBlocks == 8) RET_K(256, 1, 8, 8, false, 8);
-        RET_K(256, 1, 8, 8, false, -1);
+        if (tm == 1) {
+            if (groupBlocks == 8) RET_K(256, 1, 8, 8, false, 8);
+            RET_K(256, 1, 8, 8, false, -1);
+        }
+        if (deviceArch == 75 && groupBlocks == 8) {
+            if (tm == 2) RET_K(256, 2, 8, 8, false, 8);
+            if (tm == 3) RET_K(256, 3, 8, 8, false, 8);
+            if (tm == 4) RET_K(256, 4, 8, 8, false, 8);
+        }
     }
     return nullptr;
 }
@@ -375,12 +382,22 @@ static KernelFn PickFp4SwigluKernel(int stages) {
 #undef RET_FP4_FOR_ARCH
 #undef RET_FP4
 
-static bool SelectTile(int sizeM, int sizeN, int sizeK, int deviceArch,
+static bool SelectTile(int sizeM, int sizeN, int sizeK, int deviceArch, int groupBlocks,
                        int &threadK, int &threadN) {
-    // Prefer the wider prefill tile on SM75 (two copy stages) and
-    // SM80/SM86 (four stages) only when M/N/K amortize its overhead.
-    if ((deviceArch == 75 || IsAmpereFp8Device(deviceArch)) &&
-        sizeM >= 256 && sizeN >= 4096 && sizeK >= 1024 &&
+    // Deep K tiles amortize the reduction for medium-width Turing projections.
+    if (deviceArch == 75 && groupBlocks == 8 && sizeM > 8 && sizeM <= 64 && sizeN >= 4096 &&
+        sizeN < 8192 && sizeK >= 2048 && sizeN % 128 == 0 && sizeK % 128 == 0) {
+        threadK = 128;
+        threadN = 128;
+        return true;
+    }
+    // On Turing the wider N tile also pays off at decode/verify sizes if
+    // there are enough output columns, or multiple complete M64 tiles.
+    // Narrow outputs and small K need the extra parallelism of N128.
+    const bool wideTuring = deviceArch == 75 && sizeM > 8 && sizeK >= 3072 &&
+        (sizeM >= 128 || (sizeN >= 8192 && sizeK >= 4096));
+    const bool widePrefill = (deviceArch == 75 || IsAmpereFp8Device(deviceArch)) && sizeM >= 256;
+    if ((wideTuring || widePrefill) && sizeN >= 4096 && sizeK >= 1024 &&
         sizeK % 64 == 0 && sizeN % 256 == 0) {
         threadK = 64;
         threadN = 256;
@@ -713,7 +730,7 @@ extern "C" bool FastllmCudaMarlinHalfFP8Gemm(
         }
 
         int threadK = 0, threadN = 0;
-        if (!SelectTile(chunkM, size_n, size_k, deviceArch,
+        if (!SelectTile(chunkM, size_n, size_k, deviceArch, groupBlocks,
                         threadK, threadN)) {
             return false;
         }

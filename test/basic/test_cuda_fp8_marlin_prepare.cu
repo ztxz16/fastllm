@@ -49,7 +49,7 @@ bool Run(int device, int k, int n) {
             "FP8 preparation is not idempotent");
     cublasHandle_t handle;Require(cublasCreate(&handle)==CUBLAS_STATUS_SUCCESS,"cublas create");
     Require(cublasSetStream(handle,cudaStreamPerThread)==CUBLAS_STATUS_SUCCESS,"cublas stream");
-    for(int m : {1,2,4,8,10,16,24,32,64,128}) {
+    for(int m : {1,2,4,8,10,16,24,32,40,48,49,56,63,64,65,128}) {
         Data input(FLOAT16,{m,k}), output(FLOAT16,{m,n}), expected(FLOAT16,{m,n}), legacy(FLOAT16,{m,n});
         input.Allocate();auto *a=reinterpret_cast<half*>(input.cpuData);
         for (int i=0;i<m*k;++i) a[i]=__float2half(float(int(rng()%201)-100)/64);

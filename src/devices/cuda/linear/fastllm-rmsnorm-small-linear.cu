@@ -103,8 +103,14 @@ bool FastllmCudaRMSNormSmallLinearCanRun(const Data &x, const Data &g, const Dat
     int D = w.dims[1], N = w.dims[0];
     if (mixed && (D != 5120 || !b.dims.empty())) return false;
     const int rows = D > 0 ? x.Count(0) / D : 0;
-    const bool batchedRows = rows > 8 && !mixed && x.dataType == FLOAT16 && D == 5120 &&
-        rows <= 32 && N <= 128 && FastllmCudaRuntimeArch() == 120;
+    bool batchedRows = false;
+    if (rows > 8 && !mixed && x.dataType == FLOAT16 && D == 5120 && N <= 128) {
+        const int arch = FastllmCudaRuntimeArch();
+        // Wider projections reread the RMS inputs in more CTAs. At larger
+        // row counts a separate GEMM amortizes those reads better on Turing.
+        batchedRows = (arch == 120 && rows <= 32) ||
+            (arch == 75 && rows <= 64 && (N <= 48 || rows * N <= 2048));
+    }
     if (D < 1024 || D > 8192 || D % 1024 || N < 1 || N > 256 || x.dims.back() != D || x.Count(0) % D ||
         rows < 1 || (rows > 8 && !batchedRows) || g.dims != std::vector<int>{D})
         return false;
