@@ -662,7 +662,7 @@ namespace fastllm {
     }
 
     static void Qwen35EnsureDraftSequenceCacheCapacity(
-            Data &cache, const Data &current, int allocationUnit = 64) {
+            Data &cache, const Data &current, int allocationUnit) {
         AssertInFastLLM(current.dims.size() == 3,
                         "Draft sequence cache input must be [heads, tokens, dim].\n");
         if (cache.dims.empty() && cache.expansionDims.empty()) {
@@ -673,31 +673,27 @@ namespace fastllm {
         }
         AssertInFastLLM(cache.dataType == current.dataType,
                         "Draft sequence cache dtype mismatch.\n");
-        const int appendTokens = current.dims[1];
-        while ((cache.dims.empty() &&
-                (cache.expansionDims.size() < 2 ||
-                 appendTokens > cache.expansionDims[1])) ||
-               (!cache.dims.empty() &&
-                (cache.expansionDims.size() < 2 ||
-                 cache.dims[1] + appendTokens > cache.expansionDims[1]))) {
-            std::vector<int> expanded = cache.dims.empty() ?
-                std::vector<int>({
-                    current.dims[0],
-                    ((appendTokens - 1) / allocationUnit + 1) * allocationUnit,
-                    current.dims[2]}) :
-                (cache.expansionDims.size() == cache.dims.size() ?
-                     cache.expansionDims : cache.dims);
-            if (!cache.dims.empty()) {
-                expanded[1] = ((cache.dims[1] + appendTokens - 1) /
-                               allocationUnit + 1) * allocationUnit;
-            }
-            cache.Expansion(expanded);
+        const int required = (cache.dims.empty() ? 0 : cache.dims[1]) + current.dims[1];
+        if (cache.expansionDims.size() >= 2 && required <= cache.expansionDims[1]) return;
+
+        // Grow short requests geometrically before using the window-sized
+        // increment. The batched draft graph reads refreshed KV views at replay.
+        int capacity = std::min(256, allocationUnit);
+        if (required < allocationUnit) {
+            while (capacity < required) capacity = std::min(capacity * 2, allocationUnit);
+        } else {
+            capacity = ((required - 1) / allocationUnit + 1) * allocationUnit;
         }
+        if (cache.dims.empty() && cache.expansionSize > 0) {
+            // Expansion of a reserved but still empty cache allocates fresh storage.
+            cache.FreeSpace();
+        }
+        cache.Expansion({current.dims[0], capacity, current.dims[2]});
     }
 
     static void Qwen35AppendDraftSequenceCache(Data &cache,
                                                 const Data &current,
-                                                int allocationUnit = 64) {
+                                                int allocationUnit) {
         Qwen35EnsureDraftSequenceCacheCapacity(
             cache, current, allocationUnit);
         CatDirect(cache, current, 1);
@@ -13884,7 +13880,11 @@ namespace fastllm {
                     const int rows = std::max(seqlen / batch, dflashCheckpointBlockSize);
                     auto reserve = [&](Data &tensor, int channels) {
                         if (tensor.expansionSize >= uint64_t(capacityBatch) * rows * channels) return;
+                        // These activations live through rejection recovery. Exact storage
+                        // keeps them from taking a much larger, reusable projection block.
                         Qwen3CudaPrepareLocalOutput(tensor, gpuId);
+                        if (tensor.cudaData && !tensor.directMemory) tensor.FreeSpace();
+                        tensor.directMemory = true;
                         tensor.dataType = computeType;
                         tensor.Resize({capacityBatch, rows, channels});
                         tensor.Allocate(false);
