@@ -31,12 +31,6 @@
 
 namespace fastllm {
 namespace naive_draft_detail {
-inline int DraftGraphBucket(int count, int limit) {
-    if (NaiveAllSpeculativeGraphBatches()) return std::max(1, count);
-    int bucket = 1;
-    while (bucket < count && bucket <= INT_MAX / 2) bucket *= 2;
-    return std::max(count, std::min(bucket, limit));
-}
 
 inline void ClearDraftPrefixHidden(Data &hidden) {
     // Data's default assignment would discard the owning GPU pointer.

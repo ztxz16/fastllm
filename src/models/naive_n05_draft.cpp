@@ -2085,7 +2085,7 @@ bool NaiveN05FlashModel::PrepareDraftBatchGraph(
 #ifdef USE_CUDA
     const int live = rounds.size(), vocab = baseLogits.dims.back();
     const bool bucketed = draftTP && draftTP->dataParallel && !draftConfidenceThreshold;
-    const int count = bucketed ? DraftGraphBucket(std::max(reserveRows, live),
+    const int count = bucketed ? NaiveSpeculativeGraphBucket(std::max(reserveRows, live),
         WindowRequestsPerGroup(maxBatch > 0 ? maxBatch : 512, draftTP->devices.size())) : live;
     const int steps = bucketed ? std::min(draftTokens, draftBlock) : rounds.front()->limit;
     int baseRows = 0;

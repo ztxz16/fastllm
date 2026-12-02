@@ -982,10 +982,7 @@ std::vector<int> NaiveN05FlashModel::LocalServingGraphBuckets(int maxRequests) c
     // Ordinary decode admits at most this many live requests to each KV owner.
     // Speculative verification also uses the owner's reserved window slots.
     if (!draftEnabled) return DecodeGraphBatchBuckets(RunningRequestsPerGroup(maxRequests));
-    auto buckets = SpeculativeGraphBuckets(WindowRequestsPerGroup(maxRequests));
-    if (attentionDP > 1 && buckets.back() > 48 && !NaiveAllSpeculativeGraphBatches())
-        buckets.insert(std::lower_bound(buckets.begin(), buckets.end(), 48), 48);
-    return buckets;
+    return SpeculativeGraphBuckets(WindowRequestsPerGroup(maxRequests));
 }
 
 void NaiveN05FlashModel::PrepareTensorParallelVerification() {

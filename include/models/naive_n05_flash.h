@@ -27,6 +27,16 @@ namespace fastllm {
         return enabled;
     }
 
+    inline int NaiveSpeculativeGraphBucket(int count, int limit) {
+        if (NaiveAllSpeculativeGraphBatches()) return std::max(1, count);
+        int64_t bucket = 1;
+        if (count > 48 && count <= 128) bucket = ((count + 7) / 8) * 8;
+        else if (count > 32 && count <= 48) bucket = 48;
+        else if (count > 16 && count <= 24) bucket = 24;
+        else while (bucket < count) bucket *= 2;
+        return std::max(count, int(std::min<int64_t>(bucket, limit)));
+    }
+
     struct FastllmTpExperts;
     class CudaWorkspace;
     class PDStateWriter;
@@ -708,12 +718,11 @@ namespace fastllm {
         }
         static std::vector<int> SpeculativeGraphBuckets(int maxRows) {
             std::vector<int> buckets;
-            if (NaiveAllSpeculativeGraphBatches()) {
-                for (int rows = 1; rows <= maxRows; ++rows) buckets.push_back(rows);
-                return buckets;
+            int rows = 0;
+            while (rows < maxRows) {
+                rows = NaiveSpeculativeGraphBucket(rows + 1, maxRows);
+                buckets.push_back(rows);
             }
-            for (int64_t rows = 1; rows < maxRows; rows *= 2) buckets.push_back((int)rows);
-            buckets.push_back(maxRows);
             return buckets;
         }
         int WindowGroup(const Data &key) const;

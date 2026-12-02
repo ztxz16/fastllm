@@ -2524,7 +2524,7 @@ bool NaiveN05FlashModel::RunLayerDraftBatch(const std::vector<int> &anchors,
         int rows = *std::max_element(rankRows.begin(), rankRows.end());
         if (dynamicKV && GetFastllmEnv().cudaGraph) {
             const int bound = WindowRequestsPerGroup(maxBatch > 0 ? maxBatch : 512, ranks);
-            rows = DraftGraphBucket(std::max(rows, reserveRows), bound);
+            rows = NaiveSpeculativeGraphBucket(std::max(rows, reserveRows), bound);
             for (auto &n : rankRows) if (n) n = rows;
         }
         collectiveRows = draftBlock * rows;
@@ -2537,7 +2537,7 @@ bool NaiveN05FlashModel::RunLayerDraftBatch(const std::vector<int> &anchors,
         const int maxLocal = WindowRequestsPerGroup(maxBatch > 0 ? maxBatch : 512, ranks);
         for (int rank = 0; rank < ranks; ++rank) {
             if (!rankRows[rank]) continue;
-            rankRows[rank] = DraftGraphBucket(std::max(rankRows[rank], reserveRows), maxLocal);
+            rankRows[rank] = NaiveSpeculativeGraphBucket(std::max(rankRows[rank], reserveRows), maxLocal);
             auto &entry = scratch(rank).batchGraphs[rankRows[rank]];
             if (entry) continue;
             FastllmCudaSetDevice(devices[rank]);
