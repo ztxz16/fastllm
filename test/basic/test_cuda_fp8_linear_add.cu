@@ -76,7 +76,11 @@ template <class T> void Run(DataType type, int K, bool hasBias, int N = 5120, in
         Upload(bias, hb);
     setenv("FASTLLM_CUDA_FP8_LINEAR_ADD", "1", 1);
     auto can = [&]() { return FastllmCudaFP8LinearAddCanRun(x, w, bias, o); };
-    Require(can() == expectFused, "kernel availability admission wrong");
+    cudaDeviceProp prop{};
+    Check(cudaGetDeviceProperties(&prop, 0));
+    // The single-row fusion starts at SM75. Rows 2–8 also have a SIMT kernel.
+    const bool expectSingleRowFusion = expectFused && prop.major * 10 + prop.minor >= 75;
+    Require(can() == expectSingleRowFusion, "kernel availability admission wrong");
     Check(cudaGetLastError());
     // A cold scale cache must not allocate or mutate output during graph capture.
     cudaGraph_t coldGraph;
@@ -152,7 +156,7 @@ template <class T> void Run(DataType type, int K, bool hasBias, int N = 5120, in
                 float(T(float(res[r]) + float(T(float(sum * w.scales[r]) + (hasBias ? hb[r] : 0.f)))));
             float error = std::abs(float(actual[r]) - expected);
             worst = std::max(worst, error);
-            Require(!expectFused ||
+            Require(!expectSingleRowFusion ||
                         error <= (type == DataType::FLOAT16 ? .002f : .016f) * (1 + std::abs(expected)),
                     "reference mismatch");
         }
@@ -162,7 +166,7 @@ template <class T> void Run(DataType type, int K, bool hasBias, int N = 5120, in
         launch();
         Check(cudaDeviceSynchronize());
         auto baseline = Download<T>(o);
-        if (!expectFused)
+        if (!expectSingleRowFusion)
             Require(!std::memcmp(actual.data(), baseline.data(), N * sizeof(T)),
                     "unavailable-image fallback differs");
         double sq = 0, ref = 0;

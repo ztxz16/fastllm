@@ -319,7 +319,8 @@ __global__ __launch_bounds__(Warps * 32, 2) void MmaKernel(const T *__restrict__
         }
     }
 #else
-    SimtBody<T, Tokens, Warps, 16 / Warps, 8, Add, BiasT>(x, w, scales, bias, y, K, N);
+    if constexpr (!Tiled)
+        SimtBody<T, Tokens, Warps, 16 / Warps, 8, Add, BiasT>(x, w, scales, bias, y, K, N);
 #endif
 }
 
@@ -405,19 +406,19 @@ inline bool Launch(const T *x, const uint8_t *w, const float *scales, const Bias
 template <int Warps, class T, bool Add, class BiasT, bool CheckOnly, int Tokens = 8>
 inline bool LaunchTiled(const T *x, const uint8_t *w, const float *scales, const BiasT *bias, T *y,
                         int K, int N, int tokens, cudaStream_t stream, int device) {
-    if constexpr (CheckOnly) {
-        // Older PTX may JIT on a newer GPU. Only the MMA body indexes the token tile.
+    // Only an MMA image implements token tiling. Older PTX can also JIT on a newer GPU.
 #ifdef CUDA_NO_TENSOR_CORE
-        constexpr int minMmaArch = 80;
+    constexpr int minMmaArch = 80;
 #else
-        constexpr int minMmaArch = 75;
+    constexpr int minMmaArch = 75;
 #endif
-        return KernelAvailable<MmaKernel<T, Tokens, Warps, Add, BiasT, true>, Warps * 32, minMmaArch>(device);
-    } else {
+    if (!KernelAvailable<MmaKernel<T, Tokens, Warps, Add, BiasT, true>, Warps * 32, minMmaArch>(device))
+        return false;
+    if constexpr (!CheckOnly) {
         MmaKernel<T, Tokens, Warps, Add, BiasT, true>
             <<<dim3((N + 15) / 16, (tokens + Tokens - 1) / Tokens), Warps * 32, 0, stream>>>(x, w, scales, bias, y, K, N, tokens);
-        return true;
     }
+    return true;
 }
 template <int Fragments, int Warps, bool CheckOnly, bool Add, class BiasT>
 inline bool LaunchStaged(const half *x, const uint8_t *w, const float *scales, const BiasT *bias,
