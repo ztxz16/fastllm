@@ -654,6 +654,20 @@ __global__ void BatchCommitSwaVerify(SwaCommitBatch batch) {
     else CommitSwaElement<BF16>(batch, i, row, col);
 }
 
+__global__ void BatchCommitSwaVerifyVec(SwaCommitBatch batch) {
+    const int i = blockIdx.y;
+    const int elements = batch.fp8[i] ? 16 : 8;
+    const int kc = batch.kc[i] / elements, vc = batch.vc[i] / elements;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= kc + vc) return;
+    auto *data = static_cast<uint4 *>(col < kc ? batch.key[i] : batch.value[i]);
+    const int width = col < kc ? kc : vc, local = col < kc ? col : col - kc;
+    for (int row = 0; row < batch.count[i]; ++row) {
+        const int slot = (batch.past[i] + row) & (kSwaWindow - 1);
+        data[size_t(slot) * width + local] = data[size_t(kSwaWindow + row) * width + local];
+    }
+}
+
 template <typename T>
 void LaunchTrimCachePair(T *key, T *value, int keyColumns,
                         int valueColumns, int drop, int keep) {
@@ -7465,15 +7479,31 @@ void FastllmCudaNaiveBatchCommitSwaVerify(const std::vector<FastllmNaiveCacheCom
         if (!valid) AssertInFastLLM(false, "Invalid batched SWA commit.");
     }
     for (size_t first = 0; first < caches.size(); first += kSwaCommitsPerLaunch) {
-        SwaCommitBatch batch{}; int count = std::min<size_t>(kSwaCommitsPerLaunch, caches.size() - first), rows = 0, columns = 0;
+        SwaCommitBatch batch{};
+        const int count = std::min<size_t>(kSwaCommitsPerLaunch, caches.size() - first);
+        int rows = 0, columns = 0, vectorColumns = 0;
+        bool aligned = true;
         for (int i = 0; i < count; ++i) {
             const auto &c = caches[first + i];
             batch.key[i] = c.key->cudaData; batch.value[i] = c.value->cudaData;
             batch.kc[i] = c.key->dims[2]; batch.vc[i] = c.value->dims[2];
             batch.past[i] = c.past; batch.count[i] = c.count; batch.fp8[i] = c.key->dataType == FP8_E4M3;
-            rows = std::max(rows, c.count); columns = std::max(columns, batch.kc[i] + batch.vc[i]);
+            rows = std::max(rows, c.count);
+            columns = std::max(columns, batch.kc[i] + batch.vc[i]);
+            const int elements = batch.fp8[i] ? 16 : 8;
+            aligned &= (batch.kc[i] % elements == 0 && batch.vc[i] % elements == 0 &&
+                ((uintptr_t(batch.key[i]) | uintptr_t(batch.value[i])) & 15) == 0);
+            vectorColumns = std::max(vectorColumns, batch.kc[i] / elements + batch.vc[i] / elements);
         }
-        if (rows) { BatchCommitSwaVerify<<<dim3((columns + 255) / 256, rows, count), 256>>>(batch); CheckLaunch(); }
+        if (rows && columns) {
+            if (aligned) {
+                const int threads = vectorColumns <= 128 ? 128 : 256;
+                BatchCommitSwaVerifyVec<<<dim3((vectorColumns + threads - 1) / threads, count), threads>>>(batch);
+            } else {
+                BatchCommitSwaVerify<<<dim3((columns + 255) / 256, rows, count), 256>>>(batch);
+            }
+            CheckLaunch();
+        }
         for (int i = 0; i < count; ++i) {
             const auto &c = caches[first + i]; const int kept = std::min(c.past + c.count, kSwaWindow - 1);
             FastllmNaiveResizeKVLength(*c.key, kept, c.key->dims[2]);

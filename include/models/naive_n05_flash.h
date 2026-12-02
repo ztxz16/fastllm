@@ -585,7 +585,8 @@ namespace fastllm {
         struct DraftContextFence;
         void DrainPendingDraftContext();
         bool CommitDraftContexts(TargetCapture &capture, const std::vector<int> &lengths,
-            const std::vector<int> &counts, const std::vector<DraftContext *> &contexts, int nextAnchor = -1, int ownerRank = -1);
+            const std::vector<int> &counts, const std::vector<DraftContext *> &contexts, int nextAnchor = -1, int ownerRank = -1,
+            const std::function<void()> &overlapTarget = {});
         struct DraftRound;
         Data *DraftOwnerLogits(const DraftRound &round, int steps);
         bool TryDraftProposal(DraftRound &round);

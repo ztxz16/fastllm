@@ -697,22 +697,12 @@ void NaiveN05FlashModel::CommitTargetCaches(const std::vector<std::vector<std::p
         return;
     }
     if (CommitBoundVerifyCaches(caches, past, counts, written)) return;
-    // DP owns complete requests. Partition once, before entering the workers,
-    // so an EP8 worker visits only its local KV. TP peers share the root
-    // descriptors; the first owner publishes those once.
-    std::map<int, std::vector<size_t>> deviceRows;
-    for (size_t i = 0; i < caches.size(); ++i) {
-        if (tpDevices.empty()) deviceRows[-1].push_back(i);
-        else for (int device : caches[i]->front().first.dataDeviceIds) deviceRows[device].push_back(i);
-    }
-    auto commit = [&](int device) {
+    if (tpDevices.empty()) {
+        ApplyDraftDevice();
         std::map<int, std::vector<FastllmNaiveCacheCommit>> updates;
-        auto group = deviceRows.find(device);
-        if (group == deviceRows.end()) return false;
-        for (size_t i : group->second) for (int layer = 0; layer < block_cnt; ++layer) {
+        for (size_t i = 0; i < caches.size(); ++i) for (int layer = 0; layer < block_cnt; ++layer) {
             auto &pair = caches[i]->at(layer);
-            Data &key = device < 0 ? pair.first : *pair.first.multiDeviceDatas.at(device);
-            Data &value = device < 0 ? pair.second : *pair.second.multiDeviceDatas.at(device);
+            Data &key = pair.first, &value = pair.second;
             if (slidingLayers[layer] && (!written || !written->at(i)))
                 updates[key.dataDeviceIds.at(0)].push_back({&key, &value, past[i], counts[i]});
             else for (Data *cache : {&key, &value}) {
@@ -722,33 +712,89 @@ void NaiveN05FlashModel::CommitTargetCaches(const std::vector<std::vector<std::p
             }
         }
         for (auto &entry : updates) { FastllmCudaSetDevice(entry.first); FastllmCudaNaiveBatchCommitSwaVerify(entry.second); }
-        return !updates.empty();
-    };
-    if (tpDevices.empty()) { ApplyDraftDevice(); commit(-1); }
-    else {
-        std::vector<std::exception_ptr> errors(tpDevices.size());
-        tpWorkers.Run(tpDevices, [&](int rank) {
-            FastllmCudaSetDevice(tpDevices[rank]);
-            if (commit(tpDevices[rank])) FastllmCudaSyncCurrentThreadStream();
-        }, errors);
-        for (auto error : errors) if (error) std::rethrow_exception(error);
-        // Local CUDA work is complete. Partition the independent root metadata
-        // across the same workers, retaining Resize for nonstandard layouts.
-        auto commitRoots = [&](size_t begin, size_t end) {
-            for (size_t i = begin; i < end; ++i) for (int layer = 0; layer < block_cnt; ++layer) {
+    } else {
+        const size_t ranks = tpDevices.size();
+        std::vector<std::vector<size_t>> rankRows(ranks);
+        bool disjointOwners = true;
+        for (size_t r = 0; r < ranks; ++r) rankRows[r].reserve((caches.size() + ranks - 1) / ranks + 1);
+        for (size_t i = 0; i < caches.size(); ++i) {
+            const auto &ids = caches[i]->front().first.dataDeviceIds;
+            if (ids.size() != 1) disjointOwners = false;
+            for (int device : ids) {
+                for (size_t r = 0; r < ranks; ++r) {
+                    if (tpDevices[r] == device) { rankRows[r].push_back(i); break; }
+                }
+            }
+        }
+        auto commitRootRow = [&](size_t i) {
+            auto &kv = *caches[i];
+            for (int layer = 0; layer < block_cnt; ++layer) {
                 int kept = slidingLayers[layer] ? std::min(past[i] + counts[i], window - 1) : past[i] + counts[i];
-                auto &pair = caches[i]->at(layer);
+                auto &pair = kv[layer];
                 FastllmNaiveResizeKVLength(pair.first, kept, pair.first.dims[2]);
                 FastllmNaiveResizeKVLength(pair.second, kept, pair.second.dims[2]);
             }
         };
-        if (caches.size() < 32) commitRoots(0, caches.size());
-        else {
-            tpWorkers.Run(tpDevices, [&](int rank) {
-                commitRoots(caches.size() * rank / tpDevices.size(),
-                    caches.size() * (rank + 1) / tpDevices.size());
-            }, errors);
-            for (auto error : errors) if (error) std::rethrow_exception(error);
+        std::vector<std::exception_ptr> errors(ranks);
+        tpWorkers.Run(tpDevices, [&](int rank) {
+            const int device = tpDevices[rank];
+            FastllmCudaSetDevice(device);
+            const auto &rows = rankRows[rank];
+            if (rows.empty()) return;
+            std::vector<FastllmNaiveCacheCommit> localUpdates;
+            localUpdates.reserve(rows.size() * block_cnt);
+            std::map<int, std::vector<FastllmNaiveCacheCommit>> otherUpdates;
+            for (size_t i : rows) {
+                auto &kv = *caches[i];
+                const int p = past[i], c = counts[i];
+                const bool skipSwa = written && written->at(i);
+                for (int layer = 0; layer < block_cnt; ++layer) {
+                    auto &pair = kv[layer];
+                    Data &key = pair.first.multiDeviceDatas.size() == 1 && pair.first.dataDeviceIds[0] == device
+                        ? *pair.first.multiDeviceDatas.begin()->second : *pair.first.multiDeviceDatas.at(device);
+                    Data &value = pair.second.multiDeviceDatas.size() == 1 && pair.second.dataDeviceIds[0] == device
+                        ? *pair.second.multiDeviceDatas.begin()->second : *pair.second.multiDeviceDatas.at(device);
+                    if (slidingLayers[layer] && !skipSwa) {
+                        const int targetDevice = key.dataDeviceIds.at(0);
+                        if (targetDevice == device) localUpdates.push_back({&key, &value, p, c});
+                        else otherUpdates[targetDevice].push_back({&key, &value, p, c});
+                    } else for (Data *cache : {&key, &value}) {
+                        const int length = slidingLayers[layer] ? std::min(p + c, window - 1) : p + c;
+                        FastllmNaiveResizeKVLength(*cache, length, cache->dims[2]);
+                        if (cache->isPagedKVCache) cache->lastPageLen = length ? (length - 1) % cache->pageLen + 1 : 0;
+                    }
+                }
+            }
+            bool launched = false;
+            if (!localUpdates.empty()) {
+                FastllmCudaNaiveBatchCommitSwaVerify(localUpdates);
+                launched = true;
+            }
+            for (auto &entry : otherUpdates) {
+                FastllmCudaSetDevice(entry.first);
+                FastllmCudaNaiveBatchCommitSwaVerify(entry.second);
+                FastllmCudaSyncCurrentThreadStream();
+            }
+            if (!otherUpdates.empty()) FastllmCudaSetDevice(device);
+            // Overlap disjoint root metadata updates with the in-flight SWA commit kernel.
+            if (disjointOwners) {
+                for (size_t i : rows) commitRootRow(i);
+            }
+            if (launched) FastllmCudaSyncCurrentThreadStream();
+        }, errors);
+        for (auto error : errors) if (error) std::rethrow_exception(error);
+        if (!disjointOwners) {
+            auto commitRoots = [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) commitRootRow(i);
+            };
+            if (caches.size() < 32) commitRoots(0, caches.size());
+            else {
+                tpWorkers.Run(tpDevices, [&](int rank) {
+                    commitRoots(caches.size() * rank / ranks,
+                        caches.size() * (rank + 1) / ranks);
+                }, errors);
+                for (auto error : errors) if (error) std::rethrow_exception(error);
+            }
         }
     }
     RememberVerifyCommit(caches, past, counts);
@@ -1521,7 +1567,8 @@ bool NaiveN05FlashModel::CommitPrefillDraftOwners(TargetCapture &capture,
 }
 
 bool NaiveN05FlashModel::CommitDraftContexts(TargetCapture &capture, const std::vector<int> &lengths,
-        const std::vector<int> &counts, const std::vector<DraftContext *> &contexts, int nextAnchor, int ownerRank) {
+        const std::vector<int> &counts, const std::vector<DraftContext *> &contexts, int nextAnchor, int ownerRank,
+        const std::function<void()> &overlapTarget) {
     if (ownerRank < 0 && TryCommitDraftContexts(capture,lengths,counts,contexts,nextAnchor)) return true;
 #ifdef USE_CUDA
     if (GetLowMemMode() || (draftTP && !draftContextStorage) ||
@@ -1725,15 +1772,24 @@ bool NaiveN05FlashModel::CommitDraftContexts(TargetCapture &capture, const std::
         if (ownerRank >= 0) commitRank(ownerRank);
         else {
             draftTP->Run(commitRank);
-            for (int rank = 1; rank < ranks; ++rank)
-                FastllmCudaEventSynchronize(ws.tpRanks[rank]->done);
+            struct DraftCommitSyncGuard {
+                DraftWorkspace &ws;
+                int ranks, rootDevice;
+                ~DraftCommitSyncGuard() {
+                    for (int rank = 1; rank < ranks; ++rank)
+                        FastllmCudaEventSynchronize(ws.tpRanks[rank]->done);
+                    FastllmCudaSetDevice(rootDevice);
+                    FastllmCudaSyncCurrentThreadStream();
+                }
+            } syncGuard{ws, ranks, devices.front()};
+            if (overlapTarget) overlapTarget();
         }
     } else project(0, hidden);
     for (size_t i = 0; i < contexts.size(); ++i) {
         contexts[i]->committed += counts[i];
         ClearDraftPrefixHidden(contexts[i]->prefixHidden);
     }
-    if (draftTP || tpDevices.size() > 1) FastllmCudaSyncCurrentThreadStream();
+    if (draftTP ? ownerRank >= 0 : tpDevices.size() > 1) FastllmCudaSyncCurrentThreadStream();
     return true;
 #else
     return false;
@@ -3775,15 +3831,23 @@ std::vector<int> NaiveN05FlashModel::CollectDraftBatch(SubmittedDraftBatch &stat
                     round.NextBackboneAnchor(round.sampledAccepted, round.sampledNext));
                 round.draftCommitted = true;
             }
-            CommitTargetCaches(commitCaches, past, counts, capture.ringVerify, &written);
             std::vector<DraftContext *> contexts;
-            for (auto &round : rounds) {
-                round->targetCommitted = true;
+            for (auto &round : rounds)
                 if (!round->draftCommitted) contexts.push_back(&round->context);
-            }
             const int nextAnchor = rounds.size()==1 ? rounds[0]->NextBackboneAnchor(rounds[0]->sampledAccepted,rounds[0]->sampledNext) : -1;
-            if (contexts.size() == rounds.size() && CommitDraftContexts(capture, lengths, counts, contexts,nextAnchor))
+            bool targetCommitted = false;
+            auto commitTarget = [&] {
+                CommitTargetCaches(commitCaches, past, counts, capture.ringVerify, &written);
+                targetCommitted = true;
+                for (auto &round : rounds) round->targetCommitted = true;
+            };
+            if (singlePacked || contexts.size() != rounds.size()) commitTarget();
+            if (contexts.size() == rounds.size() &&
+                CommitDraftContexts(capture, lengths, counts, contexts, nextAnchor, -1,
+                    singlePacked ? std::function<void()>{} : std::function<void()>{commitTarget})) {
                 for (auto &round : rounds) round->draftCommitted = true;
+            }
+            if (!targetCommitted) commitTarget();
         }
     }
     if (!singlePacked && std::any_of(rounds.begin(), rounds.end(), [](const auto &r) { return !r->draftCommitted; }))
