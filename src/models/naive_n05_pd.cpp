@@ -361,8 +361,8 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
         else for (const auto &item : windowPlan) arenas.push_back(fastkv::Buffer::Allocate(item.second,item.first));
         // Waiting for a staging lease is normal under load. Allocate the per-layer
         // descriptors only once the transfer can actually reserve that lease.
-        if (ranks == 1 && model.draftEnabled && model.DeviceContinuationEnabled() &&
-            context.generationConfig.tool_call_grammar) {
+        if (ranks == 1 && context.generationConfig.tool_call_grammar &&
+            (model.DeviceContinuationEnabled() || model.SupportsDecodePipeline())) {
             // Targets runs on the transport worker before this request can be
             // published to decode. Only immutable tables are shared with the sampler.
             preloadGrammar = [this, cfg = context.generationConfig]() mutable {
@@ -582,7 +582,7 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
         Commit(context);
     }
     void FinishPrivateReceive() override {
-        if (devices.size() == 1 && model.draftEnabled && model.DeviceContinuationEnabled() &&
+        if (devices.size() == 1 && (!model.draftEnabled || model.DeviceContinuationEnabled()) &&
             !model.HasPDResidentPrefixCache()) StagePrivate();
     }
     bool privateCopiesReady = false;

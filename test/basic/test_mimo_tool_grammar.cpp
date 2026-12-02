@@ -130,6 +130,20 @@ int main() {
         Check(grammar.Mask(header) == mask, "immutable cached state mask");
         Check(mask->size() == 4 && mask->back() == 0, "padded output vocabulary stays masked");
 
+        // Compilation includes states with no legal token for this tokenizer.
+        // Looking at their raw bitset must never enable unconstrained sampling.
+        for (bool compile : {false, true}) {
+            MimoToolGrammar dead(tools);
+            auto limited = std::make_shared<std::vector<std::string>>(1, "hello");
+            dead.Bind(limited, {});
+            int state = dead.Advance(0, "<tool_call>");
+            if (compile) dead.Compile(state);
+            Check(dead.Mask(state, false)->at(0) == 0, "expected an empty grammar mask");
+            bool rejected = false;
+            try { dead.Mask(state); } catch (const std::runtime_error &) { rejected = true; }
+            Check(rejected, "impossible grammar state was accepted");
+        }
+
         MimoToolGrammar required(tools, true, true);
         Check(!required.CanEnd(0), "required tool blocks early EOS");
         int done = required.Advance(0, call);
