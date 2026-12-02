@@ -1,4 +1,4 @@
-#include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -30,14 +30,14 @@ static void Run(size_t bytes) {
     int *input,*output;
     Check(cudaMalloc(&input,256*sizeof(int))); Check(cudaMalloc(&output,256*sizeof(int)));
     Graph a,b,other,persistent;
-    auto capture=[&](Graph &g,const void *owner,int bias,bool retain=false) {
+    auto capture=[&](Graph &g,const void *owner,size_t scratchBytes,int bias,bool retain=false) {
         FastllmCudaGraphScratchGroup scope(owner);
         Require(FastllmCudaGraphPrepareCaptureDevice(),"prepare");
         Check(cudaDeviceSynchronize());
-        Require(FastllmCudaReserveGraphWorkspace({bytes}),"reserve");
+        Require(FastllmCudaReserveGraphWorkspace({scratchBytes}),"reserve");
         Require(FastllmCudaGraphMemoryPoolBegin(),"pool begin");
         Require(FastllmCudaGraphBeginCapture(),"capture begin");
-        auto *scratch=static_cast<int*>(FastllmCudaMalloc(bytes));g.scratch=scratch;
+        auto *scratch=static_cast<int*>(FastllmCudaMalloc(scratchBytes));g.scratch=scratch;
         Require(scratch,"scratch allocation");
         Transform<<<1,256,0,cudaStreamPerThread>>>(input,scratch,bias);
         Check(cudaMemcpyAsync(output,scratch,256*sizeof(int),cudaMemcpyDeviceToDevice,cudaStreamPerThread));
@@ -46,12 +46,19 @@ static void Run(size_t bytes) {
         Require(FastllmCudaGraphMemoryPoolEnd(g.pins),"pool end");
         Require(FastllmCudaGraphInstantiate(g.graph,&g.exec),"instantiate");
     };
-    capture(a,&group,11); capture(b,&group,23);
+    capture(a,&group,bytes,11);
+    const size_t secondBytes = bytes > (2U << 20) ? bytes / 2 : bytes;
+    if (secondBytes < bytes) {
+        void *closerFit = FastllmCudaMalloc(secondBytes);
+        Require(closerFit && closerFit != a.scratch, "eager storage must stay separate");
+        FastllmCudaFree(closerFit);
+    }
+    capture(b,&group,secondBytes,23);
     Require(a.scratch==b.scratch,"serial graphs should share scratch");
-    capture(other,&otherGroup,41);
+    capture(other,&otherGroup,bytes,41);
     Require(other.scratch!=a.scratch,"different groups must be isolated");
     // A live allocation pinned by a graph remains private even after Data releases it.
-    capture(persistent,nullptr,61,true);
+    capture(persistent,nullptr,bytes,61,true);
     FastllmCudaFree(persistent.scratch);
     {
         FastllmCudaGraphScratchGroup scope(&group);
@@ -80,8 +87,10 @@ static void Run(size_t bytes) {
     b.Reset();other.Reset();persistent.Reset();
     Check(cudaFree(input));Check(cudaFree(output));
 }
-extern "C" int main(int,char**) {
+int main() {
     try {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
         Run(4096);Run(12*1024*1024);
         std::puts("PASS shared scratch replay, group/eager isolation, persistent storage and pin lifetime");
         return 0;

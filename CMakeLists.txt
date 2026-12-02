@@ -2900,6 +2900,12 @@ if (UNIT_TEST)
         fastllm_add_checked_test(cuda_graph_workspace_reserved cuda_graph_workspace_test "PASS: graph workspace" 180 --reservation)
         set_tests_properties(cuda_graph_workspace_reserved PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
 
+        add_executable(cuda_graph_scratch_group_test test/basic/test_cuda_graph_scratch_group.cu)
+        target_link_libraries(cuda_graph_scratch_group_test PRIVATE fastllm)
+        set_target_properties(cuda_graph_scratch_group_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        add_test(NAME cuda_graph_scratch_group COMMAND cuda_graph_scratch_group_test)
+        set_tests_properties(cuda_graph_scratch_group PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 180)
+
         if (UNIX AND NOT APPLE AND NOT USE_ROCM)
             add_executable(cuda_graph_oom_test test/basic/test_cuda_graph_oom.cpp)
             target_link_libraries(cuda_graph_oom_test PRIVATE fastllm)

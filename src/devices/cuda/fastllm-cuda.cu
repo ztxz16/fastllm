@@ -6185,9 +6185,9 @@ static void *FastllmCudaMallocImpl(
         return nullptr;
     }
     const bool frozen = FastllmCudaPoolFrozen(id);
-    const bool useAnyFittingPooledBuffer = capturePoolOnly ||
-        (fastllmCudaGraphWorkspaceReserving && fastllmCudaGraphScratchGroup) ||
-        frozen;
+    const bool sharingScratch = fastllmCudaGraphScratchGroup &&
+        (capturePoolOnly || fastllmCudaGraphWorkspaceReserving);
+    const bool useAnyFittingPooledBuffer = capturePoolOnly || sharingScratch || frozen;
     std::lock_guard<std::mutex> lock(*view.lock);
 retryPoolAllocation:
     if (size > 1024 * 1024) {
@@ -6200,7 +6200,11 @@ retryPoolAllocation:
                 FastllmCudaGraphPoolPointerReusableLocked(
                     bigBuffers[i].data, captureIdentity) &&
                 FastllmCudaCanReusePooledBigBuffer(bigBuffers[i].size, size)) {
-                if (selId == -1 || bigBuffers[selId].size > bigBuffers[i].size) {
+                // Prefer a reusable block already pinned by this graph family.
+                // A closer-fitting eager block would stay pinned at every new shape.
+                const bool pinned = sharingScratch && bigBuffers[i].graphPins;
+                const bool bestPinned = selId >= 0 && sharingScratch && bigBuffers[selId].graphPins;
+                if (selId == -1 || (pinned != bestPinned ? pinned : bigBuffers[i].size < bigBuffers[selId].size)) {
                     selId = i;
                 }
             }

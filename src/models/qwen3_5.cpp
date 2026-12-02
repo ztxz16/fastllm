@@ -6833,7 +6833,12 @@ namespace fastllm {
                             contextPages64 > INT_MAX) {
                             return false;
                         }
-                        int contextPages = (int)contextPages64;
+                        // A sequence cannot reference more distinct pages than its
+                        // KV pool owns. Keep the per-request bound even when several
+                        // requests share a prefix and repeat the same page IDs.
+                        const int poolPages = key->pagedKVCacheData->maxPages;
+                        const int contextPages = poolPages > 0
+                            ? std::min<int>(contextPages64, poolPages) : (int)contextPages64;
                         pageCapacityPerRequest = std::max(
                             (int)key->pageIndex.size(), contextPages);
                     }
@@ -17697,6 +17702,12 @@ namespace fastllm {
                     }
                     mtpVerifyGraphHandled = true;
                 } else {
+                    // Each scheduled verification consumes its target distribution and
+                    // commits state before the next. The persistent outputs and GDN
+                    // pointers are already prepared per rank before entering capture.
+                    const void *verifyScratch = indirectLinear && qwen35ReadbackScheduler == this
+                        ? static_cast<const void *>(&mtpCacheMutex) : nullptr;
+                    FastllmCudaGraphScratchGroup scratchGroup(verifyScratch);
                     for (int device : devices) {
                         FastllmCudaSetDevice(device);
                         ForceDeviceSync();
@@ -17731,6 +17742,7 @@ namespace fastllm {
                         FastllmCudaClearThreadError();
                         FastllmCudaClearGraphError();
                         auto captureRank = [&](int r) {
+                            FastllmCudaGraphScratchGroup rankScratch(verifyScratch);
                             FastllmCudaSetDevice(devices[r]);
                             FastllmCudaClearThreadError();
                             if (graphState.deviceStates[r]
@@ -31197,7 +31209,7 @@ namespace fastllm {
     // graphs. A device proposal can hand off IDs and selector q directly to verification.
     struct Qwen35DFlashComputeWorkspace {
         struct DraftRank {
-            Data input, partial, received;
+            Data partial, received;
             void *done = nullptr;
             std::vector<size_t> allocations;
         };
@@ -31242,10 +31254,11 @@ namespace fastllm {
                 if (capturing) AssertInFastLLM(FastllmCudaGraphJoinCapture(), "DFlash TP graph join failed.");
                 std::optional<FastllmCudaAllocationRecorder> recorder;
                 if (FastllmCudaGraphPreparationActive()) recorder.emplace(&rank.allocations);
-                PrepareTensor(rank.input, peer, input.dataType, input.dims);
+                Data localInput;
+                PrepareTensor(localInput, peer, input.dataType, input.dims);
                 AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
-                    rank.input.cudaData, input.cudaData, input.GetBytes()), "DFlash TP input transfer failed.");
-                run(r, rank.input);
+                    localInput.cudaData, input.cudaData, input.GetBytes()), "DFlash TP input transfer failed.");
+                run(r, localInput);
                 FastllmCudaEventRecordCurrentThread(rank.done);
             }
             FastllmCudaSetDevice(device);
@@ -31393,6 +31406,7 @@ namespace fastllm {
         Data embedding, hidden, positions;
         Graph proposal, selectedProposal;
         Data tokenIds, kvViews, attentionScratch, candidates, selector;
+        std::thread::id batchDraftThread;
         bool triedSelectorBooks = false;
         void *selectorBooks = nullptr;
         size_t bookBytes = 0;
@@ -32630,11 +32644,8 @@ namespace fastllm {
         }
         if (!graph) positions.ToDevice(DataDevice::CUDA, {device}, true);
         Data &ropePositions = graph ? graph->positions : positions;
-        Data eagerCandidates, eagerSelector;
-        Data &candidateTopK = graph ? graph->candidates : eagerCandidates;
-        Data &selectorHidden = graph ? graph->selector : eagerSelector;
-        auto computeDraft = [&]() {
-        Data hiddenStates;
+        auto computeDraft = [&](Data &candidateTopK, Data &selectorHidden) {
+        Data hiddenStates, attentionScratch;
         if (graph) {
             Embedding(graph->tokenIds,*draftEmbedWeight,hiddenStates);
         } else if (useCudaEmbedding) {
@@ -32810,9 +32821,9 @@ namespace fastllm {
                 attentionHeads.unitSize / attentionHeads.unitSizeDiv;
             if (graph) {
                 const auto *views = reinterpret_cast<const FastllmDFlashKvView *>(graph->kvViews.cudaData);
-                ::fastllm::Qwen3CudaPrepareLocalOutput(graph->attentionScratch, device);
+                ::fastllm::Qwen3CudaPrepareLocalOutput(attentionScratch, device);
                 FastllmCudaDFlashGraphAttention(query, key, value, views + size_t(layerIndex)*batch,
-                    graph->attentionScratch, attentionHeads, runtimeBlockSize, dflashSlidingWindow,
+                    attentionScratch, attentionHeads, runtimeBlockSize, dflashSlidingWindow,
                     1.0f / std::sqrt(float(dflashHeadDim)), batch);
             } else {
             std::vector<Data> requestQueries(batch), requestKeys(batch),
@@ -33173,7 +33184,19 @@ namespace fastllm {
         }
         };
         if (graph) {
-            graph->proposal.Run(computeDraft, true, graphTp ? graph : nullptr);
+            // One proposal runs at a time under mtpCacheMutex. All peer streams
+            // rejoin the root PTDS. Drain a previous caller only when switching
+            // host threads, so different shapes can pin the same temporary blocks.
+            const auto caller = std::this_thread::get_id();
+            if (books->batchDraftThread != caller) {
+                if (books->batchDraftThread != std::thread::id{}) ForceDeviceSync();
+                books->batchDraftThread = caller;
+            }
+            FastllmCudaGraphScratchGroup scratchGroup(books);
+            graph->proposal.Run([&] {
+                Data candidateTopK, selectorHidden;
+                computeDraft(candidateTopK, selectorHidden);
+            }, true, graphTp ? graph : nullptr);
             if (graphTp && !graph->logged && (graph->proposal.exec || graph->proposal.disabled)) {
                 graph->logged = true;
                 fprintf(graph->proposal.exec ? stdout : stderr,
@@ -33205,7 +33228,8 @@ namespace fastllm {
             }
             return drafts;
         }
-        computeDraft();
+        Data candidateTopK, selectorHidden;
+        computeDraft(candidateTopK, selectorHidden);
         selectorHidden.ToDevice(DataDevice::CPU);
         AssertInFastLLM(
             candidateTopK.Count(0) ==
