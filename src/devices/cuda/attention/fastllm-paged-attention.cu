@@ -350,7 +350,7 @@ __device__ void FastllmFlashInferBuildSerialPlan(
     }
     *params.status = 1;
     if (params.requestIndices == nullptr || params.qoTileIndices == nullptr ||
-        params.kvTileIndices == nullptr || params.mergeIndptr == nullptr ||
+        params.kvTileIndices == nullptr ||
         params.oIndptr == nullptr || params.kvChunkSize == nullptr ||
         params.totalNumRows == nullptr || params.blockValidMask == nullptr) {
         return;
@@ -367,8 +367,10 @@ __device__ void FastllmFlashInferBuildSerialPlan(
     for (uint32_t i = 0; i <= params.batchSize; ++i) {
         params.oIndptr[i] = 0;
     }
-    for (uint32_t i = 0; i <= params.maxTotalNumRows; ++i) {
-        params.mergeIndptr[i] = 0;
+    if (params.mergeIndptr) {
+        for (uint32_t i = 0; i <= params.maxTotalNumRows; ++i) {
+            params.mergeIndptr[i] = 0;
+        }
     }
 
     if (params.qoIndptr == nullptr || params.kvIndptr == nullptr ||
@@ -406,9 +408,10 @@ __device__ void FastllmFlashInferBuildSerialPlan(
     }
 
     // Match PrefillBinarySearchKVChunkSize exactly.  The graph-mode planner
-    // always uses split-KV; paddedBatchSize is fixed by the captured shape.
+    // retains a fixed tile capacity. Direct output needs just one KV chunk.
     uint64_t low = max(uint64_t(128 / params.pageSize), uint64_t(1));
     uint64_t high = maxEffectiveKvLen;
+    if (!params.mergeIndptr) low = max(low, high);
     while (low < high) {
         uint64_t mid = (low + high) / 2;
         uint64_t newBatchSize = 0;
@@ -439,11 +442,7 @@ __device__ void FastllmFlashInferBuildSerialPlan(
     }
 
     uint64_t scheduleOffset = 0;
-    uint64_t mergeOffset = 0;
     uint64_t outputOffset = 0;
-    uint32_t rowOffset = 0;
-    params.mergeIndptr[0] = 0;
-    params.oIndptr[0] = 0;
     for (uint32_t request = 0; request < params.batchSize; ++request) {
         uint32_t qoLen = params.qoIndptr[request + 1] - params.qoIndptr[request];
         uint64_t packedQoLen = uint64_t(qoLen) * params.groupSize;
@@ -457,7 +456,6 @@ __device__ void FastllmFlashInferBuildSerialPlan(
             max(effectiveKvLen, uint64_t(1)), low);
 
         if (scheduleOffset + numTilesQ * numChunksKv > params.paddedBatchSize ||
-            uint64_t(rowOffset) + qoLen > params.maxTotalNumRows ||
             outputOffset + uint64_t(qoLen) * numChunksKv > UINT32_MAX) {
             // The arrays were initialized to a fully masked schedule above.
             // Clear any entries tentatively enabled by preceding requests.
@@ -477,15 +475,12 @@ __device__ void FastllmFlashInferBuildSerialPlan(
             }
         }
 
-        for (uint32_t row = 0; row < qoLen; ++row) {
-            mergeOffset += numChunksKv;
-            if (mergeOffset > UINT32_MAX) {
-                for (uint32_t i = 0; i < params.paddedBatchSize; ++i) {
-                    params.blockValidMask[i] = false;
-                }
-                return;
+        if (params.mergeIndptr) {
+            const uint32_t firstRow = params.qoIndptr[request];
+            for (uint32_t row = 0; row < qoLen; ++row) {
+                params.mergeIndptr[firstRow + row + 1] =
+                    uint32_t(outputOffset + (uint64_t(row) + 1) * numChunksKv);
             }
-            params.mergeIndptr[++rowOffset] = uint32_t(mergeOffset);
         }
         outputOffset += uint64_t(qoLen) * numChunksKv;
         params.oIndptr[request + 1] = uint32_t(outputOffset);
@@ -507,7 +502,7 @@ __global__ void FastllmFlashInferUpdateDecodePlanKernel(FastllmFlashInferDecodeP
     const uint32_t row = threadIdx.x;
     const bool live = row < p.batchSize;
     if (!p.qoIndptr || !p.kvIndptr || !p.status || !p.requestIndices || !p.qoTileIndices ||
-        !p.kvTileIndices || !p.mergeIndptr || !p.oIndptr || !p.kvChunkSize || !p.totalNumRows ||
+        !p.kvTileIndices || !p.oIndptr || !p.kvChunkSize || !p.totalNumRows ||
         !p.blockValidMask || !p.pageSize || !p.ctaTileQ || !p.groupSize || !p.maxBatchSizeIfSplit ||
         p.qoIndptr[0] || p.kvIndptr[0]) {
         FastllmFlashInferBuildSerialPlan(p);
@@ -536,6 +531,7 @@ __global__ void FastllmFlashInferUpdateDecodePlanKernel(FastllmFlashInferDecodeP
     if (row == 0) reduced = maximum;
     __syncthreads();
     uint64_t high = reduced, low = max(uint64_t(128 / p.pageSize), uint64_t(1));
+    if (!p.mergeIndptr) low = max(low, high);
     __syncthreads();
     while (low < high) {
         const uint64_t mid = (high + low) / 2;
@@ -558,7 +554,8 @@ __global__ void FastllmFlashInferUpdateDecodePlanKernel(FastllmFlashInferDecodeP
         p.blockValidMask[i] = false;
     }
     if (live) {
-        p.mergeIndptr[row] = p.oIndptr[row] = uint32_t(offset);
+        p.oIndptr[row] = uint32_t(offset);
+        if (p.mergeIndptr) p.mergeIndptr[row] = uint32_t(offset);
         for (uint32_t q = 0; q < tiles; ++q) {
             for (uint32_t k = 0; k < chunks; ++k) {
                 const uint32_t i = uint32_t(offset * tiles + q * chunks + k);
@@ -570,7 +567,8 @@ __global__ void FastllmFlashInferUpdateDecodePlanKernel(FastllmFlashInferDecodeP
         }
     }
     if (row == 0) {
-        p.mergeIndptr[p.batchSize] = p.oIndptr[p.batchSize] = uint32_t(total);
+        p.oIndptr[p.batchSize] = uint32_t(total);
+        if (p.mergeIndptr) p.mergeIndptr[p.batchSize] = uint32_t(total);
         *p.totalNumRows = p.batchSize;
         *p.kvChunkSize = uint32_t(low * p.pageSize);
         *p.status = 0;
@@ -868,6 +866,8 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
             if (info.split_kv) {
                 bytes = std::max(bytes, endOf(info.merge_indptr_offset,
                                               (size_t)(info.total_num_rows + 1) * sizeof(uint32_t)));
+            }
+            if (info.split_kv || dynamic_decode_plan) {
                 bytes = std::max(bytes, endOf(info.block_valid_mask_offset,
                                               (size_t)info.padded_batch_size * sizeof(bool)));
             }
@@ -916,12 +916,29 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
             // on different GPUs never block each other while one rank waits
             // for its plan staging copies to finish.
             std::lock_guard<std::mutex> workspace_guard(workspace.plan_mutex);
+            if (entry == nullptr) entry = std::make_shared<PrefillPlanCacheEntry>();
+            if (dynamic_decode_plan) {
+                int numSm = 0;
+                status = cudaDeviceGetAttribute(&numSm, cudaDevAttrMultiProcessorCount, current_device_id);
+                if (status != cudaSuccess) return nullptr;
+                if (numSm <= 0 || numHeads <= 0) {
+                    status = cudaErrorInvalidValue;
+                    return nullptr;
+                }
+                entry->max_batch_size_if_split = (2 * numSm) / numHeads;
+            }
+            // With a full wave of requests, partitioning KV only adds an
+            // intermediate output and a merge. The replay planner still reads
+            // the live page lengths and masks unused query tiles.
+            const bool directOutput = dynamic_decode_plan &&
+                entry->max_batch_size_if_split > 0 &&
+                batch_size >= entry->max_batch_size_if_split;
             size_t floatBytes = 0, intBytes = 0;
             checkCudaErrors("FlashInfer batch prefill workspace size",
                 PrefillPlanWorkspaceSize<uint32_t>(floatBytes, intBytes,
                     (uint32_t*)qSizes.cpuIntDatas.data(), (uint32_t*)pageSizes.cpuIntDatas.data(),
                     total_num_rows, batch_size, num_qo_heads_per_batch, numHeads, headDim, headDim,
-                    pageLen, useFlashInferCudaGraph, sizeof(QType), windowLeft, -1, false, 0, 0, stream));
+                    pageLen, useFlashInferCudaGraph, sizeof(QType), windowLeft, -1, directOutput, 0, 0, stream));
             workspace.EnsureIntCapacity(intBytes);
             if (floatBytes > 0) {
                 float_scratch.reset(FastllmCudaMalloc(floatBytes));
@@ -934,15 +951,12 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
                     (uint32_t*)qSizes.cpuIntDatas.data(), (uint32_t*)pageSizes.cpuIntDatas.data(),
                     total_num_rows, batch_size, num_qo_heads_per_batch, numHeads, headDim, headDim,
                     pageLen, useFlashInferCudaGraph, /*sizeof_dtype_o=*/sizeof(QType),
-                    /*window_left=*/windowLeft, /*fixed_split_size=*/-1, /*disable_split_kv=*/false,
+                    /*window_left=*/windowLeft, /*fixed_split_size=*/-1, /*disable_split_kv=*/directOutput,
                     /*num_colocated_ctas=*/0, /*uniform_q_len=*/0, stream);
 
             if (plan_status != cudaSuccess) {
                 printf("FastllmCudaHalfPagedAttentionBatch: PrefillPlan failed: %s\n", cudaGetErrorString(plan_status));
                 exit(0);
-            }
-            if (entry == nullptr) {
-                entry = std::make_shared<PrefillPlanCacheEntry>();
             }
             entry->plan_info = created_plan_info;
             entry->float_plan_bytes = floatBytes;
@@ -977,19 +991,9 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
                 exit(0);
             }
             if (dynamic_decode_plan) {
-                int num_sm = 0;
-                cudaError_t attribute_status = cudaDeviceGetAttribute(
-                    &num_sm, cudaDevAttrMultiProcessorCount, current_device_id);
-                if (attribute_status != cudaSuccess || num_sm <= 0 || numHeads <= 0) {
-                    printf("FastllmCudaHalfPagedAttentionBatch: failed to get dynamic plan capacity: %s\n",
-                           cudaGetErrorString(attribute_status));
-                    exit(0);
-                }
-                entry->max_batch_size_if_split =
-                    uint32_t((2 * num_sm) / numHeads);
                 if (entry->max_batch_size_if_split == 0 ||
                     !created_plan_info.enable_cuda_graph ||
-                    !created_plan_info.split_kv ||
+                    created_plan_info.split_kv == directOutput ||
                     created_plan_info.total_num_rows != total_num_rows ||
                     created_plan_info.padded_batch_size <
                         entry->max_batch_size_if_split) {
@@ -1127,13 +1131,13 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
 
         QType *tmp_v = nullptr;
         float *tmp_s = nullptr;
+        if (plan_info.enable_cuda_graph && (plan_info.split_kv || dynamic_decode_plan)) {
+            prefill_params.block_valid_mask = reinterpret_cast<bool*>(
+                static_cast<uint8_t*>(plan_int_base) + plan_info.block_valid_mask_offset);
+        }
         if (plan_info.split_kv) {
             prefill_params.merge_indptr = reinterpret_cast<uint32_t*>(
                 static_cast<uint8_t*>(plan_int_base) + plan_info.merge_indptr_offset);
-            if (plan_info.enable_cuda_graph) {
-                prefill_params.block_valid_mask = reinterpret_cast<bool*>(
-                    static_cast<uint8_t*>(plan_int_base) + plan_info.block_valid_mask_offset);
-            }
             tmp_v = reinterpret_cast<QType*>(
                 static_cast<uint8_t*>(float_scratch.get()) + plan_info.v_offset);
             tmp_s = reinterpret_cast<float*>(

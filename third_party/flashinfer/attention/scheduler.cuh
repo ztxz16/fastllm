@@ -634,7 +634,8 @@ inline auto PrefillSplitQOKVIndptr(IdType* qo_indptr_h, IdType* kv_indptr_h,
   bool split_kv = false;
   int64_t kv_chunk_size;
   if (disable_split_kv) {
-    kv_chunk_size = std::numeric_limits<int64_t>::max();
+    // Keep the single chunk representable after conversion from pages to tokens.
+    kv_chunk_size = std::numeric_limits<uint32_t>::max() / page_size;
   } else if (!disable_split_kv && fixed_split_size > 0) {
     kv_chunk_size = fixed_split_size;
   } else {
@@ -864,20 +865,22 @@ inline cudaError_t PrefillPlanImpl(
         num_qo_heads * padded_batch_size * cta_tile_q * sizeof(float), 16, "batch_prefill_tmp_s");
     plan_info.merge_indptr_offset = int_allocator.aligned_alloc_offset(
         sizeof(IdType) * (plan_info.total_num_rows + 1), 16, "batch_prefill_merge_indptr");
-    plan_info.block_valid_mask_offset = int_allocator.aligned_alloc_offset(
-        sizeof(bool) * padded_batch_size, 16, "batch_prefill_block_valid_mask");
-
     if constexpr (MATERIALIZE) {
       IdType* merge_indptr_h =
           GetPtrFromBaseOffset<IdType>(page_locked_int_buffer, plan_info.merge_indptr_offset);
+      std::copy(merge_indptr_vec.begin(), merge_indptr_vec.end(), merge_indptr_h);
+    }
+  }
+  // Replayed query lengths can change even when KV is never partitioned.
+  if (split_kv || (enable_cuda_graph && disable_split_kv)) {
+    plan_info.block_valid_mask_offset = int_allocator.aligned_alloc_offset(
+        sizeof(bool) * padded_batch_size, 16, "batch_prefill_block_valid_mask");
+    if constexpr (MATERIALIZE) {
       bool* block_valid_mask_h =
           GetPtrFromBaseOffset<bool>(page_locked_int_buffer, plan_info.block_valid_mask_offset);
-      std::copy(merge_indptr_vec.begin(), merge_indptr_vec.end(), merge_indptr_h);
       for (uint32_t i = 0; i < padded_batch_size; ++i) {
         block_valid_mask_h[i] = i < new_batch_size;
       }
-    } else {
-      (void)merge_indptr_vec;
     }
   }
 
