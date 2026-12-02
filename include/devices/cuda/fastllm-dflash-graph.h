@@ -3,6 +3,14 @@
 
 namespace fastllm { class Data; }
 
+// consumeLogits allows the sampler to reuse an exclusively owned target buffer
+// after computing the row reductions. The read-only public sampler passes false.
+bool FastllmCudaDFlashSampleProposal(float *logits, const float *temperatures,
+        const int *topKs, const float *topPs, const int *draftTokenIds,
+        const int *draftCandidateIds, const float *draftCandidateProbs,
+        int *outputTokenIds, int *acceptedDraftTokens, int batch, int draftTokens,
+        int selectorTopK, int vocabSize, bool deviceProposal, bool consumeLogits);
+
 // Refreshed before replay: a request can grow or compact either KV allocation.
 struct FastllmDFlashKvView {
     void *key, *value;

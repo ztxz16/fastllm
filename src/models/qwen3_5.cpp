@@ -18300,14 +18300,14 @@ namespace fastllm {
                 std::vector<int> sampled(logitRows, -1);
                 std::vector<int> acceptedDrafts(batch, 0);
                 AssertInFastLLM(
-                    FastllmCudaDFlashRejectionSamplingWithProposal(
+                    FastllmCudaDFlashSampleProposal(
                         (float*)sampleLogits->cudaData,
                         temperatures.data(), topKs.data(), topPs.data(),
                         deviceTokens ? deviceTokens : proposalTokens.data(),
                         deviceCandidates ? deviceCandidates : proposalCandidateIds.data(),
                         deviceProbs ? deviceProbs : proposalCandidateProbs.data(), sampled.data(),
                         acceptedDrafts.data(), batch, draftTokens,
-                        dflashSelectorTopK, vocabSize, deviceTokens != nullptr),
+                        dflashSelectorTopK, vocabSize, deviceTokens != nullptr, sampleLogits == &fullCudaLogits),
                     "DFlash CUDA rejection sampling failed.\n");
                 speculativeDFlashAccepted.assign(logitRows, 0);
                 int rowOffset = 0;

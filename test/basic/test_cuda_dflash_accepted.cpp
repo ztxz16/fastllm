@@ -1,7 +1,6 @@
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-dflash-graph.h"
-#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -25,10 +24,10 @@ static std::vector<uint16_t> read16(const Data &data, size_t count) {
     return host;
 }
 
-static void checkDeviceProposals() {
-    constexpr int batch = 3, drafts = 2, k = 2, vocab = 1024;
+static void checkDeviceProposals(int vocab, float topP) {
+    constexpr int batch = 3, drafts = 2, k = 2;
     constexpr int rows = batch * (drafts + 1);
-    std::vector<float> logits(rows * vocab, -100.f), scalar(rows, 1.f);
+    std::vector<float> logits(rows * vocab, -100.f), temperatures(rows, 1.f), topPs(rows, topP);
     std::vector<int> topK(rows, 1), tokens(batch * drafts), ids(batch * drafts * k);
     std::vector<float> probabilities(ids.size(), 0.f);
     for (int b = 0; b < batch; ++b) {
@@ -48,20 +47,30 @@ static void checkDeviceProposals() {
     upload(dt, tokens.data(), tokens.size() * sizeof(int));
     upload(dc, ids.data(), ids.size() * sizeof(int));
     upload(dp, probabilities.data(), probabilities.size() * sizeof(float));
-    auto sample = [&](bool device, std::vector<int> &counts) {
+    auto sample = [&](bool device, std::vector<int> &counts, bool consume = false) {
         std::vector<int> out(rows);
-        require(FastllmCudaDFlashRejectionSamplingWithProposal(
-            static_cast<float *>(target.cudaData), scalar.data(), topK.data(), scalar.data(),
-            device ? static_cast<int *>(dt.cudaData) : tokens.data(),
-            device ? static_cast<int *>(dc.cudaData) : ids.data(),
-            device ? static_cast<float *>(dp.cudaData) : probabilities.data(),
-            out.data(), counts.data(), batch, drafts, k, vocab, device), "rejection sampling failed");
+        auto *scores = static_cast<float *>(target.cudaData);
+        const int *proposal = device ? static_cast<int *>(dt.cudaData) : tokens.data();
+        const int *candidates = device ? static_cast<int *>(dc.cudaData) : ids.data();
+        const float *q = device ? static_cast<float *>(dp.cudaData) : probabilities.data();
+        bool ok = consume ? FastllmCudaDFlashSampleProposal(
+            scores, temperatures.data(), topK.data(), topPs.data(), proposal, candidates, q,
+            out.data(), counts.data(), batch, drafts, k, vocab, device, true) :
+            FastllmCudaDFlashRejectionSamplingWithProposal(
+            scores, temperatures.data(), topK.data(), topPs.data(), proposal, candidates, q,
+            out.data(), counts.data(), batch, drafts, k, vocab, device);
+        require(ok, "rejection sampling failed");
         return out;
     };
     std::vector<int> host(batch), gpu(batch);
     auto reference = sample(false, host);
     require(sample(true, gpu) == reference && gpu == host && gpu == std::vector<int>({0,1,2}),
             "batched device proposals changed rejection results");
+    std::vector<float> preserved(logits.size());
+    FastllmCudaCopyFromDeviceToHost(preserved.data(), target.cudaData, preserved.size() * sizeof(float));
+    require(preserved == logits, "read-only rejection sampling modified logits");
+    require(sample(true, gpu, true) == reference && gpu == host, "in-place logits changed rejection results");
+    upload(target, logits.data(), logits.size() * sizeof(float));
     ids[(drafts * k) + 1] = vocab;
     upload(dc, ids.data(), ids.size() * sizeof(int));
     sample(true, gpu);
@@ -71,7 +80,8 @@ static void checkDeviceProposals() {
 int main() {
     if (FastllmCudaGetDeviceCount() == 0) return 77;
     FastllmCudaSetDevice(0);
-    checkDeviceProposals();
+    checkDeviceProposals(1024, 1.f);
+    checkDeviceProposals(65536, .95f); // Multi-CTA in-place softmax and top-p scratch reuse.
     const int lens[] = {1, 4, 8}, past[] = {2, 11, 7}, positions[] = {2, 4094, 1000000};
     constexpr int requests = 3, features = 3, width = 31, layers = 5, heads = 2, dim = 128;
     constexpr int columns = layers * 2 * heads * dim;

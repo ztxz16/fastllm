@@ -19578,7 +19578,7 @@ cudaError_t DFlashRenormTopP(float *probs, float *thresholds, int rows,
         int vocab, void *scratch, size_t bytes, cudaStream_t stream);
 }
 
-bool FastllmCudaDFlashRejectionSamplingWithProposal(
+bool FastllmCudaDFlashSampleProposal(
                                   float *logits,
                                   const float *temperatures,
                                   const int *topKArr,
@@ -19589,7 +19589,7 @@ bool FastllmCudaDFlashRejectionSamplingWithProposal(
                                   int *outputTokenIds,
                                   int *acceptedDraftTokens,
                                   int batch, int draftTokens,
-                                  int selectorTopK, int vocabSize, bool deviceProposal) {
+                                  int selectorTopK, int vocabSize, bool deviceProposal, bool consumeLogits) {
     if (logits == nullptr || temperatures == nullptr ||
         topKArr == nullptr || topPArr == nullptr ||
         draftTokenIds == nullptr || draftCandidateIds == nullptr ||
@@ -19628,9 +19628,9 @@ bool FastllmCudaDFlashRejectionSamplingWithProposal(
         scratchNeed += FastllmCudaAlignBytes(bytes, 256);
         return offset;
     };
-    size_t targetAOffset = reserveAligned(targetProbBytes);
+    size_t targetAOffset = reserveAligned(consumeLogits ? 0 : targetProbBytes);
     size_t targetBOffset = reserveAligned(targetProbBytes);
-    size_t draftProbsOffset = reserveAligned(draftProbBytes);
+
     size_t rowStatesOffset = reserveAligned(rowStateBytes);
     size_t temperaturesOffset = reserveAligned(temperaturesBytes);
     size_t topKOffset = reserveAligned(topKBytes);
@@ -19653,9 +19653,13 @@ bool FastllmCudaDFlashRejectionSamplingWithProposal(
         return false;
     }
 
-    float *targetA = (float*)(scratch + targetAOffset);
+    // Normalize in place only for an exclusively owned gathered buffer.
+    // Both softmax kernels finish their reductions before overwriting a score.
+    float *targetA = consumeLogits ? logits : (float*)(scratch + targetAOffset);
     float *targetB = (float*)(scratch + targetBOffset);
-    float *draftProbs = (float*)(scratch + draftProbsOffset);
+    // Once top-k has written targetB, targetA is dead. Top-p scratch
+    // and then the dense draft distribution can reuse its larger allocation.
+    float *draftProbs = targetA;
     auto *rowStates =
         (flashinfer::sampling::RadixRowState*)(scratch + rowStatesOffset);
     float *cudaTemperatures = (float*)(scratch + temperaturesOffset);
@@ -19784,6 +19788,23 @@ bool FastllmCudaDFlashRejectionSamplingWithProposal(
     DeviceSync();
     FastllmReleaseDequantScratch(scratch, scratchOwn);
     return true;
+}
+
+bool FastllmCudaDFlashRejectionSamplingWithProposal(
+                                  float *logits,
+                                  const float *temperatures,
+                                  const int *topKArr,
+                                  const float *topPArr,
+                                  const int *draftTokenIds,
+                                  const int *draftCandidateIds,
+                                  const float *draftCandidateProbs,
+                                  int *outputTokenIds,
+                                  int *acceptedDraftTokens,
+                                  int batch, int draftTokens,
+                                  int selectorTopK, int vocabSize, bool deviceProposal) {
+    return FastllmCudaDFlashSampleProposal(logits, temperatures, topKArr, topPArr, draftTokenIds,
+        draftCandidateIds, draftCandidateProbs, outputTokenIds, acceptedDraftTokens,
+        batch, draftTokens, selectorTopK, vocabSize, deviceProposal, false);
 }
 
 bool FastllmCudaDFlashRejectionSampling(
