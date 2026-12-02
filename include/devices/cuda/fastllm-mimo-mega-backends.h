@@ -34,6 +34,9 @@ extern "C" decltype(fastllm_ep8_mega_moe_run_masked) fastllm_sm100_mega_moe_run_
 extern "C" decltype(fastllm_ep8_mega_moe_decode_capacity) fastllm_sm100_mega_moe_decode_capacity;
 extern "C" decltype(fastllm_ep8_mega_moe_run_batched) fastllm_sm100_mega_moe_run_batched;
 extern "C" decltype(fastllm_ep8_mega_moe_run_verify) fastllm_sm100_mega_moe_run_verify;
+extern "C" decltype(fastllm_ep8_mega_moe_input_buffers) fastllm_sm100_mega_moe_input_buffers;
+extern "C" decltype(fastllm_ep8_mega_moe_run_batched_prepacked) fastllm_sm100_mega_moe_run_batched_prepacked;
+extern "C" decltype(fastllm_ep8_mega_moe_set_tune) fastllm_sm100_mega_moe_set_tune;
 extern "C" decltype(fastllm_ep8_mega_moe_prefill_workspace_bytes) fastllm_sm100_mega_moe_prefill_workspace_bytes;
 extern "C" decltype(fastllm_ep8_mega_moe_prepare_prefill) fastllm_sm100_mega_moe_prepare_prefill;
 extern "C" decltype(fastllm_ep8_mega_moe_run_prefill) fastllm_sm100_mega_moe_run_prefill;

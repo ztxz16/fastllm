@@ -24,6 +24,13 @@ int fastllm_ep8_mega_moe_run_masked(void *, const void *, void *, const int32_t 
 // must pass the same capacity, even when its local input has zero rows.
 int fastllm_ep8_mega_moe_decode_capacity(int inputRows, int ranks);
 int fastllm_ep8_mega_moe_run_batched(void *, const void *, void *, const int32_t *, const float *, int, int capacity, const int *);
+struct FastllmMimoMegaInputBuffers {
+    void *qx = nullptr, *sf = nullptr, *qi = nullptr, *qs = nullptr, *combineReady = nullptr;
+    int ranks = 0;
+};
+int fastllm_ep8_mega_moe_input_buffers(void *, int capacity, FastllmMimoMegaInputBuffers *out);
+int fastllm_ep8_mega_moe_run_batched_prepacked(void *, const void *, void *, const int32_t *, const float *, int, int capacity, const int *);
+void fastllm_ep8_mega_moe_set_tune(int bm256, int bm512, int rp, int pdl);
 // All peers select this entry from their common maximum; a source can have zero rows.
 constexpr int FastllmMegaVerifyRows = 8;
 int fastllm_ep8_mega_moe_run_verify(void *, const void *, void *, const int32_t *, const float *, int, int capacity, const int *);

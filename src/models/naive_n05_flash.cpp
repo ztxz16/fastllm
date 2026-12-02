@@ -2919,7 +2919,7 @@ Data NaiveN05FlashModel::RunTarget(
             auto &executor = *(Executor *)GetExecutor();
             Data *dispatchScratch = nullptr;
             bool hasRouterProbabilities = false;
-            bool routeInExpert = false, routedMoeReady = false;
+            bool routeInExpert = false, routedMoeReady = false, moePrepacked = false;
             Data &routerBias = localWeight(prefix + ".mlp.gate.e_score_correction_bias");
             FastllmExpertRouter routes{experts, tpRank, expertIndex, expertScore, router, routerInput, routerBias,
                 num_experts_per_tok, norm_topk_prob, routed_scaling_factor, verifyTpPacked && !localMoe};
@@ -2938,7 +2938,22 @@ Data NaiveN05FlashModel::RunTarget(
                 }
                 Data &routerSource = shardRouter ? routedInput : normed;
                 Data &routerWeight = localWeight(prefix + ".mlp.gate.weight");
-                const bool selected = routes.Project(routerSource, routerWeight, verifying ? prefillScores : nullptr,
+                bool selected = false;
+                if (!experts && localMoe && decodeWorkspace && verifying && !shardRouter &&
+                    !attentionRouterReady && !routerNeedsNorm && tpEp8MegaState && prefillScores &&
+                    !usePrefillEpArena && length >= 128) {
+                    void *qx = nullptr, *sf = nullptr, *qi = nullptr, *qs = nullptr, *ready = nullptr;
+                    int epN = 0;
+                    if (FastllmCudaGetMimoEp8MegaInputBuffers(*tpEp8MegaState, tpRank, layer, maxLocalRows,
+                            graphVerify, &qx, &sf, &qi, &qs, &ready, &epN) &&
+                        FastllmCudaNaiveVerifyRouterPrepack(routerSource, routerWeight, routerBias, *prefillScores,
+                            expertIndex, expertScore, num_experts_per_tok, norm_topk_prob, routed_scaling_factor,
+                            qx, sf, qi, qs, (const int *)localDP->liveKeys.cudaData, ready, epN)) {
+                        selected = true;
+                        moePrepacked = true;
+                    }
+                }
+                if (!selected) selected = routes.Project(routerSource, routerWeight, verifying ? prefillScores : nullptr,
                     attentionRouterReady, routerNeedsNorm ? &hidden : nullptr,
                     routerNeedsNorm ? &postAttentionNorm : nullptr, rms_norm_eps, first);
                 if (routerNeedsNorm && !selected) norm(hidden, postAttentionNorm, normed);
@@ -3039,7 +3054,7 @@ Data NaiveN05FlashModel::RunTarget(
                     decodeWorkspace ? (const int *)localDP->liveKeys.cudaData : nullptr,
                     usePrefillEpArena ? &routerInput : nullptr,
                     !decodeWorkspace && !verifying ? minLocalRows : 0,
-                    graphVerify);
+                    graphVerify, moePrepacked);
             } else if (tensorParallel && tpEp8MegaState) {
                 moeNormReady = FastllmCudaRunMimoEp8Mega(*tpEp8MegaState, tpRank, layer, normed,
                     expertIndex, expertScore, moeOutput, decodeWorkspace || shardMoe,

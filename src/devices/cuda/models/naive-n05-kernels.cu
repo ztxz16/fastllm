@@ -7538,6 +7538,43 @@ bool FastllmCudaNaiveVerifyRouter(const fastllm::Data &input, const fastllm::Dat
 #endif
 }
 
+bool FastllmCudaNaiveVerifyRouterPrepack(const fastllm::Data &input, const fastllm::Data &weight,
+        const fastllm::Data &bias, const fastllm::Data &scratch, fastllm::Data &indices,
+        fastllm::Data &scores, int topk, bool normalize, float scale, void *qx, void *sf,
+        void *qi, void *qs, const int *live, void *combineReady, int ranks) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    using namespace fastllm;
+    using namespace naive_verify_router;
+    if (!qx || !sf || !qi || !qs || !combineReady || ranks <= 0) return false;
+    const int rows = RouterRows(input, weight, indices);
+    if (rows < 128 || topk != Top || weight.dims[0] != Experts ||
+        bias.dims.size() != 1 || bias.dims[0] != Experts || bias.dataType != FLOAT32 ||
+        bias.dataDevice != CUDA || bias.dataDeviceIds != input.dataDeviceIds ||
+        !bias.cudaData || bias.strides.size() != 1 || bias.strides[0] != 1 ||
+        (uintptr_t(input.cudaData) % 16) != 0 || (uintptr_t(weight.cudaData) % 8) != 0) return false;
+    const int arch = FastllmCudaRuntimeArch();
+    if (arch != 100 && arch != 103) return false;
+    if (&indices == &scores || (indices.cudaData && indices.cudaData == scores.cudaData)) return false;
+    for (const Data *source : {&input, &weight, &bias, &scratch}) {
+        for (const Data *output : {&indices, &scores})
+            if (source == output || (source->cudaData && source->cudaData == output->cudaData)) return false;
+    }
+    if (indices.isFake || scores.isFake || InRouterScratch(scratch, bias)) return false;
+    float *products = RouterProducts(input, weight, scratch, rows);
+    if (!products) return false;
+    Output(indices, INT32, {rows, Top});
+    Output(scores, FLOAT32, {rows, Top});
+    naive_verify_router::FinishAndPrepare<<<rows, Experts>>>(products, (const BF16 *)input.cudaData,
+        (const float *)weight.cudaData, (const float *)bias.cudaData, rows, normalize, scale,
+        static_cast<uint2 *>(qx), static_cast<uint8_t *>(sf), static_cast<int64_t *>(qi),
+        static_cast<float *>(qs), live, static_cast<uint64_t *>(combineReady), ranks);
+    CheckLaunch();
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool FastllmCudaNaiveRouterFP32(const fastllm::Data &input,
         const fastllm::Data &weight, fastllm::Data &output) {
     return FastllmCudaNaiveRouterFP32(input, weight, output, input);
@@ -9518,8 +9555,7 @@ bool VerifySwaQueryReuse(const fastllm::Data &query, const float *bias,
         if (arch == 90 || arch == 100 || arch == 103) {
             pack = target.Matches(rows.size(), heads * 128);
             auto specialized = pack ? swa::SwaVerifyQueries<4, true, true, true> : swa::SwaVerifyQueries<4, true, true>;
-            const size_t bytes = std::max(sizeof(swa::SwaFP8VerifyStorage<4>),
-                                          sizeof(naive_attention_bulk::Storage<128, true>));
+            const size_t bytes = sizeof(swa::SwaFP8VerifyStorage<4>);
             if (BulkKernelSupported(specialized, bytes, 90)) {
                 kernel = specialized;
                 shared = bytes;

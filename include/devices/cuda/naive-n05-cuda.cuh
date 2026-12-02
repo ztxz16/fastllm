@@ -661,6 +661,10 @@ void FastllmCudaNaiveReleaseRouterWeights(const fastllm::Data &weight);
 bool FastllmCudaNaiveVerifyRouter(const fastllm::Data &input, const fastllm::Data &weight,
     const fastllm::Data &bias, const fastllm::Data &scratch, fastllm::Data &indices, fastllm::Data &scores,
     int topk, bool normalize, float scale);
+bool FastllmCudaNaiveVerifyRouterPrepack(const fastllm::Data &input, const fastllm::Data &weight,
+    const fastllm::Data &bias, const fastllm::Data &scratch, fastllm::Data &indices, fastllm::Data &scores,
+    int topk, bool normalize, float scale, void *qx, void *sf, void *qi, void *qs,
+    const int *live, void *combineReady, int ranks);
 bool FastllmCudaNaiveRouterFP32(const fastllm::Data &input,
         const fastllm::Data &weight, fastllm::Data &output);
 bool FastllmCudaNaiveRouterFP32(const fastllm::Data &input,

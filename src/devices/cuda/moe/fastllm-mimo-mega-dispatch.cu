@@ -115,6 +115,29 @@ extern "C" int fastllm_ep8_mega_moe_run_verify(void *p, const void *x, void *y,
 #endif
     return h->api->run_batched(h->inner,x,y,i,s,rows,capacity,live);
 }
+extern "C" int fastllm_ep8_mega_moe_input_buffers(void *p, int capacity, FastllmMimoMegaInputBuffers *out) {
+#ifdef FASTLLM_MIMO_MEGA_SM100
+    auto *h = handle(p);
+    if (h && h->api == &blackwell)
+        return fastllm_sm100_mega_moe_input_buffers(h->inner, capacity, out);
+#endif
+    return 0;
+}
+extern "C" int fastllm_ep8_mega_moe_run_batched_prepacked(void *p, const void *x, void *y,
+        const int32_t *i, const float *s, int rows, int capacity, const int *live) {
+    auto *h = handle(p);
+    if (!h) return 0;
+#ifdef FASTLLM_MIMO_MEGA_SM100
+    if (h->api == &blackwell)
+        return fastllm_sm100_mega_moe_run_batched_prepacked(h->inner,x,y,i,s,rows,capacity,live);
+#endif
+    return h->api->run_batched(h->inner,x,y,i,s,rows,capacity,live);
+}
+extern "C" void fastllm_ep8_mega_moe_set_tune(int bm256, int bm512, int rp, int pdl) {
+#ifdef FASTLLM_MIMO_MEGA_SM100
+    fastllm_sm100_mega_moe_set_tune(bm256, bm512, rp, pdl);
+#endif
+}
 extern "C" size_t fastllm_ep8_mega_moe_prefill_workspace_bytes(int rows, int ranks) {
     const auto *a = select(); return a ? a->prefill_workspace_bytes(rows,ranks) : 0;
 }

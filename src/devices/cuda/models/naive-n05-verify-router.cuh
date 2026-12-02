@@ -1,5 +1,7 @@
 #pragma once
 #include <cfloat>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include "devices/cuda/fastllm-cuda-ordered-reduce.cuh"
 
 namespace naive_verify_router {
@@ -123,6 +125,135 @@ __global__ void Finish(const float *products, const __nv_bfloat16 *input, const 
         const int e = selected[expert];
         indices[row * Top + expert] = e;
         scores[row * Top + expert] = probabilities[e] / (sum > 1.e-20f ? sum : 1.f) * scale;
+    }
+}
+
+// Bit-exact match to fastllm_blackwell_mega::math::get_ue8m0_sf_exp<float_e4m3_t, float>.
+__device__ __forceinline__ uint32_t Ue8m0ExpFp8(float amax) {
+    const uint32_t amaxBits = __float_as_uint(amax);
+    const uint32_t roundedExp = (amaxBits + 0x7fffffu - 0x600000u) >> 23;
+    return max(roundedExp, 113u) - 8u;
+}
+__device__ __forceinline__ float Ue8m0Inv(uint32_t exp) {
+    return __uint_as_float((254u - exp) << 23);
+}
+struct alignas(16) RouterPackValues { __nv_bfloat162 pairs[4]; };
+
+// Dual-role fused router finish + MegaMoE FP8/UE8M0 row packing:
+// Warp 0 selects top-8 experts while Warps 1..7 quantize input[row] -> qx/sf in parallel.
+__global__ void FinishAndPrepare(const float *products, const __nv_bfloat16 *input, const float *weight,
+        const float *bias, int rows, bool normalize, float scale,
+        uint2 *qx, uint8_t *sf, int64_t *qi, float *qs, const int *live, uint64_t *combineReady, int ranks) {
+    const int row = blockIdx.x, expert = threadIdx.x, group = expert / 128;
+    if (row == 0 && expert < ranks) combineReady[expert] = 0;
+    const bool valid = !live || live[row] > 0;
+    if (!valid) {
+        if (expert < Top) {
+            const int slot = row * Top + expert;
+            qi[slot] = -1;
+            qs[slot] = 0.f;
+        }
+        for (int col = expert; col < Hidden / 8; col += Experts) {
+            const int offset = row * (Hidden / 8) + col;
+            qx[offset] = make_uint2(0u, 0u);
+            if ((col & 3) == 0) sf[offset / 4] = 0;
+        }
+        return;
+    }
+    const int plane = rows * Experts;
+    __shared__ float probabilities[Experts], keys[Experts], selectedKeys[Top], warpSums[2][8];
+    __shared__ int selected[Top], candidates[Experts], numCandidates;
+    __shared__ unsigned closeRanks;
+    const float *p = products + row * Experts + expert;
+    float probability = 1.f / (1.f + expf(-((p[0] + p[plane]) + p[2 * plane])));
+    probabilities[expert] = isfinite(probability) ? probability : 0.f;
+    keys[expert] = RankKey(probability, bias[expert]);
+    __syncthreads();
+
+    constexpr float margin = 1.2e-5f;
+    if (expert < 32) {
+        float remaining[8], best[Top];
+        int ids[Top];
+        Select(keys, remaining, ids, best);
+        unsigned mask = 0;
+        #pragma unroll
+        for (int k = 0; k < Top - 1; ++k)
+            if (best[k + 1] > -FLT_MAX && best[k] - best[k + 1] <= margin) mask |= 3u << k;
+        float runnerUp = -CUDART_INF_F;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) runnerUp = fmaxf(runnerUp, remaining[i]);
+        if (__any_sync(~0u, best[Top - 1] > -FLT_MAX && runnerUp >= best[Top - 1] - margin))
+            mask |= 1u << (Top - 1);
+        #pragma unroll
+        for (int k = 0; k < Top; ++k)
+            if (expert == k) { selected[k] = ids[k]; selectedKeys[k] = best[k]; }
+        if (expert == 0) { closeRanks = mask; numCandidates = 0; }
+    } else {
+        const auto *inVec = reinterpret_cast<const RouterPackValues *>(input);
+        // 224 threads = 7 warps; 512 = 16 warps, so every iteration has full active warps.
+        for (int col = expert - 32; col < Hidden / 8; col += 224) {
+            const int offset = row * (Hidden / 8) + col;
+            const RouterPackValues values = inVec[offset];
+            float2 pairs[4];
+            float amax = fabsf(__low2float(values.pairs[0]));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                pairs[i] = __bfloat1622float2(values.pairs[i]);
+                amax = fmaxf(amax, fmaxf(fabsf(pairs[i].x), fabsf(pairs[i].y)));
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            const uint32_t exp = Ue8m0ExpFp8(amax);
+            const float inverse = Ue8m0Inv(exp);
+            uint32_t packed[2];
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float2 a = pairs[2 * i], b = pairs[2 * i + 1];
+                const uint32_t lo = __nv_fp8x2_e4m3(make_float2(a.x * inverse, a.y * inverse)).__x;
+                const uint32_t hi = __nv_fp8x2_e4m3(make_float2(b.x * inverse, b.y * inverse)).__x;
+                packed[i] = lo | (hi << 16);
+            }
+            qx[offset] = make_uint2(packed[0], packed[1]);
+            if ((col & 3) == 0) sf[offset / 4] = static_cast<uint8_t>(exp);
+        }
+    }
+    __syncthreads();
+    if (closeRanks) {
+        bool close = false;
+        #pragma unroll
+        for (int k = 0; k < Top; ++k)
+            close |= (closeRanks & (1u << k)) && fabsf(keys[expert] - selectedKeys[k]) <= margin;
+        if (close) candidates[atomicAdd(&numCandidates, 1)] = expert;
+        __syncthreads();
+        for (int start = 0; start < numCandidates; start += 2) {
+            const int i = start + group, e = candidates[min(i, numCandidates - 1)];
+            const float value = ExactProbability(input + size_t(row) * Hidden,
+                                                  weight + size_t(e) * Hidden, warpSums[group]);
+            if (expert % 128 == 0 && i < numCandidates) {
+                probabilities[e] = isfinite(value) ? value : 0.f;
+                keys[e] = RankKey(value, bias[e]);
+            }
+            __syncthreads();
+        }
+        if (expert < 32) {
+            float remaining[8], best[Top];
+            int ids[Top];
+            Select(keys, remaining, ids, best);
+            #pragma unroll
+            for (int k = 0; k < Top; ++k) if (expert == k) selected[k] = ids[k];
+        }
+        __syncthreads();
+    }
+    if (expert < Top) {
+        float sum = 0.f;
+        if (normalize) {
+            #pragma unroll
+            for (int k = 0; k < Top; ++k) sum += probabilities[selected[k]];
+        }
+        const int e = selected[expert];
+        const int slot = row * Top + expert;
+        qi[slot] = e;
+        qs[slot] = probabilities[e] / (sum > 1.e-20f ? sum : 1.f) * scale;
     }
 }
 } // namespace naive_verify_router

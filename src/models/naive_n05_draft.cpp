@@ -3849,6 +3849,9 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
     auto &pending = state->pending;
     auto &lengths = state->lengths;
     std::vector<float> verifyIds, verifyPositions;
+    verifyIds.reserve(selected.size() * size_t(draftTokens + 1));
+    verifyPositions.reserve(selected.size() * size_t(draftTokens + 1));
+    pending.reserve(selected.size());
     std::vector<GenerationConfig> verifyConfigs;
     std::vector<std::pair<Data *, Data *>> verifyCaches;
     if (!fullBatch) {
@@ -3979,6 +3982,8 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
                          fullBatch ? configs : verifyConfigs, lengths, block_cnt};
 #ifdef USE_CUDA
     DraftVerifyInput proposals;
+    proposals.rows.reserve(rounds.size());
+    proposals.strides.reserve(rounds.size());
     bool materialized = false;
     for (const auto &round : rounds) {
         if (round->proposalRow < 0) continue;
@@ -4012,6 +4017,8 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
         // consumes global scheduler order even when owners are interleaved.
         if (proposals.rows.size() != rounds.size()) proposals.rows.clear();
         if (verifiedResultConsumer && proposals.rows.size() == rounds.size()) {
+            proposals.continuationRows.reserve(rounds.size());
+            proposals.promptPositions.reserve(rounds.size());
             std::set<void *> ready;
             for (size_t i = 0; i < rounds.size(); ++i) {
                 const auto &r = *rounds[i];
@@ -4031,8 +4038,10 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
 #endif
     capture.consumePacked = true;
     if (attentionDP > 1 && std::all_of(rounds.begin(), rounds.end(),
-            [](const auto &r) { return r->samplingRank >= 0; }))
+            [](const auto &r) { return r->samplingRank >= 0; })) {
+        capture.logitsDestinations.reserve(rounds.size());
         for (auto &round : rounds) capture.logitsDestinations.push_back(round->targetLogits);
+    }
 #ifdef USE_CUDA
     if (!earlyVerified && requests.proposals && CanShardDraftHead() &&
         capture.logitsDestinations.size() == rounds.size() && proposals.rows.size() == rounds.size()) {
@@ -4040,7 +4049,8 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
         for (const auto &round : rounds) {
             const int rank = round->samplingRank;
             auto *event = draftSamplingRanks.at(rank)->verifyLogitsReady;
-            if (!event || round->targetLogits->dataDeviceIds != std::vector<int>{tpDevices.at(rank)}) {
+            const auto &devIds = round->targetLogits->dataDeviceIds;
+            if (!event || devIds.size() != 1 || devIds[0] != tpDevices.at(rank)) {
                 proposals.logitsReady.clear();
                 break;
             }
@@ -4142,6 +4152,8 @@ std::vector<int> NaiveN05FlashModel::CollectDraftBatch(SubmittedDraftBatch &stat
         std::vector<int> past, counts;
         std::vector<char> written;
         std::vector<std::vector<std::pair<Data, Data>> *> commitCaches;
+        past.reserve(selected.size()); counts.reserve(selected.size());
+        written.reserve(selected.size()); commitCaches.reserve(selected.size());
         for (size_t row = 0; row < selected.size(); ++row) {
             past.push_back(rounds[row]->oldLength); counts.push_back(rounds[row]->sampledAccepted + 1);
             commitCaches.push_back(caches[selected[row]]);
@@ -4149,9 +4161,13 @@ std::vector<int> NaiveN05FlashModel::CollectDraftBatch(SubmittedDraftBatch &stat
         }
         std::vector<DraftContext *> draftContexts;
         std::vector<int> nextAnchors;
-        if (DraftDeviceVerification()) for (auto &round : rounds) {
+        if (DraftDeviceVerification()) {
+            draftContexts.reserve(rounds.size());
+            nextAnchors.reserve(rounds.size());
+            for (auto &round : rounds) {
             draftContexts.push_back(&round->context);
             nextAnchors.push_back(round->NextBackboneAnchor(round->sampledAccepted, round->sampledNext));
+            }
         }
         if (!draftContexts.empty() && CommitSpeculativeCaches(capture, lengths, counts, draftContexts, commitCaches, past, nextAnchors)) {
             for (auto &round : rounds) { round->targetCommitted = true; round->draftCommitted = true; }
