@@ -178,6 +178,7 @@ struct NaiveN05FlashModel::AttentionParallelState {
     struct Rank {
         Data hidden, normalized, projected, reduction, positions, liveKeys;
         TargetWorkspace workspace;
+        void *gatherReady = nullptr;
     };
     parallel::CudaRuntime runtime;
     std::unique_ptr<parallel::CudaRowTransfer> transfer;
@@ -205,11 +206,72 @@ struct NaiveN05FlashModel::AttentionParallelState {
     bool stablePrefillReduction = false;
     int servingLiveRows = 0;
     const std::vector<int> *verifyLengths = nullptr;
+    struct EagerVerifyCache {
+        bool valid = false;
+        DataType kvType = DATA_AUTO_NONE;
+        uint64_t epoch = 0;
+        bool ringVerify = false;
+        struct Entry {
+            const Data *key = nullptr;
+            uint64_t identity = 0;
+            int ownerDevice = -1;
+            int reservedUntil = 0;
+        };
+        std::vector<Entry> entries;
+        std::vector<int> lengths;
+        std::vector<int> seqOffsets;
+        std::map<PagedCacheManager *, std::vector<std::pair<const Data *, int>>> pageTails;
+        bool Matches(const TargetBatch &batch, uint64_t currentEpoch,
+                const std::unordered_map<const Data *, uint64_t> &live) const {
+            if (!valid || epoch != currentEpoch || entries.size() != (size_t)batch.Size() ||
+                lengths != batch.lengths) return false;
+            for (size_t row = 0; row < entries.size(); ++row) {
+                const Data &root = batch.Key(row, 0);
+                auto id = live.find(&root);
+                const auto &entry = entries[row];
+                if (&root != entry.key || id == live.end() || id->second != entry.identity ||
+                    !root.multiDeviceData || root.dims.size() != 3 ||
+                    RequestPlan::Request::Owner(root) != entry.ownerDevice) return false;
+            }
+            return true;
+        }
+        std::vector<int> RetainInOrder(const TargetBatch &batch) const {
+            std::vector<int> source(entries.size(), -1);
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const int past = batch.Key(i, 0).dims.empty() ? 0 : batch.Key(i, 0).dims[1];
+                if (entries[i].reservedUntil - past >= batch.lengths[i]) source[i] = int(i);
+            }
+            for (const auto &group : pageTails) {
+                std::lock_guard<std::mutex> guard(group.first->pageIndexLocker);
+                if (!group.first->HasSharedPages()) continue;
+                for (const auto &item : group.second) {
+                    const int row = item.second;
+                    if (source[row] < 0) continue;
+                    const int past = batch.Key(row, 0).dims.empty() ? 0 : batch.Key(row, 0).dims[1];
+                    if (RequestPlan::HasSharedTail(*item.first, past)) source[row] = -1;
+                }
+            }
+            return source;
+        }
+    };
+    EagerVerifyCache eagerVerify;
     struct UnsupportedServingLayout {};
     explicit AttentionParallelState(parallel::Topology topology)
         : runtime(topology), groups(topology.attentionDP), ranks(topology.Size()),
           rows(topology.attentionDP, {}), servingGroups(topology.attentionDP), servingRanks(topology.Size()),
           servingRows(topology.attentionDP, {}) {}
+    ~AttentionParallelState() {
+        auto destroy = [](std::vector<Rank> &items) {
+            for (auto &rank : items) {
+                if (rank.gatherReady) {
+                    FastllmCudaEventDestroy(rank.gatherReady);
+                    rank.gatherReady = nullptr;
+                }
+            }
+        };
+        destroy(ranks);
+        destroy(servingRanks);
+    }
 };
 }
 #endif

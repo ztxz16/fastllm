@@ -821,7 +821,7 @@ Data NaiveN05FlashModel::RunTarget(
         const Data &inputIds, const Data &positionIds,
         std::vector<std::pair<Data, Data>> &pastKeyValues, const GenerationConfig &config,
         TargetCapture *capture, int tpRank, const Data *embedding, TargetWorkspace *workspace,
-        const TargetBatch *batch) {
+        const TargetBatch *batch, bool gatherBf16) {
 #ifndef USE_CUDA
     ErrorInFastLLM("Naive-N0.5 currently requires the CUDA backend for attention.");
     return Data();
@@ -994,7 +994,7 @@ Data NaiveN05FlashModel::RunTarget(
     Data &moeInputTemp = buf.moeInputTemp;
     Data &moeOutputTemp = buf.moeOutputTemp;
     Data &positions = buf.positions;
-    if (!decodeWorkspace) {
+    if (!decodeWorkspace && !attentionParallel) {
         positions.CopyFrom(positionIds);
         ToDataType(positions, DataType::FLOAT32);
     }
@@ -3078,6 +3078,10 @@ Data NaiveN05FlashModel::RunTarget(
         // Conversions must not free addresses retained by the graph.
         Linear(last, localWeight("lm_head.weight"), Data(), buf.logitsBf16);
         ToDataType(buf.logitsBf16, logits, DataType::FLOAT32);
+        return Data();
+    }
+    if (gatherBf16) {
+        Linear(last, localWeight("lm_head.weight"), Data(), buf.logitsBf16);
         return Data();
     }
     Linear(last, localWeight("lm_head.weight"), Data(), logits);

@@ -457,7 +457,7 @@ namespace fastllm {
         Data RunTarget(const Data &inputIds, const Data &positions,
                        std::vector<std::pair<Data, Data>> &kv, const GenerationConfig &config,
                        TargetCapture *capture, int tpRank = -1, const Data *embedding = nullptr,
-                       TargetWorkspace *workspace = nullptr, const TargetBatch *batch = nullptr);
+                       TargetWorkspace *workspace = nullptr, const TargetBatch *batch = nullptr, bool gatherBf16 = false);
         int CacheReserveCapacity(const GenerationConfig &config) const;
         void AppendCache(Data &cache, Data &input, DataType cacheType, int reserveCapacity = 0, bool usePool = true, bool expandFP8 = false);
         void ReserveCache(Data &cache, int capacity, int width, bool usePool = true, const Data *requestKey = nullptr);
