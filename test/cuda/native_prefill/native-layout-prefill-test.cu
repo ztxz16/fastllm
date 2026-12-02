@@ -55,6 +55,24 @@ int main(){
    }
    printf("padded mode=%d M=%d bad=%d max_abs=%g\n",mode,small,wrong,maxSmall);badTotal+=wrong;
   }
+  // A compensated plain down projection must overwrite a nonzero destination.
+  // A residual projection into zero is an independent epilogue for the same product.
+  if (mode == 0) {
+   for (int rows : {16, 31, 48, 64}) {
+    CK(cudaMemset(reference, 0, size_t(rows) * width * sizeof(half)));
+    CK(cudaMemcpy(out, residual.data(), residual.size() * sizeof(half), cudaMemcpyHostToDevice));
+    if (!Fp4(x,w,sf,global,nullptr,reference,rows,N,N,K,2,true,true) ||
+        !Fp4(x,w,sf,global,nullptr,out,rows,N,N,K,0,true,true)) return 10;
+    CK(cudaDeviceSynchronize());
+    const size_t active = size_t(rows) * width;
+    CK(cudaMemcpy(a.data(), reference, active * sizeof(half), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(b.data(), out, b.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    for (size_t i=0; i<b.size(); ++i) {
+     const float expected = __half2float(i < active ? a[i] : residual[i]);
+     if (__half2float(b[i]) != expected) return 11;
+    }
+   }
+  }
   if(Nvfp4TmaCanRun(128,N,K,mode) || Nvfp4TmaCanRun(M,N+128,K,mode))return 6;
   if(Fp4(x,w,sf,global,nullptr,out,127,N,N,K,mode))return 7;
   CK(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal));bool captured=Fp4(x,w,sf,global,nullptr,out,M,N,N,K,mode);cudaGraph_t graph;CK(cudaStreamEndCapture(cudaStreamPerThread,&graph));CK(cudaGraphDestroy(graph));if(captured)return 8;

@@ -1,4 +1,6 @@
 // SM120 native NVFP4 dispatch. Kernel implementation is self-contained.
+#include <cstdlib>
+#include <cstring>
 #include "fastllm-native-nvfp4-tma.cuh"
 #include "fastllm-native-nvfp4-fresh-sm120.cuh"
 #include "fastllm-native-nvfp4-narrow-sm120.cuh"
@@ -22,14 +24,14 @@ int PrepareNvfp4NarrowProjection() {
 
 void Nvfp4NarrowProjection(const uint8_t *codes, const uint8_t *scales, const uint8_t *weight,
                      const uint8_t *weightScales, const float *rowScales, const float *weightGlobal,
-                     half *output, int m, int n, int k, bool gate) {
+                     half *output, int m, int n, int k, int mode) {
     const int blocks = n / narrow_fp4::columns;
-    if (gate)
+    if (mode == 1)
         narrow_fp4::Project<true><<<blocks, narrow_fp4::threads, narrow_fp4::sharedBytes<256>, cudaStreamPerThread>>>(
-            codes, scales, weight, weightScales, rowScales, weightGlobal, output, m, n, k);
+            codes, scales, weight, weightScales, rowScales, weightGlobal, output, m, n, k, false);
     else
         narrow_fp4::Project<false><<<blocks, narrow_fp4::threads, narrow_fp4::sharedBytes<512>, cudaStreamPerThread>>>(
-            codes, scales, weight, weightScales, rowScales, weightGlobal, output, m, n, k);
+            codes, scales, weight, weightScales, rowScales, weightGlobal, output, m, n, k, mode == 2);
 }
 bool Nvfp4TmaCanRun(int m, int n, int k, int mode) {
     const char *flag = std::getenv("FASTLLM_CUDA_NATIVE_NVFP4_TMA");

@@ -1772,37 +1772,72 @@ static void FastllmCudaFP8E4M3EnsureScalesOnDevice(fastllm::Data &weight) {
 }
 
 namespace fastllm {
-static bool TryFp8Head(const Data &input, Data &weight, const Data &bias, Data &logits, bool draft) {
+static bool IsLocalDenseHeadData(const Data &d, int device) {
+    if (!d.cudaData || d.dataDevice != DataDevice::CUDA || d.multiDeviceData ||
+        (!d.dataDeviceIds.empty() && (d.dataDeviceIds.size() != 1 || d.dataDeviceIds[0] != device)) ||
+        d.strides.size() != d.dims.size()) return false;
+    uint64_t stride = 1;
+    for (int i = int(d.dims.size()) - 1; i >= 0; --i) {
+        if (d.dims[i] <= 0 || d.strides[i] != stride) return false;
+        stride *= d.dims[i];
+    }
+    return true;
+}
+
+static bool WritableHeadBuffer(const Data &d, DataType type, int dev) {
+    return !d.isFake && !d.cudaDataBorrowed && !d.cpuData && !d.multiDeviceData &&
+           !d.isPagedKVCache && d.expansionDims.empty() &&
+           (!d.cudaData || (d.dataType == type && d.dataDevice == DataDevice::CUDA &&
+            (d.dataDeviceIds.empty() || (d.dataDeviceIds.size() == 1 && d.dataDeviceIds[0] == dev)) &&
+            uintptr_t(d.cudaData) % 16 == 0));
+}
+
+static bool IsFp8HeadWeight(const Data &w) {
+    return w.dataType == FP8_E4M3 && !w.IsRepacked && w.dims.size() == 2 &&
+           w.blockK == 1 && w.blockM >= w.dims[1];
+}
+
+bool FastllmCudaTryPackFp8DraftInput(const Data &input, const Data &head, Data &packet) {
     using namespace fastllm_native_prefill;
-    if (weight.dataType != FP8_E4M3 || weight.IsRepacked || weight.dims.size() != 2 ||
-        weight.blockK != 1 || weight.blockM < weight.dims[1] || !bias.dims.empty() ||
-        input.dataType != (draft ? BFLOAT16 : FLOAT16) || input.dims.empty() || (!draft && logits.dataType != FLOAT32) ||
-        (draft && logits.cudaData && logits.dataType != FLOAT16) ||
-        input.dims.back() != weight.dims[1] || logits.isFake || logits.cudaDataBorrowed ||
-        logits.cpuData || logits.multiDeviceData || logits.isPagedKVCache || !logits.expansionDims.empty() ||
+    const int dev = FastllmCudaGetDevice();
+    if (&input == &packet || &head == &packet || !WritableHeadBuffer(packet, INT8, dev) ||
+        !IsFp8HeadWeight(head) || input.dataType != BFLOAT16 || input.dims.empty() ||
+        input.dims.back() <= 0 || input.dims.back() != head.dims[1] || !IsLocalDenseHeadData(input, dev) ||
+        uintptr_t(input.cudaData) % 4 || input.Count(0) / input.dims.back() > 65535) return false;
+    const int k = input.dims.back(), m = int(input.Count(0) / k);
+    const size_t bytes = Fp8DraftPacketBytes(m, head.dims[0], k);
+    if (!bytes || bytes > INT_MAX) return false;
+    packet.dataDevice = DataDevice::CUDA;
+    packet.dataDeviceIds = {dev};
+    packet.dataType = INT8;
+    packet.UpdateUnitSize();
+    packet.Resize({int(bytes)});
+    packet.Allocate(false);
+    PackFp8DraftInput(static_cast<const __nv_bfloat16 *>(input.cudaData), packet.cudaData, m, k);
+    return true;
+}
+
+static bool TryFp8Head(const Data &input, Data &weight, const Data &bias, Data &logits, bool draft,
+                       const std::vector<int> *unpackedShape = nullptr) {
+    using namespace fastllm_native_prefill;
+    const auto &shape = unpackedShape ? *unpackedShape : input.dims;
+    if (!IsFp8HeadWeight(weight) || !bias.dims.empty() || shape.empty() ||
+        input.dataType != (unpackedShape ? INT8 : (draft ? BFLOAT16 : FLOAT16)) ||
+        (!draft && logits.dataType != FLOAT32) || shape.back() != weight.dims[1] ||
         &input == &logits || &weight == &logits) return false;
     const int k = weight.dims[1], n = weight.dims[0];
-    if (k <= 0 || input.Count(0) / k > 65535) return false;
-    const int m = input.Count(0) / k;
-    const size_t bytes = Fp8VerifyScratchBytes(m, n, k, draft);
-    if (!bytes) return false;
+    if (k <= 0) return false;
+    int m = 1;
+    for (size_t i = 0; i + 1 < shape.size(); ++i) {
+        if (shape[i] <= 0 || m > 65535 / shape[i]) return false;
+        m *= shape[i];
+    }
+    const size_t bytes = unpackedShape ? Fp8DraftPacketBytes(m, n, k) : Fp8VerifyScratchBytes(m, n, k, draft);
+    if (!bytes || (unpackedShape && bytes != input.GetBytes())) return false;
     const int dev = FastllmCudaGetDevice();
-    auto local = [dev](const Data &d) {
-        return d.cudaData && d.dataDevice == DataDevice::CUDA && !d.multiDeviceData &&
-               (d.dataDeviceIds.empty() || (d.dataDeviceIds.size() == 1 && d.dataDeviceIds[0] == dev));
-    };
-    auto contiguous = [](const Data &d) {
-        if (d.strides.size() != d.dims.size()) return false;
-        uint64_t stride = 1;
-        for (int i = int(d.dims.size()) - 1; i >= 0; --i) {
-            if (d.dims[i] <= 0 || d.strides[i] != stride) return false;
-            stride *= d.dims[i];
-        }
-        return true;
-    };
-    if (!local(input) || !local(weight) || !contiguous(input) || !contiguous(weight) ||
-        uintptr_t(input.cudaData) % 4 || uintptr_t(weight.cudaData) % 16 ||
-        (logits.cudaData && (!local(logits) || uintptr_t(logits.cudaData) % 16))) return false;
+    if (!IsLocalDenseHeadData(input, dev) || !IsLocalDenseHeadData(weight, dev) ||
+        uintptr_t(input.cudaData) % (unpackedShape ? 16 : 4) || uintptr_t(weight.cudaData) % 16 ||
+        !WritableHeadBuffer(logits, draft ? FLOAT16 : FLOAT32, dev)) return false;
     const bool captured = FastllmCudaGraphIsCapturingFast();
     if (captured && !FastllmCudaGraphMemoryPoolActive()) return false;
     if (weight.extraCudaData.empty() || !weight.extraCudaData[0]) {
@@ -1810,15 +1845,18 @@ static bool TryFp8Head(const Data &input, Data &weight, const Data &bias, Data &
         FastllmCudaFP8E4M3EnsureScalesOnDevice(weight);
     }
     void *scratch = nullptr;
-    if (FastllmCudaTryMalloc(&scratch, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+    if (!unpackedShape && FastllmCudaTryMalloc(&scratch, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
     std::unique_ptr<void, decltype(&FastllmCudaFree)> arena(scratch, FastllmCudaFree);
-    auto shape = input.dims;
-    shape.back() = n;
+    auto outputShape = shape;
+    outputShape.back() = n;
     logits.dataDevice = DataDevice::CUDA;
     logits.dataDeviceIds = input.dataDeviceIds;
     logits.dataType = draft ? FLOAT16 : FLOAT32;
-    logits.Resize(shape);
+    logits.Resize(outputShape);
     logits.Allocate(false);
+    if (unpackedShape)
+        return Fp8DraftScoresFromPacket(input.cudaData, static_cast<const uint8_t *>(weight.cudaData),
+                static_cast<const float *>(weight.extraCudaData[0]), static_cast<half *>(logits.cudaData), m, n, k);
     if (draft)
         return Fp8DraftScores(static_cast<const __nv_bfloat16 *>(input.cudaData),
                               static_cast<const uint8_t *>(weight.cudaData),
@@ -1827,6 +1865,10 @@ static bool TryFp8Head(const Data &input, Data &weight, const Data &bias, Data &
     return Fp8VerifyLogits(static_cast<const half *>(input.cudaData), static_cast<const uint8_t *>(weight.cudaData),
                            static_cast<const float *>(weight.extraCudaData[0]), static_cast<float *>(logits.cudaData),
                            m, n, k, scratch, bytes);
+}
+bool FastllmCudaTryFp8DraftScoresFromPacket(const Data &packet, const std::vector<int> &inputShape,
+                                           Data &weight, const Data &bias, Data &scores) {
+    return TryFp8Head(packet, weight, bias, scores, true, &inputShape);
 }
 bool FastllmCudaTryFp8VerifyLogits(const Data &input, Data &weight, const Data &bias, Data &logits) {
     return TryFp8Head(input, weight, bias, logits, false);
@@ -2167,8 +2209,16 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
         const size_t tileBytes = std::max(size_t(32) << 20, bytesPerRow * blockK);
         const size_t requestBytes = std::min(bytesPerRow * k, tileBytes);
         half *cudaFp16Weight = (half *)FastllmBorrowDequantScratch(requestBytes, &wsBytes, &ownScratch);
-        if (!cudaFp16Weight || wsBytes < requestBytes)
+        if (!cudaFp16Weight || wsBytes < requestBytes) {
+            FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
+            // A failed managed capture is discarded by all ranks together.
+            // Throwing on just one rank strands peers in the next collective.
+            if (FastllmCudaGraphMemoryPoolActive() && FastllmCudaGraphIsCapturingFast()) {
+                FastllmCudaSetThreadError();
+                return false;
+            }
             throw std::runtime_error("FP8 dequantization workspace unavailable");
+        }
         const int rows = std::min<size_t>(k, requestBytes / bytesPerRow);
         // Keep each output slice aligned for Tensor Core GEMM. The last
         // slice can be shorter without shifting any subsequent destination.

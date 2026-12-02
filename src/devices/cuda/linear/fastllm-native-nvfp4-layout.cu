@@ -3,6 +3,7 @@
 #include "fastllm-native-lowbit-prefill.cuh"
 #include <climits>
 #include <cmath>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #if CUDART_VERSION >= 12080
@@ -55,7 +56,7 @@ bool Prepare(Data &w) {
         w.dims.size() != 2)
         return false;
     int N = w.dims[0], K = w.dims[1], device = 0, major = 0;
-    if (!((N == 34816 && K == 5120) || (N == 5120 && K == 17408)) || cudaGetDevice(&device) != cudaSuccess ||
+    if (!fastllm_native_prefill::NativeMlpProjection(N, K) || cudaGetDevice(&device) != cudaSuccess ||
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
         major != 12 || !Dense(w, device))
         return false;
@@ -72,8 +73,14 @@ bool Prepare(Data &w) {
         cudaGetLastError();
         return false;
     }
-    static std::mutex prepareMutex;
-    std::lock_guard<std::mutex> lock(prepareMutex);
+    // Packing synchronizes this rank's stream. A peer entering the preceding
+    // collective must still be able to prepare its own weights.
+    static std::mutex registryMutex;
+    static std::map<int, std::mutex> deviceMutexes;
+    std::unique_lock<std::mutex> registryLock(registryMutex);
+    auto &deviceMutex = deviceMutexes[device];
+    registryLock.unlock();
+    std::lock_guard<std::mutex> lock(deviceMutex);
     if (w.cudaNativeNvfp4Layout)
         return true;
     float global = INFINITY;
@@ -131,6 +138,12 @@ void LaunchWeightOnly(const half *x, const uint8_t *weights, const half *bias, h
                     return LaunchWeightTile<Mode, 8, 2>(x, weights, bias, out, rows, columns, width);
             }
             return LaunchWeightTile<Mode, 16, 1>(x, weights, bias, out, rows, columns, width);
+        }
+        if constexpr (Mode == 1) {
+            // Two token fragments share a gate/up tile. For a sharded expansion
+            // fewer K warps reduce the cross-warp accumulation work.
+            if (rows <= 16 && columns >= 2 * int64_t(width) && columns < 4 * int64_t(width))
+                return LaunchWeightTile<Mode, 4, 2>(x, weights, bias, out, rows, columns, width);
         }
         // Tile the fused projections across tokens. Keeping sixteen tokens per
         // CTA limits register pressure as the verification batch grows.
@@ -349,7 +362,10 @@ bool FastllmCudaTryNativeNvfp4Linear(const Data &input, Data &weight, const Data
     const half *b = bias.dims.empty() ? nullptr : static_cast<const half *>(weight.extraCudaHalfData[0]);
     const half *x = static_cast<const half *>(FastllmCudaPrepareInput(input));
     half *y = static_cast<half *>(FastllmCudaPrepareOutput(output));
-    if (M < 128 || !Prefill(x, weight, b, y, M, 0))
+    // A down projection can use a partially occupied 128-row tile. In the
+    // first half of the tile the remaining rows also fit the FP4 input residual.
+    const bool partialDownTile = M > 8 && M < 128 && K > N;
+    if ((!partialDownTile && M < 128) || !Prefill(x, weight, b, y, M, 0, partialDownTile && M <= 64))
         Fallback(x, weight, b, y, M);
     FastllmCudaFinishInput(input, const_cast<half *>(x));
     FastllmCudaFinishOutput(output, y);

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -86,23 +87,38 @@ int main() {
     std::vector<__nv_bfloat16> draft(x.size());
     for (size_t i = 0; i < x.size(); ++i) draft[i] = __float2bfloat16(__half2float(x[i]));
     Upload(draftInput, draft);
-    if (!FastllmCudaTryFp8DraftScores(draftInput, weight, bias, scores)) return 5;
-    std::vector<half> result(size_t(rows) * channels);
-    Check(cudaDeviceSynchronize());
-    Check(cudaMemcpy(result.data(), scores.cudaData, result.size() * sizeof(half), cudaMemcpyDeviceToHost));
-    double error = 0, signal = 0;
-    for (int row = 0; row < rows; ++row) {
-        for (int col = 0; col < channels; col += 257) {
-            double ref = 0;
-            for (int j = 0; j < k; ++j) ref += __bfloat162float(draft[row * k + j]) * float(w[col * k + j]);
-            ref *= weight.scales[col];
-            const float got = __half2float(result[size_t(row) * channels + col]);
-            if (!std::isfinite(got) || (!row && got != 0)) return 6;
-            error += (ref - got) * (ref - got);
-            signal += ref * ref;
+    for (int draftRows : {112, 257, rows}) {
+        if (draftRows < 256 && !FastllmCudaNativeFp8GraphScratchBytes(weight, draftRows)) continue;
+        draftInput.Resize({draftRows, k});
+        if (!FastllmCudaTryFp8DraftScores(draftInput, weight, bias, scores)) return 5;
+        std::vector<half> result(size_t(draftRows) * channels);
+        Check(cudaDeviceSynchronize());
+        Check(cudaMemcpy(result.data(), scores.cudaData, result.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        Data packet, fromPacket;
+        if (FastllmCudaTryPackFp8DraftInput(draftInput, weight, packet)) {
+            if (!FastllmCudaTryFp8DraftScoresFromPacket(packet, draftInput.dims, weight, bias, fromPacket)) return 8;
+            std::vector<half> shared(result.size());
+            Check(cudaMemcpy(shared.data(), fromPacket.cudaData, shared.size() * sizeof(half), cudaMemcpyDeviceToHost));
+            if (std::memcmp(result.data(), shared.data(), result.size() * sizeof(half))) return 9;
+            if (FastllmCudaTryFp8DraftScoresFromPacket(packet, {draftRows - 1, k}, weight, bias, fromPacket)) return 10;
+        } else if (draftRows < 256) {
+            return 11; // This row count can only reach the scaled FP8 draft path.
         }
+        double error = 0, signal = 0;
+        for (int row = 0; row < draftRows; ++row) {
+            for (int col = 0; col < channels; col += 257) {
+                double ref = 0;
+                for (int j = 0; j < k; ++j) ref += __bfloat162float(draft[row * k + j]) * float(w[col * k + j]);
+                ref *= weight.scales[col];
+                const float got = __half2float(result[size_t(row) * channels + col]);
+                if (!std::isfinite(got) || (!row && got != 0)) return 6;
+                error += (ref - got) * (ref - got);
+                signal += ref * ref;
+            }
+        }
+        const double relative = std::sqrt(error / signal);
+        std::printf("draft rows=%d relative L2 %.6f\n", draftRows, relative);
+        if (!(relative < .04)) return 7;
     }
-    const double relative = std::sqrt(error / signal);
-    std::printf("draft relative L2 %.6f\n", relative);
-    return relative < .04 ? 0 : 7;
+    return 0;
 }

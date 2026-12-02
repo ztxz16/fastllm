@@ -20,6 +20,10 @@ bool Fp8ScaledHalfSm120(const uint8_t *input, const uint8_t *weight, const float
                         half *output, int m, int n, int k, int device, int sms, cudaStream_t stream);
 bool Fp8ScaledLogitsSm120(const uint8_t *input, const uint8_t *weight, const float *xs, const float *ws,
                           float *logits, int m, int n, int k, int device, int sms, cudaStream_t stream);
+size_t Fp8DraftPacketBytes(int m, int n, int k);
+void PackFp8DraftInput(const __nv_bfloat16 *input, void *packet, int m, int k);
+bool Fp8DraftScoresFromPacket(const void *packet, const uint8_t *weight, const float *scales, half *out,
+                              int m, int n, int k);
 bool Fp8DraftScores(const __nv_bfloat16 *input, const uint8_t *weight, const float *scales, half *out,
                     int m, int n, int k, void *scratch, size_t bytes);
 size_t Fp8VerifyScratchBytes(int m, int n, int k, bool draft = false);

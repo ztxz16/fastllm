@@ -2,6 +2,10 @@
 #include "fastllm.h"
 namespace fastllm {
 bool FastllmCudaTryFp8DraftScores(const Data &input, Data &weight, const Data &bias, Data &scores);
+// The packet contains row-quantized FP8 activations and their FP32 scales.
+bool FastllmCudaTryPackFp8DraftInput(const Data &input, const Data &head, Data &packet);
+bool FastllmCudaTryFp8DraftScoresFromPacket(const Data &packet, const std::vector<int> &inputShape,
+                                           Data &weight, const Data &bias, Data &scores);
 bool FastllmCudaTryFp8VerifyLogits(const Data &input, Data &weight, const Data &bias, Data &logits);
 size_t FastllmCudaNativeFp8GraphScratchBytes(const Data &weight, int rows);
 // Optional activation-quantized prefill, with complete Linear fallback.

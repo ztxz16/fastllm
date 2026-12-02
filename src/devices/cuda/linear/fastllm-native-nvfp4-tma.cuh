@@ -8,7 +8,7 @@ namespace fastllm_native_prefill {
 int PrepareNvfp4NarrowProjection();
 void Nvfp4NarrowProjection(const uint8_t *codes, const uint8_t *scales, const uint8_t *weight,
                      const uint8_t *weightScales, const float *rowScales, const float *weightGlobal,
-                     half *output, int m, int n, int k, bool gate);
+                     half *output, int m, int n, int k, int mode);
 // This implementation is linked only in SM120-family builds. The runtime
 // image check also rejects GPUs not covered by the dedicated fatbin.
 bool Nvfp4TmaCanRun(int m, int n, int k, int mode);

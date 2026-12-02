@@ -42,7 +42,7 @@ template<bool Gate, int depth> __device__ __forceinline__ void Stage(uint8_t *sh
 
 template<bool Gate> static __global__ void Project(const uint8_t *codes, const uint8_t *scales, const uint8_t *weight,
                                const uint8_t *weightScales, const float *rowScales, const float *weightGlobal,
-                               half *output, int m, int n, int k) {
+                               half *output, int m, int n, int k, bool addResidual) {
     extern __shared__ __align__(16) uint8_t buffer[];
     constexpr int depth = Gate ? 256 : 512;
     const int column = blockIdx.x * (Gate ? columns / 2 : columns), warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -101,7 +101,7 @@ template<bool Gate> static __global__ void Project(const uint8_t *codes, const u
                     __hmul2(__h2div(value, __hadd2(__float2half2_rn(1.f), h2exp(__hneg2(value)))), up);
             } else {
                 auto *dst = reinterpret_cast<half2 *>(output + size_t(row) * n + col);
-                *dst = __hadd2(*dst, value);
+                *dst = addResidual ? __hadd2(*dst, value) : value;
             }
         }
     }

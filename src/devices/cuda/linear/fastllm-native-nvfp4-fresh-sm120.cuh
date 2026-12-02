@@ -1,16 +1,13 @@
 // SM120 NVFP4 fused prefill implementation. Native weights are consumed
 // directly: CTA TMA for codes, contiguous bulk copies for scales, warp-specialized
 // double buffering, and shared-memory staging for vectorized FP16 output.
-// Benchmarked shapes: gate/up N=34816 K=5120; residual down N=5120 K=17408.
+// Benchmarked shapes: gate/up N=34816 or 17408 K=5120; residual down N=5120 K=17408.
 // CUDA 13.1; no extra weight copy or persistent layout cache.
 // Logical M may be any positive number. A/GX/R/Y contain exactly M rows.
-// AS keeps the native 256-row-tiled layout (fresh_as_bytes reports capacity).
+// AS keeps the native 256-row-tiled layout.
 // Only valid AS rows are fetched; invalid shared rows are explicitly zeroed.
 #pragma once
-#include <algorithm>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -67,7 +64,7 @@ __device__ __forceinline__ void bulk(void *dst, const void *src, unsigned bytes,
                  "l"(src), "r"(bytes), "r"(smem(bar))
                  : "memory");
 }
-template <int BM, int BN, int WARPS, int STAGES, int MODE, bool TAIL>
+template <int BM, int BN, int MODE, bool TAIL>
 __device__ __forceinline__ void loadtile(uint8_t *shared, const Descriptors &desc, uint64_t *bar, int tile,
                                          int K, int N, int startM, int startN, uint8_t *asbase,
                                          const uint8_t *AS, const uint8_t *BS, int validRows) {
@@ -95,13 +92,12 @@ __device__ __forceinline__ void loadtile(uint8_t *shared, const Descriptors &des
         }
     }
 }
-template <int BM, int BN, int WARPS, int STAGES, int MODE, bool TAIL>
+template <int BM, int BN, int WARPS, int STAGES, int MODE, bool TAIL, int N = MODE == 1 ? 34816 : 5120>
 __global__ __launch_bounds__(WARPS * 32 + 128,
-                             1) void kernel(const __grid_constant__ Descriptors desc, const uint8_t *A,
-                                            const uint8_t *AS, const uint8_t *B, const uint8_t *BS,
-                                            const float *GX, const float *GW, const half *R, half *Y, int M,
-                                            int unusedN, int unusedK, int group) {
-    constexpr int N = MODE == 1 ? 34816 : 5120, K = MODE == 1 ? 5120 : 17408;
+                             1) void kernel(const __grid_constant__ Descriptors desc,
+                                            const uint8_t *AS, const uint8_t *BS, const float *GX,
+                                            const float *GW, const half *R, half *Y, int M) {
+    constexpr int K = MODE == 1 ? 5120 : 17408;
     // Each gate/up warp accumulates matching halves of both projections.
     // Four warp columns reduce the number of live weight fragments per warp.
     constexpr int warpColumns = MODE == 1 ? 4 : 2;
@@ -143,7 +139,7 @@ __global__ __launch_bounds__(WARPS * 32 + 128,
             for (int tile = 0; tile < K / 128; tile++) {
                 int stage = tile % STAGES;
                 wait(empty + stage, 1 ^ ((tile / STAGES) & 1));
-                loadtile<BM, BN, WARPS, STAGES, MODE, TAIL>(
+                loadtile<BM, BN, MODE, TAIL>(
                     shared + stage * STRIDE, desc, bars + stage, tile, K, N, startM, startN,
                     shared + ((tile / 2) % (STAGES / 2 + 1)) * STRIDE + (BM + BN) * 64, AS, BS, validRows);
             }
@@ -261,19 +257,19 @@ static constexpr int SharedBytes(int mode) {
     int outputBytes = bm * ((mode == 1 ? bn / 2 : bn) + 8) * 2;
     return (inputBytes > outputBytes ? inputBytes : outputBytes) + stages * 16;
 }
-static const void *Function(int mode, bool tail) {
+static const void *Function(int mode, bool tail, int n) {
+    if (mode == 1 && n == 17408)
+        return tail ? (const void *)kernel<256, 128, 8, 2, 1, true, 17408>
+                    : (const void *)kernel<256, 128, 8, 2, 1, false, 17408>;
     if (mode == 1)
         return tail ? (const void *)kernel<256, 128, 8, 2, 1, true>
                     : (const void *)kernel<256, 128, 8, 2, 1, false>;
     return tail ? (const void *)kernel<256, 128, 8, 2, 2, true>
                 : (const void *)kernel<256, 128, 8, 2, 2, false>;
 }
-static bool CanRun(int m, int n, int k, int mode, bool allowSetup = true) {
-    const char *flag = std::getenv("FASTLLM_CUDA_NATIVE_NVFP4_FRESH");
-    if (flag && (!std::strcmp(flag, "0") || !std::strcmp(flag, "false")))
-        return false;
+static bool CanRun(int m, int n, int k, int mode, bool allowSetup) {
     if (m < 256 || m > 4096 ||
-        !((mode == 1 && n == 34816 && k == 5120) || (mode == 2 && n == 5120 && k == 17408)))
+        !((mode == 1 && (n == 34816 || n == 17408) && k == 5120) || (mode == 2 && n == 5120 && k == 17408)))
         return false;
     int device = 0, major = 0, minor = 0;
     if (cudaGetDevice(&device) != cudaSuccess ||
@@ -281,32 +277,30 @@ static bool CanRun(int m, int n, int k, int mode, bool allowSetup = true) {
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
         major != 12 || minor != 0)
         return false;
-    static thread_local std::map<int, bool> ready;
-    auto it = ready.find(device);
+    static thread_local std::map<std::pair<int, int>, bool> ready;
+    const auto key = std::make_pair(device, n);
+    auto it = ready.find(key);
     if (it != ready.end())
         return it->second;
     if (!allowSetup) return false;
     int shared = 0;
     bool valid =
         cudaDeviceGetAttribute(&shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess;
-    for (int md : {1, 2})
-        for (bool tail : {false, true}) {
-            cudaFuncAttributes attr{};
-            auto fn = Function(md, tail);
-            valid = valid && shared >= SharedBytes(md) && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
-                    attr.binaryVersion >= 120 && attr.maxThreadsPerBlock >= 384 &&
-                    cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SharedBytes(md)) ==
-                        cudaSuccess;
-        }
+    for (bool tail : {false, true}) {
+        cudaFuncAttributes attr{};
+        auto fn = Function(mode, tail, n);
+        valid = valid && shared >= SharedBytes(mode) && cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
+                attr.binaryVersion >= 120 && attr.maxThreadsPerBlock >= 384 &&
+                cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, SharedBytes(mode)) ==
+                    cudaSuccess;
+    }
     if (!valid)
         cudaGetLastError();
-    ready.emplace(device, valid);
+    ready.emplace(key, valid);
     return valid;
 }
 static bool Run(const uint8_t *x, const uint8_t *xs, const uint8_t *w, const uint8_t *ws, const float *gx,
                 const float *gw, half *y, int m, int n, int k, int mode) {
-    if (!CanRun(m, n, k, mode))
-        return false;
     Descriptors desc{};
     auto encode = [mode](CUtensorMap *d, const void *p, int width, int height, int rows) {
         uint64_t shape[] = {uint64_t(width), uint64_t(height)}, strides[] = {uint64_t(width)};
@@ -320,9 +314,8 @@ static bool Run(const uint8_t *x, const uint8_t *xs, const uint8_t *w, const uin
     if (!encode(&desc.a, x, k / 2, m, 256) || !encode(&desc.b, w, k / 2, n, mode == 1 ? 64 : 128))
         return false;
     const half *residual = mode == 2 ? y : nullptr;
-    int group = 1;
-    void *args[] = {&desc, &x, &xs, &w, &ws, &gx, &gw, &residual, &y, &m, &n, &k, &group};
-    auto error = cudaLaunchKernel(Function(mode, m % 256 != 0), dim3(1 + (m - 1) / 256, n / 128), dim3(384),
+    void *args[] = {&desc, &xs, &ws, &gx, &gw, &residual, &y, &m};
+    auto error = cudaLaunchKernel(Function(mode, m % 256 != 0, n), dim3(1 + (m - 1) / 256, n / 128), dim3(384),
                                   args, SharedBytes(mode), cudaStreamPerThread);
     if (error != cudaSuccess)
         throw std::runtime_error(std::string("NVFP4 fresh launch: ") + cudaGetErrorString(error));
