@@ -480,11 +480,11 @@ def _resolve_dense_qwen35(args, base, explicit, metadata, tensors, model, info, 
                  "threads", "atype", "kv_cache_dtype", "max_context_length", "tokens",
                  "max_batch", "cuda_embedding", "mtp", "speculative_algorithm"):
         setattr(args, name, getattr(trial, name))
-    # Batched Qwen3.5 MTP verification graph capture can access invalid CUDA
-    # memory at batch 4. Keep speculative decoding and the regular decode
-    # graph, while using the verified eager path for batched verification.
+    # Dense native MTP prepares the verification workspace on every rank.
+    # Preserve the previous policy for other speculative implementations.
     verify_graph_env = "FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH"
-    if trial.mtp > 0 and trial.max_batch > 1 and verify_graph_env not in os.environ:
+    native_mtp = not loop_model and (trial.speculative_algorithm or "mtp").lower() == "mtp"
+    if not native_mtp and trial.mtp > 0 and trial.max_batch > 1 and verify_graph_env not in os.environ:
         os.environ[verify_graph_env] = "0"
     result["automatic"] = {"policy": "sensenova-loop-single-cuda" if loop_model else "qwen35-longest-context-pure-cuda-tp",
                            "mtp": trial.mtp, "cuda_embedding": trial.cuda_embedding,

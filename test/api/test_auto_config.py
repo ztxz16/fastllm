@@ -696,12 +696,12 @@ class AutoConfigTest(unittest.TestCase):
                 result = auto.resolve(a, gpu.__getitem__, hardware=self.hardware,
                                       ram={'total': 256 * GiB, 'available': 256 * GiB},
                                       use_numa=True)
-                self.assertEqual(os.environ['FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH'], '0')
+                self.assertNotIn('FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH', os.environ)
             self.assertEqual((a.tp, a.max_batch, a.max_context_length, a.tokens, a.mtp),
                              ('cuda:0,1', 4, 262144, 1048576, 5))
             self.assertTrue(a.cuda_embedding)
             self.assertEqual(result['mode'], 'tp')
-            self.assertFalse(result['automatic']['mtp_verify_cuda_graph'])
+            self.assertTrue(result['automatic']['mtp_verify_cuda_graph'])
 
             opt_out = self.args('--mtp', '0', '--max_batch', '2', '--max_context_length', '65536')
             opt_out.path = directory
@@ -719,9 +719,10 @@ class AutoConfigTest(unittest.TestCase):
             smaller = {d: {'total': 44 * GiB, 'free': 44 * GiB} for d in (0, 1)}
             with patch.object(memory, 'model_inputs', return_value=(metadata, [], geometry)), \
                     patch.object(memory, 'weight_costs', return_value=costs), \
-                    patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
-                auto.resolve(constrained, smaller.__getitem__, hardware=self.hardware,
-                             ram={'total': 256 * GiB, 'available': 256 * GiB}, use_numa=True)
+                    patch.dict(os.environ, {'FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH': '0'}, clear=True), redirect_stdout(io.StringIO()):
+                fallback = auto.resolve(constrained, smaller.__getitem__, hardware=self.hardware,
+                                        ram={'total': 256 * GiB, 'available': 256 * GiB}, use_numa=True)
+            self.assertFalse(fallback['automatic']['mtp_verify_cuda_graph'])
             self.assertTrue(4096 <= constrained.max_context_length < 262144)
             self.assertEqual(constrained.tokens, 4 * constrained.max_context_length)
 
