@@ -14,8 +14,15 @@ struct Candidates {
     unsigned keys[2 * kTopK];
     int positions[2 * kTopK];
 };
+static_assert(sizeof(SortStorage) >= Buckets * sizeof(unsigned), "Histogram must fit in SortStorage");
 constexpr size_t SharedBytes = sizeof(Candidates) + sizeof(SortStorage);
 static_assert(SharedBytes >= naive_indexer_sortpack::SortBytes<256, 5, true, false>());
+
+__noinline__ __device__ void OrderedTopKFallback(const Row &row) {
+    SelectRow(row);
+    __syncthreads();
+    naive_indexer_sortpack::SortRow<256, 5, true, false>(row);
+}
 
 __device__ __forceinline__ void WriteSortedRun(const Candidates &candidates, int start, int count, int keep,
                                                 int bits, SortStorage &sort, int *output) {
@@ -36,9 +43,10 @@ __device__ void OrderedTopKRow(const Row &row) {
     extern __shared__ __align__(16) unsigned char shared_storage[];
     auto &candidates = *reinterpret_cast<Candidates *>(shared_storage);
     auto &sort = *reinterpret_cast<SortStorage *>(shared_storage + sizeof(Candidates));
+    auto *hist = reinterpret_cast<unsigned *>(shared_storage + sizeof(Candidates));
     using Scan = cub::BlockScan<unsigned, Threads>;
     __shared__ typename Scan::TempStorage scan;
-    __shared__ unsigned hist[Buckets], maximum;
+    __shared__ unsigned maximum;
     __shared__ int cutoff, higher, boundary;
     if (!t) maximum = 0;
     for (int i = t; i < Buckets; i += Threads) hist[i] = 0;
@@ -78,9 +86,7 @@ __device__ void OrderedTopKRow(const Row &row) {
     }
     __syncthreads();
     if (boundary > kTopK) {
-        SelectRow(row);
-        __syncthreads();
-        naive_indexer_sortpack::SortRow<256, 5, true, false>(row);
+        OrderedTopKFallback(row);
         return;
     }
 

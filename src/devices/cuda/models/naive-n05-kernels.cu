@@ -8227,10 +8227,12 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
         }
         VerifyIndexerLengths<<<size, 32>>>(lengths, (int *)liveKeys.cudaData);
     }
-    FastllmCudaNaivePrepareVerifyIndexerScratch(count, capacity, fp8Query, scratch);
+    const int scoreStride = !dynamic ? std::min(naive_topk::kMaxKeys, (capacity + 15) & ~15) : capacity;
+    FastllmCudaNaivePrepareVerifyIndexerScratch(count, scoreStride, fp8Query, scratch);
 #if defined(FASTLLM_NAIVE_DSA_MMA) && defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) && CUDART_VERSION >= 12040
     // Build scoring and selection descriptors directly in uniform verification batches.
-    if (contextRanks == 1 && contextRank == 0 && !sharded && !directWidth && fp8Query && count > 128 &&
+    if (contextRanks == 1 && contextRank == 0 && !sharded && !directWidth && fp8Query &&
+        (count > 128 || (!dynamic && count >= 32)) &&
         capacity > naive_topk::kTopK && capacity <= naive_topk::kMaxKeys &&
         FastllmCudaRuntimeArch() == 90 && FastllmCudaFlashInferDataTypeSupported(BFLOAT16) &&
         liveKeys.dataType == INT32 && liveKeys.cudaData &&
@@ -8283,7 +8285,7 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
                     const int off = item.offset + r;
                     BF16 *const qPtr = qScratch + (size_t)off * 2048;
                     float *const scPtr = sScratch + (size_t)off * 16;
-                    unsigned *const scoresPtr = scScratch + (size_t)off * capacity;
+                    unsigned *const scoresPtr = scScratch + (size_t)off * scoreStride;
                     naive_topk::Workspace *const wsPtr = wsScratch + off;
                     int *const idxPtr = idxBase + (size_t)r * naive_topk::kTopK;
                     wg.query[r] = qPtr;
@@ -8333,7 +8335,7 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
             };
             view(v.indexQuery, scratch.indexQuery, (size_t)offset * 2048, {16, 128});
             view(v.indexScale, scratch.indexScale, (size_t)offset * 16, {16});
-            view(v.indexScores, scratch.indexScores, (size_t)offset * capacity, {limit(item)});
+            view(v.indexScores, scratch.indexScores, (size_t)offset * scoreStride, {limit(item)});
             view(v.topk, scratch.topk, (size_t)offset * words, {words});
             view(indices[offset], *item.indices, (size_t)row * naive_topk::kTopK, {1, naive_topk::kTopK});
             rows.push_back({item.key, &v, &indices[offset], offset, limit(item), item.cache});
@@ -8525,7 +8527,7 @@ template <class Kernel> bool BulkKernelSupported(Kernel kernel, size_t shared, i
 // retains the original QK/PV reduction order and global softmax tree.
 bool PrefetchDSAAttention(const fastllm::Data &query, const float *bias,
         const std::vector<FastllmNaiveDSARow> &rows, int heads, int kvHeads,
-        fastllm::Data &output) {
+        fastllm::Data &output, bool allowOnlineFlash = false) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     namespace bulk = pipeline_bulk;
     // Each 16-head CTA stays inside one KV group. Count independent groups
@@ -8569,7 +8571,7 @@ bool PrefetchDSAAttention(const fastllm::Data &query, const float *bias,
             }
             return true;
         };
-        if (rows.size() > 128 && launch(bulk::DecodeFlashFP8<bulk::MaxBatchLimit>, 128,
+        if ((allowOnlineFlash || rows.size() > 128) && launch(bulk::DecodeFlashFP8<bulk::MaxBatchLimit>, 128,
                                         sizeof(bulk::FlashFP8Storage))) return true;
         if (launch(bulk::DecodeCompactFP8<2048, bulk::MaxBatchLimit>, 256,
                    sizeof(bulk::CompactFP8Storage<2048>))) return true;
@@ -9152,6 +9154,28 @@ bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::
         CheckLaunch();
         *packed = target;
         return true;
+    }
+#endif
+#if defined(FASTLLM_NAIVE_DSA_MMA) && !defined(USE_ROCM)
+    if (!target.values && FastllmCudaRuntimeArch() == 90 &&
+        rows.size() >= 32 && kvHeads > 0 && heads > 0 && heads % kvHeads == 0 && (heads / kvHeads) % 16 == 0 &&
+        rows.size() * kvHeads >= 64 && dim == 192 && valueDim == 128 &&
+        query.dataType == fastllm::BFLOAT16 && query.cudaData &&
+        query.Count(0) == rows.size() * heads * dim &&
+        (sink.dims.empty() || (sink.dataType == fastllm::FLOAT32 && sink.cudaData && sink.Count(0) == size_t(heads))) &&
+        std::all_of(rows.begin(), rows.end(), [&](const auto &r) {
+            return r.fp8 && !r.fp4 && r.key && r.value && r.capacity >= 0 &&
+                (r.indices ? r.selectedCount > 0 && r.selectedCount <= 2048 : r.capacity <= 2048) &&
+                r.keyStride >= kvHeads * dim && r.keyStride % 16 == 0 &&
+                !((uintptr_t(r.key) | uintptr_t(r.value)) & 15) &&
+                (!(r.keyPages || r.valuePages) || r.pageLen > 0);
+        })) {
+        Output(output, fastllm::BFLOAT16, {1, (int)rows.size(), heads * valueDim});
+        const auto *bias = sink.dims.empty() ? nullptr : static_cast<const float *>(sink.cudaData);
+        if (PrefetchDSAAttention(query, bias, rows, heads, kvHeads, output, true)) {
+            CheckLaunch();
+            return true;
+        }
     }
 #endif
 #ifdef FASTLLM_NAIVE_BLACKWELL_DECODE

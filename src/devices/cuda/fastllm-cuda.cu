@@ -879,13 +879,7 @@ bool FastllmCudaFlashInferDataTypeSupported(fastllm::DataType dataType) {
         return false;
     }
 
-    int dev = 0, major = 0, minor = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-        return false;
-    }
-    return major * 10 + minor >= 80;
+    return FastllmCudaRuntimeArch() >= 80;
 }
 
 void DeviceSync() {
