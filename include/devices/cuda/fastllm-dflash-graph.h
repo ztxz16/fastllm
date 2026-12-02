@@ -11,6 +11,9 @@ bool FastllmCudaDFlashSampleProposal(float *logits, const float *temperatures,
         int *outputTokenIds, int *acceptedDraftTokens, int batch, int draftTokens,
         int selectorTopK, int vocabSize, bool deviceProposal, bool consumeLogits);
 
+// Gather an already rounded verification head from a local or peer device.
+void FastllmCudaDFlashGatherHalfShard(const void *source, float *destination,
+                                     int rows, int columns, int vocab);
 // Both partials must be ready on the current stream and peer access enabled.
 bool FastllmCudaDFlashReducePeer(const fastllm::Data &local, const fastllm::Data &peer,
                                 fastllm::Data &output);

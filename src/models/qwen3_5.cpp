@@ -3859,6 +3859,7 @@ namespace fastllm {
             Data logits;
             Data headLogits;
             Data *sharedHead = nullptr, *sharedLogits = nullptr;
+            bool hasNativeHalfLogits = false;
             std::vector<int> logitsShape;
             Data &HeadOutput() { return sharedHead ? *sharedHead : headLogits; }
             Data &LogitsOutput() { return sharedLogits ? *sharedLogits : logits; }
@@ -7607,6 +7608,45 @@ namespace fastllm {
                     8ULL * 1024ULL * 1024ULL}) {
                 FastllmCudaMallocBigBuffer(bytes);
             }
+        }
+
+        static bool Qwen35GatherNativeVerifyHeads(
+                const std::vector<int> &devices, const DivisionScheme &scheme,
+                const Qwen35MtpVerifyGraphState &graph, const std::vector<Data> &logits,
+                int rows, int vocab, Data &out) {
+            const auto &states = graph.deviceStates;
+            if (devices.size() < 2 || states.size() != devices.size() ||
+                logits.size() != devices.size() || rows < 1) return false;
+            int end = 0;
+            for (size_t r = 0; r < devices.size(); ++r) {
+                const auto shard = scheme.find(devices[r]);
+                if (!states[r]->hasNativeHalfLogits || shard == scheme.end() ||
+                    shard->second.size() != 1) return false;
+                const auto &range = shard->second.front();
+                const int width = range.second - range.first;
+                const auto &head = states[r]->HeadOutput();
+                if (range.first != end || width <= 0 || range.second > vocab ||
+                    logits[r].dims.empty() || logits[r].dims.back() != width ||
+                    logits[r].Count(0) != uint64_t(rows) * width || !head.cudaData ||
+                    head.dataType != FLOAT16 || head.expansionSize < uint64_t(rows) * width) return false;
+                end = range.second;
+            }
+            if (end != vocab || !FastllmCudaPeerAccessInit(devices)) return false;
+            FastllmCudaSetDevice(devices.front());
+            Qwen3CudaPrepareLocalOutput(out, devices.front());
+            out.dataType = FLOAT32;
+            out.UpdateUnitSize();
+            out.Resize({rows, vocab});
+            out.Allocate(false);
+            for (size_t r = 0; r < devices.size(); ++r) {
+                // Eager warmup synchronizes all producers. Replays publish an event
+                // on each rank's worker stream before the root may read its shard.
+                if (r) FastllmCudaCurrentThreadStreamWaitEvent(states[r]->completionEvent);
+                const auto range = scheme.at(devices[r]).front();
+                FastllmCudaDFlashGatherHalfShard(states[r]->HeadOutput().cudaData,
+                    static_cast<float *>(out.cudaData) + range.first, rows, range.second - range.first, vocab);
+            }
+            return true;
         }
 
         static void Qwen35GatherShardLogitsToRootCuda(
@@ -16145,12 +16185,15 @@ namespace fastllm {
             wroteLogits = (!tensorParallel && FastllmCudaTryGGUFRoundedLogits(*headInput, headWeight, headBias, logits)) ||
                           FastllmCudaTryFp8VerifyLogits(*headInput, headWeight, headBias, logits);
 #endif
+        if (mtpVerifyGraphDeviceState) mtpVerifyGraphDeviceState->hasNativeHalfLogits = false;
         if (!wroteLogits) {
             // Capture both allocations when the head and sampler use different dtypes.
             Data &headOutput = mtpVerifyGraphDeviceState ? mtpVerifyGraphDeviceState->HeadOutput() : logits;
             Qwen3CudaLinear(cudaRunner, *headInput, headWeight, headBias, headOutput);
-            if (mtpVerifyGraphDeviceState) Qwen3CudaConvertToDataType(cudaRunner, headOutput, logits, DataType::FLOAT32);
-            else if (!preserveNativeLogits) Qwen3CudaToDataType(cudaRunner, logits, DataType::FLOAT32);
+            if (mtpVerifyGraphDeviceState) {
+                Qwen3CudaConvertToDataType(cudaRunner, headOutput, logits, DataType::FLOAT32);
+                mtpVerifyGraphDeviceState->hasNativeHalfLogits = headOutput.dataType == FLOAT16;
+            } else if (!preserveNativeLogits) Qwen3CudaToDataType(cudaRunner, logits, DataType::FLOAT32);
         }
         mtpWorkerProfileSyncMark(mtpWorkerProfileHeadUs);
         mtpWorkerProfileRecord();
@@ -17235,6 +17278,7 @@ namespace fastllm {
             activeGpuTokenHandoff->launchActive;
         std::vector<std::exception_ptr> errors(devices.size());
         std::vector<Data> localLogits(devices.size());
+        const Qwen35MtpVerifyGraphState *publishedVerifyGraph = nullptr;
         bool mtpVerifyGraphHandled = false;
         bool homogeneousVerifyLength = !seqLens.empty();
         for (int len : seqLens) {
@@ -17443,6 +17487,7 @@ namespace fastllm {
                 }
 
                 auto publishGraphOutputs = [&]() {
+                    publishedVerifyGraph = &graphState;
                     for (int r = 0; r < (int)devices.size(); ++r) {
                         auto &state = *graphState.deviceStates[r];
                         if (indirectLinear && !state.logitsShape.empty())
@@ -18225,9 +18270,13 @@ namespace fastllm {
                 if (singleDeviceHasFullVocabLogits()) {
                     sampleLogits = &localLogits[0];
                 } else {
-                    Qwen35GatherShardLogitsToRootCuda(devices[0], devices, *lmHeadScheme,
-                                                      localLogits, logitRows, vocabSize,
-                                                      fullCudaLogits);
+                    const bool sampledProposal = !allRowsSimpleGreedy &&
+                        (speculativeDFlashSamplingContext || !speculativeDFlashSamplingContexts.empty());
+                    if (!sampledProposal || !publishedVerifyGraph || !Qwen35GatherNativeVerifyHeads(devices,
+                            *lmHeadScheme, *publishedVerifyGraph, localLogits, logitRows, vocabSize, fullCudaLogits)) {
+                        Qwen35GatherShardLogitsToRootCuda(devices[0], devices, *lmHeadScheme,
+                                                          localLogits, logitRows, vocabSize, fullCudaLogits);
+                    }
                     sampleLogits = &fullCudaLogits;
                 }
                 resetMtpLogitsOfEos(sampleLogits);

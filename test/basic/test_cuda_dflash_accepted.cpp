@@ -27,6 +27,31 @@ static std::vector<uint16_t> read16(const Data &data, size_t count) {
     return host;
 }
 
+static void checkHalfShardGather(int columns, int offset, int padding) {
+    const int rows = 1 + 65535 / columns, count = rows * columns;
+    const int stride = offset + columns + padding;
+    std::vector<uint16_t> bits(count);
+    for (int i = 0; i < count; ++i) bits[i] = uint16_t(i);
+    std::vector<float> expected(count), actual(rows * stride, 12345.5f);
+    Data source(FLOAT16, {count}), reference(FLOAT32, {count}), packed(FLOAT32, {rows, stride});
+    upload(source, bits.data(), count * sizeof(uint16_t));
+    upload(reference, expected.data(), count * sizeof(float));
+    upload(packed, actual.data(), actual.size() * sizeof(float));
+    require(FastllmHalfToFloat(source.cudaData, reference.cudaData, count), "reference FP16 promotion failed");
+    FastllmCudaDFlashGatherHalfShard(source.cudaData, static_cast<float *>(packed.cudaData) + offset,
+                                    rows, columns, stride);
+    ForceDeviceSync();
+    FastllmCudaCopyFromDeviceToHost(expected.data(), reference.cudaData, count * sizeof(float));
+    FastllmCudaCopyFromDeviceToHost(actual.data(), packed.cudaData, actual.size() * sizeof(float));
+    for (int r = 0; r < rows; ++r) {
+        const float *row = actual.data() + r * stride;
+        require(std::memcmp(row + offset, expected.data() + r * columns, columns * sizeof(float)) == 0,
+                "gather changed FP16 promotion");
+        for (int c = 0; c < stride; ++c)
+            if (c < offset || c >= offset + columns) require(row[c] == 12345.5f, "gather overwrote adjacent shard");
+    }
+}
+
 static void checkPeerReduction() {
     if (FastllmCudaGetDeviceCount() < 2 || FastllmCudaRuntimeArch() < 80 ||
         !FastllmCudaPeerAccessInit({0, 1})) return;
@@ -143,6 +168,8 @@ static void checkDeviceProposals(int vocab, float topP) {
 int main() {
     if (FastllmCudaGetDeviceCount() == 0) return 77;
     FastllmCudaSetDevice(0);
+    checkHalfShardGather(1024, 8, 0);
+    checkHalfShardGather(1027, 1, 3);
     checkPeerReduction();
     checkDeviceProposals(1024, 1.f);
     checkDeviceProposals(65536, .95f); // Multi-CTA in-place softmax and top-p scratch reuse.

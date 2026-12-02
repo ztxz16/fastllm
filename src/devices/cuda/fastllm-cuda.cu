@@ -19659,6 +19659,33 @@ cudaError_t DFlashRenormTopP(float *probs, float *thresholds, int rows,
         int vocab, void *scratch, size_t bytes, cudaStream_t stream);
 }
 
+// The producer also promotes these FP16 values for its local FP32 logits.
+// Reading the original bits across PCIe preserves that promotion exactly.
+static __global__ void DFlashGatherHalfShard(const half *src, float *dst, int rows, int cols, int stride) {
+    for (int row = blockIdx.y; row < rows; row += gridDim.y) {
+        const size_t col = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+        if (col >= cols) return;
+        const half *in = src + size_t(row) * cols + col;
+        float *out = dst + size_t(row) * stride + col;
+        if (col + 8 <= cols && !((uintptr_t(in) | uintptr_t(out)) & 15)) {
+            union { uint4 packed; half2 pairs[4]; } values;
+            values.packed = *reinterpret_cast<const uint4 *>(in);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                reinterpret_cast<float2 *>(out)[j] = __half22float2(values.pairs[j]);
+        } else {
+            for (int j = 0; j < 8 && col + j < cols; ++j) out[j] = __half2float(in[j]);
+        }
+    }
+}
+
+void FastllmCudaDFlashGatherHalfShard(const void *source, float *destination,
+                                     int rows, int columns, int vocab) {
+    DFlashGatherHalfShard<<<dim3(1 + (columns - 1) / 1024, std::min(rows, 65535)), 128, 0, cudaStreamPerThread>>>(
+        static_cast<const half *>(source), destination, rows, columns, vocab);
+    checkCudaErrors("DFlash verification head gather", cudaGetLastError());
+}
+
 static bool DFlashSampleTile(
         float *logits, const float *temperatures, const int *topKArr, const float *topPArr,
         const int *draftTokenIds, const int *draftCandidateIds, const float *draftCandidateProbs,
@@ -27472,18 +27499,39 @@ static __global__ void RestoreGdnGroup(FastllmDFlashRestoreGroup group) {
 // prepare launch also restores the independent four-token convolution state.
 static __global__ void PrepareRestoreGdnGroup(FastllmDFlashRestoreGroup group, float *scratch,
                                               size_t stride, size_t qkSize) {
-    const auto &r = group.rows[blockIdx.z];
-    if (blockIdx.y == r.seqLen) {
-        const int n = 4 * (2 * r.keyHeads + r.valueHeads) * 128;
-        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-            RestoreConvElement((half*)r.key, (const half*)r.initialKey, (const half*)r.input,
-                               r.inputStride, r.accepted, i);
-    } else if (blockIdx.y < r.accepted) {
-        float *row = scratch + blockIdx.z * stride;
+    const auto &r = group.rows[blockIdx.y];
+    const int prepareTiles = r.seqLen * r.keyHeads;
+    if (blockIdx.x < prepareTiles) {
+        const int token = blockIdx.x / r.keyHeads;
+        if (token >= r.accepted) return;
+        float *row = scratch + blockIdx.y * stride;
         FastllmGdnPrepareRow128((const half*)r.conv, (const half*)r.ba, r.norm, r.aLog, r.dtBias,
                                row, row + qkSize, r.seqLen, r.keyHeads, r.valueHeads, 128, r.eps,
-                               true, blockIdx.x, blockIdx.y, 0);
+                               true, blockIdx.x % r.keyHeads, token, 0);
+        return;
     }
+    // One lane owns a channel's four history entries. Adjacent lanes read
+    // adjacent channels of each accepted input token, then store one vector.
+    const int ch = (blockIdx.x - prepareTiles) * blockDim.x + threadIdx.x;
+    if (ch >= (2 * r.keyHeads + r.valueHeads) * 128) return;
+    const auto *input = static_cast<const half *>(r.input);
+    const auto *initial = static_cast<const half *>(r.initialKey) + 4 * ch;
+    auto *dest = static_cast<half *>(r.key) + 4 * ch;
+    if (uintptr_t(dest) & (alignof(ushort4) - 1)) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            RestoreConvElement(static_cast<half *>(r.key), static_cast<const half *>(r.initialKey),
+                               input, r.inputStride, r.accepted, 4 * ch + j);
+        return;
+    }
+    ushort4 history;
+    auto *bits = reinterpret_cast<unsigned short *>(&history);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = r.accepted + j - 4;
+        bits[j] = __half_as_ushort(t < 0 ? initial[t + 4] : input[size_t(t) * r.inputStride + ch]);
+    }
+    *reinterpret_cast<ushort4 *>(dest) = history;
 }
 
 static __global__ void RestorePreparedGdnGroup(FastllmDFlashRestoreGroup group, const float *scratch,
@@ -27514,7 +27562,9 @@ void FastllmCudaFlushDFlashRestore(FastllmDFlashRestoreGroup &group) {
         const size_t qkSize = size_t(steps) * first.keyHeads * 2 * VerifyKeyWidth;
         const size_t stride = qkSize + size_t(steps) * heads * 2;
         if (auto *scratch = FastllmGdnSequencePrepareScratch(FastllmCudaGetDevice(), group.capacity * stride)) {
-            PrepareRestoreGdnGroup<<<dim3(first.keyHeads, steps + 1, group.count), 64>>>(group, scratch, stride, qkSize);
+            const int channels = (2 * first.keyHeads + heads) * 128;
+            const int tiles = first.keyHeads * steps + (channels + 63) / 64;
+            PrepareRestoreGdnGroup<<<dim3(tiles, group.count), 64>>>(group, scratch, stride, qkSize);
             RestorePreparedGdnGroup<<<dim3(128 / VerifyTileRows, heads, group.count), VerifyThreads>>>(
                 group, scratch, stride, qkSize);
             checkCudaErrors("Error restoring grouped DFlash state tiles.", cudaGetLastError());
