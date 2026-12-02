@@ -148,13 +148,13 @@ namespace fastllm {
         }
     };
 
-    // Only the native scheduling loop knows how to consume a deferred proposal.
-    // Direct callers of the same forward entry continue to receive all IDs.
-    static thread_local const Qwen3_5Model *qwen35ReadbackScheduler = nullptr;
-    struct Qwen35DFlashReadbackScope {
-        const Qwen3_5Model *previous = qwen35ReadbackScheduler;
-        explicit Qwen35DFlashReadbackScope(const Qwen3_5Model *model) { qwen35ReadbackScheduler = model; }
-        ~Qwen35DFlashReadbackScope() { qwen35ReadbackScheduler = previous; }
+    // The scheduler consumes each verification before starting another shape.
+    // Direct forward calls keep private graph scratch and immediate token readback.
+    static thread_local const Qwen3_5Model *qwen35SpeculativeScheduler = nullptr;
+    struct Qwen35SpeculativeSchedulerScope {
+        const Qwen3_5Model *previous = qwen35SpeculativeScheduler;
+        explicit Qwen35SpeculativeSchedulerScope(const Qwen3_5Model *model) { qwen35SpeculativeScheduler = model; }
+        ~Qwen35SpeculativeSchedulerScope() { qwen35SpeculativeScheduler = previous; }
     };
 
     struct Qwen35VisionTPState {
@@ -10763,6 +10763,20 @@ namespace fastllm {
 #endif
     }
 
+    int Qwen3_5Model::MtpVerifyGraphRowCapacity() const {
+        return speculativeCaptureDFlashHiddenStates ? dflashCheckpointBlockSize :
+            std::min(Qwen35MtpDraftsPerStep() + 1, QWEN35_MTP_FAST_SEQ_MAX);
+    }
+
+    bool Qwen3_5Model::CanUseNativeMtpVerifyGraph() const {
+#ifdef USE_CUDA
+        return !kvMemConfig.enabled && num_experts == 0 && Qwen35CudaGraphEnabled() &&
+               Qwen35MtpVerifyCudaGraphEnabled();
+#else
+        return false;
+#endif
+    }
+
     bool Qwen3_5Model::CanUseQwen35MTPBatchForward(int draftsPerStep) const {
 #ifndef USE_CUDA
         (void)draftsPerStep;
@@ -13922,7 +13936,7 @@ namespace fastllm {
                 }
                 if (liveTable) {
                     const int capacityBatch = std::max(batch, maxBatch);
-                    const int rows = std::max(seqlen / batch, dflashCheckpointBlockSize);
+                    const int rows = std::max(seqlen / batch, MtpVerifyGraphRowCapacity());
                     auto reserve = [&](Data &tensor, int channels) {
                         if (tensor.expansionSize >= uint64_t(capacityBatch) * rows * channels) return;
                         // These activations live through rejection recovery. Exact storage
@@ -17290,6 +17304,8 @@ namespace fastllm {
             speculativeCaptureDFlashHiddenStates &&
             (Qwen35DFlashBatchVerifyCudaGraphEnabled(batch, maxBatch) ||
              (tensorParallel && batch == 1 && speculativeCaptureLinearReplay && Qwen35CudaGraphEnabled()));
+        const bool indirectLinear = speculativeCaptureLinearReplay &&
+            (!speculativeCaptureDFlashHiddenStates || dflashBatchVerifyGraph);
         bool mtpVerifyGraphEligible =
             !kvMemConfig.enabled &&
             (Qwen35CudaGraphEnabled() || dflashBatchVerifyGraph) &&
@@ -17300,8 +17316,7 @@ namespace fastllm {
               !Qwen35DFlashExactVerifyEnabled())) &&
             speculativeCollectAllLogits &&
             speculativeCaptureFirstTokenLinearState &&
-            (speculativeLinearStateCaptureSlots > 0 ||
-             (dflashBatchVerifyGraph && speculativeCaptureLinearReplay)) &&
+            (speculativeLinearStateCaptureSlots > 0 || indirectLinear) &&
             !speculativeCacheOnlyForward &&
             precomputedHiddenStates == nullptr &&
             !pipelineGpuTokenHandoff &&
@@ -17337,7 +17352,7 @@ namespace fastllm {
                         "Qwen3.5 failed to prepare dynamic MTP graph paged metadata.\n");
                 }
 
-                const bool indirectLinear = dflashBatchVerifyGraph && speculativeCaptureLinearReplay;
+                const int verifyRows = MtpVerifyGraphRowCapacity();
                 for (int r = 0; indirectLinear && r < (int)devices.size(); ++r) {
                     const int device = devices[r];
                     FastllmCudaSetDevice(device);
@@ -17347,12 +17362,12 @@ namespace fastllm {
                     const int channels = tensorParallel ? lmHead.multiDeviceDatas.at(device)->dims[0] : lmHead.dims[0];
                     // The scheduler consumes this round's target distribution before
                     // the next verification. Exact-shape graphs can share both heads.
-                    if (maxBatch >= batch && seqLens[0] <= dflashCheckpointBlockSize) {
+                    if (maxBatch >= batch && seqLens[0] <= verifyRows) {
                         auto reserveOutput = [&](Data &tensor, DataType type) {
                             if (!tensor.cudaData) {
                                 Qwen3CudaPrepareLocalOutput(tensor, device);
                                 tensor.dataType = type;
-                                tensor.Resize({maxBatch, dflashCheckpointBlockSize, channels});
+                                tensor.Resize({maxBatch, verifyRows, channels});
                                 tensor.Allocate(false);
                             }
                             return tensor.expansionSize >= uint64_t(batch) * seqLens[0] * channels;
@@ -17370,7 +17385,7 @@ namespace fastllm {
                         for (int b = 0; b < batch; ++b) {
                             auto &kv = rankPast[b * block_cnt + layer];
                             AssertInFastLLM(Qwen35EnsureCudaLinearAttnStateTransposed(*kv.second),
-                                            "DFlash verify requires a transposed recurrent state.");
+                                            "Verification requires a transposed recurrent state.");
                             pointers[(3 * layer) * batch + b] = kv.first->cudaData;
                             pointers[(3 * layer + 1) * batch + b] = kv.second->cudaData;
                             pointers[(3 * layer + 2) * batch + b] =
@@ -17738,7 +17753,7 @@ namespace fastllm {
                 } else if (!graphState.warmed) {
                     FastllmCudaClearThreadError();
                     FastllmCudaClearGraphError();
-                    runExternalEager(indirectLinear);
+                    runExternalEager(true);
                     if (FastllmCudaGetThreadError() ||
                         FastllmCudaGetGraphError()) {
                         graphState.disabled = true;
@@ -17750,7 +17765,7 @@ namespace fastllm {
                     // Each scheduled verification consumes its target distribution and
                     // commits state before the next. The persistent outputs and GDN
                     // pointers are already prepared per rank before entering capture.
-                    const void *verifyScratch = indirectLinear && qwen35ReadbackScheduler == this
+                    const void *verifyScratch = indirectLinear && qwen35SpeculativeScheduler == this
                         ? static_cast<const void *>(&mtpCacheMutex) : nullptr;
                     FastllmCudaGraphScratchGroup scratchGroup(verifyScratch);
                     for (int device : devices) {
@@ -17767,7 +17782,7 @@ namespace fastllm {
                             break;
                         }
                     }
-                    for (int r = 0; captureOk && indirectLinear && r < (int)devices.size(); ++r) {
+                    for (int r = 0; captureOk && r < (int)devices.size(); ++r) {
                         FastllmCudaSetDevice(devices[r]);
                         if (!FastllmCudaReserveGraphWorkspace(graphState.deviceStates[r]->captureAllocations)) {
                             captureOk = false;
@@ -18792,17 +18807,14 @@ namespace fastllm {
             return false;
         }
 
-        // Eager DFlash verification can retain compact per-layer activations
-        // and recover only rejected GDN prefixes. Reuse the batched recovery
-        // path for one request instead of writing a full state per draft.
-        // Tensor-parallel graphs reuse rank-local indirection tables even when
-        // the last live request is alone. The single-GPU graph keeps snapshots.
-        if (!kvMemConfig.enabled && useDFlash && seqLens[0] > 1 &&
-            seqLens[0] <= QWEN35_MTP_FAST_SEQ_MAX &&
-            DFlashDraftsPerStep() <= QWEN35_MTP_PREFIX_SNAPSHOT_MAX &&
+        // Keep using live recurrent-state pointers when a verifying batch drains to one request.
+        const bool nativeVerifyGraph = useMtp && CanUseNativeMtpVerifyGraph();
+        const bool dflashRecovery = useDFlash && Qwen35DFlashBatchPrefixSnapshotsEnabled() &&
             (!Qwen35CudaGraphEnabled() || (threadTpWeightsPrepared.load(std::memory_order_acquire) &&
-                                           threadTpPreparedDevices.size() > 1)) &&
-            Qwen35DFlashBatchPrefixSnapshotsEnabled() &&
+                                          threadTpPreparedDevices.size() > 1));
+        if (!kvMemConfig.enabled && (nativeVerifyGraph || dflashRecovery) && seqLens[0] > 1 &&
+            seqLens[0] <= QWEN35_MTP_FAST_SEQ_MAX &&
+            (useDFlash ? DFlashDraftsPerStep() : Qwen35MtpDraftsPerStep()) <= QWEN35_MTP_PREFIX_SNAPSHOT_MAX &&
             Qwen35MTPBatchForward(useGPUForward, {context}, hostInputIds,
                                   attentionMask, positionIds, seqLens,
                                   pastKeyValues, generationConfigs,
@@ -21681,7 +21693,8 @@ namespace fastllm {
         }
 
         const bool useDFlash = HasDFlashWeights();
-        if (batch == 1 && !useDFlash) {
+        const bool nativeVerifyGraph = !useDFlash && CanUseNativeMtpVerifyGraph();
+        if (batch == 1 && !useDFlash && !nativeVerifyGraph) {
             return false;
         }
         const int configuredDraftsPerStep = useDFlash ?
@@ -22040,15 +22053,16 @@ namespace fastllm {
         // deployments use compact recovery even when their live batch shrinks.
         // Replay only conv/GDN state from per-layer activations, never
         // the target projections/attention/MLP. No concurrency limit is needed.
-        const bool batchVerifyGraph = useDFlash && Qwen35DFlashBatchVerifyCudaGraphEnabled(batch, maxBatch);
+        const bool batchVerifyGraph = nativeVerifyGraph ||
+            (useDFlash && Qwen35DFlashBatchVerifyCudaGraphEnabled(batch, maxBatch));
         const bool recoverDFlashState = useDFlash && Qwen35DFlashBatchPrefixSnapshotsEnabled();
         const bool useLinearPrefixSnapshots = useDFlash ?
             (batch > 1 && recoverDFlashState && maxBatch > 0 &&
              maxBatch <= QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX &&
              batch <= QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX &&
              !batchVerifyGraph) :
-            (tensorParallel || batch <= QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX);
-        const bool useLinearReplay = recoverDFlashState && !useLinearPrefixSnapshots;
+            (!nativeVerifyGraph && (tensorParallel || batch <= QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX));
+        const bool useLinearReplay = (recoverDFlashState || nativeVerifyGraph) && !useLinearPrefixSnapshots;
         RankCaches checkedCaches;
         bool prepared = tensorParallel && pastKeyValues.size() == rootMetaCount;
         if (tensorParallel) {
@@ -23205,24 +23219,15 @@ namespace fastllm {
         // Configurations outside the batched target fast path remain supported
         // by Qwen35MTPForward. Keep them on one scheduler lane so a failed batch
         // does not discard valid draft caches and silently disable MTP.
+        const bool nativeVerifyGraph = canUseMtpBatchForward && !schedulerUsesDFlash &&
+            model->CanUseNativeMtpVerifyGraph();
         int mtpSchedulerLanes = 1;
         if (canUseMtpBatchForward) {
-            if (schedulerUsesDFlash) {
-                // Small DFlash batches retain prefix snapshots. Larger batches
-                // replay rejected prefixes, so the snapshot limit does not
-                // limit the number of scheduler lanes.
-                mtpSchedulerLanes = configuredMtpSchedulerLanes;
-            } else {
-                // The single-GPU path keeps prefix snapshots only for small
-                // batches. Larger batches would otherwise roll back and replay
-                // every accepted prefix after each validation, which can be
-                // slower than plain decode. Keep TP at the configured
-                // concurrency because every TP batch keeps rank-local snapshots.
-                mtpSchedulerLanes = model->IsThreadTensorParallelEnabled() ?
-                    configuredMtpSchedulerLanes :
-                    std::min(configuredMtpSchedulerLanes,
-                             QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX);
-            }
+            // Only single-GPU eager MTP is limited by the full-prefix snapshot budget.
+            const bool compactRecovery = schedulerUsesDFlash || nativeVerifyGraph;
+            mtpSchedulerLanes = compactRecovery || model->IsThreadTensorParallelEnabled() ?
+                configuredMtpSchedulerLanes :
+                std::min(configuredMtpSchedulerLanes, QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX);
         } else if (mtpDraftsPerStep == 0 &&
                    Qwen35GpuTokenHandoffEnabled()) {
             // The handoff fast path itself is B1-only, but enabling it must not
@@ -23232,7 +23237,7 @@ namespace fastllm {
         }
         const bool useMtpBatchScheduling = mtpSchedulerLanes > 1;
         const bool deferBatchReadback = schedulerUsesDFlash && useMtpBatchScheduling && !model->kvMemConfig.enabled;
-        Qwen35DFlashReadbackScope readbackScope(deferBatchReadback ? model : nullptr);
+        Qwen35SpeculativeSchedulerScope schedulerScope((deferBatchReadback || nativeVerifyGraph) ? model : nullptr);
         const bool scheduleDeviceProposals = schedulerUsesDFlash && !useMtpBatchScheduling &&
                                              !model->kvMemConfig.enabled;
         const int mtpBatchDecodeTokens = std::min(
@@ -32629,7 +32634,7 @@ namespace fastllm {
         const size_t selectionOffset = viewsBytes + 2 * totalTokens * sizeof(float);
         Qwen35DFlashBatchReadback *batchPacket = nullptr;
         if (graph) {
-            if (qwen35ReadbackScheduler == this) {
+            if (qwen35SpeculativeScheduler == this) {
                 if (!graph->readback)
                     graph->readback = std::make_shared<Qwen35DFlashBatchReadback>(batch, slots, dflashSelectorTopK);
                 if (graph->readback.unique() && graph->readback->words) {

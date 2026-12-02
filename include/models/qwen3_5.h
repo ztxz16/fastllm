@@ -587,6 +587,8 @@ namespace fastllm {
                 const std::vector<const GenerationConfig*> &generationConfigs,
                 const std::vector<DFlashContext*> &contexts);
         bool HasMtpMoeWeights() const;
+        int MtpVerifyGraphRowCapacity() const;
+        bool CanUseNativeMtpVerifyGraph() const;
         bool CanUseQwen35MTPBatchForward(int draftsPerStep) const;
         bool CanUseQwen35DFlashBatchForward(int draftsPerStep) const;
         bool RequiresMtpPrefixSnapshot(const ResponseContext *context) const;
