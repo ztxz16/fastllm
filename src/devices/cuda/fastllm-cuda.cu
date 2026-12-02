@@ -18561,6 +18561,88 @@ __global__ void FastllmDFlashDynamicConvBf16Kernel(
     output[index] = accumulated;
 }
 
+struct alignas(16) DFlashBf16Channels {
+    __nv_bfloat162 pairs[4];
+};
+
+struct alignas(16) DFlashHalfChannels {
+    half2 pairs[4];
+};
+
+__global__ void FastllmDFlashReducePeerKernel(const DFlashHalfChannels *local,
+        const DFlashHalfChannels *peer, DFlashBf16Channels *output, size_t packs) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= packs) return;
+    const auto a = local[i], b = peer[i];
+    DFlashBf16Channels result;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        // Preserve FP16 partial addition followed by BF16 conversion.
+        result.pairs[j] = __float22bfloat162_rn(__half22float2(__hadd2(a.pairs[j], b.pairs[j])));
+    }
+    output[i] = result;
+}
+
+bool FastllmCudaDFlashReducePeer(const fastllm::Data &local, const fastllm::Data &peer,
+                                 fastllm::Data &output) {
+    if (local.dataType != fastllm::FLOAT16 || peer.dataType != fastllm::FLOAT16 ||
+        output.dataType != fastllm::BFLOAT16 || local.dims.empty() ||
+        peer.dims != local.dims || output.dims != local.dims ||
+        !FastllmCudaDataHasDenseStrides(local) || !FastllmCudaDataHasDenseStrides(peer) ||
+        !FastllmCudaDataHasDenseStrides(output) || !local.cudaData || !peer.cudaData || !output.cudaData ||
+        ((uintptr_t(local.cudaData) | uintptr_t(peer.cudaData) | uintptr_t(output.cudaData)) & 15) != 0 ||
+        FastllmCudaRuntimeArch() < 80) return false;
+    const size_t count = local.Count(0);
+    if (count == 0 || count % 8 != 0) return false;
+    constexpr int threads = 128;
+    const size_t packs = count / 8;
+    FastllmDFlashReducePeerKernel<<<(packs + threads - 1) / threads, threads, 0, cudaStreamPerThread>>>(
+        static_cast<const DFlashHalfChannels *>(local.cudaData), static_cast<const DFlashHalfChannels *>(peer.cudaData),
+        static_cast<DFlashBf16Channels *>(output.cudaData), packs);
+    checkCudaErrors("DFlash peer partial reduction", cudaGetLastError());
+    return true;
+}
+
+// Eight adjacent channels share each dynamic coefficient. Keep the BF16
+// rounding after the coefficient, product and sum, including the first tap.
+template<bool AddResidual>
+__global__ void FastllmDFlashConvTwoTapKernel(
+        const DFlashBf16Channels *__restrict__ source,
+        const __nv_bfloat16 *__restrict__ dynamic,
+        const DFlashBf16Channels *__restrict__ base,
+        DFlashBf16Channels *__restrict__ output,
+        int side, int blockSize, int packsPerRow, int packsPerGroup) {
+    const int pack = blockIdx.y * blockDim.x + threadIdx.x;
+    if (pack >= packsPerRow) return;
+    const int row = blockIdx.x;
+    const size_t index = size_t(row) * packsPerRow + pack;
+    const int groups = packsPerRow / packsPerGroup;
+    dynamic += (size_t(row) * 4 + side * 2) * groups + pack / packsPerGroup;
+    base += size_t(side * 2) * packsPerRow + pack;
+    DFlashBf16Channels value = source[index];
+    const DFlashBf16Channels base0 = *base;
+    const __nv_bfloat162 delta0 = __bfloat162bfloat162(*dynamic);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        value.pairs[i] = __hmul2_rn(value.pairs[i], __hadd2_rn(base0.pairs[i], delta0));
+    if (row % blockSize != 0) {
+        const DFlashBf16Channels previous = source[index - packsPerRow], base1 = base[packsPerRow];
+        const __nv_bfloat162 delta1 = __bfloat162bfloat162(dynamic[groups]);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const auto product = __hmul2_rn(previous.pairs[i], __hadd2_rn(base1.pairs[i], delta1));
+            value.pairs[i] = __hadd2_rn(value.pairs[i], product);
+        }
+    }
+    if constexpr (AddResidual) {
+        const DFlashBf16Channels residual = output[index];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            value.pairs[i] = __hadd2_rn(residual.pairs[i], value.pairs[i]);
+    }
+    output[index] = value;
+}
+
 template<bool AddResidual>
 static bool DFlashDynamicConv(
         const fastllm::Data &source,
@@ -18602,14 +18684,24 @@ static bool DFlashDynamicConv(
     if (AddResidual && (output.cudaData == source.cudaData ||
                         output.cudaData == dynamicProjection.cudaData || output.cudaData == baseKernel.cudaData)) return false;
     const int tokenCount = source.Count(0) / hiddenSize;
-    const int total = tokenCount * hiddenSize;
-    FastllmDFlashDynamicConvBf16Kernel<AddResidual><<<
-        (total + 255) / 256, 256, 0, cudaStreamPerThread>>>(
-            (const __nv_bfloat16 *)source.cudaData,
-            (const __nv_bfloat16 *)dynamicProjection.cudaData,
-            (const __nv_bfloat16 *)baseKernel.cudaData,
-            (__nv_bfloat16 *)output.cudaData,
-            side, tokenCount, blockSize, hiddenSize, groupSize, kernelSize);
+    if (kernelSize == 2 && groupSize % 8 == 0 &&
+        ((uintptr_t(source.cudaData) | uintptr_t(baseKernel.cudaData) | uintptr_t(output.cudaData)) & 15) == 0 &&
+        FastllmCudaRuntimeArch() >= 80) {
+        constexpr int threads = 128;
+        const int packs = hiddenSize / 8;
+        FastllmDFlashConvTwoTapKernel<AddResidual><<<dim3(tokenCount, (packs + threads - 1) / threads),
+            threads, 0, cudaStreamPerThread>>>(
+                static_cast<const DFlashBf16Channels *>(source.cudaData),
+                static_cast<const __nv_bfloat16 *>(dynamicProjection.cudaData),
+                static_cast<const DFlashBf16Channels *>(baseKernel.cudaData),
+                static_cast<DFlashBf16Channels *>(output.cudaData), side, blockSize, packs, groupSize / 8);
+    } else {
+        const int total = tokenCount * hiddenSize;
+        FastllmDFlashDynamicConvBf16Kernel<AddResidual><<<(total + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                (const __nv_bfloat16 *)source.cudaData, (const __nv_bfloat16 *)dynamicProjection.cudaData,
+                (const __nv_bfloat16 *)baseKernel.cudaData, (__nv_bfloat16 *)output.cudaData,
+                side, tokenCount, blockSize, hiddenSize, groupSize, kernelSize);
+    }
     cudaError_t state = cudaPeekAtLastError();
     if (state != cudaSuccess) {
         cudaGetLastError();
@@ -18701,110 +18793,54 @@ bool FastllmCudaDFlashApplyRope(
     return true;
 }
 
+// Warp per head. Heads of the same token share the 64 RoPE angles; both
+// halves keep the pairwise reduction and BF16 rounding of the 128-wide norm.
 __global__ void FastllmDFlashPrepareQkvBf16Kernel(
-        const __nv_bfloat16 *__restrict__ qkv,
-        const float *__restrict__ qNormWeight,
-        const float *__restrict__ kNormWeight,
-        const float *__restrict__ positionIds,
-        const float *__restrict__ ropeInvFreq,
-        half *__restrict__ query,
-        half *__restrict__ key,
-        half *__restrict__ value,
-        int tokens, int projectionStride, int queryHeads,
-        int kvHeads, int headDim, float eps) {
-    const int outputHead = blockIdx.x / tokens;
-    const int token = blockIdx.x % tokens;
-    int kind;
-    int head;
-    if (outputHead < queryHeads) {
-        kind = 0;
-        head = outputHead;
-    } else if (outputHead < queryHeads + kvHeads) {
-        kind = 1;
-        head = outputHead - queryHeads;
-    } else {
-        kind = 2;
-        head = outputHead - queryHeads - kvHeads;
-    }
-
-    const int sourceHead = kind == 0 ? head :
-        (kind == 1 ? queryHeads + head : queryHeads + kvHeads + head);
-    const __nv_bfloat16 *source = qkv +
-        (size_t)token * projectionStride + (size_t)sourceHead * headDim;
-    half *destination = (kind == 0 ? query : (kind == 1 ? key : value)) +
-        (size_t)(head * tokens + token) * headDim;
-    const int tid = threadIdx.x;
-
-    if (kind == 2) {
-        for (int channel = tid; channel < headDim; channel += blockDim.x) {
-            destination[channel] = __float2half_rz(
-                __bfloat162float(source[channel]));
+        const __nv_bfloat16 *__restrict__ qkv, const float *__restrict__ qNormWeight,
+        const float *__restrict__ kNormWeight, const float *__restrict__ positionIds,
+        const float *__restrict__ ropeInvFreq, half *__restrict__ query,
+        half *__restrict__ key, half *__restrict__ value, int tokens, int projectionStride,
+        int queryHeads, int kvHeads, float eps) {
+    constexpr int headDim = 128, halfDim = headDim / 2;
+    const int token = blockIdx.x;
+    const int firstHead = blockIdx.y * (blockDim.x / 32);
+    const int head = firstHead + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    __shared__ float sine[halfDim], cosine[halfDim];
+    if (firstHead < queryHeads + kvHeads) {
+        if (threadIdx.x < halfDim) {
+            FastllmDFlashRopeSinCos((int)positionIds[token], ropeInvFreq[threadIdx.x],
+                                    sine[threadIdx.x], cosine[threadIdx.x]);
         }
+        __syncthreads();
+    }
+    if (head >= queryHeads + 2 * kvHeads) return;
+    const __nv_bfloat16 *source = qkv + size_t(token) * projectionStride + head * headDim;
+    const int channel = lane * 2;
+    if (head >= queryHeads + kvHeads) {
+        half *out = value + (size_t(head - queryHeads - kvHeads) * tokens + token) * headDim;
+        for (int i = lane; i < headDim; i += 32)
+            out[i] = __float2half_rz(__bfloat162float(source[i]));
         return;
     }
-
-    __shared__ float warpSums[2];
-    __shared__ float scale;
-    __shared__ __nv_bfloat16 normalized[128];
-    const __nv_bfloat162 *source2 =
-        reinterpret_cast<const __nv_bfloat162 *>(source);
-    float sum2 = 0.0f;
-    for (int channel = tid; channel < headDim / 2;
-         channel += blockDim.x) {
-        __nv_bfloat162 pair = source2[channel];
-        const float low = __bfloat162float(pair.x);
-        const float high = __bfloat162float(pair.y);
-        sum2 += low * low + high * high;
+    const __nv_bfloat162 *pairs = reinterpret_cast<const __nv_bfloat162 *>(source);
+    float2 lo = __bfloat1622float2(pairs[lane]), hi = __bfloat1622float2(pairs[lane + 32]);
+    float lowSum = lo.x * lo.x + lo.y * lo.y, highSum = hi.x * hi.x + hi.y * hi.y;
+    for (int offset = 16; offset; offset >>= 1) {
+        lowSum += __shfl_down_sync(0xffffffff, lowSum, offset);
+        highSum += __shfl_down_sync(0xffffffff, highSum, offset);
     }
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        sum2 += __shfl_down_sync(0xffffffff, sum2, offset);
-    }
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    if (lane == 0) {
-        warpSums[warp] = sum2;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float sum = lane < 2 ? warpSums[lane] : 0.0f;
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            sum += __shfl_down_sync(0xffffffff, sum, offset);
-        }
-        if (lane == 0) {
-            scale = rsqrtf(sum / headDim + eps);
-        }
-    }
-    __syncthreads();
-
-    const float *normWeight = kind == 0 ? qNormWeight : kNormWeight;
-    for (int channel = tid; channel < headDim / 2;
-         channel += blockDim.x) {
-        __nv_bfloat162 pair = source2[channel];
-        normalized[channel * 2] = __float2bfloat16_rn(
-            __bfloat162float(pair.x) * scale *
-                __ldg(normWeight + channel * 2));
-        normalized[channel * 2 + 1] = __float2bfloat16_rn(
-            __bfloat162float(pair.y) * scale *
-                __ldg(normWeight + channel * 2 + 1));
-    }
-    __syncthreads();
-
-    const int halfHeadDim = headDim / 2;
-    if (tid < halfHeadDim) {
-        const int position = (int)positionIds[token];
-        float sine, cosine;
-        FastllmDFlashRopeSinCos(position, ropeInvFreq[tid], sine, cosine);
-        const float first = __bfloat162float(normalized[tid]);
-        const float second =
-            __bfloat162float(normalized[tid + halfHeadDim]);
-        const __nv_bfloat16 rotatedFirst = __float2bfloat16_rn(
-            first * cosine - second * sine);
-        const __nv_bfloat16 rotatedSecond = __float2bfloat16_rn(
-            first * sine + second * cosine);
-        destination[tid] = __float2half_rz(
-            __bfloat162float(rotatedFirst));
-        destination[tid + halfHeadDim] = __float2half_rz(
-            __bfloat162float(rotatedSecond));
+    float scale = rsqrtf(__shfl_sync(0xffffffff, lowSum + highSum, 0) / headDim + eps);
+    const bool isQuery = head < queryHeads;
+    const float *weight = isQuery ? qNormWeight : kNormWeight;
+    half *out = (isQuery ? query : key) +
+                (size_t(isQuery ? head : head - queryHeads) * tokens + token) * headDim;
+    for (int j = 0; j < 2; ++j) {
+        const int i = channel + j;
+        float x = __bfloat162float(__float2bfloat16_rn((j ? lo.y : lo.x) * scale * weight[i]));
+        float y = __bfloat162float(__float2bfloat16_rn((j ? hi.y : hi.x) * scale * weight[i + halfDim]));
+        out[i] = __float2half_rz(__bfloat162float(__float2bfloat16_rn(x * cosine[i] - y * sine[i])));
+        out[i + halfDim] = __float2half_rz(__bfloat162float(__float2bfloat16_rn(x * sine[i] + y * cosine[i])));
     }
 }
 
@@ -18859,9 +18895,10 @@ bool FastllmCudaDFlashPrepareQKV(
         return false;
     }
 
-    const int blocks = tokens * (queryHeads + 2 * kvHeads);
+    constexpr int headsPerBlock = 4;
+    const int heads = queryHeads + 2 * kvHeads;
     FastllmDFlashPrepareQkvBf16Kernel<<<
-        blocks, 64, 0, cudaStreamPerThread>>>(
+        dim3(tokens, (heads + headsPerBlock - 1) / headsPerBlock), 32 * headsPerBlock, 0, cudaStreamPerThread>>>(
             (const __nv_bfloat16 *)qkv.cudaData,
             (const float *)qNormWeight.cudaData,
             (const float *)kNormWeight.cudaData,
@@ -18869,7 +18906,7 @@ bool FastllmCudaDFlashPrepareQKV(
             (const float *)ropeInvFreq.cudaData,
             (half *)query.cudaData, (half *)key.cudaData,
             (half *)value.cudaData,
-            tokens, qkv.dims[2], queryHeads, kvHeads, headDim,
+            tokens, qkv.dims[2], queryHeads, kvHeads,
             eps);
     cudaError_t state = cudaPeekAtLastError();
     if (state != cudaSuccess) {
@@ -19487,6 +19524,42 @@ bool FastllmCudaDFlashTopK(
     return true;
 }
 
+// When a row fits in a warp, each lane owns a candidate throughout the
+// sorting network. Preserve the scalar merge's score, ID and padding rules.
+static __global__ void FastllmDFlashWarpMergeTopK(const int *packed, float *output,
+        int ranks, int rows, int first, int count, int k) {
+    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    if (row >= count) return;
+    int id = INT_MAX;
+    float score = -1.e30f;
+    if (lane < ranks * k) {
+        const size_t plane = size_t(rows) * k;
+        const size_t i = (lane / k) * 2 * plane + size_t(first + row) * k + lane % k;
+        const float value = __int_as_float(packed[i + plane]);
+        if (value >= score) {
+            score = value;
+            id = packed[i];
+        }
+    }
+    #pragma unroll
+    for (int width = 2; width <= 32; width *= 2) {
+        #pragma unroll
+        for (int stride = width / 2; stride; stride /= 2) {
+            const int otherId = __shfl_xor_sync(0xffffffff, id, stride);
+            const float other = __shfl_xor_sync(0xffffffff, score, stride);
+            const bool takeBest = ((lane & stride) == 0) == ((lane & width) == 0);
+            const bool otherWins = other > score || (other == score && otherId < id);
+            if (takeBest == otherWins) { score = other; id = otherId; }
+        }
+    }
+    if (lane < k) {
+        const size_t i = (size_t(row) * k + lane) * 2;
+        output[i] = float(id);
+        output[i + 1] = score;
+    }
+}
+
 __global__ void FastllmDFlashMergeTopKKernel(
         const int *packedCandidates, float *output,
         int ranks, int localRows, int firstRow,
@@ -19560,11 +19633,15 @@ bool FastllmCudaDFlashMergeTopK(
         FastllmCudaGetDevice() != device) {
         return false;
     }
-    FastllmDFlashMergeTopKKernel<<<
-        outputRows, 32, 0, cudaStreamPerThread>>>(
-            (const int*)packedCandidates.cudaData,
-            (float*)output.cudaData,
-            ranks, localRows, firstRow, outputRows, topk);
+    if (ranks <= 32 / topk) {
+        FastllmDFlashWarpMergeTopK<<<(outputRows + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+                (const int *)packedCandidates.cudaData, (float *)output.cudaData,
+                ranks, localRows, firstRow, outputRows, topk);
+    } else {
+        FastllmDFlashMergeTopKKernel<<<outputRows, 32, 0, cudaStreamPerThread>>>(
+                (const int *)packedCandidates.cudaData, (float *)output.cudaData,
+                ranks, localRows, firstRow, outputRows, topk);
+    }
     cudaError_t state = cudaPeekAtLastError();
     if (state != cudaSuccess) {
         cudaGetLastError();

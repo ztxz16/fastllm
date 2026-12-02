@@ -1,8 +1,11 @@
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-dflash-graph.h"
+#include "devices/multicuda/fastllm-multicuda.cuh"
+#include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace fastllm;
@@ -22,6 +25,66 @@ static std::vector<uint16_t> read16(const Data &data, size_t count) {
     std::vector<uint16_t> host(count);
     FastllmCudaCopyFromDeviceToHost(host.data(), data.cudaData, count * sizeof(uint16_t));
     return host;
+}
+
+static void checkPeerReduction() {
+    if (FastllmCudaGetDeviceCount() < 2 || FastllmCudaRuntimeArch() < 80 ||
+        !FastllmCudaPeerAccessInit({0, 1})) return;
+    constexpr int count = 513 * 8; // Also exercise a partial last CTA.
+    std::vector<float> a(count), b(count);
+    for (int i = 0; i < count; ++i) {
+        a[i] = float(i % 197 - 83) / 13;
+        b[i] = float(i % 269 - 97) / 57;
+    }
+    Data local(FLOAT16, {count}, a), peer(FLOAT16, {count}, b), staged(FLOAT16, {count}, b);
+    peer.ToDevice(DataDevice::CUDA, {1}, true);
+    FastllmCudaSetDevice(1);
+    ForceDeviceSync();
+    FastllmCudaSetDevice(0);
+    local.ToDevice(DataDevice::CUDA, {0}, true);
+    staged.ToDevice(DataDevice::CUDA, {0}, true);
+    Data actual(BFLOAT16, {count}), expected(BFLOAT16, {count});
+    actual.ToDevice(DataDevice::CUDA, {0}, true); actual.Allocate(false);
+    expected.ToDevice(DataDevice::CUDA, {0}, true); expected.Allocate(false);
+    require(FastllmCudaDFlashReducePeer(local, peer, actual), "peer reduction not launched");
+    require(FastllmCudaAddTo(local, staged, 1.0f) &&
+            FastllmHalfToBF16(local.cudaData, expected.cudaData, count), "reference reduction failed");
+    require(read16(actual, count) == read16(expected, count), "peer FP16 sum to BF16 differs");
+}
+
+static void checkCandidateMerge(int ranks, int k) {
+    constexpr int rows = 7, first = 1, count = 5;
+    const int plane = rows * k;
+    std::vector<int> packed(2 * ranks * plane);
+    std::vector<float> expected;
+    for (int row = 0; row < rows; ++row) {
+        std::vector<std::pair<float,int>> candidates;
+        for (int rank = 0; rank < ranks; ++rank) {
+            for (int i = 0; i < k; ++i) {
+                const int id = rank * k + (k - 1 - i);
+                const int index = rank * 2 * plane + row * k + i;
+                const float score = row == first ? -std::numeric_limits<float>::infinity()
+                                                 : float((row + i) % 3);
+                packed[index] = id;
+                std::memcpy(&packed[index + plane], &score, sizeof(score));
+                if (score >= -1.e30f) candidates.emplace_back(-score, id);
+            }
+        }
+        if (row < first || row >= first + count) continue;
+        std::sort(candidates.begin(), candidates.end());
+        candidates.resize(k, {1.e30f, std::numeric_limits<int>::max()});
+        for (auto candidate : candidates) {
+            expected.push_back(float(candidate.second));
+            expected.push_back(-candidate.first);
+        }
+    }
+    Data input(INT32, {int(packed.size())}), output(FLOAT32, {count, 2 * k});
+    upload(input, packed.data(), packed.size() * sizeof(int));
+    std::vector<float> result(expected.size());
+    upload(output, result.data(), result.size() * sizeof(float));
+    require(FastllmCudaDFlashMergeTopK(input, output, ranks, rows, first, count, k), "candidate merge failed");
+    FastllmCudaCopyFromDeviceToHost(result.data(), output.cudaData, result.size() * sizeof(float));
+    require(result == expected, "candidate merge changed score ordering, tied IDs or padding");
 }
 
 static void checkDeviceProposals(int vocab, float topP) {
@@ -80,8 +143,10 @@ static void checkDeviceProposals(int vocab, float topP) {
 int main() {
     if (FastllmCudaGetDeviceCount() == 0) return 77;
     FastllmCudaSetDevice(0);
+    checkPeerReduction();
     checkDeviceProposals(1024, 1.f);
     checkDeviceProposals(65536, .95f); // Multi-CTA in-place softmax and top-p scratch reuse.
+    for (int ranks : {1, 2, 3}) for (int k : {1, 7, 16, 17, 50}) checkCandidateMerge(ranks, k);
     const int lens[] = {1, 4, 8}, past[] = {2, 11, 7}, positions[] = {2, 4094, 1000000};
     constexpr int requests = 3, features = 3, width = 31, layers = 5, heads = 2, dim = 128;
     constexpr int columns = layers * 2 * heads * dim;

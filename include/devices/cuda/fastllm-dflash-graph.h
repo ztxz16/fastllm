@@ -11,6 +11,10 @@ bool FastllmCudaDFlashSampleProposal(float *logits, const float *temperatures,
         int *outputTokenIds, int *acceptedDraftTokens, int batch, int draftTokens,
         int selectorTopK, int vocabSize, bool deviceProposal, bool consumeLogits);
 
+// Both partials must be ready on the current stream and peer access enabled.
+bool FastllmCudaDFlashReducePeer(const fastllm::Data &local, const fastllm::Data &peer,
+                                fastllm::Data &output);
+
 // Refreshed before replay: a request can grow or compact either KV allocation.
 struct FastllmDFlashKvView {
     void *key, *value;
