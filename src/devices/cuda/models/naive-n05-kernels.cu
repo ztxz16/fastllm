@@ -867,8 +867,8 @@ void LaunchSelectTopKCompact(const float *scores, unsigned long long *selected, 
         // prefix. The sample only proposes a cutoff; all candidates are checked.
         const int arch = FastllmCudaRuntimeArch();
         const bool wide = queries >= 128 && ((topK > capacity / 2 && keys >= 32768 && arch == 90) ||
-            (topK == 2048 && capacity == 4096 && queryStart >= 32768 && (arch == 100 || arch == 103)));
-        if ((int64_t)keys > 32LL * capacity && !(wide && (arch == 100 || arch == 103)))
+            (topK == 2048 && capacity == 4096 && queryStart >= 32768 && (arch == 90 || arch == 100 || arch == 103)));
+        if ((int64_t)keys > 32LL * capacity && !wide)
             SelectTopKCompact<false><<<queries, 256>>>(scores, selected, offsets, queries,
                 keys, queryStart, topK, capacity, partRows, gap);
         else if (wide)
@@ -4374,7 +4374,8 @@ void FastllmCudaNaiveRope(fastllm::Data &input, const fastllm::Data &positions,
                             heads > 0 && rotaryDim > 0 && rotaryDim % 2 == 0 && rotaryDim <= dim,
                             "Invalid Naive-N0.5 RoPE input.");
     const uint64_t rows = input.Count(0) / dim / heads;
-    const bool tokenRope = rows >= 512 && heads >= 8 && rotaryDim <= 256;
+    const bool tokenRope = heads >= 8 && rotaryDim <= 256 &&
+        (rows >= 512 || (rows >= 64 && FastllmCudaRuntimeArch() == 90));
     auto kernel = tokenRope ? RopeToken : Rope;
     kernel<<<tokenRope ? rows : rows * heads, tokenRope ? 256 : 128>>>((BF16 *)input.cudaData,
         (const float *)positions.cudaData, heads, dim, rotaryDim, theta);
@@ -4412,8 +4413,9 @@ void FastllmCudaNaiveRopeQKScaleV(fastllm::Data &q, fastllm::Data &k,
     const uintptr_t addresses = (uintptr_t)q.cudaData | (uintptr_t)k.cudaData |
         (uintptr_t)v.cudaData | (packedQkv ? (uintptr_t)packedQkv->cudaData : 0);
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12080
-    if (packedQkv && dim == 192 && valueDim == 128 && rotaryDim == 64 && q.dims[1] >= 1024 &&
-        addresses % 16 == 0 && (FastllmCudaRuntimeArch() == 100 || FastllmCudaRuntimeArch() == 103)) {
+    const int ropeArch = FastllmCudaRuntimeArch();
+    if (packedQkv && dim == 192 && valueDim == 128 && rotaryDim == 64 && q.dims[1] >= (ropeArch == 90 ? 64 : 1024) &&
+        addresses % 16 == 0 && (ropeArch == 90 || ropeArch == 100 || ropeArch == 103)) {
         const int vectors = (heads + kvHeads) * 24 + kvHeads * 16;
         RopePackedPrefill<<<dim3(q.dims[1], (vectors + 127) / 128), 128>>>(
             (BF16 *)q.cudaData, (BF16 *)k.cudaData, (BF16 *)v.cudaData, (const float *)positions.cudaData,
@@ -4422,7 +4424,7 @@ void FastllmCudaNaiveRopeQKScaleV(fastllm::Data &q, fastllm::Data &k,
         return;
     }
 #endif
-    const bool tokenRope = q.dims[1] >= 1024 && rotaryDim <= 256 &&
+    const bool tokenRope = (q.dims[1] >= 1024 || (q.dims[1] >= 64 && FastllmCudaRuntimeArch() == 90)) && rotaryDim <= 256 &&
         dim % 2 == 0 && valueDim % 2 == 0 && addresses % alignof(__nv_bfloat162) == 0;
     auto kernel = tokenRope ? (packedQkv ? RopeQKScaleVToken<true> : RopeQKScaleVToken<false>)
         : (packedQkv ? RopeQKScaleV<true> : RopeQKScaleV<false>);

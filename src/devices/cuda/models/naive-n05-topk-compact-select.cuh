@@ -126,40 +126,31 @@ __device__ __forceinline__ void SelectTopKCompactRow(const float *input, unsigne
             // One shared reservation per warp and tile, preserving every
             // candidate and its original index for the exact final sort.
             constexpr int Items = 8;
+            const bool aligned16 = !(reinterpret_cast<uintptr_t>(input) & 15);
             for (int base = 0; base < count; base += threads * Items) {
                 unsigned bits[Items], ballots[Items];
                 int total = 0;
-                if constexpr (Threads == 1024) {
-                    const int first = base + t * Items;
-                    if (first + Items <= count && !(reinterpret_cast<uintptr_t>(input) & 15)) {
-                        const float4 a = *reinterpret_cast<const float4 *>(input + first);
-                        const float4 b = *reinterpret_cast<const float4 *>(input + first + 4);
-                        bits[0] = OrderedScoreBits(a.x);
-                        bits[1] = OrderedScoreBits(a.y);
-                        bits[2] = OrderedScoreBits(a.z);
-                        bits[3] = OrderedScoreBits(a.w);
-                        bits[4] = OrderedScoreBits(b.x);
-                        bits[5] = OrderedScoreBits(b.y);
-                        bits[6] = OrderedScoreBits(b.z);
-                        bits[7] = OrderedScoreBits(b.w);
-                    } else {
-#pragma unroll
-                        for (int i = 0; i < Items; ++i)
-                            bits[i] = first + i < count ? OrderedScoreBits(input[first + i]) : 0;
-                    }
-#pragma unroll
-                    for (int i = 0; i < Items; ++i) {
-                        ballots[i] = __ballot_sync(0xffffffff, first + i < count && bits[i] >= threshold);
-                        total += __popc(ballots[i]);
-                    }
+                const int first = base + t * Items;
+                if (aligned16 && first + Items <= count) {
+                    const float4 a = *reinterpret_cast<const float4 *>(input + first);
+                    const float4 b = *reinterpret_cast<const float4 *>(input + first + 4);
+                    bits[0] = OrderedScoreBits(a.x);
+                    bits[1] = OrderedScoreBits(a.y);
+                    bits[2] = OrderedScoreBits(a.z);
+                    bits[3] = OrderedScoreBits(a.w);
+                    bits[4] = OrderedScoreBits(b.x);
+                    bits[5] = OrderedScoreBits(b.y);
+                    bits[6] = OrderedScoreBits(b.z);
+                    bits[7] = OrderedScoreBits(b.w);
                 } else {
 #pragma unroll
-                    for (int i = 0; i < Items; ++i) {
-                        int col = base + t + i * threads;
-                        bits[i] = col < count ? OrderedScoreBits(input[col]) : 0;
-                        ballots[i] = __ballot_sync(0xffffffff, col < count && bits[i] >= threshold);
-                        total += __popc(ballots[i]);
-                    }
+                    for (int i = 0; i < Items; ++i)
+                        bits[i] = first + i < count ? OrderedScoreBits(input[first + i]) : 0;
+                }
+#pragma unroll
+                for (int i = 0; i < Items; ++i) {
+                    ballots[i] = __ballot_sync(0xffffffff, first + i < count && bits[i] >= threshold);
+                    total += __popc(ballots[i]);
                 }
                 if (total) {
                     int offset = lane == 0 ? atomicAdd(&selectedCount, total) : 0;
@@ -168,8 +159,7 @@ __device__ __forceinline__ void SelectTopKCompactRow(const float *input, unsigne
                     for (int i = 0; i < Items; ++i) {
                         int pos = offset + __popc(ballots[i] & ((1u << lane) - 1));
                         if ((ballots[i] & (1u << lane)) && pos < capacity)
-                            sampledOutput[pos] = TopKOrder(
-                                bits[i], base + (Threads == 1024 ? t * Items + i : t + i * threads));
+                            sampledOutput[pos] = TopKOrder(bits[i], first + i);
                         offset += __popc(ballots[i]);
                     }
                 }
