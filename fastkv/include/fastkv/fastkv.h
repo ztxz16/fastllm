@@ -173,6 +173,10 @@ using ReceivePlacement = std::function<std::vector<int>(const Bytes &, const std
 using ReceiveTarget = std::function<std::vector<std::vector<Buffer>>(
     const Bytes &, const std::vector<size_t> &)>;
 
+// A caller that owns the direct receive destinations can consume just the
+// metadata. Transport spans are then released on the I/O worker after staging.
+enum class TargetReply { Spans, MetadataOnly };
+
 // Cancellation is cooperative: GPU work finishes its current step, and
 // transport buffers remain pinned until I/O has stopped and QPs are retired.
 class Cancellation {
@@ -260,6 +264,10 @@ class Service {
     bool TrySubmit(const std::string &peer, Message &request, std::future<Message> &result,
                    std::shared_ptr<Cancellation> cancellation, std::shared_ptr<void> lifetime,
                    ReceiveTarget target, ReceivePlacement placement, std::function<void()> finishReceive);
+    bool TrySubmit(const std::string &peer, Message &request, std::future<Message> &result,
+                   std::shared_ptr<Cancellation> cancellation, std::shared_ptr<void> lifetime,
+                   ReceiveTarget target, ReceivePlacement placement, std::function<void()> finishReceive,
+                   TargetReply reply);
     Metrics Stats() const;
     static bool HasRdma();
     static bool HasCuda();

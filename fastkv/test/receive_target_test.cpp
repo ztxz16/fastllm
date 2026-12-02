@@ -122,6 +122,22 @@ int main(int argc, char **argv) {
         Check(actual == bytes, "scatter receive bytes differ");
         actual.resize(4099); reply.buffers[3].Read(actual.data(),0,4099);
         Check(std::equal(actual.begin(),actual.end(),bytes.begin()+11), "mixed target bytes differ");
+        Message privateRequest;
+        std::future<Message> metadata;
+        Budget transferCredit(1);
+        ReceiveTarget privateTarget = [&](const Bytes &m, const std::vector<size_t> &sizes) {
+            auto destinations = target(m, sizes);
+            auto credit = transferCredit.Reserve(1);
+            for (auto &group : destinations)
+                for (auto &span : group) span = span.WithLease(credit);
+            return destinations;
+        };
+        Check(client.TrySubmit(server.Address(), privateRequest, metadata, {}, {}, privateTarget, {},
+            [&] { Check(transferCredit.Used() == 1, "leases released before staging"); },
+            TargetReply::MetadataOnly), "metadata-only submit");
+        auto completed = metadata.get();
+        Check(completed.metadata == Bytes{19} && completed.buffers.empty() && transferCredit.Used() == 0,
+              "metadata-only completion retained transfer spans");
         lease.reset(); spans.clear(); target = {};
         // Reject bad target lengths before any write, then reuse the service.
         Message bad; std::future<Message> failed;
