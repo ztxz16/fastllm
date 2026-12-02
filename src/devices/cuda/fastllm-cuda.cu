@@ -9900,8 +9900,52 @@ namespace {
         constexpr int CHANNELS = 4096;
         input += (size_t)blockIdx.x * CHANNELS;
         output += (size_t)blockIdx.x * CHANNELS;
-        constexpr int VALUES_PER_THREAD = CHANNELS / KIMI_K3_CUDA_THREADS;
         __shared__ float warpSums[KIMI_K3_CUDA_THREADS / 32];
+        const bool aligned16 = (((uintptr_t)input | (uintptr_t)output | (uintptr_t)weight) & 15) == 0;
+        if (aligned16) {
+            // 256 threads x 2 uint4s (16 BF16s/thread) = 4096 channels, coalesced 16B I/O.
+            float vals[16], wts[16];
+            float partial = 0.0f;
+            #pragma unroll
+            for (int blk = 0; blk < 2; ++blk) {
+                const int base = blk * 2048 + threadIdx.x * 8;
+                const uint4 raw = *reinterpret_cast<const uint4 *>(input + base);
+                const auto *pairs = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+                const float4 w0 = *reinterpret_cast<const float4 *>(weight + base);
+                const float4 w1 = *reinterpret_cast<const float4 *>(weight + base + 4);
+                const int dst = blk * 8;
+                const float2 f0 = __bfloat1622float2(pairs[0]);
+                const float2 f1 = __bfloat1622float2(pairs[1]);
+                const float2 f2 = __bfloat1622float2(pairs[2]);
+                const float2 f3 = __bfloat1622float2(pairs[3]);
+                vals[dst + 0] = f0.x; vals[dst + 1] = f0.y; vals[dst + 2] = f1.x; vals[dst + 3] = f1.y;
+                vals[dst + 4] = f2.x; vals[dst + 5] = f2.y; vals[dst + 6] = f3.x; vals[dst + 7] = f3.y;
+                wts[dst + 0] = w0.x; wts[dst + 1] = w0.y; wts[dst + 2] = w0.z; wts[dst + 3] = w0.w;
+                wts[dst + 4] = w1.x; wts[dst + 5] = w1.y; wts[dst + 6] = w1.z; wts[dst + 7] = w1.w;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) partial += vals[dst + i] * vals[dst + i];
+            }
+            const float squareSum = KimiK3BlockReduceSum<KIMI_K3_CUDA_THREADS>(partial, warpSums);
+            const float scale = rsqrtf(squareSum / CHANNELS + eps);
+            #pragma unroll
+            for (int blk = 0; blk < 2; ++blk) {
+                const int base = blk * 2048 + threadIdx.x * 8;
+                const int src = blk * 8;
+                uint4 packed;
+                auto *outPairs = reinterpret_cast<__nv_bfloat162 *>(&packed);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float n0 = __bfloat162float(__float2bfloat16_rn(vals[src + 2 * i] * scale));
+                    const float n1 = __bfloat162float(__float2bfloat16_rn(vals[src + 2 * i + 1] * scale));
+                    outPairs[i] = __halves2bfloat162(
+                        __float2bfloat16_rn(n0 * wts[src + 2 * i]),
+                        __float2bfloat16_rn(n1 * wts[src + 2 * i + 1]));
+                }
+                *reinterpret_cast<uint4 *>(output + base) = packed;
+            }
+            return;
+        }
+        constexpr int VALUES_PER_THREAD = CHANNELS / KIMI_K3_CUDA_THREADS;
         float values[VALUES_PER_THREAD];
         float weights[VALUES_PER_THREAD];
 #pragma unroll
@@ -10349,7 +10393,7 @@ bool FastllmCudaKimiK3RMSNorm(
     int rows = (int)(input.Count(0) / channels);
 #ifndef USE_ROCM
     if (channels == 4096 && (rows == 1 ||
-        (rows > 1 && rows <= 128 && FastllmCudaRuntimeArch() == 90))) {
+        (rows > 1 && FastllmCudaRuntimeArch() >= 80))) {
         KimiK3RMSNorm4096Kernel<<<rows, KIMI_K3_CUDA_THREADS>>>(
             (const __nv_bfloat16 *)input.cudaData, (const float *)weight.cudaData,
             (__nv_bfloat16 *)output.cudaData, eps);

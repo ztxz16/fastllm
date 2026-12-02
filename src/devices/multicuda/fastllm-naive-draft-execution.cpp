@@ -791,7 +791,12 @@ bool NaiveN05FlashModel::ExtendPrivateVerifyPages(const std::pair<Data, Data> &k
 // Full KV stays beyond the logical end. SWA writes to its verification staging area.
 void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::unique_ptr<DraftRound>> &rounds,
         TargetCapture &capture) {
-    if (!canQueueAnotherVerify || !IsPDDecode() || saveHistoryChat || HasPDResidentPrefixCache() || sparseKv ||
+    static const bool allowSingleNodeContinue = [] {
+        const char *v = std::getenv("FASTLLM_CONTINUE_VERIFY");
+        return !v || v[0] != '0';
+    }();
+    if (!canQueueAnotherVerify || (!IsPDDecode() && !allowSingleNodeContinue) ||
+        saveHistoryChat || HasPDResidentPrefixCache() || sparseKv ||
         !attentionParallel || AttentionTPSize() != 1 || tpPagedCaches.size() != tpDevices.size() ||
         !capture.ringVerify || capture.packedRows.size() != rounds.size()) return;
     std::lock_guard<std::mutex> lock(queuedVerificationMutex);

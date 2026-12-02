@@ -1,5 +1,16 @@
 // A CTA handles one request or a tile of its query heads. All heads use the same BF16-rounded angles;
 // each multiply, subtraction and final BF16 conversion matches RopeHeadTo.
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+__device__ __forceinline__ uint2 RopePackFp8x8(uint4 value) {
+    const auto *pairs = reinterpret_cast<const __nv_bfloat162 *>(&value);
+    uint2 bytes;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        reinterpret_cast<unsigned short *>(&bytes)[i] =
+            __nv_cvt_float2_to_fp8x2(__bfloat1622float2(pairs[i]), __NV_SATFINITE, __NV_E4M3);
+    return bytes;
+}
+#endif
 template<class Output>
 __device__ __forceinline__ void RotateCachedPair(const BF16 *src, Output dst,
         int d, int rd, const float *cosine, const float *sine) {
@@ -95,6 +106,25 @@ __global__ __launch_bounds__(128) void RequestRope(
                     }
                     reinterpret_cast<uint4 *>(dstV)[i] = out;
                 }
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+            } else if (r.fp8 && (((uintptr_t)srcV & 15) == 0) && (((uintptr_t)value.data & 7) == 0) &&
+                       (kvHeads * vd) % 8 == 0) {
+                uint2 *dstV = reinterpret_cast<uint2 *>(value.data) + (size_t)physicalV * (kvHeads * vd / 8);
+                const float scale = (float)valueScale;
+                const int vecs = (kvHeads * vd) / 8;
+                for (int i = t; i < vecs; i += 128) {
+                    const uint4 in = reinterpret_cast<const uint4 *>(srcV)[i];
+                    const auto *b2 = reinterpret_cast<const __nv_bfloat162 *>(&in);
+                    uint4 out;
+                    auto *o2 = reinterpret_cast<__nv_bfloat162 *>(&out);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float2 f = __bfloat1622float2(b2[k]);
+                        o2[k] = __float22bfloat162_rn(make_float2(f.x * scale, f.y * scale));
+                    }
+                    dstV[i] = RopePackFp8x8(out);
+                }
+#endif
             } else {
                 for (int i = t; i < kvHeads * vd; i += 128) {
                     (value + (size_t)physicalV * kvHeads * vd)[i] =
@@ -147,6 +177,17 @@ __global__ __launch_bounds__(128) void RequestRope(
                 const int offset = (i / vectors) * dim + rd + (i % vectors) * 8;
                 *reinterpret_cast<uint4 *>(dstK + offset) = *reinterpret_cast<const uint4 *>(srcK + offset);
             }
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+        } else if (QueryTile && r.fp8 && keyStride % 8 == 0 && (dim - rd) % 8 == 0 &&
+                   ((uintptr_t)srcK & 15) == 0 && ((uintptr_t)key.data & 7) == 0) {
+            const int vectors = (dim - rd) / 8;
+            uint2 *dstK = reinterpret_cast<uint2 *>(key.data) + (size_t)physicalK * (keyStride / 8);
+            for (int i = t; i < kvHeads * vectors; i += 128) {
+                const int h = i / vectors, v = i % vectors;
+                const int srcOff = h * dim + rd + v * 8;
+                dstK[srcOff / 8] = RopePackFp8x8(*reinterpret_cast<const uint4 *>(srcK + srcOff));
+            }
+#endif
         } else {
             for (int i = t; i < kvHeads * (dim - rd); i += 128) {
                 const int h = i / (dim - rd), d = rd + i % (dim - rd);

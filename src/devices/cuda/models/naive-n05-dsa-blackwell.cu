@@ -945,4 +945,9 @@ template<class Batch> DecodeKernel<Batch> GroupedDecodeKernel(bool pack, bool fp
 }
 template DecodeKernel<naive_attention_bulk::Batch> GroupedDecodeKernel<naive_attention_bulk::Batch>(bool, bool);
 template DecodeKernel<naive_attention_bulk::CompactBatch> GroupedDecodeKernel<naive_attention_bulk::CompactBatch>(bool, bool);
+template<class Batch> DecodeKernel<Batch> GroupedSplitDecodeKernel() {
+    return &Decode<true, 2, false, Batch>;
+}
+template DecodeKernel<naive_attention_bulk::Batch> GroupedSplitDecodeKernel<naive_attention_bulk::Batch>();
+template DecodeKernel<naive_attention_bulk::CompactBatch> GroupedSplitDecodeKernel<naive_attention_bulk::CompactBatch>();
 }

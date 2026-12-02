@@ -3801,12 +3801,12 @@ struct DeviceDraftBatch {
 };
 template<int N> struct BoundDraftBatch { DraftBatchRow rows[N]; };
 template<int N>
-BoundDraftBatch<N> BindDraftRows(const std::vector<DraftBatchRow> &rows, const fastllm::Data &bindings) {
+BoundDraftBatch<N> BindDraftRows(const std::vector<DraftBatchRow> &rows, const fastllm::Data *bindings) {
     BoundDraftBatch<N> batch{};
-    const auto *table = static_cast<const void *const *>(bindings.cudaData);
+    const auto *table = bindings ? static_cast<const void *const *>(bindings->cudaData) : nullptr;
     for (size_t i = 0; i < rows.size(); ++i) {
         batch.rows[i] = rows[i];
-        batch.rows[i].cacheTable = table + 2 * i;
+        if (table) batch.rows[i].cacheTable = table + 2 * i;
     }
     return batch;
 }
@@ -3851,8 +3851,13 @@ using DraftFlashTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kNone,
 using DraftFlashSmallTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kNone,
     16, 1, 1, 8, 8, 1, 4, flashinfer::PosEncodingMode::kNone,
     BF16, BF16, BF16, float, int, DraftFlashAttention, false>;
+#if CUDART_VERSION >= 12010 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#define FASTLLM_DRAFT_GRID_CONST const __grid_constant__
+#else
+#define FASTLLM_DRAFT_GRID_CONST const
+#endif
 template<class Batch, class Traits = DraftFlashTraits>
-__global__ __launch_bounds__(128) void BatchDraftFlash(Batch batch, DraftFlashParams p) {
+__global__ __launch_bounds__(128) void BatchDraftFlash(FASTLLM_DRAFT_GRID_CONST Batch batch, DraftFlashParams p) {
     const auto r = DraftRow(batch, blockIdx.y);
     if (!r.key || !r.value) return; // Padding has no KV and no published output.
     p.q = const_cast<BF16 *>(r.input); p.k = r.key; p.v = r.value; p.o = r.output;
@@ -3865,13 +3870,74 @@ __global__ __launch_bounds__(128) void BatchDraftFlash(Batch batch, DraftFlashPa
 #endif
 
 template<class Batch>
-__global__ void BatchDraftQKV(Batch batch, const float *qNorm, const float *kNorm,
+__global__ void BatchDraftQKV(FASTLLM_DRAFT_GRID_CONST Batch batch, const float *qNorm, const float *kNorm,
         int rows, int heads, int kvHeads, int dim, int window, float eps, float theta) {
     const auto r = DraftRow(batch, blockIdx.y / rows);
     if (!r.key || !r.value) return;
     DraftQKVNormRopeBody(r.input, qNorm, kNorm, r.positions, r.live,
         r.key, r.value, r.query, heads, kvHeads, dim, window, 0, eps, theta,
         blockIdx.x, blockIdx.y % rows, 0, 1);
+}
+// Token-per-CTA vectorized Draft QKV RMSNorm + RoPE for head_dim == 128.
+// Computes RoPE cos/sin once per token (36x less trig) and runs warp-level
+// RMSNorm + RoPE + coalesced bf16x2 I/O with zero intra-head barriers.
+template<class Batch>
+__global__ void BatchDraftQKV128(FASTLLM_DRAFT_GRID_CONST Batch batch, const float *__restrict__ qNorm,
+        const float *__restrict__ kNorm, int rows, int heads, int kvHeads, int window, float eps, float theta) {
+    const int tokenIdx = blockIdx.x;
+    const auto r = DraftRow(batch, tokenIdx / rows);
+    if (!r.key || !r.value) return;
+    const int row = tokenIdx % rows;
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    __shared__ float cosine[64], sine[64], sQNorm[128], sKNorm[128];
+    if (t < 64) {
+        const float angle = r.positions[row] * powf(theta, -2.0f * t / 128.0f);
+        cosine[t] = RoundBF16(cosf(angle));
+        sine[t] = RoundBF16(sinf(angle));
+    }
+    if (t < 128) {
+        sQNorm[t] = qNorm[t];
+        sKNorm[t] = kNorm[t];
+    }
+    __syncthreads();
+    const int totalHeads = heads + kvHeads;
+    const int numWarps = blockDim.x >> 5;
+    const int qw = heads * 128, kw = kvHeads * 128, width = qw + 2 * kw;
+    const int base = r.live ? min(*r.live - 1, window - 1) : 0;
+    const BF16 *rowRaw = r.input + (size_t)row * width;
+    const int d0 = lane * 2, d1 = lane * 2 + 64;
+    const float c0 = cosine[d0], s0 = sine[d0];
+    const float c1 = cosine[d0 + 1], s1 = sine[d0 + 1];
+    for (int head = blockIdx.y * numWarps + warp; head < totalHeads; head += gridDim.y * numWarps) {
+        const bool isKey = head >= heads;
+        const int h = isKey ? head - heads : head;
+        const BF16 *src = rowRaw + (isKey ? qw : 0) + h * 128;
+        const float *norm = isKey ? sKNorm : sQNorm;
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + d0));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + d1));
+        float ss = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+        ss = __shfl_sync(0xffffffffu, WarpSum(ss), 0);
+        const float inv = rsqrtf(ss / 128.0f + eps);
+        const float a0 = (float)__float2bfloat16(RoundBF16(f0.x * inv) * norm[d0]);
+        const float a1 = (float)__float2bfloat16(RoundBF16(f0.y * inv) * norm[d0 + 1]);
+        const float b0 = (float)__float2bfloat16(RoundBF16(f1.x * inv) * norm[d1]);
+        const float b1 = (float)__float2bfloat16(RoundBF16(f1.y * inv) * norm[d1 + 1]);
+        const __nv_bfloat162 loOut = __halves2bfloat162(
+            __float2bfloat16(RoundBF16(a0 * c0) - RoundBF16(b0 * s0)),
+            __float2bfloat16(RoundBF16(a1 * c1) - RoundBF16(b1 * s1)));
+        const __nv_bfloat162 hiOut = __halves2bfloat162(
+            __float2bfloat16(RoundBF16(b0 * c0) + RoundBF16(a0 * s0)),
+            __float2bfloat16(RoundBF16(b1 * c1) + RoundBF16(a1 * s1)));
+        BF16 *dst = isKey ? r.key + (size_t)(base + row) * kw + h * 128
+                          : r.query + (size_t)row * qw + h * 128;
+        *reinterpret_cast<__nv_bfloat162 *>(dst + d0) = loOut;
+        *reinterpret_cast<__nv_bfloat162 *>(dst + d1) = hiOut;
+        if (isKey) {
+            BF16 *vdst = r.value + (size_t)(base + row) * kw + h * 128;
+            *reinterpret_cast<__nv_bfloat162 *>(vdst + d0) = *reinterpret_cast<const __nv_bfloat162 *>(src + kw + d0);
+            *reinterpret_cast<__nv_bfloat162 *>(vdst + d1) = *reinterpret_cast<const __nv_bfloat162 *>(src + kw + d1);
+        }
+    }
 }
 __global__ void BatchDraftShort(DraftBatch batch, int rows, int heads, int kvHeads, int dim, int window) {
     const auto r = DraftAttentionRow(batch, blockIdx.y / rows, rows, window);
@@ -4108,26 +4174,45 @@ bool FastllmCudaNaiveBatchDraftQKV(const fastllm::Data &raw,
     }
     Output(query, BFLOAT16, {1, raw.dims[1], heads * dim});
     for (int i = 0; i < count; ++i) descriptors[i].query = (BF16 *)query.cudaData + (size_t)i * rows * heads * dim;
-    if (descriptorsWorkspace && (count > kDraftBatchLimit || cacheBindings)) {
-        auto launch = [&](auto batch) {
-            BatchDraftQKV<<<dim3(heads + kvHeads, rows * count), 256, 0, cudaStreamPerThread>>>(batch,
+    const bool fastQkv128 = dim == 128 && (((uintptr_t)raw.cudaData | (uintptr_t)query.cudaData) & 3) == 0;
+    auto launchQkv = [&](auto batch, int nReq) {
+        if (fastQkv128) {
+            const int totalTokens = rows * nReq;
+            const int splitY = (totalTokens < 96 && heads + kvHeads >= 16) ? 2 : 1;
+            const int threads = splitY == 2 ? 128 : 256;
+            BatchDraftQKV128<<<dim3(totalTokens, splitY), threads, 0, cudaStreamPerThread>>>(batch,
+                (const float *)qNorm.cudaData, (const float *)kNorm.cudaData,
+                rows, heads, kvHeads, window, eps, theta);
+        } else {
+            BatchDraftQKV<<<dim3(heads + kvHeads, rows * nReq), 256, 0, cudaStreamPerThread>>>(batch,
                 (const float *)qNorm.cudaData, (const float *)kNorm.cudaData,
                 rows, heads, kvHeads, dim, window, eps, theta);
-        };
+        }
+    };
+    if (descriptorsWorkspace && (count > kDraftBatchLimit || cacheBindings)) {
+        const int arch = FastllmCudaRuntimeArch();
         if (count == 1 && cacheBindings) {
             auto row = descriptors.front();
             row.cacheTable = static_cast<const void *const *>(cacheBindings->cudaData);
-            launch(row);
-        } else if (count == 2 && cacheBindings && FastllmCudaRuntimeArch() == 90) {
-            launch(BindDraftRows<2>(descriptors, *cacheBindings));
-        } else if (count == 4 && cacheBindings && FastllmCudaRuntimeArch() == 90) {
-            launch(BindDraftRows<4>(descriptors, *cacheBindings));
-        } else if (count <= 8 && cacheBindings && FastllmCudaRuntimeArch() == 90) {
-            launch(BindDraftRows<8>(descriptors, *cacheBindings));
+            launchQkv(row, 1);
+        } else if (arch >= 90 && count <= 2) {
+            launchQkv(BindDraftRows<2>(descriptors, cacheBindings), count);
+        } else if (arch >= 90 && count <= 4) {
+            launchQkv(BindDraftRows<4>(descriptors, cacheBindings), count);
+        } else if (arch >= 90 && count <= 8) {
+            launchQkv(BindDraftRows<8>(descriptors, cacheBindings), count);
+        } else if (arch >= 90 && count <= 16) {
+            launchQkv(BindDraftRows<16>(descriptors, cacheBindings), count);
+        } else if (arch >= 90 && count <= 32) {
+            launchQkv(BindDraftRows<32>(descriptors, cacheBindings), count);
+        } else if (arch >= 90 && count <= 64) {
+            launchQkv(BindDraftRows<64>(descriptors, cacheBindings), count);
+        } else if (arch >= 90 && count <= 128) {
+            launchQkv(BindDraftRows<128>(descriptors, cacheBindings), count);
         } else {
             DeviceDraftBatch batch{DeviceDescriptors(descriptors, *descriptorsWorkspace),
                 cacheBindings ? (const uint64_t *)cacheBindings->cudaData : nullptr};
-            launch(batch);
+            launchQkv(batch, count);
         }
         CheckLaunch();
         return true;
@@ -4135,9 +4220,7 @@ bool FastllmCudaNaiveBatchDraftQKV(const fastllm::Data &raw,
     for (int first = 0; first < count; first += kDraftBatchLimit) {
         const int n = std::min(kDraftBatchLimit, count - first);
         DraftBatch batch{}; std::copy_n(descriptors.begin() + first, n, batch.rows);
-        BatchDraftQKV<<<dim3(heads + kvHeads, rows * n), 256, 0, cudaStreamPerThread>>>(batch,
-            (const float *)qNorm.cudaData, (const float *)kNorm.cudaData,
-            rows, heads, kvHeads, dim, window, eps, theta);
+        launchQkv(batch, n);
     }
     CheckLaunch();
     return true;
@@ -4201,22 +4284,40 @@ bool FastllmCudaNaiveBatchDraftAttention(const fastllm::Data &query,
                 BatchDraftFlash<<<grid, block, shared, cudaStreamPerThread>>>(batch, params);
             }
         };
+        const int arch = FastllmCudaRuntimeArch();
+        static const bool forceSmallFlash = [] {
+            const char *v = std::getenv("FASTLLM_DRAFT_FLASH_SMALL");
+            return v && std::atoi(v) == 1;
+        }();
+        auto launchFlash = [&](auto batch) {
+            if (forceSmallFlash || count <= 2) {
+                launchBound(batch);
+            } else {
+                BatchDraftFlash<<<grid, block, shared, cudaStreamPerThread>>>(batch, params);
+            }
+        };
         if (count == 1 && cacheBindings) {
             auto row = descriptors.front();
             row.cacheTable = static_cast<const void *const *>(cacheBindings->cudaData);
-            launchBound(row);
-        } else if (count == 2 && cacheBindings && FastllmCudaRuntimeArch() == 90) {
-            launchBound(BindDraftRows<2>(descriptors, *cacheBindings));
-        } else if (count == 4 && cacheBindings && FastllmCudaRuntimeArch() == 90) {
-            BatchDraftFlash<<<grid, block, shared, cudaStreamPerThread>>>(
-                BindDraftRows<4>(descriptors, *cacheBindings), params);
-        } else if (count <= 8 && cacheBindings && FastllmCudaRuntimeArch() == 90) {
-            BatchDraftFlash<<<grid, block, shared, cudaStreamPerThread>>>(
-                BindDraftRows<8>(descriptors, *cacheBindings), params);
+            launchFlash(row);
+        } else if (arch >= 90 && count <= 2) {
+            launchFlash(BindDraftRows<2>(descriptors, cacheBindings));
+        } else if (arch >= 90 && count <= 4) {
+            launchFlash(BindDraftRows<4>(descriptors, cacheBindings));
+        } else if (arch >= 90 && count <= 8) {
+            launchFlash(BindDraftRows<8>(descriptors, cacheBindings));
+        } else if (arch >= 90 && count <= 16) {
+            launchFlash(BindDraftRows<16>(descriptors, cacheBindings));
+        } else if (arch >= 90 && count <= 32) {
+            launchFlash(BindDraftRows<32>(descriptors, cacheBindings));
+        } else if (arch >= 90 && count <= 64) {
+            launchFlash(BindDraftRows<64>(descriptors, cacheBindings));
+        } else if (arch >= 90 && count <= 128) {
+            launchFlash(BindDraftRows<128>(descriptors, cacheBindings));
         } else {
             DeviceDraftBatch batch{DeviceDescriptors(descriptors, scores),
                 cacheBindings ? (const uint64_t *)cacheBindings->cudaData : nullptr};
-            BatchDraftFlash<<<grid, block, shared, cudaStreamPerThread>>>(batch, params);
+            launchFlash(batch);
         }
         CheckLaunch(); return true;
     }
@@ -4731,7 +4832,7 @@ void FastllmCudaNaiveRope(fastllm::Data &input, const fastllm::Data &positions,
                             "Invalid Naive-N0.5 RoPE input.");
     const uint64_t rows = input.Count(0) / dim / heads;
     const bool tokenRope = heads >= 8 && rotaryDim <= 256 &&
-        (rows >= 512 || (rows >= 64 && FastllmCudaRuntimeArch() == 90));
+        (rows >= 512 || (rows >= 64 && FastllmCudaRuntimeArch() >= 90));
     auto kernel = tokenRope ? RopeToken : Rope;
     kernel<<<tokenRope ? rows : rows * heads, tokenRope ? 256 : 128>>>((BF16 *)input.cudaData,
         (const float *)positions.cudaData, heads, dim, rotaryDim, theta);
@@ -5152,7 +5253,7 @@ bool FastllmCudaNaiveBatchRopeAppendCache(fastllm::Data &q, const fastllm::Data 
         [](const FastllmNaiveRopeCacheRow &r) { return r.verifyOffset >= 0 || r.cacheOffset >= 0; });
 #if CUDART_VERSION >= 12010
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12080
-    const bool vectorVerify = arch == 90 && packedQkv && count >= 8 && dim == 192 && valueDim == 128 &&
+    const bool vectorVerify = arch >= 90 && packedQkv && count >= 8 && dim == 192 && valueDim == 128 &&
         rotaryDim == 64 && !descriptors.front().fp4 &&
         !(reinterpret_cast<uintptr_t>(q.cudaData) % alignof(uint4)) &&
         !(reinterpret_cast<uintptr_t>(packedQkv->cudaData) % alignof(uint4));
@@ -5171,7 +5272,7 @@ bool FastllmCudaNaiveBatchRopeAppendCache(fastllm::Data &q, const fastllm::Data 
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12080
             if (vectorVerify) {
                 const int vectors = (heads + kvHeads) * 24 + kvHeads * 16;
-                VerifyPackedSwaRope<<<dim3(n, (vectors + 127) / 128), 128>>>(
+                VerifyPackedSwaRope<<<dim3(n, (vectors + 255) / 256), 256>>>(
                     batch, heads, kvHeads, theta, __float2bfloat16_rn(valueScale));
                 continue;
             }
@@ -10122,8 +10223,8 @@ bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::
         return groups <= 16 ? 16 : groups <= 32 ? 8 : 4;
     };
     const int firstCount = std::min(total, limit);
-    const int splits = splitCount(firstCount);
-    const bool split = splits > 1;
+    int splits = splitCount(firstCount);
+    bool split = splits > 1;
     const bool pack = target.Matches(total, heads * valueDim);
     auto kernel = split ? bw::Decode<true> : pack ? bw::Decode<false, 1, true> : bw::Decode<false>;
     if (eightHeads) {
@@ -10132,14 +10233,65 @@ bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::
                  pack ? bw::Decode<false, 1, true, Batch, 8> : bw::Decode<false, 1, false, Batch, 8>;
     }
     int groupsPerBlock = 1, sharedBytes = bw::Layout<1>::Bytes;
+    bool useCompact = false;
 #ifdef FASTLLM_ENABLE_BLACKWELL_DSA
-    if (!eightHeads && total >= 64 && kvHeads % 2 == 0) {
+    bw::DecodeKernel<naive_attention_bulk::CompactBatch> compactKernel = nullptr;
+    if (!eightHeads && total >= 32 && kvHeads % 2 == 0) {
         auto paired = bw::GroupedDecodeKernel(pack, fp4);
         const int pairedBytes = fp4 ? bw::Layout<4>::Bytes : bw::Layout<2>::Bytes;
         if (BulkKernelSupported(paired, pairedBytes, 100)) {
             kernel = paired;
             groupsPerBlock = fp4 ? 4 : 2;
             sharedBytes = pairedBytes;
+            useCompact = total > naive_attention_bulk::BatchLimit && CompactAttentionSupported(rows);
+            // Wave-quantization dynamic Split-KV for Groups=2 (2 CTAs/SM).
+            if (groupsPerBlock == 2) {
+                static const int dsaSplitEnv = [] {
+                    const char *v = std::getenv("FASTLLM_DSA_SPLIT");
+                    return v ? std::atoi(v) : 0;
+                }();
+                const int launchRows = std::min(total, useCompact ? naive_attention_bulk::CompactLimit : limit);
+                int bestS = 1;
+                if (dsaSplitEnv >= 1 && dsaSplitEnv <= 4) {
+                    bestS = dsaSplitEnv;
+                } else {
+                    int sms = 148;
+                    int dev = 0;
+                    if (cudaGetDevice(&dev) == cudaSuccess)
+                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+                    const int wave = std::max(1, sms * 2);
+                    const int baseBlocks = launchRows * (kvHeads / 2);
+                    if (baseBlocks < 3 * wave) {
+                        double bestCost = double((baseBlocks + wave - 1) / wave);
+                        for (int s = 2; s <= 4; ++s) {
+                            const int waves = (baseBlocks * s + wave - 1) / wave;
+                            const double cost = double(waves) / double(s) + 0.065;
+                            if (cost + 1e-6 < bestCost) {
+                                bestCost = cost;
+                                bestS = s;
+                            }
+                        }
+                    }
+                }
+                if (bestS > 1) {
+                    auto splitPaired = bw::GroupedSplitDecodeKernel<naive_attention_bulk::Batch>();
+                    if (BulkKernelSupported(splitPaired, sharedBytes, 100)) {
+                        splits = bestS;
+                        split = true;
+                        kernel = splitPaired;
+                    }
+                }
+            }
+            if (useCompact) {
+                auto candidate = (groupsPerBlock == 2 && split)
+                    ? bw::GroupedSplitDecodeKernel<naive_attention_bulk::CompactBatch>()
+                    : bw::GroupedDecodeKernel<naive_attention_bulk::CompactBatch>(pack, fp4);
+                if (BulkKernelSupported(candidate, sharedBytes, 100)) {
+                    compactKernel = candidate;
+                } else {
+                    useCompact = false;
+                }
+            }
         }
     }
 #endif
@@ -10153,7 +10305,7 @@ bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::
     float *parts = nullptr;
     float2 *stats = nullptr;
     if (split || tailSplits > 1) {
-        const int partRows = split ? firstCount : tailRows;
+        const int partRows = split ? std::min(total, useCompact ? naive_attention_bulk::CompactLimit : limit) : tailRows;
         const int partSplits = split ? splits : tailSplits;
         Output(scratch.attentionPartial, FLOAT32, {partRows, heads, partSplits, 128});
         Output(scratch.attentionScores, FLOAT32, {partRows, heads, partSplits, 2});
@@ -10174,24 +10326,19 @@ bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::
                 out, heads, parts, stats, target, first);
             // Consume this descriptor batch before reusing its split workspace.
             if (partitions > 1) {
+                const dim3 mergeGrid((heads + 3) / 4, count);
                 if (pack)
-                    bw::Merge<true><<<dim3(heads, count), 32>>>(parts, stats, bias, out, heads, partitions, target, first);
+                    bw::Merge<true><<<mergeGrid, 128>>>(parts, stats, bias, out, heads, partitions, target, first);
                 else
-                    bw::Merge<false><<<dim3(heads, count), 32>>>(parts, stats, bias, out, heads, partitions, {});
+                    bw::Merge<false><<<mergeGrid, 128>>>(parts, stats, bias, out, heads, partitions, {});
             }
         }
     };
 #ifdef FASTLLM_ENABLE_BLACKWELL_DSA
-    bool launched = false;
-    if (groupsPerBlock > 1 && total > naive_attention_bulk::BatchLimit && CompactAttentionSupported(rows)) {
-        auto compact = bw::GroupedDecodeKernel<naive_attention_bulk::CompactBatch>(pack, fp4);
-        if (BulkKernelSupported(compact, sharedBytes, 100)) {
-            naive_attention_bulk::CompactBatch batch{};
-            launch(compact, batch, 0, total, splits);
-            launched = true;
-        }
-    }
-    if (!launched)
+    if (useCompact && compactKernel) {
+        naive_attention_bulk::CompactBatch batch{};
+        launch(compactKernel, batch, 0, total, splits);
+    } else
 #endif
     {
         naive_attention_bulk::Batch batch{};
