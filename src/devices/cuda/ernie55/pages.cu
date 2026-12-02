@@ -57,11 +57,27 @@ public:
         rows = bytes / rowBytes;
     }
     int Rows() const override { return rows; }
-    PageHandle Acquire() override {
+    size_t PageBytes() const override { return bytes; }
+    size_t IdlePages() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        return idle.size();
+    }
+    size_t PhysicalPages() const override {
+        std::lock_guard<std::mutex> lock(mutex);
+        return physical;
+    }
+    PageHandle TryAcquire() override {
         auto page = std::make_shared<PhysicalPage>();
         page->owner = shared_from_this();
         std::lock_guard<std::mutex> lock(mutex);
-        if (idle.empty()) Check(Api().cuMemCreateFn(&page->handle, bytes, &prop, 0), "page allocation");
+        if (idle.empty()) {
+            CUmemGenericAllocationHandle handle = 0;
+            const auto rc = Api().cuMemCreateFn(&handle, bytes, &prop, 0);
+            if (rc == CUDA_ERROR_OUT_OF_MEMORY) return {};
+            Check(rc, "page allocation");
+            page->handle = handle;
+            ++physical;
+        }
         else { page->handle = idle.back(); idle.pop_back(); }
         return page;
     }
@@ -69,15 +85,17 @@ public:
         std::lock_guard<std::mutex> lock(mutex);
         // One pair per DSA layer suffices to reuse a retired TP request's tail.
         if (idle.size() < 12) idle.push_back(handle);
-        else Api().cuMemReleaseFn(handle);
+        else { Api().cuMemReleaseFn(handle); --physical; }
     }
     ~Pool() { for (auto handle : idle) Api().cuMemReleaseFn(handle); }
 private:
-    std::mutex mutex;
+    size_t physical = 0;
+    mutable std::mutex mutex;
     std::vector<CUmemGenericAllocationHandle> idle;
 };
 class Mapping final : public PagedRows {
     std::shared_ptr<Pool> pool;
+    std::shared_ptr<PageBank> bank;
     std::vector<PageHandle> pages;
     std::unique_ptr<Data> shortPage;
     CUdeviceptr base = 0;
@@ -106,7 +124,8 @@ class Mapping final : public PagedRows {
         if (address) Api().cuMemAddressFreeFn(address, reservation);
     }
 public:
-    explicit Mapping(std::shared_ptr<Pool> p) : pool(std::move(p)) {}
+    Mapping(std::shared_ptr<Pool> p, std::shared_ptr<PageBank> b) : pool(std::move(p)), bank(std::move(b)) {}
+    size_t SharedPages() const override { return shared; }
     ~Mapping() { Release(base, mapped, reserved); }
     void Share(const PageHandle &page) override {
         if (mapped || shortPage || page->owner != pool)
@@ -147,7 +166,17 @@ public:
             reserved = next;
         }
         while (mapped < count) {
-            if (pages.size() == mapped) pages.push_back(pool->Acquire());
+            if (pages.size() == mapped) {
+                if (bank) {
+                    if (bank->empty()) throw std::logic_error("ERNIE admitted KV page reservation exhausted");
+                    pages.push_back(std::move(bank->back()));
+                    bank->pop_back();
+                } else {
+                    auto page = pool->TryAcquire();
+                    if (!page) throw CudaWorkspaceExhausted("ERNIE CUDA KV page allocation exhausted device memory");
+                    pages.push_back(std::move(page));
+                }
+            }
             Map(base + mapped * pool->bytes, mapped);
             ++mapped;
         }
@@ -174,11 +203,11 @@ std::shared_ptr<GpuPagePool> GpuPagePool::Create(int device, size_t width) {
         return {};
     return std::make_shared<Pool>(device, width);
 }
-std::unique_ptr<PagedRows> PagedRows::Create(const std::shared_ptr<GpuPagePool> &p) {
-    return std::make_unique<Mapping>(std::static_pointer_cast<Pool>(p));
+std::unique_ptr<PagedRows> PagedRows::Create(const std::shared_ptr<GpuPagePool> &p, std::shared_ptr<PageBank> bank) {
+    return std::make_unique<Mapping>(std::static_pointer_cast<Pool>(p), std::move(bank));
 }
 #else
 std::shared_ptr<GpuPagePool> GpuPagePool::Create(int, size_t) { return {}; }
-std::unique_ptr<PagedRows> PagedRows::Create(const std::shared_ptr<GpuPagePool> &) { return {}; }
+std::unique_ptr<PagedRows> PagedRows::Create(const std::shared_ptr<GpuPagePool> &, std::shared_ptr<PageBank>) { return {}; }
 #endif
 }

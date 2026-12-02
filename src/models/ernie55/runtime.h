@@ -9,10 +9,20 @@
 namespace fastllm::ernie55 {
 struct Request {
     int length = 0;
+    int inputRows = 0, reservedRows = 0;
+    std::vector<std::shared_ptr<PageBank>> pageBanks;
     std::vector<int> prompt;
     uint64_t prefixParent = 0, historyGeneration = 0;
     void Track(const std::shared_ptr<PrefixPage> &page, const DecoderLayers &decoderLayers, int rows);
-    std::shared_ptr<PrefixPage> partial;
+    std::shared_ptr<PrefixPage> partial, recordingTail;
+    int forkPage = 0;
+    bool NeedsCheckpoint(int page, int pages) const {
+        // Stable interior points for forks plus the last complete prompt page.
+        if (page == pages || page == forkPage) return true;
+        // Pages 1, 4, 16, ... remain useful across different prompt lengths.
+        while (page % 4 == 0) page /= 4;
+        return page == 1;
+    }
     std::vector<std::shared_ptr<PrefixPage>> restored;
     std::vector<RequestRankCache> ranks;
     std::vector<std::array<Data, 3>> draftKV;
@@ -62,6 +72,17 @@ struct Rank : CudaLayerBackend {
 };
 using RankTask = std::function<void(Rank &)>;
 using RunRanks = std::function<void(const RankTask &)>;
+uint64_t KvMemoryGuard(uint64_t total);
+uint64_t KvShortfall(const Rank &rank, const PrefixUsage &usage, uint64_t free, uint64_t total,
+                     uint64_t additional, uint64_t rankLimit);
+// Bind immutable shared pages before reclaiming cold cache entries. Private
+// backing is obtained on every rank before the request can enter a collective.
+void BindKvBanks(Request &request, const std::vector<std::unique_ptr<Rank>> &ranks, const DecoderLayers &layers);
+bool CanPrefillWithoutExpandedKv(const Request &request, int promptRows, int chunkRows,
+                                 const std::vector<std::unique_ptr<Rank>> &ranks, const DecoderLayers &layers);
+bool ReserveKvRows(Request &request, int end, int dsaLayers, uint64_t auxiliaryBytes,
+                   uint64_t rankLimit, PrefixStore &prefixes, bool evictPacked,
+                   const std::vector<std::unique_ptr<Rank>> &ranks, const RunRanks &run);
 void EmbedTokens(const Data &embedding, const std::vector<int> &tokens, int device, Data &hidden);
 std::vector<int> Speculate(const RunRanks &run, const Data &embedding, const DecoderLayers &decoderLayers,
                            Request &request, int anchor, int noise, int block, int limit, float confidence, const GenerationConfig &config);

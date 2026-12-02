@@ -9,6 +9,7 @@
 #include "runtime.h"
 #include "utils/recurrent_prefix_cache.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
+#include "devices/cuda/cudaworkspace.h"
 #include "utils/cuda_row_sampling.h"
 #include "executor.h"
 #include "utils/persistent_worker_group.h"
@@ -25,6 +26,26 @@ struct Ernie55Model::Runtime {
     std::unique_ptr<ernie55::PrefixLayout> prefixLayout;
     ernie55::PrefixStore prefixes;
     uint64_t historyGeneration = 0;
+    int dsaLayers = 0;
+    bool pageAdmission = false;
+    uint64_t auxiliaryBytes = 0, rankKvLimit = UINT64_MAX;
+    std::map<const ResponseContext *, uint64_t> admitted;
+    std::set<const ResponseContext *> waiting;
+    ResponseContext *exclusive = nullptr;
+
+    uint64_t AuxiliaryBytes(int end) const {
+        // Compact DSA/index history and HCA compressed rows may coexist with
+        // the expanded pages. Each HCA request also owns BF16/FP32 ring buffers.
+        const auto &layout = *prefixLayout;
+        const uint64_t shortKv = end <= 128 && end < layout.rows ? uint64_t(128) * layout.width * 4 * dsaLayers : 0;
+        return shortKv + ((uint64_t(end) + layout.rows - 1) / layout.rows) * layout.historyBytes +
+               5 * layout.checkpointBytes;
+    }
+    bool Reserve(ernie55::Request &req, int end, uint64_t totalAuxiliary) {
+        return ernie55::ReserveKvRows(req, end, dsaLayers, totalAuxiliary, rankKvLimit,
+            prefixes, admitted.empty() || exclusive, ranks, [&](const ernie55::RankTask &task) { Run(task); });
+    }
+
     bool graphAttempted = false, graphReady = false, fullReady = false, sparseReady = false;
     bool replayReported[2] = {};
     std::vector<void *> graphScratch;
@@ -245,15 +266,25 @@ void Ernie55Model::PrepareRuntime() {
         int pageRows = rt.ranks.front()->pagePool ? rt.ranks.front()->pagePool->Rows() : 128;
         for (auto &rank : rt.ranks)
             AssertInFastLLM((rank->pagePool ? rank->pagePool->Rows() : 128) == pageRows, "ERNIE TP KV page size mismatch");
+        rt.pageAdmission = std::all_of(rt.ranks.begin(), rt.ranks.end(), [](const auto &rank) { return bool(rank->pagePool); });
         rt.prefixLayout = std::make_unique<ernie55::PrefixLayout>(decoderLayers, pageRows, 64 / count * 256, proposals > 0);
-        // Charge the expanded K/V even while the prefix still uses its compact representation.
-        uint64_t budget = 2ULL << 30;
+        rt.dsaLayers = std::count_if(decoderLayers.begin(), decoderLayers.end(), [](const auto &l) {
+            return l.attention == ernie55::AttentionKind::Dsa;
+        });
+        if (kvCacheLimit > 0) rt.rankKvLimit = uint64_t(kvCacheLimit) / count;
+        uint64_t perRank = UINT64_MAX;
         for (int device : rt.devices) {
             uint64_t free, total;
-            if (FastllmCudaGetMemoryInfo(device, free, total)) budget = std::min(budget, free / 8);
+            if (!FastllmCudaGetMemoryInfo(device, free, total)) { perRank = 0; break; }
+            // Active KV and graph workspaces grow outside the history allocator.
+            const uint64_t reserve = ernie55::KvMemoryGuard(total);
+            perRank = std::min(perRank, std::min(free / 2, free > reserve ? free - reserve : 0));
         }
-        rt.prefixes.limit = std::min<size_t>(budget / rt.prefixLayout->maxBytes,
+        perRank = std::min(perRank, rt.rankKvLimit);
+        for (int r = 0; r < count; ++r) rt.prefixes.rankUsage.push_back(std::make_shared<ernie55::PrefixUsage>(perRank));
+        rt.prefixes.limit = std::min<size_t>(perRank / rt.prefixLayout->historyBytes,
             RecurrentPrefixLimit("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", INT_MAX));
+        if (GetMaxTokens() > 0) rt.prefixes.limit = std::min(rt.prefixes.limit, size_t(GetMaxTokens() / pageRows));
         if (rt.ranks.front()->groupedMoe)
             fprintf(stderr, "[FastLLM] ERNIE TP4 routed experts: SM120 MXFP8 x MXFP4 grouped GEMM.\n");
     } catch (...) {
@@ -293,6 +324,24 @@ int Ernie55Model::ForwardSequence(const Data &input, int offset, int length, int
         req = std::make_shared<ernie55::Request>(rt.ranks.size(), block_cnt);
         cache.kvStorageOwner = req;
     }
+    int limit = std::min(proposals, max_positions - start - 1);
+    const int promptLength = config.input_token_length > 0 ? config.input_token_length : (req ? req->inputRows : 0);
+    if (promptLength > 0 && config.output_token_limit > 0)
+        limit = std::min(limit, config.output_token_limit - (start - promptLength) - 2);
+    // An exclusive request can extend its bank before decode or speculative verification.
+    if (rt.exclusive && req && rt.exclusive->pastKeyValues.front().first.kvStorageOwner == req && req->pending.empty()) {
+        const int ahead = length == 1 && start >= promptLength ? std::max(0, limit) : 0;
+        const int end = start + length + ahead;
+        if (end > req->reservedRows) {
+            auto &previous = rt.admitted.at(rt.exclusive);
+            const auto next = rt.AuxiliaryBytes(end);
+            const auto total = rt.auxiliaryBytes - previous + next;
+            if (!rt.Reserve(*req, end, total))
+                throw CudaWorkspaceExhausted("ERNIE request reached its physical KV capacity");
+            previous = next;
+            rt.auxiliaryBytes = total;
+        }
+    }
     std::shared_ptr<ernie55::PrefixPage> terminal;
     if (req && !req->restored.empty()) {
         if (start + 1 == int(req->restored.size()) * rt.prefixLayout->rows) {
@@ -319,13 +368,10 @@ int Ernie55Model::ForwardSequence(const Data &input, int offset, int length, int
         return next.second;
     }
     AssertInFastLLM(req->length == start, "ERNIE KV continuation position mismatch");
-    int limit = std::min(proposals, max_positions - start - 1);
-    if (config.input_token_length > 0 && config.output_token_limit > 0)
-        limit = std::min(limit, config.output_token_limit - (start - config.input_token_length) - 2);
     const bool supported = !config.NeedsTokenHistory() && !config.output_logits && !retLogits &&
                            !config.tool_call_grammar && !config.tool_call_token_mask &&
                            config.tool_call_allowed_token_ids.empty() && config.output_token_least <= 0;
-    const bool promptRow = config.input_token_length > start || start < int(req->prompt.size());
+    const bool promptRow = promptLength > start || start < int(req->prompt.size());
     if (!terminal && !promptRow && limit > 0 && supported && length == 1 && start > 0 &&
         !isIntermediateChunkedPrefill && config.prefill_chunk_remaining < 0) {
         auto tokens = ernie55::Speculate(runRanks, embedding, decoderLayers, *req, anchor, noiseToken, draftBlock, limit, draftConfidence, config);
@@ -365,27 +411,37 @@ int Ernie55Model::ForwardSequence(const Data &input, int offset, int length, int
     std::vector<std::shared_ptr<ernie55::PrefixPage>> pages;
     if (!terminal && cacheEnd > start && req->historyGeneration == rt.historyGeneration) {
         const int endPage = (cacheEnd + layout.rows - 1) / layout.rows;
-        bool room = rt.prefixes.MakeRoom(req->prefixParent, endPage - firstPage);
-        const size_t required = size_t(endPage - firstPage) * layout.bytes + 2 * layout.maxBytes;
-        for (int device : rt.devices) {
+        size_t bytes = 0;
+        for (int i = firstPage; i < endPage; ++i) {
+            if (i == firstPage && req->partial) {
+                pages.push_back(std::move(req->partial));
+                continue;
+            }
+            const bool checkpoint = req->NeedsCheckpoint(i + 1, req->prompt.size() / layout.rows);
+            pages.push_back(std::make_shared<ernie55::PrefixPage>(checkpoint, rt.prefixes.rankUsage));
+            bytes += layout.historyBytes + (checkpoint ? layout.checkpointBytes : 0);
+        }
+        bool room = rt.prefixes.MakeRoom(req->prefixParent, pages.size(), bytes);
+        for (const auto &rank : rt.ranks) {
             uint64_t free, total;
-            while (room && FastllmCudaGetMemoryInfo(device, free, total) && free < required)
-                room = rt.prefixes.EvictLeaf(req->prefixParent);
+            while (room && FastllmCudaGetMemoryInfo(rank->device, free, total)) {
+                const auto missing = ernie55::KvShortfall(*rank, *rt.prefixes.rankUsage[rank->id], free, total,
+                                                          bytes + rt.auxiliaryBytes, rt.rankKvLimit);
+                if (!missing) break;
+                room = rt.prefixes.Reclaim(rank->id, req->prefixParent, missing);
+            }
         }
         if (!room) {
+            pages.clear();
             req->prompt.clear();
-            req->partial.reset();
         }
-        for (int i = firstPage; room && i < endPage; ++i)
-            pages.push_back(i == firstPage && req->partial ? std::move(req->partial)
-                                                           : std::make_shared<ernie55::PrefixPage>(rt.ranks.size()));
     }
     if (!pages.empty()) {
         // Optional history storage must succeed on every rank before any rank enters NCCL.
         std::vector<int> ready(rt.ranks.size());
         runRanks([&](ernie55::Rank &rank) {
             ready[rank.id] = std::all_of(pages.begin(), pages.end(), [&](const auto &page) {
-                return page->ranks[rank.id]->TryAllocate(rank.device, layout);
+                return page->ranks[rank.id]->TryAllocate(rank.device, layout, page->checkpoint);
             });
         });
         if (std::find(ready.begin(), ready.end(), 0) != ready.end()) {
@@ -481,14 +537,15 @@ int Ernie55Model::ForwardSequence(const Data &input, int offset, int length, int
         const int pos = (firstPage + i) * layout.rows;
         if (pos + layout.rows > cacheEnd) { req->partial = pages[i]; break; }
         ernie55::PrefixKey key{req->prefixParent, {req->prompt.begin() + pos, req->prompt.begin() + pos + layout.rows}};
-        auto canonical = rt.prefixes.Find(key);
-        // Another forward may have populated this branch while this request waited.
-        // Keep its checkpoint and the active request's arithmetic independently consistent.
-        if (canonical) { req->prompt.clear(); break; }
+        pages[i]->previous = std::move(req->recordingTail);
         rt.prefixes.Publish(key, pages[i]);
+        req->recordingTail = pages[i];
         req->Track(pages[i], decoderLayers, layout.rows);
     }
-    if (start + length >= int(req->prompt.size())) std::vector<int>().swap(req->prompt);
+    if (start + length >= int(req->prompt.size())) {
+        std::vector<int>().swap(req->prompt);
+        req->recordingTail.reset();
+    }
     if (replay && !rt.replayReported[full]) {
         rt.replayReported[full] = true;
         fprintf(stderr, "[Fastllm] ERNIE %s decode replayed %zu CUDA Graph launches per rank on %zu devices.\n",
@@ -554,6 +611,7 @@ bool Ernie55Model::TryRestoreRequestHistory(ResponseContext *ctx) {
     std::lock_guard<std::mutex> lock(runtime->mutex);
     auto &rt = *runtime;
     auto &root = ctx->pastKeyValues.front().first;
+    if (rt.waiting.count(ctx) || rt.exclusive || rt.admitted.count(ctx)) return false;
     if (!ctx->cacheLen) root.kvStorageOwner.reset();
     if (!saveHistoryChat || !rt.prefixLayout || !rt.prefixes.limit || ctx->cacheLen ||
         !ctx->multimodalInput.empty() || IsPDDecode()) return false;
@@ -565,13 +623,19 @@ bool Ernie55Model::TryRestoreRequestHistory(ResponseContext *ctx) {
     // Bound both the retained pages and one request's unpublished recording.
     int cap = std::min<size_t>(tokens.size(), rt.prefixes.limit * rows);
     req->prompt.assign(tokens.begin(), tokens.begin() + cap);
+    uint64_t parent = 0;
     for (int pos = 0; pos + rows <= cap; pos += rows) {
-        ernie55::PrefixKey key{req->prefixParent, {tokens.begin() + pos, tokens.begin() + pos + rows}};
+        ernie55::PrefixKey key{parent, {tokens.begin() + pos, tokens.begin() + pos + rows}};
         auto page = rt.prefixes.Find(key);
         if (!page) break;
-        req->restored.push_back(page);
-        req->Track(page, decoderLayers, rows);
+        req->forkPage = pos / rows + 1;
+        parent = page->id;
+        if (page->checkpoint) req->recordingTail = page;
     }
+    for (auto page = req->recordingTail; page; page = page->previous)
+        req->restored.push_back(page);
+    std::reverse(req->restored.begin(), req->restored.end());
+    for (const auto &page : req->restored) req->Track(page, decoderLayers, rows);
     // Keep one scheduler input slot for sampling. On an exact hit its cached
     // residual feeds the vocabulary head; attention and experts are already complete.
     ctx->cacheLen = std::min(int(req->restored.size()) * rows, int(tokens.size()) - 1);
@@ -585,6 +649,94 @@ bool Ernie55Model::TryRestoreRequestHistory(ResponseContext *ctx) {
     return false;
 #endif
 }
+bool Ernie55Model::CanAdmitResponseContext(const ResponseContext *ctx) const {
+#ifdef FASTLLM_ERNIE55_CUDA
+    auto &rt = *runtime;
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    return rt.admitted.count(ctx) || (!rt.exclusive && !rt.waiting.count(ctx));
+#else
+    return true;
+#endif
+}
+bool Ernie55Model::TryAdmitResponseContext(ResponseContext *ctx) {
+#ifdef FASTLLM_ERNIE55_CUDA
+    auto &rt = *runtime;
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    PrepareRuntime();
+    if (!rt.pageAdmission || rt.admitted.count(ctx)) return true;
+    if (rt.exclusive || rt.waiting.count(ctx)) return false;
+    auto &root = ctx->pastKeyValues.front().first;
+    auto req = std::static_pointer_cast<ernie55::Request>(root.kvStorageOwner);
+    if (!req) req = std::make_shared<ernie55::Request>(rt.ranks.size(), block_cnt);
+    ernie55::BindKvBanks(*req, rt.ranks, decoderLayers);
+    const int input = int(ctx->allTokens.size());
+    req->inputRows = input;
+    const int limit = tokensLimit > 0 ? std::min(max_positions, tokensLimit) : max_positions;
+    const int output = ctx->generationConfig.output_token_limit;
+    int end = output > 0 ? int(std::min<int64_t>(limit, int64_t(input) + output - 1)) : limit;
+    end = std::max(input, end);
+    const bool compact = output == 1 && ernie55::CanPrefillWithoutExpandedKv(*req, ctx->currentTokens.size(),
+        GetChunkedPrefillSize(), rt.ranks, decoderLayers);
+    auto auxiliary = rt.AuxiliaryBytes(end);
+    bool ready = rt.Reserve(*req, compact ? 0 : end, rt.auxiliaryBytes + auxiliary);
+    if (!ready && rt.admitted.empty() && end > input) {
+        // An oversized output allowance need not prevent a short answer.
+        // With no peers, grow one block at a time up to actual GPU capacity.
+        end = input;
+        auxiliary = rt.AuxiliaryBytes(end);
+        ready = rt.Reserve(*req, end, auxiliary);
+        if (ready) rt.exclusive = ctx;
+    }
+    if (ready) {
+        rt.admitted.emplace(ctx, auxiliary);
+        rt.auxiliaryBytes += auxiliary;
+        root.kvStorageOwner = std::move(req);
+        return true;
+    }
+    // Deferred restore may already have pinned complete prefix pages. Return
+    // them before waiting so the active decoders keep their forward progress.
+    root.kvStorageOwner.reset();
+    if (ctx->cacheLen) {
+        ctx->currentTokens = ctx->allTokens;
+        ctx->cacheLen = 0;
+        root.dims.clear();
+        root.expansionDims.clear();
+        root.strides.clear();
+    }
+    if (rt.admitted.empty()) {
+        ctx->error = ResponseContextErrorPromptTooLong;
+        ctx->isEnding = true;
+        fprintf(stderr, "[Fastllm] ERNIE prompt of %d tokens exceeds available KV capacity.\n", input);
+        NotifyResponseReady();
+    } else {
+        // The scheduler checks deferred history once. This tentative restore was
+        // rolled back, so retry the trie after a slot opens (even after a cold miss).
+        ctx->intParams.erase("deferred_history_checked");
+        rt.waiting.insert(ctx);
+        if (verbose) fprintf(stderr, "[Fastllm] ERNIE KV admission deferred %d input tokens (%zu active).\n", input, rt.admitted.size());
+    }
+    return false;
+#else
+    return true;
+#endif
+}
+void Ernie55Model::OnResponseContextRemoved(ResponseContext *ctx) {
+#ifdef FASTLLM_ERNIE55_CUDA
+    auto &rt = *runtime;
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    rt.waiting.erase(ctx);
+    auto it = rt.admitted.find(ctx);
+    if (it == rt.admitted.end()) return;
+    rt.auxiliaryBytes -= it->second;
+    rt.admitted.erase(it);
+    auto &root = ctx->pastKeyValues.front().first;
+    root.kvStorageOwner.reset();
+    root.expansionDims.clear();
+    root.dims.clear();
+    rt.waiting.clear();
+    if (rt.exclusive == ctx) rt.exclusive = nullptr;
+#endif
+}
 void Ernie55Model::OnResponseContextFinished(ResponseContext *ctx) {
 #ifdef FASTLLM_ERNIE55_CUDA
     if (proposals && ctx && !ctx->pastKeyValues.empty()) {
@@ -593,6 +745,7 @@ void Ernie55Model::OnResponseContextFinished(ResponseContext *ctx) {
             fprintf(stderr, "[Fastllm] ERNIE DSpark rounds=%d proposed=%d accepted=%d\n",
                     req->rounds, req->proposed, req->accepted);
     }
+    OnResponseContextRemoved(ctx);
 #endif
 }
 static int Position(const Data &positions) {

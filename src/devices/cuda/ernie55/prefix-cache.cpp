@@ -2,34 +2,73 @@
 
 namespace fastllm::ernie55 {
 PrefixLayout::PrefixLayout(const DecoderLayers &decoderLayers, int n, int w, bool draft) : rows(n), width(w) {
-    size_t offsetBytes = 0, expandedBytes = 0;
+    historyBytes = 0;
+    size_t windows = 0;
     for (const auto &layer : decoderLayers) {
-        offset.push_back(offsetBytes);
-        if (layer.attention == AttentionKind::Hca) offsetBytes += size_t(127 + rows / 128) * 512 * 2;
-        else {
-            offsetBytes += size_t(rows) * (512 + 64 + 128) * 2;
-            expandedBytes += size_t(rows) * width * 4;
+        offset.push_back(historyBytes);
+        windowOffset.push_back(windows);
+        if (layer.attention == AttentionKind::Hca) {
+            historyBytes += size_t(rows / 128) * 512 * 2;
+            windows += 127 * 512 * 2;
+        } else {
+            historyBytes += size_t(rows) * (512 + 64 + 128) * 2;
         }
     }
-    draftOffset = offsetBytes;
-    terminalOffset = offsetBytes + (draft ? 3 * 128 * 512 * 2 : 0);
-    bytes = terminalOffset + 4 * 4096 * 2;
-    maxBytes = bytes + expandedBytes;
+    // A checkpoint appends the local attention windows and the terminal row.
+    for (auto &at : windowOffset) at += historyBytes;
+    draftOffset = historyBytes + windows;
+    terminalOffset = draftOffset + (draft ? 3 * 128 * 512 * 2 : 0);
+    checkpointBytes = terminalOffset + 4 * 4096 * 2 - historyBytes;
+    expandedPairBytes = size_t(rows) * width * 4;
 }
-PrefixPage::PrefixPage(int tp) {
-    for (int r = 0; r < tp; ++r) ranks.push_back(std::make_shared<PrefixShard>());
+PrefixPage::PrefixPage(bool checkpoint, const std::vector<std::shared_ptr<PrefixUsage>> &rankUsage)
+    : checkpoint(checkpoint) {
+    for (const auto &usage : rankUsage) {
+        ranks.push_back(std::make_shared<PrefixShard>());
+        ranks.back()->usage = usage;
+    }
 }
-bool PrefixShard::TryAllocate(int device, const PrefixLayout &layout) {
+bool PrefixShard::TryAllocate(int device, const PrefixLayout &layout, bool checkpoint) {
     if (packed.cudaData) return true;
+    const size_t bytes = layout.historyBytes + (checkpoint ? layout.checkpointBytes : 0);
     packed.directMemory = true;
     packed.ToDevice(CUDA, {device}, false);
-    packed.Resize({int(layout.bytes)});
-    const auto status = FastllmCudaTryDirectMalloc(&packed.cudaData, layout.bytes);
+    packed.Resize({int(bytes)});
+    const auto status = FastllmCudaTryDirectMalloc(&packed.cudaData, bytes);
     if (status == FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE) return false;
     if (status != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) throw std::runtime_error("ERNIE GPU prefix allocation failed");
-    packed.expansionSize = packed.expansionBytes = layout.bytes;
+    packed.expansionSize = packed.expansionBytes = bytes;
+    usage->bytes += bytes;
+    usage->packedBytes += bytes;
+    expandedPairBytes = layout.expandedPairBytes;
     expanded.resize(layout.offset.size());
     return true;
+}
+void PrefixShard::KeepExpanded(int layer, PageHandle key, PageHandle value) {
+    if (!expanded[layer][0]) {
+        // The request already owns these mappings. Holding another reference
+        // for a future restore is optional, including during graph decode.
+        if (usage->bytes + expandedPairBytes > usage->limit) return;
+        usage->bytes += expandedPairBytes;
+    }
+    expanded[layer] = {std::move(key), std::move(value)};
+}
+bool PrefixShard::DropExpanded(bool unusedOnly) {
+    size_t bytes = 0;
+    for (auto &pair : expanded) {
+        if (!pair[0] || (unusedOnly && (pair[0].use_count() != 1 || pair[1].use_count() != 1))) continue;
+        pair = {};
+        bytes += expandedPairBytes;
+    }
+    if (bytes) usage->bytes -= bytes;
+    return bytes != 0;
+}
+PrefixShard::~PrefixShard() {
+    DropExpanded();
+    if (packed.cudaData) {
+        usage->bytes -= packed.expansionBytes;
+        usage->packedBytes -= packed.expansionBytes;
+    }
 }
 namespace {
 void Copy(void *dest, size_t offset, const void *source, size_t sourceOffset, size_t bytes) {
@@ -64,16 +103,19 @@ void PrefixCapture::Hca(int layer, const Data &window, const Data &compressed, i
         if (boundary > end) break;
         auto dst = pages[i]->ranks[rank]->packed.cudaData;
         size_t field = layout.offset[layer];
-        Copy(dst, field, window.cudaData, size_t(previousWindow + boundary - start - 127) * 1024, 127 * 1024);
-        Copy(dst, field + 127 * 1024, compressed.cudaData, size_t((boundary - layout.rows) / 128) * 1024,
+        if (pages[i]->checkpoint)
+            Copy(dst, layout.windowOffset[layer], window.cudaData,
+                 size_t(previousWindow + boundary - start - 127) * 1024, 127 * 1024);
+        Copy(dst, field, compressed.cudaData, size_t((boundary - layout.rows) / 128) * 1024,
              layout.rows / 128 * 1024);
     }
 }
 void PrefixCapture::Terminal(const Data &residual) const {
-    const size_t rowBytes = layout.bytes - layout.terminalOffset;
+    const size_t rowBytes = layout.historyBytes + layout.checkpointBytes - layout.terminalOffset;
     for (int i = 0; i < int(pages.size()); ++i) {
         const int boundary = (first + i + 1) * layout.rows;
         if (boundary > end) break;
+        if (!pages[i]->checkpoint) continue;
         Copy(pages[i]->ranks[rank]->packed.cudaData, layout.terminalOffset, residual.cudaData,
              size_t(boundary - 1 - start) * rowBytes, rowBytes);
     }
@@ -82,6 +124,7 @@ void PrefixCapture::Draft(int stage, const Data &window, int firstPosition) cons
     for (int i = 0; i < int(pages.size()); ++i) {
         const int boundary = (first + i + 1) * layout.rows;
         if (boundary > end) break;
+        if (!pages[i]->checkpoint) continue;
         Copy(pages[i]->ranks[rank]->packed.cudaData, layout.draftOffset + stage * 128 * 1024,
              window.cudaData, size_t(boundary - 128 - firstPosition) * 1024, 128 * 1024);
     }
@@ -101,18 +144,20 @@ void CudaLayerBackend::RestorePrefix(const PrefixLayout &layout, int nextRows, c
             // writes the last slot of the ring before attending to all 128.
             Reserve(c.window, device, 128, 512);
             c.window.Resize({1, 127, 512});
-            Copy(c.window.cudaData, 0, last, field, 127 * 1024);
+            Copy(c.window.cudaData, 0, last, layout.windowOffset[l], 127 * 1024);
             Reserve(c.compressed, device, tokens / 128, 512);
             const size_t bytes = layout.rows / 128 * 1024;
             for (int i = 0; i < count; ++i)
-                Copy(c.compressed.cudaData, i * bytes, pages[i]->ranks[rank]->packed.cudaData, field + 127 * 1024, bytes);
+                Copy(c.compressed.cudaData, i * bytes, pages[i]->ranks[rank]->packed.cudaData, field, bytes);
         } else {
             const bool nativeExpanded = pages.back()->ranks[rank]->expandedPrefill;
-            const bool canMap = (expanded || nativeExpanded) && pagePool && std::all_of(pages.begin(), pages.end(), [&](const auto &page) {
+            const bool prebound = c.mappings[0] != nullptr;
+            const bool canMap = (expanded || nativeExpanded) && pagePool && (prebound ?
+                c.mappings[0]->SharedPages() == size_t(count) : std::all_of(pages.begin(), pages.end(), [&](const auto &page) {
                 return bool(page->ranks[rank]->expanded[l][0]);
-            });
+            }));
             if (canMap) {
-                for (int j = 0; j < 2; ++j) {
+                for (int j = 0; !prebound && j < 2; ++j) {
                     c.mappings[j] = PagedRows::Create(pagePool);
                     for (auto &page : pages) c.mappings[j]->Share(page->ranks[rank]->expanded[l][j]);
                 }

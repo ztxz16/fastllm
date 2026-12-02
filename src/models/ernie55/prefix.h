@@ -16,11 +16,14 @@ class PrefixStore {
     std::map<PrefixKey, decltype(lru)::iterator> lookup;
     std::map<uint64_t, decltype(lru)::iterator> byId;
     uint64_t serial = 0;
+    bool EvictLeaf(uint64_t parent);
 public:
     size_t limit = 0;
+    std::vector<std::shared_ptr<PrefixUsage>> rankUsage;
     std::shared_ptr<PrefixPage> Find(const PrefixKey &key);
-    bool EvictLeaf(uint64_t parent);
-    bool MakeRoom(uint64_t parent, size_t count = 1);
+    size_t UnusedExpandedBytes(size_t rank) const;
+    bool Reclaim(size_t rank, uint64_t parent, size_t bytes, bool unusedOnly = false, bool evictPacked = true);
+    bool MakeRoom(uint64_t parent, size_t count, size_t bytes);
     void Publish(const PrefixKey &key, const std::shared_ptr<PrefixPage> &page);
     void Clear();
 };

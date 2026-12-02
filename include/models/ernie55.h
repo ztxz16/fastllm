@@ -19,6 +19,9 @@ class Ernie55Model final : public basellm {
     bool TryRestoreRequestHistory(ResponseContext *) override;
     void AddPromptCache(const std::vector<int> &) override;
     bool PopPendingResponseToken(ResponseContext *, int previous, int &token) override;
+    bool CanAdmitResponseContext(const ResponseContext *) const override;
+    bool TryAdmitResponseContext(ResponseContext *) override;
+    void OnResponseContextRemoved(ResponseContext *) override;
     void OnResponseContextFinished(ResponseContext *) override;
     void SetDataType(DataType type) override;
     void SetMoeAtype(DataType type) override;

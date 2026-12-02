@@ -320,7 +320,7 @@ endif()
 if (USE_CUDA AND NOT USE_ROCM)
     set_property(SOURCE src/models/ernie55/model.cpp APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ERNIE55_CUDA)
     list(APPEND FASTLLM_CXX_SOURCES
-        src/models/ernie55/decoder.cpp src/models/ernie55/dspark.cpp
+        src/models/ernie55/decoder.cpp src/models/ernie55/dspark.cpp src/models/ernie55/admission.cpp
         src/models/ernie55/prefix.cpp src/models/ernie55/graph.cpp src/models/ernie55/batch.cpp
         src/devices/cuda/ernie55/weights.cpp src/devices/cuda/ernie55/attention.cpp
         src/devices/cuda/ernie55/hca.cpp src/devices/cuda/ernie55/dsa.cpp

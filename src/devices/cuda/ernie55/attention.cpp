@@ -65,14 +65,16 @@ void CudaLayerBackend::FinishAttention(int layer, AttentionKind kind, AttentionI
     if (kind == AttentionKind::Dsa)
         o.Reshape({1, io.gate.dims[0], 64 / size, 256});
 }
+bool CudaLayerBackend::HasLatentDsaPrefill(int layer, int rows) const {
+    return UseLatentDsaPrefill(rows) && weights.count("model.layers." + std::to_string(layer) + ".self_attn.kv_b_proj.weight.bf16");
+}
 void CudaLayerBackend::Attention(Data &x, int layer, AttentionKind kind, int start, LayerCache &cache, Data &out) {
     AttentionIO io;
     if (kind == AttentionKind::Hca) {
         ProjectHca(x, layer, io, true);
         AttendHca(layer, start, cache, io);
     } else {
-        const bool absorbed = UseLatentDsaPrefill(x.dims[0]) && (start == 0 || !cache.latent.dims.empty()) &&
-            weights.count("model.layers." + std::to_string(layer) + ".self_attn.kv_b_proj.weight.bf16");
+        const bool absorbed = (start == 0 || !cache.latent.dims.empty()) && HasLatentDsaPrefill(layer, x.dims[0]);
         ProjectDsa(x, layer, start + x.dims[0] > 2176, io, absorbed);
         if (absorbed) AbsorbedDsa(layer, start, cache, io);
         else AttendDsa(layer, start, cache, io);

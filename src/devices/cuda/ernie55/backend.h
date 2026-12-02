@@ -89,6 +89,7 @@ struct CudaLayerBackend {
     void RestorePrefix(const PrefixLayout &layout, int nextRows, const DecoderLayers &decoderLayers,
                        const std::vector<std::shared_ptr<PrefixPage>> &pages, std::vector<LayerCache> &layers,
                        std::array<Data, 3> &draft);
+    bool HasLatentDsaPrefill(int layer, int rows) const;
     void Attention(Data &x, int layer, AttentionKind kind, int start, LayerCache &cache, Data &out);
     void DraftWindowAttention(Data &x, int layer, int start, Data &history, Data &out);
     // The graph can capture projection and output separately from request-bound KV updates.

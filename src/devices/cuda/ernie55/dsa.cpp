@@ -192,7 +192,7 @@ bool CudaLayerBackend::ReserveDsa(LayerCache &c, int rows) {
 void CudaLayerBackend::ExpandDsaHistory(int layer, LayerCache &c) {
     if (c.latent.dims.empty()) return;
     const int rows = c.latent.dims[1], width = 64 / size * 256;
-    int sharedRows = 0;
+    int sharedRows = c.mappings[0] ? int(c.mappings[0]->SharedPages()) * pagePool->Rows() : 0;
     if (pagePool && !c.prefix.empty() && !c.mappings[0]) {
         for (const auto &weak : c.prefix) {
             auto shard = weak.lock();
@@ -223,7 +223,7 @@ void CudaLayerBackend::ExpandDsaHistory(int layer, LayerCache &c) {
     if (c.mappings[0]) {
         for (int i = sharedRows / pagePool->Rows(); i < int(c.prefix.size()) && (i + 1) * pagePool->Rows() <= rows; ++i)
             if (auto shard = c.prefix[i].lock(); shard && !shard->expanded[layer][0])
-                for (int j = 0; j < 2; ++j) shard->expanded[layer][j] = c.mappings[j]->Page(i);
+                shard->KeepExpanded(layer, c.mappings[0]->Page(i), c.mappings[1]->Page(i));
     }
     for (Data *v : {&c.latent, &c.rope}) {
         v->FreeSpace();
