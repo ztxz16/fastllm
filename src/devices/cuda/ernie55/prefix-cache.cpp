@@ -150,9 +150,10 @@ void CudaLayerBackend::RestorePrefix(const PrefixLayout &layout, int nextRows, c
             for (int i = 0; i < count; ++i)
                 Copy(c.compressed.cudaData, i * bytes, pages[i]->ranks[rank]->packed.cudaData, field, bytes);
         } else {
+            if (compactDsa && pagePool) ReserveLatent(c, tokens);
             const bool nativeExpanded = pages.back()->ranks[rank]->expandedPrefill;
             const bool prebound = c.mappings[0] != nullptr;
-            const bool canMap = (expanded || nativeExpanded) && pagePool && (prebound ?
+            const bool canMap = !compactDsa && (expanded || nativeExpanded) && pagePool && (prebound ?
                 c.mappings[0]->SharedPages() == size_t(count) : std::all_of(pages.begin(), pages.end(), [&](const auto &page) {
                 return bool(page->ranks[rank]->expanded[l][0]);
             }));
@@ -163,12 +164,16 @@ void CudaLayerBackend::RestorePrefix(const PrefixLayout &layout, int nextRows, c
                 }
                 ReserveDsa(c, tokens);
             }
-            for (auto dst : {std::make_pair(&c.latent,512), std::make_pair(&c.rope,64), std::make_pair(&c.index,128)}) {
-                const size_t bytes = size_t(layout.rows) * dst.second * 2;
-                if (canMap && dst.first != &c.index) { field += bytes; continue; }
-                Reserve(*dst.first, device, tokens, dst.second);
-                for (int i = 0; i < count; ++i)
-                    Copy(dst.first->cudaData, i * bytes, pages[i]->ranks[rank]->packed.cudaData, field, bytes);
+            int slot = 0;
+            for (Data *tensor : {&c.latent, &c.rope, &c.index}) {
+                const int i = slot++, width = LatentWidths[i];
+                const int shared = compactDsa && pagePool ? int(c.mappings[i]->SharedPages()) *
+                    c.mappings[i]->RowsForWidth(width) / layout.rows : 0;
+                const size_t bytes = size_t(layout.rows) * width * 2;
+                if (canMap && tensor != &c.index) { field += bytes; continue; }
+                if (!compactDsa || !pagePool) Reserve(*tensor, device, tokens, width);
+                for (int j = shared; j < count; ++j)
+                    Copy(tensor->cudaData, j * bytes, pages[j]->ranks[rank]->packed.cudaData, field, bytes);
                 field += bytes;
             }
             if (nativeExpanded && !canMap) ExpandDsaHistory(l, c);

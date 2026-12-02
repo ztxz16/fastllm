@@ -1,7 +1,8 @@
 #include "runtime.h"
 
 namespace fastllm::ernie55 {
-void BindKvBanks(Request &request, const std::vector<std::unique_ptr<Rank>> &ranks, const DecoderLayers &layers) {
+void BindKvBanks(Request &request, const std::vector<std::unique_ptr<Rank>> &ranks,
+                 const DecoderLayers &layers, int prefixRows) {
     for (const auto &rank : ranks) {
         auto bank = std::make_shared<PageBank>();
         request.pageBanks.push_back(bank);
@@ -9,7 +10,20 @@ void BindKvBanks(Request &request, const std::vector<std::unique_ptr<Rank>> &ran
         for (size_t layer = 0; layer < layers.size(); ++layer) {
             if (layers[layer].attention == AttentionKind::Hca) continue;
             auto &maps = cache[layer].mappings;
-            for (auto &m : maps) m = PagedRows::Create(rank->pagePool, bank);
+            for (int i = 0; i < (rank->compactDsa ? 3 : 2); ++i)
+                maps[i] = PagedRows::Create(rank->pagePool, bank);
+            if (rank->compactDsa) {
+                for (int i = 0; i < 3; ++i) {
+                    const int stride = maps[i]->RowsForWidth(LatentWidths[i]) / prefixRows;
+                    for (size_t n = stride; n <= request.restored.size(); n += stride) {
+                        const auto &saved = request.restored[n - 1]->ranks[rank->id]->latentPages;
+                        auto page = saved.empty() ? PageHandle{} : saved[layer][i].lock();
+                        if (!page) break;
+                        maps[i]->Share(page);
+                    }
+                }
+                continue;
+            }
             for (const auto &page : request.restored) {
                 const auto &pair = page->ranks[rank->id]->expanded[layer];
                 if (!pair[0]) break;
@@ -17,20 +31,6 @@ void BindKvBanks(Request &request, const std::vector<std::unique_ptr<Rank>> &ran
             }
         }
     }
-}
-
-bool CanPrefillWithoutExpandedKv(const Request &request, int promptRows, int chunkRows,
-                                 const std::vector<std::unique_ptr<Rank>> &ranks, const DecoderLayers &layers) {
-    if (promptRows <= 0 || chunkRows <= 0) return false;
-    // The final tile may switch to expanded attention even when the full tiles use latent KV.
-    const int tail = promptRows % chunkRows;
-    const int shortest = tail ? tail : chunkRows;
-    for (const auto &rank : ranks) {
-        if (!request.restored.empty() && request.restored.back()->ranks[rank->id]->expandedPrefill) return false;
-        for (size_t i = 0; i < layers.size(); ++i)
-            if (layers[i].attention == AttentionKind::Dsa && !rank->HasLatentDsaPrefill(i, shortest)) return false;
-    }
-    return true;
 }
 
 uint64_t KvMemoryGuard(uint64_t total) {
@@ -55,8 +55,14 @@ bool ReserveKvRows(Request &request, int end, int dsaLayers, uint64_t auxiliaryB
     const auto &pool = *ranks.front()->pagePool;
     const int rows = pool.Rows();
     // Sub-granule private tails use a 128-row buffer charged to auxiliaryBytes.
-    auto pagesPerLayer = [rows](int length) {
-        return length <= 128 && length < rows ? 0 : 2 * ((length + rows - 1) / rows);
+    auto pagesFor = [](int length, int capacity) {
+        return length <= 128 && length < capacity ? 0 : (length + capacity - 1) / capacity;
+    };
+    auto pagesPerLayer = [&](int length) {
+        if (!ranks.front()->compactDsa) return 2 * pagesFor(length, rows);
+        int pages = 0;
+        for (int width : LatentWidths) pages += pagesFor(length, pool.RowsForWidth(width));
+        return pages;
     };
     const int previousPages = pagesPerLayer(request.reservedRows);
     const int newPages = pagesPerLayer(end) - previousPages;
@@ -91,7 +97,7 @@ bool ReserveKvRows(Request &request, int end, int dsaLayers, uint64_t auxiliaryB
     // HCA grows every 128 rows, even inside a much larger physical DSA page.
     const int coveredRows = end < rows && end <= 128 ? std::min(128, rows - 1) : (end + 127) / 128 * 128;
     if (!newPages) {
-        request.reservedRows = end ? coveredRows : 0;
+        request.reservedRows = coveredRows;
         return true;
     }
     std::vector<size_t> before(ranks.size());

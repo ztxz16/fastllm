@@ -125,6 +125,7 @@ class Mapping final : public PagedRows {
     }
 public:
     Mapping(std::shared_ptr<Pool> p, std::shared_ptr<PageBank> b) : pool(std::move(p)), bank(std::move(b)) {}
+    int RowsForWidth(int width) const override { return pool->RowsForWidth(width); }
     size_t SharedPages() const override { return shared; }
     ~Mapping() { Release(base, mapped, reserved); }
     void Share(const PageHandle &page) override {
@@ -135,9 +136,10 @@ public:
     }
     PageHandle Page(size_t index) const override { return pages.at(index); }
     void Reserve(Data &x, int length, int width, int device) override {
+        const int rowsPerPage = RowsForWidth(width);
         // Short private tails come from the device allocator's reusable blocks.
         // Sub-granule requests therefore need neither a driver mapping nor a full VMM page.
-        if (length < pool->rows && length <= 128 && !base && pages.empty()) {
+        if (length < rowsPerPage && length <= 128 && !base && pages.empty()) {
             if (!shortPage) {
                 shortPage = std::make_unique<Data>(BFLOAT16, std::vector<int>{1, 128, width});
                 shortPage->ToDevice(CUDA, {device}, false);
@@ -146,7 +148,7 @@ public:
             } else x.dims[1] = length;
             return;
         }
-        const size_t count = (length + pool->rows - 1) / pool->rows;
+        const size_t count = (length + rowsPerPage - 1) / rowsPerPage;
         if (mapped >= count && x.cudaDataBorrowed && x.cudaData == reinterpret_cast<void *>(base)) {
             x.dims[1] = length;
             return;
@@ -188,7 +190,7 @@ public:
             x.FreeSpace();
             shortPage.reset();
         }
-        Bind(x, ptr, int(mapped) * pool->rows, length, width, device);
+        Bind(x, ptr, int(mapped) * rowsPerPage, length, width, device);
     }
 };
 }

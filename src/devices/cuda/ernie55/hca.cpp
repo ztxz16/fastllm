@@ -217,7 +217,7 @@ void FinishVerification(LayerCache &c, AttentionKind kind, int start, int count)
         }
         trim(c.compressed, end / 128);
     } else {
-        for (Data *x : {&c.key, &c.value, &c.index}) trim(*x, end);
+        for (Data *x : {&c.key, &c.value, &c.latent, &c.rope, &c.index}) trim(*x, end);
     }
     c.provisional = false;
 }

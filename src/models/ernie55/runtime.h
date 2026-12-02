@@ -77,9 +77,8 @@ uint64_t KvShortfall(const Rank &rank, const PrefixUsage &usage, uint64_t free, 
                      uint64_t additional, uint64_t rankLimit);
 // Bind immutable shared pages before reclaiming cold cache entries. Private
 // backing is obtained on every rank before the request can enter a collective.
-void BindKvBanks(Request &request, const std::vector<std::unique_ptr<Rank>> &ranks, const DecoderLayers &layers);
-bool CanPrefillWithoutExpandedKv(const Request &request, int promptRows, int chunkRows,
-                                 const std::vector<std::unique_ptr<Rank>> &ranks, const DecoderLayers &layers);
+void BindKvBanks(Request &request, const std::vector<std::unique_ptr<Rank>> &ranks,
+                 const DecoderLayers &layers, int prefixRows);
 bool ReserveKvRows(Request &request, int end, int dsaLayers, uint64_t auxiliaryBytes,
                    uint64_t rankLimit, PrefixStore &prefixes, bool evictPacked,
                    const std::vector<std::unique_ptr<Rank>> &ranks, const RunRanks &run);

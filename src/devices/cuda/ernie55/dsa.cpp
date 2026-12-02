@@ -179,8 +179,6 @@ void CudaLayerBackend::AttendDsa(int layer, int start, LayerCache &cache, Attent
         first += count;
     }
 }
-// Decode graphs address expanded KV. Materialize it once on the first handoff
-// from latent prefill, then release the compact history.
 bool CudaLayerBackend::ReserveDsa(LayerCache &c, int rows) {
     if (!pagePool) return false;
     for (int i = 0; i < 2; ++i) {
@@ -189,6 +187,7 @@ bool CudaLayerBackend::ReserveDsa(LayerCache &c, int rows) {
     }
     return true;
 }
+// Expanded decode materializes legacy latent prefill history once at handoff.
 void CudaLayerBackend::ExpandDsaHistory(int layer, LayerCache &c) {
     if (c.latent.dims.empty()) return;
     const int rows = c.latent.dims[1], width = 64 / size * 256;
@@ -232,6 +231,15 @@ void CudaLayerBackend::ExpandDsaHistory(int layer, LayerCache &c) {
     }
 }
 
+void CudaLayerBackend::ReserveLatent(LayerCache &cache, int rows) {
+    int i = 0;
+    for (Data *field : {&cache.latent, &cache.rope, &cache.index}) {
+        auto &mapping = cache.mappings[i];
+        if (!mapping) mapping = PagedRows::Create(pagePool);
+        mapping->Reserve(*field, rows, LatentWidths[i++], device);
+    }
+}
+
 void CudaLayerBackend::AbsorbedDsa(int layer, int start, LayerCache &c, AttentionIO &io) {
     const auto p = "model.layers." + std::to_string(layer) + ".self_attn.";
     Data &w = W(p + "kv_b_proj.weight.bf16");
@@ -243,9 +251,20 @@ void CudaLayerBackend::AbsorbedDsa(int layer, int start, LayerCache &c, Attentio
     io.latent.Reshape({1, rows, 512});
     io.pe.Reshape({1, rows, 64});
     io.index.Reshape({1, rows, 128});
-    Append(c.latent, io.latent, 1);
-    Append(c.rope, io.pe, 1);
-    Append(c.index, io.index, 1);
+    if (compactDsa && pagePool) {
+        ReserveLatent(c, start + rows);
+        for (auto field : {std::make_pair(&c.latent, &io.latent), std::make_pair(&c.rope, &io.pe),
+                           std::make_pair(&c.index, &io.index)}) {
+            const size_t stride = field.second->dims[2] * sizeof(uint16_t);
+            AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                static_cast<uint8_t *>(field.first->cudaData) + size_t(start) * stride,
+                field.second->cudaData, size_t(rows) * stride), "ERNIE latent KV append failed");
+        }
+    } else {
+        Append(c.latent, io.latent, 1);
+        Append(c.rope, io.pe, 1);
+        Append(c.index, io.index, 1);
+    }
     Data query, queryPe, result;
     ProjectDsaLatent(io.q, w, false, query);
     Split(io.q, 2, 192, 256, queryPe);
@@ -284,6 +303,22 @@ void CudaLayerBackend::GraphDsa(GraphAttentionBuffers &g, int layer, bool sparse
     IndexRope(io.q, 0, false, &steps->position, stride);
     IndexRope(io.pe, 0, false, &steps->position, stride);
     IndexRope(io.index, 0, true, &steps->position, stride);
+    if (compactDsa) {
+        GraphCommitLatent(steps, layer, io.latent, io.pe, io.index);
+        if (sparse) {
+            IndexRope(io.iq, 0, true, &steps->position, stride);
+            GraphSelectHistory(steps, layer, io.iq, io.iw, g.ContextCapacity(), g.indexScratch, g.selected);
+        }
+        auto &mapping = W("model.layers." + std::to_string(layer) + ".self_attn.kv_b_proj.weight.bf16");
+        Data query, queryPe, result;
+        ProjectDsaLatent(io.q, mapping, false, query);
+        Split(io.q, 2, 192, 256, queryPe);
+        GraphAttendLatent(steps, layer, query, queryPe, sparse ? &g.selected : nullptr,
+                          W(p + "softmax_offset"), result);
+        ProjectDsaLatent(result, mapping, true, io.heads);
+        io.heads.Reshape({1, batch, heads, 256});
+        return;
+    }
     GraphDsaCache(steps, layer, io.kv, io.pe, io.values, io.index, heads);
     if (!sparse && batch >= 16 && batch <= 64 && FastllmCudaRuntimeArch() == 120) {
         GraphDenseDsaDecode(steps, layer, io.q, W(p + "softmax_offset"), io.heads);

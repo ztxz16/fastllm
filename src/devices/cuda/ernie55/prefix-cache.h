@@ -20,6 +20,9 @@ struct PrefixUsage {
 struct PrefixShard {
     Data packed{INT8};
     bool expandedPrefill = false;
+    // Borrow full compact GPU pages from a live request. The packed checkpoint
+    // is sufficient to restore the same history after its owner retires.
+    std::vector<std::array<std::weak_ptr<PhysicalPage>, 3>> latentPages;
     std::vector<std::array<PageHandle, 2>> expanded;
     std::shared_ptr<PrefixUsage> usage;
     size_t expandedPairBytes = 0;

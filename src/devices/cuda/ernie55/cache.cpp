@@ -56,6 +56,14 @@ GraphStep CudaLayerBackend::PrepareGraphStep(int start, const DecoderLayers &dec
                 c.values.Resize({1, 0, 512});
                 c.scores.Resize({1, 0, 512});
             }
+        } else if (compactDsa) {
+            if (pagePool) ReserveLatent(c, start + 1);
+            else {
+                reserve(c.latent, BFLOAT16, start + 1, 512);
+                reserve(c.rope, BFLOAT16, start + 1, 64);
+                reserve(c.index, BFLOAT16, start + 1, 128);
+            }
+            step.layers[layer] = {{c.latent.cudaData, c.rope.cudaData, c.index.cudaData, nullptr}, 0};
         } else {
             ExpandDsaHistory(layer, c);
             const int width = (64 / size) * 256;
@@ -96,7 +104,8 @@ const GraphStep &RequestRankCache::BindBatchStep(CudaLayerBackend &rank, int pos
             bind(layer.values, base, rawLengths);
             bind(layer.scores, base, rawLengths);
         } else {
-            for (Data *tensor : {&layer.key, &layer.value, &layer.index})
+            for (Data *tensor : {rank.compactDsa ? &layer.latent : &layer.key,
+                                 rank.compactDsa ? &layer.rope : &layer.value, &layer.index})
                 bind(*tensor, 0, historyLengths);
         }
     }

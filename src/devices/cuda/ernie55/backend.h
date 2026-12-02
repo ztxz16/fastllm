@@ -12,11 +12,12 @@
 #include <unordered_map>
 
 namespace fastllm::ernie55 {
+inline constexpr std::array<int, 3> LatentWidths{512, 64, 128};
 struct LayerCache {
     Data window, compressed, values, scores;
     Data key, value, index;
     Data latent, rope;
-    std::array<std::unique_ptr<PagedRows>, 2> mappings;
+    std::array<std::unique_ptr<PagedRows>, 3> mappings;
     std::vector<std::weak_ptr<PrefixShard>> prefix;
     LayerCache() {
         // Request history outlives prefill scratch. Keep its exact allocation size:
@@ -89,7 +90,10 @@ struct CudaLayerBackend {
     void RestorePrefix(const PrefixLayout &layout, int nextRows, const DecoderLayers &decoderLayers,
                        const std::vector<std::shared_ptr<PrefixPage>> &pages, std::vector<LayerCache> &layers,
                        std::array<Data, 3> &draft);
-    bool HasLatentDsaPrefill(int layer, int rows) const;
+    bool compactDsa = false;
+    // In compact mode all three histories are per-token BF16 vectors shared by local heads.
+    void ReserveLatent(LayerCache &cache, int rows);
+    bool HasDsaMapping(int layer) const;
     void Attention(Data &x, int layer, AttentionKind kind, int start, LayerCache &cache, Data &out);
     void DraftWindowAttention(Data &x, int layer, int start, Data &history, Data &out);
     // The graph can capture projection and output separately from request-bound KV updates.

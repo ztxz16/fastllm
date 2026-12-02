@@ -1,5 +1,6 @@
 #pragma once
 #include <cassert>
+#include "graph-step.h"
 #include <cstdint>
 #include <math_constants.h>
 #include <cuda_bf16.h>
@@ -19,18 +20,36 @@ __device__ __forceinline__ unsigned Pair(const Bf16 *p) {
 
 // One CTA owns all 16 local heads of one query. Four warps split the QK
 // reduction, then each warp keeps 128 output channels for the full KV loop.
+constexpr int DecodeTile = 128;
+template <bool Decode>
 __global__ void SparseAttention(const Bf16 *query, const Bf16 *queryPe, const Bf16 *latent,
                                 const Bf16 *rope, const int *selected, const float *sink,
-                                int start, int denseRows, Bf16 *output) {
+                                int start, int denseRows, Bf16 *output,
+                                const GraphStep *steps, int layer, float *lse) {
 #if __CUDA_ARCH__ >= 800
     using namespace flashinfer::mma;
     const int row = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const int group = lane / 4, pair = lane % 4;
-    const int count = min(start + row + 1, Candidates);
-    const int *ids = row < denseRows ? nullptr : selected + size_t(row - denseRows) * Candidates;
+    const int length = Decode ? steps[row].length : start + row + 1;
+    const int count = min(length, Candidates);
+    const int begin = Decode ? int(blockIdx.y) * DecodeTile : 0;
+    const int end = Decode ? min(count, begin + DecodeTile) : count;
+    const size_t slot = Decode ? size_t(row) * gridDim.y + blockIdx.y : size_t(row);
+    if (Decode && begin >= end) {
+        if (tid < Heads) lse[slot * Heads + tid] = -CUDART_INF_F;
+        return;
+    }
+    const int *ids;
+    if constexpr (Decode) {
+        ids = length > Candidates ? selected + size_t(row) * Candidates : nullptr;
+        latent = static_cast<const Bf16 *>(steps[row].layers[layer].ptr[0]);
+        rope = static_cast<const Bf16 *>(steps[row].layers[layer].ptr[1]);
+    } else {
+        ids = row < denseRows ? nullptr : selected + size_t(row - denseRows) * Candidates;
+    }
     const Bf16 *q = query + size_t(row) * Heads * Latent;
     const Bf16 *qp = queryPe + size_t(row) * Heads * Rope;
-    Bf16 *dst = output + size_t(row) * Heads * Latent;
+    Bf16 *dst = output + slot * Heads * Latent;
     __shared__ __align__(16) Bf16 kv[Keys * Width], prob[Heads][Keys];
     __shared__ float dots[Warps][Heads][Keys], rescale[Heads], invSum[Heads];
     unsigned qr[9][4];
@@ -49,12 +68,12 @@ __global__ void SparseAttention(const Bf16 *query, const Bf16 *queryPe, const Bf
     float maximum[4], denominator[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        maximum[i] = sink[warp * 4 + i];
+        maximum[i] = begin == 0 ? sink[warp * 4 + i] : -CUDART_INF_F;
         denominator[i] = maximum[i] == -CUDART_INF_F ? 0.f : 1.f;
     }
-    for (int first = 0; first < count; first += Keys) {
-        int key = ids && first + lane < count ? ids[first + lane] : first + lane;
-        const bool valid = first + lane < count && key >= 0;
+    for (int first = begin; first < end; first += Keys) {
+        int key = ids && first + lane < end ? ids[first + lane] : first + lane;
+        const bool valid = first + lane < end && key >= 0;
         key = valid ? key : 0;
         #pragma unroll
         for (int j = warp; j < Keys; j += Warps) {
@@ -104,7 +123,10 @@ __global__ void SparseAttention(const Bf16 *query, const Bf16 *queryPe, const Bf
             maximum[i] = m;
             if (!lane) {
                 rescale[h] = alpha;
-                if (first + Keys >= count) invSum[h] = denominator[i] > 0.f ? 1.f / denominator[i] : 0.f;
+                if (first + Keys >= end) {
+                    invSum[h] = denominator[i] > 0.f ? 1.f / denominator[i] : 0.f;
+                    if constexpr (Decode) lse[slot * Heads + h] = m + logf(denominator[i]);
+                }
             }
         }
         __syncthreads();

@@ -13,6 +13,9 @@ bool ErnieWoA(const Data &input, const Data &weight, int groups, Data &output, b
 bool PrepareDsaMapping(const Data &weight, Data &mapping);
 void ProjectDsaLatent(const Data &input, const Data &mapping, bool values, Data &out);
 bool SupportsDsaPrefill();
+void GraphCommitLatent(const GraphStep *steps, int layer, const Data &latent, const Data &rope, const Data &index);
+void GraphAttendLatent(const GraphStep *steps, int layer, const Data &q, const Data &qPe, const Data *ids,
+                       const Data &sink, Data &out);
 void AttendDsaRows(const Data &q, const Data &qPe, const Data &latent,
                    const Data &rope, const Data &ids, const Data &sink, int first, int position, int rows,
                    Data &out);

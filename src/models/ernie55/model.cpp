@@ -37,6 +37,12 @@ struct Ernie55Model::Runtime {
         // Compact DSA/index history and HCA compressed rows may coexist with
         // the expanded pages. Each HCA request also owns BF16/FP32 ring buffers.
         const auto &layout = *prefixLayout;
+        if (ranks.front()->compactDsa) {
+            // All three DSA vectors are physically reserved in the page bank.
+            const size_t hcaBytes = layout.historyBytes / layout.rows - dsaLayers * (512 + 64 + 128) * 2;
+            return ((uint64_t(end) + 127) / 128 * 128) * hcaBytes + 5 * layout.checkpointBytes +
+                   (end <= 128 ? uint64_t(128) * dsaLayers * (512 + 64 + 128) * 2 : 0);
+        }
         const uint64_t shortKv = end <= 128 && end < layout.rows ? uint64_t(128) * layout.width * 4 * dsaLayers : 0;
         return shortKv + ((uint64_t(end) + layout.rows - 1) / layout.rows) * layout.historyBytes +
                5 * layout.checkpointBytes;
@@ -260,13 +266,24 @@ void Ernie55Model::PrepareRuntime() {
         for (auto &rank : rt.ranks) backends.push_back(rank.get());
         ernie55::StageWeights(weight, backends, decoderLayers, proposals ? 3 : 0,
                               useCustomMoeAtype && moeAtype == FP8_E4M3);
+        // Select one layout for every layer and TP rank, including short prompts
+        // and speculative verification. A request never converts its history at decode.
+        const bool compact = std::all_of(rt.ranks.begin(), rt.ranks.end(), [&](const auto &rank) {
+            for (int i = 0; i < int(decoderLayers.size()); ++i)
+                if (decoderLayers[i].attention == ernie55::AttentionKind::Dsa && !rank->HasDsaMapping(i))
+                    return false;
+            return true;
+        });
         rt.Run([&](ernie55::Rank &rank) {
-            rank.pagePool = ernie55::GpuPagePool::Create(rank.device, size_t(64 / count) * 256 * 2);
+            rank.compactDsa = compact;
+            rank.pagePool = ernie55::GpuPagePool::Create(rank.device, compact ? 512 * 2 : size_t(64 / count) * 256 * 2);
         });
         int pageRows = rt.ranks.front()->pagePool ? rt.ranks.front()->pagePool->Rows() : 128;
         for (auto &rank : rt.ranks)
             AssertInFastLLM((rank->pagePool ? rank->pagePool->Rows() : 128) == pageRows, "ERNIE TP KV page size mismatch");
         rt.pageAdmission = std::all_of(rt.ranks.begin(), rt.ranks.end(), [](const auto &rank) { return bool(rank->pagePool); });
+        // Prefix checkpoints are independent of the driver allocation granularity.
+        if (compact) pageRows = pageRows % 256 == 0 ? 256 : 128;
         rt.prefixLayout = std::make_unique<ernie55::PrefixLayout>(decoderLayers, pageRows, 64 / count * 256, proposals > 0);
         rt.dsaLayers = std::count_if(decoderLayers.begin(), decoderLayers.end(), [](const auto &l) {
             return l.attention == ernie55::AttentionKind::Dsa;
@@ -668,17 +685,15 @@ bool Ernie55Model::TryAdmitResponseContext(ResponseContext *ctx) {
     auto &root = ctx->pastKeyValues.front().first;
     auto req = std::static_pointer_cast<ernie55::Request>(root.kvStorageOwner);
     if (!req) req = std::make_shared<ernie55::Request>(rt.ranks.size(), block_cnt);
-    ernie55::BindKvBanks(*req, rt.ranks, decoderLayers);
+    ernie55::BindKvBanks(*req, rt.ranks, decoderLayers, rt.prefixLayout->rows);
     const int input = int(ctx->allTokens.size());
     req->inputRows = input;
     const int limit = tokensLimit > 0 ? std::min(max_positions, tokensLimit) : max_positions;
     const int output = ctx->generationConfig.output_token_limit;
     int end = output > 0 ? int(std::min<int64_t>(limit, int64_t(input) + output - 1)) : limit;
     end = std::max(input, end);
-    const bool compact = output == 1 && ernie55::CanPrefillWithoutExpandedKv(*req, ctx->currentTokens.size(),
-        GetChunkedPrefillSize(), rt.ranks, decoderLayers);
     auto auxiliary = rt.AuxiliaryBytes(end);
-    bool ready = rt.Reserve(*req, compact ? 0 : end, rt.auxiliaryBytes + auxiliary);
+    bool ready = rt.Reserve(*req, end, rt.auxiliaryBytes + auxiliary);
     if (!ready && rt.admitted.empty() && end > input) {
         // An oversized output allowance need not prevent a short answer.
         // With no peers, grow one block at a time up to actual GPU capacity.

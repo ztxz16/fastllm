@@ -76,7 +76,15 @@ void Request::Track(const std::shared_ptr<PrefixPage> &page, const DecoderLayers
             auto &layer = layers[l];
             const size_t index = layer.prefix.size();
             layer.prefix.push_back(page->ranks[r]);
-            if (!layer.key.dims.empty() && (index + 1) * rows <= size_t(layer.key.dims[1])) {
+            if (layer.mappings[2] && !layer.latent.dims.empty()) {
+                const int end = int(index + 1) * rows;
+                for (int i = 0; i < 3; ++i) {
+                    const int perPage = layer.mappings[i]->RowsForWidth(LatentWidths[i]);
+                    if (end % perPage || end > layer.latent.dims[1]) continue;
+                    if (shard.latentPages.empty()) shard.latentPages.resize(layers.size());
+                    shard.latentPages[l][i] = layer.mappings[i]->Page(end / perPage - 1);
+                }
+            } else if (!layer.key.dims.empty() && (index + 1) * rows <= size_t(layer.key.dims[1])) {
                 // Small prefill tiles may have produced expanded K/V directly.
                 shard.expandedPrefill = true;
                 if (layer.mappings[0])
