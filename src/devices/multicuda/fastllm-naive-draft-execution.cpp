@@ -971,6 +971,7 @@ void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::uniqu
     }
     // A spare or retiring physical slot already has its collective row mapping.
     // The temporary target and its subsequent SWA commit both restore the caller's table.
+    bool arrivalsRawBf16Ok = true;
     for (int rank = 0; rank < ranks; ++rank) {
         const auto &worker = *draftBatchStorage->tpRanks[rank];
         const auto &slots = worker.ownerReplay.slots;
@@ -1001,6 +1002,7 @@ void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::uniqu
             if (key.kvStorageOwner != slot.lease || key.dims.size() != 3 || key.dims[1] != past ||
                 past < 0 || past > std::min(max_positions, graph->capacity) - width) return;
             bindRows[rank][targetSlot] = {it->cache, past, width};
+            arrivalsRawBf16Ok = arrivalsRawBf16Ok && !it->grammar && (it->topK <= 0 || it->topK >= vocab);
             frame->rows.push_back({&key, slot.owner, slot.lease, proposals[rank], rank, local,
                 it->temperature, physical, targetSlot, it->anchor, past, it->grammar, it->grammarState});
             frame->features.emplace_back();
@@ -1045,6 +1047,7 @@ void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::uniqu
                 std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
                 if (pool->HasSharedPages()) { shared = true; break; }
             }
+            std::vector<FastllmNaiveBindingPatch> swaPatches, swaRestore;
             int last = 0;
             for (int local = 0; local < int(bindRows[rank].size()); ++local) {
                 const auto &row = bindRows[rank][local];
@@ -1071,14 +1074,18 @@ void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::uniqu
                     std::copy_n(s.hostCache.begin() + offset, columns, previous.pointers);
                     patches[rank].push_back(patch);
                     restore[rank].push_back(previous);
+                    if (slidingLayers[layer]) {
+                        swaPatches.push_back(patch);
+                        swaRestore.push_back(previous);
+                    }
                 }
             }
             auto node = s.commitGraphs.lower_bound(last);
             if (!last || node == s.commitGraphs.end()) return;
             std::shared_ptr<std::function<void(bool)>> apply;
-            if (!patches[rank].empty()) {
+            if (!swaPatches.empty()) {
                 apply = std::make_shared<std::function<void(bool)>>(
-                    [table = s.cacheTable.cudaData, active = patches[rank], original = restore[rank]](bool install) {
+                    [table = s.cacheTable.cudaData, active = std::move(swaPatches), original = std::move(swaRestore)](bool install) {
                         FastllmCudaNaivePatchKVSlots(table, install ? active : original);
                     });
             }
@@ -1147,7 +1154,7 @@ void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::uniqu
             return d.empty() || int(d.size()) > kFastllmMtpSmallRejectionMaxBatch;
         });
         frame->rawBf16Logits = enableRawBf16 && noSmallOwner && vocab >= 16384 && (vocab & 7) == 0 &&
-            frame->rows.size() == rounds.size() &&
+            arrivalsRawBf16Ok &&
             std::all_of(rounds.begin(), rounds.end(), [&](const auto &r) {
                 return !r->greedy && !r->config.tool_call_grammar &&
                        (r->config.top_k <= 0 || r->config.top_k >= vocab);
@@ -1271,6 +1278,21 @@ bool NaiveN05FlashModel::AdoptContinuedVerification(const std::vector<std::uniqu
         auto &views = draftSamplingRanks[rank]->samplingTargetViews;
         if (views.size() < size_t(counts[rank])) views = std::vector<Data>(counts[rank]);
     }
+    // Determine per-rank eligibility for zero-copy target slot indirection during compaction.
+    std::vector<char> rankSlotMapOk(counts.size(), 0);
+    if (compact && DeviceContinuationEnabled() && frame->vocab >= 16384) {
+        for (size_t rank = 0; rank < counts.size(); ++rank) {
+            rankSlotMapOk[rank] = counts[rank] > 0 && counts[rank] <= kFastllmMtpMaxTargetSlotMap &&
+                !FastllmMtpUsesSmallRejection(counts[rank], draftTokens, frame->vocab);
+        }
+        for (size_t i = 0; i < rounds.size(); ++i) {
+            const auto &r = *rounds[i];
+            const auto &saved = frame->rows[sources[i]];
+            if (r.greedy || r.config.tool_call_grammar ||
+                (r.config.top_k > 0 && r.config.top_k < frame->vocab))
+                rankSlotMapOk[saved.rank] = 0;
+        }
+    }
     std::fill(counts.begin(), counts.end(), 0);
     std::vector<std::vector<FastllmCudaLogitRows>> selected(tpDevices.size());
     std::vector<TargetCapture::FeatureRows> features;
@@ -1297,13 +1319,16 @@ bool NaiveN05FlashModel::AdoptContinuedVerification(const std::vector<std::uniqu
         r.proposalRow = saved.local;
         r.proposalOffset = size_t(saved.local) * draftTokens * r.vocab;
         r.samplingRank = saved.rank;
+        const bool useSlotMap = rankSlotMapOk[saved.rank] != 0;
+        const int targetSlot = useSlotMap ? saved.local : local;
+        r.targetLogitSlot = useSlotMap ? saved.local : -1;
         r.targetLogits = &draftSamplingRanks[saved.rank]->samplingTargetViews.at(local);
         r.targetLogits->FakeFrom(draftSamplingRanks[saved.rank]->samplingTarget,
-                                 size_t(local) * (draftTokens + 1) * r.vocab * sizeof(float));
+                                 size_t(targetSlot) * (draftTokens + 1) * r.vocab * sizeof(float));
         r.targetLogits->Resize({draftTokens + 1, r.vocab});
-        // The first gather already wrote the predicted owner order, independently
-        // of global target slots. Repair only changed destinations from the BF16 shards.
-        if (local != saved.local)
+        // When zero-copy slotMap is enabled, softmax reads saved.local directly from local HBM
+        // without re-gathering over 8-GPU NVLink.
+        if (!useSlotMap && local != saved.local)
             selected[saved.rank].push_back({static_cast<float *>(r.targetLogits->cudaData),
                                             saved.physical * (draftTokens + 1), draftTokens + 1});
         auto f = frame->features[sources[i]];

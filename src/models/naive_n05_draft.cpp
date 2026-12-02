@@ -3121,7 +3121,25 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         }
         Data target(FLOAT32, {count * rows, vocab}), proposal(FLOAT32, {count * drafts, vocab});
         const int first = entry.second.front();
-        bool targetView = true, proposalView = !greedy && rounds[first]->proposalOwner;
+        bool useTargetSlotMap = !greedy && DeviceContinuationEnabled() &&
+            !FastllmMtpUsesSmallRejection(count, drafts, vocab) &&
+            count <= kFastllmMtpMaxTargetSlotMap && vocab >= 16384 &&
+            std::all_of(entry.second.begin(), entry.second.end(), [&](int idx) {
+                return rounds[idx]->targetLogitSlot >= 0;
+            });
+        std::vector<int> targetSlots;
+        if (useTargetSlotMap) {
+            targetSlots.reserve(count);
+            bool identity = true;
+            for (int b = 0; b < count; ++b) {
+                const int s = rounds[entry.second[b]]->targetLogitSlot;
+                targetSlots.push_back(s);
+                if (s != b) identity = false;
+            }
+            if (identity) useTargetSlotMap = false;
+        }
+        bool targetView = !useTargetSlotMap;
+        bool proposalView = !greedy && rounds[first]->proposalOwner;
         for (int b = 0; b < count; ++b) {
             const int i = entry.second[b];
             targetView = targetView && offsets[i] == offsets[first] + b * rows;
@@ -3132,7 +3150,10 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         auto borrow = [](Data &data, Data &backing) {
             auto shape = data.dims; data.FakeFrom(backing, 0); data.Resize(shape);
         };
-        if (targetView) {
+        if (useTargetSlotMap) {
+            target.FakeFrom(logits, 0);
+            target.Resize({count * rows, vocab});
+        } else if (targetView) {
             target.FakeFrom(logits, (size_t)offsets[first] * vocab * sizeof(float));
             target.Resize({count * rows, vocab});
         } else borrow(target, packing.target);
@@ -3145,7 +3166,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         std::vector<float> temperatures, ps;
         for (int b = 0; b < count; ++b) {
             const int i = entry.second[b]; auto &r = *rounds[i];
-            if (!targetView) {
+            if (!targetView && !useTargetSlotMap) {
                 dst.push_back((float *)target.cudaData + (size_t)b * rows * vocab);
                 src.push_back((const float *)logits.cudaData + (size_t)offsets[i] * vocab);
                 bytes.push_back((size_t)rows * vocab * sizeof(float));
@@ -3311,7 +3332,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                     void *&ticket = storage->acceptTicket;
                     if (!FastllmCudaMtpSubmitRelay(ticket, (float *)target.cudaData, (float *)proposal.cudaData,
                         temperatures.data(), ks.data(), ps.data(), ids.data(), count, drafts, vocab, append, &write, capped ? caps.data() : nullptr,
-                        rawBf16Logits))
+                        rawBf16Logits, useTargetSlotMap ? targetSlots.data() : nullptr))
                         throw std::runtime_error("Cannot submit owner rejection.");
                     std::shared_ptr<void> outstanding(ticket, FastllmCudaMtpDiscardRelay);
                     *collect = [outstanding, publish = std::move(publish), count, rows] {
@@ -3324,7 +3345,8 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                 }
                 if (!FastllmCudaMtpRejectionWithRelay((float *)target.cudaData, (float *)proposal.cudaData,
                     temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(),
-                    count, drafts, vocab, append, &write, recovered.data(), capped ? caps.data() : nullptr, rawBf16Logits))
+                    count, drafts, vocab, append, &write, recovered.data(), capped ? caps.data() : nullptr, rawBf16Logits,
+                    useTargetSlotMap ? targetSlots.data() : nullptr))
                     throw std::runtime_error("Device draft continuation sampling failed.");
             } else {
                 if (rawBf16Logits)
@@ -3359,6 +3381,19 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                 ready ? +enqueue : nullptr,&ready),"Batch rejection sampling failed.");
         }
         else {
+            if (useTargetSlotMap) {
+                borrow(target, packing.target);
+                std::vector<void *> cDst(count);
+                std::vector<const void *> cSrc(count);
+                std::vector<size_t> cBytes(count, (size_t)rows * vocab * sizeof(float));
+                for (int b = 0; b < count; ++b) {
+                    cDst[b] = (float *)target.cudaData + (size_t)b * rows * vocab;
+                    cSrc[b] = (const float *)logits.cudaData + (size_t)targetSlots[b] * rows * vocab;
+                }
+                AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                    cDst.data(), cSrc.data(), cBytes.data(), count),
+                    "Cannot compact slot-mapped verification logits.");
+            }
             if (rawBf16Logits)
                 AssertInFastLLM(FastllmCudaExpandStridedBf16RowsToFp32(
                     static_cast<float *>(target.cudaData), count * rows, vocab),

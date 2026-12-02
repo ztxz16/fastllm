@@ -4466,13 +4466,21 @@ __global__ void PublishDraftContinuation(const FastllmNaiveDraftKVSlot *slots, c
     state[slot.ownerSlot] = make_int2(token >= 0 && token < vocab ? token : 0,
                                      slot.position + max(0, min(prefix, rows - 1)) + 1);
 }
-struct KVSlotPatches {
-    FastllmNaiveBindingPatch entries[32];
+struct KVSlotPatchesWide {
+    static constexpr int kCapacity = 384;
+    FastllmNaiveBindingPatch entries[kCapacity];
 };
-__global__ void PatchKVSlots(void **table, KVSlotPatches patches, int count) {
-    const int row = threadIdx.x / 8, column = threadIdx.x % 8;
+__global__ void PatchKVSlotsWide(void **table, const __grid_constant__ KVSlotPatchesWide patches, int count) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = tid / 8, column = tid % 8;
     if (row < count && column < patches.entries[row].columns)
         table[patches.entries[row].offset + column] = patches.entries[row].pointers[column];
+}
+__global__ void PatchKVSlotsBulk(void **table, const FastllmNaiveBindingPatch *patches, int count) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = tid / 8, column = tid % 8;
+    if (row < count && column < patches[row].columns)
+        table[patches[row].offset + column] = patches[row].pointers[column];
 }
 __global__ void BindDraftContinuation(const FastllmNaiveDraftKVSlot *slots, const int2 *state,
         uint64_t *packet, int batch, int layers, int width, int window, int nextBatch) {
@@ -4493,11 +4501,46 @@ __global__ void BindDraftContinuation(const FastllmNaiveDraftKVSlot *slots, cons
 }
 }
 void FastllmCudaNaivePatchKVSlots(void *table, const std::vector<FastllmNaiveBindingPatch> &patches) {
+    if (patches.empty()) return;
+    if (patches.size() <= KVSlotPatchesWide::kCapacity) {
+        KVSlotPatchesWide chunk{};
+        const int count = static_cast<int>(patches.size());
+        std::copy_n(patches.begin(), count, chunk.entries);
+        PatchKVSlotsWide<<<(count + 31) / 32, 256, 0, cudaStreamPerThread>>>(
+            static_cast<void **>(table), chunk, count);
+        CheckLaunch();
+        return;
+    }
+    // One stream-private staging buffer per worker thread/device avoids cross-stream
+    // aliasing while collapsing arbitrarily many KV table patches into one launch.
+    thread_local std::map<int, std::pair<void *, size_t>> staging;
+    int device = 0;
+    const size_t bytes = patches.size() * sizeof(FastllmNaiveBindingPatch);
+    if (cudaGetDevice(&device) == cudaSuccess) {
+        auto &slot = staging[device];
+        if (slot.second < bytes) {
+            void *next = nullptr;
+            const size_t allocBytes = std::max<size_t>(bytes, 4096 * sizeof(FastllmNaiveBindingPatch));
+            if (cudaMalloc(&next, allocBytes) == cudaSuccess) {
+                if (slot.first) cudaFree(slot.first);
+                slot = {next, allocBytes};
+            }
+        }
+        if (slot.first && slot.second >= bytes &&
+            FastllmCudaUploadHostSnapshot(slot.first, patches.data(), bytes)) {
+            const int count = static_cast<int>(patches.size());
+            PatchKVSlotsBulk<<<(count + 31) / 32, 256, 0, cudaStreamPerThread>>>(
+                static_cast<void **>(table), static_cast<const FastllmNaiveBindingPatch *>(slot.first), count);
+            CheckLaunch();
+            return;
+        }
+    }
     for (size_t first = 0; first < patches.size();) {
-        KVSlotPatches chunk{};
-        const int count = std::min<size_t>(32, patches.size() - first);
+        KVSlotPatchesWide chunk{};
+        const int count = static_cast<int>(std::min<size_t>(KVSlotPatchesWide::kCapacity, patches.size() - first));
         std::copy_n(patches.begin() + first, count, chunk.entries);
-        PatchKVSlots<<<1, 256, 0, cudaStreamPerThread>>>(static_cast<void **>(table), chunk, count);
+        PatchKVSlotsWide<<<(count + 31) / 32, 256, 0, cudaStreamPerThread>>>(
+            static_cast<void **>(table), chunk, count);
         CheckLaunch();
         first += count;
     }
@@ -8774,9 +8817,11 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
     // Paged shards scan local keys and exchange at most kTopK pairs per rank.
     // Only contiguous CP retains the old capacity limit.
     const int maxCapacity = cp && !contextPageLen ? naive_topk::kMaxKeys : INT_MAX / 2;
-    bool nativeScores = arch == 90 || (blackwell && rows.size() >= 8 &&
+    bool nativeScores = arch == 90 || (blackwell && rows.size() >= 4 &&
         (cacheType == BFLOAT16 || cacheType == FP8_E4M3) &&
         BulkKernelSupported(batch::HopperScores<false>, 0, 80));
+    bool wideLayoutOk = blackwell && rows.size() >= 4 &&
+        (cacheType == BFLOAT16 || cacheType == FP8_E4M3);
     for (const auto &row : rows) {
         if (!row.key || !row.scratch || !row.indices || !FastllmNaiveKVType(row.key->dataType) ||
             row.key->dims.size() != 3 || row.key->dims[2] <
@@ -8790,11 +8835,13 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         // cp.async copies 16 bytes; FP8 therefore needs twice as many elements.
         // Above the former batch limit the single-row path used BF16 MMA on
         // quantized keys. Keep its accumulation order, including TopK ties.
-        nativeScores = nativeScores && row.capacity <= naive_topk::kMaxKeys && row.key->dataType == cacheType &&
+        const bool rowOk = row.key->dataType == cacheType &&
             row.key->kvCacheFp8Indexer == rows.front().key->kvCacheFp8Indexer &&
             row.key->dims[2] % (cacheType == FP8_E4M3 ? 16 : 8) == 0 &&
             (uintptr_t)FastllmNaiveKV(*row.key).base % 16 == 0 &&
             (!blackwell || !row.key->kvCacheFp8Indexer || row.key->isPagedKVCache);
+        nativeScores = nativeScores && row.capacity <= naive_topk::kMaxKeys && rowOk;
+        wideLayoutOk = wideLayoutOk && rowOk;
     }
 
     auto prepareRow = [&](int index) {
@@ -8925,9 +8972,9 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
     using VerifyTopK = batch::LocalTopKBatch;
     static_assert(sm::VerifyLimit <= batch::kLocalTopKLimit);
     namespace ordered = naive_indexer_ordered_topk;
-    const bool wideShape = blackwell && nativeScores && rows.size() > sm::BatchLimit &&
+    const bool wideShape = wideLayoutOk && rows.size() >= sm::VerifyQueries &&
         (cacheType == FP8_E4M3 || rows.front().key->kvCacheFp8Indexer) &&
-        localCapacity > 16384 && localCapacity <= 262144;
+        localCapacity > naive_topk::kTopK;
     constexpr size_t sortBytes = naive_indexer_sortpack::SortBytes<256, 5, true, false>();
     auto sort = naive_indexer_sortpack::SortPack<256, 5, true, false, VerifyTopK>;
     static const bool sortHigherTopK = [] {
@@ -8935,10 +8982,50 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         return v && std::atoi(v) != 0;
     }();
     auto orderedTopKKernel = sortHigherTopK ? ordered::OrderedTopK<true> : ordered::OrderedTopK<false>;
-    const bool orderedTopK = wideShape && BulkKernelSupported(orderedTopKKernel, ordered::SharedBytes, 90);
+    auto balancedTopKKernel = sortHigherTopK ? ordered::BalancedOrderedTopK<true> : ordered::BalancedOrderedTopK<false>;
+    auto balancedTopKBlocks = [&]() -> int {
+        static std::mutex mutex;
+        static std::map<std::pair<int, const void *>, int> cache;
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) return 0;
+        const void *fn = reinterpret_cast<const void *>(balancedTopKKernel);
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = cache.find({device, fn});
+        if (it != cache.end()) return it->second;
+        int coop = 0, sms = 0, maxBlocks = 0;
+        int blocks = 0;
+        if (cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device) == cudaSuccess && coop &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess && sms > 0 &&
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxBlocks, fn, ordered::Threads, 0) == cudaSuccess &&
+            maxBlocks > 0) {
+            blocks = std::min(sms * std::min(maxBlocks, 3), ordered::kMaxBalancedBlocks);
+        }
+        cache.emplace(std::make_pair(device, fn), blocks);
+        return blocks;
+    };
+    const int balancedBlocks = blackwell ? balancedTopKBlocks() : 0;
+    // Always configure max dynamic shared memory on OrderedTopK without short-circuiting.
+    const bool singleOrderedOk = blackwell && BulkKernelSupported(orderedTopKKernel, ordered::SharedBytes, 90);
+    const bool orderedTopK = wideShape && (singleOrderedOk || balancedBlocks > 0);
     const bool wideVerify = wideShape && (orderedTopK ||
-        (BulkKernelSupported(naive_indexer_wide_select::SelectWide<VerifyTopK>, 0, 90) &&
+        (localCapacity <= 65536 &&
+         BulkKernelSupported(naive_indexer_wide_select::SelectWide<VerifyTopK>, 0, 90) &&
          BulkKernelSupported(sort, sortBytes, 90)));
+    auto launchBalancedOrOrdered = [&](VerifyTopK &selection, int count, int cap) {
+        // For long-context shapes (cap > 16384) up to 160 rows/rank (batch <= 320 on DP8),
+        // cooperative <=8-way proportional striping eliminates single-row straggler skew
+        // across EP8 barriers (e.g. 9.5K..46.4K SWE batches and 128K/256K long rows).
+        // Short contexts (<=16K) and wider batches (>160 rows) use single-CTA OrderedTopK.
+        if (balancedBlocks > 0 && count <= balancedBlocks && count <= 512 &&
+            (!singleOrderedOk || (count <= 160 && cap > 16384))) {
+            void *args[] = {&selection, &count};
+            if (cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(balancedTopKKernel),
+                    dim3(balancedBlocks), dim3(ordered::Threads), args, 0, cudaStreamPerThread) == cudaSuccess) {
+                return;
+            }
+        }
+        orderedTopKKernel<<<count, ordered::Threads, ordered::SharedBytes, cudaStreamPerThread>>>(selection);
+    };
     auto tryWideVerify = [&](int first, int count) {
         if (!sharesGroupKV(first, count, sm::VerifyQueries)) return false;
         sm::VerifyBatch scores{};
@@ -8955,7 +9042,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
                 (const BF16 *)weights.cudaData, workspace->partials, sizeof(workspace->partials), cudaStreamPerThread))
             return false;
         if (orderedTopK) {
-            orderedTopKKernel<<<count, ordered::Threads, ordered::SharedBytes>>>(selection);
+            launchBalancedOrOrdered(selection, count, localCapacity);
         } else {
             naive_indexer_wide_select::SelectWide<<<count, 1024>>>(selection);
             sort<<<count, 256, sortBytes>>>(selection);
@@ -9023,11 +9110,11 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         int wideCount = std::min(sm::VerifyLimit, (int)rows.size() - first) / sm::VerifyQueries * sm::VerifyQueries;
         // A ragged tail or a smaller resident grid can still use the original
         // verification tiles when the full group cannot share a launch.
-        while (wideVerify && wideCount >= sm::BatchLimit && !tryWideVerify(first, wideCount)) {
+        while (wideVerify && wideCount >= sm::VerifyQueries && !tryWideVerify(first, wideCount)) {
             wideCount = wideCount > 2 * sm::BatchLimit ? 2 * sm::BatchLimit :
                         wideCount > sm::BatchLimit ? sm::BatchLimit : 0;
         }
-        if (wideVerify && wideCount >= sm::BatchLimit) {
+        if (wideVerify && wideCount >= sm::VerifyQueries) {
             first += wideCount;
             continue;
         }
@@ -9161,6 +9248,20 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
                 continue;
             }
         }
+#if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100) && CUDART_VERSION >= 12040
+        if (!cp && !direct && blackwell && nativeScores && capacity > 16384 &&
+            (singleOrderedOk || balancedBlocks > 0)) {
+            VerifyTopK selection{};
+            selection.ranks = 1;
+            for (int i = 0; i < count; ++i) {
+                const auto &r = descriptors.rows[i];
+                selection.rows[i] = {r.live, r.scores, r.workspace, r.indices};
+            }
+            launchBalancedOrOrdered(selection, count, capacity);
+            first += count;
+            continue;
+        }
+#endif
         // Bound the single-CTA row work; retain the existing paths for
         // short rows, small batches, other CP layouts and architectures.
         const bool wideSelect = ((cp && contextRanks == 4 && contextPageLen && arch == 90) ||

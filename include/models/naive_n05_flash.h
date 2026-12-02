@@ -773,6 +773,7 @@ namespace fastllm {
             float temperature;
             std::shared_ptr<MimoToolGrammar> grammar;
             int grammarState = 0;
+            int topK = -1;
         };
         // Private handoffs published while the preceding target is in flight. historyMutex protects this list.
         std::vector<std::vector<DraftArrival>> verifiedDraftArrivals;
@@ -785,6 +786,8 @@ namespace fastllm {
         // Sampling identity follows request lifetime, independently of KV page
         // growth, graph fallback, or batch compaction/layout invalidation.
         std::unordered_map<const Data *, uint64_t> tpSamplingRequestIds;
+        std::unordered_map<const Data *, int> dpAssignedGroup;
+        std::vector<int> dpAssignedCounts;
         uint64_t tpNextRequestId = 0;
         void InvalidateTensorParallelCache(const Data *requestKey = nullptr);
         bool CanReuseTensorParallelServingCache(const TargetBatch *batch, bool checkCapacity = true) const;

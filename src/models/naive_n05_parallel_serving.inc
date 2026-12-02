@@ -20,12 +20,13 @@ std::shared_ptr<NaiveN05FlashModel::TPDecodeState> NaiveN05FlashModel::SelectAtt
     }
     const int peak = *std::max_element(counts.begin(), counts.end());
     int requested = peak * attentionDP;
-    // Leave room on each owner for handoffs arriving during verification. The
-    // continuation replays this collective layout before the next roster is known.
+    // QueueContinuedVerification dynamically resizes when arrivals exceed
+    // originalSlots; match its exact bucket choice so non-arrival rounds stay
+    // on the canonical layout without wasting +4 dummy slots per owner or forcing
+    // resized=true on every continuation.
     if (!serving.preparing && serving.verifyWidth && verifiedResultConsumer && IsPDDecode() &&
         peak >= 16 && !serving.batchBuckets.empty() &&
         requested <= serving.batchBuckets.back()) {
-        requested += std::min(4 * attentionDP, serving.batchBuckets.back() - requested);
         longest += std::min(2 * serving.verifyWidth, max_positions - longest);
     }
     const auto shape = DecodeGraphBatch::Select(requested, serving.batchBuckets);

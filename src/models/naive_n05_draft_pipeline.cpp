@@ -180,7 +180,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
         const float temperature = !cfg.IsSimpleGreedy() && !cfg.output_token_least &&
             SupportsCudaRejectionSampling(cfg) ? cfg.temperature : -1.f;
         arrivals.push_back({&ctx.pastKeyValues, it->second, lease, int(ctx.currentTokens.front()), it->second->committed + 1, temperature,
-                            cfg.tool_call_grammar, cfg.tool_call_grammar_state});
+                            cfg.tool_call_grammar, cfg.tool_call_grammar_state, cfg.top_k});
     };
     bool nextSubmitted = false;
     int slot = 0;

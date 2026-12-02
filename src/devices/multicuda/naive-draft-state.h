@@ -656,6 +656,7 @@ struct NaiveN05FlashModel::DraftRound {
     std::vector<std::vector<float>> q;
     size_t proposalOffset = 0; // FP32 elements from this batch's probability storage
     int samplingRank = -1;
+    int targetLogitSlot = -1;
     Data *targetLogits = nullptr;
     std::shared_ptr<DraftWorkspace> proposalOwner;
     TargetCapture *earlyCapture = nullptr;

@@ -328,25 +328,23 @@ __global__ void PrepareVerify(const __grid_constant__ TmaBatch<VerifyQueries> ba
         for (int j = 0; j < VerifyQueries; ++j) tiles = max(tiles, batch.bindings.rows[t * VerifyQueries + j].Count());
         tiles = (tiles + 127) / 128;
     }
-    __shared__ int firstLength;
-    if (!t) firstLength = tiles;
-    __syncthreads();
-    if (!__syncthreads_or(t < owners && tiles != firstLength)) {
-        for (int i = t; i < blocks; i += blockDim.x) {
-            const int owner = i / uniformStripes;
-            schedule[i] = {owner < owners ? owner : -1, i % uniformStripes, uniformStripes};
-        }
-        return;
-    }
     using Scan = cub::BlockScan<int, 256>;
     __shared__ typename Scan::TempStorage storage;
     int before, total;
     Scan(storage).ExclusiveSum(tiles, before, total);
-    if (t < owners) {
-        // One stripe per owner; distribute all remaining stripes by tile count.
-        const int extra = blocks - owners;
-        const int first = t + before * extra / total;
-        const int end = t + 1 + (before + tiles) * extra / total;
+    __syncthreads();
+    int liveBefore, liveTotal;
+    Scan(storage).ExclusiveSum((t < owners && tiles > 0) ? 1 : 0, liveBefore, liveTotal);
+    if (total <= 0 || liveTotal <= 0) {
+        for (int i = t; i < blocks; i += blockDim.x) schedule[i] = {-1, 0, 1};
+        return;
+    }
+    if (t < owners && tiles > 0) {
+        // Give every live owner at least one stripe and distribute all remaining
+        // stripes strictly proportional to tile count; empty padding slots get none.
+        const int extra = blocks - liveTotal;
+        const int first = liveBefore + int((int64_t(before) * extra) / total);
+        const int end = liveBefore + 1 + int((int64_t(before + tiles) * extra) / total);
         for (int i = first; i < end; ++i) schedule[i] = {t, i - first, end - first};
     }
 }
@@ -515,7 +513,9 @@ template<int Queries>
 bool Score(const Row *rows, int count, int capacity, const __nv_bfloat16 *weights, cudaStream_t stream,
            const __nv_bfloat16 *input = nullptr, void *scratch = nullptr, size_t scratchBytes = 0) {
     constexpr int limit = Queries == 1 ? BatchLimit : VerifyLimit;
-    if (!rows || !weights || count < 32 || count > limit || count % Queries || capacity < 4096) return false;
+    constexpr int minCount = Queries == VerifyQueries ? VerifyQueries : 32;
+    constexpr int minCapacity = Queries == VerifyQueries ? 2049 : 4096;
+    if (!rows || !weights || count < minCount || count > limit || count % Queries || capacity < minCapacity) return false;
     for (int i = 0; i < count; ++i) {
         const auto &r = rows[i];
         const int rowBytes = r.stride * (r.key.fp8 ? 1 : 2);
@@ -578,9 +578,11 @@ bool Score(const Row *rows, int count, int capacity, const __nv_bfloat16 *weight
     int stripes = 1;
     while (2 * stripes <= maxStripes) stripes *= 2;
     if constexpr (Queries == VerifyQueries) {
-        const int tasks = static_cast<int>(std::min(scratchBytes / sizeof(VerifyStripe), size_t(2 * cached.sms)));
+        const int64_t capTiles = int64_t(owners) * ((int64_t(capacity) + 127) / 128);
+        const int desiredTasks = static_cast<int>(std::min<int64_t>(2 * cached.sms, std::max<int64_t>(owners, capTiles)));
+        const int tasks = static_cast<int>(std::min(scratchBytes / sizeof(VerifyStripe), size_t(desiredTasks)));
         if (!input || (reinterpret_cast<uintptr_t>(input) & 7) || !scratch ||
-            reinterpret_cast<uintptr_t>(scratch) % alignof(VerifyStripe) || tasks < owners * stripes) return false;
+            reinterpret_cast<uintptr_t>(scratch) % alignof(VerifyStripe) || tasks < owners) return false;
         for (int i = 0; i < count; ++i)
             if (reinterpret_cast<uintptr_t>(rows[i].query) & 15) return false;
         auto *schedule = static_cast<VerifyStripe *>(scratch);

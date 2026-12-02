@@ -17052,10 +17052,17 @@ struct FastllmMtpTopPState {
 // Small decode batches cannot fill the GPU with one CTA per vocabulary row.
 // Keep compact per-tile statistics in the second probability scratch buffer;
 // the following normalization pass reuses those statistics from cache.
+struct FastllmSoftmaxSlotMap {
+    int slots[kFastllmMtpMaxTargetSlotMap];
+    int width;
+    bool active;
+};
+
 template<int THREADS, int TILE, bool Bf16Input = false>
 __global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, float2 *partials,
         const float *temperatures, float temperature, int vocab, int chunks, const int *done = nullptr,
-        FastllmMtpTopPState *topPState = nullptr, float2 *topPCuts = nullptr) {
+        FastllmMtpTopPState *topPState = nullptr, float2 *topPCuts = nullptr,
+        FastllmSoftmaxSlotMap slotMap = {}) {
     const int row = blockIdx.y, begin = blockIdx.x * TILE;
     if (topPState && blockIdx.x == 0 && threadIdx.x == 0) {
         topPState[row].count = 0;
@@ -17064,7 +17071,9 @@ __global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, floa
     if (done && done[row]) return;
     const float invTemp = 1.0f / (temperatures ? temperatures[row] : temperature);
     float values[TILE / THREADS], maximum = -INFINITY;
-    const float *rowLogits = logits + (size_t)row * vocab;
+    const int srcRow = slotMap.active
+        ? slotMap.slots[row / slotMap.width] * slotMap.width + (row % slotMap.width) : row;
+    const float *rowLogits = logits + (size_t)srcRow * vocab;
     if constexpr (Bf16Input) {
         const __nv_bfloat16 *rowBf16 = reinterpret_cast<const __nv_bfloat16 *>(rowLogits);
         if constexpr (TILE % (THREADS * 8) == 0) {
@@ -17155,7 +17164,8 @@ __global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, floa
 template<int THREADS, int TILE, bool Bf16Input = false>
 __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, float *probs,
         const float2 *partials, const float *temperatures, float temperature, int vocab, int chunks,
-        const int *done = nullptr, FastllmMtpTopPState *topPState = nullptr) {
+        const int *done = nullptr, FastllmMtpTopPState *topPState = nullptr,
+        FastllmSoftmaxSlotMap slotMap = {}) {
     const int row = blockIdx.y, begin = blockIdx.x * TILE;
     if (done && done[row]) return;
     const float invTemp = 1.0f / (temperatures ? temperatures[row] : temperature);
@@ -17179,7 +17189,9 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
     sum = Reduce(storage.reduce).Sum(sum);
     if (threadIdx.x == 0) inverseSum = sum > 0 ? 1.0f / sum : 0;
     __syncthreads();
-    const float *rowLogits = logits + (size_t)row * vocab;
+    const int srcRow = slotMap.active
+        ? slotMap.slots[row / slotMap.width] * slotMap.width + (row % slotMap.width) : row;
+    const float *rowLogits = logits + (size_t)srcRow * vocab;
     const __nv_bfloat16 *rowBf16 = reinterpret_cast<const __nv_bfloat16 *>(rowLogits);
     float *rowProbs = probs + (size_t)row * vocab;
     const bool vecAligned = Bf16Input
@@ -19668,7 +19680,7 @@ struct FastllmMtpSamplingWorkspace {
         return flashinfer::sampling::TopPRenormProb<float>(input, output, thresholds, rows, scalar, vocab, stream,
                                                            topPCuts);
     }
-    bool Normalize(float *logits, int rows, int vocab, float *output = nullptr, bool bf16Logits = false) {
+    bool Normalize(float *logits, int rows, int vocab, float *output = nullptr, bool bf16Logits = false, const int *targetSlots = nullptr, int slotWidth = 0) {
         a = output ? output : bufferA;
         float *b = bufferB;
         usedLazyTopP = false;
@@ -19686,22 +19698,31 @@ struct FastllmMtpSamplingWorkspace {
             const int chunks = (vocab + 4095) / 4096;
             const float *tsDevice = uniformTemperature ? nullptr : temperatures;
             precompactedTopP = needTopP && topPState != nullptr;
+            FastllmSoftmaxSlotMap slotMap{};
+            if (targetSlots && slotWidth > 0 && rows % slotWidth == 0) {
+                const int batchN = rows / slotWidth;
+                if (batchN > kFastllmMtpMaxTargetSlotMap) return false;
+                slotMap.width = slotWidth;
+                slotMap.active = true;
+                for (int i = 0; i < batchN; ++i) slotMap.slots[i] = targetSlots[i];
+            }
             if (bf16Logits) {
                 FastllmTemperatureSoftmaxPartialKernel<256, 4096, true><<<dim3(chunks, rows), 256, 0, stream>>>(
                     logits, (float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
-                    precompactedTopP ? topPState : nullptr, precompactedTopP ? topPCuts : nullptr);
+                    precompactedTopP ? topPState : nullptr, precompactedTopP ? topPCuts : nullptr, slotMap);
                 FastllmTemperatureSoftmaxNormalizeKernel<256, 4096, true><<<dim3(chunks, rows), 256, 0, stream>>>(
                     logits, a, (const float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
-                    precompactedTopP ? topPState : nullptr);
+                    precompactedTopP ? topPState : nullptr, slotMap);
             } else {
                 FastllmTemperatureSoftmaxPartialKernel<256, 4096, false><<<dim3(chunks, rows), 256, 0, stream>>>(
                     logits, (float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
-                    precompactedTopP ? topPState : nullptr, precompactedTopP ? topPCuts : nullptr);
+                    precompactedTopP ? topPState : nullptr, precompactedTopP ? topPCuts : nullptr, slotMap);
                 FastllmTemperatureSoftmaxNormalizeKernel<256, 4096, false><<<dim3(chunks, rows), 256, 0, stream>>>(
                     logits, a, (const float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
-                    precompactedTopP ? topPState : nullptr);
+                    precompactedTopP ? topPState : nullptr, slotMap);
             }
         } else {
+            if (targetSlots) return false;
             if (bf16Logits && !FastllmCudaExpandStridedBf16RowsToFp32(logits, rows, vocab))
                 return false;
             if (softmaxTiles && rows <= 32) {
@@ -19741,9 +19762,10 @@ struct FastllmMtpSamplingWorkspace {
         return state == cudaSuccess;
     }
     bool Prepare(float *logits, const float *temperatures,
-                 const int *topKs, const float *topPs, int rows, int vocab, bool bf16Logits = false) {
+                 const int *topKs, const float *topPs, int rows, int vocab, bool bf16Logits = false,
+                 const int *targetSlots = nullptr, int slotWidth = 0) {
         return UploadParameters(temperatures, topKs, topPs, rows, vocab) &&
-               Normalize(logits, rows, vocab, nullptr, bf16Logits);
+               Normalize(logits, rows, vocab, nullptr, bf16Logits, targetSlots, slotWidth);
     }
 };
 __global__ void FastllmMtpSampleIdToFloat(const int *token, float *output, int count) {
@@ -20278,7 +20300,7 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
                                     void (*smallConsumer)(const int *, void *) = nullptr, bool deviceIds = false,
                                     FastllmMtpRelayCallback relay = nullptr, unsigned char *recovered = nullptr,
                                     MtpRelayTicket *deferred = nullptr, const int *caps = nullptr,
-                                    bool bf16Logits = false) {
+                                    bool bf16Logits = false, const int *targetSlots = nullptr) {
     auto failed = [&](const char *stage, int row = -1, int value = -1) {
         if (relay) fprintf(stderr, "[DSpark] verification failed at %s: batch=%d drafts=%d row=%d value=%d cuda=%s\n",
             stage, batch, draftTokens, row, value, cudaGetErrorString(cudaPeekAtLastError()));
@@ -20297,7 +20319,7 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
     auto &ws = deferred ? *deferred->workspace : *temporary;
     ws.topKFirst = topKFirst;
     ws.lazyTopP = !deviceIds;
-    if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize, bf16Logits)) return failed("normalize");
+    if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize, bf16Logits, targetSlots, draftTokens + 1)) return failed("normalize");
     if (FastllmMtpUsesSmallRejection(batch, draftTokens, vocabSize)) {
         if (deviceIds)
             return FastllmCudaMtpRejectionFromProbabilities(ws.a, proposalProbs,
@@ -20390,10 +20412,10 @@ bool FastllmCudaMtpRejectionSamplingTopKFirstDeviceIds(float *logits, float *pro
 bool FastllmCudaMtpRejectionWithRelay(float *logits, float *proposalProbs,
         const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,
         int *output, int *accepted, int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue,
-        void *context, unsigned char *recovered, const int *caps, bool bf16Logits) {
+        void *context, unsigned char *recovered, const int *caps, bool bf16Logits, const int *targetSlots) {
     if (!enqueue || FastllmMtpUsesSmallRejection(batch, drafts, vocab)) return false;
     return FastllmCudaMtpRejectionSamplingImpl(logits, proposalProbs, temperatures, topKs, topPs,
-        draftTokenIds, output, accepted, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, recovered, nullptr, caps, bf16Logits);
+        draftTokenIds, output, accepted, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, recovered, nullptr, caps, bf16Logits, targetSlots);
 }
 
 bool FastllmCudaMtpReserveRelay(void *&ticket, int batch, int drafts, int vocab) {
@@ -20413,7 +20435,7 @@ bool FastllmCudaMtpReserveRelay(void *&ticket, int batch, int drafts, int vocab)
 bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
         const float *temperatures, const int *topKs, const float *topPs, const int *ids,
         int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue, void *context, const int *caps,
-        bool bf16Logits) {
+        bool bf16Logits, const int *targetSlots) {
     if (!enqueue || batch <= 0 || drafts < 1 || drafts >= INT_MAX || batch > INT_MAX / (drafts + 1) ||
         vocab < 1 || FastllmMtpUsesSmallRejection(batch, drafts, vocab)) return false;
     if (!ticket) ticket = new MtpRelayTicket;
@@ -20422,7 +20444,7 @@ bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
     state.batch = batch; state.drafts = drafts; state.vocab = vocab;
     try {
         if (FastllmCudaMtpRejectionSamplingImpl(logits, proposal, temperatures, topKs, topPs, ids,
-            nullptr, nullptr, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, nullptr, &state, caps, bf16Logits))
+            nullptr, nullptr, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, nullptr, &state, caps, bf16Logits, targetSlots))
             return true;
     } catch (...) {
         cudaStreamSynchronize(cudaStreamPerThread);
