@@ -7656,7 +7656,8 @@ namespace fastllm {
                 std::vector<Data> &localLogits,
                 int batch,
                 int vocabSize,
-                Data &fullLogits) {
+                Data &fullLogits,
+                bool allowHalfPeerReads = false) {
             FastllmCudaSetDevice(rootDevice);
             Qwen3CudaPrepareLocalOutput(fullLogits, rootDevice);
             fullLogits.dataType = DataType::FLOAT32;
@@ -7672,12 +7673,6 @@ namespace fastllm {
                 int shardWidth = 0;
                 for (const auto &range : schemeIt->second) shardWidth += range.second - range.first;
                 if (shardWidth == 0) continue;
-                // Mixed EOS policies may fall back from native TP greedy to
-                // a gathered FP32 path. Convert each rank before byte copies.
-                if (localLogits[r].dataType != DataType::FLOAT32) {
-                    FastllmCudaSetDevice(device);
-                    ToDataType(localLogits[r], DataType::FLOAT32);
-                }
                 AssertInFastLLM(localLogits[r].dataDevice == DataDevice::CUDA &&
                                 localLogits[r].cudaData != nullptr,
                                 "Qwen3.5 CUDA sampling: local logits must stay on CUDA.\n");
@@ -7686,6 +7681,22 @@ namespace fastllm {
                 AssertInFastLLM(rows == batch,
                                 "Qwen3.5 CUDA sampling: local logits batch mismatch.\n");
 
+                if (allowHalfPeerReads && localLogits[r].dataType == FLOAT16 &&
+                    schemeIt->second.size() == 1 && shardWidth == localVocab) {
+                    const auto range = schemeIt->second.front();
+                    AssertInFastLLM(range.first >= 0 && range.second <= vocabSize,
+                                    "MTP draft head range exceeds the vocabulary.");
+                    FastllmCudaSetDevice(rootDevice);
+                    FastllmCudaDFlashGatherHalfShard(localLogits[r].cudaData,
+                        (float*)fullLogits.cudaData + range.first, batch, localVocab, vocabSize);
+                    continue;
+                }
+                // Mixed EOS policies may fall back from native TP greedy to
+                // a gathered FP32 path. Convert each rank before byte copies.
+                if (localLogits[r].dataType != DataType::FLOAT32) {
+                    FastllmCudaSetDevice(device);
+                    ToDataType(localLogits[r], DataType::FLOAT32);
+                }
                 uint8_t *dstBase = (uint8_t*)fullLogits.cudaData;
                 uint8_t *srcBase = (uint8_t*)localLogits[r].cudaData;
                 int localOffset = 0;
@@ -33830,6 +33841,11 @@ namespace fastllm {
                 localCaches[r][b] = shard.get();
             }
         }
+        // Each producer finishes its shard below. Host sampling also finishes the
+        // root's reads before these temporary peer buffers can be recycled.
+        const bool gatherHalf = sampleProposal && dataType == FLOAT16 &&
+            std::none_of(caches.begin(), caches.end(), [](const MtpKvCache *c) { return c->deferProposalTokens; }) &&
+            FastllmCudaPeerAccessInit(devices);
         std::vector<Data> sampled(devices.size()), logits(devices.size());
         std::vector<std::vector<int>> bestIds(devices.size(), std::vector<int>(batch));
         std::vector<std::vector<float>> bestScores(devices.size(), std::vector<float>(batch));
@@ -33945,20 +33961,20 @@ namespace fastllm {
                 }
                 RunMtpFeedForward(gpu, residual, true, rank == 0);
                 Data &sample = sampled[rank];
-                sample.dataType = dataType;
-                sample.UpdateUnitSize();
-                sample.dataDevice = DataDevice::CUDA;
-                sample.dataDeviceIds = {gpu};
-                sample.Resize({1, batch, width});
-                sample.Allocate(false);
-                for (int b = 0; b < batch; ++b) {
-                    int row =
-                        sampleSingle ? 0 : offsets[b] + std::max(0, std::min(sampleRows[b], seqLens[b] - 1));
-                    FastllmCudaCopyFromDeviceToDevice((uint8_t *)sample.cudaData + b * rowBytes,
-                                                      (uint8_t *)residual.cudaData + row * rowBytes,
-                                                      rowBytes);
+                // Pack only ragged inputs. Decode already has one contiguous row per request.
+                if (outputTotal != batch) {
+                    sample.dataType = dataType;
+                    sample.UpdateUnitSize();
+                    Qwen3CudaPrepareLocalOutput(sample, gpu);
+                    sample.Resize({1, batch, width});
+                    sample.Allocate(false);
+                    for (int b = 0; b < batch; ++b) {
+                        const int row = offsets[b] + std::max(0, std::min(sampleRows[b], seqLens[b] - 1));
+                        FastllmCudaCopyFromDeviceToDevice((uint8_t *)sample.cudaData + b * rowBytes,
+                                                         (uint8_t *)residual.cudaData + row * rowBytes, rowBytes);
+                    }
                 }
-                RMSNorm(sample, w("mtp.norm.weight"), rms_norm_eps, sample);
+                RMSNorm(outputTotal == batch ? residual : sample, w("mtp.norm.weight"), rms_norm_eps, sample);
                 Data *head = &w("lm_head.weight");
                 auto fp8 = mtpDraftLmHeadWeights.find(gpu);
                 if (fp8 != mtpDraftLmHeadWeights.end() &&
@@ -33976,7 +33992,7 @@ namespace fastllm {
                     return;
                 }
                 Linear(sample, *head, *GetEmptyData(), logits[rank]);
-                ToDataType(logits[rank], FLOAT32);
+                if (!gatherHalf || logits[rank].dataType != FLOAT16) ToDataType(logits[rank], FLOAT32);
                 if (sampleProposal) {
                     ForceDeviceSync();
                     return;
@@ -34029,7 +34045,7 @@ namespace fastllm {
         if (sampleProposal) {
             Data &fullLogits = Qwen35ThreadLocalCudaSamplingFullLogits();
             Qwen35GatherShardLogitsToRootCuda(device, devices, threadTpLmHeadScheme,
-                logits, batch, weight["lm_head.weight"].dims[0], fullLogits);
+                logits, batch, weight["lm_head.weight"].dims[0], fullLogits, gatherHalf);
             return SampleMtpDraftLogits(device, fullLogits, caches);
         }
         std::vector<int> result(batch, -1);
