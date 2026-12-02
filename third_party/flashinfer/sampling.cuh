@@ -1907,7 +1907,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     DType* draft_probs, IdType* draft_token_ids, DType* target_probs, IdType* output_token_ids,
     IdType* output_accepted_token_num, IdType* output_emitted_draft_token_num,
     uint32_t num_speculative_tokens, uint32_t d, uint64_t* seed_arr, uint64_t seed_val,
-    uint64_t* offset_arr, uint64_t offset_val, const DType* lazy_fallback, const float2* top_p_cuts) {
+    uint64_t* offset_arr, uint64_t offset_val, const DType* lazy_fallback, const float2* top_p_cuts,
+    uint32_t request_base) {
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
   const uint32_t row_idx = bx;
 
@@ -1916,7 +1917,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   uint64_t philox_offset = offset_arr ? offset_arr[0] : offset_val;
 
   curandStatePhilox4_32_10_t curand_state;
-  curand_init(philox_seed, bx, philox_offset, &curand_state);
+  curand_init(philox_seed, uint64_t(request_base) + bx, philox_offset, &curand_state);
 
   extern __shared__ __align__(
       alignof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
@@ -2081,7 +2082,7 @@ cudaError_t ChainSpeculativeSampling(
     IdType* output_accepted_token_num, IdType* output_emitted_draft_token_num, uint32_t batch_size,
     uint32_t num_speculative_tokens, uint32_t d, bool deterministic, uint64_t* seed_arr,
     uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, cudaStream_t stream = 0,
-    const DType* lazy_fallback = nullptr, const float2* top_p_cuts = nullptr) {
+    const DType* lazy_fallback = nullptr, const float2* top_p_cuts = nullptr, uint32_t request_base = 0) {
   const uint32_t vec_size = std::gcd(16 / sizeof(DType), d);
 
   auto compute_capacity = GetCudaComputeCapability();
@@ -2102,7 +2103,8 @@ cudaError_t ChainSpeculativeSampling(
                     &offset_arr,
                     &offset_val,
                     &lazy_fallback,
-                    &top_p_cuts};
+                    &top_p_cuts,
+                    &request_base};
     DISPATCH_16B_VEC_SIZE(DType, vec_size, VEC_SIZE, {
       return DispatchSamplingBool<DETERMINISTIC_POLICY>(deterministic, [&](auto policy) {
         constexpr bool DETERMINISTIC = decltype(policy)::value;

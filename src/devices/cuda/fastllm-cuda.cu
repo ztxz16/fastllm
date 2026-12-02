@@ -19655,27 +19655,12 @@ cudaError_t DFlashRenormTopP(float *probs, float *thresholds, int rows,
         int vocab, void *scratch, size_t bytes, cudaStream_t stream);
 }
 
-bool FastllmCudaDFlashSampleProposal(
-                                  float *logits,
-                                  const float *temperatures,
-                                  const int *topKArr,
-                                  const float *topPArr,
-                                  const int *draftTokenIds,
-                                  const int *draftCandidateIds,
-                                  const float *draftCandidateProbs,
-                                  int *outputTokenIds,
-                                  int *acceptedDraftTokens,
-                                  int batch, int draftTokens,
-                                  int selectorTopK, int vocabSize, bool deviceProposal, bool consumeLogits) {
-    if (logits == nullptr || temperatures == nullptr ||
-        topKArr == nullptr || topPArr == nullptr ||
-        draftTokenIds == nullptr || draftCandidateIds == nullptr ||
-        draftCandidateProbs == nullptr || outputTokenIds == nullptr ||
-        acceptedDraftTokens == nullptr || batch <= 0 ||
-        draftTokens <= 0 || selectorTopK <= 0 || vocabSize <= 0) {
-        return false;
-    }
-
+static bool DFlashSampleTile(
+        float *logits, const float *temperatures, const int *topKArr, const float *topPArr,
+        const int *draftTokenIds, const int *draftCandidateIds, const float *draftCandidateProbs,
+        int *outputTokenIds, int *acceptedDraftTokens, int batch, int draftTokens,
+        int selectorTopK, int vocabSize, bool deviceProposal, bool consumeLogits,
+        bool needTopP, uint64_t seed, uint32_t requestBase) {
     const int targetRows = batch * (draftTokens + 1);
     const int draftRows = batch * draftTokens;
     const size_t targetProbBytes =
@@ -19756,7 +19741,6 @@ bool FastllmCudaDFlashSampleProposal(
     clampedTemperatures.resize(targetRows);
     clampedTopKs.resize(targetRows);
     clampedTopPs.resize(targetRows);
-    bool needTopP = false;
     for (int row = 0; row < targetRows; row++) {
         clampedTemperatures[row] =
             std::max(temperatures[row], 1.0e-6f);
@@ -19764,7 +19748,6 @@ bool FastllmCudaDFlashSampleProposal(
             std::max(1, std::min(topKArr[row], vocabSize));
         clampedTopPs[row] =
             std::max(1.0e-6f, std::min(topPArr[row], 1.0f));
-        needTopP |= clampedTopPs[row] < 1.0f;
     }
     FastllmCudaCopyFromHostToDevice(
         cudaTemperatures, clampedTemperatures.data(), temperaturesBytes);
@@ -19842,13 +19825,11 @@ bool FastllmCudaDFlashSampleProposal(
         state = cudaGetLastError();
     }
     if (state == cudaSuccess) {
-        static thread_local std::mt19937 rng(std::random_device{}());
-        uint64_t seed = ((uint64_t)rng() << 32) | rng();
         state = flashinfer::sampling::ChainSpeculativeSampling<float, int, 1>(
             draftProbs, cudaDraftTokens, targetProbs, cudaOutput,
             cudaAccepted, cudaEmitted, (uint32_t)batch,
             (uint32_t)draftTokens, (uint32_t)vocabSize,
-            true, nullptr, seed, nullptr, 0, stream);
+            true, nullptr, seed, nullptr, 0, stream, nullptr, nullptr, requestBase);
     }
     if (state != cudaSuccess) {
         FastllmReleaseDequantScratch(scratch, scratchOwn);
@@ -19864,6 +19845,47 @@ bool FastllmCudaDFlashSampleProposal(
         acceptedDraftTokens, cudaEmitted, countBytes);
     DeviceSync();
     FastllmReleaseDequantScratch(scratch, scratchOwn);
+    return true;
+}
+
+bool FastllmCudaDFlashSampleProposal(
+        float *logits, const float *temperatures, const int *topKArr, const float *topPArr,
+        const int *draftTokenIds, const int *draftCandidateIds, const float *draftCandidateProbs,
+        int *outputTokenIds, int *acceptedDraftTokens, int batch, int draftTokens,
+        int selectorTopK, int vocabSize, bool deviceProposal, bool consumeLogits) {
+    if (logits == nullptr || temperatures == nullptr ||
+        topKArr == nullptr || topPArr == nullptr ||
+        draftTokenIds == nullptr || draftCandidateIds == nullptr ||
+        draftCandidateProbs == nullptr || outputTokenIds == nullptr ||
+        acceptedDraftTokens == nullptr || batch <= 0 ||
+        draftTokens <= 0 || selectorTopK <= 0 || vocabSize <= 0) {
+        return false;
+    }
+
+    // Only the dense probability intermediates are tiled. Draft/verify remain
+    // full-batch, and each request keeps its global Philox subsequence.
+    constexpr size_t denseWorkspaceBudget = 256ULL << 20;
+    const size_t targetRowsPerRequest = size_t(draftTokens) + 1;
+    const size_t denseBytesPerRequest = targetRowsPerRequest * vocabSize * sizeof(float);
+    const size_t requestsPerTile = std::max<size_t>(
+        1, denseWorkspaceBudget / denseBytesPerRequest / (consumeLogits ? 1 : 2));
+    const bool needTopP = std::any_of(topPArr, topPArr + size_t(batch) * targetRowsPerRequest,
+        [](float p) { return !(p >= 1.0f); });
+    static thread_local std::mt19937 rng(std::random_device{}());
+    const uint64_t seedHigh = rng();
+    const uint64_t seed = (seedHigh << 32) | rng();
+    for (size_t first = 0; first < size_t(batch); first += requestsPerTile) {
+        const int count = int(std::min(requestsPerTile, size_t(batch) - first));
+        const size_t targetRow = first * targetRowsPerRequest;
+        const size_t draftRow = first * draftTokens;
+        if (!DFlashSampleTile(logits + targetRow * vocabSize, temperatures + targetRow,
+                topKArr + targetRow, topPArr + targetRow, draftTokenIds + draftRow,
+                draftCandidateIds + draftRow * selectorTopK, draftCandidateProbs + draftRow * selectorTopK,
+                outputTokenIds + targetRow, acceptedDraftTokens + first, count, draftTokens,
+                selectorTopK, vocabSize, deviceProposal, consumeLogits, needTopP, seed, uint32_t(first))) {
+            return false;
+        }
+    }
     return true;
 }
 
