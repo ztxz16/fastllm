@@ -4558,6 +4558,72 @@ void FastllmCudaNaiveTrimCache(fastllm::Data &key, fastllm::Data &value, int kee
     value.Resize({1, keep, value.dims[2]});
 }
 
+void FastllmCudaNaiveTrimCacheBatch(const std::vector<FastllmNaiveTrimItem> &items) {
+    using namespace fastllm;
+    if (items.empty()) return;
+    if (items.size() == 1) {
+        FastllmCudaNaiveTrimCache(*items[0].key, *items[0].value, items[0].keep);
+        return;
+    }
+    std::vector<FastllmNaiveTrimItem> eligible;
+    eligible.reserve(items.size());
+    int uniformWidth = -1, maxKeep = 0;
+    bool uniformBF16 = true;
+    for (const auto &it : items) {
+        auto &k = *it.key, &v = *it.value;
+        if (k.dims.size() != 3 || v.dims.size() != 3 || k.dims[0] != 1 || v.dims[0] != 1 ||
+            k.dims[1] != v.dims[1] || k.dims[1] <= it.keep) continue;
+        eligible.push_back(it);
+        if (k.dataType != BFLOAT16 || v.dataType != BFLOAT16 || k.dims[2] != v.dims[2] ||
+            k.dataDevice != DataDevice::CUDA || v.dataDevice != DataDevice::CUDA ||
+            k.dataDeviceIds != v.dataDeviceIds || k.dims[2] <= 0) {
+            uniformBF16 = false;
+        } else {
+            if (uniformWidth < 0) uniformWidth = k.dims[2];
+            else if (uniformWidth != k.dims[2]) uniformBF16 = false;
+            maxKeep = std::max(maxKeep, it.keep);
+        }
+    }
+    if (eligible.empty()) return;
+    if (!uniformBF16 || uniformWidth <= 0 || eligible.size() < 2) {
+        for (const auto &it : eligible) FastllmCudaNaiveTrimCache(*it.key, *it.value, it.keep);
+        return;
+    }
+    const int width = uniformWidth;
+    const bool vectorTrim = maxKeep > kTrimMaxRows && maxKeep <= 1024 && (width % 8 == 0) &&
+        BulkKernelSupported(BatchDraftTrimVector<64>, 1024 * 64, 80);
+    for (size_t first = 0; first < eligible.size(); first += kDraftKVLayersPerLaunch) {
+        const int count = (int)std::min<size_t>(kDraftKVLayersPerLaunch, eligible.size() - first);
+        DraftTrimBatch trim{};
+        int chunkMaxKeep = 0;
+        for (int i = 0; i < count; ++i) {
+            auto &k = *eligible[first + i].key, &v = *eligible[first + i].value;
+            const int keep = eligible[first + i].keep;
+            trim.key[i] = (BF16 *)k.cudaData;
+            trim.value[i] = (BF16 *)v.cudaData;
+            trim.width[i] = width;
+            trim.keep[i] = keep;
+            trim.drop[i] = k.dims[1] - keep;
+            chunkMaxKeep = std::max(chunkMaxKeep, keep);
+        }
+        if (vectorTrim && chunkMaxKeep > kTrimMaxRows) {
+            BatchDraftTrimVector<64><<<dim3(2 * ((width + 31) / 32), count), 256, 1024 * 64>>>(trim);
+        } else if (chunkMaxKeep <= kTrimMaxRows) {
+            constexpr int columns = kTrimTileBytes / sizeof(BF16);
+            BatchDraftTrim<kTrimMaxRows, kTrimTileBytes><<<dim3(2 * ((width + columns - 1) / columns), count), 256>>>(trim);
+        } else if (chunkMaxKeep <= 1024) {
+            BatchDraftTrim<1024, 32><<<dim3(2 * ((width + 15) / 16), count), 256>>>(trim);
+        } else {
+            BatchDraftTrimColumns<<<dim3((2 * width + 255) / 256, count), 256>>>(trim);
+        }
+        CheckLaunch();
+        for (int i = 0; i < count; ++i) {
+            eligible[first + i].key->Resize({1, eligible[first + i].keep, width});
+            eligible[first + i].value->Resize({1, eligible[first + i].keep, width});
+        }
+    }
+}
+
 void FastllmCudaNaiveTopK(const fastllm::Data &scores, int queryStart, int topK,
                          fastllm::Data &indices) {
     FastllmCudaNaiveTopK(scores, queryStart, topK, indices, nullptr, 0);
@@ -7173,6 +7239,22 @@ bool InRouterScratch(const fastllm::Data &scratch, const fastllm::Data &tensor) 
     return base && ptr >= base && ptr - base < scratch.expansionBytes;
 }
 
+struct CachedRouterTerms {
+    int device = -1;
+    int k = 0, n = 0;
+    BF16 *terms = nullptr;
+};
+std::mutex gRouterTermsMutex;
+std::map<std::pair<int, const void *>, CachedRouterTerms> gRouterTermsCache;
+
+BF16 *LookupCachedRouterTerms(int device, const void *weightPtr, int k, int n) {
+    std::lock_guard<std::mutex> guard(gRouterTermsMutex);
+    auto it = gRouterTermsCache.find({device, weightPtr});
+    if (it != gRouterTermsCache.end() && it->second.k == k && it->second.n == n)
+        return it->second.terms;
+    return nullptr;
+}
+
 float *RouterProducts(const fastllm::Data &input, const fastllm::Data &weight,
                       const fastllm::Data &scratch, int rows) {
     using namespace fastllm;
@@ -7180,19 +7262,22 @@ float *RouterProducts(const fastllm::Data &input, const fastllm::Data &weight,
         scratch.dataDevice != CUDA || scratch.dataDeviceIds != input.dataDeviceIds) return nullptr;
     const int k = weight.dims[1], n = weight.dims[0];
     if (int64_t(k) * n > INT_MAX / 3 || int64_t(rows) * n > INT_MAX / 3) return nullptr;
-    const size_t termsBytes = size_t(3) * k * n * sizeof(BF16);
-    if (termsBytes + size_t(3) * rows * n * sizeof(float) > scratch.expansionBytes ||
-        InRouterScratch(scratch, input) || InRouterScratch(scratch, weight)) return nullptr;
+    if (InRouterScratch(scratch, input) || InRouterScratch(scratch, weight)) return nullptr;
+    const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+    BF16 *cachedTerms = LookupCachedRouterTerms(device, weight.cudaData, k, n);
+    const size_t termsBytes = cachedTerms ? 0 : size_t(3) * k * n * sizeof(BF16);
+    if (termsBytes + size_t(3) * rows * n * sizeof(float) > scratch.expansionBytes) return nullptr;
     // FP32 products and FP32 accumulation can use the existing device handle.
     auto handle = getFastllmCublasHandle();
     if (!handle) return nullptr;
-    auto *terms = (BF16 *)scratch.cudaData;
+    auto *terms = cachedTerms ? cachedTerms : (BF16 *)scratch.cudaData;
     auto *products = (float *)((char *)scratch.cudaData + termsBytes);
-    // Transient decomposition keeps the original weight as the only resident copy.
-    if ((uintptr_t(weight.cudaData) | uintptr_t(terms)) % 16 == 0)
-        SplitRouterWeightVector<<<k * n / (8 * 256), 256>>>((const float *)weight.cudaData, terms, k * n);
-    else
-        SplitRouterWeight<<<(k * n + 255) / 256, 256>>>((const float *)weight.cudaData, terms, k * n);
+    if (!cachedTerms) {
+        if ((uintptr_t(weight.cudaData) | uintptr_t(terms)) % 16 == 0)
+            SplitRouterWeightVector<<<k * n / (8 * 256), 256>>>((const float *)weight.cudaData, terms, k * n);
+        else
+            SplitRouterWeight<<<(k * n + 255) / 256, 256>>>((const float *)weight.cudaData, terms, k * n);
+    }
     const float alpha = 1.f, beta = 0.f;
     auto status = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k,
         &alpha, terms, CUDA_R_16BF, k, int64_t(n) * k, input.cudaData, CUDA_R_16BF, k, 0,
@@ -7203,6 +7288,69 @@ float *RouterProducts(const fastllm::Data &input, const fastllm::Data &weight,
 }
 }
 #endif
+
+void FastllmCudaNaivePrepareRouterWeights(const fastllm::Data &weight) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    using namespace fastllm;
+    const int arch = FastllmCudaRuntimeArch();
+    if ((arch != 100 && arch != 103) || FastllmCudaGraphIsCapturingFast()) return;
+    if (weight.dataDevice != CUDA || weight.dataType != FLOAT32 || !weight.cudaData ||
+        weight.dims.size() != 2 || weight.dims[0] <= 0 || weight.dims[1] <= 0) return;
+    const int n = weight.dims[0], k = weight.dims[1];
+    if (int64_t(k) * n > INT_MAX / 3) return;
+    const int device = weight.dataDeviceIds.empty() ? FastllmCudaGetDevice() : weight.dataDeviceIds[0];
+    if (LookupCachedRouterTerms(device, weight.cudaData, k, n)) return;
+    int prevDevice = -1;
+    cudaGetDevice(&prevDevice);
+    cudaSetDevice(device);
+    BF16 *terms = nullptr;
+    const size_t bytes = size_t(3) * k * n * sizeof(BF16);
+    if (cudaMalloc(&terms, bytes) == cudaSuccess && terms != nullptr) {
+        if ((uintptr_t(weight.cudaData) | uintptr_t(terms)) % 16 == 0 && (k * n) % (8 * 256) == 0)
+            SplitRouterWeightVector<<<k * n / (8 * 256), 256>>>((const float *)weight.cudaData, terms, k * n);
+        else
+            SplitRouterWeight<<<(k * n + 255) / 256, 256>>>((const float *)weight.cudaData, terms, k * n);
+        CheckLaunch();
+        cudaStreamSynchronize(cudaStreamPerThread);
+        std::lock_guard<std::mutex> guard(gRouterTermsMutex);
+        auto &slot = gRouterTermsCache[{device, weight.cudaData}];
+        if (slot.terms) {
+            cudaFree(terms);
+        } else {
+            slot = {device, k, n, terms};
+        }
+    } else {
+        cudaGetLastError();
+    }
+    if (prevDevice >= 0) cudaSetDevice(prevDevice);
+#else
+    (void)weight;
+#endif
+}
+
+void FastllmCudaNaiveReleaseRouterWeights(const fastllm::Data &weight) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    if (!weight.cudaData) return;
+    const int device = weight.dataDeviceIds.empty() ? -1 : weight.dataDeviceIds[0];
+    CachedRouterTerms entry{};
+    {
+        std::lock_guard<std::mutex> guard(gRouterTermsMutex);
+        auto it = gRouterTermsCache.find({device, weight.cudaData});
+        if (it == gRouterTermsCache.end()) return;
+        entry = it->second;
+        gRouterTermsCache.erase(it);
+    }
+    if (entry.terms) {
+        int prevDevice = -1;
+        cudaGetDevice(&prevDevice);
+        if (entry.device >= 0) cudaSetDevice(entry.device);
+        cudaFree(entry.terms);
+        if (prevDevice >= 0) cudaSetDevice(prevDevice);
+    }
+#else
+    (void)weight;
+#endif
+}
 
 bool FastllmCudaNaivePrefillRouter(const fastllm::Data &input, const fastllm::Data &weight,
         fastllm::Data &scratch, fastllm::Data &output) {

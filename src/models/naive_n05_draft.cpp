@@ -1381,7 +1381,8 @@ void NaiveN05FlashModel::DraftContext::SlideKV(int count, int window, int reserv
     BindKVView(next, old + kvOffset - next, width);
 }
 
-bool NaiveN05FlashModel::DraftContext::PrepareKVAppend(int maxCount, int window, int reserve, int width) {
+bool NaiveN05FlashModel::DraftContext::PrepareKVAppend(int maxCount, int window, int reserve, int width,
+        std::vector<FastllmNaiveTrimItem> *pendingTrims) {
     const int capacity = SlidingCapacity(reserve, width);
     if (capacity <= reserve) return false;
     const int old = kv.front().first.dims[1];
@@ -1392,7 +1393,11 @@ bool NaiveN05FlashModel::DraftContext::PrepareKVAppend(int maxCount, int window,
         // Compact only the live prefix, before sampling. Every legal accepted
         // length can now append in place and advance the view without copying.
         BindKVView(0, old + kvOffset, width);
-        for (auto &pair : kv) FastllmCudaNaiveTrimCache(pair.first, pair.second, old);
+        if (pendingTrims) {
+            for (auto &pair : kv) pendingTrims->push_back({&pair.first, &pair.second, old});
+        } else {
+            for (auto &pair : kv) FastllmCudaNaiveTrimCache(pair.first, pair.second, old);
+        }
     }
     return true;
 }
@@ -3120,12 +3125,17 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         AssertInFastLLM(dst.empty() || FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(dst.data(), src.data(), bytes.data(), dst.size()),
             "Cannot pack verification sampling batch.");
         const int kvWidth = draftKvHeads * draftHeadDim;
-        if (masked) for (int i : entry.second) {
-            auto &r = *rounds[i];
-            if (!r.context.PrepareKVAppend(rows, draftWindow, draftWindow + draftBlock, kvWidth)) {
-                masked = false;
-                break;
+        std::vector<FastllmNaiveTrimItem> pendingTrims;
+        if (masked) {
+            pendingTrims.reserve(entry.second.size() * size_t(draftLayers));
+            for (int i : entry.second) {
+                auto &r = *rounds[i];
+                if (!r.context.PrepareKVAppend(rows, draftWindow, draftWindow + draftBlock, kvWidth, &pendingTrims)) {
+                    masked = false;
+                    break;
+                }
             }
+            if (!pendingTrims.empty()) FastllmCudaNaiveTrimCacheBatch(pendingTrims);
         }
         struct Write {
             Data *raw = nullptr;

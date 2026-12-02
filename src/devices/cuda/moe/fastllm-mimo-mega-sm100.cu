@@ -129,13 +129,22 @@ __global__ void prepare(const __nv_bfloat16 *x,const int32_t *idx,const float *s
 // each lane reads 16 bytes of BF16 and writes eight adjacent FP8 bytes.
 struct alignas(16) PrefillValues { __nv_bfloat162 pairs[4]; };
 __global__ void preparePrefillRows(const PrefillValues *x, const int32_t *idx, const float *scores,
-        uint2 *qx, uint8_t *sf, int64_t *qi, float *qs, uint64_t *combineReady, int ranks) {
+        uint2 *qx, uint8_t *sf, int64_t *qi, float *qs, const int *live, uint64_t *combineReady, int ranks) {
     const int row = blockIdx.x;
     if (row == 0 && threadIdx.x < ranks) combineReady[threadIdx.x] = 0;
+    const bool valid = !live || live[row] > 0;
     if (threadIdx.x < K) {
         const int slot = row * K + threadIdx.x;
-        qi[slot] = idx[slot];
-        qs[slot] = scores[slot];
+        qi[slot] = valid ? idx[slot] : -1;
+        qs[slot] = valid ? scores[slot] : 0.f;
+    }
+    if (!valid) {
+        for (int col = threadIdx.x; col < H / 8; col += blockDim.x) {
+            const int offset = row * (H / 8) + col;
+            qx[offset] = make_uint2(0u, 0u);
+            if ((col & 3) == 0) sf[offset / 4] = 0;
+        }
+        return;
     }
     for (int col = threadIdx.x; col < H / 8; col += blockDim.x) {
         const int offset = row * (H / 8) + col;
@@ -411,9 +420,9 @@ template<int R> struct Mega {
                 auto *ids = b.input_topk_idx_buffer.template get_base_ptr<int64_t>();
                 auto *weights = b.input_topk_weights_buffer.template get_base_ptr<float>();
                 auto *ready = b.workspace.signals->combine_ready_grid_idx;
-                if (prefill && !wide && rows >= 128 && uintptr_t(x) % alignof(PrefillValues) == 0) {
-                    preparePrefillRows<<<rows, 128, 0, stream>>>(static_cast<const PrefillValues *>(x), idx,
-                        scores, reinterpret_cast<uint2 *>(qx), scales, ids, weights, ready, R);
+                if (rows >= 64 && uintptr_t(x) % alignof(PrefillValues) == 0) {
+                    preparePrefillRows<<<rows, 256, 0, stream>>>(static_cast<const PrefillValues *>(x), idx,
+                        scores, reinterpret_cast<uint2 *>(qx), scales, ids, weights, live, ready, R);
                 } else {
                     prepare<<<rows ? (rows * H + 127) / 128 : 1, 128, 0, stream>>>(
                         static_cast<const __nv_bfloat16 *>(x), idx, scores, qx, scales, ids, weights,

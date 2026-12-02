@@ -241,13 +241,10 @@ void NaiveN05FlashModel::ReserveCache(Data &cache, int capacity, int width, bool
 // Page-index vectors are owned by the current rank task until this returns.
 // Complete every upload before callers can reuse their host storage or capture
 // a graph. General cache preparation keeps its original synchronous path.
-void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdate> &pendingPageTables) {
+void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdate> &pendingPageTables, bool sync) {
 #ifdef USE_CUDA
     if (pendingPageTables.empty()) return;
-    // A single table is cheaper to copy directly. For a batch, upload packed
-    // indices once, then scatter using the generic bounded batch-copy kernel.
-    // Scratch is per worker and device; the stream completes before reuse.
-    if (pendingPageTables.size() == 1) {
+    if (pendingPageTables.size() == 1 && sync) {
         const auto &update = pendingPageTables.front();
         Data &cache = *update.cache;
         if (cache.pageIndex.size() == update.first) return;
@@ -257,7 +254,10 @@ void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdat
     }
     struct Staging {
         Data device{INT32};
-        std::vector<int> host;
+        int *pinnedHost = nullptr;
+        size_t pinnedCapacity = 0;
+        void *h2dDone = nullptr;
+        bool pendingH2D = false;
         std::vector<void *> dst;
         std::vector<const void *> src;
         std::vector<size_t> sizes;
@@ -268,7 +268,17 @@ void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdat
     size_t count = 0;
     for (const auto &update : pendingPageTables) count += update.cache->pageIndex.size() - update.first;
     if (!count) return;
-    staging.host.resize(count);
+    if (staging.pendingH2D && staging.h2dDone) {
+        FastllmCudaEventSynchronize(staging.h2dDone);
+        staging.pendingH2D = false;
+    }
+    if (count > staging.pinnedCapacity) {
+        const size_t nextCap = std::max(count, std::max<size_t>(4096, staging.pinnedCapacity * 2));
+        if (staging.pinnedHost) FastllmCudaHostFree(staging.pinnedHost);
+        staging.pinnedHost = static_cast<int *>(FastllmCudaHostMalloc(nextCap * sizeof(int)));
+        staging.pinnedCapacity = nextCap;
+    }
+    if (!staging.h2dDone) staging.h2dDone = FastllmCudaEventCreate();
     staging.device.Resize({(int)count});
     staging.device.ToDevice(DataDevice::CUDA, {device}, false);
     staging.device.Allocate(false);
@@ -278,23 +288,29 @@ void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdat
         Data &cache = *update.cache;
         const size_t size = cache.pageIndex.size() - update.first;
         if (!size) continue;
-        std::copy_n(cache.pageIndex.data() + update.first, size, staging.host.data() + offset);
+        std::copy_n(cache.pageIndex.data() + update.first, size, staging.pinnedHost + offset);
         staging.dst.push_back((int *)cache.cudaData + update.first);
         staging.src.push_back((int *)staging.device.cudaData + offset);
         staging.sizes.push_back(size * sizeof(int));
         offset += size;
     }
     try {
-        FastllmCudaCopyFromHostToDeviceAsync(staging.device.cudaData, staging.host.data(),
+        FastllmCudaCopyFromHostToDeviceAsync(staging.device.cudaData, staging.pinnedHost,
             count * sizeof(int), cudaStreamPerThread);
+        FastllmCudaEventRecordCurrentThread(staging.h2dDone);
+        staging.pendingH2D = true;
         AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
             staging.dst.data(), staging.src.data(), staging.sizes.data(), staging.dst.size()),
             "Naive page table upload failed.");
     } catch (...) {
         FastllmCudaSyncCurrentThreadStream();
+        staging.pendingH2D = false;
         throw;
     }
-    FastllmCudaSyncCurrentThreadStream();
+    if (sync) {
+        FastllmCudaSyncCurrentThreadStream();
+        staging.pendingH2D = false;
+    }
 #endif
 }
 
@@ -353,7 +369,7 @@ bool NaiveN05FlashModel::PreparePagedCache(Data &cache, PagedCacheManager &manag
 
 bool NaiveN05FlashModel::PreparePagedCache(Data &cache, PagedCacheManager &manager, int end,
                                          std::vector<PageTableUpdate> *pendingPageTables, const Data *requestKey,
-                                         bool *requestInvalidated) {
+                                         bool *requestInvalidated, bool *descriptorChanged) {
 #ifdef USE_CUDA
     const int width = manager.dims[3], capacity = std::min(max_positions,
         std::min(tokensLimit > 0 ? tokensLimit : INT_MAX, manager.maxPages * manager.pageLen));
@@ -405,8 +421,12 @@ bool NaiveN05FlashModel::PreparePagedCache(Data &cache, PagedCacheManager &manag
             const size_t first = newTable ? 0 : copyTail ? size_t((previous - 1) / cache.pageLen) : cache.pageIndex.size();
             pendingPageTables->push_back({&cache, first});
         }
-        // One scheduler reservation invalidates this request once per rank.
-        if (!requestInvalidated || !*requestInvalidated) {
+        // Pure page-table append into an existing cudaData buffer preserves every
+        // device pointer and layout in captured CUDA graphs; only new tables or
+        // COW tail copies invalidate cached descriptor bindings.
+        const bool ptrChanged = newTable || copyTail;
+        if (descriptorChanged && ptrChanged) *descriptorChanged = true;
+        if ((!descriptorChanged || ptrChanged) && (!requestInvalidated || !*requestInvalidated)) {
             InvalidateTensorParallelCache(requestKey);
             if (requestInvalidated) *requestInvalidated = true;
         }
@@ -481,6 +501,10 @@ NaiveN05FlashModel::~NaiveN05FlashModel() {
     tpBatchVerifyGraphs.clear();
     tpExperts.reset();
     tpEp8MegaState.reset();
+#ifdef USE_CUDA
+    for (const Data *w : tpPreparedRouterWeights) if (w) FastllmCudaNaiveReleaseRouterWeights(*w);
+    tpPreparedRouterWeights.clear();
+#endif
     for (auto &rank : tpPagedCaches) for (auto &pool : rank) {
         if (pool && pool->trieRoot) {
             pool->EvictTrieSubtree(pool->trieRoot);

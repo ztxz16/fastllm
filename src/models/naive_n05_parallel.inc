@@ -384,6 +384,8 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
     // page growth. Shared history tails still trigger copy-on-write; direct
     // forwards retain full reservation checks.
     std::vector<int> reservationLimits;
+    std::atomic<bool> anyDescriptorChanged{false};
+    const bool asyncTableUpload = sameRequests && tpDecodeState && tpDecodeState->captured && !preparingGraphs;
     if (!tpPagedCaches.empty() && !(tpServingState && tpServingState->preparing) && !reserveCached && !eagerReserveCached) {
         // Reserve on every owner before any attention/world collective. Pool
         // exhaustion must fail the step before peers enter NCCL.
@@ -392,6 +394,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
             FastllmCudaSetDevice(tpDevices[rank]);
             const auto &group = state.groups[topology.AttentionOwner(rank)];
             std::vector<PageTableUpdate> pending;
+            bool rankDescriptorChanged = false;
             try {
                 for (size_t row = 0; row < group.lengths.size(); ++row) {
                     const int seq = group.sequenceIndices[row];
@@ -408,8 +411,10 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                             if (slidingLayers[layer]) {
                                 if (sparseKv) continue;
                                 const int capacity = tpSwaCacheCapacity;
+                                bool swaInvalidated = invalidated;
                                 ReserveCache(local, capacity, std::max(1, cfg.kvHeads / AttentionTPSize()) *
-                                    (part ? cfg.valueDim : cfg.headDim), true, &key(seq, 0), invalidated);
+                                    (part ? cfg.valueDim : cfg.headDim), true, &key(seq, 0), swaInvalidated);
+                                if (swaInvalidated && !invalidated) { invalidated = true; rankDescriptorChanged = true; }
                             } else {
                                 const int past = root.dims.empty() ? 0 : root.dims[1];
                                 auto &pool = *tpPagedCaches[rank][layer * 2 + part];
@@ -425,18 +430,21 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                                             std::min<int64_t>({max_positions, tokensLimit > 0 ? tokensLimit : INT_MAX,
                                                 int64_t(pool.maxPages) * pool.pageLen}) - past);
                                 }
-                                PreparePagedCache(local, pool, end, &pending, &key(seq, 0), &invalidated);
+                                PreparePagedCache(local, pool, end, &pending, &key(seq, 0), &invalidated, &rankDescriptorChanged);
                             }
                         }
                     }
                 }
-            } catch (...) { UploadPagedCacheTables(pending); throw; }
-            UploadPagedCacheTables(pending);
+            } catch (...) { UploadPagedCacheTables(pending, true); throw; }
+            if (rankDescriptorChanged) anyDescriptorChanged.store(true, std::memory_order_relaxed);
+            UploadPagedCacheTables(pending, !asyncTableUpload || rankDescriptorChanged);
         }, errors);
         for (auto error : errors) if (error) std::rethrow_exception(error);
         if (ownedDecode && state.servingPadded) {
             reservationLimits.assign(liveRows, max_positions);
-            if (retained.empty()) state.plan.pageTails.clear();
+            const bool keepPageTails = sameRequests && !anyDescriptorChanged.load(std::memory_order_relaxed) &&
+                !state.plan.pageTails.empty();
+            if (retained.empty() && !keepPageTails) state.plan.pageTails.clear();
             for (int seq = 0; seq < liveRows; ++seq) {
                 if (!retained.empty() && retained[seq] >= 0) {
                     reservationLimits[seq] = state.plan.requests[seq].reservedUntil;
@@ -450,7 +458,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                                 int64_t(local.pageIndex.size()) * local.pageLen : 0;
                             reservationLimits[seq] = std::min<int64_t>(reservationLimits[seq],
                                 std::min<int64_t>(capacity, local.expansionDims.at(1)));
-                            if (local.isPagedKVCache && (!sameRequests || retained.empty()))
+                            if (local.isPagedKVCache && !keepPageTails && (!sameRequests || retained.empty()))
                                 state.plan.pageTails[local.pagedKVCacheData].emplace_back(&local, seq);
                         }
             }
@@ -534,10 +542,11 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
     }
     std::vector<int *> cacheLengths;
     LogitsSelection fullLogits;
-    // Page growth and shared-tail COW can invalidate a binding even when the
-    // row partition was reusable. Check identities again after reservation.
+    // Shared-tail COW or newly allocated page tables invalidate bindings.
+    // Pure page-index append into existing cudaData preserves every graph binding.
     const bool bindingsUnchanged = sameRequests && (!state.servingPadded || reserveCached ||
-        (tpPagedCaches.empty() && previousGraph == tpDecodeState)) && matchesPlan();
+        ((tpPagedCaches.empty() || !anyDescriptorChanged.load(std::memory_order_relaxed)) &&
+         previousGraph == tpDecodeState)) && matchesPlan();
     if (reserveCached && !bindingsUnchanged) throw AttentionParallelState::UnsupportedServingLayout{};
     state.reuseBindings = bindingsUnchanged;
     // Other rows can grow/COW during reservation. Never reuse a descriptor

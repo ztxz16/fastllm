@@ -16,6 +16,7 @@
 
 struct FastllmCudaMimoEp8Mega;
 struct FastllmDraftHeadCall;
+struct FastllmNaiveTrimItem;
 namespace fastkv { class HostCache; }
 
 namespace fastllm {
@@ -447,7 +448,8 @@ namespace fastllm {
             int SlidingCapacity(int reserve, int width) const;
             void BindKVView(int offset, int length, int width);
             void SlideKV(int count, int window, int reserve, int width);
-            bool PrepareKVAppend(int maxCount, int window, int reserve, int width);
+            bool PrepareKVAppend(int maxCount, int window, int reserve, int width,
+                                 std::vector<FastllmNaiveTrimItem> *pendingTrims = nullptr);
             double Uniform() { return std::generate_canonical<double, 53>(random); }
         };
         struct TargetWorkspace;
@@ -472,8 +474,8 @@ namespace fastllm {
         bool PreparePagedCache(Data &cache, PagedCacheManager &manager, int end);
         bool PreparePagedCache(Data &cache, PagedCacheManager &manager, int end,
                                std::vector<PageTableUpdate> *pendingPageTables, const Data *requestKey = nullptr,
-                               bool *requestInvalidated = nullptr);
-        void UploadPagedCacheTables(const std::vector<PageTableUpdate> &pendingPageTables);
+                               bool *requestInvalidated = nullptr, bool *descriptorChanged = nullptr);
+        void UploadPagedCacheTables(const std::vector<PageTableUpdate> &pendingPageTables, bool sync = true);
         bool ExtendPrivateVerifyPages(const std::pair<Data, Data> &kv, int rank, int end,
                                       int spare, std::vector<PageTableUpdate> &updates);
         static void TrimCache(Data &cache, int length);
@@ -850,6 +852,7 @@ namespace fastllm {
         bool tpPackedMoeSources = false; // Hopper borrows its original layout.
         std::shared_ptr<FastllmCudaMimoEp8Mega> tpEp8MegaState;
         std::shared_ptr<FastllmTpExperts> tpExperts;
+        std::vector<const Data *> tpPreparedRouterWeights;
         std::vector<std::shared_ptr<TargetWorkspace>> tpVerifyWorkspaces;
         std::vector<std::shared_ptr<TargetWorkspace>> tpBatchWorkspaces;
         std::vector<std::shared_ptr<TargetWorkspace>> tpPrefillWorkspaces;

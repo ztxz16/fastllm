@@ -316,6 +316,8 @@ void FastllmCudaNaiveCommitSwaVerify(fastllm::Data &key, fastllm::Data &value,
     int past, int count);
 // Keep the allocation and logical row order when retaining a sliding suffix.
 void FastllmCudaNaiveTrimCache(fastllm::Data &key, fastllm::Data &value, int keep);
+struct FastllmNaiveTrimItem { fastllm::Data *key; fastllm::Data *value; int keep; };
+void FastllmCudaNaiveTrimCacheBatch(const std::vector<FastllmNaiveTrimItem> &items);
 // Exact descending score / ascending position order for each query row.
 // Row r considers only keys [0, queryStart + r]; missing slots are -1.
 void FastllmCudaNaiveTopK(const fastllm::Data &scores, int queryStart, int topK,
@@ -652,7 +654,10 @@ bool FastllmCudaNaivePrefillRouter(const fastllm::Data &input, const fastllm::Da
 bool FastllmCudaNaivePrefillRouterSelect(const fastllm::Data &input, const fastllm::Data &weight,
     const fastllm::Data &bias, fastllm::Data &scratch, fastllm::Data &indices, fastllm::Data &scores,
     int topk, bool normalize, float scale);
-// Large verification rows use transient BF16 terms in the rank's idle attention arena.
+// Pre-split static FP32 router weights into 3 resident BF16 terms on Blackwell.
+void FastllmCudaNaivePrepareRouterWeights(const fastllm::Data &weight);
+void FastllmCudaNaiveReleaseRouterWeights(const fastllm::Data &weight);
+// Large verification rows use cached or transient BF16 terms in the rank's idle attention arena.
 bool FastllmCudaNaiveVerifyRouter(const fastllm::Data &input, const fastllm::Data &weight,
     const fastllm::Data &bias, const fastllm::Data &scratch, fastllm::Data &indices, fastllm::Data &scores,
     int topk, bool normalize, float scale);

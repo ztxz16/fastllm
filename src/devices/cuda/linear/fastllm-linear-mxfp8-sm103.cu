@@ -110,7 +110,7 @@ template <int M, int Cluster, int N = 128> struct Projection {
     static constexpr int LoadM = LargeTile ? M : M / Cluster;
     static constexpr int LoadN = LargeTile ? N / Cluster : N;
     static constexpr int ScaleN = N < 128 ? 128 : N;
-    static constexpr int Stages = LargeTile ? (N == 64 ? 9 : N == 128 ? 7 : 5)
+    static constexpr int Stages = LargeTile ? (LoadN == 32 ? 9 : LoadN == 64 ? 7 : 5)
                                             : (M == 16 ? (Cluster == 2 ? 12 : 11) : 10);
     using SharedStorage = dg::layout::SM100FP8FP4GemmSharedStorage<
         Stages, 2, 2, LoadM, LoadN, 128, LargeTile ? M : 16, LargeTile ? 64 : N, 128, ScaleN, 1,
@@ -261,6 +261,8 @@ struct ProjectionSupport {
     bool columns256 = false;
     bool columns128 = false;
     bool columns64 = false;
+    bool singleColumns128 = false;
+    bool singleColumns64 = false;
 };
 
 ProjectionSupport GetProjectionSupport(int device, bool capturing) {
@@ -279,8 +281,11 @@ ProjectionSupport GetProjectionSupport(int device, bool capturing) {
         support.columns256 = Projection<128, 2, 256>::Configure();
         support.columns128 = Projection<128, 2, 128>::Configure();
         support.columns64 = Projection<128, 2, 64>::Configure();
+        support.singleColumns128 = Projection<128, 1, 128>::Configure();
+        support.singleColumns64 = Projection<128, 1, 64>::Configure();
     }
-    if (!support.columns256 || !support.columns128 || !support.columns64 || !support.swaSignal) cudaGetLastError();
+    if (!support.columns256 || !support.columns128 || !support.columns64 ||
+        !support.singleColumns128 || !support.singleColumns64 || !support.swaSignal) cudaGetLastError();
     cache.emplace(device, support);
     return support;
 }
@@ -362,6 +367,10 @@ static auto SelectProjection(int &count, int rows, int n, bool capturing, const 
     } else if (support.columns256 && n % 256 == 0 && count >= 256 && enoughWork && (pairedM || tiles >= kSMs)) {
         if (!pairedM) count = count / 256 * 256;
         run = Projection<128, 2, 256>::Run;
+    } else if (!pairedM && count >= 64 && tiles64 >= 64 && tiles64 <= kSMs && support.singleColumns64) {
+        run = Projection<128, 1, 64>::Run;
+    } else if (!pairedM && count >= 64 && n % 128 == 0 && int64_t(rowTiles) * (n / 128) >= 64 && support.singleColumns128) {
+        run = Projection<128, 1, 128>::Run;
     } else if (count <= 16) {
         run = paired ? Projection<16, 2>::Run : Projection<16, 1>::Run;
     }

@@ -484,6 +484,15 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
         if (moeLayers[layer]) {
             replicate(prefix + ".mlp.gate.weight");
             replicate(prefix + ".mlp.gate.e_score_correction_bias");
+#ifndef USE_ROCM
+            for (int device : tpDevices) {
+                auto it = weight[prefix + ".mlp.gate.weight"].multiDeviceDatas.find(device);
+                if (it != weight[prefix + ".mlp.gate.weight"].multiDeviceDatas.end() && it->second) {
+                    FastllmCudaNaivePrepareRouterWeights(*it->second);
+                    tpPreparedRouterWeights.push_back(it->second);
+                }
+            }
+#endif
             for (int e = 0; e < num_experts; ++e) {
                 std::string base = prefix + ".mlp.experts." + std::to_string(e) + ".";
                 int mid = weight[base + "down_proj.weight"].dims[1];
