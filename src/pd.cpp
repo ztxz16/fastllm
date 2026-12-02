@@ -2438,9 +2438,12 @@ void basellm::PreparePendingPD(ResponseContext *context) {
         // The Exchange also holds admission until cancellation/I/O drains.
         auto lifetime = std::make_shared<std::pair<std::shared_ptr<PDPending::Admission>,
                                                    std::shared_ptr<void>>>(pending->admission, pending->route);
+        // Commit adopts the receiver's storage. Only verbose byte accounting
+        // needs the transfer spans once a direct receive has finished.
+        const auto reply = target && !verbose ? fastkv::TargetReply::MetadataOnly : fastkv::TargetReply::Spans;
         pdRuntime->service->TrySubmit(pending->peer, pending->request, pending->result,
             pending->cancellation, std::move(lifetime), std::move(target), std::move(placement),
-            std::move(finishReceive));
+            std::move(finishReceive), reply);
     } catch (const fastkv::CapacityBusy &) {
         return;
     } catch (const std::exception &error) {

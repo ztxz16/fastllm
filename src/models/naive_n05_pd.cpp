@@ -582,7 +582,7 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
         Commit(context);
     }
     void FinishPrivateReceive() override {
-        if (devices.size() == 1 && model.draftEnabled && model.DeviceContinuationEnabled() &&
+        if (devices.size() == 1 && (!model.draftEnabled || model.DeviceContinuationEnabled()) &&
             !model.HasPDResidentPrefixCache()) StagePrivate();
     }
     bool privateCopiesReady = false;

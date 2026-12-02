@@ -1595,14 +1595,15 @@ class Fixture : public NaiveN05FlashModel {
                 message = std::move(async);
             }
             imported.allTokens.push_back(42);
-            if (kvmem || (draft && dp > 1 && length != 257)) {
+            if (kvmem || (dp > 1 && length != 257 && (draft || dp == ranks))) {
                 // Dropping an unsubmitted reservation must return every page.
                 auto abandoned = destination.PreparePDReceive(imported); abandoned.reset();
                 auto receive = destination.PreparePDReceive(imported);
                 wire = message;
                 fastkv::Message request; std::future<fastkv::Message> result;
                 if (!client.TrySubmit(server.Address(), request, result, {}, {},
-                        [receive](const fastkv::Bytes &m, const std::vector<size_t> &sizes) { return receive->Targets(m, sizes); }))
+                        [receive](const fastkv::Bytes &m, const std::vector<size_t> &sizes) { return receive->Targets(m, sizes); },
+                        {}, [receive] { receive->FinishPrivateReceive(); }))
                     throw std::runtime_error("PD test admission failed");
                 auto arrived = result.get();
                 size_t span = 0;
@@ -1622,6 +1623,7 @@ class Fixture : public NaiveN05FlashModel {
                 size_t host = 0;
                 for (const auto &buffer : arrived.buffers) if (buffer.Kind() == fastkv::MemoryKind::Host) host += buffer.Size();
                 if (kvmem != bool(host)) throw std::runtime_error("PD final storage kind mismatch");
+                arrived.buffers.clear(); // Only receiver-owned storage survives until publication.
                 receive->Commit(imported);
             } else {
                 // Exercise the ordinary transport placement path too. Logical
