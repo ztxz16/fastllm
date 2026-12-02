@@ -761,6 +761,7 @@ struct NaiveN05FlashModel::QueuedVerification {
     uint64_t epoch = 0;
     int vocab = 0;
     bool privateLayout = false;
+    bool rawBf16Logits = false;
 };
 
 // Append to preallocated device page tables without moving the pages read by an
@@ -1138,13 +1139,28 @@ void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::uniqu
             FastllmCudaEventRecordCurrentThread(r.storage->gatherReady);
         });
         if (resized) dp.servingTransfer->ResetForReplay(dp.servingRows);
+        static const bool enableRawBf16 = [] {
+            const char *v = std::getenv("FASTLLM_RAW_BF16_GATHER");
+            return !v || std::atoi(v) != 0;
+        }();
+        const bool noSmallOwner = std::all_of(destinations.begin(), destinations.end(), [](const auto &d) {
+            return d.empty() || int(d.size()) > kFastllmMtpSmallRejectionMaxBatch;
+        });
+        frame->rawBf16Logits = enableRawBf16 && noSmallOwner && vocab >= 16384 && (vocab & 7) == 0 &&
+            frame->rows.size() == rounds.size() &&
+            std::all_of(rounds.begin(), rounds.end(), [&](const auto &r) {
+                return !r->greedy && !r->config.tool_call_grammar &&
+                       (r->config.top_k <= 0 || r->config.top_k >= vocab);
+            });
+        const bool gatherRaw = frame->rawBf16Logits;
         dp.runtime.Enqueue([&](int rank, int) {
             if (resized) dp.servingTransfer->PublishReplayRows(rank);
             for (const auto &r : graph->ranks) FastllmCudaCurrentThreadStreamWaitEvent(r->storage->gatherReady);
             const auto &dst = destinations[rank];
             std::vector<FastllmCudaLogitShard> rotated(ranks);
             for (int i = 0; i < ranks; ++i) rotated[i] = shards[(rank + i) % ranks];
-            AssertInFastLLM(FastllmCudaGatherBf16Logits(rotated.data(), ranks, dst.data(), dst.size(), vocab),
+            AssertInFastLLM((gatherRaw ? FastllmCudaGatherBf16LogitsRaw : FastllmCudaGatherBf16Logits)(
+                                rotated.data(), ranks, dst.data(), dst.size(), vocab),
                             "Cannot gather continued verification.");
             FastllmCudaEventRecordCurrentThread(frame->done[rank]);
         });
@@ -1334,14 +1350,17 @@ bool NaiveN05FlashModel::AdoptContinuedVerification(const std::vector<std::uniqu
             shards.push_back({static_cast<const uint16_t *>(frame->graph->ranks[i]->storage->buffers.logitsBf16.cudaData),
                               range.first, range.second - range.first});
         }
+        const bool repairRaw = frame->rawBf16Logits;
         attentionParallel->runtime.Enqueue([&](int rank, int) {
             if (selected[rank].empty()) return;
             const auto &rows = selected[rank];
-            AssertInFastLLM(FastllmCudaGatherBf16Logits(shards.data(), shards.size(), rows.data(), rows.size(),
+            AssertInFastLLM((repairRaw ? FastllmCudaGatherBf16LogitsRaw : FastllmCudaGatherBf16Logits)(
+                shards.data(), shards.size(), rows.data(), rows.size(),
                 rounds.front()->vocab), "Cannot gather continued verification after compaction.");
             FastllmCudaEventRecordCurrentThread(frame->done[rank]);
         });
     }
+    capture.rawBf16Logits = frame->rawBf16Logits;
     draftTP->Run([&](int rank) {
         auto &queued = draftBatchStorage->tpRanks[rank]->ownerReplay;
         queued.consumed = true;
@@ -1631,7 +1650,8 @@ bool NaiveN05FlashModel::AcceptDraftOnOwners(std::vector<std::unique_ptr<DraftRo
             void *featureReady = (capture && size_t(rank) < capture->ownerFeaturesReady.size())
                 ? capture->ownerFeaturesReady[rank] : nullptr;
             PrepareDraftAcceptanceLocal(groups[rank], local, rank, nullptr, nullptr,
-                verifiedResultConsumer ? &collect[rank] : nullptr, featureReady);
+                verifiedResultConsumer ? &collect[rank] : nullptr, featureReady,
+                capture && capture->rawBf16Logits);
             if (!collect[rank]) {
                 finishOwner(rank);
                 return;

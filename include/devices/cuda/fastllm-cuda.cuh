@@ -515,6 +515,9 @@ struct FastllmCudaLogitShard { const uint16_t *src; int offset, columns; };
 struct FastllmCudaLogitRows { float *dst; int first, rows; };
 bool FastllmCudaGatherBf16Logits(const FastllmCudaLogitShard *shards, int shardCount,
                                 const FastllmCudaLogitRows *requests, int count, int vocab);
+bool FastllmCudaGatherBf16LogitsRaw(const FastllmCudaLogitShard *shards, int shardCount,
+                                   const FastllmCudaLogitRows *requests, int count, int vocab);
+bool FastllmCudaExpandStridedBf16RowsToFp32(float *logits, int rows, int vocab);
 
 // Packed BF16 starts at the beginning of each disjoint FP32 destination slice.
 struct FastllmCudaPackedBf16Slice { float *base; int columns, rows; };

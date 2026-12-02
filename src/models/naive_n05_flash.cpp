@@ -1106,7 +1106,9 @@ Data NaiveN05FlashModel::RunTarget(
     useSwaLayer = !attentionParallel && collectiveTP && decodeWorkspace && !verifying && length == 1 &&
         tpSwaRingCache && !(capture && capture->collectHidden) && FastllmCudaSwaLayerSupported(gpu);
 #endif
-    const auto verifyPlan = FastllmCudaPlanVerifyAttention(gpu, length, tpDevices.size(),
+    const int verifyAttentionRows = attentionParallel ? int(attentionParallel->rows.localToGlobal[
+        attentionParallel->runtime.Layout().AttentionOwner(tpRank)].size()) : length;
+    const auto verifyPlan = FastllmCudaPlanVerifyAttention(gpu, verifyAttentionRows, tpDevices.size(),
         graphVerify && !attentionParallel && tensorParallel && batch && capture->ringVerify ? &batch->lengths : nullptr,
         tpSwaRingCache, !expertUpdatesResidual && (!tpEp8MegaState || experts),
         indexerCompute == NaiveIndexerCompute::Auto && !sparseKv && !indexerLayerSharding && indexFp8 &&
@@ -3266,7 +3268,7 @@ Data NaiveN05FlashModel::RunTarget(
 #endif
         // Conversions must not free addresses retained by the graph.
         Linear(last, localWeight("lm_head.weight"), Data(), buf.logitsBf16);
-        ToDataType(buf.logitsBf16, logits, DataType::FLOAT32);
+        if (!gatherBf16) ToDataType(buf.logitsBf16, logits, DataType::FLOAT32);
         return Data();
     }
     if (gatherBf16) {

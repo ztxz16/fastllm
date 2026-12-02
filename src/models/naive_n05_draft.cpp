@@ -3026,7 +3026,8 @@ void NaiveN05FlashModel::PrepareDraftAcceptance(std::vector<std::unique_ptr<Draf
 }
 
 void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRound *> &rounds, Data &logits, int rank,
-        const std::vector<int> *verifyLengths, TargetCapture *capture, std::function<void()> *collect, void *featureReady) {
+        const std::vector<int> *verifyLengths, TargetCapture *capture, std::function<void()> *collect, void *featureReady,
+        bool rawBf16Logits) {
 #ifdef USE_CUDA
     if (logits.dataDevice != DataDevice::CUDA || logits.dataType != FLOAT32 || rounds.empty()) return;
     const int vocab = logits.dims.back();
@@ -3041,6 +3042,17 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
     auto owner = rounds.front()->proposalOwner;
     const bool deviceMasks = owner && owner->sampling.constrained &&
         std::all_of(rounds.begin(), rounds.end(), [&](const auto *r) { return r->proposalOwner == owner; });
+    if (rawBf16Logits) {
+        const bool needExpand = deviceMasks || std::any_of(rounds.begin(), rounds.end(), [&](const DraftRound *r) {
+            return r->greedy || bool(r->config.tool_call_grammar);
+        });
+        if (needExpand) {
+            AssertInFastLLM(FastllmCudaExpandStridedBf16RowsToFp32(
+                static_cast<float *>(logits.cudaData), logits.dims[0], vocab),
+                "Cannot expand raw BF16 verification logits.");
+            rawBf16Logits = false;
+        }
+    }
     int maskedUntil = 0;
     int offset = 0;
     for (int i = 0; i < (int)rounds.size(); ++i) {
@@ -3298,7 +3310,8 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                     FastllmCudaMtpReserveRelay(storage->acceptTicket, count, drafts, vocab)) {
                     void *&ticket = storage->acceptTicket;
                     if (!FastllmCudaMtpSubmitRelay(ticket, (float *)target.cudaData, (float *)proposal.cudaData,
-                        temperatures.data(), ks.data(), ps.data(), ids.data(), count, drafts, vocab, append, &write, capped ? caps.data() : nullptr))
+                        temperatures.data(), ks.data(), ps.data(), ids.data(), count, drafts, vocab, append, &write, capped ? caps.data() : nullptr,
+                        rawBf16Logits))
                         throw std::runtime_error("Cannot submit owner rejection.");
                     std::shared_ptr<void> outstanding(ticket, FastllmCudaMtpDiscardRelay);
                     *collect = [outstanding, publish = std::move(publish), count, rows] {
@@ -3311,9 +3324,13 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                 }
                 if (!FastllmCudaMtpRejectionWithRelay((float *)target.cudaData, (float *)proposal.cudaData,
                     temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(),
-                    count, drafts, vocab, append, &write, recovered.data(), capped ? caps.data() : nullptr))
+                    count, drafts, vocab, append, &write, recovered.data(), capped ? caps.data() : nullptr, rawBf16Logits))
                     throw std::runtime_error("Device draft continuation sampling failed.");
             } else {
+                if (rawBf16Logits)
+                    AssertInFastLLM(FastllmCudaExpandStridedBf16RowsToFp32(
+                        static_cast<float *>(target.cudaData), count * rows, vocab),
+                        "Cannot expand raw BF16 verification logits.");
                 auto append = [](void *w, const int *prefix) { static_cast<Write *>(w)->Append(prefix, nullptr); };
                 AssertInFastLLM(FastllmCudaMtpRejectionWithAccepted((float *)target.cudaData, (float *)proposal.cudaData,
                     temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(),
@@ -3321,6 +3338,10 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
             }
         } else if (capture && FastllmMtpUsesSmallRejection(count, drafts, vocab) &&
                    std::all_of(ks.begin(), ks.end(), [&](int k) { return k <= 0 || k >= vocab; })) {
+            if (rawBf16Logits)
+                AssertInFastLLM(FastllmCudaExpandStridedBf16RowsToFp32(
+                    static_cast<float *>(target.cudaData), count * rows, vocab),
+                    "Cannot expand raw BF16 verification logits.");
             std::function<void(const int *)> ready;
             if (!capped && capture && count == (int)rounds.size()) ready = [&](const int *deviceAccepted) {
                 std::lock_guard<std::mutex> guard(historyMutex);
@@ -3337,9 +3358,15 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
                 temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(), count, drafts, vocab,
                 ready ? +enqueue : nullptr,&ready),"Batch rejection sampling failed.");
         }
-        else AssertInFastLLM(FastllmCudaMtpRejectionSamplingTopKFirst((float *)target.cudaData, (float *)proposal.cudaData,
-            temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(), count, drafts, vocab),
-            "Batch rejection sampling failed.");
+        else {
+            if (rawBf16Logits)
+                AssertInFastLLM(FastllmCudaExpandStridedBf16RowsToFp32(
+                    static_cast<float *>(target.cudaData), count * rows, vocab),
+                    "Cannot expand raw BF16 verification logits.");
+            AssertInFastLLM(FastllmCudaMtpRejectionSamplingTopKFirst((float *)target.cudaData, (float *)proposal.cudaData,
+                temperatures.data(), ks.data(), ps.data(), ids.data(), output.data(), accepted.data(), count, drafts, vocab),
+                "Batch rejection sampling failed.");
+        }
         publish(output, accepted, recovered);
     }
 #endif
@@ -4041,6 +4068,24 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
             [](const auto &r) { return r->samplingRank >= 0; })) {
         capture.logitsDestinations.reserve(rounds.size());
         for (auto &round : rounds) capture.logitsDestinations.push_back(round->targetLogits);
+        static const bool enableRawBf16 = [] {
+            const char *v = std::getenv("FASTLLM_RAW_BF16_GATHER");
+            return !v || std::atoi(v) != 0;
+        }();
+        const int vocab = weight["lm_head.weight"].dims[0];
+        if (!earlyVerified && enableRawBf16 && vocab >= 16384 && (vocab & 7) == 0) {
+            std::vector<int> perRank(tpDevices.size(), 0);
+            for (const auto &r : rounds)
+                if (r->samplingRank >= 0 && r->samplingRank < int(perRank.size()))
+                    ++perRank[r->samplingRank];
+            const bool noSmallOwner = std::all_of(perRank.begin(), perRank.end(), [](int n) {
+                return n == 0 || n > kFastllmMtpSmallRejectionMaxBatch;
+            });
+            capture.rawBf16Logits = noSmallOwner && std::all_of(rounds.begin(), rounds.end(), [&](const auto &r) {
+                return !r->greedy && !r->config.tool_call_grammar &&
+                       (r->config.top_k <= 0 || r->config.top_k >= vocab);
+            });
+        }
     }
 #ifdef USE_CUDA
     if (!earlyVerified && requests.proposals && CanShardDraftHead() &&

@@ -7110,8 +7110,66 @@ __global__ void GatherBf16Logits(LogitGatherBatch batch, int vocab) {
 }
 }
 
-bool FastllmCudaGatherBf16Logits(const FastllmCudaLogitShard *shards, int shardCount,
-                                const FastllmCudaLogitRows *requests, int count, int vocab) {
+namespace {
+// Write raw BF16 directly into the first half of each existing FP32 row slot
+// (row pitch = 2 * vocab uint16_t = vocab * sizeof(float) bytes), unrolling
+// 4 rows at a time to maximize NVLink memory-level parallelism and halve HBM writes.
+__global__ void GatherBf16LogitsRaw(LogitGatherBatch batch, int vocab) {
+    const auto shard = batch.shards[blockIdx.z];
+    const auto request = batch.requests[blockIdx.y];
+    const int first = blockIdx.x * logitTile;
+    if (first >= shard.columns) return;
+    const auto *src = shard.src + size_t(request.first) * shard.columns + first;
+    auto *dst = reinterpret_cast<uint16_t *>(request.dst) + shard.offset + first;
+    const size_t dstRowStride = size_t(vocab) * 2;
+    const int n = min(logitTile, shard.columns - first);
+    const bool aligned = ((uintptr_t(src) | uintptr_t(dst)) & 15) == 0 &&
+                         shard.columns % 8 == 0 && vocab % 8 == 0;
+    if (aligned) {
+        const int i = threadIdx.x * 8;
+        if (i >= n) return;
+        int row = 0;
+        for (; row + 3 < request.rows; row += 4) {
+            const uint4 w0 = *reinterpret_cast<const uint4 *>(src + size_t(row + 0) * shard.columns + i);
+            const uint4 w1 = *reinterpret_cast<const uint4 *>(src + size_t(row + 1) * shard.columns + i);
+            const uint4 w2 = *reinterpret_cast<const uint4 *>(src + size_t(row + 2) * shard.columns + i);
+            const uint4 w3 = *reinterpret_cast<const uint4 *>(src + size_t(row + 3) * shard.columns + i);
+            *reinterpret_cast<uint4 *>(dst + size_t(row + 0) * dstRowStride + i) = w0;
+            *reinterpret_cast<uint4 *>(dst + size_t(row + 1) * dstRowStride + i) = w1;
+            *reinterpret_cast<uint4 *>(dst + size_t(row + 2) * dstRowStride + i) = w2;
+            *reinterpret_cast<uint4 *>(dst + size_t(row + 3) * dstRowStride + i) = w3;
+        }
+        for (; row < request.rows; ++row) {
+            *reinterpret_cast<uint4 *>(dst + size_t(row) * dstRowStride + i) =
+                *reinterpret_cast<const uint4 *>(src + size_t(row) * shard.columns + i);
+        }
+    } else {
+        for (int row = 0; row < request.rows; ++row) {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+            src += shard.columns;
+            dst += dstRowStride;
+        }
+    }
+}
+
+__global__ void ExpandStridedBf16RowsToFp32Kernel(float *logits, int vocab) {
+    const int row = blockIdx.x;
+    const auto *src = reinterpret_cast<const uint16_t *>(logits + size_t(row) * vocab);
+    auto *dst = reinterpret_cast<uint32_t *>(logits + size_t(row) * vocab);
+    // Expand from high columns down so FP32 stores never overwrite unread BF16 inputs.
+    for (int base = ((vocab + blockDim.x - 1) / blockDim.x - 1) * blockDim.x; base >= 0; base -= blockDim.x) {
+        const int col = base + threadIdx.x;
+        uint32_t widened = col < vocab ? (uint32_t(src[col]) << 16) : 0u;
+        __syncthreads();
+        if (col < vocab) dst[col] = widened;
+        __syncthreads();
+    }
+}
+}
+
+template <bool RawBf16>
+static bool LaunchGatherBf16Logits(const FastllmCudaLogitShard *shards, int shardCount,
+                                  const FastllmCudaLogitRows *requests, int count, int vocab) {
     if (count < 0 || shardCount < 1 || !shards || (count && !requests) || vocab <= 0) return false;
     for (int s = 0; s < shardCount; ++s) {
         const auto &v = shards[s];
@@ -7128,13 +7186,32 @@ bool FastllmCudaGatherBf16Logits(const FastllmCudaLogitShard *shards, int shardC
         for (int begin = 0; begin < count;) {
             const int n = std::min(count - begin, int(std::size(batch.requests)));
             std::copy_n(requests + begin, n, batch.requests);
-            GatherBf16Logits<<<dim3(1 + (width - 1) / logitTile, n, ns), 256, 0, cudaStreamPerThread>>>(batch, vocab);
+            if constexpr (RawBf16)
+                GatherBf16LogitsRaw<<<dim3(1 + (width - 1) / logitTile, n, ns), 256, 0, cudaStreamPerThread>>>(batch, vocab);
+            else
+                GatherBf16Logits<<<dim3(1 + (width - 1) / logitTile, n, ns), 256, 0, cudaStreamPerThread>>>(batch, vocab);
             if (cudaGetLastError() != cudaSuccess) return false;
             begin += n;
         }
         s += ns;
     }
     return true;
+}
+
+bool FastllmCudaGatherBf16Logits(const FastllmCudaLogitShard *shards, int shardCount,
+                                const FastllmCudaLogitRows *requests, int count, int vocab) {
+    return LaunchGatherBf16Logits<false>(shards, shardCount, requests, count, vocab);
+}
+
+bool FastllmCudaGatherBf16LogitsRaw(const FastllmCudaLogitShard *shards, int shardCount,
+                                   const FastllmCudaLogitRows *requests, int count, int vocab) {
+    return LaunchGatherBf16Logits<true>(shards, shardCount, requests, count, vocab);
+}
+
+bool FastllmCudaExpandStridedBf16RowsToFp32(float *logits, int rows, int vocab) {
+    if (!logits || rows <= 0 || vocab <= 0) return false;
+    ExpandStridedBf16RowsToFp32Kernel<<<rows, 256, 0, cudaStreamPerThread>>>(logits, vocab);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 namespace {
@@ -16975,7 +17052,7 @@ struct FastllmMtpTopPState {
 // Small decode batches cannot fill the GPU with one CTA per vocabulary row.
 // Keep compact per-tile statistics in the second probability scratch buffer;
 // the following normalization pass reuses those statistics from cache.
-template<int THREADS, int TILE>
+template<int THREADS, int TILE, bool Bf16Input = false>
 __global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, float2 *partials,
         const float *temperatures, float temperature, int vocab, int chunks, const int *done = nullptr,
         FastllmMtpTopPState *topPState = nullptr, float2 *topPCuts = nullptr) {
@@ -16988,7 +17065,47 @@ __global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, floa
     const float invTemp = 1.0f / (temperatures ? temperatures[row] : temperature);
     float values[TILE / THREADS], maximum = -INFINITY;
     const float *rowLogits = logits + (size_t)row * vocab;
-    if constexpr (TILE % (THREADS * 4) == 0) {
+    if constexpr (Bf16Input) {
+        const __nv_bfloat16 *rowBf16 = reinterpret_cast<const __nv_bfloat16 *>(rowLogits);
+        if constexpr (TILE % (THREADS * 8) == 0) {
+            if ((uintptr_t(rowBf16) & 15) == 0 && (vocab & 7) == 0) {
+                const uint4 *vecLogits = reinterpret_cast<const uint4 *>(rowBf16);
+                constexpr int vecIters = TILE / (THREADS * 8);
+                #pragma unroll
+                for (int i = 0; i < vecIters; ++i) {
+                    const int v = begin + (i * THREADS + threadIdx.x) * 8;
+                    if (v < vocab) {
+                        const uint4 raw = vecLogits[v >> 3];
+                        const __nv_bfloat162 *pairs = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float2 f = __bfloat1622float2(pairs[j]);
+                            values[i * 8 + j * 2 + 0] = f.x;
+                            values[i * 8 + j * 2 + 1] = f.y;
+                            maximum = fmaxf(maximum, fmaxf(f.x, f.y));
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) values[i * 8 + j] = -INFINITY;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < TILE / THREADS; ++i) {
+                    const int v = begin + threadIdx.x + i * THREADS;
+                    values[i] = v < vocab ? __bfloat162float(rowBf16[v]) : -INFINITY;
+                    maximum = fmaxf(maximum, values[i]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < TILE / THREADS; ++i) {
+                const int v = begin + threadIdx.x + i * THREADS;
+                values[i] = v < vocab ? __bfloat162float(rowBf16[v]) : -INFINITY;
+                maximum = fmaxf(maximum, values[i]);
+            }
+        }
+    } else if constexpr (TILE % (THREADS * 4) == 0) {
         if ((uintptr_t(rowLogits) & 15) == 0 && (vocab & 3) == 0) {
             const float4 *vecLogits = reinterpret_cast<const float4 *>(rowLogits);
             constexpr int vecIters = TILE / (THREADS * 4);
@@ -17035,7 +17152,7 @@ __global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, floa
     if (threadIdx.x == 0) partials[(size_t)row * chunks + blockIdx.x] = make_float2(tileMax, sum);
 }
 
-template<int THREADS, int TILE>
+template<int THREADS, int TILE, bool Bf16Input = false>
 __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, float *probs,
         const float2 *partials, const float *temperatures, float temperature, int vocab, int chunks,
         const int *done = nullptr, FastllmMtpTopPState *topPState = nullptr) {
@@ -17063,11 +17180,47 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
     if (threadIdx.x == 0) inverseSum = sum > 0 ? 1.0f / sum : 0;
     __syncthreads();
     const float *rowLogits = logits + (size_t)row * vocab;
+    const __nv_bfloat16 *rowBf16 = reinterpret_cast<const __nv_bfloat16 *>(rowLogits);
     float *rowProbs = probs + (size_t)row * vocab;
-    const bool vecAligned = (TILE % (THREADS * 4) == 0) &&
-        ((uintptr_t(rowLogits) | uintptr_t(rowProbs)) & 15) == 0 && (vocab & 3) == 0;
+    const bool vecAligned = Bf16Input
+        ? ((TILE % (THREADS * 8) == 0) && ((uintptr_t(rowBf16) | uintptr_t(rowProbs)) & 15) == 0 && (vocab & 7) == 0)
+        : ((TILE % (THREADS * 4) == 0) && ((uintptr_t(rowLogits) | uintptr_t(rowProbs)) & 15) == 0 && (vocab & 3) == 0);
     if (!topPState) {
-        if (vecAligned) {
+        if constexpr (Bf16Input) {
+            if (vecAligned) {
+                const uint4 *vecLogits = reinterpret_cast<const uint4 *>(rowBf16);
+                float4 *vecProbs = reinterpret_cast<float4 *>(rowProbs);
+                constexpr int vecIters = TILE / (THREADS * 8);
+                #pragma unroll
+                for (int i = 0; i < vecIters; ++i) {
+                    const int v = begin + (i * THREADS + threadIdx.x) * 8;
+                    if (v < vocab) {
+                        const uint4 raw = vecLogits[v >> 3];
+                        const __nv_bfloat162 *pairs = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+                        const float2 f0 = __bfloat1622float2(pairs[0]);
+                        const float2 f1 = __bfloat1622float2(pairs[1]);
+                        const float2 f2 = __bfloat1622float2(pairs[2]);
+                        const float2 f3 = __bfloat1622float2(pairs[3]);
+                        vecProbs[(v >> 2) + 0] = make_float4(
+                            expf((f0.x - rowMax) * invTemp) * inverseSum,
+                            expf((f0.y - rowMax) * invTemp) * inverseSum,
+                            expf((f1.x - rowMax) * invTemp) * inverseSum,
+                            expf((f1.y - rowMax) * invTemp) * inverseSum);
+                        vecProbs[(v >> 2) + 1] = make_float4(
+                            expf((f2.x - rowMax) * invTemp) * inverseSum,
+                            expf((f2.y - rowMax) * invTemp) * inverseSum,
+                            expf((f3.x - rowMax) * invTemp) * inverseSum,
+                            expf((f3.y - rowMax) * invTemp) * inverseSum);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < TILE / THREADS; ++i) {
+                    const int v = begin + threadIdx.x + i * THREADS;
+                    if (v < vocab) rowProbs[v] = expf((__bfloat162float(rowBf16[v]) - rowMax) * invTemp) * inverseSum;
+                }
+            }
+        } else if (vecAligned) {
             const float4 *vecLogits = reinterpret_cast<const float4 *>(rowLogits);
             float4 *vecProbs = reinterpret_cast<float4 *>(rowProbs);
             constexpr int vecIters = TILE / (THREADS * 4);
@@ -17094,7 +17247,58 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
     }
     float values[TILE / THREADS];
     int count = 0;
-    if (vecAligned) {
+    if constexpr (Bf16Input) {
+        if (vecAligned) {
+            const uint4 *vecLogits = reinterpret_cast<const uint4 *>(rowBf16);
+            float4 *vecProbs = reinterpret_cast<float4 *>(rowProbs);
+            constexpr int vecIters = TILE / (THREADS * 8);
+            #pragma unroll
+            for (int i = 0; i < vecIters; ++i) {
+                const int v = begin + (i * THREADS + threadIdx.x) * 8;
+                if (v < vocab) {
+                    const uint4 raw = vecLogits[v >> 3];
+                    const __nv_bfloat162 *pairs = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+                    const float2 f0 = __bfloat1622float2(pairs[0]);
+                    const float2 f1 = __bfloat1622float2(pairs[1]);
+                    const float2 f2 = __bfloat1622float2(pairs[2]);
+                    const float2 f3 = __bfloat1622float2(pairs[3]);
+                    const float p0 = expf((f0.x - rowMax) * invTemp) * inverseSum;
+                    const float p1 = expf((f0.y - rowMax) * invTemp) * inverseSum;
+                    const float p2 = expf((f1.x - rowMax) * invTemp) * inverseSum;
+                    const float p3 = expf((f1.y - rowMax) * invTemp) * inverseSum;
+                    const float p4 = expf((f2.x - rowMax) * invTemp) * inverseSum;
+                    const float p5 = expf((f2.y - rowMax) * invTemp) * inverseSum;
+                    const float p6 = expf((f3.x - rowMax) * invTemp) * inverseSum;
+                    const float p7 = expf((f3.y - rowMax) * invTemp) * inverseSum;
+                    vecProbs[(v >> 2) + 0] = make_float4(p0, p1, p2, p3);
+                    vecProbs[(v >> 2) + 1] = make_float4(p4, p5, p6, p7);
+                    values[i * 8 + 0] = p0; values[i * 8 + 1] = p1;
+                    values[i * 8 + 2] = p2; values[i * 8 + 3] = p3;
+                    values[i * 8 + 4] = p4; values[i * 8 + 5] = p5;
+                    values[i * 8 + 6] = p6; values[i * 8 + 7] = p7;
+                    count += (p0 >= kMtpTopPMinProbability) + (p1 >= kMtpTopPMinProbability) +
+                             (p2 >= kMtpTopPMinProbability) + (p3 >= kMtpTopPMinProbability) +
+                             (p4 >= kMtpTopPMinProbability) + (p5 >= kMtpTopPMinProbability) +
+                             (p6 >= kMtpTopPMinProbability) + (p7 >= kMtpTopPMinProbability);
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) values[i * 8 + j] = 0.f;
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < TILE / THREADS; ++i) {
+                const int v = begin + threadIdx.x + i * THREADS;
+                float p = 0.f;
+                if (v < vocab) {
+                    p = expf((__bfloat162float(rowBf16[v]) - rowMax) * invTemp) * inverseSum;
+                    rowProbs[v] = p;
+                }
+                values[i] = p;
+                count += p >= kMtpTopPMinProbability;
+            }
+        }
+    } else if (vecAligned) {
         const float4 *vecLogits = reinterpret_cast<const float4 *>(rowLogits);
         float4 *vecProbs = reinterpret_cast<float4 *>(rowProbs);
         constexpr int vecIters = TILE / (THREADS * 4);
@@ -19464,7 +19668,7 @@ struct FastllmMtpSamplingWorkspace {
         return flashinfer::sampling::TopPRenormProb<float>(input, output, thresholds, rows, scalar, vocab, stream,
                                                            topPCuts);
     }
-    bool Normalize(float *logits, int rows, int vocab, float *output = nullptr) {
+    bool Normalize(float *logits, int rows, int vocab, float *output = nullptr, bool bf16Logits = false) {
         a = output ? output : bufferA;
         float *b = bufferB;
         usedLazyTopP = false;
@@ -19472,6 +19676,8 @@ struct FastllmMtpSamplingWorkspace {
         cudaStream_t stream = cudaStreamPerThread;
         bool precompactedTopP = false;
         if (topKFirst && needTopK) {
+            if (bf16Logits && !FastllmCudaExpandStridedBf16RowsToFp32(logits, rows, vocab))
+                return false;
             // Match ordinary Naive sampling, including deterministic ties at the k-th logit.
             if (!MaskTopKFirstLogits(logits, b, temperatures, topKs, rows, vocab, rowStates))
                 return false;
@@ -19480,21 +19686,34 @@ struct FastllmMtpSamplingWorkspace {
             const int chunks = (vocab + 4095) / 4096;
             const float *tsDevice = uniformTemperature ? nullptr : temperatures;
             precompactedTopP = needTopP && topPState != nullptr;
-            FastllmTemperatureSoftmaxPartialKernel<256, 4096><<<dim3(chunks, rows), 256, 0, stream>>>(
-                logits, (float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
-                precompactedTopP ? topPState : nullptr, precompactedTopP ? topPCuts : nullptr);
-            FastllmTemperatureSoftmaxNormalizeKernel<256, 4096><<<dim3(chunks, rows), 256, 0, stream>>>(
-                logits, a, (const float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
-                precompactedTopP ? topPState : nullptr);
-        } else if (softmaxTiles && rows <= 32) {
-            dim3 grid(softmaxTiles, rows);
-            FastllmMtpSoftmaxPartialKernel<<<grid, 256, 0, stream>>>(
-                logits, temperatures, softmaxPartials, vocab, softmaxTiles);
-            FastllmMtpSoftmaxNormalizeKernel<<<grid, 256, 0, stream>>>(
-                logits, temperatures, softmaxPartials, a, vocab, softmaxTiles);
+            if (bf16Logits) {
+                FastllmTemperatureSoftmaxPartialKernel<256, 4096, true><<<dim3(chunks, rows), 256, 0, stream>>>(
+                    logits, (float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
+                    precompactedTopP ? topPState : nullptr, precompactedTopP ? topPCuts : nullptr);
+                FastllmTemperatureSoftmaxNormalizeKernel<256, 4096, true><<<dim3(chunks, rows), 256, 0, stream>>>(
+                    logits, a, (const float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
+                    precompactedTopP ? topPState : nullptr);
+            } else {
+                FastllmTemperatureSoftmaxPartialKernel<256, 4096, false><<<dim3(chunks, rows), 256, 0, stream>>>(
+                    logits, (float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
+                    precompactedTopP ? topPState : nullptr, precompactedTopP ? topPCuts : nullptr);
+                FastllmTemperatureSoftmaxNormalizeKernel<256, 4096, false><<<dim3(chunks, rows), 256, 0, stream>>>(
+                    logits, a, (const float2*)b, tsDevice, scalarTemperature, vocab, chunks, nullptr,
+                    precompactedTopP ? topPState : nullptr);
+            }
         } else {
-            FastllmTemperatureSoftmaxKernel<1024><<<rows, 1024, 0, stream>>>(
-                logits, a, temperatures, vocab);
+            if (bf16Logits && !FastllmCudaExpandStridedBf16RowsToFp32(logits, rows, vocab))
+                return false;
+            if (softmaxTiles && rows <= 32) {
+                dim3 grid(softmaxTiles, rows);
+                FastllmMtpSoftmaxPartialKernel<<<grid, 256, 0, stream>>>(
+                    logits, temperatures, softmaxPartials, vocab, softmaxTiles);
+                FastllmMtpSoftmaxNormalizeKernel<<<grid, 256, 0, stream>>>(
+                    logits, temperatures, softmaxPartials, a, vocab, softmaxTiles);
+            } else {
+                FastllmTemperatureSoftmaxKernel<1024><<<rows, 1024, 0, stream>>>(
+                    logits, a, temperatures, vocab);
+            }
         }
         cudaError_t state = cudaGetLastError();
         if (state == cudaSuccess && needTopP) {
@@ -19522,9 +19741,9 @@ struct FastllmMtpSamplingWorkspace {
         return state == cudaSuccess;
     }
     bool Prepare(float *logits, const float *temperatures,
-                 const int *topKs, const float *topPs, int rows, int vocab) {
+                 const int *topKs, const float *topPs, int rows, int vocab, bool bf16Logits = false) {
         return UploadParameters(temperatures, topKs, topPs, rows, vocab) &&
-               Normalize(logits, rows, vocab);
+               Normalize(logits, rows, vocab, nullptr, bf16Logits);
     }
 };
 __global__ void FastllmMtpSampleIdToFloat(const int *token, float *output, int count) {
@@ -20058,7 +20277,8 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
                                     FastllmMtpAcceptedCallback callback = nullptr, void *context = nullptr,
                                     void (*smallConsumer)(const int *, void *) = nullptr, bool deviceIds = false,
                                     FastllmMtpRelayCallback relay = nullptr, unsigned char *recovered = nullptr,
-                                    MtpRelayTicket *deferred = nullptr, const int *caps = nullptr) {
+                                    MtpRelayTicket *deferred = nullptr, const int *caps = nullptr,
+                                    bool bf16Logits = false) {
     auto failed = [&](const char *stage, int row = -1, int value = -1) {
         if (relay) fprintf(stderr, "[DSpark] verification failed at %s: batch=%d drafts=%d row=%d value=%d cuda=%s\n",
             stage, batch, draftTokens, row, value, cudaGetErrorString(cudaPeekAtLastError()));
@@ -20077,7 +20297,7 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
     auto &ws = deferred ? *deferred->workspace : *temporary;
     ws.topKFirst = topKFirst;
     ws.lazyTopP = !deviceIds;
-    if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize)) return failed("normalize");
+    if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize, bf16Logits)) return failed("normalize");
     if (FastllmMtpUsesSmallRejection(batch, draftTokens, vocabSize)) {
         if (deviceIds)
             return FastllmCudaMtpRejectionFromProbabilities(ws.a, proposalProbs,
@@ -20170,10 +20390,10 @@ bool FastllmCudaMtpRejectionSamplingTopKFirstDeviceIds(float *logits, float *pro
 bool FastllmCudaMtpRejectionWithRelay(float *logits, float *proposalProbs,
         const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,
         int *output, int *accepted, int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue,
-        void *context, unsigned char *recovered, const int *caps) {
+        void *context, unsigned char *recovered, const int *caps, bool bf16Logits) {
     if (!enqueue || FastllmMtpUsesSmallRejection(batch, drafts, vocab)) return false;
     return FastllmCudaMtpRejectionSamplingImpl(logits, proposalProbs, temperatures, topKs, topPs,
-        draftTokenIds, output, accepted, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, recovered, nullptr, caps);
+        draftTokenIds, output, accepted, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, recovered, nullptr, caps, bf16Logits);
 }
 
 bool FastllmCudaMtpReserveRelay(void *&ticket, int batch, int drafts, int vocab) {
@@ -20192,7 +20412,8 @@ bool FastllmCudaMtpReserveRelay(void *&ticket, int batch, int drafts, int vocab)
 
 bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
         const float *temperatures, const int *topKs, const float *topPs, const int *ids,
-        int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue, void *context, const int *caps) {
+        int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue, void *context, const int *caps,
+        bool bf16Logits) {
     if (!enqueue || batch <= 0 || drafts < 1 || drafts >= INT_MAX || batch > INT_MAX / (drafts + 1) ||
         vocab < 1 || FastllmMtpUsesSmallRejection(batch, drafts, vocab)) return false;
     if (!ticket) ticket = new MtpRelayTicket;
@@ -20201,7 +20422,7 @@ bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
     state.batch = batch; state.drafts = drafts; state.vocab = vocab;
     try {
         if (FastllmCudaMtpRejectionSamplingImpl(logits, proposal, temperatures, topKs, topPs, ids,
-            nullptr, nullptr, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, nullptr, &state, caps))
+            nullptr, nullptr, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, nullptr, &state, caps, bf16Logits))
             return true;
     } catch (...) {
         cudaStreamSynchronize(cudaStreamPerThread);

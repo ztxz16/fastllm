@@ -813,6 +813,16 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                     }
                     return;
                 }
+                if (graphDecode && verifying && weight["lm_head.weight"].dataType == BFLOAT16 &&
+                    tpDecodeState->ranks[rank]->storage->buffers.logitsBf16.cudaData) {
+                    auto &bufs = tpDecodeState->ranks[rank]->storage->buffers;
+                    Data srcView;
+                    srcView.FakeFrom(bufs.logitsBf16, 0);
+                    srcView.Resize({1, outputRows, range.second - range.first});
+                    ToDataType(srcView, bufs.logits, DataType::FLOAT32);
+                    logits.FakeFrom(bufs.logits, 0);
+                    logits.Resize(srcView.dims);
+                }
                 std::vector<void *> dst(liveRows);
                 std::vector<const void *> src(liveRows);
                 std::vector<size_t> dstPitch(liveRows, size_t(vocab) * sizeof(float));
@@ -860,6 +870,16 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                     destinations.data(), sources.data(), sizes.data(), sizes.size()),
                     "Naive attention DP logits redistribution failed");
             } else {
+                if (graphDecode && verifying && weight["lm_head.weight"].dataType == BFLOAT16 &&
+                    tpDecodeState->ranks[rank]->storage->buffers.logitsBf16.cudaData) {
+                    auto &bufs = tpDecodeState->ranks[rank]->storage->buffers;
+                    Data srcView;
+                    srcView.FakeFrom(bufs.logitsBf16, 0);
+                    srcView.Resize({1, outputRows, range.second - range.first});
+                    ToDataType(srcView, bufs.logits, DataType::FLOAT32);
+                    logits.FakeFrom(bufs.logits, 0);
+                    logits.Resize(srcView.dims);
+                }
                 AssertInFastLLM(FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
                     (float *)joined.cudaData + range.first, size_t(vocab) * sizeof(float),
                     logits.cudaData, bytes, bytes, outputRows), "Naive attention DP logits gather failed");
@@ -1036,8 +1056,10 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
             const size_t nShards = logitShards.size();
             for (size_t i = 0; i < nShards; ++i)
                 rotated[i] = logitShards[(size_t(rank) + i) % nShards];
-            AssertInFastLLM(FastllmCudaGatherBf16Logits(rotated.data(), rotated.size(),
-                rows.data(), rows.size(), vocab), "Naive verification logits gather failed");
+            const bool rawBf16 = capture && capture->rawBf16Logits;
+            AssertInFastLLM((rawBf16 ? FastllmCudaGatherBf16LogitsRaw : FastllmCudaGatherBf16Logits)(
+                rotated.data(), rotated.size(), rows.data(), rows.size(), vocab),
+                "Naive verification logits gather failed");
             if (deferred) FastllmCudaEventRecordCurrentThread((*events)[rank]);
         };
         if (deferred) {

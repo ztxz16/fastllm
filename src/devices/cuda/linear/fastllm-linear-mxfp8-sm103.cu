@@ -154,7 +154,13 @@ template <int M, int Cluster, int N = 128> struct Projection {
         cfg.attrs = attrs;
         cfg.numAttrs = Overlap ? 2 : 1;
         if (!prepare()) return false;
-        auto status = cudaLaunchKernelEx(&cfg, Kernel<Overlap>(), (int *)nullptr, (uint32_t)rows, (uint32_t)n,
+        // Pad scheduler M tiles to an even count for 2-CTA weight multicast.
+        // TMA descriptors a/as/c remain bounded at exact `rows`, so OOB rows
+        // zero-fill on load and drop on store in hardware.
+        const uint32_t schedRows = (LargeTile && Cluster == 2)
+            ? uint32_t((((rows + M - 1) / M + 1) / 2 * 2) * M)
+            : uint32_t(rows);
+        auto status = cudaLaunchKernelEx(&cfg, Kernel<Overlap>(), (int *)nullptr, schedRows, (uint32_t)n,
                                          (uint32_t)k, dg::EpilogueOperatorArgs{}, a, b, as, bs, c);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
         return true;
@@ -350,24 +356,33 @@ bool FastllmCudaMxfp8SwaQkv(void *hidden, const void *branch, const float *gamma
 // Both packed producers and standalone Linear use the same tile geometry.
 static auto SelectProjection(int &count, int rows, int n, bool capturing, const ProjectionSupport &support) {
     const int rowTiles = (count - 1) / 128 + 1;
+    const int evenRowTiles = (rowTiles + 1) / 2 * 2;
     const bool pairedM = rowTiles % 2 == 0;
+    const bool allowPad2Cta = count >= 64;
+    const int64_t evenTiles64 = int64_t(evenRowTiles) * (n / 64);
+    const int64_t evenTiles128 = int64_t(evenRowTiles) * (n / 128);
+    const int64_t evenTiles256 = int64_t(evenRowTiles) * (n / 256);
     const int64_t tiles = int64_t(count / 128) * (n / 256);
     // Preserve the wide-column prefill path and use it in graphs when
     // there are at least 64 complete 128x256 output tiles.
     const bool enoughWork = tiles >= 64 || (!capturing && rows >= 1024);
     const bool paired = ((n + 127) / 128) % 2 == 0;
     auto run = paired ? Projection<32, 2>::Run : Projection<32, 1>::Run;
-    // Prefer a single well-occupied wave. Two adjacent M tiles must be
-    // present for weight multicast, including when the last tile is partial.
-    const int64_t tiles64 = int64_t(rowTiles) * (n / 64);
-    if (pairedM && tiles64 >= 96 && tiles64 <= kSMs && support.columns64) {
+    // Prefer a single well-occupied 2-CTA wave. For odd rowTiles >= 3 (or rowTiles == 1
+    // fitting in 1 wave of N=64), pad M tiles to even in the scheduler so 2-CTA
+    // weight multicast and deeper TMA pipelines apply without splitting into a tail.
+    const bool padM = allowPad2Cta && (pairedM || rowTiles >= 3);
+    const bool prefer128Over256 = support.columns128 && n % 128 == 0 && evenTiles256 > kSMs &&
+        ((evenTiles128 + kSMs - 1) / kSMs) < 2 * ((evenTiles256 + kSMs - 1) / kSMs);
+    if (allowPad2Cta && evenTiles64 >= 96 && evenTiles64 <= kSMs && support.columns64) {
         run = Projection<128, 2, 64>::Run;
-    } else if (pairedM && tiles64 > kSMs && tiles64 <= 2 * kSMs && n % 128 == 0 && support.columns128) {
+    } else if (padM && evenTiles64 > kSMs && evenTiles64 <= 2 * kSMs && n % 128 == 0 && support.columns128) {
         run = Projection<128, 2, 128>::Run;
-    } else if (support.columns256 && n % 256 == 0 && count >= 256 && enoughWork && (pairedM || tiles >= kSMs)) {
-        if (!pairedM) count = count / 256 * 256;
+    } else if (padM && prefer128Over256 && count >= 256 && enoughWork) {
+        run = Projection<128, 2, 128>::Run;
+    } else if (padM && support.columns256 && n % 256 == 0 && count >= 256 && enoughWork) {
         run = Projection<128, 2, 256>::Run;
-    } else if (!pairedM && count >= 64 && tiles64 >= 64 && tiles64 <= kSMs && support.singleColumns64) {
+    } else if (!pairedM && count >= 64 && int64_t(rowTiles) * (n / 64) >= 64 && int64_t(rowTiles) * (n / 64) <= kSMs && support.singleColumns64) {
         run = Projection<128, 1, 64>::Run;
     } else if (!pairedM && count >= 64 && n % 128 == 0 && int64_t(rowTiles) * (n / 128) >= 64 && support.singleColumns128) {
         run = Projection<128, 1, 128>::Run;

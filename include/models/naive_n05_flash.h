@@ -349,6 +349,7 @@ namespace fastllm {
             // callers keep owning outputs unless they explicitly opt in.
             bool borrowOutputs = false;
             bool ringVerify = false; // Candidates are staged after the retained SWA ring.
+            bool rawBf16Logits = false; // Gathered target logits stay raw BF16 in strided FP32 slots.
             std::map<int, Data> hidden;
             // Internal draft prefill consumes only these suffix lengths. Other
             // capture callers require all world rows.
@@ -629,7 +630,7 @@ namespace fastllm {
             const std::vector<int> *verifyLengths = nullptr, TargetCapture *capture = nullptr);
         void PrepareDraftAcceptanceLocal(const std::vector<DraftRound *> &rounds, Data &logits, int rank,
             const std::vector<int> *verifyLengths = nullptr, TargetCapture *capture = nullptr,
-            std::function<void()> *collect = nullptr, void *featureReady = nullptr);
+            std::function<void()> *collect = nullptr, void *featureReady = nullptr, bool rawBf16Logits = false);
         int FinishDraftRound(DraftRound &round, Data &logits, TargetCapture &capture,
                              std::vector<std::pair<Data, Data>> &kv);
         bool DeviceContinuationEnabled() const;

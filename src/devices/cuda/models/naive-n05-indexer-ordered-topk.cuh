@@ -24,16 +24,22 @@ __noinline__ __device__ void OrderedTopKFallback(const Row &row) {
     naive_indexer_sortpack::SortRow<256, 5, true, false>(row);
 }
 
+__noinline__ __device__ void WriteRun8Cold(const Candidates &candidates, int start, int count, int keep,
+                                            int bits, SortStorage &sort, int *output) {
+    WriteRun<8>(candidates, start, count, keep, bits, sort, output);
+}
+
 __device__ __forceinline__ void WriteSortedRun(const Candidates &candidates, int start, int count, int keep,
                                                 int bits, SortStorage &sort, int *output) {
     if (count <= Threads) WriteRun<1>(candidates, start, count, keep, bits, sort, output);
     else if (count <= 2 * Threads) WriteRun<2>(candidates, start, count, keep, bits, sort, output);
     else if (count <= 4 * Threads) WriteRun<4>(candidates, start, count, keep, bits, sort, output);
-    else WriteRun<8>(candidates, start, count, keep, bits, sort, output);
+    else WriteRun8Cold(candidates, start, count, keep, bits, sort, output);
 }
 
 // One CTA owns one complete logical score row. Items above the cutoff bucket
 // precede every item inside it, so the two stable sorts write disjoint ranks.
+template <bool SortHigher = false>
 __device__ void OrderedTopKRow(const Row &row) {
     const int t = threadIdx.x, n = row.Count(), top = min(n, kTopK);
     if (n <= 0) {
@@ -125,15 +131,25 @@ __device__ void OrderedTopKRow(const Row &row) {
         offset += total;
     }
     __syncthreads();
-    if (higher) WriteRun<8>(candidates, 0, higher, higher, max(1, 32 - __clz(maximum - (last + 1))), sort, row.indices);
-    __syncthreads();
+    // Tokens strictly above the cutoff bucket are already selected and in
+    // ascending chronological position order (optimal for paged KV locality).
+    // Only the cutoff boundary bucket requires sorting to break ties exactly.
+    if (higher) {
+        if constexpr (SortHigher) {
+            WriteSortedRun(candidates, 0, higher, higher, max(1, 32 - __clz(maximum - (last + 1))), sort, row.indices);
+            __syncthreads();
+        } else {
+            for (int i = t; i < higher; i += Threads) row.indices[i] = candidates.positions[i];
+        }
+    }
     const int bits = max(1, 32 - __clz(min(last, maximum) - low));
     const int keep = top - higher;
     int *output = row.indices + higher;
-    WriteSortedRun(candidates, kTopK, boundary, keep, bits, sort, output);
+    if (keep > 0) WriteSortedRun(candidates, kTopK, boundary, keep, bits, sort, output);
     for (int i = top + t; i < kTopK; i += Threads) row.indices[i] = -1;
 }
+template <bool SortHigher = false>
 __global__ void OrderedTopK(const __grid_constant__ LocalTopKBatch batch) {
-    OrderedTopKRow(TopKRow(batch, blockIdx.x));
+    OrderedTopKRow<SortHigher>(TopKRow(batch, blockIdx.x));
 }
 } // namespace naive_indexer_ordered_topk

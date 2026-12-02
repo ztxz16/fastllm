@@ -3000,8 +3000,10 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
         // the whole family instead of exhausting one lease per captured shape.
         FastllmCudaLinearGraphScope linearScope(storage.linearGraphWorkspace);
 #endif
+        const bool gatherBf16 = state.verifying && attentionParallel && !state.selection.count &&
+            weight["lm_head.weight"].dataType == BFLOAT16;
         RunTarget(buf.inputIds, buf.positions, kv, config,
-                  state.verifying || state.collectHidden ? &r.features : nullptr, rank, embedding, &buf, batch);
+                  state.verifying || state.collectHidden ? &r.features : nullptr, rank, embedding, &buf, batch, gatherBf16);
         const bool unsafeMoe = FastllmCudaMergeMOEUsedGraphUnsafeFallback();
         if (unsafeMoe) r.ok = false;
         r.directSamplingLogits = buf.directSamplingLogits;

@@ -1397,6 +1397,39 @@ struct RopeCacheRow {
 constexpr int kRopeArgumentBytes = CUDART_VERSION >= 12010 ? 32764 : 4096;
 constexpr int kRopeCacheBatch = std::min(192, (kRopeArgumentBytes - 128) / int(sizeof(RopeCacheRow)));
 struct RopeCacheBatch { RopeCacheRow rows[kRopeCacheBatch]; };
+#if CUDART_VERSION >= 12010
+constexpr int kPackedPagedRopeLimit = 1024;
+struct PackedPagedRopeBatch {
+    BF16 *q;
+    const BF16 *qkv, *indexKey;
+    const float *positions;
+    const int *length;
+    int qStride, qkvStride, indexStride;
+    int keyRows, valueRows, pageLen, indexPageLen, indexContextRank;
+    bool fp8, scaledIndexer, separateIndex, fp4, indexFp8;
+    const void *const *caches[kPackedPagedRopeLimit];
+};
+__device__ __forceinline__ RopeCacheRow RopeRequestRow(const PackedPagedRopeBatch &batch, int i) {
+    RopeCacheRow r{};
+    r.q = batch.q + size_t(i) * batch.qStride;
+    r.qkv = batch.qkv + size_t(i) * batch.qkvStride;
+    r.indexKey = batch.indexKey ? batch.indexKey + size_t(i) * batch.indexStride : nullptr;
+    r.positions = batch.positions + i;
+    r.length = batch.length + i;
+    r.keyRows = batch.keyRows;
+    r.valueRows = batch.valueRows;
+    r.cache = batch.caches[i];
+    r.pageLen = batch.pageLen;
+    r.fp8 = batch.fp8;
+    r.scaledIndexer = batch.scaledIndexer;
+    r.separateIndex = batch.separateIndex;
+    r.indexPageLen = batch.indexPageLen;
+    r.indexContextRank = batch.indexContextRank;
+    r.fp4 = batch.fp4;
+    r.indexFp8 = batch.indexFp8;
+    return r;
+}
+#endif
 #include "naive-n05-rope-compact.cuh"
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 #include "naive-n05-rope-request.cuh"
@@ -3848,6 +3881,9 @@ using DraftFlashParams = flashinfer::SinglePrefillParams<BF16, BF16, BF16>;
 using DraftFlashTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kNone,
     64, 1, 2, 8, 8, 4, 1, flashinfer::PosEncodingMode::kNone,
     BF16, BF16, BF16, float, int, DraftFlashAttention, false>;
+using DraftFlashWideKvTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kNone,
+    64, 1, 4, 8, 8, 4, 1, flashinfer::PosEncodingMode::kNone,
+    BF16, BF16, BF16, float, int, DraftFlashAttention, false>;
 using DraftFlashSmallTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kNone,
     16, 1, 1, 8, 8, 1, 4, flashinfer::PosEncodingMode::kNone,
     BF16, BF16, BF16, float, int, DraftFlashAttention, false>;
@@ -4289,11 +4325,34 @@ bool FastllmCudaNaiveBatchDraftAttention(const fastllm::Data &query,
             const char *v = std::getenv("FASTLLM_DRAFT_FLASH_SMALL");
             return v && std::atoi(v) == 1;
         }();
+        static thread_local int cachedSmsDevice = -1, cachedSmsCount = 132;
+        const int curDevice = FastllmCudaGetDevice();
+        if (cachedSmsDevice != curDevice) {
+            int smAttr = 0;
+            if (cudaDeviceGetAttribute(&smAttr, cudaDevAttrMultiProcessorCount, curDevice) == cudaSuccess && smAttr > 0)
+                cachedSmsCount = smAttr;
+            cachedSmsDevice = curDevice;
+        }
+        const int totalCtas = int(grid.x) * int(grid.y) * int(grid.z);
+        const int wWide = (totalCtas + 2 * cachedSmsCount - 1) / (2 * cachedSmsCount);
+        const int wCur  = (totalCtas + 3 * cachedSmsCount - 1) / (3 * cachedSmsCount);
+        static const bool disableWideKv = [] {
+            const char *v = std::getenv("FASTLLM_DRAFT_FLASH_WIDE_KV");
+            return v && std::atoi(v) == 0;
+        }();
+        const bool preferWideKv = !disableWideKv && arch >= 90 && window >= 256 && wWide <= wCur;
         auto launchFlash = [&](auto batch) {
             if (forceSmallFlash || count <= 2) {
                 launchBound(batch);
             } else {
-                BatchDraftFlash<<<grid, block, shared, cudaStreamPerThread>>>(batch, params);
+                constexpr size_t wideShared = sizeof(DraftFlashWideKvTraits::SharedStorageSingle);
+                static_assert(!DraftFlashWideKvTraits::IsInvalid());
+                if (preferWideKv &&
+                    BulkKernelSupported(BatchDraftFlash<decltype(batch), DraftFlashWideKvTraits>, wideShared, 90)) {
+                    BatchDraftFlash<decltype(batch), DraftFlashWideKvTraits><<<grid, block, wideShared, cudaStreamPerThread>>>(batch, params);
+                } else {
+                    BatchDraftFlash<<<grid, block, shared, cudaStreamPerThread>>>(batch, params);
+                }
             }
         };
         if (count == 1 && cacheBindings) {
@@ -5309,6 +5368,52 @@ bool FastllmCudaNaiveBatchRopeAppendCache(fastllm::Data &q, const fastllm::Data 
                                    : RequestRope<false, CompactRopeRequests, 1, true>;
             kernel<<<count, 128>>>(packed, heads, kvHeads, dim, valueDim, indexDim,
                 rotaryDim, theta, __float2bfloat16_rn(valueScale), window, ring);
+            CheckLaunch();
+            return true;
+        }
+    }
+#endif
+    // Single-launch compact path for uniform-stride paged caches (e.g. Full/DSA verify
+    // with 256..1024 rows) so large batches avoid splitting across 192-row chunks.
+#if CUDART_VERSION >= 12010
+    if (!staged && packedQkv && count > kRopeCacheBatch && count <= kPackedPagedRopeLimit &&
+        rotaryDim > 0 && rotaryDim <= 192 && rotaryDim % 2 == 0 && rotaryDim <= dim &&
+        (!indexDim || (indexDim == 128 && rotaryDim <= indexDim)) &&
+        canTileQueryHeads(descriptors.data(), count)) {
+        const auto &d0 = descriptors[0];
+        const int qStride = heads * dim;
+        const int qkvStride = (heads + kvHeads) * dim + kvHeads * valueDim;
+        bool uniform = d0.cache != nullptr && d0.q != nullptr && d0.qkv != nullptr &&
+            d0.positions != nullptr && d0.length != nullptr && !d0.fp4 && !d0.ringVerify;
+        for (int i = 0; uniform && i < count; ++i) {
+            const auto &r = descriptors[i];
+            uniform = r.cache != nullptr &&
+                r.q == d0.q + size_t(i) * qStride &&
+                r.qkv == d0.qkv + size_t(i) * qkvStride &&
+                r.indexKey == (d0.indexKey ? d0.indexKey + size_t(i) * indexDim : nullptr) &&
+                r.positions == d0.positions + i &&
+                r.length == d0.length + i &&
+                r.keyRows == d0.keyRows && r.valueRows == d0.valueRows &&
+                r.pageLen == d0.pageLen && r.fp8 == d0.fp8 &&
+                r.scaledIndexer == d0.scaledIndexer && r.separateIndex == d0.separateIndex &&
+                r.indexPageLen == d0.indexPageLen && r.indexContextRank == d0.indexContextRank &&
+                !r.fp4 && r.indexFp8 == d0.indexFp8 && !r.ringVerify;
+        }
+        if (uniform) {
+            PackedPagedRopeBatch packed{};
+            packed.q = d0.q; packed.qkv = d0.qkv; packed.indexKey = d0.indexKey;
+            packed.positions = d0.positions; packed.length = d0.length;
+            packed.qStride = qStride; packed.qkvStride = qkvStride; packed.indexStride = indexDim;
+            packed.keyRows = d0.keyRows; packed.valueRows = d0.valueRows;
+            packed.pageLen = d0.pageLen; packed.indexPageLen = d0.indexPageLen;
+            packed.indexContextRank = d0.indexContextRank;
+            packed.fp8 = d0.fp8; packed.scaledIndexer = d0.scaledIndexer;
+            packed.separateIndex = d0.separateIndex; packed.fp4 = false; packed.indexFp8 = d0.indexFp8;
+            for (int i = 0; i < count; ++i) packed.caches[i] = descriptors[i].cache;
+            RequestRope<true, PackedPagedRopeBatch, 0, false, queryHeadsPerTile><<<
+                dim3(count, (heads + queryHeadsPerTile - 1) / queryHeadsPerTile), 128>>>(
+                packed, heads, kvHeads, dim, valueDim, indexDim, rotaryDim, theta,
+                __float2bfloat16_rn(valueScale), window, ring);
             CheckLaunch();
             return true;
         }
@@ -8775,7 +8880,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
 #if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) || defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100)
     const bool sm90OrderedTopK = arch == 90 && !cp && !direct && nativeScores && rows.size() >= 48 &&
         localCapacity > naive_topk::kTopK && localCapacity <= naive_topk::kMaxKeys &&
-        BulkKernelSupported(naive_indexer_ordered_topk::OrderedTopK, naive_indexer_ordered_topk::SharedBytes, 90);
+        BulkKernelSupported(naive_indexer_ordered_topk::OrderedTopK<false>, naive_indexer_ordered_topk::SharedBytes, 90);
 #else
     constexpr bool sm90OrderedTopK = false;
 #endif
@@ -8825,7 +8930,12 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         localCapacity > 16384 && localCapacity <= 262144;
     constexpr size_t sortBytes = naive_indexer_sortpack::SortBytes<256, 5, true, false>();
     auto sort = naive_indexer_sortpack::SortPack<256, 5, true, false, VerifyTopK>;
-    const bool orderedTopK = wideShape && BulkKernelSupported(ordered::OrderedTopK, ordered::SharedBytes, 90);
+    static const bool sortHigherTopK = [] {
+        const char *v = std::getenv("FASTLLM_INDEXER_SORT_HIGHER");
+        return v && std::atoi(v) != 0;
+    }();
+    auto orderedTopKKernel = sortHigherTopK ? ordered::OrderedTopK<true> : ordered::OrderedTopK<false>;
+    const bool orderedTopK = wideShape && BulkKernelSupported(orderedTopKKernel, ordered::SharedBytes, 90);
     const bool wideVerify = wideShape && (orderedTopK ||
         (BulkKernelSupported(naive_indexer_wide_select::SelectWide<VerifyTopK>, 0, 90) &&
          BulkKernelSupported(sort, sortBytes, 90)));
@@ -8845,7 +8955,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
                 (const BF16 *)weights.cudaData, workspace->partials, sizeof(workspace->partials), cudaStreamPerThread))
             return false;
         if (orderedTopK) {
-            ordered::OrderedTopK<<<count, ordered::Threads, ordered::SharedBytes>>>(selection);
+            orderedTopKKernel<<<count, ordered::Threads, ordered::SharedBytes>>>(selection);
         } else {
             naive_indexer_wide_select::SelectWide<<<count, 1024>>>(selection);
             sort<<<count, 256, sortBytes>>>(selection);
@@ -9117,7 +9227,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
                 const auto &r = compactRows[first + i];
                 descriptors.rows[i] = {r.live, r.scores, r.workspace, r.indices};
             }
-            ordered::OrderedTopK<<<count, ordered::Threads, ordered::SharedBytes>>>(descriptors);
+            ordered::OrderedTopK<false><<<count, ordered::Threads, ordered::SharedBytes>>>(descriptors);
         }
         CheckLaunch();
         return true;
@@ -9246,7 +9356,7 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
         capacity > naive_topk::kTopK && capacity <= naive_topk::kMaxKeys &&
         FastllmCudaRuntimeArch() == 90 && FastllmCudaFlashInferDataTypeSupported(BFLOAT16) &&
         liveKeys.dataType == INT32 && liveKeys.cudaData &&
-        BulkKernelSupported(naive_indexer_ordered_topk::OrderedTopK, naive_indexer_ordered_topk::SharedBytes, 90)) {
+        BulkKernelSupported(naive_indexer_ordered_topk::OrderedTopK<false>, naive_indexer_ordered_topk::SharedBytes, 90)) {
         const int qPerGroup = items.front().rows;
         bool directWgmma = (qPerGroup == 8 || qPerGroup == 4) &&
             items.front().key->dataType == FP8_E4M3 &&
@@ -9322,7 +9432,7 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
                     batch::LocalTopKBatch sel{};
                     sel.ranks = 1;
                     for (int i = 0; i < n; ++i) sel.rows[i] = topkRows[first + i];
-                    ordered::OrderedTopK<<<n, ordered::Threads, ordered::SharedBytes>>>(sel);
+                    ordered::OrderedTopK<false><<<n, ordered::Threads, ordered::SharedBytes>>>(sel);
                 }
                 CheckLaunch();
                 return true;

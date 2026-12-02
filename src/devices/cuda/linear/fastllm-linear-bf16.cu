@@ -1275,12 +1275,26 @@ bool IndexerWeightsPacked(const fastllm::Data &wq, const fastllm::Data &wk,
         weights.cudaData == base + (size_t)kIndexerQK * kIndexerInput * 2;
 }
 
-__global__ void IndexerProjectionUnpack(const __nv_bfloat16 *packed,
-        __nv_bfloat16 *query, __nv_bfloat16 *key, __nv_bfloat16 *scores, int rows) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * kIndexerQKW) return;
-    const int row = i / kIndexerQKW, column = i % kIndexerQKW;
-    StoreIndexerProjection(query, key, scores, row, column, packed[i]);
+__global__ void IndexerProjectionUnpack(const __nv_bfloat16 *__restrict__ packed,
+        __nv_bfloat16 *__restrict__ query, __nv_bfloat16 *__restrict__ key,
+        __nv_bfloat16 *__restrict__ scores, int rows) {
+    // 1 CTA (256 threads) per row; all three segments are 16-byte aligned (2048, 128, 16 BF16s).
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int t = threadIdx.x;
+    const uint4 *src = reinterpret_cast<const uint4 *>(packed + size_t(row) * kIndexerQKW);
+    reinterpret_cast<uint4 *>(query + size_t(row) * kIndexerQ)[t] = src[t];
+    if (t < kIndexerDim / 8) {
+        reinterpret_cast<uint4 *>(key + size_t(row) * kIndexerDim)[t] = src[kIndexerQ / 8 + t];
+    } else if (t < kIndexerDim / 8 + kIndexerHeads / 8) {
+        const int sIdx = t - kIndexerDim / 8;
+        uint4 v = src[kIndexerQK / 8 + sIdx];
+        __nv_bfloat16 *elems = reinterpret_cast<__nv_bfloat16 *>(&v);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            elems[j] = __float2bfloat16_rn(__bfloat162float(elems[j]) * 0.25f);
+        reinterpret_cast<uint4 *>(scores + size_t(row) * kIndexerHeads)[sIdx] = v;
+    }
 }
 }
 
@@ -1453,15 +1467,15 @@ bool FastllmCudaIndexerProjection(const fastllm::Data &input,
         fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch) {
     if (!IndexerProjectionLayout(input, wq, wk, weights)) return false;
     const size_t rows = input.Count(0) / kIndexerInput;
-    // Limit fusion to measured decode batches; larger GEMMs keep the fallback.
-    if (rows == 0 || rows > 256) return false;
+    // Limit fusion to measured decode/verify batches; larger GEMMs keep the fallback.
+    if (rows == 0 || rows > 1024) return false;
     auto prepare = [&](fastllm::Data &output, int width) {
         auto dims = input.dims;
         dims.back() = width;
         output.dataType = fastllm::BFLOAT16;
         output.Resize(dims);
         output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
-        output.Allocate();
+        output.Allocate(false);
     };
     prepare(query, kIndexerQ); prepare(key, kIndexerDim); prepare(scores, kIndexerHeads);
     const auto *x = (const __nv_bfloat16 *)input.cudaData;
@@ -1478,8 +1492,8 @@ bool FastllmCudaIndexerProjection(const fastllm::Data &input,
         if (rows <= 64 || rows > 128 || FastllmCudaRuntimeArch() != 103 ||
             !ProjectWideVerifyIndexer(rows, input, wq, scratch.cudaData))
             ProjectIndexerRows(input, wq, rows, scratch.cudaData);
-        IndexerProjectionUnpack<<<(rows * kIndexerQKW + 255) / 256, 256>>>(
-            (const __nv_bfloat16 *)scratch.cudaData, q, k, s, rows);
+        IndexerProjectionUnpack<<<static_cast<unsigned>(rows), 256>>>(
+            (const __nv_bfloat16 *)scratch.cudaData, q, k, s, static_cast<int>(rows));
     }
     return true;
 }

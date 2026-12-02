@@ -181,7 +181,8 @@ using FastllmMtpRelayCallback = void (*)(void *, const int *prefix, const int *o
 // publication. It excludes the successor graph on the continuation stream.
 bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
     const float *temperatures, const int *topKs, const float *topPs, const int *ids,
-    int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue, void *context, const int *caps = nullptr);
+    int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue, void *context, const int *caps = nullptr,
+    bool bf16Logits = false);
 bool FastllmCudaMtpReserveRelay(void *&ticket, int batch, int drafts, int vocab);
 bool FastllmCudaMtpResolveRelay(void *ticket, int *output, int *accepted);
 void FastllmCudaMtpDestroyRelay(void *ticket);
@@ -189,7 +190,7 @@ void FastllmCudaMtpDiscardRelay(void *ticket);
 bool FastllmCudaMtpRejectionWithRelay(float *logits, float *proposalProbs,
     const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,
     int *output, int *accepted, int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue,
-    void *context, unsigned char *recovered, const int *caps = nullptr);
+    void *context, unsigned char *recovered, const int *caps = nullptr, bool bf16Logits = false);
 using FastllmMtpAcceptedCallback = void (*)(void *, const int *);
 bool FastllmCudaMtpRejectionWithAccepted(float *logits, float *proposalProbs,
     const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,

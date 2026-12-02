@@ -48,7 +48,7 @@ NaiveVerifyAttentionPlan FastllmCudaPlanVerifyAttention(int device, int rows, in
     }
     const int arch = FastllmCudaRuntimeArch();
     const bool index = indexHeads == 16 && indexDim == 128 && topK == 2048;
-    if (arch == 103 && index && capacity > topK && rows > 0 && rows <= 256)
+    if (arch == 103 && index && capacity > topK && rows > 0 && rows <= 1024)
         plan.packedIndexer = !requests || std::all_of(requests->begin(), requests->end(), [](int n){return n > 0 && n <= 8;});
 #ifdef FASTLLM_ENABLE_NAIVE_HOPPER_VERIFY
     const bool hopper = arch == 90;
