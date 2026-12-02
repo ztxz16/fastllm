@@ -17,6 +17,10 @@ static void Check(const std::vector<int> &current,
     if (fastllm::Qwen35UnreferencedPages(current, retained) != expected) {
         throw std::runtime_error("rollback released a retained page or leaked an old page");
     }
+    if (retained.size() <= current.size() && std::equal(retained.begin(), retained.end(), current.begin()) &&
+        fastllm::Qwen35UnreferencedPages(current, retained.size()) != expected) {
+        throw std::runtime_error("in-place prefix commit changed page ownership");
+    }
 }
 
 int main() {

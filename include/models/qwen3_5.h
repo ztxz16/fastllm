@@ -165,6 +165,7 @@ namespace fastllm {
     protected:
         bool IsThreadTensorParallelEnabled() const;
 
+        using RankCaches = std::vector<std::vector<std::pair<Data*, Data*>>>;
         std::vector <int> ForwardGPUWithHiddenStates(
                 int batch,
                 const Data &inputIds,
@@ -175,7 +176,7 @@ namespace fastllm {
                 const std::vector <GenerationConfig> &generationConfigs,
                 const LastTokensManager &lastTokens,
                 std::vector <std::vector <float>*> *logits,
-                Data *precomputedHiddenStates);
+                Data *precomputedHiddenStates, RankCaches *preparedCaches = nullptr);
 
         std::vector <int> ForwardV2ThreadTensorParallel(
                 int batch,
@@ -357,6 +358,12 @@ namespace fastllm {
         std::vector<std::map<int, std::unique_ptr<DFlashLinearReplay>>> dflashLinearReplay;
         // Verify graphs capture addresses in this scratch storage.
         unsigned long long speculativeLinearStateGeneration = 0;
+        // Rank-local Data objects in model-owned rollback scratch. Physical
+        // buffers may swap after every round, so only cache the objects here.
+        RankCaches rollbackScratchBindings;
+        std::vector<int> rollbackScratchDevices;
+        unsigned long long rollbackBindingGeneration = 0;
+        int rollbackBindingSlots = 0;
         // Single-request verification scratch, serialized by mtpCacheMutex.
         // Paged-cache views are detached on scope exit; only owned GDN storage
         // and fully overwritten prefix snapshots survive between rounds.
