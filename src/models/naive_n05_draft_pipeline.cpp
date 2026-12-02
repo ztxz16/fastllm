@@ -379,7 +379,8 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                     AdvanceToolCallGrammar(cfg, result.first[row]);
                     for (int token : tail) AdvanceToolCallGrammar(cfg, token);
                     result.grammarState[row] = cfg.tool_call_grammar_state;
-                    cfg.tool_call_token_mask = cfg.tool_call_grammar->Mask(cfg.tool_call_grammar_state);
+                    if (cfg.IsSimpleGreedy() || !SupportsCudaRejectionSampling(cfg))
+                        cfg.tool_call_token_mask = cfg.tool_call_grammar->Mask(cfg.tool_call_grammar_state);
                 }
                 ids[row] = last;
                 positions[row] += count;

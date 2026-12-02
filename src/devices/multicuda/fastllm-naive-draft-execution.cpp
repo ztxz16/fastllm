@@ -2603,7 +2603,8 @@ bool NaiveN05FlashModel::RunLayerDraftBatch(const std::vector<int> &anchors,
         auto copy = [&](Data &target, DataType type, const void *host, const std::vector<int> &dims) {
             target.dataType = type; target.UpdateUnitSize(); target.Resize(dims);
             target.ToDevice(DataDevice::CUDA, {devices[rank]}, false); target.Allocate(false);
-            FastllmCudaCopyFromHostToDevice(target.cudaData, const_cast<void *>(host), target.GetBytes());
+            const size_t bytes = target.GetBytes();
+            FastllmCudaCopyMtpHostInput(target.cudaData, host, bytes);
         };
         std::vector<float> localTokens(count);
         std::vector<int> localLengths(count);
@@ -2636,7 +2637,8 @@ bool NaiveN05FlashModel::RunLayerDraftBatch(const std::vector<int> &anchors,
             if (headCall) r.batchKV.Resize({int(bindings.size() * 2)});
             else r.batchKV.Resize({draftLayers * std::max(maxBatch, count) * 4 + (bucketedDP ? 2 : 0)});
             r.batchKV.ToDevice(DataDevice::CUDA, {devices[rank]}, false); r.batchKV.Allocate(false);
-            FastllmCudaCopyFromHostToDevice(r.batchKV.cudaData, bindings.data(), bindings.size() * sizeof(uint64_t));
+            const size_t bytes = bindings.size() * sizeof(uint64_t);
+            FastllmCudaCopyMtpHostInput(r.batchKV.cudaData, bindings.data(), bytes);
         }
     };
     auto body = [&](int rank, bool reduce = true) {

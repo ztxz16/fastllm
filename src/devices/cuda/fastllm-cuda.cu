@@ -6919,6 +6919,11 @@ bool FastllmCudaUploadHostSnapshot(void *dst, const void *src, size_t size) {
     return false;
 }
 
+void FastllmCudaCopyMtpHostInput(void *dst, const void *src, size_t bytes) {
+    if (FastllmCudaGraphIsCapturingFast() || !FastllmCudaUploadHostSnapshot(dst, src, bytes))
+        FastllmCudaCopyFromHostToDevice(dst, const_cast<void *>(src), bytes);
+}
+
 void FastllmCudaCopyFromPinnedHostToDevice(void *dst, void *src, size_t size) {
     cudaError_t state = cudaMemcpyAsync(dst, src, size, cudaMemcpyHostToDevice, 0);
     checkCudaErrors("Error: CUDA error when async copy from pinned memory to GPU!", state);
@@ -19056,12 +19061,15 @@ struct FastllmMtpSamplingWorkspace {
         } else {
             // Preserve the ordinary sampler's uniform-temperature fast path.
             const bool tiled = rows <= 64 && vocab >= 16384;
-            if (!tiled || !uniformTemperature || (needTopK && topKFirst))
-                FastllmCudaCopyFromHostToDevice(temperatures, params.data(), rows * sizeof(float));
-            if (needTopK && (!uniformTopK || topKFirst))
-                FastllmCudaCopyFromHostToDevice(topKs, params.data() + capacity, rows * sizeof(int));
-            if (needTopP && !uniformTopP)
-                FastllmCudaCopyFromHostToDevice(topPs, params.data() + 2 * capacity, rows * sizeof(float));
+            if (!tiled || !uniformTemperature || (needTopK && topKFirst)) {
+                FastllmCudaCopyMtpHostInput(temperatures, params.data(), rows * sizeof(float));
+            }
+            if (needTopK && (!uniformTopK || topKFirst)) {
+                FastllmCudaCopyMtpHostInput(topKs, params.data() + capacity, rows * sizeof(int));
+            }
+            if (needTopP && !uniformTopP) {
+                FastllmCudaCopyMtpHostInput(topPs, params.data() + 2 * capacity, rows * sizeof(float));
+            }
         }
         return true;
     }
@@ -19709,7 +19717,10 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
         std::copy_n(draftTokenIds, size_t(batch) * draftTokens, deferred->hostIds.tokens);
         if (cudaMemcpyAsync(ws.draftIds, deferred->hostIds.tokens, size_t(batch) * draftTokens * sizeof(int),
                 cudaMemcpyHostToDevice, cudaStreamPerThread) != cudaSuccess) return false;
-    } else if (!deviceIds) FastllmCudaCopyFromHostToDevice(ws.draftIds, (void*)draftTokenIds, batch * draftTokens * sizeof(int));
+    } else if (!deviceIds) {
+        const size_t idBytes = size_t(batch) * draftTokens * sizeof(int);
+        FastllmCudaCopyMtpHostInput(ws.draftIds, draftTokenIds, idBytes);
+    }
     int *ids = deviceIds ? const_cast<int *>(draftTokenIds) : ws.draftIds;
     cudaStream_t stream = cudaStreamPerThread;
     const uint64_t seed = FastllmMtpSamplingSeed();
@@ -28086,8 +28097,10 @@ static void PrepareTokenConstraintRows(void *handle,
     }
     if (upload) flush(b.count);
     else {
-        FastllmCudaCopyFromHostToDevice(b.descriptors.cudaData, views, programs.size() * sizeof(*views));
-        FastllmCudaCopyFromHostToDevice(b.states.cudaData, const_cast<int *>(states.data()), states.size() * sizeof(int));
+        const size_t viewBytes = programs.size() * sizeof(*views);
+        const size_t stateBytes = states.size() * sizeof(int);
+        FastllmCudaCopyMtpHostInput(b.descriptors.cudaData, views, viewBytes);
+        FastllmCudaCopyMtpHostInput(b.states.cudaData, states.data(), stateBytes);
     }
 }
 void FastllmCudaPrepareTokenConstraintBatch(void *handle,

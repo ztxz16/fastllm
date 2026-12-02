@@ -162,6 +162,8 @@ bool FastllmCudaMtpRebindTargetDistribution(void *graph, void *exec, float *logi
 // Warm the current device's host-to-device staging and the current owner's
 // small rejection readback before traffic reaches the decode workers.
 bool FastllmCudaMtpReserveHostSnapshots(size_t maxPacketBytes);
+// Snapshot transient host inputs for eager execution; preserve the normal copy during capture.
+void FastllmCudaCopyMtpHostInput(void *dst, const void *src, size_t bytes);
 bool FastllmCudaMtpReserveSmallRejection(int vocab);
 
 constexpr int kFastllmMtpSmallRejectionMaxBatch = 8;

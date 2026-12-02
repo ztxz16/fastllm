@@ -2066,9 +2066,15 @@ void NaiveN05FlashModel::DraftWorkspace::SamplingProposal::PrepareConstraintRows
     for (size_t i = 0; i < rounds.size(); ++i) {
         const auto &round = *rounds[i];
         if (!round.config.tool_call_grammar) continue;
-        auto config = round.config;
-        round.model.PrepareToolCallConstraint(config);
-        std::tie(programs[i], states[i]) = config.tool_call_grammar->Compile(config.tool_call_grammar_state);
+        try {
+            std::tie(programs[i], states[i]) = round.config.tool_call_grammar->Compile(
+                round.config.tool_call_grammar_state);
+        } catch (const std::logic_error &) {
+            auto config = round.config;
+            round.model.PrepareToolCallConstraint(config);
+            std::tie(programs[i], states[i]) = config.tool_call_grammar->Compile(
+                config.tool_call_grammar_state);
+        }
     }
     FastllmCudaPrepareTokenConstraintBatch(constraints.get(), programs, states, vocab);
 }
@@ -2509,7 +2515,9 @@ bool NaiveN05FlashModel::PrepareDraftBatch(std::vector<std::unique_ptr<DraftRoun
         }
         const bool fixed = GetFastllmEnv().cudaGraph && std::all_of(groups[rank].begin(), groups[rank].end(),
             [&](const DraftRound *r) { return r->limit == std::min(draftTokens, draftBlock) &&
-                !r->config.tool_call_grammar && !r->config.IsSimpleGreedy(); });
+                !DraftIsGreedy(r->config) && r->config.output_token_least <= 0 &&
+                !(r->config.tool_call_token_mask && !r->config.tool_call_grammar) &&
+                SupportsCudaRejectionSampling(r->config); });
         Data &input = fixed ? storage.sampling.verifyProposal : storage.samplingInput;
         Data local;
         local.FakeFrom(input, 0); local.dataType = BFLOAT16; local.UpdateUnitSize(); local.Resize({1, rows, vocab});
@@ -3383,6 +3391,12 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
         Data input(FLOAT32, {1, 1}, {(float)anchors[i]});
         LastTokensManager tokens;
         tokens.units.push_back(history(i));
+        if (configs[i].tool_call_grammar && !configs[i].tool_call_token_mask) {
+            auto cfg = configs[i];
+            PrepareToolCallConstraint(cfg);
+            return ForwardDraft(input, *positionIds[i], *caches[i], cfg, tokens,
+                retLogits && i < (int)retLogits->size() ? (*retLogits)[i] : nullptr, false);
+        }
         return ForwardDraft(input, *positionIds[i], *caches[i], configs[i], tokens,
             retLogits && i < (int)retLogits->size() ? (*retLogits)[i] : nullptr, false);
     };
