@@ -7930,10 +7930,8 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
                 }
             }
             const int tiles = (maxCapacity + naive_dsa_mma::kKeys - 1) / naive_dsa_mma::kKeys;
-            const int sms = std::max(1, DeviceSMCount());
-            const int wgmmaBlocks = std::min(tiles, std::max(24, std::min(64, (sms * 6 + groupCount - 1) / groupCount)));
             wgmmaAllDone = naive_indexer::LaunchWgmmaScores(
-                wgmmaGroups.data(), groupCount, wgmmaQueries, wgmmaBlocks, (const BF16 *)weights.cudaData);
+                wgmmaGroups.data(), groupCount, wgmmaQueries, tiles, (const BF16 *)weights.cudaData);
             if (!wgmmaAllDone) compactRows.clear();
         }
     }
@@ -8343,10 +8341,8 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
             }
             if (qCnt > 0) batch::Quantize<<<dim3(16, qCnt), 128>>>((const BF16 *)query.cudaData, qDesc);
             const int tiles = (capacity + naive_dsa_mma::kKeys - 1) / naive_dsa_mma::kKeys;
-            const int sms = std::max(1, DeviceSMCount());
-            const int wgmmaBlocks = std::min(tiles, std::max(32, std::min(64, (sms * 6 + groupCount - 1) / groupCount)));
             if (naive_indexer::LaunchWgmmaScores(
-                    wgmmaGroups.data(), groupCount, qPerGroup, wgmmaBlocks, (const BF16 *)weights.cudaData)) {
+                    wgmmaGroups.data(), groupCount, qPerGroup, tiles, (const BF16 *)weights.cudaData)) {
                 for (int first = 0; first < count; first += batch::kLocalTopKLimit) {
                     const int n = std::min(batch::kLocalTopKLimit, count - first);
                     batch::LocalTopKBatch sel{};
