@@ -19,7 +19,9 @@ MLP overlap 当前限定无 bias、FP16 activation/residual、FP8 E4M3 Marlin �
 
 SM75/80/86/89 的大 prefill 可将 Marlin 布局的 128×128 分块 FP8 权重反量化到已有工作区，以 cuBLAS 执行 FP16 累加。该路径沿用 `FASTLLM_CUDA_FP8_PREFILL_CUBLAS` 和工作区容量限制。NVFP4 的这条 cuBLAS 路径仅在 SM75 启用。
 
-SM80/86 的 2–3 token 宽扩展矩阵采用 Marlin 布局多行 GEMV：`N>=16384, K>=4096, K<=N/2`。单 token GEMV 保持原实现，其他小 batch 和中间尺寸继续使用 Marlin GEMM。没有新增 GEMV 行数环境开关。
+SM80/86 的 Marlin 布局在 2–3 行且 `N>=16384, K>=4096, K<=N/2` 时使用多行 GEMV。
+
+逐输出通道缩放的 FP8 权重采用行主序。SM8x 在 16–31 行时，对 `K>=1024`、`K` 为 16 的倍数且 `N>=128` 的对齐矩阵使用分块反量化和 cuBLAS FP32 累加。各行共用当前权重分块，暂存按 32 MiB 切分，至少容纳一行权重。
 
 ## 回归测试
 

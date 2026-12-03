@@ -2250,15 +2250,19 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
     }
 
     float *cudaScales = (float*)weight.extraCudaData[0];
-    // Above one eight-row GEMV tile, share a staged weight panel across rows.
-    const bool voltaRowGemm = n > 8 && m >= 1024 && m % 16 == 0 && k >= 128 &&
-        weight.blockK == 1 && weight.blockM == m &&
-        reinterpret_cast<uintptr_t>(weight.cudaData) % alignof(uint32_t) == 0 &&
-        FastllmCudaRuntimeArch() == 70;
-    const bool voltaBlockGemm = n > 8 && n <= 128 && m > 0 && m % 128 == 0 &&
-        weight.blockM == 128 && weight.blockK == 128 && uintptr_t(weight.cudaData) % alignof(uint32_t) == 0 &&
-        FastllmCudaRuntimeArch() == 70;
-    if (n >= 32 || voltaRowGemm || voltaBlockGemm) {
+    // A TP input shard may retain the full weight's per-row scale block.
+    const bool rowPanelShape = weight.blockK == 1 && weight.blockM >= m &&
+        m >= 1024 && m % 16 == 0 && k >= 128;
+    const bool blockPanelShape = weight.blockK == 128 && weight.blockM == 128 &&
+        n <= 128 && m > 0 && m % 128 == 0;
+    const int panelArch = n > 8 && (rowPanelShape || blockPanelShape) &&
+        uintptr_t(weight.cudaData) % alignof(uint32_t) == 0 ? FastllmCudaRuntimeArch() : 0;
+    // Two eight-row GEMV tiles amortize unpacking on SM8x.
+    const bool rowGemm = rowPanelShape && ((panelArch == 70 && weight.blockM == m) ||
+        (panelArch >= 80 && panelArch < 90 && n >= 16 && n < 32));
+    const bool voltaBlockGemm = blockPanelShape && panelArch == 70;
+    const bool scaledHalfPanel = rowGemm || voltaBlockGemm;
+    if (n >= 32 || scaledHalfPanel) {
         auto fastllmCublasHandle = getFastllmCublasHandle();
 
         size_t wsBytes = 0;
@@ -2286,7 +2290,6 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
         const int maxRowsPerChunk = rows == k ? k : rows / rowAlignment * rowAlignment;
         int ms = (m - 1) / weight.blockM + 1;
 
-        const bool scaledHalfPanel = voltaRowGemm || voltaBlockGemm;
         for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
             int kc = std::min(maxRowsPerChunk, k - kOff);
             auto *codes = static_cast<uint8_t *>(weight.cudaData) + size_t(kOff) * m;
@@ -2294,7 +2297,7 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
                 FastllmUnpackScaledFp8Half<true><<<kc, 256>>>(
                     reinterpret_cast<const uint32_t *>(codes), cudaScales + size_t(kOff / 128) * ms,
                     reinterpret_cast<FastllmHalf4 *>(cudaFp16Weight), m / 4);
-            } else if (voltaRowGemm) {
+            } else if (rowGemm) {
                 FastllmUnpackScaledFp8Half<false><<<kc, 256>>>(
                     reinterpret_cast<const uint32_t *>(codes), cudaScales + kOff,
                     reinterpret_cast<FastllmHalf4 *>(cudaFp16Weight), m / 4);
@@ -2312,9 +2315,8 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
                 throw("cublas error");
             }
         }
-        if (bias.dims.size() > 0) {
-            half *cudaBiasDataFp16 = (half*)weight.extraCudaHalfData[0];
-            FastllmCudaBiasKernel <<< n, 256 >>> (cudaOutput, cudaBiasDataFp16, k);
+        if (cudaBiasData != nullptr) {
+            FastllmCudaBiasKernel<<<n, 256>>>(cudaOutput, cudaBiasData, k);
         }
 
         FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
