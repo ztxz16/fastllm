@@ -172,6 +172,11 @@ int main() {
                                {"function", {{"name", "lookup"}, {"parameters", {{"type", "object"}}}}}}})}};
                     body[api == Api::Responses ? "input" : "messages"] =
                         Json::array({{{"role", "user"}, {"content", "Call lookup."}}});
+                    body["tools"][0]["function"]["parameters"]["properties"] = Json::parse(R"({
+                        "flag":{"type":"boolean"}, "enabled":{"type":["boolean","null"]},
+                        "bad":{"type":"boolean"}, "source":{"type":"string"}, "count":{"type":"integer"},
+                        "ambiguous":{"type":["boolean","string"]}
+                    })");
                     auto request = parseRequest(api, body, options, Json::object());
                     auto client = std::make_shared<Client>();
                     std::string wire;
@@ -190,10 +195,16 @@ int main() {
                         Output output(request, client, 10, false);
                         Json expected = {{"value", format == "xml" ? decoded : xmlValue + "<function=literal>"}};
                         std::string generatedCall;
-                        if (format == "xml")
+                        if (format == "xml") {
+                            expected.update(Json{{"flag", false}, {"enabled", true}, {"bad", "maybe"},
+                                                 {"source", "False"}, {"count", 3}, {"ambiguous", "False"}});
                             generatedCall = "<tool_call><function=lookup><parameter=value>" + xmlValue +
-                                            "</parameter></function></tool_call>";
-                        else if (format == "dsml")
+                                            "</parameter><parameter=flag>False</parameter>"
+                                            "<parameter=enabled> \nTrUe\t</parameter><parameter=bad>maybe</parameter>"
+                                            "<parameter=source>False</parameter><parameter=count>3</parameter>"
+                                            "<parameter=ambiguous>False</parameter>"
+                                            "</function></tool_call>";
+                        } else if (format == "dsml")
                             generatedCall = "<｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\"><｜DSML｜ parameter "
                                             "name=\"value\" string=\"true\">" + expected.at("value").get<std::string>() +
                                             "</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
