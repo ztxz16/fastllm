@@ -282,6 +282,19 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [PD-41](#pd-41) | 普通 TP 副本 KV 容量、准入与释放统一管理 | 待实现（C++ 副本预算/整组协调；CUDA C++ 完成同步） | 未验证 | 未验收 | 统一容量与请求记账，补整组分配失败回滚、释放确认及状态分歧拒绝；按普通 DP×TP、push/pull 分别验收 |
 | [PD-42](#pd-42) | Router 请求模型名 HTTP 入口校验 | 已实现（Python 接口字段校验及错误响应） | 已通过（2026-12-01 代理本地 HTTP 适配回归 40/40，退出码 0；分词/生成/重试预算为替身） | 验收成功 | 本项仅验收入口模型字段及响应，不扩大为 C++ 路由、GPU 模型生成或多模型支持 |
 
+### TP
+
+<a id="tp-checklist"></a>
+
+详细范围见 [TP 功能实现清单](../docs/tp/IMPLEMENTATION_CHECKLIST.md)。
+本节维护当前状态；本次仅记录需求，不代表运行时代码已实现或通过验收。
+
+| 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
+| --- | --- | --- | --- | --- | --- |
+| <a id="tp-01"></a>[TP-01](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-01) | Embedding 词表分片、查表与合并 | 待实现 | 待验证 | 未验收 | 明确模型、后端和布局；实现局部查表/填零及 AllReduce SUM |
+| <a id="tp-02"></a>[TP-02](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-02) | 分片 Embedding 正式生成与 Graph 兼容 | 待实现 | 待验证 | 未验收 | TP-01 接入后，按后端对照完整词表路径验证生成与生命周期 |
+| <a id="tp-03"></a>[TP-03](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-03) | 分片 Embedding 显存与性能 | 待测量 | 待验证 | 未验收 | 功能通过后，对比显存、查表加通信及端到端性能 |
+
 ### Attention DP/EP
 
 <a id="attention-dp-ep-checklist"></a>
