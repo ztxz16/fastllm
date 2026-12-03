@@ -28,7 +28,7 @@ bool NaiveN05FlashModel::DeviceContinuationEnabled() const {
 int NaiveN05FlashModel::VerifiedDecodeWidth() const {
 #ifdef USE_CUDA
     if (DeviceContinuationEnabled() && tpServingState && !isIntermediateChunkedPrefill)
-        return draftTokens + 1;
+        return MaxDraftTokens() + 1;
 #endif
     return 0;
 }

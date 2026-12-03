@@ -1,4 +1,5 @@
 #pragma once
+#include <tuple>
 #include "models/naive_n05_flash.h"
 #include "utils/decode_graph.h"
 #include "utils/cuda_decode_sampling.h"
@@ -162,7 +163,14 @@ struct NaiveN05FlashModel::TPServingState {
     std::vector<size_t> bindingOrder;
     size_t boundRowsBeforeCompaction = 0;
     std::vector<int> batchBuckets;
-    std::map<std::pair<int, int>, std::shared_ptr<TPDecodeState>> graphs;
+    int maxTokenRows = 0;
+    std::map<std::tuple<int, int, int>, std::shared_ptr<TPDecodeState>> graphs;
+    std::shared_ptr<TPDecodeState> FindGraph(int batch, int capacity) const {
+        const auto it = graphs.lower_bound({batch, verifyWidth, capacity});
+        if (it == graphs.end() || std::get<0>(it->first) != batch || std::get<1>(it->first) != verifyWidth ||
+            (preparing && it->second->capacity != capacity)) return nullptr;
+        return it->second;
+    }
 };
 }
 #endif

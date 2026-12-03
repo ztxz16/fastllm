@@ -364,7 +364,7 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
             if (!state.transfer) {
                 state.transfer = std::make_unique<parallel::CudaRowTransfer>(state.runtime, state.rows);
                 if (state.servingPadded)
-                    state.transfer->ReserveFixed(tpServingState->batchBuckets.back() * std::max(1, tpServingState->verifyWidth), size_t(embed_dim) * 2);
+                    state.transfer->ReserveFixed(tpServingState->maxTokenRows, size_t(embed_dim) * 2);
             } else if (state.servingPadded && tpDecodeState->captured && !tpServingState->preparing)
                 state.transfer->ResetForReplay(state.rows);
             else state.transfer->Reset(state.rows);

@@ -1,3 +1,4 @@
+#include "models/naive_draft_width.h"
 #include "utils/decode_graph.h"
 #include "utils/persistent_worker_group.h"
 #undef NDEBUG
@@ -5,6 +6,17 @@
 
 int main() {
     using namespace fastllm;
+    NaiveDraftWidth policy;
+    int width = NaiveDraftWidth::narrow;
+    auto round = [&](int batch) { return width = policy.Next(width, batch); };
+    for (int i = 0; i < 7; ++i) assert(round(128) == 3);
+    assert(round(129) == 3); // Break the low-batch streak.
+    for (int i = 0; i < 7; ++i) assert(round(1) == 3);
+    assert(round(128) == 7);
+    assert(round(159) == 7);
+    assert(round(160) == 3);
+    assert(round(128) == 3);
+
     PersistentWorkerGroup workers;
     std::vector<int> keys{0, 1};
     std::vector<std::exception_ptr> errors(keys.size());

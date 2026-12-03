@@ -2,6 +2,7 @@
 #define FASTLLM_NAIVE_N05_FLASH_H
 
 #include "basellm.h"
+#include "models/naive_draft_width.h"
 #include "models/naive_indexer_compute.h"
 #include "models/naive_moe_dispatch.h"
 #include "parallel/model.h"
@@ -682,6 +683,11 @@ namespace fastllm {
         int draftExperts = 0, draftTopK = 0, draftExpertWidth = 0;
         float draftRouteScale = 1.0f;
         int draftLayers = 0, draftBlock = 0, draftTokens = 0;
+        bool adaptiveDraft = false;
+        NaiveDraftWidth draftWidthPolicy;
+        int MaxDraftTokens() const { return adaptiveDraft ? NaiveDraftWidth::wide : draftTokens; }
+        uint64_t adaptiveRound = 0;
+        void SelectDraftWidth(int batch);
         int draftHeads = 0, draftKvHeads = 0, draftHeadDim = 0, draftWindow = 0;
         float draftEps = 1e-5f, draftTheta = 10000;
         float draftConfidenceThreshold = 0.5f;

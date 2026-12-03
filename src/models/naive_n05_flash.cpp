@@ -3528,8 +3528,12 @@ void NaiveN05FlashModel::WarmUp() {
         if (kvMemConfig.enabled) InitSparseKv();
         else InitTensorParallelKVPool();
         if (!kvMemConfig.enabled) PrepareTensorParallelServing();
+        AssertInFastLLM(!adaptiveDraft || (CanRunSingleOwnerProposal() &&
+            tpServingState && tpServingState->sealed && DeviceContinuationEnabled()),
+            "Adaptive DSpark requires PD decode with attention DP, owner proposals and CUDA graphs.");
         return;
     }
+    AssertInFastLLM(!adaptiveDraft, "Adaptive DSpark requires attention DP.");
     // Ragged prefill warmup may leave large idle allocator blocks. Return only
     // those blocks before KVMem sizing; graph-pinned and busy workspaces stay.
     if (draftEnabled && prefillBatchPolicy.targetTokens > 0)

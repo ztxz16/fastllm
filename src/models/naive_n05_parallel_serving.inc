@@ -36,12 +36,9 @@ std::shared_ptr<NaiveN05FlashModel::TPDecodeState> NaiveN05FlashModel::SelectAtt
     // including the exact dense-to-sparse boundary and mixed-length batches.
     // Ordinary decode starts its sparse graph range at capacity 4096.
     const int minCapacity = !serving.verifyWidth && longest >= 2048 ? std::max(longest, 4096) : longest;
-    const auto found = serving.preparing
-        ? serving.graphs.find({shape.graphRows, serving.prepareCapacity})
-        : serving.graphs.lower_bound({shape.graphRows, minCapacity});
-    if (found == serving.graphs.end() || found->first.first != shape.graphRows || found->second->disabled ||
-        (!serving.preparing && !found->second->captured)) return nullptr;
-    return found->second;
+    auto graph = serving.FindGraph(shape.graphRows, serving.preparing ? serving.prepareCapacity : minCapacity);
+    if (!graph || graph->disabled || (!serving.preparing && !graph->captured)) return nullptr;
+    return graph;
 }
 #endif
 

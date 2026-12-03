@@ -1,3 +1,4 @@
+#include <chrono>
 #include "../devices/multicuda/naive-draft-state.h"
 namespace fastllm {
 using namespace naive_draft_detail;
@@ -912,7 +913,11 @@ void NaiveN05FlashModel::InitDraft() {
         AssertInFastLLM(layer >= 0 && layer < block_cnt, "DSpark target layer out of range.");
     draftTokens = draftBlock;
     if (const char *value = std::getenv("FASTLLM_DSPARK_TOKENS")) {
-        int requested = std::stoi(value);
+        adaptiveDraft = std::string(value) == "auto";
+#ifndef USE_CUDA
+        AssertInFastLLM(!adaptiveDraft, "Adaptive DSpark requires CUDA.");
+#endif
+        const int requested = adaptiveDraft ? NaiveDraftWidth::narrow : std::stoi(value);
         AssertInFastLLM(requested > 0 && requested <= draftBlock,
                         "Naive DSpark draft_tokens must be in [1, block_size].");
         draftTokens = requested;
@@ -921,6 +926,8 @@ void NaiveN05FlashModel::InitDraft() {
         draftConfidenceThreshold = std::stof(value);
     AssertInFastLLM(draftConfidenceThreshold >= 0 && draftConfidenceThreshold <= 1,
                     "Invalid DSpark confidence threshold.");
+    AssertInFastLLM(!adaptiveDraft || (draftBlock >= NaiveDraftWidth::wide && draftConfidenceThreshold == 0),
+                    "Adaptive DSpark needs a block of at least 7 and confidence threshold zero.");
     weight.embeddingNames.insert("dspark.markov_head.markov_w1.weight");
     for (auto name : {"dspark.fc.weight", "dspark.markov_head.markov_w2.weight",
                       "dspark.confidence_head.proj.weight", "dspark.layers.*.self_attn.*_proj.weight",
@@ -3860,6 +3867,7 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
     // Requests drain one token per scheduler turn but accept different amounts
     // per round. Allow one batch worth of bounded lookahead to absorb that
     // skew, while retaining the existing two-round limit for small batches.
+    if (needRound && adaptiveDraft) SelectDraftWidth(batch);
     const size_t pendingLimit = (size_t)draftTokens * std::max(2, batch);
     if (needRound && tpDevices.size() > 1 && draftConfidenceThreshold == 0) {
         for (int i = 0; i < batch; ++i) {
@@ -4314,6 +4322,14 @@ std::vector<int> NaiveN05FlashModel::CollectDraftBatch(SubmittedDraftBatch &stat
         }
         result[i] = token;
         offset += count;
+    }
+    if (adaptiveDraft && (++adaptiveRound % 128 == 0 || adaptiveRound == 1)) {
+        int emitted = 0;
+        for (const auto &r : rounds) emitted += r->context.committed - r->oldLength;
+        const auto wallMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        printf("[DSpark round] unix_ms=%lld round=%llu width=%d batch=%zu verify_rows=%d emitted=%d\n",
+               (long long)wallMs, (unsigned long long)adaptiveRound, draftTokens, rounds.size(), offset, emitted);
     }
     return result;
 }

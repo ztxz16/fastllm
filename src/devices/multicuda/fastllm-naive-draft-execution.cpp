@@ -829,11 +829,9 @@ void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::uniqu
     const auto shape = DecodeGraphBatch::Select(requiredOwners * ranks, tpServingState->batchBuckets);
     if (!shape) return;
     if (shape.graphRows != originalSlots || requiredLength > graph->capacity) {
-        const auto &graphs = tpServingState->graphs;
-        auto g = graphs.lower_bound({shape.graphRows, requiredLength});
-        if (g == graphs.end() || g->first.first != shape.graphRows || !g->second ||
-            !bindingGraph->SharesServingBindings(*g->second)) return;
-        graph = g->second;
+        auto next = tpServingState->FindGraph(shape.graphRows, requiredLength);
+        if (!next || !bindingGraph->SharesServingBindings(*next)) return;
+        graph = next;
     }
     const int slots = graph->rows / width;
     const bool resized = slots != originalSlots;
@@ -1187,7 +1185,8 @@ bool NaiveN05FlashModel::AdoptContinuedVerification(const std::vector<std::uniqu
         queuedVerification.reset();
         return false;
     };
-    if (frame->rows.size() < rounds.size() || caches.size() != rounds.size() ||
+    if (frame->graph->sequenceRows.empty() || frame->graph->sequenceRows.front() != draftTokens + 1 ||
+        frame->rows.size() < rounds.size() || caches.size() != rounds.size() ||
         (!attentionParallel->servingPlan.valid && !frame->privateLayout) ||
         attentionParallel->servingPlan.graph.lock() != frame->bindingGraph) return discard();
     std::unordered_map<const Data *, int> byKey;
@@ -2263,6 +2262,24 @@ bool NaiveN05FlashModel::RunDraftBatch(const std::vector<int> &anchors,
 #endif
     const auto run = headShards ? &NaiveN05FlashModel::RunLayerDraftBatch : DraftOps().body;
     return (this->*run)(anchors, contexts, normalized, reserveRows, headShards, headCall);
+}
+
+void NaiveN05FlashModel::SelectDraftWidth(int batch) {
+#ifdef USE_CUDA
+    if (preparingGraphs || pdPrefillOnly || !tpServingState || !tpServingState->sealed) return;
+    const int next = draftWidthPolicy.Next(draftTokens, batch);
+    if (next == draftTokens) return;
+    // A queued target is speculative and has not committed KV. Finish its reads,
+    // then discard its private row layout and any width-dependent proposal preview.
+    DrainContinuedVerification();
+    JoinDraftLookahead();
+    attentionParallel->servingPlan.valid = false;
+    tpServingState->verifyWidth = next + 1;
+    printf("[DSpark switch] round=%llu batch=%d from=%d to=%d\n",
+           (unsigned long long)adaptiveRound, batch, draftTokens, next);
+    fflush(stdout);
+    draftTokens = next;
+#endif
 }
 
 bool NaiveN05FlashModel::CanRunSingleOwnerProposal() const {
@@ -3790,7 +3807,16 @@ bool NaiveN05FlashModel::TryDraftHeadProposal(DraftRound &round) {
 
 void NaiveN05FlashModel::PrepareDraftServingMemory(bool history) {
 #ifdef USE_CUDA
-    if (draftEnabled && PrepareDraftTP()) (this->*DraftOps().warm)(history);
+    if (!draftEnabled || !PrepareDraftTP()) return;
+    if (adaptiveDraft && !pdPrefillOnly) {
+        // Grow shared arenas before capturing either sampler. The backbone block
+        // is identical at both widths, while the sampler graph key includes steps.
+        draftTokens = NaiveDraftWidth::wide;
+        (this->*DraftOps().warm)(history);
+        SetIdleDraftContexts({});
+        draftTokens = NaiveDraftWidth::narrow;
+    }
+    (this->*DraftOps().warm)(history);
 #endif
 }
 

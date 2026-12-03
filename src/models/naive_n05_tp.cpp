@@ -554,7 +554,7 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
         embed_dim, num_experts, num_experts_per_tok, dataType == BFLOAT16 && moeAtype == BFLOAT16 &&
         attentionDP == 1 && ResidentMoePlacement(),
         maxBatch, norm_topk_prob && routed_scaling_factor == 1.0f,
-        draftEnabled && std::min(draftTokens, draftBlock) == 7, tpWorkers, tpMoePreparationFailed, tpEp8MegaState);
+        draftEnabled && std::min(MaxDraftTokens(), draftBlock) == NaiveDraftWidth::wide, tpWorkers, tpMoePreparationFailed, tpEp8MegaState);
     // Parents retain only names/shapes and ownership of their metadata views.
     // Retire CPU payload/scales after every local source has been consumed.
     size_t sourceBytes = 0, sourcePointers = 0;
@@ -764,7 +764,7 @@ void NaiveN05FlashModel::PrepareTensorParallelMemory() {
     const int batch = maxBatch > 0 ? maxBatch : (tpDevices.size() == 1 ? 1 : 512);
     const int contextLimit = contextPlan.effectiveLength > 0 ? std::min(max_positions, contextPlan.effectiveLength) : max_positions;
     const int chunk = std::max(1, std::min(contextLimit, GetChunkedPrefillSize()));
-    const int verifyRows = std::max(1, draftTokens + 1);
+    const int verifyRows = std::max(1, MaxDraftTokens() + 1);
     const bool history = saveHistoryChat;
     saveHistoryChat = false;
     struct Restore { bool &value; bool saved; ~Restore() { value = saved; } } restore{saveHistoryChat, history};
@@ -1122,7 +1122,8 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
     const int maxRequests = maxBatch > 0 ? maxBatch : 256;
     serving->verifyWidth = draftEnabled ? std::min(draftTokens, draftBlock) + 1 : 0;
     if (draftEnabled && (serving->verifyWidth < 2 || serving->verifyWidth > 8)) return;
-    const int stride = std::max(1, serving->verifyWidth);
+    const int baseWidth = serving->verifyWidth;
+    const int stride = adaptiveDraft ? NaiveDraftWidth::wide + 1 : std::max(1, baseWidth);
     const int64_t tokenBudget = tokensLimit > 0 ? tokensLimit : (int64_t)maxRequests * 16384;
     serving->batchBuckets = LocalServingGraphBuckets(maxRequests);
     if (serving->batchBuckets.empty() || (int64_t)serving->batchBuckets.back() * attentionDP * stride > INT_MAX) return;
@@ -1184,20 +1185,30 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
     // The shared arenas below use one-dimensional Data shapes with int extents.
     if (scoreElements > INT_MAX || (draftEnabled && (int64_t)maxRows * stride * embed_dim > INT_MAX) ||
         (indexerContextSharding && (int64_t)maxLocalRows * stride * attentionRanks * indexTopK * 2 > INT_MAX)) return;
-    for (int rows : batches) {
+    // A legal low batch can be concentrated on one owner. Include the bucket
+    // that rounds up its peak, bounded by the real per-owner KV slot limit.
+    std::vector<std::pair<int, int>> widths{{baseWidth, maxRows}};
+    if (adaptiveDraft) {
+        const int peakRows = std::min<int64_t>(maxRows, int64_t(NaiveDraftWidth::narrowAt - 1) * attentionDP);
+        widths.emplace_back(NaiveDraftWidth::wide + 1, DecodeGraphBatch::Select(peakRows, serving->batchBuckets).graphRows);
+    }
+    for (const auto &[width, rowLimit] : widths) for (int rows : batches) {
+        if (rows > rowLimit) continue;
+        const int graphStride = std::max(1, width);
         for (int capacity : capacities) {
             auto state = std::make_shared<TPDecodeState>();
             state->devices = tpDevices;
-            state->rows = rows * stride;
+            state->rows = rows * graphStride;
+            serving->maxTokenRows = std::max(serving->maxTokenRows, state->rows);
             state->verifying = state->collectHidden = draftEnabled;
             state->dynamicCache = draftEnabled;
-            if (draftEnabled) state->sequenceRows.assign(rows, stride);
+            if (draftEnabled) state->sequenceRows.assign(rows, graphStride);
             state->capacity = capacity;
             state->ncclGeneration = serving->generation;
             state->selection.count = attentionParallel ? 0 : 1;
             state->selection.greedy = true;
             if (attentionParallel) state->sequenceCapacities.assign(rows, capacity);
-            serving->graphs.emplace(std::make_pair(rows, capacity), state);
+            serving->graphs.emplace(std::make_tuple(rows, width, capacity), state);
         }
     }
     // All graph variants alias one scratch sized for the largest shape;
@@ -1255,7 +1266,7 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
             r->features.verifying = r->features.collectHidden = draftEnabled;
             const int rows = entry.second->rows;
             // Both feature layouts share stable storage across serial graph replays.
-            const int localRequests = rows / stride / attentionDP;
+            const int localRequests = std::get<0>(entry.first) / attentionDP;
             if (localFeatures && useLocalFeatures(localRequests)) {
                 r->features.packedOutput = &packed;
             } else if (draftEnabled && rank == 0) for (size_t i = 0; i < draftTargetLayers.size(); ++i) {
@@ -1346,12 +1357,18 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
     std::vector<std::pair<Data, Data>> empty;
     // Warm all shapes before capturing any: growing a shared buffer after the
     // first capture would invalidate addresses retained by earlier graphs.
-    for (int pass = 0; pass < 2; ++pass) {
-        serving->capturing = pass != 0;
+    const int capturePass = adaptiveDraft ? 2 : 1;
+    // The largest token graph and the largest request graph can be different.
+    // Record warmed communication addresses again once both have grown their arenas.
+    for (int pass = 0; pass <= capturePass; ++pass) {
+        serving->capturing = pass == capturePass;
+        // Visit large batches first, then widths and capacities in ascending order.
         for (int rows : batches)
-        for (auto &entry : serving->graphs) {
-            if (entry.first.first != rows) continue;
-            auto &state = *entry.second;
+        for (auto it = serving->graphs.lower_bound({rows, 0, 0});
+             it != serving->graphs.end() && std::get<0>(it->first) == rows; ++it) {
+            serving->verifyWidth = std::get<1>(it->first);
+            const int stride = std::max(1, serving->verifyWidth);
+            auto &state = *it->second;
             serving->prepareCapacity = state.capacity;
             for (auto &pair : roots) for (Data *root : {&pair.first, &pair.second}) {
                 root->dims[1] = 2;
@@ -1373,6 +1390,7 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
             ForwardTensorParallel(ids, positions, empty, config, draftEnabled ? &features : nullptr, &selection, &batch);
         }
     }
+    serving->verifyWidth = baseWidth;
     serving->preparing = false;
     serving->sealed = true;
     serving->cacheEpoch = UINT64_MAX;
@@ -1387,6 +1405,8 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
         state.active = false;
         if (state.captured && !state.disabled) ++captured;
     }
+    AssertInFastLLM(!adaptiveDraft || captured == serving->graphs.size(),
+        "Adaptive DSpark could not capture every requested verification graph.");
     if (captured && draftEnabled && block_cnt <= 64 && window == 128) {
         uint64_t slidingMask = 0;
         for (int layer = 0; layer < block_cnt; ++layer) if (slidingLayers[layer]) slidingMask |= uint64_t(1) << layer;
@@ -1583,10 +1603,8 @@ struct NaiveN05FlashModel::TargetDecodePipeline : basellm::DecodePipeline {
                 longest = std::max(longest, next);
                 boundary |= model.saveHistoryChat && next % GetPageLen() == 0;
             }
-            auto found = serving->graphs.lower_bound({previous->rows, longest});
-            if (found == serving->graphs.end() || found->first.first != previous->rows) return false;
-            graph = found->second;
-            if (!graph->captured || graph->disabled) return false;
+            graph = serving->FindGraph(previous->rows, longest);
+            if (!graph || !graph->captured || graph->disabled) return false;
             boundary |= graph != previous;
         }
         for (const auto &rank : graph->ranks)
@@ -1940,10 +1958,8 @@ bool NaiveN05FlashModel::PrepareTensorParallelServingDecode(const Data &inputIds
     }
     const auto shape = DecodeGraphBatch::Select(rows, serving.batchBuckets);
     if (!shape) return false;
-    auto found = serving.graphs.lower_bound({shape.graphRows, minCapacity});
-    if (found == serving.graphs.end() || found->first.first != shape.graphRows || found->second->disabled ||
-        (!serving.preparing && (!serving.sealed || !found->second->captured))) return false;
-    auto state = found->second;
+    auto state = serving.FindGraph(shape.graphRows, minCapacity);
+    if (!state || state->disabled || (!serving.preparing && (!serving.sealed || !state->captured))) return false;
     // Optional greedy composition may fail independently of the logits graph.
     // Agree on fallback before any rank updates inputs or writes a KV entry.
     if (!attentionParallel && !serving.preparing && selection.count &&
