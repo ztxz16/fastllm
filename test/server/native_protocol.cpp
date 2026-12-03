@@ -104,10 +104,46 @@ static void testLiveArguments() {
     }
 }
 
+static void testAnthropicSystem() {
+    Options opt;
+    const Json user = {{"role", "user"}, {"content", "question"}};
+    const Json inlineSystem = {{"role", "system"}, {"content", "later"}};
+    const Json history = Json::array({user, inlineSystem});
+    Json body = {{"messages", history}};
+    auto messages = [&] { return parseRequest(Api::Messages, body, opt, Json::object()).vars.at("messages"); };
+    auto block = [](const std::string &text) { return Json{{"type", "text"}, {"text", text}}; };
+    auto header = block("x-anthropic-billing-header: cc_version=fixture; cch=123");
+    auto cached = block("first\nline");
+    cached["cache_control"] = {{"type", "ephemeral"}};
+    body["system"] = Json::array({header, cached, block(""), block(" second")});
+    const auto multi = messages();
+    body["system"] = "first\nline\n second";
+    expect(multi == messages() && multi.size() == 3 && multi[0].at("content") == body["system"] &&
+           multi[1] == user && multi[2] == inlineSystem, "Anthropic system block boundaries and inline order");
+    for (const auto &empty : {Json(nullptr), Json(" \t"), Json::array(), Json::array({header, block("")})}) {
+        body["system"] = empty;
+        expect(messages() == history, "empty Anthropic system created a role");
+    }
+    const auto literal = header.at("text").get<std::string>() + "\nkeep this instruction";
+    body["system"] = Json::array({block(literal)});
+    expect(messages()[0].at("content") == literal, "multiline system instruction lost");
+    body["system"] = header.at("text");
+    expect(messages()[0].at("content") == body["system"], "literal system string lost");
+    body["system"] = Json::array({header, cached});
+    expect(parseRequest(Api::Chat, body, opt, Json::object()).vars.at("messages")[0].at("content") ==
+           body["system"], "OpenAI system content changed");
+    body["input"] = history;
+    expect(parseRequest(Api::Responses, body, opt, Json::object()).vars.at("messages")[0].at("content") ==
+           body["system"], "Responses system content changed");
+    body["system"] = Json::array({cached, {{"type", "image_url"}, {"image_url", {{"url", "fixture.png"}}}}});
+    expect(messages()[0].at("content") == body["system"], "multimodal system blocks lost");
+}
+
 int main() {
     try {
         testDeploymentOptions();
         testLiveArguments();
+        testAnthropicSystem();
         auto defaults = options({"fastllm-server", "model"});
         expect(defaults.tokenizerCacheMiB == 256 && defaults.requestTimeoutSeconds == 3600 &&
                defaults.queue == 256 && defaults.port == 8080, "standalone defaults");

@@ -39,6 +39,28 @@ Json contentParts(const Json &parts) {
     }
     return out;
 }
+Json anthropicSystem(Json parts) {
+    if (!parts.is_array()) {
+        if (parts.is_string() &&
+            parts.get_ref<const std::string &>().find_first_not_of(" \t\r\n\f\v") == std::string::npos)
+            return nullptr;
+        return parts;
+    }
+    std::string system;
+    for (const auto &part : parts) {
+        if (part.at("type") != "text")
+            return parts; // Preserve the existing multimodal extension.
+        const auto &text = part.at("text").get_ref<const std::string &>();
+        // Claude Code sends per-request billing metadata as a separate text block.
+        if (text.empty() || (text.rfind("x-anthropic-billing-header:", 0) == 0 &&
+                             text.find_first_of("\r\n") == std::string::npos))
+            continue;
+        if (!system.empty())
+            system += '\n';
+        system += text;
+    }
+    return system.empty() ? Json(nullptr) : Json(std::move(system));
+}
 size_t utf8End(const std::string &s) {
     if (s.empty())
         return 0;
@@ -126,8 +148,13 @@ Request parseRequest(Api api, const Json &j, const Options &opt, const Json &def
         if (stop.empty())
             throw Error(400, "Empty stop string");
     Json msgs = Json::array();
-    if (j.contains("system"))
-        msgs.push_back({{"role", "system"}, {"content", contentParts(j.at("system"))}});
+    if (j.contains("system")) {
+        auto system = contentParts(j.at("system"));
+        if (api == Api::Messages)
+            system = anthropicSystem(std::move(system));
+        if (api != Api::Messages || !system.is_null())
+            msgs.push_back({{"role", "system"}, {"content", std::move(system)}});
+    }
     if (j.contains("instructions"))
         msgs.push_back({{"role", "system"}, {"content", j.at("instructions")}});
     auto input = api == Api::Responses ? j.at("input") : j.at("messages");
