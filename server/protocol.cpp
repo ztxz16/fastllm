@@ -216,6 +216,16 @@ Request parseRequest(Api api, const Json &j, const Options &opt, const Json &def
         r.vars["enable_thinking"] = j.at("thinking").value("type", "enabled") != "disabled";
     if (j.contains("reasoning_effort"))
         r.vars["reasoning_effort"] = j.at("reasoning_effort");
+    if (api == Api::Messages && j.contains("output_config") && !j.at("output_config").is_null()) {
+        const auto &config = j.at("output_config");
+        if (!config.is_object())
+            throw Error(400, "output_config must be an object");
+        if (config.contains("effort") && !config.at("effort").is_null()) {
+            if (!config.at("effort").is_string())
+                throw Error(400, "output_config.effort must be a string");
+            r.vars["reasoning_effort"] = config.at("effort");
+        }
+    }
     auto choice = j.value("tool_choice", Json("auto"));
     if (choice.is_object() && choice.value("type", "") == "auto")
         choice = "auto";

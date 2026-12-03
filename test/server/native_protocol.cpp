@@ -183,6 +183,14 @@ int main() {
         Options opt;
         opt.name = "fixture";
         Json msg = {{"role", "user"}, {"content", "Call lookup."}};
+        Json adaptive = {{"messages", Json::array({msg})}, {"thinking", {{"type", "adaptive"}}},
+                         {"output_config", {{"effort", "high"}}}};
+        const auto promptVars = parseRequest(Api::Messages, adaptive, opt, Json::object()).vars;
+        expect(promptVars.at("reasoning_effort") == "high" && promptVars.at("enable_thinking") == true,
+               "Anthropic output_config.effort must reach the generation template");
+        adaptive.erase("output_config");
+        expect(!parseRequest(Api::Messages, adaptive, opt, Json::object()).vars.contains("reasoning_effort"),
+               "omitted effort must preserve the model default");
         Json call = {{"name", "lookup"}, {"arguments", Json::object()}};
         Json body = {{"messages", Json::array({msg})},
                      {"tools", Json::array({{{"type", "function"}, {"function", {{"name", "lookup"}}}}})}};
