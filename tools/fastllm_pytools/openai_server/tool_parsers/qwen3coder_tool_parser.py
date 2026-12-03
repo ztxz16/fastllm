@@ -18,7 +18,7 @@ from ..protocal.openai_protocol import (
     FunctionCall,
     ToolCall,
 )
-from ..tool_schema import convert_text_value, get_value
+from ..tool_schema import convert_text_value, decode_xml_parameter, get_value
 
 
 logger = logging.getLogger(__name__)
@@ -213,7 +213,7 @@ class Qwen3CoderToolParser(ToolParser):
             text[value_start:value_end])
         return (
             name,
-            raw_value,
+            decode_xml_parameter(raw_value),
             value_end + len(self.parameter_end_token),
         )
 

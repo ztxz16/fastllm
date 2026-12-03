@@ -11,6 +11,8 @@ bool FastllmCudaTryNaiveIndexerAttention(const FastllmNaivePrefillAttentionItem 
     const fastllm::Data &sink, int heads, int kvHeads, int dim, int valueDim, const fastllm::Data &scratch);
 void FastllmCudaNaiveBatchIndexerAttention(const std::vector<FastllmNaivePrefillAttentionItem> &items,
     const fastllm::Data &sink, int heads, int kvHeads, int dim, int valueDim, const fastllm::Data &scratch);
+bool FastllmCudaTrySm90FlashDsaPrefill(const std::vector<FastllmNaivePrefillAttentionItem> &items,
+    const fastllm::Data &sink, int heads, int kvHeads, int dim, int valueDim);
 
 // The paired model path lends its private index buffer. If fused attention
 // declines the score matrix, normal ordered TopK and attention are executed.

@@ -27,6 +27,15 @@ class Output {
     void closeBlock();
     Json envelope(const std::string &status) const;
     void openBlock(const std::string &type);
+    // Off also covers wire formats whose arguments are buffered as a unit.
+    enum class XmlPhase { Off, Function, Parameter, String, Typed, Closed };
+    XmlPhase xmlPhase = XmlPhase::Off;
+    size_t xmlCursor = 0, xmlScan = 0;
+    std::string activeTool, activeId, streamedArgs;
+    void streamXml();
+    bool typedParameter(const std::string &name, const std::string &key) const;
+    void beginTool(const std::string &name);
+    void toolDelta(const std::string &fragment);
     void toolCall();
     void emitTool(const std::string &name, const Json &args);
     void drain(bool final);

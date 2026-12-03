@@ -3238,6 +3238,9 @@ class FastLLmCompletion:
           template_kwargs = self._resolve_chat_template_kwargs(
               reasoning_request, self._resolve_qwen3_5_reasoning_effort(reasoning_request),
               self._resolve_glm5_next_reasoning_effort(reasoning_request), enable_thinking)
+          if reasoning_request.reasoning_effort is not None:
+              template_kwargs = dict(template_kwargs or {})
+              template_kwargs.setdefault("reasoning_effort", reasoning_request.reasoning_effort)
       except ValueError as error:
           self._cleanup_temp_paths(media.temp_paths)
           return self.create_error_response(str(error))

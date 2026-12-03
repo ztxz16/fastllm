@@ -207,6 +207,16 @@ class Qwen3CoderToolParserTest(unittest.TestCase):
             "content": "int main() {}",
         })
 
+    def test_entity_decoding_precedes_argument_type_conversion(self):
+        output = ('<tool_call><function=todowrite><parameter=todos>'
+                  '[{&quot;cmd&quot;:&quot;a &amp;&amp; b &amp;amp; &notReady &#x1F98A;&quot;}]'
+                  '</parameter></function></tool_call>')
+        want = {"todos": [{"cmd": "a && b &amp; &notReady 🦊"}]}
+        parsed = Qwen3CoderToolParser(_DummyTokenizer()).extract_tool_calls(output, _todo_request(stream=False))
+        self.assertEqual(json.loads(parsed.tool_calls[0].function.arguments), want)
+        _, args = _collect_arguments(list(output), request=_todo_request())
+        self.assertEqual(json.loads(args), want)
+
     def test_array_parameter_non_streaming(self):
         todos = [{"content": "inspect request", "status": "pending"}]
         parser = Qwen3CoderToolParser(_DummyTokenizer())

@@ -217,9 +217,11 @@ public:
                 for (int c = 0; c < 256; ++c) canonical.Step(i, (unsigned char)c);
             std::map<std::vector<uint32_t>, int> masks;
             for (size_t i = 0; i < canonical.nodes.size(); ++i) {
-                const auto bits = canonical.Mask(i, false);
-                auto found = masks.emplace(*bits, masks.size());
-                if (found.second) program->masks.insert(program->masks.end(), bits->begin(), bits->end());
+                auto found = masks.emplace(canonical.BuildMask(i), masks.size());
+                if (found.second) {
+                    const auto &bits = found.first->first;
+                    program->masks.insert(program->masks.end(), bits.begin(), bits.end());
+                }
                 program->maskIds.push_back(found.first->second);
                 const auto &next = canonical.nodes[i].next;
                 program->transitions.insert(program->transitions.end(), next.begin(), next.end());
@@ -288,15 +290,32 @@ public:
         std::lock_guard<std::mutex> guard(mutex);
         if (!vocabulary || state < 0) throw std::logic_error("Invalid MiMo grammar state.");
         if (nodes.at(state).mask) return nodes[state].mask;
+        auto mask = std::make_shared<const std::vector<uint32_t>>(BuildMask(state));
+        if (std::any_of(mask->begin(), mask->end(), [](uint32_t word) { return word != 0; }))
+            nodes[state].mask = mask;
+        else if (requireToken)
+            throw std::runtime_error("MiMo grammar has no legal token; refusing unconstrained fallback.");
+        return mask;
+    }
+private:
+    std::vector<uint32_t> BuildMask(int state) {
+        // Compiled state IDs are canonical. Request state IDs depend on the
+        // order its speculative branches were explored.
+        if (compiledProgram) {
+            const auto &program = *compiledProgram->program;
+            const int canonical = compiledProgram->states.at(nodes[state].state.Key());
+            const size_t words = vocabulary->plainMask.size();
+            const auto first = program.masks.begin() + words * program.maskIds.at(canonical);
+            return {first, first + words};
+        }
         const auto &tokens = *vocabulary->tokens;
         const auto phase = nodes[state].state.phase;
         const bool freePhase = phase == Text || phase == Reasoning || phase == Value;
-        auto mask = std::make_shared<std::vector<uint32_t>>(vocabulary->plainMask.size(), 0);
-        if (freePhase) *mask = vocabulary->plainMask;
+        auto mask = freePhase ? vocabulary->plainMask : std::vector<uint32_t>(vocabulary->plainMask.size());
         auto allow = [&](int token, bool valid) {
             const auto bit = uint32_t(1) << (token % 32);
-            if (valid) (*mask)[token / 32] |= bit;
-            else (*mask)[token / 32] &= ~bit;
+            if (valid) mask[token / 32] |= bit;
+            else mask[token / 32] &= ~bit;
         };
         if (!PlainText(state)) {
             for (int c = 0; c < 256; ++c) {
@@ -320,9 +339,6 @@ public:
         // Stop tokens override their textual spelling, including empty entries.
         for (int token : stops) if (token >= 0 && token < (int)tokens.size())
             allow(token, EndAllowed(state));
-        if (requireToken && std::none_of(mask->begin(), mask->end(), [](uint32_t word) { return word != 0; }))
-            throw std::runtime_error("MiMo grammar has no legal token; refusing unconstrained fallback.");
-        nodes[state].mask = mask;
         return mask;
     }
 };

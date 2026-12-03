@@ -49,9 +49,65 @@ static void testDeploymentOptions() {
     throw std::runtime_error("invalid cache_workers accepted");
 }
 
+static void testLiveArguments() {
+    Options options;
+    options.name = "fixture";
+    Json body = {
+        {"stream", true},
+        {"messages", Json::array({{{"role", "user"}, {"content", "Write."}}})},
+        {"tools",
+         Json::array(
+             {{{"name", "Write"},
+               {"input_schema",
+                {{"type", "object"},
+                 {"properties", {{"content", {{"type", "string"}}}, {"meta", {{"type", "object"}}}}}}}}})}};
+    auto req = parseRequest(Api::Messages, body, options, Json::object());
+    auto client = std::make_shared<Client>();
+    std::string wire;
+    client->send = [&](Reply reply) { wire += reply.data; };
+    for (bool truncate : {false, true}) {
+        wire.clear();
+        Output out(req, client, 1, false);
+        std::string raw, expected;
+        out.append("<tool_call><function=Write><parameter=content>", 1, 0);
+        for (int i = 0; i < 32; ++i) {
+            const auto before = wire.size();
+            auto part = std::string(132, 'a') + "🦊&amp;&amp;&amp;lt;\n";
+            expected += std::string(132, 'a') + "🦊&&&lt;\n";
+            for (char c : part)
+                out.append(std::string(1, c), 1, 0);
+            expect(wire.substr(before).find("aaaa") != std::string::npos,
+                   "long string stopped producing argument data");
+        }
+        if (!truncate)
+            out.append("</parameter><parameter=meta>{}</parameter><parameter=meta>{&quot;cmd&quot;:&quot;a &amp; "
+                       "b&quot;}</parameter>"
+                       "</function></tool_call>",
+                       1, 0);
+        out.finish(truncate ? "length" : "stop");
+        for (size_t pos = 0; (pos = wire.find("data: ", pos)) != wire.npos;) {
+            pos += 6;
+            auto end = wire.find('\n', pos);
+            auto event = Json::parse(wire.substr(pos, end - pos));
+            pos = end;
+            if (event.value("type", "") == "content_block_delta")
+                raw += event.at("delta").at("partial_json").get<std::string>();
+            if (event.value("type", "") == "message_delta")
+                expect(event.at("delta").at("stop_reason") == (truncate ? "max_tokens" : "tool_use"),
+                       "wrong stop reason for streamed tool");
+        }
+        if (!truncate)
+            expect(Json::parse(raw) == Json{{"content", expected}, {"meta", {{"cmd", "a & b"}}}},
+                   "long argument lost, double decoded, or reordered");
+        else
+            expect(Json::parse(raw, nullptr, false).is_discarded(), "truncated tool was presented as executable");
+    }
+}
+
 int main() {
     try {
         testDeploymentOptions();
+        testLiveArguments();
         auto defaults = options({"fastllm-server", "model"});
         expect(defaults.tokenizerCacheMiB == 256 && defaults.requestTimeoutSeconds == 3600 &&
                defaults.queue == 256 && defaults.port == 8080, "standalone defaults");
@@ -89,16 +145,26 @@ int main() {
                         wire += reply.data;
                         finishes += reply.final;
                     };
-                    for (bool dsml : {false, true}) {
+                    const std::string xmlValue = "a &amp;&amp; b 2>&amp;1; &apos;&quot;&lt;T&gt; &#38; &#x1F98A; &ne; "
+                                                 "&amp;amp; &notReady &unknown; &#0; &#xD800;";
+                    const std::string decoded = "a && b 2>&1; '\"<T> & 🦊 ≠ &amp; &notReady &unknown; &#0; &#xD800;";
+                    for (const std::string format : {"json", "dsml", "xml"}) {
                         wire.clear();
                         finishes = 0;
                         Output output(request, client, 10, false);
-                        std::string emitted = "<think>考虑</"
-                                              "think>答🦊<tool_call>{\"name\":\"lookup\",\"arguments\":{"
-                                              "\"id\":3}}</tool_call>[STOP]hidden";
-                        if (dsml)
-                            emitted =
-                                R"(<think>考虑</think>答🦊<｜DSML｜ calls><｜DSML｜ invoke name="lookup"><｜DSML｜ parameter name="id" string="false">3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>[STOP]hidden)";
+                        Json expected = {{"value", format == "xml" ? decoded : xmlValue + "<function=literal>"}};
+                        std::string generatedCall;
+                        if (format == "xml")
+                            generatedCall = "<tool_call><function=lookup><parameter=value>" + xmlValue +
+                                            "</parameter></function></tool_call>";
+                        else if (format == "dsml")
+                            generatedCall = "<｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\"><｜DSML｜ parameter "
+                                            "name=\"value\" string=\"true\">" + expected.at("value").get<std::string>() +
+                                            "</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+                        else
+                            generatedCall = "<tool_call>" + Json{{"name", "lookup"}, {"arguments", expected}}.dump() +
+                                            "</tool_call>";
+                        std::string emitted = "<think>考虑</think>答🦊" + generatedCall + "[STOP]hidden";
                         bool stopped = false;
                         for (size_t i = 0; i < emitted.size() && !stopped; i += width)
                             stopped = output.append(emitted.substr(i, width), 1, 7);
@@ -125,8 +191,32 @@ int main() {
                             expect(usage.at("cache_read_input_tokens") == 7 && usage.at("input_tokens") == 3 &&
                                    usage.at("cache_creation_input_tokens") == 0, "incorrect prompt cache usage");
                         }
-                        if (!stream) {
+                        if (stream) {
+                            // Reassemble argument deltas, which may span multiple SSE events.
+                            std::string arguments;
+                            for (size_t pos = 0; (pos = wire.find("data: ", pos)) != wire.npos;) {
+                                pos += 6;
+                                const auto end = wire.find('\n', pos);
+                                auto event = Json::parse(wire.substr(pos, end - pos), nullptr, false);
+                                pos = end;
+                                if (event.is_discarded())
+                                    continue;
+                                if (api == Api::Chat && !event.at("choices").empty()) {
+                                    const auto &delta = event.at("choices").front().at("delta");
+                                    if (delta.contains("tool_calls"))
+                                        arguments += delta.at("tool_calls").front().at("function").value("arguments", "");
+                                } else if (api == Api::Messages && event.value("type", "") == "content_block_delta")
+                                    arguments += event.at("delta").value("partial_json", "");
+                                else if (api == Api::Responses && event.value("type", "") == "response.function_call_arguments.delta")
+                                    arguments += event.at("delta").get<std::string>();
+                            }
+                            expect(Json::parse(arguments) == expected, format + " streamed tool arguments");
+                        } else {
                             auto result = Json::parse(wire);
+                            auto args = api == Api::Messages ? result.at("content").back().at("input") :
+                                Json::parse((api == Api::Chat ? result.at("choices").front().at("message").at("tool_calls").front().at("function") :
+                                             result.at("output").back()).at("arguments").get<std::string>());
+                            expect(args == expected, format + " tool arguments");
                             if (api == Api::Chat) {
                                 auto choice = result.at("choices").at(0);
                                 expect(choice.at("finish_reason") == "tool_calls" &&
@@ -149,6 +239,14 @@ int main() {
         Options opt;
         opt.name = "fixture";
         Json msg = {{"role", "user"}, {"content", "Call lookup."}};
+        Json adaptive = {{"messages", Json::array({msg})}, {"thinking", {{"type", "adaptive"}}},
+                         {"output_config", {{"effort", "high"}}}};
+        const auto promptVars = parseRequest(Api::Messages, adaptive, opt, Json::object()).vars;
+        expect(promptVars.at("reasoning_effort") == "high" && promptVars.at("enable_thinking") == true,
+               "Anthropic output_config.effort must reach the generation template");
+        adaptive.erase("output_config");
+        expect(!parseRequest(Api::Messages, adaptive, opt, Json::object()).vars.contains("reasoning_effort"),
+               "omitted effort must preserve the model default");
         Json call = {{"name", "lookup"}, {"arguments", Json::object()}};
         Json body = {{"messages", Json::array({msg})},
                      {"tools", Json::array({{{"type", "function"}, {"function", {{"name", "lookup"}}}}})}};
@@ -165,7 +263,7 @@ int main() {
         body["messages"].push_back(assistant);
         auto history = parseRequest(Api::Chat, body, opt, Json::object());
         expect(history.vars.at("messages").back().at("content").is_null(), "tool history lost null content");
-        std::cout << "48 protocol, stop, tool, reasoning and split UTF-8 combinations passed\n";
+        std::cout << "72 protocol, stop, tool, reasoning and split UTF-8 combinations passed\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << "\n";
         return 1;

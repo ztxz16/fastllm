@@ -1,7 +1,10 @@
 #include "protocol.h"
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <string_view>
+#include <unicode/utf8.h>
 
 namespace serving {
 namespace {
@@ -45,6 +48,50 @@ size_t utf8End(const std::string &s) {
     unsigned c = uint8_t(s[i]);
     size_t width = c < 128 ? 1 : c < 224 ? 2 : c < 240 ? 3 : 4;
     return i + width > s.size() ? i : s.size();
+}
+
+// Tool parameters contain source code. Require the entire reference, including
+// its semicolon, so a raw address expression such as &notReady stays literal.
+std::string decodeXmlParameter(std::string_view value) {
+    static constexpr std::pair<std::string_view, std::string_view> names[] = {
+#include "utils/html_entities.inc"
+    };
+    std::string out;
+    size_t copied = 0;
+    for (auto amp = value.find('&'); amp != value.npos; amp = value.find('&', amp + 1)) {
+        auto end = value.find_first_of("&;", amp + 1);
+        if (end == value.npos)
+            break;
+        if (value[end] != ';' || end == amp + 1)
+            continue;
+        const auto entity = value.substr(amp + 1, end - amp);
+        if (entity.front() == '#') {
+            const bool hex = entity.size() > 2 && (entity[1] == 'x' || entity[1] == 'X');
+            const auto first = entity.data() + (hex ? 2 : 1);
+            const auto last = entity.data() + entity.size() - 1;
+            uint32_t code = 0;
+            const auto parsed = std::from_chars(first, last, code, hex ? 16 : 10);
+            if (parsed.ec != std::errc() || parsed.ptr != last || code == 0 ||
+                code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
+                continue;
+            uint8_t bytes[4];
+            int length = 0;
+            U8_APPEND_UNSAFE(bytes, length, code);
+            out.append(value.substr(copied, amp - copied));
+            out.append(reinterpret_cast<const char *>(bytes), length);
+        } else {
+            const auto it = std::lower_bound(std::begin(names), std::end(names), entity,
+                                             [](const auto &entry, auto key) { return entry.first < key; });
+            if (it == std::end(names) || it->first != entity)
+                continue;
+            out.append(value.substr(copied, amp - copied));
+            out.append(it->second);
+        }
+        copied = end + 1;
+        amp = end;
+    }
+    out.append(value.substr(copied));
+    return out;
 }
 } // namespace
 Request parseRequest(Api api, const Json &j, const Options &opt, const Json &defaults) {
@@ -169,6 +216,16 @@ Request parseRequest(Api api, const Json &j, const Options &opt, const Json &def
         r.vars["enable_thinking"] = j.at("thinking").value("type", "enabled") != "disabled";
     if (j.contains("reasoning_effort"))
         r.vars["reasoning_effort"] = j.at("reasoning_effort");
+    if (api == Api::Messages && j.contains("output_config") && !j.at("output_config").is_null()) {
+        const auto &config = j.at("output_config");
+        if (!config.is_object())
+            throw Error(400, "output_config must be an object");
+        if (config.contains("effort") && !config.at("effort").is_null()) {
+            if (!config.at("effort").is_string())
+                throw Error(400, "output_config.effort must be a string");
+            r.vars["reasoning_effort"] = config.at("effort");
+        }
+    }
     auto choice = j.value("tool_choice", Json("auto"));
     if (choice.is_object() && choice.value("type", "") == "auto")
         choice = "auto";
@@ -342,6 +399,113 @@ void Output::delta(const std::string &type, const std::string &value) {
                {"delta", value}});
     }
 }
+bool Output::typedParameter(const std::string &name, const std::string &key) const {
+    for (const auto &t : req.vars.at("tools")) {
+        const auto &f = t.at("function");
+        if (f.at("name") == name && f.contains("parameters")) {
+            const auto &params = f.at("parameters");
+            if (params.contains("properties") && params.at("properties").contains(key))
+                return params.at("properties").at(key).value("type", "string") != "string";
+        }
+    }
+    return false;
+}
+
+namespace {
+size_t partialSuffix(std::string_view text, std::string_view marker) {
+    for (auto n = std::min(text.size(), marker.size() - 1); n > 0; --n)
+        if (text.substr(text.size() - n) == marker.substr(0, n))
+            return n;
+    return 0;
+}
+
+// An unfinished named or numeric reference at a chunk boundary needs more bytes.
+size_t entityTail(std::string_view text) {
+    const auto amp = text.rfind('&');
+    if (amp == text.npos)
+        return 0;
+    auto name = text.substr(amp + 1);
+    if (!name.empty() && name.front() == '#') {
+        name.remove_prefix(1);
+        if (!name.empty() && (name.front() == 'x' || name.front() == 'X')) {
+            name.remove_prefix(1);
+            if (name.find_first_not_of("0123456789abcdefABCDEF") != name.npos)
+                return 0;
+        } else if (name.find_first_not_of("0123456789") != name.npos)
+            return 0;
+    } else if (name.size() > 31 || name.find_first_not_of(
+                   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") != name.npos)
+        return 0;
+    return text.size() - amp;
+}
+}
+
+void Output::streamXml() {
+    constexpr std::string_view function = "<function=", param = "<parameter=", endParam = "</parameter>";
+    while (xmlPhase != XmlPhase::Off && xmlPhase != XmlPhase::Closed) {
+        std::string_view rest(tool.data() + xmlCursor, tool.size() - xmlCursor);
+        if (xmlPhase == XmlPhase::Function || xmlPhase == XmlPhase::Parameter) {
+            const auto first = rest.find_first_not_of(" \t\r\n");
+            if (first == rest.npos) {
+                xmlCursor = tool.size();
+                return;
+            }
+            xmlCursor += first;
+            rest.remove_prefix(first);
+            const bool header = xmlPhase == XmlPhase::Function;
+            auto prefix = header ? function : param;
+            if (rest.substr(0, prefix.size()) != prefix.substr(0, rest.size())) {
+                // JSON calls and the XML closing function tag need no preview.
+                xmlPhase = header ? XmlPhase::Off : XmlPhase::Closed;
+                return;
+            }
+            const auto end = rest.find('>');
+            if (end == rest.npos)
+                return;
+            const std::string name(rest.substr(prefix.size(), end - prefix.size()));
+            xmlCursor += end + 1;
+            if (header) {
+                beginTool(name);
+                toolDelta("{");
+                xmlPhase = XmlPhase::Parameter;
+            } else {
+                const bool typed = typedParameter(activeTool, name);
+                toolDelta((streamedArgs.size() == 1 ? "" : ",") + Json(name).dump() + (typed ? ":" : ":\""));
+                xmlPhase = typed ? XmlPhase::Typed : XmlPhase::String;
+                xmlScan = xmlCursor;
+            }
+            continue;
+        }
+        const auto end = tool.find(endParam, xmlScan);
+        if (end == tool.npos && tool.size() < xmlScan + 128)
+            return; // Coalesce long values, without waiting for the whole parameter.
+        const bool complete = end != tool.npos;
+        auto safe = complete ? end : tool.size() - partialSuffix(rest, endParam);
+        xmlScan = safe;
+        if (xmlPhase == XmlPhase::Typed) {
+            if (!complete)
+                return;
+            auto value = decodeXmlParameter(rest.substr(0, safe - xmlCursor));
+            auto parsed = Json::parse(value, nullptr, false);
+            toolDelta((parsed.is_discarded() ? Json(value) : parsed).dump());
+        } else {
+            auto piece = rest.substr(0, safe - xmlCursor);
+            if (!complete)
+                piece.remove_suffix(entityTail(piece));
+            if (!piece.empty()) {
+                auto quoted = Json(decodeXmlParameter(piece)).dump();
+                toolDelta(quoted.substr(1, quoted.size() - 2));
+                xmlCursor += piece.size();
+            }
+            if (!complete)
+                return;
+            toolDelta("\"");
+        }
+        xmlCursor = end + endParam.size();
+        xmlPhase = XmlPhase::Parameter;
+    }
+}
+
 void Output::toolCall() {
     std::string name;
     Json args;
@@ -383,8 +547,8 @@ void Output::toolCall() {
         tool.clear();
         return;
     }
-    auto pos = tool.find("<function=");
-    if (pos != std::string::npos) {
+    auto pos = tool.find_first_not_of(" \t\r\n");
+    if (pos != std::string::npos && tool.compare(pos, 10, "<function=") == 0) {
         auto end = tool.find('>', pos + 10);
         if (end == std::string::npos)
             throw Error(500, "Malformed tool name");
@@ -396,18 +560,10 @@ void Output::toolCall() {
             end = tool.find("</parameter>", mid);
             if (mid == std::string::npos || end == std::string::npos)
                 throw Error(500, "Malformed tool parameter");
-            auto key = tool.substr(pos + 11, mid - pos - 11), value = tool.substr(mid + 1, end - mid - 1);
+            auto key = tool.substr(pos + 11, mid - pos - 11);
+            auto value = decodeXmlParameter(std::string_view(tool).substr(mid + 1, end - mid - 1));
             Json parsed = Json::parse(value, nullptr, false);
-            bool typed = false;
-            for (const auto &t : req.vars.at("tools")) {
-                const auto &f = t.at("function");
-                if (f.at("name") == name && f.contains("parameters")) {
-                    auto props = f.at("parameters").value("properties", Json::object());
-                    if (props.contains(key))
-                        typed = props.at(key).value("type", "string") != "string";
-                }
-            }
-            args[key] = typed && !parsed.is_discarded() ? parsed : Json(value);
+            args[key] = typedParameter(name, key) && !parsed.is_discarded() ? parsed : Json(value);
             end += 12;
         }
     } else {
@@ -418,40 +574,82 @@ void Output::toolCall() {
     emitTool(name, args);
     tool.clear();
 }
-void Output::emitTool(const std::string &name, const Json &args) {
+void Output::beginTool(const std::string &name) {
     start();
     closeBlock();
     ++block;
-    std::string callId = "call_" + req.id + "_" + std::to_string(calls.size()), arg = args.dump();
-    Json call = {{"id", callId}, {"type", "function"}, {"function", {{"name", name}, {"arguments", arg}}}};
-    calls.push_back(call);
+    activeTool = name;
+    activeId = "call_" + req.id + "_" + std::to_string(calls.size());
     if (req.api == Api::Chat) {
-        call["index"] = calls.size() - 1;
+        Json call = {{"index", calls.size()},
+                     {"id", activeId},
+                     {"type", "function"},
+                     {"function", {{"name", name}, {"arguments", ""}}}};
         auto obj = envelope("");
         obj["choices"] = Json::array(
             {{{"index", 0}, {"delta", {{"tool_calls", Json::array({call})}}}, {"finish_reason", nullptr}}});
         event("", obj);
     } else if (req.api == Api::Messages) {
-        Json item = {{"type", "tool_use"}, {"id", callId}, {"name", name}, {"input", Json::object()}};
-        event("content_block_start", {{"index", block}, {"content_block", item}});
-        event("content_block_delta",
-              {{"index", block}, {"delta", {{"type", "input_json_delta"}, {"partial_json", arg}}}});
-        event("content_block_stop", {{"index", block}});
-        item["input"] = args;
-        items.push_back(item);
+        event("content_block_start",
+              {{"index", block},
+               {"content_block",
+                {{"type", "tool_use"}, {"id", activeId}, {"name", name}, {"input", Json::object()}}}});
     } else {
-        Json item = {{"type", "function_call"}, {"id", "fc_" + callId}, {"name", name},
-                     {"call_id", callId},       {"arguments", ""},      {"status", "in_progress"}};
+        Json item = {{"type", "function_call"}, {"id", "fc_" + activeId}, {"name", name},
+                     {"call_id", activeId},     {"arguments", ""},        {"status", "in_progress"}};
         event("response.output_item.added", {{"output_index", block}, {"item", item}});
+    }
+}
+void Output::toolDelta(const std::string &fragment) {
+    if (!req.stream || fragment.empty())
+        return;
+    streamedArgs += fragment;
+    if (req.api == Api::Messages)
+        event("content_block_delta",
+              {{"index", block}, {"delta", {{"type", "input_json_delta"}, {"partial_json", fragment}}}});
+    else if (req.api == Api::Responses)
         event("response.function_call_arguments.delta",
-              {{"output_index", block}, {"item_id", item["id"]}, {"delta", arg}});
+              {{"output_index", block}, {"item_id", "fc_" + activeId}, {"delta", fragment}});
+    else {
+        auto obj = envelope("");
+        Json call = {{"index", calls.size()}, {"function", {{"arguments", fragment}}}};
+        obj["choices"] = Json::array(
+            {{{"index", 0}, {"delta", {{"tool_calls", Json::array({call})}}}, {"finish_reason", nullptr}}});
+        event("", obj);
+    }
+}
+void Output::emitTool(const std::string &name, const Json &args) {
+    if (activeId.empty())
+        beginTool(name);
+    auto arguments = args.dump();
+    if (name != activeTool)
+        throw Error(500, "Inconsistent tool call name");
+    if (arguments.compare(0, streamedArgs.size(), streamedArgs) != 0) {
+        // Repeated XML parameters keep their last value, just like a non-streamed call.
+        // Preserve the spelling already delivered to the client when the values agree.
+        auto delivered = streamedArgs + "}";
+        if (Json::parse(delivered, nullptr, false) != args)
+            throw Error(500, "Inconsistent tool call arguments");
+        arguments = std::move(delivered);
+    }
+    if (req.stream)
+        toolDelta(arguments.substr(streamedArgs.size()));
+    calls.push_back(
+        {{"id", activeId}, {"type", "function"}, {"function", {{"name", name}, {"arguments", arguments}}}});
+    if (req.api == Api::Messages) {
+        event("content_block_stop", {{"index", block}});
+        items.push_back({{"type", "tool_use"}, {"id", activeId}, {"name", name}, {"input", args}});
+    } else if (req.api == Api::Responses) {
+        Json item = {{"type", "function_call"}, {"id", "fc_" + activeId}, {"call_id", activeId}, {"name", name},
+                     {"arguments", arguments},  {"status", "completed"}};
         event("response.function_call_arguments.done",
-              {{"output_index", block}, {"item_id", item["id"]}, {"arguments", arg}});
-        item["arguments"] = arg;
-        item["status"] = "completed";
+              {{"output_index", block}, {"item_id", item.at("id")}, {"arguments", arguments}});
         items.push_back(item);
         event("response.output_item.done", {{"output_index", block}, {"item", item}});
     }
+    activeId.clear();
+    activeTool.clear();
+    streamedArgs.clear();
 }
 void Output::drain(bool final) {
     while (!pending.empty() && !done) {
@@ -486,9 +684,11 @@ void Output::drain(bool final) {
         if (!final)
             take = std::min(take, utf8End(pending));
         auto piece = pending.substr(0, take);
-        if (inTool)
+        if (inTool) {
             tool += piece;
-        else
+            if (xmlPhase != XmlPhase::Off)
+                streamXml();
+        } else
             delta(reasoning ? "reasoning" : "text", piece);
         pending.erase(0, take);
         if (found == std::string::npos || take != found)
@@ -504,6 +704,8 @@ void Output::drain(bool final) {
             inTool = false;
         } else if (marker != "<think>" && marker != "</think>") {
             inTool = true;
+            xmlCursor = 0;
+            xmlPhase = req.stream && marker == "<tool_call>" ? XmlPhase::Function : XmlPhase::Off;
             toolBegin = marker;
             toolEnd = marker;
             toolEnd.insert(1, "/");
@@ -524,13 +726,23 @@ bool Output::append(std::string bytes, int n, int cacheHits) {
 }
 void Output::finish(const std::string &reason) {
     drain(true);
+    const bool incompleteTool = !activeId.empty();
     if (inTool) {
-        delta("text", toolBegin + tool);
+        if (!incompleteTool)
+            delta("text", toolBegin + tool);
+        else if (req.api == Api::Messages)
+            event("content_block_stop", {{"index", block}});
+        else if (req.api == Api::Responses) {
+            Json item = {{"type", "function_call"}, {"id", "fc_" + activeId},    {"call_id", activeId},
+                         {"name", activeTool},      {"arguments", streamedArgs}, {"status", "incomplete"}};
+            items.push_back(item);
+            event("response.output_item.done", {{"output_index", block}, {"item", item}});
+        }
         inTool = false;
     }
     start();
     closeBlock();
-    auto stop = !calls.empty() ? "tool_calls" : reason;
+    auto stop = !incompleteTool && !calls.empty() ? "tool_calls" : reason;
     Json usage = {{"prompt_tokens", prompt},
                   {"completion_tokens", generated},
                   {"total_tokens", prompt + generated},
