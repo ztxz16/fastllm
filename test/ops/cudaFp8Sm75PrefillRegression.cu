@@ -221,14 +221,14 @@ int main(int argc, char **argv) {
 #endif
     int gpu = argc > 1 ? std::atoi(argv[1]) : 0;
     cudaDeviceProp properties;
-    if (cudaGetDeviceProperties(&properties, gpu) != cudaSuccess ||
-        !((properties.major == 7 && properties.minor == 5) ||
-          (properties.major == 8 && (properties.minor == 0 || properties.minor == 6)))) {
+    if (cudaGetDeviceProperties(&properties, gpu) != cudaSuccess) return 77;
+    const int arch = properties.major * 10 + properties.minor;
+    if (arch != 75 && arch != 80 && arch != 86 && arch != 89) {
         return 77;
     }
     try {
         Run(gpu, argc > 2 && std::strcmp(argv[2], "mlp") == 0);
-        std::cout << "SM75/80/86 FP8 prefill regression PASS\n";
+        std::cout << "SM" << arch << " FP8 prefill regression PASS\n";
         return 0;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

@@ -17,7 +17,7 @@ MLP overlap 当前限定无 bias、FP16 activation/residual、FP8 E4M3 Marlin �
 
 ## 默认 FP8 linear 路径
 
-SM75/80/86 的大 prefill 可使用已有 Marlin 布局反量化 + cuBLAS 路径，仍受既有 `FASTLLM_CUDA_FP8_PREFILL_CUBLAS` 开关与工作区条件控制。该扩展只作用于 FP8，共用状态入口不会将 NVFP4 扩展到 SM80/86。
+SM75/80/86/89 的大 prefill 可将 Marlin 布局的 128×128 分块 FP8 权重反量化到已有工作区，以 cuBLAS 执行 FP16 累加。该路径沿用 `FASTLLM_CUDA_FP8_PREFILL_CUBLAS` 和工作区容量限制。NVFP4 的这条 cuBLAS 路径仅在 SM75 启用。
 
 SM80/86 的 2–3 token 宽扩展矩阵采用 Marlin 布局多行 GEMV：`N>=16384, K>=4096, K<=N/2`。单 token GEMV 保持原实现，其他小 batch 和中间尺寸继续使用 Marlin GEMM。没有新增 GEMV 行数环境开关。
 
@@ -30,4 +30,4 @@ ctest --test-dir build-fastllm --output-on-failure \
   -R 'cuda_fp8_(sm75_prefill|mlp_prefill|marlin_multirow)|tp2(WHT6AllReduce|_mlp_overlap)'
 ```
 
-测试覆盖独立 CPU 反量化参考、cuBLAS 与 Marlin 路由、CUDA Graph、prefill 前后 decode、WHT6 编码及通信缓冲区复用，以及 NCCL/WHT6 两种 MLP overlap 后端。历史名称 `cuda_fp8_sm75_prefill_*` 的测试同时适用于 SM80/86。
+测试覆盖独立 CPU 反量化参考、cuBLAS 与 Marlin 路由、CUDA Graph、prefill 前后 decode、WHT6 编码及通信缓冲区复用，以及 NCCL/WHT6 两种 MLP overlap 后端。历史名称 `cuda_fp8_sm75_prefill_*` 的测试同时适用于 SM80/86/89。

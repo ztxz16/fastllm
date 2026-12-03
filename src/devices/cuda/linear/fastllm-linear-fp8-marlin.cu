@@ -518,7 +518,7 @@ extern "C" bool FastllmCudaTryMarlinHalfMatMulFloatFP8E4M3(
     // Warm the dedicated handle before the KV budget is calibrated, even
     // though the small warmup GEMM itself still goes through Marlin/GEMV.
     // Decode avoids the state lookup and CUDA event operations entirely.
-    auto *prefillState = (arch == 75 || arch == 80 || arch == 86) && Fp8PrefillMatrixSupported(k, m) &&
+    auto *prefillState = Fp8PrefillMatrixSupported(k, m) &&
         (n >= FP8_PREFILL_MIN_ROWS || FastllmCudaGetNcclForceSync()) &&
         Fp8PrefillEnabled() ? fastllm_cuda_prefill::GetState(arch, true) : nullptr;
 
