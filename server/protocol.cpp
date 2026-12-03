@@ -1,9 +1,9 @@
 #include "protocol.h"
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
-#include <string_view>
 #include <unicode/utf8.h>
 
 namespace serving {
@@ -38,6 +38,28 @@ Json contentParts(const Json &parts) {
         out.push_back(std::move(p));
     }
     return out;
+}
+Json anthropicSystem(Json parts) {
+    if (!parts.is_array()) {
+        if (parts.is_string() &&
+            parts.get_ref<const std::string &>().find_first_not_of(" \t\r\n\f\v") == std::string::npos)
+            return nullptr;
+        return parts;
+    }
+    std::string system;
+    for (const auto &part : parts) {
+        if (part.at("type") != "text")
+            return parts; // Preserve the existing multimodal extension.
+        const auto &text = part.at("text").get_ref<const std::string &>();
+        // Claude Code sends per-request billing metadata as a separate text block.
+        if (text.empty() || (text.rfind("x-anthropic-billing-header:", 0) == 0 &&
+                             text.find_first_of("\r\n") == std::string::npos))
+            continue;
+        if (!system.empty())
+            system += '\n';
+        system += text;
+    }
+    return system.empty() ? Json(nullptr) : Json(std::move(system));
 }
 size_t utf8End(const std::string &s) {
     if (s.empty())
@@ -126,8 +148,13 @@ Request parseRequest(Api api, const Json &j, const Options &opt, const Json &def
         if (stop.empty())
             throw Error(400, "Empty stop string");
     Json msgs = Json::array();
-    if (j.contains("system"))
-        msgs.push_back({{"role", "system"}, {"content", contentParts(j.at("system"))}});
+    if (j.contains("system")) {
+        auto system = contentParts(j.at("system"));
+        if (api == Api::Messages)
+            system = anthropicSystem(std::move(system));
+        if (api != Api::Messages || !system.is_null())
+            msgs.push_back({{"role", "system"}, {"content", std::move(system)}});
+    }
     if (j.contains("instructions"))
         msgs.push_back({{"role", "system"}, {"content", j.at("instructions")}});
     auto input = api == Api::Responses ? j.at("input") : j.at("messages");
@@ -399,16 +426,52 @@ void Output::delta(const std::string &type, const std::string &value) {
                {"delta", value}});
     }
 }
-bool Output::typedParameter(const std::string &name, const std::string &key) const {
+Output::XmlPhase Output::xmlValuePhase(const std::string &name, const std::string &key) const {
     for (const auto &t : req.vars.at("tools")) {
         const auto &f = t.at("function");
-        if (f.at("name") == name && f.contains("parameters")) {
-            const auto &params = f.at("parameters");
-            if (params.contains("properties") && params.at("properties").contains(key))
-                return params.at("properties").at(key).value("type", "string") != "string";
-        }
+        if (f.at("name") != name || !f.contains("parameters"))
+            continue;
+        const auto &params = f.at("parameters");
+        const auto props = params.find("properties");
+        if (props == params.end() || !props->contains(key))
+            continue;
+        const auto &schema = props->at(key);
+        const auto type = schema.find("type");
+        if (type == schema.end() || !(type->is_string() || type->is_array()))
+            return XmlPhase::String;
+        const auto allows = [&](const char *kind) {
+            return *type == kind || (type->is_array() && std::find(type->begin(), type->end(), kind) != type->end());
+        };
+        // A union that permits strings can contain literal source text such as "False".
+        if (allows("string"))
+            return XmlPhase::String;
+        return allows("boolean") ? XmlPhase::Boolean : XmlPhase::Typed;
     }
-    return false;
+    return XmlPhase::String;
+}
+
+Json Output::xmlParameterValue(std::string_view raw, XmlPhase phase) {
+    auto text = decodeXmlParameter(raw);
+    if (phase == XmlPhase::String)
+        return text;
+    auto value = Json::parse(text, nullptr, false);
+    if (value.is_discarded())
+        value = std::move(text);
+    if (phase != XmlPhase::Boolean || !value.is_string())
+        return value;
+    const auto &s = value.get_ref<const std::string &>();
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == s.npos)
+        return value;
+    const auto size = s.find_last_not_of(" \t\r\n") - first + 1;
+    if (size != 4 && size != 5)
+        return value;
+    auto word = s.substr(first, size);
+    for (auto &c : word)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (word == "true" || word == "false")
+        return word == "true";
+    return value;
 }
 
 namespace {
@@ -469,9 +532,9 @@ void Output::streamXml() {
                 toolDelta("{");
                 xmlPhase = XmlPhase::Parameter;
             } else {
-                const bool typed = typedParameter(activeTool, name);
-                toolDelta((streamedArgs.size() == 1 ? "" : ",") + Json(name).dump() + (typed ? ":" : ":\""));
-                xmlPhase = typed ? XmlPhase::Typed : XmlPhase::String;
+                xmlPhase = xmlValuePhase(activeTool, name);
+                toolDelta((streamedArgs.size() == 1 ? "" : ",") + Json(name).dump() +
+                          (xmlPhase == XmlPhase::String ? ":\"" : ":"));
                 xmlScan = xmlCursor;
             }
             continue;
@@ -482,12 +545,10 @@ void Output::streamXml() {
         const bool complete = end != tool.npos;
         auto safe = complete ? end : tool.size() - partialSuffix(rest, endParam);
         xmlScan = safe;
-        if (xmlPhase == XmlPhase::Typed) {
+        if (xmlPhase != XmlPhase::String) {
             if (!complete)
                 return;
-            auto value = decodeXmlParameter(rest.substr(0, safe - xmlCursor));
-            auto parsed = Json::parse(value, nullptr, false);
-            toolDelta((parsed.is_discarded() ? Json(value) : parsed).dump());
+            toolDelta(xmlParameterValue(rest.substr(0, safe - xmlCursor), xmlPhase).dump());
         } else {
             auto piece = rest.substr(0, safe - xmlCursor);
             if (!complete)
@@ -561,9 +622,8 @@ void Output::toolCall() {
             if (mid == std::string::npos || end == std::string::npos)
                 throw Error(500, "Malformed tool parameter");
             auto key = tool.substr(pos + 11, mid - pos - 11);
-            auto value = decodeXmlParameter(std::string_view(tool).substr(mid + 1, end - mid - 1));
-            Json parsed = Json::parse(value, nullptr, false);
-            args[key] = typedParameter(name, key) && !parsed.is_discarded() ? parsed : Json(value);
+            const auto raw = std::string_view(tool).substr(mid + 1, end - mid - 1);
+            args[key] = xmlParameterValue(raw, xmlValuePhase(name, key));
             end += 12;
         }
     } else {

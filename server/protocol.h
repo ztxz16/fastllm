@@ -1,5 +1,6 @@
 #pragma once
 #include "shared.h"
+#include <string_view>
 namespace serving {
 enum class Api { Chat, Responses, Messages };
 struct Request {
@@ -28,12 +29,13 @@ class Output {
     Json envelope(const std::string &status) const;
     void openBlock(const std::string &type);
     // Off also covers wire formats whose arguments are buffered as a unit.
-    enum class XmlPhase { Off, Function, Parameter, String, Typed, Closed };
+    enum class XmlPhase { Off, Function, Parameter, String, Typed, Boolean, Closed };
     XmlPhase xmlPhase = XmlPhase::Off;
     size_t xmlCursor = 0, xmlScan = 0;
     std::string activeTool, activeId, streamedArgs;
     void streamXml();
-    bool typedParameter(const std::string &name, const std::string &key) const;
+    XmlPhase xmlValuePhase(const std::string &name, const std::string &key) const;
+    static Json xmlParameterValue(std::string_view raw, XmlPhase phase);
     void beginTool(const std::string &name);
     void toolDelta(const std::string &fragment);
     void toolCall();
