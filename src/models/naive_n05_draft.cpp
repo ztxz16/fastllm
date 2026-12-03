@@ -4099,6 +4099,7 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
     }
 #endif
     capture.consumePacked = true;
+#ifdef USE_CUDA
     if (attentionDP > 1 && std::all_of(rounds.begin(), rounds.end(),
             [](const auto &r) { return r->samplingRank >= 0; })) {
         capture.logitsDestinations.reserve(rounds.size());
@@ -4118,7 +4119,6 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
             });
         }
     }
-#ifdef USE_CUDA
     if (!earlyVerified && requests.proposals && CanShardDraftHead() &&
         capture.logitsDestinations.size() == rounds.size() && proposals.rows.size() == rounds.size()) {
         proposals.logitsReady.resize(tpDevices.size(), nullptr);
