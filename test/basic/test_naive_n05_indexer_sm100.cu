@@ -117,7 +117,7 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
     b::LocalTopKBatch local{};
     local.ranks = 1;
     if (queryGroup > 1) {
-        Cuda(cudaFuncSetAttribute(ordered::OrderedTopK, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        Cuda(cudaFuncSetAttribute(ordered::OrderedTopK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   ordered::SharedBytes));
         for (int i = 0; i < count; ++i) {
             const auto &row = compact.rows[i];
@@ -128,7 +128,7 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
         b::Select<><<<count, 256, 0, cudaStreamPerThread>>>(original);
         b::Sort<><<<count, 256, 0, cudaStreamPerThread>>>(original);
         if (queryGroup > 1) {
-            ordered::OrderedTopK<<<count, ordered::Threads, ordered::SharedBytes, cudaStreamPerThread>>>(local);
+            ordered::OrderedTopK<true><<<count, ordered::Threads, ordered::SharedBytes, cudaStreamPerThread>>>(local);
         } else {
             fused<<<count, 256, sortBytes, cudaStreamPerThread>>>(compact);
         }
@@ -137,6 +137,25 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
         const auto expected = indices0.Get();
         Check(expected == indices1.Get(), message);
         if (queryGroup > 1) {
+            auto kernel = ordered::BalancedOrderedTopK<false>;
+            int sms = 0, active = 0;
+            Cuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+            Cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, ordered::Threads, 0));
+            int blocks = std::min(ordered::kMaxBalancedBlocks, sms * std::min(active, 3));
+            if (blocks >= count) {
+                void *args[] = {&local, &count};
+                Cuda(cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(kernel), blocks,
+                    ordered::Threads, args, 0, cudaStreamPerThread));
+                Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+                auto actual = indices1.Get();
+                auto reference = expected;
+                for (int row = 0; row < count; ++row) {
+                    const int first = row * naive_topk::kTopK, end = first + naive_topk::kTopK;
+                    std::sort(actual.begin() + first, actual.begin() + end);
+                    std::sort(reference.begin() + first, reference.begin() + end);
+                }
+                Check(actual == reference, "cooperative TopK selected different token IDs at cutoff");
+            }
             naive_indexer_wide_select::SelectWide<<<count, 1024, 0, cudaStreamPerThread>>>(compact);
             b::Sort<><<<count, 256, 0, cudaStreamPerThread>>>(compact);
             Cuda(cudaStreamSynchronize(cudaStreamPerThread));

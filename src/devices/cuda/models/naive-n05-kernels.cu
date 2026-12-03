@@ -9006,7 +9006,8 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
     const int balancedBlocks = blackwell ? balancedTopKBlocks() : 0;
     // Always configure max dynamic shared memory on OrderedTopK without short-circuiting.
     const bool singleOrderedOk = blackwell && BulkKernelSupported(orderedTopKKernel, ordered::SharedBytes, 90);
-    const bool orderedTopK = wideShape && (singleOrderedOk || balancedBlocks > 0);
+    // The cooperative launch may decline a batch. Its single-CTA fallback must be available.
+    const bool orderedTopK = wideShape && singleOrderedOk;
     const bool wideVerify = wideShape && (orderedTopK ||
         (localCapacity <= 65536 &&
          BulkKernelSupported(naive_indexer_wide_select::SelectWide<VerifyTopK>, 0, 90) &&
@@ -9016,8 +9017,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         // cooperative <=8-way proportional striping eliminates single-row straggler skew
         // across EP8 barriers (e.g. 9.5K..46.4K SWE batches and 128K/256K long rows).
         // Short contexts (<=16K) and wider batches (>160 rows) use single-CTA OrderedTopK.
-        if (balancedBlocks > 0 && count <= balancedBlocks && count <= 512 &&
-            (!singleOrderedOk || (count <= 160 && cap > 16384))) {
+        if (balancedBlocks > 0 && count <= balancedBlocks && count <= 160 && cap > 16384) {
             void *args[] = {&selection, &count};
             if (cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(balancedTopKKernel),
                     dim3(balancedBlocks), dim3(ordered::Threads), args, 0, cudaStreamPerThread) == cudaSuccess) {
@@ -9250,7 +9250,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         }
 #if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100) && CUDART_VERSION >= 12040
         if (!cp && !direct && blackwell && nativeScores && capacity > 16384 &&
-            (singleOrderedOk || balancedBlocks > 0)) {
+            singleOrderedOk) {
             VerifyTopK selection{};
             selection.ranks = 1;
             for (int i = 0; i < count; ++i) {

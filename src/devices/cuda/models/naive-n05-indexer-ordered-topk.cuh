@@ -377,8 +377,6 @@ __global__ __launch_bounds__(Threads, 3) void BalancedOrderedTopK(
 
         if (myStripes > 1 && myStripe == 0 && !t) {
             ws->state.selected = 0;
-            ws->state.candidates = 0;
-            ws->ties[2 * kMaxStripesPerRow] = 0;
         }
         for (int i = t; i < Buckets; i += Threads) smemHist[i] = 0;
         __syncthreads();
@@ -429,7 +427,7 @@ __global__ __launch_bounds__(Threads, 3) void BalancedOrderedTopK(
 
     unsigned maximum = 0, low = 0, last = 0;
     int higher = 0, boundary = 0;
-    bool exactZeroPath = false, myRefine = false;
+    bool exactZeroPath = false, excludeZeroFromBucket = false, myRefine = false;
 
     if (myRow >= 0) {
         if (myStripes > 1) {
@@ -479,6 +477,7 @@ __global__ __launch_bounds__(Threads, 3) void BalancedOrderedTopK(
                 last = kPosZeroKey;
                 exactZeroPath = true;
             } else {
+                excludeZeroFromBucket = true;
                 low = kPosZeroKey + 1u;
                 boundary = posInBucket;
             }
@@ -521,6 +520,7 @@ __global__ __launch_bounds__(Threads, 3) void BalancedOrderedTopK(
             const unsigned span = last - low;
             const int spanBits = 32 - __clz(span);
             const int shift = spanBits > 11 ? spanBits - 11 : 0;
+            excludeZeroFromBucket = false;
             const int need = top - higher;
             if (myStripes > 1) {
                 const unsigned *p = reinterpret_cast<const unsigned *>(ws->partials);
@@ -560,22 +560,24 @@ __global__ __launch_bounds__(Threads, 3) void BalancedOrderedTopK(
     const bool exactTie = (low == last);
     const int keep = top - higher;
     if (myRow >= 0) {
-        int tieBase = higher, tieQuota = keep;
-        if (exactTie && exactZeroPath && myStripes > 1) {
-            int prevZeros = 0;
-            for (int s = 0; s < myStripe; ++s) prevZeros += ws->ties[s];
-            tieBase = higher + prevZeros;
-            tieQuota = max(0, min(sCtaZeros, keep - prevZeros));
+        // Contiguous stripes publish their cutoff candidates in token order so
+        // equal scores at the boundary select the same tokens as the stable reference.
+        unsigned boundaryOffset = 0;
+        for (int stripe = 0; stripe < myStripe; ++stripe) {
+            if (exactZeroPath) boundaryOffset += ws->ties[stripe];
+            else {
+                boundaryOffset += ws->partials[stripe * Buckets + sCutoff];
+                if (excludeZeroFromBucket) boundaryOffset -= ws->ties[stripe];
+            }
         }
-        unsigned localOffset = 0;
-        int tiesWritten = 0;
+        unsigned higherOffset = 0;
         for (int tile = sBegin; tile < sEnd; tile += Threads * 4) {
             const int first = tile + t * 4;
             const uint4 v = LoadFour(row.scores, first, sEnd, aligned);
             const unsigned keys[4] = {v.x, v.y, v.z, v.w};
             bool above[4], bound[4];
             unsigned cnt = 0;
-            const bool takeTies = !(exactTie && (exactZeroPath || myStripes == 1) && tiesWritten >= tieQuota);
+            const bool takeTies = !exactTie || boundaryOffset < unsigned(keep);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const bool valid = first + j < sEnd;
@@ -589,17 +591,10 @@ __global__ __launch_bounds__(Threads, 3) void BalancedOrderedTopK(
             const unsigned tileAbove = total >> 16;
             const unsigned tileBound = total & 0xffffu;
             if (!t) {
-                if (myStripes == 1) {
-                    sHiBase = localOffset >> 16;
-                    sLoBase = exactTie ? unsigned(higher + tiesWritten) : (localOffset & 0xffffu);
-                } else {
-                    if (tileAbove) sHiBase = atomicAdd(reinterpret_cast<unsigned *>(&ws->state.selected), tileAbove);
-                    if (tileBound) {
-                        if (!exactTie) sLoBase = atomicAdd(reinterpret_cast<unsigned *>(&ws->state.candidates), tileBound);
-                        else if (exactZeroPath) sLoBase = unsigned(tieBase + tiesWritten);
-                        else sLoBase = unsigned(higher) + atomicAdd(reinterpret_cast<unsigned *>(&ws->ties[2 * kMaxStripesPerRow]), tileBound);
-                    }
-                }
+                sHiBase = higherOffset;
+                if (myStripes > 1 && tileAbove)
+                    sHiBase = atomicAdd(reinterpret_cast<unsigned *>(&ws->state.selected), tileAbove);
+                sLoBase = (exactTie ? unsigned(higher) : 0u) + boundaryOffset;
             }
             __syncthreads();
             unsigned hiPos = sHiBase + (cursor >> 16);
@@ -624,8 +619,8 @@ __global__ __launch_bounds__(Threads, 3) void BalancedOrderedTopK(
                     ++loPos;
                 }
             }
-            localOffset += (total & 0xffff0000u) + (exactTie ? 0u : tileBound);
-            if (exactTie) tiesWritten += int(tileBound);
+            higherOffset += tileAbove;
+            boundaryOffset += tileBound;
         }
     }
 
