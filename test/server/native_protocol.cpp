@@ -49,9 +49,65 @@ static void testDeploymentOptions() {
     throw std::runtime_error("invalid cache_workers accepted");
 }
 
+static void testLiveArguments() {
+    Options options;
+    options.name = "fixture";
+    Json body = {
+        {"stream", true},
+        {"messages", Json::array({{{"role", "user"}, {"content", "Write."}}})},
+        {"tools",
+         Json::array(
+             {{{"name", "Write"},
+               {"input_schema",
+                {{"type", "object"},
+                 {"properties", {{"content", {{"type", "string"}}}, {"meta", {{"type", "object"}}}}}}}}})}};
+    auto req = parseRequest(Api::Messages, body, options, Json::object());
+    auto client = std::make_shared<Client>();
+    std::string wire;
+    client->send = [&](Reply reply) { wire += reply.data; };
+    for (bool truncate : {false, true}) {
+        wire.clear();
+        Output out(req, client, 1, false);
+        std::string raw, expected;
+        out.append("<tool_call><function=Write><parameter=content>", 1, 0);
+        for (int i = 0; i < 32; ++i) {
+            const auto before = wire.size();
+            auto part = std::string(132, 'a') + "🦊&amp;&amp;&amp;lt;\n";
+            expected += std::string(132, 'a') + "🦊&&&lt;\n";
+            for (char c : part)
+                out.append(std::string(1, c), 1, 0);
+            expect(wire.substr(before).find("aaaa") != std::string::npos,
+                   "long string stopped producing argument data");
+        }
+        if (!truncate)
+            out.append("</parameter><parameter=meta>{}</parameter><parameter=meta>{&quot;cmd&quot;:&quot;a &amp; "
+                       "b&quot;}</parameter>"
+                       "</function></tool_call>",
+                       1, 0);
+        out.finish(truncate ? "length" : "stop");
+        for (size_t pos = 0; (pos = wire.find("data: ", pos)) != wire.npos;) {
+            pos += 6;
+            auto end = wire.find('\n', pos);
+            auto event = Json::parse(wire.substr(pos, end - pos));
+            pos = end;
+            if (event.value("type", "") == "content_block_delta")
+                raw += event.at("delta").at("partial_json").get<std::string>();
+            if (event.value("type", "") == "message_delta")
+                expect(event.at("delta").at("stop_reason") == (truncate ? "max_tokens" : "tool_use"),
+                       "wrong stop reason for streamed tool");
+        }
+        if (!truncate)
+            expect(Json::parse(raw) == Json{{"content", expected}, {"meta", {{"cmd", "a & b"}}}},
+                   "long argument lost, double decoded, or reordered");
+        else
+            expect(Json::parse(raw, nullptr, false).is_discarded(), "truncated tool was presented as executable");
+    }
+}
+
 int main() {
     try {
         testDeploymentOptions();
+        testLiveArguments();
         auto defaults = options({"fastllm-server", "model"});
         expect(defaults.tokenizerCacheMiB == 256 && defaults.requestTimeoutSeconds == 3600 &&
                defaults.queue == 256 && defaults.port == 8080, "standalone defaults");
