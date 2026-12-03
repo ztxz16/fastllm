@@ -31,6 +31,7 @@
 #include "../fastllm-gguf-dequant.cuh"
 #ifndef USE_ROCM
 #include "../fastllm-mxfp4-math.cuh"
+#include "fastllm-fp8-block-sm70.cuh"
 #endif
 
 #ifdef __CUDACC__
@@ -858,6 +859,26 @@ __device__ __forceinline__ void FastllmDequantFp8E4M3x4(uint32_t bb, half2 &h01,
     uint32_t o23 = (q23 & 0x80008000u) | ((q23 & 0x7F007F00u) >> 1);
     h01 = *reinterpret_cast<const half2 *>(&o01);
     h23 = *reinterpret_cast<const half2 *>(&o23);
+}
+
+// Stage ordinary FP16 values so the GEMM can accumulate in FP32.
+struct alignas(8) FastllmHalf4 { half2 lo, hi; };
+template<bool Block128>
+static __global__ void FastllmUnpackScaledFp8Half(const uint32_t *codes,
+                                                     const float *scales,
+                                                     FastllmHalf4 *weights, int packsPerRow) {
+    const size_t rowOffset = size_t(blockIdx.x) * packsPerRow;
+    if constexpr (Block128) scales += size_t(blockIdx.x / 128) * (packsPerRow / 32);
+    for (int i = threadIdx.x; i < packsPerRow; i += blockDim.x) {
+        const float scale = scales[Block128 ? i / 32 : blockIdx.x] * 256.f;
+        half2 lo, hi;
+        FastllmDequantFp8E4M3x4(codes[rowOffset + i], lo, hi);
+        const float2 a = __half22float2(lo);
+        const float2 b = __half22float2(hi);
+        const half2 first = __floats2half2_rn(a.x * scale, a.y * scale);
+        const half2 second = __floats2half2_rn(b.x * scale, b.y * scale);
+        weights[rowOffset + i] = {first, second};
+    }
 }
 
 __device__ __forceinline__ void FastllmDequantFp8E4M3x16(uint4 bw, half2 Bv[8]) {
@@ -1915,11 +1936,8 @@ static void FastllmCudaFP8E4M3EnsureHalfBiasOnDevice(fastllm::Data &weight, cons
 
 namespace {
 
-// Across representative SM70 projection shapes, the native SM70 GEMV wins for
-// one through four rows. TurboMind's MMA path wins every measured shape from
-// five rows onward. Repacking is therefore delayed until such a call occurs,
-// avoiding a second persistent weight copy while leaving batch-one-only
-// weights in the native layout.
+// Eager small-batch serving can repack in place for TurboMind. Graph mode
+// keeps the checkpoint layout so every batch shares stable weight addresses.
 constexpr int kSm70Fp8NativeMaxRows = 4;
 constexpr int kSm70Fp8RepackMaxRows = 31;
 constexpr size_t kFp8StandardCudaDataCount = 2;
@@ -1946,7 +1964,10 @@ bool FastllmCudaFp8E4M3PrepareSm70Layout(fastllm::Data &weight,
     if (FastllmCudaFp8E4M3HasSm70Layout(weight)) {
         return true;
     }
-    if (weight.IsRepacked || (!warmup && FastllmCudaGetNcclForceSync()) ||
+    // Graph replays retain the original weight and scale pointers. An eager
+    // call between replays must not overwrite or free their storage.
+    if (weight.IsRepacked || fastllm::GetFastllmEnv().cudaGraph ||
+        (!warmup && FastllmCudaGetNcclForceSync()) ||
         rows <= kSm70Fp8NativeMaxRows ||
         rows > kSm70Fp8RepackMaxRows || weight.blockM != 128 ||
         weight.blockK != 128 || inputDim % 128 != 0 ||
@@ -2121,6 +2142,24 @@ bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &we
     return true;
 }
 
+// Keep graph preparation and capture on the same bounded weight-panel layout.
+static size_t FastllmDequantPanelBytes(int rows, size_t bytesPerRow, int rowsPerScale = 1) {
+    return std::min(size_t(rows) * bytesPerRow, std::max(size_t(32) << 20, bytesPerRow * rowsPerScale));
+}
+
+static cublasStatus_t FastllmGemmHalfWeightPanel(cublasHandle_t handle, const half *weights,
+        const half *input, half *output, int columns, int rows, int inner, int outputStride,
+        bool accumulateFloat, float weightScale) {
+    const float zero = 0.0f;
+    const half halfScale = __float2half(weightScale), halfZero = __float2half(0.0f);
+    const void *alpha = accumulateFloat ? static_cast<const void *>(&weightScale) : &halfScale;
+    const void *beta = accumulateFloat ? static_cast<const void *>(&zero) : &halfZero;
+    return cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, columns, rows, inner,
+        alpha, weights, CUDA_R_16F, inner, input, CUDA_R_16F, inner,
+        beta, output, CUDA_R_16F, outputStride, accumulateFloat ? CUDA_R_32F : CUDA_R_16F,
+        CUBLAS_GEMM_DEFAULT);
+}
+
 bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, bias, k);
     FastllmCudaFP8E4M3EnsureHalfBiasOnDevice(weight, bias, k);
@@ -2176,6 +2215,19 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
     half *cudaInput = (half*)FastllmCudaPrepareInput(input);
     half *cudaOutput = (half*)FastllmCudaPrepareOutput(output);
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (!weight.IsRepacked && n > 8 && n <= 16 && m > 0 && m % 128 == 0 &&
+        k > 0 && k % 16 == 0 && weight.blockM == 128 && weight.blockK == 128 &&
+        uintptr_t(cudaInput) % 32 == 0 && uintptr_t(weight.cudaData) % alignof(uint2) == 0 &&
+        fastllm::GetFastllmEnv().cudaGraph && fastllm::awq_sm70::Supported()) {
+        fastllm::fp8sm70::BlockScaledSmall<<<k / 16, 128, 0, cudaStreamPerThread>>>(cudaInput,
+            static_cast<const uint8_t *>(weight.cudaData), static_cast<const float *>(weight.extraCudaData[0]),
+            {cudaOutput, cudaBiasData, k}, n, m);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+#endif
     if (FastllmCudaFp8E4M3PrepareSm70Layout(weight, n, m, k)) {
         const bool ok = fastllm::awq_sm70::GemmFp8(
             static_cast<const uint8_t *>(weight.cudaData),
@@ -2197,7 +2249,15 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
     }
 
     float *cudaScales = (float*)weight.extraCudaData[0];
-    if (n >= 32) {
+    // Above one eight-row GEMV tile, share a staged weight panel across rows.
+    const bool voltaRowGemm = n > 8 && m >= 1024 && m % 16 == 0 && k >= 128 &&
+        weight.blockK == 1 && weight.blockM == m &&
+        reinterpret_cast<uintptr_t>(weight.cudaData) % alignof(uint32_t) == 0 &&
+        FastllmCudaRuntimeArch() == 70;
+    const bool voltaBlockGemm = n > 8 && n <= 128 && m > 0 && m % 128 == 0 &&
+        weight.blockM == 128 && weight.blockK == 128 && uintptr_t(weight.cudaData) % alignof(uint32_t) == 0 &&
+        FastllmCudaRuntimeArch() == 70;
+    if (n >= 32 || voltaRowGemm || voltaBlockGemm) {
         auto fastllmCublasHandle = getFastllmCublasHandle();
 
         size_t wsBytes = 0;
@@ -2206,8 +2266,7 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
         const int blockK = std::max(weight.blockK, 1);
         // Use the same bounded staging tile in warmup and graph capture.
         // Capturing a vocabulary head must not reserve a second full matrix.
-        const size_t tileBytes = std::max(size_t(32) << 20, bytesPerRow * blockK);
-        const size_t requestBytes = std::min(bytesPerRow * k, tileBytes);
+        const size_t requestBytes = FastllmDequantPanelBytes(k, bytesPerRow, blockK);
         half *cudaFp16Weight = (half *)FastllmBorrowDequantScratch(requestBytes, &wsBytes, &ownScratch);
         if (!cudaFp16Weight || wsBytes < requestBytes) {
             FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
@@ -2226,31 +2285,30 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
         const int maxRowsPerChunk = rows == k ? k : rows / rowAlignment * rowAlignment;
         int ms = (m - 1) / weight.blockM + 1;
 
-        __half h_alpha = __float2half_rn(exp2f(8.0f));
-        __half h_beta = __float2half_rn(0.0);
-        cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_16F, ComputeType = CUDA_R_16F;
-        cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-
+        const bool scaledHalfPanel = voltaRowGemm || voltaBlockGemm;
         for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
             int kc = std::min(maxRowsPerChunk, k - kOff);
-            FastllmCudaFP8E4M32HalfKernel <<< kc, 256 >>>(
-                (uint8_t*)weight.cudaData + (size_t)kOff * m,
-                cudaScales + (size_t)(kOff / blockK) * ms,
-                cudaFp16Weight, kc, m, weight.blockK, weight.blockM);
+            auto *codes = static_cast<uint8_t *>(weight.cudaData) + size_t(kOff) * m;
+            if (voltaBlockGemm) {
+                FastllmUnpackScaledFp8Half<true><<<kc, 256>>>(
+                    reinterpret_cast<const uint32_t *>(codes), cudaScales + size_t(kOff / 128) * ms,
+                    reinterpret_cast<FastllmHalf4 *>(cudaFp16Weight), m / 4);
+            } else if (voltaRowGemm) {
+                FastllmUnpackScaledFp8Half<false><<<kc, 256>>>(
+                    reinterpret_cast<const uint32_t *>(codes), cudaScales + kOff,
+                    reinterpret_cast<FastllmHalf4 *>(cudaFp16Weight), m / 4);
+            } else {
+                FastllmCudaFP8E4M32HalfKernel<<<kc, 256>>>(codes,
+                    cudaScales + size_t(kOff / blockK) * ms, cudaFp16Weight,
+                    kc, m, weight.blockK, weight.blockM);
+            }
 
-            status = cublasGemmEx(fastllmCublasHandle,
-                                    CUBLAS_OP_T, CUBLAS_OP_N,
-                                    kc, n, m,
-                                    &h_alpha, cudaFp16Weight, AType,
-                                    m, cudaInput, BType,
-                                    m, &h_beta,
-                                    cudaOutput + kOff, CType,
-                                    k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
-
+            const auto status = FastllmGemmHalfWeightPanel(fastllmCublasHandle, cudaFp16Weight,
+                cudaInput, cudaOutput + kOff, kc, n, m, k, scaledHalfPanel, scaledHalfPanel ? 1.f : 256.f);
             if (status != CUBLAS_STATUS_SUCCESS) {
                 fprintf(stderr, "Error: cublas %s failed: status=%d, n=%d, m=%d, k=%d.\n", __func__, int(status), n, m, k);
+                FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
                 throw("cublas error");
-                exit(0);
             }
         }
         if (bias.dims.size() > 0) {
@@ -3534,10 +3592,21 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
             !weight.IsRepacked && weight.extraCudaData.size() > 7 && weight.extraCudaData[4] ?
             (__nv_bfloat16 *)weight.extraCudaData[7] : nullptr;
         __nv_bfloat16 *cudaBF16Weight = cachedWeight;
-        if (cachedWeight) wsBytes = (size_t)k * m * sizeof(__nv_bfloat16);
-        else cudaBF16Weight = (__nv_bfloat16 *)FastllmBorrowDequantScratch(
-            (size_t)k * m * sizeof(__nv_bfloat16), &wsBytes, &ownScratch);
-        size_t bytesPerRow = (size_t)m * sizeof(__nv_bfloat16);
+        const size_t bytesPerRow = size_t(m) * sizeof(__nv_bfloat16);
+        size_t requestBytes = bytesPerRow * k;
+        if (!cachedWeight && weight.blockK == 1 && weight.blockM == m && FastllmCudaRuntimeArch() == 70)
+            requestBytes = FastllmDequantPanelBytes(k, bytesPerRow);
+        if (cachedWeight) wsBytes = requestBytes;
+        else cudaBF16Weight = (__nv_bfloat16 *)FastllmBorrowDequantScratch(requestBytes, &wsBytes, &ownScratch);
+        if (!cudaBF16Weight || wsBytes < bytesPerRow) {
+            FastllmReleaseDequantScratch(cudaBF16Weight, ownScratch);
+            if (FastllmCudaGraphMemoryPoolActive() && FastllmCudaGraphIsCapturingFast()) {
+                FastllmCudaSetThreadError();
+                return false;
+            }
+            throw std::runtime_error("FP8 to BF16 dequantization workspace unavailable");
+        }
+        wsBytes = std::min(wsBytes, requestBytes);
         int blockK = weight.blockK;
         int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
         if (blockK > 0) {

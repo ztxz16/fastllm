@@ -2769,6 +2769,9 @@ if (UNIT_TEST)
         target_include_directories(cuda_fp8_verify_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         add_test(NAME cuda_fp8_verify COMMAND cuda_fp8_verify_test)
         set_tests_properties(cuda_fp8_verify PROPERTIES LABELS cuda SKIP_RETURN_CODE 77)
+        add_test(NAME cuda_fp8_sm70_verify_graph COMMAND cuda_fp8_verify_test --sm70-graph)
+        set_tests_properties(cuda_fp8_sm70_verify_graph PROPERTIES LABELS cuda SKIP_RETURN_CODE 77
+                             ENVIRONMENT "FASTLLM_CUDA_GRAPH=1")
 
         if (FASTLLM_CUTLASS_FP8_SM89_ENABLED AND
             CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.4")

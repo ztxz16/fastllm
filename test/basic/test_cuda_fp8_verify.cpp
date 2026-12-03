@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
+#include <string>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -67,6 +69,81 @@ void RunCase(int rows, int inputDim, int outputDim, bool withBias) {
     std::printf("FP8 n=%d K=%d N=%d bias=%d bitwise PASS\n", rows, inputDim, outputDim, withBias);
 }
 
+// A different batch may execute between replays of an already captured
+// graph. Check both the borrowed scale pointer and the original matrix layout.
+void RunSm70GraphCase(int device) {
+    using namespace fastllm;
+    constexpr int inner = 512, columns = 384, maxRows = 128;
+    Data weight(FP8_E4M3, {columns, inner});
+    weight.blockM = weight.blockK = 128;
+    weight.scales = {.0013f, .03f, .4f, .23f, .011f, .21f, .003f, .037f, .23f, .005f, .13f, .023f};
+    std::mt19937 rng(156);
+    std::vector<uint8_t> codes(size_t(inner) * columns);
+    for (auto &v : codes) v = (rng() % 127) | ((rng() & 1) << 7);
+    weight.ToDevice(CUDA, {device}, false);
+    weight.Allocate(false);
+    Check(cudaMemcpy(weight.cudaData, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+    std::vector<float> values(maxRows * inner), biases(columns);
+    for (auto &v : values) v = (int(rng() % 257) - 128) / 256.f;
+    for (auto &v : biases) v = (int(rng() % 33) - 16) / 16.f;
+    Data input(FLOAT16, {maxRows, inner}, values), bias(FLOAT32, {columns}, biases);
+    Data output(FLOAT16, {maxRows, columns});
+    input.ToDevice(CUDA, {device}, true);
+    bias.ToDevice(CUDA, {device}, true);
+    output.ToDevice(CUDA, {device}, false);
+    output.Allocate(false);
+    auto project = [&](int rows) {
+        input.Resize({rows, inner});
+        output.Resize({rows, columns});
+        if (!FastllmCudaHalfMatMulFloatFP8E4M3(input, weight, bias, output, rows, inner, columns))
+            throw std::runtime_error("SM70 verification projection failed");
+    };
+    auto check = [&](int rows) {
+        std::vector<half> actual(rows * columns);
+        Check(cudaMemcpy(actual.data(), output.cudaData, actual.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        double err = 0, norm = 0;
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < columns; c += 7) {
+                double ref = biases[c];
+                for (int j = 0; j < inner; ++j) {
+                    const uint8_t code = codes[c * inner + j];
+                    const int exp = (code & 127) >> 3, frac = code & 7;
+                    const double mag = exp ? std::ldexp(1. + frac / 8., exp - 7) : std::ldexp(frac, -9);
+                    ref += values[r * inner + j] * (code & 128 ? -mag : mag) *
+                           weight.scales[(c / 128) * (inner / 128) + j / 128];
+                }
+                const double diff = __half2float(actual[r * columns + c]) - ref;
+                err += diff * diff;
+                norm += ref * ref;
+            }
+        }
+        if (!(err <= norm * 1e-5)) throw std::runtime_error("SM70 FP8 relative L2 exceeded tolerance");
+    };
+    FastllmCudaSetNcclForceSync(false);
+    project(8);
+    Check(cudaStreamSynchronize(cudaStreamPerThread));
+    void *scales = weight.extraCudaData.at(0);
+    Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    project(8);
+    cudaGraph_t graph;
+    Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    cudaGraphExec_t exec;
+    Check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (int rows : {5, 8, 9, 16, 31, 64, 95, 128}) {
+        project(rows);
+        Check(cudaStreamSynchronize(cudaStreamPerThread));
+        if (weight.IsRepacked || scales != weight.extraCudaData.at(0))
+            throw std::runtime_error("A live graph's FP8 layout changed");
+        check(rows);
+    }
+    Check(cudaMemsetAsync(output.cudaData, 0, 8 * columns * sizeof(half), cudaStreamPerThread));
+    Check(cudaGraphLaunch(exec, cudaStreamPerThread));
+    Check(cudaStreamSynchronize(cudaStreamPerThread));
+    check(8);
+    Check(cudaGraphExecDestroy(exec));
+    Check(cudaGraphDestroy(graph));
+}
+
 // Compare each request with the same single-request verifier, including its
 // K reduction order. The 24-row down projection has a distinct output tile.
 void RunBf16VerifyCase(int device, int inner, int columns) {
@@ -115,7 +192,8 @@ void RunBf16VerifyCase(int device, int inner, int columns) {
 
 }
 
-int main() {
+int main(int argc, char **argv) {
+    const bool graphCase = argc == 2 && std::string(argv[1]) == "--sm70-graph";
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     try {
@@ -124,6 +202,13 @@ int main() {
             std::printf("device=%d\n", device);
             cudaDeviceProp prop{};
             Check(cudaGetDeviceProperties(&prop, device));
+            if (graphCase) {
+                if (prop.major != 7 || prop.minor != 0) continue;
+                if (!fastllm::GetFastllmEnv().cudaGraph) throw std::runtime_error("Graph mode is required");
+                RunSm70GraphCase(device);
+                std::puts("SM70 FP8 graph replay and batch transitions passed");
+                return 0;
+            }
             if (prop.major == 12 && prop.minor == 0) {
                 RunBf16VerifyCase(device, 4096, 24576);
                 RunBf16VerifyCase(device, 12288, 4096);
@@ -136,6 +221,7 @@ int main() {
                 }
             }
         }
+        if (graphCase) return 77;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

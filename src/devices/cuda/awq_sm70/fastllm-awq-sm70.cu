@@ -20,6 +20,7 @@
 #include <unordered_map>
 
 #include "src/turbomind/core/data_type.h"
+#include "src/turbomind/kernels/gemm/arch.h"
 #include "src/turbomind/kernels/gemm/cast.h"
 #include "src/turbomind/kernels/gemm/convert.h"
 #include "src/turbomind/kernels/gemm/gemm.h"
@@ -237,38 +238,6 @@ __global__ void PrepareFp8SourcesKernel(const uint8_t *sourceWeight,
     }
 }
 
-// 把当前二进制在该 device 上实际执行的内核编译期 __CUDA_ARCH__ 写回主机。
-// 与 TurboMind s884 GEMM 内核走相同编译路径：若用 -DCUDA_ARCH=60 之类未包含 sm_70
-// 的目标编译，运行在 7.0 设备上时此处取到的也是 600，恰好对应 GEMM 内核被
-// if constexpr (is_compatible(__CUDA_ARCH__)) 编译为空壳的情况。
-__global__ void DetectCompiledArchKernel(int *out) {
-#if defined(__CUDA_ARCH__)
-    *out = __CUDA_ARCH__;
-#else
-    *out = 0;
-#endif
-}
-
-// 返回当前 device 上实际执行内核的编译 arch（如 700）。失败返回 0。
-int CompiledArchOnCurrentDevice() {
-    int *d = nullptr;
-    if (cudaMalloc(&d, sizeof(int)) != cudaSuccess) {
-        return 0;
-    }
-    int h = 0;
-    DetectCompiledArchKernel<<<1, 1>>>(d);
-    cudaError_t e = cudaDeviceSynchronize();
-    if (e == cudaSuccess) {
-        if (cudaMemcpy(&h, d, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            h = 0;
-        }
-    } else {
-        h = 0;
-    }
-    cudaFree(d);
-    return h;
-}
-
 struct PackedLayouts {
     const tm::LayoutConverter *weightConverter = nullptr;
     const tm::LayoutConverter *scaleConverter = nullptr;
@@ -376,24 +345,29 @@ bool Supported() {
     int major = 0, minor = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-        supportedByDevice[dev] = false;
         return false;
     }
     if (major != 7 || minor != 0) {
         supportedByDevice[dev] = false;
         return false;
     }
-    // 设备算力为 7.0 还不够：必须确认当前二进制确实为 sm_70 编译了 tensor core 内核。
-    // 若用未包含 sm_70 的目标（如 -DCUDA_ARCH=60）编译，TurboMind s884 内核体会被
-    // if constexpr (is_compatible(__CUDA_ARCH__)) 整段编译为空，GEMM 不写输出 -> 乱码。
-    // 这里运行时探测实际编译的 __CUDA_ARCH__，<700 则禁用本路径、退回原生实现。
-    const int compiledArch = CompiledArchOnCurrentDevice();
-    if (compiledArch < 700) {
+    cudaFuncAttributes attributes{};
+    // This converter shares TurboMind's build target. Its virtual architecture
+    // can be queried even on first use during capture, without submitting work.
+    const auto status = cudaFuncGetAttributes(&attributes, PrepareFp8SourcesKernel);
+    if (status == cudaErrorNoKernelImageForDevice || status == cudaErrorInvalidDeviceFunction) {
+        cudaGetLastError();
+        supportedByDevice[dev] = false;
+        return false;
+    }
+    if (status != cudaSuccess) {
+        return false;
+    }
+    if (!tm::Sm70::is_compatible(attributes.ptxVersion * 10)) {
         static std::once_flag warning;
-        std::call_once(warning, [compiledArch]() {
-            printf("[Fastllm] SM70 TurboMind kernels disabled: binary not compiled for sm_70 "
-                   "(detected __CUDA_ARCH__=%d). Falling back to native paths.\n",
-                   compiledArch);
+        std::call_once(warning, [&]() {
+            printf("[Fastllm] SM70 TurboMind kernels disabled: incompatible virtual "
+                   "architecture sm_%d. Falling back to native paths.\n", attributes.ptxVersion);
         });
         supportedByDevice[dev] = false;
         return false;
