@@ -61,7 +61,8 @@ struct CacheView : Data {
     ~CacheView() { isPagedKVCache = false; } // Synthetic pages have no allocator refs.
 };
 
-void Run(int kvHeads, int length, int rows, int layout, bool tail) {
+void Run(int kvHeads, int length, int rows, int layout, bool tail, std::vector<int> parts = {}) {
+    if (parts.empty()) parts.push_back(rows);
     const int heads = group * kvHeads;
     int pages = (length + pageLen - 1) / pageLen;
     std::vector<int> ids(pages);
@@ -85,7 +86,7 @@ void Run(int kvHeads, int length, int rows, int layout, bool tail) {
     kp.dataType = vp.dataType = FLOAT16;
     kp.UpdateUnitSize();
     vp.UpdateUnitSize();
-    Init(kp, {capacity, pageLen, kvHeads, dim});
+    Init(kp, {capacity * int(parts.size()), pageLen, kvHeads, dim});
     Init(vp, kp.dims);
     std::vector<uint16_t> buffer(kp.Count(0), float_to_half(std::numeric_limits<float>::quiet_NaN()));
     for (int which = 0; which < 2; ++which) {
@@ -112,6 +113,17 @@ void Run(int kvHeads, int length, int rows, int layout, bool tail) {
                 }
             }
         }
+        // Each request owns physical pages with distinct values. Reusing a peer's
+        // page list would be visible even if both requests have identical lengths.
+        const size_t perRequest = size_t(capacity) * pageLen * kvHeads * dim;
+        for (size_t req = 1; req < parts.size(); ++req) {
+            auto dst = buffer.data() + req * perRequest;
+            std::copy_n(buffer.data(), perRequest, dst);
+            if (which == 1) {
+                for (size_t i = 0; i < perRequest; ++i)
+                    dst[i] = float_to_half(half_to_float(dst[i]) + .125f * req);
+            }
+        }
         Data &pool = which == 0 ? static_cast<Data &>(kp) : static_cast<Data &>(vp);
         Check(cudaMemcpy(pool.cudaData, buffer.data(), pool.GetBytes(), cudaMemcpyHostToDevice));
     }
@@ -127,10 +139,21 @@ void Run(int kvHeads, int length, int rows, int layout, bool tail) {
             for (int d = 0; d < dim; ++d)
                 queries[(h * rows + r) * dim + d] = float_to_half(tail ? 0.f : Query(h, r, d));
     Check(cudaMemcpy(q.cudaData, queries.data(), q.GetBytes(), cudaMemcpyHostToDevice));
-    Ints(qs, {0, rows});
-    Ints(ps, {0, pages});
-    Ints(pi, ids);
-    Ints(ls, {k.lastPageLen});
+    std::vector<int> offsets{0}, pageOffsets{0}, table, lengths;
+    for (int i = 0; i < int(parts.size()); ++i) {
+        // Different prefix lengths also exercise requests ending on different pages.
+        const int end = length - (parts.size() == 1 ? 0 : i % 3 * (pageLen / 2));
+        const int nPages = (end + pageLen - 1) / pageLen;
+        offsets.push_back(offsets.back() + parts[i]);
+        pageOffsets.push_back(pageOffsets.back() + nPages);
+        for (int j = 0; j < nPages; ++j) table.push_back(i * capacity + ids[j]);
+        lengths.push_back((end - 1) % pageLen + 1);
+    }
+    Require(offsets.back() == rows, "packed query shape");
+    Ints(qs, offsets);
+    Ints(ps, pageOffsets);
+    Ints(pi, table);
+    Ints(ls, lengths);
     Require(FastllmCudaHalfPagedAttentionBatchFastllmFallback(q, k, v, qs, ps, pi, ls, out, group, 1.f / 16),
             "attention failed");
     Check(cudaDeviceSynchronize());
@@ -143,6 +166,14 @@ void Run(int kvHeads, int length, int rows, int layout, bool tail) {
         launch();
         Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
         Check(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+        if (parts.size() > 1) {
+            for (int req = 0; req < int(parts.size()); ++req) {
+                int peer = int(parts.size()) - 1 - req;
+                for (int i = pageOffsets[req]; i < pageOffsets[req + 1]; ++i)
+                    table[i] += (peer - req) * capacity;
+            }
+            Check(cudaMemcpy(pi.cudaData, table.data(), table.size() * sizeof(int), cudaMemcpyHostToDevice));
+        }
         Check(cudaGraphLaunch(exec, cudaStreamPerThread));
         Check(cudaStreamSynchronize(cudaStreamPerThread));
         Check(cudaGraphExecDestroy(exec)); Check(cudaGraphDestroy(graph));
@@ -161,7 +192,9 @@ void Run(int kvHeads, int length, int rows, int layout, bool tail) {
     double maxError = 0;
     for (int r = 0; r < rows; ++r)
         for (int h = 0; h < heads; ++h) {
-            const int visible = length - rows + r + 1;
+            const int req = int(std::upper_bound(offsets.begin(), offsets.end(), r) - offsets.begin()) - 1;
+            const int end = (pageOffsets[req + 1] - pageOffsets[req] - 1) * pageLen + lengths[req];
+            const int visible = end - offsets[req + 1] + r + 1;
             double weights[61] = {}, denominator = 0;
             if (!tail) {
                 double scores[31], maximum = -std::numeric_limits<double>::infinity();
@@ -191,6 +224,7 @@ void Run(int kvHeads, int length, int rows, int layout, bool tail) {
                         expected += weights[t] * Value(h / group, t, d);
                     expected /= denominator;
                 }
+                expected += .125 * (capture ? int(parts.size()) - 1 - req : req);
                 double value = half_to_float(actual[(r * heads + h) * dim + d]);
                 double error = std::abs(value - expected);
                 maxError = std::max(maxError, error);
@@ -217,7 +251,18 @@ int main(int argc, char **argv) {
     try {
         std::string mode = argc > 1 ? argv[1] : "";
         benchmark = mode == "--bench";
-        capture = mode == "--graph";
+        if (mode == "--sm70-graph") {
+            int major, minor;
+            Check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
+            Check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0));
+            if (major != 7 || minor != 0) return 77;
+        }
+        capture = mode == "--graph" || mode == "--sm70-graph";
+        if (!benchmark) {
+            Run(1, 257, 16, 4, false, {1, 3, 0, 8, 4});
+            Run(2, 271, 24, 2, false, {0, 8, 8, 8, 0});
+            Run(1, 769, 128, 4, false, std::vector<int>(16, 8));
+        }
         bool quick = mode == "--quick" || capture;
         // Local KV head counts for TP1/2/3/4; this does not simulate collectives.
         for (int kvHeads : benchmark ? std::vector<int>{4} : std::vector<int>{1, 2, 4})

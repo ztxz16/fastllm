@@ -2880,6 +2880,12 @@ if (UNIT_TEST)
         set_tests_properties(cuda_matmul_single_rows PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
 
         if (NOT WIN32)
+            add_executable(cuda_paged_sm70_small_t_test test/basic/test_cuda_paged_sm70_small_t.cpp)
+            target_link_libraries(cuda_paged_sm70_small_t_test PRIVATE fastllm)
+            target_include_directories(cuda_paged_sm70_small_t_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            add_test(NAME cuda_paged_sm70_verify_graph COMMAND cuda_paged_sm70_small_t_test --sm70-graph)
+            set_tests_properties(cuda_paged_sm70_verify_graph PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 TIMEOUT 180)
+
             add_executable(cuda_paged_fragmented_attention_test test/basic/test_cuda_paged_fragmented_attention.cpp)
             target_link_libraries(cuda_paged_fragmented_attention_test PRIVATE fastllm)
             target_include_directories(cuda_paged_fragmented_attention_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
