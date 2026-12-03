@@ -6392,3 +6392,5 @@ bool FastllmCudaNativeFp8Fused(Data &input,Data &weight,Data &output,bool gate) 
     return fastllm_native_prefill::Fp8(static_cast<const half*>(input.cudaData),static_cast<const uint8_t*>(weight.cudaData),static_cast<const float*>(weight.extraCudaData[0]),nullptr,static_cast<half*>(output.cudaData),input.Count(0)/k,n,k,gate?1:2);
 }
 }
+
+#include "fastllm-dflash-linear-sm70.cuh"

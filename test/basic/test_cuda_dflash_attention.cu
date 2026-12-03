@@ -47,7 +47,7 @@ static std::vector<float> read(Data &x) {
     return result;
 }
 
-static void runCase(int queries,int cached,int runtime,int window,int group,int kvHeads,int device,bool bench=false) {
+static void runCase(int queries,int cached,int runtime,int window,int group,int kvHeads,int device) {
     const int heads=group*kvHeads,keys=cached+queries;
     Data q(FLOAT16),k(FLOAT16),v(FLOAT16),o(FLOAT16);
     init(q,heads,queries,queries,device,qvalue);
@@ -103,23 +103,10 @@ static void runCase(int queries,int cached,int runtime,int window,int group,int 
     const double elements=actual.size();
     CHECK(std::sqrt(sqError/elements)<1.e-5+0.003*std::sqrt(sqRef/elements));
     CHECK(maxError<0.001);
-    if(bench) {
-        cudaEvent_t a,b;CUDA(cudaEventCreate(&a));CUDA(cudaEventCreate(&b));
-        for(int state:{0,1,1,0}) {
-            setenv("FASTLLM_DFLASH_ATTENTION",state?"1":"0",1);
-            for(int i=0;i<10;i++)launch();
-            CUDA(cudaEventRecord(a,cudaStreamPerThread));
-            for(int i=0;i<100;i++)launch();
-            CUDA(cudaEventRecord(b,cudaStreamPerThread));CUDA(cudaEventSynchronize(b));
-            float ms;CUDA(cudaEventElapsedTime(&ms,a,b));
-            printf("BENCH q=%d cached=%d state=%d us=%.4f\n",queries,cached,state,ms*10);
-        }
-        CUDA(cudaEventDestroy(a));CUDA(cudaEventDestroy(b));
-    }
 }
 
 // One executable must follow both a resized request and a different request.
-static void testDynamicGraph(int device) {
+static void testDynamicGraph(int device, bool cpuReference) {
     constexpr int heads=8, kvHeads=2, rows=8, window=2048, active=6;
     if (!FastllmCudaDFlashGraphAttentionSupported(heads,kvHeads,rows,window)) return;
     const float scale=1.f/std::sqrt(128.f);
@@ -141,9 +128,33 @@ static void testDynamicGraph(int device) {
         init(v,kvHeads,keys,keys+33,device,[&](int h,int t,int d){return vvalue(h,t<cached?t:t-cached,d);});
         FastllmDFlashKvView meta{k.cudaData,v.cudaData,(int)k.strides[0],(int)v.strides[0],cached};
         CUDA(cudaMemcpy(view.cudaData,&meta,sizeof(meta),cudaMemcpyHostToDevice));
-        Data ref(FLOAT16);ref.dataDevice=CUDA;ref.dataDeviceIds={device};ref.Resize({heads,rows,128});ref.Allocate();
-        CHECK(FastllmCudaDFlashAttention(q,k,v,ref,heads/kvHeads,scale,active,window));
-        auto expected=read(ref);
+        std::vector<float> expected(heads * rows * 128);
+        if (cpuReference) {
+            // Volta's eager cuBLAS path accumulates in FP16. Compare the graph's
+            // FP32 reductions against the masked attention definition directly.
+            for (int h = 0; h < heads; ++h) for (int t = 0; t < rows; ++t) {
+                const int begin = std::max(0, cached + t - window + 1), end = cached + active;
+                std::vector<double> scores(end - begin);
+                for (int j = begin; j < end; ++j) {
+                    int pos = j < cached ? j : j - cached;
+                    for (int d = 0; d < 128; ++d)
+                        scores[j-begin] += qvalue(h,t,d) * kvalue(h/(heads/kvHeads),pos,d) * scale;
+                }
+                const double hi = *std::max_element(scores.begin(), scores.end());
+                double den = 0;
+                for (double &s : scores) { s = std::exp(s-hi); den += s; }
+                for (int d = 0; d < 128; ++d) {
+                    double acc = 0;
+                    for (int j = begin; j < end; ++j)
+                        acc += scores[j-begin] * vvalue(h/(heads/kvHeads),j < cached ? j : j-cached,d);
+                    expected[(h*rows+t)*128+d] = roundHalf(acc/den);
+                }
+            }
+        } else {
+            Data ref(FLOAT16);ref.dataDevice=CUDA;ref.dataDeviceIds={device};ref.Resize({heads,rows,128});ref.Allocate();
+            CHECK(FastllmCudaDFlashAttention(q,k,v,ref,heads/kvHeads,scale,active,window));
+            expected=read(ref);
+        }
         // Poison the proposal slots: replay must append K and V to the current address.
         for (Data *d : {&k,&v}) for(int h=0;h<kvHeads;++h)
             CUDA(cudaMemsetAsync(static_cast<uint16_t*>(d->cudaData)+h*d->strides[0]+cached*128,0xff,
@@ -234,10 +245,16 @@ int main(int argc,char **argv) {
         if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) return 77;
         int device=argc>1?std::atoi(argv[1]):0;CUDA(cudaSetDevice(device));
         cudaDeviceProp prop;CUDA(cudaGetDeviceProperties(&prop,device));
-        if(!((prop.major==7 && prop.minor==5) || prop.major>=8)) return 77;
+        const bool volta = prop.major == 7 && prop.minor == 0;
+        if (!(volta || (prop.major == 7 && prop.minor == 5) || prop.major >= 8)) return 77;
+        if (volta) CHECK(FastllmCudaDFlashGraphAttentionSupported(8, 2, 8, 2048));
         testBatchedProposalGraph(device, 8);
         testBatchedProposalGraph(device, 16); // Two Q32 tiles per request on SM75.
-        testDynamicGraph(device);
+        testDynamicGraph(device, volta);
+        if (volta) {
+            puts("PASS DFlash attention SM70 graph");
+            return 0; // The eager SM70 path remains cuBLAS.
+        }
         // Capacity padding poisons all unused slots. These cases cover growing
         // caches, window crossing, and rollback represented by partial blocks.
         for(int q:{1,2,3,4,5,6,7,8,16}) for(int cached:{0,1,127,128,129,2047,2048,2177})
@@ -249,7 +266,7 @@ int main(int argc,char **argv) {
         // Unsupported query count goes through the complete baseline fallback.
         runCase(17,257,15,128,4,2,device);
         for(int q=1;q<=8;q++) for(int cached:{128,512,1024,2048,2559})
-            runCase(q,cached,q,2048,4,8,device,!std::getenv("DFLASH_ATTN_NO_BENCH"));
+            runCase(q,cached,q,2048,4,8,device);
         CUDA(cudaDeviceSynchronize());printf("PASS DFlash attention SM75/SM80+ device=%d\n",device);
     } catch(const std::exception &e) {fprintf(stderr,"FAIL %s\n",e.what());return 1;}
     return 0; // Also valid when the sanitizer loader renames main for dlopen.

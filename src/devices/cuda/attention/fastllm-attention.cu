@@ -1618,13 +1618,13 @@ __global__ void FastllmDFlashImplicitAttentionMaskKernel(
     }
 }
 
-#ifdef FASTLLM_ENABLE_FLASHINFER
 namespace fastllm_dflash_attention {
 static bool FusedAttentionEnabled() {
     const char *setting = std::getenv("FASTLLM_DFLASH_ATTENTION");
     return !setting || std::strcmp(setting, "1") == 0;
 }
 
+#ifdef FASTLLM_ENABLE_FLASHINFER
 // Reuse FlashInfer's attention and split-KV merge kernels. DFlash is
 // bidirectional within the draft block; inactive draft
 // slots are masked, and each query has its own sliding-window boundary.
@@ -1722,8 +1722,8 @@ inline cudaError_t Run(const half *q, const half *k, const half *v, half *out, h
         reinterpret_cast<uint4 *>(nhd), reinterpret_cast<uint4 *>(out), heads, queries);
     return cudaGetLastError();
 }
-} // namespace fastllm_dflash_attention
 #endif
+} // namespace fastllm_dflash_attention
 
 #include "fastllm-dflash-graph.cuh"
 

@@ -47,6 +47,7 @@
 #include "devices/cuda/fastllm-dflash-graph.h"
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
+#include "devices/cuda/fastllm-cuda-device-scope.h"
 
 #include "devices/cuda/fastllm-cuda-gdn-prepare.h"
 #include "devices/cuda/fastllm-cuda-rmsnorm-small-linear.h"
@@ -453,14 +454,20 @@ namespace fastllm {
     static bool Qwen35DFlashTpDefaultTopology(
             const std::vector<int> &devices,
             const std::map<int, int> &ratios) {
-        if (devices.size() != 2) {
+        if (devices.size() < 2) return false;
+        if (devices.size() > 2 && !std::all_of(devices.begin(), devices.end(), [](int device) {
+                CudaDeviceScope selected({device});
+                return FastllmCudaRuntimeArch() == 70;
+            })) {
             return false;
         }
         auto ratioFor = [&](int device) {
             auto it = ratios.find(device);
             return it == ratios.end() ? 1 : std::max(1, it->second);
         };
-        return ratioFor(devices[0]) == ratioFor(devices[1]);
+        return std::all_of(devices.begin() + 1, devices.end(), [&](int peer) {
+            return ratioFor(devices.front()) == ratioFor(peer);
+        });
     }
 
     static bool Qwen35DFlashBackboneTpEnabledFor(
@@ -30102,7 +30109,7 @@ namespace fastllm {
         if (!Qwen35DFlashBackboneTpEnabledFor(devices, ratios)) {
             std::printf(
                 "[Qwen3.5 DFlash2] backbone TP skipped: the default "
-                "path requires two equal-ratio GPUs; set "
+                "topology is unsupported; set "
                 "FASTLLM_CUDA_DFLASH_TP_BACKBONE=force before model load "
                 "to override.\n");
             std::fflush(stdout);
@@ -31332,7 +31339,27 @@ namespace fastllm {
                 FastllmCudaCurrentThreadStreamWaitEvent(ranks.at(devices[r]).done);
         }
 
-        void ShardedMlp(const std::vector<int> &devices, Data &input, Data &gateup, Data &down, Data &output) {
+        std::map<const Data *, std::unique_ptr<Data>> packedLinears;
+        bool preparedLinears = false;
+        void PrepareLinear(const Data &w) {
+            if (packedLinears.count(&w)) return;
+            auto packed = std::make_unique<Data>();
+            if (FastllmCudaDFlashPackSm70(w, *packed))
+                packedLinears.emplace(&w, std::move(packed));
+        }
+        void PrepareShards(const Data &w) {
+            for (const auto &shard : w.multiDeviceDatas) {
+                if (!shard.second) continue;
+                CudaDeviceScope selected({shard.first});
+                PrepareLinear(*shard.second);
+            }
+        }
+        bool Project(const Data &input, const Data &w, Data &out) const {
+            auto it = packedLinears.find(&w);
+            return it != packedLinears.end() && FastllmCudaDFlashProjectSm70(input, *it->second, w, out);
+        }
+
+        void ShardedMlp(const std::vector<int> &devices, Data &input, Data &gateup, Data &down, Data &output, Qwen35DFlashComputeWorkspace &weights) {
             Data half;
             Data *source = &input;
             if (gateup.dataType == NVFP4_BLOCK_16 && input.dataType != FLOAT16) {
@@ -31343,15 +31370,27 @@ namespace fastllm {
                 int peer = devices[r];
                 auto &runner = Qwen35DFlashThreadLocalRunner(peer);
                 Data middle, activated;
-                qwen3cuda::Qwen3CudaLinearSwiglu(runner, localInput, *gateup.multiDeviceDatas.at(peer),
-                                                *GetEmptyData(), middle, activated);
-                qwen3cuda::Qwen3CudaLinear(runner, activated, *down.multiDeviceDatas.at(peer),
-                                          *GetEmptyData(), ranks.at(peer).partial);
+                Data &g = *gateup.multiDeviceDatas.at(peer), &d = *down.multiDeviceDatas.at(peer);
+                if (weights.Project(localInput, g, middle)) {
+                    qwen3cuda::Qwen3CudaSwiglu(runner, middle, activated);
+                } else {
+                    qwen3cuda::Qwen3CudaLinearSwiglu(runner, localInput, g, *GetEmptyData(), middle, activated);
+                }
+                if (!weights.Project(activated, d, ranks.at(peer).partial)) {
+                    qwen3cuda::Qwen3CudaLinear(runner, activated, d, *GetEmptyData(), ranks.at(peer).partial);
+                }
             });
             auto &sum = ranks.at(device).partial;
             if (devices.size() == 2 && sum.dataType == FLOAT16 && input.dataType == BFLOAT16) {
                 PrepareTensor(output, device, input.dataType, sum.dims);
                 if (FastllmCudaDFlashReducePeer(sum, ranks.at(devices[1]).partial, output)) return;
+            }
+            if (devices.size() > 2 && sum.dataType == BFLOAT16 && input.dataType == BFLOAT16 &&
+                FastllmCudaRuntimeArch() == 70) {
+                PrepareTensor(output, device, BFLOAT16, sum.dims);
+                std::vector<const Data *> parts;
+                for (int peer : devices) parts.push_back(&ranks.at(peer).partial);
+                if (FastllmCudaDFlashSumPeers(parts, output)) return;
             }
             for (size_t r = 1; r < devices.size(); ++r) {
                 auto &rank = ranks.at(devices[r]);
@@ -32613,7 +32652,7 @@ namespace fastllm {
         const bool graphTp = devices.size() > 1 && threadTpWeightsPrepared.load(std::memory_order_acquire) &&
             threadTpPreparedDevices == devices && !threadTpLmHeadScheme.empty() &&
             (!dflashTpBackbonePrepared || dflashTpPairedMlpPrepared) && FastllmCudaPeerAccessInit(devices);
-        if ((devices.size() <= 1 || graphTp) && useCudaEmbedding && !useShortlist && sampled &&
+        if ((devices.size() <= 1 || graphTp) && dflashHeadDim == 128 && useCudaEmbedding && !useShortlist && sampled &&
             Qwen35EnvDefaultEnabled("FASTLLM_CUDA_GRAPH") && useImplicitAttention &&
             FastllmCudaDFlashGraphAttentionSupported(dflashHeads, dflashKvHeads, blockSize, dflashSlidingWindow)) {
             auto &workspace = GetQwen35CudaGraphWorkspace(this, device);
@@ -32707,6 +32746,27 @@ namespace fastllm {
                 }
             }
         }
+        if (graph && graphTp && !books->preparedLinears && devices.size() > 2 &&
+            !GetLowMemMode() && FastllmCudaRuntimeArch() == 70 && totalTokens <= 8 && Qwen35DraftQuantMode() == "nvfp4") {
+            for (int l = 0; l < dflashLayers; ++l) {
+                const auto prefix = "dflash.layers." + std::to_string(l) + ".";
+                for (const char *suffix : {"self_attn.mergeqkv.weight", "self_attn.o_proj.weight",
+                        "mlp.gateup_proj.weight", "mlp.down_proj.weight",
+                        "attention_conv.kernel_projection.weight", "mlp_conv.kernel_projection.weight"}) {
+                    auto found = weight.weight.find(prefix + suffix);
+                    if (found == weight.weight.end()) continue;
+                    auto &w = found->second;
+                    if (w.multiDeviceData) books->PrepareShards(w);
+                    else books->PrepareLinear(w);
+                }
+            }
+            books->PrepareShards(weight["lm_head.weight"]);
+            books->preparedLinears = true;
+        }
+        auto project = [&](Data &input, Data &w, const Data &bias, Data &output) {
+            if (books && bias.dims.empty() && books->Project(input, w, output)) return;
+            RunDFlashLinear(input, w, bias, output);
+        };
         if (!graph) positions.ToDevice(DataDevice::CUDA, {device}, true);
         Data &ropePositions = graph ? graph->positions : positions;
         auto computeDraft = [&](Data &candidateTopK, Data &selectorHidden) {
@@ -32784,7 +32844,7 @@ namespace fastllm {
             RMSNorm(hiddenStates,
                     weight[prefix + "input_layernorm.weight"],
                     dflashRmsNormEps, normalized);
-            RunDFlashLinear(normalized,
+            project(normalized,
                    weight[prefix +
                           "attention_conv.kernel_projection.weight"],
                    *GetEmptyData(), attentionDynamic);
@@ -32800,7 +32860,7 @@ namespace fastllm {
             if (mergedQkvIt != weight.weight.end()) {
                 const int qChannels = dflashHeads * dflashHeadDim;
                 const int kvChannels = dflashKvHeads * dflashHeadDim;
-                RunDFlashLinear(attentionInput, mergedQkvIt->second,
+                project(attentionInput, mergedQkvIt->second,
                        *GetEmptyData(), mergedQkv);
                 for (auto item : {
                          std::make_pair(&query, dflashHeads),
@@ -32958,7 +33018,7 @@ namespace fastllm {
 
             }
             Data attentionOutput, convolvedAttention;
-            RunDFlashLinear(attentionHeads,
+            project(attentionHeads,
                    weight[prefix + "self_attn.o_proj.weight"],
                    *GetEmptyData(), attentionOutput);
             dynamicConvolve(
@@ -32970,7 +33030,7 @@ namespace fastllm {
                     weight[prefix + "post_attention_layernorm.weight"],
                     dflashRmsNormEps, normalized);
             Data mlpDynamic, mlpInput;
-            RunDFlashLinear(normalized,
+            project(normalized,
                    weight[prefix +
                           "mlp_conv.kernel_projection.weight"],
                    *GetEmptyData(), mlpDynamic);
@@ -32988,7 +33048,7 @@ namespace fastllm {
                 if (graph && graphTp && dflashTpPairedMlpPrepared &&
                     Qwen35DFlashHasTpShards(gateupIt->second, devices) &&
                     Qwen35DFlashHasTpShards(downIt->second, devices)) {
-                    graph->ShardedMlp(devices, mlpInput, gateupIt->second, downIt->second, mlpOutput);
+                    graph->ShardedMlp(devices, mlpInput, gateupIt->second, downIt->second, mlpOutput, *books);
                     pairedTpMlp = true;
                 } else {
                     pairedTpMlp = RunDFlashTensorParallelMlp(device, mlpInput, gateupIt->second,
@@ -33149,6 +33209,8 @@ namespace fastllm {
                     projected = FastllmCudaTryFp8DraftScoresFromPacket(hidden, slotHidden.dims, weightShard,
                                                                       *bias, localLogits);
 #endif
+                if (!projected && !shareFp8Input && !useShortlist && bias->dims.empty() && books)
+                    projected = books->Project(hidden, weightShard, localLogits);
                 if (!projected) {
                     Data localHidden;
                     Data *source = &hidden;

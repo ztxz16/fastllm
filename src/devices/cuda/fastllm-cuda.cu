@@ -18642,6 +18642,36 @@ bool FastllmCudaDFlashReducePeer(const fastllm::Data &local, const fastllm::Data
     return true;
 }
 
+namespace {
+struct DFlashPeerPartials { const __nv_bfloat16 *ptrs[8]; };
+__global__ void DFlashSumPeerPartials(DFlashPeerPartials partials, int ranks,
+                                     __nv_bfloat16 *out, size_t count) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    __nv_bfloat16 sum = partials.ptrs[0][i];
+    for (int r = 1; r < ranks; ++r)
+        sum = __float2bfloat16_rn(__bfloat162float(sum) + __bfloat162float(partials.ptrs[r][i]));
+    out[i] = sum;
+}
+}
+bool FastllmCudaDFlashSumPeers(const std::vector<const fastllm::Data *> &partials, fastllm::Data &out) {
+    if (partials.size() < 2 || partials.size() > 8 || out.dataType != fastllm::BFLOAT16 ||
+        !out.cudaData || !FastllmCudaDataHasDenseStrides(out)) return false;
+    DFlashPeerPartials args{};
+    for (size_t i = 0; i < partials.size(); ++i) {
+        const auto *p = partials[i];
+        if (!p || p->dataType != out.dataType || p->dims != out.dims || !p->cudaData ||
+            !FastllmCudaDataHasDenseStrides(*p)) return false;
+        args.ptrs[i] = static_cast<const __nv_bfloat16 *>(p->cudaData);
+    }
+    const size_t count = out.Count(0);
+    if (!count) return false;
+    DFlashSumPeerPartials<<<(count+255)/256,256,0,cudaStreamPerThread>>>(
+        args, partials.size(), static_cast<__nv_bfloat16 *>(out.cudaData), count);
+    checkCudaErrors("DFlash peer partial sum", cudaGetLastError());
+    return true;
+}
+
 // Eight adjacent channels share each dynamic coefficient. Keep the BF16
 // rounding after the coefficient, product and sum, including the first tap.
 template<bool AddResidual>
@@ -19599,6 +19629,49 @@ static __global__ void FastllmDFlashWarpMergeTopK(const int *packed, float *outp
     }
 }
 
+// Within each warp keep its best k, then merge the two sorted lists. Only
+// those 2*k entries can participate in the global top-k (k <= warpSize).
+__global__ void FastllmDFlashMergeTwoWarps(const int *packed, float *output,
+        int ranks, int rows, int first, int k) {
+    const int tid = threadIdx.x, lane = tid % 32, row = blockIdx.x;
+    int id = INT_MAX;
+    float score = -1.e30f;
+    if (tid < ranks * k) {
+        const size_t plane = size_t(rows) * k;
+        const size_t index = (tid / k) * 2 * plane + size_t(first + row) * k + tid % k;
+        const float value = __int_as_float(packed[index + plane]);
+        if (value >= score) { id = packed[index]; score = value; }
+    }
+    // Sort one warp descending, the other ascending, to form a bitonic row.
+    #pragma unroll
+    for (int width = 2; width <= 32; width *= 2) {
+        #pragma unroll
+        for (int step = width / 2; step; step /= 2) {
+            const int otherId = __shfl_xor_sync(0xffffffff, id, step);
+            const float other = __shfl_xor_sync(0xffffffff, score, step);
+            const bool best = ((tid & step) == 0) == ((tid & width) == 0);
+            if (best == (other > score || (other == score && otherId < id))) { score = other; id = otherId; }
+        }
+    }
+    __shared__ int ids[32];
+    __shared__ float scores[32];
+    if (tid >= 32) { ids[lane] = id; scores[lane] = score; }
+    __syncthreads();
+    if (tid >= 32) return;
+    if (scores[lane] > score || (scores[lane] == score && ids[lane] < id)) {
+        score = scores[lane]; id = ids[lane];
+    }
+    #pragma unroll
+    for (int step = 16; step; step /= 2) {
+        const int otherId = __shfl_xor_sync(0xffffffff, id, step);
+        const float other = __shfl_xor_sync(0xffffffff, score, step);
+        if (((lane & step) == 0) == (other > score || (other == score && otherId < id))) {
+            score = other; id = otherId;
+        }
+    }
+    if (lane < k) { size_t i = (size_t(row) * k + lane) * 2; output[i] = float(id); output[i+1] = score; }
+}
+
 __global__ void FastllmDFlashMergeTopKKernel(
         const int *packedCandidates, float *output,
         int ranks, int localRows, int firstRow,
@@ -19676,6 +19749,10 @@ bool FastllmCudaDFlashMergeTopK(
         FastllmDFlashWarpMergeTopK<<<(outputRows + 3) / 4, 128, 0, cudaStreamPerThread>>>(
                 (const int *)packedCandidates.cudaData, (float *)output.cudaData,
                 ranks, localRows, firstRow, outputRows, topk);
+    } else if (topk <= 32 && ranks <= 64 / topk) {
+        FastllmDFlashMergeTwoWarps<<<outputRows, 64, 0, cudaStreamPerThread>>>(
+            (const int *)packedCandidates.cudaData, (float *)output.cudaData,
+            ranks, localRows, firstRow, topk);
     } else {
         FastllmDFlashMergeTopKKernel<<<outputRows, 32, 0, cudaStreamPerThread>>>(
                 (const int *)packedCandidates.cudaData, (float *)output.cudaData,

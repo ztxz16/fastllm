@@ -4749,7 +4749,6 @@ if (UNIT_TEST)
         fastllm_add_checked_test(cuda_dflash_rope cuda_dflash_rope_test "ALL_PASS cases=" 600)
         set_tests_properties(cuda_dflash_attention cuda_dflash_rope PROPERTIES
             LABELS cuda RUN_SERIAL TRUE)
-        set_tests_properties(cuda_dflash_attention PROPERTIES ENVIRONMENT "DFLASH_ATTN_NO_BENCH=1")
 
         if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
             add_executable(cuda_dflash_graph_test test/basic/test_cuda_dflash_graph.cu)

@@ -77,6 +77,39 @@ static void checkPeerReduction() {
     require(read16(actual, count) == read16(expected, count), "peer FP16 sum to BF16 differs");
 }
 
+static void checkMultiRankPeerSum() {
+    std::vector<int> devices;
+    for (int i = 0; i < std::min(4, FastllmCudaGetDeviceCount()); ++i) devices.push_back(i);
+    if (devices.size() < 2 || !FastllmCudaPeerAccessInit(devices)) return;
+    constexpr int count = 1031;
+    std::vector<Data> inputs(devices.size()), rootInputs(devices.size());
+    std::vector<const Data *> parts;
+    for (int device : devices) {
+        std::vector<float> values(count);
+        for (int i = 0; i < count; ++i)
+            values[i] = float((i * (device + 3) + 13) % 137 - 64) / (7 + device);
+        Data host(BFLOAT16, {count}, values);
+        inputs[device].CopyFrom(host);
+        rootInputs[device].CopyFrom(host);
+        inputs[device].ToDevice(DataDevice::CUDA, {device}, true);
+        FastllmCudaSetDevice(device);
+        ForceDeviceSync();
+        FastllmCudaSetDevice(0);
+        rootInputs[device].ToDevice(DataDevice::CUDA, {0}, true);
+        parts.push_back(&inputs[device]);
+    }
+    Data actual(BFLOAT16, {count});
+    actual.ToDevice(DataDevice::CUDA, {0}, false);
+    actual.Allocate(false);
+    require(FastllmCudaDFlashSumPeers(parts, actual), "peer sum unavailable");
+    for (size_t i = 1; i < parts.size(); ++i)
+        require(FastllmCudaAddTo(rootInputs[0], rootInputs[i], 1.f), "reference add failed");
+    actual.ToDevice(DataDevice::CPU);
+    rootInputs[0].ToDevice(DataDevice::CPU);
+    require(std::memcmp(actual.cpuData, rootInputs[0].cpuData, actual.GetBytes()) == 0,
+            "multi-rank sum changed the BF16 rounding order");
+}
+
 static void checkCandidateMerge(int ranks, int k) {
     constexpr int rows = 7, first = 1, count = 5;
     const int plane = rows * k;
@@ -171,9 +204,10 @@ int main() {
     checkHalfShardGather(1024, 8, 0);
     checkHalfShardGather(1027, 1, 3);
     checkPeerReduction();
+    checkMultiRankPeerSum();
     checkDeviceProposals(1024, 1.f);
     checkDeviceProposals(65536, .95f); // Multi-CTA in-place softmax and top-p scratch reuse.
-    for (int ranks : {1, 2, 3}) for (int k : {1, 7, 16, 17, 50}) checkCandidateMerge(ranks, k);
+    for (int ranks : {1, 2, 3, 4}) for (int k : {1, 7, 16, 17, 32, 50}) checkCandidateMerge(ranks, k);
     const int lens[] = {1, 4, 8}, past[] = {2, 11, 7}, positions[] = {2, 4094, 1000000};
     constexpr int requests = 3, features = 3, width = 31, layers = 5, heads = 2, dim = 128;
     constexpr int columns = layers * 2 * heads * dim;

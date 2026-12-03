@@ -18,6 +18,12 @@ void FastllmCudaDFlashGatherHalfShard(const void *source, float *destination,
 bool FastllmCudaDFlashReducePeer(const fastllm::Data &local, const fastllm::Data &peer,
                                 fastllm::Data &output);
 
+bool FastllmCudaDFlashSumPeers(const std::vector<const fastllm::Data *> &partials, fastllm::Data &output);
+
+bool FastllmCudaDFlashPackSm70(const fastllm::Data &weight, fastllm::Data &packed);
+bool FastllmCudaDFlashProjectSm70(const fastllm::Data &input, const fastllm::Data &packed,
+                                 const fastllm::Data &weight, fastllm::Data &output);
+
 // Refreshed before replay: a request can grow or compact either KV allocation.
 struct FastllmDFlashKvView {
     void *key, *value;
