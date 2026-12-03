@@ -4321,10 +4321,6 @@ bool FastllmCudaNaiveBatchDraftAttention(const fastllm::Data &query,
             }
         };
         const int arch = FastllmCudaRuntimeArch();
-        static const bool forceSmallFlash = [] {
-            const char *v = std::getenv("FASTLLM_DRAFT_FLASH_SMALL");
-            return v && std::atoi(v) == 1;
-        }();
         static thread_local int cachedSmsDevice = -1, cachedSmsCount = 132;
         const int curDevice = FastllmCudaGetDevice();
         if (cachedSmsDevice != curDevice) {
@@ -4336,13 +4332,9 @@ bool FastllmCudaNaiveBatchDraftAttention(const fastllm::Data &query,
         const int totalCtas = int(grid.x) * int(grid.y) * int(grid.z);
         const int wWide = (totalCtas + 2 * cachedSmsCount - 1) / (2 * cachedSmsCount);
         const int wCur  = (totalCtas + 3 * cachedSmsCount - 1) / (3 * cachedSmsCount);
-        static const bool disableWideKv = [] {
-            const char *v = std::getenv("FASTLLM_DRAFT_FLASH_WIDE_KV");
-            return v && std::atoi(v) == 0;
-        }();
-        const bool preferWideKv = !disableWideKv && arch >= 90 && window >= 256 && wWide <= wCur;
+        const bool preferWideKv = arch >= 90 && window >= 256 && wWide <= wCur;
         auto launchFlash = [&](auto batch) {
-            if (forceSmallFlash || count <= 2) {
+            if (count <= 2) {
                 launchBound(batch);
             } else {
                 constexpr size_t wideShared = sizeof(DraftFlashWideKvTraits::SharedStorageSingle);
@@ -8977,12 +8969,8 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         localCapacity > naive_topk::kTopK;
     constexpr size_t sortBytes = naive_indexer_sortpack::SortBytes<256, 5, true, false>();
     auto sort = naive_indexer_sortpack::SortPack<256, 5, true, false, VerifyTopK>;
-    static const bool sortHigherTopK = [] {
-        const char *v = std::getenv("FASTLLM_INDEXER_SORT_HIGHER");
-        return v && std::atoi(v) != 0;
-    }();
-    auto orderedTopKKernel = sortHigherTopK ? ordered::OrderedTopK<true> : ordered::OrderedTopK<false>;
-    auto balancedTopKKernel = sortHigherTopK ? ordered::BalancedOrderedTopK<true> : ordered::BalancedOrderedTopK<false>;
+    auto orderedTopKKernel = ordered::OrderedTopK<false>;
+    auto balancedTopKKernel = ordered::BalancedOrderedTopK<false>;
     auto balancedTopKBlocks = [&]() -> int {
         static std::mutex mutex;
         static std::map<std::pair<int, const void *>, int> cache;
@@ -10457,30 +10445,22 @@ bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::
             useCompact = total > naive_attention_bulk::BatchLimit && CompactAttentionSupported(rows);
             // Wave-quantization dynamic Split-KV for Groups=2 (2 CTAs/SM).
             if (groupsPerBlock == 2) {
-                static const int dsaSplitEnv = [] {
-                    const char *v = std::getenv("FASTLLM_DSA_SPLIT");
-                    return v ? std::atoi(v) : 0;
-                }();
                 const int launchRows = std::min(total, useCompact ? naive_attention_bulk::CompactLimit : limit);
                 int bestS = 1;
-                if (dsaSplitEnv >= 1 && dsaSplitEnv <= 4) {
-                    bestS = dsaSplitEnv;
-                } else {
-                    int sms = 148;
-                    int dev = 0;
-                    if (cudaGetDevice(&dev) == cudaSuccess)
-                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-                    const int wave = std::max(1, sms * 2);
-                    const int baseBlocks = launchRows * (kvHeads / 2);
-                    if (baseBlocks < 3 * wave) {
-                        double bestCost = double((baseBlocks + wave - 1) / wave);
-                        for (int s = 2; s <= 4; ++s) {
-                            const int waves = (baseBlocks * s + wave - 1) / wave;
-                            const double cost = double(waves) / double(s) + 0.065;
-                            if (cost + 1e-6 < bestCost) {
-                                bestCost = cost;
-                                bestS = s;
-                            }
+                int sms = 148;
+                int dev = 0;
+                if (cudaGetDevice(&dev) == cudaSuccess)
+                    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+                const int wave = std::max(1, sms * 2);
+                const int baseBlocks = launchRows * (kvHeads / 2);
+                if (baseBlocks < 3 * wave) {
+                    double bestCost = double((baseBlocks + wave - 1) / wave);
+                    for (int s = 2; s <= 4; ++s) {
+                        const int waves = (baseBlocks * s + wave - 1) / wave;
+                        const double cost = double(waves) / double(s) + 0.065;
+                        if (cost + 1e-6 < bestCost) {
+                            bestCost = cost;
+                            bestS = s;
                         }
                     }
                 }

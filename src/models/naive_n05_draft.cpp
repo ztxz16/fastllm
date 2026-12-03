@@ -4103,12 +4103,8 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
             [](const auto &r) { return r->samplingRank >= 0; })) {
         capture.logitsDestinations.reserve(rounds.size());
         for (auto &round : rounds) capture.logitsDestinations.push_back(round->targetLogits);
-        static const bool enableRawBf16 = [] {
-            const char *v = std::getenv("FASTLLM_RAW_BF16_GATHER");
-            return !v || std::atoi(v) != 0;
-        }();
         const int vocab = weight["lm_head.weight"].dims[0];
-        if (!earlyVerified && enableRawBf16 && vocab >= 16384 && (vocab & 7) == 0) {
+        if (!earlyVerified && vocab >= 16384 && (vocab & 7) == 0) {
             std::vector<int> perRank(tpDevices.size(), 0);
             for (const auto &r : rounds)
                 if (r->samplingRank >= 0 && r->samplingRank < int(perRank.size()))

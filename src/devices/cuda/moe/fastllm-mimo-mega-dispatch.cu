@@ -133,11 +133,6 @@ extern "C" int fastllm_ep8_mega_moe_run_batched_prepacked(void *p, const void *x
 #endif
     return h->api->run_batched(h->inner,x,y,i,s,rows,capacity,live);
 }
-extern "C" void fastllm_ep8_mega_moe_set_tune(int bm256, int bm512, int rp, int pdl) {
-#ifdef FASTLLM_MIMO_MEGA_SM100
-    fastllm_sm100_mega_moe_set_tune(bm256, bm512, rp, pdl);
-#endif
-}
 extern "C" size_t fastllm_ep8_mega_moe_prefill_workspace_bytes(int rows, int ranks) {
     const auto *a = select(); return a ? a->prefill_workspace_bytes(rows,ranks) : 0;
 }

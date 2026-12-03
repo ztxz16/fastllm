@@ -792,11 +792,7 @@ bool NaiveN05FlashModel::ExtendPrivateVerifyPages(const std::pair<Data, Data> &k
 // Full KV stays beyond the logical end. SWA writes to its verification staging area.
 void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::unique_ptr<DraftRound>> &rounds,
         TargetCapture &capture) {
-    static const bool allowSingleNodeContinue = [] {
-        const char *v = std::getenv("FASTLLM_CONTINUE_VERIFY");
-        return !v || v[0] != '0';
-    }();
-    if (!canQueueAnotherVerify || (!IsPDDecode() && !allowSingleNodeContinue) ||
+    if (!canQueueAnotherVerify ||
         saveHistoryChat || HasPDResidentPrefixCache() || sparseKv ||
         !attentionParallel || AttentionTPSize() != 1 || tpPagedCaches.size() != tpDevices.size() ||
         !capture.ringVerify || capture.packedRows.size() != rounds.size()) return;
@@ -1146,14 +1142,10 @@ void NaiveN05FlashModel::QueueContinuedVerification(const std::vector<std::uniqu
             FastllmCudaEventRecordCurrentThread(r.storage->gatherReady);
         });
         if (resized) dp.servingTransfer->ResetForReplay(dp.servingRows);
-        static const bool enableRawBf16 = [] {
-            const char *v = std::getenv("FASTLLM_RAW_BF16_GATHER");
-            return !v || std::atoi(v) != 0;
-        }();
         const bool noSmallOwner = std::all_of(destinations.begin(), destinations.end(), [](const auto &d) {
             return d.empty() || int(d.size()) > kFastllmMtpSmallRejectionMaxBatch;
         });
-        frame->rawBf16Logits = enableRawBf16 && noSmallOwner && vocab >= 16384 && (vocab & 7) == 0 &&
+        frame->rawBf16Logits = noSmallOwner && vocab >= 16384 && (vocab & 7) == 0 &&
             arrivalsRawBf16Ok &&
             std::all_of(rounds.begin(), rounds.end(), [&](const auto &r) {
                 return !r->greedy && !r->config.tool_call_grammar &&

@@ -15,7 +15,6 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
-#include <cstdlib>
 #include <string>
 #include <deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh>
 // NVCC 13 can emit an unqualified inf literal in its host stub.
@@ -44,26 +43,6 @@ template<int BM, bool RegisterPull = false> struct Tile {
 static_assert(Tile<16>::STAGES == 11 && Tile<32>::STAGES == 10);
 static_assert(Tile<16, true>::STAGES == 12 && Tile<32, true>::STAGES == 11);
 static_assert(Tile<128, false>::STAGES == 7 && Tile<128, true>::STAGES == 8);
-struct MegaTuneConfig {
-    int bm256 = 0;
-    int bm512 = 0;
-    int rp = 1;
-    int pdl = 0;
-    bool initialized = false;
-    void init() {
-        if (initialized) return;
-        initialized = true;
-        auto envInt = [](const char *name, int def) {
-            const char *v = std::getenv(name);
-            return (v && *v) ? std::atoi(v) : def;
-        };
-        bm256 = envInt("FASTLLM_MEGA_BM", 0);
-        bm512 = envInt("FASTLLM_MEGA_BM512", 0);
-        rp = envInt("FASTLLM_MEGA_RP", 1);
-        pdl = envInt("FASTLLM_MEGA_PDL", 0);
-    }
-};
-MegaTuneConfig gMegaTune;
 thread_local std::string error;
 void check(cudaError_t s) { if (s != cudaSuccess) throw std::runtime_error(cudaGetErrorString(s)); }
 template<typename Kernel>
@@ -467,12 +446,11 @@ template<int R> struct Mega {
                         rows, live, ready, R);
                 }
             }
-            gMegaTune.init();
             cudaLaunchAttribute attrs[2]{};
             attrs[0].id=cudaLaunchAttributeClusterDimension; attrs[0].val.clusterDim={2,1,1};
             cudaLaunchConfig_t config{}; config.gridDim=dim3(SMS); config.blockDim=dim3(512);
             config.dynamicSmemBytes=Tile<BM,RegisterPull>::SMEM; config.stream=stream; config.attrs=attrs; config.numAttrs=1;
-            if ((SingleVerify && R == 8) || (!prefill && R == 8 && gMegaTune.pdl)) {
+            if constexpr (SingleVerify && R == 8) {
                 attrs[1].id=cudaLaunchAttributeProgrammaticStreamSerialization;
                 attrs[1].val.programmaticStreamSerializationAllowed=1;
                 config.numAttrs=2;
@@ -620,8 +598,7 @@ extern "C" int fastllm_sm100_mega_moe_run_masked(void *p,const void *x,void *y,c
     if (!p) { error="Missing MegaMoE handle"; return 0; }
     if (static_cast<LayerBase *>(p)->ranks==1) return Mega<1>::run(p,x,y,i,s,rows,live);
     if (static_cast<LayerBase *>(p)->ranks==4) return Mega<4>::run(p,x,y,i,s,rows,live);
-    gMegaTune.init();
-    if (static_cast<Mega<8>::Layer *>(p)->mxfp4 && gMegaTune.rp)
+    if (static_cast<Mega<8>::Layer *>(p)->mxfp4)
         return Mega<8>::run<16,CAP,false,true>(p,x,y,i,s,rows,live);
     return Mega<8>::run(p,x,y,i,s,rows,live);
 }
@@ -631,17 +608,13 @@ extern "C" int fastllm_sm100_mega_moe_run(void *p,const void *x,void *y,const in
 namespace {
 template<bool Prepacked>
 int runBatchedSm100(void *p,const void *x,void *y,const int32_t *i,const float *s,int rows,int capacity,const int *live) {
-    gMegaTune.init();
     if (p && static_cast<LayerBase *>(p)->ranks == 8 && rows >= 0 && rows <= capacity &&
         (capacity == EP8_CAP || capacity == CAP || capacity == MID_CAP)) {
         const auto &l = *static_cast<Mega<8>::Layer *>(p);
         if (l.mxfp4) {
-            const bool rp = gMegaTune.rp != 0;
             if (capacity == MID_CAP)
-                return rp ? Mega<8>::run<32,CAP,false,true,Prepacked>(p,x,y,i,s,rows,live)
-                          : Mega<8>::run<32,CAP,false,false,Prepacked>(p,x,y,i,s,rows,live);
-            return rp ? Mega<8>::run<128,CAP,false,true,Prepacked>(p,x,y,i,s,rows,live)
-                      : Mega<8>::run<128,CAP,false,false,Prepacked>(p,x,y,i,s,rows,live);
+                return Mega<8>::run<32,CAP,false,true,Prepacked>(p,x,y,i,s,rows,live);
+            return Mega<8>::run<128,CAP,false,true,Prepacked>(p,x,y,i,s,rows,live);
         }
     }
     if (p && capacity == EP8_CAP && rows >= 0 && rows <= capacity && static_cast<LayerBase *>(p)->ranks == 8)
@@ -659,13 +632,6 @@ int runBatchedSm100(void *p,const void *x,void *y,const int32_t *i,const float *
     return static_cast<LayerBase *>(p)->ranks==4 ? Mega<4>::run<32>(p,x,y,i,s,rows,live)
                                                : Mega<8>::run<32,CAP,false,false,Prepacked>(p,x,y,i,s,rows,live);
 }
-}
-extern "C" void fastllm_sm100_mega_moe_set_tune(int bm256, int bm512, int rp, int pdl) {
-    gMegaTune.initialized = true;
-    gMegaTune.bm256 = bm256;
-    gMegaTune.bm512 = bm512;
-    gMegaTune.rp = rp;
-    gMegaTune.pdl = pdl;
 }
 extern "C" int fastllm_sm100_mega_moe_input_buffers(void *p, int capacity, FastllmMimoMegaInputBuffers *out) {
     if (!p || !out || static_cast<LayerBase *>(p)->ranks != 8) return 0;
