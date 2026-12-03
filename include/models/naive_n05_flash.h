@@ -866,6 +866,7 @@ namespace fastllm {
         std::vector<std::shared_ptr<CudaWorkspace>> pdPrefillArenas;
         void WarmPDPrefillMemory();
         void PrepareTensorParallelMemory();
+        void WarmUnevenEpPrefillGather(int maxRows);
         std::vector<Data> tpDraftHeadInputs, tpDraftHeadLogits;
         Data tpDraftHeadOutput;
         struct DraftHeadState;

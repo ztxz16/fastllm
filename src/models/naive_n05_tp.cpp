@@ -613,6 +613,24 @@ void NaiveN05FlashModel::PlanPDPrefillMemory(const PDPrefillLimits &limits) {
     pdPrefillLimits = limits;
 }
 
+#ifdef USE_CUDA
+void NaiveN05FlashModel::WarmUnevenEpPrefillGather(int maxRows) {
+    if (!attentionParallel || !tpEp8MegaState || tpDevices.size() != 8 || maxRows <= 1) return;
+    // A balanced prefill does not open the NCCL channels needed by an uneven tail.
+    int rows = std::min(63, maxRows);
+    if (rows % tpDevices.size() == 0) --rows;
+    attentionParallel->runtime.Run([&](int rank, int) {
+        Data tail;
+        tail.FakeFrom(tpPrefillScores.at(rank), 0);
+        tail.dataType = BFLOAT16;
+        tail.Resize({rows, embed_dim});
+        FastllmCudaMemset0(tail.cudaData, tail.GetBytes());
+        FastllmCudaMimoEp8PrefillAllGather(*tpEp8MegaState, rank, tail);
+        FastllmCudaSyncCurrentThreadStream();
+    });
+}
+#endif
+
 std::vector<std::shared_ptr<CudaMemoryReservation>> NaiveN05FlashModel::ActivatePDPrefillMemory(const PDPrefillLimits &limits) {
 #ifdef USE_CUDA
     if (!pdPrefillLimits.chunk) return {};
@@ -623,22 +641,7 @@ std::vector<std::shared_ptr<CudaMemoryReservation>> NaiveN05FlashModel::Activate
         limits.batchTokens > plan.batchTokens || limits.rankRequests > plan.rankRequests ||
         limits.rankTokens > plan.rankTokens || pdPrefillArenas.size() != tpDevices.size())
         throw std::runtime_error("PD admission limits exceed Naive prefill warmup");
-    // Short MoE tails use AllGatherV when the world rows do not divide
-    // evenly. NCCL creates its send/receive connections on first use.
-    // The large, balanced warmup forwards only exercised ordinary AllGather.
-    if (tpEp8MegaState && tpDevices.size() == 8 && limits.batchTokens > 1) {
-        int rows = std::min(63, limits.batchTokens);
-        if (rows % tpDevices.size() == 0) --rows;
-        attentionParallel->runtime.Run([&](int rank, int) {
-            Data tail;
-            tail.FakeFrom(tpPrefillScores.at(rank), 0);
-            tail.dataType = BFLOAT16;
-            tail.Resize({rows, embed_dim});
-            FastllmCudaMemset0(tail.cudaData, tail.GetBytes());
-            FastllmCudaMimoEp8PrefillAllGather(*tpEp8MegaState, rank, tail);
-            FastllmCudaSyncCurrentThreadStream();
-        });
-    }
+    WarmUnevenEpPrefillGather(limits.batchTokens);
     // KV pools, graph storage and RDMA staging are now allocated. Only eager
     // pool misses on these devices are redirected to the pre-budgeted arenas.
     std::vector<std::shared_ptr<CudaMemoryReservation>> reservations;
@@ -810,23 +813,7 @@ void NaiveN05FlashModel::PrepareTensorParallelMemory() {
     TargetCapture capture; capture.collectHidden = true; capture.borrowOutputs = true;
     if (!sparseKv) ForwardTensorParallel(ids, pos, cache, config, &capture, &selection);
     cache.clear(); capture.hidden.clear();
-    // Pre-warm uneven EP prefill AllGatherV (total % ranks != 0) before sizing
-    // the KV pool (matching ActivatePDPrefillMemory) so NCCL allocates its P2P
-    // channels inside the pre-KV budget rather than lazily OOMing GPU 0 after
-    // CUDA Graph capture.
-    if (!sparseKv && attentionParallel && tpEp8MegaState && tpDevices.size() == 8 &&
-        tpPrefillScores.size() == tpDevices.size()) {
-        const int rows = 63;
-        attentionParallel->runtime.Run([&](int rank, int) {
-            Data tail;
-            tail.FakeFrom(tpPrefillScores.at(rank), 0);
-            tail.dataType = BFLOAT16;
-            tail.Resize({rows, embed_dim});
-            FastllmCudaMemset0(tail.cudaData, tail.GetBytes());
-            FastllmCudaMimoEp8PrefillAllGather(*tpEp8MegaState, rank, tail);
-            FastllmCudaSyncCurrentThreadStream();
-        });
-    }
+    if (!sparseKv) WarmUnevenEpPrefillGather(63);
     if (prefillBatchPolicy.targetTokens > 0) {
         // KVMem executes an admitted prefill group in bounded sub-batches.
         // Its release policy remains independent of this workspace budget.
