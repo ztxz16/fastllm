@@ -2,6 +2,8 @@
 
 import json
 import math
+import re
+from html.entities import html5
 from typing import Any, Optional
 
 
@@ -17,6 +19,26 @@ _TYPE_ALIASES = {
     "text": "string",
     "varchar": "string",
 }
+
+
+_XML_ENTITY = re.compile(r"&(?:([A-Za-z][A-Za-z0-9]*)|#([0-9]+)|#[xX]([0-9a-fA-F]+));")
+
+
+def decode_xml_parameter(value: str) -> str:
+    """Decode one markup layer, leaving raw source such as &notReady intact."""
+    def replace(match: re.Match) -> str:
+        name, decimal, hexadecimal = match.groups()
+        if name is not None:
+            return html5.get(name + ";", match[0])
+        digits = (decimal or hexadecimal).lstrip("0")
+        if not digits or len(digits) > (7 if decimal is not None else 6):
+            return match[0]
+        code = int(digits, 10 if decimal is not None else 16)
+        if code > 0x10ffff or 0xd800 <= code <= 0xdfff:
+            return match[0]
+        return chr(code)
+
+    return _XML_ENTITY.sub(replace, value) if "&" in value else value
 
 
 def get_value(value: Any, key: str, default: Any = None) -> Any:

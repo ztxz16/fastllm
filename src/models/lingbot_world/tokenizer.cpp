@@ -8,7 +8,7 @@
 namespace fastllm { namespace lingbot {
 namespace {
 const std::unordered_map<std::string,std::string> entities={
-#include "html_entities.inc"
+#include "utils/html_entities.inc"
 };
 std::string utf8(uint32_t c) {
     if(c<128) return std::string(1,char(c));

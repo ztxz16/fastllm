@@ -1,7 +1,10 @@
 #include "protocol.h"
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <string_view>
+#include <unicode/utf8.h>
 
 namespace serving {
 namespace {
@@ -45,6 +48,50 @@ size_t utf8End(const std::string &s) {
     unsigned c = uint8_t(s[i]);
     size_t width = c < 128 ? 1 : c < 224 ? 2 : c < 240 ? 3 : 4;
     return i + width > s.size() ? i : s.size();
+}
+
+// Tool parameters contain source code. Require the entire reference, including
+// its semicolon, so a raw address expression such as &notReady stays literal.
+std::string decodeXmlParameter(std::string_view value) {
+    static constexpr std::pair<std::string_view, std::string_view> names[] = {
+#include "utils/html_entities.inc"
+    };
+    std::string out;
+    size_t copied = 0;
+    for (auto amp = value.find('&'); amp != value.npos; amp = value.find('&', amp + 1)) {
+        auto end = value.find_first_of("&;", amp + 1);
+        if (end == value.npos)
+            break;
+        if (value[end] != ';' || end == amp + 1)
+            continue;
+        const auto entity = value.substr(amp + 1, end - amp);
+        if (entity.front() == '#') {
+            const bool hex = entity.size() > 2 && (entity[1] == 'x' || entity[1] == 'X');
+            const auto first = entity.data() + (hex ? 2 : 1);
+            const auto last = entity.data() + entity.size() - 1;
+            uint32_t code = 0;
+            const auto parsed = std::from_chars(first, last, code, hex ? 16 : 10);
+            if (parsed.ec != std::errc() || parsed.ptr != last || code == 0 ||
+                code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
+                continue;
+            uint8_t bytes[4];
+            int length = 0;
+            U8_APPEND_UNSAFE(bytes, length, code);
+            out.append(value.substr(copied, amp - copied));
+            out.append(reinterpret_cast<const char *>(bytes), length);
+        } else {
+            const auto it = std::lower_bound(std::begin(names), std::end(names), entity,
+                                             [](const auto &entry, auto key) { return entry.first < key; });
+            if (it == std::end(names) || it->first != entity)
+                continue;
+            out.append(value.substr(copied, amp - copied));
+            out.append(it->second);
+        }
+        copied = end + 1;
+        amp = end;
+    }
+    out.append(value.substr(copied));
+    return out;
 }
 } // namespace
 Request parseRequest(Api api, const Json &j, const Options &opt, const Json &defaults) {
@@ -383,8 +430,8 @@ void Output::toolCall() {
         tool.clear();
         return;
     }
-    auto pos = tool.find("<function=");
-    if (pos != std::string::npos) {
+    auto pos = tool.find_first_not_of(" \t\r\n");
+    if (pos != std::string::npos && tool.compare(pos, 10, "<function=") == 0) {
         auto end = tool.find('>', pos + 10);
         if (end == std::string::npos)
             throw Error(500, "Malformed tool name");
@@ -396,7 +443,8 @@ void Output::toolCall() {
             end = tool.find("</parameter>", mid);
             if (mid == std::string::npos || end == std::string::npos)
                 throw Error(500, "Malformed tool parameter");
-            auto key = tool.substr(pos + 11, mid - pos - 11), value = tool.substr(mid + 1, end - mid - 1);
+            auto key = tool.substr(pos + 11, mid - pos - 11);
+            auto value = decodeXmlParameter(std::string_view(tool).substr(mid + 1, end - mid - 1));
             Json parsed = Json::parse(value, nullptr, false);
             bool typed = false;
             for (const auto &t : req.vars.at("tools")) {

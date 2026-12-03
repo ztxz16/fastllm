@@ -24,7 +24,7 @@ from ..protocal.openai_protocol import (
     FunctionCall,
     ToolCall,
 )
-from ..tool_schema import get_value, load_strict_json
+from ..tool_schema import decode_xml_parameter, get_value, load_strict_json
 
 
 logger = logging.getLogger(__name__)
@@ -187,7 +187,7 @@ class DotsToolParser(ToolParser):
         arguments: dict[str, Any] = {}
         for parameter in self._parameter_regex.finditer(match.group("body")):
             parameter_name = self._extract_name(parameter.group("name"))
-            value = parameter.group("value").strip()
+            value = decode_xml_parameter(parameter.group("value").strip())
             parameter_type: Any = "string"
             if parameter_name in properties:
                 parameter_type = (
