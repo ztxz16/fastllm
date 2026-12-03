@@ -1,6 +1,8 @@
 #pragma once
 #include "fastllm.h"
+bool FastllmCudaHasNVFP4Sm70TurboMindLayout(const fastllm::Data &weight);
 namespace fastllm {
+bool FastllmCudaTryNvfp4Swiglu(Data &input, Data &weight, const Data &bias, Data &output);
 // Only already-prepared Marlin weights are admitted; this check never repacks or writes tensors.
 bool FastllmCudaNvfp4FusedCanRun(const Data &input, const Data &weight, const Data &bias, const Data &output,
                                  bool swiglu);

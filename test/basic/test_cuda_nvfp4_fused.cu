@@ -1,5 +1,6 @@
 #include "fastllm.h"
 #include "executor.h"
+#include "devices/cuda/fastllm-awq-sm70.cuh"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-nvfp4-fused.h"
 #include <cuda_fp16.h>
@@ -38,7 +39,7 @@ half Half(uint16_t b) {
     memcpy(&h, &b, 2);
     return h;
 }
-void Run(bool gate, int n, int k, bool profitable = true, int batch = 1) {
+void Run(bool gate, int n, int k, bool profitable = true, int batch = 1, bool eagerOnly = false) {
     const bool useFusion = expectFused && profitable;
     int out = gate ? n / 2 : n, groups = k / 16;
     printf("SHAPE gate=%d N=%d K=%d batch=%d\n", gate, n, k, batch);
@@ -128,7 +129,6 @@ void Run(bool gate, int n, int k, bool profitable = true, int batch = 1) {
     std::vector<uint8_t> packed(size_t(n) * k * 9 / 16), packedAfter(packed.size());
     Check(cudaMemcpy(packed.data(), w.cudaData, packed.size(), cudaMemcpyDeviceToHost));
     std::vector<half> hx(inputCount), res(outputCount);
-    const bool eagerOnly = std::getenv("SM75_SWIGLU_ONLY") != nullptr;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     if (!eagerOnly) {
@@ -269,58 +269,113 @@ void Run(bool gate, int n, int k, bool profitable = true, int batch = 1) {
         auto after = Read(x);
         Require(memcmp(after.data(), hx.data(), inputCount * 2) == 0, "input changed");
     }
-    if (std::getenv("BENCH_SMALL_BATCH") && !gate && n == 5120 && k == 8704) {
-        Executor linear;
-        linear.SetFirstDevice("cuda:0");
-        for (bool add : {false, true}) {
-            for (bool enabled : {false, true}) {
-                setenv("FASTLLM_CUDA_NVFP4_SHAPE_TUNING", enabled ? "1" : "0", 1);
-                setenv("FASTLLM_CUDA_NVFP4_ADD", enabled ? "1" : "0", 1);
-                cudaGraph_t bg;
-                cudaGraphExec_t be;
-                Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
-                for (int j = 0; j < 32; ++j) {
-                    if (add) block(y);
-                    else linear.RunOnDevice("cuda", "Linear",
-                        {{"input", &x}, {"weight", &w}, {"bias", &empty}, {"output", &y}}, {}, {});
-                }
-                Check(cudaStreamEndCapture(cudaStreamPerThread, &bg));
-                Check(cudaGraphInstantiate(&be, bg, nullptr, nullptr, 0));
-                for (int j = 0; j < 3; ++j) Check(cudaGraphLaunch(be, cudaStreamPerThread));
-                cudaEvent_t start, end;
-                Check(cudaEventCreate(&start)); Check(cudaEventCreate(&end));
-                Check(cudaEventRecord(start, cudaStreamPerThread));
-                for (int j = 0; j < 20; ++j) Check(cudaGraphLaunch(be, cudaStreamPerThread));
-                Check(cudaEventRecord(end, cudaStreamPerThread)); Check(cudaEventSynchronize(end));
-                float ms; Check(cudaEventElapsedTime(&ms, start, end));
-                printf("BENCH batch=%d add=%d fused=%d us=%.6f\n", batch, add, enabled, ms*1000/(20*32));
-                Check(cudaEventDestroy(start)); Check(cudaEventDestroy(end));
-                Check(cudaGraphExecDestroy(be)); Check(cudaGraphDestroy(bg));
-            }
-        }
-        setenv("FASTLLM_CUDA_NVFP4_ADD", "1", 1);
-        setenv("FASTLLM_CUDA_NVFP4_SHAPE_TUNING", "1", 1);
-    }
-    if (eagerOnly && gate && batch > 1 && profitable && std::getenv("SM75_SWIGLU_BENCH")) {
-        for (bool enabled : {false, true, true, false}) {
-            setenv("FASTLLM_CUDA_NVFP4_SWIGLU_MULTIROW", enabled ? "1" : "0", 1);
-            Require(can() == enabled, "multirow override ignored");
-            for (int i = 0; i < 10; ++i) block(y);
-            cudaEvent_t start, end;
-            Check(cudaEventCreate(&start)); Check(cudaEventCreate(&end));
-            Check(cudaEventRecord(start, cudaStreamPerThread));
-            for (int i = 0; i < 100; ++i) block(y);
-            Check(cudaEventRecord(end, cudaStreamPerThread)); Check(cudaEventSynchronize(end));
-            float ms = 0; Check(cudaEventElapsedTime(&ms, start, end));
-            printf("SWIGLU_BENCH M=%d N=%d K=%d enabled=%d us=%.6f\n", batch, n, k, enabled, ms*10);
-            Check(cudaEventDestroy(start)); Check(cudaEventDestroy(end));
-        }
-        setenv("FASTLLM_CUDA_NVFP4_SWIGLU_MULTIROW", "1", 1);
-    }
     if (exec) Check(cudaGraphExecDestroy(exec));
     if (graph) Check(cudaGraphDestroy(graph));
     Check(cudaMemcpy(packedAfter.data(), w.cudaData, packedAfter.size(), cudaMemcpyDeviceToHost));
     Require(packed == packedAfter, "packed weights or scales changed");
+}
+// Exercise the public block with TurboMind's packed operand. Holding the
+// captured graph fixed while changing activations checks its pointer lifetime.
+void RunSm70Gate(int batch, int n, int k, bool fused) {
+    Data w(NVFP4_BLOCK_16, {n, k}), x(FLOAT16, {batch, k}), y(FLOAT16, {batch, n / 2}),
+         ref(FLOAT16, {batch, n / 2}), middle(FLOAT16), empty;
+    w.blockK = 1;
+    w.blockM = 16;
+    w.weightType = WeightType::LINEAR;
+    w.Allocate();
+    for (int b = 0; b < n * (k / 16); ++b) {
+        auto *group = w.cpuData + size_t(b) * 12;
+        for (int i = 0; i < 8; ++i)
+            group[i] = uint8_t((b * 113 + i * 31 + b / 11) & 255);
+        const float scale = .0007f * ((b * 31) % 97);
+        memcpy(group + 8, &scale, sizeof(scale));
+    }
+    for (Data *d : {&w, &x, &y, &ref, &middle})
+        d->ToDevice(CUDA, std::vector<int>{0});
+    x.Allocate(false);
+    y.Allocate(false);
+    ref.Allocate(false);
+    std::vector<half> hx(x.Count(0));
+    Upload(x, hx);
+    auto block = [&](Data &out) { return CudaNvfp4LinearSwigluBlock(x, w, empty, middle, out); };
+    FastllmCudaSetNcclForceSync(true);
+    if (batch > 8) { x.Resize({1, k}); y.Resize({1, n / 2}); }
+    Require(!block(y), "cold SM70 weights admitted");
+    if (batch > 8) {
+        x.Resize({batch, k}); y.Resize({batch, n / 2});
+        Require(block(y) == fused, "warm SM70 verify dispatch");
+    }
+    FastllmCudaSetNcclForceSync(false);
+    Require(FastllmCudaHasNVFP4Sm70TurboMindLayout(w), "missing SM70 packed operand");
+    Check(cudaDeviceSynchronize());
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    Require(block(y) == fused, "SM70 graph dispatch");
+    Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    if (fused) {
+        size_t nodes = 0;
+        Check(cudaGraphGetNodes(graph, nullptr, &nodes));
+        Require(nodes == 1, "SM70 gate must capture a single node");
+    }
+    Check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (int step = 0; step < 3; ++step) {
+        for (size_t i = 0; i < hx.size(); ++i)
+            hx[i] = half(.17f * sinf(i * .17f + step));
+        Upload(x, hx);
+        setenv("FASTLLM_CUDA_NVFP4_SWIGLU", "0", 1);
+        Require(!block(ref), "SM70 opt-out ignored");
+        unsetenv("FASTLLM_CUDA_NVFP4_SWIGLU");
+        Check(cudaGraphLaunch(exec, cudaStreamPerThread));
+        Check(cudaDeviceSynchronize());
+        const auto got = Read(y), expected = Read(ref);
+        double error = 0, norm = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double v = float(expected[i]), delta = float(got[i]) - v;
+            error += delta * delta;
+            norm += v * v;
+        }
+        Require(norm > 0, "empty SM70 reference");
+        const double rel = sqrt(error / norm);
+        Require(rel < .001, "SM70 gate disagrees with unfused linear");
+        // Decode the original checkpoint bytes independently of both GPU paths.
+        auto dot = [&](int r, int column) {
+            constexpr float magnitudes[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+            double sum = 0;
+            for (int j = 0; j < k; ++j) {
+                int group = column * (k / 16) + j / 16;
+                int byte = (uint32_t(group) * 113 + (j % 16) / 2 * 31 + group / 11) & 255;
+                int code = (byte >> ((j & 1) * 4)) & 15;
+                half scale = half(.0007f * ((group * 31) % 97));
+                half weight = half((code & 8 ? -1.f : 1.f) * magnitudes[code & 7] * float(scale));
+                sum += float(weight) * double(float(hx[size_t(r) * k + j]));
+            }
+            return float(half(static_cast<float>(sum)));
+        };
+        // The fallback left the ungated projection in middle. Check this as
+        // well: down projections use the very same plain linear entry point.
+        const auto ungated = Read(middle);
+        double cpuError = 0, cpuNorm = 0, linearError = 0, linearNorm = 0;
+        for (int j = 0; j < 256; ++j) {
+            const int r = j % batch, col = (j * 7919) % (n / 2);
+            float g = dot(r, col);
+            float up = dot(r, col + n / 2);
+            float expected = float(half((g / (1.f + expf(-g))) * up));
+            for (int side = 0; side < 2; ++side) {
+                float reference = side ? up : g;
+                double diff = float(ungated[size_t(r) * n + col + side * (n / 2)]) - reference;
+                linearError += diff * diff;
+                linearNorm += double(reference) * reference;
+            }
+            double delta = float(got[r * (n / 2) + col]) - expected;
+            cpuError += delta * delta;
+            cpuNorm += double(expected) * expected;
+        }
+        Require(linearNorm > 0 && sqrt(linearError / linearNorm) < .001, "SM70 plain linear reference disagreement");
+        Require(cpuNorm > 0 && sqrt(cpuError / cpuNorm) < .001, "SM70 CPU reference disagreement");
+    }
+    Check(cudaGraphExecDestroy(exec));
+    Check(cudaGraphDestroy(graph));
 }
 int main(int argc, char **argv) {
     try {
@@ -332,8 +387,35 @@ int main(int argc, char **argv) {
         int major = 0, minor = 0;
         Check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
         Check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0));
-        if (major * 10 + minor < 75)
-            return 77; // This regression exercises the Marlin layout, not the SM70 backend.
+        if (major * 10 + minor == 70 && argc == 1) {
+            // A verification worker can first query TurboMind during graph capture.
+            // Probing must neither invalidate capture nor record a diagnostic kernel.
+            cudaGraph_t graph;
+            Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeGlobal));
+            const bool supported = awq_sm70::Supported();
+            Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+            size_t nodes = 0;
+            Check(cudaGraphGetNodes(graph, nullptr, &nodes));
+            Check(cudaGraphDestroy(graph));
+            Require(nodes == 0, "cold SM70 capability query disturbed graph capture");
+            if (!supported) return 77;
+            Executor executor;
+            executor.SetFirstDevice("cuda:0");
+            for (int m = 1; m <= 9; ++m) RunSm70Gate(m, 256, 512, true);
+            RunSm70Gate(3, 192, 496, true);
+            RunSm70Gate(8, 128, 5120, true);
+            RunSm70Gate(1, 160, 512, false);
+            for (int m : {16, 24, 32, 40, 48, 56, 64, 96, 128}) RunSm70Gate(m, 320, 512, true);
+            RunSm70Gate(24, 3456, 5120, true);
+            RunSm70Gate(24, 320, 496, false);
+            RunSm70Gate(2047, 320, 512, false);
+            RunSm70Gate(2048, 320, 512, false);
+            RunSm70Gate(2049, 3456, 5120, false); // crosses the FP16 scratch-panel boundary
+            RunSm70Gate(8192, 320, 512, false);
+            puts("PASS SM70 NVFP4 gate/up");
+            return 0;
+        }
+        if (major * 10 + minor < 75) return 77;
         Executor executor;
         executor.SetFirstDevice("cuda:0");
         if (argc == 2 && std::strcmp(argv[1], "sm120-tiles") == 0) {
@@ -366,28 +448,23 @@ int main(int argc, char **argv) {
             puts("PASS SM120 SwiGLU: CPU reference, graph replay and shape fallback");
             return 0;
         }
-        if (std::getenv("SM75_SWIGLU_ONLY")) {
+        if (argc == 2 && std::strcmp(argv[1], "sm75-swiglu") == 0) {
             if (major * 10 + minor != 75) return 77;
             setenv("FASTLLM_CUDA_NVFP4_SWIGLU_MULTIROW", "1", 1);
-            Run(true, 4096, 1024, true, 4);
-            if (std::getenv("SM75_SWIGLU_SMOKE")) { puts("PASS"); return 0; }
+            Run(true, 4096, 1024, true, 4, true);
             for (int n : {17408, 34816}) {
-                for (int batch = 2; batch <= 8; ++batch) Run(true, n, 5120, true, batch);
-                Run(true, n, 5120, false, 9);
+                for (int batch = 2; batch <= 8; ++batch) Run(true, n, 5120, true, batch, true);
+                Run(true, n, 5120, false, 9, true);
             }
             // Different slice counts and K reductions exercise the virtual
             // gate/up column mapping beyond the current model's two shapes.
-            for (int batch : {2, 8}) Run(true, 1024, 8192, true, batch);
-            for (int batch : {3, 7}) Run(true, 1536, 4096, true, batch);
-            Run(true, 8704, 5120, true, 4);
-            Run(true, 1408, 8192, false, 4); // gate/up split not aligned to 128 columns
-            Run(true, 11776, 5120, false, 4);
-            Run(true, 34816, 5120, true, 1);
-            Run(false, 5120, 17408, true, 4);
-            puts("PASS"); return 0;
-        }
-        if (std::getenv("SMALL_BATCH_ONLY")) {
-            for (int batch : {1, 2, 3, 4, 5, 6, 7, 8}) Run(false, 5120, 8704, true, batch);
+            for (int batch : {2, 8}) Run(true, 1024, 8192, true, batch, true);
+            for (int batch : {3, 7}) Run(true, 1536, 4096, true, batch, true);
+            Run(true, 8704, 5120, true, 4, true);
+            Run(true, 1408, 8192, false, 4, true); // gate/up split not aligned to 128 columns
+            Run(true, 11776, 5120, false, 4, true);
+            Run(true, 34816, 5120, true, 1, true);
+            Run(false, 5120, 17408, true, 4, true);
             puts("PASS"); return 0;
         }
         for (int batch : {2, 3, 4, 5, 6, 7, 8}) Run(false, 5120, 17408, true, batch);

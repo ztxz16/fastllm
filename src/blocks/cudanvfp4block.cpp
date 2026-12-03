@@ -14,10 +14,7 @@ bool CudaNvfp4LinearSwigluBlock(Data &input, Data &weight, const Data &bias, Dat
     }
     if (FastllmCudaNativeNvfp4FusedCanRun(input, weight, bias, output, true) &&
         FastllmCudaNativeNvfp4Fused(input, weight, output, true)) return true;
-    if (FastllmCudaNvfp4FusedCanRun(input, weight, bias, output, true)) {
-        FastllmCudaNvfp4Fused(input, weight, output, true);
-        return true;
-    }
+    if (FastllmCudaTryNvfp4Swiglu(input, weight, bias, output)) return true;
     DoCudaLinearReshape(input, weight, middle);
     DoCudaLinear(input, weight, bias, middle);
     DoCudaSwigluReshape(middle, output);

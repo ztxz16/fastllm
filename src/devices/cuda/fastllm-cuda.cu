@@ -2562,6 +2562,29 @@ __global__ void FastllmSwigluKernel(half* __restrict__ a, half* __restrict__ b, 
     }
 }
 
+#if !defined(CUDA_NO_TENSOR_CORE) && !defined(USE_ROCM)
+struct alignas(16) FastllmSwigluHalf8 {
+    half2 pair[4];
+};
+
+// One CTA owns a complete row, so the two inputs and the output are all
+// contiguous. Match the scalar FP16 rounding at every operation.
+static __global__ void FastllmSwigluPrefillHalf8(const FastllmSwigluHalf8 *input,
+                                                  FastllmSwigluHalf8 *output, int width) {
+    const size_t row = size_t(blockIdx.x) * width;
+    for (int col = threadIdx.x; col < width; col += blockDim.x) {
+        const auto gate = input[2 * row + col];
+        auto up = input[2 * row + width + col];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const half2 denom = __hadd2(__float2half2_rn(1.f), h2exp(__hneg2(gate.pair[i])));
+            up.pair[i] = __hmul2(__h2div(gate.pair[i], denom), up.pair[i]);
+        }
+        output[row + col] = up;
+    }
+}
+#endif
+
 __global__ void FastllmSwigluKernel(__nv_bfloat16* __restrict__ a, __nv_bfloat16* __restrict__ b, int len, int spatial, int mid) {
     int idx = threadIdx.x + blockIdx.x * blockDim.x;
     if (idx < len) {
@@ -8357,7 +8380,19 @@ bool FastllmCudaSwiglu(const fastllm::Data &input, fastllm::Data &output) {
     if (input.dataType == fastllm::DataType::FLOAT32) {
         FastllmSwigluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, len, spatial, mid);
     } else if (input.dataType == fastllm::DataType::FLOAT16) {
-        FastllmSwigluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaInput, (half*)cudaOutput, len, spatial, mid);
+#if !defined(CUDA_NO_TENSOR_CORE) && !defined(USE_ROCM)
+        if (mid >= 256 && mid % 8 == 0 && spatial == 2 * mid && len / mid > 128 &&
+            (reinterpret_cast<uintptr_t>(cudaInput) | reinterpret_cast<uintptr_t>(cudaOutput)) % 16 == 0 &&
+            FastllmCudaRuntimeArch() == 70) {
+            FastllmSwigluPrefillHalf8<<<len / mid, 256, 0, cudaStreamPerThread>>>(
+                reinterpret_cast<const FastllmSwigluHalf8 *>(cudaInput),
+                reinterpret_cast<FastllmSwigluHalf8 *>(cudaOutput), mid / 8);
+        } else
+#endif
+        {
+            FastllmSwigluKernel<<<(len - 1) / threadPerBlock + 1, threadPerBlock>>>(
+                (half*)cudaInput, (half*)cudaOutput, len, spatial, mid);
+        }
     } else if (input.dataType == fastllm::DataType::BFLOAT16) {
         if (FastllmCudaRuntimeArch() == 90 && len >= 262144 && len % 4 == 0 && mid % 4 == 0 && spatial % 4 == 0 &&
             ((reinterpret_cast<uintptr_t>(cudaInput) | reinterpret_cast<uintptr_t>(cudaOutput)) & 7) == 0) {
