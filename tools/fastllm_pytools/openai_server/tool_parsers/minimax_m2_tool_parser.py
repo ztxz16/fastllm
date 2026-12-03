@@ -10,6 +10,7 @@ import regex as re
 from .abstract_tool_parser import (ToolParser, ToolParserManager,
                                    random_tool_call_id)
 from ..protocal.openai_protocol import *
+from ..tool_schema import decode_xml_parameter
 
 import logging
 logger = logging.getLogger(__name__)
@@ -103,6 +104,7 @@ class MinimaxM2ToolParser(ToolParser):
     def _convert_param_value(self, value: str, param_name: str,
                              param_config: dict,
                              func_name: str) -> Any:
+        value = decode_xml_parameter(value)
         if value.lower() in ("null", "none", "nil"):
             return None
 

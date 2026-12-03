@@ -23,6 +23,16 @@ class AnthropicReasoningEffortTest(unittest.IsolatedAsyncioTestCase):
                         async for chunk in generator: pass
                         await background()
 
+    async def test_generic_template_receives_explicit_effort(self):
+        instance = completion()
+        instance.model.get_type = lambda: "mimo"
+        result = await instance.create_anthropic_message(AnthropicMessageRequest(
+            model="qwen3.5", messages=[{"role": "user", "content": "answer"}], max_tokens=128,
+            thinking={"type": "adaptive"}, output_config={"effort": "high"}), RawRequest())
+        self.assertNotIsInstance(result, ErrorResponse)
+        for kwargs in (instance.model.input_kwargs, instance.model.launch_kwargs):
+            self.assertEqual(kwargs["chat_template_kwargs"]["reasoning_effort"], "high")
+
     async def test_thinking_override_and_effort_fallback(self):
         for thinking, effort, enabled, error in ((None, None, False, False),
                 ({"type":"disabled"}, "low", False, False),
