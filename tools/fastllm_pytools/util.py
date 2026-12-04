@@ -945,7 +945,7 @@ def _is_moe_architecture(architecture: str, model_type: str = "", text_model_typ
         "Glm4MoeForCausalLM",
         "GlmMoeDsaForCausalLM",
         "Qwen3NextForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration",
         "Qwen3_8FlashNextForConditionalGeneration",
         "MiniMaxM2ForCausalLM",
         "HYV3ForCausalLM",
@@ -957,10 +957,10 @@ def _is_moe_architecture(architecture: str, model_type: str = "", text_model_typ
         "MiMoV2DSAForCausalLM",
     ] or model_type in [
         "deepseek_v4", "deepseek_v41", "glm_moe_dsa", "qwen3_5_moe", "hy_v3", "laguna",
-        "kimi_k3", "dots3_note", "naive_n05_flash", "glm5_next", "glm5_next_text", "qwen4_exp",
+        "kimi_k3", "dots3_note", "naive_n05_flash", "glm5_next", "glm5_next_text", "qwen4_exp", "qwen4_moe",
         "qwen3_8_flash_next", "mimo_v2",
     ] or text_model_type in [
-        "deepseek_v41_text", "qwen3_5_moe_text", "glm5_next_text", "qwen4_exp_text",
+        "deepseek_v41_text", "qwen3_5_moe_text", "glm5_next_text", "qwen4_exp_text", "qwen4_moe_text",
         "qwen3_8_flash_next_text",
     ])
 
@@ -1702,9 +1702,9 @@ def make_normal_llm_model(args, startup_progress = None):
                 speculative_algorithm = args.speculative_algorithm
             is_qwen38_flash_next_model = (
                 architecture in ("Qwen3_8FlashNextForConditionalGeneration",
-                                 "Qwen4ExpForConditionalGeneration") or
-                model_type in ("qwen3_8_flash_next", "qwen4_exp") or
-                text_model_type in ("qwen3_8_flash_next_text", "qwen4_exp_text")
+                                 "Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration") or
+                model_type in ("qwen3_8_flash_next", "qwen4_exp", "qwen4_moe") or
+                text_model_type in ("qwen3_8_flash_next_text", "qwen4_exp_text", "qwen4_moe_text")
             )
             is_glm5_next_model = (
                 architecture == "Glm5NextForConditionalGeneration" or
@@ -1862,10 +1862,7 @@ def make_normal_llm_model(args, startup_progress = None):
                 architecture == 'LagunaForCausalLM' or model_type == 'laguna' or
                 architecture == 'Qwen3_5MoeForConditionalGeneration' or
                 model_type == 'qwen3_5_moe' or text_model_type == 'qwen3_5_moe_text' or
-                architecture == 'Qwen4ExpForConditionalGeneration' or
-                architecture == 'Qwen3_8FlashNextForConditionalGeneration' or
-                model_type in ('qwen4_exp', 'qwen3_8_flash_next') or
-                text_model_type in ('qwen4_exp_text', 'qwen3_8_flash_next_text') or
+                is_qwen38_flash_next_model or
                 architecture == 'Glm4MoeForCausalLM' or architecture == 'GlmMoeDsaForCausalLM' or
                 architecture == 'Glm5NextForConditionalGeneration' or
                 architecture == 'HYV3ForCausalLM' or model_type == 'glm_moe_dsa' or

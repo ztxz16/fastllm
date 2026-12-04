@@ -993,6 +993,7 @@ namespace fastllm {
         } else if (modelType == "qwen3_next") {
             model = (basellm*)(new Qwen3NextModel());
         } else if (modelType == "qwen4_exp" || modelType == "qwen4_exp_text" ||
+                   modelType == "qwen4_moe" || modelType == "qwen4_moe_text" ||
                    modelType == "qwen3_8_flash_next" ||
                    modelType == "qwen3_8_flash_next_text") {
             model = (basellm*)(new Qwen4ExpModel());
@@ -3033,6 +3034,12 @@ namespace fastllm {
         }
     }
 
+    static std::string HFTokenizerDirectory(const std::string &path) {
+        if (!FileExists(path + "tokenizer.json") && FileExists(path + "tokenizer-compat/tokenizer.json"))
+            return path + "tokenizer-compat/";
+        return path;
+    }
+
     void DealLLMTokenizerFromHFToModel(const std::string &path, basellm *model) {
         std::string error;
         std::string tokenizerConfigFile = path + "tokenizer_config.json";
@@ -3057,7 +3064,7 @@ namespace fastllm {
         if (!model->weight.tokenizer.chatTemplate.empty() && model->weight.dicts.find("chat_template") == model->weight.dicts.end())
             model->weight.AddDict("chat_template", model->weight.tokenizer.chatTemplate);
         std::string tokenizerClass = tokenizerConfig["tokenizer_class"].string_value();
-        if (tokenizerClass == "PreTrainedTokenizerFast" || tokenizerClass == "LlamaTokenizerFast"
+        if (tokenizerClass == "PreTrainedTokenizerFast" || tokenizerClass == "TokenizersBackend" || tokenizerClass == "LlamaTokenizerFast"
             || tokenizerClass == "Qwen2Tokenizer"
             || tokenizerClass == "BloomTokenizer"
             || tokenizerClass == "LlamaTokenizer" || tokenizerClass == "CodeLlamaTokenizer"
@@ -3200,7 +3207,7 @@ namespace fastllm {
         std::string configFile = path + "config.json";
         auto config = json11::Json::parse(ReadAllFile(configFile), error);
         basellm *model = CreateModelWithType(config["model_type"].string_value());
-        LoadLLMTokenizerFromHFToModel(path, model);
+        LoadLLMTokenizerFromHFToModel(HFTokenizerDirectory(path), model);
         return std::unique_ptr<fastllm::basellm> (model);
     }
 
@@ -4194,10 +4201,11 @@ namespace fastllm {
                 LoadGGUFModelConfig(params, params["general.architecture"].string_value(), model);
             }
             // 设置eos_token_id
+            const auto tokenizerPath = HFTokenizerDirectory(path);
             if (config["eos_token_id"].is_null()) {
-                auto tokenizer = json11::Json::parse(ReadAllFile(path + "tokenizer.json"), error);
+                auto tokenizer = json11::Json::parse(ReadAllFile(tokenizerPath + "tokenizer.json"), error);
                 if (error == "") {
-                    std::string tokenizerConfigFile = path + "tokenizer_config.json";
+                    std::string tokenizerConfigFile = tokenizerPath + "tokenizer_config.json";
                     auto tokenizerConfig = json11::Json::parse(ReadAllFile(tokenizerConfigFile), error);
                     std::string eos_token = tokenizerConfig["eos_token"].string_value();
 // printf("eos_token = %s\n", eos_token.c_str());
@@ -4232,11 +4240,7 @@ namespace fastllm {
 
             // 2. 读取分词
             ReportModelLoadProgress("tokenizer", 0, 1);
-            if (false) {
-                LoadLLMTokenizerFromHFToModel(path, model);
-            } else {
-                DealLLMTokenizerFromHFToModel(path, model);
-            }
+            DealLLMTokenizerFromHFToModel(tokenizerPath, model);
             ReportModelLoadProgress("tokenizer", 1, 1);
         } else {
             // Load params from gguf
@@ -5386,10 +5390,11 @@ namespace fastllm {
             model->weight.AddDict("dflash.model_path", dflashPath);
         }
         // 设置eos_token_id
+        const auto tokenizerPath = HFTokenizerDirectory(path);
         if (config["eos_token_id"].is_null()) {
-            auto tokenizer = json11::Json::parse(ReadAllFile(path + "tokenizer.json"), error);
+            auto tokenizer = json11::Json::parse(ReadAllFile(tokenizerPath + "tokenizer.json"), error);
             if (error == "") {
-                std::string tokenizerConfigFile = path + "tokenizer_config.json";
+                std::string tokenizerConfigFile = tokenizerPath + "tokenizer_config.json";
                 auto tokenizerConfig = json11::Json::parse(ReadAllFile(tokenizerConfigFile), error);
                 std::string eos_token = tokenizerConfig["eos_token"].string_value();
 // printf("eos_token = %s\n", eos_token.c_str());
@@ -5427,10 +5432,10 @@ namespace fastllm {
         // 3. 读取分词
         if (!skipTokenizer || model->model_type == "naive_n05_flash") {
             ReportModelLoadProgress("tokenizer", 0, 1);
-            LoadLLMTokenizerFromHFToModel(path, model);
+            LoadLLMTokenizerFromHFToModel(tokenizerPath, model);
             ReportModelLoadProgress("tokenizer", 1, 1);
         } else {
-            DealLLMTokenizerFromHFToModel(path, model);
+            DealLLMTokenizerFromHFToModel(tokenizerPath, model);
         }
 
         // 4.0 更新模型信息

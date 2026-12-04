@@ -29,6 +29,7 @@ from openai.types.chat import (ChatCompletionContentPartParam,
 from PIL import Image
 from starlette.background import BackgroundTask
 
+from .fastllm_model import FastLLmModel
 from .protocal.openai_protocol import *
 from .protocal.anthropic_protocol import *
 from .structured_output import (prepare_structured_output,
@@ -406,31 +407,7 @@ class FastLLmCompletion:
       )
 
   def _is_qwen4_exp_model(self) -> bool:
-      qwen4_exp_types = {"qwen4_exp", "qwen4_exp_text"}
-      try:
-          if self.model.get_type() in qwen4_exp_types:
-              return True
-      except Exception:
-          pass
-
-      config = getattr(self.model, "config", None)
-      if not isinstance(config, dict):
-          return False
-      architectures = config.get("architectures") or []
-      architecture = architectures[0] if architectures else ""
-      model_type = config.get("model_type", "")
-      text_config = config.get("text_config")
-      text_model_type = (
-          text_config.get("model_type", "")
-          if isinstance(text_config, dict) else "")
-      return (
-          architecture in {
-              "Qwen4ExpForConditionalGeneration",
-              "Qwen4ExpForCausalLM",
-          }
-          or model_type in qwen4_exp_types
-          or text_model_type in qwen4_exp_types
-      )
+      return FastLLmModel._is_qwen4_exp(self.model)
 
   def _is_qwen_reasoning_model(self) -> bool:
       return self._is_qwen3_5_model() or self._is_qwen4_exp_model()

@@ -1418,13 +1418,16 @@ def _hf_tokenizer_compat_kwargs(path):
 
 
 def try_load_hf_tokenizer(path):
+    # Qwen4 ships the Jinja template and Hugging Face tokenizer together.
+    compat = os.path.join(path, "tokenizer-compat")
+    if not os.path.isfile(os.path.join(path, "tokenizer.json")) and os.path.isfile(os.path.join(compat, "tokenizer.json")):
+        path = compat
     if _is_step3p5_model_dir(path):
         ret = _load_fast_tokenizer_from_tokenizer_json(path)
         if ret is not None:
             return ret
     try:
         import logging
-        import os
         # 1. 保存当前的日志级别
         original_level = logging.root.manager.disable
         original_use_torch = os.environ.get("USE_TORCH")
@@ -1943,6 +1946,10 @@ class model:
             return False
         return str(config.get("model_type", "")).startswith("qwen3_5")
 
+    def _uses_qwen35_vision(self) -> bool:
+        return (self._is_qwen35() or self._get_architecture() == "Qwen4MoeForConditionalGeneration" or
+                (bool(getattr(self, "mmproj_path", "")) and self.config.get("gguf_architecture") == "qwen4exp"))
+
     def _render_qwen35_text_prompt(
             self, conversation, add_generation_prompt=True,
             enable_thinking=None) -> str:
@@ -2378,7 +2385,7 @@ class model:
                     enable_thinking = enable_thinking,
                 )
                 return len(native_inputs["input_ids"])
-            if self._is_qwen35():
+            if self._uses_qwen35_vision():
                 qwen_conversation = normalize_qwen35_conversation(
                     copy.deepcopy(conversation),
                     len(multimodal_images),
@@ -3008,7 +3015,7 @@ class model:
                     False, stop_token_len, stop_token_list
                 )
                 return handle
-            elif self._is_qwen35():
+            elif self._uses_qwen35_vision():
                 tokenizer = self.hf_tokenizer
                 qwen_conversation = None
                 if (conversation != None and len(conversation) != 0):
