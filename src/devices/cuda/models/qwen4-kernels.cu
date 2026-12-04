@@ -2615,6 +2615,7 @@ namespace {
         __shared__ uint32_t histogram[warps][256];
         __shared__ uint32_t prefix;
         __shared__ uint32_t remaining;
+        __shared__ uint32_t foundUnique;
         __shared__ typename cub::BlockScan<uint32_t, threads>::TempStorage scan;
         __shared__ uint32_t warpHigher[warps];
         __shared__ uint32_t warpEqual[warps];
@@ -2623,6 +2624,7 @@ namespace {
         if (threadIdx.x == 0) {
             prefix = 0;
             remaining = selectedK;
+            foundUnique = 0;
         }
         __syncthreads();
         // Expanding all radix passes also keeps their derived keys live and
@@ -2664,8 +2666,26 @@ namespace {
                 higher + count >= currentRemaining) {
                 prefix = currentPrefix | ((uint32_t)bucket << shift);
                 remaining = currentRemaining - higher;
+                if (count == 1 && round < 3) foundUnique = 1;
             }
             __syncthreads();
+            if (foundUnique) {
+                const uint32_t nextMask = ~0u << shift;
+                const uint32_t target = prefix;
+                __syncthreads(); // All warps read the same prefix before publishing the full key.
+#pragma unroll
+                for (int item = 0; item < items; item++) {
+                    const int block = begin + item * 32;
+                    if (block < rowBlocks) {
+                        const uint32_t ordered = keyAt(item);
+                        if ((ordered & nextMask) == target) {
+                            prefix = ordered;
+                        }
+                    }
+                }
+                __syncthreads();
+                break;
+            }
         }
 
         const uint32_t pivot = prefix;
