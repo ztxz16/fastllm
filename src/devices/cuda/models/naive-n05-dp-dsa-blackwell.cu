@@ -393,7 +393,7 @@ int BatchGrid(int rows, const FastllmNaiveVerifyGroups &groups, int capacity, co
               int device, fastllm::DataType type) {
     using namespace fastllm;
     // Large batches have dedicated paged decoders that pipeline KV heads.
-    if ((rows >= 32 && type == FP8_E4M3) ||
+    if ((rows >= 16 && type == FP8_E4M3) ||
         (rows >= 64 && type == FP4_E2M1 && FastllmCudaHasGroupedFP4DSADecode())) return 0;
     if (!groups.count || rows > MaxBatchRows || capacity <= 8192 ||
         capacity > BatchPitch || !scores || !query || !scores->cudaData || uintptr_t(scores->cudaData) % 16 ||

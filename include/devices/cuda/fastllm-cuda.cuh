@@ -2602,7 +2602,10 @@ bool FastllmCudaPackIndexerWeights(fastllm::Data &wq, fastllm::Data &wk, fastllm
 // Supports 1..256 rows; unsupported inputs return false without writing outputs.
 bool FastllmCudaIndexerProjection(const fastllm::Data &input,
     const fastllm::Data &wq, const fastllm::Data &wk, const fastllm::Data &weights,
-    fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch);
+    fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch,
+    const fastllm::Data *kNormWeight = nullptr, const fastllm::Data *kNormBias = nullptr,
+    const fastllm::Data *positions = nullptr, int rotaryDim = 0, float theta = 0.0f,
+    bool *fusedNormRope = nullptr);
 bool FastllmCudaBFloat16MatMulInt4Group32(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaBFloat16MatMulFloat32(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaBFloat16MatMulFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);

@@ -1484,7 +1484,7 @@ Data NaiveN05FlashModel::RunTarget(
             (ringBatchDecode && decodeWorkspace) || eagerSwa;
         std::vector<FastllmNaiveSWARow> swaRows;
         if (batchedSWA) swaRows.reserve(length);
-        bool indexProjectionPrepared = false;
+        bool indexProjectionPrepared = false, indexQRotated = false;
         auto prepareIndexKey = [&](Data &normed, TargetWorkspace &buf, bool tryPacked = false) {
             if (!localIndexer) return;
             Data &indexKey = buf.indexKey;
@@ -1492,9 +1492,16 @@ Data NaiveN05FlashModel::RunTarget(
 #ifndef USE_ROCM
             if (tryPacked) {
                 // Attention reuses the indexer scratch buffer for its output projection.
+                bool fusedAll = false;
                 indexProjectionPrepared = FastllmCudaIndexerProjection(normed, localWeight(ip + "wq.weight"),
                     localWeight(ip + "wk.weight"), localWeight(ip + "weights_proj.weight"),
-                    buf.indexQ, indexKey, buf.indexWeights, projected);
+                    buf.indexQ, indexKey, buf.indexWeights, projected,
+                    &localWeight(ip + "k_norm.weight"), &localWeight(ip + "k_norm.bias"),
+                    &positions, rotaryDim, cfg.theta, &fusedAll);
+                if (indexProjectionPrepared && fusedAll) {
+                    indexQRotated = true;
+                    return;
+                }
             }
 #endif
             if (!tryPacked || !indexProjectionPrepared) Linear(normed, localWeight(ip + "wk.weight"), Data(), indexKey);
@@ -1736,9 +1743,10 @@ Data NaiveN05FlashModel::RunTarget(
         const bool denseVerify = graphVerify && !attentionParallel && !separateIndex &&
             !indexerLayerSharding && !contextSharded && !sparseLayer && buf.capacity <= indexTopK;
         if (batchIndexPrepared || (batchVerifyIndex && localIndexer && !denseVerify)) {
-            if (indexProjectionPrepared)
-                FastllmCudaNaiveRope(batchIndexQ, positions, indexHeads, indexDim, rotaryDim, cfg.theta);
-            else prepareIndexQuery(normed, positions, batchIndexQ, batchIndexWeights);
+            if (indexProjectionPrepared) {
+                if (!indexQRotated)
+                    FastllmCudaNaiveRope(batchIndexQ, positions, indexHeads, indexDim, rotaryDim, cfg.theta);
+            } else prepareIndexQuery(normed, positions, batchIndexQ, batchIndexWeights);
         }
             auto runVerifyIndexer = [&] {
                 if (FastllmCudaNaiveBatchVerifyIndexer(batchIndexQ, batchIndexWeights,

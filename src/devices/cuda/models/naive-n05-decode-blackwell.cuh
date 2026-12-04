@@ -498,7 +498,7 @@ static __global__ void Merge(const float *parts, const float2 *stats, const floa
     for (int i = 0; i < splits; ++i) {
         const float scale = __shfl_sync(~0u, mul, i);
         if (scale > 0.f) {
-            float4 v = reinterpret_cast<const float4 *>(parts + (row * splits + i) * 128)[lane];
+            float4 v = __ldg(reinterpret_cast<const float4 *>(parts + (row * splits + i) * 128) + lane);
             acc[0] = fmaf(v.x, scale, acc[0]);
             acc[1] = fmaf(v.y, scale, acc[1]);
             acc[2] = fmaf(v.z, scale, acc[2]);
@@ -507,10 +507,11 @@ static __global__ void Merge(const float *parts, const float2 *stats, const floa
     }
     const float inv = denom > 0.f ? 1.f / denom : 0.f;
     __nv_bfloat16 values[4];
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         values[i] = __float2bfloat16(acc[i] * inv);
-        out[row * 128 + 4 * lane + i] = values[i];
     }
+    *reinterpret_cast<uint2 *>(out + row * 128 + 4 * lane) = *reinterpret_cast<const uint2 *>(values);
     if constexpr (Packed) fastllm_mxfp8::StoreGroup(packed, firstRow + blockIdx.y, head * 128 + 4 * lane, values);
 #endif
 }

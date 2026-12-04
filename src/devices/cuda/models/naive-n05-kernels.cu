@@ -9056,7 +9056,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         // cooperative <=8-way proportional striping eliminates single-row straggler skew
         // across EP8 barriers (e.g. 9.5K..46.4K SWE batches and 128K/256K long rows).
         // Short contexts (<=16K) and wider batches (>160 rows) use single-CTA OrderedTopK.
-        if (balancedBlocks > 0 && count <= balancedBlocks && count <= 160 && cap > 16384) {
+        if (balancedBlocks > 0 && count <= balancedBlocks && count < 64 && cap > 32768) {
             void *args[] = {&selection, &count};
             if (cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(balancedTopKKernel),
                     dim3(balancedBlocks), dim3(ordered::Threads), args, 0, cudaStreamPerThread) == cudaSuccess) {
