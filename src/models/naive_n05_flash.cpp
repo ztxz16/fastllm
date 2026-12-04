@@ -3352,6 +3352,10 @@ void NaiveN05FlashModel::WarmUp() {
     // Bootstrap workspaces may use FP8. Permanent pages, Indexer sidecars
     // and serving graphs must all see the requested physical storage type.
     kvCacheDataType = requestedKV;
+    // Ragged prefill warmup may leave large idle allocator blocks. Return only
+    // those blocks before KV sizing; graph-pinned and busy workspaces stay.
+    if (draftEnabled && (prefillBatchPolicy.targetTokens > 0 || pdPrefillOnly))
+        FastllmCudaReleaseIdleCachedBuffers();
     if (attentionDP > 1) {
         PrepareAttentionParallelSampling();
         if (kvMemConfig.enabled) InitSparseKv();
@@ -3359,10 +3363,6 @@ void NaiveN05FlashModel::WarmUp() {
         if (!kvMemConfig.enabled) PrepareTensorParallelServing();
         return;
     }
-    // Ragged prefill warmup may leave large idle allocator blocks. Return only
-    // those blocks before KVMem sizing; graph-pinned and busy workspaces stay.
-    if (draftEnabled && prefillBatchPolicy.targetTokens > 0)
-        FastllmCudaReleaseIdleCachedBuffers();
     if (kvMemConfig.enabled) {
         InitSparseKv();
         if (draftEnabled) {
