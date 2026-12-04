@@ -23402,6 +23402,8 @@ namespace fastllm {
                                              !model->kvMemConfig.enabled;
         const int mtpBatchDecodeTokens = std::min(
             mtpDraftsPerStep + 1, QWEN35_MTP_FAST_SEQ_MAX);
+        int lastMtpDecodeWidth = 0;
+        bool resumeMtpDecode = false;
         int prefillChunkSize = model->GetChunkedPrefillSize();
 
         auto releasePagedCachePages = [](Data &cache, bool clearDims = false) {
@@ -24497,7 +24499,7 @@ namespace fastllm {
             int currentActivate = 0;
             bool hasPrefill = false;
             struct DecodeOrder {
-                int sortKey;
+                int width;
                 int handle;
                 ResponseContext *context;
             };
@@ -24531,14 +24533,18 @@ namespace fastllm {
                 if (ctx->preTokens == 0) {
                     hasPrefill = true;
                 }
-                orders.push_back({-scheduledDecodeTokens(ctx), it.first, ctx});
+                orders.push_back({scheduledDecodeTokens(ctx), it.first, ctx});
             }
             for (int handle : abortHandles) {
                 model->RemoveResponseContext(handle);
             }
+            if (currentActivate == 0) {
+                lastMtpDecodeWidth = 0;
+                resumeMtpDecode = false;
+            }
             sort(orders.begin(), orders.end(), [](const DecodeOrder &a, const DecodeOrder &b) {
-                if (a.sortKey != b.sortKey) {
-                    return a.sortKey < b.sortKey;
+                if (a.width != b.width) {
+                    return a.width > b.width;
                 }
                 return a.handle < b.handle;
             });
@@ -24640,18 +24646,27 @@ namespace fastllm {
                 hasPrefill = false;
             }
 
-            for (int isPrompt = 1; isPrompt >= 0 && seqLens.empty(); isPrompt--) {
-                if (!forcedGpuTokenHandoffHandles.empty() && isPrompt != 0) {
+            // After admitting a prompt into an already decoding MTP batch, give
+            // ready requests a verification turn before admitting another prompt.
+            for (int pass = 0; pass < 2 && seqLens.empty(); pass++) {
+                const bool isPrompt = resumeMtpDecode ? pass == 1 : pass == 0;
+                if (isPrompt && !canAddPrefill) {
                     continue;
                 }
-                if (isPrompt == 1 && !canAddPrefill) {
-                    continue;
-                }
-                if (isPrompt == 0 && hasPrefill && canAddPrefill &&
+                if (!isPrompt && !resumeMtpDecode && hasPrefill && canAddPrefill &&
                     !prefillPageCapacityBlocked) {
                     continue;
                 }
 
+                // A chunked prefill may produce fewer proposals than a running
+                // request. Give each ready width a turn, then combine requests
+                // again as soon as they have the same verification shape.
+                if (!isPrompt && !orders.empty() && orders.back().width < lastMtpDecodeWidth) {
+                    auto next = std::find_if(orders.begin(), orders.end(), [&](const DecodeOrder &order) {
+                        return order.context->preTokens > 0 && order.width < lastMtpDecodeWidth;
+                    });
+                    std::rotate(orders.begin(), next, orders.end());
+                }
                 for (auto &ii : orders) {
                     ResponseContext *ctx = ii.context;
                     if (ctx == nullptr || ctx->isEnding) {
@@ -24758,7 +24773,7 @@ namespace fastllm {
                     logits.push_back(createPendingResultLogits(ctx->generationConfig));
                     selectedNeedLastTokens |= Qwen35NeedRepeatPenalty(ctx->generationConfig) ||
                                               ctx->generationConfig.output_logits;
-                    selectedIsPrompt = isPrompt != 0;
+                    selectedIsPrompt = isPrompt;
                     selectedMultimodal = isMultimodal;
                     if (isPrompt) {
                         selectedPrefillTokens += scheduledTokens;
@@ -24892,6 +24907,12 @@ namespace fastllm {
             }
 
             if (!seqLens.empty()) {
+                if (!schedulerUsesDFlash && canUseMtpBatchForward && useMtpBatchScheduling) {
+                    resumeMtpDecode = selectedIsPrompt && lastMtpDecodeWidth > 0;
+                    if (!selectedIsPrompt) {
+                        lastMtpDecodeWidth = seqLens.front();
+                    }
+                }
                 ResponseContext *singleContext = tokenContexts.empty() ? nullptr : tokenContexts[0];
                 dictLocker.unlock();
                 forwardLocker.lock();
