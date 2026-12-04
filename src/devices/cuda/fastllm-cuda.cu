@@ -16965,7 +16965,7 @@ __global__ void FastllmProposalPartialKernel(FastllmBF16BiasSoftmaxInput input, 
     float sum = 0.0f;
     if (isfinite(tileMax)) {
         #pragma unroll
-        for (int i = 0; i < 16; ++i) sum += expf((values[i] - tileMax) * invTemp);
+        for (int i = 0; i < 16; ++i) sum += __expf((values[i] - tileMax) * invTemp);
     }
     sum = Reduce(storage).Sum(sum);
     if (threadIdx.x == 0) partials[size_t(row) * chunks + blockIdx.x] = make_float2(tileMax, sum);
@@ -17016,14 +17016,14 @@ __global__ void FastllmProposalNormalizeKernel(FastllmBF16BiasSoftmaxInput input
                 const float2 p2 = FastllmAddBf16PairToFloat2(a.z, b.z);
                 const float2 p3 = FastllmAddBf16PairToFloat2(a.w, b.w);
                 float4 o0, o1;
-                o0.x = (m & 1u)   ? expf((p0.x - rowMax) * invTemp) * inverseSum : 0.0f;
-                o0.y = (m & 2u)   ? expf((p0.y - rowMax) * invTemp) * inverseSum : 0.0f;
-                o0.z = (m & 4u)   ? expf((p1.x - rowMax) * invTemp) * inverseSum : 0.0f;
-                o0.w = (m & 8u)   ? expf((p1.y - rowMax) * invTemp) * inverseSum : 0.0f;
-                o1.x = (m & 16u)  ? expf((p2.x - rowMax) * invTemp) * inverseSum : 0.0f;
-                o1.y = (m & 32u)  ? expf((p2.y - rowMax) * invTemp) * inverseSum : 0.0f;
-                o1.z = (m & 64u)  ? expf((p3.x - rowMax) * invTemp) * inverseSum : 0.0f;
-                o1.w = (m & 128u) ? expf((p3.y - rowMax) * invTemp) * inverseSum : 0.0f;
+                o0.x = (m & 1u)   ? __expf((p0.x - rowMax) * invTemp) * inverseSum : 0.0f;
+                o0.y = (m & 2u)   ? __expf((p0.y - rowMax) * invTemp) * inverseSum : 0.0f;
+                o0.z = (m & 4u)   ? __expf((p1.x - rowMax) * invTemp) * inverseSum : 0.0f;
+                o0.w = (m & 8u)   ? __expf((p1.y - rowMax) * invTemp) * inverseSum : 0.0f;
+                o1.x = (m & 16u)  ? __expf((p2.x - rowMax) * invTemp) * inverseSum : 0.0f;
+                o1.y = (m & 32u)  ? __expf((p2.y - rowMax) * invTemp) * inverseSum : 0.0f;
+                o1.z = (m & 64u)  ? __expf((p3.x - rowMax) * invTemp) * inverseSum : 0.0f;
+                o1.w = (m & 128u) ? __expf((p3.y - rowMax) * invTemp) * inverseSum : 0.0f;
                 outVec[(v >> 2)]     = o0;
                 outVec[(v >> 2) + 1] = o1;
             }
@@ -17032,8 +17032,142 @@ __global__ void FastllmProposalNormalizeKernel(FastllmBF16BiasSoftmaxInput input
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
             const int v = begin + threadIdx.x + i * THREADS;
-            if (v < vocab) outRow[v] = expf((input(row, v, vocab) - rowMax) * invTemp) * inverseSum;
+            if (v < vocab) outRow[v] = __expf((input(row, v, vocab) - rowMax) * invTemp) * inverseSum;
         }
+    }
+}
+
+
+struct MinIntReduceOp {
+    __device__ __forceinline__ int operator()(int a, int b) const { return a < b ? a : b; }
+};
+struct MaxIntReduceOp {
+    __device__ __forceinline__ int operator()(int a, int b) const { return a > b ? a : b; }
+};
+
+template<int THREADS, int TILE>
+__global__ void FastllmProposalNormalizeSampleKernel(FastllmBF16BiasSoftmaxInput input, const float *temperatures,
+        const float2 *partials, float *probs, const uint64_t *seed, uint64_t offset, float *deviceToken,
+        int vocab, int chunks, int stride) {
+    static_assert(TILE == THREADS * 16);
+    const int row = blockIdx.y, begin = blockIdx.x * TILE, tid = threadIdx.x;
+    const float invTemp = 1.0f / temperatures[row];
+    const float2 *stats = partials + size_t(row) * chunks;
+    const bool hasChunk = tid < chunks;
+    const float2 st = hasChunk ? stats[tid] : make_float2(-INFINITY, 0.0f);
+    using ReduceF = cub::BlockReduce<float, THREADS>;
+    using ReduceI = cub::BlockReduce<int, THREADS>;
+    using ScanF = cub::BlockScan<float, THREADS>;
+    __shared__ union {
+        typename ReduceF::TempStorage reduceF;
+        typename ReduceI::TempStorage reduceI;
+        typename ScanF::TempStorage scanF;
+    } temp;
+    __shared__ float rowMax, inverseSum, winRem, total0Shared, total1Shared;
+    __shared__ float sTileMass[THREADS], sTilePrefix[THREADS];
+    __shared__ int winTile, winThread;
+    const float maximum = ReduceF(temp.reduceF).Reduce(st.x, MaxReduceOp{});
+    if (tid == 0) rowMax = maximum;
+    __syncthreads();
+    const float tileMass = (hasChunk && st.y > 0.0f && isfinite(rowMax))
+        ? st.y * expf((st.x - rowMax) * invTemp) : 0.0f;
+    float tilePrefix = 0.0f, totalMass = 0.0f;
+    ScanF(temp.scanF).ExclusiveSum(tileMass, tilePrefix, totalMass);
+    sTileMass[tid] = tileMass;
+    sTilePrefix[tid] = tilePrefix;
+    __syncthreads();
+    if (tid == 0) {
+        inverseSum = totalMass > 0.0f ? 1.0f / totalMass : 0.0f;
+        curandStatePhilox4_32_10_t rng;
+        curand_init(*seed, row, offset, &rng);
+        const float u = curand_uniform(&rng);
+        const float target = u * totalMass;
+        int lastPos = 0, chosen = -1;
+        for (int i = 0; i < chunks; ++i) {
+            if (sTileMass[i] > 0.0f) {
+                lastPos = i;
+                if (chosen < 0 && sTilePrefix[i] + sTileMass[i] >= target) chosen = i;
+            }
+        }
+        const int wt = chosen >= 0 ? chosen : lastPos;
+        winTile = wt;
+        float rem = (target - sTilePrefix[wt]) * inverseSum;
+        winRem = rem > 0.0f ? rem : 0.0f;
+    }
+    __syncthreads();
+    const size_t baseOff = (size_t(row) * input.steps + input.step) * vocab;
+    const size_t biasOff = size_t(row) * vocab;
+    const size_t maskOff = size_t(row) * ((vocab + 31) / 32);
+    float *outRow = probs + size_t(row) * stride;
+    const auto *baseVec = reinterpret_cast<const uint4 *>(input.base + baseOff);
+    const auto *biasVec = reinterpret_cast<const uint4 *>(input.bias + biasOff);
+    auto *outVec = reinterpret_cast<float4 *>(outRow);
+    float p0[8], p1[8];
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int v = begin + (g * THREADS + tid) * 8;
+        float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (v < vocab) {
+            const uint4 a = baseVec[v >> 3];
+            const uint4 b = biasVec[v >> 3];
+            const uint32_t m = input.mask[maskOff + (v >> 5)] >> (v & 24);
+            const float2 q0 = FastllmAddBf16PairToFloat2(a.x, b.x);
+            const float2 q1 = FastllmAddBf16PairToFloat2(a.y, b.y);
+            const float2 q2 = FastllmAddBf16PairToFloat2(a.z, b.z);
+            const float2 q3 = FastllmAddBf16PairToFloat2(a.w, b.w);
+            o0.x = (m & 1u)   ? __expf((q0.x - rowMax) * invTemp) * inverseSum : 0.0f;
+            o0.y = (m & 2u)   ? __expf((q0.y - rowMax) * invTemp) * inverseSum : 0.0f;
+            o0.z = (m & 4u)   ? __expf((q1.x - rowMax) * invTemp) * inverseSum : 0.0f;
+            o0.w = (m & 8u)   ? __expf((q1.y - rowMax) * invTemp) * inverseSum : 0.0f;
+            o1.x = (m & 16u)  ? __expf((q2.x - rowMax) * invTemp) * inverseSum : 0.0f;
+            o1.y = (m & 32u)  ? __expf((q2.y - rowMax) * invTemp) * inverseSum : 0.0f;
+            o1.z = (m & 64u)  ? __expf((q3.x - rowMax) * invTemp) * inverseSum : 0.0f;
+            o1.w = (m & 128u) ? __expf((q3.y - rowMax) * invTemp) * inverseSum : 0.0f;
+            outVec[(v >> 2)]     = o0;
+            outVec[(v >> 2) + 1] = o1;
+        }
+        float *dst = g == 0 ? p0 : p1;
+        dst[0] = o0.x; dst[1] = o0.y; dst[2] = o0.z; dst[3] = o0.w;
+        dst[4] = o1.x; dst[5] = o1.y; dst[6] = o1.z; dst[7] = o1.w;
+    }
+    if (int(blockIdx.x) != winTile) return;
+    const float sum0 = (p0[0] + p0[1]) + (p0[2] + p0[3]) + (p0[4] + p0[5]) + (p0[6] + p0[7]);
+    const float sum1 = (p1[0] + p1[1]) + (p1[2] + p1[3]) + (p1[4] + p1[5]) + (p1[6] + p1[7]);
+    float off0 = 0.0f, total0 = 0.0f;
+    ScanF(temp.scanF).ExclusiveSum(sum0, off0, total0);
+    if (tid == 0) total0Shared = total0;
+    __syncthreads();
+    float off1 = 0.0f, total1 = 0.0f;
+    ScanF(temp.scanF).ExclusiveSum(sum1, off1, total1);
+    if (tid == 0) total1Shared = total1;
+    __syncthreads();
+    const bool useG0 = (winRem <= total0Shared && total0Shared > 0.0f) || total1Shared == 0.0f;
+    const float halfRem = useG0 ? winRem : (winRem - total0Shared);
+    const float mySum = useG0 ? sum0 : sum1;
+    const float myOff = useG0 ? off0 : off1;
+    const int firstHit = ReduceI(temp.reduceI).Reduce(
+        (mySum > 0.0f && myOff + mySum >= halfRem) ? tid : THREADS, MinIntReduceOp{});
+    __syncthreads();
+    const int lastPosThread = ReduceI(temp.reduceI).Reduce(
+        mySum > 0.0f ? tid : -1, MaxIntReduceOp{});
+    if (tid == 0) winThread = firstHit < THREADS ? firstHit : (lastPosThread >= 0 ? lastPosThread : 0);
+    __syncthreads();
+    if (tid == winThread) {
+        const float *p = useG0 ? p0 : p1;
+        const int baseTok = begin + ((useG0 ? 0 : THREADS) + tid) * 8;
+        float acc = myOff;
+        int localIdx = -1, lastIdx = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (baseTok + k < vocab && p[k] > 0.0f) {
+                lastIdx = k;
+                acc += p[k];
+                if (localIdx < 0 && acc >= halfRem) localIdx = k;
+            }
+        }
+        const int tok = baseTok + (localIdx >= 0 ? localIdx : lastIdx);
+        deviceToken[row] = float(tok < vocab ? tok : 0);
     }
 }
 
@@ -17056,6 +17190,7 @@ struct FastllmSoftmaxSlotMap {
     int slots[kFastllmMtpMaxTargetSlotMap];
     int width;
     bool active;
+    bool compactStride;
 };
 
 template<int THREADS, int TILE, bool Bf16Input = false>
@@ -17075,7 +17210,9 @@ __global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, floa
         ? slotMap.slots[row / slotMap.width] * slotMap.width + (row % slotMap.width) : row;
     const float *rowLogits = logits + (size_t)srcRow * vocab;
     if constexpr (Bf16Input) {
-        const __nv_bfloat16 *rowBf16 = reinterpret_cast<const __nv_bfloat16 *>(rowLogits);
+        const __nv_bfloat16 *rowBf16 = slotMap.compactStride
+            ? reinterpret_cast<const __nv_bfloat16 *>(logits) + (size_t)srcRow * vocab
+            : reinterpret_cast<const __nv_bfloat16 *>(rowLogits);
         if constexpr (TILE % (THREADS * 8) == 0) {
             if ((uintptr_t(rowBf16) & 15) == 0 && (vocab & 7) == 0) {
                 const uint4 *vecLogits = reinterpret_cast<const uint4 *>(rowBf16);
@@ -17156,7 +17293,7 @@ __global__ void FastllmTemperatureSoftmaxPartialKernel(const float *logits, floa
     float sum = 0;
     #pragma unroll
     for (int i = 0; i < TILE / THREADS; ++i)
-        if (isfinite(tileMax)) sum += expf((values[i] - tileMax) * invTemp);
+        if (isfinite(tileMax)) sum += __expf((values[i] - tileMax) * invTemp);
     sum = Reduce(storage).Sum(sum);
     if (threadIdx.x == 0) partials[(size_t)row * chunks + blockIdx.x] = make_float2(tileMax, sum);
 }
@@ -17192,7 +17329,9 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
     const int srcRow = slotMap.active
         ? slotMap.slots[row / slotMap.width] * slotMap.width + (row % slotMap.width) : row;
     const float *rowLogits = logits + (size_t)srcRow * vocab;
-    const __nv_bfloat16 *rowBf16 = reinterpret_cast<const __nv_bfloat16 *>(rowLogits);
+    const __nv_bfloat16 *rowBf16 = slotMap.compactStride
+        ? reinterpret_cast<const __nv_bfloat16 *>(logits) + (size_t)srcRow * vocab
+        : reinterpret_cast<const __nv_bfloat16 *>(rowLogits);
     float *rowProbs = probs + (size_t)row * vocab;
     const bool vecAligned = Bf16Input
         ? ((TILE % (THREADS * 8) == 0) && ((uintptr_t(rowBf16) | uintptr_t(rowProbs)) & 15) == 0 && (vocab & 7) == 0)
@@ -17214,22 +17353,22 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
                         const float2 f2 = __bfloat1622float2(pairs[2]);
                         const float2 f3 = __bfloat1622float2(pairs[3]);
                         vecProbs[(v >> 2) + 0] = make_float4(
-                            expf((f0.x - rowMax) * invTemp) * inverseSum,
-                            expf((f0.y - rowMax) * invTemp) * inverseSum,
-                            expf((f1.x - rowMax) * invTemp) * inverseSum,
-                            expf((f1.y - rowMax) * invTemp) * inverseSum);
+                            __expf((f0.x - rowMax) * invTemp) * inverseSum,
+                            __expf((f0.y - rowMax) * invTemp) * inverseSum,
+                            __expf((f1.x - rowMax) * invTemp) * inverseSum,
+                            __expf((f1.y - rowMax) * invTemp) * inverseSum);
                         vecProbs[(v >> 2) + 1] = make_float4(
-                            expf((f2.x - rowMax) * invTemp) * inverseSum,
-                            expf((f2.y - rowMax) * invTemp) * inverseSum,
-                            expf((f3.x - rowMax) * invTemp) * inverseSum,
-                            expf((f3.y - rowMax) * invTemp) * inverseSum);
+                            __expf((f2.x - rowMax) * invTemp) * inverseSum,
+                            __expf((f2.y - rowMax) * invTemp) * inverseSum,
+                            __expf((f3.x - rowMax) * invTemp) * inverseSum,
+                            __expf((f3.y - rowMax) * invTemp) * inverseSum);
                     }
                 }
             } else {
                 #pragma unroll
                 for (int i = 0; i < TILE / THREADS; ++i) {
                     const int v = begin + threadIdx.x + i * THREADS;
-                    if (v < vocab) rowProbs[v] = expf((__bfloat162float(rowBf16[v]) - rowMax) * invTemp) * inverseSum;
+                    if (v < vocab) rowProbs[v] = __expf((__bfloat162float(rowBf16[v]) - rowMax) * invTemp) * inverseSum;
                 }
             }
         } else if (vecAligned) {
@@ -17242,17 +17381,17 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
                 if (v < vocab) {
                     const float4 q = vecLogits[v >> 2];
                     vecProbs[v >> 2] = make_float4(
-                        expf((q.x - rowMax) * invTemp) * inverseSum,
-                        expf((q.y - rowMax) * invTemp) * inverseSum,
-                        expf((q.z - rowMax) * invTemp) * inverseSum,
-                        expf((q.w - rowMax) * invTemp) * inverseSum);
+                        __expf((q.x - rowMax) * invTemp) * inverseSum,
+                        __expf((q.y - rowMax) * invTemp) * inverseSum,
+                        __expf((q.z - rowMax) * invTemp) * inverseSum,
+                        __expf((q.w - rowMax) * invTemp) * inverseSum);
                 }
             }
         } else {
             #pragma unroll
             for (int i = 0; i < TILE / THREADS; ++i) {
                 const int v = begin + threadIdx.x + i * THREADS;
-                if (v < vocab) rowProbs[v] = expf((rowLogits[v] - rowMax) * invTemp) * inverseSum;
+                if (v < vocab) rowProbs[v] = __expf((rowLogits[v] - rowMax) * invTemp) * inverseSum;
             }
         }
         return;
@@ -17274,14 +17413,14 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
                     const float2 f1 = __bfloat1622float2(pairs[1]);
                     const float2 f2 = __bfloat1622float2(pairs[2]);
                     const float2 f3 = __bfloat1622float2(pairs[3]);
-                    const float p0 = expf((f0.x - rowMax) * invTemp) * inverseSum;
-                    const float p1 = expf((f0.y - rowMax) * invTemp) * inverseSum;
-                    const float p2 = expf((f1.x - rowMax) * invTemp) * inverseSum;
-                    const float p3 = expf((f1.y - rowMax) * invTemp) * inverseSum;
-                    const float p4 = expf((f2.x - rowMax) * invTemp) * inverseSum;
-                    const float p5 = expf((f2.y - rowMax) * invTemp) * inverseSum;
-                    const float p6 = expf((f3.x - rowMax) * invTemp) * inverseSum;
-                    const float p7 = expf((f3.y - rowMax) * invTemp) * inverseSum;
+                    const float p0 = __expf((f0.x - rowMax) * invTemp) * inverseSum;
+                    const float p1 = __expf((f0.y - rowMax) * invTemp) * inverseSum;
+                    const float p2 = __expf((f1.x - rowMax) * invTemp) * inverseSum;
+                    const float p3 = __expf((f1.y - rowMax) * invTemp) * inverseSum;
+                    const float p4 = __expf((f2.x - rowMax) * invTemp) * inverseSum;
+                    const float p5 = __expf((f2.y - rowMax) * invTemp) * inverseSum;
+                    const float p6 = __expf((f3.x - rowMax) * invTemp) * inverseSum;
+                    const float p7 = __expf((f3.y - rowMax) * invTemp) * inverseSum;
                     vecProbs[(v >> 2) + 0] = make_float4(p0, p1, p2, p3);
                     vecProbs[(v >> 2) + 1] = make_float4(p4, p5, p6, p7);
                     values[i * 8 + 0] = p0; values[i * 8 + 1] = p1;
@@ -17303,7 +17442,7 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
                 const int v = begin + threadIdx.x + i * THREADS;
                 float p = 0.f;
                 if (v < vocab) {
-                    p = expf((__bfloat162float(rowBf16[v]) - rowMax) * invTemp) * inverseSum;
+                    p = __expf((__bfloat162float(rowBf16[v]) - rowMax) * invTemp) * inverseSum;
                     rowProbs[v] = p;
                 }
                 values[i] = p;
@@ -17319,10 +17458,10 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
             const int v = begin + (i * THREADS + threadIdx.x) * 4;
             if (v < vocab) {
                 const float4 q = vecLogits[v >> 2];
-                const float p0 = expf((q.x - rowMax) * invTemp) * inverseSum;
-                const float p1 = expf((q.y - rowMax) * invTemp) * inverseSum;
-                const float p2 = expf((q.z - rowMax) * invTemp) * inverseSum;
-                const float p3 = expf((q.w - rowMax) * invTemp) * inverseSum;
+                const float p0 = __expf((q.x - rowMax) * invTemp) * inverseSum;
+                const float p1 = __expf((q.y - rowMax) * invTemp) * inverseSum;
+                const float p2 = __expf((q.z - rowMax) * invTemp) * inverseSum;
+                const float p3 = __expf((q.w - rowMax) * invTemp) * inverseSum;
                 vecProbs[v >> 2] = make_float4(p0, p1, p2, p3);
                 values[i * 4 + 0] = p0; values[i * 4 + 1] = p1;
                 values[i * 4 + 2] = p2; values[i * 4 + 3] = p3;
@@ -17339,7 +17478,7 @@ __global__ void FastllmTemperatureSoftmaxNormalizeKernel(const float *logits, fl
             const int v = begin + threadIdx.x + i * THREADS;
             float p = 0.f;
             if (v < vocab) {
-                p = expf((rowLogits[v] - rowMax) * invTemp) * inverseSum;
+                p = __expf((rowLogits[v] - rowMax) * invTemp) * inverseSum;
                 rowProbs[v] = p;
             }
             values[i] = p;
@@ -19680,7 +19819,7 @@ struct FastllmMtpSamplingWorkspace {
         return flashinfer::sampling::TopPRenormProb<float>(input, output, thresholds, rows, scalar, vocab, stream,
                                                            topPCuts);
     }
-    bool Normalize(float *logits, int rows, int vocab, float *output = nullptr, bool bf16Logits = false, const int *targetSlots = nullptr, int slotWidth = 0) {
+    bool Normalize(float *logits, int rows, int vocab, float *output = nullptr, bool bf16Logits = false, const int *targetSlots = nullptr, int slotWidth = 0, bool compactBf16Stride = false) {
         a = output ? output : bufferA;
         float *b = bufferB;
         usedLazyTopP = false;
@@ -19699,6 +19838,7 @@ struct FastllmMtpSamplingWorkspace {
             const float *tsDevice = uniformTemperature ? nullptr : temperatures;
             precompactedTopP = needTopP && topPState != nullptr;
             FastllmSoftmaxSlotMap slotMap{};
+            slotMap.compactStride = compactBf16Stride;
             if (targetSlots && slotWidth > 0 && rows % slotWidth == 0) {
                 const int batchN = rows / slotWidth;
                 if (batchN > kFastllmMtpMaxTargetSlotMap) return false;
@@ -19763,9 +19903,9 @@ struct FastllmMtpSamplingWorkspace {
     }
     bool Prepare(float *logits, const float *temperatures,
                  const int *topKs, const float *topPs, int rows, int vocab, bool bf16Logits = false,
-                 const int *targetSlots = nullptr, int slotWidth = 0) {
+                 const int *targetSlots = nullptr, int slotWidth = 0, bool compactBf16Stride = false) {
         return UploadParameters(temperatures, topKs, topPs, rows, vocab) &&
-               Normalize(logits, rows, vocab, nullptr, bf16Logits, targetSlots, slotWidth);
+               Normalize(logits, rows, vocab, nullptr, bf16Logits, targetSlots, slotWidth, compactBf16Stride);
     }
 };
 __global__ void FastllmMtpSampleIdToFloat(const int *token, float *output, int count) {
@@ -19899,7 +20039,7 @@ bool FastllmCudaMtpTryOwnerHeadBatch(void *sampler, const void *base, const void
             return active * props.multiProcessorCount;
         };
         capacity = resident(FusedDraftHeadProposal);
-        const bool batched = (props.major == 9 && props.minor == 0) || (props.major == 10 && props.minor == 3);
+        const bool batched = (props.major == 9 && props.minor == 0);
         pairedCapacity = batched ? resident(FusedDraftHeadProposalPaired) : 0;
         batchCapacity = batched ? resident(FusedDraftHeadProposalBatch) : 0;
         if (batched) {
@@ -20026,12 +20166,21 @@ bool FastllmCudaMtpDraftSamplerRunBF16BiasBatch(void *sampler, const void *base,
     }
     if (ws.vocab >= 65536 && ws.rows <= 65535 && probabilityStride % ws.vocab == 0 &&
         size_t(ws.rows - 1) * probabilityStride + ws.vocab <= UINT32_MAX) {
-        const int tiles = (ws.vocab - 1) / kProposalTile + 1;
         auto *partials = reinterpret_cast<float2 *>(ws.bufferB);
-        int *sampleRows = reinterpret_cast<int *>(partials + size_t(ws.rows) * tiles);
         const cudaStream_t stream = cudaStreamPerThread;
+        const int tiles = (ws.vocab - 1) / kProposalTile + 1;
         FastllmProposalPartialKernel<256, kProposalTile><<<dim3(tiles, ws.rows), 256, 0, stream>>>(
             input, ws.temperatures, partials, ws.vocab, tiles);
+        const bool canFusedSample = tiles <= 256 && ws.seed != nullptr && (ws.vocab & 7) == 0 &&
+            (probabilityStride & 7) == 0 &&
+            ((uintptr_t(base) | uintptr_t(bias) | uintptr_t(proposalProbs)) & 15) == 0;
+        if (canFusedSample) {
+            FastllmProposalNormalizeSampleKernel<256, kProposalTile><<<dim3(tiles, ws.rows), 256, 0, stream>>>(
+                input, ws.temperatures, partials, proposalProbs, ws.seed, offset, deviceToken,
+                ws.vocab, tiles, probabilityStride);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        int *sampleRows = reinterpret_cast<int *>(partials + size_t(ws.rows) * tiles);
         FastllmProposalNormalizeKernel<256, kProposalTile><<<dim3(tiles, ws.rows), 256, 0, stream>>>(
             input, ws.temperatures, partials, proposalProbs, sampleRows, ws.vocab, tiles, probabilityStride);
         return cudaGetLastError() == cudaSuccess &&
@@ -20291,6 +20440,318 @@ struct MtpRelayTicket {
     }
 };
 }
+namespace {
+__device__ __forceinline__ float FastllmChainBlockInclusiveSum256(float val, float *warpTotals, float &blockTotal) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const float n = __shfl_up_sync(0xffffffffu, val, off);
+        if (lane >= off) val += n;
+    }
+    if (lane == 31) warpTotals[warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < 8) ? warpTotals[lane] : 0.f;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const float n = __shfl_up_sync(0xffffffffu, w, off);
+            if (lane >= off) w += n;
+        }
+        if (lane < 8) warpTotals[lane] = w;
+    }
+    __syncthreads();
+    blockTotal = warpTotals[7];
+    const float prefix = val + (warp > 0 ? warpTotals[warp - 1] : 0.f);
+    // All warps must finish reading before the next chunk reuses this scratch.
+    __syncthreads();
+    return prefix;
+}
+
+__device__ __forceinline__ float FastllmChainBlockSum256(float val, float *warpTotals) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xffffffffu, val, off);
+    if (lane == 0) warpTotals[warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < 8) ? warpTotals[lane] : 0.f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) w += __shfl_down_sync(0xffffffffu, w, off);
+        if (lane == 0) warpTotals[0] = w;
+    }
+    __syncthreads();
+    return warpTotals[0];
+}
+
+__device__ __forceinline__ int FastllmChainBlockMaxInt256(int val, int *warpMax) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) val = max(val, __shfl_down_sync(0xffffffffu, val, off));
+    if (lane == 0) warpMax[warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+        int w = (lane < 8) ? warpMax[lane] : -1;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) w = max(w, __shfl_down_sync(0xffffffffu, w, off));
+        if (lane == 0) warpMax[0] = w;
+    }
+    __syncthreads();
+    return warpMax[0];
+}
+
+// Multi-CTA tiled speculative rejection sampling (Pass 1):
+// Grid = (tiles, batch), Block = 256, Tile = 4096 floats.
+// Exact Philox curand sequence and top_p_cuts/lazy_fallback semantics matching
+// flashinfer::sampling::ChainSpeculativeSampling.
+__global__ void FastllmChainSpecPartialKernel(
+        const float * __restrict__ draft_probs,
+        const int * __restrict__ draft_token_ids,
+        const float * __restrict__ target_probs,
+        int * __restrict__ output_token_ids,
+        int * __restrict__ output_accepted,
+        int * __restrict__ output_emitted,
+        float2 * __restrict__ partials,
+        int batch, uint32_t num_spec, int vocab, int tiles,
+        uint64_t seed,
+        const float * __restrict__ lazy_fallback,
+        const float2 * __restrict__ top_p_cuts) {
+    const int row_idx = blockIdx.y;
+    const int tile = blockIdx.x;
+    const int tx = threadIdx.x;
+    __shared__ uint32_t s_pos;
+    __shared__ float s_warp[8];
+    __shared__ int s_iwarp[8];
+
+    if (tx == 0) {
+        curandStatePhilox4_32_10_t rng;
+        curand_init(seed, row_idx, 0, &rng);
+        auto accept_draft = [&](uint32_t i, int draft_id) {
+            const size_t target_row = size_t(row_idx) * (num_spec + 1) + i;
+            float target;
+            if (top_p_cuts) {
+                const float2 cut = top_p_cuts[target_row];
+                if (cut.x > 0.f && isfinite(cut.x)) {
+                    const float raw = target_probs[target_row * vocab + draft_id];
+                    target = raw >= cut.x ? (cut.y == 0.f ? 1.f : raw * cut.y) : 0.f;
+                } else {
+                    const float *src = lazy_fallback ? lazy_fallback : target_probs;
+                    target = src[target_row * vocab + draft_id];
+                }
+            } else {
+                target = target_probs[target_row * vocab + draft_id];
+            }
+            const float proposal = draft_probs[(size_t(row_idx) * num_spec + i) * vocab + draft_id];
+            const float u = curand_uniform(&rng);
+            return target > 0.f && (target >= proposal || (target == 1.f && isfinite(proposal)) ||
+                                    u * proposal < target);
+        };
+        uint32_t pos = num_spec;
+        for (uint32_t i = 0; i < num_spec; ++i) {
+            const int draft_id = draft_token_ids[row_idx * num_spec + i];
+            if (accept_draft(i, draft_id)) {
+                if (tile == 0) output_token_ids[row_idx * (num_spec + 1) + i] = draft_id;
+            } else {
+                pos = i;
+                break;
+            }
+        }
+        uint32_t accepted = pos;
+        for (uint32_t i = pos; i < num_spec; ++i) {
+            const int draft_id = draft_token_ids[row_idx * num_spec + i];
+            if (accept_draft(i, draft_id)) ++accepted;
+        }
+        const float u_rand = curand_uniform(&rng);
+        s_pos = pos;
+        if (tile == 0) {
+            output_accepted[row_idx] = int(accepted);
+            output_emitted[row_idx] = int(pos);
+            for (uint32_t i = pos + 1; i <= num_spec; ++i)
+                output_token_ids[row_idx * (num_spec + 1) + i] = -1;
+            partials[size_t(batch) * tiles + row_idx] = make_float2(u_rand, __uint_as_float(pos));
+        }
+    }
+    __syncthreads();
+
+    const uint32_t pos = s_pos;
+    const size_t pos_row = size_t(row_idx) * (num_spec + 1) + pos;
+    const float2 pos_cut = top_p_cuts ? top_p_cuts[pos_row] : make_float2(0.f, 0.f);
+    const bool apply_cut = top_p_cuts && pos_cut.x > 0.f && isfinite(pos_cut.x);
+    const float *q_row = (!apply_cut && top_p_cuts && lazy_fallback)
+        ? (lazy_fallback + pos_row * vocab) : (target_probs + pos_row * vocab);
+    const float *p_row = draft_probs + (size_t(row_idx) * num_spec + pos) * vocab;
+    const int base = tile * 4096;
+
+    float tsum = 0.f;
+    int tlast = -1;
+    if (((uintptr_t(q_row) | uintptr_t(p_row)) & 15) == 0 && (vocab & 3) == 0) {
+        const float4 *qv4 = reinterpret_cast<const float4 *>(q_row);
+        const float4 *pv4 = reinterpret_cast<const float4 *>(p_row);
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int idx = base + (it * 256 + tx) * 4;
+            if (idx < vocab) {
+                const float4 qf = qv4[idx >> 2];
+                const float4 pf = (pos != num_spec) ? pv4[idx >> 2] : make_float4(0.f, 0.f, 0.f, 0.f);
+                const float qa[4] = {qf.x, qf.y, qf.z, qf.w};
+                const float pa[4] = {pf.x, pf.y, pf.z, pf.w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float qv = qa[j];
+                    if (apply_cut) qv = qv >= pos_cut.x ? (pos_cut.y == 0.f ? 1.f : qv * pos_cut.y) : 0.f;
+                    const float r = fmaxf(qv - pa[j], 0.f);
+                    tsum += r;
+                    if (r > 0.f) tlast = idx + j;
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int it = 0; it < 16; ++it) {
+            const int idx = base + it * 256 + tx;
+            if (idx < vocab) {
+                float qv = q_row[idx];
+                if (apply_cut) qv = qv >= pos_cut.x ? (pos_cut.y == 0.f ? 1.f : qv * pos_cut.y) : 0.f;
+                const float pv = (pos != num_spec) ? p_row[idx] : 0.f;
+                const float r = fmaxf(qv - pv, 0.f);
+                tsum += r;
+                if (r > 0.f) tlast = idx;
+            }
+        }
+    }
+    const float blockSum = FastllmChainBlockSum256(tsum, s_warp);
+    const int blockLast = FastllmChainBlockMaxInt256(tlast, s_iwarp);
+    if (tx == 0) {
+        partials[size_t(row_idx) * tiles + tile] = make_float2(blockSum, __int_as_float(blockLast));
+    }
+}
+
+// Multi-CTA tiled speculative rejection sampling (Pass 2):
+// Grid = batch, Block = 256. Scans only the single winning 4096-element tile.
+__global__ void FastllmChainSpecSampleKernel(
+        const float * __restrict__ draft_probs,
+        const float * __restrict__ target_probs,
+        int * __restrict__ output_token_ids,
+        const float2 * __restrict__ partials,
+        int batch, uint32_t num_spec, int vocab, int tiles,
+        const float * __restrict__ lazy_fallback,
+        const float2 * __restrict__ top_p_cuts) {
+    const int row_idx = blockIdx.x;
+    const int tx = threadIdx.x;
+    __shared__ float s_warp[8];
+    __shared__ int s_iwarp[8];
+    __shared__ int s_winTile;
+    __shared__ float s_prefixBefore;
+    __shared__ int s_winLast;
+    __shared__ int s_sampled;
+
+    const float2 meta = partials[size_t(batch) * tiles + row_idx];
+    const float u_rand = meta.x;
+    const uint32_t pos = __float_as_uint(meta.y);
+
+    const float2 st = (tx < tiles) ? partials[size_t(row_idx) * tiles + tx] : make_float2(0.f, __int_as_float(-1));
+    const float tsum = st.x;
+    const int tlast = __float_as_int(st.y);
+
+    float totalSum = 0.f;
+    const float tilePrefEnd = FastllmChainBlockInclusiveSum256(tsum, s_warp, totalSum);
+    const int gLast = FastllmChainBlockMaxInt256(tlast, s_iwarp);
+    const float u = u_rand * totalSum;
+
+    if (tx == 0) {
+        s_winTile = tiles;
+        s_prefixBefore = 0.f;
+        s_winLast = gLast;
+        s_sampled = vocab;
+    }
+    __syncthreads();
+
+    if (tx < tiles && tsum > 0.f && tilePrefEnd > u) {
+        atomicMin(&s_winTile, tx);
+    }
+    __syncthreads();
+
+    const int winTile = s_winTile;
+    if (winTile >= tiles) {
+        if (tx == 0) output_token_ids[row_idx * (num_spec + 1) + pos] = gLast;
+        return;
+    }
+    if (tx == winTile) {
+        s_prefixBefore = tilePrefEnd - tsum;
+        s_winLast = tlast;
+    }
+    __syncthreads();
+
+    const size_t pos_row = size_t(row_idx) * (num_spec + 1) + pos;
+    const float2 pos_cut = top_p_cuts ? top_p_cuts[pos_row] : make_float2(0.f, 0.f);
+    const bool apply_cut = top_p_cuts && pos_cut.x > 0.f && isfinite(pos_cut.x);
+    const float *q_row = (!apply_cut && top_p_cuts && lazy_fallback)
+        ? (lazy_fallback + pos_row * vocab) : (target_probs + pos_row * vocab);
+    const float *p_row = draft_probs + (size_t(row_idx) * num_spec + pos) * vocab;
+    const bool vecAligned = ((uintptr_t(q_row) | uintptr_t(p_row)) & 15) == 0 && (vocab & 3) == 0;
+    const int base = winTile * 4096;
+
+    float running = s_prefixBefore;
+    for (int c = 0; c < 4; ++c) {
+        const int idx = base + c * 1024 + tx * 4;
+        float r[4] = {0.f, 0.f, 0.f, 0.f};
+        if (idx < vocab) {
+            if (vecAligned) {
+                const float4 qf = reinterpret_cast<const float4 *>(q_row)[idx >> 2];
+                const float4 pf = (pos != num_spec) ? reinterpret_cast<const float4 *>(p_row)[idx >> 2] : make_float4(0.f, 0.f, 0.f, 0.f);
+                const float qa[4] = {qf.x, qf.y, qf.z, qf.w};
+                const float pa[4] = {pf.x, pf.y, pf.z, pf.w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float qv = qa[j];
+                    if (apply_cut) qv = qv >= pos_cut.x ? (pos_cut.y == 0.f ? 1.f : qv * pos_cut.y) : 0.f;
+                    r[j] = fmaxf(qv - pa[j], 0.f);
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (idx + j < vocab) {
+                        float qv = q_row[idx + j];
+                        if (apply_cut) qv = qv >= pos_cut.x ? (pos_cut.y == 0.f ? 1.f : qv * pos_cut.y) : 0.f;
+                        const float pv = (pos != num_spec) ? p_row[idx + j] : 0.f;
+                        r[j] = fmaxf(qv - pv, 0.f);
+                    }
+                }
+            }
+        }
+        const float s4 = r[0] + r[1] + r[2] + r[3];
+        float chunkTotal = 0.f;
+        const float prefEnd = FastllmChainBlockInclusiveSum256(s4, s_warp, chunkTotal);
+        if (running + chunkTotal > u) {
+            if (s4 > 0.f && running + prefEnd > u) {
+                float acc = running + (prefEnd - s4);
+                int pick = vocab;
+                int lastPos = vocab;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc += r[j];
+                    if (r[j] > 0.f) {
+                        lastPos = idx + j;
+                        if (acc > u && pick == vocab) pick = idx + j;
+                    }
+                }
+                if (pick == vocab) pick = lastPos;
+                if (pick < vocab) atomicMin(&s_sampled, pick);
+            }
+            __syncthreads();
+            if (s_sampled < vocab) break;
+        }
+        running += chunkTotal;
+    }
+    __syncthreads();
+    if (tx == 0) {
+        output_token_ids[row_idx * (num_spec + 1) + pos] = (s_sampled < vocab) ? s_sampled : s_winLast;
+    }
+}
+} // namespace
+
 static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalProbs,
                                     const float *temperatures, const int *topKs,
                                     const float *topPs, const int *draftTokenIds,
@@ -20300,7 +20761,8 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
                                     void (*smallConsumer)(const int *, void *) = nullptr, bool deviceIds = false,
                                     FastllmMtpRelayCallback relay = nullptr, unsigned char *recovered = nullptr,
                                     MtpRelayTicket *deferred = nullptr, const int *caps = nullptr,
-                                    bool bf16Logits = false, const int *targetSlots = nullptr) {
+                                    bool bf16Logits = false, const int *targetSlots = nullptr,
+                                    bool compactBf16Stride = false) {
     auto failed = [&](const char *stage, int row = -1, int value = -1) {
         if (relay) fprintf(stderr, "[DSpark] verification failed at %s: batch=%d drafts=%d row=%d value=%d cuda=%s\n",
             stage, batch, draftTokens, row, value, cudaGetErrorString(cudaPeekAtLastError()));
@@ -20319,7 +20781,7 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
     auto &ws = deferred ? *deferred->workspace : *temporary;
     ws.topKFirst = topKFirst;
     ws.lazyTopP = !deviceIds;
-    if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize, bf16Logits, targetSlots, draftTokens + 1)) return failed("normalize");
+    if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize, bf16Logits, targetSlots, draftTokens + 1, compactBf16Stride)) return failed("normalize");
     if (FastllmMtpUsesSmallRejection(batch, draftTokens, vocabSize)) {
         if (deviceIds)
             return FastllmCudaMtpRejectionFromProbabilities(ws.a, proposalProbs,
@@ -20339,16 +20801,31 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
     int *ids = deviceIds ? const_cast<int *>(draftTokenIds) : ws.draftIds;
     cudaStream_t stream = cudaStreamPerThread;
     const uint64_t seed = FastllmMtpSamplingSeed();
-    cudaError_t state = cudaMemsetAsync(ws.accepted, 0, batch * sizeof(int), stream);
-    if (state == cudaSuccess)
-        state = cudaMemsetAsync(ws.emitted, 0, batch * sizeof(int), stream);
-    if (state == cudaSuccess) {
-        state = flashinfer::sampling::ChainSpeculativeSampling<float, int, 1>(
+    cudaError_t state = cudaSuccess;
+    const float *lazyFallbackPtr = ws.usedLazyTopP ? ws.lazyFallback : nullptr;
+    const float2 *topPCutsPtr = ws.usedLazyTopP ? ws.topPCuts : nullptr;
+    const int chainTiles = (vocabSize + 4095) / 4096;
+    if (ws.softmaxTiles >= chainTiles && chainTiles > 0 && chainTiles <= 256 && ws.softmaxPartials &&
+        batch > 0 && draftTokens > 0 && vocabSize >= 4096 && FastllmCudaRuntimeArch() == 103) {
+        FastllmChainSpecPartialKernel<<<dim3(chainTiles, batch), 256, 0, stream>>>(
             proposalProbs, ids, ws.a, ws.output, ws.accepted, ws.emitted,
-            batch, draftTokens, vocabSize, true, nullptr, seed,
-            nullptr, 0, stream,
-            ws.usedLazyTopP ? ws.lazyFallback : nullptr,
-            ws.usedLazyTopP ? ws.topPCuts : nullptr);
+            ws.softmaxPartials, batch, (uint32_t)draftTokens, vocabSize, chainTiles,
+            seed, lazyFallbackPtr, topPCutsPtr);
+        FastllmChainSpecSampleKernel<<<dim3(batch), 256, 0, stream>>>(
+            proposalProbs, ws.a, ws.output, ws.softmaxPartials,
+            batch, (uint32_t)draftTokens, vocabSize, chainTiles,
+            lazyFallbackPtr, topPCutsPtr);
+        state = cudaGetLastError();
+    } else {
+        state = cudaMemsetAsync(ws.accepted, 0, batch * sizeof(int), stream);
+        if (state == cudaSuccess)
+            state = cudaMemsetAsync(ws.emitted, 0, batch * sizeof(int), stream);
+        if (state == cudaSuccess) {
+            state = flashinfer::sampling::ChainSpeculativeSampling<float, int, 1>(
+                proposalProbs, ids, ws.a, ws.output, ws.accepted, ws.emitted,
+                batch, draftTokens, vocabSize, true, nullptr, seed,
+                nullptr, 0, stream, lazyFallbackPtr, topPCutsPtr);
+        }
     }
     if (state != cudaSuccess) return failed("chain sampling", -1, state);
     // emitted counts the accepted prefix; accepted also counts later positions
@@ -20412,10 +20889,11 @@ bool FastllmCudaMtpRejectionSamplingTopKFirstDeviceIds(float *logits, float *pro
 bool FastllmCudaMtpRejectionWithRelay(float *logits, float *proposalProbs,
         const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,
         int *output, int *accepted, int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue,
-        void *context, unsigned char *recovered, const int *caps, bool bf16Logits, const int *targetSlots) {
+        void *context, unsigned char *recovered, const int *caps, bool bf16Logits, const int *targetSlots,
+        bool compactBf16Stride) {
     if (!enqueue || FastllmMtpUsesSmallRejection(batch, drafts, vocab)) return false;
     return FastllmCudaMtpRejectionSamplingImpl(logits, proposalProbs, temperatures, topKs, topPs,
-        draftTokenIds, output, accepted, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, recovered, nullptr, caps, bf16Logits, targetSlots);
+        draftTokenIds, output, accepted, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, recovered, nullptr, caps, bf16Logits, targetSlots, compactBf16Stride);
 }
 
 bool FastllmCudaMtpReserveRelay(void *&ticket, int batch, int drafts, int vocab) {
@@ -20435,7 +20913,7 @@ bool FastllmCudaMtpReserveRelay(void *&ticket, int batch, int drafts, int vocab)
 bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
         const float *temperatures, const int *topKs, const float *topPs, const int *ids,
         int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue, void *context, const int *caps,
-        bool bf16Logits, const int *targetSlots) {
+        bool bf16Logits, const int *targetSlots, bool compactBf16Stride) {
     if (!enqueue || batch <= 0 || drafts < 1 || drafts >= INT_MAX || batch > INT_MAX / (drafts + 1) ||
         vocab < 1 || FastllmMtpUsesSmallRejection(batch, drafts, vocab)) return false;
     if (!ticket) ticket = new MtpRelayTicket;
@@ -20444,7 +20922,7 @@ bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
     state.batch = batch; state.drafts = drafts; state.vocab = vocab;
     try {
         if (FastllmCudaMtpRejectionSamplingImpl(logits, proposal, temperatures, topKs, topPs, ids,
-            nullptr, nullptr, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, nullptr, &state, caps, bf16Logits, targetSlots))
+            nullptr, nullptr, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, nullptr, &state, caps, bf16Logits, targetSlots, compactBf16Stride))
             return true;
     } catch (...) {
         cudaStreamSynchronize(cudaStreamPerThread);

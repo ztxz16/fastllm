@@ -900,7 +900,10 @@ void MixedTargetMaskCase() {
 }
 
 void AcceptedConsumerCase(int vocab, std::initializer_list<int> draftCounts) {
-    // Point masses give an exact acceptance oracle, including ragged prefixes.
+    // Point masses give an exact acceptance oracle across tiles, tail lanes and ragged prefixes.
+    const auto targetToken = [vocab](int request, int step) {
+        return (request + step) % 8 == 0 ? vocab - 1 : (request * 4093 + step * 1027) % vocab;
+    };
     for (int batch : {1, 2, 4, 8, 9, 16}) for (int drafts : draftCounts) {
         const int rows = batch * (drafts + 1);
         std::vector<float> logits((size_t)rows * vocab, -INFINITY);
@@ -910,10 +913,10 @@ void AcceptedConsumerCase(int vocab, std::initializer_list<int> draftCounts) {
         for (int b = 0; b < batch; ++b) {
             expected[b] = (b + drafts / 2) % (drafts + 1);
             for (int d = 0; d <= drafts; ++d) {
-                int token = 3 + b * 23 + d;
+                int token = targetToken(b, d);
                 logits[((size_t)b * (drafts + 1) + d) * vocab + token] = 0;
                 if (d < drafts) {
-                    int proposal = d < expected[b] ? token : token + 500;
+                    int proposal = d < expected[b] ? token : (token + 500) % vocab;
                     ids[b * drafts + d] = proposal;
                     probs[((size_t)b * drafts + d) * vocab + proposal] = 1;
                 }
@@ -936,9 +939,9 @@ void AcceptedConsumerCase(int vocab, std::initializer_list<int> draftCounts) {
         Check(cudaDeviceSynchronize());
         Require(accepted == expected, "accepted prefix differs from exact oracle");
         for (int b = 0; b < batch; ++b) for (int d = 0; d <= accepted[b]; ++d)
-            Require(tokens[b * (drafts + 1) + d] == 3 + b * 23 + d,
+            Require(tokens[b * (drafts + 1) + d] == targetToken(b, d),
                     "consumer path emitted an incorrect token");
-        Require(consumer.calls == (batch <= 8 ? 1 : 0),
+        Require(consumer.calls == int(FastllmMtpUsesSmallRejection(batch, drafts, vocab)),
                 "consumer capability fallback changed");
         if (consumer.calls) {
             Check(cudaMemcpy(deviceCounts.data(), consumed.p, batch * sizeof(int), cudaMemcpyDeviceToHost));
@@ -1033,6 +1036,7 @@ int main() {
         ContinuedVerifyInputsCase();
         DeferredRelayCase();
         AcceptedConsumerCase(16384, {1, 3, 7, 8});
+        AcceptedConsumerCase(65537, {7}); // Partial last tile and non-vector-aligned rows.
         AcceptedConsumerCase(152576, {3}); // Sparse top-p with a singleton nucleus.
         FilterCase();
         DeviceFilterCase();

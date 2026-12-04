@@ -183,7 +183,7 @@ constexpr int kFastllmMtpMaxTargetSlotMap = 128;
 bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
     const float *temperatures, const int *topKs, const float *topPs, const int *ids,
     int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue, void *context, const int *caps = nullptr,
-    bool bf16Logits = false, const int *targetSlots = nullptr);
+    bool bf16Logits = false, const int *targetSlots = nullptr, bool compactBf16Stride = false);
 bool FastllmCudaMtpReserveRelay(void *&ticket, int batch, int drafts, int vocab);
 bool FastllmCudaMtpResolveRelay(void *ticket, int *output, int *accepted);
 void FastllmCudaMtpDestroyRelay(void *ticket);
@@ -192,7 +192,7 @@ bool FastllmCudaMtpRejectionWithRelay(float *logits, float *proposalProbs,
     const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,
     int *output, int *accepted, int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue,
     void *context, unsigned char *recovered, const int *caps = nullptr, bool bf16Logits = false,
-    const int *targetSlots = nullptr);
+    const int *targetSlots = nullptr, bool compactBf16Stride = false);
 using FastllmMtpAcceptedCallback = void (*)(void *, const int *);
 bool FastllmCudaMtpRejectionWithAccepted(float *logits, float *proposalProbs,
     const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,
