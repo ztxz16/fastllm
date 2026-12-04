@@ -1322,6 +1322,10 @@ Data NaiveN05FlashModel::RunTarget(
             input.replica = layerPlan.replica;
             input.qkv = &qkv;
             input.projectionScratch = buf.verifyProjectionScratch;
+            input.fuseSplitKNorm = decodeWorkspace && attentionParallel && AttentionTPSize() == 1 &&
+                ownerRows && moeLayers[layer] && !shardPrefillNorm && !pendingMlp && !pendingFeature &&
+                hidden.dataType == BFLOAT16 && hidden.cudaData &&
+                hidden.Count(0) == size_t(length) * embed_dim && embed_dim == 4096;
             input.config = {cfg.heads, cfg.kvHeads, cfg.headDim, cfg.valueDim, rotaryDim, window,
                             rms_norm_eps, cfg.theta, valueScale};
             input.qkvActivation = preparedQkv;
@@ -2742,6 +2746,31 @@ Data NaiveN05FlashModel::RunTarget(
             }
 #endif
             if (!decodeWorkspace && packedPrefillRows != length) preparedO = {};
+            if (!attentionNormReady && decodeWorkspace && attentionParallel && AttentionTPSize() == 1 &&
+                ownerRows && moeLayers[layer] && !shardPrefillNorm &&
+                preparedO.values && projectionBackend && projectionBackend->projectSplitK4 &&
+                buf.verifyProjectionScratch && buf.verifyProjectionScratch->cudaData &&
+                length >= 1 && length <= 32 && embed_dim == 4096 &&
+                hidden.dataType == BFLOAT16 && hidden.cudaData &&
+                hidden.Count(0) == size_t(length) * embed_dim &&
+                postAttentionNorm.dataType == FLOAT32 && postAttentionNorm.cudaData &&
+                ((uintptr_t(hidden.cudaData) | uintptr_t(postAttentionNorm.cudaData)) & 15) == 0 &&
+                localWeight(ap + "o_proj.weight").dims == std::vector<int>{4096, 8192}) {
+                const size_t splitBytes = size_t(4) * length * embed_dim * sizeof(float);
+                const size_t usedFront = size_t(preparedO.pitch) * (preparedO.width + preparedO.width / 32) + 4096;
+                if (buf.verifyProjectionScratch->expansionBytes >= usedFront + splitBytes) {
+                    const size_t offset = (buf.verifyProjectionScratch->expansionBytes - splitBytes) & ~size_t(255);
+                    if (offset >= usedFront) {
+                        auto *partial = reinterpret_cast<float *>(
+                            static_cast<char *>(buf.verifyProjectionScratch->cudaData) + offset);
+                        if (projectionBackend->projectSplitK4(preparedO, localWeight(ap + "o_proj.weight"), partial)) {
+                            FastllmCudaNaiveReduceSplitKAddDecodeRMSNorm(hidden, partial, 4,
+                                postAttentionNorm, rms_norm_eps, normed);
+                            attentionNormReady = true;
+                        }
+                    }
+                }
+            }
             if (!attentionNormReady) projectAttention(attn, localWeight(ap + "o_proj.weight"), Data(), projected, preparedO);
         if (attentionParallel && AttentionTPSize() > 1) {
             auto &runtime = attentionParallel->runtime;

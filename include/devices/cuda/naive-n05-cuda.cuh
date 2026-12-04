@@ -494,6 +494,9 @@ void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden,
 void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden,
     const fastllm::Data &branch, const fastllm::Data &weight,
     float eps, fastllm::Data &output, FastllmMxfp8Activation *packed, bool skipOutput);
+void FastllmCudaNaiveReduceSplitKAddDecodeRMSNorm(fastllm::Data &hidden,
+    const float *partials, int splitK, const fastllm::Data &weight,
+    float eps, fastllm::Data &output);
 
 bool FastllmCudaNaiveTryAddRMSNormFeature(fastllm::Data &hidden, const fastllm::Data &branch,
         const fastllm::Data &weight, float eps, fastllm::Data &output, FastllmMxfp8Activation packed,

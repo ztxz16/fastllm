@@ -171,6 +171,67 @@ template <int M, int Cluster, int N = 128> struct Projection {
     }
 
 };
+
+template <int M, int OutputSlices, int SplitK, int Grid> struct PartitionedProjection {
+    static_assert(OutputSlices == 1 || SplitK == 1);
+    static constexpr int N = 128;
+    static constexpr int TmaStoreStages = 1;
+    static constexpr int Stages = M == 16 ? 11 : 10;
+    using SharedStorage = dg::layout::SM100FP8FP4GemmSharedStorage<
+        Stages, 2, TmaStoreStages, M, N, 128, 16, N, 128, N, 1,
+        cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t>;
+    static_assert(sizeof(SharedStorage) <= 232448);
+    static auto Kernel() {
+        return &dg::sm100_fp8_fp4_gemm_1d1d_impl<cute::UMMA::Major::K, cute::UMMA::Major::K, 32, 32, 32, 0, 0,
+                                                 0, M, N, 128, 1, 128, 128, 128, Stages, TmaStoreStages, 128, 128, 1,
+                                                 false, Grid, true, true, dg::GemmType::Normal, false,
+                                                 cutlass::float_e4m3_t, cutlass::float_e4m3_t,
+                                                 cutlass::bfloat16_t, dg::epilogue::operators::Identity,
+                                                 false, true, OutputSlices, SplitK>;
+    }
+    static bool Configure() {
+        return cudaFuncSetAttribute(Kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(SharedStorage)) ==
+               cudaSuccess;
+    }
+    static bool WeightDescriptor(Desc &map, void *weight, int n, int k) {
+        if constexpr (OutputSlices == 1)
+            return Descriptor(map, weight, CU_TENSOR_MAP_DATA_TYPE_UINT8, k, n, 1, 128, N, true);
+        constexpr int sliceN = N / OutputSlices;
+        const cuuint64_t dims[] = {uint64_t(k), uint64_t(sliceN), uint64_t(n / sliceN)};
+        const cuuint64_t strides[] = {uint64_t(k), uint64_t(k) * sliceN};
+        const cuuint32_t tile[] = {128, 128, 1}, step[] = {1, 1, 1};
+        return cuTensorMapEncodeTiled(reinterpret_cast<CUtensorMap *>(&map), CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            3, weight, dims, strides, tile, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+    }
+    static bool Run(void *q, void *w, void *sa, void *sw, void *y, int rows, int n, int k, int pitch) {
+        Desc a, b, as, bs, c;
+        if (!Descriptor(a, q, CU_TENSOR_MAP_DATA_TYPE_UINT8, k, rows, 1, 128, M, true) ||
+            !WeightDescriptor(b, w, n, k) ||
+            !Descriptor(as, sa, CU_TENSOR_MAP_DATA_TYPE_INT32, (rows + 3) / 4 * 4, k / 128, 4, 128, 1, false, pitch) ||
+            !Descriptor(bs, sw, CU_TENSOR_MAP_DATA_TYPE_INT32, n, k / 128, 4, N, 1, false) ||
+            !Descriptor(c, y, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, n, rows, 2, 64, 16, true))
+            return false;
+        cudaLaunchAttribute attrs[2]{};
+        attrs[0].id = cudaLaunchAttributeClusterDimension;
+        attrs[0].val.clusterDim = {1, 1, 1};
+        attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[1].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(Grid, 1, OutputSlices * SplitK);
+        cfg.blockDim = dim3(256);
+        cfg.dynamicSmemBytes = sizeof(SharedStorage);
+        cfg.stream = cudaStreamPerThread;
+        cfg.attrs = attrs;
+        cfg.numAttrs = 2;
+        dg::EpilogueOperatorArgs ep{};
+        ep.directOutput = y;
+        auto status = cudaLaunchKernelEx(&cfg, Kernel(), (int *)nullptr, (uint32_t)rows, (uint32_t)n,
+                                         (uint32_t)k, ep, a, b, as, bs, c);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        return true;
+    }
+};
 template <int M, int Cluster, bool FixedQA = false, bool PanelB = false, bool VerifyOB = false, int OutputSlices = 1> struct V41Projection {
     // Large-M prefill uses the 128x256x128, five-stage Blackwell configuration
     // with B multicast. Small rows use the transposed MMA and A multicast.
@@ -270,6 +331,10 @@ struct ProjectionSupport {
     bool columns64 = false;
     bool singleColumns128 = false;
     bool singleColumns64 = false;
+    bool sliced32x4 = false;
+    bool sliced32x2 = false;
+    bool splitK16x4 = false;
+    bool splitK32x4 = false;
 };
 
 ProjectionSupport GetProjectionSupport(int device, bool capturing) {
@@ -290,9 +355,14 @@ ProjectionSupport GetProjectionSupport(int device, bool capturing) {
         support.columns64 = Projection<128, 2, 64>::Configure();
         support.singleColumns128 = Projection<128, 1, 128>::Configure();
         support.singleColumns64 = Projection<128, 1, 64>::Configure();
+        support.sliced32x4 = PartitionedProjection<32, 4, 1, 32>::Configure();
+        support.sliced32x2 = PartitionedProjection<32, 2, 1, 64>::Configure();
+        support.splitK16x4 = PartitionedProjection<16, 1, 4, 32>::Configure();
+        support.splitK32x4 = PartitionedProjection<32, 1, 4, 32>::Configure();
     }
     if (!support.columns256 || !support.columns128 || !support.columns64 ||
-        !support.singleColumns128 || !support.singleColumns64 || !support.swaSignal) cudaGetLastError();
+        !support.singleColumns128 || !support.singleColumns64 || !support.swaSignal ||
+        !support.sliced32x4 || !support.sliced32x2 || !support.splitK16x4 || !support.splitK32x4) cudaGetLastError();
     cache.emplace(device, support);
     return support;
 }
@@ -391,6 +461,10 @@ static auto SelectProjection(int &count, int rows, int n, bool capturing, const 
         run = Projection<128, 1, 128>::Run;
     } else if (count <= 16) {
         run = paired ? Projection<16, 2>::Run : Projection<16, 1>::Run;
+    } else if (count <= 32 && n == 4096 && support.sliced32x4) {
+        run = PartitionedProjection<32, 4, 1, 32>::Run;
+    } else if (count <= 64 && n == 4096 && support.sliced32x2) {
+        run = PartitionedProjection<32, 2, 1, 64>::Run;
     }
     return run;
 }
@@ -543,6 +617,22 @@ bool ProjectPrepared(FastllmMxfp8Activation input, const fastllm::Data &w, void 
         return Projection<16, 2>::RunPrepared(q, w.cudaData, s, scales, y, tail, n, k, input.pitch, prefix);
     return Projection<32, 2>::RunPrepared(q, w.cudaData, s, scales, y, tail, n, k, input.pitch, prefix);
 }
+bool ProjectPreparedSplitK4(FastllmMxfp8Activation input, const fastllm::Data &weight, float *partialOut) {
+    auto *scales = const_cast<void *>(FastllmCudaCompactMxfp8(weight));
+    if (!scales || !partialOut || (uintptr_t(partialOut) & 15) || input.swizzledRowOffset >= 0 ||
+        input.rows < 1 || input.rows > 32 || weight.dims.size() != 2 ||
+        weight.dims[0] != 4096 || input.width != 8192 || weight.dims[1] != 8192)
+        return false;
+    const auto support = GetProjectionSupport(FastllmCudaGetDevice(), FastllmCudaGraphIsCapturing());
+    if (input.rows <= 16) {
+        if (!support.splitK16x4) return false;
+        return PartitionedProjection<16, 1, 4, 32>::Run(input.values, weight.cudaData, input.scales, scales,
+            partialOut, input.rows, 4096, 8192, input.pitch);
+    }
+    if (!support.splitK32x4) return false;
+    return PartitionedProjection<32, 1, 4, 32>::Run(input.values, weight.cudaData, input.scales, scales,
+        partialOut, input.rows, 4096, 8192, input.pitch);
+}
 bool ProjectPreparedPdl(FastllmMxfp8Activation input, const fastllm::Data &weight, void *output) {
     auto *scales = const_cast<void *>(FastllmCudaCompactMxfp8(weight));
     if (!scales || input.rows < 1 || input.rows > 16 ||
@@ -558,6 +648,7 @@ const FastllmMxfp8ProjectionBackend *FastllmCudaBlackwellMxfp8Projection() {
     static const auto backend = [] {
         FastllmMxfp8ProjectionBackend ops{PrepareCompactScales, PreparedProjectionRows, ProjectPrepared, CanPackPrefill};
         ops.projectPdl = ProjectPreparedPdl;
+        ops.projectSplitK4 = ProjectPreparedSplitK4;
         return ops;
     }();
     return GetProjectionSupport(FastllmCudaGetDevice(), FastllmCudaGraphIsCapturing()).smallRows

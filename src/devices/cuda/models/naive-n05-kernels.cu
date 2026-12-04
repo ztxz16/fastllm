@@ -8591,6 +8591,7 @@ __global__ void AddRMSNorm4096Fast(BF16 *hidden, const BF16 *branch, const float
     __shared__ __align__(16) BF16 residual[width];
     __shared__ float partial[8];
     float4 affine[parts][2];
+    uint4 values[parts];
 #pragma unroll
     for (int j = 0; j < parts; ++j) {
         const int col = (tid + j * threads) * 8;
@@ -8600,10 +8601,9 @@ __global__ void AddRMSNorm4096Fast(BF16 *hidden, const BF16 *branch, const float
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if constexpr (WaitPdl) cudaGridDependencySynchronize();
     if constexpr (WaitPdl || HasPacked) {
-        if (tid == 0 && (!HasPacked || packed.rows <= 8)) cudaTriggerProgrammaticLaunchCompletion();
+        if (tid == 0 && (!HasPacked || packed.rows <= 16)) cudaTriggerProgrammaticLaunchCompletion();
     }
 #endif
-    uint4 values[parts];
 #pragma unroll
     for (int j = 0; j < parts; ++j) {
         const int col = (tid + j * threads) * 8;
@@ -8780,7 +8780,7 @@ bool FastllmCudaNaiveTryAddRMSNormFeature(fastllm::Data &hidden, const fastllm::
                            uintptr_t(output.cudaData) | uintptr_t(weight.cudaData) |
                            uintptr_t(features.cudaData);
     if ((addresses & 15) == 0 && (stride & 7) == 0) {
-        if (rows <= 8 && fastllm::cuda_pdl::Follows(fastllm::cuda_pdl::Producer::VerifyExperts)) {
+        if (rows <= 32 && fastllm::cuda_pdl::Follows(fastllm::cuda_pdl::Producer::VerifyExperts)) {
             const bool launched = cuda_launch::Launch<AddRMSNorm4096Fast<true, true, true>>(
                 rows, 256, 0, cudaStreamPerThread, (BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
                 (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, packed,
@@ -8816,6 +8816,108 @@ static bool TryAddRMSNormPackedPrefill(fastllm::Data &hidden, const fastllm::Dat
     return true;
 }
 
+template <int SplitK, bool WaitPdl = false>
+__global__ void ReduceSplitKAddRMSNorm4096(BF16 *hidden, const float *partials, const float *gamma,
+                                           BF16 *output, float eps, int rows) {
+    constexpr int width = 4096, threads = 256, parts = width / (threads * 8);
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const size_t base = size_t(row) * width;
+    const size_t splitStride = size_t(rows) * width;
+    __shared__ __align__(16) BF16 residual[width];
+    __shared__ float partial[8];
+    float4 affine[parts][2];
+#pragma unroll
+    for (int j = 0; j < parts; ++j) {
+        const int col = (tid + j * threads) * 8;
+        affine[j][0] = *reinterpret_cast<const float4 *>(gamma + col);
+        affine[j][1] = *reinterpret_cast<const float4 *>(gamma + col + 4);
+    }
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (WaitPdl) {
+        cudaGridDependencySynchronize();
+    }
+#endif
+    uint4 values[parts];
+#pragma unroll
+    for (int j = 0; j < parts; ++j) {
+        const int col = (tid + j * threads) * 8;
+        float4 s0 = *reinterpret_cast<const float4 *>(partials + base + col);
+        float4 s1 = *reinterpret_cast<const float4 *>(partials + base + col + 4);
+#pragma unroll
+        for (int sp = 1; sp < SplitK; ++sp) {
+            const float4 p0 = *reinterpret_cast<const float4 *>(partials + size_t(sp) * splitStride + base + col);
+            const float4 p1 = *reinterpret_cast<const float4 *>(partials + size_t(sp) * splitStride + base + col + 4);
+            s0.x += p0.x; s0.y += p0.y; s0.z += p0.z; s0.w += p0.w;
+            s1.x += p1.x; s1.y += p1.y; s1.z += p1.z; s1.w += p1.w;
+        }
+        uint4 b;
+        auto *bp = reinterpret_cast<__nv_bfloat162 *>(&b);
+        bp[0] = __floats2bfloat162_rn(s0.x, s0.y);
+        bp[1] = __floats2bfloat162_rn(s0.z, s0.w);
+        bp[2] = __floats2bfloat162_rn(s1.x, s1.y);
+        bp[3] = __floats2bfloat162_rn(s1.z, s1.w);
+        uint4 a = *reinterpret_cast<const uint4 *>(hidden + base + col);
+        auto *pairs = reinterpret_cast<__nv_bfloat162 *>(&a);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) pairs[i] = __hadd2(pairs[i], bp[i]);
+        values[j] = a;
+        *reinterpret_cast<uint4 *>(residual + col) = a;
+        *reinterpret_cast<uint4 *>(hidden + base + col) = a;
+    }
+    __syncthreads();
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (WaitPdl) {
+        if (tid == 0) cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+    float sum = 0.f;
+#pragma unroll
+    for (int col = tid; col < width; col += threads) {
+        const float x = __bfloat162float(residual[col]);
+        sum += x * x;
+    }
+    sum = fastllm::cuda::WarpSum(sum);
+    if (tid % 32 == 0) partial[tid / 32] = sum;
+    __syncthreads();
+    sum = fastllm::cuda::WarpSum(tid % 32 < 8 ? partial[tid % 32] : 0.f);
+    const float inv = rsqrtf(sum / width + eps);
+#pragma unroll
+    for (int j = 0; j < parts; ++j) {
+        const int col = (tid + j * threads) * 8;
+        uint4 value = values[j];
+        auto *pairs = reinterpret_cast<__nv_bfloat162 *>(&value);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 x = __bfloat1622float2(pairs[i]);
+            x = __bfloat1622float2(__floats2bfloat162_rn(x.x * inv, x.y * inv));
+            const float2 w = reinterpret_cast<const float2 *>(affine[j])[i];
+            pairs[i] = __floats2bfloat162_rn(x.x * w.x, x.y * w.y);
+        }
+        *reinterpret_cast<uint4 *>(output + base + col) = value;
+    }
+}
+
+void FastllmCudaNaiveReduceSplitKAddDecodeRMSNorm(fastllm::Data &hidden,
+        const float *partials, int splitK, const fastllm::Data &weight,
+        float eps, fastllm::Data &output) {
+    Output(output, fastllm::BFLOAT16, hidden.dims);
+    const int channels = hidden.dims.back();
+    const int rows = hidden.Count(0) / channels;
+    fastllm::AssertInFastLLM(splitK == 4 && channels == 4096 && rows > 0 && partials &&
+        ((uintptr_t(hidden.cudaData) | uintptr_t(output.cudaData) | uintptr_t(weight.cudaData) | uintptr_t(partials)) & 15) == 0,
+        "Invalid Split-K AddDecodeRMSNorm shape or alignment.");
+    if (FastllmCudaRuntimeArch() == 90 || FastllmCudaRuntimeArch() == 100 || FastllmCudaRuntimeArch() == 103) {
+        const bool launched = fastllm::cuda_launch::Launch<ReduceSplitKAddRMSNorm4096<4, true>>(
+            rows, 256, 0, cudaStreamPerThread, (BF16 *)hidden.cudaData, partials,
+            (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, rows);
+        if (launched) return;
+        cudaGetLastError();
+    }
+    ReduceSplitKAddRMSNorm4096<4, false><<<rows, 256>>>((BF16 *)hidden.cudaData, partials,
+        (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, rows);
+    CheckLaunch();
+}
+
 void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden, const fastllm::Data &branch,
         const fastllm::Data &weight, float eps, fastllm::Data &output) {
     FastllmCudaNaiveAddDecodeRMSNorm(hidden, branch, weight, eps, output, nullptr);
@@ -8837,7 +8939,7 @@ void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden, const fastllm::Data
     if (packed) {
         if (channels == 4096 && packed->Matches(rows, channels)) {
             if ((addresses & 15) == 0) {
-                if (rows <= 8 && FastllmCudaRuntimeArch() == 90 &&
+                if (rows <= 32 && (FastllmCudaRuntimeArch() == 90 || FastllmCudaRuntimeArch() == 100 || FastllmCudaRuntimeArch() == 103) &&
                     fastllm::cuda_pdl::Follows(fastllm::cuda_pdl::Producer::VerifyExperts)) {
                     const bool launched = fastllm::cuda_launch::Launch<AddRMSNorm4096Fast<true, false, true>>(
                         rows, 256, 0, cudaStreamPerThread, (BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
@@ -8858,7 +8960,7 @@ void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden, const fastllm::Data
         *packed = {};
     }
     if (channels == 4096 && rows < 128 && (addresses & 15) == 0) {
-        if (FastllmCudaRuntimeArch() == 90) {
+        if (FastllmCudaRuntimeArch() == 90 || FastllmCudaRuntimeArch() == 100 || FastllmCudaRuntimeArch() == 103) {
             const bool launched = fastllm::cuda_launch::Launch<AddRMSNorm4096Fast<false, false, true>>(
                 rows, 256, 0, cudaStreamPerThread, (BF16 *)hidden.cudaData, (const BF16 *)branch.cudaData,
                 (const float *)weight.cudaData, (BF16 *)output.cudaData, eps, FastllmMxfp8Activation{},
