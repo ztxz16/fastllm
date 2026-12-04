@@ -101,13 +101,15 @@ static void PayloadPressure() {
     auto incoming = Make({5}, 2);
     Check(store.EvictIdle(*incoming, gpu));
     Check(!store.Find({3}, 1, 1, gpu) && store.Find({1}, 1, 1, gpu));
+    auto reader = store.Find({1}, 1, 1, gpu);
     Check(!store.EvictIdle(*incoming, gpu) && store.Size() == 3 && pinned);
-    // Preserve the only continuation of a different agent. Its older boundary
-    // becomes reclaimable as soon as a longer checkpoint exists.
+    reader.reset();
     Check(store.Publish(Make({1, 5}, 1, true), held, 4, 8));
     held.reset();
     Check(store.EvictIdle(*incoming, gpu));
     Check(!store.Find({1}, 1, 1, gpu) && store.Find({1, 5}, 2, 2, gpu));
+    Check(store.EvictIdle(*incoming, gpu)); // Last idle history of a completed request.
+    Check(!store.EvictIdle(*incoming, gpu) && pinned);
 }
 
 static void KeepExtendableCheckpoint() {
@@ -123,10 +125,53 @@ static void KeepExtendableCheckpoint() {
     auto tail = Make({1, 0, 9}, 1);
     Check(store.EvictIdle(*tail, any, regular));
     Check(store.EvictIdle(*tail, any, regular));
+    auto reader = store.Find({2, 0}, 2, 2, any);
     Check(!store.EvictIdle(*tail, any, regular));
     Check(store.Find({1, 0}, 2, 2, any) && store.Find({2, 0}, 2, 2, any));
     Check(store.EvictIdle(*Make({1, 0, 1, 2}, 1), any, regular));
     Check(!store.Find({1, 0}, 2, 2, any) && store.Find({2, 0}, 2, 2, any));
+}
+
+static void FullRecordTable() {
+    RecurrentPrefixStore<Snapshot> store;
+    std::shared_ptr<Snapshot> held;
+    auto any = [](const Snapshot &) { return true; };
+    auto regular = [](const Snapshot &s) { return s.cachedLen % 2 == 0; };
+    int published = 0;
+    RecurrentPrefixStore<Snapshot>::Admission policy{regular, nullptr, [&] { ++published; }};
+    for (int owner : {1, 2, 3}) {
+        Check(store.Publish(Make({owner, 0}, owner), held, 4, 3, policy));
+        held.reset();
+    }
+    auto reader = store.Find({1, 0}, 2, 2, any);
+    // An off-grid end must leave the preceding regular checkpoint available.
+    Check(store.Publish(Make({3, 0, 1}, 3), held, 4, 3, policy));
+    Check(store.Find({3, 0, 9}, 3, 2, any) != nullptr);
+    Check(store.Find({1, 0}, 2, 2, any) == reader && !store.Find({2, 0}, 2, 2, any));
+    RecurrentPrefixStore<Snapshot> single;
+    Check(single.Publish(Make({4, 0}, 4), held, 1, 1, policy));
+    Check(!single.Publish(Make({4, 0, 1}, 4), held, 1, 1, policy));
+    Check(published == 5);
+    Check(single.Size() == 1 && single.Find({4, 0}, 2, 2, any) == held);
+}
+
+static void PublishRollingCheckpoint() {
+    RecurrentPrefixStore<Snapshot> store;
+    RecurrentPrefixStore<Snapshot>::Entry held;
+    auto any = [](const Snapshot &) { return true; };
+    auto rolling = [](const Snapshot &s) { return s.cachedLen % 2 == 1; };
+    Check(store.Publish(Make({1}, 1), held, 3, 3));
+    held.reset();
+    Check(store.Publish(Make({1, 2}, 1), held, 3, 3));
+    auto boundary = held;
+    RecurrentPrefixStore<Snapshot>::Admission policy{nullptr, rolling, [] { throw std::runtime_error("prepare"); }};
+    bool threw = false;
+    try { store.Publish(Make({1, 2, 3}, 1), held, 3, 3, policy); }
+    catch (const std::runtime_error &) { threw = true; }
+    Check(threw && held == boundary && store.Find({1}, 1, 1, any));
+    policy.prepare = {};
+    Check(store.Publish(Make({1, 2, 3}, 1), held, 3, 3, policy));
+    Check(!store.Find({1}, 1, 1, any) && store.Find({1, 2}, 2, 2, any) == boundary);
 }
 
 static void RetainSpareHistory() {
@@ -192,6 +237,8 @@ int main() {
     setenv("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", "3", 1);
     Check(RecurrentPrefixMaxRecords(13) == 3);
     KeepExtendableCheckpoint();
+    FullRecordTable();
+    PublishRollingCheckpoint();
     PayloadPressure();
     SharedOwnership();
     RollingConversations();

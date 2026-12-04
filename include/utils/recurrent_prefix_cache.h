@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -105,34 +106,58 @@ public:
         return {};
     }
 
+    struct Admission {
+        bool (*canExtend)(const Snapshot &) = nullptr;
+        bool (*retirePrevious)(const Snapshot &) = nullptr; // Idle entries of the same request.
+        std::function<void()> prepare; // Publish model state after a slot is available.
+    };
+
     // Replacements must contain at least the same model-specific state as an
     // equivalent existing checkpoint. Old readers keep their immutable payload.
     // A failed admission changes neither history nor the caller's held entry.
-    bool Publish(Entry snapshot, Entry &held, int maxPerRequest, int maxRecords) {
+    bool Publish(Entry snapshot, Entry &held, int maxPerRequest, int maxRecords,
+                 const Admission &policy = {}) {
         if (!snapshot || snapshot->cachedLen <= 0 ||
             snapshot->tokens.size() != size_t(snapshot->cachedLen)) return false;
         for (auto &item : items) if (item->tokens == snapshot->tokens) {
+            if (policy.prepare) policy.prepare();
             snapshot->timestamp = ++timestamp;
             item = snapshot;
             held = std::move(snapshot);
+            if (policy.retirePrevious)
+                EraseIdleIf([&](const Snapshot &old) {
+                    return old.requestId == held->requestId && policy.retirePrevious(old);
+                });
             return true;
         }
         const size_t capacity = std::max(1, maxRecords);
         const size_t requestLimit = std::max(1, maxPerRequest);
         std::vector<bool> owned(items.size()), related(items.size()), removed(items.size(), false);
         size_t requestCount = 0, count = items.size();
+        // Keep a resumable boundary when publishing an exact-tail checkpoint.
+        size_t keep = items.size();
+        const bool exactTail = policy.canExtend && !policy.canExtend(*snapshot);
         for (size_t i = 0; i < items.size(); ++i) {
             const auto &tokens = items[i]->tokens;
             size_t common = std::min(tokens.size(), snapshot->tokens.size());
             owned[i] = items[i]->requestId == snapshot->requestId;
-            related[i] = owned[i] ||
-                (common && std::equal(tokens.begin(), tokens.begin() + common, snapshot->tokens.begin()));
+            if (owned[i] && policy.retirePrevious && items[i].use_count() == 1 && policy.retirePrevious(*items[i])) {
+                removed[i] = true;
+                --count;
+                continue;
+            }
+            const bool overlap = (!owned[i] || exactTail) && common &&
+                std::equal(tokens.begin(), tokens.begin() + common, snapshot->tokens.begin());
+            related[i] = owned[i] || overlap;
             requestCount += owned[i];
+            if (exactTail && overlap && tokens.size() <= snapshot->tokens.size() &&
+                policy.canExtend(*items[i]) && (keep == items.size() || tokens.size() > items[keep]->tokens.size()))
+                keep = i;
         }
         auto oldest = [&](const std::vector<bool> *eligible) {
             size_t best = items.size();
             for (size_t i = 0; i < items.size(); ++i) {
-                if (removed[i] || (eligible && !(*eligible)[i]) ||
+                if (i == keep || removed[i] || (eligible && !(*eligible)[i]) ||
                     items[i].use_count() != 1 + int(items[i] == held)) continue;
                 if (best == items.size() || items[i]->timestamp < items[best]->timestamp) best = i;
             }
@@ -144,7 +169,10 @@ public:
         };
         while (requestCount >= requestLimit) {
             size_t i = oldest(&owned);
-            if (i == items.size()) break; // Other active forks own these entries.
+            if (i == items.size()) {
+                if (keep < items.size() && owned[keep]) return false;
+                break; // Other active forks own these entries.
+            }
             remove(i);
         }
         while (count >= capacity) {
@@ -155,6 +183,7 @@ public:
             if (i == items.size()) return false;
             remove(i);
         }
+        if (policy.prepare) policy.prepare();
         size_t kept = 0;
         for (size_t i = 0; i < items.size(); ++i) if (!removed[i]) {
             if (kept != i) items[kept] = std::move(items[i]);
@@ -182,7 +211,7 @@ public:
         for (const auto &e : items)
             keep[e->requestId] = std::max(keep[e->requestId], rank(*e));
         auto victim = items.end();
-        std::pair<bool, long long> best;
+        std::pair<int, long long> best;
         for (auto it = items.begin(); it != items.end(); ++it) {
             const auto &e = *it;
             if (e.use_count() != 1 || !eligible(*e)) continue;
@@ -191,9 +220,12 @@ public:
                  std::equal(e->tokens.begin(), e->tokens.end(), incoming.tokens.begin()));
             // Preserve a boundary that can also resume a longer tool call.
             // A tail-only entry cannot supersede the last such boundary.
-            if (rank(*e) == keep.at(e->requestId) &&
-                (!continuation || (reusable(*e) && !reusable(incoming)))) continue;
-            auto order = std::make_pair(!continuation, e->timestamp);
+            const bool last = rank(*e) == keep.at(e->requestId);
+            if (last && continuation && reusable(*e) && !reusable(incoming)) continue;
+            // Prefer this branch, then redundant history. Even the last entry
+            // of an unrelated request is reclaimable if it has no reader.
+            const int priority = continuation ? 0 : (last ? 2 : 1);
+            auto order = std::make_pair(priority, e->timestamp);
             if (victim == items.end() || order < best) {
                 victim = it;
                 best = order;
@@ -202,6 +234,14 @@ public:
         if (victim == items.end()) return false;
         items.erase(victim);
         return true;
+    }
+
+    template<class Predicate>
+    bool EraseIdleIf(Predicate discard) {
+        size_t before = items.size();
+        items.erase(std::remove_if(items.begin(), items.end(),
+            [&](const Entry &item) { return item.use_count() == 1 && discard(*item); }), items.end());
+        return items.size() != before;
     }
 
     size_t Size() const { return items.size(); }
