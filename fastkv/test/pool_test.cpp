@@ -11,6 +11,14 @@ template<class F> static void Fails(F f) {
 }
 int main() {
     try {
+        // Plan for a replacement while the existing leases are still held.
+        const size_t payload = (2 << 20) + 1;
+        const size_t slot = BufferPool::AllocationBytes(payload);
+        BufferPool windows(3 * slot);
+        auto leases = windows.AcquireBatch({{-1, payload}, {-1, payload}, {-1, payload}});
+        Check(slot == (4 << 20) && leases.back().Size() == payload, "snapshot slot accounting mismatch");
+        Fails([&] { windows.Acquire(payload, -1); });
+
         BufferPool pool(8192);
         Budget budget(8192);
         auto a = pool.Acquire(1024, -1, budget.Reserve(1024));

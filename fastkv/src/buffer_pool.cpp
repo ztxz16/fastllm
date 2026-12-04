@@ -90,7 +90,7 @@ size_t BufferPool::Limit(int device) const {
 static size_t AllocationAlignment(size_t bytes) {
     return bytes < (1 << 20) ? 4096 : (2 << 20);
 }
-static size_t Rounded(size_t bytes, size_t limit) {
+size_t BufferPool::AllocationBytes(size_t bytes, size_t limit) {
     const size_t alignment = AllocationAlignment(bytes);
     return std::min(CheckedAdd(bytes, alignment - 1) / alignment * alignment, limit);
 }
@@ -128,7 +128,7 @@ void BufferPool::CheckCapacity(const std::vector<std::pair<int, size_t>> &alloca
     for (const auto &item : allocations) {
         const size_t limit = Limit(item.first);
         Require(item.second <= limit, "FastKV: payload exceeds device buffer budget");
-        const size_t bytes = Rounded(item.second, limit);
+        const size_t bytes = AllocationBytes(item.second, limit);
         total = CheckedAdd(total, bytes);
         devices[item.first] = CheckedAdd(devices[item.first], bytes);
         Require(devices[item.first] <= limit, "FastKV: message exceeds device buffer budget");
@@ -257,7 +257,7 @@ std::vector<Buffer> BufferPool::AcquireBatchImpl(const std::vector<std::pair<int
                                                 std::shared_ptr<void> credit, bool warmOnly) {
     CheckCapacity(allocations);
     std::vector<size_t> capacities;
-    for (const auto &item : allocations) capacities.push_back(item.second ? Rounded(item.second, Limit(item.first)) : 0);
+    for (const auto &item : allocations) capacities.push_back(AllocationBytes(item.second, Limit(item.first)));
     auto physical = capacities;
     if (allocations.size() == 1 && capacities[0]) {
         const auto preferred = state->preferred.find(allocations[0].first);

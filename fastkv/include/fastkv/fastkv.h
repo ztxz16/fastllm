@@ -146,6 +146,8 @@ class BufferPool {
     std::vector<Buffer> AcquirePeerPackedLayout(const PackedLayout &layout);
     void Clear();
     size_t Limit(int device) const;
+    // Physical bytes charged for a fresh arena, including allocator rounding.
+    static size_t AllocationBytes(size_t payload, size_t limit = SIZE_MAX);
     void CheckCapacity(const std::vector<std::pair<int, size_t>> &allocations) const;
     void WaitForRelease();
   private:
