@@ -498,6 +498,7 @@ namespace fastllm {
         std::shared_ptr<DraftContext> CreateDraftContext(const std::vector<int> &devices = {});
         bool PrepareDraftTP();
         void PrepareDraftContextTP(DraftContext &context);
+        Data &PrepareDraftPrefixStorage(DraftContext &context, int rows);
         std::string DraftPDLayout(bool localReplica = false) const;
         std::string PDGroupLayout(int attentionRanks) const;
         struct PDExportPlan;

@@ -371,28 +371,42 @@ bool NaiveN05FlashModel::AppendDraftContextTP(Data &hidden, int start, DraftCont
     }
     auto &ws = *draftContextStorage;
     const int begin = std::max(0, hidden.dims[1] - draftWindow + 1);
-    // A peer must finish consuming the root input before its storage can be reused.
+    const bool contiguous = hidden.dataDevice == DataDevice::CUDA && !hidden.multiDeviceData &&
+        hidden.strides == std::vector<uint64_t>{uint64_t(hidden.dims[1]) * hidden.dims[2], uint64_t(hidden.dims[2]), 1};
+    const bool ownerResident = !projectFeatures && contiguous && tp.dataParallel &&
+        hidden.dataDeviceIds == std::vector<int>{tp.devices.at(context.deviceRank)};
     Data *selected = &hidden;
-    if (!projectFeatures && (begin || hidden.dataDevice != DataDevice::CUDA ||
-        hidden.dataDeviceIds != std::vector<int>{tp.devices.front()} || hidden.multiDeviceData ||
-        hidden.strides != std::vector<uint64_t>{(uint64_t)hidden.dims[1] * hidden.dims[2], (uint64_t)hidden.dims[2], 1})) {
+    Data ownerSlice;
+    if (ownerResident && begin) {
+        ownerSlice.FakeFrom(hidden, size_t(begin) * hidden.dims[2] * hidden.unitSize);
+        ownerSlice.Resize({1, hidden.dims[1] - begin, hidden.dims[2]});
+        selected = &ownerSlice;
+    } else if (!ownerResident && !projectFeatures && (begin || !contiguous ||
+               hidden.dataDeviceIds != std::vector<int>{tp.devices.front()})) {
         Split(hidden, 1, begin, hidden.dims[1], ws.contextSelected);
         ws.contextSelected.ToDevice(DataDevice::CUDA, std::vector<int>{tp.devices.front()});
         selected = &ws.contextSelected;
     }
-    // Publish the root PTDS writes before another device reads the selected rows.
-    if (!onOwner && (!tp.dataParallel || context.deviceRank != 0)) ws.RecordPeerEvent(ws.ready);
+    // The caller and a non-root worker have distinct PTDS even on the same GPU.
+    void *ready = nullptr;
+    if (!onOwner && (!tp.dataParallel || context.deviceRank != 0)) {
+        auto &source = ownerResident ? *ws.tpRanks.at(context.deviceRank) : ws;
+        FastllmCudaSetDevice(source.device);
+        source.RecordPeerEvent(source.ready);
+        ready = source.ready;
+        FastllmCudaSetDevice(tp.devices.front());
+    }
     auto append = [&](int rank) {
         if (tp.dataParallel && rank != context.deviceRank) return;
         auto &r = *ws.tpRanks[rank];
         Data *input = selected;
-        if (rank && !onOwner) FastllmCudaCurrentThreadStreamWaitEvent(ws.ready);
+        if (rank && ready) FastllmCudaCurrentThreadStreamWaitEvent(ready);
         if (projectFeatures) {
             DraftLinear(*selected, *weight["dspark.fc.weight"].multiDeviceDatas.at(r.device), r.projected);
             KimiK3RMSNorm(r.projected, *weight["dspark.hidden_norm.weight"].multiDeviceDatas.at(r.device),
                           draftEps, r.committedHidden);
             input = &r.committedHidden;
-        } else if (rank) {
+        } else if (rank && !ownerResident) {
             r.contextSelected.dataType = BFLOAT16;
             r.contextSelected.UpdateUnitSize();
             r.contextSelected.Resize(selected->dims);
@@ -3755,11 +3769,7 @@ void NaiveN05FlashModel::PrepareLayerDraftServingMemory(bool history) {
     for (int i = 0; i < batch; ++i) {
         auto context = CreateDraftContext();
         AppendDraftContext(hidden, 0, *context);
-        if (history) {
-            auto &tail = context->workspace->prefixStorage;
-            tail.dataType = BFLOAT16; tail.Resize({1, draftWindow + GetPageLen() - 1, embed_dim});
-            tail.ToDevice(DataDevice::CUDA, {draftTP->devices.front()}, false); tail.Allocate(false);
-        }
+        if (history) PrepareDraftPrefixStorage(*context, draftWindow + GetPageLen() - 1);
         contexts.push_back(context.get()); owners.push_back(std::move(context));
     }
     auto warmPrefillCommit = [&]() {
@@ -4041,11 +4051,8 @@ void NaiveN05FlashModel::PrepareLowLatencyDraftServingMemory(bool history) {
         }
         draftCapturing = finalCapture;
     }
-    for (auto *context : contexts) if (history && context->workspace) {
-        auto &tail = context->workspace->prefixStorage;
-        tail.dataType = BFLOAT16; tail.Resize({1, draftWindow + GetPageLen() - 1, embed_dim});
-        tail.ToDevice(DataDevice::CUDA, {owner}, false); tail.Allocate(false);
-    }
+    if (history) for (auto *context : contexts)
+        if (context->workspace) PrepareDraftPrefixStorage(*context, draftWindow + GetPageLen() - 1);
     SetIdleDraftContexts(std::move(owners));
 #ifdef FASTLLM_ENABLE_DRAFT_FUSED
     if (draftBatchStorage && draftBatchStorage->fusedHeadReady) {

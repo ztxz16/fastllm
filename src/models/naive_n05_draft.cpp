@@ -176,7 +176,7 @@ std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ImportDraf
     CheckDraftPD(tail.dims.empty() || (tail.dataType == BFLOAT16 && tail.dims.size() == 3 &&
         tail.dims[0] == 1 && tail.dims[1] > 0 && tail.dims[1] <= std::min(length, draftWindow + GetPageLen() - 1) &&
         tail.dims[2] == embed_dim), "Naive PD draft prefix tail shape mismatch.");
-    if (!tail.dims.empty()) context->prefixHidden.ToDevice(CUDA, std::vector<int>{draftTP ? draftTP->devices.front() : devices.front()});
+    if (!tail.dims.empty()) context->prefixHidden.ToDevice(CUDA, std::vector<int>{devices.front()});
     reader.End();
     context->committed = length;
 #endif
@@ -184,6 +184,23 @@ std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ImportDraf
 }
 
 #ifdef USE_CUDA
+// Prefix snapshots and the bounded continuation tail share the request's DP device.
+Data &NaiveN05FlashModel::PrepareDraftPrefixStorage(DraftContext &context, int rows) {
+    struct RestoreDevice {
+        int previous;
+        ~RestoreDevice() { FastllmCudaSetDevice(previous); }
+    } restore{FastllmCudaGetDevice()};
+    const int device = draftTP ? draftTP->devices.at(draftTP->dataParallel ? context.deviceRank : 0) : restore.previous;
+    FastllmCudaSetDevice(device);
+    Data &storage = context.workspace->prefixStorage;
+    storage.dataType = BFLOAT16;
+    storage.UpdateUnitSize();
+    storage.Resize({1, rows, embed_dim});
+    storage.ToDevice(CUDA, {device}, false);
+    storage.Allocate(false);
+    return storage;
+}
+
 std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ReservePDDraft(int length, int device, bool keepTail) {
     auto draft = CreateDraftContext({device});
     PrepareDraftContextTP(*draft);
@@ -192,13 +209,8 @@ std::shared_ptr<NaiveN05FlashModel::DraftContext> NaiveN05FlashModel::ReservePDD
         ReserveDraftCache(pair.first, device, shape, draftWindow + draftBlock);
         ReserveDraftCache(pair.second, device, shape, draftWindow + draftBlock);
     }
-    // The normalized prefill features are consumed on the projection device.
-    // Keep the optional wire tail within the existing per-request workspace.
     if (keepTail) {
-        Data &tail = draft->workspace->prefixStorage;
-        tail.dataType = BFLOAT16; tail.UpdateUnitSize();
-        tail.Resize({1,std::min(length, draftWindow + GetPageLen() - 1),embed_dim});
-        tail.ToDevice(CUDA, std::vector<int>{draftTP->devices.front()}, false); tail.Allocate(false);
+        Data &tail = PrepareDraftPrefixStorage(*draft, std::min(length, draftWindow + GetPageLen() - 1));
         draft->prefixHidden.FakeFrom(tail, 0); draft->prefixHidden.Resize(tail.dims);
     }
     draft->committed = length;
@@ -1080,7 +1092,7 @@ bool NaiveN05FlashModel::StageOwnerRestore(PDResidentRestore &job, std::function
     const auto &shard = snapshot->pool->DraftShard(snapshot->slot);
     if (rows <= 0 || shard.dataType != BFLOAT16 || !shard.cudaData ||
         shard.dataDeviceIds != std::vector<int>{tpDevices[rank]} || storage.dataType != BFLOAT16 ||
-        storage.dataDeviceIds != std::vector<int>{tpDevices.front()} || !storage.cudaData ||
+        storage.dataDeviceIds != std::vector<int>{tpDevices[rank]} || !storage.cudaData ||
         storage.expansionBytes < bytes) return false;
     job.runRanks = [this](const std::function<void(int)> &run) {
         draftTP->Run([&](int rank) {
@@ -1095,13 +1107,10 @@ bool NaiveN05FlashModel::StageOwnerRestore(PDResidentRestore &job, std::function
         hidden.FakeFrom(snapshot->pool->DraftShard(snapshot->slot), snapshot->pool->DraftOffset(snapshot->slot));
         hidden.Resize({1, rows, embed_dim});
         AppendDraftKVOnRank(hidden, snapshot->length - rows, *context, rank);
-        // The input checkpoint already lives on its draft owner. Only the
-        // bounded feature tail needed by a later short commit goes to the root.
+        // Both the input checkpoint and per-request prefixStorage live on the draft owner.
         Data &storage = context->workspace->prefixStorage;
-        const bool copied = rank ? FastllmCudaMemcpyPeerAsyncCurrentThread(tpDevices.front(), storage.cudaData,
-            tpDevices[rank], hidden.cudaData, bytes) :
-            FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(storage.cudaData, hidden.cudaData, bytes);
-        AssertInFastLLM(copied, "Cannot restore draft prefix features.");
+        AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(storage.cudaData, hidden.cudaData, bytes),
+                        "Cannot restore draft prefix features.");
         ClearDraftPrefixHidden(context->prefixHidden);
         context->prefixHidden.FakeFrom(storage, 0);
         context->prefixHidden.Resize(hidden.dims);
@@ -1114,13 +1123,17 @@ bool NaiveN05FlashModel::StageOwnerRestore(PDResidentRestore &job, std::function
 void NaiveN05FlashModel::RestoreDraftPrefix(const PrefixSnapshot &snapshot, int length, DraftContext &context) {
 #ifdef USE_CUDA
     ApplyDraftDevice();
+    if (draftTP) PrepareDraftContextTP(context);
     const int rows = std::min(length, draftWindow - 1);
     Data &shard = snapshot.pool->DraftShard(snapshot.slot);
     Data local, hidden;
-    Data &storage = context.workspace ? context.workspace->prefixStorage : local;
-    storage.dataType = BFLOAT16; storage.UpdateUnitSize();
-    storage.Resize({1, draftWindow + GetPageLen() - 1, embed_dim});
-    storage.ToDevice(DataDevice::CUDA, {FastllmCudaGetDevice()}, false); storage.Allocate(false);
+    Data &storage = context.workspace ? PrepareDraftPrefixStorage(context, draftWindow + GetPageLen() - 1) : local;
+    if (!context.workspace) {
+        local.dataType = BFLOAT16; local.UpdateUnitSize();
+        local.Resize({1, rows, embed_dim});
+        local.ToDevice(CUDA, {FastllmCudaGetDevice()}, false); local.Allocate(false);
+    }
+    FastllmCudaSetDevice(storage.dataDeviceIds.front());
     void *src = (uint8_t *)shard.cudaData + snapshot.pool->DraftOffset(snapshot.slot);
     const size_t bytes = (size_t)rows * embed_dim * sizeof(uint16_t);
     if (shard.dataDeviceIds.front() == storage.dataDeviceIds.front()) {
@@ -1138,6 +1151,7 @@ void NaiveN05FlashModel::RestoreDraftPrefix(const PrefixSnapshot &snapshot, int 
         context.prefixHidden.FakeFrom(storage, 0); context.prefixHidden.Resize(hidden.dims);
     } else Copy(hidden, context.prefixHidden);
     FastllmCudaSyncCurrentThreadStream();
+    ApplyDraftDevice();
 #endif
 }
 
@@ -1270,26 +1284,45 @@ void NaiveN05FlashModel::CommitDraftContext(TargetCapture &capture, int tokens,
         // Keep enough normalized prefill input for an aligned checkpoint's
         // complete draft window, even when the final chunk is very short.
         const int keep = draftWindow + GetPageLen() - 1;
-        Data joined;
-        if (hidden.dims[1] < keep && !context.prefixHidden.dims.empty())
-            Cat(context.prefixHidden, hidden, 1, joined);
-        else { joined.Resize(hidden.dims); joined.FakeFrom(hidden, 0); }
+        const int hiddenDevice = hidden.dataDeviceIds.front();
+        const int tailDevice = draftTP && draftTP->dataParallel && context.deviceRank >= 0
+            ? draftTP->devices.at(context.deviceRank) : hiddenDevice;
+        Data joined, prevLocal;
+        if (hidden.dims[1] < keep && !context.prefixHidden.dims.empty()) {
+            Data *prev = &context.prefixHidden;
+            if (prev->dataDeviceIds != std::vector<int>{hiddenDevice}) {
+                FastllmCudaSetDevice(hiddenDevice);
+                prevLocal.dataType = prev->dataType; prevLocal.UpdateUnitSize();
+                prevLocal.Resize(prev->dims);
+                prevLocal.ToDevice(DataDevice::CUDA, {hiddenDevice}, false); prevLocal.Allocate(false);
+                FastllmCudaCopyOrderedPeer(hiddenDevice, prevLocal.cudaData,
+                    prev->dataDeviceIds.front(), prev->cudaData, prev->GetBytes());
+                prev = &prevLocal;
+            }
+            Cat(*prev, hidden, 1, joined);
+        } else { joined.Resize(hidden.dims); joined.FakeFrom(hidden, 0); }
         const int rows = std::min(keep, joined.dims[1]);
+        void *tailSrc = (uint16_t *)joined.cudaData + (size_t)(joined.dims[1] - rows) * embed_dim;
+        const size_t tailBytes = (size_t)rows * embed_dim * sizeof(uint16_t);
         if (context.workspace) {
-            auto &storage = context.workspace->prefixStorage;
-            storage.dataType = BFLOAT16; storage.UpdateUnitSize(); storage.Resize({1, keep, embed_dim});
-            storage.ToDevice(hidden.dataDevice, hidden.dataDeviceIds, false); storage.Allocate(false);
+            Data &storage = PrepareDraftPrefixStorage(context, keep);
             context.prefixHidden.FreeSpace();
             context.prefixHidden.FakeFrom(storage, 0); context.prefixHidden.Resize({1, rows, embed_dim});
-            FastllmCudaCopyFromDeviceToDevice(context.prefixHidden.cudaData,
-                (uint16_t *)joined.cudaData + (size_t)(joined.dims[1] - rows) * embed_dim,
-                (size_t)rows * embed_dim * sizeof(uint16_t));
+            if (tailDevice == hiddenDevice) {
+                FastllmCudaCopyFromDeviceToDevice(context.prefixHidden.cudaData, tailSrc, tailBytes);
+            } else {
+                FastllmCudaCopyOrderedPeer(tailDevice, context.prefixHidden.cudaData,
+                    hiddenDevice, tailSrc, tailBytes);
+            }
         } else {
             Data tail;
             Split(joined, 1, joined.dims[1] - rows, joined.dims[1], tail);
             context.prefixHidden.CopyFrom(tail);
+            if (tailDevice != hiddenDevice)
+                context.prefixHidden.ToDevice(DataDevice::CUDA, std::vector<int>{tailDevice});
         }
         const int start = context.committed - rows;
+        FastllmCudaSetDevice(tailDevice);
         if (!capture.prefixes.empty()) for (const auto &snapshot : capture.prefixes.front()) {
             const int count = std::min(snapshot->length, draftWindow - 1);
             const int begin = snapshot->length - count - start;
@@ -1298,16 +1331,20 @@ void NaiveN05FlashModel::CommitDraftContext(TargetCapture &capture, int tokens,
             void *dst = (uint8_t *)storage.cudaData + prefixPool->DraftOffset(snapshot->slot);
             void *src = (uint16_t *)context.prefixHidden.cudaData + (size_t)begin * embed_dim;
             const size_t bytes = (size_t)count * embed_dim * sizeof(uint16_t);
-            if (storage.dataDeviceIds.front() == hidden.dataDeviceIds.front()) {
+            if (storage.dataDeviceIds.front() == tailDevice) {
                 AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(dst, src, bytes),
                                "Draft prefix copy failed.");
             } else {
                 // The new slot is exclusive until publication. Complete the
                 // producer-stream copy before making the checkpoint visible.
                 FastllmCudaCopyOrderedPeer(storage.dataDeviceIds.front(), dst,
-                    hidden.dataDeviceIds.front(), src, bytes);
+                    tailDevice, src, bytes);
             }
             snapshot->draftReady = true;
+        }
+        if (tailDevice != hiddenDevice) {
+            FastllmCudaSyncCurrentThreadStream();
+            FastllmCudaSetDevice(hiddenDevice);
         }
     } else ClearDraftPrefixHidden(context.prefixHidden);
     // TP workers use other per-thread streams but share the allocation pool.
@@ -1517,7 +1554,7 @@ bool NaiveN05FlashModel::CommitPrefillDraftOwners(TargetCapture &capture,
         if (needPrev) {
             if (context.prefixHidden.dataType != BFLOAT16 || context.prefixHidden.multiDeviceData ||
                 !context.prefixHidden.cudaData || context.prefixHidden.dataDevice != DataDevice::CUDA ||
-                context.prefixHidden.dataDeviceIds != std::vector<int>{devices.front()} ||
+                context.prefixHidden.dataDeviceIds != std::vector<int>{ownerDevice} ||
                 context.prefixHidden.dims.size() != 3 || context.prefixHidden.dims[0] != 1 ||
                 context.prefixHidden.dims[2] != embed_dim || context.prefixHidden.dims[1] <= 0 ||
                 context.prefixHidden.dims[1] > keep) return false;
@@ -1525,7 +1562,7 @@ bool NaiveN05FlashModel::CommitPrefillDraftOwners(TargetCapture &capture,
             keepPrevRows[i] = std::min(oldPrefixRows[i], keep - take);
         }
         auto &storage = context.workspace->prefixStorage;
-        if (storage.cudaData && (storage.dataDeviceIds != std::vector<int>{devices.front()} ||
+        if (storage.cudaData && (storage.dataDeviceIds != std::vector<int>{ownerDevice} ||
             storage.dataType != BFLOAT16 || storage.expansionBytes < size_t(keep) * rowBytes)) return false;
         groups[context.deviceRank].push_back(int(i));
     }
@@ -1538,16 +1575,9 @@ bool NaiveN05FlashModel::CommitPrefillDraftOwners(TargetCapture &capture,
             feature.dims != std::vector<int>{1,total,embed_dim} ||
             feature.strides != std::vector<uint64_t>{uint64_t(total) * embed_dim, uint64_t(embed_dim), 1}) return false;
     }
-    // Ensure per-request prefixStorage is allocated on root before peer workers write it.
-    ApplyDraftDevice();
-    for (size_t i = 0; i < owners.size(); ++i) {
-        if (!collect[i]) continue;
-        auto &storage = owners[i]->workspace->prefixStorage;
-        if (!storage.cudaData) {
-            storage.dataType = BFLOAT16; storage.UpdateUnitSize(); storage.Resize({1, keep, embed_dim});
-            storage.ToDevice(CUDA, {devices.front()}, false); storage.Allocate(false);
-        }
-    }
+    for (size_t i = 0; i < owners.size(); ++i)
+        if (collect[i] && !owners[i]->workspace->prefixStorage.cudaData)
+            PrepareDraftPrefixStorage(*owners[i], keep);
     // Flatten tails in owner order. Both the direct and balanced projection use
     // this layout so a consumer always retrieves a contiguous range of rows.
     const int ranks = int(devices.size());
@@ -1678,7 +1708,7 @@ bool NaiveN05FlashModel::CommitPrefillDraftOwners(TargetCapture &capture,
             AssertInFastLLM(FastllmCudaNaiveBatchDraftKV(updates, kvHeads, draftHeadDim,
                 draftWindow, draftWindow + draftBlock, draftEps, draftTheta), "Draft owner batch KV update failed.");
 
-            // Stage any overlapping prefixHidden shifts on r.device before writing prefixStorage on root.
+            // Stage any overlapping prefixHidden shifts on r.device before writing the owner-local tail.
             int totalShift = 0;
             std::vector<int> shiftOffsets(reqs.size(), -1);
             for (size_t k = 0; k < reqs.size(); ++k) {
