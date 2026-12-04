@@ -27,42 +27,53 @@ def identity_from(value):
 
 @dataclass
 class Record:
-    identity: Identity
-    request: dict
-    peer_url: str
-    replica: object = None
-    manifest: object = None
-    remote: object = None
-    cancelled: threading.Event = field(default_factory=threading.Event)
-    ready: threading.Event = field(default_factory=threading.Event)
-    prepared: threading.Event = field(default_factory=threading.Event)
-    error: str = ""
-    started: bool = False
-    readers: int = 0
-    released: bool = False
-    generating: bool = False
-    complete: bool = False
-    completion_state: str = ""
-    preparing: bool = False
-    prefill_done: bool = False
-    ready_layers: set = field(default_factory=set)
-    long_prompt: bool = False
-    history: object = None
-    history_result: object = None
-    generation_done: bool = False
-    expires_at: float = 0.0
-    admitted: bool = False
-    source_stopped: bool = False
-    expected_layers: set = field(default_factory=set)
-    published_layers: set = field(default_factory=set)
-    sealed: bool = False
-    compute_active: bool = False
-    history_active: bool = False
-    local_reused: int = 0
-    remote_reused: int = 0
-    pair: object = None
-    pair_source_url: str = ""
-    pair_lock: object = field(default_factory=threading.RLock)
+    """/**
+     * 保存本服务中一次请求尝试的身份、KV 元信息与生命周期状态。
+     * P、D 各自维护本地记录，按传输 ID 查找；同一请求重试使用新的传输 ID。
+     * Python 数据类承载状态，正式 C++ 服务逻辑负责更新、校验与释放控制；
+     * 实际 KV 保存在 worker 管理的内存中，记录本身不存放 KV 数据。
+     * 事件置位或进入终态不等于成功，使用方仍须检查错误、取消及在途访问。
+     */"""
+
+    identity: Identity  # 完整传输身份：请求/传输 ID、源/目标实例身份、方向与模式。
+    request: dict  # 本次请求参数，包含输入 Token ID、生成长度及采样配置。
+    peer_url: str  # 对端控制服务地址：P 记录 D 地址，D 记录 P 地址；完整服务可为空。
+    replica: object = None  # 本地选中的执行副本；尚未选择时为 None。
+    manifest: object = None  # 本端 KV 描述：P 的源区域或 D 的目标区域，不代表数据已就绪。
+    remote: object = None  # 对端 KV 描述：push 时 P 保存 D 目标描述，pull 时 D 保存 P 源描述。
+
+    cancelled: threading.Event = field(default_factory=threading.Event)  # 取消信号；唤醒等待并停止后续操作。
+    ready: threading.Event = field(default_factory=threading.Event)  # KV 交接等待唤醒信号；错误路径也会置位。
+    prepared: threading.Event = field(default_factory=threading.Event)  # 本端描述准备完成或失败，唤醒重复准备请求。
+    error: str = ""  # 准备、计算、传输或控制通知的错误信息；空字符串表示尚未记录错误。
+    started: bool = False  # 已向本地传输管理器登记任务，不保证 GPU 拷贝已开始。
+    readers: int = 0  # P 的 pull 读取占用标记：D 申请时设 1，结束读取时设 0；不是 KV 页引用数。
+    released: bool = False  # 本请求释放流程已完成；D 另行保留的历史 KV 可继续存在。
+    generating: bool = False  # D 或完整服务正在执行本次生成流程，收尾后清零。
+    complete: bool = False  # KV 交接已结束或确认排空，可能成功、失败或取消，不代表生成结束。
+    completion_state: str = ""  # D 接收的 push 终态，用于核对重复通知是否一致。
+    preparing: bool = False  # 已进入准备流程的防重标记；准备是否结束由 prepared 判断。
+    prefill_done: bool = False  # P 的 Prefill 已完成；pull 时 D 从 P 的就绪响应同步此状态。
+    ready_layers: set = field(default_factory=set)  # 已知就绪的源 (rank, layer)；来自 P 计算或 D 轮询。
+    long_prompt: bool = False  # 输入长度达到长 Prompt 阈值，走逐层准备与交接路径。
+
+    history: object = None  # 本次请求携带的历史 KV 回传凭据，供 P 向旧 D 申请复用。
+    history_result: object = None  # D 生成后保留历史 KV 返回的凭据，供后续轮次使用。
+    generation_done: bool = False  # 本次生成流程已经收尾；失败时也置位，防止重复启动。
+    expires_at: float = 0.0  # 请求控制有效期的绝对截止时间（Unix 秒），不是历史 KV 保留时长。
+    admitted: bool = False  # 已取得副本执行权；此后仍可能等待 KV 容量，不代表分配完成。
+    source_stopped: bool = False  # P 已结束本次源端执行，可配合读取/传输状态判断能否释放。
+    expected_layers: set = field(default_factory=set)  # 拷贝映射要求等待的源 (rank, layer) 集合。
+    published_layers: set = field(default_factory=set)  # 已通知传输管理器就绪的源 (rank, layer)，用于去重。
+    sealed: bool = False  # 已通知传输管理器源准备封口；完成仍须等所需拷贝结束。
+    compute_active: bool = False  # P 的逐层 Prefill 执行流程尚未退出，阻止异常收尾过早结束副本。
+    history_active: bool = False  # P 的历史 KV 拉取流程尚未排空，保护回传源/目标占用。
+    local_reused: int = 0  # P 从本地前缀缓存恢复的 Token 数。
+    remote_reused: int = 0  # P 从历史 D 额外恢复的 Token 数，不重复计入本地已复用前缀。
+
+    pair: object = None  # 本次协商确定的 P/D 副本配对及布局信息，用于后续描述校验。
+    pair_source_url: str = ""  # 配对绑定的 P 控制地址；用于重放校验及阻止绕过配对提前准备。
+    pair_lock: object = field(default_factory=threading.RLock)  # 串行处理同一记录的配对协商。
 
 
 class Service:
