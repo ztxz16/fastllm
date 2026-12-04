@@ -5675,7 +5675,7 @@ struct GdnDecodeCase {
     float recurrentEps, normEps;
     bool tiledOutput;
 };
-const fastllm::kernels::Family gdnDecodeFamily{12,"gdn.decode.fp16","1",{
+const fastllm::kernels::Family gdnDecodeFamily{12,"gdn.decode.fp16","2",{
     {"cuda.gdn.reference",json11::Json::object{{"backend","cuda"},{"arithmetic","original serial FP32 recurrence"}}},
     {"cuda.gdn.register.rg1",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"state","FP32, head x 128 x 128"},{"activation","FP16"},{"row_groups",1},{"requests","arbitrary"},{"architecture","portable CUDA, no tensor cores"}}},
     {"cuda.gdn.register.rg2",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"state","FP32, head x 128 x 128"},{"activation","FP16"},{"row_groups",2},{"requests","arbitrary"},{"architecture","portable CUDA, no tensor cores"}}},
@@ -5745,7 +5745,7 @@ double MeasureGdnDecode(void *opaque,int implementation,int repeats) {
 }
 void SelectAndRunGdnDecode(GdnDecodeCase &operation) {
     using namespace fastllm;
-    int selected=0;
+    int selected = FastllmCudaRuntimeArch() >= 80 ? 2 : 0;
     if(kernels::Enabled()) {
         uint32_t re,ne;
         std::memcpy(&re,&operation.recurrentEps,4);

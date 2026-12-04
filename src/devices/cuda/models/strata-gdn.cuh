@@ -82,8 +82,8 @@ __global__ __launch_bounds__(S * RG) void step_norm_kernel(Requests requests,
     if (tid == 0) {
         const float alpha = __half2float(a.alpha[head]) + dtBias[head];
         const float beta = __half2float(a.beta[head]);
-        const float softplus = alpha > 20.f ? alpha : log1pf(expf(alpha));
-        gates[0] = 1.f / (1.f + expf(-beta));
+        const float softplus = alpha > 20.f ? alpha : log1p(expf(alpha));
+        gates[0] = 1.0 / (1.0 + expf(-beta));
         gates[1] = expf(-expf(aLog[head]) * softplus);
     }
     __syncthreads();
@@ -97,18 +97,22 @@ __global__ __launch_bounds__(S * RG) void step_norm_kernel(Requests requests,
     const float g = gates[1];
     float kv = 0.0f;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+    for (int r = 0; r < RPG; ++r) {
+        // Match the reference recurrence: decay each state element before the key reduction.
+        s[r] *= g;
+        kv += s[r] * sk[rg * RPG + r];
+    }
     red_kv[rg][col] = kv;
     __syncthreads();
     float kv_col = red_kv[0][col];
 #pragma unroll
     for (int group = 1; group < RG; ++group) kv_col += red_kv[group][col];
-    const float delta = (v[col] - g * kv_col) * gates[0];
+    const float delta = (v[col] - kv_col) * gates[0];
     float o = 0.0f;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) {
-        s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-        o = fmaf(s[r], sq[rg * RPG + r], o);
+        s[r] += sk[rg * RPG + r] * delta;
+        o += s[r] * sq[rg * RPG + r];
         next[r * S] = s[r];
     }
     red_o[rg][col] = o;
