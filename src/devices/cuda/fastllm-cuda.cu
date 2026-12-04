@@ -14223,7 +14223,7 @@ bool FastllmCudaSelectExpert(const fastllm::Data &logits, const fastllm::Data *g
             cudaLogits, cudaBias, cudaIndex, cudaScore,
             hasBias, needNorm, routeScale);
     } else if (numExperts == 256 && topk == 8 && n <= 8 && hasBias &&
-               FastllmCudaRuntimeArch() == 90) {
+               (FastllmCudaRuntimeArch() == 90 || FastllmCudaRuntimeArch() == 100 || FastllmCudaRuntimeArch() == 103)) {
         bool launched = false;
         if (fastllm::cuda_pdl::Follows(fastllm::cuda_pdl::Producer::VerifyRouter)) {
             launched = fastllm::cuda_launch::Launch<SelectExpertEightRows<true>>(
@@ -20752,6 +20752,13 @@ __global__ void FastllmChainSpecSampleKernel(
 }
 } // namespace
 
+// The small sampler has a different completion contract. SM103 can run the
+// full chain even for one request when a consumer needs its device result.
+static bool UseSmallMtpRejection(int batch, int drafts, int vocab, bool needsDeviceResult) {
+    return FastllmMtpUsesSmallRejection(batch, drafts, vocab) &&
+           (!needsDeviceResult || FastllmCudaRuntimeArch() != 103);
+}
+
 static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalProbs,
                                     const float *temperatures, const int *topKs,
                                     const float *topPs, const int *draftTokenIds,
@@ -20782,7 +20789,7 @@ static bool FastllmCudaMtpRejectionSamplingImpl(float *logits, float *proposalPr
     ws.topKFirst = topKFirst;
     ws.lazyTopP = !deviceIds;
     if (!ws.Prepare(logits, temperatures, topKs, topPs, rows, vocabSize, bf16Logits, targetSlots, draftTokens + 1, compactBf16Stride)) return failed("normalize");
-    if (FastllmMtpUsesSmallRejection(batch, draftTokens, vocabSize)) {
+    if (UseSmallMtpRejection(batch, draftTokens, vocabSize, relay || callback)) {
         if (deviceIds)
             return FastllmCudaMtpRejectionFromProbabilities(ws.a, proposalProbs,
                 draftTokenIds, output, acceptedDraftTokens, batch, draftTokens, vocabSize);
@@ -20891,7 +20898,7 @@ bool FastllmCudaMtpRejectionWithRelay(float *logits, float *proposalProbs,
         int *output, int *accepted, int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue,
         void *context, unsigned char *recovered, const int *caps, bool bf16Logits, const int *targetSlots,
         bool compactBf16Stride) {
-    if (!enqueue || FastllmMtpUsesSmallRejection(batch, drafts, vocab)) return false;
+    if (!enqueue || UseSmallMtpRejection(batch, drafts, vocab, true)) return false;
     return FastllmCudaMtpRejectionSamplingImpl(logits, proposalProbs, temperatures, topKs, topPs,
         draftTokenIds, output, accepted, batch, drafts, vocab, true, nullptr, context, nullptr, false, enqueue, recovered, nullptr, caps, bf16Logits, targetSlots, compactBf16Stride);
 }
@@ -20915,7 +20922,7 @@ bool FastllmCudaMtpSubmitRelay(void *&ticket, float *logits, float *proposal,
         int batch, int drafts, int vocab, FastllmMtpRelayCallback enqueue, void *context, const int *caps,
         bool bf16Logits, const int *targetSlots, bool compactBf16Stride) {
     if (!enqueue || batch <= 0 || drafts < 1 || drafts >= INT_MAX || batch > INT_MAX / (drafts + 1) ||
-        vocab < 1 || FastllmMtpUsesSmallRejection(batch, drafts, vocab)) return false;
+        vocab < 1 || UseSmallMtpRejection(batch, drafts, vocab, true)) return false;
     if (!ticket) ticket = new MtpRelayTicket;
     auto &state = *static_cast<MtpRelayTicket *>(ticket);
     if (!state.Prepare(batch * (drafts + 1), vocab)) return false;
@@ -20978,7 +20985,7 @@ bool FastllmCudaMtpRejectionWithAccepted(float *logits, float *proposalProbs,
         const float *temperatures, const int *topKs, const float *topPs, const int *draftTokenIds,
         int *output, int *acceptedDraftTokens, int batch, int draftTokens, int vocabSize,
         FastllmMtpAcceptedCallback callback, void *context) {
-    if (!callback || FastllmMtpUsesSmallRejection(batch, draftTokens, vocabSize)) return false;
+    if (!callback || UseSmallMtpRejection(batch, draftTokens, vocabSize, true)) return false;
     return FastllmCudaMtpRejectionSamplingImpl(logits, proposalProbs, temperatures, topKs, topPs,
         draftTokenIds, output, acceptedDraftTokens, batch, draftTokens, vocabSize, true, callback, context);
 }

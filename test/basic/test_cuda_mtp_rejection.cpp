@@ -947,6 +947,24 @@ void AcceptedConsumerCase(int vocab, std::initializer_list<int> draftCounts) {
             Check(cudaMemcpy(deviceCounts.data(), consumed.p, batch * sizeof(int), cudaMemcpyDeviceToHost));
             Require(deviceCounts == expected, "device prefix counts differ from host results");
         }
+        if (vocab == 16384 && drafts == 7 && FastllmMtpUsesSmallRejection(batch, drafts, vocab)) {
+            consumer.calls = 0;
+            auto onPrefix = [](void *opaque, const int *prefix) {
+                auto &c = *static_cast<Consumer *>(opaque);
+                ++c.calls;
+                Check(cudaMemcpyAsync(c.output, prefix, c.count * sizeof(int),
+                                      cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            };
+            bool supported = FastllmCudaMtpRejectionWithAccepted(input.p, proposal.p,
+                temperatures.data(), topKs.data(), topPs.data(), ids.data(),
+                tokens.data(), accepted.data(), batch, drafts, vocab, onPrefix, &consumer);
+            Require(supported == (FastllmCudaRuntimeArch() == 103), "small-batch relay capability");
+            Require(consumer.calls == int(supported), "small-batch accepted callback count");
+            if (supported) {
+                Check(cudaMemcpy(deviceCounts.data(), consumed.p, batch * sizeof(int), cudaMemcpyDeviceToHost));
+                Require(deviceCounts == expected, "small-batch callback returned the wrong prefix");
+            }
+        }
     }
     std::printf("ACCEPTED_CONSUMER_PASS vocab=%d, exact ragged prefixes and fallback\n", vocab);
 }

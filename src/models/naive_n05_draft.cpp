@@ -3094,8 +3094,10 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         const bool greedy = entry.first.first;
         const int drafts = entry.first.second, rows = drafts + 1, count = entry.second.size();
         // Collective graphs reload KV pointers from the binding table on each replay.
+        const bool smallReject = FastllmMtpUsesSmallRejection(count, drafts, vocab) &&
+            !(FastllmCudaRuntimeArch() == 103 && verifiedResultConsumer && DeviceContinuationEnabled());
         bool masked = !greedy && rank >= 0 && rounds[entry.second.front()]->feature.data &&
-            !FastllmMtpUsesSmallRejection(count, drafts, vocab) && draftContextStorage &&
+            !smallReject && draftContextStorage &&
             (rounds[entry.second.front()]->collectiveDynamicKV || CanSlideDraftKV());
         // Launch the two shape-only projections on a helper stream so they
         // overlap on GPU with logit gather and rejection sampling.
@@ -3129,7 +3131,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         Data target(FLOAT32, {count * rows, vocab}), proposal(FLOAT32, {count * drafts, vocab});
         const int first = entry.second.front();
         bool useTargetSlotMap = !greedy && DeviceContinuationEnabled() &&
-            !FastllmMtpUsesSmallRejection(count, drafts, vocab) &&
+            !smallReject &&
             count <= kFastllmMtpMaxTargetSlotMap && vocab >= 16384 &&
             std::all_of(entry.second.begin(), entry.second.end(), [&](int idx) {
                 return rounds[idx]->targetLogitSlot >= 0;
@@ -4118,8 +4120,10 @@ std::vector<int> NaiveN05FlashModel::SubmitDraftBatch(int batch, const Data &inp
             for (const auto &r : rounds)
                 if (r->samplingRank >= 0 && r->samplingRank < int(perRank.size()))
                     ++perRank[r->samplingRank];
-            const bool noSmallOwner = std::all_of(perRank.begin(), perRank.end(), [](int n) {
-                return n == 0 || n > kFastllmMtpSmallRejectionMaxBatch;
+            const int smallLimit = (FastllmCudaRuntimeArch() == 103 && verifiedResultConsumer && DeviceContinuationEnabled())
+                ? 0 : kFastllmMtpSmallRejectionMaxBatch;
+            const bool noSmallOwner = std::all_of(perRank.begin(), perRank.end(), [&](int n) {
+                return n == 0 || n > smallLimit;
             });
             capture.rawBf16Logits = noSmallOwner && std::all_of(rounds.begin(), rounds.end(), [&](const auto &r) {
                 return !r->greedy && !r->config.tool_call_grammar &&
@@ -4179,11 +4183,13 @@ void NaiveN05FlashModel::AcceptSubmittedDraftBatch(SubmittedDraftBatch &state) {
 #ifdef USE_CUDA
     // The sampler checks the entire local group before submitting its commit graph.
     if (fullBatch && capture.packedRows.size() == rounds.size()) {
+        const int targetMinRows = (verifiedResultConsumer && DeviceContinuationEnabled() && FastllmCudaRuntimeArch() == 103)
+            ? 0 : kFastllmMtpSmallRejectionMaxBatch;
         for (size_t i = 0; i < rounds.size(); ++i) {
             const auto &feature = capture.packedRows[i];
             auto &r = *rounds[i];
             if (!r.greedy && r.samplingRank >= 0 && r.samplingRank == r.context.deviceRank &&
-                feature.data && ((feature.targetCommit && feature.targetRows > kFastllmMtpSmallRejectionMaxBatch) ||
+                feature.data && ((feature.targetCommit && feature.targetRows > targetMinRows) ||
                     (verifiedResultConsumer && !feature.targetCommit)) &&
                 r.oldLength == r.context.committed && feature.device == tpDevices.at(r.samplingRank)) {
                 r.feature = feature;

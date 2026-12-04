@@ -103,29 +103,38 @@ struct ReplicaMlp : DraftReplicaProjection {
     template<bool GateUp>
     __device__ __forceinline__ static void Project(const Args &a, int tile, float *partials) {
         float low = 0.f, high = 0.f;
-        const BF *weights = (GateUp ? a.gateUp : a.down) + size_t(tile * 8) * Width;
-        DotTile<GateUp ? Width * Width : 0>(weights, GateUp ? a.normalized : a.middle,
+        const BF *weights = GateUp
+            ? (a.gateUp + size_t(tile * 8) * Width)
+            : (a.down + size_t(tile * 16) * Width);
+        DotTile<GateUp ? Width * Width : 8 * Width>(weights, GateUp ? a.normalized : a.middle,
             a.rows, tile, partials, low, high);
-        if (threadIdx.x < 64 && threadIdx.x % 8 < a.rows) {
-            const int offset = (threadIdx.x % 8) * Width + tile * 8 + threadIdx.x / 8;
-            if constexpr (GateUp) {
+        if constexpr (GateUp) {
+            if (threadIdx.x < 64 && threadIdx.x % 8 < a.rows) {
+                const int offset = (threadIdx.x % 8) * Width + tile * 8 + threadIdx.x / 8;
                 const float gate = float(__float2bfloat16_rn(low));
                 const float up = float(__float2bfloat16_rn(high));
                 const float silu = float(__float2bfloat16_rn(gate / (1.f + expf(-gate))));
                 a.middle[offset] = __float2bfloat16_rn(silu * up);
-            } else {
-                const BF sum = __float2bfloat16_rn(float(a.residual[offset]) + float(__float2bfloat16_rn(low)));
-                a.residual[offset] = sum;
-                partials[threadIdx.x] = float(sum) * float(sum);
             }
-        }
-        __syncthreads();
-        if constexpr (!GateUp) {
-            if (threadIdx.x < a.rows) {
+            __syncthreads();
+        } else {
+            __syncthreads();
+            const int t = threadIdx.x, row = t % 8;
+            if (t < 64 && row < a.rows) {
+                BF *dst = a.residual + row * Width + tile * 16 + t / 8;
+                const BF x = __float2bfloat16_rn(float(dst[0]) + float(__float2bfloat16_rn(low)));
+                const BF y = __float2bfloat16_rn(float(dst[8]) + float(__float2bfloat16_rn(high)));
+                dst[0] = x;
+                dst[8] = y;
+                partials[t] = float(x) * float(x);
+                partials[t + 64] = float(y) * float(y);
+            }
+            __syncthreads();
+            if (t < 16 && row < a.rows) {
                 float ss = 0.f;
 #pragma unroll
-                for (int col = 0; col < 8; ++col) ss += partials[col * 8 + threadIdx.x];
-                a.normPartials[threadIdx.x * (Width / 8) + tile] = ss;
+                for (int col = 0; col < 8; ++col) ss += partials[(t / 8) * 64 + col * 8 + row];
+                a.normPartials[row * (Width / 8) + tile * 2 + t / 8] = ss;
             }
             __syncthreads();
         }
@@ -135,7 +144,7 @@ struct ReplicaMlp : DraftReplicaProjection {
         const auto grid = cooperative_groups::this_grid();
         for (int tile = blockIdx.x; tile < Width / 8; tile += gridDim.x) Project<true>(a, tile, partials);
         grid.sync();
-        for (int tile = blockIdx.x; tile < Width / 8; tile += gridDim.x) Project<false>(a, tile, partials);
+        for (int tile = blockIdx.x; tile < Width / 16; tile += gridDim.x) Project<false>(a, tile, partials);
         grid.sync();
         Normalize(a.rows, a.residual, a.gamma, a.eps, a.normPartials, a.output);
     }
