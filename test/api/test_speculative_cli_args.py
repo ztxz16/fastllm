@@ -282,10 +282,12 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
             return struct.pack("<Q", len(data)) + data
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "mtp.gguf")
-            def write(architecture, name):
+            def write(architecture, name, fields=()):
                 with open(path, "wb") as file:
-                    file.write(b"GGUF" + struct.pack("<IQQ", 3, 1, 1))
+                    file.write(b"GGUF" + struct.pack("<IQQ", 3, 1, 1 + len(fields)))
                     file.write(string("general.architecture") + struct.pack("<I", 8) + string(architecture))
+                    for key, value in fields:
+                        file.write(string(key) + struct.pack("<II", 4, value))
                     file.write(string(name) + struct.pack("<IQQIQ", 2, 256, 256, 1, 0))
             write("qwen4exp-mtp", "mtp.fc_hidden.weight")
             for options, expected in [
@@ -300,6 +302,12 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                     self.assertEqual(args.speculative_algorithm, "mtp")
                     self.assertEqual(args.mtp, expected)
                     self.assertEqual(args.speculative_draft_model_path, path)
+            fields = [("qwen4exp.block_count", 41), ("qwen4exp.nextn_predict_layers", 1)]
+            write("qwen4exp", "blk.40.nextn.eh_proj.weight", fields)
+            self.assertEqual(self.configure_without_target(["--draft", path, "--mtp", "2"]).mtp, 2)
+            write("qwen4exp", "blk.0.nextn.eh_proj.weight", fields)
+            with self.assertRaisesRegex(ValueError, "next-token prediction layer"):
+                self.configure_without_target(["--draft", path, "--mtp", "2"])
             for architecture, name, message in [
                 ("qwen4exp", "mtp.fc_hidden.weight", "qwen4exp-mtp architecture"),
                 ("qwen4exp-mtp", "output.weight", "only mtp"),

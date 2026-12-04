@@ -2001,12 +2001,14 @@ namespace fastllm {
         this->ggufWeightsRestored = false;
         this->mtpWeightsStatus.store(-1, std::memory_order_release);
 
+        auto mergeGgufIndexer = [&](const std::string &indexer) {
+            this->weightMergeRules.push_back(WeightMergeRule({WeightMergeRuleSingle(
+                {indexer + "index_q_proj.weight", indexer + "index_k_proj.weight"},
+                indexer + "index_qk_proj.weight", std::string("linear"))}));
+        };
         for (int layer = 0; layer < this->block_cnt; layer++) {
             if (ggufModel && !IsLinearAttentionLayer(layer)) {
-                const std::string indexer = languagePrefix + "layers." + std::to_string(layer) + ".self_attn.indexer.";
-                this->weightMergeRules.push_back(WeightMergeRule({WeightMergeRuleSingle(
-                    {indexer + "index_q_proj.weight", indexer + "index_k_proj.weight"},
-                    indexer + "index_qk_proj.weight", std::string("linear"))}));
+                mergeGgufIndexer(languagePrefix + "layers." + std::to_string(layer) + ".self_attn.indexer.");
             }
             const std::string mlp = languagePrefix + "layers." +
                                     std::to_string(layer) + ".mlp.";
@@ -2035,6 +2037,7 @@ namespace fastllm {
             }
         }
         if (Qwen4MtpDraftsPerStep() > 0) {
+            if (ggufModel) mergeGgufIndexer("mtp.layers.0.self_attn.indexer.");
             const std::string mlp = "mtp.layers.0.mlp.";
             const std::string sharedGate =
                 mlp + "shared_expert.gate_proj.weight";
@@ -2413,11 +2416,35 @@ namespace fastllm {
 #endif
             RestoreGdnOutputWeight(get("out_proj.weight"), tpSize);
         }
+        auto eh = weight.weight.find("mtp.eh_proj.weight");
+        if (eh != weight.weight.end()) {
+            const auto &input = eh->second;
+            AssertInFastLLM(input.dataType == FLOAT16 && input.cpuData &&
+                            input.dims == std::vector<int>({embed_dim, 2 * embed_dim}),
+                            "Invalid Qwen4 MTP GGUF input projection.");
+            // llama.cpp concatenates the embedding and hidden projections along the input axis.
+            const size_t rowBytes = sizeof(uint16_t) * embed_dim;
+            int half = 0;
+            for (const char *name : {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight"}) {
+                weight.AddEmptyWeight(name, {embed_dim, embed_dim}, FLOAT16);
+                Data &out = weight[name];
+                out.Allocate();
+                for (int row = 0; row < embed_dim; ++row) {
+                    memcpy(out.cpuData + row * rowBytes, input.cpuData + (2 * row + half) * rowBytes, rowBytes);
+                }
+                ++half;
+            }
+            weight.weight.erase("mtp.eh_proj.weight");
+            auto gate = weight.weight.find("mtp.layers.0.mlp.shared_expert_gate.weight");
+            if (gate != weight.weight.end() && gate->second.dims.size() == 1)
+                gate->second.Reshape({1, embed_dim});
+        }
         ggufWeightsRestored = true;
     }
 
     void Qwen4ExpModel::OnModelWeightsLoaded() {
         RestoreGgufWeights();
+        RestoreQwenGGUFVisionPatch(*this, visualPrefix);
         if (this->ngramDevice != "disk") {
             if (MoeCudaCacheRequested()) {
                 PrepareWeights();

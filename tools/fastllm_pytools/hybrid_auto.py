@@ -1880,7 +1880,10 @@ def model_inputs(args):
     kv_dtype = args.atype if args.kv_cache_dtype == "auto" and args.atype != "auto" else args.kv_cache_dtype
     model = geometry(metadata, kv_dtype, args.mtp, args.dspark)
     if draft:
-        _, draft_tensors = inventory(draft)
+        draft_meta, draft_tensors = inventory(draft)
+        if model.family == "qwen4" and draft_meta.get("general.architecture") == "qwen4exp":
+            # The upstream sidecar repeats the target head and embedding. Only its draft block is loaded.
+            draft_tensors = [t for t in draft_tensors if t.name.startswith("blk.")]
         tensors += [Tensor(draft_tensor_name(t.name, metadata["num_nextn_predict_layers"])
                            if deepseek_draft else t.name if t.name.startswith("mtp.") else "mtp." + t.name,
                            t.shape, t.bytes, t.kind) for t in draft_tensors]
@@ -1890,6 +1893,9 @@ def model_inputs(args):
         metadata.update(vision_config(mmproj, metadata))
         _, vision_tensors = inventory(mmproj)
         tensors += [Tensor("vision." + t.name, t.shape, t.bytes, t.kind) for t in vision_tensors]
+    elif mmproj and model.family == "qwen4":
+        _, vision_tensors = inventory(mmproj)
+        tensors += [Tensor("model.visual." + t.name, t.shape, t.bytes, t.kind) for t in vision_tensors]
     return metadata, tensors, model
 
 

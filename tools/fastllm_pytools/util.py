@@ -1366,7 +1366,8 @@ def make_normal_llm_model(args, startup_progress = None):
         draft_is_file = os.path.isfile(speculative_draft_path)
         draft_is_mtp_gguf = draft_is_file and speculative_draft_path.lower().endswith(".gguf")
         if draft_is_mtp_gguf:
-            metadata = read_gguf_metadata(speculative_draft_path, {"general.architecture", "dflash.block_size"})
+            metadata = read_gguf_metadata(speculative_draft_path, {"general.architecture", "dflash.block_size",
+                                                                  "qwen4exp.nextn_predict_layers", "qwen4exp.block_count"})
             draft_is_dspark_gguf = metadata.get("general.architecture") == "dflash"
             if draft_is_dspark_gguf:
                 gguf_draft_block = int(metadata.get("dflash.block_size", 0))
@@ -1384,11 +1385,19 @@ def make_normal_llm_model(args, startup_progress = None):
                 speculative_algorithm = "dspark"
                 draft_is_mtp_gguf = False
         if draft_is_mtp_gguf:
-            if metadata.get("general.architecture") != "qwen4exp-mtp":
-                raise ValueError("external MTP GGUF must have qwen4exp-mtp architecture")
+            arch = metadata.get("general.architecture")
             names = read_gguf_tensor_names(speculative_draft_path)
-            if not names or any(not name.startswith("mtp.") for name in names):
-                raise ValueError("external MTP GGUF must contain only mtp.* tensors")
+            if arch == "qwen4exp-mtp":
+                if not names or any(not name.startswith("mtp.") for name in names):
+                    raise ValueError("external MTP GGUF must contain only mtp.* tensors")
+            elif arch == "qwen4exp" and metadata.get("qwen4exp.nextn_predict_layers") == 1:
+                prefix = "blk.%d." % (metadata.get("qwen4exp.block_count", 0) - 1)
+                if (prefix + "nextn.eh_proj.weight" not in names or
+                        any(not name.startswith(prefix) and name not in {"output.weight", "token_embd.weight"}
+                            for name in names)):
+                    raise ValueError("external Qwen4 MTP GGUF must contain only the next-token prediction layer")
+            else:
+                raise ValueError("external MTP GGUF must have qwen4exp-mtp architecture or one Qwen4 next-token layer")
             draft_has_mtp_weights = True
             draft_text_config = {"model_type": "qwen4_exp", "mtp_num_hidden_layers": 1}
             if speculative_algorithm and speculative_algorithm != "mtp":

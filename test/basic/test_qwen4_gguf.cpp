@@ -814,7 +814,7 @@ struct Qwen4GGUFTestAccess {
             model.RemoveDecodeServingRequest(rootKey, true);
             model.requestStates.erase(rootKey);
         }
-        model.ReleaseDecodeServingSlot(model.idleDecodeServingSlot);
+        for (auto &slot : model.idleDecodeServingSlots) model.ReleaseDecodeServingSlot(slot);
         for (const auto &pools : model.servingCache->layers)
             for (const auto &pool : {pools.first, pools.second})
                 Check(pool->FreePageCount() == 1, "retired slot leaked its fixed page");
@@ -1016,6 +1016,39 @@ struct Qwen4GGUFTestAccess {
     }
 };
 }
+static void TestQwen4FusedProjectionViews() {
+    const Json::object meta = {{"qwen4exp.embedding_length", 256}, {"qwen4exp.hyper_connection.count", 2},
+        {"qwen4exp.hyper_connection.low_rank", 4}, {"qwen4exp.ssm.time_step_rank", 6},
+        {"qwen4exp.ssm.group_count", 2}, {"qwen4exp.ssm.state_size", 4}, {"qwen4exp.ssm.inner_size", 24}};
+    auto check = [&](const std::string &source, std::string name, int width, int first, int second,
+                     const char *firstName, const char *secondName) {
+        ggml_tensor tensor{};
+        tensor.name = "blk.0." + source + ".weight";
+        tensor.type = GGML_TYPE_Q8_0;
+        tensor.ne[0] = width;
+        tensor.ne[1] = first + second;
+        tensor.dims = {first + second, width};
+        tensor.nb[1] = ggml_row_size(tensor.type, width);
+        std::vector<ReadGGUFTask> tasks;
+        tasks.emplace_back(name, nullptr, tensor, "fixture", 1024);
+        PrepareQwen4GGUFTasks(meta, tasks);
+        Check(tasks.size() == 2 && tasks[0].name == firstName && tasks[1].name == secondName,
+              "fused GGUF view names");
+        Check(tasks[0].tensor.dims[0] == first && tasks[1].tensor.dims[0] == second &&
+              tasks[0].offset == 1024 && tasks[1].offset == 1024 + first * tensor.nb[1] &&
+              tasks[1].tensor.type == GGML_TYPE_Q8_0 && tasks[1].tensor.nb[2] == second * tensor.nb[1],
+              "fused GGUF quantized row offsets");
+    };
+    check("attn_qkv_gate", "linear_attn.in_proj_qkvz.weight", 256, 40, 24,
+          "linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_z.weight");
+    check("ssm_beta_alpha", "linear_attn.in_proj_ba.weight", 256, 6, 6,
+          "linear_attn.in_proj_b.weight", "linear_attn.in_proj_a.weight");
+    check("hc_attn_down_inject", "attn_hyper_connection.down_inject.weight", 512, 4, 2,
+          "attn_hyper_connection.input_mix_weight_down.weight", "attn_hyper_connection.block_inject_weight.weight");
+    check("hc_ffn_down_inject", "mlp_hyper_connection.down_inject.weight", 512, 4, 2,
+          "mlp_hyper_connection.input_mix_weight_down.weight", "mlp_hyper_connection.block_inject_weight.weight");
+}
+
 static std::string WriteMtpFixture(Fixture &fixture, int expertWidth = 32) {
     std::vector<Tensor> tensors;
     auto add = [&](const std::string &name, std::vector<int> dims, ggml_type type) {
@@ -1574,6 +1607,7 @@ int main(int argc, char **argv) {
         }
         TestConcurrentExpertMerges();
         TestDirectMergeFormats();
+        TestQwen4FusedProjectionViews();
         Fixture fixture;
         TestFloatImport(fixture.directory);
         TestEmbeddingImport(fixture);

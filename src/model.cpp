@@ -4195,9 +4195,12 @@ namespace fastllm {
             model = CreateModelWithType(modelType);
             modelOwner.reset(model);
             AddDictRecursion(model, "", config);
-            if (model->model_struct == "deepseek_v41") {
-                // --ori supplies HF configuration and tokenizer files, but
-                // Engram layout and constants still come from the GGUF.
+            if (model->model_struct == "deepseek_v41" || model->model_struct == "qwen4_exp") {
+                // Hash tables and on-disk projection layouts come from the GGUF even with --ori.
+                if (model->model_struct == "qwen4_exp") {
+                    arch = params["general.architecture"].string_value();
+                    AssertInFastLLM(arch == "qwen4exp", "Original Qwen4 configuration does not match the GGUF.");
+                }
                 LoadGGUFModelConfig(params, params["general.architecture"].string_value(), model);
             }
             // 设置eos_token_id
@@ -4280,6 +4283,7 @@ namespace fastllm {
         const bool externalMtpGGUF = !externalMtpPath.empty() &&
             StringEndWith(externalMtpPath, ".gguf");
         const bool externalDsparkGGUF = externalMtpGGUF && model->model_struct == "deepseek_v41";
+        bool rawQwenMtpNorms = false;
         std::vector<ReadGGUFTask> inklingDraftTasks;
         auto *inkling = dynamic_cast<Inkling2Model *>(model);
         if (externalMtpGGUF && inkling) {
@@ -4291,18 +4295,42 @@ namespace fastllm {
                 "External MTP GGUF requires a Qwen4-Exp target.");
             json11::Json mtpMetadata;
             ReadGGUFMetaData(externalMtpPath, mtpMetadata);
-            AssertInFastLLM(mtpMetadata["params"]["general.architecture"].string_value() == "qwen4exp-mtp",
-                "External Qwen4 MTP GGUF has an incompatible architecture.");
-            // These files are auxiliary weights, not another target shard.
-            // Validate names before appending so they cannot replace target weights.
+            const auto &draft = mtpMetadata["params"];
+            const auto &draftArch = draft["general.architecture"].string_value();
+            rawQwenMtpNorms = draftArch == "qwen4exp-mtp";
+            AssertInFastLLM(rawQwenMtpNorms || draftArch == "qwen4exp",
+                            "External Qwen4 MTP GGUF has an incompatible architecture.");
+            const int layer = params["qwen4exp.block_count"].int_value();
+            if (!rawQwenMtpNorms) {
+                AssertInFastLLM(layer > 0 && draft["qwen4exp.block_count"].int_value() == layer + 1 &&
+                                draft["qwen4exp.nextn_predict_layers"].int_value() == 1,
+                                "External Qwen4 MTP GGUF must contain one draft layer after the target.");
+                for (const char *key : {"embedding_length", "expert_count", "expert_feed_forward_length",
+                         "hyper_connection.count", "attention.head_count", "attention.head_count_kv",
+                         "attention.key_length", "attention.indexer.head_count", "attention.indexer.key_length"}) {
+                    const std::string field = std::string("qwen4exp.") + key;
+                    AssertInFastLLM(draft[field] == params[field], "Qwen4 MTP GGUF mismatch: " + field);
+                }
+            }
+            const std::string layerPrefix = "model.language_model.layers." + std::to_string(layer) + ".";
             std::vector<ReadGGUFTask> mtpTasks;
             AppendGGUFTasks(model->model_struct, externalMtpPath, mtpTasks);
             AssertInFastLLM(!mtpTasks.empty(), "External MTP GGUF has no tensors.");
-            for (const auto &task : mtpTasks) {
-                AssertInFastLLM(task.name.compare(0, 4, "mtp.") == 0,
-                    "External MTP GGUF contains a non-MTP tensor: " + task.name);
+            bool hasInput = false;
+            for (auto &task : mtpTasks) {
+                if (rawQwenMtpNorms) {
+                    AssertInFastLLM(StartWith(task.tensor.name, "mtp."), "Unexpected Qwen4 MTP tensor: " + task.tensor.name);
+                } else {
+                    // Upstream also exports a copy of the target embedding and vocabulary head.
+                    if (task.tensor.name == "token_embd.weight" || task.tensor.name == "output.weight") continue;
+                    AssertInFastLLM(StartWith(task.name, layerPrefix), "Unexpected Qwen4 draft layer: " + task.tensor.name);
+                    const auto suffix = task.name.substr(layerPrefix.size());
+                    task.name = StartWith(suffix, "nextn.") ? "mtp." + suffix.substr(6) : "mtp.layers.0." + suffix;
+                }
+                hasInput |= task.name == "mtp.eh_proj.weight" || task.name == "mtp.fc_embedding.weight";
+                readGGUFTasks.push_back(std::move(task));
             }
-            ggufFileNames.push_back(externalMtpPath);
+            AssertInFastLLM(hasInput, "External Qwen4 MTP GGUF is missing its input projection.");
             printf("[Fastllm] GGUF target: loading Qwen4 MTP GGUF from %s\n", externalMtpPath.c_str());
         } else if (!externalMtpPath.empty()) {
             AssertInFastLLM(
@@ -4422,6 +4450,8 @@ namespace fastllm {
         if (!mmprojPath.empty() && arch == "deepseek_v41") {
             AppendDeepSeekV41GGUFAux(model, params, mmprojPath, true, readGGUFTasks);
         }
+        if (!mmprojPath.empty() && arch == "qwen4_exp")
+            ConfigureQwen4GGUFVision(*model, mmprojPath, params["qwen4exp.embedding_length"].int_value());
         // 3.0 更新模型信息
         model->InitParams();
         if (model->contextPlan.configured) {
@@ -4439,6 +4469,7 @@ namespace fastllm {
         for (auto &s : ggufFileNames) {
             AppendGGUFTasks(arch, s, readGGUFTasks);
         }
+        if (arch == "qwen4_exp") PrepareQwen4GGUFTasks(params, readGGUFTasks);
         if (inkling) {
             inkling->PrepareGGUF(readGGUFTasks);
             if (!inklingDraftTasks.empty()) inkling->LoadDraftGGUF(inklingDraftTasks);
@@ -4470,8 +4501,8 @@ namespace fastllm {
             PrepareDeepSeekV41UpstreamGGUFTasks(model, params, readGGUFTasks);
         if (!mmprojPath.empty() && arch != "deepseek_v41") {
             AssertInFastLLM(
-                model->model_struct == "qwen3_5",
-                "--mmproj currently supports Qwen3.5-family GGUF models only.");
+                model->model_struct == "qwen3_5" || model->model_struct == "qwen4_exp",
+                "Expected a Qwen GGUF target for this vision projector.");
             std::vector<std::string> mmprojFileNames =
                 GenerateGGUFFileList(mmprojPath);
             AssertInFastLLM(
@@ -5123,7 +5154,7 @@ namespace fastllm {
         }
         loadGGUFWeights(parallelTensors);
         model->OnWeightLoadGroupFinished();
-        if (externalMtpGGUF && !externalDsparkGGUF) {
+        if (rawQwenMtpNorms) {
             // qwen4exp-mtp stores raw HF norm weights, unlike target GGUF's
             // effective gamma. Let Qwen4 PrepareWeights apply the HF +1 once.
             for (auto &item : model->weight.weight) {

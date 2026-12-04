@@ -404,8 +404,11 @@ def try_load_gguf_tokenizer(path):
                 pair = _gguf_merge_pair(value)
                 if pair is not None:
                     merges.append(pair)
-            backend = Tokenizer(models.BPE(vocab=vocab, merges=merges))
-            patterns = _GPT2_PRETOKENIZER_PATTERNS.get(tokenizer_pre, ())
+            # Qwen4 uses the Qwen3.5 split regex with tiktoken-style direct vocabulary matches.
+            options = {"ignore_merges": True} if tokenizer_pre == "qwen4" else {}
+            backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, **options))
+            preset = "qwen35" if tokenizer_pre == "qwen4" else tokenizer_pre
+            patterns = _GPT2_PRETOKENIZER_PATTERNS.get(preset, ())
             if patterns:
                 backend.pre_tokenizer = pre_tokenizers.Sequence([
                     *(pre_tokenizers.Split(Regex(p), behavior="isolated", invert=False) for p in patterns),

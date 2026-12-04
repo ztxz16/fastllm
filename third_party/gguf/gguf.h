@@ -2225,6 +2225,9 @@ namespace fastllm {
     };
 
     void LoadDeepSeekV41UpstreamGGUFConfig(basellm *model, const json11::Json &params);
+    void RestoreQwenGGUFVisionPatch(basellm &model, const std::string &prefix);
+    void ConfigureQwen4GGUFVision(basellm &model, const std::string &path, int hiddenSize);
+    void PrepareQwen4GGUFTasks(const json11::Json &params, std::vector<ReadGGUFTask> &tasks);
     void PrepareDeepSeekV41UpstreamGGUFTasks(basellm *model, const json11::Json &params,
                                             std::vector<ReadGGUFTask> &tasks);
 
