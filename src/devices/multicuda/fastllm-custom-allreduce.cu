@@ -4803,7 +4803,7 @@ static bool RunBlackwellProjectedVerifyAttention(const FastllmNaiveVerifyAttenti
             (!tpSwa && c.heads != 64) || c.headDim != 192 || c.valueDim != 128 || c.rotaryDim != 64) return false;
         if (!cache.key || !cache.value || !cache.cache) return false;
         if (x.sliding) {
-            if (c.window != 128 || (!tpSwa && rows > 128)) return false;
+            if (c.window != 128 || (!tpSwa && rows > 512)) return false;
             if (x.requests.size() > 1) bindingStride = x.caches[width].cache == cache.cache + 4 ? 4 : 8;
             for (size_t request = 0; request < x.requests.size(); ++request) {
                 const int start = groups.First(request), count = groups.Size(request);

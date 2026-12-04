@@ -599,6 +599,21 @@ template<int Queries> struct SwaFP8VerifyStorage {
 };
 static_assert(sizeof(SwaFP8VerifyStorage<4>) <= 76800, "SwaFP8VerifyStorage<4> must fit 3 CTAs/SM on SM100/SM103");
 
+// Compact 8-query FP8 verify storage: unions history K with history V + packed V
+// so 3 CTAs/SM fit in 232 KiB SMEM on SM100/SM103 (444 CTAs/wave on 148 SMs).
+struct SwaFP8VerifyCompactStorage {
+    union {
+        BF key[128 + 8 - 1][192];
+        struct {
+            BF value[128 + 8 - 1][136];
+            __align__(16) unsigned char packedValue[128 + 8 - 1][128];
+        } v;
+    };
+    BF prob[8][8][136];
+};
+static_assert(sizeof(SwaFP8VerifyCompactStorage) + 1024 <= 77482,
+              "SwaFP8VerifyCompactStorage must fit 3 CTAs/SM on SM100/SM103");
+
 template<bool Pack, int Queries>
 __device__ __forceinline__ void SwaVerifyFP8(const BF *q, const FastllmNaiveDSARow &row,
         int startRow, int count, const int (&lengths)[Queries], const int (&offsets)[Queries], int first, int end,
@@ -743,7 +758,7 @@ __device__ __forceinline__ void SwaVerifyFP8(const BF *q, const FastllmNaiveDSAR
 // The large descriptor argument and grid-constant ABI require SM70.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 template <int Queries, bool FP8, bool BlackwellFP8 = false, bool Pack = false>
-__global__ __launch_bounds__(BlackwellFP8 ? Queries * 64 : 256, (BlackwellFP8 && Queries == 4) ? 3 : 1) void SwaVerifyQueries(const BF *q,
+__global__ __launch_bounds__(BlackwellFP8 ? Queries * 64 : 256, (BlackwellFP8 && Queries == 4) ? 3 : (BlackwellFP8 && Queries == 8) ? 2 : 1) void SwaVerifyQueries(const BF *q,
 #if CUDART_VERSION >= 12010
         const __grid_constant__
 #endif
