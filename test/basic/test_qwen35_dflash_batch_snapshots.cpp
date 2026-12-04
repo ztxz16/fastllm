@@ -23,7 +23,8 @@ void Fill(Data &result, DataType type, const std::vector<int> &shape,
     Require(result.Count(0) == values.size(), "tensor size mismatch");
     for (size_t i = 0; i < values.size(); ++i) {
         if (type == FLOAT32) reinterpret_cast<float *>(result.cpuData)[i] = values[i];
-        else reinterpret_cast<uint16_t *>(result.cpuData)[i] = float_to_half(values[i]);
+        else reinterpret_cast<uint16_t *>(result.cpuData)[i] = type == BFLOAT16 ?
+            Float32ToBFloat16RNEBits(values[i]) : float_to_half(values[i]);
     }
     result.ToDevice(DataDevice::CUDA, std::vector<int>{device});
 }
@@ -39,7 +40,8 @@ std::vector<float> Read(const Data &data) {
     std::vector<uint16_t> raw(data.Count(0));
     FastllmCudaCopyFromDeviceToHost(raw.data(), data.cudaData, raw.size() * 2);
     std::vector<float> values(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) values[i] = half_to_float(raw[i]);
+    for (size_t i = 0; i < raw.size(); ++i) values[i] = data.dataType == BFLOAT16 ?
+        BFloat16BitsToFloat32(raw[i]) : half_to_float(raw[i]);
     return values;
 }
 
@@ -56,7 +58,7 @@ void Near(const std::vector<float> &actual, const std::vector<float> &expected) 
 }
 
 void Run(int device, int batch, int length, int kHeads = 2,
-         int vHeads = 4, int vDim = 128) {
+         int vHeads = 4, int vDim = 128, DataType type = FLOAT16) {
     FastllmCudaSetDevice(device);
     // Two K heads/four V heads exercise grouped heads and rank-local layouts.
     constexpr int kDim = 128;
@@ -83,8 +85,8 @@ void Run(int device, int batch, int length, int kHeads = 2,
             ba[offset + h] = -6.0f + 0.013f * b + 0.07f * t - 0.02f * h;
             ba[offset + vHeads + h] = -0.3f + 0.03f * t + 0.02f * h;
         }
-    Data convSequence = Tensor(FLOAT16, {batch, length, channels}, conv, device);
-    Data baSequence = Tensor(FLOAT16, {batch, length, vHeads * 2}, ba, device);
+    Data convSequence = Tensor(type, {batch, length, channels}, conv, device);
+    Data baSequence = Tensor(type, {batch, length, vHeads * 2}, ba, device);
     std::vector<Data> states(batch), snapshots(batch * slots), initialStates(batch);
     std::vector<Data> convKeys(batch), initialKeys(batch), convSnapshots(batch * slots);
     std::vector<Data*> keyPtrs(batch), initialKeyPtrs(batch), initialStatePtrs(batch);
@@ -94,11 +96,11 @@ void Run(int device, int batch, int length, int kHeads = 2,
     std::vector<float> inputValues(batch * length * inputWidth);
     for (size_t i = 0; i < inputValues.size(); ++i)
         inputValues[i] = 0.2f * std::sin(i * 0.031f);
-    Data input = Tensor(FLOAT16, {batch, length, inputWidth}, inputValues, device);
+    Data input = Tensor(type, {batch, length, inputWidth}, inputValues, device);
     Data convWeight = Tensor(FLOAT32, {channels, 4}, std::vector<float>(channels * 4, 0.25f), device);
     Data convBias = Tensor(FLOAT32, {channels}, std::vector<float>(channels, 0.02f), device);
     for (int b = 0; b < batch; ++b) {
-        Fill(convKeys[b], FLOAT16, {1, channels, 4},
+        Fill(convKeys[b], type, {1, channels, 4},
              std::vector<float>(channels * 4, 0.01f * (b + 1)), device);
         initialKeys[b].CopyFrom(convKeys[b]);
         keyPtrs[b] = &convKeys[b]; initialKeyPtrs[b] = &initialKeys[b];
@@ -108,6 +110,21 @@ void Run(int device, int batch, int length, int kHeads = 2,
                 keyPtrs, input, convWeight, convBias, convSequence,
                 convSnapshotPtrs, slots, 0), "reference convolution rejected");
     conv = Read(convSequence);
+    if (type == BFLOAT16) {
+        std::vector<float> expected(conv.size());
+        for (int b = 0; b < batch; ++b) for (int row = 0; row < length; ++row)
+            for (int c = 0; c < channels; ++c) {
+                float sum = 0.02f;
+                for (int tap = 0; tap < 4; ++tap) {
+                    int r = row + tap - 3;
+                    float x = r < 0 ? 0.01f * (b + 1) : inputValues[(b * length + r) * inputWidth + c];
+                    sum += 0.25f * RoundFloat32ToBFloat16RNE(x);
+                }
+                const float y = RoundFloat32ToBFloat16RNE(sum);
+                expected[(b * length + row) * channels + c] = RoundFloat32ToBFloat16RNE(y / (1 + std::exp(-y)));
+            }
+        Near(conv, expected);
+    }
     std::vector<std::vector<float>> finalConvKeys(batch);
     for (int b = 0; b < batch; ++b) {
         finalConvKeys[b] = Read(convKeys[b]);
@@ -124,9 +141,43 @@ void Run(int device, int batch, int length, int kHeads = 2,
     std::vector<std::vector<std::vector<float>>> expectedStates(batch), expectedOutputs(batch);
     auto step = [&](int b, int t, Data &state) {
         const int row = b * length + t;
-        Data c = Tensor(FLOAT16, {1, 1, channels},
+        if (type == BFLOAT16) {
+            // Independent scalar reference. Persist only the rounded state after each token.
+            const float *src = conv.data() + row * channels;
+            auto values = Read(state);
+            std::vector<float> output(outSize), q(kDim), k(kDim);
+            for (int h = 0; h < vHeads; ++h) {
+                const int kh = h / (vHeads / kHeads);
+                const float *qr = src + kh * kDim, *kr = qr + kHeads * kDim;
+                float qq = 0, kk = 0;
+                for (int x = 0; x < kDim; ++x) { qq += qr[x]*qr[x]; kk += kr[x]*kr[x]; }
+                for (int x = 0; x < kDim; ++x) {
+                    q[x] = 0.9f * qr[x] / std::sqrt(qq / kDim + 1e-6f);
+                    k[x] = 0.9f * kr[x] / std::sqrt(kk / kDim + 1e-6f);
+                }
+                const float beta = 1 / (1 + std::exp(-RoundFloat32ToBFloat16RNE(ba[row*2*vHeads+h])));
+                const float alpha = RoundFloat32ToBFloat16RNE(ba[row*2*vHeads+vHeads+h]) + dtValues[h];
+                const float decay = std::exp(-std::exp(aValues[h]) * std::log1p(std::exp(alpha)));
+                for (int v = 0; v < vDim; ++v) {
+                    float *sv = values.data() + (h * vDim + v) * kDim;
+                    float pred = 0, sum = 0;
+                    for (int x = 0; x < kDim; ++x) pred += (sv[x] * decay) * k[x];
+                    float delta = (src[2*kHeads*kDim + h*vDim + v] - pred) * beta;
+                    for (int x = 0; x < kDim; ++x) {
+                        sv[x] = std::fma(sv[x], decay, k[x]*delta);
+                        sum += sv[x] * (q[x] * scale);
+                    }
+                    output[h*vDim + v] = RoundFloat32ToBFloat16RNE(sum);
+                }
+            }
+            std::vector<uint16_t> bits(values.size());
+            std::transform(values.begin(), values.end(), bits.begin(), Float32ToBFloat16RNEBits);
+            FastllmCudaCopyFromHostToDevice(state.cudaData, bits.data(), bits.size() * sizeof(uint16_t));
+            return output;
+        }
+        Data c = Tensor(type, {1, 1, channels},
                         {conv.begin() + row * channels, conv.begin() + (row + 1) * channels}, device);
-        Data a = Tensor(FLOAT16, {1, 1, vHeads * 2},
+        Data a = Tensor(type, {1, 1, vHeads * 2},
                         {ba.begin() + row * vHeads * 2, ba.begin() + (row + 1) * vHeads * 2}, device);
         Data output;
         Require(FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16(
@@ -138,12 +189,12 @@ void Run(int device, int batch, int length, int kHeads = 2,
         std::vector<float> initial(stateSize);
         for (int i = 0; i < stateSize; ++i)
             initial[i] = 0.025f * std::cos((i + b * 997) * 0.017f);
-        Fill(states[b], FLOAT16, {1, vHeads, kDim, vDim}, initial, device);
+        Fill(states[b], type, {1, vHeads, kDim, vDim}, initial, device);
         states[b].isLinearAttentionTransposed = true;
         statePtrs[b] = &states[b];
         initialStates[b].CopyFrom(states[b]);
         initialStatePtrs[b] = &initialStates[b];
-        Data reference = Tensor(FLOAT16, {1, vHeads, kDim, vDim}, initial, device);
+        Data reference = Tensor(type, {1, vHeads, kDim, vDim}, initial, device);
         reference.isLinearAttentionTransposed = true;
         for (int t = 0; t < length; ++t) {
             expectedOutputs[b].push_back(step(b, t, reference));
@@ -357,6 +408,10 @@ int main() {
         const int devices = FastllmCudaGetDeviceCount();
         if (!devices) return 77;
         int cases = 0;
+        for (int b : {1, 2, 10}) {
+            Run(0, b, 8, 2, 4, 32, BFLOAT16);
+            ++cases;
+        }
         for (int device = 0; device < devices; ++device) {
             // Include shrinking batches after the largest one.
             for (int batch : {2, 4, 8, 10, 16, 24, 32, 3, 1}) for (int length = 2; length <= 8; ++length) {

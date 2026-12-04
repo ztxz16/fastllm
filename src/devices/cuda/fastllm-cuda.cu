@@ -23883,10 +23883,10 @@ static __global__ void FastllmGdnVerifyConvRowsKernel(FastllmInlineConvCachePoin
 }
 #endif
 
-template <typename PointerTable>
-__global__ void FastllmShiftAppendConv1DPerChannelSiluMultiTokenMajorHalfPointerKernel(
-    PointerTable pointers, const half *newTokens, const float *weight,
-    const float *bias, half *output, int batch, int channels,
+template <typename PointerTable, typename T, bool tokenMajor = true>
+__global__ void FastllmShiftAppendConv1DPerChannelSiluMultiTokenPointerKernel(
+    PointerTable pointers, const T *newTokens, const float *weight,
+    const float *bias, T *output, int batch, int channels,
     int numTokens, int inputChannels, int inputOffset, int numSnaps) {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     int total = batch * channels;
@@ -23895,41 +23895,43 @@ __global__ void FastllmShiftAppendConv1DPerChannelSiluMultiTokenMajorHalfPointer
     }
     int batchIndex = row / channels;
     int channel = row - batchIndex * channels;
-    half *cacheRow = pointers[batchIndex] + (size_t)channel * 4;
-    const half *tokenBatch =
+    T *cacheRow = pointers[batchIndex] + (size_t)channel * 4;
+    const T *tokenBatch =
         newTokens + (size_t)batchIndex * numTokens * inputChannels;
-    half x0 = cacheRow[0];
-    half x1 = cacheRow[1];
-    half x2 = cacheRow[2];
-    half x3 = cacheRow[3];
+    T x0 = cacheRow[0];
+    T x1 = cacheRow[1];
+    T x2 = cacheRow[2];
+    T x3 = cacheRow[3];
     const float *curWeight = weight + (size_t)channel * 4;
     float biasValue = bias == nullptr ? 0.0f : bias[channel];
     for (int token = 0; token < numTokens; token++) {
         x0 = x1;
         x1 = x2;
         x2 = x3;
-        x3 = tokenBatch[(size_t)token * inputChannels +
-                        inputOffset + channel];
+        x3 = tokenMajor ? tokenBatch[(size_t)token * inputChannels + inputOffset + channel] :
+                          tokenBatch[(size_t)channel * numTokens + token];
         float value = biasValue;
-        value += __half2float(x0) * curWeight[0];
-        value += __half2float(x1) * curWeight[1];
-        value += __half2float(x2) * curWeight[2];
-        value += __half2float(x3) * curWeight[3];
-        half conv = __float2half_rn(value);
-        half *outputToken =
-            output + ((size_t)batchIndex * numTokens + token) * channels;
-#ifdef CUDA_NO_TENSOR_CORE
-        float y = __half2float(conv);
-        outputToken[channel] = __float2half(y / (1.0f + expf(-y)));
-#else
-        outputToken[channel] =
-            __hdiv(conv, __hadd(__float2half(1.0f), hexp(-conv)));
+        value += float(x0) * curWeight[0];
+        value += float(x1) * curWeight[1];
+        value += float(x2) * curWeight[2];
+        value += float(x3) * curWeight[3];
+        T conv = T(value);
+        T &result = output[tokenMajor ? ((size_t)batchIndex * numTokens + token) * channels + channel :
+                                       ((size_t)batchIndex * channels + channel) * numTokens + token];
+#ifndef CUDA_NO_TENSOR_CORE
+        if constexpr (std::is_same_v<T, half>) {
+            result = __hdiv(conv, __hadd(__float2half(1.0f), hexp(-conv)));
+        } else
 #endif
+        {
+            const float y = float(conv);
+            result = T(y / (1.0f + expf(-y)));
+        }
         if (token < numSnaps) {
-            half *snapshot =
+            T *snapshot =
                 pointers[batch + batchIndex * numSnaps + token];
             if (snapshot != nullptr) {
-                half *snapshotRow = snapshot + (size_t)channel * 4;
+                T *snapshotRow = snapshot + (size_t)channel * 4;
                 snapshotRow[0] = x0;
                 snapshotRow[1] = x1;
                 snapshotRow[2] = x2;
@@ -24679,11 +24681,11 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointersWit
     int device = -1;
     if (!FastllmCudaResolveDataDeviceId(first, device) ||
         FastllmCudaGetDevice() != device ||
-        first.dataType != fastllm::DataType::FLOAT16 ||
+        (first.dataType != fastllm::FLOAT16 && first.dataType != fastllm::BFLOAT16) ||
         first.dims.size() != 3 || first.dims[0] != 1 ||
         first.dims[1] <= 0 || first.dims[2] != 4 ||
         !FastllmCudaDataHasDenseStrides(first) ||
-        newTokens.dataType != fastllm::DataType::FLOAT16 ||
+        newTokens.dataType != first.dataType ||
         newTokens.dims.size() != 3 ||
         newTokens.dims[0] != (int)caches.size() ||
         !FastllmCudaDataHasDenseStrides(newTokens) ||
@@ -24713,7 +24715,8 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointersWit
     }
     int numTokens =
         tokenMajorInput ? newTokens.dims[1] : newTokens.dims[2];
-    if (numTokenCaches > numTokens) {
+    if (numTokenCaches > numTokens ||
+        (first.dataType == fastllm::BFLOAT16 && numTokens > FASTLLM_CUDA_MTP_FAST_SEQ_MAX)) {
         return false;
     }
     bool validWeightShape =
@@ -24777,6 +24780,20 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointersWit
         !FastllmCudaDataCanShareDevice(first, output)) {
         return false;
     }
+    if (first.dataType == fastllm::BFLOAT16) {
+        using T = __nv_bfloat16;
+        auto table = reinterpret_cast<T **>(liveTable ? liveTable : FastllmCudaStagePointers(pointers));
+        auto launch = [&](auto layout) {
+            FastllmShiftAppendConv1DPerChannelSiluMultiTokenPointerKernel<T **, T, layout.value>
+                <<<(batch * channels + 255) / 256, 256>>>(table, (const T*)newTokens.cudaData,
+                    (const float*)weight.cudaData, bias.dims.empty() ? nullptr : (const float*)bias.cudaData,
+                    (T*)output.cudaData, batch, channels, numTokens,
+                    tokenMajorInput ? newTokens.dims[2] : channels, tokenMajorInputOffset, numTokenCaches);
+        };
+        if (tokenMajorInput) launch(std::true_type{}); else launch(std::false_type{});
+        checkCudaErrors("Error in batched BF16 GDN convolution.", cudaGetLastError());
+        return true;
+    }
     // A short eager sequence can pass its one cache pointer as a launch
     // argument and update the cache in the convolution kernel. Graph pointer
     // scopes keep their refreshable device tables for the snapshot-free path.
@@ -24798,7 +24815,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointersWit
         } else
 #endif
         {
-            FastllmShiftAppendConv1DPerChannelSiluMultiTokenMajorHalfPointerKernel
+            FastllmShiftAppendConv1DPerChannelSiluMultiTokenPointerKernel
                 <<<(channels + 255) / 256, 256>>>(
                     inlinePointers, (const half*)newTokens.cudaData,
                     (const float*)weight.cudaData,
@@ -24921,7 +24938,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointersWit
     } else {
         int blocks = (total + threads - 1) / threads;
         if (tokenMajorInput) {
-            FastllmShiftAppendConv1DPerChannelSiluMultiTokenMajorHalfPointerKernel
+            FastllmShiftAppendConv1DPerChannelSiluMultiTokenPointerKernel
                 <<<blocks, threads>>>(
                     (half**)devicePointers,
                     (const half*)newTokens.cudaData,
@@ -26553,7 +26570,7 @@ void FastllmRecurrentGatedDeltaRule(fastllm::Data &q, fastllm::Data &k, fastllm:
 static bool FastllmLinearAttentionStateTransposeFloat16(fastllm::Data &last_recurrent_state, bool kvToVk) {
     if (last_recurrent_state.isFake ||
         last_recurrent_state.dataDevice != fastllm::DataDevice::CUDA ||
-        last_recurrent_state.dataType != fastllm::DataType::FLOAT16 ||
+        (last_recurrent_state.dataType != fastllm::FLOAT16 && last_recurrent_state.dataType != fastllm::BFLOAT16) ||
         last_recurrent_state.cudaData == nullptr ||
         last_recurrent_state.dims.size() != 4 ||
         last_recurrent_state.dims[0] <= 0 ||
@@ -27353,23 +27370,30 @@ static float *FastllmGdnSequencePrepareScratch(int device, size_t count) {
     return (float*)scratch.data;
 }
 
-template <int TILE_V, bool RESTORE = false, bool PREPARED = false>
+static __device__ __forceinline__ float2 GdnLoadPair(const half *p) {
+    return __half22float2(*reinterpret_cast<const half2 *>(p));
+}
+static __device__ __forceinline__ float2 GdnLoadPair(const __nv_bfloat16 *p) {
+    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(p));
+}
+
+template <int TILE_V, bool RESTORE = false, bool PREPARED = false, typename T = half>
 __device__ __forceinline__ void FastllmGdnWarpSequence(
-    const half *convOutput,
-    const half *ba,
+    const T *convOutput,
+    const T *ba,
     const float *normWeight,
     const float *aLog,
     const float *dtBias,
-    half *last_recurrent_state, half **statePointers,
-    half *core_attn_out,
+    T *last_recurrent_state, T **statePointers,
+    T *core_attn_out,
     int baStride, int seqLen, int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale,
-    half *snap0, half *snap1, half *snap2, half *snap3, half *snap4,
-    half *snap5, half *snap6,
-    half **snapshotPointers, int numSnaps,
-    int batchIndex, int valueTile, int restoreLen, const half *initialState,
+    T *snap0, T *snap1, T *snap2, T *snap3, T *snap4,
+    T *snap5, T *snap6,
+    T **snapshotPointers, int numSnaps,
+    int batchIndex, int valueTile, int restoreLen, const T *initialState,
     const float *preparedQk = nullptr, const float *preparedBa = nullptr,
-    half **outputStates = nullptr, half *singleOutputState = nullptr) {
+    T **outputStates = nullptr, T *singleOutputState = nullptr) {
     int head_idx = blockIdx.x;
     int v_base = valueTile * TILE_V;
     if (head_idx >= numVHeads || v_base >= headVDim) {
@@ -27398,11 +27422,11 @@ __device__ __forceinline__ void FastllmGdnWarpSequence(
         last_recurrent_state = statePointers[batchIndex];
     }
     int stateHeadBase = head_idx * headKDim * headVDim;
-    half *state_row = activeV ?
+    T *state_row = activeV ?
         last_recurrent_state + stateHeadBase + (size_t)v_col * headKDim :
         last_recurrent_state;
 
-    const half *initialRow = RESTORE ?
+    const T *initialRow = RESTORE ?
         initialState + stateHeadBase + (size_t)v_col * headKDim : state_row;
 
     // The batched eager path prepares each Q/K head once instead of repeating
@@ -27428,12 +27452,8 @@ __device__ __forceinline__ void FastllmGdnWarpSequence(
             int qOffset = convBase + qHead * headKDim;
             int kOffset = convBase + numKHeads * headKDim + qHead * headKDim;
             int normTid = tid % 64;
-            const half2 *q_h2 = reinterpret_cast<const half2*>(convOutput + qOffset);
-            const half2 *k_h2 = reinterpret_cast<const half2*>(convOutput + kOffset);
-            half2 qh = q_h2[normTid];
-            half2 kh = k_h2[normTid];
-            float2 qf = __half22float2(qh);
-            float2 kf = __half22float2(kh);
+            float2 qf = GdnLoadPair(convOutput + qOffset + 2 * normTid);
+            float2 kf = GdnLoadPair(convOutput + kOffset + 2 * normTid);
             float q_sum2 = qf.x * qf.x + qf.y * qf.y;
             float k_sum2 = kf.x * kf.x + kf.y * kf.y;
             for (int offset = 16; offset > 0; offset >>= 1) {
@@ -27458,10 +27478,10 @@ __device__ __forceinline__ void FastllmGdnWarpSequence(
             if (lane_id == 0) {
                 scales[token * 2] = rsqrtf(q_val / headKDim + eps);
                 scales[token * 2 + 1] = rsqrtf(k_val / headKDim + eps);
-                const half *baRow = ba +
+                const T *baRow = ba +
                     (size_t)(batchIndex * seqLen + token) * baStride;
-                float bRaw = __half2float(baRow[head_idx]);
-                float aRaw = __half2float(baRow[numVHeads + head_idx]);
+                float bRaw = float(baRow[head_idx]);
+                float aRaw = float(baRow[numVHeads + head_idx]);
                 float gRaw = -__expf(aLog[head_idx]) * softplus_fast(aRaw + dtBias[head_idx]);
                 ba_values[token * 2] = 1.0f / (1.0f + __expf(-bRaw));
                 ba_values[token * 2 + 1] = __expf(gRaw);
@@ -27475,12 +27495,8 @@ __device__ __forceinline__ void FastllmGdnWarpSequence(
             int convBase = (batchIndex * seqLen + token) * qkvDim;
             int qOffset = convBase + qHead * headKDim;
             int kOffset = convBase + numKHeads * headKDim + qHead * headKDim;
-            const half2 *q_h2 = reinterpret_cast<const half2*>(convOutput + qOffset);
-            const half2 *k_h2 = reinterpret_cast<const half2*>(convOutput + kOffset);
-            half2 qh = q_h2[normTid];
-            half2 kh = k_h2[normTid];
-            float2 qf = __half22float2(qh);
-            float2 kf = __half22float2(kh);
+            float2 qf = GdnLoadPair(convOutput + qOffset + 2 * normTid);
+            float2 kf = GdnLoadPair(convOutput + kOffset + 2 * normTid);
             float w0 = __ldg(&normWeight[normTid * 2]);
             float w1 = __ldg(&normWeight[normTid * 2 + 1]);
             int normIndex = token * headKDim + normTid * 2;
@@ -27494,8 +27510,8 @@ __device__ __forceinline__ void FastllmGdnWarpSequence(
 
     if (activeV) {
         // The entry points require headKDim == 128. Preserve the reference
-        // half rounding after every token, including when no snapshot is kept.
-        half stateValues[4];
+        // T rounding after every token, including when no snapshot is kept.
+        T stateValues[4];
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             stateValues[j] = initialRow[lane_id + j * 32];
@@ -27512,9 +27528,9 @@ __device__ __forceinline__ void FastllmGdnWarpSequence(
             for (int j = 0; j < 4; ++j) {
                 q[j] = qToken[lane_id + j * 32]; k[j] = kToken[lane_id + j * 32];
             }
-            float sumQ = fastllm::cuda_gdn::Step128<half, true>(stateValues, q, k,
-                __half2float(convOutput[vOffset + v_col]), gateValues[token * gateTokenStride], gVal, qScale);
-            half *snapBase = nullptr;
+            float sumQ = fastllm::cuda_gdn::Step128<T, true>(stateValues, q, k,
+                float(convOutput[vOffset + v_col]), gateValues[token * gateTokenStride], gVal, qScale);
+            T *snapBase = nullptr;
             if (token < numSnaps && snapshotPointers != nullptr) {
                 snapBase = snapshotPointers[batchIndex * numSnaps + token];
             } else if (token < numSnaps) {
@@ -27529,20 +27545,20 @@ __device__ __forceinline__ void FastllmGdnWarpSequence(
                     default: break;
                 }
             }
-            half *snap_row = snapBase != nullptr ?
+            T *snap_row = snapBase != nullptr ?
                 snapBase + stateHeadBase + (size_t)v_col * headKDim : nullptr;
             if (snap_row != nullptr) {
 #pragma unroll
                 for (int j = 0; j < 4; ++j) snap_row[lane_id + j * 32] = stateValues[j];
             }
             if (!RESTORE && lane_id == 0) {
-                core_attn_out[outBase + v_col] = __float2half_rn(sumQ);
+                core_attn_out[outBase + v_col] = T(sumQ);
             }
         }
         // Verification can keep its original state intact and write the final
         // state to a second owned buffer. No preliminary matrix copy is needed.
-        half *finalState = outputStates != nullptr ? outputStates[batchIndex] : singleOutputState;
-        half *finalRow = finalState != nullptr ?
+        T *finalState = outputStates != nullptr ? outputStates[batchIndex] : singleOutputState;
+        T *finalRow = finalState != nullptr ?
             finalState + stateHeadBase + (size_t)v_col * headKDim : state_row;
 #pragma unroll
         for (int j = 0; j < 4; j++) {
@@ -27569,11 +27585,27 @@ __global__ void FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedHalfWa
     const float *preparedQk = nullptr, const float *preparedBa = nullptr,
     half **outputStates = nullptr, half *singleOutputState = nullptr) {
     int b = blockIdx.z;
-    FastllmGdnWarpSequence<TILE_V, RESTORE, PREPARED>(convOutput, ba, normWeight, aLog, dtBias,
+    FastllmGdnWarpSequence<TILE_V, RESTORE, PREPARED, half>(convOutput, ba, normWeight, aLog, dtBias,
         last_recurrent_state, statePointers, core_attn_out, baStride, seqLen, numKHeads, numVHeads,
         headKDim, headVDim, eps, qScale, snap0, snap1, snap2, snap3, snap4, snap5, snap6,
         snapshotPointers, numSnaps, b, blockIdx.y, RESTORE ? (int)(size_t)prefixLengths[b] : seqLen,
         RESTORE ? initialStates[b] : nullptr, preparedQk, preparedBa, outputStates, singleOutputState);
+}
+
+// BF16 verify and rejection recovery use the same recurrence and per-token rounding.
+template<bool restore>
+static __global__ void GdnBf16Sequence(const __nv_bfloat16 *conv, const __nv_bfloat16 *ba,
+        const float *norm, const float *aLog, const float *bias, __nv_bfloat16 *singleState,
+        void **states, __nv_bfloat16 *output, int steps, int keyHeads, int valueHeads, int valueDim,
+        float eps, float qScale, void **snapshots, int numSnapshots, void **lengths,
+        void **initial, void **destinations, __nv_bfloat16 *singleDestination) {
+    using T = __nv_bfloat16;
+    const int b = blockIdx.z;
+    FastllmGdnWarpSequence<16, restore, false, T>(conv, ba, norm, aLog, bias,
+        singleState, (T**)states, output, 2 * valueHeads, steps, keyHeads, valueHeads, 128, valueDim,
+        eps, qScale, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        (T**)snapshots, numSnapshots, b, blockIdx.y, restore ? int(uintptr_t(lengths[b])) : steps,
+        restore ? (const T*)initial[b] : nullptr, nullptr, nullptr, (T**)destinations, singleDestination);
 }
 
 static __device__ __forceinline__ void RestoreConvElement(half *dest, const half *initial,
@@ -27601,7 +27633,7 @@ static __global__ void RestoreGdnGroup(FastllmDFlashRestoreGroup group) {
             RestoreConvElement((half*)r.key, (const half*)r.initialKey, (const half*)r.input, r.inputStride, r.accepted, i);
         return;
     }
-    FastllmGdnWarpSequence<16, true>((const half*)r.conv, (const half*)r.ba, r.norm, r.aLog, r.dtBias,
+    FastllmGdnWarpSequence<16, true, false, half>((const half*)r.conv, (const half*)r.ba, r.norm, r.aLog, r.dtBias,
         (half*)r.value, nullptr, nullptr, 2 * r.valueHeads, r.seqLen, r.keyHeads, r.valueHeads, 128,
         r.headVDim, r.eps, 0.f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
         0, blockIdx.y - 1, r.accepted, (const half*)r.initialValue);
@@ -27740,14 +27772,15 @@ bool FastllmCudaQueueDFlashRestore(
             data->cudaData != nullptr && FastllmCudaDataHasDenseStrides(*data) &&
             FastllmCudaResolveDataDeviceId(*data, owner, capturing) && owner == device;
     };
+    if (conv.dataType != fastllm::FLOAT16 && conv.dataType != fastllm::BFLOAT16) return false;
     for (auto *data : {&input, &conv, &ba})
-        if (!valid(data, fastllm::DataType::FLOAT16)) return false;
+        if (!valid(data, conv.dataType)) return false;
     for (auto *data : {&norm, &aLog, &dtBias})
         if (!valid(data, fastllm::DataType::FLOAT32)) return false;
     const bool prepareTiles = batch >= 4 && headVDim == 128 && !capturing;
     // When several layers fit in a descriptor packet, batch the rejected
     // requests across layers. Dense large batches use the per-layer grid.
-    const bool grouped = group && !capturing && (!prepareTiles ||
+    const bool grouped = conv.dataType == fastllm::FLOAT16 && group && !capturing && (!prepareTiles ||
         std::count_if(prefixLengths.begin(), prefixLengths.end(), [seqLen](int n) { return n < seqLen; })
         <= group->capacity / 2);
     std::vector<void*> pointers(grouped ? 0 : batch * 5);
@@ -27760,7 +27793,7 @@ bool FastllmCudaQueueDFlashRestore(
         fastllm::Data *row[] = {values[b], initialValues[b], keys[b], initialKeys[b]};
         for (int slot = 0; slot < 4; ++slot) {
             const auto *state = row[slot];
-            if (!state || state->multiDeviceData || state->dataType != fastllm::FLOAT16 ||
+            if (!state || state->multiDeviceData || state->dataType != conv.dataType ||
                 !state->cudaData || state->dims != (slot < 2 ? valueShape : keyShape) ||
                 (slot < 2 && !state->isLinearAttentionTransposed) ||
                 !FastllmCudaDataHasDenseStrides(*state)) return false;
@@ -27817,6 +27850,15 @@ bool FastllmCudaQueueDFlashRestore(
     FastllmDFlashRestoreConvPrefixesKernel<<<convGrid, 256>>>(
         devicePointers, (const half*)input.cudaData, batch, seqLen,
         channels, input.dims[2]);
+    if (conv.dataType == fastllm::BFLOAT16) {
+        GdnBf16Sequence<true><<<dim3(valueHeads, (headVDim + 15) / 16, batch), 512,
+            seqLen * (2 * 128 + 8) * sizeof(float)>>>((const __nv_bfloat16*)conv.cudaData,
+            (const __nv_bfloat16*)ba.cudaData, (const float*)norm.cudaData, (const float*)aLog.cudaData,
+            (const float*)dtBias.cudaData, nullptr, devicePointers, nullptr, seqLen, keyHeads, valueHeads,
+            headVDim, eps, 0.0f, nullptr, 0, devicePointers + 4 * batch, devicePointers + batch, nullptr, nullptr);
+        checkCudaErrors("Error restoring BF16 GDN prefixes.", cudaGetLastError());
+        return true;
+    }
     // All tiles of a head consume the same keys and decay. Prepare them once
     // on the worker stream and reuse the verification recurrence's FP16 steps.
     if (prepareTiles) {
@@ -28500,12 +28542,12 @@ bool FastllmCudaGdnVerifyBatchWithGate(
     int batch = (int)lastRecurrentStates.size();
     if (!FastllmCudaResolveDataDeviceId(first, device) ||
         FastllmCudaGetDevice() != device ||
-        convOutput.dataType != fastllm::DataType::FLOAT16 ||
-        ba.dataType != fastllm::DataType::FLOAT16 ||
+        convOutput.dataType != first.dataType ||
+        ba.dataType != first.dataType ||
         normWeight.dataType != fastllm::DataType::FLOAT32 ||
         aLog.dataType != fastllm::DataType::FLOAT32 ||
         dtBias.dataType != fastllm::DataType::FLOAT32 ||
-        first.dataType != fastllm::DataType::FLOAT16 ||
+        (first.dataType != fastllm::FLOAT16 && first.dataType != fastllm::BFLOAT16) ||
         !first.isLinearAttentionTransposed ||
         convOutput.dims.size() != 3 || convOutput.dims[0] != batch ||
         ba.dims.size() != 3 || ba.dims[0] != batch ||
@@ -28621,6 +28663,17 @@ bool FastllmCudaGdnVerifyBatchWithGate(
         !FastllmCudaDataHasDenseStrides(coreAttnOut) ||
         !FastllmCudaDataCanShareDevice(first, coreAttnOut)) {
         return false;
+    }
+    if (first.dataType == fastllm::BFLOAT16) {
+        GdnBf16Sequence<false><<<dim3(numVHeads, (headVDim + 15) / 16, batch), 512,
+            seqLen * (2 * 128 + 8) * sizeof(float)>>>((const __nv_bfloat16*)convOutput.cudaData,
+            (const __nv_bfloat16*)ba.cudaData, (const float*)normWeight.cudaData, (const float*)aLog.cudaData,
+            (const float*)dtBias.cudaData, (__nv_bfloat16*)singleInputState, devicePointers,
+            (__nv_bfloat16*)coreAttnOut.cudaData, seqLen, numKHeads, numVHeads, headVDim, eps, qScale,
+            (void**)snapshotPointers, numTokenStates, nullptr, nullptr, (void**)outputPointers,
+            (__nv_bfloat16*)singleOutputState);
+        checkCudaErrors("Error in batched BF16 GDN verification.", cudaGetLastError());
+        return true;
     }
     static const bool prepareEnabled = []() {
         const char *value = std::getenv("FASTLLM_CUDA_GDN_SEQUENCE_PREPARE");

@@ -10802,7 +10802,6 @@ namespace fastllm {
 #else
         return draftsPerStep > 0 &&
                HasMtpWeights() &&
-               ResolveQwen35ThreadTpComputeType(this->dataType) == DataType::FLOAT16 &&
                head_k_dim == 128 && head_v_dim > 0 &&
                num_k_heads > 0 && num_v_heads > 0 &&
                num_v_heads % num_k_heads == 0 &&
@@ -15494,7 +15493,7 @@ namespace fastllm {
                         speculativeLinearStateCaptureSlots > 0;
                     Data &verifyBa = packedVerifyBa ? gdnMerged : baMerged;
                     const int baOffset = packedVerifyBa ? localQkvDim + localVd : 0;
-                    if (keepCombinedBaForSmallDecode &&
+                    if (keepCombinedBaForSmallDecode && computeType == DataType::FLOAT16 &&
                         convOutputForRecurrent->dims.size() >= 3 &&
                         convOutputForRecurrent->dims[0] == 1 &&
                         convOutputForRecurrent->dims[1] == seqlen &&
@@ -15589,7 +15588,7 @@ namespace fastllm {
                 } else if (canTryTwoTokenLinearDecode) {
                     bool fusedTwoTokenDecode = false;
                     bool fusedConvBaTwoTokenDecode = false;
-                    if (keepCombinedBaForTwoToken && !baMerged.dims.empty() &&
+                    if (keepCombinedBaForTwoToken && computeType == DataType::FLOAT16 && !baMerged.dims.empty() &&
                         convOutputForRecurrent->dims.size() >= 3 &&
                         convOutputForRecurrent->dims[0] == 1 &&
                         convOutputForRecurrent->dims[1] == 2 &&
@@ -21701,6 +21700,7 @@ namespace fastllm {
         (void)keptInputLens;
         return false;
 #else
+        const DataType stateType = ResolveQwen35ThreadTpComputeType(this->dataType);
         const int batch = (int)contexts.size();
         if (!useGPUForward || batch < 1 ||
             (int)seqLens.size() != batch ||
@@ -22147,8 +22147,8 @@ namespace fastllm {
                             (useLinearReplay && (localKey->cacheUid == LLONG_MIN || localValue->cacheUid == LLONG_MIN)) ||
                             localKey->dataDevice != DataDevice::CUDA ||
                             localValue->dataDevice != DataDevice::CUDA ||
-                            localKey->dataType != DataType::FLOAT16 ||
-                            localValue->dataType != DataType::FLOAT16 ||
+                            localKey->dataType != stateType ||
+                            localValue->dataType != stateType ||
                             localKey->cudaData == nullptr ||
                             localValue->cudaData == nullptr ||
                             localKey->dims.size() != 3 || localKey->dims[0] != 1 ||
@@ -23225,6 +23225,7 @@ namespace fastllm {
         int pagesLimit = 0;
         int pageLen = fastllm::GetPageLen();
 
+        const DataType stateType = ResolveQwen35ThreadTpComputeType(model->dataType);
         const bool schedulerUsesDFlash = model->HasDFlashWeights();
         const int mtpDraftsPerStep = schedulerUsesDFlash ?
             model->DFlashDraftsPerStep() : Qwen35MtpDraftsPerStep();
@@ -23378,6 +23379,8 @@ namespace fastllm {
         };
 
         auto canBudgetForTpInplace = [&](ResponseContext *ctx, int decodeTokens) {
+            // A single BF16 request outside native verify still uses a private paged cache.
+            if (stateType == DataType::BFLOAT16 && !nativeVerifyGraph) return false;
             if (ctx == nullptr || decodeTokens < 2 ||
                 decodeTokens > QWEN35_MTP_FAST_SEQ_MAX ||
                 (int)ctx->pastKeyValues.size() < model->block_cnt) {
@@ -23495,7 +23498,7 @@ namespace fastllm {
                         }
                         continue;
                     }
-                    // TP validation converts a dense FP16 KV state to VK
+                    // TP validation converts a dense 16-bit KV state to VK
                     // layout before running in place. Prefill/prefix restore
                     // may leave it untransposed; requiring VK here budgets an
                     // unnecessary COW page and repeatedly rebuilds a full pool.
@@ -23505,8 +23508,8 @@ namespace fastllm {
                         localValue->dataDevice != DataDevice::CUDA ||
                         localKey->dataDeviceIds != std::vector<int>({device}) ||
                         localValue->dataDeviceIds != std::vector<int>({device}) ||
-                        localKey->dataType != DataType::FLOAT16 ||
-                        localValue->dataType != DataType::FLOAT16 ||
+                        localKey->dataType != stateType ||
+                        localValue->dataType != stateType ||
                         localKey->cudaData == nullptr || localValue->cudaData == nullptr ||
                         localKey->dims.size() != 3 || localKey->dims[0] != 1 ||
                         localKey->dims[1] <= 0 || localKey->dims[2] != 4 ||
