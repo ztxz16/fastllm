@@ -51,7 +51,55 @@ namespace {
         const int i = threadIdx.x;
         if (i < count) *tile.entries[i].destination = tile.entries[i].value;
     }
+    __global__ __launch_bounds__(256)
+    void Qwen4EmbedRepeatBf16ToFp32Kernel(
+            const int32_t * __restrict__ tokenIds,
+            const uint16_t * __restrict__ embedTable,
+            float * __restrict__ outHidden,
+            int hiddenDim, int hcCount, int vocabSize) {
+        const int row = blockIdx.x;
+        const int tok = tokenIds[row];
+        const bool valid = tok >= 0 && tok < vocabSize;
+        const uint16_t *src = valid ? (embedTable + (size_t)tok * hiddenDim) : nullptr;
+        float *rowOut = outHidden + (size_t)row * hcCount * hiddenDim;
+        if ((hiddenDim & 3) == 0 && (reinterpret_cast<uintptr_t>(embedTable) & 7) == 0 &&
+            (reinterpret_cast<uintptr_t>(outHidden) & 15) == 0) {
+            for (int d = threadIdx.x * 4; d < hiddenDim; d += blockDim.x * 4) {
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (src) {
+                    const uint2 raw = *reinterpret_cast<const uint2 *>(src + d);
+                    const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+                    const float2 f0 = __bfloat1622float2(b2[0]);
+                    const float2 f1 = __bfloat1622float2(b2[1]);
+                    v = make_float4(f0.x, f0.y, f1.x, f1.y);
+                }
+                for (int g = 0; g < hcCount; ++g) {
+                    *reinterpret_cast<float4 *>(rowOut + (size_t)g * hiddenDim + d) = v;
+                }
+            }
+        } else {
+            for (int d = threadIdx.x; d < hiddenDim; d += blockDim.x) {
+                float v = 0.0f;
+                if (src) {
+                    const __nv_bfloat16 b = *reinterpret_cast<const __nv_bfloat16 *>(src + d);
+                    v = __bfloat162float(b);
+                }
+                for (int g = 0; g < hcCount; ++g) {
+                    rowOut[(size_t)g * hiddenDim + d] = v;
+                }
+            }
+        }
+    }
 }
+
+bool fastllm::qwen4::RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups) {
+    const int rows = ids.Count(0), hiddenDim = table.dims[1];
+    Qwen4EmbedRepeatBf16ToFp32Kernel<<<rows, 256, 0, cudaStreamPerThread>>>(
+        static_cast<const int32_t *>(ids.cudaData), static_cast<const uint16_t *>(table.cudaData),
+        static_cast<float *>(hidden.cudaData), hiddenDim, groups, table.dims[0]);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 
 bool FastllmCudaDecodeFp8Lookup(const uint8_t *input, float *output, int count, const float *lookup) {
     if (!input || !output || count <= 0 || !lookup) return false;

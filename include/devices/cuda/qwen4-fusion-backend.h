@@ -2,6 +2,7 @@
 #include "fastllm.h"
 
 namespace fastllm::qwen4 {
+bool RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups);
 // Choose the graph input representation before allocating stable metadata.
 bool PreferIndexedQsaDecode(size_t requests, int headDim, int64_t selectedWidth);
 inline bool SupportsSingleProjectedMix(const Data &up, int groups) {

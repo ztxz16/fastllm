@@ -195,7 +195,7 @@ namespace fastllm {
         bool PrepareBatchGraph(std::shared_ptr<BatchGraph> &graph,
             const std::vector<ForwardState*> &frames,
             const std::vector<BatchedRequest*> &drafts, const std::vector<Data*> &hidden,
-            int firstLayer = 0, int endLayer = -1, const Data *packedHidden = nullptr);
+            int firstLayer = 0, int endLayer = -1, const Data *packedHidden = nullptr, bool embedTokens = false);
         void SampleIndependentTpBatch(BatchGraph &graph, const std::vector<ForwardState*> &frames);
         void FinishBatchGraph(BatchGraph &graph, const std::vector<ForwardState*> &frames,
                               const std::vector<BatchedRequest*> &drafts);

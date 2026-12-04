@@ -474,9 +474,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     Data hidden[2], carriedInput, carriedInjection, finalHidden, logits;
     bool packedEmbedding = false;
 #ifdef USE_CUDA
+    BatchGraph::DecodeEmbedding decodeEmbedding;
+    packedEmbedding = decodeEmbedding.Prepare(*this, frames);
     // Keep one contiguous CUDA residual from token lookup through graph staging.
     // Individual frames still own KV reservation, PLE history and prefix state.
-    if (frames.size() > 1 && executionMode == ExecutionMode::Gpu && GetCudaEmbedding() &&
+    if (!packedEmbedding && frames.size() > 1 && executionMode == ExecutionMode::Gpu && GetCudaEmbedding() &&
         !Qwen4TensorDumpDirectory() && !GetLowMemMode() && Qwen4CudaOnlyDeviceMap(deviceMap) &&
         std::all_of(frames.begin(), frames.end(), [](auto *frame) {
             const auto &f = *frame->work;
@@ -513,7 +515,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     if (!packedEmbedding) Qwen4BatchPack(initial, hidden[0]);
     HybridMoeDecodeGroup expertSteps;
 #ifdef USE_CUDA
-    const bool independentDecode = frames.size() > 1 && rows == int(frames.size()) &&
+    const bool independentDecode = !frames.empty() && rows == int(frames.size()) &&
         std::all_of(frames.begin(), frames.end(), [](auto *frame) {
             return frame->work->inputIds.dims[1] == 1 && !frame->work->verificationCapture;
         });
@@ -539,11 +541,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         Data *stageInput = &hidden[0];
 #ifdef USE_CUDA
         // Executor placement and CUDA's current device are separate state.
-        const bool cudaStage = placement.empty() ? hidden[0].dataDevice == CUDA
+        const bool cudaStage = placement.empty() ? (decodeEmbedding.weight || hidden[0].dataDevice == CUDA)
             : placement == "cuda" || placement.rfind("cuda:", 0) == 0;
         const int stageDevice = placement.rfind("cuda:", 0) == 0
             ? std::stoi(placement.substr(5)) : FastllmCudaGetDevice();
-        if (cudaStage && (hidden[0].dataDevice != CUDA ||
+        if (!decodeEmbedding.weight && cudaStage && (hidden[0].dataDevice != CUDA ||
             hidden[0].dataDeviceIds != std::vector<int>{stageDevice})) {
             if (hidden[0].dataDevice == CUDA && !hidden[0].dataDeviceIds.empty()) {
                 FastllmCudaSetDevice(hidden[0].dataDeviceIds.front());
@@ -560,20 +562,27 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #endif
         std::vector<Data> parts(frames.size());
         initial.clear();
+#ifdef USE_CUDA
+        if (decodeEmbedding.weight) {
+            for (auto *frame : frames) initial.push_back(frame->work->hiddenStates);
+        } else
+#endif
         for (size_t i = 0; i < frames.size(); ++i) {
             Qwen4BatchView(parts[i], *stageInput, starts[i], frames[i]->work->inputIds.dims[1]);
             initial.push_back(&parts[i]);
         }
 #ifdef USE_CUDA
         auto &ownedGraph = frames.front()->work->requestState->batchState->Select(-1 - firstLayer, graphKey, maxBatch);
-        BatchGraph *graph = PrepareBatchGraph(ownedGraph, frames, {}, initial, firstLayer, endLayer, stageInput)
+        BatchGraph *graph = PrepareBatchGraph(ownedGraph, frames, {}, initial, firstLayer, endLayer, stageInput, decodeEmbedding.weight != nullptr)
             ? ownedGraph.get() : nullptr;
         if (threadTpRank >= 0) {
             if (!ThreadTpAllTrue(graph != nullptr)) graph = nullptr;
             if (graph && !ThreadTpAllTrue(!graph->changed) && !graph->changed) graph->Reset();
         }
+        decodeEmbedding.Stage(graph, hidden[0], hcCount);
         if (graph && pleLayer >= firstLayer && pleLayer < endLayer &&
-            !(independentDecode && threadTpRank == 0 && graph->ConsumeSampledPLE(frames, eosToken))) {
+            !(independentDecode && threadTpRank <= 0 && (graph->ConsumeSampledPLE(frames, eosToken) ||
+                (decodeEmbedding.weight && graph->PrepareCurrentPle(*this, frames))))) {
             std::vector<float> pleRows;
             if (independentDecode && threadTpRank <= 0) pleRows.reserve(size_t(rows) * pleEmbedDim);
             for (size_t i = 0; i < frames.size(); ++i) {
@@ -613,12 +622,12 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             hidden[0].CopyFrom(*stageInput);
         }
 #ifdef USE_CUDA
-    if (graph && graph->complete) {
+    if (graph && graph->CanReplay()) {
         for (int layer = firstLayer; layer < endLayer; ++layer) {
             auto &table = weights[layer];
             if (expertSteps.Begin(graph->device, table.data(), table.size(), num_experts_per_tok)) break;
         }
-        AssertInFastLLM(graph->complete.Launch(), "Qwen cross-request target graph replay failed");
+        AssertInFastLLM(graph->Replay(), "Qwen cross-request target graph replay failed");
     } else
 #endif
     {
@@ -645,6 +654,12 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
 #endif
     }
+    // A resident single GPU owns every operation. Expert mailboxes and TP keep
+    // their existing graph segments and collective ordering.
+#ifdef USE_CUDA
+    const bool flatWholeGraph = graph && decodeEmbedding.weight;
+#endif
+    auto runLayers = [&] {
     for (int layer = firstLayer; layer < endLayer; ++layer) {
         ApplyDeviceMap(deviceMap, layer + 1, block_cnt);
         Data localInput, localInjection, localOutput;
@@ -745,7 +760,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #endif
         };
 #ifdef USE_CUDA
-        if (graph) graph->Dense(layer*3, dense); else
+        if (graph && !flatWholeGraph) graph->Dense(layer*3, dense); else
 #endif
         dense();
         current = 1 - current;
@@ -757,7 +772,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         // One route and expert invocation for every request segment. Cache
         // admission, dynamic routing and NUMA small-batch dispatch see all rows.
 #ifdef USE_CUDA
-        if (graph) graph->Experts(*this, layer*3+1, targetMoePlans[layer], graph->layers[layer],
+        if (graph && flatWholeGraph) {
+            RunMoE(targetMoePlans[layer], mlpInput, mlpOutput);
+        } else if (graph) graph->Experts(*this, layer*3+1, targetMoePlans[layer], graph->layers[layer],
             frames.front()->work->requestState->batchState->experts[layer]); else
 #endif
         RunMoE(layer, mlpInput, mlpOutput, true, nullptr, nullptr, {},
@@ -793,7 +810,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
         };
 #ifdef USE_CUDA
-        if (graph) graph->Dense(layer*3+2, tail); else
+        if (graph && !flatWholeGraph) graph->Dense(layer*3+2, tail); else
 #endif
         tail();
         current = 1 - current;
@@ -805,19 +822,40 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #else
         Data &headInput = finalHidden, &output = logits;
 #endif
-        Data projected;
-        Linear(headInput, weight["lm_head.weight"], Data(), projected);
-        ToDataType(projected, output, FLOAT32);
+        if (headInput.dataType == FLOAT32 && weight["lm_head.weight"].dataType == FLOAT16) {
+            Linear(headInput, weight["lm_head.weight"], Data(), output);
+        } else {
+            Data projected;
+            Linear(headInput, weight["lm_head.weight"], Data(), projected);
+            ToDataType(projected, output, FLOAT32);
+        }
     };
 #ifdef USE_CUDA
-    if (graph) {
+    if (graph && !flatWholeGraph) {
         if (endLayer == block_cnt) graph->Dense(block_cnt*3, head);
-        const bool verifying = std::any_of(frames.begin(), frames.end(),
-            [](const ForwardState *frame) { return frame->work->verificationCapture != nullptr; });
-        graph->Seal(verifying ? "verify" : "decode", rows);
     } else
 #endif
     if (endLayer == block_cnt) head();
+    };
+#ifdef USE_CUDA
+    if (flatWholeGraph) {
+        graph->PrepareCandidates(frames, weight["lm_head.weight"].dims.front());
+        graph->Dense(0, [&] {
+            AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
+                *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
+            runLayers();
+            graph->CollectCandidates();
+        });
+    } else
+#endif
+    runLayers();
+#ifdef USE_CUDA
+    if (graph) {
+        const bool verifying = std::any_of(frames.begin(), frames.end(),
+            [](const ForwardState *frame) { return frame->work->verificationCapture != nullptr; });
+        graph->Seal(verifying ? "verify" : "decode", rows, flatWholeGraph);
+    }
+#endif
     }
 #ifdef USE_CUDA
     if (graph) {
@@ -842,11 +880,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #ifdef USE_CUDA
     auto *graph = lastGraph;
     if (publishKv) publishKv();
-    if (graph && independentDecode && threadTpOwner && graph->complete)
+    if (graph && independentDecode && (graph->residentExec || (threadTpOwner && graph->complete)))
         graph->StageNextInputs(frames, indexerBudget, indexerCompressRatio);
     if (graph && independentDecode && threadTpOwner) {
         SampleIndependentTpBatch(*graph, frames);
         graph->StageSampledPLE(*this, frames);
+    } else if (graph && independentDecode && frames.size() == 1) {
+        graph->SampleCandidates(*frames.front()->work);
     }
 #endif
     std::vector<std::vector<int>> results;

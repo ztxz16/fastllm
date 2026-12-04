@@ -1,7 +1,7 @@
 #ifdef USE_CUDA
 bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         const std::vector<ForwardState*> &frames, const std::vector<BatchedRequest*> &drafts,
-        const std::vector<Data*> &hidden, int firstLayer, int endLayer, const Data *packedHidden) {
+        const std::vector<Data*> &hidden, int firstLayer, int endLayer, const Data *packedHidden, bool embedTokens) {
     if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState ||
         (threadTpRank >= 0 && (!drafts.empty() || executionMode != ExecutionMode::Gpu)) ||
         kvMemConfig.enabled || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
@@ -29,7 +29,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         const auto &part = *hidden[i];
         if (part.dataDevice != CUDA || part.dims.size() != 3 || part.dims[0] != 1 ||
             part.dims[1] <= 0 || part.dims.back() != hidden.front()->dims.back() ||
-            part.dataType != hidden.front()->dataType || !part.cudaData ||
+            part.dataType != hidden.front()->dataType || (!embedTokens && !part.cudaData) ||
             (!part.dataDeviceIds.empty() && part.dataDeviceIds != std::vector<int>{device})) return false;
         if (!draft && !frames[i]->work->qsaDeviceCompatibleMask) return false;
         const int previous = draft ? drafts[i]->state->mtpState->key.dims[1] : frames[i]->work->qsaPreviousLength;
@@ -43,7 +43,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     }
     // One graph-stable packet contains each independent row's position and
     // live paging parameters. Views can be reused as page boundaries change.
-    const bool packedDecode = !draft && count > 1 &&
+    const bool packedDecode = !draft && (count > 1 || embedTokens) &&
         std::all_of(frames.begin(), frames.end(), [](auto *frame) {
             const auto &f = *frame->work;
             return !f.verificationCapture && f.inputIds.dims[1] == 1 &&
@@ -58,7 +58,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     }
     g.device = device; g.recorder.device = device;
     g.firstLayer = firstLayer; g.endLayer = endLayer;
-    std::vector<uint64_t> signature{uint64_t(device), uint64_t(count), uint64_t(draft), uint64_t(firstLayer), uint64_t(endLayer)};
+    std::vector<uint64_t> signature{uint64_t(device), uint64_t(count), uint64_t(draft), uint64_t(firstLayer), uint64_t(endLayer), uint64_t(embedTokens)};
     auto address = [&](const void *p) { signature.push_back(uint64_t(uintptr_t(p))); };
     constexpr int packetWords = BatchGraph::packetWords;
     std::vector<int32_t> packets;
@@ -94,7 +94,9 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         // Keep the original sparse implementation for batches that start long.
         // A graph captured for short or mixed contexts keeps its paging plan
         // as its last short request crosses the selection budget.
-        bool pagedDecode = !draft && !capture && a.rows == 1 &&
+        const bool indexedDecode = embedTokens && qwen4::PreferIndexedQsaDecode(
+            count, head_dim, int64_t(indexerBudget) + indexerCompressRatio - 1);
+        bool pagedDecode = !draft && !capture && a.rows == 1 && !indexedDecode &&
             (hasShortContext || graph.decodeMeta.Count(0) == pagedWords) &&
             executionMode == ExecutionMode::Gpu &&
             FastllmCudaFlashInferSupported();
@@ -220,6 +222,10 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     }
     AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(g.hidden, hidden.front()->dataType,
         {1, totalRows, hidden.front()->dims.back()}, device), "Qwen batch hidden staging failed");
+    if (embedTokens) {
+        g.tokenUpload.device = device;
+        return Qwen4PrepareDecodeGraphWorkspace(g.tokenUpload.storage, INT32, {totalRows}, device);
+    }
     if (packedHidden && !draft && packedHidden->dims == g.hidden.dims) {
         return FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
             g.hidden.cudaData, packedHidden->cudaData, g.hidden.GetBytes());
