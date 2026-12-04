@@ -2323,7 +2323,7 @@ void NaiveN05FlashModel::PrepareDraftSamplingMemory(int count, int steps, int vo
             // Reserve before sizing KV, so growing a live verify batch never
             // replaces both full-vocabulary arrays on the sampler stream.
             const int ownerLimit = WindowRequestsPerGroup(rows, draftTP->devices.size());
-            if (!FastllmMtpUsesSmallRejection(ownerLimit, steps, vocab))
+            if (ownerLimit >= 1)
                 FastllmCudaMtpReserveRelay(storage->acceptTicket, ownerLimit, steps, vocab);
         }
     }
@@ -3081,7 +3081,7 @@ void NaiveN05FlashModel::PrepareDraftAcceptanceLocal(const std::vector<DraftRoun
         const int drafts = entry.first.second, rows = drafts + 1, count = entry.second.size();
         // Collective graphs reload KV pointers from the binding table on each replay.
         bool masked = !greedy && rank >= 0 && rounds[entry.second.front()]->feature.data &&
-            !FastllmMtpUsesSmallRejection(count, drafts, vocab) && draftContextStorage &&
+            count >= 1 && draftContextStorage &&
             (rounds[entry.second.front()]->collectiveDynamicKV || CanSlideDraftKV());
         // Launch the two shape-only projections while the host packs sampling
         // parameters and checks where each accepted prefix may be appended.
@@ -3985,11 +3985,17 @@ void NaiveN05FlashModel::AcceptSubmittedDraftBatch(SubmittedDraftBatch &state) {
 #ifdef USE_CUDA
     // The sampler checks the entire local group before submitting its commit graph.
     if (fullBatch && capture.packedRows.size() == rounds.size()) {
+        int minOwnerRows = INT_MAX;
+        for (size_t i = 0; i < rounds.size(); ++i) {
+            const auto &f = capture.packedRows[i];
+            if (f.targetCommit && f.targetRows > 0) minOwnerRows = std::min(minOwnerRows, f.targetRows);
+        }
+        const bool allOwnersBatched = minOwnerRows >= 1 && minOwnerRows != INT_MAX;
         for (size_t i = 0; i < rounds.size(); ++i) {
             const auto &feature = capture.packedRows[i];
             auto &r = *rounds[i];
             if (!r.greedy && r.samplingRank >= 0 && r.samplingRank == r.context.deviceRank &&
-                feature.data && ((feature.targetCommit && feature.targetRows > kFastllmMtpSmallRejectionMaxBatch) ||
+                feature.data && ((feature.targetCommit && (allOwnersBatched || feature.targetRows > kFastllmMtpSmallRejectionMaxBatch)) ||
                     (verifiedResultConsumer && !feature.targetCommit)) &&
                 r.oldLength == r.context.committed && feature.device == tpDevices.at(r.samplingRank)) {
                 r.feature = feature;

@@ -171,6 +171,10 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
     std::vector<std::unique_ptr<ResponseContext>> contexts;
     std::vector<std::shared_ptr<TPDecodeState::Storage>> storage;
     NaiveN05PrefixCacheTestAccess() {
+        const std::vector<int> verifyBucketsAbove16 = {
+            18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48,
+            56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 256, 512, 1024, 2048, 4096, 8192
+        };
         for (int groups : {1, 2, 4, 8}) {
             attentionDP = groups;
             for (int requests : {1, 17, 73, 75, 77, 513, 769, 1024, 1025, 1536, 2048, 2049, 3072, 4097}) {
@@ -185,11 +189,13 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
                 draftEnabled = true;
                 const int window = std::min(requests, peak + (peak + 3) / 4);
                 const auto verify = LocalServingGraphBuckets(requests);
-                const auto base = SpeculativeGraphBuckets(window);
                 for (int live = 1; live <= window; ++live) {
-                    const int expected = NaiveAllSpeculativeGraphBatches() ? live :
-                        groups > 1 && window >= 48 && live > 32 && live <= 48
-                        ? 48 : *std::lower_bound(base.begin(), base.end(), live);
+                    int expected = live;
+                    if (live > 16 && !NaiveAllSpeculativeGraphBatches()) {
+                        const auto next = std::lower_bound(verifyBucketsAbove16.begin(), verifyBucketsAbove16.end(), live);
+                        Check(next != verifyBucketsAbove16.end(), "missing expected verification bucket");
+                        expected = std::min(*next, window);
+                    }
                     Check(DecodeGraphBatch::Select(live, verify).graphRows == expected,
                           "verification graph selected the wrong owner batch size");
                 }

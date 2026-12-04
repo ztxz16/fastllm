@@ -30,9 +30,10 @@ namespace fastllm {
     inline int NaiveSpeculativeGraphBucket(int count, int limit) {
         if (NaiveAllSpeculativeGraphBatches()) return std::max(1, count);
         int64_t bucket = 1;
-        if (count > 48 && count <= 128) bucket = ((count + 7) / 8) * 8;
-        else if (count > 32 && count <= 48) bucket = 48;
-        else if (count > 16 && count <= 24) bucket = 24;
+        if (count <= 16) bucket = std::max(1, count);
+        else if (count <= 32) bucket = ((count + 1) / 2) * 2;
+        else if (count <= 48) bucket = ((count + 3) / 4) * 4;
+        else if (count <= 128) bucket = ((count + 7) / 8) * 8;
         else while (bucket < count) bucket *= 2;
         return std::max(count, int(std::min<int64_t>(bucket, limit)));
     }
