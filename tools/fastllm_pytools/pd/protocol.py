@@ -74,14 +74,23 @@ class Identity:
 
 @dataclass(frozen=True)
 class Layout:
-    model: str
-    layers: int
-    kv_heads: int
-    head_dim: int
-    dtype: str
-    tp_size: int
-    storage: str
-    page_size: int
+    """/**
+     * 描述一个执行副本的 KV 逻辑形状、数据类型及物理存储方式。
+     * 本端副本按模型配置与执行后端生成，随 Manifest 交给对端做兼容性校验和映射。
+     * 每层 K、V 的逻辑形状均为 [Token 数, kv_heads, head_dim]；头数是全模型范围，
+     * 各 rank 实际持有的头区间由 Region 描述，TP 大小不包含其他 DP 副本。
+     * 两端模型、层数、KV 头数、头维度与类型必须一致；TP 大小、连续/分页布局可以不同。
+     * frozen=True 固定本次布局描述；对象不分配或持有 KV 内存，非法配置在构造时拒绝。
+     */"""
+
+    model: str  # 部署的模型标识，由执行副本提供，用于拒绝不同模型之间的 KV 交接。
+    layers: int  # 模型总层数，范围 1～4096；Region.layer 使用从 0 开始的层编号。
+    kv_heads: int  # 每层全局 KV 头数，范围 1～65536；不是单 rank 的本地头数或 Query 头数。
+    head_dim: int  # 每个 KV 头的元素数量，范围 1～65536；向量字节数需再乘 dtype 的元素字节数。
+    dtype: str  # KV 元素类型：float16、bfloat16 或 float32；当前交接要求两端类型相同。
+    tp_size: int  # 本次选中副本的 KV rank 数，范围 1～64，用于校验 Region.rank。
+    storage: str  # 物理布局：continuous 为连续 KV，paged 为分页 KV；实际地址由 Region 给出。
+    page_size: int  # 每页容纳的 Token 数，范围 0～1048576；paged 必须大于 0，continuous 可为 0。
 
     def __post_init__(self):
         return _core.invoke('protocol.Layout.__post_init__', locals())
@@ -96,19 +105,30 @@ class Layout:
 
 @dataclass(frozen=True)
 class Region:
-    rank: int
-    device: str
-    layer: int
-    component: str
-    token_begin: int
-    token_end: int
-    head_begin: int
-    head_end: int
-    memory: str
-    allocation_bytes: int
-    offset: int
-    token_stride: int
-    head_stride: int
+    """/**
+     * 描述一个 rank 上某层 K 或 V 的逻辑矩形及其 CUDA IPC 内存位置。
+     * 本地 worker 导出真实内存信息，服务封装后交给映射与拷贝后端；同一分配可对应多个区域。
+     * 逻辑形状为 [token_end-token_begin, head_end-head_begin, layout.head_dim]，
+     * Token 和 Head 均使用左闭右开的全局区间，每个 Head 的 head_dim 个元素连续存储。
+     * 元素类型取自 Layout；offset、容量和两个 stride 均以字节为单位，地址计算为：
+     * IPC 分配基址 + offset + (token-token_begin)*token_stride + (head-head_begin)*head_stride。
+     * frozen=True 固定地址描述；区域本身不拥有内存，也不代表 KV 已就绪或已取得读取占用。
+     * 实际访问结束前须由资源管理保留相应内存；validate/Manifest 构造校验边界、对齐与行重叠。
+     */"""
+
+    rank: int  # 本次副本内的 KV rank，范围 [0, layout.tp_size)；不是 DP 副本编号。
+    device: str  # 持有这段内存的 GPU UUID，用于跨进程定位设备；不是进程内 CUDA 序号。
+    layer: int  # 模型层编号，范围 [0, layout.layers)。
+    component: str  # KV 分量，只能为 k 或 v；一条区域描述只对应其中一种。
+    token_begin: int  # 本区域起始 Token 的逻辑位置，包含该位置，且不得早于 Manifest 的起点。
+    token_end: int  # 本区域结束 Token 的逻辑位置，不包含该位置；须大于起点且不越过 Manifest 终点。
+    head_begin: int  # 本区域起始 KV 头的全局编号，包含该头，最小为 0。
+    head_end: int  # 本区域结束 KV 头的全局编号，不包含该头；须大于起点且不超过 layout.kv_heads。
+    memory: str  # 64 字节 CUDA IPC 内存句柄的 Base64 编码；不存 KV 内容，也不能替代传输身份校验。
+    allocation_bytes: int  # 该 IPC 句柄对应整块内存分配的字节数，大于 0；用于防止区域地址越界。
+    offset: int  # (token_begin, head_begin) 向量相对分配基址的字节偏移，可为 0。
+    token_stride: int  # 同一个头前进一个 Token 的字节步长，至少容纳一个完整 Head 向量。
+    head_stride: int  # 同一个 Token 前进一个 KV 头的字节步长，至少容纳一个完整 Head 向量。
 
     def validate(self, layout, begin, end):
         return _core.invoke('protocol.Region.validate', locals())
@@ -119,14 +139,24 @@ class Region:
 
 @dataclass(frozen=True)
 class Manifest:
-    version: int
-    identity: Identity
-    owner: Peer
-    layout: Layout
-    token_begin: int
-    token_end: int
-    prefix_digest: str
-    regions: Tuple[Region, ...]
+    """/**
+     * 汇总交接一端的 KV 元信息，供 P/D 通过 JSON 交换并生成跨 rank 拷贝映射。
+     * 源端和目标端各自描述本端区域；P→D 时 P 为源、D 为目标，历史回传时角色相反。
+     * 本端执行副本生成区域后封装身份、布局和 Token 前缀摘要，接收端解析并校验字段。
+     * 构造时校验本端区域是否合法；两端身份匹配、目标完整覆盖与重复区域由映射阶段继续检查。
+     * 只裁剪传输后缀时仍保留完整上下文的前缀摘要，不能仅凭相同后缀判断 KV 可复用。
+     * frozen=True 固定元信息快照；对象和 JSON 不承载 KV 数据，也不延长底层内存生命周期。
+     * 元信息可先于 KV 计算完成生成，实际传输仍须取得必要占用并等待源数据就绪。
+     */"""
+
+    version: int  # 元信息协议版本，当前只接受 1；不是模型或 CUDA 版本。
+    identity: Identity  # 本次交接的完整身份；源、目标描述必须使用同一身份。
+    owner: Peer  # 本描述所属的服务，必须是 identity.source 或 identity.target。
+    layout: Layout  # 本端副本的模型语义和存储布局，供区域校验及跨端兼容性检查。
+    token_begin: int  # 本次描述覆盖的起始逻辑 Token 位置，包含该位置；只传后缀时可大于 0。
+    token_end: int  # 覆盖范围的结束位置，不包含该位置；必须大于 token_begin。
+    prefix_digest: str  # 从位置 0 到 token_end 的 Token ID 前缀 SHA-256，64 个小写十六进制字符；不是 KV 校验和。
+    regions: Tuple[Region, ...]  # 本端各 rank/层/K或V 的区域元组，数量 1～131072；实际内存由本端 worker 管理。
 
     def __post_init__(self):
         return _core.invoke('protocol.Manifest.__post_init__', locals())
