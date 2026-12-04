@@ -529,29 +529,60 @@ __global__ void DraftMarkovCached(const __nv_bfloat16 *table, const __nv_bfloat1
     const int tile = blockIdx.x, first = tile * MarkovTile;
     auto *entry = cached + size_t(slot) * vocab;
     __shared__ int hit;
+    __shared__ __align__(16) __nv_bfloat16 sOut[MarkovTile];
     if (threadIdx.x == 0) {
         int &tag = tags[slot * tiles + tile];
         hit = tag == token + 1;
         tag = token + 1;
     }
     __syncthreads();
+    const bool vecOut = first + MarkovTile <= vocab && !((uintptr_t(out + first) | uintptr_t(entry + first)) & 15);
     if (hit) {
-        const int i = first + threadIdx.x;
-        if (i < vocab) out[i] = entry[i];
+        if (vecOut) {
+            if (threadIdx.x < 32) {
+                reinterpret_cast<uint4 *>(out + first)[threadIdx.x] =
+                    reinterpret_cast<const uint4 *>(entry + first)[threadIdx.x];
+            }
+        } else {
+            const int i = first + threadIdx.x;
+            if (i < vocab) out[i] = entry[i];
+        }
         return;
     }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     union_bf16_8 a;
     a.in = *reinterpret_cast<const uint4 *>(table + size_t(token) * 256 + lane * 8);
+    // L2-cached weight loads (reused across sequential Markov draft steps) + coalesced SMEM->global uint4 stores.
     #pragma unroll
-    for (int j = 0; j < MarkovTile; j += 8) {
-        const int i = first + j + warp;
-        if (i < vocab) {
-            union_bf16_8 b;
-            b.in = *reinterpret_cast<const uint4 *>(weight + size_t(i) * 256 + lane * 8);
-            const float v = SmallKDot(a, b, lane);
-            if (lane == 0) out[i] = entry[i] = __float2bfloat16_rn(v);
+    for (int j = 0; j < MarkovTile; j += 32) {
+        union_bf16_8 b[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = first + j + r * 8 + warp;
+            if (i < vocab) {
+                b[r].in = *reinterpret_cast<const uint4 *>(weight + size_t(i) * 256 + lane * 8);
+            }
         }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int localIdx = j + r * 8 + warp;
+            const int i = first + localIdx;
+            if (i < vocab) {
+                const float v = SmallKDot(a, b[r], lane);
+                if (lane == 0) sOut[localIdx] = __float2bfloat16_rn(v);
+            }
+        }
+    }
+    __syncthreads();
+    if (vecOut) {
+        if (threadIdx.x < 32) {
+            const uint4 v = reinterpret_cast<const uint4 *>(sOut)[threadIdx.x];
+            reinterpret_cast<uint4 *>(out + first)[threadIdx.x] = v;
+            reinterpret_cast<uint4 *>(entry + first)[threadIdx.x] = v;
+        }
+    } else {
+        const int i = first + threadIdx.x;
+        if (i < vocab) out[i] = entry[i] = sOut[threadIdx.x];
     }
 }
 } // namespace
@@ -580,7 +611,8 @@ std::shared_ptr<void> FastllmCudaCreateDraftMarkovCache(const fastllm::Data &tab
     int device;
     if (table.dataType != fastllm::BFLOAT16 || w.dataType != fastllm::BFLOAT16 ||
         !table.cudaData || !w.cudaData || table.dims != w.dims || w.dims.size() != 2 || w.dims[1] != 256 ||
-        w.dims[0] <= 0 || w.dims[0] > 262144 || FastllmCudaRuntimeArch() != 120 ||
+        w.dims[0] <= 0 || w.dims[0] > 262144 ||
+        (FastllmCudaRuntimeArch() != 120 && FastllmCudaRuntimeArch() != 90) ||
         cudaGetDevice(&device) != cudaSuccess || FastllmCudaGraphIsCapturingFast()) return {};
     auto c = std::make_shared<MarkovCache>();
     c->device = device;
@@ -627,7 +659,10 @@ bool FastllmCudaDraftIndexedBf16Gemv(const fastllm::Data &ids, const fastllm::Da
     const auto *weights = static_cast<const __nv_bfloat16 *>(weight.cudaData);
     auto *result = static_cast<__nv_bfloat16 *>(output.cudaData);
     const auto *tokens = static_cast<const float *>(ids.cudaData);
-    if (rows >= 65536 && FastllmCudaRuntimeArch() / 10 == 10) {
+    const int arch = FastllmCudaRuntimeArch();
+    if (rows >= 65536 && arch == 90) {
+        FastllmGemvBf16SmallK<8, true><<<(rows - 1) / 32 + 1, 128>>>(embedding, weights, result, nullptr, rows, tokens);
+    } else if (rows >= 65536 && arch / 10 == 10) {
         FastllmGemvBf16SmallK<4, true><<<(rows - 1) / 16 + 1, 128>>>(embedding, weights, result, nullptr, rows, tokens);
     } else {
         FastllmGemvBf16SmallK<1, true><<<(rows - 1) / 8 + 1, 256>>>(embedding, weights, result, nullptr, rows, tokens);
