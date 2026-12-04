@@ -113,9 +113,14 @@ TP 数超过 KV 头数时，多个 rank 可以共享同一个 KV 头的副本，
 
 ## 文件与维护
 
+功能模块、待实现的 Embedding 词表分片及验收范围见
+[TP 功能实现清单](IMPLEMENTATION_CHECKLIST.md)；当前状态见
+[项目 TODO](../../project/TODO.md#tp-checklist)。
+
 ```text
 docs/tp/
 ├── README.md
+├── IMPLEMENTATION_CHECKLIST.md
 └── images/
     └── tp_framework.svg
 ```

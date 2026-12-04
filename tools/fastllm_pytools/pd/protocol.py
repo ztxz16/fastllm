@@ -47,12 +47,19 @@ class Peer:
 
 @dataclass(frozen=True)
 class Identity:
-    request: str
-    transfer: str
-    source: Peer
-    target: Peer
-    direction: str
-    mode: str
+    """/**
+     * 保存一次 KV 交接的完整身份，用于请求登记、元信息校验与资源释放核对。
+     * 请求 ID 标识所属请求，传输 ID 区分具体交接；重试使用新的传输 ID。
+     * 源端和目标端按 KV 数据流向确定，D→P 回传时源端是 D、目标端是 P。
+     * frozen=True 禁止创建后常规修改字段；核对身份时比较全部字段。
+     */"""
+
+    request: str  # 本次交接所属的请求 ID。
+    transfer: str  # 本次交接的传输 ID，用于查找传输任务及请求记录。
+    source: Peer  # KV 源端身份，包含实例标识、启动标识和主机标识。
+    target: Peer  # KV 目标端身份，包含实例标识、启动标识和主机标识。
+    direction: str  # 数据方向：p_to_d 为正常交接，d_to_p 为历史 KV 回传。
+    mode: str  # 传输方式：push 由源端推送，pull 由目标端拉取；当前回传只支持 pull。
 
     def __post_init__(self):
         return _core.invoke('protocol.Identity.__post_init__', locals())

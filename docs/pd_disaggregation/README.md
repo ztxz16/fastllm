@@ -29,6 +29,7 @@ Router 选择 P/D 服务、协调交接并统一输出；KV 数据由 P/D 之间
 | [Router 请求模型校验](#router-request-model) | 请求模型名与当前部署一致；不匹配返回 404，实施项 PD-42。 |
 | [PD 单副本连续批处理](#pd-continuous-batching) | 同副本多请求合批、逐轮加入与退出，以及真实运行请求数评分；实施项 PD-39、PD-40。 |
 | [普通 TP 副本 KV 统一管理](#tp-kv-coordination) | 统一容量、请求预算、整组分配与释放确认；实施项 PD-41。 |
+| [源 KV 释放顺序调整](#source-kv-release-order) | 先核对 KV 登记，再检查释放条件，最后执行释放；实施项 PD-43。 |
 | [请求交接流程（图 2）](#kv-推送与拉取) | 短 Prompt 推送/拉取，以及长 Prompt 逐层传输。 |
 | [P→D 前缀命中免重复传输](#p-to-d-prefix-reuse) | D 复用本地匹配前缀，push/pull 仅传缺少的 KV；实施项 PD-36。 |
 | [Pull 元信息检查（图 5）](#pull-metadata-checks)与 [传输 ID（图 6）](#pull-transfer-id) | 当前短 Prompt Pull 的检查阶段、ID 生成与分发时机。 |
@@ -977,6 +978,31 @@ Python 仅用于配置、接口适配和测试。本项与 D→P 历史回传分
   复用现有 KV 池的引用与回收机制，每次占用只解除一次，避免重复释放或遗漏清理。
 
 更新日期：2026-11-25。状态：待实现。具体通知、超时、重试和异常状态转换方案后续补充。
+
+<a id="source-kv-release-order"></a>
+
+### 源 KV 释放顺序调整（实施需求）
+
+2026-12-04 用户确认：P 端释放源 KV 按以下顺序组织，当前状态统一见
+[PD-43](../../project/TODO.md#pd-43)。
+
+```text
+先核对 KV 导出登记中的完整传输身份
+                ↓
+检查是否允许释放（读取结束、计算停止、在途传输结束）
+                ↓
+真正执行释放（解除本次 KV 占用，完成后删除登记）
+```
+
+当前请求记录身份已在 [pd_service_transfer.cpp:204](../../src/distributed/pd_service_transfer.cpp#L204)
+核对；释放条件在 [pd_service_transfer.cpp:275](../../src/distributed/pd_service_transfer.cpp#L275)
+检查，KV 导出登记身份校验与实际释放则合在
+[pd_execution.cpp:354](../../src/distributed/pd_execution.cpp#L354) 中。
+本项将后者的纯校验前移，保留实际释放前的安全条件与并发一致性检查。
+
+登记核对与释放控制由 P 服务的 C++ 逻辑实现，实际页占用解除继续由本地 worker 执行；
+Python 仅承担必要接口转发和测试。D 负责通知读取结束，Router 不参与这段 P 内部释放流程。
+
 ## 统一入口与结果输出
 
 - 统一入口持有客户端连接，负责输出顺序、流式发送和断连处理。
