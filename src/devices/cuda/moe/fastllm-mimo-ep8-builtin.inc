@@ -20,6 +20,7 @@ struct FastllmCudaMimoEp8BuiltinMega {
     struct Rank {
         bool hopperMxfp4 = false;
         fastllm::Data workspace{fastllm::INT8};
+        fastllm::Data workspace2{fastllm::INT8};
         std::vector<std::unique_ptr<fastllm::Data>> scales;
         std::vector<void *> layers;
         void *output = nullptr; // Borrowed during the EP4 prefill exchange.
@@ -33,7 +34,8 @@ struct FastllmCudaMimoEp8BuiltinMega {
             if (prefillReady) FastllmCudaEventDestroy(prefillReady);
         }
     };
-    int topk = 8, mxfp4PrefillCapacity = 0;
+    int topk = 8, mxfp4PrefillCapacity = 0, lastMoeLayer = -1;
+    bool dualWorkspace = false;
     int wideCapacity = -1; // Untried until a large verification bucket is prepared; zero selects chunking.
     std::unique_ptr<void,decltype(&fastllm_ep8_mega_moe_destroy_wide)> wide{nullptr,fastllm_ep8_mega_moe_destroy_wide};
     std::vector<int> devices;
@@ -185,7 +187,9 @@ std::shared_ptr<FastllmCudaMimoEp8BuiltinMega> FastllmCudaCreateMimoEp8BuiltinMe
     state->devices = devices;
     state->topk = topk;
     state->mxfp4PrefillCapacity = prefillCapacity;
-    std::vector<const void *> peers;
+    state->dualWorkspace = mxfp4 && devices.size() == 8 && FastllmCudaRuntimeArch() == 103 &&
+                           bytes <= budget / 2;
+    std::vector<const void *> peers, peers2;
     for (int r = 0; r < (int)devices.size(); ++r) {
         FastllmCudaSetDevice(devices[r]);
         auto rank = std::make_unique<FastllmCudaMimoEp8BuiltinMega::Rank>();
@@ -200,6 +204,14 @@ std::shared_ptr<FastllmCudaMimoEp8BuiltinMega> FastllmCudaCreateMimoEp8BuiltinMe
             : fastllm_ep8_mega_moe_init_workspace(rank->workspace.cudaData, bytes, devices.data(), r, devices.size());
         AssertInFastLLM(initialized, hopperMxfp4 ? fastllm_mxfp4_ep_error() : fastllm_ep8_mega_moe_error());
         peers.push_back(rank->workspace.cudaData);
+        if (state->dualWorkspace) {
+            rank->workspace2.Resize({(int)bytes});
+            rank->workspace2.ToDevice(DataDevice::CUDA, {devices[r]}, false);
+            rank->workspace2.Allocate(false);
+            const int init2 = fastllm_ep8_mega_moe_init_workspace(rank->workspace2.cudaData, bytes, devices.data(), r, devices.size());
+            AssertInFastLLM(init2, fastllm_ep8_mega_moe_error());
+            peers2.push_back(rank->workspace2.cudaData);
+        }
         state->ranks.push_back(std::move(rank));
     }
     const int localExperts = experts / static_cast<int>(devices.size());
@@ -213,8 +225,12 @@ std::shared_ptr<FastllmCudaMimoEp8BuiltinMega> FastllmCudaCreateMimoEp8BuiltinMe
         auto &rank = *state->ranks[r];
         size_t released = 0;
         rank.layers.resize(weights[r].size(), nullptr);
+        int moeIdx = 0;
         for (size_t l = 0; l < weights[r].size(); ++l) {
             if (weights[r][l].empty()) continue;
+            if (r == 0) state->lastMoeLayer = int(l);
+            const bool useSecondWs = state->dualWorkspace && ((moeIdx & 1) != 0);
+            ++moeIdx;
             std::vector<const void *> gate, down, gs, ds;
             for (int e = r * localExperts; e < (r + 1) * localExperts; ++e) {
                 for (int part = 0; part < 2; ++part) {
@@ -242,7 +258,8 @@ std::shared_ptr<FastllmCudaMimoEp8BuiltinMega> FastllmCudaCreateMimoEp8BuiltinMe
                     bytes, peers.data(), r, devices.size(), experts, topk);
             } else if (mxfp4) {
                 rank.layers[l] = fastllm_ep8_mega_moe_create_mxfp4(gate.data(), down.data(),
-                    rank.workspace.cudaData, bytes, peers.data(), r, l, devices.size());
+                    useSecondWs ? rank.workspace2.cudaData : rank.workspace.cudaData,
+                    bytes, useSecondWs ? peers2.data() : peers.data(), r, l, devices.size());
             } else {
                 rank.layers[l] = fastllm_ep8_mega_moe_create(gate.data(), down.data(), gs.data(), ds.data(),
                     rank.workspace.cudaData, bytes, peers.data(), r, l, devices.size());
@@ -270,7 +287,7 @@ std::shared_ptr<FastllmCudaMimoEp8BuiltinMega> FastllmCudaCreateMimoEp8BuiltinMe
         fprintf(stderr, "[MegaMoE] gpu=%d original_bytes_released=%zu packed_owner=%d\n",
             devices[r], released, ownsPacked ? 1 : 0);
         printf("MIMO_EP_MEGA ranks=%d gpu=%d experts=%d inter=2048 %s workspace=%zu max_rows=%d Graph-ready backend=builtin\n",
-               (int)devices.size(), devices[r], localExperts, mxfp4 ? "MXFP4-W4A8" : "W8A8", bytes,
+               (int)devices.size(), devices[r], localExperts, mxfp4 ? "MXFP4-W4A8" : "W8A8", bytes * (state->dualWorkspace ? 2 : 1),
                hopperMxfp4 ? fastllm_mxfp4_ep_capacity() : fastllm_ep8_mega_moe_decode_capacity(4096, (int)devices.size()));
     }
     return state;
@@ -398,8 +415,7 @@ bool FastllmCudaGetMimoEp8BuiltinMegaInputBuffers(FastllmCudaMimoEp8BuiltinMega 
     const int nRanks = int(state.devices.size());
     const int capacity = fastllm_ep8_mega_moe_decode_capacity(maxRows * nRanks, nRanks);
     if (capacity <= 0 || maxRows > capacity) return false;
-    if (graphVerify && maxRows <= FastllmMegaVerifyRows) return false;
-    if (graphVerify && state.wide && maxRows > capacity) return false;
+    if (graphVerify && maxRows <= FastllmMegaVerifyRows && !state.dualWorkspace) return false;
     FastllmMimoMegaInputBuffers bufs{};
     if (!fastllm_ep8_mega_moe_input_buffers(local.layers[layer], capacity, &bufs)) return false;
     *qx = bufs.qx; *sf = bufs.sf; *qi = bufs.qi; *qs = bufs.qs;
@@ -431,7 +447,7 @@ void FastllmCudaRunMimoEp8BuiltinMegaLocal(FastllmCudaMimoEp8BuiltinMega &state,
     int capacity = local.hopperMxfp4 ? (maxRows > fastllm_mxfp4_ep_capacity()
         ? state.mxfp4PrefillCapacity : fastllm_mxfp4_ep_capacity())
         : fastllm_ep8_mega_moe_decode_capacity(maxRows * state.devices.size(), state.devices.size());
-    const bool fusedVerify = graphVerify && maxRows <= FastllmMegaVerifyRows;
+    const bool fusedVerify = !prepacked && graphVerify && maxRows <= FastllmMegaVerifyRows;
     const void *prefillPeers[8]{};
     if (prefillScratch && local.prefillReady) {
         // Use a common maximum, including idle sources and unequal DP loads.
@@ -457,13 +473,16 @@ void FastllmCudaRunMimoEp8BuiltinMegaLocal(FastllmCudaMimoEp8BuiltinMega &state,
             ? fastllm_ep8_mega_moe_run_prefill(handle, prefillPeers, x, y, idx, scores, count)
             : (fusedVerify ? fastllm_ep8_mega_moe_run_verify
                 : (prepacked && first == 0 && maxRows <= capacity)
-                    ? fastllm_ep8_mega_moe_run_batched_prepacked
+                    ? ((graphVerify && !wide && !prefillScratch && state.dualWorkspace && layer < state.lastMoeLayer)
+                        ? fastllm_ep8_mega_moe_run_batched_prepacked_noclean
+                        : fastllm_ep8_mega_moe_run_batched_prepacked)
                     : fastllm_ep8_mega_moe_run_batched)(handle, x, y, idx, scores, count, capacity,
                 liveKeys ? liveKeys + start : nullptr);
         if (!ok)
             throw std::runtime_error(std::string("Local MiMo EP launch failed: ") +
                 (local.hopperMxfp4 ? fastllm_mxfp4_ep_error() : fastllm_ep8_mega_moe_error()));
     }
+
     if (prefillPeers[0]) {
         // The next layer overwrites borrowed router scratch and resets EP
         // control data. A fast/empty source must not race slower peer readers.

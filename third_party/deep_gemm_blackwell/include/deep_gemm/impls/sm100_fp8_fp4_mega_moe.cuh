@@ -43,6 +43,7 @@ template <
     bool kRegisterPull = false,
     bool kSingleHistogram = false,
     typename TokenInput = PackedTokenInput,
+    bool kSkipCleanupBarrier = false,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -373,21 +374,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1030
         constexpr bool sparse_dispatch = kNumRanks == 8 && kNumMaxTokensPerRank == 32;
+        constexpr bool use_pull_counter = kNumRanks == 8;
 #else
         constexpr bool sparse_dispatch = false;
+        constexpr bool use_pull_counter = false;
 #endif
         uint32_t pull_counter = 0;
-        if constexpr (sparse_dispatch)
+        if constexpr (use_pull_counter)
             if (thread_idx == 0) pull_counter = *workspace.get_nvl_barrier_counter_ptr();
 
         // Publish the source payload before the existing grid and peer release.
         // The histogram reads the original route directly, without a grid wait.
         if constexpr (TokenInput::maxRows) input.publish(buffer, num_tokens, thread_idx, kNumDispatchThreads);
         if constexpr (kSingleHistogram) {
-            // At the EP8 decode cap, at most 192 (token, expert) pairs originate
-            // at this rank. One CTA assigns all source slots in its own histogram.
-            static_assert(kNumMaxTokensPerRank * kNumTopk <= 2 * kNumDispatchThreads ||
-                (TokenInput::maxRows && TokenInput::maxRows * kNumTopk <= 2 * kNumDispatchThreads));
+            // Small-batch EP8 decode: one CTA assigns all local (token, expert) slots in SMEM.
+            static_assert(kNumDispatchThreads >= 128);
             if (sm_idx == 0) {
                 for (uint32_t slot = thread_idx; slot < num_tokens * kNumTopk; slot += kNumDispatchThreads) {
                     int expert;
@@ -429,11 +430,17 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             });
         }
 
-        // Grid sync
-        comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
-            workspace, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
-        );
+        // Grid sync (omitted when prepacked single-CTA histogram + deferred counter inc:
+        // SMs 1..N-1 do zero writes and read the immutable barrier counter directly)
+        constexpr bool skip_dispatch_grid_sync = kSingleHistogram && !TokenInput::maxRows && use_pull_counter;
+        if constexpr (skip_dispatch_grid_sync) {
+            if (sm_idx == 0) ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+        } else {
+            comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
+                workspace, sm_idx, thread_idx,
+                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
+            );
+        }
 
         // Write expert count
         if (sm_idx == 0) {
@@ -468,7 +475,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
             /* After the grid sync above, there is no more writes by other SMs (except 0) */ false,
             /* Release the full grid after the eight rank signals */ true,
-            sparse_dispatch ? &pull_counter : nullptr
+            use_pull_counter ? &pull_counter : nullptr,
+            skip_dispatch_grid_sync
         );
 
         // Ensure the epilogue barrier cannot run with the pull barrier
@@ -731,6 +739,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             __syncwarp();
             for (uint32_t i = thread_idx; i < workspace.num_shared_l2_pool_blocks; i += kNumDispatchThreads)
                 *workspace.get_shared_l2_full_count_ptr(i) = 0;
+            if constexpr (skip_dispatch_grid_sync) {
+                if (thread_idx == 0) ptx::red_add(workspace.get_nvl_barrier_counter_ptr(), 1);
+            }
             __syncwarp();
         } else {
             // Other SMs: clean blocks
@@ -772,14 +783,17 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             }
         }
 
-        // Wait for all ranks to finish cleaning
-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
-                             kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
-            workspace, sym_buffer, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
-            /* Before the NVLink barrier, there is a grid sync */ true,
-            /* At the end of kernel does not need to sync */ false
-        );
+        // Wait for all ranks to finish cleaning (omitted on dual-workspace non-final layers:
+        // the next layer's dispatch nvlink_barrier on the alternate workspace globally orders these cleanups)
+        if constexpr (!kSkipCleanupBarrier) {
+            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
+                                 kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
+                workspace, sym_buffer, sm_idx, thread_idx,
+                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
+                /* Before the NVLink barrier, there is a grid sync */ true,
+                /* At the end of kernel does not need to sync */ false
+            );
+        }
     } else if (warp_idx == kNumDispatchWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
@@ -1520,38 +1534,45 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
         // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
         const auto grid_idx = ptx::get_grid_idx() + 1;
-        if constexpr (TokenInput::maxRows) {
-            // One 16-byte vector per lane. Spread small outputs across CTAs so a
-            // single warp need not pipeline the entire row through shared memory.
-            constexpr unsigned tile = 32 * sizeof(uint4) / sizeof(nv_bfloat16);
-            static_assert(kHidden % tile == 0 && !kHasShared && kNumTopk <= 32);
-            constexpr unsigned tiles_per_row = kHidden / tile;
-            for (unsigned t = epilogue_warp_idx * kNumSMs + sm_idx; t < num_tokens * tiles_per_row;
-                 t += kNumSMs * kNumEpilogueWarps) {
-                const unsigned row = t / tiles_per_row;
-                const unsigned col = t % tiles_per_row * 32 + lane_idx;
-                const int expert = lane_idx < kNumTopk ?
-                    int(buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[row * kNumTopk + lane_idx]) : -1;
-                const auto ready = workspace.get_combine_ready_grid_idx_ptr(expert >= 0 ? expert / int(kNumExpertsPerRank) : 0);
-                comm::wait_until([&]() { return __all_sync(0xffffffff, expert < 0 || ptx::ld_acq_sys(ready) == grid_idx); },
-                                 [&]() { printf("Verify combine peers timeout: rank=%u, row=%u\n", sym_buffer.rank_idx, row); });
-                unsigned mask = __ballot_sync(0xffffffff, expert >= 0);
-                float2 sum[4] = {};
-                while (mask) {
-                    const unsigned slot = __ffs(mask) - 1;
-                    mask &= mask - 1;
-                    const uint4 data = buffer.combine_token_buffer.get_rank_buffer(slot).get_data_buffer(row).get_base_ptr<uint4>()[col];
-                    const auto *values = reinterpret_cast<const nv_bfloat162*>(&data);
+        constexpr bool kCanDirectSmallCombine = !kHasShared && kNumTopk <= 32 &&
+            (kHidden % (32 * sizeof(uint4) / sizeof(nv_bfloat16)) == 0);
+        bool used_direct_small_combine = false;
+        if constexpr (TokenInput::maxRows || kCanDirectSmallCombine) {
+            if (TokenInput::maxRows || num_tokens <= 8) {
+                used_direct_small_combine = true;
+                // One 16-byte vector per lane. Spread small outputs across CTAs so a
+                // single warp need not pipeline the entire row through shared memory.
+                constexpr unsigned tile = 32 * sizeof(uint4) / sizeof(nv_bfloat16);
+                static_assert(kHidden % tile == 0 && !kHasShared && kNumTopk <= 32);
+                constexpr unsigned tiles_per_row = kHidden / tile;
+                for (unsigned t = epilogue_warp_idx * kNumSMs + sm_idx; t < num_tokens * tiles_per_row;
+                     t += kNumSMs * kNumEpilogueWarps) {
+                    const unsigned row = t / tiles_per_row;
+                    const unsigned col = t % tiles_per_row * 32 + lane_idx;
+                    const int expert = lane_idx < kNumTopk ?
+                        int(buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[row * kNumTopk + lane_idx]) : -1;
+                    const auto ready = workspace.get_combine_ready_grid_idx_ptr(expert >= 0 ? expert / int(kNumExpertsPerRank) : 0);
+                    comm::wait_until([&]() { return __all_sync(0xffffffff, expert < 0 || ptx::ld_acq_sys(ready) == grid_idx); },
+                                     [&]() { printf("Verify combine peers timeout: rank=%u, row=%u\n", sym_buffer.rank_idx, row); });
+                    unsigned mask = __ballot_sync(0xffffffff, expert >= 0);
+                    float2 sum[4] = {};
+                    while (mask) {
+                        const unsigned slot = __ffs(mask) - 1;
+                        mask &= mask - 1;
+                        const uint4 data = buffer.combine_token_buffer.get_rank_buffer(slot).get_data_buffer(row).get_base_ptr<uint4>()[col];
+                        const auto *values = reinterpret_cast<const nv_bfloat162*>(&data);
+                        #pragma unroll
+                        for (unsigned j = 0; j < 4; ++j) ptx::accumulate(sum[j], values[j]);
+                    }
+                    uint4 result;
+                    auto *values = reinterpret_cast<nv_bfloat162*>(&result);
                     #pragma unroll
-                    for (unsigned j = 0; j < 4; ++j) ptx::accumulate(sum[j], values[j]);
+                    for (unsigned j = 0; j < 4; ++j) values[j] = __float22bfloat162_rn(sum[j]);
+                    static_cast<uint4*>(y)[row * (kHidden / 8) + col] = result;
                 }
-                uint4 result;
-                auto *values = reinterpret_cast<nv_bfloat162*>(&result);
-                #pragma unroll
-                for (unsigned j = 0; j < 4; ++j) values[j] = __float22bfloat162_rn(sum[j]);
-                static_cast<uint4*>(y)[row * (kHidden / 8) + col] = result;
             }
-        } else
+        }
+        if (!used_direct_small_combine)
         for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx; token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
             const uint32_t token_idx = token_chunk_idx / kNumChunks;
             const uint32_t chunk_idx = token_chunk_idx % kNumChunks;
@@ -1650,6 +1671,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             }
             __syncwarp();
         }
+        // Ensure all combine outputs (direct or TMA) are complete before signaling downstream PDL consumers.
+        if (!used_direct_small_combine) ptx::tma_store_wait<0>();
+        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+        if (epilogue_thread_idx == 0) cudaTriggerProgrammaticLaunchCompletion();
     }
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)

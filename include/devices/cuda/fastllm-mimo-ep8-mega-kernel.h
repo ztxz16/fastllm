@@ -30,6 +30,7 @@ struct FastllmMimoMegaInputBuffers {
 };
 int fastllm_ep8_mega_moe_input_buffers(void *, int capacity, FastllmMimoMegaInputBuffers *out);
 int fastllm_ep8_mega_moe_run_batched_prepacked(void *, const void *, void *, const int32_t *, const float *, int, int capacity, const int *);
+int fastllm_ep8_mega_moe_run_batched_prepacked_noclean(void *, const void *, void *, const int32_t *, const float *, int, int capacity, const int *);
 // All peers select this entry from their common maximum; a source can have zero rows.
 constexpr int FastllmMegaVerifyRows = 8;
 int fastllm_ep8_mega_moe_run_verify(void *, const void *, void *, const int32_t *, const float *, int, int capacity, const int *);

@@ -57,7 +57,8 @@ CUTLASS_DEVICE void nvlink_barrier(const layout::Workspace& workspace,
                                    const sync_scope_t& sync_scope,
                                    const bool& sync_prologue = true,
                                    const bool& sync_epilogue = true,
-                                   const uint32_t* observed_counter = nullptr) {
+                                   const uint32_t* observed_counter = nullptr,
+                                   const bool& defer_counter_inc = false) {
     DG_STATIC_ASSERT(kNumRanks <= kNumThreads, "Insufficient threads");
 
     // Grid sync before NVLink signaling
@@ -82,7 +83,7 @@ CUTLASS_DEVICE void nvlink_barrier(const layout::Workspace& workspace,
 
         // Update status and wait arrival
         if (thread_idx == 0) {
-            if (sm_idx == 0) ptx::red_add(counter_ptr, 1);
+            if (sm_idx == 0 && !defer_counter_inc) ptx::red_add(counter_ptr, 1);
             const int target = signal_sign ? 0 : static_cast<int>(kNumRanks);
             wait_until([&]() { return ptx::ld_acq_sys(signal_ptr) == target; }, [&]() {
                 printf("DeepGEMM NVLink barrier timeout: rank=%d, counter=%d, signal=%d, target=%d, phase=%d, sign=%d, tag=%d\n",

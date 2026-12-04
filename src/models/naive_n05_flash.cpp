@@ -2953,7 +2953,7 @@ Data NaiveN05FlashModel::RunTarget(
                 bool selected = false;
                 if (!experts && localMoe && decodeWorkspace && verifying && !shardRouter &&
                     !attentionRouterReady && !routerNeedsNorm && tpEp8MegaState && prefillScores &&
-                    !usePrefillEpArena && length >= 16) {
+                    !usePrefillEpArena && length >= 1) {
                     void *qx = nullptr, *sf = nullptr, *qi = nullptr, *qs = nullptr, *ready = nullptr;
                     int epN = 0;
                     if (FastllmCudaGetMimoEp8MegaInputBuffers(*tpEp8MegaState, tpRank, layer, maxLocalRows,
@@ -3028,6 +3028,15 @@ Data NaiveN05FlashModel::RunTarget(
             } else {
                 expertIndex.dataType = INT32; expertIndex.UpdateUnitSize(); expertIndex.Resize({0, num_experts_per_tok});
                 expertScore.dataType = FLOAT32; expertScore.UpdateUnitSize(); expertScore.Resize({0, num_experts_per_tok});
+                if (!experts && localMoe && decodeWorkspace && verifying && !shardRouter &&
+                    !attentionRouterReady && !routerNeedsNorm && tpEp8MegaState && prefillScores &&
+                    !usePrefillEpArena && maxLocalRows >= 1 && maxLocalRows <= 32) {
+                    void *qx = nullptr, *sf = nullptr, *qi = nullptr, *qs = nullptr, *ready = nullptr;
+                    int epN = 0;
+                    if (FastllmCudaGetMimoEp8MegaInputBuffers(*tpEp8MegaState, tpRank, layer, maxLocalRows,
+                            graphVerify, &qx, &sf, &qi, &qs, &ready, &epN))
+                        moePrepacked = true;
+                }
             }
             if (!expertUpdatesResidual) normed.Reshape({length, embed_dim});
             if (!tensorParallel) ApplyMoeDeviceMapForLayer(layer);

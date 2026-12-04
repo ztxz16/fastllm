@@ -8322,7 +8322,7 @@ bool FastllmCudaNaiveVerifyRouterPrepack(const fastllm::Data &input, const fastl
     using namespace naive_verify_router;
     if (!qx || !sf || !qi || !qs || !combineReady || ranks <= 0) return false;
     const int rows = RouterRows(input, weight, indices);
-    if (rows < 16 || topk != Top || weight.dims[0] != Experts ||
+    if (rows < 1 || topk != Top || weight.dims[0] != Experts ||
         bias.dims.size() != 1 || bias.dims[0] != Experts || bias.dataType != FLOAT32 ||
         bias.dataDevice != CUDA || bias.dataDeviceIds != input.dataDeviceIds ||
         !bias.cudaData || bias.strides.size() != 1 || bias.strides[0] != 1 ||
@@ -8335,6 +8335,53 @@ bool FastllmCudaNaiveVerifyRouterPrepack(const fastllm::Data &input, const fastl
             if (source == output || (source->cudaData && source->cudaData == output->cudaData)) return false;
     }
     if (indices.isFake || scores.isFake || InRouterScratch(scratch, bias)) return false;
+    if (rows <= 16 && !scratch.isFake && !scratch.cudaDataBorrowed && scratch.cudaData &&
+        scratch.dataDevice == CUDA && scratch.dataDeviceIds == input.dataDeviceIds &&
+        !InRouterScratch(scratch, input) && !InRouterScratch(scratch, weight) &&
+        scratch.expansionBytes >= size_t(rows) * Experts * sizeof(float)) {
+        Output(indices, INT32, {rows, Top});
+        Output(scores, FLOAT32, {rows, Top});
+        const auto *inPtr = static_cast<const BF16 *>(input.cudaData);
+        const auto *wPtr = static_cast<const float *>(weight.cudaData);
+        const auto *bPtr = static_cast<const float *>(bias.cudaData);
+        auto *probPtr = static_cast<float *>(scratch.cudaData);
+        bool routerOk = false;
+        if (rows <= 8) {
+            const dim3 rGrid(Experts, (rows + 1) / 2);
+            routerOk = cuda_launch::Launch<RouterPairs4096<2, true>>(
+                rGrid, 128, 0, cudaStreamPerThread, inPtr, wPtr, probPtr, rows, Experts);
+            if (!routerOk) {
+                cudaGetLastError();
+                RouterPairs4096<2, false><<<rGrid, 128, 0, cudaStreamPerThread>>>(
+                    inPtr, wPtr, probPtr, rows, Experts);
+                CheckLaunch();
+            }
+        } else {
+            const dim3 rGrid(Experts, (rows + 3) / 4);
+            routerOk = cuda_launch::Launch<RouterPairs4096<4, true>>(
+                rGrid, 128, 0, cudaStreamPerThread, inPtr, wPtr, probPtr, rows, Experts);
+            if (!routerOk) {
+                cudaGetLastError();
+                RouterPairs4096<4, false><<<rGrid, 128, 0, cudaStreamPerThread>>>(
+                    inPtr, wPtr, probPtr, rows, Experts);
+                CheckLaunch();
+            }
+        }
+        const bool selOk = routerOk && cuda_launch::Launch<naive_verify_router::SelectAndPrepack<true>>(
+            rows, Experts, 0, cudaStreamPerThread, probPtr, inPtr, bPtr,
+            (int32_t *)indices.cudaData, (float *)scores.cudaData, rows, normalize, scale,
+            (uint2 *)qx, (uint8_t *)sf, (int64_t *)qi, (float *)qs, live, (uint64_t *)combineReady, ranks);
+        if (!selOk) {
+            if (routerOk) cudaGetLastError();
+            naive_verify_router::SelectAndPrepack<false><<<rows, Experts, 0, cudaStreamPerThread>>>(
+                probPtr, inPtr, bPtr, (int32_t *)indices.cudaData, (float *)scores.cudaData,
+                rows, normalize, scale, (uint2 *)qx, (uint8_t *)sf, (int64_t *)qi, (float *)qs,
+                live, (uint64_t *)combineReady, ranks);
+            CheckLaunch();
+        }
+        return true;
+    }
+    if (rows < 16) return false;
     bool contiguous = false;
     float *products = RouterProducts(input, weight, scratch, rows, &contiguous);
     if (!products) return false;
@@ -8495,6 +8542,9 @@ bool FastllmCudaNaiveRouterSigmoid(const fastllm::Data &input,
             if (TryRouterKernel<RouterTile4096<wideRows, wideExperts>, 128>(input, weight, output, grid, rows, experts)) return true;
         } else if (rows <= 4) {
             if (TryRouterKernel<RouterPairs4096<1>, 128>(input, weight, output, grid, rows, experts)) return true;
+        } else if (rows == 8 && experts == 256) {
+            return LaunchHopperRouter<RouterPairs4096<2, true>, RouterPairs4096<2>, 128>(
+                input, weight, output, grid, rows, experts);
         } else if (TryRouterKernel<RouterPairs4096<2>, 128>(input, weight, output, grid, rows, experts)) return true;
     }
     if (rows > 1 && arch == 120 && experts % kRouterTileExperts == 0 &&

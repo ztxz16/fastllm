@@ -139,6 +139,32 @@ __device__ __forceinline__ float Ue8m0Inv(uint32_t exp) {
 }
 struct alignas(16) RouterPackValues { __nv_bfloat162 pairs[4]; };
 
+__device__ __forceinline__ void PackActivationGroup(const __nv_bfloat16 *input, int offset,
+        uint2 *qx, uint8_t *sf) {
+    const RouterPackValues values = reinterpret_cast<const RouterPackValues *>(input)[offset];
+    float2 pairs[4];
+    float amax = fabsf(__low2float(values.pairs[0]));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        pairs[i] = __bfloat1622float2(values.pairs[i]);
+        amax = fmaxf(amax, fmaxf(fabsf(pairs[i].x), fabsf(pairs[i].y)));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    const uint32_t exp = Ue8m0ExpFp8(amax);
+    const float inverse = Ue8m0Inv(exp);
+    uint32_t packed[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float2 a = pairs[2 * i], b = pairs[2 * i + 1];
+        const uint32_t lo = __nv_fp8x2_e4m3(make_float2(a.x * inverse, a.y * inverse)).__x;
+        const uint32_t hi = __nv_fp8x2_e4m3(make_float2(b.x * inverse, b.y * inverse)).__x;
+        packed[i] = lo | (hi << 16);
+    }
+    qx[offset] = make_uint2(packed[0], packed[1]);
+    if ((offset & 3) == 0) sf[offset / 4] = static_cast<uint8_t>(exp);
+}
+
 // Dual-role fused router finish + MegaMoE FP8/UE8M0 row packing:
 // Warp 0 selects top-8 experts while Warps 1..7 quantize input[row] -> qx/sf in parallel.
 template <bool Contiguous = false>
@@ -146,6 +172,9 @@ __global__ void FinishAndPrepare(const float *products, const __nv_bfloat16 *inp
         const float *bias, int rows, bool normalize, float scale,
         uint2 *qx, uint8_t *sf, int64_t *qi, float *qs, const int *live, uint64_t *combineReady, int ranks) {
     const int row = blockIdx.x, expert = threadIdx.x, group = expert / 128;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (expert == 0) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     if (row == 0 && expert < ranks) combineReady[expert] = 0;
     const bool valid = !live || live[row] > 0;
     if (!valid) {
@@ -191,32 +220,9 @@ __global__ void FinishAndPrepare(const float *products, const __nv_bfloat16 *inp
             if (expert == k) { selected[k] = ids[k]; selectedKeys[k] = best[k]; }
         if (expert == 0) { closeRanks = mask; numCandidates = 0; }
     } else {
-        const auto *inVec = reinterpret_cast<const RouterPackValues *>(input);
         // 224 threads = 7 warps; 512 = 16 warps, so every iteration has full active warps.
         for (int col = expert - 32; col < Hidden / 8; col += 224) {
-            const int offset = row * (Hidden / 8) + col;
-            const RouterPackValues values = inVec[offset];
-            float2 pairs[4];
-            float amax = fabsf(__low2float(values.pairs[0]));
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                pairs[i] = __bfloat1622float2(values.pairs[i]);
-                amax = fmaxf(amax, fmaxf(fabsf(pairs[i].x), fabsf(pairs[i].y)));
-            }
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            const uint32_t exp = Ue8m0ExpFp8(amax);
-            const float inverse = Ue8m0Inv(exp);
-            uint32_t packed[2];
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const float2 a = pairs[2 * i], b = pairs[2 * i + 1];
-                const uint32_t lo = __nv_fp8x2_e4m3(make_float2(a.x * inverse, a.y * inverse)).__x;
-                const uint32_t hi = __nv_fp8x2_e4m3(make_float2(b.x * inverse, b.y * inverse)).__x;
-                packed[i] = lo | (hi << 16);
-            }
-            qx[offset] = make_uint2(packed[0], packed[1]);
-            if ((col & 3) == 0) sf[offset / 4] = static_cast<uint8_t>(exp);
+            PackActivationGroup(input, row * (Hidden / 8) + col, qx, sf);
         }
     }
     __syncthreads();
@@ -256,6 +262,76 @@ __global__ void FinishAndPrepare(const float *products, const __nv_bfloat16 *inp
         const int slot = row * Top + expert;
         qi[slot] = e;
         qs[slot] = probabilities[e] / (sum > 1.e-20f ? sum : 1.f) * scale;
+    }
+}
+
+// PDL-overlapped exact top-8 selection + MegaMoE FP8/UE8M0 prepack.
+// Before cudaGridDependencySynchronize(), quantizes input -> (qx, sf), clears combineReady,
+// and preloads bias in parallel with RouterPairs4096. After sync, reads 256 L2 floats + 1-warp Top-8.
+template <bool WaitPdl = false>
+__global__ void SelectAndPrepack(const float *probs, const __nv_bfloat16 *input, const float *bias,
+        int32_t *indices, float *scores, int rows, bool normalize, float scale,
+        uint2 *qx, uint8_t *sf, int64_t *qi, float *qs,
+        const int *live, uint64_t *combineReady, int ranks) {
+    const int row = blockIdx.x, expert = threadIdx.x;
+    if (row == 0 && expert < ranks) combineReady[expert] = 0;
+    const float bVal = bias[expert];
+    const bool valid = !live || live[row] > 0;
+    if (!valid) {
+        for (int col = expert; col < Hidden / 8; col += Experts) {
+            const int offset = row * (Hidden / 8) + col;
+            qx[offset] = make_uint2(0u, 0u);
+            if ((col & 3) == 0) sf[offset / 4] = 0;
+        }
+    } else {
+        for (int col = expert; col < Hidden / 8; col += Experts) {
+            PackActivationGroup(input, row * (Hidden / 8) + col, qx, sf);
+        }
+    }
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (WaitPdl) {
+        cudaGridDependencySynchronize();
+        if (expert == 0) cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+    if (!valid) {
+        if (expert < Top) {
+            const int slot = row * Top + expert;
+            qi[slot] = -1;
+            qs[slot] = 0.f;
+            indices[slot] = 0;
+            scores[slot] = 0.f;
+        }
+        return;
+    }
+    __shared__ float probabilities[Experts], keys[Experts];
+    __shared__ int selected[Top];
+    const float prob = probs[size_t(row) * Experts + expert];
+    probabilities[expert] = isfinite(prob) ? prob : 0.f;
+    keys[expert] = RankKey(prob, bVal);
+    __syncthreads();
+    if (expert < 32) {
+        float remaining[8], best[Top];
+        int ids[Top];
+        Select(keys, remaining, ids, best);
+        #pragma unroll
+        for (int k = 0; k < Top; ++k)
+            if (expert == k) selected[k] = ids[k];
+    }
+    __syncthreads();
+    if (expert < Top) {
+        float sum = 0.f;
+        if (normalize) {
+            #pragma unroll
+            for (int k = 0; k < Top; ++k) sum += probabilities[selected[k]];
+        }
+        const int chosen = selected[expert];
+        const int slot = row * Top + expert;
+        const float w = probabilities[chosen] / (sum > 1.e-20f ? sum : 1.f) * scale;
+        qi[slot] = chosen;
+        qs[slot] = w;
+        indices[slot] = chosen;
+        scores[slot] = w;
     }
 }
 } // namespace naive_verify_router

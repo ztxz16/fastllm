@@ -1,5 +1,6 @@
 // Architecture dispatch preserves the public EP ABI and binds every handle once.
 #include "devices/cuda/fastllm-mimo-mega-backends.h"
+#include "devices/cuda/fastllm-cuda-pdl.cuh"
 #include <cuda_runtime.h>
 #include <map>
 extern "C" int fastllm_sm100_mega_moe_weight_view(void*,const void**,bool*);
@@ -128,8 +129,24 @@ extern "C" int fastllm_ep8_mega_moe_run_batched_prepacked(void *p, const void *x
     auto *h = handle(p);
     if (!h) return 0;
 #ifdef FASTLLM_MIMO_MEGA_SM100
-    if (h->api == &blackwell)
-        return fastllm_sm100_mega_moe_run_batched_prepacked(h->inner,x,y,i,s,rows,capacity,live);
+    if (h->api == &blackwell) {
+        const int ok = fastllm_sm100_mega_moe_run_batched_prepacked(h->inner,x,y,i,s,rows,capacity,live);
+        if (ok && rows <= 32) fastllm::cuda_pdl::Mark(fastllm::cuda_pdl::Producer::VerifyExperts);
+        return ok;
+    }
+#endif
+    return h->api->run_batched(h->inner,x,y,i,s,rows,capacity,live);
+}
+extern "C" int fastllm_ep8_mega_moe_run_batched_prepacked_noclean(void *p, const void *x, void *y,
+        const int32_t *i, const float *s, int rows, int capacity, const int *live) {
+    auto *h = handle(p);
+    if (!h) return 0;
+#ifdef FASTLLM_MIMO_MEGA_SM100
+    if (h->api == &blackwell) {
+        const int ok = fastllm_sm100_mega_moe_run_batched_prepacked_noclean(h->inner,x,y,i,s,rows,capacity,live);
+        if (ok && rows <= 32) fastllm::cuda_pdl::Mark(fastllm::cuda_pdl::Producer::VerifyExperts);
+        return ok;
+    }
 #endif
     return h->api->run_batched(h->inner,x,y,i,s,rows,capacity,live);
 }
