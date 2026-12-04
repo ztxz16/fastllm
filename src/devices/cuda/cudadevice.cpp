@@ -10914,6 +10914,26 @@ namespace fastllm {
             return;
         throw std::runtime_error("CUDA MergeMOE cannot run the prepared expert layout");
     }
+
+    static bool TryCudaResidentFp8MoE(Data &input, Data &output, Data &index, Data &score,
+            Data &middle, Data **weights, int count, float sharedScale, MoeGateType gateType) {
+        if (input.dataType != FLOAT32 || input.dataDevice != CUDA || !input.cudaData ||
+            input.dims.size() != 2 || !weights || count < 4 ||
+            count % 2 || (weights[0] && sharedScale != 0) || !weights[2] || !weights[3] ||
+            weights[2]->dataType != FP8_E4M3 || weights[3]->dataType != FP8_E4M3 ||
+            weights[2]->dims.size() != 2 || weights[3]->dims.size() != 2 ||
+            gateType != MoeGateSwiglu || index.dataDevice != CUDA || index.dataType != INT32 ||
+            score.dataDevice != CUDA || score.dataType != FLOAT32 || !index.cudaData || !score.cudaData ||
+            index.dims.size() != 2 || index.dims != score.dims || index.dims[0] != input.dims[0]) return false;
+        const int rows = input.dims[0], hidden = input.dims[1], top = index.dims[1], inter = weights[3]->dims[1];
+        if (top <= 0 || inter <= 0 || hidden <= 0 || inter % 4 || hidden % 4 ||
+            weights[2]->blockM % 4 || weights[3]->blockM % 4 || weights[2]->dims[1] != hidden ||
+            weights[2]->dims[0] != 2 * inter || weights[3]->dims[0] != hidden) return false;
+        // Eager prefill without the grouped compiler can still use per-expert GEMMs.
+        // Graphs and small batches keep routing entirely on the device.
+        if (rows > 64 && !FastllmCudaGraphIsCapturingFast()) return false;
+        return RunCudaResidentFp8Swiglu(input, index, score, middle, output, weights, count);
+    }
 #endif
 
     static void RunCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
@@ -10978,6 +10998,8 @@ namespace fastllm {
                     input, index, score, w3, w1, w2, output, weights, weightsBatch)) {
                 return;
             }
+            if (swigluLimit == 0.f && precision == MoeActivationPrecision::AllowQuantized &&
+                TryCudaResidentFp8MoE(input, output, index, score, w1, weights, weightsBatch, sharedScale, gateType)) return;
 #endif
             // The NVFP4 grouped-Marlin implementation sizes and completely
             // overwrites output itself. Delay the generic zero allocation

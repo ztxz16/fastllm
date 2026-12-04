@@ -1046,7 +1046,7 @@ static bool GetTritonMoeFp8ExpertTable(
             return false;
         }
 
-        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, inter);
+        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, gateup->dims[0]);
         FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*down, emptyBias, hidden);
         if (gateup->extraCudaData.empty() || down->extraCudaData.empty()) {
             return false;

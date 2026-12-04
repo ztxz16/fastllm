@@ -4857,6 +4857,10 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         return true;
     }
 
+#ifndef USE_ROCM
+    // The host arrays used to initialize the table do not live as long as a captured graph.
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+#endif
     // Scaling finite E4M3 by 2^e is exact in FP16 for -15 <= e <= 7.
     // These endpoints cover both the smallest subnormal and the largest finite value.
     // Check host scales once at registration, never on graph replay.
@@ -4882,7 +4886,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         int idx = (e + 1) * 2;
         fastllm::Data *gateup = weights[idx];
         fastllm::Data *down = weights[idx + 1];
-        if (gateup == nullptr || down == nullptr ||
+        if (gateup == nullptr || down == nullptr || gateup->IsRepacked || down->IsRepacked ||
             gateup->dataType != fastllm::DataType::FP8_E4M3 || down->dataType != fastllm::DataType::FP8_E4M3 ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
             gateup->dims[1] != hidden || gateup->dims[0] != inter * 2 ||
@@ -4903,7 +4907,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         }
 
         exactHalf = exactHalf && fitsHalf(*gateup) && fitsHalf(*down);
-        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, inter);
+        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, gateup->dims[0]);
         FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*down, emptyBias, hidden);
         if (gateup->extraCudaData.size() == 0 || down->extraCudaData.size() == 0) {
             return false;
@@ -4929,6 +4933,8 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
     checkCudaErrors("Error: CUDA error when caching MoE down pointer table!", state);
     state = cudaMemcpyAsync(cached.downScales, hDownScales.data(), ptrBytes, cudaMemcpyHostToDevice);
     checkCudaErrors("Error: CUDA error when caching MoE down scale table!", state);
+    // Publish a complete table to consumers on other streams before the host arrays go out of scope.
+    checkCudaErrors("Error: CUDA error when initializing MoE expert tables!", cudaStreamSynchronize(0));
 
     cached.exactHalfScales = exactHalf;
     cached.inited = true;
@@ -6428,6 +6434,35 @@ void ReleaseCudaIndexedMoeWeights(Data **weights) {
         fastllmMoeNVFP4ExpertTables.erase(it);
     }
 }
+
+#ifndef USE_ROCM
+bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
+                              Data &middle, Data &output, Data **weights, int count) {
+    const int rows = input.dims[0], hidden = input.dims[1], top = indices.dims[1];
+    const int inter = weights[3]->dims[1];
+    if (!input.cudaData || rows <= 0 || top <= 0 || rows > 65535 / top) return false;
+    CudaIndexedMoeSlots slots{};
+    if (!GetCudaIndexedMoeSlots(weights, count, slots)) return false;
+    middle.dataDevice = output.dataDevice = input.dataDevice;
+    middle.dataDeviceIds = output.dataDeviceIds = input.dataDeviceIds;
+    middle.dataType = output.dataType = FLOAT32;
+    middle.Resize({rows * top, inter});
+    output.Resize(input.dims);
+    middle.Allocate(false);
+    output.Allocate(false);
+    auto *x = static_cast<float *>(input.cudaData), *mid = static_cast<float *>(middle.cudaData);
+    auto *out = static_cast<float *>(output.cudaData);
+    const auto *ids = static_cast<const int32_t *>(indices.cudaData);
+    const auto *mix = static_cast<const float *>(scores.cudaData);
+    FastllmGemvTypedFP8E4M3SmallBatchTopKSwigluIndexedKernel<float, 64>
+        <<<dim3(inter, rows * top), 64, 0, cudaStreamPerThread>>>(x, ids, slots.gate, slots.gateScales,
+            mid, rows, top, hidden, inter, slots.gateBlockM, slots.gateBlockK);
+    FastllmGemvTypedFP8E4M3SmallBatchTopKDownReduceIndexedKernel<float, 64>
+        <<<dim3(hidden, rows), 64, 0, cudaStreamPerThread>>>(mid, ids, slots.down, slots.downScales,
+            out, mix, rows, top, inter, hidden, slots.downBlockM, slots.downBlockK);
+    return true;
+}
+#endif
 
 // Negative slots belong to a host projection. The masked down launch uses top=1
 // so its output has one row per route, in the same order as the host results.
