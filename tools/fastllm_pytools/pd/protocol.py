@@ -37,9 +37,16 @@ def ipc_handle(value):
 
 @dataclass(frozen=True)
 class Peer:
-    instance: str
-    boot: str
-    host: str
+    """/**
+     * 描述一个服务实例的身份，供 KV 交接识别源端、目标端及实例重启。
+     * 实例名称可跨重启保留，启动标识区分同名服务的不同启动，防止旧消息作用于新实例。
+     * 主机标识用于当前单机传输的同主机校验；此对象不保存服务 URL 或 GPU 编号。
+     * frozen=True 禁止创建后常规修改字段，服务重启应创建携带新启动标识的对象。
+     */"""
+
+    instance: str  # 服务实例名称；正式 CLI 使用指定名称或默认的“角色-端口”，跨重启可不变。
+    boot: str  # 本次服务启动的唯一标识，每次启动重新生成；不是操作系统进程 PID。
+    host: str  # 主机本次启动的标识；正式 CLI 取 Linux boot_id 的 SHA-256 摘要，主机重启后变化。
 
     def __post_init__(self):
         return _core.invoke('protocol.Peer.__post_init__', locals())
