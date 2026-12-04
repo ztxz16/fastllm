@@ -136,33 +136,61 @@ void checkpointDecode(Request &req) {
     req.nextDecodeCheckpoint = int64_t(req.length) + RecurrentPrefixInterval(GetPageLen());
 }
 
+static bool canExtendPrefix(const InklingPrefix &p) { return p.tail == 0; }
+
+static size_t availablePrefixBytes() {
+    size_t free, total;
+    check(cudaMemGetInfo(&free, &total));
+    const size_t reserve = size_t(total * (1.0 - std::clamp(double(GetGpuMemRatio()), 0.0, 1.0)));
+    return free > reserve ? free - reserve : 0;
+}
+
 fastkv::Buffer acquirePrefixBuffer(size_t bytes, const InklingPrefix &entry) {
-    // Keep the same per-rank ceiling in the auto planner. Allocate lazily so a
-    // short conversation only pays for the window pages it actually retains.
-    const size_t limit = (size_t(256) << 20) * std::clamp(model.maxBatch, 4, 16) / placement.world;
-    if (bytes <= limit) {
-        if (!prefixBuffers) {
-            auto allocate = [](size_t size, int gpu) {
-                size_t free, total;
-                check(cudaMemGetInfo(&free, &total));
-                const size_t reserve = size_t(total * (1.0 - std::clamp(double(GetGpuMemRatio()), 0.0, 1.0)));
-                if (size > free || free - size < reserve)
-                    throw fastkv::CapacityBusy("Inkling prefix would consume GPU headroom");
-                return fastkv::Buffer::Allocate(size, gpu);
-            };
-            prefixBuffers = std::make_unique<fastkv::BufferPool>(limit, std::map<int, size_t>{}, allocate);
+    // The auto plan reserves a base pool. Use spare memory for additional
+    // branch checkpoints, bounded by their measured bytes and the live GPU guard.
+    if (!prefixBuffers) {
+        const size_t spare = availablePrefixBytes() / 2;
+        const size_t planned = (size_t(256) << 20) * std::clamp(model.maxBatch, 4, 16) / placement.world;
+        // The first request can be shorter than the window. Size the allowance
+        // for full windows, including draft layers that can appear on a later request.
+        const size_t page = GetPageLen();
+        auto windowBytes = [&](int window, int layers, size_t pairBytes) {
+            return (size_t(window) + page - 1) / page * page * layers * pairBytes;
+        };
+        const int localVisits = std::count_if(c.visits.begin(), c.visits.end(), [&](int i) { return c.local[i]; });
+        const size_t pair = 2 * GetDataBytes(kvType, c.kvHeads, attentionWidth(c.headDim));
+        size_t full = windowBytes(c.window, localVisits, pair);
+        if (c.draft.steps) {
+            const auto draftWindows = std::count(c.draft.local.begin(), c.draft.local.end(), true);
+            full += windowBytes(c.draft.window, draftWindows, size_t(4) * c.draft.kvHeads * c.draft.dim);
+            full += size_t(c.hidden) * sizeof(float); // Last normalized draft context row.
         }
-        for (;;) {
-            try {
-                return prefixBuffers->Acquire(bytes, placement.gpu);
-            } catch (const fastkv::CapacityBusy &) {
-                if (!prefixes.EvictIdle(entry, [](const InklingPrefix &p) { return p.storage.Device() >= 0; },
-                                        [](const InklingPrefix &p) { return !p.tail; })) break;
-            }
+        // Recurrent convolution history is independent of the token count.
+        for (const auto &visit : entry.conv)
+            for (const auto &state : visit) full += size_t(state.rows) * state.cols * sizeof(float);
+        full = fastkv::BufferPool::AllocationBytes(std::max(bytes, full));
+        const size_t slots = size_t(RecurrentPrefixMaxRecords(model.maxBatch)) + 1;
+        const size_t limit = std::max(planned, full > spare / slots ? spare : slots * full);
+        auto allocate = [](size_t size, int gpu) {
+            if (size > availablePrefixBytes())
+                throw fastkv::CapacityBusy("Inkling prefix would consume GPU headroom");
+            return fastkv::Buffer::Allocate(size, gpu);
+        };
+        prefixBuffers = std::make_unique<fastkv::BufferPool>(limit, std::map<int, size_t>{}, allocate);
+    }
+    while (bytes <= prefixBuffers->Limit(placement.gpu)) {
+        try {
+            return prefixBuffers->Acquire(bytes, placement.gpu);
+        } catch (const fastkv::CapacityBusy &) {
+            if (prefixes.EraseIdleIf([](const InklingPrefix &p) {
+                    return p.storage.Device() >= 0 && !p.pagesCurrent(false);
+                })) continue;
+            if (!prefixes.EvictIdle(entry, [](const InklingPrefix &p) { return p.storage.Device() >= 0; },
+                                    canExtendPrefix)) break;
         }
     }
-    // Oversized checkpoints or pressure from active readers must still allow
-    // an exact cache hit on memory-constrained deployments.
+    if (std::all_of(placement.experts.begin(), placement.experts.end(),
+                    [](ExpertDevice e) { return e == ExpertDevice::Cuda; })) return {};
     return fastkv::Buffer::Allocate(bytes);
 }
 
@@ -177,7 +205,15 @@ void savePrefix(Request &req) {
         // The physical end of a page-aligned prompt may be off both grids.
         // A longer cold prefill will not reproduce that short final GEMM.
         const auto regular = [&](int position) { return position % interval == 0 || position % chunk == 0; };
-        if (req.length != tail && !regular(req.length)) return;
+        if (req.length != tail) {
+            if (!regular(req.length)) return;
+            const int latest = std::max(tail / interval * interval, tail / chunk * chunk);
+            // Keep the regular boundary usable by longer tool continuations,
+            // plus sparse interior cuts for forks. Forward arithmetic stays on its original grid.
+            int multiple = req.length / interval;
+            while (multiple > 1 && multiple % 4 == 0) multiple /= 4;
+            if (req.length != latest && (req.length % interval || multiple != 1)) return;
+        }
         if (!regular(tail)) {
             if (req.length > tail) return;
             if (req.length == tail) requiredTail = tail;
@@ -193,6 +229,7 @@ void savePrefix(Request &req) {
     entry->tail = requiredTail;
     entry->interval = interval;
     entry->chunk = chunk;
+    entry->decoded = req.length > req.promptLength;
     entry->tokens = req.prefixTokens;
     entry->requestId = req.prefixId;
     entry->windows.resize(req.visits.size());
@@ -201,11 +238,11 @@ void savePrefix(Request &req) {
     for (int pos = 0; pos < req.length; pos += page)
         hashes.push_back(PagedCacheManager::HashTokenPage(entry->tokens.data() + pos, page));
     PrefixCopies copies;
+    PrefixPublication publication;
     auto record = [&](VisitCache &v, int slot, bool local, PrefixWindow &window, std::vector<PrefixPageGenerations> &pages) {
         if (local) window.transfer(v, copies, false);
         else for (auto *side : {v.key, v.value}) {
-            side->pagedKVCacheData->RecordPrefix(hashes, side->pageIndex);
-            pages.emplace_back(*side, 2 * placement.cacheSlot(slot) + int(side == v.value), hashes.size());
+            publication.Add(hashes, *side, 2 * placement.cacheSlot(slot) + int(side == v.value), pages);
         }
     };
     for (size_t i = 0; i < req.visits.size(); ++i) {
@@ -220,7 +257,14 @@ void savePrefix(Request &req) {
             record(req.draft->kv[i]->cache, int(c.visits.size()) + i, c.draft.local[i], entry->draftWindows[i], entry->draftPages);
     }
     entry->storage = acquirePrefixBuffer(copies.bytes, *entry);
-    copies.submit(entry->storage, false);
+    if (entry->storage.Size() < copies.bytes) return;
+    RecurrentPrefixStore<InklingPrefix>::Admission policy;
+    policy.canExtend = canExtendPrefix;
+    if (entry->decoded) policy.retirePrevious = [](const InklingPrefix &old) { return old.decoded; };
+    policy.prepare = [&] {
+        copies.submit(entry->storage, false);
+        publication.Commit(hashes);
+    };
     std::shared_ptr<InklingPrefix> held;
-    prefixes.Publish(std::move(entry), held, RecurrentPrefixMaxPerRequest(), RecurrentPrefixMaxRecords(model.maxBatch));
+    prefixes.Publish(entry, held, RecurrentPrefixMaxPerRequest(), RecurrentPrefixMaxRecords(model.maxBatch), policy);
 }

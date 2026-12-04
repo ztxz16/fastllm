@@ -71,6 +71,30 @@ def check_page_aligned_forks(model, vocab, tokens, batched):
             np.testing.assert_array_equal(restored, reference[length])
 
 
+def check_interleaved_prefixes(model, vocab, seed):
+    # All conversations start with the same system prompt. Publishing a fresh
+    # copy of those global KV pages must preserve other branches' window state.
+    rng = np.random.default_rng(913)
+    shared = (seed * (1536 // len(seed) + 1))[:1536]
+    prompts = [shared + rng.integers(1000, 12000, 720 + 13 * i).tolist() for i in range(3)]
+    extended = [prompt + seed * 3 for prompt in prompts]
+    model.set_chunked_prefill_size(4096)
+    reference = []
+    for prompt in extended:
+        model.set_save_history(False)
+        model.set_save_history(True)
+        reference.append(generate(model, [prompt], 1, vocab)[0])
+    model.set_save_history(False)
+    model.set_save_history(True)
+    for prompt in prompts:
+        generate(model, [prompt], 1, vocab)
+    for prompt, (expected, logits) in zip(extended, reference):
+        hits = []
+        ids, hot = generate(model, [prompt], 1, vocab, hits=hits)[0]
+        assert hits[0] >= 2048 and ids == expected, (hits, ids, expected)
+        np.testing.assert_array_equal(hot[0], logits[0])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
@@ -146,6 +170,8 @@ def main():
                     assert relative_l2 < 0.01, relative_l2
         if args.experts == "cuda:0":
             check_page_aligned_forks(model, vocab, prompts[0] + prompts[1], batched_prefix)
+            if batched_prefix:
+                check_interleaved_prefixes(model, vocab, prompts[0] + prompts[1])
         model.set_save_history(False)
         hits = []
         generate(model, [forks[0]], 1, vocab, hits=hits)

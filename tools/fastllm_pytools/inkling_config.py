@@ -414,7 +414,8 @@ def resolve(args, query_gpu, hardware=None, ram=None, use_numa=None):
     prefix_flag = args.prefix_cache or os.environ.get("FASTLLM_PREFIX_CACHE") or "true"
     prefix_enabled = (not offload and _arg_enabled(args.cache_history or "true") and
                       prefix_flag.lower() in ("true", "on", "yes", "1"))
-    # Match the rank-local lazy BufferPool ceiling, including in simulated VRAM.
+    # Reserve the base GPU snapshot pool. The decoder may borrow spare memory
+    # for larger checkpoints after the other resident allocations are present.
     prefix_budget = 256 * MiB * max(4, min(16, batch)) if prefix_enabled else 0
     fixed_chunk = args.chunked_prefill_size not in (-1, "auto")
     chunks = [args.chunked_prefill_size] if fixed_chunk else [8192, 4096, 2048, 1024, 512, 256]
