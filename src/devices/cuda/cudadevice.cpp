@@ -10942,9 +10942,13 @@ namespace fastllm {
             weights[2]->dims[0] != 2 * inter || weights[3]->dims[0] != hidden) return false;
         if (rows > 1 && TryCudaTritonMergeMOEFp8Indexed(input, output, index, score,
                 rows, top, middle, weights, count, sharedScale, gateType)) return true;
-        // Eager prefill without the grouped compiler can still use per-expert GEMMs.
-        // Graphs and small batches keep routing entirely on the device.
-        if (rows > 64 && !FastllmCudaGraphIsCapturingFast()) return false;
+        if (rows > 64) {
+#ifdef FASTLLM_HAS_GROUPED_BLOCK_FP8_SM120
+            if (FastllmCudaRuntimeArch() == 120 &&
+                RunCudaGroupedBlockFp8Moe(input, index, score, middle, output, weights, count)) return true;
+#endif
+            if (!FastllmCudaGraphIsCapturingFast()) return false;
+        }
         return RunCudaResidentFp8Swiglu(input, index, score, middle, output, weights, count);
     }
 #endif

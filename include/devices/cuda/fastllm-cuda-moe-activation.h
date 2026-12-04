@@ -76,6 +76,8 @@ bool RunCudaIndexedMoeSlots(const CudaIndexedMoeSlots &slots, const Data &input,
 bool RunCudaIndexedMoeWithActivation(const Data &input, Data &output, const Data &indices,
                                      const Data &scores, Data &gateUp, Data &middle, Data **weights,
                                      int weightsBatch, const CudaMoeActivation &activation);
+bool RunCudaGroupedBlockFp8Moe(const Data &input, const Data &indices, const Data &scores,
+                               Data &scratch, Data &output, Data **weights, int count);
 bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
                               Data &middle, Data &output, Data **weights, int count);
 bool GetCudaIndexedMoeSlots(Data **weights, int weightsBatch, CudaIndexedMoeSlots &slots);
