@@ -1213,6 +1213,7 @@ namespace {
         // as Qwen4GroupedRMSNormKernel.  The residual is rounded before it
         // contributes to the square sum, matching the unfused operation pair.
         float4 retained[RegisterTiles ? RegisterTiles : 1];
+        float4 retainedWeight[RegisterTiles ? RegisterTiles : 1];
         float sum = 0.0f;
         if constexpr (std::is_same_v<T, float>) {
             if ((groupChannels & 3) == 0) {
@@ -1237,7 +1238,10 @@ namespace {
                         hyperInput, blockOutput, blockType, injection,
                         injectionType, hyperBase + channel + 3,
                         blockBase + channel + 3, injectionIndex);
-                    if constexpr (RegisterTiles) retained[index / THREADS] = value;
+                    if constexpr (RegisterTiles) {
+                        retained[index / THREADS] = value;
+                        retainedWeight[index / THREADS] = reinterpret_cast<const float4*>(groupWeight)[index];
+                    }
                     reinterpret_cast<float4*>(groupResidual)[index] = value;
                     sum += value.x * value.x + value.y * value.y +
                            value.z * value.z + value.w * value.w;
@@ -1320,6 +1324,13 @@ namespace {
             }
         }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (RegisterTiles > 0) {
+            if (rows == 1) {
+                cudaTriggerProgrammaticLaunchCompletion();
+            }
+        }
+#endif
         for (int offset = 16; offset > 0; offset >>= 1) {
             sum += __shfl_down_sync(0xffffffff, sum, offset);
         }
@@ -1354,7 +1365,7 @@ namespace {
                 for (int index = threadIdx.x; index < packedChannels;
                      index += THREADS) {
                     const float4 value = RegisterTiles ? retained[index / THREADS] : packedResidual[index];
-                    const float4 currentWeight = packedWeight[index];
+                    const float4 currentWeight = RegisterTiles ? retainedWeight[index / THREADS] : packedWeight[index];
                     const float4 norm = {
                         value.x * normScale * currentWeight.x,
                         value.y * normScale * currentWeight.y,
@@ -4032,7 +4043,7 @@ bool FastllmCudaQwen4HyperCombineRMSNorm(
         };
         // Keep each thread's residual in registers through the RMS reduction.
         // Emit its FP16 projection view from the same FP32 normalized values.
-        if (rows > 1 && groupChannels % 4 == 0 && groupChannels <= 2 * 4 * threads &&
+        if (rows >= 1 && groupChannels % 4 == 0 && groupChannels <= 2 * 4 * threads &&
             (!storageData || storageType == int(fastllm::FLOAT16)))
             launch(std::integral_constant<int, 2>{});
         else launch(std::integral_constant<int, 0>{});

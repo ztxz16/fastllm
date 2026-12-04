@@ -19,7 +19,7 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     if (width % groups || down.dims[1] != width || up.dims != std::vector<int>{width,rank} ||
         inject.dims != std::vector<int>{groups,width} ||
         rank > INT_MAX - groups ||
-        count < 8 || count > INT_MAX / std::max(width,rank+groups) ||
+        count == 0 || count > INT_MAX / std::max(width,rank+groups) ||
         (halfNormalized && (!DenseOn(*halfNormalized,devices) || halfNormalized->dataType != FLOAT16 ||
                             halfNormalized->dims != normalized.dims))) return false;
     if (scales &&
@@ -35,6 +35,24 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     if (SharesStorage(mixed, injection)) return false;
     // Let a configured kernel policy evaluate its FP32 projection candidates.
     if (!halfNormalized && kernels::Enabled()) return false;
+    if (count < 8) {
+        if (scales || count != 1 || groups != 4 ||
+            (width & 7) != 0 || width > 8192 || (rank & 7) != 0) return false;
+        auto dims = normalized.dims;
+        dims.back() = groups;
+        if (!PrepareOutput(injection, FLOAT32, dims, FastllmCudaGetDevice())) return false;
+        dims.back() = width / groups;
+        if (!PrepareOutput(mixed, mixedType, dims, FastllmCudaGetDevice())) return false;
+        Data lowRank;
+        auto lrDims = normalized.dims;
+        lrDims.back() = rank;
+        if (!PrepareOutput(lowRank, FLOAT32, lrDims, FastllmCudaGetDevice())) return false;
+        AssertInFastLLM(Qwen4HyperProjectReference(normalized, down, inject, lowRank, injection, groups),
+                        "Qwen HC decode projection failed");
+        AssertInFastLLM(Qwen4RunProjectedMix(nullptr, nullptr, normalized, lowRank, up, mixed, groups),
+                        "Qwen HC decode mix failed");
+        return true;
+    }
     const int rows = int(count);
     auto allocate = [&](Data &output, DataType type, std::vector<int> shape) {
         AssertInFastLLM(PrepareOutput(output, type, shape, FastllmCudaGetDevice()),

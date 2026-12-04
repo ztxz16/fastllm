@@ -235,7 +235,7 @@ bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int 
         normalized.dims.empty() || normalized.dims.back() <= 0 ||
         lowRank.dataType != FLOAT32 || up.dataType != FLOAT16) return false;
     const auto rows = normalized.Count(0) / normalized.dims.back();
-    if (rows < 8 && !(rows == 1 && groups == 4 && up.dims == std::vector<int>{10240, 320})) return false;
+    if (rows < 8 && !(rows == 1 && SupportsSingleProjectedMix(up, groups))) return false;
     Qwen4HyperMixProjected(normalized, lowRank, up, groups, mixed);
     return true;
 #endif

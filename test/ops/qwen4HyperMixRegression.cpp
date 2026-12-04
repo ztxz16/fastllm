@@ -39,18 +39,18 @@ static void CheckEqual(const Data &expected, const Data &actual, int pattern) {
 }
 
 static int CheckDispatch(Executor *executor) {
-    struct Shape { int rows, groups, channels, rank; DataType type, weightType; };
+    struct Shape { int rows, groups, channels, rank; DataType type, weightType; bool supported; };
     const Shape shapes[] = {
-        {1, 4, 2560, 320, FLOAT32, FLOAT16},
-        {8, 4, 2560, 320, FLOAT32, FLOAT16},
-        {1, 4, 2560, 320, FLOAT16, FLOAT16},
-        {1, 4, 2560, 320, BFLOAT16, FLOAT16},
-        {1, 4, 2560, 320, FLOAT32, FLOAT32},
-        {1, 4, 2560, 316, FLOAT32, FLOAT16},
-        {1, 4, 2048, 320, FLOAT32, FLOAT16},
-        {1, 2, 5120, 320, FLOAT32, FLOAT16},
-        {2, 4, 2560, 320, FLOAT32, FLOAT16},
-        {4, 4, 2560, 320, FLOAT32, FLOAT16}
+        {1, 4, 2560, 320, FLOAT32, FLOAT16, true},
+        {8, 4, 2560, 320, FLOAT32, FLOAT16, true},
+        {1, 4, 2560, 320, FLOAT16, FLOAT16, false},
+        {1, 4, 2560, 320, BFLOAT16, FLOAT16, false},
+        {1, 4, 2560, 320, FLOAT32, FLOAT32, false},
+        {1, 4, 2560, 316, FLOAT32, FLOAT16, false},
+        {1, 4, 2048, 320, FLOAT32, FLOAT16, true},
+        {1, 2, 5120, 320, FLOAT32, FLOAT16, false},
+        {2, 4, 2560, 320, FLOAT32, FLOAT16, false},
+        {4, 4, 2560, 320, FLOAT32, FLOAT16, false}
     };
     int checks = 0;
     for (const Shape &s : shapes) {
@@ -63,13 +63,47 @@ static int CheckDispatch(Executor *executor) {
 #ifdef CUDA_NO_TENSOR_CORE
         const bool expected = false;
 #else
-        const bool expected = checks < 2;
+        const bool expected = s.supported;
 #endif
         if (accepted != expected) throw std::runtime_error("unexpected projected HC dispatch");
         ++checks;
     }
     return checks;
 }
+
+#ifndef CUDA_NO_TENSOR_CORE
+// A non-specialized rank and an incomplete final warp group exercise the
+// general fused projection independently of the 320 x 10240 bitwise path.
+static int CheckGeneralDecode() {
+    constexpr int groups = 4, channels = 259, rank = 40, width = groups * channels;
+    std::mt19937 gen(312);
+    std::uniform_int_distribution<int> sample(-8, 8);
+    std::vector<float> w(width * rank), x(rank), r(width), ref(channels);
+    for (auto &v : w) v = sample(gen) / 16.f;
+    for (auto &v : x) v = sample(gen) / 8.f;
+    for (auto &v : r) v = sample(gen) / 8.f;
+    for (int i = 0; i < width; ++i) {
+        float dot = 0;
+        for (int j = 0; j < rank; ++j) dot += w[i * rank + j] * x[j];
+        ref[i % channels] += r[i] / (1.f + std::exp(-dot)) / groups;
+    }
+    Data input(FLOAT32, {1,1,width}, r), low(FLOAT32, {1,1,rank}, x), up(FLOAT16, {width,rank}, w);
+    for (auto *d : {&input, &low, &up}) ToGpu(*d);
+    for (auto dtype : {FLOAT16, FLOAT32}) {
+        Data out(dtype, {1,1,channels});
+        ToGpu(out);
+        if (!FastllmCudaQwen4HyperMixProjected(input, low, up, out, groups))
+            throw std::runtime_error("general HC decode launch declined");
+        ToDataType(out, FLOAT32);
+        out.ToDevice(CPU);
+        const float tol = dtype == FLOAT16 ? 5e-4f : 2e-6f;
+        for (int i = 0; i < channels; ++i)
+            if (!(std::fabs(reinterpret_cast<const float*>(out.cpuData)[i] - ref[i]) <= tol))
+                throw std::runtime_error("general HC decode differs from host reference");
+    }
+    return 2;
+}
+#endif
 
 int main() {
     int devices = 0;
@@ -80,6 +114,7 @@ int main() {
         executor->SetFirstDevice("cuda:0");
         int checks = CheckDispatch(executor);
 #ifndef CUDA_NO_TENSOR_CORE
+        checks += CheckGeneralDecode();
         constexpr int channels = 2560, groups = 4, rank = 320, width = channels * groups;
         std::mt19937 generator(817);
         std::uniform_real_distribution<float> random(-1.0f, 1.0f);

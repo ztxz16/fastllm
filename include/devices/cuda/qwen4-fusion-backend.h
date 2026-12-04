@@ -2,6 +2,10 @@
 #include "fastllm.h"
 
 namespace fastllm::qwen4 {
+inline bool SupportsSingleProjectedMix(const Data &up, int groups) {
+    return groups == 4 && up.dims.size() == 2 && up.dims[0] > 0 && up.dims[0] % groups == 0 &&
+           up.dims[1] > 0 && up.dims[1] % 8 == 0;
+}
 void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, Data &alphaWeight,
                 Data &qkv, Data &z, Data &beta, Data &alpha, bool decodeEquivalent, bool independentRegions,
                 const std::function<void()> &qkvReady);
