@@ -110,14 +110,15 @@ template <int M, int Cluster, int N = 128> struct Projection {
     static constexpr int LoadM = LargeTile ? M : M / Cluster;
     static constexpr int LoadN = LargeTile ? N / Cluster : N;
     static constexpr int ScaleN = N < 128 ? 128 : N;
-    static constexpr int Stages = LargeTile ? (LoadN == 32 ? 9 : LoadN == 64 ? 7 : 5)
+    static constexpr int TmaStoreStages = (LargeTile && ((LoadN == 128 && N == 256) || (LoadN == 64 && N == 128))) ? 1 : 2;
+    static constexpr int Stages = LargeTile ? (LoadN == 32 ? 9 : LoadN == 64 ? (TmaStoreStages == 1 ? 8 : 7) : (TmaStoreStages == 1 ? 6 : 5))
                                             : (M == 16 ? (Cluster == 2 ? 12 : 11) : 10);
     using SharedStorage = dg::layout::SM100FP8FP4GemmSharedStorage<
-        Stages, 2, 2, LoadM, LoadN, 128, LargeTile ? M : 16, LargeTile ? 64 : N, 128, ScaleN, 1,
+        Stages, 2, TmaStoreStages, LoadM, LoadN, 128, LargeTile ? M : 16, LargeTile ? 64 : N, 128, ScaleN, 1,
         cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t>;
     template<bool Swa = false> static auto Kernel() {
         return &dg::sm100_fp8_fp4_gemm_1d1d_impl<cute::UMMA::Major::K, cute::UMMA::Major::K, 32, 32, 32, 0, 0,
-                                                 0, M, N, 128, 1, 128, 128, 128, Stages, 2, 128, 128, Cluster,
+                                                 0, M, N, 128, 1, 128, 128, 128, Stages, TmaStoreStages, 128, 128, Cluster,
                                                  (!LargeTile && Cluster == 2), kSMs, !LargeTile, true, dg::GemmType::Normal, false,
                                                  cutlass::float_e4m3_t, cutlass::float_e4m3_t,
                                                  cutlass::bfloat16_t, std::conditional_t<Swa, SwaIdentity, dg::epilogue::operators::Identity>>;
@@ -378,6 +379,8 @@ static auto SelectProjection(int &count, int rows, int n, bool capturing, const 
         run = Projection<128, 2, 64>::Run;
     } else if (padM && evenTiles64 > kSMs && evenTiles64 <= 2 * kSMs && n % 128 == 0 && support.columns128) {
         run = Projection<128, 2, 128>::Run;
+    } else if (padM && support.columns256 && n % 256 == 0 && count > 128 && evenTiles256 >= 64 && evenTiles256 <= kSMs) {
+        run = Projection<128, 2, 256>::Run;
     } else if (padM && prefer128Over256 && count >= 256 && enoughWork) {
         run = Projection<128, 2, 128>::Run;
     } else if (padM && support.columns256 && n % 256 == 0 && count >= 256 && enoughWork) {

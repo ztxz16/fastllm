@@ -141,6 +141,7 @@ struct alignas(16) RouterPackValues { __nv_bfloat162 pairs[4]; };
 
 // Dual-role fused router finish + MegaMoE FP8/UE8M0 row packing:
 // Warp 0 selects top-8 experts while Warps 1..7 quantize input[row] -> qx/sf in parallel.
+template <bool Contiguous = false>
 __global__ void FinishAndPrepare(const float *products, const __nv_bfloat16 *input, const float *weight,
         const float *bias, int rows, bool normalize, float scale,
         uint2 *qx, uint8_t *sf, int64_t *qi, float *qs, const int *live, uint64_t *combineReady, int ranks) {
@@ -164,8 +165,9 @@ __global__ void FinishAndPrepare(const float *products, const __nv_bfloat16 *inp
     __shared__ float probabilities[Experts], keys[Experts], selectedKeys[Top], warpSums[2][8];
     __shared__ int selected[Top], candidates[Experts], numCandidates;
     __shared__ unsigned closeRanks;
-    const float *p = products + row * Experts + expert;
-    float probability = 1.f / (1.f + expf(-((p[0] + p[plane]) + p[2 * plane])));
+    const float *p = Contiguous ? (products + size_t(row) * (3 * Experts) + expert) : (products + row * Experts + expert);
+    const int stride = Contiguous ? Experts : plane;
+    float probability = 1.f / (1.f + expf(-((p[0] + p[stride]) + p[2 * stride])));
     probabilities[expert] = isfinite(probability) ? probability : 0.f;
     keys[expert] = RankKey(probability, bias[expert]);
     __syncthreads();

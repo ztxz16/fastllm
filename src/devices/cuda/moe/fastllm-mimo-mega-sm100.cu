@@ -26,7 +26,7 @@ constexpr int BN=128, BK=128, SMS=148, SMALL_CAP=32, MID_CAP=128;
 // Keep every buffer address identical when switching tiles, including the
 // scale-ring stride. All decode tiles share one arena and the same packed weights.
 constexpr int EP8_CAP=512;
-constexpr int RING=1920, SFRING=RING/16*128;
+constexpr int RING=3840, SFRING=RING/16*128;
 template<int BM, bool RegisterPull = false> struct Tile {
     static constexpr int STORE = BM <= 16 ? 8 : BM <= 64 ? 16 : BM <= 192 ? 32 : 24;
     static constexpr int STORE_L2 = BM == 240 ? 8 : STORE;
@@ -43,6 +43,7 @@ template<int BM, bool RegisterPull = false> struct Tile {
 static_assert(Tile<16>::STAGES == 11 && Tile<32>::STAGES == 10);
 static_assert(Tile<16, true>::STAGES == 12 && Tile<32, true>::STAGES == 11);
 static_assert(Tile<128, false>::STAGES == 7 && Tile<128, true>::STAGES == 8);
+static_assert(Tile<192, true>::STAGES == 7);
 thread_local std::string error;
 void check(cudaError_t s) { if (s != cudaSuccess) throw std::runtime_error(cudaGetErrorString(s)); }
 template<typename Kernel>
@@ -268,9 +269,9 @@ template<int R> struct Mega {
         void *workspace=nullptr,*gate=nullptr,*down=nullptr,*gateSf=nullptr,*downSf=nullptr;
         uint8_t *domains=nullptr;
         std::array<int64_t,R> peers{};
-        ActivationMaps smallMaps, batchMaps, wideMaps;
+        ActivationMaps smallMaps, batchMaps, midMaps, wideMaps, ultraMaps;
         BoundArena prefillArena;
-        Desc s1,w1,ws1,s2,w2,ws2;
+        Desc s1,w1,ws1,s2,w2,ws2,ultraS1,ultraS2;
         const PrefillPlan *preparedPrefill=nullptr;
         ~Layer() {
             int previous=0; cudaGetDevice(&previous);
@@ -333,6 +334,7 @@ template<int R> struct Mega {
             auto b=buffer(w);
             l->smallMaps.template bind<16>(b,RING);
             l->batchMaps.template bind<32>(b,RING);
+            l->midMaps.template bind<64>(b,RING);
             l->wideMaps.template bind<128>(b,RING);
             desc2(l->s1,b.l1_sf_buffer.base,SFRING,H/128,128,1,4,0);
             descWeight(l->w1,l->gate,2*I,H,LE,mxfp4);
@@ -348,7 +350,12 @@ template<int R> struct Mega {
                     using W4 = cutlass::detail::float_e2m1_unpacksmem_t;
                     check(cudaFuncSetAttribute(kernel<16,W4,CAP,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<16,true>::SMEM));
                     check(cudaFuncSetAttribute(kernel<32,W4,CAP,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<32,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<64,W4,CAP,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<64,true>::SMEM));
                     check(cudaFuncSetAttribute(kernel<128,W4,CAP,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<128,true>::SMEM));
+                    l->ultraMaps.template bind<192>(b,RING);
+                    desc2(l->ultraS1,b.l1_sf_buffer.base,SFRING,H/128,Tile<192>::SF_M,1,4,0);
+                    desc2(l->ultraS2,b.l2_sf_buffer.base,SFRING,I/128,Tile<192>::SF_M,1,4,0);
+                    check(cudaFuncSetAttribute(kernel<192,W4,CAP,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<192,true>::SMEM));
                 }
             }
             if constexpr (R == 1 || R == 8) {
@@ -457,12 +464,14 @@ template<int R> struct Mega {
             }
             const auto &maps = [&]() -> const ActivationMaps & {
                 if constexpr (prefill) return arena.maps;
+                if constexpr (BM == 192) return l.ultraMaps;
                 if constexpr (BM == 128) return l.wideMaps;
+                if constexpr (BM == 64) return l.midMaps;
                 if constexpr (BM == 32) return l.batchMaps;
                 return l.smallMaps;
             }();
-            const auto &s1=prefill ? arena.s1 : l.s1;
-            const auto &s2=prefill ? arena.s2 : l.s2;
+            const auto &s1=prefill ? arena.s1 : (BM == 192 ? l.ultraS1 : l.s1);
+            const auto &s2=prefill ? arena.s2 : (BM == 192 ? l.ultraS2 : l.s2);
             auto launch = [&](auto kernel, auto input) {
                 return cudaLaunchKernelEx(&config,kernel,y,(int *)nullptr,(uint32_t)rows,
                     dg::layout::SymBuffer<R>(addresses,l.rank),
@@ -567,9 +576,13 @@ extern "C" int fastllm_sm100_mega_moe_decode_capacity(int inputRows,int ranks) {
     if (ranks!=1 && ranks!=4 && ranks!=8) return 0;
     // The common batch/Graph shape selects both the bound and the tile. Never
     // select from local rows: idle and uneven ranks must launch the same tile.
+    if (ranks == 8) {
+        if (inputRows <= ranks * 16) return SMALL_CAP;
+        if (inputRows > ranks * CAP) return EP8_CAP;
+        if (inputRows <= ranks * 64) return MID_CAP;
+        return CAP;
+    }
     if (inputRows <= ranks * SMALL_CAP) return SMALL_CAP;
-    // A full EP8 128-row shard amortizes BM128; EP4 still favors BM32 there.
-    if (ranks == 8 && inputRows > ranks * CAP) return EP8_CAP;
     return inputRows < ranks * MID_CAP || (ranks == 4 && inputRows == ranks * MID_CAP) ? MID_CAP : CAP;
 }
 extern "C" size_t fastllm_sm100_mega_moe_workspace_bytes(int ranks) {
@@ -609,11 +622,15 @@ namespace {
 template<bool Prepacked>
 int runBatchedSm100(void *p,const void *x,void *y,const int32_t *i,const float *s,int rows,int capacity,const int *live) {
     if (p && static_cast<LayerBase *>(p)->ranks == 8 && rows >= 0 && rows <= capacity &&
-        (capacity == EP8_CAP || capacity == CAP || capacity == MID_CAP)) {
+        (capacity == EP8_CAP || capacity == CAP || capacity == MID_CAP || capacity == SMALL_CAP)) {
         const auto &l = *static_cast<Mega<8>::Layer *>(p);
         if (l.mxfp4) {
+            if (capacity == SMALL_CAP)
+                return Mega<8>::run<16,CAP,false,true,Prepacked>(p,x,y,i,s,rows,live);
             if (capacity == MID_CAP)
-                return Mega<8>::run<32,CAP,false,true,Prepacked>(p,x,y,i,s,rows,live);
+                return Mega<8>::run<64,CAP,false,true,Prepacked>(p,x,y,i,s,rows,live);
+            if (capacity == EP8_CAP)
+                return Mega<8>::run<192,CAP,false,true,Prepacked>(p,x,y,i,s,rows,live);
             return Mega<8>::run<128,CAP,false,true,Prepacked>(p,x,y,i,s,rows,live);
         }
     }
@@ -635,7 +652,7 @@ int runBatchedSm100(void *p,const void *x,void *y,const int32_t *i,const float *
 }
 extern "C" int fastllm_sm100_mega_moe_input_buffers(void *p, int capacity, FastllmMimoMegaInputBuffers *out) {
     if (!p || !out || static_cast<LayerBase *>(p)->ranks != 8) return 0;
-    if (capacity != MID_CAP && capacity != CAP && capacity != EP8_CAP) return 0;
+    if (capacity != SMALL_CAP && capacity != MID_CAP && capacity != CAP && capacity != EP8_CAP) return 0;
     auto &l = *static_cast<Mega<8>::Layer *>(p);
     auto b = Mega<8>::buffer(l.workspace);
     out->qx = b.input_token_buffer.template get_base_ptr<uint8_t>();

@@ -75,7 +75,7 @@
 namespace {
 
 constexpr int kCustomArMaxRanks = 8;
-constexpr int kCustomArMaxBlocks = 36;
+constexpr int kCustomArMaxBlocks = 144;
 constexpr int kCustomArThreads = 512;
 constexpr int kCustomArPushMaxBlocks = 256;
 constexpr size_t kCustomArPushMaxBytes = 1ULL * 1024ULL * 1024ULL;
@@ -1713,10 +1713,8 @@ void DrainAndReleaseCustomArAllocations(
 }
 
 constexpr size_t CustomArMaxBytes() {
-    // Match vLLM's custom-all-reduce registration envelope. TP=2 always uses
-    // the one-stage direct-read kernel; larger TP groups switch to two-stage
-    // instead of falling back at the old DeepSeek-only limit.
-    return 8ULL * 1024ULL * 1024ULL;
+    // Allow large Layer-0 dense MLP reductions (up to B=512 DP8 -> 32 MiB) in one shot.
+    return 32ULL * 1024ULL * 1024ULL;
 }
 
 bool CustomArUseTwoStage(size_t ranks, size_t bytes) {

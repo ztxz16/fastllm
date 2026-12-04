@@ -20,6 +20,7 @@
 #include "naive-n05-topk-prefill.cuh"
 #include "naive-n05-topk-compact-select.cuh"
 #include "../linear/fastllm-native-lowbit-prefill.cuh"
+#include "../linear/fastllm-bf16-lt.cuh"
 #include "devices/cuda/naive-n05-kv.cuh"
 #include "naive-n05-dsa-decode.cuh"
 #include "naive-n05-attention-small.cuh"
@@ -8022,7 +8023,7 @@ BF16 *LookupCachedRouterTerms(int device, const void *weightPtr, int k, int n) {
 }
 
 float *RouterProducts(const fastllm::Data &input, const fastllm::Data &weight,
-                      const fastllm::Data &scratch, int rows) {
+                      const fastllm::Data &scratch, int rows, bool *contiguousOut = nullptr) {
     using namespace fastllm;
     if (scratch.isFake || scratch.cudaDataBorrowed || !scratch.cudaData ||
         scratch.dataDevice != CUDA || scratch.dataDeviceIds != input.dataDeviceIds) return nullptr;
@@ -8043,6 +8044,14 @@ float *RouterProducts(const fastllm::Data &input, const fastllm::Data &weight,
             SplitRouterWeightVector<<<k * n / (8 * 256), 256>>>((const float *)weight.cudaData, terms, k * n);
         else
             SplitRouterWeight<<<(k * n + 255) / 256, 256>>>((const float *)weight.cudaData, terms, k * n);
+    }
+    if (contiguousOut) {
+        *contiguousOut = false;
+        if (rows >= 128 && rows <= 512 && k == 4096 && n == 256 &&
+            fastllm_bf16_lt::Matmul(input.cudaData, terms, products, rows, k, 3 * n, CUDA_R_32F)) {
+            *contiguousOut = true;
+            return products;
+        }
     }
     const float alpha = 1.f, beta = 0.f;
     auto status = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k,
@@ -8313,7 +8322,7 @@ bool FastllmCudaNaiveVerifyRouterPrepack(const fastllm::Data &input, const fastl
     using namespace naive_verify_router;
     if (!qx || !sf || !qi || !qs || !combineReady || ranks <= 0) return false;
     const int rows = RouterRows(input, weight, indices);
-    if (rows < 128 || topk != Top || weight.dims[0] != Experts ||
+    if (rows < 16 || topk != Top || weight.dims[0] != Experts ||
         bias.dims.size() != 1 || bias.dims[0] != Experts || bias.dataType != FLOAT32 ||
         bias.dataDevice != CUDA || bias.dataDeviceIds != input.dataDeviceIds ||
         !bias.cudaData || bias.strides.size() != 1 || bias.strides[0] != 1 ||
@@ -8326,14 +8335,22 @@ bool FastllmCudaNaiveVerifyRouterPrepack(const fastllm::Data &input, const fastl
             if (source == output || (source->cudaData && source->cudaData == output->cudaData)) return false;
     }
     if (indices.isFake || scores.isFake || InRouterScratch(scratch, bias)) return false;
-    float *products = RouterProducts(input, weight, scratch, rows);
+    bool contiguous = false;
+    float *products = RouterProducts(input, weight, scratch, rows, &contiguous);
     if (!products) return false;
     Output(indices, INT32, {rows, Top});
     Output(scores, FLOAT32, {rows, Top});
-    naive_verify_router::FinishAndPrepare<<<rows, Experts>>>(products, (const BF16 *)input.cudaData,
-        (const float *)weight.cudaData, (const float *)bias.cudaData, rows, normalize, scale,
-        static_cast<uint2 *>(qx), static_cast<uint8_t *>(sf), static_cast<int64_t *>(qi),
-        static_cast<float *>(qs), live, static_cast<uint64_t *>(combineReady), ranks);
+    if (contiguous) {
+        naive_verify_router::FinishAndPrepare<true><<<rows, Experts>>>(products, (const BF16 *)input.cudaData,
+            (const float *)weight.cudaData, (const float *)bias.cudaData, rows, normalize, scale,
+            static_cast<uint2 *>(qx), static_cast<uint8_t *>(sf), static_cast<int64_t *>(qi),
+            static_cast<float *>(qs), live, static_cast<uint64_t *>(combineReady), ranks);
+    } else {
+        naive_verify_router::FinishAndPrepare<false><<<rows, Experts>>>(products, (const BF16 *)input.cudaData,
+            (const float *)weight.cudaData, (const float *)bias.cudaData, rows, normalize, scale,
+            static_cast<uint2 *>(qx), static_cast<uint8_t *>(sf), static_cast<int64_t *>(qi),
+            static_cast<float *>(qs), live, static_cast<uint64_t *>(combineReady), ranks);
+    }
     CheckLaunch();
     return true;
 #else

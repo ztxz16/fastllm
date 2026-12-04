@@ -2951,7 +2951,7 @@ Data NaiveN05FlashModel::RunTarget(
                 bool selected = false;
                 if (!experts && localMoe && decodeWorkspace && verifying && !shardRouter &&
                     !attentionRouterReady && !routerNeedsNorm && tpEp8MegaState && prefillScores &&
-                    !usePrefillEpArena && length >= 128) {
+                    !usePrefillEpArena && length >= 16) {
                     void *qx = nullptr, *sf = nullptr, *qi = nullptr, *qs = nullptr, *ready = nullptr;
                     int epN = 0;
                     if (FastllmCudaGetMimoEp8MegaInputBuffers(*tpEp8MegaState, tpRank, layer, maxLocalRows,
