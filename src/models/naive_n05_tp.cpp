@@ -529,6 +529,43 @@ void NaiveN05FlashModel::PrepareTensorParallel() {
         vocabScheme[tpDevices[r]] = {tpVocabRanges.back()};
     }
     split("lm_head.weight", vocabScheme, 0);
+    tpReplicatedLmHead.clear();
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (draftEnabled && !pdPrefillOnly && attentionDP == ranks && ranks == 8 &&
+        weight["lm_head.weight"].dataType == DataType::BFLOAT16 &&
+        FastllmCudaPeerAccessInit(tpDevices)) {
+        const int prevDev = FastllmCudaGetDevice();
+        tpReplicatedLmHead.resize(ranks);
+        bool ok = true;
+        for (int r = 0; r < ranks && ok; ++r) {
+            FastllmCudaSetDevice(tpDevices[r]);
+            size_t freeBytes = 0, totalBytes = 0;
+            if (FastllmCudaRuntimeArch() != 103 || cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess ||
+                freeBytes < size_t(vocab) * embed_dim * sizeof(uint16_t)) {
+                ok = false;
+                break;
+            }
+            auto &dst = tpReplicatedLmHead[r];
+            dst.dataType = DataType::BFLOAT16;
+            dst.UpdateUnitSize();
+            dst.Resize({vocab, embed_dim});
+            dst.ToDevice(DataDevice::CUDA, {tpDevices[r]}, false);
+            dst.Allocate(false);
+            for (int src = 0; src < ranks && ok; ++src) {
+                const auto &shard = *weight["lm_head.weight"].multiDeviceDatas.at(tpDevices[src]);
+                const size_t rowStart = size_t(tpVocabRanges[src].first);
+                const size_t rowCount = size_t(tpVocabRanges[src].second - tpVocabRanges[src].first);
+                const size_t copyBytes = rowCount * size_t(embed_dim) * sizeof(uint16_t);
+                ok = FastllmCudaMemcpyPeerAsyncCurrentThread(tpDevices[r],
+                    static_cast<uint16_t *>(dst.cudaData) + rowStart * embed_dim,
+                    tpDevices[src], shard.cudaData, copyBytes);
+            }
+            FastllmCudaSyncCurrentThreadStream();
+        }
+        FastllmCudaSetDevice(prevDev);
+        if (!ok) tpReplicatedLmHead.clear();
+    }
+#endif
     tpMoeWeights.resize(ranks); tpMoeBiases.resize(ranks);
     for (int r = 0; r < ranks; ++r) {
         tpMoeWeights[r].resize(block_cnt); tpMoeBiases[r].resize(block_cnt);
@@ -2213,10 +2250,11 @@ void NaiveN05FlashModel::TPDecodeState::ClearGraphs() {
         ranks[rank]->exec = ranks[rank]->graph = nullptr;
         ranks[rank]->ok = true;
         ranks[rank]->directSamplingLogits = false;
+        ranks[rank]->replicatedLmHead = false;
     }
     FastllmCudaGraphMemoryPoolRelease(reservedPointers);
     reservedPointers.clear();
-    warmed = captured = disabled = active = preparedEager = false;
+    warmed = captured = disabled = active = preparedEager = replicatedLmHead = false;
 }
 
 NaiveN05FlashModel::TPDecodeState::~TPDecodeState() { ClearGraphs(); }
@@ -3027,6 +3065,7 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
         const bool unsafeMoe = FastllmCudaMergeMOEUsedGraphUnsafeFallback();
         if (unsafeMoe) r.ok = false;
         r.directSamplingLogits = buf.directSamplingLogits;
+        r.replicatedLmHead = buf.replicatedLmHead;
         const bool separateSelection = state.mode == TPDecodeState::Capture &&
             !attentionParallel && tpServingState && tpServingState->preparing && state.selection.count;
         if (state.selection.count && !separateSelection)
@@ -3664,7 +3703,11 @@ Data NaiveN05FlashModel::ForwardTensorParallel(const Data &inputIds, const Data 
                 linearizeVerifyRing();
                 ringVerify = false;
             }
-        } else state.captured = true;
+        } else {
+            state.captured = true;
+            state.replicatedLmHead = !state.ranks.empty() && std::all_of(state.ranks.begin(), state.ranks.end(),
+                [](const auto &r) { return r->replicatedLmHead; });
+        }
     }
     // Startup uses borrowed descriptor-only caches, not normal request-owned
     // pages. A failed shape is simply unavailable; eager fallback starts with

@@ -20,7 +20,7 @@ struct NaiveN05FlashModel::TargetWorkspace {
     Data denseGate, denseUp, denseDown;
     const Data *samplingLogits = nullptr; // Serving-owned, fixed maximum shape.
     int samplingOffset = 0;
-    bool directSamplingLogits = false;
+    bool directSamplingLogits = false, replicatedLmHead = false;
     std::map<int, Data> features;
     FastllmNaiveDecodeScratch decode;
     const void *const *cacheTable = nullptr;
@@ -97,7 +97,7 @@ struct NaiveN05FlashModel::TPDecodeState {
         std::shared_ptr<void> draftVerification;
         void *draftFused = nullptr;
         const void *draftHidden = nullptr;
-        bool ok = true, directSamplingLogits = false;
+        bool ok = true, directSamplingLogits = false, replicatedLmHead = false;
         std::vector<void *> communicationPointers;
         std::vector<size_t> captureAllocations;
     };
@@ -110,7 +110,7 @@ struct NaiveN05FlashModel::TPDecodeState {
     int capacity = 0, region = 0, rows = 1;
     bool verifying = false, collectHidden = false, dynamicCache = false;
     LogitsSelection selection;
-    bool warmed = false, captured = false, disabled = false, active = false;
+    bool warmed = false, captured = false, disabled = false, active = false, replicatedLmHead = false;
     // A failed capture can still execute the successfully warmed verification
     // kernels eagerly, using the same bounded buffers and dynamic KV bindings.
     bool preparedEager = false;

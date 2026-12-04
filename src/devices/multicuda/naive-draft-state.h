@@ -394,6 +394,7 @@ struct NaiveN05FlashModel::DraftWorkspace {
     // request registry lock protects its row order and the generation of done.
     std::vector<std::vector<int>> projectedHeadRows;
     std::vector<const void *> gatheredHeadBuffers;
+    bool replicatedHeadProjected = false;
     void *gatheredHeadReady = nullptr;
     void DrainProjectedHead() {
         if (projectedHeadRows.empty()) return;
@@ -406,6 +407,7 @@ struct NaiveN05FlashModel::DraftWorkspace {
         FastllmCudaSetDevice(previous);
         projectedHeadRows.clear();
         gatheredHeadBuffers.clear();
+        replicatedHeadProjected = false;
     }
     void *ownerPacket = nullptr;
     bool UploadOwner(const DraftContext &context, int anchor, int length, Data &table) {

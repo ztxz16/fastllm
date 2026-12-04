@@ -951,7 +951,11 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
             graph.ClearGraphs(); graph.disabled = true;
             graphDecode = false;
             fprintf(stderr, "[Fastllm] Naive attention DP graph unavailable; using eager.\n");
-        } else graph.captured = true;
+        } else {
+            graph.captured = true;
+            graph.replicatedLmHead = !graph.ranks.empty() && std::all_of(graph.ranks.begin(), graph.ranks.end(),
+                [](const auto &r) { return r->replicatedLmHead; });
+        }
     }
     if (state.servingPadded && !graphDecode)
         throw AttentionParallelState::UnsupportedServingLayout{};
@@ -991,7 +995,30 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                 row += batch->lengths[seq];
             }
         };
-        if (graphDecode && tpDecodeState->captured) {
+        const bool replicatedGraphHead = graphDecode && tpDecodeState->captured && tpDecodeState->replicatedLmHead;
+        if (replicatedGraphHead) {
+            bool ok = true;
+            gatherRows.assign(tpDevices.size(), {});
+            for (size_t rank = 0; rank < tpDevices.size() && ok; ++rank) {
+                const auto &storage = *tpDecodeState->ranks[rank]->storage;
+                const auto &head = storage.buffers.logitsBf16;
+                const auto &grp = state.groups[rank];
+                int localRow = 0;
+                for (size_t s = 0; s < grp.sequenceIndices.size(); ++s) {
+                    const int seq = grp.sequenceIndices[s];
+                    const int len = grp.lengths[s];
+                    if (seq < liveRows) {
+                        const auto &dst = *capture->logitsDestinations[seq];
+                        if (dst.dataDeviceIds.size() != 1 || dst.dataDeviceIds.front() != tpDevices[rank]) { ok = false; break; }
+                        gatherRows[rank].push_back({static_cast<float *>(dst.cudaData), localRow, dst.dims[0]});
+                    }
+                    localRow += len;
+                }
+                if (!storage.gatherReady || head.dataType != BFLOAT16 || !head.cudaData ||
+                    head.expansionBytes < size_t(localRow) * vocab * sizeof(uint16_t)) ok = false;
+            }
+            if (!ok) gatherRows.clear();
+        } else if (graphDecode && tpDecodeState->captured) {
             for (size_t rank = 0; rank < tpDevices.size(); ++rank) {
                 const auto &storage = *tpDecodeState->ranks[rank]->storage;
                 const auto &head = storage.buffers.logitsBf16;
@@ -1040,26 +1067,37 @@ Data NaiveN05FlashModel::ForwardAttentionParallel(const Data &inputIds, const Da
                 logitShards.push_back({static_cast<const uint16_t *>(head.cudaData), range.first, width});
             }
         }
+        const bool replicatedGraphHead = graphDecode && tpDecodeState->captured && tpDecodeState->replicatedLmHead;
         auto gather = [&](int rank, int) {
             const auto &rows = gatherRows[rank];
             if (rows.empty()) return;
-            if (graphDecode) {
-                for (const auto &producer : tpDecodeState->ranks)
-                    FastllmCudaCurrentThreadStreamWaitEvent(producer->storage->gatherReady);
-            } else {
-                for (const auto &producer : state.ranks)
-                    FastllmCudaCurrentThreadStreamWaitEvent(producer.gatherReady);
-            }
-            // Rotate shards by rank so each GPU starts on its local shard and
-            // traverses peers in a conflict-free ring without NVLink incast.
-            std::vector<FastllmCudaLogitShard> rotated(logitShards.size());
-            const size_t nShards = logitShards.size();
-            for (size_t i = 0; i < nShards; ++i)
-                rotated[i] = logitShards[(size_t(rank) + i) % nShards];
             const bool rawBf16 = capture && capture->rawBf16Logits;
-            AssertInFastLLM((rawBf16 ? FastllmCudaGatherBf16LogitsRaw : FastllmCudaGatherBf16Logits)(
-                rotated.data(), rotated.size(), rows.data(), rows.size(), vocab),
-                "Naive verification logits gather failed");
+            if (replicatedGraphHead) {
+                FastllmCudaCurrentThreadStreamWaitEvent(tpDecodeState->ranks[rank]->storage->gatherReady);
+                const FastllmCudaLogitShard localShard{
+                    static_cast<const uint16_t *>(tpDecodeState->ranks[rank]->storage->buffers.logitsBf16.cudaData),
+                    0, vocab};
+                AssertInFastLLM((rawBf16 ? FastllmCudaGatherBf16LogitsRaw : FastllmCudaGatherBf16Logits)(
+                    &localShard, 1, rows.data(), rows.size(), vocab),
+                    "Naive replicated verification logits gather failed");
+            } else {
+                if (graphDecode) {
+                    for (const auto &producer : tpDecodeState->ranks)
+                        FastllmCudaCurrentThreadStreamWaitEvent(producer->storage->gatherReady);
+                } else {
+                    for (const auto &producer : state.ranks)
+                        FastllmCudaCurrentThreadStreamWaitEvent(producer.gatherReady);
+                }
+                // Rotate shards by rank so each GPU starts on its local shard and
+                // traverses peers in a conflict-free ring without NVLink incast.
+                std::vector<FastllmCudaLogitShard> rotated(logitShards.size());
+                const size_t nShards = logitShards.size();
+                for (size_t i = 0; i < nShards; ++i)
+                    rotated[i] = logitShards[(size_t(rank) + i) % nShards];
+                AssertInFastLLM((rawBf16 ? FastllmCudaGatherBf16LogitsRaw : FastllmCudaGatherBf16Logits)(
+                    rotated.data(), rotated.size(), rows.data(), rows.size(), vocab),
+                    "Naive verification logits gather failed");
+            }
             if (deferred) FastllmCudaEventRecordCurrentThread((*events)[rank]);
         };
         if (deferred) {

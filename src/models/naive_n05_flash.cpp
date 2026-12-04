@@ -1131,6 +1131,8 @@ Data NaiveN05FlashModel::RunTarget(
             localWeight("lm_head.weight"), buf.logits);
 #endif
     Data *headBranch = nullptr;
+    bool usedReplicatedTargetHead = false;
+    Data *replicatedTargetNormed = nullptr;
     bool localHiddenReady = localDense;
     const bool canReusePrefillProjections = !decodeWorkspace && !verifying && attentionParallel &&
         AttentionTPSize() == 1 && (!capture || (!capture->collectHidden && capture->prefixes.empty())) &&
@@ -3149,6 +3151,14 @@ Data NaiveN05FlashModel::RunTarget(
         const bool collectIntoFeature = localMoe && layer + 1 < block_cnt && tpRank == 0 &&
             captureHidden && !capture->packedOutput && !capture->peerFeatures && workspace && capture->borrowOutputs &&
             !decodeWorkspace && !capture->verifying;
+        const bool useReplicatedTargetHead = localMoe && decodeWorkspace && gatherBf16 &&
+            attentionParallel && AttentionTPSize() == 1 &&
+            ((tpServingState && tpServingState->preparing) ||
+             (tpDecodeState && tpDecodeState->captured && tpDecodeState->replicatedLmHead)) &&
+            tpRank >= 0 && size_t(tpRank) < tpReplicatedLmHead.size() &&
+            !tpReplicatedLmHead[tpRank].dims.empty() &&
+            !tpDevices.empty() && (inputIds.dims[1] % int(tpDevices.size()) == 0) &&
+            length == inputIds.dims[1] / int(tpDevices.size()) && length >= 128 && length != 192;
         if (localMoe) {
             // The vocabulary head and draft feature consumers require world
             // order. No intermediate attention or MoE layer needs that gather.
@@ -3156,7 +3166,12 @@ Data NaiveN05FlashModel::RunTarget(
                 buf.last.dataType = BFLOAT16; buf.last.UpdateUnitSize();
                 buf.last.Resize({1, inputIds.dims[1], embed_dim});
                 buf.last.ToDevice(CUDA, {gpu}, false); buf.last.Allocate(false);
-                attentionParallel->transfer->Collect(tpRank, normed.cudaData, buf.last.cudaData, size_t(embed_dim) * 2);
+                if (useReplicatedTargetHead) {
+                    usedReplicatedTargetHead = true;
+                    replicatedTargetNormed = &normed;
+                } else {
+                    attentionParallel->transfer->Collect(tpRank, normed.cudaData, buf.last.cudaData, size_t(embed_dim) * 2);
+                }
             }
             // Feature capture needs every row. Ordinary prefill passes only
             // the last local row of each sequence to the vocabulary head.
@@ -3274,8 +3289,13 @@ Data NaiveN05FlashModel::RunTarget(
             else norm(hidden, localWeight("model.norm.weight"), last);
         }
 #endif
+        buf.replicatedLmHead = usedReplicatedTargetHead && replicatedTargetNormed != nullptr;
         // Conversions must not free addresses retained by the graph.
-        Linear(last, localWeight("lm_head.weight"), Data(), buf.logitsBf16);
+        if (buf.replicatedLmHead) {
+            Linear(*replicatedTargetNormed, tpReplicatedLmHead[tpRank], Data(), buf.logitsBf16);
+        } else {
+            Linear(last, localWeight("lm_head.weight"), Data(), buf.logitsBf16);
+        }
         if (!gatherBf16) ToDataType(buf.logitsBf16, logits, DataType::FLOAT32);
         return Data();
     }
