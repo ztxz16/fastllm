@@ -25,12 +25,15 @@ TEXT_COLOR = (45, 52, 64)
 
 @dataclass(frozen=True)
 class ChartSpec:
-    """描述一个随Batch变化的后端对比子图。"""
+    """/**
+     * 描述性能报告中一个随 Batch 变化的后端对比子图。
+     * 绘图工具按此不可变配置读取现有结果行，不采集性能数据或执行测试。
+     */"""
 
-    title: str
-    field: str
-    unit: str
-    reference: float = None
+    title: str  # 子图标题；当前内置绘图字体适合使用 ASCII 文本。
+    field: str  # 从性能结果行读取的指标键名。
+    unit: str  # 纵轴显示单位，仅用于标注，不转换原始数值。
+    reference: float = None  # 可选水平参考线的数值，与指标同单位；None 表示不绘制。
 
 
 def model_performance_chart_specs(workload):

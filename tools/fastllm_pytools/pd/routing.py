@@ -12,27 +12,39 @@ POLICIES = ("round_robin", "random", "power_of_two", "cache_aware", "kv_aware",
 
 @dataclass
 class Worker:
-    name: str
-    url: str
-    role: str
-    model: str
-    boot: str
-    healthy: bool = False
-    failures: int = 0
-    successes: int = 0
-    inflight: int = 0
-    backend_load: object = None
-    load_at: float = 0.0
-    history: OrderedDict = field(default_factory=OrderedDict)
-    cached: dict = field(default_factory=dict)
-    cache_sequence: int = 0
+    """/**
+     * 保存 Router 注册表中一个服务实例的选路状态。
+     * 这里的 Worker 是 P、D 或完整推理服务，不是实例内部的 TP worker。
+     * C++ 注册表在锁内维护健康、负载和缓存信息；boot 用于隔离重启前的旧消息。
+     */"""
+
+    name: str  # 注册时提供的服务实例名，作为 Registry 内的查找键。
+    url: str  # 该服务的 HTTP 基础地址，供 Router 发送控制和推理请求。
+    role: str  # 服务角色：p、d 或 full，用于按职责筛选候选。
+    model: str  # 注册的部署模型标识，必须与选路请求的模型标识匹配。
+    boot: str  # 服务本次启动标识；重启后更换，用于拒绝旧探测、负载及缓存消息。
+    healthy: bool = False  # 连续成功达到阈值后置真，连续失败达到阈值后置假；假时不选用。
+    failures: int = 0  # 连续健康探测失败次数；收到成功结果时清零。
+    successes: int = 0  # 连续健康探测成功次数；收到失败结果时清零。
+    inflight: int = 0  # Router 尚未释放的选路租约数；不是后端当前执行批次的请求数。
+    backend_load: object = None  # 后端上报的未完成请求数；power_of_two 在未知或过期时回退到 inflight。
+    load_at: float = 0.0  # 最近接受负载上报时的注册表时钟秒数，默认使用单调时钟。
+    history: OrderedDict = field(default_factory=OrderedDict)  # 前缀键 → 历史 Token 序列；用于 cache_aware，不证明 KV 驻留。
+    cached: dict = field(default_factory=dict)  # 缓存键 → 后端发布的 Token 序列；供 kv_aware 使用。
+    cache_sequence: int = 0  # 缓存事件序号；事件缺口后置 -1 并清目录，收到重置或完整快照后恢复。
 
 
 @dataclass(frozen=True)
 class Lease:
-    worker: str
-    boot: str
-    ticket: int
+    """/**
+     * 标识 Router 一次服务选择产生的不可变计数租约。
+     * Registry 据此找到选定服务，并在请求收尾时只扣减一次 inflight；
+     * 这不是 KV 读取租约，不拥有模型或 GPU 内存。
+     */"""
+
+    worker: str  # 被选中的服务注册名，对应 Worker.name。
+    boot: str  # 选择时的服务启动标识，防止旧租约扣减重启后实例的计数。
+    ticket: int  # 本 Registry 每次选择时递增生成的票号，用于识别和去重释放。
 
 
 class Registry:

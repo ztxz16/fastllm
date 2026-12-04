@@ -7,17 +7,21 @@ from typing import Any, Dict, Optional
 
 @dataclass(frozen=True)
 class ToolCallConstraintSpec:
-    """Backend-neutral prototype for future toolcall constrained decoding."""
+    """/**
+     * 保存由请求描述编译出的后端无关工具调用约束原型。
+     * 适配器按模型格式构造可用约束，再尝试调用后端接口；生成此对象不代表
+     * 原生解码已经消费全部约束。frozen 不冻结嵌套字典，to_dict 返回复制内容。
+     */"""
 
-    version: int
-    backend: str
-    descriptor: Dict[str, Any]
-    structural_tag: Optional[Dict[str, Any]] = None
-    name_constraint: Optional[Dict[str, Any]] = None
-    parameter_name_constraint: Optional[Dict[str, Any]] = None
-    name_grammar: Optional[str] = None
-    json_schemas: Dict[str, Any] = field(default_factory=dict)
-    notes: tuple[str, ...] = ()
+    version: int  # 约束原型的数据格式版本，当前编译器输出 1。
+    backend: str  # 原型目标标识，当前为 fastllm_toolcall_prototype，并非实际执行后端的证明。
+    descriptor: Dict[str, Any]  # 复制后的请求约束描述，保留工具集合与选择语义。
+    structural_tag: Optional[Dict[str, Any]] = None  # 可用的结构标签约束；未支持该格式时为 None。
+    name_constraint: Optional[Dict[str, Any]] = None  # 工具名枚举及相关格式约束；不可构造时为 None。
+    parameter_name_constraint: Optional[Dict[str, Any]] = None  # 顶层参数名约束；不等于完整参数值校验。
+    name_grammar: Optional[str] = None  # 可供后端使用的工具名语法文本；无对应语法时为 None。
+    json_schemas: Dict[str, Any] = field(default_factory=dict)  # 严格模式工具名 → 复制的参数 schema。
+    notes: tuple[str, ...] = ()  # 原型能力、未支持部分等说明，避免把编译成功视作约束已生效。
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -36,10 +40,16 @@ class ToolCallConstraintSpec:
 
 @dataclass(frozen=True)
 class ConstraintApplyResult:
-    applied: bool
-    mode: Optional[str]
-    spec: Optional[ToolCallConstraintSpec]
-    message: str = ""
+    """/**
+     * 记录工具约束适配器尝试调用后端设置接口的结果。
+     * 此不可变记录用于服务诊断；接口调用成功不证明后端实现了所有约束，
+     * 生成输出仍需经过工具解析与校验。
+     */"""
+
+    applied: bool  # 已找到并成功调用某个约束设置接口时为真；不表示工具执行成功。
+    mode: Optional[str]  # 实际采用的约束接口模式；未应用时为 None。
+    spec: Optional[ToolCallConstraintSpec]  # 本次编译的约束原型；无法生成描述时为 None。
+    message: str = ""  # 应用结果或能力不足的说明；没有补充信息时为空。
 
 
 def compile_tool_call_constraint(

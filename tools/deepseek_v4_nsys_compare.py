@@ -32,14 +32,20 @@ VLLM_ATTENTION_PATTERN = "%sparse_mla_decode_dsv4_kernel%"
 
 @dataclass
 class Operator:
-    engine: str
-    family: str
-    name: str
-    calls: int
-    total_gpu_ms: float
-    average_kernel_us: float
-    calls_per_rank_token: float
-    gpu_us_per_rank_token: float
+    """/**
+     * 保存 Nsight Systems 数据库中一个 kernel 名称的聚合统计。
+     * 对比脚本读取 Graph 回放记录后构造此行，用于分类汇总与报告输出，
+     * 不启动或持有 GPU 任务；累计 kernel 时长不等于端到端墙钟耗时。
+     */"""
+
+    engine: str  # 数据来源引擎标识，如 fastllm 或 vllm。
+    family: str  # 按 kernel 名称归类的算子族，用于聚合对比。
+    name: str  # Nsight Systems 记录的完整 kernel 名称。
+    calls: int  # 当前统计范围内该 kernel 的调用总次数，包含各 GPU rank。
+    total_gpu_ms: float  # 各次 kernel GPU 执行时长之和，单位毫秒。
+    average_kernel_us: float  # 单次 kernel 平均执行时长，单位微秒。
+    calls_per_rank_token: float  # 总调用次数 /（rank 数 × 推导出的回放 Token 数）。
+    gpu_us_per_rank_token: float  # 总 GPU 微秒数除以相同的 rank × 回放 Token 分母。
 
 
 def parse_args() -> argparse.Namespace:

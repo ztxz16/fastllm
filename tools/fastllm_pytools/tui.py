@@ -84,65 +84,84 @@ MODELSCOPE_MODEL_CHOICES: Sequence[Choice] = _flatten_modelscope_model_choices()
 
 @dataclass
 class DeployConfig:
-    name: str = ""
-    command: str = "server"
-    model: str = ""
-    model_name: str = ""
-    host: str = "0.0.0.0"
-    port: str = "8080"
-    device: str = "cuda"
-    cuda_device_id: str = "0"
-    tp: str = "2"
-    cudapp: str = "2"
-    device_custom: str = ""
-    enable_moe_hybrid: bool = False
-    moe_device: str = "numa"
-    moe_device_layers: str = "10000"
-    moe_device_custom: str = ""
-    dtype: str = "auto"
-    dtype_custom: str = ""
-    moe_dtype: str = "auto"
-    moe_dtype_custom: str = ""
-    gpu_mem_ratio: str = "0.9"
-    chunked_prefill_size: str = "auto"
-    kv_cache_dtype: str = "auto"
-    moe_atype: str = "auto"
-    enable_thinking: str = "auto"
-    tokens: str = "auto"
-    threads: str = "auto"
-    kv_cache_limit: str = "auto"
-    mtp: str = "auto"
-    max_batch: str = "auto"
-    max_context_length: str = "auto"
-    temperature: str = ""
-    top_p: str = ""
-    top_k: str = ""
-    repeat_penalty: str = ""
-    api_key: str = ""
-    hide_input: bool = False
-    cache_dir: str = ""
-    ori: str = ""
-    extra_args: str = ""
-    env_vars: str = ""
+    """/**
+     * 保存终端界面中一份可编辑、可持久化的 ftllm 部署配置。
+     * 界面将文本输入保存为字符串，校验后再构造启动命令与环境变量；
+     * 可选项的 auto 或空值通常表示省略该参数，使用命令行入口默认值。
+     * 本配置不持有服务进程或模型资源，修改它不会直接改变已运行的服务。
+     */"""
+
+    name: str = ""  # 保存到首页命令列表的配置名称；新建流程可自动填入。
+    command: str = "server"  # ftllm 子命令：server、webui 或 run。
+    model: str = ""  # 本地模型目录或 GGUF 文件路径，启动前须填写并校验。
+    model_name: str = ""  # server 对外暴露的模型名；留空时按模型路径推导。
+    host: str = "0.0.0.0"  # API 服务监听地址，默认监听所有网络接口。
+    port: str = "8080"  # server/webui 监听端口的文本值，由命令构造器传入。
+    device: str = "cuda"  # 主设备选择，如 cuda、tp、cudapp、cpu 或 custom。
+    cuda_device_id: str = "0"  # 单卡 CUDA 的设备序号；仅 device=cuda 时使用。
+    tp: str = "2"  # 张量并行卡数或逗号分隔的卡号；仅 device=tp 时生成 --tp 参数。
+    cudapp: str = "2"  # 多卡串行的卡数或卡号列表；用于构造 --device cudapp=...。
+    device_custom: str = ""  # device=custom 时使用的完整设备或分配描述。
+    enable_moe_hybrid: bool = False  # 为真时传入 MoE 设备及层数，启用相应混合放置配置。
+    moe_device: str = "numa"  # 混合放置时指定 MoE 层使用的设备，如 numa 或 disk。
+    moe_device_layers: str = "10000"  # 从末尾起放置的 MoE 层数；-1 表示全部，默认大值覆盖现有层。
+    moe_device_custom: str = ""  # 保留的自定义 MoE 设备字段；当前命令构造器未读取。
+    dtype: str = "auto"  # 主模型权重类型选择；custom 时读取 dtype_custom。
+    dtype_custom: str = ""  # 自定义主模型权重类型参数，仅 dtype=custom 时生效。
+    moe_dtype: str = "auto"  # MoE 权重类型选择；custom 时读取 moe_dtype_custom。
+    moe_dtype_custom: str = ""  # 自定义 MoE 权重类型参数，仅 moe_dtype=custom 时生效。
+    gpu_mem_ratio: str = "0.9"  # GPU 显存使用比例的文本值，默认 0.9 即 90%。
+    chunked_prefill_size: str = "auto"  # 每个 Prefill 分块的 Token 数；auto 表示不指定。
+    kv_cache_dtype: str = "auto"  # KV 缓存数据类型；auto 表示使用入口默认值。
+    moe_atype: str = "auto"  # MoE 激活数据类型；auto 表示使用入口默认值。
+    enable_thinking: str = "auto"  # 模型支持的思考开关选择；auto 表示不显式覆盖。
+    tokens: str = "auto"  # 用于计算分页 KV 池最大页数的总 Token 容量，不是每请求输出长度。
+    threads: str = "auto"  # CPU 线程数的文本值；auto 表示由推理入口决定。
+    kv_cache_limit: str = "auto"  # KV 缓存容量上限文本，如 1g；auto 表示不指定。
+    mtp: str = "auto"  # MTP 每步 draft Token 数；0 关闭，auto 不指定。
+    max_batch: str = "auto"  # 最大同时推理请求数；auto 表示不指定。
+    max_context_length: str = "auto"  # 单请求输入加输出的最大 Token 数；用于 server，auto 不指定。
+    temperature: str = ""  # server 默认采样温度的覆盖值；留空沿用模型默认值。
+    top_p: str = ""  # server 默认核采样概率阈值的覆盖值；留空不覆盖。
+    top_k: str = ""  # server 默认候选 Token 数的覆盖值；留空不覆盖。
+    repeat_penalty: str = ""  # server 默认重复惩罚系数的覆盖值；留空不覆盖。
+    api_key: str = ""  # server 的 Bearer 鉴权凭据；空字符串表示不配置鉴权。
+    hide_input: bool = False  # 为真时向 server 传入 --hide_input，隐藏输入日志。
+    cache_dir: str = ""  # 模型缓存目录；空字符串表示沿用入口默认路径。
+    ori: str = ""  # GGUF 模型对应的原始模型/Tokenizer 路径，仅 GGUF 启动时传入。
+    extra_args: str = ""  # 用 shlex 拆分后追加到 ftllm 命令末尾的额外参数。
+    env_vars: str = ""  # 启动环境变量文本，格式为 KEY=VALUE KEY2=VALUE2。
 
 
 @dataclass
 class ModelScopeDownloadConfig:
-    model_id: str = "Qwen/Qwen3-0.6B"
-    model_id_custom: str = ""
-    target_dir: str = ""
-    max_workers: str = "4"
-    custom_args: str = ""
+    """/**
+     * 保存终端界面一次 ModelScope 模型下载的输入配置。
+     * 界面填充默认目录并校验后交给下载函数构造 SDK 参数；
+     * 本对象不保存下载线程、文件句柄或完成状态。
+     */"""
+
+    model_id: str = "Qwen/Qwen3-0.6B"  # 预设模型仓库 ID；custom 表示读取 model_id_custom。
+    model_id_custom: str = ""  # 自定义仓库 ID，格式如组织/模型名；仅 custom 选择时使用。
+    target_dir: str = ""  # 下载目标目录；界面按模型 ID 填入默认值，执行前要求非空。
+    max_workers: str = "4"  # SDK 下载线程数的文本值，要求正整数；空值执行时按 4 处理。
+    custom_args: str = ""  # snapshot_download 附加参数，格式 key=value; key=value，可覆盖基础参数。
 
 
 @dataclass
 class FormField:
-    key: str
-    label: str
-    kind: str
-    help: str
-    choices: Sequence[Choice] = ()
-    visible: Optional[Callable[[DeployConfig], bool]] = None
+    """/**
+     * 描述终端部署或下载表单中的一个控件。
+     * 表单渲染与编辑逻辑共享此描述，实际值保存在配置对象中；
+     * 可见性回调只决定是否展示字段，不执行部署或下载。
+     */"""
+
+    key: str  # 对应的配置属性名，或 sampling_params 等子菜单入口键。
+    label: str  # 界面显示的字段名称。
+    kind: str  # 控件类型：text、choice、bool 或 submenu。
+    help: str  # 编辑该字段时展示的用法、单位或限制说明。
+    choices: Sequence[Choice] = ()  # choice 控件的 (实际值, 显示名称) 序列；其他控件通常为空。
+    visible: Optional[Callable[[DeployConfig], bool]] = None  # 接收当前配置的展示条件；None 表示始终显示。
 
     def is_visible(self, config: DeployConfig) -> bool:
         return self.visible(config) if self.visible is not None else True
