@@ -39,6 +39,45 @@ static void SharedOwnership() {
     Check(!find({9, 8}) && find({1, 2, 3}) == first);
 }
 
+static void DistinctPayloadsAndIdleConversations() {
+    RecurrentPrefixStore<Snapshot> store;
+    RecurrentPrefixStore<Snapshot>::Entry held;
+    auto publish = [&](std::vector<int> tokens, int owner, bool draft = false) {
+        Check(store.Publish(Make(tokens, owner, draft), held, 4, 4,
+            [](const Snapshot &a, const Snapshot &b) { return a.draft == b.draft; }));
+        held.reset();
+    };
+    publish({1, 2}, 1);
+    publish({1, 2}, 1, true);
+    Check(store.Size() == 2 && store.Find({1, 2}, 2, 2, [](const Snapshot &s) { return s.draft; }));
+    publish({2, 1}, 2);
+    publish({2, 1, 2}, 2);
+    publish({3, 1}, 3);
+    publish({4, 1}, 4);
+    for (int i = 1; i <= 4; ++i) {
+        auto tokens = i == 1 ? std::vector<int>{1, 2} : std::vector<int>{i, 1, 2};
+        Check(bool(store.Find(tokens, tokens.size(), -1, [](const Snapshot &) { return true; })));
+    }
+    Check(store.Find({2, 1, 2}, 3, 3, [](const Snapshot &) { return true; }) != nullptr);
+}
+
+static void PreservePrecedingBoundaryForFork() {
+    RecurrentPrefixStore<Snapshot> store;
+    RecurrentPrefixStore<Snapshot>::Entry held;
+    auto publish = [&](std::vector<int> tokens, int owner) {
+        Check(store.Publish(Make(tokens, owner), held, 4, 4));
+        held.reset();
+    };
+    publish({1}, 1);
+    publish({1, 2}, 1);
+    publish({1, 2, 3}, 1);
+    publish({9}, 2);
+    publish({9, 8}, 2);
+    auto any = [](const Snapshot &) { return true; };
+    Check(store.Find({9, 7}, 2, 1, any) != nullptr);
+    Check(store.Find({1, 2, 3}, 3, 3, any) != nullptr);
+}
+
 static void RollingConversations() {
     for (int count : {2, 13, 64, 400}) {
         RecurrentPrefixStore<Snapshot> store;
@@ -143,6 +182,79 @@ static void RetainSpareHistory() {
     Check(store.Find({1, 2}, 2, 2, [](const Snapshot &) { return true; }) != nullptr);
 }
 
+static void SharedForkAndRollingOutput() {
+    RecurrentPrefixStore<Snapshot> store;
+    RecurrentPrefixStore<Snapshot>::Entry held;
+    auto compatible = [](const Snapshot &) { return true; };
+    auto equiv = [](const Snapshot &, const Snapshot &) { return true; };
+    auto publish = [&](std::vector<int> tokens, int owner, bool rolling = false, int previous = 0) {
+        auto entry = Make(std::move(tokens), owner);
+        entry->rollingOutput = rolling;
+        Check(store.Publish(std::move(entry), held, 4, 4, equiv, previous));
+        held.reset();
+    };
+    publish({1}, 1);
+    publish({1, 2}, 1);
+    auto shared = store.Find({1, 3}, 2, -1, compatible);
+    store.RecordRestore(shared, {1, 2, 4});
+    Check(shared->forkRestores == 0);
+    store.RecordRestore(shared, {1, 3});
+    Check(shared->forkRestores == 1);
+    shared.reset();
+    publish({1, 2, 3}, 1, true);
+    publish({1, 2, 3, 4}, 1, true, 3);
+    Check(store.Size() == 3 && !store.Find({1, 2, 3}, 3, 3, compatible));
+    for (int owner = 2; owner < 10; ++owner) publish({owner, 7}, owner);
+    Check(store.Size() == 4 && store.Find({1, 9}, 2, -1, compatible)->cachedLen == 1);
+}
+
+static void RollingCheckpointOnlySupersedesItsAncestor() {
+    RecurrentPrefixStore<Snapshot> store;
+    RecurrentPrefixStore<Snapshot>::Entry held;
+    auto publish = [&](std::vector<int> tokens, bool rolling, int previous = 0) {
+        auto entry = Make(std::move(tokens), 1);
+        entry->promptTail = !rolling;
+        entry->rollingOutput = rolling;
+        Check(store.Publish(std::move(entry), held, 8, 8,
+                [](const Snapshot &, const Snapshot &) { return true; }, previous));
+        held.reset();
+    };
+    publish({7, 8}, true);
+    publish({1, 2}, false);
+    publish({1, 2, 3}, true, 2);
+    publish({1, 2, 3, 4}, true, 3);
+    auto any = [](const Snapshot &) { return true; };
+    auto other = store.Find({7, 8}, 2, 2, any);
+    Check(other && store.Find({1, 2}, 2, 2, any) && !store.Find({1, 2, 3}, 3, 3, any));
+    store.RecordRestore(other, {7, 8, 9});
+    Check(other->forkRestores == 0);
+}
+
+static void KeepPromptWhenOutputForks() {
+    RecurrentPrefixStore<Snapshot> store;
+    RecurrentPrefixStore<Snapshot>::Entry held, active;
+    auto tail = Make({1, 2}, 7);
+    tail->promptTail = true;
+    Check(store.Publish(std::move(tail), active, 3, 3));
+    auto same = Make({1, 2}, 8);
+    same->promptTail = true;
+    Check(store.Publish(std::move(same), held, 3, 3));
+    Check(held == active);
+    auto output = Make({1, 2, 3}, 7);
+    output->rollingOutput = true;
+    Check(!store.Publish(output, held, 1, 1));
+    Check(store.Publish(std::move(output), held, 3, 3));
+    held.reset();
+    for (int i = 2; i < 10; ++i) {
+        auto other = Make({i, 0}, 10 + i);
+        other->promptTail = true;
+        Check(store.Publish(std::move(other), held, 3, 3));
+        held.reset();
+    }
+    Check(store.Find({1, 2, 9}, 3, -1, [](const Snapshot &) { return true; }) == active);
+    Check(store.Size() == 3);
+}
+
 int main() {
     std::vector<std::unique_ptr<Snapshot>> items;
     auto add = [&](std::vector<int> tokens, long long owner, long long time, bool draft = false) {
@@ -167,15 +279,6 @@ int main() {
     Check(find({1, 2, 3, 4}, 4)->timestamp == 3);
     items.back()->cachedLen = 3; // Incomplete metadata must fail closed.
     Check(find({1, 2, 3, 4}, 4)->timestamp == 2);
-    items.pop_back();
-    add({5, 6}, 1, 3);
-    add({7, 8}, 2, 4);
-    TrimRecurrentPrefixes(items, 1, 2, 3);
-    Check(items.size() == 3 && !find({1, 2}, 2));
-    find({1, 2, 3, 4}, 4)->timestamp = 5;
-    add({9}, 3, 6);
-    TrimRecurrentPrefixes(items, 3, 2, 3);
-    Check(items.size() == 3 && !find({5, 6}, 2) && find({1, 2, 3, 4}, 4));
     setenv("FASTLLM_PREFIX_CACHE", "FALSE", 1);
     Check(!RecurrentPrefixCacheEnabled());
     unsetenv("FASTLLM_PREFIX_CACHE");
@@ -194,7 +297,12 @@ int main() {
     KeepExtendableCheckpoint();
     PayloadPressure();
     SharedOwnership();
+    PreservePrecedingBoundaryForFork();
     RollingConversations();
+    DistinctPayloadsAndIdleConversations();
     RetainSpareHistory();
+    SharedForkAndRollingOutput();
+    RollingCheckpointOnlySupersedesItsAncestor();
+    KeepPromptWhenOutputForks();
     std::cout << "PASS recurrent prefix matching, compatibility and eviction" << std::endl;
 }
