@@ -18,8 +18,10 @@ static constexpr float inf = __builtin_inff();
 namespace {
 using namespace fastllm_ep8_deep_gemm;
 constexpr int H = 4096, I = 2048, E = 256, K = 8, CAP = 128;
+constexpr int SMALL_CAP = 8;
 constexpr int BATCH_CAP = 512;
-constexpr int BM = 32, BN = 256, BK = 128, STAGES = 4, SMS = 78;
+constexpr int BM = 64, BN = 256, BK = 128, STAGES = 4, SMS = 78;
+constexpr int SMALL_BM = 16, SMALL_BN = 128, SMALL_STAGES = 5, SMALL_SMS = 156, SMALL_EPIL = 128, SMALL_THREADS = 256;
 constexpr int PREFILL_BM = 64;
 constexpr int PREFILL_FIRST_CAP = 128;
 constexpr int PREFILL_CAP = 8192, PREFILL_BN = 256, PREFILL_STAGES = 4;
@@ -29,13 +31,14 @@ void check(cudaError_t c) {
         throw std::runtime_error(cudaGetErrorString(c));
 }
 void descriptor(cute::TmaDescriptor &desc, CUtensorMapDataType type, void *ptr, uint64_t inner,
-                uint64_t outer, uint64_t stride, uint32_t bi, uint32_t bo, bool swizzle) {
+                uint64_t outer, uint64_t stride, uint32_t bi, uint32_t bo, bool swizzle,
+                CUtensorMapL2promotion l2promo = CU_TENSOR_MAP_L2_PROMOTION_L2_256B) {
     const cuuint64_t dims[] = {inner, outer}, strides[] = {stride};
     const cuuint32_t box[] = {bi, bo}, element[] = {1, 1};
     auto status = cuTensorMapEncodeTiled(
         reinterpret_cast<CUtensorMap *>(&desc), type, 2, ptr, dims, strides, box, element,
         CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE,
-        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+        l2promo, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     if (status != CUDA_SUCCESS)
         throw std::runtime_error("MegaMoE TMA descriptor error " + std::to_string(status));
 }
@@ -56,8 +59,8 @@ static int PrefillCapacity(int inputRows) {
 // R * CAP * K routes in total; each expert adds at most BM-1 alignment slots.
 // The sum of aligned expert spans is a multiple of BM, so rounding this bound
 // down is safe. Do not reserve R * CAP rows separately for every local expert.
-static constexpr int PoolTokens(int capacity, bool prefill = false) {
-    const int bm = prefill ? PREFILL_BM : BM;
+static constexpr int PoolTokens(int capacity, bool prefill = false, bool small = false) {
+    const int bm = prefill ? PREFILL_BM : (small ? SMALL_BM : BM);
     return (R * capacity * K + LOCAL_E * (bm - 1)) / bm * bm;
 }
 
@@ -69,9 +72,9 @@ struct Scratch {
     void *x, *xs, *idx, *scores, *l1, *l1s, *l2, *l2s;
     Metadata *metadata;
     cute::TmaDescriptor a1, sa1, d1, a2, sa2;
-    size_t slice(void *base, int capacity = CAP, bool prefill = false) {
-        const int bm = prefill ? PREFILL_BM : BM;
-        const int pool = PoolTokens(capacity, prefill), sfpool = pool / bm * 128;
+    size_t slice(void *base, int capacity = CAP, bool prefill = false, bool small = false) {
+        const int bm = prefill ? PREFILL_BM : (small ? SMALL_BM : BM);
+        const int pool = PoolTokens(capacity, prefill, small), sfpool = pool / bm * 128;
         layout::SM90Workspace workspace(base, R, E, capacity, K);
         auto add = [](void *p, int bytes, int count, bool align = true) {
             return layout::Buffer(layout::Data(bytes, align), 1, count, p);
@@ -110,33 +113,42 @@ struct Scratch {
         return (offset + 255) & ~size_t(255);
     }
 };
-static void activationDescriptors(Scratch &s, int capacity, bool prefill = false) {
-    const int bm = prefill ? PREFILL_BM : BM;
-        const int pool = PoolTokens(capacity, prefill), sfpool = pool / bm * 128;
-    descriptor(s.a1, CU_TENSOR_MAP_DATA_TYPE_UINT8, s.l1, H, pool, H, BK, bm, true);
-    descriptor(s.sa1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, s.l1s, sfpool, H / 128, sfpool * 4, bm, 1, false);
-    // Prefill retains its original 64-column per-warpgroup store.
-    // Decode swapAB stores the combined 128-column CTA tile.
-    descriptor(s.d1, CU_TENSOR_MAP_DATA_TYPE_UINT8, s.l2, I, pool, I, prefill ? 64 : BN / 2, bm, false);
-    descriptor(s.a2, CU_TENSOR_MAP_DATA_TYPE_UINT8, s.l2, I, pool, I, BK, bm, true);
-    descriptor(s.sa2, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, s.l2s, sfpool, I / 64, sfpool * 4, bm, 1, false);
+static void activationDescriptors(Scratch &s, int capacity, bool prefill = false, bool small = false) {
+    const int bm = prefill ? PREFILL_BM : (small ? SMALL_BM : BM);
+    const int pool = PoolTokens(capacity, prefill, small), sfpool = pool / bm * 128;
+    const int actBoxM = prefill ? bm : (small ? SMALL_BM : 32);
+    descriptor(s.a1, CU_TENSOR_MAP_DATA_TYPE_UINT8, s.l1, H, pool, H, BK, actBoxM, true);
+    descriptor(s.sa1, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, s.l1s, sfpool, H / 128, sfpool * 4, actBoxM, 1, false);
+    // Decode uses independent per-WG 64-column x 32-row TMA stores (zero cross-WG sync).
+    descriptor(s.d1, CU_TENSOR_MAP_DATA_TYPE_UINT8, s.l2, I, pool, I, 64, actBoxM, false);
+    descriptor(s.a2, CU_TENSOR_MAP_DATA_TYPE_UINT8, s.l2, I, pool, I, BK, actBoxM, true);
+    descriptor(s.sa2, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, s.l2s, sfpool, I / 64, sfpool * 4, actBoxM, 1, false);
 }
 template <int capacity = CAP, bool Prefill = false>
 static auto kernel() {
-    constexpr int bm = Prefill ? PREFILL_BM : BM;
-    constexpr int pool = PoolTokens(capacity, Prefill), sfpool = pool / bm * 128;
+    constexpr bool small = !Prefill && capacity == SMALL_CAP;
+    constexpr int bm = Prefill ? PREFILL_BM : (small ? SMALL_BM : BM);
+    constexpr int pool = PoolTokens(capacity, Prefill, small), sfpool = pool / bm * 128;
     if constexpr (Prefill) {
         return &sm90_fp8_mega_moe_impl<capacity, H, I, E, K, LOCAL_E, bm,
             PREFILL_BN, BK, pool, sfpool, PREFILL_STAGES, 64, 64, 256, SMS, R,
             cute::numeric_limits<float>::infinity(), true, 0, false, false, true, true, false>;
+    } else if constexpr (small) {
+        return &fastllm_tile_sg::sm90_fp8_mega_moe_impl<capacity, H, I, E, K, LOCAL_E, bm,
+            SMALL_BN, BK, pool, sfpool, SMALL_STAGES, 64, 64, SMALL_EPIL, SMALL_SMS, R,
+            cute::numeric_limits<float>::infinity(), true, 0, false, true, false, true, true, true>;
     } else {
         return &fastllm_tile_sg::sm90_fp8_mega_moe_impl<capacity, H, I, E, K, LOCAL_E, bm,
             BN, BK, pool, sfpool, STAGES, 64, 64, 256, SMS, R,
-            cute::numeric_limits<float>::infinity(), true, 0, false, false, true, false, true, false>;
+            cute::numeric_limits<float>::infinity(), true, 0, false, true, false, true, true, true>;
     }
 }
 static constexpr int SMEM =
     1024 + 8192 + ((BM * (BN / 2) * 5 + 1023) / 1024 * 1024) + STAGES * (BM * BK + BN * BK + 2 * ((BM + 31) / 32 * 32) * 4) + (2 + 2 * STAGES + 16) * 8;
+static constexpr int SMALL_SMEM =
+    1024 + 8192 + ((SMALL_BM * (SMALL_BN / 2) * 5 + 1023) / 1024 * 1024) +
+    SMALL_STAGES * (SMALL_BM * BK + SMALL_BN * BK + 2 * ((SMALL_BM + 31) / 32 * 32) * 4) +
+    (2 + 2 * SMALL_STAGES + 2 * (SMALL_EPIL / 32)) * 8 + 128;
 static constexpr int PREFILL_SMEM = 1024 + 8192 + PREFILL_BM * PREFILL_BN * 2 +
     PREFILL_STAGES * (PREFILL_BM * BK + PREFILL_BN * BK + 2 * PREFILL_BM * 4) + (2 + 2 * PREFILL_STAGES + 16) * 8;
 struct Layer : LayerBase {
@@ -145,6 +157,7 @@ struct Layer : LayerBase {
     std::array<int64_t, R> peers;
     Scratch scratch;
     Scratch batch;
+    Scratch small;
     Scratch prefill;
     void *prefillBase = nullptr;
     int prefillCapacity = 0;
@@ -154,9 +167,13 @@ static size_t BatchOffset() {
     Scratch s{};
     return s.slice(nullptr);
 }
-static size_t WorkspaceBytes() {
+static size_t SmallOffset() {
     Scratch s{};
     return BatchOffset() + s.slice(nullptr, BATCH_CAP);
+}
+static size_t WorkspaceBytes() {
+    Scratch s{};
+    return SmallOffset() + s.slice(nullptr, SMALL_CAP, false, true);
 }
 static size_t PrefillWorkspaceBytes(int inputRows) {
     Scratch s{};
@@ -209,7 +226,7 @@ static void *Create(const void *const *gate, const void *const *down,
         Metadata metadata{};
         for (int e = 0; e < LOCAL_E; ++e) {
             descriptor(metadata.gate[e], CU_TENSOR_MAP_DATA_TYPE_UINT8,
-                       const_cast<void *>(gate[e]), H, 2 * I, H, BK, 8, true);
+                       const_cast<void *>(gate[e]), H, 2 * I, H, BK, BN / 2, true);
             descriptor(metadata.down[e], CU_TENSOR_MAP_DATA_TYPE_UINT8,
                        const_cast<void *>(down[e]), I, H, I, BK, BN, true);
             metadata.gateScales[e] = static_cast<const float *>(gs[e]);
@@ -226,10 +243,26 @@ static void *Create(const void *const *gate, const void *const *down,
         activationDescriptors(batch, BATCH_CAP);
         check(cudaMemcpy(batch.metadata, &metadata, sizeof(Metadata), cudaMemcpyHostToDevice));
         check(cudaFuncSetAttribute(kernel<BATCH_CAP>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+        auto &small = layer->small;
+        small.slice(static_cast<char *>(workspace) + SmallOffset(), SMALL_CAP, false, true);
+        small.metadata += slot;
+        Metadata smallMetadata = metadata;
+        for (int e = 0; e < LOCAL_E; ++e) {
+            descriptor(smallMetadata.gate[e], CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                       const_cast<void *>(gate[e]), H, 2 * I, H, BK, SMALL_BN / 2, true);
+            descriptor(smallMetadata.down[e], CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                       const_cast<void *>(down[e]), I, H, I, BK, SMALL_BN, true);
+        }
+        activationDescriptors(small, SMALL_CAP, false, true);
+        check(cudaMemcpy(small.metadata, &smallMetadata, sizeof(Metadata), cudaMemcpyHostToDevice));
+        check(cudaFuncSetAttribute(kernel<SMALL_CAP>(), cudaFuncAttributeMaxDynamicSharedMemorySize, SMALL_SMEM));
         layer->prefillMetadata = metadata;
-        for (int e = 0; e < LOCAL_E; ++e)
+        for (int e = 0; e < LOCAL_E; ++e) {
+            descriptor(layer->prefillMetadata.gate[e], CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                       const_cast<void *>(gate[e]), H, 2 * I, H, BK, 8, true);
             descriptor(layer->prefillMetadata.down[e], CU_TENSOR_MAP_DATA_TYPE_UINT8,
                        const_cast<void *>(down[e]), I, H, I, BK, PREFILL_BN, true);
+        }
         check(cudaFuncSetAttribute(kernel<128, true>(), cudaFuncAttributeMaxDynamicSharedMemorySize, PREFILL_SMEM));
         check(cudaFuncSetAttribute(kernel<256, true>(), cudaFuncAttributeMaxDynamicSharedMemorySize, PREFILL_SMEM));
         check(cudaFuncSetAttribute(kernel<512, true>(), cudaFuncAttributeMaxDynamicSharedMemorySize, PREFILL_SMEM));
@@ -278,7 +311,7 @@ static int Run(void *handle, const void *x, void *y, const int32_t *idx,
             if (!handle || !x || !y || !idx || !scores || rows < 0 || rows > capacity)
             throw std::runtime_error("MegaMoE requires valid pointers and 0..capacity rows");
         auto &l = *static_cast<Layer *>(handle);
-        auto &s = Prefill ? l.prefill : (capacity == BATCH_CAP ? l.batch : l.scratch);
+        auto &s = Prefill ? l.prefill : (capacity == BATCH_CAP ? l.batch : (capacity == SMALL_CAP ? l.small : l.scratch));
         int device;
         check(cudaGetDevice(&device));
         if (device != l.device)
@@ -290,6 +323,8 @@ static int Run(void *handle, const void *x, void *y, const int32_t *idx,
         std::array<int64_t, R> addresses = l.peers;
         if constexpr (!Prefill && capacity == BATCH_CAP)
             for (auto &address : addresses) address += BatchOffset();
+        if constexpr (!Prefill && capacity == SMALL_CAP)
+            for (auto &address : addresses) address += SmallOffset();
         if constexpr (Prefill) {
             if (!peers || !l.prefillBase || l.prefillCapacity != capacity ||
                 peers[l.rank] != l.prefillBase)
@@ -299,19 +334,25 @@ static int Run(void *handle, const void *x, void *y, const int32_t *idx,
                 addresses[r] = reinterpret_cast<int64_t>(peers[r]);
             }
         }
-        int padBlocks = ((capacity - rows) * K + (H / 8) - 1) / (H / 8);
-        sm90_mega_moe_pre_dispatch_kernel<128, false><<<rows + padBlocks, H / 8, 0, cudaStreamPerThread>>>(
-            static_cast<const __nv_bfloat16 *>(x), idx, scores,
-            static_cast<__nv_fp8_e4m3 *>(s.x), static_cast<float *>(s.xs), static_cast<int64_t *>(s.idx),
-            static_cast<float *>(s.scores), rows, capacity, H, H / 128, K, 1.0f, liveKeys);
         if constexpr (Prefill) {
+            int padBlocks = ((capacity - rows) * K + (H / 8) - 1) / (H / 8);
+            sm90_mega_moe_pre_dispatch_kernel<128, false><<<rows + padBlocks, H / 8, 0, cudaStreamPerThread>>>(
+                static_cast<const __nv_bfloat16 *>(x), idx, scores,
+                static_cast<__nv_fp8_e4m3 *>(s.x), static_cast<float *>(s.xs), static_cast<int64_t *>(s.idx),
+                static_cast<float *>(s.scores), rows, capacity, H, H / 128, K, 1.0f, liveKeys);
             auto sym = layout::SymBuffer<R>(addresses, l.rank);
             kernel<capacity, true>()<<<SMS, 384, PREFILL_SMEM, cudaStreamPerThread>>>(y, nullptr, rows, sym, s.a1, s.sa1, s.metadata->gate,
                 s.metadata->gateScales, s.d1, s.a2, s.sa2, s.metadata->down, s.metadata->downScales);
+        } else if constexpr (capacity == SMALL_CAP) {
+            auto sym = fastllm_tile_sg::layout::SymBuffer<R>(addresses, l.rank);
+            kernel<capacity>()<<<SMALL_SMS, SMALL_THREADS, SMALL_SMEM, cudaStreamPerThread>>>(y, nullptr, rows, sym, s.a1, s.sa1, s.metadata->gate,
+                s.metadata->gateScales, s.d1, s.a2, s.sa2, s.metadata->down, s.metadata->downScales,
+                static_cast<const __nv_bfloat16 *>(x), idx, scores, liveKeys);
         } else {
             auto sym = fastllm_tile_sg::layout::SymBuffer<R>(addresses, l.rank);
             kernel<capacity>()<<<SMS, 384, SMEM, cudaStreamPerThread>>>(y, nullptr, rows, sym, s.a1, s.sa1, s.metadata->gate,
-                s.metadata->gateScales, s.d1, s.a2, s.sa2, s.metadata->down, s.metadata->downScales, nullptr, nullptr, nullptr);
+                s.metadata->gateScales, s.d1, s.a2, s.sa2, s.metadata->down, s.metadata->downScales,
+                static_cast<const __nv_bfloat16 *>(x), idx, scores, liveKeys);
         }
         check(cudaGetLastError());
         return 1;
@@ -366,7 +407,11 @@ extern "C" int fastllm_sm90_mega_moe_max_rows() { return CAP; }
 extern "C" int fastllm_sm90_mega_moe_decode_capacity(int inputRows, int ranks) {
     // Select from the common shape, never rank-local rows: all peers must
     // enter the same arena, including idle/uneven source ranks.
-    return (ranks == 4 || ranks == 8) && inputRows > ranks * CAP ? BATCH_CAP : CAP;
+    if (ranks == 4 || ranks == 8) {
+        if (inputRows > ranks * CAP) return BATCH_CAP;
+        if (inputRows > 0 && inputRows <= ranks * SMALL_CAP) return SMALL_CAP;
+    }
+    return CAP;
 }
 extern "C" size_t fastllm_sm90_mega_moe_workspace_bytes(int ranks) {
     return ranks == 4 ? Mega<4>::WorkspaceBytes() : ranks == 8 ? Mega<8>::WorkspaceBytes() : 0;
@@ -406,7 +451,11 @@ extern "C" int fastllm_sm90_mega_moe_run_batched(void *handle, const void *x, vo
         const int32_t *idx, const float *scores, int rows, int capacity, const int *liveKeys) {
     if (capacity == CAP)
         return fastllm_sm90_mega_moe_run_masked(handle, x, y, idx, scores, rows, liveKeys);
-    if (!handle || capacity != BATCH_CAP) { error = "Invalid MegaMoE decode capacity"; return 0; }
+    if (!handle) { error = "Invalid MegaMoE decode capacity"; return 0; }
+    if (capacity == SMALL_CAP)
+        return static_cast<LayerBase *>(handle)->ranks == 4 ? Mega<4>::Run<SMALL_CAP>(handle, x, y, idx, scores, rows, nullptr, liveKeys)
+                                                          : Mega<8>::Run<SMALL_CAP>(handle, x, y, idx, scores, rows, nullptr, liveKeys);
+    if (capacity != BATCH_CAP) { error = "Invalid MegaMoE decode capacity"; return 0; }
     return static_cast<LayerBase *>(handle)->ranks == 4 ? Mega<4>::Run<BATCH_CAP>(handle, x, y, idx, scores, rows, nullptr, liveKeys)
                                                       : Mega<8>::Run<BATCH_CAP>(handle, x, y, idx, scores, rows, nullptr, liveKeys);
 }
