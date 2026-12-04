@@ -637,7 +637,10 @@ if (USE_CUDA)
         set_property(SOURCE src/devices/cuda/models/naive-n05-kernels.cu
             APPEND PROPERTY COMPILE_DEFINITIONS
                 FASTLLM_ENABLE_NAIVE_QKV_SM90 FASTLLM_ENABLE_NAIVE_INDEXER_SM90)
-        set_property(SOURCE src/devices/multicuda/fastllm-naive-experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_DENSE_SM90)
+        set_property(SOURCE src/devices/multicuda/fastllm-naive-experts.cpp
+            src/devices/cuda/fastllm-cuda.cu
+            src/devices/cuda/linear/fastllm-linear-bf16.cu
+            APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_DENSE_SM90)
         set_property(SOURCE src/devices/cuda/moe/fastllm-moe16.cu
             APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_MOE16_SM90)
     endif()
@@ -3968,6 +3971,9 @@ if (UNIT_TEST)
         add_executable(naive_n05_decode_graph_test test/basic/test_naive_n05_decode_graph.cpp)
         target_link_libraries(naive_n05_decode_graph_test PRIVATE fastllm)
         target_include_directories(naive_n05_decode_graph_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        if ("src/devices/cuda/models/naive-n05-indexer.cu" IN_LIST FASTLLM_CUDA_SM90_SOURCES)
+            target_compile_definitions(naive_n05_decode_graph_test PRIVATE FASTLLM_ENABLE_NAIVE_INDEXER_SM90)
+        endif()
         add_test(NAME naive_n05_router_batch COMMAND naive_n05_decode_graph_test --router-batch)
         set_tests_properties(naive_n05_router_batch PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180
             PASS_REGULAR_EXPRESSION "ROUTER BATCH PASS")

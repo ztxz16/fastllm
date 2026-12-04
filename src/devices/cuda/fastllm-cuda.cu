@@ -16,6 +16,9 @@
 #include "devices/cuda/fastllm-dsv41-mega.h"
 #include "devices/cuda/fastllm-v41-route-order.cuh"
 #endif
+#ifdef FASTLLM_ENABLE_NAIVE_DENSE_SM90
+#include "devices/cuda/fastllm-cuda-decode-dense.h"
+#endif
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "devices/cuda/fastllm-cuda-event.h"
 #include "devices/cuda/fastllm-cuda-gdn.h"
@@ -14768,13 +14771,26 @@ bool FastllmCudaBatchMatMulTransB(const fastllm::Data &input0, const fastllm::Da
                                         (half*)cudaOutput, k, outputPitch, batch);
     } else if (input0.dataType == fastllm::DataType::BFLOAT16 &&
                input1.dataType == fastllm::DataType::BFLOAT16) {
-        status = cublasGemmStridedBatchedEx(
-                fastllmCublasHandle, CUBLAS_OP_T, CUBLAS_OP_N,
-                k, n, m, &alpha,
-                cudaInput1, CUDA_R_16BF, input1Stride, input1Spatial,
-                cudaInput0, CUDA_R_16BF, input0Stride, input0Spatial,
-                &beta, cudaOutput, CUDA_R_16BF, k, outputPitch, batch,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        bool handled = false;
+#ifdef FASTLLM_ENABLE_NAIVE_DENSE_SM90
+        if (batch == 1 && alpha == 1.0f && input0Stride == m && input1Stride == m && outputPitch == k * n) {
+            cudaStream_t stream = cudaStreamPerThread;
+            cublasGetStream(fastllmCublasHandle, &stream);
+            handled = fastllm::FastllmCudaSm90StreamKBf16Gemm(
+                cudaInput0, cudaInput1, cudaOutput, n, m, k, stream);
+        }
+#endif
+        if (handled) {
+            status = CUBLAS_STATUS_SUCCESS;
+        } else {
+            status = cublasGemmStridedBatchedEx(
+                    fastllmCublasHandle, CUBLAS_OP_T, CUBLAS_OP_N,
+                    k, n, m, &alpha,
+                    cudaInput1, CUDA_R_16BF, input1Stride, input1Spatial,
+                    cudaInput0, CUDA_R_16BF, input0Stride, input0Spatial,
+                    &beta, cudaOutput, CUDA_R_16BF, k, outputPitch, batch,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
     } else if (input0.dataType == fastllm::DataType::FLOAT32 && input1.dataType == fastllm::DataType::FLOAT16) {
         auto runHalfGemm = [&]() {
             size_t tempInput0Bytes = input0.Count(0) * sizeof(half);

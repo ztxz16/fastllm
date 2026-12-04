@@ -1,5 +1,6 @@
 #include "devices/cuda/fastllm-cuda-decode-dense.h"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "naive-n05-streamk-sm90.cuh"
 #include "../low_latency/data_layout.h"
 #include "devices/cuda/low_latency/execution.h"
 #include "utils.h"
@@ -151,5 +152,15 @@ bool FastllmCudaNaiveVerifyDenseGateUp(const Data &input, const Data &gate, cons
     auto error = cudaGetLastError();
     AssertInFastLLM(error == cudaSuccess, cudaGetErrorString(error));
     return true;
+}
+
+bool FastllmCudaSm90StreamKBf16Gemm(const void *input, const void *weight, void *output,
+                                    int m, int k, int n, void *stream) {
+    cudaStream_t cuStream = stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread;
+    return fastllm_streamk_sm90::TryLaunch(
+        static_cast<const __nv_bfloat16 *>(input),
+        static_cast<const __nv_bfloat16 *>(weight),
+        static_cast<__nv_bfloat16 *>(output),
+        m, k, n, cuStream);
 }
 } // namespace fastllm

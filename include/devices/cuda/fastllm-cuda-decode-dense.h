@@ -12,5 +12,8 @@ bool FastllmCudaDecodeDense(const Data &input, const Data &gate, const Data &up,
 #ifdef FASTLLM_ENABLE_NAIVE_DENSE_SM90
 // Hopper verification projects gate and up together, rounding SiLU before the product.
 bool FastllmCudaNaiveVerifyDenseGateUp(const Data &input, const Data &gate, const Data &up, Data &output);
+// Hopper warp-specialized Stream-K BF16 TMA+WGMMA GEMM for narrow/medium N projections.
+bool FastllmCudaSm90StreamKBf16Gemm(const void *input, const void *weight, void *output,
+                                    int m, int k, int n, void *stream = nullptr);
 #endif
 }

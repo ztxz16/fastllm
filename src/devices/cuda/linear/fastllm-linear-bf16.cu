@@ -7,6 +7,7 @@
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda-linear-output.h"
+#include "devices/cuda/fastllm-cuda-decode-dense.h"
 #include "fastllm-bf16-lt.cuh"
 #ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-launch.cuh"
@@ -2032,10 +2033,17 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
         // native GEMV; Lt's split-K launch/reduction overhead dominates here.
         // Wide SM103 heads also benefit from Lt at three through seven rows.
         const int arch = FastllmCudaRuntimeArch();
+        bool handled = false;
+#ifdef FASTLLM_ENABLE_NAIVE_DENSE_SM90
+        if (arch == 90 && bias.dims.empty()) {
+            handled = fastllm::FastllmCudaSm90StreamKBf16Gemm(
+                cudaInput, weightPtr, cudaOutput, n, m, k, cudaStreamPerThread);
+        }
+#endif
         const bool useLt = n > 0 && m >= 1024 && k >= 1024 &&
             !(n == 1 && m == 4096 && k <= 2048) && bias.dims.empty() &&
             (arch == 90 || (arch == 103 && n >= 3 && m >= 4096 && k >= 16384));
-        if (!useLt || !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k)) {
+        if (!handled && (!useLt || !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k))) {
             LaunchFastllmGemmBf16Bf16(cudaInput, weightPtr, cudaOutput, cudaBiasData, n, m, k);
         }
     } else if (n == 8 && m > 0 && m <= 256 && m % 8 == 0) {
@@ -2050,8 +2058,17 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
         auto fastllmCublasHandle = getFastllmCublasHandle();
         // Small batches use a cached Lt algorithm; unsupported shapes retain
         // GemmEx. Both paths accumulate in FP32 and round to BF16 before bias.
-        if (!FastllmCudaHybridBf16Gemm(cudaInput, weightPtr, cudaOutput,
-                n, m, k, k, fastllmCublasHandle) &&
+        bool handled = FastllmCudaHybridBf16Gemm(cudaInput, weightPtr, cudaOutput,
+                n, m, k, k, fastllmCublasHandle);
+#ifdef FASTLLM_ENABLE_NAIVE_DENSE_SM90
+        if (!handled) {
+            cudaStream_t stream = cudaStreamPerThread;
+            cublasGetStream(fastllmCublasHandle, &stream);
+            handled = fastllm::FastllmCudaSm90StreamKBf16Gemm(
+                cudaInput, weightPtr, cudaOutput, n, m, k, stream);
+        }
+#endif
+        if (!handled &&
             !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k)) {
             float alpha = 1.0f, beta = 0.0f;
             cublasStatus_t status = cublasGemmEx(fastllmCublasHandle,

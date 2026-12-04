@@ -2,6 +2,7 @@
 #include "devices/cuda/naive-n05-indexer-attention.cuh"
 #include "naive-n05-indexer.cuh"
 #include "naive-n05-dsa-flash-sm90.cuh"
+#include "naive-n05-router-sm90.cuh"
 #include <unordered_set>
 
 namespace naive_indexer {
@@ -133,6 +134,7 @@ bool Prepare() {
         return false;
     }
     initialized.insert(device);
+    naive_router_sm90::Prepare();
     return true;
 }
 
@@ -574,4 +576,16 @@ bool FastllmCudaTrySm90FlashDsaPrefill(const std::vector<FastllmNaivePrefillAtte
         batch.rows += rows;
     }
     return flush();
+}
+
+size_t FastllmCudaSm90VerifyRouterPartialBytes(int rows) {
+    return naive_router_sm90::PartialBytes(rows);
+}
+
+bool FastllmCudaTrySm90VerifyRouter(const __nv_bfloat16 *input, const float *weight,
+                                    const float *bias, float *partialScratch,
+                                    int *indices, float *scores,
+                                    int rows, bool normalize, float scale) {
+    return naive_router_sm90::LaunchVerifyRouter(input, weight, bias, partialScratch,
+                                                 indices, scores, rows, normalize, scale);
 }

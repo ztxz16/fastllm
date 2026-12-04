@@ -953,8 +953,8 @@ static void TestRouterBatch(int batch, int pattern, int experts = 256) {
     FastllmCudaSetLinearExactBatchThreshold(previous);
 }
 
-static void TestVerifyRouter() {
-    constexpr int rows = 129, experts = 256, hidden = 4096, top = 8;
+static void TestVerifyRouter(int rows = 129) {
+    constexpr int experts = 256, hidden = 4096, top = 8;
     Data x(BFLOAT16), w(FLOAT32), bias(FLOAT32), scratch(FLOAT32), ids(INT32), weights(FLOAT32), ref(FLOAT32);
     Upload(x, {rows, hidden}, 201);
     Upload(w, {experts, hidden}, 202);
@@ -963,19 +963,27 @@ static void TestVerifyRouter() {
     scratch.ToDevice(DataDevice::CUDA, {0}, false);
     scratch.Allocate(false);
     Data smallScratch(FLOAT32);
-    Require(!FastllmCudaNaiveVerifyRouter(x, w, bias, smallScratch, ids, weights, top, true, 1.f),
-            "verify router accepted missing scratch");
-    cudaDeviceProp prop;
-    Cuda(cudaGetDeviceProperties(&prop, 0));
-    if (prop.major != 10 || (prop.minor != 0 && prop.minor != 3) || CUDART_VERSION < 12080) return;
-    Data small;
-    small.Resize({127, hidden});
-    small.FakeFrom(x, 0);
-    Require(!FastllmCudaNaiveVerifyRouter(small, w, bias, scratch, ids, weights, top, true, 1.f),
-            "verify router accepted small batch");
+    const int arch = FastllmCudaRuntimeArch();
+    bool hopper = false;
+#ifdef FASTLLM_ENABLE_NAIVE_INDEXER_SM90
+    hopper = arch == 90;
+#endif
+    if (hopper) {
+        Require(FastllmCudaNaiveVerifyRouter(x, w, bias, smallScratch, ids, weights, top, true, 1.f),
+                "Hopper router workspace fallback failed");
+    } else {
+        Require(!FastllmCudaNaiveVerifyRouter(x, w, bias, smallScratch, ids, weights, top, true, 1.f),
+                "verify router accepted missing scratch");
+        if ((arch != 100 && arch != 103) || CUDART_VERSION < 12080) return;
+        Data small;
+        small.Resize({127, hidden});
+        small.FakeFrom(x, 0);
+        Require(!FastllmCudaNaiveVerifyRouter(small, w, bias, scratch, ids, weights, top, true, 1.f),
+                "verify router accepted small batch");
+    }
     Graph graph;
     graph.Capture([&]() {
-        Require(FastllmCudaNaiveVerifyRouter(x, w, bias, scratch, ids, weights, top, true, 1.7f),
+        Require(FastllmCudaNaiveVerifyRouter(x, w, bias, hopper ? smallScratch : scratch, ids, weights, top, true, 1.7f),
                 "large verify router unsupported");
     });
     for (int pass = 0; pass < 2; ++pass) {
@@ -1141,6 +1149,11 @@ int main(int argc, char **argv) {
             for (int pattern = 0; pattern < 3; ++pattern) TestRouterBatch(batch, pattern);
         TestRouterBatch(33, 2, 255);
         TestVerifyRouter();
+#ifdef FASTLLM_ENABLE_NAIVE_INDEXER_SM90
+        if (FastllmCudaRuntimeArch() == 90) {
+            for (int rows : {8, 32, 64, 96}) TestVerifyRouter(rows);
+        }
+#endif
         TestRouters();
         for (int batch : {1, 2, 3, 4, 17})
             for (int heads : {4, 8, 16})

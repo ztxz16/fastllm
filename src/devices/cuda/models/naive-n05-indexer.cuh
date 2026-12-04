@@ -42,3 +42,10 @@ struct WgmmaGroup {
 bool LaunchWgmmaScores(const WgmmaGroup *groups, int groupCount, int queries,
                        int scoreBlocks, const __nv_bfloat16 *weights);
 }
+
+// Hopper SM90a on-the-fly 3-term BF16-split WGMMA exact FP32 Router + fused Top-8 selection.
+size_t FastllmCudaSm90VerifyRouterPartialBytes(int rows);
+bool FastllmCudaTrySm90VerifyRouter(const __nv_bfloat16 *input, const float *weight,
+                                    const float *bias, float *partialScratch,
+                                    int *indices, float *scores,
+                                    int rows, bool normalize, float scale);

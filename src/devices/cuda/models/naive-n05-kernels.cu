@@ -6779,19 +6779,39 @@ bool FastllmCudaNaiveVerifyRouter(const fastllm::Data &input, const fastllm::Dat
     using namespace fastllm;
     using namespace naive_verify_router;
     const int rows = RouterRows(input, weight, indices);
-    if (rows < 128 || topk != Top || weight.dims[0] != Experts ||
+    const int arch = FastllmCudaRuntimeArch();
+    if (rows <= 0 || topk != Top || weight.dims[0] != Experts ||
         bias.dims.size() != 1 || bias.dims[0] != Experts || bias.dataType != FLOAT32 ||
         bias.dataDevice != CUDA || bias.dataDeviceIds != input.dataDeviceIds ||
         !bias.cudaData || bias.strides.size() != 1 || bias.strides[0] != 1 ||
         (uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) % 8 != 0) return false;
-    const int arch = FastllmCudaRuntimeArch();
-    if (arch != 100 && arch != 103) return false;
     if (&indices == &scores || (indices.cudaData && indices.cudaData == scores.cudaData)) return false;
     for (const Data *source : {&input, &weight, &bias, &scratch}) {
         for (const Data *output : {&indices, &scores})
             if (source == output || (source->cudaData && source->cudaData == output->cudaData)) return false;
     }
     if (indices.isFake || scores.isFake || InRouterScratch(scratch, bias)) return false;
+#if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) && CUDART_VERSION >= 12040
+    if (arch == 90 && rows >= 1 && ((uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) & 15) == 0) {
+        const size_t needBytes = FastllmCudaSm90VerifyRouterPartialBytes(rows);
+        float *partialPtr = nullptr;
+        if (!scratch.isFake && !scratch.cudaDataBorrowed && scratch.cudaData &&
+            scratch.dataDevice == CUDA && scratch.dataDeviceIds == input.dataDeviceIds &&
+            scratch.expansionBytes >= needBytes && !InRouterScratch(scratch, input) &&
+            !InRouterScratch(scratch, weight) && (uintptr_t(scratch.cudaData) & 15) == 0) {
+            partialPtr = static_cast<float *>(scratch.cudaData);
+        }
+        Output(indices, INT32, {rows, Top});
+        Output(scores, FLOAT32, {rows, Top});
+        if (FastllmCudaTrySm90VerifyRouter((const BF16 *)input.cudaData, (const float *)weight.cudaData,
+                (const float *)bias.cudaData, partialPtr, (int *)indices.cudaData,
+                (float *)scores.cudaData, rows, normalize, scale)) {
+            CheckLaunch();
+            return true;
+        }
+    }
+#endif
+    if (rows < 128 || (arch != 100 && arch != 103)) return false;
     float *products = RouterProducts(input, weight, scratch, rows);
     if (!products) return false;
     Output(indices, INT32, {rows, Top});
