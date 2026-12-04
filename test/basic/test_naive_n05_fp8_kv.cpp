@@ -3,6 +3,7 @@
 #endif
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/naive-n05-cuda.cuh"
+#include "devices/cuda/naive-n05-swa-prefill.cuh"
 #include "fastllm.h"
 #include "utils/utils.h"
 #include <algorithm>
@@ -518,6 +519,42 @@ static void FusedPrefillAttention(bool paged) {
     fflush(stdout);
 }
 
+// A short continuation can defer its full windows, while a padded cold
+// request in the same batch has only initial windows and must finish inline.
+static void ShortSwaBatch(bool paged) {
+    if (FastllmCudaRuntimeArch() != 90) return;
+    constexpr int rows = 33, heads = 8, keys = 160;
+    FP8Tensor key(keys, 192, 91, paged), value(keys, 128, 97, paged);
+    Data query(BFLOAT16), sink(FLOAT32), indices, reference[2], result[2], scratch(BFLOAT16);
+    Upload(query, {1, rows, heads * 192}, 53);
+    Upload(sink, {heads}, 71);
+    const int stride = keys * (192 + 128);
+    scratch.Resize({2, stride}); scratch.ToDevice(CUDA, {0}, false); scratch.Allocate(false);
+    std::vector<FastllmNaiveStagedSwa> pending;
+    for (int i = 0; i < 2; ++i) {
+        const int past = i ? 0 : 127;
+        FastllmCudaNaiveAttention(query, key.data(), value.data(), indices, sink, heads, 1, 192, 128,
+                                  past, 128, reference[i]);
+        Data slice;
+        slice.FakeFrom(scratch, size_t(i) * stride * sizeof(uint16_t)); slice.Resize({1, stride});
+        FastllmCudaNaivePrefillAttention(query, key.data(), value.data(), indices, sink, heads, 1, 192, 128,
+                                         past, 128, result[i], true, &slice, &pending);
+        Require(pending.size() == 1, "unexpected deferred short SWA rows");
+    }
+    FastllmCudaNaiveFlushSwa(pending, sink, heads, 1);
+    for (int i = 0; i < 2; ++i) {
+        auto ref = Read<uint16_t>(reference[i]), got = Read<uint16_t>(result[i]);
+        double err = 0, norm = 0;
+        for (size_t j = 0; j < got.size(); ++j) {
+            double x = Float(ref[j]), delta = Float(got[j]) - x;
+            err += delta * delta; norm += x * x;
+        }
+        Require(err <= 1e-4 * norm, "short SWA batch differs from direct FP8 attention");
+        ++checks;
+    }
+    printf("SHORT SWA BATCH PASS paged=%d\n", paged);
+}
+
 static void PrefillSwaStaging(bool paged) {
     for (int rows : {33, 256, 257, 1024})
         for (int past : {0, 127, 7935}) {
@@ -826,6 +863,7 @@ int main(int argc, char **argv) {
             }
         }
         for (bool paged : {false, true}) {
+            ShortSwaBatch(paged);
             PrefillSwaStaging(paged);
             FusedPrefillAttention(paged);
             BatchBalancedPrefillIndexer(paged, false);

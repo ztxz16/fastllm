@@ -6274,7 +6274,7 @@ void FastllmCudaNaivePrefillAttention(const fastllm::Data &query, const fastllm:
         // Neighboring causal windows overlap. Share their cache reads while
         // retaining each query's original MMA order and BF16 rounding.
         const int arch = FastllmCudaRuntimeArch();
-        const bool hopperStaging = arch == 90 && queries >= 256 && prefillScratch;
+        const bool hopperStaging = arch == 90 && (queries >= 256 || pending) && prefillScratch;
         const bool blackwellStaging = (arch == 100 || arch == 103) && queries >= 128 && prefillScratch &&
             (key.dims[2] == kvHeads * dim || queries >= 8192);
         if ((queries >= 1024 || hopperStaging || blackwellStaging) && pastLength >= 0 && count == 128 &&
@@ -6352,6 +6352,10 @@ void FastllmCudaNaivePrefillAttention(const fastllm::Data &query, const fastllm:
                         q, readKey, readValue, nullptr, bias, out, heads, kvHeads,
                         key.dims[2], readKeys, count, readPast, true, 0);
                 const int fullQueries = queries - initialQueries;
+                if (fullQueries <= 0) {
+                    CheckLaunch();
+                    return;
+                }
                 // Only the staged FP8 cache has contiguous BF16 rows here.
                 if (hopperStaging && !readKey.fp8 && value.dims[2] == kvHeads * valueDim) {
                     const int tile = (int64_t)fullQueries * heads < 8192 ? 4 : 8;
