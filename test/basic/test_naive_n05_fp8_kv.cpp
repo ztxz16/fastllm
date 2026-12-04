@@ -678,8 +678,7 @@ static void MixedLongDecodeIndexer() {
             Require(Read<int>(indices[i]) == Read<int>(expected), "long graph changed TopK indices");
             auto scores = Read<unsigned>(scratch[i].indexScores);
             auto expectedScores = Read<unsigned>(reference.indexScores);
-            Require(std::equal(scores.begin(), scores.begin() + lengths[i], expectedScores.begin()),
-                    "long graph changed Indexer score bits");
+            CheckIndexerScores(scores, expectedScores, lengths[i]);
         }
     }
     ++checks;
