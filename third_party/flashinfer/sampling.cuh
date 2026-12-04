@@ -1958,11 +1958,17 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   }
 
   // sample from relu(target_probs - draft_probs)
-  float sum_relu_q_minus_p = 0;
+  // Single-reduction Pass 1 + 64-bit non-zero chunk mask to skip zero chunks in Pass 2.
+  __shared__ unsigned long long s_nz_mask;
+  if (tx == 0) {
+    s_nz_mask = 0ull;
+  }
+  __syncthreads();
+  float thread_sum = 0.0f;
   vec_t<float, VEC_SIZE> q_vec, p_vec;
-  float relu_q_minus_p[VEC_SIZE];
+  const uint32_t num_chunks = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
 #pragma unroll 2
-  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+  for (uint32_t i = 0; i < num_chunks; ++i) {
     q_vec.fill(0);
     p_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
@@ -1974,15 +1980,20 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
                         i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
     }
+    bool chunk_nz = false;
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      relu_q_minus_p[j] = max(q_vec[j] - p_vec[j], 0.0f);
+      const float r = max(q_vec[j] - p_vec[j], 0.0f);
+      thread_sum += r;
+      if (r > 0.0f) chunk_nz = true;
     }
-    sum_relu_q_minus_p +=
-        BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
-            .Sum<VEC_SIZE>(relu_q_minus_p);
-    __syncthreads();
+    if (i < 64 && __any_sync(0xffffffffu, chunk_nz)) {
+      if ((tx & 31) == 0) atomicOr(&s_nz_mask, 1ull << i);
+    }
   }
+  float sum_relu_q_minus_p =
+      BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
+          .Sum(thread_sum);
   if (tx == 0) {
     temp_storage.block_aggregate.value = sum_relu_q_minus_p;
   }
@@ -1991,11 +2002,15 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   temp_storage.last_valid_id = -1;
   __syncthreads();
   sum_relu_q_minus_p = temp_storage.block_aggregate.value;
+  const unsigned long long nz_mask = s_nz_mask;
   float u = curand_uniform(&curand_state) * sum_relu_q_minus_p;
 
   float aggregate_relu_q_minus_p(0);
 #pragma unroll 2
-  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+  for (uint32_t i = 0; i < num_chunks; ++i) {
+    if (i < 64 && !(nz_mask & (1ull << i))) {
+      continue;
+    }
     q_vec.fill(0);
     p_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {

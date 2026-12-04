@@ -158,7 +158,7 @@ template <
     uint32_t kNumTokensPerWarp = 32 / kNumTopk,
     uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks
 >
-CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
+CUTLASS_GLOBAL __launch_bounds__(kNumThreads, (kNumSMs > 78u ? 2 : 1)) void
 sm90_fp8_mega_moe_impl(void* y,
                        int* cumulative_local_expert_recv_stats,
                        const uint32_t num_tokens,
@@ -174,7 +174,8 @@ sm90_fp8_mega_moe_impl(void* y,
                        const float* const* __restrict__ l2_weights_sf,
                        const __nv_bfloat16* __restrict__ raw_x,
                        const int32_t* __restrict__ raw_topk_idx,
-                       const float* __restrict__ raw_topk_weights) {
+                       const float* __restrict__ raw_topk_weights,
+                       const int* __restrict__ live_keys = nullptr) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900) and (__CUDA_ARCH__ < 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
 
@@ -219,7 +220,10 @@ sm90_fp8_mega_moe_impl(void* y,
     // =====================================================================
     constexpr uint32_t SF_BLOCK_M = math::constexpr_align(BLOCK_M, 128u);
     constexpr uint32_t SFA_TILE_STRIDE = math::constexpr_align(BLOCK_M, 32u);
-    DG_STATIC_ASSERT(BLOCK_N == 256 and kFP8SwapAB and BLOCK_M == 32, "FastLLM N256 experiment requires M32 swapAB");
+    DG_STATIC_ASSERT(kFP8SwapAB and
+                     ((BLOCK_N == 256 and (BLOCK_M == 16 or BLOCK_M == 32 or BLOCK_M == 64)) or
+                      (BLOCK_N == 128 and (BLOCK_M == 16 or BLOCK_M == 32))),
+                     "FastLLM requires N256 M16/M32/M64 or N128 M16/M32 swapAB");
     constexpr uint32_t kNumPoolBlocks = kNumMaxPoolTokens / BLOCK_M;
     DG_STATIC_ASSERT(kNumMaxPoolTokens % BLOCK_M == 0, "Invalid SM90 MegaMoE pool size");
     DG_STATIC_ASSERT(kNumPaddedSFPoolTokens >= kNumPoolBlocks * SF_BLOCK_M,
@@ -298,9 +302,10 @@ sm90_fp8_mega_moe_impl(void* y,
     // feeds that shared SF must be reduced across both warpgroups.
     constexpr bool kSplitNSharesSF = kSplitNWarpgroups and (WG_L1_OUT_BLOCK_N < 64);
     constexpr bool kSwapABEligible =
-        kFP8SwapAB and kSplitNWarpgroups and (BLOCK_M == 16 or BLOCK_M == 32 or BLOCK_M == 64) and
+        kFP8SwapAB and (kSplitNWarpgroups or (kNumEpilogueWarpgroups == 1 and BLOCK_N == 128)) and
+        (BLOCK_M == 16 or BLOCK_M == 32 or BLOCK_M == 64) and
         (WG_BLOCK_N == 64 or (kHidden == 4096 and kIntermediateHidden == 2048 and
-                             BLOCK_M <= 32 and WG_BLOCK_N == 128)) and
+                             BLOCK_M <= 64 and WG_BLOCK_N == 128)) and
         (BLOCK_N == 128 or BLOCK_N == 256);
     constexpr bool kSwapABActive = kSwapABEligible;
     constexpr uint32_t kSwapABTokenChunks = BLOCK_M / 8;
@@ -315,6 +320,7 @@ sm90_fp8_mega_moe_impl(void* y,
     constexpr uint32_t kL2ActsSFGranK  = 64;           // L2 acts SF (per-64 K, SM90 only)
     // Keep FastLLM per-64 activation scales and two K64 accumulations.
     // SGLang's MiMo branch changes both quantization and accumulation.
+    constexpr bool kContiguousL1Weight = kSwapABActive and (LOAD_BLOCK_N == 128 or LOAD_BLOCK_N == 256) and kSwapWeightHalves == 2;
     constexpr bool kMimo128SF = false;
 
     // =====================================================================
@@ -396,6 +402,11 @@ sm90_fp8_mega_moe_impl(void* y,
     auto empty_barriers    = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + kNumDispatchWarps + kNumStages + i; });
     auto combine_barriers  = utils::PatternVisitor([=](const uint32_t& i) { return barrier_start_ptr + kNumDispatchWarps + kNumStages * 2 + i; });
 
+    constexpr uint32_t kDynRingSize = 8u;
+    constexpr uint32_t kDynEndTask  = 0xffffffffu;
+    __shared__ uint32_t s_dyn_task[kDynRingSize];
+    __shared__ uint32_t s_dyn_ver[kDynRingSize];
+
 
     if constexpr (kFuseInput) {
         DG_STATIC_ASSERT(kHidden == 4096 and kIntermediateHidden == 2048 and kNumTopk == 8,
@@ -405,6 +416,7 @@ sm90_fp8_mega_moe_impl(void* y,
         constexpr uint32_t kThreadsPerGroup = 128 / kVec;
         for (uint32_t v = sm_idx * kNumThreads + thread_idx;
              v < num_tokens * kVecPerToken; v += kNumSMs * kNumThreads) {
+            if (live_keys && __ldg(live_keys + (v / kVecPerToken)) <= 0) continue;
             uint4 bits = reinterpret_cast<const uint4*>(raw_x)[v];
             const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&bits);
             float vals[kVec], local_max = 0.0f;
@@ -418,8 +430,8 @@ sm90_fp8_mega_moe_impl(void* y,
             local_max = math::warp_reduce<kThreadsPerGroup, false>(
                 local_max, math::ReduceMax<float>{});
             const float absmax = fmaxf(local_max, 1e-10f);
-            const float raw_scale = absmax * (1.0f / 448.0f);
-            const float inv_scale = __fdividef(448.0f, absmax);
+            const float raw_scale = absmax / 448.0f;
+            const float inv_scale = 1.0f / raw_scale;
             uint64_t packed = 0;
             #pragma unroll
             for (uint32_t i = 0; i < kVec / 2; ++i) {
@@ -433,10 +445,11 @@ sm90_fp8_mega_moe_impl(void* y,
                 input_sf_buffer.get_base_ptr<float>()[v / kThreadsPerGroup] = raw_scale;
         }
         for (uint32_t i = sm_idx * kNumThreads + thread_idx;
-             i < kNumMaxTokensPerRank * kNumTopk; i += kNumSMs * kNumThreads) {
-            const bool valid = i < num_tokens * kNumTopk;
-            input_topk_idx_buffer.get_base_ptr<int64_t>()[i] = valid ? raw_topk_idx[i] : -1;
-            input_topk_weights_buffer.get_base_ptr<float>()[i] = valid ? raw_topk_weights[i] : 0.0f;
+             i < num_tokens * kNumTopk; i += kNumSMs * kNumThreads) {
+            const uint32_t tok = i / kNumTopk;
+            const bool valid = !live_keys || __ldg(live_keys + tok) > 0;
+            input_topk_idx_buffer.get_base_ptr<int64_t>()[i] = valid ? __ldg(raw_topk_idx + i) : -1;
+            input_topk_weights_buffer.get_base_ptr<float>()[i] = valid ? __ldg(raw_topk_weights + i) : 0.0f;
         }
         // The existing CTA barrier publishes these stores to dispatch threads.
         // Dispatch reads raw IDs until its grid/NVLink barriers publish all inputs.
@@ -457,7 +470,9 @@ sm90_fp8_mega_moe_impl(void* y,
             dispatch_barriers[i]->init(1);
         cutlass::arch::fence_barrier_init();
     } else if (warp_idx == 2) {
-        // Init GEMM full/empty barriers and combine barriers
+        // Init GEMM full/empty barriers, combine barriers, and dynamic task ring
+        if (lane_idx < kDynRingSize)
+            ptx::st_shared(&s_dyn_ver[lane_idx], 0u);
         if (cute::elect_one_sync()) {
             #pragma unroll
             for (uint32_t i = 0; i < kNumStages; ++ i) {
@@ -494,8 +509,14 @@ sm90_fp8_mega_moe_impl(void* y,
         layout::SM90Workspace,
         kMimo128SF and kFP8SwapAB and BLOCK_M == 64 and kNumEpilogueThreads == 256 and
         kNumExpertsPerRank == 32 and kNumExpertsPerWave == 32,
-        kMimo128SF and kSwapABActive and BLOCK_M == 32 and kNumSMs == 78 and
+        kSwapABActive and (BLOCK_M == 32 or BLOCK_M == 64) and kNumSMs == 78 and
         kNumExpertsPerRank == 32 and kNumExpertsPerWave == 32>(workspace);
+
+    constexpr bool kDynamicSched =
+        kContiguousL1Weight and kSwapABActive and not kMimo128SF and
+        kSplitPhaseHotPath and (BLOCK_M == 16 or BLOCK_M == 32 or BLOCK_M == 64) and
+        kNumExpertsPerRank == 32 and kNumExpertsPerWave == 32 and
+        kNumL1BlockNs == kNumL2BlockNs;
 
     // Pipeline state shared by TMA loaders and math warpgroups
     uint32_t stage_idx = 0, phase = 0;
@@ -528,20 +549,20 @@ sm90_fp8_mega_moe_impl(void* y,
     constexpr uint32_t kNumEpilogueRegisters    =
         kEpilogueRegisterBudget == 0 ?
             (kNumEpilogueThreads == 512 ? 112 :
-                (kNumEpilogueThreads == 256 ? 168 :
-                    (kNumThreads <= 256u ? 256 : 208))) :
+                (kNumEpilogueThreads == 256 ? 216 :
+                    (kNumSMs > 78u ? 192 : (kNumThreads <= 256u ? 256 : 208)))) :
             kEpilogueRegisterBudget;
-    // The 512-epilogue-thread path has only 3584 registers of headroom at
-    // epilogue=112.  Raising epilogue to 120 is not viable without changing
-    // the role topology: dispatch=24 stalls the split-MN path, while
-    // non-epilogue=16 is below ptxas' setmaxnreg.dec legal minimum.
+    // Balanced warpgroup-0 dealloc (72 regs for all 128 dispatch/TMA threads)
+    // eliminates dispatch-loop spills while granting 216 regs to math warpgroups:
+    //   128*72 + 256*216 = 64512.
     constexpr uint32_t kNumDispatchRegisters =
-        kNumEpilogueThreads == 512 ? 32 : 48;
+        kNumEpilogueThreads == 512 ? 32 : (kNumSMs > 78u ? 56 : 72);
     constexpr uint32_t kNumNonEpilogueRegisters =
-        kNumEpilogueThreads == 512 ? 24 : 40;
+        kNumEpilogueThreads == 512 ? 24 : (kNumSMs > 78u ? 56 : 72);
+    constexpr uint32_t kMaxRegsPerCTA = kNumSMs > 78u ? 32256u : 64512u;
     DG_STATIC_ASSERT(kNumDispatchRegisters * kNumDispatchThreads +
                      kNumNonEpilogueRegisters * kNumNonEpilogueThreads +
-                     kNumEpilogueRegisters * kNumEpilogueThreads <= 64512,
+                     kNumEpilogueRegisters * kNumEpilogueThreads <= kMaxRegsPerCTA,
                      "Too many registers");
 
     constexpr uint32_t kDispatchGridSyncIndex = 0;
@@ -567,9 +588,11 @@ sm90_fp8_mega_moe_impl(void* y,
                  i < num_tokens;
                  i += kNumSMs * kNumDispatchWarps * kNumTokensPerWarp) {
                 int expert_idx = -1;
-                if (i + (lane_idx / kNumTopk) < num_tokens and lane_idx < kNumActivateLanes) {
+                const uint32_t tok = i + (lane_idx / kNumTopk);
+                if (tok < num_tokens and lane_idx < kNumActivateLanes) {
                     if constexpr (kFuseInput)
-                        expert_idx = __ldg(raw_topk_idx + i * kNumTopk + lane_idx);
+                        expert_idx = (!live_keys || __ldg(live_keys + tok) > 0)
+                            ? __ldg(raw_topk_idx + i * kNumTopk + lane_idx) : -1;
                     else
                         expert_idx = static_cast<int>(
                             __ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + i * kNumTopk + lane_idx));
@@ -580,47 +603,55 @@ sm90_fp8_mega_moe_impl(void* y,
             }
         };
 
-        // Count tokens per expert
-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
-            atomicAdd_block(smem_expert_count + expert_idx, 1);
-        });
-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+        // Count tokens per expert, stake out global offsets (only non-zero experts),
+        // and write remote source token-topk indices. Skip SMs with zero assigned tokens.
+        if (sm_idx * kNumDispatchWarps * kNumTokensPerWarp < num_tokens) {
+            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+                atomicAdd_block(smem_expert_count + expert_idx, 1);
+            });
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-        // Stake out per-expert SM offsets via global atomic
-        #pragma unroll
-        for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
-            const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(smem_expert_count[i]);
-            smem_expert_count[i] = static_cast<uint32_t>(
-                ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
-        }
-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-
-        // Write source token-topk indices to remote ranks
-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
-            const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
-            const auto dst_slot_idx = atomicAdd_block(smem_expert_count + expert_idx, 1);
-            const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
-                expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
-            *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
-        });
-
-        comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
-            workspace, sm_idx, thread_idx,
-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
-        );
-
-        if (sm_idx == 0) {
+            // Stake out per-expert SM offsets via global atomic (only non-zero counts)
             #pragma unroll
             for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
-                const auto dst_rank_idx = i / kNumExpertsPerRank;
-                const auto dst_local_expert_idx = i % kNumExpertsPerRank;
-                const auto expert_status = *workspace.get_expert_send_count_ptr(i);
+                const uint32_t cnt = smem_expert_count[i];
+                if (cnt > 0u) {
+                    smem_expert_count[i] = static_cast<uint32_t>(
+                        ptx::atomic_add(workspace.get_expert_send_count_ptr(i), static_cast<uint64_t>(cnt)));
+                }
+            }
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+
+            // Write source token-topk indices to remote ranks
+            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+                const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
+                const auto dst_slot_idx = atomicAdd_block(smem_expert_count + expert_idx, 1);
+                const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+                    expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
+                *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
+            });
+        }
+
+        if (num_tokens > 0u) {
+            comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
+                workspace, sm_idx, thread_idx,
+                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
+            );
+        }
+
+        // Parallelize remote expert count broadcast across kNumRanks SMs (1 SM per destination rank)
+        for (uint32_t dst_rank_idx = sm_idx; dst_rank_idx < kNumRanks; dst_rank_idx += kNumSMs) {
+            #pragma unroll
+            for (uint32_t dst_local_expert_idx = thread_idx; dst_local_expert_idx < kNumExpertsPerRank;
+                 dst_local_expert_idx += kNumDispatchThreads) {
+                const uint32_t i = dst_rank_idx * kNumExpertsPerRank + dst_local_expert_idx;
+                const uint64_t count = num_tokens > 0u ? (*workspace.get_expert_send_count_ptr(i) & 0xffffffffull) : 0ull;
                 *sym_buffer.map(
                     workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx),
-                    dst_rank_idx) = expert_status & 0xffffffff;
+                    dst_rank_idx) = count;
                 ptx::atomic_add_sys(
                     sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
-                    expert_status);
+                    (static_cast<uint64_t>(kNumSMs) << 32) | count);
             }
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
@@ -629,7 +660,7 @@ sm90_fp8_mega_moe_impl(void* y,
                              kDispatchGridSyncIndex, kBeforeDispatchPullBarrierTag>(
             workspace, sym_buffer, sm_idx, thread_idx,
             [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
-            false, true);
+            true, true);
 
         // Remote generic stores are acquired above; TMA uses the async proxy.
         if constexpr (kFuseInput)
@@ -734,6 +765,7 @@ sm90_fp8_mega_moe_impl(void* y,
                         sym_buffer.map(input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(),
                                        current_rank_in_expert_idx),
                         pull_mbarrier, kHidden);
+                    ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kHidden);
                 }
                 __syncwarp();
 
@@ -760,19 +792,14 @@ sm90_fp8_mega_moe_impl(void* y,
                         input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
                         current_rank_in_expert_idx);
                     *l1_topk_weights_buffer.get_data_buffer(pool_token_idx).get_base_ptr<float>() = weight;
-                }
-                __syncwarp();
+                    *workspace.get_token_src_metadata_ptr(pool_token_idx) =
+                        {current_rank_in_expert_idx, src_token_idx, src_topk_idx};
 
-                if (cute::elect_one_sync()) {
-                    ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kHidden);
                     ptx::mbarrier_wait_and_flip_phase(pull_mbarrier, pull_mbarrier_phase);
 
                     ptx::tma_store_1d(
                         l1_token_buffer.get_data_buffer(pool_token_idx).get_base_ptr(),
                         pull_buffer.get_base_ptr(), pull_buffer.get_num_bytes());
-
-                    *workspace.get_token_src_metadata_ptr(pool_token_idx) =
-                        {current_rank_in_expert_idx, src_token_idx, src_topk_idx};
 
                     cute::tma_store_arrive();
                     ptx::tma_store_wait<0>();
@@ -787,9 +814,13 @@ sm90_fp8_mega_moe_impl(void* y,
 
         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
         if (sm_idx == 0) {
-            #pragma unroll
-            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
-                *workspace.get_expert_send_count_ptr(i) = 0;
+            if (thread_idx == 0)
+                *workspace.get_dynamic_task_cursor_ptr() = 0u;
+            if (num_tokens > 0u) {
+                #pragma unroll
+                for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
+                    *workspace.get_expert_send_count_ptr(i) = 0;
+            }
         } else {
             for (uint32_t i = sm_idx - 1; i < kNumExpertsPerRank; i += kNumSMs - 1) {
                 const auto num_recv_tokens = static_cast<uint32_t>(
@@ -867,7 +898,12 @@ sm90_fp8_mega_moe_impl(void* y,
                         ? ~0ull : ((1ull << kNumL1BlockNs) - 1ull);
                     while (ptx::ld_acq_gpu(ptr) != expected);
                 }
+                // Direct generic global FP8 stores in L1 epilogue -> TMA async proxy read
+                if (cute::elect_one_sync())
+                    asm volatile("fence.proxy.async.global;" ::: "memory");
             }
+            const uint32_t valid_m_a = scheduler.template get_valid_m<false>();
+            const bool load_upper = (BLOCK_M == 64) and (valid_m_a > 32u);
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 empty_barriers[stage_idx]->wait(phase ^ 1);
 
@@ -876,41 +912,137 @@ sm90_fp8_mega_moe_impl(void* y,
                     const uint32_t sfa_m_idx = pool_block_idx * SF_BLOCK_M;
                     const uint32_t k_idx = k_block_idx * BLOCK_K;
 
-                    // TMA load A
-                    tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
-                        tensor_map_a_ptr, full_barriers[stage_idx], smem_a[stage_idx],
-                        k_idx, m_idx, 1);
-
-                    // TMA load SFA
-                    if (block_phase == sched::BlockPhase::Linear1) {
-                        // L1 SFA per-128: load (BLOCK_M, 1) at K=k_block_idx
-                        tma::copy<BLOCK_M, 1, 0, float>(
-                            tensor_map_sfa_ptr, full_barriers[stage_idx], smem_sfa[stage_idx],
-                            sfa_m_idx, k_block_idx, 1);
-                        full_barriers[stage_idx]->arrive_and_expect_tx(
-                            SMEM_A_SIZE_PER_STAGE + BLOCK_M * sizeof(float));
-                    } else {
-                        // L2 SFA per-64: descriptor box is (block_mn, 1) (see make_tma_sf_desc),
-                        // so we must issue two single-group TMAs and place them at smem offsets
-                        // 0 and BLOCK_M to match math's load offsets (`+ 0 * BLOCK_M` / `+ 1 * BLOCK_M`).
-                        tma::copy<BLOCK_M, 1, 0, float>(
-                            tensor_map_sfa_ptr, full_barriers[stage_idx], smem_sfa[stage_idx],
-                            sfa_m_idx, k_block_idx * 2, 1);
-                        if constexpr (not kMimo128SF) {
-                            tma::copy<BLOCK_M, 1, 0, float>(
-                                tensor_map_sfa_ptr, full_barriers[stage_idx],
-                                smem_sfa[stage_idx] + SFA_TILE_STRIDE,
-                                sfa_m_idx, k_block_idx * 2 + 1, 1);
+                    if constexpr (BLOCK_M == 64) {
+                        // Adaptive 32-row activation TMA: load 4 KB for valid_m <= 32, 8 KB for 33..64.
+                        tma::copy<BLOCK_K, 32, kSwizzleAMode, a_dtype_t>(
+                            tensor_map_a_ptr, full_barriers[stage_idx], smem_a[stage_idx],
+                            k_idx, m_idx, 1);
+                        if (load_upper) {
+                            tma::copy<BLOCK_K, 32, kSwizzleAMode, a_dtype_t>(
+                                tensor_map_a_ptr, full_barriers[stage_idx], smem_a[stage_idx] + 32 * BLOCK_K,
+                                k_idx, m_idx + 32, 1);
                         }
-                        full_barriers[stage_idx]->arrive_and_expect_tx(
-                            SMEM_A_SIZE_PER_STAGE + (kMimo128SF ? 1 : 2) * BLOCK_M * sizeof(float));
+                        if (block_phase == sched::BlockPhase::Linear1) {
+                            tma::copy<32, 1, 0, float>(
+                                tensor_map_sfa_ptr, full_barriers[stage_idx], smem_sfa[stage_idx],
+                                sfa_m_idx, k_block_idx, 1);
+                            if (load_upper) {
+                                tma::copy<32, 1, 0, float>(
+                                    tensor_map_sfa_ptr, full_barriers[stage_idx], smem_sfa[stage_idx] + 32,
+                                    sfa_m_idx + 32, k_block_idx, 1);
+                            }
+                            full_barriers[stage_idx]->arrive_and_expect_tx(
+                                (load_upper ? 64u : 32u) * (BLOCK_K * sizeof(a_dtype_t) + sizeof(float)));
+                        } else {
+                            tma::copy<32, 1, 0, float>(
+                                tensor_map_sfa_ptr, full_barriers[stage_idx], smem_sfa[stage_idx],
+                                sfa_m_idx, k_block_idx * 2, 1);
+                            if constexpr (not kMimo128SF) {
+                                tma::copy<32, 1, 0, float>(
+                                    tensor_map_sfa_ptr, full_barriers[stage_idx],
+                                    smem_sfa[stage_idx] + SFA_TILE_STRIDE,
+                                    sfa_m_idx, k_block_idx * 2 + 1, 1);
+                            }
+                            if (load_upper) {
+                                tma::copy<32, 1, 0, float>(
+                                    tensor_map_sfa_ptr, full_barriers[stage_idx], smem_sfa[stage_idx] + 32,
+                                    sfa_m_idx + 32, k_block_idx * 2, 1);
+                                if constexpr (not kMimo128SF) {
+                                    tma::copy<32, 1, 0, float>(
+                                        tensor_map_sfa_ptr, full_barriers[stage_idx],
+                                        smem_sfa[stage_idx] + SFA_TILE_STRIDE + 32,
+                                        sfa_m_idx + 32, k_block_idx * 2 + 1, 1);
+                                }
+                            }
+                            full_barriers[stage_idx]->arrive_and_expect_tx(
+                                (load_upper ? 64u : 32u) * (BLOCK_K * sizeof(a_dtype_t) + (kMimo128SF ? 1u : 2u) * sizeof(float)));
+                        }
+                    } else {
+                        // TMA load A
+                        tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
+                            tensor_map_a_ptr, full_barriers[stage_idx], smem_a[stage_idx],
+                            k_idx, m_idx, 1);
+
+                        // TMA load SFA
+                        if (block_phase == sched::BlockPhase::Linear1) {
+                            tma::copy<BLOCK_M, 1, 0, float>(
+                                tensor_map_sfa_ptr, full_barriers[stage_idx], smem_sfa[stage_idx],
+                                sfa_m_idx, k_block_idx, 1);
+                            full_barriers[stage_idx]->arrive_and_expect_tx(
+                                SMEM_A_SIZE_PER_STAGE + BLOCK_M * sizeof(float));
+                        } else {
+                            tma::copy<BLOCK_M, 1, 0, float>(
+                                tensor_map_sfa_ptr, full_barriers[stage_idx], smem_sfa[stage_idx],
+                                sfa_m_idx, k_block_idx * 2, 1);
+                            if constexpr (not kMimo128SF) {
+                                tma::copy<BLOCK_M, 1, 0, float>(
+                                    tensor_map_sfa_ptr, full_barriers[stage_idx],
+                                    smem_sfa[stage_idx] + SFA_TILE_STRIDE,
+                                    sfa_m_idx, k_block_idx * 2 + 1, 1);
+                            }
+                            full_barriers[stage_idx]->arrive_and_expect_tx(
+                                SMEM_A_SIZE_PER_STAGE + (kMimo128SF ? 1 : 2) * BLOCK_M * sizeof(float));
+                        }
                     }
                 }
                 __syncwarp();
             }
         };
 
-        if constexpr (kSplitPhaseHotPath) {
+        if constexpr (kDynamicSched) {
+            scheduler.fetch_expert_recv_count();
+            const uint32_t lane_tokens = scheduler.stored_num_tokens_per_expert[0];
+            const uint32_t lane_m_blocks = math::ceil_div(lane_tokens, BLOCK_M);
+            const uint32_t lane_incl_blocks = math::warp_inclusive_sum(lane_m_blocks, lane_idx);
+            const uint32_t lane_excl_blocks = lane_incl_blocks - lane_m_blocks;
+            const uint32_t total_m_blocks = __shfl_sync(0xffffffffu, lane_incl_blocks, 31);
+            const uint32_t total_l1_tasks = total_m_blocks * kNumL1BlockNs;
+            const uint32_t total_tasks = total_l1_tasks * 2u;
+            uint32_t dyn_seq = 0u;
+            while (true) {
+                uint32_t task_id = kDynEndTask;
+                if (total_tasks > 0u) {
+                    if (cute::elect_one_sync()) {
+                        const uint32_t claimed = ptx::atomic_add(workspace.get_dynamic_task_cursor_ptr(), 1u);
+                        task_id = claimed < total_tasks ? claimed : kDynEndTask;
+                    }
+                    task_id = __shfl_sync(0xffffffffu, task_id, 0);
+                }
+                if (lane_idx == 0) {
+                    const uint32_t slot = dyn_seq & (kDynRingSize - 1u);
+                    ptx::st_shared(&s_dyn_task[slot], task_id);
+                    asm volatile("st.release.cta.shared::cta.u32 [%0], %1;"
+                                 :: "l"(__cvta_generic_to_shared(&s_dyn_ver[slot])), "r"(dyn_seq + 1u)
+                                 : "memory");
+                }
+                ++dyn_seq;
+                if (task_id == kDynEndTask)
+                    break;
+                const bool is_l2 = task_id >= total_l1_tasks;
+                const uint32_t phase_task = is_l2 ? (task_id - total_l1_tasks) : task_id;
+                const uint32_t global_m_block = phase_task / kNumL1BlockNs;
+                const uint32_t n_block_idx = phase_task % kNumL1BlockNs;
+                const bool is_owner = (global_m_block >= lane_excl_blocks) and (global_m_block < lane_incl_blocks);
+                const uint32_t local_expert_idx = static_cast<uint32_t>(__ffs(__ballot_sync(0xffffffffu, is_owner)) - 1);
+                const uint32_t pool_block_offset = __shfl_sync(0xffffffffu, lane_excl_blocks, local_expert_idx);
+                const uint32_t expert_tokens = __shfl_sync(0xffffffffu, lane_tokens, local_expert_idx);
+                const uint32_t m_block_idx = global_m_block - pool_block_offset;
+                scheduler.current_local_expert_idx = local_expert_idx;
+                scheduler.current_num_tokens = expert_tokens;
+                scheduler.current_pool_block_offset = pool_block_offset;
+                scheduler.m_block_idx = m_block_idx;
+                scheduler.n_block_idx = n_block_idx;
+                if (!is_l2) {
+                    process_a_sfa_block(
+                        std::integral_constant<sched::BlockPhase, sched::BlockPhase::Linear1>{},
+                        local_expert_idx, kNumL1BlockKs, m_block_idx, n_block_idx);
+                } else {
+                    process_a_sfa_block(
+                        std::integral_constant<sched::BlockPhase, sched::BlockPhase::Linear2>{},
+                        local_expert_idx, kNumL2BlockKs, m_block_idx, n_block_idx);
+                }
+            }
+        } else if constexpr (kSplitPhaseHotPath) {
             sm90_fp8_mega_moe_for_each_block_split(
                 scheduler,
                 [&](const uint32_t& local_expert_idx,
@@ -939,23 +1071,18 @@ sm90_fp8_mega_moe_impl(void* y,
     } else if (warp_idx == kNumDispatchWarps + 1) {
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
-        scheduler.for_each_block([&](const sched::BlockPhase& block_phase,
-                                     const uint32_t& local_expert_idx,
-                                     const uint32_t& num_k_blocks,
-                                     const uint32_t& m_block_idx, const uint32_t& n_block_idx) {
+        auto process_b_block = [&](const sched::BlockPhase& block_phase,
+                                   const uint32_t& local_expert_idx,
+                                   const uint32_t& num_k_blocks,
+                                   const uint32_t& m_block_idx, const uint32_t& n_block_idx) {
             const auto tensor_map_b_ptr =
                 block_phase == sched::BlockPhase::Linear2 ? tensor_map_l2_weights + local_expert_idx : tensor_map_l1_weights + local_expert_idx;
-            // Descriptors live in persistent device storage, populated before capture.
-            if (cute::elect_one_sync()) {
-                asm volatile ("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;"
-                              :: "l"(tensor_map_b_ptr) : "memory");
-            }
-            __syncwarp();
+            // Descriptors live in persistent device storage populated before launch; no per-tile acquire fence needed.
 
             const uint32_t shape_n = block_phase == sched::BlockPhase::Linear2 ? L2_SHAPE_N : L1_SHAPE_N;
 
             auto weight_cache_hint = cute::TMA::CacheHintSm90::EVICT_NORMAL;
-            if constexpr (kMimo128SF and BLOCK_M <= 32) {
+            if constexpr (BLOCK_M <= 64) {
                 if (scheduler.get_current_num_m_blocks() == 1)
                     weight_cache_hint = cute::TMA::CacheHintSm90::EVICT_FIRST;
             }
@@ -969,17 +1096,29 @@ sm90_fp8_mega_moe_impl(void* y,
 
                     // TMA load B
                     if (block_phase == sched::BlockPhase::Linear1) {
-                        #pragma unroll
-                        for (uint32_t slice = 0; slice < LOAD_BLOCK_N / 16; ++slice) {
-                            const uint32_t gate_row = n_idx / 2 + slice * 8;
-                            tma::copy<BLOCK_K, 8, kSwizzleBMode, b_dtype_t>(
+                        if constexpr (kContiguousL1Weight) {
+                            const uint32_t gate_row = n_idx / 2;
+                            tma::copy<BLOCK_K, LOAD_BLOCK_N / 2, kSwizzleBMode, b_dtype_t>(
                                 tensor_map_b_ptr, full_barriers[stage_idx],
-                                smem_b[stage_idx] + slice * 16 * BLOCK_K,
-                                k_idx, gate_row, 1);
-                            tma::copy<BLOCK_K, 8, kSwizzleBMode, b_dtype_t>(
+                                smem_b[stage_idx],
+                                k_idx, gate_row, 1, 0, static_cast<uint64_t>(weight_cache_hint));
+                            tma::copy<BLOCK_K, LOAD_BLOCK_N / 2, kSwizzleBMode, b_dtype_t>(
                                 tensor_map_b_ptr, full_barriers[stage_idx],
-                                smem_b[stage_idx] + (slice * 16 + 8) * BLOCK_K,
-                                k_idx, gate_row + kIntermediateHidden, 1);
+                                smem_b[stage_idx] + (LOAD_BLOCK_N / 2) * BLOCK_K,
+                                k_idx, gate_row + kIntermediateHidden, 1, 0, static_cast<uint64_t>(weight_cache_hint));
+                        } else {
+                            #pragma unroll
+                            for (uint32_t slice = 0; slice < LOAD_BLOCK_N / 16; ++slice) {
+                                const uint32_t gate_row = n_idx / 2 + slice * 8;
+                                tma::copy<BLOCK_K, 8, kSwizzleBMode, b_dtype_t>(
+                                    tensor_map_b_ptr, full_barriers[stage_idx],
+                                    smem_b[stage_idx] + slice * 16 * BLOCK_K,
+                                    k_idx, gate_row, 1);
+                                tma::copy<BLOCK_K, 8, kSwizzleBMode, b_dtype_t>(
+                                    tensor_map_b_ptr, full_barriers[stage_idx],
+                                    smem_b[stage_idx] + (slice * 16 + 8) * BLOCK_K,
+                                    k_idx, gate_row + kIntermediateHidden, 1);
+                            }
                         }
                     } else if constexpr (LOAD_BLOCK_N <= 256) {
                         tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
@@ -1021,7 +1160,54 @@ sm90_fp8_mega_moe_impl(void* y,
                 }
                 __syncwarp();
             }
-        });
+        };
+
+        if constexpr (kDynamicSched) {
+            scheduler.fetch_expert_recv_count();
+            const uint32_t lane_tokens = scheduler.stored_num_tokens_per_expert[0];
+            const uint32_t lane_m_blocks = math::ceil_div(lane_tokens, BLOCK_M);
+            const uint32_t lane_incl_blocks = math::warp_inclusive_sum(lane_m_blocks, lane_idx);
+            const uint32_t lane_excl_blocks = lane_incl_blocks - lane_m_blocks;
+            const uint32_t total_m_blocks = __shfl_sync(0xffffffffu, lane_incl_blocks, 31);
+            const uint32_t total_l1_tasks = total_m_blocks * kNumL1BlockNs;
+            uint32_t dyn_seq = 0u;
+            while (true) {
+                uint32_t task_id = 0u;
+                if (lane_idx == 0) {
+                    const uint32_t slot = dyn_seq & (kDynRingSize - 1u);
+                    const uint32_t want = dyn_seq + 1u;
+                    uint32_t ver = 0u;
+                    do {
+                        asm volatile("ld.acquire.cta.shared::cta.u32 %0, [%1];"
+                                     : "=r"(ver) : "l"(__cvta_generic_to_shared(&s_dyn_ver[slot])) : "memory");
+                    } while (ver != want);
+                    task_id = ptx::ld_shared(&s_dyn_task[slot]);
+                }
+                task_id = __shfl_sync(0xffffffffu, task_id, 0);
+                ++dyn_seq;
+                if (task_id == kDynEndTask)
+                    break;
+                const bool is_l2 = task_id >= total_l1_tasks;
+                const uint32_t phase_task = is_l2 ? (task_id - total_l1_tasks) : task_id;
+                const uint32_t global_m_block = phase_task / kNumL1BlockNs;
+                const uint32_t n_block_idx = phase_task % kNumL1BlockNs;
+                const bool is_owner = (global_m_block >= lane_excl_blocks) and (global_m_block < lane_incl_blocks);
+                const uint32_t local_expert_idx = static_cast<uint32_t>(__ffs(__ballot_sync(0xffffffffu, is_owner)) - 1);
+                const uint32_t pool_block_offset = __shfl_sync(0xffffffffu, lane_excl_blocks, local_expert_idx);
+                const uint32_t expert_tokens = __shfl_sync(0xffffffffu, lane_tokens, local_expert_idx);
+                const uint32_t m_block_idx = global_m_block - pool_block_offset;
+                scheduler.current_local_expert_idx = local_expert_idx;
+                scheduler.current_num_tokens = expert_tokens;
+                scheduler.current_pool_block_offset = pool_block_offset;
+                scheduler.m_block_idx = m_block_idx;
+                scheduler.n_block_idx = n_block_idx;
+                process_b_block(is_l2 ? sched::BlockPhase::Linear2 : sched::BlockPhase::Linear1,
+                                local_expert_idx, is_l2 ? kNumL2BlockKs : kNumL1BlockKs,
+                                m_block_idx, n_block_idx);
+            }
+        } else {
+            scheduler.for_each_block(process_b_block);
+        }
 
     } else if (warp_idx < kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Idle non-epilogue warps (kNumDispatchWarps+2, +3). They must still
@@ -1083,6 +1269,470 @@ sm90_fp8_mega_moe_impl(void* y,
             const uint32_t smem_cd_l2_wg_offset = epilogue_wg_idx * (kSwapABActive ? BLOCK_M : WG_BLOCK_M) * WG_BLOCK_N;
             const bool valid_r0 = row_offset_r0 < valid_m;
             const bool valid_r1 = row_offset_r1 < valid_m;
+
+            // Fast zero-spill hybrid path for BM=64, BN=256:
+            //   - valid_m <= 32: hoisted swapAB (m64n{8,16,24,32}k32) with <= 32-float accumulators
+            //   - valid_m > 32:  normal WGMMA (L1: 2x m64n64k32 with in-register SwiGLU/FP8 quant;
+            //                    L2: 1x m64n128k32 = 2x fewer WGMMAs + direct register NVLink scatter)
+            constexpr bool kPhaseConstL1 = std::is_same_v<std::decay_t<decltype(block_phase)>,
+                std::integral_constant<sched::BlockPhase, sched::BlockPhase::Linear1>>;
+            constexpr bool kPhaseConstL2 = std::is_same_v<std::decay_t<decltype(block_phase)>,
+                std::integral_constant<sched::BlockPhase, sched::BlockPhase::Linear2>>;
+            if constexpr (kContiguousL1Weight and kSwapABActive and not kMimo128SF and
+                          ((BLOCK_N == 256 and (BLOCK_M == 16 or BLOCK_M == 32 or BLOCK_M == 64) and kNumEpilogueThreads == 256) or
+                           (BLOCK_N == 128 and (BLOCK_M == 16 or BLOCK_M == 32) and kNumEpilogueThreads == 128)) and
+                          kHidden == 4096 and kIntermediateHidden == 2048 and
+                          (kPhaseConstL1 or kPhaseConstL2)) {
+                // Coalesced warp-wide weight scale prefetch (one __ldg per lane).
+                float warp_sf0 = 0.0f, warp_sf1 = 0.0f;
+                if constexpr (kPhaseConstL1) {
+                    constexpr uint32_t sfk = kHidden / 128;
+                    constexpr uint32_t gate_groups = kIntermediateHidden / 128;
+                    const uint32_t l1_sf_n = (BLOCK_N == 128u) ? (n_block_idx >> 1) : n_block_idx;
+                    const float* base = l1_weights_sf[local_expert_idx] + lane_idx;
+                    warp_sf0 = __ldg(base + l1_sf_n * sfk);
+                    warp_sf1 = __ldg(base + (gate_groups + l1_sf_n) * sfk);
+                } else if (lane_idx < kIntermediateHidden / 128) {
+                    warp_sf0 = __ldg(l2_weights_sf[local_expert_idx] +
+                        sf_n_block_idx * (kIntermediateHidden / 128) + lane_idx);
+                }
+
+                if (valid_m <= 48u) {
+                    auto run_small_swap = [&]<uint32_t N_SWAP>() {
+                        using SwapWGMMA = typename mma::sm90::FP8MMASelector<N_SWAP>::type;
+                        constexpr uint32_t count = SwapWGMMA::kNumAccum;
+                        constexpr uint32_t kChunks = N_SWAP / 8;
+                        float acc[kSwapWeightHalves][count] = {};
+
+                        for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                            full_barriers[stage_idx]->wait(phase);
+                            if constexpr (kPhaseConstL1) {
+                                const float gate_sf = __shfl_sync(0xffffffffu, warp_sf0, k_block_idx);
+                                const float up_sf   = __shfl_sync(0xffffffffu, warp_sf1, k_block_idx);
+                                float partial[2][count];
+                                #pragma unroll
+                                for (uint32_t part = 0; part < 2; ++part) {
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < count; ++i)
+                                        ptx::warpgroup_fence_operand(partial[part][i]);
+                                    ptx::warpgroup_arrive();
+                                    const uint32_t b_row_off = (part * kWarpgroupSplitN + epilogue_wg_n_idx) * 64 * BLOCK_K;
+                                    #pragma unroll
+                                    for (uint32_t k = 0; k < BLOCK_K / SwapWGMMA::K; ++k) {
+                                        const uint32_t offset = k * SwapWGMMA::K;
+                                        auto a = mma::sm90::make_smem_desc(smem_b[stage_idx] + b_row_off + offset, 1);
+                                        auto b = mma::sm90::make_smem_desc(smem_a[stage_idx] + offset, 1);
+                                        SwapWGMMA::wgmma(a, b, partial[part], k);
+                                    }
+                                    ptx::warpgroup_commit_batch();
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < count; ++i)
+                                        ptx::warpgroup_fence_operand(partial[part][i]);
+                                }
+                                float sfa[kChunks * 2];
+                                #pragma unroll
+                                for (uint32_t i = 0; i < kChunks; ++i) {
+                                    const uint32_t t0 = i * 8 + col_idx * 2, t1 = t0 + 1;
+                                    sfa[i * 2 + 0] = t0 < valid_m ? ptx::ld_shared(smem_sfa[stage_idx] + t0) : 0.0f;
+                                    sfa[i * 2 + 1] = t1 < valid_m ? ptx::ld_shared(smem_sfa[stage_idx] + t1) : 0.0f;
+                                }
+                                ptx::warpgroup_wait<1>();
+                                #pragma unroll
+                                for (uint32_t i = 0; i < kChunks; ++i) {
+                                    const float s0 = sfa[i * 2 + 0] * gate_sf;
+                                    const float s1 = sfa[i * 2 + 1] * gate_sf;
+                                    acc[0][i * 4 + 0] += s0 * partial[0][i * 4 + 0];
+                                    acc[0][i * 4 + 1] += s1 * partial[0][i * 4 + 1];
+                                    acc[0][i * 4 + 2] += s0 * partial[0][i * 4 + 2];
+                                    acc[0][i * 4 + 3] += s1 * partial[0][i * 4 + 3];
+                                }
+                                ptx::warpgroup_wait<0>();
+                                if (lane_idx == 0) empty_barriers[stage_idx]->arrive();
+                                #pragma unroll
+                                for (uint32_t i = 0; i < kChunks; ++i) {
+                                    const float s0 = sfa[i * 2 + 0] * up_sf;
+                                    const float s1 = sfa[i * 2 + 1] * up_sf;
+                                    acc[1][i * 4 + 0] += s0 * partial[1][i * 4 + 0];
+                                    acc[1][i * 4 + 1] += s1 * partial[1][i * 4 + 1];
+                                    acc[1][i * 4 + 2] += s0 * partial[1][i * 4 + 2];
+                                    acc[1][i * 4 + 3] += s1 * partial[1][i * 4 + 3];
+                                }
+                            } else {
+                                // Ring-pipelined 2-buffer L2 WGMMA: halves partial register footprint while
+                                // keeping 2 WGMMA groups in flight and overlapping scaling with Tensor Cores.
+                                const float l2_sf = __shfl_sync(0xffffffffu, warp_sf0, k_block_idx);
+                                float partial[2][count];
+                                auto issue_l2 = [&](uint32_t slot, uint32_t half, uint32_t grp) {
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < count; ++i)
+                                        ptx::warpgroup_fence_operand(partial[slot][i]);
+                                    ptx::warpgroup_arrive();
+                                    #pragma unroll
+                                    for (uint32_t k = 0; k < (BLOCK_K / 2) / SwapWGMMA::K; ++k) {
+                                        const uint32_t offset = grp * (BLOCK_K / 2) + k * SwapWGMMA::K;
+                                        auto a = mma::sm90::make_smem_desc(
+                                            smem_b[stage_idx] + smem_b_wg_offset + half * 64 * BLOCK_K + offset, 1);
+                                        auto b = mma::sm90::make_smem_desc(smem_a[stage_idx] + offset, 1);
+                                        SwapWGMMA::wgmma(a, b, partial[slot], k);
+                                    }
+                                    ptx::warpgroup_commit_batch();
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < count; ++i)
+                                        ptx::warpgroup_fence_operand(partial[slot][i]);
+                                };
+                                float sfa[2][kChunks * 2];
+                                issue_l2(0, 0, 0);
+                                issue_l2(1, 1, 0);
+                                #pragma unroll
+                                for (uint32_t grp = 0; grp < 2; ++grp) {
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < kChunks; ++i) {
+                                        const uint32_t t0 = i * 8 + col_idx * 2, t1 = t0 + 1;
+                                        const float a0 = t0 < valid_m ? ptx::ld_shared(smem_sfa[stage_idx] + grp * SFA_TILE_STRIDE + t0) : 0.0f;
+                                        const float a1 = t1 < valid_m ? ptx::ld_shared(smem_sfa[stage_idx] + grp * SFA_TILE_STRIDE + t1) : 0.0f;
+                                        sfa[grp][i * 2 + 0] = a0 * l2_sf;
+                                        sfa[grp][i * 2 + 1] = a1 * l2_sf;
+                                    }
+                                }
+                                auto accum_l2 = [&](uint32_t slot, uint32_t half, uint32_t grp) {
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < kChunks; ++i) {
+                                        const float s0 = sfa[grp][i * 2 + 0];
+                                        const float s1 = sfa[grp][i * 2 + 1];
+                                        acc[half][i * 4 + 0] += s0 * partial[slot][i * 4 + 0];
+                                        acc[half][i * 4 + 1] += s1 * partial[slot][i * 4 + 1];
+                                        acc[half][i * 4 + 2] += s0 * partial[slot][i * 4 + 2];
+                                        acc[half][i * 4 + 3] += s1 * partial[slot][i * 4 + 3];
+                                    }
+                                };
+                                ptx::warpgroup_wait<1>();
+                                accum_l2(0, 0, 0);
+                                issue_l2(0, 0, 1);
+                                ptx::warpgroup_wait<1>();
+                                accum_l2(1, 1, 0);
+                                issue_l2(1, 1, 1);
+                                ptx::warpgroup_wait<1>();
+                                accum_l2(0, 0, 1);
+                                ptx::warpgroup_wait<0>();
+                                if (lane_idx == 0) empty_barriers[stage_idx]->arrive();
+                                accum_l2(1, 1, 1);
+                            }
+                        }
+
+                        if constexpr (kPhaseConstL1) {
+                            constexpr uint32_t kSwapFp32Rows = BLOCK_M == 16 ? 16u : (BLOCK_M == 32 ? 32u : 48u);
+                            // Pad stride 64 -> 68 floats (16B aligned, 0 SMEM bank conflicts on store & float2 load)
+                            constexpr uint32_t kSwapFp32Stride = WG_L1_OUT_BLOCK_N + 4u;
+                            DG_STATIC_ASSERT(kWarpgroupSplitN * kSwapFp32Rows * kSwapFp32Stride * sizeof(float) <= SMEM_CD_SIZE,
+                                             "Padded swapAB FP32 staging exceeds SMEM_CD_SIZE");
+                            float* wg_fp32 = smem_cd_swap_l1_fp32 + epilogue_wg_n_idx * kSwapFp32Rows * kSwapFp32Stride;
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kChunks; ++i) {
+                                const uint32_t token_0 = i * 8 + col_idx * 2;
+                                const uint32_t token_1 = token_0 + 1;
+                                if (token_0 < valid_m) {
+                                    wg_fp32[token_0 * kSwapFp32Stride + r_0] =
+                                        sm90_fp8_mega_moe_swiglu<kFastMath, kActivationClamp>(acc[0][i * 4 + 0], acc[1][i * 4 + 0]);
+                                    wg_fp32[token_0 * kSwapFp32Stride + r_1] =
+                                        sm90_fp8_mega_moe_swiglu<kFastMath, kActivationClamp>(acc[0][i * 4 + 2], acc[1][i * 4 + 2]);
+                                }
+                                if (token_1 < valid_m) {
+                                    wg_fp32[token_1 * kSwapFp32Stride + r_0] =
+                                        sm90_fp8_mega_moe_swiglu<kFastMath, kActivationClamp>(acc[0][i * 4 + 1], acc[1][i * 4 + 1]);
+                                    wg_fp32[token_1 * kSwapFp32Stride + r_1] =
+                                        sm90_fp8_mega_moe_swiglu<kFastMath, kActivationClamp>(acc[0][i * 4 + 3], acc[1][i * 4 + 3]);
+                                }
+                            }
+                            ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                            auto sf_base_ptr = l2_sf_buffer.get_base_ptr<float>();
+                            const uint32_t k_sf_idx = n_block_idx * kWarpgroupSplitN + epilogue_wg_n_idx;
+                            const uint32_t out_n = n_block_idx * L1_OUT_BLOCK_N + wg_l1_out_n_offset;
+                            for (uint32_t tok = warp_idx_in_wg; tok < valid_m; tok += 4) {
+                                const float w = __ldg(l1_topk_weights_buffer.get_data_buffer(m_idx + tok).get_base_ptr<float>());
+                                const float2 v = *reinterpret_cast<const float2*>(wg_fp32 + tok * kSwapFp32Stride + lane_idx * 2);
+                                const float vx = v.x * w;
+                                const float vy = v.y * w;
+                                float amax = fmaxf(fabsf(vx), fabsf(vy));
+                                amax = math::warp_reduce<32, false>(amax, math::ReduceMax<float>());
+                                float2 sf_pair, sf_inv_pair;
+                                sm90_fp8_mega_moe_get_e4m3_sf_and_sf_inv({amax, amax}, sf_pair, sf_inv_pair);
+                                if (lane_idx == 0) {
+                                    sf_base_ptr[k_sf_idx * kNumPaddedSFPoolTokens + (pool_block_idx * SF_BLOCK_M + tok)] = sf_pair.x;
+                                }
+                                const __nv_fp8x2_e4m3 pair(make_float2(vx * sf_inv_pair.x, vy * sf_inv_pair.x));
+                                auto* dst_fp8 = l2_token_buffer.get_data_buffer(m_idx + tok).get_base_ptr<uint8_t>() + out_n + lane_idx * 2u;
+                                *reinterpret_cast<uint16_t*>(dst_fp8) = pair.__x;
+                            }
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                            ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                            if (warp_idx_in_wg == 0 and cute::elect_one_sync()) {
+                                ptx::red_add_rel(
+                                    reinterpret_cast<uint32_t*>(workspace.get_l2_arrival_mask_ptr(pool_block_idx)), 1u);
+                            }
+                        } else {
+                            // Bank-conflict-free coalesced 256-byte/warp NVLink scatter via padded smem_cd_l2
+                            constexpr uint32_t kSwapL2Rows = BLOCK_M == 16 ? 16u : (BLOCK_M == 32 ? 32u : 48u);
+                            constexpr uint32_t kSwapL2Stride = WG_BLOCK_N + 8u; // 136 BF16 = 272B (16B aligned, 0 bank conflicts!)
+                            DG_STATIC_ASSERT(kWarpgroupSplitN * kSwapL2Rows * kSwapL2Stride * sizeof(nv_bfloat16) <= SMEM_CD_SIZE,
+                                             "Padded swapAB L2 staging exceeds SMEM_CD_SIZE");
+                            nv_bfloat16* wg_l2 = smem_cd_l2 + epilogue_wg_n_idx * kSwapL2Rows * kSwapL2Stride;
+                            #pragma unroll
+                            for (uint32_t half = 0; half < kSwapWeightHalves; ++half) {
+                                #pragma unroll
+                                for (uint32_t i = 0; i < kChunks; ++i) {
+                                    const uint32_t token_0 = i * 8 + col_idx * 2;
+                                    const uint32_t token_1 = token_0 + 1;
+                                    if (token_0 < valid_m) {
+                                        wg_l2[token_0 * kSwapL2Stride + half * 64 + r_0] = __float2bfloat16_rn(acc[half][i * 4 + 0]);
+                                        wg_l2[token_0 * kSwapL2Stride + half * 64 + r_1] = __float2bfloat16_rn(acc[half][i * 4 + 2]);
+                                    }
+                                    if (token_1 < valid_m) {
+                                        wg_l2[token_1 * kSwapL2Stride + half * 64 + r_0] = __float2bfloat16_rn(acc[half][i * 4 + 1]);
+                                        wg_l2[token_1 * kSwapL2Stride + half * 64 + r_1] = __float2bfloat16_rn(acc[half][i * 4 + 3]);
+                                    }
+                                }
+                            }
+                            ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                            const uint32_t row_in_warp_block = lane_idx / 16u;
+                            const uint32_t lane_in_row = lane_idx & 15u;
+                            for (uint32_t tok = warp_idx_in_wg * 2u + row_in_warp_block; tok < valid_m; tok += 8u) {
+                                const auto packed = *reinterpret_cast<const uint4*>(
+                                    wg_l2 + tok * kSwapL2Stride + lane_in_row * 8u);
+                                const auto* meta_ptr = workspace.get_token_src_metadata_ptr(m_idx + tok);
+                                const uint32_t dst_rank = __ldg(&meta_ptr->rank_idx);
+                                const uint32_t dst_tok  = __ldg(&meta_ptr->token_idx);
+                                const uint32_t dst_topk = __ldg(&meta_ptr->topk_idx);
+                                const auto dst_token = combine_token_buffer.get_rank_buffer(dst_topk)
+                                    .get_data_buffer(dst_tok);
+                                auto dst_ptr = math::advance_ptr<uint4>(
+                                    dst_token.get_base_ptr(),
+                                    (n_idx + wg_n_offset) * sizeof(nv_bfloat16) + lane_in_row * sizeof(uint4));
+                                *sym_buffer.map(dst_ptr, dst_rank) = packed;
+                            }
+                            ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                        }
+                    };
+                    if (valid_m <= 8u)       run_small_swap.template operator()<8>();
+                    else if constexpr (BLOCK_M == 16) {
+                        run_small_swap.template operator()<16>();
+                    } else {
+                        if (valid_m <= 16u)      run_small_swap.template operator()<16>();
+                        else if (valid_m <= 24u) run_small_swap.template operator()<24>();
+                        else if constexpr (BLOCK_M == 32) {
+                            run_small_swap.template operator()<32>();
+                        } else {
+                            if (valid_m <= 32u)      run_small_swap.template operator()<32>();
+                            else if (valid_m <= 40u) run_small_swap.template operator()<40>();
+                            else                     run_small_swap.template operator()<48>();
+                        }
+                    }
+                } else if constexpr (BLOCK_M == 64) {
+                    // valid_m in 49..64: pipelined normal non-swapped WGMMA (zero stalls, zero spills, in-register epilogue!)
+                    using Normal64WGMMA = typename mma::sm90::FP8MMASelector<64>::type;
+                    constexpr uint32_t kN64 = Normal64WGMMA::kNumAccum;  // 32 floats
+                    if constexpr (kPhaseConstL1) {
+                        float acc_gate[kN64] = {};
+                        float acc_up[kN64] = {};
+                        float partial[2][kN64];
+
+                        for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                            full_barriers[stage_idx]->wait(phase);
+                            // Issue Gate and Up WGMMA back-to-back into partial[0] and partial[1]
+                            #pragma unroll
+                            for (uint32_t part = 0; part < 2; ++part) {
+                                #pragma unroll
+                                for (uint32_t i = 0; i < kN64; ++i) ptx::warpgroup_fence_operand(partial[part][i]);
+                                ptx::warpgroup_arrive();
+                                const uint32_t b_off = (part * 2 + epilogue_wg_n_idx) * 64 * BLOCK_K;
+                                #pragma unroll
+                                for (uint32_t k = 0; k < BLOCK_K / Normal64WGMMA::K; ++k) {
+                                    const uint32_t off = k * Normal64WGMMA::K;
+                                    auto a = mma::sm90::make_smem_desc(smem_a[stage_idx] + off, 1);
+                                    auto b = mma::sm90::make_smem_desc(smem_b[stage_idx] + b_off + off, 1);
+                                    Normal64WGMMA::wgmma(a, b, partial[part], k);
+                                }
+                                ptx::warpgroup_commit_batch();
+                                #pragma unroll
+                                for (uint32_t i = 0; i < kN64; ++i) ptx::warpgroup_fence_operand(partial[part][i]);
+                            }
+                            const float scale_a_0 = ptx::ld_shared(smem_sfa[stage_idx] + r_0);
+                            const float scale_a_1 = ptx::ld_shared(smem_sfa[stage_idx] + r_1);
+                            const float gate_sf = __shfl_sync(0xffffffffu, warp_sf0, k_block_idx);
+                            const float up_sf   = __shfl_sync(0xffffffffu, warp_sf1, k_block_idx);
+                            const float s0_g = scale_a_0 * gate_sf, s1_g = scale_a_1 * gate_sf;
+                            const float s0_u = scale_a_0 * up_sf,   s1_u = scale_a_1 * up_sf;
+
+                            ptx::warpgroup_wait<1>();
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kN64 / 4; ++i) {
+                                acc_gate[i * 4 + 0] += s0_g * partial[0][i * 4 + 0];
+                                acc_gate[i * 4 + 1] += s0_g * partial[0][i * 4 + 1];
+                                acc_gate[i * 4 + 2] += s1_g * partial[0][i * 4 + 2];
+                                acc_gate[i * 4 + 3] += s1_g * partial[0][i * 4 + 3];
+                            }
+                            ptx::warpgroup_wait<0>();
+                            if (lane_idx == 0) empty_barriers[stage_idx]->arrive();
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kN64 / 4; ++i) {
+                                acc_up[i * 4 + 0] += s0_u * partial[1][i * 4 + 0];
+                                acc_up[i * 4 + 1] += s0_u * partial[1][i * 4 + 1];
+                                acc_up[i * 4 + 2] += s1_u * partial[1][i * 4 + 2];
+                                acc_up[i * 4 + 3] += s1_u * partial[1][i * 4 + 3];
+                            }
+                        }
+
+                        // Pure in-register L1 epilogue: SwiGLU * topk_weight -> 4-lane amax -> FP8 -> wg_fp8 -> TMA store!
+                        constexpr uint32_t kPairs = kN64 / 4;  // 8 pairs (16 cols/thread x 4 lanes = 64 cols)
+                        const float w_r0 = valid_r0 ? *l1_topk_weights_buffer.get_data_buffer(m_idx + r_0).get_base_ptr<float>() : 0.0f;
+                        const float w_r1 = valid_r1 ? *l1_topk_weights_buffer.get_data_buffer(m_idx + r_1).get_base_ptr<float>() : 0.0f;
+                        float sv_r0[kPairs][2], sv_r1[kPairs][2];
+                        float amax_r0 = 0.0f, amax_r1 = 0.0f;
+                        #pragma unroll
+                        for (uint32_t p = 0; p < kPairs; ++p) {
+                            if (valid_r0) {
+                                sv_r0[p][0] = sm90_fp8_mega_moe_swiglu<kFastMath, kActivationClamp>(acc_gate[p * 4 + 0], acc_up[p * 4 + 0]) * w_r0;
+                                sv_r0[p][1] = sm90_fp8_mega_moe_swiglu<kFastMath, kActivationClamp>(acc_gate[p * 4 + 1], acc_up[p * 4 + 1]) * w_r0;
+                                amax_r0 = fmaxf(amax_r0, fmaxf(fabsf(sv_r0[p][0]), fabsf(sv_r0[p][1])));
+                            } else { sv_r0[p][0] = 0.0f; sv_r0[p][1] = 0.0f; }
+                            if (valid_r1) {
+                                sv_r1[p][0] = sm90_fp8_mega_moe_swiglu<kFastMath, kActivationClamp>(acc_gate[p * 4 + 2], acc_up[p * 4 + 2]) * w_r1;
+                                sv_r1[p][1] = sm90_fp8_mega_moe_swiglu<kFastMath, kActivationClamp>(acc_gate[p * 4 + 3], acc_up[p * 4 + 3]) * w_r1;
+                                amax_r1 = fmaxf(amax_r1, fmaxf(fabsf(sv_r1[p][0]), fabsf(sv_r1[p][1])));
+                            } else { sv_r1[p][0] = 0.0f; sv_r1[p][1] = 0.0f; }
+                        }
+                        amax_r0 = math::warp_reduce<4, false>(amax_r0, math::ReduceMax<float>());
+                        amax_r1 = math::warp_reduce<4, false>(amax_r1, math::ReduceMax<float>());
+                        float2 sf_pair, sf_inv_pair;
+                        sm90_fp8_mega_moe_get_e4m3_sf_and_sf_inv({amax_r0, amax_r1}, sf_pair, sf_inv_pair);
+                        if (col_idx == 0) {
+                            auto sf_base_ptr = l2_sf_buffer.get_base_ptr<float>();
+                            const uint32_t k_sf_idx = n_block_idx * kWarpgroupSplitN + epilogue_wg_n_idx;
+                            if (valid_r0) sf_base_ptr[k_sf_idx * kNumPaddedSFPoolTokens + (pool_block_idx * SF_BLOCK_M + r_0)] = sf_pair.x;
+                            if (valid_r1) sf_base_ptr[k_sf_idx * kNumPaddedSFPoolTokens + (pool_block_idx * SF_BLOCK_M + r_1)] = sf_pair.y;
+                        }
+                        cutlass::float_e4m3_t* wg_fp8 = smem_cd_l1 + epilogue_wg_n_idx * BLOCK_M * WG_L1_OUT_BLOCK_N;
+                        #pragma unroll
+                        for (uint32_t p = 0; p < kPairs; ++p) {
+                            const uint32_t col = p * 8 + col_idx * 2;
+                            if (valid_r0) {
+                                const __nv_fp8x2_e4m3 pr0(make_float2(sv_r0[p][0] * sf_inv_pair.x, sv_r0[p][1] * sf_inv_pair.x));
+                                *reinterpret_cast<uint16_t*>(wg_fp8 + r_0 * WG_L1_OUT_BLOCK_N + col) = pr0.__x;
+                            }
+                            if (valid_r1) {
+                                const __nv_fp8x2_e4m3 pr1(make_float2(sv_r1[p][0] * sf_inv_pair.y, sv_r1[p][1] * sf_inv_pair.y));
+                                *reinterpret_cast<uint16_t*>(wg_fp8 + r_1 * WG_L1_OUT_BLOCK_N + col) = pr1.__x;
+                            }
+                        }
+                        ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                        if (warp_idx_in_wg == 0 and cute::elect_one_sync()) {
+                            const uint32_t out_n = n_block_idx * L1_OUT_BLOCK_N + wg_l1_out_n_offset;
+                            cute::tma_store_fence();
+                            cute::SM90_TMA_STORE_2D::copy(&tensor_map_l1_output, wg_fp8, out_n, m_idx);
+                            cute::SM90_TMA_STORE_2D::copy(&tensor_map_l1_output, wg_fp8 + 32u * WG_L1_OUT_BLOCK_N, out_n, m_idx + 32u);
+                            cute::tma_store_arrive();
+                            ptx::tma_store_wait<0>();
+                            ptx::red_add_rel(
+                                reinterpret_cast<uint32_t*>(workspace.get_l2_arrival_mask_ptr(pool_block_idx)), 1u);
+                        }
+                        ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
+                    } else {
+                        // Ring-pipelined 2 x m64n64k32 L2 (128 floats total, zero spills, full TC overlap!)
+                        float acc[2][kN64] = {};
+                        float partial[2][kN64];
+
+                        for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                            full_barriers[stage_idx]->wait(phase);
+                            auto issue_n64 = [&](uint32_t slot, uint32_t half, uint32_t grp) {
+                                #pragma unroll
+                                for (uint32_t i = 0; i < kN64; ++i) ptx::warpgroup_fence_operand(partial[slot][i]);
+                                ptx::warpgroup_arrive();
+                                #pragma unroll
+                                for (uint32_t k = 0; k < (BLOCK_K / 2) / Normal64WGMMA::K; ++k) {
+                                    const uint32_t off = grp * (BLOCK_K / 2) + k * Normal64WGMMA::K;
+                                    auto a = mma::sm90::make_smem_desc(smem_a[stage_idx] + off, 1);
+                                    auto b = mma::sm90::make_smem_desc(
+                                        smem_b[stage_idx] + smem_b_wg_offset + half * 64 * BLOCK_K + off, 1);
+                                    Normal64WGMMA::wgmma(a, b, partial[slot], k);
+                                }
+                                ptx::warpgroup_commit_batch();
+                                #pragma unroll
+                                for (uint32_t i = 0; i < kN64; ++i) ptx::warpgroup_fence_operand(partial[slot][i]);
+                            };
+                            issue_n64(0, 0, 0);
+                            issue_n64(1, 1, 0);
+                            const float scale_a_0_lo = ptx::ld_shared(smem_sfa[stage_idx] + r_0);
+                            const float scale_a_1_lo = ptx::ld_shared(smem_sfa[stage_idx] + r_1);
+                            const float scale_a_0_hi = ptx::ld_shared(smem_sfa[stage_idx] + SFA_TILE_STRIDE + r_0);
+                            const float scale_a_1_hi = ptx::ld_shared(smem_sfa[stage_idx] + SFA_TILE_STRIDE + r_1);
+                            const float l2_sf = __shfl_sync(0xffffffffu, warp_sf0, k_block_idx);
+                            const float s0_lo = scale_a_0_lo * l2_sf, s1_lo = scale_a_1_lo * l2_sf;
+                            const float s0_hi = scale_a_0_hi * l2_sf, s1_hi = scale_a_1_hi * l2_sf;
+
+                            auto accum_n64 = [&](uint32_t slot, uint32_t half, float s0, float s1) {
+                                #pragma unroll
+                                for (uint32_t i = 0; i < kN64 / 4; ++i) {
+                                    acc[half][i * 4 + 0] += s0 * partial[slot][i * 4 + 0];
+                                    acc[half][i * 4 + 1] += s0 * partial[slot][i * 4 + 1];
+                                    acc[half][i * 4 + 2] += s1 * partial[slot][i * 4 + 2];
+                                    acc[half][i * 4 + 3] += s1 * partial[slot][i * 4 + 3];
+                                }
+                            };
+                            ptx::warpgroup_wait<1>();
+                            accum_n64(0, 0, s0_lo, s1_lo);
+                            issue_n64(0, 0, 1);
+                            ptx::warpgroup_wait<1>();
+                            accum_n64(1, 1, s0_lo, s1_lo);
+                            issue_n64(1, 1, 1);
+                            ptx::warpgroup_wait<1>();
+                            accum_n64(0, 0, s0_hi, s1_hi);
+                            ptx::warpgroup_wait<0>();
+                            if (lane_idx == 0) empty_barriers[stage_idx]->arrive();
+                            accum_n64(1, 1, s0_hi, s1_hi);
+                        }
+
+                        // Direct register-to-NVLink st.global.v4.u32 scatter (zero SMEM, zero sync!)
+                        uint4* destinations[2];
+                        #pragma unroll
+                        for (uint32_t row = 0; row < 2; ++row) {
+                            const uint32_t token = row == 0 ? r_0 : r_1;
+                            if (token < valid_m) {
+                                const auto metadata = *workspace.get_token_src_metadata_ptr(m_idx + token);
+                                const auto dst_token = combine_token_buffer.get_rank_buffer(metadata.topk_idx)
+                                    .get_data_buffer(metadata.token_idx);
+                                auto ptr = math::advance_ptr<uint4>(dst_token.get_base_ptr(),
+                                    (n_idx + wg_n_offset) * sizeof(nv_bfloat16));
+                                destinations[row] = sym_buffer.map(ptr, metadata.rank_idx);
+                            }
+                        }
+                        #pragma unroll
+                        for (uint32_t half = 0; half < 2; ++half) {
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kN64 / 8; ++i) {
+                                #pragma unroll
+                                for (uint32_t row = 0; row < 2; ++row) {
+                                    const uint32_t lo = math::cast_into_bf16_and_pack(
+                                        acc[half][i * 8 + row * 2], acc[half][i * 8 + row * 2 + 1]);
+                                    const uint32_t hi = math::cast_into_bf16_and_pack(
+                                        acc[half][i * 8 + row * 2 + 4], acc[half][i * 8 + row * 2 + 5]);
+                                    const uint32_t peer_lo = __shfl_xor_sync(0xffffffff, lo, 1);
+                                    const uint32_t peer_hi = __shfl_xor_sync(0xffffffff, hi, 1);
+                                    const uint32_t x = (col_idx & 1u) ? peer_hi : lo;
+                                    const uint32_t y = (col_idx & 1u) ? hi : peer_lo;
+                                    const uint4 packed = make_uint4(x, y,
+                                        __shfl_xor_sync(0xffffffff, x, 2),
+                                        __shfl_xor_sync(0xffffffff, y, 2));
+                                    if ((row == 0 ? valid_r0 : valid_r1) and col_idx < 2) {
+                                        auto ptr = destinations[row] + half * 8 + i * 2 + col_idx;
+                                        asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                                            :: "l"(ptr), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
+                                            : "memory");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
 
             // ---------------- GEMM ----------------
             using WGMMA = L1WGMMA;
@@ -1771,18 +2421,83 @@ sm90_fp8_mega_moe_impl(void* y,
                         constexpr uint32_t groups = kL1 || kMimo128SF ? 1 : 2;
                         constexpr uint32_t pending = kSwapWeightHalves * groups;
                         static_assert(count <= kSwapAccumPerHalf && pending <= 4);
-                        float partial[pending][count], scales[groups][count];
+                        if constexpr (!kL1 && groups == 2 && N_SWAP > 32) {
+                            // Stream one weight half (2 K64 groups) at a time to keep registers well under 224.
+                            float sfa[2][count / 2];
+                            #pragma unroll
+                            for (uint32_t group = 0; group < 2; ++group) {
+                                #pragma unroll
+                                for (uint32_t i = 0; i < count / 4; ++i) {
+                                    const uint32_t t0 = i * 8 + col_idx * 2, t1 = t0 + 1;
+                                    const float a0 = t0 < valid_m ?
+                                        ptx::ld_shared(smem_sfa[stage_idx] + group * SFA_TILE_STRIDE + t0) : 0.0f;
+                                    const float a1 = t1 < valid_m ?
+                                        ptx::ld_shared(smem_sfa[stage_idx] + group * SFA_TILE_STRIDE + t1) : 0.0f;
+                                    sfa[group][i * 2 + 0] = a0 * l2_sf;
+                                    sfa[group][i * 2 + 1] = a1 * l2_sf;
+                                }
+                            }
+                            float partial[2][count];
+                            #pragma unroll
+                            for (uint32_t half = 0; half < kSwapWeightHalves; ++half) {
+                                #pragma unroll
+                                for (uint32_t group = 0; group < 2; ++group) {
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < count; ++i)
+                                        ptx::warpgroup_fence_operand(partial[group][i]);
+                                    ptx::warpgroup_arrive();
+                                    #pragma unroll
+                                    for (uint32_t k = 0; k < (BLOCK_K / 2) / SwapWGMMA::K; ++k) {
+                                        const uint32_t offset = group * (BLOCK_K / 2) + k * SwapWGMMA::K;
+                                        auto a = mma::sm90::make_smem_desc(
+                                            smem_b[stage_idx] + smem_b_wg_offset + half * 64 * BLOCK_K + offset, 1);
+                                        auto b = mma::sm90::make_smem_desc(smem_a[stage_idx] + offset, 1);
+                                        SwapWGMMA::wgmma(a, b, partial[group], k);
+                                    }
+                                    ptx::warpgroup_commit_batch();
+                                    #pragma unroll
+                                    for (uint32_t i = 0; i < count; ++i)
+                                        ptx::warpgroup_fence_operand(partial[group][i]);
+                                }
+                                ptx::warpgroup_wait<1>();
+                                #pragma unroll
+                                for (uint32_t i = 0; i < count / 4; ++i) {
+                                    const float s0 = sfa[0][i * 2 + 0];
+                                    const float s1 = sfa[0][i * 2 + 1];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 0] += s0 * partial[0][i * 4 + 0];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 1] += s1 * partial[0][i * 4 + 1];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 2] += s0 * partial[0][i * 4 + 2];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 3] += s1 * partial[0][i * 4 + 3];
+                                }
+                                ptx::warpgroup_wait<0>();
+                                #pragma unroll
+                                for (uint32_t i = 0; i < count / 4; ++i) {
+                                    const float s0 = sfa[1][i * 2 + 0];
+                                    const float s1 = sfa[1][i * 2 + 1];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 0] += s0 * partial[1][i * 4 + 0];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 1] += s1 * partial[1][i * 4 + 1];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 2] += s0 * partial[1][i * 4 + 2];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 3] += s1 * partial[1][i * 4 + 3];
+                                }
+                            }
+                            if (lane_idx == 0) empty_barriers[stage_idx]->arrive();
+                            return;
+                        }
+                        float partial[pending][count];
                         #pragma unroll
                         for (uint32_t part = 0; part < pending; ++part) {
                             #pragma unroll
                             for (uint32_t i = 0; i < count; ++i)
                                 ptx::warpgroup_fence_operand(partial[part][i]);
                             ptx::warpgroup_arrive();
+                            const uint32_t b_row_off = (kL1 && kContiguousL1Weight)
+                                ? (((part / groups) * 2 + epilogue_wg_n_idx) * 64 * BLOCK_K)
+                                : (smem_b_wg_offset + (part / groups) * 64 * BLOCK_K);
                             #pragma unroll
                             for (uint32_t k = 0; k < BLOCK_K / groups / SwapWGMMA::K; ++k) {
                                 const uint32_t offset = (part % groups) * (BLOCK_K / groups) + k * SwapWGMMA::K;
                                 auto a = mma::sm90::make_smem_desc(
-                                    smem_b[stage_idx] + smem_b_wg_offset + (part / groups) * 64 * BLOCK_K + offset, 1);
+                                    smem_b[stage_idx] + b_row_off + offset, 1);
                                 auto b = mma::sm90::make_smem_desc(smem_a[stage_idx] + offset, 1);
                                 SwapWGMMA::wgmma(a, b, partial[part], k);
                             }
@@ -1791,48 +2506,75 @@ sm90_fp8_mega_moe_impl(void* y,
                             for (uint32_t i = 0; i < count; ++i)
                                 ptx::warpgroup_fence_operand(partial[part][i]);
                         }
-                        #pragma unroll
-                        for (uint32_t group = 0; group < groups; ++group) {
+                        if constexpr (kL1 && kContiguousL1Weight) {
+                            float sfa[count / 2];
                             #pragma unroll
                             for (uint32_t i = 0; i < count / 4; ++i) {
                                 const uint32_t t0 = i * 8 + col_idx * 2, t1 = t0 + 1;
-                                const float a0 = t0 < valid_m ?
-                                    ptx::ld_shared(smem_sfa[stage_idx] + group * SFA_TILE_STRIDE + t0) : 0.0f;
-                                const float a1 = t1 < valid_m ?
-                                    ptx::ld_shared(smem_sfa[stage_idx] + group * SFA_TILE_STRIDE + t1) : 0.0f;
-                                scales[group][i * 4 + 0] = a0 * (kL1 ? gate_sf : l2_sf);
-                                scales[group][i * 4 + 2] = a0 * (kL1 ? up_sf : l2_sf);
-                                scales[group][i * 4 + 1] = a1 * (kL1 ? gate_sf : l2_sf);
-                                scales[group][i * 4 + 3] = a1 * (kL1 ? up_sf : l2_sf);
+                                sfa[i * 2 + 0] = t0 < valid_m ? ptx::ld_shared(smem_sfa[stage_idx] + t0) : 0.0f;
+                                sfa[i * 2 + 1] = t1 < valid_m ? ptx::ld_shared(smem_sfa[stage_idx] + t1) : 0.0f;
                             }
-                        }
-                        auto consume = [&]<uint32_t Part>() {
-                            constexpr uint32_t half = Part / groups, group = Part % groups;
-                            ptx::warpgroup_wait<pending - Part - 1>();
+                            auto consume = [&]<uint32_t Part>() {
+                                constexpr uint32_t half = Part / groups;
+                                const float w_sf = (half == 0) ? gate_sf : up_sf;
+                                ptx::warpgroup_wait<pending - Part - 1>();
+                                #pragma unroll
+                                for (uint32_t i = 0; i < count / 4; ++i) {
+                                    const float s0 = sfa[i * 2 + 0] * w_sf;
+                                    const float s1 = sfa[i * 2 + 1] * w_sf;
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 0] += s0 * partial[Part][i * 4 + 0];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 1] += s1 * partial[Part][i * 4 + 1];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 2] += s0 * partial[Part][i * 4 + 2];
+                                    final_accum[half * kSwapAccumPerHalf + i * 4 + 3] += s1 * partial[Part][i * 4 + 3];
+                                }
+                            };
+                            consume.template operator()<0>();
+                            if constexpr (pending > 1) consume.template operator()<1>();
+                        } else {
+                            float scales[groups][count];
                             #pragma unroll
-                            for (uint32_t i = 0; i < count; ++i)
-                                final_accum[half * kSwapAccumPerHalf + i] += scales[group][i] * partial[Part][i];
-                        };
-                        consume.template operator()<0>();
-                        if constexpr (pending > 1) consume.template operator()<1>();
-                        if constexpr (pending > 2) consume.template operator()<2>();
-                        if constexpr (pending > 3) consume.template operator()<3>();
+                            for (uint32_t group = 0; group < groups; ++group) {
+                                #pragma unroll
+                                for (uint32_t i = 0; i < count / 4; ++i) {
+                                    const uint32_t t0 = i * 8 + col_idx * 2, t1 = t0 + 1;
+                                    const float a0 = t0 < valid_m ?
+                                        ptx::ld_shared(smem_sfa[stage_idx] + group * SFA_TILE_STRIDE + t0) : 0.0f;
+                                    const float a1 = t1 < valid_m ?
+                                        ptx::ld_shared(smem_sfa[stage_idx] + group * SFA_TILE_STRIDE + t1) : 0.0f;
+                                    scales[group][i * 4 + 0] = a0 * (kL1 ? gate_sf : l2_sf);
+                                    scales[group][i * 4 + 2] = a0 * (kL1 ? up_sf : l2_sf);
+                                    scales[group][i * 4 + 1] = a1 * (kL1 ? gate_sf : l2_sf);
+                                    scales[group][i * 4 + 3] = a1 * (kL1 ? up_sf : l2_sf);
+                                }
+                            }
+                            auto consume = [&]<uint32_t Part>() {
+                                constexpr uint32_t half = Part / groups, group = Part % groups;
+                                ptx::warpgroup_wait<pending - Part - 1>();
+                                #pragma unroll
+                                for (uint32_t i = 0; i < count; ++i)
+                                    final_accum[half * kSwapAccumPerHalf + i] += scales[group][i] * partial[Part][i];
+                            };
+                            consume.template operator()<0>();
+                            if constexpr (pending > 1) consume.template operator()<1>();
+                            if constexpr (pending > 2) consume.template operator()<2>();
+                            if constexpr (pending > 3) consume.template operator()<3>();
+                        }
                         if (lane_idx == 0) empty_barriers[stage_idx]->arrive();
                     };
 
                     if (block_phase == sched::BlockPhase::Linear1) {
                         if constexpr (kSwapABActive) {
                             const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
-                            if constexpr (kIntermediateHidden <= 2048 and (not kMimo128SF or BLOCK_M < 64)) {
+                            if constexpr (BLOCK_M <= 32) {
                                 if (n_swap <= 8) {
                                     run_swap_ab.template operator()<8, true>();
                                 } else if (n_swap <= 16) {
                                     run_swap_ab.template operator()<16, true>();
                                 } else if constexpr (BLOCK_M >= 32) {
-                                    if (n_swap <= 32) {
+                                    if (n_swap <= 24) {
+                                        run_swap_ab.template operator()<24, true>();
+                                    } else {
                                         run_swap_ab.template operator()<32, true>();
-                                    } else if constexpr (BLOCK_M >= 64) {
-                                        run_swap_ab.template operator()<64, true>();
                                     }
                                 }
                             } else {
@@ -1885,16 +2627,16 @@ sm90_fp8_mega_moe_impl(void* y,
                             DG_STATIC_ASSERT(kL2ActsSFGranK == 64,
                                              "L2 swapAB assumes per-64 activation scales");
                             const uint32_t n_swap = ((valid_m + 7u) / 8u) * 8u;
-                            if constexpr (kIntermediateHidden <= 2048 and (not kMimo128SF or BLOCK_M < 64)) {
+                            if constexpr (BLOCK_M <= 32) {
                                 if (n_swap <= 8) {
                                     run_swap_ab.template operator()<8, false>();
                                 } else if (n_swap <= 16) {
                                     run_swap_ab.template operator()<16, false>();
                                 } else if constexpr (BLOCK_M >= 32) {
-                                    if (n_swap <= 32) {
+                                    if (n_swap <= 24) {
+                                        run_swap_ab.template operator()<24, false>();
+                                    } else {
                                         run_swap_ab.template operator()<32, false>();
-                                    } else if constexpr (BLOCK_M >= 64) {
-                                        run_swap_ab.template operator()<64, false>();
                                     }
                                 }
                             } else {
@@ -2005,6 +2747,45 @@ sm90_fp8_mega_moe_impl(void* y,
                             x = cute::min(cute::max(x, -kActivationClamp), kActivationClamp);
                     };
 
+                    if constexpr (kContiguousL1Weight) {
+                        const uint32_t out_col_r0 = wg_l1_out_n_offset + r_0;
+                        const uint32_t out_col_r1 = wg_l1_out_n_offset + r_1;
+                        auto store_l1_contig_chunk = [&](const uint32_t& i) {
+                            const uint32_t token_0 = i * 8 + col_idx * 2;
+                            const uint32_t token_1 = token_0 + 1;
+                            if (token_0 < valid_m) {
+                                const float w0 = *l1_topk_weights_buffer.get_data_buffer(m_idx + token_0).get_base_ptr<float>();
+                                float g00 = final_accum[0 * kSwapAccumPerHalf + i * 4 + 0];
+                                float u00 = final_accum[1 * kSwapAccumPerHalf + i * 4 + 0];
+                                float g10 = final_accum[0 * kSwapAccumPerHalf + i * 4 + 2];
+                                float u10 = final_accum[1 * kSwapAccumPerHalf + i * 4 + 2];
+                                clamp_gate(g00); clamp_up(u00);
+                                clamp_gate(g10); clamp_up(u10);
+                                smem_cd_swap_l1_fp32[token_0 * L1_OUT_BLOCK_N + out_col_r0] = silu(g00) * u00 * w0;
+                                smem_cd_swap_l1_fp32[token_0 * L1_OUT_BLOCK_N + out_col_r1] = silu(g10) * u10 * w0;
+                            }
+                            if (token_1 < valid_m) {
+                                const float w1 = *l1_topk_weights_buffer.get_data_buffer(m_idx + token_1).get_base_ptr<float>();
+                                float g01 = final_accum[0 * kSwapAccumPerHalf + i * 4 + 1];
+                                float u01 = final_accum[1 * kSwapAccumPerHalf + i * 4 + 1];
+                                float g11 = final_accum[0 * kSwapAccumPerHalf + i * 4 + 3];
+                                float u11 = final_accum[1 * kSwapAccumPerHalf + i * 4 + 3];
+                                clamp_gate(g01); clamp_up(u01);
+                                clamp_gate(g11); clamp_up(u11);
+                                smem_cd_swap_l1_fp32[token_1 * L1_OUT_BLOCK_N + out_col_r0] = silu(g01) * u01 * w1;
+                                smem_cd_swap_l1_fp32[token_1 * L1_OUT_BLOCK_N + out_col_r1] = silu(g11) * u11 * w1;
+                            }
+                        };
+                        const uint32_t num_swap_token_chunks = (valid_m + 7u) / 8u;
+                        store_l1_contig_chunk(0);
+                        if (valid_m > 8) {
+                            #pragma unroll
+                            for (uint32_t i = 1; i < kSwapABTokenChunks; ++ i) {
+                                if (i < num_swap_token_chunks)
+                                    store_l1_contig_chunk(i);
+                            }
+                        }
+                    } else {
                     #pragma unroll
                     for (uint32_t half = 0; half < kSwapWeightHalves; ++half) {
                         const uint32_t out_col_base =
@@ -2039,6 +2820,7 @@ sm90_fp8_mega_moe_impl(void* y,
                                     store_l1_swap_chunk(i);
                             }
                         }
+                    }
                     }
 
                     ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
@@ -2369,17 +3151,20 @@ sm90_fp8_mega_moe_impl(void* y,
                 const uint32_t lane_in_row = lane_idx % 16;
                 const uint32_t cols_per_lane = WG_BLOCK_N / 16;
 
-                if constexpr (kSwapABActive and kMimo128SF and BLOCK_M <= 32 and kNumEpilogueThreads == 256) {
+                if constexpr (kSwapABActive and BLOCK_M <= 64 and kNumEpilogueThreads == 256) {
+                    const uint32_t num_swap_token_chunks = (valid_m + 7u) / 8u;
                     #pragma unroll
                     for (uint32_t i = 0; i < kSwapABTokenChunks; ++i) {
+                        if (i >= num_swap_token_chunks) break;
                         #pragma unroll
                         for (uint32_t token_half = 0; token_half < 2; ++token_half) {
                             const uint32_t token = i * 8 + col_idx * 2 + token_half;
                             const bool valid_token = token < valid_m;
-                            float weight = 0.0f;
+                            float weight = 1.0f;
                             uint4* destination;
                             if (valid_token) {
-                                weight = *l1_topk_weights_buffer.get_data_buffer(m_idx + token).get_base_ptr<float>();
+                                if constexpr (kMimo128SF)
+                                    weight = *l1_topk_weights_buffer.get_data_buffer(m_idx + token).get_base_ptr<float>();
                                 const auto metadata = *workspace.get_token_src_metadata_ptr(m_idx + token);
                                 const auto dst_token = combine_token_buffer.get_rank_buffer(metadata.topk_idx)
                                     .get_data_buffer(metadata.token_idx);
@@ -2389,8 +3174,12 @@ sm90_fp8_mega_moe_impl(void* y,
                             }
                             #pragma unroll
                             for (uint32_t half = 0; half < kSwapWeightHalves; ++half) {
-                                float lo = final_accum[half * kSwapAccumPerHalf + i * 4 + token_half] * weight;
-                                float hi = final_accum[half * kSwapAccumPerHalf + i * 4 + 2 + token_half] * weight;
+                                float lo = final_accum[half * kSwapAccumPerHalf + i * 4 + token_half];
+                                float hi = final_accum[half * kSwapAccumPerHalf + i * 4 + 2 + token_half];
+                                if constexpr (kMimo128SF) {
+                                    lo *= weight;
+                                    hi *= weight;
+                                }
                                 float peer_lo = __shfl_xor_sync(0xffffffff, lo, 4);
                                 float peer_hi = __shfl_xor_sync(0xffffffff, hi, 4);
                                 const uint32_t packed = (row_idx & 1u)
@@ -2580,9 +3369,59 @@ sm90_fp8_mega_moe_impl(void* y,
                 if constexpr (kL2EpilogueRequiresFullSync)
                     ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
             }
+            } // end hybrid else
         };
 
-        if constexpr (kSplitPhaseHotPath) {
+        if constexpr (kDynamicSched) {
+            scheduler.fetch_expert_recv_count();
+            const uint32_t lane_tokens = scheduler.stored_num_tokens_per_expert[0];
+            const uint32_t lane_m_blocks = math::ceil_div(lane_tokens, BLOCK_M);
+            const uint32_t lane_incl_blocks = math::warp_inclusive_sum(lane_m_blocks, lane_idx);
+            const uint32_t lane_excl_blocks = lane_incl_blocks - lane_m_blocks;
+            const uint32_t total_m_blocks = __shfl_sync(0xffffffffu, lane_incl_blocks, 31);
+            const uint32_t total_l1_tasks = total_m_blocks * kNumL1BlockNs;
+            uint32_t dyn_seq = 0u;
+            while (true) {
+                uint32_t task_id = 0u;
+                if (lane_idx == 0) {
+                    const uint32_t slot = dyn_seq & (kDynRingSize - 1u);
+                    const uint32_t want = dyn_seq + 1u;
+                    uint32_t ver = 0u;
+                    do {
+                        asm volatile("ld.acquire.cta.shared::cta.u32 %0, [%1];"
+                                     : "=r"(ver) : "l"(__cvta_generic_to_shared(&s_dyn_ver[slot])) : "memory");
+                    } while (ver != want);
+                    task_id = ptx::ld_shared(&s_dyn_task[slot]);
+                }
+                task_id = __shfl_sync(0xffffffffu, task_id, 0);
+                ++dyn_seq;
+                if (task_id == kDynEndTask)
+                    break;
+                const bool is_l2 = task_id >= total_l1_tasks;
+                const uint32_t phase_task = is_l2 ? (task_id - total_l1_tasks) : task_id;
+                const uint32_t global_m_block = phase_task / kNumL1BlockNs;
+                const uint32_t n_block_idx = phase_task % kNumL1BlockNs;
+                const bool is_owner = (global_m_block >= lane_excl_blocks) and (global_m_block < lane_incl_blocks);
+                const uint32_t local_expert_idx = static_cast<uint32_t>(__ffs(__ballot_sync(0xffffffffu, is_owner)) - 1);
+                const uint32_t pool_block_offset = __shfl_sync(0xffffffffu, lane_excl_blocks, local_expert_idx);
+                const uint32_t expert_tokens = __shfl_sync(0xffffffffu, lane_tokens, local_expert_idx);
+                const uint32_t m_block_idx = global_m_block - pool_block_offset;
+                scheduler.current_local_expert_idx = local_expert_idx;
+                scheduler.current_num_tokens = expert_tokens;
+                scheduler.current_pool_block_offset = pool_block_offset;
+                scheduler.m_block_idx = m_block_idx;
+                scheduler.n_block_idx = n_block_idx;
+                if (!is_l2) {
+                    process_math_block(
+                        std::integral_constant<sched::BlockPhase, sched::BlockPhase::Linear1>{},
+                        local_expert_idx, kNumL1BlockKs, m_block_idx, n_block_idx);
+                } else {
+                    process_math_block(
+                        std::integral_constant<sched::BlockPhase, sched::BlockPhase::Linear2>{},
+                        local_expert_idx, kNumL2BlockKs, m_block_idx, n_block_idx);
+                }
+            }
+        } else if constexpr (kSplitPhaseHotPath) {
             sm90_fp8_mega_moe_for_each_block_split(
                 scheduler,
                 [&](const uint32_t& local_expert_idx,
@@ -2631,7 +3470,8 @@ sm90_fp8_mega_moe_impl(void* y,
         constexpr uint32_t kNumMaxRegistersForBuffer = 128;
         constexpr uint32_t kDefaultNumChunks =
             (kNumChunkSlots * kNumCombineWarps * kNumHiddenBytes <= SMEM_BEFORE_BARRIER_SIZE
-             and kHidden <= 32 * kNumMaxRegistersForBuffer) ? 1 : 2;
+             and kHidden <= 32 * kNumMaxRegistersForBuffer
+             and kNumSMs <= 78u) ? 1 : 2;
         // Flash-style hidden=7168 is 7 * 1024. Splitting combine into 7 chunks
         // keeps each lane's BF16 reduce accumulator much smaller without
         // violating the 32-lane uint4 mapping.

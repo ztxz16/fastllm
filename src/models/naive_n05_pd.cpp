@@ -871,9 +871,10 @@ std::function<fastkv::Message()> NaiveN05FlashModel::PreparePDExport(ResponseCon
                 plan->draft = draftContexts.at(&context.pastKeyValues);
             }
             CheckPD(bool(plan->draft), "missing draft export state");
-            // Draft projection joins its owner stream on the projection device.
-            if (tpDevices.front() != devices.front() && !plan->draft->prefixHidden.dims.empty()) {
-                FastllmCudaSetDevice(tpDevices.front());
+            // Fence the device that owns prefixHidden if it differs from the request owner.
+            if (!plan->draft->prefixHidden.dims.empty() && !plan->draft->prefixHidden.dataDeviceIds.empty() &&
+                plan->draft->prefixHidden.dataDeviceIds.front() != devices.front()) {
+                FastllmCudaSetDevice(plan->draft->prefixHidden.dataDeviceIds.front());
                 FastllmCudaSyncCurrentThreadStream();
                 CheckPD(!FastllmCudaGetThreadError(), "draft producer stream failed");
             }

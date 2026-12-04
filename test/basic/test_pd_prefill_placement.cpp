@@ -17,10 +17,10 @@ int main() {
             int group = ChoosePDPrefillGroup(7, available, 8192, work, 8192, 2816);
             Check(group >= 0, "unexpected admission failure");
             ++requests[group]; available[group] -= 8192;
-            work[group] += 8192 - (group == 7 ? 2816 : 0);
+            work[group] = PDPrefillQueueWork(work[group], 8192, 8192 - (group == 7 ? 2816 : 0));
         }
         Check(*std::min_element(requests.begin(), requests.end()) > 0, "shared prefix starved a DP group");
-        Check(*std::max_element(work.begin(), work.end()) - *std::min_element(work.begin(), work.end()) <= 8192,
+        Check(*std::max_element(work.begin(), work.end()) - *std::min_element(work.begin(), work.end()) <= PDPrefillQueueWork(0, 8192, 8192),
               "shared prefix caused an unbounded work imbalance");
         // Keep a valuable long prefix when waiting costs less than recomputing.
         work.assign(8, 0); work[7] = 6000;
@@ -38,6 +38,14 @@ int main() {
               "single-group admission changed");
         Check(ChoosePDPrefillGroup(1, {128,128}, 128, {0,0}, 128, 0) == 1,
               "equal-cost placement lost its existing owner");
+        Check(PDPrefillQueueWork(0, 131072, 512) > PDPrefillQueueWork(0, 512, 512),
+              "long-history suffix was charged as a cold short prompt");
+        Check(ChoosePDPrefillGroup(0, {131072, 131072}, 131072, {150000, 0}, 131072, 100000) == 0,
+              "placement underestimated the cost of recomputing a long prefix");
+        Check(PDPrefillQueueWork(37, 131072, 0) == 37, "fully cached request added work");
+        const auto limit = std::numeric_limits<size_t>::max();
+        Check(PDPrefillQueueWork(limit - 1, 131072, 512) == limit &&
+              PDPrefillQueueWork(0, limit, limit) == limit, "queue work overflowed");
         std::cout << "PASS PD shared-prefix distribution, cache benefit, capacity and ownership ties\n";
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n'; return 1;

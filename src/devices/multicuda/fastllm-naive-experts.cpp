@@ -201,8 +201,9 @@ bool FastllmExpertRouter::Project(Data &input, Data &weight, Data *verifyScratch
         }
         return true;
     }
-    if (!gamma && (!experts || (!experts->shared && !experts->hopper)) && verifyScratch &&
-        FastllmCudaNaiveVerifyRouter(input, weight, bias, *verifyScratch, ids, scores, topk, normalize, scale))
+    if (!gamma && (!experts || (!experts->shared && !experts->hopper)) &&
+        FastllmCudaNaiveVerifyRouter(input, weight, bias, verifyScratch ? *verifyScratch : projectionScratch,
+                                     ids, scores, topk, normalize, scale))
         return true;
 #ifndef USE_ROCM
     if (!probabilitiesReady && packedVerify && experts && !experts->ranks.empty()) {

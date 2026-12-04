@@ -288,6 +288,19 @@ inline void *CaptureWorkspace(State &state) {
 #endif
 }
 
+// Per-thread default stream only. The captured graph retains the scratch lease.
+inline void *BorrowWorkspace(size_t bytes) {
+    if (bytes > workspaceBytes) return nullptr;
+    int device = 0;
+    cudaStreamCaptureStatus status;
+    CheckCuda(cudaGetDevice(&device));
+    CheckCuda(cudaStreamIsCapturing(cudaStreamPerThread, &status));
+    bool capturing = status != cudaStreamCaptureStatusNone;
+    State *state = GetState(device, capturing);
+    if (!state) return nullptr;
+    return capturing ? CaptureWorkspace(*state) : state->eager->data;
+}
+
 inline int Alignment(const void *p) {
     uintptr_t value = reinterpret_cast<uintptr_t>(p);
     int alignment = 1;

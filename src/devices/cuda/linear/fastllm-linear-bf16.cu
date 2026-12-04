@@ -7,6 +7,7 @@
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda-linear-output.h"
+#include "devices/cuda/fastllm-cuda-decode-dense.h"
 #include "fastllm-bf16-lt.cuh"
 #ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-launch.cuh"
@@ -528,29 +529,60 @@ __global__ void DraftMarkovCached(const __nv_bfloat16 *table, const __nv_bfloat1
     const int tile = blockIdx.x, first = tile * MarkovTile;
     auto *entry = cached + size_t(slot) * vocab;
     __shared__ int hit;
+    __shared__ __align__(16) __nv_bfloat16 sOut[MarkovTile];
     if (threadIdx.x == 0) {
         int &tag = tags[slot * tiles + tile];
         hit = tag == token + 1;
         tag = token + 1;
     }
     __syncthreads();
+    const bool vecOut = first + MarkovTile <= vocab && !((uintptr_t(out + first) | uintptr_t(entry + first)) & 15);
     if (hit) {
-        const int i = first + threadIdx.x;
-        if (i < vocab) out[i] = entry[i];
+        if (vecOut) {
+            if (threadIdx.x < 32) {
+                reinterpret_cast<uint4 *>(out + first)[threadIdx.x] =
+                    reinterpret_cast<const uint4 *>(entry + first)[threadIdx.x];
+            }
+        } else {
+            const int i = first + threadIdx.x;
+            if (i < vocab) out[i] = entry[i];
+        }
         return;
     }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     union_bf16_8 a;
     a.in = *reinterpret_cast<const uint4 *>(table + size_t(token) * 256 + lane * 8);
+    // L2-cached weight loads (reused across sequential Markov draft steps) + coalesced SMEM->global uint4 stores.
     #pragma unroll
-    for (int j = 0; j < MarkovTile; j += 8) {
-        const int i = first + j + warp;
-        if (i < vocab) {
-            union_bf16_8 b;
-            b.in = *reinterpret_cast<const uint4 *>(weight + size_t(i) * 256 + lane * 8);
-            const float v = SmallKDot(a, b, lane);
-            if (lane == 0) out[i] = entry[i] = __float2bfloat16_rn(v);
+    for (int j = 0; j < MarkovTile; j += 32) {
+        union_bf16_8 b[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = first + j + r * 8 + warp;
+            if (i < vocab) {
+                b[r].in = *reinterpret_cast<const uint4 *>(weight + size_t(i) * 256 + lane * 8);
+            }
         }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int localIdx = j + r * 8 + warp;
+            const int i = first + localIdx;
+            if (i < vocab) {
+                const float v = SmallKDot(a, b[r], lane);
+                if (lane == 0) sOut[localIdx] = __float2bfloat16_rn(v);
+            }
+        }
+    }
+    __syncthreads();
+    if (vecOut) {
+        if (threadIdx.x < 32) {
+            const uint4 v = reinterpret_cast<const uint4 *>(sOut)[threadIdx.x];
+            reinterpret_cast<uint4 *>(out + first)[threadIdx.x] = v;
+            reinterpret_cast<uint4 *>(entry + first)[threadIdx.x] = v;
+        }
+    } else {
+        const int i = first + threadIdx.x;
+        if (i < vocab) out[i] = entry[i] = sOut[threadIdx.x];
     }
 }
 } // namespace
@@ -579,7 +611,8 @@ std::shared_ptr<void> FastllmCudaCreateDraftMarkovCache(const fastllm::Data &tab
     int device;
     if (table.dataType != fastllm::BFLOAT16 || w.dataType != fastllm::BFLOAT16 ||
         !table.cudaData || !w.cudaData || table.dims != w.dims || w.dims.size() != 2 || w.dims[1] != 256 ||
-        w.dims[0] <= 0 || w.dims[0] > 262144 || FastllmCudaRuntimeArch() != 120 ||
+        w.dims[0] <= 0 || w.dims[0] > 262144 ||
+        (FastllmCudaRuntimeArch() != 120 && FastllmCudaRuntimeArch() != 90) ||
         cudaGetDevice(&device) != cudaSuccess || FastllmCudaGraphIsCapturingFast()) return {};
     auto c = std::make_shared<MarkovCache>();
     c->device = device;
@@ -626,7 +659,10 @@ bool FastllmCudaDraftIndexedBf16Gemv(const fastllm::Data &ids, const fastllm::Da
     const auto *weights = static_cast<const __nv_bfloat16 *>(weight.cudaData);
     auto *result = static_cast<__nv_bfloat16 *>(output.cudaData);
     const auto *tokens = static_cast<const float *>(ids.cudaData);
-    if (rows >= 65536 && FastllmCudaRuntimeArch() / 10 == 10) {
+    const int arch = FastllmCudaRuntimeArch();
+    if (rows >= 65536 && arch == 90) {
+        FastllmGemvBf16SmallK<8, true><<<(rows - 1) / 32 + 1, 128>>>(embedding, weights, result, nullptr, rows, tokens);
+    } else if (rows >= 65536 && arch / 10 == 10) {
         FastllmGemvBf16SmallK<4, true><<<(rows - 1) / 16 + 1, 128>>>(embedding, weights, result, nullptr, rows, tokens);
     } else {
         FastllmGemvBf16SmallK<1, true><<<(rows - 1) / 8 + 1, 256>>>(embedding, weights, result, nullptr, rows, tokens);
@@ -2032,10 +2068,17 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
         // native GEMV; Lt's split-K launch/reduction overhead dominates here.
         // Wide SM103 heads also benefit from Lt at three through seven rows.
         const int arch = FastllmCudaRuntimeArch();
+        bool handled = false;
+#ifdef FASTLLM_ENABLE_NAIVE_DENSE_SM90
+        if (arch == 90 && bias.dims.empty()) {
+            handled = fastllm::FastllmCudaSm90StreamKBf16Gemm(
+                cudaInput, weightPtr, cudaOutput, n, m, k, cudaStreamPerThread);
+        }
+#endif
         const bool useLt = n > 0 && m >= 1024 && k >= 1024 &&
             !(n == 1 && m == 4096 && k <= 2048) && bias.dims.empty() &&
             (arch == 90 || (arch == 103 && n >= 3 && m >= 4096 && k >= 16384));
-        if (!useLt || !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k)) {
+        if (!handled && (!useLt || !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k))) {
             LaunchFastllmGemmBf16Bf16(cudaInput, weightPtr, cudaOutput, cudaBiasData, n, m, k);
         }
     } else if (n == 8 && m > 0 && m <= 256 && m % 8 == 0) {
@@ -2050,8 +2093,17 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
         auto fastllmCublasHandle = getFastllmCublasHandle();
         // Small batches use a cached Lt algorithm; unsupported shapes retain
         // GemmEx. Both paths accumulate in FP32 and round to BF16 before bias.
-        if (!FastllmCudaHybridBf16Gemm(cudaInput, weightPtr, cudaOutput,
-                n, m, k, k, fastllmCublasHandle) &&
+        bool handled = FastllmCudaHybridBf16Gemm(cudaInput, weightPtr, cudaOutput,
+                n, m, k, k, fastllmCublasHandle);
+#ifdef FASTLLM_ENABLE_NAIVE_DENSE_SM90
+        if (!handled) {
+            cudaStream_t stream = cudaStreamPerThread;
+            cublasGetStream(fastllmCublasHandle, &stream);
+            handled = fastllm::FastllmCudaSm90StreamKBf16Gemm(
+                cudaInput, weightPtr, cudaOutput, n, m, k, stream);
+        }
+#endif
+        if (!handled &&
             !fastllm_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k)) {
             float alpha = 1.0f, beta = 0.0f;
             cublasStatus_t status = cublasGemmEx(fastllmCublasHandle,

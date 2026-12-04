@@ -3562,6 +3562,9 @@ using DraftFlashTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kNone,
 using DraftFlashSmallTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kNone,
     16, 1, 1, 8, 8, 1, 4, flashinfer::PosEncodingMode::kNone,
     BF16, BF16, BF16, float, int, DraftFlashAttention, false>;
+using DraftFlashTinyTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kNone,
+    16, 1, 1, 8, 8, 1, 2, flashinfer::PosEncodingMode::kNone,
+    BF16, BF16, BF16, float, int, DraftFlashAttention, false>;
 template<class Batch, class Traits = DraftFlashTraits>
 __global__ __launch_bounds__(128) void BatchDraftFlash(Batch batch, DraftFlashParams p) {
     const auto r = DraftRow(batch, blockIdx.y);
@@ -3572,6 +3575,92 @@ __global__ __launch_bounds__(128) void BatchDraftFlash(Batch batch, DraftFlashPa
     auto &storage = *reinterpret_cast<typename Traits::SharedStorageSingle *>(smem);
     flashinfer::SinglePrefillWithKVCacheDevice<Traits>(p, storage,
         threadIdx, blockIdx.x, 0, blockIdx.z, 1, p.num_kv_heads);
+}
+template<class Batch, class Traits = DraftFlashTinyTraits>
+__global__ __launch_bounds__(Traits::NUM_THREADS) void BatchDraftFlashSplitK(
+        Batch batch, DraftFlashParams p, BF16 *tmpO, float *tmpLse, int numChunks) {
+    const int req = blockIdx.y;
+    const auto r = DraftRow(batch, req);
+    if (!r.key || !r.value) return;
+    const int qTile = blockIdx.x / numChunks;
+    const int chunk = blockIdx.x % numChunks;
+    p.kv_len = min(*r.live - 1, p.window_left) + p.qo_len;
+    extern __shared__ uint8_t smem[];
+    auto &storage = *reinterpret_cast<typename Traits::SharedStorageSingle *>(smem);
+    // Short KV (< 128) runs unpartitioned directly into r.output on chunk 0,
+    // preventing empty/underflow partitions and keeping zero-ULP parity on short prompts.
+    if (p.kv_len < 128) {
+        if (chunk != 0) return;
+        p.q = const_cast<BF16 *>(r.input); p.k = r.key; p.v = r.value; p.o = r.output;
+        p.lse = nullptr;
+        p.partition_kv = false;
+        flashinfer::SinglePrefillWithKVCacheDevice<Traits>(p, storage,
+            threadIdx, qTile, 0, blockIdx.z, 1, p.num_kv_heads);
+        return;
+    }
+    const size_t reqLseStride = size_t(p.qo_len) * numChunks * p.num_qo_heads;
+    const size_t reqOStride = reqLseStride * 128;
+    p.q = const_cast<BF16 *>(r.input); p.k = r.key; p.v = r.value;
+    p.o = tmpO + req * reqOStride;
+    p.lse = tmpLse + req * reqLseStride;
+    p.partition_kv = true;
+    flashinfer::SinglePrefillWithKVCacheDevice<Traits>(p, storage,
+        threadIdx, qTile, chunk, blockIdx.z, numChunks, p.num_kv_heads);
+}
+template<class Batch, int Chunks>
+__global__ __launch_bounds__(128) void MergeDraftFlash(
+        Batch batch, const BF16 *tmpO, const float *tmpLse, int rows, int heads, int window) {
+    const int req = blockIdx.y;
+    const auto r = DraftRow(batch, req);
+    if (!r.key || !r.value) return;
+    if (min(*r.live - 1, window - 1) + rows < 128) return;
+    const int warpGlobal = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (warpGlobal >= rows * heads) return;
+    const int qoIdx = warpGlobal / heads;
+    const int head = warpGlobal % heads;
+    const size_t reqLseStride = size_t(rows) * Chunks * heads;
+    const size_t reqOStride = reqLseStride * 128;
+    const float *lseBase = tmpLse + req * reqLseStride + size_t(qoIdx) * Chunks * heads + head;
+    const BF16 *oBase = tmpO + req * reqOStride + (size_t(qoIdx) * Chunks * heads + head) * 128;
+
+    float lses[Chunks];
+    float maxLse = -1e30f;
+#pragma unroll
+    for (int c = 0; c < Chunks; ++c) {
+        const float v = __ldg(lseBase + c * heads);
+        lses[c] = v;
+        maxLse = fmaxf(maxLse, v);
+    }
+    float sum = 0.0f;
+    float w[Chunks];
+#pragma unroll
+    for (int c = 0; c < Chunks; ++c) {
+        const float wc = lses[c] > -1e30f ? exp2f(lses[c] - maxLse) : 0.0f;
+        w[c] = wc;
+        sum += wc;
+    }
+    const float invSum = sum > 0.0f ? __frcp_rn(sum) : 0.0f;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+#pragma unroll
+    for (int c = 0; c < Chunks; ++c) {
+        if (w[c] > 0.0f) {
+            const float wc = w[c] * invSum;
+            const uint2 raw = *reinterpret_cast<const uint2 *>(oBase + size_t(c) * heads * 128 + lane * 4);
+            const __nv_bfloat162 p0 = *reinterpret_cast<const __nv_bfloat162 *>(&raw.x);
+            const __nv_bfloat162 p1 = *reinterpret_cast<const __nv_bfloat162 *>(&raw.y);
+            const float2 f0 = __bfloat1622float2(p0);
+            const float2 f1 = __bfloat1622float2(p1);
+            acc0 += wc * f0.x; acc1 += wc * f0.y;
+            acc2 += wc * f1.x; acc3 += wc * f1.y;
+        }
+    }
+    const __nv_bfloat162 o0 = __float22bfloat162_rn(make_float2(acc0, acc1));
+    const __nv_bfloat162 o1 = __float22bfloat162_rn(make_float2(acc2, acc3));
+    uint2 outPacked;
+    memcpy(&outPacked.x, &o0, 4);
+    memcpy(&outPacked.y, &o1, 4);
+    *reinterpret_cast<uint2 *>(r.output + size_t(warpGlobal) * 128 + lane * 4) = outPacked;
 }
 #endif
 
@@ -3902,9 +3991,31 @@ bool FastllmCudaNaiveBatchDraftAttention(const fastllm::Data &query,
         auto launchBound = [&](auto batch) {
             // Tile the packed query rows across CTAs for low-parallelism owner graphs.
             constexpr size_t smallShared = sizeof(DraftFlashSmallTraits::SharedStorageSingle);
-            static_assert(!DraftFlashSmallTraits::IsInvalid());
+            constexpr size_t tinyShared = sizeof(DraftFlashTinyTraits::SharedStorageSingle);
+            static_assert(!DraftFlashSmallTraits::IsInvalid() && !DraftFlashTinyTraits::IsInvalid());
             const int packedRows = rows * (heads / kvHeads);
-            if (kvHeads <= 8 && packedRows > 16 && packedRows <= 64 && window >= 256 &&
+            const bool canSplitK = cacheBindings && count <= 2 && rows <= 16 && dim == 128 &&
+                kvHeads <= 8 && packedRows > 16 && packedRows <= 64 && window >= 256 &&
+                !DescriptorWorkspaceAliases(&scores, query) && !DescriptorWorkspaceAliases(&scores, output) &&
+                BulkKernelSupported(BatchDraftFlashSplitK<decltype(batch), DraftFlashTinyTraits>, tinyShared, 80);
+            if (canSplitK) {
+                const int numChunks = count == 1 ? 8 : 4;
+                const size_t lseElems = size_t(count) * rows * numChunks * heads;
+                const size_t oInts = ((lseElems * 128 * sizeof(BF16) + 15) / 16) * 4;
+                Output(scores, INT32, {int(oInts + lseElems)});
+                auto *tmpO = reinterpret_cast<BF16 *>(scores.cudaData);
+                auto *tmpLse = reinterpret_cast<float *>(reinterpret_cast<int *>(scores.cudaData) + oInts);
+                const int qTiles = (packedRows + 15) / 16;
+                BatchDraftFlashSplitK<decltype(batch), DraftFlashTinyTraits><<<dim3(qTiles * numChunks, count, kvHeads),
+                    dim3(32, 1, 2), tinyShared, cudaStreamPerThread>>>(batch, params, tmpO, tmpLse, numChunks);
+                if (numChunks == 8) {
+                    MergeDraftFlash<decltype(batch), 8><<<dim3((rows * heads + 3) / 4, count), 128, 0, cudaStreamPerThread>>>(
+                        batch, tmpO, tmpLse, rows, heads, window);
+                } else {
+                    MergeDraftFlash<decltype(batch), 4><<<dim3((rows * heads + 3) / 4, count), 128, 0, cudaStreamPerThread>>>(
+                        batch, tmpO, tmpLse, rows, heads, window);
+                }
+            } else if (kvHeads <= 8 && count * kvHeads < 56 && packedRows > 16 && packedRows <= 64 && window >= 256 &&
                 BulkKernelSupported(BatchDraftFlash<decltype(batch), DraftFlashSmallTraits>, smallShared, 80)) {
                 BatchDraftFlash<decltype(batch), DraftFlashSmallTraits><<<dim3((packedRows + 15) / 16, count, kvHeads),
                     dim3(32, 1, 4), smallShared, cudaStreamPerThread>>>(batch, params);
@@ -3919,15 +4030,13 @@ bool FastllmCudaNaiveBatchDraftAttention(const fastllm::Data &query,
         } else if (count == 2 && cacheBindings && FastllmCudaRuntimeArch() == 90) {
             launchBound(BindDraftRows<2>(descriptors, *cacheBindings));
         } else if (count == 4 && cacheBindings && FastllmCudaRuntimeArch() == 90) {
-            BatchDraftFlash<<<grid, block, shared, cudaStreamPerThread>>>(
-                BindDraftRows<4>(descriptors, *cacheBindings), params);
+            launchBound(BindDraftRows<4>(descriptors, *cacheBindings));
         } else if (count <= 8 && cacheBindings && FastllmCudaRuntimeArch() == 90) {
-            BatchDraftFlash<<<grid, block, shared, cudaStreamPerThread>>>(
-                BindDraftRows<8>(descriptors, *cacheBindings), params);
+            launchBound(BindDraftRows<8>(descriptors, *cacheBindings));
         } else {
             DeviceDraftBatch batch{DeviceDescriptors(descriptors, scores),
                 cacheBindings ? (const uint64_t *)cacheBindings->cudaData : nullptr};
-            BatchDraftFlash<<<grid, block, shared, cudaStreamPerThread>>>(batch, params);
+            launchBound(batch);
         }
         CheckLaunch(); return true;
     }
@@ -4143,7 +4252,7 @@ static bool DraftKVImpl(const std::vector<FastllmNaiveDraftKVUpdate> &updates,
                     cache->expansionDims[0] != 1 || cache->expansionDims[2] != width))) return false;
         }
     }
-    const bool vectorTrim = updates.size() >= 8 && window > kTrimMaxRows &&
+    const bool vectorTrim = updates.size() >= 1 && window > kTrimMaxRows &&
         window - 1 <= 1024 && width % 8 == 0 &&
         BulkKernelSupported(BatchDraftTrimVector<64>, 1024 * 64, 80);
     // A descriptor can be a layer of any request. Chunking bounds the kernel
@@ -4702,7 +4811,7 @@ bool FastllmCudaNaiveBatchRopeAppendCache(fastllm::Data &q, const fastllm::Data 
         [](const FastllmNaiveRopeCacheRow &r) { return r.verifyOffset >= 0 || r.cacheOffset >= 0; });
 #if CUDART_VERSION >= 12010
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12080
-    const bool vectorVerify = arch == 90 && packedQkv && count >= 8 && dim == 192 && valueDim == 128 &&
+    const bool vectorVerify = arch == 90 && packedQkv && count >= 1 && dim == 192 && valueDim == 128 &&
         rotaryDim == 64 && !descriptors.front().fp4 &&
         !(reinterpret_cast<uintptr_t>(q.cudaData) % alignof(uint4)) &&
         !(reinterpret_cast<uintptr_t>(packedQkv->cudaData) % alignof(uint4));
@@ -6327,7 +6436,7 @@ void FastllmCudaNaivePrefillAttention(const fastllm::Data &query, const fastllm:
         // Neighboring causal windows overlap. Share their cache reads while
         // retaining each query's original MMA order and BF16 rounding.
         const int arch = FastllmCudaRuntimeArch();
-        const bool hopperStaging = arch == 90 && queries >= 256 && prefillScratch;
+        const bool hopperStaging = arch == 90 && (queries >= 256 || pending) && prefillScratch;
         const bool blackwellStaging = (arch == 100 || arch == 103) && queries >= 128 && prefillScratch &&
             (key.dims[2] == kvHeads * dim || queries >= 8192);
         if ((queries >= 1024 || hopperStaging || blackwellStaging) && pastLength >= 0 && count == 128 &&
@@ -6405,6 +6514,10 @@ void FastllmCudaNaivePrefillAttention(const fastllm::Data &query, const fastllm:
                         q, readKey, readValue, nullptr, bias, out, heads, kvHeads,
                         key.dims[2], readKeys, count, readPast, true, 0);
                 const int fullQueries = queries - initialQueries;
+                if (fullQueries <= 0) {
+                    CheckLaunch();
+                    return;
+                }
                 // Only the staged FP8 cache has contiguous BF16 rows here.
                 if (hopperStaging && !readKey.fp8 && value.dims[2] == kvHeads * valueDim) {
                     const int tile = (int64_t)fullQueries * heads < 8192 ? 4 : 8;
@@ -6828,19 +6941,39 @@ bool FastllmCudaNaiveVerifyRouter(const fastllm::Data &input, const fastllm::Dat
     using namespace fastllm;
     using namespace naive_verify_router;
     const int rows = RouterRows(input, weight, indices);
-    if (rows < 128 || topk != Top || weight.dims[0] != Experts ||
+    const int arch = FastllmCudaRuntimeArch();
+    if (rows <= 0 || topk != Top || weight.dims[0] != Experts ||
         bias.dims.size() != 1 || bias.dims[0] != Experts || bias.dataType != FLOAT32 ||
         bias.dataDevice != CUDA || bias.dataDeviceIds != input.dataDeviceIds ||
         !bias.cudaData || bias.strides.size() != 1 || bias.strides[0] != 1 ||
         (uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) % 8 != 0) return false;
-    const int arch = FastllmCudaRuntimeArch();
-    if (arch != 100 && arch != 103) return false;
     if (&indices == &scores || (indices.cudaData && indices.cudaData == scores.cudaData)) return false;
     for (const Data *source : {&input, &weight, &bias, &scratch}) {
         for (const Data *output : {&indices, &scores})
             if (source == output || (source->cudaData && source->cudaData == output->cudaData)) return false;
     }
     if (indices.isFake || scores.isFake || InRouterScratch(scratch, bias)) return false;
+#if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) && CUDART_VERSION >= 12040
+    if (arch == 90 && rows >= 1 && ((uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) & 15) == 0) {
+        const size_t needBytes = FastllmCudaSm90VerifyRouterPartialBytes(rows);
+        float *partialPtr = nullptr;
+        if (!scratch.isFake && !scratch.cudaDataBorrowed && scratch.cudaData &&
+            scratch.dataDevice == CUDA && scratch.dataDeviceIds == input.dataDeviceIds &&
+            scratch.expansionBytes >= needBytes && !InRouterScratch(scratch, input) &&
+            !InRouterScratch(scratch, weight) && (uintptr_t(scratch.cudaData) & 15) == 0) {
+            partialPtr = static_cast<float *>(scratch.cudaData);
+        }
+        Output(indices, INT32, {rows, Top});
+        Output(scores, FLOAT32, {rows, Top});
+        if (FastllmCudaTrySm90VerifyRouter((const BF16 *)input.cudaData, (const float *)weight.cudaData,
+                (const float *)bias.cudaData, partialPtr, (int *)indices.cudaData,
+                (float *)scores.cudaData, rows, normalize, scale)) {
+            CheckLaunch();
+            return true;
+        }
+    }
+#endif
+    if (rows < 128 || (arch != 100 && arch != 103)) return false;
     float *products = RouterProducts(input, weight, scratch, rows);
     if (!products) return false;
     Output(indices, INT32, {rows, Top});
@@ -7733,10 +7866,27 @@ static bool LaunchSm90TopKSplits(const Batch &sel, int count, int splits) {
     return true;
 }
 
+template <class Batch>
+static bool LaunchSm90TopKSplits16(const Batch &sel, int count, int splits) {
+    namespace ordered = naive_indexer_ordered_topk;
+    if (!BulkKernelSupported(ordered::OrderedTopKMultiHist16<Batch>, 0, 90) ||
+        !BulkKernelSupported(ordered::OrderedTopKMultiCutoff16<Batch>, 0, 90) ||
+        !BulkKernelSupported(ordered::OrderedTopKMultiCompact16<Batch>, 0, 90) ||
+        !BulkKernelSupported(ordered::OrderedTopKMultiSortParallel<Batch>, ordered::SharedBytes, 90)) return false;
+    const dim3 grid(splits, count);
+    ordered::OrderedTopKMultiHist16<Batch><<<grid, ordered::Threads>>>(sel, splits);
+    ordered::OrderedTopKMultiCutoff16<Batch><<<count, 512>>>(sel, splits);
+    ordered::OrderedTopKMultiCompact16<Batch><<<grid, ordered::Threads>>>(sel, splits);
+    ordered::OrderedTopKMultiSortParallel<Batch><<<dim3(2, count), ordered::Threads, ordered::SharedBytes>>>(sel);
+    return true;
+}
+
 static void LaunchSm90OrderedTopK(const naive_indexer_batch::LocalTopKRow *rows, int totalRows, int capacity) {
     namespace batch = naive_indexer_batch;
     namespace ordered = naive_indexer_ordered_topk;
     const bool multi = capacity > ordered::kSingleCtaMax && (totalRows < DeviceSMCount() * 2 || capacity >= 65536);
+    const bool use16 = multi;
+    const int splits16 = std::min(ordered::kMaxSplits16, std::max(2, (capacity + 4095) / 4096));
     const int splits = std::min(ordered::kMaxSplits, std::max(2, (capacity + 8191) / 8192));
     for (int first = 0; first < totalRows; first += batch::kLocalTopKLimit) {
         const int n = std::min(batch::kLocalTopKLimit, totalRows - first);
@@ -7744,6 +7894,7 @@ static void LaunchSm90OrderedTopK(const naive_indexer_batch::LocalTopKRow *rows,
             ordered::CompactTopKBatch<ordered::kCompactTopKLimit> sel{};
             sel.ranks = 1;
             std::copy_n(rows + first, n, sel.rows);
+            if (use16 && LaunchSm90TopKSplits16(sel, n, splits16)) continue;
             if (multi && LaunchSm90TopKSplits(sel, n, splits)) continue;
             if (BulkKernelSupported(ordered::OrderedTopKCompact, ordered::SharedBytes, 90)) {
                 ordered::OrderedTopKCompact<<<n, ordered::Threads, ordered::SharedBytes>>>(sel);
@@ -7753,6 +7904,7 @@ static void LaunchSm90OrderedTopK(const naive_indexer_batch::LocalTopKRow *rows,
         batch::LocalTopKBatch sel{};
         sel.ranks = 1;
         std::copy_n(rows + first, n, sel.rows);
+        if (use16 && LaunchSm90TopKSplits16(sel, n, splits16)) continue;
         if (n > ordered::kCompactTopKLimit && multi && LaunchSm90TopKSplits(sel, n, splits)) continue;
         ordered::OrderedTopK<<<n, ordered::Threads, ordered::SharedBytes>>>(sel);
     }
@@ -8005,7 +8157,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
     // FP8 WGMMA launch instead of splitting across BatchLimit chunks.
     if (sm90OrderedTopK && cacheType == FP8_E4M3 && rows.size() > 128 && rowOrder.empty()) {
         int wgmmaQueries = 0;
-        for (int q : {8, 4}) {
+        for (int q : {8, 6, 4}) {
             if ((int)rows.size() % q == 0 && sharesGroupKV(0, (int)rows.size(), q)) {
                 wgmmaQueries = q;
                 break;
@@ -8353,10 +8505,11 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
     const bool dynamic = items.front().capacity > 0;
 #if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) && CUDART_VERSION >= 12040
     // Only owning Hopper eager buffers can be resized to the active row lengths.
-    // Captured graphs and caller-provided scratch retain their fixed row stride.
-    const bool packedScores = !dynamic && !sharded && contextRanks == 1 && !scratch.indexScores.isFake &&
-        FastllmCudaRuntimeArch() == 90;
-    const int verifyMaxKeys = packedScores ? kMaxLongKeys : naive_topk::kMaxKeys;
+    // Captured graphs and caller-provided scratch retain their fixed row stride,
+    // while still supporting SM90 long-context scoring/TopK up to kMaxLongKeys.
+    const bool sm90Local = !sharded && contextRanks == 1 && FastllmCudaRuntimeArch() == 90;
+    const bool packedScores = !dynamic && sm90Local && !scratch.indexScores.isFake;
+    const int verifyMaxKeys = sm90Local ? kMaxLongKeys : naive_topk::kMaxKeys;
 #else
     constexpr bool packedScores = false;
     const int verifyMaxKeys = naive_topk::kMaxKeys;
@@ -8420,13 +8573,12 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
     // including mixed short+long batches where short requests (<= kTopK) are omitted from items,
     // and ultra-long eager contexts up to verifyMaxKeys (1M+ tokens).
     if (contextRanks == 1 && contextRank == 0 && !sharded && !directWidth && fp8Query &&
-        (count > 128 || !dynamic) &&
         capacity > naive_topk::kTopK && capacity <= verifyMaxKeys &&
         FastllmCudaRuntimeArch() == 90 && FastllmCudaFlashInferDataTypeSupported(BFLOAT16) &&
         liveKeys.dataType == INT32 && liveKeys.cudaData &&
         BulkKernelSupported(naive_indexer_ordered_topk::OrderedTopK, naive_indexer_ordered_topk::SharedBytes, 90)) {
         const int qPerGroup = items.front().rows;
-        bool directWgmma = (qPerGroup == 8 || qPerGroup == 4) &&
+        bool directWgmma = (qPerGroup == 8 || qPerGroup == 6 || qPerGroup == 4) &&
             items.front().key->dataType == FP8_E4M3 &&
             (int)items.size() * qPerGroup <= count;
         const bool firstScaled = items.front().key->kvCacheFp8Indexer;
@@ -8840,7 +8992,7 @@ bool VerifySwaQueryReuse(const fastllm::Data &query, const float *bias,
             // Eight queries reuse the ring reads but halve the number of thread
             // blocks. Keep four-query tiles when the wider grid lacks parallelism.
             const size_t wideBlocks = std::min(rows.size() / 8, size_t(swa::SwaVerifyLimit)) * (heads / 8);
-            bool wideRows = wideBlocks >= 128 && rows.size() % 8 == 0;
+            bool wideRows = wideBlocks >= size_t(arch == 90 ? 64 : 128) && rows.size() % 8 == 0;
             for (size_t i = 0; wideRows && i < rows.size(); ++i)
                 wideRows = rows[i].fp8 && rows[i].verifyOffset == int(i % 8);
             if (wideRows) {
@@ -8893,6 +9045,62 @@ bool VerifySwaQueryReuse(const fastllm::Data &query, const float *bias,
             (const BF16 *)query.cudaData, descriptors, bias, (BF16 *)output.cudaData, heads, kvHeads, target);
     }
     if (pack && supported) *produced = target;
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool CompactFp8SwaSmall(const fastllm::Data &query, const float *bias,
+        const std::vector<FastllmNaiveDSARow> &rows, int heads, int kvHeads, fastllm::Data &output,
+        FastllmMxfp8Activation target) {
+#if CUDART_VERSION >= 12080 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    namespace swa = naive_prefill_mma;
+    if (rows.empty() || rows.size() > 32 || target.values || FastllmCudaRuntimeArch() != 90 ||
+        (heads / kvHeads) % 8 != 0) return false;
+    for (const auto &r : rows) {
+        if (!r.fp8 || !r.key || !r.value || ((uintptr_t(r.key) | uintptr_t(r.value)) & 15) != 0)
+            return false;
+    }
+    if (rows.size() > 10 && rows.front().verifyOffset >= 0) {
+        constexpr size_t shared2 = sizeof(swa::SwaCompactFP8Storage<2>);
+        if (BulkKernelSupported(swa::SwaCompactFP8Pair, shared2, 90)) {
+            std::vector<swa::SwaVerifyGroup> groups;
+            groups.reserve((rows.size() + 1) / 2);
+            bool hasPair = false;
+            for (int first = 0; first < (int)rows.size();) {
+                const auto &base = rows[first];
+                int count = 1;
+                if (first + 1 < (int)rows.size() && base.verifyOffset >= 0) {
+                    const auto &next = rows[first + 1];
+                    if (next.key == base.key && next.value == base.value && next.cache == base.cache &&
+                        next.fp8 == base.fp8 && next.verifyOffset == base.verifyOffset + 1 &&
+                        next.keyStride == base.keyStride &&
+                        (base.liveKeys ? next.liveKeys == base.liveKeys + 1 :
+                                         !next.liveKeys && next.length == base.length + 1)) {
+                        count = 2;
+                        hasPair = true;
+                    }
+                }
+                groups.push_back({base, first, count});
+                first += count;
+            }
+            if (hasPair) {
+                swa::SwaVerifyBatch descriptors{};
+                std::copy(groups.begin(), groups.end(), descriptors.groups);
+                swa::SwaCompactFP8Pair<<<dim3(groups.size(), heads / 8), 256, shared2>>>(
+                    (const BF16 *)query.cudaData, descriptors, bias, (BF16 *)output.cudaData, heads, kvHeads);
+                return true;
+            }
+        }
+    }
+    constexpr size_t shared1 = sizeof(swa::SwaCompactFP8Storage<1>);
+    if (rows.size() > FastllmNaiveDSABatchLimit || !BulkKernelSupported(swa::SwaCompactFP8Single, shared1, 90))
+        return false;
+    FastllmNaiveDSABatch descriptors{};
+    std::copy(rows.begin(), rows.end(), descriptors.rows);
+    swa::SwaCompactFP8Single<<<dim3(rows.size(), heads / 8), 256, shared1>>>(
+        (const BF16 *)query.cudaData, descriptors, bias, (BF16 *)output.cudaData, heads, kvHeads);
     return true;
 #else
     return false;
@@ -9340,6 +9548,47 @@ bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::
         return true;
     }
 #endif
+#if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) && CUDART_VERSION >= 12040
+    if (!target.values && FastllmCudaRuntimeArch() == 90 &&
+        !rows.empty() && kvHeads > 0 && heads > 0 && heads % kvHeads == 0 && (heads / kvHeads) % 16 == 0 &&
+        dim == 192 && valueDim == 128 &&
+        query.dataType == fastllm::BFLOAT16 && query.cudaData &&
+        query.Count(0) == rows.size() * heads * dim &&
+        (sink.dims.empty() || (sink.dataType == fastllm::FLOAT32 && sink.cudaData && sink.Count(0) == size_t(heads))) &&
+        std::all_of(rows.begin(), rows.end(), [&](const auto &r) {
+            return r.fp8 && !r.fp4 && r.key && r.value && r.capacity >= 0 &&
+                (r.indices ? r.selectedCount > 0 && r.selectedCount <= 2048 : r.capacity <= 2048) &&
+                r.keyStride >= kvHeads * dim && r.keyStride % 16 == 0 &&
+                !((uintptr_t(r.key) | uintptr_t(r.value)) & 15) &&
+                (!(r.keyPages || r.valuePages) || r.pageLen > 0);
+        })) {
+        const int totalRows = static_cast<int>(rows.size());
+        const int batchRows = std::min(totalRows, FastllmCudaSm90FlashDsaDecodeBatchLimit());
+        const int splits = FastllmCudaSm90FlashDsaDecodeSplits(totalRows, heads);
+        float *splitPtr = nullptr;
+        bool scratchOk = true;
+        if (splits > 1) {
+            const size_t needBytes = size_t(batchRows) * heads * splits * 130 * sizeof(float);
+            if (FastllmCudaGraphIsCapturingFast() &&
+                (!scratch.attentionPartial.cudaData || scratch.attentionPartial.expansionBytes < needBytes)) {
+                scratchOk = false;
+            } else {
+                Output(scratch.attentionPartial, fastllm::FLOAT32, {batchRows, heads, splits, 130});
+                splitPtr = static_cast<float *>(scratch.attentionPartial.cudaData);
+            }
+        }
+        if (scratchOk) {
+            Output(output, fastllm::BFLOAT16, {1, totalRows, heads * valueDim});
+            const auto *bias = sink.dims.empty() ? nullptr : static_cast<const float *>(sink.cudaData);
+            if (FastllmCudaTrySm90FlashDsaDecodeFp8(static_cast<const BF16 *>(query.cudaData), bias,
+                    rows.data(), totalRows, heads, kvHeads, static_cast<BF16 *>(output.cudaData),
+                    splitPtr, splits)) {
+                CheckLaunch();
+                return true;
+            }
+        }
+    }
+#endif
 #if defined(FASTLLM_NAIVE_DSA_MMA) && !defined(USE_ROCM)
     if (!target.values && FastllmCudaRuntimeArch() == 90 &&
         rows.size() >= 32 && kvHeads > 0 && heads > 0 && heads % kvHeads == 0 && (heads / kvHeads) % 16 == 0 &&
@@ -9518,6 +9767,44 @@ static void RunBatchDSADecode(const fastllm::Data &query,
     // A narrow batch can fill the fused kernel across query heads. Below
     // this crossover the split kernels have more parallelism over keys.
     const bool smallFP8 = hopperFP8 && groupHeads <= 16 && rows.size() * heads >= 128;
+#if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) && CUDART_VERSION >= 12040
+    if (hopperFP8 && groupHeads % 16 == 0 && count > 0 &&
+        query.Count(0) == rows.size() * heads * dim &&
+        (sink.dims.empty() || (sink.dataType == fastllm::FLOAT32 && sink.cudaData && sink.Count(0) == size_t(heads))) &&
+        std::all_of(rows.begin(), rows.end(), [&](const auto &r) {
+            return r.fp8 && !r.fp4 && r.key && r.value && r.capacity >= 0 &&
+                (r.indices ? r.selectedCount > 0 && r.selectedCount <= 2048 : r.capacity <= 2048) &&
+                r.keyStride >= kvHeads * dim && r.keyStride % 16 == 0 &&
+                !((uintptr_t(r.key) | uintptr_t(r.value)) & 15) &&
+                (!(r.keyPages || r.valuePages) || r.pageLen > 0);
+        })) {
+        const int totalRows = static_cast<int>(rows.size());
+        const int batchRows = std::min(totalRows, FastllmCudaSm90FlashDsaDecodeBatchLimit());
+        const int splits = FastllmCudaSm90FlashDsaDecodeSplits(totalRows, heads);
+        float *splitPtr = nullptr;
+        bool scratchOk = true;
+        if (splits > 1) {
+            const size_t needBytes = size_t(batchRows) * heads * splits * 130 * sizeof(float);
+            if (FastllmCudaGraphIsCapturingFast() &&
+                (!scratch.attentionPartial.cudaData || scratch.attentionPartial.expansionBytes < needBytes)) {
+                scratchOk = false;
+            } else {
+                Output(scratch.attentionPartial, fastllm::FLOAT32, {batchRows, heads, splits, 130});
+                splitPtr = static_cast<float *>(scratch.attentionPartial.cudaData);
+            }
+        }
+        if (scratchOk) {
+            Output(output, BFLOAT16, {1, totalRows, heads * valueDim});
+            const auto *bias = sink.dims.empty() ? nullptr : static_cast<const float *>(sink.cudaData);
+            if (FastllmCudaTrySm90FlashDsaDecodeFp8(static_cast<const BF16 *>(query.cudaData), bias,
+                    rows.data(), totalRows, heads, kvHeads, static_cast<BF16 *>(output.cudaData),
+                    splitPtr, splits)) {
+                CheckLaunch();
+                return;
+            }
+        }
+    }
+#endif
     if (bulkLayout && count > 0 && (rows.size() >= 32 || smallFP8)) {
         Output(output, BFLOAT16, {1, (int)rows.size(), heads * valueDim});
         const auto *bias = sink.dims.empty() ? nullptr : (const float *)sink.cudaData;
@@ -10069,6 +10356,23 @@ void FastllmCudaNaiveBatchSWADecode(const fastllm::Data &query,
                     (BF16 *)output.cudaData + (size_t)first * heads * kSwaValueDim,
                     nullptr, heads, kvHeads, bindings);
             }
+            CheckLaunch(); return;
+        }
+    }
+    if (ringRows && rows.size() <= 32 && FastllmCudaRuntimeArch() == 90 && (heads / kvHeads) % 8 == 0 &&
+        !rows.empty() && rows.front().fp8 && !target.values) {
+        std::vector<FastllmNaiveDSARow> descriptors(rows.size());
+        bool aligned = true;
+        for (int i = 0; i < (int)rows.size(); ++i) {
+            auto &r = descriptors[i];
+            r.key = rows[i].key; r.value = rows[i].value; r.cache = rows[i].cache; r.fp8 = rows[i].fp8;
+            r.liveKeys = liveKeys.dims.empty() ? nullptr : (const int *)liveKeys.cudaData + i;
+            r.length = rows[i].length; r.verifyOffset = rows[i].verifyOffset;
+            r.capacity = kSwaWindow; r.keyStride = kvHeads * kSwaQkDim;
+            aligned = aligned && r.fp8 && r.key && r.value && (uintptr_t)r.key % 16 == 0 && (uintptr_t)r.value % 16 == 0;
+        }
+        const auto *bias = sink.dims.empty() ? nullptr : (const float *)sink.cudaData;
+        if (aligned && CompactFp8SwaSmall(query, bias, descriptors, heads, kvHeads, output, target)) {
             CheckLaunch(); return;
         }
     }

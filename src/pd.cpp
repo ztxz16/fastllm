@@ -1367,12 +1367,16 @@ void PDRuntime::RunPrefill(basellm &model) {
         }
         // Snapshot unfinished compute once per admission round. New entries
         // join the estimate after cache restoration determines their actual work.
-        std::vector<size_t> queuedTokens;
+        std::vector<size_t> queuedWork;
+        auto chargeWork = [&](int group, const Request &request) {
+            if (!queuedWork.empty())
+                queuedWork[group] = PDPrefillQueueWork(queuedWork[group], request->input.size(), request->remaining);
+        };
         if (outstanding && groups > 1 && model.prefillScheduling.balanceDP) {
-            queuedTokens.resize(groups);
+            queuedWork.resize(groups);
             for (int g = 0; g < groups; ++g)
                 for (const auto *queue : {&ranks[g].active, &ranks[g].prepared})
-                    for (const auto &item : *queue) queuedTokens[g] += item->remaining;
+                    for (const auto &item : *queue) chargeWork(g, item);
         }
         std::vector<PDResidentPrefixHints> prefixHints(residentPrefix && outstanding ? groups : 0);
         struct RestoreJob {
@@ -1416,13 +1420,13 @@ void PDRuntime::RunPrefill(basellm &model) {
                 context.pdPrefillGroup = request->affinity;
                 model.OnResponseContextCreated(&context);
                 int preferred = -1;
-                if (request->affinity < 0 && !queuedTokens.empty()) {
+                if (request->affinity < 0 && !queuedWork.empty()) {
                     std::vector<size_t> available(groups);
                     for (int g = 0; g < groups; ++g)
                         if (canPrepare(g, count)) available[g] = tokenCapacity - groupTokens[g]->Used();
                     const auto cached = model.QueryPagedPrefixCacheExtra(&context, int(request->input.size()));
                     preferred = ChoosePDPrefillGroup(model.PDRequestGroup(context), available,
-                        count, queuedTokens, request->input.size(), std::max(0, cached));
+                        count, queuedWork, request->input.size(), std::max(0, cached));
                 }
                 try { request->groupAdmission = ReserveGroup(model, context, count, preferred); }
                 catch (const fastkv::CapacityBusy &) {
@@ -1450,7 +1454,7 @@ void PDRuntime::RunPrefill(basellm &model) {
                     // cache retries from prepared; import remains on this lane.
                     startHostRestore(request);
                     rank.prepared.push_back(request); rank.preparedTokens += request->reservation;
-                    if (!queuedTokens.empty()) queuedTokens[owner] += request->remaining;
+                    chargeWork(owner, request);
                     continue;
                 }
                 request->SetRestoreBytes(0);
@@ -1508,7 +1512,7 @@ void PDRuntime::RunPrefill(basellm &model) {
                     rank.prepared.push_back(request);
                     rank.preparedTokens += request->reservation;
                 }
-                if (!queuedTokens.empty()) queuedTokens[owner] += request->remaining;
+                chargeWork(owner, request);
             } catch (...) {
                 auto error = std::current_exception();
                 fail(request, error);

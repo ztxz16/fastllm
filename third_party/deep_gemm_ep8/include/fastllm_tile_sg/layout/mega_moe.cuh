@@ -320,6 +320,13 @@ struct SM90Workspace {
     }
 
     CUTLASS_DEVICE
+    uint32_t* get_dynamic_task_cursor_ptr() const {
+        DG_STATIC_ASSERT((kNumMaxGridSyncCounters + 4) * sizeof(uint32_t) <= kNumBarrierSignalBytes,
+                         "Dynamic task cursor exceeds SM90Workspace barrier signal area");
+        return static_cast<uint32_t*>(base) + (kNumMaxGridSyncCounters + 3);
+    }
+
+    CUTLASS_DEVICE
     uint64_t* get_expert_send_count_ptr(const uint32_t& expert_idx = 0) const {
         return math::advance_ptr<uint64_t>(base, kNumBarrierSignalBytes) + expert_idx;
     }

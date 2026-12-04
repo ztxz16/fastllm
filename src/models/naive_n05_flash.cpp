@@ -1874,6 +1874,9 @@ Data NaiveN05FlashModel::RunTarget(
             preparedO = activationFor(localWeight(ap + "o_proj.weight"), length);
         std::vector<FastllmNaivePrefillAttentionItem> prefillAttention;
         std::vector<FastllmNaiveStagedSwa> stagedSwa;
+        const bool batchSwa = slidingLayers[layer] && batch && batch->Size() > 1 && !verifying;
+        const Data &layerNorm = normed;
+        size_t swaScratchBytesUsed = 0;
         bool pairedPrefill = false;
         int attendPhase = 0;
         std::vector<FastllmNaivePrefillIndexerItem> prefillItems;
@@ -2304,14 +2307,31 @@ Data NaiveN05FlashModel::RunTarget(
                         !FastllmCudaTryNaiveIndexerAttention({&q, &attentionKey, &attentionValue,
                             selected, &attn, localPast}, sink, cfg.heads, cfg.kvHeads,
                             cfg.headDim, cfg.valueDim, prefillScores ? *prefillScores : normed)) {
-                        // SWA has no Indexer projections. Its input norm is dead
-                        // until the post-attention RMSNorm overwrites this slice.
+                        const bool deferSwa = batchSwa && q.isFake && attn.isFake && normed.isFake;
+                        const Data *scratch = slidingLayers[layer] ? &normed : prefillScores;
+                        Data slice;
+                        if (deferSwa && FastllmCudaRuntimeArch() == 90) {
+                            // SWA has finished reading the layer norm. Reserve disjoint
+                            // slices until all staged K/V reads have been consumed.
+                            scratch = nullptr;
+                            if (layerNorm.dataType == BFLOAT16 && length >= 32 &&
+                                attentionKey.dataType == FP8_E4M3 && attentionValue.dataType == FP8_E4M3 &&
+                                localPast >= 0 && int64_t(localPast) + length <= attentionKey.dims[1]) {
+                                const size_t rows = size_t(length) + std::min(localPast, window - 1);
+                                const size_t bytes = rows * (size_t(attentionKey.dims[2]) + attentionValue.dims[2]) * sizeof(uint16_t);
+                                const size_t aligned = (bytes + 15) & ~size_t(15);
+                                if (aligned <= (size_t(256) << 20) && aligned <= layerNorm.GetBytes() - swaScratchBytesUsed) {
+                                    slice.FakeFrom(layerNorm, swaScratchBytesUsed);
+                                    slice.Resize({1, int(aligned / sizeof(uint16_t))});
+                                    scratch = &slice;
+                                    swaScratchBytesUsed += aligned;
+                                }
+                            }
+                        }
                         FastllmCudaNaivePrefillAttention(q, attentionKey, attentionValue, *selected, sink,
                             cfg.heads, cfg.kvHeads, cfg.headDim, cfg.valueDim,
                             localPast, slidingLayers[layer] ? window : 0, attn, true,
-                            slidingLayers[layer] ? &normed : prefillScores,
-                            batch && batch->Size() > 1 && !verifying && q.isFake && attn.isFake && normed.isFake
-                                ? &stagedSwa : nullptr,
+                            scratch, deferSwa ? &stagedSwa : nullptr,
                             FastllmMxfp8PrefillOutput::ForRows(preparedO, firstRow, length, packedPrefillRows));
                     }
                 }
@@ -3257,6 +3277,10 @@ void NaiveN05FlashModel::WarmUp() {
     // Bootstrap workspaces may use FP8. Permanent pages, Indexer sidecars
     // and serving graphs must all see the requested physical storage type.
     kvCacheDataType = requestedKV;
+    // Ragged prefill warmup may leave large idle allocator blocks. Return only
+    // those blocks before KV sizing; graph-pinned and busy workspaces stay.
+    if (draftEnabled && (prefillBatchPolicy.targetTokens > 0 || pdPrefillOnly))
+        FastllmCudaReleaseIdleCachedBuffers();
     if (attentionDP > 1) {
         PrepareAttentionParallelSampling();
         if (kvMemConfig.enabled) InitSparseKv();
@@ -3264,10 +3288,6 @@ void NaiveN05FlashModel::WarmUp() {
         if (!kvMemConfig.enabled) PrepareTensorParallelServing();
         return;
     }
-    // Ragged prefill warmup may leave large idle allocator blocks. Return only
-    // those blocks before KVMem sizing; graph-pinned and busy workspaces stay.
-    if (draftEnabled && prefillBatchPolicy.targetTokens > 0)
-        FastllmCudaReleaseIdleCachedBuffers();
     if (kvMemConfig.enabled) {
         InitSparseKv();
         if (draftEnabled) {
