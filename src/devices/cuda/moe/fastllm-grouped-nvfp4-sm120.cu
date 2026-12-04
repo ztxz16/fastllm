@@ -9,18 +9,24 @@
 namespace fastllm::cuda::grouped_sm120 {
 namespace {
 __global__ void prefixGroupedRoutes(int *offset, int experts) {
-    int sum = 0;
-    for (int e = 0; e < experts; ++e) {
-        int n = offset[e];
-        offset[e] = sum;
-        sum += n;
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage storage;
+    int base = 0;
+    for (int first = 0; first < experts; first += 256) {
+        int e = first + threadIdx.x;
+        int count = e < experts ? offset[e] : 0;
+        int prefix, total;
+        Scan(storage).ExclusiveSum(count, prefix, total);
+        if (e < experts) offset[e] = base + prefix;
+        base += total;
+        __syncthreads();
     }
-    offset[experts] = sum;
+    if (!threadIdx.x) offset[experts] = base;
 }
 }
 
 cudaError_t prefixRouteCounts(int *offsets, int experts, cudaStream_t stream) {
-    prefixGroupedRoutes<<<1, 1, 0, stream>>>(offsets, experts);
+    prefixGroupedRoutes<<<1, 256, 0, stream>>>(offsets, experts);
     return cudaGetLastError();
 }
 } // namespace fastllm::cuda::grouped_sm120
@@ -115,7 +121,7 @@ __global__ void planGroupedRoutes(const int *ids, int *offsets, int *ranks, int 
     counts[lane] = 0;
     __syncthreads();
     for (int r = lane; r < routes; r += routePlanThreads)
-        if (ids[r] >= 0) ranks[r] = atomicAdd(counts + ids[r], 1);
+        if (unsigned(ids[r]) < unsigned(experts)) ranks[r] = atomicAdd(counts + ids[r], 1);
     __syncthreads();
     int start;
     Scan(scan).ExclusiveSum(counts[lane], start);
@@ -123,9 +129,9 @@ __global__ void planGroupedRoutes(const int *ids, int *offsets, int *ranks, int 
     if (lane == experts - 1) offsets[experts] = start + counts[lane];
 }
 
-__global__ void countGroupedRoutes(const int *ids, int *counts, int *rank, int routes) {
+__global__ void countGroupedRoutes(const int *ids, int *counts, int *rank, int routes, int experts) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r < routes && ids[r] >= 0) rank[r] = atomicAdd(counts + ids[r], 1);
+    if (r < routes && unsigned(ids[r]) < unsigned(experts)) rank[r] = atomicAdd(counts + ids[r], 1);
 }
 // Each CTA owns a warp of experts. Their offsets can be found independently
 // by counting all routes to earlier experts while ranking this tile's routes.
@@ -139,8 +145,10 @@ __global__ void planGroupedRouteTiles(const int *ids, int *offsets, int *ranks, 
     __syncthreads();
     int earlier = 0;
     for (int r = thread; r < routes; r += routePlanThreads) {
-        const int e = ids[r] - first;
-        earlier += ids[r] >= 0 && e < 0;
+        const int expert = ids[r];
+        if (unsigned(expert) >= unsigned(experts)) continue;
+        const int e = expert - first;
+        earlier += e < 0;
         if (unsigned(e) < tile) ranks[r] = atomicAdd(counts + e, 1);
     }
     int prefix;
@@ -231,7 +239,7 @@ cudaError_t planGroupedRows(const int *ids, int *offsets, int *ranks, int expert
     }
     auto status = cudaMemsetAsync(offsets, 0, sizeof(int) * experts, stream);
     if (status != cudaSuccess) return status;
-    countGroupedRoutes<<<(routes + 255) / 256, 256, 0, stream>>>(ids, offsets, ranks, routes);
+    countGroupedRoutes<<<(routes + 255) / 256, 256, 0, stream>>>(ids, offsets, ranks, routes, experts);
     return grouped_sm120::prefixRouteCounts(offsets, experts, stream);
 }
 
