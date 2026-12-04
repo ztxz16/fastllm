@@ -1,5 +1,6 @@
 #include "devices/cuda/fastllm-inkling-window.h"
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "fastllm-bfloat16-silu.cuh"
 #include "fastllm.h"
 
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -1771,6 +1774,46 @@ extern "C" bool FastllmCudaTritonDeepSeekV4SqrtSoftplusRouter(
         result, "cuLaunchKernel deepseek_v4_sqrtsoftplus_router_sm120");
 }
 
+// Each invocation owns its mutable routes and intermediates through the ordinary
+// CUDA allocator. During capture the graph pool pins this allocation on replay.
+static bool BindIndexedMoeScratch(fastllm::Data &storage, const fastllm::Data &input,
+        int experts, int paddedTasks, int downBytes, int inputBytes, int inputScales,
+        int gateBytes, int activationBytes, int activationScales, TritonMoeFp8Scratch &scratch) {
+    auto layout = [&](uint8_t *base) {
+        size_t offset = 0;
+        auto take = [&](auto *&field, size_t count) {
+            using T = std::remove_pointer_t<std::decay_t<decltype(field)>>;
+            if (base) field = reinterpret_cast<T *>(base + offset);
+            offset += (count * sizeof(T) + 15) & ~size_t(15);
+        };
+        take(scratch.expertCounts, experts);
+        take(scratch.expertOffsets, experts + 1);
+        take(scratch.expertCursors, experts);
+        take(scratch.expertBlockOffsets, experts + 1);
+        take(scratch.sortedTasks, paddedTasks);
+        take(scratch.blockExperts, paddedTasks);
+        take(scratch.blockStarts, paddedTasks);
+        take(scratch.totalBlocks, 1);
+        take(scratch.downOutput, downBytes);
+        take(scratch.inputQuant, inputBytes);
+        take(scratch.inputScale, inputScales);
+        take(scratch.gateUp, gateBytes);
+        take(scratch.activationQuant, activationBytes);
+        take(scratch.activationScale, activationScales);
+        return offset;
+    };
+    const size_t words = layout(nullptr) / sizeof(uint32_t);
+    if (words > INT_MAX) return false;
+    storage.dataDevice = input.dataDevice;
+    storage.dataDeviceIds = input.dataDeviceIds;
+    storage.dataType = fastllm::FLOAT32;
+    storage.Resize({static_cast<int>(words)});
+    storage.Allocate(false);
+    if (!storage.cudaData) return false;
+    layout(static_cast<uint8_t *>(storage.cudaData));
+    return true;
+}
+
 static bool LaunchTritonMergeMOEFP8E4M3Table(
     const char *const *cubinPaths, const char *const *kernelNames,
     const int *numWarps, const int *shared,
@@ -1778,14 +1821,15 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
     const fastllm::Data &input, fastllm::Data &output,
     const int32_t *indices, const float *scores,
     int batch, int topk, int hidden, int inter,
-    const std::vector<int> &outputDims, TritonMoeFp8ExpertTable *table) {
+    const std::vector<int> &outputDims, TritonMoeFp8ExpertTable *table, fastllm::Data *workspace = nullptr) {
+    const bool indexedWeights = input.dataType == fastllm::FLOAT32;
     if (batch <= 0 || topk <= 0 || hidden <= 0 || inter <= 0 ||
         indices == nullptr || scores == nullptr ||
         cubinPaths == nullptr || kernelNames == nullptr || numWarps == nullptr || shared == nullptr ||
         routeBlockT <= 0 || maxExperts <= 0 || groupBlockM <= 0 || groupBlockN <= 0 || groupBlockK <= 0 ||
         groupSizeM < 0 ||
         input.dataDevice != fastllm::DataDevice::CUDA ||
-        (input.dataType != fastllm::DataType::FLOAT16 && input.dataType != fastllm::DataType::BFLOAT16) ||
+        (!indexedWeights && input.dataType != fastllm::DataType::FLOAT16 && input.dataType != fastllm::DataType::BFLOAT16) ||
         outputDims.empty() || table == nullptr) {
         return false;
     }
@@ -1802,6 +1846,8 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
             table->packedDownWeights == nullptr || table->packedDownScales == nullptr) {
             return false;
         }
+    } else if (indexedWeights) {
+        if (!table->gateWeights || !table->downWeights || !table->gateScales || !table->downScales) return false;
     } else if (table->packedGateWeights == nullptr || table->packedGateScales == nullptr ||
                table->packedDownWeights == nullptr || table->packedDownScales == nullptr) {
         return false;
@@ -1817,6 +1863,10 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
         return false;
     }
 
+    const int64_t routes = int64_t(batch) * topk;
+    // Scratch sizes and the routing ABI are expressed as signed 32-bit counts.
+    if (routes > INT_MAX / (int64_t(inter) * 4) || routes > INT_MAX / (int64_t(hidden) * 2) ||
+        routes + int64_t(table->experts + 1) * groupBlockM > INT_MAX) return false;
     int totalTasks = batch * topk;
     int outputElements = batch * hidden;
     if (totalTasks <= 0 || outputElements <= 0) {
@@ -1837,8 +1887,13 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
     int downOutputBytes = totalTasks * hidden * (int)sizeof(uint16_t);
     int activationQuantElements = totalTasks * inter;
     int activationScaleElements = totalTasks * activationScaleCols;
-    TritonMoeFp8Scratch *scratch = nullptr;
-    if (!EnsureTritonMoeFp8Scratch(
+    TritonMoeFp8Scratch localScratch;
+    TritonMoeFp8Scratch *scratch = &localScratch;
+    if (indexedWeights) {
+        if (!workspace || !BindIndexedMoeScratch(*workspace, input, table->experts, sortedTaskCapacity,
+                downOutputBytes, inputQuantElements, inputScaleElements, gateUpBytes,
+                activationQuantElements, activationScaleElements, localScratch)) return false;
+    } else if (!EnsureTritonMoeFp8Scratch(
             table->experts, sortedTaskCapacity, downOutputBytes,
             inputQuantElements, inputScaleElements,
             gateUpBytes,
@@ -1888,6 +1943,12 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
     CUdeviceptr upScalePtrs = (CUdeviceptr)table->fusedUpScales;
     CUdeviceptr downWeightPtrs = (CUdeviceptr)table->packedDownWeights;
     CUdeviceptr downScalePtrs = (CUdeviceptr)table->packedDownScales;
+    if (indexedWeights) {
+        gateWeightPtrs = (CUdeviceptr)table->gateWeights;
+        downWeightPtrs = (CUdeviceptr)table->downWeights;
+        gateScalePtrs = (CUdeviceptr)table->gateScales;
+        downScalePtrs = (CUdeviceptr)table->downScales;
+    }
     CUdeviceptr outputPtr = (CUdeviceptr)outputData;
     int32_t batchArg = batch;
     int32_t topkArg = topk;
@@ -3308,16 +3369,29 @@ extern "C" bool FastllmCudaTritonMergeMOEFP8E4M3Indexed(
     const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
     fastllm::Data **weights, int weightsBatch, const int32_t *indices, const float *scores,
     int batch, int topk, int hidden, int inter) {
-    (void)w1;
     TritonMoeFp8ExpertTable *table = nullptr;
-    if (!GetTritonMoeFp8ExpertTable(weights, weightsBatch, hidden, inter, true, table)) {
+    TritonMoeFp8ExpertTable resident;
+    if (input.dataType == fastllm::FLOAT32) {
+        fastllm::CudaIndexedMoeSlots slots{};
+        if (!fastllm::GetCudaVectorizedFp8MoeSlots(weights, weightsBatch, slots)) return false;
+        resident.experts = weightsBatch / 2 - 1;
+        resident.gateWeights = slots.gate;
+        resident.downWeights = slots.down;
+        resident.gateScales = slots.gateScales;
+        resident.downScales = slots.downScales;
+        resident.gateBlockM = slots.gateBlockM;
+        resident.gateBlockK = slots.gateBlockK;
+        resident.downBlockM = slots.downBlockM;
+        resident.downBlockK = slots.downBlockK;
+        table = &resident;
+    } else if (!GetTritonMoeFp8ExpertTable(weights, weightsBatch, hidden, inter, true, table)) {
         return false;
     }
     return LaunchTritonMergeMOEFP8E4M3Table(
         cubinPaths, kernelNames, numWarps, shared,
         routeBlockT, maxExperts, groupBlockM, groupBlockN, groupBlockK, groupSizeM,
         input, output, indices, scores, batch, topk, hidden, inter,
-        {batch, hidden}, table);
+        {batch, hidden}, table, &w1);
 }
 
 extern "C" bool FastllmCudaTritonFusedMOEFP8E4M3(

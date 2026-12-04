@@ -2736,6 +2736,7 @@ if triton is not None:
         use_int8_w8a16: tl.constexpr,
         per_channel_quant: tl.constexpr,
         HAS_BIAS: tl.constexpr,
+        INDEXED_WEIGHTS: tl.constexpr,
     ):
         pid = tl.program_id(axis=0)
         num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
@@ -2782,8 +2783,16 @@ if triton is not None:
         a_ptrs = a_ptr + (
             offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
         )
-        b_base = b_ptr + off_experts * stride_be
-        b_scale_base = b_scale_ptr + off_experts * stride_bse
+        if INDEXED_WEIGHTS:
+            # Registration validates alignment across every expert. Recover the
+            # vector load alignment that is lost when loading an indirect pointer.
+            address = tl.load(b_ptr.to(tl.pointer_type(tl.uint64)) + off_experts)
+            scale_address = tl.load(b_scale_ptr.to(tl.pointer_type(tl.uint64)) + off_experts)
+            b_base = tl.multiple_of(address.to(b_ptr.dtype), 16)
+            b_scale_base = scale_address.to(b_scale_ptr.dtype)
+        else:
+            b_base = b_ptr + off_experts * stride_be
+            b_scale_base = b_scale_ptr + off_experts * stride_bse
         b_ptrs = (
             b_base
             + offs_k[:, None] * stride_bk
@@ -3270,8 +3279,6 @@ def deepseek_v4_sparse_decode_cache_paths(payload):
 def merge_moe_fp8_cache_paths(payload):
     arch = require_int(payload, "arch")
     input_dtype = require_dtype(payload, "input_dtype")
-    if input_dtype not in {"fp16", "bf16"}:
-        raise ValueError("input_dtype must be fp16 or bf16")
     route_block_t = require_int(payload, "route_block_t", 1024)
     max_experts = require_int(payload, "max_experts", 256)
     topk = require_int(payload, "topk", 8)
@@ -3288,7 +3295,7 @@ def merge_moe_fp8_cache_paths(payload):
     num_stages = require_int(payload, "num_stages", 3)
     cache_dir = Path(payload.get("cache_dir") or default_cache_dir()).expanduser()
     name = (
-        f"merge_moe_fp8_v34_{input_dtype}_sm{arch}"
+        f"merge_moe_fp8_{'v35_indexed' if input_dtype == 'fp32' else 'v34'}_{input_dtype}_sm{arch}"
         f"_rt{route_block_t}_me{max_experts}_tk{topk}"
         f"_h{hidden}_i{inter}"
         f"_gm{group_block_m}_gn{group_block_n}_gk{group_block_k}"
@@ -4516,8 +4523,6 @@ def compile_merge_moe_fp8(payload):
         raise RuntimeError(f"failed to import triton: {_triton_error}")
 
     input_dtype = require_dtype(payload, "input_dtype")
-    if input_dtype not in {"fp16", "bf16"}:
-        raise ValueError("input_dtype must be fp16 or bf16")
     arch = require_int(payload, "arch")
     route_block_t = require_int(payload, "route_block_t", 1024)
     max_experts = require_int(payload, "max_experts", 256)
@@ -4541,7 +4546,8 @@ def compile_merge_moe_fp8(payload):
         return json.loads(meta_path.read_text())
 
     meta_path.parent.mkdir(parents=True, exist_ok=True)
-    compute_type = tl.float16 if input_dtype == "fp16" else tl.bfloat16
+    gate_dtype = "bf16" if input_dtype == "bf16" else "fp16"
+    compute_type = tl.bfloat16 if gate_dtype == "bf16" else tl.float16
 
     init_count_signature = {
         "indices_ptr": "*i32",
@@ -4695,7 +4701,7 @@ def compile_merge_moe_fp8(payload):
     gateup_signature = {
         "a_ptr": "*fp8e4nv",
         "b_ptr": "*fp8e4nv",
-        "c_ptr": f"*{input_dtype}",
+        "c_ptr": f"*{gate_dtype}",
         "b_bias_ptr": "*fp32",
         "a_scale_ptr": "*fp32",
         "b_scale_ptr": "*fp32",
@@ -4737,6 +4743,7 @@ def compile_merge_moe_fp8(payload):
         "use_int8_w8a16": "constexpr",
         "per_channel_quant": "constexpr",
         "HAS_BIAS": "constexpr",
+        "INDEXED_WEIGHTS": "constexpr",
     }
     gateup_constexprs = {
         "N": inter * 2,
@@ -4771,6 +4778,7 @@ def compile_merge_moe_fp8(payload):
         "use_int8_w8a16": False,
         "per_channel_quant": False,
         "HAS_BIAS": False,
+        "INDEXED_WEIGHTS": input_dtype == "fp32",
     }
     gateup_ccinfo = _compile_cubin(
         fastllm_merge_moe_fp8_fused_matmul_kernel,
@@ -4786,7 +4794,7 @@ def compile_merge_moe_fp8(payload):
         "a_ptr": "*fp8e4nv",
         "gate_ptr": "*fp8e4nv",
         "up_ptr": "*fp8e4nv",
-        "c_ptr": f"*{input_dtype}",
+        "c_ptr": f"*{gate_dtype}",
         "a_scale_ptr": "*fp32",
         "gate_scale_ptr": "*fp32",
         "up_scale_ptr": "*fp32",
@@ -4855,7 +4863,7 @@ def compile_merge_moe_fp8(payload):
     )
 
     swiglu_quant_signature = {
-        "gateup_ptr": f"*{input_dtype}",
+        "gateup_ptr": f"*{gate_dtype}",
         "c_ptr": "*fp8e4nv",
         "c_scale_ptr": "*fp32",
         "total_tasks": "i32",
@@ -4880,7 +4888,7 @@ def compile_merge_moe_fp8(payload):
     down_signature = {
         "a_ptr": "*fp8e4nv",
         "b_ptr": "*fp8e4nv",
-        "c_ptr": f"*{input_dtype}",
+        "c_ptr": f"*{gate_dtype}",
         "b_bias_ptr": "*fp32",
         "a_scale_ptr": "*fp32",
         "b_scale_ptr": "*fp32",
@@ -4922,6 +4930,7 @@ def compile_merge_moe_fp8(payload):
         "use_int8_w8a16": "constexpr",
         "per_channel_quant": "constexpr",
         "HAS_BIAS": "constexpr",
+        "INDEXED_WEIGHTS": "constexpr",
     }
     down_constexprs = {
         "N": hidden,
@@ -4956,6 +4965,7 @@ def compile_merge_moe_fp8(payload):
         "use_int8_w8a16": False,
         "per_channel_quant": False,
         "HAS_BIAS": False,
+        "INDEXED_WEIGHTS": input_dtype == "fp32",
     }
     down_ccinfo = _compile_cubin(
         fastllm_merge_moe_fp8_fused_matmul_kernel,
@@ -4968,7 +4978,7 @@ def compile_merge_moe_fp8(payload):
     )
 
     sum_output_signature = {
-        "output_cache": f"*{input_dtype}",
+        "output_cache": f"*{gate_dtype}",
         "output": f"*{input_dtype}",
         "batch": "i32",
         "topk": "i32",
@@ -4976,7 +4986,7 @@ def compile_merge_moe_fp8(payload):
         "COMPUTE_TYPE": "constexpr",
         "BLOCK_T": "constexpr",
     }
-    sum_output_constexprs = {"COMPUTE_TYPE": compute_type, "BLOCK_T": route_block_t}
+    sum_output_constexprs = {"COMPUTE_TYPE": tl.float32 if input_dtype == "fp32" else compute_type, "BLOCK_T": route_block_t}
     sum_output_ccinfo = _compile_cubin(
         fastllm_merge_moe_fp8_sum_output_kernel,
         sum_output_signature,

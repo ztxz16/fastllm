@@ -613,7 +613,7 @@ namespace fastllm {
         int groupBlockM, int groupBlockN, int groupBlockK,
         int groupSizeM, int routeNumWarps, int groupNumWarps, int numStages) {
         std::ostringstream os;
-        os << "merge_moe_fp8_v34_" << inputDtype
+        os << (inputDtype == "fp32" ? "merge_moe_fp8_v35_indexed_" : "merge_moe_fp8_v34_") << inputDtype
            << "_sm" << arch
            << "_rt" << routeBlockT << "_me" << maxExperts
            << "_tk" << topk
@@ -2652,6 +2652,8 @@ namespace fastllm {
         const CudaTritonMergeMoeFp8Meta *&meta) {
         static std::mutex mutex;
         static std::map<std::string, CudaTritonMergeMoeFp8Meta> cachedMeta;
+        using Clock = std::chrono::steady_clock;
+        static std::map<std::string, Clock::time_point> retryAfter;
         meta = nullptr;
         std::string metaPath = CudaTritonJoinPath(cacheDir, base + ".json");
         {
@@ -2661,24 +2663,30 @@ namespace fastllm {
                 meta = &it->second;
                 return true;
             }
+            if (inputDtype == "fp32") {
+                auto retry = retryAfter.find(metaPath);
+                if (FastllmCudaGraphIsCapturingFast() ||
+                    (retry != retryAfter.end() && Clock::now() < retry->second)) return false;
+            }
         }
-
         CudaTritonMergeMoeFp8Meta loaded;
         if (!CudaTritonReadMergeMoeFp8Meta(metaPath, loaded)) {
             if (!CudaTritonRequestMergeMoeFp8Kernel(
                     cacheDir, inputDtype, arch,
                     routeBlockT, maxExperts, topk, hidden, inter, groupBlockM, groupBlockN, groupBlockK,
                     groupSizeM, routeNumWarps, groupNumWarps, numStages, loaded)) {
+                if (inputDtype == "fp32") {
+                    std::lock_guard<std::mutex> guard(mutex);
+                    // Avoid retrying for every layer while allowing the compiler service to recover.
+                    retryAfter[metaPath] = Clock::now() + std::chrono::seconds(30);
+                }
                 return false;
             }
         }
 
         std::lock_guard<std::mutex> guard(mutex);
-        auto it = cachedMeta.find(metaPath);
-        if (it == cachedMeta.end()) {
-            it = cachedMeta.emplace(metaPath, loaded).first;
-        }
-        meta = &it->second;
+        retryAfter.erase(metaPath);
+        meta = &cachedMeta.emplace(metaPath, std::move(loaded)).first->second;
         return true;
     }
 
@@ -4471,6 +4479,7 @@ namespace fastllm {
     static bool TryCudaTritonMergeMOEFp8Indexed(
         Data &input, Data &output, Data &index, Data &score, int batch, int topk,
         Data &w1, Data **weights, int weightsBatch, float sharedScale, MoeGateType gateType) {
+        const bool indexedWeights = input.dataType == FLOAT32;
         if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON")) {
             return false;
         }
@@ -4480,7 +4489,7 @@ namespace fastllm {
         }
         if (batch <= 0 || topk <= 0 || gateType != MoeGateSwiglu ||
             input.dataDevice != DataDevice::CUDA ||
-            (input.dataType != DataType::FLOAT16 && input.dataType != DataType::BFLOAT16) ||
+            (!indexedWeights && input.dataType != DataType::FLOAT16 && input.dataType != DataType::BFLOAT16) ||
             input.cudaData == nullptr || input.dims.size() == 0 || input.dims[0] != batch ||
             index.dataDevice != DataDevice::CUDA || index.dataType != DataType::INT32 || index.cudaData == nullptr ||
             score.dataDevice != DataDevice::CUDA || score.dataType != DataType::FLOAT32 || score.cudaData == nullptr ||
@@ -4502,6 +4511,8 @@ namespace fastllm {
             return false;
         }
         int inter = down->dims[1];
+        if (indexedWeights && (gateup->blockM != 128 || gateup->blockK != 128 ||
+            down->blockM != 128 || down->blockK != 128 || hidden % 128 || inter % 128)) return false;
         if (hidden <= 0 || inter <= 0) {
             return false;
         }
@@ -4511,7 +4522,7 @@ namespace fastllm {
             return false;
         }
         int arch = CudaTritonRuntimeArch();
-        if (arch <= 0) {
+        if (arch <= 0 || (indexedWeights && arch < 89)) {
             return false;
         }
 
@@ -4523,7 +4534,7 @@ namespace fastllm {
         int groupBlockK = 128;
         int groupSizeM = batch <= 16 ? 1 : 32;
         int minBatch = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_MIN_BATCH", 16);
-        bool packedTableReady = FastllmCudaTritonMergeMOEFP8E4M3IndexedIsPacked(
+        bool packedTableReady = !indexedWeights && FastllmCudaTritonMergeMOEFP8E4M3IndexedIsPacked(
             weights, weightsBatch, hidden, inter);
         if (batch < minBatch && !packedTableReady) {
             return false;
@@ -10929,6 +10940,8 @@ namespace fastllm {
         if (top <= 0 || inter <= 0 || hidden <= 0 || inter % 4 || hidden % 4 ||
             weights[2]->blockM % 4 || weights[3]->blockM % 4 || weights[2]->dims[1] != hidden ||
             weights[2]->dims[0] != 2 * inter || weights[3]->dims[0] != hidden) return false;
+        if (rows > 1 && TryCudaTritonMergeMOEFp8Indexed(input, output, index, score,
+                rows, top, middle, weights, count, sharedScale, gateType)) return true;
         // Eager prefill without the grouped compiler can still use per-expert GEMMs.
         // Graphs and small batches keep routing entirely on the device.
         if (rows > 64 && !FastllmCudaGraphIsCapturingFast()) return false;
@@ -11040,7 +11053,7 @@ namespace fastllm {
                                                             w1, weights, weightsBatch, sharedScale, gateType)) {
                         return;
                     }
-                } else if (batch > 64 && index.dims.size() >= 2) {
+                } else if (batch > 64 && index.dims.size() >= 2 && IsCudaMergeMoeFp8InputType(input.dataType)) {
                     int topk = index.dims[1];
                     if (TryCudaTritonMergeMOEFp8Indexed(input, output, index, score, batch, topk,
                                                         w1, weights, weightsBatch, sharedScale, gateType)) {

@@ -4735,6 +4735,7 @@ static FastllmMoeFp8Batch1Scratch &FastllmGetMoeFp8Batch1Scratch(int topk) {
 }
 
 struct FastllmMoeFp8ExpertTable {
+    bool aligned16 = false;
     bool inited = false;
     bool exactHalfScales = false;
     int experts = 0;
@@ -4823,6 +4824,8 @@ bool FastllmCudaRegisterMoeFp8ExpertTableFromPacked(fastllm::Data **weights, int
     state = cudaMemcpyAsync(cached.downScales, hDownScales.data(), ptrBytes, cudaMemcpyHostToDevice);
     checkCudaErrors("Error: CUDA error when registering packed MoE down scale table!", state);
 
+    // Replacing an existing table invalidates its original per-expert alignment check.
+    cached.aligned16 = false;
     cached.exactHalfScales = false;
     cached.inited = true;
     cached.experts = experts;
@@ -4865,6 +4868,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
     // These endpoints cover both the smallest subnormal and the largest finite value.
     // Check host scales once at registration, never on graph replay.
     bool exactHalf = false;
+    uintptr_t addresses = 0;
 #ifndef USE_ROCM
     const int arch = FastllmCudaRuntimeArch();
     exactHalf = arch == 60 || arch == 70;
@@ -4916,6 +4920,8 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         hDownWeights[e] = (uint8_t*)down->cudaData;
         hGateScales[e] = (float*)gateup->extraCudaData[0];
         hDownScales[e] = (float*)down->extraCudaData[0];
+        addresses |= uintptr_t(hGateWeights[e]) | uintptr_t(hDownWeights[e]) |
+                     uintptr_t(hGateScales[e]) | uintptr_t(hDownScales[e]);
     }
 
     size_t ptrBytes = (size_t)experts * sizeof(void*);
@@ -4936,6 +4942,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
     // Publish a complete table to consumers on other streams before the host arrays go out of scope.
     checkCudaErrors("Error: CUDA error when initializing MoE expert tables!", cudaStreamSynchronize(0));
 
+    cached.aligned16 = (addresses & 15) == 0;
     cached.exactHalfScales = exactHalf;
     cached.inited = true;
     cached.experts = experts;
@@ -6389,16 +6396,17 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(const fastllm::Data &input, f
 #endif
 
 namespace fastllm {
-static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slots, bool &exactHalfScales) {
+static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slots, bool &exactHalfScales, bool requireAlignedFp8 = false) {
     if (!weights || count < 4 || !weights[2] || weights[2]->dims.size() != 2) return false;
     const int hidden = weights[2]->dims[1], inter = weights[2]->dims[0] / 2;
     if (weights[2]->dataType == FP8_E4M3) {
         FastllmMoeFp8ExpertTable *table = nullptr;
         if (!FastllmGetMoeFp8ExpertTable(weights, count, hidden, inter, table)) return false;
+        if (requireAlignedFp8 && !table->aligned16) return false;
         exactHalfScales = table->exactHalfScales;
         slots = {table->gateWeights, table->downWeights, table->gateScales, table->downScales,
                  table->gateBlockM, table->gateBlockK, table->downBlockM, table->downBlockK};
-    } else if (weights[2]->dataType == NVFP4_BLOCK_16) {
+    } else if (!requireAlignedFp8 && weights[2]->dataType == NVFP4_BLOCK_16) {
         FastllmMoeNVFP4ExpertTable *table = nullptr;
         if (!FastllmGetMoeNVFP4ExpertTable(weights, count, hidden, inter, table)) return false;
         slots = {table->gateWeights, table->downWeights};
@@ -6409,6 +6417,11 @@ static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slot
 bool GetCudaIndexedMoeSlots(Data **weights, int count, CudaIndexedMoeSlots &slots) {
     bool exactHalf = false;
     return getIndexedSlots(weights, count, slots, exactHalf);
+}
+
+bool GetCudaVectorizedFp8MoeSlots(Data **weights, int count, CudaIndexedMoeSlots &slots) {
+    bool exactHalf = false;
+    return getIndexedSlots(weights, count, slots, exactHalf, true);
 }
 
 bool PrepareCudaIndexedMoeWeights(Data **weights, int count) {
