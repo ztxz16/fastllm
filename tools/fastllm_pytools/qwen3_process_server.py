@@ -88,23 +88,30 @@ def validate_payload(payload, model_name):
 
 @dataclass
 class Job:
-    id: str
-    payload: dict
-    deadline: float
-    cancel: threading.Event = field(default_factory=threading.Event)
-    done: threading.Event = field(default_factory=threading.Event)
-    cancel_status: int = 499
-    cancel_reason: str = "request cancelled"
-    status: int = 0
-    response: dict = field(default_factory=dict)
-    native_id: int | None = None
-    dp_rank: int | None = None
-    dp_request_id: int | None = None
-    created: int = field(default_factory=lambda: int(time.time()))
-    enqueued_at: float | None = None
-    dequeued_at: float | None = None
-    events: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=64))
-    reservation: dict | None = None
+    """/**
+     * 保存进程推理 HTTP 服务中一个请求的排队、取消和响应状态。
+     * ChatService 持有此记录，HTTP 线程与调度线程通过事件及队列交互；
+     * 原生推理由 session 执行，本对象不拥有模型权重或 GPU KV 内存。
+     * done 表示请求已收尾，是否成功仍须查看 status 和 response。
+     */"""
+
+    id: str  # 外部 X-Request-ID；未提供时在 submit 中生成 UUID，同一时刻不能重复登记。
+    payload: dict  # 通过入口校验后复制的请求 JSON，避免后续调用方修改原始对象。
+    deadline: float  # 提交时计算的单调时钟绝对秒数，包含排队与执行时间。
+    cancel: threading.Event = field(default_factory=threading.Event)  # 取消、断连或超时后置位，供调度及执行检查。
+    done: threading.Event = field(default_factory=threading.Event)  # 最终响应记录完成后置位，唤醒 HTTP 等待方。
+    cancel_status: int = 499  # 取消的 HTTP 状态；默认 499，截止超时等原因可覆盖此值。
+    cancel_reason: str = "request cancelled"  # 取消时写入的错误说明，与 cancel_status 一并返回。
+    status: int = 0  # 最终 HTTP 状态码；0 表示尚未写入收尾结果。
+    response: dict = field(default_factory=dict)  # 收尾时保存的成功响应或错误 JSON。
+    native_id: int | None = None  # 原生执行报告中的请求编号；报告尚未返回时为 None。
+    dp_rank: int | None = None  # DP 预约或执行报告确定的副本 rank；未选择或非 DP 时可为 None。
+    dp_request_id: int | None = None  # DP 调度层的请求编号；不同于外部 id，未取得时为 None。
+    created: int = field(default_factory=lambda: int(time.time()))  # Unix 时间戳（秒），用于 API 响应的 created。
+    enqueued_at: float | None = None  # 入队时的单调时钟秒数，入队前为 None。
+    dequeued_at: float | None = None  # 调度出队时的单调时钟秒数，出队前为 None。
+    events: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=64))  # 最多缓存 64 条流式文本事件，供 HTTP 线程读取。
+    reservation: dict | None = None  # 普通 DP load 调度的预约记录；取消/收尾时撤销，无预约接口时为 None。
 
 
 class IncrementalTextDecoder:

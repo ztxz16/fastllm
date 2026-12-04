@@ -14,47 +14,71 @@ from .tool_parsers import ToolParserManager
 
 @dataclass(frozen=True)
 class ToolCallDiagnostic:
-    code: str
-    message: str
-    tool_name: Optional[str] = None
-    index: Optional[int] = None
-    argument_name: Optional[str] = None
-    allowed_tool_names: tuple[str, ...] = ()
-    closest_tool_name: Optional[str] = None
-    similarity_ratio: Optional[float] = None
+    """/**
+     * 保存一次工具调用解析或校验的诊断信息。
+     * 解析器构造不可变记录，供服务层报告错误或兼容性提示；诊断不会执行工具，
+     * 名称相似度也不会自动替换模型生成的工具名。
+     */"""
+
+    code: str  # 可供程序分类的诊断代码，如工具名或参数不合法。
+    message: str  # 面向日志或调用方的具体说明。
+    tool_name: Optional[str] = None  # 涉及的工具名；整体结构问题等场景可为 None。
+    index: Optional[int] = None  # 工具调用的零基序号（流式时使用调用索引）；无法关联单次调用时为 None。
+    argument_name: Optional[str] = None  # 涉及的参数名或嵌套路径；与参数无关时为 None。
+    allowed_tool_names: tuple[str, ...] = ()  # 此诊断提供的允许名称列表；未附带时为空。
+    closest_tool_name: Optional[str] = None  # 最相似的合法工具名提示；无候选时为 None。
+    similarity_ratio: Optional[float] = None  # 名称相似度，范围 0..1；未计算时为 None。
 
 
 @dataclass
 class ToolCallParseResult:
-    content: Optional[str] = None
-    tools_called: bool = False
-    valid_tool_calls: List[Any] = field(default_factory=list)
-    invalid_tool_calls: List[Any] = field(default_factory=list)
-    diagnostics: List[ToolCallDiagnostic] = field(default_factory=list)
-    has_invalid_tool_block: bool = False
+    """/**
+     * 保存工具调用解析后供 OpenAI 服务响应使用的文本、调用和诊断。
+     * 适用于完整输出及流式增量；列表由本次结果持有，服务层可据此累计响应。
+     * 被接受的调用仍受当前严格或兼容策略影响，此结果不代表工具已经执行。
+     */"""
+
+    content: Optional[str] = None  # 可返回给用户的普通文本；没有文本片段时为 None。
+    tools_called: bool = False  # 本次结果存在可返回的工具调用或增量时为真，不表示实际执行工具。
+    valid_tool_calls: List[Any] = field(default_factory=list)  # 当前策略接受的调用或流式调用增量。
+    invalid_tool_calls: List[Any] = field(default_factory=list)  # 被校验拒绝的调用或增量，保留用于诊断。
+    diagnostics: List[ToolCallDiagnostic] = field(default_factory=list)  # 解析及校验说明；兼容提示不一定导致拒绝。
+    has_invalid_tool_block: bool = False  # 检出非法工具块或调用约束违例时置真，可在未解析出调用时出现。
 
 
 @dataclass(frozen=True)
 class ToolCallValidationResult:
-    valid: bool
-    diagnostics: List[ToolCallDiagnostic] = field(default_factory=list)
-    valid_tool_calls: List[Any] = field(default_factory=list)
-    invalid_tool_calls: List[Any] = field(default_factory=list)
+    """/**
+     * 保存一批已解析工具调用的逐项校验结果。
+     * 本结果划分接受与拒绝的调用，不负责判断必须调用工具等整体输出约束。
+     * frozen 禁止字段重新赋值，但其中列表仍是可变对象，不是深度只读快照。
+     */"""
+
+    valid: bool  # 没有被拒绝的调用时为真；空列表通过不等于满足 required 工具选择。
+    diagnostics: List[ToolCallDiagnostic] = field(default_factory=list)  # 名称、参数及兼容性诊断，可与 valid=True 并存。
+    valid_tool_calls: List[Any] = field(default_factory=list)  # 按当前校验策略允许返回的调用。
+    invalid_tool_calls: List[Any] = field(default_factory=list)  # 未通过当前校验策略的调用。
 
 
 @dataclass(frozen=True)
 class ToolCallConstraintDescriptor:
-    constraint_type: str
-    model_type: str
-    tool_names: tuple[str, ...]
-    allowed_tool_names: tuple[str, ...]
-    tool_choice: Any
-    requires_tool_call: bool
-    named_tool_choice: Optional[str]
-    parallel_tool_calls: Optional[bool]
-    schemas: Dict[str, Any] = field(default_factory=dict)
-    parameter_names: Dict[str, tuple[str, ...]] = field(default_factory=dict)
-    strict_tool_names: tuple[str, ...] = ()
+    """/**
+     * 描述当前请求的工具集合、选择要求和参数约束。
+     * 工具解析层构造此描述，供后端约束适配器使用；不表示后端已应用约束。
+     * frozen 仅禁止字段重新赋值，嵌套字典仍可变；序列化时复制 schema 内容。
+     */"""
+
+    constraint_type: str  # 工具调用格式的约束类别，如 deepseek_v4_dsml。
+    model_type: str  # 工具解析器对应的模型格式标识，不是 API 部署模型名称。
+    tool_names: tuple[str, ...]  # 当前请求声明的函数工具名称。
+    allowed_tool_names: tuple[str, ...]  # 根据命名工具选择等要求筛选出的候选名称。
+    tool_choice: Any  # 请求的工具选择值，如 auto、none、required 或命名工具字典。
+    requires_tool_call: bool  # required 或指定工具时为真，要求输出包含工具调用。
+    named_tool_choice: Optional[str]  # 明确指定的唯一工具名；未指定时为 None。
+    parallel_tool_calls: Optional[bool]  # 是否允许多工具调用；None 表示请求未显式指定。
+    schemas: Dict[str, Any] = field(default_factory=dict)  # 严格模式工具名 → 复制的参数 JSON Schema。
+    parameter_names: Dict[str, tuple[str, ...]] = field(default_factory=dict)  # 工具名 → 已声明的顶层参数名称。
+    strict_tool_names: tuple[str, ...] = ()  # 请求中启用 strict 参数校验的工具名称。
 
     def to_dict(self) -> Dict[str, Any]:
         return {

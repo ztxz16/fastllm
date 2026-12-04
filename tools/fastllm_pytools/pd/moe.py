@@ -14,11 +14,17 @@ from .protocol import new_id
 
 @dataclass
 class Call:
-    rank: int
-    request: dict
-    done: threading.Event = field(default_factory=threading.Event)
-    result: object = None
-    error: object = None
+    """/**
+     * 保存提交给 MoePDGroup 联合轮次队列的一次原生 PD 调用。
+     * 服务调用线程等待结果，C++ 组调度逻辑填写结果或异常并唤醒调用方。
+     * 它是 CPU 线程间的控制记录，不允许某个 rank 绕过组调度单独进入 EP 通信。
+     */"""
+
+    rank: int  # 本组中接收命令的 Attention 副本 rank，由调用方指定。
+    request: dict  # 待执行的原生 PD 命令及参数，由组调度器加入对应联合轮次。
+    done: threading.Event = field(default_factory=threading.Event)  # 结果或异常写入后置位；不表示必然成功。
+    result: object = None  # 原生执行返回给该 rank 的结果；完成前为 None。
+    error: object = None  # 执行或组故障产生的异常；非 None 时由等待调用方抛出。
 
 
 class MoePDGroup:

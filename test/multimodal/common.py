@@ -13,11 +13,17 @@ FASTLLM_TOOLS_PATH = os.path.join(REPO_ROOT, "build", "tools")
 
 @dataclass(frozen=True)
 class ModelProfile:
-    name: str
-    architectures: tuple[str, ...]
-    default_prompt: str
-    text_only_prompt: str
-    description: str
+    """/**
+     * 保存多模态测试按模型架构选择的默认提示词和说明。
+     * 测试工具共享此不可变配置，结合模型配置中的 architectures 匹配方案；
+     * 它不加载模型，也不保存单次测试输出。
+     */"""
+
+    name: str  # 测试配置名称，对应 MODEL_PROFILES 中的键，如 generic 或 gemma4。
+    architectures: tuple[str, ...]  # 可匹配的模型架构名称；空元组用于通用回退配置。
+    default_prompt: str  # 用户未指定多模态提示词时使用的默认输入。
+    text_only_prompt: str  # 纯文本通路检查使用的提示词。
+    description: str  # 向测试使用者说明该配置的模型范围或输入模态。
 
 
 MODEL_PROFILES = {
