@@ -134,6 +134,7 @@ bool Prepare() {
         return false;
     }
     initialized.insert(device);
+    naive_dsa_sm90::PrepareFlashDecode();
     naive_router_sm90::Prepare();
     return true;
 }
@@ -172,38 +173,16 @@ struct WgmmaCompactBatch {
     WgmmaCompactGroup<Queries> groups[MaxGroups];
 };
 static_assert(sizeof(WgmmaCompactBatch<8, kWgmmaGroupLimit>) + 128 <= 32764);
+static_assert(sizeof(WgmmaCompactBatch<6, kWgmmaGroupLimit>) + 128 <= 32764);
 static_assert(sizeof(WgmmaCompactBatch<4, kWgmmaGroupLimit>) + 128 <= 32764);
 
 template <int Threads>
-__device__ __forceinline__ void LoadWgmmaKeyTileFast(const unsigned char *poolIdxBase, const int *pages,
-                                                     int pageShift, int pageMask, size_t rowBytes,
-                                                     bool scaled, int first, int t,
+__device__ __forceinline__ void LoadWgmmaKeyTileSlow(const FastllmNaiveKV &keyRef, const void *const *cache, int stride,
+                                                     int first, int n, int t,
                                                      unsigned char *dst, float *scaleDst) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int kKeys = 64, kDim = 128;
-    const int physRow = pages ? ((pages[first >> pageShift] << pageShift) | (first & pageMask)) : first;
-    const unsigned char *basePtr = poolIdxBase + (size_t)physRow * rowBytes;
-#pragma unroll
-    for (int i = t; i < kKeys * (kDim / 16); i += Threads) {
-        const int key = i >> 3, d = (i & 7) << 4;
-        const unsigned smemAddr = (unsigned)__cvta_generic_to_shared(dst + native_fp8::storageOffset(key, d));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-            :: "r"(smemAddr), "l"(basePtr + (size_t)key * rowBytes + d) : "memory");
-    }
-    if (t < kKeys && scaled) {
-        const unsigned smemAddr = (unsigned)__cvta_generic_to_shared(&scaleDst[t]);
-        asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"
-            :: "r"(smemAddr), "l"(basePtr + (size_t)t * rowBytes + 128) : "memory");
-    }
-    asm volatile("cp.async.commit_group;" ::: "memory");
-#endif
-}
-
-template <int Threads>
-__device__ __noinline__ void LoadWgmmaKeyTileSlow(const FastllmNaiveKV &keyKv, int stride,
-                                                  int first, int n, int t,
-                                                  unsigned char *dst, float *scaleDst) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    FastllmNaiveKV keyKv = keyRef;
+    keyKv.Bind(cache);
     constexpr int kKeys = 64, kDim = 128;
     const size_t rowBytes = (size_t)stride * (keyKv.fp8 ? 1 : 2);
     const bool onePage = !keyKv.pages || keyKv.pageLen % kKeys == 0;
@@ -232,32 +211,46 @@ __device__ __noinline__ void LoadWgmmaKeyTileSlow(const FastllmNaiveKV &keyKv, i
 #endif
 }
 
+__device__ __forceinline__ unsigned OrderedScoreBitsFast(float v) {
+    const int s = __float_as_int(v);
+    return static_cast<unsigned>(s) ^ (static_cast<unsigned>(s >> 31) | 0x80000000u);
+}
+
 // Persistent, length-balanced 1D Hopper FP8 WGMMA scorer.
-// Reads live lengths on device (CUDA-Graph safe), partitions total 64-key tiles
-// evenly across all resident CTAs in contiguous chunks (eliminating heterogeneous
-// request stragglers and improving KV page locality), overlaps cp.async with WGMMA
-// (1 barrier/tile), pre-fuses scale*weight in SMEM for high CTA occupancy (6-8/SM),
-// and flushes scores with full-warp 128B coalesced stores.
+// Supports Queries = 4 (DSpark 3), 6 (DSpark 5), and 8 (DSpark 7).
+// Uses packed 2-step warp reduction (2x fewer SHFL+FADD), hoisted cp.async/WGMMA descriptors,
+// direct coalesced global score stores (no sOut staging), and zero stack spills at 4/8 CTAs/SM.
 template <int Queries, int MaxGroups>
-__global__ __launch_bounds__(Queries == 8 ? 256 : 128, Queries == 8 ? 3 : 6)
+__global__ __launch_bounds__(Queries > 4 ? 256 : 128, Queries > 4 ? 4 : 8)
 void HopperWgmmaScoresKernel(const __nv_bfloat16 *weights,
                              const __grid_constant__ WgmmaCompactBatch<Queries, MaxGroups> batch) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-    static_assert(Queries == 4 || Queries == 8);
+    static_assert(Queries == 4 || Queries == 6 || Queries == 8);
     constexpr int kKeys = 64, kHeads = 16, kDim = 128, kStages = 2;
-    constexpr int Threads = (Queries == 8) ? 256 : 128;
+    constexpr int kQSlots = (Queries > 4) ? 8 : 4;
+    constexpr int Threads = (Queries > 4) ? 256 : 128;
     const int t = threadIdx.x;
-    const int wg = (Queries == 8) ? (t >> 7) : 0;
+    const int wg = (Queries > 4) ? (t >> 7) : 0;
     const int groupCount = batch.count;
+
+    struct UniformGroupState {
+        const unsigned char *poolIdxBase;
+        const int *pages;
+        size_t rowBytes;
+        int pageShift, pageMask, scaled, fastPaged, stride;
+        int n, localStart, localCount, fullTiles;
+        int curTile, tileEnd, gIdx;
+    };
 
     __shared__ int sGroupEnd[MaxGroups];
     __shared__ int sPrefix[MaxGroups + 1];
     __shared__ int sEnds[Queries];
-    __shared__ __align__(1024) unsigned char qs[Queries * kHeads * kDim];
+    __shared__ unsigned *sScorePtr[Queries];
+    __shared__ UniformGroupState sSt;
+    __shared__ __align__(1024) unsigned char qs[kQSlots * kHeads * kDim];
     __shared__ __align__(1024) unsigned char buffers[kStages][kKeys * kDim];
     __shared__ __align__(16) float keyScales[kStages][kKeys];
     __shared__ __align__(16) float4 sSW4[Queries][4];
-    __shared__ __align__(16) unsigned sOut[kStages][Queries][kKeys];
 
     if (t < groupCount) {
         int m = 0;
@@ -270,182 +263,251 @@ void HopperWgmmaScoresKernel(const __nv_bfloat16 *weights,
     if (t == 0) {
         sPrefix[0] = 0;
         for (int g = 0; g < groupCount; ++g) sPrefix[g + 1] += sPrefix[g];
+        const int totalTiles = sPrefix[groupCount];
+        const int tb = totalTiles > 0 ? (int)((int64_t)totalTiles * blockIdx.x / gridDim.x) : 0;
+        const int te = totalTiles > 0 ? (int)((int64_t)totalTiles * (blockIdx.x + 1) / gridDim.x) : 0;
+        int lo = 0, hi = groupCount - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (sPrefix[mid + 1] <= tb) lo = mid + 1;
+            else hi = mid;
+        }
+        sSt.curTile = tb;
+        sSt.tileEnd = te;
+        sSt.gIdx = lo;
     }
     __syncthreads();
-
-    const int totalTiles = sPrefix[groupCount];
-    if (totalTiles <= 0) return;
-    const int tileBegin = (int)((int64_t)totalTiles * blockIdx.x / gridDim.x);
-    const int tileEnd = (int)((int64_t)totalTiles * (blockIdx.x + 1) / gridDim.x);
-    if (tileBegin >= tileEnd) return;
-
-    // Binary search for first group g with sPrefix[g + 1] > tileBegin.
-    int lo = 0, hi = groupCount - 1;
-    while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (sPrefix[mid + 1] <= tileBegin) lo = mid + 1;
-        else hi = mid;
-    }
-    int gIdx = lo;
-    int curTile = tileBegin;
+    if (sSt.curTile >= sSt.tileEnd) return;
 
     const int localT = t & 127;
     const int warp = localT >> 5, lane = localT & 31;
     const int sub = lane & 3;
-    const int key0 = warp * 16 + (lane >> 2), key1 = key0 + 8;
-    const int myQ = wg * 4 + warp;
+    const int myKey = warp * 16 + (lane >> 2) + ((sub & 1) << 3);
+    const unsigned sDstKBase = (unsigned)__cvta_generic_to_shared(
+        buffers[0] + native_fp8::storageOffset(t >> 3, (t & 7) << 4));
 
-    while (curTile < tileEnd && gIdx < groupCount) {
-        while (gIdx < groupCount && sPrefix[gIdx + 1] <= curTile) ++gIdx;
-        if (gIdx >= groupCount) break;
-        const int segEnd = min(tileEnd, sPrefix[gIdx + 1]);
-        const int localStart = curTile - sPrefix[gIdx];
-        const int localCount = segEnd - curTile;
-        curTile = segEnd;
-        if (localCount <= 0) { ++gIdx; continue; }
-
-        const auto &g = batch.groups[gIdx];
-        const int n = sGroupEnd[gIdx];
-        if (t < Queries) sEnds[t] = *g.live[t];
+    while (sSt.curTile < sSt.tileEnd && sSt.gIdx < groupCount) {
+        if (t == 0) {
+            int gIdx = sSt.gIdx;
+            while (gIdx < groupCount && sPrefix[gIdx + 1] <= sSt.curTile) ++gIdx;
+            sSt.gIdx = gIdx;
+            if (gIdx < groupCount) {
+                const int segEnd = min(sSt.tileEnd, sPrefix[gIdx + 1]);
+                sSt.localStart = sSt.curTile - sPrefix[gIdx];
+                sSt.localCount = segEnd - sSt.curTile;
+                sSt.curTile = segEnd;
+                const auto &g = batch.groups[gIdx];
+                FastllmNaiveKV keyKv = g.key;
+                keyKv.Bind(g.cache);
+                const int n = sGroupEnd[gIdx];
+                const int scaled = keyKv.scaledIndexer ? 1 : 0;
+                const size_t rb = (size_t)g.stride * (keyKv.fp8 ? 1 : 2);
+                const int fp = (keyKv.fp8 && !keyKv.fp4 && (!keyKv.pages || (keyKv.pageShift >= 0 && keyKv.pageLen >= kKeys))) ? 1 : 0;
+                sSt.n = n;
+                sSt.stride = g.stride;
+                sSt.rowBytes = rb;
+                sSt.scaled = scaled;
+                sSt.pages = keyKv.pages;
+                sSt.pageShift = keyKv.pageShift;
+                sSt.pageMask = keyKv.pageLen - 1;
+                sSt.fastPaged = fp;
+                sSt.poolIdxBase = reinterpret_cast<const unsigned char *>(keyKv.base) + (size_t)keyKv.offset +
+                                  rb - (scaled ? FastllmNaiveIndexerBytes : 128);
+                int minLive = n;
+#pragma unroll
+                for (int q = 0; q < Queries; ++q) {
+                    const int ev = *g.live[q];
+                    sEnds[q] = ev;
+                    sScorePtr[q] = ev > 0 ? g.scores[q] : nullptr;
+                    if (ev > 0 && ev < minLive) minLive = ev;
+                }
+                sSt.fullTiles = fp ? min(sSt.localCount, max(0, (minLive >> 6) - sSt.localStart)) : 0;
+            }
+        }
         __syncthreads();
-
-        const int myEnd = sEnds[myQ];
-        unsigned *const myScore = g.scores[myQ];
+        if (sSt.gIdx >= groupCount) break;
+        if (sSt.localCount <= 0) {
+            if (t == 0) ++sSt.gIdx;
+            __syncthreads();
+            continue;
+        }
 
         // Vectorized 8-BF16 -> 8-FP8 query packing into 128B-swizzled SMEM.
-        for (int i = t; i < Queries * kHeads * (kDim / 8); i += Threads) {
-            const int rowIdx = i >> 4, d = (i & 15) * 8;
-            const int q = rowIdx >> 4, h = rowIdx & 15;
-            uint2 packed = make_uint2(0u, 0u);
-            if (sEnds[q] > 0) {
-                const uint4 raw = *reinterpret_cast<const uint4 *>(g.query[q] + h * kDim + d);
-                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
-                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.z));
-                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.w));
-                const unsigned p0 = __nv_cvt_float2_to_fp8x2(f0, __NV_SATFINITE, __NV_E4M3);
-                const unsigned p1 = __nv_cvt_float2_to_fp8x2(f1, __NV_SATFINITE, __NV_E4M3);
-                const unsigned p2 = __nv_cvt_float2_to_fp8x2(f2, __NV_SATFINITE, __NV_E4M3);
-                const unsigned p3 = __nv_cvt_float2_to_fp8x2(f3, __NV_SATFINITE, __NV_E4M3);
-                packed = make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));
+        {
+            const auto &g = batch.groups[sSt.gIdx];
+            for (int i = t; i < kQSlots * kHeads * (kDim / 8); i += Threads) {
+                const int rowIdx = i >> 4, d = (i & 15) * 8;
+                const int q = rowIdx >> 4, h = rowIdx & 15;
+                uint2 packed = make_uint2(0u, 0u);
+                if (q < Queries && sEnds[q] > 0) {
+                    const uint4 raw = *reinterpret_cast<const uint4 *>(g.query[q] + h * kDim + d);
+                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.z));
+                    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.w));
+                    const unsigned p0 = __nv_cvt_float2_to_fp8x2(f0, __NV_SATFINITE, __NV_E4M3);
+                    const unsigned p1 = __nv_cvt_float2_to_fp8x2(f1, __NV_SATFINITE, __NV_E4M3);
+                    const unsigned p2 = __nv_cvt_float2_to_fp8x2(f2, __NV_SATFINITE, __NV_E4M3);
+                    const unsigned p3 = __nv_cvt_float2_to_fp8x2(f3, __NV_SATFINITE, __NV_E4M3);
+                    packed = make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));
+                }
+                *reinterpret_cast<uint2 *>(qs + native_fp8::storageOffset(rowIdx, d)) = packed;
             }
-            *reinterpret_cast<uint2 *>(qs + native_fp8::storageOffset(rowIdx, d)) = packed;
-        }
-        // Query quantization scales are always positive (> 0), so ReLU(dot * sc) * wt == ReLU(dot) * (sc * wt).
-        if (t < Queries * 4) {
-            const int q = t >> 2, sIdx = t & 3;
-            const bool live = sEnds[q] > 0;
-            const float *sc = g.scale[q];
-            const __nv_bfloat16 *wt = weights + size_t(g.sequence[q]) * kHeads;
-            sSW4[q][sIdx] = live
-                ? make_float4(sc[sIdx * 2 + 0] * (float)wt[sIdx * 2 + 0],
-                              sc[sIdx * 2 + 1] * (float)wt[sIdx * 2 + 1],
-                              sc[8 + sIdx * 2 + 0] * (float)wt[8 + sIdx * 2 + 0],
-                              sc[8 + sIdx * 2 + 1] * (float)wt[8 + sIdx * 2 + 1])
-                : make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t < Queries * 4) {
+                const int q = t >> 2, sIdx = t & 3;
+                const bool live = sEnds[q] > 0;
+                const float *sc = g.scale[q];
+                const __nv_bfloat16 *wt = weights + size_t(g.sequence[q]) * kHeads;
+                sSW4[q][sIdx] = live
+                    ? make_float4(sc[sIdx * 2 + 0] * (float)wt[sIdx * 2 + 0],
+                                  sc[sIdx * 2 + 1] * (float)wt[sIdx * 2 + 1],
+                                  sc[8 + sIdx * 2 + 0] * (float)wt[8 + sIdx * 2 + 0],
+                                  sc[8 + sIdx * 2 + 1] * (float)wt[8 + sIdx * 2 + 1])
+                    : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
         }
 
-        FastllmNaiveKV keyKv = g.key;
-        keyKv.Bind(g.cache);
-        const bool scaled = keyKv.scaledIndexer;
-        const int stride = g.stride;
-        const size_t rowBytes = (size_t)stride * (keyKv.fp8 ? 1 : 2);
-        const int *const pages = keyKv.pages;
-        const int pageShift = keyKv.pageShift;
-        const int pageMask = keyKv.pageLen - 1;
-        const bool fastPaged = keyKv.fp8 && !keyKv.fp4 && (!pages || (pageShift >= 0 && keyKv.pageLen >= kKeys));
-        const unsigned char *const poolIdxBase =
-            reinterpret_cast<const unsigned char *>(keyKv.base) + (size_t)keyKv.offset +
-            rowBytes - (scaled ? FastllmNaiveIndexerBytes : 128);
-        const int fullTiles = fastPaged ? min(localCount, max(0, (n >> 6) - localStart)) : 0;
-
-        auto loadTile = [&](int tileOffset, int st) {
-            const int first = tileOffset * kKeys;
-            if (fastPaged && first + kKeys <= n) {
-                LoadWgmmaKeyTileFast<Threads>(poolIdxBase, pages, pageShift, pageMask, rowBytes,
-                                              scaled, first, t, buffers[st], keyScales[st]);
+        auto loadTileFast = [&](int first, int st) {
+            const int *pages = sSt.pages;
+            const int ps = sSt.pageShift;
+            const size_t rb = sSt.rowBytes;
+            const int physRow = pages ? ((pages[first >> ps] << ps) | (first & sSt.pageMask)) : first;
+            const unsigned char *basePtr = sSt.poolIdxBase + (size_t)(physRow + (t >> 3)) * rb + ((t & 7) << 4);
+            const unsigned sK0 = sDstKBase + (st ? 8192u : 0u);
+            if constexpr (Threads == 256) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sK0), "l"(basePtr) : "memory");
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sK0 + 4096u), "l"(basePtr + 32 * rb) : "memory");
             } else {
-                LoadWgmmaKeyTileSlow<Threads>(keyKv, stride, first, n, t, buffers[st], keyScales[st]);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sK0), "l"(basePtr) : "memory");
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sK0 + 2048u), "l"(basePtr + 16 * rb) : "memory");
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sK0 + 4096u), "l"(basePtr + 32 * rb) : "memory");
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sK0 + 6144u), "l"(basePtr + 48 * rb) : "memory");
             }
+            if (t < kKeys && sSt.scaled) {
+                const unsigned char *scPtr = sSt.poolIdxBase + (size_t)(physRow + t) * rb + 128;
+                const unsigned sSc = (unsigned)__cvta_generic_to_shared(&keyScales[st][t]);
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"(sSc), "l"(scPtr) : "memory");
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
         };
 
-        auto runTile = [&](int first, int stage, bool prefetchNext, auto prefetch) {
-            const float ks0 = scaled ? keyScales[stage][key0] : 1.f;
-            const float ks1 = scaled ? keyScales[stage][key1] : 1.f;
-            float dot[32];
-            asm volatile("fence.proxy.async.shared::cta; wgmma.fence.sync.aligned;" ::: "memory");
-            native_fp8::mmaFp8Init(dot, native_fp8::descriptor(buffers[stage] + 0),
-                                   native_fp8::descriptor(qs + wg * 64 * kDim + 0));
-            native_fp8::mmaFp8(dot, native_fp8::descriptor(buffers[stage] + 32),
-                               native_fp8::descriptor(qs + wg * 64 * kDim + 32));
-            native_fp8::mmaFp8(dot, native_fp8::descriptor(buffers[stage] + 64),
-                               native_fp8::descriptor(qs + wg * 64 * kDim + 64));
-            native_fp8::mmaFp8(dot, native_fp8::descriptor(buffers[stage] + 96),
-                               native_fp8::descriptor(qs + wg * 64 * kDim + 96));
-            asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+        // Hot fast-path loop: 100% full tiles, zero slow fallback, minimal live registers -> 0 spills!
+        if (sSt.fullTiles > 0) {
+            int first = sSt.localStart * kKeys;
+            const int endFirst = (sSt.localStart + sSt.fullTiles) * kKeys;
+            loadTileFast(first, 0);
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            int stage = 0;
+            for (; first < endFirst; first += kKeys) {
+                const float myKs = sSt.scaled ? keyScales[stage][myKey] : 1.f;
+                const unsigned long long kDesc = native_fp8::descriptor(buffers[stage]);
+                const unsigned long long qDesc = native_fp8::descriptor(qs + wg * 64 * kDim);
+                float dot[32];
+                asm volatile("fence.proxy.async.shared::cta; wgmma.fence.sync.aligned;" ::: "memory");
+                native_fp8::mmaFp8Init(dot, kDesc + 0, qDesc + 0);
+                native_fp8::mmaFp8(dot, kDesc + 2, qDesc + 2);
+                native_fp8::mmaFp8(dot, kDesc + 4, qDesc + 4);
+                native_fp8::mmaFp8(dot, kDesc + 6, qDesc + 6);
+                asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
 
-            if (prefetchNext) {
-                prefetch();
-            }
-            asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+                const bool hasNext = (first + kKeys < endFirst);
+                if (hasNext) {
+                    loadTileFast(first + kKeys, stage ^ 1);
+                }
+                asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
 
 #pragma unroll
-            for (int ql = 0; ql < 4; ++ql) {
-                const int q = wg * 4 + ql;
-                const float4 sw = sSW4[q][sub];
-                float p0 = fmaf(fmaxf(dot[ql * 8 + 0], 0.f), sw.x, 0.f);
-                p0 = fmaf(fmaxf(dot[ql * 8 + 1], 0.f), sw.y, p0);
-                p0 = fmaf(fmaxf(dot[ql * 8 + 4], 0.f), sw.z, p0);
-                p0 = fmaf(fmaxf(dot[ql * 8 + 5], 0.f), sw.w, p0);
-                float p1 = fmaf(fmaxf(dot[ql * 8 + 2], 0.f), sw.x, 0.f);
-                p1 = fmaf(fmaxf(dot[ql * 8 + 3], 0.f), sw.y, p1);
-                p1 = fmaf(fmaxf(dot[ql * 8 + 6], 0.f), sw.z, p1);
-                p1 = fmaf(fmaxf(dot[ql * 8 + 7], 0.f), sw.w, p1);
-                p0 += __shfl_xor_sync(0xffffffffu, p0, 1);
-                p0 += __shfl_xor_sync(0xffffffffu, p0, 2);
-                p1 += __shfl_xor_sync(0xffffffffu, p1, 1);
-                p1 += __shfl_xor_sync(0xffffffffu, p1, 2);
-                if (sub == 0) sOut[stage][q][key0] = naive_topk::OrderedScoreBits(p0 * ks0);
-                else if (sub == 1) sOut[stage][q][key1] = naive_topk::OrderedScoreBits(p1 * ks1);
-            }
-            if (prefetchNext) {
-                asm volatile("cp.async.wait_group 0;" ::: "memory");
-            }
-            __syncthreads();
-            if (first + lane < myEnd) myScore[first + lane] = sOut[stage][myQ][lane];
-            if (first + lane + 32 < myEnd) myScore[first + lane + 32] = sOut[stage][myQ][lane + 32];
-        };
-
-        // Pre-fill stage 0 while qs/sSW4 finish writing, then sync once.
-        loadTile(localStart, 0);
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
-
-        int stage = 0;
-        // Full tiles within a power-of-two page use a single base address.
-        for (int iter = 0; iter < fullTiles; ++iter) {
-            const int first = (localStart + iter) * kKeys;
-            const bool hasNextFull = (iter + 1 < fullTiles);
-            const bool hasNextTail = (!hasNextFull && iter + 1 < localCount);
-            runTile(first, stage, hasNextFull || hasNextTail, [&] {
-                if (hasNextFull) {
-                    LoadWgmmaKeyTileFast<Threads>(poolIdxBase, pages, pageShift, pageMask, rowBytes,
-                                                  scaled, first + kKeys, t, buffers[stage ^ 1], keyScales[stage ^ 1]);
-                } else if (hasNextTail) {
-                    LoadWgmmaKeyTileSlow<Threads>(keyKv, stride, first + kKeys, n, t, buffers[stage ^ 1], keyScales[stage ^ 1]);
+                for (int ql = 0; ql < 4; ++ql) {
+                    const int q = wg * 4 + ql;
+                    if (q < Queries) {
+                        const float4 sw = sSW4[q][sub];
+                        float p0 = fmaxf(dot[ql * 8 + 0], 0.f) * sw.x;
+                        p0 = fmaf(fmaxf(dot[ql * 8 + 1], 0.f), sw.y, p0);
+                        p0 = fmaf(fmaxf(dot[ql * 8 + 4], 0.f), sw.z, p0);
+                        p0 = fmaf(fmaxf(dot[ql * 8 + 5], 0.f), sw.w, p0);
+                        float p1 = fmaxf(dot[ql * 8 + 2], 0.f) * sw.x;
+                        p1 = fmaf(fmaxf(dot[ql * 8 + 3], 0.f), sw.y, p1);
+                        p1 = fmaf(fmaxf(dot[ql * 8 + 6], 0.f), sw.z, p1);
+                        p1 = fmaf(fmaxf(dot[ql * 8 + 7], 0.f), sw.w, p1);
+                        const float send = (sub & 1) ? p0 : p1;
+                        float keep = (sub & 1) ? p1 : p0;
+                        keep += __shfl_xor_sync(0xffffffffu, send, 1);
+                        keep += __shfl_xor_sync(0xffffffffu, keep, 2);
+                        if (sub < 2) {
+                            unsigned *const dst = sScorePtr[q];
+                            if (dst) {
+                                dst[first + myKey] = OrderedScoreBitsFast(keep * myKs);
+                            }
+                        }
+                    }
                 }
-            });
-            stage ^= 1;
+                if (hasNext) {
+                    asm volatile("cp.async.wait_group 0;" ::: "memory");
+                    __syncthreads();
+                }
+                stage ^= 1;
+            }
         }
         // Cold tail / generic paged fallback (at most 1 tile per request on standard pow2 pages).
-        for (int iter = fullTiles; iter < localCount; ++iter) {
-            runTile((localStart + iter) * kKeys, stage, iter + 1 < localCount, [&] {
-                loadTile(localStart + iter + 1, stage ^ 1);
-            });
-            stage ^= 1;
+        // Deliberately non-overlapped so LoadWgmmaKeyTileSlow never shares live registers with dot[32].
+        if (sSt.fullTiles < sSt.localCount) {
+            for (int iter = sSt.fullTiles; iter < sSt.localCount; ++iter) {
+                const int first = (sSt.localStart + iter) * kKeys;
+                if (sSt.fastPaged && first + kKeys <= sSt.n) {
+                    loadTileFast(first, 0);
+                } else {
+                    const auto &g = batch.groups[sSt.gIdx];
+                    LoadWgmmaKeyTileSlow<Threads>(g.key, g.cache, sSt.stride, first, sSt.n, t, buffers[0], keyScales[0]);
+                }
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
+                __syncthreads();
+
+                const float myKs = sSt.scaled ? keyScales[0][myKey] : 1.f;
+                const unsigned long long kDesc = native_fp8::descriptor(buffers[0]);
+                const unsigned long long qDesc = native_fp8::descriptor(qs + wg * 64 * kDim);
+                float dot[32];
+                asm volatile("fence.proxy.async.shared::cta; wgmma.fence.sync.aligned;" ::: "memory");
+                native_fp8::mmaFp8Init(dot, kDesc + 0, qDesc + 0);
+                native_fp8::mmaFp8(dot, kDesc + 2, qDesc + 2);
+                native_fp8::mmaFp8(dot, kDesc + 4, qDesc + 4);
+                native_fp8::mmaFp8(dot, kDesc + 6, qDesc + 6);
+                asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+                asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+
+#pragma unroll
+                for (int ql = 0; ql < 4; ++ql) {
+                    const int q = wg * 4 + ql;
+                    if (q < Queries) {
+                        const float4 sw = sSW4[q][sub];
+                        float p0 = fmaxf(dot[ql * 8 + 0], 0.f) * sw.x;
+                        p0 = fmaf(fmaxf(dot[ql * 8 + 1], 0.f), sw.y, p0);
+                        p0 = fmaf(fmaxf(dot[ql * 8 + 4], 0.f), sw.z, p0);
+                        p0 = fmaf(fmaxf(dot[ql * 8 + 5], 0.f), sw.w, p0);
+                        float p1 = fmaxf(dot[ql * 8 + 2], 0.f) * sw.x;
+                        p1 = fmaf(fmaxf(dot[ql * 8 + 3], 0.f), sw.y, p1);
+                        p1 = fmaf(fmaxf(dot[ql * 8 + 6], 0.f), sw.z, p1);
+                        p1 = fmaf(fmaxf(dot[ql * 8 + 7], 0.f), sw.w, p1);
+                        const float send = (sub & 1) ? p0 : p1;
+                        float keep = (sub & 1) ? p1 : p0;
+                        keep += __shfl_xor_sync(0xffffffffu, send, 1);
+                        keep += __shfl_xor_sync(0xffffffffu, keep, 2);
+                        if (sub < 2) {
+                            unsigned *const dst = sScorePtr[q];
+                            if (dst && first + myKey < sEnds[q]) {
+                                dst[first + myKey] = OrderedScoreBitsFast(keep * myKs);
+                            }
+                        }
+                    }
+                }
+                if (iter + 1 < sSt.localCount) {
+                    __syncthreads();
+                }
+            }
         }
-        ++gIdx;
-        if (curTile < tileEnd) __syncthreads();
+
+        if (t == 0) ++sSt.gIdx;
+        __syncthreads();
     }
 #endif
 }
@@ -468,7 +530,7 @@ bool LaunchWgmmaCompact(const WgmmaGroup *groups, int count, int numCTAs, const 
             dst.sequence[q] = src.sequence[q];
         }
     }
-    constexpr int Threads = (Queries == 8) ? 256 : 128;
+    constexpr int Threads = (Queries > 4) ? 256 : 128;
     HopperWgmmaScoresKernel<Queries, MaxGroups><<<numCTAs, Threads, 0, cudaStreamPerThread>>>(weights, batch);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -476,14 +538,14 @@ bool LaunchWgmmaCompact(const WgmmaGroup *groups, int count, int numCTAs, const 
 
 bool LaunchWgmmaScores(const WgmmaGroup *groups, int groupCount, int queries,
                        int scoreBlocks, const __nv_bfloat16 *weights) {
-    if (!groups || groupCount <= 0 || (queries != 4 && queries != 8) || scoreBlocks <= 0)
+    if (!groups || groupCount <= 0 || (queries != 4 && queries != 6 && queries != 8) || scoreBlocks <= 0)
         return false;
     // This translation unit is built exclusively for sm_90a.
     if (FastllmCudaRuntimeArch() != 90) return false;
     int sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, FastllmCudaGetDevice());
     if (sms <= 0) return false;
-    const int targetCTAs = sms * (queries == 8 ? 3 : 6);
+    const int targetCTAs = sms * (queries > 4 ? 4 : 8);
     for (int start = 0; start < groupCount; start += kWgmmaGroupLimit) {
         const int n = std::min(kWgmmaGroupLimit, groupCount - start);
         const int maxTiles = std::min<int64_t>(targetCTAs, int64_t(n) * scoreBlocks);
@@ -493,6 +555,10 @@ bool LaunchWgmmaScores(const WgmmaGroup *groups, int groupCount, int queries,
             ok = n <= kWgmmaSmallLimit
                 ? LaunchWgmmaCompact<8, kWgmmaSmallLimit>(groups + start, n, numCTAs, weights)
                 : LaunchWgmmaCompact<8, kWgmmaGroupLimit>(groups + start, n, numCTAs, weights);
+        } else if (queries == 6) {
+            ok = n <= kWgmmaSmallLimit
+                ? LaunchWgmmaCompact<6, kWgmmaSmallLimit>(groups + start, n, numCTAs, weights)
+                : LaunchWgmmaCompact<6, kWgmmaGroupLimit>(groups + start, n, numCTAs, weights);
         } else {
             ok = n <= kWgmmaSmallLimit
                 ? LaunchWgmmaCompact<4, kWgmmaSmallLimit>(groups + start, n, numCTAs, weights)
@@ -576,6 +642,22 @@ bool FastllmCudaTrySm90FlashDsaPrefill(const std::vector<FastllmNaivePrefillAtte
         batch.rows += rows;
     }
     return flush();
+}
+
+int FastllmCudaSm90FlashDsaDecodeSplits(int numRows, int heads) {
+    return naive_dsa_sm90::FlashDecodeSplits(numRows, heads);
+}
+
+int FastllmCudaSm90FlashDsaDecodeBatchLimit() {
+    return naive_dsa_sm90::kDecodeBatchLimit;
+}
+
+bool FastllmCudaTrySm90FlashDsaDecodeFp8(const __nv_bfloat16 *query, const float *sink,
+                                         const FastllmNaiveDSARow *rows, int numRows,
+                                         int heads, int kvHeads, __nv_bfloat16 *output,
+                                         float *splitScratch, int splits) {
+    return naive_dsa_sm90::LaunchFlashDecodeFp8(query, sink, rows, numRows, heads, kvHeads,
+                                                output, splitScratch, splits);
 }
 
 size_t FastllmCudaSm90VerifyRouterPartialBytes(int rows) {
