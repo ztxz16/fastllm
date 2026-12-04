@@ -4,6 +4,7 @@
 #include "devices/cuda/naive-n05-dp-dsa-verify.cuh"
 #include "devices/cuda/fastllm-mxfp8-activation.cuh"
 #include "naive-n05-dsa-fused-attention.cuh"
+#include "naive-n05-decode-blackwell.cuh"
 #include "naivert/attn_dsa/body.cuh"
 #include "naive-n05-dsa-verify-primitives.cuh"
 #include "utils/utils.h"
@@ -30,7 +31,11 @@ constexpr size_t SelectionBytes = 8 * 2048 * sizeof(int);
 // Same reserve as SplitDSAAttention. Both paths can reuse a previously
 // captured allocation, including when the context bucket changes.
 constexpr int FallbackElements = FastllmNaiveDSABatchLimit * (Heads / native::Heads) * native::Scratch;
+constexpr int DecodeSplits8 = 16;
+constexpr size_t DecodePartsBytes8 = size_t(8) * Heads * DecodeSplits8 * 128 * sizeof(float);
+constexpr size_t DecodeStatsBytes8 = size_t(8) * Heads * DecodeSplits8 * sizeof(float2);
 static_assert(SelectionBytes + Bytes + PartialBytes <= FallbackElements * sizeof(float));
+static_assert(SelectionBytes + Bytes + DecodePartsBytes8 + DecodeStatsBytes8 <= FallbackElements * sizeof(float));
 struct Input {
     const B *normed, *qkv, *wk, *wq, *weight;
     const float *norm, *bias, *positions;
@@ -40,7 +45,7 @@ struct Input {
     fastllm_dsa_fused::Args core;
 };
 
-template<int N> __device__ __forceinline__ void ProjectIndexer(const Input &a, const B *input, int rows,
+template<int Splits = 4, int TilesPerCta = 2, int N> __device__ __forceinline__ void ProjectIndexer(const Input &a, const B *input, int rows,
         int tile, B *ik, B *iq, B *iw, ProjectionStorage<N> &storage) {
     LoadProjectionInput<N, 4096>(input, rows, storage.input);
     auto source = [&](int col) {
@@ -57,7 +62,7 @@ template<int N> __device__ __forceinline__ void ProjectIndexer(const Input &a, c
         else
             iw[row * 16 + col - 2176] = __float2bfloat16_rn(Round(x) * .25f);
     };
-    fastllm_dsa_projection::project_rows_mma<N, 4096, 4, 2, 12>(0, ProjectionTiles, source, storage.input,
+    fastllm_dsa_projection::project_rows_mma<N, 4096, Splits, TilesPerCta, 12>(0, ProjectionTiles, source, storage.input,
                                                                 storage.partial, emit, tile);
 }
 template<int Bits = 16> __device__ __forceinline__ void AppendMain(const Input &a, const FastllmNaiveDSARow &r, int rId,
@@ -200,6 +205,112 @@ template<int Bits> union Shared {
     typename SingleScorer<Bits>::SharedStorage core;
     native::StorageFor<256, GroupHeads> attention;
 };
+union SharedIndex8 {
+    ProjectionStorage<8> projection;
+    ScoreSort::TempStorage radix;
+    typename SingleScorer<8>::SharedStorage core;
+};
+template<bool ExportSelected>
+__global__ __launch_bounds__(Threads, 1) void DpDSAVerifyIndex8(const __grid_constant__ Input a) {
+    extern __shared__ __align__(1024) unsigned char memory[];
+    auto &s = *reinterpret_cast<SharedIndex8 *>(memory);
+    const auto &core = a.core;
+    auto *ik = reinterpret_cast<B *>(core.workspace + Ik);
+    auto *iq = reinterpret_cast<B *>(core.workspace + Iq);
+    auto *iw = reinterpret_cast<B *>(core.workspace + Iw);
+    auto *query = reinterpret_cast<B *>(core.workspace + Query);
+    const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    auto grid = cooperative_groups::this_grid();
+    bool active = false;
+    for (int i = 0; i < core.activeRows; ++i) active |= *core.rows[i].liveKeys > 0;
+    if (!active) {
+        cudaGridDependencySynchronize();
+        if constexpr (ExportSelected) {
+            for (int i = blockIdx.x * Threads + t; i < core.activeRows * 2048; i += gridDim.x * Threads)
+                a.selected[i] = -1;
+        }
+        cudaTriggerProgrammaticLaunchCompletion();
+        return;
+    }
+    SingleScorer<8>::initialize(core);
+    for (int head = blockIdx.x * (Threads / 32) + warp; head < 8 * 16; head += gridDim.x * (Threads / 32)) {
+        if (head / 16 >= core.activeRows || *core.rows[head / 16].liveKeys <= 0) {
+            auto *dst = reinterpret_cast<B *>(core.workspace + Arena::kIqPackedOffset);
+            for (int k = lane; k < 128; k += 32) {
+                const int offset = SingleScorer<8>::ImageOffset(head, k, 128);
+                reinterpret_cast<uint8_t *>(dst)[offset] = 0;
+            }
+            if (!lane) reinterpret_cast<float *>(core.workspace + Arena::kIndexWeightsScaledOffset)[head] = 0;
+        }
+    }
+    if constexpr (ExportSelected) {
+        if (blockIdx.x < ProjectionBlocks) {
+            ProjectIndexer(a, a.normed, core.activeRows, blockIdx.x, ik, iq, iw, s.projection);
+        }
+    } else {
+        for (int tile = blockIdx.x; tile < ProjectionTiles; tile += gridDim.x) {
+            ProjectIndexer<8, 1>(a, a.normed, core.activeRows, tile, ik, iq, iw, s.projection);
+            if (tile + int(gridDim.x) < ProjectionTiles) __syncthreads();
+        }
+    }
+    cudaGridDependencySynchronize();
+    grid.sync();
+    // AppendMain (64 CTAs) and AppendIndex (8 CTAs) touch disjoint buffers/KV columns: run in one wave.
+    const int mainTasks = core.activeRows * 8;
+    if (int(blockIdx.x) < mainTasks) {
+        const int rId = int(blockIdx.x) / 8, group = int(blockIdx.x) % 8;
+        auto r = FastllmNaiveResolveDSARow(core.rows[rId]);
+        AppendMain<8>(a, r, rId, group, query);
+    } else if (int(blockIdx.x) < mainTasks + core.activeRows) {
+        const int row = int(blockIdx.x) - mainTasks;
+        auto r = FastllmNaiveResolveDSARow(core.rows[row]);
+        AppendIndex<8>(a, r, row, row, ik, iq, reinterpret_cast<B *>(core.workspace + Arena::kIqPackedOffset),
+                       reinterpret_cast<float *>(core.workspace + Arena::kIndexWeightsScaledOffset));
+    }
+    grid.sync();
+    SingleScorer<8>::template run<false>(core, s.core, true, true);
+    // Query, KV cache, and exact Top-2048 members are globally visible after
+    // SingleScorer::run's final grid.sync(). Signal dependent blackwell_decode.
+    cudaTriggerProgrammaticLaunchCompletion();
+    if constexpr (ExportSelected) if (blockIdx.x < core.activeRows) {
+        const int row = blockIdx.x, count = min(2048, max(0, *core.rows[row].liveKeys));
+        const auto *candidates = reinterpret_cast<const int *>(core.workspace + Arena::kIndexSelectsOffset) + row * 2048;
+        auto *ids = a.selected + row * 2048;
+        auto *logits =
+            (const float *)(core.workspace + Arena::kIndexLogitsOffset) + size_t(row) * Arena::kMaxSeqLen;
+        unsigned keys[6];
+        int tokens[6];
+        for (int i = 0; i < 6; ++i) {
+            int slot = t * 6 + i, token = slot < count ? candidates[slot] : -1;
+            tokens[i] = token;
+            keys[i] = token >= 0 ? Core::ordered_float_key(logits[token]) : 0;
+        }
+        unsigned low = ~0u, high = 0;
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) if (tokens[i] >= 0) {
+            low = min(low, keys[i]); high = max(high, keys[i]);
+        }
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            low = min(low, __shfl_xor_sync(0xffffffff, low, d));
+            high = max(high, __shfl_xor_sync(0xffffffff, high, d));
+        }
+        auto *ranges = reinterpret_cast<unsigned *>(&s);
+        if (!lane) { ranges[warp] = low; ranges[Threads/32 + warp] = high; }
+        __syncthreads();
+        low = ~0u; high = 0;
+        #pragma unroll
+        for (int w = 0; w < Threads/32; ++w) {
+            low = min(low, ranges[w]); high = max(high, ranges[Threads/32+w]);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) keys[i] = tokens[i] >= 0 ? keys[i] - low : 0;
+        ScoreSort(s.radix).SortDescending(keys, tokens, 0, count ? max(1, 32 - __clz(high - low)) : 1);
+        for (int i = 0; i < 6; ++i)
+            if (t * 6 + i < 2048) ids[t * 6 + i] = tokens[i];
+    }
+}
 template<int Bits> __global__ __launch_bounds__(Threads, 1) void DpDSAVerify(const __grid_constant__ Input a) {
     extern __shared__ __align__(1024) unsigned char memory[];
     auto &s = *reinterpret_cast<Shared<Bits> *>(memory);
@@ -358,6 +469,24 @@ template<auto Kernel, size_t SharedBytes> int ResidentGrid(int device) {
     return sizes[device] = prop.multiProcessorCount;
 }
 
+bool SplitDecodePdlReady(int device) {
+    if (FastllmCudaRuntimeArch() != 103) return false;
+    static thread_local std::unordered_map<int, bool> ready;
+    auto it = ready.find(device);
+    if (it != ready.end()) return it->second;
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+    using namespace blackwell_decode;
+    constexpr int smem = Layout<2>::Bytes;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess || prop.sharedMemPerBlockOptin < smem ||
+        cudaFuncSetAttribute(Decode<true, 2, false, naive_attention_bulk::Batch, 16, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
+        cudaGetLastError();
+        return ready[device] = false;
+    }
+    return ready[device] = true;
+}
+
 bool CacheFits(const fastllm::Data &d, int width, int capacity, int device, fastllm::DataType type) {
     using namespace fastllm;
     if (d.dataDevice != CUDA || d.dataType != type || !d.cudaData || uintptr_t(d.cudaData) % 16 ||
@@ -444,7 +573,8 @@ bool FastllmCudaTryDpDSAVerify(const fastllm::Data &normalized, const fastllm::D
                                const fastllm::Data &value, const void *const *binding, int capacity,
                                float theta, float valueScale, FastllmMxfp8Activation packed,
                                FastllmNaiveDecodeScratch &scratch, fastllm::Data &attention, bool overlapQkv, int requestRows,
-                               const fastllm::Data *scoreArena, fastllm::Data *queries, const fastllm::Data *indexPool, const std::vector<int> *requestLengths) {
+                               const fastllm::Data *scoreArena, fastllm::Data *queries, const fastllm::Data *indexPool, const std::vector<int> *requestLengths,
+                               bool exportOrderedSelection) {
     using namespace fastllm;
     using namespace fastllm_dsa_layer::dp_verify_blackwell;
     using fastllm_dsa_layer::B;
@@ -479,7 +609,12 @@ bool FastllmCudaTryDpDSAVerify(const fastllm::Data &normalized, const fastllm::D
         !dense(positions, FLOAT32, rows, rows) || !dense(live, INT32, rows, rows) ||
         !CacheLayout(key, value, indexPool, capacity, device))
         return false;
+    const bool splitBlackwellFp8 = !batch && key.dataType == FP8_E4M3 &&
+        requestRows <= naive_attention_bulk::BatchLimit && SplitDecodePdlReady(device);
     const int grid = batch ? BatchGrid(rows, groups, capacity, scoreArena, queries, device, key.dataType)
+                           : splitBlackwellFp8 ? (exportOrderedSelection
+                                                  ? ResidentGrid<DpDSAVerifyIndex8<true>, sizeof(SharedIndex8)>(device)
+                                                  : ResidentGrid<DpDSAVerifyIndex8<false>, sizeof(SharedIndex8)>(device))
                            : key.dataType == FP8_E4M3 ? ResidentGrid<DpDSAVerify<8>, sizeof(Shared<8>)>(device)
                                                      : ResidentGrid<DpDSAVerify<16>, sizeof(Shared<16>)>(device);
     auto &arena = scratch.attentionPartial;
@@ -546,7 +681,9 @@ bool FastllmCudaTryDpDSAVerify(const fastllm::Data &normalized, const fastllm::D
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = fastllm_dsa_layer::Threads;
-    cfg.dynamicSmemBytes = batch ? sizeof(BatchShared) : key.dataType == FP8_E4M3 ? sizeof(Shared<8>) : sizeof(Shared<16>);
+    cfg.dynamicSmemBytes = batch ? sizeof(BatchShared)
+                                 : splitBlackwellFp8 ? sizeof(SharedIndex8)
+                                 : key.dataType == FP8_E4M3 ? sizeof(Shared<8>) : sizeof(Shared<16>);
     cfg.stream = cudaStreamPerThread;
     cfg.attrs = attrs;
     cfg.numAttrs = !batch && overlapQkv ? 2 : 1;
@@ -555,6 +692,42 @@ bool FastllmCudaTryDpDSAVerify(const fastllm::Data &normalized, const fastllm::D
         auto kernel = key.dataType == FP4_E2M1 ? BatchedDpDSAVerify<4> :
                       key.dataType == FP8_E4M3 ? BatchedDpDSAVerify<8> : BatchedDpDSAVerify<16>;
         error = cudaLaunchKernelEx(&cfg, kernel, a, groups, (float *)scoreArena->cudaData, (B *)queries->cudaData);
+    } else if (splitBlackwellFp8) {
+        error = cudaLaunchKernelEx(&cfg, exportOrderedSelection ? DpDSAVerifyIndex8<true> : DpDSAVerifyIndex8<false>, a);
+        if (error == cudaSuccess) {
+            using namespace blackwell_decode;
+            naive_attention_bulk::Batch batchDesc{};
+            const auto *members = reinterpret_cast<const int *>(c.workspace + Arena::kIndexSelectsOffset);
+            for (int i = 0; i < requestRows; ++i) {
+                auto &d = batchDesc.rows[i];
+                d = c.rows[i];
+                d.fp8 = true;
+                d.fp4 = false;
+                d.indices = members + i * 2048;
+                d.selectedCount = 2048;
+            }
+            auto *parts = reinterpret_cast<float *>(c.workspace + Bytes);
+            auto *stats = reinterpret_cast<float2 *>(parts + size_t(requestRows) * Heads * DecodeSplits8 * 128);
+            const auto *qPtr = reinterpret_cast<const B *>(c.workspace + Query);
+            cudaLaunchAttribute pdlAttr{};
+            pdlAttr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            pdlAttr.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t decCfg{};
+            decCfg.gridDim = dim3(requestRows, KvHeads / 2, DecodeSplits8);
+            decCfg.blockDim = (NCW * 2 + NP) * 32;
+            decCfg.dynamicSmemBytes = Layout<2>::Bytes;
+            decCfg.stream = cudaStreamPerThread;
+            decCfg.attrs = &pdlAttr;
+            decCfg.numAttrs = 1;
+            error = cudaLaunchKernelEx(&decCfg,
+                Decode<true, 2, false, naive_attention_bulk::Batch, 16, true>,
+                qPtr, batchDesc, c.sink, c.output, Heads, parts, stats, a.packed, 0);
+            if (error == cudaSuccess) {
+                Merge<true><<<dim3(Heads / 4, requestRows), 128, 0, cudaStreamPerThread>>>(
+                    parts, stats, c.sink, c.output, Heads, DecodeSplits8, a.packed, 0);
+                error = cudaGetLastError();
+            }
+        }
     } else error = cudaLaunchKernelEx(&cfg, key.dataType == FP8_E4M3 ? DpDSAVerify<8> : DpDSAVerify<16>, a);
     AssertInFastLLM(error == cudaSuccess,
                     std::string("DP DSA verification launch failed: ") + cudaGetErrorString(error));

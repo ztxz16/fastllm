@@ -4863,7 +4863,8 @@ static FastllmVerifyOutput RunBlackwellProjectedVerifyAttention(const FastllmNai
         ready = FastllmCudaTryDpDSAVerify(*x.normed, *x.qkv, *x.indexKeyWeight, *x.indexQueryWeight,
             *x.indexWeight, *x.indexNorm, *x.indexBias, *x.sink, *x.positions, *x.live,
             *cache.key, *cache.value, cache.cache, x.capacity, x.theta, x.valueScale,
-            packed, *x.scratch, *x.attention, true, width, x.projectionScratch, x.query, x.indexPool, &x.requests);
+            packed, *x.scratch, *x.attention, true, width, x.projectionScratch, x.query, x.indexPool, &x.requests,
+            false);
 #endif
     if (!ready) {
         if (tpSwa) throw std::runtime_error("Failed to launch admitted TP sliding attention.");

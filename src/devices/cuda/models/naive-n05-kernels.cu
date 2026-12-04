@@ -11210,7 +11210,7 @@ bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::
     bool useCompact = false;
 #ifdef FASTLLM_ENABLE_BLACKWELL_DSA
     bw::DecodeKernel<naive_attention_bulk::CompactBatch> compactKernel = nullptr;
-    if (!eightHeads && total >= 32 && kvHeads % 2 == 0) {
+    if (!eightHeads && total >= 16 && kvHeads % 2 == 0) {
         auto paired = bw::GroupedDecodeKernel(pack, fp4);
         const int pairedBytes = fp4 ? bw::Layout<4>::Bytes : bw::Layout<2>::Bytes;
         if (BulkKernelSupported(paired, pairedBytes, 100)) {
@@ -11230,7 +11230,8 @@ bool FastllmCudaNaiveOnlineDSADecode(const fastllm::Data &query, const fastllm::
                 const int baseBlocks = launchRows * (kvHeads / 2);
                 if (baseBlocks < 3 * wave) {
                     double bestCost = double((baseBlocks + wave - 1) / wave);
-                    for (int s = 2; s <= 4; ++s) {
+                    const int maxS = baseBlocks * 8 <= wave ? 8 : 4;
+                    for (int s = 2; s <= maxS; ++s) {
                         const int waves = (baseBlocks * s + wave - 1) / wave;
                         const double cost = double(waves) / double(s) + 0.065;
                         if (cost + 1e-6 < bestCost) {

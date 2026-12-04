@@ -195,7 +195,10 @@ template <bool Fp8Key, bool PreserveScoreOrder = true,
       // With at most one A tile per CTA, ring stage 1 is unused. Borrow it
       // for the first histogram only on the grid Top-K path. Other lengths
       // retain the original sweep/select without allocating additional shared memory.
-      const bool firstReady = !PreserveScoreOrder && lengths[8] > kTopKLocalMaxVisible &&
+      const bool useSharded = !PreserveScoreOrder && Scratch::kQueryRows == 8 && Groups == 1 &&
+                              lengths[8] > Scratch::kIndexTopK && lengths[8] <= kShardedMaxVisible &&
+                              cta_count() >= kSelectShards * Scratch::kQueryRows;
+      const bool firstReady = !PreserveScoreOrder && (useSharded || lengths[8] > kTopKLocalMaxVisible) &&
                               lengths[8] <= int(cta_count()) * SweepStorage::kTileM;
       compute_index_logits_tcgen05(args, iq, scales, logits, lengths, shared.sweep, releaseAllocationPermit,
                                    firstReady);

@@ -85,9 +85,10 @@ __device__ void OrderedTopKRow(const Row &row) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (first + j < n) {
-                atomicAdd(hist + Bucket(keys[j]), 1);
+                const bool isZero = keys[j] == kPosZeroKey;
+                if (!isZero) atomicAdd(hist + Bucket(keys[j]), 1);
                 localMax = max(localMax, keys[j]);
-                localZeros += unsigned(keys[j] == kPosZeroKey);
+                localZeros += unsigned(isZero);
             }
         }
     }
@@ -107,6 +108,7 @@ __device__ void OrderedTopKRow(const Row &row) {
         }
         maximum = mx;
         sTotalZeros = int(zs);
+        hist[HalfBuckets] += zs;
     }
     __syncthreads();
 

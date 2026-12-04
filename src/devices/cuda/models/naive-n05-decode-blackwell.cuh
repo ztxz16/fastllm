@@ -110,7 +110,7 @@ __device__ __forceinline__ uint2 DecodeFour(unsigned n, uint4 entry) {
 }
 
 #endif
-template <bool Split, int Groups, bool Prefill = false, bool Pack = false, int QueryHeads = 16>
+template <bool Split, int Groups, bool Prefill = false, bool Pack = false, int QueryHeads = 16, bool WaitPdl = false>
 __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmNaiveDSARow &row,
         const float *sink, __nv_bfloat16 *out, int q_heads, float *parts, float2 *stats, FastllmMxfp8Activation packed, int firstRow) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -124,6 +124,7 @@ __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmN
     const int hg = firstHead + group;
     const int length = naive_dsa_decode::Length(row);
     if (length == 0) {
+        if constexpr (WaitPdl) cudaGridDependencySynchronize();
         if constexpr (Split) {
             // Merge skips empty partitions, so their PV storage is never read.
             if (threadIdx.x < Groups * QueryHeads)
@@ -152,18 +153,6 @@ __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmN
     const int beginSlot = begin * TILE;
     const int endSlot = min((begin + n_tiles) * TILE, row.selectedCount);
     const int numSlots = max(0, endSlot - beginSlot);
-    if constexpr (Groups > 1) {
-        // Translate once per selected token in this partition. A complemented K
-        // marks a masked slot while still loading logical row zero for K and V.
-        for (int i = tid; i < numSlots; i += blockDim.x) {
-            const int slot = beginSlot + i;
-            const int index = row.indices[slot];
-            const bool valid = index >= 0 && index < length;
-            const int logical = valid ? index : 0;
-            const int key = FastllmNaivePhysicalRow(row, logical);
-            mapped[i] = make_int2(valid ? key : ~key, FastllmNaivePhysicalRow(row, logical, true));
-        }
-    }
     __shared__ uint4 palette[FP4 ? 256 : 1];
     if constexpr (FP4) {
         if (tid < 256) palette[tid] = MakeFP4Palette(tid);
@@ -175,6 +164,22 @@ __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmN
             mbar_init(&empty[s], NCW * Groups);
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    if constexpr (WaitPdl) {
+        // Wait for upstream indexer/Q-append before reading row.indices, q, or KV.
+        cudaGridDependencySynchronize();
+    }
+    if constexpr (Groups > 1) {
+        // Translate once per selected token in this partition. A complemented K
+        // marks a masked slot while still loading logical row zero for K and V.
+        for (int i = tid; i < numSlots; i += blockDim.x) {
+            const int slot = beginSlot + i;
+            const int index = row.indices[slot];
+            const bool valid = index >= 0 && index < length;
+            const int logical = valid ? index : 0;
+            const int key = FastllmNaivePhysicalRow(row, logical);
+            mapped[i] = make_int2(valid ? key : ~key, FastllmNaivePhysicalRow(row, logical, true));
+        }
     }
     __syncthreads();
     if (warp >= NCW * Groups) {
@@ -467,11 +472,11 @@ __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmN
 #endif
 }
 
-template <bool Split = false, int Groups = 1, bool Pack = false, class Batch = naive_attention_bulk::Batch, int QueryHeads = 16>
+template <bool Split = false, int Groups = 1, bool Pack = false, class Batch = naive_attention_bulk::Batch, int QueryHeads = 16, bool WaitPdl = false>
 __global__ void __launch_bounds__((NCW * Groups + NP) * 32, (Groups == 4 ? 1 : Groups))
     Decode(const __nv_bfloat16 *q, const __grid_constant__ Batch batch, const float *sink,
            __nv_bfloat16 *out, int q_heads, float *parts, float2 *stats, FastllmMxfp8Activation packed, int firstRow) {
-    AttendRow<Split, Groups, false, Pack, QueryHeads>(q, FastllmNaiveResolveDSARow(naive_attention_bulk::BatchRow(batch, blockIdx.x)),
+    AttendRow<Split, Groups, false, Pack, QueryHeads, WaitPdl>(q, FastllmNaiveResolveDSARow(naive_attention_bulk::BatchRow(batch, blockIdx.x)),
                              sink, out, q_heads, parts, stats, packed, firstRow);
 }
 

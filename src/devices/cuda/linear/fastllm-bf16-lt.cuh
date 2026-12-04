@@ -321,7 +321,7 @@ inline bool MakeLayouts(Plan &p, const Key &key) {
 
 // Keep Lt's recommendation for an unsplit GEMM. For split-K, try larger
 // split counts first and keep Lt's order among equally partitioned candidates.
-inline void PreferSplitK(cublasLtMatmulHeuristicResult_t *candidates, int count) {
+inline void PreferSplitK(cublasLtMatmulHeuristicResult_t *candidates, int count, bool forceSplitK = false) {
     uint32_t splits[maxCandidates]{};
     for (int i = 0; i < count; ++i) {
         uint32_t split = 0;
@@ -329,7 +329,7 @@ inline void PreferSplitK(cublasLtMatmulHeuristicResult_t *candidates, int count)
         if (CheckBlas(cublasLtMatmulAlgoConfigGetAttribute(&candidates[i].algo,
                 CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split, sizeof(split), &written)))
             splits[i] = split;
-        if (i == 0 && splits[0] <= 1) return;
+        if (!forceSplitK && i == 0 && splits[0] <= 1) return;
         for (int j = i; j > 0 && splits[j] > splits[j - 1]; --j) {
             std::swap(splits[j], splits[j - 1]);
             std::swap(candidates[j], candidates[j - 1]);
@@ -408,7 +408,8 @@ inline void MakePlan(State &s, Plan &p, const Key &key,
     // First-use timing can change the BF16 reduction across TP ranks and restarts.
     const bool blackwell = s.arch / 10 == 10;
     const bool stableBf16 = dtype == CUDA_R_16BF && (M == 1 || s.arch == 90 || blackwell) && !sm103TunedLarge;
-    if (stableBf16 && blackwell && M > 1) PreferSplitK(candidates, int(end - candidates));
+    const bool sm103SmallIndexer = s.arch == 103 && dtype == CUDA_R_16BF && key[1] == 2192 && key[2] == 4096 && M >= 16 && M <= 64;
+    if (stableBf16 && blackwell && M > 1) PreferSplitK(candidates, int(end - candidates), sm103SmallIndexer);
     const bool useHeuristic = stableBf16 || !fastllm::GraphCaptureScope::Allowed();
     const int repeats = (sm103TunedLarge && dtype == CUDA_R_16BF && key[1] >= 65536) ? 12 : timingRepeats;
     const int samples = sm103TunedLarge ? 4 : timingSamples;
