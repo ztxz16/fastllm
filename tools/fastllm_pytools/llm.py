@@ -3706,7 +3706,8 @@ class model:
         sliding_host_tokens sets the requested retained history for sliding layers (0 uses their native window).
         Draft attention follows its native rules.
         Qwen3/3.5 use sparse retrieval on one GPU, changing attention once the
-        resident budget is exceeded. Qwen3.5 also supports DFlash/MTP.
+        resident budget is exceeded. FP16/BF16 activations support matching KV or FP8 E4M3 KV.
+        Qwen3.5 also supports DFlash/MTP.
         Qwen4/QSA in Hybrid execution mode keeps the original selection and stores
         exact FP16 KV in pinned host memory, caching at most resident_tokens per layer
         on its CUDA device. Prefill temporarily stages one full attention layer

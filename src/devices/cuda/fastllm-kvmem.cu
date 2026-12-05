@@ -2,8 +2,8 @@
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
+#include "devices/cuda/attention/fastllm-attention-dtype.cuh"
+#include <type_traits>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -50,8 +50,8 @@ namespace {
         }
     }
 
-    template<class T>
-    __global__ void AppendKV(const T *k, const T *v, T *cacheK, T *cacheV,
+    template<class T, class Stored>
+    __global__ void AppendKV(const T *k, const T *v, Stored *cacheK, Stored *cacheV,
                              const int *slots, int oldTokens, int tokens,
                              int pageLen, int heads, int dim) {
         size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -60,8 +60,13 @@ namespace {
         int logical = oldTokens + t;
         int slot = slots[logical / pageLen - oldTokens / pageLen];
         size_t dst = (((size_t)slot * pageLen + logical % pageLen) * heads + h) * dim + d;
-        cacheK[dst] = k[i];
-        cacheV[dst] = v[i];
+        if constexpr (std::is_same_v<T, Stored>) {
+            cacheK[dst] = k[i];
+            cacheV[dst] = v[i];
+        } else {
+            cacheK[dst] = FastllmAttentionFloatToValue<Stored>(FastllmAttentionValueToFloat(k[i]));
+            cacheV[dst] = FastllmAttentionFloatToValue<Stored>(FastllmAttentionValueToFloat(v[i]));
+        }
     }
 
     class CudaKvMemCache final : public KvMemCache {
@@ -70,7 +75,7 @@ namespace {
         int previousAppendTokens = 0;
         int scoredQueryBucket = -1, scoredQueryInterval = 0;
         bool failed = false;
-        DataType type;
+        DataType computeType, storageType;
         size_t onePageBytes;
         KvMemPages pages;
         PagedCacheManager poolK, poolV;
@@ -188,9 +193,16 @@ namespace {
                                   cudaMemcpyHostToDevice, cudaStreamPerThread));
             if (pages.InTransaction()) provisionalKeys.CopyFrom(rawK);
             else Index<T>(rawK, oldTokens, tokens);
-            AppendKV<T><<<((size_t)heads * tokens * dim + 255) / 256, 256, 0, cudaStreamPerThread>>>(
-                (const T*)k.cudaData, (const T*)v.cudaData, (T*)poolK.cudaData, (T*)poolV.cudaData,
-                (const int*)writeSlots.cudaData, oldTokens, tokens, pageLen, heads, dim);
+            auto append = [&](auto *dstK, auto *dstV) {
+                AppendKV<<<((size_t)heads * tokens * dim + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                    (const T*)k.cudaData, (const T*)v.cudaData, dstK, dstV,
+                    (const int*)writeSlots.cudaData, oldTokens, tokens, pageLen, heads, dim);
+            };
+            if (storageType == FP8_E4M3) {
+                append(static_cast<__nv_fp8_e4m3 *>(poolK.cudaData), static_cast<__nv_fp8_e4m3 *>(poolV.cudaData));
+            } else {
+                append(static_cast<T *>(poolK.cudaData), static_cast<T *>(poolV.cudaData));
+            }
             Check(cudaGetLastError());
             // The pageable host metadata must remain valid until its copy ends.
             Check(cudaStreamSynchronize(cudaStreamPerThread));
@@ -199,15 +211,15 @@ namespace {
         }
 
     public:
-        CudaKvMemCache(const KvMemConfig &config, const Data &k)
+        CudaKvMemCache(const KvMemConfig &config, const Data &k, DataType cacheType)
             : config(config), device(FastllmCudaGetDevice()), pageLen(GetPageLen()),
-              heads(k.dims[0]), dim(k.dims[2]), type(k.dataType),
-              onePageBytes((size_t)pageLen * heads * dim * 2), pages(config, pageLen, onePageBytes * 2) {
+              heads(k.dims[0]), dim(k.dims[2]), computeType(k.dataType), storageType(cacheType),
+              onePageBytes(GetDataBytes(storageType, pageLen, size_t(heads) * dim)), pages(config, pageLen, onePageBytes * 2) {
             for (auto *pool : {&poolK, &poolV}) {
                 pool->type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
                 pool->pageLen = pageLen;
                 pool->maxPages = config.residentTokens / pageLen;
-                Allocate(*pool, type, {pool->maxPages, pageLen, heads, dim});
+                Allocate(*pool, storageType, {pool->maxPages, pageLen, heads, dim});
             }
             Allocate(sums, DataType::FLOAT32, {(config.maxTokens + pageLen - 1) / pageLen, heads, dim});
             Check(cudaMemsetAsync(sums.cudaData, 0, sums.GetBytes(), cudaStreamPerThread));
@@ -234,7 +246,7 @@ namespace {
             pages.FinishTransaction(acceptedTokens);
             try {
                 const int committedBase = pages.Tokens() - acceptedTokens;
-                if (type == DataType::FLOAT16) {
+                if (computeType == DataType::FLOAT16) {
                     Index<half>(provisionalKeys, committedBase, acceptedTokens);
                 } else {
                     Index<__nv_bfloat16>(provisionalKeys, committedBase, acceptedTokens);
@@ -257,8 +269,8 @@ namespace {
         }
         void Append(const Data &rawQ, const Data &rawK, const Data &k, const Data &v,
                     Data &keyCache, Data &valueCache) override {
-            if (FastllmCudaGetDevice() != device || k.dataType != type || v.dataType != type ||
-                rawQ.dataType != type || rawK.dataType != type || keyCache.dataType != type || valueCache.dataType != type ||
+            if (FastllmCudaGetDevice() != device || k.dataType != computeType || v.dataType != computeType ||
+                rawQ.dataType != computeType || rawK.dataType != computeType || keyCache.dataType != storageType || valueCache.dataType != storageType ||
                 k.dims.size() != 3 || k.dims != v.dims || k.dims[0] != heads || k.dims[2] != dim ||
                 rawK.dims != std::vector<int>({1, k.dims[1], heads, dim}) || rawQ.dims.size() != 4 ||
                 rawQ.dims[0] != 1 || rawQ.dims[1] != k.dims[1] || rawQ.dims[2] <= 0 ||
@@ -272,9 +284,9 @@ namespace {
             }
             if (failed) throw std::runtime_error("KVMem: cache unusable after a failed CUDA append");
             try {
-                if (type == DataType::FLOAT16) Run<half>(rawQ, rawK, k, v, keyCache, valueCache);
-                else if (type == DataType::BFLOAT16) Run<__nv_bfloat16>(rawQ, rawK, k, v, keyCache, valueCache);
-                else throw std::invalid_argument("KVMem: only FP16/BF16 KV is supported");
+                if (computeType == DataType::FLOAT16) Run<half>(rawQ, rawK, k, v, keyCache, valueCache);
+                else if (computeType == DataType::BFLOAT16) Run<__nv_bfloat16>(rawQ, rawK, k, v, keyCache, valueCache);
+                else throw std::invalid_argument("KVMem: only FP16/BF16 query activations are supported");
             } catch (...) {
                 failed = true;
                 throw;
@@ -288,15 +300,21 @@ void KvMemAppend(const Data &rawQ, const Data &rawK, const Data &k, const Data &
     if (!keyCache.kvMemConfig || !keyCache.kvMemConfig->enabled || k.dims.size() != 3) {
         throw std::invalid_argument("KVMem: cache is not configured");
     }
+    if (keyCache.kvMemCache != valueCache.kvMemCache) {
+        throw std::invalid_argument("KVMem: key/value cache owners differ");
+    }
     if (!keyCache.kvMemCache) {
         if (!keyCache.pageIndex.empty() || !valueCache.pageIndex.empty()) {
             throw std::invalid_argument("KVMem: cannot attach to an existing KV cache");
         }
-        keyCache.kvMemCache = std::make_shared<CudaKvMemCache>(*keyCache.kvMemConfig, k);
-        valueCache.kvMemCache = keyCache.kvMemCache;
-    }
-    if (keyCache.kvMemCache != valueCache.kvMemCache) {
-        throw std::invalid_argument("KVMem: key/value cache owners differ");
+        if (keyCache.dataType != valueCache.dataType || v.dataType != k.dataType ||
+            rawK.dataType != k.dataType || rawQ.dataType != k.dataType ||
+            (k.dataType != FLOAT16 && k.dataType != BFLOAT16) ||
+            (keyCache.dataType != k.dataType && keyCache.dataType != FP8_E4M3)) {
+            throw std::invalid_argument("KVMem: unsupported activation and KV storage types");
+        }
+        auto owner = std::make_shared<CudaKvMemCache>(*keyCache.kvMemConfig, k, keyCache.dataType);
+        keyCache.kvMemCache = valueCache.kvMemCache = owner;
     }
     keyCache.kvMemCache->Append(rawQ, rawK, k, v, keyCache, valueCache);
 }

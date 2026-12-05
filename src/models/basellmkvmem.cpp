@@ -6,6 +6,11 @@
 #include <stdexcept>
 
 namespace fastllm {
+    static bool SupportsKvMemTypes(DataType compute, DataType storage) {
+        return (compute == FLOAT16 || compute == BFLOAT16) &&
+               (storage == compute || storage == FP8_E4M3);
+    }
+
     void basellm::ConfigureKvMem(const KvMemConfig &config) {
         if (mainLoop != nullptr || autoWarmupRunning.load() || kvMemLocked ||
             GetPagedKVCacheManager(kvCacheId, true) != nullptr) {
@@ -27,8 +32,8 @@ namespace fastllm {
             deviceMap.begin()->first.find(',') != std::string::npos || GetKVCacheInCPU()) {
             throw std::invalid_argument("KVMem currently requires one CUDA device");
         }
-        if ((dataType != DataType::FLOAT16 && dataType != DataType::BFLOAT16) || kvCacheDataType != dataType) {
-            throw std::invalid_argument("KVMem requires matching FP16/BF16 compute and KV dtypes");
+        if (!SupportsKvMemTypes(dataType, kvCacheDataType)) {
+            throw std::invalid_argument("KVMem requires FP16/BF16 compute with matching or FP8 E4M3 KV storage");
         }
         if (head_dim != 128 && head_dim != 256) {
             throw std::invalid_argument("KVMem: current model adapters require head_dim 128 or 256");
@@ -69,7 +74,7 @@ namespace fastllm {
             throw std::invalid_argument("KVMem currently requires one request on one CUDA device");
         }
         ValidateKvMemModel(kvMemConfig);
-        if (maxBatch > 1 || kvCacheDataType != dataType || saveHistoryChat) {
+        if (maxBatch > 1 || !SupportsKvMemTypes(dataType, kvCacheDataType) || saveHistoryChat) {
             throw std::invalid_argument("KVMem configuration changed after setup");
         }
         uint64_t logicalTokens = (((uint64_t)kvMemConfig.maxTokens + GetPageLen() - 1) / GetPageLen()) * GetPageLen();
