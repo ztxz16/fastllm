@@ -5,17 +5,19 @@ namespace {
 static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data &down,
                  Data &inject, Data &up, int groups, DataType mixedType, Data &mixed, Data &injection,
                  const Data *scales, const Data *affine) {
-#ifdef CUDA_NO_TENSOR_CORE
-    return false;
-#else
+    const int arch = FastllmCudaRuntimeArch();
     const auto &devices = normalized.dataDeviceIds;
     if (devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
         (mixedType != FLOAT32 && mixedType != FLOAT16) || groups <= 0 || !DenseOn(normalized, devices) || normalized.dataType != FLOAT32 ||
         !DenseOn(down, devices) || !DenseOn(inject, devices) || !DenseOn(up, devices) ||
         down.dataType != FLOAT16 || inject.dataType != FLOAT16 || up.dataType != FLOAT16 ||
-        down.dims.size() != 2 || FastllmCudaRuntimeArch() < 70) return false;
+        down.dims.size() != 2 || (arch != 60 && arch < 70)) return false;
     const int width = normalized.dims.back(), rank = down.dims[0];
     const uint64_t count = normalized.Count(0) / width;
+#ifdef CUDA_NO_TENSOR_CORE
+    // The legacy single-row projection uses an eight-lane tree.
+    if (arch != 60 || count < 2 || count >= 8) return false;
+#endif
     if (width % groups || down.dims[1] != width || up.dims != std::vector<int>{width,rank} ||
         inject.dims != std::vector<int>{groups,width} ||
         rank > INT_MAX - groups ||
@@ -53,6 +55,10 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
                         "Qwen HC decode mix failed");
         return true;
     }
+#ifdef CUDA_NO_TENSOR_CORE
+    // The legacy prefill GEMMs accumulate into FP32.
+    return false;
+#else
     const int rows = int(count);
     auto allocate = [&](Data &output, DataType type, std::vector<int> shape) {
         AssertInFastLLM(PrepareOutput(output, type, shape, FastllmCudaGetDevice()),
