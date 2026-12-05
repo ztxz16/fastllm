@@ -796,8 +796,16 @@ namespace fastllm {
         // Sampling identity follows request lifetime, independently of KV page
         // growth, graph fallback, or batch compaction/layout invalidation.
         std::unordered_map<const Data *, uint64_t> tpSamplingRequestIds;
-        std::unordered_map<const Data *, int> dpAssignedGroup;
-        std::vector<int> dpAssignedCounts;
+        struct DPAssignment {
+            int group;
+            int64_t tokens;
+        };
+        std::unordered_map<const Data *, DPAssignment> dpAssignments;
+        struct DPGroupLoad {
+            int requests = 0;
+            int64_t tokens = 0;
+        };
+        std::vector<DPGroupLoad> dpGroupLoads;
         uint64_t tpNextRequestId = 0;
         void InvalidateTensorParallelCache(const Data *requestKey = nullptr);
         bool CanReuseTensorParallelServingCache(const TargetBatch *batch, bool checkCapacity = true) const;

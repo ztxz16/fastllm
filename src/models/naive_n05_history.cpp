@@ -78,19 +78,29 @@ void NaiveN05FlashModel::OnResponseContextCreated(ResponseContext *context) {
     // A warm request changes the TP metadata generation both at creation
     // and at restore. Placement must take one turn per anonymous request.
     const int rrPreferred = attentionDP > 1 ? AllocatePrefillGroup(group) : 0;
-    std::vector<int> groupLoad;
+    std::vector<DPGroupLoad> groupLoad;
+    const int64_t reqTokens = std::max<int64_t>(1, context->currentTokens.size());
     int preferred = rrPreferred;
     if (attentionDP > 1 && !IsPDDecode() && context->pdPrefillGroup < 0) {
-        std::lock_guard<std::mutex> guard(tpRequestMutex);
-        if ((int)dpAssignedCounts.size() != attentionDP) dpAssignedCounts.assign(attentionDP, 0);
-        groupLoad = dpAssignedCounts;
-        int bestLoad = groupLoad[rrPreferred];
+        {
+            std::lock_guard<std::mutex> guard(tpRequestMutex);
+            groupLoad = dpGroupLoads;
+        }
+        groupLoad.resize(attentionDP);
+        int64_t totalCounts = 0, totalTokens = 0;
+        for (const auto &load : groupLoad) {
+            totalCounts += load.requests;
+            totalTokens += load.tokens;
+        }
+        // Among ranks with equally many requests, pair long prompts with lighter ranks.
+        const bool preferLight = totalCounts == 0 || reqTokens * totalCounts >= totalTokens;
         for (int off = 1; off < attentionDP; ++off) {
             const int g = (rrPreferred + off) % attentionDP;
-            if (groupLoad[g] < bestLoad) {
-                bestLoad = groupLoad[g];
+            const bool betterTokens = preferLight ? groupLoad[g].tokens < groupLoad[preferred].tokens
+                                                  : groupLoad[g].tokens > groupLoad[preferred].tokens;
+            if (groupLoad[g].requests < groupLoad[preferred].requests ||
+                (groupLoad[g].requests == groupLoad[preferred].requests && betterTokens))
                 preferred = g;
-            }
         }
     }
     if (saveHistoryChat && context->multimodalInput.empty()) {
@@ -108,8 +118,8 @@ void NaiveN05FlashModel::OnResponseContextCreated(ResponseContext *context) {
             }
             if (entry->length == best) {
                 if (!groupLoad.empty() && group >= 0) {
-                    if (groupLoad[candidate] > groupLoad[group]) continue;
-                    if (groupLoad[candidate] == groupLoad[group] && candidate != preferred) continue;
+                    if (groupLoad[candidate].requests > groupLoad[group].requests) continue;
+                    if (groupLoad[candidate].requests == groupLoad[group].requests && candidate != preferred) continue;
                 } else if (candidate != preferred) {
                     continue;
                 }
@@ -141,20 +151,22 @@ void NaiveN05FlashModel::OnResponseContextCreated(ResponseContext *context) {
         const auto *key = &context->pastKeyValues.front().first;
         tpRequestIds[key] = tpSamplingRequestIds[key] = ++tpNextRequestId;
         if (attentionDP > 1 && !IsPDDecode()) {
-            if ((int)dpAssignedCounts.size() != attentionDP) dpAssignedCounts.assign(attentionDP, 0);
+            dpGroupLoads.resize(attentionDP);
             int actualGroup = chosenGroup;
             if (!key->dataDeviceIds.empty()) {
                 auto it = std::find(tpDevices.begin(), tpDevices.end(), key->dataDeviceIds.front());
                 if (it != tpDevices.end()) actualGroup = int(it - tpDevices.begin()) / AttentionTPSize();
             }
             if (actualGroup >= 0 && actualGroup < attentionDP) {
-                auto [it, inserted] = dpAssignedGroup.emplace(key, actualGroup);
-                if (inserted) ++dpAssignedCounts[actualGroup];
-                else if (it->second != actualGroup) {
-                    if (dpAssignedCounts[it->second] > 0) --dpAssignedCounts[it->second];
-                    it->second = actualGroup;
-                    ++dpAssignedCounts[actualGroup];
+                auto [it, inserted] = dpAssignments.try_emplace(key, DPAssignment{actualGroup, reqTokens});
+                if (!inserted) {
+                    const auto &old = it->second;
+                    --dpGroupLoads[old.group].requests;
+                    dpGroupLoads[old.group].tokens -= old.tokens;
+                    it->second = {actualGroup, reqTokens};
                 }
+                ++dpGroupLoads[actualGroup].requests;
+                dpGroupLoads[actualGroup].tokens += reqTokens;
             }
         }
     }
@@ -192,11 +204,12 @@ void NaiveN05FlashModel::OnResponseContextRemoved(ResponseContext *context) {
         tpRequestIds.erase(key);
         tpSamplingRequestIds.erase(key);
         if (key) {
-            auto it = dpAssignedGroup.find(key);
-            if (it != dpAssignedGroup.end()) {
-                if (it->second >= 0 && it->second < (int)dpAssignedCounts.size() && dpAssignedCounts[it->second] > 0)
-                    --dpAssignedCounts[it->second];
-                dpAssignedGroup.erase(it);
+            auto it = dpAssignments.find(key);
+            if (it != dpAssignments.end()) {
+                const auto &assignment = it->second;
+                --dpGroupLoads[assignment.group].requests;
+                dpGroupLoads[assignment.group].tokens -= assignment.tokens;
+                dpAssignments.erase(it);
             }
         }
     }

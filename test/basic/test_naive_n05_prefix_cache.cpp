@@ -106,6 +106,33 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
         Require(history.Take(0) == a0 && history.Take(1) >= 0, "checkpoint returned to wrong owner");
     }
 
+    static void RequestPlacement() {
+        NaiveN05PrefixCacheTestAccess model(2);
+        model.SetSaveHistoryChat(false);
+        model.attentionDP = 2;
+        model.tpDevices = {0, 1};
+        auto request = [&](ResponseContext &ctx, int tokens, int affinity) {
+            ctx.currentTokens.resize(tokens);
+            ctx.pdPrefillGroup = affinity;
+            ctx.pastKeyValues.resize(2);
+            // An empty descriptor exercises placement without allocating device KV.
+            auto &key = ctx.pastKeyValues.front().first;
+            key.multiDeviceData = true;
+            model.OnResponseContextCreated(&ctx);
+            return model.dpAssignments.at(&key).group;
+        };
+        ResponseContext heavy, light, next;
+        Require(request(heavy, 1000, 0) == 0 && request(light, 10, 1) == 1, "lost explicit DP affinity");
+        Require(request(next, 800, -1) == 1, "long request missed the lighter group");
+        model.OnResponseContextRemoved(&next);
+        Require(request(next, 3, -1) == 0, "short request missed the heavier group");
+        Require(request(next, 30, 1) == 1 && model.dpGroupLoads[0].tokens == 1000 &&
+                model.dpGroupLoads[1].tokens == 40, "reassignment double counted the request");
+        for (auto *ctx : {&heavy, &light, &next}) model.OnResponseContextRemoved(ctx);
+        for (const auto &group : model.dpGroupLoads)
+            Require(group.requests == 0 && group.tokens == 0, "retirement leaked DP load");
+    }
+
     static void FinishBeforeDrain() {
         NaiveN05PrefixCacheTestAccess model(4);
         auto c = model.Request(0);
@@ -580,6 +607,7 @@ struct NaiveN05PrefixCacheTestAccess : NaiveN05FlashModel {
 
 int main() {
     try {
+        fastllm::NaiveN05PrefixCacheTestAccess::RequestPlacement();
         fastllm::NaiveN05PrefixCacheTestAccess::WindowOwnership();
         fastllm::NaiveN05PrefixCacheTestAccess::FinishBeforeDrain();
         fastllm::NaiveN05PrefixCacheTestAccess::BudgetPreviewOwnership();
