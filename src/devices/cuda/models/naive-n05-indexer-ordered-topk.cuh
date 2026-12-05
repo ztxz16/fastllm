@@ -723,7 +723,14 @@ constexpr int kMetaCutoff = 40;
 constexpr int kMetaHigher = 41;
 constexpr int kMetaBoundary = 42;
 constexpr int kMetaMaximum = 43;
-constexpr int kMetaWords = kMetaMaximum + 1;
+constexpr int kMetaCandidateCount = kMetaMaximum + 1;
+constexpr int kMetaWords = kMetaCandidateCount + 1;
+// Once the cutoff is known, candidates + split histograms form a contiguous
+// 24576-word refine buffer (12288 score/position pairs) without growing Workspace.
+constexpr int kRefineBaseWords = int(sizeof(naive_topk::Candidates) / sizeof(int));
+constexpr int kRefineCapacity = (kRefineBaseWords + kMetaBase) / 2;
+static_assert(offsetof(naive_topk::Workspace, partials) == sizeof(naive_topk::Candidates),
+              "Multi-CTA refine buffer requires contiguous Workspace::candidates and Workspace::partials");
 static_assert(kMetaBase + kMetaWords <= int(sizeof(naive_topk::Workspace::partials) / sizeof(int)),
               "Multi-CTA OrderedTopK metadata must fit in Workspace::partials");
 
@@ -766,7 +773,7 @@ void OrderedTopKMultiHist(const __grid_constant__ BatchT batch, int maxSplits) {
     if (!t) row.workspace->partials[kMetaBase + kMetaSplitMax + split] = static_cast<int>(maximum);
 }
 
-template <class BatchT>
+template <class BatchT, bool SortHigher = true>
 __global__ __launch_bounds__(Threads)
 void OrderedTopKMultiCutoff(const __grid_constant__ BatchT batch, int maxSplits) {
     const Row row = TopKRow(batch, blockIdx.x);
@@ -778,15 +785,29 @@ void OrderedTopKMultiCutoff(const __grid_constant__ BatchT batch, int maxSplits)
     constexpr int Items = Buckets / Threads;
     using Scan = cub::BlockScan<unsigned, Threads>;
     __shared__ typename Scan::TempStorage scan;
-    __shared__ unsigned hist[Buckets];
-    __shared__ int sCutoff, sBoundary;
+    __shared__ __align__(16) unsigned hist[Buckets];
+    __shared__ int sCutoff, sBoundary, sMaxBucket;
+    __shared__ unsigned sMaximum;
     __shared__ int sAbove[kMaxSplits], sBound[kMaxSplits];
 
     const auto *partials = reinterpret_cast<const unsigned *>(row.workspace->partials);
-    for (int i = t; i < Buckets; i += Threads) {
-        unsigned sum = 0;
-        for (int s = 0; s < activeSplits; ++s) sum += partials[s * kHistStride + i];
-        hist[i] = sum;
+    if ((reinterpret_cast<uintptr_t>(partials) & 15) == 0) {
+        const auto *partials4 = reinterpret_cast<const uint4 *>(partials);
+        auto *hist4 = reinterpret_cast<uint4 *>(hist);
+        for (int i = t; i < Buckets / 4; i += Threads) {
+            uint4 sum = make_uint4(0u, 0u, 0u, 0u);
+            for (int s = 0; s < activeSplits; ++s) {
+                const uint4 v = partials4[s * (kHistStride / 4) + i];
+                sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+            }
+            hist4[i] = sum;
+        }
+    } else {
+        for (int i = t; i < Buckets; i += Threads) {
+            unsigned sum = 0;
+            for (int s = 0; s < activeSplits; ++s) sum += partials[s * kHistStride + i];
+            hist[i] = sum;
+        }
     }
     __syncthreads();
 
@@ -805,6 +826,7 @@ void OrderedTopKMultiCutoff(const __grid_constant__ BatchT batch, int maxSplits)
             meta[kMetaCutoff] = cut;
             meta[kMetaHigher] = int(before[j]);
             meta[kMetaBoundary] = int(counts[j]);
+            if constexpr (!SortHigher) meta[kMetaCandidateCount] = int(before[j] + counts[j]);
         }
     }
     if (!t) {
@@ -812,19 +834,26 @@ void OrderedTopKMultiCutoff(const __grid_constant__ BatchT batch, int maxSplits)
         for (int s = 0; s < activeSplits; ++s)
             maximum = max(maximum, static_cast<unsigned>(meta[kMetaSplitMax + s]));
         meta[kMetaMaximum] = static_cast<int>(maximum);
+        sMaximum = maximum;
+        sMaxBucket = Bucket(maximum);
     }
     __syncthreads();
 
+    const int cut = sCutoff;
+    const unsigned low = LowerBound(cut);
+    const unsigned rawLast = cut == Buckets - 1 ? ~0u : LowerBound(cut + 1) - 1;
+    const unsigned last = min(rawLast, sMaximum);
+    const bool exactTie = (!SortHigher) && sBoundary > kTopK && (low == last);
+
     // Compute exact per-split above/boundary prefix offsets in parallel (1 warp per split).
-    // This lets OrderedTopKMultiCompact write directly to ws->candidates in final sorted-split
-    // order with zero SMEM candidate staging, zero global atomics, empty-split skip, and early exit.
-    if (sBoundary <= kTopK) {
+    // Bound the above scan by Bucket(maximum): all higher buckets are guaranteed empty.
+    if (sBoundary <= kTopK || (!SortHigher && (meta[kMetaCandidateCount] <= kRefineCapacity || exactTie))) {
         const int w = t >> 5, lane = t & 31;
-        const int cut = sCutoff;
+        const int maxBucket = sMaxBucket;
         if (w < activeSplits) {
             const unsigned *p = partials + w * kHistStride;
             unsigned localAbove = 0;
-            for (int b = cut + 1 + lane; b < Buckets; b += 32) localAbove += p[b];
+            for (int b = cut + 1 + lane; b <= maxBucket; b += 32) localAbove += p[b];
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1) localAbove += __shfl_down_sync(0xffffffffu, localAbove, d);
             if (!lane) {
@@ -847,8 +876,8 @@ void OrderedTopKMultiCutoff(const __grid_constant__ BatchT batch, int maxSplits)
     }
 }
 
-template <class BatchT>
-__global__ __launch_bounds__(Threads, 6)
+template <class BatchT, bool SortHigher = true>
+__global__ __launch_bounds__(Threads, SortHigher ? 6 : 1)
 void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits) {
     const Row row = TopKRow(batch, blockIdx.y);
     const int n = row.Count();
@@ -858,15 +887,23 @@ void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits
     if (split >= activeSplits) return;
     const auto *meta = row.workspace->partials + kMetaBase;
     const int boundary = meta[kMetaBoundary];
-    if (boundary > kTopK) return;
+    const int cutoff = meta[kMetaCutoff];
+    const unsigned low = LowerBound(cutoff);
+    const unsigned rawLast = cutoff == Buckets - 1 ? ~0u : LowerBound(cutoff + 1) - 1;
+    const unsigned maximum = static_cast<unsigned>(meta[kMetaMaximum]);
+    const unsigned last = min(rawLast, maximum);
+    const bool exactTie = (!SortHigher) && boundary > kTopK && (low == last);
+    if (boundary > kTopK && (SortHigher || (!exactTie && meta[kMetaCandidateCount] > kRefineCapacity))) return;
     const int myAbove = meta[kMetaAboveCount + split];
     const int myBound = meta[kMetaBoundCount + split];
     if ((myAbove | myBound) == 0) return;
 
-    const int cutoff = meta[kMetaCutoff];
+    const int higher = meta[kMetaHigher];
+    const int keep = min(n, kTopK) - higher;
     const int aBase = meta[kMetaAboveBase + split];
     const int bBase = meta[kMetaBoundBase + split];
-    const unsigned target = (unsigned(myAbove) << 16) | unsigned(myBound);
+    if (exactTie && myAbove == 0 && bBase >= keep) return;
+    const int boundTarget = exactTie ? max(0, min(myBound, keep - bBase)) : myBound;
 
     const int t = threadIdx.x, w = t >> 5, lane = t & 31;
     __shared__ unsigned sWarpTot[Threads / 32];
@@ -874,11 +911,37 @@ void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits
     int begin, end;
     SplitRange(n, activeSplits, split, begin, end);
     const bool aligned = (reinterpret_cast<uintptr_t>(row.scores) & 15) == 0;
-    const unsigned low = LowerBound(cutoff);
-    const unsigned last = cutoff == Buckets - 1 ? ~0u : LowerBound(cutoff + 1) - 1;
     auto &gCand = row.workspace->candidates;
+    auto *refineKeys = reinterpret_cast<unsigned *>(row.workspace);
+    auto *refinePos = reinterpret_cast<int *>(row.workspace) + kRefineCapacity;
 
-    unsigned offset = 0;
+    int aboveOff = 0, boundOff = 0;
+    auto writeCandidate = [&](unsigned localCur, bool above, unsigned key, int position) {
+        const int aboveIndex = aBase + aboveOff + int(localCur >> 16);
+        const int boundIndex = bBase + boundOff + int(localCur & 0xffffu);
+        if constexpr (!SortHigher) {
+            if (exactTie) {
+                if (above) row.indices[aboveIndex] = position;
+                else if (boundIndex < keep) row.indices[higher + boundIndex] = position;
+                return;
+            }
+            if (boundary > kTopK) {
+                // Gather in original token order. Refining this smaller row must preserve every tie.
+                const int i = aboveIndex + boundIndex;
+                refineKeys[i] = key;
+                refinePos[i] = position;
+                return;
+            }
+            if (above) {
+                row.indices[aboveIndex] = position;
+                return;
+            }
+        }
+        const int i = above ? aboveIndex : kTopK + boundIndex;
+        gCand.keys[i] = key - (above ? rawLast + 1 : low);
+        gCand.positions[i] = position;
+    };
+
     constexpr int tileSize = Threads * 8;
     const int alignedEnd = aligned ? begin + (end - begin) / tileSize * tileSize : begin;
     auto compactTile = [&](int tile, auto full) {
@@ -897,8 +960,8 @@ void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits
         if (mx >= low) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                if ((full || p0 + j < end) && k0[j] >= low) c0 += (k0[j] > last) ? (1u << 16) : 1u;
-                if ((full || p1 + j < end) && k1[j] >= low) c1 += (k1[j] > last) ? (1u << 16) : 1u;
+                if ((full || p0 + j < end) && k0[j] >= low) c0 += (k0[j] > rawLast) ? (1u << 16) : 1u;
+                if ((full || p1 + j < end) && k1[j] >= low) c1 += (k1[j] > rawLast) ? (1u << 16) : 1u;
             }
         }
         unsigned s0 = c0, s1 = c1;
@@ -912,7 +975,7 @@ void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits
         const unsigned warpTot = tot0 + __shfl_sync(0xffffffffu, s1, 31);
         if (lane == 31) sWarpTot[w] = warpTot;
         __syncthreads();
-        unsigned warpBase = offset;
+        unsigned warpBase = 0;
         unsigned tileTotal = 0;
 #pragma unroll
         for (int k = 0; k < Threads / 32; ++k) {
@@ -920,16 +983,13 @@ void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits
             if (k < w) warpBase += wt;
             tileTotal += wt;
         }
-        offset += tileTotal;
         if (c0) {
             unsigned cur0 = warpBase + (s0 - c0);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 if ((full || p0 + j < end) && k0[j] >= low) {
-                    const bool ab = k0[j] > last;
-                    const int dest = ab ? (aBase + int(cur0 >> 16)) : (kTopK + bBase + int(cur0 & 0xffffu));
-                    gCand.keys[dest] = k0[j] - (ab ? last + 1 : low);
-                    gCand.positions[dest] = p0 + j;
+                    const bool ab = k0[j] > rawLast;
+                    writeCandidate(cur0, ab, k0[j], p0 + j);
                     cur0 += ab ? (1u << 16) : 1u;
                 }
             }
@@ -939,33 +999,56 @@ void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 if ((full || p1 + j < end) && k1[j] >= low) {
-                    const bool ab = k1[j] > last;
-                    const int dest = ab ? (aBase + int(cur1 >> 16)) : (kTopK + bBase + int(cur1 & 0xffffu));
-                    gCand.keys[dest] = k1[j] - (ab ? last + 1 : low);
-                    gCand.positions[dest] = p1 + j;
+                    const bool ab = k1[j] > rawLast;
+                    writeCandidate(cur1, ab, k1[j], p1 + j);
                     cur1 += ab ? (1u << 16) : 1u;
                 }
             }
         }
+        aboveOff += int(tileTotal >> 16);
+        boundOff += int(tileTotal & 0xffffu);
     };
     for (int tile = begin; tile < alignedEnd; tile += tileSize) {
         compactTile(tile, std::true_type{});
-        if (offset == target) return;
+        if (aboveOff == myAbove && boundOff >= boundTarget) return;
     }
     for (int tile = alignedEnd; tile < end; tile += tileSize) {
         compactTile(tile, std::false_type{});
-        if (offset == target) return;
+        if (aboveOff == myAbove && boundOff >= boundTarget) return;
     }
 }
 
-template <class BatchT>
+template <class BatchT, bool SortHigher = true>
 __global__ __launch_bounds__(Threads)
 void OrderedTopKMultiSort(const __grid_constant__ BatchT batch) {
     const Row row = TopKRow(batch, blockIdx.x);
     const int n = row.Count();
     const auto *meta = row.workspace->partials + kMetaBase;
     if (n <= kSingleCtaMax || meta[kMetaBoundary] > kTopK) {
-        OrderedTopKRow<true>(row);
+        if constexpr (!SortHigher) {
+            if (n > kSingleCtaMax) {
+                const int cut = meta[kMetaCutoff];
+                const unsigned low = LowerBound(cut);
+                const unsigned rawLast = cut == Buckets - 1 ? ~0u : LowerBound(cut + 1) - 1;
+                const unsigned last = min(rawLast, static_cast<unsigned>(meta[kMetaMaximum]));
+                if (low == last) {
+                    const int top = min(n, kTopK);
+                    for (int i = top + threadIdx.x; i < kTopK; i += Threads) row.indices[i] = -1;
+                    return;
+                }
+                if (meta[kMetaCandidateCount] <= kRefineCapacity) {
+                    Row compact = row;
+                    compact.live = meta + kMetaCandidateCount;
+                    compact.scores = reinterpret_cast<unsigned *>(row.workspace);
+                    OrderedTopKRow<false>(compact);
+                    __syncthreads();
+                    const int *positions = reinterpret_cast<const int *>(row.workspace) + kRefineCapacity;
+                    for (int i = threadIdx.x; i < kTopK; i += Threads) row.indices[i] = positions[row.indices[i]];
+                    return;
+                }
+            }
+        }
+        OrderedTopKRow<SortHigher>(row);
         return;
     }
     const int t = threadIdx.x;
@@ -981,9 +1064,11 @@ void OrderedTopKMultiSort(const __grid_constant__ BatchT batch) {
 
     // ws->candidates is already compacted in exact ascending position order across all splits.
     const auto &gCand = row.workspace->candidates;
-    for (int i = t; i < higher; i += Threads) {
-        candidates.keys[i] = gCand.keys[i];
-        candidates.positions[i] = gCand.positions[i];
+    if constexpr (SortHigher) {
+        for (int i = t; i < higher; i += Threads) {
+            candidates.keys[i] = gCand.keys[i];
+            candidates.positions[i] = gCand.positions[i];
+        }
     }
     for (int i = t; i < boundary; i += Threads) {
         candidates.keys[kTopK + i] = gCand.keys[kTopK + i];
@@ -993,8 +1078,10 @@ void OrderedTopKMultiSort(const __grid_constant__ BatchT batch) {
 
     const unsigned low = LowerBound(cutoff);
     const unsigned last = cutoff == Buckets - 1 ? ~0u : LowerBound(cutoff + 1) - 1;
-    if (higher) WriteSortedRun(candidates, 0, higher, higher, max(1, 32 - __clz(maximum - (last + 1))), sort, row.indices);
-    __syncthreads();
+    if constexpr (SortHigher) {
+        if (higher) WriteSortedRun(candidates, 0, higher, higher, max(1, 32 - __clz(maximum - (last + 1))), sort, row.indices);
+        __syncthreads();
+    }
     const int bits = max(1, 32 - __clz(min(last, maximum) - low));
     const int keep = top - higher;
     int *output = row.indices + higher;
@@ -1310,4 +1397,532 @@ void OrderedTopKMultiSortParallel(const __grid_constant__ BatchT batch) {
             writeDirect(kTopK, boundary, keep, max(1, 32 - __clz(min(last, maximum) - low)), row.indices + higher);
     }
 }
+
+// Rank blocks by their maximum, then select individual keys from the winning
+// blocks. Equal maxima retain block order so ties at the token cutoff stay stable.
+template <int HThreads>
+__device__ __forceinline__ unsigned HierFastPrefix(unsigned c, unsigned *sWarpTot, unsigned &tileTot) {
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    unsigned s = c;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const unsigned u = __shfl_up_sync(0xffffffffu, s, d);
+        if (lane >= d) s += u;
+    }
+    if (lane == 31) sWarpTot[w] = s;
+    __syncthreads();
+    unsigned wBase = 0, tot = 0;
+#pragma unroll
+    for (int k = 0; k < HThreads / 32; ++k) {
+        const unsigned wt = sWarpTot[k];
+        if (k < w) wBase += wt;
+        tot += wt;
+    }
+    tileTot = tot;
+    return wBase + (s - c);
+}
+
+template <int HThreads, bool BoundOnly>
+__noinline__ __device__ void HierRefineArrayCold(const unsigned *m, int M, int top, int limit,
+        unsigned &outLow, unsigned &outLast, int &outHigher, int &outBoundary,
+        unsigned *hist, typename cub::BlockScan<unsigned, HThreads>::TempStorage &scan,
+        int &sCutoff, int &sHigher, int &sBoundary) {
+    const int t = threadIdx.x;
+    constexpr int HistItems = Buckets / HThreads;
+    const bool aligned = (reinterpret_cast<uintptr_t>(m) & 15) == 0;
+    while ((BoundOnly ? outBoundary : (outHigher + outBoundary)) > limit && outLast > outLow) {
+        const unsigned span = outLast - outLow;
+        const int spanBits = 32 - __clz(span);
+        const int shift = spanBits > 11 ? spanBits - 11 : 0;
+        for (int i = t; i < Buckets; i += HThreads) hist[i] = 0;
+        __syncthreads();
+        for (int base = 0; base < M; base += HThreads * 4) {
+            const int first = base + t * 4;
+            const uint4 v = LoadFour(m, first, M, aligned);
+            const unsigned keys[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                if (first + j < M && keys[j] >= outLow && keys[j] <= outLast)
+                    atomicAdd(hist + int((keys[j] - outLow) >> shift), 1u);
+        }
+        __syncthreads();
+        const int need = top - outHigher;
+        unsigned counts[HistItems], before[HistItems];
+#pragma unroll
+        for (int j = 0; j < HistItems; ++j) counts[j] = hist[Buckets - 1 - (t * HistItems + j)];
+        cub::BlockScan<unsigned, HThreads>(scan).ExclusiveSum(counts, before);
+#pragma unroll
+        for (int j = 0; j < HistItems; ++j) {
+            if (before[j] < unsigned(need) && before[j] + counts[j] >= unsigned(need)) {
+                sCutoff = Buckets - 1 - (t * HistItems + j);
+                sHigher = int(before[j]);
+                sBoundary = int(counts[j]);
+            }
+        }
+        __syncthreads();
+        outHigher += sHigher;
+        outBoundary = sBoundary;
+        const unsigned newLow = outLow + (unsigned(sCutoff) << shift);
+        const unsigned bucketSpan = (1u << shift) - 1u;
+        const unsigned newLast = (newLow > ~bucketSpan) ? ~0u : min(outLast, newLow + bucketSpan);
+        outLow = newLow;
+        outLast = newLast;
+    }
+}
+
+template <int BlockSize, int HThreads>
+__noinline__ __device__ void HierRefineWinCold(const unsigned *scores, int n, bool sAligned,
+        const int *sWinBlocks, int numWin, int top,
+        unsigned &outLow, unsigned &outLast, int &outHigher, int &outBoundary,
+        unsigned *hist, typename cub::BlockScan<unsigned, HThreads>::TempStorage &scan,
+        int &sCutoff, int &sHigher, int &sBoundary) {
+    const int t = threadIdx.x;
+    constexpr int HistItems = Buckets / HThreads;
+    constexpr int QuadsPerBlk = BlockSize / 4;
+    constexpr int BlksPerIter = HThreads / QuadsPerBlk;
+    const int blkInIter = t / QuadsPerBlk, quadInBlk = t & (QuadsPerBlk - 1);
+    while (outBoundary > kTopK && outLast > outLow) {
+        const unsigned span = outLast - outLow;
+        const int spanBits = 32 - __clz(span);
+        const int shift = spanBits > 11 ? spanBits - 11 : 0;
+        for (int i = t; i < Buckets; i += HThreads) hist[i] = 0;
+        __syncthreads();
+        for (int base = 0; base < numWin; base += BlksPerIter) {
+            const int wi = base + blkInIter;
+            if (wi < numWin) {
+                const int bId = sWinBlocks[wi];
+                const int tokBase = bId * BlockSize + quadInBlk * 4;
+                const uint4 v = (sAligned && tokBase + 3 < n)
+                    ? *reinterpret_cast<const uint4 *>(scores + tokBase)
+                    : LoadFour(scores, tokBase, n, sAligned);
+                const unsigned keys[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    if (tokBase + j < n && keys[j] >= outLow && keys[j] <= outLast)
+                        atomicAdd(hist + int((keys[j] - outLow) >> shift), 1u);
+            }
+        }
+        __syncthreads();
+        const int need = top - outHigher;
+        unsigned counts[HistItems], before[HistItems];
+#pragma unroll
+        for (int j = 0; j < HistItems; ++j) counts[j] = hist[Buckets - 1 - (t * HistItems + j)];
+        cub::BlockScan<unsigned, HThreads>(scan).ExclusiveSum(counts, before);
+#pragma unroll
+        for (int j = 0; j < HistItems; ++j) {
+            if (before[j] < unsigned(need) && before[j] + counts[j] >= unsigned(need)) {
+                sCutoff = Buckets - 1 - (t * HistItems + j);
+                sHigher = int(before[j]);
+                sBoundary = int(counts[j]);
+            }
+        }
+        __syncthreads();
+        outHigher += sHigher;
+        outBoundary = sBoundary;
+        const unsigned newLow = outLow + (unsigned(sCutoff) << shift);
+        const unsigned bucketSpan = (1u << shift) - 1u;
+        const unsigned newLast = (newLow > ~bucketSpan) ? ~0u : min(outLast, newLow + bucketSpan);
+        outLow = newLow;
+        outLast = newLast;
+    }
+}
+
+template <int HThreads>
+__forceinline__ __device__ void WriteHierBoundary(const unsigned *bKeys, const int *bPos,
+        int boundary, int keep, unsigned span, int *output,
+        typename cub::BlockRadixSort<unsigned, HThreads, kTopK / HThreads, int>::TempStorage &radix) {
+    const int t = threadIdx.x;
+    constexpr int Items = kTopK / HThreads;
+    unsigned keys[Items]; int pos[Items];
+    const int bits = span ? (32 - __clz(span)) : 1;
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        const int idx = t * Items + j;
+        keys[j] = idx < boundary ? bKeys[idx] : 0u;
+        pos[j] = idx < boundary ? bPos[idx] : -1;
+    }
+    cub::BlockRadixSort<unsigned, HThreads, Items, int>(radix).SortDescending(keys, pos, 0, bits);
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        const int idx = t * Items + j;
+        if (idx < keep) output[idx] = pos[j];
+    }
+}
+
+template <int HThreads>
+__noinline__ __device__ void HierDirectTopKRow(const Row &row, unsigned *hist, unsigned *bKeys, int *bPos,
+        typename cub::BlockScan<unsigned, HThreads>::TempStorage &scan,
+        typename cub::BlockRadixSort<unsigned, HThreads, kTopK / HThreads, int>::TempStorage &radix,
+        unsigned *warpMax, unsigned *sWarpTot, unsigned &sMax, int &sCutoff, int &sHigher, int &sBoundary) {
+    const int n = row.Count(), t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (n <= kTopK) {
+        for (int i = t; i < kTopK; i += HThreads) row.indices[i] = i < n ? i : -1;
+        return;
+    }
+    for (int i = t; i < Buckets; i += HThreads) hist[i] = 0;
+    __syncthreads();
+    const bool aligned = (reinterpret_cast<uintptr_t>(row.scores) & 15) == 0;
+    unsigned localMax = 0;
+    const int fullEnd = aligned ? (n & ~(HThreads * 4 - 1)) : 0;
+    for (int base = 0; base < fullEnd; base += HThreads * 4) {
+        const uint4 v = *reinterpret_cast<const uint4 *>(row.scores + base + t * 4);
+        localMax = max(localMax, max(max(v.x, v.y), max(v.z, v.w)));
+        HistAdd4(hist, Bucket(v.x), Bucket(v.y), Bucket(v.z), Bucket(v.w));
+    }
+    for (int base = fullEnd; base < n; base += HThreads * 4) {
+        const int first = base + t * 4;
+        const uint4 v = LoadFour(row.scores, first, n, aligned);
+        const unsigned keys[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (first + j < n) {
+            atomicAdd(hist + Bucket(keys[j]), 1u);
+            localMax = max(localMax, keys[j]);
+        }
+    }
+    localMax = naive_topk::WarpMax(localMax);
+    if (!lane) warpMax[warp] = localMax;
+    __syncthreads();
+    if (!t) {
+        unsigned mx = 0;
+#pragma unroll
+        for (int w = 0; w < HThreads / 32; ++w) mx = max(mx, warpMax[w]);
+        sMax = mx;
+    }
+    constexpr int HistItems = Buckets / HThreads;
+    unsigned counts[HistItems], before[HistItems];
+#pragma unroll
+    for (int j = 0; j < HistItems; ++j) counts[j] = hist[Buckets - 1 - (t * HistItems + j)];
+    cub::BlockScan<unsigned, HThreads>(scan).ExclusiveSum(counts, before);
+#pragma unroll
+    for (int j = 0; j < HistItems; ++j) {
+        if (before[j] < unsigned(kTopK) && before[j] + counts[j] >= unsigned(kTopK)) {
+            sCutoff = Buckets - 1 - (t * HistItems + j);
+            sHigher = int(before[j]);
+            sBoundary = int(counts[j]);
+        }
+    }
+    __syncthreads();
+    unsigned low = LowerBound(sCutoff);
+    unsigned last = sCutoff == Buckets - 1 ? ~0u : LowerBound(sCutoff + 1) - 1;
+    if (last > sMax) last = sMax;
+    int higher = sHigher, boundary = sBoundary;
+    if (boundary > kTopK && last > low) {
+        HierRefineArrayCold<HThreads, true>(row.scores, n, kTopK, kTopK, low, last, higher, boundary,
+                                            hist, scan, sCutoff, sHigher, sBoundary);
+    }
+    const int keep = kTopK - higher;
+    const bool exactTie = (low == last);
+    int aOff = 0, bOff = 0;
+    for (int base = 0; base < n; base += HThreads * 4) {
+        const int first = base + t * 4;
+        const uint4 v = (aligned && first + 3 < n)
+            ? *reinterpret_cast<const uint4 *>(row.scores + first)
+            : LoadFour(row.scores, first, n, aligned);
+        const unsigned k[4] = {v.x, v.y, v.z, v.w};
+        unsigned c = 0; bool tk[4], ab[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            tk[j] = first + j < n && k[j] >= low;
+            ab[j] = tk[j] && k[j] > last;
+            c += ab[j] ? (1u << 16) : unsigned(tk[j]);
+        }
+        if (__syncthreads_or(c)) {
+            unsigned tileTot = 0;
+            unsigned cur = HierFastPrefix<HThreads>(c, sWarpTot, tileTot);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) if (tk[j]) {
+                const int ai = aOff + int(cur >> 16);
+                const int bi = bOff + int(cur & 0xffffu);
+                if (ab[j]) row.indices[ai] = first + j;
+                else if (exactTie) { if (bi < keep) row.indices[higher + bi] = first + j; }
+                else { bKeys[bi] = k[j] - low; bPos[bi] = first + j; }
+                cur += ab[j] ? (1u << 16) : 1u;
+            }
+            aOff += int(tileTot >> 16);
+            bOff += int(tileTot & 0xffffu);
+            if (aOff == higher && bOff >= (exactTie ? keep : boundary)) break;
+        }
+    }
+    __syncthreads();
+    if (!exactTie && keep > 0) {
+        WriteHierBoundary<HThreads>(bKeys, bPos, boundary, keep, last - low, row.indices + higher, radix);
+    }
+}
+
+template <int HThreads, int MaxWinBlocks>
+struct HierFastSmem {
+    unsigned bKeys[kTopK];
+    int bPos[kTopK];
+    int winBlocks[MaxWinBlocks];
+    union {
+        unsigned hist[Buckets];
+        typename cub::BlockRadixSort<unsigned, HThreads, kTopK / HThreads, int>::TempStorage radix;
+    };
+    typename cub::BlockScan<unsigned, HThreads>::TempStorage scan;
+};
+
+template <int BlockSize = 8, int HThreads = 256, int MaxWinBlocks = 3072>
+constexpr size_t HierBlockSmemBytes() {
+    return sizeof(HierFastSmem<HThreads, MaxWinBlocks>);
+}
+
+template <int BlockSize = 8, int HThreads = 256, int MaxWinBlocks = 3072, class BatchT = naive_indexer_batch::LocalTopKBatch>
+__global__ __launch_bounds__(HThreads, HThreads <= 256 ? 4 : 2)
+void HierBlockTopK(const __grid_constant__ BatchT batch, const unsigned *tileMaxBase, int tileStride) {
+    const int r = blockIdx.x;
+    const auto row = naive_indexer_batch::TopKRow(batch, r);
+    const int n = row.Count();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    extern __shared__ __align__(16) unsigned char smemRaw[];
+    auto &sm = *reinterpret_cast<HierFastSmem<HThreads, MaxWinBlocks> *>(smemRaw);
+    __shared__ unsigned warpMax[HThreads / 32], sWarpTot[HThreads / 32];
+    __shared__ unsigned sMax;
+    __shared__ int sCutoff, sHigher, sBoundary;
+
+    if (n <= kTopK * BlockSize) {
+        HierDirectTopKRow<HThreads>(row, sm.hist, sm.bKeys, sm.bPos, sm.scan, sm.radix,
+                                    warpMax, sWarpTot, sMax, sCutoff, sHigher, sBoundary);
+        return;
+    }
+    const int M = (n + BlockSize - 1) / BlockSize;
+    const unsigned *m = tileMaxBase + size_t(r) * tileStride;
+    unsigned *hist = sm.hist;
+    int *sWinBlocks = sm.winBlocks;
+    constexpr int HistItems = Buckets / HThreads;
+
+    // PHASE 1: Histogram over M block maxima -> ascending superset of <= MaxWinBlocks blocks (zero sorting).
+    for (int i = t; i < Buckets; i += HThreads) hist[i] = 0;
+    __syncthreads();
+    const bool mAligned = (reinterpret_cast<uintptr_t>(m) & 15) == 0;
+    unsigned localMax = 0;
+    const int mFullEnd = mAligned ? (M & ~(HThreads * 8 - 1)) : 0;
+    for (int base = 0; base < mFullEnd; base += HThreads * 8) {
+        const uint4 v0 = *reinterpret_cast<const uint4 *>(m + base + t * 4);
+        const uint4 v1 = *reinterpret_cast<const uint4 *>(m + base + HThreads * 4 + t * 4);
+        localMax = max(localMax, max(max(max(v0.x, v0.y), max(v0.z, v0.w)),
+                                     max(max(v1.x, v1.y), max(v1.z, v1.w))));
+        HistAdd4(hist, Bucket(v0.x), Bucket(v0.y), Bucket(v0.z), Bucket(v0.w));
+        HistAdd4(hist, Bucket(v1.x), Bucket(v1.y), Bucket(v1.z), Bucket(v1.w));
+    }
+    for (int base = mFullEnd; base < M; base += HThreads * 4) {
+        const int first = base + t * 4;
+        const uint4 v = LoadFour(m, first, M, mAligned);
+        const unsigned keys[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (first + j < M) {
+            atomicAdd(hist + Bucket(keys[j]), 1u);
+            localMax = max(localMax, keys[j]);
+        }
+    }
+    localMax = naive_topk::WarpMax(localMax);
+    if (!lane) warpMax[warp] = localMax;
+    __syncthreads();
+    if (!t) {
+        unsigned mx = 0;
+#pragma unroll
+        for (int w = 0; w < HThreads / 32; ++w) mx = max(mx, warpMax[w]);
+        sMax = mx;
+    }
+    unsigned counts[HistItems], before[HistItems];
+#pragma unroll
+    for (int j = 0; j < HistItems; ++j) counts[j] = hist[Buckets - 1 - (t * HistItems + j)];
+    cub::BlockScan<unsigned, HThreads>(sm.scan).ExclusiveSum(counts, before);
+#pragma unroll
+    for (int j = 0; j < HistItems; ++j) {
+        if (before[j] < unsigned(kTopK) && before[j] + counts[j] >= unsigned(kTopK)) {
+            sCutoff = Buckets - 1 - (t * HistItems + j);
+            sHigher = int(before[j]);
+            sBoundary = int(counts[j]);
+        }
+    }
+    __syncthreads();
+
+    unsigned low = LowerBound(sCutoff);
+    unsigned last = sCutoff == Buckets - 1 ? ~0u : LowerBound(sCutoff + 1) - 1;
+    if (last > sMax) last = sMax;
+    int higher = sHigher, boundary = sBoundary;
+    if (higher + boundary > MaxWinBlocks && last > low) {
+        HierRefineArrayCold<HThreads, false>(m, M, kTopK, MaxWinBlocks, low, last, higher, boundary,
+                                             hist, sm.scan, sCutoff, sHigher, sBoundary);
+    }
+
+    int numWin = 0;
+    if (low == last) {
+        const int keep1 = kTopK - higher;
+        int wOff = 0, tieOff = 0;
+        for (int base = 0; base < M; base += HThreads * 4) {
+            const int first = base + t * 4;
+            const uint4 v = (mAligned && first + 3 < M)
+                ? *reinterpret_cast<const uint4 *>(m + first)
+                : LoadFour(m, first, M, mAligned);
+            const unsigned k[4] = {v.x, v.y, v.z, v.w};
+            unsigned c = 0; bool ab[4], eq[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                ab[j] = first + j < M && k[j] > last;
+                eq[j] = first + j < M && k[j] == low;
+                c += ab[j] ? (1u << 16) : unsigned(eq[j]);
+            }
+            if (__syncthreads_or(c)) {
+                unsigned tileTot = 0;
+                unsigned cur = HierFastPrefix<HThreads>(c, sWarpTot, tileTot);
+                unsigned wC = 0; bool take[4];
+                int localEq = tieOff + int(cur & 0xffffu);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    take[j] = ab[j] || (eq[j] && localEq < keep1);
+                    if (eq[j]) ++localEq;
+                    wC += unsigned(take[j]);
+                }
+                // All warps must finish reading the first scan before its scratch is reused.
+                __syncthreads();
+                unsigned wTot = 0;
+                unsigned wCur = HierFastPrefix<HThreads>(wC, sWarpTot, wTot);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) if (take[j]) sWinBlocks[wOff + wCur++] = first + j;
+                wOff += int(wTot);
+                tieOff += int(tileTot & 0xffffu);
+                if (wOff == kTopK) break;
+            }
+        }
+        numWin = wOff;
+    } else {
+        const int targetWin = higher + boundary;
+        int wOff = 0;
+        for (int base = 0; base < M; base += HThreads * 4) {
+            const int first = base + t * 4;
+            const uint4 v = (mAligned && first + 3 < M)
+                ? *reinterpret_cast<const uint4 *>(m + first)
+                : LoadFour(m, first, M, mAligned);
+            const unsigned k[4] = {v.x, v.y, v.z, v.w};
+            unsigned c = 0; bool tk[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { tk[j] = first + j < M && k[j] >= low; c += unsigned(tk[j]); }
+            if (__syncthreads_or(c)) {
+                unsigned wTot = 0;
+                unsigned cur = HierFastPrefix<HThreads>(c, sWarpTot, wTot);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) if (tk[j]) sWinBlocks[wOff + cur++] = first + j;
+                wOff += int(wTot);
+                if (wOff == targetWin) break;
+            }
+        }
+        numWin = wOff;
+    }
+    __syncthreads();
+
+    // PHASE 2: Exact Top-K over ONLY the numWin winning blocks (<= 24K tokens for ANY context length).
+    constexpr int QuadsPerBlk = BlockSize / 4;
+    constexpr int BlksPerIter = HThreads / QuadsPerBlk;
+    const int blkInIter = t / QuadsPerBlk, quadInBlk = t & (QuadsPerBlk - 1);
+    const bool sAligned = (reinterpret_cast<uintptr_t>(row.scores) & 15) == 0;
+
+    for (int i = t; i < Buckets; i += HThreads) hist[i] = 0;
+    __syncthreads();
+    unsigned p2Max = 0;
+    const int fullWin2 = sAligned ? ((numWin > 1 ? numWin - 1 : 0) & ~(BlksPerIter * 2 - 1)) : 0;
+    for (int base = 0; base < fullWin2; base += BlksPerIter * 2) {
+        const int bId0 = sWinBlocks[base + blkInIter];
+        const int bId1 = sWinBlocks[base + BlksPerIter + blkInIter];
+        const uint4 v0 = *reinterpret_cast<const uint4 *>(row.scores + bId0 * BlockSize + quadInBlk * 4);
+        const uint4 v1 = *reinterpret_cast<const uint4 *>(row.scores + bId1 * BlockSize + quadInBlk * 4);
+        p2Max = max(p2Max, max(max(max(v0.x, v0.y), max(v0.z, v0.w)),
+                               max(max(v1.x, v1.y), max(v1.z, v1.w))));
+        HistAdd4(hist, Bucket(v0.x), Bucket(v0.y), Bucket(v0.z), Bucket(v0.w));
+        HistAdd4(hist, Bucket(v1.x), Bucket(v1.y), Bucket(v1.z), Bucket(v1.w));
+    }
+    for (int base = fullWin2; base < numWin; base += BlksPerIter) {
+        const int wi = base + blkInIter;
+        const bool inWin = wi < numWin;
+        const int bId = inWin ? sWinBlocks[wi] : 0;
+        const int tokBase = bId * BlockSize + quadInBlk * 4;
+        const bool fullQuad = sAligned && inWin && (tokBase + 3 < n);
+        if (__all_sync(0xffffffffu, fullQuad)) {
+            const uint4 v = *reinterpret_cast<const uint4 *>(row.scores + tokBase);
+            p2Max = max(p2Max, max(max(v.x, v.y), max(v.z, v.w)));
+            HistAdd4(hist, Bucket(v.x), Bucket(v.y), Bucket(v.z), Bucket(v.w));
+        } else if (inWin) {
+            const uint4 v = LoadFour(row.scores, tokBase, n, sAligned);
+            const unsigned keys[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) if (tokBase + j < n) {
+                atomicAdd(hist + Bucket(keys[j]), 1u);
+                p2Max = max(p2Max, keys[j]);
+            }
+        }
+    }
+    p2Max = naive_topk::WarpMax(p2Max);
+    if (!lane) warpMax[warp] = p2Max;
+    __syncthreads();
+    if (!t) {
+        unsigned mx = 0;
+#pragma unroll
+        for (int w = 0; w < HThreads / 32; ++w) mx = max(mx, warpMax[w]);
+        sMax = mx;
+    }
+#pragma unroll
+    for (int j = 0; j < HistItems; ++j) counts[j] = hist[Buckets - 1 - (t * HistItems + j)];
+    cub::BlockScan<unsigned, HThreads>(sm.scan).ExclusiveSum(counts, before);
+#pragma unroll
+    for (int j = 0; j < HistItems; ++j) {
+        if (before[j] < unsigned(kTopK) && before[j] + counts[j] >= unsigned(kTopK)) {
+            sCutoff = Buckets - 1 - (t * HistItems + j);
+            sHigher = int(before[j]);
+            sBoundary = int(counts[j]);
+        }
+    }
+    __syncthreads();
+
+    low = LowerBound(sCutoff);
+    last = sCutoff == Buckets - 1 ? ~0u : LowerBound(sCutoff + 1) - 1;
+    if (last > sMax) last = sMax;
+    higher = sHigher; boundary = sBoundary;
+    if (boundary > kTopK && last > low) {
+        HierRefineWinCold<BlockSize, HThreads>(row.scores, n, sAligned, sWinBlocks, numWin, kTopK,
+                                               low, last, higher, boundary, hist, sm.scan, sCutoff, sHigher, sBoundary);
+    }
+
+    const int keep = kTopK - higher;
+    const bool exactTie = (low == last);
+    int aOff = 0, bOff = 0;
+    for (int base = 0; base < numWin; base += BlksPerIter) {
+        const int wi = base + blkInIter;
+        const bool inWin = wi < numWin;
+        const int bId = inWin ? sWinBlocks[wi] : 0;
+        const int tokBase = bId * BlockSize + quadInBlk * 4;
+        const uint4 v = inWin
+            ? ((sAligned && tokBase + 3 < n) ? *reinterpret_cast<const uint4 *>(row.scores + tokBase)
+                                             : LoadFour(row.scores, tokBase, n, sAligned))
+            : make_uint4(0, 0, 0, 0);
+        const unsigned k[4] = {v.x, v.y, v.z, v.w};
+        unsigned c = 0; bool tk[4], ab[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            tk[j] = inWin && tokBase + j < n && k[j] >= low;
+            ab[j] = tk[j] && k[j] > last;
+            c += ab[j] ? (1u << 16) : unsigned(tk[j]);
+        }
+        if (__syncthreads_or(c)) {
+            unsigned tileTot = 0;
+            unsigned cur = HierFastPrefix<HThreads>(c, sWarpTot, tileTot);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) if (tk[j]) {
+                const int ai = aOff + int(cur >> 16);
+                const int bi = bOff + int(cur & 0xffffu);
+                if (ab[j]) row.indices[ai] = tokBase + j;
+                else if (exactTie) { if (bi < keep) row.indices[higher + bi] = tokBase + j; }
+                else { sm.bKeys[bi] = k[j] - low; sm.bPos[bi] = tokBase + j; }
+                cur += ab[j] ? (1u << 16) : 1u;
+            }
+            aOff += int(tileTot >> 16);
+            bOff += int(tileTot & 0xffffu);
+            if (aOff == higher && bOff >= (exactTie ? keep : boundary)) break;
+        }
+    }
+    __syncthreads();
+    if (!exactTie && keep > 0) {
+        WriteHierBoundary<HThreads>(sm.bKeys, sm.bPos, boundary, keep, last - low, row.indices + higher, sm.radix);
+    }
+}
+
 } // namespace naive_indexer_ordered_topk

@@ -428,8 +428,11 @@ void FastllmCudaNaiveVerifyAttention(const fastllm::Data &query,
 
 // Whole-step decode graphs own these buffers until the executable is destroyed.
 // liveKeys is an INT32 device scalar (past length + 1), updated before replay.
+inline int FastllmNaiveIndexTileMaxStride(int capacity) {
+    return capacity > 0 ? (((1 + (capacity - 1) / 8) + 15) & ~15) : 0;
+}
 struct FastllmNaiveDecodeScratch {
-    fastllm::Data indexQuery, indexScale, indexScores, topk;
+    fastllm::Data indexQuery, indexScale, indexScores, indexTileMax, topk;
     fastllm::Data attentionScores, attentionPartial, windowKey, windowValue;
     fastllm::Data attentionCompletion, dsaFrontReady, dsaFused, dsaLayer;
     std::map<std::tuple<const void *, const void *, size_t, int>, std::shared_ptr<void>> wideBindings;

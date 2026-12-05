@@ -30,21 +30,21 @@ struct VerifyQuery {
     __device__ int Count() const { return *live; }
 };
 template<int Queries> struct ScoreRows {
-    Row rows[BatchLimit];
-    __device__ Row Key(int owner) const { return rows[owner]; }
-    void Bind(const Row *source, int count) { std::copy_n(source, count, rows); }
-};
-template<> struct ScoreRows<VerifyQueries> {
     VerifyQuery rows[VerifyLimit];
-    VerifyKey owners[VerifyLimit / VerifyQueries];
+    VerifyKey owners[VerifyLimit / Queries];
     __device__ VerifyKey Key(int owner) const { return owners[owner]; }
     void Bind(const Row *source, int count) {
         for (int i = 0; i < count; ++i) {
             const auto &r = source[i];
             rows[i] = {r.live, r.query, r.scale, r.scores, r.sequence};
-            if (i % VerifyQueries == 0) owners[i / VerifyQueries] = {r.key, r.cache, r.stride};
+            if (i % Queries == 0) owners[i / Queries] = {r.key, r.cache, r.stride};
         }
     }
+};
+template<> struct ScoreRows<1> {
+    Row rows[BatchLimit];
+    __device__ Row Key(int owner) const { return rows[owner]; }
+    void Bind(const Row *source, int count) { std::copy_n(source, count, rows); }
 };
 template<int Queries> struct TmaBatch {
     ScoreRows<Queries> bindings;
@@ -54,6 +54,7 @@ template<int Queries> struct TmaBatch {
     bool scaled;
 };
 static_assert(sizeof(TmaBatch<VerifyQueries>) + 128 <= 32764);
+static_assert(sizeof(TmaBatch<WideVerifyQueries>) + 128 <= 32764);
 __device__ unsigned address(const void *p) { return unsigned(__cvta_generic_to_shared(p)); }
 __device__ uint64_t descriptor(void *p) {
     cute::UMMA::SmemDescriptor d{};
@@ -109,7 +110,7 @@ __global__ __launch_bounds__(256, 2) void Pipeline(const __nv_bfloat16 *weights,
                                                    const VerifyStripe *schedule = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     VerifyStripe stripe{int(blockIdx.y), int(blockIdx.x), int(gridDim.x)};
-    if constexpr (Queries == VerifyQueries) {
+    if constexpr (Queries > 1) {
         stripe = schedule[blockIdx.x];
         if (stripe.owner < 0) return;
     }
@@ -157,7 +158,7 @@ __global__ __launch_bounds__(256, 2) void Pipeline(const __nv_bfloat16 *weights,
             arrive_bar(&emptyC[i]);
         }
     }
-    if constexpr (Queries == VerifyQueries) {
+    if constexpr (Queries > 1) {
         for (int i = t; i < Queries * 16 * 8; i += 256) {
             const int row = i / 8, col = i % 8;
             const auto *packed = reinterpret_cast<const uint4 *>(rows[row / 16].query);
@@ -282,6 +283,204 @@ __global__ __launch_bounds__(256, 2) void Pipeline(const __nv_bfloat16 *weights,
 #endif
 }
 
+// Dual-epilogue Blackwell verifier pipeline for unscaled FP8 KV caches:
+// warp 0 = TMA/cp.async, warp 1 = UMMA with immediate emptyK release,
+// warps 4..7 = even output tiles, warps 8..11 = odd output tiles.
+// Overlaps SM100_TMEM_LOAD_32dp32b32x with fmaxf + fma.rn.f32x2 reduction and
+// optionally emits 8-key block maxima for exact single-kernel hierarchical Top-K.
+template <int Stages = 4, int Outputs = 2, int Queries = 8, bool EmitTileMax = false>
+__global__ __launch_bounds__(384, 2) void PipelineDualEpi(const __nv_bfloat16 *weights,
+                                                          const __grid_constant__ TmaBatch<Queries> batch,
+                                                          const VerifyStripe *schedule,
+                                                          unsigned *tileMaxBase, int tileMaxRowStride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    static_assert(Queries >= 2 && (Queries % 2) == 0 && Outputs == 2);
+    VerifyStripe stripe = schedule[blockIdx.x];
+    if (stripe.owner < 0) return;
+    const auto *rows = batch.bindings.rows + stripe.owner * Queries;
+    auto r = batch.bindings.Key(stripe.owner);
+    r.key.Bind(r.cache);
+    const int begin = stripe.offset * 128, step = stripe.stride * 128;
+    int lengths[Queries], end = 0;
+#pragma unroll
+    for (int j = 0; j < Queries; ++j) {
+        lengths[j] = rows[j].Count();
+        end = max(end, lengths[j]);
+    }
+    if (begin >= end) return;
+    const int tiles = (end - begin + step - 1) / step, t = threadIdx.x, warp = t / 32, lane = t % 32;
+    __shared__ __align__(1024) unsigned char q[Queries * 16 * 128];
+    extern __shared__ __align__(1024) unsigned char data[];
+    auto k = reinterpret_cast<unsigned char(*)[128 * 128]>(data);
+    __shared__ __align__(8) float w[Queries][16];
+    __shared__ uint32_t tmem;
+    __shared__ uint64_t fullK[Stages], emptyK[Stages], fullC[Outputs], emptyC[Outputs];
+    const bool tma = r.key.base == batch.base && r.key.scaledIndexer == batch.scaled &&
+                     r.stride * (r.key.fp8 ? 1 : 2) == batch.rowBytes && r.key.pages && r.key.pageLen % 128 == 0 &&
+                     r.key.offset == 0;
+    if (warp == 0) {
+        cute::TMEM::Allocator1Sm a;
+        a.allocate(Outputs * Queries * 16, &tmem);
+        a.release_allocation_lock();
+    }
+    if (t == 0) {
+        for (int i = 0; i < Stages; ++i) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(address(&fullK[i])),
+                         "r"(tma ? 1 : 32));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(address(&emptyK[i])));
+            arrive_bar(&emptyK[i]);
+        }
+        for (int i = 0; i < Outputs; ++i) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(address(&fullC[i])));
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(address(&emptyC[i])));
+            arrive_bar(&emptyC[i]);
+        }
+    }
+    for (int i = t; i < Queries * 16 * 8; i += 384) {
+        const int row = i / 8, col = i % 8;
+        const auto *packed = reinterpret_cast<const uint4 *>(rows[row / 16].query);
+        reinterpret_cast<uint4 *>(q)[row * 8 + (col ^ (row & 7))] =
+            lengths[row / 16] > 0 ? packed[(row % 16) * 8 + col] : make_uint4(0, 0, 0, 0);
+    }
+    if (t < Queries * 16) {
+        const auto &query = rows[t / 16];
+        w[t / 16][t % 16] = lengths[t / 16] > 0 ? query.scale[t % 16] * float(weights[query.sequence * 16 + t % 16]) : 0.f;
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+    if (warp == 0) {
+        for (int i = 0; i < tiles; ++i) {
+            int stage = i % Stages, first = begin + i * step;
+            if (lane == 0) wait_bar(&emptyK[stage], (i / Stages) & 1);
+            __syncwarp();
+            if (tma) {
+                if (threadIdx.x == 0) {
+                    int physical = r.key.PhysicalRow(first);
+                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 16384;" ::"r"(address(&fullK[stage])) : "memory");
+                    asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                        ::"r"(address(k[stage])), "l"(&batch.map), "r"(0), "r"(physical), "r"(address(&fullK[stage])) : "memory");
+                }
+            } else {
+                for (int item = lane; item < 128 * 8; item += 32) {
+                    int row = item / 8, col = item % 8 * 16;
+                    auto src = r.key.IndexRow(min(first + row, end - 1), r.stride);
+                    LoadVector(k[stage] + row * 128 + (col ^ ((row & 7) * 16)), (const char *)src.data + col,
+                               first + row < end);
+                    if ((item / 32) % 8 == 7) asm volatile("cp.async.commit_group;" ::: "memory");
+                }
+                asm volatile("cp.async.commit_group;" ::: "memory");
+                asm volatile("cp.async.wait_all;" ::: "memory");
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                arrive_bar(&fullK[stage]);
+            }
+        }
+    } else if (warp == 1) {
+        const uint64_t id = cute::UMMA::make_runtime_instr_desc<cutlass::float_e4m3_t, cutlass::float_e4m3_t, float, 128, Queries * 16,
+                                                                 cute::UMMA::Major::K, cute::UMMA::Major::K>();
+        auto qdesc = descriptor(q);
+        for (int i = 0; i < tiles; ++i) {
+            int stage = i % Stages, out = i % Outputs;
+            if (lane == 0) {
+                wait_bar(&fullK[stage], (i / Stages) & 1);
+                wait_bar(&emptyC[out], (i / Outputs) & 1);
+            }
+            __syncwarp();
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+            auto kd = descriptor(k[stage]);
+#pragma unroll
+            for (int d = 0; d < 128; d += 32)
+                cute::SM100_MMA_F8F6F4_SS::fma(kd + d / 16, qdesc + d / 16, tmem + out * Queries * 16, d != 0, id);
+            if (lane == 0) {
+                asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(address(&fullC[out])) : "memory");
+                asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" ::"r"(address(&emptyK[stage])) : "memory");
+            }
+        }
+    } else if (warp >= 4) {
+        const int wg = (warp - 4) / 4;
+        const int row = (t - 128) & 127;
+        const int wgWarp = row >> 5;
+        auto evalQuery = [&](int j, const uint32_t *v, int first, unsigned &regTM) {
+            const auto *headWeights = reinterpret_cast<const uint64_t *>(w[j]);
+            uint64_t acc0 = 0, acc1 = 0;
+#pragma unroll
+            for (int h = 0; h < 8; h += 2) {
+                float f0 = fmaxf(__uint_as_float(v[h * 2]), 0.f);
+                float f1 = fmaxf(__uint_as_float(v[h * 2 + 1]), 0.f);
+                uint64_t r0;
+                asm("mov.b64 %0, {%1, %2};" : "=l"(r0) : "f"(f0), "f"(f1));
+                if (h == 0) asm volatile("mul.f32x2 %0, %1, %2;" : "=l"(acc0) : "l"(r0), "l"(headWeights[0]));
+                else asm volatile("fma.rn.f32x2 %0, %1, %2, %0;" : "+l"(acc0) : "l"(r0), "l"(headWeights[h]));
+                float f2 = fmaxf(__uint_as_float(v[(h + 1) * 2]), 0.f);
+                float f3 = fmaxf(__uint_as_float(v[(h + 1) * 2 + 1]), 0.f);
+                uint64_t r1;
+                asm("mov.b64 %0, {%1, %2};" : "=l"(r1) : "f"(f2), "f"(f3));
+                if (h == 0) asm volatile("mul.f32x2 %0, %1, %2;" : "=l"(acc1) : "l"(r1), "l"(headWeights[1]));
+                else asm volatile("fma.rn.f32x2 %0, %1, %2, %0;" : "+l"(acc1) : "l"(r1), "l"(headWeights[h + 1]));
+            }
+            asm volatile("add.f32x2 %0, %0, %1;" : "+l"(acc0) : "l"(acc1));
+            float sum = __uint_as_float(uint32_t(acc0)) + __uint_as_float(uint32_t(acc0 >> 32));
+            const bool valid = first + row < lengths[j];
+            const unsigned bits = valid ? OrderedScoreBits(sum) : 0u;
+            if (valid) rows[j].scores[first + row] = bits;
+            if constexpr (EmitTileMax) {
+                unsigned bm = bits;
+                bm = max(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
+                bm = max(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
+                bm = max(bm, __shfl_xor_sync(0xffffffffu, bm, 4));
+                const unsigned g = __shfl_sync(0xffffffffu, bm, (lane & 3) * 8);
+                if ((lane >> 2) == j) regTM = g;
+            }
+        };
+        for (int i = wg, iter = 0; i < tiles; i += 2, ++iter) {
+            const int first = begin + i * step;
+            wait_bar(&fullC[wg], iter & 1);
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+            unsigned regTM = 0u;
+            uint32_t v[32];
+            cute::SM100::TMEM::LOAD::SM100_TMEM_LOAD_32dp32b32x::copy(
+                tmem + (wg * Queries + 0) * 16 + ((row / 32) << 21),
+                v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],v[12],v[13],v[14],v[15],
+                v[16],v[17],v[18],v[19],v[20],v[21],v[22],v[23],v[24],v[25],v[26],v[27],v[28],v[29],v[30],v[31]);
+#pragma unroll
+            for (int j = 0; j < Queries; j += 2) {
+                asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+                uint32_t vn[32];
+                if (j + 2 < Queries) {
+                    cute::SM100::TMEM::LOAD::SM100_TMEM_LOAD_32dp32b32x::copy(
+                        tmem + (wg * Queries + j + 2) * 16 + ((row / 32) << 21),
+                        vn[0],vn[1],vn[2],vn[3],vn[4],vn[5],vn[6],vn[7],vn[8],vn[9],vn[10],vn[11],vn[12],vn[13],vn[14],vn[15],
+                        vn[16],vn[17],vn[18],vn[19],vn[20],vn[21],vn[22],vn[23],vn[24],vn[25],vn[26],vn[27],vn[28],vn[29],vn[30],vn[31]);
+                } else {
+                    if (wg == 0) asm volatile("bar.sync 1, 128;" ::: "memory");
+                    else asm volatile("bar.sync 2, 128;" ::: "memory");
+                    if (row == 0) arrive_bar(&emptyC[wg]);
+                }
+                evalQuery(j, v, first, regTM);
+                evalQuery(j + 1, v + 16, first, regTM);
+                if (j + 2 < Queries) {
+#pragma unroll
+                    for (int qk = 0; qk < 32; ++qk) v[qk] = vn[qk];
+                }
+            }
+            if constexpr (EmitTileMax) {
+                // Four lanes per query write the maxima for this warp's 32 keys.
+                if (lane < Queries * 4) {
+                    const int qIdx = lane >> 2, bSub = lane & 3;
+                    if (first + wgWarp * 32 + (bSub << 3) < lengths[qIdx])
+                        tileMaxBase[size_t(stripe.owner * Queries + qIdx) * tileMaxRowStride + (first >> 3) + wgWarp * 4 + bSub] = regTM;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        cute::TMEM::Allocator1Sm a;
+        a.free(tmem, Outputs * Queries * 16);
+    }
+#endif
+}
+
 // Pack Q into E4M3 once per head. Its scale is the same as the BF16-expanded
 // quantizer used by the fallback. Eight warps handle eight independent heads.
 __device__ void PackHead(const __nv_bfloat16 *src, unsigned *packed, float *scales, int head) {
@@ -312,8 +511,9 @@ __global__ void PackPrefillQueries(const __nv_bfloat16 *src, unsigned *packed, f
 
 // The first CTA shares this launch with Q packing. It partitions key tiles
 // using current device lengths, including graph replays with different requests.
-__global__ void PrepareVerify(const __grid_constant__ TmaBatch<VerifyQueries> batch,
-                              const __nv_bfloat16 *input, int owners, int blocks, int uniformStripes,
+template<int Queries>
+__global__ void PrepareVerify(const __grid_constant__ TmaBatch<Queries> batch,
+                              const __nv_bfloat16 *input, int owners, int blocks,
                               VerifyStripe *schedule) {
     if (blockIdx.y) {
         const auto &r = batch.bindings.rows[blockIdx.y - 1];
@@ -325,7 +525,7 @@ __global__ void PrepareVerify(const __grid_constant__ TmaBatch<VerifyQueries> ba
     const int t = threadIdx.x;
     int tiles = 0;
     if (t < owners) {
-        for (int j = 0; j < VerifyQueries; ++j) tiles = max(tiles, batch.bindings.rows[t * VerifyQueries + j].Count());
+        for (int j = 0; j < Queries; ++j) tiles = max(tiles, batch.bindings.rows[t * Queries + j].Count());
         tiles = (tiles + 127) / 128;
     }
     using Scan = cub::BlockScan<int, 256>;
@@ -339,10 +539,17 @@ __global__ void PrepareVerify(const __grid_constant__ TmaBatch<VerifyQueries> ba
         for (int i = t; i < blocks; i += blockDim.x) schedule[i] = {-1, 0, 1};
         return;
     }
+    // Avoid oversplitting short contexts (e.g. 8K x 40 = 2560 live tiles) across 2 waves,
+    // while giving long contexts (115K-1M) all available stripes to eliminate tail skew.
+    const int maxUseful = min(blocks, total);
+    const int activeBlocks = (total <= 4096 && blocks > 2 * owners)
+        ? min(maxUseful, max(liveTotal, blocks / 2))
+        : maxUseful;
+    for (int i = activeBlocks + t; i < blocks; i += blockDim.x) schedule[i] = {-1, 0, 1};
     if (t < owners && tiles > 0) {
         // Give every live owner at least one stripe and distribute all remaining
         // stripes strictly proportional to tile count; empty padding slots get none.
-        const int extra = blocks - liveTotal;
+        const int extra = activeBlocks - liveTotal;
         const int first = liveBefore + int((int64_t(before) * extra) / total);
         const int end = liveBefore + 1 + int((int64_t(before + tiles) * extra) / total);
         for (int i = first; i < end; ++i) schedule[i] = {t, i - first, end - first};
@@ -511,10 +718,12 @@ __global__ __launch_bounds__(128) void PrefillScores(const unsigned char *querie
 
 template<int Queries>
 bool Score(const Row *rows, int count, int capacity, const __nv_bfloat16 *weights, cudaStream_t stream,
-           const __nv_bfloat16 *input = nullptr, void *scratch = nullptr, size_t scratchBytes = 0) {
+           const __nv_bfloat16 *input = nullptr, void *scratch = nullptr, size_t scratchBytes = 0,
+           unsigned *tileMax = nullptr, int tileMaxStride = 0, bool *wroteTileMax = nullptr) {
+    if (wroteTileMax) *wroteTileMax = false;
     constexpr int limit = Queries == 1 ? BatchLimit : VerifyLimit;
-    constexpr int minCount = Queries == VerifyQueries ? VerifyQueries : 32;
-    constexpr int minCapacity = Queries == VerifyQueries ? 2049 : 4096;
+    constexpr int minCount = Queries > 1 ? Queries : 32;
+    constexpr int minCapacity = Queries > 1 ? 2049 : 4096;
     if (!rows || !weights || count < minCount || count > limit || count % Queries || capacity < minCapacity) return false;
     for (int i = 0; i < count; ++i) {
         const auto &r = rows[i];
@@ -527,6 +736,7 @@ bool Score(const Row *rows, int count, int capacity, const __nv_bfloat16 *weight
     constexpr int shared = 4 * 128 * 128;
     struct Support {
         bool ok;
+        bool dualOk;
         int sms;
         const void *base = nullptr;
         int rowBytes = 0;
@@ -548,8 +758,19 @@ bool Score(const Row *rows, int count, int capacity, const __nv_bfloat16 *weight
                   cudaFuncGetAttributes(&attr, Pipeline<4, 2, Queries>) == cudaSuccess && attr.binaryVersion >= 100 &&
                   cudaFuncSetAttribute(Pipeline<4, 2, Queries>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared) ==
                       cudaSuccess;
+        bool dualOk = false;
+        if constexpr (Queries > 1) {
+            if (ok) {
+                cudaFuncAttributes da0{}, da1{};
+                dualOk = cudaFuncGetAttributes(&da0, PipelineDualEpi<4, 2, Queries, false>) == cudaSuccess && da0.binaryVersion >= 100 &&
+                         cudaFuncGetAttributes(&da1, PipelineDualEpi<4, 2, Queries, true>) == cudaSuccess && da1.binaryVersion >= 100 &&
+                         cudaFuncSetAttribute(PipelineDualEpi<4, 2, Queries, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared) == cudaSuccess &&
+                         cudaFuncSetAttribute(PipelineDualEpi<4, 2, Queries, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared) == cudaSuccess;
+                if (!dualOk) cudaGetLastError();
+            }
+        }
         if (!ok) cudaGetLastError();
-        entry = devices.emplace(device, Support{ok, prop.multiProcessorCount}).first;
+        entry = devices.emplace(device, Support{ok, dualOk, prop.multiProcessorCount}).first;
     }
     if (!entry->second.ok) return false;
     // A descriptor is immutable in a graph. If its KV base is rebound at replay,
@@ -574,22 +795,32 @@ bool Score(const Row *rows, int count, int capacity, const __nv_bfloat16 *weight
     batch.rowBytes = rowBytes;
     batch.scaled = scaled;
     const int owners = count / Queries;
-    const int maxStripes = std::min((capacity + 127) / 128, std::max(1, 2 * cached.sms / owners));
-    int stripes = 1;
-    while (2 * stripes <= maxStripes) stripes *= 2;
-    if constexpr (Queries == VerifyQueries) {
+    if constexpr (Queries > 1) {
+        const bool useDual = cached.dualOk && !scaled;
+        const bool emitTM = useDual && tileMax != nullptr && tileMaxStride >= ((capacity + 7) / 8);
         const int64_t capTiles = int64_t(owners) * ((int64_t(capacity) + 127) / 128);
-        const int desiredTasks = static_cast<int>(std::min<int64_t>(2 * cached.sms, std::max<int64_t>(owners, capTiles)));
+        const int waveCap = (useDual && capacity >= 32768) ? 4 * cached.sms : 2 * cached.sms;
+        const int desiredTasks = static_cast<int>(std::min<int64_t>(waveCap, std::max<int64_t>(owners, capTiles)));
         const int tasks = static_cast<int>(std::min(scratchBytes / sizeof(VerifyStripe), size_t(desiredTasks)));
         if (!input || (reinterpret_cast<uintptr_t>(input) & 7) || !scratch ||
             reinterpret_cast<uintptr_t>(scratch) % alignof(VerifyStripe) || tasks < owners) return false;
         for (int i = 0; i < count; ++i)
             if (reinterpret_cast<uintptr_t>(rows[i].query) & 15) return false;
         auto *schedule = static_cast<VerifyStripe *>(scratch);
-        PrepareVerify<<<dim3(2, count + 1), 256, 0, stream>>>(batch, input, owners, tasks, stripes, schedule);
+        PrepareVerify<<<dim3(2, count + 1), 256, 0, stream>>>(batch, input, owners, tasks, schedule);
         if (cudaGetLastError() != cudaSuccess) return false;
-        Pipeline<4, 2, Queries><<<tasks, 256, shared, stream>>>(weights, batch, schedule);
+        if (emitTM) {
+            PipelineDualEpi<4, 2, Queries, true><<<tasks, 384, shared, stream>>>(weights, batch, schedule, tileMax, tileMaxStride);
+            if (wroteTileMax) *wroteTileMax = true;
+        } else if (useDual) {
+            PipelineDualEpi<4, 2, Queries, false><<<tasks, 384, shared, stream>>>(weights, batch, schedule, nullptr, 0);
+        } else {
+            Pipeline<4, 2, Queries><<<tasks, 256, shared, stream>>>(weights, batch, schedule);
+        }
     } else {
+        const int maxStripes = std::min((capacity + 127) / 128, std::max(1, 2 * cached.sms / owners));
+        int stripes = 1;
+        while (2 * stripes <= maxStripes) stripes *= 2;
         Pipeline<4, 2, Queries><<<dim3(stripes, owners), 256, shared, stream>>>(weights, batch);
     }
     return cudaGetLastError() == cudaSuccess;
@@ -604,9 +835,20 @@ bool FastllmCudaNaiveIndexerSm100(const naive_indexer_sm100::Row *rows, int coun
 
 bool FastllmCudaNaiveVerifyIndexerSm100(const naive_indexer_sm100::VerifyBatch &batch, int count, int capacity,
         const __nv_bfloat16 *query, const __nv_bfloat16 *weights, void *scratch, size_t scratchBytes,
-        cudaStream_t stream) {
+        cudaStream_t stream, int groupQueries, unsigned *tileMax, int tileMaxStride, bool *wroteTileMax) {
     using namespace naive_indexer_sm100;
-    return Score<VerifyQueries>(batch.rows, count, capacity, weights, stream, query, scratch, scratchBytes);
+    if (groupQueries == WideVerifyQueries &&
+        Score<WideVerifyQueries>(batch.rows, count, capacity, weights, stream, query, scratch, scratchBytes,
+                                 tileMax, tileMaxStride, wroteTileMax)) return true;
+    return Score<VerifyQueries>(batch.rows, count, capacity, weights, stream, query, scratch, scratchBytes,
+                                tileMax, tileMaxStride, wroteTileMax);
+}
+
+bool FastllmCudaNaiveVerifyIndexerSm100(const naive_indexer_sm100::VerifyBatch &batch, int count, int capacity,
+        const __nv_bfloat16 *query, const __nv_bfloat16 *weights, void *scratch, size_t scratchBytes,
+        cudaStream_t stream) {
+    return FastllmCudaNaiveVerifyIndexerSm100(batch, count, capacity, query, weights, scratch, scratchBytes,
+                                              stream, naive_indexer_sm100::VerifyQueries);
 }
 
 bool FastllmCudaNaivePrefillIndexerSm100(const __nv_bfloat16 *query, const __nv_bfloat16 *weights,

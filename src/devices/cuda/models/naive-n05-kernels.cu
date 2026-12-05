@@ -9594,18 +9594,18 @@ static bool ScalarBatchDecodeIndexer(const fastllm::Data &query, const fastllm::
 // Covers 1M+ model contexts (with verifyWidth headroom) without changing
 // cooperative-launch kMaxKeys (256K) or captured CUDA Graph shapes.
 constexpr int kMaxLongKeys = 1 << 21;
-template <class Batch>
-static bool LaunchSm90TopKSplits(const Batch &sel, int count, int splits) {
+template <bool SortHigher = true, class Batch>
+static bool LaunchOrderedTopKSplits(const Batch &sel, int count, int splits, cudaStream_t stream = nullptr) {
     namespace ordered = naive_indexer_ordered_topk;
     if (!BulkKernelSupported(ordered::OrderedTopKMultiHist<Batch>, 0, 90) ||
-        !BulkKernelSupported(ordered::OrderedTopKMultiCutoff<Batch>, 0, 90) ||
-        !BulkKernelSupported(ordered::OrderedTopKMultiCompact<Batch>, 0, 90) ||
-        !BulkKernelSupported(ordered::OrderedTopKMultiSort<Batch>, ordered::SharedBytes, 90)) return false;
+        !BulkKernelSupported(ordered::OrderedTopKMultiCutoff<Batch, SortHigher>, 0, 90) ||
+        !BulkKernelSupported(ordered::OrderedTopKMultiCompact<Batch, SortHigher>, 0, 90) ||
+        !BulkKernelSupported(ordered::OrderedTopKMultiSort<Batch, SortHigher>, ordered::SharedBytes, 90)) return false;
     const dim3 grid(splits, count);
-    ordered::OrderedTopKMultiHist<Batch><<<grid, ordered::Threads>>>(sel, splits);
-    ordered::OrderedTopKMultiCutoff<Batch><<<count, ordered::Threads>>>(sel, splits);
-    ordered::OrderedTopKMultiCompact<Batch><<<grid, ordered::Threads>>>(sel, splits);
-    ordered::OrderedTopKMultiSort<Batch><<<count, ordered::Threads, ordered::SharedBytes>>>(sel);
+    ordered::OrderedTopKMultiHist<Batch><<<grid, ordered::Threads, 0, stream>>>(sel, splits);
+    ordered::OrderedTopKMultiCutoff<Batch, SortHigher><<<count, ordered::Threads, 0, stream>>>(sel, splits);
+    ordered::OrderedTopKMultiCompact<Batch, SortHigher><<<grid, ordered::Threads, 0, stream>>>(sel, splits);
+    ordered::OrderedTopKMultiSort<Batch, SortHigher><<<count, ordered::Threads, ordered::SharedBytes, stream>>>(sel);
     return true;
 }
 
@@ -9638,7 +9638,7 @@ static void LaunchSm90OrderedTopK(const naive_indexer_batch::LocalTopKRow *rows,
             sel.ranks = 1;
             std::copy_n(rows + first, n, sel.rows);
             if (use16 && LaunchSm90TopKSplits16(sel, n, splits16)) continue;
-            if (multi && LaunchSm90TopKSplits(sel, n, splits)) continue;
+            if (multi && LaunchOrderedTopKSplits(sel, n, splits)) continue;
             if (BulkKernelSupported(ordered::OrderedTopKCompact, ordered::SharedBytes, 90)) {
                 ordered::OrderedTopKCompact<<<n, ordered::Threads, ordered::SharedBytes>>>(sel);
                 continue;
@@ -9648,7 +9648,7 @@ static void LaunchSm90OrderedTopK(const naive_indexer_batch::LocalTopKRow *rows,
         sel.ranks = 1;
         std::copy_n(rows + first, n, sel.rows);
         if (use16 && LaunchSm90TopKSplits16(sel, n, splits16)) continue;
-        if (n > ordered::kCompactTopKLimit && multi && LaunchSm90TopKSplits(sel, n, splits)) continue;
+        if (n > ordered::kCompactTopKLimit && multi && LaunchOrderedTopKSplits(sel, n, splits)) continue;
         ordered::OrderedTopK<true><<<n, ordered::Threads, ordered::SharedBytes>>>(sel);
     }
 }
@@ -9704,7 +9704,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
     // Only contiguous CP retains the old capacity limit.
     const int maxCapacity = cp && !contextPageLen ? naive_topk::kMaxKeys : INT_MAX / 2;
 #if (defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) || defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100)) && CUDART_VERSION >= 12040
-    const int nativeMaxKeys = (!cp && arch == 90) ? kMaxLongKeys : naive_topk::kMaxKeys;
+    const int nativeMaxKeys = (!cp && (arch == 90 || blackwell)) ? kMaxLongKeys : naive_topk::kMaxKeys;
 #else
     const int nativeMaxKeys = naive_topk::kMaxKeys;
 #endif
@@ -9901,10 +9901,7 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
          BulkKernelSupported(naive_indexer_wide_select::SelectWide<VerifyTopK>, 0, 90) &&
          BulkKernelSupported(sort, sortBytes, 90)));
     auto launchBalancedOrOrdered = [&](VerifyTopK &selection, int count, int cap) {
-        // For long-context shapes (cap > 16384) up to 160 rows/rank (batch <= 320 on DP8),
-        // cooperative <=8-way proportional striping eliminates single-row straggler skew
-        // across EP8 barriers (e.g. 9.5K..46.4K SWE batches and 128K/256K long rows).
-        // Short contexts (<=16K) and wider batches (>160 rows) use single-CTA OrderedTopK.
+        // Smaller verification batches stripe long rows across the available cooperative blocks.
         if (balancedBlocks > 0 && count <= balancedBlocks && count < 64 && cap > 32768) {
             void *args[] = {&selection, &count};
             if (cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(balancedTopKKernel),
@@ -9915,7 +9912,12 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
         orderedTopKKernel<<<count, ordered::Threads, ordered::SharedBytes, cudaStreamPerThread>>>(selection);
     };
     auto tryWideVerify = [&](int first, int count) {
-        if (!sharesGroupKV(first, count, sm::VerifyQueries)) return false;
+        // Capture uses KV capacity. Each replay splits only rows whose live length needs it.
+        const bool splitLongRows = arch == 103 && count >= 64 && localCapacity >= 32768;
+        const bool groupEight = blackwell && count % sm::WideVerifyQueries == 0 &&
+                                sharesGroupKV(first, count, sm::WideVerifyQueries);
+        // A shared eight-query binding also satisfies both four-query groups.
+        if (!groupEight && !sharesGroupKV(first, count, sm::VerifyQueries)) return false;
         sm::VerifyBatch scores{};
         VerifyTopK selection{};
         selection.ranks = 1;
@@ -9924,12 +9926,48 @@ bool FastllmCudaNaiveBatchDecodeIndexer(const fastllm::Data &query,
             scores.rows[i] = {r.key, r.live, r.query, r.scale, r.scores, r.sequence, r.stride, r.cache};
             selection.rows[i] = {r.live, r.scores, r.workspace, r.indices};
         }
+        const bool useWideHier = count <= 148 && localCapacity > 262144;
+        constexpr size_t hierSmem256 = ordered::HierBlockSmemBytes<8, 256, 3072>();
+        constexpr size_t hierSmem512 = ordered::HierBlockSmemBytes<8, 512, 3072>();
+        auto hierKernel256 = ordered::HierBlockTopK<8, 256, 3072, VerifyTopK>;
+        auto hierKernel512 = ordered::HierBlockTopK<8, 512, 3072, VerifyTopK>;
+        const bool hierSupported = orderedTopK && !rows[first].key->kvCacheFp8Indexer && (useWideHier
+            ? BulkKernelSupported(hierKernel512, hierSmem512, 90)
+            : BulkKernelSupported(hierKernel256, hierSmem256, 90));
+        unsigned *tmBase = nullptr;
+        int tmStride = 0;
+        if (hierSupported) {
+            const auto &tm0 = rows[first].scratch->indexTileMax;
+            const int needStride = FastllmNaiveIndexTileMaxStride(localCapacity);
+            if (tm0.cudaData && tm0.dataType == INT32 && needStride > 0 && (int)tm0.Count(0) >= needStride &&
+                (reinterpret_cast<uintptr_t>(tm0.cudaData) & 15) == 0) {
+                auto *base0 = reinterpret_cast<unsigned *>(tm0.cudaData);
+                const int s0 = (int)tm0.Count(0);
+                bool contig = (s0 % 4 == 0);
+                for (int i = 1; contig && i < count; ++i) {
+                    const auto &tmi = rows[first + i].scratch->indexTileMax;
+                    contig = (tmi.cudaData == base0 + size_t(i) * s0 && (int)tmi.Count(0) >= needStride);
+                }
+                if (contig) { tmBase = base0; tmStride = s0; }
+            }
+        }
         // This row's selection scratch is idle until the scoring kernel retires.
         auto *workspace = selection.rows[0].workspace;
+        bool wroteTileMax = false;
         if (!FastllmCudaNaiveVerifyIndexerSm100(scores, count, localCapacity, (const BF16 *)query.cudaData,
-                (const BF16 *)weights.cudaData, workspace->partials, sizeof(workspace->partials), cudaStreamPerThread))
+                (const BF16 *)weights.cudaData, workspace->partials, sizeof(workspace->partials), cudaStreamPerThread,
+                groupEight ? sm::WideVerifyQueries : sm::VerifyQueries, tmBase, tmStride, &wroteTileMax))
             return false;
         if (orderedTopK) {
+            if (wroteTileMax) {
+                if (useWideHier)
+                    hierKernel512<<<count, 512, hierSmem512, cudaStreamPerThread>>>(selection, tmBase, tmStride);
+                else
+                    hierKernel256<<<count, 256, hierSmem256, cudaStreamPerThread>>>(selection, tmBase, tmStride);
+                return true;
+            }
+            if (splitLongRows && LaunchOrderedTopKSplits<false>(selection, count, ordered::kMaxSplits, cudaStreamPerThread))
+                return true;
             launchBalancedOrOrdered(selection, count, localCapacity);
         } else {
             naive_indexer_wide_select::SelectWide<<<count, 1024>>>(selection);
@@ -10267,6 +10305,11 @@ void FastllmCudaNaivePrepareVerifyIndexerScratch(int count, int capacity, bool f
     Output(scratch.indexQuery, mma ? BFLOAT16 : FLOAT32, {count, 16, 128});
     Output(scratch.indexScale, FLOAT32, {count, 16});
     Output(scratch.indexScores, INT32, {count, capacity});
+#if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100) && CUDART_VERSION >= 12040
+    const int arch = FastllmCudaRuntimeArch();
+    if (fp8Query && capacity > naive_topk::kTopK && (arch == 100 || arch == 103))
+        Output(scratch.indexTileMax, INT32, {count, FastllmNaiveIndexTileMaxStride(capacity)});
+#endif
     Output(scratch.topk, INT32, {count, (int)(sizeof(naive_topk::Workspace) / sizeof(int))});
 #endif
 }
@@ -10305,13 +10348,15 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
     };
     int capacity = 0;
     const bool dynamic = items.front().capacity > 0;
-#if defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) && CUDART_VERSION >= 12040
+#if (defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM90) || defined(FASTLLM_ENABLE_NAIVE_INDEXER_SM100)) && CUDART_VERSION >= 12040
+    const int verifyArch = FastllmCudaRuntimeArch();
     // Only owning Hopper eager buffers can be resized to the active row lengths.
     // Captured graphs and caller-provided scratch retain their fixed row stride,
     // while still supporting SM90 long-context scoring/TopK up to kMaxLongKeys.
-    const bool sm90Local = !sharded && contextRanks == 1 && FastllmCudaRuntimeArch() == 90;
+    const bool sm90Local = !sharded && contextRanks == 1 && verifyArch == 90;
     const bool packedScores = !dynamic && sm90Local && !scratch.indexScores.isFake;
-    const int verifyMaxKeys = sm90Local ? kMaxLongKeys : naive_topk::kMaxKeys;
+    const bool blackwellLong = !sharded && contextRanks == 1 && (verifyArch == 100 || verifyArch == 103);
+    const int verifyMaxKeys = (sm90Local || blackwellLong) ? kMaxLongKeys : naive_topk::kMaxKeys;
 #else
     constexpr bool packedScores = false;
     const int verifyMaxKeys = naive_topk::kMaxKeys;
@@ -10455,6 +10500,10 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
     }
 #endif
     const int words = sizeof(naive_topk::Workspace) / sizeof(int);
+    const int tmStride = FastllmNaiveIndexTileMaxStride(scoreStride);
+    const bool hasTileMax = !packedScores && tmStride > 0 && scratch.indexTileMax.cudaData &&
+        scratch.indexTileMax.dataType == INT32 &&
+        scratch.indexTileMax.Count(0) >= (size_t)count * tmStride;
     std::vector<FastllmNaiveDecodeScratch> views(count);
     std::vector<Data> indices(count);
     std::vector<FastllmNaiveIndexerRow> rows;
@@ -10474,6 +10523,7 @@ bool FastllmCudaNaiveBatchVerifyIndexer(const fastllm::Data &query,
                 ? (itemScoreBase[g] + (size_t)row * itemScoreStride[g])
                 : ((size_t)offset * scoreStride);
             view(v.indexScores, scratch.indexScores, scoreOff, {itemCap[g]});
+            if (hasTileMax) view(v.indexTileMax, scratch.indexTileMax, (size_t)offset * tmStride, {tmStride});
             view(v.topk, scratch.topk, (size_t)offset * words, {words});
             view(indices[offset], *item.indices, (size_t)row * naive_topk::kTopK, {1, naive_topk::kTopK});
             rows.push_back({item.key, &v, &indices[offset], offset, itemCap[g], item.cache});

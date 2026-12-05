@@ -355,10 +355,19 @@ bool NaiveN05FlashModel::PrepareAttentionParallelServingDecode(const TargetBatch
             if (graph.capacity > 2048) {
                 buf.decode.indexScores.FakeFrom(storage.indexScores, 0);
                 buf.decode.indexScores.Resize({count * width * graph.capacity});
+                const int tmStride = FastllmNaiveIndexTileMaxStride(graph.capacity);
+                if (storage.indexTileMax.cudaData) {
+                    buf.decode.indexTileMax.FakeFrom(storage.indexTileMax, 0);
+                    buf.decode.indexTileMax.Resize({count * width * tmStride});
+                }
                 for (int row = 0; row < count; ++row) {
                     auto &part = *buf.sequences[row];
                     part.decode.indexScores.FakeFrom(storage.indexScores, (size_t)row * width * graph.capacity * sizeof(int));
                     part.decode.indexScores.Resize({width * graph.capacity});
+                    if (storage.indexTileMax.cudaData) {
+                        part.decode.indexTileMax.FakeFrom(storage.indexTileMax, (size_t)row * width * tmStride * sizeof(int));
+                        part.decode.indexTileMax.Resize({width * tmStride});
+                    }
                 }
             }
         }

@@ -1219,8 +1219,10 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
         }
     }
     const int64_t scoreElements = capacities.back() > 2048 ? (int64_t)maxLocalRows * stride * capacities.back() : 0;
+    const int64_t tileMaxElements = capacities.back() > 2048
+        ? (int64_t)maxLocalRows * stride * FastllmNaiveIndexTileMaxStride(capacities.back()) : 0;
     // The shared arenas below use one-dimensional Data shapes with int extents.
-    if (scoreElements > INT_MAX || (draftEnabled && (int64_t)maxRows * stride * embed_dim > INT_MAX) ||
+    if (scoreElements > INT_MAX || tileMaxElements > INT_MAX || (draftEnabled && (int64_t)maxRows * stride * embed_dim > INT_MAX) ||
         (indexerContextSharding && (int64_t)maxLocalRows * stride * attentionRanks * indexTopK * 2 > INT_MAX)) return;
     // A legal low batch can be concentrated on one owner. Include the bucket
     // that rounds up its peak, bounded by the real per-owner KV slot limit.
@@ -1276,6 +1278,10 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
             if (!table.cudaData) throw CudaWorkspaceExhausted("Naive graph cache table pool exhausted.");
         } else allocate(storage->cacheTable, INT32, tableElements);
         allocate(storage->indexScores, INT32, (int)scoreElements);
+        const int arch = FastllmCudaRuntimeArch();
+        if (attentionParallel && serving->verifyWidth && !indexerContextSharding &&
+            (arch == 100 || arch == 103) && tileMaxElements > 0)
+            allocate(storage->indexTileMax, INT32, (int)tileMaxElements);
         // Index scores are dead before QKV and after attention. The graph owns
         // this address across all shapes and request rebindings on this rank.
         if (attentionParallel && serving->verifyWidth)

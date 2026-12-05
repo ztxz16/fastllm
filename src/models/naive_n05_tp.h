@@ -36,7 +36,7 @@ struct NaiveN05FlashModel::TargetWorkspace {
                 &positions, &indexContextGather, &indexContextFull, &indexContextExchange,
                 &last, &logits, &logitsBf16, &inputIds, &liveKeys, &sparseQuery, &sparseAttention,
                 &denseGate, &denseUp, &denseDown, &decode.indexQuery,
-                &decode.indexScale, &decode.indexScores, &decode.topk, &decode.attentionScores,
+                &decode.indexScale, &decode.indexScores, &decode.indexTileMax, &decode.topk, &decode.attentionScores,
                 &decode.attentionPartial, &decode.attentionCompletion, &decode.dsaFrontReady, &decode.dsaFused, &decode.dsaLayer,
                 &decode.windowKey, &decode.windowValue})
             out.push_back(p->isFake ? nullptr : p->cudaData);
@@ -52,7 +52,7 @@ struct NaiveN05FlashModel::TPDecodeState {
     struct Storage {
         // All pre-captured shapes share these allocations. Inputs and the KV
         // table keep their maximum-batch strides even for smaller graphs.
-        Data inputStorage, cacheTable, cacheMaps, indexScores, indexExchange;
+        Data inputStorage, cacheTable, cacheMaps, indexScores, indexTileMax, indexExchange;
         Data decodeTokenRows[2];
         void *gatherReady = nullptr, *pinnedInput = nullptr;
         std::map<int, void *> commitGraphs;
@@ -79,7 +79,7 @@ struct NaiveN05FlashModel::TPDecodeState {
         uint64_t bindingGeneration = 0;
         std::vector<void *> Pointers() const {
             std::vector<void *> out;
-            for (const Data *p : {&inputStorage, &cacheTable, &cacheMaps, &indexScores,
+            for (const Data *p : {&inputStorage, &cacheTable, &cacheMaps, &indexScores, &indexTileMax,
                     &indexExchange, &logitsPartial, &logitsCandidates}) out.push_back(p->isFake ? nullptr : p->cudaData);
             for (const auto &feature : features) out.push_back(feature.second.cudaData);
             buffers.Pointers(out);

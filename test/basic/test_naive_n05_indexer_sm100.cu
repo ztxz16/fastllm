@@ -124,6 +124,12 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
             local.rows[i] = {row.live, row.scores, row.workspace, row.indices};
         }
     }
+    if (queryGroup == naive_indexer_sm100::WideVerifyQueries) {
+        Cuda(cudaFuncSetAttribute(ordered::OrderedTopK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  ordered::SharedBytes));
+        Cuda(cudaFuncSetAttribute(ordered::OrderedTopKMultiSort<b::LocalTopKBatch, false>,
+                                  cudaFuncAttributeMaxDynamicSharedMemorySize, ordered::SharedBytes));
+    }
     auto topk = [&]() {
         b::Select<><<<count, 256, 0, cudaStreamPerThread>>>(original);
         b::Sort<><<<count, 256, 0, cudaStreamPerThread>>>(original);
@@ -136,6 +142,15 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
     auto checkTopK = [&](const char *message) {
         const auto expected = indices0.Get();
         Check(expected == indices1.Get(), message);
+        auto checkSelectedIds = [&](const char *error) {
+            auto actual = indices1.Get(), reference = expected;
+            for (int row = 0; row < count; ++row) {
+                const int first = row * naive_topk::kTopK, end = first + naive_topk::kTopK;
+                std::sort(actual.begin() + first, actual.begin() + end);
+                std::sort(reference.begin() + first, reference.begin() + end);
+            }
+            Check(actual == reference, error);
+        };
         if (queryGroup > 1) {
             auto kernel = ordered::BalancedOrderedTopK<false>;
             int sms = 0, active = 0;
@@ -147,14 +162,46 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
                 Cuda(cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(kernel), blocks,
                     ordered::Threads, args, 0, cudaStreamPerThread));
                 Cuda(cudaStreamSynchronize(cudaStreamPerThread));
-                auto actual = indices1.Get();
-                auto reference = expected;
-                for (int row = 0; row < count; ++row) {
-                    const int first = row * naive_topk::kTopK, end = first + naive_topk::kTopK;
-                    std::sort(actual.begin() + first, actual.begin() + end);
-                    std::sort(reference.begin() + first, reference.begin() + end);
+                checkSelectedIds("cooperative TopK selected different token IDs at cutoff");
+            }
+            if (queryGroup == naive_indexer_sm100::WideVerifyQueries) {
+                constexpr int splits = ordered::kMaxSplits;
+                const dim3 grid(splits, count);
+                cudaStream_t stream = cudaStreamPerThread;
+                ordered::OrderedTopK<false><<<count, ordered::Threads, ordered::SharedBytes, stream>>>(local);
+                Cuda(cudaStreamSynchronize(stream));
+                const auto expectedPositions = indices1.Get();
+                ordered::OrderedTopKMultiHist<<<grid, ordered::Threads, 0, stream>>>(local, splits);
+                ordered::OrderedTopKMultiCutoff<b::LocalTopKBatch, false><<<count, ordered::Threads, 0, stream>>>(local, splits);
+                ordered::OrderedTopKMultiCompact<b::LocalTopKBatch, false><<<grid, ordered::Threads, 0, stream>>>(local, splits);
+                ordered::OrderedTopKMultiSort<b::LocalTopKBatch, false><<<count, ordered::Threads, ordered::SharedBytes, stream>>>(local);
+                Cuda(cudaStreamSynchronize(stream));
+                Check(expectedPositions == indices1.Get(), "partitioned verification changed the selected positions or their order");
+            }
+            if (!scaled) {
+                // Give both production block sizes identical maxima and check their selected IDs.
+                const int tileStride = (capacity + 7) / 8;
+                const auto scores = ref.Get();
+                Buffer<unsigned> maxima(size_t(count) * tileStride);
+                std::vector<unsigned> tiles(maxima.n, 0);
+                for (int i = 0; i < count; ++i) {
+                    auto start = scores.begin() + size_t(i) * capacity;
+                    for (int key = 0; key < lengths[i]; key += 8) {
+                        tiles[size_t(i) * tileStride + key / 8] =
+                            *std::max_element(start + key, start + std::min(key + 8, lengths[i]));
+                    }
                 }
-                Check(actual == reference, "cooperative TopK selected different token IDs at cutoff");
+                maxima.Put(tiles);
+                auto checkSelection = [&](auto kernel, int threads, size_t bytes) {
+                    Cuda(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+                    kernel<<<count, threads, bytes, cudaStreamPerThread>>>(local, maxima.p, tileStride);
+                    Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+                    checkSelectedIds("hierarchical TopK selected different token IDs");
+                };
+                checkSelection(ordered::HierBlockTopK<8, 256, 3072, b::LocalTopKBatch>, 256,
+                               ordered::HierBlockSmemBytes<8, 256, 3072>());
+                checkSelection(ordered::HierBlockTopK<8, 512, 3072, b::LocalTopKBatch>, 512,
+                               ordered::HierBlockSmemBytes<8, 512, 3072>());
             }
             naive_indexer_wide_select::SelectWide<<<count, 1024, 0, cudaStreamPerThread>>>(compact);
             b::Sort<><<<count, 256, 0, cudaStreamPerThread>>>(compact);
@@ -238,7 +285,7 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
     topk();
     Cuda(cudaStreamSynchronize(cudaStreamPerThread));
     checkTopK("threshold ties differ");
-    if (queryGroup == naive_indexer_sm100::VerifyQueries) {
+    if (queryGroup > 1) {
         // For a full row, 2016 scores win outright and 64 tie for the last 32
         // slots. Scramble their positions so ordering the cutoff bucket matters.
         for (int row = 0; row < count; ++row) {
@@ -253,11 +300,27 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
         Cuda(cudaStreamSynchronize(cudaStreamPerThread));
         checkTopK("stable cutoff bucket order differs");
 
+        if (queryGroup == naive_indexer_sm100::WideVerifyQueries) {
+            // More than 2048 tokens share the cutoff bucket, interleaved with outright winners.
+            for (int row = 0; row < count; ++row) for (int i = 0; i < capacity; ++i) {
+                const int rank = (4051 * i + row) % capacity;
+                ties[size_t(row) * capacity + i] = rank < 800 ? 0xc0800000u :
+                    rank < 4600 ? 0xbf800000u + unsigned(rank % 128) : 0x3fffffffu;
+            }
+            ref.Put(ties);
+            topk();
+            Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+            checkTopK("refining a compacted cutoff bucket changed a tie");
+        }
+
         // Repeat the fixture's owners in a different order in each block of rows.
         // Compare full output spans, including empty, padded and partially live tiles.
         using namespace naive_indexer_sm100;
         VerifyBatch batch{};
         Buffer<unsigned> wide(size_t(VerifyLimit) * capacity);
+        const int tileStride = (capacity + 7) / 8;
+        Buffer<unsigned> tileMax(scaled ? 1 : size_t(VerifyLimit) * tileStride);
+        bool wroteTileMax = false;
         Buffer<__nv_bfloat16> input(q.n), packed(size_t(VerifyLimit) * 2048);
         Buffer<float> packedScales(size_t(VerifyLimit) * 16);
         for (auto &value : query) value = __float2bfloat16(rnd());
@@ -278,7 +341,8 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
         constexpr size_t scratchBytes = sizeof(naive_topk::Workspace::partials);
         auto wideScore = [&](int n, size_t bytes) {
             return FastllmCudaNaiveVerifyIndexerSm100(batch, n, capacity, input.p, w.p,
-                                                       workspace1.p->partials, bytes, stream);
+                                                       workspace1.p->partials, bytes, stream, queryGroup,
+                                                       scaled ? nullptr : tileMax.p, tileStride, &wroteTileMax);
         };
         Check(!wideScore(VerifyLimit - 1, scratchBytes) && !wideScore(VerifyLimit + queryGroup, scratchBytes),
               "invalid shared-query group");
@@ -293,6 +357,7 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
         b::Quantize<<<dim3(16, count), 128, 0, stream>>>(input.p, original);
         score();
         Check(wideScore(VerifyLimit, scratchBytes), "wide scorer declined capture");
+        Check(wroteTileMax == !scaled, "unexpected tile maxima dispatch");
         Cuda(cudaStreamEndCapture(stream, &verifyGraph));
         Cuda(cudaGraphInstantiate(&verifyExec, verifyGraph, nullptr, nullptr, 0));
         for (int step = 0; step < 5; ++step) {
@@ -303,11 +368,24 @@ static void Case(int count, int capacity, int stride, int page, bool fp8 = true,
             }
             Cuda(cudaGraphLaunch(verifyExec, stream));
             Cuda(cudaStreamSynchronize(stream));
-            const auto expected = out.Get(), actual = wide.Get();
+            const auto expected = out.Get(), actual = wide.Get(), maxima = tileMax.Get();
             for (int i = 0; i < VerifyLimit; ++i) {
                 auto row = expected.begin() + size_t(sourceRow(i)) * capacity;
-                Check(std::equal(row, row + capacity, actual.begin() + size_t(i) * capacity),
-                      "wide verification scores or inactive positions changed after graph replay");
+                const auto got = actual.begin() + size_t(i) * capacity;
+                const int liveKeys = lengths[sourceRow(i)];
+                if (scaled) {
+                    Check(std::equal(row, row + capacity, got), "wide verification scores changed after graph replay");
+                } else {
+                    for (int k = 0; k < liveKeys; ++k) {
+                        const double x = Decode(row[k]), y = Decode(got[k]);
+                        Check(std::fabs(y - x) <= 3.e-4 * std::max(1., std::fabs(x)), "wide raw FP8 score mismatch");
+                    }
+                    Check(std::equal(row + liveKeys, row + capacity, got + liveKeys), "inactive score overwritten");
+                    for (int k = 0; k < liveKeys; k += 8) {
+                        Check(maxima[size_t(i) * tileStride + k / 8] ==
+                              *std::max_element(got + k, got + std::min(k + 8, liveKeys)), "fused tile maximum mismatch");
+                    }
+                }
             }
         }
         Cuda(cudaGraphExecDestroy(verifyExec));
@@ -462,6 +540,9 @@ int main() {
         Case(128, 20480, 144, 128);
         Case(32, 32768, 144, 128, true, true, 4);
         Case(32, 98304, 144, 128, true, true, 4);
+        Case(32, 32768, 144, 128, true, true, 8);
+        Case(32, 32768, 128, 128, true, false, 4);
+        Case(32, 32768, 128, 128, true, false, 8);
         Case(64, 8704, 1680, 128, false);
         Case(8, 8704, 1792, 128, false, false);
         Case(16, 8704, 1792, 128, false, false);
