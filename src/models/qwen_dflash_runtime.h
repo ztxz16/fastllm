@@ -37,6 +37,9 @@ namespace fastllm {
             }
             return GetTensorMap(external);
         }
+#ifdef USE_CUDA
+        using Qwen3_5Model::ReserveDFlashProposalSlots;
+#endif
         int Lookahead() const { return dflashRuntimeBlockSize - 1; }
         int SelectorTopK() const { return dflashSelectorTopK; }
         bool Captures(int layer) const {

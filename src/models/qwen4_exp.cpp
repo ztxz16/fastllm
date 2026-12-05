@@ -11237,7 +11237,7 @@ namespace fastllm {
         }
     }
 
-    void Qwen4ExpModel::PreCaptureTpDFlashVerifyGraphs() {
+    void Qwen4ExpModel::PreCaptureServingGraphs() {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (threadTpRank >= 0) return;
         if (executionMode != ExecutionMode::Gpu || !GetFastllmEnv().cudaGraph ||
@@ -11246,19 +11246,25 @@ namespace fastllm {
 
         const bool isTp = threadTpState != nullptr;
         if (isTp) {
-            if (!threadTpState->hasDFlash || threadTpState->ranks.empty() ||
+            if (threadTpState->ranks.empty() ||
                 threadTpState->hybrid.hostMoe || !threadTpState->ranks.front()->servingCache) return;
         } else {
-            if (!dflash || maxBatch <= 1 || !servingCache) return;
+            if (!servingCache) return;
         }
+        const bool hasDraft = isTp ? threadTpState->hasDFlash : bool(dflash);
+        if (!hasDraft && Qwen4MtpDraftsPerStep() != 0) return;
 
         constexpr int maxPrecap = 16;
         constexpr size_t minFreeBytes = 4ULL << 30;
         const int maxBs = std::min({std::max(1, maxBatch), maxPrecap, qwen4::BatchQsaPackCapacity()});
-        const int drafts = (isTp && threadTpState->dflashLookahead > 0)
-            ? threadTpState->dflashLookahead : Qwen4MtpDraftsPerStep();
+        const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : 0;
         const int verifyRows = drafts + 1;
-        if (maxBs < 1 || verifyRows < 2 || verifyRows > 8) return;
+        if (maxBs < 1 || verifyRows > 8) return;
+        if (hasDraft) {
+            const int device = isTp ? threadTpState->devices.front() : servingCache->layers.front().first->dataDeviceIds.front();
+            Qwen4CudaDeviceGuard guard({device});
+            (isTp ? threadTpState->ranks.front()->dflash : dflash)->ReserveDFlashProposalSlots(device, maxBs);
+        }
 
         // Drop any stale pre-ReserveServingCache dense-KV graph before capturing paged-KV graphs.
         if (isTp) {
@@ -11293,6 +11299,7 @@ namespace fastllm {
         const int vocab = std::max(16, Qwen4DictInt(weight.dicts, "vocab_size", 1024));
         GenerationConfig cfg;
         cfg.input_token_length = promptLen;
+        cfg.causalServingCache = true;
         cfg.output_token_limit = 2048;
         cfg.do_sample = true;
         cfg.top_k = 20;
@@ -11344,9 +11351,9 @@ namespace fastllm {
             auto allRanksCaptured = [&](int bs) {
                 if (isTp) {
                     return std::all_of(threadTpState->ranks.begin(), threadTpState->ranks.end(),
-                        [&](const auto &rk) { return rk->HasCapturedIndirectVerifyGraph(bs, verifyRows); });
+                        [&](const auto &rk) { return rk->HasCapturedIndirectGraph(bs, verifyRows); });
                 }
-                return HasCapturedIndirectVerifyGraph(bs, verifyRows);
+                return HasCapturedIndirectGraph(bs, verifyRows);
             };
             auto hasFreeHeadroom = [&]() {
                 const auto freeSizes = FastllmCudaGetFreeSizes();
@@ -11397,11 +11404,11 @@ namespace fastllm {
             }
             const double secs = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t0).count();
-            std::printf("[Fastllm] Qwen4 TP DFlash2 pre-captured verify+draft graphs: %d/%d (bs=1..%d, rows=%d) in %.2fs.\n",
-                        capturedCount, maxBs, maxBs, verifyRows, secs);
+            std::printf("[Fastllm] Qwen4 pre-captured %s graphs: %d/%d (bs=1..%d, rows=%d) in %.2fs.\n",
+                        hasDraft ? "DFlash2 verify+draft" : "decode", capturedCount, maxBs, maxBs, verifyRows, secs);
             std::fflush(stdout);
         } catch (const std::exception &e) {
-            std::fprintf(stderr, "[Fastllm] Qwen4 TP DFlash2 graph pre-capture skipped: %s\n", e.what());
+            std::fprintf(stderr, "[Fastllm] Qwen4 serving graph pre-capture skipped: %s\n", e.what());
         }
 #endif
     }
@@ -11934,7 +11941,7 @@ namespace fastllm {
             throw;
         }
         ClearWarmupCache(cache);
-        PreCaptureTpDFlashVerifyGraphs();
+        PreCaptureServingGraphs();
         if (!threadTpState && threadTpRank < 0 && GetMoeCpuCacheBytes() &&
             std::any_of(weights.begin(), weights.end(), [](const auto &layer) {
                 return layer.size() > 3 && layer[2] && layer[3] &&

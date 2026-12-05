@@ -127,6 +127,14 @@ namespace fastllm {
         }
     };
 
+    void Qwen3_5Model::ReserveDFlashProposalSlots(int device, int count) {
+        const int slots = dflashRuntimeBlockSize - 1;
+        if (slots <= 0 || dflashSelectorTopK <= 0) return;
+        std::lock_guard<std::mutex> lock(dflashProposalMutex);
+        while (int(dflashProposalSlots.size()) < count)
+            dflashProposalSlots.emplace_back(std::make_shared<Qwen35DFlashDeviceProposal>(device, slots, dflashSelectorTopK));
+    }
+
     // A graph keeps one reusable host packet. Unscheduled requests retain
     // their packet until consumption or cancellation; a busy slot uses the
     // ordinary eager result path, so a later replay cannot overwrite it.
@@ -32253,8 +32261,26 @@ namespace fastllm {
             const size_t selectionOffset = kvBytes + 2 * rowBytes;
             std::vector<uint8_t> packet(selectionOffset + sizeof(FastllmDFlashSelection));
             if (selectOnDevice) {
-                if (!context.deviceProposal || context.deviceProposal->tokens.dims.back() != slots)
-                    context.deviceProposal = std::make_shared<Qwen35DFlashDeviceProposal>(device, slots, dflashSelectorTopK);
+                auto matches = [&](const Qwen35DFlashDeviceProposal &proposal) {
+                    return proposal.slots == slots && proposal.topK == dflashSelectorTopK &&
+                           proposal.tokens.dataDeviceIds.front() == device;
+                };
+                if (!context.deviceProposal || !matches(*context.deviceProposal)) {
+                    context.deviceProposal.reset();
+                    {
+                        std::lock_guard<std::mutex> lock(dflashProposalMutex);
+                        for (auto &slot : dflashProposalSlots) {
+                            if (slot.use_count() == 1 && matches(*slot)) {
+                                FastllmCudaEventSynchronize(slot->ready);
+                                slot->pending = false;
+                                context.deviceProposal = slot;
+                                break;
+                            }
+                        }
+                    }
+                    if (!context.deviceProposal)
+                        context.deviceProposal = std::make_shared<Qwen35DFlashDeviceProposal>(device, slots, dflashSelectorTopK);
+                }
                 auto &out = *context.deviceProposal;
                 FastllmDFlashSelection selection{};
                 selection.verifyIds = (float *)out.verifyIds.cudaData;
@@ -32350,6 +32376,9 @@ namespace fastllm {
                 Data &attentionInput = buffers.attentionInput;
                 Data &query = buffers.query, &key = buffers.key, &value = buffers.value, &mergedQkv = buffers.mergedQkv;
                 auto runPrefix = [&]() {
+                    // Serving reuses its outer graph. A BLAS plan miss on another worker
+                    // must not start nested candidate timing captures.
+                    GraphCaptureScope capturePolicy(!generationConfig.causalServingCache);
                     RMSNorm(hiddenStates, weight[prefix + "input_layernorm.weight"],
                             dflashRmsNormEps, normalized);
                     RunDFlashLinear(normalized,
@@ -32519,6 +32548,7 @@ namespace fastllm {
                 Data &mlpDynamic = buffers.mlpDynamic, &mlpInput = buffers.mlpInput;
                 Data &mlpOutput = buffers.mlpOutput;
                 auto runTail = [&]() {
+                    GraphCaptureScope capturePolicy(!generationConfig.causalServingCache);
                     if (compute && !full) {
                         Qwen3CudaPrepareLocalOutput(buffers.tailInputHalf, device);
                         buffers.tailInputHalf.dataType = DataType::FLOAT16;
@@ -32552,6 +32582,7 @@ namespace fastllm {
                         mlpInput);
                 };
                 auto runMlp = [&]() {
+                    GraphCaptureScope capturePolicy(!generationConfig.causalServingCache);
                     auto gateupIt = weight.weight.find(
                         prefix + "mlp.gateup_proj.weight");
                     auto downIt = weight.weight.find(
@@ -32613,6 +32644,7 @@ namespace fastllm {
                     }
                 };
                 auto runMlpTail = [&]() {
+                    GraphCaptureScope capturePolicy(!generationConfig.causalServingCache);
                     dynamicConvolve(mlpOutput, mlpDynamic,
                         weight[prefix + "mlp_conv.base_kernel"], 1, buffers.convolvedMlp, &hiddenStates);
                 };

@@ -143,7 +143,7 @@ void Qwen4ExpModel::ClearServingBatchGraphs() {
 #endif
 }
 
-bool Qwen4ExpModel::HasCapturedIndirectVerifyGraph(int batch, int verifyRows) const {
+bool Qwen4ExpModel::HasCapturedIndirectGraph(int batch, int verifyRows) const {
 #ifdef USE_CUDA
     if (!servingBatchState || batch <= 0 || verifyRows <= 0) return false;
     auto ph = servingBatchState->graphs.find(-1);

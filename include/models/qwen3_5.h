@@ -495,6 +495,11 @@ namespace fastllm {
         int dflashConvKernelSize = 0;
         int dflashSelectorRank = 0;
         int dflashSelectorTopK = 0;
+#ifdef USE_CUDA
+        std::mutex dflashProposalMutex;
+        std::vector<std::shared_ptr<Qwen35DFlashDeviceProposal>> dflashProposalSlots;
+        void ReserveDFlashProposalSlots(int device, int count);
+#endif
         int dflashSlidingWindow = 0;
         float dflashRmsNormEps = 1e-6f;
         float dflashRopeTheta = 10000000.0f;

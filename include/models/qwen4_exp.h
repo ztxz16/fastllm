@@ -158,9 +158,9 @@ namespace fastllm {
         void RemoveDecodeServingRequest(const Data *key, bool reusable);
         void InvalidateServingBatchGraphs(const Data *key);
         void ClearServingBatchGraphs();
-        bool HasCapturedIndirectVerifyGraph(int batch, int verifyRows) const;
+        bool HasCapturedIndirectGraph(int batch, int verifyRows) const;
         bool HasPendingOutputTokens(const Data *cacheKey) const;
-        void PreCaptureTpDFlashVerifyGraphs();
+        void PreCaptureServingGraphs();
         std::vector<std::pair<Data, Data>> &BindDecodeServingCache(
             std::vector<std::pair<Data, Data>> &cache);
         void PublishDecodeServingCache(std::vector<std::pair<Data, Data>> &cache,
