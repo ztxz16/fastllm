@@ -109,6 +109,7 @@ namespace fastllm {
 
         bool TryRestoreHistoryCache(std::vector<int> &inputTokens,
                                     int &cacheLen) override;
+        bool TryRestoreMultimodalHistoryCache(ResponseContext *context) override;
         void OnResponseContextCreated(ResponseContext *context) override;
         std::vector<int> ForwardRequests(
                 const Data &inputIds, const std::vector<Data*> &attentionMasks,
@@ -216,6 +217,7 @@ namespace fastllm {
             // Non-owning scheduler cache vector; its lifetime spans Forward.
             std::vector<std::pair<Data, Data>> *cacheOwner = nullptr;
             bool reusableGraphRequest = false;
+            bool causalServingCache = false;
             // Non-owning: the bounded serving pool outlives this request state.
             DecodeServingSlot *servingSlot = nullptr;
             bool decodeGraphsFrozen = false;
@@ -258,6 +260,8 @@ namespace fastllm {
             // Token IDs cannot identify image/video embeddings or M-RoPE state.
             // Keep this flag through decode, including direct C++ forwards.
             bool hasMultimodalInput = false;
+            std::vector<ResponseContext::PrefixImage> prefixImages;
+            int mediaEnd = 0;
             std::vector<int> processedTokens;
             int prefixRequestId = 0;
             int lastPrefixSnapshotLen = 0;
@@ -299,6 +303,12 @@ namespace fastllm {
                                     std::shared_ptr<PagedCacheManager>>;
             std::vector<Pools> layers;
             Pools mtp;
+            // K/V page tables and the unfinished QSA group, indexed by the
+            // request's fixed recurrent slot. No new device storage on append.
+            std::vector<std::shared_ptr<Data>> pageMetadata;
+            // Partial compressed group at a saved prefix. Its lifetime follows
+            // the physical K page pinned by that prefix (including fork COW).
+            std::vector<std::shared_ptr<Data>> prefixTails;
             // KVMem admits one request. Retain its pinned backing and bounded
             // device allocation after warmup; each new request resets the map.
             std::map<int, std::shared_ptr<KvMemCache>> kvMemStorage;
@@ -422,6 +432,7 @@ namespace fastllm {
             std::vector<int> firstDeviceIds;
             std::vector<int> secondDeviceIds;
             bool qsaDeviceCache = false;
+            bool pagedIndex = false;
             Data qsaTailKeys;
             Data qsaTailPositions;
             Data qsaBlockKeys;
@@ -445,6 +456,7 @@ namespace fastllm {
         struct PendingPrefixRestore {
             int cachedLen = 0;
             std::vector<int> tokens;
+            std::vector<ResponseContext::PrefixImage> images;
             std::shared_ptr<PrefixSnapshot> snapshot;
         };
 
@@ -962,10 +974,13 @@ namespace fastllm {
 
         std::shared_ptr<PrefixSnapshot> FindPrefixSnapshotLocked(
             const std::vector<int> &tokens, int maxCachedLen,
-            int exactLen = -1) const;
+            int exactLen = -1, const std::vector<ResponseContext::PrefixImage> &images = {}) const;
         static std::shared_ptr<PrefixSnapshot> FindCommonPrefixSnapshot(
             const std::vector<Qwen4ExpModel *> &models,
-            const std::vector<int> &tokens, int maxCachedLen);
+            const std::vector<int> &tokens, int maxCachedLen,
+            const std::vector<ResponseContext::PrefixImage> &images = {});
+        bool FindHistoryForRequest(std::vector<int> &tokens, int &cacheLen,
+                                   const std::vector<ResponseContext::PrefixImage> &images);
         bool RestoreThreadTpPrefixSnapshot(
             ResponseContext *context,
             const std::shared_ptr<PrefixSnapshot> &snapshot);

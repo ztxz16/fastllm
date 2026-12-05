@@ -669,7 +669,8 @@ namespace fastllm {
         void Qwen4DetachBorrowedCudaTensor(
                 Data &data, bool growFullAttentionCache = true) {
             if (data.kvMemCache || data.dataDevice != DataDevice::CUDA ||
-                !data.cudaDataBorrowed || data.cudaData == nullptr || data.isPagedKVCache) {
+                !data.cudaDataBorrowed || data.cudaData == nullptr || data.isPagedKVCache ||
+                Qwen4IsPagedIndex(data) || (!growFullAttentionCache && data.isFake)) {
                 return;
             }
             Qwen4CudaDeviceGuard deviceGuard(data.dataDeviceIds);
@@ -751,6 +752,15 @@ namespace fastllm {
             char *end = nullptr;
             const long parsed = std::strtol(value, &end, 10);
             return end == value ? fallback : (int)parsed;
+        }
+
+        int Qwen4PrefixSnapshotMaxRecords() {
+            return std::max(1, Qwen4EnvInt("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", 8));
+        }
+
+        long long Qwen4PrefixSnapshotByteLimit(size_t ranks) {
+            return (std::max(1, Qwen4EnvInt("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_MB", 4096)) *
+                    (1LL << 20)) / static_cast<long long>(ranks);
         }
 
         float Qwen4MtpMinProbability() {
@@ -5023,7 +5033,7 @@ namespace fastllm {
 
         bool Qwen4CopyCompactCacheTensor(
                 const Data &source, Data &destination,
-                bool allowEmpty = false) {
+                bool allowEmpty = false, bool deferredTable = false) {
             if (source.dims.empty() || source.Count(0) == 0) {
                 destination = Data();
                 return allowEmpty;
@@ -5032,7 +5042,7 @@ namespace fastllm {
             // reuse is disabled for KVMem, like the generic KVMem backend.
             if (source.kvMemCache) return false;
             if (Qwen4IsPagedKV(source)) {
-                Qwen4SharePagedCache(source, destination);
+                Qwen4SharePagedCache(source, destination, !deferredTable);
                 return true;
             }
             if (source.multiDeviceData ||
@@ -5145,6 +5155,16 @@ namespace fastllm {
 
     bool Qwen4ExpModel::CanCloneMtpPrefixState(
             const MtpRuntimeState &source, int cachedLen) const {
+        if (threadTpRank > 0 && threadTpOwner && threadTpOwner->hasDFlash)
+            return true; // Only rank zero owns draft weights and KV.
+        if (source.dflashSession) {
+            const auto &draft = source.dflashSession->proposal;
+            return cachedLen > 0 && draft.committedTokens == cachedLen && !draft.draftKeyValues.empty() &&
+                std::all_of(draft.draftKeyValues.begin(), draft.draftKeyValues.end(), [&](const auto &kv) {
+                    return kv.first.dims.size() == 3 && kv.first.dims == kv.second.dims &&
+                           kv.first.dims[1] > 0 && kv.first.dims[1] <= cachedLen;
+                });
+        }
         const int expectedMtpLength = std::max(0, cachedLen - 1);
         const auto cacheLength = [](const Data &cache) {
             return cache.dims.size() > 1 ? cache.dims[1] : 0;
@@ -5167,6 +5187,19 @@ namespace fastllm {
 
         std::shared_ptr<MtpRuntimeState> cloned =
             std::make_shared<MtpRuntimeState>();
+        if (threadTpRank > 0 && threadTpOwner && threadTpOwner->hasDFlash) return cloned;
+        if (source.dflashSession) {
+            cloned->dflashSession = std::make_shared<QwenDFlashSession>();
+            auto &dst = cloned->dflashSession->proposal;
+            const auto &src = source.dflashSession->proposal;
+            dst.committedTokens = src.committedTokens;
+            dst.draftKeyValues.resize(src.draftKeyValues.size());
+            for (size_t i = 0; i < src.draftKeyValues.size(); ++i) {
+                if (!Qwen4CopyCompactCacheTensor(src.draftKeyValues[i].first, dst.draftKeyValues[i].first) ||
+                    !Qwen4CopyCompactCacheTensor(src.draftKeyValues[i].second, dst.draftKeyValues[i].second)) return nullptr;
+            }
+            return cloned;
+        }
         if (!Qwen4CopyCompactCacheTensor(
                 source.key, cloned->key, true) ||
             !Qwen4CopyCompactCacheTensor(
@@ -5181,22 +5214,28 @@ namespace fastllm {
         const RequestState &sourceAttention = source.attentionState;
         RequestState &clonedAttention = cloned->attentionState;
         clonedAttention.servingCache = sourceAttention.servingCache;
+        clonedAttention.causalServingCache = sourceAttention.causalServingCache;
         clonedAttention.indexerRawKeys = sourceAttention.indexerRawKeys;
         clonedAttention.indexerPositions = sourceAttention.indexerPositions;
         clonedAttention.indexerBlockKeys = sourceAttention.indexerBlockKeys;
         clonedAttention.geometricCacheGrowthReadyLayers =
             sourceAttention.geometricCacheGrowthReadyLayers;
+        const auto index = sourceAttention.indexerBlockKeyTensors.find(block_cnt);
+        const bool paged = index != sourceAttention.indexerBlockKeyTensors.end() &&
+            index->second && Qwen4IsPagedIndex(*index->second);
         if (!Qwen4CopyCompactQsaTensorMap(
                 sourceAttention.indexerTailKeyTensors,
                 clonedAttention.indexerTailKeyTensors) ||
             !Qwen4CopyCompactQsaTensorMap(
                 sourceAttention.indexerTailPositionTensors,
                 clonedAttention.indexerTailPositionTensors) ||
-            !Qwen4CopyCompactQsaTensorMap(
+            (!paged && !Qwen4CopyCompactQsaTensorMap(
                 sourceAttention.indexerBlockKeyTensors,
-                clonedAttention.indexerBlockKeyTensors)) {
+                clonedAttention.indexerBlockKeyTensors))) {
             return nullptr;
         }
+        if (paged)
+            Qwen4BindPagedIndex(cloned->key, cloned->key.dims[1], max_positions, clonedAttention.indexerBlockKeyTensors[block_cnt]);
         return cloned;
     }
 
@@ -5220,9 +5259,8 @@ namespace fastllm {
         Qwen4CopyRuntimeTensor(
             state.pleConvHistoryTensors[1],
             checkpoint.pleConvHistoryTensors[1], &copies);
-        // CUDA-backed speculative checkpoints normally keep the incomplete
-        // QSA group in the device tail and the completed prefix in the pinned
-        // mirror. Recording the logical length is therefore sufficient;
+        // Completed QSA groups stay in their existing storage (paged on GPU
+        // for serving). Checkpoint just the incomplete group and its length;
         // copying every history to std::vector here would synchronize all
         // full-attention layers and move tens of MiB per verifier round.
         checkpoint.indexerRawKeys.clear();
@@ -5450,6 +5488,29 @@ namespace fastllm {
             checkpoint.valueLengths[layer] =
                 second.dims.size() > 1 ? second.dims[1] : 0;
             qsaLengths[layer] = checkpoint.keyLengths[layer];
+#ifdef USE_CUDA
+            // The target checkpoint lives no longer than the reference to this
+            // request's slot. Reserve the rollback tail alongside its live tail.
+            if (state.causalServingCache && state.servingCache && Qwen4IsPagedKV(first)) {
+                auto &meta = state.servingCache->pageMetadata[layer];
+                auto keys = state.indexerTailKeyTensors.find(layer);
+                auto pos = state.indexerTailPositionTensors.find(layer);
+                if (meta && first.cudaDataBorrowed && keys != state.indexerTailKeyTensors.end() &&
+                    pos != state.indexerTailPositionTensors.end() && keys->second && pos->second) {
+                    const int ratio = indexerCompressRatio;
+                    auto *live = static_cast<float*>(first.cudaData) + 2 * first.pagedKVCacheData->maxPages;
+                    if (keys->second->cudaData == live) {
+                        auto *backup = live + ratio * (indexerHeadDim + 3);
+                        const int rows = keys->second->dims[0];
+                        const int axes = pos->second->dims.size() == 1 ? 1 : pos->second->dims[1];
+                        Qwen4BindIndexTail(checkpoint.request.indexerTailKeyTensors[layer], backup, *meta,
+                                           rows, indexerHeadDim, ratio, false);
+                        Qwen4BindIndexTail(checkpoint.request.indexerTailPositionTensors[layer],
+                                           backup + ratio * indexerHeadDim, *meta, rows, axes, ratio, false);
+                    }
+                }
+            }
+#endif
         }
         CaptureRequestRuntimeCheckpoint(
             state, qsaLengths, checkpoint.request, &copies);
@@ -6294,6 +6355,10 @@ namespace fastllm {
 #ifdef USE_CUDA
             std::shared_ptr<QsaHostMirrorTransfer> &transfer =
                 state.indexerHostMirrorTransfers[layer];
+            if (blockCache && Qwen4IsPagedIndex(*blockCache)) {
+                state.geometricCacheGrowthReadyLayers.insert(layer);
+                continue;
+            }
             if (transfer == nullptr) {
                 transfer = std::make_shared<QsaHostMirrorTransfer>();
             }
@@ -6641,7 +6706,7 @@ namespace fastllm {
         const int length = previousLength + sequence;
         const int completed = ((oldTail + sequence) / indexerCompressRatio) * indexerCompressRatio;
         auto &request = state.attentionState;
-        if (completed) {
+        if (completed && !Qwen4IsPagedIndex(*request.indexerBlockKeyTensors[block_cnt])) {
             int queued = previousLength - oldTail;
             auto &transfer = request.indexerHostMirrorTransfers[block_cnt];
             if (oldTail) {
@@ -7630,7 +7695,7 @@ namespace fastllm {
     Qwen4ExpModel::FindPrefixSnapshotLocked(
             const std::vector<int> &tokens,
             int maxCachedLen,
-            int exactLen) const {
+            int exactLen, const std::vector<ResponseContext::PrefixImage> &images) const {
         std::shared_ptr<PrefixSnapshot> best;
         for (const auto &snapshot : this->prefixSnapshots) {
             if (snapshot == nullptr || snapshot->cachedLen <= 0 ||
@@ -7638,9 +7703,13 @@ namespace fastllm {
                 snapshot->cachedLen > (int)tokens.size()) {
                 continue;
             }
+            if (snapshot->state.hasMultimodalInput != !images.empty()) continue;
             if (exactLen >= 0 && snapshot->cachedLen != exactLen) {
                 continue;
             }
+            const auto end = std::lower_bound(images.begin(), images.end(), snapshot->cachedLen,
+                [](const auto &image, int boundary) { return image.first < boundary; });
+            if (!std::equal(images.begin(), end, snapshot->state.prefixImages.begin(), snapshot->state.prefixImages.end())) continue;
             if ((int)snapshot->tokens.size() != snapshot->cachedLen ||
                 !std::equal(snapshot->tokens.begin(), snapshot->tokens.end(),
                             tokens.begin())) {
@@ -7658,7 +7727,8 @@ namespace fastllm {
     std::shared_ptr<Qwen4ExpModel::PrefixSnapshot>
     Qwen4ExpModel::FindCommonPrefixSnapshot(
             const std::vector<Qwen4ExpModel *> &models,
-            const std::vector<int> &tokens, int maxCachedLen) {
+            const std::vector<int> &tokens, int maxCachedLen,
+            const std::vector<ResponseContext::PrefixImage> &images) {
         if (models.empty()) return nullptr;
         std::vector<std::unique_lock<std::mutex>> locks;
         for (auto *model : models) locks.emplace_back(model->prefixCacheMutex);
@@ -7668,13 +7738,13 @@ namespace fastllm {
         // the prompt until all ranks have the exact same prefix; try an older
         // common boundary if the longest candidate is incomplete.
         while (maxCachedLen > 0) {
-            auto first = models[0]->FindPrefixSnapshotLocked(tokens, maxCachedLen);
+            auto first = models[0]->FindPrefixSnapshotLocked(tokens, maxCachedLen, -1, images);
             if (!first) return nullptr;
             shards.clear();
             shards.push_back(first);
             for (size_t rank = 1; rank < models.size(); ++rank) {
                 auto shard = models[rank]->FindPrefixSnapshotLocked(
-                    tokens, first->cachedLen, first->cachedLen);
+                    tokens, first->cachedLen, first->cachedLen, images);
                 if (!shard) break;
                 shards.push_back(shard);
             }
@@ -7696,7 +7766,7 @@ namespace fastllm {
     bool Qwen4ExpModel::ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen) const {
-        if (dflash || kvMemConfig.enabled || state.hasMultimodalInput || autoWarmupRunning.load() ||
+        if (kvMemConfig.enabled || (state.hasMultimodalInput && state.prefixImages.empty()) || autoWarmupRunning.load() ||
             !Qwen4PrefixCacheEnabled() ||
             (int)pastKeyValues.size() < this->block_cnt) {
             return false;
@@ -7719,9 +7789,10 @@ namespace fastllm {
         const int interval = std::max(1, fastllm::GetPageLen()) *
             std::max(1, Qwen4EnvInt(
                 "FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES", 16));
-        return cachedLen > 0 &&
+        return cachedLen > 0 && cachedLen >= state.mediaEnd &&
             cachedLen == (int)state.processedTokens.size() &&
-            cachedLen - state.lastPrefixSnapshotLen >= interval;
+            (cachedLen - state.lastPrefixSnapshotLen >= interval ||
+             (state.hasMultimodalInput && !state.lastPrefixSnapshotLen));
     }
 
     void Qwen4ExpModel::MaybeRecordPrefixSnapshot(
@@ -7736,7 +7807,7 @@ namespace fastllm {
         {
             std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
             auto existing = FindPrefixSnapshotLocked(
-                state.processedTokens, cachedLen, cachedLen);
+                state.processedTokens, cachedLen, cachedLen, state.prefixImages);
             if (existing != nullptr) {
                 existing->timestamp = ++this->prefixSnapshotTimestamp;
                 state.lastPrefixSnapshotLen = cachedLen;
@@ -7750,13 +7821,13 @@ namespace fastllm {
             return;
         }
 
-        // Snapshot state is copied by value. Complete the asynchronous groups
-        // and materialize the device-resident PLE/QSA histories once at this
-        // boundary so the snapshot has a self-sufficient generic fallback
-        // representation.
-        if (threadTpRank <= 0) MaterializePLEHostHistory(state);
+        // The generic QSA fallback needs raw keys that cannot be recovered from
+        // compressed blocks. Full attention KV pages themselves stay on device.
+        const auto &pleHistory = state.pleConvHistoryTensors[state.pleConvHistoryIndex];
         for (int layer = 0; layer < this->block_cnt; layer++) {
-            if (!this->IsLinearAttentionLayer(layer)) {
+            const auto index = state.indexerBlockKeyTensors.find(layer);
+            if (!this->IsLinearAttentionLayer(layer) &&
+                (index == state.indexerBlockKeyTensors.end() || !index->second || !Qwen4IsPagedIndex(*index->second))) {
                 MaterializeQsaHostHistory(layer, cachedLen, state);
             }
         }
@@ -7772,7 +7843,7 @@ namespace fastllm {
                   tensor->cpuData != nullptr));
         };
 
-        uint64_t tensorBytes = 0;
+        uint64_t tensorBytes = pleHistory ? pleHistory->GetBytes() : 0;
         for (int layer = 0; layer < this->block_cnt; layer++) {
             const Data &first = pastKeyValues[layer].first;
             const Data &second = pastKeyValues[layer].second;
@@ -7796,12 +7867,6 @@ namespace fastllm {
             const auto positions = state.indexerPositions.find(layer);
             const size_t expectedRaw = (size_t)cachedLen *
                 this->indexerKvHeads * this->indexerHeadDim;
-            if (raw == state.indexerRawKeys.end() ||
-                raw->second.size() != expectedRaw ||
-                positions == state.indexerPositions.end() ||
-                positions->second.size() != (size_t)cachedLen) {
-                return;
-            }
             const auto tailKeys =
                 state.indexerTailKeyTensors.find(layer);
             const auto tailPositions =
@@ -7818,7 +7883,7 @@ namespace fastllm {
                  (tailPositions !=
                       state.indexerTailPositionTensors.end() &&
                   validQsaTensor(
-                      tailPositions->second, {expectedTail}))) &&
+                      tailPositions->second, state.hasMultimodalInput ? std::vector<int>{expectedTail, 3} : std::vector<int>{expectedTail}))) &&
                 (expectedBlockCount == 0 ||
                  (blockTensor !=
                       state.indexerBlockKeyTensors.end() &&
@@ -7842,7 +7907,7 @@ namespace fastllm {
             if (raw == state.indexerRawKeys.end() ||
                 raw->second.size() != expectedRaw ||
                 positions == state.indexerPositions.end() ||
-                positions->second.size() != (size_t)cachedLen ||
+                positions->second.size() != (size_t)cachedLen * (state.hasMultimodalInput ? 3 : 1) ||
                 blocks == state.indexerBlockKeys.end() ||
                 blocks->second.size() != expectedBlocks) {
                 return;
@@ -7861,26 +7926,28 @@ namespace fastllm {
         for (const auto &item : state.indexerBlockKeys) {
             stateBytes += (uint64_t)item.second.size() * sizeof(float);
         }
-        std::shared_ptr<MtpRuntimeState> mtpSnapshotState;
         if (state.mtpState != nullptr) {
             // Unlike the target request state, the MTP attention state is not
             // visited by the target snapshot validation loop above.  Finish
             // its asynchronous QSA host mirror before dropping the transfer
             // object in CloneMtpPrefixState, so the restored request can seed
             // a new mirror from a complete host history.
-            MaterializeQsaHostHistory(
-                this->block_cnt, std::max(0, cachedLen - 1),
-                state.mtpState->attentionState);
-            mtpSnapshotState = CloneMtpPrefixState(
-                *state.mtpState, cachedLen);
-            if (mtpSnapshotState == nullptr) {
-                return;
+            const auto &mtpBlocks = state.mtpState->attentionState.indexerBlockKeyTensors;
+            auto index = mtpBlocks.find(block_cnt);
+            if (!dflash && !(threadTpOwner && threadTpOwner->hasDFlash) &&
+                (index == mtpBlocks.end() || !index->second || !Qwen4IsPagedIndex(*index->second))) {
+                MaterializeQsaHostHistory(this->block_cnt, std::max(0, cachedLen - 1),
+                                          state.mtpState->attentionState);
             }
-            tensorBytes += mtpSnapshotState->key.GetBytes() +
-                mtpSnapshotState->value.GetBytes() +
-                mtpSnapshotState->deferredTargetHidden.GetBytes();
+            if (state.mtpState->dflashSession) {
+                for (const auto &kv : state.mtpState->dflashSession->proposal.draftKeyValues)
+                    tensorBytes += Qwen4DenseLogicalBytes(kv.first) + Qwen4DenseLogicalBytes(kv.second);
+            }
+            tensorBytes += state.mtpState->key.GetBytes() +
+                state.mtpState->value.GetBytes() +
+                state.mtpState->deferredTargetHidden.GetBytes();
             const RequestState &mtpAttention =
-                mtpSnapshotState->attentionState;
+                state.mtpState->attentionState;
             tensorBytes += Qwen4RuntimeTensorMapBytes(
                 mtpAttention.indexerTailKeyTensors);
             tensorBytes += Qwen4RuntimeTensorMapBytes(
@@ -7895,12 +7962,8 @@ namespace fastllm {
                 mtpAttention.indexerBlockKeys);
         }
         const uint64_t snapshotBytes = tensorBytes + stateBytes;
-        const uint64_t maxSnapshotBytes =
-            (uint64_t)std::max(
-                1, Qwen4EnvInt(
-                    "FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_MB", 4096)) *
-            1024ULL * 1024ULL /
-            (threadTpOwner ? threadTpOwner->devices.size() : 1);
+        const uint64_t maxSnapshotBytes = Qwen4PrefixSnapshotByteLimit(
+            threadTpOwner ? threadTpOwner->devices.size() : 1);
         if (snapshotBytes > maxSnapshotBytes) {
             state.lastPrefixSnapshotLen = cachedLen;
             if (Qwen4PrefixCacheDebugEnabled()) {
@@ -7932,12 +7995,16 @@ namespace fastllm {
         snapshot->stateBytes = stateBytes;
         snapshot->tokens = state.processedTokens;
         snapshot->state = state;
-        snapshot->state.mtpState = mtpSnapshotState;
-        snapshot->state.mtpDisabled = mtpSnapshotState == nullptr;
+        if (state.mtpState) {
+            snapshot->state.mtpState = CloneMtpPrefixState(*state.mtpState, cachedLen);
+            if (!snapshot->state.mtpState) return;
+        }
+        snapshot->state.mtpDisabled = !snapshot->state.mtpState;
         snapshot->state.borrowedPrefixSnapshot.reset();
         snapshot->state.pleConvHistoryTensors[0].reset();
         snapshot->state.pleConvHistoryTensors[1].reset();
         snapshot->state.pleConvHistoryIndex = 0;
+        Qwen4CopyRuntimeTensor(pleHistory, snapshot->state.pleConvHistoryTensors[0]);
         snapshot->state.indexerHostMirrorTransfers.clear();
         snapshot->state.indexerTailKeyTensors.clear();
         snapshot->state.indexerTailPositionTensors.clear();
@@ -7959,10 +8026,10 @@ namespace fastllm {
                 pastKeyValues[layer].second.dataDeviceIds;
             if (!Qwen4CopyCompactCacheTensor(
                     pastKeyValues[layer].first,
-                    layerSnapshot.first) ||
+                    layerSnapshot.first, false, state.causalServingCache) ||
                 !Qwen4CopyCompactCacheTensor(
                     pastKeyValues[layer].second,
-                    layerSnapshot.second)) {
+                    layerSnapshot.second, false, state.causalServingCache)) {
                 return;
             }
             if (layerSnapshot.linear) {
@@ -7989,7 +8056,7 @@ namespace fastllm {
                  (tailPositions !=
                       state.indexerTailPositionTensors.end() &&
                   validQsaTensor(
-                      tailPositions->second, {tailCount}))) &&
+                      tailPositions->second, state.hasMultimodalInput ? std::vector<int>{tailCount, 3} : std::vector<int>{tailCount}))) &&
                 (blockCount == 0 ||
                  (blockKeys != state.indexerBlockKeyTensors.end() &&
                   validQsaTensor(
@@ -7999,6 +8066,33 @@ namespace fastllm {
                 continue;
             }
             layerSnapshot.qsaDeviceCache = true;
+            layerSnapshot.pagedIndex = blockKeys != state.indexerBlockKeyTensors.end() &&
+                blockKeys->second && Qwen4IsPagedIndex(*blockKeys->second);
+#ifdef USE_CUDA
+            if (layerSnapshot.pagedIndex && tailCount > 0 && state.servingCache &&
+                state.servingCache->prefixTails[layer]) {
+                // A shared partial K page is copied before the next append.
+                // The saved tail therefore stays immutable for all its readers.
+                const auto &storage = *state.servingCache->prefixTails[layer];
+                Qwen4CudaDeviceGuard deviceGuard(storage.dataDeviceIds);
+                const int lastPage = layerSnapshot.first.pageIndex.back();
+                auto *dst = static_cast<float*>(storage.cudaData) + lastPage * storage.strides[0];
+                auto saveTail = [&](const Data &source, Data &target, float *ptr) {
+                    target.isFake = target.cudaDataBorrowed = true;
+                    target.dataDevice = CUDA;
+                    target.dataDeviceIds = storage.dataDeviceIds;
+                    target.dataType = FLOAT32;
+                    target.UpdateUnitSize();
+                    target.Resize(source.dims);
+                    target.cudaData = ptr;
+                    FastllmCudaCopyFromDeviceToDevice(ptr, source.cudaData, target.GetBytes());
+                };
+                saveTail(*tailKeys->second, layerSnapshot.qsaTailKeys, dst);
+                saveTail(*tailPositions->second, layerSnapshot.qsaTailPositions,
+                         dst + (indexerCompressRatio - 1) * indexerHeadDim);
+                continue;
+            }
+#endif
             if ((tailCount > 0 &&
                  (!Qwen4CopyCompactQsaTensor(
                       *tailKeys->second,
@@ -8006,7 +8100,7 @@ namespace fastllm {
                   !Qwen4CopyCompactQsaTensor(
                       *tailPositions->second,
                       layerSnapshot.qsaTailPositions))) ||
-                (blockCount > 0 &&
+                (blockCount > 0 && !Qwen4IsPagedIndex(*blockKeys->second) &&
                  !Qwen4CopyCompactQsaTensor(
                      *blockKeys->second,
                      layerSnapshot.qsaBlockKeys))) {
@@ -8019,7 +8113,7 @@ namespace fastllm {
         {
             std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
             auto existing = FindPrefixSnapshotLocked(
-                snapshot->tokens, cachedLen, cachedLen);
+                snapshot->tokens, cachedLen, cachedLen, snapshot->state.prefixImages);
             if (existing != nullptr) {
                 existing->timestamp = ++this->prefixSnapshotTimestamp;
             } else {
@@ -8055,9 +8149,7 @@ namespace fastllm {
                 this->prefixSnapshots.erase(oldest);
             }
 
-            const int maxRecords = std::max(
-                1, Qwen4EnvInt(
-                    "FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", 8));
+            const int maxRecords = Qwen4PrefixSnapshotMaxRecords();
             for (const auto &item : this->prefixSnapshots) {
                 if (item != nullptr) {
                     recordBytes += item->tensorBytes + item->stateBytes;
@@ -8102,8 +8194,19 @@ namespace fastllm {
 
     bool Qwen4ExpModel::TryRestoreHistoryCache(
             std::vector<int> &inputTokens, int &cacheLen) {
+        return FindHistoryForRequest(inputTokens, cacheLen, {});
+    }
+
+    bool Qwen4ExpModel::TryRestoreMultimodalHistoryCache(ResponseContext *context) {
+        context->SetImagePrefixKeys(imageTokenId);
+        return !context->prefixImages.empty() &&
+            FindHistoryForRequest(context->currentTokens, context->cacheLen, context->prefixImages);
+    }
+
+    bool Qwen4ExpModel::FindHistoryForRequest(std::vector<int> &inputTokens, int &cacheLen,
+            const std::vector<ResponseContext::PrefixImage> &images) {
         cacheLen = 0;
-        if (dflash || !Qwen4PrefixCacheEnabled() || inputTokens.size() <= 1) {
+        if (!Qwen4PrefixCacheEnabled() || inputTokens.size() <= 1) {
             return false;
         }
 
@@ -8115,13 +8218,13 @@ namespace fastllm {
             std::vector<Qwen4ExpModel *> models;
             for (auto &rank : threadTpState->ranks) models.push_back(rank.get());
             snapshot = FindCommonPrefixSnapshot(
-                models, inputTokens, (int)inputTokens.size() - 1);
+                models, inputTokens, (int)inputTokens.size() - 1, images);
         }
         {
             std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
             if (!threadTpState) {
                 snapshot = FindPrefixSnapshotLocked(
-                    inputTokens, (int)inputTokens.size() - 1);
+                    inputTokens, (int)inputTokens.size() - 1, -1, images);
             }
             if (snapshot == nullptr) {
                 return false;
@@ -8132,6 +8235,7 @@ namespace fastllm {
             PendingPrefixRestore pending;
             pending.cachedLen = snapshot->cachedLen;
             pending.tokens = inputTokens;
+            pending.images = images;
             pending.snapshot = snapshot;
             this->pendingPrefixRestores.push_back(std::move(pending));
             while (this->pendingPrefixRestores.size() > 64) {
@@ -8152,7 +8256,7 @@ namespace fastllm {
     bool Qwen4ExpModel::RestorePrefixSnapshot(
             ResponseContext *context,
             const std::shared_ptr<PrefixSnapshot> &snapshot) {
-        if (context == nullptr || !context->multimodalInput.empty() ||
+        if (context == nullptr || (!context->multimodalInput.empty() && context->prefixImages.empty()) ||
             snapshot == nullptr || snapshot->cachedLen != context->cacheLen) {
             return false;
         }
@@ -8165,7 +8269,7 @@ namespace fastllm {
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig,
             const std::shared_ptr<PrefixSnapshot> &snapshot) {
-        if (snapshot == nullptr || snapshot->state.hasMultimodalInput ||
+        if (snapshot == nullptr ||
             snapshot->cachedLen <= 0 ||
             (int)snapshot->layers.size() < this->block_cnt ||
             (int)pastKeyValues.size() < this->block_cnt ||
@@ -8173,7 +8277,7 @@ namespace fastllm {
                 snapshot->cachedLen) {
             return false;
         }
-        if (snapshot->state.mtpState == nullptr &&
+        if (snapshot->state.mtpState == nullptr && !snapshot->state.hasMultimodalInput &&
             MtpSupportsGenerationConfig(generationConfig)) {
             // A snapshot recorded while MTP was disabled cannot reconstruct
             // the missing draft KV state. Retire it and recompute once; the
@@ -8202,9 +8306,9 @@ namespace fastllm {
                      (layerSnapshot.qsaTailKeys.dims !=
                           std::vector<int>({tailCount,
                                             this->indexerHeadDim}) ||
-                      layerSnapshot.qsaTailPositions.dims !=
-                          std::vector<int>({tailCount}))) ||
-                    (blockCount > 0 &&
+                      layerSnapshot.qsaTailPositions.dims != (snapshot->state.hasMultimodalInput
+                          ? std::vector<int>{tailCount, 3} : std::vector<int>{tailCount}))) ||
+                    (blockCount > 0 && !layerSnapshot.pagedIndex &&
                      layerSnapshot.qsaBlockKeys.dims !=
                          std::vector<int>({blockCount,
                                            this->indexerHeadDim}))) {
@@ -8213,7 +8317,7 @@ namespace fastllm {
             }
         }
 
-        auto restoreTensor = [](const Data &source, Data &destination,
+        auto restoreTensor = [&](const Data &source, Data &destination,
                                 bool linear, DataDevice targetDevice,
                                 const std::vector<int> &targetDeviceIds)
                                 -> bool {
@@ -8222,6 +8326,10 @@ namespace fastllm {
                 source.dataDevice == DataDevice::CUDA &&
                 (targetDeviceIds.empty() ||
                  targetDeviceIds == source.dataDeviceIds)) {
+                if (Qwen4IsPagedKV(source) && snapshot->state.causalServingCache && !source.cudaData) {
+                    Qwen4SharePagedCache(source, destination, false);
+                    return true;
+                }
                 return Qwen4BorrowCudaTensor(
                     source, destination, linear);
             }
@@ -8301,6 +8409,9 @@ namespace fastllm {
         }
 
         RequestState restored = snapshot->state;
+        const auto &activeHistory = snapshot->state.pleConvHistoryTensors[0];
+        restored.pleConvHistoryTensors[0].reset();
+        Qwen4CopyRuntimeTensor(activeHistory, restored.pleConvHistoryTensors[0]);
         if (snapshot->state.mtpState != nullptr) {
             restored.mtpState = CloneMtpPrefixState(
                 *snapshot->state.mtpState, snapshot->cachedLen);
@@ -8344,6 +8455,9 @@ namespace fastllm {
                 restored.indexerTailPositionTensors[layer] =
                     tailPositions;
             }
+            if (layerSnapshot.pagedIndex) {
+                Qwen4BindPagedIndex(pastKeyValues[layer].first, snapshot->cachedLen, max_positions, blockKeys);
+            }
             if (blockKeys != nullptr) {
                 restored.indexerBlockKeyTensors[layer] =
                     blockKeys;
@@ -8380,49 +8494,38 @@ namespace fastllm {
             (int)pastKeyValues.size() >= this->block_cnt,
             "Qwen4-Exp multimodal inference received too few cache slots.");
 
-        // Independent prefix snapshots are also recorded inside ForwardTarget,
-        // after the first visual prefill. Mark the whole request, including
-        // callers that use ForwardMultimodal without a ResponseContext.
-        {
-            std::lock_guard<std::mutex> guard(this->stateMutex);
-            this->requestStates[&pastKeyValues[0].first].hasMultimodalInput = true;
-        }
-
-        // The payload remains attached to the response context during decode.
-        // Only the first call has an empty target cache and needs the visual
-        // encoder; later calls use the stored M-RoPE delta with normal text
-        // decode.
-        if (!pastKeyValues.empty() &&
-            !pastKeyValues[0].second.dims.empty()) {
-            Data adjustedPositionIds;
-            auto delta = multimodalInput.find("mrope_position_delta");
-            if (delta != multimodalInput.end() && !delta->second.empty() &&
-                delta->second[0] != nullptr) {
-                AdjustPositionIdsWithDelta(
-                    positionIds, *delta->second[0], adjustedPositionIds);
-            } else {
-                adjustedPositionIds.CopyFrom(positionIds);
-            }
-            std::vector<float> *logits = nullptr;
-            if (retLogits != nullptr && !retLogits->empty()) {
-                logits = (*retLogits)[0];
-            }
-            return {Forward(inputIds, attentionMask, adjustedPositionIds,
-                            pastKeyValues, generationConfig,
-                            lastTokens, logits)};
-        }
-
-        PrepareWeights();
         RequestState *requestState;
         {
-            std::lock_guard<std::mutex> guard(this->stateMutex);
-            requestState = &this->requestStates[&pastKeyValues[0].first];
-            // Draft state cannot be reconstructed from the visual encoder's
-            // replacement embeddings. Keep this request on exact target-model
-            // decoding; ordinary text requests retain MTP.
+            std::lock_guard<std::mutex> guard(stateMutex);
+            requestState = &requestStates[&pastKeyValues[0].first];
+            requestState->hasMultimodalInput = true;
             requestState->mtpDisabled = true;
             requestState->mtpState.reset();
         }
+        const bool rawMedia = multimodalInput.count("image_frames") || multimodalInput.count("video_frames");
+        const bool newMedia = rawMedia && !multimodalInput.count("mrope_position_delta");
+        const int restored = newMedia && !requestState->prefixImages.empty() ? (int)requestState->processedTokens.size() : 0;
+        if (!restored && !pastKeyValues[0].second.dims.empty()) {
+            Data positions;
+            auto delta = multimodalInput.find("mrope_position_delta");
+            if (delta != multimodalInput.end() && !delta->second.empty() && delta->second[0])
+                AdjustPositionIdsWithDelta(positionIds, *delta->second[0], positions);
+            else {
+                // Direct callers can supply their own scalar decode positions.
+                return {Forward(inputIds, attentionMask, positionIds, pastKeyValues, generationConfig,
+                    lastTokens, retLogits && !retLogits->empty() ? retLogits->front() : nullptr)};
+            }
+            if (threadTpState) return ForwardThreadTp(1, inputIds, attentionMask, positions,
+                pastKeyValues, generationConfig, lastTokens, retLogits);
+            return ForwardTarget(1, inputIds, attentionMask, positions, pastKeyValues,
+                generationConfig, lastTokens, retLogits, nullptr, nullptr, nullptr, nullptr,
+                false, false, false);
+        }
+        PrepareWeights();
+        auto splitCpu = [](const Data &input, int axis, int start, int end, Data &output) {
+            ((Executor*)GetExecutor())->RunOnDevice("cpu", "Split", {{"input", (Data*)&input}, {"output", &output}},
+                {}, {{"axis", axis}, {"start", start}, {"end", end}});
+        };
 
         auto &mutableInputs = const_cast<
             std::map<std::string, std::vector<Data *>> &>(multimodalInput);
@@ -8443,13 +8546,17 @@ namespace fastllm {
         auto mropePositions = multimodalInput.find("mrope_position_ids");
         if (hasRawMedia) {
             std::vector<std::vector<int>> imageGrids, videoGrids;
+            const int cachedImageRows = restored ? std::count(requestState->processedTokens.begin(),
+                requestState->processedTokens.end(), imageTokenId) : 0;
+            const auto keys = multimodalInput.find("image_cache_keys");
             EncodeVisualItems(
                 imageFrames == multimodalInput.end()
                     ? std::vector<Data *>() : imageFrames->second,
                 imageGrid != multimodalInput.end() &&
                         !imageGrid->second.empty()
                     ? imageGrid->second[0] : nullptr,
-                false, imageFeatures, imageGrids);
+                false, imageFeatures, imageGrids,
+                keys != multimodalInput.end() && keys->second.size() == 1 ? keys->second[0] : nullptr, cachedImageRows);
             EncodeVisualItems(
                 videoFrames == multimodalInput.end()
                     ? std::vector<Data *>() : videoFrames->second,
@@ -8459,18 +8566,31 @@ namespace fastllm {
                 true, videoFeatures, videoGrids);
 
             Data computedTypes, computedPositions, computedDelta;
-            BuildMultimodalPositionData(
-                inputIds, imageGrids, videoGrids,
+            Data originalIds;
+            if (restored) {
+                Data suffix(inputIds);
+                suffix.ToDevice(CPU);
+                ToDataTypeForceCPU(suffix, FLOAT32);
+                std::vector<float> ids(requestState->processedTokens.begin(), requestState->processedTokens.end());
+                const auto *values = (const float *)suffix.cpuData;
+                ids.insert(ids.end(), values, values + suffix.Count(0));
+                originalIds.CopyFrom(Data(FLOAT32, {1, (int)ids.size()}, ids));
+            }
+            BuildMultimodalPositionData(restored ? originalIds : inputIds, imageGrids, videoGrids,
                 computedTypes, computedPositions, computedDelta);
-            mutableInputs["mm_token_type_ids"].clear();
-            mutableInputs["mrope_position_ids"].clear();
-            mutableInputs["mrope_position_delta"].clear();
-            mutableInputs["mm_token_type_ids"].push_back(
-                new Data(computedTypes));
-            mutableInputs["mrope_position_ids"].push_back(
-                new Data(computedPositions));
-            mutableInputs["mrope_position_delta"].push_back(
-                new Data(computedDelta));
+            auto publish = [&](const char *name, Data &value, bool slice) {
+                auto &slot = mutableInputs[name];
+                if (slot.empty()) slot.push_back(new Data());
+                if (slice && restored) splitCpu(value, 1, restored, value.dims[1], *slot[0]);
+                else slot[0]->CopyFrom(value);
+            };
+            publish("mm_token_type_ids", computedTypes, true);
+            publish("mrope_position_ids", computedPositions, true);
+            publish("mrope_position_delta", computedDelta, false);
+            const float *types = (const float *)computedTypes.cpuData;
+            for (int i = computedTypes.dims[1]; i > 0; --i) {
+                if (types[i-1] != 0) { requestState->mediaEnd = i; break; }
+            }
             modalityTypes = mutableInputs.find("mm_token_type_ids");
             mropePositions = mutableInputs.find("mrope_position_ids");
             imageEmbeds = imageFeatures.dims.empty()
@@ -8494,34 +8614,62 @@ namespace fastllm {
                 !mropePositions->second.empty(),
             "Qwen4-Exp multimodal inference needs modality and M-RoPE positions.");
 
-        Data embeddingResult, mergedEmbedding;
-        Data &embeddingWeight =
-            this->weight[languagePrefix + "embed_tokens.weight"];
-        Embedding(inputIds, embeddingWeight, embeddingResult);
-        mergedEmbedding.CopyFrom(embeddingResult);
-        MergeMultimodalFeaturesIntoText(
-            *modalityTypes->second[0], imageEmbeds, videoEmbeds,
-            mergedEmbedding);
-        if (embeddingWeight.dataDevice != DataDevice::CPU) {
-            mergedEmbedding.ToDevice(
-                embeddingWeight.dataDevice, embeddingWeight.dataDeviceIds);
+        Data types(*modalityTypes->second[0]), positions(*mropePositions->second[0]);
+        types.ToDevice(CPU);
+        positions.ToDevice(CPU);
+        ToDataTypeForceCPU(types, FLOAT32);
+        ToDataTypeForceCPU(positions, FLOAT32);
+        const int length = inputIds.dims[1];
+        const int chunk = GetChunkedPrefillSize() > 0 ? GetChunkedPrefillSize() : length;
+        const float *tags = (const float *)types.cpuData;
+        int imageRow = 0, videoRow = 0;
+        GenerationConfig prefillConfig;
+        prefillConfig.top_k = 1;
+        prefillConfig.causalServingCache = generationConfig.causalServingCache;
+        std::vector<int> result;
+        // TP transfers ownership of the embedding table to its ranks during loading.
+        auto &embeddingOwner = threadTpState ? *threadTpState->ranks.front() : *this;
+        Data &weight = embeddingOwner.weight[languagePrefix + "embed_tokens.weight"];
+        for (int start = 0; start < length;) {
+            int end = std::min(start + chunk, length);
+            // Leave a logits suffix for identical prompts and only publish after complete images.
+            const int page = std::max(1, GetPageLen());
+            int boundary = (length + restored - 1) / page * page - restored;
+            if (boundary + restored < requestState->mediaEnd) boundary = length - 1;
+            if (!requestState->prefixImages.empty() && boundary > start && boundary < end &&
+                boundary + restored >= requestState->mediaEnd) end = boundary;
+            Data ids, pos, tokenTypes, embedding, images, videos, mask;
+            splitCpu(inputIds, 1, start, end, ids);
+            splitCpu(positions, 1, start, end, pos);
+            splitCpu(types, 1, start, end, tokenTypes);
+            auto take = [&](const Data *values, int type, int &row, Data &part) -> const Data* {
+                const int count = std::count(tags + start, tags + end, (float)type);
+                if (!count) return nullptr;
+                AssertInFastLLM(values && values->dims.size() >= 2, "Qwen4 media features missing.");
+                const int axis = values->dims.size() - 2;
+                AssertInFastLLM(row + count <= values->dims[axis], "Qwen4 media features too short.");
+                splitCpu(*values, axis, row, row + count, part);
+                row += count;
+                return &part;
+            };
+            Embedding(ids, weight, embedding);
+            MergeMultimodalFeaturesIntoText(tokenTypes, take(imageEmbeds, 1, imageRow, images),
+                take(videoEmbeds, 2, videoRow, videos), embedding);
+            if (!threadTpState && weight.dataDevice != CPU) embedding.ToDevice(weight.dataDevice, weight.dataDeviceIds);
+            if (!attentionMask.dims.empty()) {
+                Data rows;
+                Split(attentionMask, -2, start, end, rows);
+                Split(rows, -1, 0, restored + end, mask);
+            }
+            const GenerationConfig &stepConfig = end == length ? generationConfig : prefillConfig;
+            result = threadTpState ? ForwardThreadTp(1, ids, mask, pos, pastKeyValues,
+                stepConfig, lastTokens, end == length ? retLogits : nullptr, &embedding) :
+                ForwardTarget(1, ids, mask, pos, pastKeyValues, stepConfig, lastTokens,
+                    end == length ? retLogits : nullptr, nullptr, nullptr, nullptr, nullptr,
+                    true, false, false, nullptr, false, &embedding);
+            start = end;
         }
-
-        Data mropePositionIds(*mropePositions->second[0]);
-        mropePositionIds.ToDevice(DataDevice::CPU);
-        if (mropePositionIds.dataType != DataType::FLOAT32) {
-            ToDataType(mropePositionIds, DataType::FLOAT32);
-            mropePositionIds.ToDevice(DataDevice::CPU);
-        }
-        if (threadTpState) {
-            return ForwardThreadTp(1, inputIds, attentionMask, mropePositionIds,
-                pastKeyValues, generationConfig, lastTokens, retLogits, &mergedEmbedding);
-        }
-        return ForwardTarget(
-            1, inputIds, attentionMask, mropePositionIds,
-            pastKeyValues, generationConfig, lastTokens, retLogits,
-            nullptr, nullptr, nullptr, nullptr,
-            false, false, false, nullptr, false, &mergedEmbedding);
+        return result;
     }
 
     int Qwen4ExpModel::Forward(
@@ -9173,6 +9321,7 @@ namespace fastllm {
                     mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, inputIds.dims[1],
                         ready ? result.back() : -1, generationConfig);
                 }
+                if (!prefill) MaybeRecordPrefixSnapshot(pastKeyValues, *requestState);
                 return result;
             }
             Data targetHidden;
@@ -10079,6 +10228,9 @@ namespace fastllm {
                 rows[head] = (int32_t)PLEHashRow(shifted, head);
             plePrefetch = pleDiskReader->ReadAsync(rows);
         }
+        requestState->causalServingCache |= generationConfig.causalServingCache || autoWarmupRunning.load();
+        if (requestState->mtpState)
+            requestState->mtpState->attentionState.causalServingCache = requestState->causalServingCache;
         if (!prefill) AcquireServingCache(pastKeyValues, *requestState, inputIds.dims[1]);
 #ifdef USE_CUDA
         if (!verificationCapture && inputIds.dims[1] > 1) {
@@ -10176,7 +10328,7 @@ namespace fastllm {
         qsaDeviceCompatibleMask =
             materializeCausalMaskOnGraphFallback ||
             attentionMask.dims.empty() ||
-            ((threadTpRank >= 0 || restoredPrefixSnapshot || verificationCapture != nullptr) &&
+            ((requestState->causalServingCache || threadTpRank >= 0 || restoredPrefixSnapshot || verificationCapture != nullptr) &&
              Qwen4IsContiguousCausalMask(
                  attentionMask, qsaPreviousLength, inputIds.dims[1]));
         if (threadTpRank >= 0 && GetFastllmEnv().cudaGraph &&
@@ -10486,8 +10638,10 @@ namespace fastllm {
             f.EnsureFallbackCausalMask();
             layerPositionIds = &f.PositionsFor(attentionInput);
 #ifdef USE_CUDA
-            if (f.qsaPreviousLength == 0 && qsaDeviceCompatibleMask &&
-                attentionInput.dataDevice == CUDA) {
+            if (!(requestState->causalServingCache && Qwen4IsPagedKV(pastKeyValues[layer].first) &&
+                  pastKeyValues[layer].first.pagedKVCacheData->auxiliaryPages) &&
+                f.qsaPreviousLength == 0 && qsaDeviceCompatibleMask &&
+                !requestState->hasMultimodalInput && attentionInput.dataDevice == CUDA) {
                 // Both ordinary and pipelined prefill know the complete
                 // prompt before their first chunk. Reserve before decode
                 // can cross an aligned QSA compression-group boundary.
@@ -10943,6 +11097,7 @@ namespace fastllm {
         if (context == nullptr) {
             return;
         }
+        context->generationConfig.causalServingCache = true;
         if (!context->pastKeyValues.empty()) {
             std::lock_guard<std::mutex> guard(this->stateMutex);
             this->decodeCudaGraphStates.erase(
@@ -10954,7 +11109,7 @@ namespace fastllm {
             for (auto it = this->pendingPrefixRestores.begin();
                  it != this->pendingPrefixRestores.end(); ++it) {
                 if (it->cachedLen == context->cacheLen &&
-                    it->tokens == context->allTokens) {
+                    it->tokens == context->allTokens && it->images == context->prefixImages) {
                     snapshot = it->snapshot;
                     this->pendingPrefixRestores.erase(it);
                     break;
@@ -10974,8 +11129,13 @@ namespace fastllm {
         if (restored) {
             {
                 std::lock_guard<std::mutex> guard(stateMutex);
-                requestStates[&context->pastKeyValues.front().first].cacheOwner =
-                    &context->pastKeyValues;
+                auto &state = requestStates[&context->pastKeyValues.front().first];
+                state.cacheOwner = &context->pastKeyValues;
+                state.prefixImages = context->prefixImages;
+                if (threadTpState && !state.prefixImages.empty()) {
+                    state.processedTokens = snapshot->tokens;
+                    state.hasMultimodalInput = true;
+                }
             }
             // The legacy scheduler classifies preTokens == 0 as a new
             // prefill.  A restored request already owns cache storage, so
@@ -11038,6 +11198,7 @@ namespace fastllm {
                 state = RequestState();
                 state.cacheOwner = &context->pastKeyValues;
                 state.hasMultimodalInput = !context->multimodalInput.empty();
+                state.prefixImages = context->prefixImages;
 #ifdef USE_CUDA
                 // Bounded text serving slots retain fixed KV and graph storage.
                 // TP owns equivalent slots in its rank workers. Prefix restores
@@ -11291,6 +11452,9 @@ namespace fastllm {
             long long kv = 0, fixed = 0, additional = 0;
         };
         const int ratio = std::max(1, indexerCompressRatio);
+        const int fullPageLen = std::max(1, GetPageLen());
+        const bool pagedIndex = fullPageLen % ratio == 0 && indexerKvHeads == 1 &&
+                                ratio == 4 && indexerHeadDim == 128 && rotary_dim == 64;
         std::map<int, DeviceBudget> budgets;
         std::vector<std::vector<std::pair<Shape, Shape>>> shapes;
         for (const auto &target : targets) {
@@ -11326,11 +11490,16 @@ namespace fastllm {
                 shapes.back().emplace_back(shapeOf(*sources[layer].first),
                                            shapeOf(*sources[layer].second));
                 if (!linear) {
-                    // Compressed QSA keys remain request-local. Charge their
-                    // growth separately, just as AutoWarmup charges delayed
-                    // token-growing pools outside the main attention cache.
-                    budgets[sources[layer].first->dataDeviceIds.front()].additional +=
-                        ((long long)indexerHeadDim * sizeof(float) + ratio - 1) / ratio;
+                    // The compressed index costs one FP32 row per compression group.
+                    auto &budget = budgets[sources[layer].first->dataDeviceIds.front()];
+                    budget.additional += ((long long)indexerHeadDim * sizeof(float) + ratio - 1) / ratio;
+                    if (pagedIndex) {
+                        const int page = fullPageLen;
+                        const int slots = std::max(1, maxBatch);
+                        const int tailWords = layer < block_cnt && Qwen4PrefixCacheEnabled() ? (ratio - 1) * (indexerHeadDim + 3) : 0;
+                        budget.additional += ((2LL * slots + tailWords) * sizeof(float) + page - 1) / page;
+                        budget.fixed += 2LL * ratio * (indexerHeadDim + 3) * sizeof(float);
+                    }
                 }
             }
         }
@@ -11389,6 +11558,7 @@ namespace fastllm {
             auto state = model->requestStates.find(&targets[rank].second->front().first);
             if (state == model->requestStates.end()) continue;
             auto retain = [&](RequestState &source) {
+                if (source.causalServingCache && !hybridKvMem && pagedIndex) return;
                 for (auto &item : source.indexerHostMirrorTransfers) {
                     if (!item.second || item.second.use_count() != 1) continue;
                     // All warmup devices were synchronized above, including
@@ -11451,6 +11621,8 @@ namespace fastllm {
             auto &reserved = reservations[rank];
             reserved->qsaHostMirrors = std::move(hostMirrors[rank]);
             reserved->layers.resize(block_cnt);
+            reserved->pageMetadata.resize(shapes[rank].size());
+            reserved->prefixTails.resize(shapes[rank].size());
             for (int layer = 0; layer < (int)shapes[rank].size(); ++layer) {
                 const bool linear = layer < block_cnt && IsLinearAttentionLayer(layer);
                 auto &source = shapes[rank][layer];
@@ -11486,6 +11658,34 @@ namespace fastllm {
                     tensor.Resize(dimensions);
                     tensor.Allocate();
                     manager->SetMaxPages(pages);
+                    if (!linear && component == 0 && pagedIndex) {
+                        auto &aux = manager->auxiliaryPages;
+                        aux = std::make_unique<Data>(FLOAT32);
+                        aux->dataDevice = CUDA;
+                        aux->dataDeviceIds = {shape.device};
+                        aux->directMemory = true;
+                        aux->Resize({pages, pageLen / ratio, indexerHeadDim});
+                        aux->Allocate();
+                        allocatedBytes += aux->GetBytes();
+                        auto &meta = reserved->pageMetadata[layer];
+                        meta = std::make_shared<Data>(FLOAT32);
+                        meta->dataDevice = CUDA;
+                        meta->dataDeviceIds = {shape.device};
+                        meta->directMemory = true;
+                        meta->Resize({linearSlots, 2 * pages + 2 * ratio * (indexerHeadDim + 3)});
+                        meta->Allocate();
+                        allocatedBytes += meta->GetBytes();
+                        if (layer < block_cnt && Qwen4PrefixCacheEnabled()) {
+                            auto &tails = reserved->prefixTails[layer];
+                            tails = std::make_shared<Data>(FLOAT32);
+                            tails->dataDevice = CUDA;
+                            tails->dataDeviceIds = {shape.device};
+                            tails->directMemory = true;
+                            tails->Resize({pages, (ratio - 1) * (indexerHeadDim + 3)});
+                            tails->Allocate();
+                            allocatedBytes += tails->GetBytes();
+                        }
+                    }
                     allocatedBytes += tensor.GetBytes();
                 }
             }
@@ -11569,28 +11769,59 @@ namespace fastllm {
             }
         }
         Qwen4CudaDeviceGuard deviceGuard;
-        auto attach = [&](ServingCache::Pools &pools, Data &key, Data &value, bool linear) {
+        int slot = -1;
+        auto attach = [&](int layer, ServingCache::Pools &pools, Data &key, Data &value,
+                          bool linear, RequestState &owner) {
+            Data *meta = layer < int(servingCache->pageMetadata.size())
+                ? servingCache->pageMetadata[layer].get() : nullptr;
+            float *base = meta && owner.causalServingCache && slot >= 0 ?
+                static_cast<float*>(meta->cudaData) + uint64_t(slot) * meta->strides[0] : nullptr;
             for (int component = 0; component < 2; ++component) {
                 auto &pool = component == 0 ? pools.first : pools.second;
                 Data &tensor = component == 0 ? key : value;
                 if (!pool) continue;
                 if (linear && tensor.isPagedKVCache && tensor.pagedKVCacheData == pool.get()) continue;
+                void *table = base ? base + component * pool->maxPages : nullptr;
+                if (!linear && Qwen4IsPagedKV(tensor) && table && tensor.cudaData != table) {
+                    AssertInFastLLM(tensor.pagedKVCacheData == pool.get(), "Qwen4 unexpected page pool.");
+                    if (tensor.cudaData && !tensor.cudaDataBorrowed) {
+                        FastllmCudaSetDevice(pool->dataDeviceIds.front());
+                        FastllmCudaFree(tensor.cudaData);
+                    }
+                    tensor.cudaData = table;
+                    tensor.cudaDataBorrowed = true;
+                    Qwen4UpdatePageTable(tensor);
+                }
                 if (!linear && !tensor.dims.empty() && tensor.dims[1] != 0) continue;
                 FastllmCudaSetDevice(pool->dataDeviceIds.front());
                 if (linear) {
                     const std::vector<int> dims(pool->dims.begin() + 1, pool->dims.end());
                     Qwen4AttachLinearSlot(*pool, tensor, dims, pool->isLinearAttentionTransposed);
                 } else if (tensor.dims.empty() || tensor.dims[1] == 0) {
-                    Qwen4AttachPagedCache(*pool, tensor);
+                    Qwen4AttachPagedCache(*pool, tensor, table);
                 }
             }
+            if (!base || !Qwen4IsPagedKV(key)) return;
+            const int rows = key.dims[1] % indexerCompressRatio;
+            const int axes = owner.hasMultimodalInput ? 3 : 1;
+            float *raw = base + 2 * pools.first->maxPages;
+            Qwen4BindIndexTail(owner.indexerTailKeyTensors[layer], raw, *meta,
+                               rows, indexerHeadDim, indexerCompressRatio, true);
+            Qwen4BindIndexTail(owner.indexerTailPositionTensors[layer], raw + indexerCompressRatio * indexerHeadDim,
+                               *meta, rows, axes, indexerCompressRatio, true);
+            Qwen4BindPagedIndex(key, key.dims[1], max_positions, owner.indexerBlockKeyTensors[layer]);
         };
         for (int layer = 0; layer < block_cnt; ++layer) {
-            attach(servingCache->layers[layer], cache[layer].first, cache[layer].second,
-                   IsLinearAttentionLayer(layer));
+            if (!IsLinearAttentionLayer(layer)) continue;
+            attach(layer, servingCache->layers[layer], cache[layer].first, cache[layer].second, true, state);
+            if (slot < 0 && !cache[layer].first.pageIndex.empty()) slot = cache[layer].first.pageIndex.front();
+        }
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            if (!IsLinearAttentionLayer(layer))
+                attach(layer, servingCache->layers[layer], cache[layer].first, cache[layer].second, false, state);
         }
         if (state.mtpState && servingCache->mtp.first) {
-            attach(servingCache->mtp, state.mtpState->key, state.mtpState->value, false);
+            attach(block_cnt, servingCache->mtp, state.mtpState->key, state.mtpState->value, false, state.mtpState->attentionState);
             state.mtpState->attentionState.servingCache = servingCache;
         }
         state.servingCache = servingCache;

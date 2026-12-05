@@ -917,11 +917,17 @@ namespace fastllm {
         ThreadTpState &tp = *threadTpState;
         const Data *key = &pastKeyValues[0].first;
         bool hasMultimodalInput = precomputedEmbedding != nullptr;
+        std::vector<ResponseContext::PrefixImage> prefixImages;
+        int mediaEnd = 0;
         {
             // Preserve the request-wide restriction even on a later decode
             // call (or a direct one-token ForwardMultimodal call).
             std::lock_guard<std::mutex> lock(stateMutex);
             const auto found = requestStates.find(key);
+            if (hasMultimodalInput && found != requestStates.end()) {
+                prefixImages = found->second.prefixImages;
+                mediaEnd = found->second.mediaEnd;
+            }
             hasMultimodalInput = hasMultimodalInput ||
                                  (found != requestStates.end() && found->second.hasMultimodalInput);
         }
@@ -1096,7 +1102,13 @@ namespace fastllm {
                     model.requestStates[&cache.front().first].reusableGraphRequest = true;
                 }
                 if (hasMultimodalInput) {
-                    model.requestStates[&cache.front().first].hasMultimodalInput = true;
+                    auto &state = model.requestStates[&cache.front().first];
+                    state.hasMultimodalInput = true;
+                    state.mtpDisabled = true;
+                    if (precomputedEmbedding) {
+                        state.prefixImages = prefixImages;
+                        state.mediaEnd = mediaEnd;
+                    }
                 }
                 // Every rank runs the same proposal/acceptance state machine.
                 // Global vocabulary sampling keeps rollback and collectives aligned.
@@ -1106,8 +1118,8 @@ namespace fastllm {
                                              lastTokens, r == 0 ? logits : nullptr)
                         : model.ForwardTarget(batch, ids, mask, positions, cache, generationConfig,
                                               lastTokens, r == 0 ? logits : nullptr, nullptr,
-                                              nullptr, nullptr, nullptr, true, true, false,
-                                              hostInputTokens.empty() ? nullptr : &hostInputTokens,
+                                              nullptr, nullptr, nullptr, !hasMultimodalInput || precomputedEmbedding,
+                                              !hasMultimodalInput, false, hostInputTokens.empty() ? nullptr : &hostInputTokens,
                                               false, precomputedEmbedding ? &embedding : nullptr);
                 if (r == 0)
                     result = std::move(tokens);

@@ -10821,26 +10821,8 @@ namespace fastllm {
         if (context == nullptr) {
             return;
         }
-        auto keys = context->multimodalInput.find("image_cache_keys");
-        auto frames = context->multimodalInput.find("image_frames");
-        if (keys != context->multimodalInput.end() && keys->second.size() == 1 &&
-            frames != context->multimodalInput.end() && !frames->second.empty() &&
-            !context->multimodalInput.count("video_frames") && !kvMemConfig.enabled &&
-            UseModelSpecificScheduler() && Qwen35LinearPrefixCacheEnabled()) {
-            const Data *digest = keys->second[0];
-            if (digest && digest->cpuData && digest->dataType == DataType::INT32 &&
-                digest->dims == std::vector<int>({(int)frames->second.size(), 8})) {
-                std::vector<ResponseContext::PrefixImage> images;
-                for (int i = 0; i < (int)context->allTokens.size(); ++i) {
-                    if (context->allTokens[i] != image_token_id || (i && context->allTokens[i - 1] == image_token_id)) continue;
-                    if (images.size() == frames->second.size()) { images.clear(); break; }
-                    ResponseContext::PrefixImage image;
-                    image.first = i;
-                    memcpy(image.second.data(), digest->cpuData + 32 * images.size(), 32);
-                    images.push_back(image);
-                }
-                if (images.size() == frames->second.size()) context->prefixImages = std::move(images);
-            }
+        if (!kvMemConfig.enabled && UseModelSpecificScheduler() && Qwen35LinearPrefixCacheEnabled()) {
+            context->SetImagePrefixKeys(image_token_id);
         }
         // Paged-prefix restore runs before the first forward.  Mark recurrent
         // state slots now so the generic atomic TP restore plan does not treat

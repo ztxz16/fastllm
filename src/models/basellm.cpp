@@ -568,6 +568,30 @@ namespace fastllm {
         preTokens = 0;
     }
 
+    void ResponseContext::SetImagePrefixKeys(int imageTokenId) {
+        prefixImages.clear();
+        auto keys = multimodalInput.find("image_cache_keys");
+        auto frames = multimodalInput.find("image_frames");
+        if (keys != multimodalInput.end() && keys->second.size() == 1 &&
+            frames != multimodalInput.end() && !frames->second.empty() &&
+            !multimodalInput.count("video_frames")) {
+            const Data *digest = keys->second[0];
+            if (digest && digest->cpuData && digest->dataType == DataType::INT32 &&
+                digest->dims == std::vector<int>({(int)frames->second.size(), 8})) {
+                std::vector<ResponseContext::PrefixImage> images;
+                for (int i = 0; i < (int)allTokens.size(); ++i) {
+                    if (allTokens[i] != imageTokenId || (i && allTokens[i - 1] == imageTokenId)) continue;
+                    if (images.size() == frames->second.size()) { images.clear(); break; }
+                    ResponseContext::PrefixImage image;
+                    image.first = i;
+                    memcpy(image.second.data(), digest->cpuData + 32 * images.size(), 32);
+                    images.push_back(image);
+                }
+                if (images.size() == frames->second.size()) prefixImages = std::move(images);
+            }
+        }
+    }
+
     void ResponseContext::TryRecord(basellm *model) {
         // PD decode bypasses host history restoration. Do not build unused CPU
         // snapshots; models with resident GPU history retain their native cache.

@@ -100,7 +100,8 @@ namespace fastllm {
         const auto state = requestStates.find(key);
         if (state == requestStates.end()) return;
         Qwen4CudaDeviceGuard deviceGuard;
-        constexpr int mirrorMaxReuseRows = std::max(kQwen4DenseCacheMaxGrowth, 65536);
+        const int mirrorMaxReuseRows = std::min(std::max(kQwen4DenseCacheMaxGrowth, 65536),
+            Qwen4RoundUpCacheCapacity(std::max(1, max_positions), 4096));
         for (auto &item : state->second.indexerHostMirrorTransfers) {
             auto &mirror = item.second;
             if (!mirror || mirror.use_count() != 1 || !mirror->CanReuse(mirrorMaxReuseRows)) continue;
@@ -375,14 +376,18 @@ namespace fastllm {
         // retained there as raw keys; completed groups are pooled, normalized
         // and rotated immediately. A pinned host mirror preserves the raw
         // fallback history without synchronizing between attention layers.
+        auto existingIndex = state.indexerBlockKeyTensors.find(layer);
+        const bool paged = existingIndex != state.indexerBlockKeyTensors.end() && existingIndex->second &&
+            Qwen4IsPagedIndex(*existingIndex->second);
+        const int axes = paged && state.hasMultimodalInput ? 3 : 1;
         const bool useDeviceQsa =
             deviceCompatibleMask &&
             query.dataDevice == DataDevice::CUDA &&
             currentRawKeys.dataDevice == DataDevice::CUDA &&
             positionIds.dataDevice == DataDevice::CUDA &&
-            !(previousLength > 0 &&
+            (paged || (!(previousLength > 0 &&
               positionCache.size() == (size_t)previousLength * 3) &&
-            !(positionIds.dims.size() == 2 && positionIds.dims[0] == 3);
+            !(positionIds.dims.size() == 2 && positionIds.dims[0] == 3)));
         if (useDeviceQsa) {
             const int ratio = this->indexerCompressRatio;
             AssertInFastLLM(ratio > 0,
@@ -390,12 +395,12 @@ namespace fastllm {
             const int oldTailCount = previousLength % ratio;
             const int cachedBlocks = previousLength / ratio;
 #ifdef USE_CUDA
-            std::shared_ptr<QsaHostMirrorTransfer> &hostTransfer =
-                GetQsaHostMirror(state, layer);
-            hostTransfer->Prepare(
-                rawKeyCache, positionCache,
-                previousLength - oldTailCount,
-                this->indexerHeadDim);
+            std::shared_ptr<QsaHostMirrorTransfer> hostTransfer;
+            if (!paged) {
+                hostTransfer = GetQsaHostMirror(state, layer);
+                hostTransfer->Prepare(rawKeyCache, positionCache,
+                    previousLength - oldTailCount, this->indexerHeadDim);
+            }
 #endif
 
             Data currentKeysFloat, currentPositionsFloat;
@@ -435,7 +440,7 @@ namespace fastllm {
                 ToDataType(positionIds, currentPositionsFloat,
                            DataType::FLOAT32);
             }
-            currentPositionsFloat.Reshape({sequence});
+            if (axes == 1) currentPositionsFloat.Reshape({sequence});
 
             auto sameDevice = [&](const Data &data) {
                 if (data.dataDevice != DataDevice::CUDA ||
@@ -474,7 +479,7 @@ namespace fastllm {
                 (tailPositions != nullptr && sameDevice(*tailPositions) &&
                  tailPositions->dataType == DataType::FLOAT32 &&
                  tailPositions->dims ==
-                     std::vector<int>({oldTailCount}));
+                     (axes == 3 ? std::vector<int>{oldTailCount, 3} : std::vector<int>{oldTailCount}));
             const bool validBlocks = cachedBlocks == 0 ||
                 (blockCache != nullptr && sameDevice(*blockCache) &&
                  blockCache->dataType == DataType::FLOAT32 &&
@@ -486,6 +491,7 @@ namespace fastllm {
             // still materialize from the established host representation.
             // Normal CUDA requests never enter this compatibility branch.
             if (!validTailKeys || !validTailPositions || !validBlocks) {
+                AssertInFastLLM(!paged, "Paged QSA lost its device tail or compressed pages.");
                 MaterializeQsaHostHistory(
                     layer, previousLength, state);
                 updateHostBlockCache(previousLength);
@@ -598,6 +604,27 @@ namespace fastllm {
             };
 
 #ifdef USE_CUDA
+            if (paged) {
+                auto prepareTail = [&](std::shared_ptr<Data> &tail, const std::vector<int> &capacity) {
+                    if (!tail) tail = std::make_shared<Data>(FLOAT32);
+                    if (!tail->cudaData) {
+                        tail->dataDevice = CUDA;
+                        tail->dataDeviceIds = currentKeysFloat.dataDeviceIds;
+                        tail->Expansion(capacity);
+                    }
+                };
+                prepareTail(tailKeys, {ratio, indexerHeadDim});
+                prepareTail(tailPositions, axes == 3 ? std::vector<int>{ratio, 3} : std::vector<int>{ratio});
+                FastllmCudaQwen4AppendPagedIndex(currentKeysFloat, currentPositionsFloat,
+                    this->weight[indexer + "k_layernorm.weight"], previousLength, axes,
+                    mropeSections[1], mropeSections[2], rms_norm_eps, rope_base, *tailKeys, *tailPositions, *blockCache);
+                const int remaining = keyLength % ratio;
+                tailKeys->Resize({remaining, indexerHeadDim});
+                tailPositions->Resize(axes == 3 ? std::vector<int>{remaining, 3} : std::vector<int>{remaining});
+                blockCache->Resize({keyLength / ratio, indexerHeadDim});
+                finishDeviceQsa();
+                return;
+            }
             // Decode and small verification batches append at most one
             // group. Reuse its tail storage and compress directly when the
             // incoming rows complete it, keeping the exact CUDA arithmetic.
@@ -1330,6 +1357,13 @@ namespace fastllm {
         Qwen4AttentionInput(input, typedInput, this->dataType);
         Data qsaMask, qsaIndices;
         Qwen4PrefillTemporaries({&qsaMask, &qsaIndices});
+#ifdef USE_CUDA
+        if (state.causalServingCache && qsaDeviceCompatibleMask && Qwen4IsPagedKV(pastKey) &&
+            pastKey.pagedKVCacheData->auxiliaryPages && typedInput.dataDevice == CUDA) {
+            Qwen4ReservePagedAppend(pastKey, previousLength + sequence);
+            Qwen4BindPagedIndex(pastKey, previousLength, max_positions, state.indexerBlockKeyTensors[stateLayer]);
+        }
+#endif
         BuildQSAMask(stateLayer, attention, typedInput,
                      attentionMask, positionIds,
                      previousLength, qsaDeviceCompatibleMask,

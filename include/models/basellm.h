@@ -180,6 +180,7 @@ namespace fastllm {
         // Only models that can resume multimodal positions opt into paged publication.
         using PrefixImage = std::pair<int, std::array<int, 8>>;
         std::vector<PrefixImage> prefixImages;
+        void SetImagePrefixKeys(int imageTokenId);
         uint64_t HashPrefixPage(const std::vector<int> &tokens, size_t offset, int pageLen) const;
 
         ~ResponseContext();

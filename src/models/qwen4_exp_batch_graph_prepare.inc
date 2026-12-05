@@ -516,7 +516,7 @@ void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardSta
             if (!draft && IsLinearAttentionLayer(layer)) continue;
             auto &key = draft ? drafts[i]->state->mtpState->key : frames[i]->work->pastKeyValues[layer].first;
             auto &value = draft ? drafts[i]->state->mtpState->value : frames[i]->work->pastKeyValues[layer].second;
-            if (completed) {
+            if (completed && !Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer])) {
                 int queued = a.previous - oldTail;
                 auto &transfer = state.indexerHostMirrorTransfers[layer];
                 if (oldTail) {
