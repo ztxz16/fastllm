@@ -1,5 +1,6 @@
 #include "models/qwen4_paged_cache.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
+#include "devices/cuda/qwen4-qsa-workspace.h"
 #include "models/qwen4_exp.h"
 #include "../../src/models/qwen4_exp_qsa.h"
 #include "executor.h"
@@ -231,6 +232,16 @@ void TestPagedIndex(int device) {
     }
 }
 void TestTiledSelection(int device) {
+    constexpr int chunk = 8192, context = 1 << 20;
+    const auto bound = qwen4::QsaPrefillWorkspaceBound(chunk, context, 2048, 4);
+    Check(qwen4::QsaScoreTileRows(chunk, context / 4) == 8 &&
+          bound == qwen4::QsaPrefillWorkspaceBound(chunk, 2 * context, 2048, 4) &&
+          bound == (16LL << 20) + int64_t(chunk) * 2051 * sizeof(int32_t),
+          "long context was charged for all query rows of QSA scores");
+    Check(qwen4::QsaPrefillWorkspaceBound(chunk, 2048, 2048, 4) == 0,
+          "dense short context was charged for QSA selection");
+    Check(qwen4::QsaPrefillWorkspaceBound(1, 16 * context, 2048, 4) >= (16LL << 20),
+          "a single score row wider than one tile was underbudgeted");
     constexpr int blocks = 2048, ratio = 4, rows = 1027, dim = 16, budget = 32;
     constexpr int length = blocks * ratio, firstPos = length - rows, width = budget + ratio - 1;
     std::vector<float> keys(blocks * dim), queries(rows * dim);
@@ -626,6 +637,31 @@ struct Qwen4PrefixCacheTestAccess {
         std::cout << "WARMUP_MIRRORS_PASS device=" << device << '\n';
     }
 
+    static void TestTightAutoCapacity(int device) {
+        Qwen4ExpModel model;
+        model.block_cnt = 1;
+        model.linearLayers = {false};
+        model.maxBatch = 1;
+        model.max_positions = 1 << 20;
+        model.indexerBudget = 2048;
+        model.indexerCompressRatio = 4;
+        model.SetChunkedPrefillSize(8192);
+        std::vector<std::pair<Data, Data>> warmup(1);
+        Input(warmup[0].first, warmup[0].second, FLOAT16, 1, 1, 0, device);
+
+        // Simulate a small KV budget without allocating filler on the GPU.
+        // 2048 dense tokens fit. The next token needs >16 MiB of QSA output.
+        const auto free = FastllmCudaGetFreeSizes().at(device);
+        const auto total = FastllmCudaGetTotalSizes().at(device);
+        struct RestoreRatio {
+            float old = GetGpuMemRatio();
+            ~RestoreRatio() { SetGpuMemRatio(old); }
+        } restore;
+        SetGpuMemRatio(1.0 - double(free - (10LL << 20)) / total);
+        model.ReserveServingCache(warmup);
+        Check(model.tokensLimit == 2048, "long-context QSA scratch displaced a valid short KV pool");
+    }
+
     static void TestPools(int device) {
         Qwen4ExpModel model;
         model.block_cnt = 2;
@@ -721,6 +757,7 @@ int main() {
             Qwen4PrefixCacheTestAccess::TestPrefillConvInput(device);
             Qwen4PrefixCacheTestAccess::TestTiledPLE(device);
             Qwen4PrefixCacheTestAccess::TestWarmupMirrors(device);
+            Qwen4PrefixCacheTestAccess::TestTightAutoCapacity(device);
             Qwen4PrefixCacheTestAccess::TestPools(device);
         }
         std::cout << "ALL_PASS\n";

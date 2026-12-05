@@ -1,6 +1,7 @@
 #include "devices/cuda/fastllm-cuda-conv.cuh"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-qsa-workspace.h"
 #include "devices/cuda/fastllm-cuda-hybrid-dsa.h"
 #include "fastllm-cuda-rope.cuh"
 #include "utils.h"
@@ -5188,8 +5189,7 @@ bool FastllmCudaQwen4QSASelect(
 
     // A query's top-K uses all its visible blocks, independently of other
     // query rows. Reuse the score storage on the same stream across tiles.
-    constexpr int scoreElements = (8 << 20) / sizeof(float);
-    const int tileRows = std::min(rows, std::max(1, scoreElements / completeBlocks));
+    const int tileRows = fastllm::qwen4::QsaScoreTileRows(rows, completeBlocks);
     float *scores = (float*)FastllmCudaMalloc(
         (size_t)tileRows * completeBlocks * sizeof(float));
     int32_t *selectedBlocks = (int32_t*)FastllmCudaMalloc(

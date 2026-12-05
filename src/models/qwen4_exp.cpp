@@ -31,6 +31,7 @@
 
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-qsa-workspace.h"
 #include "devices/cuda/cudaworkspace.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
@@ -11577,8 +11578,8 @@ namespace fastllm {
         }
         const bool autoCapacity = GetMaxTokens() <= 0 && !hybridKvMem;
         const int chunkRows = GetChunkedPrefillSize();
-        if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() && capacity > chunkRows &&
-            chunkRows > 0 && Qwen4PrefixCacheEnabled()) {
+        if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() && Qwen4PrefixCacheEnabled() &&
+            chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows) {
             // The first warm chunk has no retained prefix checkpoints. Later
             // chunks coexist with recurrent snapshots and the next draft's inputs.
             const long long records = Qwen4PrefixSnapshotMaxRecords();
@@ -11594,13 +11595,7 @@ namespace fastllm {
                 budget.continuedPrefill += root.dflash->PrefillFeatureBytes(chunkRows, dataType);
             }
         }
-        // QSA selection holds one FP32 score per prefill row and compressed
-        // key. Its peak workspace is shared by the layers on each device,
-        // unlike their persistent compressed keys. MTP may prepend one
-        // deferred row to the next prompt chunk.
-        const long long scoreRows = std::max<long long>(lookahead + 1,
-            std::min<long long>(GetChunkedPrefillSize(), capacity) + (hasMtp ? 1 : 0));
-        const long long scoreBytesPerToken = (scoreRows * sizeof(float) + ratio - 1) / ratio;
+        const auto prefillRows = std::max(int64_t(lookahead) + 1, int64_t(chunkRows) + (hasMtp ? 1 : 0));
         // Graphs and request-local caches must die before measuring capacity.
         // Retain the warmed allocator workspaces, as paged AutoWarmup does.
         Qwen4CudaDeviceGuard deviceGuard;
@@ -11649,9 +11644,9 @@ namespace fastllm {
         ClearWarmupCache(warmupCache);
         const auto freeBytes = FastllmCudaGetFreeSizes();
         const auto deviceBytes = FastllmCudaGetTotalSizes();
-        for (const auto &item : budgets) {
+        for (auto &item : budgets) {
             const int device = item.first;
-            const auto &budget = item.second;
+            auto &budget = item.second;
             if (device < 0 || device >= (int)freeBytes.size() ||
                 device >= (int)deviceBytes.size()) return;
             // Match paged AutoWarmup: measured free memory already includes
@@ -11660,23 +11655,36 @@ namespace fastllm {
             const long long configuredReserve =
                 (long long)(deviceBytes[device] * (1.0 - GetGpuMemRatio()));
             const long long rawAvailable = freeBytes[device] - configuredReserve;
-            const long long headroom = CudaCacheRuntimeHeadroom(deviceBytes[device], rawAvailable);
-            auto &continuation = budgets[device].continuedPrefill;
-            const long long plannedKV = autoCapacity ? 0 : capacity * (budget.kv + budget.additional);
-            continuation = std::min(continuation, std::max(0LL, rawAvailable - headroom - budget.fixed - plannedKV));
-            const long long available = rawAvailable - headroom - budget.fixed - continuation;
-            const long long workspaceBytes = budget.kv > 0 ? scoreBytesPerToken : 0;
-            const long long growingBytes = budget.kv + budget.additional + workspaceBytes;
-            // Like paged AutoWarmup, --tokens fixes the requested storage;
-            // only automatic sizing spends the GPU-memory-ratio budget.
+            const long long runtimeHeadroom = CudaCacheRuntimeHeadroom(deviceBytes[device], rawAvailable);
+            const long long growingBytes = budget.kv + budget.additional;
+            auto qsaWorkspace = [&](long long poolTokens) -> long long {
+                const int context = static_cast<int>(std::min<long long>(poolTokens, max_positions));
+                return budget.kv > 0 ? qwen4::QsaPrefillWorkspaceBound(prefillRows, context, indexerBudget, ratio) : 0;
+            };
+            auto spareAfterKV = [&](long long tokens) {
+                return rawAvailable - budget.fixed - tokens * growingBytes -
+                       std::max(runtimeHeadroom, qsaWorkspace(tokens));
+            };
+            // Check KV and scratch at the same candidate capacity. A short
+            // request may fit even when a full chunk's workspace would not.
             if (autoCapacity) {
-                if (available <= 0) capacity = 0;
-                else if (growingBytes > 0) capacity = std::min(capacity, available / growingBytes);
+                long long low = 0, high = capacity;
+                while (low < high) {
+                    const long long tokens = low + (high - low + 1) / 2;
+                    if (spareAfterKV(tokens) >= (tokens > chunkRows ? budget.continuedPrefill : 0))
+                        low = tokens;
+                    else
+                        high = tokens - 1;
+                }
+                capacity = low;
             }
-            std::printf("[Fastllm] Qwen4-Exp startup GPU %d: free=%.2f MiB, reserved=%.2f MiB, runtimeHeadroom=%.2f MiB, fixedCache=%.2f MiB, KV=%lld bytes/token, additionalCache=%lld bytes/token, prefillWorkspace=%lld bytes/token.\n",
+            budget.continuedPrefill = capacity > chunkRows
+                ? std::clamp(spareAfterKV(capacity), 0LL, budget.continuedPrefill) : 0;
+            const long long qsaScratch = qsaWorkspace(capacity);
+            std::printf("[Fastllm] Qwen4-Exp startup GPU %d: free=%.2f MiB, reserved=%.2f MiB, runtimeHeadroom=%.2f MiB, fixedCache=%.2f MiB, KV=%lld bytes/token, additionalCache=%lld bytes/token, QSA prefill bound=%.2f MiB.\n",
                 device, freeBytes[device] / 1048576.0, configuredReserve / 1048576.0,
-                headroom / 1048576.0, budget.fixed / 1048576.0,
-                budget.kv, budget.additional, workspaceBytes);
+                std::max(runtimeHeadroom, qsaScratch) / 1048576.0, budget.fixed / 1048576.0,
+                budget.kv, budget.additional, qsaScratch / 1048576.0);
         }
         if (capacity <= 0) {
             throw std::runtime_error("Qwen4-Exp has insufficient memory for startup KV reservation.");
