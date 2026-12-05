@@ -2292,6 +2292,90 @@ __device__ __forceinline__ float FastllmMoeNVFP4OrderedWarpReduce(float value) {
     return value;
 }
 
+#ifndef USE_ROCM
+// A warp owns the two virtual halves of the original 64-lane dot product.
+// Folding them before the shuffles preserves its FP32 tree and FP16 rounding.
+namespace pascal_block16 {
+template<int Inner, bool Gate>
+__device__ __forceinline__ void dot(const half *input, const uint8_t *row, int upOffset,
+                                    float &projection, float &up) {
+    const int lane = threadIdx.x & 31;
+    float sums[2] = {}, ups[2] = {};
+    for (int base = lane * 4; base < Inner; base += 256) {
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int i = base + 128 * part;
+            union_half4 x;
+            x.in = *reinterpret_cast<const uint2 *>(input + i);
+            const float2 xy = __half22float2(x.out2[0]), zw = __half22float2(x.out2[1]);
+            const uint8_t *block = row + (i / 16) * 12;
+            auto accumulate = [&](const uint8_t *b, float &sum) {
+                FastllmMoeNVFP4PackedFour w{*reinterpret_cast<const uint16_t *>(b + (i & 15) / 2),
+                                            *reinterpret_cast<const float *>(b + 8)};
+                FastllmMoeNVFP4AccumulatePackedFour(xy.x, xy.y, zw.x, zw.y, w, sum);
+            };
+            accumulate(block, sums[part]);
+            if constexpr (Gate) accumulate(block + upOffset, ups[part]);
+        }
+    }
+    projection = FastllmMoeNVFP4OrderedWarpReduce(sums[0] + sums[1]);
+    if constexpr (Gate) up = FastllmMoeNVFP4OrderedWarpReduce(ups[0] + ups[1]);
+}
+
+constexpr int hidden = 2048, inter = 512, experts = 8;
+__global__ void GateUp(const half *input, const int32_t *ids, uint8_t **weights, half *middle) {
+    constexpr int rowBytes = hidden / 16 * 12;
+    const int task = blockIdx.y, row = blockIdx.x * 4 + threadIdx.x / 32;
+    const uint8_t *gate = weights[ids[task]] + row * rowBytes;
+    float g, u;
+    dot<hidden, true>(input + (task / experts) * hidden, gate, inter * rowBytes, g, u);
+    if ((threadIdx.x & 31) == 0) {
+        g = FastllmMoeFp8Round<half>(g);
+        u = FastllmMoeFp8Round<half>(u);
+        middle[task * inter + row] = __float2half_rn((g / (1.f + expf(-g))) * u);
+    }
+}
+
+__global__ void DownReduce(const half *middle, const int32_t *ids, uint8_t **weights,
+                           const float *scores, half *output, bool single) {
+    constexpr int rowBytes = inter / 16 * 12;
+    __shared__ float values[experts];
+    const int row = blockIdx.x, token = blockIdx.y, slot = threadIdx.x / 32;
+    const int task = token * experts + slot;
+    float sum, unused;
+    dot<inter, false>(middle + task * inter, weights[ids[task]] + row * rowBytes, 0, sum, unused);
+    if ((threadIdx.x & 31) == 0) values[slot] = FastllmMoeFp8Round<half>(sum);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mixed = 0.f;
+#pragma unroll
+        for (int e = 0; e < experts; ++e) {
+            float scale = scores[token * experts + e];
+            // The batch-one reference stores the weighted result before summing.
+            mixed = single ? mixed + __fmul_rn(values[e], scale) : fmaf(values[e], scale, mixed);
+        }
+        output[token * hidden + row] = __float2half_rn(mixed);
+    }
+}
+
+template<typename T>
+bool launch(T *input, T *middle, T *output, const int32_t *ids, const float *scores,
+            uint8_t **gate, uint8_t **down, fastllm::DataType layout, int batch, int topk, int m, int k) {
+    if constexpr (std::is_same_v<T, half>) {
+        if (layout == fastllm::NVFP4_BLOCK_16 && m == hidden && k == inter && topk == experts &&
+            ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(middle)) & 7) == 0 &&
+            FastllmCudaRuntimeArch() == 60) {
+            GateUp<<<dim3(inter / 4, batch * experts), 128, 0, cudaStreamPerThread>>>(input, ids, gate, middle);
+            DownReduce<<<dim3(hidden, batch), experts * 32, 0, cudaStreamPerThread>>>(
+                middle, ids, down, scores, output, batch == 1);
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace pascal_block16
+#endif
+
 __global__ void FastllmGemvBFloat16NVFP4PackedTopKSwigluIndexedKernel(
         __nv_bfloat16 *input, const int32_t *indices, uint8_t **weights,
         __nv_bfloat16 *output, int m, int k, int perRow) {
@@ -5254,6 +5338,14 @@ static bool FastllmCudaTypedMergeMOENVFP4Batch1Indexed(const fastllm::Data &inpu
     T *cudaW1 = (T*)FastllmCudaPrepareOutput(w1);
     T *cudaOutput = (T*)FastllmCudaPrepareOutput(output);
 
+#ifndef USE_ROCM
+    if (pascal_block16::launch(cudaInput, cudaW1, cudaOutput, indices, scores, table->gateWeights,
+                               table->downWeights, table->weightType, 1, topk, hidden, inter)) {
+        FastllmCudaFinishInput(input, cudaInput);
+        return true;
+    }
+#endif
+
     auto launchBlock16 = [&](auto format) {
         constexpr auto layout = decltype(format)::value;
         LaunchFastllmGemmTypedNVFP4TopKSwigluIndexed<layout>(cudaInput, indices, table->gateWeights,
@@ -5477,6 +5569,14 @@ static bool FastllmCudaTypedMergeMOENVFP4SmallBatchIndexed(const fastllm::Data &
     T *cudaInput = (T*)FastllmCudaPrepareInput(input);
     T *cudaW1 = (T*)FastllmCudaPrepareOutput(w1);
     T *cudaOutput = (T*)FastllmCudaPrepareOutput(output);
+
+#ifndef USE_ROCM
+    if (pascal_block16::launch(cudaInput, cudaW1, cudaOutput, indices, scores, table->gateWeights,
+                               table->downWeights, table->weightType, batch, topk, hidden, inter)) {
+        FastllmCudaFinishInput(input, cudaInput);
+        return true;
+    }
+#endif
 
     if (table->weightType == fastllm::NVFP4) {
         LaunchFastllmGemmTypedNVFP4CompactSmallBatchTopKSwigluIndexed(cudaInput, indices, table->gateWeights, cudaW1,

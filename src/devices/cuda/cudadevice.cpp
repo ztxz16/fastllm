@@ -11307,6 +11307,23 @@ namespace fastllm {
              (weightsBatch > 2 && weights[2] && weights[2]->dataType == DataType::EXL3));
         const auto precision = intParams.find("allowQuantizedExpertActivations");
         const bool allowQuantized = precision != intParams.end() && precision->second != 0;
+#ifndef USE_ROCM
+        // HC supplies FP32. The Pascal block-16 experts consume FP16 and return the routed sum to HC.
+        if (allowQuantized && input.dataType == FLOAT32 && weightsBatch >= 4 && weights[2] &&
+            weights[2]->dataType == NVFP4_BLOCK_16 && !deepSeekV41 && gateType == MoeGateSwiglu &&
+            swigluLimit == 0.f && input.Count(0) <= INT_MAX && FastllmCudaRuntimeArch() == 60) {
+            Data halfInput(FLOAT16, input.dims), halfOutput(FLOAT16, output.dims);
+            halfInput.ToDevice(CUDA, input.dataDeviceIds, false);
+            halfOutput.ToDevice(CUDA, input.dataDeviceIds, false);
+            halfInput.Allocate(false);
+            FastllmFloatToHalf(input.cudaData, halfInput.cudaData, input.Count(0));
+            RunCudaMergeMOE(halfInput, halfOutput, index, score, w1, w2, w3, weights, biass,
+                            sharedScale, gateType, weightsBatch, swigluLimit, false, MoeActivationPrecision::Preserve);
+            output.Allocate(false);
+            FastllmHalfToFloat(halfOutput.cudaData, output.cudaData, halfOutput.Count(0));
+            return;
+        }
+#endif
         RunCudaMergeMOE(
             input, output, index, score, w1, w2, w3, weights, biass, sharedScale, gateType, weightsBatch, swigluLimit, deepSeekV41,
             allowQuantized ? MoeActivationPrecision::AllowQuantized : MoeActivationPrecision::Preserve
