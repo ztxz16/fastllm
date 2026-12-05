@@ -33,6 +33,7 @@
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
+#include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
 #include "fastllm-cuda-mtp.cuh"
 #include "devices/cuda/fastllm-cuda-sampling.h"
@@ -1335,6 +1336,9 @@ namespace fastllm {
             void *exec = nullptr;
             std::vector<void*> reservedPointers;
             std::vector<size_t> allocationRequests;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            FastllmCudaSplitKGraphCounters splitKCounters;
+#endif
             std::vector<uint64_t> inputSignature;
             Data projectedHidden;
             Data attentionOutput;
@@ -1394,6 +1398,9 @@ namespace fastllm {
                     segment.reservedPointers);
                 segment.reservedPointers.clear();
             }
+#ifndef USE_ROCM
+            segment.splitKCounters.Release();
+#endif
 #endif
             segment.warmed = false;
             segment.captured = false;
@@ -1422,6 +1429,10 @@ namespace fastllm {
             if (segment.disabled || !segment.warmed) {
                 segment.allocationRequests.clear();
                 FastllmCudaAllocationRecorder record(&segment.allocationRequests);
+#ifndef USE_ROCM
+                FastllmCudaSplitKGraphCounters::Scope counters(
+                    segment.splitKCounters, FastllmCudaSplitKGraphCounters::Scope::Measure);
+#endif
                 FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
                 compute();
                 segment.disabled = !agree(!FastllmCudaMergeMOEUsedGraphUnsafeFallback() && !segment.disabled);
@@ -1438,6 +1449,9 @@ namespace fastllm {
             bool ok = agree(FastllmCudaGraphPrepareCaptureDevice());
             if (ok) {
                 ForceDeviceSync();
+#ifndef USE_ROCM
+                segment.splitKCounters.Reserve();
+#endif
                 ok = !FastllmCudaGetThreadError() &&
                     FastllmCudaReserveGraphWorkspace(segment.allocationRequests);
             }
@@ -1455,7 +1469,13 @@ namespace fastllm {
                 bool failed = false;
                 FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
                 const bool previousMarkers = FastllmCudaGraphSetParallelMarkersEnabled(parallel);
-                try { compute(); } catch (...) { failed = true; }
+                try {
+#ifndef USE_ROCM
+                    FastllmCudaSplitKGraphCounters::Scope counters(
+                        segment.splitKCounters, FastllmCudaSplitKGraphCounters::Scope::Capture);
+#endif
+                    compute();
+                } catch (...) { failed = true; }
                 FastllmCudaGraphSetParallelMarkersEnabled(previousMarkers);
                 segment.disabled |= FastllmCudaMergeMOEUsedGraphUnsafeFallback();
                 failed |= segment.disabled || FastllmCudaGetThreadError() || FastllmCudaGetGraphError() ||

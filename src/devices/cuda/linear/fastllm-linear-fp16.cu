@@ -4,6 +4,7 @@
 
 #include "fastllm-cuda.cuh"
 #include "packed-half-weights.h"
+#include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/fastllm-cuda-conv.cuh"
 #include "fastllm.h"
 #include "utils.h"
@@ -22,6 +23,54 @@
 #include <cuda_bf16.h>
 #endif
 
+thread_local FastllmCudaSplitKGraphCounters::Scope *FastllmCudaSplitKGraphCounters::Scope::current = nullptr;
+
+FastllmCudaSplitKGraphCounters::Scope::Scope(FastllmCudaSplitKGraphCounters &bank, Mode mode)
+    : previous(current), bank(bank), mode(mode) {
+    current = this;
+}
+
+FastllmCudaSplitKGraphCounters::Scope::~Scope() {
+    if (mode == Measure) bank.required = used;
+    current = previous;
+}
+
+int *FastllmCudaSplitKGraphCounters::Scope::Take(size_t words) {
+    if (!current) return nullptr;
+    auto &scope = *current;
+    const size_t offset = scope.used;
+    scope.used += words;
+    if (scope.mode == Measure || scope.used > scope.bank.capacity) return nullptr;
+    return scope.bank.data + offset;
+}
+
+void FastllmCudaSplitKGraphCounters::Release() {
+    if (data) FastllmCudaDirectFree(data);
+    data = nullptr;
+    // A serial recapture can reuse the previous warmup measurement.
+    capacity = 0;
+}
+
+FastllmCudaSplitKGraphCounters::~FastllmCudaSplitKGraphCounters() { Release(); }
+
+void FastllmCudaSplitKGraphCounters::Reserve() {
+    if (required <= capacity) return;
+    void *ptr = nullptr;
+    const size_t bytes = required * sizeof(int);
+    if (FastllmCudaTryDirectMalloc(&ptr, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return;
+    // Finish initialization before publishing the bank to a graph that might
+    // first replay on another stream. The last CTA resets its tile on every use.
+    if (cudaMemsetAsync(ptr, 0, bytes, cudaStreamPerThread) != cudaSuccess ||
+        cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) {
+        FastllmCudaDirectFree(ptr);
+        FastllmCudaSetThreadError();
+        return;
+    }
+    if (data) FastllmCudaDirectFree(data);
+    data = static_cast<int *>(ptr);
+    capacity = required;
+}
+
 namespace {
 // The allocator gives captured nodes a stable range and keeps independent graph
 // branches isolated. The arrival counters belong to this one split-K launch.
@@ -35,9 +84,15 @@ struct SplitKWorkspace {
     bool Prepare(int tiles, int splits, int tileSize) {
         const size_t values = size_t(tiles) * splits * tileSize;
         void *buffer = nullptr;
-        if (FastllmCudaTryMalloc(&buffer, values * sizeof(float) + size_t(tiles) * sizeof(int)) !=
+        int *reserved = FastllmCudaSplitKGraphCounters::Scope::Take(tiles);
+        const size_t bytes = values * sizeof(float) + (reserved ? 0 : size_t(tiles) * sizeof(int));
+        if (FastllmCudaTryMalloc(&buffer, bytes) !=
             FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
         partials = static_cast<float *>(buffer);
+        if (reserved) {
+            counters = reserved;
+            return true;
+        }
         counters = reinterpret_cast<int *>(partials + values);
         return cudaMemsetAsync(counters, 0, size_t(tiles) * sizeof(int), cudaStreamPerThread) == cudaSuccess;
     }
