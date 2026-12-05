@@ -9244,11 +9244,16 @@ bool FillBatchConv1DSpec(void *hostOut, const std::vector<GdnSeqConvRow> &rows,
     return true;
 }
 
+// A shape-keyed verification graph can only capture a kernel that reloads request pointers.
+static bool SupportsIndirectGdnSequence(int count) {
+    return count > 0 && count <= 65535 && FastllmCudaRuntimeArch() >= 70;
+}
+
 bool FillBatchGdnSeqSpec(void *hostOut, const std::vector<GdnSeqCaptureRow> &rows,
                          int totalRows, GdnHeads heads, DataType alphaType, int device) {
     using namespace fastllm;
     const int count = int(rows.size());
-    if (!hostOut || count <= 0 || count > 65535 ||
+    if (!hostOut || !SupportsIndirectGdnSequence(count) ||
         heads.keyDim != 128 || heads.valueDim != 128) return false;
     auto *dst = static_cast<Qwen4BatchGdnSeqItem *>(hostOut);
     for (int i = 0; i < count; ++i) {
@@ -9334,7 +9339,7 @@ bool LaunchBatchGdnCaptureUpdatesIndirect(const Data &qkv, const Data &alpha, co
                                           const void *deviceSpec, int count,
                                           Data &output, int keyHeads, int valueHeads, float recurrentEps) {
     using namespace fastllm;
-    if (!deviceSpec || count <= 0 || count > 65535 || FastllmCudaRuntimeArch() < 80)
+    if (!deviceSpec || !SupportsIndirectGdnSequence(count))
         return false;
     const int device = FastllmCudaGetDevice();
     for (const Data *d : {&qkv, &alpha, &beta, &aLog, &dtBias, static_cast<const Data *>(&output)})

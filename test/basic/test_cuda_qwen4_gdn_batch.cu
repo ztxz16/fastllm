@@ -1,5 +1,6 @@
 #include "fastllm.h"
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdio>
@@ -43,4 +44,75 @@ static void Case(int count,int heads){
     Cuda(cudaGraphExecDestroy(exec));Cuda(cudaGraphDestroy(graph));
     printf("PASS requests=%d value_heads=%d nodes=%zu state/output bitwise after three changed-input replays\n",count,heads,nodes);fflush(stdout);
 }
-int main(int,char**){try{FastllmCudaSetDevice(0);for(int n:{1,2,3,4,7,33,64,97})Case(n,n<=4?48:6);return 0;}catch(const std::exception&e){fprintf(stderr,"FAIL %s\n",e.what());return 1;}}
+// A verification graph outlives the request whose recurrent state it first sees.
+static void CheckIndirectVerifyReplay() {
+    const qwen4::GdnHeads heads{1, 2, 128, 128};
+    constexpr int tokens = 2;
+    Data qkv(FLOAT32, {1, tokens, 512}), alpha(FLOAT16, {1, tokens, 2}), beta(FLOAT16, alpha.dims);
+    Data log(FLOAT32, {2}), bias(FLOAT32, {2}), core;
+    Data states[2], checkpoints[2], updates[2];
+    for (Data *d : {&qkv, &alpha, &beta, &log, &bias}) { Allocate(*d); Fill(*d, 5); }
+    for (int i = 0; i < 2; ++i) {
+        for (Data *d : {&states[i], &checkpoints[i], &updates[i]}) {
+            d->dataType = FLOAT32;
+            d->Resize(d == &updates[i] ? std::vector<int>{1, tokens, 2, 257} : std::vector<int>{1, 2, 128, 128});
+            Allocate(*d);
+        }
+        Fill(states[i], 11 + i);
+    }
+    const size_t bytes = qwen4::BatchGdnSeqSpecBytes(1);
+    std::vector<uint64_t> host((bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+    void *device = nullptr;
+    Cuda(cudaMalloc(&device, bytes));
+    std::vector<qwen4::GdnSeqCaptureRow> rows(1);
+    auto bind = [&](int i) {
+        rows[0] = {&states[i], &checkpoints[i], &updates[i], nullptr, nullptr, 0, tokens};
+        if (!qwen4::FillBatchGdnSeqSpec(host.data(), rows, tokens, heads, FLOAT16, 0)) return false;
+        Cuda(cudaMemcpy(device, host.data(), bytes, cudaMemcpyHostToDevice));
+        return true;
+    };
+    auto run = [&] {
+        Check(qwen4::TryBatchGdnSequenceCapture(qkv, alpha, beta, log, bias, rows, heads, core, device),
+              "indirect GDN verification rejected");
+    };
+    if (FastllmCudaRuntimeArch() < 70) {
+        Check(!bind(0), "unsupported request-independent GDN graph accepted");
+        Cuda(cudaFree(device));
+        puts("PASS unsupported indirect GDN verification rejected before capture");
+        return;
+    }
+    Check(bind(1), "invalid second verification table");
+    run(); Cuda(cudaDeviceSynchronize());
+    const auto expected = Bytes(checkpoints[1]), expectedUpdates = Bytes(updates[1]), expectedCore = Bytes(core);
+    Check(bind(0), "invalid first verification table");
+    run(); Cuda(cudaDeviceSynchronize());
+    const auto initial = Bytes(checkpoints[0]);
+    Check(initial != expected, "reference requests indistinguishable");
+    cudaGraph_t graph; cudaGraphExec_t exec;
+    Cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    run();
+    Cuda(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    Cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    Check(bind(1), "invalid replacement verification table");
+    for (Data *d : {&checkpoints[1], &updates[1], &core})
+        Cuda(cudaMemsetAsync(d->cudaData, 0, d->GetBytes(), cudaStreamPerThread));
+    Cuda(cudaGraphLaunch(exec, cudaStreamPerThread)); Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+    Check(Bytes(checkpoints[1]) == expected && Bytes(updates[1]) == expectedUpdates && Bytes(core) == expectedCore,
+          "verification graph lost the replacement request");
+    Check(Bytes(checkpoints[0]) == initial, "verification graph overwrote the previous checkpoint");
+    Cuda(cudaGraphExecDestroy(exec)); Cuda(cudaGraphDestroy(graph)); Cuda(cudaFree(device));
+    puts("PASS indirect GDN verification replay with replaced request buffers");
+}
+
+int main() {
+    try {
+        FastllmCudaSetDevice(0);
+        CheckIndirectVerifyReplay();
+        for (int count : {1, 2, 3, 4, 7, 33, 64, 97})
+            Case(count, count <= 4 ? 48 : 6);
+        return 0;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "FAIL %s\n", e.what());
+        return 1;
+    }
+}
