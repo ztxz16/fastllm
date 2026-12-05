@@ -44,6 +44,7 @@
 #endif
 #include "fastllm.h"
 #include "utils/decode_graph.h"
+#include "utils/dflash_sampling.h"
 #include "utils/utils.h"
 
 #include <cstdlib>
@@ -19649,7 +19650,8 @@ void FastllmCudaDFlashGatherAccepted(const FastllmDFlashAcceptedRow *rows, void 
 
 __global__ void FastllmDFlashWriteAcceptedKvKernel(const __nv_bfloat16 *projected,
         const float *norm, const float *invFreq, const FastllmDFlashAcceptedRow *rows,
-        const FastllmDFlashKvView *caches, int layers, int heads, int dim, float eps) {
+        const FastllmDFlashKvView *caches, int layers, int heads, int dim, float eps,
+        bool useSourceRow) {
     int item = blockIdx.x;
     const int kind = item % 2, head = item / 2 % heads, layer = item / (2 * heads) % layers;
     const int token = item / (2 * heads * layers);
@@ -19657,16 +19659,18 @@ __global__ void FastllmDFlashWriteAcceptedKvKernel(const __nv_bfloat16 *projecte
     const auto view = caches[size_t(row.request) * layers + layer];
     auto dst = static_cast<half *>(kind ? view.value : view.key) +
         size_t(head) * (kind ? view.valueStride : view.keyStride) + size_t(view.tokens + row.offset) * dim;
-    auto src = projected + ((size_t(token) * layers * 2 + layer * 2 + kind) * heads + head) * dim;
+    const size_t srcToken = size_t(useSourceRow ? row.source : token);
+    auto src = projected + ((srcToken * layers * 2 + layer * 2 + kind) * heads + head) * dim;
     FastllmDFlashWriteKvHead(src, dst, norm, invFreq, row.position, layer, kind, dim, eps);
 }
 
 void FastllmCudaDFlashWriteAcceptedKV(const fastllm::Data &projected, const fastllm::Data &norm,
         const fastllm::Data &invFreq, const FastllmDFlashAcceptedRow *rows,
-        const FastllmDFlashKvView *caches, int layers, int tokens, int heads, int dim, float eps) {
+        const FastllmDFlashKvView *caches, int layers, int tokens, int heads, int dim, float eps,
+        bool useSourceRow) {
     FastllmDFlashWriteAcceptedKvKernel<<<layers * tokens * heads * 2, 64, 0, cudaStreamPerThread>>>(
         static_cast<const __nv_bfloat16 *>(projected.cudaData), static_cast<const float *>(norm.cudaData),
-        static_cast<const float *>(invFreq.cudaData), rows, caches, layers, heads, dim, eps);
+        static_cast<const float *>(invFreq.cudaData), rows, caches, layers, heads, dim, eps, useSourceRow);
     checkCudaErrors("DFlash accepted KV scatter", cudaGetLastError());
 }
 
@@ -20447,6 +20451,493 @@ static bool DFlashSampleTile(
     return true;
 }
 
+namespace {
+    struct DFlashSparseCand {
+        float score;
+        int token;
+    };
+    static constexpr int kDFlashSparseMaxRows = 256;
+    struct DFlashSparseInvTemps {
+        float invTemp[kDFlashSparseMaxRows];
+    };
+
+    __device__ __forceinline__ bool DFlashCandBetter(float sa, int ia, float sb, int ib) {
+        return (sa > sb) || (sa == sb && ia < ib);
+    }
+
+    __device__ __forceinline__ void DFlashBitonicSort256(float *sKey, int *sId) {
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        float k0 = sKey[tid];
+        int i0 = sId[tid];
+#pragma unroll
+        for (int k = 2; k <= 32; k <<= 1) {
+            const bool dirAsc = ((tid & k) != 0);
+#pragma unroll
+            for (int j = k >> 1; j >= 1; j >>= 1) {
+                const float k1 = __shfl_xor_sync(0xffffffffu, k0, j);
+                const int i1 = __shfl_xor_sync(0xffffffffu, i0, j);
+                const bool isUpper = ((lane & j) != 0);
+                const bool wantBetter = (isUpper == dirAsc);
+                const bool otherIsBetter = DFlashCandBetter(k1, i1, k0, i0);
+                if (otherIsBetter == wantBetter) {
+                    k0 = k1;
+                    i0 = i1;
+                }
+            }
+        }
+        sKey[tid] = k0;
+        sId[tid] = i0;
+        __syncthreads();
+
+#pragma unroll
+        for (int k = 64; k <= 256; k <<= 1) {
+            const bool dirAsc = (k < 256) && ((tid & k) != 0);
+            for (int j = k >> 1; j >= 32; j >>= 1) {
+                const int partner = tid ^ j;
+                const float ka = sKey[tid];
+                const int ia = sId[tid];
+                const float kb = sKey[partner];
+                const int ib = sId[partner];
+                const bool isUpper = ((tid & j) != 0);
+                const bool wantBetter = (isUpper == dirAsc);
+                const bool otherIsBetter = DFlashCandBetter(kb, ib, ka, ia);
+                __syncthreads();
+                if (otherIsBetter == wantBetter) {
+                    sKey[tid] = kb;
+                    sId[tid] = ib;
+                }
+                __syncthreads();
+            }
+            float kr = sKey[tid];
+            int ir = sId[tid];
+#pragma unroll
+            for (int j = 16; j >= 1; j >>= 1) {
+                const float kb = __shfl_xor_sync(0xffffffffu, kr, j);
+                const int ib = __shfl_xor_sync(0xffffffffu, ir, j);
+                const bool isUpper = ((lane & j) != 0);
+                const bool wantBetter = (isUpper == dirAsc);
+                const bool otherIsBetter = DFlashCandBetter(kb, ib, kr, ir);
+                if (otherIsBetter == wantBetter) {
+                    kr = kb;
+                    ir = ib;
+                }
+            }
+            sKey[tid] = kr;
+            sId[tid] = ir;
+            __syncthreads();
+        }
+    }
+
+    constexpr int kDFlashSparseCap = 64;
+
+    __global__ __launch_bounds__(256)
+    void FastllmDFlashSparseTopKStage1Kernel(
+            const float * __restrict__ logits,
+            int vocab, int blocksPerRow, int chunkSize,
+            DFlashSparseInvTemps temps,
+            DFlashSparseCand * __restrict__ stage1Out,
+            int * __restrict__ statusFlag) {
+        const int row = blockIdx.y;
+        const int blk = blockIdx.x;
+        const int tid = threadIdx.x;
+        const int start = blk * chunkSize;
+        const int end = min(start + chunkSize, vocab);
+        const float *rowPtr = logits + size_t(row) * vocab;
+        const float invT = temps.invTemp[row];
+
+        __shared__ float sKey[256];
+        __shared__ int sId[256];
+        __shared__ int sGtCount;
+        __shared__ int sCount;
+        __shared__ int sNan;
+
+        if (tid == 0) {
+            sGtCount = 0;
+            sCount = 0;
+            sNan = 0;
+        }
+
+        float vals[16];
+        int ids[16];
+        int nLocal = 0;
+        float myMax = -INFINITY;
+        bool foundNan = false;
+        const bool fitsRegs = (chunkSize <= 4096);
+
+        if (fitsRegs) {
+#pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                const int idx = start + t * 256 + tid;
+                if (idx < end) {
+                    float v = __fmul_rn(rowPtr[idx], invT);
+                    if (isnan(v)) {
+                        foundNan = true;
+                        v = -INFINITY;
+                    } else if (v == 0.0f) {
+                        v = 0.0f;
+                    }
+                    vals[t] = v;
+                    ids[t] = idx;
+                    if (v > myMax) myMax = v;
+                    nLocal = t + 1;
+                } else {
+                    vals[t] = -INFINITY;
+                    ids[t] = INT_MAX;
+                }
+            }
+        } else {
+            for (int idx = start + tid; idx < end; idx += 256) {
+                float v = __fmul_rn(rowPtr[idx], invT);
+                if (isnan(v)) {
+                    foundNan = true;
+                    v = -INFINITY;
+                } else if (v == 0.0f) {
+                    v = 0.0f;
+                }
+                if (v > myMax) myMax = v;
+            }
+        }
+
+        sKey[tid] = myMax;
+        sId[tid] = tid;
+        __syncthreads();
+        if (foundNan) atomicOr(&sNan, 1);
+
+        DFlashBitonicSort256(sKey, sId);
+        const float thresh = sKey[kDFlashSparseCap - 1];
+        __syncthreads();
+        if (sNan) {
+            if (tid == 0) atomicOr(statusFlag, 1);
+            return;
+        }
+
+        // Pass A: collect all strictly > thresh (guaranteed <= 256 in normal distributions; overflow signals fallback)
+        if (fitsRegs) {
+            for (int t = 0; t < nLocal; ++t) {
+                if (vals[t] > thresh) {
+                    const int pos = atomicAdd(&sGtCount, 1);
+                    if (pos < 256) {
+                        sKey[pos] = vals[t];
+                        sId[pos] = ids[t];
+                    }
+                }
+            }
+        } else {
+            for (int idx = start + tid; idx < end; idx += 256) {
+                float v = __fmul_rn(rowPtr[idx], invT);
+                if (v == 0.0f) v = 0.0f;
+                if (v > thresh) {
+                    const int pos = atomicAdd(&sGtCount, 1);
+                    if (pos < 256) {
+                        sKey[pos] = v;
+                        sId[pos] = idx;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const int gtCount = sGtCount;
+        if (gtCount > 256) {
+            if (tid == 0) atomicOr(statusFlag, 2);
+            return;
+        }
+        if (tid == 0) sCount = gtCount;
+        __syncthreads();
+
+        // Pass B: if fewer than kDFlashSparseCap strictly greater, fill with == thresh up to 256
+        if (gtCount < kDFlashSparseCap) {
+            if (fitsRegs) {
+                for (int t = 0; t < nLocal; ++t) {
+                    if (vals[t] == thresh && ids[t] != INT_MAX) {
+                        const int pos = atomicAdd(&sCount, 1);
+                        if (pos < 256) {
+                            sKey[pos] = vals[t];
+                            sId[pos] = ids[t];
+                        }
+                    }
+                }
+            } else {
+                for (int idx = start + tid; idx < end; idx += 256) {
+                    float v = __fmul_rn(rowPtr[idx], invT);
+                    if (v == 0.0f) v = 0.0f;
+                    if (v == thresh) {
+                        const int pos = atomicAdd(&sCount, 1);
+                        if (pos < 256) {
+                            sKey[pos] = v;
+                            sId[pos] = idx;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        const int total = min(sCount, 256);
+        if (tid >= total) {
+            sKey[tid] = -INFINITY;
+            sId[tid] = INT_MAX;
+        }
+        __syncthreads();
+
+        DFlashBitonicSort256(sKey, sId);
+        if (tid < kDFlashSparseCap) {
+            const int id = sId[tid] == INT_MAX ? -1 : sId[tid];
+            stage1Out[(size_t(row) * blocksPerRow + blk) * kDFlashSparseCap + tid] = {sKey[tid], id};
+        }
+    }
+
+    __global__ __launch_bounds__(256)
+    void FastllmDFlashSparseTopKStage2Kernel(
+            const DFlashSparseCand * __restrict__ stage1Out,
+            int totalCandsPerRow,
+            DFlashSparseCand * __restrict__ finalOut,
+            int * __restrict__ statusFlag) {
+        const int row = blockIdx.y;
+        const int tid = threadIdx.x;
+        const DFlashSparseCand *inPtr = stage1Out + size_t(row) * totalCandsPerRow;
+
+        __shared__ float sKey[256];
+        __shared__ int sId[256];
+        __shared__ int sGtCount;
+        __shared__ int sCount;
+
+        if (tid == 0) {
+            sGtCount = 0;
+            sCount = 0;
+        }
+
+        float vals[16];
+        int ids[16];
+        int nLocal = 0;
+        float myMax = -INFINITY;
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            const int idx = t * 256 + tid;
+            if (idx < totalCandsPerRow) {
+                const DFlashSparseCand c = inPtr[idx];
+                vals[t] = c.score;
+                ids[t] = (c.token < 0) ? INT_MAX : c.token;
+                if (c.token >= 0 && c.score > myMax) myMax = c.score;
+                nLocal = t + 1;
+            } else {
+                vals[t] = -INFINITY;
+                ids[t] = INT_MAX;
+            }
+        }
+
+        sKey[tid] = myMax;
+        sId[tid] = tid;
+        __syncthreads();
+        DFlashBitonicSort256(sKey, sId);
+        const float thresh = sKey[kDFlashSparseCap - 1];
+        __syncthreads();
+
+        for (int t = 0; t < nLocal; ++t) {
+            if (ids[t] != INT_MAX && vals[t] > thresh) {
+                const int pos = atomicAdd(&sGtCount, 1);
+                if (pos < 256) {
+                    sKey[pos] = vals[t];
+                    sId[pos] = ids[t];
+                }
+            }
+        }
+        __syncthreads();
+        const int gtCount = sGtCount;
+        if (gtCount > 256) {
+            if (tid == 0) atomicOr(statusFlag, 4);
+            return;
+        }
+        if (tid == 0) sCount = gtCount;
+        __syncthreads();
+
+        if (gtCount < kDFlashSparseCap) {
+            for (int t = 0; t < nLocal; ++t) {
+                if (ids[t] != INT_MAX && vals[t] == thresh) {
+                    const int pos = atomicAdd(&sCount, 1);
+                    if (pos < 256) {
+                        sKey[pos] = vals[t];
+                        sId[pos] = ids[t];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        const int total = min(sCount, 256);
+        if (tid >= total) {
+            sKey[tid] = -INFINITY;
+            sId[tid] = INT_MAX;
+        }
+        __syncthreads();
+
+        DFlashBitonicSort256(sKey, sId);
+        if (tid < kDFlashSparseCap) {
+            const int id = sId[tid] == INT_MAX ? -1 : sId[tid];
+            finalOut[size_t(row) * kDFlashSparseCap + tid] = {sKey[tid], id};
+        }
+    }
+
+    struct DFlashSparseHostBuf {
+        void *pinned = nullptr;
+        size_t bytes = 0;
+        ~DFlashSparseHostBuf() {
+            if (pinned) cudaFreeHost(pinned);
+        }
+    };
+
+    bool TryFastllmCudaDFlashSparseReject(
+            const float *logits, const float *temperatures, const int *topKArr, const float *topPArr,
+            const int *draftTokenIds, const int *draftCandidateIds, const float *draftCandidateProbs,
+            int *outputTokenIds, int *acceptedDraftTokens,
+            int batch, int draftTokens, int selectorTopK, int vocabSize, bool deviceProposal) {
+        const int targetRows = batch * (draftTokens + 1);
+        if (deviceProposal || batch <= 0 || targetRows <= 0 || targetRows > kDFlashSparseMaxRows ||
+            vocabSize < kDFlashSparseCap) {
+            return false;
+        }
+        DFlashSparseInvTemps invTemps{};
+        int clampedK[kDFlashSparseMaxRows];
+        float clampedP[kDFlashSparseMaxRows];
+        for (int r = 0; r < targetRows; ++r) {
+            if (!std::isfinite(temperatures[r]) || !std::isfinite(topPArr[r])) return false;
+            const float temp = std::max(temperatures[r], 1.0e-6f);
+            const float invT = 1.0f / temp;
+            if (!std::isfinite(invT) || invT <= 0.0f) return false;
+            const int k = std::max(1, std::min(topKArr[r], vocabSize));
+            if (k >= kDFlashSparseCap) return false;
+            invTemps.invTemp[r] = invT;
+            clampedK[r] = k;
+            clampedP[r] = std::max(1.0e-6f, std::min(topPArr[r], 1.0f));
+        }
+        // Validate host proposal entries before skipping dense path (match dense error semantics)
+        const int totalDraftRows = batch * draftTokens;
+        for (int step = 0; step < totalDraftRows; ++step) {
+            const int *qIds = draftCandidateIds + step * selectorTopK;
+            const float *qProbs = draftCandidateProbs + step * selectorTopK;
+            for (int j = 0; j < selectorTopK; ++j) {
+                if (qIds[j] < -1 || qIds[j] >= vocabSize || !std::isfinite(qProbs[j]) || qProbs[j] < 0.0f) {
+                    return false;
+                }
+            }
+        }
+
+        const int maxBlocks = targetRows <= 16 ? 64 : (targetRows <= 32 ? 32 : 16);
+        const int blocksPerRow = vocabSize >= 65536 ? maxBlocks : std::min(maxBlocks, std::max(1, (vocabSize + 255) / 256));
+        const int chunkSize = (vocabSize + blocksPerRow - 1) / blocksPerRow;
+        const size_t stage1Bytes = size_t(targetRows) * blocksPerRow * kDFlashSparseCap * sizeof(DFlashSparseCand);
+        const size_t finalBytes = size_t(targetRows) * kDFlashSparseCap * sizeof(DFlashSparseCand);
+        const size_t flagOffset = ((stage1Bytes + finalBytes + 255) / 256) * 256;
+        const size_t scratchNeed = flagOffset + 256;
+
+        size_t scratchBytes = 0;
+        bool scratchOwn = false;
+        uint8_t *scratch = static_cast<uint8_t *>(FastllmBorrowDequantScratch(
+            scratchNeed, &scratchBytes, &scratchOwn));
+        if (!scratch || scratchBytes < scratchNeed) {
+            FastllmReleaseDequantScratch(scratch, scratchOwn);
+            return false;
+        }
+
+        auto *stage1Out = reinterpret_cast<DFlashSparseCand *>(scratch);
+        auto *finalOut = reinterpret_cast<DFlashSparseCand *>(scratch + stage1Bytes);
+        auto *statusFlag = reinterpret_cast<int *>(scratch + flagOffset);
+        cudaStream_t stream = cudaStreamPerThread;
+        cudaError_t err = cudaMemsetAsync(statusFlag, 0, sizeof(int), stream);
+        if (err != cudaSuccess) {
+            FastllmReleaseDequantScratch(scratch, scratchOwn);
+            return false;
+        }
+
+        if (blocksPerRow == 1) {
+            FastllmDFlashSparseTopKStage1Kernel<<<dim3(1, targetRows), 256, 0, stream>>>(
+                logits, vocabSize, 1, chunkSize, invTemps, finalOut, statusFlag);
+        } else {
+            FastllmDFlashSparseTopKStage1Kernel<<<dim3(blocksPerRow, targetRows), 256, 0, stream>>>(
+                logits, vocabSize, blocksPerRow, chunkSize, invTemps, stage1Out, statusFlag);
+            FastllmDFlashSparseTopKStage2Kernel<<<dim3(1, targetRows), 256, 0, stream>>>(
+                stage1Out, blocksPerRow * kDFlashSparseCap, finalOut, statusFlag);
+        }
+
+        // Pack finalOut + statusFlag in one contiguous D2H transfer? Keep flag adjacent right after finalOut!
+        // Copy finalOut + statusFlag asynchronously into pinned host buffer, then sync once.
+        static thread_local DFlashSparseHostBuf hostBuf;
+        const size_t copyBytes = finalBytes + sizeof(int);
+        if (hostBuf.bytes < copyBytes) {
+            if (hostBuf.pinned) cudaFreeHost(hostBuf.pinned);
+            hostBuf.pinned = nullptr;
+            hostBuf.bytes = 0;
+            if (cudaHostAlloc(&hostBuf.pinned, std::max<size_t>(copyBytes, 16384), cudaHostAllocDefault) == cudaSuccess) {
+                hostBuf.bytes = std::max<size_t>(copyBytes, 16384);
+            }
+        }
+        if (!hostBuf.pinned) {
+            FastllmReleaseDequantScratch(scratch, scratchOwn);
+            return false;
+        }
+        err = cudaMemcpyAsync(hostBuf.pinned, finalOut, finalBytes, cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(static_cast<uint8_t *>(hostBuf.pinned) + finalBytes,
+                                  statusFlag, sizeof(int), cudaMemcpyDeviceToHost, stream);
+        }
+        if (err == cudaSuccess) {
+            err = cudaStreamSynchronize(stream);
+        }
+        FastllmReleaseDequantScratch(scratch, scratchOwn);
+        if (err != cudaSuccess) return false;
+
+        int flagVal = 0;
+        std::memcpy(&flagVal, static_cast<const uint8_t *>(hostBuf.pinned) + finalBytes, sizeof(int));
+        if (flagVal != 0) return false;
+
+        const auto *allCands = static_cast<const DFlashSparseCand *>(hostBuf.pinned);
+        int keptCount[kDFlashSparseMaxRows];
+        int keptTok[kDFlashSparseMaxRows][kDFlashSparseCap];
+        float keptProb[kDFlashSparseMaxRows][kDFlashSparseCap];
+
+        for (int r = 0; r < targetRows; ++r) {
+            const auto *row = allCands + r * kDFlashSparseCap;
+            const int k = clampedK[r];
+            if (row[0].token < 0 || !std::isfinite(row[0].score)) return false;
+            if (row[k - 1].token < 0 || !std::isfinite(row[k - 1].score)) return false;
+            // Exactness condition: strictly separated from kDFlashSparseCap-th score guarantees
+            // ALL tokens >= pivot (including all ties at rank k-1) are present in row[0..kDFlashSparseCap-1].
+            if (row[kDFlashSparseCap - 1].token >= 0 &&
+                !(row[k - 1].score > row[kDFlashSparseCap - 1].score)) {
+                return false;
+            }
+            const float maxS = row[0].score;
+            const float cutS = row[k - 1].score;
+            // Match dense path: if exp(cutS - maxS) underflows to 0.0f, pivot would be 0.0f over whole vocab.
+            if (std::exp(cutS - maxS) <= 0.0f) return false;
+
+            int validK = k;
+            while (validK < kDFlashSparseCap && row[validK].token >= 0 && row[validK].score == cutS) {
+                ++validK;
+            }
+            for (int i = 0; i < validK; ++i) keptTok[r][i] = row[i].token;
+            keptCount[r] = fastllm::dflash::FilterTopP(validK, clampedP[r],
+                [&](int i) { return row[i].score; }, keptProb[r]);
+            if (!keptCount[r]) return false;
+        }
+
+        static thread_local std::mt19937_64 rng([] {
+            std::random_device rd;
+            return (uint64_t(rd()) << 32) ^ uint64_t(rd());
+        }());
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+        std::fill_n(outputTokenIds, targetRows, -1);
+        for (int b = 0; b < batch; ++b) {
+            const int row = b * (draftTokens + 1), first = b * draftTokens;
+            acceptedDraftTokens[b] = fastllm::dflash::RejectProposals(draftTokens, selectorTopK,
+                draftTokenIds + first, draftCandidateIds + first * selectorTopK,
+                draftCandidateProbs + first * selectorTopK, keptCount + row,
+                keptTok + row, keptProb + row, outputTokenIds + row, [&]() { return uniform(rng); });
+        }
+        return true;
+    }
+} // namespace
+
 bool FastllmCudaDFlashSampleProposal(
         float *logits, const float *temperatures, const int *topKArr, const float *topPArr,
         const int *draftTokenIds, const int *draftCandidateIds, const float *draftCandidateProbs,
@@ -20459,6 +20950,12 @@ bool FastllmCudaDFlashSampleProposal(
         acceptedDraftTokens == nullptr || batch <= 0 ||
         draftTokens <= 0 || selectorTopK <= 0 || vocabSize <= 0) {
         return false;
+    }
+    if (TryFastllmCudaDFlashSparseReject(logits, temperatures, topKArr, topPArr,
+            draftTokenIds, draftCandidateIds, draftCandidateProbs,
+            outputTokenIds, acceptedDraftTokens, batch, draftTokens,
+            selectorTopK, vocabSize, deviceProposal)) {
+        return true;
     }
 
     // Only the dense probability intermediates are tiled. Draft/verify remain

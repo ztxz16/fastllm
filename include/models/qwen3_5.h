@@ -25,6 +25,16 @@ namespace fastllm {
     int Qwen35ConfiguredMtpDrafts();
     int Qwen35MtpProfileInterval();
     struct Qwen35DFlashDeviceProposal;
+    struct DFlashDeviceProposalView {
+        const void *tokensCuda = nullptr;
+        const int *hostTokens = nullptr;
+        const int *hostIds = nullptr;
+        const float *hostProbs = nullptr;
+        void *readyEvent = nullptr;
+        int slots = 0;
+        int topK = 0;
+        bool pending = false;
+    };
     struct Qwen35DFlashBatchReadback;
     struct Qwen35VisionTPState;
     struct Qwen35DFlashTpMlpWorkspace;
@@ -307,6 +317,9 @@ namespace fastllm {
             std::vector <int> proposalTokens;
             std::vector <int> proposalCandidateIds;
             std::vector <float> proposalCandidateProbs;
+            Data precomputedAllKv;
+            int precomputedRows = 0;
+            bool hasPrecomputedAllKv = false;
         };
         bool mtpWeightsPrepared = false;
         bool mtpSharedWeightsPrepared = false;
@@ -545,6 +558,18 @@ namespace fastllm {
                                         const Data &mropePositionDelta,
                                         Data &adjustedPositionIds);
         bool HasMtpWeights() const;
+        void ConfigureDFlash();
+        void AppendDFlashTargetHidden(int device, int tokens, DFlashContext &context,
+                                      std::vector<Data> &features);
+        bool PrepareDFlashPrecomputeScratch(int device, int rows,
+                                            Data &scComb, Data &scProj, Data &scProjBf16,
+                                            Data &scCtx, Data &scHalf, Data &scAllKvFp16,
+                                            Data &outAllKv);
+        bool PrecomputeDFlashTargetAllKv(int device, int rows,
+                                         std::vector<Data> &features,
+                                         Data &scComb, Data &scProj, Data &scProjBf16,
+                                         Data &scCtx, Data &scHalf, Data &scAllKvFp16,
+                                         Data &outAllKv);
         bool HasDFlashWeights() const;
         int DFlashDraftsPerStep() const;
         void PrepareDFlashWeightsForDevice(int device);
@@ -575,17 +600,35 @@ namespace fastllm {
                 Data &packet, Data &combined);
         void AppendDFlashAcceptedBatch(int device, const std::vector<int> &lengths,
                 const std::vector<DFlashContext*> &contexts, Data &packet, Data &combined);
+        bool AppendDFlashPrecomputedBatch(int device, const std::vector<int> &offsets,
+                const std::vector<int> &lengths, const std::vector<DFlashContext*> &contexts,
+                const Data &precomputedAllKv);
         void FinishDFlashAppend(DFlashContext &context, int tokens);
         std::vector<int> RunDFlashDraft(int device,
                                        const std::vector<int> &devices,
                                        int anchorToken,
                                        const GenerationConfig &generationConfig,
                                        DFlashContext &context, bool allowDeviceProposal = false);
+        DFlashDeviceProposalView GetDFlashDeviceProposalView(const DFlashContext &context) const;
+        void ClearDFlashDeviceProposalPending(DFlashContext &context) const;
+        void MaterializeDFlashDeviceProposal(DFlashContext &context, std::vector<int> &outTokens) const;
+        struct DFlashDraftBatchAsync {
+            bool active = false;
+            int device = -1;
+            int batch = 0;
+            int slots = 0;
+            int topK = 0;
+            const int *pinnedHost = nullptr;
+            void *doneEvent = nullptr;
+            std::vector<DFlashContext*> contexts;
+        };
         std::vector<std::vector<int> > RunDFlashDraftBatch(
                 int device, const std::vector<int> &devices,
                 const std::vector<int> &anchorTokens,
                 const std::vector<const GenerationConfig*> &generationConfigs,
-                const std::vector<DFlashContext*> &contexts);
+                const std::vector<DFlashContext*> &contexts,
+                DFlashDraftBatchAsync *asyncOut = nullptr);
+        std::vector<std::vector<int> > FinishDFlashDraftBatchAsync(DFlashDraftBatchAsync &state);
         bool HasMtpMoeWeights() const;
         int MtpVerifyGraphRowCapacity() const;
         bool CanUseNativeMtpVerifyGraph() const;

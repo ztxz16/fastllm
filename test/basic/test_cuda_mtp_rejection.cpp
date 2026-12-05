@@ -5,6 +5,7 @@
 #include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "baseblock.h"
 #include "utils/utils.h"
+#include "utils/dflash_sampling.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -59,6 +60,24 @@ std::vector<double> Oracle(const std::vector<float> &logits, float t, int k, flo
     sum = std::accumulate(p.begin(), p.end(), 0.0);
     for (auto &v : p) v /= sum;
     return p;
+}
+void SparseDFlashRejectionCase() {
+    const float scores[] = {std::log(.6f), std::log(.2f), std::log(.2f)};
+    float probabilities[3];
+    Require(fastllm::dflash::FilterTopP(3, .7f, [&](int i) { return scores[i]; }, probabilities) == 3,
+            "top-p cutoff must retain equal scores");
+
+    const int ids[][2] = {{0, 1}, {0, 1}}, counts[] = {2, 2};
+    const float target[][2] = {{.25f, .75f}, {.25f, .75f}};
+    const int proposal[] = {0}, candidates[] = {0, 0, 1};
+    const float weights[] = {.3f, .3f, .4f};
+    for (float u : {.3f, .5f}) {
+        int output[2] = {-1, -1};
+        int accepted = fastllm::dflash::RejectProposals(1, 3, proposal, candidates, weights,
+            counts, ids, target, output, [u]() { return u; });
+        if (u < .4f) Require(accepted == 1 && output[0] == 0 && output[1] == 1, "incorrect bonus");
+        else Require(accepted == 0 && output[0] == 1 && output[1] == -1, "incorrect residual");
+    }
 }
 void FilterCase() {
     // At p=0.5 the 3.5 percentage point guard is over six standard errors.
@@ -1051,6 +1070,7 @@ int main() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n) return 77;
     try {
         Check(cudaSetDevice(0));
+        SparseDFlashRejectionCase();
         ContinuedVerifyInputsCase();
         DeferredRelayCase();
         AcceptedConsumerCase(16384, {1, 3, 7, 8});

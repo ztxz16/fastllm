@@ -57,7 +57,8 @@ void FastllmCudaDFlashGatherAccepted(const FastllmDFlashAcceptedRow *rows, void 
         int tokens, int features, int width, bool sourceHalf, bool outputHalf);
 void FastllmCudaDFlashWriteAcceptedKV(const fastllm::Data &projected, const fastllm::Data &norm,
         const fastllm::Data &invFreq, const FastllmDFlashAcceptedRow *rows,
-        const FastllmDFlashKvView *caches, int layers, int tokens, int heads, int dim, float eps);
+        const FastllmDFlashKvView *caches, int layers, int tokens, int heads, int dim, float eps,
+        bool useSourceRow = false);
 
 // Per-layer, per-rank proof of placement and non-aliasing for owned GDN states.
 // Two layouts cover verification exchanging a live matrix with its backup.
