@@ -38,6 +38,7 @@
 #include "hy4_flash.h"
 #include "qwen3_next.h"
 #include "qwen4_exp.h"
+#include <filesystem>
 #include "kimi_k3.h"
 #include "qwen3_5.h"
 #include "sensenova_loop.h"
@@ -937,7 +938,35 @@ namespace fastllm {
 #endif
     }
 
+    void basellm::MaterializeDeferredWeights() {
+        std::lock_guard<std::mutex> lock(deferredDenseWeightsMutex);
+        const size_t total = deferredDenseWeights.size();
+        uint64_t bytes = 0;
+        for (auto it = deferredDenseWeights.begin(); it != deferredDenseWeights.end();) {
+            const auto &part = it->second.file;
+            const DataType loadType = it->second.loadType;
+            auto &tensor = weight.weight.at(it->first);
+            const auto count = tensor.Count(0);
+            if (part.bytes != count * (part.sourceDataType == FLOAT32 ? 4 : 2))
+                throw std::runtime_error("Invalid deferred safetensors range: " + it->first);
+            std::ifstream file(part.fileName, std::ios::binary);
+            std::vector<uint8_t> raw(part.bytes);
+            if (!file.seekg(part.fileOffset) || !file.read((char *)raw.data(), raw.size()))
+                throw std::runtime_error("Cannot read " + it->first + " from " + part.fileName);
+            if (part.sourceDataType != loadType) {
+                std::vector<uint8_t> converted(count * (loadType == FLOAT32 ? 4 : 2));
+                ConvertDataType(raw.data(), part.sourceDataType, converted.data(), loadType, count);
+                raw.swap(converted);
+            }
+            tensor.CreateFromOriData(WeightType::AUTO, loadType, raw.data(), nullptr, nullptr, -1);
+            bytes += part.bytes;
+            it = deferredDenseWeights.erase(it);
+        }
+        if (total) printf("[Fastllm] Loaded %zu deferred tensors (%.1f MiB).\n", total, bytes / 1048576.0);
+    }
+
     void basellm::SaveLowBitModel(const std::string &fileName, int bit) {
+        MaterializeDeferredWeights();
         this->weight.SaveLowBitModel(fileName, bit);
     }
 
@@ -952,6 +981,7 @@ namespace fastllm {
             if (this->weight.dicts.find("history_sep") == this->weight.dicts.end())
                 this->weight.dicts["history_sep"] = history_sep;
         }
+        MaterializeDeferredWeights();
         this->weight.SaveLowBitModel(fileName, 0);
     }
 
@@ -6043,7 +6073,22 @@ namespace fastllm {
                             bool diskLazyWeight = diskLazyWeightType != WeightType::NONE;
                             AssertInFastLLM(!diskLazyWeight || !tensor.source,
                                 "Compound source disk execution is not supported; choose CPU, NUMA or CUDA expert storage.");
-                            if (diskLazyWeight) {
+                            DataType stored;
+                            if (model->DeferDenseWeight(weightName) && !diskLazyWeight && !tensor.source &&
+                                scaleTensorName.empty() && loraDicts.count(weightName) == 0 &&
+                                !isPackedInt4Group && it.second != DATA_AUTO_CONV &&
+                                GetSafeTensorSourceDataType(tensor.dtype, stored) &&
+                                (stored == FLOAT32 || stored == FLOAT16 || stored == BFLOAT16) &&
+                                (dataType == FLOAT32 || dataType == FLOAT16 || dataType == BFLOAT16)) {
+                                DiskWeightPart part;
+                                part.fileName = std::filesystem::absolute(tensor.fileName).string();
+                                part.fileOffset = tensor.data_offsets.front();
+                                part.bytes = tensor.bytes;
+                                part.sourceDataType = stored;
+                                std::lock_guard<std::mutex> lock(model->deferredDenseWeightsMutex);
+                                model->deferredDenseWeights.emplace(weightName,
+                                    basellm::DeferredDenseWeight{std::move(part), oriDataType});
+                            } else if (diskLazyWeight) {
                                 if (packedInt4Info.isAffine) {
                                     ErrorInFastLLM(
                                         "Disk device does not support compressed-tensors asymmetric INT4 lazy weights yet: " +

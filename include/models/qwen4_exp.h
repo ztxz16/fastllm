@@ -7,6 +7,7 @@
 
 #include "qwen3_next.h"
 #include "utils/execution_mode.h"
+#include "utils/image_embedding_cache.h"
 #include "devices/disk/diskdevice.h"
 
 #include <array>
@@ -23,6 +24,7 @@
 
 namespace fastllm {
     namespace qwen4 { struct PrefillL2Policy; }
+    class CudaWorkspace;
     class Qwen4PageTableBatch;
     class QwenDFlashRuntime;
     struct QwenDFlashSession;
@@ -39,6 +41,8 @@ namespace fastllm {
         ~Qwen4ExpModel() override;
 
         void InitParams() override;
+        void Prepare() override;
+        bool DeferDenseWeight(const std::string &name) const override;
         bool RetainCudaWorkspace() const override;
         ExecutionMode GetExecutionMode() const { return executionMode; }
         void ConfigureKvMem(const KvMemConfig &config) override;
@@ -469,6 +473,11 @@ namespace fastllm {
         std::vector<int> mropeSections = {11, 11, 10};
 
         bool visionPrepared = false;
+        std::shared_ptr<CudaWorkspace> visionWorkspace;
+        int visionWorkspaceMaxPatches = 0;
+        bool visionCudaWarmed = false;
+        void WarmVisionCudaWeights(int device);
+        size_t VisionWorkspaceBytes(int patches) const;
         int visionDepth = 0;
         int visionHiddenSize = 0;
         int visionNumHeads = 0;
@@ -480,6 +489,7 @@ namespace fastllm {
         int visionOutHiddenSize = 0;
         int visionNumPositionEmbeddings = 0;
         int visionNumGridPerSide = 0;
+        std::unique_ptr<ImageEmbeddingCache> imageEmbeddingCache;
         int imageTokenId = -1;
         int videoTokenId = -1;
         std::vector<int> visionDeepstackIndexes;
@@ -552,7 +562,8 @@ namespace fastllm {
             const Data *gridThwData,
             bool isVideo,
             Data &features,
-            std::vector<std::vector<int>> &gridThwList);
+            std::vector<std::vector<int>> &gridThwList,
+            const Data *imageKeys = nullptr, int cachedRows = 0, bool warming = false);
         void BuildMultimodalPositionData(
             const Data &inputIds,
             const std::vector<std::vector<int>> &imageGridThwList,

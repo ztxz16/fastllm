@@ -592,12 +592,12 @@ def apply_vision_device_env(args):
     os.environ["FASTLLM_QWEN35_VISION_DEVICE"] = _vision_device(device)
 
 
-def apply_multimodal_warmup_env(args, is_qwen35_model):
+def apply_multimodal_warmup_env(args, supports_vision_workspace):
     if not getattr(args, "multimodal", False):
         os.environ.pop("FASTLLM_QWEN35_MM_MAX_PATCHES", None)
         return
-    if not is_qwen35_model:
-        raise ValueError("--multimodal startup preallocation currently supports Qwen3.5/Qwen3.8 models")
+    if not supports_vision_workspace:
+        raise ValueError("--multimodal startup preallocation requires a supported Qwen3.5/Qwen3.8/Qwen4 vision model")
     try:
         from .qwen35_multimodal_native import get_qwen35_multimodal_config
     except ImportError:
@@ -1077,7 +1077,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         type = _vision_device, default = None,
                         help = 'Qwen3.5/Qwen4 视觉编码器设备: auto/cpu/cuda/cuda:N；Qwen3.5 CUDA视觉随普通TP设备与比例，多卡时cuda:N不单独覆盖')
     parser.add_argument('--multimodal', action = 'store_true',
-                        help = 'Qwen3.5/Qwen3.8启动时加载视觉权重并预分配工作区，再分配KV cache；按processor的图片/视频像素上限预热')
+                        help = 'Qwen3.5/Qwen3.8/Qwen4 启动时加载视觉权重，按处理器的单项图片/视频上限预留工作区，再分配 KV cache')
     parser.add_argument('--tp', type = str, default = "", help = '线程级张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto。Duo 用此参数选择流水线和视频分块的 GPU，支持 1、2、4、8 张卡。')
     parser.add_argument('--attn-dp-size', type=int, default=1,
                         help='Attention DP组数；组内TP宽度为--tp总卡数/此值，支持DeepSeek V4.1及Naive/MiMo GPU路径')
@@ -2288,7 +2288,7 @@ def make_normal_llm_model(args, startup_progress = None):
     apply_prefix_cache_env(args)
     apply_image_embedding_cache_env(args)
     apply_vision_device_env(args)
-    apply_multimodal_warmup_env(args, is_qwen35_model)
+    apply_multimodal_warmup_env(args, is_qwen35_model or is_qwen38_flash_next_model)
     if (hasattr(args, 'gpu_mem_ratio')):
         llm.set_gpu_mem_ratio(args.gpu_mem_ratio)
     if (hasattr(args, 'cuda_slab') and hasattr(llm, 'set_cuda_slab')):

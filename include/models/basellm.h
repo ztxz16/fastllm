@@ -344,6 +344,15 @@ namespace fastllm {
         virtual std::map <std::string, std::vector <std::pair <std::string, DataType> > >
                 GetTensorMap(const std::vector <std::string> &tensorNames);
 
+        // Standalone dense safetensors may be deferred for optional model components.
+        virtual bool DeferDenseWeight(const std::string &name) const { return false; }
+        struct DeferredDenseWeight {
+            DiskWeightPart file;
+            DataType loadType;
+        };
+        std::map<std::string, DeferredDenseWeight> deferredDenseWeights;
+        std::mutex deferredDenseWeightsMutex;
+        void MaterializeDeferredWeights();
         // 所有权重占位创建完成、实际读入前，允许模型提前规划加载策略。
         virtual void OnWeightsCreated(const std::set<std::string> &allWeightNames) {}
 
