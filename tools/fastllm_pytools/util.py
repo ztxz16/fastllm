@@ -1787,9 +1787,9 @@ def make_normal_llm_model(args, startup_progress = None):
                             "block size (requested=%d, checkpoint=%d)" %
                             (dspark_tokens, checkpoint_block))
             elif speculative_algorithm == "dflash":
-                if not is_qwen35_model:
+                if not (is_qwen35_model or is_qwen38_flash_next_model):
                     raise ValueError(
-                        "DFlash2 draft checkpoints currently require a Qwen3.5 "
+                        "DFlash2 draft checkpoints require a supported Qwen "
                         "target, got architecture=%s model_type=%s" %
                         (architecture, model_type))
             elif speculative_algorithm == "mtp":

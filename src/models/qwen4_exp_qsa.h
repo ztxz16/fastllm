@@ -16,6 +16,7 @@ namespace fastllm {
                 std::shared_ptr<Qwen4QsaMirrorCompletion> completion;
             };
             std::map<int, Device> devices;
+            std::set<Qwen4QsaMirrorCompletion *> synced;
             ~Batch();
             void Flush();
         };
@@ -31,7 +32,7 @@ namespace fastllm {
 
         void MarkDeviceSynchronized();
 
-        void Rollback(int rows);
+        void Rollback(int rows, Batch *batch = nullptr);
 
         void Queue(const Data &rawKeys, const Data &positions, int previousRows, int rowCount,
                    int rowWidth, Batch *batch = nullptr);

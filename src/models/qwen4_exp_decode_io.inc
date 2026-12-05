@@ -3,16 +3,23 @@
 struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
     Data *weight = nullptr;
     std::vector<int32_t> tokens;
+    const void *deviceProposalTokens = nullptr;
+    int32_t deviceProposalAnchor = 0;
+    int deviceProposalSlots = 0;
 
     bool Prepare(Qwen4ExpModel &model, const std::vector<ForwardState*> &frames) {
-        if (frames.empty() || model.executionMode != ExecutionMode::Gpu || model.threadTpRank >= 0 ||
+        const bool tpHasDFlash = model.threadTpOwner && model.threadTpOwner->hasDFlash;
+        if (frames.empty() || model.executionMode != ExecutionMode::Gpu ||
             model.threadTpState || model.kvMemConfig.enabled || GetKVCacheInCPU() ||
             !GetFastllmEnv().cudaGraph || !GetCudaEmbedding() || GetLowMemMode() ||
             Qwen4TensorDumpDirectory()) return false;
         for (auto *frame : frames) {
             const auto &f = *frame->work;
-            if (f.prefill || f.precomputedEmbedding || f.verificationCapture ||
-                !f.hostInputTokens || f.hostInputTokens->size() != 1 || f.inputIds.dims[1] != 1) return false;
+            if (f.prefill || f.precomputedEmbedding || !f.hostInputTokens ||
+                f.inputIds.dims.size() != 2 || f.inputIds.dims[0] != 1 || f.inputIds.dims[1] < 1 ||
+                f.hostInputTokens->size() != size_t(f.inputIds.dims[1])) return false;
+            // DFlash supplies the anchor followed by proposals in the verifier's row order.
+            if (f.verificationCapture ? !(model.dflash || tpHasDFlash) : f.inputIds.dims[1] != 1) return false;
         }
         ApplyDeviceMap(model.deviceMap, 1, model.block_cnt);
         const int device = FastllmCudaGetDevice();
@@ -28,14 +35,26 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
                 [](const auto &plan) { return plan.backend == ExecutionMode::Gpu; })) return false;
         for (auto *frame : frames) {
             auto &f = *frame->work;
-            tokens.push_back(f.hostInputTokens->front());
+            RequestState *reqState = f.requestState;
+            if (!reqState && !f.pastKeyValues.empty()) {
+                std::lock_guard<std::mutex> guard(model.stateMutex);
+                auto it = model.requestStates.find(&f.pastKeyValues[0].first);
+                if (it != model.requestStates.end()) reqState = &it->second;
+            }
+            if (frames.size() == 1 && reqState && reqState->activeDeviceProposalTokens &&
+                f.inputIds.dims[1] > 1) {
+                deviceProposalTokens = reqState->activeDeviceProposalTokens;
+                deviceProposalAnchor = reqState->activeDeviceProposalAnchor;
+                deviceProposalSlots = f.inputIds.dims[1] - 1;
+            }
+            tokens.insert(tokens.end(), f.hostInputTokens->begin(), f.hostInputTokens->end());
             auto &view = f.hiddenBuffers[0];
             view.FreeSpace();
             view.dataDevice = CUDA;
             view.dataDeviceIds = {device};
             view.dataType = FLOAT32;
             view.UpdateUnitSize();
-            view.Resize({1, 1, model.hcCount * model.embed_dim});
+            view.Resize({1, f.inputIds.dims[1], model.hcCount * model.embed_dim});
             f.packedEmbeddingReady = true;
         }
         weight = &table;
@@ -45,8 +64,22 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
     void Stage(BatchGraph *graph, Data &hidden, int groups) {
         if (!weight) return;
         if (graph) {
+            if (deviceProposalTokens) {
+                graph->tokenUpload.Upload(graph->tokenUpload.storage, &deviceProposalAnchor, sizeof(int32_t));
+                AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                    static_cast<int32_t *>(graph->tokenUpload.storage.cudaData) + 1,
+                    deviceProposalTokens, size_t(deviceProposalSlots) * sizeof(int32_t)),
+                    "Qwen async proposal token upload failed");
+                return;
+            }
             graph->tokenUpload.Upload(graph->tokenUpload.storage, tokens.data(), tokens.size()*sizeof(int32_t));
             return;
+        }
+        if (deviceProposalTokens && int(tokens.size()) == deviceProposalSlots + 1) {
+            tokens[0] = deviceProposalAnchor;
+            FastllmCudaSyncCurrentThreadStream();
+            FastllmCudaCopyFromDeviceToHost(tokens.data() + 1, const_cast<void *>(deviceProposalTokens),
+                size_t(deviceProposalSlots) * sizeof(int32_t));
         }
         const int rows = int(tokens.size()), dim = weight->dims[1];
         Data ids(FLOAT32, {1, rows}, std::vector<float>(tokens.begin(), tokens.end())), embedding;

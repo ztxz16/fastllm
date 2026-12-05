@@ -1,5 +1,6 @@
 // Shared TP workers, collectives, weight shards and request lifetimes.
 #include "qwen4_exp_execution.h"
+#include "qwen_dflash_runtime.h"
 #include "qwen4_exp_tp.h"
 #include "qwen4_exp_graph.h"
 #include "qwen4_exp_qsa.h"
@@ -10,6 +11,7 @@
 #include "utils.h"
 #ifdef USE_CUDA
 #include "fastllm-multicuda.cuh"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #endif
 #include <algorithm>
 #include <chrono>
@@ -33,6 +35,9 @@ namespace fastllm {
             ranks[r]->requestStates.erase(localKey);
         }
         cache.reset();
+        if (caches.empty()) {
+            for (auto &rankModel : ranks) rankModel->peakVerifyBatch.store(0, std::memory_order_relaxed);
+        }
     }
 
     Qwen4ExpModel::ThreadTpState::~ThreadTpState() {
@@ -65,10 +70,15 @@ namespace fastllm {
             }
             lock.lock();
             if (!barrierCv.wait_for(lock, std::chrono::seconds(60), [&] {
-                    return generation.load(std::memory_order_acquire) != previous;
+                    return generation.load(std::memory_order_acquire) != previous ||
+                           rankFailed.load(std::memory_order_acquire);
                 })) {
                 std::fprintf(stderr, "Qwen4 TP rank rendezvous timed out.\n");
                 std::abort();
+            }
+            if (rankFailed.load(std::memory_order_acquire) &&
+                generation.load(std::memory_order_acquire) == previous) {
+                throw std::runtime_error("Qwen4 TP peer rank failed");
             }
         }
     }
@@ -356,6 +366,10 @@ namespace fastllm {
             axis = 0;
             tp.vocabSize = source.dims[0];
             tp.topCandidates.resize(count);
+#ifdef USE_CUDA
+            tp.verifyTopKHostPtrs.assign(count, nullptr);
+            tp.verifyTopKBaseOffsets.assign(count, 0);
+#endif
             tp.topProbabilities.resize(count);
             tp.shardLogits.resize(count);
             // Select the draft rows while the canonical full target head
@@ -448,8 +462,8 @@ namespace fastllm {
 
     void Qwen4ExpModel::StreamHybridThreadTpWeight(const std::string &name, Data &source) {
 #ifdef USE_CUDA
-        // The MTP subset head needs the full host head after rank creation.
-        if (name == "lm_head.weight" && Qwen4MtpDraftsPerStep() > 0) return;
+        // The MTP subset head and DFlash NVFP4 draft head need the full host head before splitting.
+        if (name == "lm_head.weight" && (Qwen4MtpDraftsPerStep() > 0 || dflash != nullptr)) return;
         if (SplitThreadTpWeight(name, source) < 0)
             Qwen4StreamTpReplica(source, threadTpState->devices);
 #endif
@@ -468,7 +482,10 @@ namespace fastllm {
         tp.draftCandidates.resize(count);
         tp.topProbabilities.resize(count);
         AssertInFastLLM(FastllmInitNccl(devices), "Qwen4 TP NCCL initialization failed.");
-        bool canReduceBF16 = count == 2;
+        bool canReduceBF16 = count == 2 || count == 4;
+#ifndef USE_ROCM
+        if (!tp.hybrid.hostMoe) qwen4::PrepareLargePeerReduction(devices);
+#endif
         for (int device : devices) {
             FastllmCudaSetDevice(device);
             canReduceBF16 = canReduceBF16 && FastllmCudaRuntimeArch() >= 80;
@@ -519,7 +536,7 @@ namespace fastllm {
             model->pleNgramDiskWeight.isFake = true;
             model->pleDiskReader = pleDiskReader;
             model->qsaKeyNormValues = qsaKeyNormValues;
-            model->preparedWeights = true; // Parent already applied norm offsets.
+            model->preparedWeights.store(true, std::memory_order_release); // Parent already applied norm offsets.
             model->weights.assign(block_cnt, std::vector<Data *>(2 + 2 * num_experts, nullptr));
             model->biass = model->weights;
             for (int layer = 0; layer < block_cnt; ++layer) {
@@ -557,7 +574,19 @@ namespace fastllm {
                     }
                 }
             }
+            if (rank > 0) model->dflash.reset();
             tp.ranks.push_back(std::move(model));
+        }
+        if (this->dflash != nullptr) {
+            tp.hasDFlash = true;
+            tp.dflashLookahead = this->dflash->Lookahead();
+            if (!tp.ranks[0]->dflash) {
+                tp.ranks[0]->dflash = std::move(this->dflash);
+            }
+            tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0]);
+            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d).\n",
+                        devices[0], tp.dflashLookahead);
+            std::fflush(stdout);
         }
         std::map<int, int> compactLayerCounts;
         // WeightMap uses an unordered_map. Sorting is essential for the per-layer
@@ -646,6 +675,9 @@ namespace fastllm {
                 }
             }
         }
+        if (tp.hasDFlash && tp.ranks[0]->dflash) {
+            tp.ranks[0]->dflash->RebindEmbeddingForTpRank0(*tp.ranks[0], devices[0]);
+        }
         for (auto &rank : tp.ranks)
             rank->PrepareMoEExecutionPlans();
         FastllmCudaSetDevice(devices.front());
@@ -669,9 +701,11 @@ namespace fastllm {
                         "Qwen4 TP reduction has invalid storage.");
         const int device = threadTpOwner->devices[threadTpRank];
 #ifndef USE_ROCM
-        if (qwen4IndependentDecode && !threadTpOwner->hybrid.hostMoe &&
-            threadTpOwner->devices.size() == 2 && FastllmCudaGraphIsCapturingFast()) {
-            // The two ranks capture the same segment concurrently. Bind this
+        if ((qwen4IndependentDecode || qwen4MtpDecodeEquivalentTarget) &&
+            !threadTpOwner->hybrid.hostMoe &&
+            (threadTpOwner->devices.size() == 2 || threadTpOwner->devices.size() == 4) &&
+            FastllmCudaGraphIsCapturingFast()) {
+            // All ranks capture the same segment concurrently. Bind this
             // graph's buffers directly and leave unsupported links to NCCL.
             TransientAllReduceInputs capturedInputs(true);
             FastllmNcclAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType, device);
@@ -683,6 +717,10 @@ namespace fastllm {
                                       device)) {
             return;
         }
+#ifndef USE_ROCM
+        if (!threadTpOwner->hybrid.hostMoe && qwen4::TryLargePeerReduction(
+                data.cudaData, data.cudaData, data.Count(0), data.dataType, device)) return;
+#endif
         // The NCCL wrapper owns both host submission boundaries and bypasses
         // them during capture. Repeating those waits here adds another rank
         // wakeup without extending the protected submission interval.
@@ -796,9 +834,14 @@ namespace fastllm {
                             "Qwen4 TP could not allocate full sampling logits.");
             for (int r = 0; r < (int)devices.size(); ++r) {
                 const auto part = qwen4_tp::VocabRange(vocabSize, devices.size(), r);
-                FastllmCudaMemcpyBetweenDevices(
-                    devices[0], (float *)gatheredLogits.cudaData + part.first, devices[r],
-                    shardLogits[r]->cudaData, (size_t)(part.second - part.first) * sizeof(float));
+                const size_t partWidth = size_t(part.second - part.first);
+                float *srcBase = static_cast<float *>(shardLogits[r]->cudaData);
+                float *dstBase = static_cast<float *>(gatheredLogits.cudaData);
+                for (int row = 0; row < rows; ++row) {
+                    FastllmCudaMemcpyBetweenDevices(
+                        devices[0], dstBase + size_t(row) * vocabSize + part.first, devices[r],
+                        srcBase + size_t(row) * partWidth, partWidth * sizeof(float));
+                }
             }
         }
         // The copy helper completes both peer and staged transfers before return.
@@ -814,9 +857,10 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
-    void Qwen4ExpModel::ThreadTpState::RunRanks(const std::function<void(int)> &run) {
+    void Qwen4ExpModel::ThreadTpState::RunRanks(const std::function<void(int)> &run, bool syncStreams) {
+        rankFailed.store(false, std::memory_order_release);
         std::vector<std::exception_ptr> errors(devices.size());
-        workers.Run(devices, [&](int r) {
+        auto rankBody = [&](int r) {
             hybrid.BindWorker(r);
             FastllmCudaSetDevice(devices[r]);
             static thread_local Executor executor;
@@ -834,9 +878,32 @@ namespace fastllm {
             qwen4ThreadTpExecution = true;
             SetCurrentThreadExecutor(&executor);
             executor.SetFirstDevice("cuda:" + std::to_string(devices[r]));
-            run(r);
-            FastllmCudaSyncCurrentThreadStream();
-        }, errors);
+            try {
+                run(r);
+                if (syncStreams) FastllmCudaSyncCurrentThreadStream();
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "[Qwen4 TP rank %d error]: %s\n", r, e.what());
+                rankFailed.store(true, std::memory_order_release);
+                barrierCv.notify_all();
+                throw;
+            } catch (...) {
+                std::fprintf(stderr, "[Qwen4 TP rank %d error]: unknown exception\n", r);
+                rankFailed.store(true, std::memory_order_release);
+                barrierCv.notify_all();
+                throw;
+            }
+        };
+        if (!hybrid.hostMoe) {
+            workers.RunWithCaller(devices, rankBody, errors);
+        } else {
+            workers.Run(devices, rankBody, errors);
+        }
+        if (rankFailed.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(barrierMutex);
+            arrived = 0;
+            generation.fetch_add(1, std::memory_order_release);
+            rankFailed.store(false, std::memory_order_release);
+        }
         for (const auto &error : errors) if (error) std::rethrow_exception(error);
     }
 #endif
@@ -858,8 +925,34 @@ namespace fastllm {
             hasMultimodalInput = hasMultimodalInput ||
                                  (found != requestStates.end() && found->second.hasMultimodalInput);
         }
-        if (!hasMultimodalInput && batch == 1 && Qwen4MtpDraftsPerStep() == 0 &&
+        if (!hasMultimodalInput && batch == 1 && (Qwen4MtpDraftsPerStep() == 0 || tp.hasDFlash) &&
             inputIds.dims == std::vector<int>({1, 1}) && !pastKeyValues.front().first.dims.empty()) {
+            if (tp.hasDFlash && !tp.ranks.empty()) {
+                std::lock_guard<std::mutex> tpGuard(tp.forwardMutex);
+                auto it = tp.caches.find(key);
+                if (it != tp.caches.end() && it->second) {
+                    const Data *localKey = it->second->ownsRankZero ? &it->second->ranks[0].front().first : key;
+                    auto &r0 = *tp.ranks[0];
+                    std::lock_guard<std::mutex> r0Guard(r0.stateMutex);
+                    auto rf = r0.requestStates.find(localKey);
+                    if (rf != r0.requestStates.end() && rf->second.mtpState &&
+                        !rf->second.mtpState->pendingOutputTokens.empty()) {
+                        const int tok = rf->second.mtpState->pendingOutputTokens.front();
+                        rf->second.mtpState->pendingOutputTokens.pop_front();
+                        for (size_t rk = 1; rk < tp.ranks.size(); ++rk) {
+                            const Data *rkKey = &it->second->ranks[rk].front().first;
+                            auto &rm = *tp.ranks[rk];
+                            std::lock_guard<std::mutex> rkGuard(rm.stateMutex);
+                            auto rkf = rm.requestStates.find(rkKey);
+                            if (rkf != rm.requestStates.end() && rkf->second.mtpState &&
+                                !rkf->second.mtpState->pendingOutputTokens.empty()) {
+                                rkf->second.mtpState->pendingOutputTokens.pop_front();
+                            }
+                        }
+                        return {tok};
+                    }
+                }
+            }
             RequestState *state;
             {
                 std::lock_guard<std::mutex> lock(stateMutex);
@@ -887,7 +980,7 @@ namespace fastllm {
                 generationConfig.input_token_length >= indexerBudget &&
                 std::all_of(tp.ranks.begin(), tp.ranks.end(),
                     [](const auto &rank) { return rank->servingCache != nullptr; });
-            const bool reusable = (Qwen4MtpDraftsPerStep() == 0 || reuseMtpGraphs) &&
+            const bool reusable = ((Qwen4MtpDraftsPerStep() == 0 && !tp.hasDFlash) || reuseMtpGraphs) &&
                 batch == 1 && (GetFastllmEnv().cudaGraph || tp.hybrid.hostMoe) &&
                 Qwen4TpDecodeFitsCapacityClass(generationConfig, indexerBudget) &&
                 std::all_of(pastKeyValues.begin(), pastKeyValues.end(),
@@ -1008,7 +1101,7 @@ namespace fastllm {
                 // Every rank runs the same proposal/acceptance state machine.
                 // Global vocabulary sampling keeps rollback and collectives aligned.
                 auto tokens =
-                    Qwen4MtpDraftsPerStep() > 0 && !entry->mtpDisabled
+                    (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash) && !entry->mtpDisabled
                         ? model.ForwardBatch(batch, ids, mask, positions, cache, generationConfig,
                                              lastTokens, r == 0 ? logits : nullptr)
                         : model.ForwardTarget(batch, ids, mask, positions, cache, generationConfig,
@@ -1097,6 +1190,13 @@ namespace fastllm {
             tp.idleCache = std::move(cache);
         } else {
 #ifdef USE_CUDA
+            if (!cache->reuseMtpGraphs) {
+                Qwen4CudaDeviceGuard deviceGuard;
+                for (size_t r = 0; r < tp.ranks.size(); ++r) {
+                    FastllmCudaSetDevice(tp.devices[r]);
+                    ForceDeviceSync();
+                }
+            }
             if (completed && !cache->failed) {
                 for (size_t r = 0; r < tp.ranks.size(); ++r) {
                     const Data *localKey = r == 0 && !cache->ownsRankZero
@@ -1108,5 +1208,8 @@ namespace fastllm {
             tp.ReleaseCache(key, cache);
         }
         tp.caches.erase(found);
+        if (tp.caches.empty()) {
+            for (auto &rankModel : tp.ranks) rankModel->peakVerifyBatch.store(0, std::memory_order_relaxed);
+        }
     }
 } // namespace fastllm

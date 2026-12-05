@@ -5401,8 +5401,8 @@ namespace fastllm {
         }
         if (!dflashPath.empty()) {
             AssertInFastLLM(
-                model->model_struct == "qwen3_5" || modelType == "qwen3_5",
-                "The current DFlash integration requires a Qwen3.5 target model.");
+                model->model_struct == "qwen3_5" || model->model_struct == "qwen4_exp" || modelType == "qwen3_5",
+                "DFlash requires a supported Qwen target.");
             std::string dflashConfigError;
             auto dflashConfig = json11::Json::parse(
                 ReadAllFile(dflashPath + "config.json"),

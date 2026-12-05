@@ -127,7 +127,8 @@ namespace fastllm {
 #ifdef USE_CUDA
     bool Qwen4ExpModel::RunFullAttentionBatchGraph(int layer, const std::string &attention,
             const Data &input, const std::vector<FullAttentionGraphRequest> &requests,
-            FullAttentionProjections projections, Data &unprojected, bool projectionsReady, Data *pagedBatchMeta) {
+            FullAttentionProjections projections, Data &unprojected, bool projectionsReady, Data *pagedBatchMeta,
+            const void *indirectQsaPack, int indirectQsaMaxCap) {
         if (requests.empty() || kvMemConfig.enabled || threadTpState ||
             !qwen4::CanBatchQsa(input, dataType, indexerKvHeads, head_dim))
             return false;
@@ -180,6 +181,13 @@ namespace fastllm {
             if (!Qwen4PrepareDecodeGraphWorkspace(*pagedBatchMeta, INT32, {int(batch.size()), FastllmQwen4PagedDecodeMeta::batchStride},
                     FastllmCudaGetDevice())) return false;
         } else pagedBatchMeta = nullptr;
+        if (indirectQsaPack) {
+            return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
+                *projections.value, projected, qn, kn, iqn, ikn, unprojected,
+                num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
+                indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
+                indirectQsaPack, indirectQsaMaxCap);
+        }
         return FastllmCudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
             *projections.value, projected, qn, kn, iqn, ikn, unprojected,
             num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,

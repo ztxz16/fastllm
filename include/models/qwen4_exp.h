@@ -24,6 +24,8 @@
 namespace fastllm {
     namespace qwen4 { struct PrefillL2Policy; }
     class Qwen4PageTableBatch;
+    class QwenDFlashRuntime;
+    struct QwenDFlashSession;
     class CudaChunkedPrefillPipeline;
     class HybridMoePeerRuntime;
     class HybridMoeBatch;
@@ -150,6 +152,10 @@ namespace fastllm {
         void ReleaseDecodeServingSlot(std::unique_ptr<DecodeServingSlot> &slot);
         void RemoveDecodeServingRequest(const Data *key, bool reusable);
         void InvalidateServingBatchGraphs(const Data *key);
+        void ClearServingBatchGraphs();
+        bool HasCapturedIndirectVerifyGraph(int batch, int verifyRows) const;
+        bool HasPendingOutputTokens(const Data *cacheKey) const;
+        void PreCaptureTpDFlashVerifyGraphs();
         std::vector<std::pair<Data, Data>> &BindDecodeServingCache(
             std::vector<std::pair<Data, Data>> &cache);
         void PublishDecodeServingCache(std::vector<std::pair<Data, Data>> &cache,
@@ -195,7 +201,8 @@ namespace fastllm {
         bool PrepareBatchGraph(std::shared_ptr<BatchGraph> &graph,
             const std::vector<ForwardState*> &frames,
             const std::vector<BatchedRequest*> &drafts, const std::vector<Data*> &hidden,
-            int firstLayer = 0, int endLayer = -1, const Data *packedHidden = nullptr, bool embedTokens = false);
+            int firstLayer = 0, int endLayer = -1, const Data *packedHidden = nullptr,
+            bool embedTokens = false, bool indirectVerify = false);
         void SampleIndependentTpBatch(BatchGraph &graph, const std::vector<ForwardState*> &frames);
         void FinishBatchGraph(BatchGraph &graph, const std::vector<ForwardState*> &frames,
                               const std::vector<BatchedRequest*> &drafts);
@@ -213,6 +220,9 @@ namespace fastllm {
             std::shared_ptr<PinnedInputStaging> pleStaging;
             int previousToken1 = -1;
             int previousToken2 = -1;
+            const void *activeDeviceProposalTokens = nullptr;
+            int activeDeviceProposalAnchor = 0;
+            bool deferredPinnedPleAdvance = false;
             std::vector<float> convHistory;
             // PLE's dilated short-convolution state stays on its execution
             // device between forwards.  Two tensors are used as a ping-pong
@@ -291,6 +301,7 @@ namespace fastllm {
             // One idle pinned buffer pair per layer, exclusively owned by
             // its next request. The pool never retains logical history.
             std::map<int, std::shared_ptr<QsaHostMirrorTransfer>> qsaHostMirrors;
+            std::map<int, std::vector<std::shared_ptr<QsaHostMirrorTransfer>>> qsaHostMirrorExtras;
             std::mutex qsaHostMirrorMutex;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             std::shared_ptr<const qwen4::PrefillL2Policy> prefillL2;
@@ -369,7 +380,9 @@ namespace fastllm {
             Data greedyTokenValues;
         };
 
+        std::unique_ptr<QwenDFlashRuntime> dflash;
         struct MtpRuntimeState {
+            std::shared_ptr<QwenDFlashSession> dflashSession;
             // Pool ownership must outlive destruction of the KV page references.
             RequestState attentionState;
             Data key;
@@ -473,7 +486,7 @@ namespace fastllm {
         std::vector<float> visionImageMean = {0.5f, 0.5f, 0.5f};
         std::vector<float> visionImageStd = {0.5f, 0.5f, 0.5f};
 
-        bool preparedWeights = false;
+        std::atomic<bool> preparedWeights{false};
         bool ggufWeightsRestored = false;
         void RestoreGgufWeights();
         void RestoreGdnOutputWeight(Data &weight, int tpSize);
@@ -481,6 +494,7 @@ namespace fastllm {
         void RunGdnOutputProjection(Data &input, Data &weight, Data &output);
         std::atomic<int> mtpWeightsStatus{-1};
         std::mutex prepareMutex;
+        std::atomic<size_t> peakVerifyBatch{0};
         mutable std::mutex stateMutex;
         mutable std::map<const Data *, RequestState> requestStates;
         mutable std::map<const Data *, std::unique_ptr<DecodeCudaGraphState>>
@@ -492,6 +506,12 @@ namespace fastllm {
         int prefixRequestCounter = 0;
 
         std::vector<uint64_t> pleMultipliers;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        void *pinnedPleCtx = nullptr;
+        int pinnedPleDevice = -1;
+        bool pinnedPleTried = false;
+        bool EnsurePinnedPleContext(int device);
+#endif
         std::vector<int64_t> pleHeadVocabSizes;
         std::vector<int64_t> pleHeadOffsets;
         std::vector<bool> linearLayers;
@@ -587,7 +607,12 @@ namespace fastllm {
                              Data &key, Data &query, Data &value);
         void RunPLEProjection(Data &embedding, const Data &hyperInput,
             RequestState &state, Data &output, Data *normalizedCapture = nullptr,
-            bool stableHistory = false);
+            bool stableHistory = false,
+            Data *overrideHistoryIn = nullptr, Data *overrideHistoryOut = nullptr);
+        void RunPLEFromProjected(Data &keyNormed, Data &queryNormed, Data &value,
+            const Data &hyperInput, RequestState &state, Data &output,
+            Data *normalizedCapture = nullptr, bool stableHistory = false,
+            Data *overrideHistoryIn = nullptr, Data *overrideHistoryOut = nullptr);
         bool TryCommitPLEPrefix(RequestState &state, const Data &normalized,
                                 const std::vector<int> &tokens, int count);
 #ifdef USE_CUDA
@@ -661,7 +686,8 @@ namespace fastllm {
         bool RunFullAttentionBatchGraph(int layer, const std::string &attention,
             const Data &input, const std::vector<FullAttentionGraphRequest> &requests,
             FullAttentionProjections projections, Data &unprojected, bool projectionsReady = true,
-            Data *pagedBatchMeta = nullptr);
+            Data *pagedBatchMeta = nullptr,
+            const void *indirectQsaPack = nullptr, int indirectQsaMaxCap = 0);
 #endif
         void RunFullAttentionWithPrefix(
                               int stateLayer,
@@ -695,9 +721,11 @@ namespace fastllm {
             int graphDevice = -1, width = 0;
         };
         void RunBatchGdn(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
-                         bool independentDecode, Data &output);
+                         bool independentDecode, Data &output,
+                         const void *indirectConvSpec = nullptr, const void *indirectGdnSpec = nullptr);
         void RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
-                         Data *pagedMeta, Data &output);
+                         Data *pagedMeta, Data &output,
+                         const void *indirectQsaPack = nullptr, int indirectQsaMaxCap = 0);
         struct MoEExecutionPlan {
             ExecutionMode backend = ExecutionMode::Cpu;
             int deviceLayer = 0;
@@ -791,6 +819,9 @@ namespace fastllm {
             bool synchronize = true,
             bool captureLinearRecurrent = true,
             bool commitRecurrent = false);
+        void FinishTargetVerification(const Data &ids, const Data &positions,
+            const std::vector<int> &tokens, int committed,
+            std::vector<std::pair<Data, Data>> &cache, RequestState &state, bool synchronizeRollback);
         void CommitTargetVerificationPrefix(
             const Data &candidateIds,
             const Data &candidatePositionIds,

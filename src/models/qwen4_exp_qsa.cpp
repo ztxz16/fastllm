@@ -81,6 +81,13 @@ namespace fastllm {
             if (found != spares.end()) {
                 mirror = std::move(found->second);
                 spares.erase(found);
+            } else {
+                auto &extras = servingCache->qsaHostMirrorExtras;
+                const auto ef = extras.find(layer);
+                if (ef != extras.end() && !ef->second.empty()) {
+                    mirror = std::move(ef->second.back());
+                    ef->second.pop_back();
+                }
             }
         }
         if (!mirror) mirror = std::make_shared<QsaHostMirrorTransfer>();
@@ -93,14 +100,23 @@ namespace fastllm {
         const auto state = requestStates.find(key);
         if (state == requestStates.end()) return;
         Qwen4CudaDeviceGuard deviceGuard;
+        constexpr int mirrorMaxReuseRows = std::max(kQwen4DenseCacheMaxGrowth, 65536);
         for (auto &item : state->second.indexerHostMirrorTransfers) {
             auto &mirror = item.second;
-            if (!mirror || mirror.use_count() != 1 || !mirror->CanReuse(kQwen4DenseCacheMaxGrowth)) continue;
+            if (!mirror || mirror.use_count() != 1 || !mirror->CanReuse(mirrorMaxReuseRows)) continue;
             // Rollback waits for this mirror's producer, including writes
             // issued by another worker. Do not hold the pool lock while waiting.
             mirror->Rollback(0);
+            constexpr int maxMirrorPool = 255;
+            const size_t extraLimit = maxBatch > 1
+                ? size_t(std::min(maxMirrorPool, maxBatch - 1)) : 0;
             std::lock_guard<std::mutex> guard(servingCache->qsaHostMirrorMutex);
-            servingCache->qsaHostMirrors.try_emplace(item.first, std::move(mirror));
+            if (!servingCache->qsaHostMirrors.count(item.first)) {
+                servingCache->qsaHostMirrors.emplace(item.first, std::move(mirror));
+            } else if (extraLimit > 0) {
+                auto &vec = servingCache->qsaHostMirrorExtras[item.first];
+                if (vec.size() < extraLimit) vec.push_back(std::move(mirror));
+            }
         }
     }
 #endif
@@ -1516,7 +1532,8 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
-                                    Data *pagedMeta, Data &output) {
+                                    Data *pagedMeta, Data &output,
+                                    const void *indirectQsaPack, int indirectQsaMaxCap) {
         const auto prefix = languagePrefix + "layers." + std::to_string(layer) + ".self_attn.";
         Data typed, qGate, key, value, unprojected;
         Qwen4AttentionInput(input, typed, dataType);
@@ -1531,8 +1548,11 @@ namespace fastllm {
                                     &row.graph->verification, row.length});
             }
             if (RunFullAttentionBatchGraph(layer, prefix, typed, requests, projections, unprojected,
-                                           false, pagedMeta)) {
-                Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
+                                           false, pagedMeta, indirectQsaPack, indirectQsaMaxCap)) {
+                if (!qwen4MtpDecodeEquivalentTarget ||
+                    !qwen4::TryGdnVerifyLinear(unprojected, weight[prefix + "o_proj.weight"], output)) {
+                    Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
+                }
                 ThreadTpAllReduce(output);
                 return;
             }
