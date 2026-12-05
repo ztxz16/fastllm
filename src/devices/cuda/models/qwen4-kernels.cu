@@ -3019,9 +3019,32 @@ namespace {
         }
     }
 
+    struct Qwen4IndexPages {
+        const int *table = nullptr;
+        int rowsPerPage = 0;
+
+        __device__ __forceinline__ int Row(int logical) const {
+            return table ? table[logical / rowsPerPage] * rowsPerPage + logical % rowsPerPage : logical;
+        }
+    };
+
+    static bool Qwen4HasIndexPages(const fastllm::Data &index) {
+        return index.isFake && !index.isPagedKVCache && index.pagedKVCacheData && index.pagedKVCacheData->auxiliaryPages;
+    }
+
+    static Qwen4IndexPages Qwen4IndexMapping(const fastllm::Data &index) {
+        if (!Qwen4HasIndexPages(index)) return {};
+        return {(const int*)index.cudaData, index.pageLen};
+    }
+
+    static float *Qwen4IndexPayload(const fastllm::Data &index) {
+        return static_cast<float*>(Qwen4HasIndexPages(index)
+            ? index.pagedKVCacheData->auxiliaryPages->cudaData : index.cudaData);
+    }
+
     template <typename T>
     __global__ void Qwen4QSAScoreKernel(
-            const T *query, const float *compressedKeys, float *scores,
+            const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int rows, int blocks, int heads, int headDim,
             float inverseSqrt, int queryStart, int compressRatio,
             const int32_t *decodeMeta) {
@@ -3047,7 +3070,7 @@ namespace {
                 continue;
             }
             const float *blockKey = compressedKeys +
-                                    (uint64_t)block * headDim;
+                                    (uint64_t)pages.Row(block) * headDim;
             float dot = 0.0f;
             if (lane < heads) {
                 const T *headQuery = query +
@@ -3072,7 +3095,7 @@ namespace {
 
     template <typename T>
     __global__ void Qwen4QSAScoreSerialKernel(
-            const T *query, const float *compressedKeys, float *scores,
+            const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int rows, int blocks, int heads, int headDim,
             float inverseSqrt, int queryStart, int compressRatio,
             const int32_t *decodeMeta) {
@@ -3094,7 +3117,7 @@ namespace {
                 continue;
             }
             const float *blockKey = compressedKeys +
-                                    (uint64_t)block * headDim;
+                                    (uint64_t)pages.Row(block) * headDim;
             float score = 0.0f;
             for (int head = 0; head < heads; head++) {
                 const T *headQuery = query +
@@ -3115,7 +3138,7 @@ namespace {
 
     template <typename T>
     __global__ void Qwen4QSAScoreFourHeadKernel(
-            const T *query, const float *compressedKeys, float *scores,
+            const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int rows, int blocks, int heads, int headDim,
             float inverseSqrt, int queryStart, int compressRatio,
             const int32_t *decodeMeta) {
@@ -3142,7 +3165,7 @@ namespace {
                 continue;
             }
             const float *blockKey = compressedKeys +
-                                    (uint64_t)block * headDim;
+                                    (uint64_t)pages.Row(block) * headDim;
             float dot = 0.0f;
             if (lane < heads) {
                 const T *headQuery = query +
@@ -3176,7 +3199,7 @@ namespace {
     // including exact score ties, while avoiding strided global loads.
     template <typename T>
     __global__ void Qwen4QSAScoreDecodeKernel(
-            const T *query, const float *compressedKeys, float *scores,
+            const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int blocks, float inverseSqrt, int queryStart, int compressRatio,
             const int32_t *decodeMeta) {
         constexpr int tileKeys = 32, heads = 4, dim = 128;
@@ -3192,7 +3215,7 @@ namespace {
         for (int i = threadIdx.x; i < tileKeys * dim; i += tileKeys * heads) {
             const int key = i / dim, column = i % dim;
             keys[column][key] = firstKey + key < valid
-                ? compressedKeys[(uint64_t)(firstKey + key) * dim + column] : 0.0f;
+                ? compressedKeys[(uint64_t)pages.Row(firstKey + key) * dim + column] : 0.0f;
         }
         #pragma unroll
         for (int i = threadIdx.x; i < heads * dim; i += tileKeys * heads)
@@ -3216,7 +3239,7 @@ namespace {
     // FP32 operand from registers while preserving the reference FMA and head order.
     template <typename T>
     __global__ void Qwen4QSAScorePrefillKernel(
-            const T *query, const float *compressedKeys, float *scores,
+            const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int rows, int blocks, int queryStart, int compressRatio) {
         constexpr int tileRows = 8, tileKeys = 128, heads = 4, dim = 128, depth = 16;
         constexpr int rowsPerThread = 2, keysPerThread = 4;
@@ -3232,7 +3255,7 @@ namespace {
             for (int i = threadIdx.x; i < tileKeys * depth; i += blockDim.x) {
                 const int key = i / depth, c = i % depth;
                 keys[c][key] = firstKey + key < blocks
-                    ? compressedKeys[uint64_t(firstKey + key) * dim + d + c] : 0.f;
+                    ? compressedKeys[uint64_t(pages.Row(firstKey + key)) * dim + d + c] : 0.f;
             }
             for (int i = threadIdx.x; i < tileRows * heads * depth; i += blockDim.x) {
                 const int q = i / depth, c = i % depth;
@@ -3589,7 +3612,7 @@ namespace {
 
     __global__ void Qwen4QSACommitGraphKernel(
             const float *compressedKey, const int32_t *decodeMeta,
-            float *compressedKeys, int headDim, int compressRatio,
+            float *compressedKeys, Qwen4IndexPages pages, int headDim, int compressRatio,
             int tokenOffset, int compressedCapacity, const int32_t *validRows) {
         if (validRows && tokenOffset >= *validRows) return;
         const int keyLength = decodeMeta[0] + tokenOffset + 1;
@@ -3602,7 +3625,7 @@ namespace {
         }
         for (int column = threadIdx.x; column < headDim;
              column += blockDim.x) {
-            compressedKeys[(uint64_t)block * headDim + column] =
+            compressedKeys[(uint64_t)pages.Row(block) * headDim + column] =
                 compressedKey[column];
         }
     }
@@ -3618,11 +3641,16 @@ namespace {
             const int32_t *decodeMeta, int previousLength,
             float *tailKeys,
             float *tailPositions, float *compressedKeys,
-            int compressedCapacity, int sequence, float eps, const int32_t *validRows) {
+            int compressedCapacity, int sequence, float eps, const int32_t *validRows,
+            Qwen4IndexPages pages = {}, int positionStride = 0, int axes = 1,
+            int sectionH = 0, int sectionW = 0) {
         if constexpr (FullGroups) {
-            rawKeys += uint64_t(blockIdx.x) * 4 * 128;
-            positions += blockIdx.x * 4;
-            compressedKeys += uint64_t(blockIdx.x) * 128;
+            if (blockIdx.x) {
+                const int offset = int(blockIdx.x) * 4 - previousLength % 4;
+                rawKeys += uint64_t(offset) * 128;
+                positions += offset;
+                previousLength += offset;
+            }
         }
         if (validRows) sequence = min(sequence, *validRows);
         constexpr int kSequence = 4;
@@ -3641,7 +3669,7 @@ namespace {
         __shared__ __align__(16) float normalized[kHeadDim];
         __shared__ float warpSums[2];
         __shared__ float scale;
-        __shared__ int ropeIndex;
+        __shared__ int ropeIndex[3];
         __shared__ int commitBlock;
 
         if (oldTail + sequence >= kSequence) {
@@ -3664,9 +3692,8 @@ namespace {
                 averaged[column] = pooled * (1.0f / (float)kSequence);
             }
             if (tid == 0) {
-                const float firstPosition = oldTail > 0
-                    ? tailPositions[0] : positions[0];
-                ropeIndex = (int)firstPosition;
+                for (int axis = 0; axis < axes; ++axis)
+                    ropeIndex[axis] = int(oldTail ? tailPositions[axis] : positions[axis * positionStride]);
                 commitBlock =
                     (baseLength + commitToken + 1) / kSequence - 1;
             }
@@ -3717,11 +3744,13 @@ namespace {
             }
             __syncthreads();
 
-            const int block = commitBlock;
-            if (block >= 0 && block < compressedCapacity) {
+            if (commitBlock >= 0 && commitBlock < compressedCapacity) {
+                const int block = pages.Row(commitBlock);
                 if (tid < kRotaryPart / 2) {
                     const float angle = FastllmPreciseRopeAngle(
-                        (float)ropeIndex, tid, kRotaryPart, ropeTheta);
+                        (float)ropeIndex[axes == 3 && tid % 3 == 1 && tid < 3 * sectionH ? 1 :
+                                            axes == 3 && tid % 3 == 2 && tid < 3 * sectionW ? 2 : 0],
+                        tid, kRotaryPart, ropeTheta);
                     const float currentSin = sinf(angle);
                     const float currentCos = cosf(angle);
                     const float low = normalized[tid];
@@ -4959,7 +4988,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         fastllm::Data &indices,
         int rows, int scoreCapacity, int selectedK, int outputWidth,
         int heads, int headDim,
-        int compressRatio, int queryStart, int keyLength) {
+        int compressRatio, int queryStart, int keyLength, int firstRow = 0) {
     constexpr int threads = 256;
     constexpr int warpsPerBlock = threads / 32;
     const int scoreItemsPerBlock = heads == 4
@@ -4993,10 +5022,11 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         }
     }
     auto launchScore = [&](const auto *typedQuery) {
+        typedQuery += (size_t)firstRow * heads * headDim;
         using T = std::remove_cv_t<std::remove_pointer_t<decltype(typedQuery)>>;
         if (rows == 1 && heads == 4 && headDim == 128) {
             Qwen4QSAScoreDecodeKernel<<<(scoreCapacity + 31) / 32, 128, 0, cudaStreamPerThread>>>(
-                typedQuery, (const float *)compressedKeys.cudaData, scores,
+                typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
                 scoreCapacity, inverseSqrt, queryStart, compressRatio, decodeMeta);
             const cudaError_t error = cudaGetLastError();
             if (error == cudaSuccess) return true;
@@ -5007,7 +5037,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         if (tiledPrefill) {
             const dim3 grid((activeBlocks - 1) / 128 + 1, (rows + 7) / 8);
             Qwen4QSAScorePrefillKernel<<<grid, 128, 0, cudaStreamPerThread>>>(
-                typedQuery, (const float*)compressedKeys.cudaData, scores,
+                typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
                 rows, scoreCapacity, queryStart, compressRatio);
             const cudaError_t error = cudaGetLastError();
             if (error == cudaSuccess) return true;
@@ -5022,7 +5052,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
             ? Qwen4QSAScoreFourHeadKernel<T>
             : (heads < 4 ? Qwen4QSAScoreSerialKernel<T> : Qwen4QSAScoreKernel<T>);
         kernel<<<scoreBlocks, threads, 0, cudaStreamPerThread>>>(
-            typedQuery, (const float*)compressedKeys.cudaData, scores,
+            typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
             rows, scoreCapacity, heads, headDim, inverseSqrt,
             queryStart, compressRatio, decodeMeta);
         return true;
@@ -5040,7 +5070,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         ((uint64_t)rows * outputWidth + threads - 1) / threads);
     Qwen4QSAExpandIndicesKernel<<<
         expandBlocks, threads, 0, cudaStreamPerThread>>>(
-        selectedBlocks, (int32_t*)indices.cudaData,
+        selectedBlocks, (int32_t*)indices.cudaData + (size_t)firstRow * outputWidth,
         rows, selectedK, compressRatio, scoreCapacity,
         keyLength, outputWidth, queryStart, decodeMeta);
     DeviceSync();
@@ -5156,19 +5186,27 @@ bool FastllmCudaQwen4QSASelect(
         return false;
     }
 
+    // A query's top-K uses all its visible blocks, independently of other
+    // query rows. Reuse the score storage on the same stream across tiles.
+    constexpr int scoreElements = (8 << 20) / sizeof(float);
+    const int tileRows = std::min(rows, std::max(1, scoreElements / completeBlocks));
     float *scores = (float*)FastllmCudaMalloc(
-        (size_t)rows * completeBlocks * sizeof(float));
+        (size_t)tileRows * completeBlocks * sizeof(float));
     int32_t *selectedBlocks = (int32_t*)FastllmCudaMalloc(
-        (size_t)rows * selectedK * sizeof(int32_t));
+        (size_t)tileRows * selectedK * sizeof(int32_t));
     if (scores == nullptr || selectedBlocks == nullptr) {
         FastllmCudaFree(scores);
         FastllmCudaFree(selectedBlocks);
         return false;
     }
-    const bool success = FastllmCudaQwen4QSASelectLaunch(
-        query, compressedKeys, nullptr, scores, selectedBlocks, indices,
-        rows, completeBlocks, selectedK, outputWidth,
-        heads, headDim, compressRatio, queryStart, keyLength);
+    bool success = true;
+    for (int first = 0; first < rows && success; first += tileRows) {
+        success = FastllmCudaQwen4QSASelectLaunch(
+            query, compressedKeys, nullptr, scores, selectedBlocks, indices,
+            std::min(tileRows, rows - first), completeBlocks, selectedK, outputWidth,
+            heads, headDim, compressRatio, queryStart < 0 ? queryStart : queryStart + first,
+            keyLength, first);
+    }
     FastllmCudaFree(scores);
     FastllmCudaFree(selectedBlocks);
     return success;
@@ -5246,7 +5284,7 @@ bool FastllmCudaQwen4QSACommitRaggedGraph(
     Qwen4QSACommitGraphKernel<<<
         1, threads, 0, cudaStreamPerThread>>>(
         (const float*)compressedKey.cudaData, decodeMeta,
-        (float*)compressedKeys.cudaData, headDim,
+        Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), headDim,
         compressRatio, tokenOffset, capacity, validRows);
     DeviceSync();
     return cudaGetLastError() == cudaSuccess;
@@ -5317,8 +5355,8 @@ static bool FastllmCudaQwen4QSAAppendCompress4Launch(
         decodeMeta, previousLength,
         (float *)tailKeys.cudaData,
         (float *)tailPositions.cudaData,
-        (float *)compressedKeys.cudaData,
-        compressedCapacity, sequence, eps, validRows);
+        Qwen4IndexPayload(compressedKeys),
+        compressedCapacity, sequence, eps, validRows, Qwen4IndexMapping(compressedKeys));
     DeviceSync();
     return cudaGetLastError() == cudaSuccess;
 }
@@ -5441,6 +5479,41 @@ static void Qwen4AttentionAllocate(fastllm::Data &data,
     data.Allocate(initialize);
 }
 
+// Store only the unfinished group. Existing prefix slots survive an append
+// that does not close a group; all reads by compression precede this launch.
+__global__ static void Qwen4StoreIndexTail(const float *keys, const float *positions,
+        float *tail, float *tailPositions, int previous, int rows, int axes, int axisStride) {
+    const int remaining = (previous + rows) % 4;
+    for (int i = threadIdx.x; i < remaining * 128; i += blockDim.x) {
+        const int row = i / 128;
+        const int source = rows - remaining + row;
+        if (source < 0) continue;
+        tail[i] = keys[uint64_t(source) * 128 + i % 128];
+        if (i % 128 < axes)
+            tailPositions[row * axes + i % 128] = positions[(i % 128) * axisStride + source];
+    }
+}
+
+void FastllmCudaQwen4AppendPagedIndex(const fastllm::Data &keys, const fastllm::Data &positions,
+        const fastllm::Data &norm, int previous, int axes, int sectionH, int sectionW, float eps,
+        float theta, fastllm::Data &tail, fastllm::Data &tailPositions, fastllm::Data &blocks) {
+    const int rows = keys.dims[0], completed = (previous % 4 + rows) / 4;
+    const int stride = positions.Count(0) == uint64_t(rows) * 3 ? rows : 0;
+    if (completed) {
+        Qwen4QSAAppendCompress4ExactKernel<true><<<completed, 64, 0, cudaStreamPerThread>>>(
+            (const float*)keys.cudaData, (const float*)positions.cudaData, (const float*)norm.cudaData, theta,
+            nullptr, previous, (float*)tail.cudaData, (float*)tailPositions.cudaData, Qwen4IndexPayload(blocks),
+            blocks.expansionDims[0], rows, eps, nullptr, Qwen4IndexMapping(blocks), stride, axes, sectionH, sectionW);
+        fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "QSA paged compression failed.");
+    }
+    if ((previous + rows) % 4) {
+        Qwen4StoreIndexTail<<<1, 128, 0, cudaStreamPerThread>>>((const float*)keys.cudaData,
+            (const float*)positions.cudaData, (float*)tail.cudaData, (float*)tailPositions.cudaData,
+            previous, rows, axes, stride);
+        fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "QSA tail append failed.");
+    }
+}
+
 bool FastllmCudaQwen4CompressPrefillGroups(const fastllm::Data &keys, const fastllm::Data &positions,
         const fastllm::Data &norm, int ratio, int rotary, float eps, float theta, fastllm::Data &output) {
     const int device = FastllmCudaGetDevice();
@@ -5454,7 +5527,7 @@ bool FastllmCudaQwen4CompressPrefillGroups(const fastllm::Data &keys, const fast
     Qwen4AttentionAllocate(output, keys, {blocks, 128}, false);
     Qwen4QSAAppendCompress4ExactKernel<true><<<blocks, 64, 0, cudaStreamPerThread>>>(
         (const float *)keys.cudaData, (const float *)positions.cudaData, (const float *)norm.cudaData, theta,
-        nullptr, 0, nullptr, nullptr, (float *)output.cudaData, 1, 4, eps, nullptr);
+        nullptr, 0, nullptr, nullptr, (float *)output.cudaData, blocks, 4, eps, nullptr);
     fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "QSA prefill group compression failed.");
     return true;
 }

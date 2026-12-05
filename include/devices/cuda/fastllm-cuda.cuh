@@ -1001,6 +1001,9 @@ bool FastllmCudaQwen4KVAppend(
         fastllm::Data &keyCache, fastllm::Data &valueCache);
 // Token-major projections -> normalized/rotated head-major Q and strided KV
 // cache. Preserve the separate RMSNorm and RoPE rounding boundaries.
+void FastllmCudaQwen4AppendPagedIndex(const fastllm::Data &keys, const fastllm::Data &positions,
+        const fastllm::Data &norm, int previous, int axes, int sectionH, int sectionW, float eps,
+        float theta, fastllm::Data &tail, fastllm::Data &tailPositions, fastllm::Data &blocks);
 bool FastllmCudaQwen4CompressPrefillGroups(const fastllm::Data &keys, const fastllm::Data &positions,
     const fastllm::Data &norm, int ratio, int rotary, float eps, float theta, fastllm::Data &output);
 

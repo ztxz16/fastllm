@@ -16,6 +16,63 @@ namespace fastllm {
                cache.pagedKVCacheData != nullptr;
     }
 
+    inline bool Qwen4IsPagedIndex(const Data &blocks) {
+        return blocks.isFake && blocks.pagedKVCacheData && !blocks.isPagedKVCache &&
+               blocks.pagedKVCacheData->auxiliaryPages;
+    }
+
+    // A non-owning logical [blocks, dim] view. The K tensor owns the table
+    // and page references. CUDA consumers translate block rows through it.
+    inline void Qwen4BindPagedIndex(const Data &key, int tokens, int contextLimit,
+                                     std::shared_ptr<Data> &blocks) {
+        auto &pool = *key.pagedKVCacheData;
+        auto &storage = *pool.auxiliaryPages;
+        const int rowsPerPage = storage.dims[1], dim = storage.dims[2];
+        const int ratio = pool.pageLen / rowsPerPage;
+        if (!blocks || !Qwen4IsPagedIndex(*blocks)) blocks = std::make_shared<Data>();
+        auto &view = *blocks;
+        view.isFake = true;
+        view.cudaDataBorrowed = true;
+        view.cudaData = key.cudaData;
+        view.dataDevice = key.dataDevice;
+        view.dataDeviceIds = key.dataDeviceIds;
+        view.pagedKVCacheData = &pool;
+        view.pageLen = rowsPerPage;
+        view.dataType = FLOAT32;
+        view.UpdateUnitSize();
+        const int capacity = std::min(int64_t(pool.maxPages) * rowsPerPage,
+            (int64_t(std::max(tokens, contextLimit)) + ratio - 1) / ratio);
+        view.strides = {uint64_t(dim), 1};
+        view.expansionDims = {capacity, dim};
+        view.expansionSize = uint64_t(capacity) * dim;
+        view.expansionBytes = view.expansionSize * sizeof(float);
+        view.Resize({tokens / ratio, dim});
+    }
+
+#ifdef USE_CUDA
+    inline void Qwen4BindIndexTail(std::shared_ptr<Data> &tail, float *ptr, const Data &storage,
+                                   int rows, int width, int ratio, bool copyExisting) {
+        if (tail && tail->cudaData == ptr) return;
+        auto view = std::make_shared<Data>(FLOAT32);
+        view->isFake = view->cudaDataBorrowed = true;
+        view->cudaData = ptr;
+        view->dataDevice = CUDA;
+        view->dataDeviceIds = storage.dataDeviceIds;
+        auto shape = width == 1 ? std::vector<int>{ratio} : std::vector<int>{ratio, width};
+        view->Resize(shape);
+        view->expansionDims = shape;
+        view->expansionSize = view->Count(0);
+        view->expansionBytes = view->GetBytes();
+        shape[0] = rows;
+        view->Resize(shape);
+        if (rows && copyExisting) {
+            AssertInFastLLM(tail && tail->dims == shape, "Qwen4 prefix tail shape mismatch.");
+            FastllmCudaCopyFromDeviceToDevice(ptr, tail->cudaData, view->GetBytes());
+        }
+        tail = std::move(view);
+    }
+#endif
+
     inline void Qwen4ReleasePagedReference(Data &cache) {
         if (cache.isPagedKVCache && cache.pagedKVCacheData != nullptr) {
             cache.pagedKVCacheData->ReleasePageIndices(cache.pageIndex);
@@ -31,8 +88,7 @@ namespace fastllm {
         if (!Qwen4IsPagedKV(cache) || cache.dataDevice != DataDevice::CUDA) return;
         Qwen4CudaDeviceGuard deviceGuard(cache.dataDeviceIds);
         // Paged cache payload lives in pagedKVCacheData. Its otherwise unused
-        // cudaData owns the request's stable device page table, so normal Data
-        // destruction releases metadata without touching shared page storage.
+        // cudaData points to the slot's table, or owns a table for standalone callers.
         if (!cache.cudaData) {
             cache.cudaData = FastllmCudaMalloc(cache.pagedKVCacheData->maxPages * sizeof(int));
             cache.cudaDataBorrowed = false;
@@ -44,7 +100,7 @@ namespace fastllm {
 #endif
     }
 
-    inline void Qwen4AttachPagedCache(PagedCacheManager &pool, Data &cache) {
+    inline void Qwen4AttachPagedCache(PagedCacheManager &pool, Data &cache, void *table = nullptr) {
         if (Qwen4IsPagedKV(cache) && cache.pagedKVCacheData == &pool) return;
         AssertInFastLLM(cache.dims.empty() || cache.dims[1] == 0,
                         "Qwen4 paged cache attachment requires an empty cache.\n");
@@ -67,10 +123,14 @@ namespace fastllm {
         cache.expansionSize = pool.Count(0);
         cache.expansionBytes = pool.GetBytes();
         cache.Resize({pool.dims[2], 0, pool.dims[3]});
+        if (table) {
+            cache.cudaData = table;
+            cache.cudaDataBorrowed = true;
+        }
         Qwen4UpdatePageTable(cache);
     }
 
-    inline void Qwen4SharePagedCache(const Data &source, Data &destination) {
+    inline void Qwen4SharePagedCache(const Data &source, Data &destination, bool uploadTable = true) {
         AssertInFastLLM(source.isPagedKVCache && source.pagedKVCacheData,
                         "Qwen4 paged cache share requires a pool.\n");
         if (&source == &destination) return;
@@ -102,7 +162,7 @@ namespace fastllm {
         if (source.isLinearAttention) {
             destination.cudaData = source.cudaData;
             destination.cudaDataBorrowed = true;
-        } else {
+        } else if (uploadTable) {
             Qwen4UpdatePageTable(destination);
         }
 #endif
@@ -148,6 +208,12 @@ namespace fastllm {
                 FastllmCudaCopyFromDeviceToDevice(
                     (uint8_t*)pool.cudaData + page * bytes,
                     (uint8_t*)pool.cudaData + old * bytes, bytes);
+                if (pool.auxiliaryPages) {
+                    auto &aux = *pool.auxiliaryPages;
+                    const size_t bytes = aux.GetBytes() / pool.maxPages;
+                    FastllmCudaCopyFromDeviceToDevice((uint8_t*)aux.cudaData + page * bytes,
+                        (uint8_t*)aux.cudaData + old * bytes, bytes);
+                }
 #endif
                 cache.pageIndex[last] = page;
                 pool.ReleasePageIndex(old);

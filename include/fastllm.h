@@ -828,6 +828,10 @@ namespace fastllm {
             std::vector<uint8_t> freePageFlags;
             std::mutex pageIndexLocker;
 
+            // Optional per-page payload. Its rows follow the same physical page
+            // IDs, references and copy-on-write operations as the primary cache.
+            std::unique_ptr<Data> auxiliaryPages;
+
             int FreePageCount() const { return (int)freePages.size() + (int)triePages.size(); }
 
             // 每个页面的使用时间戳

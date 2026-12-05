@@ -134,6 +134,100 @@ void TestCache(int device, DataType type, int heads) {
     kp->ReleasePageIndices(heldK); vp->ReleasePageIndices(heldV);
     std::cout << "CACHE_PASS device=" << device << " type=" << type << " heads=" << heads << '\n';
 }
+// Compare the real CUDA writer to dense full-group compression, including
+// three-axis rotary and a partially filled page shared by two continuations.
+void TestPagedIndex(int device) {
+    constexpr int dim = 128, page = 16, ratio = 4, total = 36;
+    auto pool = Pool(FLOAT16, device, 12, page, 1, dim);
+    pool->auxiliaryPages = std::make_unique<Data>();
+    Allocate(*pool->auxiliaryPages, FLOAT32, {12, page / ratio, dim}, device);
+    Data key, norm, tail, positions;
+    Qwen4AttachPagedCache(*pool, key);
+    Tensor(norm, FLOAT32, {dim}, std::vector<float>(dim, 1.f), device);
+    Allocate(tail, FLOAT32, {ratio, dim}, device);
+    Allocate(positions, FLOAT32, {ratio, 3}, device);
+    std::shared_ptr<Data> index;
+    std::vector<float> raw(total * dim);
+    for (int i = 0; i < total * dim; ++i) raw[i] = std::sin(float(i) * 0.071f);
+    auto write = [&](Data &k, int begin, int n) {
+        Qwen4ReservePagedAppend(k, begin + n);
+        Qwen4BindPagedIndex(k, begin, total, index);
+        Check(index->strides == std::vector<uint64_t>{dim, 1}, "paged QSA graph descriptor strides");
+        std::vector<float> pos(3 * n);
+        for (int axis = 0; axis < 3; ++axis)
+            for (int t = 0; t < n; ++t) pos[axis * n + t] = begin + t + axis * 11;
+        Data keys, pid;
+        Tensor(keys, FLOAT32, {n, dim}, {raw.begin() + begin * dim, raw.begin() + (begin+n)*dim}, device);
+        Tensor(pid, FLOAT32, {3, n}, pos, device);
+        FastllmCudaQwen4AppendPagedIndex(keys, pid, norm, begin, 3, 11, 10, 1e-6f, 10000.f,
+                                         tail, positions, *index);
+        Qwen4ResizeKVCache(k, begin + n);
+    };
+    write(key, 0, 11);
+    auto *const poolAddress = pool->auxiliaryPages->cudaData;
+    auto *const originalTable = key.cudaData;
+    std::vector<float> original(2 * dim);
+    const size_t base = size_t(key.pageIndex.front()) * (page / ratio) * dim;
+    FastllmCudaCopyFromDeviceToHost(original.data(), static_cast<float*>(poolAddress) + base, original.size() * sizeof(float));
+    Data fork;
+    Qwen4SharePagedCache(key, fork);
+    write(fork, 11, 2);
+    Check(fork.pageIndex[0] != key.pageIndex[0], "QSA partial page was not detached");
+    auto *const forkTable = fork.cudaData;
+    write(fork, 13, total - 13);
+    Check(index->cudaData == forkTable && key.cudaData == originalTable && pool->auxiliaryPages->cudaData == poolAddress,
+          "growing the fork moved a graph-visible address");
+    std::vector<float> retained(original.size());
+    FastllmCudaCopyFromDeviceToHost(retained.data(), static_cast<float*>(poolAddress) + base, retained.size() * sizeof(float));
+    Check(original == retained, "fork overwrote the original QSA prefix");
+    Data all;
+    Tensor(all, FLOAT32, {total, dim}, raw, device);
+    std::vector<float> pages(pool->auxiliaryPages->Count(0));
+    FastllmCudaCopyFromDeviceToHost(pages.data(), pool->auxiliaryPages->cudaData, pages.size() * sizeof(float));
+    for (int axis = 0; axis < 3; ++axis) {
+        Data pid, dense;
+        std::vector<float> pos(total);
+        std::iota(pos.begin(), pos.end(), float(axis * 11));
+        Tensor(pid, FLOAT32, {total}, pos, device);
+        Check(FastllmCudaQwen4CompressPrefillGroups(all, pid, norm, ratio, 64, 1e-6f, 10000.f, dense),
+              "dense QSA reference rejected valid group");
+        dense.ToDevice(CPU);
+        const float *expected = (const float*)dense.cpuData;
+        for (int b = 0; b < total / ratio; ++b) {
+            int physical = fork.pageIndex[b / (page/ratio)] * (page/ratio) + b % (page/ratio);
+            for (int d = 0; d < dim; ++d) {
+                int c = d % 32;
+                int a = d >= 64 ? 0 : c % 3 == 1 && c < 33 ? 1 : c % 3 == 2 && c < 30 ? 2 : 0;
+                if (a == axis) Check(pages[physical * dim+d] == expected[b * dim+d], "paged M-RoPE QSA differs");
+            }
+        }
+    }
+}
+void TestTiledSelection(int device) {
+    constexpr int blocks = 2048, ratio = 4, rows = 1027, dim = 16, budget = 32;
+    constexpr int length = blocks * ratio, firstPos = length - rows, width = budget + ratio - 1;
+    std::vector<float> keys(blocks * dim), queries(rows * dim);
+    for (size_t i = 0; i < keys.size(); ++i) keys[i] = std::sin(i * .071);
+    for (size_t i = 0; i < queries.size(); ++i) queries[i] = std::cos(i * .023);
+    Data k, q, full;
+    Tensor(k, FLOAT32, {blocks, dim}, keys, device);
+    Tensor(q, FLOAT16, {rows, dim}, queries, device);
+    Allocate(full, INT32, {rows, width}, device);
+    Check(FastllmCudaQwen4QSASelect(q, k, full, length, 1, dim, budget, ratio, firstPos),
+          "tiled QSA select failed");
+    full.ToDevice(CPU);
+    for (int first : {0, 512}) {
+        const int n = first ? rows - first : 512;
+        Data input, part;
+        Tensor(input, FLOAT16, {n, dim}, {queries.begin() + first * dim, queries.begin() + (first+n)*dim}, device);
+        Allocate(part, INT32, {n, width}, device);
+        Check(FastllmCudaQwen4QSASelect(input, k, part, length, 1, dim, budget, ratio, firstPos + first),
+              "QSA comparison failed");
+        part.ToDevice(CPU);
+        Check(std::memcmp(full.cpuData + size_t(first) * width * sizeof(int), part.cpuData, part.GetBytes()) == 0,
+              "QSA tiles changed selected indices");
+    }
+}
 void TestBatchedPageTableAppend(int device) {
     constexpr int requests = 211;
     auto pool = Pool(FLOAT16, device, requests * 3, 4, 1, 8);
@@ -534,7 +628,7 @@ int main() {
                 for (int heads : {1, 2}) TestCache(device, type, heads);
                 TestFused(device, type);
             }
-            TestBatchedPageTableAppend(device);
+            TestPagedIndex(device); TestTiledSelection(device); TestBatchedPageTableAppend(device);
             TestPrefillPageReservation(device);
             TestSlots(device); TestGraph(device); TestAttention(device);
             Qwen4PrefixCacheTestAccess::TestPrefillMirrorReservation(device);

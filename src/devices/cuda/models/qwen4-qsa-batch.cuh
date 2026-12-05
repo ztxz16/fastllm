@@ -17,6 +17,7 @@ struct Request {
     uint64_t keyStride, valueStride;
     int start, rows, capacity;
     Qwen4CacheAddress address;
+    Qwen4IndexPages indexPages;
 };
 struct Requests {
     // CUDA kernel argument storage is bounded; logical batches are not.
@@ -223,7 +224,7 @@ __global__ void Compress(Batch batch, Geometry g, QsaInvFreq freqs, const half *
         __syncthreads();
         const int block = (r.meta[0] + token) / g.ratio;
         if (block >= r.capacity) continue;
-        float *dst = r.blocks + uint64_t(block) * dim;
+        float *dst = r.blocks + uint64_t(r.indexPages.Row(block)) * dim;
         const int halfRot = g.rotary >> 1;
         for (int pair = tid; pair < halfRot; pair += blockDim.x) {
             const float angle = QsaRopeAngle(float(int(r.tailPositions[0])), pair, g.rotary, g.theta, freqs);
@@ -260,7 +261,7 @@ __global__ void Scores(Batch batch, Geometry g, const half *query, int firstRow)
             sq[i >> 7][i & 127] = __half2float(qBase[i]);
         __syncthreads();
         if (block >= blocks || block >= r.capacity) return;
-        const float4 kv = reinterpret_cast<const float4*>(r.blocks + uint64_t(block) * 128)[lane];
+        const float4 kv = reinterpret_cast<const float4*>(r.blocks + uint64_t(r.indexPages.Row(block)) * 128)[lane];
         float score = 0.0f;
         for (int h = 0; h < g.indexHeads; ++h) {
             const float4 qv = reinterpret_cast<const float4*>(&sq[h][lane * 4])[0];
@@ -277,7 +278,7 @@ __global__ void Scores(Batch batch, Geometry g, const half *query, int firstRow)
         float dot = 0;
         for (int d = lane; d < g.indexDim; d += 32)
             dot += __half2float(query[(uint64_t(row) * g.indexHeads + h) * g.indexDim + d]) *
-                r.blocks[uint64_t(block) * g.indexDim + d];
+                r.blocks[uint64_t(r.indexPages.Row(block)) * g.indexDim + d];
         score += fmaxf(Sum(dot), 0.f);
     }
     if (!lane) r.scores[uint64_t(token) * r.capacity + block] = score * rsqrtf(float(g.indexDim));
@@ -309,7 +310,7 @@ __global__ void ScoresMultiRow(Batch batch, Geometry g, const half * __restrict_
     const int block = blockBase + subwarp;
     if (block >= maxBlocks || block >= r.capacity) return;
 
-    const float *bp = r.blocks + uint64_t(block) * 128;
+    const float *bp = r.blocks + uint64_t(r.indexPages.Row(block)) * 128;
     float4 kv0, kv1, kv2, kv3;
     if ((uintptr_t(r.blocks) & 15) == 0) {
         const float4 *bv = reinterpret_cast<const float4*>(bp);
@@ -895,12 +896,12 @@ bool FastllmCudaQwen4QSABatchGraph(
         }
         auto &p = packs.back();
         p.items[p.count++] = {(half*)Qwen4CachePayload(*r.key),(half*)Qwen4CachePayload(*r.value),
-            (float*)r.tailKeys->cudaData,(float*)r.tailPositions->cudaData,(float*)r.blocks->cudaData,
+            (float*)r.tailKeys->cudaData,(float*)r.tailPositions->cudaData,Qwen4IndexPayload(*r.blocks),
             (const float*)r.positions->cudaData,(const int32_t*)r.meta->cudaData,
             r.meta->Count(0)>1 ? (const int32_t*)r.meta->cudaData+1 : nullptr,
             (float*)r.scores->cudaData,(int32_t*)r.selected->cudaData,
             r.rawKeyCapture ? (float*)r.rawKeyCapture->cudaData : nullptr,
-            r.key->strides[0],r.value->strides[0],rows,r.rows,cap,Qwen4GetCacheAddress(*r.key,*r.value)};
+            r.key->strides[0],r.value->strides[0],rows,r.rows,cap,Qwen4GetCacheAddress(*r.key,*r.value),Qwen4IndexMapping(*r.blocks)};
         p.rows += r.rows;rows += r.rows;capacity = std::max(capacity,cap);
         cacheLayouts |= r.key->isPagedKVCache ? 2 : 1;
         maxPageLength = std::max(maxPageLength,r.key->isPagedKVCache ? r.key->pageLen : 0);
@@ -1148,13 +1149,13 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
         }
         dstItems[itemCount++] = {
             (half*)Qwen4CachePayload(*r.key), (half*)Qwen4CachePayload(*r.value),
-            (float*)r.tailKeys->cudaData, (float*)r.tailPositions->cudaData, (float*)r.blocks->cudaData,
+            (float*)r.tailKeys->cudaData, (float*)r.tailPositions->cudaData, Qwen4IndexPayload(*r.blocks),
             (const float*)r.positions->cudaData, (const int32_t*)r.meta->cudaData,
             r.meta->Count(0) > 1 ? (const int32_t*)r.meta->cudaData + 1 : nullptr,
             (float*)r.scores->cudaData, (int32_t*)r.selected->cudaData,
             r.rawKeyCapture ? (float*)r.rawKeyCapture->cudaData : nullptr,
             r.key->strides[0], r.value->strides[0], rows, r.rows, cap,
-            Qwen4GetCacheAddress(*r.key, *r.value)
+            Qwen4GetCacheAddress(*r.key, *r.value), Qwen4IndexMapping(*r.blocks)
         };
         rows += r.rows;
         maxCap = std::max(maxCap, cap);
