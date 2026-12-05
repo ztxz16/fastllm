@@ -108,6 +108,12 @@ Options deploymentOptions(const Json &config, const std::string &node) {
                 else if (transport.contains(k))
                     pd[k] = transport.at(k);
             }
+            const auto payloadLimit = n.value("max_payload_bytes", transport.value("max_payload_bytes", Json(nullptr)));
+            if (!payloadLimit.is_null()) {
+                if (!payloadLimit.is_number_integer() || payloadLimit < (1 << 20) || payloadLimit > (int64_t{1} << 40))
+                    throw std::invalid_argument("max_payload_bytes must be an integer in [1 MiB, 1 TiB]");
+                pd["max_payload_bytes"] = payloadLimit;
+            }
             if (role == "decode") {
                 pd["prefill"] = n.value("prefill", peers);
                 pd["queue_depth"] = pdReplicaCapacity(n);

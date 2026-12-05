@@ -2150,6 +2150,11 @@ void basellm::ConfigurePD(const json11::Json &config) {
         double limit = config["max_inflight_bytes"].number_value();
         Check(limit >= (1 << 20) && limit <= double(size_t(1) << 40), "invalid inflight byte limit");
         options.maxInflightBytes = size_t(limit);
+        options.maxPayloadBytes = std::max(options.maxPayloadBytes, options.maxInflightBytes);
+    }
+    if (config["max_payload_bytes"].is_number()) {
+        double limit = config["max_payload_bytes"].number_value();
+        Check(limit >= (1 << 20) && limit <= double(size_t(1) << 40), "invalid payload byte limit");
         options.maxPayloadBytes = size_t(limit);
     }
 #ifdef USE_CUDA

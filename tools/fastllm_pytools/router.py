@@ -64,6 +64,11 @@ def load_config(path):
             limit = pd['max_inflight_bytes']
             if type(limit) is not int or not 1 << 20 <= limit <= 1 << 40:
                 raise ValueError('max_inflight_bytes must be an integer in [1 MiB, 1 TiB]')
+            payload_limit = group.get('max_payload_bytes', transport.get('max_payload_bytes'))
+            if payload_limit is not None:
+                if type(payload_limit) is not int or not 1 << 20 <= payload_limit <= 1 << 40:
+                    raise ValueError('max_payload_bytes must be an integer in [1 MiB, 1 TiB]')
+                pd['max_payload_bytes'] = payload_limit
             workers = group.get('transfer_workers', transport.get('transfer_workers'))
             if workers is not None:
                 if type(workers) is not int or not 1 <= workers <= 64:

@@ -448,9 +448,10 @@ struct Service::Impl {
             if (target) {
                 // Caller pages are already reserved. Count transfer pressure,
                 // without charging these pages to our staging arena pool.
+                const size_t charge = std::min(total, options.maxInflightBytes);
                 for (;;) {
                     s.CheckRunning(deadline);
-                    try { targetCredit = budget.Reserve(total); break; }
+                    try { targetCredit = budget.Reserve(charge); break; }
                     catch (const CapacityBusy &) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
                 }
                 auto destinations = target(m.metadata, sizes);

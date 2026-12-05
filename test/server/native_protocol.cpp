@@ -15,6 +15,36 @@ static Options options(std::vector<std::string> args) {
     return parseOptions(int(argv.size()), argv.data());
 }
 
+static void testDeploymentPayloadLimit(Json config) {
+    const char *limit = "max_payload_bytes";
+    expect(!deploymentOptions(config, "p").pd.contains(limit) && !deploymentOptions(config, "d").pd.contains(limit),
+           "omitted payload limit preserves the engine default");
+    config["transport"][limit] = int64_t{1} << 40;
+    config["prefill"].at(0)[limit] = 1 << 20;
+    expect(deploymentOptions(config, "p").pd.value(limit, int64_t{0}) == (1 << 20),
+           "prefill payload override");
+    expect(deploymentOptions(config, "d").pd.value(limit, int64_t{0}) == (int64_t{1} << 40),
+           "inherited decode payload limit");
+    config["prefill"].at(0).erase(limit);
+    config["decode"].at(0)[limit] = int64_t{6} << 30;
+    expect(deploymentOptions(config, "p").pd.value(limit, int64_t{0}) == (int64_t{1} << 40),
+           "inherited prefill payload limit");
+    expect(deploymentOptions(config, "d").pd.value(limit, int64_t{0}) == (int64_t{6} << 30),
+           "64-bit decode payload override");
+    config["decode"].at(0)[limit] = nullptr;
+    expect(!deploymentOptions(config, "d").pd.contains(limit), "null payload override uses the engine default");
+    for (const auto &bad : Json::array({true, "1048576", 1048576.5, (1 << 20) - 1, (int64_t{1} << 40) + 1})) {
+        config["transport"][limit] = bad;
+        try {
+            deploymentOptions(config, "p");
+        } catch (const std::invalid_argument &error) {
+            expect(std::string(error.what()).find(limit) != std::string::npos, "invalid payload limit diagnostic");
+            continue;
+        }
+        throw std::runtime_error("invalid payload limit accepted");
+    }
+}
+
 static void testDeploymentOptions() {
     auto config = Json::parse(R"({
         "version": 1, "model_id": "fixture", "api_key": "cluster-key",
@@ -30,6 +60,7 @@ static void testDeploymentOptions() {
     expect(gateway.port == 9000 && gateway.key == "cluster-key", "explicit port and primary gateway key");
     config.erase("api_key");
     expect(deploymentOptions(config, "gateway").key == "legacy-key", "legacy gateway key");
+    testDeploymentPayloadLimit(config);
     auto &node = config["prefill"].at(0);
     auto prefill = deploymentOptions(config, "p").pd;
     auto decode = deploymentOptions(config, "d").pd;
