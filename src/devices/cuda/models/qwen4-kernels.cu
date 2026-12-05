@@ -7789,9 +7789,18 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     const int device = FastllmCudaGetDevice();
     int major = 0, minor = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
-        major * 10 + minor < 75)
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess)
         return false;
+    const int arch = major * 10 + minor;
+    if (arch < 75) {
+        // Volta uses one WMMA head tile per KV head. Wider groups keep the
+        // cuBLAS reference path. Pascal-targeted PTX lacks the WMMA body.
+        cudaFuncAttributes image{};
+        if (arch != 70 || groups > 16 ||
+            cudaFuncGetAttributes(&image, Qwen4SparseQK<false, false>) != cudaSuccess ||
+            image.ptxVersion < 70)
+            return false;
+    }
     const int rows = query.dims[1], heads = query.dims[0], dim = query.dims[2],
               width = indices.dims[1];
     const uint64_t headTiles = uint64_t(key.dims[0]) * ((uint64_t(groups) + 15) / 16);

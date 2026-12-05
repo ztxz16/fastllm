@@ -1,6 +1,7 @@
 #include "fastllm.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "utils/kernel_registry.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -91,6 +92,26 @@ static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,i
             convert(r.key,r.keyPool,r.k,r.kcap);convert(r.value,r.valuePool,r.v,r.vcap);}
         requests.push_back({&r.key,&r.value,&r.tail,&r.tailPos,&r.blocks,&r.pos,&r.meta,&r.scores,&r.selected,&r.capture,r.rows});
     }
+#ifndef USE_ROCM
+    if (!paged && count == 1) {
+        std::vector<uint8_t> pack(qwen4::BatchQsaPackBytes(count));
+        auto layoutFor = [&](Data &capture) {
+            auto replacement = requests;
+            replacement.front().rawKeyCapture = &capture;
+            int cap, layout, pageLength;
+            bool allowTC;
+            Check(qwen4::FillBatchQsaPack(pack.data(), replacement, kh, dim, id, ratio, budget,
+                                          0, cap, layout, pageLength, allowTC), "replacement QSA pack");
+            return layout;
+        };
+        Data storage(FLOAT32, {total * id + 1}), unaligned(FLOAT32, {total, id});
+        Allocate(storage);
+        unaligned.FakeFrom(storage, sizeof(float));
+        const bool changesKernel = cacheType == FLOAT16 && total == 1 && FastllmCudaRuntimeArch() == 75;
+        Check((layoutFor(owned.front()->capture) != layoutFor(unaligned)) == changesKernel,
+              "QSA graph signature after capture buffer replacement");
+    }
+#endif
     Data pagedMeta(INT32);
     if (pagedDecode && count > 1) {
         // Give every request distinct, noncontiguous pages in the same pool,
@@ -202,6 +223,8 @@ int main(int argc,char**argv){try{
     // the selection boundary with the same captured graph and new metadata.
     Case(1,1,4,1,128,2,128,4,128,true,17);
     Case(2,3,4,1,128,2,128,4,128,true,126);
+    // Single-row FP8 cache writes must bypass the aligned FP16 prepare kernel.
+    Case(1,1,4,1,128,2,128,4,128,false,17,false,FP8_E4M3);
     Case(2,7,12,1,256,2,128,4,128,true,126,false,FP8_E4M3);
     if (FastllmCudaFlashInferSupported()) {
         Case(1,1,4,1,128,2,128,4,128,true,17,true);
