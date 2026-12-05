@@ -4,6 +4,10 @@ KVMem 用有界 GPU 热缓存和主机 KV 保存长上下文。Qwen3/3.5 超过 
 
 Qwen3/3.5 适配支持单卡 CUDA 普通解码，以及 Qwen3.5 的 DFlash/MTP 推测解码。支持 head_dim 为 128/256 的 FP16/BF16 MHA/GQA，KV 可沿用计算精度，也可用 `--kv_cache_dtype fp8_e4m3`。FP8 只在写入 KV 时舍入一次，换页直接搬运原字节，检索索引仍使用 FP32。启用后目标模型使用单请求 eager 路径并关闭历史/prefix 缓存；尚不支持 TP、多模态、滑窗注意力或带位置偏置的目标注意力。未传入配置时，原有缓存、CUDA Graph、融合算子和推测解码路径保持原样。
 
+## Qwen4 QSA
+
+单请求混推支持 FP16 激活搭配 FP16 或 FP8 E4M3 KV。两种精度沿用原生 QSA 选页。主存保存完整 K/V，GPU 每层保留 `resident_tokens` 个热 token（4 的倍数）。冷页、热槽和 prefill 共用的一层临时 KV 均采用所选精度。FP8 将这些 K/V 数据减半，QSA 索引和页表单独计费。启用 KVMem 时关闭跨请求前缀复用。
+
 ## Inkling-2-Mini
 
 每个活跃请求有独立的 `resident_tokens` 配额，按 KV 页对齐。主模型的 FP16、BF16、FP32、FP8 E4M3 KV 共用同一存储路径。DSpark 草稿按自身的 FP16 精度使用同样的热缓存上限。原版和 GGUF、单 CUDA、纯 GPU 张量并行、单卡 CPU/NUMA 专家混推均使用此布局。

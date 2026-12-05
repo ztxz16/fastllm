@@ -3709,7 +3709,7 @@ class model:
         resident budget is exceeded. FP16/BF16 activations support matching KV or FP8 E4M3 KV.
         Qwen3.5 also supports DFlash/MTP.
         Qwen4/QSA in Hybrid execution mode keeps the original selection and stores
-        exact FP16 KV in pinned host memory, caching at most resident_tokens per layer
+        FP16 or FP8 E4M3 KV in pinned host memory, caching at most resident_tokens per layer
         on its CUDA device. Prefill temporarily stages one full attention layer
         on each device, reusing that workspace between layers. This also supports
         PP/TP and CUDA Graph; sink/recent/retrieval policy parameters do not apply

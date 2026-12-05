@@ -468,11 +468,11 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
         score_divisor = min(r for r in ratios if r > 0)
         # Only Qwen4 Hybrid has exact QSA streaming. Other KVMem adapters
         # change attention selection and must never be enabled by this policy.
-        if (kv_dtype == "float16" and dim in (128, 256) and
+        if (kv_dtype in ("float16", "fp8_e4m3") and dim in (128, 256) and
                 all(r in (0, 4) for r in ratios) and
                 int(config.get("indexer_compress_ratio", 4)) == 4 and
                 int(get("indexer_budget", "attention.indexer.top_k", 2048)) > 0):
-            streamed_kv = [heads * dim * 4 if n else 0 for n in kv]
+            streamed_kv = [heads * dim * 2 * unit if n else 0 for n in kv]
         width = hidden * int(get("hc_count", "hyper_connection.count", 4)) * 8 + linear_width * 12
         chunk = 4096
     elif family == "glm5":
@@ -1492,7 +1492,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
     kv_host_bytes = 0
     if streaming:
         if (model.family != "qwen4" or not model.streamed_kv or args.atype != "float16" or
-                args.kv_cache_dtype != "float16" or batch != 1 or args.tokens != context or
+                batch != 1 or args.tokens != context or
                 not 0 < kv_resident < context or kv_resident % 4):
             raise ValueError("Hybrid auto: unsupported exact KV streaming configuration")
         # Match Qwen4's validation: include a possible draft layer even with

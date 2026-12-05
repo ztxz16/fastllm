@@ -7835,7 +7835,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     scores.dataDevice = CUDA;
     scores.dataDeviceIds = {device};
     scores.Allocate(false);
-    Data stagedKey(FLOAT16), stagedValue(FLOAT16);
+    Data stagedKey(key.dataType), stagedValue(value.dataType);
     if (stage) {
         // Prefill reuses one layer's staging area across all attention layers.
         // Stable capacity avoids accumulating differently sized free buffers

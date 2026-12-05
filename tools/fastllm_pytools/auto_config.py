@@ -295,7 +295,7 @@ def kv_residencies(args, model):
     """Supported exact streaming pools, without changing context capacity."""
     from .util import _fastllm_env_flag_enabled
     if (not model.streamed_kv or model.family != "qwen4" or args.kvmem is not None or
-            args.atype != "float16" or args.kv_cache_dtype != "float16" or
+            args.atype != "float16" or
             args.max_batch != 1 or args.tokens != args.max_context_length or
             _fastllm_env_flag_enabled("FASTLLM_SKIP_WARMUP")):
         return [0]
