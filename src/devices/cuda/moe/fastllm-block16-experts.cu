@@ -39,7 +39,7 @@ __device__ void quantizeRow(const void *input, Packed out, int width, float limi
 #if __CUDA_ARCH__ >= 1200
     const int row = blockIdx.x, tid = threadIdx.x, groups = width / 16;
     extern __shared__ float values[];
-    __shared__ float peaks[4];
+    __shared__ float peaks[8];
     float peak = 0;
     for (int col = tid; col < width; col += blockDim.x) {
         const float x =
@@ -53,7 +53,13 @@ __device__ void quantizeRow(const void *input, Packed out, int width, float limi
     if (!(tid % 32))
         peaks[tid / 32] = peak;
     __syncthreads();
-    const float outer = fmaxf(fmaxf(peaks[0], peaks[1]), fmaxf(peaks[2], peaks[3])) / (Eight ? 448.f : 1536.f);
+    const int nWarps = blockDim.x >> 5;
+    float maxPeak = peaks[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+        if (w < nWarps) maxPeak = fmaxf(maxPeak, peaks[w]);
+    }
+    const float outer = maxPeak / (Eight ? 448.f : 1536.f);
     if (!tid)
         out.row[row] = outer;
     const float inv = outer > 0 ? 1.f / outer : 0.f;
@@ -90,31 +96,44 @@ __device__ void quantizeRow(const void *input, Packed out, int width, float limi
 }
 template <bool Eight, bool Gate>
 __global__ void quantize(const void *input, Packed out, int width, float limit, const int *ids, int experts) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaGridDependencySynchronize();
+    // Launch dependent down-projection CTAs immediately so they prefetch down weights into L2
+    // while quantize computes SwiGLU + activation quantization. Their cudaGridDependencySynchronize()
+    // still waits for all quantize CTAs to exit and flush writes.
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
     if (unsigned(ids[blockIdx.x]) < unsigned(experts))
         quantizeRow<Eight, Gate>(input, out, width, limit);
 }
 template <bool Eight>
 __global__ void prepare(const void *input, Packed q, int width, bool fp32, const int *ids, Routes r) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaGridDependencySynchronize();
+#endif
     if (blockIdx.x < unsigned(r.rows)) {
         quantizeRow<Eight, false>(input, q, width, 0.f, fp32);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
         return;
     }
-    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, total = r.rows * r.top;
+    const int tid = threadIdx.x, nThreads = blockDim.x, warp = tid >> 5, lane = tid & 31, total = r.rows * r.top;
     extern __shared__ float values[];
     auto *counts = reinterpret_cast<int *>(values), *rank = counts + r.expertCount;
-    __shared__ int prefix[4], offset;
+    __shared__ int prefix[8], offset;
     if (!tid)
         offset = 0;
-    for (int e = tid; e < r.expertCount; e += 128)
+    for (int e = tid; e < r.expertCount; e += nThreads)
         counts[e] = 0;
     __syncthreads();
-    for (int i = tid; i < total; i += 128) {
+    for (int i = tid; i < total; i += nThreads) {
         const int e = ids[i];
         if (unsigned(e) < unsigned(r.expertCount))
             rank[i] = atomicAdd(counts + e, 1);
     }
     __syncthreads();
-    for (int first = 0; first < r.expertCount; first += 128) {
+    for (int first = 0; first < r.expertCount; first += nThreads) {
         const int e = first + tid, count = e < r.expertCount ? counts[e] : 0, padded = (count + 7) & ~7;
         int v = padded;
 #pragma unroll
@@ -123,14 +142,14 @@ __global__ void prepare(const void *input, Packed q, int width, bool fp32, const
             if (lane >= d)
                 v += n;
         }
+        // Every warp must read the current tile base before the last warp advances it.
+        int start = offset + v - padded;
         if (lane == 31)
             prefix[warp] = v;
         __syncthreads();
-        int start = offset + v - padded;
         for (int w = 0; w < warp; ++w)
             start += prefix[w];
-        __syncthreads();
-        if (tid == 127)
+        if (tid == nThreads - 1)
             offset = start + padded;
         if (e < r.expertCount) {
             counts[e] = start;
@@ -141,13 +160,16 @@ __global__ void prepare(const void *input, Packed q, int width, bool fp32, const
         }
         __syncthreads();
     }
-    for (int i = tid; i < total; i += 128) {
+    for (int i = tid; i < total; i += nThreads) {
         int e = ids[i];
         if (unsigned(e) < unsigned(r.expertCount))
             r.sorted[counts[e] + rank[i]] = i;
     }
     if (!tid)
         *r.padded = offset;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 __device__ __forceinline__ unsigned gatherFp8(unsigned selector) {
     const unsigned pos = __byte_perm(0x3c383000U, 0x4c484440U, selector & 0x7777);
@@ -193,8 +215,35 @@ __global__ void project(Projection weights, Packed x, Routes r, half *output, in
                         bool down) {
 #if __CUDA_ARCH__ >= 1200
     const int tile = blockIdx.y;
-    if (tile * 8 >= *r.padded)
+#if CUDART_VERSION >= 12000
+    // For down projection, r.padded and r.experts[] were already finalized by prepare() two
+    // kernels ago. Prefetch this CTA's down weights and scales into L2 while quantize() runs!
+    if (down && tile * 8 < *r.padded) {
+        const int expert = r.experts[tile];
+        const int lane = threadIdx.x & 31;
+        const int warp = (threadIdx.x >> 5) % Warps;
+        const int stripeInBlock = threadIdx.x / (32 * Warps);
+        const int stripe = blockIdx.x * Stripes + stripeInBlock;
+        const auto *wBytes = reinterpret_cast<const uint8_t *>(weights.weights + size_t(expert) * n * k / 8);
+        const auto *sBytes = reinterpret_cast<const uint8_t *>(weights.scales + size_t(expert) * n * k / 16);
+        for (int kg = warp; kg < k / 16; kg += Warps) {
+            const int stripeId = kg * (n / 64) + stripe;
+            if ((lane & 7) == 0) {
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(wBytes + size_t(stripeId) * 512 + (lane >> 3) * 128));
+            }
+            if (lane == 0) {
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(sBytes + size_t(stripeId) * 64));
+            }
+        }
+    }
+    cudaGridDependencySynchronize();
+#endif
+    if (tile * 8 >= *r.padded) {
+#if CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
         return;
+    }
     const int expert = r.experts[tile], lane = threadIdx.x % 32, warp = threadIdx.x / 32 % Warps;
     const int stripeInBlock = threadIdx.x / (32 * Warps), stripe = blockIdx.x * Stripes + stripeInBlock;
     const int slot = r.sorted[tile * 8 + lane / 4], row = slot < r.rows * r.top ? slot / divisor : 0;
@@ -258,6 +307,9 @@ __global__ void project(Projection weights, Packed x, Routes r, half *output, in
         for (int j = 0; j < 4; ++j)
             partial[stripeInBlock][warp][lane][p][j] = acc[p][j];
     __syncthreads();
+#if CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
     for (int p = warp; p < 4; p += Warps) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -278,16 +330,28 @@ __global__ void project(Projection weights, Packed x, Routes r, half *output, in
 #endif
 }
 template <class T>
-__global__ void reduce(const half *x, T *y, int total, int n, int top, const int *ids, int experts) {
+__global__ void reduce(const half *x, const T *addend, T *y, int total, int n, int top, const int *ids, int experts) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total)
-        return;
-    const half *src = x + size_t(i / n) * top * n + i % n;
-    float sum = 0.f;
-    for (int s = 0; s < top; ++s)
-        if (unsigned(ids[(i / n) * top + s]) < unsigned(experts))
-            sum += __half2float(src[s * n]);
-    y[i] = T(sum);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaGridDependencySynchronize();
+#endif
+    if (i < total) {
+        const half *src = x + size_t(i / n) * top * n + i % n;
+        float sum = 0.f;
+        for (int s = 0; s < top; ++s)
+            if (unsigned(ids[(i / n) * top + s]) < unsigned(experts))
+                sum += __half2float(src[s * n]);
+        if (addend)
+            sum += float(addend[i]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        y[i] = T(sum);
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
 }
 #endif
 } // namespace
@@ -327,7 +391,7 @@ size_t workspaceBytes(int rows, int top, int hidden, int intermediate) {
 }
 void execute(const Operation &op, Arithmetic arithmetic) {
     const auto &[gate, down, r, ids, input, gateOutput, quantized, output, hidden, intermediate, floatInput,
-                 limit] = op;
+                 limit, addend, beforeReduce] = op;
     const bool floatOutput = floatInput;
     const auto stream = cudaStreamPerThread;
 #if !defined(CUDA_NO_TENSOR_CORE) && CUDART_VERSION >= 12080
@@ -337,32 +401,52 @@ void execute(const Operation &op, Arithmetic arithmetic) {
     Packed q{reinterpret_cast<unsigned *>(bytes), bytes + values,
              reinterpret_cast<float *>(bytes + values + (values / 16 + 3) / 4 * 4)};
     const int tiles = std::min(routes, (routes + 7 * std::min(routes, r.expertCount)) / 8);
+    auto launchPdl = [&](dim3 grid, dim3 block, size_t smem, auto kernel, auto &&...args) {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = block;
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream = stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        auto status = cudaLaunchKernelEx(&cfg, kernel, args...);
+        if (status != cudaSuccess)
+            throw std::runtime_error(cudaGetErrorString(status));
+    };
+    const size_t prepSmem = std::max(hidden, routes + r.expertCount) * sizeof(int);
+    const size_t quantSmem = intermediate * sizeof(float);
+    const int prepThreads = (r.expertCount >= 256 && hidden >= 256) ? 256 : 128;
     if (arithmetic == Arithmetic::W4A8) {
-        prepare<true><<<r.rows + 1, 128, std::max(hidden, routes + r.expertCount) * sizeof(int), stream>>>(
-            input, q, hidden, floatInput, ids, r);
-        project<true, 4><<<dim3(2 * intermediate / 64, tiles), 128, 0, stream>>>(
-            gate, q, r, gateOutput, 2 * intermediate, hidden, r.top, false);
-        quantize<true, true><<<routes, 128, intermediate * sizeof(float), stream>>>(gateOutput, q, intermediate,
-                                                                                    limit, ids, r.expertCount);
-        project<true, 2, 2>
-            <<<dim3(hidden / 128, tiles), 128, 0, stream>>>(down, q, r, gateOutput, hidden, intermediate, 1, true);
+        launchPdl(dim3(r.rows + 1), dim3(prepThreads), prepSmem, prepare<true>, input, q, hidden, floatInput, ids, r);
+        launchPdl(dim3(2 * intermediate / 64, tiles), dim3(128), 0, project<true, 4>,
+                  gate, q, r, gateOutput, 2 * intermediate, hidden, r.top, false);
+        launchPdl(dim3(routes), dim3(128), quantSmem, quantize<true, true>,
+                  gateOutput, q, intermediate, limit, ids, r.expertCount);
+        launchPdl(dim3(hidden / 128, tiles), dim3(128), 0, project<true, 2, 2>,
+                  down, q, r, gateOutput, hidden, intermediate, 1, true);
     } else {
-        prepare<false><<<r.rows + 1, 128, std::max(hidden, routes + r.expertCount) * sizeof(int), stream>>>(
-            input, q, hidden, floatInput, ids, r);
-        project<false, 4><<<dim3(2 * intermediate / 64, tiles), 128, 0, stream>>>(
-            gate, q, r, gateOutput, 2 * intermediate, hidden, r.top, false);
-        quantize<false, true><<<routes, 128, intermediate * sizeof(float), stream>>>(gateOutput, q, intermediate,
-                                                                                     limit, ids, r.expertCount);
-        project<false, 4>
-            <<<dim3(hidden / 64, tiles), 128, 0, stream>>>(down, q, r, gateOutput, hidden, intermediate, 1, true);
+        launchPdl(dim3(r.rows + 1), dim3(prepThreads), prepSmem, prepare<false>, input, q, hidden, floatInput, ids, r);
+        launchPdl(dim3(2 * intermediate / 64, tiles), dim3(128), 0, project<false, 4>,
+                  gate, q, r, gateOutput, 2 * intermediate, hidden, r.top, false);
+        launchPdl(dim3(routes), dim3(128), quantSmem, quantize<false, true>,
+                  gateOutput, q, intermediate, limit, ids, r.expertCount);
+        launchPdl(dim3(hidden / 64, tiles), dim3(128), 0, project<false, 4>,
+                  down, q, r, gateOutput, hidden, intermediate, 1, true);
     }
+    if (beforeReduce)
+        beforeReduce();
     const int count = r.rows * hidden;
     if (floatOutput)
-        reduce<<<(count + 255) / 256, 256, 0, stream>>>(gateOutput, static_cast<float *>(output), count, hidden,
-                                                        r.top, ids, r.expertCount);
+        launchPdl(dim3((count + 255) / 256), dim3(256), 0, reduce<float>,
+                  gateOutput, static_cast<const float *>(addend), static_cast<float *>(output),
+                  count, hidden, r.top, ids, r.expertCount);
     else
-        reduce<<<(count + 255) / 256, 256, 0, stream>>>(gateOutput, static_cast<half *>(output), count, hidden,
-                                                        r.top, ids, r.expertCount);
+        launchPdl(dim3((count + 255) / 256), dim3(256), 0, reduce<half>,
+                  gateOutput, static_cast<const half *>(addend), static_cast<half *>(output),
+                  count, hidden, r.top, ids, r.expertCount);
     auto status = cudaPeekAtLastError();
     if (status != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(status));

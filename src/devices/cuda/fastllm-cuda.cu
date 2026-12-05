@@ -13228,7 +13228,7 @@ __global__ void SelectExpertEightRows(const float *probability, const float *bia
         int32_t *ids, float *scores, int normalize, float scale) {
     constexpr int top = 8, experts = 256;
     const int row = blockIdx.x, thread = threadIdx.x, lane = thread % 32, warp = thread / 32;
-    const float biasVal = bias[thread];
+    const float biasVal = bias ? bias[thread] : 0.0f;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     if constexpr (WaitPdl) {
         cudaGridDependencySynchronize();
@@ -13287,7 +13287,7 @@ __global__ void SelectExpertEightRows(const float *probability, const float *bia
     if (__any_sync(0xffffffffu, lane < top && key == next)) {
         __shared__ fastllm::cuda::RouterTopKScratch<top> fallback;
         fastllm::cuda::SelectRouterTopK<experts, top>(
-            probability, bias, ids, scores, 1, normalize, scale, fallback);
+            probability, bias, ids, scores, bias ? 1 : 0, normalize, scale, fallback);
         return;
     }
     float value = probability[id];
@@ -13666,6 +13666,348 @@ void FastllmFusedSoftmaxSelectExpertFp16Packed256Top8Kernel(
 // ranking can use logits directly; when selected scores are normalized, the
 // global softmax denominator cancels, so only the winning eight need expf.
 // Equal-key ordering follows the original 64-thread SelectExpert merge tree.
+// 256-thread (8-warp bitonic) fused Softmax + Top-8 router for 256 experts (SM80+).
+// Each thread handles 1 expert; when scores are normalized and unbiased, ranking uses
+// logits directly and only the 8 winners compute expf. Exact ties at rank 7==8 fall back
+// to SelectRouterTopK with full softmax probabilities.
+template <typename T>
+__device__ __noinline__ void FastllmWriteLegacyNormalizedLogitsTop8Parallel64(
+        const T * __restrict__ tokenLogits, int tid,
+        float *legacyKeys, int *legacyIds,
+        int32_t * __restrict__ tokenIndex, float * __restrict__ tokenScore, float routeScale) {
+    constexpr int THREADS = 64;
+    constexpr int TOPK = 8;
+    constexpr float NEG_INF = -1.0e30f;
+    if (tid < THREADS) {
+        float k[4] = {-1.0e100f, -1.0e100f, -1.0e100f, -1.0e100f};
+        int id[4] = {-1, -1, -1, -1};
+#pragma unroll
+        for (int part = 0; part < 4; ++part) {
+            const int expert = tid + part * THREADS;
+            const float key = FastllmRouterLogitToFloat(tokenLogits[expert]);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (key > k[r]) {
+#pragma unroll
+                    for (int s = 3; s > r; --s) { k[s] = k[s - 1]; id[s] = id[s - 1]; }
+                    k[r] = key;
+                    id[r] = expert;
+                    break;
+                }
+            }
+        }
+        const int base = tid * TOPK;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) { legacyKeys[base + r] = k[r]; legacyIds[base + r] = id[r]; }
+#pragma unroll
+        for (int r = 4; r < TOPK; ++r) { legacyKeys[base + r] = -1.0e100f; legacyIds[base + r] = -1; }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const int lane = tid;
+#pragma unroll
+        for (int stride = 32; stride > 0; stride >>= 1) {
+            if (lane < stride) {
+                const int row0 = lane * TOPK;
+                const int row1 = (lane + stride) * TOPK;
+                int pos0 = 0, pos1 = 0;
+                while (pos0 + pos1 < TOPK) {
+                    if (legacyKeys[row0 + pos0] > legacyKeys[row1 + pos1]) pos0++;
+                    else pos1++;
+                }
+                pos0--; pos1--;
+                for (int pos = TOPK - 1; pos >= 0; pos--) {
+                    if (pos1 < 0 || (pos0 >= 0 && legacyKeys[row0 + pos0] < legacyKeys[row1 + pos1])) {
+                        legacyKeys[row0 + pos] = legacyKeys[row0 + pos0];
+                        legacyIds[row0 + pos] = legacyIds[row0 + pos0];
+                        pos0--;
+                    } else {
+                        legacyKeys[row0 + pos] = legacyKeys[row1 + pos1];
+                        legacyIds[row0 + pos] = legacyIds[row1 + pos1];
+                        pos1--;
+                    }
+                }
+            }
+            __syncwarp(0xffffffffu);
+        }
+        const int expert = lane < TOPK ? legacyIds[lane] : -1;
+        const float key = lane < TOPK ? FastllmRouterLogitToFloat(tokenLogits[expert]) : NEG_INF;
+        FastllmWriteNormalizedLogitsTop8(key, expert, lane, tokenIndex, tokenScore, routeScale);
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+template <typename T>
+__global__ __launch_bounds__(256)
+void FastllmFusedSoftmaxSelectExpert256Top8BitonicKernel(
+        const T * __restrict__ logits, int32_t * __restrict__ indices,
+        float * __restrict__ scores, int tokens, float routeScale) {
+    constexpr int top = 8, experts = 256;
+    const int row = blockIdx.x;
+    if (row >= tokens) return;
+    const int thread = threadIdx.x, lane = thread & 31, warp = thread >> 5;
+    const T *rowLogits = logits + size_t(row) * experts;
+    int32_t *ids = indices + size_t(row) * top;
+    float *outScores = scores + size_t(row) * top;
+
+    float key = FastllmRouterLogitToFloat(rowLogits[thread]);
+    if (!isfinite(key)) key = -FLT_MAX;
+    int id = thread;
+
+    auto exchange = [&](int distance, bool keepHigh) {
+        const float other = __shfl_xor_sync(0xffffffffu, key, distance);
+        const int otherId = __shfl_xor_sync(0xffffffffu, id, distance);
+        const bool higher = other > key || (other == key && otherId < id);
+        if (higher == keepHigh) {
+            key = other;
+            id = otherId;
+        }
+    };
+#pragma unroll
+    for (int width = 2; width <= 32; width *= 2) {
+#pragma unroll
+        for (int d = width / 2; d; d /= 2)
+            exchange(d, ((lane & width) == 0) == ((lane & d) == 0));
+    }
+
+    __shared__ float keys[8][16];
+    __shared__ int idxBuf[8][16];
+    if (lane < 16) {
+        keys[warp][lane] = key;
+        idxBuf[warp][lane] = id;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int stride = 1; stride < 8; stride *= 2) {
+        if (warp % (2 * stride) == 0) {
+            const int source = lane < 16 ? warp : warp + stride;
+            const int position = lane < 16 ? lane : 31 - lane;
+            key = keys[source][position];
+            id = idxBuf[source][position];
+#pragma unroll
+            for (int d = 16; d; d /= 2) exchange(d, (lane & d) == 0);
+            if (lane < 16) {
+                keys[warp][lane] = key;
+                idxBuf[warp][lane] = id;
+            }
+        }
+        __syncthreads();
+    }
+    __shared__ int sHasTie;
+    if (warp == 0) {
+        const float next = __shfl_down_sync(0xffffffffu, key, 1);
+        const int hasTie = __any_sync(0xffffffffu, lane == top - 1 && key == next) ? 1 : 0;
+        if (lane == 0) sHasTie = hasTie;
+    }
+    __syncthreads();
+    if (sHasTie) {
+        __shared__ float legacyKeys[64 * top];
+        __shared__ int legacyIds[64 * top];
+        FastllmWriteLegacyNormalizedLogitsTop8Parallel64(
+            rowLogits, thread, legacyKeys, legacyIds, ids, outScores, routeScale);
+        return;
+    }
+    if (warp == 0) {
+        const float maxKey = __shfl_sync(0xffffffffu, key, 0);
+        float value = (lane < top && isfinite(key)) ? expf(key - maxKey) : 0.0f;
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < top; ++i) sum += __shfl_sync(0xffffffffu, value, i);
+        if (!isfinite(sum) || fabsf(sum) < 1.e-20f) sum = 1.0f;
+        if (lane < top) {
+            ids[lane] = id;
+            outScores[lane] = value / sum * routeScale;
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+// 1-warp-per-token exact softmax+top8 for 256 experts (SM80+ general path, SM90+ PDL).
+// Zero shared memory, zero __syncthreads(), coalesced float4 loads, exact tie detection
+// with identical legacy tie-breaking fallback.
+template <typename T, bool PDL = false>
+__global__ __launch_bounds__(32)
+void FastllmFusedSoftmaxSelectExpert256Top8WarpKernel(
+        const T * __restrict__ logits, int32_t * __restrict__ index,
+        float * __restrict__ score, int tokens, float routeScale) {
+    constexpr int TOPK = 8;
+    const int token = blockIdx.x;
+    if (token >= tokens) return;
+    const int lane = threadIdx.x;
+    const T *rowLogits = logits + (size_t)token * 256;
+    int32_t *ids = index + (size_t)token * TOPK;
+    float *outScores = score + (size_t)token * TOPK;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaGridDependencySynchronize();
+#endif
+
+    float vals[8];
+    int eids[8];
+    if constexpr (std::is_same_v<T, float>) {
+        // Two coalesced 128-bit float4 loads per lane cover all 256 logits in 2 transactions.
+        const float4 v0 = reinterpret_cast<const float4 *>(rowLogits)[lane];
+        const float4 v1 = reinterpret_cast<const float4 *>(rowLogits)[lane + 32];
+        vals[0] = v0.x; eids[0] = lane * 4 + 0;
+        vals[1] = v0.y; eids[1] = lane * 4 + 1;
+        vals[2] = v0.z; eids[2] = lane * 4 + 2;
+        vals[3] = v0.w; eids[3] = lane * 4 + 3;
+        vals[4] = v1.x; eids[4] = 128 + lane * 4 + 0;
+        vals[5] = v1.y; eids[5] = 128 + lane * 4 + 1;
+        vals[6] = v1.z; eids[6] = 128 + lane * 4 + 2;
+        vals[7] = v1.w; eids[7] = 128 + lane * 4 + 3;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = i * 32 + lane;
+            vals[i] = FastllmRouterLogitToFloat(rowLogits[e]);
+            eids[i] = e;
+        }
+    }
+
+    float myTopVal = -1.0e38f;
+    int myTopId = 256;
+    float prevVal = -1.0e38f;
+    bool hasTie = false;
+
+#pragma unroll
+    for (int step = 0; step <= TOPK; ++step) {
+        float bestV = vals[0];
+        int bestI = eids[0];
+        int bestSlot = 0;
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+            if (vals[j] > bestV || (vals[j] == bestV && eids[j] < bestI)) {
+                bestV = vals[j];
+                bestI = eids[j];
+                bestSlot = j;
+            }
+        }
+        float wV = bestV;
+        int wI = bestI;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const float oV = __shfl_xor_sync(0xffffffffu, wV, d);
+            const int oI = __shfl_xor_sync(0xffffffffu, wI, d);
+            if (oV > wV || (oV == wV && oI < wI)) {
+                wV = oV;
+                wI = oI;
+            }
+        }
+        if (step < TOPK) {
+            if (bestI == wI) {
+                vals[bestSlot] = -1.0e38f;
+                eids[bestSlot] = 1024;
+            }
+            if (lane == step) {
+                myTopVal = wV;
+                myTopId = wI;
+            }
+            if (step == TOPK - 1) prevVal = wV;
+        } else {
+            hasTie = (wV == prevVal);
+        }
+    }
+
+    if (__builtin_expect(hasTie, 0)) {
+        // Rare exact tie at rank 8: reproduce exact legacy 64-selector reduction order inside the warp.
+        float cKey[2][TOPK];
+        int cId[2][TOPK];
+        for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
+            const int sel = lane + halfIdx * 32;
+            float lVal[4];
+            int lId[4];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                lId[p] = sel + p * 64;
+                lVal[p] = FastllmRouterLogitToFloat(rowLogits[lId[p]]);
+            }
+#pragma unroll
+            for (int a = 0; a < 4; ++a) {
+                for (int b = a + 1; b < 4; ++b) {
+                    if (lVal[b] > lVal[a]) {
+                        float tv = lVal[a]; lVal[a] = lVal[b]; lVal[b] = tv;
+                        int ti = lId[a]; lId[a] = lId[b]; lId[b] = ti;
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { cKey[halfIdx][i] = lVal[i]; cId[halfIdx][i] = lId[i]; }
+#pragma unroll
+            for (int i = 4; i < TOPK; ++i) { cKey[halfIdx][i] = -1.0e30f; cId[halfIdx][i] = -1; }
+        }
+        // Merge halfIdx 1 into halfIdx 0 per lane (matches offset=32 step of legacy 64-tree)
+        {
+            float mK[TOPK]; int mI[TOPK];
+            int i0 = 0, i1 = 0;
+#pragma unroll
+            for (int k = 0; k < TOPK; ++k) {
+                if (cKey[0][i0] >= cKey[1][i1]) { mK[k] = cKey[0][i0]; mI[k] = cId[0][i0]; ++i0; }
+                else { mK[k] = cKey[1][i1]; mI[k] = cId[1][i1]; ++i1; }
+            }
+#pragma unroll
+            for (int k = 0; k < TOPK; ++k) { cKey[0][k] = mK[k]; cId[0][k] = mI[k]; }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float oK[TOPK]; int oI[TOPK];
+#pragma unroll
+            for (int k = 0; k < TOPK; ++k) {
+                oK[k] = __shfl_down_sync(0xffffffffu, cKey[0][k], off);
+                oI[k] = __shfl_down_sync(0xffffffffu, cId[0][k], off);
+            }
+            if (lane < off) {
+                float mK[TOPK]; int mI[TOPK];
+                int i0 = 0, i1 = 0;
+#pragma unroll
+                for (int k = 0; k < TOPK; ++k) {
+                    if (cKey[0][i0] >= oK[i1]) { mK[k] = cKey[0][i0]; mI[k] = cId[0][i0]; ++i0; }
+                    else { mK[k] = oK[i1]; mI[k] = oI[i1]; ++i1; }
+                }
+#pragma unroll
+                for (int k = 0; k < TOPK; ++k) { cKey[0][k] = mK[k]; cId[0][k] = mI[k]; }
+            }
+        }
+        if (lane == 0) {
+            float mx = cKey[0][0];
+            float ex[TOPK], s = 0.0f;
+#pragma unroll
+            for (int k = 0; k < TOPK; ++k) {
+                ex[k] = (cId[0][k] >= 0 && isfinite(cKey[0][k])) ? expf(cKey[0][k] - mx) : 0.0f;
+                s += ex[k];
+            }
+            if (!isfinite(s) || fabsf(s) < 1.e-20f) s = 1.0f;
+#pragma unroll
+            for (int k = 0; k < TOPK; ++k) {
+                ids[k] = cId[0][k];
+                outScores[k] = ex[k] / s * routeScale;
+            }
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
+
+    const float maxKey = __shfl_sync(0xffffffffu, myTopVal, 0);
+    const float value = (lane < TOPK && isfinite(myTopVal)) ? expf(myTopVal - maxKey) : 0.0f;
+    float sum = value;
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+    if (!isfinite(sum) || fabsf(sum) < 1.e-20f) sum = 1.0f;
+    if (lane < TOPK) {
+        ids[lane] = myTopId;
+        outScores[lane] = value / sum * routeScale;
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
 template <typename T, int BLOCK_THREADS, bool NORMALIZE_SELECTED_LOGITS>
 __global__ __launch_bounds__(BLOCK_THREADS)
 void FastllmFusedSoftmaxSelectExpert256Top8Kernel(
@@ -14255,7 +14597,42 @@ static bool FastllmCudaFusedSelectExpert(
     bool useSelectedLogitFastPath =
         !ROUTER_SIGMOID && ROUTER_TOPK == 8 && !hasBias && needNorm;
     if (logits.dataType == fastllm::DataType::FLOAT16) {
-        if (useSelectedLogitFastPath) {
+        if (useSelectedLogitFastPath && tokens <= 256 && FastllmCudaRuntimeArch() >= 80) {
+            bool launchedPdl = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+            if (FastllmCudaRuntimeArch() >= 90) {
+                static thread_local int prevDev = -1;
+                static thread_local bool pdlOk = false;
+                const int dev = FastllmCudaGetDevice();
+                if (dev != prevDev) {
+                    cudaFuncAttributes attr{};
+                    auto rc = cudaFuncGetAttributes(&attr, FastllmFusedSoftmaxSelectExpert256Top8WarpKernel<half, true>);
+                    pdlOk = (rc == cudaSuccess && attr.binaryVersion >= 90 && attr.ptxVersion >= 90);
+                    if (rc != cudaSuccess) cudaGetLastError();
+                    prevDev = dev;
+                }
+                if (pdlOk) {
+                    cudaLaunchAttribute attr{};
+                    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                    attr.val.programmaticStreamSerializationAllowed = 1;
+                    cudaLaunchConfig_t cfg{};
+                    cfg.gridDim = dim3(tokens);
+                    cfg.blockDim = dim3(32);
+                    cfg.dynamicSmemBytes = 0;
+                    cfg.stream = cudaStreamPerThread;
+                    cfg.attrs = &attr;
+                    cfg.numAttrs = 1;
+                    launchedPdl = (cudaLaunchKernelEx(&cfg, FastllmFusedSoftmaxSelectExpert256Top8WarpKernel<half, true>,
+                        (const half*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale) == cudaSuccess);
+                }
+            }
+#endif
+            if (!launchedPdl) {
+                FastllmFusedSoftmaxSelectExpert256Top8WarpKernel<half, false>
+                    <<<tokens, 32, 0, cudaStreamPerThread>>>(
+                        (const half*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale);
+            }
+        } else if (useSelectedLogitFastPath) {
             FastllmFusedSoftmaxSelectExpertFp16Packed256Top8Kernel
                 <<<tokens, 32>>>(
                     (const half*)cudaLogits, cudaIndex, cudaScore,
@@ -14281,7 +14658,42 @@ static bool FastllmCudaFusedSelectExpert(
                     needNorm ? 1 : 0, routeScale);
         }
     } else {
-        if (useSelectedLogitFastPath) {
+        if (useSelectedLogitFastPath && tokens <= 256 && FastllmCudaRuntimeArch() >= 80) {
+            bool launchedPdl = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+            if (FastllmCudaRuntimeArch() >= 90) {
+                static thread_local int prevDev = -1;
+                static thread_local bool pdlOk = false;
+                const int dev = FastllmCudaGetDevice();
+                if (dev != prevDev) {
+                    cudaFuncAttributes attr{};
+                    auto rc = cudaFuncGetAttributes(&attr, FastllmFusedSoftmaxSelectExpert256Top8WarpKernel<float, true>);
+                    pdlOk = (rc == cudaSuccess && attr.binaryVersion >= 90 && attr.ptxVersion >= 90);
+                    if (rc != cudaSuccess) cudaGetLastError();
+                    prevDev = dev;
+                }
+                if (pdlOk) {
+                    cudaLaunchAttribute attr{};
+                    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                    attr.val.programmaticStreamSerializationAllowed = 1;
+                    cudaLaunchConfig_t cfg{};
+                    cfg.gridDim = dim3(tokens);
+                    cfg.blockDim = dim3(32);
+                    cfg.dynamicSmemBytes = 0;
+                    cfg.stream = cudaStreamPerThread;
+                    cfg.attrs = &attr;
+                    cfg.numAttrs = 1;
+                    launchedPdl = (cudaLaunchKernelEx(&cfg, FastllmFusedSoftmaxSelectExpert256Top8WarpKernel<float, true>,
+                        (const float*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale) == cudaSuccess);
+                }
+            }
+#endif
+            if (!launchedPdl) {
+                FastllmFusedSoftmaxSelectExpert256Top8WarpKernel<float, false>
+                    <<<tokens, 32, 0, cudaStreamPerThread>>>(
+                        (const float*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale);
+            }
+        } else if (useSelectedLogitFastPath) {
             FastllmFusedSoftmaxSelectExpert256Top8Kernel<float, 64, true>
                 <<<tokens, 64>>>(
                     (const float*)cudaLogits, nullptr,
@@ -14491,9 +14903,9 @@ bool FastllmCudaSelectExpert(const fastllm::Data &logits, const fastllm::Data *g
             SelectExpertEightRows<false><<<n, 256>>>(cudaLogits, cudaBias, cudaIndex, cudaScore, needNorm, routeScale);
         }
         fastllm::cuda_pdl::Mark(fastllm::cuda_pdl::Producer::VerifyRouter);
-    } else if (numExperts == 256 && topk == 8 && n == 8 && hasBias &&
-               (FastllmCudaRuntimeArch() == 100 || FastllmCudaRuntimeArch() == 103)) {
-        SelectExpertEightRows<false><<<n, 256>>>(cudaLogits, cudaBias, cudaIndex, cudaScore, needNorm, routeScale);
+    } else if (numExperts == 256 && topk == 8 && n <= 8 && FastllmCudaRuntimeArch() >= 80) {
+        SelectExpertEightRows<false><<<n, 256, 0, cudaStreamPerThread>>>(
+            cudaLogits, hasBias ? cudaBias : nullptr, cudaIndex, cudaScore, needNorm, routeScale);
     } else if (numExperts == 256 && topk == 8) {
         // Each CTA handles one row; this specialization has no batch-size limit.
         FastllmSelectExpertFixedTopKKernel<false, 256, 8><<<n, 32>>>(

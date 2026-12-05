@@ -30,19 +30,41 @@ struct HistoryRows {
     float *state[capacity];
 };
 
-template<typename T, bool VectorFour>
-__global__ void CausalDepthwiseConv1DDecodeRowsKernel(const T *input, const float *weight, HistoryRows histories,
+struct HistoryRowsPtr {
+    float *const *state;
+};
+
+template<typename T, bool VectorFour, bool PDL = false, class Histories = HistoryRows>
+__global__ void CausalDepthwiseConv1DDecodeRowsKernel(const T *input, const float *weight, Histories histories,
                            float *output, int channels, int taps, bool silu) {
     const unsigned channel = blockIdx.x * blockDim.x + threadIdx.x;
-    if (channel >= channels) return;
+    if (channel >= channels) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
     const size_t item = size_t(blockIdx.y) * channels + channel;
     float *state = histories.state[blockIdx.y] + size_t(channel) * taps;
     const float *w = weight + size_t(channel) * taps;
+    float4 oldH, w4;
+    if constexpr (VectorFour) {
+        oldH = *reinterpret_cast<const float4 *>(state);
+        w4 = *reinterpret_cast<const float4 *>(w);
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) {
+        cudaGridDependencySynchronize();
+        // Allow downstream GDN step_norm to launch and pre-load its 2.1 MB recurrent state
+        // in parallel with Conv1D compute & writeback.
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
     const float x = float(input[item]);
     float sum;
     if constexpr (VectorFour) {
         auto &history = *reinterpret_cast<float4 *>(state);
-        sum = ShiftDot4(x, history, *reinterpret_cast<const float4 *>(w), history);
+        sum = ShiftDot4(x, oldH, w4, history);
     } else {
         for (int tap = 1; tap < taps; ++tap) state[tap - 1] = state[tap];
         state[taps - 1] = x;

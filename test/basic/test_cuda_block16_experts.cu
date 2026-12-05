@@ -100,8 +100,8 @@ struct Matrix {
         return float(sum);
     }
 };
-static void verify(Arithmetic m, bool f32) {
-    const int h = 256, i = 320, rows = 17, top = 3, e = 7, rs = rows * top;
+static void verify(Arithmetic m, bool f32, int e = 7) {
+    const int h = 256, i = 320, rows = 17, top = 3, rs = rows * top;
     Matrix gate(e, 2 * i, h), down(e, h, i);
     Buffer<float> input(rows * h), output(rows * h), scores(rs);
     Buffer<half> gateOut(rs * std::max(h, 2 * i)), inputHalf(rows * h), outputHalf(rows * h);
@@ -131,6 +131,7 @@ static void verify(Arithmetic m, bool f32) {
         std::vector<half> xh(rows * h);
         for (int j = 0; j < rs; ++j) {
             ix[j] = (run + (j / top) % 3 + 2 * (j % top)) % e;
+            if (e > 256) ix[j] = j % 7 == 0 ? 256 : (ix[j] + 37 * j) % e;
             if (run && j % 11 == 0)
                 ix[j] = j % 2 ? -1 : e;
             sf[j] = .22f + .015f * (j % top);
@@ -194,5 +195,6 @@ int main() {
     for (auto math : {Arithmetic::W4A4, Arithmetic::W4A8})
         for (bool f : {false, true})
             verify(math, f);
+    verify(Arithmetic::W4A8, true, 257);
 }
 #endif

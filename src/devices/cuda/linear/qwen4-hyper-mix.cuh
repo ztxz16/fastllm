@@ -35,8 +35,8 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     if (SharesStorage(mixed, injection)) return false;
     // Let a configured kernel policy evaluate its FP32 projection candidates.
     if (!halfNormalized && kernels::Enabled()) return false;
-    if (count < 8) {
-        if (scales || count != 1 || groups != 4 ||
+    if (count <= 8) {
+        if (scales || count == 0 || groups != 4 ||
             (width & 7) != 0 || width > 8192 || (rank & 7) != 0) return false;
         auto dims = normalized.dims;
         dims.back() = groups;
@@ -65,12 +65,7 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     allocate(mixed, mixedType, dims);
     Data lowRank;
     allocate(lowRank, FLOAT16, {rows, rank});
-    // A single padded GEMM changes the four injection columns' split-K reduction.
-    // Keep the two vendor projections and fuse the conversion at their consumer.
-    // On SM120 the second GEMM can overlap the wide projection once its input
-    // is large enough to amortize the fork/join. Small and captured calls stay serial.
-    const bool overlap = scales && FastllmCudaRuntimeArch() == 120 && source.GetBytes() >= (12u << 20);
-    HyperProjectCase operation{&source, &down, &inject, &lowRank, &injection, groups, overlap};
+    HyperProjectCase operation{&source, &down, &inject, &lowRank, &injection, groups, false};
     AssertInFastLLM(RunHyperProject(&operation, 3), "Qwen HC down/injection projection failed.");
     AssertInFastLLM(Qwen4RunProjectedMix(scales, affine, normalized, lowRank, up, mixed, groups),
                     "Qwen HC up projection or grouped residual mix failed.");
@@ -81,7 +76,9 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
 
 bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *halfNormalized, Data &down,
                  Data &inject, Data &up, int groups, DataType mixedType, Data &mixed, Data &injection) {
-    return independentDecode &&
+    if (normalized.dims.empty() || normalized.dims.back() <= 0) return false;
+    const auto rows = normalized.Count(0) / normalized.dims.back();
+    return (independentDecode || (halfNormalized ? rows >= 32 : rows <= 8)) &&
         RunHyperMix(normalized, halfNormalized, down, inject, up, groups, mixedType, mixed, injection, nullptr, nullptr);
 }
 

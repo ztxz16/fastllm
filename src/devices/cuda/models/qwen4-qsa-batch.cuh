@@ -34,6 +34,19 @@ struct Requests {
 static_assert(sizeof(Requests) < 3500, "QSA descriptors must fit CUDA arguments");
 // One token per request. Descriptor transport may need several launch
 // arguments, but attention and selection share one logical batch per KV pool.
+struct IndirectRequests {
+    const Request *items;
+    int count, first, rows;
+    int RowCount() const { return rows; }
+    __device__ const Request &Find(int row) const {
+        int lo = 0, hi = count - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (row >= items[mid].start) lo = mid; else hi = mid - 1;
+        }
+        return items[lo];
+    }
+};
 struct DecodeRequests {
     const Request *items;
     int first, count;
@@ -270,6 +283,79 @@ __global__ void Scores(Batch batch, Geometry g, const half *query, int firstRow)
     if (!lane) r.scores[uint64_t(token) * r.capacity + block] = score * rsqrtf(float(g.indexDim));
 }
 
+template<int MAX_HEADS, class Batch = Requests>
+__global__ void ScoresMultiRow(Batch batch, Geometry g, const half * __restrict__ query) {
+    const Request &r = batch.items[blockIdx.y];
+    const int validRows = r.valid ? min(r.rows, max(0, *r.valid)) : r.rows;
+    if (validRows <= 0) return;
+    const int baseLen = r.meta[0];
+    const int maxBlocks = (baseLen + validRows) / g.ratio;
+    const int budgetBlocks = g.budget / g.ratio;
+    const int blockBase = blockIdx.x * 32;
+    if (maxBlocks <= budgetBlocks || blockBase >= maxBlocks || blockBase >= r.capacity) return;
+
+    __shared__ __align__(16) float sq[8 * MAX_HEADS * 128];
+    const int hCount = g.indexHeads;
+    const int totalPerRow = hCount * 128;
+    const int totalElems = validRows * totalPerRow;
+    const half *qBase = query + uint64_t(r.start) * totalPerRow;
+    for (int i = threadIdx.x; i < totalElems; i += 256) {
+        sq[i] = __half2float(qBase[i]);
+    }
+    __syncthreads();
+
+    const int subwarp = threadIdx.x >> 3; // 0..31 -> 32 blocks per CTA!
+    const int sublane = threadIdx.x & 7;  // 0..7  -> 16 floats (4 x float4) per lane!
+    const int block = blockBase + subwarp;
+    if (block >= maxBlocks || block >= r.capacity) return;
+
+    const float *bp = r.blocks + uint64_t(block) * 128;
+    float4 kv0, kv1, kv2, kv3;
+    if ((uintptr_t(r.blocks) & 15) == 0) {
+        const float4 *bv = reinterpret_cast<const float4*>(bp);
+        kv0 = bv[sublane];
+        kv1 = bv[8 + sublane];
+        kv2 = bv[16 + sublane];
+        kv3 = bv[24 + sublane];
+    } else {
+        auto ld4 = [&](int o) { return make_float4(bp[o], bp[o+1], bp[o+2], bp[o+3]); };
+        kv0 = ld4(sublane * 4);
+        kv1 = ld4((8 + sublane) * 4);
+        kv2 = ld4((16 + sublane) * 4);
+        kv3 = ld4((24 + sublane) * 4);
+    }
+
+    const float invSqrtDim = rsqrtf(128.0f);
+    for (int token = 0; token < validRows; ++token) {
+        const int blocksT = (baseLen + token + 1) / g.ratio;
+        if (blocksT <= budgetBlocks || block >= blocksT) continue;
+        float score = 0.0f;
+        const float4 *qTok = reinterpret_cast<const float4*>(sq + token * totalPerRow);
+#pragma unroll
+        for (int h = 0; h < MAX_HEADS; ++h) {
+            if (h >= hCount) break;
+            const float4 *qh = qTok + h * 32;
+            const float4 q0 = qh[sublane];
+            const float4 q1 = qh[8 + sublane];
+            const float4 q2 = qh[16 + sublane];
+            const float4 q3 = qh[24 + sublane];
+            float dot = q0.x * kv0.x + q0.y * kv0.y + q0.z * kv0.z + q0.w * kv0.w;
+            dot = fmaf(q1.x, kv1.x, dot); dot = fmaf(q1.y, kv1.y, dot);
+            dot = fmaf(q1.z, kv1.z, dot); dot = fmaf(q1.w, kv1.w, dot);
+            dot = fmaf(q2.x, kv2.x, dot); dot = fmaf(q2.y, kv2.y, dot);
+            dot = fmaf(q2.z, kv2.z, dot); dot = fmaf(q2.w, kv2.w, dot);
+            dot = fmaf(q3.x, kv3.x, dot); dot = fmaf(q3.y, kv3.y, dot);
+            dot = fmaf(q3.z, kv3.z, dot); dot = fmaf(q3.w, kv3.w, dot);
+            const unsigned submask = 0xffu << (threadIdx.x & 24);
+            dot += __shfl_xor_sync(submask, dot, 4);
+            dot += __shfl_xor_sync(submask, dot, 2);
+            dot += __shfl_xor_sync(submask, dot, 1);
+            score += fmaxf(dot, 0.f);
+        }
+        if (sublane == 0) r.scores[uint64_t(token) * r.capacity + block] = score * invSqrtDim;
+    }
+}
+
 template<class Batch>
 __global__ void SelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t *pagedBatchMeta, int firstRow) {
     const int row = firstRow + blockIdx.x;
@@ -316,8 +402,8 @@ __global__ void SelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t 
 // Strata chunked attention, generalized to independent cache strides, ragged
 // rows and head groups. Each KV tile is reused across query heads. The merge
 // also applies the existing FastLLM FP16 output/sigmoid rounding boundaries.
-template<int D, int H, int Chunk>
-__global__ __launch_bounds__(256) void AttentionReference(Requests batch, Geometry g,
+template<int D, int H, int Chunk, class Batch = Requests>
+__global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry g,
         const half *query, const int32_t *indices, float *partials, int firstRow) {
     const int row = firstRow + blockIdx.y;
     const Request &r = batch.Find(row);
@@ -436,8 +522,8 @@ __device__ __forceinline__ void FoldCell(float (&acc)[H], const float *weights, 
         acc[4*i+2]=fmaf(p.z,value,acc[4*i+2]);acc[4*i+3]=fmaf(p.w,value,acc[4*i+3]);
     }
 }
-template<int D,int H,int Chunk>
-__global__ __launch_bounds__(256) void Attention(Requests batch,Geometry g,
+template<int D,int H,int Chunk, class Batch = Requests>
+__global__ __launch_bounds__(256) void Attention(Batch batch,Geometry g,
         const half *query,const int32_t *indices,float *partials,int firstRow) {
     const int row=firstRow+blockIdx.y;
     const Request &r=batch.Find(row);
@@ -608,22 +694,29 @@ struct AttentionCase {
     half *output;
     int totalRows;
     bool allowTC;
+    const std::vector<IndirectRequests> *indirectPacks = nullptr;
 };
 template<int D, int H, int Chunk, bool Reference = false>
 void LaunchAttention(const AttentionCase &c) {
     const int splits = (c.g.budget + c.g.ratio - 2 + Chunk) / Chunk;
     const int tiles = (c.g.heads / c.g.keyHeads + H - 1) / H;
-    for (const auto &pack : *c.packs) {
+    auto runOne = [&](const auto &pack) {
+        using PackT = std::decay_t<decltype(pack)>;
         for (int first = pack.first; first < pack.first + pack.rows;) {
             const int count = std::min(65535, pack.first + pack.rows - first);
-            if constexpr (Reference) AttentionReference<D,H,Chunk><<<dim3(splits,count,c.g.keyHeads * tiles),256,0,cudaStreamPerThread>>>(
+            if constexpr (Reference) AttentionReference<D,H,Chunk,PackT><<<dim3(splits,count,c.g.keyHeads * tiles),256,0,cudaStreamPerThread>>>(
                 pack,c.g,c.query,c.indices,c.scratch,first);
-            else Attention<D,H,Chunk><<<dim3(splits,count,c.g.keyHeads * tiles),256,0,cudaStreamPerThread>>>(
+            else Attention<D,H,Chunk,PackT><<<dim3(splits,count,c.g.keyHeads * tiles),256,0,cudaStreamPerThread>>>(
                 pack,c.g,c.query,c.indices,c.scratch,first);
             MergeGate<D,Chunk><<<dim3(c.g.heads,count),D,0,cudaStreamPerThread>>>(
                 c.g,c.scratch,c.gate,c.output,first);
             first += count;
         }
+    };
+    if (c.indirectPacks) {
+        for (const auto &pack : *c.indirectPacks) runOne(pack);
+    } else {
+        for (const auto &pack : *c.packs) runOne(pack);
     }
 }
 template<int D, int H, int Chunk>
@@ -632,15 +725,21 @@ void LaunchAttentionTC(const AttentionCase &c) {
     const int tiles = (c.g.heads / c.g.keyHeads + H - 1) / H;
     float *partialO = c.scratch;
     float2 *partialML = reinterpret_cast<float2*>(c.scratch + uint64_t(c.totalRows) * c.g.heads * splits * D);
-    for (const auto &pack : *c.packs) {
+    auto runOne = [&](const auto &pack) {
+        using PackT = std::decay_t<decltype(pack)>;
         for (int first = pack.first; first < pack.first + pack.rows;) {
             const int count = std::min(65535, pack.first + pack.rows - first);
-            AttentionTC<D, H, Chunk><<<dim3(splits, count, c.g.keyHeads * tiles), 128, 0, cudaStreamPerThread>>>(
+            AttentionTC<D, H, Chunk, PackT><<<dim3(splits, count, c.g.keyHeads * tiles), 128, 0, cudaStreamPerThread>>>(
                 pack, c.g, c.query, c.indices, partialO, partialML, first);
             MergeGateParallel<D, Chunk><<<dim3(c.g.heads * (D / 32), count), 256, 0, cudaStreamPerThread>>>(
                 c.g, partialO, partialML, c.gate, c.output, first);
             first += count;
         }
+    };
+    if (c.indirectPacks) {
+        for (const auto &pack : *c.indirectPacks) runOne(pack);
+    } else {
+        for (const auto &pack : *c.packs) runOne(pack);
     }
 }
 bool RunAttention(void *opaque, int impl) {
@@ -889,7 +988,7 @@ bool FastllmCudaQwen4QSABatchGraph(
             }
             return;
         }
-        const int region = FastllmCudaGraphBeginIndependentRegion();
+            const int region = FastllmCudaGraphBeginIndependentRegion();
         for (const auto &p : batches) {
             Compress<<<p.count,64,0,cudaStreamPerThread>>>(p,g,invFreqs,(const half*)indexProjection.cudaData,(const float*)indexKeyNorm.cudaData);
             const int n = p.RowCount();
@@ -898,7 +997,26 @@ bool FastllmCudaQwen4QSABatchGraph(
                 Prepare<true><<<dim3(indexHeads,count),64,0,cudaStreamPerThread>>>(p,g,invFreqs,
                     nullptr,nullptr,nullptr,(const half*)indexProjection.cudaData,nullptr,nullptr,
                     (const float*)indexQueryNorm.cudaData,nullptr,(half*)indexQuery.cudaData,first);
-                Scores<<<dim3((capacity+7)/8,count),256,0,cudaStreamPerThread>>>(p,g,(const half*)indexQuery.cudaData,first);
+                bool launchedMulti = false;
+                using BatchT = std::decay_t<decltype(p)>;
+                if constexpr (std::is_same_v<BatchT, Requests> || std::is_same_v<BatchT, IndirectRequests>) {
+                    const int gridX = (capacity + 31) / 32;
+                    if (i == 0 && count == n && p.count > 0 && gridX > 0 && gridX <= 65535 &&
+                        g.indexDim == 128 && g.indexHeads > 0 && g.indexHeads <= 8 &&
+                        maxRequestRows >= 2 && maxRequestRows <= 8) {
+                        if (g.indexHeads <= 4) {
+                            ScoresMultiRow<4, BatchT><<<dim3(gridX, p.count), 256, 0, cudaStreamPerThread>>>(
+                                p, g, (const half*)indexQuery.cudaData);
+                        } else {
+                            ScoresMultiRow<8, BatchT><<<dim3(gridX, p.count), 256, 0, cudaStreamPerThread>>>(
+                                p, g, (const half*)indexQuery.cudaData);
+                        }
+                        launchedMulti = true;
+                    }
+                }
+                if (!launchedMulti) {
+                    Scores<<<dim3((capacity+7)/8,count),256,0,cudaStreamPerThread>>>(p,g,(const half*)indexQuery.cudaData,first);
+                }
                 SelectExpand<<<count,256,0,cudaStreamPerThread>>>(p,g,(int32_t*)indices.cudaData,
                     pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr,first);
                 i+=count;
@@ -952,3 +1070,221 @@ bool FastllmCudaQwen4QSABatchGraph(
     DeviceSync();
     return true;
 }
+
+namespace fastllm::qwen4 {
+
+size_t BatchQsaPackBytes(int count) {
+    const size_t raw = size_t(std::max(1, count)) * sizeof(fastllm_qsa_batch::Request);
+    return (raw + 255u) & ~size_t(255u);
+}
+
+int BatchQsaPackCapacity() {
+    return 65535;
+}
+
+bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSARequest> &requests,
+                      int keyHeads, int headDim, int indexDim, int ratio, int budget, int device,
+                      int &maxCap, int &cacheLayouts, int &maxPageLen, bool &allowTC) {
+    using namespace fastllm;
+    using namespace fastllm_qsa_batch;
+    if (!hostOut || requests.empty() || requests.size() > 65535 ||
+        keyHeads <= 0 || headDim <= 0 || indexDim <= 0 || ratio <= 0 || budget <= 0 || budget % ratio)
+        return false;
+    auto onDevice = [device](const Data &d, DataType type) {
+        return d.dataDevice == CUDA && d.cudaData && !d.multiDeviceData && d.dataType == type &&
+            (d.dataDeviceIds.empty() || (d.dataDeviceIds.size() == 1 && d.dataDeviceIds[0] == device));
+    };
+    auto dense = [](const Data &d) {
+        if (d.dims.empty() || d.strides.size() != d.dims.size()) return false;
+        uint64_t expected = 1;
+        for (int i = int(d.dims.size()) - 1; i >= 0; --i) {
+            if (d.strides[i] != expected) return false;
+            expected *= uint64_t(d.dims[i]);
+        }
+        return true;
+    };
+    auto *dstItems = static_cast<Request *>(hostOut);
+    int itemCount = 0;
+    maxCap = 0;
+    cacheLayouts = 0;
+    maxPageLen = 0;
+    allowTC = SupportsSparseDecodeMma(headDim, budget + ratio - 1);
+    std::set<const void*> owners;
+    int rows = 0;
+    for (const auto &r : requests) {
+        if (!r.key || !r.value || !r.tailKeys || !r.tailPositions || !r.blocks ||
+            !r.positions || !r.meta || !r.scores || !r.selected || r.rows <= 0) return false;
+        for (Data *d : {r.key, r.value}) {
+            if (!onDevice(*d, FLOAT16) || Qwen4GetKvMem(*d) ||
+                d->dims.size() != 3 || d->dims[0] != keyHeads || d->dims[2] != headDim ||
+                d->strides.size() != 3 || d->strides[1] != headDim || d->strides[2] != 1 ||
+                d->dims[1] < 0 || d->strides[0] < uint64_t(d->dims[1]) * headDim ||
+                !owners.insert(d->cudaData).second) return false;
+        }
+        if (r.key->isPagedKVCache != r.value->isPagedKVCache) return false;
+        if (r.key->isPagedKVCache && (!r.key->pagedKVCacheData || !r.value->pagedKVCacheData ||
+            r.key->pageLen <= 0 || r.key->pageLen != r.value->pageLen ||
+            !onDevice(*r.key->pagedKVCacheData, FLOAT16) || !onDevice(*r.value->pagedKVCacheData, FLOAT16)))
+            return false;
+        for (const Data *d : std::vector<const Data*>{r.tailKeys, r.tailPositions, r.blocks, r.positions, r.scores})
+            if (!onDevice(*d, FLOAT32)) return false;
+        if (!onDevice(*r.meta, INT32) || r.meta->Count(0) < 1 || !onDevice(*r.selected, INT32) ||
+            !dense(*r.positions) || r.positions->Count(0) != uint64_t(r.rows) ||
+            !dense(*r.scores) || !dense(*r.selected) ||
+            r.blocks->dims.size() != 2 || r.blocks->dims[1] != indexDim ||
+            r.tailKeys->strides != std::vector<uint64_t>{uint64_t(indexDim), 1} ||
+            r.blocks->strides != std::vector<uint64_t>{uint64_t(indexDim), 1}) return false;
+        const int cap = r.blocks->expansionDims.size() == 2 ? r.blocks->expansionDims[0] : r.blocks->dims[0];
+        if (cap <= 0 || cap < (int64_t(r.key->dims[1]) + r.rows) / ratio ||
+            r.scores->Count(0) < uint64_t(r.rows) * cap ||
+            r.selected->dims != std::vector<int>{r.rows, budget / ratio}) return false;
+        if (r.rawKeyCapture && (!onDevice(*r.rawKeyCapture, FLOAT32) || !dense(*r.rawKeyCapture) ||
+            r.rawKeyCapture->Count(0) != uint64_t(r.rows) * indexDim ||
+            !owners.insert(r.rawKeyCapture->cudaData).second)) return false;
+        if ((reinterpret_cast<uintptr_t>(Qwen4CachePayload(*r.key)) % 16 != 0) ||
+            (reinterpret_cast<uintptr_t>(Qwen4CachePayload(*r.value)) % 16 != 0) ||
+            (r.key->strides[0] % 8 != 0) || (r.value->strides[0] % 8 != 0)) {
+            allowTC = false;
+        }
+        dstItems[itemCount++] = {
+            (half*)Qwen4CachePayload(*r.key), (half*)Qwen4CachePayload(*r.value),
+            (float*)r.tailKeys->cudaData, (float*)r.tailPositions->cudaData, (float*)r.blocks->cudaData,
+            (const float*)r.positions->cudaData, (const int32_t*)r.meta->cudaData,
+            r.meta->Count(0) > 1 ? (const int32_t*)r.meta->cudaData + 1 : nullptr,
+            (float*)r.scores->cudaData, (int32_t*)r.selected->cudaData,
+            r.rawKeyCapture ? (float*)r.rawKeyCapture->cudaData : nullptr,
+            r.key->strides[0], r.value->strides[0], rows, r.rows, cap,
+            Qwen4GetCacheAddress(*r.key, *r.value)
+        };
+        rows += r.rows;
+        maxCap = std::max(maxCap, cap);
+        cacheLayouts |= r.key->isPagedKVCache ? 2 : 1;
+        maxPageLen = std::max(maxPageLen, r.key->isPagedKVCache ? r.key->pageLen : 0);
+    }
+    return true;
+}
+
+bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &requests,
+                              const Data &queryGate, const Data &key, const Data &value,
+                              const Data &indexProjection, const Data &queryNorm,
+                              const Data &keyNorm, const Data &indexQueryNorm,
+                              const Data &indexKeyNorm, Data &output,
+                              int heads, int keyHeads, int headDim, int indexHeads, int indexDim,
+                              int ratio, int budget, int rotaryDim, float theta, float eps,
+                              Data *pagedBatchMeta, const void *devicePack, int overrideCapacity) {
+    using namespace fastllm;
+    using namespace fastllm_qsa_batch;
+    if (!devicePack || requests.empty() || requests.size() > 65535 ||
+        heads <= 0 || keyHeads <= 0 || heads % keyHeads ||
+        (headDim != 128 && headDim != 256) || indexHeads <= 0 || indexDim <= 0 || indexDim > 256 ||
+        ratio <= 0 || ratio > 256 || budget <= 0 || budget % ratio ||
+        rotaryDim <= 0 || rotaryDim > headDim || rotaryDim > indexDim || (rotaryDim & 1))
+        return false;
+    const int device = FastllmCudaGetDevice();
+    auto onDevice = [device](const Data &d, DataType type) {
+        return d.dataDevice == CUDA && d.cudaData && !d.multiDeviceData && d.dataType == type &&
+            (d.dataDeviceIds.empty() || (d.dataDeviceIds.size() == 1 && d.dataDeviceIds[0] == device));
+    };
+    for (const Data *d : {&queryGate, &key, &value, &indexProjection})
+        if (!onDevice(*d, FLOAT16)) return false;
+    for (const Data *d : {&queryNorm, &keyNorm, &indexQueryNorm, &indexKeyNorm})
+        if (!onDevice(*d, FLOAT32)) return false;
+    int rows = 0, maxRequestRows = 0, capacity = overrideCapacity;
+    int cacheLayouts = 0, maxPageLength = 0;
+    for (const auto &r : requests) {
+        rows += r.rows;
+        maxRequestRows = std::max(maxRequestRows, r.rows);
+        const int cap = r.blocks->expansionDims.size() == 2 ? r.blocks->expansionDims[0] : r.blocks->dims[0];
+        capacity = std::max(capacity, cap);
+        cacheLayouts |= r.key->isPagedKVCache ? 2 : 1;
+        maxPageLength = std::max(maxPageLength, r.key->isPagedKVCache ? r.key->pageLen : 0);
+    }
+    if (queryGate.Count(0) != uint64_t(rows) * heads * headDim * 2 ||
+        key.Count(0) != uint64_t(rows) * keyHeads * headDim || value.Count(0) != key.Count(0) ||
+        indexProjection.Count(0) != uint64_t(rows) * (indexHeads + 1) * indexDim) return false;
+    const int width = budget + ratio - 1;
+    const bool allowTC = SupportsSparseDecodeMma(headDim, width) &&
+        (reinterpret_cast<uintptr_t>(queryGate.cudaData) % 16 == 0) &&
+        std::all_of(requests.begin(), requests.end(), [](const auto &r) {
+            return (reinterpret_cast<uintptr_t>(Qwen4CachePayload(*r.key)) % 16 == 0) &&
+                   (reinterpret_cast<uintptr_t>(Qwen4CachePayload(*r.value)) % 16 == 0) &&
+                   (r.key->strides[0] % 8 == 0 && r.value->strides[0] % 8 == 0);
+        });
+    const int splits = allowTC ? (width + 31) / 32 : (width + 63) / 64;
+    Data query(FLOAT16, {rows, heads, headDim}), indexQuery(FLOAT16, {rows, indexHeads, indexDim}),
+        indices(INT32, {rows, width}), scratch(FLOAT32, {rows, splits, heads, headDim + 2});
+    output.dataType = FLOAT16; output.UpdateUnitSize(); output.Resize({1, rows, heads * headDim});
+    for (Data *d : {&query, &indexQuery, &indices, &scratch, &output}) {
+        d->ToDevice(CUDA, std::vector<int>{device}, false);
+        d->Allocate(false);
+    }
+    Geometry g{heads, keyHeads, headDim, indexHeads, indexDim, ratio, budget, rotaryDim, theta, eps};
+    const QsaInvFreq invFreqs = MakeQsaInvFreq(rotaryDim, theta);
+
+    const auto *dItems = static_cast<const Request *>(devicePack);
+    std::vector<IndirectRequests> indirectPacks{IndirectRequests{dItems, int(requests.size()), 0, rows}};
+
+    constexpr bool enableScoresMultiRow = true;
+    const int region = FastllmCudaGraphBeginIndependentRegion();
+    for (const auto &p : indirectPacks) {
+        Compress<<<p.count, 64, 0, cudaStreamPerThread>>>(
+            p, g, invFreqs, (const half*)indexProjection.cudaData, (const float*)indexKeyNorm.cudaData);
+        const int n = p.RowCount();
+        for (int i = 0; i < n;) {
+            const int count = std::min(65535, n - i), first = p.first + i;
+            Prepare<true><<<dim3(indexHeads, count), 64, 0, cudaStreamPerThread>>>(
+                p, g, invFreqs, nullptr, nullptr, nullptr, (const half*)indexProjection.cudaData,
+                nullptr, nullptr, (const float*)indexQueryNorm.cudaData, nullptr,
+                (half*)indexQuery.cudaData, first);
+            bool launchedMulti = false;
+            const int gridX = (capacity + 31) / 32;
+            if (i == 0 && count == n && p.count > 0 && gridX > 0 && gridX <= 65535 &&
+                g.indexDim == 128 && g.indexHeads > 0 && g.indexHeads <= 8 &&
+                maxRequestRows >= 2 && maxRequestRows <= 8) {
+                if (g.indexHeads <= 4) {
+                    ScoresMultiRow<4, IndirectRequests><<<dim3(gridX, p.count), 256, 0, cudaStreamPerThread>>>(
+                        p, g, (const half*)indexQuery.cudaData);
+                } else {
+                    ScoresMultiRow<8, IndirectRequests><<<dim3(gridX, p.count), 256, 0, cudaStreamPerThread>>>(
+                        p, g, (const half*)indexQuery.cudaData);
+                }
+                launchedMulti = true;
+            }
+            if (!launchedMulti) {
+                Scores<<<dim3((capacity + 7) / 8, count), 256, 0, cudaStreamPerThread>>>(
+                    p, g, (const half*)indexQuery.cudaData, first);
+            }
+            SelectExpand<<<count, 256, 0, cudaStreamPerThread>>>(
+                p, g, (int32_t*)indices.cudaData,
+                pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr, first);
+            i += count;
+        }
+    }
+    if (region) {
+        FastllmCudaGraphMarkParallelFirstDone(region);
+        FastllmCudaGraphMarkParallelSecondBegin(region);
+    }
+    for (const auto &p : indirectPacks) {
+        const int n = p.RowCount();
+        for (int i = 0; i < n;) {
+            const int count = std::min(65535, n - i);
+            Prepare<false><<<dim3(heads + keyHeads, count), 64, 0, cudaStreamPerThread>>>(
+                p, g, invFreqs, (const half*)queryGate.cudaData, (const half*)key.cudaData,
+                (const half*)value.cudaData, nullptr, (const float*)queryNorm.cudaData,
+                (const float*)keyNorm.cudaData, nullptr, (half*)query.cudaData, nullptr, p.first + i);
+            i += count;
+        }
+    }
+    if (region) FastllmCudaGraphMarkParallelJoin(region);
+
+    AttentionCase operation{nullptr, g, (const half*)query.cudaData, (const half*)queryGate.cudaData,
+        (const int32_t*)indices.cudaData, (float*)scratch.cudaData, (half*)output.cudaData,
+        rows, allowTC, &indirectPacks};
+    const int selected = allowTC ? 3 : 0;
+    AssertInFastLLM(RunAttention(&operation, selected) && cudaGetLastError() == cudaSuccess,
+        "Qwen indirect QSA graph launch failed");
+    DeviceSync();
+    return true;
+}
+
+} // namespace fastllm::qwen4

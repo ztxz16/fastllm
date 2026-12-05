@@ -75,7 +75,7 @@ template<class T, class O> static void Run(DataType it, DataType ot, int batch, 
         int(it),int(ot),sequence,channels,Time(old),Time(now));
 }
 template<class T,class O> static void Suite(DataType it,DataType ot){
-    for(int sequence:{1,3,63,64,65,129})for(bool initialize:{false,true})for(bool silu:{false,true})
+    for(int sequence:{1,2,3,4,5,7,8,9,63,64,65,129})for(bool initialize:{false,true})for(bool silu:{false,true})
         Run<T,O>(it,ot,2,sequence,257,4,silu,initialize);
     Run<T,O>(it,ot,1,65,31,3,true,false);
     Run<T,O>(it,ot,1,4096,257,4,true,false);

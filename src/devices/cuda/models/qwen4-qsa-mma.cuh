@@ -21,9 +21,9 @@ __device__ __forceinline__ void QsaCpAsync16(void *smemPtr, const void *gmemPtr,
 }
 __device__ __forceinline__ int QsaSwizzle8(int r, int col8) { return col8 ^ (r & 7); }
 
-template<int D, int H, int Chunk>
+template<int D, int H, int Chunk, class Batch = Requests>
 __global__ __launch_bounds__(128)
-void AttentionTC(Requests batch, Geometry g, const half * __restrict__ query,
+void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int32_t * __restrict__ indices, float * __restrict__ partialO,
         float2 * __restrict__ partialML, int firstRow) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

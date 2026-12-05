@@ -746,6 +746,15 @@ bool FastllmCudaQwen35GdnPostConvExactFloat16(
         fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
         fastllm::Data &g, fastllm::Data &beta,
         fastllm::Data &kBeta, fastllm::Data &vBeta);
+bool FastllmCudaQwen35GdnConvPostConvExactFloat16(
+        const fastllm::Data &qkvInput, const fastllm::Data &convWeight,
+        fastllm::Data &convState, const fastllm::Data &normWeight,
+        const fastllm::Data &gInput, const fastllm::Data &betaInput,
+        int batch, int seqLen, int keyHeads, int valueHeads,
+        int kDim, int vDim, float normEps, float qScale,
+        fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
+        fastllm::Data &g, fastllm::Data &beta,
+        fastllm::Data &kBeta, fastllm::Data &vBeta);
 bool FastllmCudaQwen35GdnPostConvRaggedExactFloat16(
         const fastllm::Data &qkvInput,
         const fastllm::Data &normWeight,
@@ -1145,6 +1154,30 @@ bool FastllmCudaQwen4GatedDeltaRuleCaptureUpdates(
     const fastllm::Data &aLog, const fastllm::Data &dtBias, fastllm::Data &state,
     fastllm::Data &nextState, fastllm::Data &output, fastllm::Data &updates,
     int keyHeads, int valueHeads, float recurrentEps);
+struct FastllmCudaQwen4BatchGdnConvItem {
+    fastllm::Data *convState;
+    fastllm::Data *convCapture;
+    int startRow;
+    int seqLen;
+};
+bool FastllmCudaQwen4BatchGdnConv1DSequence(
+    const fastllm::Data &qkv, const fastllm::Data &weight,
+    const std::vector<FastllmCudaQwen4BatchGdnConvItem> &items,
+    fastllm::Data &output, int kernel);
+struct FastllmCudaQwen4BatchGdnSeqItem {
+    fastllm::Data *state;
+    fastllm::Data *nextState;
+    fastllm::Data *updates;
+    fastllm::Data *alphaCapture;
+    fastllm::Data *betaCapture;
+    int startRow;
+    int seqLen;
+};
+bool FastllmCudaQwen4BatchGdnCaptureUpdates(
+    const fastllm::Data &qkv, const fastllm::Data &alpha, const fastllm::Data &beta,
+    const fastllm::Data &aLog, const fastllm::Data &dtBias,
+    const std::vector<FastllmCudaQwen4BatchGdnSeqItem> &items,
+    fastllm::Data &output, int keyHeads, int valueHeads, float recurrentEps);
 struct FastllmCudaQwen4LinearCommitItem {
     const fastllm::Data *convInput, *convCheckpoint, *recurrentCheckpoint, *updates;
     fastllm::Data *convState, *recurrentState;

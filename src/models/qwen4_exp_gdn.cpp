@@ -10,7 +10,16 @@
 #include <cmath>
 
 namespace fastllm {
-    namespace { constexpr int kGdnChunkSize = 64; }
+    namespace {
+        constexpr int kGdnChunkSize = 64;
+#ifdef USE_CUDA
+        qwen4::GdnProjectionPass GdnProjectionPass() {
+            if (!qwen4MtpDecodeEquivalentTarget) return qwen4::GdnProjectionPass::Forward;
+            return qwen4IndependentDecode ? qwen4::GdnProjectionPass::IndependentDecode
+                                          : qwen4::GdnProjectionPass::Verify;
+        }
+#endif
+    }
 
     bool Qwen4ExpModel::GdnOutputUsesTiledLayout(const Data &projection) const {
         const auto architecture = weight.dicts.find("gguf_architecture");
@@ -19,6 +28,10 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::RunGdnOutputProjection(Data &input, Data &projection, Data &output) {
+#ifdef USE_CUDA
+        if (GdnProjectionPass() == qwen4::GdnProjectionPass::Verify &&
+            qwen4::TryGdnVerifyLinear(input, projection, output)) return;
+#endif
         if (GdnOutputUsesTiledLayout(projection)) {
             const std::vector<int> dims = input.dims;
             Data grouped, tiled;
@@ -60,7 +73,7 @@ namespace fastllm {
         Data &alphaWeight = this->weight[linear + "in_proj_a.weight"];
 #ifdef USE_CUDA
         qwen4::ProjectGdn(input, qkvWeight, zWeight, betaWeight, alphaWeight, qkv, z, beta, alpha,
-                          qwen4MtpDecodeEquivalentTarget, threadTpRank < 0 && !threadTpState, qkvReady);
+                          GdnProjectionPass(), threadTpRank < 0 && !threadTpState, qkvReady);
 #else
         Linear(input, qkvWeight, Data(), qkv);
         if (qkvReady) qkvReady();
