@@ -43,6 +43,16 @@ void RunReplica(int blocks, typename Op::Args &args, void *stream) {
     CheckReplica(cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(Kernel), blocks, Op::Threads,
         params, 0, stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread));
 }
+int ReplicaArch(int device) {
+    static thread_local int lastDevice = -1, arch = 0;
+    if (device == lastDevice) return arch;
+    int major = 0, minor = 0;
+    CheckReplica(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    CheckReplica(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+    lastDevice = device;
+    arch = major * 10 + minor;
+    return arch;
+}
 } // namespace
 
 extern "C" int FastllmDraftBatchAttentionPlan(int device, int owners, int rows, int heads, int kvHeads, int dim,
@@ -83,6 +93,12 @@ extern "C" int FastllmDraftFusedPairMlpBlocks(int device) {
     return ReplicaBlocks<ReplicaMlpPair, FusedDraftMlp<ReplicaMlpPair>>(device);
 }
 extern "C" int FastllmDraftFusedLocalMlpBlocks(int device) {
+#ifdef FASTLLM_DRAFT_HAS_SM90
+    if (ReplicaArch(device) == 90) {
+        const int sm90Blocks = ReplicaBlocks<ReplicaMlpSm90, FusedDraftMlp<ReplicaMlpSm90>>(device);
+        if (sm90Blocks >= ReplicaMlpSm90::Rows) return sm90Blocks;
+    }
+#endif
     const int blocks = ReplicaBlocks<ReplicaMlp, FusedDraftMlp<ReplicaMlp>>(device);
     return blocks >= ReplicaMlp::Rows ? blocks : 0;
 }
@@ -92,6 +108,17 @@ extern "C" void FastllmDraftFusedLocalMlpRun(int blocks, int rows, const void *n
     ReplicaMlp::Args args{static_cast<const ReplicaMlp::BF *>(normalized), static_cast<const ReplicaMlp::BF *>(gateUp),
         static_cast<const ReplicaMlp::BF *>(down), static_cast<ReplicaMlp::BF *>(middle), static_cast<float *>(normScratch),
         static_cast<ReplicaMlp::BF *>(residual), static_cast<ReplicaMlp::BF *>(output), gamma, eps, rows};
-    if (rows > ReplicaMlp::Rows) RunReplica<ReplicaMlpPair, FusedDraftMlp<ReplicaMlpPair>>(blocks, args, stream);
-    else RunReplica<ReplicaMlp, FusedDraftMlp<ReplicaMlp>>(blocks, args, stream);
+    if (rows > ReplicaMlp::Rows) {
+        RunReplica<ReplicaMlpPair, FusedDraftMlp<ReplicaMlpPair>>(blocks, args, stream);
+    } else {
+#ifdef FASTLLM_DRAFT_HAS_SM90
+        int device = 0;
+        if (cudaGetDevice(&device) == cudaSuccess && ReplicaArch(device) == 90 &&
+            ReplicaBlocks<ReplicaMlpSm90, FusedDraftMlp<ReplicaMlpSm90>>(device) == blocks) {
+            RunReplica<ReplicaMlpSm90, FusedDraftMlp<ReplicaMlpSm90>>(blocks, args, stream);
+            return;
+        }
+#endif
+        RunReplica<ReplicaMlp, FusedDraftMlp<ReplicaMlp>>(blocks, args, stream);
+    }
 }

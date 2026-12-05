@@ -299,6 +299,22 @@ void Buffer::CopyFrom(const Buffer &source, size_t src, size_t dst, size_t n) co
     throw std::runtime_error("FastKV: CUDA unavailable");
 #endif
 }
+void Buffer::CopyFromReady(const Buffer &source, size_t src, size_t dst, size_t n) const {
+#ifdef FASTKV_CUDA
+    if (source.Kind() == MemoryKind::Cuda && Kind() == MemoryKind::Cuda) {
+        auto a = source.Slice(src, n), b = Slice(dst, n);
+        if (!n) return;
+        DeviceScope scope(Device());
+        if (a.Device() == b.Device())
+            CudaCheck(cudaMemcpyAsync(b.MutableData(), a.Data(), n, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        else
+            CudaCheck(cudaMemcpyPeerAsync(b.MutableData(), b.Device(), a.Data(), a.Device(), n, cudaStreamPerThread));
+        CudaCheck(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
+#endif
+    CopyFrom(source, src, dst, n);
+}
 void Buffer::MakeRemoteWritesVisible() const {
 #ifdef FASTKV_CUDA
     if (Kind() == MemoryKind::Cuda) {

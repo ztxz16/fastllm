@@ -7,7 +7,9 @@
 // per-head Q normalization and m64n16k16.f32.f16.f16 WGMMA (4x fewer
 // conversion instructions and higher mantissa precision than BF16).
 #include "devices/cuda/naive-n05-kv.cuh"
+#include "devices/cuda/naive-n05-dsa.h"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include <algorithm>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -634,6 +636,579 @@ inline bool LaunchFlashPrefill(const Batch &batch, bool fp8, const float *sink, 
             batch, sink, heads, kvHeads);
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+// =========================================================================
+// Hopper SM90a Flash-DSA Decode / Speculative Verification (FP8 KV)
+// =========================================================================
+constexpr int kDecodeBatchLimit =
+    ((CUDART_VERSION >= 12010 ? 32764 : 4096) - 160) / sizeof(FastllmNaiveDSARow);
+struct DecodeBatch {
+    FastllmNaiveDSARow rows[kDecodeBatchLimit];
+};
+static_assert(sizeof(DecodeBatch) + 160 <= (CUDART_VERSION >= 12010 ? 32764 : 4096),
+              "DecodeBatch exceeds CUDA kernel parameter limit");
+
+namespace detail {
+
+__device__ __forceinline__ int LoadDecodeKey(const FastllmNaiveDSARow &r, int len, int n, int first, int tid) {
+    const int slot = first + (tid & 63);
+    if (slot < n) {
+        const int raw = r.indices ? __ldg(r.indices + slot) : slot;
+        if (raw >= 0 && raw < len) return raw;
+    }
+    return -1;
+}
+
+__device__ __forceinline__ void StoreDecodeResolvedKey(const FastllmNaiveDSARow &r, int key,
+                                                       int *kPhysDst, int *vPhysDst, int tid) {
+    const int idx = tid & 63;
+    if (tid < kTile) {
+        kPhysDst[idx] = key >= 0 ? FastllmNaivePhysicalRow(r, key, false) : -1;
+    } else {
+        vPhysDst[idx] = key >= 0 ? FastllmNaivePhysicalRow(r, key, true) : -1;
+    }
+}
+
+__device__ __forceinline__ void ResolveDecodeTileKeys(const FastllmNaiveDSARow &r, int len, int n, int first,
+                                                      int *kPhysDst, int *vPhysDst, int tid) {
+    const int key = LoadDecodeKey(r, len, n, first, tid);
+    StoreDecodeResolvedKey(r, key, kPhysDst, vPhysDst, tid);
+}
+
+// Reconstruct the exact finite high byte used by the QK WGMMA. Using a
+// packed FP8-to-half round trip here corrupts the residual on SM90/CUDA 12.9.
+__device__ __forceinline__ float DecodeFiniteE4M3(uint8_t bits) {
+    const int exponent = (bits >> 3) & 15;
+    const int mantissa = bits & 7;
+    const float magnitude = ldexpf(static_cast<float>(exponent ? 8 + mantissa : mantissa),
+                                   exponent ? exponent - 10 : -9);
+    return (bits & 0x80) ? -magnitude : magnitude;
+}
+
+__device__ __forceinline__ int Offset8_128(int row, int col) {
+    return row * 128 + ((col & 127) ^ ((row & 7) << 4));
+}
+
+__device__ __forceinline__ void CpAsync16CgZ(void *dst, const void *src, bool valid) {
+    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    int srcBytes = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                 :: "r"(a), "l"(src), "r"(srcBytes) : "memory");
+}
+
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+__device__ __forceinline__ void WgmmaFp8_NN(float (&c)[8], unsigned long long a, unsigned long long b) {
+    asm volatile("wgmma.mma_async.sync.aligned.m64n16k32.f32.e4m3.e4m3 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, %8, %9, 1, 1, 1;"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]),
+                   "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+                 : "l"(a), "l"(b));
+}
+#endif
+
+struct alignas(1024) SmemDecodeExactFp8 {
+    uint8_t q0_hi[16 * 128];
+    uint8_t q1_hi[16 * 128];
+    uint8_t q0_lo[16 * 128];
+    uint8_t q1_lo[16 * 128];
+    alignas(1024) uint8_t k0[64 * 128];
+    alignas(1024) uint8_t k1[64 * 128];
+    alignas(1024) uint16_t v[2 * 64 * 64];
+    alignas(1024) uint16_t p[16 * 64];
+    int kPhys[2][kTile];
+    int vPhys[2][kTile];
+    float warpMax[16][4];
+    float warpSum[16][4];
+    float qScaleHi[16];
+    float qScaleLo[16];
+};
+
+static_assert(offsetof(SmemDecodeExactFp8, q0_hi) % 1024 == 0, "q0_hi alignment");
+static_assert(offsetof(SmemDecodeExactFp8, k0) % 1024 == 0, "k0 alignment");
+static_assert(offsetof(SmemDecodeExactFp8, k1) % 1024 == 0, "k1 alignment");
+static_assert(offsetof(SmemDecodeExactFp8, v) % 1024 == 0, "v alignment");
+static_assert(offsetof(SmemDecodeExactFp8, p) % 1024 == 0, "p alignment");
+
+__device__ __forceinline__ void LoadKTileFp8CpAsync(
+        uint8_t *k0Smem, uint8_t *k1Smem, const uint8_t *keyBase,
+        const int *kPhys, int keyStride, int kh, int tid) {
+    const int headOff = kh * kQkDim;
+    const int rA0 = tid >> 3, cA = (tid & 7) << 4;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int r = rA0 + (q << 4);
+        const int phys = kPhys[r];
+        const void *src = phys >= 0 ? (keyBase + (size_t)phys * keyStride + headOff + cA) : keyBase;
+        CpAsync16CgZ(k0Smem + Offset8_128(r, cA), src, phys >= 0);
+    }
+    const int cB = (tid & 3) << 4;
+    const int rB0 = ((tid >> 3) & 3) | (tid & 4) | ((tid >> 5) << 3);
+    const int rB1 = rB0 + 32;
+    const int pB0 = kPhys[rB0], pB1 = kPhys[rB1];
+    CpAsync16CgZ(k1Smem + Offset8_128(rB0, cB),
+                 pB0 >= 0 ? (keyBase + (size_t)pB0 * keyStride + headOff + 128 + cB) : keyBase, pB0 >= 0);
+    CpAsync16CgZ(k1Smem + Offset8_128(rB1, cB),
+                 pB1 >= 0 ? (keyBase + (size_t)pB1 * keyStride + headOff + 128 + cB) : keyBase, pB1 >= 0);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template <bool Split>
+__global__ __launch_bounds__(kThreads, 4) void FlashDecodeFp8Kernel(
+        const BF *__restrict__ query,
+        const __grid_constant__ DecodeBatch batch,
+        const float *__restrict__ sink,
+        BF *__restrict__ output,
+        float *__restrict__ partial,
+        int heads, int kvHeads, int splits) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+    extern __shared__ __align__(1024) unsigned char rawSmem[];
+    auto &s = *reinterpret_cast<SmemDecodeExactFp8 *>(rawSmem);
+
+    const int headGroup = blockIdx.x;
+    const int row = blockIdx.y;
+    const int split = Split ? blockIdx.z : 0;
+    const int h0 = headGroup * kHeads;
+    const int kh = h0 / (heads / kvHeads);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const auto r = FastllmNaiveResolveDSARow(batch.rows[row]);
+    if (r.liveKeys && *r.liveKeys <= 0) {
+        if constexpr (!Split) {
+            BF *outBase = output + ((size_t)row * heads + h0) * kValDim;
+            for (int i = tid; i < kHeads * kValDim; i += kThreads) outBase[i] = __float2bfloat16(0.f);
+        } else {
+            if (tid < kHeads) {
+                float *pBase = partial + (((size_t)row * heads + h0 + tid) * splits + split) * 130;
+                pBase[128] = -INFINITY;
+                pBase[129] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const int len = max(0, min(r.capacity, r.liveKeys ? *r.liveKeys : r.length));
+    const int n = r.indices ? r.selectedCount : len;
+    const int valStride = kvHeads * kValDim;
+
+    // Split BF16 Q into two scaled E4M3 components in swizzled shared memory.
+    const BF *qBase = query + ((size_t)row * heads + h0) * kQkDim;
+    {
+        const int qh = tid >> 3, qt = tid & 7;
+        float fq[3][8];
+        float mx = 0.0f;
+#pragma unroll
+        for (int it = 0; it < 3; ++it) {
+            const uint4 qv = *reinterpret_cast<const uint4 *>(qBase + qh * kQkDim + (it * 8 + qt) * 8);
+            const BF *b = reinterpret_cast<const BF *>(&qv);
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                fq[it][u] = __bfloat162float(b[u]);
+                mx = fmaxf(mx, fabsf(fq[it][u]));
+            }
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+        const float scHi = fmaxf(mx * (1.0f / 448.0f), 0x1p-120f);
+        const float invHi = 1.0f / scHi;
+        if (qt == 0) s.qScaleHi[qh] = scHi;
+
+        float res[3][8];
+        float rmx = 0.0f;
+        auto packHi = [&](int it) -> uint2 {
+            unsigned p[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float a = fq[it][u * 2], b = fq[it][u * 2 + 1];
+                p[u] = __nv_cvt_float2_to_fp8x2(make_float2(a * invHi, b * invHi), __NV_SATFINITE, __NV_E4M3);
+                const float2 f2 = make_float2(DecodeFiniteE4M3(static_cast<uint8_t>(p[u])),
+                                              DecodeFiniteE4M3(static_cast<uint8_t>(p[u] >> 8)));
+                res[it][u * 2]     = a - f2.x * scHi;
+                res[it][u * 2 + 1] = b - f2.y * scHi;
+                rmx = fmaxf(rmx, fmaxf(fabsf(res[it][u * 2]), fabsf(res[it][u * 2 + 1])));
+            }
+            return make_uint2(p[0] | (p[1] << 16), p[2] | (p[3] << 16));
+        };
+        *reinterpret_cast<uint2 *>(s.q0_hi + Offset8_128(qh, qt * 8))      = packHi(0);
+        *reinterpret_cast<uint2 *>(s.q0_hi + Offset8_128(qh, 64 + qt * 8)) = packHi(1);
+        *reinterpret_cast<uint2 *>(s.q1_hi + Offset8_128(qh, qt * 8))      = packHi(2);
+
+        rmx = fmaxf(rmx, __shfl_xor_sync(0xffffffffu, rmx, 1));
+        rmx = fmaxf(rmx, __shfl_xor_sync(0xffffffffu, rmx, 2));
+        rmx = fmaxf(rmx, __shfl_xor_sync(0xffffffffu, rmx, 4));
+        const float scLo = fmaxf(rmx * (1.0f / 448.0f), 0x1p-120f);
+        const float invLo = 1.0f / scLo;
+        if (qt == 0) s.qScaleLo[qh] = scLo;
+        auto packLo = [&](int it) -> uint2 {
+            unsigned p[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                p[u] = __nv_cvt_float2_to_fp8x2(
+                    make_float2(res[it][u * 2] * invLo, res[it][u * 2 + 1] * invLo),
+                    __NV_SATFINITE, __NV_E4M3);
+            }
+            return make_uint2(p[0] | (p[1] << 16), p[2] | (p[3] << 16));
+        };
+        *reinterpret_cast<uint2 *>(s.q0_lo + Offset8_128(qh, qt * 8))      = packLo(0);
+        *reinterpret_cast<uint2 *>(s.q0_lo + Offset8_128(qh, 64 + qt * 8)) = packLo(1);
+        *reinterpret_cast<uint2 *>(s.q1_lo + Offset8_128(qh, qt * 8))      = packLo(2);
+    }
+
+    int activeCount = n;
+    if (r.indices && n > 0) {
+        const int lastRaw = __ldg(r.indices + n - 1);
+        if (!(lastRaw >= 0 && lastRaw < len)) {
+            int lastValid = 0;
+            for (int slot = tid; slot < n; slot += kThreads) {
+                const int raw = __ldg(r.indices + slot);
+                if (raw >= 0 && raw < len) lastValid = slot + 1;
+            }
+#pragma unroll
+            for (int step = 16; step > 0; step >>= 1)
+                lastValid = max(lastValid, __shfl_xor_sync(0xffffffffu, lastValid, step));
+            if (lane == 0) s.kPhys[0][warp] = lastValid;
+            __syncthreads();
+            activeCount = max(max(s.kPhys[0][0], s.kPhys[0][1]), max(s.kPhys[0][2], s.kPhys[0][3]));
+            __syncthreads();
+        } else {
+            __syncthreads();
+        }
+    } else {
+        __syncthreads();
+    }
+
+    const int row0 = warp * 16 + (lane >> 2);
+    const int row1 = row0 + 8;
+    const int col = (lane & 3) * 2;
+    const int hIdx[4] = {col, col + 1, col + 8, col + 9};
+
+    constexpr float kLog2E = 1.44269504088896340736f;
+    const float baseScale = rsqrtf(float(kQkDim)) * kLog2E;
+    float qkHi[4], qkLo[4];
+    float mHead[4], lHead[4];
+    const bool applySink = (!Split || split == 0) && (sink != nullptr);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        qkHi[j] = s.qScaleHi[hIdx[j]] * baseScale;
+        qkLo[j] = s.qScaleLo[hIdx[j]] * baseScale;
+        mHead[j] = applySink ? (sink[h0 + hIdx[j]] * kLog2E) : -INFINITY;
+        lHead[j] = applySink ? 1.0f : 0.0f;
+    }
+
+    float o[2][8] = {};
+
+    const int numTiles = (activeCount + kTile - 1) / kTile;
+    const int tilesPerSplit = Split ? (numTiles + splits - 1) / splits : numTiles;
+    const int tileStart = Split ? split * tilesPerSplit : 0;
+    const int tileEnd = Split ? min(numTiles, tileStart + tilesPerSplit) : numTiles;
+
+    if (tileStart < tileEnd) {
+        const uint8_t *keyBase = reinterpret_cast<const uint8_t *>(r.key);
+        const uint8_t *valBase = reinterpret_cast<const uint8_t *>(r.value);
+        const int vHeadOff = kh * kValDim;
+        const int vR0 = tid >> 3, vC16 = (tid & 7) << 4;
+        const bool vOddSlab = (tid & 4) != 0;
+        int cur = 0;
+        ResolveDecodeTileKeys(r, len, n, tileStart * kTile, s.kPhys[0], s.vPhys[0], tid);
+        __syncthreads();
+        LoadKTileFp8CpAsync(s.k0, s.k1, keyBase, s.kPhys[0], r.keyStride, kh, tid);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+
+        for (int tile = tileStart; tile < tileEnd; ++tile) {
+            const int next = cur ^ 1;
+            const bool hasNext = (tile + 1 < tileEnd);
+
+            // 1. Issue 2-term native FP8 QK WGMMA directly on raw FP8 K in SMEM.
+            float scHi[8] = {}, scLo[8] = {};
+            asm volatile("fence.proxy.async.shared::cta; wgmma.fence.sync.aligned;" ::: "memory");
+            WgmmaFp8_NN(scHi, DescK(s.k0 + 0),  DescK(s.q0_hi + 0));
+            WgmmaFp8_NN(scHi, DescK(s.k0 + 32), DescK(s.q0_hi + 32));
+            WgmmaFp8_NN(scHi, DescK(s.k0 + 64), DescK(s.q0_hi + 64));
+            WgmmaFp8_NN(scHi, DescK(s.k0 + 96), DescK(s.q0_hi + 96));
+            WgmmaFp8_NN(scHi, DescK(s.k1 + 0),  DescK(s.q1_hi + 0));
+            WgmmaFp8_NN(scHi, DescK(s.k1 + 32), DescK(s.q1_hi + 32));
+            WgmmaFp8_NN(scLo, DescK(s.k0 + 0),  DescK(s.q0_lo + 0));
+            WgmmaFp8_NN(scLo, DescK(s.k0 + 32), DescK(s.q0_lo + 32));
+            WgmmaFp8_NN(scLo, DescK(s.k0 + 64), DescK(s.q0_lo + 64));
+            WgmmaFp8_NN(scLo, DescK(s.k0 + 96), DescK(s.q0_lo + 96));
+            WgmmaFp8_NN(scLo, DescK(s.k1 + 0),  DescK(s.q1_lo + 0));
+            WgmmaFp8_NN(scLo, DescK(s.k1 + 32), DescK(s.q1_lo + 32));
+            asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+
+            // 2. Issue V[tile] __ldcg into registers + resolve next tile keys during QK WGMMA (defer V convert).
+            const int nextKey = hasNext ? LoadDecodeKey(r, len, n, (tile + 1) * kTile, tid) : -1;
+            uint4 rawV[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int phys = s.vPhys[cur][vR0 + (q << 4)];
+                rawV[q] = phys >= 0
+                    ? __ldcg(reinterpret_cast<const uint4 *>(valBase + (size_t)phys * valStride + vHeadOff + vC16))
+                    : make_uint4(0, 0, 0, 0);
+            }
+            if (hasNext) {
+                StoreDecodeResolvedKey(r, nextKey, s.kPhys[next], s.vPhys[next], tid);
+            }
+
+            // 3. Wait for QK WGMMA (s.k is now free after wMax sync!).
+            asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+
+            const bool v0 = (s.kPhys[cur][row0] >= 0);
+            const bool v1 = (s.kPhys[cur][row1] >= 0);
+            float sr0[4] = {
+                v0 ? fmaf(scLo[0], qkLo[0], scHi[0] * qkHi[0]) : -INFINITY,
+                v0 ? fmaf(scLo[1], qkLo[1], scHi[1] * qkHi[1]) : -INFINITY,
+                v0 ? fmaf(scLo[4], qkLo[2], scHi[4] * qkHi[2]) : -INFINITY,
+                v0 ? fmaf(scLo[5], qkLo[3], scHi[5] * qkHi[3]) : -INFINITY
+            };
+            float sr1[4] = {
+                v1 ? fmaf(scLo[2], qkLo[0], scHi[2] * qkHi[0]) : -INFINITY,
+                v1 ? fmaf(scLo[3], qkLo[1], scHi[3] * qkHi[1]) : -INFINITY,
+                v1 ? fmaf(scLo[6], qkLo[2], scHi[6] * qkHi[2]) : -INFINITY,
+                v1 ? fmaf(scLo[7], qkLo[3], scHi[7] * qkHi[3]) : -INFINITY
+            };
+
+            float wMax[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float mx = fmaxf(sr0[j], sr1[j]);
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
+                wMax[j] = mx;
+            }
+            if (lane < 4) {
+                s.warpMax[hIdx[0]][warp] = wMax[0];
+                s.warpMax[hIdx[1]][warp] = wMax[1];
+                s.warpMax[hIdx[2]][warp] = wMax[2];
+                s.warpMax[hIdx[3]][warp] = wMax[3];
+            }
+            __syncthreads();
+
+            // 4. Immediately issue next tile K cp.async.cg into s.k (overlapped with softmax + V convert + PV!).
+            if (hasNext) {
+                LoadKTileFp8CpAsync(s.k0, s.k1, keyBase, s.kPhys[next], r.keyStride, kh, tid);
+            }
+
+            float headMax = -INFINITY;
+            if (lane < kHeads) {
+                const float4 vm = *reinterpret_cast<const float4 *>(s.warpMax[lane]);
+                headMax = fmaxf(fmaxf(vm.x, vm.y), fmaxf(vm.z, vm.w));
+            }
+            float alpha[4];
+            float wSum[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int hj = hIdx[j];
+                const float tm = __shfl_sync(0xffffffffu, headMax, hj);
+                const float mOld = mHead[j];
+                const float mNew = fmaxf(mOld, tm);
+                const float mSafe = (mNew == -INFINITY) ? 0.0f : mNew;
+                alpha[j] = exp2f(mOld - mSafe);
+                mHead[j] = mNew;
+                const float p0 = exp2f(sr0[j] - mSafe);
+                const float p1 = exp2f(sr1[j] - mSafe);
+                const bool oddRow = (lane & 4) != 0;
+                const float p0Other = __shfl_xor_sync(0xffffffffu, p0, 4);
+                const float p1Other = __shfl_xor_sync(0xffffffffu, p1, 4);
+                const float a = oddRow ? p1Other : p0;
+                const float b = oddRow ? p1 : p0Other;
+                const int storeRow = oddRow ? (row1 - 1) : row0;
+                *reinterpret_cast<__half2 *>(s.p + Offset16(hj, storeRow)) = __floats2half2_rn(a, b);
+                float sm = p0 + p1;
+                sm += __shfl_xor_sync(0xffffffffu, sm, 4);
+                sm += __shfl_xor_sync(0xffffffffu, sm, 8);
+                sm += __shfl_xor_sync(0xffffffffu, sm, 16);
+                wSum[j] = sm;
+            }
+            if (lane < 4) {
+                s.warpSum[hIdx[0]][warp] = wSum[0];
+                s.warpSum[hIdx[1]][warp] = wSum[1];
+                s.warpSum[hIdx[2]][warp] = wSum[2];
+                s.warpSum[hIdx[3]][warp] = wSum[3];
+            }
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                o[half][0] *= alpha[0]; o[half][2] *= alpha[0];
+                o[half][1] *= alpha[1]; o[half][3] *= alpha[1];
+                o[half][4] *= alpha[2]; o[half][6] *= alpha[2];
+                o[half][5] *= alpha[3]; o[half][7] *= alpha[3];
+            }
+
+            // 5. Convert already-arrived V[tile] registers -> swizzled FP16 SMEM before single sync.
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int vr = vR0 + (q << 4);
+                const uint4 lo = ConvertFp8x8ToFp16(make_uint2(rawV[q].x, rawV[q].y));
+                const uint4 hi = ConvertFp8x8ToFp16(make_uint2(rawV[q].z, rawV[q].w));
+                *reinterpret_cast<uint4 *>(s.v + Offset64(vr, vC16 + (vOddSlab ? 8 : 0))) = vOddSlab ? hi : lo;
+                *reinterpret_cast<uint4 *>(s.v + Offset64(vr, vC16 + (vOddSlab ? 0 : 8))) = vOddSlab ? lo : hi;
+            }
+            __syncthreads();
+
+            float headSum = 0.0f;
+            if (lane < kHeads) {
+                const float4 vs = *reinterpret_cast<const float4 *>(s.warpSum[lane]);
+                headSum = (vs.x + vs.y) + (vs.z + vs.w);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float tileSum = __shfl_sync(0xffffffffu, headSum, hIdx[j]);
+                lHead[j] = lHead[j] * alpha[j] + tileSum;
+            }
+
+            // 6. Issue PV WGMMA: O^T[128][16] += V^T[128][64] * P^T[64][16].
+            asm volatile("fence.proxy.async.shared::cta; wgmma.fence.sync.aligned;" ::: "memory");
+#pragma unroll
+            for (int k = 0; k < kTile; k += 16) {
+                const unsigned long long bp = DescK(s.p + k);
+                Wgmma16_TN<true>(o[0], DescMN(s.v + k * 64), bp);
+                Wgmma16_TN<true>(o[1], DescMN(s.v + 4096 + k * 64), bp);
+            }
+            asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+            asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+            if (hasNext) asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            cur = next;
+        }
+    }
+
+    if constexpr (!Split) {
+        const float inv[4] = {
+            lHead[0] > 0.0f ? 1.0f / lHead[0] : 0.0f,
+            lHead[1] > 0.0f ? 1.0f / lHead[1] : 0.0f,
+            lHead[2] > 0.0f ? 1.0f / lHead[2] : 0.0f,
+            lHead[3] > 0.0f ? 1.0f / lHead[3] : 0.0f,
+        };
+        BF *outBase = output + ((size_t)row * heads + h0) * kValDim;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int d0 = half * 64 + row0;
+            const int d1 = half * 64 + row1;
+            outBase[hIdx[0] * kValDim + d0] = __float2bfloat16_rn(o[half][0] * inv[0]);
+            outBase[hIdx[1] * kValDim + d0] = __float2bfloat16_rn(o[half][1] * inv[1]);
+            outBase[hIdx[0] * kValDim + d1] = __float2bfloat16_rn(o[half][2] * inv[0]);
+            outBase[hIdx[1] * kValDim + d1] = __float2bfloat16_rn(o[half][3] * inv[1]);
+            outBase[hIdx[2] * kValDim + d0] = __float2bfloat16_rn(o[half][4] * inv[2]);
+            outBase[hIdx[3] * kValDim + d0] = __float2bfloat16_rn(o[half][5] * inv[3]);
+            outBase[hIdx[2] * kValDim + d1] = __float2bfloat16_rn(o[half][6] * inv[2]);
+            outBase[hIdx[3] * kValDim + d1] = __float2bfloat16_rn(o[half][7] * inv[3]);
+        }
+    } else {
+        auto pHead = [&](int hj) {
+            return partial + (((size_t)row * heads + h0 + hj) * splits + split) * 130;
+        };
+        float *p0 = pHead(hIdx[0]), *p1 = pHead(hIdx[1]), *p2 = pHead(hIdx[2]), *p3 = pHead(hIdx[3]);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int d0 = half * 64 + row0;
+            const int d1 = half * 64 + row1;
+            p0[d0] = o[half][0]; p1[d0] = o[half][1];
+            p0[d1] = o[half][2]; p1[d1] = o[half][3];
+            p2[d0] = o[half][4]; p3[d0] = o[half][5];
+            p2[d1] = o[half][6]; p3[d1] = o[half][7];
+        }
+        if (warp == 0 && lane < 4) {
+            p0[128] = mHead[0]; p0[129] = lHead[0];
+            p1[128] = mHead[1]; p1[129] = lHead[1];
+            p2[128] = mHead[2]; p2[129] = lHead[2];
+            p3[128] = mHead[3]; p3[129] = lHead[3];
+        }
+    }
+#endif
+}
+
+__global__ __launch_bounds__(128) void FlashDecodeReduceKernel(
+        const float *__restrict__ partial, BF *__restrict__ output,
+        int heads, int splits) {
+    const int row = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x;
+    const float *base = partial + ((size_t)row * heads + h) * splits * 130;
+    float mMax = -INFINITY;
+    float ms[16], ls[16];
+    for (int s = 0; s < splits; ++s) {
+        ms[s] = base[s * 130 + 128];
+        ls[s] = base[s * 130 + 129];
+        if (ls[s] > 0.0f) mMax = fmaxf(mMax, ms[s]);
+    }
+    float totalL = 0.0f;
+    float acc = 0.0f;
+    if (mMax > -INFINITY) {
+        for (int s = 0; s < splits; ++s) {
+            if (ls[s] > 0.0f) {
+                const float w = exp2f(ms[s] - mMax);
+                totalL += ls[s] * w;
+                acc = fmaf(base[s * 130 + d], w, acc);
+            }
+        }
+    }
+    output[((size_t)row * heads + h) * 128 + d] =
+        __float2bfloat16_rn(totalL > 0.0f ? acc / totalL : 0.0f);
+}
+
+inline bool PrepareDecodeKernels() {
+    static thread_local std::unordered_set<int> ready;
+    const int dev = FastllmCudaGetDevice();
+    if (ready.count(dev)) return true;
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+    if (cudaFuncSetAttribute(FlashDecodeFp8Kernel<false>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(SmemDecodeExactFp8)) != cudaSuccess ||
+        cudaFuncSetAttribute(FlashDecodeFp8Kernel<true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(SmemDecodeExactFp8)) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    ready.insert(dev);
+    return true;
+}
+
+} // namespace detail
+
+inline bool PrepareFlashDecode() {
+    if (FastllmCudaRuntimeArch() != 90) return false;
+    return detail::PrepareDecodeKernels();
+}
+
+inline int FlashDecodeSplits(int numRows, int heads) {
+    const int groups = heads / detail::kHeads;
+    if (numRows * groups >= 156) return 1;
+    int splits = 1;
+    while (splits < 16 && numRows * groups * splits < 234) splits *= 2;
+    return splits;
+}
+
+inline bool LaunchFlashDecodeFp8(const BF *query, const float *sink,
+                                 const FastllmNaiveDSARow *rows, int numRows,
+                                 int heads, int kvHeads, BF *output,
+                                 float *splitScratch, int splits) {
+    if (numRows <= 0 || heads <= 0 || kvHeads <= 0 || (heads / kvHeads) % detail::kHeads != 0 ||
+        FastllmCudaRuntimeArch() != 90) return false;
+    if (splits > 1 && (!splitScratch || splits > 16)) return false;
+    if (!detail::PrepareDecodeKernels()) return false;
+    constexpr size_t smem = sizeof(detail::SmemDecodeExactFp8);
+    const int headGroups = heads / detail::kHeads;
+    for (int first = 0; first < numRows; first += kDecodeBatchLimit) {
+        const int count = std::min(kDecodeBatchLimit, numRows - first);
+        DecodeBatch batch{};
+        std::copy_n(rows + first, count, batch.rows);
+        const BF *qPtr = query + (size_t)first * heads * detail::kQkDim;
+        BF *oPtr = output + (size_t)first * heads * detail::kValDim;
+        if (splits <= 1) {
+            detail::FlashDecodeFp8Kernel<false><<<dim3(headGroups, count), detail::kThreads, smem, cudaStreamPerThread>>>(
+                qPtr, batch, sink, oPtr, nullptr, heads, kvHeads, 1);
+        } else {
+            detail::FlashDecodeFp8Kernel<true><<<dim3(headGroups, count, splits), detail::kThreads, smem, cudaStreamPerThread>>>(
+                qPtr, batch, sink, oPtr, splitScratch, heads, kvHeads, splits);
+            detail::FlashDecodeReduceKernel<<<dim3(count, heads), 128, 0, cudaStreamPerThread>>>(
+                splitScratch, oPtr, heads, splits);
+        }
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return true;
 }
 
 } // namespace naive_dsa_sm90

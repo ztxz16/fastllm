@@ -252,12 +252,27 @@ void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdat
             (cache.pageIndex.size() - update.first) * sizeof(int));
         return;
     }
+    struct PinnedIntBuffer {
+        int *ptr = nullptr;
+        size_t cap = 0;
+        ~PinnedIntBuffer() { FastllmCudaHostFreeSafe(ptr); }
+        int *Ensure(size_t count) {
+            if (count > cap) {
+                size_t next = std::max<size_t>(count, std::max<size_t>(cap * 2, 1024));
+                int *fresh = static_cast<int *>(FastllmCudaHostMalloc(next * sizeof(int)));
+                FastllmCudaHostFree(ptr);
+                ptr = fresh;
+                cap = next;
+            }
+            return ptr;
+        }
+    };
     struct Staging {
         Data device{INT32};
-        int *pinnedHost = nullptr;
-        size_t pinnedCapacity = 0;
+        PinnedIntBuffer host;
         void *h2dDone = nullptr;
         bool pendingH2D = false;
+        ~Staging() { if (h2dDone) FastllmCudaEventDestroy(h2dDone); }
         std::vector<void *> dst;
         std::vector<const void *> src;
         std::vector<size_t> sizes;
@@ -268,17 +283,24 @@ void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdat
     size_t count = 0;
     for (const auto &update : pendingPageTables) count += update.cache->pageIndex.size() - update.first;
     if (!count) return;
+    const int prevDevice = FastllmCudaGetDevice();
+    if (prevDevice != device) FastllmCudaSetDevice(device);
+    // Asynchronous callers consume the updated tables on their current stream.
+    void *stream = sync ? FastllmCudaAcquireLowPriorityStream(device) : nullptr;
+    struct ReleaseGuard {
+        int device, prevDevice;
+        void *stream;
+        ~ReleaseGuard() {
+            FastllmCudaReleaseLowPriorityStream(device, stream);
+            if (prevDevice != device) FastllmCudaSetDevice(prevDevice);
+        }
+    } release{device, prevDevice, stream};
     if (staging.pendingH2D && staging.h2dDone) {
         FastllmCudaEventSynchronize(staging.h2dDone);
         staging.pendingH2D = false;
     }
-    if (count > staging.pinnedCapacity) {
-        const size_t nextCap = std::max(count, std::max<size_t>(4096, staging.pinnedCapacity * 2));
-        if (staging.pinnedHost) FastllmCudaHostFree(staging.pinnedHost);
-        staging.pinnedHost = static_cast<int *>(FastllmCudaHostMalloc(nextCap * sizeof(int)));
-        staging.pinnedCapacity = nextCap;
-    }
-    if (!staging.h2dDone) staging.h2dDone = FastllmCudaEventCreate();
+    int *hostPtr = staging.host.Ensure(count);
+    if (!sync && !staging.h2dDone) staging.h2dDone = FastllmCudaEventCreate();
     staging.device.Resize({(int)count});
     staging.device.ToDevice(DataDevice::CUDA, {device}, false);
     staging.device.Allocate(false);
@@ -288,28 +310,37 @@ void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdat
         Data &cache = *update.cache;
         const size_t size = cache.pageIndex.size() - update.first;
         if (!size) continue;
-        std::copy_n(cache.pageIndex.data() + update.first, size, staging.pinnedHost + offset);
+        std::copy_n(cache.pageIndex.data() + update.first, size, hostPtr + offset);
         staging.dst.push_back((int *)cache.cudaData + update.first);
         staging.src.push_back((int *)staging.device.cudaData + offset);
         staging.sizes.push_back(size * sizeof(int));
         offset += size;
     }
     try {
-        FastllmCudaCopyFromHostToDeviceAsync(staging.device.cudaData, staging.pinnedHost,
-            count * sizeof(int), cudaStreamPerThread);
-        FastllmCudaEventRecordCurrentThread(staging.h2dDone);
-        staging.pendingH2D = true;
-        AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
-            staging.dst.data(), staging.src.data(), staging.sizes.data(), staging.dst.size()),
-            "Naive page table upload failed.");
+        if (stream) {
+            FastllmCudaCopyFromPinnedHostToDeviceAsync(staging.device.cudaData, hostPtr,
+                count * sizeof(int), stream);
+            AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsync(
+                staging.dst.data(), staging.src.data(), staging.sizes.data(), staging.dst.size(), stream),
+                "Naive page table upload failed.");
+        } else {
+            FastllmCudaCopyFromPinnedHostToDeviceAsync(staging.device.cudaData, hostPtr,
+                count * sizeof(int), cudaStreamPerThread);
+            AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                staging.dst.data(), staging.src.data(), staging.sizes.data(), staging.dst.size()),
+                "Naive page table upload failed.");
+        }
     } catch (...) {
-        FastllmCudaSyncCurrentThreadStream();
-        staging.pendingH2D = false;
+        if (stream) FastllmCudaStreamSynchronize(stream);
+        else FastllmCudaSyncCurrentThreadStream();
         throw;
     }
     if (sync) {
-        FastllmCudaSyncCurrentThreadStream();
-        staging.pendingH2D = false;
+        if (stream) FastllmCudaStreamSynchronize(stream);
+        else FastllmCudaSyncCurrentThreadStream();
+    } else {
+        FastllmCudaEventRecordCurrentThread(staging.h2dDone);
+        staging.pendingH2D = true;
     }
 #endif
 }
@@ -1921,6 +1952,9 @@ Data NaiveN05FlashModel::RunTarget(
             preparedO = activationFor(localWeight(ap + "o_proj.weight"), length);
         std::vector<FastllmNaivePrefillAttentionItem> prefillAttention;
         std::vector<FastllmNaiveStagedSwa> stagedSwa;
+        const bool batchSwa = slidingLayers[layer] && batch && batch->Size() > 1 && !verifying;
+        const Data &layerNorm = normed;
+        size_t swaScratchBytesUsed = 0;
         bool pairedPrefill = false;
         int attendPhase = 0;
         const bool rankRopePrepared = tensorParallel && batch && mergedQkv && !decodeWorkspace &&
@@ -2355,14 +2389,31 @@ Data NaiveN05FlashModel::RunTarget(
                         !FastllmCudaTryNaiveIndexerAttention({&q, &attentionKey, &attentionValue,
                             selected, &attn, localPast}, sink, cfg.heads, cfg.kvHeads,
                             cfg.headDim, cfg.valueDim, prefillScores ? *prefillScores : normed)) {
-                        // SWA has no Indexer projections. Its input norm is dead
-                        // until the post-attention RMSNorm overwrites this slice.
+                        const bool deferSwa = batchSwa && q.isFake && attn.isFake && normed.isFake;
+                        const Data *scratch = slidingLayers[layer] ? &normed : prefillScores;
+                        Data slice;
+                        if (deferSwa && FastllmCudaRuntimeArch() == 90) {
+                            // SWA has finished reading the layer norm. Reserve disjoint
+                            // slices until all staged K/V reads have been consumed.
+                            scratch = nullptr;
+                            if (layerNorm.dataType == BFLOAT16 && length >= 32 &&
+                                attentionKey.dataType == FP8_E4M3 && attentionValue.dataType == FP8_E4M3 &&
+                                localPast >= 0 && int64_t(localPast) + length <= attentionKey.dims[1]) {
+                                const size_t rows = size_t(length) + std::min(localPast, window - 1);
+                                const size_t bytes = rows * (size_t(attentionKey.dims[2]) + attentionValue.dims[2]) * sizeof(uint16_t);
+                                const size_t aligned = (bytes + 15) & ~size_t(15);
+                                if (aligned <= (size_t(256) << 20) && aligned <= layerNorm.GetBytes() - swaScratchBytesUsed) {
+                                    slice.FakeFrom(layerNorm, swaScratchBytesUsed);
+                                    slice.Resize({1, int(aligned / sizeof(uint16_t))});
+                                    scratch = &slice;
+                                    swaScratchBytesUsed += aligned;
+                                }
+                            }
+                        }
                         FastllmCudaNaivePrefillAttention(q, attentionKey, attentionValue, *selected, sink,
                             cfg.heads, cfg.kvHeads, cfg.headDim, cfg.valueDim,
                             localPast, slidingLayers[layer] ? window : 0, attn, true,
-                            slidingLayers[layer] ? &normed : prefillScores,
-                            batch && batch->Size() > 1 && !verifying && q.isFake && attn.isFake && normed.isFake
-                                ? &stagedSwa : nullptr,
+                            scratch, deferSwa ? &stagedSwa : nullptr,
                             FastllmMxfp8PrefillOutput::ForRows(preparedO, firstRow, length, packedPrefillRows));
                     }
                 }
@@ -3589,6 +3640,10 @@ void NaiveN05FlashModel::WarmUp() {
     // Bootstrap workspaces may use FP8. Permanent pages, Indexer sidecars
     // and serving graphs must all see the requested physical storage type.
     kvCacheDataType = requestedKV;
+    // Ragged prefill warmup may leave large idle allocator blocks. Return only
+    // those blocks before KV sizing; graph-pinned and busy workspaces stay.
+    if (draftEnabled && (prefillBatchPolicy.targetTokens > 0 || pdPrefillOnly))
+        FastllmCudaReleaseIdleCachedBuffers();
     if (attentionDP > 1) {
         PrepareAttentionParallelSampling();
         if (kvMemConfig.enabled) InitSparseKv();
@@ -3600,10 +3655,6 @@ void NaiveN05FlashModel::WarmUp() {
         return;
     }
     AssertInFastLLM(!adaptiveDraft, "Adaptive DSpark requires attention DP.");
-    // Ragged prefill warmup may leave large idle allocator blocks. Return only
-    // those blocks before KVMem sizing; graph-pinned and busy workspaces stay.
-    if (draftEnabled && prefillBatchPolicy.targetTokens > 0)
-        FastllmCudaReleaseIdleCachedBuffers();
     if (kvMemConfig.enabled) {
         InitSparseKv();
         if (draftEnabled) {

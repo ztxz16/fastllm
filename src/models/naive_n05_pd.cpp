@@ -78,13 +78,33 @@ struct StateCopies {
         else { dst.push_back(to); src.push_back(from); bytes.push_back(n); }
     }
     void Submit() {
-        const bool copied = FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
-            dst.data(), src.data(), bytes.data(), bytes.size());
-        const bool strided = FastllmCudaBatchCopy2DAsyncCurrentThread(dst2.data(), src2.data(), dp.data(), sp.data(),
-            widths.data(), heights.data(), widths.size());
+        const int device = FastllmCudaGetDevice();
+        void *stream = FastllmCudaAcquireLowPriorityStream(device);
+        struct ReleaseStream {
+            int device;
+            void *stream;
+            ~ReleaseStream() { FastllmCudaReleaseLowPriorityStream(device, stream); }
+        } release{device, stream};
+        // The owner can still have KV writes or peer copies pending on its compute stream.
+        // Order the transfer after those writes before publishing or recycling any buffer.
+        if (stream) {
+            std::unique_ptr<void, decltype(&FastllmCudaEventDestroy)> ready(
+                FastllmCudaEventCreate(), FastllmCudaEventDestroy);
+            FastllmCudaEventRecordCurrentThread(ready.get());
+            FastllmCudaStreamWaitEvent(stream, ready.get());
+        }
+        const bool copied = stream
+            ? FastllmCudaBatchCopyFromDeviceToDeviceDmaAsync(dst.data(), src.data(), bytes.data(), bytes.size(), stream)
+            : FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(dst.data(), src.data(), bytes.data(), bytes.size());
+        const bool strided = stream
+            ? FastllmCudaBatchCopy2DAsync(dst2.data(), src2.data(), dp.data(), sp.data(),
+                  widths.data(), heights.data(), widths.size(), stream)
+            : FastllmCudaBatchCopy2DAsyncCurrentThread(dst2.data(), src2.data(), dp.data(), sp.data(),
+                  widths.data(), heights.data(), widths.size());
         // Even an unsuccessful partial submission must finish before borrowed
         // transport buffers can be released.
-        FastllmCudaSyncCurrentThreadStream();
+        if (stream) FastllmCudaStreamSynchronize(stream);
+        else FastllmCudaSyncCurrentThreadStream();
         CheckPD(copied && strided && !FastllmCudaGetThreadError(), "state copy failed");
     }
 };
@@ -603,8 +623,10 @@ struct NaiveN05FlashModel::GpuPDReceive : PDReceiveState {
         for (const auto &copy : draftCopies) {
             const auto &to = copy.first, &from = copy.second;
             if (to.Device() == from.Device()) copies.Add(to.MutableData(), from.Data(), from.Size());
-            else if (ok) ok = FastllmCudaMemcpyPeerAsyncCurrentThread(
-                to.Device(), to.MutableData(), from.Device(), from.Data(), from.Size());
+            else if (ok) {
+                ok = FastllmCudaMemcpyPeerAsyncCurrentThread(
+                    to.Device(), to.MutableData(), from.Device(), from.Data(), from.Size());
+            }
         }
         copies.Submit();
         CheckPD(ok, "draft prefix transfer failed");
@@ -871,9 +893,10 @@ std::function<fastkv::Message()> NaiveN05FlashModel::PreparePDExport(ResponseCon
                 plan->draft = draftContexts.at(&context.pastKeyValues);
             }
             CheckPD(bool(plan->draft), "missing draft export state");
-            // Draft projection joins its owner stream on the projection device.
-            if (tpDevices.front() != devices.front() && !plan->draft->prefixHidden.dims.empty()) {
-                FastllmCudaSetDevice(tpDevices.front());
+            // Fence the device that owns prefixHidden if it differs from the request owner.
+            if (!plan->draft->prefixHidden.dims.empty() && !plan->draft->prefixHidden.dataDeviceIds.empty() &&
+                plan->draft->prefixHidden.dataDeviceIds.front() != devices.front()) {
+                FastllmCudaSetDevice(plan->draft->prefixHidden.dataDeviceIds.front());
                 FastllmCudaSyncCurrentThreadStream();
                 CheckPD(!FastllmCudaGetThreadError(), "draft producer stream failed");
             }

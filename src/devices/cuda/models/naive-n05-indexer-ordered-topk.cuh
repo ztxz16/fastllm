@@ -848,7 +848,7 @@ void OrderedTopKMultiCutoff(const __grid_constant__ BatchT batch, int maxSplits)
 }
 
 template <class BatchT>
-__global__ __launch_bounds__(Threads)
+__global__ __launch_bounds__(Threads, 6)
 void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits) {
     const Row row = TopKRow(batch, blockIdx.y);
     const int n = row.Count();
@@ -886,18 +886,20 @@ void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits
         const int p1 = p0 + 128;
         const uint4 v0 = full ? *reinterpret_cast<const uint4 *>(row.scores + p0) : LoadFour(row.scores, p0, end, aligned);
         const uint4 v1 = full ? *reinterpret_cast<const uint4 *>(row.scores + p1) : LoadFour(row.scores, p1, end, aligned);
+        // Fast-path: skip empty 2048-element tiles BEFORE running 10x warp shuffles & bitpacking!
+        const unsigned mx = max(max(max(v0.x, v0.y), max(v0.z, v0.w)),
+                                max(max(v1.x, v1.y), max(v1.z, v1.w)));
+        if (!__syncthreads_or(mx >= low)) return;
+
         const unsigned k0[4] = {v0.x, v0.y, v0.z, v0.w};
         const unsigned k1[4] = {v1.x, v1.y, v1.z, v1.w};
         unsigned c0 = 0, c1 = 0;
-        bool take0[4], above0[4], take1[4], above1[4];
+        if (mx >= low) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            take0[j] = (full || p0 + j < end) && k0[j] >= low;
-            above0[j] = take0[j] && k0[j] > last;
-            c0 += above0[j] ? 1u << 16 : unsigned(take0[j]);
-            take1[j] = (full || p1 + j < end) && k1[j] >= low;
-            above1[j] = take1[j] && k1[j] > last;
-            c1 += above1[j] ? 1u << 16 : unsigned(take1[j]);
+            for (int j = 0; j < 4; ++j) {
+                if ((full || p0 + j < end) && k0[j] >= low) c0 += (k0[j] > last) ? (1u << 16) : 1u;
+                if ((full || p1 + j < end) && k1[j] >= low) c1 += (k1[j] > last) ? (1u << 16) : 1u;
+            }
         }
         unsigned s0 = c0, s1 = c1;
 #pragma unroll
@@ -908,7 +910,6 @@ void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits
         }
         const unsigned tot0 = __shfl_sync(0xffffffffu, s0, 31);
         const unsigned warpTot = tot0 + __shfl_sync(0xffffffffu, s1, 31);
-        if (!__syncthreads_or(warpTot)) return;
         if (lane == 31) sWarpTot[w] = warpTot;
         __syncthreads();
         unsigned warpBase = offset;
@@ -920,21 +921,31 @@ void OrderedTopKMultiCompact(const __grid_constant__ BatchT batch, int maxSplits
             tileTotal += wt;
         }
         offset += tileTotal;
-        unsigned cur0 = warpBase + (s0 - c0);
+        if (c0) {
+            unsigned cur0 = warpBase + (s0 - c0);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) if (take0[j]) {
-            const int dest = above0[j] ? (aBase + int(cur0 >> 16)) : (kTopK + bBase + int(cur0 & 0xffffu));
-            gCand.keys[dest] = k0[j] - (above0[j] ? last + 1 : low);
-            gCand.positions[dest] = p0 + j;
-            cur0 += above0[j] ? 1u << 16 : 1u;
+            for (int j = 0; j < 4; ++j) {
+                if ((full || p0 + j < end) && k0[j] >= low) {
+                    const bool ab = k0[j] > last;
+                    const int dest = ab ? (aBase + int(cur0 >> 16)) : (kTopK + bBase + int(cur0 & 0xffffu));
+                    gCand.keys[dest] = k0[j] - (ab ? last + 1 : low);
+                    gCand.positions[dest] = p0 + j;
+                    cur0 += ab ? (1u << 16) : 1u;
+                }
+            }
         }
-        unsigned cur1 = warpBase + tot0 + (s1 - c1);
+        if (c1) {
+            unsigned cur1 = warpBase + tot0 + (s1 - c1);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) if (take1[j]) {
-            const int dest = above1[j] ? (aBase + int(cur1 >> 16)) : (kTopK + bBase + int(cur1 & 0xffffu));
-            gCand.keys[dest] = k1[j] - (above1[j] ? last + 1 : low);
-            gCand.positions[dest] = p1 + j;
-            cur1 += above1[j] ? 1u << 16 : 1u;
+            for (int j = 0; j < 4; ++j) {
+                if ((full || p1 + j < end) && k1[j] >= low) {
+                    const bool ab = k1[j] > last;
+                    const int dest = ab ? (aBase + int(cur1 >> 16)) : (kTopK + bBase + int(cur1 & 0xffffu));
+                    gCand.keys[dest] = k1[j] - (ab ? last + 1 : low);
+                    gCand.positions[dest] = p1 + j;
+                    cur1 += ab ? (1u << 16) : 1u;
+                }
+            }
         }
     };
     for (int tile = begin; tile < alignedEnd; tile += tileSize) {
@@ -989,5 +1000,314 @@ void OrderedTopKMultiSort(const __grid_constant__ BatchT batch) {
     int *output = row.indices + higher;
     WriteSortedRun(candidates, kTopK, boundary, keep, bits, sort, output);
     for (int i = top + t; i < kTopK; i += Threads) row.indices[i] = -1;
+}
+
+// 16-split uint16_t Multi-CTA exact ordered TopK + 512-thread Cutoff + 2-CTA parallel
+// direct-L2 RadixSort (sorts higher and boundary runs simultaneously without SMEM candidate copy).
+// Valid up to kMaxKeys16 = 16 * 65532 = 1,048,512 keys (chunk <= 65532 < 65535 -> zero uint16 overflow).
+constexpr int kMaxSplits16 = 16;
+constexpr int kMaxKeys16 = kMaxSplits16 * 65532;
+constexpr int kHist16U32Stride = Buckets / 2; // 1024 uint32_t = 2048 uint16_t
+constexpr int kMeta16Base = kMaxSplits16 * kHist16U32Stride; // 16384
+constexpr int kMeta16SplitMax = 0;    // [0..15]
+constexpr int kMeta16AboveBase = 16;  // [16..31]
+constexpr int kMeta16AboveCount = 32; // [32..47]
+constexpr int kMeta16Cutoff = 48;
+constexpr int kMeta16Higher = 49;
+constexpr int kMeta16Boundary = 50;
+constexpr int kMeta16Maximum = 51;
+constexpr int kMeta16Words = kMeta16Maximum + 1;
+static_assert(kMeta16Base + kMeta16Words <= int(sizeof(naive_topk::Workspace::partials) / sizeof(int)),
+              "16-split OrderedTopK metadata must fit in Workspace::partials");
+static_assert(2 * kMaxSplits16 <= int(sizeof(naive_topk::Workspace::ties) / sizeof(int)),
+              "16-split OrderedTopK boundary offsets must fit in Workspace::ties");
+
+__device__ __forceinline__ int ActiveSplits16(int n, int maxSplits) {
+    if (n <= kSingleCtaMax) return 1;
+    return max(1, min(maxSplits, (n + 4095) >> 12));
+}
+
+template <class BatchT>
+__global__ __launch_bounds__(Threads, 4)
+void OrderedTopKMultiHist16(const __grid_constant__ BatchT batch, int maxSplits) {
+    const Row row = TopKRow(batch, blockIdx.y);
+    const int n = row.Count();
+    if (n <= kSingleCtaMax || n > kMaxKeys16) return;
+    const int activeSplits = ActiveSplits16(n, maxSplits);
+    const int split = blockIdx.x;
+    if (split >= activeSplits) return;
+    const int t = threadIdx.x;
+
+    __shared__ unsigned hist[Buckets];
+    __shared__ unsigned maximum;
+    if (!t) maximum = 0;
+    for (int i = t; i < Buckets; i += Threads) hist[i] = 0;
+    __syncthreads();
+
+    int begin, end;
+    SplitRange(n, activeSplits, split, begin, end);
+    const unsigned localMax = HistogramRange(row, begin, end, hist);
+    if (!(t & 31)) atomicMax(&maximum, localMax);
+    __syncthreads();
+
+    auto *dst32 = reinterpret_cast<unsigned *>(row.workspace->partials + split * kHist16U32Stride);
+#pragma unroll
+    for (int i = t; i < kHist16U32Stride; i += Threads) {
+        dst32[i] = (hist[2 * i] & 0xffffu) | (hist[2 * i + 1] << 16);
+    }
+    if (!t) row.workspace->partials[kMeta16Base + kMeta16SplitMax + split] = static_cast<int>(maximum);
+}
+
+template <class BatchT>
+__global__ __launch_bounds__(512)
+void OrderedTopKMultiCutoff16(const __grid_constant__ BatchT batch, int maxSplits) {
+    constexpr int CT = 512;
+    const Row row = TopKRow(batch, blockIdx.x);
+    const int n = row.Count();
+    if (n <= kSingleCtaMax || n > kMaxKeys16) return;
+    const int activeSplits = ActiveSplits16(n, maxSplits);
+    const int t = threadIdx.x;
+    const int top = min(n, kTopK);
+    constexpr int Items = Buckets / CT; // 4
+    using Scan = cub::BlockScan<unsigned, CT>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ unsigned hist[Buckets];
+    __shared__ int sCutoff, sBoundary;
+    __shared__ int sAbove[kMaxSplits16], sBound[kMaxSplits16];
+
+    const auto *p32 = reinterpret_cast<const unsigned *>(row.workspace->partials);
+    const auto *p2 = reinterpret_cast<const uint2 *>(row.workspace->partials);
+    constexpr int kU2Stride = Buckets / 4; // 512
+    unsigned s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (int s = 0; s < activeSplits; ++s) {
+        const uint2 v = p2[s * kU2Stride + t];
+        s0 += v.x & 0xffffu;
+        s1 += v.x >> 16;
+        s2 += v.y & 0xffffu;
+        s3 += v.y >> 16;
+    }
+    hist[4 * t + 0] = s0;
+    hist[4 * t + 1] = s1;
+    hist[4 * t + 2] = s2;
+    hist[4 * t + 3] = s3;
+    __syncthreads();
+
+    unsigned counts[Items], before[Items];
+#pragma unroll
+    for (int j = 0; j < Items; ++j) counts[j] = hist[Buckets - 1 - (t * Items + j)];
+    Scan(scan).ExclusiveSum(counts, before);
+
+    auto *meta = row.workspace->partials + kMeta16Base;
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        if (before[j] < unsigned(top) && before[j] + counts[j] >= unsigned(top)) {
+            const int cut = Buckets - 1 - (t * Items + j);
+            sCutoff = cut;
+            sBoundary = int(counts[j]);
+            meta[kMeta16Cutoff] = cut;
+            meta[kMeta16Higher] = int(before[j]);
+            meta[kMeta16Boundary] = int(counts[j]);
+        }
+    }
+    if (t < 32) {
+        unsigned m = t < activeSplits ? static_cast<unsigned>(meta[kMeta16SplitMax + t]) : 0u;
+        m = naive_topk::WarpMax(m);
+        if (!t) meta[kMeta16Maximum] = static_cast<int>(m);
+    }
+    __syncthreads();
+
+    if (sBoundary <= kTopK) {
+        const int w = t >> 5, lane = t & 31;
+        const int cut = sCutoff;
+        if (w < activeSplits) {
+            const unsigned *pw32 = p32 + w * kHist16U32Stride;
+            const uint16_t *p16 = reinterpret_cast<const uint16_t *>(pw32);
+            unsigned localAbove = 0;
+            const int start = cut + 1;
+            if ((start & 1) && lane == 0) localAbove += p16[start];
+            const int pStart = (start + 1) >> 1;
+            for (int p = pStart + lane; p < kHist16U32Stride; p += 32) {
+                const unsigned v = pw32[p];
+                localAbove += (v & 0xffffu) + (v >> 16);
+            }
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) localAbove += __shfl_down_sync(0xffffffffu, localAbove, d);
+            if (!lane) {
+                sAbove[w] = int(localAbove);
+                sBound[w] = int(p16[cut]);
+            }
+        }
+        __syncthreads();
+        if (t < 32) {
+            const int a = t < activeSplits ? sAbove[t] : 0;
+            const int b = t < activeSplits ? sBound[t] : 0;
+            int ap = a, bp = b;
+#pragma unroll
+            for (int d = 1; d < kMaxSplits16; d <<= 1) {
+                const int ua = __shfl_up_sync(0xffffffffu, ap, d);
+                const int ub = __shfl_up_sync(0xffffffffu, bp, d);
+                if (t >= d) { ap += ua; bp += ub; }
+            }
+            if (t < activeSplits) {
+                meta[kMeta16AboveBase + t] = ap - a;
+                meta[kMeta16AboveCount + t] = a;
+                row.workspace->ties[t] = bp - b;
+                row.workspace->ties[kMaxSplits16 + t] = b;
+            }
+        }
+    }
+}
+
+template <class BatchT>
+__global__ __launch_bounds__(Threads, 6)
+void OrderedTopKMultiCompact16(const __grid_constant__ BatchT batch, int maxSplits) {
+    const Row row = TopKRow(batch, blockIdx.y);
+    const int n = row.Count();
+    if (n <= kSingleCtaMax || n > kMaxKeys16) return;
+    const int activeSplits = ActiveSplits16(n, maxSplits);
+    const int split = blockIdx.x;
+    if (split >= activeSplits) return;
+    const auto *meta = row.workspace->partials + kMeta16Base;
+    const int boundary = meta[kMeta16Boundary];
+    if (boundary > kTopK) return;
+    const int myAbove = meta[kMeta16AboveCount + split];
+    const int myBound = row.workspace->ties[kMaxSplits16 + split];
+    if ((myAbove | myBound) == 0) return;
+
+    const int cutoff = meta[kMeta16Cutoff];
+    const int aBase = meta[kMeta16AboveBase + split];
+    const int bBase = row.workspace->ties[split];
+    const unsigned target = (unsigned(myAbove) << 16) | unsigned(myBound);
+
+    const int t = threadIdx.x, w = t >> 5, lane = t & 31;
+    __shared__ unsigned sWarpTot[Threads / 32];
+
+    int begin, end;
+    SplitRange(n, activeSplits, split, begin, end);
+    const bool aligned = (reinterpret_cast<uintptr_t>(row.scores) & 15) == 0;
+    const unsigned low = LowerBound(cutoff);
+    const unsigned last = cutoff == Buckets - 1 ? ~0u : LowerBound(cutoff + 1) - 1;
+    auto &gCand = row.workspace->candidates;
+
+    unsigned offset = 0;
+    constexpr int tileSize = Threads * 8;
+    const int alignedEnd = aligned ? begin + (end - begin) / tileSize * tileSize : begin;
+    auto compactTile = [&](int tile, auto full) {
+        const int p0 = tile + (w << 8) + (lane << 2);
+        const int p1 = p0 + 128;
+        const uint4 v0 = full ? *reinterpret_cast<const uint4 *>(row.scores + p0) : LoadFour(row.scores, p0, end, aligned);
+        const uint4 v1 = full ? *reinterpret_cast<const uint4 *>(row.scores + p1) : LoadFour(row.scores, p1, end, aligned);
+        const unsigned mx = max(max(max(v0.x, v0.y), max(v0.z, v0.w)),
+                                max(max(v1.x, v1.y), max(v1.z, v1.w)));
+        if (!__syncthreads_or(mx >= low)) return;
+
+        const unsigned k0[4] = {v0.x, v0.y, v0.z, v0.w};
+        const unsigned k1[4] = {v1.x, v1.y, v1.z, v1.w};
+        unsigned c0 = 0, c1 = 0;
+        if (mx >= low) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if ((full || p0 + j < end) && k0[j] >= low) c0 += (k0[j] > last) ? (1u << 16) : 1u;
+                if ((full || p1 + j < end) && k1[j] >= low) c1 += (k1[j] > last) ? (1u << 16) : 1u;
+            }
+        }
+        unsigned s0 = c0, s1 = c1;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const unsigned u0 = __shfl_up_sync(0xffffffffu, s0, d);
+            const unsigned u1 = __shfl_up_sync(0xffffffffu, s1, d);
+            if (lane >= d) { s0 += u0; s1 += u1; }
+        }
+        const unsigned tot0 = __shfl_sync(0xffffffffu, s0, 31);
+        const unsigned warpTot = tot0 + __shfl_sync(0xffffffffu, s1, 31);
+        if (lane == 31) sWarpTot[w] = warpTot;
+        __syncthreads();
+        unsigned warpBase = offset;
+        unsigned tileTotal = 0;
+#pragma unroll
+        for (int k = 0; k < Threads / 32; ++k) {
+            const unsigned wt = sWarpTot[k];
+            if (k < w) warpBase += wt;
+            tileTotal += wt;
+        }
+        offset += tileTotal;
+        if (c0) {
+            unsigned cur0 = warpBase + (s0 - c0);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if ((full || p0 + j < end) && k0[j] >= low) {
+                    const bool ab = k0[j] > last;
+                    const int dest = ab ? (aBase + int(cur0 >> 16)) : (kTopK + bBase + int(cur0 & 0xffffu));
+                    gCand.keys[dest] = k0[j] - (ab ? last + 1 : low);
+                    gCand.positions[dest] = p0 + j;
+                    cur0 += ab ? (1u << 16) : 1u;
+                }
+            }
+        }
+        if (c1) {
+            unsigned cur1 = warpBase + tot0 + (s1 - c1);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if ((full || p1 + j < end) && k1[j] >= low) {
+                    const bool ab = k1[j] > last;
+                    const int dest = ab ? (aBase + int(cur1 >> 16)) : (kTopK + bBase + int(cur1 & 0xffffu));
+                    gCand.keys[dest] = k1[j] - (ab ? last + 1 : low);
+                    gCand.positions[dest] = p1 + j;
+                    cur1 += ab ? (1u << 16) : 1u;
+                }
+            }
+        }
+    };
+    for (int tile = begin; tile < alignedEnd; tile += tileSize) {
+        compactTile(tile, std::true_type{});
+        if (offset == target) return;
+    }
+    for (int tile = alignedEnd; tile < end; tile += tileSize) {
+        compactTile(tile, std::false_type{});
+        if (offset == target) return;
+    }
+}
+
+template <class BatchT>
+__global__ __launch_bounds__(Threads)
+void OrderedTopKMultiSortParallel(const __grid_constant__ BatchT batch) {
+    const Row row = TopKRow(batch, blockIdx.y);
+    const int n = row.Count();
+    if (n <= kSingleCtaMax || n > kMaxKeys16) {
+        if (blockIdx.x == 0) OrderedTopKRow<true>(row);
+        return;
+    }
+    const auto *meta = row.workspace->partials + kMeta16Base;
+    const int boundary = meta[kMeta16Boundary];
+    if (boundary > kTopK) {
+        if (blockIdx.x == 0) OrderedTopKRow<true>(row);
+        return;
+    }
+    const int t = threadIdx.x;
+    const int top = min(n, kTopK);
+    const int cutoff = meta[kMeta16Cutoff];
+    const int higher = meta[kMeta16Higher];
+    const unsigned maximum = static_cast<unsigned>(meta[kMeta16Maximum]);
+    const unsigned low = LowerBound(cutoff);
+    const unsigned last = cutoff == Buckets - 1 ? ~0u : LowerBound(cutoff + 1) - 1;
+
+    extern __shared__ __align__(16) unsigned char shared_storage[];
+    auto &sort = *reinterpret_cast<SortStorage *>(shared_storage);
+    const auto &gCand = row.workspace->candidates;
+    auto writeDirect = [&](int start, int count, int keep, int bits, int *output) {
+        if (count <= Threads) WriteRun<1>(gCand, start, count, keep, bits, sort, output);
+        else if (count <= 2 * Threads) WriteRun<2>(gCand, start, count, keep, bits, sort, output);
+        else if (count <= 4 * Threads) WriteRun<4>(gCand, start, count, keep, bits, sort, output);
+        else WriteRun<8>(gCand, start, count, keep, bits, sort, output);
+    };
+    if (blockIdx.x == 0) {
+        if (higher > 0)
+            writeDirect(0, higher, higher, max(1, 32 - __clz(maximum - (last + 1))), row.indices);
+        for (int i = top + t; i < kTopK; i += Threads) row.indices[i] = -1;
+    } else {
+        const int keep = top - higher;
+        if (keep > 0 && boundary > 0)
+            writeDirect(kTopK, boundary, keep, max(1, 32 - __clz(min(last, maximum) - low)), row.indices + higher);
+    }
 }
 } // namespace naive_indexer_ordered_topk

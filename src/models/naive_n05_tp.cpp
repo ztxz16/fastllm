@@ -983,7 +983,7 @@ bool NaiveN05FlashModel::CommitBoundVerifyCaches(
         if (accepted.empty()) return;
         const auto node = storage.commitGraphs.lower_bound(accepted.size() / 2);
         accepted.resize(node->first * 2, 0);
-        FastllmCudaCopyFromHostToDevice(storage.inputStorage.cudaData, accepted.data(), accepted.size() * sizeof(int));
+        FastllmCudaCopyMtpHostInput(storage.inputStorage.cudaData, accepted.data(), accepted.size() * sizeof(int));
         AssertInFastLLM(FastllmCudaGraphLaunch(node->second), "Cannot replay verify KV commit");
     });
     ForSequenceRanges(tpWorkers, tpDevices, caches.size(), true, [&](int begin, int end) {
@@ -2939,7 +2939,7 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
                 AssertInFastLLM(FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
                     storage.inputStorage.cudaData, storage.pinnedInput, 3 * strideBytes),
                     "Naive decode input upload failed.");
-            } else FastllmCudaCopyFromHostToDevice(storage.inputStorage.cudaData, input, 3 * strideBytes);
+            } else FastllmCudaCopyMtpHostInput(storage.inputStorage.cudaData, input, 3 * strideBytes);
         } else {
             // Keep these allocations and their CUDA addresses across all replays.
             auto copyInput = [&](Data &dst, const Data &src) {
@@ -2953,7 +2953,7 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
                 }
                 if (src.dataDevice == DataDevice::CUDA)
                     FastllmCudaCopyFromDeviceToDevice(dst.cudaData, src.cudaData, src.GetBytes());
-                else FastllmCudaCopyFromHostToDevice(dst.cudaData, src.cpuData, src.GetBytes());
+                else FastllmCudaCopyMtpHostInput(dst.cudaData, src.cpuData, src.GetBytes());
                 if (actualRows < state.rows)
                     FastllmCudaMemset0((char *)dst.cudaData + src.GetBytes(),
                         (state.rows - actualRows) * sizeof(float));
@@ -2972,7 +2972,7 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
                 buf.liveKeys.Resize({state.rows});
                 buf.liveKeys.Allocate();
             }
-            FastllmCudaCopyFromHostToDevice(buf.liveKeys.cudaData, lengths.data(), state.rows * sizeof(int));
+            FastllmCudaCopyMtpHostInput(buf.liveKeys.cudaData, lengths.data(), state.rows * sizeof(int));
         }
         if (attentionParallel && inputSlot < 0 && !deviceVerifyInputs) {
             auto &local = attentionParallel->ranks[rank];
@@ -2981,7 +2981,7 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
                 local.positions.dataType = FLOAT32; local.positions.UpdateUnitSize();
                 local.positions.Resize({1, (int)group.positions.size()});
                 local.positions.ToDevice(CUDA, {tpDevices[rank]}, false); local.positions.Allocate(false);
-                FastllmCudaCopyFromHostToDevice(local.positions.cudaData,
+                FastllmCudaCopyMtpHostInput(local.positions.cudaData,
                     group.positions.data(), group.positions.size() * sizeof(float));
                 FastllmCudaNaiveVerifyLengths(local.positions, local.liveKeys);
             }
@@ -2989,14 +2989,14 @@ Data NaiveN05FlashModel::ForwardTensorParallelDecode(int rank, const Data &input
         if (storage.cacheDirty) {
             if (deviceVerifyInputs) AssertInFastLLM(FastllmCudaUploadHostSnapshot(storage.cacheTable.cudaData,
                 storage.hostCache.data(), storage.hostCache.size() * sizeof(void *)), "Cannot upload verification cache bindings.");
-            else FastllmCudaCopyFromHostToDevice(storage.cacheTable.cudaData,
+            else FastllmCudaCopyMtpHostInput(storage.cacheTable.cudaData,
                 storage.hostCache.data(), storage.hostCache.size() * sizeof(void *));
             storage.cacheDirty = false;
         }
         if (storage.mapsDirty) {
             if (deviceVerifyInputs) AssertInFastLLM(FastllmCudaUploadHostSnapshot(storage.cacheMaps.cudaData,
                 storage.hostMaps.data(), storage.hostMaps.size()), "Cannot upload verification cache mapping.");
-            else FastllmCudaCopyFromHostToDevice(storage.cacheMaps.cudaData,
+            else FastllmCudaCopyMtpHostInput(storage.cacheMaps.cudaData,
                 storage.hostMaps.data(), storage.hostMaps.size());
             storage.mapsDirty = false;
         }

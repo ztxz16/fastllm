@@ -128,6 +128,12 @@ bool FastllmCudaMtpRejectionFromHostProbabilities(const float *targetProbs,
     int *output, int *accepted, int batch, int drafts, int vocab,
     void (*enqueue)(const int *, void *) = nullptr, void *context = nullptr,
     const float *fallbackTargetProbs = nullptr, const void *topPCuts = nullptr);
+// Multi-SM singleton rejection sampler writing directly into a caller-owned
+// relay output buffer (output[0..drafts] followed by accepted at output[drafts+1]).
+bool FastllmCudaMtpSingletonRelay(const float *targetProbs, const float *proposalProbs,
+    const int *hostDraftTokens, int *deviceResults, int drafts, int vocab,
+    const float *fallbackTargetProbs = nullptr, const void *topPCuts = nullptr,
+    const int *caps = nullptr);
 // Request-owned target sampling, with stable normalization/scratch storage.
 // Enqueue borrows logits/proposals until Resolve and may replay a CUDA graph.
 // Resolve is the only host-result fence. A plan must not have overlapping calls;

@@ -23,20 +23,26 @@ public:
     }
 };
 
-// Admission may trade a resident prefix for an earlier finish on another DP
-// group. Count unfinished prefill work, not reserved KV capacity: a long cached
-// continuation can reserve many pages while requiring very little computation.
-// Ownership changes still go through the model's empty-context placement hook.
+// Estimate queued prefill time in token units. A token at 64K history adds
+// one token-equivalent of attention work. Integrate over the uncached suffix.
+inline size_t PDPrefillQueueWork(size_t queued, size_t input, size_t remaining) {
+    remaining = std::min(input, remaining);
+    const double meanContext = double(input - remaining) + double(remaining) / 2;
+    const double work = double(remaining) * (1 + meanContext / 65536);
+    const size_t limit = std::numeric_limits<size_t>::max();
+    return work >= double(limit - queued) ? limit : queued + size_t(work);
+}
+
+// The owner can reuse its prefix. Moving a new request requires recomputing it.
 inline int ChoosePDPrefillGroup(int owner, const std::vector<size_t> &available,
-        size_t required, const std::vector<size_t> &queuedTokens,
+        size_t required, const std::vector<size_t> &queuedWork,
         size_t inputTokens, size_t cachedTokens) {
-    if (available.empty() || available.size() != queuedTokens.size() ||
+    if (available.empty() || available.size() != queuedWork.size() ||
         owner < 0 || size_t(owner) >= available.size())
         throw std::invalid_argument("invalid PD prefill placement inputs");
     auto cost = [&](int group) {
-        const size_t remaining = inputTokens - (group == owner ? std::min(cachedTokens, inputTokens) : 0);
-        return queuedTokens[group] > std::numeric_limits<size_t>::max() - remaining
-            ? std::numeric_limits<size_t>::max() : queuedTokens[group] + remaining;
+        const size_t cached = group == owner ? std::min(cachedTokens, inputTokens) : 0;
+        return PDPrefillQueueWork(queuedWork[group], inputTokens, inputTokens - cached);
     };
     int best = available[owner] >= required ? owner : -1;
     for (int group = 0; group < int(available.size()); ++group) {

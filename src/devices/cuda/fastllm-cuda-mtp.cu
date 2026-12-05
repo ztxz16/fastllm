@@ -545,7 +545,8 @@ bool FastllmCudaMtpFinalizeRelayRows(const float *p, const float *q, const int *
 
 __global__ void FinishAndFinalizeSingletonResidualKernel(const Partial *partials, const float *p, const float *q,
         HostDraftIds ids, int *result, int drafts, int vocab, int blocks, unsigned long long seed,
-        unsigned long long *counter, const float *fallbackP = nullptr, const float2 *cuts = nullptr) {
+        unsigned long long *counter, const float *fallbackP = nullptr, const float2 *cuts = nullptr,
+        const int *caps = nullptr) {
     int tid = threadIdx.x;
     Partial local{-INFINITY, 0, -INFINITY, 0x7fffffff};
     for (int i = tid; i < blocks; i += Threads) {
@@ -554,17 +555,25 @@ __global__ void FinishAndFinalizeSingletonResidualKernel(const Partial *partials
     }
     __shared__ Partial shared[Threads];
     Partial reduced = Reduce(local, shared);
-    __shared__ int accepted, nextToken;
+    __shared__ int accepted, nextToken, capped;
     if (tid == 0) {
         accepted = result[drafts + 1];
-        nextToken = isfinite(reduced.best) ? reduced.token : -1;
-        result[accepted] = nextToken;
+        capped = (caps && accepted > caps[0]) ? 1 : 0;
+        if (capped) {
+            result[drafts + 1] = caps[0];
+            nextToken = result[caps[0]];
+        } else {
+            nextToken = isfinite(reduced.best) ? reduced.token : -1;
+            result[accepted] = nextToken;
+        }
         ++*counter;
     }
     __syncthreads();
-    if (nextToken == -1 && accepted >= 0 && accepted < drafts) {
+    if (!capped && nextToken == -1 && accepted >= 0 && accepted <= drafts) {
+        const bool bonus = accepted == drafts;
         const int recovered = RecoverRoundedResidualRow(p + size_t(accepted) * vocab,
-            q + size_t(accepted) * vocab, ids.values[accepted], vocab, 0, accepted, drafts, seed, counter,
+            bonus ? nullptr : q + size_t(accepted) * vocab, bonus ? -1 : ids.values[accepted],
+            vocab, 0, accepted, drafts, seed, counter,
             fallbackP ? fallbackP + size_t(accepted) * vocab : nullptr, cuts ? cuts + accepted : nullptr);
         if (tid == 0) result[accepted] = recovered;
     }
@@ -723,6 +732,25 @@ bool FastllmCudaMtpRejectionFromHostProbabilities(const float *p, const float *q
         const float *fallbackP, const void *topPCuts) {
     return FastllmMtpReject<true, true>(p, q, nullptr, draftIds, output, accepted, batch, drafts, vocab,
         enqueue, context, fallbackP, static_cast<const float2 *>(topPCuts));
+}
+
+bool FastllmCudaMtpSingletonRelay(const float *p, const float *q,
+        const int *draftIds, int *deviceResults, int drafts, int vocab,
+        const float *fallbackP, const void *topPCuts, const int *caps) {
+    if (!p || !q || !draftIds || !deviceResults || drafts <= 0 || drafts > 8 || vocab <= 0) return false;
+    if (!FastllmCudaMtpReserveSmallRejection(vocab)) return false;
+    auto &ws = GetWorkspace();
+    const int blocks = (vocab + Tile - 1) / Tile;
+    HostDraftIds hostIds;
+    std::copy_n(draftIds, drafts, hostIds.values);
+    const auto *cuts = static_cast<const float2 *>(topPCuts);
+    AcceptAndResidualSingletonKernel<<<blocks, Threads, 0, cudaStreamPerThread>>>(
+        p, fallbackP, cuts, q, hostIds, deviceResults, ws.partials,
+        drafts, vocab, blocks, ws.seed, ws.counter);
+    FinishAndFinalizeSingletonResidualKernel<<<1, Threads, 0, cudaStreamPerThread>>>(
+        ws.partials, p, q, hostIds, deviceResults, drafts, vocab, blocks, ws.seed, ws.counter,
+        fallbackP, cuts, caps);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool FastllmCudaMtpSampleDraftLogitsBatch(const float *logits,

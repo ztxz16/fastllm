@@ -1157,10 +1157,42 @@ void PDRuntime::RunPrefill(basellm &model) {
         request->prefixRecordMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - begin).count();
     };
+    auto exportLegacy = [&](const Request &request) {
+#ifdef USE_CUDA
+        // Legacy adapters do not expose producer streams. Join previously submitted writes
+        // before packing, then join any async packing before the cache or NIC sees the reply.
+        auto devices = model.PDRequestDevices(*request->context);
+        std::sort(devices.begin(), devices.end());
+        devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+        auto waitForDevices = [&] {
+            if (devices.empty()) return;
+            struct RestoreDevice {
+                int previous = FastllmCudaGetDevice();
+                ~RestoreDevice() { FastllmCudaSetDevice(previous); }
+            } restore;
+            for (int device : devices) {
+                FastllmCudaSetDevice(device);
+                ForceDeviceSync();
+                Check(!FastllmCudaGetThreadError(), "PD export synchronization failed");
+            }
+        };
+        waitForDevices();
+        auto reply = model.ExportPDState(*request->context);
+        for (const auto &buffer : reply.buffers) {
+            if (buffer.Kind() == fastkv::MemoryKind::Cuda &&
+                std::find(devices.begin(), devices.end(), buffer.Device()) == devices.end())
+                devices.push_back(buffer.Device());
+        }
+        waitForDevices();
+        return reply;
+#else
+        return model.ExportPDState(*request->context);
+#endif
+    };
     auto complete = [&](const Request &request, fastkv::Message *restored) {
         const auto exportBegin = std::chrono::steady_clock::now();
         auto reply = restored ? std::move(*restored) :
-            request->pack ? request->pack() : model.ExportPDState(*request->context);
+            request->pack ? request->pack() : exportLegacy(request);
         if (request->pack && (stopping || request->cancellation->Cancelled()))
             std::rethrow_exception(cancelled);
         const auto exported = std::chrono::steady_clock::now();
@@ -1394,12 +1426,16 @@ void PDRuntime::RunPrefill(basellm &model) {
         }
         // Snapshot unfinished compute once per admission round. New entries
         // join the estimate after cache restoration determines their actual work.
-        std::vector<size_t> queuedTokens;
+        std::vector<size_t> queuedWork;
+        auto chargeWork = [&](int group, const Request &request) {
+            if (!queuedWork.empty())
+                queuedWork[group] = PDPrefillQueueWork(queuedWork[group], request->input.size(), request->remaining);
+        };
         if (outstanding && groups > 1 && model.prefillScheduling.balanceDP) {
-            queuedTokens.resize(groups);
+            queuedWork.resize(groups);
             for (int g = 0; g < groups; ++g)
                 for (const auto *queue : {&ranks[g].active, &ranks[g].prepared})
-                    for (const auto &item : *queue) queuedTokens[g] += item->remaining;
+                    for (const auto &item : *queue) chargeWork(g, item);
         }
         std::vector<PDResidentPrefixHints> prefixHints(residentPrefix && outstanding ? groups : 0);
         struct RestoreJob {
@@ -1443,13 +1479,13 @@ void PDRuntime::RunPrefill(basellm &model) {
                 context.pdPrefillGroup = request->affinity;
                 model.OnResponseContextCreated(&context);
                 int preferred = -1;
-                if (request->affinity < 0 && !queuedTokens.empty()) {
+                if (request->affinity < 0 && !queuedWork.empty()) {
                     std::vector<size_t> available(groups);
                     for (int g = 0; g < groups; ++g)
                         if (canPrepare(g, count)) available[g] = tokenCapacity - groupTokens[g]->Used();
                     const auto cached = model.QueryPagedPrefixCacheExtra(&context, int(request->input.size()));
                     preferred = ChoosePDPrefillGroup(model.PDRequestGroup(context), available,
-                        count, queuedTokens, request->input.size(), std::max(0, cached));
+                        count, queuedWork, request->input.size(), std::max(0, cached));
                 }
                 try { request->groupAdmission = ReserveGroup(model, context, count, preferred); }
                 catch (const fastkv::CapacityBusy &) {
@@ -1477,7 +1513,7 @@ void PDRuntime::RunPrefill(basellm &model) {
                     // cache retries from prepared; import remains on this lane.
                     startHostRestore(request);
                     rank.prepared.push_back(request); rank.preparedTokens += request->reservation;
-                    if (!queuedTokens.empty()) queuedTokens[owner] += request->remaining;
+                    chargeWork(owner, request);
                     continue;
                 }
                 request->SetRestoreBytes(0);
@@ -1535,7 +1571,7 @@ void PDRuntime::RunPrefill(basellm &model) {
                     rank.prepared.push_back(request);
                     rank.preparedTokens += request->reservation;
                 }
-                if (!queuedTokens.empty()) queuedTokens[owner] += request->remaining;
+                chargeWork(owner, request);
             } catch (...) {
                 auto error = std::current_exception();
                 fail(request, error);
@@ -2193,6 +2229,11 @@ void basellm::ConfigurePD(const json11::Json &config) {
         double limit = config["max_inflight_bytes"].number_value();
         Check(limit >= (1 << 20) && limit <= double(size_t(1) << 40), "invalid inflight byte limit");
         options.maxInflightBytes = size_t(limit);
+        options.maxPayloadBytes = std::max(options.maxPayloadBytes, options.maxInflightBytes);
+    }
+    if (config["max_payload_bytes"].is_number()) {
+        double limit = config["max_payload_bytes"].number_value();
+        Check(limit >= (1 << 20) && limit <= double(size_t(1) << 40), "invalid payload byte limit");
         options.maxPayloadBytes = size_t(limit);
     }
 #ifdef USE_CUDA
