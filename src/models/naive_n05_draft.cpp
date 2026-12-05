@@ -95,7 +95,11 @@ std::string NaiveN05FlashModel::DraftPDLayout(bool localReplica) const {
         auto checkpoint = weight.dicts.find("dspark.model_path");
         layout += ":local:" + (checkpoint == weight.dicts.end() ? std::string() : checkpoint->second);
     }
-    for (int value : {draftLayers, draftBlock, draftHeads, draftKvHeads, draftHeadDim,
+    // P transfers committed KV only. Keep the v2 signature identical when D
+    // extrapolates the proposal width using the same checkpoint.
+    const auto trained = weight.dicts.find("dspark.block_size");
+    const int checkpointBlock = trained == weight.dicts.end() ? draftBlock : std::stoi(trained->second);
+    for (int value : {draftLayers, checkpointBlock, draftHeads, draftKvHeads, draftHeadDim,
                       draftWindow, ranks, divisor}) layout += ":" + std::to_string(value);
     return layout;
 }
@@ -930,8 +934,11 @@ void NaiveN05FlashModel::InitDraft() {
         AssertInFastLLM(!adaptiveDraft, "Adaptive DSpark requires CUDA.");
 #endif
         const int requested = adaptiveDraft ? NaiveDraftWidth::narrow : std::stoi(value);
-        AssertInFastLLM(requested > 0 && requested <= draftBlock,
-                        "Naive DSpark draft_tokens must be in [1, block_size].");
+        AssertInFastLLM(requested > 0 && requested <= std::max(draftBlock, 15),
+                        "Naive DSpark supports extrapolation up to 15 candidates.");
+        // A narrower verify consumes a prefix of the trained noncausal block.
+        // Extrapolation needs more MASK positions in that same backbone pass.
+        draftBlock = std::max(draftBlock, requested);
         draftTokens = requested;
     }
     if (const char *value = std::getenv("FASTLLM_DSPARK_CONFIDENCE_THRESHOLD"))

@@ -1155,7 +1155,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         type = int, choices = [0, 1], default = None,
                         help = "Qwen3.5 系列多卡 MTP 的 FP8 draft 输出头；1 开启，0 复用原输出头以节省显存；未指定时沿用 FASTLLM_MTP_FP8_DRAFT_HEAD（默认开启）")
     parser.add_argument("--dspark", type = int, default = 0,
-                        help = "启用 DSpark 并指定每轮候选数；外置草稿配合 --draft 使用，保留 checkpoint 的训练 block size")
+                        help = "启用 DSpark 并指定每轮候选数，外置草稿配合 --draft 使用。Naive N0.5 可将较短的训练 block 扩展至最多 15 个候选")
     draft_parallel = parser.add_mutually_exclusive_group()
     draft_parallel.add_argument("--dspark_tp_size", "--dspark-tp-size", type = _positive_int, default = None,
                         help = "Naive/MiMo 外置 DSpark 草稿 TP 数，1 为单卡；默认使用主模型 CUDA TP 的卡数，dense 草稿用 TP，MoE 草稿用 DP，布局不支持时回退单卡；兼容 FASTLLM_DSPARK_TP")
@@ -1169,7 +1169,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         dest = "speculative_draft_model_path", type = str, default = "",
                         help = "MTP/DSpark/DFlash draft 模型目录；MTP 也可指定 mtp.safetensors 或 Qwen4 MTP GGUF")
     parser.add_argument("--draft_tokens", type = _positive_int, default = -1,
-                        help = "每轮最多使用的 draft token 数；未指定时读取 draft 配置；外置 DSpark 仍计算完整训练 block，只截取候选前缀")
+                        help = "每轮最多使用的 draft token 数；未指定时读取 draft 配置；外置 DSpark 的候选数小于训练 block 时取其前缀")
     parser.add_argument("--draft_gpu_resident", "--draft-gpu-resident", type=int, choices=(0, 1), default=None,
                         help="DeepSeek-V4.1 DSpark 草稿专家显存策略：1 要求全驻留，0 关闭全驻留优先；未指定保持现有策略。支持单卡/PP/TP，需 MXFP4 草稿；--auto 会检查预算，显存不足时报错")
     parser.add_argument("--speculative_num_draft_tokens", "--speculative-num-draft-tokens",
@@ -1236,10 +1236,12 @@ def expand_cudapp_device(device_str):
     return str({f'cuda:{i}': w for i, w in enumerate(weights)})
 
 
-def _configure_dspark(args, tokens):
+def _configure_dspark(args, tokens, model_path=None):
     threshold = float(getattr(args, "speculative_dspark_confidence_threshold", 0.5))
     if not 0.0 <= threshold <= 1.0:
         raise ValueError("--speculative_dspark_confidence_threshold must be in [0, 1]")
+    if model_path is not None:
+        os.environ["FASTLLM_DSPARK_MODEL_PATH"] = model_path
     if tokens > 0:
         os.environ["FASTLLM_DSPARK_TOKENS"] = str(tokens)
     os.environ["FASTLLM_DSPARK_CONFIDENCE_THRESHOLD"] = str(threshold)
@@ -1350,6 +1352,7 @@ def make_normal_llm_model(args, startup_progress = None):
         speculative_algorithm = "mtp"
     if dspark_tokens > 0 and not speculative_algorithm:
         speculative_algorithm = "dspark"
+    extrapolated_dspark_block = None
     draft_config = None
     draft_architectures = []
     draft_text_config = {}
@@ -1561,28 +1564,26 @@ def make_normal_llm_model(args, startup_progress = None):
         requested_block = int(
             getattr(args, "speculative_dspark_block_size", -1))
         if requested_block > 0 and requested_block != configured_block:
-            raise ValueError(
-                "FastLLM currently requires the DSpark runtime block size "
-                "to match the checkpoint (requested=%d, checkpoint=%d)" %
-                (requested_block, configured_block))
+            raise ValueError("DSpark block size must match the checkpoint (requested=%d, checkpoint=%d)" %
+                             (requested_block, configured_block))
         if draft_tokens > 0 and dspark_tokens > 0 and draft_tokens != dspark_tokens:
             raise ValueError("--draft_tokens and --dspark specify different token counts")
-        # Candidate count is independent of the noncausal draft backbone block.
-        # Preserve the checkpoint block even when verifying only its prefix.
         draft_tokens = draft_tokens if draft_tokens > 0 else dspark_tokens or -1
-        if (draft_tokens > 0 and
-                not 1 <= draft_tokens <= configured_block):
-            raise ValueError(
-                "DSpark --draft_tokens/--dspark must be in [1, checkpoint block_size] "
-                "(requested=%d, checkpoint block_size=%d)" %
-                (draft_tokens, configured_block))
-        os.environ["FASTLLM_DSPARK_MODEL_PATH"] = speculative_draft_path
         if getattr(args, "dspark_tp_size", None) is not None and getattr(args, "dspark_dp_size", None) is not None:
             raise ValueError("dspark_tp_size and dspark_dp_size are mutually exclusive")
+        if configured_block <= 0:
+            raise ValueError("DSpark checkpoint block_size must be positive")
+        if draft_tokens > configured_block:
+            if draft_tokens > 15 or not (args.path or args.model):
+                raise ValueError("DSpark width %d exceeds checkpoint block_size %d" %
+                                 (draft_tokens, configured_block))
+            # Extrapolation depends on the target architecture resolved below.
+            extrapolated_dspark_block = configured_block
+        else:
+            _configure_dspark(args, draft_tokens, speculative_draft_path)
         if draft_tokens > 0:
             args.draft_tokens = draft_tokens
         args.speculative_draft_model_path = speculative_draft_path
-        _configure_dspark(args, draft_tokens)
     elif dspark_tokens > 0:
         _configure_dspark(args, dspark_tokens)
 
@@ -1923,6 +1924,11 @@ def make_normal_llm_model(args, startup_progress = None):
             if speculative_algorithm:
                 raise
             pass
+    if extrapolated_dspark_block is not None:
+        if not is_naive_n05_model:
+            raise ValueError("DSpark width %d exceeds checkpoint block_size %d for this target" %
+                             (draft_tokens, extrapolated_dspark_block))
+        _configure_dspark(args, draft_tokens, speculative_draft_path)
     if dfly2_block_size and not is_hy4_flash_model:
         raise ValueError("--speculative_algorithm dfly2 requires a HY4-Flash checkpoint")
     if is_clover_model:

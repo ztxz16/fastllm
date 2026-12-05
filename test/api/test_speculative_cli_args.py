@@ -190,6 +190,29 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, message):
                         make_normal_llm_model(args)
 
+    def test_external_dspark_extrapolation_requires_naive_target(self):
+        with tempfile.TemporaryDirectory() as draft, tempfile.TemporaryDirectory() as target:
+            self.write_draft_config(draft, {"architectures": ["DSparkDraftModel"], "block_size": 7})
+            api = types.ModuleType("ftllm")
+            api.llm = MagicMock()
+            for model_type, width, allowed in (
+                ("naive_n05_flash", 11, True), ("naive_n05_flash", 15, True),
+                ("naive_n05_flash", 16, False), ("kimi_k3", 11, False),
+            ):
+                with self.subTest(target=model_type, width=width), patch.dict(sys.modules, {"ftllm": api}), \
+                        patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
+                    self.write_draft_config(target, {"model_type": model_type})
+                    args = make_normal_parser("test").parse_args([
+                        target, "--device", "cuda", "--draft", draft, "--dspark", str(width),
+                    ])
+                    if allowed:
+                        make_normal_llm_model(args)
+                        self.assertEqual(os.environ["FASTLLM_DSPARK_TOKENS"], str(width))
+                        self.assertEqual(os.environ["FASTLLM_DSPARK_MODEL_PATH"], draft)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "checkpoint block_size"):
+                            make_normal_llm_model(args)
+
     def test_external_dspark_uses_checkpoint_default_when_unspecified(self):
         with tempfile.TemporaryDirectory() as draft_path:
             self.write_draft_config(draft_path, {
