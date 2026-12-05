@@ -249,9 +249,24 @@ void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdat
             (cache.pageIndex.size() - update.first) * sizeof(int));
         return;
     }
+    struct PinnedIntBuffer {
+        int *ptr = nullptr;
+        size_t cap = 0;
+        ~PinnedIntBuffer() { FastllmCudaHostFreeSafe(ptr); }
+        int *Ensure(size_t count) {
+            if (count > cap) {
+                size_t next = std::max<size_t>(count, std::max<size_t>(cap * 2, 1024));
+                int *fresh = static_cast<int *>(FastllmCudaHostMalloc(next * sizeof(int)));
+                FastllmCudaHostFree(ptr);
+                ptr = fresh;
+                cap = next;
+            }
+            return ptr;
+        }
+    };
     struct Staging {
         Data device{INT32};
-        std::vector<int> host;
+        PinnedIntBuffer host;
         std::vector<void *> dst;
         std::vector<const void *> src;
         std::vector<size_t> sizes;
@@ -262,7 +277,7 @@ void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdat
     size_t count = 0;
     for (const auto &update : pendingPageTables) count += update.cache->pageIndex.size() - update.first;
     if (!count) return;
-    staging.host.resize(count);
+    int *hostPtr = staging.host.Ensure(count);
     staging.device.Resize({(int)count});
     staging.device.ToDevice(DataDevice::CUDA, {device}, false);
     staging.device.Allocate(false);
@@ -272,23 +287,44 @@ void NaiveN05FlashModel::UploadPagedCacheTables(const std::vector<PageTableUpdat
         Data &cache = *update.cache;
         const size_t size = cache.pageIndex.size() - update.first;
         if (!size) continue;
-        std::copy_n(cache.pageIndex.data() + update.first, size, staging.host.data() + offset);
+        std::copy_n(cache.pageIndex.data() + update.first, size, hostPtr + offset);
         staging.dst.push_back((int *)cache.cudaData + update.first);
         staging.src.push_back((int *)staging.device.cudaData + offset);
         staging.sizes.push_back(size * sizeof(int));
         offset += size;
     }
+    const int prevDevice = FastllmCudaGetDevice();
+    if (prevDevice != device) FastllmCudaSetDevice(device);
+    void *stream = FastllmCudaAcquireLowPriorityStream(device);
+    struct ReleaseGuard {
+        int device, prevDevice;
+        void *stream;
+        ~ReleaseGuard() {
+            FastllmCudaReleaseLowPriorityStream(device, stream);
+            if (prevDevice != device) FastllmCudaSetDevice(prevDevice);
+        }
+    } release{device, prevDevice, stream};
     try {
-        FastllmCudaCopyFromHostToDeviceAsync(staging.device.cudaData, staging.host.data(),
-            count * sizeof(int), cudaStreamPerThread);
-        AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
-            staging.dst.data(), staging.src.data(), staging.sizes.data(), staging.dst.size()),
-            "Naive page table upload failed.");
+        if (stream) {
+            FastllmCudaCopyFromPinnedHostToDeviceAsync(staging.device.cudaData, hostPtr,
+                count * sizeof(int), stream);
+            AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsync(
+                staging.dst.data(), staging.src.data(), staging.sizes.data(), staging.dst.size(), stream),
+                "Naive page table upload failed.");
+        } else {
+            FastllmCudaCopyFromPinnedHostToDeviceAsync(staging.device.cudaData, hostPtr,
+                count * sizeof(int), cudaStreamPerThread);
+            AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                staging.dst.data(), staging.src.data(), staging.sizes.data(), staging.dst.size()),
+                "Naive page table upload failed.");
+        }
     } catch (...) {
-        FastllmCudaSyncCurrentThreadStream();
+        if (stream) FastllmCudaStreamSynchronize(stream);
+        else FastllmCudaSyncCurrentThreadStream();
         throw;
     }
-    FastllmCudaSyncCurrentThreadStream();
+    if (stream) FastllmCudaStreamSynchronize(stream);
+    else FastllmCudaSyncCurrentThreadStream();
 #endif
 }
 

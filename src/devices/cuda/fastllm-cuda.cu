@@ -940,6 +940,83 @@ void FastllmCudaStreamSynchronize(void *stream) {
     checkCudaErrors("Error: CUDA error when synchronizing stream!", state);
 }
 
+namespace {
+struct LowPriorityStreamPool {
+    std::mutex mutex;
+    std::map<int, std::vector<cudaStream_t>> idle;
+};
+LowPriorityStreamPool &GetLowPriorityStreamPool() {
+    static auto *pool = new LowPriorityStreamPool();
+    return *pool;
+}
+} // namespace
+
+void *FastllmCudaAcquireLowPriorityStream(int device) {
+    int prevDevice = -1;
+    if (cudaGetDevice(&prevDevice) != cudaSuccess) {
+        return nullptr;
+    }
+    if (device < 0) {
+        device = prevDevice;
+    }
+    auto &pool = GetLowPriorityStreamPool();
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        auto &list = pool.idle[device];
+        if (!list.empty()) {
+            cudaStream_t s = list.back();
+            list.pop_back();
+            return (void *)s;
+        }
+    }
+    bool switched = (device != prevDevice);
+    if (switched && cudaSetDevice(device) != cudaSuccess) {
+        return nullptr;
+    }
+    cudaStream_t stream = nullptr;
+    int leastPriority = 0, greatestPriority = 0;
+    cudaError_t state = cudaDeviceGetStreamPriorityRange(&leastPriority, &greatestPriority);
+    if (state == cudaSuccess) {
+        state = cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, leastPriority);
+    }
+    if (state != cudaSuccess || stream == nullptr) {
+        cudaGetLastError();
+        state = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    }
+    if (switched) {
+        cudaSetDevice(prevDevice);
+    }
+    if (state != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    return (void *)stream;
+}
+
+void FastllmCudaReleaseLowPriorityStream(int device, void *stream) {
+    if (stream == nullptr) {
+        return;
+    }
+    if (device < 0 && cudaGetDevice(&device) != cudaSuccess) {
+        cudaStreamDestroy((cudaStream_t)stream);
+        return;
+    }
+    auto &pool = GetLowPriorityStreamPool();
+    bool destroy = false;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        auto &list = pool.idle[device];
+        if (list.size() < 16) {
+            list.push_back((cudaStream_t)stream);
+        } else {
+            destroy = true;
+        }
+    }
+    if (destroy) {
+        cudaStreamDestroy((cudaStream_t)stream);
+    }
+}
+
 void *FastllmCudaEventCreate() {
     cudaEvent_t event;
     cudaError_t state = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
@@ -7046,7 +7123,8 @@ __global__ void BatchCopy2DKernel(
 template<int Capacity>
 bool LaunchBatchCopy2D(
         void *const *dsts, const void *const *srcs, const size_t *dstPitch,
-        const size_t *srcPitch, const size_t *widths, const size_t *heights, int count) {
+        const size_t *srcPitch, const size_t *widths, const size_t *heights, int count,
+        cudaStream_t stream) {
     for (int begin = 0; begin < count; begin += Capacity) {
         BatchCopy2DParams<Capacity> p{};
         const int n = std::min(Capacity, count - begin);
@@ -7058,23 +7136,29 @@ bool LaunchBatchCopy2D(
             p.srcPitch[j] = srcPitch[i]; p.dstPitch[j] = dstPitch[i];
             p.width[j] = widths[i]; p.height[j] = heights[i];
         }
-        BatchCopy2DKernel<<<n * 8, 256, 0, cudaStreamPerThread>>>(p);
+        BatchCopy2DKernel<<<n * 8, 256, 0, stream>>>(p);
         if (cudaGetLastError() != cudaSuccess) return false;
     }
     return true;
 }
 }
-bool FastllmCudaBatchCopy2DAsyncCurrentThread(
+bool FastllmCudaBatchCopy2DAsync(
         void *const *dsts, const void *const *srcs, const size_t *dstPitch,
-        const size_t *srcPitch, const size_t *widths, const size_t *heights, int count) {
+        const size_t *srcPitch, const size_t *widths, const size_t *heights, int count, void *stream) {
     if (count < 0 || (count && (!dsts || !srcs || !dstPitch || !srcPitch || !widths || !heights))) return false;
+    cudaStream_t s = stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12010 && !defined(FASTLLM_CUDA_LEGACY_ONLY) && \
     (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
     static_assert(sizeof(BatchCopy2DParams<256>) <= 32764);
     if (count > 64 && FastllmCudaRuntimeArch() >= 90)
-        return LaunchBatchCopy2D<256>(dsts, srcs, dstPitch, srcPitch, widths, heights, count);
+        return LaunchBatchCopy2D<256>(dsts, srcs, dstPitch, srcPitch, widths, heights, count, s);
 #endif
-    return LaunchBatchCopy2D<64>(dsts, srcs, dstPitch, srcPitch, widths, heights, count);
+    return LaunchBatchCopy2D<64>(dsts, srcs, dstPitch, srcPitch, widths, heights, count, s);
+}
+bool FastllmCudaBatchCopy2DAsyncCurrentThread(
+        void *const *dsts, const void *const *srcs, const size_t *dstPitch,
+        const size_t *srcPitch, const size_t *widths, const size_t *heights, int count) {
+    return FastllmCudaBatchCopy2DAsync(dsts, srcs, dstPitch, srcPitch, widths, heights, count, cudaStreamPerThread);
 }
 
 namespace {
@@ -7315,6 +7399,42 @@ bool FastllmCudaBatchCopyFromDeviceToDeviceAsync(
     return FastllmCudaLaunchBatchCopy<FASTLLM_CUDA_BATCH_COPY_MAX_SEGMENTS>(dsts, srcs, sizes, count, stream);
 }
 
+bool FastllmCudaBatchCopyFromDeviceToDeviceDmaAsync(
+        void *const *dsts, const void *const *srcs,
+        const size_t *sizes, int count, void *stream) {
+    if (count < 0 ||
+        (count > 0 && (dsts == nullptr || srcs == nullptr || sizes == nullptr))) {
+        return false;
+    }
+    int active = 0;
+    size_t totalBytes = 0;
+    for (int i = 0; i < count; ++i) {
+        if (sizes[i] == 0 || dsts[i] == srcs[i]) continue;
+        if (dsts[i] == nullptr || srcs[i] == nullptr) return false;
+        ++active;
+        totalBytes += sizes[i];
+    }
+    if (active == 0) {
+        return true;
+    }
+    // For coarse background transfers (e.g. SWA/draft PD staging), hardware Copy Engine
+    // DMA consumes zero compute SMs and avoids preempting active decode graphs.
+    if (active <= 32 && totalBytes >= (256ULL << 10)) {
+        cudaStream_t s = stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread;
+        for (int i = 0; i < count; ++i) {
+            if (sizes[i] == 0 || dsts[i] == srcs[i]) continue;
+            cudaError_t state = cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDeviceToDevice, s);
+            if (state != cudaSuccess) {
+                checkCudaErrors("Error: CUDA error when launching DMA device copy!", state);
+                return false;
+            }
+        }
+        return true;
+    }
+    return FastllmCudaBatchCopyFromDeviceToDeviceAsync(dsts, srcs, sizes, count,
+        stream ? stream : static_cast<void *>(cudaStreamPerThread));
+}
+
 bool FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
         void *const *dsts, const void *const *srcs,
         const size_t *sizes, int count) {
@@ -7333,6 +7453,15 @@ void FastllmCudaHostFree(void *ptr) {
     if (ptr != nullptr) {
         cudaError_t state = cudaFreeHost(ptr);
         checkCudaErrors("Error: CUDA error when freeing pinned memory!", state);
+    }
+}
+
+void FastllmCudaHostFreeSafe(void *ptr) {
+    if (ptr != nullptr) {
+        cudaError_t state = cudaFreeHost(ptr);
+        if (state != cudaSuccess && state != cudaErrorCudartUnloading) {
+            checkCudaErrors("Error: CUDA error when freeing pinned memory!", state);
+        }
     }
 }
 

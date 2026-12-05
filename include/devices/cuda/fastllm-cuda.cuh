@@ -180,6 +180,10 @@ void FastllmInitCublas(void);
 void *FastllmCudaStreamCreate(bool nonBlocking = true);
 void FastllmCudaStreamDestroy(void *stream);
 void FastllmCudaStreamSynchronize(void *stream);
+// Acquire/release a pooled low-priority non-blocking stream for background
+// KV/PD transfers so active decode/compute graphs retain SM scheduling priority.
+void *FastllmCudaAcquireLowPriorityStream(int device = -1);
+void FastllmCudaReleaseLowPriorityStream(int device, void *stream);
 
 void *FastllmCudaEventCreate();
 void *FastllmCudaEventCreateTiming();
@@ -504,8 +508,17 @@ bool FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
 bool FastllmCudaBatchCopyFromDeviceToDeviceAsync(
     void *const *dsts, const void *const *srcs,
     const size_t *sizes, int count, void *stream);
+// Background DMA-first variant: uses hardware Copy Engine cudaMemcpyAsync for
+// coarse non-overlapping segments (0 SM usage) and falls back to the batch copy
+// kernel on the caller's stream for fragmented spans.
+bool FastllmCudaBatchCopyFromDeviceToDeviceDmaAsync(
+    void *const *dsts, const void *const *srcs,
+    const size_t *sizes, int count, void *stream);
 bool FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
     void *const *dsts, const void *const *srcs, const size_t *sizes, int count);
+bool FastllmCudaBatchCopy2DAsync(
+    void *const *dsts, const void *const *srcs, const size_t *dstPitch,
+    const size_t *srcPitch, const size_t *widths, const size_t *heights, int count, void *stream);
 bool FastllmCudaBatchCopy2DAsyncCurrentThread(
     void *const *dsts, const void *const *srcs, const size_t *dstPitch,
     const size_t *srcPitch, const size_t *widths, const size_t *heights, int count);
@@ -523,6 +536,7 @@ bool FastllmCudaExpandPackedBf16Slices(const FastllmCudaPackedBf16Slice *slices,
 
 void *FastllmCudaHostMalloc(size_t size);
 void FastllmCudaHostFree(void *ptr);
+void FastllmCudaHostFreeSafe(void *ptr);
 bool FastllmCudaHostRegister(void *ptr, size_t size);
 void FastllmCudaHostUnregister(void *ptr);
 
