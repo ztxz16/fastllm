@@ -509,6 +509,13 @@ __device__ __forceinline__ void MarlinBody(
   int prob_m_top_k = prob_m * top_k;
   // read moe block data given block_id
   // block_sorted_ids / block_num_valid_tokens / block_topk_weights
+  auto route_weight = [&](int route) {
+    float value = topk_weights_ptr[route < prob_m_top_k ? route : 0];
+    if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f &&
+                  s_type == fastllm_marlin_moe_types::kFE4M3fn)
+      value *= global_scale_f32;
+    return Cdtype::num2num2(Cdtype::float2num(value));
+  };
   auto read_moe_block_data = [&](int block_id) {
     if constexpr (fused) {
       // Each warp sees all eight route slots, so it can count valid rows
@@ -520,7 +527,7 @@ __device__ __forceinline__ void MarlinBody(
         sh_block_sorted_ids[lane] = route;
         sh_rd_block_sorted_ids[lane] = route / top_k;
         if (mul_topk_weights)
-          sh_block_topk_weights[lane] = Cdtype::num2num2(Cdtype::float2num(topk_weights_ptr[route < prob_m_top_k ? route : 0]));
+          sh_block_topk_weights[lane] = route_weight(route);
       }
       __syncthreads();
       return;
@@ -577,14 +584,7 @@ __device__ __forceinline__ void MarlinBody(
       sh_rd_block_sorted_ids[threadIdx.x] = idx / top_k;
 
       if (mul_topk_weights) {
-        idx = idx < prob_m_top_k ? idx : 0;
-        float topk_weight_tmp = topk_weights_ptr[idx];
-        if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f && s_type == fastllm_marlin_moe_types::kFE4M3fn) {
-          topk_weight_tmp *= global_scale_f32;
-        }
-        c_scalar_t2 topk_weight_val =
-            Cdtype::num2num2(Cdtype::float2num(topk_weight_tmp));
-        sh_block_topk_weights[threadIdx.x] = topk_weight_val;
+        sh_block_topk_weights[threadIdx.x] = route_weight(idx);
       }
     }
 

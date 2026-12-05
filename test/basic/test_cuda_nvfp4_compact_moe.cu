@@ -1,4 +1,7 @@
 #include "fastllm.h"
+#include "devices/cpu/cpudevice.h"
+#include "devices/cuda/cudadevice.h"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include <cuda_bf16.h>
@@ -8,8 +11,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -43,9 +48,6 @@ struct OracleWeight {
             globals[globals.size() == 2 && row >= rows / 2 ? 1 : 0];
     }
 };
-// Keep matrices alive across shapes: the existing native pointer-table cache
-// is keyed by the weight object address.
-static std::vector<std::unique_ptr<fastllm::Data>> retainedWeights;
 static bool RunNative(const fastllm::Data &input, fastllm::Data &gate,
         fastllm::Data &part, fastllm::Data &output, std::vector<fastllm::Data*>& weights,
         const std::vector<int32_t>& indices, const std::vector<float>& scores,
@@ -73,14 +75,12 @@ static bool RunNative(const fastllm::Data &input, fastllm::Data &gate,
         rows.data(),routeScales.data(),positions.data(),starts.data(),counts.data(),
         batch,topk,total,maximum,hidden,inter);
 }
-static void RunShape(int hidden, int inter, const std::vector<int>& batches, int topk = 3,
-                     bool checkDirect = true) {
-    constexpr int experts = 8;
-    using fastllm::Data; using fastllm::DataType; using fastllm::DataDevice;
-    std::mt19937 rng(941);
-    auto& owned=retainedWeights;
-    std::vector<Data*> weights(2 * (experts + 1), nullptr), referenceWeights(weights.size(),nullptr);
-    std::vector<OracleWeight> original;
+static std::vector<std::unique_ptr<fastllm::Data>> MakeExpertWeights(int hidden, int inter, std::mt19937 &rng,
+        std::vector<fastllm::Data*> &canonical, std::vector<fastllm::Data*> *packed = nullptr,
+        std::vector<OracleWeight> *original = nullptr, bool s884 = false) {
+    using namespace fastllm;
+    std::vector<std::unique_ptr<Data>> storage;
+    const int experts = canonical.size() / 2 - 1;
     for (int expert = 0; expert < experts; ++expert) {
         for (int part = 0; part < 2; ++part) {
             OracleWeight w{part == 0 ? inter * 2 : hidden, part == 0 ? hidden : inter};
@@ -93,7 +93,8 @@ static void RunShape(int hidden, int inter, const std::vector<int>& batches, int
             // Also exercise ratios substantially beyond the old FP16 limit.
             w.globals = part == 0 ? std::vector<float>{9.264264e-5f * (expert + 1), 4.196167e-5f}
                                  : std::vector<float>{1.1e-4f / (expert + 1)};
-            for(bool compact:{true,false}) {
+            for (bool compact : {true, false}) {
+                if (compact && !packed) continue;
                 auto data=std::make_unique<Data>(compact ? DataType::NVFP4_BLOCK_16_E4M3_PACKED : DataType::NVFP4_BLOCK_16);
                 data->blockK=1;data->blockM=16;data->Resize({w.rows,w.cols});data->Allocate(false);
                 const size_t perRow=data->GetBytes()/w.rows;
@@ -110,13 +111,240 @@ static void RunShape(int hidden, int inter, const std::vector<int>& batches, int
                         dst+=compact ? 9 : 12;
                     }
                 }
+                if (s884) {
+                    const char *name = part ? "layers.0.mlp.experts.0.down_proj.weight" : "layers.0.mlp.experts.0.gateup_proj.weight";
+                    Require(!compact && FastllmCudaPackSm70Nvfp4Expert(*data, "qwen4_exp", name, 0),
+                            "S884 pack failed");
+                    Data checkpoint(NVFP4_BLOCK_16_E4M3);
+                    checkpoint.blockK = 1;
+                    checkpoint.blockM = 16;
+                    checkpoint.Resize({w.rows, w.cols});
+                    checkpoint.Allocate(false);
+                    checkpoint.scales = w.globals;
+                    memcpy(checkpoint.cpuData, w.packed.data(), w.packed.size());
+                    memcpy(GetNVFP4ScaleData(checkpoint), w.scales.data(), w.scales.size());
+                    Require(FastllmCudaPackSm70Nvfp4Expert(checkpoint, "qwen4_exp", name, 0) &&
+                            checkpoint.GetBytes() == data->GetBytes() &&
+                            !memcmp(checkpoint.cpuData, data->cpuData, data->GetBytes()),
+                            "direct E4M3 to S884 conversion differs from block-16");
+                    Require(data->GetBytes() == size_t(w.rows) * w.cols / 16 * 10 &&
+                            data->expansionBytes == data->GetBytes(), "S884 allocation size");
+                }
                 data->directMemory=true;data->ToDevice(DataDevice::CUDA,std::vector<int>{0});
-                (compact ? weights : referenceWeights)[2+expert*2+part]=data.get();owned.push_back(std::move(data));
+                (compact ? *packed : canonical)[2 + expert * 2 + part] = data.get();
+                storage.push_back(std::move(data));
             }
-            original.push_back(std::move(w));
+            if (original) original->push_back(std::move(w));
         }
     }
-    for (auto type : {DataType::BFLOAT16,DataType::FLOAT16}) {
+    return storage;
+}
+
+// Change the route in place between replays. The host-index path runs the original
+// expert linears and provides an independent reference for the captured result.
+static void CheckSm70Fp32Graph() {
+    using namespace fastllm;
+    constexpr int hidden = 2048, inter = 512, top = 8, experts = 11;
+    std::vector<Data *> weights(2 + 2 * experts);
+    std::mt19937 rng(941);
+    auto storage = MakeExpertWeights(hidden, inter, rng, weights);
+    Data x(FLOAT32, {1, hidden}), ids(INT32, {1, top}), scores(FLOAT32, {1, top});
+    Data hostIds(INT32, {1, top}), hostScores(FLOAT32, {1, top});
+    Data result(FLOAT32, {1, hidden}), expected(FLOAT32, {1, hidden});
+    Data replayScratch[3], referenceScratch[3];
+    for (Data *t : {&x, &ids, &scores, &hostIds, &hostScores, &result, &expected}) t->Allocate(true);
+    for (int i = 0; i < hidden; ++i) reinterpret_cast<float *>(x.cpuData)[i] = (int(rng() % 1001) - 500) / 1000.f;
+    for (Data *t : {&x, &ids, &scores, &result, &expected}) t->ToDevice(CUDA, std::vector<int>{0});
+    auto merge = [&](Data &index, Data &mix, Data &out, Data (&scratch)[3]) {
+        DoCudaMergeMOE(x, out, index, mix, scratch[0], scratch[1], scratch[2], weights.data(), nullptr,
+                       0.f, MoeGateSwiglu, weights.size());
+    };
+    cudaGraph_t graph;
+    Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    bool coldTable = PrepareCudaIndexedMoeWeights(weights.data(), weights.size());
+    Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    Check(cudaGraphDestroy(graph));
+    Require(!coldTable, "cold expert pointer table was published during capture");
+
+    merge(ids, scores, result, replayScratch);
+    Check(cudaStreamSynchronize(cudaStreamPerThread));
+    Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    merge(ids, scores, result, replayScratch);
+    cudaGraphExec_t exec;
+    Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    size_t nodes = 0;
+    Check(cudaGraphGetNodes(graph, nullptr, &nodes));
+    Require(nodes == 2, "expected fused NVFP4 gate and down graph nodes");
+    Check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    std::vector<float> actual(hidden), reference(hidden);
+    for (int replay = 0; replay < 3; ++replay) {
+        for (int i = 0; i < top; ++i) {
+            reinterpret_cast<int *>(hostIds.cpuData)[i] = (3 * i + replay) % experts;
+            reinterpret_cast<float *>(hostScores.cpuData)[i] = (1 + i + replay) / 8.f;
+        }
+        Check(cudaMemcpy(ids.cudaData, hostIds.cpuData, ids.GetBytes(), cudaMemcpyHostToDevice));
+        Check(cudaMemcpy(scores.cudaData, hostScores.cpuData, scores.GetBytes(), cudaMemcpyHostToDevice));
+        Check(cudaGraphLaunch(exec, cudaStreamPerThread));
+        Check(cudaStreamSynchronize(cudaStreamPerThread));
+        merge(hostIds, hostScores, expected, referenceScratch);
+        Check(cudaMemcpy(actual.data(), result.cudaData, result.GetBytes(), cudaMemcpyDeviceToHost));
+        Check(cudaMemcpy(reference.data(), expected.cudaData, expected.GetBytes(), cudaMemcpyDeviceToHost));
+        Require(actual == reference, "SM70 FP32 graph replay differs from unfused NVFP4");
+    }
+    Check(cudaGraphExecDestroy(exec));
+    Check(cudaGraphDestroy(graph));
+    // Moving an expert other than the first gate must also invalidate the table.
+    weights.back()->ToDevice(CPU);
+    weights.back()->ToDevice(CUDA, std::vector<int>{0});
+    Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    bool staleTable = PrepareCudaIndexedMoeWeights(weights.data(), weights.size());
+    Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    Check(cudaGraphDestroy(graph));
+    Require(!staleTable && PrepareCudaIndexedMoeWeights(weights.data(), weights.size()),
+            "moving an expert must retire its pointer table");
+    ReleaseCudaIndexedMoeWeights(weights.data());
+}
+
+// Prefill may give one expert only a few rows, even when the prompt is long.
+// Its dense linear must leave the weights readable by an existing decode graph.
+static void CheckSm70Fp16PrefillThenDecode() {
+    using namespace fastllm;
+    constexpr int hidden = 2048, inter = 512, experts = 16, top = 2;
+    std::vector<Data *> weights(2 + 2 * experts);
+    std::mt19937 rng(941);
+    auto storage = MakeExpertWeights(hidden, inter, rng, weights);
+    auto merge = [&](int rows) {
+        Data input(FLOAT16, {rows, hidden}), ids(INT32, {rows, top}), scores(FLOAT32, {rows, top});
+        Data output(FLOAT16, {rows, hidden}), scratch[3];
+        for (Data *t : {&input, &ids, &scores, &output}) t->Allocate(false);
+        for (int i = 0; i < rows * hidden; ++i)
+            reinterpret_cast<half *>(input.cpuData)[i] = __float2half_rn((i % 47 - 23) / 64.f);
+        for (int i = 0; i < rows * top; ++i) {
+            reinterpret_cast<int *>(ids.cpuData)[i] = (3 + i) % experts;
+            reinterpret_cast<float *>(scores.cpuData)[i] = i % top == 0 ? 0.75f : 0.25f;
+        }
+        for (Data *t : {&input, &ids, &scores, &output}) t->ToDevice(CUDA, std::vector<int>{0});
+        DoCudaMergeMOE(input, output, ids, scores, scratch[0], scratch[1], scratch[2],
+                       weights.data(), nullptr, 0.f, MoeGateSwiglu, weights.size());
+        std::vector<uint16_t> values(rows * hidden);
+        Check(cudaMemcpy(values.data(), output.cudaData, values.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        return values;
+    };
+    auto before = merge(2);
+    const bool forceSync = FastllmCudaGetNcclForceSync();
+    FastllmCudaSetNcclForceSync(true);
+    merge(65);
+    FastllmCudaSetNcclForceSync(forceSync);
+    for (size_t i = 2; i < weights.size(); ++i)
+        Require(!weights[i]->IsRepacked, "prefill repacked an indexed NVFP4 expert");
+    Require(merge(2) == before, "FP16 indexed decode changed after prefill");
+    ReleaseCudaIndexedMoeWeights(weights.data());
+}
+
+// Check the graph and grouped paths against the original E2M1/E4M3 bytes.
+// Sample the beginning, middle and end of each batch, including a route update
+// that leaves several experts entirely empty.
+template<typename T>
+static void CheckSm70ResidentShape(fastllm::DataType type, int rows, std::mt19937 &rng,
+                                   std::vector<fastllm::Data *> &weights, const std::vector<OracleWeight> &original) {
+    using namespace fastllm;
+    const int hidden = weights[2]->dims[1], inter = weights[3]->dims[1], experts = weights.size() / 2 - 1, top = 3;
+    Data x(type, {rows, hidden}), ids(INT32, {rows, top}), scores(FLOAT32, {rows, top});
+    for (Data *t : {&x, &ids, &scores}) t->Allocate(false);
+    std::vector<T> inputs(rows * hidden);
+    std::vector<int> routes(rows * top);
+    std::vector<float> mix(rows * top);
+    for (auto &value : inputs) value = T(float(int(rng() % 257) - 128) / 127.f);
+    for (int i = 0; i < rows * top; ++i) mix[i] = float(i % top + 1) / 6;
+    memcpy(x.cpuData, inputs.data(), x.GetBytes());
+    memcpy(ids.cpuData, routes.data(), ids.GetBytes());
+    memcpy(scores.cpuData, mix.data(), scores.GetBytes());
+    for (Data *t : {&x, &ids, &scores}) t->ToDevice(CUDA, std::vector<int>{0});
+    Data out, work[3];
+    auto merge = [&] {
+        DoCudaMergeMOE(x, out, ids, scores, work[0], work[1], work[2], weights.data(), nullptr,
+                       0.f, MoeGateSwiglu, weights.size());
+    };
+    cudaGraph_t graph{};
+    cudaGraphExec_t exec{};
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < rows * top; ++i)
+            routes[i] = pass ? (i % top + 2) : ((i / top + i % top) % experts);
+        Check(cudaMemcpy(ids.cudaData, routes.data(), ids.GetBytes(), cudaMemcpyHostToDevice));
+        if (exec) Check(cudaGraphLaunch(exec, cudaStreamPerThread));
+        else merge();
+        Require(out.dataType == type && work[0].dataType == FLOAT16 && work[1].dataType == FLOAT16,
+                "S884 activation dtype mismatch");
+        std::vector<T> actual(rows * hidden);
+        Check(cudaMemcpy(actual.data(), out.cudaData, out.GetBytes(), cudaMemcpyDeviceToHost));
+        double squared = 0., norm = 0.;
+        for (int row : std::set<int>{0, rows / 2, rows - 1}) {
+            std::vector<double> expected(hidden), activated(inter);
+            for (int slot = 0; slot < top; ++slot) {
+                const int route = row * top + slot, expert = routes[route];
+                const auto &gu = original[2 * expert], &down = original[2 * expert + 1];
+                for (int i = 0; i < inter; ++i) {
+                    double g = 0., u = 0.;
+                    for (int k = 0; k < hidden; ++k) {
+                        const float value = Round(float(inputs[row * hidden + k]), FLOAT16);
+                        g += value * gu.Get(i, k);
+                        u += value * gu.Get(i + inter, k);
+                    }
+                    const float gate = Round(g, FLOAT16), up = Round(u, FLOAT16);
+                    activated[i] = Round(gate / (1.f + std::exp(-gate)) * up, FLOAT16);
+                }
+                for (int h = 0; h < hidden; ++h) {
+                    double value = 0.;
+                    for (int i = 0; i < inter; ++i) value += activated[i] * down.Get(h, i);
+                    expected[h] += mix[route] * Round(value, FLOAT16);
+                }
+            }
+            for (int h = 0; h < hidden; ++h) {
+                const double value = float(T(float(expected[h])));
+                const double diff = float(actual[row * hidden + h]) - value;
+                squared += diff * diff;
+                norm += value * value;
+            }
+        }
+        const double relative = std::sqrt(squared / std::max(norm, 1.e-20));
+        printf("SM70 resident dtype=%d rows=%d pass=%d relative_l2=%.6g\n", int(type), rows, pass, relative);
+        Require(relative < (type == BFLOAT16 ? .01 : .004), "S884 MoE differs from original FP4 weights");
+        if (!pass && rows <= 8) {
+            Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+            merge();
+            Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+            Check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        }
+    }
+    if (exec) Check(cudaGraphExecDestroy(exec));
+    if (graph) Check(cudaGraphDestroy(graph));
+}
+
+static void CheckSm70ResidentExperts() {
+    using namespace fastllm;
+    std::mt19937 rng(241);
+    std::vector<Data *> weights(2 + 2 * 8);
+    std::vector<OracleWeight> original;
+    auto storage = MakeExpertWeights(256, 128, rng, weights, nullptr, &original, true);
+    for (int rows : {128, 1, 4, 9, 33}) {
+        CheckSm70ResidentShape<half>(FLOAT16, rows, rng, weights, original);
+        CheckSm70ResidentShape<float>(FLOAT32, rows, rng, weights, original);
+    }
+    for (int rows : {1, 33})
+        CheckSm70ResidentShape<__nv_bfloat16>(BFLOAT16, rows, rng, weights, original);
+    ReleaseCudaIndexedMoeWeights(weights.data());
+}
+
+static void RunShape(int hidden, int inter, const std::vector<int>& batches, int topk = 3,
+                     bool checkDirect = true, std::initializer_list<fastllm::DataType> types =
+                         {fastllm::BFLOAT16, fastllm::FLOAT16}) {
+    constexpr int experts = 8;
+    using fastllm::Data; using fastllm::DataType; using fastllm::DataDevice;
+    std::mt19937 rng(941);
+    std::vector<Data*> weights(2 * (experts + 1), nullptr), referenceWeights(weights.size(),nullptr);
+    std::vector<OracleWeight> original;
+    auto storage = MakeExpertWeights(hidden, inter, rng, referenceWeights, &weights, &original);
+    for (auto type : types) {
         for (int batch : batches) {
             std::vector<float> inputValues(size_t(batch)*hidden), routeScores(size_t(batch)*topk);
             std::vector<int32_t> indices(size_t(batch)*topk);
@@ -151,7 +379,28 @@ static void RunShape(int hidden, int inter, const std::vector<int>& batches, int
                               reinterpret_cast<uint16_t*>(linearExpanded.cpuData)[i];
             printf("linear dtype=%d hidden=%d inter=%d batch=%d mismatches=%zu\n",
                    int(type),hidden,inter,batch,mismatches);fflush(stdout);
-            Require(mismatches==0,"compact expert linear differs bitwise from FP32-scale layout");
+            if (mismatches && type == DataType::FLOAT16 && (batch == 2 || batch == 3) &&
+                FastllmCudaRuntimeArch() == 60) {
+                // The compact 2/3-row kernel sums within each warp first. The
+                // canonical layout folds the two warps first. Bound differing
+                // roundings by the adjacent FP16 values of the FP64 dot.
+                const auto &weight = original[2];
+                const auto *compact = reinterpret_cast<const half *>(linearCompact.cpuData);
+                const auto *expanded = reinterpret_cast<const half *>(linearExpanded.cpuData);
+                for (int i = 0; i < batch * weight.rows; ++i) {
+                    if (__half2float(compact[i]) == __half2float(expanded[i])) continue;
+                    double sum = 0;
+                    for (int col = 0; col < hidden; ++col)
+                        sum += inputValues[(i / weight.rows) * hidden + col] * weight.Get(i % weight.rows, col);
+                    const float low = __half2float(__float2half_rd(float(sum)));
+                    const float high = __half2float(__float2half_ru(float(sum)));
+                    for (half v : {compact[i], expanded[i]})
+                        Require(__half2float(v) >= low && __half2float(v) <= high,
+                                "Pascal small expert GEMV exceeds FP64 rounding interval");
+                }
+            } else {
+                Require(mismatches==0,"compact expert linear differs bitwise from FP32-scale layout");
+            }
             int32_t* deviceIndices=nullptr;float* deviceScores=nullptr;
             Check(cudaMalloc(&deviceIndices,indices.size()*sizeof(int32_t)));
             Check(cudaMalloc(&deviceScores,routeScores.size()*sizeof(float)));
@@ -168,6 +417,24 @@ static void RunShape(int hidden, int inter, const std::vector<int>& batches, int
             Require(output.GetBytes()==referenceOutput.GetBytes() &&
                 memcmp(output.cpuData,referenceOutput.cpuData,output.GetBytes())==0,
                 "compact output differs bitwise from native FP32-scale layout");
+            if (type == DataType::FLOAT16 && FastllmCudaRuntimeArch() == 60 && batch <= 4) {
+                // HC dispatches through the regular operator with FP32 tensors on both sides.
+                using namespace fastllm;
+                Data x(FLOAT32, {batch, hidden}, inputValues), y(FLOAT32, x.dims), scratch[3], curInput, curOutput;
+                x.ToDevice(CUDA, std::vector<int>{0});
+                y.ToDevice(CUDA, std::vector<int>{0}, false);
+                Data ids(INT32, {batch, topk}, CUDA, deviceIndices);
+                Data scores(FLOAT32, {batch, topk}, CUDA, deviceScores);
+                std::vector<Data *> biases(referenceWeights.size(), nullptr);
+                MergeMOE(x, ids, scores, referenceWeights, biases, scratch[0], scratch[1], scratch[2],
+                         curInput, curOutput, 0.f, y, 0, MoeActivationPrecision::AllowQuantized);
+                Require(y.dataDevice == CUDA, "Pascal FP32 HC fell back to the host");
+                y.ToDevice(CPU);
+                for (size_t i = 0; i < inputValues.size(); ++i)
+                    Require(reinterpret_cast<float *>(y.cpuData)[i] == __half2float(reinterpret_cast<half *>(referenceOutput.cpuData)[i]),
+                            "Pascal FP32 HC result differs from the FP16 experts");
+                printf("PASS Pascal FP32 HC with FP16 experts, batch=%d\n", batch);
+            }
             if (batch == 1 && checkDirect) {
                 auto runDirect = type == DataType::BFLOAT16 ? FastllmCudaBFloat16MergeMOENVFP4Batch1
                                                            : FastllmCudaHalfMergeMOENVFP4Batch1;
@@ -375,6 +642,20 @@ int main(int argc,char**argv) {
         int devices=0;auto status=cudaGetDeviceCount(&devices);
         if(status==cudaErrorNoDevice || status==cudaErrorInsufficientDriver || !devices)return 77;
         Check(status);cudaDeviceProp properties;Check(cudaGetDeviceProperties(&properties,0));
+        if (properties.major == 6 && properties.minor == 0) {
+            FastllmCudaSetDevice(0);
+            RunShape(2048, 512, argc > 1 ? std::vector<int>{1, 3} : std::vector<int>{1, 2, 3, 4, 17, 32},
+                     8, false, {fastllm::FLOAT16});
+            return 0;
+        }
+        if (properties.major == 7 && properties.minor == 0) {
+            FastllmCudaSetDevice(0);
+            CheckSm70Fp32Graph();
+            CheckSm70Fp16PrefillThenDecode();
+            CheckSm70ResidentExperts();
+            puts("SM70 NVFP4 FP32 graph replay and FP16 prefill/decode passed");
+            return 0;
+        }
         if(properties.major<8)return 77; // BF16 support is required.
         FastllmCudaSetDevice(0);
         if (properties.major == 12 && properties.minor == 0) {

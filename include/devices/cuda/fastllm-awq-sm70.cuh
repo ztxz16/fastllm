@@ -66,6 +66,9 @@ bool GemmNvfp4(const uint8_t *storage, const half *in, half *out,
 // Transient packing preserves the canonical indexed-decode weights. Expert
 // offsets and the weight pointer table live on the GPU; rows start at firstRow.
 size_t GroupedNvfp4WorkspaceBytes(int K, int N, int experts);
+size_t ResidentNvfp4WorkspaceBytes(int experts);
+bool GroupedResidentNvfp4(uint8_t *const *weights, int experts, int *offsets, int rows,
+                          int K, int N, const half *input, half *output, void *workspace, cudaStream_t stream);
 bool GroupedNvfp4(const uint8_t *const *weights, int experts, const int *offsets,
                   int firstRow, int rows, int K, int N, const half *input,
                   half *output, void *workspace, cudaStream_t stream, bool measureTiles = false);

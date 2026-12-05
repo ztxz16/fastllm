@@ -13,6 +13,7 @@
 #include "kvmem.h"
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/fastllm-fp8-auxiliary.h"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #endif
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
@@ -645,6 +646,8 @@ namespace fastllm {
     };
 
     std::string GetDataTypeName(DataType type) {
+        // This is a resident CUDA layout, so omit it from checkpoint dtype overrides.
+        if (type == NVFP4_BLOCK_16_S884) return "nvfp4_block_16_s884";
         if (dataTypeNames.find(type) != dataTypeNames.end()) {
             return dataTypeNames[type][0];
         } else if (type >= DataType::DATA_GGUF_FORMAT && type < DataType::DATA_GGUF_FORMAT_END) {
@@ -850,6 +853,8 @@ namespace fastllm {
         } else if (type == DataType::NVFP4_BLOCK_16 || type == DataType::NVFP4_BLOCK_16_PLANAR) {
             int blocks = (columns - 1) / 16 + 1;
             return rows * blocks * (8 + sizeof(float));
+        } else if (type == DataType::NVFP4_BLOCK_16_S884) {
+            return rows * (columns / 16) * (8 + sizeof(uint16_t));
         } else if (type == DataType::NVFP4_BLOCK_16_E8M0) {
             int blocks = (columns - 1) / 16 + 1;
             return rows * blocks * (8 + sizeof(uint8_t));
@@ -1214,6 +1219,7 @@ namespace fastllm {
             FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+        RetireCudaNvfp4ExpertTable(*this);
 #endif
 
         if (ori.kvMemConfig || kvMemConfig || ori.kvStorageOwner || kvStorageOwner) {
@@ -2044,6 +2050,9 @@ namespace fastllm {
         } else if (this->dataType == DataType::NVFP4) {
             this->unitSize = 1;
             this->unitSizeDiv = 2;
+        } else if (this->dataType == DataType::NVFP4_BLOCK_16_S884) {
+            this->unitSize = 10;
+            this->unitSizeDiv = 16;
         } else if (this->dataType == DataType::FP4_E2M1) {
             this->unitSize = 9;
             this->unitSizeDiv = 16;
@@ -2408,6 +2417,7 @@ namespace fastllm {
             FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+        RetireCudaNvfp4ExpertTable(*this);
 #endif
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -2636,6 +2646,7 @@ namespace fastllm {
             FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+        RetireCudaNvfp4ExpertTable(*this);
 #endif
         if (!this->kvMemCache && this->isPagedKVCache && !this->pageIndex.empty()) {
             this->pagedKVCacheData->ReleasePageIndices(this->pageIndex);
@@ -3015,6 +3026,7 @@ namespace fastllm {
             FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+        RetireCudaNvfp4ExpertTable(*this);
 #endif
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)

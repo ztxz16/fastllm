@@ -378,6 +378,8 @@ namespace fastllm {
         // Internal CPU row layout: one FP32 global multiplier followed by
         // [8 packed E2M1 bytes, 1 raw E4M3 scale byte] per block of 16.
         NVFP4_BLOCK_16_E4M3_PACKED = 1012,
+        // Resident Volta expert matrix: TurboMind s884 E2M1 stripes followed by FP16 scales.
+        NVFP4_BLOCK_16_S884 = 1013,
         INF_INT8_PERCHANNEL = 2000, // 推理用的int8, per channel量化
         INF_INT8_GROUP128 = 2001, // 推理用的int8, per group量化，group = 128
         INF_INT8_GROUP32 = 2002, // 推理用的int8, per group量化，group = 32

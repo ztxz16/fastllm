@@ -25,6 +25,7 @@
 
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
+#include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
 
@@ -10950,6 +10951,19 @@ namespace fastllm {
     }
 #endif
 
+    static void RunCudaExpertLinear(Data &input, Data &weight, Data &output) {
+        DoCudaLinearReshape(input, weight, output);
+        if (input.dataType == FLOAT16 && weight.dataType == NVFP4_BLOCK_16 && !weight.IsRepacked) {
+            // Decode and prefill share these weights. An in-place dense GEMM
+            // repack would invalidate the indexed gate and down kernels.
+            output.Allocate(false);
+            AssertInFastLLM(FastllmCudaHalfExpertLinearNVFP4Block16(input, weight, output),
+                "CUDA NVFP4 expert linear failed.");
+            return;
+        }
+        DoCudaLinear(input, weight, *GetEmptyData(), output);
+    }
+
     static void RunCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
                         Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch, float swigluLimit, bool deepSeekV41, MoeActivationPrecision precision) {
         int curDeviceId = FastllmCudaGetDevice();
@@ -10969,6 +10983,14 @@ namespace fastllm {
         clearIfOnOtherDevice(w2);
         clearIfOnOtherDevice(w3);
         clearIfOnOtherDevice(output);
+#ifndef USE_ROCM
+        if (weightsBatch >= 4 && weights[2] && weights[2]->dataType == NVFP4_BLOCK_16_S884) {
+            AssertInFastLLM(gateType == MoeGateSwiglu && swigluLimit == 0.f && !deepSeekV41 &&
+                            (!weights[0] || sharedScale == 0.f), "Unsupported Volta packed MoE activation.");
+            RunCudaSm70PackedMoe(input, index, score, output, w1, w2, w3, weights, weightsBatch);
+            return;
+        }
+#endif
         if (deepSeekV41) {
             AssertInFastLLM(gateType == MoeGateSwiglu, "V4.1 MoE requires SwiGLU.");
             if (FastllmCudaExl3Moe(input, output, index, score, weights, weightsBatch, swigluLimit)) return;
@@ -11007,10 +11029,10 @@ namespace fastllm {
                 return;
             }
 #ifndef USE_ROCM
-            if (swigluLimit == 0.0f && gateType == MoeGateSwiglu &&
-                FastllmCudaFloat32MergeMOEBFloat16Indexed(
-                    input, index, score, w3, w1, w2, output, weights, weightsBatch)) {
-                return;
+            if (swigluLimit == 0.f && gateType == MoeGateSwiglu) {
+                if (FastllmCudaFloat32MergeMOEBFloat16Indexed(
+                        input, index, score, w3, w1, w2, output, weights, weightsBatch)) return;
+                if (TryCudaSm70Nvfp4Decode(input, index, score, w1, output, weights, weightsBatch, sharedScale)) return;
             }
             if (swigluLimit == 0.f && precision == MoeActivationPrecision::AllowQuantized &&
                 TryCudaResidentFp8MoE(input, output, index, score, w1, weights, weightsBatch, sharedScale, gateType)) return;
@@ -11114,13 +11136,11 @@ namespace fastllm {
                         continue;
                     }
 
-                    DoCudaLinearReshape(input, *weights[idx * 2], w3);
-                    DoCudaLinear(input, *weights[idx * 2], *GetEmptyData(), w3);
+                    RunCudaExpertLinear(input, *weights[idx * 2], w3);
 
                     ApplyCudaMoeGate(w3, w1, gateType, false, swigluLimit);
 
-                    DoCudaLinearReshape(w1, *weights[idx * 2 + 1], w2);
-                    DoCudaLinear(w1, *weights[idx * 2 + 1], *GetEmptyData(), w2);
+                    RunCudaExpertLinear(w1, *weights[idx * 2 + 1], w2);
                     if (!wroteOutput) {
                         output.dataType = w2.dataType;
                         output.Resize(w2.dims);
@@ -11235,13 +11255,11 @@ namespace fastllm {
                         cudaIndex + startIdx[i]
                     );
 
-                    DoCudaLinearReshape(tempInput, *weights[i * 2], tempMiddle);
-                    DoCudaLinear(tempInput, *weights[i * 2], *GetEmptyData(), tempMiddle);
+                    RunCudaExpertLinear(tempInput, *weights[i * 2], tempMiddle);
 
                     ApplyCudaMoeGate(tempMiddle, tempSwiglu, gateType, false, swigluLimit);
 
-                    DoCudaLinearReshape(tempSwiglu, *weights[i * 2 + 1], tempOutput);
-                    DoCudaLinear(tempSwiglu, *weights[i * 2 + 1], *GetEmptyData(), tempOutput);
+                    RunCudaExpertLinear(tempSwiglu, *weights[i * 2 + 1], tempOutput);
 
                     FastllmCudaPickOutput (
                         (uint8_t*)tempOutput.cudaData, 
@@ -11291,6 +11309,23 @@ namespace fastllm {
              (weightsBatch > 2 && weights[2] && weights[2]->dataType == DataType::EXL3));
         const auto precision = intParams.find("allowQuantizedExpertActivations");
         const bool allowQuantized = precision != intParams.end() && precision->second != 0;
+#ifndef USE_ROCM
+        // HC supplies FP32. The Pascal block-16 experts consume FP16 and return the routed sum to HC.
+        if (allowQuantized && input.dataType == FLOAT32 && weightsBatch >= 4 && weights[2] &&
+            weights[2]->dataType == NVFP4_BLOCK_16 && !deepSeekV41 && gateType == MoeGateSwiglu &&
+            swigluLimit == 0.f && input.Count(0) <= INT_MAX && FastllmCudaRuntimeArch() == 60) {
+            Data halfInput(FLOAT16, input.dims), halfOutput(FLOAT16, output.dims);
+            halfInput.ToDevice(CUDA, input.dataDeviceIds, false);
+            halfOutput.ToDevice(CUDA, input.dataDeviceIds, false);
+            halfInput.Allocate(false);
+            FastllmFloatToHalf(input.cudaData, halfInput.cudaData, input.Count(0));
+            RunCudaMergeMOE(halfInput, halfOutput, index, score, w1, w2, w3, weights, biass,
+                            sharedScale, gateType, weightsBatch, swigluLimit, false, MoeActivationPrecision::Preserve);
+            output.Allocate(false);
+            FastllmHalfToFloat(halfOutput.cudaData, output.cudaData, halfOutput.Count(0));
+            return;
+        }
+#endif
         RunCudaMergeMOE(
             input, output, index, score, w1, w2, w3, weights, biass, sharedScale, gateType, weightsBatch, swigluLimit, deepSeekV41,
             allowQuantized ? MoeActivationPrecision::AllowQuantized : MoeActivationPrecision::Preserve

@@ -140,6 +140,10 @@ static void Sparse(int rows, int kh, int group, int dim, int width, int length, 
         return decode ? FastllmCudaQwen4SparseDecode(q, key, value, ids, out, group, scale, meta)
                       : FastllmCudaQwen4SparsePrefill(q, key, value, ids, out, group, scale);
     };
+    if (!decode && group > 16 && FastllmCudaRuntimeArch() == 70) {
+        Check(!dispatch(k, v, b), "Volta wide-group prefill must fall back");
+        return;
+    }
     auto now = [&] { Check(dispatch(k, v, b), "indexed sparse rejected"); };
     old();
     now();
@@ -425,9 +429,13 @@ int main(int argc, char **argv) {
         int devices = 0;
         cudaDeviceProp properties{};
         if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0 ||
-            cudaGetDeviceProperties(&properties, 0) != cudaSuccess ||
-            properties.major * 10 + properties.minor < 75) {
-            puts("FASTLLM_TEST_SKIP_NO_DEVICE: sparse prefill requires SM75+");
+            cudaGetDeviceProperties(&properties, 0) != cudaSuccess) {
+            puts("FASTLLM_TEST_SKIP_NO_DEVICE: no CUDA device");
+            return 0;
+        }
+        const int arch = properties.major * 10 + properties.minor;
+        if (arch != 70 && arch < 75) {
+            puts("FASTLLM_TEST_SKIP_NO_DEVICE: sparse prefill requires SM70 or SM75+");
             return 0;
         }
         FastllmCudaSetDevice(0);
@@ -448,17 +456,20 @@ int main(int argc, char **argv) {
         // Partial GQA head and index tiles, with independently permuted K/V pages.
         Sparse(1024, 1, 12, 256, 2051, 8192, 2);
         Sparse(1024, 2, 8, 256, 1025, 2048, 2);
+        Sparse(2048, 2, 8, 256, 2051, 8192, 3);
         Sparse(128, 1, 16, 256, 2064, 16384, 5);
         Sparse(2048, 1, 16, 256, 2064, 16384, 3);
         Sparse(2048, 1, 32, 256, 2064, 16384, 3);
         Sparse(33, 1, 17, 80, 3071, 4096, 3);
-        Sparse(1, 1, 1, 16, 128, 171, 10, true);
-        Sparse(1, 2, 7, 48, 129, 171, 10, true);
-        Sparse(1, 2, 24, 128, 257, 1024, 10, true);
-        Sparse(1, 2, 12, 256, 2050, 4096, 10, true);
-        Sparse(1, 2, 16, 256, 2064, 65536, 10, true);
-        Sparse(1, 1, 32, 256, 2064, 4096, 10, true);
-        Sparse(1, 1, 17, 80, 3071, 4096, 10, true);
+        if (arch >= 75) {
+            Sparse(1, 1, 1, 16, 128, 171, 10, true);
+            Sparse(1, 2, 7, 48, 129, 171, 10, true);
+            Sparse(1, 2, 24, 128, 257, 1024, 10, true);
+            Sparse(1, 2, 12, 256, 2050, 4096, 10, true);
+            Sparse(1, 2, 16, 256, 2064, 65536, 10, true);
+            Sparse(1, 1, 32, 256, 2064, 4096, 10, true);
+            Sparse(1, 1, 17, 80, 3071, 4096, 10, true);
+        }
         puts("PASS Qwen4 indexed sparse prefill and HyperMix");
         return 0;
     } catch (const std::exception &e) {

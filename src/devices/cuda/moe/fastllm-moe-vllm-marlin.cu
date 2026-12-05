@@ -445,6 +445,13 @@ static bool PrepareNvfp4E4M3MarlinMoeKernels(int device, bool bf16 = false) {
             int threads = 0;
             MarlinMoeKernelFn kernel = GetNvfp4E4M3MarlinMoeKernel(
                 gate, smallBatch, threads, bf16, narrowPrefill);
+            if (configuration == 0 && gate) {
+                // Older PTX can JIT on a newer device, but its Marlin entry is a stub.
+                cudaFuncAttributes image{};
+                if (!kernel || cudaFuncGetAttributes(&image, kernel) != cudaSuccess ||
+                    (image.ptxVersion ? image.ptxVersion : image.binaryVersion) < (bf16 ? 80 : 75))
+                    return false;
+            }
             if (configuration == 3)
                 kernel = gate ? GetBf16Nvfp4MarlinMoeKernel<true, true>(true, false, threads)
                               : GetBf16Nvfp4MarlinMoeKernel<false, true>(true, false, threads);
@@ -548,6 +555,26 @@ static __global__ void Nvfp4PairedGatePrefill(
 #endif
 }
 
+// The decode dispatcher checks the expert shape before selecting this kernel.
+// Keeping N, K and the routing stride constant removes runtime divisions from
+// tile addressing. The eight-slot loader counts valid routes with a warp ballot.
+template<bool Gate, int NBlocks, int KBlocks>
+static __global__ void Sm75Nvfp4Decode(
+        const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *, const float *,
+        const int4 *scales, const float *global, const int4 *, const int *,
+        const int *sorted, const int *expertIds, const int *padded, const float *scores,
+        int, bool multiply, int, int rows, int, int, int *locks, bool, bool, bool) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+    constexpr int n = Gate ? 1024 : 2048, k = Gate ? 2048 : 512;
+    marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE2M1f.id(),
+        marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(),
+        128, 1, NBlocks, KBlocks, true, 2, 1, false, false, false, false, false, 0, true>(
+        a, b, c, tmp, nullptr, nullptr, scales, global, nullptr, nullptr,
+        sorted, expertIds, padded, scores, Gate ? 8 : 1, !Gate && multiply,
+        k / 16, rows, n, k, locks, false, false, true, blockIdx.x, gridDim.x, blockIdx.y);
+#endif
+}
+
 static bool LaunchNvfp4E4M3MarlinMoe(
         bool gate, bool smallBatch, const void *activation,
         const void *weight, void *output, float *temporaryOutput,
@@ -557,7 +584,7 @@ static bool LaunchNvfp4E4M3MarlinMoe(
         int topk, bool multiplyTopkWeights, int rows, int outputColumns,
         int inputColumns, int *workspace, cudaStream_t stream, int sms,
         bool bf16, bool narrowPrefill, bool singleToken,
-        bool groupedRows = false) {
+        bool groupedRows, bool sm75Decode) {
     int threads = 0;
     MarlinMoeKernelFn kernel = GetNvfp4E4M3MarlinMoeKernel(
         gate, smallBatch, threads, bf16, narrowPrefill);
@@ -588,6 +615,21 @@ static bool LaunchNvfp4E4M3MarlinMoe(
     if (paired) kernel = Nvfp4PairedGatePrefill;
     const int blocksPerSm = narrowPrefill ? 2 : (gate ? 1 : 2);
     int blocks = sms * blocksPerSm;
+    int sharedMemory = GetNvfp4E4M3MarlinMoeSharedMemorySize(
+        gate && !shortN, smallBatch, bf16, narrowPrefill);
+    if (sm75Decode) {
+        // The gate has enough routes to fill the wider N128 tile at four tokens.
+        const bool narrowN = gate && rows < 4;
+        kernel = narrowN ? Sm75Nvfp4Decode<true, 4, 8> :
+                 gate ? Sm75Nvfp4Decode<true, 8, 4> : Sm75Nvfp4Decode<false, 8, 4>;
+        threads = 128;
+        sharedMemory = (gate && singleToken ? 16 : 15) * 1024;
+        blocks = sms * (gate && singleToken ? 3 : 4);
+        // Keep split-K on single-token down for numerical agreement with the decode baseline.
+        if (!gate && !singleToken) {
+            blocks = std::min(blocks, rows * (outputColumns / 128));
+        }
+    }
     if (bf16 && smallBatch && singleToken) {
         // Each route owns one padded 8-row block; the selected kernel has
         // 128-column tiles. Give each tile its full K range when there are
@@ -599,10 +641,7 @@ static bool LaunchNvfp4E4M3MarlinMoe(
             blocks = (int)tiles;
         }
     }
-    kernel<<<dim3(blocks, paired ? 2 : 1), threads,
-             GetNvfp4E4M3MarlinMoeSharedMemorySize(
-                 gate && !shortN, smallBatch, bf16, narrowPrefill),
-             stream>>>(
+    kernel<<<dim3(blocks, paired ? 2 : 1), threads, sharedMemory, stream>>>(
         reinterpret_cast<const int4 *>(activation),
         reinterpret_cast<const int4 *>(weight),
         reinterpret_cast<int4 *>(output),
@@ -918,6 +957,47 @@ __device__ __forceinline__ void BuildGroupedMoeRows(
     }
     __syncthreads();
     if (local) sortedTokenIds[blocks[leader] * 8 + count % 8] = route;
+}
+
+// Four top-8 tokens fit in one warp. Assign equal expert IDs to the same
+// eight-route tile, keeping both the tile and scatter order stable.
+__global__ void BuildDecodeMoeRows32(const int *indices, int *sorted, int *experts,
+                                     int *padded, int expertCount, const float *input, half *activation) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    // Additional warps convert the FP32 residual in parallel with route packing.
+    if (blockIdx.x) {
+        const int shift = ((blockIdx.x - 1) * blockDim.x + threadIdx.x) * 4;
+        const float4 x = *reinterpret_cast<const float4 *>(input + shift);
+        auto *out = reinterpret_cast<half2 *>(activation + shift);
+        // Match FastllmCudaFloat2HalfKernel at the expert input boundary.
+        out[0] = __halves2half2(__float2half_rz(x.x), __float2half_rz(x.y));
+        out[1] = __halves2half2(__float2half_rz(x.z), __float2half_rz(x.w));
+        return;
+    }
+    constexpr unsigned full = 0xffffffffu;
+    constexpr int routes = 32;
+    const int lane = threadIdx.x, expert = indices[lane];
+    const bool valid = unsigned(expert) < unsigned(expertCount);
+    const unsigned bit = 1u << lane, preceding = bit - 1;
+    const unsigned peers = __match_any_sync(full, expert);
+    const int rank = __popc(peers & preceding);
+    const bool startsTile = valid && rank % 8 == 0;
+    const unsigned leaders = __ballot_sync(full, startsTile);
+    if (lane == 0) *padded = __popc(leaders) * 8;
+    if (startsTile) {
+        const int tile = __popc(leaders & preceding);
+        experts[tile] = expert;
+        const int4 padding = make_int4(routes, routes, routes, routes);
+        reinterpret_cast<int4 *>(sorted)[2 * tile] = padding;
+        reinterpret_cast<int4 *>(sorted)[2 * tile + 1] = padding;
+    }
+    __syncwarp();
+    if (valid) {
+        const int leader = 31 - __clz(peers & leaders & (preceding | bit));
+        const int tile = __popc(leaders & ((1u << leader) - 1));
+        sorted[tile * 8 + rank % 8] = lane;
+    }
+#endif
 }
 
 __global__ void BuildGroupedMoeRowsKernel(
@@ -4509,8 +4589,12 @@ static bool RunNvfp4E4M3MarlinMoe(
     }
 
     constexpr int threads = 256;
+    const bool sm75Decode = !bf16 && smallBatch && batch <= 4 && topk == 8 &&
+        cache->hidden == 2048 && cache->intermediate == 512 && FastllmCudaRuntimeArch() == 75;
+    const bool packDecodeRows = sm75Decode && batch == 4 && !skipAbsent;
+    const bool convertDecodeInput = packDecodeRows && input.dataType == fastllm::FLOAT32;
     const void *marlinInput = input.cudaData;
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == fastllm::DataType::FLOAT32 && !convertDecodeInput) {
         FastllmCudaFloat2HalfKernel<<<
             (inputElements + threads - 1) / threads,
             threads, 0, stream>>>(
@@ -4530,7 +4614,14 @@ static bool RunNvfp4E4M3MarlinMoe(
         batch >= fastllm::FastllmCudaGetLinearExactBatchThreshold();
     const int32_t *sorted = routeStorage->sortedTokenIds, *padded = routeStorage->numTokensPadded;
     const int32_t *gateExperts = routeStorage->gateExpertIds, *downExperts = routeStorage->downExpertIds;
-    if (groupedRows) {
+    if (packDecodeRows) {
+        downExperts = gateExperts;
+        const int blocks = 1 + (convertDecodeInput ? inputElements / (4 * 32) : 0);
+        BuildDecodeMoeRows32<<<blocks, 32, 0, stream>>>(indices, routeStorage->sortedTokenIds,
+            routeStorage->gateExpertIds, routeStorage->numTokensPadded, cache->experts,
+            static_cast<const float *>(input.cudaData), static_cast<half *>(activation.cudaData));
+        if (convertDecodeInput) marlinInput = activation.cudaData;
+    } else if (groupedRows) {
         BuildGroupedMoeRowsKernel<<<1, 128, 0, stream>>>(
             indices, routeStorage->sortedTokenIds, routeStorage->gateExpertIds,
             routeStorage->downExpertIds, routeStorage->numTokensPadded, routes, cache->experts);
@@ -4565,7 +4656,7 @@ static bool RunNvfp4E4M3MarlinMoe(
             padded, scores, topk, false,
             batch, cache->intermediate * 2, cache->hidden,
             cache->workspace, stream, cache->sms,
-            bf16, narrowPrefill, batch == 1, groupedRows)) {
+            bf16, narrowPrefill, batch == 1, groupedRows, sm75Decode)) {
         FailNvfp4E4M3MarlinAfterRepack(
             "gate/up Marlin launch", cache.get());
     }
@@ -4595,7 +4686,7 @@ static bool RunNvfp4E4M3MarlinMoe(
             padded, scores, 1, !bf16 && !customActivation,
             routes, cache->hidden, cache->intermediate,
             cache->workspace, stream, cache->sms,
-            bf16, narrowPrefill, batch == 1, groupedRows)) {
+            bf16, narrowPrefill, batch == 1, groupedRows, sm75Decode)) {
         FailNvfp4E4M3MarlinAfterRepack(
             "down Marlin launch", cache.get());
     }

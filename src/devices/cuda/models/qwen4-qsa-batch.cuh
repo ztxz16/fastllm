@@ -537,6 +537,16 @@ __global__ __launch_bounds__(256) void Attention(Batch batch,Geometry g,
     __shared__ float scores[H][Chunk];
     __shared__ int ids[Chunk];
     __shared__ uint64_t ko[Chunk],vo[Chunk];
+    // SelectExpand packs at most length valid positions at the start of each
+    // row. Keep the graph grid fixed while skipping fully masked splits.
+    if (!valid || chunk * Chunk >= length) {
+        float *out = partials + ((uint64_t(row) * splits + chunk) * g.heads
+                                + kvh * groups + firstHead) * (D + 2);
+        for (int i = tid; i < heads * (D + 2); i += blockDim.x) {
+            out[i] = i % (D + 2) == D ? -FLT_MAX : 0.0f;
+        }
+        return;
+    }
     // Query storage is dead before the cell-major probabilities are written.
     float (*prob)[H]=reinterpret_cast<float (*)[H]>(&q[0][0]);
     static_assert(Chunk<=D && H<=16 && H%4==0,"QSA tile storage");
@@ -837,6 +847,99 @@ static bool Qwen4ValidBatchKV(const FastllmCudaQwen4QSARequest &request, fastllm
             (request.key->pageLen > 0 && request.key->pageLen == request.value->pageLen));
 }
 
+static bool AlignedFp16QsaDecodeRequests(const std::vector<FastllmCudaQwen4QSARequest> &requests) {
+    if (requests.front().key->dataType != fastllm::FLOAT16) return false;
+    return std::all_of(requests.begin(), requests.end(), [](const auto &r) {
+        return ((uintptr_t(Qwen4CachePayload(*r.key)) | uintptr_t(Qwen4CachePayload(*r.value)) |
+                 uintptr_t(r.tailKeys->cudaData) | uintptr_t(r.rawKeyCapture ? r.rawKeyCapture->cudaData : nullptr) |
+                 r.key->strides[0] * sizeof(half) | r.value->strides[0] * sizeof(half)) & 7) == 0;
+    });
+}
+
+template<class Batch>
+static void PrepareQsaRequests(const std::vector<Batch> &batches,
+        const std::vector<FastllmCudaQwen4QSARequest> &requests,
+        fastllm_qsa_batch::Geometry g, const fastllm_qsa_batch::QsaInvFreq &invFreqs,
+        const fastllm::Data &queryGate, const fastllm::Data &key, const fastllm::Data &value,
+        const fastllm::Data &indexProjection, const fastllm::Data &queryNorm, const fastllm::Data &keyNorm,
+        const fastllm::Data &indexQueryNorm, const fastllm::Data &indexKeyNorm,
+        fastllm::Data &query, fastllm::Data &indexQuery, fastllm::Data &indices, fastllm::Data *pagedBatchMeta,
+        int capacity, int maxRequestRows, bool enableFused) {
+    using namespace fastllm_qsa_batch;
+    const bool canFusedDecodePrep = enableFused && maxRequestRows == 1 && (g.dim == 128 || g.dim == 256) &&
+        (g.indexDim == 128 || g.indexDim == 256) && g.rotary <= 128 && g.rotary % 4 == 0 &&
+        AlignedFp16QsaDecodeRequests(requests) &&
+        ((uintptr_t(queryGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) | uintptr_t(indexProjection.cudaData)) & 7) == 0 &&
+        ((uintptr_t(queryNorm.cudaData) | uintptr_t(keyNorm.cudaData) | uintptr_t(indexQueryNorm.cudaData)) & 15) == 0;
+    if (canFusedDecodePrep) {
+        for (const auto &p : batches) {
+            const int n = p.RowCount();
+            for (int i = 0; i < n;) {
+                const int count = std::min(65535, n - i), first = p.first + i;
+                PrepareDecodeFused<<<dim3(g.heads + g.keyHeads + g.indexHeads + 1, count), 64, 0, cudaStreamPerThread>>>(
+                    p, g, invFreqs,
+                    (const half*)queryGate.cudaData, (const half*)key.cudaData,
+                    (const half*)value.cudaData, (const half*)indexProjection.cudaData,
+                    (const float*)queryNorm.cudaData, (const float*)keyNorm.cudaData,
+                    (const float*)indexQueryNorm.cudaData, (const float*)indexKeyNorm.cudaData,
+                    (half*)query.cudaData, (half*)indexQuery.cudaData, first);
+                Scores<<<dim3((capacity + 7) / 8, count), 256, 0, cudaStreamPerThread>>>(
+                    p, g, (const half*)indexQuery.cudaData, first);
+                SelectExpand<<<count, 256, 0, cudaStreamPerThread>>>(
+                    p, g, (int32_t*)indices.cudaData,
+                    pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr, first);
+                i += count;
+            }
+        }
+        return;
+    }
+    const int region = FastllmCudaGraphBeginIndependentRegion();
+    for (const auto &p : batches) {
+        Compress<<<p.count,64,0,cudaStreamPerThread>>>(p,g,invFreqs,(const half*)indexProjection.cudaData,(const float*)indexKeyNorm.cudaData);
+        const int n = p.RowCount();
+        for (int i = 0; i < n;) {
+            const int count = std::min(65535,n-i), first = p.first+i;
+            Prepare<true><<<dim3(g.indexHeads,count),64,0,cudaStreamPerThread>>>(p,g,invFreqs,
+                nullptr,nullptr,nullptr,(const half*)indexProjection.cudaData,nullptr,nullptr,
+                (const float*)indexQueryNorm.cudaData,nullptr,(half*)indexQuery.cudaData,first);
+            bool launchedMulti = false;
+            if constexpr (std::is_same_v<Batch, Requests> || std::is_same_v<Batch, IndirectRequests>) {
+                const int gridX = (capacity + 31) / 32;
+                if (i == 0 && count == n && p.count > 0 && gridX > 0 && gridX <= 65535 &&
+                    g.indexDim == 128 && g.indexHeads > 0 && g.indexHeads <= 8 &&
+                    maxRequestRows >= 2 && maxRequestRows <= 8) {
+                    if (g.indexHeads <= 4) {
+                        ScoresMultiRow<4, Batch><<<dim3(gridX, p.count), 256, 0, cudaStreamPerThread>>>(
+                            p, g, (const half*)indexQuery.cudaData);
+                    } else {
+                        ScoresMultiRow<8, Batch><<<dim3(gridX, p.count), 256, 0, cudaStreamPerThread>>>(
+                            p, g, (const half*)indexQuery.cudaData);
+                    }
+                    launchedMulti = true;
+                }
+            }
+            if (!launchedMulti) {
+                Scores<<<dim3((capacity+7)/8,count),256,0,cudaStreamPerThread>>>(p,g,(const half*)indexQuery.cudaData,first);
+            }
+            SelectExpand<<<count,256,0,cudaStreamPerThread>>>(p,g,(int32_t*)indices.cudaData,
+                pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr,first);
+            i+=count;
+        }
+    }
+    if (region) {FastllmCudaGraphMarkParallelFirstDone(region);FastllmCudaGraphMarkParallelSecondBegin(region);}
+    for (const auto &p : batches) {
+        const int n = p.RowCount();
+        for (int i = 0; i < n;) {
+            const int count = std::min(65535,n-i);
+            Prepare<false><<<dim3(g.heads+g.keyHeads,count),64,0,cudaStreamPerThread>>>(p,g,invFreqs,
+                (const half*)queryGate.cudaData,(const half*)key.cudaData,(const half*)value.cudaData,nullptr,
+                (const float*)queryNorm.cudaData,(const float*)keyNorm.cudaData,nullptr,(half*)query.cudaData,nullptr,p.first+i);
+            i+=count;
+        }
+    }
+    if (region) FastllmCudaGraphMarkParallelJoin(region);
+}
+
 bool FastllmCudaQwen4QSABatchGraph(
         const std::vector<FastllmCudaQwen4QSARequest> &requests,
         const fastllm::Data &queryGate, const fastllm::Data &key, const fastllm::Data &value,
@@ -976,84 +1079,10 @@ bool FastllmCudaQwen4QSABatchGraph(
         }
     }
     const QsaInvFreq invFreqs = MakeQsaInvFreq(rotaryDim, theta);
-    const bool canFusedDecodePrep = !fp8KV && maxRequestRows == 1 && (headDim == 128 || headDim == 256) &&
-        (indexDim == 128 || indexDim == 256) && rotaryDim <= 128 && rotaryDim % 4 == 0 &&
-        std::all_of(requests.begin(), requests.end(), [](const auto &r) {
-            return ((uintptr_t(Qwen4CachePayload(*r.key)) | uintptr_t(Qwen4CachePayload(*r.value)) |
-                     uintptr_t(r.tailKeys->cudaData) | uintptr_t(r.rawKeyCapture ? r.rawKeyCapture->cudaData : nullptr) |
-                     r.key->strides[0] * sizeof(half) | r.value->strides[0] * sizeof(half)) & 7) == 0;
-        }) && ((uintptr_t(queryGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) |
-                 uintptr_t(indexProjection.cudaData)) & 7) == 0 &&
-        ((uintptr_t(queryNorm.cudaData) | uintptr_t(keyNorm.cudaData) | uintptr_t(indexQueryNorm.cudaData)) & 15) == 0;
     auto prepare = [&](const auto &batches) {
-        if (canFusedDecodePrep) {
-            for (const auto &p : batches) {
-                const int n = p.RowCount();
-                for (int i = 0; i < n;) {
-                    const int count = std::min(65535, n - i), first = p.first + i;
-                    PrepareDecodeFused<<<dim3(heads + keyHeads + indexHeads + 1, count), 64, 0, cudaStreamPerThread>>>(
-                        p, g, invFreqs,
-                        (const half*)queryGate.cudaData, (const half*)key.cudaData,
-                        (const half*)value.cudaData, (const half*)indexProjection.cudaData,
-                        (const float*)queryNorm.cudaData, (const float*)keyNorm.cudaData,
-                        (const float*)indexQueryNorm.cudaData, (const float*)indexKeyNorm.cudaData,
-                        (half*)query.cudaData, (half*)indexQuery.cudaData, first);
-                    Scores<<<dim3((capacity + 7) / 8, count), 256, 0, cudaStreamPerThread>>>(
-                        p, g, (const half*)indexQuery.cudaData, first);
-                    SelectExpand<<<count, 256, 0, cudaStreamPerThread>>>(
-                        p, g, (int32_t*)indices.cudaData,
-                        pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr, first);
-                    i += count;
-                }
-            }
-            return;
-        }
-            const int region = FastllmCudaGraphBeginIndependentRegion();
-        for (const auto &p : batches) {
-            Compress<<<p.count,64,0,cudaStreamPerThread>>>(p,g,invFreqs,(const half*)indexProjection.cudaData,(const float*)indexKeyNorm.cudaData);
-            const int n = p.RowCount();
-            for (int i = 0; i < n;) {
-                const int count = std::min(65535,n-i), first = p.first+i;
-                Prepare<true><<<dim3(indexHeads,count),64,0,cudaStreamPerThread>>>(p,g,invFreqs,
-                    nullptr,nullptr,nullptr,(const half*)indexProjection.cudaData,nullptr,nullptr,
-                    (const float*)indexQueryNorm.cudaData,nullptr,(half*)indexQuery.cudaData,first);
-                bool launchedMulti = false;
-                using BatchT = std::decay_t<decltype(p)>;
-                if constexpr (std::is_same_v<BatchT, Requests> || std::is_same_v<BatchT, IndirectRequests>) {
-                    const int gridX = (capacity + 31) / 32;
-                    if (i == 0 && count == n && p.count > 0 && gridX > 0 && gridX <= 65535 &&
-                        g.indexDim == 128 && g.indexHeads > 0 && g.indexHeads <= 8 &&
-                        maxRequestRows >= 2 && maxRequestRows <= 8) {
-                        if (g.indexHeads <= 4) {
-                            ScoresMultiRow<4, BatchT><<<dim3(gridX, p.count), 256, 0, cudaStreamPerThread>>>(
-                                p, g, (const half*)indexQuery.cudaData);
-                        } else {
-                            ScoresMultiRow<8, BatchT><<<dim3(gridX, p.count), 256, 0, cudaStreamPerThread>>>(
-                                p, g, (const half*)indexQuery.cudaData);
-                        }
-                        launchedMulti = true;
-                    }
-                }
-                if (!launchedMulti) {
-                    Scores<<<dim3((capacity+7)/8,count),256,0,cudaStreamPerThread>>>(p,g,(const half*)indexQuery.cudaData,first);
-                }
-                SelectExpand<<<count,256,0,cudaStreamPerThread>>>(p,g,(int32_t*)indices.cudaData,
-                    pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr,first);
-                i+=count;
-            }
-        }
-        if (region) {FastllmCudaGraphMarkParallelFirstDone(region);FastllmCudaGraphMarkParallelSecondBegin(region);}
-        for (const auto &p : batches) {
-            const int n = p.RowCount();
-            for (int i = 0; i < n;) {
-                const int count = std::min(65535,n-i);
-                Prepare<false><<<dim3(heads+keyHeads,count),64,0,cudaStreamPerThread>>>(p,g,invFreqs,
-                    (const half*)queryGate.cudaData,(const half*)key.cudaData,(const half*)value.cudaData,nullptr,
-                    (const float*)queryNorm.cudaData,(const float*)keyNorm.cudaData,nullptr,(half*)query.cudaData,nullptr,p.first+i);
-                i+=count;
-            }
-        }
-        if (region) FastllmCudaGraphMarkParallelJoin(region);
+        PrepareQsaRequests(batches, requests, g, invFreqs, queryGate, key, value, indexProjection,
+            queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
+            pagedBatchMeta, capacity, maxRequestRows, true);
     };
     if (decode.empty()) prepare(packs); else prepare(decode);
     if (pagedDecode) {
@@ -1172,6 +1201,10 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
     }
     // Graph replay embeds the MMA storage specialization as well as the page layout.
     if (requests.front().key->dataType == FP8_E4M3) cacheLayouts |= 8;
+    // A replacement request can change the alignment required by the captured SM75 decode kernel.
+    constexpr int alignedDecodeLayout = 1 << 2;
+    if (rows == int(requests.size()) && FastllmCudaRuntimeArch() == 75 && AlignedFp16QsaDecodeRequests(requests))
+        cacheLayouts |= alignedDecodeLayout;
     return true;
 }
 
@@ -1233,57 +1266,9 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
     const auto *dItems = static_cast<const Request *>(devicePack);
     std::vector<IndirectRequests> indirectPacks{IndirectRequests{dItems, int(requests.size()), 0, rows}};
 
-    const int region = FastllmCudaGraphBeginIndependentRegion();
-    for (const auto &p : indirectPacks) {
-        Compress<<<p.count, 64, 0, cudaStreamPerThread>>>(
-            p, g, invFreqs, (const half*)indexProjection.cudaData, (const float*)indexKeyNorm.cudaData);
-        const int n = p.RowCount();
-        for (int i = 0; i < n;) {
-            const int count = std::min(65535, n - i), first = p.first + i;
-            Prepare<true><<<dim3(indexHeads, count), 64, 0, cudaStreamPerThread>>>(
-                p, g, invFreqs, nullptr, nullptr, nullptr, (const half*)indexProjection.cudaData,
-                nullptr, nullptr, (const float*)indexQueryNorm.cudaData, nullptr,
-                (half*)indexQuery.cudaData, first);
-            bool launchedMulti = false;
-            const int gridX = (capacity + 31) / 32;
-            if (i == 0 && count == n && p.count > 0 && gridX > 0 && gridX <= 65535 &&
-                g.indexDim == 128 && g.indexHeads > 0 && g.indexHeads <= 8 &&
-                maxRequestRows >= 2 && maxRequestRows <= 8) {
-                if (g.indexHeads <= 4) {
-                    ScoresMultiRow<4, IndirectRequests><<<dim3(gridX, p.count), 256, 0, cudaStreamPerThread>>>(
-                        p, g, (const half*)indexQuery.cudaData);
-                } else {
-                    ScoresMultiRow<8, IndirectRequests><<<dim3(gridX, p.count), 256, 0, cudaStreamPerThread>>>(
-                        p, g, (const half*)indexQuery.cudaData);
-                }
-                launchedMulti = true;
-            }
-            if (!launchedMulti) {
-                Scores<<<dim3((capacity + 7) / 8, count), 256, 0, cudaStreamPerThread>>>(
-                    p, g, (const half*)indexQuery.cudaData, first);
-            }
-            SelectExpand<<<count, 256, 0, cudaStreamPerThread>>>(
-                p, g, (int32_t*)indices.cudaData,
-                pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr, first);
-            i += count;
-        }
-    }
-    if (region) {
-        FastllmCudaGraphMarkParallelFirstDone(region);
-        FastllmCudaGraphMarkParallelSecondBegin(region);
-    }
-    for (const auto &p : indirectPacks) {
-        const int n = p.RowCount();
-        for (int i = 0; i < n;) {
-            const int count = std::min(65535, n - i);
-            Prepare<false><<<dim3(heads + keyHeads, count), 64, 0, cudaStreamPerThread>>>(
-                p, g, invFreqs, (const half*)queryGate.cudaData, (const half*)key.cudaData,
-                (const half*)value.cudaData, nullptr, (const float*)queryNorm.cudaData,
-                (const float*)keyNorm.cudaData, nullptr, (half*)query.cudaData, nullptr, p.first + i);
-            i += count;
-        }
-    }
-    if (region) FastllmCudaGraphMarkParallelJoin(region);
+    PrepareQsaRequests(indirectPacks, requests, g, invFreqs, queryGate, key, value, indexProjection,
+            queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
+            pagedBatchMeta, capacity, maxRequestRows, FastllmCudaRuntimeArch() == 75);
 
     AttentionCase operation{nullptr, g, (const half*)query.cudaData, (const half*)queryGate.cudaData,
         (const int32_t*)indices.cudaData, (float*)scratch.cudaData, (half*)output.cudaData,

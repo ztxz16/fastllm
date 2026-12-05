@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -189,14 +190,21 @@ static void CheckSharedPrefill(int device, int rows, int width, int intermediate
 }
 
 // Batch and small-row dispatch must agree even when truncation splits a tie.
-static void CheckPrefillRouter(int device) {
-    constexpr int rows = 64, experts = 512, top = 10;
+static void CheckBatchedRouter(int device, int experts, int top, int sliceRows) {
+    constexpr int rows = 64;
     std::vector<float> values(rows * experts);
     for (int row = 0; row < rows; ++row) {
         for (int e = 0; e < experts; ++e) {
             int col = (e * 59 + row) % experts;
             values[row * experts + col] = row % 4 == 0 ? 0.f : e < row % 19 + 7 ? 5.f :
                                            -float(e % (11 + row));
+            if (experts == 256 && row % 4 == 1) {
+                // Distinct top scores, including adjacent representable floats.
+                values[row * experts + col] = 1.0f + e * std::numeric_limits<float>::epsilon();
+            }
+            if (experts == 256 && row % 4 == 2 && e == experts - 1) {
+                values[row * experts + col] = -std::numeric_limits<float>::infinity();
+            }
         }
     }
     auto select = [&](int first, int count, bool normalize, int *ids, float *scores) {
@@ -218,8 +226,8 @@ static void CheckPrefillRouter(int device) {
         std::vector<int> ids(rows*top), expected(rows*top);
         std::vector<float> scores(rows*top), reference(rows*top);
         select(0, rows, normalize, ids.data(), scores.data());
-        for (int r = 0; r < rows; r += 16)
-            select(r, 16, normalize, expected.data()+r*top, reference.data()+r*top);
+        for (int r = 0; r < rows; r += sliceRows)
+            select(r, std::min(sliceRows, rows - r), normalize, expected.data()+r*top, reference.data()+r*top);
         Require(ids == expected && scores == reference, "batched router changed expert order or score");
     }
 }
@@ -265,7 +273,13 @@ int main() {
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
             CheckSharedPrefill(device, 33, 128, 32, 160);
             CheckSharedPrefill(device, 64, 2560, 320, 512);
-            CheckPrefillRouter(device);
+            CheckBatchedRouter(device, 512, 10, 16);
+            if (FastllmCudaRuntimeArch() == 75) {
+                for (int rows = 1; rows <= 4; ++rows) {
+                    CheckBatchedRouter(device, 256, 8, rows);
+                    Run(2048, 512, rows, device);
+                }
+            }
 #endif
         }
         std::puts("ALL_PASS");

@@ -2462,17 +2462,16 @@ void FastllmGemvFp32Fp16M320MultiRowWarpRowsKernel(
     }
 }
 
-// Companion specialization for M=640. Five virtual 32-lane groups represent
-// the 160 active lanes of the legacy CTA; zero-filled groups reproduce the
-// unused upper lanes in the 256-thread compensated reduction tree.
-template <int PART, int WARPS_PER_BLOCK = 8, bool GATED = false>
+// The 512- and 640-wide projections have four or five active warp-sized
+// groups in the reference GEMV. Each warp below handles one output.
+template <int INPUT_SIZE, int PART, int WARPS_PER_BLOCK = 8, bool GATED = false>
 __global__ __launch_bounds__(WARPS_PER_BLOCK * 32)
-void FastllmGemvFp32Fp16M640MultiRowWarpRowsKernel(
+void FastllmGemvFp32Fp16WarpRowsKernel(
         const float *A, const half *B, float *C, const float *bias, int k,
         const float *gate = nullptr) {
-    constexpr int INPUT_SIZE = 640;
+    static_assert(INPUT_SIZE == 512 || INPUT_SIZE == 640);
     constexpr int VALUES_PER_LOAD = 4;
-    constexpr int VIRTUAL_LANES = 5;
+    constexpr int VIRTUAL_LANES = INPUT_SIZE / (32 * VALUES_PER_LOAD);
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int row = blockIdx.x * WARPS_PER_BLOCK + warp;
@@ -2510,14 +2509,16 @@ void FastllmGemvFp32Fp16M640MultiRowWarpRowsKernel(
         // add zeros, so their values remain v1/v2/v3.
         reduced[x] = values[x][0];
         differences[x] = 0.0f;
-        float other = values[x][4] - differences[x];
-        float sum = reduced[x] + other;
-        differences[x] = (sum - reduced[x]) - other;
-        reduced[x] = sum;
+        if constexpr (VIRTUAL_LANES == 5) {
+            const float other = values[x][4] - differences[x];
+            const float sum = reduced[x] + other;
+            differences[x] = (sum - reduced[x]) - other;
+            reduced[x] = sum;
+        }
 
         // Stride 64 updates both halves that will meet at stride 32.
-        other = values[x][2] - differences[x];
-        sum = reduced[x] + other;
+        float other = values[x][2] - differences[x];
+        float sum = reduced[x] + other;
         differences[x] = (sum - reduced[x]) - other;
         reduced[x] = sum;
 
@@ -2655,8 +2656,13 @@ static void LaunchFastllmGemmFp32Fp16SmallRows(
         FastllmGemvFp32Fp16M320MultiRowWarpRowsKernel<PART, 8, GATED>
             <<<(k + 7) / 8, 256>>>(input, weight, output, bias, k, gate);
     } else if (m == 640) {
-        FastllmGemvFp32Fp16M640MultiRowWarpRowsKernel<PART, 8, GATED>
+        FastllmGemvFp32Fp16WarpRowsKernel<640, PART, 8, GATED>
             <<<(k + 7) / 8, 256>>>(input, weight, output, bias, k, gate);
+#ifndef USE_ROCM
+    } else if (GATED && PART > 1 && PART <= 4 && m == 512 && FastllmCudaRuntimeArch() == 75) {
+        FastllmGemvFp32Fp16WarpRowsKernel<512, PART, 8, GATED>
+            <<<(k + 7) / 8, 256>>>(input, weight, output, bias, k, gate);
+#endif
     } else if (PART == 1 && m == 2560 && k >= 1024 && k <= 2560) {
         FastllmGemvFp32Fp16M2560WarpRowsKernel<false, GATED>
             <<<(k + 3) / 4, 128>>>(input, weight, output, bias, k, nullptr, nullptr, gate);
@@ -3621,9 +3627,6 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
         const fastllm::Data &lowRank,
         fastllm::Data &upWeight,
         fastllm::Data &output, int groups) {
-#ifdef CUDA_NO_TENSOR_CORE
-    return false;
-#else
     if (normalized.dataDevice != fastllm::DataDevice::CUDA ||
         lowRank.dataDevice != fastllm::DataDevice::CUDA ||
         upWeight.dataDevice != fastllm::DataDevice::CUDA ||
@@ -3640,6 +3643,9 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
     }
     const int m = lowRank.dims.back();
     const int n = (int)(lowRank.Count(0) / m);
+#ifdef CUDA_NO_TENSOR_CORE
+    if (FastllmCudaRuntimeArch() != 60 || n < 2 || n >= 8) return false;
+#endif
     const int k = upWeight.dims[0];
     if (normalized.Count(0) != (uint64_t)n * k) {
         return false;
@@ -3707,7 +3713,13 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
         }
         return cudaGetLastError() == cudaSuccess;
     }
-    const int mixTcMaxN = 64;
+    // The SIMT small-row kernel handles up to eight rows. Larger tiles
+    // require the SM80 tensor-core kernel; otherwise use the GEMM below.
+#if !defined(USE_ROCM)
+    const int mixTcMaxN = (m & 7) == 0 && FastllmCudaRuntimeArch() >= 80 ? 64 : 8;
+#else
+    constexpr int mixTcMaxN = 8;
+#endif
     if (n >= 2 && n <= mixTcMaxN && lowRank.dataType == fastllm::FLOAT32 && !scales &&
         fastllm::qwen4::SupportsSingleProjectedMix(upWeight, groups) &&
         ((uintptr_t(lowRank.cudaData) | uintptr_t(upWeight.cudaData)) & 15) == 0) {
@@ -3816,10 +3828,16 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
                     (const half*)upWeight.cudaData, (float*)output.cudaData, n, m, channels);
             }
         };
-        if (n == 8) launchMix(std::integral_constant<int, 8>{});
+        if (n == 2) launchMix(std::integral_constant<int, 2>{});
+        else if (n == 3) launchMix(std::integral_constant<int, 3>{});
+        else if (n == 4) launchMix(std::integral_constant<int, 4>{});
+        else if (n == 8) launchMix(std::integral_constant<int, 8>{});
         else launchMix(std::integral_constant<int, 0>{});
         return cudaGetLastError() == cudaSuccess;
     }
+#ifdef CUDA_NO_TENSOR_CORE
+    return false;
+#else
     if (n < 8) {
         return false;
     }
@@ -4110,7 +4128,11 @@ static bool Qwen4HyperProjectReference(
                         n, m, downRows, injectionRows, groups);
             }
         };
-        if (n == 8) launchMulti(std::integral_constant<int, 8>{});
+        if (n >= 2 && n <= 4 && FastllmCudaRuntimeArch() == 75) {
+            if (n == 2) launchMulti(std::integral_constant<int, 2>{});
+            else if (n == 3) launchMulti(std::integral_constant<int, 3>{});
+            else launchMulti(std::integral_constant<int, 4>{});
+        } else if (n == 8) launchMulti(std::integral_constant<int, 8>{});
         else launchMulti(std::integral_constant<int, 0>{});
     } else if (n == 8) {
         FastllmCudaFinishInput(input, cudaInput);

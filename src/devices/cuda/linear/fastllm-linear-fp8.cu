@@ -5893,30 +5893,78 @@ bool FastllmCudaMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm:
     return true;
 }
 
-bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
-    if (fastllm::FastllmCudaTryNativeNvfp4Linear(input, weight, bias, output, n, m, k)) return true;
-
-    if (FastllmCudaTryNVFP4Sm70TurboMind(
-            input, weight, bias, output, n, m, k)) {
-        return true;
+#ifndef USE_ROCM
+// Small expert buckets reuse the decoded weight across four input rows. Each
+// warp retains the two partials of the 64-thread GEMV until its first tree sum.
+template<int Width>
+static __global__ void PascalBlock16ExpertGemv(const half *input, const uint8_t *weights,
+        const half *bias, half *output, int rows, int channels) {
+    constexpr int tile = 4;
+    const int channel = blockIdx.x * 4 + threadIdx.x / 32;
+    if (channel >= channels) return;
+    const int first = blockIdx.y * tile, lane = threadIdx.x & 31;
+    const uint8_t *row = weights + size_t(channel) * (Width / 16 * 12);
+    float sums[tile][2] = {};
+    for (int base = lane * 4; base < Width; base += 256) {
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int i = base + part * 128;
+            const uint8_t *block = row + (i / 16) * 12;
+            const unsigned bits = *reinterpret_cast<const uint16_t *>(block + (i & 15) / 2);
+            const float scale = *reinterpret_cast<const float *>(block + 8) * FastllmCudaNVFP4MagicScale();
+            const float a = FastllmCudaNVFP4PseudoBFloat16ToFloat(bits & 15);
+            const float b = FastllmCudaNVFP4PseudoBFloat16ToFloat((bits >> 4) & 15);
+            const float c = FastllmCudaNVFP4PseudoBFloat16ToFloat((bits >> 8) & 15);
+            const float d = FastllmCudaNVFP4PseudoBFloat16ToFloat(bits >> 12);
+#pragma unroll
+            for (int r = 0; r < tile; ++r) {
+                if (first + r < rows) {
+                    float dot = FastllmCudaNVFP4Dot4(input + (first + r) * Width, i, a, b, c, d);
+                    sums[r][part] = fmaf(dot, scale, sums[r][part]);
+                }
+            }
+        }
     }
-
-    if (FastllmCudaTryMarlinHalfMatMulFloatNVFP4Block16(
-            input, weight, bias, output, n, m, k)) {
-        return true;
+#pragma unroll
+    for (int r = 0; r < tile; ++r) {
+        if (first + r >= rows) break;
+        float sum = sums[r][0] + sums[r][1];
+#pragma unroll
+        for (int s = 16; s; s >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, s);
+        if (lane == 0) output[size_t(first + r) * channels + channel] =
+            __float2half_rn(sum + (bias ? __half2float(bias[channel]) : 0.f));
     }
+}
+#endif
 
-    half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *) weight.extraCudaHalfData[0];
+static bool HalfMatMulCanonicalNVFP4Block16(const fastllm::Data &input, const fastllm::Data &weight,
+        half *cudaBiasData, fastllm::Data &output, int n, int m, int k) {
     half *cudaInput = (half*)FastllmCudaPrepareInput(input);
     half *cudaOutput = (half*)FastllmCudaPrepareOutput(output);
 
     const bool planar = weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_PLANAR;
     const bool compactScales = weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED;
     const size_t packedBytesPerRow = fastllm::GetDataBytes(weight.dataType, 1, m);
-    const bool voltaBlockGemm = n > 8 && weight.dataType == fastllm::NVFP4_BLOCK_16 &&
-        m >= 1024 && m % 16 == 0 && k >= 128 && !weight.IsRepacked &&
-        reinterpret_cast<uintptr_t>(weight.cudaData) % alignof(uint32_t) == 0 && FastllmCudaRuntimeArch() == 70;
+    const bool canonical = weight.dataType == fastllm::NVFP4_BLOCK_16 && m % 16 == 0 &&
+        !weight.IsRepacked && reinterpret_cast<uintptr_t>(weight.cudaData) % alignof(uint32_t) == 0;
+    const int arch = canonical && n > 1 ? FastllmCudaRuntimeArch() : 0;
+    const bool voltaBlockGemm = arch == 70 && n > 8 && m >= 1024 && k >= 128;
+    // GP100 uses the same vector unpack. Keep its GEMV cutoff and GEMM accumulator.
+    const bool vectorUnpack = voltaBlockGemm || (arch == 60 && !FastllmCudaNVFP4UseGemv(n));
+#ifndef USE_ROCM
+    if (arch == 60 && FastllmCudaNVFP4UseGemv(n) && (m == 512 || m == 2048) &&
+        reinterpret_cast<uintptr_t>(cudaInput) % alignof(uint2) == 0) {
+        const dim3 grid((size_t(k) + 3) / 4, (n + 3) / 4);
+        const auto *codes = static_cast<const uint8_t *>(weight.cudaData);
+        if (m == 512)
+            PascalBlock16ExpertGemv<512><<<grid, 128, 0, cudaStreamPerThread>>>(cudaInput, codes, cudaBiasData, cudaOutput, n, k);
+        else
+            PascalBlock16ExpertGemv<2048><<<grid, 128, 0, cudaStreamPerThread>>>(cudaInput, codes, cudaBiasData, cudaOutput, n, k);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+#endif
     if (FastllmCudaNVFP4UseGemv(n) && !voltaBlockGemm) {
         LaunchFastllmGemmNVFP4Block16Layout(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
             cudaBiasData, n, m, k, (int)packedBytesPerRow, planar, compactScales);
@@ -5948,7 +5996,7 @@ bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm:
     for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
         int kc = std::min(maxRowsPerChunk, k - kOff);
 #ifndef USE_ROCM
-        if (voltaBlockGemm) {
+        if (vectorUnpack) {
             const auto *codes = static_cast<const uint8_t *>(weight.cudaData) + size_t(kOff) * packedBytesPerRow;
             FastllmUnpackBlock16Fp4Half<<<kc, 256>>>(reinterpret_cast<const uint32_t *>(codes),
                 reinterpret_cast<FastllmHalf4 *>(cudaFp16Weight), m);
@@ -5976,6 +6024,31 @@ bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm:
     FastllmCudaFinishInput(input, cudaInput);
     FastllmCudaFinishOutput(output, cudaOutput);
     return true;
+}
+
+bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+    FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
+    if (fastllm::FastllmCudaTryNativeNvfp4Linear(input, weight, bias, output, n, m, k)) return true;
+
+    if (FastllmCudaTryNVFP4Sm70TurboMind(
+            input, weight, bias, output, n, m, k)) {
+        return true;
+    }
+
+    if (FastllmCudaTryMarlinHalfMatMulFloatNVFP4Block16(
+            input, weight, bias, output, n, m, k)) {
+        return true;
+    }
+
+    auto *deviceBias = bias.dims.empty() ? nullptr : static_cast<half *>(weight.extraCudaHalfData[0]);
+    return HalfMatMulCanonicalNVFP4Block16(input, weight, deviceBias, output, n, m, k);
+}
+
+bool FastllmCudaHalfExpertLinearNVFP4Block16(const fastllm::Data &input, const fastllm::Data &weight,
+                                        fastllm::Data &output) {
+    const int inner = input.dims.back();
+    return HalfMatMulCanonicalNVFP4Block16(input, weight, nullptr, output,
+        input.Count(0) / inner, inner, weight.dims[0]);
 }
 
 bool FastllmCudaHalfMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {

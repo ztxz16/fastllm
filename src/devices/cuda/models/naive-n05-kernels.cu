@@ -4370,6 +4370,34 @@ BoundDraftBatch<N> BindDraftRows(const std::vector<DraftBatchRow> &rows, const f
     }
     return batch;
 }
+// By-value kernel arguments must fit every target included in the fat binary.
+constexpr bool kWideDraftKernelParams = [] {
+#if CUDART_VERSION >= 12010 && defined(__CUDA_ARCH_LIST__)
+    constexpr int targets[] = {__CUDA_ARCH_LIST__};
+    for (int arch : targets) if (arch < 700) return false;
+    return true;
+#else
+    return false;
+#endif
+}();
+
+template<class Launch>
+bool TryLaunchBoundDraftRows(int arch, const std::vector<DraftBatchRow> &rows,
+                             const fastllm::Data *bindings, Launch launch) {
+    if (arch < 90) return false;
+    const size_t n = rows.size();
+    if (n <= 2) launch(BindDraftRows<2>(rows, bindings));
+    else if (n <= 4) launch(BindDraftRows<4>(rows, bindings));
+    else if (n <= 8) launch(BindDraftRows<8>(rows, bindings));
+    else if (n <= 16) launch(BindDraftRows<16>(rows, bindings));
+    else if (n <= 32) launch(BindDraftRows<32>(rows, bindings));
+    else if constexpr (kWideDraftKernelParams) {
+        if (n <= 64) launch(BindDraftRows<64>(rows, bindings));
+        else if (n <= 128) launch(BindDraftRows<128>(rows, bindings));
+        else return false;
+    } else return false;
+    return true;
+}
 template<int N>
 __device__ __forceinline__ DraftBatchRow DraftRow(const BoundDraftBatch<N> &batch, int index) {
     return ResolveDraftRow(batch.rows[index]);
@@ -4390,6 +4418,11 @@ __device__ __forceinline__ DraftBatchRow DraftRow(const DeviceDraftBatch &batch,
     }
     return row;
 }
+#if !defined(FASTLLM_CUDA_LEGACY_ONLY) && !defined(USE_ROCM) && CUDART_VERSION >= 12010 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#define FASTLLM_DRAFT_GRID_CONST const __grid_constant__
+#else
+#define FASTLLM_DRAFT_GRID_CONST const
+#endif
 #ifdef FASTLLM_NAIVE_SWA_FLASHINFER
 // Reuse the existing FlashInfer device primitive with independent KV pointers.
 // Request lengths are read on device so a captured graph remains reusable.
@@ -4417,11 +4450,6 @@ using DraftFlashSmallTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kNo
 using DraftFlashTinyTraits = flashinfer::KernelTraits<flashinfer::MaskMode::kNone,
     16, 1, 1, 8, 8, 1, 2, flashinfer::PosEncodingMode::kNone,
     BF16, BF16, BF16, float, int, DraftFlashAttention, false>;
-#if CUDART_VERSION >= 12010 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
-#define FASTLLM_DRAFT_GRID_CONST const __grid_constant__
-#else
-#define FASTLLM_DRAFT_GRID_CONST const
-#endif
 template<class Batch, class Traits = DraftFlashTraits>
 __global__ __launch_bounds__(128) void BatchDraftFlash(FASTLLM_DRAFT_GRID_CONST Batch batch, DraftFlashParams p) {
     const auto r = DraftRow(batch, blockIdx.y);
@@ -4847,21 +4875,7 @@ bool FastllmCudaNaiveBatchDraftQKV(const fastllm::Data &raw,
             auto row = descriptors.front();
             row.cacheTable = static_cast<const void *const *>(cacheBindings->cudaData);
             launchQkv(row, 1);
-        } else if (arch >= 90 && count <= 2) {
-            launchQkv(BindDraftRows<2>(descriptors, cacheBindings), count);
-        } else if (arch >= 90 && count <= 4) {
-            launchQkv(BindDraftRows<4>(descriptors, cacheBindings), count);
-        } else if (arch >= 90 && count <= 8) {
-            launchQkv(BindDraftRows<8>(descriptors, cacheBindings), count);
-        } else if (arch >= 90 && count <= 16) {
-            launchQkv(BindDraftRows<16>(descriptors, cacheBindings), count);
-        } else if (arch >= 90 && count <= 32) {
-            launchQkv(BindDraftRows<32>(descriptors, cacheBindings), count);
-        } else if (arch >= 90 && count <= 64) {
-            launchQkv(BindDraftRows<64>(descriptors, cacheBindings), count);
-        } else if (arch >= 90 && count <= 128) {
-            launchQkv(BindDraftRows<128>(descriptors, cacheBindings), count);
-        } else {
+        } else if (!TryLaunchBoundDraftRows(arch, descriptors, cacheBindings, [&](auto batch) { launchQkv(batch, count); })) {
             DeviceDraftBatch batch{DeviceDescriptors(descriptors, *descriptorsWorkspace),
                 cacheBindings ? (const uint64_t *)cacheBindings->cudaData : nullptr};
             launchQkv(batch, count);
@@ -4989,21 +5003,7 @@ bool FastllmCudaNaiveBatchDraftAttention(const fastllm::Data &query,
             auto row = descriptors.front();
             row.cacheTable = static_cast<const void *const *>(cacheBindings->cudaData);
             launchFlash(row);
-        } else if (arch >= 90 && count <= 2) {
-            launchFlash(BindDraftRows<2>(descriptors, cacheBindings));
-        } else if (arch >= 90 && count <= 4) {
-            launchFlash(BindDraftRows<4>(descriptors, cacheBindings));
-        } else if (arch >= 90 && count <= 8) {
-            launchFlash(BindDraftRows<8>(descriptors, cacheBindings));
-        } else if (arch >= 90 && count <= 16) {
-            launchFlash(BindDraftRows<16>(descriptors, cacheBindings));
-        } else if (arch >= 90 && count <= 32) {
-            launchFlash(BindDraftRows<32>(descriptors, cacheBindings));
-        } else if (arch >= 90 && count <= 64) {
-            launchFlash(BindDraftRows<64>(descriptors, cacheBindings));
-        } else if (arch >= 90 && count <= 128) {
-            launchFlash(BindDraftRows<128>(descriptors, cacheBindings));
-        } else {
+        } else if (!TryLaunchBoundDraftRows(arch, descriptors, cacheBindings, launchFlash)) {
             DeviceDraftBatch batch{DeviceDescriptors(descriptors, scores),
                 cacheBindings ? (const uint64_t *)cacheBindings->cudaData : nullptr};
             launchFlash(batch);
@@ -5097,10 +5097,10 @@ __global__ void PublishDraftContinuation(const FastllmNaiveDraftKVSlot *slots, c
                                      slot.position + max(0, min(prefix, rows - 1)) + 1);
 }
 struct KVSlotPatchesWide {
-    static constexpr int kCapacity = 384;
+    static constexpr int kCapacity = kWideDraftKernelParams ? 384 : (4096 - 16) / sizeof(FastllmNaiveBindingPatch);
     FastllmNaiveBindingPatch entries[kCapacity];
 };
-__global__ void PatchKVSlotsWide(void **table, const __grid_constant__ KVSlotPatchesWide patches, int count) {
+__global__ void PatchKVSlotsWide(void **table, FASTLLM_DRAFT_GRID_CONST KVSlotPatchesWide patches, int count) {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int row = tid / 8, column = tid % 8;
     if (row < count && column < patches.entries[row].columns)
@@ -10985,7 +10985,7 @@ bool VerifySwaQueryReuse(const fastllm::Data &query, const float *bias,
 bool CompactFp8SwaSmall(const fastllm::Data &query, const float *bias,
         const std::vector<FastllmNaiveDSARow> &rows, int heads, int kvHeads, fastllm::Data &output,
         FastllmMxfp8Activation target) {
-#if CUDART_VERSION >= 12080 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#if !defined(FASTLLM_CUDA_LEGACY_ONLY) && CUDART_VERSION >= 12080 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
     namespace swa = naive_prefill_mma;
     if (rows.empty() || rows.size() > 32 || target.values || FastllmCudaRuntimeArch() != 90 ||
         (heads / kvHeads) % 8 != 0) return false;
@@ -12012,7 +12012,7 @@ void FastllmCudaNaiveVerifyLengths(const fastllm::Data &positions, fastllm::Data
 }
 
 bool FastllmCudaCanPackedSwaVerify(const FastllmNaiveRopeCacheRow &binding, int rows, int heads, int kvHeads, int requests, int maxWidth) {
-#if !defined(USE_ROCM) && CUDART_VERSION >= 12080 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#if !defined(FASTLLM_CUDA_LEGACY_ONLY) && !defined(USE_ROCM) && CUDART_VERSION >= 12080 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
     using namespace fastllm;
     const int arch = FastllmCudaRuntimeArch();
     if ((arch != 100 && arch != 103) || (kvHeads != 8 && kvHeads != 1) || heads != kvHeads * 8 || rows < 1 || rows > 8 ||
@@ -12057,7 +12057,7 @@ bool FastllmCudaTryPackedSwaVerify(const fastllm::Data &qkv, const fastllm::Data
         const fastllm::Data &live, const FastllmNaiveRopeCacheRow &binding, const fastllm::Data &sink,
         int heads, int kvHeads, float theta, float valueScale, FastllmMxfp8Activation packed,
         fastllm::Data &attention, bool overlapQkv, int requestRows, int bindingStride, const std::vector<int> *requestLengths) {
-#if !defined(USE_ROCM) && CUDART_VERSION >= 12080 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#if !defined(FASTLLM_CUDA_LEGACY_ONLY) && !defined(USE_ROCM) && CUDART_VERSION >= 12080 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
     using namespace fastllm;
     const int rows = kvHeads == 1 && !packed.values ? positions.Count(0) : packed.rows;
     if (!requestRows) requestRows = rows;
