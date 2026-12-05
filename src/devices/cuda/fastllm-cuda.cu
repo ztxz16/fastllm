@@ -225,7 +225,7 @@ static std::set<std::pair<int, unsigned long long>>
 // retain its serial edge when markers are removed; pinning the allocation
 // until graph destruction alone does not make concurrent reuse safe.
 struct FastllmCudaGraphParallelResources {
-    bool second = false, serial = false, collective = false, isolateTemporaries = false;
+    bool second = false, serial = false, collective = false, cublas = false, isolateTemporaries = false;
     std::set<void*> firstPointers;
 };
 static std::map<std::pair<int, unsigned long long>,
@@ -391,6 +391,20 @@ void FastllmCudaGraphRecordCollective() {
     }
 }
 
+static void FastllmCudaGraphMarkParallelCublas() {
+    if (fastllmCudaGraphPoolPhase.load(std::memory_order_acquire) != FASTLLM_CUDA_GRAPH_POOL_CAPTURING) return;
+    const auto identity = FastllmCudaGraphCurrentCaptureIdentity();
+    if (!identity.valid) return;
+    std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
+    auto it = fastllmCudaGraphParallelResources.find({identity.device, identity.id});
+    if (it == fastllmCudaGraphParallelResources.end()) return;
+    for (auto &entry : it->second) {
+        auto &region = entry.second;
+        if (!region.second) region.cublas = true;
+        else if (region.cublas) region.serial = true;
+    }
+}
+
 static int FastllmCudaRecordedParallelRegion();
 static void FastllmCudaRecordParallelStage(int region, int stage);
 
@@ -416,7 +430,12 @@ static bool FastllmCudaGraphParallelStage(int region, int stage) {
     if (!identity.valid) return false;
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
     auto &regions = fastllmCudaGraphParallelResources[{identity.device, identity.id}];
-    if (stage == 0) regions[region] = {};
+    if (stage == 0) {
+        regions[region] = {};
+        if (region >= 0) {
+            regions[region].isolateTemporaries = true;
+        }
+    }
     else if (stage == 1) regions[region].second = true;
     else {
         const bool serial = regions[region].serial;
@@ -666,6 +685,7 @@ static cublasHandle_t GetFastllmCublasHandle(bool fp32Reduction) {
         // cublasSetStream resets cuBLAS workspace state and is not safe inside
         // an already active CUDA Graph capture. Keep the handle's stream
         // stable after creation so warmed GEMMs can be captured and replayed.
+        FastllmCudaGraphMarkParallelCublas();
         return state->handle;
     }
     if (fp32Reduction) {
@@ -700,6 +720,7 @@ static cublasHandle_t GetFastllmCublasHandle(bool fp32Reduction) {
         PrepareFastllmCublasGraphWorkspace(state, id);
     }
 
+    FastllmCudaGraphMarkParallelCublas();
     return handler;
 }
 
@@ -918,6 +939,23 @@ void FastllmCudaSyncCurrentThreadStream() {
         return;
     }
     checkCudaErrors("Error: CUDA error when synchronizing the per-thread stream!", state);
+}
+
+void *FastllmCudaStreamCreateHighPriority(bool nonBlocking) {
+
+    int leastPriority = 0, greatestPriority = 0;
+    if (cudaDeviceGetStreamPriorityRange(&leastPriority, &greatestPriority) != cudaSuccess) {
+        cudaGetLastError();
+        return FastllmCudaStreamCreate(nonBlocking);
+    }
+    cudaStream_t stream = nullptr;
+    unsigned int flags = nonBlocking ? cudaStreamNonBlocking : cudaStreamDefault;
+    cudaError_t state = cudaStreamCreateWithPriority(&stream, flags, greatestPriority);
+    if (state != cudaSuccess) {
+        cudaGetLastError();
+        return FastllmCudaStreamCreate(nonBlocking);
+    }
+    return stream;
 }
 
 void *FastllmCudaStreamCreate(bool nonBlocking) {
@@ -1388,7 +1426,7 @@ bool FastllmCudaGraphSetQwen35MoeMarkersEnabled(bool enabled) {
 }
 
 void FastllmCudaGraphMarkQwen35MoeFork(int layer) {
-    if (layer < 0) FastllmCudaRecordParallelStage(layer, 0);
+    FastllmCudaRecordParallelStage(layer, 0);
     if (fastllmCudaGraphQwen35MoeMarkersEnabled &&
         FastllmCudaGraphIsCapturingCurrentThread()) {
         FastllmCudaGraphParallelStage(layer, 0);
@@ -1404,7 +1442,7 @@ void FastllmCudaGraphMarkQwen35MoeSharedDone(int layer) {
 }
 
 void FastllmCudaGraphMarkQwen35MoeRoutedBegin(int layer) {
-    if (layer < 0) FastllmCudaRecordParallelStage(layer, 1);
+    FastllmCudaRecordParallelStage(layer, 1);
     if (fastllmCudaGraphQwen35MoeMarkersEnabled &&
         FastllmCudaGraphIsCapturingCurrentThread()) {
         FastllmCudaGraphParallelStage(layer, 1);
@@ -1413,7 +1451,7 @@ void FastllmCudaGraphMarkQwen35MoeRoutedBegin(int layer) {
 }
 
 void FastllmCudaGraphMarkQwen35MoeJoin(int layer) {
-    if (layer < 0) FastllmCudaRecordParallelStage(layer, 2);
+    FastllmCudaRecordParallelStage(layer, 2);
     if (fastllmCudaGraphQwen35MoeMarkersEnabled &&
         FastllmCudaGraphIsCapturingCurrentThread()) {
         const bool serial = FastllmCudaGraphParallelStage(layer, 2);
@@ -5771,6 +5809,12 @@ void FastllmCudaDirectFree(void *ret) {
 #endif
     cudaError_t state = FastllmCudaCheckedFree(ret);
     //checkCudaErrors("Error: CUDA error when release memory!", state);
+}
+
+void FastllmCudaMemset0AsyncCurrentThread(void *ret, size_t size) {
+    if (!ret || size == 0) return;
+    cudaError_t state = cudaMemsetAsync(ret, 0, size, cudaStreamPerThread);
+    checkCudaErrors("Error: CUDA error when async memset0 on current thread stream!", state);
 }
 
 void FastllmCudaMemset0(void *ret, size_t size) {

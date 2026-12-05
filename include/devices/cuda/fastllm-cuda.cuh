@@ -178,6 +178,7 @@ void FastllmCudaSyncCurrentThreadStream();
 void FastllmInitCublas(void);
 
 void *FastllmCudaStreamCreate(bool nonBlocking = true);
+void *FastllmCudaStreamCreateHighPriority(bool nonBlocking = true);
 void FastllmCudaStreamDestroy(void *stream);
 void FastllmCudaStreamSynchronize(void *stream);
 // Acquire/release a pooled low-priority non-blocking stream for background
@@ -371,6 +372,7 @@ void FastllmCudaMemPoolStats();
 void * FastllmCudaDirectMalloc(size_t size);
 void FastllmCudaDirectFree(void *ret);
 void FastllmCudaMemset0(void *ret, size_t size);
+void FastllmCudaMemset0AsyncCurrentThread(void *ret, size_t size);
 
 // Borrow a per-device temporary CUDA buffer for short-lived intermediate data.
 // Small requests reuse the existing FlashInfer float workspace when it has

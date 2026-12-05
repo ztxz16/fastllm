@@ -3,6 +3,7 @@
 //
 
 #include "fastllm-cuda.cuh"
+#include "packed-half-weights.h"
 #include "devices/cuda/fastllm-cuda-conv.cuh"
 #include "fastllm.h"
 #include "utils.h"
@@ -20,6 +21,28 @@
 #ifdef __CUDACC__
 #include <cuda_bf16.h>
 #endif
+
+namespace {
+// The allocator gives captured nodes a stable range and keeps independent graph
+// branches isolated. The arrival counters belong to this one split-K launch.
+struct SplitKWorkspace {
+    float *partials = nullptr;
+    int *counters = nullptr;
+    ~SplitKWorkspace() { FastllmCudaFree(partials); }
+    SplitKWorkspace() = default;
+    SplitKWorkspace(const SplitKWorkspace &) = delete;
+    SplitKWorkspace &operator=(const SplitKWorkspace &) = delete;
+    bool Prepare(int tiles, int splits, int tileSize) {
+        const size_t values = size_t(tiles) * splits * tileSize;
+        void *buffer = nullptr;
+        if (FastllmCudaTryMalloc(&buffer, values * sizeof(float) + size_t(tiles) * sizeof(int)) !=
+            FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+        partials = static_cast<float *>(buffer);
+        counters = reinterpret_cast<int *>(partials + values);
+        return cudaMemsetAsync(counters, 0, size_t(tiles) * sizeof(int), cudaStreamPerThread) == cudaSuccess;
+    }
+};
+} // namespace
 
 typedef union __align__(16) _union_bf16_4_fp16 {
     uint2 in;
@@ -479,6 +502,72 @@ bool RunHalfMultiLinear(void *opaque,int impl) {
     }
     return cudaPeekAtLastError()==cudaSuccess;
 }
+}
+
+namespace {
+struct PackedHalfKey {
+    int device, columns, paddedRows;
+    std::vector<std::pair<const fastllm::Data *, int>> parts;
+    bool operator<(const PackedHalfKey &other) const {
+        return std::tie(device, columns, paddedRows, parts) <
+               std::tie(other.device, other.columns, other.paddedRows, other.parts);
+    }
+};
+std::mutex packedHalfMutex;
+std::map<PackedHalfKey, half *> packedHalfWeights;
+
+half *GetPackedHalfWeights(int device, int columns, int paddedRows,
+                           const fastllm::Data *const *weights, int count) {
+    PackedHalfKey key{device, columns, paddedRows, {}};
+    for (int i = 0; i < count; ++i) {
+        const auto &weight = *weights[i];
+        if (!weight.isModelWeight || weight.isFake || weight.cudaDataBorrowed) return nullptr;
+        key.parts.emplace_back(&weight, weight.dims[0]);
+    }
+    std::lock_guard<std::mutex> lock(packedHalfMutex);
+    auto existing = packedHalfWeights.find(key);
+    if (existing != packedHalfWeights.end()) return existing->second;
+    if (FastllmCudaGraphIsCapturingFast()) return nullptr;
+
+    half *packed = nullptr;
+    if (cudaMalloc(&packed, size_t(paddedRows) * columns * sizeof(half)) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    size_t rows = 0;
+    cudaError_t status = cudaSuccess;
+    for (const auto &part : key.parts) {
+        status = cudaMemcpyAsync(packed + rows * columns, part.first->cudaData,
+                                 size_t(part.second) * columns * sizeof(half),
+                                 cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+        if (status != cudaSuccess) break;
+        rows += part.second;
+    }
+    if (status == cudaSuccess && rows < size_t(paddedRows))
+        status = cudaMemsetAsync(packed + rows * columns, 0,
+                                 (paddedRows - rows) * columns * sizeof(half), cudaStreamPerThread);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(cudaStreamPerThread);
+    if (status != cudaSuccess) {
+        cudaFree(packed);
+        cudaGetLastError();
+        return nullptr;
+    }
+    packedHalfWeights.emplace(std::move(key), packed);
+    return packed;
+}
+} // namespace
+
+void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
+    std::lock_guard<std::mutex> lock(packedHalfMutex);
+    for (auto it = packedHalfWeights.begin(); it != packedHalfWeights.end();) {
+        const auto &parts = it->first.parts;
+        if (std::none_of(parts.begin(), parts.end(), [weight](const auto &part) { return part.first == weight; })) {
+            ++it;
+            continue;
+        }
+        cudaFree(it->second);
+        it = packedHalfWeights.erase(it);
+    }
 }
 
 bool FastllmCudaHalfMultiLinear(
