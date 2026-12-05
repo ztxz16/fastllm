@@ -1130,10 +1130,42 @@ void PDRuntime::RunPrefill(basellm &model) {
         request->prefixRecordMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - begin).count();
     };
+    auto exportLegacy = [&](const Request &request) {
+#ifdef USE_CUDA
+        // Legacy adapters do not expose producer streams. Join previously submitted writes
+        // before packing, then join any async packing before the cache or NIC sees the reply.
+        auto devices = model.PDRequestDevices(*request->context);
+        std::sort(devices.begin(), devices.end());
+        devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+        auto waitForDevices = [&] {
+            if (devices.empty()) return;
+            struct RestoreDevice {
+                int previous = FastllmCudaGetDevice();
+                ~RestoreDevice() { FastllmCudaSetDevice(previous); }
+            } restore;
+            for (int device : devices) {
+                FastllmCudaSetDevice(device);
+                ForceDeviceSync();
+                Check(!FastllmCudaGetThreadError(), "PD export synchronization failed");
+            }
+        };
+        waitForDevices();
+        auto reply = model.ExportPDState(*request->context);
+        for (const auto &buffer : reply.buffers) {
+            if (buffer.Kind() == fastkv::MemoryKind::Cuda &&
+                std::find(devices.begin(), devices.end(), buffer.Device()) == devices.end())
+                devices.push_back(buffer.Device());
+        }
+        waitForDevices();
+        return reply;
+#else
+        return model.ExportPDState(*request->context);
+#endif
+    };
     auto complete = [&](const Request &request, fastkv::Message *restored) {
         const auto exportBegin = std::chrono::steady_clock::now();
         auto reply = restored ? std::move(*restored) :
-            request->pack ? request->pack() : model.ExportPDState(*request->context);
+            request->pack ? request->pack() : exportLegacy(request);
         if (request->pack && (stopping || request->cancellation->Cancelled()))
             std::rethrow_exception(cancelled);
         const auto exported = std::chrono::steady_clock::now();
