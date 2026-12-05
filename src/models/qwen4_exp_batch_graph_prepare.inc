@@ -163,11 +163,12 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             auto &layerSig = indirectVerify ? discardSig : signature;
             if (!PrepareFullAttentionGraphStorage(layer, key, value, state, a.rows, device,
                     &graph.verification, layerSig, packedDecode ? &pageTables : nullptr)) return false;
-            pagedDecode = pagedDecode && Qwen4IsPagedKV(key) && Qwen4IsPagedKV(value) &&
-                key.dataType == FLOAT16 && value.dataType == FLOAT16 &&
+            const bool supportedKV = (key.dataType == FLOAT16 || key.dataType == FP8_E4M3) &&
+                value.dataType == key.dataType;
+            pagedDecode = pagedDecode && supportedKV && Qwen4IsPagedKV(key) && Qwen4IsPagedKV(value) &&
                 key.pageLen == value.pageLen && key.pageLen % indexerCompressRatio == 0 &&
                 key.pageIndex == value.pageIndex;
-            if (a.previous < indexerBudget && (key.dataType != FLOAT16 || value.dataType != FLOAT16)) return false;
+            if (a.previous < indexerBudget && !supportedKV) return false;
             graph.verification.qsaRawKeys[layer].Resize({a.rows, indexerHeadDim});
             const int capacity = Qwen4AxisCapacity(*state.indexerBlockKeyTensors[layer], 0);
             if (!prepareGraphWs(graph.qsaScoreWorkspaces[layer], FLOAT32, {a.rows, capacity}) ||

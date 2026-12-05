@@ -337,6 +337,8 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
     family = str(arch or config.get("model_type", ""))
     if family in ("qwen4exp", "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen3_8_flash_next", "qwen3_8_flash_next_text"):
         family = "qwen4"
+        if kv_dtype in ("fp8", "float8"):
+            kv_dtype = "fp8_e4m3"
     elif family in ("glm5next", "glm5-next", "glm5_next", "glm5_next_text"):
         family = "glm5"
     elif family == "qwen3":

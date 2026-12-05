@@ -1381,7 +1381,10 @@ namespace fastllm {
         }
         // Reserve using the final head-major shape before preparing Q/K/V.
         // This lets the fused path write K/V directly into the existing cache.
-        Data keyCacheDesc(key.dataType);
+        const bool fp8KV = kvCacheDataType == FP8_E4M3;
+        AssertInFastLLM(!fp8KV || (!GetKVCacheInCPU() && key.dataDevice == CUDA),
+                        "Qwen4 FP8 KV requires CUDA attention.");
+        Data keyCacheDesc(fp8KV ? FP8_E4M3 : key.dataType);
         keyCacheDesc.Resize({batch * key.dims.back() / this->head_dim,
                              sequence, this->head_dim});
         keyCacheDesc.dataDevice = key.dataDevice;
@@ -1393,8 +1396,8 @@ namespace fastllm {
             pastKey.dataType = keyCacheDesc.dataType;
             pastKey.UpdateUnitSize();
         }
-        if (pastValue.dims.empty() && pastValue.dataType != value.dataType) {
-            pastValue.dataType = value.dataType;
+        if (pastValue.dims.empty() && pastValue.dataType != keyCacheDesc.dataType) {
+            pastValue.dataType = keyCacheDesc.dataType;
             pastValue.UpdateUnitSize();
         }
         if (executionMode == ExecutionMode::Hybrid && kvMemConfig.enabled && previousLength == 0)
@@ -1479,7 +1482,7 @@ namespace fastllm {
             Qwen4ResizeKVCache(pastKey, previousLength + sequence);
             Qwen4ResizeKVCache(pastValue, previousLength + sequence);
         } else {
-            AssertInFastLLM(!Qwen4IsPagedKV(pastKey) && !pastKey.kvMemCache, "Qwen4 KV append failed.\n");
+            AssertInFastLLM(!fp8KV && !Qwen4IsPagedKV(pastKey) && !pastKey.kvMemCache, "Qwen4 KV append failed.\n");
             CatDirect(pastKey, key, 1);
             CatDirect(pastValue, value, 1);
         }
@@ -1512,8 +1515,8 @@ namespace fastllm {
                                      qsaIndices, attentionGroup,
                                      attentionScale, context);
             }
-        } else if (Qwen4IsPagedKV(pastKey) || pastKey.kvMemCache) {
-            if (!pastKey.kvMemCache && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
+        } else if (Qwen4IsPagedKV(pastKey) || pastKey.kvMemCache || fp8KV) {
+            if (Qwen4IsPagedKV(pastKey) && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
                 pastKey.pageIndex == pastValue.pageIndex && query.dataType == FLOAT16) {
                 Data qs, ps, pages, last;
                 GeneratePagedBatchParams(query, {&pastKey}, 1, qs, ps, pages, last, {sequence});
@@ -1530,7 +1533,7 @@ namespace fastllm {
                 indices.Allocate();
                 std::iota((int*)indices.cpuData, (int*)indices.cpuData + pastKey.dims[1], 0);
                 indices.ToDevice(DataDevice::CUDA, pastKey.dataDeviceIds);
-                Data denseKey(pastKey.dataType, pastKey.dims), denseValue(pastValue.dataType, pastValue.dims);
+                Data denseKey(query.dataType, pastKey.dims), denseValue(query.dataType, pastValue.dims);
                 denseKey.ToDevice(DataDevice::CUDA, pastKey.dataDeviceIds, false);
                 denseValue.ToDevice(DataDevice::CUDA, pastValue.dataDeviceIds, false);
                 denseKey.Allocate();

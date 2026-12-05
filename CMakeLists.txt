@@ -4804,6 +4804,13 @@ if (UNIT_TEST)
         fastllm_add_checked_test(cuda_qwen4_sparse_prefill cuda_qwen4_sparse_prefill_test "PASS Qwen4 indexed sparse prefill and HyperMix" 600)
         set_tests_properties(cuda_qwen4_sparse_prefill PROPERTIES LABELS cuda RUN_SERIAL TRUE)
 
+        add_executable(cuda_qwen4_qsa_requests_test test/basic/test_cuda_qwen4_qsa_requests.cu)
+        target_include_directories(cuda_qwen4_qsa_requests_test PRIVATE include/devices/cuda)
+        target_link_libraries(cuda_qwen4_qsa_requests_test PRIVATE fastllm)
+        set_target_properties(cuda_qwen4_qsa_requests_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Shared)
+        fastllm_add_checked_test(cuda_qwen4_qsa_requests cuda_qwen4_qsa_requests_test "PASS Qwen4 QSA graph requests" 180)
+        set_tests_properties(cuda_qwen4_qsa_requests PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
         add_executable(cuda_qwen4_kvmem_test test/basic/test_cuda_qwen4_kvmem.cu)
         target_link_libraries(cuda_qwen4_kvmem_test PRIVATE fastllm)
         set_target_properties(cuda_qwen4_kvmem_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Shared)

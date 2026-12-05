@@ -5,6 +5,7 @@
 #include "../../src/models/qwen4_exp_qsa.h"
 #include "executor.h"
 #include <cmath>
+#include <cuda_fp8.h>
 #include <algorithm>
 #include <cstring>
 #include <iostream>
@@ -86,27 +87,34 @@ void Equal(Data &a, Data &b, const char *message) {
     Check(x.dims == y.dims && x.GetBytes() == y.GetBytes(), "comparison shape mismatch");
     Check(std::memcmp(x.cpuData, y.cpuData, x.GetBytes()) == 0, message);
 }
-void Input(Data &k, Data &v, DataType type, int heads, int count, int offset, int device) {
+DataType ActivationType(DataType cacheType) {
+    return cacheType == FP8_E4M3 ? FLOAT16 : cacheType;
+}
+void Input(Data &k, Data &v, DataType type, int heads, int count, int offset, int device, bool reference = false) {
     std::vector<float> x(heads * count * 128), y(x.size());
     for (int h = 0; h < heads; ++h) for (int t = 0; t < count; ++t) for (int d = 0; d < 128; ++d) {
         int i = (h * count + t) * 128 + d;
         x[i] = ((h * 19 + (offset + t) * 7 + d) % 127 - 63) / 64.0f;
         y[i] = ((h * 13 + (offset + t) * 3 + d) % 113 - 56) / 64.0f;
     }
-    Tensor(k, type, {heads, count, 128}, x, device);
-    Tensor(v, type, {heads, count, 128}, y, device);
+    if (reference && type == FP8_E4M3) {
+        for (auto *values : {&x, &y})
+            for (float &element : *values) element = float(__nv_fp8_e4m3(element));
+    }
+    Tensor(k, ActivationType(type), {heads, count, 128}, x, device);
+    Tensor(v, ActivationType(type), {heads, count, 128}, y, device);
 }
 void Gather(Data &k, Data &v, Data &outK, Data &outV, int device) {
     std::vector<int> ids(k.dims[1]); std::iota(ids.begin(), ids.end(), 0);
     Data indices; Indices(indices, ids, 1, device);
-    Allocate(outK, k.dataType, k.dims, device);
-    Allocate(outV, v.dataType, v.dims, device);
+    Allocate(outK, ActivationType(k.dataType), k.dims, device);
+    Allocate(outV, ActivationType(v.dataType), v.dims, device);
     Check(FastllmCudaQwen4GatherKV(k, v, indices, outK, outV), "paged gather failed");
 }
 void Verify(Data &k, Data &v, int device) {
     Data actualK, actualV, expectedK, expectedV;
     Gather(k, v, actualK, actualV, device);
-    Input(expectedK, expectedV, k.dataType, k.dims[0], k.dims[1], 0, device);
+    Input(expectedK, expectedV, k.dataType, k.dims[0], k.dims[1], 0, device, true);
     Equal(actualK, expectedK, "K token address mismatch");
     Equal(actualV, expectedV, "V token address mismatch");
 }
@@ -118,9 +126,11 @@ void Append(Data &k, Data &v, int count, int device) {
     Check(FastllmCudaQwen4KVAppend(x, y, previous, k, v), "paged append failed");
     Qwen4ResizeKVCache(k, previous + count); Qwen4ResizeKVCache(v, previous + count);
 }
-void TestCache(int device, DataType type, int heads) {
-    auto kp = Pool(type, device, 16, 128, heads, 128);
-    auto vp = Pool(type, device, 16, 128, heads, 128);
+void TestCache(int device, DataType cacheType, int heads) {
+    const auto type = ActivationType(cacheType);
+    auto kp = Pool(cacheType, device, 16, 128, heads, 128);
+    auto vp = Pool(cacheType, device, 16, 128, heads, 128);
+    if (cacheType == FP8_E4M3) Check(kp->GetBytes() == size_t(16 * 128 * heads * 128), "FP8 pool byte size");
     // K and V deliberately use different, nonconsecutive physical pages.
     std::vector<int> heldK, heldV;
     for (int i = 0; i < 5; ++i) heldK.push_back(kp->GetUnusedPageIndex(true));
@@ -160,7 +170,7 @@ void TestCache(int device, DataType type, int heads) {
     Equal(compactK, expectedK, "prefill K mismatch"); Equal(compactV, expectedV, "prefill V mismatch");
     Equal(mask, expectedMask, "prefill causal/padding mask mismatch");
     kp->ReleasePageIndices(heldK); vp->ReleasePageIndices(heldV);
-    std::cout << "CACHE_PASS device=" << device << " type=" << type << " heads=" << heads << '\n';
+    std::cout << "CACHE_PASS device=" << device << " type=" << cacheType << " heads=" << heads << '\n';
 }
 // Compare the real CUDA writer to dense full-group compression, including
 // three-axis rotary and a partially filled page shared by two continuations.
@@ -324,8 +334,8 @@ void TestPrefillPageReservation(int device) {
     Verify(kv.first, kv.second, device);
     Verify(sharedK, sharedV, device);
 }
-void TestAttention(int device) {
-    auto kp = Pool(FLOAT16, device, 8, 128, 2, 128), vp = Pool(FLOAT16, device, 8, 128, 2, 128);
+void TestAttention(int device, DataType cacheType) {
+    auto kp = Pool(cacheType, device, 8, 128, 2, 128), vp = Pool(cacheType, device, 8, 128, 2, 128);
     Data k, v; Qwen4AttachPagedCache(*kp, k); Qwen4AttachPagedCache(*vp, v);
     Append(k, v, 259, device);
     for (int sequence : {1, 7, 129}) {
@@ -384,8 +394,8 @@ void TestFused(int device, DataType type) {
     Equal(a, c, "paged fused K mismatch"); Equal(b, d, "paged fused V mismatch");
     std::cout << "FUSED_PASS device=" << device << " type=" << type << '\n';
 }
-void TestGraph(int device) {
-    auto kp = Pool(FLOAT16, device, 8, 128, 2, 128), vp = Pool(FLOAT16, device, 8, 128, 2, 128);
+void TestGraph(int device, DataType type) {
+    auto kp = Pool(type, device, 8, 128, 2, 128), vp = Pool(type, device, 8, 128, 2, 128);
     Data k, v; Qwen4AttachPagedCache(*kp, k); Qwen4AttachPagedCache(*vp, v);
     Append(k, v, 127, device);
     Data inK, inV, meta, indices, outK, outV;
@@ -752,7 +762,12 @@ int main() {
             }
             TestPagedIndex(device); TestTiledSelection(device); TestBatchedPageTableAppend(device);
             TestPrefillPageReservation(device);
-            TestSlots(device); TestGraph(device); TestAttention(device);
+            TestSlots(device);
+            TestCache(device, FP8_E4M3, 2);
+            for (DataType type : {FLOAT16, FP8_E4M3}) {
+                TestGraph(device, type);
+                TestAttention(device, type);
+            }
             Qwen4PrefixCacheTestAccess::TestPrefillMirrorReservation(device);
             Qwen4PrefixCacheTestAccess::TestPrefillConvInput(device);
             Qwen4PrefixCacheTestAccess::TestTiledPLE(device);

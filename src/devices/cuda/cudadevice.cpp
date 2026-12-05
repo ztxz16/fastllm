@@ -5866,9 +5866,9 @@ namespace fastllm {
         Data &indices = *datas.find("indices")->second;
         const int group = intParams.find("group")->second;
         return (query.dataType == DataType::FLOAT32 ||
-                query.dataType == DataType::FLOAT16) &&
-               key.dataType == query.dataType &&
-               value.dataType == query.dataType &&
+                query.dataType == DataType::FLOAT16 || (key.dataType == FP8_E4M3 && query.dataType == BFLOAT16)) &&
+               (key.dataType == query.dataType || key.dataType == FP8_E4M3) &&
+               value.dataType == key.dataType &&
                indices.dataType == DataType::INT32 &&
                query.dims.size() == 3 && key.dims.size() == 3 &&
                value.dims == key.dims && indices.dims.size() == 2 &&
@@ -5888,18 +5888,21 @@ namespace fastllm {
         Data &output = *datas.find("output")->second;
         const int width = indices.dims[1];
         const int sequence = query.dims[1];
-        if (sequence > 1) {
-            if (!key.isPagedKVCache && !value.isPagedKVCache && !key.kvMemCache &&
+        const int group = intParams.at("group");
+        const float scale = floatParams.at("scale");
+        if (sequence == 1 && FastllmCudaQwen4SparseDecode(query, key, value, indices, output, group, scale)) {
+            return;
+        }
+        if (sequence > 1 || key.dataType == FP8_E4M3) {
+            if (key.dataType == query.dataType && !key.isPagedKVCache && !value.isPagedKVCache && !key.kvMemCache &&
                 FastllmCudaTryTritonQwen4SparseAttention(
                     query, key, value, indices,
-                    intParams.find("group")->second,
-                    floatParams.find("scale")->second, output)) {
+                    group, scale, output)) {
                 return;
             }
             if (FastllmCudaQwen4SparsePrefill(
                     query, key, value, indices, output,
-                    intParams.find("group")->second,
-                    floatParams.find("scale")->second)) {
+                    group, scale)) {
                 return;
             }
             output.Allocate(false);
@@ -5910,9 +5913,9 @@ namespace fastllm {
                 const int rows = std::min(tileRows, sequence - rowStart);
                 Data packedQuery(query.dataType,
                                  {rows * query.dims[0], 1, query.dims[2]});
-                Data compactKey(key.dataType,
+                Data compactKey(query.dataType,
                                 {rows * key.dims[0], width, key.dims[2]});
-                Data compactValue(value.dataType,
+                Data compactValue(query.dataType,
                                   {rows * value.dims[0], width,
                                    value.dims[2]});
                 Data paddingMask(query.dataType, {rows, 1, width});
@@ -5938,8 +5941,7 @@ namespace fastllm {
                 packedOutput.ToDevice(DataDevice::CUDA, false);
                 DoCudaAttention(
                     packedQuery, compactKey, compactValue, paddingMask,
-                    packedOutput, intParams.find("group")->second,
-                    floatParams.find("scale")->second, 1);
+                    packedOutput, group, scale, 1);
                 if (!FastllmCudaQwen4UnpackSparseBatch(
                         packedOutput, output, rowStart, rows)) {
                     ErrorInFastLLM(
@@ -5947,11 +5949,6 @@ namespace fastllm {
                         "rejected input.\n");
                 }
             }
-            return;
-        }
-        if (FastllmCudaQwen4SparseDecode(query, key, value, indices, output,
-                                       intParams.find("group")->second,
-                                       floatParams.find("scale")->second)) {
             return;
         }
         Data compactKey(key.dataType,
@@ -5970,8 +5967,7 @@ namespace fastllm {
         Data emptyMask;
         DoCudaAttention(
             query, compactKey, compactValue, emptyMask, output,
-            intParams.find("group")->second,
-            floatParams.find("scale")->second, 1);
+            group, scale, 1);
     }
 
     bool CudaCausalDepthwiseConv1DDecodeOp::CanRun(

@@ -434,7 +434,7 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
         float k[D / 32];
 #pragma unroll
         for (int i = 0; i < D / 32; ++i)
-            k[i] = ids[c] < 0 ? 0 : __half2float(r.key[keyOffsets[c] + lane * (D / 32) + i]);
+            k[i] = ids[c] < 0 ? 0 : r.address.LoadFloat(r.key, keyOffsets[c] + lane * (D / 32) + i);
 #pragma unroll
         for (int h = 0; h < H; ++h) {
             float dot = 0;
@@ -467,7 +467,7 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
         float acc[H] = {};
         for (int c = 0; c < Chunk; ++c) {
             if (ids[c] < 0) continue;
-            const float v = __half2float(r.value[valueOffsets[c] + tid]);
+            const float v = r.address.LoadFloat(r.value, valueOffsets[c] + tid);
 #pragma unroll
             for (int h = 0; h < H; ++h) acc[h] = fmaf(probabilities[h][c], v, acc[h]);
         }
@@ -653,7 +653,7 @@ __global__ void GatePaged(half *context, const half *queryGate, int dim) {
 bool PagedDecode(const FastllmCudaQwen4QSARequest &r, Geometry g, fastllm::Data &query,
         fastllm::Data &pages, fastllm::Data &output, const fastllm::Data *meta, int row, int count) {
     using namespace fastllm;
-    Data key(FLOAT16, r.key->dims), value(FLOAT16, r.value->dims);
+    Data key(r.key->dataType, r.key->dims), value(r.value->dataType, r.value->dims);
     key.pagedKVCacheData = r.key->pagedKVCacheData;
     value.pagedKVCacheData = r.value->pagedKVCacheData;
     key.pageLen = value.pageLen = g.ratio;
@@ -696,6 +696,7 @@ struct AttentionCase {
     int totalRows;
     bool allowTC;
     const std::vector<IndirectRequests> *indirectPacks = nullptr;
+    bool fp8 = false;
 };
 template<int D, int H, int Chunk, bool Reference = false>
 void LaunchAttention(const AttentionCase &c) {
@@ -730,8 +731,13 @@ void LaunchAttentionTC(const AttentionCase &c) {
         using PackT = std::decay_t<decltype(pack)>;
         for (int first = pack.first; first < pack.first + pack.rows;) {
             const int count = std::min(65535, pack.first + pack.rows - first);
-            AttentionTC<D, H, Chunk, PackT><<<dim3(splits, count, c.g.keyHeads * tiles), 128, 0, cudaStreamPerThread>>>(
-                pack, c.g, c.query, c.indices, partialO, partialML, first);
+            auto attend = [&](auto fp8) {
+                AttentionTC<D, H, Chunk, PackT, decltype(fp8)::value>
+                    <<<dim3(splits, count, c.g.keyHeads * tiles), 128, 0, cudaStreamPerThread>>>(
+                        pack, c.g, c.query, c.indices, partialO, partialML, first);
+            };
+            if (c.fp8) attend(std::true_type{});
+            else attend(std::false_type{});
             MergeGateParallel<D, Chunk><<<dim3(c.g.heads * (D / 32), count), 256, 0, cudaStreamPerThread>>>(
                 c.g, partialO, partialML, c.gate, c.output, first);
             first += count;
@@ -811,6 +817,26 @@ bool fastllm::qwen4::PreferIndexedQsaDecode(size_t requests, int headDim, int64_
     return requests == 1 && SupportsSparseDecodeMma(headDim, selectedWidth);
 }
 
+// Both inline graph arguments and indirect request packs use the same KV layout.
+template<class OnDevice>
+static bool Qwen4ValidBatchKV(const FastllmCudaQwen4QSARequest &request, fastllm::DataType type,
+                              int heads, int dim, const OnDevice &onDevice, std::set<const void *> &owners) {
+    using namespace fastllm;
+    if (type != FLOAT16 && type != FP8_E4M3) return false;
+    for (const Data *kv : {request.key, request.value}) {
+        if (!onDevice(*kv, type) || Qwen4GetKvMem(*kv) || kv->dims.size() != 3 ||
+            kv->dims[0] != heads || kv->dims[1] < 0 || kv->dims[2] != dim ||
+            kv->strides.size() != 3 || kv->strides[1] != dim || kv->strides[2] != 1 ||
+            kv->strides[0] < uint64_t(kv->dims[1]) * dim || !owners.insert(kv->cudaData).second)
+            return false;
+        if (kv->isPagedKVCache && (!kv->pagedKVCacheData || !onDevice(*kv->pagedKVCacheData, type)))
+            return false;
+    }
+    return request.key->isPagedKVCache == request.value->isPagedKVCache &&
+           (!request.key->isPagedKVCache ||
+            (request.key->pageLen > 0 && request.key->pageLen == request.value->pageLen));
+}
+
 bool FastllmCudaQwen4QSABatchGraph(
         const std::vector<FastllmCudaQwen4QSARequest> &requests,
         const fastllm::Data &queryGate, const fastllm::Data &key, const fastllm::Data &value,
@@ -854,16 +880,8 @@ bool FastllmCudaQwen4QSABatchGraph(
     for (const auto &r : requests) {
         if (!r.key || !r.value || !r.tailKeys || !r.tailPositions || !r.blocks || !r.positions ||
             !r.meta || !r.scores || !r.selected || r.rows <= 0 || r.rows > INT_MAX - rows) return false;
-        for (Data *d : {r.key,r.value})
-            if (!onDevice(*d,FLOAT16) || Qwen4GetKvMem(*d) ||
-                d->dims.size() != 3 || d->dims[0] != keyHeads || d->dims[2] != headDim ||
-                d->strides.size() != 3 || d->strides[1] != headDim || d->strides[2] != 1 ||
-                d->dims[1] < 0 || d->strides[0] < uint64_t(d->dims[1]) * headDim ||
-                !owners.insert(d->cudaData).second || &output == d) return false;
-        if (r.key->isPagedKVCache != r.value->isPagedKVCache) return false;
-        if (r.key->isPagedKVCache && (!r.key->pagedKVCacheData || !r.value->pagedKVCacheData ||
-            r.key->pageLen <= 0 || r.key->pageLen != r.value->pageLen ||
-            !onDevice(*r.key->pagedKVCacheData,FLOAT16) || !onDevice(*r.value->pagedKVCacheData,FLOAT16))) return false;
+        if (r.key == &output || r.value == &output ||
+            !Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners)) return false;
         for (const Data *d : std::vector<const Data*>{r.tailKeys,r.tailPositions,r.blocks,r.positions,r.scores})
             if (!onDevice(*d,FLOAT32)) return false;
         for (const Data *d : {r.tailKeys,r.tailPositions,r.blocks,r.scores,r.selected})
@@ -917,6 +935,7 @@ bool FastllmCudaQwen4QSABatchGraph(
     if (pagedBatchMeta && (!onDevice(*pagedBatchMeta, INT32) || !dense(*pagedBatchMeta) ||
         pagedBatchMeta->Count(0) < uint64_t(rows) * FastllmQwen4PagedDecodeMeta::batchStride)) return false;
     const int width = budget + ratio - 1;
+    const bool fp8KV = requests.front().key->dataType == FP8_E4M3;
     const bool allowTC = !pagedDecode && SupportsSparseDecodeMma(headDim, width) &&
         (reinterpret_cast<uintptr_t>(queryGate.cudaData) % 16 == 0) &&
         std::all_of(requests.begin(), requests.end(), [](const auto &r) {
@@ -957,7 +976,7 @@ bool FastllmCudaQwen4QSABatchGraph(
         }
     }
     const QsaInvFreq invFreqs = MakeQsaInvFreq(rotaryDim, theta);
-    const bool canFusedDecodePrep = maxRequestRows == 1 && (headDim == 128 || headDim == 256) &&
+    const bool canFusedDecodePrep = !fp8KV && maxRequestRows == 1 && (headDim == 128 || headDim == 256) &&
         (indexDim == 128 || indexDim == 256) && rotaryDim <= 128 && rotaryDim % 4 == 0 &&
         std::all_of(requests.begin(), requests.end(), [](const auto &r) {
             return ((uintptr_t(Qwen4CachePayload(*r.key)) | uintptr_t(Qwen4CachePayload(*r.value)) |
@@ -1054,9 +1073,9 @@ bool FastllmCudaQwen4QSABatchGraph(
     // Only stateless attention is benchmarked: mutable KV/tails above execute
     // once, while every candidate reads the same frozen state and selection.
     AttentionCase operation{&packs,g,(const half*)query.cudaData,(const half*)queryGate.cudaData,
-        (const int32_t*)indices.cudaData,(float*)scratch.cudaData,(half*)output.cudaData,rows,allowTC};
-    int selected = allowTC ? 3 : 0;
-    if (kernels::Enabled()) {
+        (const int32_t*)indices.cudaData,(float*)scratch.cudaData,(half*)output.cudaData,rows,allowTC,nullptr,fp8KV};
+    int selected = allowTC ? 3 : (fp8KV ? 2 : 0);
+    if (!fp8KV && kernels::Enabled()) {
         kernels::Signature signature{{15,FastllmCudaRuntimeArch(),device,rows,heads,keyHeads,headDim,width,
             int64_t(requests.size()),cacheLayouts | (allowTC ? 4 : 0),maxPageLength,maxRequestRows}};
         kernels::CudaOutputsCase trial{{&operation,RunAttention,[](void *ctx,int impl) {
@@ -1115,18 +1134,7 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
     for (const auto &r : requests) {
         if (!r.key || !r.value || !r.tailKeys || !r.tailPositions || !r.blocks ||
             !r.positions || !r.meta || !r.scores || !r.selected || r.rows <= 0) return false;
-        for (Data *d : {r.key, r.value}) {
-            if (!onDevice(*d, FLOAT16) || Qwen4GetKvMem(*d) ||
-                d->dims.size() != 3 || d->dims[0] != keyHeads || d->dims[2] != headDim ||
-                d->strides.size() != 3 || d->strides[1] != headDim || d->strides[2] != 1 ||
-                d->dims[1] < 0 || d->strides[0] < uint64_t(d->dims[1]) * headDim ||
-                !owners.insert(d->cudaData).second) return false;
-        }
-        if (r.key->isPagedKVCache != r.value->isPagedKVCache) return false;
-        if (r.key->isPagedKVCache && (!r.key->pagedKVCacheData || !r.value->pagedKVCacheData ||
-            r.key->pageLen <= 0 || r.key->pageLen != r.value->pageLen ||
-            !onDevice(*r.key->pagedKVCacheData, FLOAT16) || !onDevice(*r.value->pagedKVCacheData, FLOAT16)))
-            return false;
+        if (!Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners)) return false;
         for (const Data *d : std::vector<const Data*>{r.tailKeys, r.tailPositions, r.blocks, r.positions, r.scores})
             if (!onDevice(*d, FLOAT32)) return false;
         if (!onDevice(*r.meta, INT32) || r.meta->Count(0) < 1 || !onDevice(*r.selected, INT32) ||
@@ -1162,6 +1170,8 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
         cacheLayouts |= r.key->isPagedKVCache ? 2 : 1;
         maxPageLen = std::max(maxPageLen, r.key->isPagedKVCache ? r.key->pageLen : 0);
     }
+    // Graph replay embeds the MMA storage specialization as well as the page layout.
+    if (requests.front().key->dataType == FP8_E4M3) cacheLayouts |= 8;
     return true;
 }
 
@@ -1191,19 +1201,17 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
     for (const Data *d : {&queryNorm, &keyNorm, &indexQueryNorm, &indexKeyNorm})
         if (!onDevice(*d, FLOAT32)) return false;
     int rows = 0, maxRequestRows = 0, capacity = overrideCapacity;
-    int cacheLayouts = 0, maxPageLength = 0;
     for (const auto &r : requests) {
         rows += r.rows;
         maxRequestRows = std::max(maxRequestRows, r.rows);
         const int cap = r.blocks->expansionDims.size() == 2 ? r.blocks->expansionDims[0] : r.blocks->dims[0];
         capacity = std::max(capacity, cap);
-        cacheLayouts |= r.key->isPagedKVCache ? 2 : 1;
-        maxPageLength = std::max(maxPageLength, r.key->isPagedKVCache ? r.key->pageLen : 0);
     }
     if (queryGate.Count(0) != uint64_t(rows) * heads * headDim * 2 ||
         key.Count(0) != uint64_t(rows) * keyHeads * headDim || value.Count(0) != key.Count(0) ||
         indexProjection.Count(0) != uint64_t(rows) * (indexHeads + 1) * indexDim) return false;
     const int width = budget + ratio - 1;
+    const bool fp8KV = requests.front().key->dataType == FP8_E4M3;
     const bool allowTC = SupportsSparseDecodeMma(headDim, width) &&
         (reinterpret_cast<uintptr_t>(queryGate.cudaData) % 16 == 0) &&
         std::all_of(requests.begin(), requests.end(), [](const auto &r) {
@@ -1225,7 +1233,6 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
     const auto *dItems = static_cast<const Request *>(devicePack);
     std::vector<IndirectRequests> indirectPacks{IndirectRequests{dItems, int(requests.size()), 0, rows}};
 
-    constexpr bool enableScoresMultiRow = true;
     const int region = FastllmCudaGraphBeginIndependentRegion();
     for (const auto &p : indirectPacks) {
         Compress<<<p.count, 64, 0, cudaStreamPerThread>>>(
@@ -1280,8 +1287,8 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
 
     AttentionCase operation{nullptr, g, (const half*)query.cudaData, (const half*)queryGate.cudaData,
         (const int32_t*)indices.cudaData, (float*)scratch.cudaData, (half*)output.cudaData,
-        rows, allowTC, &indirectPacks};
-    const int selected = allowTC ? 3 : 0;
+        rows, allowTC, &indirectPacks, fp8KV};
+    const int selected = allowTC ? 3 : (fp8KV ? 2 : 0);
     AssertInFastLLM(RunAttention(&operation, selected) && cudaGetLastError() == cudaSuccess,
         "Qwen indirect QSA graph launch failed");
     DeviceSync();
