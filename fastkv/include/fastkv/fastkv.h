@@ -78,6 +78,8 @@ class Buffer {
     void Read(void *host, size_t at, size_t bytes) const;
     void Write(const void *host, size_t at, size_t bytes) const;
     void CopyFrom(const Buffer &source, size_t sourceOffset, size_t targetOffset, size_t bytes) const;
+    // Transport staging owns the destination and the producer has finished writing the source.
+    void CopyFromReady(const Buffer &source, size_t sourceOffset, size_t targetOffset, size_t bytes) const;
     void MakeRemoteWritesVisible() const;
     bool Preallocated() const;
     bool HostPinned() const;
@@ -197,6 +199,8 @@ struct Options {
     std::vector<std::string> rdmaDevices;
     int rdmaPort = 1;
     int gidIndex = -1;      // discover an IPv4 RoCE-v2 GID, or use an explicit index
+    bool rdmaCrossRail = true; // connect N*M QPs across local/remote rails when fabric permits
+    bool rdmaSerializePerDevice = false; // opt-in per-GPU receive serialization (trades burst aggregate BW for lower same-GPU TTFT)
     int receiveDevice = -1; // -1: host; otherwise receive into this CUDA device
     // Receiver-owned placement, resolved from bounded logical metadata. The
     // callback never allocates or mutates live model state; an empty result

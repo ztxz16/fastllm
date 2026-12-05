@@ -196,7 +196,8 @@ static std::string BoundAddress(const Socket &s) {
 }
 struct LegacyHandshake : std::runtime_error { using std::runtime_error::runtime_error; };
 static std::unique_ptr<RdmaConnection> Handshake(const Socket &s, const Options &o, bool server,
-                                                 Deadline d, bool &reusable, bool legacy = false) {
+                                                 Deadline d, bool &reusable, bool legacy = false,
+                                                 RdmaWire wire = RdmaWire::Mesh) {
     Transport chosen = Transport::Tcp;
     if (server) {
         auto b = s.ReceiveFrame(64, d);
@@ -244,12 +245,73 @@ static std::unique_ptr<RdmaConnection> Handshake(const Socket &s, const Options 
         Require(o.transport != Transport::Rdma || chosen == Transport::Rdma,
                 "FastKV: unexpected transport downgrade");
     }
-    return chosen == Transport::Rdma ? ConnectRdma(s, o, d) : nullptr;
+    return chosen == Transport::Rdma ? ConnectRdma(s, o, d, server, wire) : nullptr;
 }
 
 struct Service::Impl {
+    struct DeviceGate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        uint64_t busyMask = 0;
+
+        struct Lease {
+            DeviceGate *gate = nullptr;
+            uint64_t mask = 0;
+            Lease() = default;
+            Lease(DeviceGate *g, uint64_t m) : gate(g), mask(m) {}
+            Lease(Lease &&o) noexcept : gate(o.gate), mask(o.mask) {
+                o.gate = nullptr;
+                o.mask = 0;
+            }
+            Lease &operator=(Lease &&o) noexcept {
+                if (this != &o) {
+                    Release();
+                    gate = o.gate;
+                    mask = o.mask;
+                    o.gate = nullptr;
+                    o.mask = 0;
+                }
+                return *this;
+            }
+            Lease(const Lease &) = delete;
+            void Release() noexcept {
+                if (gate && mask) {
+                    {
+                        std::lock_guard<std::mutex> lock(gate->mutex);
+                        gate->busyMask &= ~mask;
+                    }
+                    gate->cv.notify_all();
+                }
+                gate = nullptr;
+                mask = 0;
+            }
+            ~Lease() { Release(); }
+        };
+
+        Lease Acquire(uint64_t mask, const Socket &s, Deadline deadline) {
+            if (!mask)
+                return {};
+            std::unique_lock<std::mutex> lock(mutex);
+            for (;;) {
+                if ((busyMask & mask) == 0) {
+                    busyMask |= mask;
+                    return Lease(this, mask);
+                }
+                lock.unlock();
+                s.CheckRunning(deadline);
+                lock.lock();
+                if ((busyMask & mask) == 0) {
+                    busyMask |= mask;
+                    return Lease(this, mask);
+                }
+                cv.wait_for(lock, std::chrono::milliseconds(5));
+            }
+        }
+        void NotifyAll() { cv.notify_all(); }
+    };
     Options options;
     Budget budget, clientSlots, serverSlots, handlerSlots;
+    DeviceGate deviceGate;
     BufferPool receiveBuffers, sendBuffers;
     // Separate request and reply lanes: a new request handshake must never
     // wait behind a reply whose receiver is occupied sending that request.
@@ -299,7 +361,7 @@ struct Service::Impl {
         ~Exchange() { channel.reset(); } // QP teardown before caller admission is released
     };
     std::multimap<std::string, std::shared_ptr<Channel>> idleClients;
-    std::set<std::string> legacyPeers;
+    std::set<std::string> legacyPeers, classicRdmaPeers;
     std::vector<std::shared_ptr<Exchange>> pending;
     mutable std::mutex mutex;
     std::set<int> sockets;
@@ -524,7 +586,13 @@ struct Service::Impl {
         }
         s.SendFrame(ready.bytes, deadline);
         if (rdma) {
-            rdma->Receive(s, m.buffers, deadline);
+            std::function<std::shared_ptr<void>(uint64_t)> acquireDevice;
+            if (options.rdmaSerializePerDevice && total > 0) {
+                acquireDevice = [this, &s, deadline](uint64_t mask) -> std::shared_ptr<void> {
+                    return std::make_shared<DeviceGate::Lease>(deviceGate.Acquire(mask, s, deadline));
+                };
+            }
+            rdma->Receive(s, m.buffers, deadline, acquireDevice);
             rdmaBytes += total;
         } else {
             std::vector<uint8_t> host;
@@ -580,24 +648,38 @@ struct Service::Impl {
             }
             else {
                 bool legacy;
-                { std::lock_guard<std::mutex> lock(mutex); legacy = legacyPeers.count(c->peer); }
-                auto connect = [&](bool oldProtocol) {
+                RdmaWire wire;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    legacy = legacyPeers.count(c->peer);
+                    wire = classicRdmaPeers.count(c->peer) ? RdmaWire::Classic : RdmaWire::Mesh;
+                }
+                const bool initialLegacy = legacy;
+                const auto initialWire = wire;
+                for (;;) {
                     c->channel = std::make_shared<Channel>(*this);
                     c->channel->socket = Open(c->peer, false, c->deadline, &stopped, c->cancellation);
                     Track(c->channel);
-                    c->channel->rdma = Handshake(c->channel->socket, options, false, c->deadline,
-                                                c->channel->reusable, oldProtocol);
-                };
-                try { connect(legacy); }
-                catch (const LegacyHandshake &) {
-                    Require(!c->cancellation->Cancelled(), "FastKV: request cancelled");
-                    // Negotiation failed before any application bytes were
-                    // sent. Retry v1 once; never replay an application request.
+                    try {
+                        c->channel->rdma = Handshake(c->channel->socket, options, false, c->deadline,
+                                                     c->channel->reusable, legacy, wire);
+                        break;
+                    } catch (const LegacyHandshake &) {
+                        if (legacy) throw;
+                        legacy = true;
+                    } catch (const RdmaWireMismatch &peer) {
+                        if (wire != initialWire || wire == peer.wire) throw;
+                        wire = peer.wire;
+                    }
                     c->channel.reset();
-                    connect(true);
+                }
+                if (legacy != initialLegacy || wire != initialWire) {
                     std::lock_guard<std::mutex> lock(mutex);
                     if (legacyPeers.size() >= size_t(options.queueDepth)) legacyPeers.clear();
-                    legacyPeers.insert(c->peer);
+                    if (classicRdmaPeers.size() >= size_t(options.queueDepth)) classicRdmaPeers.clear();
+                    if (legacy) legacyPeers.insert(c->peer);
+                    if (wire == RdmaWire::Classic) classicRdmaPeers.insert(c->peer);
+                    else classicRdmaPeers.erase(c->peer);
                 }
                 c->channel->ready = true;
                 ++connections;
@@ -849,6 +931,7 @@ void Service::Stop() {
     if (impl->acceptor.joinable())
         impl->acceptor.join();
     impl->wake.notify_all();
+    impl->deviceGate.NotifyAll();
     if (impl->progress.joinable()) impl->progress.join();
     impl->clients.Stop();
     impl->servers.Stop();
