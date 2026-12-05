@@ -1,10 +1,19 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace fastllm { class Data; }
+
+// Convert a host expert before its first device allocation.
+bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &modelType,
+                                   const std::string &name, int device);
+
+// Run the row-major block-16 linear without changing the expert table's weight layout.
+bool FastllmCudaHalfExpertLinearNVFP4Block16(const fastllm::Data &input, const fastllm::Data &weight,
+                                        fastllm::Data &output);
 
 struct FastllmNvfp4ScaleRun {
     int endRow;

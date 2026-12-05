@@ -81,6 +81,7 @@
 
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
 
@@ -885,6 +886,12 @@ namespace fastllm {
         std::map <int, int> ratios;
         std::vector <int> deviceIds = ParseDeviceIds(selectedDevice,
             selectedMultiCuda ? "multicuda" : "cuda", ratios);
+#ifndef USE_ROCM
+        if (selectedCuda && deviceIds.size() <= 1) {
+            FastllmCudaPackSm70Nvfp4Expert(data, model_type, weightName,
+                deviceIds.empty() ? FastllmCudaGetDevice() : deviceIds.front());
+        }
+#endif
         if (data.dataType == DataType::NVFP4_BLOCK_16_E4M3) {
             std::vector<int> capabilityDeviceIds = deviceIds;
             if (capabilityDeviceIds.empty()) {

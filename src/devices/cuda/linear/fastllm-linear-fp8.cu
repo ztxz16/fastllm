@@ -5860,21 +5860,8 @@ bool FastllmCudaMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm:
     return true;
 }
 
-bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
-    if (fastllm::FastllmCudaTryNativeNvfp4Linear(input, weight, bias, output, n, m, k)) return true;
-
-    if (FastllmCudaTryNVFP4Sm70TurboMind(
-            input, weight, bias, output, n, m, k)) {
-        return true;
-    }
-
-    if (FastllmCudaTryMarlinHalfMatMulFloatNVFP4Block16(
-            input, weight, bias, output, n, m, k)) {
-        return true;
-    }
-
-    half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *) weight.extraCudaHalfData[0];
+static bool HalfMatMulCanonicalNVFP4Block16(const fastllm::Data &input, const fastllm::Data &weight,
+        half *cudaBiasData, fastllm::Data &output, int n, int m, int k) {
     half *cudaInput = (half*)FastllmCudaPrepareInput(input);
     half *cudaOutput = (half*)FastllmCudaPrepareOutput(output);
 
@@ -5943,6 +5930,31 @@ bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm:
     FastllmCudaFinishInput(input, cudaInput);
     FastllmCudaFinishOutput(output, cudaOutput);
     return true;
+}
+
+bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+    FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
+    if (fastllm::FastllmCudaTryNativeNvfp4Linear(input, weight, bias, output, n, m, k)) return true;
+
+    if (FastllmCudaTryNVFP4Sm70TurboMind(
+            input, weight, bias, output, n, m, k)) {
+        return true;
+    }
+
+    if (FastllmCudaTryMarlinHalfMatMulFloatNVFP4Block16(
+            input, weight, bias, output, n, m, k)) {
+        return true;
+    }
+
+    auto *deviceBias = bias.dims.empty() ? nullptr : static_cast<half *>(weight.extraCudaHalfData[0]);
+    return HalfMatMulCanonicalNVFP4Block16(input, weight, deviceBias, output, n, m, k);
+}
+
+bool FastllmCudaHalfExpertLinearNVFP4Block16(const fastllm::Data &input, const fastllm::Data &weight,
+                                        fastllm::Data &output) {
+    const int inner = input.dims.back();
+    return HalfMatMulCanonicalNVFP4Block16(input, weight, nullptr, output,
+        input.Count(0) / inner, inner, weight.dims[0]);
 }
 
 bool FastllmCudaHalfMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
