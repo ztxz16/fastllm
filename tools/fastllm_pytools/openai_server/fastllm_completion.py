@@ -592,6 +592,15 @@ class FastLLmCompletion:
               and glm5_next_reasoning_effort is None):
           return None
       template_kwargs = dict(request.chat_template_kwargs or {})
+      model_config = getattr(self.model, "config", {}) or {}
+      if (qwen3_5_reasoning_effort is not None and
+              model_config.get("model_type") in ("qwen4_moe", "qwen4_moe_text")):
+          effort = request.reasoning_effort or template_kwargs.get("reasoning_effort") or template_kwargs.get("thinking_effort")
+          if enable_thinking is False or effort in ("off", "none"):
+              template_kwargs.update(enable_thinking=False, reasoning_effort="off")
+          else:
+              template_kwargs["reasoning_effort"] = effort if effort in ("low", "high", "xhigh") else "high"
+          return template_kwargs
       if qwen3_5_reasoning_effort is not None:
           # Qwen3.5's native template names this variable reasoning_effort;
           # thinking_effort is retained as a request-side compatibility alias.
