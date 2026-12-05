@@ -3801,24 +3801,27 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
             }
         }
 #endif
-        if (n > 8) return false;
-        constexpr int WARPS = 8;
-        const int grid = (channels + WARPS - 1) / WARPS;
-        auto launchMix = [&](auto staticRows) {
-            constexpr int SR = decltype(staticRows)::value;
-            if (output.dataType == fastllm::DataType::FLOAT16) {
-                FastllmQwen4HyperMixMultiRowKernel<WARPS, SR, half><<<grid, WARPS * 32, 0, cudaStreamPerThread>>>(
-                    (const float*)normalized.cudaData, (const float*)lowRank.cudaData,
-                    (const half*)upWeight.cudaData, (half*)output.cudaData, n, m, channels);
-            } else {
-                FastllmQwen4HyperMixMultiRowKernel<WARPS, SR, float><<<grid, WARPS * 32, 0, cudaStreamPerThread>>>(
-                    (const float*)normalized.cudaData, (const float*)lowRank.cudaData,
-                    (const half*)upWeight.cudaData, (float*)output.cudaData, n, m, channels);
-            }
-        };
-        if (n == 8) launchMix(std::integral_constant<int, 8>{});
-        else launchMix(std::integral_constant<int, 0>{});
-        return cudaGetLastError() == cudaSuccess;
+        // SM75 and other backends without the tensor-core fast path use the
+        // fused kernel only for tiny batches; larger batches use GEMM below.
+        if (n <= 8) {
+            constexpr int WARPS = 8;
+            const int grid = (channels + WARPS - 1) / WARPS;
+            auto launchMix = [&](auto staticRows) {
+                constexpr int SR = decltype(staticRows)::value;
+                if (output.dataType == fastllm::DataType::FLOAT16) {
+                    FastllmQwen4HyperMixMultiRowKernel<WARPS, SR, half><<<grid, WARPS * 32, 0, cudaStreamPerThread>>>(
+                        (const float*)normalized.cudaData, (const float*)lowRank.cudaData,
+                        (const half*)upWeight.cudaData, (half*)output.cudaData, n, m, channels);
+                } else {
+                    FastllmQwen4HyperMixMultiRowKernel<WARPS, SR, float><<<grid, WARPS * 32, 0, cudaStreamPerThread>>>(
+                        (const float*)normalized.cudaData, (const float*)lowRank.cudaData,
+                        (const half*)upWeight.cudaData, (float*)output.cudaData, n, m, channels);
+                }
+            };
+            if (n == 8) launchMix(std::integral_constant<int, 8>{});
+            else launchMix(std::integral_constant<int, 0>{});
+            return cudaGetLastError() == cudaSuccess;
+        }
     }
     if (n < 8) {
         return false;
