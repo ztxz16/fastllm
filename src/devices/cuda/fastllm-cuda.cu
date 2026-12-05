@@ -13790,7 +13790,12 @@ __device__ __noinline__ void FastllmWriteLegacyNormalizedLogitsTop8Parallel64(
 #endif
 }
 
-template <typename T>
+template <typename T, int BLOCK_THREADS, bool NORMALIZE_SELECTED_LOGITS>
+__device__ __forceinline__ void FastllmFusedSoftmaxSelectExpert256Top8Row(
+        const T *logits, const float *bias, int32_t *index, float *score,
+        int tokens, int hasBias, int needNorm, float routeScale);
+
+template <typename T, bool LEGACY_SCORES = false>
 __global__ __launch_bounds__(256)
 void FastllmFusedSoftmaxSelectExpert256Top8BitonicKernel(
         const T * __restrict__ logits, int32_t * __restrict__ indices,
@@ -13804,6 +13809,14 @@ void FastllmFusedSoftmaxSelectExpert256Top8BitonicKernel(
     float *outScores = scores + size_t(row) * top;
 
     float key = FastllmRouterLogitToFloat(rowLogits[thread]);
+    if constexpr (LEGACY_SCORES) {
+        // The generic selector uses -1e30 as its exhausted-list sentinel.
+        if (__syncthreads_or(!isfinite(key) || key <= -1.0e30f)) {
+            FastllmFusedSoftmaxSelectExpert256Top8Row<T,256,true>(
+                logits, nullptr, indices, scores, tokens, 0, 1, routeScale);
+            return;
+        }
+    }
     if (!isfinite(key)) key = -FLT_MAX;
     int id = thread;
 
@@ -13849,15 +13862,28 @@ void FastllmFusedSoftmaxSelectExpert256Top8BitonicKernel(
     __shared__ int sHasTie;
     if (warp == 0) {
         const float next = __shfl_down_sync(0xffffffffu, key, 1);
-        const int hasTie = __any_sync(0xffffffffu, lane == top - 1 && key == next) ? 1 : 0;
+        const int hasTie = __any_sync(0xffffffffu, (LEGACY_SCORES ? lane < top : lane == top - 1) && key == next) ? 1 : 0;
         if (lane == 0) sHasTie = hasTie;
     }
     __syncthreads();
     if (sHasTie) {
         __shared__ float legacyKeys[64 * top];
         __shared__ int legacyIds[64 * top];
-        FastllmWriteLegacyNormalizedLogitsTop8Parallel64(
-            rowLogits, thread, legacyKeys, legacyIds, ids, outScores, routeScale);
+        if constexpr (LEGACY_SCORES) {
+            if (warp == 0) {
+                FastllmWriteLegacyNormalizedLogitsTop8(
+                    rowLogits, lane, legacyKeys, legacyIds, ids, outScores, routeScale);
+            }
+        } else {
+            FastllmWriteLegacyNormalizedLogitsTop8Parallel64(
+                rowLogits, thread, legacyKeys, legacyIds, ids, outScores, routeScale);
+        }
+        return;
+    }
+    if constexpr (LEGACY_SCORES) {
+        if (warp == 0) {
+            FastllmWriteNormalizedLogitsTop8(key, id, lane, ids, outScores, routeScale);
+        }
         return;
     }
     if (warp == 0) {
@@ -14060,8 +14086,7 @@ void FastllmFusedSoftmaxSelectExpert256Top8WarpKernel(
 }
 
 template <typename T, int BLOCK_THREADS, bool NORMALIZE_SELECTED_LOGITS>
-__global__ __launch_bounds__(BLOCK_THREADS)
-void FastllmFusedSoftmaxSelectExpert256Top8Kernel(
+__device__ __forceinline__ void FastllmFusedSoftmaxSelectExpert256Top8Row(
         const T *logits, const float *bias, int32_t *index, float *score,
         int tokens, int hasBias, int needNorm, float routeScale) {
     constexpr int THREADS = 64;
@@ -14299,6 +14324,15 @@ void FastllmFusedSoftmaxSelectExpert256Top8Kernel(
             tokenScore[rank] = probabilities[expert] / selectedSum * routeScale;
         }
     }
+}
+
+template <typename T, int BLOCK_THREADS, bool NORMALIZE_SELECTED_LOGITS>
+__global__ __launch_bounds__(BLOCK_THREADS)
+void FastllmFusedSoftmaxSelectExpert256Top8Kernel(
+        const T *logits, const float *bias, int32_t *index, float *score,
+        int tokens, int hasBias, int needNorm, float routeScale) {
+    FastllmFusedSoftmaxSelectExpert256Top8Row<T, BLOCK_THREADS, NORMALIZE_SELECTED_LOGITS>(
+        logits, bias, index, score, tokens, hasBias, needNorm, routeScale);
 }
 
 // General 256-expert router used by both the softmax/top-8 and
@@ -14744,6 +14778,10 @@ static bool FastllmCudaFusedSelectExpert(
                     <<<tokens, 32, 0, cudaStreamPerThread>>>(
                         (const float*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale);
             }
+        } else if (useSelectedLogitFastPath && tokens <= 4 && FastllmCudaRuntimeArch() == 75) {
+            FastllmFusedSoftmaxSelectExpert256Top8BitonicKernel<float, true>
+                <<<tokens, 256, 0, cudaStreamPerThread>>>(
+                    (const float*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale);
         } else if (useSelectedLogitFastPath) {
             FastllmFusedSoftmaxSelectExpert256Top8Kernel<float, 64, true>
                 <<<tokens, 64>>>(

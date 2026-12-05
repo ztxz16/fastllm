@@ -496,11 +496,49 @@ static void CheckSharedPrefillSum() {
 #endif
 }
 
+// Compare the packed-route FP32 conversion with the standalone FP16 rounding
+// on values between representable halves, including both sides of zero.
+static void CheckDecodeInputConversion(Fixture &f) {
+    constexpr int rows = 4, top = 8;
+    const int width = f.hidden;
+    std::vector<float> raw(rows * width), rounded(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        raw[i] = .13f * std::sin(float(i) * .217f);
+        rounded[i] = __half2float(__float2half_rz(raw[i]));
+    }
+    Data ids(INT32, {rows, top}), scores(FLOAT32, {rows, top});
+    ids.Allocate(); scores.Allocate();
+    for (int i = 0; i < rows * top; ++i) {
+        reinterpret_cast<int *>(ids.cpuData)[i] = (i / top + i % top) % f.experts;
+        reinterpret_cast<float *>(scores.cpuData)[i] = .1f + .005f * (i % top);
+    }
+    Move(ids); Move(scores);
+    auto project = [&](const std::vector<float> &values) {
+        Data x(FLOAT32, {rows, width}, values), gate, middle, output;
+        Move(x);
+        Check(FastllmCudaMergeMOENVFP4E4M3MarlinIndexed(x, gate, middle, output,
+            f.weights.data(), f.weights.size(), static_cast<int *>(ids.cudaData),
+            static_cast<float *>(scores.cudaData), rows, top), "FP32 decode conversion rejected");
+        output.ToDevice(CPU);
+        const auto *valuesOut = reinterpret_cast<const float *>(output.cpuData);
+        return std::vector<float>(valuesOut, valuesOut + output.Count(0));
+    };
+    Check(project(raw) == project(rounded), "packed route conversion changed FP16 rounding");
+    std::puts("FP32 decode input conversion PASS");
+}
+
 int main(int argc, char **argv) { try {
     int devices = 0; cudaDeviceProp prop{};
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0 ||
-        cudaGetDeviceProperties(&prop,0) != cudaSuccess || prop.major < 8 ||
-        prop.sharedMemPerBlockOptin < 71680) return 77;
+        cudaGetDeviceProperties(&prop,0) != cudaSuccess) return 77;
+    if (prop.major == 7 && prop.minor == 5 && argc == 1) {
+        FastllmCudaSetDevice(0); SetThreads(4);
+        Fixture f(43, false, true, 2048, 512, 16, true, true);
+        for (int rows : {1, 2, 3, 4, 5}) Run(f, rows, 8, 0.f, .15f, true, true);
+        CheckDecodeInputConversion(f);
+        return 0;
+    }
+    if (prop.major < 8 || prop.sharedMemPerBlockOptin < 71680) return 77;
     FastllmCudaSetDevice(0); SetThreads(4);
     CheckSharedPrefillSum();
     if (argc == 2 && std::strcmp(argv[1], "--block16-shard") == 0) {
