@@ -7473,6 +7473,13 @@ bool FastllmCudaNaiveBalancedAttention(const fastllm::Data &query,
 #ifndef FASTLLM_ENABLE_BLACKWELL_DSA
 bool FastllmCudaHasBlackwellIndexerAttention() { return false; }
 bool FastllmCudaTryBlackwellSwa(const FastllmNaiveStagedSwa &, const float *, int, int) { return false; }
+bool FastllmCudaCanBlackwellSwaBatchMxfp8(int, int, int, int, int, FastllmMxfp8Activation) {
+    return false;
+}
+bool FastllmCudaTryBlackwellSwaBatchMxfp8(const void *, const void *, const void *, const float *,
+        const int *, const int *, int, int, int, FastllmMxfp8Activation) {
+    return false;
+}
 bool FastllmCudaTryNaiveIndexerAttention(const FastllmNaivePrefillAttentionItem &,
         const fastllm::Data &, int, int, int, int, const fastllm::Data &) {
     return false;
