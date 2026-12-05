@@ -3117,6 +3117,10 @@ static bool FastllmSubmitTP2P2PSumSlice(void *data, void *dest, int count, size_
     return true;
 }
 
+void FastllmWarmTP2P2PAllReduce() {
+    if (!FastllmCudaGetNcclForceSync()) FastllmInitTP2P2PState(FastllmGetTP2P2PState());
+}
+
 bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count,
                              int dataType, int deviceId) {
     if (!data || !dest || count <= 0 || g_ncclWorldSize != 2 || g_ncclRanks.size() != 2 ||

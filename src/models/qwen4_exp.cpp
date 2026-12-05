@@ -1596,13 +1596,11 @@ namespace fastllm {
     }
 
     bool Qwen4ExpModel::RetainCudaWorkspace() const {
-        // The scheduler's bounded trim preserves the per-rank prefill working
-        // set across requests, including when all experts are on the GPUs.
+        // Keep the warmed prefill chunk in the bounded eager pool between requests.
         if (threadTpState || threadTpRank >= 0) return true;
-        // Serial hybrid decoding reuses the same GPU workspaces as TP.
-        // Reclaiming them between forwards adds a prefill-to-decode stall.
         return Qwen4CudaOnlyDeviceMap(deviceMap) &&
-            Qwen4HostOnlyDeviceMap(moeDeviceMap);
+            (Qwen4HostOnlyDeviceMap(moeDeviceMap) ||
+             (executionMode == ExecutionMode::Gpu && servingCache));
     }
 
     static void AdvancePLEHistory(int current, int eos, int &previous1, int &previous2) {
@@ -3587,10 +3585,43 @@ namespace fastllm {
             RequestState &state, Data &output, Data *normalizedCapture, bool stableHistory,
             Data *overrideHistoryIn, Data *overrideHistoryOut) {
         const std::string ple = languagePrefix + "layers." + std::to_string(pleLayer) + ".ple.";
-        Data value, keyNormed, queryNormed;
-        ProjectPLEInputs(ple, embeddingData, hyperInput, keyNormed, queryNormed, value);
-        RunPLEFromProjected(keyNormed, queryNormed, value, hyperInput, state, output,
-                            normalizedCapture, stableHistory, overrideHistoryIn, overrideHistoryOut);
+        auto project = [&](Data &embedding, const Data &hidden, Data &out) {
+            Data value, keyNormed, queryNormed;
+            ProjectPLEInputs(ple, embedding, hidden, keyNormed, queryNormed, value);
+            RunPLEFromProjected(keyNormed, queryNormed, value, hidden, state, out,
+                                normalizedCapture, stableHistory, overrideHistoryIn, overrideHistoryOut);
+        };
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        const int tile = qwen4::HyperPrefillTileRows;
+        auto packedRows = [](const Data &x) {
+            return x.dataDevice == CUDA && x.cudaData && !x.multiDeviceData &&
+                x.dims.size() == 3 && x.dims[0] == 1 && x.strides.size() == 3 &&
+                x.strides[1] == size_t(x.dims[2]) && x.strides[2] == 1;
+        };
+        if (hyperInput.dims.size() == 3 && hyperInput.dims[1] > tile &&
+            executionMode == ExecutionMode::Gpu && !normalizedCapture && !stableHistory &&
+            !overrideHistoryIn && !overrideHistoryOut && packedRows(hyperInput) && packedRows(embeddingData) &&
+            hyperInput.dataType == FLOAT32 && embeddingData.dataType == FLOAT32 &&
+            hyperInput.dims[1] == embeddingData.dims[1] && !FastllmCudaGraphIsCapturingFast() &&
+            (hyperInput.dataDeviceIds.empty() || hyperInput.dataDeviceIds.front() == FastllmCudaGetDevice()) &&
+            (embeddingData.dataDeviceIds.empty() || embeddingData.dataDeviceIds.front() == FastllmCudaGetDevice())) {
+            // Each tile reads the preceding tile's convolution history on the same
+            // stream. Only the residual output needs storage for the full chunk.
+            const int rows = hyperInput.dims[1];
+            AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(output, FLOAT32, hyperInput.dims, FastllmCudaGetDevice()),
+                            "Qwen4 PLE prefill output allocation failed.");
+            for (int first = 0; first < rows; first += tile) {
+                const int count = std::min(tile, rows - first);
+                Data embedding, hidden, result;
+                Qwen4BatchView(embedding, embeddingData, first, count);
+                Qwen4BatchView(hidden, hyperInput, first, count);
+                Qwen4BatchView(result, output, first, count);
+                project(embedding, hidden, result);
+            }
+            return;
+        }
+#endif
+        project(embeddingData, hyperInput, output);
     }
 
     void Qwen4ExpModel::RunPLEFromProjected(Data &keyNormed, Data &queryNormed, Data &value,
@@ -8269,6 +8300,9 @@ namespace fastllm {
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig,
             const std::shared_ptr<PrefixSnapshot> &snapshot) {
+#ifdef USE_CUDA
+        CudaPrefillReservationScope reservation(&prefillReservation);
+#endif
         if (snapshot == nullptr ||
             snapshot->cachedLen <= 0 ||
             (int)snapshot->layers.size() < this->block_cnt ||
@@ -8833,6 +8867,9 @@ namespace fastllm {
             const Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
             std::vector<std::vector<float> *> *retLogits) {
+#ifdef USE_CUDA
+        CudaPrefillReservationScope reservation(&prefillReservation);
+#endif
         AssertInFastLLM(batch == 1 && inputIds.dims.size() == 2 &&
                         inputIds.dims[0] == 1,
                         "Qwen4-Exp currently runs one request per Forward call.");
@@ -9765,12 +9802,13 @@ namespace fastllm {
         Data *nextHiddenStates = nullptr;
         Data carriedAttentionNorm;
         Data carriedAttentionProjection;
-        Data carriedMlpOutput;
-        Data carriedMlpInjection;
+        // A tiled HC read may consume these two tensors in the next layer.
+        // Keep their owning Data objects alive across the layer boundary.
+        struct MlpBlock { Data injection, output; };
+        std::optional<MlpBlock> mlpBlock;
         Data finalHyperNorm;
         bool hasCarriedAttentionNorm = false;
         bool hasCarriedAttentionProjection = false;
-        bool hasCarriedMlpBlock = false;
         bool hasFinalHyperNorm = false;
         bool usedDecodeCudaGraph = false;
         bool logitsReady = false;
@@ -9789,7 +9827,7 @@ namespace fastllm {
             // CUDA temporary allocator reuses these buffers across layers.
             Data attentionNorm, attentionInput, attentionInjection, attentionOutput;
             Data mlpNorm, mlpProjection;
-            Data mlpInput, mlpInjection, mlpOutput;
+            Data mlpInput;
             // Match default-initialized stack Data objects: optional::emplace
             // must not zero the whole aggregate before each Data constructor.
             LayerWorkspace() {}
@@ -10036,7 +10074,7 @@ namespace fastllm {
     std::vector<int> Qwen4ExpModel::ForwardState::Finish() { return work->model.FinishForward(*work); }
     void Qwen4ExpModel::ForwardState::RunExperts(int layer) {
         work->model.RunMoE(layer, work->layerData->mlpInput,
-                          work->layerData->mlpOutput, true, work->prefill);
+                          work->mlpBlock->output, true, work->prefill);
     }
 
     void Qwen4ExpModel::ForwardState::BeginHybridStep() {
@@ -10376,7 +10414,8 @@ namespace fastllm {
             GetFastllmEnv().cudaGraph &&
             Qwen4TpDecodeFitsCapacityClass(generationConfig, this->indexerBudget);
         const bool reserveHybridDecode = !threadTpState && threadTpRank < 0 &&
-            !GetKVCacheInCPU() && RetainCudaWorkspace();
+            !GetKVCacheInCPU() && Qwen4CudaOnlyDeviceMap(deviceMap) &&
+            Qwen4HostOnlyDeviceMap(moeDeviceMap);
         // Fold the next decode row into the final prefill allocation. Rounding
         // to the existing cache quantum avoids a second allocation/copy/free
         // at aligned prompt boundaries without changing logical KV lengths.
@@ -10403,8 +10442,7 @@ namespace fastllm {
         f.layerData.emplace();
         Qwen4PrefillTemporaries({&f.layerData->attentionNorm, &f.layerData->attentionInput,
             &f.layerData->attentionInjection, &f.layerData->attentionOutput,
-            &f.layerData->mlpNorm, &f.layerData->mlpProjection, &f.layerData->mlpInput,
-            &f.layerData->mlpInjection, &f.layerData->mlpOutput});
+            &f.layerData->mlpNorm, &f.layerData->mlpProjection, &f.layerData->mlpInput});
         auto &inputIds = f.inputIds;
         auto &pastKeyValues = f.pastKeyValues;
         auto &targetMultiHidden = f.targetMultiHidden;
@@ -10585,11 +10623,11 @@ namespace fastllm {
         const std::string attentionHyperPrefix =
             layerPrefix + "attn_hyper_connection.";
         const DataType attnMixType = dataType == FLOAT16 ? FLOAT16 : FLOAT32;
-        if (f.hasCarriedMlpBlock) {
-            if (!f.TryTiledFactoredHyperRead(f.carriedMlpOutput, f.carriedMlpInjection,
+        if (f.mlpBlock) {
+            if (!f.TryTiledFactoredHyperRead(f.mlpBlock->output, f.mlpBlock->injection,
                     attentionHyperPrefix, attentionInput, attentionInjection, attnMixType)) {
                 Data *projSt = f.ProjectionStorage(attentionHyperPrefix, f.carriedAttentionProjection);
-                f.AdvanceHyperResidual(f.carriedMlpOutput, f.carriedMlpInjection,
+                f.AdvanceHyperResidual(f.mlpBlock->output, f.mlpBlock->injection,
                     this->weight[attentionHyperPrefix + "hc_norm.weight"],
                     f.carriedAttentionNorm, projSt);
                 HyperMixNormalized(f.carriedAttentionNorm, attentionHyperPrefix,
@@ -10598,9 +10636,6 @@ namespace fastllm {
                 f.carriedAttentionNorm.FreeSpace();
                 if (projSt) f.carriedAttentionProjection.FreeSpace();
             }
-            f.carriedMlpOutput.FreeSpace();
-            f.carriedMlpInjection.FreeSpace();
-            f.hasCarriedMlpBlock = false;
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
         } else {
@@ -10626,6 +10661,8 @@ namespace fastllm {
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
         }
+        f.mlpBlock.emplace();
+        Qwen4PrefillTemporaries({&f.mlpBlock->injection, &f.mlpBlock->output});
         if (dflash && !requestState->mtpDisabled && requestState->mtpState && requestState->mtpState->dflashSession) {
             dflash->Capture(*requestState->mtpState->dflashSession, layer, attentionInput);
         }
@@ -10679,7 +10716,7 @@ namespace fastllm {
             executionMode == ExecutionMode::Gpu && !qwen4MtpDecodeEquivalentTarget)
             ? DataType::FLOAT16 : DataType::FLOAT32;
         if (f.TryTiledFactoredHyperRead(attentionOutput, attentionInjection,
-                mlpHyperPrefix, f.layerData->mlpInput, f.layerData->mlpInjection, mlpPrefillType)) {
+                mlpHyperPrefix, f.layerData->mlpInput, f.mlpBlock->injection, mlpPrefillType)) {
 #ifdef USE_CUDA
             if (Qwen4ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture) {
                 ReleasePrefillTemporary(attentionInput);
@@ -10702,7 +10739,7 @@ namespace fastllm {
 #endif
 
             HyperMixNormalized(mlpNorm, mlpHyperPrefix,
-                               f.layerData->mlpInput, &f.layerData->mlpInjection,
+                               f.layerData->mlpInput, &f.mlpBlock->injection,
                                mlpProjectionStorage, hiddenStates);
             mlpNorm.FreeSpace();
             mlpProjection.FreeSpace();
@@ -10711,12 +10748,13 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::EndForwardLayer(ForwardWorkspace &f, int layer) {
-        auto &mlpInjection = f.layerData->mlpInjection;
+        auto &mlpInjection = f.mlpBlock->injection;
         auto &hiddenStates = f.hiddenStates;
         auto &nextHiddenStates = f.nextHiddenStates;
         auto &hasCarriedAttentionNorm = f.hasCarriedAttentionNorm;
         auto &hasCarriedAttentionProjection = f.hasCarriedAttentionProjection;
-        auto &mlpOutput = f.layerData->mlpOutput;
+        auto &mlpOutput = f.mlpBlock->output;
+        bool carryMlpBlock = false;
         if (layer + 1 == this->block_cnt) {
             const std::string finalHyperPrefix =
                 languagePrefix + "hyper_connection_mixer.";
@@ -10736,9 +10774,7 @@ namespace fastllm {
                 hiddenStates->dataType == DataType::FLOAT32 &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
                 hiddenStates->dims[1] >= qwen4::HyperPrefillTileRows * 2) {
-                f.carriedMlpOutput = std::move(mlpOutput);
-                f.carriedMlpInjection = std::move(mlpInjection);
-                f.hasCarriedMlpBlock = true;
+                carryMlpBlock = true;
                 hasCarriedAttentionNorm = false;
                 hasCarriedAttentionProjection = false;
             } else
@@ -10772,6 +10808,7 @@ namespace fastllm {
         }
         DumpTensorIfRequested("layer_" + std::to_string(layer) +
                               "_output", *hiddenStates);
+        if (!carryMlpBlock) f.mlpBlock.reset();
         f.layerData.reset();
     }
     std::vector<int> Qwen4ExpModel::FinishForward(ForwardWorkspace &f) {
@@ -11456,7 +11493,7 @@ namespace fastllm {
             bool transposed;
         };
         struct DeviceBudget {
-            long long kv = 0, fixed = 0, additional = 0;
+            long long kv = 0, fixed = 0, additional = 0, continuedPrefill = 0;
         };
         const int ratio = std::max(1, indexerCompressRatio);
         const int fullPageLen = std::max(1, GetPageLen());
@@ -11539,6 +11576,24 @@ namespace fastllm {
                 std::max(0LL, kvCacheLimit - totalFixedBytes) / totalBytesPerToken);
         }
         const bool autoCapacity = GetMaxTokens() <= 0 && !hybridKvMem;
+        const int chunkRows = GetChunkedPrefillSize();
+        if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() && capacity > chunkRows &&
+            chunkRows > 0 && Qwen4PrefixCacheEnabled()) {
+            // The first warm chunk has no retained prefix checkpoints. Later
+            // chunks coexist with recurrent snapshots and the next draft's inputs.
+            const long long records = Qwen4PrefixSnapshotMaxRecords();
+            const long long limit = Qwen4PrefixSnapshotByteLimit(targets.size());
+            for (auto &entry : budgets) {
+                const auto &budget = entry.second;
+                const long long perSnapshot = budget.fixed / linearSlots - lookahead * budget.kv;
+                entry.second.continuedPrefill = std::min(limit, perSnapshot * (records + 1));
+            }
+            auto &root = *targets.front().first;
+            if (root.dflash && !shapes.front().empty()) {
+                auto &budget = budgets[shapes.front().front().first.device];
+                budget.continuedPrefill += root.dflash->PrefillFeatureBytes(chunkRows, dataType);
+            }
+        }
         // QSA selection holds one FP32 score per prefill row and compressed
         // key. Its peak workspace is shared by the layers on each device,
         // unlike their persistent compressed keys. MTP may prepend one
@@ -11606,7 +11661,10 @@ namespace fastllm {
                 (long long)(deviceBytes[device] * (1.0 - GetGpuMemRatio()));
             const long long rawAvailable = freeBytes[device] - configuredReserve;
             const long long headroom = CudaCacheRuntimeHeadroom(deviceBytes[device], rawAvailable);
-            const long long available = rawAvailable - headroom - budget.fixed;
+            auto &continuation = budgets[device].continuedPrefill;
+            const long long plannedKV = autoCapacity ? 0 : capacity * (budget.kv + budget.additional);
+            continuation = std::min(continuation, std::max(0LL, rawAvailable - headroom - budget.fixed - plannedKV));
+            const long long available = rawAvailable - headroom - budget.fixed - continuation;
             const long long workspaceBytes = budget.kv > 0 ? scoreBytesPerToken : 0;
             const long long growingBytes = budget.kv + budget.additional + workspaceBytes;
             // Like paged AutoWarmup, --tokens fixes the requested storage;
@@ -11626,6 +11684,8 @@ namespace fastllm {
         const int reservedCapacity = (int)capacity + lookahead * linearSlots;
         for (size_t rank = 0; rank < targets.size(); ++rank) {
             auto &reserved = reservations[rank];
+            const int device = shapes[rank].front().first.device;
+            reserved->continuedPrefillBytes = capacity > chunkRows ? budgets[device].continuedPrefill : 0;
             reserved->qsaHostMirrors = std::move(hostMirrors[rank]);
             reserved->layers.resize(block_cnt);
             reserved->pageMetadata.resize(shapes[rank].size());
@@ -11942,6 +12002,31 @@ namespace fastllm {
         }
         ClearWarmupCache(cache);
         PreCaptureServingGraphs();
+#ifdef USE_CUDA
+        if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU()) {
+            Qwen4CudaDeviceGuard guard;
+            auto retain = [](Qwen4ExpModel &rank) {
+                if (!rank.servingCache || rank.servingCache->layers.empty()) return;
+                const auto &page = rank.servingCache->layers.front().first;
+                if (!page || page->dataDeviceIds.size() != 1) return;
+                const int device = page->dataDeviceIds.front();
+                FastllmCudaSetDevice(device);
+                FastllmCudaSyncDevice(device);
+                rank.prefillReservation = TakeIdleCudaPrefillWorkspace(rank.servingCache->continuedPrefillBytes);
+                if (rank.prefillReservation)
+                    std::printf("[Fastllm] Qwen4-Exp GPU %d: reusing %.2f MiB of warmup storage for prefill allocations.\n",
+                        device, rank.prefillReservation->Capacity() / 1048576.0);
+            };
+            if (threadTpState && !threadTpState->ranks.empty()) {
+                if (threadTpState->devices.size() == 2 && !threadTpState->hybrid.hostMoe)
+                    FastllmWarmTP2P2PAllReduce();
+                for (auto &rank : threadTpState->ranks) retain(*rank);
+                prefillReservation = threadTpState->ranks.front()->prefillReservation;
+            } else {
+                retain(*this);
+            }
+        }
+#endif
         if (!threadTpState && threadTpRank < 0 && GetMoeCpuCacheBytes() &&
             std::any_of(weights.begin(), weights.end(), [](const auto &layer) {
                 return layer.size() > 3 && layer[2] && layer[3] &&

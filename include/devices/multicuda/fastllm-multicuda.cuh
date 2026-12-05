@@ -224,6 +224,7 @@ bool FastllmCanUseTP2P2PAllReduceAdd(int count, int dataType, int deviceId);
 bool FastllmTryTP2P2PAllReduceAdd(void* data, void* dest, int count, int dataType, int deviceId);
 // Eager TP=2 small-tensor sum, including in-place reduction. Both ranks must
 // submit matching tensors. Unsupported configurations leave the tensors alone.
+void FastllmWarmTP2P2PAllReduce();
 bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count, int dataType, int deviceId);
 void FastllmNcclReduce(void* data, void* dest, int count, int dataType, int root, int deviceId);
 void FastllmCudaPackMoeEpPacket(void *packet, const void *hidden, size_t hiddenBytes,

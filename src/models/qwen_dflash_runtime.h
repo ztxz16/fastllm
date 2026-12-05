@@ -42,6 +42,9 @@ namespace fastllm {
 #endif
         int Lookahead() const { return dflashRuntimeBlockSize - 1; }
         int SelectorTopK() const { return dflashSelectorTopK; }
+        size_t PrefillFeatureBytes(int rows, DataType activation) const {
+            return dflashTargetLayerIds.size() * GetDataBytes(activation, rows, embed_dim);
+        }
         bool Captures(int layer) const {
             return std::binary_search(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end(), layer - 1);
         }

@@ -476,6 +476,9 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
         const std::vector<std::vector<std::pair<Data, Data>>*> &caches,
         const std::vector<GenerationConfig> &generationConfigs,
         const LastTokensManager &lastTokens, std::vector<std::vector<float>*> *logits) {
+#ifdef USE_CUDA
+    CudaPrefillReservationScope reservation(&prefillReservation);
+#endif
     const size_t count = seqLens.size();
     AssertInFastLLM(count > 0 && caches.size() == count &&
         attentionMasks.size() == count && positionIds.size() == count &&

@@ -5,6 +5,19 @@
 #include "devices/cuda/cudaworkspace.h"
 
 namespace fastllm {
+// Reuse idle, unpinned warmup storage across prefill shapes.
+std::shared_ptr<CudaWorkspace> TakeIdleCudaPrefillWorkspace(size_t continuationBytes = 0);
+void *TryAllocatePrefillTemporary(int device, size_t bytes);
+class CudaPrefillReservationScope {
+public:
+    explicit CudaPrefillReservationScope(const std::shared_ptr<CudaWorkspace> *workspace);
+    ~CudaPrefillReservationScope();
+    CudaPrefillReservationScope(const CudaPrefillReservationScope &) = delete;
+    CudaPrefillReservationScope &operator=(const CudaPrefillReservationScope &) = delete;
+private:
+    const std::shared_ptr<CudaWorkspace> *previous;
+};
+
 // Explicit tensor binding only: this scope does NOT redirect unrelated
 // allocations made by attention, weight loaders, KV caches or graph warmup.
 inline std::shared_ptr<CudaWorkspace> &CurrentPrefillWorkspace() {

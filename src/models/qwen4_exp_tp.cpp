@@ -11,6 +11,7 @@
 #include "utils.h"
 #ifdef USE_CUDA
 #include "fastllm-multicuda.cuh"
+#include "devices/cuda/fastllm-prefill-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #endif
 #include <algorithm>
@@ -861,6 +862,8 @@ namespace fastllm {
         rankFailed.store(false, std::memory_order_release);
         std::vector<std::exception_ptr> errors(devices.size());
         auto rankBody = [&](int r) {
+            CudaPrefillReservationScope reservation(r < (int)ranks.size() && ranks[r]
+                ? &ranks[r]->prefillReservation : nullptr);
             hybrid.BindWorker(r);
             FastllmCudaSetDevice(devices[r]);
             static thread_local Executor executor;

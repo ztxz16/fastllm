@@ -107,9 +107,10 @@ namespace fastllm {
 #endif
         // The sequence convolution and prefix commit both widen projected samples
         // on load. Keep verifier captures in the original projection dtype.
-        if (!fusedDecode && !mixedGdnPrefill && !sequentialMtpDecode) {
+        const bool nativePrefillInput = qkv.dataDevice == CUDA && !convInputCapture &&
+            (qkv.dataType == FLOAT16 || qkv.dataType == BFLOAT16);
+        if (!fusedDecode && !mixedGdnPrefill && !sequentialMtpDecode && !nativePrefillInput)
             ToDataType(qkv, DataType::FLOAT32);
-        }
 
         qkv.Reshape({batch, sequence, -1});
 #ifdef USE_CUDA
@@ -243,6 +244,15 @@ namespace fastllm {
                 ConvolveLinearAttention(layer, qkv, pastConv, convolution, convInputCapture);
             });
         }
+#ifdef USE_CUDA
+        const bool trimPrefill = prefillReservation && executionMode == ExecutionMode::Gpu && batch == 1 &&
+            sequence >= kGdnChunkSize && input.dataDevice == CUDA && !capture && !projections &&
+            !FastllmCudaGraphIsCapturingFast();
+        if (trimPrefill) {
+            ReleasePrefillTemporary(typedInput);
+            if (!deferredFusedConvPostConv) ReleasePrefillTemporary(localQkv);
+        }
+#endif
         const bool fusedDecode = sequence == 1;
         const bool sequentialGdn = convolution.sequential;
         const bool mixedGdnPrefill = convolution.mixedPrefill;
@@ -322,7 +332,7 @@ namespace fastllm {
                     recurrentStateOutput);
             }
 #ifdef USE_CUDA
-            if (Qwen4ReusePrefillWorkspace(sequence) && !convInputCapture) {
+            if ((trimPrefill || Qwen4ReusePrefillWorkspace(sequence)) && !convInputCapture) {
                 ReleasePrefillTemporary(currentConvolved);
                 ReleasePrefillTemporary(alpha);
                 ReleasePrefillTemporary(beta);
@@ -343,6 +353,12 @@ namespace fastllm {
                         this->rms_norm_eps, core);
                 SigmoidMulTo(core, z);
             }
+#ifdef USE_CUDA
+            if (trimPrefill) {
+                if (outputCore != &core) ReleasePrefillTemporary(core);
+                ReleasePrefillTemporary(z);
+            }
+#endif
             outputCore->Reshape({batch, sequence,
                                  this->num_v_heads * this->head_v_dim});
             if (outputProjectionInput) {

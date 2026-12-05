@@ -1,4 +1,5 @@
 #include "models/qwen4_paged_cache.h"
+#include "devices/cuda/fastllm-prefill-workspace.h"
 #include "models/qwen4_exp.h"
 #include "../../src/models/qwen4_exp_qsa.h"
 #include "executor.h"
@@ -14,6 +15,32 @@ namespace {
 void Check(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
 }
+void TestPrefillWorkspace(int device) {
+    // Capture a warm block and let two request-owned states outlive the scope.
+    FastllmCudaFree(FastllmCudaMalloc(4ULL << 20));
+    ForceDeviceSync();
+    auto arena = TakeIdleCudaPrefillWorkspace(257);
+    Check(arena && arena->Device() == device && arena->Capacity() >= (4ULL << 20), "warm block unavailable");
+    void *first, *second;
+    {
+        CudaPrefillReservationScope scope(&arena);
+        first = FastllmCudaDirectMalloc(1ULL << 20);
+        second = FastllmCudaDirectMalloc(1ULL << 20);
+        Check(first && second && first != second && arena->LiveBytes() == (2ULL << 20),
+            "prefill allocations did not share warm backing");
+        void *fallback = FastllmCudaDirectMalloc(arena->Capacity());
+        Check(fallback && !IsCudaReservationPointer(fallback), "optional workspace fallback");
+        FastllmCudaDirectFree(fallback);
+    }
+    void *unscoped = FastllmCudaDirectMalloc(4096);
+    Check(unscoped && !IsCudaReservationPointer(unscoped), "prefill scope leaked");
+    FastllmCudaDirectFree(unscoped);
+    FastllmCudaDirectFree(first);
+    FastllmCudaDirectFree(second);
+    Check(!arena->LiveBytes(), "request storage leaked");
+
+}
+
 std::unique_ptr<PagedCacheManager> Pool(DataType type, int device, int pages,
                                         int pageLen, int heads, int dim) {
     auto p = std::make_unique<PagedCacheManager>();
@@ -401,6 +428,64 @@ void TestSlots(int device) {
 }
 namespace fastllm {
 struct Qwen4PrefixCacheTestAccess {
+    static void TestPrefillConvInput(int device) {
+        constexpr int width = 64;
+        Data weight;
+        std::vector<float> taps(width * 4);
+        for (size_t i = 0; i < taps.size(); ++i) taps[i] = (int(i % 7) - 3) * 0.125f;
+        Tensor(weight, FLOAT32, {width, 1, 4}, taps, device);
+        for (DataType type : {FLOAT16, BFLOAT16}) {
+            Data oldState(FLOAT32), newState(FLOAT32);
+            for (int rows : {129, 3}) {
+                Data compact, wide, actual, reference;
+                std::vector<float> values(rows * width);
+                for (size_t i = 0; i < values.size(); ++i) values[i] = (int(i % 71) - 35) / 23.0f;
+                Tensor(compact, type, {1, rows, width}, values, device);
+                ToDataType(compact, wide, FLOAT32);
+                CausalDepthwiseConv1DPrefill(wide, weight, oldState, 4, true, reference, FLOAT32);
+                CausalDepthwiseConv1DPrefill(compact, weight, newState, 4, true, actual, FLOAT32);
+                Equal(reference, actual, "GDN compact input changed convolution");
+                Equal(oldState, newState, "GDN compact input changed next state");
+            }
+        }
+    }
+
+    static void TestTiledPLE(int device) {
+        Qwen4ExpModel model;
+        model.executionMode = ExecutionMode::Gpu;
+        model.embed_dim = 32; model.hcCount = 4; model.pleLayer = 1;
+        model.pleConvKernel = 4; model.ngramSize = 3;
+        const int width = model.hcCount * model.embed_dim;
+        const std::string prefix = model.languagePrefix + "layers.1.ple.";
+        auto put = [&](const std::string &name, const std::vector<int> &dims, int pattern) {
+            size_t n = 1;
+            for (int d : dims) n *= d;
+            std::vector<float> values(n);
+            for (size_t i = 0; i < n; ++i) values[i] = pattern ? (int(i % 13) - 6) * 0.0625f : 1.0f;
+            Tensor(model.weight[prefix + name], FLOAT32, dims, values, device);
+        };
+        put("key_proj.weight", {width, 32}, 1);
+        put("value_proj.weight", {32, 32}, 1);
+        for (const char *name : {"norm_key.weight", "norm_query.weight", "norm_conv.weight"})
+            put(name, {width}, 0);
+        put("conv1d.weight", {width, 1, 4}, 1);
+        Qwen4ExpModel::RequestState full, tiled;
+        for (int rows : {1027, 5}) {
+            Data embedding, hidden, reference, result, normalized;
+            std::vector<float> input(rows * width);
+            for (size_t i = 0; i < input.size(); ++i) input[i] = (int(i % 17) - 8) * 0.125f;
+            Tensor(hidden, FLOAT32, {1, rows, width}, input, device);
+            input.resize(rows * 32);
+            Tensor(embedding, FLOAT32, {1, rows, 32}, input, device);
+            model.RunPLEProjection(embedding, hidden, full, reference, &normalized);
+            model.RunPLEProjection(embedding, hidden, tiled, result, nullptr);
+            Equal(reference, result, "tiled PLE output differs");
+            Equal(*full.pleConvHistoryTensors[full.pleConvHistoryIndex],
+                  *tiled.pleConvHistoryTensors[tiled.pleConvHistoryIndex], "tiled PLE history differs");
+        }
+        std::cout << "TILED_PLE_PASS device=" << device << '\n';
+    }
+
     static void TestPrefillMirrorReservation(int device) {
         constexpr int width = 8;
         for (int prompt : {512, 4093, 4096, 8192, 32768}) {
@@ -624,6 +709,7 @@ int main() {
             executor.SetFirstDevice("cuda:" + std::to_string(device));
             struct RestoreExecutor { void *previous; ~RestoreExecutor() { SetCurrentThreadExecutor(previous); } } restore{GetExecutor()};
             SetCurrentThreadExecutor(&executor);
+            TestPrefillWorkspace(device);
             for (DataType type : {FLOAT32, FLOAT16, BFLOAT16}) {
                 for (int heads : {1, 2}) TestCache(device, type, heads);
                 TestFused(device, type);
@@ -632,6 +718,8 @@ int main() {
             TestPrefillPageReservation(device);
             TestSlots(device); TestGraph(device); TestAttention(device);
             Qwen4PrefixCacheTestAccess::TestPrefillMirrorReservation(device);
+            Qwen4PrefixCacheTestAccess::TestPrefillConvInput(device);
+            Qwen4PrefixCacheTestAccess::TestTiledPLE(device);
             Qwen4PrefixCacheTestAccess::TestWarmupMirrors(device);
             Qwen4PrefixCacheTestAccess::TestPools(device);
         }

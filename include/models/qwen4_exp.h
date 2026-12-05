@@ -303,6 +303,7 @@ namespace fastllm {
                                     std::shared_ptr<PagedCacheManager>>;
             std::vector<Pools> layers;
             Pools mtp;
+            size_t continuedPrefillBytes = 0;
             // K/V page tables and the unfinished QSA group, indexed by the
             // request's fixed recurrent slot. No new device storage on append.
             std::vector<std::shared_ptr<Data>> pageMetadata;
@@ -322,6 +323,7 @@ namespace fastllm {
 #endif
         };
         std::shared_ptr<ServingCache> servingCache;
+        std::shared_ptr<CudaWorkspace> prefillReservation;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);
         void ReserveServingCache(std::vector<std::pair<Data, Data>> &warmupCache);
         void PrepareHybridKvMemCache(int layer, const Data &key, int heads,

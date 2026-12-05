@@ -29,7 +29,7 @@
 #include "utils/bfloat16_silu.h"
 #include "fastllm-cuda-gdn-step.cuh"
 #include "linear/fastllm-gdn-batched-recurrence.cuh"
-#include "devices/cuda/cudaworkspace.h"
+#include "devices/cuda/fastllm-prefill-workspace.h"
 #include "fastllm-cuda-mtp.cuh"
 #include <optional>
 #ifndef USE_ROCM
@@ -5979,6 +5979,50 @@ static size_t FastllmCudaReleaseIdleCachedBuffersForDevice(int id) {
     return released;
 }
 
+std::shared_ptr<fastllm::CudaWorkspace> fastllm::TakeIdleCudaPrefillWorkspace(size_t continuationBytes) {
+    const int device = FastllmCudaGetDevice();
+    if (HasCudaReservation(device) || FastllmCudaGraphMemoryPoolActive() ||
+        FastllmCudaGraphIsCapturingFast()) return {};
+    auto view = FastllmGetCudaMemPoolView(device);
+    size_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(*view.lock);
+        auto &blocks = *view.bigBuffers;
+        auto kept = blocks.begin();
+        for (auto &buffer : blocks) {
+            if (buffer.busy || buffer.graphPins || IsCudaReservationPointer(buffer.data) ||
+                FastllmCudaGraphPoolPointerProtectedLocked(buffer.data) ||
+                !FastllmCudaBufferReadyForReuseLocked(buffer, false, true)) {
+                if (&*kept != &buffer) *kept = buffer;
+                ++kept;
+                continue;
+            }
+            FastllmCudaDestroyReuseEventLocked(buffer);
+            checkCudaErrors("CUDA prefill workspace release failed", cudaFree(buffer.data));
+            bytes += buffer.size / 256 * 256;
+        }
+        blocks.erase(kept, blocks.end());
+    }
+    // Consolidate only already-warmed storage, before serving. Individual
+    // cudaMalloc blocks cannot be coalesced when a differently sized chunk
+    // needs a contiguous tensor. Leave the small eager and graph pools intact.
+    if (!bytes) return {};
+    void *base = nullptr;
+    continuationBytes -= continuationBytes % 256;
+    if (continuationBytes && continuationBytes <= SIZE_MAX - bytes &&
+        FastllmCudaTryDirectMalloc(&base, bytes + continuationBytes) == FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+        bytes += continuationBytes;
+    if (!base && FastllmCudaTryDirectMalloc(&base, bytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return {};
+    try {
+        std::vector<CudaWorkspace::Region> region{{base, bytes}};
+        return std::make_shared<CudaWorkspace>(device, std::move(region),
+            [base]() { FastllmCudaDirectFree(base); });
+    } catch (...) {
+        FastllmCudaDirectFree(base);
+        throw;
+    }
+}
+
 size_t FastllmCudaReleaseIdleCachedBuffers(int device) {
     size_t released = 0;
     const int previous = FastllmCudaGetDevice();
@@ -6326,6 +6370,9 @@ retryPoolAllocation:
             FastllmCudaSetThreadError();
             return nullptr;
         }
+        if (!sharingScratch && !frozen && !FastllmCudaGraphMemoryPoolActive()) {
+            if (void *slice = fastllm::TryAllocatePrefillTemporary(id, size)) return allocationSucceeded(slice);
+        }
         state = FastllmCudaCheckedMallocRaw(&ret, size, __FILE__, __LINE__);
         if (state == cudaErrorMemoryAllocation &&
             FastllmCudaRetryMallocAfterReleasingIdle(
@@ -6428,6 +6475,9 @@ retryPoolAllocation:
         fastllmCudaGraphLastError = "capture workspace exhausted: " + std::to_string(size) + " bytes on device " + std::to_string(id);
         FastllmCudaSetThreadError();
         return nullptr;
+    }
+    if (!sharingScratch && !frozen && !FastllmCudaGraphMemoryPoolActive()) {
+        if (void *slice = fastllm::TryAllocatePrefillTemporary(id, size)) return allocationSucceeded(slice);
     }
     state = FastllmCudaCheckedMallocRaw(&ret, size, __FILE__, __LINE__);
     if (state == cudaErrorMemoryAllocation &&
