@@ -2,10 +2,17 @@
 #include <cooperative_groups.h>
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
+#include <cub/thread/thread_reduce.cuh>
 #include <curand_kernel.h>
 #include "low_latency/bf16_projection.cuh"
 
 namespace fastllm_draft_owner {
+// CUB made the array overload public in 2.8.
+#if CUB_VERSION < 200800
+using cub::internal::ThreadReduce;
+#else
+using cub::ThreadReduce;
+#endif
 using B = __nv_bfloat16;
 constexpr int Threads = 128, Tile = 256;
 using Reduce = cub::BlockReduce<float, Threads>;
@@ -411,7 +418,7 @@ __global__ __launch_bounds__(Threads, 4) void FusedDraftHeadProposalWide(Proposa
                 if (w >= warps) break;
                 const float *p = &logits[row][part * 128 + lane * 4];
                 float v[4]{p[0], p[1], p[2], p[3]};
-                float sum = WarpReduce(reduce[row]).Sum(cub::ThreadReduce(v, cuda::std::plus<>{}));
+                float sum = WarpReduce(reduce[row]).Sum(ThreadReduce(v, cuda::std::plus<>{}));
                 const float scan = ProposalWarpUpsweep(((v[0] + v[1]) + v[2]) + v[3], lane);
                 const float warpSum = __shfl_sync(all, scan, 31);
                 if (!lane) warpStats[row * warps + w] = make_float2(sum, warpSum);

@@ -7216,7 +7216,7 @@ template<int Capacity> struct BatchCopy2DParams {
 static_assert(sizeof(BatchCopy2DParams<64>) <= 4096);
 template<int Capacity>
 __global__ void BatchCopy2DKernel(
-#if !defined(USE_ROCM) && CUDART_VERSION >= 12010 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#if !defined(FASTLLM_CUDA_LEGACY_ONLY) && !defined(USE_ROCM) && CUDART_VERSION >= 12010 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
         const __grid_constant__
 #endif
         BatchCopy2DParams<Capacity> p, int blocksPerCopy) {
@@ -18620,7 +18620,7 @@ __global__ __launch_bounds__(256, 4) void FusedDraftHeadProposalGroup(Proposal a
                 if (w >= warps) break;
                 const float *p = normalized + i * 128 + lane * 4;
                 float v[]{p[0], p[1], p[2], p[3]};
-                const float sum = WarpReduce(reduce[tid / 32]).Sum(cub::ThreadReduce(v, cuda::std::plus<>{}));
+                const float sum = WarpReduce(reduce[tid / 32]).Sum(ThreadReduce(v, cuda::std::plus<>{}));
                 const float scan = ProposalWarpUpsweep(((v[0] + v[1]) + v[2]) + v[3], lane);
                 const float scanSum = __shfl_sync(0xffffffffu, scan, 31);
                 if (!lane) warpStats[blockIdx.y * warps + w] = make_float2(sum, scanSum);
