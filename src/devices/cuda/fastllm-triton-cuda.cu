@@ -1,5 +1,6 @@
 #include "devices/cuda/fastllm-inkling-window.h"
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "fastllm-bfloat16-silu.cuh"
 #include "fastllm.h"
 
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -1046,7 +1049,7 @@ static bool GetTritonMoeFp8ExpertTable(
             return false;
         }
 
-        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, inter);
+        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, gateup->dims[0]);
         FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*down, emptyBias, hidden);
         if (gateup->extraCudaData.empty() || down->extraCudaData.empty()) {
             return false;
@@ -1771,6 +1774,46 @@ extern "C" bool FastllmCudaTritonDeepSeekV4SqrtSoftplusRouter(
         result, "cuLaunchKernel deepseek_v4_sqrtsoftplus_router_sm120");
 }
 
+// Each invocation owns its mutable routes and intermediates through the ordinary
+// CUDA allocator. During capture the graph pool pins this allocation on replay.
+static bool BindIndexedMoeScratch(fastllm::Data &storage, const fastllm::Data &input,
+        int experts, int paddedTasks, int downBytes, int inputBytes, int inputScales,
+        int gateBytes, int activationBytes, int activationScales, TritonMoeFp8Scratch &scratch) {
+    auto layout = [&](uint8_t *base) {
+        size_t offset = 0;
+        auto take = [&](auto *&field, size_t count) {
+            using T = std::remove_pointer_t<std::decay_t<decltype(field)>>;
+            if (base) field = reinterpret_cast<T *>(base + offset);
+            offset += (count * sizeof(T) + 15) & ~size_t(15);
+        };
+        take(scratch.expertCounts, experts);
+        take(scratch.expertOffsets, experts + 1);
+        take(scratch.expertCursors, experts);
+        take(scratch.expertBlockOffsets, experts + 1);
+        take(scratch.sortedTasks, paddedTasks);
+        take(scratch.blockExperts, paddedTasks);
+        take(scratch.blockStarts, paddedTasks);
+        take(scratch.totalBlocks, 1);
+        take(scratch.downOutput, downBytes);
+        take(scratch.inputQuant, inputBytes);
+        take(scratch.inputScale, inputScales);
+        take(scratch.gateUp, gateBytes);
+        take(scratch.activationQuant, activationBytes);
+        take(scratch.activationScale, activationScales);
+        return offset;
+    };
+    const size_t words = layout(nullptr) / sizeof(uint32_t);
+    if (words > INT_MAX) return false;
+    storage.dataDevice = input.dataDevice;
+    storage.dataDeviceIds = input.dataDeviceIds;
+    storage.dataType = fastllm::FLOAT32;
+    storage.Resize({static_cast<int>(words)});
+    storage.Allocate(false);
+    if (!storage.cudaData) return false;
+    layout(static_cast<uint8_t *>(storage.cudaData));
+    return true;
+}
+
 static bool LaunchTritonMergeMOEFP8E4M3Table(
     const char *const *cubinPaths, const char *const *kernelNames,
     const int *numWarps, const int *shared,
@@ -1778,14 +1821,15 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
     const fastllm::Data &input, fastllm::Data &output,
     const int32_t *indices, const float *scores,
     int batch, int topk, int hidden, int inter,
-    const std::vector<int> &outputDims, TritonMoeFp8ExpertTable *table) {
+    const std::vector<int> &outputDims, TritonMoeFp8ExpertTable *table, fastllm::Data *workspace = nullptr) {
+    const bool indexedWeights = input.dataType == fastllm::FLOAT32;
     if (batch <= 0 || topk <= 0 || hidden <= 0 || inter <= 0 ||
         indices == nullptr || scores == nullptr ||
         cubinPaths == nullptr || kernelNames == nullptr || numWarps == nullptr || shared == nullptr ||
         routeBlockT <= 0 || maxExperts <= 0 || groupBlockM <= 0 || groupBlockN <= 0 || groupBlockK <= 0 ||
         groupSizeM < 0 ||
         input.dataDevice != fastllm::DataDevice::CUDA ||
-        (input.dataType != fastllm::DataType::FLOAT16 && input.dataType != fastllm::DataType::BFLOAT16) ||
+        (!indexedWeights && input.dataType != fastllm::DataType::FLOAT16 && input.dataType != fastllm::DataType::BFLOAT16) ||
         outputDims.empty() || table == nullptr) {
         return false;
     }
@@ -1802,6 +1846,8 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
             table->packedDownWeights == nullptr || table->packedDownScales == nullptr) {
             return false;
         }
+    } else if (indexedWeights) {
+        if (!table->gateWeights || !table->downWeights || !table->gateScales || !table->downScales) return false;
     } else if (table->packedGateWeights == nullptr || table->packedGateScales == nullptr ||
                table->packedDownWeights == nullptr || table->packedDownScales == nullptr) {
         return false;
@@ -1817,6 +1863,10 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
         return false;
     }
 
+    const int64_t routes = int64_t(batch) * topk;
+    // Scratch sizes and the routing ABI are expressed as signed 32-bit counts.
+    if (routes > INT_MAX / (int64_t(inter) * 4) || routes > INT_MAX / (int64_t(hidden) * 2) ||
+        routes + int64_t(table->experts + 1) * groupBlockM > INT_MAX) return false;
     int totalTasks = batch * topk;
     int outputElements = batch * hidden;
     if (totalTasks <= 0 || outputElements <= 0) {
@@ -1837,8 +1887,13 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
     int downOutputBytes = totalTasks * hidden * (int)sizeof(uint16_t);
     int activationQuantElements = totalTasks * inter;
     int activationScaleElements = totalTasks * activationScaleCols;
-    TritonMoeFp8Scratch *scratch = nullptr;
-    if (!EnsureTritonMoeFp8Scratch(
+    TritonMoeFp8Scratch localScratch;
+    TritonMoeFp8Scratch *scratch = &localScratch;
+    if (indexedWeights) {
+        if (!workspace || !BindIndexedMoeScratch(*workspace, input, table->experts, sortedTaskCapacity,
+                downOutputBytes, inputQuantElements, inputScaleElements, gateUpBytes,
+                activationQuantElements, activationScaleElements, localScratch)) return false;
+    } else if (!EnsureTritonMoeFp8Scratch(
             table->experts, sortedTaskCapacity, downOutputBytes,
             inputQuantElements, inputScaleElements,
             gateUpBytes,
@@ -1888,6 +1943,12 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
     CUdeviceptr upScalePtrs = (CUdeviceptr)table->fusedUpScales;
     CUdeviceptr downWeightPtrs = (CUdeviceptr)table->packedDownWeights;
     CUdeviceptr downScalePtrs = (CUdeviceptr)table->packedDownScales;
+    if (indexedWeights) {
+        gateWeightPtrs = (CUdeviceptr)table->gateWeights;
+        downWeightPtrs = (CUdeviceptr)table->downWeights;
+        gateScalePtrs = (CUdeviceptr)table->gateScales;
+        downScalePtrs = (CUdeviceptr)table->downScales;
+    }
     CUdeviceptr outputPtr = (CUdeviceptr)outputData;
     int32_t batchArg = batch;
     int32_t topkArg = topk;
@@ -2449,24 +2510,46 @@ struct TritonChunkGdnScaleScratch {
     bool valid = false;
 };
 
-static std::map<int, TritonChunkGdnScaleScratch> &
-TritonChunkGdnScaleScratches() {
-    thread_local static std::map<int, TritonChunkGdnScaleScratch> scratches;
-    return scratches;
-}
+struct TritonChunkGdnPrefillScratch {
+    void *h = nullptr;
+    void *vNew = nullptr;
+    // H computes the next recurrent state here.  The caller commits it only
+    // after O has also been launched, so a failed O launch can safely fall
+    // back without advancing the input state twice.
+    void *nextState = nullptr;
+    size_t hBytes = 0;
+    size_t vNewBytes = 0;
+    size_t stateBytes = 0;
+};
 
-static TritonChunkGdnScaleScratch *FindTritonChunkGdnScaleScratch() {
-    auto &scratches = TritonChunkGdnScaleScratches();
-    auto it = scratches.find(FastllmCudaGetDevice());
-    return it == scratches.end() ? nullptr : &it->second;
+// Work is launched on cudaStreamPerThread. Return the buffers on their
+// owning device before this worker's stream disappears.
+struct TritonChunkGdnScratch {
+    int device = FastllmCudaGetDevice();
+    TritonChunkGdnScaleScratch scale;
+    TritonChunkGdnPrefillScratch prefill;
+
+    ~TritonChunkGdnScratch() {
+        if (!scale.rowScale && !scale.stateScale && !prefill.h && !prefill.vNew && !prefill.nextState) return;
+        int previous;
+        if (cudaGetDevice(&previous) != cudaSuccess || (previous != device && cudaSetDevice(device) != cudaSuccess)) return;
+        if (cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess) {
+            for (void *ptr : {scale.rowScale, scale.stateScale, prefill.h, prefill.vNew, prefill.nextState})
+                FastllmCudaFree(ptr);
+        }
+        if (previous != device) cudaSetDevice(previous);
+    }
+};
+
+static TritonChunkGdnScratch &CurrentTritonChunkGdnScratch() {
+    static thread_local std::map<int, TritonChunkGdnScratch> scratches;
+    return scratches[FastllmCudaGetDevice()];
 }
 
 static bool EnsureTritonChunkGdnScaleScratch(
     size_t rowScaleBytes, size_t stateScaleBytes,
     int batchHeads, int chunks, int chunkSize,
-    TritonChunkGdnScaleScratch *&scratch) {
-    auto &cached =
-        TritonChunkGdnScaleScratches()[FastllmCudaGetDevice()];
+    TritonChunkGdnScaleScratch &cached) {
     cached.valid = false;
     if (cached.rowScaleBytes < rowScaleBytes ||
         cached.stateScaleBytes < stateScaleBytes) {
@@ -2497,7 +2580,8 @@ static bool EnsureTritonChunkGdnScaleScratch(
     cached.batchHeads = batchHeads;
     cached.chunks = chunks;
     cached.chunkSize = chunkSize;
-    scratch = &cached;
+    void *buffers[] = {cached.rowScale, cached.stateScale};
+    FastllmCudaGraphRetainPoolBuffers(buffers, 2);
     return true;
 }
 }
@@ -2570,8 +2654,7 @@ extern "C" bool FastllmCudaTritonChunkGdnRecompute(
     }
 
     int batchHeads = batch * heads;
-    TritonChunkGdnScaleScratch *scaleScratch =
-        FindTritonChunkGdnScaleScratch();
+    auto &scaleScratch = CurrentTritonChunkGdnScratch().scale;
     if (precomputeScale) {
         size_t rowScaleBytes =
             (size_t)batchHeads * chunks * chunkSize * sizeof(float);
@@ -2582,8 +2665,8 @@ extern "C" bool FastllmCudaTritonChunkGdnRecompute(
                 batchHeads, chunks, chunkSize, scaleScratch)) {
             return false;
         }
-    } else if (scaleScratch != nullptr) {
-        scaleScratch->valid = false;
+    } else {
+        scaleScratch.valid = false;
     }
 
     void *attnData = FastllmCudaPrepareInput(attn);
@@ -2622,9 +2705,9 @@ extern "C" bool FastllmCudaTritonChunkGdnRecompute(
     CUdeviceptr vOutputPtr = (CUdeviceptr)vOutputData;
     CUdeviceptr kOutputPtr = (CUdeviceptr)kOutputData;
     CUdeviceptr rowScalePtr = precomputeScale
-        ? (CUdeviceptr)scaleScratch->rowScale : 0;
+        ? (CUdeviceptr)scaleScratch.rowScale : 0;
     CUdeviceptr stateScalePtr = precomputeScale
-        ? (CUdeviceptr)scaleScratch->stateScale : 0;
+        ? (CUdeviceptr)scaleScratch.stateScale : 0;
     int32_t chunksArg = chunks;
     CUdeviceptr globalScratch = 0;
     CUdeviceptr profileScratch = 0;
@@ -2640,33 +2723,16 @@ extern "C" bool FastllmCudaTritonChunkGdnRecompute(
         (unsigned int)(batch * heads), 1,
         (unsigned int)(numWarps * 32),
         (unsigned int)shared, args, stream);
-    if (scaleScratch != nullptr) {
-        scaleScratch->valid =
-            precomputeScale && result == CUDA_SUCCESS;
-    }
+    scaleScratch.valid = precomputeScale && result == CUDA_SUCCESS;
     finishPrepared();
     return CheckCu(result, "cuLaunchKernel chunk_gdn_recompute");
 }
 
 namespace {
-struct TritonChunkGdnPrefillScratch {
-    void *h = nullptr;
-    void *vNew = nullptr;
-    // H computes the next recurrent state here.  The caller commits it only
-    // after O has also been launched, so a failed O launch can safely fall
-    // back without advancing the input state twice.
-    void *nextState = nullptr;
-    size_t hBytes = 0;
-    size_t vNewBytes = 0;
-    size_t stateBytes = 0;
-};
-
 static bool EnsureTritonChunkGdnPrefillScratch(
     size_t hBytes, size_t vNewBytes, size_t stateBytes,
     TritonChunkGdnPrefillScratch *&scratch) {
-    thread_local static std::map<int, TritonChunkGdnPrefillScratch> scratches;
-    int device = FastllmCudaGetDevice();
-    TritonChunkGdnPrefillScratch &cached = scratches[device];
+    auto &cached = CurrentTritonChunkGdnScratch().prefill;
     if (cached.hBytes < hBytes || cached.vNewBytes < vNewBytes ||
         cached.stateBytes < stateBytes) {
         if (cached.h != nullptr || cached.vNew != nullptr ||
@@ -2709,6 +2775,8 @@ static bool EnsureTritonChunkGdnPrefillScratch(
         cached.vNewBytes = vNewBytes;
         cached.stateBytes = stateBytes;
     }
+    void *buffers[] = {cached.h, cached.vNew, cached.nextState};
+    FastllmCudaGraphRetainPoolBuffers(buffers, 3);
     scratch = &cached;
     return true;
 }
@@ -2797,17 +2865,18 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRulePrefill(
         return false;
     }
     const int batchHeads = (int)batchHeads64;
-    TritonChunkGdnScaleScratch *scaleScratch =
-        FindTritonChunkGdnScaleScratch();
+    auto &scaleScratch = CurrentTritonChunkGdnScratch().scale;
     bool usePrecomputedScale =
-        precomputeScale && scaleScratch != nullptr && scaleScratch->valid &&
-        scaleScratch->batchHeads == batchHeads &&
-        scaleScratch->chunks == chunks &&
-        scaleScratch->chunkSize == chunkSize;
+        precomputeScale && scaleScratch.valid &&
+        scaleScratch.batchHeads == batchHeads &&
+        scaleScratch.chunks == chunks &&
+        scaleScratch.chunkSize == chunkSize;
     if (usePrecomputedScale) {
         // Consume the handoff before any later allocation or launch can fail,
         // so a fallback cannot leave stale scales valid for the next layer.
-        scaleScratch->valid = false;
+        scaleScratch.valid = false;
+        void *buffers[] = {scaleScratch.rowScale, scaleScratch.stateScale};
+        FastllmCudaGraphRetainPoolBuffers(buffers, 2);
     }
     size_t hBytes =
         (size_t)batchHeads * chunks * kDim * vDim * sizeof(half);
@@ -2869,9 +2938,9 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRulePrefill(
     CUdeviceptr hPtr = (CUdeviceptr)scratch->h;
     CUdeviceptr vNewPtr = (CUdeviceptr)scratch->vNew;
     CUdeviceptr rowScalePtr = usePrecomputedScale
-        ? (CUdeviceptr)scaleScratch->rowScale : 0;
+        ? (CUdeviceptr)scaleScratch.rowScale : 0;
     CUdeviceptr stateScalePtr = usePrecomputedScale
-        ? (CUdeviceptr)scaleScratch->stateScale : 0;
+        ? (CUdeviceptr)scaleScratch.stateScale : 0;
     CUdeviceptr outputPtr = (CUdeviceptr)outputData;
     CUdeviceptr globalScratch = 0;
     CUdeviceptr profileScratch = 0;
@@ -3041,17 +3110,18 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRuleVarlenPrefill(
         (directOutputQk && oDirectQkKernel == nullptr)) {
         return false;
     }
-    TritonChunkGdnScaleScratch *scaleScratch =
-        FindTritonChunkGdnScaleScratch();
+    auto &scaleScratch = CurrentTritonChunkGdnScratch().scale;
     bool usePrecomputedScale =
-        precomputeScale && scaleScratch != nullptr && scaleScratch->valid &&
-        scaleScratch->batchHeads == heads &&
-        scaleScratch->chunks == totalChunks &&
-        scaleScratch->chunkSize == chunkSize;
+        precomputeScale && scaleScratch.valid &&
+        scaleScratch.batchHeads == heads &&
+        scaleScratch.chunks == totalChunks &&
+        scaleScratch.chunkSize == chunkSize;
     if (usePrecomputedScale) {
         // The recompute kernel produced scales in the same packed
         // [head, global_chunk] order. Consume the one-layer handoff here.
-        scaleScratch->valid = false;
+        scaleScratch.valid = false;
+        void *buffers[] = {scaleScratch.rowScale, scaleScratch.stateScale};
+        FastllmCudaGraphRetainPoolBuffers(buffers, 2);
     }
 
     size_t hBytes =
@@ -3128,9 +3198,9 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRuleVarlenPrefill(
     CUdeviceptr hPtr = (CUdeviceptr)scratch->h;
     CUdeviceptr vNewPtr = (CUdeviceptr)scratch->vNew;
     CUdeviceptr rowScalePtr = usePrecomputedScale
-        ? (CUdeviceptr)scaleScratch->rowScale : 0;
+        ? (CUdeviceptr)scaleScratch.rowScale : 0;
     CUdeviceptr stateScalePtr = usePrecomputedScale
-        ? (CUdeviceptr)scaleScratch->stateScale : 0;
+        ? (CUdeviceptr)scaleScratch.stateScale : 0;
     CUdeviceptr outputPtr = (CUdeviceptr)outputData;
     int32_t totalChunksArg = totalChunks;
     int32_t totalTokensArg = metadata.totalTokens;
@@ -3299,16 +3369,29 @@ extern "C" bool FastllmCudaTritonMergeMOEFP8E4M3Indexed(
     const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
     fastllm::Data **weights, int weightsBatch, const int32_t *indices, const float *scores,
     int batch, int topk, int hidden, int inter) {
-    (void)w1;
     TritonMoeFp8ExpertTable *table = nullptr;
-    if (!GetTritonMoeFp8ExpertTable(weights, weightsBatch, hidden, inter, true, table)) {
+    TritonMoeFp8ExpertTable resident;
+    if (input.dataType == fastllm::FLOAT32) {
+        fastllm::CudaIndexedMoeSlots slots{};
+        if (!fastllm::GetCudaVectorizedFp8MoeSlots(weights, weightsBatch, slots)) return false;
+        resident.experts = weightsBatch / 2 - 1;
+        resident.gateWeights = slots.gate;
+        resident.downWeights = slots.down;
+        resident.gateScales = slots.gateScales;
+        resident.downScales = slots.downScales;
+        resident.gateBlockM = slots.gateBlockM;
+        resident.gateBlockK = slots.gateBlockK;
+        resident.downBlockM = slots.downBlockM;
+        resident.downBlockK = slots.downBlockK;
+        table = &resident;
+    } else if (!GetTritonMoeFp8ExpertTable(weights, weightsBatch, hidden, inter, true, table)) {
         return false;
     }
     return LaunchTritonMergeMOEFP8E4M3Table(
         cubinPaths, kernelNames, numWarps, shared,
         routeBlockT, maxExperts, groupBlockM, groupBlockN, groupBlockK, groupSizeM,
         input, output, indices, scores, batch, topk, hidden, inter,
-        {batch, hidden}, table);
+        {batch, hidden}, table, &w1);
 }
 
 extern "C" bool FastllmCudaTritonFusedMOEFP8E4M3(

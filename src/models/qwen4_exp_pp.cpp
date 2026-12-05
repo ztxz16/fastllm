@@ -82,6 +82,8 @@ namespace fastllm {
             // serial Forward. All fallback checks must precede this boundary.
             if (mtp && !request->mtpState)
                 request->mtpState = std::make_shared<MtpRuntimeState>();
+            request->causalServingCache |= generationConfig.causalServingCache || autoWarmupRunning.load();
+            if (request->mtpState) request->mtpState->attentionState.causalServingCache = request->causalServingCache;
             AcquireServingCache(cache, *request, sequence);
             std::vector<RequestState> states(stages.size(), *request);
             std::vector<PrefillStageContext> contexts(stages.size());

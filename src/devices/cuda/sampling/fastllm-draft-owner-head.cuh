@@ -101,8 +101,11 @@ __device__ __forceinline__ void Propose(Proposal a) {
                 }
             };
             if constexpr (TilesPerBlock == 2 && Rows == 1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
                 if (slot == 1 && tile >= 352) projectTile(std::true_type{});
-                else projectTile(std::false_type{});
+                else
+#endif
+                projectTile(std::false_type{});
             } else {
                 projectTile(std::false_type{});
             }
@@ -175,7 +178,7 @@ __device__ __forceinline__ void Propose(Proposal a) {
                 const float factor = float(expf(stats[tile].x - globalMax) / total);
                 x *= factor; y *= factor;
                 if (col < end) {
-                    if constexpr (TilesPerBlock == 2 && Rows == 1)
+                    if constexpr (Rows == 1)
                         StoreF2Stream(q + col, make_float2(x, y));
                     else
                         *reinterpret_cast<float2 *>(q + col) = make_float2(x, y);

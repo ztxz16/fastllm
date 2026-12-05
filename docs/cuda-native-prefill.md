@@ -1,6 +1,6 @@
 # 可选 CUDA 低比特 prefill 路径
 
-原有 decode 权重格式与 W8A16/W4A16 路径保留。本功能增加 W8A8/W4A4 prefill；激活量化会引入数值误差，仅在 SM120 的已验证单卡形状上默认开启。FastLLM 中间张量为 FP16。
+原有 decode 权重格式与 W8A16/W4A16 路径保留。本功能增加 W8A8/W4A4 prefill；激活量化会引入数值误差，仅在 SM120 已验证的单卡和 TP 分片形状上默认开启。FastLLM 中间张量为 FP16。
 
 ## 默认策略与显式开关
 
@@ -8,11 +8,11 @@
 
 | 开关 | 自动开启范围（仅 SM120，即 compute capability 12.0） |
 |---|---|
-| `FASTLLM_CUDA_NATIVE_FP8_PREFILL` | M=32..4096；(N,K)=(16384,5120)、(14336,5120)、(34816,5120)、(5120,6144)、(5120,17408) |
-| `FASTLLM_CUDA_NATIVE_NVFP4_PREFILL` | M=9..4096；(N,K)=(34816,5120)、(5120,17408)，后续布局、对齐及分块限制仍适用 |
+| `FASTLLM_CUDA_NATIVE_FP8_PREFILL` | M=32..4096。列并行 K=5120，N=16384、14336、34816 或各自的一半；行并行 N=5120，K=6144、17408 或各自的一半。M=16..31 还支持 (5120,3072)、(7168,5120)，M=17..31 支持 (8192,5120) |
+| `FASTLLM_CUDA_NATIVE_NVFP4_PREFILL` | 原生布局 M=9..4096。gate/up 为 K=5120、N=34816 或 17408，down 为 N=5120、K=17408 或 8704。需要运行时重排的 Marlin 权重仅在完整宽度、M≥256 时自动尝试，后续布局及对齐检查仍适用 |
 | `FASTLLM_CUDA_GDN_PREPARE_WY` | [batch,heads,chunks,chunkSize,headDim]=[1,48,1..64,64,128] |
 
-这些是 Qwen3.8-27B 单卡已验证形状；不读取模型名字。其他模型只有匹配形状且通过数据类型、布局等检查才会进入。TP 切分形状、其他 SM 默认关闭，保留手动开启。`FASTLLM_CUDA_NVFP4_NATIVE_LAYOUT` 独立保留 opt-in，不随这三个开关自动打开。
+分派按本地矩阵形状、设备和布局选择。其他 SM 和未列出的形状保留手动开启。对表中 NVFP4 权重，`FASTLLM_CUDA_NVFP4_NATIVE_LAYOUT` 未设置时沿用 NVFP4 prefill 策略。显式设为 `0` 可关闭原生布局，设为 `1` 仍需满足设备、权重和布局检查。
 
 ## 手动启用
 
@@ -25,19 +25,21 @@ ftllm server /path/to/Qwen3.8-27B-NVFP4 --max_batch 1 --mtp 0 \
   --chunked_prefill_size 2048
 ```
 
-不保留第二份权重布局：每次调用在复用的固定 scratch 内重排当前层权重，调用结束后不缓存。额外 5.6 GB 布局缓存及其环境开关已移除。
+符合条件的本地权重在图捕获前重排一次。转换通过临时空间校验缩放因子，成功后写回原权重的显存分配。后续投影直接读这份布局，权重移回 CPU 或改变形状时恢复原布局。其余权重沿用各自的 Linear 路径。
 
 ## 条件及回退
 
 | 路径 | 条件 | 回退 |
 |---|---|---|
-| FP8 cuBLASLt | CUDA >=12.8，SM89+，M=32..4096，N/K 为16倍数；row FP8 权重、FP16输入输出 | 原 W8A16 路径 |
-| NVFP4 cuBLASLt | CUDA >=12.8，SM10x/12x，M=128..4096且为128倍数，N为128倍数、K为64倍数 | 原 Marlin 路径 |
-| NVFP4 TMA融合 | SM120；M=256..4096，支持尾块；gate/up+SwiGLU N=34816,K=5120；down+residual N=5120,K=17408；无 bias | 上述通用 cuBLASLt，再回退原权重布局对应的 Linear 路径 |
+| FP8 cuBLASLt | CUDA >=12.8，SM89+，M=16..4096，N/K 为16倍数；row FP8 权重、FP16输入输出 | 原 W8A16 路径 |
+| NVFP4 cuBLASLt | CUDA >=12.8，SM10x/12x，GEMM 行数为 128..4096 且为 128 的倍数，原生布局可在激活侧补齐行数，N为128倍数、K为64倍数 | 原 Marlin 路径 |
+| NVFP4 TMA融合 | SM120；M=256..4096，支持尾块；gate/up+SwiGLU N=34816 或 17408,K=5120；down+residual N=5120,K=17408；无 bias | 上述通用 cuBLASLt，再回退原权重布局对应的 Linear 路径 |
 | GDN prepare | SM80+，FP16 dense，chunk64、K/V head128；非 ragged、未启用已有 Triton GDN 路径 | 原 KKT、mask、逆三角、WY/WU 完整路径 |
 | gated RMSNorm | 原 FP16 head128 路径，每 CTA 4 行；行内归约顺序不变 | 小行数使用每 CTA 1 行 |
 
-所有路径还检查指针、维度、设备、布局、对齐、别名和可用编译镜像。cuBLASLt 路径需要可用算法和足够的固定 scratch。CUDA graph capture 中的新低比特/GDN prepare 路径返回 false，保留原计算。普通 decode 不进入新低比特 GEMM。
+所有路径还检查指针、维度、设备、布局、对齐、别名和可用编译镜像。cuBLASLt 路径需要可用算法和足够的固定 scratch。支持图捕获的低比特投影使用图专属的临时空间，需要 cuBLASLt 计划的路径须先预热。
+
+原生布局的融合 gate/up＋SwiGLU 和 down＋残差按投影输入行数分派。1～16 行使用 W4A16，17～64 行在可用的原生路径中额外量化激活残差，两份分量均可放进一个 128 行 tile。自 65 行起使用单分量 W4A4。这里的行数包括同一请求里的所有验证位置。
 
 Block 的 CanRun 检查结构条件，Run 内仍允许在写出结果前因库算法或描述符不可用而回退；kernel 启动错误抛出，不能在写过 residual 后静默重复计算。
 
@@ -69,7 +71,7 @@ CUDA_HOME=/path/to/cuda-13.1 CUDA_VISIBLE_DEVICES=0 \
 
 ## 仅关闭 Marlin 的回退对照
 
-FP16 激活路径默认原地转换 NVFP4 权重。启动进程前设置 `FASTLLM_CUDA_NVFP4_MARLIN=0` 可关闭转换。已转换的权重需要对应的 kernel 读取，切换布局时需要重启服务。
+FP16 激活路径默认原地转换 NVFP4 权重。启动进程前设置 `FASTLLM_CUDA_NVFP4_MARLIN=0` 可关闭 Marlin 转换。若需要原始布局作对照，还须关闭上述自动原生布局。已转换的权重需要对应的 kernel 读取，切换布局时需要重启服务。
 
 这是原始格式 GEMV / 解量化后 FP16 GEMM 的回退对照，当前不等价于原生 NVFP4 TMA prefill。设置 `FASTLLM_CUDA_FP8_MARLIN=0` 可同时禁用 FP8 Marlin（SM120上默认已关闭）。不引入任何权重副本缓存。
 
@@ -87,25 +89,9 @@ FP16 激活路径默认原地转换 NVFP4 权重。启动进程前设置 `FASTLL
 
 ## SM120 共用 NVFP4 权重布局
 
-在上述 prefill 开关外，设置以下选项并重启服务：
+原生布局将 NVFP4 权重存为 E2M1 codes、cuBLASLt tiled E4M3 scales 和 global scale。首次转换要求归当前设备拥有的稠密权重或分片、FP16 输入输出、NVFP4 block16、可用的 SM120+ 编译镜像和同步预热阶段。支持的形状及自动策略见上表。E4M3 scales 通过还原检查后才覆盖原始数据。转换期间临时缓冲最多约 100 MB，安装后释放。
 
-```bash
-export FASTLLM_CUDA_NVFP4_NATIVE_LAYOUT=1
-export FASTLLM_CUDA_NVFP4_MARLIN=0
-export FASTLLM_CUDA_FP8_MARLIN=0
-```
-
-这条路径使 NVFP4 prefill 和 decode 共用一份权重。预热时在原权重 allocation 内转换为 E2M1 codes、cuBLASLt tiled E4M3 scales 和 global scale。prefill 直接读取，不再执行 Marlin→NVFP4 重排；decode 使用读取同一布局的 W4A16 GEMV，并融合 SwiGLU/residual。
-
-不保存第二份常驻权重。转换期间仅有当前层临时缓冲（最大约 100 MB），校验和安装后立即释放。低比特 prefill 仍使用前文的 416 MiB 固定共享工作区；大 M 回退最多请求 32 MiB 解量化 scratch。原权重 allocation 不缩小。
-
-初始转换仅启用于 SM12x、可用 SM120+ 编译镜像、单设备完整权重，且限于 N=34816/K=5120 和 N=5120/K=17408 两种尺寸。需要 FP16 输入输出、NVFP4 block16、预热同步阶段；不能在 graph capture 中转换。E4M3 scales 必须通过还原检查，失败则不改写原权重。开关默认关闭。其他 SM、TP shard 尺寸或不满足条件的权重保留原有调度；当前新布局仅在 SM120 单卡实测。
-
-转换之后：
-
-- M=1..8：原生 W4A16 GEMV，FP32 累加、FP16 输出，支持 CUDA graph；M=1 对上述 K 特化。
-- M=9..4096：SM120 上符合手写融合条件的 M=256..4096 直接使用 TMA（支持尾块）；其他情况将 M 补齐到 128 倍数后使用 cuBLASLt。输入只读真实行、输出只写真实行。
-- 库算法、scratch、形状或 capture 条件不适合低比特 prefill 时，使用理解新布局的 GEMV 或分块解量化 GEMM。融合路径返回 false 后，Linear 仍能正确读取新布局，再执行原后处理。
+小批量融合投影直接读取同一份权重。未命中融合路径时，Linear 仍能从原生布局执行 GEMV 或分块解量化 GEMM，后者最多请求 32 MiB 临时空间。大批量低比特投影按 kernel 对齐要求补齐计算行数，输出只写真实行。
 
 `Data` 只增加布局标记，不增加权重缓存指针。复制保留布局信息；迁回 CPU、reshape/resize 和 expansion 前恢复原始格式；释放清除标记。不能直接对 tiled 权重调用 `FakeFrom` 创建原始字节切片，必须先恢复源权重，接口会显式拒绝错误用法。
 
@@ -114,9 +100,9 @@ export FASTLLM_CUDA_FP8_MARLIN=0
 
 ## SM120 手写融合 prefill
 
-开启原 NVFP4 native prefill 后，符合条件时默认使用自包含的手写 kernel。`FASTLLM_CUDA_NATIVE_NVFP4_FRESH=0` 或 `FASTLLM_CUDA_NATIVE_NVFP4_TMA=0` 可禁用此路径并回退 cuBLASLt。
+开启 NVFP4 native prefill 后，符合条件时默认使用手写 kernel。需要对照 cuBLASLt 时，统一设置 `FASTLLM_CUDA_NATIVE_NVFP4_TMA=0`。
 
-支持 SM120、M=256..4096（包括非整倍数尾块）、gate/up N34816 K5120 的 SwiGLU 融合，以及 down N5120 K17408 的 residual 融合。保留无 bias、指针对齐、非 CUDA Graph capture 约束。普通 Linear mode0、其他尺寸、SM 或资源不满足时回退 cuBLASLt/原 Linear 路径；M<256 沿用旧通用路径。
+支持 SM120、M=256..4096（包括非整倍数尾块）、gate/up N=34816 或 17408、K=5120 的 SwiGLU 融合，以及 down N5120 K17408 的 residual 融合。要求无 bias 且指针对齐。图捕获和图预热仅在原生布局的 gate/up 路径使用这项特化，要求按 256 行对齐后的行数大于 256，且有效行数至少占 7/8。其余情况继续检查 cuBLASLt 或对应布局的 Linear 路径。
 
 复用原有权重与固定 scratch，没有新增常驻权重副本。activation scale 按 256 行 tile 预留容量，量化只写实际行；尾块 kernel 不读取无效行。
 

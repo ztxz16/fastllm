@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <climits>
@@ -65,6 +66,7 @@ struct Mxfp8WeightCache {
 struct Mxfp8WeightRegistry {
     std::mutex mutex;
     std::unordered_map<const fastllm::Data *, Mxfp8WeightCache> entries;
+    std::atomic<size_t> count{0};
 };
 
 Mxfp8WeightRegistry &Mxfp8Registry() {
@@ -198,6 +200,7 @@ bool EnsureMxfp8WeightScales(const fastllm::Data &weight, int rows, int cols,
         } else {
             if (cached != registry.entries.end()) old = cached->second;
             registry.entries[&weight] = {device, rows, cols, allocated};
+            registry.count.store(registry.entries.size(), std::memory_order_release);
             deviceScales = allocated;
         }
     }
@@ -308,6 +311,7 @@ bool EnsureMxfp8Weight(const fastllm::Data &weight, int rows, int cols,
         quant = allocation; scales = allocation + quantBytes;
         registry.entries[&weight] = {device, rows, cols, allocation + quantBytes, allocation, false};
     }
+    registry.count.store(registry.entries.size(), std::memory_order_release);
     if (old.scales) {
         FastllmCudaSetDevice(old.device);
         FastllmCudaDirectFree(old.quant ? old.quant : old.scales);
@@ -350,6 +354,7 @@ void Mxfp8DispatchGemm(const Mxfp8Config &config, void *output, const void *inpu
 extern "C" void FastllmCudaReleaseMxfp8CutlassCache(const fastllm::Data *weight) {
     if (!weight) return;
     for (auto *registry : {&Mxfp8Registry(), &DraftHeadRegistry()}) {
+        if (registry->count.load(std::memory_order_acquire) == 0) continue;
         Mxfp8WeightCache owned;
         {
             std::lock_guard<std::mutex> lock(registry->mutex);
@@ -357,6 +362,7 @@ extern "C" void FastllmCudaReleaseMxfp8CutlassCache(const fastllm::Data *weight)
             if (it == registry->entries.end()) continue;
             owned = it->second;
             registry->entries.erase(it);
+            registry->count.store(registry->entries.size(), std::memory_order_release);
         }
         if (owned.scales) {
             const int previous = FastllmCudaGetDevice();

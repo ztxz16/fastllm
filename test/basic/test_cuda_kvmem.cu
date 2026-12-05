@@ -1,6 +1,8 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <type_traits>
 #define FASTLLM_CUDA_NO_MALLOC_CHECK_MACRO
 #include "fastllm.h"
 #include "kvmem.h"
@@ -69,7 +71,7 @@ void CheckModelConfiguration() {
     printf("PASS KVMem model configuration validation\n");
 }
 
-template<class T> void Run(DataType type, int group, int dim) {
+template<class T, class Stored = T> void Run(DataType type, int group, int dim) {
     constexpr int pageLen = 16, kvHeads = 2, total = 417;
     int heads = kvHeads * group;
     auto config = std::make_shared<KvMemConfig>();
@@ -79,11 +81,15 @@ template<class T> void Run(DataType type, int group, int dim) {
     config->sinkTokens = config->recentTokens = 16;
     config->retrievalTokens = 32;
     config->prefillTokens = 64;
-    Data kc(type), vc(type);
+    const DataType cacheType = std::is_same_v<Stored, __nv_fp8_e4m3> ? FP8_E4M3 : type;
+    Data kc(cacheType), vc(cacheType);
     kc.kvMemConfig = vc.kvMemConfig = config;
     auto key = [&](int h, int t, int d) -> T {
-        return T(d == 0 ? float(t / pageLen) : d == 1 ? float(t % pageLen) :
-                 float((h * 7 + t * 11 + d * 3) % 67 - 33) / 100);
+        // Store the page number in two exactly representable E4M3 digits.
+        if (d == 0) return T(float(t / pageLen % 16));
+        if (d == 1) return T(float(t % pageLen));
+        if (d == 2) return T(float(t / pageLen / 16));
+        return T(float((h * 7 + t * 11 + d * 3) % 67 - 33) / 100);
     };
     auto value = [&](int h, int t, int d) -> T { return T(float((h * 13 + t * 7 + d * 11) % 97 - 48) / 64); };
     auto query = [&](int h, int t, int d) -> T { return T(d < 2 ? 0.0f : float((h * 7 + t * 5 + d * 13) % 31 - 15) / 40); };
@@ -113,19 +119,28 @@ template<class T> void Run(DataType type, int group, int dim) {
         }
         Upload(q, {heads, n, dim}, qh); Upload(k, {kvHeads, n, dim}, kh); Upload(v, {kvHeads, n, dim}, vh);
         Upload(rawQ, {1, n, heads, dim}, qr); Upload(rawK, {1, n, kvHeads, dim}, kr);
+        if (old == 0 && cacheType == FP8_E4M3) {
+            Data incompatibleValue(FLOAT32);
+            bool rejected = false;
+            try { KvMemAppend(rawQ, rawK, k, incompatibleValue, kc, vc); }
+            catch (const std::invalid_argument &) { rejected = true; }
+            CHECK(rejected && !kc.kvMemCache && !vc.kvMemCache);
+        }
         KvMemAppend(rawQ, rawK, k, v, kc, vc);
         CHECK(kc.dims[1] == old + n && kc.pageIndex == vc.pageIndex);
-        auto poolK = Read<T>(*kc.pagedKVCacheData), poolV = Read<T>(*vc.pagedKVCacheData);
+        CHECK(kc.pagedKVCacheData->dataType == cacheType && vc.pagedKVCacheData->dataType == cacheType);
+        auto poolK = Read<Stored>(*kc.pagedKVCacheData), poolV = Read<Stored>(*vc.pagedKVCacheData);
         std::vector<int> logicalPages, positions;
         for (int slot : kc.pageIndex) {
-            int logical = (int)(float)poolK[(size_t)slot * pageLen * kvHeads * dim];
+            const size_t first = (size_t)slot * pageLen * kvHeads * dim;
+            int logical = (int)(float)poolK[first] + 16 * (int)(float)poolK[first + 2];
             logicalPages.push_back(logical);
             for (int t = logical * pageLen; t < std::min(old + n, (logical + 1) * pageLen); ++t) {
                 positions.push_back(t);
                 for (int h = 0; h < kvHeads; ++h) for (int d = 0; d < dim; ++d) {
                     size_t index = (((size_t)slot * pageLen + t % pageLen) * kvHeads + h) * dim + d;
-                    CHECK((float)poolK[index] == (float)key(h, t, d));
-                    CHECK((float)poolV[index] == (float)value(h, t, d));
+                    CHECK((float)poolK[index] == (float)Stored((float)key(h, t, d)));
+                    CHECK((float)poolV[index] == (float)Stored((float)value(h, t, d)));
                 }
             }
         }
@@ -146,13 +161,13 @@ template<class T> void Run(DataType type, int group, int dim) {
             for (int t : positions) {
                 if (t > old + row) break;
                 double dot = 0;
-                for (int d = 0; d < dim; ++d) dot += (float)query(h, old + row, d) * (float)key(h / group, t, d);
+                for (int d = 0; d < dim; ++d) dot += (float)query(h, old + row, d) * (float)Stored((float)key(h / group, t, d));
                 double w = std::exp(dot / std::sqrt((double)dim));
                 weights.push_back(w); sum += w;
             }
             for (int d = 0; d < dim; ++d) {
                 double expected = 0;
-                for (size_t t = 0; t < weights.size(); ++t) expected += weights[t] * (float)value(h / group, positions[t], d);
+                for (size_t t = 0; t < weights.size(); ++t) expected += weights[t] * (float)Stored((float)value(h / group, positions[t], d));
                 float got = (float)actual[((size_t)row * heads + h) * dim + d];
                 CHECK(std::isfinite(got) && std::abs(got - expected / sum) < (type == BFLOAT16 ? .006 : .001));
             }
@@ -166,7 +181,7 @@ template<class T> void Run(DataType type, int group, int dim) {
     rejected = false;
     try { Data view; view.FakeFrom(kc, 0); } catch (const std::exception&) { rejected = true; }
     CHECK(rejected);
-    printf("PASS KVMem dtype=%d group=%d dim=%d evicted=%llu restored=%llu\n", (int)type, group, dim,
+    printf("PASS KVMem compute=%d KV=%d group=%d dim=%d evicted=%llu restored=%llu\n", (int)type, (int)cacheType, group, dim,
            (unsigned long long)kc.kvMemCache->Stats().evictedPages, (unsigned long long)kc.kvMemCache->Stats().restoredPages);
     // Key/value views share ownership: releasing either view must leave the
     // other valid, and releasing both must free the private pool exactly once.
@@ -180,7 +195,7 @@ template<class T> void Run(DataType type, int group, int dim) {
 
 // Compare a speculative cache against an append-only reference. Rejected raw
 // keys are deliberately huge: indexing even one would change later retrieval.
-template<class T> void RunTransactions(DataType type, int group, int dim,
+template<class T, class Stored = T> void RunTransactions(DataType type, int group, int dim,
                                       int interval = KvMemConfig().retrievalInterval, int pageLen = 16) {
     constexpr int kvHeads = 2;
     auto config = std::make_shared<KvMemConfig>();
@@ -191,7 +206,8 @@ template<class T> void RunTransactions(DataType type, int group, int dim,
     config->retrievalTokens = 2 * pageLen;
     config->prefillTokens = 4 * pageLen;
     config->retrievalInterval = interval;
-    Data key(type), value(type), refKey(type), refValue(type);
+    const DataType cacheType = std::is_same_v<Stored, __nv_fp8_e4m3> ? FP8_E4M3 : type;
+    Data key(cacheType), value(cacheType), refKey(cacheType), refValue(cacheType);
     key.kvMemConfig = value.kvMemConfig = refKey.kvMemConfig = refValue.kvMemConfig = config;
     auto append = [&](Data &kc, Data &vc, int n, int keep, int preferred) {
         const int old = kc.kvMemCache ? kc.kvMemCache->Stats().tokens : 0;
@@ -219,7 +235,7 @@ template<class T> void RunTransactions(DataType type, int group, int dim,
         append(refKey, refValue, 4 * pageLen, 4 * pageLen, 1);
     }
     auto checkSelection = [&](int expected) {
-        auto pool = Read<T>(*key.pagedKVCacheData);
+        auto pool = Read<Stored>(*key.pagedKVCacheData);
         bool found = false;
         for (int slot : key.pageIndex) {
             const int page = (int)(float)pool[(size_t)slot * pageLen * kvHeads * dim];
@@ -276,8 +292,8 @@ template<class T> void RunTransactions(DataType type, int group, int dim,
         // visible KV bytes (physical slot assignments may legitimately differ).
         append(key, value, 2, 2, preferred);
         append(refKey, refValue, 2, 2, preferred);
-        auto k = Read<T>(*key.pagedKVCacheData), v = Read<T>(*value.pagedKVCacheData);
-        auto rk = Read<T>(*refKey.pagedKVCacheData), rv = Read<T>(*refValue.pagedKVCacheData);
+        auto k = Read<Stored>(*key.pagedKVCacheData), v = Read<Stored>(*value.pagedKVCacheData);
+        auto rk = Read<Stored>(*refKey.pagedKVCacheData), rv = Read<Stored>(*refValue.pagedKVCacheData);
         CHECK(key.pageIndex.size() == refKey.pageIndex.size());
         for (size_t p = 0; p < key.pageIndex.size(); ++p) {
             const size_t a = (size_t)key.pageIndex[p] * pageLen * kvHeads * dim;
@@ -293,8 +309,8 @@ template<class T> void RunTransactions(DataType type, int group, int dim,
         key.kvMemCache->FinishTransaction(0, key, value);
     }
     CHECK(key.kvMemCache->Stats().evictedPages && key.kvMemCache->Stats().restoredPages);
-    printf("PASS KVMem transactions dtype=%d group=%d dim=%d interval=%d page=%d\n",
-           (int)type, group, dim, interval, pageLen);
+    printf("PASS KVMem transactions compute=%d KV=%d group=%d dim=%d interval=%d page=%d\n",
+           (int)type, (int)cacheType, group, dim, interval, pageLen);
 }
 
 // Alternate two disjoint 64-page selections (32 MiB each) to exercise large
@@ -365,6 +381,9 @@ int main() {
         SetPageLen(128);
         CheckModelConfiguration();
         SetPageLen(16);
+        Run<half, __nv_fp8_e4m3>(FLOAT16, 4, 128);
+        Run<__nv_bfloat16, __nv_fp8_e4m3>(BFLOAT16, 1, 128);
+        RunTransactions<half, __nv_fp8_e4m3>(FLOAT16, 4, 128);
         for (int group : {1, 4}) for (int dim : {128, 256}) {
             Run<half>(FLOAT16, group, dim);
             Run<__nv_bfloat16>(BFLOAT16, group, dim);
@@ -381,6 +400,6 @@ int main() {
     } catch (const std::exception &error) {
         fprintf(stderr, "FAIL KVMem: %s\n", error.what()); return 1;
     }
-    printf("PASS KVMem all 8 cases\n");
+    printf("PASS KVMem all cases\n");
     return 0;
 }

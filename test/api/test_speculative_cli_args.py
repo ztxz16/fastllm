@@ -190,6 +190,29 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, message):
                         make_normal_llm_model(args)
 
+    def test_external_dspark_extrapolation_requires_naive_target(self):
+        with tempfile.TemporaryDirectory() as draft, tempfile.TemporaryDirectory() as target:
+            self.write_draft_config(draft, {"architectures": ["DSparkDraftModel"], "block_size": 7})
+            api = types.ModuleType("ftllm")
+            api.llm = MagicMock()
+            for model_type, width, allowed in (
+                ("naive_n05_flash", 11, True), ("naive_n05_flash", 15, True),
+                ("naive_n05_flash", 16, False), ("kimi_k3", 11, False),
+            ):
+                with self.subTest(target=model_type, width=width), patch.dict(sys.modules, {"ftllm": api}), \
+                        patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
+                    self.write_draft_config(target, {"model_type": model_type})
+                    args = make_normal_parser("test").parse_args([
+                        target, "--device", "cuda", "--draft", draft, "--dspark", str(width),
+                    ])
+                    if allowed:
+                        make_normal_llm_model(args)
+                        self.assertEqual(os.environ["FASTLLM_DSPARK_TOKENS"], str(width))
+                        self.assertEqual(os.environ["FASTLLM_DSPARK_MODEL_PATH"], draft)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "checkpoint block_size"):
+                            make_normal_llm_model(args)
+
     def test_external_dspark_uses_checkpoint_default_when_unspecified(self):
         with tempfile.TemporaryDirectory() as draft_path:
             self.write_draft_config(draft_path, {
@@ -259,10 +282,12 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
             return struct.pack("<Q", len(data)) + data
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "mtp.gguf")
-            def write(architecture, name):
+            def write(architecture, name, fields=()):
                 with open(path, "wb") as file:
-                    file.write(b"GGUF" + struct.pack("<IQQ", 3, 1, 1))
+                    file.write(b"GGUF" + struct.pack("<IQQ", 3, 1, 1 + len(fields)))
                     file.write(string("general.architecture") + struct.pack("<I", 8) + string(architecture))
+                    for key, value in fields:
+                        file.write(string(key) + struct.pack("<II", 4, value))
                     file.write(string(name) + struct.pack("<IQQIQ", 2, 256, 256, 1, 0))
             write("qwen4exp-mtp", "mtp.fc_hidden.weight")
             for options, expected in [
@@ -277,6 +302,12 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                     self.assertEqual(args.speculative_algorithm, "mtp")
                     self.assertEqual(args.mtp, expected)
                     self.assertEqual(args.speculative_draft_model_path, path)
+            fields = [("qwen4exp.block_count", 41), ("qwen4exp.nextn_predict_layers", 1)]
+            write("qwen4exp", "blk.40.nextn.eh_proj.weight", fields)
+            self.assertEqual(self.configure_without_target(["--draft", path, "--mtp", "2"]).mtp, 2)
+            write("qwen4exp", "blk.0.nextn.eh_proj.weight", fields)
+            with self.assertRaisesRegex(ValueError, "next-token prediction layer"):
+                self.configure_without_target(["--draft", path, "--mtp", "2"])
             for architecture, name, message in [
                 ("qwen4exp", "mtp.fc_hidden.weight", "qwen4exp-mtp architecture"),
                 ("qwen4exp-mtp", "output.weight", "only mtp"),

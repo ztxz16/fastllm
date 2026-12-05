@@ -1,6 +1,8 @@
 #include "devices/cuda/fastllm-cuda-conv.cuh"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/attention/fastllm-attention-dtype.cuh"
+#include "devices/cuda/qwen4-qsa-workspace.h"
 #include "devices/cuda/fastllm-cuda-hybrid-dsa.h"
 #include "fastllm-cuda-rope.cuh"
 #include "utils.h"
@@ -51,6 +53,87 @@ namespace {
         const int i = threadIdx.x;
         if (i < count) *tile.entries[i].destination = tile.entries[i].value;
     }
+    __global__ __launch_bounds__(256)
+    void Qwen4EmbedRepeatBf16ToFp32Kernel(
+            const int32_t * __restrict__ tokenIds,
+            const uint16_t * __restrict__ embedTable,
+            float * __restrict__ outHidden,
+            int hiddenDim, int hcCount, int vocabSize) {
+        const int row = blockIdx.x;
+        const int tok = tokenIds[row];
+        const bool valid = tok >= 0 && tok < vocabSize;
+        const uint16_t *src = valid ? (embedTable + (size_t)tok * hiddenDim) : nullptr;
+        float *rowOut = outHidden + (size_t)row * hcCount * hiddenDim;
+        if ((hiddenDim & 3) == 0 && (reinterpret_cast<uintptr_t>(embedTable) & 7) == 0 &&
+            (reinterpret_cast<uintptr_t>(outHidden) & 15) == 0) {
+            for (int d = threadIdx.x * 4; d < hiddenDim; d += blockDim.x * 4) {
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (src) {
+                    const uint2 raw = *reinterpret_cast<const uint2 *>(src + d);
+                    const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+                    const float2 f0 = __bfloat1622float2(b2[0]);
+                    const float2 f1 = __bfloat1622float2(b2[1]);
+                    v = make_float4(f0.x, f0.y, f1.x, f1.y);
+                }
+                for (int g = 0; g < hcCount; ++g) {
+                    *reinterpret_cast<float4 *>(rowOut + (size_t)g * hiddenDim + d) = v;
+                }
+            }
+        } else {
+            for (int d = threadIdx.x; d < hiddenDim; d += blockDim.x) {
+                float v = 0.0f;
+                if (src) {
+                    const __nv_bfloat16 b = *reinterpret_cast<const __nv_bfloat16 *>(src + d);
+                    v = __bfloat162float(b);
+                }
+                for (int g = 0; g < hcCount; ++g) {
+                    rowOut[(size_t)g * hiddenDim + d] = v;
+                }
+            }
+        }
+    }
+}
+
+bool fastllm::qwen4::RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups) {
+    const int rows = ids.Count(0), hiddenDim = table.dims[1];
+    Qwen4EmbedRepeatBf16ToFp32Kernel<<<rows, 256, 0, cudaStreamPerThread>>>(
+        static_cast<const int32_t *>(ids.cudaData), static_cast<const uint16_t *>(table.cudaData),
+        static_cast<float *>(hidden.cudaData), hiddenDim, groups, table.dims[0]);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+
+namespace {
+    struct Qwen4EosMaskRows {
+        int ids[16];
+        int count;
+        uint32_t rowMask;
+    };
+    __global__ void Qwen4MaskEosLogitsKernel(
+            float * __restrict__ logits, int rows, int vocab, Qwen4EosMaskRows spec) {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        const int total = rows * spec.count;
+        if (idx >= total) return;
+        const int row = idx / spec.count;
+        if (((spec.rowMask >> row) & 1u) == 0u) return;
+        const int id = spec.ids[idx - row * spec.count];
+        if (id >= 0 && id < vocab) {
+            logits[(size_t)row * vocab + id] = -1.0e9f;
+        }
+    }
+}
+
+bool FastllmCudaQwen4MaskEosLogits(
+        float *logits, int rows, int vocab, const int *eosIds, int count, uint32_t rowMask) {
+    if (!logits || rows <= 0 || vocab <= 0 || count <= 0 || rowMask == 0u) return true;
+    if (!eosIds || count > 16 || rows > 32) return false;
+    Qwen4EosMaskRows spec{};
+    spec.count = count;
+    spec.rowMask = rowMask;
+    for (int i = 0; i < count; ++i) spec.ids[i] = eosIds[i];
+    const int total = rows * count;
+    Qwen4MaskEosLogitsKernel<<<(total + 31) / 32, 32, 0, cudaStreamPerThread>>>(logits, rows, vocab, spec);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool FastllmCudaDecodeFp8Lookup(const uint8_t *input, float *output, int count, const float *lookup) {
@@ -208,10 +291,22 @@ namespace {
         }
     }
 
+    __device__ __forceinline__ unsigned Qwen4Fp8Pair(unsigned short packed) {
+        const __half2_raw pair = __nv_cvt_fp8x2_to_halfraw2(packed, __NV_E4M3);
+        return unsigned(pair.x) | (unsigned(pair.y) << 16);
+    }
+
+    __device__ __forceinline__ uint4 Qwen4Fp8Load8(const void *base, uint64_t offset) {
+        const uint2 bits = *reinterpret_cast<const uint2 *>(static_cast<const uint8_t *>(base) + offset);
+        return make_uint4(Qwen4Fp8Pair(bits.x), Qwen4Fp8Pair(bits.x >> 16),
+                          Qwen4Fp8Pair(bits.y), Qwen4Fp8Pair(bits.y >> 16));
+    }
+
     struct Qwen4CacheAddress {
         const int32_t *keyPages = nullptr;
         const int32_t *valuePages = nullptr;
         int pageLen = 0, heads = 0, headDim = 0;
+        bool fp8 = false;
         const int *residentSlots = nullptr;
         void *hostKey = nullptr, *hostValue = nullptr;
 
@@ -226,7 +321,23 @@ namespace {
         }
 
         template <typename T>
-        __device__ __forceinline__ void Store(
+        __device__ __forceinline__ float LoadFloat(const T *base, uint64_t offset) const {
+            return fp8 ? float(reinterpret_cast<const __nv_fp8_e4m3 *>(base)[offset])
+                       : FastllmAttentionValueToFloat(base[offset]);
+        }
+
+        template <typename T>
+        __device__ __forceinline__ T Load(bool value, const T *base, int head, int token,
+                                          uint64_t stride, int col) const {
+            if (fp8) {
+                const auto *row = Read(value, reinterpret_cast<const __nv_fp8_e4m3 *>(base), head, token, stride);
+                return FastllmAttentionFloatToValue<T>(float(row[col]));
+            }
+            return Read(value, base, head, token, stride)[col];
+        }
+
+        template <typename T>
+        __device__ __forceinline__ void StoreEncoded(
                 bool value, T *base, int head, int token, uint64_t stride, int col, T v) const {
             if (!residentSlots) {
                 base[Offset(value, head, token, stride) + col] = v;
@@ -236,6 +347,30 @@ namespace {
             const int slot = residentSlots[token / 4];
             if (slot >= 0)
                 base[((uint64_t(slot) * 4 + token % 4) * heads + head) * headDim + col] = v;
+        }
+
+        template <typename T>
+        __device__ __forceinline__ void Store(
+                bool value, T *base, int head, int token, uint64_t stride, int col, T v) const {
+            if (fp8) StoreEncoded(value, reinterpret_cast<__nv_fp8_e4m3 *>(base), head, token, stride, col,
+                                  __nv_fp8_e4m3(FastllmAttentionValueToFloat(v)));
+            else StoreEncoded(value, base, head, token, stride, col, v);
+        }
+
+        // Staged and physically resolved rows are token-major. Logical rows may
+        // reside in a paged pool, a hot slot, or directly in mapped host memory.
+        template<bool TokenMajor = false>
+        __device__ __forceinline__ uint4 LoadHalf8(bool value, const void *base, int head,
+                                                   int token, uint64_t stride, int col) const {
+            const uint64_t offset = (uint64_t(token) * heads + head) * headDim + col;
+            if (fp8) {
+                const auto *bytes = static_cast<const uint8_t *>(base);
+                if constexpr (TokenMajor) return Qwen4Fp8Load8(bytes, offset);
+                return Qwen4Fp8Load8(Read(value, bytes, head, token, stride), col);
+            }
+            const auto *data = static_cast<const half *>(base);
+            const half *ptr = TokenMajor ? data + offset : Read(value, data, head, token, stride) + col;
+            return *reinterpret_cast<const uint4 *>(ptr);
         }
 
         __device__ __forceinline__ uint64_t Offset(
@@ -253,6 +388,7 @@ namespace {
     Qwen4CacheAddress Qwen4GetCacheAddress(const fastllm::Data &key,
                                            const fastllm::Data &value) {
         Qwen4CacheAddress address;
+        address.fp8 = key.dataType == fastllm::FP8_E4M3;
         address.heads = key.dims.empty() ? key.expansionDims[0] : key.dims[0];
         address.headDim = key.dims.empty() ? key.expansionDims.back() : key.dims.back();
         if (auto *cache = fastllm::Qwen4GetKvMem(key)) {
@@ -1186,7 +1322,7 @@ namespace {
     }
 #endif
 
-    template <typename T, int THREADS, int RegisterTiles = 0>
+    template <typename T, int THREADS, int RegisterTiles = 0, bool PDL = false>
     __global__ void Qwen4HyperCombineRMSNormKernel(
             const T *hyperInput, const void *blockOutput, int blockType,
             const void *injection, int injectionType,
@@ -1213,31 +1349,47 @@ namespace {
         // as Qwen4GroupedRMSNormKernel.  The residual is rounded before it
         // contributes to the square sum, matching the unfused operation pair.
         float4 retained[RegisterTiles ? RegisterTiles : 1];
+        float4 retainedWeight[RegisterTiles ? RegisterTiles : 1];
         float sum = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaGridDependencySynchronize();
+        // Trigger downstream HyperProject immediately so idle SMs begin cp.async
+        // weight DRAM fetches while CombineRMSNorm finishes on 4/32 SMs.
+        if constexpr (RegisterTiles > 0) {
+            if (rows >= 1 && rows <= 8) {
+                cudaTriggerProgrammaticLaunchCompletion();
+            }
+        }
+#endif
         if constexpr (std::is_same_v<T, float>) {
             if ((groupChannels & 3) == 0) {
                 const int packedChannels = groupChannels / 4;
+                const float injScale = Qwen4CudaLoadActivation(injection, injectionType, injectionIndex);
+                const float4 *packedHyper = reinterpret_cast<const float4 *>(hyperInput + hyperBase);
                 for (int index = threadIdx.x; index < packedChannels;
                      index += THREADS) {
-                    const int channel = index * 4;
+                    const float4 h = packedHyper[index];
+                    float4 b;
+                    if (blockType == (int)fastllm::DataType::FLOAT32) {
+                        b = reinterpret_cast<const float4 *>(static_cast<const float *>(blockOutput) + blockBase)[index];
+                    } else if (blockType == (int)fastllm::DataType::FLOAT16) {
+                        const ushort4 raw = reinterpret_cast<const ushort4 *>(static_cast<const half *>(blockOutput) + blockBase)[index];
+                        b = make_float4(__half2float(__ushort_as_half(raw.x)), __half2float(__ushort_as_half(raw.y)),
+                                        __half2float(__ushort_as_half(raw.z)), __half2float(__ushort_as_half(raw.w)));
+                    } else {
+                        const ushort4 raw = reinterpret_cast<const ushort4 *>(static_cast<const __nv_bfloat16 *>(blockOutput) + blockBase)[index];
+                        b = make_float4(__bfloat162float(__ushort_as_bfloat16(raw.x)), __bfloat162float(__ushort_as_bfloat16(raw.y)),
+                                        __bfloat162float(__ushort_as_bfloat16(raw.z)), __bfloat162float(__ushort_as_bfloat16(raw.w)));
+                    }
                     float4 value;
-                    value.x = Qwen4HyperCombinedValue(
-                        hyperInput, blockOutput, blockType, injection,
-                        injectionType, hyperBase + channel,
-                        blockBase + channel, injectionIndex);
-                    value.y = Qwen4HyperCombinedValue(
-                        hyperInput, blockOutput, blockType, injection,
-                        injectionType, hyperBase + channel + 1,
-                        blockBase + channel + 1, injectionIndex);
-                    value.z = Qwen4HyperCombinedValue(
-                        hyperInput, blockOutput, blockType, injection,
-                        injectionType, hyperBase + channel + 2,
-                        blockBase + channel + 2, injectionIndex);
-                    value.w = Qwen4HyperCombinedValue(
-                        hyperInput, blockOutput, blockType, injection,
-                        injectionType, hyperBase + channel + 3,
-                        blockBase + channel + 3, injectionIndex);
-                    if constexpr (RegisterTiles) retained[index / THREADS] = value;
+                    value.x = h.x + b.x * injScale;
+                    value.y = h.y + b.y * injScale;
+                    value.z = h.z + b.z * injScale;
+                    value.w = h.w + b.w * injScale;
+                    if constexpr (RegisterTiles) {
+                        retained[index / THREADS] = value;
+                        retainedWeight[index / THREADS] = reinterpret_cast<const float4*>(groupWeight)[index];
+                    }
                     reinterpret_cast<float4*>(groupResidual)[index] = value;
                     sum += value.x * value.x + value.y * value.y +
                            value.z * value.z + value.w * value.w;
@@ -1354,7 +1506,7 @@ namespace {
                 for (int index = threadIdx.x; index < packedChannels;
                      index += THREADS) {
                     const float4 value = RegisterTiles ? retained[index / THREADS] : packedResidual[index];
-                    const float4 currentWeight = packedWeight[index];
+                    const float4 currentWeight = RegisterTiles ? retainedWeight[index / THREADS] : packedWeight[index];
                     const float4 norm = {
                         value.x * normScale * currentWeight.x,
                         value.y * normScale * currentWeight.y,
@@ -1492,28 +1644,46 @@ namespace {
         }
     }
 
+    template <typename T>
+    __device__ __forceinline__ void StoreConvHistory(
+            const T *input, float *history, int sequence, int channels, int kernel) {
+        for (int slot = 0; slot < kernel; ++slot) {
+            const int token = sequence - kernel + slot;
+            history[slot] = token < 0 ? history[slot + sequence]
+                                      : Qwen4CudaToFloat(input[uint64_t(token) * channels]);
+        }
+    }
+
     // Only the first tile reads history. It snapshots those three samples
     // before writing the final four, with one owner per batch/channel.
     // Arithmetic order and FP32 history match the general convolution kernel.
-    template <typename InputT, typename OutputT, int Tile>
+    template <typename InputT, typename OutputT, int Tile, bool PDL = false>
     __global__ void CausalDepthwiseConv1DPrefillTileKernel(
             const InputT *input, const float *weight, float *state,
             OutputT *output, int sequence, int channels, int tiles) {
+        static_assert(Tile >= 4, "Only the first tile may read the incoming four-tap history");
         const int channel = blockIdx.x * blockDim.x + threadIdx.x;
-        if (channel >= channels) return;
+        if (channel >= channels) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+            if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+            return;
+        }
         const int batch = blockIdx.y / tiles, begin = (blockIdx.y % tiles) * Tile;
         const InputT *x = input + uint64_t(batch) * sequence * channels + channel;
         float *history = state + (uint64_t(batch) * channels + channel) * 4;
         const float *w = weight + uint64_t(channel) * 4;
         const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) {
+            cudaGridDependencySynchronize();
+            cudaTriggerProgrammaticLaunchCompletion();
+        }
+#endif
         float a = begin < 3 ? history[begin + 1] : Qwen4CudaToFloat(x[uint64_t(begin - 3) * channels]);
         float b = begin < 2 ? history[begin + 2] : Qwen4CudaToFloat(x[uint64_t(begin - 2) * channels]);
         float c = begin < 1 ? history[begin + 3] : Qwen4CudaToFloat(x[uint64_t(begin - 1) * channels]);
-        if (!begin) {
-#pragma unroll
-            for (int slot = 0; slot < 4; ++slot)
-                history[slot] = Qwen4CudaToFloat(x[uint64_t(sequence - 4 + slot) * channels]);
-        }
+        if (!begin) StoreConvHistory(x, history, sequence, channels, 4);
 #pragma unroll
         for (int offset = 0; offset < Tile; ++offset) {
             const int token = begin + offset;
@@ -1532,6 +1702,422 @@ namespace {
         }
     }
 
+    template<int Tile>
+    __global__ void CausalDepthwiseConv1DPrefillHalfVec4Kernel(
+            const half * __restrict__ input, const float * __restrict__ weight,
+            float * __restrict__ state, half * __restrict__ output,
+            int sequence, int channels, int tiles) {
+        static_assert(Tile >= 4, "Tile must cover 4-tap history");
+        const int vecIdx = blockIdx.x * blockDim.x + threadIdx.x;
+        const int chBase = vecIdx * 4;
+        if (chBase >= channels) return;
+        const int vecCols = channels >> 2;
+        const int batch = blockIdx.y / tiles;
+        const int begin = (blockIdx.y % tiles) * Tile;
+
+        const ushort4 *x4 = reinterpret_cast<const ushort4 *>(input + uint64_t(batch) * sequence * channels);
+        ushort4 *y4 = reinterpret_cast<ushort4 *>(output + uint64_t(batch) * sequence * channels);
+        float *histBase = state + (uint64_t(batch) * channels + chBase) * 4;
+        const float4 *w4 = reinterpret_cast<const float4 *>(weight + uint64_t(chBase) * 4);
+        const float4 wc0 = w4[0], wc1 = w4[1], wc2 = w4[2], wc3 = w4[3];
+
+        auto loadToken4 = [&](int tok) -> float4 {
+            const ushort4 u = x4[uint64_t(tok) * vecCols + vecIdx];
+            return make_float4(
+                __half2float(__ushort_as_half(u.x)),
+                __half2float(__ushort_as_half(u.y)),
+                __half2float(__ushort_as_half(u.z)),
+                __half2float(__ushort_as_half(u.w)));
+        };
+        auto loadHist = [&](int tap) -> float4 {
+            return make_float4(
+                histBase[0 * 4 + tap],
+                histBase[1 * 4 + tap],
+                histBase[2 * 4 + tap],
+                histBase[3 * 4 + tap]);
+        };
+
+        float4 a = (begin < 3) ? loadHist(begin + 1) : loadToken4(begin - 3);
+        float4 b = (begin < 2) ? loadHist(begin + 2) : loadToken4(begin - 2);
+        float4 c = (begin < 1) ? loadHist(begin + 3) : loadToken4(begin - 1);
+
+        if (begin == 0) {
+            const int take = min(sequence, 4);
+            float4 h[4];
+            for (int k = 0; k < 4; ++k) h[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (int i = 0; i < take; ++i) {
+                h[4 - take + i] = loadToken4(sequence - take + i);
+            }
+            if (take < 4) {
+                for (int i = 0; i < 4 - take; ++i) {
+                    h[i] = loadHist(i + take);
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                histBase[0 * 4 + i] = h[i].x;
+                histBase[1 * 4 + i] = h[i].y;
+                histBase[2 * 4 + i] = h[i].z;
+                histBase[3 * 4 + i] = h[i].w;
+            }
+        }
+
+        const int limit = min(Tile, sequence - begin);
+        #pragma unroll 4
+        for (int offset = 0; offset < limit; ++offset) {
+            const int tok = begin + offset;
+            const float4 d = loadToken4(tok);
+            const float v0 = fmaf(d.x, wc0.w, fmaf(c.x, wc0.z, fmaf(b.x, wc0.y, a.x * wc0.x)));
+            const float v1 = fmaf(d.y, wc1.w, fmaf(c.y, wc1.z, fmaf(b.y, wc1.y, a.y * wc1.x)));
+            const float v2 = fmaf(d.z, wc2.w, fmaf(c.z, wc2.z, fmaf(b.z, wc2.y, a.z * wc2.x)));
+            const float v3 = fmaf(d.w, wc3.w, fmaf(c.w, wc3.z, fmaf(b.w, wc3.y, a.w * wc3.x)));
+            y4[uint64_t(tok) * vecCols + vecIdx] = make_ushort4(
+                __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v0)),
+                __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v1)),
+                __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v2)),
+                __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v3)));
+            a = b; b = c; c = d;
+        }
+    }
+
+    static constexpr int kQwen4BatchGdnMaxReqs = 32;
+
+    struct Qwen4BatchConv1DSpec {
+        float *states[kQwen4BatchGdnMaxReqs];
+        half *captureOut[kQwen4BatchGdnMaxReqs];
+        int startRow[kQwen4BatchGdnMaxReqs];
+        int seqLen[kQwen4BatchGdnMaxReqs];
+        int count;
+    };
+
+    struct Qwen4BatchConv1DItem {
+        float *state;
+        half *captureOut;
+        int startRow;
+        int seqLen;
+    };
+
+    struct Qwen4BatchConv1DSpecVal {
+        Qwen4BatchConv1DSpec val;
+        __device__ __forceinline__ int Count() const { return val.count; }
+        __device__ __forceinline__ float *State(int i) const { return val.states[i]; }
+        __device__ __forceinline__ half *CaptureOut(int i) const { return val.captureOut[i]; }
+        __device__ __forceinline__ int StartRow(int i) const { return val.startRow[i]; }
+        __device__ __forceinline__ int SeqLen(int i) const { return val.seqLen[i]; }
+    };
+    struct Qwen4BatchConv1DSpecPtr {
+        const Qwen4BatchConv1DItem *items;
+        int count;
+        __device__ __forceinline__ int Count() const { return count; }
+        __device__ __forceinline__ float *State(int i) const { return items[i].state; }
+        __device__ __forceinline__ half *CaptureOut(int i) const { return items[i].captureOut; }
+        __device__ __forceinline__ int StartRow(int i) const { return items[i].startRow; }
+        __device__ __forceinline__ int SeqLen(int i) const { return items[i].seqLen; }
+    };
+
+    template <int Tile, bool PDL = false, class SpecArg = Qwen4BatchConv1DSpecVal>
+    __global__ void CausalDepthwiseConv1DPrefillBatchKernel(
+            const half * __restrict__ input, const float * __restrict__ weight,
+            SpecArg specArg, float * __restrict__ output,
+            int channels, int tiles) {
+        static_assert(Tile >= 4, "Only the first tile may read the incoming four-tap history");
+        const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+        const int req = blockIdx.y / tiles;
+        const int begin = (blockIdx.y % tiles) * Tile;
+        if (channel >= channels || req >= specArg.Count()) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+            if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+            return;
+        }
+        const int sequence = specArg.SeqLen(req);
+        if (begin >= sequence) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+            if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+            return;
+        }
+        const int rowBase = specArg.StartRow(req);
+        const half *x = input + uint64_t(rowBase) * channels + channel;
+        float *history = specArg.State(req) + uint64_t(channel) * 4;
+        half *capBase = specArg.CaptureOut(req);
+        half *cap = capBase ? (capBase + channel) : nullptr;
+        const float *w = weight + uint64_t(channel) * 4;
+        const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) {
+            cudaGridDependencySynchronize();
+            cudaTriggerProgrammaticLaunchCompletion();
+        }
+#endif
+        float a = begin < 3 ? history[begin + 1] : Qwen4CudaToFloat(x[uint64_t(begin - 3) * channels]);
+        float b = begin < 2 ? history[begin + 2] : Qwen4CudaToFloat(x[uint64_t(begin - 2) * channels]);
+        float c = begin < 1 ? history[begin + 3] : Qwen4CudaToFloat(x[uint64_t(begin - 1) * channels]);
+        if (!begin) StoreConvHistory(x, history, sequence, channels, 4);
+#pragma unroll
+        for (int offset = 0; offset < Tile; ++offset) {
+            const int token = begin + offset;
+            if (token >= sequence) break;
+            const half raw = x[uint64_t(token) * channels];
+            if (cap) cap[uint64_t(token) * channels] = raw;
+            const float d = Qwen4CudaToFloat(raw);
+            float value = fastllm::cuda_conv::Accumulate<half, false>(0.f, a, w0);
+            value = fastllm::cuda_conv::Accumulate<half, false>(value, b, w1);
+            value = fastllm::cuda_conv::Accumulate<half, false>(value, c, w2);
+            value = fastllm::cuda_conv::Accumulate<half, false>(value, d, w3);
+            const auto index = uint64_t(rowBase + token) * channels + channel;
+            output[index] = fastllm::cuda_conv::SiluPromoted(value);
+            a = b; b = c; c = d;
+        }
+    }
+
+    template <bool PDL = false, class SpecArg = Qwen4BatchConv1DSpecVal>
+    __global__ void CausalDepthwiseConv1DPrefillBatchSingleTileKernel(
+            const half * __restrict__ input, const float * __restrict__ weight,
+            SpecArg specArg, float * __restrict__ output, int channels) {
+        const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+        const int req = blockIdx.y;
+        if (channel >= channels || req >= specArg.Count()) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+            if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+            return;
+        }
+        const int sequence = specArg.SeqLen(req);
+        if (sequence <= 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+            if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+            return;
+        }
+        const int rowBase = specArg.StartRow(req);
+        const half *x = input + uint64_t(rowBase) * channels + channel;
+        float4 *history4 = reinterpret_cast<float4 *>(specArg.State(req)) + channel;
+        half *capBase = specArg.CaptureOut(req);
+        half *cap = capBase ? (capBase + channel) : nullptr;
+        const float4 wv = reinterpret_cast<const float4 *>(weight)[channel];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) {
+            cudaGridDependencySynchronize();
+            cudaTriggerProgrammaticLaunchCompletion();
+        }
+#endif
+        const float4 hv = *history4;
+        float s0 = hv.x, s1 = hv.y, s2 = hv.z, s3 = hv.w;
+        float *outBase = output + uint64_t(rowBase) * channels + channel;
+        for (int token = 0; token < sequence; ++token) {
+            const half raw = x[uint64_t(token) * channels];
+            if (cap) cap[uint64_t(token) * channels] = raw;
+            const float d = Qwen4CudaToFloat(raw);
+            float value = fastllm::cuda_conv::Accumulate<half, false>(0.f, s1, wv.x);
+            value = fastllm::cuda_conv::Accumulate<half, false>(value, s2, wv.y);
+            value = fastllm::cuda_conv::Accumulate<half, false>(value, s3, wv.z);
+            value = fastllm::cuda_conv::Accumulate<half, false>(value, d, wv.w);
+            outBase[uint64_t(token) * channels] = fastllm::cuda_conv::SiluPromoted(value);
+            s0 = s1; s1 = s2; s2 = s3; s3 = d;
+        }
+        *history4 = make_float4(s0, s1, s2, s3);
+    }
+
+    struct Qwen4BatchGdnSeqSpec {
+        const float *states[kQwen4BatchGdnMaxReqs];
+        float *nextStates[kQwen4BatchGdnMaxReqs];
+        float *updates[kQwen4BatchGdnMaxReqs];
+        void *alphaCap[kQwen4BatchGdnMaxReqs];
+        void *betaCap[kQwen4BatchGdnMaxReqs];
+        int startRow[kQwen4BatchGdnMaxReqs];
+        int seqLen[kQwen4BatchGdnMaxReqs];
+        int count;
+    };
+
+    struct Qwen4BatchGdnSeqItem {
+        const float *state;
+        float *nextState;
+        float *updates;
+        void *alphaCap;
+        void *betaCap;
+        int startRow;
+        int seqLen;
+    };
+
+    struct Qwen4BatchGdnSeqSpecVal {
+        Qwen4BatchGdnSeqSpec val;
+        __device__ __forceinline__ int Count() const { return val.count; }
+        __device__ __forceinline__ const float *State(int i) const { return val.states[i]; }
+        __device__ __forceinline__ float *NextState(int i) const { return val.nextStates[i]; }
+        __device__ __forceinline__ float *Updates(int i) const { return val.updates[i]; }
+        __device__ __forceinline__ void *AlphaCap(int i) const { return val.alphaCap[i]; }
+        __device__ __forceinline__ void *BetaCap(int i) const { return val.betaCap[i]; }
+        __device__ __forceinline__ int StartRow(int i) const { return val.startRow[i]; }
+        __device__ __forceinline__ int SeqLen(int i) const { return val.seqLen[i]; }
+    };
+    struct Qwen4BatchGdnSeqSpecPtr {
+        const Qwen4BatchGdnSeqItem *items;
+        int count;
+        __device__ __forceinline__ int Count() const { return count; }
+        __device__ __forceinline__ const float *State(int i) const { return items[i].state; }
+        __device__ __forceinline__ float *NextState(int i) const { return items[i].nextState; }
+        __device__ __forceinline__ float *Updates(int i) const { return items[i].updates; }
+        __device__ __forceinline__ void *AlphaCap(int i) const { return items[i].alphaCap; }
+        __device__ __forceinline__ void *BetaCap(int i) const { return items[i].betaCap; }
+        __device__ __forceinline__ int StartRow(int i) const { return items[i].startRow; }
+        __device__ __forceinline__ int SeqLen(int i) const { return items[i].seqLen; }
+    };
+
+    template <typename T, int VTILE = 16, int KGROUPS = 8, bool PDL = false, class SpecArg = Qwen4BatchGdnSeqSpecVal>
+    __global__ __launch_bounds__(VTILE * KGROUPS)
+    void Qwen4GatedDeltaRuleSequenceRegBatchKernel(
+            const float * __restrict__ qkv, const T * __restrict__ alpha, const T * __restrict__ beta,
+            const float * __restrict__ aLog, const float * __restrict__ dtBias,
+            SpecArg specArg, float * __restrict__ output,
+            int keyHeads, int valueHeads, float recurrentEps, float inverseHead) {
+        constexpr int KEY_DIM = 128;
+        constexpr int VALUE_DIM = 128;
+        constexpr int KPER = KEY_DIM / KGROUPS;
+        constexpr int TILES = VALUE_DIM / VTILE;
+        static_assert(VTILE * KGROUPS == 128, "RegBatchKernel requires 128 threads per CTA");
+
+        const int req = blockIdx.y;
+        if (req >= specArg.Count()) return;
+        const int valueHead = blockIdx.x / TILES;
+        const int tile = blockIdx.x - valueHead * TILES;
+        const int repeat = valueHeads / keyHeads;
+        const int keyHead = valueHead / repeat;
+        const int qkvChannels = (2 * keyHeads + valueHeads) * KEY_DIM;
+        const int tx = threadIdx.x;
+        const int ty = threadIdx.y;
+        const int tid = ty * VTILE + tx;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int valueChannel = tile * VTILE + tx;
+        const int kBase = ty * KPER;
+
+        const float *headState = specArg.State(req) + (uint64_t)valueHead * KEY_DIM * VALUE_DIM;
+        float *headNextState = specArg.NextState(req) + (uint64_t)valueHead * KEY_DIM * VALUE_DIM;
+        float *reqUpdates = specArg.Updates(req);
+        T *reqAlphaCap = static_cast<T *>(specArg.AlphaCap(req));
+        T *reqBetaCap = static_cast<T *>(specArg.BetaCap(req));
+        const int rowBase = specArg.StartRow(req);
+        const int sequence = specArg.SeqLen(req);
+
+        float s[KPER];
+#pragma unroll
+        for (int r = 0; r < KPER; ++r) {
+            s[r] = headState[(uint64_t)(kBase + r) * VALUE_DIM + valueChannel];
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaGridDependencySynchronize();
+#endif
+
+        __shared__ float queryNorm[KEY_DIM];
+        __shared__ float keyNorm[KEY_DIM];
+        __shared__ float warpQ[4];
+        __shared__ float warpK[4];
+        __shared__ float gateValues[2];
+        __shared__ float red1[KGROUPS][VTILE];
+        __shared__ float red2[KGROUPS][VTILE];
+
+        const float aLogNegExp = -expf((double)aLog[valueHead]);
+        const float dtBiasVal = dtBias[valueHead];
+
+        for (int token = 0; token < sequence; ++token) {
+            const uint64_t row = (uint64_t)(rowBase + token);
+            const uint64_t qkvBase = row * qkvChannels;
+            const float *queryRaw = qkv + qkvBase + keyHead * KEY_DIM;
+            const float *keyRaw = qkv + qkvBase + (keyHeads + keyHead) * KEY_DIM;
+            const float *value = qkv + qkvBase + (2 * keyHeads + valueHead) * KEY_DIM;
+
+            const float qr = queryRaw[tid];
+            const float kr = keyRaw[tid];
+            float qs = qr * qr;
+            float ks = kr * kr;
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                qs += __shfl_down_sync(0xffffffffu, qs, offset);
+                ks += __shfl_down_sync(0xffffffffu, ks, offset);
+            }
+            if (lane == 0) {
+                warpQ[warp] = qs;
+                warpK[warp] = ks;
+            }
+            if (tid == 0) {
+                const uint64_t gateIndex = row * valueHeads + valueHead;
+                const T rawA = alpha[gateIndex];
+                const T rawB = beta[gateIndex];
+                if (tile == 0) {
+                    if (reqAlphaCap) reqAlphaCap[(uint64_t)token * valueHeads + valueHead] = rawA;
+                    if (reqBetaCap) reqBetaCap[(uint64_t)token * valueHeads + valueHead] = rawB;
+                }
+                const float biasedAlpha = Qwen4CudaToFloat(rawA) + dtBiasVal;
+                const float softplus = biasedAlpha > 20.0f ? biasedAlpha : log1p(expf(biasedAlpha));
+                const float betaValue = Qwen4CudaToFloat(rawB);
+                gateValues[0] = 1.0f / (1.0f + expf(-betaValue));
+                gateValues[1] = expf(aLogNegExp * softplus);
+            }
+            __syncthreads();
+
+            const float qScale = rsqrtf((warpQ[0] + warpQ[1] + warpQ[2] + warpQ[3]) / KEY_DIM + recurrentEps);
+            const float kScale = rsqrtf((warpK[0] + warpK[1] + warpK[2] + warpK[3]) / KEY_DIM + recurrentEps);
+            const float qn = (qr * qScale * inverseHead) * inverseHead;
+            const float kn = kr * kScale * inverseHead;
+            queryNorm[tid] = qn;
+            keyNorm[tid] = kn;
+            __syncthreads();
+
+            const float bVal = gateValues[0];
+            const float gVal = gateValues[1];
+            float partMem = 0.0f;
+#pragma unroll
+            for (int r = 0; r < KPER; ++r) {
+                s[r] *= gVal;
+                partMem += s[r] * keyNorm[kBase + r];
+            }
+            red1[ty][tx] = partMem;
+            __syncthreads();
+
+            float memory = 0.0f;
+#pragma unroll
+            for (int g = 0; g < KGROUPS; ++g) {
+                memory += red1[g][tx];
+            }
+            const float delta = (value[valueChannel] - memory) * bVal;
+
+            if (reqUpdates) {
+                float *record = reqUpdates + ((uint64_t)token * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
+                if (ty == 0) record[KEY_DIM + valueChannel] = delta;
+                if (tile == 0) {
+                    record[tid] = kn;
+                    if (tid == 0) record[KEY_DIM + VALUE_DIM] = gVal;
+                }
+            }
+
+            float partCore = 0.0f;
+#pragma unroll
+            for (int r = 0; r < KPER; ++r) {
+                s[r] += keyNorm[kBase + r] * delta;
+                partCore += s[r] * queryNorm[kBase + r];
+            }
+            red2[ty][tx] = partCore;
+            __syncthreads();
+            if (ty == 0) {
+                float core = 0.0f;
+#pragma unroll
+                for (int g = 0; g < KGROUPS; ++g) {
+                    core += red2[g][tx];
+                }
+                output[(row * valueHeads + valueHead) * VALUE_DIM + valueChannel] = core;
+            }
+        }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#pragma unroll
+        for (int r = 0; r < KPER; ++r) {
+            headNextState[(uint64_t)(kBase + r) * VALUE_DIM + valueChannel] = s[r];
+        }
+    }
+
     template <typename T>
     __global__ void CausalDepthwiseConv1DPrefillStateKernel(
             const T *input, float *state, int total, int sequence,
@@ -1542,24 +2128,8 @@ namespace {
         }
         const int batch = item / channels;
         const int channel = item % channels;
-        float *stateRow = state + (uint64_t)item * kernel;
-        if (sequence >= kernel) {
-            for (int slot = 0; slot < kernel; slot++) {
-                stateRow[slot] = Qwen4CudaToFloat(input[
-                    ((uint64_t)batch * sequence + sequence - kernel + slot) *
-                        channels + channel]);
-            }
-        } else {
-            for (int slot = 0; slot < kernel - sequence; slot++) {
-                stateRow[slot] = stateRow[slot + sequence];
-            }
-            for (int token = 0; token < sequence; token++) {
-                stateRow[kernel - sequence + token] =
-                    Qwen4CudaToFloat(input[
-                        ((uint64_t)batch * sequence + token) * channels +
-                            channel]);
-            }
-        }
+        StoreConvHistory(input + uint64_t(batch) * sequence * channels + channel,
+                         state + uint64_t(item) * kernel, sequence, channels, kernel);
     }
 
     template <typename InputT, typename OutputT>
@@ -1570,14 +2140,53 @@ namespace {
             int stateItems, int stateBlocks,
             int sequence, int channels, int kernel, bool silu) {
         constexpr int threads = 256;
-        constexpr int tile = 8;
+        // Short sequences need more independent channel blocks to fill the GPU.
+        // Longer inputs already expose parallelism across time tiles.
+        const bool shortSequence = sequence < 64;
+        const int tile = shortSequence ? 4 : 8;
         const int tiles = (sequence - 1) / tile + 1;
-        if (kernel == 4 && silu && sequence >= 64 && input.cudaData != output.cudaData &&
+        if (kernel == 4 && silu && input.cudaData != output.cudaData &&
             uint64_t(input.dims[0]) * tiles <= 65535) {
-            CausalDepthwiseConv1DPrefillTileKernel<InputT, OutputT, tile><<<
-                dim3((channels + threads - 1) / threads, input.dims[0] * tiles), threads, 0, cudaStreamPerThread>>>(
-                    (const InputT *)input.cudaData, (const float *)weight.cudaData,
-                    (float *)state.cudaData, (OutputT *)output.cudaData, sequence, channels, tiles);
+            const int block = shortSequence ? 32 : threads;
+            const dim3 grid((channels - 1) / block + 1, input.dims[0] * tiles);
+            const auto *x = static_cast<const InputT *>(input.cudaData);
+            const auto *w = static_cast<const float *>(weight.cudaData);
+            auto *history = static_cast<float *>(state.cudaData);
+            auto *y = static_cast<OutputT *>(output.cudaData);
+            if (shortSequence) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+                if (sequence <= 16 && FastllmCudaRuntimeArch() >= 90) {
+                    cudaLaunchAttribute attr{};
+                    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                    attr.val.programmaticStreamSerializationAllowed = 1;
+                    cudaLaunchConfig_t cfg{};
+                    cfg.gridDim = grid; cfg.blockDim = dim3(block); cfg.dynamicSmemBytes = 0;
+                    cfg.stream = cudaStreamPerThread; cfg.attrs = &attr; cfg.numAttrs = 1;
+                    if (cudaLaunchKernelEx(&cfg, CausalDepthwiseConv1DPrefillTileKernel<InputT, OutputT, 4, true>,
+                            x, w, history, y, sequence, channels, tiles) == cudaSuccess) return;
+                }
+#endif
+                CausalDepthwiseConv1DPrefillTileKernel<InputT, OutputT, 4, false>
+                    <<<grid, block, 0, cudaStreamPerThread>>>(x, w, history, y, sequence, channels, tiles);
+            } else {
+                if constexpr (std::is_same_v<InputT, half> && std::is_same_v<OutputT, half>) {
+                    if ((channels & 3) == 0 &&
+                        ((uintptr_t(x) | uintptr_t(y)) & 7u) == 0u &&
+                        (uintptr_t(w) & 15u) == 0u) {
+                        constexpr int vecTile = 32;
+                        const int vecTiles = (sequence + vecTile - 1) / vecTile;
+                        if (uint64_t(input.dims[0]) * vecTiles <= 65535) {
+                            const int vecCols = channels >> 2;
+                            const dim3 vgrid((vecCols + threads - 1) / threads, input.dims[0] * vecTiles);
+                            CausalDepthwiseConv1DPrefillHalfVec4Kernel<vecTile>
+                                <<<vgrid, threads, 0, cudaStreamPerThread>>>(x, w, history, y, sequence, channels, vecTiles);
+                            return;
+                        }
+                    }
+                }
+                CausalDepthwiseConv1DPrefillTileKernel<InputT, OutputT, 8>
+                    <<<grid, block, 0, cudaStreamPerThread>>>(x, w, history, y, sequence, channels, tiles);
+            }
             return;
         }
         CausalDepthwiseConv1DPrefillKernel<InputT, OutputT><<<
@@ -2007,6 +2616,158 @@ namespace {
         }
     }
 
+    // Register-resident multi-warp GDN sequence recurrence (SM80+ general path).
+    // Grid: batch * valueHeads * (VALUE_DIM / VTILE) CTAs; Block: dim3(VTILE, KGROUPS) = 128 threads.
+    // Keeps each (key, value) state tile in per-thread registers across all sequence tokens,
+    // eliminating the 16KB shared-memory state tile and exposing 8x more warps per head.
+    template <typename T, bool OUT_OF_PLACE_STATE, bool CAPTURE_UPDATES = false,
+              int VTILE = 16, int KGROUPS = 8, bool PDL = false>
+    __global__ __launch_bounds__(VTILE * KGROUPS)
+    void Qwen4GatedDeltaRuleSequenceRegKernel(
+            const float * __restrict__ qkv, const T * __restrict__ alpha, const T * __restrict__ beta,
+            const float * __restrict__ aLog, const float * __restrict__ dtBias,
+            float * __restrict__ state, float * __restrict__ stateOutput, float * __restrict__ output,
+            int keyHeads, int valueHeads, int sequence, float recurrentEps, float inverseHead,
+            bool betaIsProbability = false, float * __restrict__ updates = nullptr) {
+        constexpr int KEY_DIM = 128;
+        constexpr int VALUE_DIM = 128;
+        constexpr int KPER = KEY_DIM / KGROUPS;
+        constexpr int TILES = VALUE_DIM / VTILE;
+        static_assert(VTILE * KGROUPS == 128, "RegKernel requires 128 threads per CTA");
+
+        const int item = blockIdx.x / TILES;
+        const int tile = blockIdx.x - item * TILES;
+        const int batchIndex = item / valueHeads;
+        const int valueHead = item - batchIndex * valueHeads;
+        const int repeat = valueHeads / keyHeads;
+        const int keyHead = valueHead / repeat;
+        const int qkvChannels = (2 * keyHeads + valueHeads) * KEY_DIM;
+        const int tx = threadIdx.x;
+        const int ty = threadIdx.y;
+        const int tid = ty * VTILE + tx;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int valueChannel = tile * VTILE + tx;
+        const int kBase = ty * KPER;
+
+        float *headState = state + (uint64_t)item * KEY_DIM * VALUE_DIM;
+        float *headNextState = headState;
+        if constexpr (OUT_OF_PLACE_STATE) {
+            headNextState = stateOutput + (uint64_t)item * KEY_DIM * VALUE_DIM;
+        }
+
+        float s[KPER];
+#pragma unroll
+        for (int r = 0; r < KPER; ++r) {
+            s[r] = headState[(uint64_t)(kBase + r) * VALUE_DIM + valueChannel];
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaGridDependencySynchronize();
+#endif
+
+        __shared__ float queryNorm[KEY_DIM];
+        __shared__ float keyNorm[KEY_DIM];
+        __shared__ float warpQ[4];
+        __shared__ float warpK[4];
+        __shared__ float gateValues[2];
+        __shared__ float red1[KGROUPS][VTILE];
+        __shared__ float red2[KGROUPS][VTILE];
+
+        const float aLogNegExp = -expf((double)aLog[valueHead]);
+        const float dtBiasVal = dtBias[valueHead];
+
+        for (int token = 0; token < sequence; ++token) {
+            const uint64_t row = (uint64_t)batchIndex * sequence + token;
+            const uint64_t qkvBase = row * qkvChannels;
+            const float *queryRaw = qkv + qkvBase + keyHead * KEY_DIM;
+            const float *keyRaw = qkv + qkvBase + (keyHeads + keyHead) * KEY_DIM;
+            const float *value = qkv + qkvBase + (2 * keyHeads + valueHead) * KEY_DIM;
+
+            const float qr = queryRaw[tid];
+            const float kr = keyRaw[tid];
+            float qs = qr * qr;
+            float ks = kr * kr;
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                qs += __shfl_down_sync(0xffffffffu, qs, offset);
+                ks += __shfl_down_sync(0xffffffffu, ks, offset);
+            }
+            if (lane == 0) {
+                warpQ[warp] = qs;
+                warpK[warp] = ks;
+            }
+            if (tid == 0) {
+                const uint64_t gateIndex = row * valueHeads + valueHead;
+                const float biasedAlpha = Qwen4CudaToFloat(alpha[gateIndex]) + dtBiasVal;
+                const float softplus = biasedAlpha > 20.0f ? biasedAlpha : log1p(expf(biasedAlpha));
+                const float betaValue = Qwen4CudaToFloat(beta[gateIndex]);
+                gateValues[0] = betaIsProbability ? betaValue : 1.0 / (1.0 + expf(-betaValue));
+                gateValues[1] = expf(aLogNegExp * softplus);
+            }
+            __syncthreads();
+
+            const float qScale = rsqrtf((warpQ[0] + warpQ[1] + warpQ[2] + warpQ[3]) / KEY_DIM + recurrentEps);
+            const float kScale = rsqrtf((warpK[0] + warpK[1] + warpK[2] + warpK[3]) / KEY_DIM + recurrentEps);
+            const float qn = (qr * qScale * inverseHead) * inverseHead;
+            const float kn = kr * kScale * inverseHead;
+            queryNorm[tid] = qn;
+            keyNorm[tid] = kn;
+            __syncthreads();
+
+            const float bVal = gateValues[0];
+            const float gVal = gateValues[1];
+            float partMem = 0.0f;
+#pragma unroll
+            for (int r = 0; r < KPER; ++r) {
+                s[r] *= gVal;
+                partMem += s[r] * keyNorm[kBase + r];
+            }
+            red1[ty][tx] = partMem;
+            __syncthreads();
+
+            float memory = 0.0f;
+#pragma unroll
+            for (int g = 0; g < KGROUPS; ++g) {
+                memory += red1[g][tx];
+            }
+            const float delta = (value[valueChannel] - memory) * bVal;
+
+            if constexpr (CAPTURE_UPDATES) {
+                float *record = updates + (row * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
+                if (ty == 0) record[KEY_DIM + valueChannel] = delta;
+                if (tile == 0) {
+                    record[tid] = kn;
+                    if (tid == 0) record[KEY_DIM + VALUE_DIM] = gVal;
+                }
+            }
+
+            float partCore = 0.0f;
+#pragma unroll
+            for (int r = 0; r < KPER; ++r) {
+                s[r] += keyNorm[kBase + r] * delta;
+                partCore += s[r] * queryNorm[kBase + r];
+            }
+            red2[ty][tx] = partCore;
+            __syncthreads();
+            if (ty == 0) {
+                float core = 0.0f;
+#pragma unroll
+                for (int g = 0; g < KGROUPS; ++g) {
+                    core += red2[g][tx];
+                }
+                output[(row * valueHeads + valueHead) * VALUE_DIM + valueChannel] = core;
+            }
+        }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#pragma unroll
+        for (int r = 0; r < KPER; ++r) {
+            headNextState[(uint64_t)(kBase + r) * VALUE_DIM + valueChannel] = s[r];
+        }
+    }
+
     __device__ __forceinline__ half2 Qwen4GdnRoundedPair(const half *input) {
         return *reinterpret_cast<const half2 *>(input);
     }
@@ -2091,10 +2852,14 @@ namespace {
         Qwen4GdnNormGate(core + source * 128, weight, gate + dest, output + dest, eps);
     }
 
+    template <bool PDL = false>
     __global__ __launch_bounds__(32) void Qwen4GdnOutputGateExactKernel(
             const float *input, const float *weight, const half *gate,
             half *output, float eps) {
         const uint64_t offset = (uint64_t)blockIdx.x * 128;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaGridDependencySynchronize();
+#endif
         Qwen4GdnOutputGateExactDevice(input + offset, weight, gate + offset,
                                     output + offset, eps);
     }
@@ -2309,9 +3074,32 @@ namespace {
         }
     }
 
+    struct Qwen4IndexPages {
+        const int *table = nullptr;
+        int rowsPerPage = 0;
+
+        __device__ __forceinline__ int Row(int logical) const {
+            return table ? table[logical / rowsPerPage] * rowsPerPage + logical % rowsPerPage : logical;
+        }
+    };
+
+    static bool Qwen4HasIndexPages(const fastllm::Data &index) {
+        return index.isFake && !index.isPagedKVCache && index.pagedKVCacheData && index.pagedKVCacheData->auxiliaryPages;
+    }
+
+    static Qwen4IndexPages Qwen4IndexMapping(const fastllm::Data &index) {
+        if (!Qwen4HasIndexPages(index)) return {};
+        return {(const int*)index.cudaData, index.pageLen};
+    }
+
+    static float *Qwen4IndexPayload(const fastllm::Data &index) {
+        return static_cast<float*>(Qwen4HasIndexPages(index)
+            ? index.pagedKVCacheData->auxiliaryPages->cudaData : index.cudaData);
+    }
+
     template <typename T>
     __global__ void Qwen4QSAScoreKernel(
-            const T *query, const float *compressedKeys, float *scores,
+            const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int rows, int blocks, int heads, int headDim,
             float inverseSqrt, int queryStart, int compressRatio,
             const int32_t *decodeMeta) {
@@ -2337,7 +3125,7 @@ namespace {
                 continue;
             }
             const float *blockKey = compressedKeys +
-                                    (uint64_t)block * headDim;
+                                    (uint64_t)pages.Row(block) * headDim;
             float dot = 0.0f;
             if (lane < heads) {
                 const T *headQuery = query +
@@ -2362,7 +3150,7 @@ namespace {
 
     template <typename T>
     __global__ void Qwen4QSAScoreSerialKernel(
-            const T *query, const float *compressedKeys, float *scores,
+            const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int rows, int blocks, int heads, int headDim,
             float inverseSqrt, int queryStart, int compressRatio,
             const int32_t *decodeMeta) {
@@ -2384,7 +3172,7 @@ namespace {
                 continue;
             }
             const float *blockKey = compressedKeys +
-                                    (uint64_t)block * headDim;
+                                    (uint64_t)pages.Row(block) * headDim;
             float score = 0.0f;
             for (int head = 0; head < heads; head++) {
                 const T *headQuery = query +
@@ -2405,7 +3193,7 @@ namespace {
 
     template <typename T>
     __global__ void Qwen4QSAScoreFourHeadKernel(
-            const T *query, const float *compressedKeys, float *scores,
+            const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int rows, int blocks, int heads, int headDim,
             float inverseSqrt, int queryStart, int compressRatio,
             const int32_t *decodeMeta) {
@@ -2432,7 +3220,7 @@ namespace {
                 continue;
             }
             const float *blockKey = compressedKeys +
-                                    (uint64_t)block * headDim;
+                                    (uint64_t)pages.Row(block) * headDim;
             float dot = 0.0f;
             if (lane < heads) {
                 const T *headQuery = query +
@@ -2466,7 +3254,7 @@ namespace {
     // including exact score ties, while avoiding strided global loads.
     template <typename T>
     __global__ void Qwen4QSAScoreDecodeKernel(
-            const T *query, const float *compressedKeys, float *scores,
+            const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int blocks, float inverseSqrt, int queryStart, int compressRatio,
             const int32_t *decodeMeta) {
         constexpr int tileKeys = 32, heads = 4, dim = 128;
@@ -2482,7 +3270,7 @@ namespace {
         for (int i = threadIdx.x; i < tileKeys * dim; i += tileKeys * heads) {
             const int key = i / dim, column = i % dim;
             keys[column][key] = firstKey + key < valid
-                ? compressedKeys[(uint64_t)(firstKey + key) * dim + column] : 0.0f;
+                ? compressedKeys[(uint64_t)pages.Row(firstKey + key) * dim + column] : 0.0f;
         }
         #pragma unroll
         for (int i = threadIdx.x; i < heads * dim; i += tileKeys * heads)
@@ -2506,7 +3294,7 @@ namespace {
     // FP32 operand from registers while preserving the reference FMA and head order.
     template <typename T>
     __global__ void Qwen4QSAScorePrefillKernel(
-            const T *query, const float *compressedKeys, float *scores,
+            const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int rows, int blocks, int queryStart, int compressRatio) {
         constexpr int tileRows = 8, tileKeys = 128, heads = 4, dim = 128, depth = 16;
         constexpr int rowsPerThread = 2, keysPerThread = 4;
@@ -2522,7 +3310,7 @@ namespace {
             for (int i = threadIdx.x; i < tileKeys * depth; i += blockDim.x) {
                 const int key = i / depth, c = i % depth;
                 keys[c][key] = firstKey + key < blocks
-                    ? compressedKeys[uint64_t(firstKey + key) * dim + d + c] : 0.f;
+                    ? compressedKeys[uint64_t(pages.Row(firstKey + key)) * dim + d + c] : 0.f;
             }
             for (int i = threadIdx.x; i < tileRows * heads * depth; i += blockDim.x) {
                 const int q = i / depth, c = i % depth;
@@ -2604,6 +3392,7 @@ namespace {
         __shared__ uint32_t histogram[warps][256];
         __shared__ uint32_t prefix;
         __shared__ uint32_t remaining;
+        __shared__ uint32_t foundUnique;
         __shared__ typename cub::BlockScan<uint32_t, threads>::TempStorage scan;
         __shared__ uint32_t warpHigher[warps];
         __shared__ uint32_t warpEqual[warps];
@@ -2612,6 +3401,7 @@ namespace {
         if (threadIdx.x == 0) {
             prefix = 0;
             remaining = selectedK;
+            foundUnique = 0;
         }
         __syncthreads();
         // Expanding all radix passes also keeps their derived keys live and
@@ -2653,8 +3443,26 @@ namespace {
                 higher + count >= currentRemaining) {
                 prefix = currentPrefix | ((uint32_t)bucket << shift);
                 remaining = currentRemaining - higher;
+                if (count == 1 && round < 3) foundUnique = 1;
             }
             __syncthreads();
+            if (foundUnique) {
+                const uint32_t nextMask = ~0u << shift;
+                const uint32_t target = prefix;
+                __syncthreads(); // All warps read the same prefix before publishing the full key.
+#pragma unroll
+                for (int item = 0; item < items; item++) {
+                    const int block = begin + item * 32;
+                    if (block < rowBlocks) {
+                        const uint32_t ordered = keyAt(item);
+                        if ((ordered & nextMask) == target) {
+                            prefix = ordered;
+                        }
+                    }
+                }
+                __syncthreads();
+                break;
+            }
         }
 
         const uint32_t pivot = prefix;
@@ -2831,8 +3639,8 @@ namespace {
             const int head = item / ((uint64_t)width * headDim);
             const int sourceToken = indices[selected];
             if (sourceToken >= 0 && sourceToken < keyLength) {
-                compactKey[item] = address.Read(false, key, head, sourceToken, keyHeadStride)[column];
-                compactValue[item] = address.Read(true, value, head, sourceToken, valueHeadStride)[column];
+                compactKey[item] = address.Load(false, key, head, sourceToken, keyHeadStride, column);
+                compactValue[item] = address.Load(true, value, head, sourceToken, valueHeadStride, column);
             } else {
                 compactKey[item] = Qwen4CudaFromFloat<T>(0.0f);
                 compactValue[item] = Qwen4CudaFromFloat<T>(0.0f);
@@ -2859,7 +3667,7 @@ namespace {
 
     __global__ void Qwen4QSACommitGraphKernel(
             const float *compressedKey, const int32_t *decodeMeta,
-            float *compressedKeys, int headDim, int compressRatio,
+            float *compressedKeys, Qwen4IndexPages pages, int headDim, int compressRatio,
             int tokenOffset, int compressedCapacity, const int32_t *validRows) {
         if (validRows && tokenOffset >= *validRows) return;
         const int keyLength = decodeMeta[0] + tokenOffset + 1;
@@ -2872,7 +3680,7 @@ namespace {
         }
         for (int column = threadIdx.x; column < headDim;
              column += blockDim.x) {
-            compressedKeys[(uint64_t)block * headDim + column] =
+            compressedKeys[(uint64_t)pages.Row(block) * headDim + column] =
                 compressedKey[column];
         }
     }
@@ -2888,11 +3696,16 @@ namespace {
             const int32_t *decodeMeta, int previousLength,
             float *tailKeys,
             float *tailPositions, float *compressedKeys,
-            int compressedCapacity, int sequence, float eps, const int32_t *validRows) {
+            int compressedCapacity, int sequence, float eps, const int32_t *validRows,
+            Qwen4IndexPages pages = {}, int positionStride = 0, int axes = 1,
+            int sectionH = 0, int sectionW = 0) {
         if constexpr (FullGroups) {
-            rawKeys += uint64_t(blockIdx.x) * 4 * 128;
-            positions += blockIdx.x * 4;
-            compressedKeys += uint64_t(blockIdx.x) * 128;
+            if (blockIdx.x) {
+                const int offset = int(blockIdx.x) * 4 - previousLength % 4;
+                rawKeys += uint64_t(offset) * 128;
+                positions += offset;
+                previousLength += offset;
+            }
         }
         if (validRows) sequence = min(sequence, *validRows);
         constexpr int kSequence = 4;
@@ -2911,7 +3724,7 @@ namespace {
         __shared__ __align__(16) float normalized[kHeadDim];
         __shared__ float warpSums[2];
         __shared__ float scale;
-        __shared__ int ropeIndex;
+        __shared__ int ropeIndex[3];
         __shared__ int commitBlock;
 
         if (oldTail + sequence >= kSequence) {
@@ -2934,9 +3747,8 @@ namespace {
                 averaged[column] = pooled * (1.0f / (float)kSequence);
             }
             if (tid == 0) {
-                const float firstPosition = oldTail > 0
-                    ? tailPositions[0] : positions[0];
-                ropeIndex = (int)firstPosition;
+                for (int axis = 0; axis < axes; ++axis)
+                    ropeIndex[axis] = int(oldTail ? tailPositions[axis] : positions[axis * positionStride]);
                 commitBlock =
                     (baseLength + commitToken + 1) / kSequence - 1;
             }
@@ -2987,11 +3799,13 @@ namespace {
             }
             __syncthreads();
 
-            const int block = commitBlock;
-            if (block >= 0 && block < compressedCapacity) {
+            if (commitBlock >= 0 && commitBlock < compressedCapacity) {
+                const int block = pages.Row(commitBlock);
                 if (tid < kRotaryPart / 2) {
                     const float angle = FastllmPreciseRopeAngle(
-                        (float)ropeIndex, tid, kRotaryPart, ropeTheta);
+                        (float)ropeIndex[axes == 3 && tid % 3 == 1 && tid < 3 * sectionH ? 1 :
+                                            axes == 3 && tid % 3 == 2 && tid < 3 * sectionW ? 2 : 0],
+                        tid, kRotaryPart, ropeTheta);
                     const float currentSin = sinf(angle);
                     const float currentCos = cosf(angle);
                     const float low = normalized[tid];
@@ -3300,8 +4114,8 @@ namespace {
                 ? decodeMeta[0] + rowStart + row + 1 : keyLength;
             const bool valid = sourceToken >= 0 && sourceToken < rowLength;
             if (valid) {
-                compactKey[item] = address.Read(false, key, head, sourceToken, keyHeadStride)[column];
-                compactValue[item] = address.Read(true, value, head, sourceToken, valueHeadStride)[column];
+                compactKey[item] = address.Load(false, key, head, sourceToken, keyHeadStride, column);
+                compactValue[item] = address.Load(true, value, head, sourceToken, valueHeadStride, column);
             } else {
                 compactKey[item] = Qwen4CudaFromFloat<T>(0.0f);
                 compactValue[item] = Qwen4CudaFromFloat<T>(0.0f);
@@ -3345,10 +4159,9 @@ namespace {
             uint4 valueVector = make_uint4(0, 0, 0, 0);
             if (valid) {
                 const int column = vectorColumn * valuesPerVector;
-                keyVector = *reinterpret_cast<const uint4 *>(
-                    address.Read(false, key, head, sourceToken, keyHeadStride) + column);
-                if (COPY_VALUE) valueVector = *reinterpret_cast<const uint4 *>(
-                    address.Read(true, value, head, sourceToken, valueHeadStride) + column);
+                keyVector = address.LoadHalf8(false, key, head, sourceToken, keyHeadStride, column);
+                if (COPY_VALUE)
+                    valueVector = address.LoadHalf8(true, value, head, sourceToken, valueHeadStride, column);
             }
             reinterpret_cast<uint4 *>(compactKey)[item] = keyVector;
             if (COPY_VALUE) reinterpret_cast<uint4 *>(compactValue)[item] = valueVector;
@@ -4020,7 +4833,46 @@ bool FastllmCudaQwen4HyperCombineRMSNorm(
         : (int)normalizedStorage->dataType;
     if (hyperInput.dataType == fastllm::DataType::FLOAT32) {
         auto launch = [&](auto tiles) {
-            Qwen4HyperCombineRMSNormKernel<float, threads, decltype(tiles)::value><<<
+            constexpr int TILES = decltype(tiles)::value;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+            if constexpr (TILES > 0) {
+                if (rows >= 1 && rows <= 8 && FastllmCudaRuntimeArch() >= 90) {
+                    static thread_local int prevDev = -1;
+                    static thread_local bool pdlOk = false;
+                    const int dev = FastllmCudaGetDevice();
+                    if (dev != prevDev) {
+                        cudaFuncAttributes attr{};
+                        auto rc = cudaFuncGetAttributes(&attr, Qwen4HyperCombineRMSNormKernel<float, threads, TILES, true>);
+                        pdlOk = (rc == cudaSuccess && attr.binaryVersion >= 90 && attr.ptxVersion >= 90);
+                        if (rc != cudaSuccess) cudaGetLastError();
+                        prevDev = dev;
+                    }
+                    if (pdlOk) {
+                        cudaLaunchAttribute attr{};
+                        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                        attr.val.programmaticStreamSerializationAllowed = 1;
+                        cudaLaunchConfig_t cfg{};
+                        cfg.gridDim = dim3(blocks);
+                        cfg.blockDim = dim3(threads);
+                        cfg.dynamicSmemBytes = 0;
+                        cfg.stream = cudaStreamPerThread;
+                        cfg.attrs = &attr;
+                        cfg.numAttrs = 1;
+                        if (cudaLaunchKernelEx(&cfg, Qwen4HyperCombineRMSNormKernel<float, threads, TILES, true>,
+                                (const float*)hyperInput.cudaData,
+                                blockOutput.cudaData, (int)blockOutput.dataType,
+                                injection.cudaData, (int)injection.dataType,
+                                (const float*)normWeight.cudaData,
+                                (float*)residual.cudaData, (float*)normalized.cudaData,
+                                storageData, storageType,
+                                rows, groups, groupChannels, eps) == cudaSuccess) {
+                            return;
+                        }
+                    }
+                }
+            }
+#endif
+            Qwen4HyperCombineRMSNormKernel<float, threads, TILES, false><<<
                 blocks, threads, 0, cudaStreamPerThread>>>(
                 (const float*)hyperInput.cudaData,
                 blockOutput.cudaData, (int)blockOutput.dataType,
@@ -4032,7 +4884,7 @@ bool FastllmCudaQwen4HyperCombineRMSNorm(
         };
         // Keep each thread's residual in registers through the RMS reduction.
         // Emit its FP16 projection view from the same FP32 normalized values.
-        if (rows > 1 && groupChannels % 4 == 0 && groupChannels <= 2 * 4 * threads &&
+        if (rows >= 1 && groupChannels % 4 == 0 && groupChannels <= 2 * 4 * threads &&
             (!storageData || storageType == int(fastllm::FLOAT16)))
             launch(std::integral_constant<int, 2>{});
         else launch(std::integral_constant<int, 0>{});
@@ -4190,7 +5042,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         fastllm::Data &indices,
         int rows, int scoreCapacity, int selectedK, int outputWidth,
         int heads, int headDim,
-        int compressRatio, int queryStart, int keyLength) {
+        int compressRatio, int queryStart, int keyLength, int firstRow = 0) {
     constexpr int threads = 256;
     constexpr int warpsPerBlock = threads / 32;
     const int scoreItemsPerBlock = heads == 4
@@ -4224,10 +5076,11 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         }
     }
     auto launchScore = [&](const auto *typedQuery) {
+        typedQuery += (size_t)firstRow * heads * headDim;
         using T = std::remove_cv_t<std::remove_pointer_t<decltype(typedQuery)>>;
         if (rows == 1 && heads == 4 && headDim == 128) {
             Qwen4QSAScoreDecodeKernel<<<(scoreCapacity + 31) / 32, 128, 0, cudaStreamPerThread>>>(
-                typedQuery, (const float *)compressedKeys.cudaData, scores,
+                typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
                 scoreCapacity, inverseSqrt, queryStart, compressRatio, decodeMeta);
             const cudaError_t error = cudaGetLastError();
             if (error == cudaSuccess) return true;
@@ -4238,7 +5091,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         if (tiledPrefill) {
             const dim3 grid((activeBlocks - 1) / 128 + 1, (rows + 7) / 8);
             Qwen4QSAScorePrefillKernel<<<grid, 128, 0, cudaStreamPerThread>>>(
-                typedQuery, (const float*)compressedKeys.cudaData, scores,
+                typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
                 rows, scoreCapacity, queryStart, compressRatio);
             const cudaError_t error = cudaGetLastError();
             if (error == cudaSuccess) return true;
@@ -4253,7 +5106,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
             ? Qwen4QSAScoreFourHeadKernel<T>
             : (heads < 4 ? Qwen4QSAScoreSerialKernel<T> : Qwen4QSAScoreKernel<T>);
         kernel<<<scoreBlocks, threads, 0, cudaStreamPerThread>>>(
-            typedQuery, (const float*)compressedKeys.cudaData, scores,
+            typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
             rows, scoreCapacity, heads, headDim, inverseSqrt,
             queryStart, compressRatio, decodeMeta);
         return true;
@@ -4271,7 +5124,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         ((uint64_t)rows * outputWidth + threads - 1) / threads);
     Qwen4QSAExpandIndicesKernel<<<
         expandBlocks, threads, 0, cudaStreamPerThread>>>(
-        selectedBlocks, (int32_t*)indices.cudaData,
+        selectedBlocks, (int32_t*)indices.cudaData + (size_t)firstRow * outputWidth,
         rows, selectedK, compressRatio, scoreCapacity,
         keyLength, outputWidth, queryStart, decodeMeta);
     DeviceSync();
@@ -4387,19 +5240,26 @@ bool FastllmCudaQwen4QSASelect(
         return false;
     }
 
+    // A query's top-K uses all its visible blocks, independently of other
+    // query rows. Reuse the score storage on the same stream across tiles.
+    const int tileRows = fastllm::qwen4::QsaScoreTileRows(rows, completeBlocks);
     float *scores = (float*)FastllmCudaMalloc(
-        (size_t)rows * completeBlocks * sizeof(float));
+        (size_t)tileRows * completeBlocks * sizeof(float));
     int32_t *selectedBlocks = (int32_t*)FastllmCudaMalloc(
-        (size_t)rows * selectedK * sizeof(int32_t));
+        (size_t)tileRows * selectedK * sizeof(int32_t));
     if (scores == nullptr || selectedBlocks == nullptr) {
         FastllmCudaFree(scores);
         FastllmCudaFree(selectedBlocks);
         return false;
     }
-    const bool success = FastllmCudaQwen4QSASelectLaunch(
-        query, compressedKeys, nullptr, scores, selectedBlocks, indices,
-        rows, completeBlocks, selectedK, outputWidth,
-        heads, headDim, compressRatio, queryStart, keyLength);
+    bool success = true;
+    for (int first = 0; first < rows && success; first += tileRows) {
+        success = FastllmCudaQwen4QSASelectLaunch(
+            query, compressedKeys, nullptr, scores, selectedBlocks, indices,
+            std::min(tileRows, rows - first), completeBlocks, selectedK, outputWidth,
+            heads, headDim, compressRatio, queryStart < 0 ? queryStart : queryStart + first,
+            keyLength, first);
+    }
     FastllmCudaFree(scores);
     FastllmCudaFree(selectedBlocks);
     return success;
@@ -4477,7 +5337,7 @@ bool FastllmCudaQwen4QSACommitRaggedGraph(
     Qwen4QSACommitGraphKernel<<<
         1, threads, 0, cudaStreamPerThread>>>(
         (const float*)compressedKey.cudaData, decodeMeta,
-        (float*)compressedKeys.cudaData, headDim,
+        Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), headDim,
         compressRatio, tokenOffset, capacity, validRows);
     DeviceSync();
     return cudaGetLastError() == cudaSuccess;
@@ -4548,8 +5408,8 @@ static bool FastllmCudaQwen4QSAAppendCompress4Launch(
         decodeMeta, previousLength,
         (float *)tailKeys.cudaData,
         (float *)tailPositions.cudaData,
-        (float *)compressedKeys.cudaData,
-        compressedCapacity, sequence, eps, validRows);
+        Qwen4IndexPayload(compressedKeys),
+        compressedCapacity, sequence, eps, validRows, Qwen4IndexMapping(compressedKeys));
     DeviceSync();
     return cudaGetLastError() == cudaSuccess;
 }
@@ -4672,6 +5532,41 @@ static void Qwen4AttentionAllocate(fastllm::Data &data,
     data.Allocate(initialize);
 }
 
+// Store only the unfinished group. Existing prefix slots survive an append
+// that does not close a group; all reads by compression precede this launch.
+__global__ static void Qwen4StoreIndexTail(const float *keys, const float *positions,
+        float *tail, float *tailPositions, int previous, int rows, int axes, int axisStride) {
+    const int remaining = (previous + rows) % 4;
+    for (int i = threadIdx.x; i < remaining * 128; i += blockDim.x) {
+        const int row = i / 128;
+        const int source = rows - remaining + row;
+        if (source < 0) continue;
+        tail[i] = keys[uint64_t(source) * 128 + i % 128];
+        if (i % 128 < axes)
+            tailPositions[row * axes + i % 128] = positions[(i % 128) * axisStride + source];
+    }
+}
+
+void FastllmCudaQwen4AppendPagedIndex(const fastllm::Data &keys, const fastllm::Data &positions,
+        const fastllm::Data &norm, int previous, int axes, int sectionH, int sectionW, float eps,
+        float theta, fastllm::Data &tail, fastllm::Data &tailPositions, fastllm::Data &blocks) {
+    const int rows = keys.dims[0], completed = (previous % 4 + rows) / 4;
+    const int stride = positions.Count(0) == uint64_t(rows) * 3 ? rows : 0;
+    if (completed) {
+        Qwen4QSAAppendCompress4ExactKernel<true><<<completed, 64, 0, cudaStreamPerThread>>>(
+            (const float*)keys.cudaData, (const float*)positions.cudaData, (const float*)norm.cudaData, theta,
+            nullptr, previous, (float*)tail.cudaData, (float*)tailPositions.cudaData, Qwen4IndexPayload(blocks),
+            blocks.expansionDims[0], rows, eps, nullptr, Qwen4IndexMapping(blocks), stride, axes, sectionH, sectionW);
+        fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "QSA paged compression failed.");
+    }
+    if ((previous + rows) % 4) {
+        Qwen4StoreIndexTail<<<1, 128, 0, cudaStreamPerThread>>>((const float*)keys.cudaData,
+            (const float*)positions.cudaData, (float*)tail.cudaData, (float*)tailPositions.cudaData,
+            previous, rows, axes, stride);
+        fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "QSA tail append failed.");
+    }
+}
+
 bool FastllmCudaQwen4CompressPrefillGroups(const fastllm::Data &keys, const fastllm::Data &positions,
         const fastllm::Data &norm, int ratio, int rotary, float eps, float theta, fastllm::Data &output) {
     const int device = FastllmCudaGetDevice();
@@ -4685,7 +5580,7 @@ bool FastllmCudaQwen4CompressPrefillGroups(const fastllm::Data &keys, const fast
     Qwen4AttentionAllocate(output, keys, {blocks, 128}, false);
     Qwen4QSAAppendCompress4ExactKernel<true><<<blocks, 64, 0, cudaStreamPerThread>>>(
         (const float *)keys.cudaData, (const float *)positions.cudaData, (const float *)norm.cudaData, theta,
-        nullptr, 0, nullptr, nullptr, (float *)output.cudaData, 1, 4, eps, nullptr);
+        nullptr, 0, nullptr, nullptr, (float *)output.cudaData, blocks, 4, eps, nullptr);
     fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "QSA prefill group compression failed.");
     return true;
 }
@@ -4724,10 +5619,11 @@ bool FastllmCudaQwen4AttentionPrepare(
     for (const auto *data : {&qGate, &key, &value, &qNorm, &kNorm, &positions}) {
         if (!Qwen4AttentionCudaData(*data, device)) return false;
     }
+    if (keyCache.dataType != valueCache.dataType) return false;
     for (const auto *cache : {&keyCache, &valueCache}) {
         const auto &capacity = cache->expansionDims.empty() ? cache->dims : cache->expansionDims;
         if (!Qwen4AttentionCudaData(*cache, device, false) ||
-            cache->dataType != qGate.dataType || capacity.size() != 3 ||
+            (cache->dataType != qGate.dataType && cache->dataType != fastllm::FP8_E4M3) || capacity.size() != 3 ||
             capacity[0] != batch * kvHeads || capacity[2] != headDim ||
             cache->strides.size() != 3 || cache->strides[2] != 1 ||
             cache->strides[1] != (uint64_t)headDim ||
@@ -4746,7 +5642,7 @@ bool FastllmCudaQwen4AttentionPrepare(
             headDim, rotaryDim, positions.dims[1], interleaved, sectionH, sectionW,
             eps, ropeTheta, previousLength, keyCache.strides[0], valueCache.strides[0], Qwen4GetCacheAddress(keyCache, valueCache));
     };
-    if (qGate.dataType == fastllm::FLOAT16 && sequence >= 32 && headDim == 256 && rotaryDim == 64 &&
+    if (keyCache.dataType == fastllm::FLOAT16 && qGate.dataType == fastllm::FLOAT16 && sequence >= 32 && headDim == 256 && rotaryDim == 64 &&
         !keyCache.kvMemCache && !valueCache.kvMemCache && !(keyCache.strides[0] % 2) && !(valueCache.strides[0] % 2) &&
         !((uintptr_t(qGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) |
            uintptr_t(Qwen4CachePayload(keyCache)) | uintptr_t(Qwen4CachePayload(valueCache))) & 3) &&
@@ -4838,8 +5734,8 @@ static bool FastllmCudaQwen4KVAppendImpl(
         key.cudaData == nullptr || value.cudaData == nullptr ||
         keyCache.cudaData == nullptr || valueCache.cudaData == nullptr ||
         !Qwen4CudaActivationType(key.dataType) ||
-        value.dataType != key.dataType || keyCache.dataType != key.dataType ||
-        valueCache.dataType != key.dataType || key.dims.size() != 3 ||
+        value.dataType != key.dataType || valueCache.dataType != keyCache.dataType ||
+        (keyCache.dataType != key.dataType && keyCache.dataType != fastllm::FP8_E4M3) || key.dims.size() != 3 ||
         value.dims != key.dims || heads <= 0 || sequence <= 0 ||
         headDim <= 0 || keyCacheHeads != heads ||
         valueCacheHeads != heads || keyCacheDim != headDim ||
@@ -4922,9 +5818,9 @@ static bool FastllmCudaQwen4GatherKVImpl(
         key.cudaData == nullptr || value.cudaData == nullptr ||
         indices.cudaData == nullptr || compactKey.cudaData == nullptr ||
         compactValue.cudaData == nullptr ||
-        !Qwen4CudaActivationType(key.dataType) ||
-        value.dataType != key.dataType || compactKey.dataType != key.dataType ||
-        compactValue.dataType != key.dataType ||
+        !Qwen4CudaActivationType(compactKey.dataType) || value.dataType != key.dataType ||
+        (key.dataType != compactKey.dataType && key.dataType != fastllm::FP8_E4M3) ||
+        compactValue.dataType != compactKey.dataType ||
         indices.dataType != fastllm::DataType::INT32 ||
         key.dims.size() != 3 || value.dims != key.dims ||
         indices.dims.size() != 2 || indices.dims[0] != 1 ||
@@ -4959,8 +5855,8 @@ static bool FastllmCudaQwen4GatherKVImpl(
             (int)key.strides[0], (int)value.strides[0],
             headDim, width, decodeMeta, address);
     };
-    if (key.dataType == fastllm::DataType::FLOAT32) launch(float{});
-    else if (key.dataType == fastllm::DataType::FLOAT16) launch(half{});
+    if (compactKey.dataType == fastllm::DataType::FLOAT32) launch(float{});
+    else if (compactKey.dataType == fastllm::DataType::FLOAT16) launch(half{});
     else launch(__nv_bfloat16{});
     DeviceSync();
     return cudaGetLastError() == cudaSuccess;
@@ -5077,7 +5973,7 @@ static bool FastllmCudaQwen4PrepareSparseBatchImpl(
         packedQuery.cudaData == nullptr || compactKey.cudaData == nullptr ||
         compactValue.cudaData == nullptr || paddingMask.cudaData == nullptr ||
         !Qwen4CudaActivationType(query.dataType) ||
-        key.dataType != query.dataType || value.dataType != query.dataType ||
+        (key.dataType != query.dataType && key.dataType != fastllm::FP8_E4M3) || value.dataType != key.dataType ||
         packedQuery.dataType != query.dataType ||
         compactKey.dataType != query.dataType ||
         compactValue.dataType != query.dataType ||
@@ -5130,7 +6026,7 @@ static bool FastllmCudaQwen4PrepareSparseBatchImpl(
     };
     if (query.dataType == fastllm::DataType::FLOAT32) {
         launch(float{});
-    } else if (query.dataType == fastllm::DataType::FLOAT16 &&
+    } else if (key.dataType == fastllm::FLOAT16 && query.dataType == fastllm::DataType::FLOAT16 &&
                headDim % (int)(sizeof(uint4) / sizeof(half)) == 0 &&
                ((uintptr_t)Qwen4CachePayload(key) % alignof(uint4)) == 0 &&
                ((uintptr_t)Qwen4CachePayload(value) % alignof(uint4)) == 0 &&
@@ -5383,9 +6279,22 @@ bool FastllmCudaCausalDepthwiseConv1DDecodeBatch(const fastllm::Data &input, con
             const float *w = static_cast<const float *>(weight.cudaData);
             float *dst = static_cast<float *>(output.cudaData) + offset;
             using T = std::remove_cv_t<std::remove_pointer_t<decltype(typedInput)>>;
-            if (vectorFour) CausalDepthwiseConv1DDecodeRowsKernel<T, true><<<grid, threads, 0, cudaStreamPerThread>>>(
-                typedInput + offset, w, rows, dst, channels, taps, silu);
-            else CausalDepthwiseConv1DDecodeRowsKernel<T, false><<<grid, threads, 0, cudaStreamPerThread>>>(
+            if (vectorFour) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+                if (count == 1 && FastllmCudaRuntimeArch() >= 90) {
+                    cudaLaunchAttribute attr{};
+                    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                    attr.val.programmaticStreamSerializationAllowed = 1;
+                    cudaLaunchConfig_t cfg{};
+                    cfg.gridDim = grid; cfg.blockDim = dim3(threads); cfg.dynamicSmemBytes = 0;
+                    cfg.stream = cudaStreamPerThread; cfg.attrs = &attr; cfg.numAttrs = 1;
+                    if (cudaLaunchKernelEx(&cfg, CausalDepthwiseConv1DDecodeRowsKernel<T, true, true>,
+                            typedInput + offset, w, rows, dst, channels, taps, silu) == cudaSuccess) return;
+                }
+#endif
+                CausalDepthwiseConv1DDecodeRowsKernel<T, true, false><<<grid, threads, 0, cudaStreamPerThread>>>(
+                    typedInput + offset, w, rows, dst, channels, taps, silu);
+            } else CausalDepthwiseConv1DDecodeRowsKernel<T, false, false><<<grid, threads, 0, cudaStreamPerThread>>>(
                 typedInput + offset, w, rows, dst, channels, taps, silu);
         };
         if (input.dataType == FLOAT16) launch(static_cast<const half *>(input.cudaData));
@@ -5664,7 +6573,7 @@ struct GdnDecodeCase {
     float recurrentEps, normEps;
     bool tiledOutput;
 };
-const fastllm::kernels::Family gdnDecodeFamily{12,"gdn.decode.fp16","1",{
+const fastllm::kernels::Family gdnDecodeFamily{12,"gdn.decode.fp16","2",{
     {"cuda.gdn.reference",json11::Json::object{{"backend","cuda"},{"arithmetic","original serial FP32 recurrence"}}},
     {"cuda.gdn.register.rg1",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"state","FP32, head x 128 x 128"},{"activation","FP16"},{"row_groups",1},{"requests","arbitrary"},{"architecture","portable CUDA, no tensor cores"}}},
     {"cuda.gdn.register.rg2",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"state","FP32, head x 128 x 128"},{"activation","FP16"},{"row_groups",2},{"requests","arbitrary"},{"architecture","portable CUDA, no tensor cores"}}},
@@ -5696,18 +6605,81 @@ bool RunGdnDecode(void *opaque,int implementation) {
                 launch(std::false_type{});
             else launch(std::true_type{});
         } else {
-            fastllm_strata_gdn::Requests tile{};
-            for(int i=0;i<count;++i)tile.items[i]=c.requests[first+i];
-            auto launch=[&](auto groups) {
-                constexpr int rg=decltype(groups)::value;
-                fastllm_strata_gdn::step_norm_kernel<rg><<<
-                    dim3(c.valueHeads,count),dim3(128,rg),0,cudaStreamPerThread>>>(
-                    tile,c.aLog,c.dtBias,c.normWeight,c.keyHeads,c.valueHeads,
-                    c.recurrentEps,c.normEps,1.f/std::sqrt(128.f),c.tiledOutput);
-            };
-            if(implementation==1)launch(std::integral_constant<int,1>{});
-            else if(implementation==2)launch(std::integral_constant<int,2>{});
-            else launch(std::integral_constant<int,4>{});
+                if (count == 1 && implementation == 2 &&
+                c.valueHeads > 0 && c.valueHeads <= 64 && FastllmCudaRuntimeArch() >= 80) {
+                struct TiledGdnScratch {
+                    float *core = nullptr;
+                    int *arrive = nullptr;
+                };
+                static std::mutex scMutex;
+                static std::map<int, TiledGdnScratch> scMap;
+                int dev = 0;
+                cudaGetDevice(&dev);
+                cudaStreamCaptureStatus capStatus = cudaStreamCaptureStatusNone;
+                cudaStreamIsCapturing(cudaStreamPerThread, &capStatus);
+                TiledGdnScratch sc{};
+                {
+                    std::lock_guard<std::mutex> lk(scMutex);
+                    auto &entry = scMap[dev];
+                    if (!entry.core && capStatus == cudaStreamCaptureStatusNone) {
+                        cudaMalloc(&entry.core, size_t(64) * 128 * sizeof(float));
+                        cudaMalloc(&entry.arrive, size_t(64) * sizeof(int));
+                        cudaMemset(entry.arrive, 0, size_t(64) * sizeof(int));
+                    }
+                    sc = entry;
+                }
+                if (sc.core && sc.arrive) {
+                    const float invHead = 1.f / std::sqrt(128.f);
+                    bool launchedPdl = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+                    if (FastllmCudaRuntimeArch() >= 90) {
+                        cudaLaunchAttribute attr{};
+                        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                        attr.val.programmaticStreamSerializationAllowed = 1;
+                        cudaLaunchConfig_t cfg{};
+                        cfg.gridDim = dim3(c.valueHeads * 8);
+                        cfg.blockDim = dim3(128);
+                        cfg.dynamicSmemBytes = 0;
+                        cfg.stream = cudaStreamPerThread;
+                        cfg.attrs = &attr;
+                        cfg.numAttrs = 1;
+                        launchedPdl = (cudaLaunchKernelEx(&cfg,
+                            fastllm_strata_gdn::step_norm_tiled_kernel<16, 8, true>,
+                            c.requests[first], c.aLog, c.dtBias, c.normWeight,
+                            sc.core, sc.arrive, c.keyHeads, c.valueHeads,
+                            c.recurrentEps, c.normEps, invHead, c.tiledOutput,
+                            static_cast<float *const *>(nullptr)) == cudaSuccess);
+                    }
+#endif
+                    if (!launchedPdl) {
+                        fastllm_strata_gdn::step_norm_tiled_kernel<16, 8, false><<<
+                            c.valueHeads * 8, dim3(128), 0, cudaStreamPerThread>>>(
+                            c.requests[first], c.aLog, c.dtBias, c.normWeight,
+                            sc.core, sc.arrive, c.keyHeads, c.valueHeads,
+                            c.recurrentEps, c.normEps, invHead, c.tiledOutput);
+                    }
+                } else {
+                    fastllm_strata_gdn::Requests tile{};
+                    tile.items[0] = c.requests[first];
+                    fastllm_strata_gdn::step_norm_kernel<2, false><<<
+                        dim3(c.valueHeads, 1), dim3(128, 2), 0, cudaStreamPerThread>>>(
+                        tile, c.aLog, c.dtBias, c.normWeight, c.keyHeads, c.valueHeads,
+                        c.recurrentEps, c.normEps, 1.f / std::sqrt(128.f), c.tiledOutput);
+                }
+            } else {
+                fastllm_strata_gdn::Requests tile{};
+                for(int i=0;i<count;++i)tile.items[i]=c.requests[first+i];
+                auto launch=[&](auto groups) {
+                    constexpr int rg=decltype(groups)::value;
+                    fastllm_strata_gdn::step_norm_kernel<rg, false><<<
+                        dim3(c.valueHeads,count),dim3(128,rg),0,cudaStreamPerThread>>>(
+                        tile,c.aLog,c.dtBias,c.normWeight,c.keyHeads,c.valueHeads,
+                        c.recurrentEps,c.normEps,1.f/std::sqrt(128.f),c.tiledOutput);
+                };
+                if(implementation==1)launch(std::integral_constant<int,1>{});
+                else if(implementation==2)launch(std::integral_constant<int,2>{});
+                else launch(std::integral_constant<int,4>{});
+            }
         }
         if(cudaPeekAtLastError()!=cudaSuccess)return false;
     }
@@ -5734,7 +6706,7 @@ double MeasureGdnDecode(void *opaque,int implementation,int repeats) {
 }
 void SelectAndRunGdnDecode(GdnDecodeCase &operation) {
     using namespace fastllm;
-    int selected=0;
+    int selected = FastllmCudaRuntimeArch() >= 80 ? 2 : 0;
     if(kernels::Enabled()) {
         uint32_t re,ne;
         std::memcpy(&re,&operation.recurrentEps,4);
@@ -5959,12 +6931,46 @@ bool FastllmCudaQwen4GdnOutputGateExact(
         return false;
     }
 
-    Qwen4GdnOutputGateExactKernel<<<
-        (int)(count / CHANNELS), 32, 0, cudaStreamPerThread>>>(
-        (const float*)input.cudaData,
-        (const float*)normWeight.cudaData,
-        (const half*)gate.cudaData,
-        (half*)output.cudaData, eps);
+    bool launchedPdl = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+    if (FastllmCudaRuntimeArch() >= 90) {
+        static thread_local int prevDev = -1;
+        static thread_local bool pdlOk = false;
+        const int dev = FastllmCudaGetDevice();
+        if (dev != prevDev) {
+            cudaFuncAttributes attr{};
+            auto rc = cudaFuncGetAttributes(&attr, Qwen4GdnOutputGateExactKernel<true>);
+            pdlOk = (rc == cudaSuccess && attr.binaryVersion >= 90 && attr.ptxVersion >= 90);
+            if (rc != cudaSuccess) cudaGetLastError();
+            prevDev = dev;
+        }
+        if (pdlOk) {
+            cudaLaunchAttribute attr{};
+            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = dim3((int)(count / CHANNELS));
+            cfg.blockDim = dim3(32);
+            cfg.dynamicSmemBytes = 0;
+            cfg.stream = cudaStreamPerThread;
+            cfg.attrs = &attr;
+            cfg.numAttrs = 1;
+            launchedPdl = (cudaLaunchKernelEx(&cfg, Qwen4GdnOutputGateExactKernel<true>,
+                (const float*)input.cudaData,
+                (const float*)normWeight.cudaData,
+                (const half*)gate.cudaData,
+                (half*)output.cudaData, eps) == cudaSuccess);
+        }
+    }
+#endif
+    if (!launchedPdl) {
+        Qwen4GdnOutputGateExactKernel<false><<<
+            (int)(count / CHANNELS), 32, 0, cudaStreamPerThread>>>(
+            (const float*)input.cudaData,
+            (const float*)normWeight.cudaData,
+            (const half*)gate.cudaData,
+            (half*)output.cudaData, eps);
+    }
     DeviceSync();
     return cudaGetLastError() == cudaSuccess;
 }
@@ -6034,13 +7040,46 @@ bool FastllmCudaQwen4GatedDeltaRuleCaptureUpdates(
     const float inverseHead = 1.0f / std::sqrt(128.0f);
     auto launch = [&](auto *typedAlpha) {
         using T = std::remove_cv_t<std::remove_pointer_t<decltype(typedAlpha)>>;
-        Qwen4GatedDeltaRuleSequenceValueTileKernel<T, true, false, true><<<
-            batch * valueHeads * 4, 32, 0, cudaStreamPerThread>>>(
-            static_cast<const float *>(qkv.cudaData), typedAlpha,
-            static_cast<const T *>(beta.cudaData), static_cast<const float *>(aLog.cudaData),
-            static_cast<const float *>(dtBias.cudaData), static_cast<float *>(state.cudaData),
-            static_cast<float *>(nextState.cudaData), static_cast<float *>(output.cudaData),
-            keyHeads, valueHeads, rows, recurrentEps, inverseHead, false, {}, static_cast<float *>(updates.cudaData));
+        if (FastllmCudaRuntimeArch() >= 80) {
+            bool pdlOk = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+            if (FastllmCudaRuntimeArch() >= 90) {
+                cudaLaunchAttribute attr{};
+                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attr.val.programmaticStreamSerializationAllowed = 1;
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = dim3(batch * valueHeads * 8);
+                cfg.blockDim = dim3(16, 8);
+                cfg.dynamicSmemBytes = 0;
+                cfg.stream = cudaStreamPerThread;
+                cfg.attrs = &attr;
+                cfg.numAttrs = 1;
+                pdlOk = (cudaLaunchKernelEx(&cfg, Qwen4GatedDeltaRuleSequenceRegKernel<T, true, true, 16, 8, true>,
+                    static_cast<const float *>(qkv.cudaData), typedAlpha,
+                    static_cast<const T *>(beta.cudaData), static_cast<const float *>(aLog.cudaData),
+                    static_cast<const float *>(dtBias.cudaData), static_cast<float *>(state.cudaData),
+                    static_cast<float *>(nextState.cudaData), static_cast<float *>(output.cudaData),
+                    keyHeads, valueHeads, rows, recurrentEps, inverseHead, false, static_cast<float *>(updates.cudaData)) == cudaSuccess);
+            }
+#endif
+            if (!pdlOk) {
+                Qwen4GatedDeltaRuleSequenceRegKernel<T, true, true, 16, 8, false><<<
+                    batch * valueHeads * 8, dim3(16, 8), 0, cudaStreamPerThread>>>(
+                    static_cast<const float *>(qkv.cudaData), typedAlpha,
+                    static_cast<const T *>(beta.cudaData), static_cast<const float *>(aLog.cudaData),
+                    static_cast<const float *>(dtBias.cudaData), static_cast<float *>(state.cudaData),
+                    static_cast<float *>(nextState.cudaData), static_cast<float *>(output.cudaData),
+                    keyHeads, valueHeads, rows, recurrentEps, inverseHead, false, static_cast<float *>(updates.cudaData));
+            }
+        } else {
+            Qwen4GatedDeltaRuleSequenceValueTileKernel<T, true, false, true><<<
+                batch * valueHeads * 4, 32, 0, cudaStreamPerThread>>>(
+                static_cast<const float *>(qkv.cudaData), typedAlpha,
+                static_cast<const T *>(beta.cudaData), static_cast<const float *>(aLog.cudaData),
+                static_cast<const float *>(dtBias.cudaData), static_cast<float *>(state.cudaData),
+                static_cast<float *>(nextState.cudaData), static_cast<float *>(output.cudaData),
+                keyHeads, valueHeads, rows, recurrentEps, inverseHead, false, {}, static_cast<float *>(updates.cudaData));
+        }
     };
     if (alpha.dataType == FLOAT32) launch(static_cast<const float *>(alpha.cudaData));
     else if (alpha.dataType == FLOAT16) launch(static_cast<const half *>(alpha.cudaData));
@@ -6048,6 +7087,196 @@ bool FastllmCudaQwen4GatedDeltaRuleCaptureUpdates(
     AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 recurrent update capture failed.");
     DeviceSync();
     return true;
+}
+
+bool FastllmCudaQwen4BatchGdnConv1DSequence(
+        const fastllm::Data &qkv, const fastllm::Data &weight,
+        const std::vector<FastllmCudaQwen4BatchGdnConvItem> &items,
+        fastllm::Data &output, int kernel) {
+    using namespace fastllm;
+    const int count = int(items.size());
+    if (count <= 0 || count > kQwen4BatchGdnMaxReqs || kernel != 4) return false;
+    const int device = FastllmCudaGetDevice();
+    if (!Qwen4DenseCudaTensor(qkv, device) || !Qwen4DenseCudaTensor(weight, device) ||
+        !Qwen4DenseCudaTensor(output, device)) return false;
+    if (qkv.dataType != FLOAT16 || weight.dataType != FLOAT32 || output.dataType != FLOAT32 ||
+        qkv.dims.size() != 3 || qkv.dims[0] != 1 || output.dims != qkv.dims) return false;
+    const int totalRows = qkv.dims[1];
+    const int channels = qkv.dims[2];
+    if (channels <= 0 || weight.Count(0) != uint64_t(channels) * 4) return false;
+
+    Qwen4BatchConv1DSpec spec{};
+    spec.count = count;
+    int maxSeq = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto &it = items[i];
+        if (!it.convState || !Qwen4DenseCudaTensor(*it.convState, device) ||
+            it.convState->dataType != FLOAT32 || it.convState->Count(0) != uint64_t(channels) * 4 ||
+            it.seqLen <= 0 || it.startRow < 0 || it.startRow + it.seqLen > totalRows) return false;
+        spec.states[i] = static_cast<float *>(it.convState->cudaData);
+        if (it.convCapture) {
+            if (!Qwen4DenseCudaTensor(*it.convCapture, device) || it.convCapture->dataType != FLOAT16 ||
+                it.convCapture->dims != std::vector<int>({1, it.seqLen, channels})) return false;
+            spec.captureOut[i] = static_cast<half *>(it.convCapture->cudaData);
+        } else {
+            spec.captureOut[i] = nullptr;
+        }
+        spec.startRow[i] = it.startRow;
+        spec.seqLen[i] = it.seqLen;
+        if (it.seqLen > maxSeq) maxSeq = it.seqLen;
+    }
+    if (maxSeq <= 8 && count <= 65535 && ((uintptr_t(weight.cudaData) & 15) == 0)) {
+        bool allAligned = true;
+        for (int i = 0; i < count; ++i) {
+            if ((uintptr_t(spec.states[i]) & 15) != 0) { allAligned = false; break; }
+        }
+        if (allAligned) {
+            const dim3 grid1((channels + 63) / 64, count);
+            bool launchedPdl1 = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+            if (FastllmCudaRuntimeArch() >= 90) {
+                cudaLaunchAttribute attr{};
+                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attr.val.programmaticStreamSerializationAllowed = 1;
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = grid1;
+                cfg.blockDim = dim3(64);
+                cfg.dynamicSmemBytes = 0;
+                cfg.stream = cudaStreamPerThread;
+                cfg.attrs = &attr;
+                cfg.numAttrs = 1;
+                launchedPdl1 = (cudaLaunchKernelEx(&cfg, CausalDepthwiseConv1DPrefillBatchSingleTileKernel<true, Qwen4BatchConv1DSpecVal>,
+                    static_cast<const half *>(qkv.cudaData), static_cast<const float *>(weight.cudaData),
+                    Qwen4BatchConv1DSpecVal{spec}, static_cast<float *>(output.cudaData), channels) == cudaSuccess);
+            }
+#endif
+            if (!launchedPdl1) {
+                CausalDepthwiseConv1DPrefillBatchSingleTileKernel<false, Qwen4BatchConv1DSpecVal><<<grid1, 64, 0, cudaStreamPerThread>>>(
+                    static_cast<const half *>(qkv.cudaData), static_cast<const float *>(weight.cudaData),
+                    Qwen4BatchConv1DSpecVal{spec}, static_cast<float *>(output.cudaData), channels);
+            }
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
+    const int tiles = (maxSeq + 3) / 4;
+    if (uint64_t(count) * tiles > 65535) return false;
+    const dim3 grid((channels + 31) / 32, count * tiles);
+    bool launchedPdl = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+    if (FastllmCudaRuntimeArch() >= 90) {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = dim3(32);
+        cfg.dynamicSmemBytes = 0;
+        cfg.stream = cudaStreamPerThread;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        launchedPdl = (cudaLaunchKernelEx(&cfg, CausalDepthwiseConv1DPrefillBatchKernel<4, true, Qwen4BatchConv1DSpecVal>,
+            static_cast<const half *>(qkv.cudaData), static_cast<const float *>(weight.cudaData),
+            Qwen4BatchConv1DSpecVal{spec}, static_cast<float *>(output.cudaData), channels, tiles) == cudaSuccess);
+    }
+#endif
+    if (!launchedPdl) {
+        CausalDepthwiseConv1DPrefillBatchKernel<4, false, Qwen4BatchConv1DSpecVal><<<grid, 32, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(qkv.cudaData), static_cast<const float *>(weight.cudaData),
+            Qwen4BatchConv1DSpecVal{spec}, static_cast<float *>(output.cudaData), channels, tiles);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool FastllmCudaQwen4BatchGdnCaptureUpdates(
+        const fastllm::Data &qkv, const fastllm::Data &alpha, const fastllm::Data &beta,
+        const fastllm::Data &aLog, const fastllm::Data &dtBias,
+        const std::vector<FastllmCudaQwen4BatchGdnSeqItem> &items,
+        fastllm::Data &output, int keyHeads, int valueHeads, float recurrentEps) {
+    using namespace fastllm;
+    const int count = int(items.size());
+    if (count <= 0 || count > kQwen4BatchGdnMaxReqs || FastllmCudaRuntimeArch() < 80) return false;
+    const int device = FastllmCudaGetDevice();
+    for (const Data *d : {&qkv, &alpha, &beta, &aLog, &dtBias, static_cast<const Data *>(&output)})
+        if (!Qwen4DenseCudaTensor(*d, device)) return false;
+    if (keyHeads <= 0 || valueHeads <= 0 || (valueHeads % keyHeads) != 0 ||
+        qkv.dataType != FLOAT32 || aLog.dataType != FLOAT32 || dtBias.dataType != FLOAT32 ||
+        output.dataType != FLOAT32 || alpha.dataType != beta.dataType ||
+        (alpha.dataType != FLOAT32 && alpha.dataType != FLOAT16 && alpha.dataType != BFLOAT16)) return false;
+    if (qkv.dims.size() != 3 || qkv.dims[0] != 1 || alpha.dims.size() != 3 || alpha.dims[0] != 1 ||
+        beta.dims != alpha.dims || output.dims.size() != 3 || output.dims[0] != 1) return false;
+    const int totalRows = qkv.dims[1];
+    if (qkv.dims[2] != (2 * keyHeads + valueHeads) * 128 ||
+        alpha.dims[1] != totalRows || alpha.dims[2] != valueHeads ||
+        output.dims[1] != totalRows || output.dims[2] != valueHeads * 128 ||
+        aLog.Count(0) != uint64_t(valueHeads) || dtBias.Count(0) != uint64_t(valueHeads)) return false;
+
+    Qwen4BatchGdnSeqSpec spec{};
+    spec.count = count;
+    for (int i = 0; i < count; ++i) {
+        const auto &it = items[i];
+        if (!it.state || !it.nextState || !it.updates ||
+            !Qwen4DenseCudaTensor(*it.state, device) || !Qwen4DenseCudaTensor(*it.nextState, device) ||
+            !Qwen4DenseCudaTensor(*it.updates, device) ||
+            it.state->dataType != FLOAT32 || it.nextState->dataType != FLOAT32 || it.updates->dataType != FLOAT32 ||
+            it.state->dims != std::vector<int>({1, valueHeads, 128, 128}) ||
+            it.nextState->dims != std::vector<int>({1, valueHeads, 128, 128}) ||
+            it.updates->dims != std::vector<int>({1, it.seqLen, valueHeads, 257}) ||
+            it.seqLen <= 0 || it.startRow < 0 || it.startRow + it.seqLen > totalRows) return false;
+        spec.states[i] = static_cast<const float *>(it.state->cudaData);
+        spec.nextStates[i] = static_cast<float *>(it.nextState->cudaData);
+        spec.updates[i] = static_cast<float *>(it.updates->cudaData);
+        if (it.alphaCapture) {
+            if (!Qwen4DenseCudaTensor(*it.alphaCapture, device) ||
+                it.alphaCapture->dataType != alpha.dataType ||
+                it.alphaCapture->dims != std::vector<int>({1, it.seqLen, valueHeads})) return false;
+            spec.alphaCap[i] = it.alphaCapture->cudaData;
+        }
+        if (it.betaCapture) {
+            if (!Qwen4DenseCudaTensor(*it.betaCapture, device) ||
+                it.betaCapture->dataType != beta.dataType ||
+                it.betaCapture->dims != std::vector<int>({1, it.seqLen, valueHeads})) return false;
+            spec.betaCap[i] = it.betaCapture->cudaData;
+        }
+        spec.startRow[i] = it.startRow;
+        spec.seqLen[i] = it.seqLen;
+    }
+
+    const float inverseHead = 1.0f / std::sqrt(128.0f);
+    const dim3 grid(valueHeads * 8, count);
+    auto launch = [&](auto *typedAlpha) {
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(typedAlpha)>>;
+        bool pdlOk = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+        if (FastllmCudaRuntimeArch() >= 90) {
+            cudaLaunchAttribute attr{};
+            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = grid;
+            cfg.blockDim = dim3(16, 8);
+            cfg.dynamicSmemBytes = 0;
+            cfg.stream = cudaStreamPerThread;
+            cfg.attrs = &attr;
+            cfg.numAttrs = 1;
+            pdlOk = (cudaLaunchKernelEx(&cfg, Qwen4GatedDeltaRuleSequenceRegBatchKernel<T, 16, 8, true, Qwen4BatchGdnSeqSpecVal>,
+                static_cast<const float *>(qkv.cudaData), typedAlpha,
+                static_cast<const T *>(beta.cudaData), static_cast<const float *>(aLog.cudaData),
+                static_cast<const float *>(dtBias.cudaData), Qwen4BatchGdnSeqSpecVal{spec}, static_cast<float *>(output.cudaData),
+                keyHeads, valueHeads, recurrentEps, inverseHead) == cudaSuccess);
+        }
+#endif
+        if (!pdlOk) {
+            Qwen4GatedDeltaRuleSequenceRegBatchKernel<T, 16, 8, false, Qwen4BatchGdnSeqSpecVal><<<grid, dim3(16, 8), 0, cudaStreamPerThread>>>(
+                static_cast<const float *>(qkv.cudaData), typedAlpha,
+                static_cast<const T *>(beta.cudaData), static_cast<const float *>(aLog.cudaData),
+                static_cast<const float *>(dtBias.cudaData), Qwen4BatchGdnSeqSpecVal{spec}, static_cast<float *>(output.cudaData),
+                keyHeads, valueHeads, recurrentEps, inverseHead);
+        }
+    };
+    if (alpha.dataType == FLOAT32) launch(static_cast<const float *>(alpha.cudaData));
+    else if (alpha.dataType == FLOAT16) launch(static_cast<const half *>(alpha.cudaData));
+    else launch(static_cast<const __nv_bfloat16 *>(alpha.cudaData));
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool FastllmCudaQwen4PrepareLinearUpdates(
@@ -6403,7 +7632,7 @@ bool FastllmCudaQwen4CausalPrefill(const fastllm::Data &query, const fastllm::Da
     return false;
 #else
     using namespace fastllm;
-    if (query.dataType != FLOAT16 || key.dataType != FLOAT16 || value.dataType != FLOAT16 ||
+    if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && key.dataType != FP8_E4M3) || value.dataType != key.dataType ||
         indices.dataType != INT32 || query.dims.size() != 3 || key.dims.size() != 3 ||
         value.dims != key.dims || indices.dims.size() != 2 || groups <= 0 ||
         query.dims[0] != key.dims[0] * groups || query.dims[2] != key.dims[2] ||
@@ -6448,9 +7677,9 @@ bool FastllmCudaQwen4CausalPrefill(const fastllm::Data &query, const fastllm::Da
         selected.dataDeviceIds = {device};
         if (part == 0) {
             Data prefixIds(INT32, {1, denseContextLimit});
-            prefixIds.Allocate();
-            for (int i = 0; i < denseContextLimit; ++i) ((int32_t *)prefixIds.cpuData)[i] = i;
-            prefixIds.ToDevice(CUDA, std::vector<int>{device});
+            allocate(prefixIds);
+            Qwen4FillArangeKernel<<<(denseContextLimit + 255) / 256, 256, 0, stream>>>(
+                static_cast<int32_t *>(prefixIds.cudaData), denseContextLimit);
             Data k(FLOAT16, {key.dims[0], denseContextLimit, dim}), v(FLOAT16, k.dims);
             Data mask(FLOAT16, {1, n, denseContextLimit});
             allocate(k); allocate(v); allocate(mask);
@@ -6466,7 +7695,7 @@ bool FastllmCudaQwen4CausalPrefill(const fastllm::Data &query, const fastllm::Da
             size_t(rows) * dim * 2, result.cudaData, size_t(n) * dim * 2,
             size_t(n) * dim * 2, heads, cudaMemcpyDeviceToDevice, stream) == cudaSuccess,
             "QSA output slice failed");
-        FastllmCudaSyncCurrentThreadStream();
+
     }
     return true;
 #endif
@@ -6538,7 +7767,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     return false;
 #else
     using namespace fastllm;
-    if (query.dataType != FLOAT16 || key.dataType != FLOAT16 || value.dataType != FLOAT16 ||
+    if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && key.dataType != FP8_E4M3) || value.dataType != key.dataType ||
         output.dataType != FLOAT16 || indices.dataType != INT32 || query.dims.size() != 3 ||
         key.dims.size() != 3 || value.dims != key.dims || indices.dims.size() != 2 || groups <= 0 ||
         int64_t(query.dims[0]) != int64_t(key.dims[0]) * groups || query.dims[1] != indices.dims[0] ||
@@ -6576,8 +7805,9 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         return false;
     const auto *tiered = Qwen4GetKvMem(key);
     const bool stage = tiered && !tiered->HasResidentPrefix(key.dims[1]);
-    const int tileRows = std::min(rows, 128);
-    const bool resolvePages = !tiered && major >= 8 && dim == 256 && rows >= 128 && width >= 512 &&
+    constexpr int sparseTileRowsCfg = 512;
+    const int tileRows = std::min(rows, sparseTileRowsCfg);
+    const bool resolvePages = !address.fp8 && !tiered && major >= 8 && dim == 256 && rows >= 128 && width >= 512 &&
         address.pageLen > 0 && address.keyPages && address.valuePages && width <= (INT_MAX / tileRows / 16) * 16 &&
         !key.pagedKVCacheData->dims.empty() && !value.pagedKVCacheData->dims.empty() &&
         std::max(key.pagedKVCacheData->dims[0], value.pagedKVCacheData->dims[0]) <= INT_MAX / address.pageLen;
@@ -6605,7 +7835,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     scores.dataDevice = CUDA;
     scores.dataDeviceIds = {device};
     scores.Allocate(false);
-    Data stagedKey(FLOAT16), stagedValue(FLOAT16);
+    Data stagedKey(key.dataType), stagedValue(value.dataType);
     if (stage) {
         // Prefill reuses one layer's staging area across all attention layers.
         // Stable capacity avoids accumulating differently sized free buffers
@@ -6640,11 +7870,25 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
                 valueIds = v;
             }
             constexpr bool stagedKv = decltype(staged)::value;
-            if (major >= 8 && dim == 256 && !tiered && rows >= 128 && width >= 512) {
-                Qwen4BulkQK<resolvedPages><<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
-                    static_cast<const half *>(query.cudaData), keyData, keyIds,
-                    static_cast<half *>(scores.cudaData), rows, heads, groups, key.dims[1], pitch,
-                    start, key.strides[0], roundedScale, address, width);
+            if (!address.fp8 && major >= 8 && dim == 256 && !tiered && rows >= 128 && width >= 512) {
+                if constexpr (resolvedPages) {
+                    if (registerPV) {
+                        Qwen4BulkQKAsync<<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
+                            static_cast<const half *>(query.cudaData), keyData, keyIds,
+                            static_cast<half *>(scores.cudaData), rows, heads, groups, pitch,
+                            start, roundedScale, address, width);
+                    } else {
+                        Qwen4BulkQK<resolvedPages><<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
+                            static_cast<const half *>(query.cudaData), keyData, keyIds,
+                            static_cast<half *>(scores.cudaData), rows, heads, groups, key.dims[1], pitch,
+                            start, key.strides[0], roundedScale, address, width);
+                    }
+                } else {
+                    Qwen4BulkQK<resolvedPages><<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
+                        static_cast<const half *>(query.cudaData), keyData, keyIds,
+                        static_cast<half *>(scores.cudaData), rows, heads, groups, key.dims[1], pitch,
+                        start, key.strides[0], roundedScale, address, width);
+                }
             } else {
                 Qwen4SparseQK<false, stagedKv><<<qkGrid, 128,
                     (16 + 64) * (dim + 8) * sizeof(half) + 1024 * sizeof(float), cudaStreamPerThread>>>(
@@ -6656,6 +7900,12 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
             FastllmCudaSoftmax(scores, scores, -1);
             if constexpr (resolvedPages) {
                 if (registerPV) {
+                    if (dim == 256) {
+                        Qwen4PagedPrefillPVCoalesced<<<dim3(1, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
+                            static_cast<const half *>(scores.cudaData), valueData, valueIds,
+                            static_cast<half *>(output.cudaData), rows, heads, groups, address.heads, pitch, start);
+                        return;
+                    }
                     Qwen4PagedPrefillPV<<<dim3(dim / 64, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
                         static_cast<const half *>(scores.cudaData), valueData, valueIds,
                         static_cast<half *>(output.cudaData), rows, heads, groups, address.heads, pitch, start);
@@ -6674,7 +7924,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         else attend(std::false_type{}, std::false_type{});
     }
     AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 sparse prefill launch failed.");
-    FastllmCudaSyncCurrentThreadStream();
+
     return true;
 #endif
 }
@@ -6690,7 +7940,7 @@ bool FastllmCudaQwen4SparseDecode(const fastllm::Data &query, const fastllm::Dat
     return false;
 #else
     using namespace fastllm;
-    if (query.dataType != FLOAT16 || key.dataType != FLOAT16 || value.dataType != FLOAT16 ||
+    if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && key.dataType != FP8_E4M3) || value.dataType != key.dataType ||
         indices.dataType != INT32 || query.dims.size() != 3 || key.dims.size() != 3 ||
         value.dims != key.dims || indices.dims.size() != 2 || groups <= 0 || groups > 32 ||
         int64_t(query.dims[0]) != int64_t(key.dims[0]) * groups || query.dims[1] != 1 ||
@@ -6762,7 +8012,7 @@ static bool Qwen4SparseBatchSupported(const fastllm::Data &query,const fastllm::
     return false;
 #else
     using namespace fastllm;
-    if(query.dataType!=FLOAT16 || key.dataType!=FLOAT16 || value.dataType!=FLOAT16 ||
+    if(query.dataType!=FLOAT16 || (key.dataType!=FLOAT16 && key.dataType!=FP8_E4M3) || value.dataType!=key.dataType ||
        indices.dataType!=INT32 || query.dims.size()!=3 || key.dims.size()!=3 ||
        value.dims!=key.dims || indices.dims.size()!=2 || groups<=0 || groups>32 ||
        int64_t(query.dims[0])!=int64_t(key.dims[0])*groups || query.dims[1]<=0 ||
@@ -6883,7 +8133,7 @@ bool FastllmCudaQwen4SparseBatchGraph(const fastllm::Data &query,const fastllm::
     uint32_t scaleBits;std::memcpy(&scaleBits,&scale,sizeof(scale));
     kernels::Signature sig{{8,FastllmCudaRuntimeArch(),FastllmCudaGetDevice(),query.dims[1],
         query.dims[2],indices.dims[1],groups,key.dims[0],(int64_t)key.strides[0],(int64_t)scaleBits,
-        Qwen4GetKvMem(key)?1:key.isPagedKVCache?2:0}};
+        Qwen4GetKvMem(key)?1:key.isPagedKVCache?2:0,key.dataType==FP8_E4M3}};
     kernels::CudaOutputsCase c{{&operation,RunSparseBatch,SparseBatchUnsupported,nullptr,0,false},
         {{output.cudaData,output.Count(0),FLOAT16}}};
     const int selected=kernels::SelectCudaOutputs(sparseBatchFamily,sig,c);
@@ -6934,3 +8184,1205 @@ bool FastllmCudaQwen4LastValidRow(const fastllm::Data &input,
 #include "qwen4-hyper-read.cuh"
 
 #include "qwen4-qsa-batch.cuh"
+
+
+#if !defined(USE_ROCM)
+namespace {
+struct FastllmQwen4PinnedPleContext {
+    int device = -1;
+    int shardCount = 0;
+    int rowsPerShard = 0;
+    int ngramHeads = 0;
+    int headsPerNgram = 0;
+    int ngramHeadDim = 0;
+    int eosToken = 0;
+    bool shardsAligned16 = true;
+    std::vector<void *> registeredHostPtrs;
+    uint8_t **dShardPtrs = nullptr;
+    uint64_t *dMultipliers = nullptr;
+    int64_t *dHeadVocabSizes = nullptr;
+    int64_t *dHeadOffsets = nullptr;
+    float *dFp8Lut = nullptr;
+};
+
+__global__ __launch_bounds__(128)
+void Qwen4GatherPinnedPleKernel(
+        const int32_t * __restrict__ tokenIds,
+        const int32_t * __restrict__ history,
+        uint8_t *const * __restrict__ shardPtrs,
+        const uint64_t * __restrict__ multipliers,
+        const int64_t * __restrict__ headVocabSizes,
+        const int64_t * __restrict__ headOffsets,
+        const float * __restrict__ fp8Lut,
+        float * __restrict__ output,
+        int rows, int rowsPerShard, int shardCount,
+        int ngramHeads, int headsPerNgram, int headDim, int eosToken) {
+    const int head = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (head >= ngramHeads || row >= rows) return;
+
+    const int tok = tokenIds[row];
+    const int p1 = (row >= 1) ? tokenIds[row - 1] : history[0];
+    const int p2 = (row >= 1 && tokenIds[row - 1] == eosToken)
+        ? eosToken
+        : ((row >= 2) ? tokenIds[row - 2] : ((row == 1) ? history[0] : history[1]));
+    const int shifted[3] = {tok, p1, p2};
+    const int ngram = head / headsPerNgram + 2;
+    uint64_t mixedBits = static_cast<uint64_t>(static_cast<int64_t>(shifted[0])) * multipliers[0];
+    for (int pos = 1; pos < ngram; ++pos) {
+        mixedBits ^= static_cast<uint64_t>(static_cast<int64_t>(shifted[pos])) * multipliers[pos];
+    }
+    const int64_t mixedSigned = static_cast<int64_t>(mixedBits);
+    const int64_t vocab = headVocabSizes[head];
+    int64_t rem = mixedSigned % vocab;
+    if (rem < 0) rem += vocab;
+    const int64_t hashRow = headOffsets[head] + rem;
+
+    const int shardIdx = static_cast<int>(hashRow / rowsPerShard);
+    const int localRow = static_cast<int>(hashRow % rowsPerShard);
+    if (shardIdx < 0 || shardIdx >= shardCount || localRow < 0 || localRow >= rowsPerShard) return;
+
+    const uint8_t * __restrict__ srcRow = shardPtrs[shardIdx] + static_cast<size_t>(localRow) * headDim;
+    float * __restrict__ dstRow = output + (static_cast<size_t>(row) * ngramHeads + head) * headDim;
+    if (headDim == 256 && blockDim.x == 128 &&
+        ((reinterpret_cast<uintptr_t>(srcRow) & 1u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dstRow) & 7u) == 0u)) {
+        const uint16_t pair = reinterpret_cast<const uint16_t *>(srcRow)[tid];
+        reinterpret_cast<float2 *>(dstRow)[tid] = make_float2(fp8Lut[pair & 0xffu], fp8Lut[pair >> 8]);
+    } else {
+        for (int c = tid; c < headDim; c += blockDim.x) {
+            dstRow[c] = fp8Lut[srcRow[c]];
+        }
+    }
+}
+
+// High-throughput coalesced PCIe pinned PLE gather for headDim==256, ngramHeads==8:
+// 1 CTA (128 threads) handles all 8 heads of 1 token (8 subwarps x 16 lanes).
+// Each 16-lane subwarp issues a single coalesced 256-byte (16 x uint4) PCIe read
+// and decodes via __shared__ sLut[256] into 4 coalesced float4 HBM stores.
+__global__ __launch_bounds__(128)
+void Qwen4GatherPinnedPle256Kernel(
+        const int32_t * __restrict__ tokenIds,
+        const int32_t * __restrict__ history,
+        uint8_t *const * __restrict__ shardPtrs,
+        const uint64_t * __restrict__ multipliers,
+        const int64_t * __restrict__ headVocabSizes,
+        const int64_t * __restrict__ headOffsets,
+        const float * __restrict__ fp8Lut,
+        float * __restrict__ output,
+        int rows, int rowsPerShard, int shardCount,
+        int headsPerNgram, int eosToken) {
+    __shared__ float sLut[256];
+    const int tid = threadIdx.x;
+    sLut[tid] = fp8Lut[tid];
+    sLut[tid + 128] = fp8Lut[tid + 128];
+    __syncthreads();
+
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int head = tid >> 4;     // 0..7
+    const int lane16 = tid & 15;   // 0..15 (16 bytes each = 256 bytes/head)
+    const unsigned submask = 0xffffu << ((tid & 31) & ~15);
+    const int leader = (tid & 31) & ~15;
+
+    uintptr_t srcPtrInt = 0;
+    if (lane16 == 0) {
+        const int tok = tokenIds[row];
+        const int p1 = (row >= 1) ? tokenIds[row - 1] : history[0];
+        const int p2 = (row >= 1 && tokenIds[row - 1] == eosToken)
+            ? eosToken
+            : ((row >= 2) ? tokenIds[row - 2] : ((row == 1) ? history[0] : history[1]));
+        const int shifted[3] = {tok, p1, p2};
+        const int ngram = head / headsPerNgram + 2;
+        uint64_t mixedBits = static_cast<uint64_t>(static_cast<int64_t>(shifted[0])) * multipliers[0];
+        for (int pos = 1; pos < ngram; ++pos) {
+            mixedBits ^= static_cast<uint64_t>(static_cast<int64_t>(shifted[pos])) * multipliers[pos];
+        }
+        const int64_t mixedSigned = static_cast<int64_t>(mixedBits);
+        const int64_t vocab = headVocabSizes[head];
+        int64_t rem = mixedSigned % vocab;
+        if (rem < 0) rem += vocab;
+        const int64_t hashRow = headOffsets[head] + rem;
+        const int shardIdx = static_cast<int>(hashRow / rowsPerShard);
+        const int localRow = static_cast<int>(hashRow % rowsPerShard);
+        if (shardIdx >= 0 && shardIdx < shardCount && localRow >= 0 && localRow < rowsPerShard) {
+            srcPtrInt = reinterpret_cast<uintptr_t>(shardPtrs[shardIdx] + static_cast<size_t>(localRow) * 256);
+        }
+    }
+    const unsigned lo = __shfl_sync(submask, static_cast<unsigned>(srcPtrInt & 0xffffffffull), leader);
+    const unsigned hi = __shfl_sync(submask, static_cast<unsigned>(srcPtrInt >> 32), leader);
+    const uintptr_t ptr = (static_cast<uintptr_t>(hi) << 32) | static_cast<uintptr_t>(lo);
+    if (!ptr) return;
+
+    const uint4 packed = reinterpret_cast<const uint4 *>(ptr)[lane16];
+    float4 *dst4 = reinterpret_cast<float4 *>(output + (static_cast<size_t>(row) * 8 + head) * 256) + lane16 * 4;
+    auto decode4 = [&](unsigned w) -> float4 {
+        return make_float4(sLut[w & 0xffu], sLut[(w >> 8) & 0xffu], sLut[(w >> 16) & 0xffu], sLut[w >> 24]);
+    };
+    dst4[0] = decode4(packed.x);
+    dst4[1] = decode4(packed.y);
+    dst4[2] = decode4(packed.z);
+    dst4[3] = decode4(packed.w);
+}
+
+// High-throughput coalesced PCIe pinned PLE gather for headDim==128, ngramHeads==16:
+// 1 CTA (128 threads) handles all 16 heads of 1 token (16 subwarps x 8 lanes).
+// Each 8-lane subwarp issues a single coalesced 128-byte (8 x uint4) PCIe cacheline read
+// and decodes via __shared__ sLut[256] into 4 float4 HBM stores.
+__global__ __launch_bounds__(128)
+void Qwen4GatherPinnedPle128Kernel(
+        const int32_t * __restrict__ tokenIds,
+        const int32_t * __restrict__ history,
+        uint8_t *const * __restrict__ shardPtrs,
+        const uint64_t * __restrict__ multipliers,
+        const int64_t * __restrict__ headVocabSizes,
+        const int64_t * __restrict__ headOffsets,
+        const float * __restrict__ fp8Lut,
+        float * __restrict__ output,
+        int rows, int rowsPerShard, int shardCount,
+        int headsPerNgram, int eosToken) {
+    __shared__ float sLut[256];
+    __shared__ int sTok[3];
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x;
+    sLut[tid] = fp8Lut[tid];
+    sLut[tid + 128] = fp8Lut[tid + 128];
+    if (tid == 0 && row < rows) {
+        const int tok = tokenIds[row];
+        const int p1 = (row >= 1) ? tokenIds[row - 1] : history[0];
+        const int p2 = (row >= 1 && tokenIds[row - 1] == eosToken)
+            ? eosToken
+            : ((row >= 2) ? tokenIds[row - 2] : ((row == 1) ? history[0] : history[1]));
+        sTok[0] = tok;
+        sTok[1] = p1;
+        sTok[2] = p2;
+    }
+    __syncthreads();
+    if (row >= rows) return;
+
+    const int head = tid >> 3;     // 0..15
+    const int lane8 = tid & 7;     // 0..7 (16 bytes each = 128 bytes/head = 1 PCIe cacheline)
+    const int leader = (tid & 31) & ~7;
+    const unsigned submask = 0xffu << leader;
+
+    uintptr_t srcPtrInt = 0;
+    if (lane8 == 0) {
+        const int ngram = head / headsPerNgram + 2;
+        uint64_t mixedBits = static_cast<uint64_t>(static_cast<int64_t>(sTok[0])) * multipliers[0];
+        for (int pos = 1; pos < ngram; ++pos) {
+            mixedBits ^= static_cast<uint64_t>(static_cast<int64_t>(sTok[pos])) * multipliers[pos];
+        }
+        const int64_t mixedSigned = static_cast<int64_t>(mixedBits);
+        const int64_t vocab = headVocabSizes[head];
+        int64_t rem = mixedSigned % vocab;
+        if (rem < 0) rem += vocab;
+        const int64_t hashRow = headOffsets[head] + rem;
+        const int shardIdx = static_cast<int>(hashRow / rowsPerShard);
+        const int localRow = static_cast<int>(hashRow % rowsPerShard);
+        if (shardIdx >= 0 && shardIdx < shardCount && localRow >= 0 && localRow < rowsPerShard) {
+            srcPtrInt = reinterpret_cast<uintptr_t>(shardPtrs[shardIdx] + static_cast<size_t>(localRow) * 128);
+        }
+    }
+    const unsigned lo = __shfl_sync(submask, static_cast<unsigned>(srcPtrInt & 0xffffffffull), leader);
+    const unsigned hi = __shfl_sync(submask, static_cast<unsigned>(srcPtrInt >> 32), leader);
+    const uintptr_t ptr = (static_cast<uintptr_t>(hi) << 32) | static_cast<uintptr_t>(lo);
+    if (!ptr) return;
+
+    const uint4 packed = reinterpret_cast<const uint4 *>(ptr)[lane8];
+    float4 *dst4 = reinterpret_cast<float4 *>(output + (static_cast<size_t>(row) * 16 + head) * 128) + lane8 * 4;
+    auto decode4 = [&](unsigned w) -> float4 {
+        return make_float4(sLut[w & 0xffu], sLut[(w >> 8) & 0xffu], sLut[(w >> 16) & 0xffu], sLut[w >> 24]);
+    };
+    dst4[0] = decode4(packed.x);
+    dst4[1] = decode4(packed.y);
+    dst4[2] = decode4(packed.z);
+    dst4[3] = decode4(packed.w);
+}
+
+static std::mutex g_fastllmPinnedPleRegMutex;
+} // namespace
+
+void FastllmCudaQwen4DestroyPinnedPle(void *opaque) {
+    auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
+    if (!ctx) return;
+    int prevDev = -1;
+    cudaGetDevice(&prevDev);
+    if (ctx->device >= 0) cudaSetDevice(ctx->device);
+    if (ctx->dShardPtrs) cudaFree(ctx->dShardPtrs);
+    if (ctx->dMultipliers) cudaFree(ctx->dMultipliers);
+    if (ctx->dHeadVocabSizes) cudaFree(ctx->dHeadVocabSizes);
+    if (ctx->dHeadOffsets) cudaFree(ctx->dHeadOffsets);
+    if (ctx->dFp8Lut) cudaFree(ctx->dFp8Lut);
+    {
+        std::lock_guard<std::mutex> regLock(g_fastllmPinnedPleRegMutex);
+        for (void *p : ctx->registeredHostPtrs) {
+            cudaHostUnregister(p);
+        }
+    }
+    if (prevDev >= 0) cudaSetDevice(prevDev);
+    delete ctx;
+}
+
+void *FastllmCudaQwen4CreatePinnedPle(
+        int device,
+        const void *const *hostShards, const size_t *shardBytes, int shardCount,
+        int rowsPerShard, int ngramHeads, int headsPerNgram, int ngramHeadDim, int eosToken,
+        const uint64_t *multipliers, int multCount,
+        const int64_t *headVocabSizes, const int64_t *headOffsets,
+        const float *fp8Lut256) {
+    if (!hostShards || !shardBytes || shardCount <= 0 || rowsPerShard <= 0 ||
+        ngramHeads <= 0 || headsPerNgram <= 0 || ngramHeadDim <= 0 ||
+        !multipliers || multCount < 3 || !headVocabSizes || !headOffsets || !fp8Lut256) {
+        return nullptr;
+    }
+    int prevDev = -1;
+    cudaGetDevice(&prevDev);
+    if (cudaSetDevice(device) != cudaSuccess) return nullptr;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess || !prop.canMapHostMemory) {
+        if (prevDev >= 0) cudaSetDevice(prevDev);
+        return nullptr;
+    }
+    auto *ctx = new FastllmQwen4PinnedPleContext();
+    ctx->device = device;
+    ctx->shardCount = shardCount;
+    ctx->rowsPerShard = rowsPerShard;
+    ctx->ngramHeads = ngramHeads;
+    ctx->headsPerNgram = headsPerNgram;
+    ctx->ngramHeadDim = ngramHeadDim;
+    ctx->eosToken = eosToken;
+
+    std::vector<uint8_t *> devPtrs(shardCount, nullptr);
+    bool ok = true;
+    {
+    std::lock_guard<std::mutex> regLock(g_fastllmPinnedPleRegMutex);
+    for (int i = 0; i < shardCount; ++i) {
+        void *hPtr = const_cast<void *>(hostShards[i]);
+        cudaError_t rc = cudaHostRegister(hPtr, shardBytes[i], cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+        if (rc == cudaSuccess) {
+            ctx->registeredHostPtrs.push_back(hPtr);
+        } else if (rc == cudaErrorHostMemoryAlreadyRegistered) {
+            cudaGetLastError();
+        } else {
+            cudaGetLastError();
+            ok = false;
+            break;
+        }
+        void *dPtr = nullptr;
+        if (cudaHostGetDevicePointer(&dPtr, hPtr, 0) != cudaSuccess || !dPtr) {
+            cudaGetLastError();
+            ok = false;
+            break;
+        }
+        if ((reinterpret_cast<uintptr_t>(dPtr) & 15u) != 0u) {
+            ctx->shardsAligned16 = false;
+        }
+        devPtrs[i] = static_cast<uint8_t *>(dPtr);
+    }
+    }
+    if (ok) {
+        if (cudaMalloc(&ctx->dShardPtrs, size_t(shardCount) * sizeof(uint8_t *)) != cudaSuccess ||
+            cudaMalloc(&ctx->dMultipliers, size_t(multCount) * sizeof(uint64_t)) != cudaSuccess ||
+            cudaMalloc(&ctx->dHeadVocabSizes, size_t(ngramHeads) * sizeof(int64_t)) != cudaSuccess ||
+            cudaMalloc(&ctx->dHeadOffsets, size_t(ngramHeads) * sizeof(int64_t)) != cudaSuccess ||
+            cudaMalloc(&ctx->dFp8Lut, 256 * sizeof(float)) != cudaSuccess ||
+            cudaMemcpy(ctx->dShardPtrs, devPtrs.data(), size_t(shardCount) * sizeof(uint8_t *), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(ctx->dMultipliers, multipliers, size_t(multCount) * sizeof(uint64_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(ctx->dHeadVocabSizes, headVocabSizes, size_t(ngramHeads) * sizeof(int64_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(ctx->dHeadOffsets, headOffsets, size_t(ngramHeads) * sizeof(int64_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(ctx->dFp8Lut, fp8Lut256, 256 * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            ok = false;
+        }
+    }
+    if (prevDev >= 0) cudaSetDevice(prevDev);
+    if (!ok) {
+        FastllmCudaQwen4DestroyPinnedPle(ctx);
+        return nullptr;
+    }
+    return ctx;
+}
+
+bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
+                                     void *outputDevice, int rows) {
+    auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
+    if (!ctx || !tokenIdsDevice || !historyDevice || !outputDevice || rows <= 0 || rows > 65535) return false;
+    if (ctx->shardsAligned16 && rows >= 32 &&
+        (reinterpret_cast<uintptr_t>(outputDevice) & 15u) == 0u) {
+        if (ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16) {
+            Qwen4GatherPinnedPle128Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
+                static_cast<const int32_t *>(tokenIdsDevice),
+                static_cast<const int32_t *>(historyDevice),
+                ctx->dShardPtrs, ctx->dMultipliers, ctx->dHeadVocabSizes, ctx->dHeadOffsets, ctx->dFp8Lut,
+                static_cast<float *>(outputDevice),
+                rows, ctx->rowsPerShard, ctx->shardCount,
+                ctx->headsPerNgram, ctx->eosToken);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (ctx->ngramHeadDim == 256 && ctx->ngramHeads == 8) {
+            Qwen4GatherPinnedPle256Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
+                static_cast<const int32_t *>(tokenIdsDevice),
+                static_cast<const int32_t *>(historyDevice),
+                ctx->dShardPtrs, ctx->dMultipliers, ctx->dHeadVocabSizes, ctx->dHeadOffsets, ctx->dFp8Lut,
+                static_cast<float *>(outputDevice),
+                rows, ctx->rowsPerShard, ctx->shardCount,
+                ctx->headsPerNgram, ctx->eosToken);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
+    Qwen4GatherPinnedPleKernel<<<dim3(ctx->ngramHeads, rows), 128, 0, cudaStreamPerThread>>>(
+        static_cast<const int32_t *>(tokenIdsDevice),
+        static_cast<const int32_t *>(historyDevice),
+        ctx->dShardPtrs, ctx->dMultipliers, ctx->dHeadVocabSizes, ctx->dHeadOffsets, ctx->dFp8Lut,
+        static_cast<float *>(outputDevice),
+        rows, ctx->rowsPerShard, ctx->shardCount,
+        ctx->ngramHeads, ctx->headsPerNgram, ctx->ngramHeadDim, ctx->eosToken);
+    return cudaGetLastError() == cudaSuccess;
+}
+#endif
+
+namespace {
+
+// Fused CausalDepthwiseConv1D(kernel=4, silu=true) + GdnPostConvExactHalf128.
+// Preserves exact FP16 SiluHalfRZ + FP32 RMSNorm + FP16 half2 rounding boundaries
+// while eliminating the 67 MB intermediate convolved QKV buffer write + read per layer.
+// Grid: dim3(keyHeads, batch * chunks), Block: 128 threads (4 warps x 16 tokens = 64 tokens/CTA).
+template <bool WRITE_DEAD_OUTPUTS, bool INITIALIZE_STATE>
+__global__ __launch_bounds__(128)
+void FastllmQwen35GdnConvPostConvExactHalf128Kernel(
+        const half * __restrict__ qkvInput,
+        const float * __restrict__ convWeight,
+        float * __restrict__ convState,
+        const float * __restrict__ normWeight,
+        const half * __restrict__ gInput,
+        const half * __restrict__ betaInput,
+        half * __restrict__ qOutput,
+        half * __restrict__ kOutput,
+        half * __restrict__ vOutput,
+        half * __restrict__ gOutput,
+        half * __restrict__ betaOutput,
+        half * __restrict__ kBetaOutput,
+        half * __restrict__ vBetaOutput,
+        int seqLen, int paddedSeqLen, int chunks,
+        int keyHeads, int valueHeads, float eps, half qScale) {
+    constexpr int CHANNELS = 128;
+    constexpr int WARP_TOKENS = 16;
+
+    const int head = blockIdx.x;
+    const int batchIndex = blockIdx.y / chunks;
+    const int chunkIdx = blockIdx.y - batchIndex * chunks;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int begin = chunkIdx * 64 + warp * WARP_TOKENS;
+    const int headGroup = valueHeads / keyHeads;
+
+    const int totalChannels = (keyHeads * 2 + valueHeads) * CHANNELS;
+    const size_t inputStride = static_cast<size_t>(totalChannels);
+    const half *qkvBatch = qkvInput + static_cast<size_t>(batchIndex) * seqLen * inputStride;
+    float *stateBatch = convState + static_cast<size_t>(batchIndex) * totalChannels * 4;
+    const float4 *convW4 = reinterpret_cast<const float4 *>(convWeight);
+
+    const int validEnd = max(0, min(WARP_TOKENS, seqLen - begin));
+
+    auto loadTok4 = [&](int tok, int chHead) -> float4 {
+        const half2 *row2 = reinterpret_cast<const half2 *>(
+            qkvBatch + static_cast<size_t>(tok) * inputStride + chHead);
+        const float2 lo = __half22float2(row2[lane]);
+        const float2 hi = __half22float2(row2[lane + 32]);
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    };
+    auto loadHist4 = [&](int tap, int c0, int c1, int c2, int c3) -> float4 {
+        if constexpr (INITIALIZE_STATE) {
+            return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            return make_float4(
+                stateBatch[static_cast<size_t>(c0) * 4 + tap],
+                stateBatch[static_cast<size_t>(c1) * 4 + tap],
+                stateBatch[static_cast<size_t>(c2) * 4 + tap],
+                stateBatch[static_cast<size_t>(c3) * 4 + tap]);
+        }
+    };
+    auto updateState4 = [&](int chHead, int c0, int c1, int c2, int c3) {
+        const int take = min(seqLen, 4);
+        float4 nh[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) nh[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < take; ++i) {
+            nh[4 - take + i] = loadTok4(seqLen - take + i, chHead);
+        }
+        if (take < 4) {
+            for (int i = 0; i < 4 - take; ++i) {
+                nh[i] = loadHist4(i + take, c0, c1, c2, c3);
+            }
+        }
+        float *h0 = stateBatch + static_cast<size_t>(c0) * 4;
+        float *h1 = stateBatch + static_cast<size_t>(c1) * 4;
+        float *h2 = stateBatch + static_cast<size_t>(c2) * 4;
+        float *h3 = stateBatch + static_cast<size_t>(c3) * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            h0[i] = nh[i].x;
+            h1[i] = nh[i].y;
+            h2[i] = nh[i].z;
+            h3[i] = nh[i].w;
+        }
+    };
+
+    // ==================== LOOP 1: Q & K Conv + RMSNorm + q/k/kBeta/g ====================
+    if (validEnd > 0) {
+        const int qChHead = head * CHANNELS;
+        const int kChHead = (keyHeads + head) * CHANNELS;
+        const int qc0 = qChHead + lane * 2, qc1 = qc0 + 1;
+        const int qc2 = qChHead + (lane + 32) * 2, qc3 = qc2 + 1;
+        const int kc0 = kChHead + lane * 2, kc1 = kc0 + 1;
+        const int kc2 = kChHead + (lane + 32) * 2, kc3 = kc2 + 1;
+
+        const float4 qw0 = convW4[qc0], qw1 = convW4[qc1], qw2 = convW4[qc2], qw3 = convW4[qc3];
+        const float4 kw0 = convW4[kc0], kw1 = convW4[kc1], kw2 = convW4[kc2], kw3 = convW4[kc3];
+
+        float4 qA = (begin < 3) ? loadHist4(begin + 1, qc0, qc1, qc2, qc3) : loadTok4(begin - 3, qChHead);
+        float4 qB = (begin < 2) ? loadHist4(begin + 2, qc0, qc1, qc2, qc3) : loadTok4(begin - 2, qChHead);
+        float4 qC = (begin < 1) ? loadHist4(begin + 3, qc0, qc1, qc2, qc3) : loadTok4(begin - 1, qChHead);
+        float4 kA = (begin < 3) ? loadHist4(begin + 1, kc0, kc1, kc2, kc3) : loadTok4(begin - 3, kChHead);
+        float4 kB = (begin < 2) ? loadHist4(begin + 2, kc0, kc1, kc2, kc3) : loadTok4(begin - 2, kChHead);
+        float4 kC = (begin < 1) ? loadHist4(begin + 3, kc0, kc1, kc2, kc3) : loadTok4(begin - 1, kChHead);
+
+        if (begin == 0) {
+            updateState4(qChHead, qc0, qc1, qc2, qc3);
+            updateState4(kChHead, kc0, kc1, kc2, kc3);
+        }
+
+        const float w0 = __ldg(normWeight + lane * 2);
+        const float w1 = __ldg(normWeight + lane * 2 + 1);
+        const float w2 = __ldg(normWeight + (lane + 32) * 2);
+        const float w3 = __ldg(normWeight + (lane + 32) * 2 + 1);
+        const half2 qScale2 = __halves2half2(qScale, qScale);
+
+        for (int offset = 0; offset < validEnd; ++offset) {
+            const int token = begin + offset;
+            const int row = batchIndex * seqLen + token;
+
+            const float4 qD = loadTok4(token, qChHead);
+            const float qv0 = fmaf(qD.x, qw0.w, fmaf(qC.x, qw0.z, fmaf(qB.x, qw0.y, qA.x * qw0.x)));
+            const float qv1 = fmaf(qD.y, qw1.w, fmaf(qC.y, qw1.z, fmaf(qB.y, qw1.y, qA.y * qw1.x)));
+            const float qv2 = fmaf(qD.z, qw2.w, fmaf(qC.z, qw2.z, fmaf(qB.z, qw2.y, qA.z * qw2.x)));
+            const float qv3 = fmaf(qD.w, qw3.w, fmaf(qC.w, qw3.z, fmaf(qB.w, qw3.y, qA.w * qw3.x)));
+            qA = qB; qB = qC; qC = qD;
+
+            const float4 kD = loadTok4(token, kChHead);
+            const float kv0 = fmaf(kD.x, kw0.w, fmaf(kC.x, kw0.z, fmaf(kB.x, kw0.y, kA.x * kw0.x)));
+            const float kv1 = fmaf(kD.y, kw1.w, fmaf(kC.y, kw1.z, fmaf(kB.y, kw1.y, kA.y * kw1.x)));
+            const float kv2 = fmaf(kD.z, kw2.w, fmaf(kC.z, kw2.z, fmaf(kB.z, kw2.y, kA.z * kw2.x)));
+            const float kv3 = fmaf(kD.w, kw3.w, fmaf(kC.w, kw3.z, fmaf(kB.w, kw3.y, kA.w * kw3.x)));
+            kA = kB; kB = kC; kC = kD;
+
+            // Preserve exact FP16 SiluHalfRZ rounding boundary before RMSNorm.
+            const float2 qValue0 = make_float2(
+                __half2float(fastllm::cuda_conv::SiluHalfRZ(qv0)),
+                __half2float(fastllm::cuda_conv::SiluHalfRZ(qv1)));
+            const float2 qValue1 = make_float2(
+                __half2float(fastllm::cuda_conv::SiluHalfRZ(qv2)),
+                __half2float(fastllm::cuda_conv::SiluHalfRZ(qv3)));
+            const float2 kValue0 = make_float2(
+                __half2float(fastllm::cuda_conv::SiluHalfRZ(kv0)),
+                __half2float(fastllm::cuda_conv::SiluHalfRZ(kv1)));
+            const float2 kValue1 = make_float2(
+                __half2float(fastllm::cuda_conv::SiluHalfRZ(kv2)),
+                __half2float(fastllm::cuda_conv::SiluHalfRZ(kv3)));
+
+            float qSum0 = qValue0.x * qValue0.x + qValue0.y * qValue0.y;
+            float qSum1 = qValue1.x * qValue1.x + qValue1.y * qValue1.y;
+            float kSum0 = kValue0.x * kValue0.x + kValue0.y * kValue0.y;
+            float kSum1 = kValue1.x * kValue1.x + kValue1.y * kValue1.y;
+            #pragma unroll
+            for (int sh = 16; sh > 0; sh >>= 1) {
+                qSum0 += __shfl_down_sync(0xffffffffu, qSum0, sh);
+                qSum1 += __shfl_down_sync(0xffffffffu, qSum1, sh);
+                kSum0 += __shfl_down_sync(0xffffffffu, kSum0, sh);
+                kSum1 += __shfl_down_sync(0xffffffffu, kSum1, sh);
+            }
+            float qNormScale = 0.0f;
+            float kNormScale = 0.0f;
+            if (lane == 0) {
+                qNormScale = rsqrtf((qSum0 + qSum1) / CHANNELS + eps);
+                kNormScale = rsqrtf((kSum0 + kSum1) / CHANNELS + eps);
+            }
+            qNormScale = __shfl_sync(0xffffffffu, qNormScale, 0);
+            kNormScale = __shfl_sync(0xffffffffu, kNormScale, 0);
+
+            const half2 qNormHalf0 = __float22half2_rn(make_float2(
+                qValue0.x * qNormScale * w0, qValue0.y * qNormScale * w1));
+            const half2 qNormHalf1 = __float22half2_rn(make_float2(
+                qValue1.x * qNormScale * w2, qValue1.y * qNormScale * w3));
+            const half2 kNormHalf0 = __float22half2_rn(make_float2(
+                kValue0.x * kNormScale * w0, kValue0.y * kNormScale * w1));
+            const half2 kNormHalf1 = __float22half2_rn(make_float2(
+                kValue1.x * kNormScale * w2, kValue1.y * kNormScale * w3));
+            const half2 qScaled0 = __hmul2(qNormHalf0, qScale2);
+            const half2 qScaled1 = __hmul2(qNormHalf1, qScale2);
+
+            for (int group = 0; group < headGroup; ++group) {
+                const int valueHead = head * headGroup + group;
+                const size_t scalarIdx = static_cast<size_t>(row) * valueHeads + valueHead;
+                const half betaVal = betaInput[scalarIdx];
+                const half2 beta2 = __halves2half2(betaVal, betaVal);
+                const size_t outputRow =
+                    (static_cast<size_t>(batchIndex) * valueHeads + valueHead) * paddedSeqLen + token;
+                const size_t outputBase = outputRow * CHANNELS;
+                half2 *qOut2 = reinterpret_cast<half2 *>(qOutput + outputBase);
+                half2 *kOut2 = reinterpret_cast<half2 *>(kOutput + outputBase);
+                half2 *kBetaOut2 = reinterpret_cast<half2 *>(kBetaOutput + outputBase);
+                qOut2[lane] = qScaled0;
+                qOut2[lane + 32] = qScaled1;
+                kOut2[lane] = kNormHalf0;
+                kOut2[lane + 32] = kNormHalf1;
+                kBetaOut2[lane] = __hmul2(kNormHalf0, beta2);
+                kBetaOut2[lane + 32] = __hmul2(kNormHalf1, beta2);
+                if (lane == 0) {
+                    gOutput[outputRow] = gInput[scalarIdx];
+                    if constexpr (WRITE_DEAD_OUTPUTS) {
+                        betaOutput[outputRow] = betaVal;
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== LOOP 2: Per-Group V Conv + vBeta ====================
+    for (int group = 0; group < headGroup; ++group) {
+        const int valueHead = head * headGroup + group;
+        if (validEnd > 0) {
+            const int vChHead = (keyHeads * 2 + valueHead) * CHANNELS;
+            const int vc0 = vChHead + lane * 2, vc1 = vc0 + 1;
+            const int vc2 = vChHead + (lane + 32) * 2, vc3 = vc2 + 1;
+            const float4 vw0 = convW4[vc0], vw1 = convW4[vc1], vw2 = convW4[vc2], vw3 = convW4[vc3];
+
+            float4 vA = (begin < 3) ? loadHist4(begin + 1, vc0, vc1, vc2, vc3) : loadTok4(begin - 3, vChHead);
+            float4 vB = (begin < 2) ? loadHist4(begin + 2, vc0, vc1, vc2, vc3) : loadTok4(begin - 2, vChHead);
+            float4 vC = (begin < 1) ? loadHist4(begin + 3, vc0, vc1, vc2, vc3) : loadTok4(begin - 1, vChHead);
+
+            if (begin == 0) {
+                updateState4(vChHead, vc0, vc1, vc2, vc3);
+            }
+
+            for (int offset = 0; offset < validEnd; ++offset) {
+                const int token = begin + offset;
+                const int row = batchIndex * seqLen + token;
+
+                const float4 vD = loadTok4(token, vChHead);
+                const float vv0 = fmaf(vD.x, vw0.w, fmaf(vC.x, vw0.z, fmaf(vB.x, vw0.y, vA.x * vw0.x)));
+                const float vv1 = fmaf(vD.y, vw1.w, fmaf(vC.y, vw1.z, fmaf(vB.y, vw1.y, vA.y * vw1.x)));
+                const float vv2 = fmaf(vD.z, vw2.w, fmaf(vC.z, vw2.z, fmaf(vB.z, vw2.y, vA.z * vw2.x)));
+                const float vv3 = fmaf(vD.w, vw3.w, fmaf(vC.w, vw3.z, fmaf(vB.w, vw3.y, vA.w * vw3.x)));
+                vA = vB; vB = vC; vC = vD;
+
+                const half2 vVal0 = __halves2half2(
+                    fastllm::cuda_conv::SiluHalfRZ(vv0),
+                    fastllm::cuda_conv::SiluHalfRZ(vv1));
+                const half2 vVal1 = __halves2half2(
+                    fastllm::cuda_conv::SiluHalfRZ(vv2),
+                    fastllm::cuda_conv::SiluHalfRZ(vv3));
+
+                const size_t scalarIdx = static_cast<size_t>(row) * valueHeads + valueHead;
+                const half betaVal = betaInput[scalarIdx];
+                const half2 beta2 = __halves2half2(betaVal, betaVal);
+                const size_t outputRow =
+                    (static_cast<size_t>(batchIndex) * valueHeads + valueHead) * paddedSeqLen + token;
+                const size_t outputBase = outputRow * CHANNELS;
+                half2 *vBetaOut2 = reinterpret_cast<half2 *>(vBetaOutput + outputBase);
+                if constexpr (WRITE_DEAD_OUTPUTS) {
+                    half2 *vOut2 = reinterpret_cast<half2 *>(vOutput + outputBase);
+                    vOut2[lane] = vVal0;
+                    vOut2[lane + 32] = vVal1;
+                }
+                vBetaOut2[lane] = __hmul2(vVal0, beta2);
+                vBetaOut2[lane + 32] = __hmul2(vVal1, beta2);
+            }
+        }
+    }
+
+    // ==================== PADDING ZERO-FILL (token >= seqLen) ====================
+    if (validEnd < WARP_TOKENS) {
+        const half2 zero2 = __float2half2_rn(0.0f);
+        const half zero1 = __float2half(0.0f);
+        for (int offset = validEnd; offset < WARP_TOKENS; ++offset) {
+            const int token = begin + offset;
+            if (token >= paddedSeqLen) break;
+            for (int group = 0; group < headGroup; ++group) {
+                const int valueHead = head * headGroup + group;
+                const size_t outputRow =
+                    (static_cast<size_t>(batchIndex) * valueHeads + valueHead) * paddedSeqLen + token;
+                const size_t outputBase = outputRow * CHANNELS;
+                half2 *qOut2 = reinterpret_cast<half2 *>(qOutput + outputBase);
+                half2 *kOut2 = reinterpret_cast<half2 *>(kOutput + outputBase);
+                half2 *kBetaOut2 = reinterpret_cast<half2 *>(kBetaOutput + outputBase);
+                half2 *vBetaOut2 = reinterpret_cast<half2 *>(vBetaOutput + outputBase);
+                qOut2[lane] = zero2;
+                qOut2[lane + 32] = zero2;
+                kOut2[lane] = zero2;
+                kOut2[lane + 32] = zero2;
+                kBetaOut2[lane] = zero2;
+                kBetaOut2[lane + 32] = zero2;
+                vBetaOut2[lane] = zero2;
+                vBetaOut2[lane + 32] = zero2;
+                if constexpr (WRITE_DEAD_OUTPUTS) {
+                    half2 *vOut2 = reinterpret_cast<half2 *>(vOutput + outputBase);
+                    vOut2[lane] = zero2;
+                    vOut2[lane + 32] = zero2;
+                }
+                if (lane == 0) {
+                    gOutput[outputRow] = zero1;
+                    if constexpr (WRITE_DEAD_OUTPUTS) {
+                        betaOutput[outputRow] = zero1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool FastllmCudaQwen35GdnConvPostConvExactFloat16(
+        const fastllm::Data &qkvInput, const fastllm::Data &convWeight,
+        fastllm::Data &convState, const fastllm::Data &normWeight,
+        const fastllm::Data &gInput, const fastllm::Data &betaInput,
+        int batch, int seqLen, int keyHeads, int valueHeads,
+        int kDim, int vDim, float normEps, float qScale,
+        fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
+        fastllm::Data &g, fastllm::Data &beta,
+        fastllm::Data &kBeta, fastllm::Data &vBeta) {
+    auto isDenseCuda = [](const fastllm::Data &data) {
+        if (data.dataDevice != fastllm::DataDevice::CUDA ||
+            data.cudaData == nullptr || data.dims.empty() ||
+            data.strides.size() != data.dims.size()) {
+            return false;
+        }
+        uint64_t expected = 1;
+        for (int i = (int)data.dims.size() - 1; i >= 0; i--) {
+            if (data.strides[i] != expected) return false;
+            expected *= (uint64_t)data.dims[i];
+        }
+        return true;
+    };
+    const int totalChannels = (keyHeads * 2 + valueHeads) * kDim;
+    if (batch <= 0 || seqLen <= 0 ||
+        keyHeads <= 0 || valueHeads < keyHeads ||
+        valueHeads % keyHeads != 0 ||
+        kDim != 128 || vDim != 128 ||
+        !std::isfinite(normEps) || normEps < 0.0f ||
+        !std::isfinite(qScale) ||
+        qkvInput.dataType != fastllm::DataType::FLOAT16 ||
+        convWeight.dataType != fastllm::DataType::FLOAT32 ||
+        gInput.dataType != fastllm::DataType::FLOAT16 ||
+        betaInput.dataType != fastllm::DataType::FLOAT16 ||
+        normWeight.dataType != fastllm::DataType::FLOAT32 ||
+        !isDenseCuda(qkvInput) || !isDenseCuda(convWeight) ||
+        !isDenseCuda(gInput) || !isDenseCuda(betaInput) || !isDenseCuda(normWeight) ||
+        qkvInput.Count(0) != static_cast<uint64_t>(batch) * seqLen * totalChannels ||
+        convWeight.Count(0) != static_cast<uint64_t>(totalChannels) * 4 ||
+        gInput.Count(0) != static_cast<uint64_t>(batch) * seqLen * valueHeads ||
+        betaInput.Count(0) != static_cast<uint64_t>(batch) * seqLen * valueHeads ||
+        normWeight.Count(0) != static_cast<uint64_t>(kDim)) {
+        return false;
+    }
+
+    if (!convState.dims.empty() &&
+        (convState.dims != std::vector<int>({batch, totalChannels, 4}) ||
+         convState.dataType != fastllm::DataType::FLOAT32 ||
+         convState.dataDevice != fastllm::DataDevice::CUDA)) {
+        return false;
+    }
+
+    int prevDev = -1;
+    const int targetDev = qkvInput.dataDeviceIds.empty() ? FastllmCudaGetDevice() : qkvInput.dataDeviceIds[0];
+    cudaGetDevice(&prevDev);
+    if (targetDev >= 0 && targetDev != prevDev) cudaSetDevice(targetDev);
+
+    bool initializeState = false;
+    if (convState.dims.empty()) {
+        convState.dataType = fastllm::DataType::FLOAT32;
+        convState.UpdateUnitSize();
+        convState.Resize({batch, totalChannels, 4});
+        convState.dataDevice = qkvInput.dataDevice;
+        convState.dataDeviceIds = qkvInput.dataDeviceIds;
+        convState.Allocate(false);
+        initializeState = true;
+    } else if (convState.cudaData == nullptr) {
+        convState.Allocate(false);
+        initializeState = true;
+    }
+    if (convState.cudaData == nullptr) {
+        if (prevDev >= 0 && prevDev != targetDev) cudaSetDevice(prevDev);
+        return false;
+    }
+
+    const int chunks = (seqLen + 63) / 64;
+    const int paddedSeqLen = chunks * 64;
+    const char *skipDeadOutputsEnv = std::getenv(
+        "FASTLLM_CUDA_QWEN35_GDN_SKIP_DEAD_POSTCONV_OUTPUTS");
+    const bool skipDeadOutputs =
+        skipDeadOutputsEnv == nullptr || skipDeadOutputsEnv[0] == 0 ||
+        std::strcmp(skipDeadOutputsEnv, "0") != 0;
+
+    auto prepareOutput = [&](fastllm::Data &output, const std::vector<int> &dims) {
+        output.dataType = fastllm::DataType::FLOAT16;
+        output.dataDevice = qkvInput.dataDevice;
+        output.dataDeviceIds = qkvInput.dataDeviceIds;
+        output.Resize(dims);
+        output.Allocate(false);
+        return output.cudaData != nullptr;
+    };
+    bool ok =
+        prepareOutput(q, {batch, valueHeads, paddedSeqLen, kDim}) &&
+        prepareOutput(k, {batch, valueHeads, paddedSeqLen, kDim}) &&
+        prepareOutput(g, {batch, valueHeads, paddedSeqLen}) &&
+        prepareOutput(kBeta, {batch, valueHeads, paddedSeqLen, kDim}) &&
+        prepareOutput(vBeta, {batch, valueHeads, paddedSeqLen, vDim});
+    if (ok && !skipDeadOutputs) {
+        ok = prepareOutput(v, {batch, valueHeads, paddedSeqLen, vDim}) &&
+             prepareOutput(beta, {batch, valueHeads, paddedSeqLen});
+    }
+    if (!ok) {
+        if (prevDev >= 0 && prevDev != targetDev) cudaSetDevice(prevDev);
+        return false;
+    }
+
+    const dim3 grid(keyHeads, batch * chunks);
+    const half qScaleH = __float2half(qScale);
+    if (skipDeadOutputs) {
+        if (initializeState) {
+            FastllmQwen35GdnConvPostConvExactHalf128Kernel<false, true>
+                <<<grid, 128, 0, cudaStreamPerThread>>>(
+                static_cast<const half *>(qkvInput.cudaData),
+                static_cast<const float *>(convWeight.cudaData),
+                static_cast<float *>(convState.cudaData),
+                static_cast<const float *>(normWeight.cudaData),
+                static_cast<const half *>(gInput.cudaData),
+                static_cast<const half *>(betaInput.cudaData),
+                static_cast<half *>(q.cudaData), static_cast<half *>(k.cudaData),
+                nullptr, static_cast<half *>(g.cudaData), nullptr,
+                static_cast<half *>(kBeta.cudaData), static_cast<half *>(vBeta.cudaData),
+                seqLen, paddedSeqLen, chunks, keyHeads, valueHeads, normEps, qScaleH);
+        } else {
+            FastllmQwen35GdnConvPostConvExactHalf128Kernel<false, false>
+                <<<grid, 128, 0, cudaStreamPerThread>>>(
+                static_cast<const half *>(qkvInput.cudaData),
+                static_cast<const float *>(convWeight.cudaData),
+                static_cast<float *>(convState.cudaData),
+                static_cast<const float *>(normWeight.cudaData),
+                static_cast<const half *>(gInput.cudaData),
+                static_cast<const half *>(betaInput.cudaData),
+                static_cast<half *>(q.cudaData), static_cast<half *>(k.cudaData),
+                nullptr, static_cast<half *>(g.cudaData), nullptr,
+                static_cast<half *>(kBeta.cudaData), static_cast<half *>(vBeta.cudaData),
+                seqLen, paddedSeqLen, chunks, keyHeads, valueHeads, normEps, qScaleH);
+        }
+    } else {
+        if (initializeState) {
+            FastllmQwen35GdnConvPostConvExactHalf128Kernel<true, true>
+                <<<grid, 128, 0, cudaStreamPerThread>>>(
+                static_cast<const half *>(qkvInput.cudaData),
+                static_cast<const float *>(convWeight.cudaData),
+                static_cast<float *>(convState.cudaData),
+                static_cast<const float *>(normWeight.cudaData),
+                static_cast<const half *>(gInput.cudaData),
+                static_cast<const half *>(betaInput.cudaData),
+                static_cast<half *>(q.cudaData), static_cast<half *>(k.cudaData),
+                static_cast<half *>(v.cudaData), static_cast<half *>(g.cudaData),
+                static_cast<half *>(beta.cudaData),
+                static_cast<half *>(kBeta.cudaData), static_cast<half *>(vBeta.cudaData),
+                seqLen, paddedSeqLen, chunks, keyHeads, valueHeads, normEps, qScaleH);
+        } else {
+            FastllmQwen35GdnConvPostConvExactHalf128Kernel<true, false>
+                <<<grid, 128, 0, cudaStreamPerThread>>>(
+                static_cast<const half *>(qkvInput.cudaData),
+                static_cast<const float *>(convWeight.cudaData),
+                static_cast<float *>(convState.cudaData),
+                static_cast<const float *>(normWeight.cudaData),
+                static_cast<const half *>(gInput.cudaData),
+                static_cast<const half *>(betaInput.cudaData),
+                static_cast<half *>(q.cudaData), static_cast<half *>(k.cudaData),
+                static_cast<half *>(v.cudaData), static_cast<half *>(g.cudaData),
+                static_cast<half *>(beta.cudaData),
+                static_cast<half *>(kBeta.cudaData), static_cast<half *>(vBeta.cudaData),
+                seqLen, paddedSeqLen, chunks, keyHeads, valueHeads, normEps, qScaleH);
+        }
+    }
+    const cudaError_t err = cudaGetLastError();
+    if (prevDev >= 0 && prevDev != targetDev) cudaSetDevice(prevDev);
+    return err == cudaSuccess;
+}
+
+namespace fastllm::qwen4 {
+
+size_t BatchConv1DSpecBytes(int count) {
+    const size_t raw = size_t(std::max(1, count)) * sizeof(Qwen4BatchConv1DItem);
+    return (raw + 255u) & ~size_t(255u);
+}
+
+size_t BatchGdnSeqSpecBytes(int count) {
+    const size_t raw = size_t(std::max(1, count)) * sizeof(Qwen4BatchGdnSeqItem);
+    return (raw + 255u) & ~size_t(255u);
+}
+
+size_t BatchDecodePtrTableBytes(int count) {
+    const size_t raw = size_t(std::max(1, count)) * sizeof(float *);
+    return (raw + 255u) & ~size_t(255u);
+}
+
+bool FillBatchDecodeConv1DSpec(void *hostOut, const std::vector<Data*> &histories,
+                               int channels, int taps, int device) {
+    using namespace fastllm;
+    const int count = int(histories.size());
+    if (!hostOut || count <= 0 || count > 65535 || channels <= 0 || taps != 4) return false;
+    auto **dst = static_cast<float **>(hostOut);
+    const std::vector<int> shape{1, channels, taps};
+    for (int i = 0; i < count; ++i) {
+        const auto *st = histories[i];
+        if (!st || !Qwen4DenseCudaTensor(*st, device) || st->dataType != FLOAT32 ||
+            st->dims != shape || (reinterpret_cast<uintptr_t>(st->cudaData) & 15u) != 0u)
+            return false;
+        dst[i] = static_cast<float *>(st->cudaData);
+    }
+    return true;
+}
+
+bool FillBatchDecodeGdnSpec(void *hostOut, const std::vector<Data*> &states,
+                            int valueHeads, int device) {
+    using namespace fastllm;
+    const int count = int(states.size());
+    if (!hostOut || count <= 0 || count > 65535 || valueHeads <= 0) return false;
+    auto **dst = static_cast<float **>(hostOut);
+    const std::vector<int> shape{1, valueHeads, 128, 128};
+    for (int i = 0; i < count; ++i) {
+        const auto *st = states[i];
+        if (!st || !Qwen4DenseCudaTensor(*st, device) || st->dataType != FLOAT32 || st->dims != shape)
+            return false;
+        dst[i] = static_cast<float *>(st->cudaData);
+    }
+    return true;
+}
+
+bool LaunchBatchGdnDecodeConv1DIndirect(const Data &qkv, const Data &weight,
+                                        const void *deviceSpec, int count, int taps, Data &output) {
+    using namespace fastllm;
+    using namespace fastllm_causal_conv;
+    if (!deviceSpec || count <= 0 || count > 65535 || taps != 4) return false;
+    const int device = FastllmCudaGetDevice();
+    if (!Qwen4DenseCudaTensor(qkv, device) || !Qwen4DenseCudaTensor(weight, device) ||
+        !Qwen4DenseCudaTensor(output, device) || !Qwen4CudaActivationType(qkv.dataType) ||
+        weight.dataType != FLOAT32 || output.dataType != FLOAT32 || qkv.dims.size() != 3 ||
+        qkv.dims[0] != 1 || qkv.dims[1] != count || output.dims != qkv.dims) return false;
+    const int channels = qkv.dims[2];
+    if (channels <= 0 || weight.Count(0) != uint64_t(channels) * 4 ||
+        (reinterpret_cast<uintptr_t>(weight.cudaData) & 15u) != 0u) return false;
+    constexpr int threads = 128;
+    const dim3 grid((unsigned(channels) - 1) / threads + 1, count);
+    const HistoryRowsPtr hptr{static_cast<float *const *>(deviceSpec)};
+    auto launch = [&](auto *typedInput) {
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(typedInput)>>;
+        const float *w = static_cast<const float *>(weight.cudaData);
+        float *dst = static_cast<float *>(output.cudaData);
+        bool launchedPdl = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+        if (FastllmCudaRuntimeArch() >= 90) {
+            cudaLaunchAttribute attr{};
+            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = grid;
+            cfg.blockDim = dim3(threads);
+            cfg.dynamicSmemBytes = 0;
+            cfg.stream = cudaStreamPerThread;
+            cfg.attrs = &attr;
+            cfg.numAttrs = 1;
+            launchedPdl = (cudaLaunchKernelEx(&cfg,
+                CausalDepthwiseConv1DDecodeRowsKernel<T, true, true, HistoryRowsPtr>,
+                typedInput, w, hptr, dst, channels, 4, true) == cudaSuccess);
+        }
+#endif
+        if (!launchedPdl) {
+            CausalDepthwiseConv1DDecodeRowsKernel<T, true, false, HistoryRowsPtr>
+                <<<grid, threads, 0, cudaStreamPerThread>>>(
+                typedInput, w, hptr, dst, channels, 4, true);
+        }
+    };
+    if (qkv.dataType == FLOAT16) launch(static_cast<const half *>(qkv.cudaData));
+    else if (qkv.dataType == BFLOAT16) launch(static_cast<const __nv_bfloat16 *>(qkv.cudaData));
+    else launch(static_cast<const float *>(qkv.cudaData));
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool LaunchBatchGdnDecodeOutputIndirect(const Data &qkv, const Data &alpha, const Data &beta,
+                                        const Data &z, const Data &aLog, const Data &dtBias,
+                                        const Data &norm, const void *deviceSpec, int count,
+                                        int keyHeads, int valueHeads, float recurrentEps,
+                                        float normEps, Data &output) {
+    using namespace fastllm;
+    if (!deviceSpec || count <= 0 || count > 65535 || keyHeads <= 0 || valueHeads <= 0 ||
+        (valueHeads % keyHeads) != 0) return false;
+    const int device = FastllmCudaGetDevice();
+    for (const Data *d : {&qkv, &alpha, &beta, &z, &aLog, &dtBias, &norm, static_cast<const Data *>(&output)})
+        if (!Qwen4DenseCudaTensor(*d, device)) return false;
+    const int qkvChannels = (2 * keyHeads + valueHeads) * 128;
+    const int gateChannels = valueHeads * 128;
+    if (qkv.dataType != FLOAT32 || alpha.dataType != FLOAT16 || beta.dataType != FLOAT16 ||
+        z.dataType != FLOAT16 || aLog.dataType != FLOAT32 || dtBias.dataType != FLOAT32 ||
+        norm.dataType != FLOAT32 || output.dataType != FLOAT16 ||
+        qkv.dims != std::vector<int>({1, count, qkvChannels}) ||
+        alpha.dims != std::vector<int>({1, count, valueHeads}) ||
+        beta.dims != std::vector<int>({1, count, valueHeads}) ||
+        z.dims != std::vector<int>({1, count, gateChannels}) ||
+        output.dims != std::vector<int>({1, count, gateChannels})) return false;
+    const float invHead = 1.f / std::sqrt(128.f);
+    auto *const *statePtrs = static_cast<float *const *>(deviceSpec);
+    if (count == 1 && valueHeads <= 64 && FastllmCudaRuntimeArch() >= 80) {
+        constexpr bool enableTiledRow1 = true;
+        {
+            struct TiledGdnScratch { float *core = nullptr; int *arrive = nullptr; };
+            static std::mutex scMutex;
+            static std::map<int, TiledGdnScratch> scMap;
+            cudaStreamCaptureStatus capStatus = cudaStreamCaptureStatusNone;
+            cudaStreamIsCapturing(cudaStreamPerThread, &capStatus);
+            TiledGdnScratch sc{};
+            {
+                std::lock_guard<std::mutex> lk(scMutex);
+                auto &entry = scMap[device];
+                if (!entry.core && capStatus == cudaStreamCaptureStatusNone) {
+                    cudaMalloc(&entry.core, size_t(64) * 128 * sizeof(float));
+                    cudaMalloc(&entry.arrive, size_t(64) * sizeof(int));
+                    cudaMemset(entry.arrive, 0, size_t(64) * sizeof(int));
+                }
+                sc = entry;
+            }
+            if (sc.core && sc.arrive) {
+                fastllm_strata_gdn::Request req{
+                    static_cast<const float *>(qkv.cudaData),
+                    static_cast<const half *>(alpha.cudaData),
+                    static_cast<const half *>(beta.cudaData),
+                    static_cast<const half *>(z.cudaData),
+                    nullptr, nullptr,
+                    static_cast<half *>(output.cudaData)
+                };
+                bool launchedPdl = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+                if (FastllmCudaRuntimeArch() >= 90) {
+                    cudaLaunchAttribute attr{};
+                    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                    attr.val.programmaticStreamSerializationAllowed = 1;
+                    cudaLaunchConfig_t cfg{};
+                    cfg.gridDim = dim3(valueHeads * 8);
+                    cfg.blockDim = dim3(128);
+                    cfg.dynamicSmemBytes = 0;
+                    cfg.stream = cudaStreamPerThread;
+                    cfg.attrs = &attr;
+                    cfg.numAttrs = 1;
+                    launchedPdl = (cudaLaunchKernelEx(&cfg,
+                        fastllm_strata_gdn::step_norm_tiled_kernel<16, 8, true>,
+                        req, static_cast<const float *>(aLog.cudaData),
+                        static_cast<const float *>(dtBias.cudaData),
+                        static_cast<const float *>(norm.cudaData),
+                        sc.core, sc.arrive, keyHeads, valueHeads,
+                        recurrentEps, normEps, invHead, false, statePtrs) == cudaSuccess);
+                }
+#endif
+                if (!launchedPdl) {
+                    fastllm_strata_gdn::step_norm_tiled_kernel<16, 8, false><<<
+                        valueHeads * 8, dim3(128), 0, cudaStreamPerThread>>>(
+                        req, static_cast<const float *>(aLog.cudaData),
+                        static_cast<const float *>(dtBias.cudaData),
+                        static_cast<const float *>(norm.cudaData),
+                        sc.core, sc.arrive, keyHeads, valueHeads,
+                        recurrentEps, normEps, invHead, false, statePtrs);
+                }
+                return cudaGetLastError() == cudaSuccess;
+            }
+        }
+    }
+    fastllm_strata_gdn::IndirectRequests batch{
+        static_cast<const float *>(qkv.cudaData),
+        static_cast<const half *>(alpha.cudaData),
+        static_cast<const half *>(beta.cudaData),
+        static_cast<const half *>(z.cudaData),
+        statePtrs,
+        static_cast<half *>(output.cudaData),
+        size_t(qkvChannels), size_t(gateChannels), size_t(gateChannels),
+        valueHeads
+    };
+    fastllm_strata_gdn::step_norm_kernel<2, false, fastllm_strata_gdn::IndirectRequests><<<
+        dim3(valueHeads, count), dim3(128, 2), 0, cudaStreamPerThread>>>(
+        batch, static_cast<const float *>(aLog.cudaData),
+        static_cast<const float *>(dtBias.cudaData),
+        static_cast<const float *>(norm.cudaData),
+        keyHeads, valueHeads, recurrentEps, normEps, invHead, false);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool FillBatchConv1DSpec(void *hostOut, const std::vector<GdnSeqConvRow> &rows,
+                         int totalRows, int channels, int device) {
+    using namespace fastllm;
+    const int count = int(rows.size());
+    if (!hostOut || count <= 0 || count > 65535 || channels <= 0) return false;
+    auto *dst = static_cast<Qwen4BatchConv1DItem *>(hostOut);
+    for (int i = 0; i < count; ++i) {
+        const auto &it = rows[i];
+        if (!it.convState || !Qwen4DenseCudaTensor(*it.convState, device) ||
+            it.convState->dataType != FLOAT32 || it.convState->Count(0) != uint64_t(channels) * 4 ||
+            (reinterpret_cast<uintptr_t>(it.convState->cudaData) & 15u) != 0u ||
+            it.seqLen <= 0 || it.seqLen > 8 || it.startRow < 0 || it.startRow + it.seqLen > totalRows)
+            return false;
+        half *capPtr = nullptr;
+        if (it.convCapture) {
+            if (!Qwen4DenseCudaTensor(*it.convCapture, device) || it.convCapture->dataType != FLOAT16 ||
+                it.convCapture->dims != std::vector<int>({1, it.seqLen, channels})) return false;
+            capPtr = static_cast<half *>(it.convCapture->cudaData);
+        }
+        dst[i] = {static_cast<float *>(it.convState->cudaData), capPtr, it.startRow, it.seqLen};
+    }
+    return true;
+}
+
+bool FillBatchGdnSeqSpec(void *hostOut, const std::vector<GdnSeqCaptureRow> &rows,
+                         int totalRows, GdnHeads heads, DataType alphaType, int device) {
+    using namespace fastllm;
+    const int count = int(rows.size());
+    if (!hostOut || count <= 0 || count > 65535 ||
+        heads.keyDim != 128 || heads.valueDim != 128) return false;
+    auto *dst = static_cast<Qwen4BatchGdnSeqItem *>(hostOut);
+    for (int i = 0; i < count; ++i) {
+        const auto &it = rows[i];
+        if (!it.state || !it.nextState || !it.updates ||
+            !Qwen4DenseCudaTensor(*it.state, device) || !Qwen4DenseCudaTensor(*it.nextState, device) ||
+            !Qwen4DenseCudaTensor(*it.updates, device) ||
+            it.state->dataType != FLOAT32 || it.nextState->dataType != FLOAT32 || it.updates->dataType != FLOAT32 ||
+            it.state->dims != std::vector<int>({1, heads.values, 128, 128}) ||
+            it.nextState->dims != std::vector<int>({1, heads.values, 128, 128}) ||
+            it.updates->dims != std::vector<int>({1, it.seqLen, heads.values, 257}) ||
+            it.seqLen <= 0 || it.startRow < 0 || it.startRow + it.seqLen > totalRows) return false;
+        void *aCap = nullptr, *bCap = nullptr;
+        if (it.alphaCapture) {
+            if (!Qwen4DenseCudaTensor(*it.alphaCapture, device) ||
+                it.alphaCapture->dataType != alphaType ||
+                it.alphaCapture->dims != std::vector<int>({1, it.seqLen, heads.values})) return false;
+            aCap = it.alphaCapture->cudaData;
+        }
+        if (it.betaCapture) {
+            if (!Qwen4DenseCudaTensor(*it.betaCapture, device) ||
+                it.betaCapture->dataType != alphaType ||
+                it.betaCapture->dims != std::vector<int>({1, it.seqLen, heads.values})) return false;
+            bCap = it.betaCapture->cudaData;
+        }
+        dst[i] = {
+            static_cast<const float *>(it.state->cudaData),
+            static_cast<float *>(it.nextState->cudaData),
+            static_cast<float *>(it.updates->cudaData),
+            aCap, bCap, it.startRow, it.seqLen
+        };
+    }
+    return true;
+}
+
+bool LaunchBatchGdnConv1DIndirect(const Data &qkv, const Data &weight,
+                                  const void *deviceSpec, int count, int maxSeq,
+                                  Data &output) {
+    using namespace fastllm;
+    if (!deviceSpec || count <= 0 || count > 65535 || maxSeq <= 0 || maxSeq > 8)
+        return false;
+    const int device = FastllmCudaGetDevice();
+    if (!Qwen4DenseCudaTensor(qkv, device) || !Qwen4DenseCudaTensor(weight, device) ||
+        !Qwen4DenseCudaTensor(output, device)) return false;
+    if (qkv.dataType != FLOAT16 || weight.dataType != FLOAT32 || output.dataType != FLOAT32 ||
+        qkv.dims.size() != 3 || qkv.dims[0] != 1 || output.dims != qkv.dims) return false;
+    const int channels = qkv.dims[2];
+    if (channels <= 0 || weight.Count(0) != uint64_t(channels) * 4 ||
+        (reinterpret_cast<uintptr_t>(weight.cudaData) & 15u) != 0u) return false;
+
+    const Qwen4BatchConv1DSpecPtr specPtr{static_cast<const Qwen4BatchConv1DItem *>(deviceSpec), count};
+    const dim3 grid1((channels + 63) / 64, count);
+    bool launchedPdl1 = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+    if (FastllmCudaRuntimeArch() >= 90) {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid1;
+        cfg.blockDim = dim3(64);
+        cfg.dynamicSmemBytes = 0;
+        cfg.stream = cudaStreamPerThread;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        launchedPdl1 = (cudaLaunchKernelEx(&cfg,
+            CausalDepthwiseConv1DPrefillBatchSingleTileKernel<true, Qwen4BatchConv1DSpecPtr>,
+            static_cast<const half *>(qkv.cudaData), static_cast<const float *>(weight.cudaData),
+            specPtr, static_cast<float *>(output.cudaData), channels) == cudaSuccess);
+    }
+#endif
+    if (!launchedPdl1) {
+        CausalDepthwiseConv1DPrefillBatchSingleTileKernel<false, Qwen4BatchConv1DSpecPtr>
+            <<<grid1, 64, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(qkv.cudaData), static_cast<const float *>(weight.cudaData),
+            specPtr, static_cast<float *>(output.cudaData), channels);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool LaunchBatchGdnCaptureUpdatesIndirect(const Data &qkv, const Data &alpha, const Data &beta,
+                                          const Data &aLog, const Data &dtBias,
+                                          const void *deviceSpec, int count,
+                                          Data &output, int keyHeads, int valueHeads, float recurrentEps) {
+    using namespace fastllm;
+    if (!deviceSpec || count <= 0 || count > 65535 || FastllmCudaRuntimeArch() < 80)
+        return false;
+    const int device = FastllmCudaGetDevice();
+    for (const Data *d : {&qkv, &alpha, &beta, &aLog, &dtBias, static_cast<const Data *>(&output)})
+        if (!Qwen4DenseCudaTensor(*d, device)) return false;
+    if (keyHeads <= 0 || valueHeads <= 0 || (valueHeads % keyHeads) != 0 ||
+        qkv.dataType != FLOAT32 || aLog.dataType != FLOAT32 || dtBias.dataType != FLOAT32 ||
+        output.dataType != FLOAT32 || alpha.dataType != beta.dataType ||
+        (alpha.dataType != FLOAT32 && alpha.dataType != FLOAT16 && alpha.dataType != BFLOAT16))
+        return false;
+    const Qwen4BatchGdnSeqSpecPtr specPtr{static_cast<const Qwen4BatchGdnSeqItem *>(deviceSpec), count};
+    const float inverseHead = 1.0f / std::sqrt(128.0f);
+    const dim3 grid(valueHeads * 8, count);
+    auto launch = [&](auto *typedAlpha) {
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(typedAlpha)>>;
+        bool pdlOk = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+        if (FastllmCudaRuntimeArch() >= 90) {
+            cudaLaunchAttribute attr{};
+            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = grid;
+            cfg.blockDim = dim3(16, 8);
+            cfg.dynamicSmemBytes = 0;
+            cfg.stream = cudaStreamPerThread;
+            cfg.attrs = &attr;
+            cfg.numAttrs = 1;
+            pdlOk = (cudaLaunchKernelEx(&cfg,
+                Qwen4GatedDeltaRuleSequenceRegBatchKernel<T, 16, 8, true, Qwen4BatchGdnSeqSpecPtr>,
+                static_cast<const float *>(qkv.cudaData), typedAlpha,
+                static_cast<const T *>(beta.cudaData), static_cast<const float *>(aLog.cudaData),
+                static_cast<const float *>(dtBias.cudaData), specPtr, static_cast<float *>(output.cudaData),
+                keyHeads, valueHeads, recurrentEps, inverseHead) == cudaSuccess);
+        }
+#endif
+        if (!pdlOk) {
+            Qwen4GatedDeltaRuleSequenceRegBatchKernel<T, 16, 8, false, Qwen4BatchGdnSeqSpecPtr>
+                <<<grid, dim3(16, 8), 0, cudaStreamPerThread>>>(
+                static_cast<const float *>(qkv.cudaData), typedAlpha,
+                static_cast<const T *>(beta.cudaData), static_cast<const float *>(aLog.cudaData),
+                static_cast<const float *>(dtBias.cudaData), specPtr, static_cast<float *>(output.cudaData),
+                keyHeads, valueHeads, recurrentEps, inverseHead);
+        }
+    };
+    if (alpha.dataType == FLOAT32) launch(static_cast<const float *>(alpha.cudaData));
+    else if (alpha.dataType == FLOAT16) launch(static_cast<const half *>(alpha.cudaData));
+    else launch(static_cast<const __nv_bfloat16 *>(alpha.cudaData));
+    return cudaGetLastError() == cudaSuccess;
+}
+
+} // namespace fastllm::qwen4

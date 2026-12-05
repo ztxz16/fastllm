@@ -335,8 +335,10 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
     arch = metadata.get("general.architecture", "")
     config = metadata.get("text_config", metadata)
     family = str(arch or config.get("model_type", ""))
-    if family in ("qwen4exp", "qwen4_exp", "qwen4_exp_text", "qwen3_8_flash_next", "qwen3_8_flash_next_text"):
+    if family in ("qwen4exp", "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen3_8_flash_next", "qwen3_8_flash_next_text"):
         family = "qwen4"
+        if kv_dtype in ("fp8", "float8"):
+            kv_dtype = "fp8_e4m3"
     elif family in ("glm5next", "glm5-next", "glm5_next", "glm5_next_text"):
         family = "glm5"
     elif family == "qwen3":
@@ -466,11 +468,11 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
         score_divisor = min(r for r in ratios if r > 0)
         # Only Qwen4 Hybrid has exact QSA streaming. Other KVMem adapters
         # change attention selection and must never be enabled by this policy.
-        if (kv_dtype == "float16" and dim in (128, 256) and
+        if (kv_dtype in ("float16", "fp8_e4m3") and dim in (128, 256) and
                 all(r in (0, 4) for r in ratios) and
                 int(config.get("indexer_compress_ratio", 4)) == 4 and
                 int(get("indexer_budget", "attention.indexer.top_k", 2048)) > 0):
-            streamed_kv = [heads * dim * 4 if n else 0 for n in kv]
+            streamed_kv = [heads * dim * 2 * unit if n else 0 for n in kv]
         width = hidden * int(get("hc_count", "hyper_connection.count", 4)) * 8 + linear_width * 12
         chunk = 4096
     elif family == "glm5":
@@ -1490,7 +1492,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
     kv_host_bytes = 0
     if streaming:
         if (model.family != "qwen4" or not model.streamed_kv or args.atype != "float16" or
-                args.kv_cache_dtype != "float16" or batch != 1 or args.tokens != context or
+                batch != 1 or args.tokens != context or
                 not 0 < kv_resident < context or kv_resident % 4):
             raise ValueError("Hybrid auto: unsupported exact KV streaming configuration")
         # Match Qwen4's validation: include a possible draft layer even with
@@ -1880,7 +1882,10 @@ def model_inputs(args):
     kv_dtype = args.atype if args.kv_cache_dtype == "auto" and args.atype != "auto" else args.kv_cache_dtype
     model = geometry(metadata, kv_dtype, args.mtp, args.dspark)
     if draft:
-        _, draft_tensors = inventory(draft)
+        draft_meta, draft_tensors = inventory(draft)
+        if model.family == "qwen4" and draft_meta.get("general.architecture") == "qwen4exp":
+            # The upstream sidecar repeats the target head and embedding. Only its draft block is loaded.
+            draft_tensors = [t for t in draft_tensors if t.name.startswith("blk.")]
         tensors += [Tensor(draft_tensor_name(t.name, metadata["num_nextn_predict_layers"])
                            if deepseek_draft else t.name if t.name.startswith("mtp.") else "mtp." + t.name,
                            t.shape, t.bytes, t.kind) for t in draft_tensors]
@@ -1890,6 +1895,9 @@ def model_inputs(args):
         metadata.update(vision_config(mmproj, metadata))
         _, vision_tensors = inventory(mmproj)
         tensors += [Tensor("vision." + t.name, t.shape, t.bytes, t.kind) for t in vision_tensors]
+    elif mmproj and model.family == "qwen4":
+        _, vision_tensors = inventory(mmproj)
+        tensors += [Tensor("model.visual." + t.name, t.shape, t.bytes, t.kind) for t in vision_tensors]
     return metadata, tensors, model
 
 

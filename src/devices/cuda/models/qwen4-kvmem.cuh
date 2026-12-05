@@ -73,15 +73,14 @@ namespace fastllm {
         if (heads <= 0 || dim <= 0 || dim % 8 || config.maxTokens <= 0 ||
             config.maxTokens > std::numeric_limits<int>::max() - pageTokens ||
             config.residentTokens <= 0 || config.residentTokens > std::numeric_limits<int>::max() - pageTokens ||
-            (type != FLOAT16 && type != BFLOAT16 && type != FLOAT32))
+            (type != FLOAT16 && type != BFLOAT16 && type != FLOAT32 && type != FP8_E4M3))
             throw std::invalid_argument("Qwen4 KVMem: invalid storage shape or type");
         logicalPages = (config.maxTokens + pageTokens - 1) / pageTokens;
         residentPages = std::min(logicalPages,
             (config.residentTokens + pageTokens - 1) / pageTokens);
         capacity = logicalPages * pageTokens;
         resident = residentPages * pageTokens;
-        const size_t unit = type == FLOAT32 ? 4 : 2;
-        const size_t rowHeadBytes = size_t(dim) * pageTokens * unit;
+        const size_t rowHeadBytes = GetDataBytes(type, pageTokens, dim);
         if (size_t(heads) > config.hostBytes / 2 / logicalPages / rowHeadBytes)
             throw std::invalid_argument("Qwen4 KVMem: host budget exceeded");
         pageBytes = rowHeadBytes * heads;
@@ -206,8 +205,8 @@ namespace fastllm {
             tensor->expansionDims.clear();
             tensor->Resize({heads, capacity, dim});
             tensor->expansionDims = tensor->dims;
-            tensor->expansionSize = tensor->Count(0);
-            tensor->expansionBytes = size_t(residentPages) * pageBytes;
+            // Strides address the logical sequence. The borrowed allocation holds only hot slots.
+            tensor->expansionSize = size_t(resident) * heads * dim;
             tensor->Resize({heads, 0, dim});
             tensor->cudaData = tensor == &key ? deviceKey : deviceValue;
             tensor->cudaDataBorrowed = true;

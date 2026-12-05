@@ -5,6 +5,7 @@
 #include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "baseblock.h"
 #include "utils/utils.h"
+#include "utils/dflash_sampling.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -59,6 +60,24 @@ std::vector<double> Oracle(const std::vector<float> &logits, float t, int k, flo
     sum = std::accumulate(p.begin(), p.end(), 0.0);
     for (auto &v : p) v /= sum;
     return p;
+}
+void SparseDFlashRejectionCase() {
+    const float scores[] = {std::log(.6f), std::log(.2f), std::log(.2f)};
+    float probabilities[3];
+    Require(fastllm::dflash::FilterTopP(3, .7f, [&](int i) { return scores[i]; }, probabilities) == 3,
+            "top-p cutoff must retain equal scores");
+
+    const int ids[][2] = {{0, 1}, {0, 1}}, counts[] = {2, 2};
+    const float target[][2] = {{.25f, .75f}, {.25f, .75f}};
+    const int proposal[] = {0}, candidates[] = {0, 0, 1};
+    const float weights[] = {.3f, .3f, .4f};
+    for (float u : {.3f, .5f}) {
+        int output[2] = {-1, -1};
+        int accepted = fastllm::dflash::RejectProposals(1, 3, proposal, candidates, weights,
+            counts, ids, target, output, [u]() { return u; });
+        if (u < .4f) Require(accepted == 1 && output[0] == 0 && output[1] == 1, "incorrect bonus");
+        else Require(accepted == 0 && output[0] == 1 && output[1] == -1, "incorrect residual");
+    }
 }
 void FilterCase() {
     // At p=0.5 the 3.5 percentage point guard is over six standard errors.
@@ -900,7 +919,10 @@ void MixedTargetMaskCase() {
 }
 
 void AcceptedConsumerCase(int vocab, std::initializer_list<int> draftCounts) {
-    // Point masses give an exact acceptance oracle, including ragged prefixes.
+    // Point masses give an exact acceptance oracle across tiles, tail lanes and ragged prefixes.
+    const auto targetToken = [vocab](int request, int step) {
+        return (request + step) % 8 == 0 ? vocab - 1 : (request * 4093 + step * 1027) % vocab;
+    };
     for (int batch : {1, 2, 4, 8, 9, 16}) for (int drafts : draftCounts) {
         const int rows = batch * (drafts + 1);
         std::vector<float> logits((size_t)rows * vocab, -INFINITY);
@@ -910,10 +932,10 @@ void AcceptedConsumerCase(int vocab, std::initializer_list<int> draftCounts) {
         for (int b = 0; b < batch; ++b) {
             expected[b] = (b + drafts / 2) % (drafts + 1);
             for (int d = 0; d <= drafts; ++d) {
-                int token = 3 + b * 23 + d;
+                int token = targetToken(b, d);
                 logits[((size_t)b * (drafts + 1) + d) * vocab + token] = 0;
                 if (d < drafts) {
-                    int proposal = d < expected[b] ? token : token + 500;
+                    int proposal = d < expected[b] ? token : (token + 500) % vocab;
                     ids[b * drafts + d] = proposal;
                     probs[((size_t)b * drafts + d) * vocab + proposal] = 1;
                 }
@@ -936,13 +958,31 @@ void AcceptedConsumerCase(int vocab, std::initializer_list<int> draftCounts) {
         Check(cudaDeviceSynchronize());
         Require(accepted == expected, "accepted prefix differs from exact oracle");
         for (int b = 0; b < batch; ++b) for (int d = 0; d <= accepted[b]; ++d)
-            Require(tokens[b * (drafts + 1) + d] == 3 + b * 23 + d,
+            Require(tokens[b * (drafts + 1) + d] == targetToken(b, d),
                     "consumer path emitted an incorrect token");
-        Require(consumer.calls == (batch <= 8 ? 1 : 0),
+        Require(consumer.calls == int(FastllmMtpUsesSmallRejection(batch, drafts, vocab)),
                 "consumer capability fallback changed");
         if (consumer.calls) {
             Check(cudaMemcpy(deviceCounts.data(), consumed.p, batch * sizeof(int), cudaMemcpyDeviceToHost));
             Require(deviceCounts == expected, "device prefix counts differ from host results");
+        }
+        if (vocab == 16384 && drafts == 7 && FastllmMtpUsesSmallRejection(batch, drafts, vocab)) {
+            consumer.calls = 0;
+            auto onPrefix = [](void *opaque, const int *prefix) {
+                auto &c = *static_cast<Consumer *>(opaque);
+                ++c.calls;
+                Check(cudaMemcpyAsync(c.output, prefix, c.count * sizeof(int),
+                                      cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            };
+            bool supported = FastllmCudaMtpRejectionWithAccepted(input.p, proposal.p,
+                temperatures.data(), topKs.data(), topPs.data(), ids.data(),
+                tokens.data(), accepted.data(), batch, drafts, vocab, onPrefix, &consumer);
+            Require(supported == (FastllmCudaRuntimeArch() == 103), "small-batch relay capability");
+            Require(consumer.calls == int(supported), "small-batch accepted callback count");
+            if (supported) {
+                Check(cudaMemcpy(deviceCounts.data(), consumed.p, batch * sizeof(int), cudaMemcpyDeviceToHost));
+                Require(deviceCounts == expected, "small-batch callback returned the wrong prefix");
+            }
         }
     }
     std::printf("ACCEPTED_CONSUMER_PASS vocab=%d, exact ragged prefixes and fallback\n", vocab);
@@ -1030,9 +1070,11 @@ int main() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n) return 77;
     try {
         Check(cudaSetDevice(0));
+        SparseDFlashRejectionCase();
         ContinuedVerifyInputsCase();
         DeferredRelayCase();
         AcceptedConsumerCase(16384, {1, 3, 7, 8});
+        AcceptedConsumerCase(65537, {7}); // Partial last tile and non-vector-aligned rows.
         AcceptedConsumerCase(152576, {3}); // Sparse top-p with a singleton nucleus.
         FilterCase();
         DeviceFilterCase();

@@ -53,6 +53,26 @@ int main() {
     check(model.pastKVCacheManager.memorys.empty() && model.historyRecords == 0,
           "media state polluted token-only history");
     check(model.pagedRecords == 0, "media state reached paged prefix snapshot recording");
+    // Salt only pages containing an image start. The page trie carries this
+    // identity into all descendants, including continuation pages of one image.
+    const std::vector<int> ids = {11, 12, 13, 14, 15, 16, 17, 18};
+    ResponseContext::PrefixImage first{1, {}}, second{2, {}};
+    first.second[0] = 1;
+    second.second[0] = 2;
+    seed.prefixImages = {first, second};
+    const auto images = seed.HashPrefixPage(ids, 0, 4);
+    check(images != PagedCacheManager::HashTokenPage(ids.data(), 4), "images share the text page key");
+    check(seed.HashPrefixPage(ids, 4, 4) == PagedCacheManager::HashTokenPage(ids.data() + 4, 4),
+          "image keys changed a later page without a new image");
+    seed.prefixImages[1].second[7] ^= 1;
+    check(seed.HashPrefixPage(ids, 0, 4) != images, "image digest tail ignored");
+    seed.prefixImages = {first, second};
+    std::swap(seed.prefixImages[0].second, seed.prefixImages[1].second);
+    check(seed.HashPrefixPage(ids, 0, 4) != images, "image order ignored");
+    seed.prefixImages = {first, second};
+    seed.prefixImages[1].first = 3;
+    check(seed.HashPrefixPage(ids, 0, 4) != images, "image position ignored");
+    seed.prefixImages.clear();
     // Remove any baseline failure's entry so text behavior can be checked too.
     for (auto &entry : model.pastKVCacheManager.memorys) delete entry.second;
     model.pastKVCacheManager.memorys.clear();

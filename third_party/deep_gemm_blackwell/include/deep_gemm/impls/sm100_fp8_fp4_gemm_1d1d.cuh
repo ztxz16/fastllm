@@ -34,7 +34,7 @@ template <cute::UMMA::Major kMajorA, cute::UMMA::Major kMajorB,
           bool kSwapAB, bool kEnsureZeroPadding,
           GemmType kGemmType, bool kWithAccumulation,
           typename a_dtype_t, typename b_dtype_t, typename cd_dtype_t,
-          typename epilogue_operator_t, bool kPanelMajorB = false, bool kSignalDependent = false, uint32_t kOutputSlices = 1>
+          typename epilogue_operator_t, bool kPanelMajorB = false, bool kSignalDependent = false, uint32_t kOutputSlices = 1, uint32_t kSplitK = 1>
 CUTLASS_GLOBAL void __launch_bounds__(kNumNonEpilogueThreads + kNumEpilogueThreads, 1)
 sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
                              uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
@@ -132,9 +132,13 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
 
     // Utils
     static_assert(kOutputSlices == 1 || ((kOutputSlices == 2 || kOutputSlices == 4) &&
-        kGemmType == GemmType::Normal && kPanelMajorB && kNumMulticast == 1 && kSwapAB &&
-        SHAPE_M == 6 && SHAPE_N == 5120 && SHAPE_K == 8192 && BLOCK_K == 128 && BLOCK_N == 128 &&
-        kNumUMMAStoreThreads == 128 && kNumSMs == SHAPE_N / BLOCK_N));
+        kGemmType == GemmType::Normal && kNumMulticast == 1 && kSwapAB &&
+        BLOCK_K == 128 && BLOCK_N == 128 && kNumUMMAStoreThreads == 128 &&
+        ((kPanelMajorB && SHAPE_M == 6 && SHAPE_N == 5120 && SHAPE_K == 8192 && kNumSMs == SHAPE_N / BLOCK_N) ||
+         (!kPanelMajorB && SHAPE_M == 0 && (BLOCK_M == 16 || BLOCK_M == 32)))));
+    static_assert(kSplitK == 1 || (kOutputSlices == 1 && kGemmType == GemmType::Normal &&
+        kNumMulticast == 1 && kSwapAB && BLOCK_K == 128 && BLOCK_N == 128 &&
+        kNumUMMAStoreThreads == 128 && SHAPE_M == 0 && (BLOCK_M == 16 || BLOCK_M == 32)));
     constexpr bool kNarrowVerifyOutput = kSignalDependent && kOutputSlices == 1 &&
         kGemmType == GemmType::Normal && kPanelMajorB && kSwapAB && kNumMulticast == 1 &&
         SHAPE_M == 6 && SHAPE_N == 5120 && SHAPE_K == 8192;
@@ -203,6 +207,9 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
     kNumMulticast > 1 ? comm::cluster_sync_with_relaxed_arrive() : __syncthreads();
 
     if constexpr (!kNarrowVerifyOutput) cudaGridDependencySynchronize();
+    if constexpr (kSplitK > 1) {
+        if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
+    }
 
     // Block scheduler
     uint32_t m_block_idx, n_block_idx;
@@ -251,8 +258,11 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
             const auto load_block_m = kSwapAB ? scheduler.get_aligned_effective_m_in_block(m_block_idx) / kNumMulticast : LOAD_BLOCK_M;
 
             // For k-grouped layout, the number of block K is variable
-            const auto num_total_k_blocks = cute::max(1u, math::ceil_div(scheduler.current_shape_k, BLOCK_K));
-            for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
+            const auto num_full_k_blocks = cute::max(1u, math::ceil_div(scheduler.current_shape_k, BLOCK_K));
+            const auto num_total_k_blocks = kSplitK > 1 ? (num_full_k_blocks / kSplitK) : num_full_k_blocks;
+            const auto k_block_begin = kSplitK > 1 ? blockIdx.z * num_total_k_blocks : 0u;
+            for (uint32_t k_iter = 0; k_iter < num_total_k_blocks; advance_pipeline(k_iter)) {
+                const uint32_t k_block_idx = k_block_begin + k_iter;
                 // Wait consumer release
                 smem.empty_barriers[stage_idx].wait(phase ^ 1);
 
@@ -316,9 +326,15 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
                 if constexpr (kOutputSlices > 1) {
                     // The descriptor pads unused physical MMA rows. Each CTA reads just its
                     // own output channels from HBM and visits the complete K dimension in order.
-                    tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5>(
-                        &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], 1,
-                        0, 0, blockIdx.z, k_b_idx / BLOCK_K, n_block_idx);
+                    if constexpr (kPanelMajorB) {
+                        tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5>(
+                            &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], 1,
+                            0, 0, blockIdx.z, k_b_idx / BLOCK_K, n_block_idx);
+                    } else {
+                        tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 3>(
+                            &tensor_map_b, &smem.full_barriers[stage_idx], smem.b[stage_idx], 1,
+                            k_b_idx, 0u, n_block_idx * kOutputSlices + blockIdx.z);
+                    }
                 } else if constexpr (kMajorB == cute::UMMA::Major::K) {
                     if (!kNarrowVerifyOutput || k_block_idx >= kEarlyWeights)
                         tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, kIsBatchedMM>(
@@ -397,7 +413,8 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
             }
 
             // Launch MMAs
-            const auto num_total_k_blocks = cute::max(1u, math::ceil_div(scheduler.current_shape_k, BLOCK_K));
+            const auto num_full_k_blocks = cute::max(1u, math::ceil_div(scheduler.current_shape_k, BLOCK_K));
+            const auto num_total_k_blocks = kSplitK > 1 ? (num_full_k_blocks / kSplitK) : num_full_k_blocks;
             #pragma unroll 4
             for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
                 const auto a_desc_base_lo = ptx::exchange(a_desc_lo, stage_idx);
@@ -513,7 +530,8 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
         };
 
         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
-            const auto num_total_k_blocks = cute::max(1u, math::ceil_div(scheduler.current_shape_k, BLOCK_K));
+            const auto num_full_k_blocks = cute::max(1u, math::ceil_div(scheduler.current_shape_k, BLOCK_K));
+            const auto num_total_k_blocks = kSplitK > 1 ? (num_full_k_blocks / kSplitK) : num_full_k_blocks;
             for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
                 // Wait SF TMA arrival
                 smem.sf_full_barriers[stage_idx].wait(phase);
@@ -566,18 +584,60 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
             const auto base_n_idx = n_block_idx * BLOCK_N;
             const bool is_empty_group = is_k_grouped_contiguous(kGemmType) and scheduler.current_shape_k == 0;
 
-            if constexpr (kNarrowVerifyOutput || kOutputSlices > 1) {
-                uint32_t values[8];
-                cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem_base_addr, values[0], values[1], values[2], values[3],
-                                                                      values[4], values[5], values[6], values[7]);
-                cutlass::arch::fence_view_async_tmem_load();
+            if constexpr (kSplitK > 1) {
                 const uint32_t column = epilogue_warp_idx * 32 + lane_idx;
-                if (column < BLOCK_N / kOutputSlices) {
-                    auto *out = static_cast<__nv_bfloat16 *>(epilogue_args.directOutput);
+                auto *out = static_cast<float *>(epilogue_args.directOutput) +
+                            size_t(blockIdx.z) * shape_m * shape_n;
+                #pragma unroll
+                for (uint32_t rowChunk = 0; rowChunk < BLOCK_M; rowChunk += 8) {
+                    uint32_t values[8];
+                    cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem_base_addr + rowChunk,
+                        values[0], values[1], values[2], values[3],
+                        values[4], values[5], values[6], values[7]);
+                    cutlass::arch::fence_view_async_tmem_load();
                     #pragma unroll
-                    for (uint32_t row = 0; row < SHAPE_M; ++row)
-                        out[row * SHAPE_N + base_n_idx + outputOffset + column] =
-                            __float2bfloat16_rn(__uint_as_float(values[row]));
+                    for (uint32_t r = 0; r < 8; ++r) {
+                        const uint32_t row = base_m_idx + rowChunk + r;
+                        if (row < shape_m) {
+                            out[size_t(row) * shape_n + base_n_idx + column] = __uint_as_float(values[r]);
+                        }
+                    }
+                }
+                ptx::tcgen05_before_thread_sync();
+                smem.tmem_empty_barriers[accum_stage_idx].arrive();
+            } else if constexpr (kNarrowVerifyOutput || kOutputSlices > 1) {
+                const uint32_t column = epilogue_warp_idx * 32 + lane_idx;
+                auto *out = static_cast<__nv_bfloat16 *>(epilogue_args.directOutput);
+                if constexpr (SHAPE_M > 0) {
+                    uint32_t values[8];
+                    cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem_base_addr, values[0], values[1], values[2], values[3],
+                                                                          values[4], values[5], values[6], values[7]);
+                    cutlass::arch::fence_view_async_tmem_load();
+                    if (column < BLOCK_N / kOutputSlices) {
+                        #pragma unroll
+                        for (uint32_t row = 0; row < SHAPE_M; ++row)
+                            out[row * SHAPE_N + base_n_idx + outputOffset + column] =
+                                __float2bfloat16_rn(__uint_as_float(values[row]));
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint32_t rowChunk = 0; rowChunk < BLOCK_M; rowChunk += 8) {
+                        uint32_t values[8];
+                        cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem_base_addr + rowChunk,
+                            values[0], values[1], values[2], values[3],
+                            values[4], values[5], values[6], values[7]);
+                        cutlass::arch::fence_view_async_tmem_load();
+                        if (column < BLOCK_N / kOutputSlices) {
+                            #pragma unroll
+                            for (uint32_t r = 0; r < 8; ++r) {
+                                const uint32_t row = base_m_idx + rowChunk + r;
+                                if (row < shape_m) {
+                                    out[size_t(row) * shape_n + base_n_idx + outputOffset + column] =
+                                        __float2bfloat16_rn(__uint_as_float(values[r]));
+                                }
+                            }
+                        }
+                    }
                 }
                 ptx::tcgen05_before_thread_sync();
                 smem.tmem_empty_barriers[accum_stage_idx].arrive();

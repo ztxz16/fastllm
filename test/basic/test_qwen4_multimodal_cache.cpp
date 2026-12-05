@@ -83,6 +83,27 @@ struct Qwen4PrefixCacheTestAccess {
         return model.RestorePrefixSnapshot(&context, model.prefixSnapshots.at(0));
     }
 
+    static bool TestImageIdentity(int length) {
+        Qwen4ExpModel model;
+        Configure(model);
+        ResponseContext context;
+        context.Init(1, FLOAT32, FLOAT32);
+        Fill(model, context, length, 1200);
+        auto &state = model.requestStates[&context.pastKeyValues[0].first];
+        state.hasMultimodalInput = true;
+        state.mediaEnd = length;
+        state.indexerPositions[0].resize(3 * length);
+        const ResponseContext::PrefixImage first{1, {42}};
+        state.prefixImages = {first};
+        if (Record(model, context.pastKeyValues) != 1) return false;
+        const auto &tokens = context.allTokens;
+        return model.FindPrefixSnapshotLocked(tokens, length, length, {first}) &&
+               model.FindPrefixSnapshotLocked(tokens, length, length, {first, {length, {84}}}) &&
+               !model.FindPrefixSnapshotLocked(tokens, length, length, {{1, {84}}}) &&
+               !model.FindPrefixSnapshotLocked(tokens, length, length, {{2, {42}}}) &&
+               !model.FindPrefixSnapshotLocked(tokens, length, length, {});
+    }
+
     static bool TestRankSnapshots(int length) {
         Qwen4ExpModel rank0, rank1;
         Configure(rank0);
@@ -185,6 +206,8 @@ int main() {
     auto check = [&](bool condition, const char *message) {
         if (!condition) { std::cerr << message << '\n'; ++failures; }
     };
+    check(Qwen4PrefixCacheTestAccess::TestImageIdentity(length),
+          "image digest, positions or boundary not enforced");
     check(Qwen4PrefixCacheTestAccess::TestRankSnapshots(length),
           "TP snapshot completeness, shard isolation or eviction recovery failed");
     check(Qwen4PrefixCacheTestAccess::TestNumaWeightsPrepared(),

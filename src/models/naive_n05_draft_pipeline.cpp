@@ -28,7 +28,7 @@ bool NaiveN05FlashModel::DeviceContinuationEnabled() const {
 int NaiveN05FlashModel::VerifiedDecodeWidth() const {
 #ifdef USE_CUDA
     if (DeviceContinuationEnabled() && tpServingState && !isIntermediateChunkedPrefill)
-        return draftTokens + 1;
+        return MaxDraftTokens() + 1;
 #endif
     return 0;
 }
@@ -41,7 +41,11 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
     // special output modes retain the normal scheduler's admission/commit path.
     // Only this scheduler installs verifiedResultConsumer, after checking overlap eligibility.
     const int width = VerifiedDecodeWidth();
-    if (!width || contexts.size() < 2) return false;
+    size_t minBatch = 2;
+#ifdef USE_CUDA
+    if (FastllmCudaRuntimeArch() == 103) minBatch = 1;
+#endif
+    if (!width || contexts.size() < minBatch) return false;
     const bool prepareReceives = IsPDDecode() && attentionParallel && !sparseKv && !tpPagedCaches.empty();
     bool hasTransfer = std::any_of(responseContextDict.dicts.begin(), responseContextDict.dicts.end(),
         [](const auto &entry) { return !entry.second->isEnding && entry.second->HasPendingPD(); });
@@ -180,7 +184,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
         const float temperature = !cfg.IsSimpleGreedy() && !cfg.output_token_least &&
             SupportsCudaRejectionSampling(cfg) ? cfg.temperature : -1.f;
         arrivals.push_back({&ctx.pastKeyValues, it->second, lease, int(ctx.currentTokens.front()), it->second->committed + 1, temperature,
-                            cfg.tool_call_grammar, cfg.tool_call_grammar_state});
+                            cfg.tool_call_grammar, cfg.tool_call_grammar_state, cfg.top_k});
     };
     bool nextSubmitted = false;
     int slot = 0;
@@ -512,7 +516,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                 }
                 forward.lock();
             }
-            const bool continueChain = running && active.size() >= 2 && budget >= width && !sawAbort &&
+            const bool continueChain = running && active.size() >= minBatch && budget >= width && !sawAbort &&
                 !needsScheduler && (haveRoster || responseContextDict.nextGeneration == observedGeneration);
             if (prepareReceives && continueChain) {
                 // Membership is authoritative here, including this turn's new PD

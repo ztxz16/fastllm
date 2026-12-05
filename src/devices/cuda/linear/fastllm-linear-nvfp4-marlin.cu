@@ -568,7 +568,7 @@ bool FastllmCudaNativeNvfp4FusedCanRun(const Data &input,const Data &weight,cons
     int n=weight.dims[0],k=weight.dims[1],width=gate?n/2:n;
     if(n<=0 || k<=0)return false;
     uint64_t rows=input.Count(0)/k;
-    if(rows>4096 || !fastllm_native_prefill::LinearPrefillEnabled(4, int(rows), n, k))return false;
+    if(rows>4096 || !fastllm_native_prefill::LinearPrefillEnabled(4, int(rows), n, k, true))return false;
     if(rows<128 || rows>4096 || rows%128 || n%256 || k%64 || input.Count(0)!=rows*k || input.dims.back()!=k || output.dims.back()!=width || output.Count(0)!=rows*width)return false;
     if(input.dataType!=DataType::FLOAT16 || output.dataType!=DataType::FLOAT16)return false;
     int device=0;if(cudaGetDevice(&device)!=cudaSuccess)return false;

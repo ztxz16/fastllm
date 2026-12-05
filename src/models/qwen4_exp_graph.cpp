@@ -127,14 +127,15 @@ namespace fastllm {
 #ifdef USE_CUDA
     bool Qwen4ExpModel::RunFullAttentionBatchGraph(int layer, const std::string &attention,
             const Data &input, const std::vector<FullAttentionGraphRequest> &requests,
-            FullAttentionProjections projections, Data &unprojected, bool projectionsReady, Data *pagedBatchMeta) {
+            FullAttentionProjections projections, Data &unprojected, bool projectionsReady, Data *pagedBatchMeta,
+            const void *indirectQsaPack, int indirectQsaMaxCap) {
         if (requests.empty() || kvMemConfig.enabled || threadTpState ||
             !qwen4::CanBatchQsa(input, dataType, indexerKvHeads, head_dim))
             return false;
         std::vector<FastllmCudaQwen4QSARequest> batch;
         for (const auto &r : requests) {
             if (!r.state || !r.graph || !r.key || !r.value ||
-                r.key->dataType != FLOAT16 || r.value->dataType != FLOAT16) return false;
+                (r.key->dataType != FLOAT16 && r.key->dataType != FP8_E4M3) || r.value->dataType != r.key->dataType) return false;
             auto &state = *r.state;
             auto &graph = *r.graph;
             auto tail = state.indexerTailKeyTensors.find(layer);
@@ -180,6 +181,13 @@ namespace fastllm {
             if (!Qwen4PrepareDecodeGraphWorkspace(*pagedBatchMeta, INT32, {int(batch.size()), FastllmQwen4PagedDecodeMeta::batchStride},
                     FastllmCudaGetDevice())) return false;
         } else pagedBatchMeta = nullptr;
+        if (indirectQsaPack) {
+            return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
+                *projections.value, projected, qn, kn, iqn, ikn, unprojected,
+                num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
+                indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
+                indirectQsaPack, indirectQsaMaxCap);
+        }
         return FastllmCudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
             *projections.value, projected, qn, kn, iqn, ikn, unprojected,
             num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
@@ -554,12 +562,14 @@ namespace fastllm {
             blockCache->Expansion({blockCapacity, this->indexerHeadDim});
         }
 
-        std::vector<float> &rawKeys = requestState.indexerRawKeys[layer];
-        std::vector<float> &positions = requestState.indexerPositions[layer];
-        std::shared_ptr<QsaHostMirrorTransfer> &hostTransfer =
-            GetQsaHostMirror(requestState, layer);
-        hostTransfer->Prepare(rawKeys, positions, previousLength - oldTailCount,
-                              this->indexerHeadDim);
+        if (!Qwen4IsPagedIndex(*blockCache)) {
+            std::vector<float> &rawKeys = requestState.indexerRawKeys[layer];
+            std::vector<float> &positions = requestState.indexerPositions[layer];
+            std::shared_ptr<QsaHostMirrorTransfer> &hostTransfer =
+                GetQsaHostMirror(requestState, layer);
+            hostTransfer->Prepare(rawKeys, positions, previousLength - oldTailCount,
+                                  this->indexerHeadDim);
+        }
 
         if (verificationCapture) {
             Data &rawKeyCapture = verificationCapture->qsaRawKeys[layer];
@@ -1311,7 +1321,7 @@ namespace fastllm {
                 std::shared_ptr<Data> &tailPositions =
                     requestState.indexerTailPositionTensors[layer];
                 std::shared_ptr<Data> &blockCache = requestState.indexerBlockKeyTensors[layer];
-                if (mtpTargetGraph && newlyCompletedRows > 0) {
+                if (!Qwen4IsPagedIndex(*blockCache) && mtpTargetGraph && newlyCompletedRows > 0) {
                     AssertInFastLLM(verificationCapture != nullptr,
                                     "Qwen4-Exp target graph lost its QSA capture state.");
                     std::shared_ptr<QsaHostMirrorTransfer> &transfer =
@@ -1337,7 +1347,7 @@ namespace fastllm {
                         transfer->Queue(rawKeys, candidatePositions, queuedRows, candidateRows,
                                         this->indexerHeadDim, &mirrorBatch);
                     }
-                } else if (!mtpTargetGraph && tailCount == 0) {
+                } else if (!Qwen4IsPagedIndex(*blockCache) && !mtpTargetGraph && tailCount == 0) {
                     const int previousRows = keyLength - this->indexerCompressRatio;
                     requestState.indexerHostMirrorTransfers[layer]->Queue(
                         *tailKeys, *tailPositions, previousRows, this->indexerCompressRatio,

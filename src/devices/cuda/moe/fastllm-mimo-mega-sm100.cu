@@ -26,13 +26,13 @@ constexpr int BN=128, BK=128, SMS=148, SMALL_CAP=32, MID_CAP=128;
 // Keep every buffer address identical when switching tiles, including the
 // scale-ring stride. All decode tiles share one arena and the same packed weights.
 constexpr int EP8_CAP=512;
-constexpr int RING=1920, SFRING=RING/16*128;
-template<int BM> struct Tile {
+constexpr int RING=3840, SFRING=RING/16*128;
+template<int BM, bool RegisterPull = false> struct Tile {
     static constexpr int STORE = BM <= 16 ? 8 : BM <= 64 ? 16 : BM <= 192 ? 32 : 24;
     static constexpr int STORE_L2 = BM == 240 ? 8 : STORE;
     static constexpr int SF_M = (BM + 127) / 128 * 128;
     static constexpr int CD = std::max(2 * STORE * 64 * 2, 2 * STORE_L2 * 128 * 2);
-    static constexpr int FIXED = 1024 + 4*H + ((CD+1023)/1024)*1024 + 8*STORE*4 +
+    static constexpr int FIXED = 1024 + (RegisterPull ? 1024 : 4*H) + ((CD+1023)/1024)*1024 + 8*STORE*4 +
         2*sizeof(dg::sched::TaskInfo<true>) + (4+4+16+4)*8 + 4;
     static constexpr int PER_STAGE = BM/2*128 + 128*128 + (SF_M+128)*4 + 16;
     static constexpr int STAGES = (232448-FIXED)/PER_STAGE;
@@ -41,6 +41,9 @@ template<int BM> struct Tile {
     static_assert(SMEM <= 232448);
 };
 static_assert(Tile<16>::STAGES == 11 && Tile<32>::STAGES == 10);
+static_assert(Tile<16, true>::STAGES == 12 && Tile<32, true>::STAGES == 11);
+static_assert(Tile<128, false>::STAGES == 7 && Tile<128, true>::STAGES == 8);
+static_assert(Tile<192, true>::STAGES == 7);
 thread_local std::string error;
 void check(cudaError_t s) { if (s != cudaSuccess) throw std::runtime_error(cudaGetErrorString(s)); }
 template<typename Kernel>
@@ -125,6 +128,54 @@ __global__ void prepare(const __nv_bfloat16 *x,const int32_t *idx,const float *s
     prepareGroup(x,idx,score,qx,sf,qi,qs,live,group);
 }
 
+// One CTA packs one prefill row. Four lanes share a 32-value scale and
+// each lane reads 16 bytes of BF16 and writes eight adjacent FP8 bytes.
+struct alignas(16) PrefillValues { __nv_bfloat162 pairs[4]; };
+__global__ void preparePrefillRows(const PrefillValues *x, const int32_t *idx, const float *scores,
+        uint2 *qx, uint8_t *sf, int64_t *qi, float *qs, const int *live, uint64_t *combineReady, int ranks) {
+    const int row = blockIdx.x;
+    if (row == 0 && threadIdx.x < ranks) combineReady[threadIdx.x] = 0;
+    const bool valid = !live || live[row] > 0;
+    if (threadIdx.x < K) {
+        const int slot = row * K + threadIdx.x;
+        qi[slot] = valid ? idx[slot] : -1;
+        qs[slot] = valid ? scores[slot] : 0.f;
+    }
+    if (!valid) {
+        for (int col = threadIdx.x; col < H / 8; col += blockDim.x) {
+            const int offset = row * (H / 8) + col;
+            qx[offset] = make_uint2(0u, 0u);
+            if ((col & 3) == 0) sf[offset / 4] = 0;
+        }
+        return;
+    }
+    for (int col = threadIdx.x; col < H / 8; col += blockDim.x) {
+        const int offset = row * (H / 8) + col;
+        const PrefillValues values = x[offset];
+        float2 pairs[4];
+        float amax = fabsf(__low2float(values.pairs[0]));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            pairs[i] = __bfloat1622float2(values.pairs[i]);
+            amax = fmaxf(amax, fmaxf(fabsf(pairs[i].x), fabsf(pairs[i].y)));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const uint32_t exp = dg::math::get_ue8m0_sf_exp(amax);
+        const float inverse = dg::math::get_ue8m0_sf_inv<float>(exp);
+        uint32_t packed[2];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float2 a = pairs[2 * i], b = pairs[2 * i + 1];
+            const uint32_t lo = __nv_fp8x2_e4m3(make_float2(a.x * inverse, a.y * inverse)).__x;
+            const uint32_t hi = __nv_fp8x2_e4m3(make_float2(b.x * inverse, b.y * inverse)).__x;
+            packed[i] = lo | (hi << 16);
+        }
+        qx[offset] = make_uint2(packed[0], packed[1]);
+        if ((col & 3) == 0) sf[offset / 4] = exp;
+    }
+}
+
 // Masked verification rows share one histogram tile per source rank.
 // Dispatch may inspect routes before other CTAs have published their payload.
 template<int R> struct VerifyInput {
@@ -154,11 +205,14 @@ template<int R, int Capacity, int BM> struct Geometry {
     // All decode tiles use one layout so small and large graphs can alternate.
     static constexpr int rows = Capacity == CAP && R == 8 ? EP8_CAP : Capacity;
     static constexpr int maxBlocks = (rows*R*K+BM-1)/BM + E/R;
+    static constexpr int liveBlocks = dg::sched::get_num_max_live_pool_blocks(maxBlocks, SMS, H, I);
+    // The large EP8 prefill tile uses a 16-slot ring (4096 rows of scales).
+    // Both projections reuse these slots as their expert blocks advance.
     static constexpr int ring = Capacity == CAP ? RING :
-        BM * dg::sched::get_num_max_live_pool_blocks(maxBlocks, SMS, H, I);
+        BM * (R == 8 && BM == 240 ? std::max(16, liveBlocks) : liveBlocks);
     static constexpr int sfRing = Capacity == CAP ? SFRING :
         dg::layout::get_num_sf_ring_tokens(ring,BM);
-    static_assert(ring % BM == 0 && ring / BM >= dg::sched::get_num_max_live_pool_blocks(maxBlocks, SMS, H, I));
+    static_assert(ring % BM == 0 && ring / BM >= liveBlocks);
     static_assert(sfRing >= dg::layout::get_num_sf_ring_tokens(ring, BM));
     static_assert(ring <= dg::layout::MegaMoESignals::kNumMaxRingBlocks * dg::layout::kMinCandidateBlockM);
     static dg::layout::MegaMoEBuffer buffer(void *p) { return {p,H,I,R,E,rows,K,ring,sfRing,true,0}; }
@@ -169,20 +223,23 @@ template<int R> struct Mega {
     static constexpr int LE=E/R;
     static dg::layout::MegaMoEBuffer buffer(void *p) { return Geometry<R,CAP,16>::buffer(p); }
     static size_t bytes() { return buffer(nullptr).get_num_bytes(); }
-    template<int BM=16,typename Weight=cutlass::float_e4m3_t,int Capacity=CAP> static auto kernel() {
+    template<int BM=16,typename Weight=cutlass::float_e4m3_t,int Capacity=CAP,bool RegisterPull=false,bool SingleHist=false,bool SkipCleanup=false> static auto kernel() {
         using G = Geometry<R,Capacity,BM>;
+        using T = Tile<BM, RegisterPull>;
         return &dg::sm100_fp8_fp4_mega_moe_impl<G::rows,H,I,E,0,K,BM,BN,BK,
-            Tile<BM>::STORE,Tile<BM>::STORE_L2,Tile<BM>::SF_M,128,G::ring,G::sfRing,Tile<BM>::STAGES,H,128,128,256,SMS,R,
-            cute::numeric_limits<float>::infinity(),true,Weight>;
+            T::STORE,T::STORE_L2,T::SF_M,128,G::ring,G::sfRing,T::STAGES,H,128,128,256,SMS,R,
+            cute::numeric_limits<float>::infinity(),true,Weight,false,false,RegisterPull,SingleHist,dg::PackedTokenInput,SkipCleanup>;
     }
-    template<int BM,int Capacity=CAP> static auto selectKernel(bool mxfp4) {
-        return mxfp4 ? kernel<BM,cutlass::detail::float_e2m1_unpacksmem_t,Capacity>() : kernel<BM,cutlass::float_e4m3_t,Capacity>();
+    template<int BM,int Capacity=CAP,bool RegisterPull=false> static auto selectKernel(bool mxfp4) {
+        return mxfp4 ? kernel<BM,cutlass::detail::float_e2m1_unpacksmem_t,Capacity,RegisterPull>() : kernel<BM,cutlass::float_e4m3_t,Capacity,RegisterPull>();
     }
     static auto verifyKernel() {
         using Weight = cutlass::detail::float_e2m1_unpacksmem_t;
+        constexpr bool RegPull = (R == 8);
+        using T = Tile<16, RegPull>;
         return &dg::sm100_fp8_fp4_mega_moe_impl<Geometry<R,CAP,16>::rows,H,I,E,0,K,16,BN,BK,
-            Tile<16>::STORE,Tile<16>::STORE_L2,Tile<16>::SF_M,128,RING,SFRING,Tile<16>::STAGES,H,
-            128,128,256,SMS,R,cute::numeric_limits<float>::infinity(),true,Weight,false,false,false,true,VerifyInput<R>>;
+            T::STORE,T::STORE_L2,T::SF_M,128,RING,SFRING,T::STAGES,H,
+            128,128,256,SMS,R,cute::numeric_limits<float>::infinity(),true,Weight,false,false,RegPull,true,VerifyInput<R>>;
     }
     struct ActivationMaps {
         Desc a1, d1, a2;
@@ -214,9 +271,9 @@ template<int R> struct Mega {
         void *workspace=nullptr,*gate=nullptr,*down=nullptr,*gateSf=nullptr,*downSf=nullptr;
         uint8_t *domains=nullptr;
         std::array<int64_t,R> peers{};
-        ActivationMaps smallMaps, batchMaps, wideMaps;
+        ActivationMaps smallMaps, batchMaps, midMaps, wideMaps, ultraMaps;
         BoundArena prefillArena;
-        Desc s1,w1,ws1,s2,w2,ws2;
+        Desc s1,w1,ws1,s2,w2,ws2,ultraS1,ultraS2;
         const PrefillPlan *preparedPrefill=nullptr;
         ~Layer() {
             int previous=0; cudaGetDevice(&previous);
@@ -279,6 +336,7 @@ template<int R> struct Mega {
             auto b=buffer(w);
             l->smallMaps.template bind<16>(b,RING);
             l->batchMaps.template bind<32>(b,RING);
+            l->midMaps.template bind<64>(b,RING);
             l->wideMaps.template bind<128>(b,RING);
             desc2(l->s1,b.l1_sf_buffer.base,SFRING,H/128,128,1,4,0);
             descWeight(l->w1,l->gate,2*I,H,LE,mxfp4);
@@ -289,8 +347,28 @@ template<int R> struct Mega {
             check(cudaFuncSetAttribute(selectKernel<128>(mxfp4),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<128>::SMEM));
             check(cudaFuncSetAttribute(selectKernel<16>(mxfp4),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<16>::SMEM));
             check(cudaFuncSetAttribute(selectKernel<32>(mxfp4),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<32>::SMEM));
+            if constexpr (R == 8) {
+                if (mxfp4) {
+                    using W4 = cutlass::detail::float_e2m1_unpacksmem_t;
+                    check(cudaFuncSetAttribute(kernel<16,W4,CAP,true,false>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<16,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<16,W4,CAP,true,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<16,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<16,W4,CAP,true,true,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<16,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<32,W4,CAP,true,false>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<32,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<64,W4,CAP,true,false>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<64,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<64,W4,CAP,true,false,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<64,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<64,W4,CAP,true,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<64,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<64,W4,CAP,true,true,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<64,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<128,W4,CAP,true,false>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<128,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<128,W4,CAP,true,false,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<128,true>::SMEM));
+                    l->ultraMaps.template bind<192>(b,RING);
+                    desc2(l->ultraS1,b.l1_sf_buffer.base,SFRING,H/128,Tile<192>::SF_M,1,4,0);
+                    desc2(l->ultraS2,b.l2_sf_buffer.base,SFRING,I/128,Tile<192>::SF_M,1,4,0);
+                    check(cudaFuncSetAttribute(kernel<192,W4,CAP,true,false>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<192,true>::SMEM));
+                    check(cudaFuncSetAttribute(kernel<192,W4,CAP,true,false,true>(),cudaFuncAttributeMaxDynamicSharedMemorySize,Tile<192,true>::SMEM));
+                }
+            }
             if constexpr (R == 1 || R == 8) {
-                if (mxfp4) l->verifyReady = configureOptionalKernel(verifyKernel(), Tile<16>::SMEM);
+                if (mxfp4) l->verifyReady = configureOptionalKernel(verifyKernel(), Tile<16, R == 8>::SMEM);
             }
             return l.release();
         } catch (const std::exception &e) { error=e.what(); return nullptr; }
@@ -350,7 +428,7 @@ template<int R> struct Mega {
             return plan->capacity;
         } catch (const std::exception &e) { error=e.what(); return -1; }
     }
-    template<int BM=16,int Capacity=CAP,bool SingleVerify=false> static int run(void *p,const void *x,void *y,const int32_t *idx,const float *scores,int rows,const int *live,const void *const *peers=nullptr,const BoundArena *wide=nullptr) {
+    template<int BM=16,int Capacity=CAP,bool SingleVerify=false,bool RegisterPull=false,bool Prepacked=false,bool SingleHist=false,bool SkipCleanup=false> static int run(void *p,const void *x,void *y,const int32_t *idx,const float *scores,int rows,const int *live,const void *const *peers=nullptr,const BoundArena *wide=nullptr) {
         try {
             if (!p || !x || !y || !idx || !scores || rows<0 || rows>Geometry<R,Capacity,BM>::rows)
                 throw std::runtime_error("Invalid Blackwell MegaMoE pointers/row count");
@@ -363,27 +441,46 @@ template<int R> struct Mega {
             auto addresses=l.peers;
             if (prefill) for (int r=0;r<R;++r) addresses[r]=reinterpret_cast<int64_t>(peers[r]);
             auto stream=cudaStreamPerThread;
-            if constexpr (!SingleVerify) prepare<<<rows ? (rows*H+127)/128 : 1,128,0,stream>>>((const __nv_bfloat16 *)x,idx,scores,
-                b.input_token_buffer.template get_base_ptr<uint8_t>(),b.input_sf_buffer.template get_base_ptr<uint8_t>(),
-                b.input_topk_idx_buffer.template get_base_ptr<int64_t>(),b.input_topk_weights_buffer.template get_base_ptr<float>(),rows,live,
-                b.workspace.signals->combine_ready_grid_idx,R);
+            if constexpr (!SingleVerify) {
+                auto *qx = b.input_token_buffer.template get_base_ptr<uint8_t>();
+                auto *scales = b.input_sf_buffer.template get_base_ptr<uint8_t>();
+                auto *ids = b.input_topk_idx_buffer.template get_base_ptr<int64_t>();
+                auto *weights = b.input_topk_weights_buffer.template get_base_ptr<float>();
+                auto *ready = b.workspace.signals->combine_ready_grid_idx;
+                if constexpr (Prepacked) {
+                    if (rows == 0) {
+                        prepare<<<1, 128, 0, stream>>>(
+                            static_cast<const __nv_bfloat16 *>(x), idx, scores, qx, scales, ids, weights,
+                            0, live, ready, R);
+                    }
+                } else if (rows >= 64 && uintptr_t(x) % alignof(PrefillValues) == 0) {
+                    preparePrefillRows<<<rows, 256, 0, stream>>>(static_cast<const PrefillValues *>(x), idx,
+                        scores, reinterpret_cast<uint2 *>(qx), scales, ids, weights, live, ready, R);
+                } else {
+                    prepare<<<rows ? (rows * H + 127) / 128 : 1, 128, 0, stream>>>(
+                        static_cast<const __nv_bfloat16 *>(x), idx, scores, qx, scales, ids, weights,
+                        rows, live, ready, R);
+                }
+            }
             cudaLaunchAttribute attrs[2]{};
             attrs[0].id=cudaLaunchAttributeClusterDimension; attrs[0].val.clusterDim={2,1,1};
             cudaLaunchConfig_t config{}; config.gridDim=dim3(SMS); config.blockDim=dim3(512);
-            config.dynamicSmemBytes=Tile<BM>::SMEM; config.stream=stream; config.attrs=attrs; config.numAttrs=1;
-            if constexpr (SingleVerify && R == 8) {
+            config.dynamicSmemBytes=Tile<BM,RegisterPull>::SMEM; config.stream=stream; config.attrs=attrs; config.numAttrs=1;
+            if constexpr ((SingleVerify || Prepacked) && R == 8) {
                 attrs[1].id=cudaLaunchAttributeProgrammaticStreamSerialization;
                 attrs[1].val.programmaticStreamSerializationAllowed=1;
                 config.numAttrs=2;
             }
             const auto &maps = [&]() -> const ActivationMaps & {
                 if constexpr (prefill) return arena.maps;
+                if constexpr (BM == 192) return l.ultraMaps;
                 if constexpr (BM == 128) return l.wideMaps;
+                if constexpr (BM == 64) return l.midMaps;
                 if constexpr (BM == 32) return l.batchMaps;
                 return l.smallMaps;
             }();
-            const auto &s1=prefill ? arena.s1 : l.s1;
-            const auto &s2=prefill ? arena.s2 : l.s2;
+            const auto &s1=prefill ? arena.s1 : (BM == 192 ? l.ultraS1 : l.s1);
+            const auto &s2=prefill ? arena.s2 : (BM == 192 ? l.ultraS2 : l.s2);
             auto launch = [&](auto kernel, auto input) {
                 return cudaLaunchKernelEx(&config,kernel,y,(int *)nullptr,(uint32_t)rows,
                     dg::layout::SymBuffer<R>(addresses,l.rank),
@@ -392,8 +489,11 @@ template<int R> struct Mega {
             };
             if constexpr (SingleVerify) {
                 check(launch(verifyKernel(),VerifyInput<R>{static_cast<const __nv_bfloat16 *>(x),idx,scores,live}));
+            } else if constexpr (RegisterPull) {
+                static_assert(R == 8 && !prefill);
+                check(launch(kernel<BM,cutlass::detail::float_e2m1_unpacksmem_t,CAP,true,SingleHist,SkipCleanup>(),dg::PackedTokenInput{}));
             } else {
-                check(launch(selectKernel<BM,Capacity>(l.mxfp4),dg::PackedTokenInput{}));
+                check(launch(selectKernel<BM,Capacity,false>(l.mxfp4),dg::PackedTokenInput{}));
             }
             check(cudaGetLastError()); return 1;
         } catch (const std::exception &e) { error=e.what(); return 0; }
@@ -485,9 +585,13 @@ extern "C" int fastllm_sm100_mega_moe_decode_capacity(int inputRows,int ranks) {
     if (ranks!=1 && ranks!=4 && ranks!=8) return 0;
     // The common batch/Graph shape selects both the bound and the tile. Never
     // select from local rows: idle and uneven ranks must launch the same tile.
+    if (ranks == 8) {
+        if (inputRows <= ranks * 16) return SMALL_CAP;
+        if (inputRows > ranks * CAP) return EP8_CAP;
+        if (inputRows <= ranks * 64) return MID_CAP;
+        return CAP;
+    }
     if (inputRows <= ranks * SMALL_CAP) return SMALL_CAP;
-    // A full EP8 128-row shard amortizes BM128; EP4 still favors BM32 there.
-    if (ranks == 8 && inputRows > ranks * CAP) return EP8_CAP;
     return inputRows < ranks * MID_CAP || (ranks == 4 && inputRows == ranks * MID_CAP) ? MID_CAP : CAP;
 }
 extern "C" size_t fastllm_sm100_mega_moe_workspace_bytes(int ranks) {
@@ -515,14 +619,35 @@ extern "C" void *fastllm_sm100_mega_moe_create_mxfp4(const void *const *g,const 
 extern "C" int fastllm_sm100_mega_moe_run_masked(void *p,const void *x,void *y,const int32_t *i,const float *s,int rows,const int *live) {
     if (!p) { error="Missing MegaMoE handle"; return 0; }
     if (static_cast<LayerBase *>(p)->ranks==1) return Mega<1>::run(p,x,y,i,s,rows,live);
-    return static_cast<LayerBase *>(p)->ranks==4 ? Mega<4>::run(p,x,y,i,s,rows,live) : Mega<8>::run(p,x,y,i,s,rows,live);
+    if (static_cast<LayerBase *>(p)->ranks==4) return Mega<4>::run(p,x,y,i,s,rows,live);
+    if (static_cast<Mega<8>::Layer *>(p)->mxfp4)
+        return Mega<8>::run<16,CAP,false,true>(p,x,y,i,s,rows,live);
+    return Mega<8>::run(p,x,y,i,s,rows,live);
 }
 extern "C" int fastllm_sm100_mega_moe_run(void *p,const void *x,void *y,const int32_t *i,const float *s,int rows) {
     return fastllm_sm100_mega_moe_run_masked(p,x,y,i,s,rows,nullptr);
 }
-extern "C" int fastllm_sm100_mega_moe_run_batched(void *p,const void *x,void *y,const int32_t *i,const float *s,int rows,int capacity,const int *live) {
+namespace {
+template<bool Prepacked, bool SkipCleanup = false>
+int runBatchedSm100(void *p,const void *x,void *y,const int32_t *i,const float *s,int rows,int capacity,const int *live) {
+    if (p && static_cast<LayerBase *>(p)->ranks == 8 && rows >= 0 && rows <= capacity &&
+        (capacity == EP8_CAP || capacity == CAP || capacity == MID_CAP || capacity == SMALL_CAP)) {
+        const auto &l = *static_cast<Mega<8>::Layer *>(p);
+        if (l.mxfp4) {
+            if (capacity == SMALL_CAP)
+                return Mega<8>::run<16,CAP,false,true,Prepacked,true,SkipCleanup>(p,x,y,i,s,rows,live);
+            if (capacity == MID_CAP) {
+                if (rows <= 64)
+                    return Mega<8>::run<64,CAP,false,true,Prepacked,true,SkipCleanup>(p,x,y,i,s,rows,live);
+                return Mega<8>::run<64,CAP,false,true,Prepacked,false,SkipCleanup>(p,x,y,i,s,rows,live);
+            }
+            if (capacity == EP8_CAP)
+                return Mega<8>::run<192,CAP,false,true,Prepacked,false,SkipCleanup>(p,x,y,i,s,rows,live);
+            return Mega<8>::run<128,CAP,false,true,Prepacked,false,SkipCleanup>(p,x,y,i,s,rows,live);
+        }
+    }
     if (p && capacity == EP8_CAP && rows >= 0 && rows <= capacity && static_cast<LayerBase *>(p)->ranks == 8)
-        return Mega<8>::run<128>(p,x,y,i,s,rows,live);
+        return Mega<8>::run<128,CAP,false,false,Prepacked>(p,x,y,i,s,rows,live);
     if ((capacity!=SMALL_CAP && capacity!=MID_CAP && capacity!=CAP) || rows<0 || rows>capacity || !p) {
         error="Invalid Blackwell MegaMoE capacity/row count/handle"; return 0;
     }
@@ -532,9 +657,32 @@ extern "C" int fastllm_sm100_mega_moe_run_batched(void *p,const void *x,void *y,
         return capacity==CAP ? Mega<1>::run<128>(p,x,y,i,s,rows,live) : Mega<1>::run<32>(p,x,y,i,s,rows,live);
     if (capacity==CAP)
         return static_cast<LayerBase *>(p)->ranks==4 ? Mega<4>::run<128>(p,x,y,i,s,rows,live)
-                                                   : Mega<8>::run<128>(p,x,y,i,s,rows,live);
+                                                   : Mega<8>::run<128,CAP,false,false,Prepacked>(p,x,y,i,s,rows,live);
     return static_cast<LayerBase *>(p)->ranks==4 ? Mega<4>::run<32>(p,x,y,i,s,rows,live)
-                                               : Mega<8>::run<32>(p,x,y,i,s,rows,live);
+                                               : Mega<8>::run<32,CAP,false,false,Prepacked>(p,x,y,i,s,rows,live);
+}
+}
+extern "C" int fastllm_sm100_mega_moe_input_buffers(void *p, int capacity, FastllmMimoMegaInputBuffers *out) {
+    if (!p || !out || static_cast<LayerBase *>(p)->ranks != 8) return 0;
+    if (capacity != SMALL_CAP && capacity != MID_CAP && capacity != CAP && capacity != EP8_CAP) return 0;
+    auto &l = *static_cast<Mega<8>::Layer *>(p);
+    auto b = Mega<8>::buffer(l.workspace);
+    out->qx = b.input_token_buffer.template get_base_ptr<uint8_t>();
+    out->sf = b.input_sf_buffer.template get_base_ptr<uint8_t>();
+    out->qi = b.input_topk_idx_buffer.template get_base_ptr<int64_t>();
+    out->qs = b.input_topk_weights_buffer.template get_base_ptr<float>();
+    out->combineReady = b.workspace.signals->combine_ready_grid_idx;
+    out->ranks = 8;
+    return 1;
+}
+extern "C" int fastllm_sm100_mega_moe_run_batched(void *p,const void *x,void *y,const int32_t *i,const float *s,int rows,int capacity,const int *live) {
+    return runBatchedSm100<false>(p,x,y,i,s,rows,capacity,live);
+}
+extern "C" int fastllm_sm100_mega_moe_run_batched_prepacked(void *p,const void *x,void *y,const int32_t *i,const float *s,int rows,int capacity,const int *live) {
+    return runBatchedSm100<true, false>(p,x,y,i,s,rows,capacity,live);
+}
+extern "C" int fastllm_sm100_mega_moe_run_batched_prepacked_noclean(void *p,const void *x,void *y,const int32_t *i,const float *s,int rows,int capacity,const int *live) {
+    return runBatchedSm100<true, true>(p,x,y,i,s,rows,capacity,live);
 }
 extern "C" int fastllm_sm100_mega_moe_run_verify(void *p,const void *x,void *y,
         const int32_t *i,const float *s,int rows,int capacity,const int *live) {
@@ -543,7 +691,7 @@ extern "C" int fastllm_sm100_mega_moe_run_verify(void *p,const void *x,void *y,
         return Mega<1>::run<16,CAP,true>(p,x,y,i,s,rows,live);
     if (p && static_cast<LayerBase *>(p)->ranks == 8 && static_cast<Mega<8>::Layer *>(p)->verifyReady &&
         rows >= 0 && rows <= int(VerifyInput<8>::maxRows) && capacity == SMALL_CAP)
-        return Mega<8>::run<16,CAP,true>(p,x,y,i,s,rows,live);
+        return Mega<8>::run<16,CAP,true,true>(p,x,y,i,s,rows,live);
     return fastllm_sm100_mega_moe_run_batched(p,x,y,i,s,rows,capacity,live);
 }
 extern "C" size_t fastllm_sm100_mega_moe_prefill_workspace_bytes(int total,int ranks) {

@@ -3,10 +3,7 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
-extern "C" bool FastllmCudaGetNcclForceSync() { return true; }
-extern "C" cudaError_t FastllmCudaCheckedMalloc(void **p, size_t bytes, const char *, int) {
-    return cudaMalloc(p, bytes);
-}
+#include "native-test-runtime.cuh"
 #include "fastllm-native-lowbit-prefill.cuh"
 #include <cmath>
 #include <random>

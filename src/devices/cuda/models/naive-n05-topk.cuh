@@ -1,17 +1,12 @@
 #pragma once
-#include <cuda_runtime.h>
+#include "naive-n05-topk-common.cuh"
 
 #include <cooperative_groups.h>
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
 
 namespace naive_topk {
-// Canonicalize signed zero while retaining the existing Inf/NaN bit ordering.
-__device__ inline unsigned OrderedScoreBits(float score) {
-    unsigned bits = score == 0.0f ? 0u : __float_as_uint(score);
-    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-}
-constexpr int kTopK = 2048, kCapacity = 4096;
+constexpr int kCapacity = 4096;
 constexpr int kMaxBlocks = 64, kThreads = 256, kBuckets = 256;
 constexpr int kMaxKeys = 262144, kMinKeys = 8192;
 

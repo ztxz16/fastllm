@@ -559,12 +559,37 @@ namespace fastllm {
         toolCallConstraintGeneratedText.clear();
         currentTokens.clear();
         allTokens.clear();
+        prefixImages.clear();
         while (resultTokenQueue.size() > 0){
             resultTokenQueue.pop();
         }
         isEnding = replayingKV = false;
         originalCachedInputTokens = -1;
         preTokens = 0;
+    }
+
+    void ResponseContext::SetImagePrefixKeys(int imageTokenId) {
+        prefixImages.clear();
+        auto keys = multimodalInput.find("image_cache_keys");
+        auto frames = multimodalInput.find("image_frames");
+        if (keys != multimodalInput.end() && keys->second.size() == 1 &&
+            frames != multimodalInput.end() && !frames->second.empty() &&
+            !multimodalInput.count("video_frames")) {
+            const Data *digest = keys->second[0];
+            if (digest && digest->cpuData && digest->dataType == DataType::INT32 &&
+                digest->dims == std::vector<int>({(int)frames->second.size(), 8})) {
+                std::vector<ResponseContext::PrefixImage> images;
+                for (int i = 0; i < (int)allTokens.size(); ++i) {
+                    if (allTokens[i] != imageTokenId || (i && allTokens[i - 1] == imageTokenId)) continue;
+                    if (images.size() == frames->second.size()) { images.clear(); break; }
+                    ResponseContext::PrefixImage image;
+                    image.first = i;
+                    memcpy(image.second.data(), digest->cpuData + 32 * images.size(), 32);
+                    images.push_back(image);
+                }
+                if (images.size() == frames->second.size()) prefixImages = std::move(images);
+            }
+        }
     }
 
     void ResponseContext::TryRecord(basellm *model) {
@@ -783,10 +808,24 @@ namespace fastllm {
         PublishPagedCacheTables(model);
     }
 
+    uint64_t ResponseContext::HashPrefixPage(const std::vector<int> &tokens, size_t offset, int pageLen) const {
+        const int *page = tokens.data() + offset;
+        auto image = std::lower_bound(prefixImages.begin(), prefixImages.end(), offset,
+            [](const PrefixImage &entry, size_t pos) { return size_t(entry.first) < pos; });
+        if (image == prefixImages.end() || size_t(image->first) >= offset + pageLen)
+            return PagedCacheManager::HashTokenPage(page, pageLen);
+        std::vector<int> key(page, page + pageLen);
+        for (; image != prefixImages.end() && size_t(image->first) < offset + pageLen; ++image) {
+            key.push_back(image->first - int(offset));
+            key.insert(key.end(), image->second.begin(), image->second.end());
+        }
+        return PagedCacheManager::HashTokenPage(key.data(), key.size());
+    }
+
     void ResponseContext::PublishPagedCacheTables(basellm *model) {
         auto *detail = inference_trace::CurrentDetail();
         inference_trace::DetailSpan recordTrace("record.descriptor_scan", detail);
-        if (!this->multimodalInput.empty()) {
+        if (!multimodalInput.empty() && prefixImages.empty()) {
             return;
         }
         bool hasLinearAttentionCache = false;
@@ -862,7 +901,7 @@ namespace fastllm {
 
         recordTrace.Next("record.paged_publish");
         std::map<int, std::vector<uint64_t>> recordHashes;
-        const bool reuseHashes = prefillPreview && !prefillPreview->pageHashes.empty() && prefillPreview->tokens == allTokens;
+        const bool reuseHashes = prefixImages.empty() && prefillPreview && !prefillPreview->pageHashes.empty() && prefillPreview->tokens == allTokens;
         std::vector<PagedCacheBatchExecutor::BorrowedPublication> publications;
         std::function<void(Data&)> recordPagedCache = [&](Data &cache) {
             if (cache.multiDeviceData && !cache.multiDeviceDatas.empty()) {
@@ -891,7 +930,7 @@ namespace fastllm {
                     auto &computed = recordHashes[pageLen];
                     const size_t count = std::min(allTokens.size() / pageLen, pages);
                     for (size_t i = computed.size(); i < count; ++i)
-                        computed.push_back(PagedCacheManager::HashTokenPage(allTokens.data() + i * pageLen, pageLen));
+                        computed.push_back(HashPrefixPage(allTokens, i * pageLen, pageLen));
                     hashes = &computed;
                 }
                 if (detail) detail->Count("record.page_count", pages);

@@ -81,6 +81,13 @@ namespace fastllm {
             if (found != spares.end()) {
                 mirror = std::move(found->second);
                 spares.erase(found);
+            } else {
+                auto &extras = servingCache->qsaHostMirrorExtras;
+                const auto ef = extras.find(layer);
+                if (ef != extras.end() && !ef->second.empty()) {
+                    mirror = std::move(ef->second.back());
+                    ef->second.pop_back();
+                }
             }
         }
         if (!mirror) mirror = std::make_shared<QsaHostMirrorTransfer>();
@@ -93,14 +100,24 @@ namespace fastllm {
         const auto state = requestStates.find(key);
         if (state == requestStates.end()) return;
         Qwen4CudaDeviceGuard deviceGuard;
+        const int mirrorMaxReuseRows = std::min(std::max(kQwen4DenseCacheMaxGrowth, 65536),
+            Qwen4RoundUpCacheCapacity(std::max(1, max_positions), 4096));
         for (auto &item : state->second.indexerHostMirrorTransfers) {
             auto &mirror = item.second;
-            if (!mirror || mirror.use_count() != 1 || !mirror->CanReuse(kQwen4DenseCacheMaxGrowth)) continue;
+            if (!mirror || mirror.use_count() != 1 || !mirror->CanReuse(mirrorMaxReuseRows)) continue;
             // Rollback waits for this mirror's producer, including writes
             // issued by another worker. Do not hold the pool lock while waiting.
             mirror->Rollback(0);
+            constexpr int maxMirrorPool = 255;
+            const size_t extraLimit = maxBatch > 1
+                ? size_t(std::min(maxMirrorPool, maxBatch - 1)) : 0;
             std::lock_guard<std::mutex> guard(servingCache->qsaHostMirrorMutex);
-            servingCache->qsaHostMirrors.try_emplace(item.first, std::move(mirror));
+            if (!servingCache->qsaHostMirrors.count(item.first)) {
+                servingCache->qsaHostMirrors.emplace(item.first, std::move(mirror));
+            } else if (extraLimit > 0) {
+                auto &vec = servingCache->qsaHostMirrorExtras[item.first];
+                if (vec.size() < extraLimit) vec.push_back(std::move(mirror));
+            }
         }
     }
 #endif
@@ -359,14 +376,18 @@ namespace fastllm {
         // retained there as raw keys; completed groups are pooled, normalized
         // and rotated immediately. A pinned host mirror preserves the raw
         // fallback history without synchronizing between attention layers.
+        auto existingIndex = state.indexerBlockKeyTensors.find(layer);
+        const bool paged = existingIndex != state.indexerBlockKeyTensors.end() && existingIndex->second &&
+            Qwen4IsPagedIndex(*existingIndex->second);
+        const int axes = paged && state.hasMultimodalInput ? 3 : 1;
         const bool useDeviceQsa =
             deviceCompatibleMask &&
             query.dataDevice == DataDevice::CUDA &&
             currentRawKeys.dataDevice == DataDevice::CUDA &&
             positionIds.dataDevice == DataDevice::CUDA &&
-            !(previousLength > 0 &&
+            (paged || (!(previousLength > 0 &&
               positionCache.size() == (size_t)previousLength * 3) &&
-            !(positionIds.dims.size() == 2 && positionIds.dims[0] == 3);
+            !(positionIds.dims.size() == 2 && positionIds.dims[0] == 3)));
         if (useDeviceQsa) {
             const int ratio = this->indexerCompressRatio;
             AssertInFastLLM(ratio > 0,
@@ -374,12 +395,12 @@ namespace fastllm {
             const int oldTailCount = previousLength % ratio;
             const int cachedBlocks = previousLength / ratio;
 #ifdef USE_CUDA
-            std::shared_ptr<QsaHostMirrorTransfer> &hostTransfer =
-                GetQsaHostMirror(state, layer);
-            hostTransfer->Prepare(
-                rawKeyCache, positionCache,
-                previousLength - oldTailCount,
-                this->indexerHeadDim);
+            std::shared_ptr<QsaHostMirrorTransfer> hostTransfer;
+            if (!paged) {
+                hostTransfer = GetQsaHostMirror(state, layer);
+                hostTransfer->Prepare(rawKeyCache, positionCache,
+                    previousLength - oldTailCount, this->indexerHeadDim);
+            }
 #endif
 
             Data currentKeysFloat, currentPositionsFloat;
@@ -419,7 +440,7 @@ namespace fastllm {
                 ToDataType(positionIds, currentPositionsFloat,
                            DataType::FLOAT32);
             }
-            currentPositionsFloat.Reshape({sequence});
+            if (axes == 1) currentPositionsFloat.Reshape({sequence});
 
             auto sameDevice = [&](const Data &data) {
                 if (data.dataDevice != DataDevice::CUDA ||
@@ -458,7 +479,7 @@ namespace fastllm {
                 (tailPositions != nullptr && sameDevice(*tailPositions) &&
                  tailPositions->dataType == DataType::FLOAT32 &&
                  tailPositions->dims ==
-                     std::vector<int>({oldTailCount}));
+                     (axes == 3 ? std::vector<int>{oldTailCount, 3} : std::vector<int>{oldTailCount}));
             const bool validBlocks = cachedBlocks == 0 ||
                 (blockCache != nullptr && sameDevice(*blockCache) &&
                  blockCache->dataType == DataType::FLOAT32 &&
@@ -470,6 +491,7 @@ namespace fastllm {
             // still materialize from the established host representation.
             // Normal CUDA requests never enter this compatibility branch.
             if (!validTailKeys || !validTailPositions || !validBlocks) {
+                AssertInFastLLM(!paged, "Paged QSA lost its device tail or compressed pages.");
                 MaterializeQsaHostHistory(
                     layer, previousLength, state);
                 updateHostBlockCache(previousLength);
@@ -582,6 +604,27 @@ namespace fastllm {
             };
 
 #ifdef USE_CUDA
+            if (paged) {
+                auto prepareTail = [&](std::shared_ptr<Data> &tail, const std::vector<int> &capacity) {
+                    if (!tail) tail = std::make_shared<Data>(FLOAT32);
+                    if (!tail->cudaData) {
+                        tail->dataDevice = CUDA;
+                        tail->dataDeviceIds = currentKeysFloat.dataDeviceIds;
+                        tail->Expansion(capacity);
+                    }
+                };
+                prepareTail(tailKeys, {ratio, indexerHeadDim});
+                prepareTail(tailPositions, axes == 3 ? std::vector<int>{ratio, 3} : std::vector<int>{ratio});
+                FastllmCudaQwen4AppendPagedIndex(currentKeysFloat, currentPositionsFloat,
+                    this->weight[indexer + "k_layernorm.weight"], previousLength, axes,
+                    mropeSections[1], mropeSections[2], rms_norm_eps, rope_base, *tailKeys, *tailPositions, *blockCache);
+                const int remaining = keyLength % ratio;
+                tailKeys->Resize({remaining, indexerHeadDim});
+                tailPositions->Resize(axes == 3 ? std::vector<int>{remaining, 3} : std::vector<int>{remaining});
+                blockCache->Resize({keyLength / ratio, indexerHeadDim});
+                finishDeviceQsa();
+                return;
+            }
             // Decode and small verification batches append at most one
             // group. Reuse its tail storage and compress directly when the
             // incoming rows complete it, keeping the exact CUDA arithmetic.
@@ -1314,6 +1357,13 @@ namespace fastllm {
         Qwen4AttentionInput(input, typedInput, this->dataType);
         Data qsaMask, qsaIndices;
         Qwen4PrefillTemporaries({&qsaMask, &qsaIndices});
+#ifdef USE_CUDA
+        if (state.causalServingCache && qsaDeviceCompatibleMask && Qwen4IsPagedKV(pastKey) &&
+            pastKey.pagedKVCacheData->auxiliaryPages && typedInput.dataDevice == CUDA) {
+            Qwen4ReservePagedAppend(pastKey, previousLength + sequence);
+            Qwen4BindPagedIndex(pastKey, previousLength, max_positions, state.indexerBlockKeyTensors[stateLayer]);
+        }
+#endif
         BuildQSAMask(stateLayer, attention, typedInput,
                      attentionMask, positionIds,
                      previousLength, qsaDeviceCompatibleMask,
@@ -1331,7 +1381,10 @@ namespace fastllm {
         }
         // Reserve using the final head-major shape before preparing Q/K/V.
         // This lets the fused path write K/V directly into the existing cache.
-        Data keyCacheDesc(key.dataType);
+        const bool fp8KV = kvCacheDataType == FP8_E4M3;
+        AssertInFastLLM(!fp8KV || (!GetKVCacheInCPU() && key.dataDevice == CUDA),
+                        "Qwen4 FP8 KV requires CUDA attention.");
+        Data keyCacheDesc(fp8KV ? FP8_E4M3 : key.dataType);
         keyCacheDesc.Resize({batch * key.dims.back() / this->head_dim,
                              sequence, this->head_dim});
         keyCacheDesc.dataDevice = key.dataDevice;
@@ -1343,8 +1396,8 @@ namespace fastllm {
             pastKey.dataType = keyCacheDesc.dataType;
             pastKey.UpdateUnitSize();
         }
-        if (pastValue.dims.empty() && pastValue.dataType != value.dataType) {
-            pastValue.dataType = value.dataType;
+        if (pastValue.dims.empty() && pastValue.dataType != keyCacheDesc.dataType) {
+            pastValue.dataType = keyCacheDesc.dataType;
             pastValue.UpdateUnitSize();
         }
         if (executionMode == ExecutionMode::Hybrid && kvMemConfig.enabled && previousLength == 0)
@@ -1429,7 +1482,7 @@ namespace fastllm {
             Qwen4ResizeKVCache(pastKey, previousLength + sequence);
             Qwen4ResizeKVCache(pastValue, previousLength + sequence);
         } else {
-            AssertInFastLLM(!Qwen4IsPagedKV(pastKey) && !pastKey.kvMemCache, "Qwen4 KV append failed.\n");
+            AssertInFastLLM(!fp8KV && !Qwen4IsPagedKV(pastKey) && !pastKey.kvMemCache, "Qwen4 KV append failed.\n");
             CatDirect(pastKey, key, 1);
             CatDirect(pastValue, value, 1);
         }
@@ -1462,8 +1515,8 @@ namespace fastllm {
                                      qsaIndices, attentionGroup,
                                      attentionScale, context);
             }
-        } else if (Qwen4IsPagedKV(pastKey) || pastKey.kvMemCache) {
-            if (!pastKey.kvMemCache && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
+        } else if (Qwen4IsPagedKV(pastKey) || pastKey.kvMemCache || fp8KV) {
+            if (Qwen4IsPagedKV(pastKey) && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
                 pastKey.pageIndex == pastValue.pageIndex && query.dataType == FLOAT16) {
                 Data qs, ps, pages, last;
                 GeneratePagedBatchParams(query, {&pastKey}, 1, qs, ps, pages, last, {sequence});
@@ -1480,7 +1533,7 @@ namespace fastllm {
                 indices.Allocate();
                 std::iota((int*)indices.cpuData, (int*)indices.cpuData + pastKey.dims[1], 0);
                 indices.ToDevice(DataDevice::CUDA, pastKey.dataDeviceIds);
-                Data denseKey(pastKey.dataType, pastKey.dims), denseValue(pastValue.dataType, pastValue.dims);
+                Data denseKey(query.dataType, pastKey.dims), denseValue(query.dataType, pastValue.dims);
                 denseKey.ToDevice(DataDevice::CUDA, pastKey.dataDeviceIds, false);
                 denseValue.ToDevice(DataDevice::CUDA, pastValue.dataDeviceIds, false);
                 denseKey.Allocate();
@@ -1516,7 +1569,8 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
-                                    Data *pagedMeta, Data &output) {
+                                    Data *pagedMeta, Data &output,
+                                    const void *indirectQsaPack, int indirectQsaMaxCap) {
         const auto prefix = languagePrefix + "layers." + std::to_string(layer) + ".self_attn.";
         Data typed, qGate, key, value, unprojected;
         Qwen4AttentionInput(input, typed, dataType);
@@ -1531,8 +1585,11 @@ namespace fastllm {
                                     &row.graph->verification, row.length});
             }
             if (RunFullAttentionBatchGraph(layer, prefix, typed, requests, projections, unprojected,
-                                           false, pagedMeta)) {
-                Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
+                                           false, pagedMeta, indirectQsaPack, indirectQsaMaxCap)) {
+                if (!qwen4MtpDecodeEquivalentTarget ||
+                    !qwen4::TryGdnVerifyLinear(unprojected, weight[prefix + "o_proj.weight"], output)) {
+                    Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
+                }
                 ThreadTpAllReduce(output);
                 return;
             }

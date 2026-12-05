@@ -801,7 +801,9 @@ int main(int argc,char**argv) {
                 VerifyBlackwellPackedSwa(8, FP8_E4M3, 3);
                 VerifyBlackwellPackedSwa(8, FP8_E4M3, 4, 8);
                 VerifyBlackwellPackedSwa(8, FP8_E4M3, 8, 4);
-                VerifyBlackwellPackedSwa(8, FP8_E4M3, 16, 8);
+                // Exercise both sides of the eight-KV-head compact-kernel boundary.
+                for (int requests : {16, 37, 38})
+                    VerifyBlackwellPackedSwa(8, FP8_E4M3, requests, 8);
                 for (int requests : {1, 2, 3, 4}) VerifyBlackwellPackedSwa(8, FP8_E4M3, requests, 8, 1);
                 VerifyBlackwellPackedSwa(3, FP8_E4M3, 5, 4, 1);
                 VerifyBlackwellPackedSwa(1, BFLOAT16, 3, 8, 1, {1, 5, 8});

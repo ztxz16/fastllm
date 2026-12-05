@@ -7,6 +7,7 @@
 #include "gguf.h"
 #include "exl3.h"
 #include "devices/cuda/fastllm-cuda-v41-gguf.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda-linear-shared.h"
 #include "devices/cuda/fastllm-cuda-gguf-linear-add.h"
@@ -208,6 +209,17 @@ namespace fastllm {
         }
         return (int)value;
     }
+
+#ifdef FASTLLM_ENABLE_DEEPGEMM_FP8_SM90
+    static bool TryCudaDeepGemmLinearFp8Sm90(
+        Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k) {
+        if (FastllmCudaDeepGemmLinearFp8Sm90(input, weight, bias, output, n, m, k)) {
+            TraceCudaLinearFp8Path("deepgemm-sm90-fp8-block128", n, m, k);
+            return true;
+        }
+        return false;
+    }
+#endif
 
 #if !defined(_WIN32) && !defined(USE_ROCM)
     static const int kCudaTritonLinearFp8Block128KernelCount = 2;
@@ -610,7 +622,7 @@ namespace fastllm {
         int groupBlockM, int groupBlockN, int groupBlockK,
         int groupSizeM, int routeNumWarps, int groupNumWarps, int numStages) {
         std::ostringstream os;
-        os << "merge_moe_fp8_v34_" << inputDtype
+        os << (inputDtype == "fp32" ? "merge_moe_fp8_v35_indexed_" : "merge_moe_fp8_v34_") << inputDtype
            << "_sm" << arch
            << "_rt" << routeBlockT << "_me" << maxExperts
            << "_tk" << topk
@@ -2649,6 +2661,8 @@ namespace fastllm {
         const CudaTritonMergeMoeFp8Meta *&meta) {
         static std::mutex mutex;
         static std::map<std::string, CudaTritonMergeMoeFp8Meta> cachedMeta;
+        using Clock = std::chrono::steady_clock;
+        static std::map<std::string, Clock::time_point> retryAfter;
         meta = nullptr;
         std::string metaPath = CudaTritonJoinPath(cacheDir, base + ".json");
         {
@@ -2658,40 +2672,35 @@ namespace fastllm {
                 meta = &it->second;
                 return true;
             }
+            if (inputDtype == "fp32") {
+                auto retry = retryAfter.find(metaPath);
+                if (FastllmCudaGraphIsCapturingFast() ||
+                    (retry != retryAfter.end() && Clock::now() < retry->second)) return false;
+            }
         }
-
         CudaTritonMergeMoeFp8Meta loaded;
         if (!CudaTritonReadMergeMoeFp8Meta(metaPath, loaded)) {
             if (!CudaTritonRequestMergeMoeFp8Kernel(
                     cacheDir, inputDtype, arch,
                     routeBlockT, maxExperts, topk, hidden, inter, groupBlockM, groupBlockN, groupBlockK,
                     groupSizeM, routeNumWarps, groupNumWarps, numStages, loaded)) {
+                if (inputDtype == "fp32") {
+                    std::lock_guard<std::mutex> guard(mutex);
+                    // Avoid retrying for every layer while allowing the compiler service to recover.
+                    retryAfter[metaPath] = Clock::now() + std::chrono::seconds(30);
+                }
                 return false;
             }
         }
 
         std::lock_guard<std::mutex> guard(mutex);
-        auto it = cachedMeta.find(metaPath);
-        if (it == cachedMeta.end()) {
-            it = cachedMeta.emplace(metaPath, loaded).first;
-        }
-        meta = &it->second;
+        retryAfter.erase(metaPath);
+        meta = &cachedMeta.emplace(metaPath, std::move(loaded)).first->second;
         return true;
     }
 
-#ifdef FASTLLM_ENABLE_DEEPGEMM_FP8_SM90
-    static bool TryCudaDeepGemmLinearFp8Sm90(
-        Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k) {
-        if (FastllmCudaDeepGemmLinearFp8Sm90(input, weight, bias, output, n, m, k)) {
-            TraceCudaLinearFp8Path("deepgemm-sm90-fp8-block128", n, m, k);
-            return true;
-        }
-        return false;
-    }
-#endif
-
     static bool TryCudaCutlassLinearFp8Block128(
-        Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k) {
+        Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k, bool addResidual = false) {
         if (n <= 0 || m <= 0 || k <= 0 || (m % 128) != 0 || (k % 128) != 0 ||
             input.dataDevice != DataDevice::CUDA || input.cudaData == nullptr ||
             weight.dataDevice != DataDevice::CUDA || weight.cudaData == nullptr ||
@@ -2714,7 +2723,9 @@ namespace fastllm {
         if (arch != 120 && arch != 121) {
             return false;
         }
-        bool ok = FastllmCudaCutlassLinearFP8E4M3Block128(input, weight, bias, output, n, m, k);
+        bool ok = addResidual
+            ? FastllmCudaCutlassLinearFP8E4M3Block128Add(input, weight, bias, output, n, m, k)
+            : FastllmCudaCutlassLinearFP8E4M3Block128(input, weight, bias, output, n, m, k);
         if (ok) {
             TraceCudaLinearFp8Path("cutlass-fp8-e4m3-block128", n, m, k);
         }
@@ -4471,6 +4482,7 @@ namespace fastllm {
     static bool TryCudaTritonMergeMOEFp8Indexed(
         Data &input, Data &output, Data &index, Data &score, int batch, int topk,
         Data &w1, Data **weights, int weightsBatch, float sharedScale, MoeGateType gateType) {
+        const bool indexedWeights = input.dataType == FLOAT32;
         if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON")) {
             return false;
         }
@@ -4480,7 +4492,7 @@ namespace fastllm {
         }
         if (batch <= 0 || topk <= 0 || gateType != MoeGateSwiglu ||
             input.dataDevice != DataDevice::CUDA ||
-            (input.dataType != DataType::FLOAT16 && input.dataType != DataType::BFLOAT16) ||
+            (!indexedWeights && input.dataType != DataType::FLOAT16 && input.dataType != DataType::BFLOAT16) ||
             input.cudaData == nullptr || input.dims.size() == 0 || input.dims[0] != batch ||
             index.dataDevice != DataDevice::CUDA || index.dataType != DataType::INT32 || index.cudaData == nullptr ||
             score.dataDevice != DataDevice::CUDA || score.dataType != DataType::FLOAT32 || score.cudaData == nullptr ||
@@ -4502,6 +4514,8 @@ namespace fastllm {
             return false;
         }
         int inter = down->dims[1];
+        if (indexedWeights && (gateup->blockM != 128 || gateup->blockK != 128 ||
+            down->blockM != 128 || down->blockK != 128 || hidden % 128 || inter % 128)) return false;
         if (hidden <= 0 || inter <= 0) {
             return false;
         }
@@ -4511,7 +4525,7 @@ namespace fastllm {
             return false;
         }
         int arch = CudaTritonRuntimeArch();
-        if (arch <= 0) {
+        if (arch <= 0 || (indexedWeights && arch < 89)) {
             return false;
         }
 
@@ -4523,7 +4537,7 @@ namespace fastllm {
         int groupBlockK = 128;
         int groupSizeM = batch <= 16 ? 1 : 32;
         int minBatch = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_MIN_BATCH", 16);
-        bool packedTableReady = FastllmCudaTritonMergeMOEFP8E4M3IndexedIsPacked(
+        bool packedTableReady = !indexedWeights && FastllmCudaTritonMergeMOEFP8E4M3IndexedIsPacked(
             weights, weightsBatch, hidden, inter);
         if (batch < minBatch && !packedTableReady) {
             return false;
@@ -4695,6 +4709,16 @@ namespace fastllm {
     }
 
     static bool TryCudaTritonLinearFp8Block128(
+        Data &, Data &, const Data &, Data &, int, int, int) {
+        return false;
+    }
+
+    static bool TryCudaCutlassLinearFp8Block128(
+        Data &, Data &, const Data &, Data &, int, int, int, bool = false) {
+        return false;
+    }
+
+    static bool TryCudaCutlassLinearFp8PerChannel(
         Data &, Data &, const Data &, Data &, int, int, int) {
         return false;
     }
@@ -5532,9 +5556,7 @@ namespace fastllm {
                    !input.dims.empty() && !mixLogits.dims.empty() &&
                    weight.dims.size() == 2 && groups > 0 &&
                    input.dims.back() % groups == 0 &&
-                   (rows >= 8 || (rows == 1 && groups == 4 &&
-                                  weight.dims[0] == 10240 &&
-                                  weight.dims[1] == 320)) &&
+                   (rows >= 8 || (rows >= 1 && rows <= 8 && qwen4::SupportsSingleProjectedMix(weight, groups))) &&
                    mixLogits.Count(0) / mixLogits.dims.back() ==
                        input.Count(0) / input.dims.back() &&
                    mixLogits.dims.back() == weight.dims[1] &&
@@ -5846,9 +5868,9 @@ namespace fastllm {
         Data &indices = *datas.find("indices")->second;
         const int group = intParams.find("group")->second;
         return (query.dataType == DataType::FLOAT32 ||
-                query.dataType == DataType::FLOAT16) &&
-               key.dataType == query.dataType &&
-               value.dataType == query.dataType &&
+                query.dataType == DataType::FLOAT16 || (key.dataType == FP8_E4M3 && query.dataType == BFLOAT16)) &&
+               (key.dataType == query.dataType || key.dataType == FP8_E4M3) &&
+               value.dataType == key.dataType &&
                indices.dataType == DataType::INT32 &&
                query.dims.size() == 3 && key.dims.size() == 3 &&
                value.dims == key.dims && indices.dims.size() == 2 &&
@@ -5868,18 +5890,21 @@ namespace fastllm {
         Data &output = *datas.find("output")->second;
         const int width = indices.dims[1];
         const int sequence = query.dims[1];
-        if (sequence > 1) {
-            if (!key.isPagedKVCache && !value.isPagedKVCache && !key.kvMemCache &&
+        const int group = intParams.at("group");
+        const float scale = floatParams.at("scale");
+        if (sequence == 1 && FastllmCudaQwen4SparseDecode(query, key, value, indices, output, group, scale)) {
+            return;
+        }
+        if (sequence > 1 || key.dataType == FP8_E4M3) {
+            if (key.dataType == query.dataType && !key.isPagedKVCache && !value.isPagedKVCache && !key.kvMemCache &&
                 FastllmCudaTryTritonQwen4SparseAttention(
                     query, key, value, indices,
-                    intParams.find("group")->second,
-                    floatParams.find("scale")->second, output)) {
+                    group, scale, output)) {
                 return;
             }
             if (FastllmCudaQwen4SparsePrefill(
                     query, key, value, indices, output,
-                    intParams.find("group")->second,
-                    floatParams.find("scale")->second)) {
+                    group, scale)) {
                 return;
             }
             output.Allocate(false);
@@ -5890,9 +5915,9 @@ namespace fastllm {
                 const int rows = std::min(tileRows, sequence - rowStart);
                 Data packedQuery(query.dataType,
                                  {rows * query.dims[0], 1, query.dims[2]});
-                Data compactKey(key.dataType,
+                Data compactKey(query.dataType,
                                 {rows * key.dims[0], width, key.dims[2]});
-                Data compactValue(value.dataType,
+                Data compactValue(query.dataType,
                                   {rows * value.dims[0], width,
                                    value.dims[2]});
                 Data paddingMask(query.dataType, {rows, 1, width});
@@ -5918,8 +5943,7 @@ namespace fastllm {
                 packedOutput.ToDevice(DataDevice::CUDA, false);
                 DoCudaAttention(
                     packedQuery, compactKey, compactValue, paddingMask,
-                    packedOutput, intParams.find("group")->second,
-                    floatParams.find("scale")->second, 1);
+                    packedOutput, group, scale, 1);
                 if (!FastllmCudaQwen4UnpackSparseBatch(
                         packedOutput, output, rowStart, rows)) {
                     ErrorInFastLLM(
@@ -5927,11 +5951,6 @@ namespace fastllm {
                         "rejected input.\n");
                 }
             }
-            return;
-        }
-        if (FastllmCudaQwen4SparseDecode(query, key, value, indices, output,
-                                       intParams.find("group")->second,
-                                       floatParams.find("scale")->second)) {
             return;
         }
         Data compactKey(key.dataType,
@@ -5950,8 +5969,7 @@ namespace fastllm {
         Data emptyMask;
         DoCudaAttention(
             query, compactKey, compactValue, emptyMask, output,
-            intParams.find("group")->second,
-            floatParams.find("scale")->second, 1);
+            group, scale, 1);
     }
 
     bool CudaCausalDepthwiseConv1DDecodeOp::CanRun(
@@ -6846,15 +6864,21 @@ namespace fastllm {
             CudaNvfp4LinearAddBlock(input, weight, bias, middle, output);
             return;
         }
-        if (DoCudaLinearAdd(input, weight, bias, output)) { 
+        if (DoCudaLinearAdd(input, weight, bias, output)) {
             return;
-        } else {
-            DoCudaLinearReshape(input, weight, middle);
-            DoCudaLinear(input, weight, bias, middle);
-
-            // output += middle
-            FastllmCudaAddTo(output, middle, 1.0f);
         }
+        DoCudaLinearReshape(input, weight, middle);
+        if (weight.dataType == DataType::FP8_E4M3) {
+            // Smaller captures may need the unfused scratch at this same address.
+            middle.Allocate(false);
+            int m = input.dims.back();
+            int n = input.Count(0) / m;
+            if (TryCudaCutlassLinearFp8Block128(input, weight, bias, output, n, m, weight.dims[0], true)) {
+                return;
+            }
+        }
+        DoCudaLinear(input, weight, bias, middle);
+        FastllmCudaAddTo(output, middle, 1.0f);
     }
 
     bool CanUseCudaCutlassSwigluLinear(int rows, bool tensorParallel) {
@@ -6990,6 +7014,8 @@ namespace fastllm {
     }
 
     bool DoCudaLinearSwiglu(Data &input, Data &weight, const Data &bias, Data &middle, Data &output) {
+        if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED &&
+            FastllmCudaTryCompactNvfp4LinearSwiglu(input, weight, bias, output)) return true;
         int n = input.Count(0) / input.dims.back();
         int m = input.dims.back();
         int k = weight.dims[0];
@@ -10896,6 +10922,32 @@ namespace fastllm {
             return;
         throw std::runtime_error("CUDA MergeMOE cannot run the prepared expert layout");
     }
+
+    static bool TryCudaResidentFp8MoE(Data &input, Data &output, Data &index, Data &score,
+            Data &middle, Data **weights, int count, float sharedScale, MoeGateType gateType) {
+        if (input.dataType != FLOAT32 || input.dataDevice != CUDA || !input.cudaData ||
+            input.dims.size() != 2 || !weights || count < 4 ||
+            count % 2 || (weights[0] && sharedScale != 0) || !weights[2] || !weights[3] ||
+            weights[2]->dataType != FP8_E4M3 || weights[3]->dataType != FP8_E4M3 ||
+            weights[2]->dims.size() != 2 || weights[3]->dims.size() != 2 ||
+            gateType != MoeGateSwiglu || index.dataDevice != CUDA || index.dataType != INT32 ||
+            score.dataDevice != CUDA || score.dataType != FLOAT32 || !index.cudaData || !score.cudaData ||
+            index.dims.size() != 2 || index.dims != score.dims || index.dims[0] != input.dims[0]) return false;
+        const int rows = input.dims[0], hidden = input.dims[1], top = index.dims[1], inter = weights[3]->dims[1];
+        if (top <= 0 || inter <= 0 || hidden <= 0 || inter % 4 || hidden % 4 ||
+            weights[2]->blockM % 4 || weights[3]->blockM % 4 || weights[2]->dims[1] != hidden ||
+            weights[2]->dims[0] != 2 * inter || weights[3]->dims[0] != hidden) return false;
+        if (rows > 1 && TryCudaTritonMergeMOEFp8Indexed(input, output, index, score,
+                rows, top, middle, weights, count, sharedScale, gateType)) return true;
+        if (rows > 64) {
+#ifdef FASTLLM_HAS_GROUPED_BLOCK_FP8_SM120
+            if (FastllmCudaRuntimeArch() == 120 &&
+                RunCudaGroupedBlockFp8Moe(input, index, score, middle, output, weights, count)) return true;
+#endif
+            if (!FastllmCudaGraphIsCapturingFast()) return false;
+        }
+        return RunCudaResidentFp8Swiglu(input, index, score, middle, output, weights, count);
+    }
 #endif
 
     static void RunCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
@@ -10960,6 +11012,8 @@ namespace fastllm {
                     input, index, score, w3, w1, w2, output, weights, weightsBatch)) {
                 return;
             }
+            if (swigluLimit == 0.f && precision == MoeActivationPrecision::AllowQuantized &&
+                TryCudaResidentFp8MoE(input, output, index, score, w1, weights, weightsBatch, sharedScale, gateType)) return;
 #endif
             // The NVFP4 grouped-Marlin implementation sizes and completely
             // overwrites output itself. Delay the generic zero allocation
@@ -11000,7 +11054,7 @@ namespace fastllm {
                                                             w1, weights, weightsBatch, sharedScale, gateType)) {
                         return;
                     }
-                } else if (batch > 64 && index.dims.size() >= 2) {
+                } else if (batch > 64 && index.dims.size() >= 2 && IsCudaMergeMoeFp8InputType(input.dataType)) {
                     int topk = index.dims[1];
                     if (TryCudaTritonMergeMOEFp8Indexed(input, output, index, score, batch, topk,
                                                         w1, weights, weightsBatch, sharedScale, gateType)) {

@@ -1895,7 +1895,10 @@ class HybridAutoTest(unittest.TestCase):
             g = auto.geometry(md, "float16", mtp)
             self.assertEqual(g.streamed_kv, [0, 0, 0, 2048] + ([2048] if mtp else []))
             self.assertEqual(g.kv, [0, 0, 0, 2176] + ([2176] if mtp else []))
-        for dtype in ("bfloat16", "float32", "fp8_e4m3"):
+            fp8 = auto.geometry(md, "fp8_e4m3", mtp)
+            self.assertEqual(fp8.streamed_kv, [n // 2 for n in g.streamed_kv])
+            self.assertEqual(fp8.kv, [n - raw // 2 for n, raw in zip(g.kv, g.streamed_kv)])
+        for dtype in ("bfloat16", "float32"):
             self.assertEqual(auto.geometry(md, dtype, 0).streamed_kv, [])
         for changes in ({"head_dim": 64}, {"indexer_budget": 0}, {"indexer_compress_ratio": 8},
                         {"compress_ratios": [0, 0, 0, 8]}):

@@ -200,10 +200,14 @@ int main() {
             Run<__nv_bfloat16>(5120, 14336, M, M%2, false, true);
             Run<half>(768, 4099, M, true, false, true);
         }
-        bool extended = fastllm::fp8small::UseSm75Mma(device);
+        bool extended = fastllm::fp8small::UseSm75Mma(device) || fastllm::fp8small::IsSm120(device);
         for (int M = 9; M <= 32; ++M)
             Run<half>(768, 513, M, M % 2, false, extended);
         Run<half>(5120,14336,9,false,false,extended);
+        // Exercise partial K panels, output channels and both wider SM120 token tiles.
+        Run<half>(4352,8193,17,true,false,extended);
+        Run<half>(4352,8193,29,false,false,extended);
+        Run<half>(512,65537,17,true,false,extended);
         Run<half>(768,513,33,false,false,false);
         Run<half>(5120,3584,4,false,false,true);
         Run<__nv_bfloat16>(1536,513,8,true,false,true);

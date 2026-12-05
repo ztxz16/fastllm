@@ -237,6 +237,7 @@ class FastLLmModel:
         return cls._is_qwen3_5(model) or is_deepseek_v41 or architecture in {
             "CogVLMForCausalLM", "Gemma4ForConditionalGeneration",
             "Step3p7ForConditionalGeneration", "Qwen3_8FlashNextForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
         }
 
     @classmethod
@@ -343,7 +344,7 @@ class FastLLmModel:
 
     @staticmethod
     def _is_qwen4_exp(model):
-        qwen4_exp_types = {"qwen4_exp", "qwen4_exp_text"}
+        qwen4_exp_types = {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}
         get_type = getattr(model, "get_type", None)
         if callable(get_type):
             try:
@@ -365,6 +366,8 @@ class FastLLmModel:
             architecture in {
                 "Qwen4ExpForConditionalGeneration",
                 "Qwen4ExpForCausalLM",
+                "Qwen4MoeForConditionalGeneration",
+                "Qwen4MoeForCausalLM",
             }
             or model_type in qwen4_exp_types
             or text_model_type in qwen4_exp_types

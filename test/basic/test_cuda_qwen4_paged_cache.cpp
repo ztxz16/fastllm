@@ -1,8 +1,11 @@
 #include "models/qwen4_paged_cache.h"
+#include "devices/cuda/fastllm-prefill-workspace.h"
+#include "devices/cuda/qwen4-qsa-workspace.h"
 #include "models/qwen4_exp.h"
 #include "../../src/models/qwen4_exp_qsa.h"
 #include "executor.h"
 #include <cmath>
+#include <cuda_fp8.h>
 #include <algorithm>
 #include <cstring>
 #include <iostream>
@@ -14,6 +17,32 @@ namespace {
 void Check(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
 }
+void TestPrefillWorkspace(int device) {
+    // Capture a warm block and let two request-owned states outlive the scope.
+    FastllmCudaFree(FastllmCudaMalloc(4ULL << 20));
+    ForceDeviceSync();
+    auto arena = TakeIdleCudaPrefillWorkspace(257);
+    Check(arena && arena->Device() == device && arena->Capacity() >= (4ULL << 20), "warm block unavailable");
+    void *first, *second;
+    {
+        CudaPrefillReservationScope scope(&arena);
+        first = FastllmCudaDirectMalloc(1ULL << 20);
+        second = FastllmCudaDirectMalloc(1ULL << 20);
+        Check(first && second && first != second && arena->LiveBytes() == (2ULL << 20),
+            "prefill allocations did not share warm backing");
+        void *fallback = FastllmCudaDirectMalloc(arena->Capacity());
+        Check(fallback && !IsCudaReservationPointer(fallback), "optional workspace fallback");
+        FastllmCudaDirectFree(fallback);
+    }
+    void *unscoped = FastllmCudaDirectMalloc(4096);
+    Check(unscoped && !IsCudaReservationPointer(unscoped), "prefill scope leaked");
+    FastllmCudaDirectFree(unscoped);
+    FastllmCudaDirectFree(first);
+    FastllmCudaDirectFree(second);
+    Check(!arena->LiveBytes(), "request storage leaked");
+
+}
+
 std::unique_ptr<PagedCacheManager> Pool(DataType type, int device, int pages,
                                         int pageLen, int heads, int dim) {
     auto p = std::make_unique<PagedCacheManager>();
@@ -58,27 +87,34 @@ void Equal(Data &a, Data &b, const char *message) {
     Check(x.dims == y.dims && x.GetBytes() == y.GetBytes(), "comparison shape mismatch");
     Check(std::memcmp(x.cpuData, y.cpuData, x.GetBytes()) == 0, message);
 }
-void Input(Data &k, Data &v, DataType type, int heads, int count, int offset, int device) {
+DataType ActivationType(DataType cacheType) {
+    return cacheType == FP8_E4M3 ? FLOAT16 : cacheType;
+}
+void Input(Data &k, Data &v, DataType type, int heads, int count, int offset, int device, bool reference = false) {
     std::vector<float> x(heads * count * 128), y(x.size());
     for (int h = 0; h < heads; ++h) for (int t = 0; t < count; ++t) for (int d = 0; d < 128; ++d) {
         int i = (h * count + t) * 128 + d;
         x[i] = ((h * 19 + (offset + t) * 7 + d) % 127 - 63) / 64.0f;
         y[i] = ((h * 13 + (offset + t) * 3 + d) % 113 - 56) / 64.0f;
     }
-    Tensor(k, type, {heads, count, 128}, x, device);
-    Tensor(v, type, {heads, count, 128}, y, device);
+    if (reference && type == FP8_E4M3) {
+        for (auto *values : {&x, &y})
+            for (float &element : *values) element = float(__nv_fp8_e4m3(element));
+    }
+    Tensor(k, ActivationType(type), {heads, count, 128}, x, device);
+    Tensor(v, ActivationType(type), {heads, count, 128}, y, device);
 }
 void Gather(Data &k, Data &v, Data &outK, Data &outV, int device) {
     std::vector<int> ids(k.dims[1]); std::iota(ids.begin(), ids.end(), 0);
     Data indices; Indices(indices, ids, 1, device);
-    Allocate(outK, k.dataType, k.dims, device);
-    Allocate(outV, v.dataType, v.dims, device);
+    Allocate(outK, ActivationType(k.dataType), k.dims, device);
+    Allocate(outV, ActivationType(v.dataType), v.dims, device);
     Check(FastllmCudaQwen4GatherKV(k, v, indices, outK, outV), "paged gather failed");
 }
 void Verify(Data &k, Data &v, int device) {
     Data actualK, actualV, expectedK, expectedV;
     Gather(k, v, actualK, actualV, device);
-    Input(expectedK, expectedV, k.dataType, k.dims[0], k.dims[1], 0, device);
+    Input(expectedK, expectedV, k.dataType, k.dims[0], k.dims[1], 0, device, true);
     Equal(actualK, expectedK, "K token address mismatch");
     Equal(actualV, expectedV, "V token address mismatch");
 }
@@ -90,9 +126,11 @@ void Append(Data &k, Data &v, int count, int device) {
     Check(FastllmCudaQwen4KVAppend(x, y, previous, k, v), "paged append failed");
     Qwen4ResizeKVCache(k, previous + count); Qwen4ResizeKVCache(v, previous + count);
 }
-void TestCache(int device, DataType type, int heads) {
-    auto kp = Pool(type, device, 16, 128, heads, 128);
-    auto vp = Pool(type, device, 16, 128, heads, 128);
+void TestCache(int device, DataType cacheType, int heads) {
+    const auto type = ActivationType(cacheType);
+    auto kp = Pool(cacheType, device, 16, 128, heads, 128);
+    auto vp = Pool(cacheType, device, 16, 128, heads, 128);
+    if (cacheType == FP8_E4M3) Check(kp->GetBytes() == size_t(16 * 128 * heads * 128), "FP8 pool byte size");
     // K and V deliberately use different, nonconsecutive physical pages.
     std::vector<int> heldK, heldV;
     for (int i = 0; i < 5; ++i) heldK.push_back(kp->GetUnusedPageIndex(true));
@@ -132,7 +170,111 @@ void TestCache(int device, DataType type, int heads) {
     Equal(compactK, expectedK, "prefill K mismatch"); Equal(compactV, expectedV, "prefill V mismatch");
     Equal(mask, expectedMask, "prefill causal/padding mask mismatch");
     kp->ReleasePageIndices(heldK); vp->ReleasePageIndices(heldV);
-    std::cout << "CACHE_PASS device=" << device << " type=" << type << " heads=" << heads << '\n';
+    std::cout << "CACHE_PASS device=" << device << " type=" << cacheType << " heads=" << heads << '\n';
+}
+// Compare the real CUDA writer to dense full-group compression, including
+// three-axis rotary and a partially filled page shared by two continuations.
+void TestPagedIndex(int device) {
+    constexpr int dim = 128, page = 16, ratio = 4, total = 36;
+    auto pool = Pool(FLOAT16, device, 12, page, 1, dim);
+    pool->auxiliaryPages = std::make_unique<Data>();
+    Allocate(*pool->auxiliaryPages, FLOAT32, {12, page / ratio, dim}, device);
+    Data key, norm, tail, positions;
+    Qwen4AttachPagedCache(*pool, key);
+    Tensor(norm, FLOAT32, {dim}, std::vector<float>(dim, 1.f), device);
+    Allocate(tail, FLOAT32, {ratio, dim}, device);
+    Allocate(positions, FLOAT32, {ratio, 3}, device);
+    std::shared_ptr<Data> index;
+    std::vector<float> raw(total * dim);
+    for (int i = 0; i < total * dim; ++i) raw[i] = std::sin(float(i) * 0.071f);
+    auto write = [&](Data &k, int begin, int n) {
+        Qwen4ReservePagedAppend(k, begin + n);
+        Qwen4BindPagedIndex(k, begin, total, index);
+        Check(index->strides == std::vector<uint64_t>{dim, 1}, "paged QSA graph descriptor strides");
+        std::vector<float> pos(3 * n);
+        for (int axis = 0; axis < 3; ++axis)
+            for (int t = 0; t < n; ++t) pos[axis * n + t] = begin + t + axis * 11;
+        Data keys, pid;
+        Tensor(keys, FLOAT32, {n, dim}, {raw.begin() + begin * dim, raw.begin() + (begin+n)*dim}, device);
+        Tensor(pid, FLOAT32, {3, n}, pos, device);
+        FastllmCudaQwen4AppendPagedIndex(keys, pid, norm, begin, 3, 11, 10, 1e-6f, 10000.f,
+                                         tail, positions, *index);
+        Qwen4ResizeKVCache(k, begin + n);
+    };
+    write(key, 0, 11);
+    auto *const poolAddress = pool->auxiliaryPages->cudaData;
+    auto *const originalTable = key.cudaData;
+    std::vector<float> original(2 * dim);
+    const size_t base = size_t(key.pageIndex.front()) * (page / ratio) * dim;
+    FastllmCudaCopyFromDeviceToHost(original.data(), static_cast<float*>(poolAddress) + base, original.size() * sizeof(float));
+    Data fork;
+    Qwen4SharePagedCache(key, fork);
+    write(fork, 11, 2);
+    Check(fork.pageIndex[0] != key.pageIndex[0], "QSA partial page was not detached");
+    auto *const forkTable = fork.cudaData;
+    write(fork, 13, total - 13);
+    Check(index->cudaData == forkTable && key.cudaData == originalTable && pool->auxiliaryPages->cudaData == poolAddress,
+          "growing the fork moved a graph-visible address");
+    std::vector<float> retained(original.size());
+    FastllmCudaCopyFromDeviceToHost(retained.data(), static_cast<float*>(poolAddress) + base, retained.size() * sizeof(float));
+    Check(original == retained, "fork overwrote the original QSA prefix");
+    Data all;
+    Tensor(all, FLOAT32, {total, dim}, raw, device);
+    std::vector<float> pages(pool->auxiliaryPages->Count(0));
+    FastllmCudaCopyFromDeviceToHost(pages.data(), pool->auxiliaryPages->cudaData, pages.size() * sizeof(float));
+    for (int axis = 0; axis < 3; ++axis) {
+        Data pid, dense;
+        std::vector<float> pos(total);
+        std::iota(pos.begin(), pos.end(), float(axis * 11));
+        Tensor(pid, FLOAT32, {total}, pos, device);
+        Check(FastllmCudaQwen4CompressPrefillGroups(all, pid, norm, ratio, 64, 1e-6f, 10000.f, dense),
+              "dense QSA reference rejected valid group");
+        dense.ToDevice(CPU);
+        const float *expected = (const float*)dense.cpuData;
+        for (int b = 0; b < total / ratio; ++b) {
+            int physical = fork.pageIndex[b / (page/ratio)] * (page/ratio) + b % (page/ratio);
+            for (int d = 0; d < dim; ++d) {
+                int c = d % 32;
+                int a = d >= 64 ? 0 : c % 3 == 1 && c < 33 ? 1 : c % 3 == 2 && c < 30 ? 2 : 0;
+                if (a == axis) Check(pages[physical * dim+d] == expected[b * dim+d], "paged M-RoPE QSA differs");
+            }
+        }
+    }
+}
+void TestTiledSelection(int device) {
+    constexpr int chunk = 8192, context = 1 << 20;
+    const auto bound = qwen4::QsaPrefillWorkspaceBound(chunk, context, 2048, 4);
+    Check(qwen4::QsaScoreTileRows(chunk, context / 4) == 8 &&
+          bound == qwen4::QsaPrefillWorkspaceBound(chunk, 2 * context, 2048, 4) &&
+          bound == (16LL << 20) + int64_t(chunk) * 2051 * sizeof(int32_t),
+          "long context was charged for all query rows of QSA scores");
+    Check(qwen4::QsaPrefillWorkspaceBound(chunk, 2048, 2048, 4) == 0,
+          "dense short context was charged for QSA selection");
+    Check(qwen4::QsaPrefillWorkspaceBound(1, 16 * context, 2048, 4) >= (16LL << 20),
+          "a single score row wider than one tile was underbudgeted");
+    constexpr int blocks = 2048, ratio = 4, rows = 1027, dim = 16, budget = 32;
+    constexpr int length = blocks * ratio, firstPos = length - rows, width = budget + ratio - 1;
+    std::vector<float> keys(blocks * dim), queries(rows * dim);
+    for (size_t i = 0; i < keys.size(); ++i) keys[i] = std::sin(i * .071);
+    for (size_t i = 0; i < queries.size(); ++i) queries[i] = std::cos(i * .023);
+    Data k, q, full;
+    Tensor(k, FLOAT32, {blocks, dim}, keys, device);
+    Tensor(q, FLOAT16, {rows, dim}, queries, device);
+    Allocate(full, INT32, {rows, width}, device);
+    Check(FastllmCudaQwen4QSASelect(q, k, full, length, 1, dim, budget, ratio, firstPos),
+          "tiled QSA select failed");
+    full.ToDevice(CPU);
+    for (int first : {0, 512}) {
+        const int n = first ? rows - first : 512;
+        Data input, part;
+        Tensor(input, FLOAT16, {n, dim}, {queries.begin() + first * dim, queries.begin() + (first+n)*dim}, device);
+        Allocate(part, INT32, {n, width}, device);
+        Check(FastllmCudaQwen4QSASelect(input, k, part, length, 1, dim, budget, ratio, firstPos + first),
+              "QSA comparison failed");
+        part.ToDevice(CPU);
+        Check(std::memcmp(full.cpuData + size_t(first) * width * sizeof(int), part.cpuData, part.GetBytes()) == 0,
+              "QSA tiles changed selected indices");
+    }
 }
 void TestBatchedPageTableAppend(int device) {
     constexpr int requests = 211;
@@ -192,8 +334,8 @@ void TestPrefillPageReservation(int device) {
     Verify(kv.first, kv.second, device);
     Verify(sharedK, sharedV, device);
 }
-void TestAttention(int device) {
-    auto kp = Pool(FLOAT16, device, 8, 128, 2, 128), vp = Pool(FLOAT16, device, 8, 128, 2, 128);
+void TestAttention(int device, DataType cacheType) {
+    auto kp = Pool(cacheType, device, 8, 128, 2, 128), vp = Pool(cacheType, device, 8, 128, 2, 128);
     Data k, v; Qwen4AttachPagedCache(*kp, k); Qwen4AttachPagedCache(*vp, v);
     Append(k, v, 259, device);
     for (int sequence : {1, 7, 129}) {
@@ -252,8 +394,8 @@ void TestFused(int device, DataType type) {
     Equal(a, c, "paged fused K mismatch"); Equal(b, d, "paged fused V mismatch");
     std::cout << "FUSED_PASS device=" << device << " type=" << type << '\n';
 }
-void TestGraph(int device) {
-    auto kp = Pool(FLOAT16, device, 8, 128, 2, 128), vp = Pool(FLOAT16, device, 8, 128, 2, 128);
+void TestGraph(int device, DataType type) {
+    auto kp = Pool(type, device, 8, 128, 2, 128), vp = Pool(type, device, 8, 128, 2, 128);
     Data k, v; Qwen4AttachPagedCache(*kp, k); Qwen4AttachPagedCache(*vp, v);
     Append(k, v, 127, device);
     Data inK, inV, meta, indices, outK, outV;
@@ -307,6 +449,64 @@ void TestSlots(int device) {
 }
 namespace fastllm {
 struct Qwen4PrefixCacheTestAccess {
+    static void TestPrefillConvInput(int device) {
+        constexpr int width = 64;
+        Data weight;
+        std::vector<float> taps(width * 4);
+        for (size_t i = 0; i < taps.size(); ++i) taps[i] = (int(i % 7) - 3) * 0.125f;
+        Tensor(weight, FLOAT32, {width, 1, 4}, taps, device);
+        for (DataType type : {FLOAT16, BFLOAT16}) {
+            Data oldState(FLOAT32), newState(FLOAT32);
+            for (int rows : {129, 3}) {
+                Data compact, wide, actual, reference;
+                std::vector<float> values(rows * width);
+                for (size_t i = 0; i < values.size(); ++i) values[i] = (int(i % 71) - 35) / 23.0f;
+                Tensor(compact, type, {1, rows, width}, values, device);
+                ToDataType(compact, wide, FLOAT32);
+                CausalDepthwiseConv1DPrefill(wide, weight, oldState, 4, true, reference, FLOAT32);
+                CausalDepthwiseConv1DPrefill(compact, weight, newState, 4, true, actual, FLOAT32);
+                Equal(reference, actual, "GDN compact input changed convolution");
+                Equal(oldState, newState, "GDN compact input changed next state");
+            }
+        }
+    }
+
+    static void TestTiledPLE(int device) {
+        Qwen4ExpModel model;
+        model.executionMode = ExecutionMode::Gpu;
+        model.embed_dim = 32; model.hcCount = 4; model.pleLayer = 1;
+        model.pleConvKernel = 4; model.ngramSize = 3;
+        const int width = model.hcCount * model.embed_dim;
+        const std::string prefix = model.languagePrefix + "layers.1.ple.";
+        auto put = [&](const std::string &name, const std::vector<int> &dims, int pattern) {
+            size_t n = 1;
+            for (int d : dims) n *= d;
+            std::vector<float> values(n);
+            for (size_t i = 0; i < n; ++i) values[i] = pattern ? (int(i % 13) - 6) * 0.0625f : 1.0f;
+            Tensor(model.weight[prefix + name], FLOAT32, dims, values, device);
+        };
+        put("key_proj.weight", {width, 32}, 1);
+        put("value_proj.weight", {32, 32}, 1);
+        for (const char *name : {"norm_key.weight", "norm_query.weight", "norm_conv.weight"})
+            put(name, {width}, 0);
+        put("conv1d.weight", {width, 1, 4}, 1);
+        Qwen4ExpModel::RequestState full, tiled;
+        for (int rows : {1027, 5}) {
+            Data embedding, hidden, reference, result, normalized;
+            std::vector<float> input(rows * width);
+            for (size_t i = 0; i < input.size(); ++i) input[i] = (int(i % 17) - 8) * 0.125f;
+            Tensor(hidden, FLOAT32, {1, rows, width}, input, device);
+            input.resize(rows * 32);
+            Tensor(embedding, FLOAT32, {1, rows, 32}, input, device);
+            model.RunPLEProjection(embedding, hidden, full, reference, &normalized);
+            model.RunPLEProjection(embedding, hidden, tiled, result, nullptr);
+            Equal(reference, result, "tiled PLE output differs");
+            Equal(*full.pleConvHistoryTensors[full.pleConvHistoryIndex],
+                  *tiled.pleConvHistoryTensors[tiled.pleConvHistoryIndex], "tiled PLE history differs");
+        }
+        std::cout << "TILED_PLE_PASS device=" << device << '\n';
+    }
+
     static void TestPrefillMirrorReservation(int device) {
         constexpr int width = 8;
         for (int prompt : {512, 4093, 4096, 8192, 32768}) {
@@ -447,6 +647,31 @@ struct Qwen4PrefixCacheTestAccess {
         std::cout << "WARMUP_MIRRORS_PASS device=" << device << '\n';
     }
 
+    static void TestTightAutoCapacity(int device) {
+        Qwen4ExpModel model;
+        model.block_cnt = 1;
+        model.linearLayers = {false};
+        model.maxBatch = 1;
+        model.max_positions = 1 << 20;
+        model.indexerBudget = 2048;
+        model.indexerCompressRatio = 4;
+        model.SetChunkedPrefillSize(8192);
+        std::vector<std::pair<Data, Data>> warmup(1);
+        Input(warmup[0].first, warmup[0].second, FLOAT16, 1, 1, 0, device);
+
+        // Simulate a small KV budget without allocating filler on the GPU.
+        // 2048 dense tokens fit. The next token needs >16 MiB of QSA output.
+        const auto free = FastllmCudaGetFreeSizes().at(device);
+        const auto total = FastllmCudaGetTotalSizes().at(device);
+        struct RestoreRatio {
+            float old = GetGpuMemRatio();
+            ~RestoreRatio() { SetGpuMemRatio(old); }
+        } restore;
+        SetGpuMemRatio(1.0 - double(free - (10LL << 20)) / total);
+        model.ReserveServingCache(warmup);
+        Check(model.tokensLimit == 2048, "long-context QSA scratch displaced a valid short KV pool");
+    }
+
     static void TestPools(int device) {
         Qwen4ExpModel model;
         model.block_cnt = 2;
@@ -530,15 +755,24 @@ int main() {
             executor.SetFirstDevice("cuda:" + std::to_string(device));
             struct RestoreExecutor { void *previous; ~RestoreExecutor() { SetCurrentThreadExecutor(previous); } } restore{GetExecutor()};
             SetCurrentThreadExecutor(&executor);
+            TestPrefillWorkspace(device);
             for (DataType type : {FLOAT32, FLOAT16, BFLOAT16}) {
                 for (int heads : {1, 2}) TestCache(device, type, heads);
                 TestFused(device, type);
             }
-            TestBatchedPageTableAppend(device);
+            TestPagedIndex(device); TestTiledSelection(device); TestBatchedPageTableAppend(device);
             TestPrefillPageReservation(device);
-            TestSlots(device); TestGraph(device); TestAttention(device);
+            TestSlots(device);
+            TestCache(device, FP8_E4M3, 2);
+            for (DataType type : {FLOAT16, FP8_E4M3}) {
+                TestGraph(device, type);
+                TestAttention(device, type);
+            }
             Qwen4PrefixCacheTestAccess::TestPrefillMirrorReservation(device);
+            Qwen4PrefixCacheTestAccess::TestPrefillConvInput(device);
+            Qwen4PrefixCacheTestAccess::TestTiledPLE(device);
             Qwen4PrefixCacheTestAccess::TestWarmupMirrors(device);
+            Qwen4PrefixCacheTestAccess::TestTightAutoCapacity(device);
             Qwen4PrefixCacheTestAccess::TestPools(device);
         }
         std::cout << "ALL_PASS\n";

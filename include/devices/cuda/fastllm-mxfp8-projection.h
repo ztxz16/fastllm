@@ -57,6 +57,8 @@ struct FastllmMxfp8ProjectionBackend {
 
     // A short-row projection may overlap independent work in adjacent PDL kernels.
     bool (*projectPdl)(FastllmMxfp8Activation, const fastllm::Data &, void *) = nullptr;
+    // Split-K=4 FP32 partial projection for narrow-N deep-K outputs (e.g. O-proj 4096x8192).
+    bool (*projectSplitK4)(FastllmMxfp8Activation, const fastllm::Data &, float *) = nullptr;
 
     FastllmMxfp8Activation Bind(const fastllm::Data &weight, int rows, bool verifying,
                                 int maxWidth, fastllm::Data &storage) const;

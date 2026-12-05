@@ -35,7 +35,8 @@ bool FastllmCudaTryDpDSAVerify(const fastllm::Data &normalized, const fastllm::D
         float valueScale, FastllmMxfp8Activation packed, FastllmNaiveDecodeScratch &scratch,
         fastllm::Data &attention, bool overlapQkv, int requestRows,
         const fastllm::Data *scoreArena = nullptr, fastllm::Data *queries = nullptr,
-        const fastllm::Data *indexPool = nullptr, const std::vector<int> *requestLengths = nullptr);
+        const fastllm::Data *indexPool = nullptr, const std::vector<int> *requestLengths = nullptr,
+        bool exportOrderedSelection = true);
 
 // Checks the grouped block-scaled decoder on the current device.
 bool FastllmCudaHasGroupedFP4DSADecode();

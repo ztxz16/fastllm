@@ -333,11 +333,22 @@ void FastllmCudaRunMimoEp8MegaLocal(FastllmCudaMimoEp8Mega &state, int rank, int
                                   prefillScratch, densePrefixRows, false);
 }
 
+bool FastllmCudaGetMimoEp8MegaInputBuffers(FastllmCudaMimoEp8Mega &state, int rank, int layer,
+        int maxRows, bool graphVerify, void **qx, void **sf, void **qi, void **qs, void **combineReady, int *ranks) {
+    return state.builtin && FastllmCudaGetMimoEp8BuiltinMegaInputBuffers(*state.builtin, rank, layer,
+        maxRows, graphVerify, qx, sf, qi, qs, combineReady, ranks);
+}
 void FastllmCudaRunMimoEp8MegaLocal(FastllmCudaMimoEp8Mega &state, int rank, int layer,
         const fastllm::Data &input, const fastllm::Data &index, const fastllm::Data &score,
         fastllm::Data &output, int maxRows, const int *liveKeys, fastllm::Data *prefillScratch, int densePrefixRows, bool graphVerify) {
+    FastllmCudaRunMimoEp8MegaLocal(state, rank, layer, input, index, score, output, maxRows, liveKeys,
+                                  prefillScratch, densePrefixRows, graphVerify, false);
+}
+void FastllmCudaRunMimoEp8MegaLocal(FastllmCudaMimoEp8Mega &state, int rank, int layer,
+        const fastllm::Data &input, const fastllm::Data &index, const fastllm::Data &score,
+        fastllm::Data &output, int maxRows, const int *liveKeys, fastllm::Data *prefillScratch, int densePrefixRows, bool graphVerify, bool prepacked) {
     if (state.builtin) return FastllmCudaRunMimoEp8BuiltinMegaLocal(*state.builtin, rank, layer,
-        input, index, score, output, maxRows, liveKeys, prefillScratch, graphVerify);
+        input, index, score, output, maxRows, liveKeys, prefillScratch, graphVerify, prepacked);
     if (input.dataType != fastllm::BFLOAT16 || input.dims.size() != 2 || input.dims[1] != state.hidden ||
         input.dims[0] < 0 || input.dims[0] > maxRows || maxRows <= 0 ||
         index.dims != std::vector<int>({input.dims[0], state.topk}) || score.dims != index.dims)

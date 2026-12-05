@@ -18,6 +18,8 @@ namespace fastllm {
 struct RecurrentPrefixKey {
     int cachedLen = 0;
     long long requestId = 0, timestamp = 0;
+    unsigned forkRestores = 0;
+    bool promptTail = false, rollingOutput = false;
     std::vector<int> tokens;
 };
 
@@ -69,26 +71,6 @@ typename Pointer::element_type *FindRecurrentPrefix(const std::vector<Pointer> &
     return best;
 }
 
-// Callers serialize lookup/copy/eviction, and handle model-specific duplicate
-// replacement (e.g. retain an MTP-aware checkpoint over a target-only one).
-template<class Snapshot>
-void TrimRecurrentPrefixes(std::vector<std::unique_ptr<Snapshot>> &items,
-        long long requestId, int maxPerRequest, int maxRecords) {
-    auto trim = [&](bool perRequest, int limit) {
-        auto eligible = [&](const std::unique_ptr<Snapshot> &s) {
-            return s && (!perRequest || s->requestId == requestId);
-        };
-        while (std::count_if(items.begin(), items.end(), eligible) > std::max(1, limit)) {
-            auto oldest = items.end();
-            for (auto it = items.begin(); it != items.end(); ++it)
-                if (eligible(*it) && (oldest == items.end() || (*it)->timestamp < (*oldest)->timestamp)) oldest = it;
-            items.erase(oldest);
-        }
-    };
-    trim(true, maxPerRequest);
-    trim(false, maxRecords);
-}
-
 // Shared checkpoint ownership and branch-aware eviction, following Naive's
 // prefix pool. Payloads remain model-specific and immutable after publication.
 // Callers serialize access and retain one Entry while a request uses it.
@@ -112,15 +94,44 @@ public:
         std::function<void()> prepare; // Publish model state after a slot is available.
     };
 
+    // A shorter checkpoint that actually served a divergent request is useful
+    // to future forks even after its original request has finished.
+    void RecordRestore(const Entry &entry, const std::vector<int> &tokens) {
+        if (!entry || tokens.size() <= entry->tokens.size()) return;
+        for (const auto &later : items) {
+            if (entry->requestId != later->requestId || later->cachedLen <= entry->cachedLen ||
+                !std::equal(entry->tokens.begin(), entry->tokens.end(), later->tokens.begin())) continue;
+            const size_t end = std::min(tokens.size(), later->tokens.size());
+            if (!std::equal(tokens.begin() + entry->cachedLen, tokens.begin() + end,
+                            later->tokens.begin() + entry->cachedLen)) {
+                if (entry->forkRestores < std::numeric_limits<unsigned>::max()) ++entry->forkRestores;
+                break;
+            }
+        }
+    }
+
     // Replacements must contain at least the same model-specific state as an
     // equivalent existing checkpoint. Old readers keep their immutable payload.
     // A failed admission changes neither history nor the caller's held entry.
     bool Publish(Entry snapshot, Entry &held, int maxPerRequest, int maxRecords,
                  const Admission &policy = {}) {
+        return Publish(std::move(snapshot), held, maxPerRequest, maxRecords,
+            [](const Snapshot &, const Snapshot &) { return true; }, 0, policy);
+    }
+
+    template<class Equivalent>
+    bool Publish(Entry snapshot, Entry &held, int maxPerRequest, int maxRecords,
+                 Equivalent equivalent, int previousRollingLen = 0, const Admission &policy = {}) {
         if (!snapshot || snapshot->cachedLen <= 0 ||
             snapshot->tokens.size() != size_t(snapshot->cachedLen)) return false;
-        for (auto &item : items) if (item->tokens == snapshot->tokens) {
+        for (auto &item : items) if (item->tokens == snapshot->tokens && equivalent(*item, *snapshot)) {
+            if (snapshot->promptTail && item->promptTail && item.use_count() > 1) {
+                item->timestamp = ++timestamp;
+                held = item;
+                return true;
+            }
             if (policy.prepare) policy.prepare();
+            snapshot->forkRestores = item->forkRestores;
             snapshot->timestamp = ++timestamp;
             item = snapshot;
             held = std::move(snapshot);
@@ -154,12 +165,20 @@ public:
                 policy.canExtend(*items[i]) && (keep == items.size() || tokens.size() > items[keep]->tokens.size()))
                 keep = i;
         }
+        // Prefer one demonstrated shared fork within the existing capacity.
+        size_t shared = items.size();
+        for (size_t i = 0; i < items.size(); ++i) if (items[i]->forkRestores &&
+                (shared == items.size() || items[i]->forkRestores > items[shared]->forkRestores ||
+                 (items[i]->forkRestores == items[shared]->forkRestores &&
+                  items[i]->timestamp > items[shared]->timestamp))) shared = i;
         auto oldest = [&](const std::vector<bool> *eligible) {
             size_t best = items.size();
             for (size_t i = 0; i < items.size(); ++i) {
                 if (i == keep || removed[i] || (eligible && !(*eligible)[i]) ||
+                    (snapshot->rollingOutput && (items[i]->promptTail || i == shared)) ||
                     items[i].use_count() != 1 + int(items[i] == held)) continue;
-                if (best == items.size() || items[i]->timestamp < items[best]->timestamp) best = i;
+                if (best == items.size() || (i != shared && (best == shared ||
+                        items[i]->timestamp < items[best]->timestamp))) best = i;
             }
             return best;
         };
@@ -167,10 +186,21 @@ public:
             removed[i] = true; --count;
             requestCount -= owned[i];
         };
+        if (snapshot->rollingOutput && previousRollingLen > 0 && previousRollingLen < snapshot->cachedLen) {
+            for (size_t i = 0; i < items.size(); ++i) {
+                const auto &old = items[i];
+                if (!removed[i] && owned[i] && i != shared && old->rollingOutput && !old->promptTail &&
+                    old->cachedLen == previousRollingLen && old.use_count() == 1 &&
+                    std::equal(old->tokens.begin(), old->tokens.end(), snapshot->tokens.begin())) {
+                    remove(i);
+                    break;
+                }
+            }
+        }
         while (requestCount >= requestLimit) {
             size_t i = oldest(&owned);
             if (i == items.size()) {
-                if (keep < items.size() && owned[keep]) return false;
+                if (snapshot->rollingOutput || (keep < items.size() && owned[keep])) return false;
                 break; // Other active forks own these entries.
             }
             remove(i);
@@ -178,8 +208,28 @@ public:
         while (count >= capacity) {
             // Retain older continuation boundaries while there is spare room.
             // Under pressure, reclaim this branch before unrelated tool waits.
-            size_t i = oldest(&related);
-            if (i == items.size()) i = oldest(nullptr);
+            std::unordered_map<long long, size_t> latest, latestPrompt;
+            for (size_t j = 0; j < items.size(); ++j) if (!removed[j]) {
+                if (items[j]->promptTail) latestPrompt[items[j]->requestId] = j;
+                auto entry = latest.emplace(items[j]->requestId, j);
+                if (!entry.second && items[j]->cachedLen > items[entry.first->second]->cachedLen)
+                    entry.first->second = j;
+            }
+            std::vector<bool> redundant(items.size(), true), redundantRelated = related;
+            for (const auto &entry : latest) {
+                redundant[entry.second] = false;
+                redundantRelated[entry.second] = false;
+            }
+            for (const auto &entry : latestPrompt) {
+                redundant[entry.second] = false;
+                redundantRelated[entry.second] = false;
+            }
+            // Keep a previous boundary for forks while some other conversation
+            // still has redundant history. Its final checkpoint remains protected.
+            size_t i = oldest(&redundantRelated);
+            if (i == items.size() || i == shared) i = oldest(&redundant);
+            if (i == items.size() || i == shared) i = oldest(&related);
+            if (i == items.size() || i == shared) i = oldest(nullptr);
             if (i == items.size()) return false;
             remove(i);
         }
@@ -242,6 +292,11 @@ public:
         items.erase(std::remove_if(items.begin(), items.end(),
             [&](const Entry &item) { return item.use_count() == 1 && discard(*item); }), items.end());
         return items.size() != before;
+    }
+
+    template<class Visitor>
+    void ForEach(Visitor visit) const {
+        for (const auto &item : items) visit(static_cast<const Snapshot &>(*item));
     }
 
     size_t Size() const { return items.size(); }

@@ -162,6 +162,21 @@ void FastllmCudaNaiveRopeQKScaleV(fastllm::Data &q, fastllm::Data &k,
     fastllm::Data &v, const fastllm::Data &positions,
     int heads, int kvHeads, int dim, int valueDim,
     int rotaryDim, float theta, float valueScale, const fastllm::Data *packedQkv = nullptr);
+struct FastllmNaiveSwaBatchItem {
+    int length, localPast, globalPast;
+    void *cacheKey, *cacheValue;
+};
+bool FastllmCudaNaiveSwaBatchPrepare(fastllm::Data &q, const fastllm::Data &packedQkv,
+    const fastllm::Data &positions, void *stagedKey, void *stagedValue,
+    const FastllmNaiveSwaBatchItem *items, int batchSize,
+    int heads, int kvHeads, int dim, int valueDim,
+    int rotaryDim, float theta, float valueScale, int window, bool ringCache);
+struct FastllmNaiveSwaPrefixSave {
+    int srcRow, rows;
+    void *dstKey, *dstValue;
+};
+bool FastllmCudaNaiveSwaSavePrefixes(const void *stagedKey, const void *stagedValue,
+    const FastllmNaiveSwaPrefixSave *saves, int count);
 // Decode/verify: rotate Q in place and write rotated K/indexer K and scaled V
 // directly to reserved caches. Inputs K/V remain unchanged; no metadata update.
 // An empty indexKey denotes SWA. Unsupported layouts return false before writes.
@@ -301,6 +316,8 @@ void FastllmCudaNaiveCommitSwaVerify(fastllm::Data &key, fastllm::Data &value,
     int past, int count);
 // Keep the allocation and logical row order when retaining a sliding suffix.
 void FastllmCudaNaiveTrimCache(fastllm::Data &key, fastllm::Data &value, int keep);
+struct FastllmNaiveTrimItem { fastllm::Data *key; fastllm::Data *value; int keep; };
+void FastllmCudaNaiveTrimCacheBatch(const std::vector<FastllmNaiveTrimItem> &items);
 // Exact descending score / ascending position order for each query row.
 // Row r considers only keys [0, queryStart + r]; missing slots are -1.
 void FastllmCudaNaiveTopK(const fastllm::Data &scores, int queryStart, int topK,
@@ -344,6 +361,9 @@ void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerIt
     int heads, int dim, int topK, bool fp8Query, fastllm::Data *scoreScratch = nullptr, bool fp8Compute = false);
 void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerItem> &items,
     int heads, int dim, int topK, bool fp8Query, fastllm::Data *scoreScratch, fastllm::NaiveIndexerCompute compute);
+void FastllmCudaNaiveBatchIndexer(const std::vector<FastllmNaivePrefillIndexerItem> &items,
+    int heads, int dim, int topK, bool fp8Query, fastllm::Data *scoreScratch, fastllm::NaiveIndexerCompute compute,
+    bool sortOutput);
 
 void FastllmCudaNaiveIndexer(const fastllm::Data &query,
                             const fastllm::Data &weights,
@@ -408,8 +428,11 @@ void FastllmCudaNaiveVerifyAttention(const fastllm::Data &query,
 
 // Whole-step decode graphs own these buffers until the executable is destroyed.
 // liveKeys is an INT32 device scalar (past length + 1), updated before replay.
+inline int FastllmNaiveIndexTileMaxStride(int capacity) {
+    return capacity > 0 ? (((1 + (capacity - 1) / 8) + 15) & ~15) : 0;
+}
 struct FastllmNaiveDecodeScratch {
-    fastllm::Data indexQuery, indexScale, indexScores, topk;
+    fastllm::Data indexQuery, indexScale, indexScores, indexTileMax, topk;
     fastllm::Data attentionScores, attentionPartial, windowKey, windowValue;
     fastllm::Data attentionCompletion, dsaFrontReady, dsaFused, dsaLayer;
     std::map<std::tuple<const void *, const void *, size_t, int>, std::shared_ptr<void>> wideBindings;
@@ -471,6 +494,12 @@ void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden,
 void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden,
     const fastllm::Data &branch, const fastllm::Data &weight,
     float eps, fastllm::Data &output, FastllmMxfp8Activation *packed);
+void FastllmCudaNaiveAddDecodeRMSNorm(fastllm::Data &hidden,
+    const fastllm::Data &branch, const fastllm::Data &weight,
+    float eps, fastllm::Data &output, FastllmMxfp8Activation *packed, bool skipOutput);
+void FastllmCudaNaiveReduceSplitKAddDecodeRMSNorm(fastllm::Data &hidden,
+    const float *partials, int splitK, const fastllm::Data &weight,
+    float eps, fastllm::Data &output);
 
 bool FastllmCudaNaiveTryAddRMSNormFeature(fastllm::Data &hidden, const fastllm::Data &branch,
         const fastllm::Data &weight, float eps, fastllm::Data &output, FastllmMxfp8Activation packed,
@@ -628,10 +657,20 @@ void FastllmCudaNaiveClearExpertPrefill();
 // an independent, dead MoE arena until expert dispatch on this stream.
 bool FastllmCudaNaivePrefillRouter(const fastllm::Data &input, const fastllm::Data &weight,
     fastllm::Data &scratch, fastllm::Data &output);
-// Large verification rows use transient BF16 terms in the rank's idle attention arena.
+bool FastllmCudaNaivePrefillRouterSelect(const fastllm::Data &input, const fastllm::Data &weight,
+    const fastllm::Data &bias, fastllm::Data &scratch, fastllm::Data &indices, fastllm::Data &scores,
+    int topk, bool normalize, float scale);
+// Pre-split static FP32 router weights into 3 resident BF16 terms on Blackwell.
+void FastllmCudaNaivePrepareRouterWeights(const fastllm::Data &weight);
+void FastllmCudaNaiveReleaseRouterWeights(const fastllm::Data &weight);
+// Large verification rows use cached or transient BF16 terms in the rank's idle attention arena.
 bool FastllmCudaNaiveVerifyRouter(const fastllm::Data &input, const fastllm::Data &weight,
     const fastllm::Data &bias, const fastllm::Data &scratch, fastllm::Data &indices, fastllm::Data &scores,
     int topk, bool normalize, float scale);
+bool FastllmCudaNaiveVerifyRouterPrepack(const fastllm::Data &input, const fastllm::Data &weight,
+    const fastllm::Data &bias, const fastllm::Data &scratch, fastllm::Data &indices, fastllm::Data &scores,
+    int topk, bool normalize, float scale, void *qx, void *sf, void *qi, void *qs,
+    const int *live, void *combineReady, int ranks);
 bool FastllmCudaNaiveRouterFP32(const fastllm::Data &input,
         const fastllm::Data &weight, fastllm::Data &output);
 bool FastllmCudaNaiveRouterFP32(const fastllm::Data &input,

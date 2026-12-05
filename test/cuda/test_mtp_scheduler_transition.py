@@ -1,7 +1,7 @@
 """Real-model regression for MTP proposal state across 1 -> 2 -> 1 requests.
 
 Sampling requests use random drafts and full-distribution rejection by default.
-Covers sampling pairs and mixed sampling/greedy pairs on the same model.
+Covers sampling pairs, mixed sampling/greedy pairs, and chunked prompt admission.
 Requires a CUDA Qwen3.5/Qwen3.8 checkpoint with MTP and --max_batch 2.
 """
 import ctypes
@@ -12,7 +12,7 @@ from ftllm import llm
 from ftllm.util import make_normal_llm_model, make_normal_parser
 
 
-def run_pair(model, mixed=False):
+def run_pair(model, mixed=False, chunked_join=False):
     prompts = [
         "Write Python to merge closed intervals. Validate every input pair, "
         "accept generators, preserve the input, and explain the implementation.",
@@ -31,6 +31,11 @@ def run_pair(model, mixed=False):
         else:
             ids = model.encode(prompt)
         assert ids, "prompt encoding produced no tokens"
+        if chunked_join and index == 1:
+            # A private multi-chunk prefill enters decode with only its first draft.
+            # Keep the other request running with its normal verification width.
+            chunk = model.get_chunked_prefill_size()
+            ids = (list(ids) * (chunk // len(ids) + 1))[:chunk] + list(ids)
         buf = (ctypes.c_int * len(ids))(*ids)
         sampling = not (mixed and index == 1)
         # Keep the first request alive long enough to join the second request.
@@ -59,6 +64,11 @@ def run_pair(model, mixed=False):
                     row["done"] = True
                 else:
                     row["count"] += 1
+                    if (chunked_join and len(requests) == 2 and
+                            row is requests[1] and row["count"] == 2):
+                        incumbent = model.get_response_statistics(requests[0]["handle"])
+                        assert incumbent and incumbent["output_tokens"] < requests[0]["maximum"], (
+                            "new request waited for the incumbent to finish before its first verification")
             if len(requests) == 1 and requests[0]["count"] >= 64:
                 assert not requests[0]["done"], "first request ended before overlap"
                 launch(1)
@@ -70,11 +80,12 @@ def run_pair(model, mixed=False):
         for row in requests:
             if not row["done"]:
                 llm.fastllm_lib.abort_response_llm_model(model.model, row["handle"])
-    print("MTP_TRANSITION_PASS", json.dumps(dict(mixed=mixed, requests=requests)), flush=True)
+    print("MTP_TRANSITION_PASS", json.dumps(dict(mixed=mixed, chunked_join=chunked_join, requests=requests)), flush=True)
 
 
 def main():
     parser = make_normal_parser("MTP single/batch proposal-state regression")
+    parser.set_defaults(chunked_prefill_size=128)
     args = parser.parse_args()
     if args.max_batch != 2 or args.mtp < 2:
         parser.error("this regression requires --max_batch 2 and --mtp >= 2")
@@ -82,6 +93,7 @@ def main():
     try:
         run_pair(model)
         run_pair(model, mixed=True)
+        run_pair(model, chunked_join=True)
     finally:
         model.release_memory()
     print("PASS: MTP sampling and mixed requests across scheduler transitions", flush=True)

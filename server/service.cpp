@@ -6,6 +6,7 @@
 #include "model.h"
 #include "parallel/model.h"
 #include "models/naive_n05_flash.h"
+#include <string_view>
 #include "models/mimo_tool_grammar.h"
 #include <condition_variable>
 #include <deque>
@@ -136,6 +137,15 @@ struct Service::Impl {
                    o.get("speculative_dspark_confidence_threshold").c_str(), 1);
         if (o.values.contains("dspark") || o.values.contains("draft_tokens"))
             setenv("FASTLLM_DSPARK_TOKENS", o.get("dspark", o.get("draft_tokens")).c_str(), 1);
+        const char *draftWidth = std::getenv("FASTLLM_DSPARK_TOKENS");
+        const bool autoDraft = draftWidth && std::string_view(draftWidth) == "auto";
+        if (autoDraft) {
+            if (o.role != "decode")
+                throw std::invalid_argument("--dspark auto requires the PD decode role");
+            const char *draft = std::getenv("FASTLLM_DSPARK_MODEL_PATH");
+            if (!draft || !*draft)
+                throw std::invalid_argument("--dspark auto requires a draft model (--draft PATH)");
+        }
         SetNgramDevice(o.get("ngram_device", "cpu"));
         if (o.values.contains("gpu_mem_ratio"))
             SetGpuMemRatio(std::stof(o.get("gpu_mem_ratio")));
@@ -181,6 +191,8 @@ struct Service::Impl {
         if (!model)
             throw std::runtime_error("Model load failed");
         auto *naive = dynamic_cast<NaiveN05FlashModel *>(model.get());
+        if (autoDraft && !naive)
+            throw std::invalid_argument("--dspark auto requires a Naive DSpark model");
         auto atype = o.get("atype", "auto");
         if (atype != "auto")
             model->SetDataType(dtype(atype));

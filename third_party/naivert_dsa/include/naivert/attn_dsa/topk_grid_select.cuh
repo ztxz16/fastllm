@@ -667,7 +667,7 @@ __device__ static void select_per_query_topk_grid(const float *logits, int *sele
   const int scan_chunks = (max_visible + kTopKScanChunk - 1) / kTopKScanChunk;
   const int scan_items = Scratch::kQueryRows * scan_chunks;
   if constexpr (!PreserveScoreOrder && Scratch::kQueryRows == 8 && Groups == 1) {
-    if (max_visible > kTopKLocalMaxVisible && max_visible <= kShardedMaxVisible &&
+    if (max_visible > Scratch::kIndexTopK && max_visible <= kShardedMaxVisible &&
         cta_count() >= kSelectShards * Scratch::kQueryRows) {
       select_per_query_topk_sharded(logits, selections, grid_base, lengths, shared_words, firstReady);
       return;

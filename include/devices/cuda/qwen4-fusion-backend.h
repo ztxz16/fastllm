@@ -1,18 +1,33 @@
 #pragma once
 #include "fastllm.h"
+struct FastllmCudaQwen4QSARequest;
 
 namespace fastllm::qwen4 {
+bool RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups);
+// Choose the graph input representation before allocating stable metadata.
+bool PreferIndexedQsaDecode(size_t requests, int headDim, int64_t selectedWidth);
+inline bool SupportsSingleProjectedMix(const Data &up, int groups) {
+    return groups == 4 && up.dims.size() == 2 && up.dims[0] > 0 && up.dims[0] % groups == 0 &&
+           up.dims[1] > 0 && up.dims[1] % 8 == 0;
+}
+enum class GdnProjectionPass { Forward, IndependentDecode, Verify };
 void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, Data &alphaWeight,
-                Data &qkv, Data &z, Data &beta, Data &alpha, bool decodeEquivalent, bool independentRegions,
+                Data &qkv, Data &z, Data &beta, Data &alpha, GdnProjectionPass pass, bool independentRegions,
                 const std::function<void()> &qkvReady);
+bool TryGdnVerifyLinear(const Data &input, const Data &weight, Data &output);
 bool TryProjectQsa(const Data &input, Data *const *weights, Data *const *outputs, bool decodeEquivalent);
 
 // Down + injection -> SiLU / sigmoid -> up -> grouped residual mix.
 // A decline precedes all output writes. An error after submission propagates.
 bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *halfNormalized, Data &down,
                  Data &inject, Data &up, int groups, DataType mixedType, Data &mixed, Data &injection);
-bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows);
+bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows,
+                               bool independent = true);
 #if !defined(USE_ROCM)
+constexpr int HyperPrefillTileRows = 1024;
+bool SupportsBFloat16Reduction();
+void PrepareLargePeerReduction(const std::vector<int> &devices);
+bool TryLargePeerReduction(void *data, void *dest, int count, int dtype, int device);
 struct PrefillL2Policy {
     struct Rank { int device; size_t original, candidate; };
     int rows;
@@ -99,10 +114,59 @@ struct GdnDecodeRow {
     Data *state;
 };
 bool TryBatchGdnConvolution(const Data &qkv, const Data &weight, const std::vector<Data*> &states,
-                            int taps, Data &output);
+                            int taps, Data &output, const void *deviceSpec = nullptr);
+struct GdnSeqConvRow {
+    Data *convState;
+    Data *convCapture;
+    int startRow;
+    int seqLen;
+};
+size_t BatchConv1DSpecBytes(int count);
+size_t BatchGdnSeqSpecBytes(int count);
+size_t BatchDecodePtrTableBytes(int count);
+size_t BatchQsaPackBytes(int count);
+int BatchQsaPackCapacity();
+bool FillBatchDecodeConv1DSpec(void *hostOut, const std::vector<Data*> &histories,
+                               int channels, int taps, int device);
+bool FillBatchDecodeGdnSpec(void *hostOut, const std::vector<Data*> &states,
+                            int valueHeads, int device);
+bool FillBatchConv1DSpec(void *hostOut, const std::vector<GdnSeqConvRow> &rows,
+                         int totalRows, int channels, int device);
+bool TryBatchGdnSequenceConvolution(const Data &qkv, const Data &weight,
+                                    const std::vector<GdnSeqConvRow> &rows,
+                                    int taps, Data &output,
+                                    const void *deviceSpec = nullptr);
+struct GdnSeqCaptureRow {
+    Data *state;
+    Data *nextState;
+    Data *updates;
+    Data *alphaCapture;
+    Data *betaCapture;
+    int startRow;
+    int seqLen;
+};
+bool FillBatchGdnSeqSpec(void *hostOut, const std::vector<GdnSeqCaptureRow> &rows,
+                         int totalRows, GdnHeads heads, DataType alphaType, int device);
+bool TryBatchGdnSequenceCapture(const Data &qkv, const Data &alpha, const Data &beta,
+                                const Data &aLog, const Data &dtBias,
+                                const std::vector<GdnSeqCaptureRow> &rows,
+                                GdnHeads heads, Data &core,
+                                const void *deviceSpec = nullptr);
+bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSARequest> &requests,
+                      int keyHeads, int headDim, int indexDim, int ratio, int budget, int device,
+                      int &maxCap, int &cacheLayouts, int &maxPageLen, bool &allowTC);
+bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &requests,
+                              const Data &queryGate, const Data &key, const Data &value,
+                              const Data &indexProjection, const Data &queryNorm,
+                              const Data &keyNorm, const Data &indexQueryNorm,
+                              const Data &indexKeyNorm, Data &output,
+                              int heads, int keyHeads, int headDim, int indexHeads, int indexDim,
+                              int ratio, int budget, int rotaryDim, float theta, float eps,
+                              Data *pagedBatchMeta, const void *devicePack, int overrideCapacity);
 bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &alpha, const Data &beta,
                        const Data &z, const Data &aLog, const Data &dtBias, const Data &norm,
-                       int keyHeads, int valueHeads, int valueDim, float normEps, Data &output);
+                       int keyHeads, int valueHeads, int valueDim, float normEps, Data &output,
+                       const void *deviceSpec = nullptr);
 bool CanBatchGdn(const Data &input, int keyDim, int valueDim);
 bool CanBatchQsa(const Data &input, DataType activation, int indexKvHeads, int headDim);
 bool CanCompressQsa(int sequence, int ratio, int headDim, int rotaryDim);

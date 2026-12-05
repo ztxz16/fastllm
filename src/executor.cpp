@@ -253,10 +253,12 @@ namespace fastllm {
 
     void Executor::ClearDevices() {
         this->devices.clear();
+        this->firstDevice.clear();
     }
 
     void Executor::AddDevice(fastllm::BaseDevice *device) {
         this->devices.push_back(device);
+        this->firstDevice.clear();
     }
 
     std::string Executor::GetFirstDeviceType() {
@@ -264,6 +266,9 @@ namespace fastllm {
     }
 
     void Executor::SetFirstDevice(const std::string &device) {
+        if (this->firstDevice == device && !this->devices.empty()) {
+            return;
+        }
         auto temp = this->devices;
         this->devices.clear();
         for (int i = 0; i < temp.size(); i++) {

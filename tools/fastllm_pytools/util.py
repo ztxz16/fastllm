@@ -592,12 +592,12 @@ def apply_vision_device_env(args):
     os.environ["FASTLLM_QWEN35_VISION_DEVICE"] = _vision_device(device)
 
 
-def apply_multimodal_warmup_env(args, is_qwen35_model):
+def apply_multimodal_warmup_env(args, supports_vision_workspace):
     if not getattr(args, "multimodal", False):
         os.environ.pop("FASTLLM_QWEN35_MM_MAX_PATCHES", None)
         return
-    if not is_qwen35_model:
-        raise ValueError("--multimodal startup preallocation currently supports Qwen3.5/Qwen3.8 models")
+    if not supports_vision_workspace:
+        raise ValueError("--multimodal startup preallocation requires a supported Qwen3.5/Qwen3.8/Qwen4 vision model")
     try:
         from .qwen35_multimodal_native import get_qwen35_multimodal_config
     except ImportError:
@@ -945,7 +945,7 @@ def _is_moe_architecture(architecture: str, model_type: str = "", text_model_typ
         "Glm4MoeForCausalLM",
         "GlmMoeDsaForCausalLM",
         "Qwen3NextForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration",
         "Qwen3_8FlashNextForConditionalGeneration",
         "MiniMaxM2ForCausalLM",
         "HYV3ForCausalLM",
@@ -957,10 +957,10 @@ def _is_moe_architecture(architecture: str, model_type: str = "", text_model_typ
         "MiMoV2DSAForCausalLM",
     ] or model_type in [
         "deepseek_v4", "deepseek_v41", "glm_moe_dsa", "qwen3_5_moe", "hy_v3", "laguna",
-        "kimi_k3", "dots3_note", "naive_n05_flash", "glm5_next", "glm5_next_text", "qwen4_exp",
+        "kimi_k3", "dots3_note", "naive_n05_flash", "glm5_next", "glm5_next_text", "qwen4_exp", "qwen4_moe",
         "qwen3_8_flash_next", "mimo_v2",
     ] or text_model_type in [
-        "deepseek_v41_text", "qwen3_5_moe_text", "glm5_next_text", "qwen4_exp_text",
+        "deepseek_v41_text", "qwen3_5_moe_text", "glm5_next_text", "qwen4_exp_text", "qwen4_moe_text",
         "qwen3_8_flash_next_text",
     ])
 
@@ -1077,7 +1077,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         type = _vision_device, default = None,
                         help = 'Qwen3.5/Qwen4 视觉编码器设备: auto/cpu/cuda/cuda:N；Qwen3.5 CUDA视觉随普通TP设备与比例，多卡时cuda:N不单独覆盖')
     parser.add_argument('--multimodal', action = 'store_true',
-                        help = 'Qwen3.5/Qwen3.8启动时加载视觉权重并预分配工作区，再分配KV cache；按processor的图片/视频像素上限预热')
+                        help = 'Qwen3.5/Qwen3.8/Qwen4 启动时加载视觉权重，按处理器的单项图片/视频上限预留工作区，再分配 KV cache')
     parser.add_argument('--tp', type = str, default = "", help = '线程级张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto。Duo 用此参数选择流水线和视频分块的 GPU，支持 1、2、4、8 张卡。')
     parser.add_argument('--attn-dp-size', type=int, default=1,
                         help='Attention DP组数；组内TP宽度为--tp总卡数/此值，支持DeepSeek V4.1及Naive/MiMo GPU路径')
@@ -1155,7 +1155,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         type = int, choices = [0, 1], default = None,
                         help = "Qwen3.5 系列多卡 MTP 的 FP8 draft 输出头；1 开启，0 复用原输出头以节省显存；未指定时沿用 FASTLLM_MTP_FP8_DRAFT_HEAD（默认开启）")
     parser.add_argument("--dspark", type = int, default = 0,
-                        help = "启用 DSpark 并指定每轮候选数；外置草稿配合 --draft 使用，保留 checkpoint 的训练 block size")
+                        help = "启用 DSpark 并指定每轮候选数，外置草稿配合 --draft 使用。Naive N0.5 可将较短的训练 block 扩展至最多 15 个候选")
     draft_parallel = parser.add_mutually_exclusive_group()
     draft_parallel.add_argument("--dspark_tp_size", "--dspark-tp-size", type = _positive_int, default = None,
                         help = "Naive/MiMo 外置 DSpark 草稿 TP 数，1 为单卡；默认使用主模型 CUDA TP 的卡数，dense 草稿用 TP，MoE 草稿用 DP，布局不支持时回退单卡；兼容 FASTLLM_DSPARK_TP")
@@ -1169,7 +1169,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         dest = "speculative_draft_model_path", type = str, default = "",
                         help = "MTP/DSpark/DFlash draft 模型目录；MTP 也可指定 mtp.safetensors 或 Qwen4 MTP GGUF")
     parser.add_argument("--draft_tokens", type = _positive_int, default = -1,
-                        help = "每轮最多使用的 draft token 数；未指定时读取 draft 配置；外置 DSpark 仍计算完整训练 block，只截取候选前缀")
+                        help = "每轮最多使用的 draft token 数；未指定时读取 draft 配置；外置 DSpark 的候选数小于训练 block 时取其前缀")
     parser.add_argument("--draft_gpu_resident", "--draft-gpu-resident", type=int, choices=(0, 1), default=None,
                         help="DeepSeek-V4.1 DSpark 草稿专家显存策略：1 要求全驻留，0 关闭全驻留优先；未指定保持现有策略。支持单卡/PP/TP，需 MXFP4 草稿；--auto 会检查预算，显存不足时报错")
     parser.add_argument("--speculative_num_draft_tokens", "--speculative-num-draft-tokens",
@@ -1236,10 +1236,12 @@ def expand_cudapp_device(device_str):
     return str({f'cuda:{i}': w for i, w in enumerate(weights)})
 
 
-def _configure_dspark(args, tokens):
+def _configure_dspark(args, tokens, model_path=None):
     threshold = float(getattr(args, "speculative_dspark_confidence_threshold", 0.5))
     if not 0.0 <= threshold <= 1.0:
         raise ValueError("--speculative_dspark_confidence_threshold must be in [0, 1]")
+    if model_path is not None:
+        os.environ["FASTLLM_DSPARK_MODEL_PATH"] = model_path
     if tokens > 0:
         os.environ["FASTLLM_DSPARK_TOKENS"] = str(tokens)
     os.environ["FASTLLM_DSPARK_CONFIDENCE_THRESHOLD"] = str(threshold)
@@ -1350,6 +1352,7 @@ def make_normal_llm_model(args, startup_progress = None):
         speculative_algorithm = "mtp"
     if dspark_tokens > 0 and not speculative_algorithm:
         speculative_algorithm = "dspark"
+    extrapolated_dspark_block = None
     draft_config = None
     draft_architectures = []
     draft_text_config = {}
@@ -1363,7 +1366,8 @@ def make_normal_llm_model(args, startup_progress = None):
         draft_is_file = os.path.isfile(speculative_draft_path)
         draft_is_mtp_gguf = draft_is_file and speculative_draft_path.lower().endswith(".gguf")
         if draft_is_mtp_gguf:
-            metadata = read_gguf_metadata(speculative_draft_path, {"general.architecture", "dflash.block_size"})
+            metadata = read_gguf_metadata(speculative_draft_path, {"general.architecture", "dflash.block_size",
+                                                                  "qwen4exp.nextn_predict_layers", "qwen4exp.block_count"})
             draft_is_dspark_gguf = metadata.get("general.architecture") == "dflash"
             if draft_is_dspark_gguf:
                 gguf_draft_block = int(metadata.get("dflash.block_size", 0))
@@ -1381,11 +1385,19 @@ def make_normal_llm_model(args, startup_progress = None):
                 speculative_algorithm = "dspark"
                 draft_is_mtp_gguf = False
         if draft_is_mtp_gguf:
-            if metadata.get("general.architecture") != "qwen4exp-mtp":
-                raise ValueError("external MTP GGUF must have qwen4exp-mtp architecture")
+            arch = metadata.get("general.architecture")
             names = read_gguf_tensor_names(speculative_draft_path)
-            if not names or any(not name.startswith("mtp.") for name in names):
-                raise ValueError("external MTP GGUF must contain only mtp.* tensors")
+            if arch == "qwen4exp-mtp":
+                if not names or any(not name.startswith("mtp.") for name in names):
+                    raise ValueError("external MTP GGUF must contain only mtp.* tensors")
+            elif arch == "qwen4exp" and metadata.get("qwen4exp.nextn_predict_layers") == 1:
+                prefix = "blk.%d." % (metadata.get("qwen4exp.block_count", 0) - 1)
+                if (prefix + "nextn.eh_proj.weight" not in names or
+                        any(not name.startswith(prefix) and name not in {"output.weight", "token_embd.weight"}
+                            for name in names)):
+                    raise ValueError("external Qwen4 MTP GGUF must contain only the next-token prediction layer")
+            else:
+                raise ValueError("external MTP GGUF must have qwen4exp-mtp architecture or one Qwen4 next-token layer")
             draft_has_mtp_weights = True
             draft_text_config = {"model_type": "qwen4_exp", "mtp_num_hidden_layers": 1}
             if speculative_algorithm and speculative_algorithm != "mtp":
@@ -1561,28 +1573,26 @@ def make_normal_llm_model(args, startup_progress = None):
         requested_block = int(
             getattr(args, "speculative_dspark_block_size", -1))
         if requested_block > 0 and requested_block != configured_block:
-            raise ValueError(
-                "FastLLM currently requires the DSpark runtime block size "
-                "to match the checkpoint (requested=%d, checkpoint=%d)" %
-                (requested_block, configured_block))
+            raise ValueError("DSpark block size must match the checkpoint (requested=%d, checkpoint=%d)" %
+                             (requested_block, configured_block))
         if draft_tokens > 0 and dspark_tokens > 0 and draft_tokens != dspark_tokens:
             raise ValueError("--draft_tokens and --dspark specify different token counts")
-        # Candidate count is independent of the noncausal draft backbone block.
-        # Preserve the checkpoint block even when verifying only its prefix.
         draft_tokens = draft_tokens if draft_tokens > 0 else dspark_tokens or -1
-        if (draft_tokens > 0 and
-                not 1 <= draft_tokens <= configured_block):
-            raise ValueError(
-                "DSpark --draft_tokens/--dspark must be in [1, checkpoint block_size] "
-                "(requested=%d, checkpoint block_size=%d)" %
-                (draft_tokens, configured_block))
-        os.environ["FASTLLM_DSPARK_MODEL_PATH"] = speculative_draft_path
         if getattr(args, "dspark_tp_size", None) is not None and getattr(args, "dspark_dp_size", None) is not None:
             raise ValueError("dspark_tp_size and dspark_dp_size are mutually exclusive")
+        if configured_block <= 0:
+            raise ValueError("DSpark checkpoint block_size must be positive")
+        if draft_tokens > configured_block:
+            if draft_tokens > 15 or not (args.path or args.model):
+                raise ValueError("DSpark width %d exceeds checkpoint block_size %d" %
+                                 (draft_tokens, configured_block))
+            # Extrapolation depends on the target architecture resolved below.
+            extrapolated_dspark_block = configured_block
+        else:
+            _configure_dspark(args, draft_tokens, speculative_draft_path)
         if draft_tokens > 0:
             args.draft_tokens = draft_tokens
         args.speculative_draft_model_path = speculative_draft_path
-        _configure_dspark(args, draft_tokens)
     elif dspark_tokens > 0:
         _configure_dspark(args, dspark_tokens)
 
@@ -1702,9 +1712,9 @@ def make_normal_llm_model(args, startup_progress = None):
                 speculative_algorithm = args.speculative_algorithm
             is_qwen38_flash_next_model = (
                 architecture in ("Qwen3_8FlashNextForConditionalGeneration",
-                                 "Qwen4ExpForConditionalGeneration") or
-                model_type in ("qwen3_8_flash_next", "qwen4_exp") or
-                text_model_type in ("qwen3_8_flash_next_text", "qwen4_exp_text")
+                                 "Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration") or
+                model_type in ("qwen3_8_flash_next", "qwen4_exp", "qwen4_moe") or
+                text_model_type in ("qwen3_8_flash_next_text", "qwen4_exp_text", "qwen4_moe_text")
             )
             is_glm5_next_model = (
                 architecture == "Glm5NextForConditionalGeneration" or
@@ -1782,9 +1792,9 @@ def make_normal_llm_model(args, startup_progress = None):
                             "block size (requested=%d, checkpoint=%d)" %
                             (dspark_tokens, checkpoint_block))
             elif speculative_algorithm == "dflash":
-                if not is_qwen35_model:
+                if not (is_qwen35_model or is_qwen38_flash_next_model):
                     raise ValueError(
-                        "DFlash2 draft checkpoints currently require a Qwen3.5 "
+                        "DFlash2 draft checkpoints require a supported Qwen "
                         "target, got architecture=%s model_type=%s" %
                         (architecture, model_type))
             elif speculative_algorithm == "mtp":
@@ -1866,10 +1876,7 @@ def make_normal_llm_model(args, startup_progress = None):
                 architecture == 'LagunaForCausalLM' or model_type == 'laguna' or
                 architecture == 'Qwen3_5MoeForConditionalGeneration' or
                 model_type == 'qwen3_5_moe' or text_model_type == 'qwen3_5_moe_text' or
-                architecture == 'Qwen4ExpForConditionalGeneration' or
-                architecture == 'Qwen3_8FlashNextForConditionalGeneration' or
-                model_type in ('qwen4_exp', 'qwen3_8_flash_next') or
-                text_model_type in ('qwen4_exp_text', 'qwen3_8_flash_next_text') or
+                is_qwen38_flash_next_model or
                 architecture == 'Glm4MoeForCausalLM' or architecture == 'GlmMoeDsaForCausalLM' or
                 architecture == 'Glm5NextForConditionalGeneration' or
                 architecture == 'HYV3ForCausalLM' or model_type == 'glm_moe_dsa' or
@@ -1931,6 +1938,11 @@ def make_normal_llm_model(args, startup_progress = None):
             if speculative_algorithm:
                 raise
             pass
+    if extrapolated_dspark_block is not None:
+        if not is_naive_n05_model:
+            raise ValueError("DSpark width %d exceeds checkpoint block_size %d for this target" %
+                             (draft_tokens, extrapolated_dspark_block))
+        _configure_dspark(args, draft_tokens, speculative_draft_path)
     if dfly2_block_size and not is_hy4_flash_model:
         raise ValueError("--speculative_algorithm dfly2 requires a HY4-Flash checkpoint")
     if is_clover_model:
@@ -2284,7 +2296,7 @@ def make_normal_llm_model(args, startup_progress = None):
     apply_prefix_cache_env(args)
     apply_image_embedding_cache_env(args)
     apply_vision_device_env(args)
-    apply_multimodal_warmup_env(args, is_qwen35_model)
+    apply_multimodal_warmup_env(args, is_qwen35_model or is_qwen38_flash_next_model)
     if (hasattr(args, 'gpu_mem_ratio')):
         llm.set_gpu_mem_ratio(args.gpu_mem_ratio)
     if (hasattr(args, 'cuda_slab') and hasattr(llm, 'set_cuda_slab')):

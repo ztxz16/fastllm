@@ -2,6 +2,7 @@
 #define FASTLLM_NAIVE_N05_FLASH_H
 
 #include "basellm.h"
+#include "models/naive_draft_width.h"
 #include "models/naive_indexer_compute.h"
 #include "models/naive_moe_dispatch.h"
 #include "parallel/model.h"
@@ -16,6 +17,7 @@
 
 struct FastllmCudaMimoEp8Mega;
 struct FastllmDraftHeadCall;
+struct FastllmNaiveTrimItem;
 namespace fastkv { class HostCache; }
 
 namespace fastllm {
@@ -349,13 +351,19 @@ namespace fastllm {
             // callers keep owning outputs unless they explicitly opt in.
             bool borrowOutputs = false;
             bool ringVerify = false; // Candidates are staged after the retained SWA ring.
+            bool rawBf16Logits = false; // Gathered target logits stay raw BF16 in strided FP32 slots.
+            std::vector<Data *> ownerDirectBf16Logits; // Replicated local logitsBf16 read directly without gather.
             std::map<int, Data> hidden;
             // Internal draft prefill consumes only these suffix lengths. Other
             // capture callers require all world rows.
             std::vector<int> tailRows;
-            struct FeatureSlice { int local, world, count; };
+            std::vector<int> tailDevices;
+            struct FeatureSlice { int local, world, count, destRank = 0; };
             std::vector<FeatureSlice> featureSlices;
             const std::map<int, Data> *peerFeatures = nullptr;
+            std::vector<const std::map<int, Data> *> peerFeaturesByRank;
+            std::vector<std::map<int, Data>> ownerHidden;
+            std::vector<int> ownerTailOffset;
             std::vector<std::map<int, Data>> rankHidden;
             std::vector<PrefixSnapshots> prefixes;
             struct DraftInput {
@@ -377,6 +385,7 @@ namespace fastllm {
             bool deferOutputWait = false;
             std::vector<void *> outputReady;
             std::vector<void *> ownerLogitsReady; // Published only after the rank-local gathers have been enqueued.
+            std::vector<void *> ownerFeaturesReady; // Published when each rank verify graph finishes.
             void *draftFused = nullptr;
             bool compositeDraft = false;
             // Synchronous fallback only; cleared before target submission.
@@ -444,7 +453,8 @@ namespace fastllm {
             int SlidingCapacity(int reserve, int width) const;
             void BindKVView(int offset, int length, int width);
             void SlideKV(int count, int window, int reserve, int width);
-            bool PrepareKVAppend(int maxCount, int window, int reserve, int width);
+            bool PrepareKVAppend(int maxCount, int window, int reserve, int width,
+                                 std::vector<FastllmNaiveTrimItem> *pendingTrims = nullptr);
             double Uniform() { return std::generate_canonical<double, 53>(random); }
         };
         struct TargetWorkspace;
@@ -469,8 +479,8 @@ namespace fastllm {
         bool PreparePagedCache(Data &cache, PagedCacheManager &manager, int end);
         bool PreparePagedCache(Data &cache, PagedCacheManager &manager, int end,
                                std::vector<PageTableUpdate> *pendingPageTables, const Data *requestKey = nullptr,
-                               bool *requestInvalidated = nullptr);
-        void UploadPagedCacheTables(const std::vector<PageTableUpdate> &pendingPageTables);
+                               bool *requestInvalidated = nullptr, bool *descriptorChanged = nullptr);
+        void UploadPagedCacheTables(const std::vector<PageTableUpdate> &pendingPageTables, bool sync = true);
         bool ExtendPrivateVerifyPages(const std::pair<Data, Data> &kv, int rank, int end,
                                       int spare, std::vector<PageTableUpdate> &updates);
         static void TrimCache(Data &cache, int length);
@@ -624,7 +634,8 @@ namespace fastllm {
             const std::vector<int> *verifyLengths = nullptr, TargetCapture *capture = nullptr);
         void PrepareDraftAcceptanceLocal(const std::vector<DraftRound *> &rounds, Data &logits, int rank,
             const std::vector<int> *verifyLengths = nullptr, TargetCapture *capture = nullptr,
-            std::function<void()> *collect = nullptr);
+            std::function<void()> *collect = nullptr, void *featureReady = nullptr, bool rawBf16Logits = false,
+            bool directBf16Logits = false);
         int FinishDraftRound(DraftRound &round, Data &logits, TargetCapture &capture,
                              std::vector<std::pair<Data, Data>> &kv);
         bool DeviceContinuationEnabled() const;
@@ -676,6 +687,11 @@ namespace fastllm {
         int draftExperts = 0, draftTopK = 0, draftExpertWidth = 0;
         float draftRouteScale = 1.0f;
         int draftLayers = 0, draftBlock = 0, draftTokens = 0;
+        bool adaptiveDraft = false;
+        NaiveDraftWidth draftWidthPolicy;
+        int MaxDraftTokens() const { return adaptiveDraft ? NaiveDraftWidth::wide : draftTokens; }
+        uint64_t adaptiveRound = 0;
+        void SelectDraftWidth(int batch);
         int draftHeads = 0, draftKvHeads = 0, draftHeadDim = 0, draftWindow = 0;
         float draftEps = 1e-5f, draftTheta = 10000;
         float draftConfidenceThreshold = 0.5f;
@@ -767,6 +783,7 @@ namespace fastllm {
             float temperature;
             std::shared_ptr<MimoToolGrammar> grammar;
             int grammarState = 0;
+            int topK = -1;
         };
         // Private handoffs published while the preceding target is in flight. historyMutex protects this list.
         std::vector<std::vector<DraftArrival>> verifiedDraftArrivals;
@@ -779,6 +796,16 @@ namespace fastllm {
         // Sampling identity follows request lifetime, independently of KV page
         // growth, graph fallback, or batch compaction/layout invalidation.
         std::unordered_map<const Data *, uint64_t> tpSamplingRequestIds;
+        struct DPAssignment {
+            int group;
+            int64_t tokens;
+        };
+        std::unordered_map<const Data *, DPAssignment> dpAssignments;
+        struct DPGroupLoad {
+            int requests = 0;
+            int64_t tokens = 0;
+        };
+        std::vector<DPGroupLoad> dpGroupLoads;
         uint64_t tpNextRequestId = 0;
         void InvalidateTensorParallelCache(const Data *requestKey = nullptr);
         bool CanReuseTensorParallelServingCache(const TargetBatch *batch, bool checkCapacity = true) const;
@@ -848,6 +875,7 @@ namespace fastllm {
         bool tpPackedMoeSources = false; // Hopper borrows its original layout.
         std::shared_ptr<FastllmCudaMimoEp8Mega> tpEp8MegaState;
         std::shared_ptr<FastllmTpExperts> tpExperts;
+        std::vector<const Data *> tpPreparedRouterWeights;
         std::vector<std::shared_ptr<TargetWorkspace>> tpVerifyWorkspaces;
         std::vector<std::shared_ptr<TargetWorkspace>> tpBatchWorkspaces;
         std::vector<std::shared_ptr<TargetWorkspace>> tpPrefillWorkspaces;
@@ -856,6 +884,7 @@ namespace fastllm {
         std::vector<std::shared_ptr<CudaWorkspace>> pdPrefillArenas;
         void WarmPDPrefillMemory();
         void PrepareTensorParallelMemory();
+        void WarmUnevenEpPrefillGather(int maxRows);
         std::vector<Data> tpDraftHeadInputs, tpDraftHeadLogits;
         Data tpDraftHeadOutput;
         struct DraftHeadState;
@@ -863,6 +892,7 @@ namespace fastllm {
         PersistentWorkerGroup tpWorkers;
         std::vector<std::vector<std::vector<Data *>>> tpMoeWeights, tpMoeBiases;
         std::vector<std::pair<int, int>> tpVocabRanges;
+        std::vector<Data> tpReplicatedLmHead;
         struct ActivePrefixes {
             // One immutable SWA/draft checkpoint for a bounded queued hit.
             // This never owns full KV pages or request-private GPU storage.

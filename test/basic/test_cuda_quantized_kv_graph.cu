@@ -75,11 +75,15 @@ static void Run(fastllm::DataType queryType, fastllm::DataType cacheType) {
                                                  1.f/std::sqrt(float(D)),1,false,false,true,1);
     };
     Require(launch(),"quantized graph attention warmup failed"); Check(cudaDeviceSynchronize());
-    cudaGraph_t graph; cudaGraphExec_t exec;
-    Check(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal));
+    void *graph = nullptr, *exec = nullptr;
+    std::vector<void*> reserved;
+    Require(FastllmCudaGraphPrepareCaptureDevice(), "prepare capture");
+    Require(FastllmCudaGraphMemoryPoolBegin(), "begin graph memory pool");
+    Require(FastllmCudaGraphBeginCapture(), "begin capture");
     Require(launch(),"quantized attention capture failed");
-    Check(cudaStreamEndCapture(cudaStreamPerThread,&graph));
-    Check(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+    Require(FastllmCudaGraphEndCapture(&graph), "end capture");
+    Require(FastllmCudaGraphMemoryPoolEnd(reserved), "retain captured workspace");
+    Require(FastllmCudaGraphInstantiate(graph, &exec), "instantiate graph");
     float worst=0;
     // Grow, cross pages, then shrink to another request. Host metadata is never consulted by graph replay.
     for (int tokens:{8,18,127,128,129,255,256,257,2048,8192,10880,10881,16384,33}) {
@@ -91,7 +95,7 @@ static void Run(fastllm::DataType queryType, fastllm::DataType cacheType) {
         Check(cudaMemcpy(ll.cudaData,&last,sizeof(last),cudaMemcpyHostToDevice));
         Check(cudaMemcpy(pi.cudaData,ids.data(),ids.size()*sizeof(int),cudaMemcpyHostToDevice));
         Check(cudaMemset(out.cudaData,0xff,out.GetBytes()));
-        Check(cudaGraphLaunch(exec,cudaStreamPerThread)); Check(cudaStreamSynchronize(cudaStreamPerThread));
+        Require(FastllmCudaGraphLaunch(exec), "replay graph"); Check(cudaStreamSynchronize(cudaStreamPerThread));
         Check(cudaMemcpy(actual.data(),out.cudaData,out.GetBytes(),cudaMemcpyDeviceToHost));
         // Compare both schedules with an independent oracle, not just each other.
         ps.cpuIntDatas={0,pages[1]}; ll.cpuIntDatas={last};
@@ -128,7 +132,9 @@ static void Run(fastllm::DataType queryType, fastllm::DataType cacheType) {
                     int(queryType),int(cacheType),tokens,maxError,graphEagerError);
         Require(maxError < (queryType==DataType::FLOAT16 ? .003f : .025f),"graph replay differs from CPU attention oracle");
     }
-    Check(cudaGraphExecDestroy(exec)); Check(cudaGraphDestroy(graph));
+    FastllmCudaGraphExecDestroy(exec);
+    FastllmCudaGraphDestroy(graph);
+    FastllmCudaGraphMemoryPoolRelease(reserved);
     std::printf("PASS Q=%d KV=%d worst=%.7f\n",int(queryType),int(cacheType),worst);
 }
 int main() {

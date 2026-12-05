@@ -1058,6 +1058,33 @@ void PDRuntime::RunPrefill(basellm &model) {
         std::deque<Request> active, prepared;
         size_t preparedTokens = 0;
         std::weak_ptr<PrefillRequest> branchProducer;
+        unsigned bypassedRounds = 0;
+
+        // Move a runnable, fully restored continuation into the next dispatch
+        // position. Every preceding selected row stays at its original index.
+        bool PromoteShort(size_t pos, size_t budget) {
+            const auto ready = [&](const Request &r) {
+                return !r->restoring && r->media.empty() && !r->branchEnd &&
+                    r->context->pdCachedInputTokens > 0 &&
+                    r->context->preTokens == r->context->pdCachedInputTokens &&
+                    r->remaining <= budget;
+            };
+            auto head = active.begin() + pos;
+            if ((*head)->branchEnd || !(*head)->media.empty() || ready(*head)) return false;
+            auto next = std::find_if(head + 1, active.end(), ready);
+            if (next != active.end()) {
+                std::rotate(head, next, next + 1);
+                return true;
+            }
+            auto it = std::find_if(prepared.begin(), prepared.end(), ready);
+            if (it == prepared.end()) return false;
+            // The caller dispatches this entire row immediately. Do not evict
+            // an older active request or release its already-owned pages.
+            active.insert(head, *it);
+            preparedTokens -= (*it)->reservation;
+            prepared.erase(it);
+            return true;
+        }
     };
     const int groups = model.PDGroupCount();
     std::vector<RankQueue> ranks(groups);
@@ -1130,10 +1157,42 @@ void PDRuntime::RunPrefill(basellm &model) {
         request->prefixRecordMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - begin).count();
     };
+    auto exportLegacy = [&](const Request &request) {
+#ifdef USE_CUDA
+        // Legacy adapters do not expose producer streams. Join previously submitted writes
+        // before packing, then join any async packing before the cache or NIC sees the reply.
+        auto devices = model.PDRequestDevices(*request->context);
+        std::sort(devices.begin(), devices.end());
+        devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+        auto waitForDevices = [&] {
+            if (devices.empty()) return;
+            struct RestoreDevice {
+                int previous = FastllmCudaGetDevice();
+                ~RestoreDevice() { FastllmCudaSetDevice(previous); }
+            } restore;
+            for (int device : devices) {
+                FastllmCudaSetDevice(device);
+                ForceDeviceSync();
+                Check(!FastllmCudaGetThreadError(), "PD export synchronization failed");
+            }
+        };
+        waitForDevices();
+        auto reply = model.ExportPDState(*request->context);
+        for (const auto &buffer : reply.buffers) {
+            if (buffer.Kind() == fastkv::MemoryKind::Cuda &&
+                std::find(devices.begin(), devices.end(), buffer.Device()) == devices.end())
+                devices.push_back(buffer.Device());
+        }
+        waitForDevices();
+        return reply;
+#else
+        return model.ExportPDState(*request->context);
+#endif
+    };
     auto complete = [&](const Request &request, fastkv::Message *restored) {
         const auto exportBegin = std::chrono::steady_clock::now();
         auto reply = restored ? std::move(*restored) :
-            request->pack ? request->pack() : model.ExportPDState(*request->context);
+            request->pack ? request->pack() : exportLegacy(request);
         if (request->pack && (stopping || request->cancellation->Cancelled()))
             std::rethrow_exception(cancelled);
         const auto exported = std::chrono::steady_clock::now();
@@ -1700,12 +1759,15 @@ void PDRuntime::RunPrefill(basellm &model) {
             }
             std::vector<Request> selected;
             std::vector<int> lengths, sequences(groups), tokens(groups);
+            // The active queues own these requests throughout batch selection.
+            std::vector<const PrefillRequest *> bypassedHead(groups, nullptr);
             int budget = batchTokens;
             while (budget > 0 && selected.size() < size_t(batchRequests)) {
                 int owner = -1;
                 for (int offset = 0; offset < groups; ++offset) {
                     const int g = (firstRank + offset) % groups;
-                    if (size_t(sequences[g]) >= ranks[g].active.size() || tokens[g] >= rankTokens) continue;
+                    if (sequences[g] >= rankRequests || size_t(sequences[g]) >= ranks[g].active.size() ||
+                        tokens[g] >= rankTokens) continue;
                     if (owner < 0) owner = g;
                     else if (model.prefillScheduling.balanceDP) {
                         if (tokens[g] < tokens[owner]) owner = g;
@@ -1714,12 +1776,23 @@ void PDRuntime::RunPrefill(basellm &model) {
                 }
                 if (owner < 0) break;
                 firstRank = (owner + 1) % groups;
-                const auto &request = ranks[owner].active[sequences[owner]];
-                if (!selected.empty() && (!request->media.empty() || !selected.front()->media.empty())) break;
+                auto &rank = ranks[owner];
+                const size_t pos = sequences[owner];
+                const auto *head = rank.active[pos].get();
+                if (!selected.empty() && (!head->media.empty() || !selected.front()->media.empty())) break;
+                const int available = std::min(budget, rankTokens - tokens[owner]);
+                // Two consecutive bypasses of the FIFO head force its next turn.
+                if (residentPrefix && model.prefillScheduling.balanceDP && pos < 2 && rank.bypassedRounds < 2) {
+                    // A second promotion may fill slack but must not split a
+                    // previously fitting chunk or force it into another batch.
+                    const int reserved = pos == 1 ? std::min<size_t>(head->remaining, chunk) : 0;
+                    const int limit = std::min({2048, chunk, available - reserved});
+                    if (limit > 0 && rank.PromoteShort(pos, limit) && !bypassedHead[owner]) bypassedHead[owner] = head;
+                }
+                const auto &request = rank.active[pos];
                 ++sequences[owner];
                 const int end = request->branchEnd ? request->branchEnd : int(request->input.size());
-                const int count = std::min({chunk, budget, rankTokens - tokens[owner],
-                    end - request->context->preTokens});
+                const int count = std::min({chunk, available, end - request->context->preTokens});
                 // Draft state can span multiple chunks leading up to this checkpoint.
                 if (request->branchEnd)
                     branchCheckpoints.emplace(&request->context->pastKeyValues.front().first, end);
@@ -1728,6 +1801,12 @@ void PDRuntime::RunPrefill(basellm &model) {
                 lengths.push_back(count);
                 tokens[owner] += count;
                 budget -= count;
+            }
+            for (int g = 0; g < groups; ++g) {
+                if (!sequences[g]) continue;
+                const auto &q = ranks[g].active;
+                const bool missed = size_t(sequences[g]) < q.size() && q[sequences[g]].get() == bypassedHead[g];
+                ranks[g].bypassedRounds = missed ? ranks[g].bypassedRounds + 1 : 0;
             }
             const int batch = selected.size();
             if (!batch) {
@@ -2150,6 +2229,11 @@ void basellm::ConfigurePD(const json11::Json &config) {
         double limit = config["max_inflight_bytes"].number_value();
         Check(limit >= (1 << 20) && limit <= double(size_t(1) << 40), "invalid inflight byte limit");
         options.maxInflightBytes = size_t(limit);
+        options.maxPayloadBytes = std::max(options.maxPayloadBytes, options.maxInflightBytes);
+    }
+    if (config["max_payload_bytes"].is_number()) {
+        double limit = config["max_payload_bytes"].number_value();
+        Check(limit >= (1 << 20) && limit <= double(size_t(1) << 40), "invalid payload byte limit");
         options.maxPayloadBytes = size_t(limit);
     }
 #ifdef USE_CUDA

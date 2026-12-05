@@ -14,7 +14,7 @@
 using namespace fastllm;
 static void Check(bool ok, const char *message) { if (!ok) throw std::runtime_error(message); }
 static void C(cudaError_t e) { Check(e == cudaSuccess, cudaGetErrorString(e)); }
-static void ModelPolicy() {
+static void ModelPolicy(DataType cacheType = FLOAT16) {
     setenv("FASTLLM_EXECUTION_MODE", "auto", 1);
     const auto oldDevices = GetDeviceMap(), oldMoe = GetMoeDeviceMap();
     for (int placement = 0; placement < 3; ++placement) {
@@ -24,7 +24,8 @@ static void ModelPolicy() {
         model.weight.dicts = {{"num_hidden_layers", "4"}, {"num_experts", "2"},
                              {"num_experts_per_tok", "1"}};
         model.InitParams();
-        model.dataType = model.kvCacheDataType = FLOAT16;
+        model.dataType = FLOAT16;
+        model.kvCacheDataType = cacheType;
         model.maxBatch = 1;
         KvMemConfig cfg;
         cfg.enabled = true; cfg.maxTokens = 16384; cfg.residentTokens = 4096;
@@ -58,26 +59,39 @@ static void Equal(Data &a, Data &b) {
     C(cudaMemcpy(y.data(), b.cudaData, y.size(), cudaMemcpyDeviceToHost));
     Check(x == y, "KVMem differs from full GPU reference");
 }
-static void Run(int device, int heads, int dim, int rows, int resident, int group = 4, int length = 16384, bool causal = false) {
+static void Run(int device, int heads, int dim, int rows, int resident, int group = 4, int length = 16384,
+                bool causal = false, DataType cacheType = FLOAT16) {
     FastllmCudaSetDevice(device);
     printf("START gpu=%d heads=%d dim=%d rows=%d length=%d group=%d\n",
            device, heads, dim, rows, length, group);
     constexpr int width = 2051;
     KvMemConfig cfg;
     cfg.enabled = true; cfg.maxTokens = length; cfg.residentTokens = resident;
-    auto owner = std::make_shared<Qwen4KvMem>(cfg, FLOAT16, heads, dim, device);
+    auto owner = std::make_shared<Qwen4KvMem>(cfg, cacheType, heads, dim, device);
     Check(owner->gpuBytes < size_t(2) * length * heads * dim * 2, "unbounded device KV allocation");
     Data k(FLOAT16, {heads, length, dim}), v(FLOAT16, k.dims),
-         hk(FLOAT16, {heads, 0, dim}), hv(FLOAT16, hk.dims);
+         hk(cacheType, {heads, 0, dim}), hv(cacheType, hk.dims);
     GPU(k, device); GPU(v, device);
     k.expansionDims = k.dims; v.expansionDims = v.dims;
     owner->Attach(hk, hv, owner);
+    Check(owner->Stats().hostBytes == 2 * GetDataBytes(cacheType, length, heads * dim), "host KV payload");
+    Check(hk.expansionBytes == GetDataBytes(cacheType, resident, heads * dim), "resident KV payload");
+    Data refK(cacheType), refV(cacheType);
+    Data &fullK = cacheType == FLOAT16 ? k : refK;
+    Data &fullV = cacheType == FLOAT16 ? v : refV;
+    if (cacheType != FLOAT16) {
+        for (Data *ref : {&refK, &refV}) {
+            ref->Resize(k.dims); ref->expansionDims = k.dims; GPU(*ref, device);
+        }
+    }
     std::mt19937 rng(73);
     std::vector<half> input(k.Count(0));
     for (Data *tensor : {&k, &v}) {
         for (auto &x : input) x = __float2half_rn(float(int(rng() % 2001) - 1000) / 1000);
         C(cudaMemcpy(tensor->cudaData, input.data(), input.size() * 2, cudaMemcpyHostToDevice));
     }
+    if (cacheType != FLOAT16)
+        Check(FastllmCudaQwen4KVAppend(k, v, 0, fullK, fullV), "reference conversion");
     Check(FastllmCudaQwen4KVAppend(k, v, 0, hk, hv), "host append rejected");
     Qwen4ResizeKVCache(hk, length); Qwen4ResizeKVCache(hv, length);
     Data q(FLOAT16, {heads * group, rows, dim}), ids(INT32, {rows, width});
@@ -124,7 +138,7 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
     };
     for (int round = 0; round < 6; ++round) {
         select(length, round + 5);
-        run(k, v, a); run(hk, hv, b); Equal(a, b);
+        run(fullK, fullV, a); run(hk, hv, b); Equal(a, b);
     }
     const auto &stats = owner->Stats();
     Check(stats.tokens == length && stats.residentPages == resident / 4, "incorrect cache length stats");
@@ -153,22 +167,24 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
             C(cudaMemcpy(ids.cudaData, selected.data(), selected.size() * 4, cudaMemcpyHostToDevice));
             C(cudaMemcpy(meta.cudaData, &previous, 4, cudaMemcpyHostToDevice));
             Check(FastllmCudaGraphLaunch(exec), "graph replay");
-            Check(FastllmCudaQwen4KVAppend(ik, iv, previous, k, v), "reference overwrite");
-            k.Resize({heads, active, dim}); v.Resize(k.dims);
-            run(k, v, a); Equal(a, b);
+            Check(FastllmCudaQwen4KVAppend(ik, iv, previous, fullK, fullV), "reference overwrite");
+            fullK.Resize({heads, active, dim}); fullV.Resize(fullK.dims);
+            run(fullK, fullV, a); Equal(a, b);
         }
         FastllmCudaGraphExecDestroy(exec); FastllmCudaGraphDestroy(graph);
     }
     owner->Reset();
     Check(owner->Stats().tokens == 0 && owner->Stats().restoredPages == 0,
           "reset retained cache stats");
-    k.Resize({heads, length, dim}); v.Resize(k.dims);
+    fullK.Resize({heads, length, dim}); fullV.Resize(fullK.dims);
+    if (cacheType != FLOAT16)
+        Check(FastllmCudaQwen4KVAppend(k, v, 0, fullK, fullV), "reference conversion");
     Check(FastllmCudaQwen4KVAppend(k, v, 0, hk, hv), "reused backing append");
     Qwen4ResizeKVCache(hk, length); Qwen4ResizeKVCache(hv, length);
     select(length, 91);
-    run(k, v, a); run(hk, hv, b); Equal(a, b);
-    printf("PASS GPU=%d heads=%d dim=%d rows=%d resident=%d GPU_KV=%.3f MiB host_KV=%.3f MiB\n",
-           device, heads, dim, rows, resident, owner->gpuBytes / 1048576., owner->Stats().hostBytes / 1048576.);
+    run(fullK, fullV, a); run(hk, hv, b); Equal(a, b);
+    printf("PASS GPU=%d KV=%d heads=%d dim=%d rows=%d resident=%d GPU_KV=%.3f MiB host_KV=%.3f MiB\n",
+           device, (int)cacheType, heads, dim, rows, resident, owner->gpuBytes / 1048576., owner->Stats().hostBytes / 1048576.);
 }
 int main(int argc, char **argv) {
 #if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
@@ -212,6 +228,9 @@ int main(int argc, char **argv) {
             return 0;
         }
         ModelPolicy();
+        ModelPolicy(FP8_E4M3);
+        Run(0, 2, 256, 1, 4, 4, 16384, false, FP8_E4M3);
+        Run(0, 2, 256, 32, 1024, 4, 16384, false, FP8_E4M3);
         for (int device = 0; device < std::min(devices, 2); ++device)
             for (int heads : {1, 2})
                 for (int dim : {128, 256})

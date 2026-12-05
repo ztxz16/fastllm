@@ -33,6 +33,7 @@ struct FastllmNaiveVerifyAttentionInput : FastllmNaiveDSALayerInput {
     const fastllm::Data *projectionScratch = nullptr, *indexPool = nullptr;
     bool replica = false, fp8IndexerCache = false;
     bool sliding = false, packedTp = false, afterExpertReduce = false, deferPostNorm = false;
+    bool fuseSplitKNorm = false;
 };
 
 // A decline leaves residual/KV untouched. A successful backend reports the

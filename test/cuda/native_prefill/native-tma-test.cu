@@ -6,10 +6,7 @@
 #include <cuda_runtime.h>
 #include <random>
 #include <vector>
-extern "C" bool FastllmCudaGetNcclForceSync() { return true; }
-extern "C" cudaError_t FastllmCudaCheckedMalloc(void **p, size_t bytes, const char *, int) {
-    return cudaMalloc(p, bytes);
-}
+#include "native-test-runtime.cuh"
 #include "fastllm-native-lowbit-prefill.cuh"
 #include "fastllm-native-nvfp4-tma.cuh"
 #define CK(call)                                                                                             \

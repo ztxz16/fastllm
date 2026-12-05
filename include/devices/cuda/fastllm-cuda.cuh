@@ -178,8 +178,13 @@ void FastllmCudaSyncCurrentThreadStream();
 void FastllmInitCublas(void);
 
 void *FastllmCudaStreamCreate(bool nonBlocking = true);
+void *FastllmCudaStreamCreateHighPriority(bool nonBlocking = true);
 void FastllmCudaStreamDestroy(void *stream);
 void FastllmCudaStreamSynchronize(void *stream);
+// Acquire/release a pooled low-priority non-blocking stream for background
+// KV/PD transfers so active decode/compute graphs retain SM scheduling priority.
+void *FastllmCudaAcquireLowPriorityStream(int device = -1);
+void FastllmCudaReleaseLowPriorityStream(int device, void *stream);
 
 void *FastllmCudaEventCreate();
 void *FastllmCudaEventCreateTiming();
@@ -227,6 +232,8 @@ bool FastllmCudaGraphIsCapturingFast();
 // wrappers. Returns the previous mode so callers can restore it on exit.
 bool FastllmCudaGraphSetManagedCaptureOnly(bool enabled);
 bool FastllmCudaGraphCaptureInvalidated();
+// Register an existing pool allocation used directly by a managed capture.
+void FastllmCudaGraphRetainPoolBuffers(void *const *buffers, size_t count);
 // Give pointer-batched kernels a stable, bounded set of device pointer tables
 // while warming/capturing one whole-step graph. Scopes may be nested and must
 // be balanced on the same host thread.
@@ -365,6 +372,7 @@ void FastllmCudaMemPoolStats();
 void * FastllmCudaDirectMalloc(size_t size);
 void FastllmCudaDirectFree(void *ret);
 void FastllmCudaMemset0(void *ret, size_t size);
+void FastllmCudaMemset0AsyncCurrentThread(void *ret, size_t size);
 
 // Borrow a per-device temporary CUDA buffer for short-lived intermediate data.
 // Reuses an existing FlashInfer float workspace when it fits. Otherwise eager
@@ -499,8 +507,17 @@ bool FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
 bool FastllmCudaBatchCopyFromDeviceToDeviceAsync(
     void *const *dsts, const void *const *srcs,
     const size_t *sizes, int count, void *stream);
+// Background DMA-first variant: uses hardware Copy Engine cudaMemcpyAsync for
+// coarse non-overlapping segments (0 SM usage) and falls back to the batch copy
+// kernel on the caller's stream for fragmented spans.
+bool FastllmCudaBatchCopyFromDeviceToDeviceDmaAsync(
+    void *const *dsts, const void *const *srcs,
+    const size_t *sizes, int count, void *stream);
 bool FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
     void *const *dsts, const void *const *srcs, const size_t *sizes, int count);
+bool FastllmCudaBatchCopy2DAsync(
+    void *const *dsts, const void *const *srcs, const size_t *dstPitch,
+    const size_t *srcPitch, const size_t *widths, const size_t *heights, int count, void *stream);
 bool FastllmCudaBatchCopy2DAsyncCurrentThread(
     void *const *dsts, const void *const *srcs, const size_t *dstPitch,
     const size_t *srcPitch, const size_t *widths, const size_t *heights, int count);
@@ -510,6 +527,9 @@ struct FastllmCudaLogitShard { const uint16_t *src; int offset, columns; };
 struct FastllmCudaLogitRows { float *dst; int first, rows; };
 bool FastllmCudaGatherBf16Logits(const FastllmCudaLogitShard *shards, int shardCount,
                                 const FastllmCudaLogitRows *requests, int count, int vocab);
+bool FastllmCudaGatherBf16LogitsRaw(const FastllmCudaLogitShard *shards, int shardCount,
+                                   const FastllmCudaLogitRows *requests, int count, int vocab);
+bool FastllmCudaExpandStridedBf16RowsToFp32(float *logits, int rows, int vocab);
 
 // Packed BF16 starts at the beginning of each disjoint FP32 destination slice.
 struct FastllmCudaPackedBf16Slice { float *base; int columns, rows; };
@@ -517,7 +537,9 @@ bool FastllmCudaExpandPackedBf16Slices(const FastllmCudaPackedBf16Slice *slices,
                                        int count, int rowStride);
 
 void *FastllmCudaHostMalloc(size_t size);
+void *FastllmCudaTryHostMalloc(size_t size);
 void FastllmCudaHostFree(void *ptr);
+void FastllmCudaHostFreeSafe(void *ptr);
 bool FastllmCudaHostRegister(void *ptr, size_t size);
 void FastllmCudaHostUnregister(void *ptr);
 
@@ -529,6 +551,11 @@ void FastllmCudaMemcpyBetweenDevices(int dstId, void *dst, int srcId, void *src,
 void FastllmCudaCopyOrderedPeer(int dstId, void *dst, int srcId, void *src, size_t size);
 bool FastllmCudaMemcpyPeerAsyncCurrentThread(
     int dstId, void *dst, int srcId, const void *src, size_t size);
+void FastllmCudaBeginPeerCopyCurrentThread();
+bool FastllmCudaMemcpyPeerAsyncPeerStream(
+    int dstId, void *dst, int srcId, const void *src, size_t size);
+void FastllmCudaEndPeerCopyCurrentThread();
+void FastllmCudaWaitPeerCopyCurrentThread();
 
 void FastllmCudaMemcpy2DDeviceToDeviceAuto(void * 	dst, size_t 	dpitch, const void * 	src,
     size_t 	spitch, size_t 	width, size_t 	height, int dstDeviceId, int srcDeviceId);
@@ -666,6 +693,7 @@ bool FastllmCudaRepeatAddTo(fastllm::Data &input0,
                             int outer, int outputStride,
                             int inputStride, float alpha);
 bool FastllmCudaMulTo(fastllm::Data &input0, const fastllm::Data &input1, float alpha);
+bool FastllmCudaSiluMulTo(fastllm::Data &gate, const fastllm::Data &up);
 bool FastllmCudaMulToCausalMask(fastllm::Data &input0,
                                 const fastllm::Data &input1,
                                 float alpha, int base, float maskValue);
@@ -707,6 +735,15 @@ bool FastllmCudaRMSNormCombinedQKFloat16(
         fastllm::Data &q, fastllm::Data &k);
 bool FastllmCudaQwen35GdnPostConvExactFloat16(
         const fastllm::Data &qkvInput, const fastllm::Data &normWeight,
+        const fastllm::Data &gInput, const fastllm::Data &betaInput,
+        int batch, int seqLen, int keyHeads, int valueHeads,
+        int kDim, int vDim, float normEps, float qScale,
+        fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
+        fastllm::Data &g, fastllm::Data &beta,
+        fastllm::Data &kBeta, fastllm::Data &vBeta);
+bool FastllmCudaQwen35GdnConvPostConvExactFloat16(
+        const fastllm::Data &qkvInput, const fastllm::Data &convWeight,
+        fastllm::Data &convState, const fastllm::Data &normWeight,
         const fastllm::Data &gInput, const fastllm::Data &betaInput,
         int batch, int seqLen, int keyHeads, int valueHeads,
         int kDim, int vDim, float normEps, float qScale,
@@ -959,6 +996,9 @@ bool FastllmCudaQwen4KVAppend(
         fastllm::Data &keyCache, fastllm::Data &valueCache);
 // Token-major projections -> normalized/rotated head-major Q and strided KV
 // cache. Preserve the separate RMSNorm and RoPE rounding boundaries.
+void FastllmCudaQwen4AppendPagedIndex(const fastllm::Data &keys, const fastllm::Data &positions,
+        const fastllm::Data &norm, int previous, int axes, int sectionH, int sectionW, float eps,
+        float theta, fastllm::Data &tail, fastllm::Data &tailPositions, fastllm::Data &blocks);
 bool FastllmCudaQwen4CompressPrefillGroups(const fastllm::Data &keys, const fastllm::Data &positions,
     const fastllm::Data &norm, int ratio, int rotary, float eps, float theta, fastllm::Data &output);
 
@@ -1112,6 +1152,30 @@ bool FastllmCudaQwen4GatedDeltaRuleCaptureUpdates(
     const fastllm::Data &aLog, const fastllm::Data &dtBias, fastllm::Data &state,
     fastllm::Data &nextState, fastllm::Data &output, fastllm::Data &updates,
     int keyHeads, int valueHeads, float recurrentEps);
+struct FastllmCudaQwen4BatchGdnConvItem {
+    fastllm::Data *convState;
+    fastllm::Data *convCapture;
+    int startRow;
+    int seqLen;
+};
+bool FastllmCudaQwen4BatchGdnConv1DSequence(
+    const fastllm::Data &qkv, const fastllm::Data &weight,
+    const std::vector<FastllmCudaQwen4BatchGdnConvItem> &items,
+    fastllm::Data &output, int kernel);
+struct FastllmCudaQwen4BatchGdnSeqItem {
+    fastllm::Data *state;
+    fastllm::Data *nextState;
+    fastllm::Data *updates;
+    fastllm::Data *alphaCapture;
+    fastllm::Data *betaCapture;
+    int startRow;
+    int seqLen;
+};
+bool FastllmCudaQwen4BatchGdnCaptureUpdates(
+    const fastllm::Data &qkv, const fastllm::Data &alpha, const fastllm::Data &beta,
+    const fastllm::Data &aLog, const fastllm::Data &dtBias,
+    const std::vector<FastllmCudaQwen4BatchGdnSeqItem> &items,
+    fastllm::Data &output, int keyHeads, int valueHeads, float recurrentEps);
 struct FastllmCudaQwen4LinearCommitItem {
     const fastllm::Data *convInput, *convCheckpoint, *recurrentCheckpoint, *updates;
     fastllm::Data *convState, *recurrentState;
@@ -1699,7 +1763,8 @@ bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &we
 bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
     const fastllm::Data &input, fastllm::Data &output);
 // Requires dense, unrepacked weights on a single CUDA device.
-// Supports FP16/BF16, per-row FP8, and INT4/INT4_NOZERO/INT4_GROUP.
+// Supports FP16/BF16, per-row FP8, INT4/INT4_NOZERO/INT4_GROUP, and contiguous
+// GGUF weights with a CUDA FP16 decoder. GGUF conversion uses bounded staging.
 // INT4 uses FP16 dequantization semantics, with FP16 group metadata for INT4_GROUP.
 // Empty selection quantizes all rows; nonempty selection preserves its row order.
 bool FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(
@@ -1733,6 +1798,11 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
     fastllm::Data &weight, fastllm::Data &bias, fastllm::Data &output,
     const std::vector<fastllm::Data*> &tokenCaches, int numTokenCaches,
     int tokenMajorInputOffset = 0);
+bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointersWithTable(
+    const std::vector<fastllm::Data*> &caches, const fastllm::Data &newTokens,
+    fastllm::Data &weight, fastllm::Data &bias, fastllm::Data &output,
+    const std::vector<fastllm::Data*> &tokenCaches, int numTokenCaches,
+    int tokenMajorInputOffset, void **liveTable);
 bool FastllmCudaShiftAppendConv1DPerChannelSiluRaggedPrefillFloat16BatchPointers(
     const std::vector<fastllm::Data*> &caches, const fastllm::Data &newTokens,
     const std::vector<int> &seqLens, fastllm::Data &weight,
@@ -1846,6 +1916,10 @@ bool FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache(
     int pageLen, fastllm::DataType pagedDataType, int batch,
     int doQKNorm, int useYarn = 0, float yarnFactor = 1, float yarnAttentionFactor = 1,
     float yarnCorrectionLow = 0, float yarnCorrectionHigh = 1);
+struct FastllmPackedPageTable {
+    const int32_t *qSizes, *pageSizes, *pageIndices, *baseTokenLens;
+    int batch, pageLen;
+};
 bool FastllmCudaQwen35QGateKVPrefill(
     const fastllm::Data &qgatekv,
     const fastllm::Data &qNormWeight,
@@ -1855,7 +1929,8 @@ bool FastllmCudaQwen35QGateKVPrefill(
     fastllm::Data &kOutput, fastllm::Data &vOutput,
     int qHeads, int kHeads, int headDim,
     int rotaryDim, int sectionT, int sectionH, int sectionW,
-    float eps, float ropeTheta, float ropeScale);
+    float eps, float ropeTheta, float ropeScale,
+    FastllmPackedPageTable pages = {});
 bool FastllmCudaAdvanceDecodeMeta(
     int32_t *insertPositions, int32_t *lastPageLens, int batch);
 bool FastllmCudaRepeatPenalty (fastllm::Data &input, fastllm::Data &penalty, fastllm::Data &penaltyScale);
@@ -1950,7 +2025,27 @@ bool FastllmCudaDFlashRejectionSampling(
                                   int *acceptedDraftTokens,
                                   int batch, int draftTokens,
                                   int selectorTopK, int vocabSize);
+bool FastllmCudaDFlashRejectionSamplingWithProposal(
+                                  float *logits,
+                                  const float *temperatures,
+                                  const int *topKArr,
+                                  const float *topPArr,
+                                  const int *draftTokenIds,
+                                  const int *draftCandidateIds,
+                                  const float *draftCandidateProbs,
+                                  int *outputTokenIds,
+                                  int *acceptedDraftTokens,
+                                  int batch, int draftTokens,
+                                  int selectorTopK, int vocabSize, bool deviceProposal);
 bool FastllmCudaDFlashDynamicConv(
+                                  const fastllm::Data &source,
+                                  const fastllm::Data &dynamicProjection,
+                                  const fastllm::Data &baseKernel,
+                                  fastllm::Data &output,
+                                  int side, int blockSize,
+                                  int hiddenSize, int groupSize,
+                                  int kernelSize);
+bool FastllmCudaDFlashDynamicConvAdd(
                                   const fastllm::Data &source,
                                   const fastllm::Data &dynamicProjection,
                                   const fastllm::Data &baseKernel,
@@ -2588,7 +2683,10 @@ bool FastllmCudaPackIndexerWeights(fastllm::Data &wq, fastllm::Data &wk, fastllm
 // Supports 1..256 rows; unsupported inputs return false without writing outputs.
 bool FastllmCudaIndexerProjection(const fastllm::Data &input,
     const fastllm::Data &wq, const fastllm::Data &wk, const fastllm::Data &weights,
-    fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch);
+    fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch,
+    const fastllm::Data *kNormWeight = nullptr, const fastllm::Data *kNormBias = nullptr,
+    const fastllm::Data *positions = nullptr, int rotaryDim = 0, float theta = 0.0f,
+    bool *fusedNormRope = nullptr);
 bool FastllmCudaBFloat16MatMulInt4Group32(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaBFloat16MatMulFloat32(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaBFloat16MatMulFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
@@ -2905,6 +3003,27 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
     fastllm::Data **tokenStates, int numTokenStates,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale = 1.0f);
+struct FastllmGdnSequenceOutputGate {
+    const fastllm::Data &input, &weight;
+    int offset;
+    bool applied = false;
+    // Keep the first prefix as a full state and record subsequent rank-one updates.
+    bool recordPrefixUpdates = false;
+};
+struct FastllmGdnPrefixCommit {
+    const fastllm::Data *firstState;
+    fastllm::Data *destination;
+    std::vector<const fastllm::Data*> updates;
+};
+bool FastllmCudaCommitGdnPrefixes(const std::vector<FastllmGdnPrefixCommit> &layers);
+bool FastllmCudaGdnVerifySequenceWithGate(
+    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
+    fastllm::Data &aLog, fastllm::Data &dtBias,
+    fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out,
+    fastllm::Data **tokenStates, int numTokenStates,
+    int numKHeads, int numVHeads, int headKDim, int headVDim,
+    float eps, float qScale, FastllmGdnSequenceOutputGate *gate,
+    int baOffset = 0);
 // Restore independent accepted prefixes from cached verify activations. Full
 // prefixes are untouched; rollback states remain read-only. Memory is O(B*T*D).
 bool FastllmCudaDFlashRestoreLinearPrefixes(
@@ -2935,6 +3054,25 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale,
     const std::vector<fastllm::Data*> &outputStates);
+bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshotsWithOutputWithTable(
+    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
+    fastllm::Data &aLog, fastllm::Data &dtBias,
+    const std::vector<fastllm::Data*> &lastRecurrentStates,
+    fastllm::Data &coreAttnOut,
+    const std::vector<fastllm::Data*> &tokenStates, int numTokenStates,
+    int numKHeads, int numVHeads, int headKDim, int headVDim,
+    float eps, float qScale,
+    const std::vector<fastllm::Data*> &outputStates, void **liveTable, void **liveOutputs = nullptr);
+bool FastllmCudaGdnVerifyBatchWithGate(
+    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
+    fastllm::Data &aLog, fastllm::Data &dtBias,
+    const std::vector<fastllm::Data*> &lastRecurrentStates,
+    fastllm::Data &coreAttnOut,
+    const std::vector<fastllm::Data*> &tokenStates, int numTokenStates,
+    int numKHeads, int numVHeads, int headKDim, int headVDim,
+    float eps, float qScale,
+    const std::vector<fastllm::Data*> &outputStates, void **liveTable, void **liveOutputs,
+    FastllmGdnSequenceOutputGate *gate);
 void FastllmRecurrentGatedDeltaRuleBatch(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g, fastllm::Data &b, std::vector<fastllm::Data*> &last_recurrent_states, fastllm::Data &core_attn_out, float qScale = 1.0f);
 bool FastllmRecurrentGatedDeltaRuleBatchDevicePointers(
     fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g, fastllm::Data &b,

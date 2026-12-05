@@ -38,6 +38,7 @@
 #include "hy4_flash.h"
 #include "qwen3_next.h"
 #include "qwen4_exp.h"
+#include <filesystem>
 #include "kimi_k3.h"
 #include "qwen3_5.h"
 #include "sensenova_loop.h"
@@ -938,7 +939,35 @@ namespace fastllm {
 #endif
     }
 
+    void basellm::MaterializeDeferredWeights() {
+        std::lock_guard<std::mutex> lock(deferredDenseWeightsMutex);
+        const size_t total = deferredDenseWeights.size();
+        uint64_t bytes = 0;
+        for (auto it = deferredDenseWeights.begin(); it != deferredDenseWeights.end();) {
+            const auto &part = it->second.file;
+            const DataType loadType = it->second.loadType;
+            auto &tensor = weight.weight.at(it->first);
+            const auto count = tensor.Count(0);
+            if (part.bytes != count * (part.sourceDataType == FLOAT32 ? 4 : 2))
+                throw std::runtime_error("Invalid deferred safetensors range: " + it->first);
+            std::ifstream file(part.fileName, std::ios::binary);
+            std::vector<uint8_t> raw(part.bytes);
+            if (!file.seekg(part.fileOffset) || !file.read((char *)raw.data(), raw.size()))
+                throw std::runtime_error("Cannot read " + it->first + " from " + part.fileName);
+            if (part.sourceDataType != loadType) {
+                std::vector<uint8_t> converted(count * (loadType == FLOAT32 ? 4 : 2));
+                ConvertDataType(raw.data(), part.sourceDataType, converted.data(), loadType, count);
+                raw.swap(converted);
+            }
+            tensor.CreateFromOriData(WeightType::AUTO, loadType, raw.data(), nullptr, nullptr, -1);
+            bytes += part.bytes;
+            it = deferredDenseWeights.erase(it);
+        }
+        if (total) printf("[Fastllm] Loaded %zu deferred tensors (%.1f MiB).\n", total, bytes / 1048576.0);
+    }
+
     void basellm::SaveLowBitModel(const std::string &fileName, int bit) {
+        MaterializeDeferredWeights();
         this->weight.SaveLowBitModel(fileName, bit);
     }
 
@@ -953,6 +982,7 @@ namespace fastllm {
             if (this->weight.dicts.find("history_sep") == this->weight.dicts.end())
                 this->weight.dicts["history_sep"] = history_sep;
         }
+        MaterializeDeferredWeights();
         this->weight.SaveLowBitModel(fileName, 0);
     }
 
@@ -994,6 +1024,7 @@ namespace fastllm {
         } else if (modelType == "qwen3_next") {
             model = (basellm*)(new Qwen3NextModel());
         } else if (modelType == "qwen4_exp" || modelType == "qwen4_exp_text" ||
+                   modelType == "qwen4_moe" || modelType == "qwen4_moe_text" ||
                    modelType == "qwen3_8_flash_next" ||
                    modelType == "qwen3_8_flash_next_text") {
             model = (basellm*)(new Qwen4ExpModel());
@@ -3036,6 +3067,12 @@ namespace fastllm {
         }
     }
 
+    static std::string HFTokenizerDirectory(const std::string &path) {
+        if (!FileExists(path + "tokenizer.json") && FileExists(path + "tokenizer-compat/tokenizer.json"))
+            return path + "tokenizer-compat/";
+        return path;
+    }
+
     void DealLLMTokenizerFromHFToModel(const std::string &path, basellm *model) {
         std::string error;
         std::string tokenizerConfigFile = path + "tokenizer_config.json";
@@ -3060,7 +3097,7 @@ namespace fastllm {
         if (!model->weight.tokenizer.chatTemplate.empty() && model->weight.dicts.find("chat_template") == model->weight.dicts.end())
             model->weight.AddDict("chat_template", model->weight.tokenizer.chatTemplate);
         std::string tokenizerClass = tokenizerConfig["tokenizer_class"].string_value();
-        if (tokenizerClass == "PreTrainedTokenizerFast" || tokenizerClass == "LlamaTokenizerFast"
+        if (tokenizerClass == "PreTrainedTokenizerFast" || tokenizerClass == "TokenizersBackend" || tokenizerClass == "LlamaTokenizerFast"
             || tokenizerClass == "Qwen2Tokenizer"
             || tokenizerClass == "BloomTokenizer" || tokenizerClass == "ErnieChatTokenizer"
             || tokenizerClass == "LlamaTokenizer" || tokenizerClass == "CodeLlamaTokenizer"
@@ -3203,7 +3240,7 @@ namespace fastllm {
         std::string configFile = path + "config.json";
         auto config = json11::Json::parse(ReadAllFile(configFile), error);
         basellm *model = CreateModelWithType(config["model_type"].string_value());
-        LoadLLMTokenizerFromHFToModel(path, model);
+        LoadLLMTokenizerFromHFToModel(HFTokenizerDirectory(path), model);
         return std::unique_ptr<fastllm::basellm> (model);
     }
 
@@ -4191,16 +4228,20 @@ namespace fastllm {
             model = CreateModelWithType(modelType);
             modelOwner.reset(model);
             AddDictRecursion(model, "", config);
-            if (model->model_struct == "deepseek_v41") {
-                // --ori supplies HF configuration and tokenizer files, but
-                // Engram layout and constants still come from the GGUF.
+            if (model->model_struct == "deepseek_v41" || model->model_struct == "qwen4_exp") {
+                // Hash tables and on-disk projection layouts come from the GGUF even with --ori.
+                if (model->model_struct == "qwen4_exp") {
+                    arch = params["general.architecture"].string_value();
+                    AssertInFastLLM(arch == "qwen4exp", "Original Qwen4 configuration does not match the GGUF.");
+                }
                 LoadGGUFModelConfig(params, params["general.architecture"].string_value(), model);
             }
             // 设置eos_token_id
+            const auto tokenizerPath = HFTokenizerDirectory(path);
             if (config["eos_token_id"].is_null()) {
-                auto tokenizer = json11::Json::parse(ReadAllFile(path + "tokenizer.json"), error);
+                auto tokenizer = json11::Json::parse(ReadAllFile(tokenizerPath + "tokenizer.json"), error);
                 if (error == "") {
-                    std::string tokenizerConfigFile = path + "tokenizer_config.json";
+                    std::string tokenizerConfigFile = tokenizerPath + "tokenizer_config.json";
                     auto tokenizerConfig = json11::Json::parse(ReadAllFile(tokenizerConfigFile), error);
                     std::string eos_token = tokenizerConfig["eos_token"].string_value();
 // printf("eos_token = %s\n", eos_token.c_str());
@@ -4235,11 +4276,7 @@ namespace fastllm {
 
             // 2. 读取分词
             ReportModelLoadProgress("tokenizer", 0, 1);
-            if (false) {
-                LoadLLMTokenizerFromHFToModel(path, model);
-            } else {
-                DealLLMTokenizerFromHFToModel(path, model);
-            }
+            DealLLMTokenizerFromHFToModel(tokenizerPath, model);
             ReportModelLoadProgress("tokenizer", 1, 1);
         } else {
             // Load params from gguf
@@ -4279,6 +4316,7 @@ namespace fastllm {
         const bool externalMtpGGUF = !externalMtpPath.empty() &&
             StringEndWith(externalMtpPath, ".gguf");
         const bool externalDsparkGGUF = externalMtpGGUF && model->model_struct == "deepseek_v41";
+        bool rawQwenMtpNorms = false;
         std::vector<ReadGGUFTask> inklingDraftTasks;
         auto *inkling = dynamic_cast<Inkling2Model *>(model);
         if (externalMtpGGUF && inkling) {
@@ -4290,18 +4328,42 @@ namespace fastllm {
                 "External MTP GGUF requires a Qwen4-Exp target.");
             json11::Json mtpMetadata;
             ReadGGUFMetaData(externalMtpPath, mtpMetadata);
-            AssertInFastLLM(mtpMetadata["params"]["general.architecture"].string_value() == "qwen4exp-mtp",
-                "External Qwen4 MTP GGUF has an incompatible architecture.");
-            // These files are auxiliary weights, not another target shard.
-            // Validate names before appending so they cannot replace target weights.
+            const auto &draft = mtpMetadata["params"];
+            const auto &draftArch = draft["general.architecture"].string_value();
+            rawQwenMtpNorms = draftArch == "qwen4exp-mtp";
+            AssertInFastLLM(rawQwenMtpNorms || draftArch == "qwen4exp",
+                            "External Qwen4 MTP GGUF has an incompatible architecture.");
+            const int layer = params["qwen4exp.block_count"].int_value();
+            if (!rawQwenMtpNorms) {
+                AssertInFastLLM(layer > 0 && draft["qwen4exp.block_count"].int_value() == layer + 1 &&
+                                draft["qwen4exp.nextn_predict_layers"].int_value() == 1,
+                                "External Qwen4 MTP GGUF must contain one draft layer after the target.");
+                for (const char *key : {"embedding_length", "expert_count", "expert_feed_forward_length",
+                         "hyper_connection.count", "attention.head_count", "attention.head_count_kv",
+                         "attention.key_length", "attention.indexer.head_count", "attention.indexer.key_length"}) {
+                    const std::string field = std::string("qwen4exp.") + key;
+                    AssertInFastLLM(draft[field] == params[field], "Qwen4 MTP GGUF mismatch: " + field);
+                }
+            }
+            const std::string layerPrefix = "model.language_model.layers." + std::to_string(layer) + ".";
             std::vector<ReadGGUFTask> mtpTasks;
             AppendGGUFTasks(model->model_struct, externalMtpPath, mtpTasks);
             AssertInFastLLM(!mtpTasks.empty(), "External MTP GGUF has no tensors.");
-            for (const auto &task : mtpTasks) {
-                AssertInFastLLM(task.name.compare(0, 4, "mtp.") == 0,
-                    "External MTP GGUF contains a non-MTP tensor: " + task.name);
+            bool hasInput = false;
+            for (auto &task : mtpTasks) {
+                if (rawQwenMtpNorms) {
+                    AssertInFastLLM(StartWith(task.tensor.name, "mtp."), "Unexpected Qwen4 MTP tensor: " + task.tensor.name);
+                } else {
+                    // Upstream also exports a copy of the target embedding and vocabulary head.
+                    if (task.tensor.name == "token_embd.weight" || task.tensor.name == "output.weight") continue;
+                    AssertInFastLLM(StartWith(task.name, layerPrefix), "Unexpected Qwen4 draft layer: " + task.tensor.name);
+                    const auto suffix = task.name.substr(layerPrefix.size());
+                    task.name = StartWith(suffix, "nextn.") ? "mtp." + suffix.substr(6) : "mtp.layers.0." + suffix;
+                }
+                hasInput |= task.name == "mtp.eh_proj.weight" || task.name == "mtp.fc_embedding.weight";
+                readGGUFTasks.push_back(std::move(task));
             }
-            ggufFileNames.push_back(externalMtpPath);
+            AssertInFastLLM(hasInput, "External Qwen4 MTP GGUF is missing its input projection.");
             printf("[Fastllm] GGUF target: loading Qwen4 MTP GGUF from %s\n", externalMtpPath.c_str());
         } else if (!externalMtpPath.empty()) {
             AssertInFastLLM(
@@ -4421,6 +4483,8 @@ namespace fastllm {
         if (!mmprojPath.empty() && arch == "deepseek_v41") {
             AppendDeepSeekV41GGUFAux(model, params, mmprojPath, true, readGGUFTasks);
         }
+        if (!mmprojPath.empty() && arch == "qwen4_exp")
+            ConfigureQwen4GGUFVision(*model, mmprojPath, params["qwen4exp.embedding_length"].int_value());
         // 3.0 更新模型信息
         model->InitParams();
         if (model->contextPlan.configured) {
@@ -4438,6 +4502,7 @@ namespace fastllm {
         for (auto &s : ggufFileNames) {
             AppendGGUFTasks(arch, s, readGGUFTasks);
         }
+        if (arch == "qwen4_exp") PrepareQwen4GGUFTasks(params, readGGUFTasks);
         if (inkling) {
             inkling->PrepareGGUF(readGGUFTasks);
             if (!inklingDraftTasks.empty()) inkling->LoadDraftGGUF(inklingDraftTasks);
@@ -4469,8 +4534,8 @@ namespace fastllm {
             PrepareDeepSeekV41UpstreamGGUFTasks(model, params, readGGUFTasks);
         if (!mmprojPath.empty() && arch != "deepseek_v41") {
             AssertInFastLLM(
-                model->model_struct == "qwen3_5",
-                "--mmproj currently supports Qwen3.5-family GGUF models only.");
+                model->model_struct == "qwen3_5" || model->model_struct == "qwen4_exp",
+                "Expected a Qwen GGUF target for this vision projector.");
             std::vector<std::string> mmprojFileNames =
                 GenerateGGUFFileList(mmprojPath);
             AssertInFastLLM(
@@ -4503,6 +4568,8 @@ namespace fastllm {
             }
         }
         uint64_t totalLoadBytes = 0;
+        const auto nvfp4Scales = arch == "qwen3_5" ? TakeGGUFNVFP4Scales(readGGUFTasks) :
+            std::map<std::string, float>{};
         const char *glmMtp = std::getenv("FASTLLM_GLM5_NEXT_ENABLE_MTP");
         const int loadedLayerCount = ggufMainLayerCount +
             (arch == "glm5_next" && glmMtp && std::atoi(glmMtp) > 0 ? ggufMtpLayerCount : 0);
@@ -4821,12 +4888,14 @@ namespace fastllm {
                             tensorBytes = ggml_nbytes(&task->tensor);
                             const WeightType diskType = GetDiskLazyWeightType(model, weightName, tensorBytes, mergeIndex);
                             if (diskType != WeightType::NONE && task->tensor.type != GGML_TYPE_MXFP4 &&
+                                task->tensor.type != GGML_TYPE_NVFP4 &&
                                 task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect) {
                                 SetDiskGGUFWeightMeta(*task->weight, task->tensor, task->fileName, task->offset);
                                 task->weight->weightType = diskType;
                             } else {
-                                WeightImportGGUFTensor(task->weight, &task->tensor, task->fileName,
-                                                       task->offset, task->replaceType);
+                                const auto scale = nvfp4Scales.find(task->tensor.name);
+                                WeightImportGGUFTensor(task->weight, &task->tensor, task->fileName, task->offset,
+                                                       task->replaceType, scale == nvfp4Scales.end() ? 1.f : scale->second);
                             }
                         } else if (externalMtpReadTaskDict.find(weightName) !=
                                    externalMtpReadTaskDict.end()) {
@@ -5118,7 +5187,7 @@ namespace fastllm {
         }
         loadGGUFWeights(parallelTensors);
         model->OnWeightLoadGroupFinished();
-        if (externalMtpGGUF && !externalDsparkGGUF) {
+        if (rawQwenMtpNorms) {
             // qwen4exp-mtp stores raw HF norm weights, unlike target GGUF's
             // effective gamma. Let Qwen4 PrepareWeights apply the HF +1 once.
             for (auto &item : model->weight.weight) {
@@ -5365,8 +5434,8 @@ namespace fastllm {
         }
         if (!dflashPath.empty()) {
             AssertInFastLLM(
-                model->model_struct == "qwen3_5" || modelType == "qwen3_5",
-                "The current DFlash integration requires a Qwen3.5 target model.");
+                model->model_struct == "qwen3_5" || model->model_struct == "qwen4_exp" || modelType == "qwen3_5",
+                "DFlash requires a supported Qwen target.");
             std::string dflashConfigError;
             auto dflashConfig = json11::Json::parse(
                 ReadAllFile(dflashPath + "config.json"),
@@ -5385,10 +5454,11 @@ namespace fastllm {
             model->weight.AddDict("dflash.model_path", dflashPath);
         }
         // 设置eos_token_id
+        const auto tokenizerPath = HFTokenizerDirectory(path);
         if (config["eos_token_id"].is_null()) {
-            auto tokenizer = json11::Json::parse(ReadAllFile(path + "tokenizer.json"), error);
+            auto tokenizer = json11::Json::parse(ReadAllFile(tokenizerPath + "tokenizer.json"), error);
             if (error == "") {
-                std::string tokenizerConfigFile = path + "tokenizer_config.json";
+                std::string tokenizerConfigFile = tokenizerPath + "tokenizer_config.json";
                 auto tokenizerConfig = json11::Json::parse(ReadAllFile(tokenizerConfigFile), error);
                 std::string eos_token = tokenizerConfig["eos_token"].string_value();
 // printf("eos_token = %s\n", eos_token.c_str());
@@ -5426,10 +5496,10 @@ namespace fastllm {
         // 3. 读取分词
         if (!skipTokenizer || model->model_type == "naive_n05_flash") {
             ReportModelLoadProgress("tokenizer", 0, 1);
-            LoadLLMTokenizerFromHFToModel(path, model);
+            LoadLLMTokenizerFromHFToModel(tokenizerPath, model);
             ReportModelLoadProgress("tokenizer", 1, 1);
         } else {
-            DealLLMTokenizerFromHFToModel(path, model);
+            DealLLMTokenizerFromHFToModel(tokenizerPath, model);
         }
 
         // 4.0 更新模型信息
@@ -6006,7 +6076,22 @@ namespace fastllm {
                             bool diskLazyWeight = diskLazyWeightType != WeightType::NONE;
                             AssertInFastLLM(!diskLazyWeight || !tensor.source,
                                 "Compound source disk execution is not supported; choose CPU, NUMA or CUDA expert storage.");
-                            if (diskLazyWeight) {
+                            DataType stored;
+                            if (model->DeferDenseWeight(weightName) && !diskLazyWeight && !tensor.source &&
+                                scaleTensorName.empty() && loraDicts.count(weightName) == 0 &&
+                                !isPackedInt4Group && it.second != DATA_AUTO_CONV &&
+                                GetSafeTensorSourceDataType(tensor.dtype, stored) &&
+                                (stored == FLOAT32 || stored == FLOAT16 || stored == BFLOAT16) &&
+                                (dataType == FLOAT32 || dataType == FLOAT16 || dataType == BFLOAT16)) {
+                                DiskWeightPart part;
+                                part.fileName = std::filesystem::absolute(tensor.fileName).string();
+                                part.fileOffset = tensor.data_offsets.front();
+                                part.bytes = tensor.bytes;
+                                part.sourceDataType = stored;
+                                std::lock_guard<std::mutex> lock(model->deferredDenseWeightsMutex);
+                                model->deferredDenseWeights.emplace(weightName,
+                                    basellm::DeferredDenseWeight{std::move(part), oriDataType});
+                            } else if (diskLazyWeight) {
                                 if (packedInt4Info.isAffine) {
                                     ErrorInFastLLM(
                                         "Disk device does not support compressed-tensors asymmetric INT4 lazy weights yet: " +

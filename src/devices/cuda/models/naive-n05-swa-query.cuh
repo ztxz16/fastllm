@@ -583,9 +583,12 @@ struct SwaRingKV {
 };
 // Each pair of warps handles one query. The queries share the BF16 KV
 // tiles. Packed FP8 values are staged while the warps compute QK.
+__device__ __forceinline__ int SwaKeySwizzle(int row, int col) {
+    return col ^ ((row & 7) << 3);
+}
 template<int Queries> struct SwaFP8VerifyStorage {
     union {
-        BF key[128 + Queries - 1][200];
+        BF key[128 + Queries - 1][192];
         BF value[128 + Queries - 1][136];
     };
     union {
@@ -594,10 +597,26 @@ template<int Queries> struct SwaFP8VerifyStorage {
     };
     BF prob[Queries][8][136];
 };
+static_assert(sizeof(SwaFP8VerifyStorage<4>) <= 76800, "SwaFP8VerifyStorage<4> must fit 3 CTAs/SM on SM100/SM103");
+
+// Compact 8-query FP8 verify storage: unions history K with history V + packed V
+// so 3 CTAs/SM fit in 232 KiB SMEM on SM100/SM103 (444 CTAs/wave on 148 SMs).
+struct SwaFP8VerifyCompactStorage {
+    union {
+        BF key[128 + 8 - 1][192];
+        struct {
+            BF value[128 + 8 - 1][136];
+            __align__(16) unsigned char packedValue[128 + 8 - 1][128];
+        } v;
+    };
+    BF prob[8][8][136];
+};
+static_assert(sizeof(SwaFP8VerifyCompactStorage) + 1024 <= 77482,
+              "SwaFP8VerifyCompactStorage must fit 3 CTAs/SM on SM100/SM103");
 
 template<bool Pack, int Queries>
 __device__ __forceinline__ void SwaVerifyFP8(const BF *q, const FastllmNaiveDSARow &row,
-        int startRow, int count, const int *lengths, const int *offsets, int first, int end,
+        int startRow, int count, const int (&lengths)[Queries], const int (&offsets)[Queries], int first, int end,
         int prefix, const float *sink, BF *out, int heads, int kvHeads, int blockHead, FastllmMxfp8Activation packed) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12080
     using namespace naive_attention_bulk;
@@ -620,11 +639,11 @@ __device__ __forceinline__ void SwaVerifyFP8(const BF *q, const FastllmNaiveDSAR
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
     for (int i = t; i < loadRows * 12; i += Queries * 64) {
-        const int pos = first + i / 12, col = (i % 12) * 16;
+        const int rowIdx = i / 12, pos = first + rowIdx, col = (i % 12) * 16;
         const int physical = SwaVerifyPhysicalRow(pos, prefix);
         const auto *src = reinterpret_cast<const unsigned char *>(row.key) +
             size_t(pos < end ? physical : 0) * row.keyStride + kvHead * 192 + col;
-        naive_dsa_decode::Copy<true>(&s.key[i / 12][col], src, pos < end);
+        naive_dsa_decode::Copy<true>(&s.key[rowIdx][SwaKeySwizzle(rowIdx, col)], src, pos < end);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
     const BF *srcQ = q + (size_t(startRow + min(query, count - 1)) * heads + head + lane / 4) * 192 +
@@ -637,31 +656,39 @@ __device__ __forceinline__ void SwaVerifyFP8(const BF *q, const FastllmNaiveDSAR
     }
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     for (int i = t; i < loadRows * 12; i += Queries * 64) {
-        auto *dst = reinterpret_cast<uint4 *>(&s.key[i / 12][(i % 12) * 16]);
-        const uint4 raw = dst[0];
-        dst[0] = make_uint4(FastllmNaiveKVRow::ConvertPair(raw.x), FastllmNaiveKVRow::ConvertPair(raw.x >> 16),
-                            FastllmNaiveKVRow::ConvertPair(raw.y), FastllmNaiveKVRow::ConvertPair(raw.y >> 16));
-        dst[1] = make_uint4(FastllmNaiveKVRow::ConvertPair(raw.z), FastllmNaiveKVRow::ConvertPair(raw.z >> 16),
-                            FastllmNaiveKVRow::ConvertPair(raw.w), FastllmNaiveKVRow::ConvertPair(raw.w >> 16));
+        const int rowIdx = i / 12, col = (i % 12) * 16;
+        auto *dst0 = reinterpret_cast<uint4 *>(&s.key[rowIdx][SwaKeySwizzle(rowIdx, col)]);
+        auto *dst1 = reinterpret_cast<uint4 *>(&s.key[rowIdx][SwaKeySwizzle(rowIdx, col + 8)]);
+        const uint4 raw = *dst0;
+        *dst0 = make_uint4(FastllmNaiveKVRow::ConvertPair(raw.x), FastllmNaiveKVRow::ConvertPair(raw.x >> 16),
+                           FastllmNaiveKVRow::ConvertPair(raw.y), FastllmNaiveKVRow::ConvertPair(raw.y >> 16));
+        *dst1 = make_uint4(FastllmNaiveKVRow::ConvertPair(raw.z), FastllmNaiveKVRow::ConvertPair(raw.z >> 16),
+                           FastllmNaiveKVRow::ConvertPair(raw.w), FastllmNaiveKVRow::ConvertPair(raw.w >> 16));
     }
     __syncthreads();
+    int myLen = 0, myOff = 0;
+#pragma unroll
+    for (int r = 0; r < Queries; ++r) {
+        if (r == query) { myLen = lengths[r]; myOff = offsets[r]; }
+    }
     const int mmaRow = (lane & 7) + ((lane >> 3) & 1) * 8, mmaCol = (lane >> 4) * 8;
     if (query < count) {
 #pragma unroll
         for (int tile = 0; tile < 4; ++tile) {
             const int key = (half * 4 + tile) * 16;
-            if (key >= lengths[query]) break;
+            if (key >= myLen) break;
             float dot[4]{};
 #pragma unroll
             for (int k = 0; k < 12; ++k) {
                 uint32_t a[4];
-                ld4(a, &s.key[offsets[query] + key + mmaRow][k * 16 + mmaCol]);
+                const int kr = myOff + key + mmaRow;
+                ld4(a, &s.key[kr][SwaKeySwizzle(kr, k * 16 + mmaCol)]);
                 mma(dot, a, queryFragment[k]);
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int slot = key + lane / 4 + (i / 2) * 8;
-                dot[i] = slot < lengths[query] ? naive_dsa_decode::Round(dot[i]) * rsqrtf(192.f) : -INFINITY;
+                dot[i] = slot < myLen ? naive_dsa_decode::Round(dot[i]) * rsqrtf(192.f) : -INFINITY;
             }
             SwaStoreFragment(&s.prob[query][0][0], 136, key / 16, lane, dot);
         }
@@ -672,22 +699,32 @@ __device__ __forceinline__ void SwaVerifyFP8(const BF *q, const FastllmNaiveDSAR
         *reinterpret_cast<uint4 *>(&s.value[i / 16][col]) =
             FastllmNaiveKVRow(&s.packedValue[i / 16][col], true).Load8();
     }
+    if constexpr (Queries == 4) {
 #pragma unroll
-    for (int r = warp / 8; r < Queries; r += Queries / 4) {
-        if (r < count) NormalizeSwaWindow(&s.prob[r][warp % 8][0], sink, head + warp % 8, lengths[r], lane);
+        for (int r = 0; r < 4; ++r) {
+            if (r < count) NormalizeSwaWindow(&s.prob[r][warp][0], sink, head + warp, lengths[r], lane);
+        }
+    } else {
+        const int halfGroup = warp / 8;
+#pragma unroll
+        for (int k = 0; k < Queries / 2; ++k) {
+            const int r = k * 2 + halfGroup;
+            const int rLen = halfGroup == 0 ? lengths[k * 2] : lengths[k * 2 + 1];
+            if (r < count) NormalizeSwaWindow(&s.prob[r][warp % 8][0], sink, head + warp % 8, rLen, lane);
+        }
     }
     __syncthreads();
     if (query >= count) return;
     float acc[4][4]{};
 #pragma unroll
     for (int k = 0; k < 128; k += 16) {
-        if (k >= lengths[query]) break;
+        if (k >= myLen) break;
         uint32_t b[2];
         ld2(b, &s.prob[query][lane & 7][k + ((lane >> 3) & 1) * 8]);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             uint32_t a[4];
-            ldt4(a, &s.value[offsets[query] + k + (lane & 7) + (lane >> 4) * 8]
+            ldt4(a, &s.value[myOff + k + (lane & 7) + (lane >> 4) * 8]
                              [(half * 4 + j) * 16 + ((lane >> 3) & 1) * 8]);
             mma(acc[j], a, b);
         }
@@ -721,7 +758,7 @@ __device__ __forceinline__ void SwaVerifyFP8(const BF *q, const FastllmNaiveDSAR
 // The large descriptor argument and grid-constant ABI require SM70.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 template <int Queries, bool FP8, bool BlackwellFP8 = false, bool Pack = false>
-__global__ __launch_bounds__(BlackwellFP8 ? Queries * 64 : 256) void SwaVerifyQueries(const BF *q,
+__global__ __launch_bounds__(BlackwellFP8 ? Queries * 64 : 256, (BlackwellFP8 && Queries == 4) ? 3 : (BlackwellFP8 && Queries == 8) ? 2 : 1) void SwaVerifyQueries(const BF *q,
 #if CUDART_VERSION >= 12010
         const __grid_constant__
 #endif
@@ -757,22 +794,46 @@ __global__ __launch_bounds__(BlackwellFP8 ? Queries * 64 : 256) void SwaVerifyQu
     }
     // Inactive/padded or independently changed dynamic lengths need not form
     // one window. Reuse the unchanged single-query implementation in that case.
+    if constexpr (BlackwellFP8) {
+        const bool fast = compatible && prefix >= 0;
+        const int passes = fast ? 1 : group.count;
+        for (int pass = 0; pass < passes; ++pass) {
+            auto activeRow = row;
+            int activeFirst = group.first, activeCount = group.count;
+            int activePrefix = prefix, activeEnd = end, activeFirstKey = 0;
+            int activeLengths[Queries]{}, activeOffsets[Queries]{};
+            if (fast) {
+                activeFirstKey = max(0, prefix + row.verifyOffset + 1 - 128);
+#pragma unroll
+                for (int r = 0; r < Queries; ++r) {
+                    activeLengths[r] = lengths[r];
+                    activeOffsets[r] = max(0, prefix + row.verifyOffset + r + 1 - 128) - activeFirstKey;
+                }
+            } else {
+                if (activeRow.liveKeys) activeRow.liveKeys += pass;
+                activeRow.length += pass; activeRow.verifyOffset += pass;
+                const int len = max(0, activeRow.liveKeys ? *activeRow.liveKeys : activeRow.length);
+                const int keys = min(len, 128);
+                activeFirst = group.first + pass;
+                activeCount = 1;
+                activeLengths[0] = keys;
+                activeOffsets[0] = 0;
+                activeFirstKey = len - keys;
+                activeEnd = len;
+                activePrefix = len - activeRow.verifyOffset - 1;
+            }
+            SwaVerifyFP8<Pack, Queries>(q, activeRow, activeFirst, activeCount, activeLengths, activeOffsets,
+                activeFirstKey, activeEnd, activePrefix, sink, out, heads, kvHeads, blockIdx.y, packed);
+            if (passes > 1) __syncthreads();
+        }
+        return;
+    } else {
     if (!compatible || prefix < 0) {
 #pragma unroll
         for (int r = 0; r < Queries; ++r) if (r < group.count) {
             auto single = row;
             if (single.liveKeys) single.liveKeys += r;
             single.length += r; single.verifyOffset += r;
-            if constexpr (BlackwellFP8 && Queries == 8) {
-                // Independently rebound lengths still use the same captured grid.
-                const int len = max(0, single.liveKeys ? *single.liveKeys : single.length);
-                const int keys = min(len, 128), offset = 0;
-                SwaVerifyFP8<Pack, Queries>(q, single, group.first + r, 1, &keys, &offset,
-                    len - keys, len, len - single.verifyOffset - 1, sink, out, heads, kvHeads,
-                    blockIdx.y, packed);
-                __syncthreads();
-                continue;
-            }
             naive_attention_bulk::DecodeRow<128, true, FP8>(q, single, sink, out,
                 heads, kvHeads, group.first + r, blockIdx.y);
             __syncthreads();
@@ -791,10 +852,6 @@ __global__ __launch_bounds__(BlackwellFP8 ? Queries * 64 : 256) void SwaVerifyQu
 #pragma unroll
     for (int r = 0; r < Queries; ++r)
         offsets[r] = max(0, prefix + row.verifyOffset + r + 1 - 128) - first;
-    if constexpr (BlackwellFP8) {
-        SwaVerifyFP8<Pack, Queries>(q, row, group.first, group.count, lengths, offsets, first, end,
-                     prefix, sink, out, heads, kvHeads, blockIdx.y, packed);
-    } else {
         extern __shared__ __align__(16) char memory[];
         auto &s = *(SwaQueryStorage<Queries> *)memory;
         const int head = blockIdx.y * 8, kh = head / (heads / kvHeads);

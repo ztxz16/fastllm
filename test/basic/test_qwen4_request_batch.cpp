@@ -91,7 +91,7 @@ struct Qwen4GGUFTestAccess {
             auto result = std::make_unique<Data>(FLOAT32, std::vector<int>{batch, rows, columns}, values);
             ToDataType(*result, source.dataType); result->ToDevice(CUDA, std::vector<int>{0}); return result;
         };
-        for (auto type : {FLOAT32, FLOAT16, BFLOAT16}) for (int rows : {2, 6, 17}) {
+        for (auto type : {FLOAT32, FLOAT16, BFLOAT16}) for (int rows : {2, 6, 8, 17}) {
             const int batch = rows == 6 ? 2 : 1, heads = 2, channels = 512, kernel = 4;
             auto qkv = make(FLOAT32, {batch, rows, channels}, .1f);
             auto alpha = make(type, {batch, rows, heads}, .3f), beta = make(type, {batch, rows, heads}, .3f);
@@ -153,7 +153,7 @@ struct Qwen4GGUFTestAccess {
             }
             FastllmCudaGraphExecDestroy(exec); FastllmCudaGraphDestroy(graph);
         }
-        std::cout << "PASS compact recurrent updates: FP32/FP16/BF16, every prefix of 2/6/17 rows, 1/33/65 states, batch 1/2, CUDA graph, independent original recurrence oracle\n";
+        std::cout << "PASS compact recurrent updates: FP32/FP16/BF16, every prefix of 2/6/8/17 rows, 1/33/65 states, batch 1/2, CUDA graph, independent original recurrence oracle\n";
     }
     static void MirrorHandoff() {
         SetCudaGraph(false);
@@ -331,6 +331,54 @@ struct Qwen4GGUFTestAccess {
             Equal(actual,expected,"cross-device embedding rows",0);
         }
         std::cout<<"PASS MTP embedding ownership: 1/3/17 borrowed device tokens, exact rows, unchanged weight allocation\n";
+    }
+    static void VerifyConvPrefixes() {
+        SetDeviceMap({{"cuda:0", 1}}); SetMoeDeviceMap({{"cuda:0", 1}});
+        SetCudaEmbedding(true); SetCudaGraph(false);
+        auto model = Model(false, true);
+        auto &m = *model;
+        GenerationConfig cfg;
+        cfg.top_k = 1; cfg.repeat_penalty = 1; cfg.output_logits = true;
+        auto token = [](int pos) { return float((pos * 7 + 3) % 120 + 2); };
+        using Cache = std::vector<std::pair<Data, Data>>;
+        auto step = [&](Cache &kv, int pos, std::vector<float> *logits = nullptr) {
+            m.Forward(Data(FLOAT32, {1,1}, {token(pos)}), Data(), Data(FLOAT32, {1,1}, {float(pos)}),
+                      kv, cfg, LastTokensManager(), logits);
+        };
+        constexpr int start = 9, rows = 8;
+        std::vector<float> ids(rows), positions(rows);
+        std::vector<int> tokens(rows);
+        for (int i = 0; i < rows; ++i) {
+            tokens[i] = int(token(start + i)); ids[i] = float(tokens[i]); positions[i] = float(start + i);
+        }
+        for (int committed = 1; committed <= rows; ++committed) {
+            Cache actual(2), serial(2);
+            for (auto *kv : {&actual, &serial})
+                for (auto &layer : *kv) layer.first.isKVCache = layer.second.isKVCache = true;
+            for (int pos = 0; pos < start; ++pos) { step(actual, pos); step(serial, pos); }
+            auto &state = m.requestStates.at(&actual.front().first);
+            state.mtpState = std::make_shared<Qwen4ExpModel::MtpRuntimeState>();
+            auto &saved = state.mtpState->targetCheckpoint;
+            auto &capture = state.mtpState->targetCapture;
+            m.CaptureTargetRuntimeCheckpoint(actual, state, saved);
+            capture.runtimeCheckpoint = &saved;
+            Data x(FLOAT32, {1,rows}, ids), pos(FLOAT32, {1,rows}, positions);
+            std::vector<int> predictions;
+            m.ForwardTarget(1, x, Data(), pos, actual, cfg, LastTokensManager(), nullptr, nullptr,
+                            &predictions, nullptr, &capture, false, false, true, &tokens, true);
+            Check(capture.linearConvInputs[0].dataType == FLOAT16, "verifier widened its saved convolution input");
+            m.FinishTargetVerification(x, pos, tokens, committed, actual, state, true);
+            Check(state.mtpState->targetCheckpointPrepared, "next verifier checkpoint was not published");
+            for (int i = 0; i < committed; ++i) step(serial, start + i);
+            Equal(actual[0].first, serial[0].first, "accepted convolution history");
+            Equal(actual[0].second, serial[0].second, "accepted recurrent state");
+            std::vector<float> got, expected;
+            step(actual, start + committed, &got); step(serial, start + committed, &expected);
+            Check(got.size() == 128 && expected.size() == got.size(), "missing continuation logits");
+            Equal(Data(FLOAT32, {128}, got), Data(FLOAT32, {128}, expected), "logits after accepted prefix");
+            m.ClearWarmupCache(actual); m.ClearWarmupCache(serial);
+        }
+        std::cout << "PASS eight-row verifier: convolution history, recurrent state and next logits for 0..7 accepted drafts\n";
     }
     static void ServingReuse() {
         SetCudaGraph(false); SetDeviceMap({{"cuda:0",1}}); SetMoeDeviceMap({{"cuda:0",1}});
@@ -771,6 +819,7 @@ if (argc>1 && (std::string(argv[1])=="--pipeline" || std::string(argv[1])=="--pi
 Qwen4GGUFTestAccess::MirrorHandoff();
 if (argc>1 && std::string(argv[1])=="--mirror-only") return 0;
 Qwen4GGUFTestAccess::LinearUpdatePrefixes();
+Qwen4GGUFTestAccess::VerifyConvPrefixes();
 if (argc>1 && std::string(argv[1])=="--mtp-serving-only") { Qwen4GGUFTestAccess::ServingMtpHandoff(); Qwen4GGUFTestAccess::ServingMtpBatchHandoff(); return 0; }
 if (!(argc>1 && std::string(argv[1])=="--serving-only")) Qwen4GGUFTestAccess::Run(tuned);
 Qwen4GGUFTestAccess::ServingReuse();

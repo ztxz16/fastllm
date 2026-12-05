@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include "models/qwen3_5.h"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "executor.h"
 #include <cmath>
 #include <cstdio>
@@ -135,7 +136,17 @@ struct Fixture : Qwen3_5Model {
         Check(weight["lm_head.weight"].dataType==DataType::BFLOAT16,"target head changed");
         Check(weight["dflash.all_kv.weight"].isFake,"original view ownership changed");
     }
-    void SetShape(int checkpoint, int runtime) { dflashCheckpointBlockSize=checkpoint; dflashRuntimeBlockSize=runtime; }
+    bool FullProposalGraph() const {
+        return FastllmCudaDFlashGraphAttentionSupported(dflashHeads, dflashKvHeads,
+                                                       dflashCheckpointBlockSize, dflashSlidingWindow);
+    }
+    size_t GraphsPerCall() const { return FullProposalGraph() ? 1 : 2 * dflashLayers; }
+    void SetShape(int checkpoint, int runtime) {
+        dflashCheckpointBlockSize = checkpoint;
+        // Only the full proposal captures the active-row mask and selector shape.
+        if (FullProposalGraph() && dflashRuntimeBlockSize != runtime) graphCalls = 0;
+        dflashRuntimeBlockSize = runtime;
+    }
     void CheckRotaryStable(int device) {
         void *pointer=dflashRopeInvFreq.cudaData;
         PrepareDFlashRotary(device);
@@ -158,8 +169,8 @@ struct Fixture : Qwen3_5Model {
         const size_t instantiated = graphTrace.instantiated, launched = graphTrace.launched;
         auto tokens=RunDFlashDraft(device,{device},seed*7%100,config,context);
         Sync();
-        const size_t expectedCaptures = graph && graphCalls == 1 ? 2 * dflashLayers : 0;
-        const size_t expectedLaunches = graph && graphCalls >= 1 ? 2 * dflashLayers : 0;
+        const size_t expectedCaptures = graph && graphCalls == 1 ? GraphsPerCall() : 0;
+        const size_t expectedLaunches = graph && graphCalls >= 1 ? GraphsPerCall() : 0;
         Check(!graphTrace.invalid,"invalid CUDA graph lifecycle");
         Check(graphTrace.instantiated-instantiated==expectedCaptures,
               "draft graph capture count mismatch (unexpected eager fallback or recapture)");
@@ -212,7 +223,7 @@ int main() {
                 const size_t destroyed=graphTrace.destroyed;
                 graphed.ResetServing();eager.ResetServing();
                 Check(!graphTrace.invalid && graphTrace.live.empty(),"reset retained CUDA graph executables");
-                Check(graphTrace.destroyed-destroyed==2,"reset did not destroy prefix and tail graphs");
+                Check(graphTrace.destroyed-destroyed==graphed.GraphsPerCall(),"reset did not destroy draft graphs");
             }
             graphed.ResetServing();eager.ResetServing();
         }

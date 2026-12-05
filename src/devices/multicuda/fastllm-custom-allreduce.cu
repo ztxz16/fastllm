@@ -75,7 +75,7 @@
 namespace {
 
 constexpr int kCustomArMaxRanks = 8;
-constexpr int kCustomArMaxBlocks = 36;
+constexpr int kCustomArMaxBlocks = 144;
 constexpr int kCustomArThreads = 512;
 constexpr int kCustomArPushMaxBlocks = 256;
 constexpr size_t kCustomArPushMaxBytes = 1ULL * 1024ULL * 1024ULL;
@@ -1713,10 +1713,8 @@ void DrainAndReleaseCustomArAllocations(
 }
 
 constexpr size_t CustomArMaxBytes() {
-    // Match vLLM's custom-all-reduce registration envelope. TP=2 always uses
-    // the one-stage direct-read kernel; larger TP groups switch to two-stage
-    // instead of falling back at the old DeepSeek-only limit.
-    return 8ULL * 1024ULL * 1024ULL;
+    // Allow large Layer-0 dense MLP reductions (up to B=512 DP8 -> 32 MiB) in one shot.
+    return 32ULL * 1024ULL * 1024ULL;
 }
 
 bool CustomArUseTwoStage(size_t ranks, size_t bytes) {
@@ -4788,7 +4786,7 @@ bool FastllmCudaPackedVerifySupported(int rows, int ranks) {
 }
 
 // Return the local O projection. The caller owns the TP reduction and residual.
-static bool RunBlackwellProjectedVerifyAttention(const FastllmNaiveVerifyAttentionInput &x) {
+static FastllmVerifyOutput RunBlackwellProjectedVerifyAttention(const FastllmNaiveVerifyAttentionInput &x) {
     const auto &c = x.config;
     const bool tpSwa = !x.replica && x.sliding && c.heads == 8 && c.kvHeads == 1;
     const int width = x.requests.empty() ? 0 : x.requests.front(), rows = x.caches.size();
@@ -4803,7 +4801,7 @@ static bool RunBlackwellProjectedVerifyAttention(const FastllmNaiveVerifyAttenti
             (!tpSwa && c.heads != 64) || c.headDim != 192 || c.valueDim != 128 || c.rotaryDim != 64) return false;
         if (!cache.key || !cache.value || !cache.cache) return false;
         if (x.sliding) {
-            if (c.window != 128 || (!tpSwa && rows > 128)) return false;
+            if (c.window != 128 || (!tpSwa && rows > 512)) return false;
             if (x.requests.size() > 1) bindingStride = x.caches[width].cache == cache.cache + 4 ? 4 : 8;
             for (size_t request = 0; request < x.requests.size(); ++request) {
                 const int start = groups.First(request), count = groups.Size(request);
@@ -4850,10 +4848,10 @@ static bool RunBlackwellProjectedVerifyAttention(const FastllmNaiveVerifyAttenti
         int rank = -1;
         if (!lease.Acquire(state, 8192, fastllm::BFLOAT16, FastllmCudaGetDevice(), true, rank) ||
             !FindOrRegisterCustomArPointers(state, rank, x.normed ? x.normed->cudaData : nullptr, rows * 4096,
-                                             fastllm::BFLOAT16, eligible, peers)) return false;
-    } else if (!eligible) return false;
+                                             fastllm::BFLOAT16, eligible, peers)) return FastllmVerifyOutput::Unsupported;
+    } else if (!eligible) return FastllmVerifyOutput::Unsupported;
     auto packed = projection->Borrow(*x.outputWeight, rows, tpSwa ? *x.query : *x.projectionScratch);
-    if (!tpSwa && !packed.Matches(rows, c.heads * c.valueDim)) return false;
+    if (!tpSwa && !packed.Matches(rows, c.heads * c.valueDim)) return FastllmVerifyOutput::Unsupported;
     if (!projection->TryProject(x.qkvActivation, *x.normed, *x.qkvWeight, *x.qkvBias, *x.qkv, true))
         fastllm::Linear(*x.normed, *x.qkvWeight, *x.qkvBias, *x.qkv);
     bool ready = false;
@@ -4865,18 +4863,41 @@ static bool RunBlackwellProjectedVerifyAttention(const FastllmNaiveVerifyAttenti
         ready = FastllmCudaTryDpDSAVerify(*x.normed, *x.qkv, *x.indexKeyWeight, *x.indexQueryWeight,
             *x.indexWeight, *x.indexNorm, *x.indexBias, *x.sink, *x.positions, *x.live,
             *cache.key, *cache.value, cache.cache, x.capacity, x.theta, x.valueScale,
-            packed, *x.scratch, *x.attention, true, width, x.projectionScratch, x.query, x.indexPool, &x.requests);
+            packed, *x.scratch, *x.attention, true, width, x.projectionScratch, x.query, x.indexPool, &x.requests,
+            false);
 #endif
     if (!ready) {
         if (tpSwa) throw std::runtime_error("Failed to launch admitted TP sliding attention.");
-        return false;
+        return FastllmVerifyOutput::Unsupported;
+    }
+    if (!tpSwa && x.fuseSplitKNorm && projection->projectSplitK4 && x.projectionScratch &&
+        x.projectionScratch->cudaData && x.hidden && x.hidden->cudaData &&
+        x.hidden->dataType == fastllm::BFLOAT16 && x.postNorm && x.postNorm->cudaData &&
+        x.postNorm->dataType == fastllm::FLOAT32 && x.normed &&
+        rows >= 1 && rows <= 32 && x.hidden->Count(0) == size_t(rows) * 4096 &&
+        ((uintptr_t(x.hidden->cudaData) | uintptr_t(x.postNorm->cudaData)) & 15) == 0 &&
+        x.outputWeight->dims == std::vector<int>{4096, 8192}) {
+        const size_t splitBytes = size_t(4) * rows * 4096 * sizeof(float);
+        const size_t usedFront = size_t(packed.pitch) * (packed.width + packed.width / 32) + 4096;
+        if (x.projectionScratch->expansionBytes >= usedFront + splitBytes) {
+            const size_t offset = (x.projectionScratch->expansionBytes - splitBytes) & ~size_t(255);
+            if (offset >= usedFront) {
+                auto *partial = reinterpret_cast<float *>(
+                    static_cast<char *>(x.projectionScratch->cudaData) + offset);
+                if (projection->projectSplitK4(packed, *x.outputWeight, partial)) {
+                    FastllmCudaNaiveReduceSplitKAddDecodeRMSNorm(*x.hidden, partial, 4,
+                        *x.postNorm, x.eps, *x.normed);
+                    return FastllmVerifyOutput::Normalized;
+                }
+            }
+        }
     }
     if (!projection->TryProject(packed, *x.attention, *x.outputWeight, fastllm::Data(), *x.projected, true))
         fastllm::Linear(*x.attention, *x.outputWeight, fastllm::Data(), *x.projected);
-    return true;
+    return FastllmVerifyOutput::Projected;
 }
 
-static bool RunProjectedVerifyAttention(const FastllmNaiveVerifyAttentionInput &x) {
+static FastllmVerifyOutput RunProjectedVerifyAttention(const FastllmNaiveVerifyAttentionInput &x) {
     const int arch = FastllmCudaRuntimeArch();
     if (arch == 100 || arch == 103) return RunBlackwellProjectedVerifyAttention(x);
     const auto &c = x.config;
@@ -4885,39 +4906,39 @@ static bool RunProjectedVerifyAttention(const FastllmNaiveVerifyAttentionInput &
     const bool hopper = FastllmCudaRuntimeArch() == 90;
     if (owners < 1 || rows < 1 || rows > 128 || owners > rows ||
         !std::all_of(x.requests.begin(), x.requests.end(), [](int n) { return n >= 1 && n <= 8; }) ||
-        std::accumulate(x.requests.begin(), x.requests.end(), 0) != rows) return false;
+        std::accumulate(x.requests.begin(), x.requests.end(), 0) != rows) return FastllmVerifyOutput::Unsupported;
     const bool staged = hopper && rows > 16;
     const bool pair = owners == 2;
     if (x.branch || !x.projectionScratch || !x.qkv || (!hopper && (owners != 1 || rows < 2)) ||
-        c.heads != 64 || c.headDim != 192 || c.valueDim != 128 || c.rotaryDim != 64) return false;
+        c.heads != 64 || c.headDim != 192 || c.valueDim != 128 || c.rotaryDim != 64) return FastllmVerifyOutput::Unsupported;
     const auto &cache = x.caches.front();
-    if (!cache.key || !cache.value || !cache.cache) return false;
+    if (!cache.key || !cache.value || !cache.cache) return FastllmVerifyOutput::Unsupported;
     const bool fp8Dsa = hopper && cache.key->dataType == fastllm::FP8_E4M3;
     if (x.sliding) {
-        if (c.kvHeads != 8 || c.window != 128) return false;
+        if (c.kvHeads != 8 || c.window != 128) return FastllmVerifyOutput::Unsupported;
     } else {
 #ifdef FASTLLM_ENABLE_NAIVE_DP_VERIFY
         if (c.kvHeads != 4 || x.indexHeads != 16 || x.indexDim != 128 || x.topK != 2048 ||
             !x.fp8Query || x.fp8IndexerCache || x.capacity <= ((staged || fp8Dsa) ? 2048 : 0) || x.capacity > 65536 ||
-            (FastllmCudaRuntimeArch() != 90 && x.capacity <= 8192)) return false;
+            (FastllmCudaRuntimeArch() != 90 && x.capacity <= 8192)) return FastllmVerifyOutput::Unsupported;
 #else
-        return false;
+        return FastllmVerifyOutput::Unsupported;
 #endif
     }
     const auto *projection = FastllmCudaGetMxfp8ProjectionBackend();
-    if (!projection) return false;
+    if (!projection) return FastllmVerifyOutput::Unsupported;
     const auto *output = projection;
     const bool overlap = !staged;
     if (staged) {
 #ifdef FASTLLM_ENABLE_NAIVE_HOPPER_VERIFY
         output = FastllmCudaSm90SwaOutputProjection();
 #else
-        return false;
+        return FastllmVerifyOutput::Unsupported;
 #endif
     }
     const auto *second = pair ? &x.caches[x.requests.front()] : nullptr;
     auto packed = output->Borrow(*x.outputWeight, rows, *x.projectionScratch);
-    if (!packed.Matches(rows, c.heads * c.valueDim)) return false;
+    if (!packed.Matches(rows, c.heads * c.valueDim)) return FastllmVerifyOutput::Unsupported;
     if (!projection->TryProject(x.qkvActivation, *x.normed, *x.qkvWeight, *x.qkvBias, *x.qkv, overlap))
         fastllm::Linear(*x.normed, *x.qkvWeight, *x.qkvBias, *x.qkv);
     bool ready = false;
@@ -4934,10 +4955,10 @@ static bool RunProjectedVerifyAttention(const FastllmNaiveVerifyAttentionInput &
             *cache.key, *cache.value, cache.cache, x.capacity, x.theta, x.valueScale,
             packed, *x.scratch, *x.attention, projection->projectPdl != nullptr, second, x.requests.front());
 #endif
-    if (!ready) return false;
+    if (!ready) return FastllmVerifyOutput::Unsupported;
     if (!output->TryProject(packed, *x.attention, *x.outputWeight, fastllm::Data(), *x.projected, overlap))
         fastllm::Linear(*x.attention, *x.outputWeight, fastllm::Data(), *x.projected);
-    return true;
+    return FastllmVerifyOutput::Projected;
 }
 
 FastllmVerifyOutput FastllmCudaVerifyAttention(const FastllmNaiveVerifyAttentionInput &x, int device,
@@ -4946,7 +4967,7 @@ FastllmVerifyOutput FastllmCudaVerifyAttention(const FastllmNaiveVerifyAttention
     const auto &cfg = x.config;
     if (x.replica || ((FastllmCudaRuntimeArch() == 100 || FastllmCudaRuntimeArch() == 103) && x.sliding && !x.branch && !x.packedTp && x.requests.size() >= 3 &&
                       cfg.heads == 8 && cfg.kvHeads == 1))
-        return RunProjectedVerifyAttention(x) ? Result::Projected : Result::Unsupported;
+        return RunProjectedVerifyAttention(x);
     const bool verifyShape = cfg.heads == 8 && cfg.kvHeads == 1 && cfg.headDim == 192 &&
                              cfg.valueDim == 128 && cfg.rotaryDim == 64;
     if (!x.sliding && !verifyShape) return Result::Unsupported;

@@ -2,9 +2,10 @@
 #include "fastllm-kernel-benchmark.cuh"
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
 
 namespace fastllm_topk_logits {
-constexpr int Threads = 256, Capacity = FastllmCudaLogitsTopKCapacity, RowTile = 32;
+constexpr int Threads = 256, Capacity = FastllmCudaLogitsTopKCapacity, RowTile = 64;
 using Candidate = FastllmCudaTopKCandidate;
 struct Rows { FastllmCudaTopKRow row[RowTile]; };
 struct Workspace {
@@ -35,6 +36,178 @@ __device__ void StoreCandidate(Candidate *output, FastllmCudaTopKShard *sharded,
     } else {
         if (blocks == 1 && rank == 0 && (nanCount || !isfinite(value.score))) value.token = -1;
         output[(size_t(blockIdx.y) * blocks + blockIdx.x) * Capacity + rank] = value;
+    }
+}
+
+__device__ __forceinline__ uint32_t FloatToDescOrder(float v) {
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t asc = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+    return ~asc;
+}
+__device__ __forceinline__ float DescOrderToFloat(uint32_t desc) {
+    const uint32_t asc = ~desc;
+    const uint32_t bits = (asc & 0x80000000u) ? (asc & 0x7fffffffu) : ~asc;
+    return __uint_as_float(bits);
+}
+
+__global__ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *output, int *nanCounts, FastllmCudaTopKShard *sharded) {
+    using SortMax = cub::BlockRadixSort<float, Threads, 1>;
+    using Sort1 = cub::BlockRadixSort<uint64_t, Threads, 1>;
+    using Sort4 = cub::BlockRadixSort<uint64_t, Threads, 4>;
+    using ReduceInt = cub::BlockReduce<int, Threads>;
+    using ScanInt = cub::BlockScan<int, Threads>;
+    __shared__ union {
+        typename SortMax::TempStorage sortMax;
+        typename Sort1::TempStorage sort1;
+        typename Sort4::TempStorage sort4;
+        typename ReduceInt::TempStorage reduce;
+        typename ScanInt::TempStorage scan;
+    } storage;
+    __shared__ uint64_t sSurv[1024];
+    __shared__ float sTau;
+    __shared__ int sCount;
+    __shared__ int sNanTotal;
+
+    const auto request = rows.row[blockIdx.y];
+    const int blockBase = blockIdx.x * (Threads * 16);
+    float scores[16];
+    int ids[16];
+    int nanCount = 0;
+    float threadMax = -INFINITY;
+    const bool aligned = ((uintptr_t(request.logits + blockBase) & 15) == 0);
+
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int base = blockBase + it * (Threads * 4) + threadIdx.x * 4;
+        if (aligned && base + 4 <= vocab) {
+            const float4 v = *reinterpret_cast<const float4*>(request.logits + base);
+            const float raw[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float val = __fmul_rn(raw[j], request.inverseTemperature);
+                nanCount += isnan(val);
+                const float sc = isnan(val) ? -INFINITY : (val == 0.f ? 0.f : val);
+                scores[it * 4 + j] = sc;
+                ids[it * 4 + j] = base + j;
+                threadMax = fmaxf(threadMax, sc);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int tok = base + j;
+                const float val = tok < vocab ? __fmul_rn(request.logits[tok], request.inverseTemperature) : -INFINITY;
+                nanCount += isnan(val);
+                const float sc = isnan(val) ? -INFINITY : (val == 0.f ? 0.f : val);
+                scores[it * 4 + j] = sc;
+                ids[it * 4 + j] = tok < vocab ? tok : INT_MAX;
+                threadMax = fmaxf(threadMax, sc);
+            }
+        }
+    }
+
+    const int blockNan = ReduceInt(storage.reduce).Sum(nanCount);
+    if (!threadIdx.x) {
+        nanCounts[blockIdx.y * blocks + blockIdx.x] = blockNan;
+        sNanTotal = blockNan;
+        sCount = 0;
+    }
+    __syncthreads();
+
+    // Theorem: the 64th largest of 256 per-thread maxima is <= the true 64th largest element,
+    // and at most 63*16 = 1008 elements can be strictly > tau.
+    float tMaxArr[1] = {threadMax};
+    SortMax(storage.sortMax).SortDescending(tMaxArr);
+    if (threadIdx.x == Capacity - 1) sTau = tMaxArr[0];
+    __syncthreads();
+    const float tau = sTau;
+
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (scores[i] >= tau) {
+            const int pos = atomicAdd(&sCount, 1);
+            if (pos < 1024) {
+                sSurv[pos] = (uint64_t(FloatToDescOrder(scores[i])) << 32) | uint32_t(ids[i]);
+            }
+        }
+    }
+    __syncthreads();
+
+    int total = sCount;
+    if (total > 1024) {
+        // Guaranteed: at most 63*16 = 1008 elements are strictly > tau.
+        if (!threadIdx.x) sCount = 0;
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (scores[i] > tau) {
+                const int pos = atomicAdd(&sCount, 1);
+                if (pos < 1024) {
+                    sSurv[pos] = (uint64_t(FloatToDescOrder(scores[i])) << 32) | uint32_t(ids[i]);
+                }
+            }
+        }
+        __syncthreads();
+        int cur = sCount;
+        const int need = Capacity - cur;
+        if (need > 0) {
+            const uint32_t tauDesc = FloatToDescOrder(tau);
+            int filled = 0;
+            for (int it = 0; it < 4 && filled < need; ++it) {
+                int localEq = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) localEq += (scores[it * 4 + j] == tau);
+                int off = 0, totEq = 0;
+                ScanInt(storage.scan).ExclusiveSum(localEq, off, totEq);
+                __syncthreads();
+                if (localEq > 0 && filled + off < need) {
+                    int w = filled + off;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (scores[it * 4 + j] == tau && w < need) {
+                            sSurv[cur + w] = (uint64_t(tauDesc) << 32) | uint32_t(ids[it * 4 + j]);
+                            ++w;
+                        }
+                    }
+                }
+                filled += totEq;
+            }
+            total = cur + min(filled, need);
+        } else {
+            total = cur;
+        }
+        __syncthreads();
+    }
+
+    const int finalNan = sNanTotal;
+    if (total <= Threads) {
+        uint64_t k1[1] = {threadIdx.x < total ? sSurv[threadIdx.x] : ~0ULL};
+        Sort1(storage.sort1).Sort(k1);
+        if (threadIdx.x < Capacity) {
+            const uint64_t kv = k1[0];
+            const int id = int(uint32_t(kv & 0xffffffffULL));
+            const float sc = (kv == ~0ULL) ? -INFINITY : DescOrderToFloat(uint32_t(kv >> 32));
+            const int tok = (kv == ~0ULL || id == INT_MAX) ? -1 : id;
+            StoreCandidate(output, sharded, blocks, threadIdx.x, {sc, tok}, finalNan);
+        }
+    } else {
+        uint64_t k4[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = threadIdx.x * 4 + i;
+            k4[i] = idx < total ? sSurv[idx] : ~0ULL;
+        }
+        Sort4(storage.sort4).Sort(k4);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int rank = threadIdx.x * 4 + i;
+            if (rank < Capacity) {
+                const uint64_t kv = k4[i];
+                const int id = int(uint32_t(kv & 0xffffffffULL));
+                const float sc = (kv == ~0ULL) ? -INFINITY : DescOrderToFloat(uint32_t(kv >> 32));
+                const int tok = (kv == ~0ULL || id == INT_MAX) ? -1 : id;
+                StoreCandidate(output, sharded, blocks, rank, {sc, tok}, finalNan);
+            }
+        }
     }
 }
 
@@ -113,8 +286,15 @@ bool Run(const Operation &c) {
         Candidate *a = c.workspace.first, *b = c.workspace.second;
         Candidate *out = c.output ? c.output + size_t(begin) * Capacity : nullptr;
         auto *sharded = c.sharded ? c.sharded + begin : nullptr;
-        SelectInput<Items><<<dim3(vocabBlocks,count),Threads,0,c.stream>>>(
-            rows, c.vocab, vocabBlocks, vocabBlocks == 1 ? out : a, c.workspace.nanCounts, sharded);
+        if constexpr (Items == 16) {
+            {
+                SelectInputFast16<<<dim3(vocabBlocks,count),Threads,0,c.stream>>>(
+                    rows, c.vocab, vocabBlocks, vocabBlocks == 1 ? out : a, c.workspace.nanCounts, sharded);
+            }
+        } else {
+            SelectInput<Items><<<dim3(vocabBlocks,count),Threads,0,c.stream>>>(
+                rows, c.vocab, vocabBlocks, vocabBlocks == 1 ? out : a, c.workspace.nanCounts, sharded);
+        }
         int blocks = vocabBlocks;
         while (blocks > 1) {
             const int next = (int64_t(blocks) * Capacity + Tile - 1) / Tile;
@@ -206,7 +386,7 @@ static bool SelectLogitsTopK(const FastllmCudaTopKRow *rows, int batch, int voca
         if (!rows[i].logits || !std::isfinite(rows[i].inverseTemperature) || rows[i].inverseTemperature <= 0.f) return false;
     Operation op{rows,batch,vocab,output,Workspace(workspace,batch,vocab),
         stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread, sharded};
-    int selected = 0;
+    int selected = ((vocab >= 32768 && batch >= 8) ? 2 : ((vocab >= 16384 && batch >= 4) ? 1 : 0));
     if (fastllm::kernels::Enabled()) {
         fastllm::kernels::Signature sig;
         sig.fields={9,FastllmCudaRuntimeArch(),FastllmCudaGetDevice(),batch,vocab,1,Capacity};

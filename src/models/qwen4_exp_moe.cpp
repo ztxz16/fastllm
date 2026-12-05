@@ -7,6 +7,9 @@
 #include "devices/cuda/qwen4-fusion-backend.h"
 #endif
 
+#ifdef USE_CUDA
+bool FastllmCudaFp32HalfMatMulFloat32(const void *input, const void *weight, void *output, int n, int m, int k);
+#endif
 namespace fastllm {
     void Qwen4ExpModel::PrepareMoEExecutionPlans() {
         auto prepare = [&](int layer, const std::string &prefix, std::vector<Data *> &weights,
@@ -68,7 +71,28 @@ namespace fastllm {
         Swiglu(sharedGateUp, sharedHidden);
         Linear(sharedHidden, this->weight[mlp + "shared_expert.down_proj.weight"], Data(),
                sharedResult);
-        Linear(flattened, this->weight[mlp + "shared_expert_gate.weight"], Data(), sharedGate);
+        bool gatedFast = false;
+#ifdef USE_CUDA
+        auto &gateW = this->weight[mlp + "shared_expert_gate.weight"];
+        if (flattened.dataDevice == CUDA && gateW.dataDevice == CUDA &&
+            flattened.dataType == FLOAT32 && gateW.dataType == FLOAT16 &&
+            flattened.dims.size() == 2 && gateW.dims.size() == 2 && gateW.dims[0] == 1 &&
+            flattened.dims[1] == gateW.dims[1] && flattened.dims[0] >= 1 && flattened.dims[0] <= 256 &&
+            flattened.dataDeviceIds.size() == 1 && flattened.dataDeviceIds == gateW.dataDeviceIds &&
+            flattened.dataDeviceIds.front() == FastllmCudaGetDevice()) {
+            sharedGate.dataType = FLOAT32;
+            sharedGate.dataDevice = CUDA;
+            sharedGate.dataDeviceIds = flattened.dataDeviceIds;
+            sharedGate.Resize({flattened.dims[0], 1});
+            sharedGate.Allocate(false);
+            gatedFast = FastllmCudaFp32HalfMatMulFloat32(
+                flattened.cudaData, gateW.cudaData, sharedGate.cudaData,
+                flattened.dims[0], flattened.dims[1], 1);
+        }
+#endif
+        if (!gatedFast) {
+            Linear(flattened, this->weight[mlp + "shared_expert_gate.weight"], Data(), sharedGate);
+        }
         SigmoidMulTo(sharedResult, sharedGate);
     }
     void Qwen4ExpModel::PrepareMoERouting(int layer, const Data &input, MoEPrepared &prepared) {

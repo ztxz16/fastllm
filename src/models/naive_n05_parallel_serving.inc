@@ -20,12 +20,13 @@ std::shared_ptr<NaiveN05FlashModel::TPDecodeState> NaiveN05FlashModel::SelectAtt
     }
     const int peak = *std::max_element(counts.begin(), counts.end());
     int requested = peak * attentionDP;
-    // Leave room on each owner for handoffs arriving during verification. The
-    // continuation replays this collective layout before the next roster is known.
+    // QueueContinuedVerification dynamically resizes when arrivals exceed
+    // originalSlots; match its exact bucket choice so non-arrival rounds stay
+    // on the canonical layout without wasting +4 dummy slots per owner or forcing
+    // resized=true on every continuation.
     if (!serving.preparing && serving.verifyWidth && verifiedResultConsumer && IsPDDecode() &&
         peak >= 16 && !serving.batchBuckets.empty() &&
         requested <= serving.batchBuckets.back()) {
-        requested += std::min(4 * attentionDP, serving.batchBuckets.back() - requested);
         longest += std::min(2 * serving.verifyWidth, max_positions - longest);
     }
     const auto shape = DecodeGraphBatch::Select(requested, serving.batchBuckets);
@@ -35,12 +36,9 @@ std::shared_ptr<NaiveN05FlashModel::TPDecodeState> NaiveN05FlashModel::SelectAtt
     // including the exact dense-to-sparse boundary and mixed-length batches.
     // Ordinary decode starts its sparse graph range at capacity 4096.
     const int minCapacity = !serving.verifyWidth && longest >= 2048 ? std::max(longest, 4096) : longest;
-    const auto found = serving.preparing
-        ? serving.graphs.find({shape.graphRows, serving.prepareCapacity})
-        : serving.graphs.lower_bound({shape.graphRows, minCapacity});
-    if (found == serving.graphs.end() || found->first.first != shape.graphRows || found->second->disabled ||
-        (!serving.preparing && !found->second->captured)) return nullptr;
-    return found->second;
+    auto graph = serving.FindGraph(shape.graphRows, serving.preparing ? serving.prepareCapacity : minCapacity);
+    if (!graph || graph->disabled || (!serving.preparing && !graph->captured)) return nullptr;
+    return graph;
 }
 #endif
 
@@ -357,10 +355,19 @@ bool NaiveN05FlashModel::PrepareAttentionParallelServingDecode(const TargetBatch
             if (graph.capacity > 2048) {
                 buf.decode.indexScores.FakeFrom(storage.indexScores, 0);
                 buf.decode.indexScores.Resize({count * width * graph.capacity});
+                const int tmStride = FastllmNaiveIndexTileMaxStride(graph.capacity);
+                if (storage.indexTileMax.cudaData) {
+                    buf.decode.indexTileMax.FakeFrom(storage.indexTileMax, 0);
+                    buf.decode.indexTileMax.Resize({count * width * tmStride});
+                }
                 for (int row = 0; row < count; ++row) {
                     auto &part = *buf.sequences[row];
                     part.decode.indexScores.FakeFrom(storage.indexScores, (size_t)row * width * graph.capacity * sizeof(int));
                     part.decode.indexScores.Resize({width * graph.capacity});
+                    if (storage.indexTileMax.cudaData) {
+                        part.decode.indexTileMax.FakeFrom(storage.indexTileMax, (size_t)row * width * tmStride * sizeof(int));
+                        part.decode.indexTileMax.Resize({width * tmStride});
+                    }
                 }
             }
         }

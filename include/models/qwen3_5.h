@@ -5,6 +5,7 @@
 #ifndef FASTLLM_QWEN3_5_H
 #define FASTLLM_QWEN3_5_H
 #include "basellm.h"
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "cmath"
 #include "utils/persistent_worker_group.h"
 #include "utils/image_embedding_cache.h"
@@ -23,6 +24,18 @@ namespace fastllm {
     class CudaWorkspace;
     int Qwen35ConfiguredMtpDrafts();
     int Qwen35MtpProfileInterval();
+    struct Qwen35DFlashDeviceProposal;
+    struct DFlashDeviceProposalView {
+        const void *tokensCuda = nullptr;
+        const int *hostTokens = nullptr;
+        const int *hostIds = nullptr;
+        const float *hostProbs = nullptr;
+        void *readyEvent = nullptr;
+        int slots = 0;
+        int topK = 0;
+        bool pending = false;
+    };
+    struct Qwen35DFlashBatchReadback;
     struct Qwen35VisionTPState;
     struct Qwen35DFlashTpMlpWorkspace;
 
@@ -108,7 +121,7 @@ namespace fastllm {
         void Prepare() override; // 在 KV cache 定容前预分配视觉工作区
 
         bool SupportsKvMem() const override { return true; }
-        uint64_t KvMemLayerBytesPerToken(int) const override { return 4ULL * num_key_value_heads * head_dim; }
+        uint64_t KvMemLayerBytesPerToken(int) const override { return 2 * GetDataBytes(kvCacheDataType, num_key_value_heads, head_dim); }
         bool KvMemLayerEligible(int layer) const override;
         void ValidateKvMemModel(const KvMemConfig &config) const override;
         virtual bool CanUseGPUForward() const override;
@@ -162,6 +175,7 @@ namespace fastllm {
     protected:
         bool IsThreadTensorParallelEnabled() const;
 
+        using RankCaches = std::vector<std::vector<std::pair<Data*, Data*>>>;
         std::vector <int> ForwardGPUWithHiddenStates(
                 int batch,
                 const Data &inputIds,
@@ -172,7 +186,7 @@ namespace fastllm {
                 const std::vector <GenerationConfig> &generationConfigs,
                 const LastTokensManager &lastTokens,
                 std::vector <std::vector <float>*> *logits,
-                Data *precomputedHiddenStates);
+                Data *precomputedHiddenStates, RankCaches *preparedCaches = nullptr);
 
         std::vector <int> ForwardV2ThreadTensorParallel(
                 int batch,
@@ -295,11 +309,17 @@ namespace fastllm {
                                     const Data &value, int device) const;
         bool SnapshotMtpPagedCache(const MtpKvCache &cache, Data &key, Data &value) const;
         struct DFlashContext {
+            std::shared_ptr<Qwen35DFlashDeviceProposal> deviceProposal;
+            std::shared_ptr<Qwen35DFlashBatchReadback> batchReadback;
+            int readbackRow = 0;
             int committedTokens = 0;
             std::vector <std::pair <Data, Data> > draftKeyValues;
             std::vector <int> proposalTokens;
             std::vector <int> proposalCandidateIds;
             std::vector <float> proposalCandidateProbs;
+            Data precomputedAllKv;
+            int precomputedRows = 0;
+            bool hasPrecomputedAllKv = false;
         };
         bool mtpWeightsPrepared = false;
         bool mtpSharedWeightsPrepared = false;
@@ -329,10 +349,19 @@ namespace fastllm {
         // recurrent matrix per candidate token. Entries are rank-local and
         // prepared before TP workers run; workers never mutate the map itself.
         struct DFlashLinearReplay {
+            FastllmDFlashRestoreBindings restoreBindings;
             Data input, conv, ba;
-            // Eager verification writes these owned scratch states, then swaps
+            // Verification writes these owned scratch states, then swaps
             // their buffers with the live states. Scratch retains the originals.
             std::vector<Data*> stateOutputs;
+            // Per rank and per live batch slot. The recurrent allocation can
+            // alternate between two owned buffers after a verification.
+            struct Placement {
+                const Data *owner = nullptr;
+                long long uid = 0;
+                void *last = nullptr, *previous = nullptr;
+            };
+            std::vector<std::pair<Placement, Placement>> placements;
             bool statesExchanged = false;
             Data *norm = nullptr, *aLog = nullptr, *dtBias = nullptr;
             int keyHeads = 0, valueHeads = 0;
@@ -342,6 +371,12 @@ namespace fastllm {
         std::vector<std::map<int, std::unique_ptr<DFlashLinearReplay>>> dflashLinearReplay;
         // Verify graphs capture addresses in this scratch storage.
         unsigned long long speculativeLinearStateGeneration = 0;
+        // Rank-local Data objects in model-owned rollback scratch. Physical
+        // buffers may swap after every round, so only cache the objects here.
+        RankCaches rollbackScratchBindings;
+        std::vector<int> rollbackScratchDevices;
+        unsigned long long rollbackBindingGeneration = 0;
+        int rollbackBindingSlots = 0;
         // Single-request verification scratch, serialized by mtpCacheMutex.
         // Paged-cache views are detached on scope exit; only owned GDN storage
         // and fully overwritten prefix snapshots survive between rounds.
@@ -460,6 +495,11 @@ namespace fastllm {
         int dflashConvKernelSize = 0;
         int dflashSelectorRank = 0;
         int dflashSelectorTopK = 0;
+#ifdef USE_CUDA
+        std::mutex dflashProposalMutex;
+        std::vector<std::shared_ptr<Qwen35DFlashDeviceProposal>> dflashProposalSlots;
+        void ReserveDFlashProposalSlots(int device, int count);
+#endif
         int dflashSlidingWindow = 0;
         float dflashRmsNormEps = 1e-6f;
         float dflashRopeTheta = 10000000.0f;
@@ -493,7 +533,7 @@ namespace fastllm {
 #endif
         void PrepareVision();
         void BuildMultimodalTextEmbeddings(const Data &inputIds, Data &hiddenStates);
-        void SplitMultimodalTextEmbeddings(const Data &hiddenStates, int start, int end, Data &chunk);
+        void SplitMultimodalSequenceOnCPU(const Data &hiddenStates, int start, int end, Data &chunk);
         Data BuildFlattenedPositionIds(const std::vector <Data*> &positionIds,
                                       const std::vector <int> &seqLens,
                                       bool all1);
@@ -508,7 +548,7 @@ namespace fastllm {
                                bool isVideo,
                                Data &features,
                                std::vector<std::vector<int>> &gridThwList,
-                               const Data *imageCacheKeys = nullptr);
+                               const Data *imageCacheKeys = nullptr, int cachedImageTokens = 0);
         // Created only when an image request supplies cache keys and caching
         // is enabled. Text-only models never construct a cache pool.
         std::unique_ptr<ImageEmbeddingCache> imageEmbeddingCache;
@@ -523,6 +563,18 @@ namespace fastllm {
                                         const Data &mropePositionDelta,
                                         Data &adjustedPositionIds);
         bool HasMtpWeights() const;
+        void ConfigureDFlash();
+        void AppendDFlashTargetHidden(int device, int tokens, DFlashContext &context,
+                                      std::vector<Data> &features);
+        bool PrepareDFlashPrecomputeScratch(int device, int rows,
+                                            Data &scComb, Data &scProj, Data &scProjBf16,
+                                            Data &scCtx, Data &scHalf, Data &scAllKvFp16,
+                                            Data &outAllKv);
+        bool PrecomputeDFlashTargetAllKv(int device, int rows,
+                                         std::vector<Data> &features,
+                                         Data &scComb, Data &scProj, Data &scProjBf16,
+                                         Data &scCtx, Data &scHalf, Data &scAllKvFp16,
+                                         Data &outAllKv);
         bool HasDFlashWeights() const;
         int DFlashDraftsPerStep() const;
         void PrepareDFlashWeightsForDevice(int device);
@@ -548,17 +600,43 @@ namespace fastllm {
         void PrepareDFlashRotary(int device);
         void AppendDFlashTargetHidden(int device, int tokens,
                                       DFlashContext &context);
+        bool GatherDFlashAcceptedHidden(int device, const std::vector<int> &offsets,
+                const std::vector<int> &lengths, const std::vector<DFlashContext*> &contexts,
+                Data &packet, Data &combined);
+        void AppendDFlashAcceptedBatch(int device, const std::vector<int> &lengths,
+                const std::vector<DFlashContext*> &contexts, Data &packet, Data &combined);
+        bool AppendDFlashPrecomputedBatch(int device, const std::vector<int> &offsets,
+                const std::vector<int> &lengths, const std::vector<DFlashContext*> &contexts,
+                const Data &precomputedAllKv);
+        void FinishDFlashAppend(DFlashContext &context, int tokens);
         std::vector<int> RunDFlashDraft(int device,
                                        const std::vector<int> &devices,
                                        int anchorToken,
                                        const GenerationConfig &generationConfig,
-                                       DFlashContext &context);
+                                       DFlashContext &context, bool allowDeviceProposal = false);
+        DFlashDeviceProposalView GetDFlashDeviceProposalView(const DFlashContext &context) const;
+        void ClearDFlashDeviceProposalPending(DFlashContext &context) const;
+        void MaterializeDFlashDeviceProposal(DFlashContext &context, std::vector<int> &outTokens) const;
+        struct DFlashDraftBatchAsync {
+            bool active = false;
+            int device = -1;
+            int batch = 0;
+            int slots = 0;
+            int topK = 0;
+            const int *pinnedHost = nullptr;
+            void *doneEvent = nullptr;
+            std::vector<DFlashContext*> contexts;
+        };
         std::vector<std::vector<int> > RunDFlashDraftBatch(
                 int device, const std::vector<int> &devices,
                 const std::vector<int> &anchorTokens,
                 const std::vector<const GenerationConfig*> &generationConfigs,
-                const std::vector<DFlashContext*> &contexts);
+                const std::vector<DFlashContext*> &contexts,
+                DFlashDraftBatchAsync *asyncOut = nullptr);
+        std::vector<std::vector<int> > FinishDFlashDraftBatchAsync(DFlashDraftBatchAsync &state);
         bool HasMtpMoeWeights() const;
+        int MtpVerifyGraphRowCapacity() const;
+        bool CanUseNativeMtpVerifyGraph() const;
         bool CanUseQwen35MTPBatchForward(int draftsPerStep) const;
         bool CanUseQwen35DFlashBatchForward(int draftsPerStep) const;
         bool RequiresMtpPrefixSnapshot(const ResponseContext *context) const;
@@ -615,7 +693,7 @@ namespace fastllm {
                 const std::vector <GenerationConfig> &generationConfigs,
                 std::vector <std::vector <int> > &acceptedTokens,
                 std::vector <std::vector <int> > &nextInputTokens,
-                std::vector <int> &keptInputLens);
+                std::vector <int> &keptInputLens, bool allowDeviceProposal = false);
         std::vector <int> Qwen35ForwardMultimodal(
                 ResponseContext *context,
                 const Data &inputIds,

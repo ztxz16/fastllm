@@ -6,7 +6,8 @@ constexpr int Threads = 256, Buckets = 2048;
 // Five mantissa bits per exponent, starting at biased exponent 112.
 // The end buckets also receive values outside this range.
 constexpr int HalfBuckets = Buckets / 2, FirstBin = 112 * 32, BinShift = 18;
-template <int Items> using RadixSort = cub::BlockRadixSort<unsigned, Threads, Items, int, 5>;
+template <int Items, int BlockThreads = Threads>
+using RadixSort = cub::BlockRadixSort<unsigned, BlockThreads, Items, int, 5>;
 // A monotone projection of ordered FP32 bits. Saturation only widens the two
 // end buckets. All selection, ordering and ties use the original 32-bit keys.
 __device__ int Bucket(unsigned key) {
@@ -26,10 +27,10 @@ __device__ uint4 LoadFour(const unsigned *scores, int i, int n, bool aligned) {
                       i + 3 < n ? scores[i + 3] : 0);
 }
 
-template <int Items, class Candidates, class SortStorage>
+template <int Items, int BlockThreads = Threads, class Candidates, class SortStorage>
 __device__ void WriteRun(const Candidates &candidates, int start, int count, int keep, int bits,
                          SortStorage &storage, int *output) {
-    using Sort = RadixSort<Items>;
+    using Sort = RadixSort<Items, BlockThreads>;
     unsigned keys[Items];
     int positions[Items];
 #pragma unroll
@@ -42,7 +43,7 @@ __device__ void WriteRun(const Candidates &candidates, int start, int count, int
         .SortDescendingBlockedToStriped(keys, positions, 0, bits);
 #pragma unroll
     for (int j = 0; j < Items; ++j) {
-        const int i = threadIdx.x + j * Threads;
+        const int i = threadIdx.x + j * BlockThreads;
         if (i < keep) output[i] = positions[j];
     }
 }

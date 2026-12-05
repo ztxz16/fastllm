@@ -26,6 +26,8 @@ struct Operation {
     int hidden, intermediate;
     bool floatInput;
     float limit;
+    const void *addend = nullptr;
+    std::function<void()> beforeReduce = {};
 };
 bool supported();
 int choose(const Operation &op, const std::function<bool()> &reference);

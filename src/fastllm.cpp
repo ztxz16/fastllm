@@ -5,6 +5,9 @@
 #include "utils.h"
 
 #include "fastllm.h"
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+#include "devices/cuda/linear/packed-half-weights.h"
+#endif
 #include "utils/inference_trace.h"
 #include "exl3.h"
 #include "kvmem.h"
@@ -1207,6 +1210,8 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
+        if (isModelWeight && dataType == FLOAT16 && cudaData && !isFake && !cudaDataBorrowed)
+            FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
 #endif
@@ -1216,25 +1221,30 @@ namespace fastllm {
         }
 #ifdef USE_CUDA
         if (this->cudaNativeNvfp4Layout) FastllmCudaRestoreNativeNvfp4(*this);
-        // A clone belongs to the source device. The executor may currently
-        // point at another pipeline stage while saving an MTP checkpoint.
-        const int callerDevice = FastllmCudaGetDevice();
-        struct RestoreCopyDevice {
-            int device;
-            ~RestoreCopyDevice() { FastllmCudaSetDevice(device); }
-        } restoreDevice{callerDevice};
-        if (ori.dataDevice == DataDevice::CUDA) {
-            int sourceDevice = ori.dataDeviceIds.empty() ? callerDevice : ori.dataDeviceIds[0];
-            if (ori.cudaData != nullptr && !FastllmCudaGraphIsCapturingFast()) {
-                const int actualDevice = GetPointerDeviceId(ori.cudaData);
-                if (actualDevice >= 0) sourceDevice = actualDevice;
-            }
-            FastllmCudaSetDevice(sourceDevice);
-            this->ToDevice(DataDevice::CUDA, {sourceDevice}, false);
-            this->dataDeviceIds = {sourceDevice};
-        } else {
-            this->ToDevice(ori.dataDevice);
+        if (this->dataDevice == DataDevice::CPU && ori.dataDevice == DataDevice::CPU &&
+            this->cudaData == nullptr && !this->multiDeviceData) {
             this->dataDeviceIds = ori.dataDeviceIds;
+        } else {
+            // A clone belongs to the source device. The executor may currently
+            // point at another pipeline stage while saving an MTP checkpoint.
+            const int callerDevice = FastllmCudaGetDevice();
+            struct RestoreCopyDevice {
+                int device;
+                ~RestoreCopyDevice() { FastllmCudaSetDevice(device); }
+            } restoreDevice{callerDevice};
+            if (ori.dataDevice == DataDevice::CUDA) {
+                int sourceDevice = ori.dataDeviceIds.empty() ? callerDevice : ori.dataDeviceIds[0];
+                if (ori.cudaData != nullptr && !FastllmCudaGraphIsCapturingFast()) {
+                    const int actualDevice = GetPointerDeviceId(ori.cudaData);
+                    if (actualDevice >= 0) sourceDevice = actualDevice;
+                }
+                FastllmCudaSetDevice(sourceDevice);
+                this->ToDevice(DataDevice::CUDA, {sourceDevice}, false);
+                this->dataDeviceIds = {sourceDevice};
+            } else {
+                this->ToDevice(ori.dataDevice);
+                this->dataDeviceIds = ori.dataDeviceIds;
+            }
         }
 #else
         this->ToDevice(ori.dataDevice);
@@ -2394,6 +2404,8 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
+        if (isModelWeight && dataType == FLOAT16 && cudaData && !isFake && !cudaDataBorrowed)
+            FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
 #endif
@@ -2620,6 +2632,8 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
+        if (isModelWeight && dataType == FLOAT16 && cudaData && !isFake && !cudaDataBorrowed)
+            FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
 #endif
@@ -2997,6 +3011,8 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
+        if (isModelWeight && dataType == FLOAT16 && cudaData && !isFake && !cudaDataBorrowed)
+            FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
 #endif

@@ -30,8 +30,10 @@ namespace fastllm {
             Data normalized, projection;
             Data *storage = nullptr;
 #ifdef USE_CUDA
-            if (qwen4IndependentDecode && blockOutput && inject && !input.dims.empty() && input.dims.back() > 0 &&
-                qwen4::UseHyperProjectionStorage(input, down, *inject, input.Count(0) / input.dims.back())) {
+            const uint64_t hcInputRows = (!input.dims.empty() && input.dims.back() > 0)
+                ? (input.Count(0) / input.dims.back()) : 0;
+            if (blockOutput && inject && qwen4::UseHyperProjectionStorage(
+                    input, down, *inject, hcInputRows, qwen4IndependentDecode)) {
                 storage = &projection;
             }
 #endif
@@ -116,7 +118,10 @@ namespace fastllm {
             GroupedRMSNorm(*prefillResidual, affine, normalized);
         }
 #endif
-        if ((!qwen4MtpDecodeEquivalentTarget || qwen4IndependentDecode) &&
+        const uint64_t hcRows = !normalized.dims.empty() && normalized.dims.back() > 0
+            ? normalized.Count(0) / normalized.dims.back() : 0;
+        if ((!qwen4MtpDecodeEquivalentTarget || qwen4IndependentDecode ||
+             (hcRows >= 1 && hcRows <= 64 && qwen4::SupportsSingleProjectedMix(upWeight, hcCount))) &&
             qwen4::TryProjectedMix(normalized, lowRank, upWeight, hcCount, mixedInput)) return;
 #endif
         Linear(lowRank, upWeight, Data(), inputMix);

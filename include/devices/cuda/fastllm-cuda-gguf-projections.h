@@ -17,6 +17,10 @@ void FastllmCudaProjectQ8_0(const float *input, const void *weight, float *outpu
 bool FastllmCudaTryQ8ProjectionForBF16(const float *input, const void *weight, float *output,
                                       void *scratch, int rows, int columns, int outputs);
 
+// Compute FP16-rounded verification logits directly into the FP32 sampling buffer.
+bool FastllmCudaTryGGUFRoundedLogits(const fastllm::Data &input, const fastllm::Data &weight,
+                                    const fastllm::Data &bias, fastllm::Data &output);
+
 // Resident, bias-free FP16/BF16 projections of the same input.
 // Any number of projections >= 2 may share the call-local Q8 workspace.
 // Compatible same-format Q5/Q6/Q8/IQ4_NL jobs also share one MMVQ launch

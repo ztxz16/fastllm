@@ -43,11 +43,18 @@ class RdmaConnection {
     virtual ~RdmaConnection() = default;
     virtual void Send(const Socket &, const std::vector<Buffer> &payloads,
                       const std::vector<size_t> &spanSizes, BufferPool &windows, Deadline) = 0;
-    virtual void Receive(const Socket &, const std::vector<Buffer> &, Deadline) = 0;
+    virtual void Receive(const Socket &, const std::vector<Buffer> &, Deadline,
+                         const std::function<std::shared_ptr<void>(uint64_t)> &acquireDevice = {}) = 0;
     // Only after payload ACK and all writes are complete; errors tear down QPs.
     virtual void Complete() = 0;
 };
-std::unique_ptr<RdmaConnection> ConnectRdma(const Socket &, const Options &, Deadline);
+enum class RdmaWire { Classic, Mesh };
+// Only a recognized peer preamble can request a new connection. No payload has been sent.
+struct RdmaWireMismatch : std::runtime_error {
+    explicit RdmaWireMismatch(RdmaWire wire) : std::runtime_error("FastKV: RDMA wire format changed"), wire(wire) {}
+    RdmaWire wire;
+};
+std::unique_ptr<RdmaConnection> ConnectRdma(const Socket &, const Options &, Deadline, bool server, RdmaWire);
 bool RdmaAvailable();
 void Require(bool condition, const char *message);
 size_t CheckedAdd(size_t a, size_t b);

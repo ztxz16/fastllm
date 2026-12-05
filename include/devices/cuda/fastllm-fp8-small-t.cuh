@@ -6,11 +6,12 @@
 #include <cuda_fp8.h>
 #include <map>
 #include <stdint.h>
+#include "fastllm-fp8-staged-mma.cuh"
 namespace fastllm {
 namespace fp8small {
 // Check the selected specialization, including 512-thread variants, instead of
 // assuming support from a different kernel or a device architecture whitelist.
-template <auto Function, int Threads> inline bool KernelAvailable(int device) {
+template <auto Function, int Threads, int MinArch = 0> inline bool KernelAvailable(int device) {
     static thread_local std::map<int, bool> available;
     auto found = available.find(device);
     if (found == available.end()) {
@@ -19,14 +20,13 @@ template <auto Function, int Threads> inline bool KernelAvailable(int device) {
         if (status != cudaSuccess)
             cudaGetLastError();
         found = available.emplace(device, status == cudaSuccess &&
-                                  attributes.maxThreadsPerBlock >= Threads).first;
+                                  attributes.maxThreadsPerBlock >= Threads && attributes.ptxVersion >= MinArch).first;
     }
     return found->second;
 }
 
-// The wider reduction tile was measured for long-K, wide-output M=8
-// matrices on SM120. Cache the architecture query per device.
-inline bool UseWideMma16(int device) {
+// Cache the architecture query used to select the small MMA specialization.
+inline bool IsSm120(int device) {
     static thread_local std::map<int, bool> supported;
     auto found = supported.find(device);
     if (found == supported.end()) {
@@ -219,7 +219,8 @@ __global__ __launch_bounds__(Warps * 32, 2) void MmaKernel(const T *__restrict__
     const int tokenBase = Tiled ? int(blockIdx.y) * Tokens : 0;
     x += size_t(tokenBase) * K;
     y += size_t(tokenBase) * N;
-    float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    constexpr int fragments = (Tokens + 7) / 8;
+    float accum[fragments][4] = {};
     for (int base = warp * 64; base < K; base += Warps * 64) {
         uint4 a = {};
         uint4 b = {};
@@ -258,48 +259,56 @@ __global__ __launch_bounds__(Warps * 32, 2) void MmaKernel(const T *__restrict__
                 }
 #endif
             }
-            uint32_t v0 = 0, v1 = 0;
-            if (group < Tokens && (!Tiled || tokenBase + group < totalRows)) {
-                v0 = __ldg(
-                    reinterpret_cast<const uint32_t *>(x + size_t(group) * K + base + step * 16 + part * 2));
-                v1 = __ldg(reinterpret_cast<const uint32_t *>(x + size_t(group) * K + base + step * 16 +
-                                                              part * 2 + 8));
-            }
+            // Both token fragments use the same decoded weight registers.
+#pragma unroll
+            for (int f = 0; f < fragments; ++f) {
+                const int token = f * 8 + group;
+                uint32_t v0 = 0, v1 = 0;
+                if (token < Tokens && (!Tiled || tokenBase + token < totalRows)) {
+                    v0 = __ldg(
+                        reinterpret_cast<const uint32_t *>(x + size_t(token) * K + base + step * 16 + part * 2));
+                    v1 = __ldg(reinterpret_cast<const uint32_t *>(x + size_t(token) * K + base + step * 16 +
+                                                                  part * 2 + 8));
+                }
 #if __CUDA_ARCH__ == 750
-            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
-                         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-                         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-                         : "r"(av[0]), "r"(av[1]), "r"(v0));
-            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
-                         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-                         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-                         : "r"(av[2]), "r"(av[3]), "r"(v1));
+                asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                             : "+f"(accum[f][0]), "+f"(accum[f][1]), "+f"(accum[f][2]), "+f"(accum[f][3])
+                             : "r"(av[0]), "r"(av[1]), "r"(v0));
+                asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                             : "+f"(accum[f][0]), "+f"(accum[f][1]), "+f"(accum[f][2]), "+f"(accum[f][3])
+                             : "r"(av[2]), "r"(av[3]), "r"(v1));
 #else
-            if constexpr (__is_same(T, half))
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                             : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-                             : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(v0), "r"(v1));
-            else
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                             : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-                             : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(v0), "r"(v1));
+                if constexpr (__is_same(T, half))
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(accum[f][0]), "+f"(accum[f][1]), "+f"(accum[f][2]), "+f"(accum[f][3])
+                                 : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(v0), "r"(v1));
+                else
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(accum[f][0]), "+f"(accum[f][1]), "+f"(accum[f][2]), "+f"(accum[f][3])
+                                 : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(v0), "r"(v1));
 #endif
+            }
         }
     }
-    __shared__ float partial[Warps][128];
-    partial[warp][group * 8 + part * 2] = d0;
-    partial[warp][group * 8 + part * 2 + 1] = d1;
-    partial[warp][(group + 8) * 8 + part * 2] = d2;
-    partial[warp][(group + 8) * 8 + part * 2 + 1] = d3;
+    __shared__ float partial[Warps][fragments][128];
+#pragma unroll
+    for (int f = 0; f < fragments; ++f) {
+        partial[warp][f][group * 8 + part * 2] = accum[f][0];
+        partial[warp][f][group * 8 + part * 2 + 1] = accum[f][1];
+        partial[warp][f][(group + 8) * 8 + part * 2] = accum[f][2];
+        partial[warp][f][(group + 8) * 8 + part * 2 + 1] = accum[f][3];
+    }
     __syncthreads();
     for (int i = threadIdx.x; i < 16 * Tokens; i += Warps * 32) {
         int r = i % 16, t = i / 16;
         float v = 0;
 #pragma unroll
         for (int widx = 0; widx < Warps; ++widx)
-            v += partial[widx][r * 8 + t];
+            v += partial[widx][t / 8][r * 8 + t % 8];
         int n = blockIdx.x * 16 + r;
         if (n < N && (!Tiled || tokenBase + t < totalRows)) {
             T p = T(v * scales[n] + (bias ? float(bias[n]) : 0.f));
@@ -310,7 +319,8 @@ __global__ __launch_bounds__(Warps * 32, 2) void MmaKernel(const T *__restrict__
         }
     }
 #else
-    SimtBody<T, Tokens, Warps, 16 / Warps, 8, Add, BiasT>(x, w, scales, bias, y, K, N);
+    if constexpr (!Tiled)
+        SimtBody<T, Tokens, Warps, 16 / Warps, 8, Add, BiasT>(x, w, scales, bias, y, K, N);
 #endif
 }
 
@@ -360,7 +370,7 @@ inline bool Launch(const T *x, const uint8_t *w, const float *scales, const Bias
         if (N < 16384 || Tokens == 8) {
             if ((N > 8192 && N < 16384) || (N <= 8192 && Tokens == 8) ||
                 (Tokens == 8 && N >= 16384 && N <= 65536 && K >= 4096 && K <= 32768 &&
-                 UseWideMma16(device)))
+                 IsSm120(device)))
                 FASTLLM_FP8_SMALL_LAUNCH((N + 15) / 16, 512, MmaKernel<T, Tokens, 16, Add, BiasT>);
             else
                 FASTLLM_FP8_SMALL_LAUNCH((N + 15) / 16, 256, MmaKernel<T, Tokens, 8, Add, BiasT>);
@@ -391,6 +401,37 @@ inline bool Launch(const T *x, const uint8_t *w, const float *scales, const Bias
     }
 #undef FASTLLM_FP8_SMALL_LAUNCH
 }
+// A tile owns one or two eight-token fragments and sixteen output channels. The last tile masks
+// both reads and writes so ragged batches do not require padding or scratch.
+template <int Warps, class T, bool Add, class BiasT, bool CheckOnly, int Tokens = 8>
+inline bool LaunchTiled(const T *x, const uint8_t *w, const float *scales, const BiasT *bias, T *y,
+                        int K, int N, int tokens, cudaStream_t stream, int device) {
+    // Only an MMA image implements token tiling. Older PTX can also JIT on a newer GPU.
+#ifdef CUDA_NO_TENSOR_CORE
+    constexpr int minMmaArch = 80;
+#else
+    constexpr int minMmaArch = 75;
+#endif
+    if (!KernelAvailable<MmaKernel<T, Tokens, Warps, Add, BiasT, true>, Warps * 32, minMmaArch>(device))
+        return false;
+    if constexpr (!CheckOnly) {
+        MmaKernel<T, Tokens, Warps, Add, BiasT, true>
+            <<<dim3((N + 15) / 16, (tokens + Tokens - 1) / Tokens), Warps * 32, 0, stream>>>(x, w, scales, bias, y, K, N, tokens);
+    }
+    return true;
+}
+template <int Fragments, int Warps, bool CheckOnly, bool Add, class BiasT>
+inline bool LaunchStaged(const half *x, const uint8_t *w, const float *scales, const BiasT *bias,
+                         half *y, int k, int n, int tokens, cudaStream_t stream, int device) {
+    if (!KernelAvailable<StagedMma16<BiasT, Add, Fragments, Warps>, Warps * 32, 120>(device)) return false;
+    if constexpr (!CheckOnly) {
+        constexpr int tileRows = 8 * Fragments;
+        StagedMma16<BiasT, Add, Fragments, Warps>
+            <<<dim3((n + 15) / 16, (tokens + tileRows - 1) / tileRows), Warps * 32, 0, stream>>>(
+                x, w, scales, bias, y, k, n, tokens);
+    }
+    return true;
+}
 template <class T, bool Add = false, class BiasT = T, bool CheckOnly = false>
 inline bool Dispatch(const T *x, const uint8_t *w, const float *scales, const BiasT *bias, T *y, int K, int N,
                      int tokens, cudaStream_t stream, int device = -1) {
@@ -398,16 +439,26 @@ inline bool Dispatch(const T *x, const uint8_t *w, const float *scales, const Bi
     // Keep larger batches on the existing GEMM path. Tile the remaining
     // small batches uniformly; the last token tile is guarded in the kernel.
     if constexpr (__is_same(T, half)) {
-        if (tokens > 8 && tokens <= 32 && UseSm75Mma(device)) {
-            constexpr int Warps = 16;
-            if constexpr (CheckOnly)
-                return KernelAvailable<MmaKernel<T, 8, Warps, Add, BiasT, true>, Warps * 32>(device);
-            else {
-                MmaKernel<T, 8, Warps, Add, BiasT, true>
-                    <<<dim3((N + 15) / 16, (tokens + 7) / 8), Warps * 32, 0, stream>>>(
-                        x, w, scales, bias, y, K, N, tokens);
-                return true;
+        if (tokens > 8 && tokens <= 32) {
+            if (IsSm120(device)) {
+                // Staging pays for large projections and long reductions with
+                // residual output. Smaller weights fit the register path better.
+                const bool stageWeights = Add ? (N >= 4096 && (tokens > 16 ? K >= 4096 : K >= 16384 && K / 2 >= N))
+                                              : (N >= 8192 && K >= 4096);
+                if (stageWeights && K % 16 == 0 &&
+                    (CheckOnly || ((uintptr_t(x) | uintptr_t(w)) & 15u) == 0)) {
+                    const bool staged = tokens <= 16
+                        ? LaunchStaged<2, 8, CheckOnly, Add>(x, w, scales, bias, y, K, N, tokens, stream, device)
+                        : tokens <= 24
+                            ? LaunchStaged<3, 4, CheckOnly, Add>(x, w, scales, bias, y, K, N, tokens, stream, device)
+                            : LaunchStaged<4, 4, CheckOnly, Add>(x, w, scales, bias, y, K, N, tokens, stream, device);
+                    if (staged) return true;
+                }
+                return LaunchTiled<8, T, Add, BiasT, CheckOnly, 16>(x, w, scales, bias, y, K, N, tokens, stream, device);
+            } else if (!UseSm75Mma(device)) {
+                return false;
             }
+            return LaunchTiled<16, T, Add, BiasT, CheckOnly>(x, w, scales, bias, y, K, N, tokens, stream, device);
         }
     }
 #define FASTLLM_FP8_SMALL_CASE(M)                                                                            \

@@ -77,7 +77,32 @@ void NaiveN05FlashModel::OnResponseContextCreated(ResponseContext *context) {
     int group = context->pdPrefillGroup, best = 0;
     // A warm request changes the TP metadata generation both at creation
     // and at restore. Placement must take one turn per anonymous request.
-    const int preferred = attentionDP > 1 ? AllocatePrefillGroup(group) : 0;
+    const int rrPreferred = attentionDP > 1 ? AllocatePrefillGroup(group) : 0;
+    std::vector<DPGroupLoad> groupLoad;
+    const int64_t reqTokens = std::max<int64_t>(1, context->currentTokens.size());
+    int preferred = rrPreferred;
+    if (attentionDP > 1 && !IsPDDecode() && context->pdPrefillGroup < 0) {
+        {
+            std::lock_guard<std::mutex> guard(tpRequestMutex);
+            groupLoad = dpGroupLoads;
+        }
+        groupLoad.resize(attentionDP);
+        int64_t totalCounts = 0, totalTokens = 0;
+        for (const auto &load : groupLoad) {
+            totalCounts += load.requests;
+            totalTokens += load.tokens;
+        }
+        // Among ranks with equally many requests, pair long prompts with lighter ranks.
+        const bool preferLight = totalCounts == 0 || reqTokens * totalCounts >= totalTokens;
+        for (int off = 1; off < attentionDP; ++off) {
+            const int g = (rrPreferred + off) % attentionDP;
+            const bool betterTokens = preferLight ? groupLoad[g].tokens < groupLoad[preferred].tokens
+                                                  : groupLoad[g].tokens > groupLoad[preferred].tokens;
+            if (groupLoad[g].requests < groupLoad[preferred].requests ||
+                (groupLoad[g].requests == groupLoad[preferred].requests && betterTokens))
+                preferred = g;
+        }
+    }
     if (saveHistoryChat && context->multimodalInput.empty()) {
         std::lock_guard<std::mutex> guard(historyMutex);
         PrefillPrefixPreview *preview = nullptr;
@@ -91,7 +116,14 @@ void NaiveN05FlashModel::OnResponseContextCreated(ResponseContext *context) {
                 candidate = (owner - tpDevices.begin()) / AttentionTPSize();
                 if (context->pdPrefillGroup >= 0 && candidate != context->pdPrefillGroup) continue;
             }
-            if (entry->length == best && candidate != preferred) continue;
+            if (entry->length == best) {
+                if (!groupLoad.empty() && group >= 0) {
+                    if (groupLoad[candidate].requests > groupLoad[group].requests) continue;
+                    if (groupLoad[candidate].requests == groupLoad[group].requests && candidate != preferred) continue;
+                } else if (candidate != preferred) {
+                    continue;
+                }
+            }
             if (!preview) {
                 if (!context->prefillPreview) context->prefillPreview = std::make_unique<PrefillPrefixPreview>();
                 preview = context->prefillPreview.get();
@@ -104,12 +136,13 @@ void NaiveN05FlashModel::OnResponseContextCreated(ResponseContext *context) {
             group = candidate; best = entry->length; queuedPrefix = entry;
         }
     }
+    const int chosenGroup = group >= 0 ? group : preferred;
     if (attentionDP > 1) {
         std::vector<std::pair<Data *, Data *>> roots;
         for (auto &layer : context->pastKeyValues) roots.emplace_back(&layer.first, &layer.second);
-        // Keep continuations on their longest resident prefix; ties prefer RR.
+        // Keep continuations on their longest resident prefix; ties prefer least-loaded / RR.
         if (!roots.front().first->multiDeviceData)
-            InitAttentionParallelCache(roots, group >= 0 ? group : preferred);
+            InitAttentionParallelCache(roots, chosenGroup);
         else if (queuedPrefix && queuedPrefix->ownerDevice != roots.front().first->dataDeviceIds.front())
             queuedPrefix.reset();
     }
@@ -117,6 +150,25 @@ void NaiveN05FlashModel::OnResponseContextCreated(ResponseContext *context) {
         std::lock_guard<std::mutex> guard(tpRequestMutex);
         const auto *key = &context->pastKeyValues.front().first;
         tpRequestIds[key] = tpSamplingRequestIds[key] = ++tpNextRequestId;
+        if (attentionDP > 1 && !IsPDDecode()) {
+            dpGroupLoads.resize(attentionDP);
+            int actualGroup = chosenGroup;
+            if (!key->dataDeviceIds.empty()) {
+                auto it = std::find(tpDevices.begin(), tpDevices.end(), key->dataDeviceIds.front());
+                if (it != tpDevices.end()) actualGroup = int(it - tpDevices.begin()) / AttentionTPSize();
+            }
+            if (actualGroup >= 0 && actualGroup < attentionDP) {
+                auto [it, inserted] = dpAssignments.try_emplace(key, DPAssignment{actualGroup, reqTokens});
+                if (!inserted) {
+                    const auto &old = it->second;
+                    --dpGroupLoads[old.group].requests;
+                    dpGroupLoads[old.group].tokens -= old.tokens;
+                    it->second = {actualGroup, reqTokens};
+                }
+                ++dpGroupLoads[actualGroup].requests;
+                dpGroupLoads[actualGroup].tokens += reqTokens;
+            }
+        }
     }
     std::lock_guard<std::mutex> guard(historyMutex);
     // Register ownership without touching CUDA. Batched prefill initializes
@@ -151,6 +203,15 @@ void NaiveN05FlashModel::OnResponseContextRemoved(ResponseContext *context) {
         std::lock_guard<std::mutex> guard(tpRequestMutex);
         tpRequestIds.erase(key);
         tpSamplingRequestIds.erase(key);
+        if (key) {
+            auto it = dpAssignments.find(key);
+            if (it != dpAssignments.end()) {
+                const auto &assignment = it->second;
+                --dpGroupLoads[assignment.group].requests;
+                dpGroupLoads[assignment.group].tokens -= assignment.tokens;
+                dpAssignments.erase(it);
+            }
+        }
     }
     // A tentative prefix can be returned to the queue before its first forward.
     // Release its local SWA allocation and admission grant together.

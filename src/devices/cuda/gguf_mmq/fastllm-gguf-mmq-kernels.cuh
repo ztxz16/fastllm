@@ -8,7 +8,6 @@ namespace fastllm_gguf_mmq {
 #include "mmq.cuh"
 // Defined only in the IQ1 instantiation unit; other types discard the call.
 static void ensure_iq1s_grid(cudaStream_t stream);
-constexpr int kBlackwellDirectTileThreshold = 1000;
 
 template <ggml_type type, int mmq_x, int nwarps, bool need_check>
 static __global__ void mul_mat_q_xy(
@@ -63,9 +62,7 @@ static void launch_mul_mat_q_to_output(
     // saves one partial-tile reduction and is ~33 us faster per Q6_K head
     // projection.  Narrower matrices still need stream-K to fill all SMs.
     if constexpr (mmq_x == 8) {
-        if (cc >= 1200 &&
-            output_tiles.x * output_tiles.y >=
-                kBlackwellDirectTileThreshold) {
+        if (blackwell_direct_tiles(cc, int64_t(output_tiles.x) * output_tiles.y)) {
             if (args.ne01 % mmq_y == 0) {
                 constexpr bool need_check = false;
                 mul_mat_q_xy<

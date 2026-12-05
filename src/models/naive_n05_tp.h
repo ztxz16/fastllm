@@ -1,4 +1,5 @@
 #pragma once
+#include <tuple>
 #include "models/naive_n05_flash.h"
 #include "utils/decode_graph.h"
 #include "utils/cuda_decode_sampling.h"
@@ -19,7 +20,7 @@ struct NaiveN05FlashModel::TargetWorkspace {
     Data denseGate, denseUp, denseDown;
     const Data *samplingLogits = nullptr; // Serving-owned, fixed maximum shape.
     int samplingOffset = 0;
-    bool directSamplingLogits = false;
+    bool directSamplingLogits = false, replicatedLmHead = false;
     std::map<int, Data> features;
     FastllmNaiveDecodeScratch decode;
     const void *const *cacheTable = nullptr;
@@ -35,7 +36,7 @@ struct NaiveN05FlashModel::TargetWorkspace {
                 &positions, &indexContextGather, &indexContextFull, &indexContextExchange,
                 &last, &logits, &logitsBf16, &inputIds, &liveKeys, &sparseQuery, &sparseAttention,
                 &denseGate, &denseUp, &denseDown, &decode.indexQuery,
-                &decode.indexScale, &decode.indexScores, &decode.topk, &decode.attentionScores,
+                &decode.indexScale, &decode.indexScores, &decode.indexTileMax, &decode.topk, &decode.attentionScores,
                 &decode.attentionPartial, &decode.attentionCompletion, &decode.dsaFrontReady, &decode.dsaFused, &decode.dsaLayer,
                 &decode.windowKey, &decode.windowValue})
             out.push_back(p->isFake ? nullptr : p->cudaData);
@@ -51,7 +52,7 @@ struct NaiveN05FlashModel::TPDecodeState {
     struct Storage {
         // All pre-captured shapes share these allocations. Inputs and the KV
         // table keep their maximum-batch strides even for smaller graphs.
-        Data inputStorage, cacheTable, cacheMaps, indexScores, indexExchange;
+        Data inputStorage, cacheTable, cacheMaps, indexScores, indexTileMax, indexExchange;
         Data decodeTokenRows[2];
         void *gatherReady = nullptr, *pinnedInput = nullptr;
         std::map<int, void *> commitGraphs;
@@ -78,7 +79,7 @@ struct NaiveN05FlashModel::TPDecodeState {
         uint64_t bindingGeneration = 0;
         std::vector<void *> Pointers() const {
             std::vector<void *> out;
-            for (const Data *p : {&inputStorage, &cacheTable, &cacheMaps, &indexScores,
+            for (const Data *p : {&inputStorage, &cacheTable, &cacheMaps, &indexScores, &indexTileMax,
                     &indexExchange, &logitsPartial, &logitsCandidates}) out.push_back(p->isFake ? nullptr : p->cudaData);
             for (const auto &feature : features) out.push_back(feature.second.cudaData);
             buffers.Pointers(out);
@@ -96,7 +97,7 @@ struct NaiveN05FlashModel::TPDecodeState {
         std::shared_ptr<void> draftVerification;
         void *draftFused = nullptr;
         const void *draftHidden = nullptr;
-        bool ok = true, directSamplingLogits = false;
+        bool ok = true, directSamplingLogits = false, replicatedLmHead = false;
         std::vector<void *> communicationPointers;
         std::vector<size_t> captureAllocations;
     };
@@ -109,7 +110,7 @@ struct NaiveN05FlashModel::TPDecodeState {
     int capacity = 0, region = 0, rows = 1;
     bool verifying = false, collectHidden = false, dynamicCache = false;
     LogitsSelection selection;
-    bool warmed = false, captured = false, disabled = false, active = false;
+    bool warmed = false, captured = false, disabled = false, active = false, replicatedLmHead = false;
     // A failed capture can still execute the successfully warmed verification
     // kernels eagerly, using the same bounded buffers and dynamic KV bindings.
     bool preparedEager = false;
@@ -162,7 +163,14 @@ struct NaiveN05FlashModel::TPServingState {
     std::vector<size_t> bindingOrder;
     size_t boundRowsBeforeCompaction = 0;
     std::vector<int> batchBuckets;
-    std::map<std::pair<int, int>, std::shared_ptr<TPDecodeState>> graphs;
+    int maxTokenRows = 0;
+    std::map<std::tuple<int, int, int>, std::shared_ptr<TPDecodeState>> graphs;
+    std::shared_ptr<TPDecodeState> FindGraph(int batch, int capacity) const {
+        const auto it = graphs.lower_bound({batch, verifyWidth, capacity});
+        if (it == graphs.end() || std::get<0>(it->first) != batch || std::get<1>(it->first) != verifyWidth ||
+            (preparing && it->second->capacity != capacity)) return nullptr;
+        return it->second;
+    }
 };
 }
 #endif

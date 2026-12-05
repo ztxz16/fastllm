@@ -1,6 +1,7 @@
 #include "devices/cuda/fastllm-cuda-nvfp4-fused.h"
 #include "devices/cuda/fastllm-nvfp4-fused.cuh"
 #include "fastllm-cuda.cuh"
+#include "fastllm-nvfp4-gate-sm70.cuh"
 #include "utils.h"
 #include <cstdlib>
 #include <cstring>
@@ -39,27 +40,83 @@ DeviceInfo Info(int device) {
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess)
         return {0, false};
+    if (major * 10 + minor < 75 || sms <= 0) {
+        cache.emplace(device, DeviceInfo{sms, false});
+        return {sms, false};
+    }
     cudaFuncAttributes attr{}, downAttr{};
     auto status = cudaFuncGetAttributes(&attr, nvfused::GemvEpilogue<half, 0, 0, true, 8, 2, 2, 1>);
     auto downStatus =
         cudaFuncGetAttributes(&downAttr, nvfused::GemvEpilogue<half, 0, 0, false, 8, 2, 2, 1>);
     if (status != cudaSuccess || downStatus != cudaSuccess)
         cudaGetLastError();
-    DeviceInfo result{sms, major * 10 + minor >= 75 && sms > 0 && status == cudaSuccess &&
+    DeviceInfo result{sms, status == cudaSuccess &&
                                attr.maxThreadsPerBlock >= 256 && downStatus == cudaSuccess &&
                                downAttr.maxThreadsPerBlock >= 256};
     cache.emplace(device, result);
     return result;
 }
-bool ShapeTuningEnabled() {
-    const char *flag = std::getenv("FASTLLM_CUDA_NVFP4_SHAPE_TUNING");
+bool FusionEnabled(const char *name) {
+    const char *flag = std::getenv(name);
     return !flag || (std::strcmp(flag, "0") && std::strcmp(flag, "false"));
 }
+bool MultirowSwigluEnabled() {
+    const char *flag = std::getenv("FASTLLM_CUDA_NVFP4_SWIGLU_MULTIROW");
+    return !flag || std::strcmp(flag, "1") == 0;
+}
+bool TrySm70Nvfp4Swiglu(const Data &input, const Data &weight, const Data &bias, Data &output) {
+    if (!weight.IsRepacked || weight.cudaNativeNvfp4Layout || !bias.dims.empty() ||
+        input.dataType != FLOAT16 || output.dataType != FLOAT16 || weight.dims.size() != 2 ||
+        input.dims.empty() || output.dims.empty() || !FastllmCudaHasNVFP4Sm70TurboMindLayout(weight))
+        return false;
+    const int n = weight.dims[0], k = weight.dims[1];
+    if (n <= 0 || n % 64 || k <= 0 || k > INT32_MAX / 4 || k % 16 || input.dims.back() != k ||
+        output.dims.back() != n / 2 || input.strides.size() != input.dims.size() ||
+        output.strides.size() != output.dims.size())
+        return false;
+    const uint64_t rows = input.Count(0) / k;
+    if (rows < 1 || rows > INT32_MAX || output.Count(0) != rows * (n / 2)) return false;
+    if (rows > 8 && !sm70gate::UseTiledS884(int(rows), k, n)) return false;
+    if (!FusionEnabled("FASTLLM_CUDA_NVFP4_SWIGLU") || (rows > 1 && !MultirowSwigluEnabled()))
+        return false;
+
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || !Dense(input, device, 16) || !Dense(weight, device, 16) ||
+        output.dataDevice != DataDevice::CUDA || output.multiDeviceData) return false;
+    const size_t weightBytes = weight.GetBytes();
+    if (weightBytes < size_t(n) * k / 16 * 10 || Overlap(input, rows * k * 2, weight, weightBytes))
+        return false;
+    output.Allocate(false);
+    if (!Dense(output, device, 2) || Overlap(input, rows * k * 2, output, rows * n) ||
+        Overlap(weight, weightBytes, output, rows * n)) return false;
+    const auto *words = static_cast<const uint32_t *>(weight.cudaData);
+    const auto *scales = reinterpret_cast<const half *>(words + size_t(n) * k / 8);
+    const auto *x = static_cast<const half *>(input.cudaData);
+    auto *y = static_cast<half *>(output.cudaData);
+    if (rows > 8)
+        sm70gate::LaunchTiledS884<true>(words, scales, x, y, int(rows), k, n, cudaStreamPerThread);
+    else if (rows == 1)
+        sm70gate::GateUpSwiglu<1><<<n / 64, sm70gate::kThreads, 0, cudaStreamPerThread>>>(
+            words, scales, x, y, k, n, rows);
+    else
+        sm70gate::GateUpSwiglu<8><<<n / 64, sm70gate::kThreads, 0, cudaStreamPerThread>>>(
+            words, scales, x, y, k, n, rows);
+    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "SM70 NVFP4 gate/up launch failed.\n");
+    return true;
+}
 } // namespace
+
+bool FastllmCudaTryNvfp4Swiglu(Data &input, Data &weight, const Data &bias, Data &output) {
+    if (FastllmCudaNvfp4FusedCanRun(input, weight, bias, output, true)) {
+        FastllmCudaNvfp4Fused(input, weight, output, true);
+        return true;
+    }
+    return TrySm70Nvfp4Swiglu(input, weight, bias, output);
+}
+
 bool FastllmCudaNvfp4FusedCanRun(const Data &input, const Data &weight, const Data &bias, const Data &output,
                                  bool gate) {
-    const char *flag = std::getenv(gate ? "FASTLLM_CUDA_NVFP4_SWIGLU" : "FASTLLM_CUDA_NVFP4_ADD");
-    if (flag && (!std::strcmp(flag, "0") || !std::strcmp(flag, "false")))
+    if (!FusionEnabled(gate ? "FASTLLM_CUDA_NVFP4_SWIGLU" : "FASTLLM_CUDA_NVFP4_ADD"))
         return false;
     if (weight.dims.size() != 2) return false;
     const int n = weight.dims[0], k = weight.dims[1], out = gate ? n / 2 : n;
@@ -80,11 +137,9 @@ bool FastllmCudaNvfp4FusedCanRun(const Data &input, const Data &weight, const Da
     // and scratch checks below still decide whether fusion can run.
     // Single-row tuning is controlled separately by
     // FASTLLM_CUDA_NVFP4_SM75_DECODE_TUNE.
-    const char *multiGateFlag = std::getenv("FASTLLM_CUDA_NVFP4_SWIGLU_MULTIROW");
-    const bool multiGate = gate && n % 256 == 0 &&
-        (!multiGateFlag || !std::strcmp(multiGateFlag, "1"));
+    const bool multiGate = gate && n % 256 == 0 && MultirowSwigluEnabled();
     const bool smallBatch = !gate && n == 5120 &&
-        (k == 8704 || k == 17408) && ShapeTuningEnabled();
+        (k == 8704 || k == 17408) && FusionEnabled("FASTLLM_CUDA_NVFP4_SHAPE_TUNING");
     if (count % k || batch < 1 || batch > ((smallBatch || multiGate) ? 8 : 1)) return false;
     if (input.dataType != DataType::FLOAT16 || output.dataType != input.dataType || input.dims.empty() ||
         output.dims.empty() || weight.dataType != DataType::NVFP4_BLOCK_16 ||
@@ -127,7 +182,7 @@ void FastllmCudaNvfp4Fused(Data &input, Data &weight, Data &output, bool gate) {
     auto q = (const uint32_t *)weight.cudaData;
     auto scales = (const uint8_t *)weight.cudaData + size_t(n) * k / 2;
     auto global = (const float *)(scales + size_t(n) * k / 16 + size_t(info.sms) * 4 * sizeof(int));
-    const bool tuneShape = info.supported && ShapeTuningEnabled();
+    const bool tuneShape = info.supported && FusionEnabled("FASTLLM_CUDA_NVFP4_SHAPE_TUNING");
     if (gate && (input.Count(0) / k > 1 ||
         FastllmCudaMarlinNVFP4DecodeTuneEnabled(1, n, k, true))) {
         auto *workspace = (int *)(scales + size_t(n) * k / 16);
@@ -172,8 +227,7 @@ void FastllmCudaNvfp4Fused(Data &input, Data &weight, Data &output, bool gate) {
 }
 bool FastllmCudaNvfp4ShapeGemvCanRun(const Data &input, const Data &weight, const Data &bias,
                                    const Data &output) {
-    const char *flag = std::getenv("FASTLLM_CUDA_NVFP4_SHAPE_TUNING");
-    if ((flag && (!std::strcmp(flag, "0") || !std::strcmp(flag, "false"))) ||
+    if (!FusionEnabled("FASTLLM_CUDA_NVFP4_SHAPE_TUNING") ||
         weight.dims.size() != 2 || weight.dims[0] != 5120 || weight.dims[1] != 8704 ||
         input.dims.empty() || input.strides.size() != input.dims.size() || input.Count(0) != 8704 ||
         !FastllmCudaNvfp4FusedCanRun(input, weight, bias, output, false) ||

@@ -120,6 +120,7 @@ MOE_ARCHITECTURES = frozenset({
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen3_8FlashNextForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
     "Step3p5ForCausalLM",
     "Step3p7ForConditionalGeneration",
 })
@@ -146,19 +147,24 @@ MOE_MODEL_TYPES = frozenset({
     "qwen3_moe",
     "qwen3_next",
     "qwen4_exp",
+    "qwen4_moe",
     "qwen4_exp_text",
+    "qwen4_moe_text",
     "step3p5",
     "step3p7",
 })
 NGRAM_ARCHITECTURES = frozenset({
     "Qwen3_8FlashNextForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
 })
 NGRAM_MODEL_TYPES = frozenset({
     "qwen3_8_flash_next",
     "qwen3_8_flash_next_text",
     "qwen4_exp",
+    "qwen4_moe",
     "qwen4_exp_text",
+    "qwen4_moe_text",
 })
 TP_UNSUPPORTED_ARCHITECTURES = frozenset({
     "DeepseekV2ForCausalLM",

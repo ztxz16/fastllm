@@ -394,6 +394,7 @@ struct NaiveN05FlashModel::DraftWorkspace {
     // request registry lock protects its row order and the generation of done.
     std::vector<std::vector<int>> projectedHeadRows;
     std::vector<const void *> gatheredHeadBuffers;
+    bool replicatedHeadProjected = false;
     void *gatheredHeadReady = nullptr;
     void DrainProjectedHead() {
         if (projectedHeadRows.empty()) return;
@@ -406,6 +407,7 @@ struct NaiveN05FlashModel::DraftWorkspace {
         FastllmCudaSetDevice(previous);
         projectedHeadRows.clear();
         gatheredHeadBuffers.clear();
+        replicatedHeadProjected = false;
     }
     void *ownerPacket = nullptr;
     bool UploadOwner(const DraftContext &context, int anchor, int length, Data &table) {
@@ -458,7 +460,102 @@ struct NaiveN05FlashModel::DraftWorkspace {
             "Draft input upload failed.");
         FastllmCudaEventRecordCurrentThread(inputUploaded); inputInFlight = true;
     }
-    Data combined, projected, committedHidden, contextAll, prefixStorage, contextSelected, contextRaw, contextPointers;
+    Data combined, projected, committedHidden, contextAll, prefixStorage, contextSelected, contextRaw, contextPointers, kvSlots;
+    struct AsyncProject {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::thread worker;
+        std::function<bool()> task;
+        void *waitEvent = nullptr;
+        void *startEvent = nullptr;
+        void *doneEvent = nullptr;
+        int device = -1;
+        bool hasWork = false;
+        bool result = false;
+        bool stopping = false;
+        bool inFlight = false;
+        std::exception_ptr error;
+        void EnsureWorker(int dev) {
+            if (!doneEvent) doneEvent = FastllmCudaEventCreate();
+            if (!startEvent) startEvent = FastllmCudaEventCreate();
+            if (worker.joinable()) return;
+            device = dev;
+            worker = std::thread([this, dev] {
+                FastllmCudaSetDevice(dev);
+                auto exec = std::make_unique<Executor>();
+                exec->SetFirstDevice("cuda:" + std::to_string(dev));
+                SetCurrentThreadExecutor(exec.get());
+                for (;;) {
+                    std::function<bool()> fn;
+                    void *ev = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex);
+                        cv.wait(lock, [&] { return stopping || hasWork; });
+                        if (stopping && !hasWork) return;
+                        fn = std::move(task);
+                        ev = waitEvent;
+                    }
+                    bool ok = false;
+                    std::exception_ptr err;
+                    try {
+                        FastllmCudaSetDevice(dev);
+                        if (ev) FastllmCudaCurrentThreadStreamWaitEvent(ev);
+                        ok = fn();
+                        if (ok) FastllmCudaEventRecordCurrentThread(doneEvent);
+                    } catch (...) {
+                        err = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        result = ok;
+                        error = err;
+                        hasWork = false;
+                    }
+                    cv.notify_one();
+                }
+            });
+        }
+        void Start(int dev, void *ev, std::function<bool()> fn) {
+            EnsureWorker(dev);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                task = std::move(fn);
+                waitEvent = ev;
+                hasWork = true;
+                inFlight = true;
+                error = nullptr;
+                result = false;
+            }
+            cv.notify_one();
+        }
+        bool Join() {
+            if (!inFlight) return false;
+            std::exception_ptr err;
+            bool ok = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [&] { return !hasWork; });
+                ok = result;
+                err = error;
+                error = nullptr;
+                inFlight = false;
+            }
+            if (err) std::rethrow_exception(err);
+            return ok;
+        }
+        void Stop() {
+            if (worker.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    stopping = true;
+                }
+                cv.notify_one();
+                worker.join();
+            }
+            if (doneEvent) { FastllmCudaEventDestroy(doneEvent); doneEvent = nullptr; }
+            if (startEvent) { FastllmCudaEventDestroy(startEvent); startEvent = nullptr; }
+        }
+    } asyncProject;
     std::vector<Layer> layers;
     // Captured QKV descriptors belong to their graph variant; layer scratch is shared.
     std::vector<Data> batchDescriptors;
@@ -561,6 +658,7 @@ struct NaiveN05FlashModel::DraftRound {
     std::vector<std::vector<float>> q;
     size_t proposalOffset = 0; // FP32 elements from this batch's probability storage
     int samplingRank = -1;
+    int targetLogitSlot = -1;
     Data *targetLogits = nullptr;
     std::shared_ptr<DraftWorkspace> proposalOwner;
     TargetCapture *earlyCapture = nullptr;

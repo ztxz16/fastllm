@@ -20,3 +20,11 @@ bool FastllmCudaTryBlackwellSwa(const FastllmNaiveStagedSwa &item, const float *
 
 void FastllmCudaNaiveFlushSwa(const std::vector<FastllmNaiveStagedSwa> &pending,
     const fastllm::Data &sink, int heads, int kvHeads);
+
+bool FastllmCudaCanBlackwellSwaBatchMxfp8(int batchSize, int totalQo, int maxQo,
+    int heads, int kvHeads, FastllmMxfp8Activation output);
+
+bool FastllmCudaTryBlackwellSwaBatchMxfp8(
+    const void *query, const void *key, const void *value, const float *sink,
+    const int *qOffsets, const int *kvOffsets, int batchSize,
+    int heads, int kvHeads, FastllmMxfp8Activation output);

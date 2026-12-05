@@ -1418,13 +1418,16 @@ def _hf_tokenizer_compat_kwargs(path):
 
 
 def try_load_hf_tokenizer(path):
+    # Qwen4 ships the Jinja template and Hugging Face tokenizer together.
+    compat = os.path.join(path, "tokenizer-compat")
+    if not os.path.isfile(os.path.join(path, "tokenizer.json")) and os.path.isfile(os.path.join(compat, "tokenizer.json")):
+        path = compat
     if _is_step3p5_model_dir(path):
         ret = _load_fast_tokenizer_from_tokenizer_json(path)
         if ret is not None:
             return ret
     try:
         import logging
-        import os
         # 1. 保存当前的日志级别
         original_level = logging.root.manager.disable
         original_use_torch = os.environ.get("USE_TORCH")
@@ -1615,7 +1618,8 @@ class model:
                             self.hf_tokenizer = try_load_gguf_tokenizer(path)
                     finally:
                         report_model_load_progress("tokenizer", 1, 1)
-                if external_mtp_path and mmproj_path and self.config.get("gguf_architecture") != "deepseek41":
+                if (external_mtp_path and mmproj_path and self.config.get("gguf_architecture") not in ("deepseek41", "qwen4exp")
+                        and self.config.get("model_type") not in ("qwen4_moe", "qwen4_exp", "qwen3_8_flash_next")):
                     raise ValueError("external MTP and mmproj cannot be used together")
                 if self.config.get("gguf_architecture") == "deepseek41":
                     from .deepseek_v41_gguf import dspark_config, vision_config
@@ -1623,6 +1627,11 @@ class model:
                         self.config.update(dspark_config(external_mtp_path, self.config))
                     if mmproj_path:
                         self.config.update(vision_config(mmproj_path, self.config))
+                if mmproj_path and self.config.get("gguf_architecture") == "qwen4exp":
+                    from .gguf_metadata import read_gguf_metadata
+                    fields = ("patch_size", "spatial_merge_size")
+                    vision = read_gguf_metadata(mmproj_path, {"clip.vision." + k for k in fields})
+                    self.config["vision_config"] = {k: vision["clip.vision." + k] for k in fields}
                 if context_requested or (external_mtp_path and mmproj_path):
                     if not hasattr(fastllm_lib, "create_llm_model_from_gguf_with_context"):
                         raise RuntimeError("the loaded FastLLM library does not support combined GGUF add-ons")
@@ -1952,6 +1961,10 @@ class model:
         if not isinstance(config, dict):
             return False
         return str(config.get("model_type", "")).startswith("qwen3_5")
+
+    def _uses_qwen35_vision(self) -> bool:
+        return (self._is_qwen35() or self._get_architecture() == "Qwen4MoeForConditionalGeneration" or
+                (bool(getattr(self, "mmproj_path", "")) and self.config.get("gguf_architecture") == "qwen4exp"))
 
     def _render_qwen35_text_prompt(
             self, conversation, add_generation_prompt=True,
@@ -2388,7 +2401,7 @@ class model:
                     enable_thinking = enable_thinking,
                 )
                 return len(native_inputs["input_ids"])
-            if self._is_qwen35():
+            if self._uses_qwen35_vision():
                 qwen_conversation = normalize_qwen35_conversation(
                     copy.deepcopy(conversation),
                     len(multimodal_images),
@@ -3026,7 +3039,7 @@ class model:
                     False, stop_token_len, stop_token_list
                 )
                 return handle
-            elif self._is_qwen35():
+            elif self._uses_qwen35_vision():
                 tokenizer = self.hf_tokenizer
                 qwen_conversation = None
                 if (conversation != None and len(conversation) != 0):
@@ -3711,9 +3724,10 @@ class model:
         sliding_host_tokens sets the requested retained history for sliding layers (0 uses their native window).
         Draft attention follows its native rules.
         Qwen3/3.5 use sparse retrieval on one GPU, changing attention once the
-        resident budget is exceeded. Qwen3.5 also supports DFlash/MTP.
+        resident budget is exceeded. FP16/BF16 activations support matching KV or FP8 E4M3 KV.
+        Qwen3.5 also supports DFlash/MTP.
         Qwen4/QSA in Hybrid execution mode keeps the original selection and stores
-        exact FP16 KV in pinned host memory, caching at most resident_tokens per layer
+        FP16 or FP8 E4M3 KV in pinned host memory, caching at most resident_tokens per layer
         on its CUDA device. Prefill temporarily stages one full attention layer
         on each device, reusing that workspace between layers. This also supports
         PP/TP and CUDA Graph; sink/recent/retrieval policy parameters do not apply

@@ -150,6 +150,23 @@ class Qwen4ExpReasoningTest(unittest.IsolatedAsyncioTestCase):
                     effort,
                 )
 
+    def test_qwen4_moe_checkpoint_template_efforts(self):
+        model = FakeQwen4ExpModel()
+        model.config = {"model_type": "qwen4_moe"}
+        instance = completion(model)
+        for kwargs, enabled, expected in [
+            ({"reasoning_effort": "none"}, False, "off"),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, False, "off"),
+            ({"reasoning_effort": "low"}, True, "low"),
+            ({}, True, "high"),
+        ]:
+            req = request(**kwargs)
+            rendered = instance._resolve_chat_template_kwargs(
+                req, instance._resolve_qwen3_5_reasoning_effort(req), enable_thinking=enabled)
+            self.assertEqual(rendered["reasoning_effort"], expected)
+            if not enabled:
+                self.assertIs(rendered["enable_thinking"], False)
+
     async def test_non_stream_request_splits_reasoning_and_content(self):
         model = FakeQwen4ExpModel()
         response = await completion(model).create_chat_completion(

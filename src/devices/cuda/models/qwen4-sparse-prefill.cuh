@@ -33,9 +33,7 @@ __global__ void Qwen4SparseQK(const half *query, const half *key, const int32_t 
         const int token = selected < width ? indices[uint64_t(row) * width + selected] : -1;
         *reinterpret_cast<uint4 *>(k + tileRow * pitch + col) =
             token >= 0 && token < length
-                ? *reinterpret_cast<const uint4 *>(
-                      (STAGED ? staged + (uint64_t(token) * address.heads + kvHead) * dim
-                              : address.Read(false, key, kvHead, token, keyStride)) + col)
+                ? address.LoadHalf8<STAGED>(false, STAGED ? staged : key, kvHead, token, keyStride, col)
                 : make_uint4(0, 0, 0, 0);
     }
     __syncthreads();
@@ -57,7 +55,7 @@ __global__ void Qwen4SparseQK(const half *query, const half *key, const int32_t 
             const int token = indices[uint64_t(row) * width + selected];
             scores[(uint64_t(blockIdx.y) * queryHeads + firstHead + h) * width + selected] =
                 __float2half_rn(token >= 0 && token < length ? dots[warp * 256 + i] * scale
-                                                             : (DECODE ? 0.0f : -10000.0f));
+                                                             : (DECODE && !address.fp8 ? 0.0f : -10000.0f));
         }
     }
 #endif
@@ -105,9 +103,7 @@ __global__ void Qwen4SparsePV(const half *probabilities, const half *value, cons
             const int token = index < width ? indices[uint64_t(Physical ? localRow : row) * width + index] : -1;
             *reinterpret_cast<uint4 *>(v + (i / 8) * 72 + (i % 8) * 8) =
                 column < dim && token >= 0 && (Physical || token < length)
-                    ? *reinterpret_cast<const uint4 *>(
-                          (Physical ? value + (uint64_t(token) * address.heads + kvHead) * dim : STAGED ? staged + (uint64_t(token) * address.heads + kvHead) * dim
-                                  : address.Read(true, value, kvHead, token, valueStride)) + column)
+                    ? address.LoadHalf8<Physical || STAGED>(true, STAGED ? staged : value, kvHead, token, valueStride, column)
                     : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();

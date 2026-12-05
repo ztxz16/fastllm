@@ -4,6 +4,7 @@
 #include <cuda_fp8.h>
 #define FASTLLM_CUDA_NO_MALLOC_CHECK_MACRO
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "gguf.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -202,9 +203,61 @@ static void checkInt4(DataType type, int device, int rows, int columns,
            device, int(type), rows, columns, groupSize, zeroPoint, perTensor, configZeros);
 }
 
+static void checkGguf(ggml_type type, int device, int rows, int columns, bool regroup = false) {
+    Data input, reference;
+    input.dataType = DATA_GGUF_FORMAT;
+    const auto *repack = regroup ? get_repack_info(type) : nullptr;
+    REQUIRE(!regroup || repack);
+    input.ggmlType = repack ? repack->new_type : type;
+    reference.dataType = FLOAT16;
+    for (Data *d : {&input, &reference}) {
+        d->dataDevice = CUDA; d->dataDeviceIds = {device};
+        d->Resize({rows, columns}); d->Allocate(false);
+    }
+    const size_t rowBytes = ggml_row_size(type, columns);
+    std::vector<uint8_t> packed(size_t(rows) * rowBytes);
+    std::vector<float> row(columns);
+    std::vector<half> decoded(size_t(rows) * columns);
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < columns; ++c)
+            row[c] = ((13 * c + r) % 83 - 41) * (r == rows / 2 ? 1.5f : 0.03125f);
+        auto *src = packed.data() + r * rowBytes;
+        ggml_type_from_float_ref(type)(row.data(), src, columns);
+        ggml_type_to_float(type)(src, row.data(), columns);
+        for (int c = 0; c < columns; ++c) decoded[size_t(r) * columns + c] = half(row[c]);
+    }
+    if (repack) {
+        auto plain = packed;
+        repack->repack(rows, columns, reinterpret_cast<const char *>(plain.data()),
+                       reinterpret_cast<char *>(packed.data()), false);
+    }
+    CK(cudaMemcpy(input.cudaData, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(reference.cudaData, decoded.data(), reference.GetBytes(), cudaMemcpyHostToDevice));
+    input.strides = {1}; // As supplied by the GGUF loader.
+    for (auto ids : {std::vector<int>{}, std::vector<int>{rows - 1, 0, rows - 1, rows / 3}}) {
+        Data got, expected;
+        REQUIRE(FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(reference, expected, ids));
+        REQUIRE(FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(input, got, ids));
+        REQUIRE(got.dims == expected.dims && got.scales == expected.scales && bytes(got) == bytes(expected));
+        auto *t = static_cast<ggml_tensor *>(input.ggmlTensor);
+        t->nb[1]++;
+        REQUIRE(!FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(input, got, ids));
+        t->nb[1]--;
+        REQUIRE(bytes(got) == bytes(expected));
+    }
+    REQUIRE(bytes(input) == packed);
+    printf("PASS GGUF %s rows=%d cols=%d full/selected FP16 reference and immutable source\n",
+           ggml_type_name((ggml_type)input.ggmlType), rows, columns);
+}
+
 int main(int argc, char **argv) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     int device = argc > 1 ? std::atoi(argv[1]) : 0;
     CK(cudaSetDevice(device));
+    checkGguf(GGML_TYPE_Q6_K, device, 835, 5120); // Crosses the dequant staging boundary.
+    checkGguf(GGML_TYPE_Q8_0, device, 9, 128);
+    checkGguf(GGML_TYPE_Q3_K, device, 836, 5120, true);
     checkType<half>(FLOAT16, device);
     checkType<__nv_bfloat16>(BFLOAT16, device);
     checkType<__nv_fp8_e4m3>(FP8_E4M3, device);

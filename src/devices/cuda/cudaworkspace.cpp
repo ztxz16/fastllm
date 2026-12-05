@@ -1,5 +1,5 @@
 #include "devices/cuda/cudaworkspace.h"
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-prefill-workspace.h"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +31,7 @@ WorkspaceOwners &Owners(const void *pointer) {
     return (*owners)[bits % owners->size()];
 }
 thread_local std::shared_ptr<CudaWorkspace> currentWorkspace;
+thread_local const std::shared_ptr<CudaWorkspace> *prefillReservation = nullptr;
 std::atomic<size_t> workspacePointers{0};
 constexpr size_t alignment = 256;
 
@@ -79,6 +80,16 @@ CudaMemoryReservation::~CudaMemoryReservation() {
         state.devices.erase(it);
 }
 
+CudaPrefillReservationScope::CudaPrefillReservationScope(const std::shared_ptr<CudaWorkspace> *workspace)
+    : previous(std::exchange(prefillReservation, workspace)) {}
+CudaPrefillReservationScope::~CudaPrefillReservationScope() { prefillReservation = previous; }
+
+void *TryAllocatePrefillTemporary(int device, size_t bytes) {
+    if (!prefillReservation || !*prefillReservation || (*prefillReservation)->Device() != device)
+        return nullptr;
+    return AllocateCudaWorkspace(*prefillReservation, bytes, false);
+}
+
 bool HasCudaReservation(int device) {
     auto &state = Reserved();
     std::lock_guard<std::mutex> guard(state.mutex);
@@ -94,6 +105,10 @@ bool TryAllocateCudaReservation(int device, size_t bytes, void **pointer) {
         auto it = state.devices.find(device);
         if (it != state.devices.end()) owner = it->second.lock();
     }
+    const bool required = bool(owner);
+    if (!owner && prefillReservation && *prefillReservation &&
+            (*prefillReservation)->Device() == device)
+        owner = *prefillReservation;
     if (!owner) return false;
     *pointer = owner->Allocate(bytes);
     if (*pointer) {
@@ -101,9 +116,9 @@ bool TryAllocateCudaReservation(int device, size_t bytes, void **pointer) {
         state.allocations.emplace(*pointer, std::move(owner));
         state.count.fetch_add(1, std::memory_order_release);
     }
-    // The caller may reclaim idle cache and retry. Only its final failure is
-    // an allocation error; a first-attempt arena miss is normal backpressure.
-    return true;
+    // Hard serving budgets reclaim idle cache and retry. A scoped prefill
+    // block merely supplies misses, so larger shapes keep the normal fallback.
+    return required || *pointer;
 }
 
 bool IsCudaReservationPointer(void *pointer) {
@@ -142,7 +157,11 @@ CudaWorkspace::CudaWorkspace(int device, size_t bytes, size_t minimumBytes)
     if (minimumBytes) {
         for (;;) {
             const auto result = FastllmCudaTryDirectMalloc(&base, capacity);
-            if (result != FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE || capacity == minimum) break;
+            if (result != FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE) break;
+            if (capacity == minimum) {
+                FastllmCudaSetDevice(previous);
+                throw CudaWorkspaceExhausted("Insufficient memory for CUDA workspace");
+            }
             capacity = std::max(minimum, capacity / 2 / alignment * alignment);
         }
     } else {

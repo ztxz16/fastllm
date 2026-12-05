@@ -110,11 +110,11 @@ __device__ __forceinline__ uint2 DecodeFour(unsigned n, uint4 entry) {
 }
 
 #endif
-template <bool Split, int Groups, bool Prefill = false, bool Pack = false, int QueryHeads = 16>
+template <bool Split, int Groups, bool Prefill = false, bool Pack = false, int QueryHeads = 16, bool WaitPdl = false>
 __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmNaiveDSARow &row,
         const float *sink, __nv_bfloat16 *out, int q_heads, float *parts, float2 *stats, FastllmMxfp8Activation packed, int firstRow) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    static_assert(Groups == 1 || ((Groups == 2 || Groups == 4) && !Split));
+    static_assert(Groups == 1 || Groups == 2 || (Groups == 4 && !Split));
     static_assert(QueryHeads == 16 || (QueryHeads == 8 && Groups == 1));
     using L = Layout<Groups>;
     constexpr bool FP4 = L::FP4;
@@ -124,9 +124,10 @@ __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmN
     const int hg = firstHead + group;
     const int length = naive_dsa_decode::Length(row);
     if (length == 0) {
+        if constexpr (WaitPdl) cudaGridDependencySynchronize();
         if constexpr (Split) {
             // Merge skips empty partitions, so their PV storage is never read.
-            if (threadIdx.x < QueryHeads)
+            if (threadIdx.x < Groups * QueryHeads)
                 stats[((size_t)b * q_heads + firstHead * QueryHeads + threadIdx.x) * gridDim.z + blockIdx.z] =
                     make_float2(-INFINITY, 0.f);
         } else {
@@ -149,17 +150,9 @@ __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmN
     uint64_t *empty = full + NSTAGE;
     __shared__ float s_ml[Groups][16][2];
     int2 *mapped = reinterpret_cast<int2 *>(empty + NSTAGE);
-    if constexpr (Groups > 1) {
-        // Translate once per selected token. A complemented K marks a masked
-        // slot while still loading the original logical row zero for K and V.
-        for (int slot = tid; slot < row.selectedCount; slot += blockDim.x) {
-            const int index = row.indices[slot];
-            const bool valid = index >= 0 && index < length;
-            const int logical = valid ? index : 0;
-            const int key = FastllmNaivePhysicalRow(row, logical);
-            mapped[slot] = make_int2(valid ? key : ~key, FastllmNaivePhysicalRow(row, logical, true));
-        }
-    }
+    const int beginSlot = begin * TILE;
+    const int endSlot = min((begin + n_tiles) * TILE, row.selectedCount);
+    const int numSlots = max(0, endSlot - beginSlot);
     __shared__ uint4 palette[FP4 ? 256 : 1];
     if constexpr (FP4) {
         if (tid < 256) palette[tid] = MakeFP4Palette(tid);
@@ -172,6 +165,22 @@ __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmN
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
+    if constexpr (WaitPdl) {
+        // Wait for upstream indexer/Q-append before reading row.indices, q, or KV.
+        cudaGridDependencySynchronize();
+    }
+    if constexpr (Groups > 1) {
+        // Translate once per selected token in this partition. A complemented K
+        // marks a masked slot while still loading logical row zero for K and V.
+        for (int i = tid; i < numSlots; i += blockDim.x) {
+            const int slot = beginSlot + i;
+            const int index = row.indices[slot];
+            const bool valid = index >= 0 && index < length;
+            const int logical = valid ? index : 0;
+            const int key = FastllmNaivePhysicalRow(row, logical);
+            mapped[i] = make_int2(valid ? key : ~key, FastllmNaivePhysicalRow(row, logical, true));
+        }
+    }
     __syncthreads();
     if (warp >= NCW * Groups) {
         if constexpr (Groups > 1) asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
@@ -181,10 +190,10 @@ __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmN
             int k[Ahead], v[Ahead]; bool valid[Ahead];
 #pragma unroll
             for (int u = 0; u < Ahead; ++u) {
-                const int slot = (begin + base + u) * TILE + tok;
+                const int rel = (base + u) * TILE + tok;
+                const int slot = beginSlot + rel;
                 if constexpr (Groups > 1) {
-                    // This variant is dispatched only for a full 2048-slot selection.
-                    const int2 pair = lane < TPW ? mapped[slot] : make_int2(-1, 0);
+                    const int2 pair = (lane < TPW && rel < numSlots) ? mapped[rel] : make_int2(-1, 0);
                     valid[u] = pair.x >= 0;
                     k[u] = valid[u] ? pair.x : ~pair.x;
                     v[u] = pair.y;
@@ -463,11 +472,11 @@ __device__ __forceinline__ void AttendRow(const __nv_bfloat16 *q, const FastllmN
 #endif
 }
 
-template <bool Split = false, int Groups = 1, bool Pack = false, class Batch = naive_attention_bulk::Batch, int QueryHeads = 16>
+template <bool Split = false, int Groups = 1, bool Pack = false, class Batch = naive_attention_bulk::Batch, int QueryHeads = 16, bool WaitPdl = false>
 __global__ void __launch_bounds__((NCW * Groups + NP) * 32, (Groups == 4 ? 1 : Groups))
     Decode(const __nv_bfloat16 *q, const __grid_constant__ Batch batch, const float *sink,
            __nv_bfloat16 *out, int q_heads, float *parts, float2 *stats, FastllmMxfp8Activation packed, int firstRow) {
-    AttendRow<Split, Groups, false, Pack, QueryHeads>(q, FastllmNaiveResolveDSARow(naive_attention_bulk::BatchRow(batch, blockIdx.x)),
+    AttendRow<Split, Groups, false, Pack, QueryHeads, WaitPdl>(q, FastllmNaiveResolveDSARow(naive_attention_bulk::BatchRow(batch, blockIdx.x)),
                              sink, out, q_heads, parts, stats, packed, firstRow);
 }
 
@@ -478,7 +487,8 @@ template<bool Packed>
 static __global__ void Merge(const float *parts, const float2 *stats, const float *sink, __nv_bfloat16 *out, int heads,
                       int splits, FastllmMxfp8Activation packed, int firstRow = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    const int lane = threadIdx.x, head = blockIdx.x;
+    const int lane = threadIdx.x & 31, head = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (head >= heads) return;
     const size_t row = size_t(blockIdx.y) * heads + head;
     const float2 st = lane < splits ? stats[row * splits + lane] : make_float2(-INFINITY, 0.f);
     float maximum = fmaxf(st.x, sink ? sink[head] * 1.4426950408889634f : -INFINITY);
@@ -493,7 +503,7 @@ static __global__ void Merge(const float *parts, const float2 *stats, const floa
     for (int i = 0; i < splits; ++i) {
         const float scale = __shfl_sync(~0u, mul, i);
         if (scale > 0.f) {
-            float4 v = reinterpret_cast<const float4 *>(parts + (row * splits + i) * 128)[lane];
+            float4 v = __ldg(reinterpret_cast<const float4 *>(parts + (row * splits + i) * 128) + lane);
             acc[0] = fmaf(v.x, scale, acc[0]);
             acc[1] = fmaf(v.y, scale, acc[1]);
             acc[2] = fmaf(v.z, scale, acc[2]);
@@ -502,10 +512,11 @@ static __global__ void Merge(const float *parts, const float2 *stats, const floa
     }
     const float inv = denom > 0.f ? 1.f / denom : 0.f;
     __nv_bfloat16 values[4];
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         values[i] = __float2bfloat16(acc[i] * inv);
-        out[row * 128 + 4 * lane + i] = values[i];
     }
+    *reinterpret_cast<uint2 *>(out + row * 128 + 4 * lane) = *reinterpret_cast<const uint2 *>(values);
     if constexpr (Packed) fastllm_mxfp8::StoreGroup(packed, firstRow + blockIdx.y, head * 128 + 4 * lane, values);
 #endif
 }
@@ -513,5 +524,6 @@ static __global__ void Merge(const float *parts, const float2 *stats, const floa
 template<class Batch> using DecodeKernel = void (*)(const __nv_bfloat16 *, Batch, const float *,
                               __nv_bfloat16 *, int, float *, float2 *, FastllmMxfp8Activation, int);
 template<class Batch = naive_attention_bulk::Batch> DecodeKernel<Batch> GroupedDecodeKernel(bool pack, bool fp4);
+template<class Batch = naive_attention_bulk::Batch> DecodeKernel<Batch> GroupedSplitDecodeKernel();
 } // namespace blackwell_decode
 #endif

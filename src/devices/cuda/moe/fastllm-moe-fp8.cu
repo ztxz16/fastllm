@@ -4735,6 +4735,7 @@ static FastllmMoeFp8Batch1Scratch &FastllmGetMoeFp8Batch1Scratch(int topk) {
 }
 
 struct FastllmMoeFp8ExpertTable {
+    bool aligned16 = false;
     bool inited = false;
     bool exactHalfScales = false;
     int experts = 0;
@@ -4823,6 +4824,8 @@ bool FastllmCudaRegisterMoeFp8ExpertTableFromPacked(fastllm::Data **weights, int
     state = cudaMemcpyAsync(cached.downScales, hDownScales.data(), ptrBytes, cudaMemcpyHostToDevice);
     checkCudaErrors("Error: CUDA error when registering packed MoE down scale table!", state);
 
+    // Replacing an existing table invalidates its original per-expert alignment check.
+    cached.aligned16 = false;
     cached.exactHalfScales = false;
     cached.inited = true;
     cached.experts = experts;
@@ -4857,10 +4860,15 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         return true;
     }
 
+#ifndef USE_ROCM
+    // The host arrays used to initialize the table do not live as long as a captured graph.
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+#endif
     // Scaling finite E4M3 by 2^e is exact in FP16 for -15 <= e <= 7.
     // These endpoints cover both the smallest subnormal and the largest finite value.
     // Check host scales once at registration, never on graph replay.
     bool exactHalf = false;
+    uintptr_t addresses = 0;
 #ifndef USE_ROCM
     const int arch = FastllmCudaRuntimeArch();
     exactHalf = arch == 60 || arch == 70;
@@ -4882,7 +4890,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         int idx = (e + 1) * 2;
         fastllm::Data *gateup = weights[idx];
         fastllm::Data *down = weights[idx + 1];
-        if (gateup == nullptr || down == nullptr ||
+        if (gateup == nullptr || down == nullptr || gateup->IsRepacked || down->IsRepacked ||
             gateup->dataType != fastllm::DataType::FP8_E4M3 || down->dataType != fastllm::DataType::FP8_E4M3 ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
             gateup->dims[1] != hidden || gateup->dims[0] != inter * 2 ||
@@ -4903,7 +4911,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         }
 
         exactHalf = exactHalf && fitsHalf(*gateup) && fitsHalf(*down);
-        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, inter);
+        FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, gateup->dims[0]);
         FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*down, emptyBias, hidden);
         if (gateup->extraCudaData.size() == 0 || down->extraCudaData.size() == 0) {
             return false;
@@ -4912,6 +4920,8 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         hDownWeights[e] = (uint8_t*)down->cudaData;
         hGateScales[e] = (float*)gateup->extraCudaData[0];
         hDownScales[e] = (float*)down->extraCudaData[0];
+        addresses |= uintptr_t(hGateWeights[e]) | uintptr_t(hDownWeights[e]) |
+                     uintptr_t(hGateScales[e]) | uintptr_t(hDownScales[e]);
     }
 
     size_t ptrBytes = (size_t)experts * sizeof(void*);
@@ -4929,7 +4939,10 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
     checkCudaErrors("Error: CUDA error when caching MoE down pointer table!", state);
     state = cudaMemcpyAsync(cached.downScales, hDownScales.data(), ptrBytes, cudaMemcpyHostToDevice);
     checkCudaErrors("Error: CUDA error when caching MoE down scale table!", state);
+    // Publish a complete table to consumers on other streams before the host arrays go out of scope.
+    checkCudaErrors("Error: CUDA error when initializing MoE expert tables!", cudaStreamSynchronize(0));
 
+    cached.aligned16 = (addresses & 15) == 0;
     cached.exactHalfScales = exactHalf;
     cached.inited = true;
     cached.experts = experts;
@@ -6383,16 +6396,17 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(const fastllm::Data &input, f
 #endif
 
 namespace fastllm {
-static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slots, bool &exactHalfScales) {
+static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slots, bool &exactHalfScales, bool requireAlignedFp8 = false) {
     if (!weights || count < 4 || !weights[2] || weights[2]->dims.size() != 2) return false;
     const int hidden = weights[2]->dims[1], inter = weights[2]->dims[0] / 2;
     if (weights[2]->dataType == FP8_E4M3) {
         FastllmMoeFp8ExpertTable *table = nullptr;
         if (!FastllmGetMoeFp8ExpertTable(weights, count, hidden, inter, table)) return false;
+        if (requireAlignedFp8 && !table->aligned16) return false;
         exactHalfScales = table->exactHalfScales;
         slots = {table->gateWeights, table->downWeights, table->gateScales, table->downScales,
                  table->gateBlockM, table->gateBlockK, table->downBlockM, table->downBlockK};
-    } else if (weights[2]->dataType == NVFP4_BLOCK_16) {
+    } else if (!requireAlignedFp8 && weights[2]->dataType == NVFP4_BLOCK_16) {
         FastllmMoeNVFP4ExpertTable *table = nullptr;
         if (!FastllmGetMoeNVFP4ExpertTable(weights, count, hidden, inter, table)) return false;
         slots = {table->gateWeights, table->downWeights};
@@ -6403,6 +6417,11 @@ static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slot
 bool GetCudaIndexedMoeSlots(Data **weights, int count, CudaIndexedMoeSlots &slots) {
     bool exactHalf = false;
     return getIndexedSlots(weights, count, slots, exactHalf);
+}
+
+bool GetCudaVectorizedFp8MoeSlots(Data **weights, int count, CudaIndexedMoeSlots &slots) {
+    bool exactHalf = false;
+    return getIndexedSlots(weights, count, slots, exactHalf, true);
 }
 
 bool PrepareCudaIndexedMoeWeights(Data **weights, int count) {
@@ -6428,6 +6447,35 @@ void ReleaseCudaIndexedMoeWeights(Data **weights) {
         fastllmMoeNVFP4ExpertTables.erase(it);
     }
 }
+
+#ifndef USE_ROCM
+bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
+                              Data &middle, Data &output, Data **weights, int count) {
+    const int rows = input.dims[0], hidden = input.dims[1], top = indices.dims[1];
+    const int inter = weights[3]->dims[1];
+    if (!input.cudaData || rows <= 0 || top <= 0 || rows > 65535 / top) return false;
+    CudaIndexedMoeSlots slots{};
+    if (!GetCudaIndexedMoeSlots(weights, count, slots)) return false;
+    middle.dataDevice = output.dataDevice = input.dataDevice;
+    middle.dataDeviceIds = output.dataDeviceIds = input.dataDeviceIds;
+    middle.dataType = output.dataType = FLOAT32;
+    middle.Resize({rows * top, inter});
+    output.Resize(input.dims);
+    middle.Allocate(false);
+    output.Allocate(false);
+    auto *x = static_cast<float *>(input.cudaData), *mid = static_cast<float *>(middle.cudaData);
+    auto *out = static_cast<float *>(output.cudaData);
+    const auto *ids = static_cast<const int32_t *>(indices.cudaData);
+    const auto *mix = static_cast<const float *>(scores.cudaData);
+    FastllmGemvTypedFP8E4M3SmallBatchTopKSwigluIndexedKernel<float, 64>
+        <<<dim3(inter, rows * top), 64, 0, cudaStreamPerThread>>>(x, ids, slots.gate, slots.gateScales,
+            mid, rows, top, hidden, inter, slots.gateBlockM, slots.gateBlockK);
+    FastllmGemvTypedFP8E4M3SmallBatchTopKDownReduceIndexedKernel<float, 64>
+        <<<dim3(hidden, rows), 64, 0, cudaStreamPerThread>>>(mid, ids, slots.down, slots.downScales,
+            out, mix, rows, top, inter, hidden, slots.downBlockM, slots.downBlockK);
+    return true;
+}
+#endif
 
 // Negative slots belong to a host projection. The masked down launch uses top=1
 // so its output has one row per route, in the same order as the host results.

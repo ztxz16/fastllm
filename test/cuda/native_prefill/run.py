@@ -35,7 +35,7 @@ for name in tests:
         cmd += [str(linear / 'fastllm-native-lowbit-prefill.cu'), '-lcublasLt']
     else:
         cmd += ['-lcublas']
-    if name in ('native-tma-test', 'native-layout-prefill-test', 'native-fresh-test'):
+    if name in ('native-tma-test', 'native-layout-prefill-test', 'native-fresh-test') or (args.tma and name == 'native-fp4-test'):
         cmd += ['-DFASTLLM_NATIVE_PREFILL_SM120',
                 str(linear / 'fastllm-native-nvfp4-tma-sm120.cu'), '-lcuda']
     binary = args.output / name

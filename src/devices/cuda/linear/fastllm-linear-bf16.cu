@@ -1311,12 +1311,119 @@ bool IndexerWeightsPacked(const fastllm::Data &wq, const fastllm::Data &wk,
         weights.cudaData == base + (size_t)kIndexerQK * kIndexerInput * 2;
 }
 
-__global__ void IndexerProjectionUnpack(const __nv_bfloat16 *packed,
-        __nv_bfloat16 *query, __nv_bfloat16 *key, __nv_bfloat16 *scores, int rows) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * kIndexerQKW) return;
-    const int row = i / kIndexerQKW, column = i % kIndexerQKW;
-    StoreIndexerProjection(query, key, scores, row, column, packed[i]);
+__global__ void IndexerProjectionUnpack(const __nv_bfloat16 *__restrict__ packed,
+        __nv_bfloat16 *__restrict__ query, __nv_bfloat16 *__restrict__ key,
+        __nv_bfloat16 *__restrict__ scores, int rows) {
+    // 1 CTA (256 threads) per row; all three segments are 16-byte aligned (2048, 128, 16 BF16s).
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int t = threadIdx.x;
+    const uint4 *src = reinterpret_cast<const uint4 *>(packed + size_t(row) * kIndexerQKW);
+    reinterpret_cast<uint4 *>(query + size_t(row) * kIndexerQ)[t] = src[t];
+    if (t < kIndexerDim / 8) {
+        reinterpret_cast<uint4 *>(key + size_t(row) * kIndexerDim)[t] = src[kIndexerQ / 8 + t];
+    } else if (t < kIndexerDim / 8 + kIndexerHeads / 8) {
+        const int sIdx = t - kIndexerDim / 8;
+        uint4 v = src[kIndexerQK / 8 + sIdx];
+        __nv_bfloat16 *elems = reinterpret_cast<__nv_bfloat16 *>(&v);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            elems[j] = __float2bfloat16_rn(__bfloat162float(elems[j]) * 0.25f);
+        reinterpret_cast<uint4 *>(scores + size_t(row) * kIndexerHeads)[sIdx] = v;
+    }
+}
+
+__device__ __forceinline__ float IndexerRoundBF16(float x) {
+    return __bfloat162float(__float2bfloat16(x));
+}
+
+// 3-in-1 fused DSA Indexer post-projection: Unpack Q/K/W + bit-exact LayerNorm(K) + bit-exact RoPE(Q).
+// 1 CTA (256 threads = 8 warps) per row. Eliminates 2 extra kernels and 2 global round-trips per DSA layer.
+__global__ void IndexerUnpackKeyNormRopeQ(const __nv_bfloat16 *__restrict__ packed,
+        __nv_bfloat16 *__restrict__ query, __nv_bfloat16 *__restrict__ key,
+        __nv_bfloat16 *__restrict__ scores,
+        const float *__restrict__ kNormWeight, const float *__restrict__ kNormBias,
+        const float *__restrict__ positions, float theta, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int t = threadIdx.x;
+    const int lane = t & 31, warp = t >> 5;
+    const __nv_bfloat16 *rowPacked = packed + size_t(row) * kIndexerQKW;
+
+    __shared__ float cosine[32], sine[32];
+    __shared__ float kSum[64], kSq[64];
+    __shared__ float kMean, kDev;
+
+    // Warp 0: RoPE cos/sin (rotaryDim = 64 -> 32 pairs), exact match to RopeToken.
+    if (t < 32) {
+        const float angle = positions[row] * powf(theta, -2.0f * t / 64.0f);
+        cosine[t] = IndexerRoundBF16(cosf(angle));
+        sine[t] = IndexerRoundBF16(sinf(angle));
+    }
+
+    // Threads 0..63: 64-lane LayerNorm(K) reduction, exact match to NormalizeIndexerKey.
+    float kx0 = 0.0f, kx1 = 0.0f;
+    if (t < 64) {
+        const __nv_bfloat16 *kSrc = rowPacked + kIndexerQ;
+        kx0 = __bfloat162float(kSrc[t]);
+        kx1 = __bfloat162float(kSrc[t + 64]);
+        kSum[t] = kx0 + kx1;
+        kSq[t] = kx0 * kx0 + kx1 * kx1;
+    }
+
+    // Threads 128..129: unpack & scale 16 head weights (2 x uint4 = 16 BF16s).
+    if (t == 128 || t == 129) {
+        const int sIdx = t - 128;
+        uint4 v = reinterpret_cast<const uint4 *>(rowPacked + kIndexerQK)[sIdx];
+        __nv_bfloat16 *elems = reinterpret_cast<__nv_bfloat16 *>(&v);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            elems[j] = __float2bfloat16_rn(__bfloat162float(elems[j]) * 0.25f);
+        reinterpret_cast<uint4 *>(scores + size_t(row) * kIndexerHeads)[sIdx] = v;
+    }
+
+    __syncthreads();
+
+    // Exact 64->32->16->8->4->2->1 tree reduction on warp 0.
+    if (t < 32) {
+        float s = kSum[t] + kSum[t + 32];
+        float q = kSq[t] + kSq[t + 32];
+        #pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, stride);
+            q += __shfl_down_sync(0xffffffffu, q, stride);
+        }
+        if (t == 0) {
+            const float m = s / 128.0f;
+            float dev = q + m * m * 128.0f - 2.0f * m * 128.0f * m;
+            kMean = m;
+            kDev = static_cast<float>(sqrt(dev / 128.0 + 1e-10));
+        }
+    }
+
+    // All 8 warps unpack + RoPE all 16 query heads (2 heads/warp, 128 dims/head) while kMean/kDev broadcast.
+    const float c = cosine[lane], sn = sine[lane];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int head = warp + h * 8;
+        const __nv_bfloat16 *qSrc = rowPacked + head * 128;
+        __nv_bfloat16 *qDst = query + (size_t(row) * kIndexerHeads + head) * 128;
+        const float a = __bfloat162float(qSrc[lane]);
+        const float b = __bfloat162float(qSrc[lane + 32]);
+        qDst[lane] = __float2bfloat16(IndexerRoundBF16(a * c) - IndexerRoundBF16(b * sn));
+        qDst[lane + 32] = __float2bfloat16(IndexerRoundBF16(b * c) + IndexerRoundBF16(a * sn));
+        // Non-rotary tail: 64 BF16s (cols 64..127) = 32 x uint32 (2 BF16s per lane).
+        reinterpret_cast<uint32_t *>(qDst + 64)[lane] = reinterpret_cast<const uint32_t *>(qSrc + 64)[lane];
+    }
+
+    __syncthreads();
+
+    if (t < 64) {
+        __nv_bfloat16 *kDst = key + size_t(row) * kIndexerDim;
+        const float m = kMean, d = kDev;
+        kDst[t] = __float2bfloat16_rn((kx0 - m) / d * kNormWeight[t] + kNormBias[t]);
+        kDst[t + 64] = __float2bfloat16_rn((kx1 - m) / d * kNormWeight[t + 64] + kNormBias[t + 64]);
+    }
 }
 }
 
@@ -1486,18 +1593,21 @@ bool FastllmCudaSm90ProjectVerifyIndexer(const fastllm::Data &input, const fastl
 
 bool FastllmCudaIndexerProjection(const fastllm::Data &input,
         const fastllm::Data &wq, const fastllm::Data &wk, const fastllm::Data &weights,
-        fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch) {
+        fastllm::Data &query, fastllm::Data &key, fastllm::Data &scores, fastllm::Data &scratch,
+        const fastllm::Data *kNormWeight, const fastllm::Data *kNormBias,
+        const fastllm::Data *positions, int rotaryDim, float theta, bool *fusedNormRope) {
+    if (fusedNormRope) *fusedNormRope = false;
     if (!IndexerProjectionLayout(input, wq, wk, weights)) return false;
     const size_t rows = input.Count(0) / kIndexerInput;
-    // Limit fusion to measured decode batches; larger GEMMs keep the fallback.
-    if (rows == 0 || rows > 256) return false;
+    // Limit fusion to measured decode/verify batches; larger GEMMs keep the fallback.
+    if (rows == 0 || rows > 1024) return false;
     auto prepare = [&](fastllm::Data &output, int width) {
         auto dims = input.dims;
         dims.back() = width;
         output.dataType = fastllm::BFLOAT16;
         output.Resize(dims);
         output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
-        output.Allocate();
+        output.Allocate(false);
     };
     prepare(query, kIndexerQ); prepare(key, kIndexerDim); prepare(scores, kIndexerHeads);
     const auto *x = (const __nv_bfloat16 *)input.cudaData;
@@ -1514,8 +1624,25 @@ bool FastllmCudaIndexerProjection(const fastllm::Data &input,
         if (rows <= 64 || rows > 128 || FastllmCudaRuntimeArch() != 103 ||
             !ProjectWideVerifyIndexer(rows, input, wq, scratch.cudaData))
             ProjectIndexerRows(input, wq, rows, scratch.cudaData);
-        IndexerProjectionUnpack<<<(rows * kIndexerQKW + 255) / 256, 256>>>(
-            (const __nv_bfloat16 *)scratch.cudaData, q, k, s, rows);
+        const bool canFuse = fusedNormRope && kNormWeight && kNormBias && positions &&
+            rotaryDim == 64 && theta > 0.0f &&
+            kNormWeight->dataType == fastllm::FLOAT32 && kNormBias->dataType == fastllm::FLOAT32 &&
+            positions->dataType == fastllm::FLOAT32 &&
+            kNormWeight->dataDevice == fastllm::DataDevice::CUDA && kNormBias->dataDevice == fastllm::DataDevice::CUDA &&
+            positions->dataDevice == fastllm::DataDevice::CUDA &&
+            kNormWeight->cudaData && kNormBias->cudaData && positions->cudaData &&
+            kNormWeight->Count(0) == kIndexerDim && kNormBias->Count(0) == kIndexerDim &&
+            positions->Count(0) >= rows;
+        if (canFuse) {
+            IndexerUnpackKeyNormRopeQ<<<static_cast<unsigned>(rows), 256>>>(
+                (const __nv_bfloat16 *)scratch.cudaData, q, k, s,
+                (const float *)kNormWeight->cudaData, (const float *)kNormBias->cudaData,
+                (const float *)positions->cudaData, theta, static_cast<int>(rows));
+            *fusedNormRope = true;
+        } else {
+            IndexerProjectionUnpack<<<static_cast<unsigned>(rows), 256>>>(
+                (const __nv_bfloat16 *)scratch.cudaData, q, k, s, static_cast<int>(rows));
+        }
     }
     return true;
 }

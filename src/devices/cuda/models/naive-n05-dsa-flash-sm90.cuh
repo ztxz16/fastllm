@@ -676,54 +676,14 @@ __device__ __forceinline__ void ResolveDecodeTileKeys(const FastllmNaiveDSARow &
     StoreDecodeResolvedKey(r, key, kPhysDst, vPhysDst, tid);
 }
 
-__device__ __forceinline__ void PrefetchKTileFp8Base(Fp8KRegs &regs, const uint8_t *base, const int *kPhys,
-                                                     int keyStride, int kh, int tid) {
-    const int headOff = kh * kQkDim;
-    const int rA0 = tid >> 3;
-    const int cA = (tid & 7) << 4;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const int r = rA0 + (q << 4);
-        regs.a[q] = LoadFp8KeyVector(base, kPhys[r], keyStride, headOff + cA);
-    }
-    const int rB0 = tid >> 2;
-    const int cB = headOff + 128 + ((tid & 3) << 4);
-    regs.b0 = LoadFp8KeyVector(base, kPhys[rB0], keyStride, cB);
-    regs.b1 = LoadFp8KeyVector(base, kPhys[rB0 + 32], keyStride, cB);
-}
-
-__device__ __forceinline__ void LoadVTileFp8AndResolveDecode(
-        uint16_t *vSmem, const FastllmNaiveDSARow &r, int len, int n,
-        const int *vPhys, int valStride, int kh,
-        bool hasNext, int nextFirst, int *kPhysNext, int *vPhysNext, int tid) {
-    const uint8_t *base = reinterpret_cast<const uint8_t *>(r.value);
-    const int headOff = kh * kValDim;
-    const int nextKey = hasNext ? LoadDecodeKey(r, len, n, nextFirst, tid) : -1;
-    const int r0 = tid >> 3;
-    const int c16 = (tid & 7) << 4;
-    const bool oddSlab = (tid & 4) != 0;
-    uint4 raw[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const int row = r0 + (q << 4);
-        const int phys = vPhys[row];
-        if (phys >= 0) {
-            raw[q] = Ld128KV(base + (size_t)phys * valStride + headOff + c16);
-        } else {
-            raw[q] = make_uint4(0, 0, 0, 0);
-        }
-    }
-    if (hasNext) {
-        StoreDecodeResolvedKey(r, nextKey, kPhysNext, vPhysNext, tid);
-    }
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const int row = r0 + (q << 4);
-        const uint4 lo = ConvertFp8x8ToFp16(make_uint2(raw[q].x, raw[q].y));
-        const uint4 hi = ConvertFp8x8ToFp16(make_uint2(raw[q].z, raw[q].w));
-        *reinterpret_cast<uint4 *>(vSmem + Offset64(row, c16 + (oddSlab ? 8 : 0))) = oddSlab ? hi : lo;
-        *reinterpret_cast<uint4 *>(vSmem + Offset64(row, c16 + (oddSlab ? 0 : 8))) = oddSlab ? lo : hi;
-    }
+// Reconstruct the exact finite high byte used by the QK WGMMA. Using a
+// packed FP8-to-half round trip here corrupts the residual on SM90/CUDA 12.9.
+__device__ __forceinline__ float DecodeFiniteE4M3(uint8_t bits) {
+    const int exponent = (bits >> 3) & 15;
+    const int mantissa = bits & 7;
+    const float magnitude = ldexpf(static_cast<float>(exponent ? 8 + mantissa : mantissa),
+                                   exponent ? exponent - 10 : -9);
+    return (bits & 0x80) ? -magnitude : magnitude;
 }
 
 __device__ __forceinline__ int Offset8_128(int row, int col) {
@@ -833,7 +793,7 @@ __global__ __launch_bounds__(kThreads, 4) void FlashDecodeFp8Kernel(
     const int n = r.indices ? r.selectedCount : len;
     const int valStride = kvHeads * kValDim;
 
-    // Exact 2-term FP8 E4M3 split of BF16 Q into swizzled SMEM (preserves full 7-bit BF16 mantissa).
+    // Split BF16 Q into two scaled E4M3 components in swizzled shared memory.
     const BF *qBase = query + ((size_t)row * heads + h0) * kQkDim;
     {
         const int qh = tid >> 3, qt = tid & 7;
@@ -864,8 +824,8 @@ __global__ __launch_bounds__(kThreads, 4) void FlashDecodeFp8Kernel(
             for (int u = 0; u < 4; ++u) {
                 const float a = fq[it][u * 2], b = fq[it][u * 2 + 1];
                 p[u] = __nv_cvt_float2_to_fp8x2(make_float2(a * invHi, b * invHi), __NV_SATFINITE, __NV_E4M3);
-                const __half2 h2 = __nv_cvt_fp8x2_to_halfraw2(p[u], __NV_E4M3);
-                const float2 f2 = __half22float2(h2);
+                const float2 f2 = make_float2(DecodeFiniteE4M3(static_cast<uint8_t>(p[u])),
+                                              DecodeFiniteE4M3(static_cast<uint8_t>(p[u] >> 8)));
                 res[it][u * 2]     = a - f2.x * scHi;
                 res[it][u * 2 + 1] = b - f2.y * scHi;
                 rmx = fmaxf(rmx, fmaxf(fabsf(res[it][u * 2]), fabsf(res[it][u * 2 + 1])));
