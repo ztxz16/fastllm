@@ -52,7 +52,8 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
         Data lowRank;
         auto lrDims = normalized.dims;
         lrDims.back() = rank;
-        const DataType lrType = (tcReady) ? FLOAT16 : FLOAT32;
+        // The SM75 tensor-core down projection produces FP32 activations.
+        const DataType lrType = tcReady && arch >= 80 ? FLOAT16 : FLOAT32;
         if (!PrepareOutput(lowRank, lrType, lrDims, FastllmCudaGetDevice())) return false;
         AssertInFastLLM(Qwen4HyperProjectReference(source, down, inject, lowRank, injection, groups),
                         "Qwen HC decode projection failed");

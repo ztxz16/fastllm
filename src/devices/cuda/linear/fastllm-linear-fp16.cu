@@ -4697,8 +4697,8 @@ static bool FastllmCudaMatMulFloat16PairSharedInput(
         fastllm::Data &secondWeight, fastllm::Data &secondOutput,
         int n, int m, int firstK, int secondK) {
     void *cudaInput = FastllmCudaPrepareInput(input);
-    float *cudaFirstOutput = (float*)FastllmCudaPrepareOutput(firstOutput);
-    float *cudaSecondOutput = (float*)FastllmCudaPrepareOutput(secondOutput);
+    void *cudaFirstOutput = FastllmCudaPrepareOutput(firstOutput);
+    void *cudaSecondOutput = FastllmCudaPrepareOutput(secondOutput);
     if (cudaInput == nullptr || cudaFirstOutput == nullptr ||
         cudaSecondOutput == nullptr) {
         if (cudaInput != nullptr) {
@@ -4732,19 +4732,20 @@ static bool FastllmCudaMatMulFloat16PairSharedInput(
     }
 
     auto handle = getFastllmCublasHandle();
-    auto project = [&](fastllm::Data &weight, float *output, int k) {
+    auto project = [&](fastllm::Data &weight, void *output, fastllm::DataType outputType, int k) {
+        const bool halfOutput = outputType == fastllm::FLOAT16;
 #ifdef CUDA_NO_TENSOR_CORE
         const float alpha = 1.0f, beta = 0.0f;
         const cublasStatus_t status = cublasGemmEx(
             handle, CUBLAS_OP_T, CUBLAS_OP_N, k, n, m,
             &alpha, (half*)weight.cudaData, CUDA_R_16F, m,
             cudaFp16Input, CUDA_R_16F, m, &beta,
-            output, CUDA_R_32F, k, CUDA_R_32F,
+            output, halfOutput ? CUDA_R_16F : CUDA_R_32F, k, CUDA_R_32F,
             static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
         return status == CUBLAS_STATUS_SUCCESS;
 #else
         half *cudaFp16Output =
-            (half*)FastllmCudaMalloc((size_t)n * k * sizeof(half));
+            halfOutput ? static_cast<half*>(output) : (half*)FastllmCudaMalloc((size_t)n * k * sizeof(half));
         if (cudaFp16Output == nullptr) {
             return false;
         }
@@ -4756,21 +4757,21 @@ static bool FastllmCudaMatMulFloat16PairSharedInput(
             cudaFp16Input, CUDA_R_16F, m, &beta,
             cudaFp16Output, CUDA_R_16F, k, CUDA_R_16F,
             static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
-        if (status == CUBLAS_STATUS_SUCCESS) {
+        if (!halfOutput && status == CUBLAS_STATUS_SUCCESS) {
             const int outputLength = n * k;
             const int outputThreads = std::min(256, outputLength);
             FastllmCudaHalf2FloatKernel<<<
                 (outputLength - 1) / outputThreads + 1, outputThreads>>>(
-                cudaFp16Output, output, outputLength);
+                cudaFp16Output, static_cast<float*>(output), outputLength);
         }
-        FastllmCudaFree(cudaFp16Output);
+        if (!halfOutput) FastllmCudaFree(cudaFp16Output);
         return status == CUBLAS_STATUS_SUCCESS;
 #endif
     };
 
     const bool success =
-        project(firstWeight, cudaFirstOutput, firstK) &&
-        project(secondWeight, cudaSecondOutput, secondK);
+        project(firstWeight, cudaFirstOutput, firstOutput.dataType, firstK) &&
+        project(secondWeight, cudaSecondOutput, secondOutput.dataType, secondK);
     if (convertInput) {
         FastllmCudaFree(cudaFp16Input);
     }
@@ -4958,14 +4959,15 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
     // require the SM80 tensor-core kernel; otherwise use the GEMM below.
 #if !defined(USE_ROCM)
     const int arch = FastllmCudaRuntimeArch();
-    const int mixTcMaxN = (m & 7) == 0 && arch >= 75 ? 64 : (arch == 70 ? 7 : 8);
+    const bool mixTc = (m & 7) == 0 && arch >= 75;
+    const int mixTcMaxN = mixTc ? 64 : (arch == 70 ? 7 : 8);
 #else
+    constexpr bool mixTc = false;
     constexpr int mixTcMaxN = 8;
 #endif
-    constexpr int mixFp16MaxN = 64;
     const bool lrIsHalf = (lowRank.dataType == fastllm::FLOAT16);
     if (n >= 2 && n <= mixTcMaxN &&
-        (lowRank.dataType == fastllm::FLOAT32 || (lrIsHalf && n <= mixFp16MaxN)) && !scales &&
+        (!lrIsHalf || mixTc) && !scales &&
         fastllm::qwen4::SupportsSingleProjectedMix(upWeight, groups) &&
         ((uintptr_t(lowRank.cudaData) | uintptr_t(upWeight.cudaData)) & 15) == 0) {
         const int channels = k / groups;
@@ -4980,7 +4982,7 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
             return false;
         }
 #if !defined(USE_ROCM)
-        if (arch >= 75 && (m & 7) == 0) {
+        if (mixTc) {
             const int gridX = (channels + 15) / 16;
             if (arch >= 80 && n <= 8) {
                 auto launchV2Typed = [&](auto rtTag, auto stgTag, auto *inPtrTag) {
@@ -5029,7 +5031,7 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
                 if (n <= 16) return dispatchV2(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
                 return dispatchV2(std::integral_constant<int, 32>{}, std::integral_constant<int, 3>{});
             }
-            if (n <= 8) {
+            if (n <= 8 && !lrIsHalf) {
 #if CUDART_VERSION >= 12000
                 if (Qwen4HyperProjectSupportsPdl()) {
                     cudaLaunchAttribute attr{};
@@ -5487,7 +5489,7 @@ static bool Qwen4HyperProjectReference(
         else launchProjMulti(std::integral_constant<int, 32>{});
     } else
 #endif
-    if (n >= 2 && n <= 8 && (m & 7) == 0 && m <= 8192 &&
+    if (!inputIsHalf && !actIsHalf && n >= 2 && n <= 8 && (m & 7) == 0 && m <= 8192 &&
         ((uintptr_t(cudaInput) | uintptr_t(downWeight.cudaData) | uintptr_t(injectionWeight.cudaData)) & 15) == 0) {
         auto launchMulti = [&](auto staticRows) {
             constexpr int SR = decltype(staticRows)::value;
@@ -5526,7 +5528,8 @@ static bool Qwen4HyperProjectReference(
             else launchMulti(std::integral_constant<int, 4>{});
         } else if (n == 8) launchMulti(std::integral_constant<int, 8>{});
         else launchMulti(std::integral_constant<int, 0>{});
-    } else if (n == 8) {
+    } else if (inputIsHalf || actIsHalf || n == 8) {
+        // The remaining row kernels require FP32 input and output.
         FastllmCudaFinishInput(input, cudaInput);
         FastllmCudaFinishOutput(activated, cudaActivated);
         FastllmCudaFinishOutput(injection, cudaInjection);
