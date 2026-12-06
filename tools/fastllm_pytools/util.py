@@ -1040,7 +1040,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='启用主机 KV 缓存；JSON 参数，如 {"max_tokens":32768,"retrieval_interval":64}。默认关闭（--auto 可按预算启用 Qwen4 精确换页），Qwen3/3.5 单请求稀疏检索；Qwen4/QSA 混合推理精确换页；MiMo/Naive CUDA TP 支持多请求精确 DSA KV 缓存，需先设置 --max_batch')
     parser.add_argument('--kv_cache_limit', type = str, default = "auto",  help = 'kv缓存最大使用量')
     parser.add_argument('--kernel-tune', choices=('off', 'quick', 'cache'), default=None,
-                        help='Kernel selection: off, bounded warmup measurement (quick), or cached plans; default quick with --auto, otherwise off')
+                        help='Kernel selection: off, bounded warmup measurement (quick), or cached plans; default depends on the --auto placement, otherwise off')
     parser.add_argument('--kernel-policy', default='', help='JSON kernel policy: budget_ms, max_l2, force, deny')
     parser.add_argument('--kernel-profile', default='', help='Read/write measured kernel profile JSON')
     parser.add_argument('--max_batch', type = int, default = -1,  help = '每次最多同时推理的询问数量')
@@ -1275,6 +1275,8 @@ def make_normal_llm_model(args, startup_progress = None):
 
     # Resolve after saved JSON/CLI precedence, before model-specific fast paths.
     from .kernel_policy import resolve_mode
+    if getattr(args, "auto", False) and getattr(args, "kernel_tune", None) is not None:
+        args._auto_explicit = sorted(set(getattr(args, "_auto_explicit", ())) | {"kernel_tune"})
     resolve_mode(args)
 
     if getattr(args, "engram_path", None):

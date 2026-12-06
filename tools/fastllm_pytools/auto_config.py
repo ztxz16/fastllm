@@ -1055,6 +1055,18 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
             key: os.environ[key] for key in hybrid_defaults}
     result["automatic"]["kv_streaming"] = "kvmem" in result
     result["automatic"]["cuda_graph"] = graph_enabled
+    kernel_options = {"kernel_tune", "kernel_policy", "kernel_profile"}
+    if (result["resident_layers"] == model.layers and
+            (model.family, model.layers, model.hidden, model.intermediate, model.experts, model.topk) ==
+            ("qwen4", 40, 2048, 512, 256, 8) and
+            standard_moe_calibration_pair(tensors, model) == (-1, -1)):
+        # The backend's packed multi-projection dispatch is faster for this
+        # fully resident NVFP4 model and is absent from quick's candidate set.
+        from .kernel_policy import resolve_mode
+        if not kernel_options & explicit and not (chosen.kernel_policy or chosen.kernel_profile):
+            chosen.kernel_tune = "off"
+        result["automatic"]["kernel_tune"] = resolve_mode(chosen)
+        changed += ("kernel_tune",)
     result["automatic"]["dspark"] = chosen.dspark
     result["automatic"]["fast_prefill"] = chosen.fast_prefill
     result["automatic"]["low_gpu_mem"] = chosen.low_gpu_mem

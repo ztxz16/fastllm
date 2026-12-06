@@ -1357,6 +1357,41 @@ class AutoConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not visible'):
             self.resolve(self.args('--device', 'cuda:2'))
 
+    def test_qwen4_35b_nvfp4_full_gpu_kernel_default_follows_final_placement(self):
+        self.g.layers, self.g.hidden, self.g.intermediate = 40, 2048, 512
+        self.g.experts, self.g.topk = 256, 8
+        self.g.kv, self.g.state = [1024] * 40, [1 << 20] * 40
+        self.costs = ([64 << 20] * 40, [1 << 20] * 40, *self.costs[2:])
+        tensors = []
+        for name, columns in [('gate_proj', 2048), ('down_proj', 512)]:
+            weight = 'model.layers.0.mlp.experts.0.' + name + '.weight'
+            tensors.extend([memory.Tensor(weight, (64, columns // 2), 32 * columns, 'U8'),
+                            memory.Tensor(weight + '_scale', (64, columns // 16), 4 * columns, 'F8_E4M3')])
+
+        def plan(*flags, weights=tensors):
+            args = self.args('--threads', '4', *flags)
+            args.command = 'server'
+            from fastllm_pytools.kernel_policy import resolve_mode
+            resolve_mode(args)  # Model startup resolves the generic default before placement.
+            result = self.resolve(args, tensors=weights)
+            return args.kernel_tune, result
+
+        for flags in [('--device', 'cuda:0'), ('--tp', '2', '--mtp', '3', '--ngram_device', 'disk')]:
+            mode, result = plan(*flags)
+            self.assertEqual((mode, result['automatic']['kernel_tune'], result['resident_layers']),
+                             ('off', 'off', 40))
+        for flags, expected in [(('--kernel-tune', 'quick'), 'quick'),
+                                (('--kernel-tune', 'cache', '--kernel-profile', 'profile.json'), 'cache'),
+                                (('--kernel-profile', 'profile.json'), 'quick'),
+                                (('--kernel-policy', 'policy.json'), 'quick')]:
+            self.assertEqual(plan(*flags)[0], expected)
+        self.assertEqual(plan('--moe_device_layers', '-1')[0], 'quick')
+        self.assertEqual(plan(weights=[])[0], 'quick')
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        mode, result = plan('--tp', '2', '--draft', 'draft', '--speculative_algorithm', 'dflash')
+        self.assertEqual(mode, 'off')
+        self.assertNotIn('freeze_kernels_after_warmup', result['automatic'])
+
     def test_native_mtp_uses_resident_tp_verifier_when_it_fits(self):
         self.costs = ([2 * GiB] * 4, *self.costs[1:])
         args = self.args('--mtp', '3')
