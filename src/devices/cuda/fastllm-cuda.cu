@@ -14682,7 +14682,7 @@ static bool FastllmCudaFusedSelectExpert(
     bool useSelectedLogitFastPath =
         !ROUTER_SIGMOID && ROUTER_TOPK == 8 && !hasBias && needNorm;
     if (logits.dataType == fastllm::DataType::FLOAT16) {
-        if (useSelectedLogitFastPath && tokens <= 256 && FastllmCudaRuntimeArch() >= 80) {
+        if (useSelectedLogitFastPath && tokens <= 256 && FastllmCudaRuntimeArch() >= 75) {
             bool launchedPdl = false;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
             if (FastllmCudaRuntimeArch() >= 90) {
@@ -14743,7 +14743,7 @@ static bool FastllmCudaFusedSelectExpert(
                     needNorm ? 1 : 0, routeScale);
         }
     } else {
-        if (useSelectedLogitFastPath && tokens <= 256 && FastllmCudaRuntimeArch() >= 80) {
+        if (useSelectedLogitFastPath && tokens <= 256 && FastllmCudaRuntimeArch() >= 75) {
             bool launchedPdl = false;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
             if (FastllmCudaRuntimeArch() >= 90) {

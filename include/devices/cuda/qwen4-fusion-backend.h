@@ -65,6 +65,8 @@ struct ResidentExpertPrefill {
             std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared);
     bool TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
             std::vector<Data*> &experts, bool bf16Output, Data &output, Data &gateUp, Data &middle);
+    bool TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
+            std::vector<Data*> &experts, DataType outputType, Data &output, Data &gateUp, Data &middle);
     void FinishShared(Data &output) const;
 private:
     Data halfInput;

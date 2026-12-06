@@ -50,16 +50,15 @@ __device__ __forceinline__ float DescOrderToFloat(uint32_t desc) {
     return __uint_as_float(bits);
 }
 
-__global__ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *output, int *nanCounts, FastllmCudaTopKShard *sharded) {
+__global__ __launch_bounds__(256, 4)
+void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *output, int *nanCounts, FastllmCudaTopKShard *sharded) {
     using SortMax = cub::BlockRadixSort<float, Threads, 1>;
     using Sort1 = cub::BlockRadixSort<uint64_t, Threads, 1>;
-    using Sort4 = cub::BlockRadixSort<uint64_t, Threads, 4>;
     using ReduceInt = cub::BlockReduce<int, Threads>;
     using ScanInt = cub::BlockScan<int, Threads>;
     __shared__ union {
         typename SortMax::TempStorage sortMax;
         typename Sort1::TempStorage sort1;
-        typename Sort4::TempStorage sort4;
         typename ReduceInt::TempStorage reduce;
         typename ScanInt::TempStorage scan;
     } storage;
@@ -71,10 +70,10 @@ __global__ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *o
     const auto request = rows.row[blockIdx.y];
     const int blockBase = blockIdx.x * (Threads * 16);
     float scores[16];
-    int ids[16];
     int nanCount = 0;
     float threadMax = -INFINITY;
     const bool aligned = ((uintptr_t(request.logits + blockBase) & 15) == 0);
+    const bool compactKey = (vocab < (1 << 18));
 
 #pragma unroll
     for (int it = 0; it < 4; ++it) {
@@ -88,7 +87,6 @@ __global__ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *o
                 nanCount += isnan(val);
                 const float sc = isnan(val) ? -INFINITY : (val == 0.f ? 0.f : val);
                 scores[it * 4 + j] = sc;
-                ids[it * 4 + j] = base + j;
                 threadMax = fmaxf(threadMax, sc);
             }
         } else {
@@ -99,7 +97,6 @@ __global__ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *o
                 nanCount += isnan(val);
                 const float sc = isnan(val) ? -INFINITY : (val == 0.f ? 0.f : val);
                 scores[it * 4 + j] = sc;
-                ids[it * 4 + j] = tok < vocab ? tok : INT_MAX;
                 threadMax = fmaxf(threadMax, sc);
             }
         }
@@ -121,12 +118,27 @@ __global__ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *o
     __syncthreads();
     const float tau = sTau;
 
+    auto packKey = [&](float sc, int tok) -> uint64_t {
+        const uint32_t d = FloatToDescOrder(sc);
+        if (compactKey) {
+            const uint32_t tid18 = (tok < vocab) ? uint32_t(tok) : ((1u << 18) - 1u);
+            return (uint64_t(d) << 18) | tid18;
+        }
+        const uint32_t id32 = (tok < vocab) ? uint32_t(tok) : uint32_t(INT_MAX);
+        return (uint64_t(d) << 32) | id32;
+    };
+
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        if (scores[i] >= tau) {
-            const int pos = atomicAdd(&sCount, 1);
-            if (pos < 1024) {
-                sSurv[pos] = (uint64_t(FloatToDescOrder(scores[i])) << 32) | uint32_t(ids[i]);
+    for (int it = 0; it < 4; ++it) {
+        const int base = blockBase + it * (Threads * 4) + threadIdx.x * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float sc = scores[it * 4 + j];
+            if (sc >= tau) {
+                const int pos = atomicAdd(&sCount, 1);
+                if (pos < 1024) {
+                    sSurv[pos] = packKey(sc, base + j);
+                }
             }
         }
     }
@@ -138,11 +150,16 @@ __global__ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *o
         if (!threadIdx.x) sCount = 0;
         __syncthreads();
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            if (scores[i] > tau) {
-                const int pos = atomicAdd(&sCount, 1);
-                if (pos < 1024) {
-                    sSurv[pos] = (uint64_t(FloatToDescOrder(scores[i])) << 32) | uint32_t(ids[i]);
+        for (int it = 0; it < 4; ++it) {
+            const int base = blockBase + it * (Threads * 4) + threadIdx.x * 4;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float sc = scores[it * 4 + j];
+                if (sc > tau) {
+                    const int pos = atomicAdd(&sCount, 1);
+                    if (pos < 1024) {
+                        sSurv[pos] = packKey(sc, base + j);
+                    }
                 }
             }
         }
@@ -150,9 +167,9 @@ __global__ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *o
         int cur = sCount;
         const int need = Capacity - cur;
         if (need > 0) {
-            const uint32_t tauDesc = FloatToDescOrder(tau);
             int filled = 0;
             for (int it = 0; it < 4 && filled < need; ++it) {
+                const int base = blockBase + it * (Threads * 4) + threadIdx.x * 4;
                 int localEq = 0;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) localEq += (scores[it * 4 + j] == tau);
@@ -164,7 +181,7 @@ __global__ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *o
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         if (scores[it * 4 + j] == tau && w < need) {
-                            sSurv[cur + w] = (uint64_t(tauDesc) << 32) | uint32_t(ids[it * 4 + j]);
+                            sSurv[cur + w] = packKey(tau, base + j);
                             ++w;
                         }
                     }
@@ -179,35 +196,49 @@ __global__ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *o
     }
 
     const int finalNan = sNanTotal;
+    auto sort256 = [&](uint64_t (&k1)[1]) {
+        if (compactKey) Sort1(storage.sort1).Sort(k1, 0, 50);
+        else Sort1(storage.sort1).Sort(k1);
+    };
+    uint64_t k1[1];
     if (total <= Threads) {
-        uint64_t k1[1] = {threadIdx.x < total ? sSurv[threadIdx.x] : ~0ULL};
-        Sort1(storage.sort1).Sort(k1);
-        if (threadIdx.x < Capacity) {
-            const uint64_t kv = k1[0];
-            const int id = int(uint32_t(kv & 0xffffffffULL));
-            const float sc = (kv == ~0ULL) ? -INFINITY : DescOrderToFloat(uint32_t(kv >> 32));
-            const int tok = (kv == ~0ULL || id == INT_MAX) ? -1 : id;
-            StoreCandidate(output, sharded, blocks, threadIdx.x, {sc, tok}, finalNan);
-        }
+        k1[0] = threadIdx.x < total ? sSurv[threadIdx.x] : ~0ULL;
+        sort256(k1);
     } else {
-        uint64_t k4[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int idx = threadIdx.x * 4 + i;
-            k4[i] = idx < total ? sSurv[idx] : ~0ULL;
-        }
-        Sort4(storage.sort4).Sort(k4);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int rank = threadIdx.x * 4 + i;
-            if (rank < Capacity) {
-                const uint64_t kv = k4[i];
-                const int id = int(uint32_t(kv & 0xffffffffULL));
-                const float sc = (kv == ~0ULL) ? -INFINITY : DescOrderToFloat(uint32_t(kv >> 32));
-                const int tok = (kv == ~0ULL || id == INT_MAX) ? -1 : id;
-                StoreCandidate(output, sharded, blocks, rank, {sc, tok}, finalNan);
+        // Reduce up to 4 chunks of 256 survivors down to 4*64=256 using Sort1 only (eliminates Sort4 smem/regs!).
+        const int nChunks = (total + Threads - 1) >> 8;
+        uint64_t topBuf[1] = {~0ULL};
+        for (int ch = 0; ch < nChunks; ++ch) {
+            const int idx = ch * Threads + threadIdx.x;
+            k1[0] = idx < total ? sSurv[idx] : ~0ULL;
+            sort256(k1);
+            __syncthreads();
+            if (threadIdx.x < Capacity) {
+                sSurv[ch * Capacity + threadIdx.x] = k1[0];
             }
+            __syncthreads();
         }
+        k1[0] = threadIdx.x < (nChunks * Capacity) ? sSurv[threadIdx.x] : ~0ULL;
+        sort256(k1);
+        (void)topBuf;
+    }
+    if (threadIdx.x < Capacity) {
+        const uint64_t kv = k1[0];
+        float sc;
+        int tok;
+        if (kv == ~0ULL) {
+            sc = -INFINITY;
+            tok = -1;
+        } else if (compactKey) {
+            const uint32_t id18 = uint32_t(kv & ((1u << 18) - 1u));
+            sc = DescOrderToFloat(uint32_t(kv >> 18));
+            tok = (id18 == ((1u << 18) - 1u)) ? -1 : int(id18);
+        } else {
+            const int id = int(uint32_t(kv & 0xffffffffULL));
+            sc = DescOrderToFloat(uint32_t(kv >> 32));
+            tok = (id == INT_MAX) ? -1 : id;
+        }
+        StoreCandidate(output, sharded, blocks, threadIdx.x, {sc, tok}, finalNan);
     }
 }
 

@@ -37,8 +37,9 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     if (SharesStorage(mixed, injection)) return false;
     // Let a configured kernel policy evaluate its FP32 projection candidates.
     if (!halfNormalized && kernels::Enabled()) return false;
-    if (count <= 8) {
-        if (scales || count == 0 || groups != 4 ||
+    const int tcMax = (arch == 75) ? 32 : 8;
+    if (count <= (uint64_t)tcMax && !scales) {
+        if (count == 0 || groups != 4 ||
             (width & 7) != 0 || width > 8192 || (rank & 7) != 0) return false;
         auto dims = normalized.dims;
         dims.back() = groups;
@@ -84,7 +85,8 @@ bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *hal
                  Data &inject, Data &up, int groups, DataType mixedType, Data &mixed, Data &injection) {
     if (normalized.dims.empty() || normalized.dims.back() <= 0) return false;
     const auto rows = normalized.Count(0) / normalized.dims.back();
-    return (independentDecode || (halfNormalized ? rows >= 32 : rows <= 8)) &&
+    const uint64_t tcMax = (FastllmCudaRuntimeArch() == 75) ? 32 : 8;
+    return (independentDecode || (halfNormalized ? rows >= 32 : rows <= tcMax)) &&
         RunHyperMix(normalized, halfNormalized, down, inject, up, groups, mixedType, mixed, injection, nullptr, nullptr);
 }
 

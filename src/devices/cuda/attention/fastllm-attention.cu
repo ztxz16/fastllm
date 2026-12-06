@@ -569,10 +569,13 @@ __global__ void FastllmAttentionMaskKernel(float* a, float *b, float maskValue, 
     int on = blockIdx.x / m;
     int om = blockIdx.x % m;
     int o = on * m + om;
-    int idx = threadIdx.x;
-    for (int i = idx; i < spatial; i += THREAD_PER_BLOCK) {
-        if (b[on * spatial + i] > 0.99) {
-            a[o * spatial + i] = maskValue;
+    const size_t step = (size_t)gridDim.y * THREAD_PER_BLOCK;
+    const size_t start = (size_t)blockIdx.y * THREAD_PER_BLOCK + threadIdx.x;
+    float *ao = a + (size_t)o * spatial;
+    const float *bo = b + (size_t)on * spatial;
+    for (size_t i = start; i < (size_t)spatial; i += step) {
+        if (bo[i] > 0.99f) {
+            ao[i] = maskValue;
         }
     }
 }
@@ -582,12 +585,54 @@ __global__ void FastllmAttentionMaskKernel(half *a, half *b, half maskValue, int
     int on = blockIdx.x / m;
     int om = blockIdx.x % m;
     int o = on * m + om;
-    int idx = threadIdx.x;
-    for (int i = idx; i < spatial; i += THREAD_PER_BLOCK) {
-        if (__half2float(b[on * spatial + i]) > 0.99) {
-            a[o * spatial + i] = maskValue;
+    half *ao = a + (size_t)o * spatial;
+    const half *bo = b + (size_t)on * spatial;
+    const half thresh = __float2half(0.99f);
+    if ((spatial & 7) == 0 && (((uintptr_t)ao | (uintptr_t)bo) & 15) == 0) {
+        const size_t vecs = (size_t)spatial >> 3;
+        const size_t step = (size_t)gridDim.y * THREAD_PER_BLOCK;
+        const size_t start = (size_t)blockIdx.y * THREAD_PER_BLOCK + threadIdx.x;
+        uint4 *a4 = reinterpret_cast<uint4 *>(ao);
+        const uint4 *b4 = reinterpret_cast<const uint4 *>(bo);
+        for (size_t i = start; i < vecs; i += step) {
+            const uint4 bv = b4[i];
+            const half *bh = reinterpret_cast<const half *>(&bv);
+            uint32_t mBits = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (__hgt(bh[k], thresh)) mBits |= (1u << k);
+            }
+            if (mBits == 0xffu) {
+                uint4 mv;
+                half *mh = reinterpret_cast<half *>(&mv);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) mh[k] = maskValue;
+                a4[i] = mv;
+            } else if (mBits != 0) {
+                uint4 av = a4[i];
+                half *ah = reinterpret_cast<half *>(&av);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (mBits & (1u << k)) ah[k] = maskValue;
+                }
+                a4[i] = av;
+            }
+        }
+        return;
+    }
+    const size_t step = (size_t)gridDim.y * THREAD_PER_BLOCK;
+    const size_t start = (size_t)blockIdx.y * THREAD_PER_BLOCK + threadIdx.x;
+    for (size_t i = start; i < (size_t)spatial; i += step) {
+        if (__hgt(bo[i], thresh)) {
+            ao[i] = maskValue;
         }
     }
+}
+
+static inline dim3 FastllmAttentionMaskGrid(int nm, int spatial, bool isHalf) {
+    const int elemsPerBlock = isHalf ? (256 * 8) : 256;
+    const int gy = std::max(1, std::min(256, (spatial + elemsPerBlock - 1) / elemsPerBlock));
+    return dim3(nm, gy);
 }
 
 template <int THREAD_PER_BLOCK, typename T>
@@ -1551,7 +1596,7 @@ printf("n = %d, m = %d, k = %d, spend %f s, gops = %f\n", n, m, k, spend, gops);
 
         if (maskd) {
             int spatial = q1 * k1, n = batch, m = q0 / batch;
-            FastllmAttentionMaskKernel <256> <<< n * m, 256>>>(qk, maskd, __float2half_rn(-10000), n, m, spatial);
+            FastllmAttentionMaskKernel <256> <<< FastllmAttentionMaskGrid(n * m, spatial, true), 256>>>(qk, maskd, __float2half_rn(-10000), n, m, spatial);
         } else if (batch == 1 && maskType == 0 && q1 > 1) {
             // 没有显式 mask 且为 prefill（q1>1）时按因果方式屏蔽未来 token。
             // qk 物理布局为 [q0, q1, k1]，对每个 head 单独应用因果 mask。
@@ -1991,7 +2036,7 @@ bool FastllmCudaAttention(const fastllm::Data &q, const fastllm::Data &k, const 
 
         if (maskd) {
             int spatial = q1 * k1, n = batch, m = q0 / batch;
-            FastllmAttentionMaskKernel <256> <<< n * m, 256>>>(qk, maskd, -10000, n, m, spatial);
+            FastllmAttentionMaskKernel <256> <<< FastllmAttentionMaskGrid(n * m, spatial, false), 256>>>(qk, maskd, -10000, n, m, spatial);
         } else if (batch == 1 && maskType == 0 && q1 > 1) {
             // qk is laid out as [q0, q1, k1]. Apply the causal mask per head;
             // base=k1-q1 also covers chunked prefill with an existing KV cache.
@@ -2587,10 +2632,10 @@ bool FastllmCudaAttentionMask(fastllm::Data &input, const fastllm::Data &mask, f
     float *maskData = (float *) FastllmCudaPrepareInput(mask);
 
     if (input.dataType == fastllm::DataType::FLOAT32) {
-        FastllmAttentionMaskKernel <256> <<< n * m, 256>>>(cudaData, maskData, maskValue,
+        FastllmAttentionMaskKernel <256> <<< FastllmAttentionMaskGrid(n * m, spatial, false), 256>>>(cudaData, maskData, maskValue,
                                                        n, m, spatial);
     } else {
-        FastllmAttentionMaskKernel <256> <<< n * m, 256>>>((half*)cudaData, (half*)maskData, __float2half(maskValue),
+        FastllmAttentionMaskKernel <256> <<< FastllmAttentionMaskGrid(n * m, spatial, true), 256>>>((half*)cudaData, (half*)maskData, __float2half(maskValue),
                                                         n, m, spatial);
     }
     FastllmCudaFinishInput(mask, maskData);

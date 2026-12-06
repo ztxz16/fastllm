@@ -2270,6 +2270,10 @@ bool FastllmCudaTryMarlinPrefillAddShared(const fastllm::Data &input, const fast
         const fastllm::Data &score, const fastllm::Data &shared, fastllm::Data &output,
         fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, bool bf16Output = false,
         const fastllm::Data *sharedGate = nullptr);
+bool FastllmCudaTryMarlinPrefillAddSharedTyped(const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, const fastllm::Data &shared, fastllm::Data &output,
+        fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, fastllm::DataType outputType,
+        const fastllm::Data *sharedGate);
 // Independent BF16 rows preserve the batch-1 Marlin reduction schedule.
 // Returns false before launching when the shape cannot share bounded scratch.
 bool FastllmCudaMergeMOENVFP4E4M3MarlinRows(

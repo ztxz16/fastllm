@@ -199,62 +199,79 @@ namespace {
     }
 
     __global__ __launch_bounds__(128)
-    void Qwen4PrefillRecurrentKernel(const float *qkv, const float *qk,
-            const float2 *gates, const float *initial, float *state, float *output,
+    void Qwen4PrefillRecurrentKernel(const float * __restrict__ qkv, const float * __restrict__ qk,
+            const float2 * __restrict__ gates, const float * __restrict__ initial,
+            float * __restrict__ state, float * __restrict__ output,
             int keyHeads, int valueHeads, int sequence) {
-        const int head = blockIdx.x / 4 % valueHeads;
-        const int batch = blockIdx.x / (4 * valueHeads);
-        const int first = (blockIdx.x % 4) * 32;
-        const int tid = threadIdx.x, col = tid % 32, group = tid / 32;
+        // SPLIT=8 blocks per valueHead (16 V-cols/block, 8 K-groups x 16 K-elems/thread):
+        // doubles SM occupancy vs SPLIT=4 and cuts barriers from 3 to 2 per token via double-buffered q/k.
+        constexpr int SPLIT = 8;
+        constexpr int V_COLS = 16;
+        constexpr int K_PER_T = 16;
+        const int head = (blockIdx.x / SPLIT) % valueHeads;
+        const int batch = blockIdx.x / (SPLIT * valueHeads);
+        const int first = (blockIdx.x % SPLIT) * V_COLS;
+        const int tid = threadIdx.x;
+        const int col = tid & (V_COLS - 1);
+        const int group = tid >> 4;
+        const int warp = tid >> 5;
         const int keyHead = head / (valueHeads / keyHeads);
         const size_t channels = size_t(2 * keyHeads + valueHeads) * 128;
         const size_t stateBase = (size_t(batch) * valueHeads + head) * 128 * 128;
-        __shared__ float query[128], key[128], memoryPart[4][32], outputPart[4][32];
-        float values[32];
+        __shared__ float query[2][128], key[2][128], memoryPart[4][V_COLS], outputPart[4][V_COLS];
+        float values[K_PER_T];
         #pragma unroll
-        for (int i = 0; i < 32; ++i)
-            values[i] = initial[stateBase + (group * 32 + i) * 128 + first + col];
+        for (int i = 0; i < K_PER_T; ++i)
+            values[i] = initial[stateBase + (group * K_PER_T + i) * 128 + first + col];
         size_t row = size_t(batch) * sequence;
         const float *norm = qk + (row * keyHeads + keyHead) * 256;
-        float nextQ = norm[tid], nextK = norm[128 + tid];
+        query[0][tid] = norm[tid];
+        key[0][tid] = norm[128 + tid];
         float nextV = qkv[row * channels + (2 * keyHeads + head) * 128 + first + col];
         float2 nextGate = gates[row * valueHeads + head];
+        __syncthreads();
         for (int t = 0; t < sequence; ++t, ++row) {
-            query[tid] = nextQ; key[tid] = nextK;
+            const int cur = t & 1, nxt = cur ^ 1;
             const float v = nextV, decay = nextGate.x, beta = nextGate.y;
-            __syncthreads();
+            float nQ = 0.f, nK = 0.f;
             if (t + 1 < sequence) {
                 norm = qk + ((row + 1) * keyHeads + keyHead) * 256;
-                nextQ = norm[tid]; nextK = norm[128 + tid];
+                nQ = norm[tid]; nK = norm[128 + tid];
                 nextV = qkv[(row + 1) * channels + (2 * keyHeads + head) * 128 + first + col];
                 nextGate = gates[(row + 1) * valueHeads + head];
             }
-            float memory = 0;
+            float memory = 0.f;
             #pragma unroll
-            for (int i = 0; i < 32; ++i) {
+            for (int i = 0; i < K_PER_T; ++i) {
                 values[i] *= decay;
-                memory += values[i] * key[group * 32 + i];
+                memory = fmaf(values[i], key[cur][group * K_PER_T + i], memory);
             }
-            memoryPart[group][col] = memory;
+            memory += __shfl_xor_sync(0xffffffff, memory, V_COLS);
+            if ((tid & 31) < V_COLS) memoryPart[warp][col] = memory;
             __syncthreads();
             const float sum = ((memoryPart[0][col] + memoryPart[1][col]) +
                                memoryPart[2][col]) + memoryPart[3][col];
             const float delta = (v - sum) * beta;
-            float result = 0;
+            float result = 0.f;
             #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                values[i] += key[group * 32 + i] * delta;
-                result += values[i] * query[group * 32 + i];
+            for (int i = 0; i < K_PER_T; ++i) {
+                values[i] = fmaf(key[cur][group * K_PER_T + i], delta, values[i]);
+                result = fmaf(values[i], query[cur][group * K_PER_T + i], result);
             }
-            outputPart[group][col] = result;
+            result += __shfl_xor_sync(0xffffffff, result, V_COLS);
+            if ((tid & 31) < V_COLS) outputPart[warp][col] = result;
+            if (t + 1 < sequence) {
+                query[nxt][tid] = nQ;
+                key[nxt][tid] = nK;
+            }
             __syncthreads();
-            if (group == 0)
+            if (tid < V_COLS)
                 output[(row * valueHeads + head) * 128 + first + col] =
                     ((outputPart[0][col] + outputPart[1][col]) + outputPart[2][col]) + outputPart[3][col];
         }
         #pragma unroll
-        for (int i = 0; i < 32; ++i)
-            state[stateBase + (group * 32 + i) * 128 + first + col] = values[i];
+        for (int i = 0; i < K_PER_T; ++i)
+            state[stateBase + (group * K_PER_T + i) * 128 + first + col] = values[i];
     }
 
     template<bool DeviceTop>
@@ -1702,12 +1719,13 @@ namespace {
         }
     }
 
-    template<int Tile>
+    template<int Tile, typename OutputT = half>
     __global__ void CausalDepthwiseConv1DPrefillHalfVec4Kernel(
             const half * __restrict__ input, const float * __restrict__ weight,
-            float * __restrict__ state, half * __restrict__ output,
+            float * __restrict__ state, OutputT * __restrict__ output,
             int sequence, int channels, int tiles) {
         static_assert(Tile >= 4, "Tile must cover 4-tap history");
+        static_assert(std::is_same_v<OutputT, half> || std::is_same_v<OutputT, float>);
         const int vecIdx = blockIdx.x * blockDim.x + threadIdx.x;
         const int chBase = vecIdx * 4;
         if (chBase >= channels) return;
@@ -1716,7 +1734,8 @@ namespace {
         const int begin = (blockIdx.y % tiles) * Tile;
 
         const ushort4 *x4 = reinterpret_cast<const ushort4 *>(input + uint64_t(batch) * sequence * channels);
-        ushort4 *y4 = reinterpret_cast<ushort4 *>(output + uint64_t(batch) * sequence * channels);
+        using OutVec4 = std::conditional_t<std::is_same_v<OutputT, half>, ushort4, float4>;
+        OutVec4 *y4 = reinterpret_cast<OutVec4 *>(output + uint64_t(batch) * sequence * channels);
         float *histBase = state + (uint64_t(batch) * channels + chBase) * 4;
         const float4 *w4 = reinterpret_cast<const float4 *>(weight + uint64_t(chBase) * 4);
         const float4 wc0 = w4[0], wc1 = w4[1], wc2 = w4[2], wc3 = w4[3];
@@ -1771,11 +1790,19 @@ namespace {
             const float v1 = fmaf(d.y, wc1.w, fmaf(c.y, wc1.z, fmaf(b.y, wc1.y, a.y * wc1.x)));
             const float v2 = fmaf(d.z, wc2.w, fmaf(c.z, wc2.z, fmaf(b.z, wc2.y, a.z * wc2.x)));
             const float v3 = fmaf(d.w, wc3.w, fmaf(c.w, wc3.z, fmaf(b.w, wc3.y, a.w * wc3.x)));
-            y4[uint64_t(tok) * vecCols + vecIdx] = make_ushort4(
-                __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v0)),
-                __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v1)),
-                __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v2)),
-                __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v3)));
+            if constexpr (std::is_same_v<OutputT, half>) {
+                y4[uint64_t(tok) * vecCols + vecIdx] = make_ushort4(
+                    __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v0)),
+                    __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v1)),
+                    __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v2)),
+                    __half_as_ushort(fastllm::cuda_conv::SiluHalfRZ(v3)));
+            } else {
+                y4[uint64_t(tok) * vecCols + vecIdx] = make_float4(
+                    fastllm::cuda_conv::SiluPromoted(v0),
+                    fastllm::cuda_conv::SiluPromoted(v1),
+                    fastllm::cuda_conv::SiluPromoted(v2),
+                    fastllm::cuda_conv::SiluPromoted(v3));
+            }
             a = b; b = c; c = d;
         }
     }
@@ -2169,16 +2196,19 @@ namespace {
                 CausalDepthwiseConv1DPrefillTileKernel<InputT, OutputT, 4, false>
                     <<<grid, block, 0, cudaStreamPerThread>>>(x, w, history, y, sequence, channels, tiles);
             } else {
-                if constexpr (std::is_same_v<InputT, half> && std::is_same_v<OutputT, half>) {
+                if constexpr (std::is_same_v<InputT, half> &&
+                              (std::is_same_v<OutputT, half> || std::is_same_v<OutputT, float>)) {
+                    const uintptr_t yAlignMask = std::is_same_v<OutputT, float> ? 15u : 7u;
                     if ((channels & 3) == 0 &&
-                        ((uintptr_t(x) | uintptr_t(y)) & 7u) == 0u &&
+                        (uintptr_t(x) & 7u) == 0u &&
+                        (uintptr_t(y) & yAlignMask) == 0u &&
                         (uintptr_t(w) & 15u) == 0u) {
                         constexpr int vecTile = 32;
                         const int vecTiles = (sequence + vecTile - 1) / vecTile;
                         if (uint64_t(input.dims[0]) * vecTiles <= 65535) {
                             const int vecCols = channels >> 2;
                             const dim3 vgrid((vecCols + threads - 1) / threads, input.dims[0] * vecTiles);
-                            CausalDepthwiseConv1DPrefillHalfVec4Kernel<vecTile>
+                            CausalDepthwiseConv1DPrefillHalfVec4Kernel<vecTile, OutputT>
                                 <<<vgrid, threads, 0, cudaStreamPerThread>>>(x, w, history, y, sequence, channels, vecTiles);
                             return;
                         }
@@ -6514,7 +6544,7 @@ bool FastllmCudaGatedDeltaRuleSequence(
                 if (alpha.dataType == fastllm::FLOAT32) prepareGates((const float *)alpha.cudaData);
                 else if (alpha.dataType == fastllm::FLOAT16) prepareGates((const half *)alpha.cudaData);
                 else prepareGates((const __nv_bfloat16 *)alpha.cudaData);
-                Qwen4PrefillRecurrentKernel<<<blocks * 4, 128, 0, cudaStreamPerThread>>>(
+                Qwen4PrefillRecurrentKernel<<<blocks * 8, 128, 0, cudaStreamPerThread>>>(
                     (const float *)qkv.cudaData, normalized, gates, (const float *)state.cudaData,
                     (float *)(stateOutput ? stateOutput->cudaData : state.cudaData),
                     (float *)output.cudaData, keyHeads, valueHeads, sequence);
@@ -7816,7 +7846,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     const bool stage = tiered && !tiered->HasResidentPrefix(key.dims[1]);
     constexpr int sparseTileRowsCfg = 512;
     const int tileRows = std::min(rows, sparseTileRowsCfg);
-    const bool resolvePages = !address.fp8 && !tiered && major >= 8 && dim == 256 && rows >= 128 && width >= 512 &&
+    const bool resolvePages = !address.fp8 && !tiered && arch >= 75 && dim == 256 && rows >= 128 && width >= 512 &&
         address.pageLen > 0 && address.keyPages && address.valuePages && width <= (INT_MAX / tileRows / 16) * 16 &&
         !key.pagedKVCacheData->dims.empty() && !value.pagedKVCacheData->dims.empty() &&
         std::max(key.pagedKVCacheData->dims[0], value.pagedKVCacheData->dims[0]) <= INT_MAX / address.pageLen;
@@ -7826,8 +7856,14 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     static thread_local bool registerPV = false;
     if (resolvePages && pvDevice != device) {
         cudaFuncAttributes attributes{};
-        registerPV = cudaFuncGetAttributes(&attributes, Qwen4PagedPrefillPV) == cudaSuccess &&
-                     attributes.ptxVersion >= 80;
+        registerPV = cudaFuncGetAttributes(&attributes, Qwen4PagedPrefillPVCoalesced) == cudaSuccess &&
+                     attributes.ptxVersion >= 75;
+        if (registerPV && arch == 75) {
+            if (cudaFuncSetAttribute(Qwen4BulkQKAsync, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
+            if (cudaFuncSetAttribute(Qwen4PagedPrefillPVCoalesced, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
+        }
         pvDevice = device;
     }
     // Round only the temporary score/page rows. Padded logits are -infinity
@@ -7879,7 +7915,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
                 valueIds = v;
             }
             constexpr bool stagedKv = decltype(staged)::value;
-            if (!address.fp8 && major >= 8 && dim == 256 && !tiered && rows >= 128 && width >= 512) {
+            if (!address.fp8 && arch >= 75 && dim == 256 && !tiered && rows >= 128 && width >= 512) {
                 if constexpr (resolvedPages) {
                     if (registerPV) {
                         Qwen4BulkQKAsync<<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
@@ -9400,3 +9436,50 @@ bool LaunchBatchGdnCaptureUpdatesIndirect(const Data &qkv, const Data &alpha, co
 }
 
 } // namespace fastllm::qwen4
+
+namespace {
+__global__ void Qwen4MoeJoinFloat16VecKernel(const float4 *__restrict__ routed,
+                                             const float4 *__restrict__ shared,
+                                             uint2 *__restrict__ output, int vectors) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < vectors) {
+        const float4 a = routed[i];
+        const float4 b = shared[i];
+        const half2 lo = __floats2half2_rn(a.x + b.x, a.y + b.y);
+        const half2 hi = __floats2half2_rn(a.z + b.z, a.w + b.w);
+        uint2 packed;
+        packed.x = *reinterpret_cast<const unsigned int *>(&lo);
+        packed.y = *reinterpret_cast<const unsigned int *>(&hi);
+        output[i] = packed;
+    }
+}
+
+__global__ void Qwen4MoeJoinFloat16Kernel(const float *__restrict__ routed,
+                                          const float *__restrict__ shared,
+                                          half *__restrict__ output, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        output[i] = __float2half_rn(routed[i] + shared[i]);
+    }
+}
+} // namespace
+
+bool FastllmCudaQwen4MoeJoinFloat16(const float *routed, const float *shared,
+                                    void *output, int count) {
+    if (!routed || !shared || !output || count <= 0 ||
+        output == routed || output == shared) return false;
+    if ((count & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(routed) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(shared) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(output) & 7) == 0) {
+        const int vectors = count >> 2;
+        Qwen4MoeJoinFloat16VecKernel<<<(vectors + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const float4 *>(routed),
+            reinterpret_cast<const float4 *>(shared),
+            reinterpret_cast<uint2 *>(output), vectors);
+    } else {
+        Qwen4MoeJoinFloat16Kernel<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            routed, shared, static_cast<half *>(output), count);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
+}

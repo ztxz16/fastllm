@@ -19,6 +19,14 @@ bool FastllmCudaTryBlock16MoeAddShared(
         fastllm::Data &output, fastllm::Data &gateUp, fastllm::Data &middle,
         fastllm::Data **weights, int count, int parallelJoinLayer,
         const std::function<void()> *beforeReduceHook = nullptr);
+bool FastllmCudaTryNvfp4MarlinAddShared(
+        const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, const fastllm::Data &shared,
+        fastllm::Data &output, fastllm::Data &gateUp, fastllm::Data &middle,
+        fastllm::Data **weights, int count,
+        int parallelJoinLayer = -1, bool fp16Output = false);
+bool FastllmCudaQwen4MoeJoinFloat16(
+        const float *routed, const float *shared, void *output, int count);
 #endif
 
 namespace fastllm {
@@ -53,12 +61,18 @@ namespace fastllm {
                                              gpuPrefill && threadTpOwner->bf16PrefillMoeReduce))) ||
              (input.dataType == FLOAT16 && !qwen4IndependentDecode && !qwen4MtpDecodeEquivalentTarget &&
               gpuPrefill && threadTpOwner->bf16PrefillMoeReduce));
+        // The native MTP draft uses its own expert tables and reduction path.
+        const bool fp16Reduction = plan.weights != draftMoePlan.weights &&
+            !bf16Reduction && reduceOutput && threadTpRank >= 0 &&
+            !threadTpOwner->hybrid.hostMoe && dataType == FLOAT16 &&
+            (input.dataType == FLOAT32 || input.dataType == FLOAT16);
 #else
         constexpr bool bf16Reduction = false;
+        constexpr bool fp16Reduction = false;
 #endif
         bool projectedShared = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (!prepared && (!bf16Reduction || qwen4MtpDecodeEquivalentTarget) &&
+        if (!prepared && (!bf16Reduction || qwen4MtpDecodeEquivalentTarget) && !fp16Reduction &&
             executionMode == ExecutionMode::Gpu &&
             flattened.dims.size() == 2 && flattened.dims[0] >= 1 && flattened.dims[0] <= 64) {
             const auto earlyMoeDevice = SelectSpecialWeightDevice(mlp + "experts.0.gateup_proj.weight", deviceLayer);
@@ -191,6 +205,7 @@ namespace fastllm {
             moeWeights[3]->dims == std::vector<int>({input.dims.back(), 0})) {
             FastllmCudaGraphMarkParallelJoin(deviceLayer);
             if (bf16Reduction) ToDataType(sharedOutput, output, BFLOAT16);
+            else if (fp16Reduction) ToDataType(sharedOutput, output, FLOAT16);
             else output.CopyFrom(sharedOutput);
             output.Reshape(input.dims);
             if (reduceOutput) ThreadTpAllReduce(output);
@@ -239,13 +254,13 @@ namespace fastllm {
         // Keep FP32 expert accumulators local. HC can read the reduced BF16
         // branch directly into its FP32 residual without a widening pass.
         Data accumulator;
-        Data &localOutput = bf16Reduction ? accumulator : output;
+        Data &localOutput = (bf16Reduction || fp16Reduction) ? accumulator : output;
         Data &routedOutput = direct ? localOutput : routed;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (direct && !prepared && !(qwen4IndependentDecode && bf16Reduction) && !qwen4MtpDecodeEquivalentTarget &&
             executionMode == ExecutionMode::Gpu &&
             expertPrefill.TryMerge(expertInput, index, score, sharedOutput, moeWeights,
-                                   bf16Reduction, output, w1, w2)) {
+                                   bf16Reduction ? BFLOAT16 : (fp16Reduction ? FLOAT16 : FLOAT32), output, w1, w2)) {
             FastllmCudaGraphMarkParallelJoin(deviceLayer);
             output.Reshape(input.dims);
             ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
@@ -255,7 +270,17 @@ namespace fastllm {
         expertPrefill.FinishShared(sharedOutput);
 #endif
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (direct && !bf16Reduction && executionMode == ExecutionMode::Gpu) {
+        if (direct && fp16Reduction && executionMode == ExecutionMode::Gpu &&
+            sharedOutput.dataType == FLOAT32 &&
+            FastllmCudaTryNvfp4MarlinAddShared(expertInput, index, score, sharedOutput,
+                                               output, w1, w2, moeWeights.data(),
+                                               (int)moeWeights.size(), deviceLayer, true)) {
+            output.Reshape(input.dims);
+            ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
+            if (reduceOutput) ThreadTpAllReduce(output);
+            return;
+        }
+        if (direct && !bf16Reduction && !fp16Reduction && executionMode == ExecutionMode::Gpu) {
             Data localAccum;
             Data &moeTarget = tpReduceBf16 ? localAccum : routedOutput;
             if (FastllmCudaTryBlock16MoeAddShared(expertInput, index, score, sharedOutput,
@@ -301,6 +326,22 @@ namespace fastllm {
             } else {
                 ToDataType(localOutput, output, BFLOAT16);
                 ToDataType(sharedOutput, BFLOAT16);
+                AddTo(output, sharedOutput);
+            }
+            ThreadTpAllReduce(output);
+            return;
+        }
+        if (fp16Reduction) {
+            if (localOutput.dataType == FLOAT32 && sharedOutput.dataType == FLOAT32) {
+                const int device = threadTpOwner->devices[threadTpRank];
+                AssertInFastLLM(localOutput.Count(0) <= std::numeric_limits<int>::max() &&
+                    qwen4::PrepareOutput(output, FLOAT16, localOutput.dims, device) &&
+                    FastllmCudaQwen4MoeJoinFloat16(static_cast<const float *>(localOutput.cudaData),
+                        static_cast<const float *>(sharedOutput.cudaData), output.cudaData, localOutput.Count(0)),
+                    "Qwen TP could not pack the FP16 local MoE sum.");
+            } else {
+                ToDataType(localOutput, output, FLOAT16);
+                ToDataType(sharedOutput, FLOAT16);
                 AddTo(output, sharedOutput);
             }
             ThreadTpAllReduce(output);

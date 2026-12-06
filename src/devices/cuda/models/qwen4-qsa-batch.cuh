@@ -1164,18 +1164,19 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
         if (!r.key || !r.value || !r.tailKeys || !r.tailPositions || !r.blocks ||
             !r.positions || !r.meta || !r.scores || !r.selected || r.rows <= 0) return false;
         if (!Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners)) return false;
-        for (const Data *d : std::vector<const Data*>{r.tailKeys, r.tailPositions, r.blocks, r.positions, r.scores})
+        const Data *fp32Check[5] = {r.tailKeys, r.tailPositions, r.blocks, r.positions, r.scores};
+        for (const Data *d : fp32Check)
             if (!onDevice(*d, FLOAT32)) return false;
         if (!onDevice(*r.meta, INT32) || r.meta->Count(0) < 1 || !onDevice(*r.selected, INT32) ||
             !dense(*r.positions) || r.positions->Count(0) != uint64_t(r.rows) ||
             !dense(*r.scores) || !dense(*r.selected) ||
             r.blocks->dims.size() != 2 || r.blocks->dims[1] != indexDim ||
-            r.tailKeys->strides != std::vector<uint64_t>{uint64_t(indexDim), 1} ||
-            r.blocks->strides != std::vector<uint64_t>{uint64_t(indexDim), 1}) return false;
+            r.tailKeys->strides.size() != 2 || r.tailKeys->strides[0] != uint64_t(indexDim) || r.tailKeys->strides[1] != 1 ||
+            r.blocks->strides.size() != 2 || r.blocks->strides[0] != uint64_t(indexDim) || r.blocks->strides[1] != 1) return false;
         const int cap = r.blocks->expansionDims.size() == 2 ? r.blocks->expansionDims[0] : r.blocks->dims[0];
         if (cap <= 0 || cap < (int64_t(r.key->dims[1]) + r.rows) / ratio ||
             r.scores->Count(0) < uint64_t(r.rows) * cap ||
-            r.selected->dims != std::vector<int>{r.rows, budget / ratio}) return false;
+            r.selected->dims.size() != 2 || r.selected->dims[0] != r.rows || r.selected->dims[1] != budget / ratio) return false;
         if (r.rawKeyCapture && (!onDevice(*r.rawKeyCapture, FLOAT32) || !dense(*r.rawKeyCapture) ||
             r.rawKeyCapture->Count(0) != uint64_t(r.rows) * indexDim ||
             !owners.insert(r.rawKeyCapture->cudaData).second)) return false;

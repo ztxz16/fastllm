@@ -20,9 +20,14 @@ bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &rout
 
 bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
         std::vector<Data*> &experts, bool bf16Output, Data &output, Data &gateUp, Data &middle) {
-    return FastllmCudaTryMarlinPrefillAddShared(halfInput.cudaData ? halfInput : input, index, score,
+    return TryMerge(input, index, score, shared, experts, bf16Output ? BFLOAT16 : FLOAT32, output, gateUp, middle);
+}
+
+bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
+        std::vector<Data*> &experts, DataType outputType, Data &output, Data &gateUp, Data &middle) {
+    return FastllmCudaTryMarlinPrefillAddSharedTyped(halfInput.cudaData ? halfInput : input, index, score,
         terms.gate.cudaData ? terms.down : shared, output, gateUp, middle, experts.data(), experts.size(),
-        bf16Output, terms.gate.cudaData ? &terms.gate : nullptr);
+        outputType, terms.gate.cudaData ? &terms.gate : nullptr);
 }
 
 void ResidentExpertPrefill::FinishShared(Data &output) const {
@@ -176,10 +181,10 @@ bool TryGdnVerifyLinear(const Data &input, const Data &weight, Data &output) {
     // The narrow gate pair benefits from one shared reduction. Use GEMM for the
     // bandwidth-heavy projections, without packing an extra copy of their weights.
     // Up to six rows, native multi-row GEMV reuses the weights more efficiently.
-    // Above the native eight-row tile the existing Linear dispatch already uses GEMM.
-    if (rows < 7 || rows > 8 || width < 1024 || channels < 1024) return false;
+    // Beyond sixteen rows, leave the projections to the regular Linear dispatch.
+    if (rows < 7 || rows > 16 || width < 1024 || channels < 1024) return false;
     CudaDeviceScope guard(devices);
-    if (FastllmCudaRuntimeArch() < 80) return false;
+    if (FastllmCudaRuntimeArch() < 75) return false;
     auto dims = input.dims;
     dims.back() = channels;
     return PrepareOutput(output, FLOAT16, dims, devices[0]) &&
@@ -194,18 +199,12 @@ void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, D
     const Data *weights[] = {
         &qkvWeight, &zWeight, &betaWeight, &alphaWeight};
     Data *outputs[] = {&qkv, &z, &beta, &alpha};
-    if (pass == GdnProjectionPass::Verify) {
-        if (TryMultiLinear(input, weights, outputs, 4, true)) {
-            if (qkvReady) qkvReady();
-            return;
-        }
-        if (TryGdnVerifyLinear(input, qkvWeight, qkv) &&
-            TryGdnVerifyLinear(input, zWeight, z) && TryMultiLinear(input, weights + 2, outputs + 2, 2, true)) {
-            if (qkvReady) qkvReady();
-            return;
-        }
-    }
     if (TryMultiLinear(input, weights, outputs, 4, pass != GdnProjectionPass::Forward)) {
+        if (qkvReady) qkvReady();
+        return;
+    }
+    if (pass == GdnProjectionPass::Verify && TryGdnVerifyLinear(input, qkvWeight, qkv) &&
+        TryGdnVerifyLinear(input, zWeight, z) && TryMultiLinear(input, weights + 2, outputs + 2, 2, true)) {
         if (qkvReady) qkvReady();
         return;
     }
@@ -269,7 +268,8 @@ bool TryProjectQsa(const Data &input, Data *const *weights, Data *const *outputs
 }
 
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows, bool independent) {
-    return input.dataDevice == CUDA && input.dataType == FLOAT32 && rows >= (independent ? 8 : 24) &&
+    const uint64_t minRows = (FastllmCudaRuntimeArch() == 75) ? 64 : (independent ? 8 : 24);
+    return input.dataDevice == CUDA && input.dataType == FLOAT32 && rows >= minRows &&
            down.dataType == FLOAT16 && inject.dataType == FLOAT16;
 }
 bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int groups, Data &mixed) {

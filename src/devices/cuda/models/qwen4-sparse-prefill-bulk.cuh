@@ -139,7 +139,7 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
         const half * __restrict__ key, const int * __restrict__ indices,
         half * __restrict__ scores, int rows, int queryHeads, int groups,
         int width, int start, float scale, Qwen4CacheAddress address, int logicalWidth) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int D = 256;
     __shared__ __align__(16) half kSmem[2][16][256];
     __shared__ float red[2][4][16][16];
@@ -157,7 +157,8 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
     const int blockBase = blockIdx.x * 256;
     if (blockBase >= width) return;
 
-    // 1. Load Q[first..first+count-1, row, 0..255] into kSmem[0] via coalesced cp.async.
+    // 1. Load Q[first..first+count-1, row, 0..255] into kSmem[0].
+#if __CUDA_ARCH__ >= 800
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int r = warp * 4 + i;
@@ -174,6 +175,16 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
     }
     asm volatile("cp.async.commit_group;\n" ::);
     asm volatile("cp.async.wait_group 0;\n" ::);
+#else
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = warp * 4 + i;
+        const int dstChunk = lane ^ (r & 7);
+        *reinterpret_cast<uint4 *>(&kSmem[0][r][dstChunk * 8]) = (r < count)
+            ? *reinterpret_cast<const uint4 *>(query + (uint64_t(first + r) * rows + row) * D + lane * 8)
+            : make_uint4(0, 0, 0, 0);
+    }
+#endif
     __syncthreads();
 
     // 2. Each warp loads its 64-dim slice of Q into registers (4 x m16n8k16 A-fragments).
@@ -197,6 +208,7 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
     __syncthreads();
 
     const int *rowIndices = indices + uint64_t(local) * width;
+#if __CUDA_ARCH__ >= 800
     auto issueLoadK = [&](int baseK, int stage) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -220,6 +232,19 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
     issueLoadK(blockBase, 0);
     asm volatile("cp.async.wait_group 0;\n" ::);
     __syncthreads();
+#else
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = warp * 4 + i;
+        const int col = blockBase + r;
+        const int phys = (col < width) ? rowIndices[col] : -1;
+        const int dstChunk = lane ^ (r & 7);
+        *reinterpret_cast<uint4 *>(&kSmem[0][r][dstChunk * 8]) = (phys >= 0)
+            ? *reinterpret_cast<const uint4 *>(key + (uint64_t(phys) * address.heads + head) * D + lane * 8)
+            : make_uint4(0, 0, 0, 0);
+    }
+    __syncthreads();
+#endif
 
     const int rB = (lane & 7) + ((lane >> 4) * 8);
     const int rBSwiz = rB & 7;
@@ -231,9 +256,24 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
         if (base >= width) break;
         const int nextBase = base + 16;
         const bool hasNext = (tile + 1 < 16) && (nextBase < width);
+#if __CUDA_ARCH__ >= 800
         if (hasNext) {
             issueLoadK(nextBase, stage ^ 1);
         }
+#else
+        uint4 kPref[4];
+        if (hasNext) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = warp * 4 + i;
+                const int col = nextBase + r;
+                const int phys = (col < width) ? rowIndices[col] : -1;
+                kPref[i] = (phys >= 0)
+                    ? *reinterpret_cast<const uint4 *>(key + (uint64_t(phys) * address.heads + head) * D + lane * 8)
+                    : make_uint4(0, 0, 0, 0);
+            }
+        }
+#endif
 
         float acc0[4] = {};
         float acc1[4] = {};
@@ -246,6 +286,7 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
             unsigned b0, b1, b2, b3;
             asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                          : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addrB));
+#if __CUDA_ARCH__ >= 800
             asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                          : "+f"(acc0[0]), "+f"(acc0[1]), "+f"(acc0[2]), "+f"(acc0[3])
@@ -256,6 +297,20 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
                          : "+f"(acc1[0]), "+f"(acc1[1]), "+f"(acc1[2]), "+f"(acc1[3])
                          : "r"(qFrag[kd][0]), "r"(qFrag[kd][1]),
                            "r"(qFrag[kd][2]), "r"(qFrag[kd][3]), "r"(b2), "r"(b3));
+#else
+            asm volatile(
+                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc0[0]), "+f"(acc0[1]), "+f"(acc0[2]), "+f"(acc0[3])
+                : "r"(qFrag[kd][0]), "r"(qFrag[kd][1]), "r"(b0),
+                  "r"(qFrag[kd][2]), "r"(qFrag[kd][3]), "r"(b1));
+            asm volatile(
+                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc1[0]), "+f"(acc1[1]), "+f"(acc1[2]), "+f"(acc1[3])
+                : "r"(qFrag[kd][0]), "r"(qFrag[kd][1]), "r"(b2),
+                  "r"(qFrag[kd][2]), "r"(qFrag[kd][3]), "r"(b3));
+#endif
         }
 
         red[stage][warp][g][pair] = acc0[0];
@@ -267,9 +322,21 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
         red[stage][warp][g + 8][8 + pair] = acc1[2];
         red[stage][warp][g + 8][8 + pair + 1] = acc1[3];
 
+#if __CUDA_ARCH__ >= 800
         if (hasNext) {
             asm volatile("cp.async.wait_group 0;\n" ::);
         }
+#else
+        if (hasNext) {
+            const int nxt = stage ^ 1;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = warp * 4 + i;
+                const int dstChunk = lane ^ (r & 7);
+                *reinterpret_cast<uint4 *>(&kSmem[nxt][r][dstChunk * 8]) = kPref[i];
+            }
+        }
+#endif
         __syncthreads();
 
         // Reduce across 4 warps and write 16x16 FP16 scores (2 elements/thread).
@@ -297,7 +364,7 @@ __global__ void Qwen4PagedPrefillPVCoalesced(const half * __restrict__ prob,
         const half * __restrict__ value, const int * __restrict__ physical,
         half * __restrict__ output, int sequence, int heads, int groups,
         int kvHeads, int width, int start) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int dim = 256;
     __shared__ __align__(16) half vSmem[2][16][256];
 
@@ -315,6 +382,10 @@ __global__ void Qwen4PagedPrefillPVCoalesced(const half * __restrict__ prob,
     const half *p = prob + (uint64_t(local) * heads + first) * width;
     const int *indices = physical + uint64_t(local) * width;
 
+    float acc[8][4] = {};
+    if (width <= 0) return;
+
+#if __CUDA_ARCH__ >= 800
     auto issueLoadStage = [&](int kBase, int stage) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -332,9 +403,6 @@ __global__ void Qwen4PagedPrefillPVCoalesced(const half * __restrict__ prob,
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-
-    float acc[8][4] = {};
-    if (width <= 0) return;
 
     issueLoadStage(0, 0);
     int stage = 0;
@@ -384,6 +452,82 @@ __global__ void Qwen4PagedPrefillPVCoalesced(const half * __restrict__ prob,
         __syncthreads();
         stage ^= 1;
     }
+#else
+    // SM75: register-prefetched double-buffered V loads + native ldmatrix.x4.trans + 2x m16n8k8 (1 sync/tile).
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = warp * 4 + i;
+        const int phys = indices[r];
+        const int dstChunk = lane ^ (r & 7);
+        *reinterpret_cast<uint4 *>(&vSmem[0][r][dstChunk * 8]) = (phys >= 0)
+            ? *reinterpret_cast<const uint4 *>(value + (uint64_t(phys) * kvHeads + kv) * dim + lane * 8)
+            : make_uint4(0, 0, 0, 0);
+    }
+    __syncthreads();
+
+    int stage = 0;
+    const int rLd = lane & 15;
+    const int rSwiz = rLd & 7;
+    const int cBit = lane >> 4;
+    for (int k = 0; k < width; k += 16) {
+        const int nextK = k + 16;
+        uint4 vPref[4];
+        if (nextK < width) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = warp * 4 + i;
+                const int phys = indices[nextK + r];
+                vPref[i] = (phys >= 0)
+                    ? *reinterpret_cast<const uint4 *>(value + (uint64_t(phys) * kvHeads + kv) * dim + lane * 8)
+                    : make_uint4(0, 0, 0, 0);
+            }
+        }
+
+        unsigned a[4] = {};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int h = g + (j & 1) * 8;
+            if (h < activeHeads)
+                a[j] = *reinterpret_cast<const unsigned *>(
+                    p + uint64_t(h) * width + k + (j >> 1) * 8 + pair);
+        }
+
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int c0 = warp * 8 + t * 2;
+            const int cLd = c0 + cBit;
+            const uint32_t addr = static_cast<uint32_t>(
+                __cvta_generic_to_shared(&vSmem[stage][rLd][(cLd ^ rSwiz) * 8]));
+            unsigned b0, b1, b2, b3;
+            asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                         : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+            asm volatile(
+                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc[2 * t][0]), "+f"(acc[2 * t][1]),
+                  "+f"(acc[2 * t][2]), "+f"(acc[2 * t][3])
+                : "r"(a[0]), "r"(a[1]), "r"(b0), "r"(a[2]), "r"(a[3]), "r"(b1));
+            asm volatile(
+                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc[2 * t + 1][0]), "+f"(acc[2 * t + 1][1]),
+                  "+f"(acc[2 * t + 1][2]), "+f"(acc[2 * t + 1][3])
+                : "r"(a[0]), "r"(a[1]), "r"(b2), "r"(a[2]), "r"(a[3]), "r"(b3));
+        }
+
+        if (nextK < width) {
+            const int nxt = stage ^ 1;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = warp * 4 + i;
+                const int dstChunk = lane ^ (r & 7);
+                *reinterpret_cast<uint4 *>(&vSmem[nxt][r][dstChunk * 8]) = vPref[i];
+            }
+            __syncthreads();
+            stage = nxt;
+        }
+    }
+#endif
 
     const int colBase = warp * 64 + pair;
 #pragma unroll
