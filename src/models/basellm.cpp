@@ -27,6 +27,15 @@
 
 namespace fastllm {
     namespace {
+        // Only the single-request forward splits a long text input into chunks.
+        // A restored prefix already owns a request slot and can enter the decode
+        // pass with many prompt tokens still to consume.
+        static bool CanBatchUnchunkedInput(const std::vector<int> &selectedLens,
+                                           size_t inputLength, int chunkSize) {
+            return chunkSize <= 0 || selectedLens.empty() ||
+                (selectedLens.front() <= chunkSize && inputLength <= (size_t)chunkSize);
+        }
+
         static void SplitPrefillInput(const Data &input, int start, int count, Data &output) {
             // Keep host token/position metadata on the host while chunking.
             // Dispatching Split to GPU0 makes TP workers clone and peer-copy
@@ -2649,6 +2658,9 @@ namespace fastllm {
                     if (!isPrompt && ctx->preTokens == 0) {
                         continue;
                     }
+                    if (!isPrompt && !CanBatchUnchunkedInput(seqLens, ctx->currentTokens.size(), prefillChunkSize)) {
+                        continue;
+                    }
 
                     bool isMultimodal = !ctx->multimodalInput.empty();
                     if (selectedMultimodal && !isMultimodal) {
@@ -4078,6 +4090,9 @@ namespace fastllm {
                                     continue;
                                 }
                                 if (!isPrompt && pendingPrefill) {
+                                    continue;
+                                }
+                                if (!isPrompt && !CanBatchUnchunkedInput(seqLens, it.second->currentTokens.size(), prefillChunk)) {
                                     continue;
                                 }
 

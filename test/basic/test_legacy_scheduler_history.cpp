@@ -13,24 +13,56 @@ static void Check(bool ok, const char *why) { if (!ok) throw std::runtime_error(
 class Fixture : public basellm {
     std::map<const void *, LastTokensUnit> expectedHistory;
     bool gpuDispatch;
+    int restoredPrefix;
+    std::atomic<int> restoredRequests{0};
 public:
-    explicit Fixture(int engine, bool fastInput = false) : gpuDispatch(engine == 2) {
+    explicit Fixture(int engine, bool fastInput = false, int prefix = 0)
+        : gpuDispatch(engine == 2), restoredPrefix(prefix) {
         if (fastInput) model_struct = "naive_n05_flash";
         block_cnt = 1; kvCacheId = 0; maxBatch = 4; tokensLimit = 4096;
         max_positions = 512; dataType = kvCacheDataType = FLOAT32;
         eos_token_id = -100; use_new_engine = engine != 0;
-        canDoBatchForward = false; canDoConcurrentForward = true;
+        canDoBatchForward = restoredPrefix > 0;
+        canDoConcurrentForward = true;
+        if (restoredPrefix) SetChunkedPrefillSize(16);
         SetSaveHistoryChat(false);
     }
     ~Fixture() override { ShutdownRuntime(); }
     bool NeedAttentionMask(int, int) override { return false; }
     bool UseGenericHistoryCache() const override { return false; }
+    bool TryRestoreHistoryCache(std::vector<int> &tokens, int &cached) override {
+        if (!restoredPrefix) return false;
+        cached = restoredPrefix;
+        tokens.erase(tokens.begin(), tokens.begin() + cached);
+        return true;
+    }
+    void OnResponseContextCreated(ResponseContext *ctx) override {
+        if (!restoredPrefix) return;
+        ctx->preTokens = ctx->cacheLen;
+        const bool one = ctx->currentTokens.size() == 1;
+        ctx->intParams["promptLen"] = one ? ctx->cacheLen : ctx->inputTokens;
+        ctx->intParams["index"] = one ? 0 : -1;
+        for (auto *v : {&ctx->pastKeyValues[0].first, &ctx->pastKeyValues[0].second}) {
+            v->Resize({1, ctx->cacheLen, 1});
+            v->expansionDims = {1, max_positions, 1};
+        }
+        ++restoredRequests;
+    }
     bool RetainCudaWorkspace() const override { return true; }
     bool CanUseGPUForward() const override { return gpuDispatch; }
     std::string MakeInput(const std::string &, int, const std::string &s) override { return s; }
     std::string MakeHistory(const std::string &, int, const std::string &, const std::string &s) override { return s; }
     int Step(int inputLength, const Data &positions, Data &key, Data &value,
             const GenerationConfig &cfg, const LastTokensUnit &history, std::vector<float> *retLogits) {
+        if (restoredPrefix) {
+            // Hold the first forward until both long suffixes and short rows
+            // are admitted, independent of host scheduling.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (restoredRequests < 4 && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            Check(restoredRequests == 4 && inputLength <= GetChunkedPrefillSize(),
+                  "restored suffix bypassed chunked forward");
+        }
         auto &expected = expectedHistory[&key];
         int past = key.dims.empty() ? 0 : key.dims[1];
         if (!past) expected.Init(cfg.last_n);
@@ -66,6 +98,12 @@ public:
     }
     // ForwardGPU's default delegation exercises the GPU scheduler's host
     // dispatch contract too; this fixture does not launch CUDA kernels.
+    std::vector<int> ForwardBatch(int batch, const Data &ids, const std::vector<Data *> &masks,
+            const std::vector<Data *> &positions, const std::vector<int> &seqLens,
+            std::vector<std::pair<Data *, Data *>> &kv, const std::vector<GenerationConfig> &configs,
+            const LastTokensManager &history, std::vector<std::vector<float> *> *logits) override {
+        return ForwardV2(batch, ids, masks, positions, seqLens, kv, configs, history, logits);
+    }
     std::vector<int> ForwardV2(int batch, const Data &, const std::vector<Data *> &,
             const std::vector<Data *> &positions, const std::vector<int> &seqLens,
             std::vector<std::pair<Data *, Data *>> &kv, const std::vector<GenerationConfig> &configs,
@@ -84,6 +122,19 @@ public:
 int main() {
     try {
         SetDeviceMap({{"cpu", 1}}); SetMaxTokens(0);
+        for (int engine : {0, 1}) {
+            Fixture model(engine, false, 32);
+            GenerationConfig cfg;
+            cfg.output_token_limit = 3;
+            std::vector<int> handles;
+            for (int suffix : {1, 73, 33, 16})
+                handles.push_back(model.LaunchResponseTokens(std::vector<int>(32 + suffix, 1), cfg));
+            for (int handle : handles) {
+                for (int i = 0; i < 3; ++i)
+                    Check(model.FetchResponseTokens(handle) >= 0, "restored request failed");
+                Check(model.FetchResponseTokens(handle) == -1, "restored output length changed");
+            }
+        }
         for (int mode = 0; mode < 4; ++mode) {
             Fixture model(mode < 2 ? 0 : mode - 1, mode == 1);
             for (int repeat = 0; repeat < 4; ++repeat) {
