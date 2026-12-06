@@ -85,6 +85,37 @@ class AutoConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'fully CUDA-resident'):
             self.resolve(args)
 
+    def test_dflash_tp_budgets_rank_local_state_and_respects_host_embedding(self):
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        def plan(*extra):
+            args = self.args('--speculative_algorithm', 'dflash', '--draft', 'draft',
+                             '--tp', '2', '--max_batch', '4', '--chunked_prefill_size', '256', *extra)
+            return self.resolve(args), args
+        full, args = plan()
+        self.assertTrue(args.cuda_embedding)
+        self.assertFalse(args.low_gpu_mem)
+        self.g.state[0] += 16 << 20
+        larger, _ = plan()
+        # 4 requests, 8 retained states, half the new GDN heads on each rank.
+        for rank, size in full['gpu_estimated_bytes'].items():
+            self.assertEqual(larger['gpu_estimated_bytes'][rank] - size, 4 * 8 * (8 << 20))
+        _, low = plan('--low_gpu_mem')
+        self.assertTrue(low.low_gpu_mem)
+        self.assertFalse(low.cuda_embedding)
+
+    def test_dflash_serial_prefill_preserves_concurrent_verify_budget(self):
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        def plan(batch, chunk):
+            args = self.args('--draft', 'draft', '--speculative_algorithm', 'dflash',
+                             '--tp', '2', '--tokens', '8192', '--max_batch', str(batch),
+                             '--chunked_prefill_size', str(chunk))
+            return self.resolve(args)
+        single, four = plan(1, 1024), plan(4, 1024)
+        self.assertEqual(single['workspace_bytes_per_device'], four['workspace_bytes_per_device'])
+        self.assertGreater(four['dflash']['root_bytes'], single['dflash']['root_bytes'])
+        self.assertGreater(plan(4, 8)['workspace_bytes_per_device'],
+                           plan(1, 8)['workspace_bytes_per_device'])
+
     def mixed_fixture(self):
         self.g = memory.Geometry('deepseek_v41', 8, 65536, 128, 128, 8, 64,
                                  [1024] * 8, [1 << 20] * 8, 4, 1024, 1024)
@@ -1325,6 +1356,39 @@ class AutoConfigTest(unittest.TestCase):
         self.assertEqual((p['mode'], set(p['gpu_budget_bytes'])), ('tp', {0, 1}))
         with self.assertRaisesRegex(ValueError, 'not visible'):
             self.resolve(self.args('--device', 'cuda:2'))
+
+    def test_native_mtp_uses_resident_tp_verifier_when_it_fits(self):
+        self.costs = ([2 * GiB] * 4, *self.costs[1:])
+        args = self.args('--mtp', '3')
+        p = self.resolve(args)
+        self.assertEqual((p['mode'], p['resident_layers'], args.max_batch), ('tp', 4, 4))
+        self.assertEqual((p['planning_tokens'], args.tokens, args.cuda_slab), (16384, -1, 16))
+        self.assertTrue(args.cuda_embedding)
+        args = self.args('--mtp', '3', '--tokens', '8192', '--max_batch', '2',
+                         '--max_context_length', '4096', '--cuda_slab', '0', '--low_gpu_mem')
+        p = self.resolve(args)
+        self.assertEqual((p['mode'], args.max_batch, args.max_context_length, args.tokens),
+                         ('tp', 2, 4096, 8192))
+        self.assertEqual((args.cuda_slab, args.cuda_embedding), (0, False))
+        self.assertNotIn('planning_tokens', p)
+        args = self.args('--mtp', '3', '--auto_gpu_memory_limit', '6g')
+        p = self.resolve(args)
+        self.assertNotIn('planning_tokens', p)
+        self.assertGreater(args.tokens, 0)
+
+    def test_native_mtp_keeps_pp_when_tp_is_disabled_or_needs_host_experts(self):
+        for flags in (('--tp', 'off'), ('--moe_device_layers', '-1')):
+            args = self.args('--mtp', '3', *flags)
+            p = self.resolve(args)
+            self.assertEqual((p['mode'], args.tokens, args.max_batch), ('pp', self.g.context, 1))
+        self.costs = ([6 * GiB] * 4, *self.costs[1:])
+        p = self.resolve(self.args('--mtp', '3'))
+        self.assertEqual(p['mode'], 'pp')
+        self.assertLess(p['resident_layers'], self.g.layers)
+        self.assertNotIn('planning_tokens', p)
+        with patch.object(auto, 'cuda_graph_enabled', return_value=False):
+            p = self.resolve(self.args('--mtp', '3'))
+        self.assertEqual((p['mode'], p['max_batch']), ('pp', 1))
 
     def test_qwen_prefers_pp_without_overriding_explicit_tp_or_other_models(self):
         def score(candidate, model, costs, args, mode, *unused):

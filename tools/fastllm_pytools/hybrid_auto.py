@@ -351,6 +351,7 @@ class Geometry:
     prefill_retained_width: int = 0  # shared forward state live across attention and host-expert phases
     dflash: DFlashBudget = None
     compact_expert_savings: dict = field(default_factory=dict)
+    tp_dense_shard_bytes: int = 0
 
 
 def geometry(metadata, kv_dtype, mtp, dspark=0):
@@ -891,7 +892,9 @@ def weight_costs(tensors, model, args):
     shared_q5_gate = {}
     model.eager_expert_layers = set()
     model.compact_expert_savings.clear()
-    compact_savings = {} if model.dflash else None
+    model.tp_dense_shard_bytes = 0
+    qwen_tp_weights = model.family == "qwen4" and (model.dflash or args.mtp)
+    compact_savings = {} if qwen_tp_weights else None
     packed_sizes = _packed_fp4_sizes(tensors, args, compact_savings)
     q8_sizes = _qwen_q8_weight_sizes(tensors, model, args)
     native_sizes = (_deepseek_v41_weight_sizes(tensors, args) if model.family == "deepseek_v41" else
@@ -1039,6 +1042,16 @@ def weight_costs(tensors, model, args):
             common += size
         else:
             dense[layer] += size
+            # Native Qwen4 splits these projections evenly in SplitThreadTpWeight.
+            # Keep K/V (which may replicate KV heads), the output head, and
+            # unrecognized or quantized layouts at their replicated upper bound.
+            if (qwen_tp_weights and layer < model.layers and tensor.kind in ("BF16", "F16") and len(tensor.shape) == 2 and
+                    name.endswith((".linear_attn.in_proj_qkv.weight", ".linear_attn.in_proj_z.weight",
+                                   ".linear_attn.out_proj.weight", ".self_attn.q_proj.weight",
+                                   ".self_attn.o_proj.weight", ".mlp.shared_expert.gate_proj.weight",
+                                   ".mlp.shared_expert.up_proj.weight", ".mlp.shared_expert.gateup_proj.weight",
+                                   ".mlp.shared_expert.down_proj.weight"))):
+                model.tp_dense_shard_bytes += min(size, tensor.bytes)
         if not is_table:
             largest = max(largest, size)
     if model.family == "deepseek_v41" and getattr(args, "mmproj", ""):
@@ -1575,11 +1588,13 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
     selected, selected_score = None, None
     speculative = max(args.mtp, getattr(args, "dspark", 0), model.dflash.verify - 1 if model.dflash else 0)
     gguf_mmq = all(gpu[d].get("capability", 0) >= 75 for d in mapping)
+    native_mtp_tp = (model.family == "qwen4" and args.mtp > 0 and mode == "tp" and
+                     args.moe_device_layers == 0)
     for chunk in chunks:
-        # V4.1 does not support batched prefill: the scheduler admits one
-        # prompt per forward, independently of the concurrent decode limit.
-        # KV/state below still cover every request and the full token budget.
-        prefill_rows = (chunk + (1 if args.mtp else 0)) * (1 if model.family == "deepseek_v41" else batch)
+        # These paths serve one prompt chunk per forward. Decode rows,
+        # persistent KV and speculative checkpoints still cover the batch.
+        prefill_batch = 1 if model.family == "deepseek_v41" or model.dflash or native_mtp_tp else batch
+        prefill_rows = (chunk + (1 if args.mtp else 0)) * prefill_batch
         decode_rows = batch * max(speculative + 1, model.dspark_block_size)
         rows = max(prefill_rows, decode_rows)
         for resident in residents:
@@ -1648,7 +1663,10 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 # shared head. Cover packed weights and their conversion layout.
                 for d in mapping:
                     used[d] += math.ceil(model.dflash.vocab * model.hidden / (len(mapping) if mode == "tp" and len(mapping) == 2 else 1))
-                if mode == "tp" and all(gpu[d].get("capability") == 75 for d in mapping):
+            if mode == "tp" and (model.dflash or native_mtp_tp):
+                for d in mapping:
+                    used[d] -= model.tp_dense_shard_bytes - math.ceil(model.tp_dense_shard_bytes / len(mapping))
+                if resident == model.layers and all(gpu[d].get("capability") == 75 for d in mapping):
                     # Qwen4 TP repacks one layer at a time. The SM75 grouped
                     # Marlin layout uses byte block scales plus per-layer scratch.
                     # Four blocks/SM, FP32 partial sums and an int32 lock per block.
@@ -1656,7 +1674,11 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                     for d in mapping:
                         used[d] -= sum(model.compact_expert_savings.values()) // len(mapping)
                         used[d] += len(model.compact_expert_savings) * (gpu[d]["sm"] * scratch_per_sm + model.experts * 24)
-                        used[d] += math.ceil(max(experts, default=0) / len(mapping))
+                        # Layer repacking finishes before the first prompt.
+                        # Both phases need capacity, but their temporaries do
+                        # not coexist. The Marlin scratch above stays resident.
+                        repack = math.ceil(max(experts, default=0) / len(mapping))
+                        used[d] += max(0, repack - workspace) if model.compact_expert_savings else repack
             reallocation = dict.fromkeys(mapping, 0)
             logical_kv = dict.fromkeys(mapping, 0)
             capacity_kv = dict.fromkeys(mapping, 0)
@@ -1702,7 +1724,13 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                         # ten-percent replicated allowance for norms and buffers.
                         dense_bytes = math.ceil(dense_bytes / len(mapping)) + math.ceil(dense_bytes / 10)
                         kv_bytes = math.ceil(kv_bytes / min(len(mapping), model.tp_kv_heads))
-                    used[d] += dense_bytes + kv_bytes + batch * (speculative + 1) * model.state[layer]
+                    state_bytes = model.state[layer]
+                    if mode == "tp" and (model.dflash or native_mtp_tp):
+                        # Qwen4 TP splits both GDN key/value heads. Each rank
+                        # retains only its local recurrent and convolution state
+                        # for the request and every speculative checkpoint.
+                        state_bytes = math.ceil(state_bytes / len(mapping))
+                    used[d] += dense_bytes + kv_bytes + batch * (speculative + 1) * state_bytes
                 if resident_bytes:
                     allocation_overhead = 0
                     if (model.family == "deepseek_v41" and layer in model.gguf_expert_bytes and

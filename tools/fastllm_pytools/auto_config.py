@@ -715,14 +715,14 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
         target = (model.context if model.family == "qwen35" else
                   1048576 if model.family == "deepseek_v41" else 131072)
         base.max_context_length = min(model.context, base.tokens if base.tokens > 0 else target)
-    # The native Qwen4 pool measures free VRAM after loading both models.
+    # The Qwen4 serving pool measures free VRAM after speculative warmup.
     # Size placement and warmup for interactive requests first, then let it
     # grow the shared pool, respecting explicit token and memory limits.
-    native_pool = (model.dflash and base.tokens <= 0 and "max_context_length" not in explicit and
+    dynamic_pool = (base.tokens <= 0 and "max_context_length" not in explicit and base.kvmem is None and
                    base.auto_gpu_memory_limit is None and base.auto_host_memory_limit is None and
                    getattr(base, "force_ddr_limit", None) is None)
     if base.tokens <= 0:
-        base.tokens = (min(4096, base.max_context_length) if native_pool else base.max_context_length) * base.max_batch
+        base.tokens = (min(4096, base.max_context_length) if model.dflash and dynamic_pool else base.max_context_length) * base.max_batch
     if "atype" not in explicit and model.family != "deepseek_v41":
         use_bf16 = model.family == "glm5" or metadata.get("model_type") == "sensenova_loop"
         base.atype = "bfloat16" if use_bf16 else "float16"
@@ -780,6 +780,9 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
         tables = ["disk", "cpu"]
     if model.family == "glm5" and "ngram_device" not in explicit:
         tables = ["cpu"]  # GLM has no PLE/Engram table.
+    from .util import _fastllm_env_flag_enabled
+    native_mtp = (model.family == "qwen4" and base.mtp > 0 and not model.dflash and graph_enabled and
+                  base.kvmem is None and not _fastllm_env_flag_enabled("FASTLLM_SKIP_WARMUP"))
     choices = []
     rejection = "no supported CUDA topology"
     for backend in backends:
@@ -853,15 +856,30 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                             low.low_gpu_mem, low.cuda_embedding = True, False
                             variants.append(low)
                         planned = []
+                        # The native MTP verifier can replay across requests on resident
+                        # TP ranks. Try this deployment before the ordinary hybrid plan.
+                        resident = None
+                        if (native_mtp and mode == "tp" and len(mapping) == 2 and
+                                not kv_resident and prepared.moe_device_layers in ("auto", 0)):
+                            resident = copy.copy(prepared)
+                            resident.moe_device_layers = 0
+                            if "cuda_slab" not in explicit:
+                                # Bound allocation-page overhead for the small draft expert shards.
+                                resident.cuda_slab = 16
+                            variants.insert(0, resident)
                         for variant in variants:
+                            native_candidate = variant is resident
                             batches = [variant.max_batch]
-                            if model.dflash and args.max_batch <= 0:
+                            if (model.dflash or native_candidate) and args.max_batch <= 0:
                                 batches = [4, 2, 1]
                             for batch in batches:
                                 variant = copy.copy(variant)
                                 variant.max_batch = batch
                                 if model.dflash and args.tokens <= 0:
                                     variant.tokens = base.tokens // base.max_batch * batch
+                                if native_candidate and args.tokens <= 0:
+                                    window = min(4096, base.max_context_length) if dynamic_pool else base.max_context_length
+                                    variant.tokens = window * batch
                                 try:
                                     p = memory.plan(variant, model, costs, mode, mapping, gpu, ram,
                                                     rank=rank, allow_full_gpu=True, kv_resident=kv_resident,
@@ -877,6 +895,8 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                             # space for chunk/cache; full GPU keeps normal mode.
                             low_preference = int(variant.low_gpu_mem) * (
                                 1 if p["resident_layers"] < model.layers else -1)
+                            if native_candidate and dynamic_pool:
+                                p["planning_tokens"] = p["total_tokens"]
                             planned.append((p, variant, low_preference))
                         if not planned:
                             raise ValueError(rejection)
@@ -942,8 +962,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
             break
     if not choices:
         raise ValueError("--auto could not find a safe configuration: " + rejection)
-    # Prefer pipeline placement for Qwen without overriding explicit TP.
-    # Retain TP as a capacity fallback; explicit TP produces no PP candidates.
+    # Qwen4 normally prefers PP. Resident native MTP has a batched TP verifier.
     eligible = choices
     if model.dflash:
         largest_batch = max(item[2]["max_batch"] for item in choices)
@@ -952,7 +971,15 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
         priority = max(_deepseek_priority(item[2], model) for item in eligible)
         eligible = [item for item in eligible if _deepseek_priority(item[2], model) == priority]
     if model.family == "qwen4":
-        eligible = [item for item in eligible if item[2]["mode"] == "pp"] or eligible
+        resident_tp = [item for item in eligible if native_mtp and item[2]["mode"] == "tp" and
+                       len(item[2]["gpu_budget_bytes"]) == 2 and item[2]["resident_layers"] == model.layers]
+        if resident_tp:
+            largest_batch = max(item[2]["max_batch"] for item in resident_tp)
+            eligible = [item for item in eligible if item[2]["resident_layers"] == model.layers and
+                        item[2]["max_batch"] >= largest_batch and
+                        (item[2]["mode"] == "tp" or len(item[2]["gpu_budget_bytes"]) == 1)]
+        else:
+            eligible = [item for item in eligible if item[2]["mode"] == "pp"] or eligible
     if (model.family == "qwen4" and base.moe_device_layers == "auto" and
             base.moe_cuda_cache == "auto" and eligible[0][2]["moe_device"] != "disk"):
         # Apply the same placement preference across topology/KV candidates.
@@ -985,11 +1012,18 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     for name in memory.AUTO_OPTIONS:
         if getattr(chosen, name) == "auto":
             setattr(chosen, name, result[name])
-    if native_pool:
+    native_resident_tp = (native_mtp and result["mode"] == "tp" and
+                          len(result["gpu_budget_bytes"]) == 2 and result["resident_layers"] == model.layers)
+    if (model.dflash or native_resident_tp) and graph_enabled and not chosen.low_gpu_mem:
+        # The solver charged this table as either explicit or implicit CUDA
+        # embedding. TP needs the explicit placement when it builds its ranks.
+        chosen.cuda_embedding = True
+        result["cuda_embedding"] = True
+    if (model.dflash and dynamic_pool) or "planning_tokens" in result:
         result["planning_tokens"] = result.pop("total_tokens")
         result["context_tokens"] = chosen.max_context_length
         result["tokens"] = chosen.tokens = -1
-        result.setdefault("notes", []).append("Qwen4 sizes the shared KV pool from measured free VRAM after DFlash2 warmup")
+        result.setdefault("notes", []).append("Qwen4 sizes the shared KV pool from measured free VRAM after speculative warmup")
     chosen.gpu_mem_ratio = result["gpu_mem_ratio"]
     if "kvmem" in result:
         chosen.kvmem = json.dumps(result["kvmem"], sort_keys=True)
@@ -1005,7 +1039,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                "atype", "kv_cache_dtype", "max_context_length", "tokens", "max_batch", "kvmem",
                "low_gpu_mem", "cuda_embedding", "cache_history", "prefix_cache",
                "dspark", "speculative_algorithm", "fast_prefill", "gpu_mem_ratio")
-    if model.family == "deepseek_v41" or hybrid_defaults:
+    if model.family == "deepseek_v41" or hybrid_defaults or native_resident_tp:
         changed += ("cuda_slab",)
         result["cuda_slab"] = chosen.cuda_slab
     result["automatic"] = {"policy": "interactive-4k-input-512-output", "topology_candidates": len(choices),

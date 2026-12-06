@@ -69,6 +69,17 @@ class QwenDenseQ8BudgetTest(unittest.TestCase):
     def config(self, *names):
         return json.dumps([dict(key="^" + re.escape(n) + "$", dtype="ggml_q8_0") for n in names])
 
+    def test_qwen4_speculative_tp_counts_only_sharded_dense_projections(self):
+        g, tensors = self.fixture()
+        tensors.append(auto.Tensor("model.language_model.layers.0.self_attn.k_proj.weight",
+                                   (64, 64), 8192, "BF16"))
+        for mtp in (0, 3):
+            g.dflash = None if mtp else auto.DFlashBudget(1024, 8, 8, 2, 2, 16, 128, 128)
+            auto.weight_costs(tensors, g, args(mtp=mtp))
+            self.assertEqual(g.tp_dense_shard_bytes, tensors[1].bytes)
+            auto.weight_costs(tensors[2:] + tensors[:1], g, args(mtp=mtp))
+            self.assertEqual(g.tp_dense_shard_bytes, 0)
+
     def test_payload_savings_never_include_experts_or_embedding(self):
         g, tensors = self.fixture()
         baseline = auto.weight_costs(tensors, g, args())
