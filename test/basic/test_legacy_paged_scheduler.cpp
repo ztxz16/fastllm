@@ -37,6 +37,7 @@ class SchedulerModel : public basellm {
     int activeCaches = 0;
 public:
     int peakActiveCaches = 0;
+    std::vector<int> prefillLengths;
     bool sawMultiRowBatch = false;
     void EnableSharedPool(int perRequest) {
         kvMemConfig.enabled = true;
@@ -136,6 +137,7 @@ private:
         }
         std::lock_guard<std::mutex> lock(cacheMutex);
         const bool fresh = key.dims.empty();
+        if (fresh) prefillLengths.push_back(tokens);
         const int length = (fresh ? 0 : key.dims[1]) + tokens;
         Check(length <= tokensLimit, "scheduler exceeded the logical token limit");
         if (fresh) peakActiveCaches = std::max(peakActiveCaches, ++activeCaches);
@@ -444,6 +446,20 @@ void PagedBatchLimit() {
     Check(model.peakActiveCaches == 2, "an undrained request lost its KV slot");
 }
 
+void QueuedPrefillOrder() {
+    SchedulerModel model(CacheView::Paged, 4096, 128, 2);
+    model.Pause();
+    model.PauseNextConcurrentDecode();
+    std::vector<int> handles{Launch(model, 128, 4), Launch(model, 128, 4)};
+    model.Resume();
+    model.WaitForConcurrentDecode();
+    for (int length : {9, 60, 90}) handles.push_back(Launch(model, length, 4));
+    model.Resume();
+    Check(Drain(model, handles) == std::vector<int>(5, 4), "queued prompts did not finish");
+    Check(model.prefillLengths == std::vector<int>({128, 128, 9, 60, 90}),
+          "a newer long prompt bypassed a waiting short prompt");
+}
+
 void SharedPoolPressure() {
     SchedulerModel model(CacheView::Paged, 1024, 128, 4);
     model.EnableSharedPool(768);
@@ -481,6 +497,7 @@ int main() {
         for (int stopAt : {20, 100, 128}) for (int reserve : {0, 8}) ReplayPressure(stopAt, reserve);
         ReplayPressure(100, 8, true);
         PagedBatchLimit();
+        QueuedPrefillOrder();
         SharedPoolPressure();
         ConcurrentConsumers();
         for (auto view : {CacheView::Contiguous, CacheView::Paged, CacheView::TensorParallel}) {

@@ -730,6 +730,8 @@ namespace fastllm {
         // On a miss, requery is set if staging may have recycled pages in the GPU preview.
         virtual bool TryRestoreHostPrefix(ResponseContext &, int gpuTokens, bool &requery) { return false; }
 
+        // Model-owned physical pools grant request capacity before native prefix restore.
+        virtual bool ManagesPagedKVAdmission() const { return false; }
         // Check admission before touching cached state; reserve only for a selected request.
         virtual bool CanAdmitResponseContext(const ResponseContext *) const { return true; }
         // Only adapters that can detach all private KV/SWA without resetting sampling identity may opt in.

@@ -15,11 +15,13 @@ class Fixture : public basellm {
     bool gpuDispatch;
     int restoredPrefix;
     std::atomic<int> restoredRequests{0};
+    std::mutex slotsMutex;
+    std::set<const Data *> slotOwners;
 public:
-    explicit Fixture(int engine, bool fastInput = false, int prefix = 0)
+    explicit Fixture(int engine, bool fastInput = false, int prefix = 0, int slots = 4)
         : gpuDispatch(engine == 2), restoredPrefix(prefix) {
         if (fastInput) model_struct = "naive_n05_flash";
-        block_cnt = 1; kvCacheId = 0; maxBatch = 4; tokensLimit = 4096;
+        block_cnt = 1; kvCacheId = 0; maxBatch = slots; tokensLimit = 4096;
         max_positions = 512; dataType = kvCacheDataType = FLOAT32;
         eos_token_id = -100; use_new_engine = engine != 0;
         canDoBatchForward = restoredPrefix > 0;
@@ -30,6 +32,19 @@ public:
     ~Fixture() override { ShutdownRuntime(); }
     bool NeedAttentionMask(int, int) override { return false; }
     bool UseGenericHistoryCache() const override { return false; }
+    bool TryAdmitResponseContext(ResponseContext *ctx) override {
+        if (!restoredPrefix) return true;
+        std::lock_guard<std::mutex> lock(slotsMutex);
+        const auto *key = &ctx->pastKeyValues.front().first;
+        if (slotOwners.count(key)) return true;
+        if (slotOwners.size() >= size_t(maxBatch)) return false;
+        slotOwners.insert(key);
+        return true;
+    }
+    void OnResponseContextRemoved(ResponseContext *ctx) override {
+        std::lock_guard<std::mutex> lock(slotsMutex);
+        slotOwners.erase(&ctx->pastKeyValues.front().first);
+    }
     bool TryRestoreHistoryCache(std::vector<int> &tokens, int &cached) override {
         if (!restoredPrefix) return false;
         cached = restoredPrefix;
@@ -55,13 +70,15 @@ public:
     int Step(int inputLength, const Data &positions, Data &key, Data &value,
             const GenerationConfig &cfg, const LastTokensUnit &history, std::vector<float> *retLogits) {
         if (restoredPrefix) {
-            // Hold the first forward until both long suffixes and short rows
-            // are admitted, independent of host scheduling.
+            // Queue both long and short suffixes before the first forward
+            // completes, even when there is only one execution slot.
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (restoredRequests < 4 && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::yield();
             Check(restoredRequests == 4 && inputLength <= GetChunkedPrefillSize(),
                   "restored suffix bypassed chunked forward");
+            std::lock_guard<std::mutex> lock(slotsMutex);
+            Check(slotOwners.count(&key), "restored suffix bypassed request admission");
         }
         auto &expected = expectedHistory[&key];
         int past = key.dims.empty() ? 0 : key.dims[1];
@@ -122,17 +139,25 @@ public:
 int main() {
     try {
         SetDeviceMap({{"cpu", 1}}); SetMaxTokens(0);
-        for (int engine : {0, 1}) {
-            Fixture model(engine, false, 32);
+        for (int engine : {0, 1}) for (int slots : {1, 2, 4}) {
+            Fixture model(engine, false, 32, slots);
             GenerationConfig cfg;
             cfg.output_token_limit = 3;
             std::vector<int> handles;
             for (int suffix : {1, 73, 33, 16})
                 handles.push_back(model.LaunchResponseTokens(std::vector<int>(32 + suffix, 1), cfg));
-            for (int handle : handles) {
-                for (int i = 0; i < 3; ++i)
-                    Check(model.FetchResponseTokens(handle) >= 0, "restored request failed");
-                Check(model.FetchResponseTokens(handle) == -1, "restored output length changed");
+            std::map<int, int> received;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!handles.empty()) {
+                Check(std::chrono::steady_clock::now() < deadline, "restored request stalled");
+                for (auto it = handles.begin(); it != handles.end();) {
+                    if (!model.CanFetchResponse(*it)) { ++it; continue; }
+                    const int token = model.FetchResponseTokens(*it);
+                    if (token >= 0) { ++received[*it]; ++it; continue; }
+                    Check(token == -1 && received[*it] == 3, "restored output length changed");
+                    it = handles.erase(it);
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         }
         for (int mode = 0; mode < 4; ++mode) {
