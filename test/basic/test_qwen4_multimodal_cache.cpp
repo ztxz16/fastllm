@@ -146,6 +146,66 @@ struct Qwen4PrefixCacheTestAccess {
         return true;
     }
 
+    static bool TestConcurrentPromptBoundaries() {
+        Qwen4ExpModel model;
+        Configure(model);
+        model.maxBatch = 32;
+        for (int turn = 0; turn < 2; ++turn) {
+            for (int i = 0; i < model.maxBatch; ++i) {
+                ResponseContext ctx;
+                ctx.Init(1, FLOAT32, FLOAT32);
+                int length = 33 + turn;
+                Fill(model, ctx, length, 1000 * i);
+                auto &state = model.requestStates[&ctx.pastKeyValues[0].first];
+                if (turn && !model.FindPrefixSnapshotLocked(ctx.allTokens, length - 1, length - 1))
+                    return false;
+                model.MaybeRecordPrefixSnapshot(ctx.pastKeyValues, state, length);
+                if (!model.FindPrefixSnapshotLocked(ctx.allTokens, length, length)) return false;
+                model.OnResponseContextRemoved(&ctx);
+            }
+        }
+        return true;
+    }
+
+    static bool TestPromptPriority(int length) {
+        Qwen4ExpModel model;
+        Configure(model);
+        ResponseContext ctx;
+        ctx.Init(1, FLOAT32, FLOAT32);
+        auto save = [&](int first, int size, bool promptEnd) {
+            model.OnResponseContextRemoved(&ctx);
+            Fill(model, ctx, size, first);
+            auto &state = model.requestStates[&ctx.pastKeyValues[0].first];
+            model.MaybeRecordPrefixSnapshot(ctx.pastKeyValues, state, promptEnd ? size : 0);
+        };
+        for (int chat = 0; chat < 4; ++chat) save(1000 * chat, length, true);
+        // A long prefill in progress and a decode boundary must not displace
+        // the only prompt of a conversation waiting for its tool result.
+        save(9000, length * 2, false);
+        save(1000, length * 2, false);
+        save(1000, length + 1, true);
+        for (int chat = 0; chat < 4; ++chat) {
+            const int end = length + (chat == 1);
+            Fill(model, ctx, end + 1, 1000 * chat);
+            if (!model.FindPrefixSnapshotLocked(ctx.allTokens, end, end)) return false;
+        }
+        if (model.prefixSnapshots.size() != 4) return false;
+
+        model.prefixSnapshots.clear();
+        save(1000, length, true);
+        save(2000, length, true);
+        save(9000, length * 2, false);
+        save(3000, length, true);
+        save(1000, length + 1, true);
+        // An exact replay needs to run the final token again. The preceding
+        // prompt should survive while there is an expendable intermediate.
+        auto retry = ctx.allTokens;
+        int cached = 0;
+        return model.prefixSnapshots.size() == 4 &&
+               model.TryRestoreHistoryCache(retry, cached) && cached == length &&
+               retry == std::vector<int>{1000 + length};
+    }
+
     static bool TestImageIdentity(int length) {
         Qwen4ExpModel model;
         Configure(model);
@@ -356,7 +416,9 @@ int main() {
     check(result == std::vector<int>{7} && direct.records == 0,
           "direct multimodal decode bypassed snapshot isolation");
     direct.OnResponseContextRemoved(&context);
+    check(Qwen4PrefixCacheTestAccess::TestConcurrentPromptBoundaries(), "32 short tool prefixes did not survive");
     SetEnv("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", "4");
+    check(Qwen4PrefixCacheTestAccess::TestPromptPriority(length), "intermediate boundary displaced a tool prefix");
     SetEnv("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_MB", "1");
     check(Qwen4PrefixCacheTestAccess::TestPagedSnapshotBudget(), "shared KV charged as a dense snapshot");
     check(Qwen4PrefixCacheTestAccess::TestToolContinuations(length), "tool continuation displaced an unrelated chat");

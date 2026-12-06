@@ -456,6 +456,11 @@ namespace fastllm {
         };
 
         struct PrefixSnapshot {
+            enum class Priority { Intermediate, PreviousPrompt, LatestPrompt };
+            Priority priority = Priority::Intermediate;
+            Priority PriorityAfterExtension() const {
+                return priority == Priority::LatestPrompt ? Priority::PreviousPrompt : Priority::Intermediate;
+            }
             int cachedLen = 0;
             int requestId = 0;
             long long timestamp = 0;
@@ -1008,6 +1013,7 @@ namespace fastllm {
         bool ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength = 0) const;
+        void MarkPromptBoundaryLocked(PrefixSnapshot &snapshot);
         void MaybeRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             RequestState &state, int promptLength = 0);

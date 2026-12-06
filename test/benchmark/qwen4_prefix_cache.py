@@ -14,7 +14,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
@@ -58,7 +57,6 @@ def parse_args():
 def worker(args):
     os.environ["FASTLLM_QWEN4_ENABLE_MTP"] = str(args.worker)
     os.environ["FASTLLM_PREFIX_CACHE"] = "0"
-    os.environ["FASTLLM_QWEN4_PREFIX_CACHE_DEBUG"] = "1"
     # Own the test configuration instead of inheriting a shell's TP setup or
     # snapshot interval. The default 16-page interval is checked separately.
     os.environ["FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES"] = "1"
@@ -103,6 +101,7 @@ def worker(args):
             ctypes.c_float(1.0), ctypes.c_bool(False), stop_len, stop_list)
         generated = []
         first_token = None
+        restored_tokens = None
         while True:
             if time.perf_counter() - started > args.timeout:
                 raise TimeoutError(name)
@@ -115,10 +114,14 @@ def worker(args):
                 break
             if first_token is None:
                 first_token = time.perf_counter() - started
+                statistics = model.get_response_statistics(handle)
+                assert statistics is not None, (name, "missing request statistics")
+                restored_tokens = statistics["cached_input_tokens"]
             generated.append(int(token))
         assert len(generated) == count, (name, len(generated), count)
+        assert restored_tokens == restore, (name, "unexpected cached input tokens", restored_tokens, restore)
         row = {"name": name, "cached": cached, "input_tokens": len(tokens),
-               "chunk": chunk, "expected_restore": restore,
+               "chunk": chunk, "expected_restore": restore, "restored_tokens": restored_tokens,
                "prompt_sha256": hashlib.sha256(json.dumps(tokens).encode()).hexdigest(),
                "generated": generated, "first_token_seconds": first_token,
                "seconds": time.perf_counter() - started}
@@ -251,20 +254,8 @@ def main():
         assert run.returncode == 0 and result_path.exists(), (
             f"Worker exited with code {run.returncode}; see {log_path}")
         result = json.loads(result_path.read_text())
-        current = None
-        restores = {}
-        for line in log_path.read_text(errors="replace").splitlines():
-            if line.startswith('{"event": "request_start"'):
-                current = json.loads(line)["name"]
-            match = re.search(r"\[qwen4-prefix-cache\] restore tokens=(\d+)", line)
-            if match:
-                restores.setdefault(current, []).append(int(match.group(1)))
-        for row in result["requests"]:
-            observed = restores.get(row["name"], [])
-            assert observed == ([row["expected_restore"]] if row["expected_restore"] else []), (
-                row["name"], "unexpected prefix restores", observed, row["expected_restore"])
         record = {"mtp": mode, "requests": len(result["requests"]),
-                  "restored_requests": len(restores), "tokens_match": True}
+                  "restored_requests": sum(row["restored_tokens"] > 0 for row in result["requests"]), "tokens_match": True}
         summary.append(record)
         emit("mode_pass", **record)
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

@@ -683,6 +683,7 @@ struct Qwen4PrefixCacheTestAccess {
         model.indexerHeadDim = 128;
         model.indexerKvHeads = 1;
         model.indexerCompressRatio = 4;
+        model.rotary_dim = 64;
         std::vector<std::pair<Data, Data>> warmup(2);
         for (Data *t : {&warmup[0].first, &warmup[0].second}) {
             Tensor(*t, FLOAT32, {1, 2, 128}, std::vector<float>(256, 0), device);
@@ -699,18 +700,33 @@ struct Qwen4PrefixCacheTestAccess {
         request.Init(2, FLOAT16, FLOAT16); restored.Init(2, FLOAT16, FLOAT16);
         auto &cache = request.pastKeyValues;
         auto &state = model.requestStates[&cache[0].first];
+        state.causalServingCache = true;
         model.AcquireServingCache(cache, state, 131);
         Append(cache[1].first, cache[1].second, 131, device);
         cache[0].first.Allocate(5.0f);
         state.processedTokens.resize(131); std::iota(state.processedTokens.begin(), state.processedTokens.end(), 0);
-        state.indexerRawKeys[1].assign(131 * 128, 0.0f);
-        state.indexerPositions[1].resize(131); std::iota(state.indexerPositions[1].begin(), state.indexerPositions[1].end(), 0.0f);
-        state.indexerBlockKeys[1].assign((131 / 4) * 128, 0.0f);
+        Qwen4BindPagedIndex(cache[1].first, 131, model.max_positions, state.indexerBlockKeyTensors[1]);
+        state.indexerTailKeyTensors.at(1)->Resize({3, 128});
+        state.indexerTailPositionTensors.at(1)->Resize({3});
+        for (const auto &tail : {state.indexerTailKeyTensors.at(1), state.indexerTailPositionTensors.at(1)})
+            Check(cudaMemset(tail->cudaData, 0, tail->GetBytes()) == cudaSuccess, "initialize QSA tail");
         model.MaybeRecordPrefixSnapshot(cache, state);
         Check(model.prefixSnapshots.size() == 1, "paged prefix snapshot missing");
         auto &snapshot = model.prefixSnapshots[0];
         Check(snapshot->layers[1].first.pageIndex == cache[1].first.pageIndex,
               "prefix snapshot copied nonlinear KV instead of sharing pages");
+        const auto &full = snapshot->layers[1];
+        Check(full.first.pagedKVCacheData == cache[1].first.pagedKVCacheData &&
+              full.second.pagedKVCacheData == cache[1].second.pagedKVCacheData &&
+              !full.first.cpuData && !full.second.cpuData && !full.first.cudaData && !full.second.cudaData,
+              "serving snapshot must share K/V pools without copying payloads or allocating page tables");
+        Check(full.pagedIndex && full.qsaTailKeys.dataDevice == CUDA && !full.qsaTailKeys.cpuData &&
+              full.qsaTailPositions.dataDevice == CUDA && !full.qsaTailPositions.cpuData &&
+              snapshot->state.indexerRawKeys.empty() && snapshot->state.indexerHostMirrorTransfers.empty(),
+              "paged QSA snapshot created host history");
+        Check(snapshot->layers[0].first.dataDeviceIds == std::vector<int>{device} &&
+              snapshot->layers[0].first.cudaData && !snapshot->layers[0].first.cpuData,
+              "recurrent snapshot must stay on its source GPU");
         Check(!snapshot->layers[0].first.isPagedKVCache, "prefix snapshot retained mutable linear slot");
         Check(model.RestorePrefixSnapshot(restored.pastKeyValues, GenerationConfig(), snapshot), "paged prefix restore failed");
         auto &restoreState = model.requestStates[&restored.pastKeyValues[0].first];

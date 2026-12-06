@@ -28,6 +28,7 @@
 #include "json11.hpp"
 #include "utils.h"
 #include "utils/cuda_cache_budget.h"
+#include "utils/recurrent_prefix_cache.h"
 
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
@@ -72,6 +73,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -747,12 +749,8 @@ namespace fastllm {
             return end == value ? fallback : (int)parsed;
         }
 
-        int Qwen4PrefixSnapshotMaxRecords() {
-            return std::max(1, Qwen4EnvInt("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", 8));
-        }
-
         long long Qwen4PrefixSnapshotByteLimit(size_t ranks) {
-            return (std::max(1, Qwen4EnvInt("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_MB", 4096)) *
+            return (RecurrentPrefixLimit("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_MB", 4096) *
                     (1LL << 20)) / static_cast<long long>(ranks);
         }
 
@@ -783,10 +781,6 @@ namespace fastllm {
                 qwen4IndependentDecode = previousIndependent;
             }
         };
-
-        bool Qwen4PrefixCacheDebugEnabled() {
-            return Qwen4EnvFlagEnabled("FASTLLM_QWEN4_PREFIX_CACHE_DEBUG");
-        }
 
         // A restored prefix may be followed by several prompt tokens in one
         // Forward. FastLLM represents that ordinary case with a dense causal
@@ -7948,14 +7942,25 @@ namespace fastllm {
             }
             cachedLen = key.dims[1];
         }
-        const int interval = std::max(1, fastllm::GetPageLen()) *
-            std::max(1, Qwen4EnvInt(
-                "FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES", 16));
+        const int interval = RecurrentPrefixInterval(GetPageLen());
         return cachedLen > 0 && cachedLen >= state.mediaEnd &&
             cachedLen == (int)state.processedTokens.size() &&
             (cachedLen - state.lastPrefixSnapshotLen >= interval ||
              (cachedLen == promptLength && cachedLen > state.lastPrefixSnapshotLen) ||
              (state.hasMultimodalInput && !state.lastPrefixSnapshotLen));
+    }
+
+    // Called with prefixCacheMutex held. Only an actual prompt end supersedes
+    // the previous tool turn. Generated text can be reformatted on the next call.
+    void Qwen4ExpModel::MarkPromptBoundaryLocked(PrefixSnapshot &snapshot) {
+        using Priority = PrefixSnapshot::Priority;
+        if (snapshot.priority == Priority::LatestPrompt) return;
+        for (const auto &entry : prefixSnapshots) {
+            if (entry->priority != Priority::Intermediate && entry->cachedLen < snapshot.cachedLen &&
+                entry->MatchesPrefix(snapshot.tokens, snapshot.state.prefixImages))
+                entry->priority = entry->PriorityAfterExtension();
+        }
+        snapshot.priority = Priority::LatestPrompt;
     }
 
     void Qwen4ExpModel::MaybeRecordPrefixSnapshot(
@@ -7972,6 +7977,7 @@ namespace fastllm {
             auto existing = FindPrefixSnapshotLocked(
                 state.processedTokens, cachedLen, cachedLen, state.prefixImages);
             if (existing != nullptr) {
+                if (cachedLen == promptLength) MarkPromptBoundaryLocked(*existing);
                 existing->timestamp = ++this->prefixSnapshotTimestamp;
                 state.lastPrefixSnapshotLen = cachedLen;
                 return;
@@ -8115,14 +8121,6 @@ namespace fastllm {
             threadTpOwner ? threadTpOwner->devices.size() : 1);
         if (snapshotBytes > maxSnapshotBytes) {
             state.lastPrefixSnapshotLen = cachedLen;
-            if (Qwen4PrefixCacheDebugEnabled()) {
-                std::printf(
-                    "[qwen4-prefix-cache] skip tokens=%d bytes=%.3f GiB "
-                    "limit=%.3f GiB\n",
-                    cachedLen, snapshotBytes / 1073741824.0,
-                    maxSnapshotBytes / 1073741824.0);
-                std::fflush(stdout);
-            }
             return;
         }
 
@@ -8228,86 +8226,80 @@ namespace fastllm {
             }
         }
 
-        size_t recordCount = 0;
-        uint64_t recordBytes = 0;
         {
             std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
             auto existing = FindPrefixSnapshotLocked(
                 snapshot->tokens, cachedLen, cachedLen, snapshot->state.prefixImages);
-            if (existing != nullptr) {
-                existing->timestamp = ++this->prefixSnapshotTimestamp;
-            } else {
-                snapshot->timestamp = ++this->prefixSnapshotTimestamp;
-                this->prefixSnapshots.push_back(snapshot);
+            if (existing) {
+                if (cachedLen == promptLength) MarkPromptBoundaryLocked(*existing);
+                existing->timestamp = ++prefixSnapshotTimestamp;
+                state.lastPrefixSnapshotLen = cachedLen;
+                return;
             }
-
-            const int maxPerRequest = std::max(
-                1, Qwen4EnvInt(
-                    "FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST", 4));
-            while (std::count_if(
-                       this->prefixSnapshots.begin(),
-                       this->prefixSnapshots.end(),
-                       [&](const std::shared_ptr<PrefixSnapshot> &item) {
-                           return item != nullptr &&
-                                  item->requestId == state.prefixRequestId;
-                       }) > maxPerRequest) {
-                auto oldest = this->prefixSnapshots.end();
-                for (auto it = this->prefixSnapshots.begin();
-                     it != this->prefixSnapshots.end(); ++it) {
-                    if (*it == nullptr ||
-                        (*it)->requestId != state.prefixRequestId) {
-                        continue;
-                    }
-                    if (oldest == this->prefixSnapshots.end() ||
-                        (*it)->timestamp < (*oldest)->timestamp) {
-                        oldest = it;
-                    }
-                }
-                if (oldest == this->prefixSnapshots.end()) {
-                    break;
-                }
-                this->prefixSnapshots.erase(oldest);
+            snapshot->timestamp = ++prefixSnapshotTimestamp;
+            const bool promptEnd = cachedLen == promptLength;
+            const size_t maxRecords = RecurrentPrefixMaxRecords(maxBatch);
+            const int maxPerRequest = RecurrentPrefixMaxPerRequest();
+            int owned = 1;
+            uint64_t recordBytes = snapshotBytes;
+            for (const auto &item : prefixSnapshots) {
+                recordBytes += item->tensorBytes + item->stateBytes;
+                owned += item->requestId == snapshot->requestId;
             }
-
-            const int maxRecords = Qwen4PrefixSnapshotMaxRecords();
-            for (const auto &item : this->prefixSnapshots) {
-                if (item != nullptr) {
-                    recordBytes += item->tensorBytes + item->stateBytes;
+            size_t count = prefixSnapshots.size() + 1;
+            if (owned > maxPerRequest || count > maxRecords || recordBytes > maxSnapshotBytes) {
+                // Plan before removing anything: a checkpoint that cannot fit
+                // must not evict useful history or a pending TP restore.
+                using Priority = PrefixSnapshot::Priority;
+                struct Victim { size_t index; Priority priority; bool unrelated; long long timestamp; };
+                std::vector<Victim> victims;
+                for (size_t i = 0; i < prefixSnapshots.size(); ++i) {
+                    const auto &entry = prefixSnapshots[i];
+                    if (entry.use_count() != 1) continue;
+                    const bool ancestor = entry->cachedLen < cachedLen &&
+                        entry->MatchesPrefix(snapshot->tokens, snapshot->state.prefixImages);
+                    // An exact retry needs a strictly shorter checkpoint to compute
+                    // logits. Keep the preceding turn ahead of disposable snapshots.
+                    const auto priority = promptEnd && ancestor ? entry->PriorityAfterExtension() : entry->priority;
+                    if (!promptEnd && priority != Priority::Intermediate) continue;
+                    victims.push_back({i, priority, !ancestor, entry->timestamp});
                 }
-            }
-            while ((int)this->prefixSnapshots.size() > maxRecords ||
-                   recordBytes > maxSnapshotBytes) {
-                // Successive tool calls have new request IDs. Prefer replacing an
-                // ancestor on this token/image branch over another conversation's
-                // only checkpoint. The ordinary LRU still bounds independent forks.
-                auto oldest = this->prefixSnapshots.begin();
-                auto ancestor = this->prefixSnapshots.end();
-                for (auto it = this->prefixSnapshots.begin(); it != this->prefixSnapshots.end(); ++it) {
-                    const auto &entry = **it;
-                    if (entry.timestamp < (*oldest)->timestamp) oldest = it;
-                    if (entry.cachedLen < cachedLen &&
-                        (ancestor == this->prefixSnapshots.end() || entry.timestamp < (*ancestor)->timestamp) &&
-                        entry.MatchesPrefix(snapshot->tokens, snapshot->state.prefixImages)) {
-                        ancestor = it;
+                std::sort(victims.begin(), victims.end(), [](const auto &a, const auto &b) {
+                    return std::tie(a.priority, a.unrelated, a.timestamp) <
+                           std::tie(b.priority, b.unrelated, b.timestamp);
+                });
+                std::vector<bool> removed(prefixSnapshots.size());
+                auto retire = [&](size_t i) {
+                    removed[i] = true;
+                    recordBytes -= prefixSnapshots[i]->tensorBytes + prefixSnapshots[i]->stateBytes;
+                    --count;
+                };
+                for (const auto &v : victims) {
+                    if (owned <= maxPerRequest) break;
+                    if (prefixSnapshots[v.index]->requestId == snapshot->requestId) {
+                        retire(v.index);
+                        --owned;
                     }
                 }
-                if (ancestor != this->prefixSnapshots.end()) oldest = ancestor;
-                recordBytes -= (*oldest)->tensorBytes + (*oldest)->stateBytes;
-                this->prefixSnapshots.erase(oldest);
+                for (const auto &v : victims) {
+                    if (count <= maxRecords && recordBytes <= maxSnapshotBytes) break;
+                    if (!removed[v.index]) retire(v.index);
+                }
+                if (owned > maxPerRequest || count > maxRecords || recordBytes > maxSnapshotBytes) {
+                    state.lastPrefixSnapshotLen = cachedLen;
+                    return;
+                }
+                size_t kept = 0;
+                for (size_t i = 0; i < removed.size(); ++i) {
+                    if (!removed[i]) prefixSnapshots[kept++] = prefixSnapshots[i];
+                }
+                prefixSnapshots.resize(kept);
             }
-            recordCount = this->prefixSnapshots.size();
+            if (promptEnd) MarkPromptBoundaryLocked(*snapshot);
+            prefixSnapshots.push_back(snapshot);
         }
 
         state.lastPrefixSnapshotLen = cachedLen;
-        if (Qwen4PrefixCacheDebugEnabled()) {
-            std::printf(
-                "[qwen4-prefix-cache] record tokens=%d tensors=%.3f GiB "
-                "state=%.3f GiB records=%zu resident=%.3f GiB\n",
-                cachedLen, tensorBytes / 1073741824.0,
-                stateBytes / 1073741824.0, recordCount,
-                recordBytes / 1073741824.0);
-            std::fflush(stdout);
-        }
     }
 
     bool Qwen4ExpModel::TryRestoreHistoryCache(
@@ -8363,11 +8355,6 @@ namespace fastllm {
 
         cacheLen = snapshot->cachedLen;
         inputTokens.erase(inputTokens.begin(), inputTokens.begin() + cacheLen);
-        if (Qwen4PrefixCacheDebugEnabled()) {
-            std::printf("[qwen4-prefix-cache] hit cached=%d remaining=%zu\n",
-                        cacheLen, inputTokens.size());
-            std::fflush(stdout);
-        }
         return true;
     }
 
@@ -10968,7 +10955,7 @@ namespace fastllm {
         }
 
         if (recordPrefixSnapshot) {
-            MaybeRecordPrefixSnapshot(pastKeyValues, *requestState);
+            MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length);
         }
 
         // Only rank zero owns retLogits. Use the shared request flag so all
@@ -11314,11 +11301,6 @@ namespace fastllm {
                     context->cacheLen + context->currentTokens.size();
                 context->intParams["index"] = -1;
             }
-            if (Qwen4PrefixCacheDebugEnabled()) {
-                std::printf("[qwen4-prefix-cache] restore tokens=%d\n",
-                            context->cacheLen);
-                std::fflush(stdout);
-            }
             return;
         }
 
@@ -11336,11 +11318,6 @@ namespace fastllm {
             context->currentTokens = context->allTokens;
             context->preTokens = 0;
             context->intParams.clear();
-            if (Qwen4PrefixCacheDebugEnabled()) {
-                std::printf(
-                    "[qwen4-prefix-cache] restore failed; recompute\n");
-                std::fflush(stdout);
-            }
         }
 
         const int layerCount = std::min(
@@ -11705,7 +11682,7 @@ namespace fastllm {
             chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows) {
             // The first warm chunk has no retained prefix checkpoints. Later
             // chunks coexist with recurrent snapshots and the next draft's inputs.
-            const long long records = Qwen4PrefixSnapshotMaxRecords();
+            const long long records = RecurrentPrefixMaxRecords(linearSlots);
             const long long limit = Qwen4PrefixSnapshotByteLimit(targets.size());
             for (auto &entry : budgets) {
                 const auto &budget = entry.second;
