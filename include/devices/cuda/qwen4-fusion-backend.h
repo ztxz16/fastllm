@@ -21,9 +21,19 @@ bool TryProjectQsa(const Data &input, Data *const *weights, Data *const *outputs
 // A decline precedes all output writes. An error after submission propagates.
 bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *halfNormalized, Data &down,
                  Data &inject, Data &up, int groups, DataType mixedType, Data &mixed, Data &injection);
+int HyperProjectTcMaxN();
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows,
                                bool independent = true);
 #if !defined(USE_ROCM)
+bool TryTopExperts(const Data &input, const Data &weight, int top, bool normalize,
+                   float scale, Data &index, Data &score);
+bool TryPackedHyperMix(const Data &normalized, Data &down, Data &up, Data *inject, int groups,
+                       DataType mixedType, Data &mixed, Data *injection);
+bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previousInjection,
+                        Data &norm, Data &down, Data &up, Data *inject, Data *residual, Data &mixed,
+                        Data *injection, DataType mixedType, int groups, float eps);
+// The result borrows the weight or caller-owned scratch for the duration of this HC block.
+Data *HyperPrefillWeight(Data &weight, Data &scratch, int device);
 constexpr int HyperPrefillTileRows = 2048;
 bool SupportsBFloat16Reduction();
 void PrepareLargePeerReduction(const std::vector<int> &devices);

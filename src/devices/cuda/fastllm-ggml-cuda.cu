@@ -1194,11 +1194,26 @@ static bool GgufSharedInputsValid(const fastllm::Data &input,
     return true;
 }
 
+static bool FastllmGgufQ6KDirectSharedEligible(int rows, int columns, fastllm::Data *const *weights, int count) {
+    constexpr int minRows = 4;
+    constexpr int maxRows = 16;
+    if (rows < minRows || rows > maxRows || (rows >= 8 && (rows % 8) != 0) ||
+        columns < 256 || (columns % 256) != 0 || FastllmCudaRuntimeArch() < 120) {
+        return false;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (!weights[i] || weights[i]->ggmlType != GGML_TYPE_Q6_K || (weights[i]->dims[0] % 16) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
         fastllm::Data *const *weights, fastllm::Data *const *outputs, int count) {
     if (!GgufSharedInputsValid(input, weights, outputs, count)) return false;
     const int columns = input.dims.back(), rows = input.Count(0)/columns;
-    if (rows > MMVQ_MAX_BATCH_SIZE)
+    if (rows > MMVQ_MAX_BATCH_SIZE || FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count))
         return FastllmCudaGGUFMMQShared(input, weights, outputs, count);
 #if !defined(USE_ROCM)
     bool planar = input.dataType == fastllm::FLOAT16;
@@ -1240,6 +1255,10 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
         const FastllmCudaGGUFProjectionHooks &hooks) {
     if (!GgufSharedInputsValid(input, weights, outputs, count)) return false;
     const int columns = input.dims.back(), rows = input.Count(0) / columns;
+    if (rows <= MMVQ_MAX_BATCH_SIZE && FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count)) {
+        // Let caller fork independent QKV+Conv and Z branches so both hit q6_verify_direct in parallel!
+        return false;
+    }
     if (rows > MMVQ_MAX_BATCH_SIZE) {
         // MMQ bounds scratch by chunking rows and may reorder jobs by layout.
         // Keep that scheduler and notify consumers once all outputs are ready.

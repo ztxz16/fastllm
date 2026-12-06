@@ -78,6 +78,9 @@ bool RunCudaIndexedMoeWithActivation(const Data &input, Data &output, const Data
                                      int weightsBatch, const CudaMoeActivation &activation);
 bool RunCudaGroupedBlockFp8Moe(const Data &input, const Data &indices, const Data &scores,
                                Data &scratch, Data &output, Data **weights, int count);
+bool RunCudaPackedNvfp4Decode(const Data &input, const Data &indices, const Data &scores,
+                              Data &middle, Data &output, Data **weights, int count);
+void ReleaseCudaPackedNvfp4Slots(const Data &owner);
 bool TryCudaSm70Nvfp4Decode(const Data &input, const Data &indices, const Data &scores,
                             Data &middle, Data &output, Data **weights, int count, float sharedScale);
 void RunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &scores, Data &output,

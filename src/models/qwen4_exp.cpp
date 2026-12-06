@@ -94,6 +94,8 @@ void *FastllmCudaQwen4CreatePinnedPle(
 void FastllmCudaQwen4DestroyPinnedPle(void *opaque);
 bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
                                      void *outputDevice, int rows);
+bool FastllmCudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
+                                                void *outputDevice, int rows);
 #endif
 
 namespace fastllm {
@@ -3182,33 +3184,56 @@ namespace fastllm {
         std::vector<size_t> shardBytes;
         hostPtrs.reserve(ngramShardCount);
         shardBytes.reserve(ngramShardCount);
+
         int rowsPerShard = 0;
+        bool isQ8_0 = false;
         for (int i = 0; i < ngramShardCount; ++i) {
             auto it = weight.weight.find(base + "shard_" + std::to_string(i) + ".weight");
             if (it == weight.weight.end()) return false;
-            const Data &w = it->second;
-            if (w.isDiskWeight || w.dataType != FP8_E4M3 || w.dataDevice != CPU || !w.cpuData ||
-                w.multiDeviceData || w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] != ngramHeadDim) {
-                return false;
+            Data &w = it->second;
+            const bool shardQ8 = w.dataType == DATA_GGUF_FORMAT && (ggml_type)w.ggmlType == GGML_TYPE_Q8_0 &&
+                (ngramHeadDim % 32) == 0;
+            if (i == 0) isQ8_0 = shardQ8;
+            else if (shardQ8 != isQ8_0) return false;
+            if (isQ8_0) {
+                if (w.isDiskWeight || w.multiDeviceData ||
+                    w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] != ngramHeadDim) {
+                    return false;
+                }
+                if (w.dataDevice != CPU || !w.cpuData) w.ToDevice(DataDevice::CPU);
+                if (!w.cpuData) return false;
+                if (i == 0) rowsPerShard = w.dims[0];
+                else if (w.dims[0] != rowsPerShard) return false;
+                hostPtrs.push_back(w.cpuData);
+                shardBytes.push_back(size_t(w.dims[0]) * (size_t(ngramHeadDim) / 32u) * 34u);
+            } else {
+                if (w.isDiskWeight || w.dataType != FP8_E4M3 || w.dataDevice != CPU || !w.cpuData ||
+                    w.multiDeviceData || w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] != ngramHeadDim) {
+                    return false;
+                }
+                if (i == 0) rowsPerShard = w.dims[0];
+                else if (w.dims[0] != rowsPerShard) return false;
+                hostPtrs.push_back(w.cpuData);
+                shardBytes.push_back(w.GetBytes());
             }
-            if (i == 0) rowsPerShard = w.dims[0];
-            else if (w.dims[0] != rowsPerShard) return false;
-            hostPtrs.push_back(w.cpuData);
-            shardBytes.push_back(w.GetBytes());
         }
-        auto scaleIt = weight.weight.find(base + "weight_scale");
-        if (scaleIt == weight.weight.end()) return false;
-        const Data &scaleW = scaleIt->second;
-        if (scaleW.dataType != FLOAT32 || scaleW.dataDevice != CPU || !scaleW.cpuData) return false;
-        static const FP8E4M3ToFP32Manager decoder;
+        const float *lutPtr = nullptr;
         float lut[256];
-        const float scale = *reinterpret_cast<const float *>(scaleW.cpuData);
-        for (int i = 0; i < 256; ++i) lut[i] = decoder.dict[i] * scale;
+        if (!isQ8_0) {
+            auto scaleIt = weight.weight.find(base + "weight_scale");
+            if (scaleIt == weight.weight.end()) return false;
+            const Data &scaleW = scaleIt->second;
+            if (scaleW.dataType != FLOAT32 || scaleW.dataDevice != CPU || !scaleW.cpuData) return false;
+            static const FP8E4M3ToFP32Manager decoder;
+            const float scale = *reinterpret_cast<const float *>(scaleW.cpuData);
+            for (int i = 0; i < 256; ++i) lut[i] = decoder.dict[i] * scale;
+            lutPtr = lut;
+        }
         pinnedPleCtx = FastllmCudaQwen4CreatePinnedPle(
             device, hostPtrs.data(), shardBytes.data(), ngramShardCount,
             rowsPerShard, ngramHeads, headsPerNgram, ngramHeadDim, eosToken,
             pleMultipliers.data(), int(pleMultipliers.size()),
-            pleHeadVocabSizes.data(), pleHeadOffsets.data(), lut);
+            pleHeadVocabSizes.data(), pleHeadOffsets.data(), lutPtr);
         return pinnedPleCtx != nullptr;
     }
 #endif
@@ -3299,6 +3324,71 @@ namespace fastllm {
         }
         state.processedTokens.insert(state.processedTokens.end(), ids, ids + sequence);
 
+        auto &q8Cache = q8PleTable;
+        std::call_once(q8Cache.initialized, [&]() {
+            const std::string pfx = languagePrefix + "layers." +
+                std::to_string(this->pleLayer) + ".ple.ple_embedding.ngram_embedding.";
+            auto it0 = this->weight.weight.find(pfx + "shard_0.weight");
+            if (it0 != this->weight.weight.end() && !it0->second.isDiskWeight &&
+                it0->second.dataType == DataType::DATA_GGUF_FORMAT &&
+                (ggml_type)it0->second.ggmlType == GGML_TYPE_Q8_0 &&
+                it0->second.dims.size() == 2 && it0->second.dims[0] > 0 && it0->second.dims[1] == this->ngramHeadDim &&
+                (this->ngramHeadDim % 32) == 0 && this->ngramShardCount > 0) {
+                bool allOk = true;
+                q8Cache.rowsPerShard = it0->second.dims[0];
+                q8Cache.rowBytes = ggml_row_size(GGML_TYPE_Q8_0, this->ngramHeadDim);
+                q8Cache.shardPtrs.resize(this->ngramShardCount);
+                for (int si = 0; si < this->ngramShardCount; ++si) {
+                    auto it = this->weight.weight.find(pfx + "shard_" + std::to_string(si) + ".weight");
+                    if (it == this->weight.weight.end() || it->second.isDiskWeight ||
+                        it->second.dataType != DataType::DATA_GGUF_FORMAT ||
+                        (ggml_type)it->second.ggmlType != GGML_TYPE_Q8_0 ||
+                        it->second.dims.size() != 2 || it->second.dims[0] != q8Cache.rowsPerShard ||
+                        it->second.dims[1] != this->ngramHeadDim) {
+                        allOk = false; break;
+                    }
+                    it->second.ToDevice(DataDevice::CPU);
+                    if (!it->second.cpuData) { allOk = false; break; }
+                    q8Cache.shardPtrs[si] = it->second.cpuData;
+                }
+                if (!allOk) q8Cache.shardPtrs.clear();
+            }
+        });
+
+        if (!q8Cache.shardPtrs.empty() && sequence <= 16 && this->ngramHeads <= 32) {
+            std::vector<float> embeddings((size_t)batch * sequence * this->pleEmbedDim);
+            const uint8_t *ptrs[512];
+            int previous1 = state.previousToken1 < 0 ? this->eosToken : state.previousToken1;
+            int previous2 = state.previousToken2 < 0 ? this->eosToken : state.previousToken2;
+            const int totalLookups = sequence * this->ngramHeads;
+            for (int tokenIndex = 0; tokenIndex < sequence; ++tokenIndex) {
+                const int current = ids[tokenIndex];
+                const int shifted[3] = {current, previous1, previous2};
+                for (int head = 0; head < this->ngramHeads; ++head) {
+                    const int64_t globalRow = PLEHashRow(shifted, head);
+                    AssertInFastLLM(globalRow >= 0 && globalRow / q8Cache.rowsPerShard < (int64_t)q8Cache.shardPtrs.size(),
+                                    "Qwen4 PLE hash selected an invalid Q8 shard.");
+                    const int si = int(globalRow / q8Cache.rowsPerShard);
+                    const int64_t sr = globalRow % q8Cache.rowsPerShard;
+                    const uint8_t *src = q8Cache.shardPtrs[si] + size_t(sr) * q8Cache.rowBytes;
+                    ptrs[tokenIndex * this->ngramHeads + head] = src;
+#if defined(__GNUC__) || defined(__clang__)
+                    __builtin_prefetch(src, 0, 0);
+                    if (q8Cache.rowBytes > 64) __builtin_prefetch(src + 64, 0, 0);
+                    if (q8Cache.rowBytes > 128) __builtin_prefetch(src + 128, 0, 0);
+#endif
+                }
+                AdvancePLEHistory(current, this->eosToken, previous1, previous2);
+            }
+            state.previousToken1 = previous1;
+            state.previousToken2 = previous2;
+            static const auto q8ToFloat = ggml_type_to_float(GGML_TYPE_Q8_0);
+            for (int li = 0; li < totalLookups; ++li) {
+                float *dst = embeddings.data() + size_t(li) * this->ngramHeadDim;
+                q8ToFloat(ptrs[li], dst, this->ngramHeadDim);
+            }
+            return embeddings;
+        }
         const std::string ple = languagePrefix + "layers." +
             std::to_string(this->pleLayer) + ".ple.";
         const std::string embeddingPrefix = ple +
@@ -10030,15 +10120,12 @@ namespace fastllm {
             const int device = hiddenStates->dataDeviceIds.front();
             if (device != FastllmCudaGetDevice()) return false;
             Data &normWeight = model.weight[prefix + "hc_norm.weight"];
-            Data &downWeight = model.weight[prefix + "input_mix_weight_down.weight"];
-            Data &injectWeight = model.weight[prefix + "block_inject_weight.weight"];
-            Data &upWeight = model.weight[prefix + "input_mix_weight_up.weight"];
-            if (normWeight.dataDevice != DataDevice::CUDA || normWeight.dataType != DataType::FLOAT32 ||
-                downWeight.dataDevice != DataDevice::CUDA || downWeight.dataType != DataType::FLOAT16 ||
-                injectWeight.dataDevice != DataDevice::CUDA || injectWeight.dataType != DataType::FLOAT16 ||
-                upWeight.dataDevice != DataDevice::CUDA || upWeight.dataType != DataType::FLOAT16) {
-                return false;
-            }
+            if (normWeight.dataDevice != DataDevice::CUDA || normWeight.dataType != DataType::FLOAT32) return false;
+            Data downScratch, injectScratch, upScratch;
+            auto *down = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_down.weight"], downScratch, device);
+            auto *inject = qwen4::HyperPrefillWeight(model.weight[prefix + "block_inject_weight.weight"], injectScratch, device);
+            auto *up = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_up.weight"], upScratch, device);
+            if (!down || !inject || !up) return false;
             const bool consume = (hiddenStates == &hiddenBuffers[0] || hiddenStates == &hiddenBuffers[1]) &&
                 !hiddenStates->isFake && !hiddenStates->cudaDataBorrowed;
             Data &dest = consume ? *hiddenStates : *nextHiddenStates;
@@ -10095,7 +10182,7 @@ namespace fastllm {
                 if (!qwen4::TryFactoredNorm(inV, blkV, prevInjV, normWeight, model.hcCount,
                                             model.rms_norm_eps, dstV, tileScales, tileProj) ||
                     !qwen4::TryFactoredHyperMix(dstV, tileProj, tileScales, normWeight,
-                                                downWeight, injectWeight, upWeight, model.hcCount,
+                                                *down, *inject, *up, model.hcCount,
                                                 mixV, injV, mixedType)) {
                     AssertInFastLLM(first == 0, "Qwen tiled prefill HC failed mid-sequence.");
                     return false;

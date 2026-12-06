@@ -496,6 +496,47 @@ static void CheckSharedPrefillSum() {
 #endif
 }
 
+static void CheckPlanarSubnormalScales() {
+    constexpr int width = 256;
+    Data gu(NVFP4_BLOCK_16_E4M3), down(NVFP4_BLOCK_16_E4M3);
+    Data *weights[] = {nullptr, nullptr, &gu, &down};
+    for (Data *w : {&gu, &down}) {
+        int rows = w == &gu ? 2 * width : width;
+        w->blockK = 1;
+        w->blockM = 16;
+        w->directMemory = true;
+        w->scales.assign(w == &gu ? 2 : 1, 1.f);
+        w->Resize({rows, width});
+        w->Allocate(false);
+        std::memset(w->cpuData, 0x22, GetNVFP4WeightBytes(rows, width)); // Two E2M1 ones.
+        auto *scales = GetNVFP4ScaleData(*w);
+        for (int r = 0; r < rows; ++r)
+            std::memset(scales + r * (width / 16), w == &gu ? 1 : r % 8, width / 16);
+        Move(*w);
+    }
+    for (int rows : {1, 64}) {
+        Data x(FLOAT32, {rows, width}), ids(INT32, {rows, 1}), scores(FLOAT32, {rows, 1});
+        x.Allocate(1.f);
+        scores.Allocate(1.f);
+        ids.Allocate(false);
+        std::memset(ids.cpuData, 0, ids.GetBytes());
+        for (Data *d : {&x, &ids, &scores}) Move(*d);
+        Data gate, middle, out;
+        for (Data *d : {&gate, &middle, &out}) d->ToDevice(CUDA, {0}, false);
+        Check(FastllmCudaMergeMOENVFP4E4M3MarlinIndexed(x, gate, middle, out, weights, 4,
+            (int32_t *)ids.cudaData, (float *)scores.cudaData, rows, 1), "planar subnormal MoE dispatch");
+        std::vector<float> actual(rows * width);
+        Cuda(cudaMemcpy(actual.data(), out.cudaData, out.GetBytes(), cudaMemcpyDeviceToHost));
+        // E4M3 subnormal code c has value c/512. Both input projections sum to 1/2.
+        const float activation = .25f / (1.f + std::exp(-.5f));
+        for (size_t i = 0; i < actual.size(); ++i) {
+            const float expected = activation * (width / 512.f) * (i % 8);
+            Check(std::abs(actual[i] - expected) < .001f, "planar E4M3 subnormal lost in Marlin");
+        }
+    }
+    ReleaseCudaMergeMOE(weights, 4);
+}
+
 // Compare the packed-route FP32 conversion with the standalone FP16 rounding
 // on values between representable halves, including both sides of zero.
 static void CheckDecodeInputConversion(Fixture &f) {
@@ -540,6 +581,7 @@ int main(int argc, char **argv) { try {
     }
     if (prop.major < 8 || prop.sharedMemPerBlockOptin < 71680) return 77;
     FastllmCudaSetDevice(0); SetThreads(4);
+    if (argc == 1) CheckPlanarSubnormalScales();
     CheckSharedPrefillSum();
     if (argc == 2 && std::strcmp(argv[1], "--block16-shard") == 0) {
         std::string error;

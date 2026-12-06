@@ -6,8 +6,34 @@
 #include "utils.h"
 #include <climits>
 
+#ifndef USE_ROCM
+bool FastllmCudaQwen4FusedRouter256Top8(const void *, const void *, void *, void *, int, int, float);
+#endif
+
 namespace fastllm::qwen4 {
 #ifndef USE_ROCM
+bool TryTopExperts(const Data &input, const Data &weight, int top, bool normalize,
+                   float scale, Data &index, Data &score) {
+    if (!normalize || top != 8 || input.dataType != FLOAT32 || weight.dataType != FLOAT16 ||
+        input.dataDevice != CUDA || weight.dataDevice != CUDA || input.dims.size() != 2 ||
+        weight.dims.size() != 2 || input.dims[1] != weight.dims[1] || weight.dims[0] != 256 ||
+        input.dims[0] < 1 || input.dims[0] > 4 || input.dataDeviceIds.size() != 1 ||
+        input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds.front() != FastllmCudaGetDevice() ||
+        FastllmCudaRuntimeArch() != 120) return false;
+    auto prepare = [&](Data &out, DataType type) {
+        out.dataType = type;
+        out.UpdateUnitSize();
+        out.dataDevice = CUDA;
+        out.dataDeviceIds = input.dataDeviceIds;
+        out.Resize({input.dims[0], top});
+        out.Allocate(false);
+    };
+    prepare(index, INT32);
+    prepare(score, FLOAT32);
+    return FastllmCudaQwen4FusedRouter256Top8(input.cudaData, weight.cudaData, index.cudaData,
+                                              score.cudaData, input.dims[0], input.dims[1], scale);
+}
+
 bool SupportsBFloat16Reduction() { return FastllmCudaRuntimeArch() >= 80; }
 bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &router, Data &gateUp,
         Data &down, Data &gate, std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared) {
@@ -267,11 +293,24 @@ bool TryProjectQsa(const Data &input, Data *const *weights, Data *const *outputs
            TryMultiLinear(input, weights, outputs, 3, decodeEquivalent);
 }
 
+int HyperProjectTcMaxN() {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    constexpr int maxN = 16;
+    return FastllmCudaRuntimeArch() >= 80 ? maxN : 8;
+#else
+    return 8;
+#endif
+}
+
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows, bool independent) {
+    if (input.dataDevice != CUDA || input.dataType != FLOAT32 ||
+        down.dataType != FLOAT16 || inject.dataType != FLOAT16) return false;
     const int arch = FastllmCudaRuntimeArch();
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (arch >= 80 && rows >= 2 && rows <= uint64_t(HyperProjectTcMaxN())) return true;
+#endif
     const uint64_t minRows = arch == 75 ? 64 : (arch == 70 || independent ? 8 : 24);
-    return input.dataDevice == CUDA && input.dataType == FLOAT32 && rows >= minRows &&
-           down.dataType == FLOAT16 && inject.dataType == FLOAT16;
+    return rows >= minRows;
 }
 bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int groups, Data &mixed) {
 #ifdef CUDA_NO_TENSOR_CORE
@@ -297,6 +336,10 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
                   Data &norm, Data &down, Data &up, Data *inject, Data *residual, Data &mixed,
                   Data *injection, DataType mixedType, int groups, float eps, bool referenceMode,
                   const std::function<void()> &reference) {
+#if !defined(USE_ROCM)
+    if (TryPackedHyperRead(input, block, previousInjection, norm, down, up, inject,
+            residual, mixed, injection, mixedType, groups, eps)) return true;
+#endif
     if (kernels::Enabled() && groups > 0 && input.dataDevice == CUDA && input.dataType == FLOAT32 &&
         !input.dims.empty() && input.dims.back() > 0 && input.dims.back() % groups == 0 && down.dataType == FLOAT16 && up.dataType == FLOAT16 &&
         down.dims.size() == 2 && norm.dataType == FLOAT32 &&

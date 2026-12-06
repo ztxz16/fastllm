@@ -37,20 +37,24 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     if (SharesStorage(mixed, injection)) return false;
     // Let a configured kernel policy evaluate its FP32 projection candidates.
     if (!halfNormalized && kernels::Enabled()) return false;
-    const int tcMax = (arch == 75) ? 32 : 8;
-    if (count <= (uint64_t)tcMax && !scales) {
-        if (count == 0 || groups != 4 ||
-            (width & 7) != 0 || width > 8192 || (rank & 7) != 0) return false;
+    const uint64_t tcMaxN = (arch == 75) ? 32ULL : (uint64_t)HyperProjectTcMaxN();
+    if (count <= tcMaxN) {
+        const bool tcReady = arch >= 75 && count >= 2 && (width & 7) == 0 && (rank & 7) == 0 &&
+                             ((rank + 15) / 16 + (groups + 15) / 16) <= 64;
+        if (scales || count == 0 || groups != 4 ||
+            (width & 7) != 0 || (!tcReady && (count > 8 || width > 8192)) || (rank & 7) != 0) return false;
         auto dims = normalized.dims;
         dims.back() = groups;
         if (!PrepareOutput(injection, FLOAT32, dims, FastllmCudaGetDevice())) return false;
         dims.back() = width / groups;
         if (!PrepareOutput(mixed, mixedType, dims, FastllmCudaGetDevice())) return false;
+
         Data lowRank;
         auto lrDims = normalized.dims;
         lrDims.back() = rank;
-        if (!PrepareOutput(lowRank, FLOAT32, lrDims, FastllmCudaGetDevice())) return false;
-        AssertInFastLLM(Qwen4HyperProjectReference(normalized, down, inject, lowRank, injection, groups),
+        const DataType lrType = (tcReady) ? FLOAT16 : FLOAT32;
+        if (!PrepareOutput(lowRank, lrType, lrDims, FastllmCudaGetDevice())) return false;
+        AssertInFastLLM(Qwen4HyperProjectReference(source, down, inject, lowRank, injection, groups),
                         "Qwen HC decode projection failed");
         AssertInFastLLM(Qwen4RunProjectedMix(nullptr, nullptr, normalized, lowRank, up, mixed, groups),
                         "Qwen HC decode mix failed");
@@ -83,10 +87,12 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
 
 bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *halfNormalized, Data &down,
                  Data &inject, Data &up, int groups, DataType mixedType, Data &mixed, Data &injection) {
+    if (TryPackedHyperMix(normalized, down, up, &inject, groups, mixedType, mixed, &injection)) return true;
     if (normalized.dims.empty() || normalized.dims.back() <= 0) return false;
     const auto rows = normalized.Count(0) / normalized.dims.back();
-    const uint64_t tcMax = (FastllmCudaRuntimeArch() == 75) ? 32 : 8;
-    return (independentDecode || (halfNormalized ? rows >= 32 : rows <= tcMax)) &&
+    const int arch = FastllmCudaRuntimeArch();
+    const uint64_t tcMaxN = (arch == 75) ? 32ULL : (uint64_t)HyperProjectTcMaxN();
+    return (independentDecode || (halfNormalized ? (arch >= 80 ? (rows >= 2) : (rows >= 32)) : (rows <= tcMaxN))) &&
         RunHyperMix(normalized, halfNormalized, down, inject, up, groups, mixedType, mixed, injection, nullptr, nullptr);
 }
 

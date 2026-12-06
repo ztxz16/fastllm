@@ -859,12 +859,14 @@ __global__ void BuildNvfp4E4M3MarlinScalesKernel(
         : source[(size_t)row * groups + group];
     float tensorGlobal =
         globalCount == 2 && row >= outputRows / 2 ? global1 : global0;
-    float normalizedScale = rowPacked ? static_cast<float>(rawScale) :
+    float normalizedScale = (rowPacked || tensorGlobal == commonGlobal) ? static_cast<float>(rawScale) :
         static_cast<float>(rawScale) * tensorGlobal / commonGlobal;
     half normalized = __float2half_rn(normalizedScale);
     half shifted = __hmul(normalized, __float2half_rn(128.0f));
     uint16_t bits = __half_as_ushort(shifted);
-    destination[id] = __half2float(shifted) < 2.0f
+    // The FP16 kernels reconstruct half bits 7..14 directly, including
+    // shifted scales below 2. Only the row-packed BF16 encoding needs the cutoff.
+    destination[id] = rowPacked && __half2float(shifted) < 2.0f
                           ? 0
                           : static_cast<uint8_t>(bits >> 7);
 }
@@ -1502,7 +1504,7 @@ void Nvfp4Row1GateUpContigKernel(
         const uint8_t * __restrict__ scales,
         const int32_t * __restrict__ expertIds,
         float * __restrict__ partials,
-        int n, int k) {
+        int n, int k, int topk) {
     extern __shared__ half sx[];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1514,6 +1516,8 @@ void Nvfp4Row1GateUpContigKernel(
     const int stripe = blockIdx.x * WARPS + warp;
     const int slot = blockIdx.y;
     const int split = blockIdx.z;
+    const int batchRow = (topk > 0) ? (slot / topk) : 0;
+    const float *rowInput = input + size_t(batchRow) * k;
 
     const int kPerSplit = k / SK;
     const int kStart = split * kPerSplit;
@@ -1521,14 +1525,17 @@ void Nvfp4Row1GateUpContigKernel(
     const int kgCount = kPerSplit >> 4;
 
     for (int col = tid * 4; col < kPerSplit; col += WARPS * 32 * 4) {
-        const float4 v = *reinterpret_cast<const float4 *>(input + kStart + col);
+        const float4 v = *reinterpret_cast<const float4 *>(rowInput + kStart + col);
         *reinterpret_cast<half2 *>(sx + col + 0) = __floats2half2_rn(v.x, v.y);
         *reinterpret_cast<half2 *>(sx + col + 2) = __floats2half2_rn(v.z, v.w);
     }
     __syncthreads();
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-    if constexpr (PDL) cudaGridDependencySynchronize();
+    if constexpr (PDL) {
+        cudaGridDependencySynchronize();
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
 #endif
 
     const int expert = expertIds[slot];
@@ -1561,12 +1568,9 @@ void Nvfp4Row1GateUpContigKernel(
             out[p * 16 + 8 + c8] = acc[p][1];
         }
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
-#endif
 }
 
-template <int WARPS, int GU_SK, int DN_SK>
+template <int WARPS, int GU_SK, int DN_SK, bool PDL = false>
 __global__ __launch_bounds__(WARPS * 32)
 void Nvfp4Row1DownContigFloatKernel(
         const float * __restrict__ guPartials,
@@ -1594,9 +1598,37 @@ void Nvfp4Row1DownContigFloatKernel(
     const int kStart = split * kPerSplit;
     const int kgStart = kStart >> 4;
     const int kgCount = kPerSplit >> 4;
+    // expertIds and scores were written by Router prior to GateUp; safe to read before PDL wait.
     const int expert = expertIds[slot];
     // Fold both Marlin 1/128 (global) and 1/128 (shifted scale) into 1/16384.
     const float guOuter = guGlobalScales[expert] * (1.0f / 16384.0f);
+    const auto *wPtr = reinterpret_cast<const uint4 *>(weights + size_t(expert) * n * k / 8);
+    const auto *sPtr = reinterpret_cast<const uint2 *>(scales + size_t(expert) * n * k / 16);
+    const int nStripes = n >> 6;
+
+    uint4 v0{};
+    uint2 sc0{};
+    if constexpr (PDL) {
+        if (kgCount > 0) {
+            const int s0 = kgStart * nStripes + stripe;
+            v0 = __ldg(wPtr + s0 * 32 + lane);
+            sc0 = __ldg(sPtr + s0 * 8 + c8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll
+            for (int pf = 1; pf <= 3; ++pf) {
+                if (pf < kgCount) {
+                    const int sp = (kgStart + pf) * nStripes + stripe;
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(wPtr + sp * 32 + lane));
+                    if (rpair == 0) asm volatile("prefetch.global.L2 [%0];" :: "l"(sPtr + sp * 8 + c8));
+                }
+            }
+#endif
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaGridDependencySynchronize();
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
 
     const float *base = guPartials + size_t(slot) * GU_SK * 2 * k;
     for (int col = tid; col < kPerSplit; col += WARPS * 32) {
@@ -1617,18 +1649,27 @@ void Nvfp4Row1DownContigFloatKernel(
     }
     __syncthreads();
 
-    const auto *wPtr = reinterpret_cast<const uint4 *>(weights + size_t(expert) * n * k / 8);
-    const auto *sPtr = reinterpret_cast<const uint2 *>(scales + size_t(expert) * n * k / 16);
-    const int nStripes = n >> 6;
-
     float acc[4][2] = {{0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}};
     for (int lg = 0; lg < kgCount; ++lg) {
         const int kBase = lg << 4;
         const half2 x02 = __halves2half2(sx[kBase + r0], sx[kBase + r0 + 8]);
         const half2 x13 = __halves2half2(sx[kBase + r1], sx[kBase + r1 + 8]);
-        const int stripeId = (kgStart + lg) * nStripes + stripe;
-        const uint4 v = __ldg(wPtr + stripeId * 32 + lane);
-        const uint2 sc = __ldg(sPtr + stripeId * 8 + c8);
+        uint4 v;
+        uint2 sc;
+        if constexpr (PDL) {
+            if (lg == 0) {
+                v = v0;
+                sc = sc0;
+            } else {
+                const int stripeId = (kgStart + lg) * nStripes + stripe;
+                v = __ldg(wPtr + stripeId * 32 + lane);
+                sc = __ldg(sPtr + stripeId * 8 + c8);
+            }
+        } else {
+            const int stripeId = (kgStart + lg) * nStripes + stripe;
+            v = __ldg(wPtr + stripeId * 32 + lane);
+            sc = __ldg(sPtr + stripeId * 8 + c8);
+        }
         Nvfp4Row1AccumStripe(v, sc, x02, x13, acc);
     }
 #pragma unroll
@@ -1656,36 +1697,45 @@ void SumNvfp4Row1FloatAddSharedKernel(
         const half * __restrict__ gate, Output * __restrict__ output,
         int rowCount, int vectors) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= vectors) return;
+    if (col >= vectors) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
+    const int b = blockIdx.y;
+    const float4 *bRows = rows + size_t(b) * rowCount * vectors;
     float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
     for (int r = 0; r < rowCount; ++r) {
-        const float4 v = rows[size_t(r) * vectors + col];
+        const float4 v = bRows[size_t(r) * vectors + col];
         sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
     }
     if (shared) {
+        const Shared *bShared = shared + size_t(b) * vectors;
         if constexpr (std::is_same_v<Shared, float4>) {
-            const float4 s = shared[col];
+            const float4 s = bShared[col];
             sum.x += s.x; sum.y += s.y; sum.z += s.z; sum.w += s.w;
         } else {
-            const float g = gate ? 1.0f / (1.0f + expf(-__half2float(gate[0]))) : 1.0f;
-            const ushort4 s = shared[col];
+            const float g = gate ? 1.0f / (1.0f + expf(-__half2float(gate[b]))) : 1.0f;
+            const ushort4 s = bShared[col];
             sum.x += g * __bfloat162float(__ushort_as_bfloat16(s.x));
             sum.y += g * __bfloat162float(__ushort_as_bfloat16(s.y));
             sum.z += g * __bfloat162float(__ushort_as_bfloat16(s.z));
             sum.w += g * __bfloat162float(__ushort_as_bfloat16(s.w));
         }
     }
+    Output *bOut = output + size_t(b) * vectors;
     if constexpr (std::is_same_v<Output, float4>) {
-        output[col] = sum;
+        bOut[col] = sum;
     } else if constexpr (std::is_same_v<Output, ushort4>) {
-        output[col] = {__bfloat16_as_ushort(__float2bfloat16_rn(sum.x)),
-                       __bfloat16_as_ushort(__float2bfloat16_rn(sum.y)),
-                       __bfloat16_as_ushort(__float2bfloat16_rn(sum.z)),
-                       __bfloat16_as_ushort(__float2bfloat16_rn(sum.w))};
+        bOut[col] = {__bfloat16_as_ushort(__float2bfloat16_rn(sum.x)),
+                     __bfloat16_as_ushort(__float2bfloat16_rn(sum.y)),
+                     __bfloat16_as_ushort(__float2bfloat16_rn(sum.z)),
+                     __bfloat16_as_ushort(__float2bfloat16_rn(sum.w))};
     } else {
         const half2 h0 = __floats2half2_rn(sum.x, sum.y);
         const half2 h1 = __floats2half2_rn(sum.z, sum.w);
-        output[col] = {h0, h1};
+        bOut[col] = {h0, h1};
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     cudaTriggerProgrammaticLaunchCompletion();
@@ -4485,14 +4535,17 @@ static bool RunNvfp4E4M3MarlinMoe(
     gateOutput.dataType = bf16 ? fastllm::DataType::BFLOAT16 : fastllm::DataType::FLOAT16;
     gateOutput.dataDevice = fastllm::DataDevice::CUDA;
     gateOutput.dataDeviceIds = input.dataDeviceIds;
+    constexpr int contigMaxBatch = 2;
     const bool useRow1Contig =
-        batch == 1 && !bf16 && input.dataType == fastllm::DataType::FLOAT32 &&
-        !customActivation && !skipAbsent && !groupedRows && !block16Only &&
+        batch >= 1 && batch <= contigMaxBatch && !bf16 && input.dataType == fastllm::DataType::FLOAT32 &&
+        !customActivation && !skipAbsent && !groupedRows &&
         (cache->hidden % 256) == 0 && (cache->intermediate % 256) == 0 &&
         cache->hidden <= 8192 && cache->intermediate <= 4096 &&
         FastllmCudaRuntimeArch() >= 80;
+    constexpr int contigGuSk = 16;
+    constexpr int contigDnSk = 4;
     gateOutput.Resize(
-        {useRow1Contig ? routes * 4 : routes,
+        {useRow1Contig ? routes * contigDnSk : routes,
          useRow1Contig ? std::max(cache->hidden * 2, cache->intermediate * 2)
                        : std::max(cache->hidden, cache->intermediate * 2)});
     gateOutput.Allocate(false);
@@ -4502,7 +4555,7 @@ static bool RunNvfp4E4M3MarlinMoe(
     const int inputElements = batch * cache->hidden;
     const int activationElements = routes * cache->intermediate;
     const int activationNeed = useRow1Contig
-        ? std::max(inputElements, routes * 16 * cache->intermediate * 4)
+        ? std::max(inputElements, routes * contigGuSk * cache->intermediate * 4)
         : std::max(inputElements, activationElements);
     activation.Resize({activationNeed});
     activation.Allocate(false);
@@ -4526,7 +4579,7 @@ static bool RunNvfp4E4M3MarlinMoe(
     // The input quantizer, routing prefix scan and SwiGLU each use one CTA.
     // Reserve space for static reductions within the default 48 KiB CTA limit.
     constexpr int64_t maxSharedItems = (48 * 1024 - 64) / sizeof(int);
-    if (precision == fastllm::MoeActivationPrecision::AllowQuantized && !bf16 && !groupedRows &&
+    if (!useRow1Contig && precision == fastllm::MoeActivationPrecision::AllowQuantized && !bf16 && !groupedRows &&
         !customActivation && (!shared || (!sharedGate && !bf16SharedOutput && input.dataType == fastllm::FLOAT32)) &&
         !skipAbsent && smallBatch && !fastllm::kernels::bypassDepth &&
         batch > 1 && int64_t(routes) + cache->experts <= maxSharedItems &&
@@ -4561,105 +4614,129 @@ static bool RunNvfp4E4M3MarlinMoe(
             return true;
         }
     }
-    if (block16Only) return false;
+    if (!useRow1Contig && block16Only) return false;
 
     if (useRow1Contig) {
-        constexpr int WARPS = 4;
-        constexpr int GU_SK = 16;
-        constexpr int DN_SK = 4;
-        const dim3 guGrid((cache->intermediate * 2) / (64 * WARPS), topk, GU_SK);
-        const dim3 downGrid(cache->hidden / (64 * WARPS), topk, DN_SK);
-        const size_t guSmem = size_t(cache->hidden / GU_SK) * sizeof(half);
-        const size_t downSmem = size_t(cache->intermediate / DN_SK) * sizeof(half);
-        bool usedPdl = false;
+        auto launchContig = [&](auto guSkTag, auto dnSkTag) {
+            constexpr int WARPS = 4;
+            constexpr int GU_SK = decltype(guSkTag)::value;
+            constexpr int DN_SK = decltype(dnSkTag)::value;
+            const dim3 guGrid((cache->intermediate * 2) / (64 * WARPS), routes, GU_SK);
+            const dim3 downGrid(cache->hidden / (64 * WARPS), routes, DN_SK);
+            const size_t guSmem = size_t(cache->hidden / GU_SK) * sizeof(half);
+            const size_t downSmem = size_t(cache->intermediate / DN_SK) * sizeof(half);
+            bool usedPdl = false;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
-        if (FastllmCudaRuntimeArch() >= 90) {
-            static thread_local int prevDev = -1;
-            static thread_local bool pdlOk = false;
-            const int dev = FastllmCudaGetDevice();
-            if (dev != prevDev) {
-                cudaFuncAttributes a1{};
-                auto r1 = cudaFuncGetAttributes(&a1, Nvfp4Row1GateUpContigKernel<WARPS, GU_SK, true>);
-                pdlOk = (r1 == cudaSuccess && a1.binaryVersion >= 90 && a1.ptxVersion >= 90);
-                if (r1 != cudaSuccess) cudaGetLastError();
-                prevDev = dev;
-            }
-            if (pdlOk) {
-                cudaLaunchAttribute attr{};
-                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-                attr.val.programmaticStreamSerializationAllowed = 1;
-                cudaLaunchConfig_t c1{};
-                c1.gridDim = guGrid; c1.blockDim = dim3(WARPS * 32); c1.dynamicSmemBytes = guSmem;
-                c1.stream = stream; c1.attrs = &attr; c1.numAttrs = 1;
-                if (cudaLaunchKernelEx(&c1, Nvfp4Row1GateUpContigKernel<WARPS, GU_SK, true>,
-                        static_cast<const float *>(input.cudaData),
-                        cache->gateWeight, cache->gateScale, indices,
-                        static_cast<float *>(activation.cudaData),
-                        cache->intermediate * 2, cache->hidden) == cudaSuccess) {
-                    usedPdl = true;
+            if (FastllmCudaRuntimeArch() >= 90) {
+                static thread_local int prevDev = -1;
+                static thread_local bool pdlOk = false;
+                const int dev = FastllmCudaGetDevice();
+                if (dev != prevDev) {
+                    cudaFuncAttributes a1{};
+                    auto r1 = cudaFuncGetAttributes(&a1, Nvfp4Row1GateUpContigKernel<WARPS, GU_SK, true>);
+                    pdlOk = (r1 == cudaSuccess && a1.binaryVersion >= 90 && a1.ptxVersion >= 90);
+                    if (r1 != cudaSuccess) cudaGetLastError();
+                    prevDev = dev;
+                }
+                if (pdlOk) {
+                    cudaLaunchAttribute attr{};
+                    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                    attr.val.programmaticStreamSerializationAllowed = 1;
+                    cudaLaunchConfig_t c1{};
+                    c1.gridDim = guGrid; c1.blockDim = dim3(WARPS * 32); c1.dynamicSmemBytes = guSmem;
+                    c1.stream = stream; c1.attrs = &attr; c1.numAttrs = 1;
+                    if (cudaLaunchKernelEx(&c1, Nvfp4Row1GateUpContigKernel<WARPS, GU_SK, true>,
+                            static_cast<const float *>(input.cudaData),
+                            cache->gateWeight, cache->gateScale, indices,
+                            static_cast<float *>(activation.cudaData),
+                            cache->intermediate * 2, cache->hidden, topk) == cudaSuccess) {
+                        usedPdl = true;
+                    }
                 }
             }
-        }
 #endif
-        if (!usedPdl) {
-            Nvfp4Row1GateUpContigKernel<WARPS, GU_SK, false><<<guGrid, WARPS * 32, guSmem, stream>>>(
-                static_cast<const float *>(input.cudaData),
-                cache->gateWeight, cache->gateScale, indices,
-                static_cast<float *>(activation.cudaData),
-                cache->intermediate * 2, cache->hidden);
-        }
-        Nvfp4Row1DownContigFloatKernel<WARPS, GU_SK, DN_SK><<<downGrid, WARPS * 32, downSmem, stream>>>(
-            static_cast<const float *>(activation.cudaData), cache->gateGlobalScale,
-            cache->downWeight, cache->downScale, cache->downGlobalScale,
-            indices, scores, static_cast<float *>(gateOutput.cudaData),
-            cache->hidden, cache->intermediate, swigluLimit);
-        if (cudaPeekAtLastError() != cudaSuccess) {
-            FailNvfp4E4M3MarlinAfterRepack("row1 NVFP4 MoE launch", cache.get());
-        }
-        if (beforeReduceHook && *beforeReduceHook) {
-            (*beforeReduceHook)();
-        } else if (parallelJoinLayer >= 0) {
-            FastllmCudaGraphMarkParallelJoin(parallelJoinLayer);
-        }
-        const int vectors = cache->hidden / 4;
-        const int blocks = (vectors + 31) / 32;
-        const int totalRows = topk * DN_SK;
-        if (shared) {
-            if (bf16SharedOutput) {
-                if (sharedGate)
-                    SumNvfp4Row1FloatAddSharedKernel<ushort4, ushort4><<<blocks, 32, 0, stream>>>(
-                        static_cast<const float4 *>(gateOutput.cudaData),
-                        static_cast<const ushort4 *>(shared), sharedGate,
-                        static_cast<ushort4 *>(output.cudaData), totalRows, vectors);
-                else
-                    SumNvfp4Row1FloatAddSharedKernel<ushort4, float4><<<blocks, 32, 0, stream>>>(
-                        static_cast<const float4 *>(gateOutput.cudaData),
-                        static_cast<const float4 *>(shared), nullptr,
-                        static_cast<ushort4 *>(output.cudaData), totalRows, vectors);
-            } else {
-                if (sharedGate)
-                    SumNvfp4Row1FloatAddSharedKernel<float4, ushort4><<<blocks, 32, 0, stream>>>(
-                        static_cast<const float4 *>(gateOutput.cudaData),
-                        static_cast<const ushort4 *>(shared), sharedGate,
-                        static_cast<float4 *>(output.cudaData), totalRows, vectors);
-                else
-                    SumNvfp4Row1FloatAddSharedKernel<float4, float4><<<blocks, 32, 0, stream>>>(
-                        static_cast<const float4 *>(gateOutput.cudaData),
-                        static_cast<const float4 *>(shared), nullptr,
-                        static_cast<float4 *>(output.cudaData), totalRows, vectors);
+            if (!usedPdl) {
+                Nvfp4Row1GateUpContigKernel<WARPS, GU_SK, false><<<guGrid, WARPS * 32, guSmem, stream>>>(
+                    static_cast<const float *>(input.cudaData),
+                    cache->gateWeight, cache->gateScale, indices,
+                    static_cast<float *>(activation.cudaData),
+                    cache->intermediate * 2, cache->hidden, topk);
             }
-        } else if (output.dataType == fastllm::DataType::FLOAT32) {
-            SumNvfp4Row1FloatAddSharedKernel<float4, float4><<<blocks, 32, 0, stream>>>(
-                static_cast<const float4 *>(gateOutput.cudaData), nullptr, nullptr,
-                static_cast<float4 *>(output.cudaData), totalRows, vectors);
-        } else {
-            SumNvfp4Row1FloatAddSharedKernel<Nvfp4Row1Half4Out, float4><<<blocks, 32, 0, stream>>>(
-                static_cast<const float4 *>(gateOutput.cudaData), nullptr, nullptr,
-                static_cast<Nvfp4Row1Half4Out *>(output.cudaData), totalRows, vectors);
-        }
-        if (cudaPeekAtLastError() != cudaSuccess) {
-            FailNvfp4E4M3MarlinAfterRepack("row1 NVFP4 MoE reduce launch", cache.get());
-        }
+            bool usedDownPdl = false;
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+
+            if (usedPdl) {
+                cudaLaunchAttribute dAttr{};
+                dAttr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                dAttr.val.programmaticStreamSerializationAllowed = 1;
+                cudaLaunchConfig_t c2{};
+                c2.gridDim = downGrid; c2.blockDim = dim3(WARPS * 32); c2.dynamicSmemBytes = downSmem;
+                c2.stream = stream; c2.attrs = &dAttr; c2.numAttrs = 1;
+                if (cudaLaunchKernelEx(&c2, Nvfp4Row1DownContigFloatKernel<WARPS, GU_SK, DN_SK, true>,
+                        static_cast<const float *>(activation.cudaData), cache->gateGlobalScale,
+                        cache->downWeight, cache->downScale, cache->downGlobalScale,
+                        indices, scores, static_cast<float *>(gateOutput.cudaData),
+                        cache->hidden, cache->intermediate, swigluLimit) == cudaSuccess) {
+                    usedDownPdl = true;
+                }
+            }
+#endif
+            if (!usedDownPdl) {
+                Nvfp4Row1DownContigFloatKernel<WARPS, GU_SK, DN_SK, false><<<downGrid, WARPS * 32, downSmem, stream>>>(
+                    static_cast<const float *>(activation.cudaData), cache->gateGlobalScale,
+                    cache->downWeight, cache->downScale, cache->downGlobalScale,
+                    indices, scores, static_cast<float *>(gateOutput.cudaData),
+                    cache->hidden, cache->intermediate, swigluLimit);
+            }
+            if (cudaPeekAtLastError() != cudaSuccess) {
+                FailNvfp4E4M3MarlinAfterRepack("small-batch NVFP4 MoE launch", cache.get());
+            }
+            if (beforeReduceHook && *beforeReduceHook) {
+                (*beforeReduceHook)();
+            } else if (parallelJoinLayer >= 0) {
+                FastllmCudaGraphMarkParallelJoin(parallelJoinLayer);
+            }
+            const int vectors = cache->hidden / 4;
+            const dim3 sumGrid((vectors + 31) / 32, batch);
+            const int totalRows = topk * DN_SK;
+            if (shared) {
+                if (bf16SharedOutput) {
+                    if (sharedGate)
+                        SumNvfp4Row1FloatAddSharedKernel<ushort4, ushort4><<<sumGrid, 32, 0, stream>>>(
+                            static_cast<const float4 *>(gateOutput.cudaData),
+                            static_cast<const ushort4 *>(shared), sharedGate,
+                            static_cast<ushort4 *>(output.cudaData), totalRows, vectors);
+                    else
+                        SumNvfp4Row1FloatAddSharedKernel<ushort4, float4><<<sumGrid, 32, 0, stream>>>(
+                            static_cast<const float4 *>(gateOutput.cudaData),
+                            static_cast<const float4 *>(shared), nullptr,
+                            static_cast<ushort4 *>(output.cudaData), totalRows, vectors);
+                } else {
+                    if (sharedGate)
+                        SumNvfp4Row1FloatAddSharedKernel<float4, ushort4><<<sumGrid, 32, 0, stream>>>(
+                            static_cast<const float4 *>(gateOutput.cudaData),
+                            static_cast<const ushort4 *>(shared), sharedGate,
+                            static_cast<float4 *>(output.cudaData), totalRows, vectors);
+                    else
+                        SumNvfp4Row1FloatAddSharedKernel<float4, float4><<<sumGrid, 32, 0, stream>>>(
+                            static_cast<const float4 *>(gateOutput.cudaData),
+                            static_cast<const float4 *>(shared), nullptr,
+                            static_cast<float4 *>(output.cudaData), totalRows, vectors);
+                }
+            } else if (output.dataType == fastllm::DataType::FLOAT32) {
+                SumNvfp4Row1FloatAddSharedKernel<float4, float4><<<sumGrid, 32, 0, stream>>>(
+                    static_cast<const float4 *>(gateOutput.cudaData), nullptr, nullptr,
+                    static_cast<float4 *>(output.cudaData), totalRows, vectors);
+            } else {
+                SumNvfp4Row1FloatAddSharedKernel<Nvfp4Row1Half4Out, float4><<<sumGrid, 32, 0, stream>>>(
+                    static_cast<const float4 *>(gateOutput.cudaData), nullptr, nullptr,
+                    static_cast<Nvfp4Row1Half4Out *>(output.cudaData), totalRows, vectors);
+            }
+            if (cudaPeekAtLastError() != cudaSuccess) {
+                FailNvfp4E4M3MarlinAfterRepack("small-batch NVFP4 MoE reduce launch", cache.get());
+            }
+        };
+        launchContig(std::integral_constant<int, contigGuSk>{}, std::integral_constant<int, contigDnSk>{});
         return true;
     }
 
@@ -5561,9 +5638,10 @@ bool FastllmCudaHalfMergeMOEInt4GroupMarlinIndexed(
 bool FastllmCudaCanTryNvfp4MoeAddShared(
         const fastllm::Data &input, fastllm::Data **weights, int count) {
     using namespace fastllm;
+    constexpr int maxRows = 64;
     if (input.dataType != FLOAT32 || input.dataDevice != CUDA || !input.cudaData ||
         input.multiDeviceData || input.dims.size() != 2 ||
-        input.dims[0] < 1 || input.dims[0] > 8 ||
+        input.dims[0] < 1 || input.dims[0] > maxRows ||
         input.strides.size() != 2 || input.strides[1] != 1 ||
         input.strides[0] != size_t(input.dims[1]) ||
         count < 4 || !weights || !weights[2] || weights[2]->dataType != NVFP4_BLOCK_16_E4M3 ||

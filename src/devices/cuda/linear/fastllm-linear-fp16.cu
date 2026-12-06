@@ -9,6 +9,7 @@
 #include "fastllm.h"
 #include "utils.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "../fastllm-gguf-dequant.cuh"
 #include "fastllm-kernel-benchmark.cuh"
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 #include "fastllm-bf16-lt.cuh"
@@ -17,6 +18,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __CUDACC__
@@ -83,8 +87,8 @@ struct SplitKWorkspace {
     SplitKWorkspace &operator=(const SplitKWorkspace &) = delete;
     bool Prepare(int tiles, int splits, int tileSize) {
         const size_t values = size_t(tiles) * splits * tileSize;
-        void *buffer = nullptr;
         int *reserved = FastllmCudaSplitKGraphCounters::Scope::Take(tiles);
+        void *buffer = nullptr;
         const size_t bytes = values * sizeof(float) + (reserved ? 0 : size_t(tiles) * sizeof(int));
         if (FastllmCudaTryMalloc(&buffer, bytes) !=
             FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
@@ -564,9 +568,13 @@ template<int TILE> void LaunchHalfMultiLinear(const HalfMultiLinearCase &c) {
         first+=rows;
     }
 }
+
+
 bool RunHalfMultiLinear(void *opaque,int impl) {
     const auto &c=*static_cast<HalfMultiLinearCase *>(opaque);
-    if(impl==1 || (impl==0 && c.rows>8)) {
+    if (impl == 0 && c.rows > 8 && c.rows <= 64 && c.total <= 256) {
+        LaunchHalfMultiLinear<8>(c);
+    } else if(impl==1 || (impl==0 && c.rows>8)) {
         const half alpha=__float2half_rn(1),beta=__float2half_rn(0);
         for(int i=0;i<c.count;++i) {
             auto status=cublasGemmEx(getFastllmCublasHandle(),CUBLAS_OP_T,CUBLAS_OP_N,
@@ -645,7 +653,7 @@ __device__ __forceinline__ void FastllmStage16Ca(void *sdst, const void *gsrc) {
 // General SM75+ Coalesced Tensor Core Multi-Linear FP16 GEMM (1..8 rows, up to 4 matrices).
 // Eliminates separate kernel launches and redundant A reads across GDN (qkv+z+beta+alpha) and QSA (q+k+v)
 // without repacking weights.
-template <int WARPS, int STAGES, int K_SUB>
+template <int WARPS, int STAGES, int K_SUB, bool PDL = false>
 __global__ __launch_bounds__(WARPS * 32)
 void FastllmGemmFp16MultiLinearTCKernel(
         const half * __restrict__ A,
@@ -663,7 +671,12 @@ void FastllmGemmFp16MultiLinearTCKernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int tileId = blockIdx.x;
-    if (tileId >= spec.tileOff[spec.count]) return;
+    if (tileId >= spec.tileOff[spec.count]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
 
     int mIdx = 0;
 #pragma unroll
@@ -675,46 +688,73 @@ void FastllmGemmFp16MultiLinearTCKernel(
     const int K = spec.k[mIdx];
     const int ctaOut = (tileId - spec.tileOff[mIdx]) * 16;
 
-    __shared__ __align__(16) half sW[EFF_STAGES][16][K_STEP];
-    __shared__ __align__(16) half sA[EFF_STAGES][8][K_STEP];
-    __shared__ float sRed[WARPS][16][8];
+    union SharedBuf {
+        struct {
+            __align__(16) half sW[EFF_STAGES][16][K_STEP];
+            __align__(16) half sA[EFF_STAGES][8][K_STEP];
+        } stage;
+        float sRed[WARPS][16][8];
+    };
+    __shared__ SharedBuf smem;
 
     const int nSteps = M / K_STEP;
     constexpr int W_VECS = (16 * K_STEP) / 8;
     constexpr int A_VECS = (8 * K_STEP) / 8;
     constexpr int VECS_PER_ROW = K_STEP / 8;
     constexpr int INFLIGHT = STAGES - 2;
+    auto swz = [](int r, int c) { return c ^ ((r & 7) << 3); };
 
-    auto issue = [&](int stg, int step) {
+    auto issueW = [&](int stg, int step) {
         const int kBase = step * K_STEP;
 #pragma unroll
         for (int idx = tid; idx < W_VECS; idx += WARPS * 32) {
             const int r = idx / VECS_PER_ROW;
             const int c = (idx - r * VECS_PER_ROW) * 8;
+            const int cs = swz(r, c);
             if (ctaOut + r < K) {
-                FastllmStage16Cg(&sW[stg][r][c], W + size_t(ctaOut + r) * M + kBase + c);
+                FastllmStage16Cg(&smem.stage.sW[stg][r][cs], W + size_t(ctaOut + r) * M + kBase + c);
             } else {
-                *reinterpret_cast<int4 *>(&sW[stg][r][c]) = {0, 0, 0, 0};
+                *reinterpret_cast<int4 *>(&smem.stage.sW[stg][r][cs]) = {0, 0, 0, 0};
             }
         }
+    };
+    auto issueA = [&](int stg, int step) {
+        const int kBase = step * K_STEP;
 #pragma unroll
         for (int idx = tid; idx < A_VECS; idx += WARPS * 32) {
             const int r = idx / VECS_PER_ROW;
             const int c = (idx - r * VECS_PER_ROW) * 8;
+            const int cs = swz(r, c);
             if (r < N) {
-                FastllmStage16Ca(&sA[stg][r][c], A + size_t(r) * M + kBase + c);
+                FastllmStage16Ca(&smem.stage.sA[stg][r][cs], A + size_t(r) * M + kBase + c);
             } else {
-                *reinterpret_cast<int4 *>(&sA[stg][r][c]) = {0, 0, 0, 0};
+                *reinterpret_cast<int4 *>(&smem.stage.sA[stg][r][cs]) = {0, 0, 0, 0};
             }
         }
-#if __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.commit_group;\n");
-#endif
     };
 
 #if __CUDA_ARCH__ >= 800
     const int preload = min(INFLIGHT, nSteps);
-    for (int s = 0; s < preload; ++s) issue(s, s);
+    if (preload > 0) {
+        issueW(0, 0);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) {
+            cudaGridDependencySynchronize();
+            asm volatile("" ::: "memory");
+        }
+#endif
+        issueA(0, 0);
+        asm volatile("cp.async.commit_group;\n");
+        for (int s = 1; s < preload; ++s) {
+            issueW(s, s);
+            issueA(s, s);
+            asm volatile("cp.async.commit_group;\n");
+        }
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaGridDependencySynchronize();
+#endif
+    }
 #endif
 
     float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
@@ -725,7 +765,10 @@ void FastllmGemmFp16MultiLinearTCKernel(
 #if __CUDA_ARCH__ >= 800
         const int cur = step % STAGES;
         if (step + preload < nSteps) {
-            issue((step + preload) % STAGES, step + preload);
+            const int nxt = (step + preload) % STAGES;
+            issueW(nxt, step + preload);
+            issueA(nxt, step + preload);
+            asm volatile("cp.async.commit_group;\n");
             if constexpr (INFLIGHT == 1) asm volatile("cp.async.wait_group 1;\n");
             else if constexpr (INFLIGHT == 2) asm volatile("cp.async.wait_group 2;\n");
             else asm volatile("cp.async.wait_group 3;\n");
@@ -734,18 +777,19 @@ void FastllmGemmFp16MultiLinearTCKernel(
         }
 #else
         const int cur = 0;
-        issue(0, step);
+        issueW(0, step);
+        issueA(0, step);
 #endif
         __syncthreads();
 
 #pragma unroll
         for (int sub = 0; sub < K_SUB; ++sub) {
             const int kOff = (warp * K_SUB + sub) * 16;
-            const uint32_t wAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sW[cur][wRow][kOff + wCol]));
+            const uint32_t wAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sW[cur][wRow][swz(wRow, kOff + wCol)]));
             uint32_t a0, a1, a2, a3;
             asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(wAddr));
-            const uint32_t aAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[cur][aRow][kOff + aCol]));
+            const uint32_t aAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sA[cur][aRow][swz(aRow, kOff + aCol)]));
             uint32_t b0, b1;
             asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
                 : "=r"(b0), "=r"(b1) : "r"(aAddr));
@@ -758,25 +802,28 @@ void FastllmGemmFp16MultiLinearTCKernel(
     __syncthreads();
 
     const int g = lane >> 2, t = lane & 3;
-    sRed[warp][g][t * 2] = d0;
-    sRed[warp][g][t * 2 + 1] = d1;
-    sRed[warp][g + 8][t * 2] = d2;
-    sRed[warp][g + 8][t * 2 + 1] = d3;
+    smem.sRed[warp][g][t * 2] = d0;
+    smem.sRed[warp][g][t * 2 + 1] = d1;
+    smem.sRed[warp][g + 8][t * 2] = d2;
+    smem.sRed[warp][g + 8][t * 2 + 1] = d3;
     __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
 
     if (tid < 128) {
         const int oc = tid >> 3, r = tid & 7;
         if (r < N && ctaOut + oc < K) {
             float sum = 0.f;
 #pragma unroll
-            for (int w = 0; w < WARPS; ++w) sum += sRed[w][oc][r];
+            for (int w = 0; w < WARPS; ++w) sum += smem.sRed[w][oc][r];
             C[size_t(r) * K + ctaOut + oc] = __float2half_rn(sum);
         }
     }
 #endif
 }
 
-template <int WARPS, int STAGES, int K_SUB>
+template <int WARPS, int STAGES, int K_SUB, bool PDL = false>
 __global__ __launch_bounds__(WARPS * 32)
 void FastllmGemmFp16MultiLinearTC16Kernel(
         const half * __restrict__ A,
@@ -795,7 +842,12 @@ void FastllmGemmFp16MultiLinearTC16Kernel(
     const int lane = tid & 31;
     const int tileId = blockIdx.x;
     const int rowBaseN = blockIdx.y * 16;
-    if (tileId >= spec.tileOff[spec.count] || rowBaseN >= N) return;
+    if (tileId >= spec.tileOff[spec.count] || rowBaseN >= N) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
     const int rowN = min(16, N - rowBaseN);
 
     int mIdx = 0;
@@ -808,46 +860,73 @@ void FastllmGemmFp16MultiLinearTC16Kernel(
     const int K = spec.k[mIdx];
     const int ctaOut = (tileId - spec.tileOff[mIdx]) * 16;
 
-    __shared__ __align__(16) half sW[EFF_STAGES][16][K_STEP];
-    __shared__ __align__(16) half sA[EFF_STAGES][16][K_STEP];
-    __shared__ float sRed[WARPS][16][16];
+    union SharedBuf {
+        struct {
+            __align__(16) half sW[EFF_STAGES][16][K_STEP];
+            __align__(16) half sA[EFF_STAGES][16][K_STEP];
+        } stage;
+        float sRed[WARPS][16][16];
+    };
+    __shared__ SharedBuf smem;
 
     const int nSteps = M / K_STEP;
     constexpr int W_VECS = (16 * K_STEP) / 8;
     constexpr int A_VECS = (16 * K_STEP) / 8;
     constexpr int VECS_PER_ROW = K_STEP / 8;
     constexpr int INFLIGHT = STAGES - 2;
+    auto swz = [](int r, int c) { return c ^ ((r & 7) << 3); };
 
-    auto issue = [&](int stg, int step) {
+    auto issueW = [&](int stg, int step) {
         const int kBase = step * K_STEP;
 #pragma unroll
         for (int idx = tid; idx < W_VECS; idx += WARPS * 32) {
             const int r = idx / VECS_PER_ROW;
             const int c = (idx - r * VECS_PER_ROW) * 8;
+            const int cs = swz(r, c);
             if (ctaOut + r < K) {
-                FastllmStage16Cg(&sW[stg][r][c], W + size_t(ctaOut + r) * M + kBase + c);
+                FastllmStage16Cg(&smem.stage.sW[stg][r][cs], W + size_t(ctaOut + r) * M + kBase + c);
             } else {
-                *reinterpret_cast<int4 *>(&sW[stg][r][c]) = {0, 0, 0, 0};
+                *reinterpret_cast<int4 *>(&smem.stage.sW[stg][r][cs]) = {0, 0, 0, 0};
             }
         }
+    };
+    auto issueA = [&](int stg, int step) {
+        const int kBase = step * K_STEP;
 #pragma unroll
         for (int idx = tid; idx < A_VECS; idx += WARPS * 32) {
             const int r = idx / VECS_PER_ROW;
             const int c = (idx - r * VECS_PER_ROW) * 8;
+            const int cs = swz(r, c);
             if (r < rowN) {
-                FastllmStage16Ca(&sA[stg][r][c], A + size_t(rowBaseN + r) * M + kBase + c);
+                FastllmStage16Ca(&smem.stage.sA[stg][r][cs], A + size_t(rowBaseN + r) * M + kBase + c);
             } else {
-                *reinterpret_cast<int4 *>(&sA[stg][r][c]) = {0, 0, 0, 0};
+                *reinterpret_cast<int4 *>(&smem.stage.sA[stg][r][cs]) = {0, 0, 0, 0};
             }
         }
-#if __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.commit_group;\n");
-#endif
     };
 
 #if __CUDA_ARCH__ >= 800
     const int preload = min(INFLIGHT, nSteps);
-    for (int s = 0; s < preload; ++s) issue(s, s);
+    if (preload > 0) {
+        issueW(0, 0);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) {
+            cudaGridDependencySynchronize();
+            asm volatile("" ::: "memory");
+        }
+#endif
+        issueA(0, 0);
+        asm volatile("cp.async.commit_group;\n");
+        for (int s = 1; s < preload; ++s) {
+            issueW(s, s);
+            issueA(s, s);
+            asm volatile("cp.async.commit_group;\n");
+        }
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaGridDependencySynchronize();
+#endif
+    }
 #endif
 
     float d0[2] = {0.f, 0.f}, d1[2] = {0.f, 0.f}, d2[2] = {0.f, 0.f}, d3[2] = {0.f, 0.f};
@@ -858,7 +937,10 @@ void FastllmGemmFp16MultiLinearTC16Kernel(
 #if __CUDA_ARCH__ >= 800
         const int cur = step % STAGES;
         if (step + preload < nSteps) {
-            issue((step + preload) % STAGES, step + preload);
+            const int nxt = (step + preload) % STAGES;
+            issueW(nxt, step + preload);
+            issueA(nxt, step + preload);
+            asm volatile("cp.async.commit_group;\n");
             if constexpr (INFLIGHT == 1) asm volatile("cp.async.wait_group 1;\n");
             else if constexpr (INFLIGHT == 2) asm volatile("cp.async.wait_group 2;\n");
             else asm volatile("cp.async.wait_group 3;\n");
@@ -867,20 +949,22 @@ void FastllmGemmFp16MultiLinearTC16Kernel(
         }
 #else
         const int cur = 0;
-        issue(0, step);
+        issueW(0, step);
+        issueA(0, step);
 #endif
         __syncthreads();
 
 #pragma unroll
         for (int sub = 0; sub < K_SUB; ++sub) {
             const int kOff = (warp * K_SUB + sub) * 16;
-            const uint32_t wAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sW[cur][wRow][kOff + wCol]));
+            const uint32_t wAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sW[cur][wRow][swz(wRow, kOff + wCol)]));
             uint32_t a0, a1, a2, a3;
             asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(wAddr));
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
-                const uint32_t aAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[cur][nt * 8 + aRow][kOff + aCol]));
+                const int ar = nt * 8 + aRow;
+                const uint32_t aAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sA[cur][ar][swz(ar, kOff + aCol)]));
                 uint32_t b0, b1;
                 asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
                     : "=r"(b0), "=r"(b1) : "r"(aAddr));
@@ -896,12 +980,15 @@ void FastllmGemmFp16MultiLinearTC16Kernel(
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
-        sRed[warp][g][nt * 8 + t * 2] = d0[nt];
-        sRed[warp][g][nt * 8 + t * 2 + 1] = d1[nt];
-        sRed[warp][g + 8][nt * 8 + t * 2] = d2[nt];
-        sRed[warp][g + 8][nt * 8 + t * 2 + 1] = d3[nt];
+        smem.sRed[warp][g][nt * 8 + t * 2] = d0[nt];
+        smem.sRed[warp][g][nt * 8 + t * 2 + 1] = d1[nt];
+        smem.sRed[warp][g + 8][nt * 8 + t * 2] = d2[nt];
+        smem.sRed[warp][g + 8][nt * 8 + t * 2 + 1] = d3[nt];
     }
     __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
 
 #pragma unroll
     for (int idx = tid; idx < 256; idx += WARPS * 32) {
@@ -909,15 +996,18 @@ void FastllmGemmFp16MultiLinearTC16Kernel(
         if (r < rowN && ctaOut + oc < K) {
             float sum = 0.f;
 #pragma unroll
-            for (int w = 0; w < WARPS; ++w) sum += sRed[w][oc][r];
+            for (int w = 0; w < WARPS; ++w) sum += smem.sRed[w][oc][r];
             C[size_t(rowBaseN + r) * K + ctaOut + oc] = __float2half_rn(sum);
         }
     }
 #endif
 }
 
-// General SM75+ Split-K Coalesced Tensor Core FP16 GEMM for small-K / large-M (e.g. o_proj 2048x4096).
-template <int WARPS, int STAGES, int K_SUB, int SPLIT_K>
+// General SM80+ 1-Sync 4-Stage Split-K Coalesced Tensor Core FP16 GEMM for small-K / large-M (e.g. o_proj 2048x4096).
+
+
+template <int RT, int WARPS, int STAGES, int K_SUB, int SPLIT_K, bool PDL = false>
+
 __global__ __launch_bounds__(WARPS * 32)
 void FastllmGemmFp16SplitKTCKernel(
         const half * __restrict__ A,
@@ -927,12 +1017,15 @@ void FastllmGemmFp16SplitKTCKernel(
         int * __restrict__ arriveCount,
         int N, int M, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    static_assert(STAGES >= 3 && SPLIT_K >= 1);
+    static_assert((RT == 1 || RT == 2) && STAGES >= 3 && SPLIT_K >= 1);
 #if __CUDA_ARCH__ >= 800
     constexpr int EFF_STAGES = STAGES;
 #else
     constexpr int EFF_STAGES = 1;
 #endif
+    constexpr int RN = RT * 8;
+    constexpr int RN_SHIFT = (RT == 2) ? 4 : 3;
+    constexpr int TILE_ELEMS = 16 * RN;
     constexpr int K_STEP = WARPS * 16 * K_SUB;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -947,45 +1040,76 @@ void FastllmGemmFp16SplitKTCKernel(
     const int stepEnd = (totalSteps * (splitId + 1)) / SPLIT_K;
     const int mySteps = stepEnd - stepStart;
 
-    __shared__ __align__(16) half sW[EFF_STAGES][16][K_STEP];
-    __shared__ __align__(16) half sA[EFF_STAGES][8][K_STEP];
-    __shared__ float sRed[WARPS][16][8];
+    union SharedBuf {
+        struct {
+            __align__(16) half sW[EFF_STAGES][16][K_STEP];
+            __align__(16) half sA[EFF_STAGES][RN][K_STEP];
+        } stage;
+        float sRed[WARPS][16][RN];
+    };
+    __shared__ SharedBuf smem;
     __shared__ int sIsLast;
 
     constexpr int W_VECS = (16 * K_STEP) / 8;
-    constexpr int A_VECS = (8 * K_STEP) / 8;
+    constexpr int A_VECS = (RN * K_STEP) / 8;
     constexpr int VECS_PER_ROW = K_STEP / 8;
     constexpr int INFLIGHT = STAGES - 2;
+    auto swz = [](int r, int c) { return c ^ ((r & 7) << 3); };
 
-    auto issue = [&](int stg, int step) {
+    auto issueW = [&](int stg, int step) {
         const int kBase = step * K_STEP;
 #pragma unroll
         for (int idx = tid; idx < W_VECS; idx += WARPS * 32) {
             const int r = idx / VECS_PER_ROW;
             const int c = (idx - r * VECS_PER_ROW) * 8;
-            FastllmStage16Cg(&sW[stg][r][c], W + size_t(ctaOut + r) * M + kBase + c);
+            const int cs = swz(r, c);
+            FastllmStage16Cg(&smem.stage.sW[stg][r][cs], W + size_t(ctaOut + r) * M + kBase + c);
         }
+    };
+    auto issueA = [&](int stg, int step) {
+        const int kBase = step * K_STEP;
 #pragma unroll
         for (int idx = tid; idx < A_VECS; idx += WARPS * 32) {
             const int r = idx / VECS_PER_ROW;
             const int c = (idx - r * VECS_PER_ROW) * 8;
+            const int cs = swz(r, c);
             if (r < N) {
-                FastllmStage16Ca(&sA[stg][r][c], A + size_t(r) * M + kBase + c);
+                FastllmStage16Ca(&smem.stage.sA[stg][r][cs], A + size_t(r) * M + kBase + c);
             } else {
-                *reinterpret_cast<int4 *>(&sA[stg][r][c]) = {0, 0, 0, 0};
+                *reinterpret_cast<int4 *>(&smem.stage.sA[stg][r][cs]) = {0, 0, 0, 0};
             }
         }
-#if __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.commit_group;\n");
-#endif
     };
 
 #if __CUDA_ARCH__ >= 800
     const int preload = min(INFLIGHT, mySteps);
-    for (int s = 0; s < preload; ++s) issue(s, stepStart + s);
+    if (preload > 0) {
+        issueW(0, stepStart);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) {
+            cudaGridDependencySynchronize();
+            asm volatile("" ::: "memory");
+        }
+#endif
+        issueA(0, stepStart);
+        asm volatile("cp.async.commit_group;\n");
+        for (int s = 1; s < preload; ++s) {
+            issueW(s, stepStart + s);
+            issueA(s, stepStart + s);
+            asm volatile("cp.async.commit_group;\n");
+        }
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaGridDependencySynchronize();
+#endif
+    }
 #endif
 
-    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+    float d0[RT], d1[RT], d2[RT], d3[RT];
+#pragma unroll
+    for (int nt = 0; nt < RT; ++nt) {
+        d0[nt] = 0.f; d1[nt] = 0.f; d2[nt] = 0.f; d3[nt] = 0.f;
+    }
     const int wRow = lane & 15, wCol = ((lane >> 4) & 1) * 8;
     const int aRow = lane & 7, aCol = ((lane >> 3) & 1) * 8;
 
@@ -993,7 +1117,10 @@ void FastllmGemmFp16SplitKTCKernel(
 #if __CUDA_ARCH__ >= 800
         const int cur = i % STAGES;
         if (i + preload < mySteps) {
-            issue((i + preload) % STAGES, stepStart + i + preload);
+            const int nxt = (i + preload) % STAGES;
+            issueW(nxt, stepStart + i + preload);
+            issueA(nxt, stepStart + i + preload);
+            asm volatile("cp.async.commit_group;\n");
             if constexpr (INFLIGHT == 1) asm volatile("cp.async.wait_group 1;\n");
             else if constexpr (INFLIGHT == 2) asm volatile("cp.async.wait_group 2;\n");
             else asm volatile("cp.async.wait_group 3;\n");
@@ -1002,22 +1129,27 @@ void FastllmGemmFp16SplitKTCKernel(
         }
 #else
         const int cur = 0;
-        issue(0, stepStart + i);
+        issueW(0, stepStart + i);
+        issueA(0, stepStart + i);
 #endif
         __syncthreads();
 
 #pragma unroll
         for (int sub = 0; sub < K_SUB; ++sub) {
             const int kOff = (warp * K_SUB + sub) * 16;
-            const uint32_t wAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sW[cur][wRow][kOff + wCol]));
+            const uint32_t wAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sW[cur][wRow][swz(wRow, kOff + wCol)]));
             uint32_t a0, a1, a2, a3;
             asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(wAddr));
-            const uint32_t aAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[cur][aRow][kOff + aCol]));
-            uint32_t b0, b1;
-            asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
-                : "=r"(b0), "=r"(b1) : "r"(aAddr));
-            FastllmFp16MmaM16N8K16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#pragma unroll
+            for (int nt = 0; nt < RT; ++nt) {
+                const int ar = nt * 8 + aRow;
+                const uint32_t aAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sA[cur][ar][swz(ar, kOff + aCol)]));
+                uint32_t b0, b1;
+                asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                    : "=r"(b0), "=r"(b1) : "r"(aAddr));
+                FastllmFp16MmaM16N8K16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
+            }
         }
 #if __CUDA_ARCH__ < 800
         if (i + 1 < mySteps) __syncthreads();
@@ -1026,23 +1158,32 @@ void FastllmGemmFp16SplitKTCKernel(
     __syncthreads();
 
     const int g = lane >> 2, t = lane & 3;
-    sRed[warp][g][t * 2] = d0;
-    sRed[warp][g][t * 2 + 1] = d1;
-    sRed[warp][g + 8][t * 2] = d2;
-    sRed[warp][g + 8][t * 2 + 1] = d3;
+#pragma unroll
+    for (int nt = 0; nt < RT; ++nt) {
+        smem.sRed[warp][g][nt * 8 + t * 2] = d0[nt];
+        smem.sRed[warp][g][nt * 8 + t * 2 + 1] = d1[nt];
+        smem.sRed[warp][g + 8][nt * 8 + t * 2] = d2[nt];
+        smem.sRed[warp][g + 8][nt * 8 + t * 2 + 1] = d3[nt];
+    }
     __syncthreads();
 
-    if (tid < 128) {
-        const int oc = tid >> 3, r = tid & 7;
+#pragma unroll
+    for (int idx = tid; idx < TILE_ELEMS; idx += WARPS * 32) {
+        const int oc = idx >> RN_SHIFT, r = idx & (RN - 1);
         float sum = 0.f;
 #pragma unroll
-        for (int w = 0; w < WARPS; ++w) sum += sRed[w][oc][r];
+        for (int w = 0; w < WARPS; ++w) sum += smem.sRed[w][oc][r];
         if constexpr (SPLIT_K == 1) {
             if (r < N) C[size_t(r) * K + ctaOut + oc] = __float2half_rn(sum);
-            return;
         } else {
-            partials[(size_t(tileId) * SPLIT_K + splitId) * 128 + tid] = sum;
+            partials[(size_t(tileId) * SPLIT_K + splitId) * TILE_ELEMS + idx] = sum;
         }
+    }
+    if constexpr (SPLIT_K == 1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
     }
     if constexpr (SPLIT_K > 1) {
         __threadfence();
@@ -1056,15 +1197,22 @@ void FastllmGemmFp16SplitKTCKernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
         cudaTriggerProgrammaticLaunchCompletion();
 #endif
-        if (sIsLast && tid < 128) {
-            const int oc = tid >> 3, r = tid & 7;
-            if (r < N) {
-                float total = 0.f;
+        if (sIsLast) {
 #pragma unroll
-                for (int sp = 0; sp < SPLIT_K; ++sp) {
-                    total += partials[(size_t(tileId) * SPLIT_K + sp) * 128 + tid];
+            for (int idx = tid; idx < TILE_ELEMS; idx += WARPS * 32) {
+                const int oc = idx >> RN_SHIFT, r = idx & (RN - 1);
+                if (r < N) {
+                    float total = 0.f;
+#pragma unroll
+                    for (int sp = 0; sp < SPLIT_K; ++sp) {
+                        float pv;
+                        asm volatile("ld.global.cg.f32 %0, [%1];\n"
+                                     : "=f"(pv)
+                                     : "l"(partials + (size_t(tileId) * SPLIT_K + sp) * TILE_ELEMS + idx));
+                        total += pv;
+                    }
+                    C[size_t(r) * K + ctaOut + oc] = __float2half_rn(total);
                 }
-                C[size_t(r) * K + ctaOut + oc] = __float2half_rn(total);
             }
         }
     }
@@ -1753,6 +1901,294 @@ void FastllmGemvFp32Fp16K1Kernel(
     }
 }
 
+
+namespace {
+
+template <int MAX_B, int SK, bool PDL>
+__global__ __launch_bounds__(128)
+void Qwen4FusedRouter256Top8Kernel(
+        const float * __restrict__ input,
+        const half * __restrict__ weight,
+        float * __restrict__ partials,
+        int * __restrict__ arriveCounter,
+        int32_t * __restrict__ outIndex,
+        float * __restrict__ outScore,
+        int n, int m, float routeScale) {
+    extern __shared__ float sx[];
+    constexpr int EXPERTS = 256;
+    constexpr int TOPK = 8;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int tile = blockIdx.x;   // 0..31 (8 experts/CTA -> 256 experts)
+    const int sp = blockIdx.y;     // 0..SK-1
+    const int kPerSplit = m / SK;
+    const int kStart = sp * kPerSplit;
+    const int e0 = tile * 8 + warp * 2;
+    const int e1 = e0 + 1;
+    const half *wPtr0 = weight + size_t(e0) * m + kStart;
+    const half *wPtr1 = weight + size_t(e1) * m + kStart;
+
+    // Preload constant router weights before PDL wait so weight DRAM latency
+    // overlaps with the tail of the preceding kernel (e.g., HcTcUp256Kernel).
+    uint4 w0a{}, w1a{}, w0b{}, w1b{};
+    if (kPerSplit == 512) {
+        const int c0 = lane * 8;
+        w0a = __ldg(reinterpret_cast<const uint4 *>(wPtr0 + c0));
+        w1a = __ldg(reinterpret_cast<const uint4 *>(wPtr1 + c0));
+        w0b = __ldg(reinterpret_cast<const uint4 *>(wPtr0 + c0 + 256));
+        w1b = __ldg(reinterpret_cast<const uint4 *>(wPtr1 + c0 + 256));
+    }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) {
+        cudaGridDependencySynchronize();
+    }
+#endif
+
+    for (int b = 0; b < n; ++b) {
+        const float *src = input + size_t(b) * m + kStart;
+        float *dst = sx + size_t(b) * kPerSplit;
+        for (int c = tid * 4; c < kPerSplit; c += 128 * 4) {
+            *reinterpret_cast<float4 *>(dst + c) = *reinterpret_cast<const float4 *>(src + c);
+        }
+    }
+    __syncthreads();
+
+    float acc0[MAX_B];
+    float acc1[MAX_B];
+#pragma unroll
+    for (int b = 0; b < MAX_B; ++b) { acc0[b] = 0.0f; acc1[b] = 0.0f; }
+
+    auto accumChunk = [&](int col, const uint4 &wv0, const uint4 &wv1) {
+        const half2 *h0 = reinterpret_cast<const half2 *>(&wv0);
+        const half2 *h1 = reinterpret_cast<const half2 *>(&wv1);
+        const float2 f00 = __half22float2(h0[0]);
+        const float2 f01 = __half22float2(h0[1]);
+        const float2 f02 = __half22float2(h0[2]);
+        const float2 f03 = __half22float2(h0[3]);
+        const float2 f10 = __half22float2(h1[0]);
+        const float2 f11 = __half22float2(h1[1]);
+        const float2 f12 = __half22float2(h1[2]);
+        const float2 f13 = __half22float2(h1[3]);
+#pragma unroll
+        for (int b = 0; b < MAX_B; ++b) {
+            if (b < n) {
+                const float *xb = sx + size_t(b) * kPerSplit + col;
+                const float4 a0 = *reinterpret_cast<const float4 *>(xb);
+                const float4 a1 = *reinterpret_cast<const float4 *>(xb + 4);
+                acc0[b] = fmaf(a0.x, f00.x, acc0[b]);
+                acc0[b] = fmaf(a0.y, f00.y, acc0[b]);
+                acc0[b] = fmaf(a0.z, f01.x, acc0[b]);
+                acc0[b] = fmaf(a0.w, f01.y, acc0[b]);
+                acc0[b] = fmaf(a1.x, f02.x, acc0[b]);
+                acc0[b] = fmaf(a1.y, f02.y, acc0[b]);
+                acc0[b] = fmaf(a1.z, f03.x, acc0[b]);
+                acc0[b] = fmaf(a1.w, f03.y, acc0[b]);
+
+                acc1[b] = fmaf(a0.x, f10.x, acc1[b]);
+                acc1[b] = fmaf(a0.y, f10.y, acc1[b]);
+                acc1[b] = fmaf(a0.z, f11.x, acc1[b]);
+                acc1[b] = fmaf(a0.w, f11.y, acc1[b]);
+                acc1[b] = fmaf(a1.x, f12.x, acc1[b]);
+                acc1[b] = fmaf(a1.y, f12.y, acc1[b]);
+                acc1[b] = fmaf(a1.z, f13.x, acc1[b]);
+                acc1[b] = fmaf(a1.w, f13.y, acc1[b]);
+            }
+        }
+    };
+    if (kPerSplit == 512) {
+        const int c0 = lane * 8;
+        accumChunk(c0, w0a, w1a);
+        accumChunk(c0 + 256, w0b, w1b);
+    } else {
+        for (int col = lane * 8; col < kPerSplit; col += 256) {
+            const uint4 wv0 = __ldg(reinterpret_cast<const uint4 *>(wPtr0 + col));
+            const uint4 wv1 = __ldg(reinterpret_cast<const uint4 *>(wPtr1 + col));
+            accumChunk(col, wv0, wv1);
+        }
+    }
+
+#pragma unroll
+    for (int b = 0; b < MAX_B; ++b) {
+        if (b < n) {
+            float v0 = acc0[b], v1 = acc1[b];
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                v0 += __shfl_xor_sync(0xffffffffu, v0, d);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, d);
+            }
+            if (lane == 0) {
+                float *dst = partials + (size_t(b) * SK + sp) * EXPERTS;
+                __stcg(dst + e0, v0);
+                __stcg(dst + e1, v1);
+            }
+        }
+    }
+    __syncthreads();
+    __threadfence();
+
+    __shared__ int sIsLast;
+    if (tid == 0) {
+        const int arr = atomicAdd(arriveCounter, 1) + 1;
+        sIsLast = (arr == 32 * SK) ? 1 : 0;
+        if (sIsLast) atomicExch(arriveCounter, 0);
+    }
+    __syncthreads();
+    if (!sIsLast) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
+
+    __threadfence();
+    for (int b = warp; b < n; b += 4) {
+        const float *rowPartials = partials + size_t(b) * SK * EXPERTS;
+        float vals[8];
+        int eids[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            eids[i] = lane * 4 + i;
+            eids[4 + i] = 128 + lane * 4 + i;
+            vals[i] = 0.0f;
+            vals[4 + i] = 0.0f;
+        }
+#pragma unroll
+        for (int sIdx = 0; sIdx < SK; ++sIdx) {
+            const float *p = rowPartials + size_t(sIdx) * EXPERTS;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                vals[i] += __ldcg(p + lane * 4 + i);
+                vals[4 + i] += __ldcg(p + 128 + lane * 4 + i);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (!isfinite(vals[j])) vals[j] = -1.0e38f;
+        }
+
+        float myTopVal = -1.0e38f;
+        int myTopId = 256;
+        float prevVal = -1.0e38f;
+        bool hasTie = false;
+
+#pragma unroll
+        for (int step = 0; step <= TOPK; ++step) {
+            float bestV = vals[0];
+            int bestI = eids[0];
+            int bestSlot = 0;
+#pragma unroll
+            for (int j = 1; j < 8; ++j) {
+                if (vals[j] > bestV || (vals[j] == bestV && eids[j] < bestI)) {
+                    bestV = vals[j];
+                    bestI = eids[j];
+                    bestSlot = j;
+                }
+            }
+            float wV = bestV;
+            int wI = bestI;
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                const float oV = __shfl_xor_sync(0xffffffffu, wV, d);
+                const int oI = __shfl_xor_sync(0xffffffffu, wI, d);
+                if (oV > wV || (oV == wV && oI < wI)) {
+                    wV = oV;
+                    wI = oI;
+                }
+            }
+            if (step < TOPK) {
+                if (bestI == wI) {
+                    vals[bestSlot] = -1.0e38f;
+                    eids[bestSlot] = 1024;
+                }
+                if (lane == step) {
+                    myTopVal = wV;
+                    myTopId = wI;
+                }
+                if (step == TOPK - 1) prevVal = wV;
+            } else {
+                hasTie = (wV == prevVal);
+            }
+        }
+        (void)hasTie;
+
+        const float maxKey = __shfl_sync(0xffffffffu, myTopVal, 0);
+        const float value = (lane < TOPK && isfinite(myTopVal)) ? expf(myTopVal - maxKey) : 0.0f;
+        float sum = value;
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+        if (!isfinite(sum) || fabsf(sum) < 1.e-20f) sum = 1.0f;
+        if (lane < TOPK) {
+            const int safeId = (myTopId >= 0 && myTopId < EXPERTS) ? myTopId : lane;
+            __stcg(outIndex + size_t(b) * TOPK + lane, safeId);
+            __stcg(outScore + size_t(b) * TOPK + lane, value / sum * routeScale);
+        }
+    }
+    __syncthreads();
+    __threadfence();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+} // namespace
+
+bool FastllmCudaQwen4FusedRouter256Top8(
+        const void *input, const void *weight,
+        void *outIndex, void *outScore,
+        int n, int m, float routeScale) {
+    if ( !input || !weight || !outIndex || !outScore ||
+        n < 1 || n > 8 || m < 256 || (m % 32) != 0 || m > 4096 ||
+        FastllmCudaRuntimeArch() < 80 ||
+        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & 15) != 0) {
+        return false;
+    }
+    constexpr int SK = 4;
+    if ((m % (SK * 16)) != 0) return false;
+    const int kPerSplit = m / SK;
+    const size_t smemBytes = size_t(n) * kPerSplit * sizeof(float);
+    if (smemBytes > 32768) return false;
+
+    SplitKWorkspace sc;
+    if (!sc.Prepare(1, SK, n * 256)) return false;
+
+    auto launch = [&](auto maxBTag) -> bool {
+        constexpr int MAX_B = decltype(maxBTag)::value;
+        const dim3 grid(32, SK);
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+        if (FastllmCudaRuntimeArch() >= 90) {
+            cudaLaunchAttribute attr{};
+            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = grid;
+            cfg.blockDim = dim3(128);
+            cfg.dynamicSmemBytes = smemBytes;
+            cfg.stream = cudaStreamPerThread;
+            cfg.attrs = &attr;
+            cfg.numAttrs = 1;
+            if (cudaLaunchKernelEx(&cfg, Qwen4FusedRouter256Top8Kernel<MAX_B, SK, true>,
+                    static_cast<const float *>(input), static_cast<const half *>(weight),
+                    sc.partials, sc.counters, static_cast<int32_t *>(outIndex),
+                    static_cast<float *>(outScore), n, m, routeScale) == cudaSuccess) {
+                return true;
+            }
+        }
+#endif
+        Qwen4FusedRouter256Top8Kernel<MAX_B, SK, false><<<grid, 128, smemBytes, cudaStreamPerThread>>>(
+            static_cast<const float *>(input), static_cast<const half *>(weight),
+            sc.partials, sc.counters, static_cast<int32_t *>(outIndex),
+            static_cast<float *>(outScore), n, m, routeScale);
+        return cudaGetLastError() == cudaSuccess;
+    };
+    if (n == 1) return launch(std::integral_constant<int, 1>{});
+    if (n <= 2) return launch(std::integral_constant<int, 2>{});
+    if (n <= 4) return launch(std::integral_constant<int, 4>{});
+    return launch(std::integral_constant<int, 8>{});
+}
+
 bool FastllmCudaFp32HalfMatMulFloat32(const void *input, const void *weight, void *output, int n, int m, int k) {
     if (k == 1 && input && weight && output &&
         n >= 1 && n <= 256 && m >= 128 && (m % 8) == 0 &&
@@ -1967,7 +2403,18 @@ half *GetPackedHalfWeights(int device, int columns, int paddedRows,
 }
 } // namespace
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+static void ReleaseSharedWeightFp16(const fastllm::Data *weight);
+void FastllmCudaReleasePackedHcQ8(const fastllm::Data *weight);
+#endif
 void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (weight->dataType == fastllm::DATA_GGUF_FORMAT) {
+        ReleaseSharedWeightFp16(weight);
+        FastllmCudaReleasePackedHcQ8(weight);
+        return;
+    }
+#endif
     std::lock_guard<std::mutex> lock(packedHalfMutex);
     for (auto it = packedHalfWeights.begin(); it != packedHalfWeights.end();) {
         const auto &parts = it->first.parts;
@@ -2038,10 +2485,12 @@ bool FastllmCudaHalfMultiLinear(
         operation.total += weight->dims[0];
     }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    constexpr int multiTcMaxRows = 16;
     constexpr int packedMultiLinearMaxRows = 256;
     const int arch = FastllmCudaRuntimeArch();
     const int packedMultiLinearMinRows = (arch == 70 || arch == 75) ? 8 : 24;
-    if (!fastllm::kernels::Enabled() && rows >= packedMultiLinearMinRows && rows <= packedMultiLinearMaxRows && count >= 2 && count <= 4 &&
+    if (!fastllm::kernels::Enabled() && rows >= packedMultiLinearMinRows &&
+        (arch < 80 || rows > multiTcMaxRows) && rows <= packedMultiLinearMaxRows && count >= 2 && count <= 4 &&
         columns >= 512 && (columns % 8) == 0 && (operation.total % 8) == 0) {
         bool aligned = ((uintptr_t(operation.input) & 15) == 0);
         for (int i = 0; i < count && aligned; ++i) {
@@ -2083,9 +2532,8 @@ bool FastllmCudaHalfMultiLinear(
             }
         }
     }
-    const int multiTcMaxRows = 16;
     if (!fastllm::kernels::Enabled() && rows >= 7 && rows <= multiTcMaxRows && count <= 4 && columns >= 1024 && (columns % 128) == 0 &&
-        operation.total >= 2048 && FastllmCudaRuntimeArch() >= 75 &&
+        operation.total >= 2048 && FastllmCudaRuntimeArch() == 120 &&
         (reinterpret_cast<uintptr_t>(operation.input) & 15) == 0) {
         FastllmHalfMultiLinearTCSpec spec{};
         spec.count = count;
@@ -2103,14 +2551,32 @@ bool FastllmCudaHalfMultiLinear(
             spec.tileOff[i + 1] = spec.tileOff[i] + (operation.widths[i] + 15) / 16;
         }
         if (ok) {
-            if (rows <= 8) {
-                FastllmGemmFp16MultiLinearTCKernel<4, 4, 2>
-                    <<<spec.tileOff[count], 128, 0, cudaStreamPerThread>>>(
-                        operation.input, spec, rows, columns);
-            } else {
-                FastllmGemmFp16MultiLinearTC16Kernel<4, 4, 2>
-                    <<<dim3(spec.tileOff[count], (rows + 15) / 16), 128, 0, cudaStreamPerThread>>>(
-                        operation.input, spec, rows, columns);
+            bool launchedPdl = false;
+#if CUDART_VERSION >= 12000
+            if (FastllmCudaRuntimeArch() >= 90) {
+                cudaLaunchAttribute attr{};
+                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attr.val.programmaticStreamSerializationAllowed = 1;
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = (rows <= 8) ? dim3(spec.tileOff[count]) : dim3(spec.tileOff[count], (rows + 15) / 16);
+                cfg.blockDim = dim3(128);
+                cfg.dynamicSmemBytes = 0;
+                cfg.stream = cudaStreamPerThread;
+                cfg.attrs = &attr;
+                cfg.numAttrs = 1;
+                if (rows <= 8) {
+                    launchedPdl = (cudaLaunchKernelEx(&cfg, FastllmGemmFp16MultiLinearTCKernel<4, 4, 2, true>, operation.input, spec, rows, columns) == cudaSuccess);
+                } else {
+                    launchedPdl = (cudaLaunchKernelEx(&cfg, FastllmGemmFp16MultiLinearTC16Kernel<4, 4, 2, true>, operation.input, spec, rows, columns) == cudaSuccess);
+                }
+            }
+#endif
+            if (!launchedPdl) {
+                if (rows <= 8) {
+                    FastllmGemmFp16MultiLinearTCKernel<4, 4, 2, false><<<spec.tileOff[count], 128, 0, cudaStreamPerThread>>>(operation.input, spec, rows, columns);
+                } else {
+                    FastllmGemmFp16MultiLinearTC16Kernel<4, 4, 2, false><<<dim3(spec.tileOff[count], (rows + 15) / 16), 128, 0, cudaStreamPerThread>>>(operation.input, spec, rows, columns);
+                }
             }
             if (cudaGetLastError() == cudaSuccess) return true;
         }
@@ -3165,6 +3631,9 @@ void FastllmQwen4SharedTCKernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int ctaOut = blockIdx.x * 16;
+    const int rowBase = blockIdx.y * 8;
+    if (rowBase >= rows) return;
+    const int rowN = (rows - rowBase < 8) ? (rows - rowBase) : 8;
 
     if constexpr (HAS_GATE) {
         if (ctaOut >= K) {
@@ -3174,32 +3643,32 @@ void FastllmQwen4SharedTCKernel(
                 const half2 w0 = *reinterpret_cast<const half2 *>(gateW + k);
                 const half2 w1 = *reinterpret_cast<const half2 *>(gateW + k + 2);
                 const float2 wf0 = __half22float2(w0), wf1 = __half22float2(w1);
-                for (int r = 0; r < rows; ++r) {
+                for (int r = 0; r < rowN; ++r) {
                     if constexpr (sizeof(InT) == 4) {
-                        const float4 a = *reinterpret_cast<const float4 *>(input + size_t(r) * M + k);
+                        const float4 a = *reinterpret_cast<const float4 *>(input + size_t(rowBase + r) * M + k);
                         const float2 a0 = __half22float2(__halves2half2(__float2half_rn(a.x), __float2half_rn(a.y)));
                         const float2 a1 = __half22float2(__halves2half2(__float2half_rn(a.z), __float2half_rn(a.w)));
                         acc[r] += a0.x * wf0.x + a0.y * wf0.y + a1.x * wf1.x + a1.y * wf1.y;
                     } else {
-                        const half2 a0 = *reinterpret_cast<const half2 *>(input + size_t(r) * M + k);
-                        const half2 a1 = *reinterpret_cast<const half2 *>(input + size_t(r) * M + k + 2);
+                        const half2 a0 = *reinterpret_cast<const half2 *>(input + size_t(rowBase + r) * M + k);
+                        const half2 a1 = *reinterpret_cast<const half2 *>(input + size_t(rowBase + r) * M + k + 2);
                         const float2 af0 = __half22float2(a0), af1 = __half22float2(a1);
                         acc[r] += af0.x * wf0.x + af0.y * wf0.y + af1.x * wf1.x + af1.y * wf1.y;
                     }
                 }
             }
-            for (int r = 0; r < rows; ++r) {
+            for (int r = 0; r < rowN; ++r) {
                 float v = acc[r];
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
                 if (lane == 0) sGate[warp][r] = v;
             }
             __syncthreads();
-            if (tid < rows) {
+            if (tid < rowN) {
                 float sum = 0.f;
 #pragma unroll
                 for (int w = 0; w < WARPS; ++w) sum += sGate[w][tid];
-                gateBuf[tid] = sum;
+                gateBuf[rowBase + tid] = sum;
             }
             return;
         }
@@ -3230,8 +3699,8 @@ void FastllmQwen4SharedTCKernel(
             for (int idx = tid; idx < A_VECS; idx += WARPS * 32) {
                 const int r = idx / (K_STEP / 8);
                 const int c = (idx % (K_STEP / 8)) * 8;
-                if (r < rows) {
-                    FastllmStage16Ca(&smemA[stage][r][c], input + size_t(r) * M + kBase + c);
+                if (r < rowN) {
+                    FastllmStage16Ca(&smemA[stage][r][c], input + size_t(rowBase + r) * M + kBase + c);
                 } else {
                     *reinterpret_cast<int4 *>(&smemA[stage][r][c]) = {0, 0, 0, 0};
                 }
@@ -3241,8 +3710,8 @@ void FastllmQwen4SharedTCKernel(
             for (int idx = tid; idx < A_VECS; idx += WARPS * 32) {
                 const int r = idx / (K_STEP / 4);
                 const int c = (idx % (K_STEP / 4)) * 4;
-                if (r < rows) {
-                    const float4 v = *reinterpret_cast<const float4 *>(input + size_t(r) * M + kBase + c);
+                if (r < rowN) {
+                    const float4 v = *reinterpret_cast<const float4 *>(input + size_t(rowBase + r) * M + kBase + c);
                     *reinterpret_cast<half2 *>(&smemA[stage][r][c]) =
                         __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
                     *reinterpret_cast<half2 *>(&smemA[stage][r][c + 2]) =
@@ -3310,13 +3779,13 @@ void FastllmQwen4SharedTCKernel(
                 if (tid < A_VECS) {
                     const int r = tid / (K_STEP / 8);
                     const int c = (tid % (K_STEP / 8)) * 8;
-                    if (r < rows) aPrefH = *reinterpret_cast<const int4 *>(input + size_t(r) * M + nkBase + c);
+                    if (r < rowN) aPrefH = *reinterpret_cast<const int4 *>(input + size_t(rowBase + r) * M + nkBase + c);
                 }
             } else {
                 const int r = tid / (K_STEP / 4);
                 const int c = (tid % (K_STEP / 4)) * 4;
-                if (r < rows) {
-                    const float4 v = *reinterpret_cast<const float4 *>(input + size_t(r) * M + nkBase + c);
+                if (r < rowN) {
+                    const float4 v = *reinterpret_cast<const float4 *>(input + size_t(rowBase + r) * M + nkBase + c);
                     aPrefF0 = __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
                     aPrefF1 = __halves2half2(__float2half_rn(v.z), __float2half_rn(v.w));
                 }
@@ -3366,17 +3835,17 @@ void FastllmQwen4SharedTCKernel(
 
     if (tid < 128) {
         const int oc = tid >> 3, r = tid & 7;
-        if (r < rows) {
+        if (r < rowN) {
             float sum = 0.f;
 #pragma unroll
             for (int w = 0; w < WARPS; ++w) sum += smemRed[w][oc][r];
             if constexpr (APPLY_SIGMOID) {
-                sum *= (1.0f / (1.0f + expf(-gateBuf[r])));
+                sum *= (1.0f / (1.0f + expf(-gateBuf[rowBase + r])));
             }
             if constexpr (sizeof(OutT) == 4) {
-                output[size_t(r) * K + ctaOut + oc] = sum;
+                output[size_t(rowBase + r) * K + ctaOut + oc] = sum;
             } else {
-                output[size_t(r) * K + ctaOut + oc] = __float2half_rn(sum);
+                output[size_t(rowBase + r) * K + ctaOut + oc] = __float2half_rn(sum);
             }
         }
     }
@@ -3633,6 +4102,115 @@ void FastllmQwen4SharedTC16Kernel(
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 namespace {
 __global__ void SharedSwigluToHalf(const half *gateUp, half *hidden, int width);
+
+__global__ void SharedSigmoidHalf2ToFloat2Kernel(
+        const half2 * __restrict__ src, const float * __restrict__ gate,
+        float2 * __restrict__ dst, int width2) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width2) return;
+    const int row = blockIdx.y;
+    const float s = 1.0f / (1.0f + expf(-gate[row]));
+    const float2 v = __half22float2(src[size_t(row) * width2 + col]);
+    dst[size_t(row) * width2 + col] = make_float2(v.x * s, v.y * s);
+}
+
+__global__ void SharedSigmoidMulFloat2Kernel(
+        float2 * __restrict__ dst, const float * __restrict__ gate, int width2) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width2) return;
+    const int row = blockIdx.y;
+    const float s = 1.0f / (1.0f + expf(-gate[row]));
+    float2 v = dst[size_t(row) * width2 + col];
+    dst[size_t(row) * width2 + col] = make_float2(v.x * s, v.y * s);
+}
+
+struct SharedDequantFp16Key {
+    const fastllm::Data *owner;
+    int device;
+    const void *src;
+    int ggmlType;
+    int rows;
+    int cols;
+    bool operator==(const SharedDequantFp16Key &o) const {
+        return owner == o.owner && device == o.device && src == o.src && ggmlType == o.ggmlType &&
+               rows == o.rows && cols == o.cols;
+    }
+};
+struct SharedDequantFp16Hash {
+    size_t operator()(const SharedDequantFp16Key &k) const {
+        size_t h = std::hash<const void *>{}(k.src);
+        h ^= size_t(k.device) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= size_t(k.ggmlType) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= (size_t(k.rows) << 16) ^ size_t(k.cols);
+        return h;
+    }
+};
+
+std::mutex gSharedDequantFp16Mu;
+std::unordered_map<SharedDequantFp16Key, half *, SharedDequantFp16Hash> gSharedDequantFp16Cache;
+
+
+static uint64_t SharedCublasMaxRows() {
+    constexpr uint64_t maxRows = 256;
+    return maxRows;
+}
+
+static bool GetOrDequantSharedWeightFp16(int device, const fastllm::Data &w, const half *&out) {
+    if (w.dataType == fastllm::DataType::FLOAT16) {
+        out = static_cast<const half *>(w.cudaData);
+        return out != nullptr;
+    }
+    if (!w.isModelWeight || w.isFake || w.cudaDataBorrowed ||
+        w.dataType != fastllm::DataType::DATA_GGUF_FORMAT || w.forceGGUFFp32Dequant ||
+        w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] <= 0) {
+        return false;
+    }
+    const ggml_type gtype = static_cast<ggml_type>(w.ggmlType);
+    auto toFp16 = ggml_get_to_fp16_cuda(gtype);
+    if (!toFp16) return false;
+
+    const SharedDequantFp16Key key{&w, device, w.cudaData, w.ggmlType, w.dims[0], w.dims[1]};
+    {
+        std::lock_guard<std::mutex> lock(gSharedDequantFp16Mu);
+        auto it = gSharedDequantFp16Cache.find(key);
+        if (it != gSharedDequantFp16Cache.end()) {
+            out = it->second;
+            return true;
+        }
+    }
+
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+    half *buf = nullptr;
+    const size_t bytes = size_t(w.dims[0]) * size_t(w.dims[1]) * sizeof(half);
+    if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    toFp16(w.cudaData, buf, w.dims[0], w.dims[1], cudaStreamPerThread);
+    const bool ok = cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess;
+    if (!ok) cudaFree(buf);
+    if (!ok) return false;
+
+    std::lock_guard<std::mutex> lock(gSharedDequantFp16Mu);
+    auto [it, inserted] = gSharedDequantFp16Cache.emplace(key, buf);
+    if (!inserted) {
+        cudaFree(buf);
+    }
+    out = it->second;
+    return true;
+}
+}
+
+static void ReleaseSharedWeightFp16(const fastllm::Data *weight) {
+    std::lock_guard<std::mutex> lock(gSharedDequantFp16Mu);
+    for (auto it = gSharedDequantFp16Cache.begin(); it != gSharedDequantFp16Cache.end();) {
+        if (it->first.owner == weight) {
+            cudaFree(it->second);
+            it = gSharedDequantFp16Cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 #endif
 bool FastllmCudaQwen4SharedExpert(
@@ -3648,6 +4226,9 @@ bool FastllmCudaQwen4SharedExpert(
         return false;
     }
     auto isContiguous = [](const Data &data) {
+        if (data.dataType == DataType::DATA_GGUF_FORMAT) {
+            return data.dims.size() == 2 && data.dims[0] > 0 && data.dims[1] > 0;
+        }
         if (data.strides.size() != data.dims.size()) return false;
         uint64_t stride = 1;
         for (int i = (int)data.dims.size() - 1; i >= 0; --i) {
@@ -3677,21 +4258,61 @@ bool FastllmCudaQwen4SharedExpert(
         }
     }
     const uint64_t rows = input.Count(0) / inputWidth;
-    // SharedTC16 beats cuBLAS at rows<=16 (C=1/2); at rows=32 (C=4), cuBLAS avoids SM contention with Marlin MoE.
+    const bool isGgufShared = (gateUpWeight.dataType == DataType::DATA_GGUF_FORMAT ||
+                               downWeight.dataType == DataType::DATA_GGUF_FORMAT);
+    // Keep rows<=7 on native GGUF MMVQ (saves bandwidth in small-batch decode);
+    // at rows>=8 use TC (rows=8) or cuBLAS FP16 (rows 9..256) with lossless cached FP16 weights.
+    if (isGgufShared && rows < 8) {
+        return false;
+    }
     constexpr uint64_t sharedMaxRows = 16;
-    if (rows < 1 || rows > sharedMaxRows || input.cudaData == nullptr ||
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    const uint64_t cublasCap = (FastllmCudaRuntimeArch() >= 80)
+        ? std::max<uint64_t>(sharedMaxRows, SharedCublasMaxRows())
+        : sharedMaxRows;
+#else
+    const uint64_t cublasCap = sharedMaxRows;
+#endif
+    if (rows < 1 || rows > cublasCap || input.cudaData == nullptr ||
         (reinterpret_cast<uintptr_t>(input.cudaData) & 15) != 0) {
         return false;
     }
-    for (const Data *weight : {&gateUpWeight, &downWeight, &gateWeight}) {
-        if (weight->dataDevice != DataDevice::CUDA ||
-            weight->dataType != DataType::FLOAT16 || weight->multiDeviceData ||
-            weight->cudaData == nullptr ||
-            (reinterpret_cast<uintptr_t>(weight->cudaData) & 7) != 0 ||
-            weight->dataDeviceIds != input.dataDeviceIds) {
+    if (gateWeight.dataDevice != DataDevice::CUDA ||
+        gateWeight.dataType != DataType::FLOAT16 || gateWeight.multiDeviceData ||
+        gateWeight.cudaData == nullptr ||
+        (reinterpret_cast<uintptr_t>(gateWeight.cudaData) & 7) != 0 ||
+        gateWeight.dataDeviceIds != input.dataDeviceIds) {
+        return false;
+    }
+    const int inputDev = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+    for (const Data *weight : {&gateUpWeight, &downWeight}) {
+        const bool okType = (weight->dataType == DataType::FLOAT16) ||
+                            (weight->dataType == DataType::DATA_GGUF_FORMAT && rows >= 8);
+        const int wDev = weight->dataDeviceIds.empty() ? inputDev : weight->dataDeviceIds[0];
+        if (weight->dataDevice != DataDevice::CUDA || !okType || weight->multiDeviceData ||
+            weight->cudaData == nullptr || wDev != inputDev ||
+            (weight->dataType == DataType::FLOAT16 &&
+             (reinterpret_cast<uintptr_t>(weight->cudaData) & 7) != 0)) {
             return false;
         }
     }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    const half *gateUpFp16 = nullptr;
+    const half *downFp16 = nullptr;
+    if (isGgufShared) {
+        if (FastllmCudaRuntimeArch() < 80) return false;
+        const int dev = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+        if (!GetOrDequantSharedWeightFp16(dev, gateUpWeight, gateUpFp16) ||
+            !GetOrDequantSharedWeightFp16(dev, downWeight, downFp16)) {
+            return false;
+        }
+    } else {
+        gateUpFp16 = static_cast<const half *>(gateUpWeight.cudaData);
+        downFp16 = static_cast<const half *>(downWeight.cudaData);
+    }
+#else
+    if (isGgufShared) return false;
+#endif
     Data *outputs[] = {&gateUp, &hidden, &gate, &output};
     const int widths[] = {2 * intermediate, intermediate, 1, inputWidth};
     for (int i = 0; i < 4; ++i) {
@@ -3704,8 +4325,8 @@ bool FastllmCudaQwen4SharedExpert(
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (rows >= 8 && rows <= sharedMaxRows && FastllmCudaRuntimeArch() >= 75 &&
         inputWidth >= 1024 && (inputWidth % 128) == 0 && (intermediate % 64) == 0 &&
-        ((reinterpret_cast<uintptr_t>(gateUpWeight.cudaData) |
-          reinterpret_cast<uintptr_t>(downWeight.cudaData) |
+        ((reinterpret_cast<uintptr_t>(gateUpFp16) |
+          reinterpret_cast<uintptr_t>(downFp16) |
           reinterpret_cast<uintptr_t>(gateWeight.cudaData)) & 15) == 0) {
         if (FastllmCudaRuntimeArch() == 75) {
             static std::atomic<uint64_t> sharedCarveoutMask{0};
@@ -3726,17 +4347,18 @@ bool FastllmCudaQwen4SharedExpert(
                 sharedCarveoutMask.fetch_or(1ULL << dev, std::memory_order_relaxed);
             }
         }
-        if (rows == 8) {
+        if (rows == 8 || (rows <= sharedMaxRows && FastllmCudaRuntimeArch() >= 120)) {
+            const unsigned nTiles8 = (unsigned)((rows + 7) / 8);
             FastllmQwen4SharedTCKernel<float, half, 8, true, false>
-                <<<(2 * intermediate) / 16 + 1, 256, 0, cudaStreamPerThread>>>(
-                    (const float *)input.cudaData, (const half *)gateUpWeight.cudaData,
+                <<<dim3((2 * intermediate) / 16 + 1, nTiles8), 256, 0, cudaStreamPerThread>>>(
+                    (const float *)input.cudaData, gateUpFp16,
                     (half *)gateUp.cudaData, (const half *)gateWeight.cudaData,
                     (float *)gate.cudaData, (int)rows, inputWidth, 2 * intermediate);
             SharedSwigluToHalf<<<dim3((intermediate + 255) / 256, (unsigned)rows), 256, 0, cudaStreamPerThread>>>(
                 (const half *)gateUp.cudaData, (half *)hidden.cudaData, intermediate);
             FastllmQwen4SharedTCKernel<half, float, 4, false, true>
-                <<<inputWidth / 16, 128, 0, cudaStreamPerThread>>>(
-                    (const half *)hidden.cudaData, (const half *)downWeight.cudaData,
+                <<<dim3(inputWidth / 16, nTiles8), 128, 0, cudaStreamPerThread>>>(
+                    (const half *)hidden.cudaData, downFp16,
                     (float *)output.cudaData, nullptr, (float *)gate.cudaData,
                     (int)rows, intermediate, inputWidth);
             return true;
@@ -3744,18 +4366,70 @@ bool FastllmCudaQwen4SharedExpert(
             const unsigned nTiles = (unsigned)((rows + 15) / 16);
             FastllmQwen4SharedTC16Kernel<float, half, 8, true, false>
                 <<<dim3((2 * intermediate) / 16 + 1, nTiles), 256, 0, cudaStreamPerThread>>>(
-                    (const float *)input.cudaData, (const half *)gateUpWeight.cudaData,
+                    (const float *)input.cudaData, gateUpFp16,
                     (half *)gateUp.cudaData, (const half *)gateWeight.cudaData,
                     (float *)gate.cudaData, (int)rows, inputWidth, 2 * intermediate);
             SharedSwigluToHalf<<<dim3((intermediate + 255) / 256, (unsigned)rows), 256, 0, cudaStreamPerThread>>>(
                 (const half *)gateUp.cudaData, (half *)hidden.cudaData, intermediate);
             FastllmQwen4SharedTC16Kernel<half, float, 4, false, true>
                 <<<dim3(inputWidth / 16, nTiles), 128, 0, cudaStreamPerThread>>>(
-                    (const half *)hidden.cudaData, (const half *)downWeight.cudaData,
+                    (const half *)hidden.cudaData, downFp16,
                     (float *)output.cudaData, nullptr, (float *)gate.cudaData,
                     (int)rows, intermediate, inputWidth);
             return true;
         }
+    }
+    if (rows > sharedMaxRows && rows <= cublasCap && FastllmCudaRuntimeArch() >= 80 &&
+        input.cudaData != output.cudaData && (inputWidth % 2) == 0) {
+        const int nRows = static_cast<int>(rows);
+        const int totalIn = nRows * inputWidth;
+        // output is [rows, inputWidth] FP32 (4B/elem); use it temporarily for FP16 input (2B/elem) before down GEMM.
+        FastllmCudaFloat2HalfKernel<<<(totalIn + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            (float *)input.cudaData, (half *)output.cudaData, totalIn);
+        if (!FastllmCudaFp32HalfMatMulFloat32(
+                input.cudaData, gateWeight.cudaData, gate.cudaData, nRows, inputWidth, 1)) {
+            return false;
+        }
+        auto handle = getFastllmCublasHandle();
+        const half alphaH = __float2half_rn(1.0f), betaH = __float2half_rn(0.0f);
+        const float alphaF = 1.0f, betaF = 0.0f;
+        if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                         2 * intermediate, nRows, inputWidth, &alphaH,
+                         gateUpFp16, CUDA_R_16F, inputWidth,
+                         output.cudaData, CUDA_R_16F, inputWidth,
+                         &betaH, gateUp.cudaData, CUDA_R_16F, 2 * intermediate,
+                         CUDA_R_16F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+            return false;
+        }
+        SharedSwigluToHalf<<<dim3((intermediate + 255) / 256, (unsigned)nRows), 256, 0, cudaStreamPerThread>>>(
+            (const half *)gateUp.cudaData, (half *)hidden.cudaData, intermediate);
+        if (size_t(2 * intermediate) * sizeof(float) >= size_t(inputWidth) * sizeof(half)) {
+            if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                             inputWidth, nRows, intermediate, &alphaH,
+                             downFp16, CUDA_R_16F, intermediate,
+                             hidden.cudaData, CUDA_R_16F, intermediate,
+                             &betaH, gateUp.cudaData, CUDA_R_16F, inputWidth,
+                             CUDA_R_16F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                return false;
+            }
+            const int width2 = inputWidth / 2;
+            SharedSigmoidHalf2ToFloat2Kernel<<<dim3((width2 + 255) / 256, (unsigned)nRows), 256, 0, cudaStreamPerThread>>>(
+                (const half2 *)gateUp.cudaData, (const float *)gate.cudaData,
+                (float2 *)output.cudaData, width2);
+        } else {
+            if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                             inputWidth, nRows, intermediate, &alphaF,
+                             downFp16, CUDA_R_16F, intermediate,
+                             hidden.cudaData, CUDA_R_16F, intermediate,
+                             &betaF, output.cudaData, CUDA_R_32F, inputWidth,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                return false;
+            }
+            const int width2 = inputWidth / 2;
+            SharedSigmoidMulFloat2Kernel<<<dim3((width2 + 255) / 256, (unsigned)nRows), 256, 0, cudaStreamPerThread>>>(
+                (float2 *)output.cudaData, (const float *)gate.cudaData, width2);
+        }
+        return cudaGetLastError() == cudaSuccess;
     }
 #endif
     if (rows > 7) return false;
@@ -4288,7 +4962,10 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
 #else
     constexpr int mixTcMaxN = 8;
 #endif
-    if (n >= 2 && n <= mixTcMaxN && lowRank.dataType == fastllm::FLOAT32 && !scales &&
+    constexpr int mixFp16MaxN = 64;
+    const bool lrIsHalf = (lowRank.dataType == fastllm::FLOAT16);
+    if (n >= 2 && n <= mixTcMaxN &&
+        (lowRank.dataType == fastllm::FLOAT32 || (lrIsHalf && n <= mixFp16MaxN)) && !scales &&
         fastllm::qwen4::SupportsSingleProjectedMix(upWeight, groups) &&
         ((uintptr_t(lowRank.cudaData) | uintptr_t(upWeight.cudaData)) & 15) == 0) {
         const int channels = k / groups;
@@ -4303,8 +4980,55 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
             return false;
         }
 #if !defined(USE_ROCM)
-        if (FastllmCudaRuntimeArch() >= 75 && (m & 7) == 0) {
+        if (arch >= 75 && (m & 7) == 0) {
             const int gridX = (channels + 15) / 16;
+            if (arch >= 80 && n <= 8) {
+                auto launchV2Typed = [&](auto rtTag, auto stgTag, auto *inPtrTag) {
+                    constexpr int RT = decltype(rtTag)::value;
+                    constexpr int STG = decltype(stgTag)::value;
+                    using InT = std::remove_cv_t<std::remove_pointer_t<decltype(inPtrTag)>>;
+                    const dim3 grid(gridX, (n + RT - 1) / RT);
+#if CUDART_VERSION >= 12000
+                    if (Qwen4HyperProjectSupportsPdl()) {
+                        cudaLaunchAttribute attr{};
+                        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                        attr.val.programmaticStreamSerializationAllowed = 1;
+                        cudaLaunchConfig_t cfg{};
+                        cfg.gridDim = grid;
+                        cfg.blockDim = dim3(128);
+                        cfg.dynamicSmemBytes = 0;
+                        cfg.stream = cudaStreamPerThread;
+                        cfg.attrs = &attr;
+                        cfg.numAttrs = 1;
+                        cudaError_t rc = (output.dataType == fastllm::DataType::FLOAT16)
+                            ? cudaLaunchKernelEx(&cfg, FastllmQwen4HyperMixTCV2Kernel<RT, InT, half, STG, true>,
+                                (const float*)normalized.cudaData, inPtrTag,
+                                (const half*)upWeight.cudaData, (half*)output.cudaData, n, m, channels)
+                            : cudaLaunchKernelEx(&cfg, FastllmQwen4HyperMixTCV2Kernel<RT, InT, float, STG, true>,
+                                (const float*)normalized.cudaData, inPtrTag,
+                                (const half*)upWeight.cudaData, (float*)output.cudaData, n, m, channels);
+                        if (rc == cudaSuccess) return true;
+                    }
+#endif
+                    if (output.dataType == fastllm::DataType::FLOAT16) {
+                        FastllmQwen4HyperMixTCV2Kernel<RT, InT, half, STG, false><<<grid, 128, 0, cudaStreamPerThread>>>(
+                            (const float*)normalized.cudaData, inPtrTag,
+                            (const half*)upWeight.cudaData, (half*)output.cudaData, n, m, channels);
+                    } else {
+                        FastllmQwen4HyperMixTCV2Kernel<RT, InT, float, STG, false><<<grid, 128, 0, cudaStreamPerThread>>>(
+                            (const float*)normalized.cudaData, inPtrTag,
+                            (const half*)upWeight.cudaData, (float*)output.cudaData, n, m, channels);
+                    }
+                    return cudaGetLastError() == cudaSuccess;
+                };
+                auto dispatchV2 = [&](auto rtTag, auto stgTag) {
+                    if (lrIsHalf) return launchV2Typed(rtTag, stgTag, (const half*)lowRank.cudaData);
+                    return launchV2Typed(rtTag, stgTag, (const float*)lowRank.cudaData);
+                };
+                if (n <= 8) return dispatchV2(std::integral_constant<int, 8>{}, std::integral_constant<int, 4>{});
+                if (n <= 16) return dispatchV2(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
+                return dispatchV2(std::integral_constant<int, 32>{}, std::integral_constant<int, 3>{});
+            }
             if (n <= 8) {
 #if CUDART_VERSION >= 12000
                 if (Qwen4HyperProjectSupportsPdl()) {
@@ -4339,8 +5063,9 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
                 }
                 return cudaGetLastError() == cudaSuccess;
             } else {
-                auto launchMulti = [&](auto rowTileTag) {
+                auto launchMultiTyped = [&](auto rowTileTag, auto *inPtrTag) {
                     constexpr int RT = decltype(rowTileTag)::value;
+                    using InT = std::remove_cv_t<std::remove_pointer_t<decltype(inPtrTag)>>;
                     const dim3 grid(gridX, (n + RT - 1) / RT);
 #if CUDART_VERSION >= 12000
                     if (Qwen4HyperProjectSupportsPdl()) {
@@ -4355,25 +5080,29 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
                         cfg.attrs = &attr;
                         cfg.numAttrs = 1;
                         cudaError_t rc = (output.dataType == fastllm::DataType::FLOAT16)
-                            ? cudaLaunchKernelEx(&cfg, FastllmQwen4HyperMixTCMultiKernel<RT, half, true>,
-                                (const float*)normalized.cudaData, (const float*)lowRank.cudaData,
+                            ? cudaLaunchKernelEx(&cfg, FastllmQwen4HyperMixTCMultiKernel<RT, InT, half, true>,
+                                (const float*)normalized.cudaData, inPtrTag,
                                 (const half*)upWeight.cudaData, (half*)output.cudaData, n, m, channels)
-                            : cudaLaunchKernelEx(&cfg, FastllmQwen4HyperMixTCMultiKernel<RT, float, true>,
-                                (const float*)normalized.cudaData, (const float*)lowRank.cudaData,
+                            : cudaLaunchKernelEx(&cfg, FastllmQwen4HyperMixTCMultiKernel<RT, InT, float, true>,
+                                (const float*)normalized.cudaData, inPtrTag,
                                 (const half*)upWeight.cudaData, (float*)output.cudaData, n, m, channels);
                         if (rc == cudaSuccess) return true;
                     }
 #endif
                     if (output.dataType == fastllm::DataType::FLOAT16) {
-                        FastllmQwen4HyperMixTCMultiKernel<RT, half, false><<<grid, 256, 0, cudaStreamPerThread>>>(
-                            (const float*)normalized.cudaData, (const float*)lowRank.cudaData,
+                        FastllmQwen4HyperMixTCMultiKernel<RT, InT, half, false><<<grid, 256, 0, cudaStreamPerThread>>>(
+                            (const float*)normalized.cudaData, inPtrTag,
                             (const half*)upWeight.cudaData, (half*)output.cudaData, n, m, channels);
                     } else {
-                        FastllmQwen4HyperMixTCMultiKernel<RT, float, false><<<grid, 256, 0, cudaStreamPerThread>>>(
-                            (const float*)normalized.cudaData, (const float*)lowRank.cudaData,
+                        FastllmQwen4HyperMixTCMultiKernel<RT, InT, float, false><<<grid, 256, 0, cudaStreamPerThread>>>(
+                            (const float*)normalized.cudaData, inPtrTag,
                             (const half*)upWeight.cudaData, (float*)output.cudaData, n, m, channels);
                     }
                     return cudaGetLastError() == cudaSuccess;
+                };
+                auto launchMulti = [&](auto rowTileTag) {
+                    if (lrIsHalf) return launchMultiTyped(rowTileTag, (const half*)lowRank.cudaData);
+                    return launchMultiTyped(rowTileTag, (const float*)lowRank.cudaData);
                 };
                 if (n <= 16) return launchMulti(std::integral_constant<int, 16>{});
                 if (n <= 32) return launchMulti(std::integral_constant<int, 32>{});
@@ -4521,7 +5250,8 @@ static bool Qwen4HyperProjectReference(
          input.dataType != fastllm::DataType::FLOAT16) ||
         downWeight.dataType != fastllm::DataType::FLOAT16 ||
         injectionWeight.dataType != fastllm::DataType::FLOAT16 ||
-        activated.dataType != fastllm::DataType::FLOAT32 ||
+        (activated.dataType != fastllm::DataType::FLOAT32 &&
+         activated.dataType != fastllm::DataType::FLOAT16) ||
         injection.dataType != fastllm::DataType::FLOAT32 ||
         input.dims.empty() || downWeight.dims.size() != 2 ||
         injectionWeight.dims.size() != 2 || groups <= 0 ||
@@ -4546,9 +5276,15 @@ static bool Qwen4HyperProjectReference(
     // decode/verifier batches use the fused row grid, which exactly mirrors
     // the native GEMV; prepared float16 storage is a prefill-only input.
     constexpr int projEarlyMaxN = 64;
-    if (n > projEarlyMaxN || input.dataType != fastllm::DataType::FLOAT32 ||
-        (n > 8 && ((m & 7) != 0 || FastllmCudaRuntimeArch() < 75 ||
-                   ((uintptr_t(input.cudaData) | uintptr_t(downWeight.cudaData) | uintptr_t(injectionWeight.cudaData)) & 15) != 0))) {
+    const bool inputIsHalf = (input.dataType == fastllm::DataType::FLOAT16);
+    const bool actIsHalf = (activated.dataType == fastllm::DataType::FLOAT16);
+    const int projArch = FastllmCudaRuntimeArch();
+    const bool tcAligned = ((m & 7) == 0 && projArch >= 75 &&
+        ((uintptr_t(input.cudaData) | uintptr_t(downWeight.cudaData) | uintptr_t(injectionWeight.cudaData)) & 15) == 0);
+    const bool tcHalfReady = tcAligned && projArch >= 80;
+    if (n > projEarlyMaxN || (!inputIsHalf && input.dataType != fastllm::DataType::FLOAT32) ||
+        ((inputIsHalf || actIsHalf) && (n < 2 || !tcHalfReady)) ||
+        (n > 8 && !tcAligned)) {
         if (!FastllmCudaMatMulFloat16PairSharedInput(
                 input, downWeight, activated,
                 injectionWeight, injection,
@@ -4561,7 +5297,7 @@ static bool Qwen4HyperProjectReference(
         }
         return true;
     }
-    if (n <= 0 || input.dataType != fastllm::DataType::FLOAT32) {
+    if (n <= 0 || (!inputIsHalf && input.dataType != fastllm::DataType::FLOAT32)) {
         return false;
     }
 
@@ -4569,7 +5305,8 @@ static bool Qwen4HyperProjectReference(
     FastllmCudaFP16EnsureBiasOnDevice(downWeight, emptyBias, downRows);
     FastllmCudaFP16EnsureBiasOnDevice(
         injectionWeight, emptyBias, injectionRows);
-    float *cudaInput = (float*)FastllmCudaPrepareInput(input);
+    void *cudaInputRaw = FastllmCudaPrepareInput(input);
+    float *cudaInput = (float*)cudaInputRaw;
     float *cudaActivated = (float*)FastllmCudaPrepareOutput(activated);
     float *cudaInjection = (float*)FastllmCudaPrepareOutput(injection);
     float *downBias = (float*)downWeight.extraCudaData[0];
@@ -4593,7 +5330,7 @@ static bool Qwen4HyperProjectReference(
     const int tcMTiles = (downRows + 15) / 16 + (injectionRows > 0 ? (injectionRows + 15) / 16 : 0);
 #if !defined(USE_ROCM)
     {
-        if (FastllmCudaRuntimeArch() == 75) {
+        if (projArch == 75) {
             static std::atomic<uint64_t> hcCarveoutMask{0};
             const int dev = FastllmCudaGetDevice();
             if (dev >= 0 && dev < 64 && !(hcCarveoutMask.load(std::memory_order_relaxed) & (1ULL << dev))) {
@@ -4604,27 +5341,83 @@ static bool Qwen4HyperProjectReference(
                     }
                 };
                 setMax((const void*)FastllmGemvFp32Fp16HyperProjectTCKernel<false>);
-                setMax((const void*)FastllmGemvFp32Fp16HyperProjectTC16Kernel<false, 16>);
-                setMax((const void*)FastllmGemvFp32Fp16HyperProjectTC16Kernel<false, 32>);
+                setMax((const void*)FastllmGemvFp32Fp16HyperProjectTCMultiKernel<16, false>);
+                setMax((const void*)FastllmGemvFp32Fp16HyperProjectTCMultiKernel<32, false>);
                 setMax((const void*)FastllmQwen4HyperMixTCKernel<half, false>);
                 setMax((const void*)FastllmQwen4HyperMixTCKernel<float, false>);
-                setMax((const void*)FastllmQwen4HyperMixTCMultiKernel<16, half, false>);
-                setMax((const void*)FastllmQwen4HyperMixTCMultiKernel<16, float, false>);
-                setMax((const void*)FastllmQwen4HyperMixTCMultiKernel<32, half, false>);
-                setMax((const void*)FastllmQwen4HyperMixTCMultiKernel<32, float, false>);
+                setMax((const void*)FastllmQwen4HyperMixTCMultiKernel<16, float, half, false>);
+                setMax((const void*)FastllmQwen4HyperMixTCMultiKernel<16, float, float, false>);
+                setMax((const void*)FastllmQwen4HyperMixTCMultiKernel<32, float, half, false>);
+                setMax((const void*)FastllmQwen4HyperMixTCMultiKernel<32, float, float, false>);
                 hcCarveoutMask.fetch_or(1ULL << dev, std::memory_order_relaxed);
             }
         }
     }
     SplitKWorkspace scratch;
-    const bool useRowTile32 = (n > 16 && n <= 32 && FastllmCudaRuntimeArch() == 75);
-    const int tcNTiles = useRowTile32 ? 1 : ((n + 15) / 16);
-    const int tcPartials = useRowTile32 ? 512 : (n > 8 ? 256 : 128);
-    const bool tcScratch = (n >= 2 && n <= projEarlyMaxN && (m & 7) == 0 && FastllmCudaRuntimeArch() >= 75 &&
+    const int projRowTile = (n <= 8) ? 8 : ((n <= 16) ? 16 : 32);
+    const int projNTiles = (n <= 8) ? 1 : ((n + projRowTile - 1) / projRowTile);
+    const bool useV2 = projArch >= 80;
+    const int projSplits = useV2 ? (n <= 8 ? 16 : 8) : fastllm_hc_tc::ProjectionSplits;
+    const bool tcScratch = (n >= 2 && n <= projEarlyMaxN && (m & 7) == 0 && projArch >= 75 &&
         tcMTiles <= 64 &&
-        ((uintptr_t(cudaInput) | uintptr_t(downWeight.cudaData) | uintptr_t(injectionWeight.cudaData)) & 15) == 0)
-        && scratch.Prepare(tcMTiles * tcNTiles, fastllm_hc_tc::ProjectionSplits, tcPartials);
-    if (tcScratch && n <= 8) {
+        ((uintptr_t(cudaInputRaw) | uintptr_t(downWeight.cudaData) | uintptr_t(injectionWeight.cudaData)) & 15) == 0)
+        && scratch.Prepare(tcMTiles * projNTiles, projSplits, 16 * projRowTile);
+    if (tcScratch && useV2) {
+        auto launchV2 = [&](auto rtTag, auto inTag, auto outTag, auto skTag, auto stgTag) {
+            constexpr int RT = decltype(rtTag)::value;
+            using InT = std::remove_cv_t<std::remove_pointer_t<decltype(inTag)>>;
+            using OutActT = std::remove_cv_t<std::remove_pointer_t<decltype(outTag)>>;
+            constexpr int SK = decltype(skTag)::value;
+            constexpr int STG = decltype(stgTag)::value;
+            const dim3 grid(tcMTiles, SK, (n + RT - 1) / RT);
+#if CUDART_VERSION >= 12000
+            if (Qwen4HyperProjectSupportsPdl()) {
+                cudaLaunchAttribute attr{};
+                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attr.val.programmaticStreamSerializationAllowed = 1;
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = grid;
+                cfg.blockDim = dim3(128);
+                cfg.dynamicSmemBytes = 0;
+                cfg.stream = cudaStreamPerThread;
+                cfg.attrs = &attr;
+                cfg.numAttrs = 1;
+                launchStatus = cudaLaunchKernelEx(&cfg,
+                    FastllmGemvHyperProjectTCV2Kernel<RT, InT, OutActT, SK, STG, true>,
+                    static_cast<const InT *>(cudaInputRaw), (const half*)downWeight.cudaData,
+                    (const half*)injectionWeight.cudaData,
+                    static_cast<OutActT *>((void *)cudaActivated), cudaInjection, downBias, injectionBias,
+                    scratch.partials, scratch.counters,
+                    n, m, downRows, injectionRows, groups);
+                return;
+            }
+#endif
+            FastllmGemvHyperProjectTCV2Kernel<RT, InT, OutActT, SK, STG, false>
+                <<<grid, 128, 0, cudaStreamPerThread>>>(
+                    static_cast<const InT *>(cudaInputRaw), (const half*)downWeight.cudaData,
+                    (const half*)injectionWeight.cudaData,
+                    static_cast<OutActT *>((void *)cudaActivated), cudaInjection, downBias, injectionBias,
+                    scratch.partials, scratch.counters,
+                    n, m, downRows, injectionRows, groups);
+        };
+        auto dispatchSk = [&](auto rtTag, auto inTag, auto outTag, auto stgTag) {
+            if (projSplits == 16) launchV2(rtTag, inTag, outTag, std::integral_constant<int, 16>{}, stgTag);
+            else launchV2(rtTag, inTag, outTag, std::integral_constant<int, 8>{}, stgTag);
+        };
+        auto dispatchOut = [&](auto rtTag, auto inTag, auto stgTag) {
+            if (actIsHalf) dispatchSk(rtTag, inTag, (half *)nullptr, stgTag);
+            else dispatchSk(rtTag, inTag, (float *)nullptr, stgTag);
+        };
+        auto dispatchIn = [&](auto rtTag, auto stgTag) {
+            if (inputIsHalf) dispatchOut(rtTag, (const half *)nullptr, stgTag);
+            else dispatchOut(rtTag, (const float *)nullptr, stgTag);
+        };
+        if (n <= 8) dispatchIn(std::integral_constant<int, 8>{}, std::integral_constant<int, 4>{});
+        else if (n <= 16) {
+            dispatchIn(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
+        } else dispatchIn(std::integral_constant<int, 32>{}, std::integral_constant<int, 3>{});
+    } else if (tcScratch && n <= 8) {
+
         const dim3 grid(tcMTiles, fastllm_hc_tc::ProjectionSplits);
 #if CUDART_VERSION >= 12000
         if (Qwen4HyperProjectSupportsPdl()) {
@@ -4656,47 +5449,42 @@ static bool Qwen4HyperProjectReference(
                     scratch.partials, scratch.counters,
                     n, m, downRows, injectionRows, groups);
         }
-    } else if (tcScratch && useRowTile32) {
-        const dim3 grid(tcMTiles, fastllm_hc_tc::ProjectionSplits, 1);
-        FastllmGemvFp32Fp16HyperProjectTC16Kernel<false, 32>
-            <<<grid, 128, 0, cudaStreamPerThread>>>(
-                cudaInput, (const half*)downWeight.cudaData,
-                (const half*)injectionWeight.cudaData,
-                cudaActivated, cudaInjection, downBias, injectionBias,
-                scratch.partials, scratch.counters,
-                n, m, downRows, injectionRows, groups);
     } else if (tcScratch && n > 8) {
-        const dim3 grid(tcMTiles, fastllm_hc_tc::ProjectionSplits, tcNTiles);
+        auto launchProjMulti = [&](auto rowTileTag) {
+            constexpr int RT = decltype(rowTileTag)::value;
+            const dim3 grid(tcMTiles, fastllm_hc_tc::ProjectionSplits, (n + RT - 1) / RT);
 #if CUDART_VERSION >= 12000
-        if (Qwen4HyperProjectSupportsPdl()) {
-            cudaLaunchAttribute attr{};
-            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-            attr.val.programmaticStreamSerializationAllowed = 1;
-            cudaLaunchConfig_t cfg{};
-            cfg.gridDim = grid;
-            cfg.blockDim = dim3(128);
-            cfg.dynamicSmemBytes = 0;
-            cfg.stream = cudaStreamPerThread;
-            cfg.attrs = &attr;
-            cfg.numAttrs = 1;
-            launchStatus = cudaLaunchKernelEx(&cfg,
-                FastllmGemvFp32Fp16HyperProjectTC16Kernel<true, 16>,
-                cudaInput, (const half*)downWeight.cudaData,
-                (const half*)injectionWeight.cudaData,
-                cudaActivated, cudaInjection, downBias, injectionBias,
-                scratch.partials, scratch.counters,
-                n, m, downRows, injectionRows, groups);
-        } else
+            if (Qwen4HyperProjectSupportsPdl()) {
+                cudaLaunchAttribute attr{};
+                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attr.val.programmaticStreamSerializationAllowed = 1;
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = grid;
+                cfg.blockDim = dim3(128);
+                cfg.dynamicSmemBytes = 0;
+                cfg.stream = cudaStreamPerThread;
+                cfg.attrs = &attr;
+                cfg.numAttrs = 1;
+                launchStatus = cudaLaunchKernelEx(&cfg,
+                    FastllmGemvFp32Fp16HyperProjectTCMultiKernel<RT, true>,
+                    cudaInput, (const half*)downWeight.cudaData,
+                    (const half*)injectionWeight.cudaData,
+                    cudaActivated, cudaInjection, downBias, injectionBias,
+                    scratch.partials, scratch.counters,
+                    n, m, downRows, injectionRows, groups);
+                return;
+            }
 #endif
-        {
-            FastllmGemvFp32Fp16HyperProjectTC16Kernel<false, 16>
+            FastllmGemvFp32Fp16HyperProjectTCMultiKernel<RT, false>
                 <<<grid, 128, 0, cudaStreamPerThread>>>(
                     cudaInput, (const half*)downWeight.cudaData,
                     (const half*)injectionWeight.cudaData,
                     cudaActivated, cudaInjection, downBias, injectionBias,
                     scratch.partials, scratch.counters,
                     n, m, downRows, injectionRows, groups);
-        }
+        };
+        if (n <= 16) launchProjMulti(std::integral_constant<int, 16>{});
+        else launchProjMulti(std::integral_constant<int, 32>{});
     } else
 #endif
     if (n >= 2 && n <= 8 && (m & 7) == 0 && m <= 8192 &&
@@ -5241,10 +6029,69 @@ FastllmCudaLinearFp16Path FastllmCudaResolveLinearFp16AutoPath(
 
 namespace {
 
+    static bool FastllmCudaTryHalfMatMulSplitKTC(
+            const void *input, const void *weight, void *output, int n, int m, int k) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        constexpr int maxSplitKN = 16;
+        if (n < 7 || n > maxSplitKN ||
+            k < 1024 || k > 2048 || (k % 16) != 0 ||
+            m < 1024 || (m % 256) != 0 || FastllmCudaRuntimeArch() != 120 ||
+            ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & 15) != 0) {
+            return false;
+        }
+        auto launch = [&](auto rtTag, auto skTag, auto stgTag, auto ksubTag) -> bool {
+            constexpr int RT = decltype(rtTag)::value;
+            constexpr int SK = decltype(skTag)::value;
+            constexpr int STAGES = decltype(stgTag)::value;
+            constexpr int K_SUB = decltype(ksubTag)::value;
+            SplitKWorkspace scratch;
+            if (!scratch.Prepare(k / 16, SK, 16 * RT * 8)) return false;
+            const dim3 grid(k / 16, SK);
+#if CUDART_VERSION >= 12000
+            if (FastllmCudaRuntimeArch() >= 90) {
+                cudaLaunchAttribute attr{};
+                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attr.val.programmaticStreamSerializationAllowed = 1;
+                cudaLaunchConfig_t cfg{};
+                cfg.gridDim = grid;
+                cfg.blockDim = dim3(128);
+                cfg.dynamicSmemBytes = 0;
+                cfg.stream = cudaStreamPerThread;
+                cfg.attrs = &attr;
+                cfg.numAttrs = 1;
+                if (cudaLaunchKernelEx(&cfg, FastllmGemmFp16SplitKTCKernel<RT, 4, STAGES, K_SUB, SK, true>,
+                        static_cast<const half *>(input), static_cast<const half *>(weight),
+                        static_cast<half *>(output), scratch.partials, scratch.counters, n, m, k) == cudaSuccess) {
+                    return true;
+                }
+            }
+#endif
+            FastllmGemmFp16SplitKTCKernel<RT, 4, STAGES, K_SUB, SK, false>
+                <<<grid, 128, 0, cudaStreamPerThread>>>(
+                    static_cast<const half *>(input), static_cast<const half *>(weight),
+                    static_cast<half *>(output), scratch.partials, scratch.counters, n, m, k);
+            return cudaGetLastError() == cudaSuccess;
+        };
+        auto dispatchCfg = [&](auto rtTag, auto skTag) -> bool {
+            return launch(rtTag, skTag, std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{});
+        };
+        if (n <= 8) {
+            if ((m % 512) == 0) return dispatchCfg(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+            return dispatchCfg(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
+        } else {
+            if ((m % 512) == 0) return dispatchCfg(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
+            return dispatchCfg(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+        }
+#else
+        return false;
+#endif
+    }
+
     static bool RunFastllmCudaLinearFp16Cublas(
             half *input, half *weight, half *output, half *bias,
             int n, int m, int k, bool addTo) {
         if (TryFastllmCudaHopperFp16Head(input, weight, output, bias, n, m, k, addTo)) return true;
+        if (!addTo && !bias && FastllmCudaTryHalfMatMulSplitKTC(input, weight, output, n, m, k)) return true;
         auto fastllmCublasHandle = getFastllmCublasHandle();
         cublasStatus_t status;
 #ifdef CUDA_NO_TENSOR_CORE
@@ -5416,34 +6263,7 @@ bool FastllmCudaHalfMatMulFloat16WithRouterSpecialization(
 
 bool FastllmCudaHalfMatMulFloat16Fp32(const void *input, const void *weight, void *output, int n, int m, int k) {
     if (!input || !weight || !output || n <= 0 || m <= 0 || k <= 0) return false;
-#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-    if (n >= 7 && n <= 16 && k >= 1024 && k <= 2048 && (k % 16) == 0 &&
-        m >= 1024 && (m % 256) == 0 && FastllmCudaRuntimeArch() >= 80 &&
-        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & 15) == 0) {
-        int device = 0;
-        if (cudaGetDevice(&device) == cudaSuccess) {
-            SplitKWorkspace scratch;
-            if (n <= 8) {
-                if (scratch.Prepare(k / 16, 4, 128)) {
-                    FastllmGemmFp16SplitKTCKernel<4, 4, 1, 4>
-                        <<<dim3(k / 16, 4), 128, 0, cudaStreamPerThread>>>(
-                            static_cast<const half *>(input), static_cast<const half *>(weight),
-                            static_cast<half *>(output), scratch.partials, scratch.counters, n, m, k);
-                    if (cudaGetLastError() == cudaSuccess) return true;
-                }
-            } else {
-                const int nTiles = (n + 15) / 16;
-                if (scratch.Prepare((k / 16) * nTiles, 4, 256)) {
-                    FastllmGemmFp16SplitKTC16Kernel<4, 4, 1, 4>
-                        <<<dim3(k / 16, 4, nTiles), 128, 0, cudaStreamPerThread>>>(
-                            static_cast<const half *>(input), static_cast<const half *>(weight),
-                            static_cast<half *>(output), scratch.partials, scratch.counters, n, m, k);
-                    if (cudaGetLastError() == cudaSuccess) return true;
-                }
-            }
-        }
-    }
-#endif
+    if (FastllmCudaTryHalfMatMulSplitKTC(input, weight, output, n, m, k)) return true;
     const float alpha = 1.f, beta = 0.f;
     return cublasGemmEx(getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
         k, n, m, &alpha, weight, CUDA_R_16F, m, input, CUDA_R_16F, m,

@@ -586,6 +586,7 @@ if (USE_CUDA)
         src/devices/cuda/fastllm-router.cu
         src/devices/cuda/models/clover-kernels.cu
         src/devices/cuda/models/clover-attention.cu
+        src/devices/cuda/models/qwen4-hc-q8.cu
         src/devices/cuda/models/qwen4-kernels.cu)
 
     # The published E4M3 checkpoint uses cuda_fp8.h from CUDA 11.8.

@@ -87,27 +87,31 @@ namespace fastllm {
 
                 FastllmCudaGraphMarkParallelFork(deviceLayer);
 
-                bool routedFast = false;
                 auto &gateW = weight[mlp + "gate.weight"];
-                if (flattened.dataDevice == CUDA && gateW.dataDevice == CUDA &&
-                    flattened.dataType == FLOAT32 && gateW.dataType == FLOAT16 &&
-                    gateW.dims.size() == 2 && flattened.dims[1] == gateW.dims[1] &&
-                    flattened.dataDeviceIds == gateW.dataDeviceIds &&
-                    flattened.dataDeviceIds.front() == FastllmCudaGetDevice()) {
-                    routerLogits.dataType = FLOAT32;
-                    routerLogits.dataDevice = CUDA;
-                    routerLogits.dataDeviceIds = flattened.dataDeviceIds;
-                    routerLogits.Resize({flattened.dims[0], gateW.dims[0]});
-                    routerLogits.Allocate(false);
-                    routedFast = FastllmCudaFp32HalfMatMulFloat32(
-                        flattened.cudaData, gateW.cudaData, routerLogits.cudaData,
-                        flattened.dims[0], flattened.dims[1], gateW.dims[0]);
+                const bool fusedRouted = qwen4::TryTopExperts(flattened, gateW, num_experts_per_tok,
+                    norm_topk_prob, routed_scaling_factor, index, score);
+                if (!fusedRouted) {
+                    bool routedFast = false;
+                    if (flattened.dataDevice == CUDA && gateW.dataDevice == CUDA &&
+                        flattened.dataType == FLOAT32 && gateW.dataType == FLOAT16 &&
+                        gateW.dims.size() == 2 && flattened.dims[1] == gateW.dims[1] &&
+                        flattened.dataDeviceIds == gateW.dataDeviceIds &&
+                        flattened.dataDeviceIds.front() == FastllmCudaGetDevice()) {
+                        routerLogits.dataType = FLOAT32;
+                        routerLogits.dataDevice = CUDA;
+                        routerLogits.dataDeviceIds = flattened.dataDeviceIds;
+                        routerLogits.Resize({flattened.dims[0], gateW.dims[0]});
+                        routerLogits.Allocate(false);
+                        routedFast = FastllmCudaFp32HalfMatMulFloat32(
+                            flattened.cudaData, gateW.cudaData, routerLogits.cudaData,
+                            flattened.dims[0], flattened.dims[1], gateW.dims[0]);
+                    }
+                    if (!routedFast) {
+                        Linear(flattened, gateW, Data(), routerLogits);
+                        ToDataType(routerLogits, DataType::FLOAT32);
+                    }
+                    SelectMoEExperts(routerLogits, index, score);
                 }
-                if (!routedFast) {
-                    Linear(flattened, gateW, Data(), routerLogits);
-                    ToDataType(routerLogits, DataType::FLOAT32);
-                }
-                SelectMoEExperts(routerLogits, index, score);
 
                 Data sharedGateUp, sharedHidden, sharedGate;
                 const std::function<void()> beforeReduce = [&]() {

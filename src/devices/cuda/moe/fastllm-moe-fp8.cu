@@ -6634,6 +6634,42 @@ void ReleaseCudaIndexedMoeWeights(Data **weights) {
 }
 
 #ifndef USE_ROCM
+void ReleaseCudaPackedNvfp4Slots(const Data &owner) {
+    if (!owner.cudaData) return;
+    const int device = owner.dataDeviceIds.empty() ? GetPointerDeviceId(owner.cudaData) : owner.dataDeviceIds.front();
+    if (device >= 0) ReleaseCudaNvfp4ExpertTables(&owner, device);
+}
+
+bool RunCudaPackedNvfp4Decode(const Data &input, const Data &indices, const Data &scores,
+                              Data &middle, Data &output, Data **weights, int count) {
+    if (input.dataType != FLOAT32 || input.dims.size() != 2 || input.dims[0] != 1 ||
+        !weights || count < 4 || !weights[2] || !weights[3] ||
+        weights[2]->dataType != NVFP4_BLOCK_16_E4M3_PACKED || weights[3]->dims.size() != 2 ||
+        indices.dataType != INT32 || scores.dataType != FLOAT32 || indices.dims.size() != 2 ||
+        indices.dims[0] != 1 || indices.dims != scores.dims || indices.dims[1] <= 0 ||
+        indices.dims[1] > 65535 || input.dataDevice != CUDA || indices.dataDevice != CUDA ||
+        scores.dataDevice != CUDA || !input.cudaData || !indices.cudaData || !scores.cudaData)
+        return false;
+    const int hidden = input.dims[1], inter = weights[3]->dims[1], top = indices.dims[1];
+    FastllmMoeNVFP4ExpertTable *table = nullptr;
+    if (!FastllmGetMoeNVFP4ExpertTable(weights, count, hidden, inter, table)) return false;
+    middle.dataType = output.dataType = FLOAT32;
+    middle.dataDevice = output.dataDevice = CUDA;
+    middle.dataDeviceIds = output.dataDeviceIds = input.dataDeviceIds;
+    middle.Resize({top, inter});
+    output.Resize(input.dims);
+    middle.Allocate(false);
+    output.Allocate(false);
+    auto *x = static_cast<float *>(input.cudaData), *mid = static_cast<float *>(middle.cudaData);
+    auto *ids = static_cast<const int32_t *>(indices.cudaData);
+    LaunchFastllmGemmTypedNVFP4TopKSwigluIndexed<NVFP4_BLOCK_16_E4M3_PACKED>(
+        x, ids, table->gateWeights, mid, top, hidden, inter, table->gatePerRow);
+    LaunchFastllmGemmTypedNVFP4TopKDownReduceIndexed<NVFP4_BLOCK_16_E4M3_PACKED>(
+        mid, ids, table->downWeights, static_cast<float *>(output.cudaData),
+        static_cast<const float *>(scores.cudaData), top, inter, hidden, table->downPerRow);
+    return true;
+}
+
 bool TryCudaSm70Nvfp4Decode(const Data &input, const Data &indices, const Data &scores,
                             Data &middle, Data &output, Data **weights, int count, float sharedScale) {
     if (input.dataType != FLOAT32 || input.dims.size() != 2 || input.dims[0] != 1 ||

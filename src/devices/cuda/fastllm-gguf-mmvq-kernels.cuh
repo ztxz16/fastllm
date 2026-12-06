@@ -156,11 +156,17 @@ static __global__ void mul_mat_vec_q(
 //                }
 //            }
 //        }
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
         return;
     }
     const char * cx = (const char *)vx + i02*nb02;
     const char * cy = (const char *)vy + i2*nb12;
     mul_mat_vec_q<type, ncols_y, nwarps, OType, StoreMode>(cx, cy, (OType *)cdst, ncols_x, nrows_x, nrows_y, nrows_dst);
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 template <ggml_type type, int nwarps, typename OType, int StoreMode = 0>

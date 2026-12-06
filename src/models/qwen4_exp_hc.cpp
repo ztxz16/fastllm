@@ -71,6 +71,9 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool factored = projectionStorage && prefillResidual && normalized.dims.size() == 2 &&
                               normalized.dims.back() == hcCount && normalized.dims != prefillResidual->dims;
+        if (!factored && qwen4::TryPackedHyperMix(normalized, downWeight, upWeight,
+                injectionWeights ? &weight[prefix + "block_inject_weight.weight"] : nullptr,
+                hcCount, prefillOutputType, mixedInput, injectionWeights)) return;
         if (factored && injectionWeights && qwen4::TryFactoredHyperMix(
                 *prefillResidual, *projectionStorage, normalized, weight[prefix + "hc_norm.weight"],
                 downWeight, weight[prefix + "block_inject_weight.weight"], upWeight, hcCount,

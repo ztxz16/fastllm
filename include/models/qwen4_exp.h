@@ -501,6 +501,12 @@ namespace fastllm {
         int hcCount = 4;
         int hcLowRank = 320;
         int linearConvKernel = 4;
+        struct CachedQ8PleTable {
+            std::once_flag initialized;
+            int64_t rowsPerShard = 0;
+            size_t rowBytes = 0;
+            std::vector<const uint8_t *> shardPtrs;
+        } q8PleTable;
         int pleLayer = 1;
         int pleEmbedDim = 2560;
         int pleConvKernel = 4;

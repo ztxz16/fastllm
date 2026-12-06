@@ -11031,6 +11031,9 @@ namespace fastllm {
             }
 #ifndef USE_ROCM
             if (swigluLimit == 0.f && gateType == MoeGateSwiglu) {
+                if (batch == 1 &&
+                    (sharedScale == 0.f || (weights && weightsBatch >= 2 && !weights[0] && !weights[1])) &&
+                    RunCudaPackedNvfp4Decode(input, index, score, w1, output, weights, weightsBatch)) return;
                 if (FastllmCudaFloat32MergeMOEBFloat16Indexed(
                         input, index, score, w3, w1, w2, output, weights, weightsBatch)) return;
                 if (TryCudaSm70Nvfp4Decode(input, index, score, w1, output, weights, weightsBatch, sharedScale)) return;

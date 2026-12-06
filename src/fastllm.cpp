@@ -74,6 +74,16 @@ namespace fastllm {
     extern BF16ToFP32Manager bf16tofp32;
 
     namespace {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        void ReleaseCudaMoeWeightCaches(Data &weight) {
+            if (weight.dataType == DATA_GGUF_FORMAT || weight.dataType == NVFP4) {
+                FastllmCudaReleaseMoeGGUFResident(&weight);
+            } else if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED && !weight.isFake) {
+                ReleaseCudaPackedNvfp4Slots(weight);
+            }
+        }
+#endif
+
         bool IsEnvValueTrueIgnoreCase(const char *env) {
             if (env == nullptr) {
                 return false;
@@ -1217,10 +1227,11 @@ namespace fastllm {
     void Data::CopyFrom(const Data &ori) {
         if (this == &ori) return;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (dataType == NVFP4_BLOCK_16_E4M3_PACKED && !isFake) ReleaseCudaPackedNvfp4Slots(*this);
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
-        if (isModelWeight && dataType == FLOAT16 && cudaData && !isFake && !cudaDataBorrowed)
+        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
             FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
@@ -2418,7 +2429,7 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
-        if (isModelWeight && dataType == FLOAT16 && cudaData && !isFake && !cudaDataBorrowed)
+        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
             FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
@@ -2426,9 +2437,7 @@ namespace fastllm {
 #endif
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (this->dataType == DataType::DATA_GGUF_FORMAT || this->dataType == DataType::NVFP4) {
-            FastllmCudaReleaseMoeGGUFResident(this);
-        }
+        ReleaseCudaMoeWeightCaches(*this);
 #endif
         if (this->cudaNativeNvfp4Layout) { this->cudaNativeNvfp4Layout = false; this->IsRepacked = false; }
         this->expansionSize = 0;
@@ -2612,9 +2621,7 @@ namespace fastllm {
         }
 #ifdef USE_CUDA
 #ifndef USE_ROCM
-        if (this->dataType == DataType::DATA_GGUF_FORMAT || this->dataType == DataType::NVFP4) {
-            FastllmCudaReleaseMoeGGUFResident(this);
-        }
+        ReleaseCudaMoeWeightCaches(*this);
 #endif
         // Hash-route tables keep per-device CUDA replicas while the owning
         // Data is alive. Retire them before either this object or its CPU
@@ -2647,7 +2654,7 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
-        if (isModelWeight && dataType == FLOAT16 && cudaData && !isFake && !cudaDataBorrowed)
+        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
             FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
@@ -3027,7 +3034,7 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
-        if (isModelWeight && dataType == FLOAT16 && cudaData && !isFake && !cudaDataBorrowed)
+        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
             FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
@@ -3035,9 +3042,7 @@ namespace fastllm {
 #endif
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (this->dataType == DataType::DATA_GGUF_FORMAT || this->dataType == DataType::NVFP4) {
-            FastllmCudaReleaseMoeGGUFResident(this);
-        }
+        ReleaseCudaMoeWeightCaches(*this);
 #endif
 
         if (this->expansionBytes != 0) {

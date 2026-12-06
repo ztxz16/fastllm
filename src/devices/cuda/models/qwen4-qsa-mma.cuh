@@ -29,7 +29,7 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(D == 128 || D == 256, "D must be 128 or 256");
     static_assert(H == 8 || H == 16, "H must be 8 or 16");
-    static_assert(Chunk % 16 == 0 && Chunk <= 64, "Chunk 16..64");
+    static_assert(Chunk % 16 == 0 && Chunk <= 128, "Chunk 16..128");
     constexpr int WARPS = 4;
     constexpr int D_PER_WARP = D / WARPS;
     constexpr int K_STEPS = D_PER_WARP / 16;
@@ -275,6 +275,105 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         float *dst = partialO + ((uint64_t(row) * g.heads + gh) * splits + chunk) * D;
         reinterpret_cast<float4*>(dst)[d4] = reinterpret_cast<const float4*>(&sOut[h][0])[d4];
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#endif
+}
+
+template<int D, int Chunk, bool PDL = false>
+__global__ __launch_bounds__(256)
+void MergeGateVec4Kernel(Geometry g, const float * __restrict__ partialO,
+        const float2 * __restrict__ partialML, const half * __restrict__ qgate,
+        half * __restrict__ output, int firstRow) {
+    static_assert(D == 256 || D == 128);
+    constexpr int D4 = D / 4;
+    constexpr int GROUPS = 256 / D4;
+    const int row = firstRow + blockIdx.y;
+    const int head = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = tid / D4;
+    const int d4 = tid - grp * D4;
+    const int splits = (g.budget + g.ratio - 2 + Chunk) / Chunk;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaGridDependencySynchronize();
+#endif
+
+    __shared__ float sW[128];
+    __shared__ float sInvSum;
+    __shared__ float4 sAcc[GROUPS][D4];
+
+    const float2 *mlBase = partialML + (uint64_t(row) * g.heads + head) * splits;
+    if (warp == 0) {
+        float mLocal[4], lLocal[4];
+        float mx = -FLT_MAX;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int c = p * 32 + lane;
+            if (c < splits) {
+                const float2 ml = mlBase[c];
+                mLocal[p] = ml.x; lLocal[p] = ml.y;
+                mx = fmaxf(mx, ml.x);
+            } else {
+                mLocal[p] = -FLT_MAX; lLocal[p] = 0.0f;
+            }
+        }
+        mx = Max(mx);
+        float sum = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int c = p * 32 + lane;
+            if (c < splits) {
+                const float w = (mLocal[p] > -FLT_MAX * 0.5f) ? __expf(mLocal[p] - mx) : 0.0f;
+                sW[c] = w;
+                sum = fmaf(lLocal[p], w, sum);
+            }
+        }
+        sum = Sum(sum);
+        if (lane == 0) sInvSum = sum > 0.0f ? (1.0f / sum) : 0.0f;
+    }
+    __syncthreads();
+
+    const float4 *oBase = reinterpret_cast<const float4 *>(partialO + (uint64_t(row) * g.heads + head) * splits * D);
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int c = grp; c < splits; c += GROUPS) {
+        const float w = sW[c];
+        if (w != 0.0f) {
+            const float4 ov = oBase[uint64_t(c) * D4 + d4];
+            acc.x = fmaf(ov.x, w, acc.x);
+            acc.y = fmaf(ov.y, w, acc.y);
+            acc.z = fmaf(ov.z, w, acc.z);
+            acc.w = fmaf(ov.w, w, acc.w);
+        }
+    }
+    sAcc[grp][d4] = acc;
+    __syncthreads();
+
+    if (grp == 0) {
+        float4 tot = sAcc[0][d4];
+#pragma unroll
+        for (int k = 1; k < GROUPS; ++k) {
+            const float4 v = sAcc[k][d4];
+            tot.x += v.x; tot.y += v.y; tot.z += v.z; tot.w += v.w;
+        }
+        const float inv = sInvSum;
+        const int d = d4 * 4;
+        const half *gPtr = qgate + (uint64_t(row) * g.heads + head) * 2 * D + D + d;
+        half *oPtr = output + (uint64_t(row) * g.heads + head) * D + d;
+        const half2 g01 = *reinterpret_cast<const half2 *>(gPtr);
+        const half2 g23 = *reinterpret_cast<const half2 *>(gPtr + 2);
+        const half o0 = Qwen4AttentionGate(__float2half_rn(tot.x * inv), __low2half(g01));
+        const half o1 = Qwen4AttentionGate(__float2half_rn(tot.y * inv), __high2half(g01));
+        const half o2 = Qwen4AttentionGate(__float2half_rn(tot.z * inv), __low2half(g23));
+        const half o3 = Qwen4AttentionGate(__float2half_rn(tot.w * inv), __high2half(g23));
+        *reinterpret_cast<half2 *>(oPtr) = __halves2half2(o0, o1);
+        *reinterpret_cast<half2 *>(oPtr + 2) = __halves2half2(o2, o3);
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
 

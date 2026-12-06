@@ -94,11 +94,95 @@ namespace {
     }
 }
 
+namespace {
+    __global__ __launch_bounds__(256)
+    void Qwen4EmbedRepeatFp32ToFp32Kernel(
+            const int32_t * __restrict__ tokenIds,
+            const float * __restrict__ embedTable,
+            float * __restrict__ outHidden,
+            int hiddenDim, int hcCount, int vocabSize) {
+        const int row = blockIdx.x;
+        const int tok = tokenIds[row];
+        const bool valid = tok >= 0 && tok < vocabSize;
+        const float *src = valid ? (embedTable + (size_t)tok * hiddenDim) : nullptr;
+        float *rowOut = outHidden + (size_t)row * hcCount * hiddenDim;
+        if ((hiddenDim & 3) == 0 && (reinterpret_cast<uintptr_t>(embedTable) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(outHidden) & 15) == 0) {
+            for (int d = threadIdx.x * 4; d < hiddenDim; d += blockDim.x * 4) {
+                float4 v = src ? *reinterpret_cast<const float4 *>(src + d)
+                               : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (int g = 0; g < hcCount; ++g) {
+                    *reinterpret_cast<float4 *>(rowOut + (size_t)g * hiddenDim + d) = v;
+                }
+            }
+        } else {
+            for (int d = threadIdx.x; d < hiddenDim; d += blockDim.x) {
+                float v = src ? src[d] : 0.0f;
+                for (int g = 0; g < hcCount; ++g) {
+                    rowOut[(size_t)g * hiddenDim + d] = v;
+                }
+            }
+        }
+    }
+
+    __global__ __launch_bounds__(256)
+    void Qwen4EmbedRepeatFp16ToFp32Kernel(
+            const int32_t * __restrict__ tokenIds,
+            const uint16_t * __restrict__ embedTable,
+            float * __restrict__ outHidden,
+            int hiddenDim, int hcCount, int vocabSize) {
+        const int row = blockIdx.x;
+        const int tok = tokenIds[row];
+        const bool valid = tok >= 0 && tok < vocabSize;
+        const uint16_t *src = valid ? (embedTable + (size_t)tok * hiddenDim) : nullptr;
+        float *rowOut = outHidden + (size_t)row * hcCount * hiddenDim;
+        if ((hiddenDim & 3) == 0 && (reinterpret_cast<uintptr_t>(embedTable) & 7) == 0 &&
+            (reinterpret_cast<uintptr_t>(outHidden) & 15) == 0) {
+            for (int d = threadIdx.x * 4; d < hiddenDim; d += blockDim.x * 4) {
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (src) {
+                    const uint2 raw = *reinterpret_cast<const uint2 *>(src + d);
+                    const __half2 *h2 = reinterpret_cast<const __half2 *>(&raw);
+                    const float2 f0 = __half22float2(h2[0]);
+                    const float2 f1 = __half22float2(h2[1]);
+                    v = make_float4(f0.x, f0.y, f1.x, f1.y);
+                }
+                for (int g = 0; g < hcCount; ++g) {
+                    *reinterpret_cast<float4 *>(rowOut + (size_t)g * hiddenDim + d) = v;
+                }
+            }
+        } else {
+            for (int d = threadIdx.x; d < hiddenDim; d += blockDim.x) {
+                float v = 0.0f;
+                if (src) {
+                    const __half h = *reinterpret_cast<const __half *>(src + d);
+                    v = __half2float(h);
+                }
+                for (int g = 0; g < hcCount; ++g) {
+                    rowOut[(size_t)g * hiddenDim + d] = v;
+                }
+            }
+        }
+    }
+}
+
 bool fastllm::qwen4::RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups) {
     const int rows = ids.Count(0), hiddenDim = table.dims[1];
-    Qwen4EmbedRepeatBf16ToFp32Kernel<<<rows, 256, 0, cudaStreamPerThread>>>(
-        static_cast<const int32_t *>(ids.cudaData), static_cast<const uint16_t *>(table.cudaData),
-        static_cast<float *>(hidden.cudaData), hiddenDim, groups, table.dims[0]);
+    if (table.dataType == DataType::BFLOAT16) {
+        Qwen4EmbedRepeatBf16ToFp32Kernel<<<rows, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const int32_t *>(ids.cudaData), static_cast<const uint16_t *>(table.cudaData),
+            static_cast<float *>(hidden.cudaData), hiddenDim, groups, table.dims[0]);
+    } else if (table.dataType == DataType::FLOAT32) {
+        Qwen4EmbedRepeatFp32ToFp32Kernel<<<rows, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const int32_t *>(ids.cudaData), static_cast<const float *>(table.cudaData),
+            static_cast<float *>(hidden.cudaData), hiddenDim, groups, table.dims[0]);
+    } else if (table.dataType == DataType::FLOAT16) {
+        Qwen4EmbedRepeatFp16ToFp32Kernel<<<rows, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const int32_t *>(ids.cudaData), static_cast<const uint16_t *>(table.cudaData),
+            static_cast<float *>(hidden.cudaData), hiddenDim, groups, table.dims[0]);
+    } else {
+        return false;
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1896,7 +1980,7 @@ namespace {
         // Trigger downstream HyperProject immediately so idle SMs begin cp.async
         // weight DRAM fetches while CombineRMSNorm finishes on 4/32 SMs.
         if constexpr (RegisterTiles > 0) {
-            if (rows >= 1 && rows <= 8) {
+            if (rows >= 1 && rows <= 32) {
                 cudaTriggerProgrammaticLaunchCompletion();
             }
         }
@@ -3413,6 +3497,9 @@ namespace {
 #endif
         Qwen4GdnOutputGateExactDevice(input + offset, weight, gate + offset,
                                     output + offset, eps);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     }
 
     __global__ __launch_bounds__(128) void Qwen4GdnOutputGateExact4WKernel(
@@ -9160,6 +9247,7 @@ struct FastllmQwen4PinnedPleContext {
     int ngramHeadDim = 0;
     int eosToken = 0;
     bool shardsAligned16 = true;
+    bool isQ8_0 = false;
     std::vector<void *> registeredHostPtrs;
     uint8_t **dShardPtrs = nullptr;
     uint64_t *dMultipliers = nullptr;
@@ -9206,8 +9294,45 @@ void Qwen4GatherPinnedPleKernel(
     const int localRow = static_cast<int>(hashRow % rowsPerShard);
     if (shardIdx < 0 || shardIdx >= shardCount || localRow < 0 || localRow >= rowsPerShard) return;
 
-    const uint8_t * __restrict__ srcRow = shardPtrs[shardIdx] + static_cast<size_t>(localRow) * headDim;
     float * __restrict__ dstRow = output + (static_cast<size_t>(row) * ngramHeads + head) * headDim;
+    if (fp8Lut == nullptr) {
+        const size_t rowBytes = (static_cast<size_t>(headDim) >> 5) * 34u;
+        const uint8_t * __restrict__ srcRow = shardPtrs[shardIdx] + static_cast<size_t>(localRow) * rowBytes;
+        if (headDim <= 256 && (reinterpret_cast<uintptr_t>(srcRow) & 1u) == 0u) {
+            __shared__ uint16_t sRow[136]; // up to 272 bytes (headDim <= 256 -> 8 * 34 = 272B)
+            const int nHalf = static_cast<int>(rowBytes >> 1);
+            const uint16_t * __restrict__ src16 = reinterpret_cast<const uint16_t *>(srcRow);
+            for (int i = tid; i < nHalf; i += blockDim.x) {
+                sRow[i] = src16[i];
+            }
+            __syncthreads();
+            const uint8_t *sBytes = reinterpret_cast<const uint8_t *>(sRow);
+            for (int c = tid; c < headDim; c += blockDim.x) {
+                const int blk = c >> 5;
+                const int lane = c & 31;
+                const uint16_t raw = sRow[blk * 17];
+                const float scale = __half2float(__ushort_as_half(raw));
+                const int8_t q = static_cast<int8_t>(sBytes[blk * 34 + 2 + lane]);
+                dstRow[c] = scale * static_cast<float>(q);
+            }
+        } else {
+            for (int c = tid; c < headDim; c += blockDim.x) {
+                const int blk = c >> 5;
+                const int lane = c & 31;
+                const uint8_t *blkPtr = srcRow + static_cast<size_t>(blk) * 34u;
+                float scale = 0.0f;
+                if (lane == 0) {
+                    const uint16_t raw = static_cast<uint16_t>(blkPtr[0]) | (static_cast<uint16_t>(blkPtr[1]) << 8);
+                    scale = __half2float(__ushort_as_half(raw));
+                }
+                scale = __shfl_sync(0xffffffffu, scale, 0);
+                const int8_t q = static_cast<int8_t>(blkPtr[2 + lane]);
+                dstRow[c] = scale * static_cast<float>(q);
+            }
+        }
+        return;
+    }
+    const uint8_t * __restrict__ srcRow = shardPtrs[shardIdx] + static_cast<size_t>(localRow) * headDim;
     if (headDim == 256 && blockDim.x == 128 &&
         ((reinterpret_cast<uintptr_t>(srcRow) & 1u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(dstRow) & 7u) == 0u)) {
@@ -9394,9 +9519,11 @@ void *FastllmCudaQwen4CreatePinnedPle(
         const uint64_t *multipliers, int multCount,
         const int64_t *headVocabSizes, const int64_t *headOffsets,
         const float *fp8Lut256) {
+    const bool isQ8_0 = (fp8Lut256 == nullptr);
     if (!hostShards || !shardBytes || shardCount <= 0 || rowsPerShard <= 0 ||
         ngramHeads <= 0 || headsPerNgram <= 0 || ngramHeadDim <= 0 ||
-        !multipliers || multCount < 3 || !headVocabSizes || !headOffsets || !fp8Lut256) {
+        !multipliers || multCount < 3 || !headVocabSizes || !headOffsets ||
+        (isQ8_0 && (ngramHeadDim % 32) != 0)) {
         return nullptr;
     }
     int prevDev = -1;
@@ -9415,6 +9542,7 @@ void *FastllmCudaQwen4CreatePinnedPle(
     ctx->headsPerNgram = headsPerNgram;
     ctx->ngramHeadDim = ngramHeadDim;
     ctx->eosToken = eosToken;
+    ctx->isQ8_0 = isQ8_0;
 
     std::vector<uint8_t *> devPtrs(shardCount, nullptr);
     bool ok = true;
@@ -9449,12 +9577,12 @@ void *FastllmCudaQwen4CreatePinnedPle(
             cudaMalloc(&ctx->dMultipliers, size_t(multCount) * sizeof(uint64_t)) != cudaSuccess ||
             cudaMalloc(&ctx->dHeadVocabSizes, size_t(ngramHeads) * sizeof(int64_t)) != cudaSuccess ||
             cudaMalloc(&ctx->dHeadOffsets, size_t(ngramHeads) * sizeof(int64_t)) != cudaSuccess ||
-            cudaMalloc(&ctx->dFp8Lut, 256 * sizeof(float)) != cudaSuccess ||
+            (!isQ8_0 && cudaMalloc(&ctx->dFp8Lut, 256 * sizeof(float)) != cudaSuccess) ||
             cudaMemcpy(ctx->dShardPtrs, devPtrs.data(), size_t(shardCount) * sizeof(uint8_t *), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(ctx->dMultipliers, multipliers, size_t(multCount) * sizeof(uint64_t), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(ctx->dHeadVocabSizes, headVocabSizes, size_t(ngramHeads) * sizeof(int64_t), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(ctx->dHeadOffsets, headOffsets, size_t(ngramHeads) * sizeof(int64_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(ctx->dFp8Lut, fp8Lut256, 256 * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            (!isQ8_0 && cudaMemcpy(ctx->dFp8Lut, fp8Lut256, 256 * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)) {
             cudaGetLastError();
             ok = false;
         }
@@ -9471,7 +9599,7 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
                                      void *outputDevice, int rows) {
     auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
     if (!ctx || !tokenIdsDevice || !historyDevice || !outputDevice || rows <= 0 || rows > 65535) return false;
-    if (ctx->shardsAligned16 && rows >= 32 &&
+    if (!ctx->isQ8_0 && ctx->shardsAligned16 && rows >= 32 &&
         (reinterpret_cast<uintptr_t>(outputDevice) & 15u) == 0u) {
         if (ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16) {
             Qwen4GatherPinnedPle128Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
@@ -9501,6 +9629,106 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
         static_cast<float *>(outputDevice),
         rows, ctx->rowsPerShard, ctx->shardCount,
         ctx->ngramHeads, ctx->headsPerNgram, ctx->ngramHeadDim, ctx->eosToken);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+namespace {
+__global__ __launch_bounds__(128)
+void Qwen4GatherPinnedPleIndependentKernel(
+        const int32_t * __restrict__ tokenIds,
+        const int32_t * __restrict__ history,
+        uint8_t *const * __restrict__ shardPtrs,
+        const uint64_t * __restrict__ multipliers,
+        const int64_t * __restrict__ headVocabSizes,
+        const int64_t * __restrict__ headOffsets,
+        const float * __restrict__ fp8Lut,
+        float * __restrict__ output,
+        int rows, int rowsPerShard, int shardCount,
+        int ngramHeads, int headsPerNgram, int headDim) {
+    const int head = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (head >= ngramHeads || row >= rows) return;
+
+    const int shifted[3] = {tokenIds[row], history[2 * row], history[2 * row + 1]};
+    const int ngram = head / headsPerNgram + 2;
+    uint64_t mixedBits = static_cast<uint64_t>(static_cast<int64_t>(shifted[0])) * multipliers[0];
+    for (int pos = 1; pos < ngram; ++pos) {
+        mixedBits ^= static_cast<uint64_t>(static_cast<int64_t>(shifted[pos])) * multipliers[pos];
+    }
+    const int64_t mixedSigned = static_cast<int64_t>(mixedBits);
+    const int64_t vocab = headVocabSizes[head];
+    int64_t rem = mixedSigned % vocab;
+    if (rem < 0) rem += vocab;
+    const int64_t hashRow = headOffsets[head] + rem;
+
+    const int shardIdx = static_cast<int>(hashRow / rowsPerShard);
+    const int localRow = static_cast<int>(hashRow % rowsPerShard);
+    if (shardIdx < 0 || shardIdx >= shardCount || localRow < 0 || localRow >= rowsPerShard) return;
+
+    float * __restrict__ dstRow = output + (static_cast<size_t>(row) * ngramHeads + head) * headDim;
+    if (fp8Lut == nullptr) {
+        const size_t rowBytes = (static_cast<size_t>(headDim) >> 5) * 34u;
+        const uint8_t * __restrict__ srcRow = shardPtrs[shardIdx] + static_cast<size_t>(localRow) * rowBytes;
+        if (headDim <= 256 && (reinterpret_cast<uintptr_t>(srcRow) & 1u) == 0u) {
+            __shared__ uint16_t sRow[136]; // up to 272 bytes (headDim <= 256 -> 8 * 34 = 272B)
+            const int nHalf = static_cast<int>(rowBytes >> 1);
+            const uint16_t * __restrict__ src16 = reinterpret_cast<const uint16_t *>(srcRow);
+            for (int i = tid; i < nHalf; i += blockDim.x) {
+                sRow[i] = src16[i];
+            }
+            __syncthreads();
+            const uint8_t *sBytes = reinterpret_cast<const uint8_t *>(sRow);
+            for (int c = tid; c < headDim; c += blockDim.x) {
+                const int blk = c >> 5;
+                const int lane = c & 31;
+                const uint16_t raw = sRow[blk * 17];
+                const float scale = __half2float(__ushort_as_half(raw));
+                const int8_t q = static_cast<int8_t>(sBytes[blk * 34 + 2 + lane]);
+                dstRow[c] = scale * static_cast<float>(q);
+            }
+        } else {
+            for (int c = tid; c < headDim; c += blockDim.x) {
+                const int blk = c >> 5;
+                const int lane = c & 31;
+                const uint8_t *blkPtr = srcRow + static_cast<size_t>(blk) * 34u;
+                float scale = 0.0f;
+                if (lane == 0) {
+                    const uint16_t raw = static_cast<uint16_t>(blkPtr[0]) | (static_cast<uint16_t>(blkPtr[1]) << 8);
+                    scale = __half2float(__ushort_as_half(raw));
+                }
+                scale = __shfl_sync(0xffffffffu, scale, 0);
+                const int8_t q = static_cast<int8_t>(blkPtr[2 + lane]);
+                dstRow[c] = scale * static_cast<float>(q);
+            }
+        }
+        return;
+    }
+    const uint8_t * __restrict__ srcRow = shardPtrs[shardIdx] + static_cast<size_t>(localRow) * headDim;
+    if (headDim == 256 && blockDim.x == 128 &&
+        ((reinterpret_cast<uintptr_t>(srcRow) & 1u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dstRow) & 7u) == 0u)) {
+        const uint16_t pair = reinterpret_cast<const uint16_t *>(srcRow)[tid];
+        reinterpret_cast<float2 *>(dstRow)[tid] = make_float2(fp8Lut[pair & 0xffu], fp8Lut[pair >> 8]);
+    } else {
+        for (int c = tid; c < headDim; c += blockDim.x) {
+            dstRow[c] = fp8Lut[srcRow[c]];
+        }
+    }
+}
+}
+
+bool FastllmCudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
+                                                void *outputDevice, int rows) {
+    auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
+    if (!ctx || !tokenIdsDevice || !historyDevice || !outputDevice || rows <= 0 || rows > 65535) return false;
+    Qwen4GatherPinnedPleIndependentKernel<<<dim3(ctx->ngramHeads, rows), 128, 0, cudaStreamPerThread>>>(
+        static_cast<const int32_t *>(tokenIdsDevice),
+        static_cast<const int32_t *>(historyDevice),
+        ctx->dShardPtrs, ctx->dMultipliers, ctx->dHeadVocabSizes, ctx->dHeadOffsets, ctx->dFp8Lut,
+        static_cast<float *>(outputDevice),
+        rows, ctx->rowsPerShard, ctx->shardCount,
+        ctx->ngramHeads, ctx->headsPerNgram, ctx->ngramHeadDim);
     return cudaGetLastError() == cudaSuccess;
 }
 #endif

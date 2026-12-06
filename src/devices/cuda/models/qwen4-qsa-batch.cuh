@@ -239,6 +239,119 @@ __global__ void Compress(Batch batch, Geometry g, QsaInvFreq freqs, const half *
     }
 }
 
+// Fused 128-thread register-cached Compress (blockIdx.x == 0) + Prepare<true> (blockIdx.x >= 1)
+// for indexDim == 128, ratio == 4: eliminates global r.tail round-trips and overlaps indexQuery prep.
+template<class Batch>
+__global__ __launch_bounds__(128)
+void CompressAndIndexQuery128(Batch batch, Geometry g, QsaInvFreq freqs,
+        const half * __restrict__ index, const float * __restrict__ indexKeyNorm,
+        const float * __restrict__ indexQueryNorm, half * __restrict__ indexQuery) {
+    const Request &r = batch.items[blockIdx.y];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int halfRot = g.rotary >> 1;
+    __shared__ float values[128];
+    __shared__ float sums[4];
+
+    if (blockIdx.x == 0) {
+        __shared__ float sPos0;
+        const int valid = r.valid ? min(r.rows, *r.valid) : r.rows;
+        const int basePos = r.meta[0];
+        const int preSlots = basePos & 3;
+        float tailReg[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            tailReg[j] = (j < preSlots) ? r.tail[uint64_t(j) * 128 + tid] : 0.0f;
+        }
+        if (tid == 0) {
+            sPos0 = (preSlots > 0) ? r.tailPositions[0] : 0.0f;
+        }
+        const float normVal = indexKeyNorm[tid];
+        uint32_t dirtyMask = 0u;
+        const int stride = (g.indexHeads + 1) * 128;
+
+        for (int token = 0; token < r.rows; ++token) {
+            const half *raw = index + uint64_t(r.start + token) * stride + g.indexHeads * 128;
+            const float rawVal = __half2float(raw[tid]);
+            if (r.capture) r.capture[uint64_t(token) * 128 + tid] = rawVal;
+            if (token >= valid) continue;
+            const int posIdx = basePos + token;
+            const int slot = posIdx & 3;
+            if (slot == 0) tailReg[0] = rawVal;
+            else if (slot == 1) tailReg[1] = rawVal;
+            else if (slot == 2) tailReg[2] = rawVal;
+            else tailReg[3] = rawVal;
+            dirtyMask |= (1u << slot);
+            if (tid == 0) {
+                const float posVal = r.positions[token];
+                r.tailPositions[slot] = posVal;
+                if (slot == 0) sPos0 = posVal;
+            }
+            if (slot != 3) continue;
+
+            const float avg = (((tailReg[0] + tailReg[1]) + tailReg[2]) + tailReg[3]) * 0.25f;
+            float sum = Sum(avg * avg);
+            if (lane == 0) sums[warp] = sum;
+            __syncthreads();
+            const float scale = rsqrtf(((sums[0] + sums[1]) + (sums[2] + sums[3])) / 128.0f + g.eps);
+            values[tid] = avg * scale * normVal;
+            __syncthreads();
+
+            const int block = posIdx >> 2;
+            if (block < r.capacity) {
+                float *dst = r.blocks + uint64_t(r.indexPages.Row(block)) * 128;
+                if (tid < halfRot) {
+                    const float angle = QsaRopeAngle(float(int(sPos0)), tid, g.rotary, g.theta, freqs);
+                    float si, co;
+                    sincosf(angle, &si, &co);
+                    const float a = values[tid], b = values[tid + halfRot];
+                    dst[tid] = a * co - b * si;
+                    dst[tid + halfRot] = a * si + b * co;
+                }
+                if (tid >= g.rotary) dst[tid] = values[tid];
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (dirtyMask & (1u << j)) {
+                r.tail[uint64_t(j) * 128 + tid] = tailReg[j];
+            }
+        }
+        return;
+    }
+
+    const int idx = blockIdx.x - 1;
+    const int h = idx % g.indexHeads;
+    const int token = idx / g.indexHeads;
+    if (token >= r.rows) return;
+    if (r.valid && token >= *r.valid) return;
+    const int row = r.start + token;
+    const half *src = index + uint64_t(row) * (g.indexHeads + 1) * 128 + h * 128;
+    const float rawVal = __half2float(src[tid]);
+    float sum = Sum(rawVal * rawVal);
+    if (lane == 0) sums[warp] = sum;
+    __syncthreads();
+    const float scale = rsqrtf(((sums[0] + sums[1]) + (sums[2] + sums[3])) / 128.0f + g.eps);
+    values[tid] = __half2float(__float2half_rn(rawVal * scale * indexQueryNorm[tid]));
+    __syncthreads();
+
+    half *dst = indexQuery + (uint64_t(row) * g.indexHeads + h) * 128;
+    if (tid < halfRot) {
+        const float pos = float(int(r.positions[token]));
+        const float angle = QsaRopeAngle(pos, tid, g.rotary, g.theta, freqs);
+        float si, co;
+        sincosf(angle, &si, &co);
+        const float a = values[tid], b = values[tid + halfRot];
+        dst[tid] = __float2half_rn(a * co - b * si);
+        dst[tid + halfRot] = __float2half_rn(a * si + b * co);
+    }
+    if (tid >= g.rotary) {
+        dst[tid] = __float2half_rn(values[tid]);
+    }
+}
+
 #include "qwen4-qsa-decode-prepare.cuh"
 
 template<class Batch>
@@ -777,8 +890,34 @@ void LaunchAttentionTC(const AttentionCase &c) {
             };
             if (c.fp8) attend(std::true_type{});
             else attend(std::false_type{});
-            MergeGateParallel<D, Chunk><<<dim3(c.g.heads * (D / 32), count), 256, 0, cudaStreamPerThread>>>(
-                c.g, partialO, partialML, c.gate, c.output, first);
+            bool launchedMerge = false;
+            if (splits <= 128 && (uintptr_t(partialO) & 15) == 0) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+                if (FastllmCudaRuntimeArch() >= 90) {
+                    cudaLaunchAttribute attr{};
+                    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                    attr.val.programmaticStreamSerializationAllowed = 1;
+                    cudaLaunchConfig_t cfg{};
+                    cfg.gridDim = dim3(c.g.heads, count);
+                    cfg.blockDim = dim3(256);
+                    cfg.dynamicSmemBytes = 0;
+                    cfg.stream = cudaStreamPerThread;
+                    cfg.attrs = &attr;
+                    cfg.numAttrs = 1;
+                    launchedMerge = (cudaLaunchKernelEx(&cfg, MergeGateVec4Kernel<D, Chunk, true>,
+                        c.g, partialO, partialML, c.gate, c.output, first) == cudaSuccess);
+                }
+#endif
+                if (!launchedMerge) {
+                    MergeGateVec4Kernel<D, Chunk, false><<<dim3(c.g.heads, count), 256, 0, cudaStreamPerThread>>>(
+                        c.g, partialO, partialML, c.gate, c.output, first);
+                    launchedMerge = true;
+                }
+            }
+            if (!launchedMerge) {
+                MergeGateParallel<D, Chunk><<<dim3(c.g.heads * (D / 32), count), 256, 0, cudaStreamPerThread>>>(
+                    c.g, partialO, partialML, c.gate, c.output, first);
+            }
             first += count;
         }
     };
@@ -797,16 +936,22 @@ bool RunAttention(void *opaque, int impl) {
     }
     if (impl == 3) {
         if (!c.allowTC) return false;
+        auto launchChunk = [&](auto dTag, auto hTag) {
+            constexpr int D = decltype(dTag)::value;
+            constexpr int H = decltype(hTag)::value;
+            if constexpr (H == 8) LaunchAttentionTC<D, H, 128>(c);
+            else LaunchAttentionTC<D, H, 64>(c);
+        };
         if (c.g.dim == 256) {
             if (groups <= 8 || (groups % 8 == 0 && groups != 16))
-                LaunchAttentionTC<256, 8, 32>(c);
+                launchChunk(std::integral_constant<int, 256>{}, std::integral_constant<int, 8>{});
             else
-                LaunchAttentionTC<256, 16, 32>(c);
+                launchChunk(std::integral_constant<int, 256>{}, std::integral_constant<int, 16>{});
         } else {
             if (groups <= 8 || (groups % 8 == 0 && groups != 16))
-                LaunchAttentionTC<128, 8, 32>(c);
+                launchChunk(std::integral_constant<int, 128>{}, std::integral_constant<int, 8>{});
             else
-                LaunchAttentionTC<128, 16, 32>(c);
+                launchChunk(std::integral_constant<int, 128>{}, std::integral_constant<int, 16>{});
         }
         return cudaPeekAtLastError() == cudaSuccess;
     }
@@ -927,14 +1072,27 @@ static void PrepareQsaRequests(const std::vector<Batch> &batches,
         return;
     }
     const int region = FastllmCudaGraphBeginIndependentRegion();
+
     for (const auto &p : batches) {
-        Compress<<<p.count,64,0,cudaStreamPerThread>>>(p,g,invFreqs,(const half*)indexProjection.cudaData,(const float*)indexKeyNorm.cudaData);
         const int n = p.RowCount();
+        const bool useFusedCompress = g.indexDim == 128 && g.ratio == 4 &&
+            maxRequestRows >= 1 && maxRequestRows <= 16 && p.count > 0 && n <= 65535 &&
+            (1 + g.indexHeads * maxRequestRows) <= 65535;
+        if (useFusedCompress) {
+            CompressAndIndexQuery128<<<dim3(1 + g.indexHeads * maxRequestRows, p.count), 128, 0, cudaStreamPerThread>>>(
+                p, g, invFreqs, (const half*)indexProjection.cudaData,
+                (const float*)indexKeyNorm.cudaData, (const float*)indexQueryNorm.cudaData,
+                (half*)indexQuery.cudaData);
+        } else {
+            Compress<<<p.count,64,0,cudaStreamPerThread>>>(p,g,invFreqs,(const half*)indexProjection.cudaData,(const float*)indexKeyNorm.cudaData);
+        }
         for (int i = 0; i < n;) {
             const int count = std::min(65535,n-i), first = p.first+i;
-            Prepare<true><<<dim3(g.indexHeads,count),64,0,cudaStreamPerThread>>>(p,g,invFreqs,
-                nullptr,nullptr,nullptr,(const half*)indexProjection.cudaData,nullptr,nullptr,
-                (const float*)indexQueryNorm.cudaData,nullptr,(half*)indexQuery.cudaData,first);
+            if (!useFusedCompress) {
+                Prepare<true><<<dim3(g.indexHeads,count),64,0,cudaStreamPerThread>>>(p,g,invFreqs,
+                    nullptr,nullptr,nullptr,(const half*)indexProjection.cudaData,nullptr,nullptr,
+                    (const float*)indexQueryNorm.cudaData,nullptr,(half*)indexQuery.cudaData,first);
+            }
             bool launchedMulti = false;
             if constexpr (std::is_same_v<Batch, Requests> || std::is_same_v<Batch, IndirectRequests>) {
                 const int gridX = (capacity + 31) / 32;

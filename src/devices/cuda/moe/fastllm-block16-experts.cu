@@ -210,35 +210,47 @@ __device__ __forceinline__ unsigned scaleAt(uint2 scales, int panel, bool upper)
 __device__ __forceinline__ float normalScale(unsigned encoded) {
     return __half2float(__ushort_as_half(encoded << 7)) * (1.f / 128.f);
 }
-template <bool Eight, int Warps, int Stripes = 1>
-__global__ void project(Projection weights, Packed x, Routes r, half *output, int n, int k, int divisor,
+__device__ __forceinline__ float normalScaleUnscaled(unsigned encoded) {
+    return __half2float(__ushort_as_half(encoded << 7));
+}
+template <bool Eight, int Warps, int Stripes = 1, int DownPrefetch = 4>
+__global__ __launch_bounds__(Warps * Stripes * 32, 4)
+void project(Projection weights, Packed x, Routes r, half *output, int n, int k, int divisor,
                         bool down) {
 #if __CUDA_ARCH__ >= 1200
     const int tile = blockIdx.y;
 #if CUDART_VERSION >= 12000
     // For down projection, r.padded and r.experts[] were already finalized by prepare() two
-    // kernels ago. Prefetch this CTA's down weights and scales into L2 while quantize() runs!
-    if (down && tile * 8 < *r.padded) {
-        const int expert = r.experts[tile];
-        const int lane = threadIdx.x & 31;
-        const int warp = (threadIdx.x >> 5) % Warps;
-        const int stripeInBlock = threadIdx.x / (32 * Warps);
-        const int stripe = blockIdx.x * Stripes + stripeInBlock;
-        const auto *wBytes = reinterpret_cast<const uint8_t *>(weights.weights + size_t(expert) * n * k / 8);
-        const auto *sBytes = reinterpret_cast<const uint8_t *>(weights.scales + size_t(expert) * n * k / 16);
-        for (int kg = warp; kg < k / 16; kg += Warps) {
-            const int stripeId = kg * (n / 64) + stripe;
-            if ((lane & 7) == 0) {
-                asm volatile("prefetch.global.L2 [%0];" :: "l"(wBytes + size_t(stripeId) * 512 + (lane >> 3) * 128));
-            }
-            if (lane == 0) {
-                asm volatile("prefetch.global.L2 [%0];" :: "l"(sBytes + size_t(stripeId) * 64));
+    // kernels ago. Exit empty tiles immediately before waiting on quantize() to free SM slots!
+    if (down) {
+        if (tile * 8 >= *r.padded) {
+            cudaTriggerProgrammaticLaunchCompletion();
+            return;
+        }
+        if constexpr (DownPrefetch != 0) {
+            const int expert = r.experts[tile];
+            const int lane = threadIdx.x & 31;
+            const int warp = (threadIdx.x >> 5) % Warps;
+            const int stripeInBlock = threadIdx.x / (32 * Warps);
+            const int stripe = blockIdx.x * Stripes + stripeInBlock;
+            const auto *wBytes = reinterpret_cast<const uint8_t *>(weights.weights + size_t(expert) * n * k / 8);
+            const auto *sBytes = reinterpret_cast<const uint8_t *>(weights.scales + size_t(expert) * n * k / 16);
+            const int kGroups = k / 16;
+            const int pfLimit = (DownPrefetch < 0) ? kGroups : min(kGroups, warp + DownPrefetch * Warps);
+            for (int kg = warp; kg < pfLimit; kg += Warps) {
+                const int stripeId = kg * (n / 64) + stripe;
+                if ((lane & 7) == 0) {
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(wBytes + size_t(stripeId) * 512 + (lane >> 3) * 128));
+                }
+                if (lane == 0) {
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(sBytes + size_t(stripeId) * 64));
+                }
             }
         }
     }
     cudaGridDependencySynchronize();
 #endif
-    if (tile * 8 >= *r.padded) {
+    if (!down && tile * 8 >= *r.padded) {
 #if CUDART_VERSION >= 12000
         cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -250,22 +262,50 @@ __global__ void project(Projection weights, Packed x, Routes r, half *output, in
     const auto *weight = reinterpret_cast<const uint4 *>(weights.weights + size_t(expert) * n * k / 8);
     const auto *sf = reinterpret_cast<const uint2 *>(weights.scales + size_t(expert) * n * k / 16);
     constexpr int groupStep = Eight ? 1 : 4;
+    const int kGroups = k / 16;
+    const int nStripes = n / 64;
     float acc[4][4]{};
-    for (int kg = warp * groupStep; kg < k / 16; kg += Warps * groupStep) {
-        const int stripeId = kg * (n / 64) + stripe;
-        if constexpr (Eight) {
-            const uint4 v = weight[stripeId * 32 + lane];
-            const uint2 s = sf[stripeId * 8 + lane / 4];
-            const unsigned a = x.codes[size_t(row) * (k / 4) + kg * 4 + lane % 4];
+    if constexpr (Eight) {
+        const unsigned *aRow = x.codes + size_t(row) * (k / 4) + (lane & 3);
+        const int sfLane = lane >> 2;
+        int kg = warp;
+        if (kg < kGroups) {
+            int stripeId = kg * nStripes + stripe;
+            uint4 vCur = __ldg(weight + stripeId * 32 + lane);
+            uint2 sCur = __ldg(sf + stripeId * 8 + sfLane);
+            unsigned aCur = aRow[kg * 4];
+            for (; kg < kGroups; kg += Warps) {
+                uint4 vNext;
+                uint2 sNext;
+                unsigned aNext;
+                const int kgNext = kg + Warps;
+                if (kgNext < kGroups) {
+                    const int nextStripeId = kgNext * nStripes + stripe;
+                    vNext = __ldg(weight + nextStripeId * 32 + lane);
+                    sNext = __ldg(sf + nextStripeId * 8 + sfLane);
+                    aNext = aRow[kgNext * 4];
+                }
+                const unsigned words[4] = {vCur.x, vCur.y, vCur.z, vCur.w};
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const unsigned word = reinterpret_cast<const unsigned *>(&v)[p];
-                float dot[4];
-                mma8(dot, gatherFp8(__byte_perm(word, 0, 0x4420)), gatherFp8(__byte_perm(word, 0, 0x4431)), a);
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    acc[p][j] = fmaf(dot[j], normalScale(scaleAt(s, p, j >= 2)), acc[p][j]);
+                for (int p = 0; p < 4; ++p) {
+                    const unsigned word = words[p];
+                    float dot[4];
+                    mma8(dot, gatherFp8(__byte_perm(word, 0, 0x4420)), gatherFp8(__byte_perm(word, 0, 0x4431)), aCur);
+                    const float scLo = normalScaleUnscaled(scaleAt(sCur, p, false));
+                    const float scHi = normalScaleUnscaled(scaleAt(sCur, p, true));
+                    acc[p][0] = fmaf(dot[0], scLo, acc[p][0]);
+                    acc[p][1] = fmaf(dot[1], scLo, acc[p][1]);
+                    acc[p][2] = fmaf(dot[2], scHi, acc[p][2]);
+                    acc[p][3] = fmaf(dot[3], scHi, acc[p][3]);
+                }
+                vCur = vNext;
+                sCur = sNext;
+                aCur = aNext;
             }
+        }
+    } else for (int kg = warp * groupStep; kg < kGroups; kg += Warps * groupStep) {
+        const int stripeId = kg * nStripes + stripe;
+        if constexpr (false) {
         } else {
             // K64 has four independent K16 weight scales. Reassemble the MMA
             // registers from the same 16x64 panels used by the FP16 fallback.
@@ -320,7 +360,7 @@ __global__ void project(Projection weights, Packed x, Routes r, half *output, in
 #pragma unroll
             for (int z = 1; z < Warps; ++z)
                 sum += partial[stripeInBlock][z][lane][p][j];
-            float outer = x.row[route / divisor] * (weights.global[expert] * (1.f / 128.f));
+            float outer = x.row[route / divisor] * (weights.global[expert] * (Eight ? (1.f / 16384.f) : (1.f / 128.f)));
             if (down)
                 outer *= r.scores[route];
             output[size_t(route) * n + stripe * 64 + p * 16 + (j / 2) * 8 + lane / 4] =
@@ -330,23 +370,46 @@ __global__ void project(Projection weights, Packed x, Routes r, half *output, in
 #endif
 }
 template <class T>
-__global__ void reduce(const half *x, const T *addend, T *y, int total, int n, int top, const int *ids, int experts) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void reduce(const half * __restrict__ x, const T * __restrict__ addend, T * __restrict__ y,
+                       int total, int n, int top, const int * __restrict__ ids, int experts) {
+    const int i2 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total2 = total >> 1;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     cudaGridDependencySynchronize();
 #endif
-    if (i < total) {
-        const half *src = x + size_t(i / n) * top * n + i % n;
-        float sum = 0.f;
-        for (int s = 0; s < top; ++s)
-            if (unsigned(ids[(i / n) * top + s]) < unsigned(experts))
-                sum += __half2float(src[s * n]);
-        if (addend)
-            sum += float(addend[i]);
+    if (i2 < total2) {
+        const int n2 = n >> 1;
+        const int row = i2 / n2;
+        const int col2 = i2 - row * n2;
+        const half2 *src2 = reinterpret_cast<const half2 *>(x) + size_t(row) * top * n2 + col2;
+        const int *rowIds = ids + row * top;
+        float sum0 = 0.f, sum1 = 0.f;
+        for (int s = 0; s < top; ++s) {
+            if (unsigned(rowIds[s]) < unsigned(experts)) {
+                const float2 fv = __half22float2(src2[size_t(s) * n2]);
+                sum0 += fv.x;
+                sum1 += fv.y;
+            }
+        }
+        if (addend) {
+            if constexpr (std::is_same_v<T, float>) {
+                const float2 av = reinterpret_cast<const float2 *>(addend)[i2];
+                sum0 += av.x;
+                sum1 += av.y;
+            } else {
+                const float2 av = __half22float2(reinterpret_cast<const half2 *>(addend)[i2]);
+                sum0 += av.x;
+                sum1 += av.y;
+            }
+        }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
         cudaTriggerProgrammaticLaunchCompletion();
 #endif
-        y[i] = T(sum);
+        if constexpr (std::is_same_v<T, float>) {
+            reinterpret_cast<float2 *>(y)[i2] = make_float2(sum0, sum1);
+        } else {
+            reinterpret_cast<half2 *>(y)[i2] = __float22half2_rn(make_float2(sum0, sum1));
+        }
     } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
         cudaTriggerProgrammaticLaunchCompletion();
@@ -421,30 +484,31 @@ void execute(const Operation &op, Arithmetic arithmetic) {
     const int prepThreads = (r.expertCount >= 256 && hidden >= 256) ? 256 : 128;
     if (arithmetic == Arithmetic::W4A8) {
         launchPdl(dim3(r.rows + 1), dim3(prepThreads), prepSmem, prepare<true>, input, q, hidden, floatInput, ids, r);
-        launchPdl(dim3(2 * intermediate / 64, tiles), dim3(128), 0, project<true, 4>,
-                  gate, q, r, gateOutput, 2 * intermediate, hidden, r.top, false);
+        launchPdl(dim3(2 * intermediate / 64, tiles), dim3(128), 0, project<true, 4, 1, 0>,
+                      gate, q, r, gateOutput, 2 * intermediate, hidden, r.top, false);
         launchPdl(dim3(routes), dim3(128), quantSmem, quantize<true, true>,
                   gateOutput, q, intermediate, limit, ids, r.expertCount);
-        launchPdl(dim3(hidden / 128, tiles), dim3(128), 0, project<true, 2, 2>,
+        launchPdl(dim3(hidden / 64, tiles), dim3(128), 0, project<true, 4, 1, 4>,
                   down, q, r, gateOutput, hidden, intermediate, 1, true);
     } else {
         launchPdl(dim3(r.rows + 1), dim3(prepThreads), prepSmem, prepare<false>, input, q, hidden, floatInput, ids, r);
-        launchPdl(dim3(2 * intermediate / 64, tiles), dim3(128), 0, project<false, 4>,
+        launchPdl(dim3(2 * intermediate / 64, tiles), dim3(128), 0, project<false, 4, 1, 0>,
                   gate, q, r, gateOutput, 2 * intermediate, hidden, r.top, false);
         launchPdl(dim3(routes), dim3(128), quantSmem, quantize<false, true>,
                   gateOutput, q, intermediate, limit, ids, r.expertCount);
-        launchPdl(dim3(hidden / 64, tiles), dim3(128), 0, project<false, 4>,
+        launchPdl(dim3(hidden / 64, tiles), dim3(128), 0, project<false, 4, 1, 4>,
                   down, q, r, gateOutput, hidden, intermediate, 1, true);
     }
     if (beforeReduce)
         beforeReduce();
     const int count = r.rows * hidden;
+    const int count2 = count >> 1;
     if (floatOutput)
-        launchPdl(dim3((count + 255) / 256), dim3(256), 0, reduce<float>,
+        launchPdl(dim3((count2 + 255) / 256), dim3(256), 0, reduce<float>,
                   gateOutput, static_cast<const float *>(addend), static_cast<float *>(output),
                   count, hidden, r.top, ids, r.expertCount);
     else
-        launchPdl(dim3((count + 255) / 256), dim3(256), 0, reduce<half>,
+        launchPdl(dim3((count2 + 255) / 256), dim3(256), 0, reduce<half>,
                   gateOutput, static_cast<const half *>(addend), static_cast<half *>(output),
                   count, hidden, r.top, ids, r.expertCount);
     auto status = cudaPeekAtLastError();

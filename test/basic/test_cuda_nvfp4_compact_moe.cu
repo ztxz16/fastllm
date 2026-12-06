@@ -3,6 +3,7 @@
 #include "devices/cuda/cudadevice.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -75,6 +76,69 @@ static bool RunNative(const fastllm::Data &input, fastllm::Data &gate,
         rows.data(),routeScales.data(),positions.data(),starts.data(),counts.data(),
         batch,topk,total,maximum,hidden,inter);
 }
+#ifndef USE_ROCM
+static void CheckFloatDecode(std::vector<fastllm::Data *> &weights,
+                             const std::vector<OracleWeight> &original, int top) {
+    using namespace fastllm;
+    const int hidden = original[0].cols, inter = original[1].cols;
+    std::vector<float> x(hidden), scores(top), actual(hidden);
+    std::vector<int> ids(top);
+    for (int k = 0; k < hidden; ++k) x[k] = std::sin(float(k + 1)) * .75f;
+    for (int t = 0; t < top; ++t) scores[t] = float(t + 1) / (top + 2);
+    Data input(FLOAT32, {1, hidden}, x), index(INT32, {1, top}), score(FLOAT32, {1, top}, scores);
+    index.Allocate(false);
+    std::memset(index.cpuData, 0, index.GetBytes());
+    for (auto *d : {&input, &index, &score}) d->ToDevice(CUDA, std::vector<int>{0});
+    Data middle, output;
+    auto run = [&] {
+        Require(RunCudaPackedNvfp4Decode(input, index, score, middle, output, weights.data(), weights.size()),
+                "FP32 indexed packed decode declined");
+    };
+    run();
+    Check(cudaStreamSynchronize(cudaStreamPerThread));
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    run();
+    Check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    Check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (int step = 0; step < 2; ++step) {
+        for (int t = 0; t < top; ++t) {
+            ids[t] = (1 + 3 * t + step) % (original.size() / 2);
+            scores[t] *= .875f;
+        }
+        Check(cudaMemcpyAsync(index.cudaData, ids.data(), index.GetBytes(), cudaMemcpyHostToDevice, cudaStreamPerThread));
+        Check(cudaMemcpyAsync(score.cudaData, scores.data(), score.GetBytes(), cudaMemcpyHostToDevice, cudaStreamPerThread));
+        Check(cudaGraphLaunch(exec, cudaStreamPerThread));
+        Check(cudaStreamSynchronize(cudaStreamPerThread));
+        Check(cudaMemcpy(actual.data(), output.cudaData, output.GetBytes(), cudaMemcpyDeviceToHost));
+        std::vector<double> ref(hidden, 0.);
+        for (int t = 0; t < top; ++t) {
+            const auto &gu = original[2 * ids[t]], &down = original[2 * ids[t] + 1];
+            for (int n = 0; n < inter; ++n) {
+                double g = 0., u = 0.;
+                for (int k = 0; k < hidden; ++k) {
+                    g += x[k] * gu.Get(n, k);
+                    u += x[k] * gu.Get(n + inter, k);
+                }
+                const double mid = g * u / (1. + std::exp(-g));
+                for (int k = 0; k < hidden; ++k) ref[k] += mid * down.Get(k, n) * scores[t];
+            }
+        }
+        double error = 0., norm = 0.;
+        for (int k = 0; k < hidden; ++k) {
+            error += (actual[k] - ref[k]) * (actual[k] - ref[k]);
+            norm += ref[k] * ref[k];
+        }
+        const double relative = std::sqrt(error / norm);
+        printf("packed FP32 replay %d, relative L2 vs FP64 %.8g\n", step, relative);
+        Require(relative < 2e-5, "FP32 packed graph output differs from FP64 oracle");
+    }
+    Check(cudaGraphExecDestroy(exec));
+    Check(cudaGraphDestroy(graph));
+}
+#endif
+
 static std::vector<std::unique_ptr<fastllm::Data>> MakeExpertWeights(int hidden, int inter, std::mt19937 &rng,
         std::vector<fastllm::Data*> &canonical, std::vector<fastllm::Data*> *packed = nullptr,
         std::vector<OracleWeight> *original = nullptr, bool s884 = false) {
@@ -344,6 +408,9 @@ static void RunShape(int hidden, int inter, const std::vector<int>& batches, int
     std::vector<Data*> weights(2 * (experts + 1), nullptr), referenceWeights(weights.size(),nullptr);
     std::vector<OracleWeight> original;
     auto storage = MakeExpertWeights(hidden, inter, rng, referenceWeights, &weights, &original);
+#ifndef USE_ROCM
+    if (hidden <= 256) CheckFloatDecode(weights, original, topk);
+#endif
     for (auto type : types) {
         for (int batch : batches) {
             std::vector<float> inputValues(size_t(batch)*hidden), routeScores(size_t(batch)*topk);

@@ -5,7 +5,7 @@ constexpr int kQuantizeBlockSize = 128;
 template <mmq_q8_1_ds_layout layout, typename InputType, bool QuantizedSum = false, bool MatchQ8Projection = false>
 static __global__ void quantize_mmq_q8_1(
         const InputType *__restrict__ input, void *__restrict__ quantized,
-        int64_t cols, int64_t rows, int64_t padded_cols) {
+        int64_t cols, int64_t rows, int64_t padded_cols, int64_t row_stride = 0) {
     constexpr int values_per_scale =
         layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int values_per_sum =
@@ -17,17 +17,18 @@ static __global__ void quantize_mmq_q8_1(
         return;
     }
 
-    const int64_t row = rows * blockIdx.z + blockIdx.y;
+    const int64_t stride = row_stride > 0 ? row_stride : rows;
+    const int64_t row = stride * blockIdx.z + blockIdx.y;
     block_q8_1_mmq *output = static_cast<block_q8_1_mmq *>(quantized);
     const int64_t first_block =
         blockIdx.z * (static_cast<int64_t>(gridDim.y) * gridDim.x *
                       blockDim.x / QK8_1);
-    const int64_t block = first_block + (col / (4 * QK8_1)) * rows +
+    const int64_t block = first_block + (col / (4 * QK8_1)) * stride +
                           blockIdx.y;
     const int64_t quant_index = col % (4 * QK8_1);
 
     float4 values = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (col < cols) {
+    if (row < rows && col < cols) {
         const InputType *source = input + row * cols + col;
         values.x = mmq_io<InputType>::to_float(source[0]);
         values.y = mmq_io<InputType>::to_float(source[1]);

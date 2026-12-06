@@ -208,16 +208,17 @@ static void launch_quantize(
         ggml_type type, const InputType *input,
         block_q8_1_mmq *quantized,
         int rows, int cols, int padded_cols, cudaStream_t stream,
-        bool q5MmvqSum) {
+        bool q5MmvqSum, int row_stride = 0) {
+    const int grid_y = row_stride > rows ? row_stride : rows;
     const dim3 blocks((padded_cols + 4 * kQuantizeBlockSize - 1) /
                           (4 * kQuantizeBlockSize),
-                      rows, 1);
+                      grid_y, 1);
     const dim3 threads(kQuantizeBlockSize, 1, 1);
     switch (mmq_get_q8_1_ds_layout(type)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, InputType, false, MatchQ8Projection>
                 <<<blocks, threads, 0, stream>>>(
-                    input, quantized, cols, rows, padded_cols);
+                    input, quantized, cols, rows, padded_cols, grid_y);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             if (q5MmvqSum) {
@@ -332,6 +333,92 @@ static void launch_mmq(
     }
 }
 
+template <typename OutputType, int Warps>
+static __global__ void q6_verify_direct(const char * __restrict__ weight, const block_q8_1_mmq * __restrict__ input,
+                                        OutputType * __restrict__ output, int blocks, int channels,
+                                        int rows, int qRowStride) {
+#if defined(INT8_MMA_AVAILABLE)
+    using Fragment = mma_int_C_I16J8;
+    __shared__ int tiles[Warps][16 * MMQ_MMA_TILE_X_K_Q6_K];
+    __shared__ float red[Warps][Fragment::ne][WARP_SIZE];
+    const int lane = threadIdx.x, warp = threadIdx.z;
+    const int rowBase = blockIdx.y * 8;
+    const int stride = blocks * sizeof(block_q6_K);
+    weight += size_t(blockIdx.x) * 16 * stride;
+    float sum[Fragment::ne] = {};
+    for (int block = warp; block < blocks; block += Warps) {
+        load_tiles_q6_K<16, 1, false>(weight, tiles[warp], block, 15, stride);
+        __syncwarp();
+        float sc[Fragment::ne];
+        #pragma unroll
+        for (int j = 0; j < Fragment::ne; ++j) {
+            const int offset = Fragment::get_i(j) * MMQ_MMA_TILE_X_K_Q6_K + 2 * WARP_SIZE;
+            sc[j] = __int_as_float(tiles[warp][offset]);
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float values[Fragment::ne];
+            const auto *q = reinterpret_cast<const int *>(input + (size_t(block) * 2 + h) * qRowStride + rowBase);
+            vec_dot_q6_K_q8_1_mma<8, 16, 1, false>(tiles[warp], q, values, h * WARP_SIZE);
+            #pragma unroll
+            for (int j = 0; j < Fragment::ne; ++j) {
+                sum[j] = __fmaf_rn(values[j], sc[j], sum[j]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < Fragment::ne; ++j) {
+        red[warp][j][lane] = sum[j];
+    }
+    __syncthreads();
+    if constexpr (Warps == 4 && Fragment::ne == 4) {
+        const int element = warp;
+        const int r = rowBase + Fragment::get_j(element);
+        if (r < rows) {
+            float tot = red[0][element][lane] + red[1][element][lane] +
+                        red[2][element][lane] + red[3][element][lane];
+            output[size_t(r) * channels + blockIdx.x * 16 + Fragment::get_i(element)] =
+                mmq_io<OutputType>::from_float(tot);
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < Fragment::ne / Warps; ++j) {
+            const int element = warp + j * Warps;
+            const int r = rowBase + Fragment::get_j(element);
+            if (r < rows) {
+                float tot = red[0][element][lane];
+                #pragma unroll
+                for (int w = 1; w < Warps; ++w) tot += red[w][element][lane];
+                output[size_t(r) * channels + blockIdx.x * 16 + Fragment::get_i(element)] =
+                    mmq_io<OutputType>::from_float(tot);
+            }
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool q6_verify_direct_supported(int device) {
+    static thread_local int cachedDev = -1;
+    static thread_local bool cachedOk = false;
+    if (cachedDev != device) {
+        cudaFuncAttributes attributes{};
+        const auto status = cudaFuncGetAttributes(&attributes, q6_verify_direct<half, 4>);
+        if (status != cudaSuccess) cudaGetLastError();
+        cachedOk = (status == cudaSuccess && attributes.ptxVersion >= 75);
+        cachedDev = device;
+    }
+    return cachedOk;
+}
+
+static bool q6_verify_rows(int rows) {
+    return rows >= 4 && rows <= 16 && (rows < 8 || rows % 8 == 0);
+}
+
 template <bool MatchQ8Projection = false, typename InputType, typename OutputType>
 static bool matmul_shared(
         const InputType *input, const void *const *weights, OutputType *const *outputs,
@@ -356,7 +443,11 @@ static bool matmul_shared(
         smallQ5[j] = std::is_same_v<InputType, __nv_bfloat16> &&
             std::is_same_v<OutputType, __nv_bfloat16> && type == GGML_TYPE_Q5_K &&
             rows >= 4 && rows <= kMaxMmvqRows && cols >= 1280 && widths[j] >= (rows == 4 ? 5120 : 4096);
-        const int minimum = smallQ5[j] ? 4 :
+        const bool q6DirectEligible = !MatchQ8Projection && type == GGML_TYPE_Q6_K && cc >= 1200 &&
+            q6_verify_rows(rows) &&
+            cols >= 256 && (cols % 256) == 0 && widths[j] > 0 && (widths[j] % 16) == 0 &&
+            q6_verify_direct_supported(device);
+        const int minimum = (smallQ5[j] || q6DirectEligible) ? std::min(rows, 4) :
             (cc >= 1200 ? kBlackwellMinMmqRows : kDefaultMinMmqRows);
         if (rows < minimum) return false;
         output_cols = std::max(output_cols, widths[j]);
@@ -381,8 +472,14 @@ static bool matmul_shared(
     // the packed activation payload. ggml reserves one maximum-size tile as a
     // guard region for the same reason. Its values need not be initialized:
     // they belong only to output rows masked by the checked write-back path.
+    bool allQ6Direct = (!MatchQ8Projection && cc >= 1200 && q6_verify_rows(chunk_rows) && cols >= 256 && (cols % 256) == 0 &&
+        q6_verify_direct_supported(device));
+    for (int j = 0; j < jobs && allQ6Direct; ++j) {
+        if (types[j] != GGML_TYPE_Q6_K || widths[j] <= 0 || (widths[j] % 16) != 0) allQ6Direct = false;
+    }
+    const int qRowStrideChunk = (allQ6Direct && chunk_rows < 8) ? 8 : chunk_rows;
     const size_t quantized_payload_count =
-        static_cast<size_t>(chunk_rows) * padded_cols / (4 * QK8_1);
+        static_cast<size_t>(qRowStrideChunk) * padded_cols / (4 * QK8_1);
     const size_t quantized_count = quantized_payload_count + quantized_guard_count;
     const size_t output_count = static_cast<size_t>(chunk_rows) * output_cols;
     block_q8_1_mmq *quantized = nullptr;
@@ -392,11 +489,13 @@ static bool matmul_shared(
         FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
         return false;
     }
-    if (FastllmCudaTryMalloc(reinterpret_cast<void **>(&float_output),
-                             output_count * sizeof(float)) !=
-        FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
-        FastllmCudaFree(quantized);
-        return false;
+    if (!allQ6Direct) {
+        if (FastllmCudaTryMalloc(reinterpret_cast<void **>(&float_output),
+                                 output_count * sizeof(float)) !=
+            FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+            FastllmCudaFree(quantized);
+            return false;
+        }
     }
 
     mmq_args args{};
@@ -420,14 +519,36 @@ static bool matmul_shared(
             bool already = false;
             for (int j = 0; j < first; ++j) already |= sameQuantizer(first, j);
             if (already) continue;
+            const int qStride = (allQ6Direct && count < 8) ? 8 : count;
             launch_quantize<MatchQ8Projection>(types[first], input + size_t(offset) * cols,
-                quantized, count, cols, padded_cols, stream, smallQ5[first]);
+                quantized, count, cols, padded_cols, stream, smallQ5[first], qStride);
             for (int j = first; j < jobs; ++j) if (sameQuantizer(first, j)) {
-                args.x = static_cast<const char *>(weights[j]);
-                args.ne01 = args.ne0 = widths[j];
-                args.stride01 = ggml_row_size(types[j], cols);
-                launch_mmq(types[j], context, args,
-                    outputs[j] + size_t(offset) * widths[j], stream);
+                if (!MatchQ8Projection && types[j] == GGML_TYPE_Q6_K && cc >= 1200 &&
+                    q6_verify_rows(count) && (qStride % 8) == 0 &&
+                    cols >= 256 && (cols % 256) == 0 && widths[j] > 0 && (widths[j] % 16) == 0 &&
+                    q6_verify_direct_supported(device)) {
+                    const int blocks = cols / 256;
+                    const int nTilesY = (count + 7) / 8;
+                    if (blocks > 2) {
+                        q6_verify_direct<OutputType, 4><<<dim3(widths[j] / 16, nTilesY), dim3(32, 1, 4), 0, stream>>>(
+                            static_cast<const char *>(weights[j]),
+                            static_cast<const block_q8_1_mmq *>(quantized),
+                            outputs[j] + size_t(offset) * widths[j],
+                            blocks, widths[j], count, qStride);
+                    } else {
+                        q6_verify_direct<OutputType, 2><<<dim3(widths[j] / 16, nTilesY), dim3(32, 1, 2), 0, stream>>>(
+                            static_cast<const char *>(weights[j]),
+                            static_cast<const block_q8_1_mmq *>(quantized),
+                            outputs[j] + size_t(offset) * widths[j],
+                            blocks, widths[j], count, qStride);
+                    }
+                } else {
+                    args.x = static_cast<const char *>(weights[j]);
+                    args.ne01 = args.ne0 = widths[j];
+                    args.stride01 = ggml_row_size(types[j], cols);
+                    launch_mmq(types[j], context, args,
+                        outputs[j] + size_t(offset) * widths[j], stream);
+                }
                 if constexpr (MatchQ8Projection) {
                     float *inputNorms = q8ProjectionNorms + widths[j];
                     q8_projection_norms<false><<<count, 128, 0, stream>>>(quantized, inputNorms, count, cols / QK8_1);
@@ -439,7 +560,7 @@ static bool matmul_shared(
         }
     }
 
-    FastllmCudaFree(float_output);
+    if (float_output) FastllmCudaFree(float_output);
     FastllmCudaFree(quantized);
     return true;
 }
