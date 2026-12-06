@@ -135,6 +135,7 @@ namespace fastllm {
 
     private:
         friend struct Qwen4PrefixCacheTestAccess;
+        friend struct Qwen4MtpSamplingTestAccess;
         friend struct Qwen4GGUFTestAccess;
         struct PrefixSnapshot;
         struct DecodeCudaGraphState;
@@ -204,6 +205,7 @@ namespace fastllm {
                 const Data *precomputedEmbedding = nullptr);
 
         struct ForwardState;
+        struct ForwardWorkspace;
         struct BatchedRequest;
         struct BatchGraph;
 #ifdef USE_CUDA
@@ -917,6 +919,10 @@ namespace fastllm {
             const TargetRuntimeCheckpoint &checkpoint,
             TargetVerificationCapture &capture,
             bool synchronize = true);
+#ifdef USE_CUDA
+        void VerifyNativeMtpLogits(const std::vector<ForwardWorkspace*> &lanes, Data &logits,
+                                   const std::function<void()> &submitted = {});
+#endif
         std::vector<std::vector<int>> ForwardTargetBatch(const std::vector<ForwardState*> &frames,
             const std::function<void()> &publishKv);
         std::vector<int> RunMtpDraftBatch(const std::vector<BatchedRequest*> &requests,
@@ -930,8 +936,9 @@ namespace fastllm {
             const LastTokensManager &lastTokens, std::vector<std::vector<float>*> *logits,
             int &token);
         void RunMtpEmbedding(const Data &tokenIds, Data &embeddings);
+        void GenerateMtpProposals(MtpRuntimeState &mtp, const GenerationConfig &config, const Data &hidden,
+            const std::vector<int> &tokens, const std::vector<int> &positions);
         void GenerateMtpProposalBatch(const std::vector<BatchedRequest*> &requests);
-        struct ForwardWorkspace;
         ExecutionMode executionMode = ExecutionMode::Cpu;
         void InitExecutionMode();
         void PrepareForward(ForwardWorkspace &, Qwen4PagedAppendBatch *pages = nullptr);

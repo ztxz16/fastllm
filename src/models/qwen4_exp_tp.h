@@ -35,6 +35,11 @@ namespace fastllm {
         std::vector<int> verifyTopKBaseOffsets;
 #endif
         std::atomic<bool> rankFailed{false};
+#ifdef USE_CUDA
+        void GatherLogits(int rank, const Data &shard);
+#endif
+        int BroadcastToken(int rank, int token);
+        void ShareVerification(int rank, std::vector<int> &tokens, std::vector<unsigned char> &accepted);
         bool TrySampleLogits(int rank, Data &logits,
                 const GenerationConfig &config, int cacheLength, int &token,
                 std::vector<int> *tokens = nullptr, float *topProbability = nullptr);
@@ -75,6 +80,11 @@ namespace fastllm {
         PersistentWorkerGroup workers;
 
         void RunRanks(const std::function<void(int)> &run, bool syncStreams = true);
+        struct MtpOutput {
+            int pendingToken = -1;
+            bool hasProposals = false;
+        };
+        MtpOutput ReadMtpOutput(const Data *key, bool consumePending);
         void ReleaseCache(const Data *key, std::unique_ptr<RequestCache> &cache);
 
         ~ThreadTpState();

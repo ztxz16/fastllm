@@ -4919,28 +4919,23 @@ namespace fastllm {
 
     bool Qwen4ExpModel::MtpSupportsGenerationConfig(
             const GenerationConfig &generationConfig) const {
+        const bool greedy = generationConfig.IsSimpleGreedy();
         const bool samplingSupported =
-            !generationConfig.IsSimpleGreedy() &&
             generationConfig.top_k > 1 &&
             std::isfinite(generationConfig.temperature) &&
             generationConfig.temperature > 0.0f &&
             std::isfinite(generationConfig.top_p) &&
             generationConfig.top_p > 0.0f &&
             generationConfig.top_p <= 1.0f;
-        const bool hasDFlash = dflash != nullptr ||
-            (threadTpState && threadTpState->hasDFlash) ||
-            (threadTpOwner && threadTpOwner->hasDFlash);
+        const auto *tp = threadTpOwner ? threadTpOwner : threadTpState.get();
+        const bool hasDFlash = dflash != nullptr || (tp && tp->hasDFlash);
         const bool draftAvailable = hasDFlash
-            ? executionMode == ExecutionMode::Gpu &&
-              deviceMap.size() <= 1 && !generationConfig.tool_call_token_mask
+            ? executionMode == ExecutionMode::Gpu && deviceMap.size() <= 1
             : HasMtpWeights();
-        return draftAvailable &&
-            // TP verifies exact greedy and top-k/top-p DFlash tokens.
-            (threadTpRank < 0 ||
-             (hasDFlash && Qwen4TensorDumpDirectory() == nullptr) ||
-             (generationConfig.IsSimpleGreedy() && Qwen4TensorDumpDirectory() == nullptr)) &&
-            (generationConfig.IsSimpleGreedy() || samplingSupported) &&
-            !generationConfig.output_logits &&
+        if (tp && (Qwen4TensorDumpDirectory() || (!hasDFlash && !greedy && tp->vocabSize <= 0)))
+            return false;
+        return draftAvailable && (greedy || samplingSupported) &&
+            !generationConfig.output_logits && !generationConfig.tool_call_token_mask &&
             generationConfig.tool_call_allowed_token_ids.empty() &&
             std::fabs(generationConfig.repeat_penalty - 1.0f) <= 1.0e-6f &&
             !generationConfig.tool_call_name_constraint_enabled &&
@@ -6772,10 +6767,20 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
-    int Qwen4ExpModel::SampleMtpDraftLogits(MtpRuntimeState &state, const Data &logits,
+    int Qwen4ExpModel::SampleMtpDraftLogits(MtpRuntimeState &state, const Data &shard,
             bool deviceSampling, int sampledTokenOffset) {
-        AssertInFastLLM(threadTpRank < 0 &&
-            logits.dataDevice == DataDevice::CUDA && logits.cudaData != nullptr,
+        // Draw once from the global vocabulary. Rank zero retains the same q row
+        // and sampled ID for rejection sampling. Every shard consumes that ID.
+        if (threadTpOwner) {
+            AssertInFastLLM(!deviceSampling, "Qwen4 TP sampled drafts require a shared token.");
+            threadTpOwner->GatherLogits(threadTpRank, shard);
+            if (threadTpRank != 0) {
+                ++state.proposalCount;
+                return threadTpOwner->BroadcastToken(threadTpRank, -1);
+            }
+        }
+        const Data &logits = threadTpOwner ? threadTpOwner->gatheredLogits : shard;
+        AssertInFastLLM(logits.dataDevice == DataDevice::CUDA && logits.cudaData != nullptr,
             "Qwen4-Exp sampled MTP proposals require full CUDA logits.");
         const int device = logits.dataDeviceIds.empty()
             ? FastllmCudaGetDevice() : logits.dataDeviceIds[0];
@@ -6809,7 +6814,7 @@ namespace fastllm {
         int sampledProposalToken = -1;
         FastllmCudaCopyFromDeviceToHost(&sampledProposalToken,
             (int*)state.sampledTokenIds.cudaData + slot, sizeof(int));
-        return sampledProposalToken;
+        return threadTpOwner ? threadTpOwner->BroadcastToken(threadTpRank, sampledProposalToken) : sampledProposalToken;
     }
 
     bool Qwen4ExpModel::TryRunMtpDraftFullGraph(
@@ -7210,7 +7215,6 @@ namespace fastllm {
         std::unique_lock<std::mutex> draftGraphLock;
         bool deviceSampling = false;
         bool hybridDraftGraph = false;
-        int sampledProposalToken = -1;
 #ifdef USE_CUDA
         deviceSampling = sampleToken && sampledTokenOffset >= 0 &&
             sampledTokenIds != nullptr && sampledTokenValues != nullptr &&
@@ -7235,7 +7239,7 @@ namespace fastllm {
         const bool draftGraphEligible = ThreadTpAllTrue(
             // The full forward graph publishes logits; sampled proposals
             // still run fresh RNG and temperature handling after every replay.
-            GetFastllmEnv().cudaGraph && sampleToken && (!state.sampleProposal || fullHybridGraph) &&
+            GetFastllmEnv().cudaGraph && sampleToken && (!state.sampleProposal || fullHybridGraph || draftPolicy.tp) &&
             (draftPolicy.device || draftPolicy.tp || draftPolicy.hybrid) &&
             targetHiddenStates.dataDevice == DataDevice::CUDA &&
             targetHiddenStates.cudaData != nullptr &&
@@ -7548,10 +7552,8 @@ namespace fastllm {
             Linear(*headInput, draftLmHead, Data(), headLogits);
             ToDataType(headLogits, logits, DataType::FLOAT32);
 #ifdef USE_CUDA
-            if (state.sampleProposal) {
-                sampledProposalToken = SampleMtpDraftLogits(state, logits, deviceSampling, sampledTokenOffset);
-                return deviceSampling;
-            }
+            // Capture only the shard logits. Each replay gets a fresh global draw.
+            if (state.sampleProposal) return true;
             if (deviceSampling && logits.dataDevice == DataDevice::CUDA &&
                 logits.dataType == DataType::FLOAT32 && logits.cudaData != nullptr) {
                 int *sampledId = reinterpret_cast<int *>(
@@ -7629,7 +7631,7 @@ namespace fastllm {
                 (uint64_t)(uintptr_t)(sampledTokenValues == nullptr ? nullptr : sampledTokenValues->cudaData),
                 (uint64_t)(deviceSampling ? sampledTokenOffset + 1 : 0),
                 (uint64_t)(nextMultiHidden != nullptr),
-                (uint64_t)graphHostSampling,
+                (uint64_t)graphHostSampling, (uint64_t)state.sampleProposal,
                 (uint64_t)(useDraftSubset ? (uintptr_t)mtpDraftSubsetHead.cudaData : 0),
                 (uint64_t)projectedHidden.dataType,
                 projectedHidden.Count(0),
@@ -7837,13 +7839,16 @@ namespace fastllm {
             postAttentionReady = runPostAttention();
         }
 
+#ifdef USE_CUDA
+        if (sampleToken && state.sampleProposal)
+            return SampleMtpDraftLogits(state, logits, deviceSampling, sampledTokenOffset);
+#endif
         if (!sampleToken || (postAttentionReady && deviceSampling)) {
             // CUDA draft sampling stays chained on the request stream. The
             // host materializes the compact proposal ids only after the
             // complete autoregressive chain.
             return -1;
         }
-        if (state.sampleProposal) return sampledProposalToken;
         auto mergeDraftTop = [&](int localToken, float maximum, float probability) {
             const int offset = useDraftSubset ? mtpDraftSubsetOffset :
                 qwen4_tp::VocabRange(threadTpOwner->vocabSize,
@@ -9320,6 +9325,191 @@ namespace fastllm {
         }
     }
 
+    void Qwen4ExpModel::GenerateMtpProposals(MtpRuntimeState &mtp, const GenerationConfig &generationConfig,
+            const Data &targetHidden, const std::vector<int> &tokens, const std::vector<int> &positions) {
+        const int draftCount = Qwen4MtpDraftsPerStep();
+        // Confidence truncation currently applies to greedy proposals only;
+        // sampled proposals retain their complete rejection-sampling state.
+        const float minProbability = generationConfig.IsSimpleGreedy()
+            ? Qwen4MtpMinProbability() : 0;
+
+        auto resizeMtpCache = [](Data &cache, int length) {
+            if (cache.dims.size() < 2) {
+                return;
+            }
+            Qwen4ResizeKVCache(cache, length);
+        };
+
+        mtp.proposals.clear();
+        mtp.sampleProposal = !generationConfig.IsSimpleGreedy();
+        mtp.proposalTemperature = generationConfig.temperature;
+        mtp.proposalCount = 0;
+        std::vector<Data> hiddenStates(2);
+        int currentHidden = 0;
+        Data &sampledTokenIds = mtp.sampledTokenIds;
+        Data &sampledTokenValues = mtp.sampledTokenValues;
+        bool deviceChain = false;
+#ifdef USE_CUDA
+        Data &tokenEmbedding = this->weight[
+            languagePrefix + "embed_tokens.weight"];
+        bool chainBackend = threadTpRank < 0;
+#ifndef USE_ROCM
+        chainBackend = chainBackend ||
+            (!mtp.sampleProposal && threadTpOwner != nullptr && threadTpOwner->vocabSize > 0 &&
+             Qwen4CudaOnlyDeviceMap(this->deviceMap) &&
+             Qwen4CudaOnlyDeviceMap(this->moeDeviceMap) &&
+             Qwen4CudaOnlyDeviceMap(this->layeredMoeDeviceMap) &&
+             !this->mtpMoeWeights.empty() &&
+             !FastllmCudaUseMoeHybrid(this->mtpMoeWeights.data(), this->mtpMoeWeights.size()));
+#endif
+        if (minProbability == 0 && chainBackend && draftCount > 0 &&
+            targetHidden.dataDevice == DataDevice::CUDA &&
+            targetHidden.cudaData != nullptr &&
+            tokenEmbedding.dataDevice == DataDevice::CUDA &&
+            tokenEmbedding.cudaData != nullptr) {
+            const int device = targetHidden.dataDeviceIds.empty()
+                ? FastllmCudaGetDevice()
+                : targetHidden.dataDeviceIds[0];
+            deviceChain = device >= 0 &&
+                Qwen4PrepareDecodeGraphWorkspace(
+                    sampledTokenIds, DataType::INT32,
+                    {draftCount}, device) &&
+                Qwen4PrepareDecodeGraphWorkspace(
+                    sampledTokenValues, DataType::FLOAT32,
+                    {draftCount}, device);
+        }
+        deviceChain = ThreadTpAllTrue(deviceChain);
+#endif
+        float probability = 0;
+        const int first = RunMtpDraft(
+            mtp, targetHidden, tokens, positions,
+            &hiddenStates[currentHidden], true, nullptr,
+            deviceChain ? &sampledTokenIds : nullptr,
+            deviceChain ? &sampledTokenValues : nullptr, 0,
+            minProbability > 0 ? &probability : nullptr);
+        if (minProbability > 0 && !ThreadTpAllTrue(probability >= minProbability)) {
+            // The first draft has consumed only committed input. Keep its
+            // state, but the next ordinary target step invalidates the old
+            // verifier checkpoint even though no draft was admitted.
+            mtp.targetCheckpointPrepared = false;
+            return;
+        }
+        if (draftCount <= 1) {
+            if (first >= 0) {
+                mtp.proposals.push_back(first);
+            } else {
+#ifdef USE_CUDA
+                mtp.proposals.resize(1);
+                FastllmCudaCopyFromDeviceToHost(
+                    mtp.proposals.data(), sampledTokenIds.cudaData,
+                    sizeof(int));
+#endif
+            }
+            return;
+        }
+
+        const int committedKeyLength =
+            mtp.key.dims.size() > 1 ? mtp.key.dims[1] : 0;
+        const int committedValueLength =
+            mtp.value.dims.size() > 1 ? mtp.value.dims[1] : 0;
+        RequestRuntimeCheckpoint committedState;
+        CaptureRequestRuntimeCheckpoint(
+            mtp.attentionState,
+            {{this->block_cnt, committedKeyLength}},
+            committedState);
+        bool committedStateRestored = false;
+        auto restoreCommittedDraftState = [&]() {
+            resizeMtpCache(mtp.key, committedKeyLength);
+            resizeMtpCache(mtp.value, committedValueLength);
+            RestoreRequestRuntimeCheckpoint(
+                mtp.attentionState, committedState);
+            committedStateRestored = true;
+        };
+        auto finishHostChain = [&](int beginDraft, int previous,
+                                   int nextPosition) {
+            for (int draft = beginDraft;
+                 draft < draftCount; draft++) {
+                const int nextHidden = 1 - currentHidden;
+                const int token = RunMtpDraft(
+                    mtp, hiddenStates[currentHidden],
+                    {previous}, {nextPosition},
+                    &hiddenStates[nextHidden], true, nullptr, nullptr, nullptr, 0,
+                    minProbability > 0 ? &probability : nullptr);
+                if (minProbability > 0 && !ThreadTpAllTrue(probability >= minProbability)) break;
+                mtp.proposals.push_back(token);
+                currentHidden = nextHidden;
+                previous = token;
+                nextPosition++;
+            }
+        };
+
+        if (first >= 0) {
+            // CPU and mixed-device fallback retain the established
+            // per-token sampling behavior, while alternating hidden
+            // buffers avoids the old inter-draft D2D copies.
+            mtp.proposals.push_back(first);
+            finishHostChain(1, first, positions.back() + 1);
+        } else {
+#ifdef USE_CUDA
+            bool completedOnDevice = true;
+            int nextPosition = positions.back() + 1;
+            for (int draft = 1; draft < draftCount; draft++) {
+                Data deviceToken;
+                deviceToken.FakeFrom(
+                    sampledTokenValues,
+                    (size_t)(draft - 1) * sizeof(float));
+                deviceToken.Resize({1, 1});
+                deviceToken.dataDeviceIds =
+                    sampledTokenValues.dataDeviceIds;
+                const int nextHidden = 1 - currentHidden;
+                const int token = RunMtpDraft(
+                    mtp, hiddenStates[currentHidden],
+                    {0}, {nextPosition},
+                    &hiddenStates[nextHidden], true,
+                    &deviceToken, &sampledTokenIds,
+                    &sampledTokenValues, draft);
+                currentHidden = nextHidden;
+                nextPosition++;
+                if (token >= 0) {
+                    // A backend that cannot provide device-side greedy
+                    // output can still complete correctly without
+                    // discarding the already-computed prefix.
+                    mtp.proposals.resize(draft);
+                    FastllmCudaCopyFromDeviceToHost(
+                        mtp.proposals.data(),
+                        sampledTokenIds.cudaData,
+                        (size_t)draft * sizeof(int));
+                    mtp.proposals.push_back(token);
+                    finishHostChain(
+                        draft + 1, token, nextPosition);
+                    completedOnDevice = false;
+                    break;
+                }
+            }
+            if (completedOnDevice) {
+                // Queue the speculative-state rollback before the one
+                // synchronizing D2H.  The rollback does not depend on
+                // proposal values, and the shared CUDA stream preserves
+                // device ordering, so its host-side bookkeeping overlaps
+                // the final draft head instead of forming a serial gap.
+                restoreCommittedDraftState();
+                mtp.proposals.resize(draftCount);
+                FastllmCudaCopyFromDeviceToHost(
+                    mtp.proposals.data(),
+                    sampledTokenIds.cudaData,
+                    (size_t)draftCount * sizeof(int));
+            }
+#else
+            AssertInFastLLM(
+                false,
+                "Qwen4-Exp MTP returned a device token without CUDA.");
+#endif
+        }
+        if (!committedStateRestored) {
+            restoreCommittedDraftState();
+        }
+    }
+
     std::vector<int> Qwen4ExpModel::ForwardBatchInternal(
             int batch,
             const Data &inputIds,
@@ -9407,12 +9597,6 @@ namespace fastllm {
         if (dflash && !mtp.dflashSession) {
             mtp.dflashSession = std::make_shared<QwenDFlashSession>();
         }
-        const int draftCount = Qwen4MtpDraftsPerStep();
-        // Confidence truncation currently applies to greedy proposals only;
-        // sampled proposals retain their complete rejection-sampling state.
-        const float minProbability = generationConfig.IsSimpleGreedy()
-            ? Qwen4MtpMinProbability() : 0;
-
         auto dataToInts = [](const Data &source) {
             Data cpu;
             ToDataType(source, cpu, DataType::FLOAT32);
@@ -9424,13 +9608,6 @@ namespace fastllm {
                 result[i] = (int)(values[i] + 0.01f);
             }
             return result;
-        };
-
-        auto resizeMtpCache = [](Data &cache, int length) {
-            if (cache.dims.size() < 2) {
-                return;
-            }
-            Qwen4ResizeKVCache(cache, length);
         };
 
         auto prefixSnapshotDue = [&]() {
@@ -9446,179 +9623,6 @@ namespace fastllm {
             // collective sequence. Independent rank eviction must never let
             // only some ranks enter this branch.
             return ThreadTpAllTrue(due);
-        };
-
-        auto generateProposalChain = [&](const Data &targetHidden,
-                                         const std::vector<int> &tokens,
-                                         const std::vector<int> &positions) {
-            mtp.proposals.clear();
-            mtp.sampleProposal = !generationConfig.IsSimpleGreedy();
-            mtp.proposalTemperature = generationConfig.temperature;
-            mtp.proposalCount = 0;
-            std::vector<Data> hiddenStates(2);
-            int currentHidden = 0;
-            Data &sampledTokenIds = mtp.sampledTokenIds;
-            Data &sampledTokenValues = mtp.sampledTokenValues;
-            bool deviceChain = false;
-#ifdef USE_CUDA
-            Data &tokenEmbedding = this->weight[
-                languagePrefix + "embed_tokens.weight"];
-            bool chainBackend = threadTpRank < 0;
-#ifndef USE_ROCM
-            chainBackend = chainBackend ||
-                (threadTpOwner != nullptr && threadTpOwner->vocabSize > 0 &&
-                 Qwen4CudaOnlyDeviceMap(this->deviceMap) &&
-                 Qwen4CudaOnlyDeviceMap(this->moeDeviceMap) &&
-                 Qwen4CudaOnlyDeviceMap(this->layeredMoeDeviceMap) &&
-                 !this->mtpMoeWeights.empty() &&
-                 !FastllmCudaUseMoeHybrid(this->mtpMoeWeights.data(), this->mtpMoeWeights.size()));
-#endif
-            if (minProbability == 0 && chainBackend && draftCount > 0 &&
-                targetHidden.dataDevice == DataDevice::CUDA &&
-                targetHidden.cudaData != nullptr &&
-                tokenEmbedding.dataDevice == DataDevice::CUDA &&
-                tokenEmbedding.cudaData != nullptr) {
-                const int device = targetHidden.dataDeviceIds.empty()
-                    ? FastllmCudaGetDevice()
-                    : targetHidden.dataDeviceIds[0];
-                deviceChain = device >= 0 &&
-                    Qwen4PrepareDecodeGraphWorkspace(
-                        sampledTokenIds, DataType::INT32,
-                        {draftCount}, device) &&
-                    Qwen4PrepareDecodeGraphWorkspace(
-                        sampledTokenValues, DataType::FLOAT32,
-                        {draftCount}, device);
-            }
-            deviceChain = ThreadTpAllTrue(deviceChain);
-#endif
-            float probability = 0;
-            const int first = RunMtpDraft(
-                mtp, targetHidden, tokens, positions,
-                &hiddenStates[currentHidden], true, nullptr,
-                deviceChain ? &sampledTokenIds : nullptr,
-                deviceChain ? &sampledTokenValues : nullptr, 0,
-                minProbability > 0 ? &probability : nullptr);
-            if (minProbability > 0 && !ThreadTpAllTrue(probability >= minProbability)) {
-                // The first draft has consumed only committed input. Keep its
-                // state, but the next ordinary target step invalidates the old
-                // verifier checkpoint even though no draft was admitted.
-                mtp.targetCheckpointPrepared = false;
-                return;
-            }
-            if (draftCount <= 1) {
-                if (first >= 0) {
-                    mtp.proposals.push_back(first);
-                } else {
-#ifdef USE_CUDA
-                    mtp.proposals.resize(1);
-                    FastllmCudaCopyFromDeviceToHost(
-                        mtp.proposals.data(), sampledTokenIds.cudaData,
-                        sizeof(int));
-#endif
-                }
-                return;
-            }
-
-            const int committedKeyLength =
-                mtp.key.dims.size() > 1 ? mtp.key.dims[1] : 0;
-            const int committedValueLength =
-                mtp.value.dims.size() > 1 ? mtp.value.dims[1] : 0;
-            RequestRuntimeCheckpoint committedState;
-            CaptureRequestRuntimeCheckpoint(
-                mtp.attentionState,
-                {{this->block_cnt, committedKeyLength}},
-                committedState);
-            bool committedStateRestored = false;
-            auto restoreCommittedDraftState = [&]() {
-                resizeMtpCache(mtp.key, committedKeyLength);
-                resizeMtpCache(mtp.value, committedValueLength);
-                RestoreRequestRuntimeCheckpoint(
-                    mtp.attentionState, committedState);
-                committedStateRestored = true;
-            };
-            auto finishHostChain = [&](int beginDraft, int previous,
-                                       int nextPosition) {
-                for (int draft = beginDraft;
-                     draft < draftCount; draft++) {
-                    const int nextHidden = 1 - currentHidden;
-                    const int token = RunMtpDraft(
-                        mtp, hiddenStates[currentHidden],
-                        {previous}, {nextPosition},
-                        &hiddenStates[nextHidden], true, nullptr, nullptr, nullptr, 0,
-                        minProbability > 0 ? &probability : nullptr);
-                    if (minProbability > 0 && !ThreadTpAllTrue(probability >= minProbability)) break;
-                    mtp.proposals.push_back(token);
-                    currentHidden = nextHidden;
-                    previous = token;
-                    nextPosition++;
-                }
-            };
-
-            if (first >= 0) {
-                // CPU and mixed-device fallback retain the established
-                // per-token sampling behavior, while alternating hidden
-                // buffers avoids the old inter-draft D2D copies.
-                mtp.proposals.push_back(first);
-                finishHostChain(1, first, positions.back() + 1);
-            } else {
-#ifdef USE_CUDA
-                bool completedOnDevice = true;
-                int nextPosition = positions.back() + 1;
-                for (int draft = 1; draft < draftCount; draft++) {
-                    Data deviceToken;
-                    deviceToken.FakeFrom(
-                        sampledTokenValues,
-                        (size_t)(draft - 1) * sizeof(float));
-                    deviceToken.Resize({1, 1});
-                    deviceToken.dataDeviceIds =
-                        sampledTokenValues.dataDeviceIds;
-                    const int nextHidden = 1 - currentHidden;
-                    const int token = RunMtpDraft(
-                        mtp, hiddenStates[currentHidden],
-                        {0}, {nextPosition},
-                        &hiddenStates[nextHidden], true,
-                        &deviceToken, &sampledTokenIds,
-                        &sampledTokenValues, draft);
-                    currentHidden = nextHidden;
-                    nextPosition++;
-                    if (token >= 0) {
-                        // A backend that cannot provide device-side greedy
-                        // output can still complete correctly without
-                        // discarding the already-computed prefix.
-                        mtp.proposals.resize(draft);
-                        FastllmCudaCopyFromDeviceToHost(
-                            mtp.proposals.data(),
-                            sampledTokenIds.cudaData,
-                            (size_t)draft * sizeof(int));
-                        mtp.proposals.push_back(token);
-                        finishHostChain(
-                            draft + 1, token, nextPosition);
-                        completedOnDevice = false;
-                        break;
-                    }
-                }
-                if (completedOnDevice) {
-                    // Queue the speculative-state rollback before the one
-                    // synchronizing D2H.  The rollback does not depend on
-                    // proposal values, and the shared CUDA stream preserves
-                    // device ordering, so its host-side bookkeeping overlaps
-                    // the final draft head instead of forming a serial gap.
-                    restoreCommittedDraftState();
-                    mtp.proposals.resize(draftCount);
-                    FastllmCudaCopyFromDeviceToHost(
-                        mtp.proposals.data(),
-                        sampledTokenIds.cudaData,
-                        (size_t)draftCount * sizeof(int));
-                }
-#else
-                AssertInFastLLM(
-                    false,
-                    "Qwen4-Exp MTP returned a device token without CUDA.");
-#endif
-            }
-            if (!committedStateRestored) {
-                restoreCommittedDraftState();
-            }
         };
 
         if (threadTpRank >= 0 && GetFastllmEnv().cudaGraph &&
@@ -9687,6 +9691,8 @@ namespace fastllm {
                 prefill ? prefill->sampleOutput :
                 (generationConfig.input_token_length <= 0 ||
                  processedLength >= generationConfig.input_token_length);
+            if (finalPromptChunk && threadTpOwner && !generationConfig.IsSimpleGreedy())
+                result.back() = threadTpOwner->BroadcastToken(threadTpRank, result.back());
             std::vector<int> mtpTokens;
             std::vector<int> mtpPositions;
             Data pairedHidden;
@@ -9785,11 +9791,11 @@ namespace fastllm {
                 // Retire it after pairing, before resetting the metadata.
                 mtp.deferredTargetHidden.FreeSpace();
                 mtp.deferredTargetHidden = Data();
-                generateProposalChain(
+                GenerateMtpProposals(mtp, generationConfig,
                     finalPairedHidden, {mtpTokens.back()},
                     {mtpPositions.back()});
             } else {
-                generateProposalChain(
+                GenerateMtpProposals(mtp, generationConfig,
                     pairedHidden, mtpTokens, mtpPositions);
                 MaybeRecordPrefixSnapshot(
                     pastKeyValues, *requestState);
@@ -9889,18 +9895,8 @@ namespace fastllm {
             &mtp.targetCapture,
             false, !hasDFlashSingle, true, &candidateTokens, true);
         requestState->activeDeviceProposalTokens = nullptr;
-        if (threadTpOwner && threadTpOwner->hasDFlash) {
-            if (threadTpRank == 0) {
-                threadTpOwner->sharedVerifiedTokens = {targetTokens};
-                threadTpOwner->sharedAcceptedFlags = {verificationAccepted};
-            }
-            threadTpOwner->Barrier();
-            if (threadTpRank > 0) {
-                targetTokens = threadTpOwner->sharedVerifiedTokens[0];
-                verificationAccepted = threadTpOwner->sharedAcceptedFlags[0];
-            }
-            threadTpOwner->Barrier();
-        }
+        if (threadTpOwner && (threadTpOwner->hasDFlash || !generationConfig.IsSimpleGreedy()))
+            threadTpOwner->ShareVerification(threadTpRank, targetTokens, verificationAccepted);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (useAsyncDeviceProposal) {
             mtp.proposals.assign(asyncProposalView.hostTokens,
@@ -10049,7 +10045,7 @@ namespace fastllm {
             Split(targetHidden, 1, 0, committedInputs,
                   committedTargetHidden);
         }
-        generateProposalChain(
+        GenerateMtpProposals(mtp, generationConfig,
             committedTargetHidden, verifiedOutputs,
             std::vector<int>(candidatePositions.begin(),
                              candidatePositions.begin() + committedInputs));
@@ -11244,6 +11240,7 @@ namespace fastllm {
                 threadTpRank, logits, generationConfig,
                 qsaPreviousLength + inputIds.dims[1], tpToken,
                 allVerificationTokens)) {
+            if (asynchronousVerification) finishExperts();
             return {tpToken};
         }
         if (f.verificationPrecomputed) {
@@ -11332,12 +11329,6 @@ namespace fastllm {
                     device >= 0,
                     "Qwen4-Exp MTP rejection sampling has no CUDA device.");
                 Qwen4CudaDeviceGuard samplingDeviceGuard({device});
-                std::vector<float> temperatures(
-                    rows, std::max(generationConfig.temperature, 1.0e-6f));
-                std::vector<int> topKs(
-                    rows, std::max(1, generationConfig.top_k));
-                std::vector<float> topPs(rows, generationConfig.top_p);
-                const int candidateCount = rows - 1;
                 AssertInFastLLM(requestState->mtpState != nullptr,
                     "Qwen4-Exp MTP verification has no proposal state.");
                 MtpRuntimeState &proposal = *requestState->mtpState;
@@ -11349,46 +11340,10 @@ namespace fastllm {
                                        *allVerificationTokens, *verificationAccepted);
                     }
                 } else {
-                    AssertInFastLLM(proposal.sampleProposal &&
-                        proposal.proposalCount == candidateCount &&
-                        (int)proposal.proposals.size() == candidateCount &&
-                        proposal.proposalLogits.dims ==
-                            std::vector<int>({candidateCount, logits.dims.back()}),
-                        "Qwen4-Exp MTP verification is missing its actual proposal distribution.");
-                    for (int row = 0; row < candidateCount; row++) {
-                        AssertInFastLLM(proposal.proposals[row] == (*hostInputTokens)[row + 1],
-                            "Qwen4-Exp MTP proposal tokens are out of sync.");
-                    }
-                    for (Data *data : {&proposal.proposalLogits,
-                                      &proposal.proposalLogsumexp,
-                                      &proposal.sampledTokenIds}) {
-                        data->ToDevice(DataDevice::CUDA, std::vector<int>{device});
-                    }
-                    allVerificationTokens->assign(rows, -1);
-                    verificationAccepted->assign(candidateCount, 0);
-                    int accepted = 0;
-                    // Only a resolved verifier can be lent to the next request in this lane.
-                    auto &slot = f.mtpVerifierSlot ? *f.mtpVerifierSlot : proposal.verificationSampler;
-                    auto verifier = std::move(slot);
-                    if (!verifier) verifier.reset(FastllmCudaMtpCreateVerifier(), FastllmCudaMtpDestroyVerifier);
-                    FastllmMtpProposalView view{(const float*)proposal.proposalLogits.cudaData,
-                        (const float*)proposal.proposalLogsumexp.cudaData,
-                        (const int*)proposal.sampledTokenIds.cudaData};
-                    AssertInFastLLM(FastllmCudaMtpVerifierEnqueue(verifier.get(),
-                        (float*)logits.cudaData, &view, temperatures.data(), topKs.data(), topPs.data(),
-                        1, candidateCount, logits.dims.back(), GetFastllmEnv().cudaGraph),
-                        "Qwen4-Exp CUDA MTP sampling submission failed.");
-                    if (verificationCapture) PrepareTargetCommitPlan(pastKeyValues, *verificationCapture);
-                    // Cache maintenance is independent of these probabilities.
-                    // Submit it while sampling runs, before the host result fence.
-                    finishExperts();
-                    AssertInFastLLM(FastllmCudaMtpVerifierResolve(verifier.get(),
-                        allVerificationTokens->data(), &accepted),
-                        "Qwen4-Exp CUDA MTP rejection sampling failed.");
-                    AssertInFastLLM(accepted >= 0 && accepted <= candidateCount,
-                        "Qwen4-Exp MTP returned an invalid accepted prefix length.");
-                    slot = std::move(verifier);
-                    std::fill_n(verificationAccepted->begin(), accepted, 1);
+                    VerifyNativeMtpLogits({&f}, logits, [&] {
+                        if (verificationCapture) PrepareTargetCommitPlan(pastKeyValues, *verificationCapture);
+                        finishExperts();
+                    });
                 }
 #else
                 AssertInFastLLM(
@@ -11456,6 +11411,54 @@ namespace fastllm {
         }
         return {token};
     }
+
+#ifdef USE_CUDA
+    void Qwen4ExpModel::VerifyNativeMtpLogits(const std::vector<ForwardWorkspace*> &lanes, Data &logits,
+                                              const std::function<void()> &submitted) {
+        const int batch = int(lanes.size()), rows = lanes.front()->inputIds.dims[1], drafts = rows - 1;
+        const int vocab = logits.dims.back(), device = FastllmCudaGetDevice();
+        AssertInFastLLM(drafts > 0 && logits.Count(0) == size_t(batch) * rows * vocab,
+                        "Qwen4 native MTP target rows are out of sync.");
+        std::vector<FastllmMtpProposalView> views;
+        std::vector<float> temperatures, topPs;
+        std::vector<int> topKs;
+        for (auto *f : lanes) {
+            auto &q = *f->requestState->mtpState;
+            AssertInFastLLM(q.sampleProposal && q.proposalCount == drafts &&
+                int(q.proposals.size()) == drafts && f->hostInputTokens && int(f->hostInputTokens->size()) == rows &&
+                std::equal(q.proposals.begin(), q.proposals.end(), f->hostInputTokens->begin() + 1) &&
+                q.proposalLogits.dims == std::vector<int>({drafts, vocab}),
+                "Qwen4 native MTP verification requires the distribution and IDs of the actual draft.");
+            for (Data *data : {&q.proposalLogits, &q.proposalLogsumexp, &q.sampledTokenIds})
+                data->ToDevice(CUDA, std::vector<int>{device});
+            views.push_back({static_cast<const float*>(q.proposalLogits.cudaData),
+                             static_cast<const float*>(q.proposalLogsumexp.cudaData),
+                             static_cast<const int*>(q.sampledTokenIds.cudaData)});
+            temperatures.insert(temperatures.end(), rows, std::max(f->generationConfig.temperature, 1.0e-6f));
+            topKs.insert(topKs.end(), rows, f->generationConfig.top_k);
+            topPs.insert(topPs.end(), rows, f->generationConfig.top_p);
+        }
+        auto &first = *lanes.front();
+        auto &slot = first.mtpVerifierSlot ? *first.mtpVerifierSlot : first.requestState->mtpState->verificationSampler;
+        auto verifier = std::move(slot);
+        if (!verifier) verifier.reset(FastllmCudaMtpCreateVerifier(), FastllmCudaMtpDestroyVerifier);
+        AssertInFastLLM(FastllmCudaMtpVerifierEnqueue(verifier.get(), static_cast<float*>(logits.cudaData),
+            views.data(), temperatures.data(), topKs.data(), topPs.data(), batch, drafts, vocab, GetFastllmEnv().cudaGraph),
+            "Qwen4 native MTP sampling submission failed.");
+        if (submitted) submitted();
+        std::vector<int> ids(size_t(batch) * rows), accepted(batch);
+        AssertInFastLLM(FastllmCudaMtpVerifierResolve(verifier.get(), ids.data(), accepted.data()),
+                        "Qwen4 native MTP rejection sampling failed.");
+        slot = std::move(verifier);
+        for (int i = 0; i < batch; ++i) {
+            AssertInFastLLM(accepted[i] >= 0 && accepted[i] <= drafts, "Invalid MTP acceptance length.");
+            auto &f = *lanes[i];
+            f.allVerificationTokens->assign(ids.begin() + i * rows, ids.begin() + (i + 1) * rows);
+            f.verificationAccepted->assign(drafts, 0);
+            std::fill_n(f.verificationAccepted->begin(), accepted[i], 1);
+        }
+    }
+#endif
 
 #include "qwen4_exp_batch.inc"
 
@@ -11683,7 +11686,8 @@ namespace fastllm {
         }
         const bool hasDraft = isTp ? threadTpState->hasDFlash : bool(dflash);
         const int nativeDrafts = hasDraft ? 0 : Qwen4MtpDraftsPerStep();
-        if (nativeDrafts && !UsesNativeMtpServingGraphs()) return;
+        const auto *nativeOwner = isTp ? threadTpState->ranks.front().get() : this;
+        if (nativeDrafts && !nativeOwner->UsesNativeMtpServingGraphs()) return;
 
         constexpr int maxPrecap = 16;
         constexpr size_t minFreeBytes = 4ULL << 30;
@@ -11837,7 +11841,8 @@ namespace fastllm {
             }
             const double secs = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t0).count();
-            const char *graphName = hasDraft ? "DFlash2 verify+draft" : (nativeDrafts ? "MTP verify+draft" : "decode");
+            const char *graphName = hasDraft ? "DFlash2 verify+draft" : "decode";
+            if (nativeDrafts) graphName = isTp ? "MTP verify" : "MTP verify+draft";
             std::printf("[Fastllm] Qwen4 pre-captured %s graphs: %d/%d (bs=1..%d, rows=%d) in %.2fs.\n",
                         graphName, capturedCount, maxBs, maxBs, verifyRows, secs);
             std::fflush(stdout);
@@ -12169,11 +12174,13 @@ namespace fastllm {
         // admitted together. The GPU page grants themselves last one forward.
         auto *admission = RequestAdmissionCache();
 #ifndef USE_ROCM
-        if (hasMtp && !dflash && !threadTpState && threadTpRank < 0 && budgets.size() == 1 &&
+        const bool residentTopology = threadTpState ? !threadTpState->hybrid.hostMoe : budgets.size() == 1;
+        if (residentTopology && hasMtp && !dflash && !(threadTpState && threadTpState->hasDFlash) &&
             executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && !kvMemConfig.enabled &&
-            GetFastllmEnv().cudaGraph && GetCudaEmbedding() && !GetLowMemMode() &&
-            qwen4::SupportsNativeMtpServingGraphs(budgets.begin()->first)) {
-            admission->nativeMtpVerifiers.resize(linearSlots);
+            GetFastllmEnv().cudaGraph && GetCudaEmbedding() && !GetLowMemMode()) {
+            for (auto &target : targets) {
+                target.first->servingCache->nativeMtpVerifiers.resize(linearSlots);
+            }
         }
 #endif
         admission->requestOwners.resize(linearSlots);

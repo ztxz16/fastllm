@@ -615,6 +615,10 @@ namespace fastllm {
 #ifndef USE_CUDA
         return false;
 #else
+        // Native TP verification uses the batched target with rank-owned KV and
+        // recurrent state. Scalar calls before admission must run the ordinary layers.
+        if (threadTpOwner && !threadTpOwner->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
+            graphMode == ExecutionMode::Gpu) return false;
         const bool boundedStage = graphEndLayer >= 0;
         if (!boundedStage)
             graphEndLayer = this->block_cnt;

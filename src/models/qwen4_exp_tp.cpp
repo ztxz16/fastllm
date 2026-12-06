@@ -759,6 +759,93 @@ namespace fastllm {
         return result;
     }
 
+    Qwen4ExpModel::ThreadTpState::MtpOutput Qwen4ExpModel::ThreadTpState::ReadMtpOutput(
+            const Data *key, bool consumePending) {
+        MtpOutput output;
+        if (!hasDFlash && Qwen4MtpDraftsPerStep() == 0) return output;
+
+        // Keep the cache and all rank queues alive through a scheduler read or pop.
+        std::lock_guard<std::mutex> guard(forwardMutex);
+        const auto it = caches.find(key);
+        if (it == caches.end() || !it->second || it->second->failed) return output;
+        const auto &cache = *it->second;
+        for (size_t rank = 0; rank < ranks.size(); ++rank) {
+            const Data *localKey = rank == 0 && !cache.ownsRankZero ? key : &cache.ranks[rank].front().first;
+            auto &model = *ranks[rank];
+            std::lock_guard<std::mutex> stateGuard(model.stateMutex);
+            const auto state = model.requestStates.find(localKey);
+            if (state == model.requestStates.end() || !state->second.mtpState) {
+                if (rank == 0) return output;
+                continue;
+            }
+            auto &mtp = *state->second.mtpState;
+            if (rank == 0) {
+                output.hasProposals = !mtp.proposals.empty();
+                if (mtp.pendingOutputTokens.empty()) return output;
+                output.pendingToken = mtp.pendingOutputTokens.front();
+                if (!consumePending) return output;
+            }
+            if (!mtp.pendingOutputTokens.empty()) mtp.pendingOutputTokens.pop_front();
+        }
+        return output;
+    }
+
+    int Qwen4ExpModel::ThreadTpState::BroadcastToken(int rank, int token) {
+        if (rank == 0) votes[0] = token;
+        Barrier();
+        token = votes[0];
+        Barrier();
+        return token;
+    }
+
+    void Qwen4ExpModel::ThreadTpState::ShareVerification(int rank, std::vector<int> &tokens,
+                                                         std::vector<unsigned char> &accepted) {
+        if (rank == 0) {
+            sharedVerifiedTokens = {tokens};
+            sharedAcceptedFlags = {accepted};
+        }
+        Barrier();
+        if (rank != 0) {
+            tokens = sharedVerifiedTokens.front();
+            accepted = sharedAcceptedFlags.front();
+        }
+        Barrier();
+    }
+
+#ifdef USE_CUDA
+    void Qwen4ExpModel::ThreadTpState::GatherLogits(int rank, const Data &logits) {
+        const auto range = qwen4_tp::VocabRange(vocabSize, devices.size(), rank);
+        const int width = range.second - range.first;
+        AssertInFastLLM(width > 0 && logits.dataDevice == CUDA && logits.dataType == FLOAT32 &&
+                        logits.cudaData && !logits.dims.empty() && logits.dims.back() == width,
+                        "Qwen4 TP sampling needs contiguous vocabulary shards.");
+        const int rows = int(logits.Count(0) / width);
+        shardLogits[rank] = &logits;
+        FastllmCudaSyncCurrentThreadStream();
+        Barrier();
+        if (rank == 0) {
+            auto dims = logits.dims;
+            dims.back() = vocabSize;
+            AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(gatheredLogits, DataType::FLOAT32,
+                                                             dims, devices[0]),
+                            "Qwen4 TP could not allocate full sampling logits.");
+            for (int r = 0; r < (int)devices.size(); ++r) {
+                const auto part = qwen4_tp::VocabRange(vocabSize, devices.size(), r);
+                const size_t partWidth = size_t(part.second - part.first);
+                float *srcBase = static_cast<float *>(shardLogits[r]->cudaData);
+                float *dstBase = static_cast<float *>(gatheredLogits.cudaData);
+                for (int row = 0; row < rows; ++row) {
+                    FastllmCudaMemcpyBetweenDevices(
+                        devices[0], dstBase + size_t(row) * vocabSize + part.first, devices[r],
+                        srcBase + size_t(row) * partWidth, partWidth * sizeof(float));
+                }
+            }
+        }
+        // The copy helper completes both peer and staged transfers before return.
+        Barrier();
+    }
+#endif
+
     bool Qwen4ExpModel::ThreadTpState::TrySampleLogits(int rank, Data &logits,
                                                        const GenerationConfig &config,
                                                        int cacheLength, int &token,
@@ -840,29 +927,7 @@ namespace fastllm {
         // original full-vocabulary CUDA sampling path on rank zero. Producers
         // remain alive until all peer copies complete; forwardMutex serializes
         // use of this shared gather buffer across requests.
-        shardLogits[rank] = &logits;
-        FastllmCudaSyncCurrentThreadStream();
-        Barrier();
-        if (rank == 0) {
-            auto dims = logits.dims;
-            dims.back() = vocabSize;
-            AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(gatheredLogits, DataType::FLOAT32,
-                                                             dims, devices[0]),
-                            "Qwen4 TP could not allocate full sampling logits.");
-            for (int r = 0; r < (int)devices.size(); ++r) {
-                const auto part = qwen4_tp::VocabRange(vocabSize, devices.size(), r);
-                const size_t partWidth = size_t(part.second - part.first);
-                float *srcBase = static_cast<float *>(shardLogits[r]->cudaData);
-                float *dstBase = static_cast<float *>(gatheredLogits.cudaData);
-                for (int row = 0; row < rows; ++row) {
-                    FastllmCudaMemcpyBetweenDevices(
-                        devices[0], dstBase + size_t(row) * vocabSize + part.first, devices[r],
-                        srcBase + size_t(row) * partWidth, partWidth * sizeof(float));
-                }
-            }
-        }
-        // The copy helper completes both peer and staged transfers before return.
-        Barrier();
+        GatherLogits(rank, logits);
         if (rank != 0) {
             token = -1; // Only rank zero's sampled token is returned by the parent.
             return true;
@@ -950,34 +1015,10 @@ namespace fastllm {
             hasMultimodalInput = hasMultimodalInput ||
                                  (found != requestStates.end() && found->second.hasMultimodalInput);
         }
-        if (!hasMultimodalInput && batch == 1 && (Qwen4MtpDraftsPerStep() == 0 || tp.hasDFlash) &&
+        if (!hasMultimodalInput && batch == 1 &&
             inputIds.dims == std::vector<int>({1, 1}) && !pastKeyValues.front().first.dims.empty()) {
-            if (tp.hasDFlash && !tp.ranks.empty()) {
-                std::lock_guard<std::mutex> tpGuard(tp.forwardMutex);
-                auto it = tp.caches.find(key);
-                if (it != tp.caches.end() && it->second) {
-                    const Data *localKey = it->second->ownsRankZero ? &it->second->ranks[0].front().first : key;
-                    auto &r0 = *tp.ranks[0];
-                    std::lock_guard<std::mutex> r0Guard(r0.stateMutex);
-                    auto rf = r0.requestStates.find(localKey);
-                    if (rf != r0.requestStates.end() && rf->second.mtpState &&
-                        !rf->second.mtpState->pendingOutputTokens.empty()) {
-                        const int tok = rf->second.mtpState->pendingOutputTokens.front();
-                        rf->second.mtpState->pendingOutputTokens.pop_front();
-                        for (size_t rk = 1; rk < tp.ranks.size(); ++rk) {
-                            const Data *rkKey = &it->second->ranks[rk].front().first;
-                            auto &rm = *tp.ranks[rk];
-                            std::lock_guard<std::mutex> rkGuard(rm.stateMutex);
-                            auto rkf = rm.requestStates.find(rkKey);
-                            if (rkf != rm.requestStates.end() && rkf->second.mtpState &&
-                                !rkf->second.mtpState->pendingOutputTokens.empty()) {
-                                rkf->second.mtpState->pendingOutputTokens.pop_front();
-                            }
-                        }
-                        return {tok};
-                    }
-                }
-            }
+            const auto output = tp.ReadMtpOutput(key, true);
+            if (output.pendingToken >= 0) return {output.pendingToken};
             RequestState *state;
             {
                 std::lock_guard<std::mutex> lock(stateMutex);

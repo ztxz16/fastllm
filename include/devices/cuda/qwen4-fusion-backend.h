@@ -25,7 +25,6 @@ int HyperProjectTcMaxN();
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows,
                                bool independent = true);
 #if !defined(USE_ROCM)
-bool SupportsNativeMtpServingGraphs(int device);
 bool TryTopExperts(const Data &input, const Data &weight, int top, bool normalize,
                    float scale, Data &index, Data &score);
 bool TryPackedHyperMix(const Data &normalized, Data &down, Data &up, Data *inject, int groups,

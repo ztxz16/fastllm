@@ -34,13 +34,6 @@ bool TryTopExperts(const Data &input, const Data &weight, int top, bool normaliz
                                               score.cudaData, input.dims[0], input.dims[1], scale);
 }
 
-bool SupportsNativeMtpServingGraphs(int device) {
-    // The legacy HC projection can write FP32 results into FP16 scratch on SM75.
-    // Enable cross-request native MTP graphs on the validated backend.
-    CudaDeviceScope guard({device});
-    return FastllmCudaRuntimeArch() == 120;
-}
-
 bool SupportsBFloat16Reduction() { return FastllmCudaRuntimeArch() >= 80; }
 bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &router, Data &gateUp,
         Data &down, Data &gate, std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared) {
