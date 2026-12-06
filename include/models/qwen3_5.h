@@ -626,6 +626,7 @@ namespace fastllm {
             int batch = 0;
             int slots = 0;
             int topK = 0;
+            const void *resultsCuda = nullptr;
             const int *pinnedHost = nullptr;
             void *doneEvent = nullptr;
             std::vector<DFlashContext*> contexts;
@@ -644,6 +645,7 @@ namespace fastllm {
                 int device, Data &slotHidden, int rows, bool inGraph, bool peerActive,
                 Data &candidateTopK, const std::function<void()> &onRank0AfterHead);
         std::vector<std::vector<int> > FinishDFlashDraftBatchAsync(DFlashDraftBatchAsync &state);
+        void SetDFlashBatchPendingProposals(const DFlashDraftBatchAsync &state) const;
         bool HasMtpMoeWeights() const;
         int MtpVerifyGraphRowCapacity() const;
         bool CanUseNativeMtpVerifyGraph() const;

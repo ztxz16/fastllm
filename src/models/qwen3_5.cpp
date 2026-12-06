@@ -99,7 +99,32 @@ namespace fastllm {
         float *hostProbs = nullptr;
         bool pending = false;
         void *ready = nullptr;
+        // Non-owning view into a batched async draft graph output and pinned readback.
+        const void *extTokensCuda = nullptr;
+        const int *extHostTokens = nullptr;
+        const int *extHostIds = nullptr;
+        const float *extHostProbs = nullptr;
+        void *extReady = nullptr;
+        int extSlots = 0, extTopK = 0;
+        bool extPending = false;
+        std::vector<int> savedTokens, savedIds;
+        std::vector<float> savedProbs;
 
+        void RetainBatchResult() {
+            if (!extPending || !extTokensCuda) return;
+            if (extReady) FastllmCudaEventSynchronize(extReady);
+            const size_t candidates = size_t(extSlots) * extTopK;
+            savedTokens.assign(extHostTokens, extHostTokens + extSlots);
+            savedIds.assign(extHostIds, extHostIds + candidates);
+            savedProbs.assign(extHostProbs, extHostProbs + candidates);
+            extHostTokens = savedTokens.data();
+            extHostIds = savedIds.data();
+            extHostProbs = savedProbs.data();
+            extTokensCuda = nullptr;
+            extReady = nullptr;
+        }
+
+        Qwen35DFlashDeviceProposal() = default;
         Qwen35DFlashDeviceProposal(int device, int slots_, int k) : slots(slots_), topK(k) {
             auto init = [&](Data &data, DataType type, int count) {
                 Qwen3CudaPrepareLocalOutput(data, device);
@@ -31669,15 +31694,18 @@ namespace fastllm {
 #ifdef USE_CUDA
     static bool Qwen35TryDFlashDynamicConv(int device, const Data &source, const Data &dynamic,
             const Data &base, int side, int blockSize, int groupSize, int kernelSize,
-            Data &output, Data *residual) {
+            Data &output, Data *residual, DataType outType = BFLOAT16) {
         if (source.dataDevice != DataDevice::CUDA || dynamic.dataDevice != DataDevice::CUDA ||
-            base.dataDevice != DataDevice::CUDA || source.dataType != BFLOAT16 ||
+            base.dataDevice != DataDevice::CUDA ||
+            (source.dataType != BFLOAT16 && !(residual && source.dataType == FLOAT16)) ||
             dynamic.dataType != BFLOAT16 || base.dataType != BFLOAT16 || source.dims.empty()) return false;
         const int hidden = source.dims.back();
         if (residual && FastllmCudaDFlashDynamicConvAdd(source, dynamic, base, *residual,
                 side, blockSize, hidden, groupSize, kernelSize)) return true;
+        if (source.dataType != BFLOAT16) return false;
         Qwen3CudaPrepareLocalOutput(output, device);
-        output.dataType = BFLOAT16;
+        output.dataType = residual ? BFLOAT16 : outType;
+        output.UpdateUnitSize();
         output.Resize(source.dims);
         output.Allocate(false);
         if (!FastllmCudaDFlashDynamicConv(source, dynamic, base, output,
@@ -32356,7 +32384,8 @@ namespace fastllm {
             (voltaDenseHead || (allowDeviceProposal && !greedy));
         const bool useComputeWorkspace = useCudaEmbedding &&
             (draftEmbedWeight->dataType == DataType::BFLOAT16 ||
-             draftEmbedWeight->dataType == DataType::FLOAT16) &&
+             draftEmbedWeight->dataType == DataType::FLOAT16 ||
+             draftEmbedWeight->dataType == DataType::FLOAT32) &&
             (useComputeGraphs || dflashTpBackbonePrepared) &&
             // Sharded MLPs stay outside the local graphs. Their persistent
             // output feeds a separate convolution/residual epilogue graph.
@@ -32419,6 +32448,8 @@ namespace fastllm {
                     entry->selectedProposal.reserveBatchedScratch = voltaDenseHead;
                     entry->tpBackbone = dflashTpBackbonePrepared;
                     entry->ropeInvFreqPointer = dflashRopeInvFreq.cudaData;
+                    entry->proposal.reserveBatchedScratch = true;
+                    entry->selectedProposal.reserveBatchedScratch = true;
                     entry->layers.resize(dflashLayers);
                 }
             }
@@ -32615,16 +32646,30 @@ namespace fastllm {
                 compute->hiddenPointer = hiddenStates.cudaData;
             }
             bool computeCompatible = true;
+
+            auto isNvfp4Draft = [&](const Data &w) -> bool {
+
+                const auto it = dflashNvfp4ViewWeights.find(w.name);
+                const Data &eff = (it == dflashNvfp4ViewWeights.end()) ? w : it->second;
+                return eff.dataType == DataType::NVFP4_BLOCK_16;
+            };
             auto dynamicConvolve = [&](const Data &source,
                                        Data &dynamicProjection,
                                        Data &baseKernel,
                                        int side,
-                                       Data &output, Data *residual = nullptr) {
+                                       Data &output, Data *residual = nullptr,
+                                       DataType outType = DataType::BFLOAT16) {
                 if (Qwen35TryDFlashDynamicConv(device, source, dynamicProjection, baseKernel, side,
-                        blockSize, dflashConvGroupSize, dflashConvKernelSize, output, residual)) return;
+                        blockSize, dflashConvGroupSize, dflashConvKernelSize, output, residual, outType)) return;
                 computeCompatible = false;
+                Data bfSource;
+                const Data *srcPtr = &source;
+                if (source.dataType != DataType::BFLOAT16) {
+                    ToDataType(source, bfSource, DataType::BFLOAT16);
+                    srcPtr = &bfSource;
+                }
                 RunDFlashDynamicConvolutionFallback(
-                    source, dynamicProjection, baseKernel, side, blockSize,
+                    *srcPtr, dynamicProjection, baseKernel, side, blockSize,
                     output);
                 if (residual) AddTo(*residual, output);
             };
@@ -32647,14 +32692,15 @@ namespace fastllm {
                            weight[prefix +
                                   "attention_conv.kernel_projection.weight"],
                            *GetEmptyData(), attentionDynamic, compute ? &buffers.halfAttentionDynamic : nullptr);
-                    dynamicConvolve(
-                        normalized, attentionDynamic,
-                        weight[prefix + "attention_conv.base_kernel"], 0,
-                        attentionInput);
-
                     bool fusedQkvPrepared = false;
                     auto mergedQkvIt = weight.weight.find(
                         prefix + "self_attn.mergeqkv.weight");
+                    const DataType attnInType = (mergedQkvIt != weight.weight.end() && isNvfp4Draft(mergedQkvIt->second))
+                        ? DataType::FLOAT16 : DataType::BFLOAT16;
+                    dynamicConvolve(
+                        normalized, attentionDynamic,
+                        weight[prefix + "attention_conv.base_kernel"], 0,
+                        attentionInput, nullptr, attnInType);
                     if (mergedQkvIt != weight.weight.end()) {
                         const int qChannels = dflashHeads * dflashHeadDim;
                         const int kvChannels = dflashKvHeads * dflashHeadDim;
@@ -32746,6 +32792,9 @@ namespace fastllm {
                 Data *tailInput = &attentionHeads;
                 if (full) {
                     Qwen3CudaPrepareLocalOutput(buffers.tailInput, device);
+                    buffers.tailInput.dataType = isNvfp4Draft(weight[prefix + "self_attn.o_proj.weight"])
+                        ? DataType::FLOAT16 : DataType::BFLOAT16;
+                    buffers.tailInput.UpdateUnitSize();
                     Qwen3CudaPrepareLocalOutput(compute->attentionScratch, device);
                     FastllmCudaDFlashGraphAttention(query, key, value,
                         static_cast<const FastllmDFlashKvView *>(compute->kvViews.cudaData) + layerIndex,
@@ -32838,10 +32887,13 @@ namespace fastllm {
                     RunDFlashLinear(normalized,
                            weight[prefix + "mlp_conv.kernel_projection.weight"],
                            *GetEmptyData(), mlpDynamic, compute ? &buffers.halfMlpDynamic : nullptr);
+                    auto gateupCheckIt = weight.weight.find(prefix + "mlp.gateup_proj.weight");
+                    const bool canFp16Mlp = (devices.size() <= 1) && gateupCheckIt != weight.weight.end() &&
+                        isNvfp4Draft(gateupCheckIt->second);
                     dynamicConvolve(
                         normalized, mlpDynamic,
                         weight[prefix + "mlp_conv.base_kernel"], 0,
-                        mlpInput);
+                        mlpInput, nullptr, canFp16Mlp ? DataType::FLOAT16 : DataType::BFLOAT16);
                 };
                 auto runMlp = [&]() {
                     GraphCaptureScope capturePolicy(!generationConfig.causalServingCache);
@@ -32865,7 +32917,8 @@ namespace fastllm {
                             else
                                 RunDFlashGateupLinear(device, mlpInput, gateupIt->second, gateup);
                             ::fastllm::Qwen3CudaPrepareLocalOutput(gate, device);
-                            gate.dataType = DataType::BFLOAT16;
+                            gate.dataType = isNvfp4Draft(weight[prefix + "mlp.down_proj.weight"])
+                                ? DataType::FLOAT16 : DataType::BFLOAT16;
                             gate.UpdateUnitSize();
                             gate.Resize(
                                 {1, blockSize, dflashIntermediateSize});
@@ -33333,18 +33386,62 @@ namespace fastllm {
 #endif
     }
 
+    namespace {
+#ifdef USE_CUDA
+        struct Qwen35DFlashAsyncBatchBuf {
+            void *pinned = nullptr;
+            size_t cap = 0;
+            int dev = -1;
+            void *stream = nullptr;
+            void *startEv = nullptr;
+            void *ev = nullptr;
+            std::vector<std::weak_ptr<Qwen35DFlashDeviceProposal>> activeConsumers;
+
+            void RetainConsumers() {
+                for (auto &entry : activeConsumers) {
+                    if (auto proposal = entry.lock()) proposal->RetainBatchResult();
+                }
+                activeConsumers.clear();
+            }
+            ~Qwen35DFlashAsyncBatchBuf() {
+                if (dev >= 0) FastllmCudaSetDevice(dev);
+                RetainConsumers();
+                if (ev) FastllmCudaEventDestroy(ev);
+                if (startEv) FastllmCudaEventDestroy(startEv);
+                if (stream) FastllmCudaStreamDestroy(stream);
+                if (pinned) FastllmCudaHostFree(pinned);
+            }
+        };
+        Qwen35DFlashAsyncBatchBuf &GetThreadLocalDFlashAsyncBatchBuf() {
+            static thread_local Qwen35DFlashAsyncBatchBuf abuf;
+            return abuf;
+        }
+#endif
+    }
+
     DFlashDeviceProposalView Qwen3_5Model::GetDFlashDeviceProposalView(const DFlashContext &context) const {
         DFlashDeviceProposalView v{};
 #ifdef USE_CUDA
         if (auto *p = context.deviceProposal.get()) {
-            v.tokensCuda = p->tokens.cudaData;
-            v.hostTokens = p->hostTokens;
-            v.hostIds = p->hostIds;
-            v.hostProbs = p->hostProbs;
-            v.readyEvent = p->ready;
-            v.slots = p->slots;
-            v.topK = p->topK;
-            v.pending = p->pending;
+            if (p->extPending) {
+                v.tokensCuda = p->extTokensCuda;
+                v.hostTokens = p->extHostTokens;
+                v.hostIds = p->extHostIds;
+                v.hostProbs = p->extHostProbs;
+                v.readyEvent = p->extReady;
+                v.slots = p->extSlots;
+                v.topK = p->extTopK;
+                v.pending = true;
+            } else {
+                v.tokensCuda = p->tokens.cudaData;
+                v.hostTokens = p->hostTokens;
+                v.hostIds = p->hostIds;
+                v.hostProbs = p->hostProbs;
+                v.readyEvent = p->ready;
+                v.slots = p->slots;
+                v.topK = p->topK;
+                v.pending = p->pending;
+            }
         }
 #endif
         return v;
@@ -33352,14 +33449,31 @@ namespace fastllm {
 
     void Qwen3_5Model::ClearDFlashDeviceProposalPending(DFlashContext &context) const {
 #ifdef USE_CUDA
-        if (context.deviceProposal) context.deviceProposal->pending = false;
+        if (context.deviceProposal) {
+            context.deviceProposal->pending = false;
+            context.deviceProposal->extPending = false;
+        }
 #endif
     }
 
     void Qwen3_5Model::MaterializeDFlashDeviceProposal(DFlashContext &context, std::vector<int> &outTokens) const {
 #ifdef USE_CUDA
         auto *p = context.deviceProposal.get();
-        if (!p || !p->pending) return;
+        if (!p || (!p->pending && !p->extPending)) return;
+        if (p->extPending) {
+            if (p->extReady) FastllmCudaEventSynchronize(p->extReady);
+            const size_t candCount = size_t(p->extSlots) * p->extTopK;
+            outTokens.resize(p->extSlots);
+            context.proposalTokens.resize(p->extSlots);
+            context.proposalCandidateIds.resize(candCount);
+            context.proposalCandidateProbs.resize(candCount);
+            std::memcpy(outTokens.data(), p->extHostTokens, size_t(p->extSlots) * sizeof(int));
+            std::memcpy(context.proposalTokens.data(), p->extHostTokens, size_t(p->extSlots) * sizeof(int));
+            std::memcpy(context.proposalCandidateIds.data(), p->extHostIds, candCount * sizeof(int));
+            std::memcpy(context.proposalCandidateProbs.data(), p->extHostProbs, candCount * sizeof(float));
+            p->extPending = false;
+            return;
+        }
         if (p->ready) FastllmCudaEventSynchronize(p->ready);
         const size_t candCount = size_t(p->slots) * p->topK;
         outTokens.resize(p->slots);
@@ -33378,6 +33492,44 @@ namespace fastllm {
             FastllmCudaCopyFromDeviceToHost(context.proposalCandidateProbs.data(), p->probs.cudaData, candCount * sizeof(float));
         }
         p->pending = false;
+#endif
+    }
+
+    void Qwen3_5Model::SetDFlashBatchPendingProposals(const DFlashDraftBatchAsync &state) const {
+#ifdef USE_CUDA
+        if (!state.active || !state.resultsCuda || !state.pinnedHost || !state.doneEvent) return;
+        const int batch = state.batch;
+        const int slots = state.slots;
+        const int topK = state.topK;
+        const size_t tokenCount = size_t(batch) * slots;
+        const size_t candidatesPerRequest = size_t(slots) * topK;
+        const size_t candidateCount = size_t(batch) * candidatesPerRequest;
+        const auto *devTokensBase = static_cast<const int32_t *>(state.resultsCuda);
+        const int *hostBase = state.pinnedHost;
+        auto &abuf = GetThreadLocalDFlashAsyncBatchBuf();
+        abuf.activeConsumers.clear();
+        abuf.activeConsumers.reserve(batch);
+        for (int b = 0; b < batch; ++b) {
+            auto *ctx = state.contexts[b];
+            if (!ctx) continue;
+            if (!ctx->deviceProposal) {
+                ctx->deviceProposal = std::make_shared<Qwen35DFlashDeviceProposal>();
+            }
+            auto &p = *ctx->deviceProposal;
+            p.pending = false;
+            p.extTokensCuda = devTokensBase + size_t(b) * slots;
+            p.extHostTokens = hostBase + size_t(b) * slots;
+            const size_t offset = tokenCount + size_t(b) * candidatesPerRequest;
+            p.extHostIds = hostBase + offset;
+            p.extHostProbs = reinterpret_cast<const float *>(hostBase + offset + candidateCount);
+            p.extReady = state.doneEvent;
+            p.extSlots = slots;
+            p.extTopK = topK;
+            p.extPending = true;
+            abuf.activeConsumers.emplace_back(ctx->deviceProposal);
+        }
+#else
+        (void)state;
 #endif
     }
 
@@ -33690,14 +33842,28 @@ namespace fastllm {
             }
             return *attentionMasks[b];
         };
+
+        auto isNvfp4DraftBatch = [&](const Data &w) -> bool {
+            if (devices.size() > 1) return false;
+            const auto it = dflashNvfp4ViewWeights.find(w.name);
+            const Data &eff = (it == dflashNvfp4ViewWeights.end()) ? w : it->second;
+            return eff.dataType == DataType::NVFP4_BLOCK_16;
+        };
         auto dynamicConvolve = [&](const Data &source,
                                    Data &dynamicProjection,
                                    Data &baseKernel,
                                    int side,
-                                   Data &output, Data *residual = nullptr) {
+                                   Data &output, Data *residual = nullptr,
+                                   DataType outType = DataType::BFLOAT16) {
             if (Qwen35TryDFlashDynamicConv(device, source, dynamicProjection, baseKernel, side,
-                    blockSize, dflashConvGroupSize, dflashConvKernelSize, output, residual)) return;
-            RunDFlashDynamicConvolutionFallback(source, dynamicProjection, baseKernel, side, blockSize, output);
+                    blockSize, dflashConvGroupSize, dflashConvKernelSize, output, residual, outType)) return;
+            Data bfSource;
+            const Data *srcPtr = &source;
+            if (source.dataType != DataType::BFLOAT16) {
+                ToDataType(source, bfSource, DataType::BFLOAT16);
+                srcPtr = &bfSource;
+            }
+            RunDFlashDynamicConvolutionFallback(*srcPtr, dynamicProjection, baseKernel, side, blockSize, output);
             if (residual) AddTo(*residual, output);
         };
 
@@ -33713,15 +33879,16 @@ namespace fastllm {
                    weight[prefix +
                           "attention_conv.kernel_projection.weight"],
                    *GetEmptyData(), attentionDynamic);
-            dynamicConvolve(
-                normalized, attentionDynamic,
-                weight[prefix + "attention_conv.base_kernel"], 0,
-                attentionInput);
-
             Data query, key, value, mergedQkv;
             bool fusedQkvPrepared = false;
             auto mergedQkvIt = weight.weight.find(
                 prefix + "self_attn.mergeqkv.weight");
+            const DataType attnInType = (mergedQkvIt != weight.weight.end() && isNvfp4DraftBatch(mergedQkvIt->second))
+                ? DataType::FLOAT16 : DataType::BFLOAT16;
+            dynamicConvolve(
+                normalized, attentionDynamic,
+                weight[prefix + "attention_conv.base_kernel"], 0,
+                attentionInput, nullptr, attnInType);
             if (mergedQkvIt != weight.weight.end()) {
                 const int qChannels = dflashHeads * dflashHeadDim;
                 const int kvChannels = dflashKvHeads * dflashHeadDim;
@@ -33811,6 +33978,9 @@ namespace fastllm {
                 attentionHeads.unitSize / attentionHeads.unitSizeDiv;
             if (graph) {
                 const auto *views = reinterpret_cast<const FastllmDFlashKvView *>(graph->kvViews.cudaData);
+                attentionHeads.dataType = isNvfp4DraftBatch(weight[prefix + "self_attn.o_proj.weight"])
+                    ? DataType::FLOAT16 : DataType::BFLOAT16;
+                attentionHeads.UpdateUnitSize();
                 ::fastllm::Qwen3CudaPrepareLocalOutput(attentionScratch, device);
                 FastllmCudaDFlashGraphAttention(query, key, value, views + size_t(layerIndex)*batch,
                     attentionScratch, attentionHeads, runtimeBlockSize, dflashSlidingWindow,
@@ -33899,13 +34069,15 @@ namespace fastllm {
                    weight[prefix +
                           "mlp_conv.kernel_projection.weight"],
                    *GetEmptyData(), mlpDynamic);
-            dynamicConvolve(
-                normalized, mlpDynamic,
-                weight[prefix + "mlp_conv.base_kernel"], 0,
-                mlpInput);
             Data mlpOutput, convolvedMlp;
             auto gateupIt = weight.weight.find(
                 prefix + "mlp.gateup_proj.weight");
+            const DataType mlpInType = (gateupIt != weight.weight.end() && isNvfp4DraftBatch(gateupIt->second))
+                ? DataType::FLOAT16 : DataType::BFLOAT16;
+            dynamicConvolve(
+                normalized, mlpDynamic,
+                weight[prefix + "mlp_conv.base_kernel"], 0,
+                mlpInput, nullptr, mlpInType);
             auto downIt = weight.weight.find(
                 prefix + "mlp.down_proj.weight");
             bool pairedTpMlp = false;
@@ -33929,7 +34101,8 @@ namespace fastllm {
                             device, mlpInput, gateupIt->second, gateup);
                     }
                     ::fastllm::Qwen3CudaPrepareLocalOutput(gate, device);
-                    gate.dataType = DataType::BFLOAT16;
+                    gate.dataType = isNvfp4DraftBatch(weight[prefix + "mlp.down_proj.weight"])
+                        ? DataType::FLOAT16 : DataType::BFLOAT16;
                     gate.UpdateUnitSize();
                     gate.Resize(
                         {1, totalTokens, dflashIntermediateSize});
@@ -34194,22 +34367,8 @@ namespace fastllm {
                 if (books->batchDraftThread != std::thread::id{}) ForceDeviceSync();
                 books->batchDraftThread = caller;
             }
-            struct AsyncDraftBuf {
-                int dev = -1;
-                void *pinned = nullptr;
-                size_t cap = 0;
-                void *stream = nullptr;
-                void *startEv = nullptr;
-                void *ev = nullptr;
-                ~AsyncDraftBuf() {
-                    if (dev >= 0) FastllmCudaSetDevice(dev);
-                    if (ev) FastllmCudaEventDestroy(ev);
-                    if (startEv) FastllmCudaEventDestroy(startEv);
-                    if (stream) FastllmCudaStreamDestroy(stream);
-                    if (pinned) FastllmCudaHostFree(pinned);
-                }
-            };
-            static thread_local AsyncDraftBuf abuf;
+            auto &abuf = GetThreadLocalDFlashAsyncBatchBuf();
+            abuf.RetainConsumers();
             const auto &results = batchPacket ? batchPacket->results : graph->batchResults;
             const size_t asyncBytes = (tokenCount + 2 * candidateCount) * sizeof(int);
             if (asyncOut) {
@@ -34245,6 +34404,7 @@ namespace fastllm {
                         asyncOut->batch = batch;
                         asyncOut->slots = slots;
                         asyncOut->topK = dflashSelectorTopK;
+                        asyncOut->resultsCuda = results.cudaData;
                         asyncOut->pinnedHost = static_cast<const int *>(abuf.pinned);
                         asyncOut->doneEvent = abuf.ev;
                         asyncOut->contexts = contexts;
@@ -34285,6 +34445,7 @@ namespace fastllm {
                     asyncOut->batch = batch;
                     asyncOut->slots = slots;
                     asyncOut->topK = dflashSelectorTopK;
+                    asyncOut->resultsCuda = results.cudaData;
                     asyncOut->pinnedHost = static_cast<const int *>(abuf.pinned);
                     asyncOut->doneEvent = abuf.ev;
                     asyncOut->contexts = contexts;

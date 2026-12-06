@@ -163,7 +163,8 @@ static void LaunchGraphAttention(Params params, const FastllmDFlashKvView *cache
 
 // Merge in FlashInfer's order and retain the FP16 -> BF16 rounding boundary
 // of the O projection. The projection consumes token-major rows.
-__global__ void MergeDraftRows(const half *partials, const float *lse, __nv_bfloat16 *out,
+template <typename OutT = __nv_bfloat16>
+__global__ void MergeDraftRows(const half *partials, const float *lse, OutT *out,
         const FastllmDFlashKvView *cache, int heads, int rows, int window, int maxStates) {
     const int request = blockIdx.z;
     partials += size_t(request) * maxStates * 128;
@@ -184,9 +185,12 @@ __global__ void MergeDraftRows(const half *partials, const float *lse, __nv_bflo
         state.normalize();
         value = state.o;
     }
-    flashinfer::vec_t<__nv_bfloat16, 4> rounded;
-    for (int d = 0; d < 4; ++d)
-        rounded[d] = __float2bfloat16_rn(__half2float(__float2half_rn(value[d])));
+    flashinfer::vec_t<OutT, 4> rounded;
+    for (int d = 0; d < 4; ++d) {
+        const __nv_bfloat16 bf = __float2bfloat16_rn(__half2float(__float2half_rn(value[d])));
+        if constexpr (std::is_same_v<OutT, half>) rounded[d] = __float2half_rn(__bfloat162float(bf));
+        else rounded[d] = bf;
+    }
     rounded.store(out + (row * heads + head) * 128 + lane * 4);
 }
 #endif
@@ -212,7 +216,9 @@ void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data
         fastllm::Data &output, int activeRows, int window, float scale, int batch) {
     using namespace fastllm_dflash_attention;
     const int rows = q.dims[1] / batch, heads = q.dims[0], kvHeads = k.dims[0];
-    output.dataType = fastllm::BFLOAT16;
+    const bool outHalf = (output.dataType == fastllm::FLOAT16) && (FastllmCudaRuntimeArch() >= 75);
+    output.dataType = outHalf ? fastllm::FLOAT16 : fastllm::BFLOAT16;
+    output.UpdateUnitSize();
     output.Resize({1, batch * rows, heads * 128});
     output.Allocate(false);
     WriteProposalKv<<<dim3((rows * kvHeads * 16 + 127) / 128, batch), 128, 0, cudaStreamPerThread>>>(
@@ -252,8 +258,13 @@ void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data
     } else {
         LaunchGraphAttention<64>(params, cache, states, batch, maxSplits, kvHeads, groupedRows);
     }
-    MergeDraftRows<<<dim3(heads, rows, batch), 32, 0, cudaStreamPerThread>>>(
-        partials, lse, static_cast<__nv_bfloat16 *>(output.cudaData), cache, heads, rows, window, states);
+    if (outHalf) {
+        MergeDraftRows<half><<<dim3(heads, rows, batch), 32, 0, cudaStreamPerThread>>>(
+            partials, lse, static_cast<half *>(output.cudaData), cache, heads, rows, window, states);
+    } else {
+        MergeDraftRows<__nv_bfloat16><<<dim3(heads, rows, batch), 32, 0, cudaStreamPerThread>>>(
+            partials, lse, static_cast<__nv_bfloat16 *>(output.cudaData), cache, heads, rows, window, states);
+    }
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DFlash graph attention launch failed");
 #else
     throw std::runtime_error("DFlash graph attention requires FlashInfer");

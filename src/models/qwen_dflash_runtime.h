@@ -87,6 +87,7 @@ namespace fastllm {
                                                  const std::vector<const GenerationConfig*> &configs,
                                                  DraftBatchAsync *asyncOut = nullptr);
         std::vector<std::vector<int>> FinishDraftBatch(DraftBatchAsync &state);
+        void SetBatchPendingProposals(DraftBatchAsync &state) const;
         DFlashDeviceProposalView PendingProposal(const QwenDFlashSession &session) const;
         void ClearPendingProposal(QwenDFlashSession &session) const;
         void MaterializePendingProposal(QwenDFlashSession &session, std::vector<int> &outTokens) const;
@@ -115,6 +116,15 @@ namespace fastllm {
         std::vector<Data> features;
     };
 
+    inline void QwenDFlashRuntime::SetBatchPendingProposals(DraftBatchAsync &state) const {
+#ifdef USE_CUDA
+        SetDFlashBatchPendingProposals(state);
+        state.active = false;
+        state.contexts.clear();
+#else
+        (void)state;
+#endif
+    }
     inline DFlashDeviceProposalView QwenDFlashRuntime::PendingProposal(const QwenDFlashSession &session) const {
         return GetDFlashDeviceProposalView(session.proposal);
     }
@@ -450,7 +460,7 @@ namespace fastllm {
         const int count = int(targetInputs.size()) - 1;
         const auto pv = PendingProposal(session);
         if (pv.pending) {
-            AssertInFastLLM(count > 0 && pv.slots == count && pv.topK == dflashSelectorTopK &&
+            AssertInFastLLM(count > 0 && pv.slots >= count && pv.topK == dflashSelectorTopK &&
                 pv.hostTokens && pv.hostIds && pv.hostProbs && pv.readyEvent,
                 "DFlash pending proposal is incomplete.");
             // Both sparse and dense verification may read proposal probabilities on the host.
@@ -458,10 +468,10 @@ namespace fastllm {
             return {pv.hostTokens, pv.hostIds, pv.hostProbs};
         }
         const auto &q = session.proposal;
-        AssertInFastLLM(count > 0 && q.proposalTokens.size() == size_t(count) &&
-            std::equal(q.proposalTokens.begin(), q.proposalTokens.end(), targetInputs.begin() + 1) &&
-            q.proposalCandidateIds.size() == size_t(count) * dflashSelectorTopK &&
-            q.proposalCandidateProbs.size() == q.proposalCandidateIds.size(),
+        AssertInFastLLM(count > 0 && q.proposalTokens.size() >= size_t(count) &&
+            std::equal(q.proposalTokens.begin(), q.proposalTokens.begin() + count, targetInputs.begin() + 1) &&
+            q.proposalCandidateIds.size() >= size_t(count) * dflashSelectorTopK &&
+            q.proposalCandidateProbs.size() >= size_t(count) * dflashSelectorTopK,
             "DFlash proposal probabilities are missing.");
         return {q.proposalTokens.data(), q.proposalCandidateIds.data(), q.proposalCandidateProbs.data()};
     }
