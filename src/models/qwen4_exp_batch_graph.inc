@@ -9,6 +9,10 @@ struct Qwen4ExpModel::BatchGraph {
         Data pleConvHistoryIn, pleConvHistoryOut;
         PinnedInputStaging posUpload;
         int previous = 0, rows = 0, validRows = 0, width = 0;
+        const RequestState *pleSyncedState = nullptr;
+        const void *pleSyncedTensor = nullptr;
+        size_t pleSyncedTokenCount = 0;
+        int pleSyncedPrev1 = -2, pleSyncedPrev2 = -2;
     };
     struct Layer {
         Data input, injection, output, afterAttention, residual, readInput, readInjection, pagedQsaMeta;
@@ -37,6 +41,11 @@ struct Qwen4ExpModel::BatchGraph {
     std::vector<uint8_t> cachedQsaAllowTC;
     std::vector<uint64_t> indirectSpecFingerprint, indirectSpecScratchFp;
     size_t indirectSpecTotalBytes = 0;
+    size_t gdnSpecBaseOffset = 0, gdnSpecTotalBytes = 0;
+    std::vector<uint64_t> indirectSpecCacheKey, indirectSpecTmpKey, indirectSpecQsaSig;
+    std::vector<uint64_t> indirectGdnCacheKey, indirectGdnTmpKey;
+    std::vector<int> indirectSpecQsaCaps;
+    bool indirectSpecValid = false;
     const void *ConvSpecDevice(int layer) const {
         if (!indirectVerify || layer < 0 || layer >= int(convSpecOffsets.size()) ||
             convSpecOffsets[layer] == SIZE_MAX || !indirectSpecUpload.storage.cudaData) return nullptr;
@@ -154,7 +163,7 @@ struct Qwen4ExpModel::BatchGraph {
     static bool CanUseCandidates(const ForwardWorkspace &f);
     void PrepareCandidates(const std::vector<ForwardState*> &frames, int vocab);
     void CollectCandidates();
-    void SampleCandidates(ForwardWorkspace &f);
+    void SampleCandidates(const std::vector<ForwardState*> &frames);
     MtpDraftCudaGraphState recorder;
     HybridMoeGraph complete;
     void *residentExec = nullptr; // Borrowed from recorder until Reset().
@@ -164,7 +173,7 @@ struct Qwen4ExpModel::BatchGraph {
     bool Replay() { return residentExec ? FastllmCudaGraphLaunch(residentExec) : complete.Launch(); }
     // Candidate scores are optional. Incompatible requests sample the full
     // logits without changing captured addresses or the graph signature.
-    float candidateInvTemperature = 0.f;
+    std::vector<float> candidateInvTemperatures;
     std::vector<const void*> children;
     std::vector<void*> handles;
     std::vector<std::weak_ptr<Qwen4RuntimeTensorTransfer>> activeTransfers;
@@ -180,9 +189,12 @@ struct Qwen4ExpModel::BatchGraph {
         residentExec = nullptr;
         residentExecPart1 = nullptr;
         complete.Reset();
-        candidateInvTemperature = 0.f;
+        candidateInvTemperatures.clear();
         stagedNextInputs.clear(); nextPleKeys.clear();
+        indirectSpecValid = false;
+        indirectGdnCacheKey.clear();
         indirectSpecFingerprint.clear();
+        for (auto &req : requests) if (req) req->pleSyncedState = nullptr;
         for (void *h : handles) FastllmCudaReleaseNativeMoeFullGraph(h);
         handles.clear(); children.clear();
         recorder.Reset(device);

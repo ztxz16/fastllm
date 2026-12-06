@@ -1152,6 +1152,36 @@ namespace fastllm {
             source.cudaData == nullptr || source.multiDeviceData) {
             return false;
         }
+        if (!sharePages && destination.cudaDataBorrowed && !destination.isPagedKVCache &&
+            !destination.isFake && destination.cudaData == source.cudaData &&
+            destination.dataDevice == DataDevice::CUDA && destination.dataType == source.dataType &&
+            destination.isLinearAttention == linear && destination.isKVCache &&
+            destination.dims.size() == source.dims.size() &&
+            destination.strides.size() == source.strides.size() &&
+            destination.dataDeviceIds == source.dataDeviceIds) {
+            if (!linear) {
+                for (size_t d = 0; d < source.dims.size(); ++d) destination.dims[d] = source.dims[d];
+                for (size_t d = 0; d < source.strides.size(); ++d) destination.strides[d] = source.strides[d];
+                destination.expansionSize = source.expansionSize;
+                destination.expansionBytes = source.expansionBytes;
+                if (destination.expansionDims.size() == source.dims.size()) {
+                    const auto &srcExp = (source.expansionDims.size() == source.dims.size()) ? source.expansionDims : source.dims;
+                    for (size_t d = 0; d < source.dims.size(); ++d) destination.expansionDims[d] = srcExp[d];
+                    if (Qwen4IsPagedKV(source) && destination.expansionDims.size() > 1) {
+                        destination.expansionDims[1] = (int)source.pageIndex.size() * source.pageLen;
+                    }
+                } else {
+                    destination.expansionDims = (source.expansionDims.size() == source.dims.size()) ? source.expansionDims : source.dims;
+                    if (Qwen4IsPagedKV(source) && destination.expansionDims.size() > 1) {
+                        destination.expansionDims[1] = (int)source.pageIndex.size() * source.pageLen;
+                    }
+                }
+            }
+            destination.kvMemConfig = source.kvMemConfig;
+            destination.kvMemCache = source.kvMemCache;
+            destination.isLinearAttentionTransposed = source.isLinearAttentionTransposed;
+            return true;
+        }
         const long long cacheUid = destination.cacheUid;
         Qwen4ReleasePagedReference(destination);
         destination.FreeSpace();
@@ -5072,6 +5102,7 @@ namespace fastllm {
             bool linearUpdatesLaunched = false;
             std::vector<FastllmCudaQwen4LinearUpdate> linearUpdates;
             int committedInputs = 0;
+            int linearUpdateMode = 0;
 
             void Synchronize() {
                 if (!pending && !linearUpdatesLaunched) return;
@@ -5122,7 +5153,7 @@ namespace fastllm {
             FastllmCudaEventRecordCurrentThread(entry->verifyReady);
             entry->verifyReadyValid = true;
         }
-        void QueueLinearUpdates(int device, std::vector<FastllmCudaQwen4LinearUpdate> updates, int inputs) {
+        void QueueLinearUpdates(int device, std::vector<FastllmCudaQwen4LinearUpdate> updates, int inputs, int mode = 0) {
             Qwen4CudaDeviceGuard guard({device});
             auto &entry = devices[device];
             if (!entry) entry.reset(new Device());
@@ -5132,11 +5163,12 @@ namespace fastllm {
                 // (recorded before Draft) so they execute in parallel with Draft!
                 FastllmCudaStreamWaitEvent(entry->stream, entry->verifyReady);
                 entry->verifyReadyValid = false;
-                FastllmCudaQwen4LaunchLinearUpdates(updates, inputs, entry->stream);
+                FastllmCudaQwen4LaunchLinearUpdates(updates, inputs, entry->stream, mode);
                 entry->linearUpdatesLaunched = true;
             } else {
                 entry->linearUpdates = std::move(updates);
                 entry->committedInputs = inputs;
+                entry->linearUpdateMode = mode;
             }
         }
         void Submit(const Qwen4RuntimeTensorCopies &copies) {
@@ -5165,8 +5197,9 @@ namespace fastllm {
                 // copy follows on this stream; independent drafting proceeds
                 // on the caller's stream until serving publication joins both.
                 if (!entry->linearUpdates.empty()) {
-                    FastllmCudaQwen4LaunchLinearUpdates(entry->linearUpdates, entry->committedInputs, entry->stream);
+                    FastllmCudaQwen4LaunchLinearUpdates(entry->linearUpdates, entry->committedInputs, entry->stream, entry->linearUpdateMode);
                     entry->linearUpdates.clear();
+                    entry->linearUpdateMode = 0;
                 }
                 entry->linearUpdatesLaunched = false;
                 AssertInFastLLM(item.second.Copy(entry->stream),
@@ -5688,6 +5721,9 @@ namespace fastllm {
                 if (item.second && item.second->pending) item.second->Synchronize();
             }
         }
+        if (captureLinearRecurrent && state.deferredLinearCommitted > 0) {
+            FlushDeferredLinearCommit(state, pastKeyValues);
+        }
 #endif
         checkpoint.keyLengths.assign(this->block_cnt, 0);
         checkpoint.valueLengths.assign(this->block_cnt, 0);
@@ -5882,11 +5918,57 @@ namespace fastllm {
 #endif
     }
 
+    void Qwen4ExpModel::FlushDeferredLinearCommit(RequestState &state,
+            std::vector<std::pair<Data, Data>> &pastKeyValues) {
+#ifdef USE_CUDA
+        if (state.deferredLinearCommitted <= 0) return;
+        const int committed = state.deferredLinearCommitted;
+        const int slot = state.deferredLinearPendingSlot;
+        AssertInFastLLM(slot >= 0 && slot < 2 && state.deferredLinearUpdates[slot].size() >= size_t(block_cnt) &&
+                        pastKeyValues.size() >= size_t(block_cnt), "Qwen4 deferred recurrent state is incomplete.");
+        const int device = state.deferredLinearDevice >= 0 ? state.deferredLinearDevice : FastllmCudaGetDevice();
+        Qwen4CudaDeviceGuard guard({device});
+        std::vector<FastllmCudaQwen4LinearUpdate> prepared;
+        prepared.reserve(block_cnt);
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            if (!IsLinearAttentionLayer(layer)) continue;
+            Data &s = pastKeyValues[layer].second;
+            const Data &u = state.deferredLinearUpdates[slot][layer];
+            AssertInFastLLM(s.dataDevice == CUDA && s.cudaData && u.dataDevice == CUDA && u.cudaData &&
+                            s.dataDeviceIds == u.dataDeviceIds && (s.dataDeviceIds.empty() || s.dataDeviceIds.front() == device) &&
+                            s.dataType == FLOAT32 && u.dataType == FLOAT32 && s.dims.size() == 4 && u.dims.size() == 4 &&
+                            s.dims[2] == 128 && s.dims[3] == 128 && u.dims[0] == s.dims[0] && u.dims[1] >= committed &&
+                            u.dims[2] == s.dims[1] && u.dims[3] == 257, "Qwen4 deferred recurrent update has an invalid layout.");
+            FastllmCudaQwen4LinearUpdate item{};
+            item.recurrentCheckpoint = static_cast<const float *>(s.cudaData);
+            item.updates = static_cast<const float *>(u.cudaData);
+            item.recurrentState = static_cast<float *>(s.cudaData);
+            item.batch = s.dims[0];
+            item.heads = s.dims[1];
+            item.rows = u.dims[1];
+            prepared.push_back(item);
+        }
+        if (!prepared.empty()) {
+            FastllmCudaQwen4LaunchLinearUpdates(prepared, committed, nullptr, 2 /* recurrentOnly */);
+        }
+        state.deferredLinearCommitted = 0;
+#endif
+    }
+
     void Qwen4ExpModel::FinishTargetVerification(const Data &ids, const Data &positions,
             const std::vector<int> &tokens, int committed, std::vector<std::pair<Data, Data>> &cache,
             RequestState &state, bool synchronizeRollback) {
         auto &mtp = *state.mtpState;
         const bool allAccepted = committed == (int)tokens.size();
+#ifdef USE_CUDA
+        const bool usedDeferred = mtp.targetCapture.usedDeferredLinearCommit &&
+            !mtp.targetCapture.linearUpdates.empty() &&
+            state.deferredLinearUpdates[mtp.targetCapture.usedDeferredLinearSlot].size() == size_t(block_cnt);
+        const bool canDeferRecurrent = !synchronizeRollback && usedDeferred;
+#else
+        constexpr bool usedDeferred = false;
+        constexpr bool canDeferRecurrent = false;
+#endif
         if (!allAccepted) {
 #ifdef USE_CUDA
             if (!synchronizeRollback && (state.servingSlot != nullptr || dflash != nullptr) &&
@@ -5897,10 +5979,24 @@ namespace fastllm {
             CommitTargetVerificationPrefix(ids, positions, tokens, committed, cache, state,
                 mtp.targetCheckpoint, mtp.targetCapture, synchronizeRollback);
         }
+#ifdef USE_CUDA
+        else if (usedDeferred) {
+            state.deferredLinearPendingSlot = mtp.targetCapture.usedDeferredLinearSlot;
+            state.deferredLinearSlot = 1 - state.deferredLinearPendingSlot;
+            state.deferredLinearCommitted = committed;
+            state.deferredLinearDevice = FastllmCudaGetDevice();
+            if (!canDeferRecurrent) {
+                FlushDeferredLinearCommit(state, cache);
+                FastllmCudaSyncCurrentThreadStream();
+            }
+        }
+#endif
         // An out-of-place verifier leaves the full candidate state in the checkpoint.
         // Publish it on full acceptance before either draft algorithm starts its next round.
+        // When deferred recurrent commit is active, nextState was skipped; recurrent state
+        // commits inside the next verify graph (or via FlushDeferredLinearCommit).
         CaptureTargetRuntimeCheckpoint(cache, state, mtp.targetCheckpoint, false, false,
-            allAccepted && mtp.targetCapture.runtimeCheckpoint == &mtp.targetCheckpoint);
+            allAccepted && !usedDeferred && mtp.targetCapture.runtimeCheckpoint == &mtp.targetCheckpoint);
         mtp.targetCheckpointPrepared = true;
     }
 
@@ -6027,6 +6123,11 @@ namespace fastllm {
             this->block_cnt, nullptr);
         std::vector<bool> cudaReplayedLayers(this->block_cnt, false);
 #ifdef USE_CUDA
+        int totalLinearLayers = 0;
+        for (int layer = 0; layer < this->block_cnt; ++layer)
+            if (this->IsLinearAttentionLayer(layer)) ++totalLinearLayers;
+        const bool canDeferRecurrentCommit = !synchronize && capture.usedDeferredLinearCommit &&
+            state.deferredLinearUpdates[capture.usedDeferredLinearSlot].size() == size_t(this->block_cnt);
         auto *plan = capture.commitPlan.get();
         if (plan && plan->ready && plan->checkpoint == &checkpoint && committedInputs <= plan->rows) {
             // Prepared while target verification/sampling was in flight. No
@@ -6037,9 +6138,19 @@ namespace fastllm {
                 if (group.updates.empty()) continue;
                 Qwen4CudaDeviceGuard guard({entry.first});
                 const bool defer = !synchronize && (state.servingSlot || dflash) && checkpoint.transfer;
-                if (defer) checkpoint.transfer->QueueLinearUpdates(entry.first, group.updates, committedInputs);
-                else {
-                    FastllmCudaQwen4LaunchLinearUpdates(group.updates, committedInputs, nullptr);
+                const bool deferRecurrent = defer && canDeferRecurrentCommit &&
+                    plan->groups.size() == 1 && int(group.layers.size()) == totalLinearLayers;
+                if (defer) {
+                    checkpoint.transfer->QueueLinearUpdates(entry.first, group.updates, committedInputs,
+                        deferRecurrent ? 1 : 0);
+                    if (deferRecurrent) {
+                        state.deferredLinearPendingSlot = capture.usedDeferredLinearSlot;
+                        state.deferredLinearSlot = 1 - state.deferredLinearPendingSlot;
+                        state.deferredLinearCommitted = committedInputs;
+                        state.deferredLinearDevice = entry.first;
+                    }
+                } else {
+                    FastllmCudaQwen4LaunchLinearUpdates(group.updates, committedInputs, nullptr, 0);
                     if (synchronize || plan->groups.size() > 1) FastllmCudaSyncCurrentThreadStream();
                 }
                 for (int layer : group.layers) cudaReplayedLayers[layer] = true;
@@ -6120,9 +6231,19 @@ namespace fastllm {
                     defer = defer && item.convCheckpoint->dataDeviceIds == item.convState->dataDeviceIds &&
                         item.convCheckpoint->GetBytes() == item.convState->GetBytes();
                 }
-                if (defer) checkpoint.transfer->QueueLinearUpdates(group.first, std::move(prepared), committedInputs);
-                else {
-                    FastllmCudaQwen4LaunchLinearUpdates(prepared, committedInputs, nullptr);
+                const bool deferRecurrent = defer && canDeferRecurrentCommit &&
+                    updateGroups.size() == 1 && int(updateLayers[group.first].size()) == totalLinearLayers;
+                if (defer) {
+                    checkpoint.transfer->QueueLinearUpdates(group.first, std::move(prepared), committedInputs,
+                        deferRecurrent ? 1 : 0);
+                    if (deferRecurrent) {
+                        state.deferredLinearPendingSlot = capture.usedDeferredLinearSlot;
+                        state.deferredLinearSlot = 1 - state.deferredLinearPendingSlot;
+                        state.deferredLinearCommitted = committedInputs;
+                        state.deferredLinearDevice = group.first;
+                    }
+                } else {
+                    FastllmCudaQwen4LaunchLinearUpdates(prepared, committedInputs, nullptr, 0);
                     if (synchronize || updateGroups.size() > 1) FastllmCudaSyncCurrentThreadStream();
                 }
                 for (int layer : updateLayers[group.first]) cudaReplayedLayers[layer] = true;
@@ -8061,6 +8182,11 @@ namespace fastllm {
                 pastKeyValues, state, cachedLen, promptLength)) {
             return;
         }
+#ifdef USE_CUDA
+        if (state.deferredLinearCommitted > 0) {
+            FlushDeferredLinearCommit(state, const_cast<std::vector<std::pair<Data, Data>> &>(pastKeyValues));
+        }
+#endif
 
         {
             std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
@@ -8895,6 +9021,12 @@ namespace fastllm {
         fresh.decodeGraphsFrozen = freezeGraphs;
         fresh.servingCache = state.servingCache;
 #ifdef USE_CUDA
+        fresh.deferredLinearUpdates[0] = std::move(state.deferredLinearUpdates[0]);
+        fresh.deferredLinearUpdates[1] = std::move(state.deferredLinearUpdates[1]);
+        fresh.deferredLinearSlot = 0;
+        fresh.deferredLinearPendingSlot = 0;
+        fresh.deferredLinearCommitted = 0;
+        fresh.deferredLinearDevice = -1;
         // PLE is part of the captured backbone. Keep its owned history
         // addresses across requests, but erase both buffers before reusing
         // the slot so neither ordinary decode nor MTP sees prior tokens.
@@ -9154,7 +9286,10 @@ namespace fastllm {
             // Publish to the next scheduler worker only after the independent
             // target-state transfer and this worker's draft stream complete.
             if (transfer) transfer->Synchronize();
-            for (int device : slot.devices) { FastllmCudaSetDevice(device); FastllmCudaSyncCurrentThreadStream(); }
+            for (int device : slot.devices) {
+                FastllmCudaSetDevice(device);
+                FastllmCudaSyncCurrentThreadStream();
+            }
             slot.asyncTransfer.reset();
             slot.asyncReadyPending = false;
         }
@@ -9244,6 +9379,11 @@ namespace fastllm {
         if (!prefill && TryForwardDecodeBatch(inputIds, attentionMask, positionIds,
                 pastKeyValues, *requestState, generationConfig, lastTokens, retLogits, batchedToken))
             return {batchedToken};
+#ifdef USE_CUDA
+        if (requestState->deferredLinearCommitted > 0) {
+            FlushDeferredLinearCommit(*requestState, pastKeyValues);
+        }
+#endif
 
         if (requestState->mtpDisabled ||
             !MtpSupportsGenerationConfig(generationConfig)) {
@@ -10287,9 +10427,12 @@ namespace fastllm {
         // one-token reduction tree, that specialization replaces the last
         // five CTA barriers with the equivalent warp-shuffle tree.
         previousLinearExactBatchThreshold = FastllmCudaGetLinearExactBatchThreshold();
+        const char *exactVerifyEnv = std::getenv("FASTLLM_CUDA_DFLASH_EXACT_VERIFY");
+        const bool forceExactVerify = exactVerifyEnv != nullptr && exactVerifyEnv[0] == '1';
         const int maxExactVerifyRows = FastllmCudaRuntimeArch() == 70 ? 7 : 8;
         if (verificationCapture != nullptr && inputIds.dims[1] > 1 &&
-            inputIds.dims[1] <= maxExactVerifyRows) {
+            inputIds.dims[1] <= maxExactVerifyRows &&
+            (generationConfig.IsSimpleGreedy() || forceExactVerify)) {
             FastllmCudaSetLinearExactBatchThreshold(std::max(
                 previousLinearExactBatchThreshold,
                 inputIds.dims[1] + 1));

@@ -280,6 +280,16 @@ namespace fastllm {
             // hidden state.
             std::shared_ptr<MtpRuntimeState> mtpState;
             bool mtpDisabled = false;
+#ifdef USE_CUDA
+            // Double-buffered per-request GDN rank-one updates so the next
+            // indirect verify graph commits the previous accepted prefix in
+            // registers while writing the current round updates to the other slot.
+            std::vector<Data> deferredLinearUpdates[2];
+            int deferredLinearSlot = 0;
+            int deferredLinearPendingSlot = 0;
+            int deferredLinearCommitted = 0;
+            int deferredLinearDevice = -1;
+#endif
             std::vector<int> prefillHintTokens;
             int prefillHintChunkSize = 0;
             size_t prefillHintCursor = 0;
@@ -410,6 +420,8 @@ namespace fastllm {
             Data pleNormalized;
             Data greedyTokenIds;
             Data greedyTokenValues;
+            bool usedDeferredLinearCommit = false;
+            int usedDeferredLinearSlot = 0;
         };
 
         std::unique_ptr<QwenDFlashRuntime> dflash;
@@ -884,6 +896,8 @@ namespace fastllm {
             bool synchronize = true,
             bool captureLinearRecurrent = true,
             bool commitRecurrent = false);
+        void FlushDeferredLinearCommit(RequestState &state,
+                                       std::vector<std::pair<Data, Data>> &pastKeyValues);
         void FinishTargetVerification(const Data &ids, const Data &positions,
             const std::vector<int> &tokens, int committed,
             std::vector<std::pair<Data, Data>> &cache, RequestState &state, bool synchronizeRollback);

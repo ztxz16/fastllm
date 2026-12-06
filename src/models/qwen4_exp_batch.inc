@@ -758,6 +758,14 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             if (!ThreadTpAllTrue(graph != nullptr)) graph = nullptr;
             if (graph && !ThreadTpAllTrue(!graph->changed) && !graph->changed) graph->Reset();
         }
+        for (size_t i = 0; i < frames.size(); ++i) {
+            auto &f = *frames[i]->work;
+            const bool graphWillConsumeDeferred = graph && graph->indirectVerify && !independentDecode &&
+                i < graph->requests.size() && graph->requests[i]->attention.verification.usedDeferredLinearCommit;
+            if (!graphWillConsumeDeferred && f.requestState && f.requestState->deferredLinearCommitted > 0) {
+                FlushDeferredLinearCommit(*f.requestState, f.pastKeyValues);
+            }
+        }
         decodeEmbedding.Stage(graph, hidden[0], hcCount);
         bool independentPinnedPle = false;
         DiskEmbeddingRowReader::Ticket pendingDiskPleTicket;
@@ -783,32 +791,37 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         if (graph && pleLayer >= firstLayer && pleLayer < endLayer &&
             independentDecode && threadTpRank <= 0) {
             graph->usePinnedPle = false;
-            if (frames.size() == 1 && decodeEmbedding.weight && !pleDiskReader &&
+            if (!frames.empty() && decodeEmbedding.weight && !pleDiskReader &&
                 int64_t(ngramHeads) * ngramHeadDim == pleEmbedDim &&
                 EnsurePinnedPleContext(stageDevice)) {
-                auto &f = *frames[0]->work;
+                const int batch = int(frames.size());
                 AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(graph->pleEmbeddings, FLOAT32,
-                    {1, 1, pleEmbedDim}, stageDevice), "Qwen pinned independent PLE staging failed");
-                int p1 = f.requestState->previousToken1 < 0 ? eosToken : f.requestState->previousToken1;
-                int p2 = f.requestState->previousToken2 < 0 ? eosToken : f.requestState->previousToken2;
-                int32_t hist[2] = {p1, p2};
-                graph->pleHistoryUpload.Upload(graph->pleHistoryUpload.storage, hist, sizeof(hist));
-                int tok = -1;
-                bool hasTok = false;
-                if (f.hostInputTokens && !f.hostInputTokens->empty()) {
-                    tok = f.hostInputTokens->front();
-                    hasTok = true;
-                } else if (f.inputIds.dataDevice == CPU && f.inputIds.cpuData &&
-                           f.inputIds.dataType == FLOAT32 && !f.inputIds.dims.empty()) {
-                    tok = int(reinterpret_cast<const float *>(f.inputIds.cpuData)[0]);
-                    hasTok = true;
+                    {1, batch, pleEmbedDim}, stageDevice), "Qwen pinned independent PLE staging failed");
+                std::vector<int32_t> hists(size_t(batch) * 2);
+                for (int b = 0; b < batch; ++b) {
+                    auto &f = *frames[b]->work;
+                    int p1 = f.requestState->previousToken1 < 0 ? eosToken : f.requestState->previousToken1;
+                    int p2 = f.requestState->previousToken2 < 0 ? eosToken : f.requestState->previousToken2;
+                    hists[size_t(b) * 2] = p1;
+                    hists[size_t(b) * 2 + 1] = p2;
+                    int tok = -1;
+                    bool hasTok = false;
+                    if (f.hostInputTokens && !f.hostInputTokens->empty()) {
+                        tok = f.hostInputTokens->front();
+                        hasTok = true;
+                    } else if (f.inputIds.dataDevice == CPU && f.inputIds.cpuData &&
+                               f.inputIds.dataType == FLOAT32 && !f.inputIds.dims.empty()) {
+                        tok = int(reinterpret_cast<const float *>(f.inputIds.cpuData)[0]);
+                        hasTok = true;
+                    }
+                    if (hasTok) {
+                        f.requestState->processedTokens.push_back(tok);
+                        AdvancePLEHistory(tok, eosToken, p1, p2);
+                        f.requestState->previousToken1 = p1;
+                        f.requestState->previousToken2 = p2;
+                    }
                 }
-                if (hasTok) {
-                    f.requestState->processedTokens.push_back(tok);
-                    AdvancePLEHistory(tok, eosToken, p1, p2);
-                    f.requestState->previousToken1 = p1;
-                    f.requestState->previousToken2 = p2;
-                }
+                graph->pleHistoryUpload.Upload(graph->pleHistoryUpload.storage, hists.data(), hists.size() * sizeof(int32_t));
                 graph->usePinnedPle = true;
                 independentPinnedPle = true;
             }
@@ -1130,10 +1143,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #ifdef USE_CUDA
 #if !defined(USE_ROCM)
             if (threadTpRank <= 0 && independentDecode && graph && graph->usePinnedPle) {
-                AssertInFastLLM(FastllmCudaQwen4GatherPinnedPle(
+                AssertInFastLLM(FastllmCudaQwen4GatherPinnedPleIndependent(
                     pinnedPleCtx, graph->tokenUpload.storage.cudaData,
                     graph->pleHistoryUpload.storage.cudaData,
-                    graph->pleEmbeddings.cudaData, 1),
+                    graph->pleEmbeddings.cudaData, int(frames.size())),
                     "Qwen pinned GPU PLE gather failed");
             }
 #endif
@@ -1499,8 +1512,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     if (graph && independentDecode && threadTpOwner) {
         SampleIndependentTpBatch(*graph, frames);
         if (!graph->usePinnedPle) graph->StageSampledPLE(*this, frames);
-    } else if (graph && independentDecode && frames.size() == 1) {
-        graph->SampleCandidates(*frames.front()->work);
+    } else if (graph && independentDecode && !frames.empty()) {
+        graph->SampleCandidates(frames);
     }
 #endif
 #ifdef USE_CUDA
@@ -1958,6 +1971,9 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
     std::vector<BatchedRequest*> drafts;
     std::vector<bool> usedAsyncProposal(requests.size(), false);
     std::vector<DFlashDeviceProposalView> asyncViews(requests.size());
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    std::set<void *> waitedProposalEvents;
+#endif
     for (size_t i = 0; i < requests.size(); ++i) {
         auto *r = requests[i];
         r->tokens = Qwen4HostInts(r->input);
@@ -1970,13 +1986,16 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             if (dflash && mtp.dflashSession) {
                 auto pv = dflash->PendingProposal(*mtp.dflashSession);
                 if (pv.pending) {
-                    const bool okAsync = requests.size() == 1 && !r->config->IsSimpleGreedy() &&
+                    const bool okAsync = !r->config->IsSimpleGreedy() &&
                         pinnedPleCtx != nullptr && pv.tokensCuda != nullptr &&
                         pv.hostTokens != nullptr && pv.hostIds != nullptr && pv.hostProbs != nullptr &&
                         pv.slots == int(mtp.proposals.size());
                     if (okAsync) {
                         usedAsyncProposal[i] = true;
                         asyncViews[i] = pv;
+                        if (pv.readyEvent && waitedProposalEvents.insert(pv.readyEvent).second) {
+                            FastllmCudaCurrentThreadStreamWaitEvent(pv.readyEvent);
+                        }
                         if (r->state->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
                             mtp.targetCheckpoint.transfer->WaitOnCurrentStream();
                         }
@@ -1985,6 +2004,11 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                     } else {
                         if (mtp.targetCheckpoint.transfer) mtp.targetCheckpoint.transfer->Synchronize();
                         dflash->MaterializePendingProposal(*mtp.dflashSession, mtp.proposals);
+                    }
+                } else {
+                    if (!mtp.proposals.empty() && mtp.proposals[0] < 0 &&
+                        !mtp.dflashSession->proposal.proposalTokens.empty()) {
+                        mtp.proposals = mtp.dflashSession->proposal.proposalTokens;
                     }
                 }
             }
@@ -2132,10 +2156,37 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         }
         if (allSameDev && (verifyReqs.size() > 1 || (verifyReqs.size() == 1 && pinnedPleCtx == nullptr))) {
             ranBatchedDFlash = true;
+            std::set<void *> syncedProposalEvents;
             for (size_t i = 0; i < requests.size(); ++i) {
                 auto &r = *requests[i];
                 r.state->activeDeviceProposalTokens = nullptr;
                 if (!r.verify) { r.output = outputs[i]; continue; }
+#if !defined(USE_ROCM)
+                if (usedAsyncProposal[i]) {
+                    const auto &pv = asyncViews[i];
+                    auto &mtp = *r.state->mtpState;
+                    if (pv.readyEvent && syncedProposalEvents.insert(pv.readyEvent).second) {
+                        FastllmCudaEventSynchronize(pv.readyEvent);
+                    }
+                    mtp.proposals.assign(pv.hostTokens, pv.hostTokens + pv.slots);
+                    auto *idFloats = reinterpret_cast<float *>(r.input.cpuData);
+                    for (int k = 0; k < pv.slots; ++k) {
+                        r.tokens[k + 1] = mtp.proposals[k];
+                        if (idFloats) idFloats[k + 1] = float(mtp.proposals[k]);
+                    }
+                    if (r.state->deferredPinnedPleAdvance) {
+                        int p1 = r.state->previousToken1 < 0 ? eosToken : r.state->previousToken1;
+                        int p2 = r.state->previousToken2 < 0 ? eosToken : r.state->previousToken2;
+                        for (int tok : r.tokens) AdvancePLEHistory(tok, eosToken, p1, p2);
+                        r.state->previousToken1 = p1;
+                        r.state->previousToken2 = p2;
+                        r.state->processedTokens.insert(r.state->processedTokens.end(),
+                            r.tokens.begin(), r.tokens.end());
+                        r.state->deferredPinnedPleAdvance = false;
+                    }
+                    dflash->ClearPendingProposal(*mtp.dflashSession);
+                }
+#endif
             }
             verifySessions.reserve(verifyReqs.size());
             verifyCommitted.reserve(verifyReqs.size());
@@ -2180,16 +2231,40 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 r.positions.resize(committed);
                 mtp.pendingOutputTokens.assign(r.output.begin() + 1, r.output.end());
             }
-            // 4. Finish async batched Draft readback (if active).
-            if (asyncDraft.active) {
-                batchProposals = dflash->FinishDraftBatch(asyncDraft);
-            }
-            for (size_t k = 0; k < verifyReqs.size(); ++k) {
-                auto &r = *verifyReqs[k];
-                auto &mtp = *r.state->mtpState;
-                mtp.proposals = std::move(batchProposals[k]);
-                if (r.state->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
-                    mtp.targetCheckpoint.transfer->Synchronize();
+            // 4. Leave batched Draft in flight asynchronously when next verify can
+            //    read proposal tokens directly on GPU, overlapping all CPU scheduler
+            //    + PrepareBatchGraph work behind DraftGraph!
+            bool allowAsyncBatchOut = false;
+#if !defined(USE_ROCM)
+            allowAsyncBatchOut = asyncDraft.active &&
+                asyncDraft.resultsCuda != nullptr && asyncDraft.slots > 0 &&
+                pinnedPleCtx != nullptr && threadTpRank < 0 && !threadTpState &&
+                executionMode == ExecutionMode::Gpu && !kvMemConfig.enabled &&
+                !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph && GetCudaEmbedding() &&
+                !GetLowMemMode() && verifyReqs.size() == requests.size() &&
+                std::all_of(verifyReqs.begin(), verifyReqs.end(), [](const BatchedRequest *br) {
+                    return br->config && !br->config->IsSimpleGreedy();
+                });
+#endif
+            if (allowAsyncBatchOut) {
+                const int slots = asyncDraft.slots;
+                dflash->SetBatchPendingProposals(asyncDraft);
+                for (size_t k = 0; k < verifyReqs.size(); ++k) {
+                    auto &mtp = *verifyReqs[k]->state->mtpState;
+                    mtp.proposals.assign(slots, -1);
+                }
+                anyAsyncDFlash = true;
+            } else {
+                if (asyncDraft.active) {
+                    batchProposals = dflash->FinishDraftBatch(asyncDraft);
+                }
+                for (size_t k = 0; k < verifyReqs.size(); ++k) {
+                    auto &r = *verifyReqs[k];
+                    auto &mtp = *r.state->mtpState;
+                    mtp.proposals = std::move(batchProposals[k]);
+                    if (r.state->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
+                        mtp.targetCheckpoint.transfer->Synchronize();
+                    }
                 }
             }
             if (pleDiskReader != nullptr && pleLayer >= 0 && !verifyReqs.empty() &&
@@ -2328,7 +2403,9 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
     // the independent expert-admission stream. When async DFlash drafting is in
     // flight on GPU, PublishDecodeServingCache records a lightweight event so
     // the next Verify overlaps cleanly behind Draft with zero CPU wait.
-    if (!anyAsyncDFlash && threadTpRank < 0) FastllmCudaSyncCurrentThreadStream();
+    if (!anyAsyncDFlash && threadTpRank < 0) {
+        FastllmCudaSyncCurrentThreadStream();
+    }
 #endif
 }
 
