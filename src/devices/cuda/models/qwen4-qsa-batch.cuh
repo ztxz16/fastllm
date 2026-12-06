@@ -400,10 +400,17 @@ __global__ void SelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t 
             i - chosen < length % g.ratio ? complete * g.ratio + i - chosen : -1;
 }
 
+template<int D>
+__device__ __forceinline__ void WriteEmptyPartials(float *partials, int heads) {
+    // Each head stores D value sums, the maximum score, and the softmax denominator.
+    for (int i = threadIdx.x; i < heads * (D + 2); i += blockDim.x)
+        partials[i] = i % (D + 2) == D ? -FLT_MAX : 0.0f;
+}
+
 // Strata chunked attention, generalized to independent cache strides, ragged
 // rows and head groups. Each KV tile is reused across query heads. The merge
 // also applies the existing FastLLM FP16 output/sigmoid rounding boundaries.
-template<int D, int H, int Chunk, class Batch = Requests>
+template<int D, int H, int Chunk, class Batch, bool UseFp8Lookup>
 __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry g,
         const half *query, const int32_t *indices, float *partials, int firstRow) {
     const int row = firstRow + blockIdx.y;
@@ -415,6 +422,25 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
     const int token = row - r.start, length = r.meta[0] + token + 1;
     const bool valid = !r.valid || token < *r.valid;
+    __shared__ float fp8ToFloat[256];
+    if constexpr (UseFp8Lookup) {
+        if (!valid || chunk * Chunk >= length) {
+            const uint64_t head = (uint64_t(row) * splits + chunk) * g.heads + kvh * groups + firstHead;
+            WriteEmptyPartials<D>(partials + head * (D + 2), heads);
+            return;
+        }
+        // One entry per thread. The barrier after loading query and indices also publishes this table.
+        __nv_fp8_e4m3 value;
+        value.__x = static_cast<uint8_t>(tid);
+        fp8ToFloat[tid] = float(value);
+    }
+    auto loadKV = [&](const half *base, uint64_t offset) {
+        if constexpr (UseFp8Lookup) {
+            return fp8ToFloat[reinterpret_cast<const uint8_t *>(base)[offset]];
+        } else {
+            return r.address.LoadFloat(base, offset);
+        }
+    };
     __shared__ float q[H][D], probabilities[H][Chunk];
     __shared__ int ids[Chunk];
     __shared__ uint64_t keyOffsets[Chunk], valueOffsets[Chunk];
@@ -434,7 +460,7 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
         float k[D / 32];
 #pragma unroll
         for (int i = 0; i < D / 32; ++i)
-            k[i] = ids[c] < 0 ? 0 : r.address.LoadFloat(r.key, keyOffsets[c] + lane * (D / 32) + i);
+            k[i] = ids[c] < 0 ? 0 : loadKV(r.key, keyOffsets[c] + lane * (D / 32) + i);
 #pragma unroll
         for (int h = 0; h < H; ++h) {
             float dot = 0;
@@ -467,7 +493,7 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
         float acc[H] = {};
         for (int c = 0; c < Chunk; ++c) {
             if (ids[c] < 0) continue;
-            const float v = r.address.LoadFloat(r.value, valueOffsets[c] + tid);
+            const float v = loadKV(r.value, valueOffsets[c] + tid);
 #pragma unroll
             for (int h = 0; h < H; ++h) acc[h] = fmaf(probabilities[h][c], v, acc[h]);
         }
@@ -540,11 +566,8 @@ __global__ __launch_bounds__(256) void Attention(Batch batch,Geometry g,
     // SelectExpand packs at most length valid positions at the start of each
     // row. Keep the graph grid fixed while skipping fully masked splits.
     if (!valid || chunk * Chunk >= length) {
-        float *out = partials + ((uint64_t(row) * splits + chunk) * g.heads
-                                + kvh * groups + firstHead) * (D + 2);
-        for (int i = tid; i < heads * (D + 2); i += blockDim.x) {
-            out[i] = i % (D + 2) == D ? -FLT_MAX : 0.0f;
-        }
+        const uint64_t head = (uint64_t(row) * splits + chunk) * g.heads + kvh * groups + firstHead;
+        WriteEmptyPartials<D>(partials + head * (D + 2), heads);
         return;
     }
     // Query storage is dead before the cell-major probabilities are written.
@@ -708,7 +731,9 @@ struct AttentionCase {
     const std::vector<IndirectRequests> *indirectPacks = nullptr;
     bool fp8 = false;
 };
-template<int D, int H, int Chunk, bool Reference = false>
+enum class SimtKernel { Chunked, Reference, Fp8Lookup };
+
+template<int D, int H, int Chunk, SimtKernel kernel = SimtKernel::Chunked>
 void LaunchAttention(const AttentionCase &c) {
     const int splits = (c.g.budget + c.g.ratio - 2 + Chunk) / Chunk;
     const int tiles = (c.g.heads / c.g.keyHeads + H - 1) / H;
@@ -716,10 +741,14 @@ void LaunchAttention(const AttentionCase &c) {
         using PackT = std::decay_t<decltype(pack)>;
         for (int first = pack.first; first < pack.first + pack.rows;) {
             const int count = std::min(65535, pack.first + pack.rows - first);
-            if constexpr (Reference) AttentionReference<D,H,Chunk,PackT><<<dim3(splits,count,c.g.keyHeads * tiles),256,0,cudaStreamPerThread>>>(
-                pack,c.g,c.query,c.indices,c.scratch,first);
-            else Attention<D,H,Chunk,PackT><<<dim3(splits,count,c.g.keyHeads * tiles),256,0,cudaStreamPerThread>>>(
-                pack,c.g,c.query,c.indices,c.scratch,first);
+            const dim3 grid(splits, count, c.g.keyHeads * tiles);
+            if constexpr (kernel == SimtKernel::Chunked) {
+                Attention<D,H,Chunk,PackT><<<grid,256,0,cudaStreamPerThread>>>(
+                    pack,c.g,c.query,c.indices,c.scratch,first);
+            } else {
+                AttentionReference<D,H,Chunk,PackT,kernel == SimtKernel::Fp8Lookup><<<grid,256,0,cudaStreamPerThread>>>(
+                    pack,c.g,c.query,c.indices,c.scratch,first);
+            }
             MergeGate<D,Chunk><<<dim3(c.g.heads,count),D,0,cudaStreamPerThread>>>(
                 c.g,c.scratch,c.gate,c.output,first);
             first += count;
@@ -762,6 +791,10 @@ void LaunchAttentionTC(const AttentionCase &c) {
 bool RunAttention(void *opaque, int impl) {
     const auto &c = *static_cast<AttentionCase*>(opaque);
     const int groups = c.g.heads / c.g.keyHeads;
+    if (impl == 2 && c.fp8 && c.g.dim == 256 && groups == 8 && FastllmCudaRuntimeArch() == 75) {
+        LaunchAttention<256, 8, 64, SimtKernel::Fp8Lookup>(c);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
     if (impl == 3) {
         if (!c.allowTC) return false;
         if (c.g.dim == 256) {
@@ -778,7 +811,7 @@ bool RunAttention(void *opaque, int impl) {
         return cudaPeekAtLastError() == cudaSuccess;
     }
     auto launch = [&](auto dimension, auto heads, auto chunk) {
-        if (impl==2) LaunchAttention<decltype(dimension)::value,decltype(heads)::value,decltype(chunk)::value,true>(c);
+        if (impl==2) LaunchAttention<decltype(dimension)::value,decltype(heads)::value,decltype(chunk)::value,SimtKernel::Reference>(c);
         else LaunchAttention<decltype(dimension)::value,decltype(heads)::value,decltype(chunk)::value>(c);
     };
     auto geometry = [&](auto chunk) {

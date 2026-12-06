@@ -226,6 +226,10 @@ int main(int argc,char**argv){try{
     // Single-row FP8 cache writes must bypass the aligned FP16 prepare kernel.
     Case(1,1,4,1,128,2,128,4,128,false,17,false,FP8_E4M3);
     Case(2,7,12,1,256,2,128,4,128,true,126,false,FP8_E4M3);
+    // SM75 FP8 attention: cross a 64-token chunk with a ragged verify batch,
+    // then exercise top-k selection on a contiguous cache longer than its budget.
+    Case(2,8,8,1,256,4,128,4,2048,true,56,false,FP8_E4M3);
+    Case(1,1,8,1,256,4,128,4,128,false,132,false,FP8_E4M3);
     if (FastllmCudaFlashInferSupported()) {
         Case(1,1,4,1,128,2,128,4,128,true,17,true);
         Case(1,1,4,1,128,2,128,4,128,true,130,true);
