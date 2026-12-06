@@ -156,6 +156,8 @@ struct GdnSeqCaptureRow {
     Data *betaCapture;
     int startRow;
     int seqLen;
+    const Data *pendingUpdates = nullptr;
+    int pendingCommitted = 0;
 };
 bool FillBatchGdnSeqSpec(void *hostOut, const std::vector<GdnSeqCaptureRow> &rows,
                          int totalRows, GdnHeads heads, DataType alphaType, int device);
@@ -178,7 +180,7 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
 bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &alpha, const Data &beta,
                        const Data &z, const Data &aLog, const Data &dtBias, const Data &norm,
                        int keyHeads, int valueHeads, int valueDim, float normEps, Data &output,
-                       const void *deviceSpec = nullptr);
+                       const void *deviceSpec = nullptr, bool tiledOutput = false);
 bool CanBatchGdn(const Data &input, int keyDim, int valueDim);
 bool CanBatchQsa(const Data &input, DataType activation, int indexKvHeads, int headDim);
 bool CanCompressQsa(int sequence, int ratio, int headDim, int rotaryDim);

@@ -419,7 +419,7 @@ bool LaunchBatchGdnDecodeOutputIndirect(const Data &qkv, const Data &alpha, cons
                                         const Data &z, const Data &aLog, const Data &dtBias,
                                         const Data &norm, const void *deviceSpec, int count,
                                         int keyHeads, int valueHeads, float recurrentEps,
-                                        float normEps, Data &output);
+                                        float normEps, Data &output, bool tiledOutput = false);
 
 bool TryBatchGdnConvolution(const Data &qkv, const Data &weight, const std::vector<Data*> &states,
                             int taps, Data &output, const void *deviceSpec) {
@@ -494,7 +494,7 @@ bool TryBatchGdnSequenceCapture(const Data &qkv, const Data &alpha, const Data &
         if (r.betaCapture && !PrepareOutput(*r.betaCapture, beta.dataType, {1, r.seqLen, heads.values}, device)) {
             return false;
         }
-        items.push_back({r.state, r.nextState, r.updates, r.alphaCapture, r.betaCapture, r.startRow, r.seqLen});
+        items.push_back({r.state, r.nextState, r.updates, r.alphaCapture, r.betaCapture, r.startRow, r.seqLen, r.pendingUpdates, r.pendingCommitted});
     }
     return FastllmCudaQwen4BatchGdnCaptureUpdates(qkv, alpha, beta, aLog, dtBias, items, core,
                                                  heads.keys, heads.values, 1e-6f);
@@ -503,7 +503,7 @@ bool TryBatchGdnSequenceCapture(const Data &qkv, const Data &alpha, const Data &
 bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &alpha, const Data &beta,
                        const Data &z, const Data &aLog, const Data &dtBias, const Data &norm,
                        int keyHeads, int valueHeads, int valueDim, float normEps, Data &output,
-                       const void *deviceSpec) {
+                       const void *deviceSpec, bool tiledOutput) {
     const int rows = int(requests.size());
     if (rows < 1 || z.dims != std::vector<int>{1, rows, valueHeads * valueDim} ||
         alpha.dims != std::vector<int>{1, rows, valueHeads} || beta.dims != alpha.dims) return false;
@@ -527,7 +527,7 @@ bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &al
             qkvAll.Resize({1, rows, (2 * keyHeads + valueHeads) * 128});
             return LaunchBatchGdnDecodeOutputIndirect(
                 qkvAll, alpha, beta, z, aLog, dtBias, norm, deviceSpec, rows,
-                keyHeads, valueHeads, 1e-6f, normEps, output);
+                keyHeads, valueHeads, 1e-6f, normEps, output, tiledOutput);
         }
     }
     std::vector<Data> gates(rows), alphas(rows), betas(rows), outputs(rows);
@@ -546,7 +546,7 @@ bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &al
                           requests[i].state, &outputs[i]});
     }
     return FastllmCudaQwen4GatedDeltaRuleDecodeOutputBatch(native, aLog, dtBias, norm,
-                                                           keyHeads, valueHeads, 1e-6f, normEps);
+                                                           keyHeads, valueHeads, 1e-6f, normEps, tiledOutput);
 }
 
 bool CanBatchQsa(const Data &input, DataType activation, int indexKvHeads, int headDim) {

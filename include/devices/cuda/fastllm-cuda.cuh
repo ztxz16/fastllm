@@ -1118,7 +1118,7 @@ bool FastllmCudaQwen4GatedDeltaRuleDecodeOutputBatch(
         const std::vector<FastllmCudaQwen4GdnDecodeRequest> &requests,
         const fastllm::Data &aLog, const fastllm::Data &dtBias,
         const fastllm::Data &normWeight, int keyHeads, int valueHeads,
-        float recurrentEps, float normEps);
+        float recurrentEps, float normEps, bool tiledOutput = false);
 // Exact verifier tail for Qwen4 GDN: FP32->FP16 (round-to-zero), RMSNorm,
 // FP16 sigmoid and FP16 multiply retain the same boundaries as the four
 // standard operations while sharing one launch. Unsupported layouts return
@@ -1170,6 +1170,8 @@ struct FastllmCudaQwen4BatchGdnSeqItem {
     fastllm::Data *betaCapture;
     int startRow;
     int seqLen;
+    const fastllm::Data *pendingUpdates = nullptr;
+    int pendingCommitted = 0;
 };
 bool FastllmCudaQwen4BatchGdnCaptureUpdates(
     const fastllm::Data &qkv, const fastllm::Data &alpha, const fastllm::Data &beta,
@@ -1191,8 +1193,10 @@ struct FastllmCudaQwen4LinearUpdate {
 bool FastllmCudaQwen4PrepareLinearUpdates(
     const std::vector<FastllmCudaQwen4LinearCommitItem> &items, int committedInputs,
     std::vector<FastllmCudaQwen4LinearUpdate> &prepared);
+// mode: 0 = both recurrent + conv, 1 = conv only, 2 = recurrent only
 void FastllmCudaQwen4LaunchLinearUpdates(
-    const std::vector<FastllmCudaQwen4LinearUpdate> &prepared, int committedInputs, void *stream);
+    const std::vector<FastllmCudaQwen4LinearUpdate> &prepared, int committedInputs, void *stream,
+    int mode = 0);
 bool FastllmCudaQwen4CommitLinearUpdates(
     const std::vector<FastllmCudaQwen4LinearCommitItem> &items, int committedInputs);
 

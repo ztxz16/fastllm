@@ -708,15 +708,20 @@ namespace fastllm {
             }
         });
         bool batched = false;
+        bool coreAlreadyTiled = false;
+        auto &outProjWeight = weight[prefix + "out_proj.weight"];
 #ifdef USE_CUDA
         if (independentDecode && qwen4::CanBatchGdn(typed, head_k_dim, head_v_dim)) {
+
+            const bool wantTiled = GdnOutputUsesTiledLayout(outProjWeight);
             std::vector<qwen4::GdnDecodeRow> requests;
             requests.reserve(batch.size());
             for (size_t i = 0; i < batch.size(); ++i)
                 requests.push_back({&convolutions[i].values, &batch[i].cache[layer].second});
             batched = qwen4::TryBatchGdnOutput(requests, alpha, beta, z, weight[prefix + "A_log"],
                 weight[prefix + "dt_bias"], weight[prefix + "norm.weight"], num_k_heads, num_v_heads,
-                head_v_dim, rms_norm_eps, core, indirectGdnSpec);
+                head_v_dim, rms_norm_eps, core, indirectGdnSpec, wantTiled);
+            coreAlreadyTiled = batched && wantTiled;
         } else if (batchedSeqConv) {
             std::vector<qwen4::GdnSeqCaptureRow> seqRows;
             seqRows.reserve(batch.size());
@@ -767,7 +772,11 @@ namespace fastllm {
             }
             Qwen4BatchPack(parts, core);
         }
-        RunGdnOutputProjection(core, weight[prefix + "out_proj.weight"], output);
+        if (coreAlreadyTiled) {
+            Linear(core, outProjWeight, Data(), output);
+        } else {
+            RunGdnOutputProjection(core, outProjWeight, output);
+        }
         ThreadTpAllReduce(output);
     }
 }

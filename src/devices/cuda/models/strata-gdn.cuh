@@ -161,22 +161,23 @@ __global__ __launch_bounds__(S * RG) void step_norm_kernel(Batch requests,
 // Saturates all 110 SMs for the 2.1 MB recurrent state read/write (~1154 GB/s vs 731 GB/s for 32 CTAs),
 // pre-loads recurrent state BEFORE cudaGridDependencySynchronize() to hide Conv1D, and runs
 // exact Qwen4GdnOutputGateExactDevice deterministically on the last-arriving tile per head.
-template<int VTILE = 16, int KGROUPS = 8, bool PDL = false>
+template<int VTILE = 16, int KGROUPS = 8, bool PDL = false, class Batch = Requests>
 __global__ __launch_bounds__(VTILE * KGROUPS)
 void step_norm_tiled_kernel(
-        Request a,
+        Batch requests,
         const float * __restrict__ aLog, const float * __restrict__ dtBias,
         const float * __restrict__ gamma,
         float * __restrict__ coreScratch, int * __restrict__ arriveCount,
         int keyHeads, int valueHeads, float recurrentEps, float normEps,
-        float inverseHead, bool tiledOutput,
-        float *const *indirectStates = nullptr) {
+        float inverseHead, bool tiledOutput) {
     constexpr int TILES = S / VTILE;
     constexpr int KPER = S / KGROUPS;
     static_assert(VTILE * KGROUPS == 128, "step_norm_tiled_kernel requires 128 threads");
 
     const int head = blockIdx.x / TILES;
     const int tile = blockIdx.x - head * TILES;
+    const int b = blockIdx.y;
+    const Request a = requests.Get(b);
     const int tid = threadIdx.x;
     const int tx = tid & (VTILE - 1);
     const int ty = tid / VTILE;
@@ -188,8 +189,8 @@ void step_norm_tiled_kernel(
     const int qh = head / repeat;
 
     const size_t headBase = (size_t)head * S * S;
-    const float *stateIn = (indirectStates ? indirectStates[0] : a.state) + headBase;
-    float *stateOut = (indirectStates ? indirectStates[0] : a.nextState) + headBase;
+    const float *stateIn = a.state + headBase;
+    float *stateOut = a.nextState + headBase;
 
     float s[KPER];
 #pragma unroll
@@ -263,7 +264,8 @@ void step_norm_tiled_kernel(
     redO[ty][tx] = oPart;
     __syncthreads();
 
-    float *headCore = coreScratch + (size_t)head * S;
+    const int headSlot = b * valueHeads + head;
+    float *headCore = coreScratch + (size_t)headSlot * S;
     if (ty == 0) {
         float oc = redO[0][tx];
 #pragma unroll
@@ -273,14 +275,11 @@ void step_norm_tiled_kernel(
     }
     __syncthreads();
     if (tid == 0) {
-        const int arr = atomicAdd(arriveCount + head, 1) + 1;
+        const int arr = atomicAdd(arriveCount + headSlot, 1) + 1;
         sIsLast = (arr == TILES) ? 1 : 0;
-        if (sIsLast) atomicExch(arriveCount + head, 0);
+        if (sIsLast) atomicExch(arriveCount + headSlot, 0);
     }
     __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
-#endif
     if (sIsLast) {
         __threadfence();
         sCore[tid] = __ldcg(headCore + tid);
@@ -290,6 +289,11 @@ void step_norm_tiled_kernel(
             Qwen4GdnOutputGateExactDevice(sCore, gamma, a.gate + head * S,
                 a.output + outputHead * S, normEps);
         }
+        __syncthreads();
+        __threadfence();
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 } // namespace fastllm_strata_gdn
