@@ -1,4 +1,5 @@
 #include "models/qwen4_exp.h"
+#include "models/qwen4_paged_cache.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -83,9 +84,72 @@ struct Qwen4PrefixCacheTestAccess {
         return model.RestorePrefixSnapshot(&context, model.prefixSnapshots.at(0));
     }
 
+    static bool TestPagedSnapshotBudget() {
+        PagedCacheManager pool;
+        const int length = 256, dim = 2048;
+        pool.pageLen = 128;
+        pool.dataType = FLOAT16;
+        pool.UpdateUnitSize();
+        pool.Resize({4, pool.pageLen, 1, dim});
+        pool.SetMaxPages(4);
+        Qwen4ExpModel model;
+        Configure(model);
+        ResponseContext ctx;
+        ctx.Init(1, FLOAT32, FLOAT32);
+        Fill(model, ctx, length, 10);
+        for (Data *kv : {&ctx.pastKeyValues[0].first, &ctx.pastKeyValues[0].second}) {
+            kv->FreeSpace();
+            *kv = Data();
+            Qwen4AttachPagedCache(pool, *kv);
+            Qwen4ReservePagedAppend(*kv, length);
+            kv->Resize({1, length, dim});
+        }
+        // 2 MiB of logical KV in a shared pool, under a 1 MiB snapshot limit.
+        if (Record(model, ctx.pastKeyValues) != 1) return false;
+        const auto &s = *model.prefixSnapshots[0];
+        if (s.tensorBytes != 4 * sizeof(int) || s.layers[0].first.pageIndex !=
+            ctx.pastKeyValues[0].first.pageIndex || !pool.HasSharedPages()) return false;
+        ResponseContext dense;
+        dense.Init(1, FLOAT32, FLOAT32);
+        Fill(model, dense, length, 20);
+        for (Data *kv : {&dense.pastKeyValues[0].first, &dense.pastKeyValues[0].second}) {
+            kv->Resize({1, length, dim});
+            kv->Allocate();
+        }
+        // An equally long dense history really would need a private copy.
+        return Record(model, dense.pastKeyValues) == 1 &&
+            !model.FindPrefixSnapshotLocked(dense.allTokens, length, length);
+    }
+
+    static bool TestToolContinuations(int length) {
+        Qwen4ExpModel model;
+        Configure(model);
+        ResponseContext chats[4];
+        for (int i = 0; i < 4; ++i) {
+            chats[i].Init(1, FLOAT32, FLOAT32);
+            Fill(model, chats[i], length, 1000 * i);
+            if (Record(model, chats[i].pastKeyValues) != size_t(i + 1)) return false;
+        }
+        // B continues while A, C and D wait for tools. Its new request has
+        // a different ID and the uncached suffix is shorter than the interval.
+        ResponseContext next;
+        next.Init(1, FLOAT32, FLOAT32);
+        Fill(model, next, length + 1, 1000);
+        auto &state = model.requestStates[&next.pastKeyValues[0].first];
+        state.lastPrefixSnapshotLen = length;
+        model.MaybeRecordPrefixSnapshot(next.pastKeyValues, state, length + 1);
+        if (model.prefixSnapshots.size() != 4) return false;
+        for (int i = 0; i < 4; ++i) {
+            const auto &prompt = i == 1 ? next.allTokens : chats[i].allTokens;
+            if (!model.FindPrefixSnapshotLocked(prompt, prompt.size(), prompt.size())) return false;
+        }
+        return true;
+    }
+
     static bool TestImageIdentity(int length) {
         Qwen4ExpModel model;
         Configure(model);
+        ++length; // Leave one uncompressed QSA row at the image boundary.
         ResponseContext context;
         context.Init(1, FLOAT32, FLOAT32);
         Fill(model, context, length, 1200);
@@ -93,9 +157,19 @@ struct Qwen4PrefixCacheTestAccess {
         state.hasMultimodalInput = true;
         state.mediaEnd = length;
         state.indexerPositions[0].resize(3 * length);
+        state.indexerTailKeyTensors[0] = std::make_shared<Data>(
+            FLOAT32, std::vector<int>{1, 1}, std::vector<float>{3.0f});
+        state.indexerTailPositionTensors[0] = std::make_shared<Data>(
+            FLOAT32, std::vector<int>{1, 3}, std::vector<float>{0, 1, 2});
+        state.indexerBlockKeyTensors[0] = std::make_shared<Data>(
+            FLOAT32, std::vector<int>{length / 2, 1}, state.indexerBlockKeys[0]);
         const ResponseContext::PrefixImage first{1, {42}};
         state.prefixImages = {first};
         if (Record(model, context.pastKeyValues) != 1) return false;
+        const auto &snapshot = *model.prefixSnapshots.front();
+        const auto &layer = snapshot.layers[0];
+        if (!layer.qsaDeviceCache || snapshot.tensorBytes != layer.first.GetBytes() + layer.second.GetBytes() +
+            layer.qsaBlockKeys.GetBytes() + layer.qsaTailKeys.GetBytes() + layer.qsaTailPositions.GetBytes()) return false;
         const auto &tokens = context.allTokens;
         return model.FindPrefixSnapshotLocked(tokens, length, length, {first}) &&
                model.FindPrefixSnapshotLocked(tokens, length, length, {first, {length, {84}}}) &&
@@ -282,6 +356,10 @@ int main() {
     check(result == std::vector<int>{7} && direct.records == 0,
           "direct multimodal decode bypassed snapshot isolation");
     direct.OnResponseContextRemoved(&context);
+    SetEnv("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", "4");
+    SetEnv("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_MB", "1");
+    check(Qwen4PrefixCacheTestAccess::TestPagedSnapshotBudget(), "shared KV charged as a dense snapshot");
+    check(Qwen4PrefixCacheTestAccess::TestToolContinuations(length), "tool continuation displaced an unrelated chat");
     if (failures) return 1;
     std::cout << "Qwen4 multimodal snapshot isolation and text reuse: PASS\n";
     return 0;

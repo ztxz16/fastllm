@@ -453,6 +453,9 @@ namespace fastllm {
             // A TP hit pins the same token boundary on every rank. These
             // references survive rank-local eviction until restore completes.
             std::vector<std::shared_ptr<PrefixSnapshot>> ranks;
+
+            bool MatchesPrefix(const std::vector<int> &input,
+                               const std::vector<ResponseContext::PrefixImage> &images) const;
         };
 
         struct PendingPrefixRestore {
@@ -988,10 +991,10 @@ namespace fastllm {
             const std::shared_ptr<PrefixSnapshot> &snapshot);
         bool ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
-            const RequestState &state, int &cachedLen) const;
+            const RequestState &state, int &cachedLen, int promptLength = 0) const;
         void MaybeRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
-            RequestState &state);
+            RequestState &state, int promptLength = 0);
         bool RestorePrefixSnapshot(
             ResponseContext *context,
             const std::shared_ptr<PrefixSnapshot> &snapshot);
