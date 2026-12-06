@@ -163,7 +163,7 @@ namespace fastllm {
         void RemoveDecodeServingRequest(const Data *key, bool reusable);
         void InvalidateServingBatchGraphs(const Data *key);
         void ClearServingBatchGraphs();
-        bool HasCapturedIndirectGraph(int batch, int verifyRows) const;
+        bool HasCapturedIndirectGraph(int batch, int rowsPerRequest, bool draft = false) const;
         bool HasPendingOutputTokens(const Data *cacheKey) const;
         void PreCaptureServingGraphs();
         std::vector<std::pair<Data, Data>> &BindDecodeServingCache(
@@ -323,6 +323,9 @@ namespace fastllm {
                                     std::shared_ptr<PagedCacheManager>>;
             std::vector<Pools> layers;
             Pools mtp;
+            // One lazily created rejection sampler per admitted lane when native MTP
+            // can replay request-independent graphs. Host slots are stable after warmup.
+            std::vector<std::shared_ptr<void>> nativeMtpVerifiers;
             size_t continuedPrefillBytes = 0;
             // K/V page tables and the unfinished QSA group, indexed by the
             // request's fixed recurrent slot. No new device storage on append.
@@ -346,6 +349,9 @@ namespace fastllm {
             int verifyLookahead = 0;
         };
         std::shared_ptr<ServingCache> servingCache;
+        bool UsesNativeMtpServingGraphs() const {
+            return servingCache && !servingCache->nativeMtpVerifiers.empty();
+        }
         ServingCache *RequestAdmissionCache() const;
         bool HasServingCapacity(const ServingCache &cache, const ResponseContext *context) const;
         void CommitServingPages(Qwen4PagedAppendBatch &pages);

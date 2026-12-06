@@ -50,6 +50,9 @@ struct Qwen4ExpModel::RequestBatchState {
     static constexpr uint64_t kIndirectKeyTag = 0xfeedfacecafebeefULL;
     struct Entry { std::shared_ptr<BatchGraph> graph; uint64_t used = 0; size_t rows = 0; };
     using Key = std::vector<uint64_t>;
+    static Key IndirectKey(size_t batch, int rowsPerRequest) {
+        return {kIndirectKeyTag, uint64_t(batch), uint64_t(rowsPerRequest)};
+    }
     std::map<int, std::map<Key, Entry>> graphs;
     std::map<int, size_t> peakRows;
     uint64_t clock = 0;
@@ -143,17 +146,15 @@ void Qwen4ExpModel::ClearServingBatchGraphs() {
 #endif
 }
 
-bool Qwen4ExpModel::HasCapturedIndirectGraph(int batch, int verifyRows) const {
+bool Qwen4ExpModel::HasCapturedIndirectGraph(int batch, int rowsPerRequest, bool draft) const {
 #ifdef USE_CUDA
-    if (!servingBatchState || batch <= 0 || verifyRows <= 0) return false;
-    auto ph = servingBatchState->graphs.find(-1);
+    if (!servingBatchState || batch <= 0 || rowsPerRequest <= 0) return false;
+    auto ph = servingBatchState->graphs.find(draft ? 0 : -1);
     if (ph == servingBatchState->graphs.end()) return false;
-    const RequestBatchState::Key key{
-        RequestBatchState::kIndirectKeyTag, uint64_t(batch), uint64_t(verifyRows)};
-    auto it = ph->second.find(key);
+    auto it = ph->second.find(RequestBatchState::IndirectKey(batch, rowsPerRequest));
     return it != ph->second.end() && it->second.graph && it->second.graph->CanReplay();
 #else
-    (void)batch; (void)verifyRows;
+    (void)batch; (void)rowsPerRequest; (void)draft;
     return false;
 #endif
 }
@@ -190,6 +191,10 @@ struct Qwen4ExpModel::BatchedRequest {
     std::vector<unsigned char> accepted;
     bool verify = false;
     int resultIndex = 0;
+
+    int DraftGraphRows(int validRows) const {
+        return std::max(validRows, state->mtpState->proposals.empty() ? Qwen4MtpDraftsPerStep() + 1 : 1);
+    }
 };
 
 #include "qwen4_exp_batch_graph_prepare.inc"
@@ -695,7 +700,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     }
     RequestBatchState::Key graphKey;
     if (useIndirectVerifyGraph) {
-        graphKey = {RequestBatchState::kIndirectKeyTag, uint64_t(frames.size()), uint64_t(uniformVerifyRows)};
+        graphKey = RequestBatchState::IndirectKey(frames.size(), uniformVerifyRows);
     } else {
         for (auto *frame : frames) {
             graphKey.push_back(uint64_t(uintptr_t(frame->work->requestState)));
@@ -2038,6 +2043,9 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             r->verify ? &r->state->mtpState->targetCapture : nullptr,
             !r->verify, false, r->verify, &r->tokens, r->verify, nullptr, nullptr));
         frames.push_back(storage.owned.back().get());
+        if (servingCache && i < servingCache->nativeMtpVerifiers.size()) {
+            frames.back()->work->mtpVerifierSlot = &servingCache->nativeMtpVerifiers[i];
+        }
     }
     auto outputs = ForwardTargetBatch(frames, publishKv);
     // Restore the target's exact-projection/GDN scopes before draft execution,
@@ -2427,15 +2435,31 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             std::vector<float>(r->positions.begin(), r->positions.end()));
         r->position.CopyFrom(position);
     }
-    RequestBatchState::Key graphKey;
-    for (size_t i = 0; i < requests.size(); ++i) {
-        graphKey.push_back(uint64_t(uintptr_t(requests[i]->state)));
-        const auto &mtp = *requests[i]->state->mtpState;
-        graphKey.push_back(std::max(hidden[i]->dims[1], mtp.proposals.empty() ? Qwen4MtpDraftsPerStep() + 1 : 1));
+    const auto draftRows = [&](size_t i) {
+        return requests[i]->DraftGraphRows(hidden[i]->dims[1]);
+    };
+    auto &pool = *requests.front()->state->batchState;
+    const int rowsPerRequest = draftRows(0);
+    bool indirect = UsesNativeMtpServingGraphs() &&
+        requests.size() <= size_t(qwen4::BatchQsaPackCapacity()) &&
+        qwen4::CanBatchQsa(*hidden.front(), dataType, indexerKvHeads, head_dim);
+    for (size_t i = 1; indirect && i < requests.size(); ++i) indirect = draftRows(i) == rowsPerRequest;
+    BatchGraph *graph = nullptr;
+    if (indirect) {
+        // All draft steps with this shape execute the same layer. The sampler owns
+        // the per-step RNG and proposal slot outside the graph.
+        auto &owned = pool.Select(0, RequestBatchState::IndirectKey(requests.size(), rowsPerRequest), maxBatch);
+        if (PrepareBatchGraph(owned, {}, requests, hidden, 0, -1, nullptr, false, true)) graph = owned.get();
     }
-    auto &ownedGraph = requests.front()->state->batchState->Select(
-        requests.front()->state->mtpState->proposals.size(), graphKey, maxBatch);
-    BatchGraph *graph = PrepareBatchGraph(ownedGraph, {}, requests, hidden) ? ownedGraph.get() : nullptr;
+    if (!graph) {
+        RequestBatchState::Key key;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            key.push_back(uint64_t(uintptr_t(requests[i]->state)));
+            key.push_back(draftRows(i));
+        }
+        auto &owned = pool.Select(requests.front()->state->mtpState->proposals.size(), key, maxBatch);
+        if (PrepareBatchGraph(owned, {}, requests, hidden)) graph = owned.get();
+    }
     auto &targetHidden = graph ? graph->hidden : localHidden;
     auto &embeddings = graph ? graph->embeddings : localEmbeddings;
 #else
@@ -2516,8 +2540,10 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             batch.push_back({&mtp.key,&mtp.value,&mtp.attentionState,&a.attention,
                 &a.attention.verification,a.rows});
         }
-        batchedQsa = RunFullAttentionBatchGraph(block_cnt,prefix+"self_attn.",typedAttention,
-            batch,projections,packedAttention,false);
+        batchedQsa = RunFullAttentionBatchGraph(block_cnt, prefix + "self_attn.", typedAttention,
+            batch, projections, packedAttention, false, nullptr,
+            graph->QsaPackDevice(block_cnt), graph->QsaMaxCap(block_cnt));
+        AssertInFastLLM(batchedQsa || !graph->indirectVerify, "Qwen indirect MTP draft QSA failed");
     }
 #endif
     if (!batchedQsa) ProjectFullAttention(prefix+"self_attn.",typedAttention,projections);

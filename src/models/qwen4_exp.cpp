@@ -10120,6 +10120,7 @@ namespace fastllm {
         bool logitsReady = false;
         bool packedEmbeddingReady = false;
         bool verificationPrecomputed = false;
+        std::shared_ptr<void> *mtpVerifierSlot = nullptr;
         std::optional<int> batchSampledToken;
         Data logits;
         int qsaPreviousLength = 0;
@@ -11357,13 +11358,14 @@ namespace fastllm {
                     allVerificationTokens->assign(rows, -1);
                     verificationAccepted->assign(candidateCount, 0);
                     int accepted = 0;
-                    if (!proposal.verificationSampler)
-                        proposal.verificationSampler = std::shared_ptr<void>(FastllmCudaMtpCreateVerifier(),
-                            FastllmCudaMtpDestroyVerifier);
+                    // Only a resolved verifier can be lent to the next request in this lane.
+                    auto &slot = f.mtpVerifierSlot ? *f.mtpVerifierSlot : proposal.verificationSampler;
+                    auto verifier = std::move(slot);
+                    if (!verifier) verifier.reset(FastllmCudaMtpCreateVerifier(), FastllmCudaMtpDestroyVerifier);
                     FastllmMtpProposalView view{(const float*)proposal.proposalLogits.cudaData,
                         (const float*)proposal.proposalLogsumexp.cudaData,
                         (const int*)proposal.sampledTokenIds.cudaData};
-                    AssertInFastLLM(FastllmCudaMtpVerifierEnqueue(proposal.verificationSampler.get(),
+                    AssertInFastLLM(FastllmCudaMtpVerifierEnqueue(verifier.get(),
                         (float*)logits.cudaData, &view, temperatures.data(), topKs.data(), topPs.data(),
                         1, candidateCount, logits.dims.back(), GetFastllmEnv().cudaGraph),
                         "Qwen4-Exp CUDA MTP sampling submission failed.");
@@ -11371,11 +11373,12 @@ namespace fastllm {
                     // Cache maintenance is independent of these probabilities.
                     // Submit it while sampling runs, before the host result fence.
                     finishExperts();
-                    AssertInFastLLM(FastllmCudaMtpVerifierResolve(proposal.verificationSampler.get(),
+                    AssertInFastLLM(FastllmCudaMtpVerifierResolve(verifier.get(),
                         allVerificationTokens->data(), &accepted),
                         "Qwen4-Exp CUDA MTP rejection sampling failed.");
                     AssertInFastLLM(accepted >= 0 && accepted <= candidateCount,
                         "Qwen4-Exp MTP returned an invalid accepted prefix length.");
+                    slot = std::move(verifier);
                     std::fill_n(verificationAccepted->begin(), accepted, 1);
                 }
 #else
@@ -11670,12 +11673,13 @@ namespace fastllm {
             if (!servingCache) return;
         }
         const bool hasDraft = isTp ? threadTpState->hasDFlash : bool(dflash);
-        if (!hasDraft && Qwen4MtpDraftsPerStep() != 0) return;
+        const int nativeDrafts = hasDraft ? 0 : Qwen4MtpDraftsPerStep();
+        if (nativeDrafts && !UsesNativeMtpServingGraphs()) return;
 
         constexpr int maxPrecap = 16;
         constexpr size_t minFreeBytes = 4ULL << 30;
         const int maxBs = std::min({std::max(1, maxBatch), maxPrecap, qwen4::BatchQsaPackCapacity()});
-        const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : 0;
+        const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : nativeDrafts;
         const int verifyRows = drafts + 1;
         if (maxBs < 1 || verifyRows > 8) return;
         if (hasDraft) {
@@ -11771,7 +11775,9 @@ namespace fastllm {
                     return std::all_of(threadTpState->ranks.begin(), threadTpState->ranks.end(),
                         [&](const auto &rk) { return rk->HasCapturedIndirectGraph(bs, verifyRows); });
                 }
-                return HasCapturedIndirectGraph(bs, verifyRows);
+                return HasCapturedIndirectGraph(bs, verifyRows) &&
+                    (!nativeDrafts || (HasCapturedIndirectGraph(bs, verifyRows, true) &&
+                        (nativeDrafts == 1 || HasCapturedIndirectGraph(bs, 1, true))));
             };
             auto hasFreeHeadroom = [&]() {
                 const auto freeSizes = FastllmCudaGetFreeSizes();
@@ -11822,8 +11828,9 @@ namespace fastllm {
             }
             const double secs = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t0).count();
+            const char *graphName = hasDraft ? "DFlash2 verify+draft" : (nativeDrafts ? "MTP verify+draft" : "decode");
             std::printf("[Fastllm] Qwen4 pre-captured %s graphs: %d/%d (bs=1..%d, rows=%d) in %.2fs.\n",
-                        hasDraft ? "DFlash2 verify+draft" : "decode", capturedCount, maxBs, maxBs, verifyRows, secs);
+                        graphName, capturedCount, maxBs, maxBs, verifyRows, secs);
             std::fflush(stdout);
         } catch (const std::exception &e) {
             std::fprintf(stderr, "[Fastllm] Qwen4 serving graph pre-capture skipped: %s\n", e.what());
@@ -12152,6 +12159,14 @@ namespace fastllm {
         // Recurrent slot ownership and worst-case per-request growth are
         // admitted together. The GPU page grants themselves last one forward.
         auto *admission = RequestAdmissionCache();
+#ifndef USE_ROCM
+        if (hasMtp && !dflash && !threadTpState && threadTpRank < 0 && budgets.size() == 1 &&
+            executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && !kvMemConfig.enabled &&
+            GetFastllmEnv().cudaGraph && GetCudaEmbedding() && !GetLowMemMode() &&
+            qwen4::SupportsNativeMtpServingGraphs(budgets.begin()->first)) {
+            admission->nativeMtpVerifiers.resize(linearSlots);
+        }
+#endif
         admission->requestOwners.resize(linearSlots);
         admission->verifyLookahead = lookahead;
         maxBatch = linearSlots;

@@ -12,18 +12,19 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
     std::vector<DeviceProposalRow> deviceProposalRows;
 
     bool Prepare(Qwen4ExpModel &model, const std::vector<ForwardState*> &frames) {
-        const bool tpHasDFlash = model.threadTpOwner && model.threadTpOwner->hasDFlash;
         if (frames.empty() || model.executionMode != ExecutionMode::Gpu ||
             model.threadTpState || model.kvMemConfig.enabled || GetKVCacheInCPU() ||
             !GetFastllmEnv().cudaGraph || !GetCudaEmbedding() || GetLowMemMode() ||
             Qwen4TensorDumpDirectory()) return false;
+        const bool verify = model.dflash || (model.threadTpOwner && model.threadTpOwner->hasDFlash) ||
+            model.UsesNativeMtpServingGraphs();
         for (auto *frame : frames) {
             const auto &f = *frame->work;
             if (f.prefill || f.precomputedEmbedding || !f.hostInputTokens ||
                 f.inputIds.dims.size() != 2 || f.inputIds.dims[0] != 1 || f.inputIds.dims[1] < 1 ||
                 f.hostInputTokens->size() != size_t(f.inputIds.dims[1])) return false;
-            // DFlash supplies the anchor followed by proposals in the verifier's row order.
-            if (f.verificationCapture ? !(model.dflash || tpHasDFlash) : f.inputIds.dims[1] != 1) return false;
+            // Both verifiers supply the anchor followed by proposals in target row order.
+            if (f.verificationCapture ? !verify : f.inputIds.dims[1] != 1) return false;
         }
         ApplyDeviceMap(model.deviceMap, 1, model.block_cnt);
         const int device = FastllmCudaGetDevice();

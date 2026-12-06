@@ -26,6 +26,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     }
     const size_t count = draft ? drafts.size() : frames.size();
     AssertInFastLLM(hidden.size() == count, "Qwen batch graph input count mismatch");
+    const bool hasDFlash = dflash || (threadTpOwner && threadTpOwner->hasDFlash);
     bool hasShortContext = false;
     for (size_t i = 0; i < count; ++i) {
         const auto &part = *hidden[i];
@@ -37,13 +38,12 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         const int previous = draft ? drafts[i]->state->mtpState->key.dims[1] : frames[i]->work->qsaPreviousLength;
         hasShortContext |= previous < indexerBudget;
         // Batched QSA emits all causally visible positions while they fit in the
-        // index budget, including the individual rows of a DFlash verifier.
+        // index budget, including each row of a speculative verifier.
         if (previous < indexerBudget) {
-            if (draft || executionMode != ExecutionMode::Gpu ||
+            if (executionMode != ExecutionMode::Gpu ||
                 !qwen4::CanBatchQsa(part, dataType, indexerKvHeads, head_dim)) return false;
-            const bool verify = frames[i]->work->verificationCapture != nullptr;
-            const bool hasDFlash = dflash != nullptr || (threadTpOwner && threadTpOwner->hasDFlash);
-            if (verify ? !hasDFlash : part.dims[1] != 1) return false;
+            if (!indirectVerify && (draft ||
+                (frames[i]->work->verificationCapture ? !hasDFlash : part.dims[1] != 1))) return false;
         }
     }
     // One graph-stable packet contains each independent row's position and
@@ -131,8 +131,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         RequestState &state = draft ? drafts[i]->state->mtpState->attentionState : *frames[i]->work->requestState;
         const Data &position = draft ? drafts[i]->position : frames[i]->work->positionIds;
         a.validRows = hidden[i]->dims[1];
-        a.rows = draft ? std::max(a.validRows, drafts[i]->state->mtpState->proposals.empty()
-            ? Qwen4MtpDraftsPerStep() + 1 : 1) : a.validRows;
+        a.rows = draft ? drafts[i]->DraftGraphRows(a.validRows) : a.validRows;
         a.previous = draft ? drafts[i]->state->mtpState->key.dims[1] : frames[i]->work->qsaPreviousLength;
         a.width = indexerBudget + indexerCompressRatio - 1;
         if (!indirectVerify) address(&state);
@@ -157,8 +156,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             FastllmCudaFlashInferSupported();
         graph.verification.runtimeCheckpoint = capture ? capture->runtimeCheckpoint : nullptr;
 
-        const bool deferLinear = indirectVerify && !draft && capture != nullptr &&
-            firstLayer == 0 && endLayer == block_cnt;
+        const bool deferLinear = indirectVerify && hasDFlash && capture && firstLayer == 0 && endLayer == block_cnt;
         graph.verification.usedDeferredLinearCommit = deferLinear;
         graph.verification.usedDeferredLinearSlot = deferLinear ? state.deferredLinearSlot : 0;
         if (deferLinear && int(state.deferredLinearUpdates[state.deferredLinearSlot].size()) != block_cnt) {
@@ -367,7 +365,52 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         !FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
             tailDestinations.data(), tailSources.data(), tailSizes.data(),
             int(tailDestinations.size()))) return false;
-    if (indirectVerify) {
+    auto fillQsaPack = [&](int layer, void *host, std::vector<uint64_t> &qsaSig) {
+        std::vector<FastllmCudaQwen4QSARequest> qsaReqs;
+        qsaReqs.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto &a = *g.requests[i];
+            auto &state = draft ? drafts[i]->state->mtpState->attentionState : *frames[i]->work->requestState;
+            auto &key = draft ? drafts[i]->state->mtpState->key : frames[i]->work->pastKeyValues[layer].first;
+            auto &value = draft ? drafts[i]->state->mtpState->value : frames[i]->work->pastKeyValues[layer].second;
+            qsaReqs.push_back({
+                &key, &value,
+                state.indexerTailKeyTensors[layer].get(),
+                state.indexerTailPositionTensors[layer].get(),
+                state.indexerBlockKeyTensors[layer].get(),
+                &a.attention.positionIds, &a.attention.decodeMeta,
+                &a.attention.qsaScoreWorkspaces[layer],
+                &a.attention.qsaSelectedWorkspaces[layer],
+                &a.attention.verification.qsaRawKeys[layer],
+                a.rows
+            });
+        }
+        int maxCap = 0, cacheLayouts = 0, maxPageLen = 0;
+        bool allowTC = false;
+        if (!qwen4::FillBatchQsaPack(host, qsaReqs,
+                num_key_value_heads, head_dim, indexerHeadDim, indexerCompressRatio, indexerBudget,
+                device, maxCap, cacheLayouts, maxPageLen, allowTC)) return false;
+        g.qsaMaxCaps[layer] = maxCap;
+        qsaSig.push_back(uint64_t(maxCap));
+        qsaSig.push_back(uint64_t(cacheLayouts));
+        qsaSig.push_back(uint64_t(maxPageLen));
+        qsaSig.push_back(uint64_t(allowTC));
+        return true;
+    };
+    if (indirectVerify && draft) {
+        // The draft only touches its own QSA layer. Rebind KV, index and capture pointers
+        // before every replay. The graph retains just the address of this device table.
+        const size_t bytes = qwen4::BatchQsaPackBytes(int(count));
+        if (!bytes || bytes > INT_MAX) return false;
+        g.indirectSpecUpload.device = device;
+        if (!Qwen4PrepareDecodeGraphWorkspace(g.indirectSpecUpload.storage, INT8, {int(bytes)}, device)) return false;
+        g.qsaPackOffsets.resize(endLayer, SIZE_MAX);
+        g.qsaPackOffsets[firstLayer] = 0;
+        g.qsaMaxCaps.resize(endLayer);
+        g.indirectSpecUpload.ReserveHost(bytes);
+        if (!fillQsaPack(firstLayer, g.indirectSpecUpload.host, signature)) return false;
+        g.indirectSpecUpload.Submit(g.indirectSpecUpload.storage, bytes);
+    } else if (indirectVerify) {
         int totalVerifyRows = 0;
         std::vector<int> reqStarts(count, 0);
         for (size_t i = 0; i < count; ++i) {
@@ -604,34 +647,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                                 gdnRows, totalVerifyRows, gdnHeads, dataType, device)) return false;
                     }
                 } else {
-                    std::vector<FastllmCudaQwen4QSARequest> qsaReqs;
-                    qsaReqs.reserve(count);
-                    for (size_t i = 0; i < count; ++i) {
-                        auto &a = *g.requests[i];
-                        auto &state = *frames[i]->work->requestState;
-                        auto &kv = frames[i]->work->pastKeyValues[layer];
-                        qsaReqs.push_back({
-                            &kv.first, &kv.second,
-                            state.indexerTailKeyTensors[layer].get(),
-                            state.indexerTailPositionTensors[layer].get(),
-                            state.indexerBlockKeyTensors[layer].get(),
-                            &a.attention.positionIds, &a.attention.decodeMeta,
-                            &a.attention.qsaScoreWorkspaces[layer],
-                            &a.attention.qsaSelectedWorkspaces[layer],
-                            &a.attention.verification.qsaRawKeys[layer],
-                            a.rows
-                        });
-                    }
-                    int maxCap = 0, cacheLayouts = 0, maxPageLen = 0;
-                    bool allowTC = false;
-                    if (!qwen4::FillBatchQsaPack(hostBase + g.qsaPackOffsets[layer], qsaReqs,
-                            num_key_value_heads, head_dim, indexerHeadDim, indexerCompressRatio, indexerBudget,
-                            device, maxCap, cacheLayouts, maxPageLen, allowTC)) return false;
-                    g.qsaMaxCaps[layer] = maxCap;
-                    qsaSig.push_back(uint64_t(maxCap));
-                    qsaSig.push_back(uint64_t(cacheLayouts));
-                    qsaSig.push_back(uint64_t(maxPageLen));
-                    qsaSig.push_back(uint64_t(allowTC));
+                    if (!fillQsaPack(layer, hostBase + g.qsaPackOffsets[layer], qsaSig)) return false;
                 }
             }
             signature.insert(signature.end(), qsaSig.begin(), qsaSig.end());
@@ -692,11 +708,9 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
 void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardState*> &frames,
                                     const std::vector<BatchedRequest*> &drafts) {
     const bool draft = !drafts.empty();
-    if (!g.activeTransfers.empty()) {
-        g.activeTransfers.erase(
-            std::remove_if(g.activeTransfers.begin(), g.activeTransfers.end(),
-                [](const auto &w) { return w.expired(); }),
-            g.activeTransfers.end());
+    for (auto it = g.activeTransfers.begin(); it != g.activeTransfers.end();) {
+        if (it->expired()) it = g.activeTransfers.erase(it);
+        else ++it;
     }
     if (g.indirectVerify && !draft && pleLayer >= g.firstLayer && pleLayer < g.endLayer && threadTpRank <= 0) {
         std::vector<void*> pleDests;
@@ -772,7 +786,7 @@ void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardSta
             if (frames.size() > 1 && frames[i]->work->requestState &&
                 frames[i]->work->requestState->mtpState &&
                 frames[i]->work->requestState->mtpState->targetCheckpoint.transfer) {
-                g.activeTransfers.push_back(frames[i]->work->requestState->mtpState->targetCheckpoint.transfer);
+                g.activeTransfers.insert(frames[i]->work->requestState->mtpState->targetCheckpoint.transfer);
             }
             auto copy = [&](Data &dst, const Data &src) {
                 if (src.dataDevice == CUDA && src.cudaData && !src.multiDeviceData) {

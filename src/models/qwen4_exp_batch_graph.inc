@@ -176,7 +176,8 @@ struct Qwen4ExpModel::BatchGraph {
     std::vector<float> candidateInvTemperatures;
     std::vector<const void*> children;
     std::vector<void*> handles;
-    std::vector<std::weak_ptr<Qwen4RuntimeTensorTransfer>> activeTransfers;
+    using TransferRef = std::weak_ptr<Qwen4RuntimeTensorTransfer>;
+    std::set<TransferRef, std::owner_less<TransferRef>> activeTransfers;
     bool ready = true, changed = false;
     int minWarmups = 1;
     Qwen4ExpModel *tpModel = nullptr;
