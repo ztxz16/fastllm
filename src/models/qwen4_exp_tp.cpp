@@ -683,7 +683,7 @@ namespace fastllm {
             }
         }
         if (tp.hasDFlash && tp.ranks[0]->dflash) {
-            tp.ranks[0]->dflash->RebindEmbeddingForTpRank0(*tp.ranks[0], devices[0]);
+            tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], devices[0]);
             if (tp2DraftHead) {
                 tp.ranks[0]->dflash->BindTp2DraftHeads(
                     devices, {&tp.ranks[0]->weight["lm_head.weight"], &tp.ranks[1]->weight["lm_head.weight"]});

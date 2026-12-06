@@ -59,7 +59,7 @@ namespace fastllm {
         void LaunchTp2PeerDraftHead(int peerDevice, int rows) {
             LaunchDFlashTp2PeerDraftHead(peerDevice, rows);
         }
-        void RebindEmbeddingForTpRank0(basellm &rankModel, int device);
+        void BindEmbedding(basellm &target, int device);
         bool PreparePrecomputeScratch(int device, int rows,
                                       Data &scComb, Data &scProj, Data &scProjBf16,
                                       Data &scCtx, Data &scHalf, Data &scAllKvFp16,
@@ -170,15 +170,14 @@ namespace fastllm {
                 auto current = it++;
                 if (current->first.rfind("dflash.", 0) == 0) weight.weight.insert(source.extract(current));
             }
-            for (const auto &name : {language_prefix + "embed_tokens.weight", std::string("lm_head.weight")}) {
-                Data &owner = source.at(name);
-                owner.ToDevice(CUDA, {device}, true);
-                Data &view = weight[name];
-                view.FakeFrom(owner, 0);
-                view.Resize(owner.dims);
-                view.name = name;
-                view.weightType = owner.weightType;
-            }
+            BindEmbedding(target, device);
+            Data &head = source.at("lm_head.weight");
+            head.ToDevice(CUDA, {device}, true);
+            Data &view = weight["lm_head.weight"];
+            view.FakeFrom(head, 0);
+            view.Resize(head.dims);
+            view.name = "lm_head.weight";
+            view.weightType = head.weightType;
             AssertInFastLLM(HasDFlashWeights(), "DFlash draft checkpoint is incomplete.");
             bound = true;
         }
@@ -251,19 +250,23 @@ namespace fastllm {
 #endif
     }
 
-    inline void QwenDFlashRuntime::RebindEmbeddingForTpRank0(basellm &rankModel, int device) {
+    inline void QwenDFlashRuntime::BindEmbedding(basellm &target, int device) {
 #ifdef USE_CUDA
         const std::string name = language_prefix + "embed_tokens.weight";
-        Data &owner = rankModel.weight.weight.at(name);
-        owner.ToDevice(CUDA, {device}, true);
+        Data &owner = target.weight.weight.at(name);
+        // Host TP ranks borrow the same table. Moving a rank's view to
+        // CUDA can release the CPU storage still used by its peers.
+        const bool hostLookup = owner.lockInCPU || GetLowMemMode() || !GetCudaEmbedding();
+        owner.ToDevice(hostLookup ? CPU : CUDA, {device}, true);
         Data &view = weight[name];
         view = Data();
         view.FakeFrom(owner, 0);
         view.Resize(owner.dims);
         view.name = name;
         view.weightType = owner.weightType;
+        view.lockInCPU = hostLookup;
 #else
-        (void)rankModel; (void)device;
+        (void)target; (void)device;
 #endif
     }
 
