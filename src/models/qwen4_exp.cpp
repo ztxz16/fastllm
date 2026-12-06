@@ -930,9 +930,10 @@ namespace fastllm {
 
 #ifdef USE_CUDA
     bool Qwen4ReusePrefillWorkspace(int sequence) {
+        if (sequence < 32 || FastllmCudaGraphIsCapturingFast()) return false;
         const char *value = std::getenv("FASTLLM_QWEN38_PREFILL_REUSE");
-        return sequence >= 32 && value && std::strcmp(value, "1") == 0 &&
-            !FastllmCudaGraphIsCapturingFast();
+        if (value) return std::strcmp(value, "1") == 0;
+        return sequence >= 32768 && qwen4ThreadTpExecution && FastllmCudaRuntimeArch() == 75;
     }
 
 #endif
@@ -11134,6 +11135,14 @@ namespace fastllm {
             HyperCombine(*hiddenStates, mlpOutput, mlpInjection,
                          *nextHiddenStates);
             std::swap(hiddenStates, nextHiddenStates);
+#ifdef USE_CUDA
+            // The old HC residual is dead at this boundary. At 32K it is a
+            // 1 GiB block that the next layer's MoE can reuse as scratch.
+            if (f.inputIds.dims[1] >= 32768 && !f.verificationCapture &&
+                (nextHiddenStates == &f.hiddenBuffers[0] || nextHiddenStates == &f.hiddenBuffers[1]) &&
+                !nextHiddenStates->cudaDataBorrowed && Qwen4ReusePrefillWorkspace(f.inputIds.dims[1]))
+                ReleasePrefillTemporary(*nextHiddenStates);
+#endif
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
         }

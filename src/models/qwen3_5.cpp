@@ -48,6 +48,7 @@
 #include "devices/cuda/fastllm-dflash-graph.h"
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
+#include "devices/cuda/fastllm-prefill-workspace.h"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 
 #include "devices/cuda/fastllm-cuda-gdn-prepare.h"
@@ -31186,6 +31187,10 @@ namespace fastllm {
         Data projected;
         RunDFlashLinear(combined, projectionWeight,
                *GetEmptyData(), projected);
+        // The draft only reuses a few rows during decode. Return the long
+        // prompt's staging allocation after the projection has consumed it.
+        if (tokens >= 32768 && !FastllmCudaGraphIsCapturingFast())
+            ReleasePrefillTemporary(combined);
         if (projected.dataType != DataType::BFLOAT16) {
             ToDataType(projected, DataType::BFLOAT16);
         }
