@@ -19176,12 +19176,12 @@ __global__ void FastllmDFlashScatterDraftProbsKernel(
     }
 }
 
-template<bool AddResidual>
+template<bool AddResidual, typename InT, typename OutT>
 __global__ void FastllmDFlashDynamicConvBf16Kernel(
-        const __nv_bfloat16 *__restrict__ source,
+        const InT *__restrict__ source,
         const __nv_bfloat16 *__restrict__ dynamicProjection,
         const __nv_bfloat16 *__restrict__ baseKernel,
-        __nv_bfloat16 *__restrict__ output,
+        OutT *__restrict__ output,
         int side, int tokenCount, int blockSize, int hiddenSize,
         int groupSize, int kernelSize) {
     int index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -19205,10 +19205,13 @@ __global__ void FastllmDFlashDynamicConvBf16Kernel(
         __nv_bfloat16 coefficient = __float2bfloat16_rn(
             __bfloat162float(dynamicProjection[dynamicIndex]) +
             __bfloat162float(baseKernel[baseIndex]));
-        __nv_bfloat16 product = __float2bfloat16_rn(
-            __bfloat162float(source[
-                (flatToken - tap) * hiddenSize + channel]) *
-            __bfloat162float(coefficient));
+        const InT input = source[(flatToken - tap) * hiddenSize + channel];
+        __nv_bfloat16 rounded;
+        if constexpr (std::is_same_v<InT, half>)
+            rounded = __float2bfloat16_rn(__half2float(input));
+        else
+            rounded = input;
+        __nv_bfloat16 product = __float2bfloat16_rn(__bfloat162float(rounded) * __bfloat162float(coefficient));
         if (tap == 0) {
             accumulated = product;
         } else {
@@ -19216,9 +19219,13 @@ __global__ void FastllmDFlashDynamicConvBf16Kernel(
                 __bfloat162float(accumulated) + __bfloat162float(product));
         }
     }
+    static_assert(!AddResidual || std::is_same_v<OutT, __nv_bfloat16>);
     if constexpr (AddResidual)
         accumulated = __float2bfloat16_rn(__bfloat162float(output[index]) + __bfloat162float(accumulated));
-    output[index] = accumulated;
+    if constexpr (std::is_same_v<OutT, half>)
+        output[index] = __float2half_rn(__bfloat162float(accumulated));
+    else
+        output[index] = accumulated;
 }
 
 struct alignas(16) DFlashBf16Channels {
@@ -19427,14 +19434,23 @@ static bool DFlashDynamicConv(
                 static_cast<const DFlashBf16Channels *>(baseKernel.cudaData),
                 output.cudaData, side, blockSize, packs, groupSize / 8);
         }
-    } else if (srcHalf || outHalf) {
-        return false;
     } else {
         const int total = tokenCount * hiddenSize;
-        FastllmDFlashDynamicConvBf16Kernel<AddResidual><<<(total + 255) / 256, 256, 0, cudaStreamPerThread>>>(
-                (const __nv_bfloat16 *)source.cudaData, (const __nv_bfloat16 *)dynamicProjection.cudaData,
-                (const __nv_bfloat16 *)baseKernel.cudaData, (__nv_bfloat16 *)output.cudaData,
+        auto launch = [&](const auto *src, auto *dst) {
+            FastllmDFlashDynamicConvBf16Kernel<AddResidual><<<(total + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                src, static_cast<const __nv_bfloat16 *>(dynamicProjection.cudaData),
+                static_cast<const __nv_bfloat16 *>(baseKernel.cudaData), dst,
                 side, tokenCount, blockSize, hiddenSize, groupSize, kernelSize);
+        };
+        if constexpr (AddResidual) {
+            auto *dst = static_cast<__nv_bfloat16 *>(output.cudaData);
+            if (srcHalf) launch(static_cast<const half *>(source.cudaData), dst);
+            else launch(static_cast<const __nv_bfloat16 *>(source.cudaData), dst);
+        } else {
+            const auto *src = static_cast<const __nv_bfloat16 *>(source.cudaData);
+            if (outHalf) launch(src, static_cast<half *>(output.cudaData));
+            else launch(src, static_cast<__nv_bfloat16 *>(output.cudaData));
+        }
     }
     cudaError_t state = cudaPeekAtLastError();
     if (state != cudaSuccess) {

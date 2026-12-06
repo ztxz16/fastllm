@@ -101,6 +101,38 @@ static void runCase(int queries,int cached,int runtime,int window,int group,int 
     }
 }
 
+// Compare mixed storage with the BF16 convolution and explicit casts at its boundaries.
+static void checkMixedDraftConvolution(int device, bool addResidual) {
+    constexpr int rows = 8, batch = 4, hidden = 48, group = 16, taps = 2;
+    const std::vector<int> shape{batch, rows, hidden};
+    std::vector<float> input(batch * rows * hidden), rounded(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = roundHalf((int(i % 157) - 76) / 53.0f);
+        rounded[i] = RoundFloat32ToBFloat16RNE(input[i]);
+    }
+    Data referenceInput(BFLOAT16, shape, rounded);
+    Data mixedInput(addResidual ? FLOAT16 : BFLOAT16, shape, addResidual ? input : rounded);
+    const std::vector<float> residual(input.size(), 0.1875f);
+    Data reference(BFLOAT16, shape, residual);
+    Data mixed(addResidual ? BFLOAT16 : FLOAT16, shape, residual);
+    Data dynamic(BFLOAT16, {batch, rows, 2, taps, hidden / group},
+                 std::vector<float>(batch * rows * 2 * taps * (hidden / group), 0.3125f));
+    Data base(BFLOAT16, {2, taps, hidden}, std::vector<float>(2 * taps * hidden, -0.09375f));
+    for (Data *tensor : {&referenceInput, &mixedInput, &reference, &mixed, &dynamic, &base})
+        tensor->ToDevice(DataDevice::CUDA, std::vector<int>{device});
+    auto conv = addResidual ? FastllmCudaDFlashDynamicConvAdd : FastllmCudaDFlashDynamicConv;
+    CHECK(conv(referenceInput, dynamic, base, reference, 1, rows, hidden, group, taps));
+    CHECK(conv(mixedInput, dynamic, base, mixed, 1, rows, hidden, group, taps));
+    CUDA(cudaDeviceSynchronize());
+    reference.ToDevice(DataDevice::CPU);
+    mixed.ToDevice(DataDevice::CPU);
+    for (size_t i = 0; i < input.size(); ++i) {
+        const auto ref = reinterpret_cast<const uint16_t *>(reference.cpuData)[i];
+        const auto expected = addResidual ? ref : float_to_half(BFloat16BitsToFloat32(ref));
+        CHECK(reinterpret_cast<const uint16_t *>(mixed.cpuData)[i] == expected);
+    }
+}
+
 int main(int argc,char **argv) {
     try {
         int count = 0;
@@ -108,6 +140,8 @@ int main(int argc,char **argv) {
         int device=argc>1?std::atoi(argv[1]):0;CUDA(cudaSetDevice(device));
         cudaDeviceProp prop;CUDA(cudaGetDeviceProperties(&prop,device));
         if(prop.major!=7 || prop.minor!=5) return 77;
+        checkMixedDraftConvolution(device, false);
+        checkMixedDraftConvolution(device, true);
         // Capacity padding poisons all unused slots. These cases cover growing
         // caches, window crossing, and rollback represented by partial blocks.
         for(int q:{1,2,4,8,16}) for(int cached:{0,1,127,128,129,2047,2048,2177})
