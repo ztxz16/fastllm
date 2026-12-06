@@ -3015,6 +3015,9 @@ namespace fastllm {
                     dictLocker.lock();
                     pastKeyValue1 = &model->responseContextDict.dicts[handles[0]]->pastKeyValues;
                     dictLocker.unlock();
+                    if (!pastKeyValue1->empty()) {
+                        model->HintPrefillTokens(&(*pastKeyValue1)[0].first, inputIds, prefillChunkSize);
+                    }
                     auto prefillStartTime = std::chrono::system_clock::now();
                     for (int st = 0; st < len; ) {
                         int curLen = std::min(prefillChunkSize, len - st);
@@ -4396,6 +4399,9 @@ namespace fastllm {
                                 } else if (isSingleText && seqLens[0] > first) {
                                     // A multimodal model owns its chunking and must receive the image payload.
                                     int len = seqLens[0];
+                                    if (!pastKeyValue1->empty()) {
+                                        model->HintPrefillTokens(&(*pastKeyValue1)[0].first, inputIds, part);
+                                    }
                                     for (int st = 0; st < len; ) {
                                         auto chunkStartTime = std::chrono::steady_clock::now();
                                         int curLen = std::min(st == 0 ? first : part, len - st);
@@ -4421,6 +4427,9 @@ namespace fastllm {
                                                             *positionIds[0], *pastKeyValue1, singleContext->multimodalInput,
                                                             generationConfigs[0], tokensManager, &logits);
                                     } else {
+                                        if (isSingleText && seqLens[0] >= 64 && !pastKeyValue1->empty()) {
+                                            model->HintPrefillTokens(&(*pastKeyValue1)[0].first, inputIds, part);
+                                        }
                                         ret = std::vector <int> {model->Forward(inputIds,
                                                                         attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],
                                                                         *positionIds[0],

@@ -103,6 +103,7 @@ namespace fastllm {
                 std::vector<float> *logits, int &outputToken) override;
 
         void WarmUp() override;
+        void HintPrefillTokens(const Data *cacheKey, const Data &allInputIds, int chunkSize) override;
         PagedCacheManager *GetPagedKVCacheManager(int layerIndex, bool isKey) const override;
         std::vector<std::pair<int, PagedCacheManager *>> GetPagedKVCacheManagers(
                 int layerIndex, bool isKey) const override;
@@ -275,6 +276,11 @@ namespace fastllm {
             // hidden state.
             std::shared_ptr<MtpRuntimeState> mtpState;
             bool mtpDisabled = false;
+            std::vector<int> prefillHintTokens;
+            int prefillHintChunkSize = 0;
+            size_t prefillHintCursor = 0;
+            DiskEmbeddingRowReader::Ticket nextChunkPlePrefetch;
+            std::shared_ptr<PinnedInputStaging> pleRawFp8Staging;
         };
 
         struct PrefillStageContext {
@@ -423,6 +429,15 @@ namespace fastllm {
             TargetRuntimeCheckpoint targetCheckpoint;
             bool targetCheckpointPrepared = false;
             TargetVerificationCapture targetCapture;
+            struct DiskPlePrefetchBatch {
+                DiskEmbeddingRowReader::Ticket ticket;
+                size_t requests = 0;
+            };
+            std::shared_ptr<DiskPlePrefetchBatch> plePrefetchBatch;
+            std::vector<int> plePrefetchTokens;
+            int plePrefetchP1 = -1;
+            int plePrefetchP2 = -1;
+            size_t plePrefetchSlot = 0;
         };
 
         struct PrefixLayerSnapshot {
@@ -620,6 +635,7 @@ namespace fastllm {
                                  Data &normalized,
                                  Data *normalizedStorage = nullptr);
 
+        void AppendPLEDiskRows(int token, int &previous1, int &previous2, std::vector<int32_t> &rows) const;
         int64_t PLEHashRow(const int *shifted, int head) const;
         void RunPLE(const Data &hyperInput, const Data &inputIds,
                     RequestState &state, Data &output,

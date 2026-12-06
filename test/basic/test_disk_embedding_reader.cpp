@@ -96,7 +96,9 @@ int main() {
                     DiskEmbeddingRowReader::Ticket pending;
                     {
                         DiskEmbeddingRowReader reader(f.weight, 0);
-                        pending = reader.ReadAsync({34, 0, 17, 17});
+                        std::vector<int32_t> rows(512);
+                        for (size_t i = 0; i < rows.size(); ++i) rows[i] = (i * 17) % 35;
+                        pending = reader.ReadAsync(rows);
                     }
                     Verify(f, pending); // destruction drains outstanding work
                     std::cout << "PASS reader " << direct << ' ' << (int)types.first << ' ' << columns << '\n';

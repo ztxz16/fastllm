@@ -758,6 +758,25 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
         decodeEmbedding.Stage(graph, hidden[0], hcCount);
         bool independentPinnedPle = false;
+        DiskEmbeddingRowReader::Ticket pendingDiskPleTicket;
+        bool hasPendingDiskPle = false;
+        float pendingDiskPleTable[256];
+        size_t pendingDiskPleBytes = 0;
+        auto finishPendingDiskPle = [&](bool runDecode) {
+            if (!hasPendingDiskPle) return;
+            const auto &raw = pendingDiskPleTicket.values.get();
+            AssertInFastLLM(raw.size() == pendingDiskPleBytes, "Qwen packed disk PLE size mismatch");
+            std::memcpy(graph->rawPle.host, raw.data(), pendingDiskPleBytes);
+            graph->rawPle.Submit(graph->rawPle.storage, pendingDiskPleBytes);
+            if (runDecode) {
+                AssertInFastLLM(FastllmCudaDecodeFp8Lookup(
+                    static_cast<uint8_t *>(graph->rawPle.storage.cudaData),
+                    static_cast<float *>(graph->pleEmbeddings.cudaData),
+                    int(pendingDiskPleBytes), pendingDiskPleTable),
+                    "Qwen packed disk PLE FP8 decode failed");
+            }
+            hasPendingDiskPle = false;
+        };
 #if !defined(USE_ROCM)
         if (graph && pleLayer >= firstLayer && pleLayer < endLayer &&
             independentDecode && threadTpRank <= 0) {
@@ -862,7 +881,85 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 if (!ThreadTpAllTrue(true) && !graph->changed) graph->Reset();
             }
 #endif
-            if (!batchPinnedPle) for (size_t i = 0; i < frames.size(); ++i) {
+            graph->usePackedDiskPle = false;
+            if (!batchPinnedPle && !independentDecode && threadTpRank <= 0 && pleDiskReader && !frames.empty() &&
+                int64_t(ngramHeads) * ngramHeadDim == pleEmbedDim) {
+                const std::string pleEmbPrefix = languagePrefix + "layers." + std::to_string(pleLayer) +
+                    ".ple.ple_embedding.ngram_embedding.";
+                auto shardIt = weight.weight.find(pleEmbPrefix + "shard_0.weight");
+                auto scaleIt = weight.weight.find(pleEmbPrefix + "weight_scale");
+                bool canPackDiskPle = shardIt != weight.weight.end() && scaleIt != weight.weight.end() &&
+                    shardIt->second.isDiskWeight && shardIt->second.dataType == DataType::FP8_E4M3 &&
+                    pleNgramDiskWeight.isDiskWeight && pleNgramDiskWeight.dataType == DataType::FP8_E4M3 &&
+                    scaleIt->second.cpuData != nullptr && size_t(rows) * size_t(pleEmbedDim) <= size_t(INT_MAX);
+                for (size_t i = 0; i < frames.size() && canPackDiskPle; ++i) {
+                    const auto &f = *frames[i]->work;
+                    if (!f.hostInputTokens || int(f.hostInputTokens->size()) != f.inputIds.dims[1] ||
+                        f.plePrefetch.values.valid()) {
+                        canPackDiskPle = false;
+                    }
+                }
+                if (canPackDiskPle) {
+                    if (scaleIt->second.dataDevice != DataDevice::CPU) scaleIt->second.ToDevice(DataDevice::CPU);
+                    if (scaleIt->second.dataType != DataType::FLOAT32) ToDataType(scaleIt->second, DataType::FLOAT32);
+                    const float pleScaleVal = *reinterpret_cast<const float *>(scaleIt->second.cpuData);
+                    static const FP8E4M3ToFP32Manager fp8Decoder;
+                    for (int t = 0; t < 256; ++t) pendingDiskPleTable[t] = fp8Decoder.dict[t] * pleScaleVal;
+                    std::shared_ptr<MtpRuntimeState::DiskPlePrefetchBatch> matchedPrefetch;
+                    if (!frames.empty() && frames[0]->work->requestState->mtpState &&
+                        frames[0]->work->requestState->mtpState->plePrefetchBatch &&
+                        frames[0]->work->requestState->mtpState->plePrefetchBatch->ticket.values.valid() &&
+                        frames[0]->work->requestState->mtpState->plePrefetchBatch->requests == frames.size()) {
+                        matchedPrefetch = frames[0]->work->requestState->mtpState->plePrefetchBatch;
+                        for (size_t i = 0; i < frames.size(); ++i) {
+                            const auto &f = *frames[i]->work;
+                            const auto *mtp = f.requestState->mtpState.get();
+                            const int p1 = f.requestState->previousToken1 < 0 ? eosToken : f.requestState->previousToken1;
+                            const int p2 = f.requestState->previousToken2 < 0 ? eosToken : f.requestState->previousToken2;
+                            if (!mtp || mtp->plePrefetchBatch != matchedPrefetch ||
+                                mtp->plePrefetchSlot != i ||
+                                mtp->plePrefetchP1 != p1 || mtp->plePrefetchP2 != p2 ||
+                                mtp->plePrefetchTokens != *f.hostInputTokens) {
+                                matchedPrefetch.reset();
+                                break;
+                            }
+                        }
+                    }
+                    std::vector<int32_t> allDiskRows;
+                    if (!matchedPrefetch) allDiskRows.reserve(size_t(rows) * ngramHeads);
+                    for (auto *frame : frames) {
+                        auto &f = *frame->work;
+                        auto &state = *f.requestState;
+                        if (state.mtpState) state.mtpState->plePrefetchBatch.reset();
+                        int p1 = state.previousToken1 < 0 ? eosToken : state.previousToken1;
+                        int p2 = state.previousToken2 < 0 ? eosToken : state.previousToken2;
+                        for (int token : *f.hostInputTokens) {
+                            if (matchedPrefetch) AdvancePLEHistory(token, eosToken, p1, p2);
+                            else AppendPLEDiskRows(token, p1, p2, allDiskRows);
+                        }
+                        state.previousToken1 = p1;
+                        state.previousToken2 = p2;
+                        state.processedTokens.insert(state.processedTokens.end(),
+                            f.hostInputTokens->begin(), f.hostInputTokens->end());
+                    }
+                    pendingDiskPleTicket = matchedPrefetch ? std::move(matchedPrefetch->ticket)
+                                                          : pleDiskReader->ReadAsync(allDiskRows);
+                    pendingDiskPleBytes = size_t(rows) * size_t(pleEmbedDim);
+                    graph->rawPle.device = stageDevice;
+                    graph->rawPle.ReserveHost(pendingDiskPleBytes);
+                    AssertInFastLLM(
+                        Qwen4PrepareDecodeGraphWorkspace(graph->rawPle.storage, INT8, {int(pendingDiskPleBytes)}, stageDevice) &&
+                        Qwen4PrepareDecodeGraphWorkspace(graph->pleEmbeddings, FLOAT32, {1, rows, pleEmbedDim}, stageDevice),
+                        "Qwen packed disk PLE workspace allocation failed");
+                    graph->usePackedDiskPle = true;
+                    hasPendingDiskPle = true;
+                }
+            }
+            if (graph->usePackedDiskPle != graph->capturedPackedDiskPle) {
+                if (!graph->changed) graph->Reset();
+                graph->capturedPackedDiskPle = graph->usePackedDiskPle;
+            }
+            if (!batchPinnedPle && !hasPendingDiskPle) for (size_t i = 0; i < frames.size(); ++i) {
                 auto &f = *frames[i]->work;
                 if (threadTpRank > 0) {
                     auto &history = f.requestState->processedTokens;
@@ -937,7 +1034,16 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             auto &table = weights[layer];
             if (expertSteps.Begin(graph->device, table.data(), table.size(), num_experts_per_tok)) break;
         }
-        AssertInFastLLM(graph->Replay(), "Qwen cross-request target graph replay failed");
+        if (graph->HasSplitPleGraph() && hasPendingDiskPle) {
+            AssertInFastLLM(FastllmCudaGraphLaunch(graph->residentExec),
+                "Qwen cross-request target graph part0 replay failed");
+            finishPendingDiskPle(false);
+            AssertInFastLLM(FastllmCudaGraphLaunch(graph->residentExecPart1),
+                "Qwen cross-request target graph part1 replay failed");
+        } else {
+            finishPendingDiskPle(true);
+            AssertInFastLLM(graph->Replay(), "Qwen cross-request target graph replay failed");
+        }
     } else
 #endif
     {
@@ -1002,8 +1108,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #ifdef USE_CUDA
     const bool flatWholeGraph = graph && decodeEmbedding.weight;
 #endif
-    auto runLayers = [&] {
-    for (int layer = firstLayer; layer < endLayer; ++layer) {
+    auto runLayerRange = [&](int rangeBegin, int rangeEnd, bool runHead) {
+    for (int layer = rangeBegin; layer < rangeEnd; ++layer) {
         ApplyDeviceMap(deviceMap, layer + 1, block_cnt);
         Data localInput, localInjection, localOutput;
 #ifdef USE_CUDA
@@ -1055,17 +1161,20 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #endif
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (threadTpRank <= 0 && !grouped && graph && !independentDecode &&
-                graph->usePinnedPle && (frames.size() > 1 || graph->indirectVerify) && graph->pleEmbeddings.cudaData &&
+                ((graph->usePinnedPle && (frames.size() > 1 || graph->indirectVerify)) || graph->usePackedDiskPle) &&
+                graph->pleEmbeddings.cudaData &&
                 graph->pleEmbeddings.dims == std::vector<int>({1, rows, pleEmbedDim})) {
-                for (size_t i = 0; i < frames.size(); ++i) {
-                    auto &f = *frames[i]->work;
-                    AssertInFastLLM(FastllmCudaQwen4GatherPinnedPle(
-                        pinnedPleCtx,
-                        static_cast<const int32_t *>(graph->tokenUpload.storage.cudaData) + starts[i],
-                        static_cast<const int32_t *>(graph->pleHistoryUpload.storage.cudaData) + 2 * i,
-                        static_cast<float *>(graph->pleEmbeddings.cudaData) + size_t(starts[i]) * pleEmbedDim,
-                        f.inputIds.dims[1]),
-                        "Qwen batched pinned GPU PLE gather failed");
+                if (graph->usePinnedPle) {
+                    for (size_t i = 0; i < frames.size(); ++i) {
+                        auto &f = *frames[i]->work;
+                        AssertInFastLLM(FastllmCudaQwen4GatherPinnedPle(
+                            pinnedPleCtx,
+                            static_cast<const int32_t *>(graph->tokenUpload.storage.cudaData) + starts[i],
+                            static_cast<const int32_t *>(graph->pleHistoryUpload.storage.cudaData) + 2 * i,
+                            static_cast<float *>(graph->pleEmbeddings.cudaData) + size_t(starts[i]) * pleEmbedDim,
+                            f.inputIds.dims[1]),
+                            "Qwen batched pinned GPU PLE gather failed");
+                    }
                 }
                 const std::string plePrefix = languagePrefix + "layers." + std::to_string(layer) + ".ple.";
                 Data allKey, allQuery, allVal;
@@ -1293,28 +1402,51 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     };
 #ifdef USE_CUDA
     if (graph && !flatWholeGraph) {
-        if (endLayer == block_cnt) graph->Dense(block_cnt*3, head);
+        if (runHead && endLayer == block_cnt) graph->Dense(block_cnt*3, head);
     } else
 #endif
-    if (endLayer == block_cnt) head();
+    if (runHead && endLayer == block_cnt) head();
     };
 #ifdef USE_CUDA
-    if (flatWholeGraph) {
+    const bool splitFlatPle = flatWholeGraph && hasPendingDiskPle && pleLayer > firstLayer && pleLayer < endLayer;
+    if (splitFlatPle) {
         if (threadTpRank < 0) graph->PrepareCandidates(frames, weight["lm_head.weight"].dims.front());
         graph->Dense(0, [&] {
             AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
                 *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
-            runLayers();
+            runLayerRange(firstLayer, pleLayer, false);
+        });
+        finishPendingDiskPle(false);
+        graph->Dense(1, [&] {
+            AssertInFastLLM(FastllmCudaDecodeFp8Lookup(
+                static_cast<uint8_t *>(graph->rawPle.storage.cudaData),
+                static_cast<float *>(graph->pleEmbeddings.cudaData),
+                int(pendingDiskPleBytes), pendingDiskPleTable),
+                "Qwen packed disk PLE FP8 decode failed");
+            runLayerRange(pleLayer, endLayer, true);
             if (threadTpRank < 0) graph->CollectCandidates();
         });
-    } else
+    } else if (flatWholeGraph) {
+        finishPendingDiskPle(true);
+        if (threadTpRank < 0) graph->PrepareCandidates(frames, weight["lm_head.weight"].dims.front());
+        graph->Dense(0, [&] {
+            AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
+                *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
+            runLayerRange(firstLayer, endLayer, true);
+            if (threadTpRank < 0) graph->CollectCandidates();
+        });
+    } else {
+        finishPendingDiskPle(true);
+        runLayerRange(firstLayer, endLayer, true);
+    }
+#else
+    runLayerRange(firstLayer, endLayer, true);
 #endif
-    runLayers();
 #ifdef USE_CUDA
     if (graph) {
         const bool verifying = std::any_of(frames.begin(), frames.end(),
             [](const ForwardState *frame) { return frame->work->verificationCapture != nullptr; });
-        graph->Seal(verifying ? "verify" : "decode", rows, flatWholeGraph);
+        graph->Seal(verifying ? "verify" : "decode", rows, flatWholeGraph, splitFlatPle);
     }
 #endif
     }
@@ -2057,6 +2189,34 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 if (r.state->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
                     mtp.targetCheckpoint.transfer->Synchronize();
                 }
+            }
+            if (pleDiskReader != nullptr && pleLayer >= 0 && !verifyReqs.empty() &&
+                pleNgramDiskWeight.isDiskWeight && pleNgramDiskWeight.dataType == DataType::FP8_E4M3) {
+                std::vector<int32_t> prefetchRows;
+                size_t totalToks = 0;
+                for (auto *rp : verifyReqs) totalToks += 1 + rp->state->mtpState->proposals.size();
+                prefetchRows.reserve(totalToks * ngramHeads);
+                auto batchPrefetch = std::make_shared<MtpRuntimeState::DiskPlePrefetchBatch>();
+                batchPrefetch->requests = verifyReqs.size();
+                for (size_t k = 0; k < verifyReqs.size(); ++k) {
+                    auto &r = *verifyReqs[k];
+                    auto &mtp = *r.state->mtpState;
+                    mtp.plePrefetchTokens.clear();
+                    mtp.plePrefetchTokens.reserve(1 + mtp.proposals.size());
+                    mtp.plePrefetchTokens.push_back(r.output.back());
+                    mtp.plePrefetchTokens.insert(mtp.plePrefetchTokens.end(),
+                        mtp.proposals.begin(), mtp.proposals.end());
+                    int p1 = r.state->previousToken1 < 0 ? eosToken : r.state->previousToken1;
+                    int p2 = r.state->previousToken2 < 0 ? eosToken : r.state->previousToken2;
+                    mtp.plePrefetchP1 = p1;
+                    mtp.plePrefetchP2 = p2;
+                    mtp.plePrefetchSlot = k;
+                    for (int tok : mtp.plePrefetchTokens) {
+                        AppendPLEDiskRows(tok, p1, p2, prefetchRows);
+                    }
+                    mtp.plePrefetchBatch = batchPrefetch;
+                }
+                batchPrefetch->ticket = pleDiskReader->ReadAsync(prefetchRows);
             }
         }
     }

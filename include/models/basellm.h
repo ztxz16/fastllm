@@ -756,6 +756,7 @@ namespace fastllm {
         virtual void SetChunkedPrefillSize(int size);
 
         virtual int GetChunkedPrefillSize();
+        virtual void HintPrefillTokens(const Data *cacheKey, const Data &allInputIds, int chunkSize) {}
 
         // Maximum aggregate token count when several independent short
         // prompts are combined into one prefill.  This is normally identical

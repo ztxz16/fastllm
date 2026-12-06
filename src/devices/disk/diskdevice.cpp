@@ -441,9 +441,9 @@ namespace fastllm {
     };
 
     static void ReadDiskPartRange(const DiskWeightPart &part, uint64_t offset,
-                                  uint64_t bytes, uint8_t *dst) {
-        AssertInFastLLM(offset <= part.bytes && bytes <= part.bytes - offset,
-                        "Disk weight read range is out of bounds: " + part.fileName + "\n");
+                                  uint64_t bytes, uint8_t *dst, int cachedFd = -1) {
+        if (offset > part.bytes || bytes > part.bytes - offset)
+            ErrorInFastLLM("Disk weight read range is out of bounds: " + part.fileName + "\n");
         if (bytes == 0) {
             return;
         }
@@ -453,7 +453,7 @@ namespace fastllm {
             memcpy(dst, direct.Get(), bytes);
             return;
         }
-        int fd = GetDiskFileCache().Get(part.fileName);
+        const int fd = cachedFd >= 0 ? cachedFd : GetDiskFileCache().Get(part.fileName);
         uint64_t done = 0;
         while (done < bytes) {
             ssize_t ret = pread(fd, dst + done, bytes - done,
@@ -1463,17 +1463,24 @@ namespace fastllm {
     }
 
     struct DiskEmbeddingRowReader::Impl {
+        static constexpr size_t kCacheStripes = 64;
         struct Part {
             DiskWeightPart metadata;
             size_t first, count, rowBytes;
+            int fd = -1;
         };
         struct Batch {
             std::vector<int32_t> rows;
             std::vector<uint8_t> bytes;
+            std::vector<size_t> missIndices;
             std::vector<std::pair<size_t, size_t>> duplicates;
             std::promise<std::vector<uint8_t>> promise;
-            size_t remaining = 0;
+            std::atomic<size_t> nextMiss{0};
+            std::atomic<size_t> remaining{0};
+            std::mutex errorMutex;
             std::exception_ptr error;
+            bool prepared = true;
+            bool preparing = false;
         };
         std::vector<Part> parts;
         DataType type;
@@ -1481,12 +1488,15 @@ namespace fastllm {
         int columns;
         std::vector<int32_t> tags;
         std::vector<uint8_t> cache;
+        std::array<std::mutex, kCacheStripes> cacheMutexes;
         mutable std::mutex mutex;
         std::condition_variable ready;
-        std::deque<std::pair<std::shared_ptr<Batch>, size_t>> queue;
+        std::deque<std::shared_ptr<Batch>> batchQueue;
         std::vector<std::thread> workers;
         bool stopping = false;
-        Stats stats;
+        std::atomic<size_t> statRequests{0};
+        std::atomic<size_t> statHits{0};
+        std::atomic<size_t> statReads{0};
 
         Impl(const Data &weight, size_t budget, int threads)
             : type(weight.dataType), rowBytes(DiskTypeRowBytes(type, weight.dims.at(1), weight)),
@@ -1498,15 +1508,15 @@ namespace fastllm {
             for (const auto &part : weight.diskWeightParts) {
                 if (part.isScalePart) continue;
                 const size_t count = DiskPartRows(part);
+                int fd = !DiskDirectIoEnabled() ? GetDiskFileCache().Get(part.fileName) : -1;
                 parts.push_back({part, first, count,
-                    DiskTypeRowBytes(part.sourceDataType, columns, weight)});
+                    DiskTypeRowBytes(part.sourceDataType, columns, weight), fd});
                 first += count;
             }
             AssertInFastLLM(first == rows, "Disk embedding reader shard rows mismatch.\n");
             const size_t slots = std::min(rows, budget / (rowBytes + sizeof(int32_t)));
             tags.assign(slots, -1);
             cache.resize(slots * rowBytes);
-            stats.cacheBytes = slots * (rowBytes + sizeof(int32_t));
             try {
                 for (int i = 0; i < threads; ++i) workers.emplace_back([this] { Work(); });
             } catch (...) {
@@ -1523,20 +1533,29 @@ namespace fastllm {
         size_t Slot(int32_t row) const {
             return (size_t)row % tags.size();
         }
-        void Read(int32_t row, uint8_t *dst) {
-            for (const auto &part : parts) {
-                if ((size_t)row < part.first || (size_t)row - part.first >= part.count) continue;
-                const uint64_t offset = ((size_t)row - part.first) * part.rowBytes;
-                if (part.metadata.sourceDataType == type) {
-                    ReadDiskPartRange(part.metadata, offset, part.rowBytes, dst);
-                } else {
-                    std::vector<uint8_t> source(part.rowBytes);
-                    ReadDiskPartRange(part.metadata, offset, part.rowBytes, source.data());
-                    ConvertDiskPart(dst, type, source.data(), part.metadata.sourceDataType, columns);
-                }
-                return;
+        const Part &FindPart(int32_t row) const {
+            const size_t r = (size_t)row;
+            size_t lo = 0, hi = parts.size();
+            while (lo + 1 < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (parts[mid].first <= r) lo = mid;
+                else hi = mid;
             }
+            const Part &part = parts[lo];
+            if (r >= part.first && r - part.first < part.count) return part;
             ErrorInFastLLM("Disk embedding reader row is out of bounds.\n");
+            return parts[0];
+        }
+        void Read(int32_t row, uint8_t *dst) {
+            const Part &part = FindPart(row);
+            const uint64_t offset = ((size_t)row - part.first) * part.rowBytes;
+            if (part.metadata.sourceDataType == type) {
+                ReadDiskPartRange(part.metadata, offset, part.rowBytes, dst, part.fd);
+            } else {
+                std::vector<uint8_t> source(part.rowBytes);
+                ReadDiskPartRange(part.metadata, offset, part.rowBytes, source.data(), part.fd);
+                ConvertDiskPart(dst, type, source.data(), part.metadata.sourceDataType, columns);
+            }
         }
         void Complete(Batch &batch) {
             if (batch.error) {
@@ -1549,33 +1568,118 @@ namespace fastllm {
                 batch.promise.set_value(std::move(batch.bytes));
             }
         }
+        void PrepareBatch(Batch &batch) {
+            const auto &rlist = batch.rows;
+            AssertInFastLLM(rlist.size() <= std::numeric_limits<size_t>::max() / rowBytes,
+                            "Disk embedding reader batch is too large.\n");
+            batch.bytes.resize(rlist.size() * rowBytes);
+            for (int32_t row : rlist) AssertInFastLLM(row >= 0 && (size_t)row < rows,
+                                                      "Disk embedding reader invalid row.\n");
+            struct DedupSlot { int32_t key; uint32_t idx; };
+            constexpr size_t kStackCap = 1024;
+            DedupSlot stackTable[kStackCap];
+            std::vector<DedupSlot> heapTable;
+            size_t cap = 16;
+            while (cap < rlist.size() * 2) cap <<= 1;
+            DedupSlot *table = stackTable;
+            if (cap > kStackCap) {
+                heapTable.assign(cap, {-1, 0});
+                table = heapTable.data();
+            } else {
+                for (size_t s = 0; s < cap; ++s) stackTable[s].key = -1;
+            }
+            const size_t mask = cap - 1;
+            batch.missIndices.reserve(rlist.size());
+            statRequests.fetch_add(rlist.size(), std::memory_order_relaxed);
+            size_t localHits = 0;
+            for (size_t i = 0; i < rlist.size(); ++i) {
+                const int32_t rowId = rlist[i];
+                size_t h = (uint32_t(rowId) * 2654435761u) & mask;
+                uint32_t prevIdx = UINT32_MAX;
+                while (table[h].key != -1) {
+                    if (table[h].key == rowId) { prevIdx = table[h].idx; break; }
+                    h = (h + 1) & mask;
+                }
+                if (prevIdx != UINT32_MAX) {
+                    batch.duplicates.emplace_back(i, size_t(prevIdx));
+                } else {
+                    table[h] = {rowId, uint32_t(i)};
+                    if (!tags.empty()) {
+                        const size_t slot = Slot(rowId);
+                        std::lock_guard<std::mutex> clock(cacheMutexes[slot & (kCacheStripes - 1)]);
+                        if (tags[slot] == rowId) {
+                            memcpy(batch.bytes.data() + i * rowBytes,
+                                   cache.data() + slot * rowBytes, rowBytes);
+                            ++localHits;
+                        } else {
+                            batch.missIndices.push_back(i);
+                        }
+                    } else {
+                        batch.missIndices.push_back(i);
+                    }
+                }
+            }
+            if (localHits) statHits.fetch_add(localHits, std::memory_order_relaxed);
+            batch.remaining.store(batch.missIndices.size(), std::memory_order_release);
+        }
         void Work() {
             while (true) {
                 std::shared_ptr<Batch> batch;
-                size_t index;
+                size_t missPos = 0;
                 {
                     std::unique_lock<std::mutex> lock(mutex);
-                    ready.wait(lock, [&] { return stopping || !queue.empty(); });
-                    if (queue.empty()) return;
-                    batch = queue.front().first;
-                    index = queue.front().second;
-                    queue.pop_front();
+                    while (true) {
+                        ready.wait(lock, [&] {
+                            return batchQueue.empty() ? stopping : !batchQueue.front()->preparing;
+                        });
+                        if (batchQueue.empty()) return;
+                        batch = batchQueue.front();
+                        if (!batch->prepared) {
+                            batch->preparing = true;
+                            lock.unlock();
+                            try { PrepareBatch(*batch); }
+                            catch (...) { batch->error = std::current_exception(); }
+                            lock.lock();
+                            batch->preparing = false;
+                            batch->prepared = true;
+                            if (batch->error || batch->missIndices.empty()) {
+                                batchQueue.pop_front();
+                                Complete(*batch);
+                                ready.notify_all();
+                                continue;
+                            }
+                            ready.notify_all();
+                        }
+                        missPos = batch->nextMiss.fetch_add(1, std::memory_order_relaxed);
+                        if (missPos < batch->missIndices.size()) {
+                            if (missPos + 1 >= batch->missIndices.size()) batchQueue.pop_front();
+                            break;
+                        }
+                        batchQueue.pop_front();
+                    }
                 }
-                uint8_t *dst = batch->bytes.data() + index * rowBytes;
-                std::exception_ptr error;
-                try { Read(batch->rows[index], dst); }
-                catch (...) { error = std::current_exception(); }
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    ++stats.reads;
+                const size_t totalMisses = batch->missIndices.size();
+                while (true) {
+                    const size_t index = batch->missIndices[missPos];
+                    uint8_t *dst = batch->bytes.data() + index * rowBytes;
+                    std::exception_ptr error;
+                    try { Read(batch->rows[index], dst); }
+                    catch (...) { error = std::current_exception(); }
+                    statReads.fetch_add(1, std::memory_order_relaxed);
                     if (error) {
+                        std::lock_guard<std::mutex> elock(batch->errorMutex);
                         if (!batch->error) batch->error = error;
                     } else if (!tags.empty()) {
                         const size_t slot = Slot(batch->rows[index]);
+                        std::lock_guard<std::mutex> clock(cacheMutexes[slot & (kCacheStripes - 1)]);
                         memcpy(cache.data() + slot * rowBytes, dst, rowBytes);
                         tags[slot] = batch->rows[index];
                     }
-                    if (--batch->remaining == 0) Complete(*batch);
+                    if (batch->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        Complete(*batch);
+                    }
+                    missPos = batch->nextMiss.fetch_add(1, std::memory_order_relaxed);
+                    if (missPos >= totalMisses) break;
                 }
             }
         }
@@ -1586,37 +1690,28 @@ namespace fastllm {
     DiskEmbeddingRowReader::~DiskEmbeddingRowReader() = default;
     size_t DiskEmbeddingRowReader::RowBytes() const { return impl->rowBytes; }
     DiskEmbeddingRowReader::Stats DiskEmbeddingRowReader::GetStats() const {
-        std::lock_guard<std::mutex> lock(impl->mutex);
-        return impl->stats;
+        Stats s;
+        s.cacheBytes = impl->cache.size() + impl->tags.size() * sizeof(int32_t);
+        s.requests = impl->statRequests.load(std::memory_order_relaxed);
+        s.hits = impl->statHits.load(std::memory_order_relaxed);
+        s.reads = impl->statReads.load(std::memory_order_relaxed);
+        return s;
     }
     DiskEmbeddingRowReader::Ticket DiskEmbeddingRowReader::ReadAsync(const std::vector<int32_t> &rows) {
         auto batch = std::make_shared<Impl::Batch>();
         batch->rows = rows;
-        AssertInFastLLM(rows.size() <= std::numeric_limits<size_t>::max() / impl->rowBytes,
-                        "Disk embedding reader batch is too large.\n");
-        batch->bytes.resize(rows.size() * impl->rowBytes);
         Ticket ticket{rows, batch->promise.get_future().share()};
-        // Validate before publishing any work, including on error paths.
-        for (int32_t row : rows) AssertInFastLLM(row >= 0 && (size_t)row < impl->rows,
-                                               "Disk embedding reader invalid row.\n");
-        std::unordered_map<int32_t, size_t> previous;
+        batch->prepared = rows.size() <= 256;
+        if (batch->prepared) {
+            impl->PrepareBatch(*batch);
+            if (batch->missIndices.empty()) {
+                impl->Complete(*batch);
+                return ticket;
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(impl->mutex);
-            impl->stats.requests += rows.size();
-            for (size_t i = 0; i < rows.size(); ++i) {
-                auto inserted = previous.emplace(rows[i], i);
-                if (!inserted.second) {
-                    batch->duplicates.emplace_back(i, inserted.first->second);
-                } else if (!impl->tags.empty() && impl->tags[impl->Slot(rows[i])] == rows[i]) {
-                    memcpy(batch->bytes.data() + i * impl->rowBytes,
-                           impl->cache.data() + impl->Slot(rows[i]) * impl->rowBytes, impl->rowBytes);
-                    ++impl->stats.hits;
-                } else {
-                    impl->queue.emplace_back(batch, i);
-                    ++batch->remaining;
-                }
-            }
-            if (batch->remaining == 0) impl->Complete(*batch);
+            impl->batchQueue.push_back(batch);
         }
         impl->ready.notify_all();
         return ticket;

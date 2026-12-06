@@ -24,6 +24,8 @@ struct Qwen4ExpModel::BatchGraph {
     PinnedInputStaging pleUpload, decodeUpload, tokenUpload, pleHistoryUpload;
     bool usePinnedPle = false;
     bool capturedPinnedPle = false;
+    bool usePackedDiskPle = false;
+    bool capturedPackedDiskPle = false;
     bool indirectVerify = false;
     bool pleHistoryInPlace = false;
     bool indirectSpecIsDecode = false;
@@ -156,7 +158,9 @@ struct Qwen4ExpModel::BatchGraph {
     MtpDraftCudaGraphState recorder;
     HybridMoeGraph complete;
     void *residentExec = nullptr; // Borrowed from recorder until Reset().
+    void *residentExecPart1 = nullptr; // Optional post-PLE segment for overlapped disk PLE.
     bool CanReplay() const { return residentExec || complete; }
+    bool HasSplitPleGraph() const { return residentExec != nullptr && residentExecPart1 != nullptr; }
     bool Replay() { return residentExec ? FastllmCudaGraphLaunch(residentExec) : complete.Launch(); }
     // Candidate scores are optional. Incompatible requests sample the full
     // logits without changing captured addresses or the graph signature.
@@ -174,6 +178,7 @@ struct Qwen4ExpModel::BatchGraph {
         }
         activeTransfers.clear();
         residentExec = nullptr;
+        residentExecPart1 = nullptr;
         complete.Reset();
         candidateInvTemperature = 0.f;
         stagedNextInputs.clear(); nextPleKeys.clear();
@@ -240,9 +245,13 @@ struct Qwen4ExpModel::BatchGraph {
             AddTo(layer.output, layer.moe.result.sharedOutput);
         }
     }
-    void Seal(const char *phase, int rows, bool resident = false) {
-        if (resident && ready) residentExec = recorder.segments.at(0).exec;
-        bool sealed = resident ? residentExec != nullptr : ready && complete.Compose(children, std::move(handles));
+    void Seal(const char *phase, int rows, bool resident = false, bool splitPle = false) {
+        if (resident && ready) {
+            residentExec = recorder.segments.at(0).exec;
+            if (splitPle) residentExecPart1 = recorder.segments.at(1).exec;
+        }
+        bool sealed = resident ? (residentExec != nullptr && (!splitPle || residentExecPart1 != nullptr))
+                               : ready && complete.Compose(children, std::move(handles));
         if (tpModel && !tpModel->ThreadTpAllTrue(sealed)) { complete.Reset(); residentExec = nullptr; sealed = false; }
         if (sealed)
             std::fprintf(stderr, "[Fastllm] Qwen cross-request %s full graph ready: requests=%zu rows=%d cuda:%d.\n",
