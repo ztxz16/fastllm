@@ -1788,7 +1788,6 @@ namespace {
             index, row * blockChannels + channel, row * groups + group);
     }
 
-#ifndef USE_ROCM
     template<class Block>
     __device__ __forceinline__ float4 Qwen4LoadBlock4(const Block *block, uint64_t index) {
         if constexpr (std::is_same_v<Block, float>) {
@@ -1804,6 +1803,7 @@ namespace {
         }
     }
 
+#ifndef USE_ROCM
     // Match the ordinary 512-thread RMS reduction. Retain the combined residual
     // until its scale is known, then write the already-rounded projection input.
     // The grouped gate reads the FP32 residual again after the HC projections.
@@ -3877,14 +3877,14 @@ namespace {
             scores[firstKey + key] = score * inverseSqrt;
     }
 
-    // One thread scores two queries against four compressed keys. Reuse each
-    // FP32 operand from registers while preserving the reference FMA and head order.
-    template <typename T>
+    // Reuse keys across queries while preserving the FP32 FMA and head order.
+    template <typename T, bool PackedLoads = false>
     __global__ void Qwen4QSAScorePrefillKernel(
             const T *query, const float *compressedKeys, Qwen4IndexPages pages, float *scores,
             int rows, int blocks, int queryStart, int compressRatio) {
-        constexpr int tileRows = 8, tileKeys = 128, heads = 4, dim = 128, depth = 16;
-        constexpr int rowsPerThread = 2, keysPerThread = 4;
+        static_assert(!PackedLoads || std::is_same_v<T, half>);
+        constexpr int rowsPerThread = PackedLoads ? 4 : 2, keysPerThread = 4;
+        constexpr int tileRows = 4 * rowsPerThread, tileKeys = 128, heads = 4, dim = 128, depth = 16;
         __shared__ float keys[depth][tileKeys + 1];
         __shared__ float queries[depth][tileRows * heads + 1];
         const int firstRow = blockIdx.y * tileRows, firstKey = blockIdx.x * tileKeys;
@@ -3894,15 +3894,39 @@ namespace {
         const int rowLane = threadIdx.x / 32 * rowsPerThread;
         float dots[rowsPerThread * heads][keysPerThread] = {};
         for (int d = 0; d < dim; d += depth) {
-            for (int i = threadIdx.x; i < tileKeys * depth; i += blockDim.x) {
-                const int key = i / depth, c = i % depth;
-                keys[c][key] = firstKey + key < blocks
-                    ? compressedKeys[uint64_t(pages.Row(firstKey + key)) * dim + d + c] : 0.f;
-            }
-            for (int i = threadIdx.x; i < tileRows * heads * depth; i += blockDim.x) {
-                const int q = i / depth, c = i % depth;
-                queries[c][q] = firstRow + q / heads < rows
-                    ? Qwen4CudaToFloat(query[(uint64_t(firstRow) * heads + q) * dim + d + c]) : 0.f;
+            if constexpr (PackedLoads) {
+                // SM75: resolve one physical row per float4 and reuse this key tile for 16 queries.
+                for (int i = threadIdx.x; i < tileKeys * depth / 4; i += blockDim.x) {
+                    const int key = i / (depth / 4), c = (i % (depth / 4)) * 4;
+                    const float4 v = firstKey + key < blocks
+                        ? Qwen4LoadBlock4(compressedKeys + uint64_t(pages.Row(firstKey + key)) * dim + d, c / 4)
+                        : make_float4(0.f, 0.f, 0.f, 0.f);
+                    keys[c][key] = v.x;
+                    keys[c + 1][key] = v.y;
+                    keys[c + 2][key] = v.z;
+                    keys[c + 3][key] = v.w;
+                }
+                for (int i = threadIdx.x; i < tileRows * heads * depth / 4; i += blockDim.x) {
+                    const int q = i / (depth / 4), c = (i % (depth / 4)) * 4;
+                    const float4 v = firstRow + q / heads < rows
+                        ? Qwen4LoadBlock4(query + (uint64_t(firstRow) * heads + q) * dim + d, c / 4)
+                        : make_float4(0.f, 0.f, 0.f, 0.f);
+                    queries[c][q] = v.x;
+                    queries[c + 1][q] = v.y;
+                    queries[c + 2][q] = v.z;
+                    queries[c + 3][q] = v.w;
+                }
+            } else {
+                for (int i = threadIdx.x; i < tileKeys * depth; i += blockDim.x) {
+                    const int key = i / depth, c = i % depth;
+                    keys[c][key] = firstKey + key < blocks
+                        ? compressedKeys[uint64_t(pages.Row(firstKey + key)) * dim + d + c] : 0.f;
+                }
+                for (int i = threadIdx.x; i < tileRows * heads * depth; i += blockDim.x) {
+                    const int q = i / depth, c = i % depth;
+                    queries[c][q] = firstRow + q / heads < rows
+                        ? Qwen4CudaToFloat(query[(uint64_t(firstRow) * heads + q) * dim + d + c]) : 0.f;
+                }
             }
             __syncthreads();
 #pragma unroll
@@ -5792,11 +5816,14 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         }
         if (tiledPrefill) {
             if constexpr (std::is_same_v<T, half>) {
-                if (FastllmCudaRuntimeArch() == 70 && rows >= 16 &&
-                    (uintptr_t(typedQuery) & 15u) == 0u &&
-                    (uintptr_t(Qwen4IndexPayload(compressedKeys)) & 15u) == 0u) {
-                    const dim3 grid((activeBlocks + 63) / 64, (rows + 15) / 16);
-                    Qwen4QSAScorePrefillSm70Kernel<<<grid, 128, 0, cudaStreamPerThread>>>(
+                const int arch = FastllmCudaRuntimeArch();
+                const bool packed = arch == 75 && (uintptr_t(typedQuery) & 7u) == 0u;
+                const bool wmma = arch == 70 && (uintptr_t(typedQuery) & 15u) == 0u;
+                if ((packed || wmma) && (uintptr_t(Qwen4IndexPayload(compressedKeys)) & 15u) == 0u) {
+                    const int tileKeys = packed ? 128 : 64;
+                    const dim3 grid((activeBlocks - 1) / tileKeys + 1, (rows + 15) / 16);
+                    auto kernel = packed ? Qwen4QSAScorePrefillKernel<T, true> : Qwen4QSAScorePrefillSm70Kernel;
+                    kernel<<<grid, 128, 0, cudaStreamPerThread>>>(
                         typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
                         rows, scoreCapacity, queryStart, compressRatio);
                     const cudaError_t error = cudaGetLastError();
