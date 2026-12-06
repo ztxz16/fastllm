@@ -270,12 +270,14 @@ static MarlinMoeKernelFn GetNvfp4E4M3MarlinMoeKernel(
         : GetNvfp4E4M3MarlinMoeKernelImpl<4>(gate, smallBatch, threads);
 }
 
+constexpr int kSm75Nvfp4M32N128SharedBytes = 18432;
+
 static int GetNvfp4E4M3MarlinMoeSharedMemorySize(
         bool gate, bool smallBatch, bool bf16 = false,
         bool narrowPrefill = false) {
     if (bf16) return smallBatch ? 45184 : (narrowPrefill ? 45312 : 35328);
     if (Nvfp4MarlinIsSm75(FastllmCudaGetDevice())) {
-        return smallBatch ? 22656 : (gate ? 53248 : 18432);
+        return smallBatch ? 22656 : (gate ? 53248 : kSm75Nvfp4M32N128SharedBytes);
     }
     return smallBatch ? 45184 : (gate ? 71680 : 35328);
 }
@@ -426,6 +428,26 @@ static bool PrepareNvfp4K64Decode(int device) {
     return ok;
 #endif
 }
+
+template<bool Gate, bool SplitKTail>
+static __global__ void Sm75Nvfp4Prefill(
+        const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *, const float *,
+        const int4 *scales, const float *global, const int4 *, const int *,
+        const int *sorted, const int *expertIds, const int *padded, const float *scores,
+        int, bool, int, int rows, int, int, int *locks, bool, bool, bool) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    constexpr int n = Gate ? 512 : 2048, k = Gate ? 2048 : 256;
+    constexpr bool wideGate = Gate && SplitKTail;
+    marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE2M1f.id(),
+        marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(),
+        wideGate ? 256 : 128, wideGate ? 4 : 2, wideGate ? 16 : 8,
+        4, false, 2, 1, false, false, !SplitKTail, false, false, 0, false, false, SplitKTail>(
+        a, b, c, tmp, nullptr, nullptr, scales, global, nullptr, nullptr,
+        sorted, expertIds, padded, scores, Gate ? 8 : 1, !Gate, k / 16,
+        rows, n, k, locks, false, false, true, blockIdx.x, gridDim.x, blockIdx.y);
+#endif
+}
+
 static void ConfigureSm75Nvfp4DecodeKernels();
 static bool PrepareNvfp4E4M3MarlinMoeKernels(int device, bool bf16 = false) {
     if (bf16 && !MarlinMoeDeviceSupported(device)) return false;
@@ -467,6 +489,9 @@ static bool PrepareNvfp4E4M3MarlinMoeKernels(int device, bool bf16 = false) {
         }
     }
     if (!bf16 && Nvfp4MarlinIsSm75(device)) {
+        if (cudaFuncSetAttribute(Sm75Nvfp4Prefill<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 GetNvfp4E4M3MarlinMoeSharedMemorySize(true, false)) != cudaSuccess)
+            return false;
         ConfigureSm75Nvfp4DecodeKernels();
     }
     return true;
@@ -602,7 +627,7 @@ static bool LaunchNvfp4E4M3MarlinMoe(
         int topk, bool multiplyTopkWeights, int rows, int outputColumns,
         int inputColumns, int *workspace, cudaStream_t stream, int sms,
         bool bf16, bool narrowPrefill, bool singleToken,
-        bool groupedRows, bool sm75Decode) {
+        bool groupedRows, bool sm75Decode, int sm75PrefillRowTiles, const int32_t *row32Experts) {
     int threads = 0;
     MarlinMoeKernelFn kernel = GetNvfp4E4M3MarlinMoeKernel(
         gate, smallBatch, threads, bf16, narrowPrefill);
@@ -665,17 +690,31 @@ static bool LaunchNvfp4E4M3MarlinMoe(
             blocks = (int)tiles;
         }
     }
-    kernel<<<dim3(blocks, paired ? 2 : 1), threads, sharedMemory, stream>>>(
-        reinterpret_cast<const int4 *>(activation),
-        reinterpret_cast<const int4 *>(weight),
-        reinterpret_cast<int4 *>(output),
-        reinterpret_cast<int4 *>(temporaryOutput),
-        nullptr, nullptr, reinterpret_cast<const int4 *>(scales),
-        globalScale, nullptr, nullptr, sortedTokenIds, expertIds,
-        numTokensPadded, topkWeights, topk, multiplyTopkWeights,
-        inputColumns / 16, rows, outputColumns, inputColumns, workspace,
-        false, false, true);
-    return cudaPeekAtLastError() == cudaSuccess;
+    auto launch = [&](MarlinMoeKernelFn fn, dim3 grid, int blockThreads, int smem, const int32_t *experts) {
+        fn<<<grid, blockThreads, smem, stream>>>(
+            reinterpret_cast<const int4 *>(activation),
+            reinterpret_cast<const int4 *>(weight),
+            reinterpret_cast<int4 *>(output),
+            reinterpret_cast<int4 *>(temporaryOutput),
+            nullptr, nullptr, reinterpret_cast<const int4 *>(scales),
+            globalScale, nullptr, nullptr, sortedTokenIds, experts,
+            numTokensPadded, topkWeights, topk, multiplyTopkWeights,
+            inputColumns / 16, rows, outputColumns, inputColumns, workspace,
+            false, false, true);
+        return cudaPeekAtLastError() == cudaSuccess;
+    };
+    if (sm75PrefillRowTiles) {
+        // Keep the existing 64-row padding. The down metadata names the
+        // expert of each 32-row tile and is valid for both projections.
+        const int tiles = static_cast<int>(std::min<int64_t>(INT_MAX,
+            int64_t(sm75PrefillRowTiles) * (outputColumns / 128)));
+        if (!launch(gate ? Sm75Nvfp4Prefill<true, false> : Sm75Nvfp4Prefill<false, false>,
+                    tiles, 128, kSm75Nvfp4M32N128SharedBytes, row32Experts)) return false;
+        // Only the tail used split-K in the original kernel. Overwrite these
+        // tiles on the same stream with that exact partition and reduction.
+        kernel = gate ? Sm75Nvfp4Prefill<true, true> : Sm75Nvfp4Prefill<false, true>;
+    }
+    return launch(kernel, dim3(blocks, paired ? 2 : 1), threads, sharedMemory, expertIds);
 }
 
 template <typename T>
@@ -4628,6 +4667,12 @@ static bool RunNvfp4E4M3MarlinMoe(
     const bool sm75Decode = !bf16 && smallBatch && batch <= 32 && topk == 8 &&
         cache->hidden == 2048 && (cache->intermediate == 256 || cache->intermediate == 512) &&
         FastllmCudaRuntimeArch() == 75;
+    const bool sm75Prefill = !bf16 && !smallBatch && !customActivation && !skipAbsent &&
+        batch >= 2048 && topk == 8 && cache->hidden == 2048 && cache->intermediate == 256 &&
+        FastllmCudaRuntimeArch() == 75;
+    // The routes are padded to gateBlock per expert and indexed in downBlock rows.
+    const int sm75PrefillRowTiles = sm75Prefill
+        ? (int64_t(routes) + int64_t(cache->experts) * (gateBlock - 1)) / downBlock : 0;
     const bool packDecodeRows = sm75Decode && batch == 4 && !skipAbsent;
     const bool sm75GroupedRoutes = sm75Decode && !packDecodeRows && !groupedRows &&
         !skipAbsent && batch >= 2 && routes <= 256 && gateBlock == 8 && downBlock == 8;
@@ -4706,7 +4751,7 @@ static bool RunNvfp4E4M3MarlinMoe(
             padded, scores, topk, false,
             batch, cache->intermediate * 2, cache->hidden,
             cache->workspace, stream, cache->sms,
-            bf16, narrowPrefill, batch == 1, groupedRows, sm75Decode)) {
+            bf16, narrowPrefill, batch == 1, groupedRows, sm75Decode, sm75PrefillRowTiles, downExperts)) {
         FailNvfp4E4M3MarlinAfterRepack(
             "gate/up Marlin launch", cache.get());
     }
@@ -4736,7 +4781,7 @@ static bool RunNvfp4E4M3MarlinMoe(
             padded, scores, 1, !bf16 && !customActivation,
             routes, cache->hidden, cache->intermediate,
             cache->workspace, stream, cache->sms,
-            bf16, narrowPrefill, batch == 1, groupedRows, sm75Decode)) {
+            bf16, narrowPrefill, batch == 1, groupedRows, sm75Decode, sm75PrefillRowTiles, downExperts)) {
         FailNvfp4E4M3MarlinAfterRepack(
             "down Marlin launch", cache.get());
     }

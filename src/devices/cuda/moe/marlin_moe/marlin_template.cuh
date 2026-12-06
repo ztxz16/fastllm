@@ -245,7 +245,7 @@ template <const fastllm_marlin_moe_types::ScalarTypeId a_type_id,  // A ScalarTy
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
           const bool nvfp4_gate_up = false,  // independent gate/up global scales
-          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_mxfp4 = false, int verify_n = 0, bool fused = false, bool paired_prefix = false
+          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_mxfp4 = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false
           >
 __device__ __forceinline__ void MarlinBody(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -432,6 +432,9 @@ __device__ __forceinline__ void MarlinBody(
     part2_mn_tiles = 0;
   }
 
+  // Full tiles have already been issued by the SM75 prefill kernel. Keep
+  // the original stripe boundaries and FP32 reduction order for the tail.
+  if constexpr (split_k_tail_only) part1_mn_iters = 0;
   int iters = div_ceil(k_tiles * part2_mn_tiles, grid_width);
 
   if constexpr (!has_act_order && group_blocks != -1) {
