@@ -5,6 +5,9 @@
 #include "fastllm-moe-stages.cuh"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "fastllm-cuda.cuh"
+#ifndef USE_ROCM
+#include "devices/cuda/fastllm-awq-sm70.cuh"
+#endif
 #include "fastllm.h"
 
 #include <algorithm>
@@ -5202,6 +5205,8 @@ struct FastllmMoeNVFP4ExpertTable {
     int downScaleCols = 0;
     uint8_t **gateWeights = nullptr;
     uint8_t **downWeights = nullptr;
+    void *gateOperands = nullptr;
+    void *downOperands = nullptr;
 };
 
 static std::map<std::pair<int, const void*>, FastllmMoeNVFP4ExpertTable> fastllmMoeNVFP4ExpertTables;
@@ -5293,6 +5298,24 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
     cached.members = std::move(members);
     cached.gateWeights = static_cast<uint8_t **>(devicePointers.release());
     cached.downWeights = cached.gateWeights + experts;
+#ifndef USE_ROCM
+    if (s884) {
+        const size_t opBytes = fastllm::awq_sm70::ResidentNvfp4WorkspaceBytes(experts);
+        void *ops = FastllmCudaMalloc(opBytes * 2);
+        if (ops != nullptr) {
+            void *gOps = ops;
+            void *dOps = static_cast<uint8_t *>(ops) + opBytes;
+            if (fastllm::awq_sm70::PrepareResidentNvfp4Operands(cached.gateWeights, experts, hidden, 2 * inter, gOps, cudaStreamPerThread) &&
+                fastllm::awq_sm70::PrepareResidentNvfp4Operands(cached.downWeights, experts, inter, hidden, dOps, cudaStreamPerThread) &&
+                cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess) {
+                cached.gateOperands = gOps;
+                cached.downOperands = dOps;
+            } else {
+                FastllmCudaFree(ops);
+            }
+        }
+    }
+#endif
     cached.weightType = weightType;
     cached.experts = experts;
     cached.hidden = hidden;
@@ -6589,6 +6612,7 @@ void ReleaseCudaNvfp4ExpertTables(const Data *weight, int device) {
         const int previous = FastllmCudaGetDevice();
         if (previous != device) FastllmCudaSetDevice(device);
         FastllmCudaFree(it->second.gateWeights);
+        if (it->second.gateOperands) FastllmCudaFree(it->second.gateOperands);
         if (previous != device) FastllmCudaSetDevice(previous);
         it = fastllmMoeNVFP4ExpertTables.erase(it);
     }

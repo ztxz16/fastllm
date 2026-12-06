@@ -7,17 +7,30 @@
 namespace fastllm {
 namespace {
 template<typename T>
-__global__ void ReduceS884Routes(const half *products, const float *scores, const int *positions,
-                                 T *output, int top, int hidden) {
-    const int row = blockIdx.x;
-    for (int h = threadIdx.x; h < hidden; h += blockDim.x) {
-        float sum = 0.f;
-        for (int j = 0; j < top; ++j) {
-            const int route = row * top + j;
-            const int pos = positions ? positions[route] : route;
-            sum += scores[route] * __half2float(products[size_t(pos) * hidden + h]);
-        }
-        output[size_t(row) * hidden + h] = T(sum);
+__global__ void ReduceS884Routes(const half * __restrict__ products, const float * __restrict__ scores,
+                                 const int * __restrict__ positions, T * __restrict__ output, int top, int hidden) {
+    const int row = blockIdx.y;
+    const int h2 = (blockIdx.x * blockDim.x + threadIdx.x);
+    if (h2 * 2 >= hidden) return;
+    float s0 = 0.f, s1 = 0.f;
+    const int base = row * top;
+    for (int j = 0; j < top; ++j) {
+        const int route = base + j;
+        const int pos = positions ? positions[route] : route;
+        const float w = scores[route];
+        const half2 v = reinterpret_cast<const half2 *>(products + size_t(pos) * hidden)[h2];
+        const float2 fv = __half22float2(v);
+        s0 = fmaf(w, fv.x, s0);
+        s1 = fmaf(w, fv.y, s1);
+    }
+    const size_t outOff = size_t(row) * hidden + size_t(h2) * 2;
+    if constexpr (std::is_same_v<T, float>) {
+        *reinterpret_cast<float2 *>(output + outOff) = make_float2(s0, s1);
+    } else if constexpr (std::is_same_v<T, half>) {
+        *reinterpret_cast<half2 *>(output + outOff) = __float22half2_rn(make_float2(s0, s1));
+    } else {
+        output[outOff] = T(s0);
+        output[outOff + 1] = T(s1);
     }
 }
 }
@@ -51,7 +64,7 @@ void RunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &sc
         data.Allocate(false);
     };
     prepare(output, input.dataType, input.dims);
-    const bool indexed = rows <= 8 && routes <= 65535;
+    const bool indexed = rows <= 4 && routes <= 65535;
     prepare(activation, FLOAT16, {routes, indexed ? inter : std::max(hidden, inter)});
     prepare(projected, FLOAT16, {routes, indexed ? hidden : std::max(2 * inter, hidden)});
     auto *a = static_cast<half *>(activation.cudaData);
@@ -82,7 +95,7 @@ void RunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &sc
         legacy_experts::check(cudaMemsetAsync(offsets, 0, experts * sizeof(int), stream));
         const int blocks = (routes - 1) / 256 + 1;
         legacy_experts::rankRoutes<<<blocks, 256, 0, stream>>>(ids, offsets, positions, experts, routes);
-        legacy_experts::prefixCounts<<<1, 1, 0, stream>>>(offsets, experts);
+        legacy_experts::prefixCounts<<<1, 32, 0, stream>>>(offsets, experts);
         legacy_experts::sortRoutes<<<blocks, 256, 0, stream>>>(ids, offsets, positions, order, routes,
                                                                nullptr, nullptr, positions);
         auto gather = [&](auto *src) {
@@ -91,18 +104,24 @@ void RunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &sc
         if (input.dataType == FLOAT16) gather(static_cast<const half *>(input.cudaData));
         else if (input.dataType == FLOAT32) gather(static_cast<const float *>(input.cudaData));
         else gather(static_cast<const __nv_bfloat16 *>(input.cudaData));
-        if (!awq_sm70::GroupedResidentNvfp4(table->gateWeights, experts, offsets, routes, hidden, 2 * inter,
-                                            a, p, descriptors, stream))
+        const bool gateOk = table->gateOperands
+            ? awq_sm70::GroupedResidentNvfp4Prepared(table->gateOperands, experts, offsets, routes, hidden, 2 * inter, a, p, stream)
+            : awq_sm70::GroupedResidentNvfp4(table->gateWeights, experts, offsets, routes, hidden, 2 * inter, a, p, descriptors, stream);
+        if (!gateOk)
             throw std::runtime_error("SM70 NVFP4 grouped gate/up projection failed");
         projected.Resize({routes, 2 * inter});
         activation.Resize({routes, inter});
-        if (!FastllmCudaSwiglu(projected, activation) ||
-            !awq_sm70::GroupedResidentNvfp4(table->downWeights, experts, offsets, routes, inter, hidden,
-                                            a, p, descriptors, stream))
+        if (!FastllmCudaSwiglu(projected, activation))
+            throw std::runtime_error("SM70 NVFP4 grouped swiglu failed");
+        const bool downOk = table->downOperands
+            ? awq_sm70::GroupedResidentNvfp4Prepared(table->downOperands, experts, offsets, routes, inter, hidden, a, p, stream)
+            : awq_sm70::GroupedResidentNvfp4(table->downWeights, experts, offsets, routes, inter, hidden, a, p, descriptors, stream);
+        if (!downOk)
             throw std::runtime_error("SM70 NVFP4 grouped down projection failed");
     }
     auto reduce = [&](auto *dst) {
-        ReduceS884Routes<<<rows, 256, 0, stream>>>(p, mix, positions, dst, top, hidden);
+        const dim3 reduceGrid((hidden / 2 + 127) / 128, rows);
+        ReduceS884Routes<<<reduceGrid, 128, 0, stream>>>(p, mix, positions, dst, top, hidden);
     };
     if (output.dataType == FLOAT16) reduce(static_cast<half *>(output.cudaData));
     else if (output.dataType == FLOAT32) reduce(static_cast<float *>(output.cudaData));

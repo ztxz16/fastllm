@@ -121,9 +121,22 @@ std::vector<Kernel*> Context::Filter(const std::vector<Kernel*>& kernels) const
     auto get_batch_dim  = [](auto k, auto& g) { return g.batch_dim ? k->desc().cta_tile.y : k->desc().cta_tile.x; };
     int  max_batch_size = 0;  // max batch size of single CTA tile
 
+    const bool volta_nvfp4_moe = desc_.arch == 700 && desc_.group_axis == 0 &&
+                                 desc_.type_b == kFloat4_e2m1 && desc_.quant_b.group_size == 16;
+    // The two expert projections sustain the wide tile on real prompt routing.
+    // Repeated-token warmup can concentrate rows in a few experts of the same shape.
+    const bool prefer_wide_tile = volta_nvfp4_moe &&
+        ((desc_.k == 2048 && desc_.n == 1024) || (desc_.k == 512 && desc_.n == 2048)) &&
+        desc_.m >= 32LL * desc_.num && desc_.m <= 64LL * desc_.num;
+
     for (auto& k : kernels) {
         auto& g = get_desc(*k);
         if (k->is_feasible(g)) {
+            const auto tile = k->desc().cta_tile;
+            if (prefer_wide_tile && tile.x == 32 && tile.y == 256 && tile.z == 32) {
+                return {k};
+            }
+            if (volta_nvfp4_moe && desc_.m < 4096 && tile.y >= 256) continue;
             auto bsz = get_batch_dim(k, g);
             feasible.emplace_back(k, bsz);
             max_batch_size = std::max(bsz, max_batch_size);

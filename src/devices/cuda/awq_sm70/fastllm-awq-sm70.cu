@@ -1095,9 +1095,14 @@ static bool RunGroupedNvfp4(PackedLayouts layouts, int experts, int *local, int 
     layouts.packedWeight.ld = layouts.packedScale.ld = 0;
     tm::Operation op{};
     op.quant_b = {tm::QuantType::kK, kNvfp4GroupSize};
-    op.dispatch = measureTiles ? tm::DispatchPolicy::kMeasure : tm::DispatchPolicy::kReuse;
     DeviceRuntime &runtime = GetRuntime(CurrentDevice());
     std::lock_guard<std::mutex> lock(runtime.runMutex);
+    op.dispatch = tm::DispatchPolicy::kDefault;
+    if (measureTiles || rows >= 4096) {
+        cudaStreamCaptureStatus capture;
+        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone)
+            op.dispatch = tm::DispatchPolicy::kMeasure;
+    }
     // A no-split launch needs no shared reduction workspace across streams.
     return runtime.gemm->Run(op, 1.f, input, a, nullptr, {}, w, layouts.packedWeight,
                              v, layouts.packedScale, 0.f, output, d, output, d, {}, stream) == 0;
@@ -1114,6 +1119,26 @@ static __global__ void residentOperands(uint8_t *const *table, tm::StridedPtr *w
         weights[e] = {table[e], ldw};
         scales[e] = {table[e] + payload, lds};
     }
+}
+
+bool PrepareResidentNvfp4Operands(uint8_t *const *weights, int experts, int K, int N,
+                                  void *operands, cudaStream_t stream) {
+    PackedLayouts layouts;
+    if (!weights || !operands || experts <= 0 || !MakeNvfp4Layouts(K, N, layouts)) return false;
+    auto *w = static_cast<tm::StridedPtr *>(operands);
+    auto *v = w + experts;
+    residentOperands<<<(experts + 255) / 256, 256, 0, stream>>>(
+        weights, w, v, experts, size_t(K) * N / 2, layouts.packedWeight.ld, layouts.packedScale.ld);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool GroupedResidentNvfp4Prepared(void *operands, int experts, int *offsets, int rows,
+                                  int K, int N, const half *input, half *output, cudaStream_t stream) {
+    PackedLayouts layouts;
+    if (!operands || !MakeNvfp4Layouts(K, N, layouts)) return false;
+    auto *w = static_cast<tm::StridedPtr *>(operands);
+    auto *v = w + experts;
+    return RunGroupedNvfp4(layouts, experts, offsets, rows, K, N, input, output, w, v, stream, false);
 }
 
 bool GroupedResidentNvfp4(uint8_t *const *weights, int experts, int *offsets, int rows,

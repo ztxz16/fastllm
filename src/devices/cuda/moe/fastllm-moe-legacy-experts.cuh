@@ -30,6 +30,24 @@ __global__ void rankRoutes(const int *ids, int *counts, int *rank, int experts, 
 }
 
 __global__ void prefixCounts(int *counts, int experts) {
+    if (blockDim.x == 32) {
+        const int lane = threadIdx.x;
+        int running = 0;
+        for (int base = 0; base < experts; base += 32) {
+            const int e = base + lane;
+            const int val = e < experts ? counts[e] : 0;
+            int sum = val;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int other = __shfl_up_sync(0xffffffffu, sum, off);
+                if (lane >= off) sum += other;
+            }
+            if (e < experts) counts[e] = running + sum - val;
+            running += __shfl_sync(0xffffffffu, sum, 31);
+        }
+        if (lane == 0) counts[experts] = running;
+        return;
+    }
     int base = 0;
     for (int e = 0; e < experts; ++e) {
         int n = counts[e];
@@ -57,6 +75,23 @@ __global__ void gather(const T *input, half *packed, const int *order, int top, 
     if constexpr (std::is_same_v<T, half>) {
         for (int i = threadIdx.x; i < hidden / 8; i += blockDim.x)
             reinterpret_cast<uint4 *>(dst)[i] = reinterpret_cast<const uint4 *>(src)[i];
+    } else if constexpr (std::is_same_v<T, float>) {
+        if ((hidden & 7) == 0) {
+            const float4 *src4 = reinterpret_cast<const float4 *>(src);
+            uint4 *dst4 = reinterpret_cast<uint4 *>(dst);
+            for (int i = threadIdx.x; i < hidden / 8; i += blockDim.x) {
+                const float4 a = __ldg(src4 + i * 2 + 0);
+                const float4 b = __ldg(src4 + i * 2 + 1);
+                union { half2 h2[4]; uint4 u4; } pack;
+                pack.h2[0] = __floats2half2_rn(a.x, a.y);
+                pack.h2[1] = __floats2half2_rn(a.z, a.w);
+                pack.h2[2] = __floats2half2_rn(b.x, b.y);
+                pack.h2[3] = __floats2half2_rn(b.z, b.w);
+                dst4[i] = pack.u4;
+            }
+        } else {
+            for (int i = threadIdx.x; i < hidden; i += blockDim.x) dst[i] = __float2half_rn(src[i]);
+        }
     } else {
         for (int i = threadIdx.x; i < hidden; i += blockDim.x) dst[i] = __float2half_rn(src[i]);
     }

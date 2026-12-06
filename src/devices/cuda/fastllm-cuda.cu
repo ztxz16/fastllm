@@ -13906,6 +13906,11 @@ void FastllmFusedSoftmaxSelectExpert256Top8BitonicKernel(
 // 1-warp-per-token exact softmax+top8 for 256 experts (SM80+ general path, SM90+ PDL).
 // Zero shared memory, zero __syncthreads(), coalesced float4 loads, exact tie detection
 // with identical legacy tie-breaking fallback.
+// Exact legacy 64-selector total order key on ties: smaller (e % 64) wins, then smaller (e / 64).
+__device__ __forceinline__ int FastllmRouterLegacyTieKey(int e) {
+    return ((e & 63) << 2) | (e >> 6);
+}
+
 template <typename T, bool PDL = false>
 __global__ __launch_bounds__(32)
 void FastllmFusedSoftmaxSelectExpert256Top8WarpKernel(
@@ -13924,149 +13929,79 @@ void FastllmFusedSoftmaxSelectExpert256Top8WarpKernel(
 #endif
 
     float vals[8];
-    int eids[8];
+    int keys[8];
     if constexpr (std::is_same_v<T, float>) {
-        // Two coalesced 128-bit float4 loads per lane cover all 256 logits in 2 transactions.
         const float4 v0 = reinterpret_cast<const float4 *>(rowLogits)[lane];
         const float4 v1 = reinterpret_cast<const float4 *>(rowLogits)[lane + 32];
-        vals[0] = v0.x; eids[0] = lane * 4 + 0;
-        vals[1] = v0.y; eids[1] = lane * 4 + 1;
-        vals[2] = v0.z; eids[2] = lane * 4 + 2;
-        vals[3] = v0.w; eids[3] = lane * 4 + 3;
-        vals[4] = v1.x; eids[4] = 128 + lane * 4 + 0;
-        vals[5] = v1.y; eids[5] = 128 + lane * 4 + 1;
-        vals[6] = v1.z; eids[6] = 128 + lane * 4 + 2;
-        vals[7] = v1.w; eids[7] = 128 + lane * 4 + 3;
+        const int b0 = lane * 4, b1 = 128 + lane * 4;
+        vals[0] = v0.x; keys[0] = FastllmRouterLegacyTieKey(b0 + 0);
+        vals[1] = v0.y; keys[1] = FastllmRouterLegacyTieKey(b0 + 1);
+        vals[2] = v0.z; keys[2] = FastllmRouterLegacyTieKey(b0 + 2);
+        vals[3] = v0.w; keys[3] = FastllmRouterLegacyTieKey(b0 + 3);
+        vals[4] = v1.x; keys[4] = FastllmRouterLegacyTieKey(b1 + 0);
+        vals[5] = v1.y; keys[5] = FastllmRouterLegacyTieKey(b1 + 1);
+        vals[6] = v1.z; keys[6] = FastllmRouterLegacyTieKey(b1 + 2);
+        vals[7] = v1.w; keys[7] = FastllmRouterLegacyTieKey(b1 + 3);
+    } else if constexpr (std::is_same_v<T, half>) {
+        const uint4 raw = reinterpret_cast<const uint4 *>(rowLogits)[lane];
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
+        const int base = lane * 8;
+        vals[0] = f0.x; keys[0] = FastllmRouterLegacyTieKey(base + 0);
+        vals[1] = f0.y; keys[1] = FastllmRouterLegacyTieKey(base + 1);
+        vals[2] = f1.x; keys[2] = FastllmRouterLegacyTieKey(base + 2);
+        vals[3] = f1.y; keys[3] = FastllmRouterLegacyTieKey(base + 3);
+        vals[4] = f2.x; keys[4] = FastllmRouterLegacyTieKey(base + 4);
+        vals[5] = f2.y; keys[5] = FastllmRouterLegacyTieKey(base + 5);
+        vals[6] = f3.x; keys[6] = FastllmRouterLegacyTieKey(base + 6);
+        vals[7] = f3.y; keys[7] = FastllmRouterLegacyTieKey(base + 7);
     } else {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int e = i * 32 + lane;
             vals[i] = FastllmRouterLogitToFloat(rowLogits[e]);
-            eids[i] = e;
+            keys[i] = FastllmRouterLegacyTieKey(e);
         }
     }
 
     float myTopVal = -1.0e38f;
     int myTopId = 256;
-    float prevVal = -1.0e38f;
-    bool hasTie = false;
 
 #pragma unroll
-    for (int step = 0; step <= TOPK; ++step) {
+    for (int step = 0; step < TOPK; ++step) {
         float bestV = vals[0];
-        int bestI = eids[0];
-        int bestSlot = 0;
+        int bestK = keys[0];
 #pragma unroll
         for (int j = 1; j < 8; ++j) {
-            if (vals[j] > bestV || (vals[j] == bestV && eids[j] < bestI)) {
+            if (vals[j] > bestV || (vals[j] == bestV && keys[j] < bestK)) {
                 bestV = vals[j];
-                bestI = eids[j];
-                bestSlot = j;
+                bestK = keys[j];
             }
         }
         float wV = bestV;
-        int wI = bestI;
+        int wK = bestK;
 #pragma unroll
         for (int d = 16; d > 0; d >>= 1) {
             const float oV = __shfl_xor_sync(0xffffffffu, wV, d);
-            const int oI = __shfl_xor_sync(0xffffffffu, wI, d);
-            if (oV > wV || (oV == wV && oI < wI)) {
+            const int oK = __shfl_xor_sync(0xffffffffu, wK, d);
+            if (oV > wV || (oV == wV && oK < wK)) {
                 wV = oV;
-                wI = oI;
+                wK = oK;
             }
         }
-        if (step < TOPK) {
-            if (bestI == wI) {
-                vals[bestSlot] = -1.0e38f;
-                eids[bestSlot] = 1024;
-            }
-            if (lane == step) {
-                myTopVal = wV;
-                myTopId = wI;
-            }
-            if (step == TOPK - 1) prevVal = wV;
-        } else {
-            hasTie = (wV == prevVal);
-        }
-    }
-
-    if (__builtin_expect(hasTie, 0)) {
-        // Rare exact tie at rank 8: reproduce exact legacy 64-selector reduction order inside the warp.
-        float cKey[2][TOPK];
-        int cId[2][TOPK];
-        for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
-            const int sel = lane + halfIdx * 32;
-            float lVal[4];
-            int lId[4];
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                lId[p] = sel + p * 64;
-                lVal[p] = FastllmRouterLogitToFloat(rowLogits[lId[p]]);
-            }
-#pragma unroll
-            for (int a = 0; a < 4; ++a) {
-                for (int b = a + 1; b < 4; ++b) {
-                    if (lVal[b] > lVal[a]) {
-                        float tv = lVal[a]; lVal[a] = lVal[b]; lVal[b] = tv;
-                        int ti = lId[a]; lId[a] = lId[b]; lId[b] = ti;
-                    }
-                }
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i) { cKey[halfIdx][i] = lVal[i]; cId[halfIdx][i] = lId[i]; }
-#pragma unroll
-            for (int i = 4; i < TOPK; ++i) { cKey[halfIdx][i] = -1.0e30f; cId[halfIdx][i] = -1; }
-        }
-        // Merge halfIdx 1 into halfIdx 0 per lane (matches offset=32 step of legacy 64-tree)
-        {
-            float mK[TOPK]; int mI[TOPK];
-            int i0 = 0, i1 = 0;
-#pragma unroll
-            for (int k = 0; k < TOPK; ++k) {
-                if (cKey[0][i0] >= cKey[1][i1]) { mK[k] = cKey[0][i0]; mI[k] = cId[0][i0]; ++i0; }
-                else { mK[k] = cKey[1][i1]; mI[k] = cId[1][i1]; ++i1; }
-            }
-#pragma unroll
-            for (int k = 0; k < TOPK; ++k) { cKey[0][k] = mK[k]; cId[0][k] = mI[k]; }
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-            float oK[TOPK]; int oI[TOPK];
-#pragma unroll
-            for (int k = 0; k < TOPK; ++k) {
-                oK[k] = __shfl_down_sync(0xffffffffu, cKey[0][k], off);
-                oI[k] = __shfl_down_sync(0xffffffffu, cId[0][k], off);
-            }
-            if (lane < off) {
-                float mK[TOPK]; int mI[TOPK];
-                int i0 = 0, i1 = 0;
-#pragma unroll
-                for (int k = 0; k < TOPK; ++k) {
-                    if (cKey[0][i0] >= oK[i1]) { mK[k] = cKey[0][i0]; mI[k] = cId[0][i0]; ++i0; }
-                    else { mK[k] = oK[i1]; mI[k] = oI[i1]; ++i1; }
-                }
-#pragma unroll
-                for (int k = 0; k < TOPK; ++k) { cKey[0][k] = mK[k]; cId[0][k] = mI[k]; }
+        for (int j = 0; j < 8; ++j) {
+            if (keys[j] == wK) {
+                vals[j] = -1.0e38f;
+                keys[j] = 1024;
             }
         }
-        if (lane == 0) {
-            float mx = cKey[0][0];
-            float ex[TOPK], s = 0.0f;
-#pragma unroll
-            for (int k = 0; k < TOPK; ++k) {
-                ex[k] = (cId[0][k] >= 0 && isfinite(cKey[0][k])) ? expf(cKey[0][k] - mx) : 0.0f;
-                s += ex[k];
-            }
-            if (!isfinite(s) || fabsf(s) < 1.e-20f) s = 1.0f;
-#pragma unroll
-            for (int k = 0; k < TOPK; ++k) {
-                ids[k] = cId[0][k];
-                outScores[k] = ex[k] / s * routeScale;
-            }
+        if (lane == step) {
+            myTopVal = wV;
+            myTopId = (wK < 256) ? (((wK & 3) << 6) | (wK >> 2)) : 0;
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-        cudaTriggerProgrammaticLaunchCompletion();
-#endif
-        return;
     }
 
     const float maxKey = __shfl_sync(0xffffffffu, myTopVal, 0);
@@ -14681,8 +14616,10 @@ static bool FastllmCudaFusedSelectExpert(
     {
     bool useSelectedLogitFastPath =
         !ROUTER_SIGMOID && ROUTER_TOPK == 8 && !hasBias && needNorm;
+    const int arch = FastllmCudaRuntimeArch();
+    const bool useWarpTop8 = useSelectedLogitFastPath && (arch == 70 ? tokens <= 4096 : arch >= 75 && tokens <= 256);
     if (logits.dataType == fastllm::DataType::FLOAT16) {
-        if (useSelectedLogitFastPath && tokens <= 256 && FastllmCudaRuntimeArch() >= 75) {
+        if (useWarpTop8) {
             bool launchedPdl = false;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
             if (FastllmCudaRuntimeArch() >= 90) {
@@ -14743,7 +14680,7 @@ static bool FastllmCudaFusedSelectExpert(
                     needNorm ? 1 : 0, routeScale);
         }
     } else {
-        if (useSelectedLogitFastPath && tokens <= 256 && FastllmCudaRuntimeArch() >= 75) {
+        if (useWarpTop8) {
             bool launchedPdl = false;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
             if (FastllmCudaRuntimeArch() >= 90) {
