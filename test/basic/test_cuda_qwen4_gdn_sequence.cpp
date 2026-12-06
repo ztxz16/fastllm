@@ -302,6 +302,11 @@ int main() {
         FastllmCudaSetDevice(0); SetThreads(2);
         CheckChunkOutput(64, 64);
         CheckChunkOutput(67, 128);
+        if (FastllmCudaRuntimeArch() >= 70) {
+            // The first two WY tiles exercise every accumulator slot and carry
+            // a nonzero state across the chunk boundary with grouped heads.
+            Run(1, 8, 16, 128, FLOAT16, true, 2, false, false, true);
+        }
         for (DataType dtype : {FLOAT32, FLOAT16, BFLOAT16})
             for (bool outOfPlace : {false, true})
                 for (int sequence : {1, 2, 3, 5, 9, 17, 33})

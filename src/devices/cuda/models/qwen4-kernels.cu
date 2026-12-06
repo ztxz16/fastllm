@@ -214,6 +214,37 @@ namespace {
         return make_float4(f0.x, f0.y, f1.x, f1.y);
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    // WMMA leaves the mapping between accumulator registers and matrix coordinates
+    // unspecified. Load a numbered tile through the same API to get the coordinates
+    // used by this device. All warps can then reuse the original shared storage.
+    struct GdnAccumulatorLayout {
+        using Fragment = nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>;
+        int offsets[Fragment::num_elements];
+
+        __device__ explicit GdnAccumulatorLayout(float *scratch) {
+            for (int i = threadIdx.x; i < 256; i += blockDim.x) scratch[i] = float(i);
+            __syncthreads();
+            Fragment positions;
+            nvcuda::wmma::load_matrix_sync(positions, scratch, 16, nvcuda::wmma::mem_row_major);
+            #pragma unroll
+            for (int i = 0; i < Fragment::num_elements; ++i) offsets[i] = int(positions.x[i]);
+            __syncthreads();
+        }
+
+        template <typename F>
+        __device__ __forceinline__ void Visit(const Fragment &fragment, F emit) const {
+            #pragma unroll
+            for (int i = 0; i < Fragment::num_elements; ++i)
+                emit(offsets[i] / 16, offsets[i] % 16, fragment.x[i]);
+        }
+
+        __device__ __forceinline__ void StoreHalf(const Fragment &fragment, half *tile, int stride) const {
+            Visit(fragment, [&](int row, int col, float value) { tile[row * stride + col] = __float2half_rn(value); });
+        }
+    };
+#endif
+
     template <typename GateT>
     __global__ __launch_bounds__(256, 2)
     void Qwen4GdnChunkPrepareWU_8W(
@@ -253,6 +284,8 @@ namespace {
             } wy;
         } sh1;
         __shared__ float shG[64], shBeta[64], shExpG[64];
+
+        const GdnAccumulatorLayout layout(&sh1.wy.a[0][0]);
 
         if (tid < 64) {
             const size_t gi = (rowBase + tid) * valueHeads + head;
@@ -316,9 +349,6 @@ namespace {
         }
         __syncthreads();
 
-        const int lr0 = (lane & 1) + ((lane & 4) << 1) + ((lane & 16) >> 2);
-        const int lr1 = lr0 + 2;
-        const int lc0 = (lane & 2) + (lane & 8);
         auto getTri = [](int t, int &br, int &bc) {
             if (t == 0) { br = 0; bc = 0; }
             else if (t < 3) { br = 1; bc = t - 1; }
@@ -339,17 +369,10 @@ namespace {
                 wmma::load_matrix_sync(fk, &shK[bc * 16][d], 136);
                 wmma::mma_sync(fm, fq, fk, fm);
             }
-            const int gr0 = br * 16 + lr0, gr1 = br * 16 + lr1, gc0 = bc * 16 + lc0;
-            const float gR0 = shG[gr0], gR1 = shG[gr1];
-            auto emitM2 = [&](int gr, float gR, int gc, float v0, float v1) {
-                const float s0 = (gr >= gc)     ? (v0 * __expf(gR - shG[gc]))     : 0.0f;
-                const float s1 = (gr >= gc + 1) ? (v1 * __expf(gR - shG[gc + 1])) : 0.0f;
-                *reinterpret_cast<half2 *>(&sh1.qm.m[gr][gc]) = __floats2half2_rn(s0, s1);
-            };
-            emitM2(gr0, gR0, gc0 + 0, fm.x[0], fm.x[1]);
-            emitM2(gr1, gR1, gc0 + 0, fm.x[2], fm.x[3]);
-            emitM2(gr0, gR0, gc0 + 4, fm.x[4], fm.x[5]);
-            emitM2(gr1, gR1, gc0 + 4, fm.x[6], fm.x[7]);
+            layout.Visit(fm, [&](int r, int c, float value) {
+                const int row = br * 16 + r, col = bc * 16 + c;
+                sh1.qm.m[row][col] = __float2half_rn(row >= col ? value * __expf(shG[row] - shG[col]) : 0.0f);
+            });
         }
         __syncthreads();
         half *dstM = outM + chunkIdx * 4096;
@@ -375,28 +398,12 @@ namespace {
                 wmma::load_matrix_sync(fb, &shK[bc * 16][d], 136);
                 wmma::mma_sync(fc, fa, fb, fc);
             }
-            const int gr0 = br * 16 + lr0, gr1 = br * 16 + lr1, gc0 = bc * 16 + lc0;
-            const float gR0 = shG[gr0], gR1 = shG[gr1], bR0 = shBeta[gr0], bR1 = shBeta[gr1];
-            if (br == bc) {
-                auto storeDiag = [&](int gr, float gR, float bR, int gc, float v0, float v1) {
-                    sh1.wy.a[gr][gc + 0] = (gr > gc)     ? (bR * __expf(gR - shG[gc])     * v0) : 0.0f;
-                    sh1.wy.a[gr][gc + 1] = (gr > gc + 1) ? (bR * __expf(gR - shG[gc + 1]) * v1) : 0.0f;
-                };
-                storeDiag(gr0, gR0, bR0, gc0 + 0, fc.x[0], fc.x[1]);
-                storeDiag(gr1, gR1, bR1, gc0 + 0, fc.x[2], fc.x[3]);
-                storeDiag(gr0, gR0, bR0, gc0 + 4, fc.x[4], fc.x[5]);
-                storeDiag(gr1, gR1, bR1, gc0 + 4, fc.x[6], fc.x[7]);
-            } else {
-                auto storeOff = [&](int lr, int gr, float gR, float bR, int lc, int gc, float v0, float v1) {
-                    const float s0 = bR * __expf(gR - shG[gc])     * v0;
-                    const float s1 = bR * __expf(gR - shG[gc + 1]) * v1;
-                    *reinterpret_cast<half2 *>(&sh1.wy.l[bc * 16 + lr][br * 16 + lc]) = __floats2half2_rn(s0, s1);
-                };
-                storeOff(lr0, gr0, gR0, bR0, lc0 + 0, gc0 + 0, fc.x[0], fc.x[1]);
-                storeOff(lr1, gr1, gR1, bR1, lc0 + 0, gc0 + 0, fc.x[2], fc.x[3]);
-                storeOff(lr0, gr0, gR0, bR0, lc0 + 4, gc0 + 4, fc.x[4], fc.x[5]);
-                storeOff(lr1, gr1, gR1, bR1, lc0 + 4, gc0 + 4, fc.x[6], fc.x[7]);
-            }
+            layout.Visit(fc, [&](int r, int c, float value) {
+                const int row = br * 16 + r, col = bc * 16 + c;
+                const float a = row > col ? shBeta[row] * __expf(shG[row] - shG[col]) * value : 0.0f;
+                if (br == bc) sh1.wy.a[row][col] = a;
+                else sh1.wy.l[bc * 16 + r][br * 16 + c] = __float2half_rn(a);
+            });
         }
         __syncthreads();
 
@@ -442,19 +449,15 @@ namespace {
                 wmma::mma_sync(fc, fa, fb, fc);
             }
             const int r0 = br * 16, c0 = bc * 16;
-            *reinterpret_cast<half2 *>(&sh1.wy.l[r0 + lr0][c0 + lc0 + 0]) = __floats2half2_rn(-fc.x[0], -fc.x[1]);
-            *reinterpret_cast<half2 *>(&sh1.wy.l[r0 + lr1][c0 + lc0 + 0]) = __floats2half2_rn(-fc.x[2], -fc.x[3]);
-            *reinterpret_cast<half2 *>(&sh1.wy.l[r0 + lr0][c0 + lc0 + 4]) = __floats2half2_rn(-fc.x[4], -fc.x[5]);
-            *reinterpret_cast<half2 *>(&sh1.wy.l[r0 + lr1][c0 + lc0 + 4]) = __floats2half2_rn(-fc.x[6], -fc.x[7]);
+            layout.Visit(fc, [&](int r, int c, float value) {
+                sh1.wy.l[r0 + r][c0 + c] = __float2half_rn(-value);
+            });
             __syncwarp();
             wmma::fill_fragment(fc, 0.0f);
             wmma::load_matrix_sync(fa, &sh1.wy.l[r0][r0], 72);
             wmma::load_matrix_sync(fb, &sh1.wy.l[r0][c0], 72);
             wmma::mma_sync(fc, fa, fb, fc);
-            *reinterpret_cast<half2 *>(&sh1.wy.l[r0 + lr0][c0 + lc0 + 0]) = __floats2half2_rn(fc.x[0], fc.x[1]);
-            *reinterpret_cast<half2 *>(&sh1.wy.l[r0 + lr1][c0 + lc0 + 0]) = __floats2half2_rn(fc.x[2], fc.x[3]);
-            *reinterpret_cast<half2 *>(&sh1.wy.l[r0 + lr0][c0 + lc0 + 4]) = __floats2half2_rn(fc.x[4], fc.x[5]);
-            *reinterpret_cast<half2 *>(&sh1.wy.l[r0 + lr1][c0 + lc0 + 4]) = __floats2half2_rn(fc.x[6], fc.x[7]);
+            layout.StoreHalf(fc, &sh1.wy.l[r0][c0], 72);
         };
         if (warp == 0) solveOff(1, 0);
         else if (warp == 1) solveOff(2, 1);
@@ -483,15 +486,9 @@ namespace {
                     wmma::mma_sync(fw[n], fl, fk, fw[n]);
                 }
             }
-            const int gr0 = wr * 16 + lr0, gr1 = wr * 16 + lr1;
             #pragma unroll
-            for (int n = 0; n < 4; ++n) {
-                const int gc0 = wc * 64 + n * 16 + lc0;
-                *reinterpret_cast<half2 *>(shOutHalf + gr0 * 128 + gc0 + 0) = __floats2half2_rn(fw[n].x[0], fw[n].x[1]);
-                *reinterpret_cast<half2 *>(shOutHalf + gr1 * 128 + gc0 + 0) = __floats2half2_rn(fw[n].x[2], fw[n].x[3]);
-                *reinterpret_cast<half2 *>(shOutHalf + gr0 * 128 + gc0 + 4) = __floats2half2_rn(fw[n].x[4], fw[n].x[5]);
-                *reinterpret_cast<half2 *>(shOutHalf + gr1 * 128 + gc0 + 4) = __floats2half2_rn(fw[n].x[6], fw[n].x[7]);
-            }
+            for (int n = 0; n < 4; ++n)
+                layout.StoreHalf(fw[n], shOutHalf + wr * 16 * 128 + wc * 64 + n * 16, 128);
         }
         __syncthreads();
         half *dstW = outW + chunkIdx * (64 * 128);
@@ -526,15 +523,9 @@ namespace {
                     wmma::mma_sync(fu[n], fl, fv, fu[n]);
                 }
             }
-            const int gr0 = wr * 16 + lr0, gr1 = wr * 16 + lr1;
             #pragma unroll
-            for (int n = 0; n < 4; ++n) {
-                const int gc0 = wc * 64 + n * 16 + lc0;
-                *reinterpret_cast<half2 *>(shOutHalf + gr0 * 128 + gc0 + 0) = __floats2half2_rn(fu[n].x[0], fu[n].x[1]);
-                *reinterpret_cast<half2 *>(shOutHalf + gr1 * 128 + gc0 + 0) = __floats2half2_rn(fu[n].x[2], fu[n].x[3]);
-                *reinterpret_cast<half2 *>(shOutHalf + gr0 * 128 + gc0 + 4) = __floats2half2_rn(fu[n].x[4], fu[n].x[5]);
-                *reinterpret_cast<half2 *>(shOutHalf + gr1 * 128 + gc0 + 4) = __floats2half2_rn(fu[n].x[6], fu[n].x[7]);
-            }
+            for (int n = 0; n < 4; ++n)
+                layout.StoreHalf(fu[n], shOutHalf + wr * 16 * 128 + wc * 64 + n * 16, 128);
         }
         __syncthreads();
         half *dstU = outU + chunkIdx * (64 * 128);
@@ -569,10 +560,6 @@ namespace {
         const int rBase = warp * 16;
         const int mBase = warp * 32;
 
-        const int lr0 = (lane & 1) + ((lane & 4) << 1) + ((lane & 16) >> 2);
-        const int lr1 = lr0 + 2;
-        const int lc0 = (lane & 2) + (lane & 8);
-
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> s00, s01, s10, s11;
         const size_t stateBase = size_t(head) * 128 * 128 + vBase;
         wmma::load_matrix_sync(s00, stateIn + stateBase + (mBase + 0) * 128 + 0, 128, wmma::mem_row_major);
@@ -589,19 +576,7 @@ namespace {
         } shTmp;
         __shared__ float shExpG[64], shExpDecay[64];
 
-        auto writeSToShS = [&]() {
-            auto emit4 = [&](int mb, int cb, const wmma::fragment<wmma::accumulator, 16, 16, 16, float> &f) {
-                *reinterpret_cast<half2 *>(&shS[mb + lr0][cb + lc0 + 0]) = __floats2half2_rn(f.x[0], f.x[1]);
-                *reinterpret_cast<half2 *>(&shS[mb + lr1][cb + lc0 + 0]) = __floats2half2_rn(f.x[2], f.x[3]);
-                *reinterpret_cast<half2 *>(&shS[mb + lr0][cb + lc0 + 4]) = __floats2half2_rn(f.x[4], f.x[5]);
-                *reinterpret_cast<half2 *>(&shS[mb + lr1][cb + lc0 + 4]) = __floats2half2_rn(f.x[6], f.x[7]);
-            };
-            emit4(mBase + 0,  0,  s00);
-            emit4(mBase + 0,  16, s01);
-            emit4(mBase + 16, 0,  s10);
-            emit4(mBase + 16, 16, s11);
-        };
-
+        const GdnAccumulatorLayout layout(&shTmp.tmp[0][0]);
         const size_t headChunkBase = size_t(head) * numChunks;
         const size_t khChunkBase = size_t(keyHead) * numChunks;
 
@@ -616,7 +591,10 @@ namespace {
                 shExpG[tid] = __expf(g);
                 shExpDecay[tid] = __expf(gLast - g);
             }
-            writeSToShS();
+            layout.StoreHalf(s00, &shS[mBase][0], 40);
+            layout.StoreHalf(s01, &shS[mBase][16], 40);
+            layout.StoreHalf(s10, &shS[mBase + 16][0], 40);
+            layout.StoreHalf(s11, &shS[mBase + 16][16], 40);
             const half *wPtr = inW + cid * (64 * 128);
             #pragma unroll
             for (int s = 0; s < 8; ++s) {
