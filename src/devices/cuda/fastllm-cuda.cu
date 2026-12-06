@@ -2121,6 +2121,33 @@ __global__ void FastllmCudaHalf2FloatKernel(half* a, float *b, int len) {
     }
 }
 
+__global__ void FastllmCudaFloat2HalfVec8Kernel(const float4 * __restrict__ a, uint4 * __restrict__ b, int vecs) {
+    const int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx < vecs) {
+        const float4 f0 = a[idx * 2 + 0];
+        const float4 f1 = a[idx * 2 + 1];
+        uint4 u;
+        half2 *h = reinterpret_cast<half2 *>(&u);
+        h[0] = __halves2half2(__float2half_rz(f0.x), __float2half_rz(f0.y));
+        h[1] = __halves2half2(__float2half_rz(f0.z), __float2half_rz(f0.w));
+        h[2] = __halves2half2(__float2half_rz(f1.x), __float2half_rz(f1.y));
+        h[3] = __halves2half2(__float2half_rz(f1.z), __float2half_rz(f1.w));
+        b[idx] = u;
+    }
+}
+
+__global__ void FastllmCudaHalf2FloatVec8Kernel(const uint4 * __restrict__ a, float4 * __restrict__ b, int vecs) {
+    const int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx < vecs) {
+        const uint4 u = a[idx];
+        const half2 *h = reinterpret_cast<const half2 *>(&u);
+        const float2 p0 = __half22float2(h[0]), p1 = __half22float2(h[1]);
+        const float2 p2 = __half22float2(h[2]), p3 = __half22float2(h[3]);
+        b[idx * 2 + 0] = make_float4(p0.x, p0.y, p1.x, p1.y);
+        b[idx * 2 + 1] = make_float4(p2.x, p2.y, p3.x, p3.y);
+    }
+}
+
 __global__ void FastllmCudaBF162FloatKernel(uint16_t* a, float *b, int len) {
     int idx = threadIdx.x + blockIdx.x * blockDim.x;
     if (idx < len) {
@@ -15164,6 +15191,13 @@ bool FastllmCudaPermuteTo(const fastllm::Data &input, fastllm::Data &output,
 }
 
 bool FastllmFloatToHalf(void *a, void *b, int len) {
+    if (len >= 65536 && (len & 7) == 0 && (((uintptr_t)a | (uintptr_t)b) & 15) == 0) {
+        int vecs = len / 8;
+        FastllmCudaFloat2HalfVec8Kernel<<<(vecs + 255) / 256, 256>>>(
+            (const float4*)a, (uint4*)b, vecs);
+        DeviceSync();
+        return true;
+    }
     int threadPerBlock = std::min(256, len);
     FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((float*)a, (half*)b, len);
     DeviceSync();
@@ -15171,6 +15205,13 @@ bool FastllmFloatToHalf(void *a, void *b, int len) {
 }
 
 bool FastllmHalfToFloat(void *a, void *b, int len) {
+    if (len >= 65536 && (len & 7) == 0 && (((uintptr_t)a | (uintptr_t)b) & 15) == 0) {
+        int vecs = len / 8;
+        FastllmCudaHalf2FloatVec8Kernel<<<(vecs + 255) / 256, 256>>>(
+            (const uint4*)a, (float4*)b, vecs);
+        DeviceSync();
+        return true;
+    }
     int threadPerBlock = std::min(256, len);
     FastllmCudaHalf2FloatKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)a, (float*)b, len);
     DeviceSync();

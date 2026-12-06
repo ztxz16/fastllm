@@ -363,6 +363,83 @@ __device__ void FastllmPagedCublasSoftmaxCausalFunc(half *input, half *output, i
         }
         return;
     }
+    if constexpr (THREAD_PER_BLOCK == 256) {
+        if ((totalChannels & 7) == 0 && totalChannels <= 2048 &&
+            ((uintptr_t(input) | uintptr_t(output)) & 15u) == 0u) {
+            const int numVecs = totalChannels >> 3;
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const int baseCol = tid << 3;
+            float vals[8];
+            float localMax = -1e10f;
+            if (tid < numVecs) {
+                if (baseCol < visible) {
+                    const uint4 iv = reinterpret_cast<const uint4 *>(input)[tid];
+                    const half2 *ih = reinterpret_cast<const half2 *>(&iv);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        float2 f = __half22float2(ih[k]);
+                        const int c0 = baseCol + 2 * k;
+                        vals[2 * k + 0] = (c0 < visible) ? f.x : -1e10f;
+                        vals[2 * k + 1] = (c0 + 1 < visible) ? f.y : -1e10f;
+                        if (c0 < visible) localMax = fmaxf(localMax, f.x);
+                        if (c0 + 1 < visible) localMax = fmaxf(localMax, f.y);
+                    }
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffffu, localMax, o));
+            if (lane == 0) sdata[warp] = localMax;
+            __syncthreads();
+            float maxV = (lane < 8) ? sdata[lane] : -1e10f;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) maxV = fmaxf(maxV, __shfl_xor_sync(0xffffffffu, maxV, o));
+            if (tid == 0) sdata[0] = fmaxf(maxp[0], maxV);
+            __syncthreads();
+            maxV = sdata[0];
+
+            constexpr float LOG2E = 1.4426950408889634f;
+            const float maxLog2 = maxV * LOG2E;
+            float localSum = 0.0f;
+            if (tid < numVecs && baseCol < visible) {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    float e = (baseCol + k < visible) ? exp2f(vals[k] * LOG2E - maxLog2) : 0.0f;
+                    vals[k] = e;
+                    localSum += e;
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) localSum += __shfl_xor_sync(0xffffffffu, localSum, o);
+            if (lane == 0) sdata[warp] = localSum;
+            __syncthreads();
+            float sumV = (lane < 8) ? sdata[lane] : 0.0f;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) sumV += __shfl_xor_sync(0xffffffffu, sumV, o);
+            if (tid == 0) {
+                if (fabsf(sumV) < 1e-6f) sumV = 0.0001f;
+                sump[0] = sump[0] * expf(maxp[0] - maxV) + sumV;
+                sdata[0] = sump[0];
+                maxp[0] = maxV;
+            }
+            __syncthreads();
+            const float invSum = 1.0f / sdata[0];
+            if (tid < numVecs) {
+                if (baseCol < visible) {
+                    uint4 ov;
+                    half2 *oh = reinterpret_cast<half2 *>(&ov);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        oh[k] = __floats2half2_rn(vals[2 * k + 0] * invSum, vals[2 * k + 1] * invSum);
+                    }
+                    reinterpret_cast<uint4 *>(output)[tid] = ov;
+                } else {
+                    reinterpret_cast<uint4 *>(output)[tid] = make_uint4(0, 0, 0, 0);
+                }
+            }
+            return;
+        }
+    }
     float maxValue = -1e10f;
     for (int i = tid; i < visible; i += THREAD_PER_BLOCK) {
         maxValue = max(maxValue, (float)input[i]);

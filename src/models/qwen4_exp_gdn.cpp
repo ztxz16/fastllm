@@ -137,10 +137,18 @@ namespace fastllm {
                 qkv, this->weight[linear + "conv1d.weight"],
                 pastConv, this->linearConvKernel, true, currentConvolved);
         } else {
+            bool halfSeqGdn = false;
+#ifdef USE_CUDA
+            halfSeqGdn = sequentialGdn && !mixedGdnPrefill && !sequentialMtpDecode && !convInputCapture &&
+                batch == 1 && sequence >= 128 && (sequence % 64 == 0) &&
+                this->head_k_dim == 128 && this->head_v_dim == 128 &&
+                qkv.dataDevice == DataDevice::CUDA && qkv.dataType == DataType::FLOAT16 &&
+                !FastllmCudaGraphIsCapturingFast() && FastllmCudaRuntimeArch() >= 70;
+#endif
             fastllm::CausalDepthwiseConv1DPrefill(
                 qkv, this->weight[linear + "conv1d.weight"],
                 pastConv, this->linearConvKernel, true, currentConvolved,
-                mixedGdnPrefill
+                (mixedGdnPrefill || halfSeqGdn)
                     ? DataType::FLOAT16 : DataType::FLOAT32);
         }
         pastConv.expansionDims = pastConv.dims;

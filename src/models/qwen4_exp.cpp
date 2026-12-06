@@ -10704,7 +10704,7 @@ namespace fastllm {
 
             HyperMixNormalized(mlpNorm, mlpHyperPrefix,
                                f.layerData->mlpInput, &f.mlpBlock->injection,
-                               mlpProjectionStorage, hiddenStates);
+                               mlpProjectionStorage, hiddenStates, mlpPrefillType);
             mlpNorm.FreeSpace();
             mlpProjection.FreeSpace();
         }

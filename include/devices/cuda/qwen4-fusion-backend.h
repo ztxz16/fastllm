@@ -24,7 +24,7 @@ bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *hal
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows,
                                bool independent = true);
 #if !defined(USE_ROCM)
-constexpr int HyperPrefillTileRows = 1024;
+constexpr int HyperPrefillTileRows = 2048;
 bool SupportsBFloat16Reduction();
 void PrepareLargePeerReduction(const std::vector<int> &devices);
 bool TryLargePeerReduction(void *data, void *dest, int count, int dtype, int device);

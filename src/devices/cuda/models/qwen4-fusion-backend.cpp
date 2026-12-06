@@ -268,7 +268,8 @@ bool TryProjectQsa(const Data &input, Data *const *weights, Data *const *outputs
 }
 
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows, bool independent) {
-    const uint64_t minRows = (FastllmCudaRuntimeArch() == 75) ? 64 : (independent ? 8 : 24);
+    const int arch = FastllmCudaRuntimeArch();
+    const uint64_t minRows = arch == 75 ? 64 : (arch == 70 || independent ? 8 : 24);
     return input.dataDevice == CUDA && input.dataType == FLOAT32 && rows >= minRows &&
            down.dataType == FLOAT16 && inject.dataType == FLOAT16;
 }

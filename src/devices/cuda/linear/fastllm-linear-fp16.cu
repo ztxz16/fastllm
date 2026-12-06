@@ -2039,7 +2039,8 @@ bool FastllmCudaHalfMultiLinear(
     }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     constexpr int packedMultiLinearMaxRows = 256;
-    const int packedMultiLinearMinRows = (FastllmCudaRuntimeArch() == 75) ? 8 : 24;
+    const int arch = FastllmCudaRuntimeArch();
+    const int packedMultiLinearMinRows = (arch == 70 || arch == 75) ? 8 : 24;
     if (!fastllm::kernels::Enabled() && rows >= packedMultiLinearMinRows && rows <= packedMultiLinearMaxRows && count >= 2 && count <= 4 &&
         columns >= 512 && (columns % 8) == 0 && (operation.total % 8) == 0) {
         bool aligned = ((uintptr_t(operation.input) & 15) == 0);
@@ -4282,7 +4283,8 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
     // The SIMT small-row kernel handles up to eight rows. Larger tiles
     // require the SM80 tensor-core kernel; otherwise use the GEMM below.
 #if !defined(USE_ROCM)
-    const int mixTcMaxN = (m & 7) == 0 && FastllmCudaRuntimeArch() >= 75 ? 64 : 8;
+    const int arch = FastllmCudaRuntimeArch();
+    const int mixTcMaxN = (m & 7) == 0 && arch >= 75 ? 64 : (arch == 70 ? 7 : 8);
 #else
     constexpr int mixTcMaxN = 8;
 #endif

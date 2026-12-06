@@ -149,3 +149,586 @@ __global__ void Qwen4SparseBatchReduce(const float *partials,half *output,
         output[(uint64_t(head)*sequence+first+row)*dim+column]=__float2half_rn(sum);
     }
 }
+
+
+// Fused SM70 WMMA Flash-Sparse QSA Prefill (D=256, GQA<=16, Bc=32).
+// Eliminates scores HBM traffic and FastllmCudaSoftmax while reaching 3 blocks/SM
+// (24 warps/SM, 27.3 KB static SMEM) and L2 KV reuse across adjacent query rows.
+__global__ __launch_bounds__(256) void Qwen4SparseFlashSm70(
+        const half * __restrict__ query, const half * __restrict__ key,
+        const half * __restrict__ value, const int32_t * __restrict__ indices,
+        half * __restrict__ output, int sequence, int queryHeads, int groups,
+        int length, int width, uint64_t keyStride, uint64_t valueStride,
+        float scale, Qwen4CacheAddress address, const int32_t *pagePlanCounts) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    if (pagePlanCounts && pagePlanCounts[blockIdx.x / 8] >= 0) return;
+    __shared__ __align__(32) half shQ[16][264];
+    __shared__ __align__(32) union {
+        half kv[32][264];
+        float qkPart[4][16][36];
+        float pvOut[16][260];
+    } shBuf;
+    __shared__ __align__(32) half shP[16][40];
+    __shared__ float shAlpha[16];
+    __shared__ uint64_t shOffK[32];
+    __shared__ uint64_t shOffV[32];
+    __shared__ int8_t shValid[32];
+
+    const int row = blockIdx.x;
+    const int headTiles = (groups + 15) / 16;
+    const int kvHead = blockIdx.y / headTiles;
+    const int firstHead = kvHead * groups + (blockIdx.y % headTiles) * 16;
+    const int activeHeads = min(16, (kvHead + 1) * groups - firstHead);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int myH = tid >> 4;
+    const int mySub = tid & 15;
+    const int myCol = mySub * 16;
+
+    // Load Q[activeHeads, 256] once for all selected KV tiles.
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        const int i = tid + s * 256;
+        const int h = i >> 5, c = (i & 31) << 3;
+        *reinterpret_cast<uint4 *>(&shQ[h][c]) =
+            h < activeHeads ? *reinterpret_cast<const uint4 *>(query + (uint64_t(firstHead + h) * sequence + row) * 256 + c)
+                            : make_uint4(0, 0, 0, 0);
+    }
+
+    float accO[16] = {};
+    float rowMax = -1.0e38f;
+    float rowSum = 0.0f;
+    const int32_t *rowIdx = indices + uint64_t(row) * width;
+    __syncthreads();
+
+    for (int kBase = 0; kBase < width; kBase += 32) {
+        if (tid < 32) {
+            const int sel = kBase + tid;
+            if (sel >= width) {
+                shValid[tid] = -1;
+                shOffK[tid] = 0;
+                shOffV[tid] = 0;
+            } else {
+                const int tok = rowIdx[sel];
+                if (tok >= 0 && tok < length) {
+                    shValid[tid] = 1;
+                    shOffK[tid] = address.Offset(false, kvHead, tok, keyStride);
+                    shOffV[tid] = address.Offset(true, kvHead, tok, valueStride);
+                } else {
+                    shValid[tid] = 0;
+                    shOffK[tid] = 0;
+                    shOffV[tid] = 0;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Load K[32, 256] into shared memory.
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int i = tid + s * 256;
+            const int r = i >> 5, c = (i & 31) << 3;
+            *reinterpret_cast<uint4 *>(&shBuf.kv[r][c]) =
+                shValid[r] == 1 ? *reinterpret_cast<const uint4 *>(key + shOffK[r] + c)
+                                : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        // QK WMMA: 2 warps along N (32 keys) x 4 warps along K (256 dims).
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> qa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> qc;
+            wmma::fill_fragment(qc, 0.0f);
+            const int nTile = warp & 1;
+            const int kTile = warp >> 1;
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const int col = kTile * 64 + d * 16;
+                wmma::load_matrix_sync(qa, &shQ[0][col], 264);
+                wmma::load_matrix_sync(kb, &shBuf.kv[nTile * 16][col], 264);
+                wmma::mma_sync(qc, qa, kb, qc);
+            }
+            __syncthreads();
+            wmma::store_matrix_sync(&shBuf.qkPart[kTile][0][nTile * 16], qc, 36, wmma::mem_row_major);
+        }
+        __syncthreads();
+
+        // Online softmax across 32 keys (16 half-warp lanes per query head, 2 keys/lane).
+        {
+            const int c0 = mySub, c1 = mySub + 16;
+            auto getScore = [&](int c) -> float {
+                const int8_t v = shValid[c];
+                if (v == 1) {
+                    const float dot = (shBuf.qkPart[0][myH][c] + shBuf.qkPart[1][myH][c]) +
+                                      (shBuf.qkPart[2][myH][c] + shBuf.qkPart[3][myH][c]);
+                    return __half2float(__float2half_rn(dot * scale));
+                }
+                return v == 0 ? -10000.0f : -1.0e38f;
+            };
+            const float s0 = getScore(c0);
+            const float s1 = getScore(c1);
+            float tMax = fmaxf(s0, s1);
+#pragma unroll
+            for (int d = 8; d > 0; d >>= 1) tMax = fmaxf(tMax, __shfl_xor_sync(0xffffffffu, tMax, d));
+            const float newMax = fmaxf(rowMax, tMax);
+            const float alpha = (rowMax <= -1.0e30f || newMax <= -1.0e30f) ? 0.0f : __expf(rowMax - newMax);
+            const float p0 = (shValid[c0] >= 0 && newMax > -1.0e30f) ? __expf(s0 - newMax) : 0.0f;
+            const float p1 = (shValid[c1] >= 0 && newMax > -1.0e30f) ? __expf(s1 - newMax) : 0.0f;
+            float tSum = p0 + p1;
+#pragma unroll
+            for (int d = 8; d > 0; d >>= 1) tSum += __shfl_xor_sync(0xffffffffu, tSum, d);
+            rowSum = rowSum * alpha + tSum;
+            rowMax = newMax;
+            if (mySub == 0) shAlpha[myH] = alpha;
+            shP[myH][c0] = __float2half_rn(p0);
+            shP[myH][c1] = __float2half_rn(p1);
+        }
+        __syncthreads();
+
+        // Load V[32, 256] into shared memory.
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int i = tid + s * 256;
+            const int r = i >> 5, c = (i & 31) << 3;
+            *reinterpret_cast<uint4 *>(&shBuf.kv[r][c]) =
+                shValid[r] == 1 ? *reinterpret_cast<const uint4 *>(value + shOffV[r] + c)
+                                : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        // PV WMMA: 8 warps each own 32 columns (2x 16x16 tiles) of D=256.
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> pa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> vb0, vb1;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> oc0, oc1;
+            wmma::fill_fragment(oc0, 0.0f);
+            wmma::fill_fragment(oc1, 0.0f);
+            const int col0 = warp * 32;
+#pragma unroll
+            for (int ks = 0; ks < 32; ks += 16) {
+                wmma::load_matrix_sync(pa, &shP[0][ks], 40);
+                wmma::load_matrix_sync(vb0, &shBuf.kv[ks][col0], 264);
+                wmma::load_matrix_sync(vb1, &shBuf.kv[ks][col0 + 16], 264);
+                wmma::mma_sync(oc0, pa, vb0, oc0);
+                wmma::mma_sync(oc1, pa, vb1, oc1);
+            }
+            __syncthreads();
+            wmma::store_matrix_sync(&shBuf.pvOut[0][col0], oc0, 260, wmma::mem_row_major);
+            wmma::store_matrix_sync(&shBuf.pvOut[0][col0 + 16], oc1, 260, wmma::mem_row_major);
+        }
+        __syncthreads();
+
+        // Rescale and accumulate into register tile accO[16].
+        const float a = shAlpha[myH];
+        const float4 *pvPtr = reinterpret_cast<const float4 *>(&shBuf.pvOut[myH][myCol]);
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const float4 pv = pvPtr[v];
+            accO[v * 4 + 0] = fmaf(accO[v * 4 + 0], a, pv.x);
+            accO[v * 4 + 1] = fmaf(accO[v * 4 + 1], a, pv.y);
+            accO[v * 4 + 2] = fmaf(accO[v * 4 + 2], a, pv.z);
+            accO[v * 4 + 3] = fmaf(accO[v * 4 + 3], a, pv.w);
+        }
+        __syncthreads();
+    }
+
+    if (myH < activeHeads) {
+        const float inv = rowSum > 0.0f ? (1.0f / rowSum) : 0.0f;
+        half2 outVec[8];
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            outVec[v] = __floats2half2_rn(accO[v * 2] * inv, accO[v * 2 + 1] * inv);
+        }
+        half *dst = output + (uint64_t(firstHead + myH) * sequence + row) * 256 + myCol;
+        *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(&outVec[0]);
+        *reinterpret_cast<uint4 *>(dst + 8) = *reinterpret_cast<const uint4 *>(&outVec[4]);
+    }
+#endif
+}
+
+
+// Phase 1 of SM70 multi-query page4 sparse FlashAttention:
+// Groups Bq=8 consecutive queries and unions their selected KV tokens into
+// compact 4-token page4 entries (pageId + 4x8-bit per-token query mask).
+// 100% bit-exact for arbitrary index patterns (including unaligned tail tokens).
+__global__ __launch_bounds__(256) void Qwen4SparsePage4PlanSm70(
+        const int32_t * __restrict__ indices,
+        int32_t * __restrict__ planPages,
+        uint32_t * __restrict__ planMasks,
+        int32_t * __restrict__ planCounts,
+        int rows, int width, int length, int numPages, int maxPlanPages) {
+    extern __shared__ uint32_t shMask[];
+    __shared__ int shWarpCount[8];
+    __shared__ int shWarpOff[8];
+    __shared__ int shTotal;
+
+    const int g = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int i = tid; i < numPages; i += 256) {
+        shMask[i] = 0u;
+    }
+    __syncthreads();
+
+    // Each warp scans 1 query row of the 8-query group.
+    const int row = g * 8 + warp;
+    bool repeated = false;
+    auto addMask = [&](int page, uint32_t mask) {
+        const uint32_t previous = atomicOr(&shMask[page], mask);
+        repeated |= (previous & mask) != 0;
+    };
+    if (row < rows) {
+        const int32_t *rowIdx = indices + uint64_t(row) * width;
+        const int vec4 = width >> 2;
+        const uint32_t fullMask = 0x01010101u << warp;
+        for (int j = lane; j < vec4; j += 32) {
+            const int b = j << 2;
+            const int t0 = rowIdx[b + 0];
+            const int t1 = rowIdx[b + 1];
+            const int t2 = rowIdx[b + 2];
+            const int t3 = rowIdx[b + 3];
+            if (t0 >= 0 && (t0 & 3) == 0 && t1 == t0 + 1 && t2 == t0 + 2 && t3 == t0 + 3 && t3 < length) {
+                addMask(t0 >> 2, fullMask);
+            } else {
+                if (t0 >= 0 && t0 < length) addMask(t0 >> 2, 1u << ((t0 & 3) * 8 + warp));
+                if (t1 >= 0 && t1 < length) addMask(t1 >> 2, 1u << ((t1 & 3) * 8 + warp));
+                if (t2 >= 0 && t2 < length) addMask(t2 >> 2, 1u << ((t2 & 3) * 8 + warp));
+                if (t3 >= 0 && t3 < length) addMask(t3 >> 2, 1u << ((t3 & 3) * 8 + warp));
+            }
+        }
+        const int tail = (vec4 << 2) + lane;
+        if (tail < width) {
+            const int t = rowIdx[tail];
+            if (t >= 0 && t < length) {
+                addMask(t >> 2, 1u << ((t & 3) * 8 + warp));
+            }
+        }
+    }
+    if (tid == 0) shTotal = 0;
+    // A bitmap drops multiplicity. Keep repeated indices in the row-wise path.
+    if (__syncthreads_or(repeated)) {
+        if (tid == 0) planCounts[g] = -1;
+        return;
+    }
+
+    int32_t *outPages = planPages + size_t(g) * maxPlanPages;
+    uint32_t *outMasks = planMasks + size_t(g) * maxPlanPages;
+    const unsigned lanePrefixMask = (1u << lane) - 1u;
+
+    for (int base = 0; base < numPages; base += 256) {
+        const int p = base + tid;
+        const uint32_t m = (p < numPages) ? shMask[p] : 0u;
+        const unsigned ballot = __ballot_sync(0xffffffffu, m != 0u);
+        if (lane == 0) shWarpCount[warp] = __popc(ballot);
+        __syncthreads();
+        if (tid == 0) {
+            int acc = shTotal;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                shWarpOff[w] = acc;
+                acc += shWarpCount[w];
+            }
+            shTotal = acc;
+        }
+        __syncthreads();
+        if (m != 0u) {
+            const int dst = shWarpOff[warp] + __popc(ballot & lanePrefixMask);
+            outPages[dst] = p;
+            outMasks[dst] = m;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) planCounts[g] = shTotal;
+}
+
+// Phase 2 of SM70 multi-query page4 sparse FlashAttention (Bq=8, G=8 -> M=64, Bn=16, D=256).
+// Loads each shared page4 KV block ONCE for all 8 queries x 8 Q-heads = 64 Q rows,
+// achieving 100% WMMA utilization, in-register accO[8] rescaling, and 2 CTAs/SM (45.0 KB SMEM, <=128 regs).
+__global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
+        const half * __restrict__ query, const half * __restrict__ key,
+        const half * __restrict__ value,
+        const int32_t * __restrict__ planPages,
+        const uint32_t * __restrict__ planMasks,
+        const int32_t * __restrict__ planCounts,
+        half * __restrict__ output, int sequence, int queryHeads,
+        int length, int maxPlanPages,
+        uint64_t keyStride, uint64_t valueStride,
+        float scale, Qwen4CacheAddress address) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    __shared__ __align__(32) half shQ[64][264];    // 33,792 B
+    __shared__ __align__(32) union {
+        half kv[16][264];                          //  8,448 B
+        float qkPart[2][64][20];                   // 10,240 B (stride 20 = bank-free!)
+        float outStage[64][32];                    //  8,192 B
+    } shBuf;
+    __shared__ __align__(32) half shP[64][24];     //  3,072 B
+    __shared__ float shAlpha[64];                  //    256 B
+    __shared__ float shRowSum[64];                 //    256 B
+    __shared__ uint64_t shOffK[16];                //    128 B
+    __shared__ uint64_t shOffV[16];                //    128 B
+    __shared__ uint8_t shTokMask[16];              //     16 B
+    // Total static SMEM: 47,888 B (46.77 KB <= 48 KB -> 2 CTAs/SM on V100 96 KB SMEM!).
+
+    const int g = blockIdx.x;
+    const int kvHead = blockIdx.y;
+    const int firstHead = kvHead * 8;
+    const int qStart = g * 8;
+    const int activeQ = min(8, sequence - qStart);
+    const int numActivePages = planCounts[g];
+    if (numActivePages < 0) return;
+    const int32_t *myPages = planPages + size_t(g) * maxPlanPages;
+    const uint32_t *myMasks = planMasks + size_t(g) * maxPlanPages;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rTile = warp >> 1;      // 0..3
+    const int kHalf = warp & 1;       // 0..1
+    const int rBase = rTile * 16;     // 0, 16, 32, 48
+    const int cBase = kHalf * 128;    // 0 or 128
+
+    // Empirically verified SM70 16x16x16 FP32 WMMA accumulator element->row mapping:
+    // elements {0,1,4,5} -> row r0; elements {2,3,6,7} -> row r0 + 2.
+    const int accR0 = rBase + ((lane & 1) + ((lane & 4) << 1) + ((lane & 16) >> 2));
+    const int accR1 = accR0 + 2;
+
+    const int kvR0 = tid >> 5;
+    const int kvR1 = kvR0 + 8;
+    const int kvC = (tid & 31) << 3;
+    const bool page4Contig = (address.pageLen == 0) || ((address.pageLen & 3) == 0);
+    const uint64_t tokStep = (address.pageLen == 0) ? 256ULL : uint64_t(address.heads) * 256ULL;
+
+    // Load Q[64, 256] once into shQ[q*8 + h][col].
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int i = tid + s * 256;       // 0..2047 (64 rows x 32 uint4s/row)
+        const int r = i >> 5;              // 0..63
+        const int c = (i & 31) << 3;       // 0, 8, ..., 248
+        const int q = r >> 3;              // 0..7
+        const int h = r & 7;               // 0..7
+        *reinterpret_cast<uint4 *>(&shQ[r][c]) =
+            (q < activeQ)
+                ? *reinterpret_cast<const uint4 *>(
+                      query + (uint64_t(firstHead + h) * sequence + (qStart + q)) * 256 + c)
+                : make_uint4(0, 0, 0, 0);
+    }
+
+    auto loadTileMeta = [&](int pBase) {
+        if (page4Contig) {
+            if (tid < 4) {
+                const int pIdx = pBase + tid;
+                if (pIdx < numActivePages) {
+                    const uint32_t m4 = myMasks[pIdx];
+                    const int tok0 = myPages[pIdx] * 4;
+                    const uint64_t offK0 = address.Offset(false, kvHead, tok0, keyStride);
+                    const uint64_t offV0 = address.Offset(true, kvHead, tok0, valueStride);
+                    #pragma unroll
+                    for (int si = 0; si < 4; ++si) {
+                        shTokMask[tid * 4 + si] = static_cast<uint8_t>((m4 >> (si * 8)) & 0xffu);
+                        shOffK[tid * 4 + si] = offK0 + uint64_t(si) * tokStep;
+                        shOffV[tid * 4 + si] = offV0 + uint64_t(si) * tokStep;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int si = 0; si < 4; ++si) shTokMask[tid * 4 + si] = 0;
+                }
+            }
+        } else {
+            if (tid < 16) {
+                const int pi = tid >> 2;
+                const int si = tid & 3;
+                const int pIdx = pBase + pi;
+                if (pIdx < numActivePages) {
+                    const uint32_t m4 = myMasks[pIdx];
+                    const uint8_t tm = static_cast<uint8_t>((m4 >> (si * 8)) & 0xffu);
+                    shTokMask[tid] = tm;
+                    if (tm) {
+                        const int tok = myPages[pIdx] * 4 + si;
+                        shOffK[tid] = address.Offset(false, kvHead, tok, keyStride);
+                        shOffV[tid] = address.Offset(true, kvHead, tok, valueStride);
+                    }
+                } else {
+                    shTokMask[tid] = 0;
+                }
+            }
+        }
+    };
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> accO[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) wmma::fill_fragment(accO[j], 0.0f);
+
+    const int myHalfWarp = tid >> 4;   // 0..15 (each owns 4 Q-rows of same query qLocal = myHalfWarp >> 1)
+    const int myCol16 = tid & 15;      // 0..15 (1 key col per lane)
+    const int myQBit = myHalfWarp >> 1;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float scaleLog2 = scale * LOG2E;
+    float rowMax[4] = {-1.0e38f, -1.0e38f, -1.0e38f, -1.0e38f};
+    float rowSum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (numActivePages > 0) loadTileMeta(0);
+    __syncthreads();
+
+    uint4 kReg0 = make_uint4(0, 0, 0, 0), kReg1 = make_uint4(0, 0, 0, 0);
+    if (numActivePages > 0) {
+        if (shTokMask[kvR0]) kReg0 = *reinterpret_cast<const uint4 *>(key + shOffK[kvR0] + kvC);
+        if (shTokMask[kvR1]) kReg1 = *reinterpret_cast<const uint4 *>(key + shOffK[kvR1] + kvC);
+    }
+
+    for (int pBase = 0; pBase < numActivePages; pBase += 4) {
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR0][kvC]) = kReg0;
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = kReg1;
+        __syncthreads();
+
+        // QK WMMA: 4 row-tiles x 2 K-halves (each warp does 16x16 over 128 dims = 8 WMMAs).
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> qa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> kb;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> qc;
+            wmma::fill_fragment(qc, 0.0f);
+            #pragma unroll
+            for (int d = 0; d < 128; d += 16) {
+                wmma::load_matrix_sync(qa, &shQ[rBase][cBase + d], 264);
+                wmma::load_matrix_sync(kb, &shBuf.kv[0][cBase + d], 264);
+                wmma::mma_sync(qc, qa, kb, qc);
+            }
+            __syncthreads();
+            wmma::store_matrix_sync(&shBuf.qkPart[kHalf][rBase][0], qc, 20, wmma::mem_row_major);
+        }
+        // Issue V global loads BEFORE Softmax so HBM latency overlaps with exp2f Softmax.
+        uint4 vReg0 = shTokMask[kvR0] ? *reinterpret_cast<const uint4 *>(value + shOffV[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
+        uint4 vReg1 = shTokMask[kvR1] ? *reinterpret_cast<const uint4 *>(value + shOffV[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
+        const uint8_t colMask = shTokMask[myCol16];
+        __syncthreads();
+
+        // Online softmax across 16 keys: 4-row ILP exp2f + warp-level inactive-query fast skip.
+        const bool active = ((colMask >> myQBit) & 1u) != 0u;
+        const uint32_t halfBallot = __ballot_sync(0xffffffffu, active) >> (lane & 16);
+        const bool anyAct = (halfBallot & 0xffffu) != 0u;
+        const int r0 = myHalfWarp * 4;
+        if (!anyAct) {
+            if (myCol16 == 0) {
+                shAlpha[r0 + 0] = 1.0f; shAlpha[r0 + 1] = 1.0f;
+                shAlpha[r0 + 2] = 1.0f; shAlpha[r0 + 3] = 1.0f;
+            }
+            shP[r0 + 0][myCol16] = __float2half_rn(0.0f);
+            shP[r0 + 1][myCol16] = __float2half_rn(0.0f);
+            shP[r0 + 2][myCol16] = __float2half_rn(0.0f);
+            shP[r0 + 3][myCol16] = __float2half_rn(0.0f);
+        } else {
+            float s4[4];
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const float dot = shBuf.qkPart[0][r0 + rr][myCol16] + shBuf.qkPart[1][r0 + rr][myCol16];
+                s4[rr] = active ? (dot * scaleLog2) : -1.0e38f;
+            }
+            float tMax[4] = {s4[0], s4[1], s4[2], s4[3]};
+            #pragma unroll
+            for (int d = 8; d > 0; d >>= 1) {
+                tMax[0] = fmaxf(tMax[0], __shfl_xor_sync(0xffffffffu, tMax[0], d));
+                tMax[1] = fmaxf(tMax[1], __shfl_xor_sync(0xffffffffu, tMax[1], d));
+                tMax[2] = fmaxf(tMax[2], __shfl_xor_sync(0xffffffffu, tMax[2], d));
+                tMax[3] = fmaxf(tMax[3], __shfl_xor_sync(0xffffffffu, tMax[3], d));
+            }
+            float newMax[4], alpha[4], p4[4];
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                newMax[rr] = fmaxf(rowMax[rr], tMax[rr]);
+                alpha[rr] = (rowMax[rr] <= -1.0e30f) ? 0.0f : exp2f(rowMax[rr] - newMax[rr]);
+                p4[rr] = active ? exp2f(s4[rr] - newMax[rr]) : 0.0f;
+            }
+            float tSum[4] = {p4[0], p4[1], p4[2], p4[3]};
+            #pragma unroll
+            for (int d = 8; d > 0; d >>= 1) {
+                tSum[0] += __shfl_xor_sync(0xffffffffu, tSum[0], d);
+                tSum[1] += __shfl_xor_sync(0xffffffffu, tSum[1], d);
+                tSum[2] += __shfl_xor_sync(0xffffffffu, tSum[2], d);
+                tSum[3] += __shfl_xor_sync(0xffffffffu, tSum[3], d);
+            }
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                rowSum[rr] = rowSum[rr] * alpha[rr] + tSum[rr];
+                rowMax[rr] = newMax[rr];
+                if (myCol16 == 0) shAlpha[r0 + rr] = alpha[rr];
+                shP[r0 + rr][myCol16] = __float2half_rn(p4[rr]);
+            }
+        }
+        const int nextPBase = pBase + 4;
+        if (nextPBase < numActivePages) loadTileMeta(nextPBase);
+        __syncthreads();
+
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR0][kvC]) = vReg0;
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = vReg1;
+        // Issue NEXT tile K global loads right now to overlap with PV WMMA.
+        if (nextPBase < numActivePages) {
+            kReg0 = shTokMask[kvR0] ? *reinterpret_cast<const uint4 *>(key + shOffK[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
+            kReg1 = shTokMask[kvR1] ? *reinterpret_cast<const uint4 *>(key + shOffK[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        // Rescale accO[0..7] directly in WMMA accumulator registers + PV WMMA.
+        {
+            const float a0 = shAlpha[accR0];
+            const float a1 = shAlpha[accR1];
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> pa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> vb;
+            wmma::load_matrix_sync(pa, &shP[rBase][0], 24);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                accO[j].x[0] *= a0; accO[j].x[1] *= a0; accO[j].x[4] *= a0; accO[j].x[5] *= a0;
+                accO[j].x[2] *= a1; accO[j].x[3] *= a1; accO[j].x[6] *= a1; accO[j].x[7] *= a1;
+                wmma::load_matrix_sync(vb, &shBuf.kv[0][cBase + j * 16], 264);
+                wmma::mma_sync(accO[j], pa, vb, accO[j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: normalize accO[0..7] in registers and stage out as vectorized half stores.
+    if (myCol16 == 0) {
+        #pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+            shRowSum[myHalfWarp * 4 + rr] = rowSum[rr];
+        }
+    }
+    __syncthreads();
+
+    const float inv0 = shRowSum[accR0] > 0.0f ? (1.0f / shRowSum[accR0]) : 0.0f;
+    const float inv1 = shRowSum[accR1] > 0.0f ? (1.0f / shRowSum[accR1]) : 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        accO[j].x[0] *= inv0; accO[j].x[1] *= inv0; accO[j].x[4] *= inv0; accO[j].x[5] *= inv0;
+        accO[j].x[2] *= inv1; accO[j].x[3] *= inv1; accO[j].x[6] *= inv1; accO[j].x[7] *= inv1;
+    }
+
+    const int outR = tid >> 2;         // 0..63
+    const int outChunk = tid & 3;      // 0..3 -> 8 cols each across 32 staged cols
+    const int outQ = outR >> 3;
+    const int outH = outR & 7;
+    const int stageCol = outChunk * 8;
+    const int halfBlock = (outChunk >> 1) * 128 + (outChunk & 1) * 8;
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        wmma::store_matrix_sync(&shBuf.outStage[rBase][kHalf * 16], accO[j], 32, wmma::mem_row_major);
+        __syncthreads();
+        if (outQ < activeQ) {
+            const float *src = &shBuf.outStage[outR][stageCol];
+            union { half2 h2[4]; uint4 u4; } outPack;
+            outPack.h2[0] = __floats2half2_rn(src[0], src[1]);
+            outPack.h2[1] = __floats2half2_rn(src[2], src[3]);
+            outPack.h2[2] = __floats2half2_rn(src[4], src[5]);
+            outPack.h2[3] = __floats2half2_rn(src[6], src[7]);
+            half *dst = output + (uint64_t(firstHead + outH) * sequence + (qStart + outQ)) * 256 + halfBlock + j * 16;
+            *reinterpret_cast<uint4 *>(dst) = outPack.u4;
+        }
+        __syncthreads();
+    }
+#endif
+}

@@ -57,7 +57,7 @@ static float Compare(const std::vector<float> &actual,
 
 static void Run(int batch, int keyHeads, int valueHeads, int sequence,
                 DataType gateType, bool outOfPlace, int passes = 1, bool graph = false,
-                bool preactivated = false) {
+                bool preactivated = false, bool halfInput = false) {
     const int channels = (2 * keyHeads + valueHeads) * 128;
     std::vector<float> x(batch * sequence * channels);
     std::vector<float> a(batch * sequence * valueHeads), beta(a.size());
@@ -83,6 +83,11 @@ static void Run(int batch, int keyHeads, int valueHeads, int sequence,
     Data q(FLOAT32), alpha(gateType), b(gateType), alog(FLOAT32), dt(FLOAT32);
     Data st(FLOAT32), next(FLOAT32), referenceState(FLOAT32), output(FLOAT32);
     const std::vector<int> stateShape{batch, valueHeads, 128, 128};
+    Data qHalf(FLOAT16);
+    if (halfInput) {
+        for (float &v : x) v = half_to_float(float_to_half(v));
+        Init(qHalf, {batch, sequence, channels}, x);
+    }
     Init(q, {batch, sequence, channels}, x);
     Init(alpha, {batch, sequence, valueHeads}, a);
     // These sigmoid results are exactly representable in BF16. A second
@@ -102,13 +107,15 @@ static void Run(int batch, int keyHeads, int valueHeads, int sequence,
     Init(next, stateShape, std::vector<float>(state.size(), -123.f));
     Init(output, {batch, sequence, valueHeads, 128},
          std::vector<float>(batch * sequence * valueHeads * 128));
+    if (halfInput) output.Reshape({batch, sequence, valueHeads * 128});
     Data reference(FLOAT32);
     Init(reference, output.dims, std::vector<float>(output.Count(0)));
     auto candidate = [&]() {
+        const Data &input = halfInput ? qHalf : q;
         if (preactivated)
-            return FastllmCudaGatedDeltaRuleSequence(q, alpha, probabilities, alog, dt, st, output,
+            return FastllmCudaGatedDeltaRuleSequence(input, alpha, probabilities, alog, dt, st, output,
                 keyHeads, valueHeads, 128, 128, 1e-6f, outOfPlace ? &next : nullptr, true);
-        return FastllmCudaQwen4GatedDeltaRuleDecode(q, alpha, b, alog, dt, st, output,
+        return FastllmCudaQwen4GatedDeltaRuleDecode(input, alpha, b, alog, dt, st, output,
             keyHeads, valueHeads, 128, 128, 1e-6f, outOfPlace ? &next : nullptr);
     };
     cudaGraph_t captured = nullptr;
@@ -156,8 +163,8 @@ static void Run(int batch, int keyHeads, int valueHeads, int sequence,
         }
         // Long prefill sums four FP32 state tiles in a different order. Keep
         // the stricter existing decode tolerance below the prefill boundary.
-        const float absolute = sequence >= 64 ? 1e-6f : 1e-7f;
-        const float relative = sequence >= 64 ? 1e-5f : 1e-6f;
+        const float absolute = halfInput ? 1e-4f : (sequence >= 64 ? 1e-6f : 1e-7f);
+        const float relative = halfInput ? 1e-3f : (sequence >= 64 ? 1e-5f : 1e-6f);
         const float outputError = Compare(Read(output), Read(reference),
             "GDN sequence output differs from single tokens", absolute, relative);
         const float stateError = Compare(Read(outOfPlace ? next : st), Read(referenceState),
@@ -311,6 +318,9 @@ int main() {
             }
         }
         Run(2, 4, 12, 65, FLOAT16, true, 3, true);
+        // FP16 QKV with 48 value heads must continue across the 64 MiB workspace boundary.
+        if (FastllmCudaRuntimeArch() >= 70)
+            Run(1, 16, 48, 4096, FLOAT16, false, 2, false, false, true);
 
         for (bool tiled : {false, true})
             for (bool graph : {false, true}) {

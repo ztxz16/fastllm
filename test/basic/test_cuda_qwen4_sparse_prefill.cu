@@ -86,7 +86,8 @@ static void CausalSplit(int previous, int rows, int dim = 64, int width = 129) {
            maximum, std::sqrt(error/a.size()));
 }
 
-static void Sparse(int rows, int kh, int group, int dim, int width, int length, int rounds, bool decode = false) {
+static void Sparse(int rows, int kh, int group, int dim, int width, int length, int rounds,
+                   bool decode = false, bool alternateDuplicateGroups = false) {
     int qh = kh * group;
     Data q(FLOAT16, {qh, rows, dim}), k(FLOAT16), v(FLOAT16), ids(INT32, {rows, width});
     GPU(q);
@@ -105,6 +106,10 @@ static void Sparse(int rows, int kh, int group, int dim, int width, int length, 
     for (int row = 0; row < rows; ++row)
         for (int t = 0; t < width; ++t) {
             ix[row * width + t] = rng() % length;
+            if (alternateDuplicateGroups) {
+                const int offset = (row / 8) % 2 == 0 ? t : t / 2;
+                ix[row * width + t] = (4 * row + offset) % length;
+            }
             if (t % 17 == 0)
                 ix[row * width + t] = -1;
             if (t % 31 == 0)
@@ -452,6 +457,8 @@ int main(int argc, char **argv) {
         Mix(65536, 1);
         Sparse(32, 1, 1, 16, 1, 37, 3);
         Sparse(33, 2, 7, 48, 129, 171, 3);
+        // Exercise both page-plan and repeated-index groups in the same launch.
+        if (arch == 70) Sparse(33, 2, 8, 256, 129, 511, 2, false, true);
         Sparse(65, 2, 24, 128, 257, 1024, 3);
         // Partial GQA head and index tiles, with independently permuted K/V pages.
         Sparse(1024, 1, 12, 256, 2051, 8192, 2);

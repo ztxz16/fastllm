@@ -840,10 +840,115 @@ __global__ void FastllmMaskedSoftmaxHalfKernel(
         scoreRow, scoreRow, keys, nullptr, nullptr);
 }
 
+template <int THREADS, int VECS_PER_THREAD>
+__global__ __launch_bounds__(THREADS) void FastllmMaskedSoftmaxHalfVec8Kernel(
+        half * __restrict__ scores, const half * __restrict__ mask,
+        int queries, int keys, int headsPerMask, uint64_t maskBatchStride, uint64_t maskRowStride) {
+    const int row = blockIdx.x;
+    const int head = row / queries;
+    const half *maskRow = mask ? (mask + (head / headsPerMask) * maskBatchStride +
+                                  (row % queries) * maskRowStride) : nullptr;
+    half *scoreRow = scores + (uint64_t)row * keys;
+    const int numVecs = keys >> 3;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    constexpr int WARPS = THREADS >> 5;
+
+    float vals[VECS_PER_THREAD][8];
+    float localMax = -1e10f;
+#pragma unroll
+    for (int v = 0; v < VECS_PER_THREAD; ++v) {
+        const int vi = tid + v * THREADS;
+        if (vi < numVecs) {
+            const uint4 sv = reinterpret_cast<const uint4 *>(scoreRow)[vi];
+            const half2 *sh = reinterpret_cast<const half2 *>(&sv);
+            uint4 mv;
+            const half2 *mh = nullptr;
+            if (maskRow) {
+                mv = reinterpret_cast<const uint4 *>(maskRow)[vi];
+                mh = reinterpret_cast<const half2 *>(&mv);
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 sf = __half22float2(sh[k]);
+                if (mh) {
+                    float2 mf = __half22float2(mh[k]);
+                    if (mf.x > 0.99f) sf.x = -10000.0f;
+                    if (mf.y > 0.99f) sf.y = -10000.0f;
+                }
+                vals[v][2 * k + 0] = sf.x;
+                vals[v][2 * k + 1] = sf.y;
+                localMax = fmaxf(localMax, fmaxf(sf.x, sf.y));
+            }
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) localMax = fmaxf(localMax, __shfl_xor_sync(0xffffffffu, localMax, o));
+    __shared__ float sWarp[WARPS];
+    if (lane == 0) sWarp[warp] = localMax;
+    __syncthreads();
+    float maxV = (lane < WARPS) ? sWarp[lane] : -1e10f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) maxV = fmaxf(maxV, __shfl_xor_sync(0xffffffffu, maxV, o));
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float maxLog2 = maxV * LOG2E;
+    float localSum = 0.0f;
+#pragma unroll
+    for (int v = 0; v < VECS_PER_THREAD; ++v) {
+        const int vi = tid + v * THREADS;
+        if (vi < numVecs) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float e = exp2f(vals[v][k] * LOG2E - maxLog2);
+                vals[v][k] = e;
+                localSum += e;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) localSum += __shfl_xor_sync(0xffffffffu, localSum, o);
+    if (lane == 0) sWarp[warp] = localSum;
+    __syncthreads();
+    float sumV = (lane < WARPS) ? sWarp[lane] : 0.0f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sumV += __shfl_xor_sync(0xffffffffu, sumV, o);
+    const float invSum = 1.0f / sumV;
+
+#pragma unroll
+    for (int v = 0; v < VECS_PER_THREAD; ++v) {
+        const int vi = tid + v * THREADS;
+        if (vi < numVecs) {
+            uint4 ov;
+            half2 *oh = reinterpret_cast<half2 *>(&ov);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                oh[k] = __floats2half2_rn(vals[v][2 * k + 0] * invSum, vals[v][2 * k + 1] * invSum);
+            }
+            reinterpret_cast<uint4 *>(scoreRow)[vi] = ov;
+        }
+    }
+}
+
 // Keep the reduction tree identical for a single head and pointer-batched GQA.
 static void LaunchHalfAttentionSoftmax(half *scores, const half *mask, int rows, int queries,
                                       int keys, int headsPerMask, uint64_t maskBatchStride,
                                       uint64_t maskRowStride) {
+    if (keys >= 512 && keys <= 4096 && (keys & 7) == 0 &&
+        (uintptr_t(scores) & 15u) == 0u &&
+        (!mask || ((uintptr_t(mask) & 15u) == 0u && (maskBatchStride & 7u) == 0u && (maskRowStride & 7u) == 0u))) {
+        if (keys <= 2048) {
+            FastllmMaskedSoftmaxHalfVec8Kernel<256, 1><<<rows, 256>>>(
+                scores, mask, queries, keys, headsPerMask, maskBatchStride, maskRowStride);
+        } else {
+            FastllmMaskedSoftmaxHalfVec8Kernel<512, 1><<<rows, 512>>>(
+                scores, mask, queries, keys, headsPerMask, maskBatchStride, maskRowStride);
+        }
+        return;
+    }
     auto launch = [&](auto block) {
         constexpr int threads = decltype(block)::value;
         if (mask) {

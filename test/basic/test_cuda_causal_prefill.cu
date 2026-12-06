@@ -107,6 +107,7 @@ int main(){
 #define SUITE(T,I) Suite<T,float>(I,FLOAT32);Suite<T,half>(I,FLOAT16);Suite<T,__nv_bfloat16>(I,BFLOAT16)
         SUITE(float,FLOAT32);SUITE(half,FLOAT16);SUITE(__nv_bfloat16,BFLOAT16);
 #undef SUITE
+        Run<half,half>(FLOAT16,FLOAT16,1,1024,256,4,true,false);
         Run<half,float>(FLOAT16,FLOAT32,1,8192,8192,4,true,false,true);
         Run<float,float>(FLOAT32,FLOAT32,1,8192,8192,4,true,false,true);
         puts("PASS causal prefill convolution: exact output and state, dtype and sequence boundaries");return 0;
