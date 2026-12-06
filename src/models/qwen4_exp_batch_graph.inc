@@ -31,6 +31,9 @@ struct Qwen4ExpModel::BatchGraph {
     PinnedInputStaging indirectSpecUpload;
     std::vector<size_t> convSpecOffsets, gdnSpecOffsets, qsaPackOffsets;
     std::vector<int> qsaMaxCaps;
+    std::vector<int> cachedQsaCacheLayouts, cachedQsaMaxPageLens;
+    std::vector<uint8_t> cachedQsaAllowTC;
+    std::vector<uint64_t> indirectSpecFingerprint, indirectSpecScratchFp;
     size_t indirectSpecTotalBytes = 0;
     const void *ConvSpecDevice(int layer) const {
         if (!indirectVerify || layer < 0 || layer >= int(convSpecOffsets.size()) ||
@@ -174,6 +177,7 @@ struct Qwen4ExpModel::BatchGraph {
         complete.Reset();
         candidateInvTemperature = 0.f;
         stagedNextInputs.clear(); nextPleKeys.clear();
+        indirectSpecFingerprint.clear();
         for (void *h : handles) FastllmCudaReleaseNativeMoeFullGraph(h);
         handles.clear(); children.clear();
         recorder.Reset(device);

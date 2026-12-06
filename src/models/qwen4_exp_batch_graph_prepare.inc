@@ -344,6 +344,10 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             g.gdnSpecOffsets.assign(block_cnt, SIZE_MAX);
             g.qsaPackOffsets.assign(block_cnt, SIZE_MAX);
             g.qsaMaxCaps.assign(block_cnt, 0);
+            g.cachedQsaCacheLayouts.assign(block_cnt, 0);
+            g.cachedQsaMaxPageLens.assign(block_cnt, 0);
+            g.cachedQsaAllowTC.assign(block_cnt, 0);
+            g.indirectSpecFingerprint.clear();
             size_t off = 0;
             for (int layer = firstLayer; layer < endLayer; ++layer) {
                 if (IsLinearAttentionLayer(layer)) {
@@ -358,79 +362,165 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             g.indirectSpecIsDecode = isDecodeIndirect;
         }
         g.indirectSpecUpload.device = device;
-        g.indirectSpecUpload.ReserveHost(g.indirectSpecTotalBytes);
         if (!Qwen4PrepareDecodeGraphWorkspace(g.indirectSpecUpload.storage, INT8,
                 {int(g.indirectSpecTotalBytes)}, device)) return false;
-        uint8_t *hostBase = static_cast<uint8_t *>(g.indirectSpecUpload.host);
-        const int gdnConvChannels = (num_k_heads * 2 + num_v_heads) * head_k_dim;
-        const qwen4::GdnHeads gdnHeads{num_k_heads, num_v_heads, head_k_dim, head_v_dim};
-        for (int layer = firstLayer; layer < endLayer; ++layer) {
+
+        auto &curFp = g.indirectSpecScratchFp;
+        curFp.clear();
+        curFp.push_back(uint64_t(count));
+        curFp.push_back(uint64_t(isDecodeIndirect));
+        curFp.push_back(uint64_t(device));
+        curFp.push_back(uint64_t(firstLayer));
+        curFp.push_back(uint64_t(endLayer));
+        curFp.push_back(uint64_t(totalVerifyRows));
+        curFp.push_back(uint64_t(g.indirectSpecTotalBytes));
+        curFp.push_back(uint64_t(uintptr_t(g.indirectSpecUpload.storage.cudaData)));
+        bool fpValid = (g.indirectSpecUpload.storage.cudaData != nullptr);
+        for (int layer = firstLayer; layer < endLayer && fpValid; ++layer) {
             if (IsLinearAttentionLayer(layer)) {
-                if (isDecodeIndirect) {
-                    std::vector<Data*> convHistories, gdnStates;
-                    convHistories.reserve(count); gdnStates.reserve(count);
-                    for (size_t i = 0; i < count; ++i) {
-                        auto &kv = frames[i]->work->pastKeyValues[layer];
-                        convHistories.push_back(&kv.first);
-                        gdnStates.push_back(&kv.second);
+                for (size_t i = 0; i < count; ++i) {
+                    auto &a = *g.requests[i];
+                    auto &kv = frames[i]->work->pastKeyValues[layer];
+                    curFp.push_back(uint64_t(a.rows));
+                    curFp.push_back(uint64_t(reqStarts[i]));
+                    curFp.push_back(uint64_t(uintptr_t(kv.first.cudaData)));
+                    curFp.push_back(uint64_t(uintptr_t(kv.second.cudaData)));
+                    if (!isDecodeIndirect) {
+                        curFp.push_back(uint64_t(uintptr_t(a.attention.verification.linearConvInputs[layer].cudaData)));
+                        curFp.push_back(uint64_t(uintptr_t(a.attention.verification.runtimeCheckpoint->linearSecond[layer].cudaData)));
+                        curFp.push_back(uint64_t(uintptr_t(a.attention.verification.linearUpdates[layer].cudaData)));
+                        curFp.push_back(uint64_t(uintptr_t(a.attention.verification.linearAlphas[layer].cudaData)));
+                        curFp.push_back(uint64_t(uintptr_t(a.attention.verification.linearBetas[layer].cudaData)));
                     }
-                    if (!qwen4::FillBatchDecodeConv1DSpec(hostBase + g.convSpecOffsets[layer],
-                            convHistories, gdnConvChannels, linearConvKernel, device) ||
-                        !qwen4::FillBatchDecodeGdnSpec(hostBase + g.gdnSpecOffsets[layer],
-                            gdnStates, num_v_heads, device)) return false;
-                } else {
-                    std::vector<qwen4::GdnSeqConvRow> convRows;
-                    std::vector<qwen4::GdnSeqCaptureRow> gdnRows;
-                    convRows.reserve(count); gdnRows.reserve(count);
-                    for (size_t i = 0; i < count; ++i) {
-                        auto &a = *g.requests[i];
-                        auto &kv = frames[i]->work->pastKeyValues[layer];
-                        convRows.push_back({&kv.first, &a.attention.verification.linearConvInputs[layer],
-                                            reqStarts[i], a.rows});
-                        gdnRows.push_back({&kv.second,
-                                           &a.attention.verification.runtimeCheckpoint->linearSecond[layer],
-                                           &a.attention.verification.linearUpdates[layer],
-                                           &a.attention.verification.linearAlphas[layer],
-                                           &a.attention.verification.linearBetas[layer],
-                                           reqStarts[i], a.rows});
-                    }
-                    if (!qwen4::FillBatchConv1DSpec(hostBase + g.convSpecOffsets[layer],
-                            convRows, totalVerifyRows, gdnConvChannels, device) ||
-                        !qwen4::FillBatchGdnSeqSpec(hostBase + g.gdnSpecOffsets[layer],
-                            gdnRows, totalVerifyRows, gdnHeads, dataType, device)) return false;
                 }
             } else {
-                std::vector<FastllmCudaQwen4QSARequest> qsaReqs;
-                qsaReqs.reserve(count);
                 for (size_t i = 0; i < count; ++i) {
                     auto &a = *g.requests[i];
                     auto &state = *frames[i]->work->requestState;
                     auto &kv = frames[i]->work->pastKeyValues[layer];
-                    qsaReqs.push_back({
-                        &kv.first, &kv.second,
-                        state.indexerTailKeyTensors[layer].get(),
-                        state.indexerTailPositionTensors[layer].get(),
-                        state.indexerBlockKeyTensors[layer].get(),
-                        &a.attention.positionIds, &a.attention.decodeMeta,
-                        &a.attention.qsaScoreWorkspaces[layer],
-                        &a.attention.qsaSelectedWorkspaces[layer],
-                        &a.attention.verification.qsaRawKeys[layer],
-                        a.rows
-                    });
+                    const Data *blocks = state.indexerBlockKeyTensors[layer].get();
+                    const Data *tailKeys = state.indexerTailKeyTensors[layer].get();
+                    const Data *tailPositions = state.indexerTailPositionTensors[layer].get();
+                    if (!blocks || blocks->dims.size() != 2 || !tailKeys || !tailPositions ||
+                        kv.first.dims.size() != 3 || kv.first.strides.empty() || kv.second.strides.empty()) {
+                        fpValid = false;
+                        break;
+                    }
+                    const int cap = blocks->expansionDims.size() == 2 ? blocks->expansionDims[0] : blocks->dims[0];
+                    if (cap < (int64_t(kv.first.dims[1]) + a.rows) / indexerCompressRatio) {
+                        fpValid = false;
+                        break;
+                    }
+                    curFp.push_back(uint64_t(a.rows));
+                    curFp.push_back(uint64_t(reqStarts[i]));
+                    curFp.push_back(uint64_t(uintptr_t(kv.first.cudaData)));
+                    curFp.push_back(uint64_t(uintptr_t(kv.second.cudaData)));
+                    curFp.push_back((uint64_t(kv.first.isPagedKVCache) << 32) | (uint64_t(kv.first.pageLen) << 8) | uint64_t(kv.first.dataType));
+                    curFp.push_back(uint64_t(uintptr_t(kv.first.pagedKVCacheData ? kv.first.pagedKVCacheData->cudaData : nullptr)));
+                    curFp.push_back(uint64_t(uintptr_t(kv.second.pagedKVCacheData ? kv.second.pagedKVCacheData->cudaData : nullptr)));
+                    curFp.push_back(uint64_t(kv.first.strides[0]));
+                    curFp.push_back(uint64_t(kv.second.strides[0]));
+                    curFp.push_back(uint64_t(uintptr_t(tailKeys->cudaData)));
+                    curFp.push_back(uint64_t(uintptr_t(tailPositions->cudaData)));
+                    curFp.push_back(uint64_t(uintptr_t(blocks->cudaData)));
+                    curFp.push_back((uint64_t(blocks->isFake) << 33) |
+                                    (uint64_t(blocks->isPagedKVCache) << 32) | uint64_t(blocks->pageLen));
+                    curFp.push_back(uint64_t(uintptr_t((blocks->pagedKVCacheData && blocks->pagedKVCacheData->auxiliaryPages)
+                        ? blocks->pagedKVCacheData->auxiliaryPages->cudaData : nullptr)));
+                    curFp.push_back(uint64_t(cap));
+                    curFp.push_back(uint64_t(uintptr_t(a.attention.positionIds.cudaData)));
+                    curFp.push_back(uint64_t(uintptr_t(a.attention.decodeMeta.cudaData)));
+                    curFp.push_back(uint64_t(a.attention.decodeMeta.Count(0)));
+                    curFp.push_back(uint64_t(uintptr_t(a.attention.qsaScoreWorkspaces[layer].cudaData)));
+                    curFp.push_back(uint64_t(uintptr_t(a.attention.qsaSelectedWorkspaces[layer].cudaData)));
+                    curFp.push_back(uint64_t(uintptr_t(a.attention.verification.qsaRawKeys[layer].cudaData)));
                 }
-                int maxCap = 0, cacheLayouts = 0, maxPageLen = 0;
-                bool allowTC = false;
-                if (!qwen4::FillBatchQsaPack(hostBase + g.qsaPackOffsets[layer], qsaReqs,
-                        num_key_value_heads, head_dim, indexerHeadDim, indexerCompressRatio, indexerBudget,
-                        device, maxCap, cacheLayouts, maxPageLen, allowTC)) return false;
-                g.qsaMaxCaps[layer] = maxCap;
-                signature.push_back(uint64_t(maxCap));
-                signature.push_back(uint64_t(cacheLayouts));
-                signature.push_back(uint64_t(maxPageLen));
-                signature.push_back(uint64_t(allowTC));
             }
         }
-        g.indirectSpecUpload.Submit(g.indirectSpecUpload.storage, g.indirectSpecTotalBytes);
+        const bool indirectSpecCacheHit = fpValid && !g.indirectSpecFingerprint.empty() &&
+            curFp == g.indirectSpecFingerprint;
+        if (!indirectSpecCacheHit) {
+            g.indirectSpecUpload.ReserveHost(g.indirectSpecTotalBytes);
+            uint8_t *hostBase = static_cast<uint8_t *>(g.indirectSpecUpload.host);
+            const int gdnConvChannels = (num_k_heads * 2 + num_v_heads) * head_k_dim;
+            const qwen4::GdnHeads gdnHeads{num_k_heads, num_v_heads, head_k_dim, head_v_dim};
+            for (int layer = firstLayer; layer < endLayer; ++layer) {
+                if (IsLinearAttentionLayer(layer)) {
+                    if (isDecodeIndirect) {
+                        std::vector<Data*> convHistories, gdnStates;
+                        convHistories.reserve(count); gdnStates.reserve(count);
+                        for (size_t i = 0; i < count; ++i) {
+                            auto &kv = frames[i]->work->pastKeyValues[layer];
+                            convHistories.push_back(&kv.first);
+                            gdnStates.push_back(&kv.second);
+                        }
+                        if (!qwen4::FillBatchDecodeConv1DSpec(hostBase + g.convSpecOffsets[layer],
+                                convHistories, gdnConvChannels, linearConvKernel, device) ||
+                            !qwen4::FillBatchDecodeGdnSpec(hostBase + g.gdnSpecOffsets[layer],
+                                gdnStates, num_v_heads, device)) return false;
+                    } else {
+                        std::vector<qwen4::GdnSeqConvRow> convRows;
+                        std::vector<qwen4::GdnSeqCaptureRow> gdnRows;
+                        convRows.reserve(count); gdnRows.reserve(count);
+                        for (size_t i = 0; i < count; ++i) {
+                            auto &a = *g.requests[i];
+                            auto &kv = frames[i]->work->pastKeyValues[layer];
+                            convRows.push_back({&kv.first, &a.attention.verification.linearConvInputs[layer],
+                                                reqStarts[i], a.rows});
+                            gdnRows.push_back({&kv.second,
+                                               &a.attention.verification.runtimeCheckpoint->linearSecond[layer],
+                                               &a.attention.verification.linearUpdates[layer],
+                                               &a.attention.verification.linearAlphas[layer],
+                                               &a.attention.verification.linearBetas[layer],
+                                               reqStarts[i], a.rows});
+                        }
+                        if (!qwen4::FillBatchConv1DSpec(hostBase + g.convSpecOffsets[layer],
+                                convRows, totalVerifyRows, gdnConvChannels, device) ||
+                            !qwen4::FillBatchGdnSeqSpec(hostBase + g.gdnSpecOffsets[layer],
+                                gdnRows, totalVerifyRows, gdnHeads, dataType, device)) return false;
+                    }
+                } else {
+                    std::vector<FastllmCudaQwen4QSARequest> qsaReqs;
+                    qsaReqs.reserve(count);
+                    for (size_t i = 0; i < count; ++i) {
+                        auto &a = *g.requests[i];
+                        auto &state = *frames[i]->work->requestState;
+                        auto &kv = frames[i]->work->pastKeyValues[layer];
+                        qsaReqs.push_back({
+                            &kv.first, &kv.second,
+                            state.indexerTailKeyTensors[layer].get(),
+                            state.indexerTailPositionTensors[layer].get(),
+                            state.indexerBlockKeyTensors[layer].get(),
+                            &a.attention.positionIds, &a.attention.decodeMeta,
+                            &a.attention.qsaScoreWorkspaces[layer],
+                            &a.attention.qsaSelectedWorkspaces[layer],
+                            &a.attention.verification.qsaRawKeys[layer],
+                            a.rows
+                        });
+                    }
+                    int maxCap = 0, cacheLayouts = 0, maxPageLen = 0;
+                    bool allowTC = false;
+                    if (!qwen4::FillBatchQsaPack(hostBase + g.qsaPackOffsets[layer], qsaReqs,
+                            num_key_value_heads, head_dim, indexerHeadDim, indexerCompressRatio, indexerBudget,
+                            device, maxCap, cacheLayouts, maxPageLen, allowTC)) return false;
+                    g.qsaMaxCaps[layer] = maxCap;
+                    g.cachedQsaCacheLayouts[layer] = cacheLayouts;
+                    g.cachedQsaMaxPageLens[layer] = maxPageLen;
+                    g.cachedQsaAllowTC[layer] = allowTC ? 1 : 0;
+                }
+            }
+            g.indirectSpecUpload.Submit(g.indirectSpecUpload.storage, g.indirectSpecTotalBytes);
+            if (fpValid) g.indirectSpecFingerprint = curFp;
+            else g.indirectSpecFingerprint.clear();
+        }
+        for (int layer = firstLayer; layer < endLayer; ++layer) {
+            if (!IsLinearAttentionLayer(layer)) {
+                signature.push_back(uint64_t(g.qsaMaxCaps[layer]));
+                signature.push_back(uint64_t(g.cachedQsaCacheLayouts[layer]));
+                signature.push_back(uint64_t(g.cachedQsaMaxPageLens[layer]));
+                signature.push_back(uint64_t(g.cachedQsaAllowTC[layer]));
+            }
+        }
     }
     g.changed = signature != g.signature;
     if (g.changed) { g.Reset(); g.signature = signature; }
