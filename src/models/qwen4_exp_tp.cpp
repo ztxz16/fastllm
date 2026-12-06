@@ -266,6 +266,10 @@ namespace fastllm {
                             "Qwen4 TP streaming expert has an invalid shape.");
             for (int axis : {0, 1}) {
                 Data &source = axis == 0 ? gate : down;
+                // Marlin replaces these shards one layer at a time. Keep their
+                // allocations separate from other layers and permanent weights.
+                if (source.dataType == DataType::NVFP4_BLOCK_16_E4M3)
+                    source.cudaRepackSource = true;
                 auto scheme = Qwen4ExpertTpDivision(source, down, devices, axis,
                                                     std::min(layer, block_cnt - 1));
                 Data bias;
