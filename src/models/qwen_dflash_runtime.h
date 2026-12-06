@@ -317,7 +317,7 @@ namespace fastllm {
         const size_t batch = sessions.size();
         const size_t numFeat = dflashTargetLayerIds.size();
         bool packed = false;
-        if (batch > 1 && numFeat > 0) {
+        if (batch >= 1 && numFeat > 0) {
             bool contiguous = true;
             std::vector<int> offsets(batch, 0);
             int totalRows = 0;

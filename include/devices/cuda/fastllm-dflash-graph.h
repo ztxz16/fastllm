@@ -22,7 +22,8 @@ bool FastllmCudaDFlashSumPeers(const std::vector<const fastllm::Data *> &partial
 
 bool FastllmCudaDFlashPackSm70(const fastllm::Data &weight, fastllm::Data &packed);
 bool FastllmCudaDFlashProjectSm70(const fastllm::Data &input, const fastllm::Data &packed,
-                                 const fastllm::Data &weight, fastllm::Data &output);
+                                 const fastllm::Data &weight, fastllm::Data &output,
+                                 bool outputHalf = false);
 
 // Refreshed before replay: a request can grow or compact either KV allocation.
 struct FastllmDFlashKvView {

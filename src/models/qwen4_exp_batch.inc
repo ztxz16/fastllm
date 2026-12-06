@@ -1972,7 +1972,8 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 
         }
     }
-    if (!ranBatchedDFlash && !threadTpOwner && dflash && requests.size() > 1) {
+    if (!ranBatchedDFlash && !threadTpOwner && dflash &&
+        (requests.size() > 1 || (requests.size() == 1 && pinnedPleCtx == nullptr))) {
         std::vector<BatchedRequest*> verifyReqs;
         std::vector<QwenDFlashSession*> verifySessions;
         std::vector<int> verifyCommitted;
@@ -1995,7 +1996,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             else if (commonDev != d) { allSameDev = false; break; }
             verifyReqs.push_back(&r);
         }
-        if (allSameDev && verifyReqs.size() > 1) {
+        if (allSameDev && (verifyReqs.size() > 1 || (verifyReqs.size() == 1 && pinnedPleCtx == nullptr))) {
             ranBatchedDFlash = true;
             for (size_t i = 0; i < requests.size(); ++i) {
                 auto &r = *requests[i];

@@ -10088,8 +10088,9 @@ namespace fastllm {
         // one-token reduction tree, that specialization replaces the last
         // five CTA barriers with the equivalent warp-shuffle tree.
         previousLinearExactBatchThreshold = FastllmCudaGetLinearExactBatchThreshold();
+        const int maxExactVerifyRows = FastllmCudaRuntimeArch() == 70 ? 7 : 8;
         if (verificationCapture != nullptr && inputIds.dims[1] > 1 &&
-            inputIds.dims[1] <= 8) {
+            inputIds.dims[1] <= maxExactVerifyRows) {
             FastllmCudaSetLinearExactBatchThreshold(std::max(
                 previousLinearExactBatchThreshold,
                 inputIds.dims[1] + 1));

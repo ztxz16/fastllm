@@ -16,53 +16,109 @@ __global__ void WriteProposalKv(const uint4 *k, const uint4 *v, const FastllmDFl
 
 // Each warp reduces its own subsequence of keys. Read cache views at replay
 // time so the graph survives both a request change and growth of the KV cache.
-__global__ void SimtGraphAttention(const half *q, const FastllmDFlashKvView *cache,
-        __nv_bfloat16 *out, int heads, int kvHeads, int rows, int active, int window, float scale) {
+// GqaTile query heads sharing one KV head reuse coalesced uint2 K/V loads.
+template <int GqaTile>
+__global__ void SimtGraphAttentionTiled(const half * __restrict__ q, const FastllmDFlashKvView * __restrict__ cache,
+        __nv_bfloat16 * __restrict__ out, int heads, int kvHeads, int rows, int active, int window, float scale) {
     constexpr int warps = 8;
-    const int request = blockIdx.z, head = blockIdx.x, row = blockIdx.y;
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    constexpr float kLog2E = 1.4426950408889634f;
+    const int request = blockIdx.z, headBase = blockIdx.x * GqaTile, row = blockIdx.y;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const auto view = cache[request];
-    const int kvHead = head / (heads / kvHeads);
-    const half *k = static_cast<const half *>(view.key) + size_t(kvHead) * view.keyStride;
-    const half *v = static_cast<const half *>(view.value) + size_t(kvHead) * view.valueStride;
+    const int kvHead = headBase / (heads / kvHeads);
+    const uint2 * __restrict__ kVec = reinterpret_cast<const uint2 *>(
+        static_cast<const half *>(view.key) + size_t(kvHead) * view.keyStride);
+    const uint2 * __restrict__ vVec = reinterpret_cast<const uint2 *>(
+        static_cast<const half *>(view.value) + size_t(kvHead) * view.valueStride);
     const int first = max(0, view.tokens + row - window + 1);
     const int end = view.tokens + active; // window >= rows, including the final proposal
-    q += ((size_t(head) * gridDim.z + request) * rows + row) * 128;
-    float query[4], acc[4] = {};
+    const float scaleLog2 = scale * kLog2E;
+
+    float4 query[GqaTile];
+    float4 acc[GqaTile];
+    float hi[GqaTile], mass[GqaTile];
     #pragma unroll
-    for (int d = 0; d < 4; ++d) query[d] = __half2float(q[lane + 32 * d]);
-    float hi = -CUDART_INF_F, mass = 0.f;
-    for (int t = first + warp; t < end; t += warps) {
-        float dot = 0.f;
-        #pragma unroll
-        for (int d = 0; d < 4; ++d)
-            dot = fmaf(query[d], __half2float(k[size_t(t) * 128 + lane + 32 * d]), dot);
-        #pragma unroll
-        for (int delta = 16; delta; delta /= 2) dot += __shfl_xor_sync(0xffffffff, dot, delta);
-        const float score = dot * scale, next = fmaxf(hi, score);
-        const float old = __expf(hi - next), weight = __expf(score - next);
-        mass = mass * old + weight;
-        #pragma unroll
-        for (int d = 0; d < 4; ++d)
-            acc[d] = fmaf(weight, __half2float(v[size_t(t) * 128 + lane + 32 * d]), old * acc[d]);
-        hi = next;
+    for (int g = 0; g < GqaTile; ++g) {
+        const half *qg = q + ((size_t(headBase + g) * gridDim.z + request) * rows + row) * 128;
+        const uint2 qv = reinterpret_cast<const uint2 *>(qg)[lane];
+        const float2 q0 = __half22float2(*reinterpret_cast<const half2 *>(&qv.x));
+        const float2 q1 = __half22float2(*reinterpret_cast<const half2 *>(&qv.y));
+        query[g] = make_float4(q0.x * scaleLog2, q0.y * scaleLog2, q1.x * scaleLog2, q1.y * scaleLog2);
+        acc[g] = make_float4(0.f, 0.f, 0.f, 0.f);
+        hi[g] = -CUDART_INF_F;
+        mass[g] = 0.f;
     }
-    __shared__ float partial[warps][128], maxima[warps], masses[warps];
-    if (lane == 0) { maxima[warp] = hi; masses[warp] = mass; }
-    #pragma unroll
-    for (int d = 0; d < 4; ++d) partial[warp][lane + 32 * d] = acc[d];
-    __syncthreads();
-    if (threadIdx.x < 128) {
-        float maxScore = maxima[0];
-        for (int w = 1; w < warps; ++w) maxScore = fmaxf(maxScore, maxima[w]);
-        float sum = 0.f, den = 0.f;
-        for (int w = 0; w < warps; ++w) {
-            const float f = __expf(maxima[w] - maxScore);
-            sum = fmaf(partial[w][threadIdx.x], f, sum);
-            den = fmaf(masses[w], f, den);
+
+    for (int t = first + warp; t < end; t += warps) {
+        const uint2 kv = kVec[size_t(t) * 32 + lane];
+        const float2 k0 = __half22float2(*reinterpret_cast<const half2 *>(&kv.x));
+        const float2 k1 = __half22float2(*reinterpret_cast<const half2 *>(&kv.y));
+        const uint2 vv = vVec[size_t(t) * 32 + lane];
+        const float2 v0 = __half22float2(*reinterpret_cast<const half2 *>(&vv.x));
+        const float2 v1 = __half22float2(*reinterpret_cast<const half2 *>(&vv.y));
+        #pragma unroll
+        for (int g = 0; g < GqaTile; ++g) {
+            float dot = fmaf(query[g].x, k0.x, fmaf(query[g].y, k0.y,
+                        fmaf(query[g].z, k1.x, query[g].w * k1.y)));
+            #pragma unroll
+            for (int delta = 16; delta; delta >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, delta);
+            const float next = fmaxf(hi[g], dot);
+            const float old = exp2f(hi[g] - next);
+            const float weight = exp2f(dot - next);
+            mass[g] = fmaf(mass[g], old, weight);
+            acc[g].x = fmaf(weight, v0.x, old * acc[g].x);
+            acc[g].y = fmaf(weight, v0.y, old * acc[g].y);
+            acc[g].z = fmaf(weight, v1.x, old * acc[g].z);
+            acc[g].w = fmaf(weight, v1.y, old * acc[g].w);
+            hi[g] = next;
         }
-        out[((size_t(request) * rows + row) * heads + head) * 128 + threadIdx.x] =
-            __float2bfloat16_rn(__half2float(__float2half_rn(sum / den)));
+    }
+
+    __shared__ float4 partial[warps][32];
+    __shared__ float maxima[warps], masses[warps], factors[warps], invDen;
+    #pragma unroll
+    for (int g = 0; g < GqaTile; ++g) {
+        if (g > 0) __syncthreads();
+        if (lane == 0) { maxima[warp] = hi[g]; masses[warp] = mass[g]; }
+        partial[warp][lane] = acc[g];
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            if (threadIdx.x == 0) {
+                float maxScore = maxima[0];
+                #pragma unroll
+                for (int w = 1; w < warps; ++w) maxScore = fmaxf(maxScore, maxima[w]);
+                float den = 0.f;
+                #pragma unroll
+                for (int w = 0; w < warps; ++w) {
+                    const float f = exp2f(maxima[w] - maxScore);
+                    factors[w] = f;
+                    den = fmaf(masses[w], f, den);
+                }
+                invDen = 1.f / den;
+            }
+            __syncwarp();
+            float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+            #pragma unroll
+            for (int w = 0; w < warps; ++w) {
+                const float f = factors[w];
+                const float4 p = partial[w][lane];
+                sum.x = fmaf(p.x, f, sum.x);
+                sum.y = fmaf(p.y, f, sum.y);
+                sum.z = fmaf(p.z, f, sum.z);
+                sum.w = fmaf(p.w, f, sum.w);
+            }
+            const float inv = invDen;
+            __nv_bfloat16 *dst = out + ((size_t(request) * rows + row) * heads + (headBase + g)) * 128 + lane * 4;
+            uint2 packed;
+            __nv_bfloat16 b[4] = {
+                __float2bfloat16_rn(__half2float(__float2half_rn(sum.x * inv))),
+                __float2bfloat16_rn(__half2float(__float2half_rn(sum.y * inv))),
+                __float2bfloat16_rn(__half2float(__float2half_rn(sum.z * inv))),
+                __float2bfloat16_rn(__half2float(__float2half_rn(sum.w * inv)))
+            };
+            memcpy(&packed, b, sizeof(packed));
+            *reinterpret_cast<uint2 *>(dst) = packed;
+        }
     }
 }
 
@@ -162,9 +218,16 @@ void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data
     WriteProposalKv<<<dim3((rows * kvHeads * 16 + 127) / 128, batch), 128, 0, cudaStreamPerThread>>>(
         static_cast<const uint4 *>(k.cudaData), static_cast<const uint4 *>(v.cudaData), cache, rows, kvHeads);
     if (FastllmCudaRuntimeArch() == 70) {
-        SimtGraphAttention<<<dim3(heads, rows, batch), 256, 0, cudaStreamPerThread>>>(
-            static_cast<const half *>(q.cudaData), cache, static_cast<__nv_bfloat16 *>(output.cudaData),
-            heads, kvHeads, rows, activeRows, window, scale);
+        const int gqa = heads / kvHeads;
+        if (gqa % 2 == 0) {
+            SimtGraphAttentionTiled<2><<<dim3(heads / 2, rows, batch), 256, 0, cudaStreamPerThread>>>(
+                static_cast<const half *>(q.cudaData), cache, static_cast<__nv_bfloat16 *>(output.cudaData),
+                heads, kvHeads, rows, activeRows, window, scale);
+        } else {
+            SimtGraphAttentionTiled<1><<<dim3(heads, rows, batch), 256, 0, cudaStreamPerThread>>>(
+                static_cast<const half *>(q.cudaData), cache, static_cast<__nv_bfloat16 *>(output.cudaData),
+                heads, kvHeads, rows, activeRows, window, scale);
+        }
         if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DFlash SIMT graph attention launch failed");
         return;
     }

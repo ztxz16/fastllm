@@ -42,33 +42,45 @@ __global__ void DFlashSelectPath(const float2 *candidates, const float *scores,
     scores += size_t(blockIdx.x) * slots * topK * topK;
     request += blockIdx.x;
     const int lane = threadIdx.x;
+    const bool greedy = request->temperature == 0.f;
     int prev = 0;
     if (lane == 0 && request->verifyIds) request->verifyIds[0] = float(request->anchor);
     for (int pos = 0; pos < slots; ++pos) {
         const int i = pos * topK + lane;
-        const float s = lane < topK ? __fdiv_rn(scores[(pos * topK + prev) * topK + lane],
-                                                request->temperature) : -CUDART_INF_F;
+        float s = lane < topK ? scores[(pos * topK + prev) * topK + lane] : -CUDART_INF_F;
+        if (!greedy) s = __fdiv_rn(s, request->temperature);
         float best = s;
         for (int offset = 16; offset; offset /= 2)
             best = fmaxf(best, __shfl_xor_sync(0xffffffff, best, offset));
-        float prob = expf(s - best);
-        float sum = 0;
-        for (int c = 0; c < topK; ++c) sum = __fadd_rn(sum, __shfl_sync(0xffffffff, prob, c));
-        prob = __fmul_rn(prob, __fdiv_rn(1.f, sum));
+        float prob;
+        bool validScore;
+        if (greedy) {
+            // The host selector breaks equal scores in candidate order.
+            prev = __ffs(__ballot_sync(0xffffffff, lane < topK && s == best)) - 1;
+            validScore = prev >= 0 && isfinite(best);
+            if (!validScore) prev = 0;
+            prob = lane == prev ? 1.f : 0.f;
+        } else {
+            prob = expf(s - best);
+            float sum = 0;
+            for (int c = 0; c < topK; ++c) sum = __fadd_rn(sum, __shfl_sync(0xffffffff, prob, c));
+            validScore = isfinite(sum) && sum > 0.f;
+            prob = __fmul_rn(prob, __fdiv_rn(1.f, sum));
+            float cumulative = 0;
+            prev = topK - 1;
+            for (int c = 0; c < topK; ++c) {
+                cumulative = __fadd_rn(cumulative, __shfl_sync(0xffffffff, prob, c));
+                if (request->uniforms[pos] < cumulative) { prev = c; break; }
+            }
+        }
         // Never use a malformed top-k ID as an embedding or codebook address.
         // The verifier reports this request error with its existing acceptance readback.
         const int id = lane < topK ? int(candidates[i].x) : 0;
         const bool invalid = __any_sync(0xffffffff, unsigned(id) >= unsigned(request->vocab)) ||
-                             !isfinite(sum) || !(sum > 0.f);
+                             !validScore;
         if (lane < topK) {
             request->candidateIds[i] = invalid ? -1 : id;
             request->probabilities[i] = prob;
-        }
-        float cumulative = 0;
-        prev = topK - 1;
-        for (int c = 0; c < topK; ++c) {
-            cumulative = __fadd_rn(cumulative, __shfl_sync(0xffffffff, prob, c));
-            if (request->uniforms[pos] < cumulative) { prev = c; break; }
         }
         if (lane == 0) {
             const int token = invalid ? 0 : int(candidates[pos * topK + prev].x);
