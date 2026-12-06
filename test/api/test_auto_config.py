@@ -48,6 +48,43 @@ class AutoConfigTest(unittest.TestCase):
     def args(self, *options):
         return make_normal_parser('test').parse_args(['model.gguf', '--auto', *options])
 
+    def test_dflash_inventory_separates_sidecar_from_mtp(self):
+        args = self.args('--draft', 'draft', '--draft_tokens', '3')
+        args.speculative_algorithm = 'dflash'
+        args.speculative_num_draft_tokens = 4  # normalized by make_normal_llm_model
+        target = {'vocab_size': 128}
+        draft = {'architectures': ['DFlash2DraftModel'], 'hidden_size': self.g.hidden,
+                 'vocab_size': 128, 'num_hidden_layers': 2, 'num_key_value_heads': 1,
+                 'head_dim': 16, 'sliding_window': 128,
+                 'dflash_config': {'block_size': 8, 'target_layer_ids': [0, 1]}}
+        tensors = [memory.Tensor('fc.weight', (128, 256), 65536, 'BF16')]
+        with patch.object(memory, 'inventory', side_effect=[(target, []), (draft, tensors)]), \
+                patch.object(memory, 'geometry', return_value=self.g):
+            _, target_tensors, model = memory.model_inputs(args)
+        self.assertEqual(target_tensors, [])
+        self.assertEqual((model.dflash.weights, model.dflash.block, model.dflash.verify), (65536, 8, 4))
+        self.assertGreater(model.dflash.root_bytes(128, 4, 512), model.dflash.root_bytes(128, 1, 512))
+        draft['dflash_config']['target_layer_ids'] = [0, self.g.layers - 1]
+        with patch.object(memory, 'inventory', side_effect=[(target, []), (draft, tensors)]), \
+                patch.object(memory, 'geometry', return_value=self.g), self.assertRaisesRegex(ValueError, 'capture'):
+            memory.model_inputs(args)
+
+    def test_dflash_auto_requires_resident_gpu_and_respects_explicit_limits(self):
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        self.costs = ([2 * GiB] * 4, *self.costs[1:])
+        args = self.args('--speculative_algorithm', 'dflash', '--draft', 'draft')
+        plan = self.resolve(args)
+        self.assertEqual((plan['mode'], plan['moe_device_layers'], args.max_batch), ('tp', 0, 4))
+        self.assertEqual((plan['dflash']['draft_tokens'], args.tokens), (7, -1))
+        args = self.args('--speculative_algorithm', 'dflash', '--draft', 'draft',
+                         '--tokens', '8192', '--max_batch', '2')
+        plan = self.resolve(args)
+        self.assertEqual((args.tokens, args.max_batch, plan['total_tokens']), (8192, 2, 8192))
+        args = self.args('--speculative_algorithm', 'dflash', '--draft', 'draft',
+                         '--moe_device_layers', '1')
+        with self.assertRaisesRegex(ValueError, 'fully CUDA-resident'):
+            self.resolve(args)
+
     def mixed_fixture(self):
         self.g = memory.Geometry('deepseek_v41', 8, 65536, 128, 128, 8, 64,
                                  [1024] * 8, [1 << 20] * 8, 4, 1024, 1024)

@@ -9338,8 +9338,8 @@ bool FastllmCudaQwen4SparseBatchGraph(const fastllm::Data &query,const fastllm::
         Qwen4GetKvMem(key)?1:key.isPagedKVCache?2:0,key.dataType==FP8_E4M3}};
     kernels::CudaOutputsCase c{{&operation,RunSparseBatch,SparseBatchUnsupported,nullptr,0,false},
         {{output.cudaData,output.Count(0),FLOAT16}}};
-    const int selected=kernels::SelectCudaOutputs(sparseBatchFamily,sig,c);
-    return RunSparseBatch(&operation,selected<0?0:selected);
+    const int selected = kernels::SelectCudaOutputs(sparseBatchFamily, sig, c, -1);
+    return selected >= 0 && RunSparseBatch(&operation, selected);
 #endif
 }
 

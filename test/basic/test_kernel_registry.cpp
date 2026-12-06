@@ -50,6 +50,22 @@ int main(){try{
     config({{"mode","quick"}});CHECK(Select(call)==1);call.fallback=0;
     config({{"mode","quick"}});c.supported=false;CHECK(Select(call)==0);c.supported=true;
     {Bypass b;CHECK(Select(call)==-1);}
+    // The optional QSA fusion can decline an unvalidated shape and let
+    // its caller dispatch the separate attention backend.
+    Call optional = call;
+    optional.fallback = -1;
+    optional.validate = [](void *, int, double &, std::string &reason) {
+        reason = "reference execution rejected";
+        return false;
+    };
+    config({{"mode", "quick"}});
+    CHECK(Select(optional) == -1 && !NeedsPreparation(optional.signature));
+    CHECK(Report().find("backend-fallback") != std::string::npos);
+    CHECK(Select(optional) == -1);
+    config({{"mode", "quick"}, {"force", Json::object{{"cpu.square", "cpu.vector"}}}});
+    threw = false;
+    try { Select(optional); } catch (const std::runtime_error &) { threw = true; }
+    CHECK(threw);
     std::string error;CHECK(!Configure("{\"deny\":[\"cpu.reference\"]}",error));CHECK(!Configure("{\"deny\":[\"typo\"]}",error));CHECK(!Configure("{\"typo\":1}",error));
     CHECK(!Configure("{\"force\":{\"cpu.square\":\"typo\"}}",error));CHECK(!Configure("{\"max_l2\":2}",error));
     CHECK(Catalog().find("cpu.vector")!=std::string::npos);

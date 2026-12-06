@@ -302,6 +302,29 @@ def host_memory(proc=Path("/proc"), *, reclaim_file_cache=True):
     return {"total": total, "available": available, "cma": cma}
 
 
+@dataclass(frozen=True)
+class DFlashBudget:
+    weights: int
+    block: int
+    verify: int
+    layers: int
+    captures: int
+    kv_width: int
+    window: int
+    vocab: int
+
+    def root_bytes(self, hidden, batch, rows):
+        # The external transformer, sliding KV and captured target features
+        # live on rank zero. Bound both fused and unfused KV compaction.
+        unit = max(256, self.window // 4) + self.block
+        capacity = max(4096, 2 * self.window) + max(rows, self.block) + unit
+        kv = 4 * self.layers * self.kv_width * capacity * batch
+        features = 2 * rows * (hidden * (2 * self.captures + 4) + 4 * self.layers * self.kv_width)
+        # Proposal and rejection sampling can retain multiple vocabulary rows.
+        sampling = 24 * batch * self.block * self.vocab
+        return self.weights + kv + features + sampling
+
+
 @dataclass
 class Geometry:
     family: str
@@ -326,6 +349,8 @@ class Geometry:
     disk_prefill: dict = field(default_factory=dict)  # bounded V4.1 BF16 workspace phases (native/GGUF)
     runtime: dict = field(default_factory=dict)  # persistent V4.1 allocations, separate from request scratch
     prefill_retained_width: int = 0  # shared forward state live across attention and host-expert phases
+    dflash: DFlashBudget = None
+    compact_expert_savings: dict = field(default_factory=dict)
 
 
 def geometry(metadata, kv_dtype, mtp, dspark=0):
@@ -660,7 +685,7 @@ def _is_routed_expert(name):
     return "_exps." in name or bool(re.search(r"\.experts\.(?:\d+\.|(?:gate|up|down|gate_up)_proj)", name))
 
 
-def _packed_fp4_sizes(tensors, args):
+def _packed_fp4_sizes(tensors, args, compact_savings=None):
     """Packed payload plus runtime scales/padding, without reading weight data.
 
     Follow the loader's scale-name priority and recognize only validated native
@@ -706,6 +731,8 @@ def _packed_fp4_sizes(tensors, args):
             # The same costs feed both host and GPU placement: cover both.
             compact_row = (4 + blocks16 * 9 + 3) // 4 * 4
             row_bytes = max(compact_row, blocks16 * 12)
+            if compact_savings is not None and expert and block_rows == 1:
+                compact_savings[weight.name] = rows * (row_bytes - compact_row)
         else:
             # Native block32 uses 17 bytes/32 values. Keep the 9-byte block16
             # fallback bound as CPU capabilities/overrides are not queried here.
@@ -863,7 +890,9 @@ def weight_costs(tensors, model, args):
     q5_projections = {}
     shared_q5_gate = {}
     model.eager_expert_layers = set()
-    packed_sizes = _packed_fp4_sizes(tensors, args)
+    model.compact_expert_savings.clear()
+    compact_savings = {} if model.dflash else None
+    packed_sizes = _packed_fp4_sizes(tensors, args, compact_savings)
     q8_sizes = _qwen_q8_weight_sizes(tensors, model, args)
     native_sizes = (_deepseek_v41_weight_sizes(tensors, args) if model.family == "deepseek_v41" else
                     _qwen35_weight_sizes(tensors, args) if model.family == "qwen35" else {})
@@ -980,6 +1009,9 @@ def weight_costs(tensors, model, args):
         elif is_expert:
             if layer is None:
                 raise ValueError("Hybrid auto: cannot place expert " + name)
+            if compact_savings and name in compact_savings:
+                previous = model.compact_expert_savings.get(layer, 0)
+                model.compact_expert_savings[layer] = previous + compact_savings[name]
             expert[layer] += size
         elif model.family == "qwen4" and name.startswith("model.visual."):
             # Qwen's text warmup leaves the visual tower on the host. The
@@ -1534,10 +1566,14 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         if host_layers > model.layers:
             raise ValueError("Hybrid auto: moe_device_layers exceeds model depth")
         residents = [0 if host_layers < 0 else model.layers - host_layers]
+    if model.dflash:
+        if (mode != "tp" and len(mapping) > 1 or model.layers not in residents or streaming):
+            raise ValueError("Qwen4 DFlash2 requires a fully CUDA-resident target on one GPU or tensor parallel GPUs")
+        residents = [model.layers]
     cache_auto = args.moe_cuda_cache == "auto"
     cpu_auto = args.moe_cpu_cache == "auto"
     selected, selected_score = None, None
-    speculative = max(args.mtp, getattr(args, "dspark", 0))
+    speculative = max(args.mtp, getattr(args, "dspark", 0), model.dflash.verify - 1 if model.dflash else 0)
     gguf_mmq = all(gpu[d].get("capability", 0) >= 75 for d in mapping)
     for chunk in chunks:
         # V4.1 does not support batched prefill: the scheduler admits one
@@ -1605,6 +1641,22 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                     runtime[kind][d] += size
             used = {d: common + workspace + transport + guard +
                     sum(values[d] for key, values in runtime.items() if key != "host_graphs") for d in mapping}
+            if model.dflash:
+                draft_bytes = model.dflash.root_bytes(model.hidden, batch, rows)
+                used[next(iter(mapping))] += draft_bytes
+                # The selector can prepare an extra packed projection from the
+                # shared head. Cover packed weights and their conversion layout.
+                for d in mapping:
+                    used[d] += math.ceil(model.dflash.vocab * model.hidden / (len(mapping) if mode == "tp" and len(mapping) == 2 else 1))
+                if mode == "tp" and all(gpu[d].get("capability") == 75 for d in mapping):
+                    # Qwen4 TP repacks one layer at a time. The SM75 grouped
+                    # Marlin layout uses byte block scales plus per-layer scratch.
+                    # Four blocks/SM, FP32 partial sums and an int32 lock per block.
+                    scratch_per_sm = 4 * (8 * 256 * 2 * 4 + 4)
+                    for d in mapping:
+                        used[d] -= sum(model.compact_expert_savings.values()) // len(mapping)
+                        used[d] += len(model.compact_expert_savings) * (gpu[d]["sm"] * scratch_per_sm + model.experts * 24)
+                        used[d] += math.ceil(max(experts, default=0) / len(mapping))
             reallocation = dict.fromkeys(mapping, 0)
             logical_kv = dict.fromkeys(mapping, 0)
             capacity_kv = dict.fromkeys(mapping, 0)
@@ -1773,6 +1825,8 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                           os.environ.get("FASTLLM_DSV41_REFERENCE_MATH", "0") in ("", "0"))
             host_workspace = max(staging, workspace_before_loan) if early_cuda else staging + workspace_before_loan
             host_required = host + host_workspace + GiB + len(mapping) * disk_staging + sum(runtime["host_graphs"].values())
+            if model.dflash:
+                host_required += model.dflash.weights
             if args.moe_device == "disk":
                 host_required += eager_host_experts
             if args.moe_device != "disk":
@@ -1806,6 +1860,9 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                     "auto_gpu_memory_limit": gpu_memory_limit,
                     "auto_host_memory_limit": host_memory_limit,
                     "force_ddr_limit": host_memory_override}
+            if model.dflash:
+                candidate["dflash"] = {"draft_tokens": speculative, "root_bytes": draft_bytes,
+                                       "weight_bytes": model.dflash.weights}
             if workspace_loan:
                 candidate["prefill_workspace_loan_bytes"] = workspace_loan
                 candidate["prefill_workspace_shared_bytes"] = shared_workspace
@@ -1839,6 +1896,9 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             return selected
     if selected is not None:
         return selected
+    if model.dflash:
+        raise ValueError("Qwen4 DFlash2: the resident target, draft and request workspace exceed the memory budget; "
+                         "reduce the explicit context, batch or chunk, or add GPU capacity")
     if full_draft:
         raise ValueError("--draft-gpu-resident 1: complete draft experts and requested model settings do not fit the memory budget; "
                          "omit the flag to keep the existing policy, or adjust explicit cache/context/chunk settings")
@@ -1846,13 +1906,18 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                      "reduce an explicit cache/resident allocation, use disk experts, or choose smaller context/chunk explicitly")
 
 
-def validate_options(args):
+def validate_options(args, model=None):
     _qwen_q8_rules(args)
-    if str(args.moe_device).lower() not in ("cpu", "numa", "disk") or os.environ.get("FASTLLM_EXECUTION_MODE", "auto") not in ("auto", "hybrid"):
+    mode = os.environ.get("FASTLLM_EXECUTION_MODE", "auto")
+    if model and model.dflash and mode not in ("auto", "gpu"):
+        raise ValueError("Qwen4 DFlash2 requires GPU execution")
+    if str(args.moe_device).lower() not in ("cpu", "numa", "disk") or (
+            mode not in ("auto", "hybrid") and not (model and model.dflash and mode == "gpu")):
         raise ValueError("Hybrid auto requires CUDA + --moe_device cpu/numa/disk in auto/hybrid execution mode")
     if (args.kvmem or args.kv_cache_limit not in ("", "auto") or
             args.custom or args.lora or args.multimodal or args.rope_scaling or
-            getattr(args, "speculative_algorithm", "") not in ("", "off", "mtp", "dspark") or
+            (getattr(args, "speculative_algorithm", "") not in ("", "off", "mtp", "dspark") and
+             not (getattr(args, "speculative_algorithm", "") == "dflash" and model and model.dflash)) or
             (getattr(args, "speculative_algorithm", "") == "dspark" and
              (args.dspark <= 0 or (getattr(args, "speculative_draft_model_path", "") and not str(args.speculative_draft_model_path).lower().endswith(".gguf"))))):
         raise ValueError("Hybrid auto does not yet budget KVMem, custom KV limits, weight overrides, adapters, vision or external speculative algorithms; use explicit parameters")
@@ -1883,12 +1948,35 @@ def model_inputs(args):
     model = geometry(metadata, kv_dtype, args.mtp, args.dspark)
     if draft:
         draft_meta, draft_tensors = inventory(draft)
-        if model.family == "qwen4" and draft_meta.get("general.architecture") == "qwen4exp":
-            # The upstream sidecar repeats the target head and embedding. Only its draft block is loaded.
-            draft_tensors = [t for t in draft_tensors if t.name.startswith("blk.")]
-        tensors += [Tensor(draft_tensor_name(t.name, metadata["num_nextn_predict_layers"])
-                           if deepseek_draft else t.name if t.name.startswith("mtp.") else "mtp." + t.name,
-                           t.shape, t.bytes, t.kind) for t in draft_tensors]
+        if getattr(args, "speculative_algorithm", "") == "dflash":
+            if model.family != "qwen4" or "DFlash2DraftModel" not in draft_meta.get("architectures", []):
+                raise ValueError("--auto external DFlash2 requires a Qwen4 target and DFlash2DraftModel draft")
+            spec = draft_meta.get("dflash_config", {})
+            block = int(spec.get("block_size", 0))
+            verify = int(getattr(args, "speculative_num_draft_tokens", -1))
+            verify = block if verify <= 0 else verify
+            captures = spec.get("target_layer_ids", [])
+            layers = int(draft_meta.get("num_hidden_layers", 0))
+            kv_width = int(draft_meta.get("num_key_value_heads", 0)) * int(draft_meta.get("head_dim", 0))
+            window = int(draft_meta.get("sliding_window") or 0)
+            vocab = int(draft_meta.get("vocab_size", 0))
+            if (not 2 <= verify <= block or not captures or len(captures) != layers or sorted(set(captures)) != captures or
+                    captures[0] < 0 or captures[-1] + 1 >= model.layers or
+                    min(layers, kv_width, window, vocab) <= 0 or
+                    draft_meta.get("hidden_size") != model.hidden or
+                    vocab != metadata.get("text_config", metadata).get("vocab_size") or not draft_tensors):
+                raise ValueError("--auto: incompatible DFlash2 dimensions, capture layers or verification block")
+            # BF16/FP16 execution can expand smaller weights. The target's
+            # shared embedding and vocabulary head are already in its inventory.
+            weights = sum(max(t.bytes, 2 * math.prod(t.shape)) for t in draft_tensors)
+            model.dflash = DFlashBudget(weights, block, verify, layers, len(captures), kv_width, window, vocab)
+        else:
+            if model.family == "qwen4" and draft_meta.get("general.architecture") == "qwen4exp":
+                # The upstream sidecar repeats the target head and embedding. Only its draft block is loaded.
+                draft_tensors = [t for t in draft_tensors if t.name.startswith("blk.")]
+            tensors += [Tensor(draft_tensor_name(t.name, metadata["num_nextn_predict_layers"])
+                               if deepseek_draft else t.name if t.name.startswith("mtp.") else "mtp." + t.name,
+                               t.shape, t.bytes, t.kind) for t in draft_tensors]
     mmproj = getattr(args, "mmproj", "")
     if mmproj and metadata.get("gguf_architecture") == "deepseek41":
         from .deepseek_v41_gguf import vision_config

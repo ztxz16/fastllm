@@ -38,6 +38,8 @@ struct Call {
     // Trusted backend default for an unmeasured shape. It must be supported
     // without numeric trials or preparation here; policy denial still applies.
     // This does not relax explicit force or exact-shape profile validation.
+    // -1 permits the caller to use its original backend when tuning finds no
+    // valid implementation. Explicit force and reference denial still apply.
     int fallback = 0;
 };
 

@@ -1524,6 +1524,7 @@ def make_normal_llm_model(args, startup_progress = None):
         os.environ["FASTLLM_DFLASH_BLOCK_SIZE"] = str(requested_block)
         args.speculative_draft_model_path = speculative_draft_path
         args.speculative_algorithm = "dflash"
+        args.speculative_num_draft_tokens = requested_block
     elif speculative_algorithm == "mtp":
         if dspark_tokens > 0:
             raise ValueError("MTP and --dspark cannot be enabled together")
