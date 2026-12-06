@@ -653,14 +653,16 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
     }
 #endif
+    Qwen4PagedAppendBatch pages;
     for (auto *frame : frames) {
-        frame->Prepare();
+        PrepareForward(*frame->work, &pages);
         auto &f = *frame->work;
         AssertInFastLLM(f.firstLayer == 0 && f.endLayer == block_cnt && !f.prefill,
             "Qwen4 target batch requires complete request segments.");
         starts.push_back(rows); rows += f.inputIds.dims[1];
         initial.push_back(f.hiddenStates);
     }
+    CommitServingPages(pages);
     if (!packedEmbedding) Qwen4BatchPack(initial, hidden[0]);
     HybridMoeDecodeGroup expertSteps;
 #ifdef USE_CUDA

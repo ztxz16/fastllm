@@ -26,6 +26,7 @@ namespace fastllm {
     namespace qwen4 { struct PrefillL2Policy; }
     class CudaWorkspace;
     class Qwen4PageTableBatch;
+    class Qwen4PagedAppendBatch;
     class QwenDFlashRuntime;
     struct QwenDFlashSession;
     class CudaChunkedPrefillPipeline;
@@ -111,6 +112,9 @@ namespace fastllm {
         bool TryRestoreHistoryCache(std::vector<int> &inputTokens,
                                     int &cacheLen) override;
         bool TryRestoreMultimodalHistoryCache(ResponseContext *context) override;
+        bool ManagesPagedKVAdmission() const override;
+        bool CanAdmitResponseContext(const ResponseContext *context) const override;
+        bool TryAdmitResponseContext(ResponseContext *context) override;
         void OnResponseContextCreated(ResponseContext *context) override;
         std::vector<int> ForwardRequests(
                 const Data &inputIds, const std::vector<Data*> &attentionMasks,
@@ -327,8 +331,14 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             std::shared_ptr<const qwen4::PrefillL2Policy> prefillL2;
 #endif
+            // One request credit per physical GDN slot, shared across TP ranks.
+            std::vector<const ResponseContext *> requestOwners;
+            int verifyLookahead = 0;
         };
         std::shared_ptr<ServingCache> servingCache;
+        ServingCache *RequestAdmissionCache() const;
+        bool HasServingCapacity(const ServingCache &cache, const ResponseContext *context) const;
+        void CommitServingPages(Qwen4PagedAppendBatch &pages);
         std::shared_ptr<CudaWorkspace> prefillReservation;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);
         void ReserveServingCache(std::vector<std::pair<Data, Data>> &warmupCache);
@@ -339,7 +349,7 @@ namespace fastllm {
                                       ServingCache &reserved) const;
         void FinishHybridKvMemWarmup();
         void AcquireServingCache(std::vector<std::pair<Data, Data>> &cache,
-                                 RequestState &state, int appendTokens = 1);
+                                 RequestState &state, int appendTokens = 1, Qwen4PagedAppendBatch *batch = nullptr);
 #ifdef USE_CUDA
         void RecycleQsaHostMirrors(const Data *key);
 #endif
@@ -898,7 +908,7 @@ namespace fastllm {
         struct ForwardWorkspace;
         ExecutionMode executionMode = ExecutionMode::Cpu;
         void InitExecutionMode();
-        void PrepareForward(ForwardWorkspace &);
+        void PrepareForward(ForwardWorkspace &, Qwen4PagedAppendBatch *pages = nullptr);
         int BeginForwardLayer(ForwardWorkspace &, int &layer);
         bool RunForwardAttention(ForwardWorkspace &, int layer);
         void EndForwardLayer(ForwardWorkspace &, int layer);

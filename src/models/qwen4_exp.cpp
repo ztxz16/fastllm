@@ -10160,7 +10160,7 @@ namespace fastllm {
     void Qwen4ExpModel::ForwardState::PrefetchExperts(int layer) {
         work->model.PrefetchHybridExperts(work->inputIds, work->prefill != nullptr, layer, work->endLayer);
     }
-    void Qwen4ExpModel::PrepareForward(ForwardWorkspace &f) {
+    void Qwen4ExpModel::PrepareForward(ForwardWorkspace &f, Qwen4PagedAppendBatch *pages) {
         auto &batch = f.batch;
         auto &inputIds = f.inputIds;
         auto &attentionMask = f.attentionMask;
@@ -10369,9 +10369,9 @@ namespace fastllm {
         requestState->causalServingCache |= generationConfig.causalServingCache || autoWarmupRunning.load();
         if (requestState->mtpState)
             requestState->mtpState->attentionState.causalServingCache = requestState->causalServingCache;
-        if (!prefill) AcquireServingCache(pastKeyValues, *requestState, inputIds.dims[1]);
+        if (!prefill) AcquireServingCache(pastKeyValues, *requestState, inputIds.dims[1], pages);
 #ifdef USE_CUDA
-        if (!verificationCapture && inputIds.dims[1] > 1) {
+        if (!servingCache && !verificationCapture && inputIds.dims[1] > 1) {
             Qwen4ReservePrefillPages(pastKeyValues, firstLayer, endLayer, inputIds.dims[1]);
         }
 #endif
@@ -11285,12 +11285,8 @@ namespace fastllm {
                     state.hasMultimodalInput = true;
                 }
             }
-            // The legacy scheduler classifies preTokens == 0 as a new
-            // prefill.  A restored request already owns cache storage, so
-            // classifying it as a new prefill makes it count itself against a
-            // max-batch=1 admission check and it can never run.  Mark the
-            // aligned prefix as processed; the mandatory uncached suffix is
-            // then evaluated by the ordinary decode path.
+            // The suffix starts at the restored position. Admission reserves
+            // its writable GDN state separately on the first forward.
             context->preTokens = context->cacheLen;
             context->intParams["add_special_tokens"] = 0;
             if (context->currentTokens.size() == 1) {
@@ -11353,6 +11349,55 @@ namespace fastllm {
         }
     }
 
+    Qwen4ExpModel::ServingCache *Qwen4ExpModel::RequestAdmissionCache() const {
+        if (threadTpState && !threadTpState->ranks.empty())
+            return threadTpState->ranks.front()->servingCache.get();
+        return servingCache.get();
+    }
+
+    bool Qwen4ExpModel::ManagesPagedKVAdmission() const {
+        return !kvMemConfig.enabled && GetPagedKVCacheManager(kvCacheId, true) != nullptr;
+    }
+
+    bool Qwen4ExpModel::HasServingCapacity(const ServingCache &cache, const ResponseContext *context) const {
+        const auto *pool = GetPagedKVCacheManager(kvCacheId, true);
+        if (!pool || kvMemConfig.enabled) return true;
+        // Full output credit prevents a group of admitted decoders all waiting
+        // for one another's last page. Physical pages are claimed only on write.
+        const int limit = std::min(tokensLimit, max_positions);
+        auto pageCredit = [&](const ResponseContext *owner) -> long long {
+            int64_t end = limit;
+            const int output = owner->generationConfig.output_token_limit;
+            if (output > 0) end = std::min(end, int64_t(owner->inputTokens) + output - 1);
+            end = std::max<int64_t>(1, end) + cache.verifyLookahead;
+            return (end + pool->pageLen - 1) / pool->pageLen;
+        };
+        long long pages = pageCredit(context);
+        for (const auto *owner : cache.requestOwners) if (owner) pages += pageCredit(owner);
+        return pages <= pool->maxPages;
+    }
+
+    bool Qwen4ExpModel::CanAdmitResponseContext(const ResponseContext *context) const {
+        std::lock_guard<std::mutex> guard(stateMutex);
+        auto *cache = RequestAdmissionCache();
+        if (!cache || cache->requestOwners.empty()) return true;
+        const auto &owners = cache->requestOwners;
+        return std::find(owners.begin(), owners.end(), context) != owners.end() ||
+            (std::find(owners.begin(), owners.end(), nullptr) != owners.end() && HasServingCapacity(*cache, context));
+    }
+
+    bool Qwen4ExpModel::TryAdmitResponseContext(ResponseContext *context) {
+        std::lock_guard<std::mutex> guard(stateMutex);
+        auto *cache = RequestAdmissionCache();
+        if (!cache || cache->requestOwners.empty()) return true;
+        auto &owners = cache->requestOwners;
+        if (std::find(owners.begin(), owners.end(), context) != owners.end()) return true;
+        auto slot = std::find(owners.begin(), owners.end(), nullptr);
+        if (slot == owners.end() || !HasServingCapacity(*cache, context)) return false;
+        *slot = context;
+        return true;
+    }
+
     void Qwen4ExpModel::OnResponseContextRemoved(ResponseContext *context) {
         if (context == nullptr) {
             return;
@@ -11372,6 +11417,11 @@ namespace fastllm {
 #endif
             this->requestStates.erase(&context->pastKeyValues[0].first);
             if (requestStates.empty()) peakVerifyBatch.store(0, std::memory_order_relaxed);
+        }
+        if (auto *cache = RequestAdmissionCache()) {
+            auto &owners = cache->requestOwners;
+            auto slot = std::find(owners.begin(), owners.end(), context);
+            if (slot != owners.end()) *slot = nullptr;
         }
     }
 
@@ -11869,6 +11919,11 @@ namespace fastllm {
             targets[rank].first->servingCache = std::move(reservations[rank]);
         }
         tokensLimit = (int)capacity;
+        // Recurrent slot ownership and worst-case per-request growth are
+        // admitted together. The GPU page grants themselves last one forward.
+        auto *admission = RequestAdmissionCache();
+        admission->requestOwners.resize(linearSlots);
+        admission->verifyLookahead = lookahead;
         maxBatch = linearSlots;
         if (executionMode == ExecutionMode::Hybrid) FinishHybridKvMemWarmup();
         std::printf("[Fastllm] Qwen4-Exp startup KV capacity: %d tokens, %d fixed linear slots, page size %d, %.2f MiB CUDA storage.\n",
@@ -11881,7 +11936,7 @@ namespace fastllm {
         if (threadTpState && !threadTpState->ranks.empty()) {
             return threadTpState->ranks[0]->GetPagedKVCacheManager(layer, isKey);
         }
-        if (!servingCache || layer < 0 || layer >= block_cnt || IsLinearAttentionLayer(layer)) return nullptr;
+        if (!servingCache || layer < 0 || layer >= (int)servingCache->layers.size() || IsLinearAttentionLayer(layer)) return nullptr;
         const auto &pools = servingCache->layers[layer];
         return (isKey ? pools.first : pools.second).get();
     }
@@ -11901,48 +11956,11 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::AcquireServingCache(
-            std::vector<std::pair<Data, Data>> &cache, RequestState &state, int appendTokens) {
+            std::vector<std::pair<Data, Data>> &cache, RequestState &state, int appendTokens, Qwen4PagedAppendBatch *batch) {
 #ifdef USE_CUDA
         if (!servingCache || GetKVCacheInCPU()) return;
         std::lock_guard<std::mutex> guard(stateMutex);
         AssertInFastLLM(cache.size() == servingCache->layers.size(), "Qwen4 cache layer count mismatch.\n");
-        // Prefix pages are references into the same bounded pool. Evict old
-        // snapshots before admission/append needs their pages, rather than
-        // growing the pool or duplicating the whole prefix on restore.
-        auto cacheNeedsPages = [&](const ServingCache::Pools &pools, const Data &key,
-                                   const Data &value, int append) {
-            for (int component = 0; component < 2; ++component) {
-                const auto &pool = component == 0 ? pools.first : pools.second;
-                if (!pool) continue;
-                const Data &tensor = component == 0 ? key : value;
-                const int length = tensor.dims.empty() ? 0 : tensor.dims[1];
-                const int pages = (length + append + pool->pageLen - 1) / pool->pageLen;
-                const int held = Qwen4IsPagedKV(tensor) ? (int)tensor.pageIndex.size() : 0;
-                int needed = std::max(0, pages - held);
-                std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
-                if (held > 0 && length % pool->pageLen &&
-                    pool->pageRefCount[tensor.pageIndex[(length - 1) / pool->pageLen]] > 1) ++needed;
-                if (pool->FreePageCount() < needed) return true;
-            }
-            return false;
-        };
-        auto shortOfPages = [&]() {
-            for (int layer = 0; layer < block_cnt; ++layer) {
-                if (!IsLinearAttentionLayer(layer) &&
-                    cacheNeedsPages(servingCache->layers[layer], cache[layer].first,
-                                    cache[layer].second, appendTokens)) return true;
-            }
-            return state.mtpState && cacheNeedsPages(servingCache->mtp,
-                state.mtpState->key, state.mtpState->value, appendTokens + Qwen4MtpDraftsPerStep());
-        };
-        {
-            std::lock_guard<std::mutex> lock(prefixCacheMutex);
-            while (!prefixSnapshots.empty() && shortOfPages()) {
-                const auto oldest = std::min_element(prefixSnapshots.begin(), prefixSnapshots.end(),
-                    [](const auto &a, const auto &b) { return a->timestamp < b->timestamp; });
-                prefixSnapshots.erase(oldest);
-            }
-        }
         Qwen4CudaDeviceGuard deviceGuard;
         int slot = -1;
         auto attach = [&](int layer, ServingCache::Pools &pools, Data &key, Data &value,
@@ -12000,6 +12018,43 @@ namespace fastllm {
             state.mtpState->attentionState.servingCache = servingCache;
         }
         state.servingCache = servingCache;
+        Qwen4PagedAppendBatch single;
+        auto &pages = batch ? *batch : single;
+        for (auto &layer : cache) {
+            pages.Add(layer.first, appendTokens);
+            pages.Add(layer.second, appendTokens);
+        }
+        if (state.mtpState && servingCache->mtp.first) {
+            const int count = appendTokens + Qwen4MtpDraftsPerStep();
+            pages.Add(state.mtpState->key, count);
+            pages.Add(state.mtpState->value, count);
+        }
+        if (!batch) CommitServingPages(single);
+#endif
+    }
+
+    void Qwen4ExpModel::CommitServingPages(Qwen4PagedAppendBatch &pages) {
+#ifdef USE_CUDA
+        if (!servingCache) return;
+        bool ready = pages.TryReserve();
+        if (!ready && pages.FitsCapacity()) {
+            std::lock_guard<std::mutex> lock(prefixCacheMutex);
+            do {
+                auto victim = prefixSnapshots.end();
+                for (auto it = prefixSnapshots.begin(); it != prefixSnapshots.end(); ++it) {
+                    if (it->use_count() != 1) continue;
+                    if (victim == prefixSnapshots.end() ||
+                        std::tie((*it)->priority, (*it)->timestamp) <
+                        std::tie((*victim)->priority, (*victim)->timestamp)) victim = it;
+                }
+                if (victim == prefixSnapshots.end()) break;
+                prefixSnapshots.erase(victim);
+                ready = pages.TryReserve();
+            } while (!ready);
+        }
+        if (!ThreadTpAllTrue(ready))
+            throw CudaWorkspaceExhausted("Qwen4: insufficient physical KV pages for the admitted batch.");
+        pages.Commit();
 #endif
     }
 

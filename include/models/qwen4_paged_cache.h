@@ -2,8 +2,10 @@
 
 #include "fastllm.h"
 #include "utils.h"
+#include <climits>
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda-device-scope.h"
+#include "devices/cuda/cudaworkspace.h"
 #include "models/qwen4_kvmem.h"
 #endif
 
@@ -183,58 +185,178 @@ namespace fastllm {
 #endif
     };
 
-    inline void Qwen4ReservePagedAppend(Data &cache, int end, Qwen4PageTableBatch *updates = nullptr) {
+    inline void Qwen4ReservePagedAppend(Data &cache, int end, Qwen4PageTableBatch *updates = nullptr,
+                                        std::vector<int> *batchGrant = nullptr) {
         auto &pool = *cache.pagedKVCacheData;
         const int previous = cache.dims[1];
-        AssertInFastLLM(end >= previous && end <= pool.maxPages * cache.pageLen,
-                        "Qwen4 paged cache capacity exceeded.\n");
+        if (end < previous || int64_t(end) > int64_t(pool.maxPages) * cache.pageLen) {
+#ifdef USE_CUDA
+            throw CudaWorkspaceExhausted("Qwen4 paged cache capacity exceeded.");
+#else
+            throw std::length_error("Qwen4 paged cache capacity exceeded.");
+#endif
+        }
         size_t firstChanged = cache.pageIndex.size();
         const bool newTable = cache.cudaData == nullptr;
         // Snapshots share committed pages. Only the partially filled last page
         // can be overwritten by append; detach that one page, not the history.
+        int sharedTail = -1;
         if (end > previous && previous % cache.pageLen != 0) {
             const int last = (previous - 1) / cache.pageLen;
-            int refs;
-            {
-                std::lock_guard<std::mutex> lock(pool.pageIndexLocker);
-                refs = pool.pageRefCount[cache.pageIndex[last]];
-            }
-            if (refs > 1) {
-                const int old = cache.pageIndex[last];
-                const int page = pool.GetUnusedPageIndex(true);
+            std::lock_guard<std::mutex> lock(pool.pageIndexLocker);
+            if (pool.pageRefCount[cache.pageIndex[last]] > 1) sharedTail = last;
+        }
+        const int pages = end > 0 ? 1 + (end - 1) / cache.pageLen : 0;
+        const int needed = std::max(0, pages - int(cache.pageIndex.size())) + (sharedTail >= 0);
+        if (needed == 0) {
+            if (newTable) Qwen4UpdatePageTable(cache);
+            return;
+        }
+
+        // Eager appends also acquire the whole grant before changing a shared tail or page table.
+        std::vector<int> eagerGrant;
+        if (!batchGrant) {
 #ifdef USE_CUDA
-                Qwen4CudaDeviceGuard deviceGuard(cache.dataDeviceIds);
-                const size_t bytes = pool.GetBytes() / pool.maxPages;
-                FastllmCudaCopyFromDeviceToDevice(
-                    (uint8_t*)pool.cudaData + page * bytes,
-                    (uint8_t*)pool.cudaData + old * bytes, bytes);
-                if (pool.auxiliaryPages) {
-                    auto &aux = *pool.auxiliaryPages;
-                    const size_t bytes = aux.GetBytes() / pool.maxPages;
-                    FastllmCudaCopyFromDeviceToDevice((uint8_t*)aux.cudaData + page * bytes,
-                        (uint8_t*)aux.cudaData + old * bytes, bytes);
-                }
-#endif
-                cache.pageIndex[last] = page;
-                pool.ReleasePageIndex(old);
-                firstChanged = last;
+            try {
+                pool.ExtendPageIndices(eagerGrant, needed);
+            } catch (const std::length_error &error) {
+                throw CudaWorkspaceExhausted(error.what());
             }
-        }
-        const int pages = (end + cache.pageLen - 1) / cache.pageLen;
-        while ((int)cache.pageIndex.size() < pages) {
-            cache.pageIndex.push_back(pool.GetUnusedPageIndex(true));
-        }
-        if (newTable || firstChanged < cache.pageIndex.size()) {
-#ifdef USE_CUDA
-            if (updates && !newTable) {
-                auto *table = static_cast<int*>(cache.cudaData);
-                for (size_t i = firstChanged; i < cache.pageIndex.size(); ++i)
-                    updates->entries.push_back({table+i, cache.pageIndex[i]});
-            } else
+#else
+            pool.ExtendPageIndices(eagerGrant, needed);
 #endif
-                Qwen4UpdatePageTable(cache);
+            std::reverse(eagerGrant.begin(), eagerGrant.end());
         }
+        auto &grant = batchGrant ? *batchGrant : eagerGrant;
+        AssertInFastLLM(grant.size() >= size_t(needed), "Qwen4 reserved KV page count changed.");
+        auto takePage = [&] {
+            const int page = grant.back();
+            grant.pop_back();
+            return page;
+        };
+        if (sharedTail >= 0) {
+            const int old = cache.pageIndex[sharedTail];
+            const int page = takePage();
+#ifdef USE_CUDA
+            Qwen4CudaDeviceGuard deviceGuard(cache.dataDeviceIds);
+            const size_t bytes = pool.GetBytes() / pool.maxPages;
+            FastllmCudaCopyFromDeviceToDevice(
+                (uint8_t*)pool.cudaData + page * bytes,
+                (uint8_t*)pool.cudaData + old * bytes, bytes);
+            if (pool.auxiliaryPages) {
+                auto &aux = *pool.auxiliaryPages;
+                const size_t bytes = aux.GetBytes() / pool.maxPages;
+                FastllmCudaCopyFromDeviceToDevice((uint8_t*)aux.cudaData + page * bytes,
+                    (uint8_t*)aux.cudaData + old * bytes, bytes);
+            }
+#endif
+            cache.pageIndex[sharedTail] = page;
+            pool.ReleasePageIndex(old);
+            firstChanged = sharedTail;
+        }
+        while (int(cache.pageIndex.size()) < pages) cache.pageIndex.push_back(takePage());
+#ifdef USE_CUDA
+        if (updates && !newTable) {
+            auto *table = static_cast<int*>(cache.cudaData);
+            for (size_t i = firstChanged; i < cache.pageIndex.size(); ++i)
+                updates->entries.push_back({table + i, cache.pageIndex[i]});
+            return;
+        }
+#endif
+        Qwen4UpdatePageTable(cache);
     }
+
+    // Only changed tables participate. Uncommitted physical pages have one owner
+    // here and are returned even if another pool or TP rank rejects the batch.
+    class Qwen4PagedAppendBatch {
+        struct Write { Data *cache; int end; };
+        struct PoolWrites {
+            std::vector<Write> writes;
+            std::vector<int> granted;
+        };
+        std::map<PagedCacheManager *, PoolWrites> pools;
+        bool fits = true;
+    public:
+        bool FitsCapacity() const { return fits; }
+        Qwen4PagedAppendBatch() = default;
+        Qwen4PagedAppendBatch(const Qwen4PagedAppendBatch &) = delete;
+        ~Qwen4PagedAppendBatch() { Release(); }
+
+        void Add(Data &cache, int count) {
+            if (count <= 0 || !Qwen4IsPagedKV(cache)) return;
+            auto &pool = *cache.pagedKVCacheData;
+            const int previous = cache.dims[1];
+            const int64_t requested = int64_t(previous) + count;
+            if (requested > int64_t(pool.maxPages) * pool.pageLen || requested > INT_MAX) {
+                fits = false;
+                return;
+            }
+            const int end = int(requested);
+            if (int64_t(end) <= int64_t(cache.pageIndex.size()) * pool.pageLen) {
+                if (!(previous % pool.pageLen)) return;
+                std::lock_guard<std::mutex> lock(pool.pageIndexLocker);
+                if (pool.pageRefCount[cache.pageIndex[previous / pool.pageLen]] == 1) return;
+            }
+            pools[&pool].writes.push_back({&cache, end});
+        }
+
+        void Release() {
+            for (auto &entry : pools) {
+                auto &pages = entry.second.granted;
+                if (!pages.empty()) entry.first->ReleasePageIndices(pages);
+                pages.clear();
+            }
+        }
+
+        bool TryReserve() {
+            if (!fits) return false;
+            for (auto &[pool, plan] : pools) {
+                int64_t needed = 0;
+                {
+                    std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
+                    std::map<int, int> writers;
+                    for (const auto &[cache, end] : plan.writes) {
+                        needed += std::max(0, (end - 1) / pool->pageLen + 1 - int(cache->pageIndex.size()));
+                        const int previous = cache->dims[1];
+                        if (previous % pool->pageLen) {
+                            const int tail = cache->pageIndex[previous / pool->pageLen];
+                            // If every holder will write, the final writer keeps the original.
+                            if (++writers[tail] < pool->pageRefCount[tail]) ++needed;
+                        }
+                    }
+                }
+                if (needed > pool->maxPages) {
+                    Release();
+                    return false;
+                }
+                try {
+                    pool->ExtendPageIndices(plan.granted, int(needed));
+                } catch (const std::length_error &) {
+                    Release();
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void Commit() {
+            // Page table uploads use the owning device's stream, including
+            // layer-split serving. Every address captured by the graph stays fixed.
+            std::map<int, Qwen4PageTableBatch> updates;
+            for (auto &[pool, plan] : pools) {
+                const int device = pool->dataDeviceIds.empty() ? 0 : pool->dataDeviceIds.front();
+                for (auto &[cache, end] : plan.writes) {
+                    Qwen4ReservePagedAppend(*cache, end, &updates[device], &plan.granted);
+                }
+            }
+#ifdef USE_CUDA
+            for (auto it = updates.begin(); it != updates.end();) {
+                Qwen4CudaDeviceGuard guard({it->first});
+                it = updates.erase(it);
+            }
+#endif
+        }
+    };
 
 #ifdef USE_CUDA
     // Publish all page IDs before the first attention read. The layers still

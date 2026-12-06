@@ -10,6 +10,42 @@ namespace fastllm {
 // Supply small, valid CPU KV/QSA state to exercise the actual snapshot store
 // without loading model weights or running the visual encoder.
 struct Qwen4PrefixCacheTestAccess {
+    static bool TestServingSlotAdmission() {
+        Qwen4ExpModel model;
+        model.servingCache = std::make_shared<Qwen4ExpModel::ServingCache>();
+        model.servingCache->requestOwners.resize(2);
+        ResponseContext a, b, queued;
+        if (!model.TryAdmitResponseContext(&a) || !model.TryAdmitResponseContext(&a) ||
+            !model.TryAdmitResponseContext(&b) || model.TryAdmitResponseContext(&queued)) return false;
+        model.OnResponseContextRemoved(&queued);
+        if (model.TryAdmitResponseContext(&queued)) return false;
+        model.OnResponseContextRemoved(&a);
+        return model.TryAdmitResponseContext(&queued) && !model.TryAdmitResponseContext(&a);
+    }
+    static bool TestPageAdmission() {
+        Qwen4ExpModel model;
+        model.max_positions = model.tokensLimit = 1024;
+        model.kvCacheId = 0;
+        model.linearLayers = {false};
+        model.servingCache = std::make_shared<Qwen4ExpModel::ServingCache>();
+        model.servingCache->requestOwners.resize(3);
+        model.servingCache->layers.resize(1);
+        auto &pool = model.servingCache->layers[0].first;
+        pool = std::make_shared<PagedCacheManager>();
+        pool->pageLen = 128;
+        pool->SetMaxPages(8);
+        ResponseContext a, b, queued;
+        for (auto *ctx : {&a, &b, &queued}) {
+            ctx->inputTokens = 255;
+            ctx->generationConfig.output_token_limit = 130;
+        }
+        if (!model.ManagesPagedKVAdmission() || !model.TryAdmitResponseContext(&a) ||
+            !model.TryAdmitResponseContext(&b) || !model.CanAdmitResponseContext(&a) ||
+            model.CanAdmitResponseContext(&queued) || model.TryAdmitResponseContext(&queued)) return false;
+        model.OnResponseContextRemoved(&a);
+        return model.CanAdmitResponseContext(&queued) && model.TryAdmitResponseContext(&queued) &&
+               pool->FreePageCount() == 8;
+    }
     static bool TestNumaWeightsPrepared() {
 #ifdef USE_NUMAS
         Qwen4ExpModel model;
@@ -342,6 +378,10 @@ int main() {
     };
     check(Qwen4PrefixCacheTestAccess::TestImageIdentity(length),
           "image digest, positions or boundary not enforced");
+    check(Qwen4PrefixCacheTestAccess::TestServingSlotAdmission(),
+          "GDN slot admission exceeded capacity or failed to reuse a released slot");
+    check(Qwen4PrefixCacheTestAccess::TestPageAdmission(),
+          "physical KV growth credits did not queue or release the waiting request");
     check(Qwen4PrefixCacheTestAccess::TestRankSnapshots(length),
           "TP snapshot completeness, shard isolation or eviction recovery failed");
     check(Qwen4PrefixCacheTestAccess::TestNumaWeightsPrepared(),

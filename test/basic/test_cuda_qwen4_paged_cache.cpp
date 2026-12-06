@@ -3,6 +3,8 @@
 #include "devices/cuda/qwen4-qsa-workspace.h"
 #include "models/qwen4_exp.h"
 #include "../../src/models/qwen4_exp_qsa.h"
+#include "../../src/models/qwen4_exp_tp.h"
+#include <future>
 #include "executor.h"
 #include <cmath>
 #include <cuda_fp8.h>
@@ -333,6 +335,44 @@ void TestPrefillPageReservation(int device) {
           "layer append replaced pages reserved for the chunk");
     Verify(kv.first, kv.second, device);
     Verify(sharedK, sharedV, device);
+}
+void TestPagePressure(int device) {
+    auto kpool = Pool(FLOAT16, device, 8, 128, 1, 128);
+    auto vpool = Pool(FLOAT16, device, 8, 128, 1, 128);
+    Data a, av, b, bv, prefixA, prefixAv, prefixB, prefixBv;
+    for (auto *x : {&a, &b}) Qwen4AttachPagedCache(*kpool, *x);
+    for (auto *x : {&av, &bv}) Qwen4AttachPagedCache(*vpool, *x);
+    Append(a, av, 255, device); Append(b, bv, 383, device);
+    Qwen4SharePagedCache(a, prefixA); Qwen4SharePagedCache(av, prefixAv);
+    Qwen4SharePagedCache(b, prefixB); Qwen4SharePagedCache(bv, prefixBv);
+    // Both rows need one private tail. Leave two K pages but only one V page.
+    const int heldK = kpool->GetUnusedPageIndex(true);
+    const int heldV = vpool->GetUnusedPageIndex(true);
+    const int extraV = vpool->GetUnusedPageIndex(true);
+    // This append needs both a private tail and a new page. Neither may
+    // change when only one page is free.
+    bool refused = false;
+    try {
+        Qwen4ReservePagedAppend(av, 257);
+    } catch (const CudaWorkspaceExhausted &) {
+        refused = true;
+    }
+    Check(refused && av.pageIndex == prefixAv.pageIndex && vpool->FreePageCount() == 1,
+          "failed eager append modified the shared tail");
+    Qwen4PagedAppendBatch pages;
+    for (auto *x : {&a, &av, &b, &bv}) pages.Add(*x, 1);
+    Check(!pages.TryReserve() && kpool->FreePageCount() == 2 && vpool->FreePageCount() == 1,
+          "failed batch retained a partial page reservation");
+    Check(a.pageIndex == prefixA.pageIndex && bv.pageIndex == prefixBv.pageIndex,
+          "failed batch modified a live page table");
+    vpool->ReleasePageIndex(extraV);
+    Check(pages.TryReserve(), "recovered batch failed to reserve both rows");
+    pages.Commit();
+    Append(a, av, 1, device); Append(b, bv, 1, device);
+    Verify(a,av,device); Verify(b,bv,device); Verify(prefixA,prefixAv,device); Verify(prefixB,prefixBv,device);
+    Check(a.pageIndex.back() != prefixA.pageIndex.back() && b.pageIndex.back() != prefixB.pageIndex.back(),
+          "batch overwrote a shared partial page");
+    kpool->ReleasePageIndex(heldK); vpool->ReleasePageIndex(heldV);
 }
 void TestAttention(int device, DataType cacheType) {
     auto kp = Pool(cacheType, device, 8, 128, 2, 128), vp = Pool(cacheType, device, 8, 128, 2, 128);
@@ -672,6 +712,45 @@ struct Qwen4PrefixCacheTestAccess {
         Check(model.tokensLimit == 2048, "long-context QSA scratch displaced a valid short KV pool");
     }
 
+    static void TestPeerPressure() {
+        Qwen4ExpModel::ThreadTpState tp;
+        tp.devices = {0, 1};
+        tp.hybrid.hostMoeLayers = {false};
+        tp.votes.resize(2);
+        auto attempt = [&](int rank) {
+            FastllmCudaSetDevice(rank);
+            Qwen4ExpModel model;
+            model.threadTpOwner = &tp;
+            model.threadTpRank = rank;
+            model.servingCache = std::make_shared<Qwen4ExpModel::ServingCache>();
+            auto pool = Pool(FLOAT16, rank, 2, 128, 1, 128);
+            Data kv;
+            Qwen4AttachPagedCache(*pool, kv);
+            Qwen4ReservePagedAppend(kv, 128);
+            Qwen4ResizeKVCache(kv, 128);
+            const auto before = kv.pageIndex;
+            const int pinned = rank ? pool->GetUnusedPageIndex(true) : -1;
+            bool refused = false;
+            try {
+                Qwen4PagedAppendBatch pages;
+                pages.Add(kv, 1);
+                model.CommitServingPages(pages);
+            } catch (const CudaWorkspaceExhausted &) {
+                refused = true;
+            }
+            Check(model.ThreadTpAllTrue(refused && before == kv.pageIndex && pool->FreePageCount() == (rank ? 0 : 1)),
+                  "peer shortage published pages or leaked a grant on the ready rank");
+            if (pinned >= 0) pool->ReleasePageIndex(pinned);
+            Qwen4PagedAppendBatch retry;
+            retry.Add(kv, 1);
+            model.CommitServingPages(retry);
+            Check(kv.pageIndex.size() == 2 && kv.dims[1] == 128, "peer retry did not publish pages");
+        };
+        auto peer = std::async(std::launch::async, attempt, 1);
+        attempt(0);
+        peer.get();
+    }
+
     static void TestPools(int device) {
         Qwen4ExpModel model;
         model.block_cnt = 2;
@@ -778,6 +857,7 @@ int main() {
             }
             TestPagedIndex(device); TestTiledSelection(device); TestBatchedPageTableAppend(device);
             TestPrefillPageReservation(device);
+            TestPagePressure(device);
             TestSlots(device);
             TestCache(device, FP8_E4M3, 2);
             for (DataType type : {FLOAT16, FP8_E4M3}) {
@@ -791,6 +871,7 @@ int main() {
             Qwen4PrefixCacheTestAccess::TestTightAutoCapacity(device);
             Qwen4PrefixCacheTestAccess::TestPools(device);
         }
+        if (devices.size() >= 2) Qwen4PrefixCacheTestAccess::TestPeerPressure();
         std::cout << "ALL_PASS\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n'; return 1;
