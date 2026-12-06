@@ -474,6 +474,9 @@ namespace fastllm {
         bool dflashWeightsPrepared = false;
         Data dflashNvfp4DraftLmHead;
         std::unordered_map<int, Data> dflashDraftLmHeads;
+        struct DFlashPeerHeadCache;
+        std::shared_ptr<DFlashPeerHeadCache> dflashPeerHeadCache;
+        bool dflashTpPeerHeadActive = false;
         // Logical IDs only: aligned duplicate rows are removed before top-k.
         std::unordered_map<int, std::vector<int>> dflashDraftTokenIds;
         std::unordered_map<std::string, Data> dflashNvfp4ViewWeights;
@@ -633,6 +636,13 @@ namespace fastllm {
                 const std::vector<const GenerationConfig*> &generationConfigs,
                 const std::vector<DFlashContext*> &contexts,
                 DFlashDraftBatchAsync *asyncOut = nullptr);
+        void PrepareDFlashTp2DraftHeads(
+                const std::vector<int> &devices,
+                const std::vector<Data*> &lmHeadShards);
+        void LaunchDFlashTp2PeerDraftHead(int peerDevice, int rows);
+        void RunDFlashTp2HostDraftHead(
+                int device, Data &slotHidden, int rows, bool inGraph, bool peerActive,
+                Data &candidateTopK, const std::function<void()> &onRank0AfterHead);
         std::vector<std::vector<int> > FinishDFlashDraftBatchAsync(DFlashDraftBatchAsync &state);
         bool HasMtpMoeWeights() const;
         int MtpVerifyGraphRowCapacity() const;

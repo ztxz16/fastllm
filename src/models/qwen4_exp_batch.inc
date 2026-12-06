@@ -927,7 +927,6 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             if (!f.verificationCapture) continue;
             Data part;
             Qwen4BatchView(part, input, starts[i], f.inputIds.dims[1]);
-            constexpr bool enableBatchDFlash = true;
             dflash->Capture(*f.requestState->mtpState->dflashSession, layer, part,
                             borrow);
         }
@@ -1387,40 +1386,41 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 allVerifying = false;
             }
         }
-        if (ThreadTpAllTrue(allVerifying)) {
-            const int worldSize = int(tp.devices.size());
-            const auto range = qwen4_tp::VocabRange(tp.vocabSize, worldSize, threadTpRank);
-            const int width = range.second - range.first;
-            const int capacity = FastllmCudaLogitsTopKCapacity;
-            const int device = tp.devices[threadTpRank];
-            bool canSparse = tp.vocabSize > 0 && width >= capacity &&
-                logits.dims.back() == width && logits.Count(0) == uint64_t(rows) * width;
-            std::vector<FastllmCudaTopKRow> topkInputs;
-            if (canSparse) topkInputs.reserve(rows);
-            for (size_t i = 0; i < frames.size() && canSparse; ++i) {
-                const auto &f = *frames[i]->work;
-                const auto &cfg = f.generationConfig;
-                const bool greedy = cfg.IsSimpleGreedy();
-                const float inv = greedy ? 1.0f : (1.0f / cfg.temperature);
-                if (cfg.output_logits || (!greedy && (cfg.top_k <= 0 || cfg.top_k > capacity || !f.verificationAccepted)) ||
-                    !std::isfinite(inv) || inv <= 0.0f || std::fabs(cfg.repeat_penalty - 1.0f) > 1e-6f ||
-                    cfg.tool_call_token_mask || !cfg.tool_call_allowed_token_ids.empty()) {
-                    canSparse = false;
-                    break;
-                }
-                for (int r = 0; r < commonSeq; ++r) {
-                    topkInputs.push_back({static_cast<const float *>(logits.cudaData) + size_t(starts[i] + r) * width, inv});
-                }
+        const int worldSize = int(tp.devices.size());
+        const auto range = qwen4_tp::VocabRange(tp.vocabSize, worldSize, threadTpRank);
+        const int width = range.second - range.first;
+        const int capacity = FastllmCudaLogitsTopKCapacity;
+        const int device = tp.devices[threadTpRank];
+        bool canSparse = allVerifying && tp.vocabSize > 0 && width >= capacity &&
+            logits.dims.back() == width && logits.Count(0) == uint64_t(rows) * width;
+        std::vector<FastllmCudaTopKRow> topkInputs;
+        if (canSparse) topkInputs.reserve(rows);
+        for (size_t i = 0; i < frames.size() && canSparse; ++i) {
+            const auto &f = *frames[i]->work;
+            const auto &cfg = f.generationConfig;
+            const bool greedy = cfg.IsSimpleGreedy();
+            const float inv = greedy ? 1.0f : (1.0f / cfg.temperature);
+            if (cfg.output_logits || (!greedy && (cfg.top_k <= 0 || cfg.top_k > capacity || !f.verificationAccepted)) ||
+                !std::isfinite(inv) || inv <= 0.0f || std::fabs(cfg.repeat_penalty - 1.0f) > 1e-6f ||
+                cfg.tool_call_token_mask || !cfg.tool_call_allowed_token_ids.empty()) {
+                canSparse = false;
+                break;
             }
-            const size_t scratchBytes = canSparse ? FastllmCudaLogitsTopKWorkspaceBytes(rows, width) : 0;
-            const size_t candCount = size_t(rows) * capacity;
-            canSparse = canSparse && scratchBytes > 0 && (scratchBytes + 3) / 4 <= INT_MAX &&
-                candCount <= INT_MAX / 2 &&
-                Qwen4PrepareDecodeGraphWorkspace(graph->samplingScratch, INT32, {int((scratchBytes + 3) / 4)}, device) &&
-                Qwen4PrepareDecodeGraphWorkspace(graph->samplingTopK, INT32, {int(candCount * 2)}, device);
+            for (int r = 0; r < commonSeq; ++r) {
+                topkInputs.push_back({static_cast<const float *>(logits.cudaData) + size_t(starts[i] + r) * width, inv});
+            }
+        }
+        const size_t scratchBytes = canSparse ? FastllmCudaLogitsTopKWorkspaceBytes(rows, width) : 0;
+        const size_t candCount = size_t(rows) * capacity;
+        canSparse = canSparse && scratchBytes > 0 && (scratchBytes + 3) / 4 <= INT_MAX &&
+            candCount <= INT_MAX / 2 &&
+            Qwen4PrepareDecodeGraphWorkspace(graph->samplingScratch, INT32, {int((scratchBytes + 3) / 4)}, device) &&
+            Qwen4PrepareDecodeGraphWorkspace(graph->samplingTopK, INT32, {int(candCount * 2)}, device);
 
-            bool sparseDone = false;
-            if (ThreadTpAllTrue(canSparse)) {
+        bool sparseDone = false;
+        const bool doSparse = ThreadTpAllTrue(canSparse);
+        if (doSparse || ThreadTpAllTrue(allVerifying)) {
+            if (doSparse) {
                 Qwen4CudaDeviceGuard vguard({device});
                 for (size_t i = 0; i < frames.size(); ++i) {
                     auto &f = *frames[i]->work;
@@ -1933,10 +1933,17 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             }
             QwenDFlashRuntime::DraftBatchAsync asyncDraft;
             std::vector<std::vector<int>> batchProposals;
+            const bool tp2DraftHead = tp.devices.size() == 2 && tp.ranks[0]->dflash &&
+                                      tp.ranks[0]->dflash->HasTp2DraftHeads();
             if (threadTpRank == 0 && dflash) {
                 Qwen4DraftCaptureScope allowDraft;
                 const int dflashDev = dflash->AppendBatch(*this, verifySessions, verifyCommitted);
+                dflash->SetTp2PeerHeadActive(tp2DraftHead);
                 batchProposals = dflash->DraftBatch(*this, dflashDev, verifySessions, verifyAnchors, verifyConfigs, &asyncDraft);
+                dflash->SetTp2PeerHeadActive(false);
+            } else if (threadTpRank == 1 && tp2DraftHead) {
+                const int totalRows = int(verifyReqs.size()) * tp.ranks[0]->dflash->Lookahead();
+                tp.ranks[0]->dflash->LaunchTp2PeerDraftHead(tp.devices[1], totalRows);
             }
             for (size_t k = 0; k < verifyReqs.size(); ++k) {
                 auto &r = *verifyReqs[k];

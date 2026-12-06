@@ -50,7 +50,15 @@ namespace fastllm {
         }
         void Capture(QwenDFlashSession &session, int layer, const Data &input, bool borrow = false) const;
         void EnsureBound(basellm &target, int device);
-        void BindForTpRank0(basellm &parent, int device);
+        void BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2 = false);
+        void BindTp2DraftHeads(const std::vector<int> &devices, const std::vector<Data*> &lmHeadShards) {
+            PrepareDFlashTp2DraftHeads(devices, lmHeadShards);
+        }
+        bool HasTp2DraftHeads() const { return bool(dflashPeerHeadCache); }
+        void SetTp2PeerHeadActive(bool active) { dflashTpPeerHeadActive = active; }
+        void LaunchTp2PeerDraftHead(int peerDevice, int rows) {
+            LaunchDFlashTp2PeerDraftHead(peerDevice, rows);
+        }
         void RebindEmbeddingForTpRank0(basellm &rankModel, int device);
         bool PreparePrecomputeScratch(int device, int rows,
                                       Data &scComb, Data &scProj, Data &scProjBf16,
@@ -169,7 +177,7 @@ namespace fastllm {
 #endif
     }
 
-    inline void QwenDFlashRuntime::BindForTpRank0(basellm &parent, int device) {
+    inline void QwenDFlashRuntime::BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2) {
 #ifdef USE_CUDA
         if (bound) return;
         FastllmCudaSetDevice(device);
@@ -182,13 +190,23 @@ namespace fastllm {
         }
         Data &parentHead = source.at("lm_head.weight");
         const bool wasCpu = parentHead.dataDevice == CPU;
-        parentHead.ToDevice(CUDA, {device}, true);
+        if (!deferHeadForTp2) {
+            parentHead.ToDevice(CUDA, {device}, true);
+        }
         {
             Data &view = weight["lm_head.weight"];
-            view.FakeFrom(parentHead, 0);
-            view.Resize(parentHead.dims);
-            view.name = "lm_head.weight";
-            view.weightType = parentHead.weightType;
+            if (deferHeadForTp2) {
+                view.dataType = parentHead.dataType;
+                view.UpdateUnitSize();
+                view.Resize(parentHead.dims);
+                view.name = "lm_head.weight";
+                view.weightType = parentHead.weightType;
+            } else {
+                view.FakeFrom(parentHead, 0);
+                view.Resize(parentHead.dims);
+                view.name = "lm_head.weight";
+                view.weightType = parentHead.weightType;
+            }
             const std::string embName = language_prefix + "embed_tokens.weight";
             Data &parentEmb = source.at(embName);
             Data &eview = weight[embName];
@@ -199,25 +217,27 @@ namespace fastllm {
         }
         AssertInFastLLM(HasDFlashWeights(), "DFlash TP draft checkpoint is incomplete.");
         PrepareDFlashWeightsForDevice(device);
-        if (!dflashNvfp4DraftLmHead.dims.empty()) {
-            Data &view = weight["lm_head.weight"];
-            view = Data();
-            view.FakeFrom(dflashNvfp4DraftLmHead, 0);
-            view.Resize(dflashNvfp4DraftLmHead.dims);
-            view.name = "lm_head.weight";
-            view.weightType = dflashNvfp4DraftLmHead.weightType;
-        } else {
-            Data &owned = weight["lm_head.weight"];
-            owned = Data();
-            owned.CopyFrom(parentHead);
-            owned.ToDevice(CUDA, {device}, true);
-        }
-        if (wasCpu) {
-            parentHead.ToDevice(CPU);
+        if (!deferHeadForTp2) {
+            if (!dflashNvfp4DraftLmHead.dims.empty()) {
+                Data &view = weight["lm_head.weight"];
+                view = Data();
+                view.FakeFrom(dflashNvfp4DraftLmHead, 0);
+                view.Resize(dflashNvfp4DraftLmHead.dims);
+                view.name = "lm_head.weight";
+                view.weightType = dflashNvfp4DraftLmHead.weightType;
+            } else {
+                Data &owned = weight["lm_head.weight"];
+                owned = Data();
+                owned.CopyFrom(parentHead);
+                owned.ToDevice(CUDA, {device}, true);
+            }
+            if (wasCpu) {
+                parentHead.ToDevice(CPU);
+            }
         }
         bound = true;
 #else
-        (void)parent; (void)device;
+        (void)parent; (void)device; (void)deferHeadForTp2;
 #endif
     }
 

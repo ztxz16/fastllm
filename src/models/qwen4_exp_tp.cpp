@@ -578,15 +578,17 @@ namespace fastllm {
             if (rank > 0) model->dflash.reset();
             tp.ranks.push_back(std::move(model));
         }
+        bool tp2DraftHead = false;
         if (this->dflash != nullptr) {
             tp.hasDFlash = true;
             tp.dflashLookahead = this->dflash->Lookahead();
             if (!tp.ranks[0]->dflash) {
                 tp.ranks[0]->dflash = std::move(this->dflash);
             }
-            tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0]);
-            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d).\n",
-                        devices[0], tp.dflashLookahead);
+            tp2DraftHead = (devices.size() == 2 && FastllmInitTP2DraftHead(devices[0], devices[1]));
+            tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0], tp2DraftHead);
+            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d, tp2_head=%d).\n",
+                        devices[0], tp.dflashLookahead, tp2DraftHead ? 1 : 0);
             std::fflush(stdout);
         }
         std::map<int, int> compactLayerCounts;
@@ -678,6 +680,10 @@ namespace fastllm {
         }
         if (tp.hasDFlash && tp.ranks[0]->dflash) {
             tp.ranks[0]->dflash->RebindEmbeddingForTpRank0(*tp.ranks[0], devices[0]);
+            if (tp2DraftHead) {
+                tp.ranks[0]->dflash->BindTp2DraftHeads(
+                    devices, {&tp.ranks[0]->weight["lm_head.weight"], &tp.ranks[1]->weight["lm_head.weight"]});
+            }
         }
         for (auto &rank : tp.ranks)
             rank->PrepareMoEExecutionPlans();
@@ -702,6 +708,12 @@ namespace fastllm {
                         "Qwen4 TP reduction has invalid storage.");
         const int device = threadTpOwner->devices[threadTpRank];
 #ifndef USE_ROCM
+        if (!threadTpOwner->hybrid.hostMoe &&
+            threadTpOwner->devices.size() == 2 &&
+            FastllmTryTP2HostAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType,
+                                       device)) {
+            return;
+        }
         if ((qwen4IndependentDecode || qwen4MtpDecodeEquivalentTarget) &&
             !threadTpOwner->hybrid.hostMoe &&
             (threadTpOwner->devices.size() == 2 || threadTpOwner->devices.size() == 4) &&
