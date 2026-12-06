@@ -292,7 +292,7 @@ set(FASTLLM_CXX_SOURCES src/exl3.cpp src/fastllm.cpp src/pd.cpp src/models/naive
         src/models/clover.cpp src/models/clover_parallel.cpp src/models/clover_sampling.cpp src/models/clover_generation.cpp src/models/minimax_m2.cpp src/models/qwen2.cpp src/models/gemma4.cpp src/models/step3p5.cpp src/models/laguna.cpp
         third_party/json11/json11.cpp
         third_party/gguf/gguf.cpp third_party/gguf/ggml-quant.cpp third_party/gguf/ggml-iqk.cpp third_party/gguf/ggml-dequantize.cpp
-        third_party/gguf/gguf-adapter.cpp
+        third_party/gguf/gguf-adapter.cpp third_party/gguf/basalt.cpp
         ${CPU_DEVICE_FILES}
         ${BLOCK_FILES}
         ${GRAPH_MODEL_FILES})
@@ -1799,6 +1799,8 @@ if (UNIT_TEST)
         add_executable(qwen4_gguf_test test/basic/test_qwen4_gguf.cpp)
         target_link_libraries(qwen4_gguf_test PRIVATE fastllm)
         fastllm_add_checked_test(qwen4_gguf qwen4_gguf_test "PASS: Qwen4 three-shard GGUF" 60)
+        fastllm_add_checked_test(qwen4_basalt qwen4_gguf_test
+            "PASS: Qwen4 Basalt tensor offsets and expert scales" 60 --basalt)
         add_executable(disk_embedding_reader_test test/basic/test_disk_embedding_reader.cpp)
         target_link_libraries(disk_embedding_reader_test PRIVATE fastllm)
         fastllm_add_checked_test(disk_embedding_reader disk_embedding_reader_test

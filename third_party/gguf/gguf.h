@@ -2180,7 +2180,9 @@ namespace fastllm {
             GGUFWeightReplaceForceFP32 = 2, // 强行转为FP32, 主要是Embedding
             GGUFWeightReplaceForceFP16 = 3, // 强行转为FP16
             GGUFWeightReplaceForceBF16 = 4,
-            GGUFWeightReplaceTensorScale
+            GGUFWeightReplaceTensorScale,
+            GGUFWeightReplacePlanarNVFP4,
+            GGUFWeightReplacePlanarQ8
         };
 
         GGUFWeightReplaceType type;
@@ -2244,6 +2246,10 @@ namespace fastllm {
                                 GGUFWeightReplaceRule::GGUFWeightReplaceType replaceType, float tensorScale);
 
     void ReadGGUFMetaData(const std::string &fileName, json11::Json &config);
+
+    void AppendGGUFTensorTasks(const std::string &arch, const std::string &fileName,
+                               const std::vector<std::pair<ggml_tensor, uint64_t>> &tensors,
+                               std::vector<ReadGGUFTask> &tasks);
 
     void AppendGGUFTasks(std::string arch, const std::string &fileName, std::vector <ReadGGUFTask> &tasks);
 

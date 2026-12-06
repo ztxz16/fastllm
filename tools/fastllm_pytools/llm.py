@@ -1060,7 +1060,7 @@ class tokenizer:
         if (id != -99999):
             self.model = id
         else:
-            if path.lower().endswith(".gguf") and os.path.isfile(path):
+            if path.lower().endswith((".gguf", ".basalt")) and os.path.isfile(path):
                 self.model = fastllm_lib.create_llm_tokenizer_fromhf(path.encode())
             elif os.path.isfile(path):
                 self.model = fastllm_lib.create_llm_tokenizer(path.encode());
@@ -1523,11 +1523,12 @@ class model:
         if not isinstance(rope_scaling, str):
             raise ValueError("rope_scaling must be yarn or a JSON object")
         context_requested = max_context_length > 0 or bool(rope_scaling)
-        is_gguf = os.path.isfile(path) and str(path).lower().endswith(".gguf")
+        is_basalt = str(path).lower().endswith(".basalt")
+        is_gguf_container = os.path.isfile(path) and (is_basalt or str(path).lower().endswith(".gguf"))
         if context_requested and (id != -99999 or graph is not None or model_json or
-                                  not (os.path.isdir(path) or is_gguf)):
-            raise ValueError("Context options require a Hugging Face model directory or GGUF file")
-        context_loader = ("create_llm_model_from_gguf_with_context" if is_gguf else
+                                  not (os.path.isdir(path) or is_gguf_container)):
+            raise ValueError("Context options require a Hugging Face model directory, GGUF file, or Basalt file")
+        context_loader = ("create_llm_model_from_gguf_with_context" if is_gguf_container else
                           "create_llm_model_fromhf_with_context")
         if context_requested and not hasattr(fastllm_lib, context_loader):
             raise RuntimeError("The native FastLLM library must be rebuilt to support context options")
@@ -1594,8 +1595,7 @@ class model:
             # 使用已存在的 model id，无法自动关联配置文件，保持默认配置
             self.model = id
         else:
-            if len(path) > 5 and path[-5:].lower() == ".gguf":
-                # GGUF 文件
+            if is_gguf_container:
                 ori_config_path = os.path.join(ori_model_path, "config.json")
                 if ori_model_path and os.path.isfile(ori_config_path):
                     with open(ori_config_path, "r", encoding="utf-8") as f:
@@ -1632,7 +1632,7 @@ class model:
                     fields = ("patch_size", "spatial_merge_size")
                     vision = read_gguf_metadata(mmproj_path, {"clip.vision." + k for k in fields})
                     self.config["vision_config"] = {k: vision["clip.vision." + k] for k in fields}
-                if context_requested or (external_mtp_path and mmproj_path):
+                if context_requested or is_basalt or (external_mtp_path and mmproj_path):
                     if not hasattr(fastllm_lib, "create_llm_model_from_gguf_with_context"):
                         raise RuntimeError("the loaded FastLLM library does not support combined GGUF add-ons")
                     self.model = fastllm_lib.create_llm_model_from_gguf_with_context(

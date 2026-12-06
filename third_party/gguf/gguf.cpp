@@ -884,17 +884,21 @@ namespace fastllm {
                                 uint64_t offset, GGUFWeightReplaceRule::GGUFWeightReplaceType mode, float outer) {
         using Rule = GGUFWeightReplaceRule;
         const bool packed = mode == Rule::GGUFWeightReplaceDirect;
+        const bool planar = mode == Rule::GGUFWeightReplacePlanarNVFP4;
         const bool fp32 = mode == Rule::GGUFWeightReplaceForceFP32;
         const bool bf16 = mode == Rule::GGUFWeightReplaceForceBF16;
         AssertInFastLLM(tensor.dims.size() == 2 && tensor.dims[0] > 0 &&
                         tensor.dims[1] > 0 && tensor.dims[1] % 64 == 0 &&
-                        (packed || fp32 || bf16 || mode == Rule::GGUFWeightReplaceForceFP16),
+                        (packed || planar || fp32 || bf16 || mode == Rule::GGUFWeightReplaceForceFP16),
                         "Invalid GGUF NVFP4 matrix: " + tensor.name);
         weight.isGGUFData = true;
-        weight.dataType = packed ? NVFP4_BLOCK_16_E4M3_PACKED : fp32 ? FLOAT32 : bf16 ? BFLOAT16 : FLOAT16;
-        if (packed) {
+        if (packed || planar) {
+            weight.dataType = planar ? NVFP4_BLOCK_16_E4M3 : NVFP4_BLOCK_16_E4M3_PACKED;
             weight.blockK = 1;
             weight.blockM = 16;
+            if (planar) weight.scales = {outer};
+        } else {
+            weight.dataType = fp32 ? FLOAT32 : bf16 ? BFLOAT16 : FLOAT16;
         }
         weight.Resize(tensor.dims);
         weight.Allocate();
@@ -903,7 +907,9 @@ namespace fastllm {
         static constexpr float e2m1[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
         const size_t blocksPerRow = tensor.dims[1] / 64;
         const size_t sourcePitch = blocksPerRow * 36;
-        const size_t destPitch = weight.GetBytes() / tensor.dims[0];
+        const size_t destPitch = planar ? tensor.dims[1] / 2 : weight.GetBytes() / tensor.dims[0];
+        uint8_t *blockScales = planar ? GetNVFP4ScaleData(weight) : nullptr;
+        AssertInFastLLM(!planar || blockScales, "Missing planar NVFP4 scale storage: " + tensor.name);
         const size_t rows = tensor.dims[0];
         const size_t chunkRows = std::min(rows, std::max<size_t>(1, (2U << 20) / sourcePitch));
         std::vector<uint8_t> bytes(chunkRows * sourcePitch);
@@ -922,10 +928,11 @@ namespace fastllm {
                         const uint8_t *q = block + 4 + g * 8;
                         if (block[g] & 0x80) throw std::runtime_error("Invalid UE4M3 scale in " + tensor.name);
                         const uint8_t scaleCode = block[g] == 0x7f ? 0 : block[g];
-                        if (packed) {
+                        if (packed || planar) {
                             PackGGUFFP4Group(q, dest, 4);
-                            dest[8] = scaleCode;
-                            dest += 9;
+                            dest += 8;
+                            if (planar) *blockScales++ = scaleCode;
+                            else *dest++ = scaleCode;
                         } else {
                             const float scale = e4m3.dict[scaleCode] * outer;
                             float values[16];
@@ -999,7 +1006,27 @@ namespace fastllm {
             weight->dataType = DataType::DATA_GGUF_FORMAT;
         }
 
-        if (replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect) {
+        if (replaceType == GGUFWeightReplaceRule::GGUFWeightReplacePlanarQ8) {
+            AssertInFastLLM(tensor->type == GGML_TYPE_Q8_0 && tensor->dims.size() == 2,
+                            "Planar Q8 import requires a Q8_0 matrix.");
+            weight->ggmlType = GGML_TYPE_Q8_0;
+            weight->Resize(tensor->dims);
+            weight->Allocate(false);
+            const size_t rows = tensor->dims[0], cols = tensor->dims[1], blocks = cols / 32;
+            const size_t scaleStride = (blocks + 7) & ~size_t(7);
+            std::vector<uint8_t> source(rows * (cols + scaleStride * 2));
+            ReadGGUFTensorBytes(fileName, offset, source.data(), source.size());
+            const auto *scales = source.data() + rows * cols;
+            for (size_t row = 0; row < rows; ++row) {
+                for (size_t g = 0; g < blocks; ++g) {
+                    const auto b = row * blocks + g;
+                    uint8_t *dst = weight->cpuData + b * sizeof(block_q8_0);
+                    std::memcpy(dst, scales + 2 * (row * scaleStride + g), 2);
+                    std::memcpy(dst + 2, source.data() + b * 32, 32);
+                }
+            }
+            weight->forceGGUFFp32Dequant = true;
+        } else if (replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect) {
             if (weight->dataType != DataType::DATA_GGUF_FORMAT) {
                 weight->Resize(tensor->dims);
                 weight->Allocate();
@@ -1014,7 +1041,6 @@ namespace fastllm {
             }
 
             ReadGGUFTensorBytes(fileName, offset, weight->cpuData, ggml_nbytes(tensor));
-
         } else if (replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceForceFP32 ||
                    replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceForceFP16 ||
                    replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceForceBF16) {
@@ -1260,15 +1286,22 @@ namespace fastllm {
             }
             return;
         }
-        std::vector <GGUFWeightReplaceRule> weightNameConverterRules = GetGGUFWeightReplaceRules(arch);
+        for (auto &item : tensors) {
+            if (curPos != baseOffset + item.second) {
+                ErrorInFastLLM("read weight " + item.first.name + " error.\n");
+            }
+            item.second = curPos;
+            curPos += GGML_PAD(ggml_nbytes(&item.first), ggufAlignment);
+        }
+        AppendGGUFTensorTasks(arch, fileName, tensors, tasks);
+    }
 
-        for (int i = 0; i < tensorCount; i++) {
-            if (curPos != baseOffset + tensors[i].second) {
-                ErrorInFastLLM("read weight " + tensors[i].first.name + " error.\n");
-                exit(0);
-            } 
-
-            std::string name = tensors[i].first.name;
+    void AppendGGUFTensorTasks(const std::string &arch, const std::string &fileName,
+                               const std::vector<std::pair<ggml_tensor, uint64_t>> &tensors,
+                               std::vector<ReadGGUFTask> &tasks) {
+        const auto weightNameConverterRules = GetGGUFWeightReplaceRules(arch);
+        for (const auto &[tensor, offset] : tensors) {
+            std::string name = tensor.name;
             bool matched = false;
 
             for (auto &it : weightNameConverterRules) {
@@ -1281,8 +1314,8 @@ namespace fastllm {
                         if (name == "ignore") {
                             break;
                         }
-                        tasks.emplace_back(name, nullptr, tensors[i].first, ggufBuffer.fileName,
-                                           baseOffset + tensors[i].second, it.type);
+                        tasks.emplace_back(name, nullptr, tensor, fileName,
+                                           offset, it.type);
                         // A sidecar now names its matrix. Do not match that name again as a weight.
                         if (it.type == GGUFWeightReplaceRule::GGUFWeightReplaceTensorScale) break;
                     } else if (it.type == GGUFWeightReplaceRule::GGUFWeightReplaceForceFP32 ||
@@ -1291,18 +1324,18 @@ namespace fastllm {
                         // CPU and supported CUDA embeddings decode only selected
                         // rows. Preserve floating-point and unsupported GPU imports.
                         const bool packedCudaEmbedding = arch == "qwen4_exp" &&
-                            GGUFSupportsCudaEmbedding(tensors[i].first.type);
+                            GGUFSupportsCudaEmbedding(tensor.type);
                         const bool packedEmbedding = (arch == "qwen4_exp" || arch == "glm5_next" || arch == "deepseek_v41") &&
                             name == "token_embd.weight" &&
                             (GetLowMemMode() || !GetCudaEmbedding() || packedCudaEmbedding) &&
-                            ggml_is_quantized(tensors[i].first.type);
+                            ggml_is_quantized(tensor.type);
                         name = std::regex_replace(name, it.pattern, it.names[0]);
                         if (name == "ignore") {
                             break;
                         }
                         tasks.push_back (
                             ReadGGUFTask (
-                                name, nullptr, tensors[i].first, ggufBuffer.fileName, baseOffset + tensors[i].second, 
+                                name, nullptr, tensor, fileName, offset,
                                 packedEmbedding ? GGUFWeightReplaceRule::GGUFWeightReplaceDirect : it.type
                             )
                         );
@@ -1310,8 +1343,8 @@ namespace fastllm {
                         std::string prefix = std::regex_replace(name, it.pattern, it.names[0]);
                         std::string suffix = std::regex_replace(name, it.pattern, it.names[1]);
 
-                        int packedBatch = tensors[i].first.ne[2];
-                        ggml_tensor singleTensor = tensors[i].first;
+                        int packedBatch = tensor.ne[2];
+                        ggml_tensor singleTensor = tensor;
                         singleTensor.dims.erase(singleTensor.dims.begin());
                         singleTensor.ne[2] = 1;
                         singleTensor.nb[2] = singleTensor.nb[3] = singleTensor.nb[1];
@@ -1321,7 +1354,7 @@ namespace fastllm {
                             tasks.push_back (
                                 ReadGGUFTask (
                                     modelName, nullptr, singleTensor, 
-                                    ggufBuffer.fileName, baseOffset + tensors[i].second + idx * ggml_nbytes(&singleTensor)
+                                    fileName, offset + idx * ggml_nbytes(&singleTensor)
                                 )
                             );
                         }
@@ -1331,13 +1364,11 @@ namespace fastllm {
 
             if (!matched) {
                 printf("unmatched weight %s (", name.c_str());
-                for (auto it : tensors[i].first.dims) {
+                for (auto it : tensor.dims) {
                     printf("%d ", it);
                 }
-                printf(") type = %s\n", ggml_type_name(tensors[i].first.type));
+                printf(") type = %s\n", ggml_type_name(tensor.type));
             }
-
-            curPos += GGML_PAD(ggml_nbytes(&tensors[i].first), ggufAlignment);
         }
     }
 

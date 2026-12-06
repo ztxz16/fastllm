@@ -1193,6 +1193,11 @@ namespace fastllm {
         this->cudaNativeNvfp4Layout = false;
         this->dataType = ori.dataType;
         this->kvCacheFp8Indexer = ori.kvCacheFp8Indexer;
+        this->isGGUFData = ori.isGGUFData || ori.dataType == DataType::DATA_GGUF_FORMAT;
+        this->ggmlType = ori.ggmlType;
+        this->IsRepacked = ori.IsRepacked;
+        this->disableGGUFRepack = ori.disableGGUFRepack;
+        this->forceGGUFFp32Dequant = ori.forceGGUFFp32Dequant;
         this->UpdateUnitSize();
         this->isFake = true;
         this->dataDevice = ori.dataDevice;

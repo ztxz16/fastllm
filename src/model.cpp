@@ -75,6 +75,7 @@
 
 #include "gguf.h"
 #include "ggufdirectmerge.h"
+#include "basalt.h"
 
 #ifdef USE_TFACC
 #include "fastllm-tfacc.h"
@@ -3232,10 +3233,16 @@ namespace fastllm {
     static basellm *CreateLLMModelFromGGUFMetadata(const json11::Json &params, const std::string &arch);
 
     std::unique_ptr<basellm> CreateLLMTokenizerFromHF(const std::string &modelPath) {
-        if (StringEndWith(modelPath, ".gguf")) {
-            json11::Json metadata;
-            ReadGGUFMetaData(modelPath, metadata);
-            const auto &params = metadata["params"];
+        const bool isBasalt = IsBasaltFile(modelPath);
+        if (isBasalt || StringEndWith(modelPath, ".gguf")) {
+            json11::Json params;
+            if (isBasalt) {
+                params = ReadBasaltModel(modelPath, false).params;
+            } else {
+                json11::Json metadata;
+                ReadGGUFMetaData(modelPath, metadata);
+                params = metadata["params"];
+            }
             return std::unique_ptr<basellm>(CreateLLMModelFromGGUFMetadata(
                 params, params["general.architecture"].string_value()));
         }
@@ -4183,12 +4190,21 @@ namespace fastllm {
         std::map<std::string, std::pair<SafeTensorItem*, DataType> > dflashReadTaskDict;
         std::unique_ptr<SafeTensors> externalMtpSafeTensors;
         std::map<std::string, ExternalMtpReadTask> externalMtpReadTaskDict;
-        std::vector <std::string> ggufFileNames = GenerateGGUFFileList(fileName);
+        const bool isBasalt = IsBasaltFile(fileName);
+        std::vector<std::string> ggufFileNames = isBasalt ? std::vector<std::string>{fileName} : GenerateGGUFFileList(fileName);
         AssertInFastLLM(ggufFileNames.size() > 0, "0 gguf file found!");
 
-        json11::Json config;
-        ReadGGUFMetaData(ggufFileNames[0], config);
-        json11::Json params = config["params"];
+        BasaltModel basalt;
+        json11::Json params;
+        if (isBasalt) {
+            basalt = ReadBasaltModel(fileName, true);
+            params = basalt.params;
+            readGGUFTasks = std::move(basalt.weights);
+        } else {
+            json11::Json config;
+            ReadGGUFMetaData(ggufFileNames[0], config);
+            params = config["params"];
+        }
         std::string arch = params["general.architecture"].string_value();        
         if (arch == "deepseek41" && !params["deepseek41.ple.layers"].is_null() &&
             ggufFileNames.size() > 1 && !FileExists(ggufFileNames.back())) {
@@ -4409,8 +4425,10 @@ namespace fastllm {
                             "MTP and DFlash cannot be enabled together.");
             AssertInFastLLM(
                 model->model_struct == "qwen3_5" ||
-                    ConvertGGUFTypeToFastllmType(arch) == "qwen3_5",
-                "The current DFlash integration requires a Qwen3.5 target model.");
+                    model->model_struct == "qwen4_exp" ||
+                    ConvertGGUFTypeToFastllmType(arch) == "qwen3_5" ||
+                    ConvertGGUFTypeToFastllmType(arch) == "qwen4_exp",
+                "DFlash requires a supported Qwen target.");
 
             std::string dflashConfigError;
             auto dflashConfig = json11::Json::parse(
@@ -4506,8 +4524,8 @@ namespace fastllm {
         std::set <std::string> allFinishNames; // 转换好的weight name
 
         ReportModelLoadProgress("weights_prepare", 0, 1);
-        for (auto &s : ggufFileNames) {
-            AppendGGUFTasks(arch, s, readGGUFTasks);
+        if (!isBasalt) {
+            for (const auto &s : ggufFileNames) AppendGGUFTasks(arch, s, readGGUFTasks);
         }
         if (arch == "qwen4_exp") PrepareQwen4GGUFTasks(params, readGGUFTasks);
         if (inkling) {
@@ -4576,7 +4594,7 @@ namespace fastllm {
         }
         uint64_t totalLoadBytes = 0;
         const auto nvfp4Scales = arch == "qwen3_5" ? TakeGGUFNVFP4Scales(readGGUFTasks) :
-            std::map<std::string, float>{};
+            std::move(basalt.expertScales);
         const char *glmMtp = std::getenv("FASTLLM_GLM5_NEXT_ENABLE_MTP");
         const int loadedLayerCount = ggufMainLayerCount +
             (arch == "glm5_next" && glmMtp && std::atoi(glmMtp) > 0 ? ggufMtpLayerCount : 0);
@@ -5214,6 +5232,7 @@ namespace fastllm {
     }
 
     std::unique_ptr<fastllm::basellm> CreateLLMModelFromFile(const std::string &fileName) {
+        if (IsBasaltFile(fileName)) return CreateLLMModelFromGGUFFile(fileName, "");
         std::string modelType = GetModelTypeFromFile(fileName);
         basellm *model = CreateModelWithType(modelType);
         if(modelType == "bert"){

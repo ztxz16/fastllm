@@ -7,10 +7,12 @@
 #include "utils.h"
 #include "devices/disk/diskdevice.h"
 #include "gguf.h"
+#include "basalt.h"
 #include "json11.hpp"
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #endif
 
 #include <algorithm>
@@ -210,6 +212,232 @@ float At(Data &data, size_t i) {
     Check(data.dataType == FLOAT16, "unexpected dense dtype");
     return half_to_float(reinterpret_cast<uint16_t *>(data.cpuData)[i]);
 }
+
+// Build a sparse Basalt v2 archive with two experts and distinct per-projection scales.
+void TestBasaltImport(const std::string &directory) {
+    const std::string path = directory + "/experts.basalt";
+    const uint64_t align = 2U << 20, matrixBytes = 64 * 36, stride = 3 * matrixBytes + 16;
+    const Json params = Json::object{{"general.architecture", "qwen4exp"}, {"qwen4exp.block_count", 1},
+        {"qwen4exp.expert_count", 2}, {"qwen4exp.embedding_length", 64},
+        {"qwen4exp.expert_feed_forward_length", 64}, {"qwen4exp.ple.layers", Json::array{0}}};
+    const Json matrix = Json::object{{"shape", Json::array{64, 1}}, {"type_id", 8}, {"offset", 0}, {"bytes", 68}};
+    const auto meta = Json(Json::object{{"gguf_kv", params}, {"tensors", Json::object{{"output.weight", matrix}}}}).dump();
+    const std::string layout = "# experts v6: test\n0 40 40 0 " + std::to_string(stride) + "\n";
+    Bytes expert(2 * stride);
+    for (int e = 0; e < 2; ++e) {
+        for (int j = 0; j < 3; ++j) {
+            const float scale = float(e * 3 + (j == 1 ? 0 : j) + 1);
+            const auto pos = e * stride + j * matrixBytes;
+            for (size_t row = 0; row < 64; ++row) {
+                for (size_t group = 0; group < 4; ++group) {
+                    expert[pos + row * 36 + group] = (row * 4 + group + e + j) % 128;
+                    for (size_t col = 0; col < 8; ++col)
+                        expert[pos + row * 36 + 4 + group * 8 + col] =
+                            (row * 31 + group * 23 + col * 13 + e * 3 + j) % 256;
+                }
+            }
+            std::memcpy(&expert[e * stride + 3 * matrixBytes + 4 * j], &scale, 4);
+        }
+    }
+    std::vector<std::pair<std::string, Bytes>> sections = {
+        {"meta", Bytes(meta.begin(), meta.end())}, {"gguf", Bytes(68)},
+        {"experts.layout", Bytes(layout.begin(), layout.end())}, {"experts", std::move(expert)}};
+    const uint64_t fileBytes = sections.size() * align + sections.back().second.size();
+    Bytes header{'B','A','S','A','L','T','M','F'};
+    Put<uint32_t>(header, 2); Put<uint32_t>(header, sections.size()); Put(header, fileBytes); header.resize(64);
+    std::ofstream out(path, std::ios::binary);
+    for (size_t i = 0; i < sections.size(); ++i) {
+        const auto &[name, data] = sections[i];
+        const auto start = header.size();
+        header.insert(header.end(), name.begin(), name.end()); header.resize(start + 64);
+        Put<uint64_t>(header, (i + 1) * align); Put<uint64_t>(header, data.size()); header.resize(start + 128);
+        out.seekp((i + 1) * align);
+        out.write(reinterpret_cast<const char *>(data.data()), data.size());
+    }
+    out.seekp(0); out.write(reinterpret_cast<const char *>(header.data()), header.size()); out.close();
+    auto model = ReadBasaltModel(path, true);
+    Check(model.weights.size() == 7 && model.weights.front().name == "lm_head.weight", "Basalt backbone mapping");
+    for (size_t i = 1; i < model.weights.size(); ++i) {
+        auto &t = model.weights[i];
+        const size_t j = (i - 1) % 3, e = (i - 1) / 3;
+        const char *role[] = {"gate", "up", "down"};
+        Check(t.name == "model.language_model.layers.0.mlp.experts." + std::to_string(e) + "." +
+                        role[j] + "_proj.weight", "Basalt expert name");
+        Check(t.offset == 4 * align + e * stride + j * matrixBytes, "Basalt expert offset");
+        Data w;
+        WeightImportGGUFTensor(&w, &t.tensor, t.fileName, t.offset, t.replaceType, model.expertScales.at(t.name));
+        Check(w.dataType == NVFP4_BLOCK_16_E4M3 && w.blockK == 1 && w.blockM == 16 &&
+              w.scales == std::vector<float>{float(j == 1 ? i - 1 : i)} && w.GetBytes() == matrixBytes,
+              "Basalt expert layout or outer scale changed");
+        const auto *scales = GetNVFP4ScaleData(w);
+        const auto *source = sections.back().second.data() + e * stride + j * matrixBytes;
+        Check(scales == w.cpuData + 64 * 32, "Basalt expert scale plane offset");
+        for (size_t row = 0; row < 64; ++row) {
+            const uint8_t *block = source + row * 36;
+            for (size_t group = 0; group < 4; ++group) {
+                Check(scales[row * 4 + group] == (block[group] == 0x7f ? 0 : block[group]),
+                      "Basalt expert block scale changed");
+                for (size_t col = 0; col < 16; ++col) {
+                    const auto original = block[4 + group * 8 + col % 8];
+                    const auto imported = w.cpuData[row * 32 + group * 8 + col / 2];
+                    Check(((original >> (col < 8 ? 0 : 4)) & 15) ==
+                          ((imported >> (col % 2 * 4)) & 15), "Basalt expert FP4 code changed");
+                }
+            }
+        }
+    }
+    // A different up scale on just the last expert must preserve independent
+    // scales and one consistent storage layout for every expert in the layer.
+    std::fstream patch(path, std::ios::in | std::ios::out | std::ios::binary);
+    const float differentUp = 2.5f;
+    patch.seekp(4 * align + stride + 3 * matrixBytes + sizeof(float));
+    patch.write(reinterpret_cast<const char *>(&differentUp), sizeof(float));
+    patch.close();
+    auto independent = ReadBasaltModel(path, true);
+    for (size_t i = 1; i < independent.weights.size(); ++i) {
+        auto &t = independent.weights[i];
+        Data w;
+        WeightImportGGUFTensor(&w, &t.tensor, t.fileName, t.offset, t.replaceType, independent.expertScales.at(t.name));
+        float outer;
+        std::memcpy(&outer, w.cpuData, sizeof(outer));
+        Check(w.dataType == NVFP4_BLOCK_16_E4M3_PACKED &&
+              outer == (i == 5 ? differentUp : model.expertScales.at(t.name)), "independent Basalt scales");
+    }
+    // Add a small HC8 table with six padding scales per row. Its dense
+    // counterpart deliberately contains different bytes.
+    const std::string hcName = "output_hc_down.weight";
+    Bytes hc{'B','A','S','A','L','T','H','8'};
+    Put<uint32_t>(hc, 1); Put<uint32_t>(hc, 1);
+    hc.insert(hc.end(), hcName.begin(), hcName.end()); hc.resize(144);
+    for (uint32_t n : {2, 64, 8, 0}) Put(hc, n);
+    Put<uint64_t>(hc, 256); Put<uint64_t>(hc, 160); hc.resize(256);
+    for (int k = 0; k < 128; ++k) hc.push_back(uint8_t(7*k));
+    for (int k = 0; k < 16; ++k) Put<uint16_t>(hc, float_to_half(float(k+1)));
+    auto dense = matrix.object_items();
+    dense["shape"] = Json::array{64, 2}; dense["bytes"] = 256;
+    dense["type_id"] = int(GGML_TYPE_BF16); dense["section"] = "experts";
+    auto newMeta = Json(Json::object{{"gguf_kv", params},
+            {"tensors", Json::object{{"output.weight", matrix}, {hcName, dense}}}}).dump();
+    const auto dataOffset = 5 * align;
+    uint64_t end = dataOffset + hc.size(), metaBytes = newMeta.size();
+    uint32_t count = 5;
+    Bytes section{'h','c','8'}; section.resize(64);
+    Put(section, dataOffset); Put<uint64_t>(section, hc.size()); section.resize(128);
+    patch.open(path, std::ios::in | std::ios::out | std::ios::binary);
+    patch.seekp(12); patch.write((const char *)&count, 4); patch.write((const char *)&end, 8);
+    patch.seekp(64 + 72); patch.write((const char *)&metaBytes, 8);
+    patch.seekp(64 + 4 * 128); patch.write((const char *)section.data(), section.size());
+    patch.seekp(align); patch.write(newMeta.data(), newMeta.size());
+    patch.seekp(dataOffset); patch.write((const char *)hc.data(), hc.size()); patch.close();
+    auto packed = ReadBasaltModel(path, true);
+    auto hit = std::find_if(packed.weights.begin(), packed.weights.end(),
+                           [&](const auto &task) { return task.tensor.name == hcName; });
+    Check(hit != packed.weights.end() && hit->replaceType == GGUFWeightReplaceRule::GGUFWeightReplacePlanarQ8,
+          "HC8 did not replace dense source");
+    Data hcWeight;
+    WeightImportGGUFTensor(&hcWeight, &hit->tensor, hit->fileName, hit->offset, hit->replaceType);
+    for (int g = 0; g < 4; ++g) {
+        const auto *b = hcWeight.cpuData + g * sizeof(block_q8_0);
+        Check(!std::memcmp(b, hc.data() + 384 + 2 * ((g/2)*8 + g%2), 2) &&
+              !std::memcmp(b+2, hc.data()+256+g*32, 32), "HC8 weight or scale bits changed");
+    }
+    patch.open(path, std::ios::in | std::ios::out | std::ios::binary);
+    patch.seekp(dataOffset + 16 + 136); patch.put(7); patch.close();
+    bool badStride = false;
+    try { ReadBasaltModel(path, true); } catch (const std::runtime_error &) { badStride = true; }
+    Check(badStride, "invalid HC8 scale stride accepted");
+    Check(truncate(path.c_str(), fileBytes - 1) == 0, "truncate Basalt fixture");
+    bool rejected = false;
+    try { CreateLLMModelFromFile(path); } catch (const std::runtime_error &) { rejected = true; }
+    unlink(path.c_str());
+    Check(rejected, "truncated Basalt archive accepted");
+}
+
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+void TestPackedHyperMix(const std::string &path) {
+    auto model = ReadBasaltModel(path, true);
+    std::ifstream io(path, std::ios::binary);
+    uint64_t values = 0, matrices = 0;
+    for (auto &t : model.weights) {
+        if (t.replaceType != GGUFWeightReplaceRule::GGUFWeightReplacePlanarQ8) continue;
+        Data w;
+        WeightImportGGUFTensor(&w, &t.tensor, t.fileName, t.offset, t.replaceType);
+        size_t rows = w.dims[0], cols = w.dims[1], blocks = cols/32, stride = (blocks+7) & ~size_t(7);
+        Bytes payload(rows*(cols+2*stride));
+        io.seekg(t.offset);
+        Check(bool(io.read((char *)payload.data(), payload.size())), "cannot read HC8 reference");
+        const auto *scales = payload.data()+rows*cols;
+        for (size_t r=0; r<rows; ++r) for (size_t b=0; b<blocks; ++b) {
+            const size_t at = r*blocks+b;
+            const auto *dst = w.cpuData + at*sizeof(block_q8_0);
+            Check(!std::memcmp(dst, scales+2*(r*stride+b), 2) &&
+                  !std::memcmp(dst+2, payload.data()+at*32, 32), "HC8 packed weight mismatch");
+        }
+        values += rows*cols; ++matrices;
+    }
+    std::cout << "Verified " << values << " HC8 weight codes and their scales in " << matrices << " matrices.\n";
+    Data down, up, inject;
+    auto read = [&](std::string name, Data &dst) {
+        for (auto &t : model.weights) if (t.tensor.name == name) {
+            Check(t.replaceType == GGUFWeightReplaceRule::GGUFWeightReplacePlanarQ8, "missing HC8 task");
+            WeightImportGGUFTensor(&dst, &t.tensor, t.fileName, t.offset, t.replaceType);
+            std::vector<float> f(dst.dims[0] * dst.dims[1]);
+            dequantize_row_q8_0(reinterpret_cast<const block_q8_0 *>(dst.cpuData), f.data(), f.size());
+            return f;
+        }
+        throw std::runtime_error("missing " + name);
+    };
+    const auto d = read("blk.0.hc_attn_down.weight", down);
+    const auto u = read("blk.0.hc_attn_up.weight", up);
+    const auto j = read("blk.0.hc_attn_inject.weight", inject);
+    const int rank = down.dims[0], channels = down.dims[1], groups = inject.dims[0], width = channels / groups;
+    auto dot = [](const float *a, const float *b, int n) {
+        double s = 0;
+        for (int k = 0; k < n; ++k) s += double(a[k]) * b[k];
+        return s;
+    };
+    auto sigmoid = [](double x) {return 1.0 / (1.0 + std::exp(-x));};
+    for (int rows : {1, 3, 8, 17}) {
+        Data x(FLOAT32, {1,rows,channels}), y, injection;
+        x.Allocate();
+        std::vector<float> mix(rows*width), gates(rows*groups), low(rank);
+        for (int r = 0; r < rows; ++r) {
+            float *in = reinterpret_cast<float *>(x.cpuData) + r * channels;
+            for (int c = 0; c < channels; ++c) in[c] = std::sin((r+1)*0.013f*c) + std::cos(c*0.2f);
+            for (int i = 0; i < rank; ++i) {
+                const double z = dot(in, d.data()+i*channels, channels) / groups;
+                low[i] = z*sigmoid(z);
+            }
+            for (int h = 0; h < groups; ++h) {
+                gates[r*groups+h] = 2*sigmoid(dot(in,j.data()+h*channels,channels)/groups);
+                for (int c = 0; c < width; ++c) {
+                    const int col = h*width+c;
+                    mix[r*width+c] += in[col]*sigmoid(dot(low.data(),u.data()+col*rank,rank))/groups;
+                }
+            }
+        }
+        x.ToDevice(CUDA, std::vector<int>{0});
+        auto compare = [&](Data &actual, const std::vector<float> &ref) {
+            Data host(actual); host.ToDevice(CPU);
+            double diff=0, norm=0;
+            for (size_t k=0; k<ref.size(); ++k) {
+                double v = reinterpret_cast<const float *>(host.cpuData)[k];
+                diff += (v-ref[k])*(v-ref[k]); norm += double(ref[k])*ref[k];
+            }
+            const double l2 = std::sqrt(diff/norm);
+            std::cout << "rows=" << rows << " normalized L2=" << l2 << "\n";
+            Check(l2 < (rows <= 8 ? 3e-6 : 2e-3), "HC8 output differs from FP64 reference");
+        };
+        for (bool gated : {true, false}) {
+            if (!gated && rows > 8) continue;
+            Check(qwen4::TryPackedHyperMix(x, down, up, gated ? &inject : nullptr, groups, FLOAT32,
+                                           y, gated ? &injection : nullptr), "HC8 dispatch declined");
+            compare(y,mix);
+            if (gated) compare(injection,gates);
+        }
+    }
+}
+#endif
 
 void TestFloatImport(const std::string &directory) {
     // Exercise both shared floating-point import destinations, including
@@ -1521,6 +1749,17 @@ int main(int argc, char **argv) {
         SetThreads(2); SetDeviceMap({{"cpu", 1}}); SetMoeDeviceMap({{"cpu", 1}});
         SetCudaEmbedding(false);
         SetMoeCudaCacheBytes(0); setenv("FASTLLM_QWEN4_ENABLE_MTP", "0", 1);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (argc == 3 && std::string(argv[1]) == "--basalt-hc") {
+            TestPackedHyperMix(argv[2]); return 0;
+        }
+#endif
+        if (argc == 2 && std::string(argv[1]) == "--basalt") {
+            Fixture fixture;
+            TestBasaltImport(fixture.directory);
+            puts("PASS: Qwen4 Basalt tensor offsets and expert scales");
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--vision-cpu") {
             Qwen4GGUFTestAccess::CheckVisionCpuActivationType(); return 0;
         }

@@ -5,6 +5,7 @@ when a GGUF embeds hundreds of thousands of tokenizer tokens and BPE merges.
 """
 
 import copy
+import json
 import os
 import struct
 from functools import lru_cache
@@ -92,6 +93,29 @@ def _read_value(stream, value_type, materialize):
     return values
 
 
+def _read_basalt_metadata(stream):
+    # Basalt v2 has a section directory followed by independent payloads.
+    magic, version, count, size = struct.unpack("<8sIIQ40x", _read_exact(stream, 64))
+    if (magic != b"BASALTMF" or version != 2 or not 1 <= count <= 511 or
+            size != os.fstat(stream.fileno()).st_size):
+        raise ValueError("invalid Basalt v2 directory")
+    meta = None
+    for _ in range(count):
+        name, offset, length = struct.unpack("<64sQQ48x", _read_exact(stream, 128))
+        if name.split(b"\0", 1)[0] == b"meta":
+            if (meta is not None or offset < 65536 or offset % (2 << 20) or
+                    not 0 < length <= min(size - offset, 256 << 20)):
+                raise ValueError("invalid Basalt metadata section")
+            meta = offset, length
+    if meta is None:
+        raise ValueError("missing Basalt metadata")
+    stream.seek(meta[0])
+    metadata = json.loads(_read_exact(stream, meta[1]))
+    if metadata.get("gguf_kv", {}).get("general.architecture") != "qwen4exp":
+        raise ValueError("Basalt reader requires a Qwen4Exp text backbone")
+    return metadata
+
+
 def read_gguf_metadata(path, keys):
     """Return selected GGUF key/value pairs without loading tensor data."""
     wanted = set(keys)
@@ -99,6 +123,9 @@ def read_gguf_metadata(path, keys):
         return {}
     result = {}
     with open(path, "rb") as stream:
+        if str(path).lower().endswith(".basalt"):
+            values = _read_basalt_metadata(stream)["gguf_kv"]
+            return {key: values[key] for key in wanted if key in values}
         if _read_exact(stream, 4) != b"GGUF":
             raise ValueError("not a GGUF file: %s" % path)
         version = _read_number(stream, "I")

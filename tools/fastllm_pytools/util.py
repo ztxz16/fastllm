@@ -1632,7 +1632,7 @@ def make_normal_llm_model(args, startup_progress = None):
     if (not(os.path.exists(config_path)) and args.ori != "" and os.path.exists(os.path.join(args.ori, "config.json"))):
         config_path = os.path.join(args.ori, "config.json")
     gguf_config = None
-    if os.path.isfile(args.path) and args.path.lower().endswith(".gguf"):
+    if os.path.isfile(args.path) and args.path.lower().endswith((".gguf", ".basalt")):
         # --ori may describe HF DSpark weights that are absent from the GGUF.
         # V4.1 startup defaults must follow the actual backbone metadata.
         if (draft_is_dspark_gguf or not os.path.exists(config_path) or
