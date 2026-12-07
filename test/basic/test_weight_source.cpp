@@ -19,6 +19,31 @@ struct Item {
 static void Check(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
 }
+
+static void TestWeightNameMatching() {
+    WeightMap weights;
+    weights.linearNames = {"head.weight", "layers.*.experts.*.weight", "a**ab", "pre*", "*tail"};
+    weights.embeddingNames = {"head.weight", "layers.0.experts.1.weight"};
+    Check(weights.GetWeightType("head.weight") == WeightType::EMBEDDING, "exact embedding priority");
+    Check(weights.GetWeightType("layers.0.experts.1.weight") == WeightType::EMBEDDING, "embedding before wildcard");
+    Check(weights.GetWeightType("layers.2.experts.12.weight") == WeightType::LINEAR, "expert weight pattern");
+    Check(weights.GetWeightType("layers..experts..weight") == WeightType::LINEAR, "empty wildcard matches");
+    Check(weights.GetWeightType("aaaab") == WeightType::LINEAR, "consecutive stars and repeated prefix");
+    Check(weights.GetWeightType("pre") == WeightType::LINEAR, "empty trailing wildcard");
+    Check(weights.GetWeightType("longtail") == WeightType::LINEAR, "leading wildcard");
+    Check(weights.GetWeightType("layers.2.experts.12.weight.extra") == WeightType::NONE, "anchored suffix");
+    Check(weights.GetWeightType("xlayers.2.experts.12.weight") == WeightType::NONE, "anchored prefix");
+
+    weights.linearNames = {"x[0]?.*"};
+    Check(weights.GetWeightType("x[0]?.w") == WeightType::LINEAR, "only star is special");
+    Check(weights.GetWeightType("x0a.w") == WeightType::NONE, "brackets and question mark are literal");
+    weights.linearNames = {"a*b.c", "lm_head.weight"};
+    Check(weights.GetWeightType("lm_head.weight") == WeightType::LINEAR, "exact linear after rule change");
+    Check(weights.GetWeightType("lm_*.weight") == WeightType::LINEAR, "wildcard in lookup key");
+    Check(weights.GetWeightType("ab*.c") == WeightType::LINEAR, "wildcards on both sides");
+    Check(weights.GetWeightType("pre") == WeightType::NONE, "removed linear rule");
+}
+
 static void TestHy4ExpertSlices() {
     const json11::Json config = json11::Json::object{
         {"n_routed_experts", 3}, {"routed_expert_hidden_size", 256}, {"moe_intermediate_size", 192},
@@ -56,6 +81,7 @@ static void TestHy4ExpertSlices() {
     }
 }
 int main() {
+    TestWeightNameMatching();
     TestHy4ExpertSlices();
     const auto root = std::filesystem::temp_directory_path() /
         ("fastllm-weight-source-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));

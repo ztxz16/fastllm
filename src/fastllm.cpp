@@ -4238,10 +4238,45 @@ namespace fastllm {
         this->peftDict[name][key] = value;
     }
 
+    // Checkpoint tensor names are literal. Only '*' in a rule is special.
+    static bool MatchLinearWeightPattern(const std::string &name, const std::string &pattern) {
+        size_t i = 0, j = 0;
+        size_t afterStar = std::string::npos, starEnd = 0;
+        while (i < name.size()) {
+            if (j < pattern.size() && pattern[j] == '*') {
+                afterStar = ++j;
+                starEnd = i;
+            } else if (j < pattern.size() && pattern[j] == name[i]) {
+                ++i;
+                ++j;
+            } else if (afterStar != std::string::npos) {
+                // Let the most recent star consume one more character.
+                i = ++starEnd;
+                j = afterStar;
+            } else {
+                return false;
+            }
+        }
+        return pattern.find_first_not_of('*', j) == std::string::npos;
+    }
+
     WeightType WeightMap::GetWeightType(const std::string &key) {
         if (this->embeddingNames.find(key) != this->embeddingNames.end()) {
             return WeightType::EMBEDDING;
         }
+        if (linearNames.count(key)) {
+            return WeightType::LINEAR;
+        }
+        if (key.find('*') == std::string::npos) {
+            for (const auto &pattern : linearNames) {
+                if (pattern.find('*') != std::string::npos && MatchLinearWeightPattern(key, pattern)) {
+                    return WeightType::LINEAR;
+                }
+            }
+            return WeightType::NONE;
+        }
+        // A caller can also supply a pattern as its key. Preserve the
+        // original wildcard matching on both sides for those queries.
         for (auto &linearName : this->linearNames) {
             int n = key.size(), m = linearName.size();
             std::vector <std::vector <bool> > f = std::vector <std::vector <bool> > (n + 1, std::vector <bool>(m + 1, 0));
