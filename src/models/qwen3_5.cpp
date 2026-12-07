@@ -9757,6 +9757,26 @@ namespace fastllm {
 #endif
     }
 
+    long long Qwen3_5Model::DFlashWindowReserveBytes(int batch, int chunkRows) const {
+        if (dflashSlidingWindow <= 0 || batch <= 0) return 0;
+        const int prefillTokens = std::max(1, std::min(
+            chunkRows,
+            QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE));
+        const int appendTokens = std::max(prefillTokens, dflashCheckpointBlockSize);
+        const long long unit = Qwen35DFlashCacheAllocationUnit(
+            dflashSlidingWindow, dflashCheckpointBlockSize);
+        const long long capacity =
+            ((Qwen35DFlashCacheTrimThreshold(dflashSlidingWindow) +
+              appendTokens + unit - 1) / unit) * unit;
+        const long long cacheBytes = (long long)batch * capacity * dflashLayers *
+                        2 * dflashKvHeads * dflashHeadDim * sizeof(uint16_t);
+        // One append projects selected target features into all draft KV
+        // layers. Its transient buffers are shared, not multiplied by B.
+        return cacheBytes + (long long)prefillTokens * sizeof(uint16_t) *
+            ((long long)embed_dim * (2 * dflashTargetLayerIds.size() + 4) +
+             (long long)4 * dflashLayers * dflashKvHeads * dflashHeadDim);
+    }
+
     long long Qwen3_5Model::GetAutoWarmupCudaRuntimeReserveBytes(int deviceId, int batch) const {
 #ifdef USE_CUDA
         if (batch <= 0) {
@@ -9833,22 +9853,8 @@ namespace fastllm {
             // Draft attention keeps its own FP16 window on the root GPU even
             // when its linear layers use TP. These per-request caches are not
             // target paged KV and were previously absent from auto budgeting.
-            const int prefillTokens = std::max(1, std::min(
-                chunkedPrefillSize >= 0 ? chunkedPrefillSize : defaultChunkedPrefillSize,
-                QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE));
-            const int appendTokens = std::max(prefillTokens, dflashCheckpointBlockSize);
-            const long long unit = Qwen35DFlashCacheAllocationUnit(
-                dflashSlidingWindow, dflashCheckpointBlockSize);
-            const long long capacity =
-                ((Qwen35DFlashCacheTrimThreshold(dflashSlidingWindow) +
-                  appendTokens + unit - 1) / unit) * unit;
-            reserveBytes += (long long)batch * capacity * dflashLayers *
-                            2 * dflashKvHeads * dflashHeadDim * sizeof(uint16_t);
-            // One append projects selected target features into all draft KV
-            // layers. Its transient buffers are shared, not multiplied by B.
-            reserveBytes += (long long)prefillTokens * sizeof(uint16_t) *
-                ((long long)embed_dim * (2 * dflashTargetLayerIds.size() + 4) +
-                 (long long)4 * dflashLayers * dflashKvHeads * dflashHeadDim);
+            reserveBytes += DFlashWindowReserveBytes(batch,
+                chunkedPrefillSize >= 0 ? chunkedPrefillSize : defaultChunkedPrefillSize);
         }
         const int mtpDrafts = dflash ?
             std::min(DFlashDraftsPerStep(), QWEN35_MTP_PREFIX_SNAPSHOT_MAX) :
@@ -32076,6 +32082,8 @@ namespace fastllm {
             }
         };
         const int rootDevice, peerDevice, peerOffset;
+        std::mutex eagerHeadMutex;
+        Data eagerPeerLogits;
         void *stream;
         std::unordered_map<int, std::unique_ptr<PeerGraphEntry>> entries;
 
@@ -32185,6 +32193,9 @@ namespace fastllm {
         }
         FastllmCudaClearThreadError();
         FastllmCudaClearGraphError();
+        // All peer head executables replay on cache.stream. Their temporary
+        // logits can use the same addresses; inputs and outputs remain per shape.
+        FastllmCudaGraphScratchGroup scratchGroup(&cache);
         bool pool = FastllmCudaGraphPrepareCaptureDevice() && FastllmCudaGraphMemoryPoolBegin();
         bool captured = false;
         if (pool && FastllmCudaGraphBeginCapture()) {
@@ -32275,7 +32286,13 @@ namespace fastllm {
             FastllmCudaSyncCurrentThreadStream();
 
             FastllmCudaSetDevice(dev1);
-            Data peerHidden, peerLogits, peerPacked, peerScratch;
+            // Initial proposals run before the peer graph is active. Keep the
+            // warmed single-proposal shard; the root prefill arena is on dev0.
+            Data peerHidden, temporaryLogits, peerPacked, peerScratch;
+            const bool scalarProposal = rows <= dflashRuntimeBlockSize - 1 && !FastllmCudaGraphIsCapturingFast();
+            std::unique_lock<std::mutex> peerLock(dflashPeerHeadCache->eagerHeadMutex, std::defer_lock);
+            if (scalarProposal) peerLock.lock();
+            Data &peerLogits = scalarProposal ? dflashPeerHeadCache->eagerPeerLogits : temporaryLogits;
             Qwen35DFlashComputeWorkspace::PrepareTensor(peerHidden, dev1, DataType::FLOAT16, srcFp16->dims);
             FastllmCudaMemcpyBetweenDevices(dev1, peerHidden.cudaData, dev0, srcFp16->cudaData, srcFp16->GetBytes());
             FastllmCudaSetDevice(dev1);

@@ -72,6 +72,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     if (owned && usesPackedUpload != (owned->decodeUpload.device >= 0)) owned.reset();
     if (!owned) owned = std::make_shared<BatchGraph>();
     auto &g = *owned;
+    using TargetWorkspace = BatchGraph::TargetWorkspace;
     if (g.requests.size() != count) {
         g.Reset(); g.requests.clear(); g.signature.clear();
         g.convSpecOffsets.clear(); g.gdnSpecOffsets.clear(); g.qsaPackOffsets.clear(); g.qsaMaxCaps.clear();
@@ -79,6 +80,9 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         for (size_t i = 0; i < count; ++i) g.requests.emplace_back(new BatchGraph::Request);
     }
     g.device = device; g.recorder.device = device;
+    const int64_t plannedRows = servingCache ? int64_t(maxBatch) * (1LL + servingCache->verifyLookahead) : 0;
+    g.reuseLayerScratch = indirectVerify && embedTokens && !draft && hasDFlash &&
+        plannedRows > 0 && plannedRows <= INT_MAX && count * hidden.front()->dims[1] <= size_t(plannedRows);
     g.firstLayer = firstLayer; g.endLayer = endLayer;
     if (g.indirectVerify != indirectVerify) {
         g.Reset(); g.signature.clear(); g.indirectVerify = indirectVerify;
@@ -122,6 +126,47 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         }
         return qwen4::PrepareOutput(workspace, dt, {d0, d1}, device);
     };
+    // A split target can retain its first group's records until after the second
+    // launch. Such graphs keep their records private. Whole targets can reuse
+    // them once the preceding requests' asynchronous commit streams are done.
+    const bool shareRecords = g.reuseLayerScratch && servingCache->graphBatchStride == 1 &&
+        packedVerify && firstLayer == 0 && endLayer == block_cnt;
+    bool pleHistoryCurrent = true;
+    if (g.reuseLayerScratch) {
+        const int laneRows = hidden.front()->dims[1];
+        const int maxRows = int(plannedRows);
+        // This is a whole-rank indirect graph with uniform rows per lane.
+        auto &ws = frames.front()->work->requestState->batchState->targetWorkspaces[device];
+        if (!ws) ws = std::make_shared<TargetWorkspace>();
+        g.targetWorkspace = ws;
+        if (shareRecords) ws->WaitForRecords(device);
+        pleHistoryCurrent = ws->pleHistoryOwner == &g;
+        ws->pleHistoryOwner = &g;
+        const int rows = int(count) * laneRows;
+        const std::vector<int> hcDims{1, rows, hcCount * embed_dim};
+        const int vocab = weight["lm_head.weight"].dims.front();
+        if (!TargetWorkspace::Bind(g.serialLayer.afterAttention, ws->afterAttention, FLOAT32, device, maxRows, 0, hcDims) ||
+            !TargetWorkspace::Bind(g.serialLayer.residual, ws->residual, FLOAT32, device, maxRows, 0, hcDims) ||
+            !TargetWorkspace::Bind(g.logits, ws->logits, FLOAT32, device, maxRows, 0, {1, rows, vocab}) ||
+            !TargetWorkspace::Bind(g.hidden, ws->hidden, hidden.front()->dataType, device, maxRows, 0, hcDims) ||
+            !TargetWorkspace::Bind(g.serialLayer.input, ws->input, FLOAT32, device, maxRows, 0, {1, rows, embed_dim}) ||
+            !TargetWorkspace::Bind(g.serialLayer.injection, ws->injection, FLOAT32, device, maxRows, 0, {1, rows, hcCount})) return false;
+        if (packedVerify && threadTpRank <= 0 && pleLayer >= firstLayer && pleLayer < endLayer &&
+            !TargetWorkspace::Bind(g.pleEmbeddings, ws->pleEmbeddings, FLOAT32, device,
+                maxRows, 0, {1, rows, pleEmbedDim})) return false;
+        for (int layer = firstLayer; layer < endLayer; ++layer) {
+            const int next = layer + 1;
+            if (next == pleLayer || (next == endLayer && endLayer < block_cnt)) continue;
+            auto &out = g.layers[layer];
+            const bool last = next == block_cnt;
+            // DFlash reads selected hidden states after the last layer.
+            if ((last || !dflash || !dflash->Captures(next)) &&
+                !TargetWorkspace::Bind(out.readInput, last ? ws->finalRead : ws->readInput,
+                    last ? FLOAT32 : dataType, device, maxRows, 0, {1, rows, embed_dim})) return false;
+            if (!last && !TargetWorkspace::Bind(out.readInjection, ws->readInjection, FLOAT32,
+                    device, maxRows, 0, {1, rows, hcCount})) return false;
+        }
+    }
     Qwen4PageTableBatch pageTables;
     std::vector<void*> tailDestinations;
     std::vector<const void*> tailSources;
@@ -155,6 +200,11 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             executionMode == ExecutionMode::Gpu &&
             FastllmCudaFlashInferSupported();
         graph.verification.runtimeCheckpoint = capture ? capture->runtimeCheckpoint : nullptr;
+        if (shareRecords && graph.verification.runtimeCheckpoint) {
+            auto &transfer = graph.verification.runtimeCheckpoint->transfer;
+            if (!transfer) transfer = std::make_shared<Qwen4RuntimeTensorTransfer>();
+            g.targetWorkspace->readers.emplace_back(transfer);
+        }
 
         const bool deferLinear = indirectVerify && hasDFlash && capture && firstLayer == 0 && endLayer == block_cnt;
         graph.verification.usedDeferredLinearCommit = deferLinear;
@@ -162,6 +212,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         if (deferLinear && int(state.deferredLinearUpdates[state.deferredLinearSlot].size()) != block_cnt) {
             state.deferredLinearUpdates[state.deferredLinearSlot].resize(block_cnt);
         }
+        const int recordRows = shareRecords ? int(plannedRows) : int(count) * a.rows;
         const int gdnConvChannels = (num_k_heads * 2 + num_v_heads) * head_k_dim;
         for (int layer = firstLayer; layer < endLayer; ++layer) {
             auto &key = draft ? drafts[i]->state->mtpState->key : frames[i]->work->pastKeyValues[layer].first;
@@ -174,9 +225,15 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                         Data &updTarget = deferLinear
                             ? state.deferredLinearUpdates[graph.verification.usedDeferredLinearSlot][layer]
                             : graph.verification.linearUpdates[layer];
-                        if (!prepareGraphWs(graph.verification.linearConvInputs[layer], FLOAT16, {1, a.rows, gdnConvChannels}) ||
-                            !prepareGraphWs(graph.verification.linearAlphas[layer], dataType, {1, a.rows, num_v_heads}) ||
-                            !prepareGraphWs(graph.verification.linearBetas[layer], dataType, {1, a.rows, num_v_heads}) ||
+                        auto bindRecord = [&](Data &view, Data &slab, DataType type, int width) {
+                            const std::vector<int> dims{1, a.rows, width};
+                            if (!g.reuseLayerScratch) return prepareGraphWs(view, type, dims);
+                            return TargetWorkspace::Bind(view, slab, type, device, recordRows, int(i) * a.rows, dims);
+                        };
+                        auto &slabs = shareRecords ? g.targetWorkspace->records[layer] : g.layers[layer].records;
+                        if (!bindRecord(graph.verification.linearConvInputs[layer], slabs.conv, FLOAT16, gdnConvChannels) ||
+                            !bindRecord(graph.verification.linearAlphas[layer], slabs.alpha, dataType, num_v_heads) ||
+                            !bindRecord(graph.verification.linearBetas[layer], slabs.beta, dataType, num_v_heads) ||
                             !prepareGraphWs(updTarget, FLOAT32,
                                 {1, a.rows, num_v_heads, head_k_dim + head_v_dim + 1})) return false;
                     }
@@ -188,6 +245,11 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             }
             discardSig.clear();
             auto &layerSig = indirectVerify ? discardSig : signature;
+            if (g.reuseLayerScratch) {
+                auto &records = shareRecords ? g.targetWorkspace->records[layer] : g.layers[layer].records;
+                if (!TargetWorkspace::Bind(graph.verification.qsaRawKeys[layer], records.rawKeys, FLOAT32, device,
+                        recordRows, int(i) * a.rows, {a.rows, indexerHeadDim})) return false;
+            }
             if (!PrepareFullAttentionGraphStorage(layer, key, value, state, a.rows, device,
                     &graph.verification, layerSig, packedDecode ? &pageTables : nullptr)) return false;
             const bool supportedKV = (key.dataType == FLOAT16 || key.dataType == FP8_E4M3) &&
@@ -202,14 +264,24 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                 graph.verification.qsaRawKeys[layer].Resize({a.rows, indexerHeadDim});
             }
             const int capacity = Qwen4AxisCapacity(*state.indexerBlockKeyTensors[layer], 0);
-            if (!prepareGraphWs2D(graph.qsaScoreWorkspaces[layer], FLOAT32, a.rows, capacity) ||
-                !prepareGraphWs2D(graph.qsaSelectedWorkspaces[layer], INT32,
-                    a.rows, indexerBudget / indexerCompressRatio)) return false;
+            const int selected = indexerBudget / indexerCompressRatio;
+            auto &scores = graph.qsaScoreWorkspaces[layer];
+            auto &indices = graph.qsaSelectedWorkspaces[layer];
+            if (g.reuseLayerScratch && Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer])) {
+                auto &ws = *g.targetWorkspace;
+                const int start = int(i) * a.rows;
+                if (!TargetWorkspace::Bind(scores, ws.scores[capacity], FLOAT32, device,
+                        int(plannedRows), start, {a.rows, capacity}) ||
+                    !TargetWorkspace::Bind(indices, ws.selected, INT32, device,
+                        int(plannedRows), start, {a.rows, selected})) return false;
+            } else if (!prepareGraphWs2D(scores, FLOAT32, a.rows, capacity) ||
+                       !prepareGraphWs2D(indices, INT32, a.rows, selected)) return false;
             const int tail = a.previous % indexerCompressRatio;
             // Only completed blocks are copied into the host mirror after
             // replay. An incomplete tail remains in its original device
             // storage, so snapshotting it every token serves no reader.
-            if (tail && a.validRows >= indexerCompressRatio - tail) {
+            if (tail && a.validRows >= indexerCompressRatio - tail &&
+                !Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer])) {
                 auto &keys = graph.qsaTailKeySnapshots[layer], &positions = graph.qsaTailPositionSnapshots[layer];
                 prepareGraphWs(keys, FLOAT32, {indexerCompressRatio, indexerHeadDim});
                 prepareGraphWs(positions, FLOAT32, {indexerCompressRatio});
@@ -247,11 +319,17 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                         state.pleConvHistoryIndex = 0;
                     ensureHist(state.pleConvHistoryTensors[state.pleConvHistoryIndex], true);
                     ensureHist(state.pleConvHistoryTensors[1 - state.pleConvHistoryIndex], false);
-                    if (!prepareGraphWs(a.pleConvHistoryIn, FLOAT32, histDims) ||
+                    if (g.reuseLayerScratch && int64_t(maxBatch) * pleHistLen <= INT_MAX) {
+                        auto &ws = *g.targetWorkspace;
+                        if (!TargetWorkspace::Bind(a.pleConvHistoryIn, ws.pleHistoryIn, FLOAT32, device,
+                                maxBatch * pleHistLen, int(i) * pleHistLen, histDims) ||
+                            !TargetWorkspace::Bind(a.pleConvHistoryOut, ws.pleHistoryOut, FLOAT32, device,
+                                maxBatch * pleHistLen, int(i) * pleHistLen, histDims)) return false;
+                    } else if (!prepareGraphWs(a.pleConvHistoryIn, FLOAT32, histDims) ||
                         !prepareGraphWs(a.pleConvHistoryOut, FLOAT32, histDims)) return false;
 
                     const void *srcPlePtr = state.pleConvHistoryTensors[state.pleConvHistoryIndex]->cudaData;
-                    const bool pleInSync = capture == nullptr && g.pleHistoryInPlace &&
+                    const bool pleInSync = pleHistoryCurrent && capture == nullptr && g.pleHistoryInPlace &&
                         state.pleConvHistoryIndex == 0 && a.pleSyncedState == &state &&
                         a.pleSyncedTensor == srcPlePtr &&
                         a.pleSyncedTokenCount == state.processedTokens.size() &&

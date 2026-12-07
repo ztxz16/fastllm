@@ -149,8 +149,8 @@ void Qwen4ExpModel::BatchGraph::PrepareCandidates(const std::vector<ForwardState
     const size_t bytes = FastllmCudaLogitsTopKWorkspaceBytes(batch, vocab);
     const size_t candWords = size_t(batch) * 2 * FastllmCudaLogitsTopKCapacity;
     if (bytes && bytes <= size_t(INT_MAX) * 4 && candWords <= size_t(INT_MAX) &&
-        Qwen4PrepareDecodeGraphWorkspace(samplingScratch, INT32, {int((bytes + 3) / 4)}, device) &&
-        Qwen4PrepareDecodeGraphWorkspace(samplingTopK, INT32, {int(candWords)}, device)) {
+        Qwen4PrepareDecodeGraphWorkspace(sampler.scratch, INT32, {int((bytes + 3) / 4)}, device) &&
+        Qwen4PrepareDecodeGraphWorkspace(sampler.candidates, INT32, {int(candWords)}, device)) {
         candidateInvTemperatures.swap(invTemps);
     }
 }
@@ -165,8 +165,8 @@ void Qwen4ExpModel::BatchGraph::CollectCandidates() {
         rows[i] = FastllmCudaTopKRow{base + size_t(i) * vocab, candidateInvTemperatures[i]};
     }
     AssertInFastLLM(FastllmCudaLogitsTopK(rows.data(), batch, vocab,
-        static_cast<FastllmCudaTopKCandidate*>(samplingTopK.cudaData), samplingScratch.cudaData,
-        samplingScratch.GetBytes()), "Qwen graph candidate selection failed");
+        static_cast<FastllmCudaTopKCandidate*>(sampler.candidates.cudaData), sampler.scratch.cudaData,
+        sampler.scratch.GetBytes()), "Qwen graph candidate selection failed");
 }
 
 void Qwen4ExpModel::BatchGraph::SampleCandidates(const std::vector<ForwardState*> &frames) {
@@ -200,11 +200,11 @@ void Qwen4ExpModel::BatchGraph::SampleCandidates(const std::vector<ForwardState*
     std::vector<FastllmCudaTopKCandidate> fallbackHost;
     const size_t copyBytes = totalCands * sizeof(FastllmCudaTopKCandidate);
     FastllmCudaTopKCandidate *hostPtr = pinnedHost.Get(totalCands);
-    if (hostPtr && FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(hostPtr, samplingTopK.cudaData, copyBytes)) {
+    if (hostPtr && FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(hostPtr, sampler.candidates.cudaData, copyBytes)) {
         FastllmCudaSyncCurrentThreadStream();
     } else {
         fallbackHost.resize(totalCands);
-        FastllmCudaCopyFromDeviceToHost(fallbackHost.data(), samplingTopK.cudaData, copyBytes);
+        FastllmCudaCopyFromDeviceToHost(fallbackHost.data(), sampler.candidates.cudaData, copyBytes);
         hostPtr = fallbackHost.data();
     }
     std::vector<std::pair<float,int>> scores;

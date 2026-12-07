@@ -330,6 +330,20 @@ namespace fastllm {
             // can replay request-independent graphs. Host slots are stable after warmup.
             std::vector<std::shared_ptr<void>> nativeMtpVerifiers;
             size_t continuedPrefillBytes = 0;
+            // Exact graph sizes are the small remainders, multiples of the
+            // stride and the maximum batch. Any other batch needs two distinct
+            // graphs, so the first group's verification records survive both.
+            int graphBatchStride = 0;
+            bool preCapturingGraphs = false;
+            static int GraphBatchPrefix(int batch, int limit, int stride) {
+                if (stride <= 1 || batch <= stride || batch == limit) return batch;
+                return batch - batch % stride;
+            }
+            static long long GraphBatchLanes(int limit, int stride) {
+                const long long groups = limit / stride;
+                return int64_t(stride) * (stride - 1) / 2 +
+                       stride * groups * (groups + 1) / 2 + (limit % stride ? limit : 0);
+            }
             // K/V page tables and the unfinished QSA group, indexed by the
             // request's fixed recurrent slot. No new device storage on append.
             std::vector<std::shared_ptr<Data>> pageMetadata;
@@ -400,6 +414,7 @@ namespace fastllm {
             std::vector<int> valueLengths;
             std::vector<Data> linearFirst;
             std::vector<Data> linearSecond;
+            bool deferredRecurrentStorage = false;
             RequestRuntimeCheckpoint request;
 #ifdef USE_CUDA
             // Last member: outstanding copies finish before tensor destruction.
@@ -917,6 +932,8 @@ namespace fastllm {
             bool synchronize = true,
             bool captureLinearRecurrent = true,
             bool commitRecurrent = false);
+        void EnsureTargetRecurrentStorage(std::vector<std::pair<Data, Data>> &cache,
+                                          TargetRuntimeCheckpoint &checkpoint);
         void FlushDeferredLinearCommit(RequestState &state,
                                        std::vector<std::pair<Data, Data>> &pastKeyValues);
         void FinishTargetVerification(const Data &ids, const Data &positions,

@@ -3,6 +3,51 @@
 // The stage cache retains bounded shape/slot combinations across Forward calls.
 // Slot release invalidates compositions before captured storage is destroyed.
 struct Qwen4ExpModel::BatchGraph {
+    // Per-rank target batches execute serially. Verification records have
+    // additional asynchronous readers; DFlash features remain graph-owned.
+    struct Records { Data conv, alpha, beta, rawKeys; };
+    struct SamplerWorkspace { Data scratch, candidates; };
+    struct TargetWorkspace {
+        Data logits, hidden, afterAttention, residual, input, injection, readInjection;
+        Data readInput, finalRead;
+        std::map<int, Data> scores;
+        Data selected, pleHistoryIn, pleHistoryOut, pleEmbeddings;
+        SamplerWorkspace sampler;
+        const BatchGraph *pleHistoryOwner = nullptr;
+        std::map<int, Records> records;
+        std::vector<std::weak_ptr<Qwen4RuntimeTensorTransfer>> readers;
+        void WaitForRecords(int device) {
+            for (auto &reader : readers) {
+                if (auto transfer = reader.lock()) {
+                    const auto it = transfer->devices.find(device);
+                    if (it != transfer->devices.end()) {
+                        it->second->RecordLaunchedUpdates();
+                        FastllmCudaCurrentThreadStreamWaitEvent(it->second->done);
+                    }
+                }
+            }
+            readers.clear();
+        }
+
+        static bool Bind(Data &view, Data &owner, DataType dtype, int device,
+                         int maxRows, int start, const std::vector<int> &dims) {
+            const int width = dims.back(), rows = dims[dims.size() - 2];
+            if (width <= 0 || rows <= 0 || start < 0 || rows > maxRows - start) return false;
+            if (!owner.cudaData && !qwen4::PrepareOutput(owner, dtype, {maxRows, width}, device)) return false;
+            // Never grow or move storage referenced by an existing graph.
+            if (owner.dims[0] != maxRows || owner.dims[1] != width || owner.dataType != dtype) return false;
+            auto *ptr = static_cast<uint8_t *>(owner.cudaData) + size_t(start) * width * owner.unitSize;
+            if (view.cudaDataBorrowed && view.cudaData == ptr && view.dims == dims) return true;
+            view.FreeSpace();
+            Qwen4BorrowCudaStorage(view, owner);
+            view.cudaData = ptr;
+            view.Resize(dims);
+            view.expansionSize = view.Count(0);
+            view.expansionBytes = view.GetBytes();
+            return true;
+        }
+    };
+    std::shared_ptr<TargetWorkspace> targetWorkspace;
     struct Request {
         DecodeCudaGraphState attention;
         Data ple;
@@ -17,14 +62,24 @@ struct Qwen4ExpModel::BatchGraph {
     struct Layer {
         Data input, injection, output, afterAttention, residual, readInput, readInjection, pagedQsaMeta;
         Data dflashBoundaryInput;
+        // Verification records survive target execution. One slab per output and
+        // layer keeps lane addresses stable without separate allocations per lane.
+        Records records;
         MoEPrepared moe;
     };
     int device = -1, firstLayer = 0, endLayer = 0;
     std::vector<uint64_t> signature;
     std::vector<std::unique_ptr<Request>> requests;
     std::map<int, Layer> layers;
+    // A whole indirect target graph consumes these before the following
+    // layer. Keep readInput (DFlash features) and recurrent state per layer.
+    Layer serialLayer;
+    Layer &LayerScratch(int layer) { return reuseLayerScratch ? serialLayer : layers[layer]; }
     Data hidden, logits, finalHidden, embeddings, pleEmbeddings;
-    Data samplingScratch, samplingTopK;
+    SamplerWorkspace sampler;
+    // TP top-k is submitted after graph execution. Candidate readback finishes
+    // before the next batch, so its scratch and output may span all shapes.
+    SamplerWorkspace &Sampling() { return targetWorkspace ? targetWorkspace->sampler : sampler; }
     PinnedInputStaging pleUpload, decodeUpload, tokenUpload, pleHistoryUpload;
     bool usePinnedPle = false;
     bool capturedPinnedPle = false;
@@ -164,6 +219,7 @@ struct Qwen4ExpModel::BatchGraph {
     void PrepareCandidates(const std::vector<ForwardState*> &frames, int vocab);
     void CollectCandidates();
     void SampleCandidates(const std::vector<ForwardState*> &frames);
+    bool reuseLayerScratch = false;
     MtpDraftCudaGraphState recorder;
     HybridMoeGraph complete;
     void *residentExec = nullptr; // Borrowed from recorder until Reset().
@@ -183,6 +239,8 @@ struct Qwen4ExpModel::BatchGraph {
     Qwen4ExpModel *tpModel = nullptr;
     ~BatchGraph() { Reset(); }
     void Reset() {
+        if (targetWorkspace && targetWorkspace->pleHistoryOwner == this)
+            targetWorkspace->pleHistoryOwner = nullptr;
         for (auto &w : activeTransfers) {
             if (auto t = w.lock()) t->Synchronize();
         }
@@ -203,7 +261,10 @@ struct Qwen4ExpModel::BatchGraph {
     void Begin(int warmups = 1) { children.clear(); ready = true; minWarmups = std::max(1, warmups); }
     template<class F> void Dense(int key, F &&body) {
         auto &segment = recorder.segments[key];
-        recorder.RunPrefix(segment, body, true, tpModel, minWarmups);
+        // Rank zero pins scratch on behalf of all TP participants.
+        const void *family = tpModel && tpModel->threadTpOwner
+            ? static_cast<const void *>(tpModel->threadTpOwner) : targetWorkspace.get();
+        recorder.RunPrefix(segment, body, true, tpModel, minWarmups, reuseLayerScratch ? family : nullptr);
         ready &= segment.captured;
         if (segment.captured) children.push_back(segment.graph);
     }

@@ -41,6 +41,34 @@ namespace fastllm {
         using Qwen3_5Model::ReserveDFlashProposalSlots;
 #endif
         int Lookahead() const { return dflashRuntimeBlockSize - 1; }
+        using Qwen3_5Model::DFlashWindowReserveBytes;
+        long long DraftGraphBytes(int device, bool root, long long vocab, int maxBatch, bool largestFirst) const {
+            // Qwen4 runs the draft on the root, with an optional peer vocabulary
+            // shard. Use the loaded shard width, including alignment padding.
+            long long localVocab = root ? vocab : 0;
+            const auto shard = dflashDraftLmHeads.find(device);
+            if (HasTp2DraftHeads() && shard != dflashDraftLmHeads.end() && shard->second.dims.size() == 2)
+                localVocab = shard->second.dims.front();
+            const long long graphLanes = int64_t(maxBatch) * (maxBatch + 1LL) / 2;
+            long long scratchLanes = graphLanes;
+            if (largestFirst) {
+                // The serial proposal and peer-head graphs each share scratch.
+                // The CUDA pool can reuse a block up to twice the requested
+                // size. Allow a workset per size class and a separate scalar path.
+                scratchLanes = maxBatch > 1 ? 1 : 0;
+                for (int lanes = maxBatch; lanes > 0; lanes /= 2) scratchLanes += lanes;
+            }
+            const long long headRows = Lookahead();
+            long long bytes = scratchLanes * headRows * localVocab * (sizeof(float) + sizeof(uint16_t));
+            if (root) {
+                const long long qkv = int64_t(dflashHeads + 2 * dflashKvHeads) * dflashHeadDim;
+                const long long layerElements = 6LL * embed_dim + 2 * qkv + 3LL * dflashIntermediateSize;
+                bytes += scratchLanes * dflashCheckpointBlockSize * dflashLayers * layerElements * sizeof(uint16_t);
+                // Each batch owns the transition scores read by its selector.
+                bytes += graphLanes * headRows * dflashSelectorTopK * dflashSelectorTopK * sizeof(float);
+            }
+            return bytes;
+        }
         int SelectorTopK() const { return dflashSelectorTopK; }
         size_t PrefillFeatureBytes(int rows, DataType activation) const {
             return dflashTargetLayerIds.size() * GetDataBytes(activation, rows, embed_dim);

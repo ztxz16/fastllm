@@ -173,6 +173,7 @@ namespace fastllm {
         static const std::string visual_prefix;
 
     protected:
+        long long DFlashWindowReserveBytes(int batch, int chunkRows) const;
         bool IsThreadTensorParallelEnabled() const;
 
         using RankCaches = std::vector<std::vector<std::pair<Data*, Data*>>>;

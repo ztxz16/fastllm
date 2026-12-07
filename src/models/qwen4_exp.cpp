@@ -1471,7 +1471,8 @@ namespace fastllm {
         }
 
         template <class Compute>
-        void RunPrefix(Segment &segment, Compute &&compute, bool allowCapture, Qwen4ExpModel *tpModel = nullptr, int minWarmups = 1) {
+        void RunPrefix(Segment &segment, Compute &&compute, bool allowCapture, Qwen4ExpModel *tpModel = nullptr,
+                       int minWarmups = 1, const void *serialWorkspace = nullptr) {
 #ifdef USE_CUDA
             auto agree = [&](bool value) { return tpModel ? tpModel->ThreadTpAllTrue(value) : value; };
             if (segment.captured) {
@@ -1502,7 +1503,7 @@ namespace fastllm {
             }
             // These dense children are chained by the complete graph. The
             // separate native MoE factory stays outside this scratch group.
-            FastllmCudaGraphScratchGroup scratchGroup(this);
+            FastllmCudaGraphScratchGroup scratchGroup(serialWorkspace ? serialWorkspace : this);
             void *graph = nullptr, *exec = nullptr;
             bool pool = false;
             const bool parallel = !segment.parallelRegionsUnavailable;
@@ -5100,22 +5101,23 @@ namespace fastllm {
             int committedInputs = 0;
             int linearUpdateMode = 0;
 
-            void Synchronize() {
-                if (!pending && !linearUpdatesLaunched) return;
-                Qwen4CudaDeviceGuard guard({id});
+            void RecordLaunchedUpdates() {
                 if (linearUpdatesLaunched) {
                     FastllmCudaEventRecord(done, stream);
                     linearUpdatesLaunched = false;
+                    pending = true;
                 }
+            }
+            void Synchronize() {
+                if (!pending && !linearUpdatesLaunched) return;
+                Qwen4CudaDeviceGuard guard({id});
+                RecordLaunchedUpdates();
                 FastllmCudaEventSynchronize(done);
                 pending = false;
             }
             ~Device() {
                 Qwen4CudaDeviceGuard guard({id});
-                if (linearUpdatesLaunched) {
-                    FastllmCudaEventRecord(done, stream);
-                    linearUpdatesLaunched = false;
-                }
+                RecordLaunchedUpdates();
                 FastllmCudaEventSynchronize(done);
                 pending = false;
                 FastllmCudaEventDestroy(ready);
@@ -5134,10 +5136,7 @@ namespace fastllm {
                 auto &d = *item.second;
                 if (!d.pending && !d.linearUpdatesLaunched) continue;
                 Qwen4CudaDeviceGuard guard({d.id});
-                if (d.linearUpdatesLaunched) {
-                    FastllmCudaEventRecord(d.done, d.stream);
-                    d.linearUpdatesLaunched = false;
-                }
+                d.RecordLaunchedUpdates();
                 FastllmCudaCurrentThreadStreamWaitEvent(d.done);
                 d.pending = false;
             }
@@ -5207,9 +5206,7 @@ namespace fastllm {
                 auto &d = *item.second;
                 if (d.linearUpdatesLaunched) {
                     Qwen4CudaDeviceGuard guard({d.id});
-                    FastllmCudaEventRecord(d.done, d.stream);
-                    d.linearUpdatesLaunched = false;
-                    d.pending = true;
+                    d.RecordLaunchedUpdates();
                 }
             }
         }
@@ -5702,6 +5699,19 @@ namespace fastllm {
         copies.Copy(synchronize);
     }
 
+    void Qwen4ExpModel::EnsureTargetRecurrentStorage(std::vector<std::pair<Data, Data>> &cache,
+                                                     TargetRuntimeCheckpoint &checkpoint) {
+        if (!checkpoint.deferredRecurrentStorage) return;
+        // The indirect GDN verifier records rank-one updates and preserves the
+        // live recurrent matrix. A verifier that writes its candidate matrix
+        // out of place needs a separate destination before its first launch.
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            if (IsLinearAttentionLayer(layer))
+                Qwen4CopyLinearState(cache[layer].second, checkpoint.linearSecond[layer]);
+        }
+        checkpoint.deferredRecurrentStorage = false;
+    }
+
     void Qwen4ExpModel::CaptureTargetRuntimeCheckpoint(
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             RequestState &state,
@@ -5721,6 +5731,7 @@ namespace fastllm {
             FlushDeferredLinearCommit(state, pastKeyValues);
         }
 #endif
+        if (captureLinearRecurrent) checkpoint.deferredRecurrentStorage = false;
         checkpoint.keyLengths.assign(this->block_cnt, 0);
         checkpoint.valueLengths.assign(this->block_cnt, 0);
         checkpoint.linearFirst.resize(this->block_cnt);
@@ -6412,13 +6423,13 @@ namespace fastllm {
             second.isLinearAttention = true;
             first.isLinearAttentionTransposed =
                 checkpoint.linearFirst[layer].isLinearAttentionTransposed;
-            second.isLinearAttentionTransposed =
-                checkpoint.linearSecond[layer].isLinearAttentionTransposed;
             first.cacheUid = checkpoint.linearFirst[layer].cacheUid;
-            second.cacheUid = checkpoint.linearSecond[layer].cacheUid;
             first.expansionDims = first.dims;
-            second.expansionDims =
-                checkpoint.linearSecond[layer].expansionDims;
+            if (!checkpoint.deferredRecurrentStorage) {
+                second.isLinearAttentionTransposed = checkpoint.linearSecond[layer].isLinearAttentionTransposed;
+                second.cacheUid = checkpoint.linearSecond[layer].cacheUid;
+                second.expansionDims = checkpoint.linearSecond[layer].expansionDims;
+            }
         }
 
         // Candidate-completed blocks may contain rejected rows. Each pinned
@@ -8138,7 +8149,7 @@ namespace fastllm {
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength) const {
         if (kvMemConfig.enabled || (state.hasMultimodalInput && state.prefixImages.empty()) || autoWarmupRunning.load() ||
-            !Qwen4PrefixCacheEnabled() ||
+            (servingCache && servingCache->preCapturingGraphs) || !Qwen4PrefixCacheEnabled() ||
             (int)pastKeyValues.size() < this->block_cnt) {
             return false;
         }
@@ -9932,6 +9943,10 @@ namespace fastllm {
         } else {
             CaptureTargetRuntimeCheckpoint(
                 pastKeyValues, *requestState, mtp.targetCheckpoint);
+        }
+        if (mtp.targetCheckpoint.deferredRecurrentStorage) {
+            FlushDeferredLinearCommit(*requestState, pastKeyValues);
+            EnsureTargetRecurrentStorage(pastKeyValues, mtp.targetCheckpoint);
         }
         Data candidateMask;
         Data targetHidden;
@@ -11757,10 +11772,18 @@ namespace fastllm {
 
         constexpr int maxPrecap = 16;
         constexpr size_t minFreeBytes = 4ULL << 30;
-        const int maxBs = std::min({std::max(1, maxBatch), maxPrecap, qwen4::BatchQsaPackCapacity()});
+        const int limit = std::min(std::max(1, maxBatch), qwen4::BatchQsaPackCapacity());
+        int maxBs = std::min(limit, maxPrecap);
         const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : nativeDrafts;
         const int verifyRows = drafts + 1;
         if (maxBs < 1 || verifyRows > 8) return;
+        const auto &cache = isTp ? threadTpState->ranks.front()->servingCache : servingCache;
+        const int stride = hasDraft ? cache->graphBatchStride : 0;
+        if (stride) maxBs = limit;
+        std::vector<int> warmBatches;
+        for (int bs = 1; bs <= maxBs; ++bs) {
+            if (ServingCache::GraphBatchPrefix(bs, maxBs, stride) == bs) warmBatches.push_back(bs);
+        }
         if (hasDraft) {
             const int device = isTp ? threadTpState->devices.front() : servingCache->layers.front().first->dataDeviceIds.front();
             Qwen4CudaDeviceGuard guard({device});
@@ -11783,7 +11806,15 @@ namespace fastllm {
         } clearWarmup(autoWarmupRunning);
 
         std::vector<std::vector<std::pair<Data, Data>>> caches(maxBs);
+        auto setPreCapturing = [&](bool active) {
+            if (isTp) {
+                for (auto &rank : threadTpState->ranks) rank->servingCache->preCapturingGraphs = active;
+            } else {
+                servingCache->preCapturingGraphs = active;
+            }
+        };
         auto cleanupAll = [&]() {
+            setPreCapturing(false);
             if (threadTpState) {
                 threadTpState->RunRanks([](int) { ForceDeviceSync(); });
             } else {
@@ -11795,6 +11826,7 @@ namespace fastllm {
             std::function<void()> fn;
             ~CleanupGuard() { if (fn) fn(); }
         } guard{cleanupAll};
+        setPreCapturing(true);
 
         const int promptLen = 16;
         const int vocab = std::max(16, Qwen4DictInt(weight.dicts, "vocab_size", 1024));
@@ -11874,7 +11906,9 @@ namespace fastllm {
             };
 
             int capturedCount = 0;
-            for (int bs = 1; bs <= maxBs; ++bs) {
+            // Smaller serial replays can use scratch pinned at the largest shape.
+            if (stride) std::reverse(warmBatches.begin(), warmBatches.end());
+            for (int bs : warmBatches) {
                 if (!hasFreeHeadroom()) break;
                 int realRounds = 0;
                 while (realRounds < 2 || (!allRanksCaptured(bs) && realRounds < 4)) {
@@ -11909,8 +11943,12 @@ namespace fastllm {
                 std::chrono::steady_clock::now() - t0).count();
             const char *graphName = hasDraft ? "DFlash2 verify+draft" : "decode";
             if (nativeDrafts) graphName = isTp ? "MTP verify" : "MTP verify+draft";
+            if (stride > 1) {
+                std::printf("[Fastllm] Qwen4 target graph batch stride: %d (intermediate batches use two target calls).\n",
+                            stride);
+            }
             std::printf("[Fastllm] Qwen4 pre-captured %s graphs: %d/%d (bs=1..%d, rows=%d) in %.2fs.\n",
-                        graphName, capturedCount, maxBs, maxBs, verifyRows, secs);
+                        graphName, capturedCount, int(warmBatches.size()), maxBs, verifyRows, secs);
             std::fflush(stdout);
         } catch (const std::exception &e) {
             std::fprintf(stderr, "[Fastllm] Qwen4 serving graph pre-capture skipped: %s\n", e.what());
@@ -11962,6 +12000,8 @@ namespace fastllm {
         };
         struct DeviceBudget {
             long long kv = 0, fixed = 0, additional = 0, continuedPrefill = 0;
+            long long privateGraphRow = 0, sharedGraphRow = 0;
+            long long linearRecordRow = 0, linearUpdateRow = 0;
         };
         const int ratio = std::max(1, indexerCompressRatio);
         const int fullPageLen = std::max(1, GetPageLen());
@@ -12018,10 +12058,12 @@ namespace fastllm {
         const bool hasMtp = std::any_of(shapes.begin(), shapes.end(), [&](const auto &layers) {
             return layers.size() > (size_t)block_cnt;
         });
-        const int lookahead = dflash ? dflash->Lookahead()
-            : (threadTpState && threadTpState->hasDFlash ? threadTpState->dflashLookahead
-               : (threadTpOwner && threadTpOwner->hasDFlash ? threadTpOwner->dflashLookahead
-                  : (hasMtp ? Qwen4MtpDraftsPerStep() : 0)));
+        // TP binds the draft weights and peer vocabulary shards on rank zero.
+        // The parent may still own a configuration-only draft instance.
+        const auto *servingDraft = targets.front().first->dflash.get();
+        const int lookahead = servingDraft ? servingDraft->Lookahead()
+            : (threadTpOwner && threadTpOwner->hasDFlash ? threadTpOwner->dflashLookahead
+               : (hasMtp ? Qwen4MtpDraftsPerStep() : 0));
         const int linearSlots = std::max(1, maxBatch);
         long long totalBytesPerToken = 0, totalFixedBytes = 0;
         for (auto &item : budgets) {
@@ -12062,6 +12104,16 @@ namespace fastllm {
                 budget.continuedPrefill += root.dflash->PrefillFeatureBytes(chunkRows, dataType);
             }
         }
+        // Pipeline stages on different devices do not share a whole target graph.
+        const bool wholeRank = std::all_of(shapes.begin(), shapes.end(), [](const auto &layers) {
+            const int device = layers.front().first.device;
+            return std::all_of(layers.begin(), layers.end(), [device](const auto &layer) {
+                return layer.first.device == device && layer.second.device == device;
+            });
+        });
+        const bool reserveVerify = servingDraft && wholeRank && lookahead > 0 && lookahead < 8 && pagedIndex &&
+            executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && !kvMemConfig.enabled &&
+            GetFastllmEnv().cudaGraph && GetCudaEmbedding() && Qwen4CudaOnlyDeviceMap(deviceMap);
         const auto prefillRows = std::max(int64_t(lookahead) + 1, int64_t(chunkRows) + (hasMtp ? 1 : 0));
         // Graphs and request-local caches must die before measuring capacity.
         // Retain the warmed allocator workspaces, as paged AutoWarmup does.
@@ -12111,11 +12163,68 @@ namespace fastllm {
         ClearWarmupCache(warmupCache);
         const auto freeBytes = FastllmCudaGetFreeSizes();
         const auto deviceBytes = FastllmCudaGetTotalSizes();
+        // Charge the retained verifier outputs separately from shared QSA and
+        // peak live-request state. Cap retained graph rows on smaller devices;
+        // all TP ranks must make the same graph eviction decisions.
+        const long long verifyRows = (int64_t(lookahead) + 1) * linearSlots;
+        int linearLayers = 0;
+        for (int layer = 0; layer < block_cnt; ++layer) linearLayers += IsLinearAttentionLayer(layer);
+        for (const auto &entry : budgets) {
+            if (entry.first < 0 || size_t(entry.first) >= freeBytes.size() ||
+                size_t(entry.first) >= deviceBytes.size()) return;
+        }
+        long long retainedRows = 0;
+        int graphStride = 0;
+        if (reserveVerify) {
+            const long long allBatches = int64_t(linearSlots) * (linearSlots + 1LL) / 2;
+            // Verification and ordinary decode have separate shapes. Use the
+            // same set on every TP rank, including the memory-limiting rank.
+            long long laneLimit = allBatches;
+            for (size_t rank = 0; rank < targets.size(); ++rank) {
+                const auto &model = *targets[rank].first;
+                const int dev = shapes[rank].front().first.device;
+                const auto head = model.weight.weight.find("lm_head.weight");
+                const long long vocab = head != model.weight.weight.end() && head->second.dims.size() == 2
+                    ? head->second.dims.front() : Qwen4DictInt(weight.dicts, "vocab_size", 0);
+                const long long channels = (2LL * model.num_k_heads + model.num_v_heads) * model.head_k_dim;
+                auto &budget = budgets.at(dev);
+                budget.linearRecordRow = linearLayers * (2 * channels + 4LL * model.num_v_heads);
+                budget.linearUpdateRow = 1LL * linearLayers * model.num_v_heads *
+                    (model.head_k_dim + model.head_v_dim + 1) * sizeof(float);
+                // The last layer and the PLE/DFlash boundaries retain their HC
+                // input. Other layer reads, logits and residuals reuse peak-sized storage.
+                int sharedReads = 0;
+                for (int next = 1; next < block_cnt; ++next)
+                    if (next != pleLayer && !servingDraft->Captures(next)) ++sharedReads;
+                budget.sharedGraphRow = 12LL * embed_dim * hcCount + 6LL * vocab + 4LL * embed_dim +
+                    4LL * model.num_attention_heads * (indexerBudget + ratio - 1) + 2LL * sharedReads * embed_dim;
+                budget.privateGraphRow = budget.linearRecordRow + 4LL * block_cnt * hcCount +
+                    (2LL * (block_cnt - sharedReads) + 8) * embed_dim;
+                const long long optionalBytes = deviceBytes.at(dev) * (1.0 - GetGpuMemRatio());
+                const long long qsaRowBytes = ((std::min<long long>(capacity, max_positions) +
+                    lookahead + ratio - 1) / ratio + indexerBudget / ratio) * sizeof(float);
+                const long long privateBudget = std::max(0LL, optionalBytes - verifyRows * (budget.sharedGraphRow + qsaRowBytes));
+                laneLimit = std::min(laneLimit, privateBudget / budget.privateGraphRow / (lookahead + 2));
+            }
+            graphStride = 1;
+            if (autoCapacity && allBatches > laneLimit) {
+                // Minimize resident rows, favoring power-of-two batches that
+                // are common in serving. Include the configured limit exactly.
+                for (int step = 2; step <= linearSlots; ) {
+                    if (ServingCache::GraphBatchLanes(linearSlots, step) <
+                        ServingCache::GraphBatchLanes(linearSlots, graphStride)) graphStride = step;
+                    if (step > linearSlots / 2) break;
+                    step *= 2;
+                }
+            }
+            retainedRows = ServingCache::GraphBatchLanes(linearSlots, graphStride) * (lookahead + 2LL);
+        }
+        const bool shareDraftScratch = autoCapacity && graphStride == 1 &&
+            linearSlots <= qwen4::BatchQsaPackCapacity() &&
+            (targets.size() == 1 || servingDraft->HasTp2DraftHeads());
         for (auto &item : budgets) {
             const int device = item.first;
             auto &budget = item.second;
-            if (device < 0 || device >= (int)freeBytes.size() ||
-                device >= (int)deviceBytes.size()) return;
             // Match paged AutoWarmup: measured free memory already includes
             // weights, expert caches and warmed runtime workspaces. Charge
             // fixed states and delayed token-growing caches independently.
@@ -12128,8 +12237,34 @@ namespace fastllm {
                 const int context = static_cast<int>(std::min<long long>(poolTokens, max_positions));
                 return budget.kv > 0 ? qwen4::QsaPrefillWorkspaceBound(prefillRows, context, indexerBudget, ratio) : 0;
             };
+            auto sharedQsaBytes = [&](long long tokens) -> long long {
+                if (!reserveVerify) return 0;
+                const long long context = std::min<int64_t>(tokens + speculativeSlots, int64_t(max_positions) + lookahead);
+                return verifyRows * ((context + ratio - 1) / ratio + indexerBudget / ratio) * sizeof(float);
+            };
+            long long graphBytes = reserveVerify
+                ? retainedRows * budget.privateGraphRow + verifyRows * budget.sharedGraphRow : 0;
+            if (reserveVerify) {
+                // Rollback state and both deferred update slots can be live
+                // together. They are owned by requests, independent of graphs.
+                graphBytes += budget.fixed + 2 * verifyRows * budget.linearUpdateRow;
+                const bool rootRank = device == shapes.front().front().first.device;
+                const long long vocab = Qwen4DictInt(weight.dicts, "vocab_size", 0);
+                graphBytes += servingDraft->DraftGraphBytes(device, rootRank, vocab, linearSlots, shareDraftScratch);
+                if (graphStride == 1 && autoCapacity) {
+                    // Only one complete target is live. Convolution/alpha/beta
+                    // records wait for previous rollback readers before reuse.
+                    graphBytes -= (retainedRows - verifyRows) * budget.linearRecordRow;
+                }
+                // HC prefill keeps wide FP32 residuals. Short-chunk graph warmup
+                // and continuation requests can use different allocator blocks.
+                graphBytes += std::min<long long>(max_positions, std::max(0, chunkRows)) *
+                              hcCount * embed_dim * 4 * sizeof(float);
+            }
+            if (servingDraft && device == shapes.front().front().first.device && !hybridKvMem)
+                graphBytes += servingDraft->DFlashWindowReserveBytes(linearSlots, chunkRows);
             auto spareAfterKV = [&](long long tokens) {
-                return rawAvailable - budget.fixed - tokens * growingBytes -
+                return rawAvailable - budget.fixed - tokens * growingBytes - graphBytes - sharedQsaBytes(tokens) -
                        std::max(runtimeHeadroom, qsaWorkspace(tokens));
             };
             // Check KV and scratch at the same candidate capacity. A short
@@ -12147,6 +12282,9 @@ namespace fastllm {
             }
             budget.continuedPrefill = capacity > chunkRows
                 ? std::clamp(spareAfterKV(capacity), 0LL, budget.continuedPrefill) : 0;
+            if (reserveVerify)
+                std::printf("[Fastllm] Qwen4 GPU %d DFlash serving reserve: %.2f MiB, shared target QSA: %.2f MiB, retained graph rows: %lld.\n",
+                    device, graphBytes / 1048576.0, sharedQsaBytes(capacity) / 1048576.0, retainedRows);
             const long long qsaScratch = qsaWorkspace(capacity);
             std::printf("[Fastllm] Qwen4-Exp startup GPU %d: free=%.2f MiB, reserved=%.2f MiB, runtimeHeadroom=%.2f MiB, fixedCache=%.2f MiB, KV=%lld bytes/token, additionalCache=%lld bytes/token, QSA prefill bound=%.2f MiB.\n",
                 device, freeBytes[device] / 1048576.0, configuredReserve / 1048576.0,
@@ -12163,6 +12301,7 @@ namespace fastllm {
             reserved->continuedPrefillBytes = capacity > chunkRows ? budgets[device].continuedPrefill : 0;
             reserved->qsaHostMirrors = std::move(hostMirrors[rank]);
             reserved->verifyLookahead = lookahead;
+            if (autoCapacity) reserved->graphBatchStride = graphStride;
             reserved->layers.resize(block_cnt);
             reserved->pageMetadata.resize(shapes[rank].size());
             reserved->prefixTails.resize(shapes[rank].size());

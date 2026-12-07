@@ -53,10 +53,11 @@ struct Qwen4ExpModel::RequestBatchState {
     static Key IndirectKey(size_t batch, int rowsPerRequest) {
         return {kIndirectKeyTag, uint64_t(batch), uint64_t(rowsPerRequest)};
     }
+    std::map<int, std::shared_ptr<BatchGraph::TargetWorkspace>> targetWorkspaces;
     std::map<int, std::map<Key, Entry>> graphs;
     std::map<int, size_t> peakRows;
     uint64_t clock = 0;
-    std::shared_ptr<BatchGraph> &Select(int phase, const Key &key, int capacity) {
+    std::shared_ptr<BatchGraph> &Select(int phase, const Key &key, int capacity, const ServingCache *cache = nullptr) {
         auto &variants = graphs[phase];
         const bool isIndirect = key.size() == 3 && key[0] == kIndirectKeyTag;
         size_t rows = 0;
@@ -71,9 +72,13 @@ struct Qwen4ExpModel::RequestBatchState {
             // reused across all waves and tail shrinks without recapture.
             const size_t maxEntries = std::max<size_t>(64, size_t(std::max(1, capacity)) * 2);
             if (!variants.count(key)) {
-                while (!variants.empty() && variants.size() >= maxEntries) {
+                while (variants.size() >= maxEntries) {
                     auto oldest = variants.end();
                     for (auto it = variants.begin(); it != variants.end(); ++it) {
+                        const auto &k = it->first;
+                        if (cache && cache->graphBatchStride && k.size() == 3 && k[0] == kIndirectKeyTag &&
+                            (k[2] == 1 || k[2] == uint64_t(cache->verifyLookahead + 1)) &&
+                            ServingCache::GraphBatchPrefix(int(k[1]), capacity, cache->graphBatchStride) == int(k[1])) continue;
                         if (oldest == variants.end() || it->second.used < oldest->second.used) oldest = it;
                     }
                     if (oldest == variants.end()) break;
@@ -210,10 +215,11 @@ void Qwen4ExpModel::SampleIndependentTpBatch(BatchGraph &graph,
     const size_t scratch = FastllmCudaLogitsTopKWorkspaceBytes(rows, width);
     const size_t count = size_t(rows) * capacity;
     const int device = tp.devices[threadTpRank];
+    auto &sampling = graph.Sampling();
     bool ready = logits.dims == std::vector<int>({1, rows, width}) && width >= capacity &&
         scratch && (scratch+3)/4 <= INT_MAX && count <= INT_MAX/2 &&
-        Qwen4PrepareDecodeGraphWorkspace(graph.samplingScratch, INT32, {int((scratch+3)/4)}, device) &&
-        Qwen4PrepareDecodeGraphWorkspace(graph.samplingTopK, INT32, {int(count*2)}, device);
+        Qwen4PrepareDecodeGraphWorkspace(sampling.scratch, INT32, {int((scratch+3)/4)}, device) &&
+        Qwen4PrepareDecodeGraphWorkspace(sampling.candidates, INT32, {int(count*2)}, device);
     if (!ThreadTpAllTrue(ready)) return;
 
     // Minimum output lengths and request-specific stop tokens apply before
@@ -246,9 +252,9 @@ void Qwen4ExpModel::SampleIndependentTpBatch(BatchGraph &graph,
         ids = std::move(following);
     }
 
-    auto *selected = static_cast<FastllmCudaTopKCandidate*>(graph.samplingTopK.cudaData);
+    auto *selected = static_cast<FastllmCudaTopKCandidate*>(sampling.candidates.cudaData);
     ready = FastllmCudaLogitsTopK(inputs.data(), rows, width, selected,
-        graph.samplingScratch.cudaData, scratch);
+        sampling.scratch.cudaData, scratch);
     auto &shard = tp.topCandidates[threadTpRank];
     if (ready) {
         std::vector<FastllmCudaTopKCandidate> host(count);
@@ -698,7 +704,17 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
 #ifdef USE_CUDA
         const bool stageIndirectVerify = useIndirectVerifyGraph && firstLayer == 0 && endLayer == block_cnt;
-        auto &ownedGraph = frames.front()->work->requestState->batchState->Select(-1 - firstLayer, graphKey, maxBatch);
+        auto materializeRecurrent = [&](ForwardWorkspace &f) {
+            auto *checkpoint = f.verificationCapture ? f.verificationCapture->runtimeCheckpoint : nullptr;
+            if (checkpoint && checkpoint->deferredRecurrentStorage) {
+                FlushDeferredLinearCommit(*f.requestState, f.pastKeyValues);
+                EnsureTargetRecurrentStorage(f.pastKeyValues, *checkpoint);
+            }
+        };
+        if (!stageIndirectVerify)
+            for (auto *frame : frames) materializeRecurrent(*frame->work);
+        auto &ownedGraph = frames.front()->work->requestState->batchState->Select(
+            -1 - firstLayer, graphKey, maxBatch, servingCache.get());
         BatchGraph *graph = PrepareBatchGraph(ownedGraph, frames, {}, initial, firstLayer, endLayer, stageInput,
                 decodeEmbedding.weight != nullptr, stageIndirectVerify)
             ? ownedGraph.get() : nullptr;
@@ -710,6 +726,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             auto &f = *frames[i]->work;
             const bool graphWillConsumeDeferred = graph && graph->indirectVerify && !independentDecode &&
                 i < graph->requests.size() && graph->requests[i]->attention.verification.usedDeferredLinearCommit;
+            if (!graphWillConsumeDeferred) materializeRecurrent(f);
             if (!graphWillConsumeDeferred && f.requestState && f.requestState->deferredLinearCommitted > 0) {
                 FlushDeferredLinearCommit(*f.requestState, f.pastKeyValues);
             }
@@ -1076,11 +1093,12 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         ApplyDeviceMap(deviceMap, layer + 1, block_cnt);
         Data localInput, localInjection, localOutput;
 #ifdef USE_CUDA
-        auto &residual = graph ? (layer > firstLayer ? graph->layers[layer-1].residual : graph->hidden) : hidden[current];
-        auto &next = graph ? graph->layers[layer].afterAttention : hidden[1-current];
-        auto &mlpInput = graph ? graph->layers[layer].input : localInput;
-        auto &mlpInjection = graph ? graph->layers[layer].injection : localInjection;
-        auto &mlpOutput = graph ? graph->layers[layer].output : localOutput;
+        auto *scratch = graph ? &graph->LayerScratch(layer) : nullptr;
+        auto &residual = graph ? (layer > firstLayer ? graph->LayerScratch(layer-1).residual : graph->hidden) : hidden[current];
+        auto &next = scratch ? scratch->afterAttention : hidden[1-current];
+        auto &mlpInput = scratch ? scratch->input : localInput;
+        auto &mlpInjection = scratch ? scratch->injection : localInjection;
+        auto &mlpOutput = scratch ? scratch->output : localOutput;
 #else
         auto &residual = hidden[current]; auto &next = hidden[1-current];
         auto &mlpInput = localInput; auto &mlpInjection = localInjection; auto &mlpOutput = localOutput;
@@ -1258,7 +1276,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
         HyperRead(residual,mlp,mlpInput,&mlpInjection,&attentionOutput,&injection,&next);
 #ifdef USE_CUDA
-        if (graph) graph->Route(*this, targetMoePlans[layer], graph->layers[layer]);
+        if (graph) graph->Route(*this, targetMoePlans[layer], *scratch);
 #endif
         };
 #ifdef USE_CUDA
@@ -1276,7 +1294,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #ifdef USE_CUDA
         if (graph && flatWholeGraph) {
             RunMoE(targetMoePlans[layer], mlpInput, mlpOutput);
-        } else if (graph) graph->Experts(*this, layer*3+1, targetMoePlans[layer], graph->layers[layer],
+        } else if (graph) graph->Experts(*this, layer*3+1, targetMoePlans[layer], *scratch,
             frames.front()->work->requestState->batchState->experts[layer]); else
 #endif
         RunMoE(layer, mlpInput, mlpOutput, true, nullptr, nullptr, {},
@@ -1284,9 +1302,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         auto tail = [&] {
 #ifdef USE_CUDA
         if (graph) {
-            graph->Join(graph->layers[layer]);
+            graph->Join(*scratch);
             if (layer + 1 == pleLayer || (layer + 1 == endLayer && endLayer < block_cnt)) {
-                HyperCombine(next, mlpOutput, mlpInjection, graph->layers[layer].residual);
+                HyperCombine(next, mlpOutput, mlpInjection, scratch->residual);
                 return;
             }
             const std::string prefix = layer + 1 == block_cnt
@@ -1294,7 +1312,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 : languagePrefix + "layers." + std::to_string(layer + 1) + ".attn_hyper_connection.";
             HyperRead(next,prefix,graph->layers[layer].readInput,
                 layer+1==block_cnt?nullptr:&graph->layers[layer].readInjection,
-                &mlpOutput,&mlpInjection,&graph->layers[layer].residual,layer+1==block_cnt?FLOAT32:dataType);
+                &mlpOutput,&mlpInjection,&scratch->residual,layer+1==block_cnt?FLOAT32:dataType);
             return;
         }
 #endif
@@ -1447,7 +1465,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         FinishBatchGraph(*graph, frames, {});
         if (endLayer == block_cnt) Qwen4BorrowCudaStorage(logits, graph->logits);
         hidden[0].FreeSpace();
-        Qwen4BorrowCudaStorage(hidden[0], graph->layers[endLayer - 1].residual);
+        Qwen4BorrowCudaStorage(hidden[0], graph->LayerScratch(endLayer - 1).residual);
     }
 #endif
         firstLayer = endLayer;
@@ -1518,10 +1536,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
         const size_t scratchBytes = canSparse ? FastllmCudaLogitsTopKWorkspaceBytes(rows, width) : 0;
         const size_t candCount = size_t(rows) * capacity;
+        auto &sampling = graph->Sampling();
         canSparse = canSparse && scratchBytes > 0 && (scratchBytes + 3) / 4 <= INT_MAX &&
             candCount <= INT_MAX / 2 &&
-            Qwen4PrepareDecodeGraphWorkspace(graph->samplingScratch, INT32, {int((scratchBytes + 3) / 4)}, device) &&
-            Qwen4PrepareDecodeGraphWorkspace(graph->samplingTopK, INT32, {int(candCount * 2)}, device);
+            Qwen4PrepareDecodeGraphWorkspace(sampling.scratch, INT32, {int((scratchBytes + 3) / 4)}, device) &&
+            Qwen4PrepareDecodeGraphWorkspace(sampling.candidates, INT32, {int(candCount * 2)}, device);
 
         bool sparseDone = false;
         const bool doSparse = ThreadTpAllTrue(canSparse);
@@ -1563,9 +1582,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     if (f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
                     if (f.samplingSubmitted) { f.samplingSubmitted(); f.samplingSubmitted = {}; }
                 }
-                auto *selected = static_cast<FastllmCudaTopKCandidate *>(graph->samplingTopK.cudaData);
+                auto *selected = static_cast<FastllmCudaTopKCandidate *>(sampling.candidates.cudaData);
                 bool okTopK = FastllmCudaLogitsTopK(topkInputs.data(), rows, width, selected,
-                    graph->samplingScratch.cudaData, scratchBytes);
+                    sampling.scratch.cudaData, scratchBytes);
                 std::vector<FastllmCudaTopKCandidate> fallbackHost;
                 if (okTopK) {
                     struct PinnedTopKHost {
@@ -1975,8 +1994,11 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 std::vector<float>(r->tokens.begin(), r->tokens.end())));
             r->position.CopyFrom(Data(FLOAT32, {1, int(r->positions.size())},
                 std::vector<float>(r->positions.begin(), r->positions.end())));
-            if (!mtp.targetCheckpointPrepared)
-                CaptureTargetRuntimeCheckpoint(*r->cache, *r->state, mtp.targetCheckpoint);
+            if (!mtp.targetCheckpointPrepared) {
+                const bool deferred = servingCache && servingCache->graphBatchStride > 0;
+                CaptureTargetRuntimeCheckpoint(*r->cache, *r->state, mtp.targetCheckpoint, true, !deferred);
+                mtp.targetCheckpoint.deferredRecurrentStorage = deferred;
+            }
 #ifdef USE_CUDA
             if (dflash && requests.size() > 1 && !mtp.targetCheckpoint.transfer) {
                 mtp.targetCheckpoint.transfer.reset(new Qwen4RuntimeTensorTransfer());
@@ -1996,7 +2018,28 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             frames.back()->work->mtpVerifierSlot = &servingCache->nativeMtpVerifiers[i];
         }
     }
-    auto outputs = ForwardTargetBatch(frames, publishKv);
+    const int batch = int(frames.size());
+    int first = batch;
+    if (servingCache && servingCache->graphBatchStride > 1 && batch <= maxBatch) {
+        const int rows = requests.front()->input.dims[1];
+        const bool verify = requests.front()->verify;
+        const bool planned = rows == (verify ? servingCache->verifyLookahead + 1 : 1) &&
+            std::all_of(requests.begin(), requests.end(), [&](const BatchedRequest *request) {
+                return request->verify == verify && request->input.dims[1] == rows;
+            });
+        if (planned) first = ServingCache::GraphBatchPrefix(batch, maxBatch, servingCache->graphBatchStride);
+    }
+    std::vector<std::vector<int>> outputs;
+    if (first == batch) {
+        outputs = ForwardTargetBatch(frames, publishKv);
+    } else {
+        // Commit the two exact target batches in original request order.
+        // Publish the parent's KV views after both groups have updated them.
+        // The draft below still receives all requests together.
+        outputs = ForwardTargetBatch({frames.begin(), frames.begin() + first}, {});
+        auto tail = ForwardTargetBatch({frames.begin() + first, frames.end()}, publishKv);
+        for (auto &out : tail) outputs.push_back(std::move(out));
+    }
     // Restore the target's exact-projection/GDN scopes before draft execution,
     // just as the single-request ForwardTarget call does.
     frames.clear();
