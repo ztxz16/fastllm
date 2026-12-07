@@ -125,7 +125,7 @@ Qwen3.8-Flash-Next 和 GLM 的 GGUF 分片必须保留同目录的其余分片�
 | `--moe_cpu_cache` | 磁盘专家的主存缓存 | `32g`、`64g`；不是进程总内存上限 |
 | `--ngram_device` | Qwen PLE 或 V4.1 Engram | `cpu` 常驻内存，`disk` 按需读取 |
 | `--chunked_prefill_size` | 每块 prefill 的 token 数 | 长输入可从 `4096` 开始，显存允许时增大 |
-| `--max_context_length` | 单会话输入和输出合计上限 | DeepSeek 自动模式默认最多 1M，其它模型通常按 128K 规划 |
+| `--max_context_length` | 单会话输入和输出合计上限 | DeepSeek-V4.1 默认最多 1M；Qwen4 全 GPU 驻留时按预热实测 KV 开放最多 1M；其它模型通常按 128K 规划 |
 | `--tokens` | 所有请求共享的 KV token 池 | 并发或长上下文时显式设置 |
 | `--kv_cache_limit` | KV Cache 总预算 | 例如 `8g`、`32g` |
 | `--prefix_cache true` | 复用重复前缀 | 会占用 KV 预算；自动模式可能按模型策略选择 |

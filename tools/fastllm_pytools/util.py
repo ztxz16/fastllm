@@ -993,7 +993,7 @@ class _AutoArgumentParser(argparse.ArgumentParser):
 def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser = _AutoArgumentParser(description = des, add_help = add_help)
     parser.add_argument('--auto', action='store_true',
-                        help='自动选择CUDA混推配置：DeepSeek-V4.1默认1M上下文、DSpark 5和fast_prefill，其他模型默认128K；显式参数优先')
+                        help='自动选择CUDA配置：Qwen4 全显卡驻留时按实测 KV 开放最多 1M 上下文；DeepSeek-V4.1 默认 1M、DSpark 5 和 fast_prefill；显式参数优先')
     parser.add_argument('--autotune', action='store_true',
                         help='启动前独立实测调参（DeepSeek-V4.1 PP）：以原auto为基线，比较少量NUMA/disk方案；不改变--auto行为')
     parser.add_argument('--autotune_budget', '--autotune-budget', type=_positive_int, default=1800,
@@ -2340,10 +2340,13 @@ def make_normal_llm_model(args, startup_progress = None):
         llm.set_model_load_progress_callback(startup_progress.model_load_progress)
     max_context_length = getattr(args, "max_context_length", -1)
     rope_scaling = getattr(args, "rope_scaling", "")
-    # Non-HF loaders still support the original, shrink-only context limit.
-    # Explicit RoPE options must reach the constructor's capability check.
-    legacy_context_limit = (max_context_length > 0 and not rope_scaling and
-                            (graph is not None or not os.path.isdir(args.path)))
+    # A measured Qwen4 KV pool can be smaller than the automatic window.
+    # Apply the native-window cap without requesting a guaranteed allocation.
+    measured_qwen4_pool = (not rope_scaling and automatic_plan is not None and automatic_plan.get("family") == "qwen4" and
+                           automatic_plan.get("tokens") == -1 and
+                           not {"max_context_length", "tokens"} & set(getattr(args, "_auto_explicit", ())))
+    shrink_only_context = (max_context_length > 0 and not rope_scaling and
+                           (measured_qwen4_pool or graph is not None or not os.path.isdir(args.path)))
     from .kernel_policy import configure as configure_kernels
     kernel_policy = configure_kernels(args)
     model = None
@@ -2356,7 +2359,7 @@ def make_normal_llm_model(args, startup_progress = None):
                             external_mtp_path = (speculative_draft_path
                                 if speculative_algorithm == "mtp" or draft_is_dspark_gguf else ""),
                             mmproj_path = args.mmproj,
-                            max_context_length = -1 if legacy_context_limit else max_context_length,
+                            max_context_length = -1 if shrink_only_context else max_context_length,
                             rope_scaling = rope_scaling,
                             indexer_dtype = getattr(args, "indexer_dtype", "auto"),
                             indexer_compute_dtype = getattr(args, "indexer_compute_dtype", "auto"),
@@ -2407,13 +2410,9 @@ def make_normal_llm_model(args, startup_progress = None):
         if not getattr(model, "native_context_window", None):
             model.native_context_window = model.get_max_input_len()
         if (max_context_length > 0):
-            if legacy_context_limit:
+            if shrink_only_context:
                 model.set_max_context_length(max_context_length)
             model.configured_context_window_limit = max_context_length
-            effective_context_length = model.get_max_input_len()
-            print("[Fastllm] Per-session context window limit: %d tokens "
-                  "(requested=%d, model max=%d)." %
-                  (effective_context_length, max_context_length, model.native_context_window))
         if (args.kv_cache_limit != "" and args.kv_cache_limit != "auto"):
             model.set_kv_cache_limit(args.kv_cache_limit)
         if (args.chunked_prefill_size > 0):
@@ -2462,6 +2461,14 @@ def make_normal_llm_model(args, startup_progress = None):
             model.warmup(pd_prefill=pd_options if is_naive_n05_model and attention_dp > 1 else True)
         else:
             model.warmup()
+        if max_context_length > 0:
+            if measured_qwen4_pool:
+                capacity = model.get_kv_cache_token_limit()
+                if capacity > 0 and capacity < max_context_length:
+                    model.set_max_context_length(capacity)
+            print("[Fastllm] Per-session context window limit: %d tokens "
+                  "(requested=%d, model max=%d)." %
+                  (model.get_max_input_len(), max_context_length, model.native_context_window))
         if l2_enabled:
             model.configure_host_prefix_cache(l2_bytes, **split_limits)
         if kernel_policy is not None:

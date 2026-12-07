@@ -941,16 +941,52 @@ class AutoConfigTest(unittest.TestCase):
         self.assertNotIn({0: 1, 1: 1}, mappings)
         self.assertEqual(len(mappings), len({tuple(m.items()) for m in mappings}))
 
-    def test_default_128k_and_explicit_total_capacity(self):
-        self.g.context = 262144
-        for options, expected in [((), 131072), (('--tokens', '16384'), 16384),
-                                  (('--max_context_length', '65536'), 65536)]:
-            with self.subTest(options=options):
+    def test_resident_qwen4_measures_kv_up_to_native_or_1m_unless_explicit(self):
+        for native, options, window, tokens in [
+                (2097152, (), 1048576, -1), (262144, (), 262144, -1),
+                (262144, ('--tokens', '16384'), 16384, 16384),
+                (262144, ('--max_context_length', '65536'), 65536, 65536)]:
+            with self.subTest(native=native, options=options):
+                self.g.context = native
                 a = self.args(*options)
                 p = self.resolve(a)
-                self.assertEqual((a.max_context_length, a.tokens), (expected, expected))
+                self.assertEqual((a.max_context_length, a.tokens), (window, tokens))
+                if tokens == -1:
+                    self.assertEqual(p['resident_layers'], self.g.layers)
+                    self.assertLess(p['planning_tokens'], window)
                 self.assertIsNone(a.kvmem)
                 self.assertFalse(p['automatic']['kv_streaming'])
+
+    def test_qwen4_auto_window_reaches_runtime_as_a_cap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'config.json').write_text('{"model_type":"qwen4_exp"}')
+            for explicit in (False, True):
+                with self.subTest(explicit=explicit):
+                    options = ['--max_context_length', '1048576'] if explicit else []
+                    args = make_normal_parser('test').parse_args([directory, '--auto', *options])
+                    runtime = MagicMock()
+                    model = runtime.model.return_value
+                    model.get_max_input_len.return_value = 1048576
+                    model.get_kv_cache_token_limit.return_value = 200000
+                    model.get_max_batch.return_value = 1
+
+                    def plan(a, query):
+                        a.device, a.tp, a.moe_device = 'cuda:0', 'off', 'numa'
+                        a.max_batch, a.max_context_length = 1, 1048576
+                        a.tokens = 1048576 if explicit else -1
+                        return {'family': 'qwen4', 'tokens': a.tokens, 'automatic': {'cuda_graph': True}}
+
+                    with patch.object(auto, 'resolve', side_effect=plan), \
+                            patch.dict(sys.modules, {'ftllm': types.SimpleNamespace(llm=runtime)}), \
+                            patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
+                        make_normal_llm_model(args)
+                    self.assertEqual(runtime.model.call_args.kwargs['max_context_length'],
+                                     1048576 if explicit else -1)
+                    if explicit:
+                        model.set_max_context_length.assert_not_called()
+                    else:
+                        self.assertEqual([c.args for c in model.set_max_context_length.call_args_list],
+                                         [(1048576,), (200000,)])
 
     def test_deepseek_1m_target_respects_native_window_and_explicit_capacity(self):
         self.g.family, self.g.context = 'deepseek_v41', 2097152
