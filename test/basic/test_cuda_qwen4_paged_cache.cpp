@@ -780,11 +780,15 @@ struct Qwen4PrefixCacheTestAccess {
         auto &cache = request.pastKeyValues;
         auto &state = model.requestStates[&cache[0].first];
         state.causalServingCache = true;
+        model.servingCache->verifyLookahead = 7;
         model.AcquireServingCache(cache, state, 131);
         Append(cache[1].first, cache[1].second, 131, device);
         cache[0].first.Allocate(5.0f);
         state.processedTokens.resize(131); std::iota(state.processedTokens.begin(), state.processedTokens.end(), 0);
-        Qwen4BindPagedIndex(cache[1].first, 131, model.max_positions, state.indexerBlockKeyTensors[1]);
+        model.AcquireServingCache(cache, state, 0);
+        constexpr int indexRows = (512 + 7 + 3) / 4; // 512 context tokens, 7 lookahead, 4 tokens per block.
+        Check(state.indexerBlockKeyTensors.at(1)->expansionDims[0] == indexRows,
+              "paged QSA did not reserve the verification window");
         state.indexerTailKeyTensors.at(1)->Resize({3, 128});
         state.indexerTailPositionTensors.at(1)->Resize({3});
         for (const auto &tail : {state.indexerTailKeyTensors.at(1), state.indexerTailPositionTensors.at(1)})
@@ -809,7 +813,11 @@ struct Qwen4PrefixCacheTestAccess {
         Check(!snapshot->layers[0].first.isPagedKVCache, "prefix snapshot retained mutable linear slot");
         Check(model.RestorePrefixSnapshot(restored.pastKeyValues, GenerationConfig(), snapshot), "paged prefix restore failed");
         auto &restoreState = model.requestStates[&restored.pastKeyValues[0].first];
+        Check(restoreState.indexerBlockKeyTensors.at(1)->expansionDims[0] == indexRows,
+              "restored QSA view lost its verification window");
         model.AcquireServingCache(restored.pastKeyValues, restoreState, 1);
+        Check(restoreState.indexerBlockKeyTensors.at(1)->cudaData == restored.pastKeyValues[1].first.cudaData,
+              "restored QSA view is not using the request page table");
         Check(restored.pastKeyValues[0].first.cudaData != cache[0].first.cudaData, "restored request shares linear slot");
         Equal(restored.pastKeyValues[0].first, cache[0].first, "restored linear slot contents differ");
         Append(restored.pastKeyValues[1].first, restored.pastKeyValues[1].second, 1, device);

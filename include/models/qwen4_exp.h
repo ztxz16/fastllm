@@ -351,6 +351,9 @@ namespace fastllm {
             int verifyLookahead = 0;
         };
         std::shared_ptr<ServingCache> servingCache;
+        int64_t PagedIndexTokenLimit() const {
+            return int64_t(max_positions) + (servingCache ? servingCache->verifyLookahead : 0);
+        }
         bool UsesNativeMtpServingGraphs() const {
             return servingCache && !servingCache->nativeMtpVerifiers.empty();
         }

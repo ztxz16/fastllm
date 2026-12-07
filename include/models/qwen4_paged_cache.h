@@ -25,7 +25,7 @@ namespace fastllm {
 
     // A non-owning logical [blocks, dim] view. The K tensor owns the table
     // and page references. CUDA consumers translate block rows through it.
-    inline void Qwen4BindPagedIndex(const Data &key, int tokens, int contextLimit,
+    inline void Qwen4BindPagedIndex(const Data &key, int tokens, int64_t contextLimit,
                                      std::shared_ptr<Data> &blocks) {
         auto &pool = *key.pagedKVCacheData;
         auto &storage = *pool.auxiliaryPages;
@@ -43,7 +43,7 @@ namespace fastllm {
         view.dataType = FLOAT32;
         view.UpdateUnitSize();
         const int capacity = std::min(int64_t(pool.maxPages) * rowsPerPage,
-            (int64_t(std::max(tokens, contextLimit)) + ratio - 1) / ratio);
+            (std::max<int64_t>(tokens, contextLimit) + ratio - 1) / ratio);
         view.strides = {uint64_t(dim), 1};
         view.expansionDims = {capacity, dim};
         view.expansionSize = uint64_t(capacity) * dim;

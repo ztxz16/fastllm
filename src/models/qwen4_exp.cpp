@@ -5513,7 +5513,7 @@ namespace fastllm {
             return nullptr;
         }
         if (paged)
-            Qwen4BindPagedIndex(cloned->key, cloned->key.dims[1], max_positions, clonedAttention.indexerBlockKeyTensors[block_cnt]);
+            Qwen4BindPagedIndex(cloned->key, cloned->key.dims[1], PagedIndexTokenLimit(), clonedAttention.indexerBlockKeyTensors[block_cnt]);
         return cloned;
     }
 
@@ -8784,7 +8784,7 @@ namespace fastllm {
                     tailPositions;
             }
             if (layerSnapshot.pagedIndex) {
-                Qwen4BindPagedIndex(pastKeyValues[layer].first, snapshot->cachedLen, max_positions, blockKeys);
+                Qwen4BindPagedIndex(pastKeyValues[layer].first, snapshot->cachedLen, PagedIndexTokenLimit(), blockKeys);
             }
             if (blockKeys != nullptr) {
                 restored.indexerBlockKeyTensors[layer] =
@@ -12104,6 +12104,7 @@ namespace fastllm {
             const int device = shapes[rank].front().first.device;
             reserved->continuedPrefillBytes = capacity > chunkRows ? budgets[device].continuedPrefill : 0;
             reserved->qsaHostMirrors = std::move(hostMirrors[rank]);
+            reserved->verifyLookahead = lookahead;
             reserved->layers.resize(block_cnt);
             reserved->pageMetadata.resize(shapes[rank].size());
             reserved->prefixTails.resize(shapes[rank].size());
@@ -12192,7 +12193,6 @@ namespace fastllm {
         }
 #endif
         admission->requestOwners.resize(linearSlots);
-        admission->verifyLookahead = lookahead;
         maxBatch = linearSlots;
         if (executionMode == ExecutionMode::Hybrid) FinishHybridKvMemWarmup();
         std::printf("[Fastllm] Qwen4-Exp startup KV capacity: %d tokens, %d fixed linear slots, page size %d, %.2f MiB CUDA storage.\n",
@@ -12271,7 +12271,7 @@ namespace fastllm {
                                rows, indexerHeadDim, indexerCompressRatio, true);
             Qwen4BindIndexTail(owner.indexerTailPositionTensors[layer], raw + indexerCompressRatio * indexerHeadDim,
                                *meta, rows, axes, indexerCompressRatio, true);
-            Qwen4BindPagedIndex(key, key.dims[1], max_positions, owner.indexerBlockKeyTensors[layer]);
+            Qwen4BindPagedIndex(key, key.dims[1], PagedIndexTokenLimit(), owner.indexerBlockKeyTensors[layer]);
         };
         for (int layer = 0; layer < block_cnt; ++layer) {
             if (!IsLinearAttentionLayer(layer)) continue;

@@ -1361,7 +1361,7 @@ namespace fastllm {
         if (state.causalServingCache && qsaDeviceCompatibleMask && Qwen4IsPagedKV(pastKey) &&
             pastKey.pagedKVCacheData->auxiliaryPages && typedInput.dataDevice == CUDA) {
             Qwen4ReservePagedAppend(pastKey, previousLength + sequence);
-            Qwen4BindPagedIndex(pastKey, previousLength, max_positions, state.indexerBlockKeyTensors[stateLayer]);
+            Qwen4BindPagedIndex(pastKey, previousLength, PagedIndexTokenLimit(), state.indexerBlockKeyTensors[stateLayer]);
         }
 #endif
         BuildQSAMask(stateLayer, attention, typedInput,
