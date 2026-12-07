@@ -377,40 +377,8 @@ class FastLLmCompletion:
       return (self._is_glm5_next_model()
               and not getattr(self.model, "force_chat_template", False))
 
-  def _is_qwen3_5_model(self) -> bool:
-      qwen3_5_types = {
-          "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
-      }
-      try:
-          if self.model.get_type() in qwen3_5_types:
-              return True
-      except Exception:
-          pass
-
-      config = getattr(self.model, "config", None)
-      if not isinstance(config, dict):
-          return False
-      architectures = config.get("architectures") or []
-      architecture = architectures[0] if architectures else ""
-      model_type = config.get("model_type", "")
-      text_config = config.get("text_config")
-      text_model_type = (
-          text_config.get("model_type", "")
-          if isinstance(text_config, dict) else "")
-      return (
-          architecture in {
-              "Qwen3_5ForConditionalGeneration",
-              "Qwen3_5MoeForConditionalGeneration",
-          }
-          or model_type in qwen3_5_types
-          or text_model_type in qwen3_5_types
-      )
-
-  def _is_qwen4_exp_model(self) -> bool:
-      return FastLLmModel._is_qwen4_exp(self.model)
-
   def _is_qwen_reasoning_model(self) -> bool:
-      return self._is_qwen3_5_model() or self._is_qwen4_exp_model()
+      return FastLLmModel.qwen_reasoning_levels(self.model) is not None
 
   def _is_naive_n05_model(self) -> bool:
       try:
@@ -538,22 +506,19 @@ class FastLLmCompletion:
       return effort
 
   def _resolve_qwen3_5_reasoning_effort(
-      self, request: ChatCompletionRequest
+      self, request: ChatCompletionRequest, enable_thinking: Optional[bool] = None
   ) -> Optional[str]:
-      if not self._is_qwen_reasoning_model():
+      levels = FastLLmModel.qwen_reasoning_levels(self.model)
+      if levels is None:
           return None
       effort = request.reasoning_effort
       template_kwargs = request.chat_template_kwargs or {}
       if effort is None:
           effort = template_kwargs.get(
               "reasoning_effort", template_kwargs.get("thinking_effort"))
-      # Generic clients may send high/max/minimal or a numeric budget. Keep
-      # Qwen's native default instead of rejecting an otherwise valid request.
-      # "none" controls enable_thinking separately; the template still needs
-      # a supported effort even when thinking is disabled.
-      if effort not in ("low", "medium", "xhigh"):
-          effort = "xhigh"
-      return effort
+      if levels.off_effort and (enable_thinking is False or effort in ("none", "off")):
+          return levels.off_effort
+      return effort if effort in levels.enabled else levels.default
 
   def _resolve_glm5_next_reasoning_effort(
       self, request: ChatCompletionRequest
@@ -592,19 +557,12 @@ class FastLLmCompletion:
               and glm5_next_reasoning_effort is None):
           return None
       template_kwargs = dict(request.chat_template_kwargs or {})
-      model_config = getattr(self.model, "config", {}) or {}
-      if (qwen3_5_reasoning_effort is not None and
-              model_config.get("model_type") in ("qwen4_moe", "qwen4_moe_text")):
-          effort = request.reasoning_effort or template_kwargs.get("reasoning_effort") or template_kwargs.get("thinking_effort")
-          if enable_thinking is False or effort in ("off", "none"):
-              template_kwargs.update(enable_thinking=False, reasoning_effort="off")
-          else:
-              template_kwargs["reasoning_effort"] = effort if effort in ("low", "high", "xhigh") else "high"
-          return template_kwargs
       if qwen3_5_reasoning_effort is not None:
           # Qwen3.5's native template names this variable reasoning_effort;
           # thinking_effort is retained as a request-side compatibility alias.
           template_kwargs["reasoning_effort"] = qwen3_5_reasoning_effort
+          if qwen3_5_reasoning_effort == "off":
+              template_kwargs["enable_thinking"] = False
       if glm5_next_reasoning_effort is not None:
           template_kwargs["reasoning_effort"] = glm5_next_reasoning_effort
       return template_kwargs
@@ -3221,8 +3179,11 @@ class FastLLmCompletion:
               if thinking_type not in {"enabled", "adaptive", "disabled"}:
                   raise ValueError("thinking.type must be enabled, adaptive, or disabled")
               enable_thinking = thinking_type != "disabled"
+          qwen_effort = self._resolve_qwen3_5_reasoning_effort(reasoning_request, enable_thinking)
+          if qwen_effort == "off":
+              enable_thinking = False
           template_kwargs = self._resolve_chat_template_kwargs(
-              reasoning_request, self._resolve_qwen3_5_reasoning_effort(reasoning_request),
+              reasoning_request, qwen_effort,
               self._resolve_glm5_next_reasoning_effort(reasoning_request), enable_thinking)
           if reasoning_request.reasoning_effort is not None:
               template_kwargs = dict(template_kwargs or {})
@@ -3336,7 +3297,7 @@ class FastLLmCompletion:
               conversation.extend(messages)
               media.extend(message_media)
 
-          if self._is_qwen3_5_model() and any(
+          if FastLLmModel._is_qwen3_5(self.model) and any(
                   message.role == "developer" for message in conversation):
               # Harness/pi-ai sends developer instructions for reasoning models.
               # Qwen3.5/3.8 templates accept one leading system message instead.
@@ -3429,7 +3390,9 @@ class FastLLmCompletion:
               thinking_effort = (
                   self._resolve_deepseek_v41_reasoning_effort(request))
           qwen3_5_reasoning_effort = (
-              self._resolve_qwen3_5_reasoning_effort(request))
+              self._resolve_qwen3_5_reasoning_effort(request, enable_thinking))
+          if qwen3_5_reasoning_effort == "off":
+              enable_thinking = False
           glm5_next_reasoning_effort = (
               self._resolve_glm5_next_reasoning_effort(request))
       except ValueError as error:

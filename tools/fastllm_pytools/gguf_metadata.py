@@ -302,7 +302,7 @@ def _get_gguf_model_config_cached(path, _file_size, _mtime_ns):
         "general.sampling.penalty_repeat": "repetition_penalty",
     }
     metadata = read_gguf_metadata(
-        path, {"general.architecture", *sampling_keys})
+        path, {"general.architecture", "tokenizer.ggml.pre", *sampling_keys})
     gguf_arch = str(metadata.get("general.architecture", ""))
     if not gguf_arch:
         raise ValueError("GGUF has no general.architecture metadata: %s" % path)
@@ -314,6 +314,8 @@ def _get_gguf_model_config_cached(path, _file_size, _mtime_ns):
     }
     if architecture:
         config["architectures"] = [architecture]
+    if gguf_arch == "qwen4exp" and "tokenizer.ggml.pre" in metadata:
+        config["gguf_tokenizer_pre"] = metadata["tokenizer.ggml.pre"]
     if gguf_arch == "deepseek41":
         keys = {"deepseek41." + value for value in _V41_GGUF_ALIASES.values()}
         keys.update("deepseek41." + value for value in _V41_UPSTREAM_ALIASES.values())

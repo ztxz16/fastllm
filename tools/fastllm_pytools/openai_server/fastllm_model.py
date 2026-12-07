@@ -1,3 +1,17 @@
+from typing import NamedTuple, Optional, Tuple
+
+
+class QwenReasoningLevels(NamedTuple):
+    enabled: Tuple[str, ...]
+    default: str
+    # Older templates use enable_thinking alone to disable reasoning.
+    off_effort: Optional[str] = None
+
+
+_QWEN4_MOE_REASONING = QwenReasoningLevels(("low", "high", "xhigh"), "high", "off")
+_QWEN_EXP_REASONING = QwenReasoningLevels(("low", "medium", "xhigh"), "xhigh")
+
+
 class FastLLmModel:
     def __init__(self,
                  model_name,
@@ -14,8 +28,7 @@ class FastLLmModel:
         )
         is_kimi_k3 = self._is_kimi_k3(model)
         is_glm5_next = self._is_glm5_next(model)
-        is_qwen_reasoning = (
-            self._is_qwen3_5(model) or self._is_qwen4_exp(model))
+        qwen_reasoning = self.qwen_reasoning_levels(model)
         is_naive_n05 = self._is_naive_n05(model)
         is_deepseek_v41 = self._is_deepseek_v41(model)
         if is_naive_n05:
@@ -27,9 +40,9 @@ class FastLLmModel:
         elif is_kimi_k3 or is_glm5_next:
             reasoning_efforts = ["none", "low", "high", "max"]
             default_reasoning_effort = "max"
-        elif is_qwen_reasoning:
-            reasoning_efforts = ["none", "low", "medium", "xhigh"]
-            default_reasoning_effort = "xhigh"
+        elif qwen_reasoning:
+            reasoning_efforts = ["none", *qwen_reasoning.enabled]
+            default_reasoning_effort = qwen_reasoning.default
         elif is_deepseek_v41:
             reasoning_efforts = ["none", "low", "high", "max"]
             default_reasoning_effort = "high"
@@ -342,33 +355,29 @@ class FastLLmModel:
             or text_model_type == "glm5_next_text"
         )
 
-    @staticmethod
-    def _is_qwen4_exp(model):
-        qwen4_exp_types = {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}
+    @classmethod
+    def qwen_reasoning_levels(cls, model):
         get_type = getattr(model, "get_type", None)
-        if callable(get_type):
-            try:
-                if get_type() in qwen4_exp_types:
-                    return True
-            except Exception:
-                pass
+        try:
+            native_type = get_type() if callable(get_type) else None
+        except Exception:
+            native_type = None
         config = getattr(model, "config", None)
-        if not isinstance(config, dict):
-            return False
-        architectures = config.get("architectures") or []
-        architecture = architectures[0] if architectures else ""
-        model_type = config.get("model_type", "")
-        text_config = config.get("text_config")
-        text_model_type = (
-            text_config.get("model_type", "")
-            if isinstance(text_config, dict) else "")
-        return (
-            architecture in {
-                "Qwen4ExpForConditionalGeneration",
-                "Qwen4ExpForCausalLM",
-                "Qwen4MoeForConditionalGeneration",
-                "Qwen4MoeForCausalLM",
-            }
-            or model_type in qwen4_exp_types
-            or text_model_type in qwen4_exp_types
-        )
+        config = config if isinstance(config, dict) else {}
+        text = config.get("text_config")
+        types = (native_type, config.get("model_type"),
+                 text.get("model_type") if isinstance(text, dict) else None)
+        architectures = config.get("architectures") or ()
+        # Both generations share the native decoder and GGUF architecture.
+        # The newer GGUF conversion identifies its tokenizer separately.
+        if (any(t in ("qwen4_moe", "qwen4_moe_text") for t in types)
+                or "Qwen4MoeForConditionalGeneration" in architectures
+                or "Qwen4MoeForCausalLM" in architectures
+                or (config.get("gguf_architecture") == "qwen4exp"
+                    and config.get("gguf_tokenizer_pre") == "qwen4")):
+            return _QWEN4_MOE_REASONING
+        if (any(t in ("qwen4_exp", "qwen4_exp_text") for t in types)
+                or "Qwen4ExpForConditionalGeneration" in architectures
+                or "Qwen4ExpForCausalLM" in architectures or cls._is_qwen3_5(model)):
+            return _QWEN_EXP_REASONING
+        return None

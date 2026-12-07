@@ -71,6 +71,16 @@ class QwenReasoningDefaultTest(unittest.TestCase):
                             "xhigh" if effort in (None, "none") else effort,
                             effort not in (None, "none"))
 
+    def test_qwen4_moe_efforts_across_apis(self):
+        self.model.config = {"model_type": "qwen4_moe"}
+        with patch.object(self.model, "get_type", return_value="qwen4_exp"):
+            for api in ("chat/completions", "responses", "messages"):
+                for effort, expected in ((None, "off"), ("none", "off"), ("low", "low"),
+                                         ("high", "high"), ("xhigh", "xhigh"), ("medium", "high")):
+                    with self.subTest(api=api, effort=effort):
+                        self.send(api, effort, False, omit=effort is None)
+                        self.assert_generation(expected, expected != "off")
+
 
 if __name__ == "__main__":
     unittest.main()

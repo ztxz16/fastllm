@@ -47,6 +47,8 @@ class AgentReasoningTest(unittest.TestCase):
 
     def test_native_agent_catalogs_offer_only_the_models_native_efforts(self):
         for model_type, expected, default in (("qwen3_5", ["none", "low", "medium", "xhigh"], "xhigh"),
+                ("qwen4_exp", ["none", "low", "medium", "xhigh"], "xhigh"),
+                ("qwen4_moe", ["none", "low", "high", "xhigh"], "high"),
                 ("naive_n05_flash", ["none", "low"], "none"),
                 ("kimi_k3", ["none", "low", "high", "max"], "max"), (None, [], None)):
             with self.subTest(model_type=model_type), tempfile.TemporaryDirectory() as directory:

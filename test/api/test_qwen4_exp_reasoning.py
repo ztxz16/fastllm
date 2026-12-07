@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
 from tools.fastllm_pytools.openai_server.fastllm_completion import (  # noqa: E402
     FastLLmCompletion,
 )
+from tools.fastllm_pytools.openai_server.fastllm_model import FastLLmModel  # noqa: E402
 from tools.fastllm_pytools.openai_server.protocal.openai_protocol import (  # noqa: E402
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -137,7 +138,6 @@ def request(**kwargs):
 class Qwen4ExpReasoningTest(unittest.IsolatedAsyncioTestCase):
     def test_native_reasoning_efforts_and_tagged_response(self):
         instance = completion()
-        self.assertTrue(instance._is_qwen4_exp_model())
         self.assertTrue(instance._uses_tagged_reasoning_response(True))
         self.assertFalse(instance._uses_tagged_reasoning_response(False))
         self.assertEqual(
@@ -150,7 +150,7 @@ class Qwen4ExpReasoningTest(unittest.IsolatedAsyncioTestCase):
                     effort,
                 )
 
-    def test_qwen4_moe_checkpoint_template_efforts(self):
+    async def test_qwen4_moe_checkpoint_template_efforts(self):
         model = FakeQwen4ExpModel()
         model.config = {"model_type": "qwen4_moe"}
         instance = completion(model)
@@ -158,14 +158,34 @@ class Qwen4ExpReasoningTest(unittest.IsolatedAsyncioTestCase):
             ({"reasoning_effort": "none"}, False, "off"),
             ({"chat_template_kwargs": {"enable_thinking": False}}, False, "off"),
             ({"reasoning_effort": "low"}, True, "low"),
+            ({"chat_template_kwargs": {"thinking_effort": "off"}}, False, "off"),
+            ({"reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": False}}, False, "off"),
+            ({"reasoning_effort": "high", "chat_template_kwargs": {"thinking_effort": "xhigh"}}, True, "high"),
+            ({"chat_template_kwargs": {"thinking_effort": "xhigh"}}, True, "xhigh"),
             ({}, True, "high"),
         ]:
-            req = request(**kwargs)
-            rendered = instance._resolve_chat_template_kwargs(
-                req, instance._resolve_qwen3_5_reasoning_effort(req), enable_thinking=enabled)
-            self.assertEqual(rendered["reasoning_effort"], expected)
-            if not enabled:
-                self.assertIs(rendered["enable_thinking"], False)
+            with self.subTest(kwargs=kwargs):
+                response = await instance.create_chat_completion(request(**kwargs), RawRequest())
+                self.assertIsInstance(response, ChatCompletionResponse)
+                for args in (model.input_kwargs, model.launch_kwargs):
+                    self.assertEqual(args["chat_template_kwargs"]["reasoning_effort"], expected)
+                    self.assertIs(args["enable_thinking"], enabled)
+
+    def test_shared_native_decoder_uses_checkpoint_metadata(self):
+        model = FakeQwen4ExpModel()
+        for config, default in [
+            ({"model_type": "qwen4_moe"}, "high"),
+            ({"text_config": {"model_type": "qwen4_moe_text"}}, "high"),
+            ({"architectures": ["Qwen4MoeForConditionalGeneration"]}, "high"),
+            ({"gguf_architecture": "qwen4exp", "gguf_tokenizer_pre": "qwen4"}, "high"),
+            ({"gguf_architecture": "qwen4exp", "gguf_tokenizer_pre": "qwen35"}, "xhigh"),
+            ({"gguf_architecture": "qwen4exp"}, "xhigh"),
+        ]:
+            with self.subTest(config=config):
+                model.config = config
+                metadata = FastLLmModel("alias", model).response["data"][0]
+                self.assertEqual(metadata["default_reasoning_effort"], default)
+                self.assertEqual(completion(model)._resolve_qwen3_5_reasoning_effort(request()), default)
 
     async def test_non_stream_request_splits_reasoning_and_content(self):
         model = FakeQwen4ExpModel()
