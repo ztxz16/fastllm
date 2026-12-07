@@ -589,7 +589,9 @@ namespace fastllm {
             if (!tp.ranks[0]->dflash) {
                 tp.ranks[0]->dflash = std::move(this->dflash);
             }
-            tp2DraftHead = (devices.size() == 2 && FastllmInitTP2DraftHead(devices[0], devices[1]));
+            const size_t draftRows = size_t(std::max(1, maxBatch)) * tp.dflashLookahead;
+            tp2DraftHead = devices.size() == 2 && FastllmInitTP2DraftHead(
+                devices[0], devices[1], draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
             tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0], tp2DraftHead);
             std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d, tp2_head=%d).\n",
                         devices[0], tp.dflashLookahead, tp2DraftHead ? 1 : 0);

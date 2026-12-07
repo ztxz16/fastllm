@@ -3512,15 +3512,12 @@ bool FastllmTryTP2HostBroadcast(void *send, void *recv, int count, int dataType,
 
 namespace {
 constexpr int FASTLLM_TP2_DRAFT_SLOTS = 8;
-constexpr size_t FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES = 128 * 1024;
-constexpr size_t FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES = 8 * 1024;
 
 struct alignas(4096) FastllmTP2DraftHeadBuffer {
     FastllmTP2HostFlag readyToPeer[FASTLLM_TP2_DRAFT_SLOTS];
     FastllmTP2HostFlag peerDone[FASTLLM_TP2_DRAFT_SLOTS];
     FastllmTP2HostFlag rootConsumed[FASTLLM_TP2_DRAFT_SLOTS];
-    alignas(4096) uint8_t hidden[FASTLLM_TP2_DRAFT_SLOTS][FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES];
-    alignas(4096) uint8_t topk[FASTLLM_TP2_DRAFT_SLOTS][FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES];
+    // The mapped allocation continues with the hidden slots, then the top-k slots.
 };
 
 struct FastllmTP2DraftHeadState {
@@ -3528,12 +3525,18 @@ struct FastllmTP2DraftHeadState {
     bool initialized = false;
     bool available = false;
     int devices[2] = {-1, -1};
+    size_t hiddenBytes = 0, topkBytes = 0;
     FastllmTP2DraftHeadBuffer *hostBuf = nullptr;
     FastllmTP2DraftHeadBuffer *devBuf[2] = {nullptr, nullptr};
     uint32_t *rootSendSeq = nullptr;
     uint32_t *rootRecvSeq = nullptr;
     uint32_t *peerLoadSeq = nullptr;
     uint32_t *peerPubSeq = nullptr;
+
+    uint8_t *Payload(int rank, bool topk) const {
+        auto *base = reinterpret_cast<uint8_t *>(devBuf[rank] + 1);
+        return topk ? base + FASTLLM_TP2_DRAFT_SLOTS * hiddenBytes : base;
+    }
 };
 
 FastllmTP2DraftHeadState &FastllmGetTP2DraftHeadState() {
@@ -3544,7 +3547,7 @@ FastllmTP2DraftHeadState &FastllmGetTP2DraftHeadState() {
 __global__ __launch_bounds__(512) void FastllmTP2DraftHeadSendKernel(
         const uint4 * __restrict__ src, int packedCount,
         FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
-        uint32_t * __restrict__ seqPtr) {
+        uint8_t * __restrict__ payload, size_t slotBytes, uint32_t * __restrict__ seqPtr) {
     constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
     const int t = threadIdx.x;
     __shared__ uint32_t sSeq;
@@ -3561,7 +3564,7 @@ __global__ __launch_bounds__(512) void FastllmTP2DraftHeadSendKernel(
     __syncthreads();
     const uint32_t seq = sSeq;
     const int slot = (int)(seq & (SLOTS - 1));
-    uint4 * __restrict__ dst = reinterpret_cast<uint4 *>(hostBuf->hidden[slot]);
+    uint4 * __restrict__ dst = reinterpret_cast<uint4 *>(payload + slot * slotBytes);
     for (int idx = t; idx < packedCount; idx += 512) {
         FastllmTP2HostStoreWt(dst + idx, src[idx]);
     }
@@ -3575,7 +3578,7 @@ __global__ __launch_bounds__(512) void FastllmTP2DraftHeadSendKernel(
 __global__ __launch_bounds__(512) void FastllmTP2DraftHeadPeerWaitLoadKernel(
         uint4 * __restrict__ dst, int packedCount,
         FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
-        uint32_t * __restrict__ seqPtr) {
+        uint8_t * __restrict__ payload, size_t slotBytes, uint32_t * __restrict__ seqPtr) {
     constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
     const int t = threadIdx.x;
     __shared__ uint32_t sSeq;
@@ -3588,7 +3591,7 @@ __global__ __launch_bounds__(512) void FastllmTP2DraftHeadPeerWaitLoadKernel(
     }
     __syncthreads();
     const int slot = (int)(sSeq & (SLOTS - 1));
-    const uint4 * __restrict__ src = reinterpret_cast<const uint4 *>(hostBuf->hidden[slot]);
+    const uint4 * __restrict__ src = reinterpret_cast<const uint4 *>(payload + slot * slotBytes);
     for (int idx = t; idx < packedCount; idx += 512) {
         dst[idx] = FastllmTP2HostLoadCv(src + idx);
     }
@@ -3597,7 +3600,7 @@ __global__ __launch_bounds__(512) void FastllmTP2DraftHeadPeerWaitLoadKernel(
 __global__ __launch_bounds__(256) void FastllmTP2DraftHeadPeerPublishKernel(
         const uint4 * __restrict__ src, int packedCount,
         FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
-        uint32_t * __restrict__ seqPtr) {
+        uint8_t * __restrict__ payload, size_t slotBytes, uint32_t * __restrict__ seqPtr) {
     constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
     const int t = threadIdx.x;
     __shared__ uint32_t sSeq;
@@ -3614,7 +3617,7 @@ __global__ __launch_bounds__(256) void FastllmTP2DraftHeadPeerPublishKernel(
     __syncthreads();
     const uint32_t seq = sSeq;
     const int slot = (int)(seq & (SLOTS - 1));
-    uint4 * __restrict__ dst = reinterpret_cast<uint4 *>(hostBuf->topk[slot]);
+    uint4 * __restrict__ dst = reinterpret_cast<uint4 *>(payload + slot * slotBytes);
     for (int idx = t; idx < packedCount; idx += 256) {
         FastllmTP2HostStoreWt(dst + idx, src[idx]);
     }
@@ -3628,7 +3631,7 @@ __global__ __launch_bounds__(256) void FastllmTP2DraftHeadPeerPublishKernel(
 __global__ __launch_bounds__(256) void FastllmTP2DraftHeadRecvKernel(
         uint4 * __restrict__ dst, int packedCount,
         FastllmTP2DraftHeadBuffer * __restrict__ hostBuf,
-        uint32_t * __restrict__ seqPtr) {
+        uint8_t * __restrict__ payload, size_t slotBytes, uint32_t * __restrict__ seqPtr) {
     constexpr int SLOTS = FASTLLM_TP2_DRAFT_SLOTS;
     const int t = threadIdx.x;
     __shared__ uint32_t sSeq;
@@ -3642,7 +3645,7 @@ __global__ __launch_bounds__(256) void FastllmTP2DraftHeadRecvKernel(
     __syncthreads();
     const uint32_t seq = sSeq;
     const int slot = (int)(seq & (SLOTS - 1));
-    const uint4 * __restrict__ src = reinterpret_cast<const uint4 *>(hostBuf->topk[slot]);
+    const uint4 * __restrict__ src = reinterpret_cast<const uint4 *>(payload + slot * slotBytes);
     for (int idx = t; idx < packedCount; idx += 256) {
         dst[idx] = FastllmTP2HostLoadCv(src + idx);
     }
@@ -3653,12 +3656,18 @@ __global__ __launch_bounds__(256) void FastllmTP2DraftHeadRecvKernel(
 }
 } // namespace
 
-bool FastllmInitTP2DraftHead(int dev0, int dev1) {
-    if (dev0 < 0 || dev1 < 0 || dev0 == dev1) return false;
+bool FastllmInitTP2DraftHead(int dev0, int dev1, size_t maxRows, int hiddenSize, int topK) {
+    if (dev0 < 0 || dev1 < 0 || dev0 == dev1 || !maxRows || hiddenSize <= 0 || topK <= 0 ||
+        hiddenSize % 8 != 0 || topK % 2 != 0) return false;
+    const size_t hiddenRow = size_t(hiddenSize) * sizeof(half);
+    const size_t topkRow = size_t(topK) * 2 * sizeof(int32_t);
+    if (maxRows > std::numeric_limits<int>::max() / std::max(hiddenRow, topkRow)) return false;
+    const size_t hiddenBytes = maxRows * hiddenRow, topkBytes = maxRows * topkRow;
     FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
     std::lock_guard<std::mutex> guard(state.initMutex);
     if (state.initialized) {
-        return state.available && state.devices[0] == dev0 && state.devices[1] == dev1;
+        return state.available && state.devices[0] == dev0 && state.devices[1] == dev1 &&
+               hiddenBytes <= state.hiddenBytes && topkBytes <= state.topkBytes;
     }
     int devs[2] = {dev0, dev1};
     for (int r = 0; r < 2; ++r) {
@@ -3673,7 +3682,8 @@ bool FastllmInitTP2DraftHead(int dev0, int dev1) {
     cudaGetDevice(&oldDevice);
     cudaSetDevice(dev0);
     void *raw = nullptr;
-    if (cudaHostAlloc(&raw, sizeof(FastllmTP2DraftHeadBuffer),
+    const size_t bytes = sizeof(FastllmTP2DraftHeadBuffer) + FASTLLM_TP2_DRAFT_SLOTS * (hiddenBytes + topkBytes);
+    if (cudaHostAlloc(&raw, bytes,
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess || !raw) {
         cudaGetLastError();
         cudaSetDevice(oldDevice);
@@ -3724,6 +3734,8 @@ bool FastllmInitTP2DraftHead(int dev0, int dev1) {
         return false;
     }
     cudaSetDevice(oldDevice);
+    state.hiddenBytes = hiddenBytes;
+    state.topkBytes = topkBytes;
     state.devices[0] = dev0;
     state.devices[1] = dev1;
     state.available = true;
@@ -3734,51 +3746,51 @@ bool FastllmInitTP2DraftHead(int dev0, int dev1) {
 bool FastllmTP2DraftHeadSend(const void *hiddenFp16, size_t bytes) {
     FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
     if (!state.available || !hiddenFp16 || bytes == 0 ||
-        bytes > FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES || (bytes & 15) != 0 ||
+        bytes > state.hiddenBytes || (bytes & 15) != 0 ||
         ((uintptr_t)hiddenFp16 & 15) != 0) return false;
     FastllmTP2DraftHeadSendKernel<<<1, 512, 0, cudaStreamPerThread>>>(
         reinterpret_cast<const uint4 *>(hiddenFp16), (int)(bytes >> 4),
-        state.devBuf[0], state.rootSendSeq);
+        state.devBuf[0], state.Payload(0, false), state.hiddenBytes, state.rootSendSeq);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool FastllmTP2DraftHeadRecv(void *packedDst, size_t bytes) {
     FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
     if (!state.available || !packedDst || bytes == 0 ||
-        bytes > FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES || (bytes & 15) != 0 ||
+        bytes > state.topkBytes || (bytes & 15) != 0 ||
         ((uintptr_t)packedDst & 15) != 0) return false;
     FastllmTP2DraftHeadRecvKernel<<<1, 256, 0, cudaStreamPerThread>>>(
         reinterpret_cast<uint4 *>(packedDst), (int)(bytes >> 4),
-        state.devBuf[0], state.rootRecvSeq);
+        state.devBuf[0], state.Payload(0, true), state.topkBytes, state.rootRecvSeq);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool FastllmTP2DraftHeadPeerWaitLoad(void *hiddenDst, size_t bytes) {
     FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
     if (!state.available || !hiddenDst || bytes == 0 ||
-        bytes > FASTLLM_TP2_DRAFT_MAX_HIDDEN_BYTES || (bytes & 15) != 0 ||
+        bytes > state.hiddenBytes || (bytes & 15) != 0 ||
         ((uintptr_t)hiddenDst & 15) != 0) return false;
     FastllmTP2DraftHeadPeerWaitLoadKernel<<<1, 512, 0, cudaStreamPerThread>>>(
         reinterpret_cast<uint4 *>(hiddenDst), (int)(bytes >> 4),
-        state.devBuf[1], state.peerLoadSeq);
+        state.devBuf[1], state.Payload(1, false), state.hiddenBytes, state.peerLoadSeq);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool FastllmTP2DraftHeadPeerPublish(const void *packedSrc, size_t bytes) {
     FastllmTP2DraftHeadState &state = FastllmGetTP2DraftHeadState();
     if (!state.available || !packedSrc || bytes == 0 ||
-        bytes > FASTLLM_TP2_DRAFT_MAX_TOPK_BYTES || (bytes & 15) != 0 ||
+        bytes > state.topkBytes || (bytes & 15) != 0 ||
         ((uintptr_t)packedSrc & 15) != 0) return false;
     FastllmTP2DraftHeadPeerPublishKernel<<<1, 256, 0, cudaStreamPerThread>>>(
         reinterpret_cast<const uint4 *>(packedSrc), (int)(bytes >> 4),
-        state.devBuf[1], state.peerPubSeq);
+        state.devBuf[1], state.Payload(1, true), state.topkBytes, state.peerPubSeq);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 #else
 // Mapped-host signalling uses NVIDIA PTX. Other backends retain their normal collectives and draft head.
 bool FastllmTryTP2HostAllReduce(void *, void *, int, int, int) { return false; }
-bool FastllmInitTP2DraftHead(int, int) { return false; }
+bool FastllmInitTP2DraftHead(int, int, size_t, int, int) { return false; }
 bool FastllmTP2DraftHeadSend(const void *, size_t) { return false; }
 bool FastllmTP2DraftHeadRecv(void *, size_t) { return false; }
 bool FastllmTP2DraftHeadPeerWaitLoad(void *, size_t) { return false; }

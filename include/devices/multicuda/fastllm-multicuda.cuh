@@ -13,7 +13,7 @@ std::vector <long long> FastllmCudaGetFreeSizes();
 std::vector <long long> FastllmCudaGetTotalSizes();
 
 bool FastllmTryTP2HostAllReduce(void *data, void *dest, int count, int dataType, int deviceId);
-bool FastllmInitTP2DraftHead(int dev0, int dev1);
+bool FastllmInitTP2DraftHead(int dev0, int dev1, size_t maxRows, int hiddenSize, int topK);
 bool FastllmTP2DraftHeadSend(const void *hiddenFp16, size_t bytes);
 bool FastllmTP2DraftHeadRecv(void *packedDst, size_t bytes);
 bool FastllmTP2DraftHeadPeerWaitLoad(void *hiddenDst, size_t bytes);
