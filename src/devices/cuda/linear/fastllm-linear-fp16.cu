@@ -1803,6 +1803,24 @@ void FastllmGemmFp32Fp16RouterTC16Kernel(
 
 } // namespace
 
+static __device__ __forceinline__ float FastllmAccumulateFp32Half8(
+        float sum, float4 a, float4 b, uint4 weights) {
+    union_half8 w;
+    w.in = weights;
+    const float2 w0 = __half22float2(w.out2[0]);
+    const float2 w1 = __half22float2(w.out2[1]);
+    const float2 w2 = __half22float2(w.out2[2]);
+    const float2 w3 = __half22float2(w.out2[3]);
+    sum = fmaf(a.x, w0.x, sum);
+    sum = fmaf(a.y, w0.y, sum);
+    sum = fmaf(a.z, w1.x, sum);
+    sum = fmaf(a.w, w1.y, sum);
+    sum = fmaf(b.x, w2.x, sum);
+    sum = fmaf(b.y, w2.y, sum);
+    sum = fmaf(b.z, w3.x, sum);
+    return fmaf(b.w, w3.y, sum);
+}
+
 // Fast 1-row FP32-in x FP16-wt -> FP32-out warp-per-row GEMV (zero smem, zero __syncthreads(), SM90+ PDL).
 // 4 warps/CTA = 4 output rows/CTA, matching FP16-rounded router logits cleanly.
 template <bool PDL = false>
@@ -1832,19 +1850,7 @@ void FastllmGemvFp32Fp16WarpToFp32Kernel(
         const uint4 wv = *reinterpret_cast<const uint4 *>(wRow + col);
         const float4 a0 = *reinterpret_cast<const float4 *>(A + col);
         const float4 a1 = *reinterpret_cast<const float4 *>(A + col + 4);
-        const half2 *wh = reinterpret_cast<const half2 *>(&wv);
-        const float2 w0 = __half22float2(wh[0]);
-        const float2 w1 = __half22float2(wh[1]);
-        const float2 w2 = __half22float2(wh[2]);
-        const float2 w3 = __half22float2(wh[3]);
-        acc = fmaf(a0.x, w0.x, acc);
-        acc = fmaf(a0.y, w0.y, acc);
-        acc = fmaf(a0.z, w1.x, acc);
-        acc = fmaf(a0.w, w1.y, acc);
-        acc = fmaf(a1.x, w2.x, acc);
-        acc = fmaf(a1.y, w2.y, acc);
-        acc = fmaf(a1.z, w3.x, acc);
-        acc = fmaf(a1.w, w3.y, acc);
+        acc = FastllmAccumulateFp32Half8(acc, a0, a1, wv);
     }
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) {
@@ -3469,19 +3475,7 @@ void FastllmGemvFp32Fp16SubwarpKernel(
         const float4 a0 = *reinterpret_cast<const float4 *>(A + i);
         const float4 a1 = *reinterpret_cast<const float4 *>(A + i + 4);
         const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(w + i));
-        const half2 *h2 = reinterpret_cast<const half2 *>(&raw);
-        const float2 b0 = __half22float2(h2[0]);
-        const float2 b1 = __half22float2(h2[1]);
-        const float2 b2 = __half22float2(h2[2]);
-        const float2 b3 = __half22float2(h2[3]);
-        sum = fmaf(a0.x, b0.x, sum);
-        sum = fmaf(a0.y, b0.y, sum);
-        sum = fmaf(a0.z, b1.x, sum);
-        sum = fmaf(a0.w, b1.y, sum);
-        sum = fmaf(a1.x, b2.x, sum);
-        sum = fmaf(a1.y, b2.y, sum);
-        sum = fmaf(a1.z, b3.x, sum);
-        sum = fmaf(a1.w, b3.y, sum);
+        sum = FastllmAccumulateFp32Half8(sum, a0, a1, raw);
     }
 #pragma unroll
     for (int s = SUBWARP / 2; s > 0; s >>= 1) {
@@ -4607,6 +4601,87 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
 }
 #endif
 
+#ifndef USE_ROCM
+template <bool FullTile2048>
+__global__ __launch_bounds__(128)
+static void FastllmGemvFp32Fp16Row8VocabKernel(
+        const float *__restrict__ input, const half *__restrict__ weight,
+        float *__restrict__ output, const float *__restrict__ bias,
+        int inputWidth, int vocab) {
+    constexpr int kTokens = 8, kRowsPerWarp = 4, kTileWidth = 256;
+    const int width = FullTile2048 ? 2048 : inputWidth;
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int row0 = (blockIdx.x * 4 + (tid >> 5)) * kRowsPerWarp;
+    float sums[kRowsPerWarp][kTokens] = {};
+    alignas(16) __shared__ float tile[FullTile2048 ? 1 : kTokens][FullTile2048 ? 1 : kTileWidth];
+    for (int base = 0; base < width; base += kTileWidth) {
+        const int col = base + lane * 8;
+        if constexpr (FullTile2048) {
+            // The eight input rows fit in cache. Stream each weight fragment
+            // once and reuse it across tokens without block synchronization.
+            uint4 packed[kRowsPerWarp];
+#pragma unroll
+            for (int r = 0; r < kRowsPerWarp; ++r) {
+                packed[r] = *reinterpret_cast<const uint4 *>(weight + size_t(row0 + r) * 2048 + col);
+            }
+#pragma unroll
+            for (int token = 0; token < kTokens; ++token) {
+                const float4 *values = reinterpret_cast<const float4 *>(input + token * 2048 + col);
+                const float4 a = values[0], b = values[1];
+#pragma unroll
+                for (int r = 0; r < kRowsPerWarp; ++r) {
+                    sums[r][token] = FastllmAccumulateFp32Half8(sums[r][token], a, b, packed[r]);
+                }
+            }
+        } else {
+            for (int idx = tid; idx < kTokens * (kTileWidth / 4); idx += 128) {
+                const int token = idx / (kTileWidth / 4);
+                const int c = (idx % (kTileWidth / 4)) * 4;
+                *reinterpret_cast<float4 *>(&tile[token][c]) =
+                    *reinterpret_cast<const float4 *>(input + size_t(token) * width + base + c);
+            }
+            __syncthreads();
+            float4 a[kTokens], b[kTokens];
+#pragma unroll
+            for (int token = 0; token < kTokens; ++token) {
+                a[token] = *reinterpret_cast<const float4 *>(&tile[token][lane * 8]);
+                b[token] = *reinterpret_cast<const float4 *>(&tile[token][lane * 8 + 4]);
+            }
+#pragma unroll
+            for (int r = 0; r < kRowsPerWarp; ++r) {
+                if (row0 + r >= vocab) continue;
+                const uint4 packed = *reinterpret_cast<const uint4 *>(weight + size_t(row0 + r) * width + col);
+#pragma unroll
+                for (int token = 0; token < kTokens; ++token) {
+                    sums[r][token] = FastllmAccumulateFp32Half8(sums[r][token], a[token], b[token], packed);
+                }
+            }
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int row = row0 + r;
+        if (!FullTile2048 && row >= vocab) continue;
+        const float offset = lane == 0 && bias ? bias[row] : 0.0f;
+#pragma unroll
+        for (int token = 0; token < kTokens; ++token) {
+            float sum = sums[r][token];
+#pragma unroll
+            for (int step = 16; step; step >>= 1) {
+                sum += __shfl_down_sync(0xffffffffu, sum, step);
+            }
+            if (lane == 0) output[size_t(token) * vocab + row] = sum + offset;
+        }
+    }
+}
+
+static bool CanUseSm75VocabGemv8(const float *input, const half *weight, int width, int vocab) {
+    return vocab >= 32768 && width % 256 == 0 && ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0 &&
+           FastllmCudaRuntimeArch() == 75;
+}
+#endif
+
 bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaFP16EnsureBiasOnDevice(weight, bias, k);
     float *cudaBiasData = (float*)weight.extraCudaData[0];
@@ -4615,6 +4690,17 @@ bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight,
 
     if (n < 8) {
         LaunchFastllmGemmFp32Fp16(cudaInput, (half*)weight.cudaData, cudaOutput, cudaBiasData, n, m, k);
+#ifndef USE_ROCM
+    } else if (n == 8 && CanUseSm75VocabGemv8(cudaInput, static_cast<const half *>(weight.cudaData), m, k)) {
+        const int blocks = (k - 1) / 16 + 1;
+        const half *weights = static_cast<const half *>(weight.cudaData);
+        const float *offsets = bias.dims.empty() ? nullptr : cudaBiasData;
+        if (m == 2048 && k % 16 == 0) {
+            FastllmGemvFp32Fp16Row8VocabKernel<true><<<blocks, 128>>>(cudaInput, weights, cudaOutput, offsets, m, k);
+        } else {
+            FastllmGemvFp32Fp16Row8VocabKernel<false><<<blocks, 128>>>(cudaInput, weights, cudaOutput, offsets, m, k);
+        }
+#endif
     } else {
         auto fastllmCublasHandle = getFastllmCublasHandle();
         //cudaDeviceSynchronize();
