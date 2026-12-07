@@ -432,6 +432,50 @@ static void CheckLocalPrefill(int rows) {
     ReleaseCudaMergeMOE(fixture.weights.data(), fixture.weights.size());
 }
 
+static void CheckDecodeSharedOutputWidth() {
+    constexpr int hidden = 256, experts = 8, topK = 4;
+    Fixture f(17, false, true, hidden, 256, experts, true, true);
+    for (int rows : {1, 2, 3, 16}) {
+        Data x(FLOAT32, {rows, hidden}), shared(FLOAT32, x.dims);
+        Data ids(INT32, {rows, topK}), scores(FLOAT32, ids.dims);
+        for (Data *d : {&x, &shared, &ids, &scores}) d->Allocate(false);
+        for (int i = 0; i < rows * hidden; ++i) {
+            reinterpret_cast<float *>(x.cpuData)[i] = .1f * std::sin(.07f * i);
+            reinterpret_cast<float *>(shared.cpuData)[i] = .5f + .001f * i;
+        }
+        for (int i = 0; i < rows * topK; ++i) {
+            reinterpret_cast<int *>(ids.cpuData)[i] = i % experts;
+            reinterpret_cast<float *>(scores.cpuData)[i] = 1.f / topK;
+        }
+        for (Data *d : {&x, &shared, &ids, &scores}) Move(*d);
+        Data reference, out(FLOAT16, {2 * rows, hidden}), gate, mid;
+        for (Data *d : {&reference, &out, &gate, &mid}) d->ToDevice(CUDA, {0}, false);
+        out.Allocate(false);
+        Cuda(cudaMemset(out.cudaData, 0xa5, out.GetBytes()));
+        out.Resize(x.dims);
+        auto run = [&](Data &dst, bool fp16) {
+            return FastllmCudaTryNvfp4MarlinAddShared(x, ids, scores, shared, dst, gate, mid,
+                f.weights.data(), f.weights.size(), -1, fp16);
+        };
+        {
+            kernels::Bypass marlinReference;
+            Check(run(reference, false), "Marlin FP32 reference failed");
+        }
+        Check(run(out, true), "shared FP16 decode dispatch failed");
+        Check(out.dataType == FLOAT16, "shared decode returned the wrong type");
+        const int elements = rows * hidden;
+        std::vector<float> expected(elements);
+        std::vector<uint16_t> packed(elements * 2);
+        Cuda(cudaMemcpy(expected.data(), reference.cudaData, expected.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        Cuda(cudaMemcpy(packed.data(), out.cudaData, packed.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < elements; ++i) {
+            Check(packed[elements + i] == 0xa5a5, "FP16 decode sum overwrote the guard");
+            Check(packed[i] == __half_as_ushort(__float2half_rn(expected[i])), "wrong FP16 decode sum");
+        }
+    }
+    ReleaseCudaMergeMOE(f.weights.data(), f.weights.size());
+}
+
 static void CheckSharedPrefillSum() {
     constexpr int rows = 129, hidden = 256, topk = 3, experts = 8;
     Fixture f(17, false, true, hidden, 128, experts, true, true);
@@ -581,7 +625,10 @@ int main(int argc, char **argv) { try {
     }
     if (prop.major < 8 || prop.sharedMemPerBlockOptin < 71680) return 77;
     FastllmCudaSetDevice(0); SetThreads(4);
-    if (argc == 1) CheckPlanarSubnormalScales();
+    if (argc == 1) {
+        CheckPlanarSubnormalScales();
+        CheckDecodeSharedOutputWidth();
+    }
     CheckSharedPrefillSum();
     if (argc == 2 && std::strcmp(argv[1], "--block16-shard") == 0) {
         std::string error;

@@ -3190,6 +3190,13 @@ bool FastllmCudaQwen4SharedExpert(
 // slots, host records. Synchronizes the device; call outside timed inference.
 extern "C" bool fastllm_moe_cuda_cache_stats(int device, uint64_t *values, bool reset);
 
+bool FastllmCudaTryNvfp4MarlinAddShared(
+        const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, const fastllm::Data &shared,
+        fastllm::Data &output, fastllm::Data &gateUp, fastllm::Data &middle,
+        fastllm::Data **weights, int count,
+        int parallelJoinLayer, bool fp16Output);
+
 // One compact expert, arbitrary routed rows; FP32 per-route output retains
 // GLM's BF16 boundaries and score placement. Enqueues on the calling stream.
 bool FastllmCudaGlm5DiskExpert(const fastllm::Data &input, const fastllm::Data &scores,

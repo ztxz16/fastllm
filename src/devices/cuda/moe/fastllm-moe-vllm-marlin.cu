@@ -1718,10 +1718,10 @@ void SumNvfp4Row1FloatAddSharedKernel(
         } else {
             const float g = gate ? 1.0f / (1.0f + expf(-__half2float(gate[b]))) : 1.0f;
             const ushort4 s = bShared[col];
-            sum.x += g * __bfloat162float(__ushort_as_bfloat16(s.x));
-            sum.y += g * __bfloat162float(__ushort_as_bfloat16(s.y));
-            sum.z += g * __bfloat162float(__ushort_as_bfloat16(s.z));
-            sum.w += g * __bfloat162float(__ushort_as_bfloat16(s.w));
+            sum.x += g * __half2float(__ushort_as_half(s.x));
+            sum.y += g * __half2float(__ushort_as_half(s.y));
+            sum.z += g * __half2float(__ushort_as_half(s.z));
+            sum.w += g * __half2float(__ushort_as_half(s.w));
         }
     }
     Output *bOut = output + size_t(b) * vectors;
@@ -4580,7 +4580,7 @@ static bool RunNvfp4E4M3MarlinMoe(
     // Reserve space for static reductions within the default 48 KiB CTA limit.
     constexpr int64_t maxSharedItems = (48 * 1024 - 64) / sizeof(int);
     if (!useRow1Contig && precision == fastllm::MoeActivationPrecision::AllowQuantized && !bf16 && !groupedRows &&
-        !customActivation && (!shared || (!sharedGate && !bf16SharedOutput && input.dataType == fastllm::FLOAT32)) &&
+        outputType == input.dataType && !customActivation && (!shared || (!sharedGate && input.dataType == fastllm::FLOAT32)) &&
         !skipAbsent && smallBatch && !fastllm::kernels::bypassDepth &&
         batch > 1 && int64_t(routes) + cache->experts <= maxSharedItems &&
         std::max(cache->hidden, cache->intermediate) <= maxSharedItems && native::supported() &&
@@ -4699,39 +4699,20 @@ static bool RunNvfp4E4M3MarlinMoe(
             const int vectors = cache->hidden / 4;
             const dim3 sumGrid((vectors + 31) / 32, batch);
             const int totalRows = topk * DN_SK;
-            if (shared) {
-                if (bf16SharedOutput) {
-                    if (sharedGate)
-                        SumNvfp4Row1FloatAddSharedKernel<ushort4, ushort4><<<sumGrid, 32, 0, stream>>>(
-                            static_cast<const float4 *>(gateOutput.cudaData),
-                            static_cast<const ushort4 *>(shared), sharedGate,
-                            static_cast<ushort4 *>(output.cudaData), totalRows, vectors);
-                    else
-                        SumNvfp4Row1FloatAddSharedKernel<ushort4, float4><<<sumGrid, 32, 0, stream>>>(
-                            static_cast<const float4 *>(gateOutput.cudaData),
-                            static_cast<const float4 *>(shared), nullptr,
-                            static_cast<ushort4 *>(output.cudaData), totalRows, vectors);
+            auto finish = [&](auto *out) {
+                if (sharedGate) {
+                    SumNvfp4Row1FloatAddSharedKernel<<<sumGrid, 32, 0, stream>>>(
+                        static_cast<const float4 *>(gateOutput.cudaData), static_cast<const ushort4 *>(shared),
+                        sharedGate, out, totalRows, vectors);
                 } else {
-                    if (sharedGate)
-                        SumNvfp4Row1FloatAddSharedKernel<float4, ushort4><<<sumGrid, 32, 0, stream>>>(
-                            static_cast<const float4 *>(gateOutput.cudaData),
-                            static_cast<const ushort4 *>(shared), sharedGate,
-                            static_cast<float4 *>(output.cudaData), totalRows, vectors);
-                    else
-                        SumNvfp4Row1FloatAddSharedKernel<float4, float4><<<sumGrid, 32, 0, stream>>>(
-                            static_cast<const float4 *>(gateOutput.cudaData),
-                            static_cast<const float4 *>(shared), nullptr,
-                            static_cast<float4 *>(output.cudaData), totalRows, vectors);
+                    SumNvfp4Row1FloatAddSharedKernel<<<sumGrid, 32, 0, stream>>>(
+                        static_cast<const float4 *>(gateOutput.cudaData), static_cast<const float4 *>(shared),
+                        nullptr, out, totalRows, vectors);
                 }
-            } else if (output.dataType == fastllm::DataType::FLOAT32) {
-                SumNvfp4Row1FloatAddSharedKernel<float4, float4><<<sumGrid, 32, 0, stream>>>(
-                    static_cast<const float4 *>(gateOutput.cudaData), nullptr, nullptr,
-                    static_cast<float4 *>(output.cudaData), totalRows, vectors);
-            } else {
-                SumNvfp4Row1FloatAddSharedKernel<Nvfp4Row1Half4Out, float4><<<sumGrid, 32, 0, stream>>>(
-                    static_cast<const float4 *>(gateOutput.cudaData), nullptr, nullptr,
-                    static_cast<Nvfp4Row1Half4Out *>(output.cudaData), totalRows, vectors);
-            }
+            };
+            if (outputType == fastllm::FLOAT16) finish(static_cast<Nvfp4Row1Half4Out *>(output.cudaData));
+            else if (outputType == fastllm::BFLOAT16) finish(static_cast<ushort4 *>(output.cudaData));
+            else finish(static_cast<float4 *>(output.cudaData));
             if (cudaPeekAtLastError() != cudaSuccess) {
                 FailNvfp4E4M3MarlinAfterRepack("small-batch NVFP4 MoE reduce launch", cache.get());
             }

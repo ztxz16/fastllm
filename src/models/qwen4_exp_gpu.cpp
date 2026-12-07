@@ -19,12 +19,6 @@ bool FastllmCudaTryBlock16MoeAddShared(
         fastllm::Data &output, fastllm::Data &gateUp, fastllm::Data &middle,
         fastllm::Data **weights, int count, int parallelJoinLayer,
         const std::function<void()> *beforeReduceHook = nullptr);
-bool FastllmCudaTryNvfp4MarlinAddShared(
-        const fastllm::Data &input, const fastllm::Data &index,
-        const fastllm::Data &score, const fastllm::Data &shared,
-        fastllm::Data &output, fastllm::Data &gateUp, fastllm::Data &middle,
-        fastllm::Data **weights, int count,
-        int parallelJoinLayer = -1, bool fp16Output = false);
 bool FastllmCudaQwen4MoeJoinFloat16(
         const float *routed, const float *shared, void *output, int count);
 #endif
