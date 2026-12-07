@@ -893,7 +893,7 @@ def weight_costs(tensors, model, args):
     model.eager_expert_layers = set()
     model.compact_expert_savings.clear()
     model.tp_dense_shard_bytes = 0
-    qwen_tp_weights = model.family == "qwen4" and (model.dflash or args.mtp)
+    qwen_tp_weights = model.family == "qwen4"
     compact_savings = {} if qwen_tp_weights else None
     packed_sizes = _packed_fp4_sizes(tensors, args, compact_savings)
     q8_sizes = _qwen_q8_weight_sizes(tensors, model, args)
@@ -1663,10 +1663,11 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 # shared head. Cover packed weights and their conversion layout.
                 for d in mapping:
                     used[d] += math.ceil(model.dflash.vocab * model.hidden / (len(mapping) if mode == "tp" and len(mapping) == 2 else 1))
-            if mode == "tp" and (model.dflash or native_mtp_tp):
+            qwen_resident_tp = model.family == "qwen4" and mode == "tp" and resident == model.layers
+            if qwen_resident_tp:
                 for d in mapping:
                     used[d] -= model.tp_dense_shard_bytes - math.ceil(model.tp_dense_shard_bytes / len(mapping))
-                if resident == model.layers and all(gpu[d].get("capability") == 75 for d in mapping):
+                if all(gpu[d].get("capability") == 75 for d in mapping):
                     # Qwen4 TP repacks one layer at a time. The SM75 grouped
                     # Marlin layout uses byte block scales plus per-layer scratch.
                     # Four blocks/SM, FP32 partial sums and an int32 lock per block.
@@ -1725,7 +1726,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                         dense_bytes = math.ceil(dense_bytes / len(mapping)) + math.ceil(dense_bytes / 10)
                         kv_bytes = math.ceil(kv_bytes / min(len(mapping), model.tp_kv_heads))
                     state_bytes = model.state[layer]
-                    if mode == "tp" and (model.dflash or native_mtp_tp):
+                    if qwen_resident_tp:
                         # Qwen4 TP splits both GDN key/value heads. Each rank
                         # retains only its local recurrent and convolution state
                         # for the request and every speculative checkpoint.
@@ -2027,6 +2028,19 @@ def prepare(args, metadata, tensors, model, mode, mapping, *, costs=None):
     if (model.family in ("glm5", "deepseek_v41") and args.moe_device == "cpu" and
             args.moe_cuda_cache == "auto" and not getattr(args, "_host_moe_shared", False)):
         raise ValueError("Hybrid auto: this model's CUDA expert cache requires --moe_device numa or disk")
+    if model.family == "qwen4" and mode == "tp":
+        # Match Qwen4's native head partition checks before selecting TP over PP.
+        config = metadata.get("text_config", metadata)
+        arch = metadata.get("general.architecture")
+        def heads(hf, gg, default):
+            return int(metadata.get(arch + "." + gg, default) if arch else config.get(hf, default))
+        ranks = len(mapping)
+        kv = heads("num_key_value_heads", "attention.head_count_kv", 2)
+        split = (heads("num_attention_heads", "attention.head_count", 32),
+                 heads("linear_num_key_heads", "ssm.group_count", 16),
+                 heads("linear_num_value_heads", "ssm.time_step_rank", 48))
+        if kv <= 0 or (kv % ranks and ranks % kv) or any(n <= 0 or n % ranks for n in split):
+            raise ValueError("Qwen4 TP degree is incompatible with the attention head counts")
     if model.family == "deepseek_v41" and mode == "tp" and len(mapping) > 1:
         config = metadata.get("text_config", metadata)
         heads = int(config.get("num_attention_heads", config.get("n_heads", 64)))

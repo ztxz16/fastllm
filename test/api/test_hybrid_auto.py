@@ -69,16 +69,30 @@ class QwenDenseQ8BudgetTest(unittest.TestCase):
     def config(self, *names):
         return json.dumps([dict(key="^" + re.escape(n) + "$", dtype="ggml_q8_0") for n in names])
 
-    def test_qwen4_speculative_tp_counts_only_sharded_dense_projections(self):
+    def test_qwen4_tp_counts_only_sharded_dense_projections(self):
         g, tensors = self.fixture()
         tensors.append(auto.Tensor("model.language_model.layers.0.self_attn.k_proj.weight",
                                    (64, 64), 8192, "BF16"))
-        for mtp in (0, 3):
-            g.dflash = None if mtp else auto.DFlashBudget(1024, 8, 8, 2, 2, 16, 128, 128)
+        for mtp, dflash in ((0, None), (3, None), (0, auto.DFlashBudget(1024, 8, 8, 2, 2, 16, 128, 128))):
+            g.dflash = dflash
             auto.weight_costs(tensors, g, args(mtp=mtp))
             self.assertEqual(g.tp_dense_shard_bytes, tensors[1].bytes)
             auto.weight_costs(tensors[2:] + tensors[:1], g, args(mtp=mtp))
             self.assertEqual(g.tp_dense_shard_bytes, 0)
+
+    def test_plain_resident_tp_budgets_rank_local_projections_and_state(self):
+        g, costs, gpu, ram = fixture()
+        g.family = 'qwen4'
+        a = args(moe_device_layers=0)
+        def plan():
+            return auto.plan(a, g, costs, 'tp', {0: 1, 1: 1}, gpu, ram,
+                             allow_full_gpu=True)['gpu_estimated_bytes']
+        before = plan()
+        g.tp_dense_shard_bytes = 2 * MiB
+        g.state[0] += 8 * MiB
+        after = plan()
+        for d in gpu:
+            self.assertEqual(after[d] - before[d], 3 * MiB)
 
     def test_payload_savings_never_include_experts_or_embedding(self):
         g, tensors = self.fixture()

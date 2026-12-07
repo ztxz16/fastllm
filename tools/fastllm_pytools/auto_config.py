@@ -979,9 +979,12 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
         priority = max(_deepseek_priority(item[2], model) for item in eligible)
         eligible = [item for item in eligible if _deepseek_priority(item[2], model) == priority]
     if model.family == "qwen4":
-        resident_tp = [item for item in eligible if native_mtp and item[2]["mode"] == "tp" and
+        resident_tp = [item for item in eligible if item[2]["mode"] == "tp" and
                        len(item[2]["gpu_budget_bytes"]) == 2 and item[2]["resident_layers"] == model.layers]
-        if resident_tp:
+        if resident_tp and not (base.mtp or model.dflash):
+            # A resident target can run each layer on both cards during prefill and decode.
+            eligible = resident_tp
+        elif resident_tp and native_mtp:
             largest_batch = max(item[2]["max_batch"] for item in resident_tp)
             eligible = [item for item in eligible if item[2]["resident_layers"] == model.layers and
                         item[2]["max_batch"] >= largest_batch and
@@ -1020,9 +1023,10 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     for name in memory.AUTO_OPTIONS:
         if getattr(chosen, name) == "auto":
             setattr(chosen, name, result[name])
-    native_resident_tp = (native_mtp and result["mode"] == "tp" and
-                          len(result["gpu_budget_bytes"]) == 2 and result["resident_layers"] == model.layers)
-    if (model.dflash or native_resident_tp) and graph_enabled and not chosen.low_gpu_mem:
+    resident_qwen_tp2 = (model.family == "qwen4" and result["mode"] == "tp" and
+                         len(result["gpu_budget_bytes"]) == 2 and result["resident_layers"] == model.layers)
+    if ((model.dflash or resident_qwen_tp2) and graph_enabled and not chosen.low_gpu_mem and
+            (chosen.cuda_embedding or "cuda_embedding" not in explicit)):
         # The solver charged this table as either explicit or implicit CUDA
         # embedding. TP needs the explicit placement when it builds its ranks.
         chosen.cuda_embedding = True
@@ -1050,7 +1054,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                "atype", "kv_cache_dtype", "max_context_length", "tokens", "max_batch", "kvmem",
                "low_gpu_mem", "cuda_embedding", "cache_history", "prefix_cache",
                "dspark", "speculative_algorithm", "fast_prefill", "gpu_mem_ratio")
-    if model.family == "deepseek_v41" or hybrid_defaults or native_resident_tp:
+    if model.family == "deepseek_v41" or hybrid_defaults or (native_mtp and resident_qwen_tp2):
         changed += ("cuda_slab",)
         result["cuda_slab"] = chosen.cuda_slab
     result["automatic"] = {"policy": "interactive-4k-input-512-output", "topology_candidates": len(choices),

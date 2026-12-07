@@ -1461,14 +1461,23 @@ class AutoConfigTest(unittest.TestCase):
             p = self.resolve(self.args('--mtp', '3'))
         self.assertEqual((p['mode'], p['max_batch']), ('pp', 1))
 
-    def test_qwen_prefers_pp_without_overriding_explicit_tp_or_other_models(self):
-        def score(candidate, model, costs, args, mode, *unused):
-            return 1 if mode == 'tp' else 10
-        with patch.object(auto, 'latency_score', side_effect=score):
-            self.assertEqual(self.resolve(self.args())['mode'], 'pp')
+    def test_qwen4_no_draft_prefers_resident_tp2_and_preserves_overrides(self):
+        with patch.object(auto, 'latency_score', return_value=1):
+            args = self.args()
+            plan = self.resolve(args)
+            self.assertEqual((plan['tp'], plan['resident_layers'], args.max_batch), ('cuda:0,1', 4, 1))
+            self.assertTrue(args.cuda_embedding)
+            for flags in (('--tp', 'off'), ('--device', 'cuda:0'), ('--moe_device_layers', '-1')):
+                self.assertEqual(self.resolve(self.args(*flags))['mode'], 'pp')
             self.assertEqual(self.resolve(self.args('--tp', '2'))['mode'], 'tp')
-            self.g.family = 'glm5'
-            self.assertEqual(self.resolve(self.args())['mode'], 'tp')
+
+    def test_qwen4_falls_back_when_attention_heads_cannot_use_tp2(self):
+        for metadata in ({'text_config': {'linear_num_key_heads': 3}},
+                         {'general.architecture': 'qwen4exp', 'qwen4exp.attention.head_count_kv': 3}):
+            self.assertEqual(self.resolve(self.args(), metadata=metadata)['mode'], 'pp')
+        self.assertEqual(self.resolve(self.args(), metadata={'num_key_value_heads': 1})['mode'], 'tp')
+        with self.assertRaisesRegex(ValueError, 'attention head counts'):
+            self.resolve(self.args('--tp', '2'), metadata={'linear_num_value_heads': 3})
 
     def test_host_experts_take_priority_over_disk_pp(self):
         original = memory.plan
