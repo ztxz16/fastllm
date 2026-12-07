@@ -11,6 +11,7 @@
 #include "utils.h"
 #ifdef USE_CUDA
 #include "fastllm-multicuda.cuh"
+#include "../devices/cuda/linear/packed-half-weights.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #endif
@@ -454,9 +455,18 @@ namespace fastllm {
                 source.Reshape({source.dims[0], (int)source.Count(1)});
             Data bias;
             // Explicit head ranges must not be rotated by layer balancing.
-            bool compact = source.dataType == DataType::NVFP4_BLOCK_16_E4M3;
+            bool direct = source.dataType == DataType::NVFP4_BLOCK_16_E4M3;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+            // These short-lived source shards will be replaced by contiguous
+            // slices. Mixing them into permanent weight slabs would pin both.
+            direct |= tp.hasDFlash && !tp.hybrid.hostMoe && GetFastllmEnv().cudaGraph &&
+                source.dataType == FLOAT16 && axis == 0 &&
+                ((linear && name.find(".in_proj_") != std::string::npos) ||
+                 (full && (Qwen4EndsWith(name, ".q_proj.weight") ||
+                           Qwen4EndsWith(name, ".k_proj.weight") || Qwen4EndsWith(name, ".v_proj.weight"))));
+#endif
             AssertInFastLLM(
-                SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, compact),
+                SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, direct),
                 "Qwen4 TP failed to split " + name);
         }
         return axis;
@@ -684,6 +694,40 @@ namespace fastllm {
                 }
             }
         }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        if (tp.hasDFlash && !tp.hybrid.hostMoe && GetFastllmEnv().cudaGraph) {
+            // Keep the same FP16 shards for single projections and packed GEMM.
+            // The parent's shard descriptors are non-owning aliases of the ranks.
+            for (int r = 0; r < count; ++r) {
+                const int device = devices[r];
+                FastllmCudaSetDevice(device);
+                auto pack = [&](const std::string &prefix, std::initializer_list<const char *> names) {
+                    Data *local[4], *aliases[4];
+                    int n = 0;
+                    for (const char *part : names) {
+                        const auto name = prefix + part + ".weight";
+                        auto source = weight.weight.find(name), shard = tp.ranks[r]->weight.weight.find(name);
+                        if (source == weight.weight.end() || shard == tp.ranks[r]->weight.weight.end()) return;
+                        auto alias = source->second.multiDeviceDatas.find(device);
+                        if (alias == source->second.multiDeviceDatas.end() || !alias->second ||
+                            !alias->second->isFake || alias->second->cudaData != shard->second.cudaData ||
+                            source->second.cudaData == shard->second.cudaData) return;
+                        local[n] = &shard->second;
+                        aliases[n++] = alias->second;
+                    }
+                    if (FastllmCudaCoalesceHalfWeights(local, n))
+                        for (int i = 0; i < n; ++i) aliases[i]->cudaData = local[i]->cudaData;
+                };
+                for (int layer = 0; layer < block_cnt; ++layer) {
+                    const auto path = languagePrefix + "layers." + std::to_string(layer);
+                    if (IsLinearAttentionLayer(layer))
+                        pack(path + ".linear_attn.", {"in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"});
+                    else
+                        pack(path + ".self_attn.", {"q_proj", "k_proj", "v_proj"});
+                }
+            }
+        }
+#endif
         if (tp.hasDFlash && tp.ranks[0]->dflash) {
             tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], devices[0]);
             if (tp2DraftHead) {

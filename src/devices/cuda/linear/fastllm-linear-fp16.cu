@@ -4,6 +4,7 @@
 
 #include "fastllm-cuda.cuh"
 #include "packed-half-weights.h"
+#include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/fastllm-cuda-conv.cuh"
 #include "fastllm.h"
@@ -2366,7 +2367,28 @@ struct PackedHalfKey {
     }
 };
 std::mutex packedHalfMutex;
-std::map<PackedHalfKey, half *> packedHalfWeights;
+struct PackedHalfWeight {
+    half *data;
+    bool ownsCopy;
+};
+std::map<PackedHalfKey, PackedHalfWeight> packedHalfWeights;
+
+bool CopyPackedHalfWeights(const PackedHalfKey &key, half *packed) {
+    size_t rows = 0;
+    cudaError_t status = cudaSuccess;
+    for (const auto &part : key.parts) {
+        status = cudaMemcpyAsync(packed + rows * key.columns, part.first->cudaData,
+                                 size_t(part.second) * key.columns * sizeof(half),
+                                 cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+        if (status != cudaSuccess) break;
+        rows += part.second;
+    }
+    if (status == cudaSuccess && rows < size_t(key.paddedRows))
+        status = cudaMemsetAsync(packed + rows * key.columns, 0,
+                                 (key.paddedRows - rows) * key.columns * sizeof(half), cudaStreamPerThread);
+    // Also drain earlier copies when submitting a later part failed.
+    return cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess && status == cudaSuccess;
+}
 
 half *GetPackedHalfWeights(int device, int columns, int paddedRows,
                            const fastllm::Data *const *weights, int count) {
@@ -2378,7 +2400,7 @@ half *GetPackedHalfWeights(int device, int columns, int paddedRows,
     }
     std::lock_guard<std::mutex> lock(packedHalfMutex);
     auto existing = packedHalfWeights.find(key);
-    if (existing != packedHalfWeights.end()) return existing->second;
+    if (existing != packedHalfWeights.end()) return existing->second.data;
     if (FastllmCudaGraphIsCapturingFast()) return nullptr;
 
     half *packed = nullptr;
@@ -2386,28 +2408,66 @@ half *GetPackedHalfWeights(int device, int columns, int paddedRows,
         cudaGetLastError();
         return nullptr;
     }
-    size_t rows = 0;
-    cudaError_t status = cudaSuccess;
-    for (const auto &part : key.parts) {
-        status = cudaMemcpyAsync(packed + rows * columns, part.first->cudaData,
-                                 size_t(part.second) * columns * sizeof(half),
-                                 cudaMemcpyDeviceToDevice, cudaStreamPerThread);
-        if (status != cudaSuccess) break;
-        rows += part.second;
-    }
-    if (status == cudaSuccess && rows < size_t(paddedRows))
-        status = cudaMemsetAsync(packed + rows * columns, 0,
-                                 (paddedRows - rows) * columns * sizeof(half), cudaStreamPerThread);
-    if (status == cudaSuccess) status = cudaStreamSynchronize(cudaStreamPerThread);
-    if (status != cudaSuccess) {
+    if (!CopyPackedHalfWeights(key, packed)) {
         cudaFree(packed);
         cudaGetLastError();
         return nullptr;
     }
-    packedHalfWeights.emplace(std::move(key), packed);
+    packedHalfWeights.emplace(std::move(key), PackedHalfWeight{packed, true});
     return packed;
 }
 } // namespace
+
+bool FastllmCudaCoalesceHalfWeights(fastllm::Data *const *weights, int count) {
+    using namespace fastllm;
+    if (!weights || count < 2 || count > 4 || FastllmCudaGraphIsCapturingFast()) return false;
+    const int device = FastllmCudaGetDevice();
+    PackedHalfKey key{device, 0, 0, {}};
+    size_t bytes = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!weights[i]) return false;
+        const Data &w = *weights[i];
+        if (w.dataType != FLOAT16 || !w.isModelWeight || w.isFake || w.cudaDataBorrowed ||
+            w.multiDeviceData || !w.cudaData || !w.extraCudaData.empty() || w.dataDevice != CUDA ||
+            w.dataDeviceIds.size() != 1 || w.dataDeviceIds.front() != device || w.dims.size() != 2 ||
+            w.dims[0] <= 0 || w.dims[1] <= 0 || (i && key.columns != w.dims[1]) ||
+            w.dims[0] > INT_MAX - key.paddedRows || w.strides.size() != 2 ||
+            w.strides[0] != uint64_t(w.dims[1]) || w.strides[1] != 1 ||
+            IsCudaWorkspacePointer(w.cudaData)) return false;
+        for (const auto &part : key.parts)
+            if (part.first->cudaData == w.cudaData) return false;
+        const uint64_t size = w.GetBytes();
+        if (size % 256 || size != uint64_t(w.dims[0]) * w.dims[1] * sizeof(half) ||
+            w.expansionBytes > size || size > SIZE_MAX - bytes) return false;
+        key.columns = w.dims[1];
+        key.paddedRows += w.dims[0];
+        key.parts.emplace_back(&w, w.dims[0]);
+        bytes += size;
+    }
+    // These immutable shards are installed before warmup and before any graph
+    // can capture their addresses. Each tensor owns its slice independently.
+    std::shared_ptr<CudaWorkspace> arena;
+    try {
+        arena = std::make_shared<CudaWorkspace>(device, bytes, bytes);
+    } catch (const CudaWorkspaceExhausted &) {
+        return false;
+    }
+    Data slices[4];
+    for (int i = 0; i < count; ++i) {
+        slices[i].cudaData = AllocateCudaWorkspace(arena, weights[i]->GetBytes());
+        if (!slices[i].cudaData) return false;
+    }
+    auto *packed = static_cast<half *>(slices[0].cudaData);
+    if (!CopyPackedHalfWeights(key, packed)) return false;
+    std::lock_guard<std::mutex> lock(packedHalfMutex);
+    if (!packedHalfWeights.emplace(std::move(key), PackedHalfWeight{packed, false}).second) return false;
+    for (int i = 0; i < count; ++i) {
+        FastllmCudaForceFree(weights[i]->cudaData);
+        weights[i]->cudaData = slices[i].cudaData;
+        slices[i].cudaData = nullptr;
+    }
+    return true;
+}
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 static void ReleaseSharedWeightFp16(const fastllm::Data *weight);
@@ -2428,7 +2488,7 @@ void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
             ++it;
             continue;
         }
-        cudaFree(it->second);
+        if (it->second.ownsCopy) cudaFree(it->second.data);
         it = packedHalfWeights.erase(it);
     }
 }
