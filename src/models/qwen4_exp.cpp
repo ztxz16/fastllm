@@ -11147,6 +11147,16 @@ namespace fastllm {
         if (!carryMlpBlock) f.mlpBlock.reset();
         f.layerData.reset();
     }
+
+    void Qwen4ExpModel::ProjectTargetLogits(Data &hidden, Data &logits, bool verifying) {
+        Data &head = weight["lm_head.weight"];
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (verifying && (dflash || (threadTpOwner && threadTpOwner->hasDFlash)) &&
+            qwen4::TryDFlashVerifyHead(hidden, head, logits)) return;
+#endif
+        Linear(hidden, head, Data(), logits);
+    }
+
     std::vector<int> Qwen4ExpModel::FinishForward(ForwardWorkspace &f) {
         auto &inputIds = f.inputIds;
         auto &pastKeyValues = f.pastKeyValues;
@@ -11228,7 +11238,7 @@ namespace fastllm {
                 lastHidden.Resize(finalHidden.dims);
             }
 
-            Linear(lastHidden, this->weight["lm_head.weight"], Data(), logits);
+            ProjectTargetLogits(lastHidden, logits, allVerificationTokens != nullptr);
             ToDataType(logits, DataType::FLOAT32);
         }
         if (f.batchSampledToken) return {*f.batchSampledToken};

@@ -923,6 +923,7 @@ namespace fastllm {
         void VerifyNativeMtpLogits(const std::vector<ForwardWorkspace*> &lanes, Data &logits,
                                    const std::function<void()> &submitted = {});
 #endif
+        void ProjectTargetLogits(Data &hidden, Data &logits, bool verifying);
         std::vector<std::vector<int>> ForwardTargetBatch(const std::vector<ForwardState*> &frames,
             const std::function<void()> &publishKv);
         std::vector<int> RunMtpDraftBatch(const std::vector<BatchedRequest*> &requests,

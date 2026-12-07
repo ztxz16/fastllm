@@ -71,7 +71,7 @@ namespace fastllm {
                 Data finalHidden;
                 model.HyperRead(graphState->hiddenStates[1],finalHyperPrefix,finalHidden,nullptr,
                     &mlpOutput,&mlpInjection,&graphState->hiddenStates[0]);
-                Linear(finalHidden, model.weight["lm_head.weight"], Data(), graphState->logits);
+                model.ProjectTargetLogits(finalHidden, graphState->logits, verificationCapture != nullptr);
                 ToDataType(graphState->logits, DataType::FLOAT32);
             } else {
                 const std::string nextAttentionHyperPrefix = model.languagePrefix + "layers." +

@@ -599,12 +599,14 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
     }
 #endif
+    bool allVerifying = true;
     Qwen4PagedAppendBatch pages;
     for (auto *frame : frames) {
         PrepareForward(*frame->work, &pages);
         auto &f = *frame->work;
         AssertInFastLLM(f.firstLayer == 0 && f.endLayer == block_cnt && !f.prefill,
             "Qwen4 target batch requires complete request segments.");
+        allVerifying = allVerifying && f.allVerificationTokens != nullptr;
         starts.push_back(rows); rows += f.inputIds.dims[1];
         initial.push_back(f.hiddenStates);
     }
@@ -1324,7 +1326,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         Data &headInput = finalHidden, &output = logits;
 #endif
         if (headInput.dataType == FLOAT32 && weight["lm_head.weight"].dataType == FLOAT16) {
-            Linear(headInput, weight["lm_head.weight"], Data(), output);
+            ProjectTargetLogits(headInput, output, allVerifying);
         } else {
             Data projected;
             Linear(headInput, weight["lm_head.weight"], Data(), projected);

@@ -4680,6 +4680,46 @@ static bool CanUseSm75VocabGemv8(const float *input, const half *weight, int wid
     return vocab >= 32768 && width % 256 == 0 && ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0 &&
            FastllmCudaRuntimeArch() == 75;
 }
+
+bool fastllm::qwen4::TryDFlashVerifyHead(const Data &input, const Data &weight, Data &output) {
+    const auto &devices = input.dataDeviceIds;
+    if (input.dataType != FLOAT32 || weight.dataType != FLOAT16 || devices.size() != 1 ||
+        weight.dims.size() != 2 || !DenseOn(input, devices) || !DenseOn(weight, devices) ||
+        input.dims.back() != weight.dims[1] || devices.front() != FastllmCudaGetDevice()) return false;
+    const int width = weight.dims[1], vocab = weight.dims[0];
+    const auto elements = input.Count(0), rows = elements / width;
+    // Ordinary Linear already retains FP32 activations and results below eight rows.
+    if (rows < 8 || rows > 32 || elements > INT_MAX) return false;
+    auto *x = static_cast<float *>(input.cudaData);
+    auto *w = static_cast<half *>(weight.cudaData);
+    // Ordinary Linear owns the optimized eight-row launch and its output setup.
+    if (rows == 8 && CanUseSm75VocabGemv8(x, w, width, vocab)) return false;
+    if (width % 4 == 0 && ((uintptr_t(x) & 15) || (uintptr_t(w) & 7))) return false;
+    auto shape = input.dims;
+    shape.back() = vocab;
+    if (!PrepareOutput(output, FLOAT32, shape, devices.front())) return false;
+    auto *y = static_cast<float *>(output.cudaData);
+    void *workspace = nullptr;
+    if (rows > 8 && FastllmCudaTryMalloc(&workspace, elements * sizeof(half)) == FASTLLM_CUDA_TRY_MALLOC_ERROR) {
+        ErrorInFastLLM("Qwen4 DFlash verifier could not prepare its projection workspace.");
+    }
+    if (!workspace) {
+        // Keep native FP32 inputs for eight rows and when the graph pool cannot fit the conversion.
+        FastllmGemvFp32Fp16Kernel2MultiRow<256, 1, 0, false, false, true>
+            <<<dim3(vocab, unsigned(rows)), 256>>>(x, w, y, nullptr, width, vocab);
+        return true;
+    }
+    auto *packed = static_cast<half *>(workspace);
+    FastllmCudaFloat2HalfKernel<<<(elements + 255) / 256, 256>>>(x, packed, int(elements));
+    auto handle = getFastllmCublasHandle();
+    const float alpha = 1.0f, beta = 0.0f;
+    auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, vocab, int(rows), width,
+                               &alpha, w, CUDA_R_16F, width, packed, CUDA_R_16F, width,
+                               &beta, y, CUDA_R_32F, vocab, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    FastllmCudaFree(packed);
+    AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS, "Qwen4 DFlash verifier output projection failed.");
+    return true;
+}
 #endif
 
 bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
