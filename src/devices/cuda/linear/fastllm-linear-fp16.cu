@@ -4680,6 +4680,16 @@ static bool CanUseVocabGemv8(const float *input, const half *weight, int width, 
     return vocab >= 32768 && width % 256 == 0 && ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0;
 }
 
+static void LaunchVocabGemv8(const float *input, const half *weight, float *output, const float *bias,
+                             int width, int vocab) {
+    const int blocks = (vocab - 1) / 16 + 1;
+    if (width == 2048 && vocab % 16 == 0) {
+        FastllmGemvFp32Fp16Row8VocabKernel<true><<<blocks, 128>>>(input, weight, output, bias, width, vocab);
+    } else {
+        FastllmGemvFp32Fp16Row8VocabKernel<false><<<blocks, 128>>>(input, weight, output, bias, width, vocab);
+    }
+}
+
 bool fastllm::qwen4::TryDFlashVerifyHead(const Data &input, const Data &weight, Data &output) {
     const auto &devices = input.dataDeviceIds;
     if (input.dataType != FLOAT32 || weight.dataType != FLOAT16 || devices.size() != 1 ||
@@ -4687,23 +4697,26 @@ bool fastllm::qwen4::TryDFlashVerifyHead(const Data &input, const Data &weight, 
         input.dims.back() != weight.dims[1] || devices.front() != FastllmCudaGetDevice()) return false;
     const int width = weight.dims[1], vocab = weight.dims[0];
     const auto elements = input.Count(0), rows = elements / width;
-    // Ordinary Linear already retains FP32 activations and results below eight rows.
+    // Count target token positions across all sequences. For 8-32 positions,
+    // pack the activations as FP16 and keep both accumulation and logits in FP32.
     if (rows < 8 || rows > 32 || elements > INT_MAX) return false;
     auto *x = static_cast<float *>(input.cudaData);
     auto *w = static_cast<half *>(weight.cudaData);
-    // Ordinary Linear owns the optimized eight-row launch and its output setup.
-    if (rows == 8 && CanUseVocabGemv8(x, w, width, vocab)) return false;
     if (width % 4 == 0 && ((uintptr_t(x) & 15) || (uintptr_t(w) & 7))) return false;
     auto shape = input.dims;
     shape.back() = vocab;
     if (!PrepareOutput(output, FLOAT32, shape, devices.front())) return false;
     auto *y = static_cast<float *>(output.cudaData);
     void *workspace = nullptr;
-    if (rows > 8 && FastllmCudaTryMalloc(&workspace, elements * sizeof(half)) == FASTLLM_CUDA_TRY_MALLOC_ERROR) {
+    if (FastllmCudaTryMalloc(&workspace, elements * sizeof(half)) == FASTLLM_CUDA_TRY_MALLOC_ERROR) {
         ErrorInFastLLM("Qwen4 DFlash verifier could not prepare its projection workspace.");
     }
     if (!workspace) {
-        // Keep native FP32 inputs for eight rows and when the graph pool cannot fit the conversion.
+        // Keep FP32 inputs and results when the pool cannot fit the conversion.
+        if (rows == 8 && CanUseVocabGemv8(x, w, width, vocab)) {
+            LaunchVocabGemv8(x, w, y, nullptr, width, vocab);
+            return true;
+        }
         FastllmGemvFp32Fp16Kernel2MultiRow<256, 1, 0, false, false, true>
             <<<dim3(vocab, unsigned(rows)), 256>>>(x, w, y, nullptr, width, vocab);
         return true;
@@ -4731,14 +4744,8 @@ bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight,
         LaunchFastllmGemmFp32Fp16(cudaInput, (half*)weight.cudaData, cudaOutput, cudaBiasData, n, m, k);
 #ifndef USE_ROCM
     } else if (n == 8 && CanUseVocabGemv8(cudaInput, static_cast<const half *>(weight.cudaData), m, k)) {
-        const int blocks = (k - 1) / 16 + 1;
-        const half *weights = static_cast<const half *>(weight.cudaData);
-        const float *offsets = bias.dims.empty() ? nullptr : cudaBiasData;
-        if (m == 2048 && k % 16 == 0) {
-            FastllmGemvFp32Fp16Row8VocabKernel<true><<<blocks, 128>>>(cudaInput, weights, cudaOutput, offsets, m, k);
-        } else {
-            FastllmGemvFp32Fp16Row8VocabKernel<false><<<blocks, 128>>>(cudaInput, weights, cudaOutput, offsets, m, k);
-        }
+        LaunchVocabGemv8(cudaInput, static_cast<const half *>(weight.cudaData), cudaOutput,
+                         bias.dims.empty() ? nullptr : cudaBiasData, m, k);
 #endif
     } else {
         auto fastllmCublasHandle = getFastllmCublasHandle();
