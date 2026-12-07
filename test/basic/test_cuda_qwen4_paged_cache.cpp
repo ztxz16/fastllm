@@ -505,7 +505,13 @@ struct Qwen4PrefixCacheTestAccess {
                 ToDataType(compact, wide, FLOAT32);
                 CausalDepthwiseConv1DPrefill(wide, weight, oldState, 4, true, reference, FLOAT32);
                 CausalDepthwiseConv1DPrefill(compact, weight, newState, 4, true, actual, FLOAT32);
-                Equal(reference, actual, "GDN compact input changed convolution");
+                // Fused SiLU can preserve a negative zero. Compare FP32 values exactly.
+                reference.ToDevice(CPU);
+                actual.ToDevice(CPU);
+                const auto *expected = reinterpret_cast<const float *>(reference.cpuData);
+                Check(actual.dataType == FLOAT32 && reference.dataType == FLOAT32 && actual.dims == reference.dims &&
+                      std::equal(expected, expected + reference.Count(0), reinterpret_cast<const float *>(actual.cpuData)),
+                      "GDN compact input changed convolution");
                 Equal(oldState, newState, "GDN compact input changed next state");
             }
         }
