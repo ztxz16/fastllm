@@ -2,7 +2,8 @@ import io
 import json
 import unittest
 from unittest.mock import patch
-from fastllm_pytools.webui_server import OpenAIModelClient, WebUIRuntime
+from fastllm_pytools.webui_server import OpenAIModelClient, WebUIRuntime, _studio_pi_runtime
+from tools.ftllm_agent_runtime.src.ftllm_agent_runtime.runtime import PiAgentRuntime
 
 
 class ModelReasoningTest(unittest.TestCase):
@@ -19,10 +20,30 @@ class ModelReasoningTest(unittest.TestCase):
                 self.assertEqual(payload['reasoning_effort'], effort)
                 self.assertEqual(payload['chat_template_kwargs']['reasoning_effort'], effort)
                 self.assertEqual(payload['chat_template_kwargs']['enable_thinking'], effort != 'none')
-                self.assertEqual(WebUIRuntime._pi_thinking_level({'thinking_level':effort}),
+                self.assertEqual(WebUIRuntime._pi_thinking_level({'thinking_level':effort}, client),
                                  'off' if effort == 'none' else effort)
             self.assertEqual(client._thinking_args('default')['reasoning_effort'], default)
             self.assertEqual(client._thinking_args('unsupported')['reasoning_effort'], default)
+
+    def test_pi_uses_advertised_levels_for_named_and_aliased_models(self):
+        for name in ('Qwen4-35B-A3B', 'local-alias'):
+            with self.subTest(model=name), patch.object(PiAgentRuntime, '_validate_installation'):
+                client = OpenAIModelClient('http://localhost:1/v1', name)
+                agent = _studio_pi_runtime(PiAgentRuntime, client)(client.base_url, name)
+                self.assertEqual(agent._models_config(), PiAgentRuntime._models_config(agent))
+                client.model_metadata = {'supported_reasoning_efforts': ['none','low','high','xhigh'],
+                                         'default_reasoning_effort': 'high'}
+                provider = agent._models_config()['providers']['fastllm']
+                model = provider['models'][0]
+                self.assertTrue(model['reasoning'])
+                self.assertEqual(model['thinkingLevelMap'], {'off': 'none', 'low': 'low', 'high': 'high',
+                    'xhigh': 'xhigh', 'minimal': None, 'medium': None, 'max': None})
+                if name.startswith('Qwen'):
+                    self.assertEqual(provider['compat']['thinkingFormat'], 'chat-template')
+                    self.assertEqual(provider['compat']['chatTemplateKwargs']['reasoning_effort'],
+                                     {'$var': 'thinking.effort'})
+                self.assertEqual(WebUIRuntime._pi_thinking_level({}, client), 'high')
+                self.assertEqual(WebUIRuntime._pi_thinking_level({'thinking_level': 'off'}, client), 'off')
 
     def test_no_metadata_does_not_invent_an_effort(self):
         client = OpenAIModelClient('http://localhost:1/v1', 'alias')
@@ -43,6 +64,7 @@ class ModelReasoningTest(unittest.TestCase):
     def test_legacy_labels_preserve_model_specific_meanings(self):
         for name, efforts, default, middle, high in (
                 ('Qwen3.8-27B', ['none','low','medium','xhigh'], 'xhigh', 'medium', 'xhigh'),
+                ('Qwen4-35B-A3B', ['none','low','high','xhigh'], 'high', 'high', 'high'),
                 ('Kimi-K3', ['none','low','high','max'], 'max', 'high', 'max'),
                 ('GLM5', ['none','low','high','max'], 'max', 'high', 'max'),
                 ('DeepSeek-V4.1', ['none','low','high','max'], 'high', 'high', 'high')):

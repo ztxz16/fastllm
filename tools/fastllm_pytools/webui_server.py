@@ -68,6 +68,33 @@ WEB_MODES = {"关闭", "快速搜索", "深度浏览"}
 MAX_WORKSPACE_IMAGES = 6
 
 
+def _studio_pi_runtime(runtime, client):
+    # The companion wheel owns Pi's process and files. Studio supplies the
+    # model capabilities from its connected service when Pi writes models.json.
+    class StudioPiRuntime(runtime):
+        def _models_config(self):
+            config = super()._models_config()
+            efforts, _ = reasoning_options({"modelMetadata": client.model_metadata})
+            if efforts:
+                provider = config["providers"]["fastllm"]
+                model = provider["models"][0]
+                model["reasoning"] = True
+                model["thinkingLevelMap"] = {
+                    "off" if level == "none" else level: level if level in efforts else None
+                    for level in REASONING_EFFORTS
+                }
+                compat = provider["compat"]
+                if compat.get("thinkingFormat") == "qwen-chat-template":
+                    # Pi's qwen-chat-template format only sends a boolean.
+                    compat.update(thinkingFormat="chat-template", chatTemplateKwargs={
+                        "enable_thinking": {"$var": "thinking.enabled"},
+                        "reasoning_effort": {"$var": "thinking.effort"},
+                        "preserve_thinking": True,
+                    })
+            return config
+    return StudioPiRuntime
+
+
 @dataclass
 class _WorkspaceAttachmentBundle:
     source_files: List[SourceFile]
@@ -394,6 +421,11 @@ class OpenAIModelClient:
         identity = self.model_name.lower()
         if any(name in identity for name in ("qwen3.5", "qwen3_5", "qwen3.8", "qwen3_8", "qwen4")):
             medium, high = "medium", "xhigh"
+            efforts, default = reasoning_options({"modelMetadata": self.model_metadata})
+            if "high" in efforts:
+                high = "high"
+                if "medium" not in efforts:
+                    medium = default
         elif any(name in identity for name in ("kimi-k3", "kimi_k3", "glm-5", "glm5")):
             medium, high = "high", "max"
         else:
@@ -638,8 +670,11 @@ class WebUIRuntime:
                 if not self.api_client.model_name:
                     self.api_client.wait_until_ready(min(
                         self.api_client.timeout, 30.0))
+                elif not self.api_client.model_metadata:
+                    self.api_client.reasoning_config()
                 maximum = int(getattr(self.args, "max_token", -1))
-                self.pi_agent = self.pi_agent_class(
+                runtime = _studio_pi_runtime(self.pi_agent_class, self.api_client)
+                self.pi_agent = runtime(
                     api_base=self.api_client.base_url,
                     model=self.api_client.model_name,
                     api_key=str(getattr(self.api_client, "api_key", "")),
@@ -991,8 +1026,12 @@ class WebUIRuntime:
         return split_reasoning(raw_content)
 
     @staticmethod
-    def _pi_thinking_level(settings: Dict[str, Any]) -> str:
+    def _pi_thinking_level(settings: Dict[str, Any], client) -> str:
         level = str(settings.get("thinking_level", "default"))
+        efforts, _ = reasoning_options({"modelMetadata": getattr(client, "model_metadata", None)})
+        if efforts:
+            effort = client._thinking_args("none" if level == "off" else level)["reasoning_effort"]
+            return "off" if effort == "none" else effort
         return {"关闭": "off", "低": "low", "中": "medium", "高": "high",
                 "none": "off", "default": "off"}.get(level, level)
 
@@ -1201,7 +1240,6 @@ class WebUIRuntime:
             ),
             "files": files,
             "system_prompt": system_prompt,
-            "thinking_level": self._pi_thinking_level(settings),
         }
         if web_backend is not None:
             stream_args["web_backend"] = web_backend
@@ -1217,7 +1255,9 @@ class WebUIRuntime:
                 from .media_agent import GenerationBridge
                 bridge = GenerationBridge(services, on_download=media_download)
                 stream_args["system_prompt"] += bridge.instructions()
-            stream = self._get_pi_agent().stream(**stream_args)
+            agent = self._get_pi_agent()
+            stream = agent.stream(thinking_level=self._pi_thinking_level(settings, self.api_client),
+                                  **stream_args)
             for event in stream:
                 control.check(
                     content=content,

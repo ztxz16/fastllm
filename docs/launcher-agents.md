@@ -22,7 +22,9 @@ Codex 页面支持会话搜索、切换、重命名、归档、逐项消息和�
 
 Codex 输入框下方提供“思考档位”，按当前模型和会话记住选择；新会话从模型默认档位开始。OpenCode 使用输入框中的 **Choose model variant** 原生菜单，Harness 使用原生模型设置中的思考档位。启动 agent 时会读取当前服务 `/v1/models` 的能力声明，模型使用别名也可识别。例如 Qwen3.5 支持 `low / medium / xhigh`，Kimi K3 支持 `low / high / max`；不会向这些模型发送不支持的通用档位。没有声明可调档位的模型继续使用服务默认设置，Codex 会显示禁用的“模型默认”及原因。更新适配代码后需重启 Launcher 并重新打开 agent；思考参数的服务端处理更新需同时重启模型服务。
 
-Qwen3.5 架构族和 Qwen4-Exp 的默认思考档位为 `xhigh`。外部客户端传入 `high`、`max`、`minimal` 或数值预算等 Qwen 不支持的通用值时，服务端回退到 `xhigh`；`low / medium / xhigh` 保持原值，`none` 仍表示关闭思考。该兼容行为覆盖 Chat Completions 的 `reasoning_effort`、Responses 的 `reasoning.effort` 和 Anthropic Messages 的 `output_config.effort`；Chat 模板参数中的 `reasoning_effort` / `thinking_effort` 也使用同一回退规则。未指定档位时仍保留服务的思考开关默认值，显式关闭思考的模板参数或 Anthropic `thinking` 设置仍优先。
+Qwen4-35B-A3B 开启思考时支持 `low / high / xhigh`，默认使用 `high`。Launcher 的 Harness/Pi 和工作室 Pi 使用服务声明的档位，新会话默认使用 `high`，选择 `off` 可以关闭思考。手工配置的独立 Pi 可以使用 OpenAI Completions 的 `thinkingFormat: "openai"`，并在模型的 `thinkingLevelMap` 中设置 `off: "none"`、`low: "low"`、`high: "high"`、`xhigh: "xhigh"`，其余档位设为 `null`。Qwen3.5 和旧版 Qwen4-Exp（包括 Qwen3.8-Flash-Next）使用 `low / medium / xhigh`，默认使用 `xhigh`。
+
+Chat Completions 的 `reasoning_effort`、Responses 的 `reasoning.effort`、Anthropic Messages 的 `output_config.effort`，以及 Chat 模板参数中的 `reasoning_effort` / `thinking_effort` 都按当前模型解析。客户端传入模型不支持的通用档位或数值预算时，服务端使用该模型的默认档。省略档位时沿用服务的思考开关，模板参数或 Anthropic `thinking` 显式关闭思考时优先。
 
 外部 ZCode 等客户端使用 `/v1/messages` 时，服务端会在生成结束后完成工具解析并发送最后缓冲的调用。例如 Qwen 已完整生成 `</function>`、仅缺少外层 `</tool_call>` 时，仍会发送 `tool_use`，避免客户端只收到“现在开始处理”的正文便结束。未耗尽输出预算却留下不完整工具参数，或全部调用都被判为无效时，会返回错误，不能伪装成正常 `end_turn` / `stop`；尚无有效工具调用、仅因输出预算耗尽而留下未完成调用时，仍保留 `max_tokens` / `length`，供客户端识别。Anthropic 流式响应若已输出一个完整调用、后续调用再因预算截断，目前仍返回 `tool_use`，这一混合场景尚未修复。普通文本回复的正常结束语义不变，这不能保证模型完成所有业务要求。
 
