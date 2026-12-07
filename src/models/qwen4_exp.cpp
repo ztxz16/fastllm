@@ -8165,17 +8165,138 @@ namespace fastllm {
              (state.hasMultimodalInput && !state.lastPrefixSnapshotLen));
     }
 
-    // Called with prefixCacheMutex held. Only an actual prompt end supersedes
-    // the previous tool turn. Generated text can be reformatted on the next call.
-    void Qwen4ExpModel::MarkPromptBoundaryLocked(PrefixSnapshot &snapshot) {
+    Qwen4ExpModel::PrefixSnapshot::Priority
+    Qwen4ExpModel::PrefixSnapshot::AfterExtension(const std::string &session) const {
+        if (priority != Priority::LatestPrompt) return Priority::Intermediate;
+        return promptOwners.size() == 1 && promptOwners.front() == session
+            ? Priority::PreviousPrompt : Priority::LatestPrompt;
+    }
+
+    Qwen4ExpModel::PrefixSnapshot::Priority
+    Qwen4ExpModel::EvictionPriorityLocked(const PrefixSnapshot &snapshot) const {
         using Priority = PrefixSnapshot::Priority;
-        if (snapshot.priority == Priority::LatestPrompt) return;
-        for (const auto &entry : prefixSnapshots) {
-            if (entry->priority != Priority::Intermediate && entry->cachedLen < snapshot.cachedLen &&
-                entry->MatchesPrefix(snapshot.tokens, snapshot.state.prefixImages))
-                entry->priority = entry->PriorityAfterExtension();
+        if (snapshot.priority != Priority::LatestPrompt) return snapshot.priority;
+        // Rewritten or forked prompts may keep several endpoints for one client.
+        // Under pressure give each client one before keeping a second branch.
+        for (const auto &owner : snapshot.promptOwners) {
+            if (owner.empty()) return Priority::LatestPrompt;
+            const bool hasNewer = std::any_of(prefixSnapshots.begin(), prefixSnapshots.end(), [&](const auto &other) {
+                return other->priority == Priority::LatestPrompt && other->timestamp > snapshot.timestamp &&
+                    std::find(other->promptOwners.begin(), other->promptOwners.end(), owner) != other->promptOwners.end();
+            });
+            if (!hasNewer) return Priority::LatestPrompt;
         }
-        snapshot.priority = Priority::LatestPrompt;
+        return Priority::AlternateBranch;
+    }
+
+    bool Qwen4ExpModel::PlanPrefixUpdateLocked(PrefixUpdate &update) const {
+        if (update.existing) return true;
+        using Priority = PrefixSnapshot::Priority;
+        const auto &next = *update.snapshot;
+        const size_t maxRecords = RecurrentPrefixMaxRecords(maxBatch);
+        const int maxPerRequest = RecurrentPrefixMaxPerRequest();
+        const uint64_t byteLimit = Qwen4PrefixSnapshotByteLimit(threadTpOwner ? threadTpOwner->devices.size() : 1);
+        size_t count = prefixSnapshots.size() + 1;
+        int owned = 1;
+        uint64_t bytes = next.tensorBytes + next.stateBytes;
+        for (const auto &item : prefixSnapshots) {
+            bytes += item->tensorBytes + item->stateBytes;
+            owned += item->requestId == next.requestId;
+        }
+        if (count <= maxRecords && owned <= maxPerRequest && bytes <= byteLimit) return true;
+
+        struct Victim { size_t index; Priority priority; bool unrelated; long long timestamp; };
+        std::vector<Victim> victims;
+        for (size_t i = 0; i < prefixSnapshots.size(); ++i) {
+            const auto &item = prefixSnapshots[i];
+            if (item.use_count() != 1) continue;
+            if (!update.promptEnd && item->priority != Priority::Intermediate) continue;
+            const bool ancestor = item->cachedLen < next.cachedLen && item->MatchesPrefix(next.tokens, next.state.prefixImages);
+            auto priority = update.promptEnd && ancestor ? item->AfterExtension(update.session) : item->priority;
+            if (priority == Priority::LatestPrompt) priority = EvictionPriorityLocked(*item);
+            // Under pressure prefer a superseded/forked turn of this client to
+            // another client's last checkpoint, even after a prompt rewrite.
+            const bool sameOwner = !update.session.empty() && item->promptOwners.size() == 1 &&
+                item->promptOwners.front() == update.session;
+            victims.push_back({i, priority, !(sameOwner || (ancestor && priority != Priority::LatestPrompt)), item->timestamp});
+        }
+        std::sort(victims.begin(), victims.end(), [](const auto &a, const auto &b) {
+            return std::tie(a.priority, a.unrelated, a.timestamp) < std::tie(b.priority, b.unrelated, b.timestamp);
+        });
+        std::vector<bool> removed(prefixSnapshots.size());
+        auto retire = [&](size_t i) {
+            removed[i] = true;
+            bytes -= prefixSnapshots[i]->tensorBytes + prefixSnapshots[i]->stateBytes;
+            --count;
+            owned -= prefixSnapshots[i]->requestId == next.requestId;
+            update.victims.push_back(i);
+        };
+        for (const auto &v : victims) {
+            if (owned <= maxPerRequest) break;
+            if (prefixSnapshots[v.index]->requestId == next.requestId) retire(v.index);
+        }
+        for (const auto &v : victims) {
+            if (count <= maxRecords && bytes <= byteLimit) break;
+            if (!removed[v.index]) retire(v.index);
+        }
+        return owned <= maxPerRequest && count <= maxRecords && bytes <= byteLimit;
+    }
+
+    void Qwen4ExpModel::ApplyPrefixUpdateLocked(const PrefixUpdate &update) {
+        using Priority = PrefixSnapshot::Priority;
+        auto &next = *update.snapshot;
+        for (auto i : update.victims) prefixSnapshots[i].reset();
+        if (!update.victims.empty())
+            prefixSnapshots.erase(std::remove(prefixSnapshots.begin(), prefixSnapshots.end(), nullptr), prefixSnapshots.end());
+        if (update.promptEnd) {
+            auto &owners = next.promptOwners;
+            const auto owner = std::find(owners.begin(), owners.end(), update.session);
+            if (owner == owners.end()) {
+                for (auto &item : prefixSnapshots) {
+                    if (item->priority == Priority::Intermediate || item->cachedLen >= next.cachedLen ||
+                        !item->MatchesPrefix(next.tokens, next.state.prefixImages)) continue;
+                    item->priority = item->AfterExtension(update.session);
+                    auto &previousOwners = item->promptOwners;
+                    previousOwners.erase(std::remove(previousOwners.begin(), previousOwners.end(), update.session),
+                                         previousOwners.end());
+                }
+            } else {
+                owners.erase(owner);
+            }
+            if (owners.size() >= size_t(RecurrentPrefixMaxRecords(maxBatch))) owners.erase(owners.begin());
+            owners.push_back(update.session);
+            next.priority = Priority::LatestPrompt;
+        }
+        next.timestamp = ++prefixSnapshotTimestamp;
+        if (!update.existing) prefixSnapshots.push_back(update.snapshot);
+    }
+
+    void Qwen4ExpModel::OfferPrefixSnapshotLocked(PrefixUpdate update) {
+        if (update.promptEnd && threadTpOwner) {
+            // The coordinator publishes all shards after the forward workers join.
+            stagedTpPrompt = std::move(update);
+        } else if (PlanPrefixUpdateLocked(update)) {
+            ApplyPrefixUpdateLocked(update);
+        }
+    }
+
+    void Qwen4ExpModel::PublishTpPrompt(const std::vector<Qwen4ExpModel *> &models) {
+        std::vector<std::unique_lock<std::mutex>> locks;
+        std::vector<PrefixUpdate> updates;
+        for (auto *model : models) {
+            locks.emplace_back(model->prefixCacheMutex);
+            updates.push_back(std::move(model->stagedTpPrompt));
+            model->stagedTpPrompt = {};
+        }
+        for (size_t r = 0; r < models.size(); ++r) {
+            const auto &candidate = updates[r].snapshot;
+            if (!candidate || updates[r].session != updates[0].session) return;
+            const auto &first = *updates[0].snapshot;
+            if (r && (candidate->cachedLen != first.cachedLen ||
+                !candidate->MatchesPrefix(first.tokens, first.state.prefixImages))) return;
+            if (!models[r]->PlanPrefixUpdateLocked(updates[r])) return;
+        }
+        for (size_t r = 0; r < models.size(); ++r) models[r]->ApplyPrefixUpdateLocked(updates[r]);
     }
 
     void Qwen4ExpModel::MaybeRecordPrefixSnapshot(
@@ -8197,8 +8318,7 @@ namespace fastllm {
             auto existing = FindPrefixSnapshotLocked(
                 state.processedTokens, cachedLen, cachedLen, state.prefixImages);
             if (existing != nullptr) {
-                if (cachedLen == promptLength) MarkPromptBoundaryLocked(*existing);
-                existing->timestamp = ++this->prefixSnapshotTimestamp;
+                OfferPrefixSnapshotLocked({existing, state.prefixSessionKey, cachedLen == promptLength, true, {}});
                 state.lastPrefixSnapshotLen = cachedLen;
                 return;
             }
@@ -8362,6 +8482,7 @@ namespace fastllm {
         snapshot->stateBytes = stateBytes;
         snapshot->tokens = state.processedTokens;
         snapshot->state = state;
+        snapshot->state.prefixSessionKey.clear();
         if (state.mtpState) {
             snapshot->state.mtpState = CloneMtpPrefixState(*state.mtpState, cachedLen);
             if (!snapshot->state.mtpState) return;
@@ -8450,73 +8571,8 @@ namespace fastllm {
             std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
             auto existing = FindPrefixSnapshotLocked(
                 snapshot->tokens, cachedLen, cachedLen, snapshot->state.prefixImages);
-            if (existing) {
-                if (cachedLen == promptLength) MarkPromptBoundaryLocked(*existing);
-                existing->timestamp = ++prefixSnapshotTimestamp;
-                state.lastPrefixSnapshotLen = cachedLen;
-                return;
-            }
-            snapshot->timestamp = ++prefixSnapshotTimestamp;
-            const bool promptEnd = cachedLen == promptLength;
-            const size_t maxRecords = RecurrentPrefixMaxRecords(maxBatch);
-            const int maxPerRequest = RecurrentPrefixMaxPerRequest();
-            int owned = 1;
-            uint64_t recordBytes = snapshotBytes;
-            for (const auto &item : prefixSnapshots) {
-                recordBytes += item->tensorBytes + item->stateBytes;
-                owned += item->requestId == snapshot->requestId;
-            }
-            size_t count = prefixSnapshots.size() + 1;
-            if (owned > maxPerRequest || count > maxRecords || recordBytes > maxSnapshotBytes) {
-                // Plan before removing anything: a checkpoint that cannot fit
-                // must not evict useful history or a pending TP restore.
-                using Priority = PrefixSnapshot::Priority;
-                struct Victim { size_t index; Priority priority; bool unrelated; long long timestamp; };
-                std::vector<Victim> victims;
-                for (size_t i = 0; i < prefixSnapshots.size(); ++i) {
-                    const auto &entry = prefixSnapshots[i];
-                    if (entry.use_count() != 1) continue;
-                    const bool ancestor = entry->cachedLen < cachedLen &&
-                        entry->MatchesPrefix(snapshot->tokens, snapshot->state.prefixImages);
-                    // An exact retry needs a strictly shorter checkpoint to compute
-                    // logits. Keep the preceding turn ahead of disposable snapshots.
-                    const auto priority = promptEnd && ancestor ? entry->PriorityAfterExtension() : entry->priority;
-                    if (!promptEnd && priority != Priority::Intermediate) continue;
-                    victims.push_back({i, priority, !ancestor, entry->timestamp});
-                }
-                std::sort(victims.begin(), victims.end(), [](const auto &a, const auto &b) {
-                    return std::tie(a.priority, a.unrelated, a.timestamp) <
-                           std::tie(b.priority, b.unrelated, b.timestamp);
-                });
-                std::vector<bool> removed(prefixSnapshots.size());
-                auto retire = [&](size_t i) {
-                    removed[i] = true;
-                    recordBytes -= prefixSnapshots[i]->tensorBytes + prefixSnapshots[i]->stateBytes;
-                    --count;
-                };
-                for (const auto &v : victims) {
-                    if (owned <= maxPerRequest) break;
-                    if (prefixSnapshots[v.index]->requestId == snapshot->requestId) {
-                        retire(v.index);
-                        --owned;
-                    }
-                }
-                for (const auto &v : victims) {
-                    if (count <= maxRecords && recordBytes <= maxSnapshotBytes) break;
-                    if (!removed[v.index]) retire(v.index);
-                }
-                if (owned > maxPerRequest || count > maxRecords || recordBytes > maxSnapshotBytes) {
-                    state.lastPrefixSnapshotLen = cachedLen;
-                    return;
-                }
-                size_t kept = 0;
-                for (size_t i = 0; i < removed.size(); ++i) {
-                    if (!removed[i]) prefixSnapshots[kept++] = prefixSnapshots[i];
-                }
-                prefixSnapshots.resize(kept);
-            }
-            if (promptEnd) MarkPromptBoundaryLocked(*snapshot);
-            prefixSnapshots.push_back(snapshot);
+            OfferPrefixSnapshotLocked({existing ? existing : snapshot, state.prefixSessionKey,
+                                       cachedLen == promptLength, bool(existing), {}});
         }
 
         state.lastPrefixSnapshotLen = cachedLen;
@@ -9611,8 +9667,8 @@ namespace fastllm {
         auto prefixSnapshotDue = [&]() {
             int cachedLen = 0;
             bool due = ShouldRecordPrefixSnapshot(
-                pastKeyValues, *requestState, cachedLen);
-            if (due) {
+                pastKeyValues, *requestState, cachedLen, generationConfig.input_token_length);
+            if (due && cachedLen != generationConfig.input_token_length) {
                 std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
                 due = FindPrefixSnapshotLocked(
                     requestState->processedTokens, cachedLen, cachedLen) == nullptr;
@@ -9750,7 +9806,7 @@ namespace fastllm {
                 // rematerialize target recurrent state.  Keep it after the
                 // independent draft state has consumed this prompt chunk so
                 // snapshot bookkeeping cannot perturb prompt alignment.
-                if (!prefill) MaybeRecordPrefixSnapshot(pastKeyValues, *requestState);
+                if (!prefill) MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length);
                 return result;
             }
 
@@ -9782,7 +9838,7 @@ namespace fastllm {
                 mtp.deferredTargetHidden.CopyFrom(finalPairedHidden);
                 mtp.deferredPosition = mtpPositions.back();
                 mtp.hasDeferredTargetHidden = true;
-                MaybeRecordPrefixSnapshot(pastKeyValues, *requestState);
+                MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length);
                 mtp.hasDeferredTargetHidden = false;
                 mtp.deferredPosition = -1;
                 // Data assignment does not release the owned chunk-tail buffer.
@@ -9796,7 +9852,7 @@ namespace fastllm {
                 GenerateMtpProposals(mtp, generationConfig,
                     pairedHidden, mtpTokens, mtpPositions);
                 MaybeRecordPrefixSnapshot(
-                    pastKeyValues, *requestState);
+                    pastKeyValues, *requestState, generationConfig.input_token_length);
             }
 #ifdef USE_CUDA
             // Proposal state can be produced by executor workers with
@@ -11532,6 +11588,7 @@ namespace fastllm {
                 std::lock_guard<std::mutex> guard(stateMutex);
                 auto &state = requestStates[&context->pastKeyValues.front().first];
                 state.cacheOwner = &context->pastKeyValues;
+                state.prefixSessionKey = context->requestMetadata.sessionKey;
                 state.prefixImages = context->prefixImages;
                 if (threadTpState && !state.prefixImages.empty()) {
                     state.processedTokens = snapshot->tokens;
@@ -11584,6 +11641,7 @@ namespace fastllm {
                 auto &state = this->requestStates[&context->pastKeyValues[0].first];
                 state = RequestState();
                 state.cacheOwner = &context->pastKeyValues;
+                state.prefixSessionKey = context->requestMetadata.sessionKey;
                 state.hasMultimodalInput = !context->multimodalInput.empty();
                 state.prefixImages = context->prefixImages;
 #ifdef USE_CUDA
@@ -12310,11 +12368,14 @@ namespace fastllm {
             std::lock_guard<std::mutex> lock(prefixCacheMutex);
             do {
                 auto victim = prefixSnapshots.end();
+                std::pair<PrefixSnapshot::Priority, long long> best;
                 for (auto it = prefixSnapshots.begin(); it != prefixSnapshots.end(); ++it) {
                     if (it->use_count() != 1) continue;
-                    if (victim == prefixSnapshots.end() ||
-                        std::tie((*it)->priority, (*it)->timestamp) <
-                        std::tie((*victim)->priority, (*victim)->timestamp)) victim = it;
+                    const auto score = std::make_pair(EvictionPriorityLocked(**it), (*it)->timestamp);
+                    if (victim == prefixSnapshots.end() || score < best) {
+                        best = score;
+                        victim = it;
+                    }
                 }
                 if (victim == prefixSnapshots.end()) break;
                 prefixSnapshots.erase(victim);

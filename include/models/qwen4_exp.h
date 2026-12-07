@@ -270,6 +270,7 @@ namespace fastllm {
             std::vector<ResponseContext::PrefixImage> prefixImages;
             int mediaEnd = 0;
             std::vector<int> processedTokens;
+            std::string prefixSessionKey;
             int prefixRequestId = 0;
             int lastPrefixSnapshotLen = 0;
             // Keeps snapshot storage alive while restoring fixed linear slots
@@ -489,11 +490,11 @@ namespace fastllm {
         };
 
         struct PrefixSnapshot {
-            enum class Priority { Intermediate, PreviousPrompt, LatestPrompt };
+            enum class Priority { Intermediate, PreviousPrompt, AlternateBranch, LatestPrompt };
             Priority priority = Priority::Intermediate;
-            Priority PriorityAfterExtension() const {
-                return priority == Priority::LatestPrompt ? Priority::PreviousPrompt : Priority::Intermediate;
-            }
+            // Several clients can finish at the same physical checkpoint.
+            std::vector<std::string> promptOwners;
+            Priority AfterExtension(const std::string &session) const;
             int cachedLen = 0;
             int requestId = 0;
             long long timestamp = 0;
@@ -509,6 +510,14 @@ namespace fastllm {
 
             bool MatchesPrefix(const std::vector<int> &input,
                                const std::vector<ResponseContext::PrefixImage> &images) const;
+        };
+
+        struct PrefixUpdate {
+            std::shared_ptr<PrefixSnapshot> snapshot;
+            std::string session;
+            bool promptEnd = false;
+            bool existing = false;
+            std::vector<size_t> victims;
         };
 
         struct PendingPrefixRestore {
@@ -590,6 +599,7 @@ namespace fastllm {
         std::deque<PendingPrefixRestore> pendingPrefixRestores;
         long long prefixSnapshotTimestamp = 0;
         int prefixRequestCounter = 0;
+        PrefixUpdate stagedTpPrompt;
 
         std::vector<uint64_t> pleMultipliers;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -1060,7 +1070,11 @@ namespace fastllm {
         bool ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength = 0) const;
-        void MarkPromptBoundaryLocked(PrefixSnapshot &snapshot);
+        PrefixSnapshot::Priority EvictionPriorityLocked(const PrefixSnapshot &snapshot) const;
+        bool PlanPrefixUpdateLocked(PrefixUpdate &update) const;
+        void ApplyPrefixUpdateLocked(const PrefixUpdate &update);
+        void OfferPrefixSnapshotLocked(PrefixUpdate update);
+        static void PublishTpPrompt(const std::vector<Qwen4ExpModel *> &models);
         void MaybeRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             RequestState &state, int promptLength = 0);

@@ -1005,11 +1005,13 @@ namespace fastllm {
         bool hasMultimodalInput = precomputedEmbedding != nullptr;
         std::vector<ResponseContext::PrefixImage> prefixImages;
         int mediaEnd = 0;
+        std::string prefixSessionKey;
         {
             // Preserve the request-wide restriction even on a later decode
             // call (or a direct one-token ForwardMultimodal call).
             std::lock_guard<std::mutex> lock(stateMutex);
             const auto found = requestStates.find(key);
+            if (found != requestStates.end()) prefixSessionKey = found->second.prefixSessionKey;
             if (hasMultimodalInput && found != requestStates.end()) {
                 prefixImages = found->second.prefixImages;
                 mediaEnd = found->second.mediaEnd;
@@ -1160,6 +1162,8 @@ namespace fastllm {
                         }
                     }
                 }
+                if (generationConfig.causalServingCache)
+                    model.requestStates[&cache.front().first].prefixSessionKey = prefixSessionKey;
                 if (entry->reuseMtpGraphs) {
                     model.requestStates[&cache.front().first].reusableGraphRequest = true;
                 }
@@ -1186,7 +1190,14 @@ namespace fastllm {
                 if (r == 0)
                     result = std::move(tokens);
             });
+            if (std::any_of(tp.ranks.begin(), tp.ranks.end(),
+                [](const auto &rank) { return bool(rank->stagedTpPrompt.snapshot); })) {
+                std::vector<Qwen4ExpModel *> models;
+                for (auto &rank : tp.ranks) models.push_back(rank.get());
+                PublishTpPrompt(models);
+            }
         } catch (...) {
+            for (auto &rank : tp.ranks) rank->stagedTpPrompt = {};
             entry->failed = true;
             throw;
         }

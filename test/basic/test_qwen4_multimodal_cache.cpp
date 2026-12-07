@@ -203,6 +203,83 @@ struct Qwen4PrefixCacheTestAccess {
         return true;
     }
 
+    static bool TestSharedSessionEndpoint() {
+        Qwen4ExpModel model;
+        Configure(model);
+        auto prompt = [&](const char *session, int start, int length) {
+            ResponseContext ctx;
+            ctx.Init(1, FLOAT32, FLOAT32);
+            ctx.requestMetadata.sessionKey = session;
+            model.OnResponseContextCreated(&ctx);
+            Fill(model, ctx, length, start);
+            auto &state = model.requestStates.at(&ctx.pastKeyValues.front().first);
+            model.MaybeRecordPrefixSnapshot(ctx.pastKeyValues, state, length);
+            model.OnResponseContextRemoved(&ctx);
+            return ctx.allTokens;
+        };
+        auto shared = prompt("A", 100, 32);
+        prompt("B", 100, 32);
+        auto other = prompt("C", 200, 32);
+        auto superseded = prompt("B", 100, 34);
+        auto latest = prompt("B", 100, 36);
+        auto fourth = prompt("D", 300, 32);  // Four slots: reclaim B's earlier turn.
+        for (const auto *tokens : {&shared, &other, &latest, &fourth}) {
+            if (!model.FindPrefixSnapshotLocked(*tokens, tokens->size(), tokens->size())) return false;
+        }
+        if (model.FindPrefixSnapshotLocked(superseded, superseded.size(), superseded.size())) return false;
+
+        model.prefixSnapshots.clear();
+        other = prompt("C", 200, 32);
+        prompt("B", 400, 32);
+        prompt("B", 500, 32);
+        latest = prompt("B", 600, 32);
+        prompt("D", 700, 32);
+        return model.FindPrefixSnapshotLocked(other, 32, 32) && model.FindPrefixSnapshotLocked(latest, 32, 32);
+    }
+
+    static bool TestAtomicPromptReplacement() {
+        using Snapshot = Qwen4ExpModel::PrefixSnapshot;
+        Qwen4ExpModel a, b;
+        std::vector<Qwen4ExpModel *> ranks{&a, &b};
+        for (auto *rank : ranks) {
+            auto previous = std::make_shared<Snapshot>();
+            previous->tokens = {1, 2};
+            previous->cachedLen = 2;
+            rank->OfferPrefixSnapshotLocked({previous, "chat", true, false, {}});
+        }
+        auto stage = [](Qwen4ExpModel &rank, int tail, uint64_t bytes = 0) {
+            auto next = std::make_shared<Snapshot>();
+            next->tokens = {1, 2, tail};
+            next->cachedLen = 3;
+            next->tensorBytes = bytes;
+            rank.stagedTpPrompt = {next, "chat", true, false, {}};
+        };
+        auto intact = [&] {
+            for (auto *rank : ranks) {
+                if (rank->prefixSnapshots.size() != 1 || rank->stagedTpPrompt.snapshot ||
+                    rank->prefixSnapshots.front()->priority != Snapshot::Priority::LatestPrompt) return false;
+            }
+            return true;
+        };
+        stage(a, 3);
+        Qwen4ExpModel::PublishTpPrompt(ranks);
+        if (!intact()) return false;
+        stage(a, 3); stage(b, 4);
+        Qwen4ExpModel::PublishTpPrompt(ranks);
+        if (!intact()) return false;
+        stage(a, 3); stage(b, 3, 1ULL << 40);
+        Qwen4ExpModel::PublishTpPrompt(ranks);
+        if (!intact()) return false;
+        stage(a, 3); stage(b, 3);
+        Qwen4ExpModel::PublishTpPrompt(ranks);
+        for (auto *rank : ranks) {
+            if (rank->prefixSnapshots.size() != 2 ||
+                rank->prefixSnapshots.front()->priority != Snapshot::Priority::PreviousPrompt ||
+                rank->prefixSnapshots.back()->priority != Snapshot::Priority::LatestPrompt) return false;
+        }
+        return true;
+    }
+
     static bool TestPromptPriority(int length) {
         Qwen4ExpModel model;
         Configure(model);
@@ -458,6 +535,8 @@ int main() {
     direct.OnResponseContextRemoved(&context);
     check(Qwen4PrefixCacheTestAccess::TestConcurrentPromptBoundaries(), "32 short tool prefixes did not survive");
     SetEnv("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", "4");
+    check(Qwen4PrefixCacheTestAccess::TestSharedSessionEndpoint(), "one session displaced a shared prompt endpoint");
+    check(Qwen4PrefixCacheTestAccess::TestAtomicPromptReplacement(), "partial TP update displaced a recoverable prompt");
     check(Qwen4PrefixCacheTestAccess::TestPromptPriority(length), "intermediate boundary displaced a tool prefix");
     SetEnv("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_MB", "1");
     check(Qwen4PrefixCacheTestAccess::TestPagedSnapshotBudget(), "shared KV charged as a dense snapshot");
