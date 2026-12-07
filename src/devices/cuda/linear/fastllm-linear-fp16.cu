@@ -4676,9 +4676,8 @@ static void FastllmGemvFp32Fp16Row8VocabKernel(
     }
 }
 
-static bool CanUseSm75VocabGemv8(const float *input, const half *weight, int width, int vocab) {
-    return vocab >= 32768 && width % 256 == 0 && ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0 &&
-           FastllmCudaRuntimeArch() == 75;
+static bool CanUseVocabGemv8(const float *input, const half *weight, int width, int vocab) {
+    return vocab >= 32768 && width % 256 == 0 && ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0;
 }
 
 bool fastllm::qwen4::TryDFlashVerifyHead(const Data &input, const Data &weight, Data &output) {
@@ -4693,7 +4692,7 @@ bool fastllm::qwen4::TryDFlashVerifyHead(const Data &input, const Data &weight, 
     auto *x = static_cast<float *>(input.cudaData);
     auto *w = static_cast<half *>(weight.cudaData);
     // Ordinary Linear owns the optimized eight-row launch and its output setup.
-    if (rows == 8 && CanUseSm75VocabGemv8(x, w, width, vocab)) return false;
+    if (rows == 8 && CanUseVocabGemv8(x, w, width, vocab)) return false;
     if (width % 4 == 0 && ((uintptr_t(x) & 15) || (uintptr_t(w) & 7))) return false;
     auto shape = input.dims;
     shape.back() = vocab;
@@ -4731,7 +4730,7 @@ bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight,
     if (n < 8) {
         LaunchFastllmGemmFp32Fp16(cudaInput, (half*)weight.cudaData, cudaOutput, cudaBiasData, n, m, k);
 #ifndef USE_ROCM
-    } else if (n == 8 && CanUseSm75VocabGemv8(cudaInput, static_cast<const half *>(weight.cudaData), m, k)) {
+    } else if (n == 8 && CanUseVocabGemv8(cudaInput, static_cast<const half *>(weight.cudaData), m, k)) {
         const int blocks = (k - 1) / 16 + 1;
         const half *weights = static_cast<const half *>(weight.cudaData);
         const float *offsets = bias.dims.empty() ? nullptr : cudaBiasData;
