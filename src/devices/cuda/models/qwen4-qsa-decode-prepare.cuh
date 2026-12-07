@@ -56,7 +56,7 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
         if (!tid) scale = rsqrtf((sums[0] + sums[1]) / float(dim) + g.eps);
         __syncthreads();
         const float sc = scale;
-        float *dst = r.blocks + uint64_t(block) * dim;
+        float *dst = r.blocks + uint64_t(r.indexPages.Row(block)) * dim;
         for (int e = 0; e < elemsPerThread; ++e) {
             const int d = dBase + e;
             const float nv = vals[e] * sc * ikn[d];
