@@ -15,6 +15,7 @@
 #include "fastllm-kernel-benchmark.cuh"
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 #include "fastllm-bf16-lt.cuh"
+#include "sm75-linear.cuh"
 #endif
 
 #include <algorithm>
@@ -4005,6 +4006,185 @@ void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
     }
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+struct Sm75MultiLinearScatterSpec {
+    half *outputs[FASTLLM_HALF_MULTI_LINEAR_MAX];
+    int offsets[FASTLLM_HALF_MULTI_LINEAR_MAX + 1];
+    int widths[FASTLLM_HALF_MULTI_LINEAR_MAX];
+    int count;
+};
+
+__device__ __forceinline__ void Sm75ScatterHalf(
+        const Sm75MultiLinearScatterSpec &spec, int tok, int col, half val) {
+#pragma unroll
+    for (int i = 0; i < FASTLLM_HALF_MULTI_LINEAR_MAX; ++i) {
+        if (i < spec.count && col >= spec.offsets[i] && col < spec.offsets[i + 1]) {
+            spec.outputs[i][(size_t)tok * spec.widths[i] + (col - spec.offsets[i])] = val;
+            return;
+        }
+    }
+}
+
+// SM75 zero-SMEM register-direct 128-bit FP16xFP16 -> FP32 acc -> FP16 kernel.
+// Supports both MultiLinear direct scatter (SCATTER=true, eliminating packedOut
+// and FastllmSplitPackedRowsHalfVec8Kernel) and single contiguous Linear
+// (SCATTER=false, e.g. out_proj 2048x2048).
+template <int NT, int N_WARPS, int SUBS_W, int K_WARPS, bool SCATTER>
+__global__ __launch_bounds__(N_WARPS * K_WARPS * 32)
+void Sm75Fp16NoSmemKernel(
+        const half * __restrict__ X,
+        const half * __restrict__ W,
+        half * __restrict__ outContig,
+        Sm75MultiLinearScatterSpec spec,
+        int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr int BN = N_WARPS * SUBS_W * 16;
+    constexpr int BM = NT * 8;
+    constexpr int THREADS = N_WARPS * K_WARPS * 32;
+    const int nBase = blockIdx.x * BN;
+    if (nBase >= N) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int wn = warp % N_WARPS;
+    const int wk = warp / N_WARPS;
+    const int lane = tid & 31;
+    const int groupID = lane >> 2;
+    const int tidInGroup = lane & 3;
+
+    float d0[SUBS_W][NT], d1[SUBS_W][NT], d2[SUBS_W][NT], d3[SUBS_W][NT];
+#pragma unroll
+    for (int s = 0; s < SUBS_W; ++s)
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+            d0[s][nt] = d1[s][nt] = d2[s][nt] = d3[s][nt] = 0.0f;
+
+    const half *xRow[NT];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        int r = nt * 8 + groupID;
+        xRow[nt] = X + (size_t)(r < M ? r : 0) * K;
+    }
+    const half *w0[SUBS_W], *w1[SUBS_W];
+#pragma unroll
+    for (int s = 0; s < SUBS_W; ++s) {
+        int r0 = nBase + (wn * SUBS_W + s) * 16 + groupID;
+        w0[s] = W + (size_t)(r0 < N ? r0 : 0) * K;
+        w1[s] = W + (size_t)(r0 + 8 < N ? r0 + 8 : 0) * K;
+    }
+
+    const int numSteps = K >> 5;
+    int st = wk;
+    if (st < numSteps) {
+        uint4 a0[SUBS_W], a1[SUBS_W], xv[NT];
+        int kOff = st * 32 + tidInGroup * 8;
+#pragma unroll
+        for (int s = 0; s < SUBS_W; ++s) {
+            a0[s] = __ldg(reinterpret_cast<const uint4 *>(w0[s] + kOff));
+            a1[s] = __ldg(reinterpret_cast<const uint4 *>(w1[s] + kOff));
+        }
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) xv[nt] = __ldg(reinterpret_cast<const uint4 *>(xRow[nt] + kOff));
+
+        for (;;) {
+            int stN = st + K_WARPS;
+            uint4 a0N[SUBS_W], a1N[SUBS_W], xvN[NT];
+            if (stN < numSteps) {
+                int kN = stN * 32 + tidInGroup * 8;
+#pragma unroll
+                for (int s = 0; s < SUBS_W; ++s) {
+                    a0N[s] = __ldg(reinterpret_cast<const uint4 *>(w0[s] + kN));
+                    a1N[s] = __ldg(reinterpret_cast<const uint4 *>(w1[s] + kN));
+                }
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) xvN[nt] = __ldg(reinterpret_cast<const uint4 *>(xRow[nt] + kN));
+            }
+#pragma unroll
+            for (int s = 0; s < SUBS_W; ++s) {
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    fastllm_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].x, a1[s].x, xv[nt].x);
+                    fastllm_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].y, a1[s].y, xv[nt].y);
+                    fastllm_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].z, a1[s].z, xv[nt].z);
+                    fastllm_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].w, a1[s].w, xv[nt].w);
+                }
+            }
+            if (stN >= numSteps) break;
+            st = stN;
+#pragma unroll
+            for (int s = 0; s < SUBS_W; ++s) { a0[s] = a0N[s]; a1[s] = a1N[s]; }
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) xv[nt] = xvN[nt];
+        }
+    }
+
+    __shared__ float red[K_WARPS][N_WARPS * 16][BM + 1];
+#pragma unroll
+    for (int s = 0; s < SUBS_W; ++s) {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            int c0 = nt * 8 + tidInGroup * 2;
+            red[wk][wn * 16 + groupID    ][c0 + 0] = d0[s][nt];
+            red[wk][wn * 16 + groupID    ][c0 + 1] = d1[s][nt];
+            red[wk][wn * 16 + groupID + 8][c0 + 0] = d2[s][nt];
+            red[wk][wn * 16 + groupID + 8][c0 + 1] = d3[s][nt];
+        }
+        __syncthreads();
+        constexpr int ELEMS = N_WARPS * 16 * BM;
+        for (int idx = tid; idx < ELEMS; idx += THREADS) {
+            int tok = idx / (N_WARPS * 16), loc = idx % (N_WARPS * 16);
+            int wni = loc >> 4, nInSub = loc & 15;
+            int col = nBase + (wni * SUBS_W + s) * 16 + nInSub;
+            if (tok < M && col < N) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int k = 0; k < K_WARPS; ++k) sum += red[k][loc][tok];
+                half hv = __float2half_rn(sum);
+                if constexpr (SCATTER) {
+                    Sm75ScatterHalf(spec, tok, col, hv);
+                } else {
+                    outContig[(size_t)tok * N + col] = hv;
+                }
+            }
+        }
+        if (s + 1 < SUBS_W) __syncthreads();
+    }
+#endif
+}
+
+template <int Rows, int NW, int Subtiles, int KW, bool Scatter>
+static bool LaunchSm75HalfLinear(const half *input, const half *weight,
+        half *output, Sm75MultiLinearScatterSpec spec, int rows, int columns, int inner) {
+    constexpr int tile = NW * Subtiles * 16;
+    constexpr auto kernel = Sm75Fp16NoSmemKernel<Rows, NW, Subtiles, KW, Scatter>;
+    if (!Qwen4HasKernelImage<kernel, 75>()) return false;
+    kernel<<<(columns + tile - 1) / tile, NW * KW * 32, 0, cudaStreamPerThread>>>(
+        input, weight, output, spec, rows, columns, inner);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool TrySm75MultiLinear(const HalfMultiLinearCase &op, const half *weight) {
+    if (op.columns != 2048 || op.rows < 8 || op.rows > 32 ||
+        (op.total != 6176 && !(op.total == 4608 && op.rows <= 24))) return false;
+    Sm75MultiLinearScatterSpec spec{};
+    spec.count = op.count;
+    for (int i = 0; i < op.count; ++i) {
+        spec.outputs[i] = op.outputs[i];
+        spec.widths[i] = op.widths[i];
+        spec.offsets[i + 1] = spec.offsets[i] + op.widths[i];
+    }
+    const auto launch = [&](auto kernel) {
+        return kernel(op.input, weight, nullptr, spec, op.rows, op.total, op.columns);
+    };
+    if (op.rows == 8 && op.total == 4608) return launch(LaunchSm75HalfLinear<1, 1, 1, 4, true>);
+    if (op.rows == 8) return launch(LaunchSm75HalfLinear<1, 1, 2, 4, true>);
+    if (op.rows <= 16) return launch(LaunchSm75HalfLinear<2, 1, 2, 4, true>);
+    if (op.total == 4608) return launch(LaunchSm75HalfLinear<3, 1, 2, 4, true>);
+    if (op.rows <= 24) return launch(LaunchSm75HalfLinear<3, 2, 2, 2, true>);
+    return launch(LaunchSm75HalfLinear<4, 2, 2, 2, true>);
+}
+#endif
+
 bool FastllmCudaHalfMultiLinear(
         const fastllm::Data &input,
         const fastllm::Data *const *weights,
@@ -4077,6 +4257,8 @@ bool FastllmCudaHalfMultiLinear(
         if (aligned) {
             half *packedW = GetPackedHalfWeights(inputDevice, columns, operation.total, weights, count);
             if (packedW) {
+                if (arch == 75 && !(uintptr_t(packedW) & 15) &&
+                    TrySm75MultiLinear(operation, packedW)) return true;
                 half *packedOut = static_cast<half *>(FastllmCudaMalloc(size_t(rows) * operation.total * sizeof(half)));
                 if (packedOut) {
                     const float alphaF = 1.0f, betaF = 0.0f;
@@ -6148,13 +6330,15 @@ bool FastllmCudaQwen4SharedExpert(
     if (isGgufShared && rows < sharedMinRows) {
         return false;
     }
-    const uint64_t sharedMaxRows = (FastllmCudaRuntimeArch() >= 120) ? 64 : 16;
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    const int sharedArch = FastllmCudaRuntimeArch();
+    const bool sm75Shared = sharedArch == 75 && inputWidth == 2048 && intermediate == 256;
+    const uint64_t sharedMaxRows = sharedArch >= 120 ? 64 : (sm75Shared ? 32 : 16);
     const uint64_t cublasCap = (FastllmCudaRuntimeArch() >= 80)
         ? std::max<uint64_t>(sharedMaxRows, SharedCublasMaxRows())
         : sharedMaxRows;
 #else
-    const uint64_t cublasCap = sharedMaxRows;
+    const uint64_t cublasCap = FastllmCudaRuntimeArch() >= 120 ? 64 : 16;
 #endif
     if (rows < 1 || rows > cublasCap || input.cudaData == nullptr ||
         (reinterpret_cast<uintptr_t>(input.cudaData) & 15) != 0) {
@@ -7170,6 +7354,31 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
                 if (n <= 32) return dispatchV2(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
                 return dispatchV2(std::integral_constant<int, 32>{}, std::integral_constant<int, 3>{});
             }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+            if (arch == 75 && !scales && !lrIsHalf &&
+                n >= 17 && n <= 32 && m == 256 && channels == 2048 && groups == 4 &&
+                ((uintptr_t(normalized.cudaData) & 15) == 0) &&
+                ((uintptr_t(lowRank.cudaData) & 15) == 0) &&
+                ((uintptr_t(upWeight.cudaData) & 15) == 0)) {
+                const auto launch = [&](auto ntTag, auto kwTag, auto *out) {
+                    using Out = std::remove_pointer_t<decltype(out)>;
+                    constexpr auto kernel = FastllmQwen4HyperMixSm75NoSmemKernel<
+                        decltype(ntTag)::value, decltype(kwTag)::value, Out>;
+                    if (!Qwen4HasKernelImage<kernel, 75>()) return false;
+                    kernel<<<gridX, 4 * decltype(kwTag)::value * 32, 0, cudaStreamPerThread>>>(
+                        (const float *)normalized.cudaData, (const float *)lowRank.cudaData,
+                        (const half *)upWeight.cudaData, out, n, m, channels);
+                    return cudaGetLastError() == cudaSuccess;
+                };
+                const auto mix = [&](auto *out) {
+                    if (n <= 24) return launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{}, out);
+                    return launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, out);
+                };
+                if (output.dataType == fastllm::DataType::FLOAT16
+                    ? mix(static_cast<half *>(output.cudaData))
+                    : mix(static_cast<float *>(output.cudaData))) return true;
+            }
+#endif
             if (n <= 8 && !lrIsHalf) {
 #if CUDART_VERSION >= 12000
                 if (Qwen4HyperProjectSupportsPdl()) {
@@ -7494,6 +7703,40 @@ static bool Qwen4HyperProjectReference(
             }
         }
     }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (projArch == 75 && !inputIsHalf && !actIsHalf &&
+        n >= 9 && n <= 32 && m == 8192 && downRows == 256 && injectionRows == 4 && groups == 4 &&
+        ((uintptr_t(cudaInputRaw) | uintptr_t(downWeight.cudaData) | uintptr_t(injectionWeight.cudaData)) & 15) == 0) {
+        constexpr int splits = 15;
+        const int total = downRows + injectionRows;
+        fastllm_sm75::SplitPartials partials;
+        const auto project = [&](auto ntTag, auto nwTag, auto subTag) {
+            constexpr int nt = decltype(ntTag)::value, nw = decltype(nwTag)::value, sub = decltype(subTag)::value;
+            constexpr auto kernel = FastllmGemvFp32Fp16HyperProjectSm75NoSmemKernel<nt, nw, sub, 4, splits>;
+            if (!Qwen4HasKernelImage<kernel, 75>() ||
+                !partials.Allocate(size_t(splits) * n * total)) return false;
+            const int tile = nw * sub * 16;
+            kernel<<<dim3((total + tile - 1) / tile, splits), nw * 4 * 32, 0, cudaStreamPerThread>>>(
+                cudaInput, (const half *)downWeight.cudaData, (const half *)injectionWeight.cudaData,
+                partials.Get(), n, m, downRows, injectionRows);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            Sm75HyperProjectFinish<splits><<<(n * total + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                partials.Get(), cudaActivated, cudaInjection, downBias, injectionBias, n, downRows, injectionRows, groups);
+            return cudaGetLastError() == cudaSuccess;
+        };
+        using One = std::integral_constant<int, 1>;
+        using Two = std::integral_constant<int, 2>;
+        const bool ok = n <= 16 ? project(Two{}, Two{}, One{}) :
+                        n <= 24 ? project(std::integral_constant<int, 3>{}, Two{}, One{}) :
+                                  project(std::integral_constant<int, 4>{}, One{}, Two{});
+        if (ok) {
+            FastllmCudaFinishInput(input, cudaInputRaw);
+            FastllmCudaFinishOutput(activated, cudaActivated);
+            FastllmCudaFinishOutput(injection, cudaInjection);
+            return true;
+        }
+    }
+#endif
     SplitKWorkspace scratch;
     const int projRowTile = (n <= 8) ? 8 : ((n <= 16) ? 16 : 32);
     const int projNTiles = (n <= 8) ? 1 : ((n + projRowTile - 1) / projRowTile);
@@ -8511,6 +8754,14 @@ bool FastllmCudaHalfMatMulFloat16WithRouterSpecialization(
 
 bool FastllmCudaHalfMatMulFloat16Fp32(const void *input, const void *weight, void *output, int n, int m, int k) {
     if (!input || !weight || !output || n <= 0 || m <= 0 || k <= 0) return false;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (FastllmCudaRuntimeArch() == 75 && n == 8 && m == 2048 && k == 2048 &&
+        ((uintptr_t(input) & 15) == 0) && ((uintptr_t(weight) & 15) == 0)) {
+        if (LaunchSm75HalfLinear<1, 1, 1, 4, false>(
+                static_cast<const half *>(input), static_cast<const half *>(weight),
+                static_cast<half *>(output), {}, n, k, m)) return true;
+    }
+#endif
     if (FastllmCudaTryHalfMatMulSplitKTC(input, weight, output, n, m, k)) return true;
     const float alpha = 1.f, beta = 0.f;
     return cublasGemmEx(getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
