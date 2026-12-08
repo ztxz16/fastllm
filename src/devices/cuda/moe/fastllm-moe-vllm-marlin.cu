@@ -429,19 +429,17 @@ static bool PrepareNvfp4K64Decode(int device) {
 #endif
 }
 
-template<bool Gate, bool SplitKTail>
+template<bool Gate, int Inter>
 static __global__ void Sm75Nvfp4Prefill(
         const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *, const float *,
         const int4 *scales, const float *global, const int4 *, const int *,
         const int *sorted, const int *expertIds, const int *padded, const float *scores,
         int, bool, int, int rows, int, int, int *locks, bool, bool, bool) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-    constexpr int n = Gate ? 512 : 2048, k = Gate ? 2048 : 256;
-    constexpr bool wideGate = Gate && SplitKTail;
+    constexpr int n = Gate ? (Inter * 2) : 2048, k = Gate ? 2048 : Inter;
     marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE2M1f.id(),
         marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(),
-        wideGate ? 256 : 128, wideGate ? 4 : 2, wideGate ? 16 : 8,
-        4, false, 2, 1, false, false, !SplitKTail, false, false, 0, false, false, SplitKTail>(
+        128, 2, 8, 4, false, 2, 1, false, false, true, false, false, 0, false, false, false>(
         a, b, c, tmp, nullptr, nullptr, scales, global, nullptr, nullptr,
         sorted, expertIds, padded, scores, Gate ? 8 : 1, !Gate, k / 16,
         rows, n, k, locks, false, false, true, blockIdx.x, gridDim.x, blockIdx.y);
@@ -704,15 +702,13 @@ static bool LaunchNvfp4E4M3MarlinMoe(
         return cudaPeekAtLastError() == cudaSuccess;
     };
     if (sm75PrefillRowTiles) {
-        // Keep the existing 64-row padding. The down metadata names the
-        // expert of each 32-row tile and is valid for both projections.
         const int tiles = static_cast<int>(std::min<int64_t>(INT_MAX,
             int64_t(sm75PrefillRowTiles) * (outputColumns / 128)));
-        if (!launch(gate ? Sm75Nvfp4Prefill<true, false> : Sm75Nvfp4Prefill<false, false>,
-                    tiles, 128, kSm75Nvfp4M32N128SharedBytes, row32Experts)) return false;
-        // Only the tail used split-K in the original kernel. Overwrite these
-        // tiles on the same stream with that exact partition and reduction.
-        kernel = gate ? Sm75Nvfp4Prefill<true, true> : Sm75Nvfp4Prefill<false, true>;
+        const bool inter512 = gate ? (outputColumns == 1024) : (inputColumns == 512);
+        MarlinMoeKernelFn prefillFn = inter512
+            ? (gate ? Sm75Nvfp4Prefill<true, 512> : Sm75Nvfp4Prefill<false, 512>)
+            : (gate ? Sm75Nvfp4Prefill<true, 256> : Sm75Nvfp4Prefill<false, 256>);
+        return launch(prefillFn, tiles, 128, kSm75Nvfp4M32N128SharedBytes, row32Experts);
     }
     return launch(kernel, dim3(blocks, paired ? 2 : 1), threads, sharedMemory, expertIds);
 }
@@ -4513,8 +4509,11 @@ static bool RunNvfp4E4M3MarlinMoe(
     const bool narrowPrefill = bf16 && !smallBatch &&
         routes <= cache->experts * 16 && cache->hidden % 256 == 0 &&
         cache->intermediate % 256 == 0;
+    const bool sm75Prefill = !bf16 && !smallBatch && !customActivation && !skipAbsent &&
+        batch >= 2048 && topk == 8 && cache->hidden == 2048 && cache->intermediate == 256 &&
+        FastllmCudaRuntimeArch() == 75;
     const int downBlock = smallBatch ? 8 : (narrowPrefill ? 16 : 32);
-    const int gateBlock = (bf16 || cache->intermediate%128) ? downBlock : (smallBatch ? 8 : 64);
+    const int gateBlock = (bf16 || sm75Prefill || cache->intermediate%128) ? downBlock : (smallBatch ? 8 : 64);
     AwqMarlinRouteStorage *routeStorage =
         EnsureNvfp4E4M3RuntimeCapacity(
             *cache, routes, smallBatch, gateBlock, downBlock);
@@ -4724,9 +4723,6 @@ static bool RunNvfp4E4M3MarlinMoe(
     constexpr int threads = 256;
     const bool sm75Decode = !bf16 && smallBatch && batch <= 32 && topk == 8 &&
         cache->hidden == 2048 && (cache->intermediate == 256 || cache->intermediate == 512) &&
-        FastllmCudaRuntimeArch() == 75;
-    const bool sm75Prefill = !bf16 && !smallBatch && !customActivation && !skipAbsent &&
-        batch >= 2048 && topk == 8 && cache->hidden == 2048 && cache->intermediate == 256 &&
         FastllmCudaRuntimeArch() == 75;
     // The routes are padded to gateBlock per expert and indexed in downBlock rows.
     const int sm75PrefillRowTiles = sm75Prefill
