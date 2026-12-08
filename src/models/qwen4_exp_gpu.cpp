@@ -19,6 +19,10 @@ bool FastllmCudaTryBlock16MoeAddShared(
         fastllm::Data &output, fastllm::Data &gateUp, fastllm::Data &middle,
         fastllm::Data **weights, int count, int parallelJoinLayer,
         const std::function<void()> *beforeReduceHook = nullptr);
+bool FastllmCudaTryNvfp4MarlinAddGatedSharedHalf(
+    const fastllm::Data &input, const fastllm::Data &index, const fastllm::Data &score,
+    const fastllm::Data &shared, const fastllm::Data &sharedGate, fastllm::Data &output,
+    fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, int parallelJoinLayer);
 bool FastllmCudaQwen4MoeJoinFloat16(
         const float *routed, const float *shared, void *output, int count);
 #endif
@@ -193,8 +197,14 @@ namespace fastllm {
         FastllmCudaGraphMarkParallelFork(deviceLayer);
 #endif
         Data sharedGateUp, sharedHidden, sharedGate;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        const bool deferSharedGate = !prepared && !projectedShared && threadTpRank < 0 &&
+            executionMode == ExecutionMode::Gpu && flattened.dataType == FLOAT16 && flattened.dims[0] >= 128;
+#else
+        constexpr bool deferSharedGate = false;
+#endif
         if (prepared) sharedGraph();
-        else if (!projectedShared) RunSharedExpert(mlp, flattened, sharedGateUp, sharedHidden, sharedGate, sharedOutput);
+        else if (!projectedShared) RunSharedExpert(mlp, flattened, sharedGateUp, sharedHidden, sharedGate, sharedOutput, deferSharedGate);
 #ifdef USE_CUDA
         FastllmCudaGraphMarkParallelFirstDone(deviceLayer);
         FastllmCudaGraphMarkParallelSecondBegin(deviceLayer);
@@ -259,6 +269,16 @@ namespace fastllm {
         Data &localOutput = (bf16Reduction || fp16Reduction) ? accumulator : output;
         Data &routedOutput = direct ? localOutput : routed;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (deferSharedGate && direct &&
+            FastllmCudaTryNvfp4MarlinAddGatedSharedHalf(expertInput, index, score, sharedOutput, sharedGate,
+                                                        routedOutput, w1, w2, moeWeights.data(),
+                                                        (int)moeWeights.size(), deviceLayer)) {
+            routedOutput.Reshape(input.dims);
+            ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
+            if (reduceOutput) ThreadTpAllReduce(output);
+            return;
+        }
+        if (deferSharedGate) SigmoidMulTo(sharedOutput, sharedGate);
         if (direct && !prepared && !(qwen4IndependentDecode && bf16Reduction) && !qwen4MtpDecodeEquivalentTarget &&
             executionMode == ExecutionMode::Gpu &&
             expertPrefill.TryMerge(expertInput, index, score, sharedOutput, moeWeights,

@@ -56,9 +56,10 @@ namespace fastllm {
                      this->norm_topk_prob, this->routed_scaling_factor, nullptr);
     }
     void Qwen4ExpModel::RunSharedExpert(const std::string &mlp, Data &flattened, Data &sharedGateUp,
-                                        Data &sharedHidden, Data &sharedGate, Data &sharedResult) {
+                                        Data &sharedHidden, Data &sharedGate, Data &sharedResult,
+                                        bool deferGate) {
 #ifdef USE_CUDA
-        if (FastllmCudaQwen4SharedExpert(flattened,
+        if (!deferGate && FastllmCudaQwen4SharedExpert(flattened,
                                          this->weight[mlp + "shared_expert.gateup_proj.weight"],
                                          this->weight[mlp + "shared_expert.down_proj.weight"],
                                          this->weight[mlp + "shared_expert_gate.weight"],
@@ -93,7 +94,7 @@ namespace fastllm {
         if (!gatedFast) {
             Linear(flattened, this->weight[mlp + "shared_expert_gate.weight"], Data(), sharedGate);
         }
-        SigmoidMulTo(sharedResult, sharedGate);
+        if (!deferGate) SigmoidMulTo(sharedResult, sharedGate);
     }
     void Qwen4ExpModel::PrepareMoERouting(int layer, const Data &input, MoEPrepared &prepared) {
         const std::string mlp = languagePrefix + "layers." + std::to_string(layer) + ".mlp.";

@@ -33,4 +33,12 @@ bool supported();
 int choose(const Operation &op, const std::function<bool()> &reference);
 void execute(const Operation &op, Arithmetic arithmetic);
 size_t workspaceBytes(int rows, int top, int hidden, int intermediate);
+size_t prefillFp4WorkspaceBytes(int rows, int top, int hidden, int intermediate);
+bool executePrefillFp4(const Projection &gate, const Projection &down,
+                       const int *sorted, const int *gateExperts, const int *downExperts,
+                       const int *padded, const float *scores,
+                       const void *input, bool floatInput,
+                       half *gateOutput, void *quantized,
+                       int rows, int top, int expertCount, int hidden, int intermediate,
+                       int tileM, float limit, cudaStream_t stream);
 } // namespace fastllm::cuda::block16

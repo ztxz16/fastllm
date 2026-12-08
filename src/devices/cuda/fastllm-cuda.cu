@@ -2863,6 +2863,32 @@ __global__ void FastllmAddToKernel(half* a, half *b, half alpha, int len) {
     }
 }
 
+#ifndef CUDA_NO_TENSOR_CORE
+template <bool UnitAlpha>
+__global__ void FastllmAddToHalfVec8Kernel(uint4 *__restrict__ a, const uint4 *__restrict__ b, half alpha, int len8) {
+    const int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx < len8) {
+        uint4 va = a[idx];
+        const uint4 vb = b[idx];
+        half2 *ha = reinterpret_cast<half2 *>(&va);
+        const half2 *hb = reinterpret_cast<const half2 *>(&vb);
+        if constexpr (UnitAlpha) {
+            ha[0] = __hadd2(ha[0], hb[0]);
+            ha[1] = __hadd2(ha[1], hb[1]);
+            ha[2] = __hadd2(ha[2], hb[2]);
+            ha[3] = __hadd2(ha[3], hb[3]);
+        } else {
+            const half2 a2 = __half2half2(alpha);
+            ha[0] = __hadd2(ha[0], __hmul2(hb[0], a2));
+            ha[1] = __hadd2(ha[1], __hmul2(hb[1], a2));
+            ha[2] = __hadd2(ha[2], __hmul2(hb[2], a2));
+            ha[3] = __hadd2(ha[3], __hmul2(hb[3], a2));
+        }
+        a[idx] = va;
+    }
+}
+#endif
+
 __global__ void FastllmAddToKernel(__nv_bfloat16* a, __nv_bfloat16 *b, __nv_bfloat16 alpha, int len) {
     int idx = threadIdx.x + blockIdx.x * blockDim.x;
     if (idx < len) {
@@ -8674,7 +8700,23 @@ bool FastllmCudaAddTo(fastllm::Data &input0, const fastllm::Data &input1, float 
     if (input0.dataType == fastllm::DataType::FLOAT32) {
         FastllmAddToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaData, input1Data, alpha, len);
     } else if (input0.dataType == fastllm::DataType::FLOAT16) {
-        FastllmAddToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaData, (half*)input1Data, __float2half_rn(alpha), len);
+#ifndef CUDA_NO_TENSOR_CORE
+        if (len >= 2048 && (len & 7) == 0 &&
+            ((reinterpret_cast<uintptr_t>(cudaData) | reinterpret_cast<uintptr_t>(input1Data)) & 15u) == 0u) {
+            const int len8 = len >> 3;
+            const half hAlpha = __float2half_rn(alpha);
+            if (alpha == 1.0f) {
+                FastllmAddToHalfVec8Kernel<true><<<(len8 + 255) / 256, 256>>>(
+                    reinterpret_cast<uint4 *>(cudaData), reinterpret_cast<const uint4 *>(input1Data), hAlpha, len8);
+            } else {
+                FastllmAddToHalfVec8Kernel<false><<<(len8 + 255) / 256, 256>>>(
+                    reinterpret_cast<uint4 *>(cudaData), reinterpret_cast<const uint4 *>(input1Data), hAlpha, len8);
+            }
+        } else
+#endif
+        {
+            FastllmAddToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaData, (half*)input1Data, __float2half_rn(alpha), len);
+        }
     } else if (input0.dataType == fastllm::DataType::BFLOAT16) {
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
         if (FastllmCudaRuntimeArch() == 90 && len >= 131072 && len % 4 == 0 &&

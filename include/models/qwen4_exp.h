@@ -893,7 +893,8 @@ namespace fastllm {
         };
         void SelectMoEExperts(Data &routerLogits, Data &index, Data &score);
         void RunSharedExpert(const std::string &mlp, Data &input,
-                             Data &gateUp, Data &hidden, Data &gate, Data &output);
+                             Data &gateUp, Data &hidden, Data &gate, Data &output,
+                             bool deferGate = false);
         void PrepareMoERouting(int layer, const Data &input, MoEPrepared &prepared);
         void RunMoE(int layer, const Data &input, Data &output,
                    bool reduceOutput = true, PrefillStageContext *prefill = nullptr,
