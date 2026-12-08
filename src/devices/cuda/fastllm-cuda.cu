@@ -4247,6 +4247,85 @@ __global__ __launch_bounds__(32) void FastllmRMSNormHalf128ExactKernel(
 }
 
 #ifndef USE_ROCM
+struct FastllmRopeFreqs32 {
+    float inverse[32];
+};
+
+// Token-level fused Qwen4 indexer preparation for channels==128, rotary==64.
+// Computes RoPE sin/cos once per token from precomputed inverse frequencies,
+// copies rawKey via vectorized uint4 stores, and keeps the exact reduction
+// order and FP16 rounding of FastllmRMSNormHalf128ExactKernel<true>.
+__global__ __launch_bounds__(256) void FastllmQwen4PrepareIndexer64Kernel(
+        const half * __restrict__ packed, const float * __restrict__ weight,
+        half * __restrict__ query, float eps, half * __restrict__ rawKey,
+        const float * __restrict__ positions, int sequence, int posStride,
+        int heads, FastllmRopeFreqs32 freqs) {
+    constexpr int CHANNELS = 128;
+    const int token = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    __shared__ float shCos[32], shSin[32];
+    const half *tokenPacked = packed + size_t(token) * (heads + 1) * CHANNELS;
+    if (warp == 0) {
+        const float position = float(int(positions[(token / sequence) * posStride + (token % sequence)]));
+        const float angle = __fmul_rn(position, freqs.inverse[lane]);
+        sincosf(angle, &shSin[lane], &shCos[lane]);
+        if (lane < 16) {
+            reinterpret_cast<uint4 *>(rawKey + size_t(token) * CHANNELS)[lane] =
+                reinterpret_cast<const uint4 *>(tokenPacked + size_t(heads) * CHANNELS)[lane];
+        }
+    }
+    __syncthreads();
+
+    const float2 w0 = *reinterpret_cast<const float2 *>(weight + lane * 2);
+    const float2 w1 = *reinterpret_cast<const float2 *>(weight + (lane + 32) * 2);
+    const int halfLane = lane & 15;
+    const float c0 = shCos[halfLane * 2];
+    const float s0 = shSin[halfLane * 2];
+    const float c1 = shCos[halfLane * 2 + 1];
+    const float s1 = shSin[halfLane * 2 + 1];
+    const bool isLow = (lane < 16);
+    const int numWarps = blockDim.x >> 5;
+
+    for (int head = warp; head < heads; head += numWarps) {
+        const half2 *input2 = reinterpret_cast<const half2 *>(tokenPacked + size_t(head) * CHANNELS);
+        half2 *output2 = reinterpret_cast<half2 *>(query + (size_t(token) * heads + head) * CHANNELS);
+
+        float2 value0 = __half22float2(input2[lane]);
+        float2 value1 = __half22float2(input2[lane + 32]);
+        float sum0 = value0.x * value0.x + value0.y * value0.y;
+        float sum1 = value1.x * value1.x + value1.y * value1.y;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum0 += __shfl_down_sync(0xffffffffu, sum0, offset);
+            sum1 += __shfl_down_sync(0xffffffffu, sum1, offset);
+        }
+        float scale = 0.0f;
+        if (lane == 0) {
+            scale = rsqrtf((sum0 + sum1) / CHANNELS + eps);
+        }
+        scale = __shfl_sync(0xffffffffu, scale, 0);
+
+        const half2 h0 = __floats2half2_rn(value0.x * scale * w0.x, value0.y * scale * w0.y);
+        const half2 h1 = __floats2half2_rn(value1.x * scale * w1.x, value1.y * scale * w1.y);
+        output2[lane + 32] = h1;
+
+        const float2 self = __half22float2(h0);
+        const float peerX = __shfl_xor_sync(0xffffffffu, self.x, 16);
+        const float peerY = __shfl_xor_sync(0xffffffffu, self.y, 16);
+        float rx, ry;
+        if (isLow) {
+            rx = __fmaf_rn(self.x, c0, -__fmul_rn(peerX, s0));
+            ry = __fmaf_rn(self.y, c1, -__fmul_rn(peerY, s1));
+        } else {
+            rx = __fmaf_rn(peerX, s0, __fmul_rn(self.x, c0));
+            ry = __fmaf_rn(peerY, s1, __fmul_rn(self.y, c1));
+        }
+        output2[lane] = __floats2half2_rn(rx, ry);
+    }
+}
+
 bool fastllm::qwen4::TryPrepareIndexer(const Data &packed, const Data &weight, const Data &positions,
         int heads, int channels, int rotary, float eps, float theta, Data &query, Data &key) {
     const auto &devices = packed.dataDeviceIds;
@@ -4263,9 +4342,26 @@ bool fastllm::qwen4::TryPrepareIndexer(const Data &packed, const Data &weight, c
     const int batch = packed.dims[0], sequence = packed.dims[1];
     if (!PrepareOutput(query, FLOAT16, {batch, sequence, heads, channels}, devices[0]) ||
         !PrepareOutput(key, FLOAT16, {batch, sequence, channels}, devices[0])) return false;
-    FastllmRMSNormHalf128ExactKernel<true><<<blocks, 32>>>(
-        (const half *)packed.cudaData, (const float *)weight.cudaData, (half *)query.cudaData, eps,
-        (half *)key.cudaData, (const float *)positions.cudaData, sequence, positions.dims[1], heads, rotary, theta);
+    static const bool enableFastQsa = []() {
+        const char *env = std::getenv("FASTLLM_QWEN4_FAST_QSA_PREFILL");
+        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+    }();
+    const uint64_t tokens = uint64_t(batch) * sequence;
+    if (enableFastQsa && rotary == 64 && heads <= 16 && tokens <= INT_MAX &&
+        ((uintptr_t(packed.cudaData) | uintptr_t(query.cudaData) | uintptr_t(key.cudaData)) & 15u) == 0u &&
+        (uintptr_t(weight.cudaData) & 7u) == 0u) {
+        const auto &fullFreqs = FastllmPreciseRopeFrequencies(rotary, theta);
+        FastllmRopeFreqs32 freqs32;
+        std::memcpy(freqs32.inverse, fullFreqs.inverse, sizeof(freqs32.inverse));
+        const int threads = 32 * std::min(heads, 8);
+        FastllmQwen4PrepareIndexer64Kernel<<<(int)tokens, threads>>>(
+            (const half *)packed.cudaData, (const float *)weight.cudaData, (half *)query.cudaData, eps,
+            (half *)key.cudaData, (const float *)positions.cudaData, sequence, positions.dims[1], heads, freqs32);
+    } else {
+        FastllmRMSNormHalf128ExactKernel<true><<<blocks, 32>>>(
+            (const half *)packed.cudaData, (const float *)weight.cudaData, (half *)query.cudaData, eps,
+            (half *)key.cudaData, (const float *)positions.cudaData, sequence, positions.dims[1], heads, rotary, theta);
+    }
     checkCudaErrors("Qwen4 indexer preparation", cudaGetLastError());
     return true;
 }
