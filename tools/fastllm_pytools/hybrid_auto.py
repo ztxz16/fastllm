@@ -302,6 +302,20 @@ def host_memory(proc=Path("/proc"), *, reclaim_file_cache=True):
     return {"total": total, "available": available, "cma": cma}
 
 
+def make_room_for_pinned_kv(archive, budget):
+    # CUDA can pin host KV faster than the kernel reclaims the checkpoint.
+    # Keep the planner's normal runtime reserve for allocations after warmup.
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return
+    try:
+        ram = host_memory(reclaim_file_cache=False)
+        if host_budget(None, ram)[0] < budget:
+            with open(archive, "rb") as source:
+                os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    except (OSError, ValueError):
+        pass  # Advice is optional on restricted proc mounts and filesystems.
+
+
 @dataclass(frozen=True)
 class DFlashBudget:
     weights: int

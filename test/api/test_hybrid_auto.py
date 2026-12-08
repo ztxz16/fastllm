@@ -264,6 +264,22 @@ class PrefillCacheWorkspaceTest(unittest.TestCase):
 
 
 class HostMemoryTest(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "POSIX_FADV_DONTNEED"), "requires POSIX file-cache advice")
+    def test_pinned_kv_advises_loaded_archive_under_memory_pressure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "weights.bin"
+            archive.touch()
+            ram = {"total": 8 * GiB, "available": 3 * GiB}
+            with patch.object(auto, "host_memory", return_value=ram) as memory, \
+                    patch.object(os, "posix_fadvise") as advise:
+                auto.make_room_for_pinned_kv(archive, 2 * GiB)
+                advise.assert_not_called()
+                ram["available"] -= 1
+                auto.make_room_for_pinned_kv(archive, 2 * GiB)
+                memory.assert_called_with(reclaim_file_cache=False)
+                advise.assert_called_once()
+                self.assertEqual(advise.call_args.args[1:], (0, 0, os.POSIX_FADV_DONTNEED))
+
     def make_proc(self, directory, fields=None, zoneinfo=None):
         proc = Path(directory) / "proc"
         (proc / "self").mkdir(parents=True)

@@ -1589,6 +1589,7 @@ class model:
         # 确定配置根目录（用于加载 generation_config.json）
         config_base_path = None
         self.model_path = path
+        self._weight_archive = os.path.abspath(path) if is_basalt and is_gguf_container and id == -99999 else None
         self.mmproj_path = ""
 
         if id != -99999:
@@ -3772,6 +3773,10 @@ class model:
             error = fastllm_lib.set_kvmem_llm_model(*params)
         if error:
             raise ValueError(error.decode("utf-8", errors="replace"))
+        archive = getattr(self, "_weight_archive", None)
+        if enabled and archive and self.get_type() == "qwen4_exp" and sys.platform.startswith("linux"):
+            from .hybrid_auto import make_room_for_pinned_kv
+            make_room_for_pinned_kv(archive, host_mib << 20)
         self.kvmem_enabled = enabled
         if enabled and not fastllm_lib.supports_kvmem_prefix_cache_llm_model(self.model):
             self.save_history = False
