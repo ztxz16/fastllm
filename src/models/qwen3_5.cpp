@@ -25819,6 +25819,7 @@ namespace fastllm {
                         printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s.\n",
                                currentActivate, logPending, kvUsage,
                                spend > 0 ? (float)genTokens / spend : 0.0f);
+                        fflush(stdout);
                         lastRecordTime = nowTime;
                         genTokens = 0;
                     }

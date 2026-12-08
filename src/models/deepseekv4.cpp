@@ -6896,6 +6896,7 @@ namespace fastllm {
                                "context len: %d, Speed: %f tokens / s.\n",
                                alive, pending, aliveLen,
                                spend > 0 ? (float)genTokens / spend : 0.0f);
+                        fflush(stdout);
                         lastRecordTime = nowTime;
                         genTokens = 0;
                     }

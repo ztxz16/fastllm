@@ -552,6 +552,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
                     }
                     printf("[Decode] alive = %d, pending = %d, contextLen = %lld, Speed: %f tokens / s.\n",
                            alive, pending, contextTokens, *generated / seconds);
+                    fflush(stdout);
                     *generated = 0;
                     *lastLog = now;
                 }

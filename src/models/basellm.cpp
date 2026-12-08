@@ -3151,6 +3151,7 @@ namespace fastllm {
                         int logPending = (int)orders.size() - currentActivate;
                         float kvUsage = totalPages > 0 ? busyPages * 100.0f / totalPages : 0;
                         printf("[Decode] alive = %d, pending = %d, context usages: %.1f%%, Speed: %f tokens / s.\n", currentActivate, logPending, kvUsage, (float)genTokens / spend);
+                        fflush(stdout);
                         lastRecordTime = nowTime;
                         genTokens = 0;
                     }
@@ -3351,6 +3352,7 @@ namespace fastllm {
                     }
                     printf("[Decode] alive = %d, pending = %d, contextLen = %lld, Speed: %f tokens / s.\n",
                            alive, pending, contextLength, (float)*generatedTokens / seconds);
+                    fflush(stdout);
                     *lastRecordTime = now; *generatedTokens = 0;
                 }
             }
@@ -4510,6 +4512,7 @@ namespace fastllm {
                                         }
                                     }
                                     printf("[Decode] alive = %d, pending = %d, contextLen = %lld, Speed: %f tokens / s.\n", alive, pending, aliveLen, (float)genTokens / spend);
+                                    fflush(stdout);
                                     lastRecordTime = nowTime;
                                     genTokens = 0;
                                 }
