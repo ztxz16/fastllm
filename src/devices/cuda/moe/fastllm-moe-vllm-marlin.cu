@@ -487,9 +487,6 @@ static bool PrepareNvfp4E4M3MarlinMoeKernels(int device, bool bf16 = false) {
         }
     }
     if (!bf16 && Nvfp4MarlinIsSm75(device)) {
-        if (cudaFuncSetAttribute(Sm75Nvfp4Prefill<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 GetNvfp4E4M3MarlinMoeSharedMemorySize(true, false)) != cudaSuccess)
-            return false;
         ConfigureSm75Nvfp4DecodeKernels();
     }
     return true;
