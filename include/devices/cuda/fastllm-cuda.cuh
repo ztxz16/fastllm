@@ -930,6 +930,13 @@ bool FastllmCudaQwen4QSASelect(const fastllm::Data &query,
                                fastllm::Data &indices, int keyLength,
                                int heads, int headDim, int tokenBudget,
                                int compressRatio, int queryStart);
+bool FastllmCudaQwen4QSASelectBlocksRange(
+                               const fastllm::Data &query,
+                               const fastllm::Data &compressedKeys,
+                               fastllm::Data &selectedBlocks, int keyLength,
+                               int heads, int headDim, int tokenBudget,
+                               int compressRatio, int queryStart,
+                               int rowStart, int rowCount);
 // Fixed-capacity decode helpers used while replaying a CUDA graph.  The
 // logical cache length lives in decodeMeta[0], so every kernel launch keeps
 // the same pointer, grid, and output shape across decode tokens.

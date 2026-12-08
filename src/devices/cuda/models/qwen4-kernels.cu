@@ -4302,6 +4302,268 @@ namespace {
 #endif
     }
 
+    // Multi-SM (SM75+) Tensor Core HMMA QSA score prefill:
+    // BQ=64 queries (256 head-rows) x BK=64 compressed keys, 8 warps (256 threads).
+    // Uses m16n8k8 on SM75 and m16n8k16 on SM80+ with FP32 accumulation and
+    // warp-shuffle 4-head ReLU reduction (zero SMEM reduction traffic).
+    // Split each FP32 compressed key into a leading half and a half residual.
+    __global__ __launch_bounds__(256, 2) void Qwen4QSAScorePrefillHmmaKernel(
+            const half * __restrict__ query, const float * __restrict__ compressedKeys,
+            Qwen4IndexPages pages, float * __restrict__ scores,
+            int rows, int blocks, int queryStart, int compressRatio) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        constexpr int BQ = 64, BK = 64, HEADS = 4;
+        constexpr int BM = BQ * HEADS;
+        constexpr int DIM = 128;
+        constexpr int KD = 32;
+        constexpr int WARPS_M = 4;
+        constexpr int WARPS_N = 2;
+        constexpr int WM_TILES = (BM / WARPS_M) / 16;
+        constexpr int WN_TILES = (BK / WARPS_N) / 8;
+
+        const int firstRow = blockIdx.x * BQ;
+        const int firstKey = blockIdx.y * BK;
+        if (firstRow >= rows || firstKey >= blocks)
+            return;
+        if (queryStart >= 0 && firstKey >= (queryStart + min(rows, firstRow + BQ)) / compressRatio)
+            return;
+
+        __shared__ __align__(16) half shQ[BM][KD];
+        __shared__ __align__(16) half shKHi[BK][KD];
+        __shared__ __align__(16) half shKLo[BK][KD];
+        __shared__ int shPageRow[BK];
+
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int warpM = warp >> 1;
+        const int warpN = warp & 1;
+
+        if (tid < BK) {
+            const int gkey = firstKey + tid;
+            shPageRow[tid] = gkey < blocks ? pages.Row(gkey) : -1;
+        }
+        __syncthreads();
+
+        float acc[WM_TILES][WN_TILES][4];
+#pragma unroll
+        for (int m = 0; m < WM_TILES; ++m)
+#pragma unroll
+            for (int n = 0; n < WN_TILES; ++n)
+                acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
+
+        const int rA_off = lane & 15;
+        const int cA_bit = lane >> 4;
+        const int rB_off = lane & 7;
+        const int cB_bit = (lane >> 3) & 1;
+
+        constexpr int Q_ITERS = (BM * (KD / 8)) / 256;
+        constexpr int K_ITERS = (BK * (KD / 4)) / 256;
+        uint4 qReg[Q_ITERS];
+        float4 kReg[K_ITERS];
+
+        auto loadQReg = [&](int d) {
+#pragma unroll
+            for (int it = 0; it < Q_ITERS; ++it) {
+                const int i = tid + it * 256;
+                const int r = i >> 2;
+                const int chunk = i & 3;
+                const int grow = firstRow + (r >> 2);
+                qReg[it] = (grow < rows)
+                    ? *reinterpret_cast<const uint4 *>(query + (uint64_t(firstRow) * HEADS + r) * DIM + d + chunk * 8)
+                    : make_uint4(0, 0, 0, 0);
+            }
+        };
+        auto loadKReg = [&](int d) {
+#pragma unroll
+            for (int it = 0; it < K_ITERS; ++it) {
+                const int i = tid + it * 256;
+                const int r = i >> 3;
+                const int f4 = i & 7;
+                const int prow = shPageRow[r];
+                kReg[it] = (prow >= 0)
+                    ? *reinterpret_cast<const float4 *>(compressedKeys + uint64_t(prow) * DIM + d + f4 * 4)
+                    : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        };
+        auto storeQK = [&]() {
+#pragma unroll
+            for (int it = 0; it < Q_ITERS; ++it) {
+                const int i = tid + it * 256;
+                const int r = i >> 2;
+                const int chunk = i & 3;
+                *reinterpret_cast<uint4 *>(&shQ[r][(chunk ^ (r & 3)) * 8]) = qReg[it];
+            }
+#pragma unroll
+            for (int it = 0; it < K_ITERS; ++it) {
+                const int i = tid + it * 256;
+                const int r = i >> 3;
+                const int f4 = i & 7;
+                const int chunk = f4 >> 1;
+                const int sub = f4 & 1;
+                const int dstChunk = chunk ^ (r & 3);
+                const float4 fv = kReg[it];
+                const half2 h0 = __floats2half2_rn(fv.x, fv.y);
+                const half2 h1 = __floats2half2_rn(fv.z, fv.w);
+                *reinterpret_cast<uint2 *>(&shKHi[r][dstChunk * 8 + sub * 4]) = make_uint2(
+                    *reinterpret_cast<const uint32_t *>(&h0), *reinterpret_cast<const uint32_t *>(&h1));
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                const half2 l0 = __floats2half2_rn(fv.x - f0.x, fv.y - f0.y);
+                const half2 l1 = __floats2half2_rn(fv.z - f1.x, fv.w - f1.y);
+                *reinterpret_cast<uint2 *>(&shKLo[r][dstChunk * 8 + sub * 4]) = make_uint2(
+                    *reinterpret_cast<const uint32_t *>(&l0), *reinterpret_cast<const uint32_t *>(&l1));
+            }
+        };
+
+        loadQReg(0);
+        loadKReg(0);
+        storeQK();
+        __syncthreads();
+
+        for (int d = 0; d < DIM; d += KD) {
+            if (d + KD < DIM) {
+                loadQReg(d + KD);
+                loadKReg(d + KD);
+            }
+#pragma unroll
+            for (int kk = 0; kk < KD; kk += 16) {
+                const int kc = kk >> 3;
+                unsigned aFrag[WM_TILES][4];
+#pragma unroll
+                for (int m = 0; m < WM_TILES; ++m) {
+                    const int rA = warpM * (WM_TILES * 16) + m * 16 + rA_off;
+                    const int cA = (kc + cA_bit) ^ (rA & 3);
+                    const uint32_t addrA = static_cast<uint32_t>(__cvta_generic_to_shared(&shQ[rA][cA * 8]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(aFrag[m][0]), "=r"(aFrag[m][1]), "=r"(aFrag[m][2]), "=r"(aFrag[m][3])
+                                 : "r"(addrA));
+                }
+#pragma unroll
+                for (int n = 0; n < WN_TILES; n += 2) {
+                    const int rB = warpN * (WN_TILES * 8) + n * 8 + rB_off + ((lane >> 4) * 8);
+                    const int cB = (kc + cB_bit) ^ (rB & 3);
+                    const uint32_t addrB = static_cast<uint32_t>(__cvta_generic_to_shared(&shKHi[rB][cB * 8]));
+                    unsigned b0, b1, b2, b3;
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addrB));
+#pragma unroll
+                    for (int m = 0; m < WM_TILES; ++m) {
+#if __CUDA_ARCH__ >= 800
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                     : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                                     : "r"(aFrag[m][0]), "r"(aFrag[m][1]), "r"(aFrag[m][2]), "r"(aFrag[m][3]), "r"(b0), "r"(b1));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                     : "+f"(acc[m][n+1][0]), "+f"(acc[m][n+1][1]), "+f"(acc[m][n+1][2]), "+f"(acc[m][n+1][3])
+                                     : "r"(aFrag[m][0]), "r"(aFrag[m][1]), "r"(aFrag[m][2]), "r"(aFrag[m][3]), "r"(b2), "r"(b3));
+#else
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                            : "r"(aFrag[m][0]), "r"(aFrag[m][1]), "r"(b0), "r"(aFrag[m][2]), "r"(aFrag[m][3]), "r"(b1));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[m][n+1][0]), "+f"(acc[m][n+1][1]), "+f"(acc[m][n+1][2]), "+f"(acc[m][n+1][3])
+                            : "r"(aFrag[m][0]), "r"(aFrag[m][1]), "r"(b2), "r"(aFrag[m][2]), "r"(aFrag[m][3]), "r"(b3));
+#endif
+                    }
+                    const uint32_t addrBL = static_cast<uint32_t>(__cvta_generic_to_shared(&shKLo[rB][cB * 8]));
+                    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addrBL));
+#pragma unroll
+                    for (int m = 0; m < WM_TILES; ++m) {
+#if __CUDA_ARCH__ >= 800
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                     : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                                     : "r"(aFrag[m][0]), "r"(aFrag[m][1]), "r"(aFrag[m][2]), "r"(aFrag[m][3]), "r"(b0), "r"(b1));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                     : "+f"(acc[m][n+1][0]), "+f"(acc[m][n+1][1]), "+f"(acc[m][n+1][2]), "+f"(acc[m][n+1][3])
+                                     : "r"(aFrag[m][0]), "r"(aFrag[m][1]), "r"(aFrag[m][2]), "r"(aFrag[m][3]), "r"(b2), "r"(b3));
+#else
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                            : "r"(aFrag[m][0]), "r"(aFrag[m][1]), "r"(b0), "r"(aFrag[m][2]), "r"(aFrag[m][3]), "r"(b1));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                            "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%7,%8}, {%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[m][n+1][0]), "+f"(acc[m][n+1][1]), "+f"(acc[m][n+1][2]), "+f"(acc[m][n+1][3])
+                            : "r"(aFrag[m][0]), "r"(aFrag[m][1]), "r"(b2), "r"(aFrag[m][2]), "r"(aFrag[m][3]), "r"(b3));
+#endif
+                    }
+                }
+            }
+            if (d + KD < DIM) {
+                __syncthreads();
+                storeQK();
+                __syncthreads();
+            }
+        }
+
+        const int groupID = lane >> 2;
+        const int tidInGroup = lane & 3;
+        const int headSub = groupID & 3;
+        const int qHalf = groupID >> 2;
+        constexpr float invSqrtDim = 0.08838834764831845f;
+
+#pragma unroll
+        for (int m = 0; m < WM_TILES; ++m) {
+            const int qBase = firstRow + (warpM * WM_TILES + m) * 4;
+            const int row0 = qBase + qHalf;
+            const int row2 = qBase + qHalf + 2;
+            const int valid0 = (row0 < rows) ? (queryStart < 0 ? blocks : min(blocks, (queryStart + row0 + 1) / compressRatio)) : 0;
+            const int valid2 = (row2 < rows) ? (queryStart < 0 ? blocks : min(blocks, (queryStart + row2 + 1) / compressRatio)) : 0;
+#pragma unroll
+            for (int n = 0; n < WN_TILES; ++n) {
+                float v0 = fmaxf(acc[m][n][0], 0.f);
+                float v1 = fmaxf(acc[m][n][1], 0.f);
+                float v2 = fmaxf(acc[m][n][2], 0.f);
+                float v3 = fmaxf(acc[m][n][3], 0.f);
+                v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
+                v2 += __shfl_xor_sync(0xffffffffu, v2, 4);
+                v3 += __shfl_xor_sync(0xffffffffu, v3, 4);
+                v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
+                v2 += __shfl_xor_sync(0xffffffffu, v2, 8);
+                v3 += __shfl_xor_sync(0xffffffffu, v3, 8);
+                if (headSub == 0) {
+                    const int key0 = firstKey + warpN * (WN_TILES * 8) + n * 8 + tidInGroup * 2;
+                    if (key0 + 1 < valid0) {
+                        float *dst0 = scores + uint64_t(row0) * blocks + key0;
+                        if ((reinterpret_cast<uintptr_t>(dst0) & 7u) == 0u) {
+                            *reinterpret_cast<float2 *>(dst0) = make_float2(v0 * invSqrtDim, v1 * invSqrtDim);
+                        } else {
+                            dst0[0] = v0 * invSqrtDim;
+                            dst0[1] = v1 * invSqrtDim;
+                        }
+                    } else if (key0 < valid0) {
+                        scores[uint64_t(row0) * blocks + key0] = v0 * invSqrtDim;
+                    }
+                    if (key0 + 1 < valid2) {
+                        float *dst2 = scores + uint64_t(row2) * blocks + key0;
+                        if ((reinterpret_cast<uintptr_t>(dst2) & 7u) == 0u) {
+                            *reinterpret_cast<float2 *>(dst2) = make_float2(v2 * invSqrtDim, v3 * invSqrtDim);
+                        } else {
+                            dst2[0] = v2 * invSqrtDim;
+                            dst2[1] = v3 * invSqrtDim;
+                        }
+                    } else if (key0 < valid2) {
+                        scores[uint64_t(row2) * blocks + key0] = v2 * invSqrtDim;
+                    }
+                }
+            }
+        }
+#endif
+    }
+
     __device__ __forceinline__ uint32_t Qwen4QSAOrderedFloatBits(
             float value) {
         uint32_t bits = __float_as_uint(value);
@@ -4501,6 +4763,533 @@ namespace {
             : (decodeMeta == nullptr
                 ? blocks : (decodeMeta[0] + 1) / compressRatio);
         Qwen4QSARadixSelectRow<cachedItems, threads>(row, output, rowBlocks, selectedK);
+    }
+
+    // Two-pass 12-bit radix Top-K for multi-row prefill (SM70+).
+    // Pass 1 builds a 4096-bin SMEM histogram over bits [31..20] using vectorized
+    // float4 loads and warp-coalesced atomics on uniform runs. When the pivot bin
+    // has <= MAX_CAND entries (the common case), Pass 2 collects strictly-higher
+    // indices and pivot-bin candidates in a single global pass, resolves exact
+    // 32-bit pivot & ascending-block-ID ties in SMEM, and bitonic-sorts the final
+    // selectedK <= 512 indices. Skewed/constant rows fall back to exact 32-bit
+    // multi-pass radix with identical tie-breaking and physical-order output.
+    template <int THREADS = 512, int MAX_CAND = 2048>
+    __device__ __forceinline__ void Qwen4QSARadixSelectFast2PassRow(
+            const float * __restrict__ row, int32_t * __restrict__ output,
+            int rowBlocks, int selectedK) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if (rowBlocks <= selectedK) {
+            for (int b = threadIdx.x; b < selectedK; b += THREADS) {
+                output[b] = b < rowBlocks ? b : -1;
+            }
+            return;
+        }
+
+        constexpr int BINS = 4096;
+        constexpr int WARPS = THREADS / 32;
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+
+        union SharedMem {
+            uint32_t hist[BINS];
+            struct {
+                uint32_t candKey[MAX_CAND];
+                int32_t  candIdx[MAX_CAND];
+            } cand;
+        };
+        __shared__ SharedMem sm;
+        __shared__ uint32_t subHist[256];
+        __shared__ int32_t  outBuf[512];
+        __shared__ typename cub::BlockScan<uint32_t, THREADS>::TempStorage scan;
+        __shared__ uint32_t shPivotBin, shStrictHigher, shBucketCount, shZeroCount;
+        __shared__ uint32_t shHiCount, shCandCount, shPrefix, shRem, shTiesTaken;
+        __shared__ uint32_t shMinOrd, shMaxOrd;
+        __shared__ uint32_t shWarpHigher[WARPS], shWarpEqual[WARPS];
+        __shared__ uint32_t shWarpChosen[WARPS], shWarpOff[WARPS];
+
+#pragma unroll
+        for (int i = tid; i < BINS; i += THREADS) sm.hist[i] = 0;
+        if (tid == 0) shZeroCount = 0;
+        __syncthreads();
+
+        const int vecCount = rowBlocks >> 2;
+        const float4 *row4 = reinterpret_cast<const float4 *>(row);
+        const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+        uint32_t localZero = 0;
+        if (aligned16) {
+            for (int i = tid; i < vecCount; i += THREADS) {
+                const float4 v = row4[i];
+                const uint32_t o0 = Qwen4QSAOrderedFloatBits(v.x);
+                const uint32_t o1 = Qwen4QSAOrderedFloatBits(v.y);
+                const uint32_t o2 = Qwen4QSAOrderedFloatBits(v.z);
+                const uint32_t o3 = Qwen4QSAOrderedFloatBits(v.w);
+                localZero += (o0 == 0x80000000u) + (o1 == 0x80000000u) +
+                             (o2 == 0x80000000u) + (o3 == 0x80000000u);
+                const uint32_t b0 = o0 >> 20;
+                const uint32_t b1 = o1 >> 20;
+                const uint32_t b2 = o2 >> 20;
+                const uint32_t b3 = o3 >> 20;
+                if (b0 == b1 && b1 == b2 && b2 == b3) {
+                    const unsigned m = __match_any_sync(__activemask(), b0);
+                    if (lane == (__ffs(m) - 1)) atomicAdd(&sm.hist[b0], 4u * __popc(m));
+                } else {
+                    atomicAdd(&sm.hist[b0], 1u);
+                    atomicAdd(&sm.hist[b1], 1u);
+                    atomicAdd(&sm.hist[b2], 1u);
+                    atomicAdd(&sm.hist[b3], 1u);
+                }
+            }
+            const int tailBase = vecCount << 2;
+            if (tailBase + tid < rowBlocks) {
+                const uint32_t o = Qwen4QSAOrderedFloatBits(row[tailBase + tid]);
+                localZero += (o == 0x80000000u);
+                atomicAdd(&sm.hist[o >> 20], 1u);
+            }
+        } else {
+            for (int i = tid; i < rowBlocks; i += THREADS) {
+                const uint32_t o = Qwen4QSAOrderedFloatBits(row[i]);
+                localZero += (o == 0x80000000u);
+                atomicAdd(&sm.hist[o >> 20], 1u);
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) localZero += __shfl_down_sync(0xffffffffu, localZero, off);
+        if (lane == 0 && localZero) atomicAdd(&shZeroCount, localZero);
+        __syncthreads();
+
+        constexpr int BPT = BINS / THREADS;
+        const int baseBin = (BINS - 1) - tid * BPT;
+        uint32_t localSum = 0;
+        uint32_t vals[BPT];
+#pragma unroll
+        for (int j = 0; j < BPT; ++j) {
+            vals[j] = sm.hist[baseBin - j];
+            localSum += vals[j];
+        }
+        uint32_t prefixHigher = 0;
+        cub::BlockScan<uint32_t, THREADS>(scan).ExclusiveSum(localSum, prefixHigher);
+        if (prefixHigher < (uint32_t)selectedK && prefixHigher + localSum >= (uint32_t)selectedK) {
+            uint32_t acc = prefixHigher;
+#pragma unroll
+            for (int j = 0; j < BPT; ++j) {
+                const uint32_t c = vals[j];
+                if (acc < (uint32_t)selectedK && acc + c >= (uint32_t)selectedK) {
+                    shPivotBin = baseBin - j;
+                    shStrictHigher = acc;
+                    shBucketCount = c;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        if (tid == 0) { shHiCount = 0; shCandCount = 0; }
+        __syncthreads();
+
+        const uint32_t pivotBin = shPivotBin;
+        const uint32_t bucketCount = shBucketCount;
+
+        if (bucketCount <= (uint32_t)MAX_CAND && selectedK <= 512) {
+            auto emitItem = [&](uint32_t ord, int32_t idx) {
+                const uint32_t bin = ord >> 20;
+                if (bin > pivotBin) {
+                    const uint32_t pos = atomicAdd(&shHiCount, 1u);
+                    outBuf[pos] = idx;
+                } else if (bin == pivotBin) {
+                    const uint32_t pos = atomicAdd(&shCandCount, 1u);
+                    sm.cand.candKey[pos] = ord;
+                    sm.cand.candIdx[pos] = idx;
+                }
+            };
+            if (aligned16) {
+                for (int i = tid; i < vecCount; i += THREADS) {
+                    const float4 v = row4[i];
+                    const int base = i << 2;
+                    emitItem(Qwen4QSAOrderedFloatBits(v.x), base + 0);
+                    emitItem(Qwen4QSAOrderedFloatBits(v.y), base + 1);
+                    emitItem(Qwen4QSAOrderedFloatBits(v.z), base + 2);
+                    emitItem(Qwen4QSAOrderedFloatBits(v.w), base + 3);
+                }
+                const int tailBase = vecCount << 2;
+                if (tailBase + tid < rowBlocks) {
+                    emitItem(Qwen4QSAOrderedFloatBits(row[tailBase + tid]), tailBase + tid);
+                }
+            } else {
+                for (int i = tid; i < rowBlocks; i += THREADS) {
+                    emitItem(Qwen4QSAOrderedFloatBits(row[i]), i);
+                }
+            }
+            __syncthreads();
+
+            const uint32_t candN = shCandCount;
+            const uint32_t need = (uint32_t)selectedK - shHiCount;
+
+            if (need == candN) {
+                for (uint32_t i = tid; i < candN; i += THREADS) {
+                    outBuf[shHiCount + i] = sm.cand.candIdx[i];
+                }
+            } else {
+                if (tid == 0) { shPrefix = pivotBin << 20; shRem = need; }
+                __syncthreads();
+                constexpr int shifts[3] = {16, 8, 0};
+                constexpr uint32_t masks[3] = {0xfff00000u, 0xffff0000u, 0xffffff00u};
+                constexpr uint32_t bitMask[3] = {0x0fu, 0xffu, 0xffu};
+#pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    const int nb = (r == 0) ? 16 : 256;
+                    if (tid < nb) subHist[tid] = 0;
+                    __syncthreads();
+                    const uint32_t curP = shPrefix;
+                    const uint32_t curRem = shRem;
+                    for (uint32_t i = tid; i < candN; i += THREADS) {
+                        const uint32_t k = sm.cand.candKey[i];
+                        if ((k & masks[r]) == curP) atomicAdd(&subHist[(k >> shifts[r]) & bitMask[r]], 1u);
+                    }
+                    __syncthreads();
+                    const int b = (nb - 1) - tid;
+                    const uint32_t c = (tid < nb) ? subHist[b] : 0u;
+                    uint32_t hi = 0;
+                    cub::BlockScan<uint32_t, THREADS>(scan).ExclusiveSum(c, hi);
+                    if (tid < nb && hi < curRem && hi + c >= curRem) {
+                        shPrefix = curP | ((uint32_t)b << shifts[r]);
+                        shRem = curRem - hi;
+                    }
+                    __syncthreads();
+                }
+                const uint32_t pivot = shPrefix;
+                if (tid == 0) shBucketCount = 0;
+                __syncthreads();
+                for (uint32_t i = tid; i < candN; i += THREADS) {
+                    const uint32_t k = sm.cand.candKey[i];
+                    if (k > pivot) {
+                        const uint32_t pos = atomicAdd(&shHiCount, 1u);
+                        outBuf[pos] = sm.cand.candIdx[i];
+                    } else if (k == pivot) {
+                        atomicAdd(&shBucketCount, 1u);
+                    }
+                }
+                __syncthreads();
+                const uint32_t tiesNeeded = (uint32_t)selectedK - shHiCount;
+                const uint32_t eqCount = shBucketCount;
+                if (tiesNeeded > 0) {
+                    if (tiesNeeded == eqCount) {
+                        for (uint32_t i = tid; i < candN; i += THREADS) {
+                            if (sm.cand.candKey[i] == pivot) {
+                                const uint32_t pos = atomicAdd(&shHiCount, 1u);
+                                outBuf[pos] = sm.cand.candIdx[i];
+                            }
+                        }
+                    } else {
+                        for (uint32_t i = tid; i < candN; i += THREADS) {
+                            sm.cand.candKey[i] = (sm.cand.candKey[i] == pivot)
+                                ? (uint32_t)sm.cand.candIdx[i] : 0xffffffffu;
+                        }
+                        __syncthreads();
+                        if (tid == 0) { shPrefix = 0; shRem = tiesNeeded; }
+                        __syncthreads();
+                        for (int r = 0; r < 4; ++r) {
+                            const int shift = 24 - r * 8;
+                            const uint32_t mask = (r == 0) ? 0u : (~0u << (32 - r * 8));
+                            if (tid < 256) subHist[tid] = 0;
+                            __syncthreads();
+                            const uint32_t curP = shPrefix;
+                            const uint32_t curRem = shRem;
+                            for (uint32_t i = tid; i < candN; i += THREADS) {
+                                const uint32_t idx = sm.cand.candKey[i];
+                                if (idx != 0xffffffffu && (idx & mask) == curP) {
+                                    atomicAdd(&subHist[(idx >> shift) & 0xffu], 1u);
+                                }
+                            }
+                            __syncthreads();
+                            const uint32_t c = (tid < 256) ? subHist[tid] : 0u;
+                            uint32_t lo = 0;
+                            cub::BlockScan<uint32_t, THREADS>(scan).ExclusiveSum(c, lo);
+                            if (tid < 256 && lo < curRem && lo + c >= curRem) {
+                                shPrefix = curP | ((uint32_t)tid << shift);
+                                shRem = curRem - lo;
+                            }
+                            __syncthreads();
+                        }
+                        const uint32_t cutoffIdx = shPrefix;
+                        for (uint32_t i = tid; i < candN; i += THREADS) {
+                            const uint32_t idx = sm.cand.candKey[i];
+                            if (idx <= cutoffIdx) {
+                                const uint32_t pos = atomicAdd(&shHiCount, 1u);
+                                outBuf[pos] = (int32_t)idx;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid >= selectedK) outBuf[tid] = 0x7fffffff;
+            __syncthreads();
+            for (int k = 2; k <= 512; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    const int ixj = tid ^ j;
+                    if (ixj > tid) {
+                        const int32_t a = outBuf[tid];
+                        const int32_t b = outBuf[ixj];
+                        const bool asc = ((tid & k) == 0);
+                        if ((a > b) == asc) { outBuf[tid] = b; outBuf[ixj] = a; }
+                    }
+                    __syncthreads();
+                }
+            }
+            if (tid < selectedK) output[tid] = outBuf[tid];
+            return;
+        }
+
+        // Fast vectorized fallback when pivot bin exceeds MAX_CAND (e.g. ReLU=0 or tied rows).
+        if (tid == 0) {
+            shPrefix = pivotBin << 20;
+            shRem = (uint32_t)selectedK - shStrictHigher;
+            shMinOrd = 0xffffffffu;
+            shMaxOrd = 0u;
+        }
+        __syncthreads();
+        const bool allExactZero = (pivotBin == 0x800u && shZeroCount == bucketCount);
+        if (allExactZero) {
+            if (tid == 0) shPrefix = 0x80000000u;
+            __syncthreads();
+        } else {
+            // Pass 2a: 12-bit histogram on bits [19..8] using sm.hist[4096] + min/max check.
+#pragma unroll
+            for (int i = tid; i < BINS; i += THREADS) sm.hist[i] = 0;
+            __syncthreads();
+            const uint32_t curP12 = shPrefix;
+            const uint32_t curRem12 = shRem;
+            uint32_t lMin = 0xffffffffu, lMax = 0u;
+            auto acc12 = [&](uint32_t ord) {
+                if ((ord & 0xfff00000u) == curP12) {
+                    lMin = min(lMin, ord);
+                    lMax = max(lMax, ord);
+                    atomicAdd(&sm.hist[(ord >> 8) & 0xfffu], 1u);
+                }
+            };
+            if (aligned16) {
+                for (int i = tid; i < vecCount; i += THREADS) {
+                    const float4 v = row4[i];
+                    const uint32_t o0 = Qwen4QSAOrderedFloatBits(v.x);
+                    const uint32_t o1 = Qwen4QSAOrderedFloatBits(v.y);
+                    const uint32_t o2 = Qwen4QSAOrderedFloatBits(v.z);
+                    const uint32_t o3 = Qwen4QSAOrderedFloatBits(v.w);
+                    if (o0 == o1 && o1 == o2 && o2 == o3) {
+                        if ((o0 & 0xfff00000u) == curP12) {
+                            lMin = min(lMin, o0);
+                            lMax = max(lMax, o0);
+                            const uint32_t b = (o0 >> 8) & 0xfffu;
+                            const unsigned m = __match_any_sync(__activemask(), b);
+                            if (lane == (__ffs(m) - 1)) atomicAdd(&sm.hist[b], 4u * __popc(m));
+                        }
+                    } else {
+                        acc12(o0); acc12(o1); acc12(o2); acc12(o3);
+                    }
+                }
+                const int tailBase = vecCount << 2;
+                if (tailBase + tid < rowBlocks) acc12(Qwen4QSAOrderedFloatBits(row[tailBase + tid]));
+            } else {
+                for (int i = tid; i < rowBlocks; i += THREADS) acc12(Qwen4QSAOrderedFloatBits(row[i]));
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                lMin = min(lMin, __shfl_down_sync(0xffffffffu, lMin, off));
+                lMax = max(lMax, __shfl_down_sync(0xffffffffu, lMax, off));
+            }
+            if (lane == 0) {
+                if (lMin != 0xffffffffu) atomicMin(&shMinOrd, lMin);
+                if (lMax != 0u) atomicMax(&shMaxOrd, lMax);
+            }
+            __syncthreads();
+            if (shMinOrd == shMaxOrd) {
+                if (tid == 0) shPrefix = shMinOrd;
+                __syncthreads();
+            } else {
+                uint32_t lSum = 0;
+#pragma unroll
+                for (int j = 0; j < BPT; ++j) {
+                    vals[j] = sm.hist[baseBin - j];
+                    lSum += vals[j];
+                }
+                uint32_t pref = 0;
+                cub::BlockScan<uint32_t, THREADS>(scan).ExclusiveSum(lSum, pref);
+                if (pref < curRem12 && pref + lSum >= curRem12) {
+                    uint32_t acc = pref;
+#pragma unroll
+                    for (int j = 0; j < BPT; ++j) {
+                        const uint32_t c = vals[j];
+                        if (acc < curRem12 && acc + c >= curRem12) {
+                            shPrefix = curP12 | ((uint32_t)(baseBin - j) << 8);
+                            shStrictHigher += acc;
+                            shRem = curRem12 - acc;
+                            break;
+                        }
+                        acc += c;
+                    }
+                }
+                __syncthreads();
+                // Pass 2b: 8-bit histogram on bits [7..0] using subHist[256].
+                if (tid < 256) subHist[tid] = 0;
+                __syncthreads();
+                const uint32_t curP8 = shPrefix;
+                const uint32_t curRem8 = shRem;
+                auto acc8 = [&](uint32_t ord) {
+                    if ((ord & 0xffffff00u) == curP8) {
+                        const uint32_t b = ord & 0xffu;
+                        const unsigned m = __match_any_sync(__activemask(), b);
+                        if (lane == (__ffs(m) - 1)) atomicAdd(&subHist[b], __popc(m));
+                    }
+                };
+                if (aligned16) {
+                    for (int i = tid; i < vecCount; i += THREADS) {
+                        const float4 v = row4[i];
+                        acc8(Qwen4QSAOrderedFloatBits(v.x));
+                        acc8(Qwen4QSAOrderedFloatBits(v.y));
+                        acc8(Qwen4QSAOrderedFloatBits(v.z));
+                        acc8(Qwen4QSAOrderedFloatBits(v.w));
+                    }
+                    const int tailBase = vecCount << 2;
+                    if (tailBase + tid < rowBlocks) acc8(Qwen4QSAOrderedFloatBits(row[tailBase + tid]));
+                } else {
+                    for (int i = tid; i < rowBlocks; i += THREADS) acc8(Qwen4QSAOrderedFloatBits(row[i]));
+                }
+                __syncthreads();
+                const int b8 = 255 - tid;
+                const uint32_t c8 = (tid < 256) ? subHist[b8] : 0u;
+                uint32_t hi8 = 0;
+                cub::BlockScan<uint32_t, THREADS>(scan).ExclusiveSum(c8, hi8);
+                if (tid < 256 && hi8 < curRem8 && hi8 + c8 >= curRem8) {
+                    shPrefix = curP8 | (uint32_t)b8;
+                    shStrictHigher += hi8;
+                    shRem = curRem8 - hi8;
+                }
+                __syncthreads();
+            }
+        }
+        const uint32_t pivot = shPrefix;
+        if (selectedK <= 512) {
+            const uint32_t tiesNeeded = (uint32_t)selectedK - shStrictHigher;
+            if (tid == 0) { shHiCount = 0; shTiesTaken = 0; }
+            __syncthreads();
+            for (int base = 0; base < rowBlocks; base += THREADS) {
+                const int b = base + tid;
+                const bool valid = (b < rowBlocks);
+                const uint32_t ord = valid ? Qwen4QSAOrderedFloatBits(row[b]) : 0u;
+                if (valid && ord > pivot) {
+                    const uint32_t pos = atomicAdd(&shHiCount, 1u);
+                    outBuf[pos] = b;
+                }
+                const uint32_t taken = shTiesTaken;
+                if (taken < tiesNeeded) {
+                    const uint32_t needTies = tiesNeeded - taken;
+                    const bool isEq = valid && (ord == pivot);
+                    const uint32_t m = __ballot_sync(0xffffffffu, isEq);
+                    if (lane == 0) shWarpEqual[warp] = __popc(m);
+                    __syncthreads();
+                    if (warp == 0) {
+                        uint32_t c = (lane < WARPS) ? shWarpEqual[lane] : 0u;
+                        uint32_t sum = c;
+#pragma unroll
+                        for (int s = 1; s < WARPS; s <<= 1) {
+                            uint32_t v = __shfl_up_sync(0xffffffffu, sum, s);
+                            if (lane >= s) sum += v;
+                        }
+                        if (lane < WARPS) shWarpOff[lane] = sum - c;
+                        if (lane == WARPS - 1) shWarpChosen[0] = sum;
+                    }
+                    __syncthreads();
+                    if (isEq) {
+                        const uint32_t rk = shWarpOff[warp] + __popc(m & ((1u << lane) - 1u));
+                        if (rk < needTies) {
+                            const uint32_t pos = atomicAdd(&shHiCount, 1u);
+                            outBuf[pos] = b;
+                        }
+                    }
+                    if (tid == 0) shTiesTaken = taken + min(shWarpChosen[0], needTies);
+                    __syncthreads();
+                    if (shHiCount >= (uint32_t)selectedK) break;
+                }
+            }
+            __syncthreads();
+            if (tid >= selectedK) outBuf[tid] = 0x7fffffff;
+            __syncthreads();
+            for (int k = 2; k <= 512; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    const int ixj = tid ^ j;
+                    if (ixj > tid) {
+                        const int32_t a = outBuf[tid];
+                        const int32_t b = outBuf[ixj];
+                        const bool asc = ((tid & k) == 0);
+                        if ((a > b) == asc) { outBuf[tid] = b; outBuf[ixj] = a; }
+                    }
+                    __syncthreads();
+                }
+            }
+            if (tid < selectedK) output[tid] = outBuf[tid];
+            return;
+        }
+        const int items = (rowBlocks + THREADS - 1) / THREADS;
+        const int begin = warp * items * 32 + lane;
+        uint32_t higher = 0, equal = 0;
+        for (int item = 0; item < items; ++item) {
+            const int b = begin + item * 32;
+            if (b < rowBlocks) {
+                const uint32_t ord = Qwen4QSAOrderedFloatBits(row[b]);
+                higher += (ord > pivot);
+                equal += (ord == pivot);
+            }
+        }
+        for (int offset = 16; offset > 0; offset /= 2) {
+            higher += __shfl_down_sync(0xffffffffu, higher, offset);
+            equal += __shfl_down_sync(0xffffffffu, equal, offset);
+        }
+        if (lane == 0) { shWarpHigher[warp] = higher; shWarpEqual[warp] = equal; }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t ht = 0;
+            for (int w = 0; w < WARPS; ++w) ht += shWarpHigher[w];
+            uint32_t prem = (uint32_t)selectedK - ht, off = 0;
+            for (int w = 0; w < WARPS; ++w) {
+                const uint32_t ch = min(shWarpEqual[w], prem);
+                shWarpChosen[w] = ch;
+                shWarpOff[w] = off;
+                off += shWarpHigher[w] + ch;
+                prem -= ch;
+            }
+        }
+        __syncthreads();
+        uint32_t off = shWarpOff[warp], prem = shWarpChosen[warp];
+        const uint32_t lowerLanes = (1u << lane) - 1u;
+        for (int item = 0; item < items; ++item) {
+            const int b = begin + item * 32;
+            const uint32_t ord = b < rowBlocks ? Qwen4QSAOrderedFloatBits(row[b]) : 0u;
+            const uint32_t eqMask = __ballot_sync(0xffffffffu, b < rowBlocks && ord == pivot);
+            const bool chosen = b < rowBlocks &&
+                (ord > pivot || (ord == pivot && __popc(eqMask & lowerLanes) < prem));
+            const uint32_t chMask = __ballot_sync(0xffffffffu, chosen);
+            if (chosen) output[off + __popc(chMask & lowerLanes)] = b;
+            off += __popc(chMask);
+            prem -= min(prem, (uint32_t)__popc(eqMask));
+        }
+#else
+        Qwen4QSARadixSelectRow<0, THREADS>(row, output, rowBlocks, selectedK);
+#endif
+    }
+
+    template <int THREADS = 512, int MAX_CAND = 2048>
+    __global__ __launch_bounds__(THREADS, 2) void Qwen4QSARadixSelectFast2PassKernel(
+            const float * __restrict__ scores, int32_t * __restrict__ selectedBlocks,
+            int rows, int blocks, int selectedK,
+            int queryStart, int compressRatio,
+            const int32_t *decodeMeta) {
+        const int rowIndex = blockIdx.x;
+        if (rowIndex >= rows) return;
+        const float *row = scores + (uint64_t)rowIndex * blocks;
+        int32_t *output = selectedBlocks + (uint64_t)rowIndex * selectedK;
+        const int dynamicQueryStart =
+            queryStart == -2 && decodeMeta != nullptr ? decodeMeta[0] : queryStart;
+        const int rowBlocks = dynamicQueryStart >= 0
+            ? (dynamicQueryStart + rowIndex + 1) / compressRatio
+            : (decodeMeta == nullptr ? blocks : (decodeMeta[0] + 1) / compressRatio);
+        Qwen4QSARadixSelectFast2PassRow<THREADS, MAX_CAND>(row, output, rowBlocks, selectedK);
     }
 
     __global__ void Qwen4QSAExpandIndicesKernel(
@@ -5928,13 +6717,62 @@ bool FinishFactoredMix(const Data &residual, const Data &scales, const Data &wei
 }
 #endif
 
+// A newer GPU may be running PTX built for an older SM. Only dispatch
+// architecture-specific kernels when their compiled image contains the implementation.
+template<auto Kernel, int MinimumSm>
+static bool Qwen4HasKernelImage() {
+#ifdef USE_ROCM
+    return false;
+#else
+    static thread_local int lastDevice = -1;
+    static thread_local bool supported = false;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    if (device != lastDevice) {
+        cudaFuncAttributes attr{};
+        const auto status = cudaFuncGetAttributes(&attr, Kernel);
+        supported = status == cudaSuccess && attr.ptxVersion >= MinimumSm;
+        if (status != cudaSuccess) cudaGetLastError();
+        lastDevice = device;
+    }
+    return supported;
+#endif
+}
+
 static bool Qwen4SelectBlocksRaw(const float *scores, int32_t *selectedBlocks,
         int rows, int scoreCapacity, int selectedK, int queryStart,
         int compressRatio, const int32_t *decodeMeta) {
     // Bound the per-thread row cache as capacity grows. Wider blocks spread
-    // long decode rows across more warps; batched prefill keeps one small
-    // block per row. Dispatch uses physical capacity so graph replay can
-    // advance the logical length without overrunning a cached specialization.
+    // long decode rows across more warps; batched prefill uses the 2-pass
+    // 12-bit radix selector on SM70+ for large candidate counts. Dispatch uses
+    // physical capacity so graph replay can advance the logical length safely.
+    if (rows > 1 && decodeMeta == nullptr) {
+        if (selectedK > 0 && selectedK <= 512 && scoreCapacity >= 2048 &&
+            Qwen4HasKernelImage<Qwen4QSARadixSelectFast2PassKernel<512, 2048>, 70>()) {
+            Qwen4QSARadixSelectFast2PassKernel<512, 2048><<<rows, 512, 0, cudaStreamPerThread>>>(
+                scores, selectedBlocks, rows, scoreCapacity, selectedK,
+                queryStart, compressRatio, decodeMeta);
+            const cudaError_t fastErr = cudaGetLastError();
+            if (fastErr == cudaSuccess) return true;
+            if (fastErr != cudaErrorInvalidConfiguration &&
+                fastErr != cudaErrorLaunchOutOfResources &&
+                fastErr != cudaErrorNoKernelImageForDevice &&
+                fastErr != cudaErrorInvalidDeviceFunction) {
+                return false;
+            }
+        }
+        if (scoreCapacity >= 32768) {
+            Qwen4QSARadixSelectKernel<0, 1024><<<rows, 1024, 0, cudaStreamPerThread>>>(
+                scores, selectedBlocks, rows, scoreCapacity, selectedK,
+                queryStart, compressRatio, decodeMeta);
+            const cudaError_t wideErr = cudaGetLastError();
+            if (wideErr == cudaSuccess) return true;
+            if (wideErr != cudaErrorInvalidConfiguration &&
+                wideErr != cudaErrorLaunchOutOfResources) {
+                return false;
+            }
+        }
+    }
     auto selectKernel = Qwen4QSARadixSelectKernel<0>;
     int selectThreads = 256;
     if (rows == 1) {
@@ -5991,7 +6829,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         const fastllm::Data &compressedKeys,
         const int32_t *decodeMeta,
         float *scores, int32_t *selectedBlocks,
-        fastllm::Data &indices,
+        fastllm::Data *indices,
         int rows, int scoreCapacity, int selectedK, int outputWidth,
         int heads, int headDim,
         int compressRatio, int queryStart, int keyLength, int firstRow = 0) {
@@ -6006,6 +6844,9 @@ static bool FastllmCudaQwen4QSASelectLaunch(
     const float inverseSqrt = 1.0f / std::sqrt((float)headDim);
     const int activeBlocks = queryStart < 0 ? scoreCapacity
         : std::min(scoreCapacity, (queryStart + rows) / compressRatio);
+    const bool hmmaEligible = decodeMeta == nullptr && rows >= 1 &&
+        rows <= 64 * 65535 && activeBlocks >= 64 && heads == 4 && headDim == 128 &&
+        (activeBlocks + int64_t(63)) / 64 <= 65535;
     bool tiledPrefill = decodeMeta == nullptr && rows >= 16 &&
         rows <= 8 * 65535 && activeBlocks >= 64 && heads == 4 && headDim == 128;
     if (tiledPrefill) {
@@ -6039,6 +6880,23 @@ static bool FastllmCudaQwen4QSASelectLaunch(
             if (error != cudaErrorInvalidConfiguration && error != cudaErrorLaunchOutOfResources &&
                 error != cudaErrorNoKernelImageForDevice && error != cudaErrorInvalidDeviceFunction)
                 return false;
+        }
+        if (hmmaEligible) {
+            if constexpr (std::is_same_v<T, half>) {
+                if (Qwen4HasKernelImage<Qwen4QSAScorePrefillHmmaKernel, 75>() && (uintptr_t(typedQuery) & 15u) == 0u &&
+                    (uintptr_t(Qwen4IndexPayload(compressedKeys)) & 15u) == 0u) {
+                    const dim3 grid((rows + 63) / 64, (activeBlocks + 63) / 64);
+                    Qwen4QSAScorePrefillHmmaKernel<<<grid, 256, 0, cudaStreamPerThread>>>(
+                        typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
+                        rows, scoreCapacity, queryStart, compressRatio);
+                    const cudaError_t error = cudaGetLastError();
+                    if (error == cudaSuccess) return true;
+                    if (error != cudaErrorInvalidConfiguration && error != cudaErrorLaunchOutOfResources &&
+                        error != cudaErrorNoKernelImageForDevice && error != cudaErrorInvalidDeviceFunction) {
+                        return false;
+                    }
+                }
+            }
         }
         if (tiledPrefill) {
             if constexpr (std::is_same_v<T, half>) {
@@ -6090,14 +6948,16 @@ static bool FastllmCudaQwen4QSASelectLaunch(
     if (!scored) return false;
     if (!Qwen4SelectBlocksRaw(scores, selectedBlocks, rows, scoreCapacity,
             selectedK, queryStart, compressRatio, decodeMeta)) return false;
-    const int expandBlocks = std::min<uint64_t>(
-        1024,
-        ((uint64_t)rows * outputWidth + threads - 1) / threads);
-    Qwen4QSAExpandIndicesKernel<<<
-        expandBlocks, threads, 0, cudaStreamPerThread>>>(
-        selectedBlocks, (int32_t*)indices.cudaData + (size_t)firstRow * outputWidth,
-        rows, selectedK, compressRatio, scoreCapacity,
-        keyLength, outputWidth, queryStart, decodeMeta);
+    if (indices != nullptr) {
+        const int expandBlocks = std::min<uint64_t>(
+            1024,
+            ((uint64_t)rows * outputWidth + threads - 1) / threads);
+        Qwen4QSAExpandIndicesKernel<<<
+            expandBlocks, threads, 0, cudaStreamPerThread>>>(
+            selectedBlocks, (int32_t*)indices->cudaData + (size_t)firstRow * outputWidth,
+            rows, selectedK, compressRatio, scoreCapacity,
+            keyLength, outputWidth, queryStart, decodeMeta);
+    }
     DeviceSync();
     return cudaGetLastError() == cudaSuccess;
 }
@@ -6226,13 +7086,61 @@ bool FastllmCudaQwen4QSASelect(
     bool success = true;
     for (int first = 0; first < rows && success; first += tileRows) {
         success = FastllmCudaQwen4QSASelectLaunch(
-            query, compressedKeys, nullptr, scores, selectedBlocks, indices,
+            query, compressedKeys, nullptr, scores, selectedBlocks, &indices,
             std::min(tileRows, rows - first), completeBlocks, selectedK, outputWidth,
             heads, headDim, compressRatio, queryStart < 0 ? queryStart : queryStart + first,
             keyLength, first);
     }
     FastllmCudaFree(scores);
     FastllmCudaFree(selectedBlocks);
+    return success;
+}
+
+bool FastllmCudaQwen4QSASelectBlocksRange(
+        const fastllm::Data &query,
+        const fastllm::Data &compressedKeys,
+        fastllm::Data &selectedBlocks, int keyLength,
+        int heads, int headDim, int tokenBudget,
+        int compressRatio, int queryStart,
+        int rowStart, int rowCount) {
+    const int completeBlocks = compressRatio > 0 ? keyLength / compressRatio : 0;
+    const int selectedK = compressRatio > 0 ? tokenBudget / compressRatio : 0;
+    const int totalRows = heads > 0 && headDim > 0
+        ? (int)(query.Count(0) / ((uint64_t)heads * headDim)) : 0;
+    if (query.dataDevice != fastllm::DataDevice::CUDA ||
+        compressedKeys.dataDevice != fastllm::DataDevice::CUDA ||
+        selectedBlocks.dataDevice != fastllm::DataDevice::CUDA ||
+        compressedKeys.dataDeviceIds != query.dataDeviceIds || selectedBlocks.dataDeviceIds != query.dataDeviceIds ||
+        query.cudaData == nullptr || compressedKeys.cudaData == nullptr ||
+        selectedBlocks.cudaData == nullptr || !Qwen4CudaActivationType(query.dataType) ||
+        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
+        selectedBlocks.dataType != fastllm::DataType::INT32 ||
+        compressedKeys.dims.size() != 2 ||
+        compressedKeys.dims[0] < completeBlocks ||
+        compressedKeys.dims[1] != headDim || totalRows <= 0 || heads <= 0 ||
+        heads > 32 || headDim <= 0 || tokenBudget <= 0 || compressRatio <= 0 ||
+        tokenBudget % compressRatio != 0 || completeBlocks < selectedK ||
+        rowStart < 0 || rowCount <= 0 || int64_t(rowStart) + rowCount > totalRows ||
+        (queryStart != -1 && (queryStart < 0 || int64_t(queryStart) + totalRows > keyLength)) ||
+        selectedBlocks.dims != std::vector<int>({totalRows, selectedK})) {
+        return false;
+    }
+
+    const int tileRows = fastllm::qwen4::QsaScoreTileRows(rowCount, completeBlocks);
+    float *scores = (float*)FastllmCudaMalloc((size_t)tileRows * completeBlocks * sizeof(float));
+    if (scores == nullptr) return false;
+    bool success = true;
+    for (int offset = 0; offset < rowCount && success; offset += tileRows) {
+        const int first = rowStart + offset;
+        const int n = std::min(tileRows, rowCount - offset);
+        int32_t *dst = static_cast<int32_t *>(selectedBlocks.cudaData) + (size_t)first * selectedK;
+        success = FastllmCudaQwen4QSASelectLaunch(
+            query, compressedKeys, nullptr, scores, dst, nullptr,
+            n, completeBlocks, selectedK, 0,
+            heads, headDim, compressRatio, queryStart < 0 ? queryStart : queryStart + first,
+            keyLength, first);
+    }
+    FastllmCudaFree(scores);
     return success;
 }
 
@@ -6469,7 +7377,7 @@ bool FastllmCudaQwen4QSASelectGraph(
     return FastllmCudaQwen4QSASelectLaunch(
         query, compressedKeys, decodeMeta,
         reinterpret_cast<float *>(scores.cudaData),
-        reinterpret_cast<int32_t *>(selectedBlocks.cudaData), indices,
+        reinterpret_cast<int32_t *>(selectedBlocks.cudaData), &indices,
         rows, capacity, selectedK, outputWidth,
         heads, headDim, compressRatio, queryStart,
         capacity * compressRatio);
@@ -9016,7 +9924,9 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         registerPV = cudaFuncGetAttributes(&attributes, Qwen4PagedPrefillPVCoalesced) == cudaSuccess &&
                      attributes.ptxVersion >= 75;
         if (registerPV && arch == 75) {
-            if (cudaFuncSetAttribute(Qwen4BulkQKAsync, cudaFuncAttributePreferredSharedMemoryCarveout,
+            if (cudaFuncSetAttribute(Qwen4BulkQKAsync<false>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
+            if (cudaFuncSetAttribute(Qwen4BulkQKAsync<true>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                      cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
             if (cudaFuncSetAttribute(Qwen4PagedPrefillPVCoalesced, cudaFuncAttributePreferredSharedMemoryCarveout,
                                      cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
@@ -9075,10 +9985,17 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
             if (!address.fp8 && arch >= 75 && dim == 256 && !tiered && rows >= 128 && width >= 512) {
                 if constexpr (resolvedPages) {
                     if (registerPV) {
-                        Qwen4BulkQKAsync<<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
-                            static_cast<const half *>(query.cudaData), keyData, keyIds,
-                            static_cast<half *>(scores.cudaData), rows, heads, groups, pitch,
-                            start, roundedScale, address, width);
+                        if (groups <= 8) {
+                            Qwen4BulkQKAsync<true><<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
+                                static_cast<const half *>(query.cudaData), keyData, keyIds,
+                                static_cast<half *>(scores.cudaData), rows, heads, groups, pitch,
+                                start, roundedScale, address, width);
+                        } else {
+                            Qwen4BulkQKAsync<false><<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
+                                static_cast<const half *>(query.cudaData), keyData, keyIds,
+                                static_cast<half *>(scores.cudaData), rows, heads, groups, pitch,
+                                start, roundedScale, address, width);
+                        }
                     } else {
                         Qwen4BulkQK<resolvedPages><<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
                             static_cast<const half *>(query.cudaData), keyData, keyIds,

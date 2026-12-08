@@ -246,10 +246,14 @@ void TestPagedIndex(int device) {
 void TestTiledSelection(int device) {
     constexpr int chunk = 8192, context = 1 << 20;
     const auto bound = qwen4::QsaPrefillWorkspaceBound(chunk, context, 2048, 4);
-    Check(qwen4::QsaScoreTileRows(chunk, context / 4) == 8 &&
+    Check(qwen4::QsaScoreTileRows(chunk, context / 4) == 20 &&
           bound == qwen4::QsaPrefillWorkspaceBound(chunk, 2 * context, 2048, 4) &&
-          bound == (16LL << 20) + int64_t(chunk) * 2051 * sizeof(int32_t),
+          bound == (36LL << 20) + int64_t(chunk) * 2051 * sizeof(int32_t),
           "long context was charged for all query rows of QSA scores");
+    constexpr int longChunk = 32768;
+    Check(qwen4::QsaPrefillWorkspaceBound(longChunk, context, 2048, 4, true) ==
+          (20LL << 20) + int64_t(longChunk) * (512 + 2051) * sizeof(int32_t),
+          "sharded QSA did not reserve the gathered block IDs for every query row");
     Check(qwen4::QsaPrefillWorkspaceBound(chunk, 2048, 2048, 4) == 0,
           "dense short context was charged for QSA selection");
     Check(qwen4::QsaPrefillWorkspaceBound(1, 16 * context, 2048, 4) >= (16LL << 20),
@@ -266,6 +270,19 @@ void TestTiledSelection(int device) {
     Check(FastllmCudaQwen4QSASelect(q, k, full, length, 1, dim, budget, ratio, firstPos),
           "tiled QSA select failed");
     full.ToDevice(CPU);
+#ifndef USE_ROCM
+    Data selected, expanded;
+    Allocate(selected, INT32, {rows, budget / ratio}, device);
+    constexpr int split = rows / 3;
+    Check(FastllmCudaQwen4QSASelectBlocksRange(q, k, selected, length, 1, dim, budget, ratio, firstPos, split, rows - split) &&
+          FastllmCudaQwen4QSASelectBlocksRange(q, k, selected, length, 1, dim, budget, ratio, firstPos, 0, split),
+          "QSA failed to fill disjoint query slices");
+    Check(FastllmCudaQwen4ExpandSelectedBlocks(selected, length, firstPos, ratio, expanded, nullptr, 0),
+          "sharded QSA expansion failed");
+    expanded.ToDevice(CPU);
+    Check(expanded.dims == full.dims && std::memcmp(expanded.cpuData, full.cpuData, full.GetBytes()) == 0,
+          "QSA row sharding changed causal Top-K indices");
+#endif
     for (int first : {0, 512}) {
         const int n = first ? rows - first : 512;
         Data input, part;

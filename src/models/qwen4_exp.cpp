@@ -12235,7 +12235,7 @@ namespace fastllm {
             const long long growingBytes = budget.kv + budget.additional;
             auto qsaWorkspace = [&](long long poolTokens) -> long long {
                 const int context = static_cast<int>(std::min<long long>(poolTokens, max_positions));
-                return budget.kv > 0 ? qwen4::QsaPrefillWorkspaceBound(prefillRows, context, indexerBudget, ratio) : 0;
+                return budget.kv > 0 ? qwen4::QsaPrefillWorkspaceBound(prefillRows, context, indexerBudget, ratio, targets.size() > 1) : 0;
             };
             auto sharedQsaBytes = [&](long long tokens) -> long long {
                 if (!reserveVerify) return 0;

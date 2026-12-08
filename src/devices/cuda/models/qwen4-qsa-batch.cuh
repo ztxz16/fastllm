@@ -470,8 +470,8 @@ __global__ void ScoresMultiRow(Batch batch, Geometry g, const half * __restrict_
     }
 }
 
-template<class Batch>
-__global__ void SelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t *pagedBatchMeta, int firstRow) {
+template<bool Fast, class Batch>
+__global__ __launch_bounds__((Fast ? 512 : 256), (Fast ? 2 : 1)) void SelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t *pagedBatchMeta, int firstRow) {
     const int row = firstRow + blockIdx.x;
     const Request &r = batch.Find(row);
     const int token = row - r.start, selected = g.budget / g.ratio;
@@ -485,7 +485,9 @@ __global__ void SelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t 
             indices[uint64_t(row) * width + i] = i < length ? i : -1;
         return;
     }
-    if (complete <= 2048) {
+    if constexpr (Fast) {
+        Qwen4QSARadixSelectFast2PassRow<512, 2048>(r.scores + uint64_t(token) * r.capacity, blocks, complete, selected);
+    } else if (complete <= 2048) {
         Qwen4QSARadixSelectRow<8>(r.scores + uint64_t(token) * r.capacity, blocks, complete, selected);
     } else if (complete <= 4096) {
         Qwen4QSARadixSelectRow<16>(r.scores + uint64_t(token) * r.capacity, blocks, complete, selected);
@@ -511,6 +513,17 @@ __global__ void SelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t 
     for (int i = threadIdx.x; i < width; i += blockDim.x)
         indices[uint64_t(row) * width + i] = i < chosen ? blocks[i / g.ratio] * g.ratio + i % g.ratio :
             i - chosen < length % g.ratio ? complete * g.ratio + i - chosen : -1;
+}
+
+template<class Batch>
+static void LaunchSelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t *meta,
+                               int first, int count, int capacity) {
+    if (capacity > 2048 && g.budget / g.ratio <= 512 &&
+        Qwen4HasKernelImage<SelectExpand<true, Batch>, 70>()) {
+        SelectExpand<true><<<count, 512, 0, cudaStreamPerThread>>>(batch, g, indices, meta, first);
+    } else {
+        SelectExpand<false><<<count, 256, 0, cudaStreamPerThread>>>(batch, g, indices, meta, first);
+    }
 }
 
 template<int D>
@@ -1063,9 +1076,8 @@ static void PrepareQsaRequests(const std::vector<Batch> &batches,
                     (half*)query.cudaData, (half*)indexQuery.cudaData, first);
                 Scores<<<dim3((capacity + 7) / 8, count), 256, 0, cudaStreamPerThread>>>(
                     p, g, (const half*)indexQuery.cudaData, first);
-                SelectExpand<<<count, 256, 0, cudaStreamPerThread>>>(
-                    p, g, (int32_t*)indices.cudaData,
-                    pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr, first);
+                LaunchSelectExpand(p, g, (int32_t*)indices.cudaData,
+                    pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr, first, count, capacity);
                 i += count;
             }
         }
@@ -1112,8 +1124,8 @@ static void PrepareQsaRequests(const std::vector<Batch> &batches,
             if (!launchedMulti) {
                 Scores<<<dim3((capacity+7)/8,count),256,0,cudaStreamPerThread>>>(p,g,(const half*)indexQuery.cudaData,first);
             }
-            SelectExpand<<<count,256,0,cudaStreamPerThread>>>(p,g,(int32_t*)indices.cudaData,
-                pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr,first);
+            LaunchSelectExpand(p, g, (int32_t*)indices.cudaData,
+                pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr, first, count, capacity);
             i+=count;
         }
     }

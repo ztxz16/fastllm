@@ -585,12 +585,62 @@ namespace fastllm {
                 const bool useSparseAttention = sequence == 1 ||
                     (sequence > 1 &&
                      keyLength > sparsePrefillMinContext);
-                Qwen4QSASelect(
-                    query, *blockCache, keyLength,
-                    this->indexerHeads, this->indexerHeadDim,
-                    this->indexerBudget, ratio, qsaIndices,
-                    fixedCausalWidth || sequence > 1
-                        ? previousLength : -1);
+                const int qsaQueryStart = (fixedCausalWidth || sequence > 1)
+                    ? previousLength : -1;
+                bool shardedSelected = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+                const int tpSize = ThreadTpWorldSize();
+                if (tpSize >= 2 && tpSize <= sequence &&
+                    sequence >= 64 && qsaQueryStart >= 0 && keyLength / ratio >= this->indexerBudget / ratio &&
+                    query.dataDevice == DataDevice::CUDA &&
+                    blockCache != nullptr && blockCache->dataDevice == DataDevice::CUDA &&
+                    !FastllmCudaGraphIsCapturingFast() &&
+                    !qwen4MtpDecodeEquivalentTarget && !qwen4IndependentDecode) {
+                    const int selectedK = this->indexerBudget / ratio;
+                    // Balance causal work across TP ranks: work(0..m) ~ m*(2*prev + m).
+                    std::vector<int> rowStarts(tpSize, 0), rowCounts(tpSize, 0);
+                    const double p = (double)qsaQueryStart;
+                    const double totalWork = (double)sequence * (2.0 * p + (double)sequence);
+                    int prevCut = 0;
+                    for (int r = 0; r < tpSize; ++r) {
+                        int cut = sequence;
+                        if (r + 1 < tpSize) {
+                            const double frac = (double)(r + 1) / (double)tpSize;
+                            double m = std::sqrt(p * p + frac * totalWork) - p;
+                            cut = (int)std::llround(m);
+                            if (sequence >= tpSize * 64) {
+                                cut = ((cut + 8) / 16) * 16;
+                            }
+                            cut = std::max(prevCut + 1, std::min(sequence - (tpSize - 1 - r), cut));
+                        }
+                        rowStarts[r] = prevCut;
+                        rowCounts[r] = cut - prevCut;
+                        prevCut = cut;
+                    }
+                    Data selected(DataType::INT32, {sequence, selectedK});
+                    Qwen4PrefillTemporaries({&selected});
+                    selected.ToDevice(DataDevice::CUDA, query.dataDeviceIds, false);
+                    selected.Allocate(false);
+                    const bool localOk = FastllmCudaQwen4QSASelectBlocksRange(
+                        query, *blockCache, selected, keyLength,
+                        this->indexerHeads, this->indexerHeadDim,
+                        this->indexerBudget, ratio, qsaQueryStart,
+                        rowStarts[threadTpRank], rowCounts[threadTpRank]);
+                    if (ThreadTpAllTrue(localOk) &&
+                        ThreadTpExchangeQsaSlices(selected, rowStarts, rowCounts) &&
+                        FastllmCudaQwen4ExpandSelectedBlocks(
+                            selected, keyLength, qsaQueryStart, ratio, qsaIndices, nullptr, 0)) {
+                        shardedSelected = true;
+                    }
+                }
+#endif
+                if (!shardedSelected) {
+                    Qwen4QSASelect(
+                        query, *blockCache, keyLength,
+                        this->indexerHeads, this->indexerHeadDim,
+                        this->indexerBudget, ratio, qsaIndices,
+                        qsaQueryStart);
+                }
                 if (useSparseAttention) {
                     qsaMask = Data();
                 } else {

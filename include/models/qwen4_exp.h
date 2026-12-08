@@ -193,6 +193,9 @@ namespace fastllm {
         void StreamHybridThreadTpWeight(const std::string &name, Data &source);
         void PrepareThreadTp();
         void ThreadTpAllReduce(Data &data);
+        bool ThreadTpExchangeQsaSlices(Data &selected, const std::vector<int> &rowStarts,
+                                       const std::vector<int> &rowCounts);
+        int ThreadTpWorldSize() const;
         bool ThreadTpAllTrue(bool value);
         void RemoveThreadTpRequest(const Data *key, bool completed = false);
         std::vector<int> ForwardThreadTp(

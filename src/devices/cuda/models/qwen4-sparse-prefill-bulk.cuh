@@ -133,16 +133,24 @@ __global__ void Qwen4PagedPrefillPV(const half *prob, const half *value, const i
 }
 
 // Async cp.async + ldmatrix + m16n8k16 QK kernel for D=256 paged QSA prefill.
-// Splits D=256 across 4 warps (64 dims/warp => only 16 qFrag regs/thread, ~50 regs total)
-// and double-buffers K (16x256 XOR-swizzled SMEM) and reduction scratch (1 syncthreads/tile).
+// Splits D=256 across 4 warps (64 dims/warp => only 16 qFrag regs/thread, ~50 regs total).
+// When Compact8 is true (groups <= 8), shrinks reduction scratch to 8 heads; on SM75
+// (no cp.async) also uses single-buffered K/red SMEM (10 KB total -> 6 blocks/SM vs 2).
+template <bool Compact8 = false>
 __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
         const half * __restrict__ key, const int * __restrict__ indices,
         half * __restrict__ scores, int rows, int queryHeads, int groups,
         int width, int start, float scale, Qwen4CacheAddress address, int logicalWidth) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int D = 256;
-    __shared__ __align__(16) half kSmem[2][16][256];
-    __shared__ float red[2][4][16][16];
+#if __CUDA_ARCH__ >= 800
+    constexpr int kStages = 2;
+#else
+    constexpr int kStages = Compact8 ? 1 : 2;
+#endif
+    constexpr int kRedHeads = Compact8 ? 8 : 16;
+    __shared__ __align__(16) half kSmem[kStages][16][256];
+    __shared__ float red[kStages][4][kRedHeads][16];
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -282,7 +290,7 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
             const int kc = warp * 8 + kd * 2;
             const int cB = kc + cBBit;
             const uint32_t addrB = static_cast<uint32_t>(
-                __cvta_generic_to_shared(&kSmem[stage][rB][(cB ^ rBSwiz) * 8]));
+                __cvta_generic_to_shared(&kSmem[(kStages == 1) ? 0 : stage][rB][(cB ^ rBSwiz) * 8]));
             unsigned b0, b1, b2, b3;
             asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                          : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addrB));
@@ -313,47 +321,77 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
 #endif
         }
 
-        red[stage][warp][g][pair] = acc0[0];
-        red[stage][warp][g][pair + 1] = acc0[1];
-        red[stage][warp][g + 8][pair] = acc0[2];
-        red[stage][warp][g + 8][pair + 1] = acc0[3];
-        red[stage][warp][g][8 + pair] = acc1[0];
-        red[stage][warp][g][8 + pair + 1] = acc1[1];
-        red[stage][warp][g + 8][8 + pair] = acc1[2];
-        red[stage][warp][g + 8][8 + pair + 1] = acc1[3];
+        const int curStage = (kStages == 1) ? 0 : stage;
+        red[curStage][warp][g][pair] = acc0[0];
+        red[curStage][warp][g][pair + 1] = acc0[1];
+        red[curStage][warp][g][8 + pair] = acc1[0];
+        red[curStage][warp][g][8 + pair + 1] = acc1[1];
+        if constexpr (!Compact8) {
+            red[curStage][warp][g + 8][pair] = acc0[2];
+            red[curStage][warp][g + 8][pair + 1] = acc0[3];
+            red[curStage][warp][g + 8][8 + pair] = acc1[2];
+            red[curStage][warp][g + 8][8 + pair + 1] = acc1[3];
+        }
 
 #if __CUDA_ARCH__ >= 800
         if (hasNext) {
             asm volatile("cp.async.wait_group 0;\n" ::);
         }
+        __syncthreads();
 #else
-        if (hasNext) {
-            const int nxt = stage ^ 1;
+        if constexpr (kStages == 2) {
+            if (hasNext) {
+                const int nxt = stage ^ 1;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int r = warp * 4 + i;
-                const int dstChunk = lane ^ (r & 7);
-                *reinterpret_cast<uint4 *>(&kSmem[nxt][r][dstChunk * 8]) = kPref[i];
+                for (int i = 0; i < 4; ++i) {
+                    const int r = warp * 4 + i;
+                    const int dstChunk = lane ^ (r & 7);
+                    *reinterpret_cast<uint4 *>(&kSmem[nxt][r][dstChunk * 8]) = kPref[i];
+                }
             }
         }
-#endif
         __syncthreads();
+#endif
 
-        // Reduce across 4 warps and write 16x16 FP16 scores (2 elements/thread).
-        // Uses red[stage] while next iteration will write red[stage ^ 1] -> zero extra sync!
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-            const int idx = threadIdx.x + e * 128;
-            const int h = idx >> 4;
-            const int t = idx & 15;
+        // Reduce across 4 warps and write FP16 scores.
+        if constexpr (Compact8) {
+            const int h = threadIdx.x >> 4;
+            const int t = threadIdx.x & 15;
             if (h < count && base + t < width) {
                 const int phys = rowIndices[base + t];
-                const float dot = (red[stage][0][h][t] + red[stage][1][h][t]) +
-                                  (red[stage][2][h][t] + red[stage][3][h][t]);
+                const float dot = (red[curStage][0][h][t] + red[curStage][1][h][t]) +
+                                  (red[curStage][2][h][t] + red[curStage][3][h][t]);
                 scores[(uint64_t(local) * queryHeads + first + h) * width + base + t] =
                     __float2half_rn(phys >= 0 ? dot * scale : (base + t < logicalWidth ? -10000.f : -INFINITY));
             }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int idx = threadIdx.x + e * 128;
+                const int h = idx >> 4;
+                const int t = idx & 15;
+                if (h < count && base + t < width) {
+                    const int phys = rowIndices[base + t];
+                    const float dot = (red[curStage][0][h][t] + red[curStage][1][h][t]) +
+                                      (red[curStage][2][h][t] + red[curStage][3][h][t]);
+                    scores[(uint64_t(local) * queryHeads + first + h) * width + base + t] =
+                        __float2half_rn(phys >= 0 ? dot * scale : (base + t < logicalWidth ? -10000.f : -INFINITY));
+                }
+            }
         }
+#if __CUDA_ARCH__ < 800
+        if constexpr (kStages == 1) {
+            if (hasNext) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int r = warp * 4 + i;
+                    const int dstChunk = lane ^ (r & 7);
+                    *reinterpret_cast<uint4 *>(&kSmem[0][r][dstChunk * 8]) = kPref[i];
+                }
+                __syncthreads();
+            }
+        }
+#endif
         stage ^= 1;
     }
 #endif

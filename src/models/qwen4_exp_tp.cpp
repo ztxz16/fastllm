@@ -749,6 +749,42 @@ namespace fastllm {
 #endif
     }
 
+    int Qwen4ExpModel::ThreadTpWorldSize() const {
+        return (threadTpRank >= 0 && threadTpOwner != nullptr)
+            ? (int)threadTpOwner->devices.size() : 0;
+    }
+
+    bool Qwen4ExpModel::ThreadTpExchangeQsaSlices(Data &selected, const std::vector<int> &rowStarts,
+                                                  const std::vector<int> &rowCounts) {
+#ifdef USE_CUDA
+        if (threadTpRank < 0 || !threadTpOwner) return false;
+        const int tpSize = (int)threadTpOwner->devices.size();
+        if (tpSize < 2 || (int)rowStarts.size() != tpSize || (int)rowCounts.size() != tpSize ||
+            selected.dataDevice != DataDevice::CUDA || selected.cudaData == nullptr ||
+            selected.dataType != DataType::INT32 || selected.dims.size() != 2) {
+            return false;
+        }
+        const int device = threadTpOwner->devices[threadTpRank];
+        const size_t rowBytes = (size_t)selected.dims[1] * sizeof(int32_t);
+#ifndef USE_ROCM
+        if (tpSize == 2 &&
+            FastllmTryTP2DirectP2PExchangeSlices(
+                selected.cudaData,
+                (size_t)rowStarts[0] * rowBytes, (size_t)rowCounts[0] * rowBytes,
+                (size_t)rowStarts[1] * rowBytes, (size_t)rowCounts[1] * rowBytes,
+                device)) {
+            return true;
+        }
+#endif
+        std::vector<int> elemCounts(tpSize);
+        for (int r = 0; r < tpSize; ++r) elemCounts[r] = rowCounts[r] * selected.dims[1];
+        return FastllmNcclAllGatherVInplace(selected.cudaData, elemCounts, DataType::INT32, device);
+#else
+        (void)selected; (void)rowStarts; (void)rowCounts;
+        return false;
+#endif
+    }
+
     void Qwen4ExpModel::ThreadTpAllReduce(Data &data) {
 #ifdef USE_CUDA
         if (threadTpRank < 0)
