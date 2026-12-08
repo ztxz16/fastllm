@@ -372,6 +372,7 @@ struct DeviceHcState {
     cublasLtHandle_t lt = nullptr;
     bool smemConfigured = false;
     std::map<int, DownLtPlan> plans;
+    std::map<const void *, CUtensorMap> mapWCache;
 };
 
 std::mutex gHcStateMutex;
@@ -571,7 +572,17 @@ bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *pr
     void *ltWs = static_cast<uint8_t *>(scratch.ptr) + normBytes + lrBytes;
 
     CUtensorMap mapW{};
-    if (!EncodeFp16Tma(mapW, upWeight.cudaData, LR, D, 32, 32)) return false;
+    {
+        std::lock_guard<std::mutex> lock(gHcStateMutex);
+        auto &cache = gHcStates[device].mapWCache;
+        auto it = cache.find(upWeight.cudaData);
+        if (it != cache.end()) {
+            mapW = it->second;
+        } else {
+            if (!EncodeFp16Tma(mapW, upWeight.cudaData, LR, D, 32, 32)) return false;
+            cache.emplace(upWeight.cudaData, mapW);
+        }
+    }
 
     cudaStream_t stream = cudaStreamPerThread;
     const float4 *rInPtr = static_cast<const float4 *>(residualIn.cudaData);
@@ -584,6 +595,8 @@ bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *pr
     const float *prevInjPtr = hasBlock ? static_cast<const float *>(prevInjection->cudaData) : nullptr;
     const bool blockFp32 = hasBlock && (block->dataType == FLOAT32);
 
+    CUtensorMap mapL{}, mapN{};
+    int encodedCnt = -1;
     for (int first = 0; first < rows; ) {
         const int rem = rows - first;
         const int cnt = (rem <= tileRowsCfg + 128 && rem <= maxTile) ? rem : std::min(rem, maxTile);
@@ -637,11 +650,13 @@ bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *pr
         SiluDiv4HalfInplaceKernel<<<(count2 + 255) / 256, 256, 0, stream>>>(
             reinterpret_cast<half2 *>(lowRank), count2);
 
-        CUtensorMap mapL{}, mapN{};
-        if (!EncodeFp16Tma(mapL, lowRank, LR, cnt, 32, 128) ||
-            !EncodeFp16Tma(mapN, normH, D, cnt, 32, 128)) {
-            AssertInFastLLM(first == 0, "SM120 HC TMA encode failed mid-sequence.");
-            return false;
+        if (cnt != encodedCnt) {
+            if (!EncodeFp16Tma(mapL, lowRank, LR, cnt, 32, 128) ||
+                !EncodeFp16Tma(mapN, normH, D, cnt, 32, 128)) {
+                AssertInFastLLM(first == 0, "SM120 HC TMA encode failed mid-sequence.");
+                return false;
+            }
+            encodedCnt = cnt;
         }
         dim3 grid(N / 32, (cnt + 127) / 128);
         HcUpMixTmaFp32AccKernel<<<grid, 288, sizeof(TmaUpSmem), stream>>>(

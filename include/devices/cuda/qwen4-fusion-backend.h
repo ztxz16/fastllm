@@ -4,6 +4,12 @@ struct FastllmCudaQwen4QSARequest;
 
 namespace fastllm::qwen4 {
 bool RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups);
+bool TryFusedPlePrefillInplace(
+    const Data &embedding, Data &hyperResidual,
+    const Data &keyProjWeight, const Data &valueProjWeight,
+    const Data &normKeyWeight, const Data &normQueryWeight, const Data &normConvWeight,
+    const Data &convWeight, const Data &historyIn, Data &historyOut,
+    int hcCount, int convKernel, int dilation, float eps);
 // Choose the graph input representation before allocating stable metadata.
 bool PreferIndexedQsaDecode(size_t requests, int headDim, int64_t selectedWidth);
 inline bool SupportsSingleProjectedMix(const Data &up, int groups) {

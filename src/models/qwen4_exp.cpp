@@ -10954,6 +10954,25 @@ namespace fastllm {
                                "Qwen4 packed embedding repeat failed");
                 repeatedEmbedding = true;
             }
+            if (!repeatedEmbedding && !precomputedEmbedding &&
+                (inputIds.dataType == FLOAT32 || inputIds.dataType == INT32) &&
+                GetCudaEmbedding() && !GetLowMemMode() && !embeddingWeight.lockInCPU &&
+                embeddingWeight.dataDevice == CUDA &&
+                (embeddingWeight.dataType == BFLOAT16 || embeddingWeight.dataType == FLOAT16 ||
+                 embeddingWeight.dataType == FLOAT32) &&
+                !embeddingWeight.multiDeviceData && embeddingWeight.dataDeviceIds.size() == 1 &&
+                embeddingWeight.dataDeviceIds[0] == FastllmCudaGetDevice() &&
+                embeddingWeight.dims.size() == 2 && embeddingWeight.dims[1] == this->embed_dim) {
+                const auto &deviceIds = embeddingWeight.dataDeviceIds;
+                const_cast<Data &>(inputIds).ToDevice(CUDA, deviceIds);
+                hiddenStates->dataType = FLOAT32;
+                hiddenStates->Resize({batch, inputIds.dims[1], hcCount * embed_dim});
+                hiddenStates->ToDevice(CUDA, deviceIds, false);
+                hiddenStates->Allocate(false);
+                if (qwen4::RepeatDecodeEmbedding(inputIds, embeddingWeight, *hiddenStates, hcCount)) {
+                    repeatedEmbedding = true;
+                }
+            }
 #endif
             if (precomputedEmbedding != nullptr) {
                 AssertInFastLLM(
@@ -11156,6 +11175,87 @@ namespace fastllm {
             if (verificationCapture != nullptr) {
                 verificationCapture->pleInput.CopyFrom(*hiddenStates);
             }
+            bool pleAddedInplace = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (threadTpRank < 0 && verificationCapture == nullptr &&
+                executionMode == ExecutionMode::Gpu &&
+                !FastllmCudaGraphIsCapturingFast() &&
+                hiddenStates->dataDevice == DataDevice::CUDA &&
+                hiddenStates->dataType == DataType::FLOAT32 &&
+                hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
+                hiddenStates->dims[1] >= 2 &&
+                this->hcCount == 4 && this->embed_dim == 2048 && this->pleConvKernel == 4) {
+                Data localEmbedding;
+                Data *embPtr = f.pleGraphEmbedding.dims.empty() ? nullptr : &f.pleGraphEmbedding;
+                if (!embPtr) {
+                    PreparePLEEmbedding(*hiddenStates, inputIds, *requestState, localEmbedding,
+                                        hostInputTokens, &plePrefetch);
+                    embPtr = &localEmbedding;
+                }
+                const std::string ple = languagePrefix + "layers." + std::to_string(pleLayer) + ".ple.";
+                const int channels = this->hcCount * this->embed_dim;
+                const int dilation = this->ngramSize;
+                const int historyLength = (this->pleConvKernel - 1) * dilation;
+                if ((int)requestState->convHistory.size() != historyLength * channels) {
+                    requestState->convHistory.assign((size_t)historyLength * channels, 0.0f);
+                }
+                std::vector<int> targetDeviceIds = hiddenStates->dataDeviceIds;
+                if (targetDeviceIds.empty()) targetDeviceIds = {FastllmCudaGetDevice()};
+                auto sameHistoryDevice = [&](const std::shared_ptr<Data> &history) {
+                    return history != nullptr && history->dataDevice == DataDevice::CUDA &&
+                        history->dataDeviceIds == targetDeviceIds && history->dataType == DataType::FLOAT32 &&
+                        history->dims == std::vector<int>({historyLength, channels}) && history->cudaData != nullptr;
+                };
+                if (requestState->pleConvHistoryTensors[requestState->pleConvHistoryIndex] != nullptr &&
+                    !sameHistoryDevice(requestState->pleConvHistoryTensors[requestState->pleConvHistoryIndex])) {
+                    MaterializePLEHostHistory(*requestState);
+                    requestState->pleConvHistoryTensors[0].reset();
+                    requestState->pleConvHistoryTensors[1].reset();
+                    requestState->pleConvHistoryIndex = 0;
+                }
+                if (!sameHistoryDevice(requestState->pleConvHistoryTensors[requestState->pleConvHistoryIndex])) {
+                    requestState->pleConvHistoryTensors[requestState->pleConvHistoryIndex] =
+                        std::make_shared<Data>(DataType::FLOAT32, std::vector<int>({historyLength, channels}),
+                                               requestState->convHistory);
+                    requestState->pleConvHistoryTensors[requestState->pleConvHistoryIndex]->ToDevice(
+                        DataDevice::CUDA, targetDeviceIds);
+                }
+                const int nextIndex = 1 - requestState->pleConvHistoryIndex;
+                if (!sameHistoryDevice(requestState->pleConvHistoryTensors[nextIndex])) {
+                    requestState->pleConvHistoryTensors[nextIndex] =
+                        std::make_shared<Data>(DataType::FLOAT32, std::vector<int>({historyLength, channels}));
+                    requestState->pleConvHistoryTensors[nextIndex]->ToDevice(
+                        DataDevice::CUDA, targetDeviceIds, false);
+                    requestState->pleConvHistoryTensors[nextIndex]->Allocate(false);
+                }
+                Data &convWeight = this->weight[ple + "conv1d.weight"];
+                if (convWeight.dataType != DataType::FLOAT32) {
+                    convWeight.ToDevice(DataDevice::CPU);
+                    ToDataType(convWeight, DataType::FLOAT32);
+                }
+                convWeight.ToDevice(DataDevice::CUDA, targetDeviceIds);
+                Data &keyW = this->weight[ple + "key_proj.weight"];
+                Data &valW = this->weight[ple + "value_proj.weight"];
+                Data &nkW = this->weight[ple + "norm_key.weight"];
+                Data &nqW = this->weight[ple + "norm_query.weight"];
+                Data &ncW = this->weight[ple + "norm_conv.weight"];
+                keyW.ToDevice(DataDevice::CUDA, targetDeviceIds);
+                valW.ToDevice(DataDevice::CUDA, targetDeviceIds);
+                nkW.ToDevice(DataDevice::CUDA, targetDeviceIds);
+                nqW.ToDevice(DataDevice::CUDA, targetDeviceIds);
+                ncW.ToDevice(DataDevice::CUDA, targetDeviceIds);
+                if (qwen4::TryFusedPlePrefillInplace(
+                        *embPtr, *hiddenStates, keyW, valW, nkW, nqW, ncW, convWeight,
+                        *requestState->pleConvHistoryTensors[requestState->pleConvHistoryIndex],
+                        *requestState->pleConvHistoryTensors[nextIndex],
+                        this->hcCount, this->pleConvKernel, dilation, this->rms_norm_eps)) {
+                    requestState->pleConvHistoryIndex = nextIndex;
+                    pleAddedInplace = true;
+                } else {
+                    RunPLEProjection(*embPtr, *hiddenStates, *requestState, pleOutput, nullptr);
+                }
+            } else
+#endif
             if (threadTpRank >= 0) {
                 RunThreadTpPLE(*hiddenStates, inputIds, *requestState, pleOutput,
                                hostInputTokens, &plePrefetch, !verificationCapture);
@@ -11166,7 +11266,9 @@ namespace fastllm {
                            ? &verificationCapture->pleNormalized : nullptr,
                        f.pleGraphEmbedding.dims.empty() ? nullptr : &f.pleGraphEmbedding);
             }
-            AddTo(*hiddenStates, pleOutput);
+            if (!pleAddedInplace) {
+                AddTo(*hiddenStates, pleOutput);
+            }
             DumpTensorIfRequested("layer_" + std::to_string(layer) +
                                   "_ple", *hiddenStates);
             carriedAttentionNorm.FreeSpace();
