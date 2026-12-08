@@ -121,7 +121,7 @@ bool TryDecodeGdn(const Data &qkv, const Data &alpha, const Data &beta, const Da
 bool TryCaptureGdn(const Data &qkv, const Data &alpha, const Data &beta, const Data &aLog,
                    const Data &dt, Data &state, Data &nextState, GdnHeads heads, Data &core, Data &updates);
 bool TryGdnOutputGate(const Data &core, const Data &z, const Data &weight, DataType activation,
-                      float eps, Data &output);
+                      float eps, Data &output, bool tiledOutput = false, int keyHeads = 0, int valueHeads = 0);
 struct GdnDecodeRow {
     const Data *convolved;
     Data *state;

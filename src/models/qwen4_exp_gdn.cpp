@@ -7,6 +7,9 @@
 #include "devices/cuda/fastllm-prefill-workspace.h"
 #include "models/qwen4_paged_cache.h"
 #endif
+#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
+#include "devices/cuda/qwen4-resident-gdn.h"
+#endif
 #include <cmath>
 
 namespace fastllm {
@@ -430,6 +433,30 @@ namespace fastllm {
                 convWeight.dataDeviceIds != activeConvDeviceIds) {
                 convWeight.ToDevice(activeConvDevice, activeConvDeviceIds);
             }
+#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
+            const char *resident = std::getenv("FASTLLM_QWEN4_SM120_GDN_PREFILL");
+            const bool useResident = resident ? std::string(resident) == "1" : convWeight.isBasaltWeight;
+            if (useResident && !capture && !recurrentUpdates && batch == 1 &&
+                num_k_heads == 16 && num_v_heads == 32 && head_k_dim == 128 && head_v_dim == 128 &&
+                sequence >= 256 && dataType == FLOAT16) {
+                Data gated;
+                Data &affine = weight[linear + "norm.weight"];
+                affine.ToDevice(activeConvDevice, activeConvDeviceIds);
+                Data &projection = weight[linear + "out_proj.weight"];
+                const bool tiledOutput = !outputProjectionInput && GdnOutputUsesTiledLayout(projection);
+                if (TrySm120GdnPrompt(qkv, convWeight, pastConv, decay, beta, z, affine,
+                                      pastRecurrent, gated, sequence, rms_norm_eps, tiledOutput)) {
+                    pastConv.expansionDims = pastConv.dims;
+                    if (outputProjectionInput) {
+                        outputProjectionInput->CopyFrom(gated);
+                    } else {
+                        Linear(gated, projection, Data(), output);
+                        ThreadTpAllReduce(output);
+                    }
+                    return;
+                }
+            }
+#endif
             fusedPostConv = FastllmCudaQwen35GdnConvPostConvExactFloat16(
                 qkv, convWeight, pastConv, *invScale, decay, beta,
                 batch, sequence, this->num_k_heads, this->num_v_heads,
@@ -742,10 +769,12 @@ namespace fastllm {
                 const auto coreDims = rawCore.dims;
                 rawCore.Reshape({-1, head_v_dim});
                 z.Reshape({-1, head_v_dim});
+                const bool wantTiled = GdnOutputUsesTiledLayout(outProjWeight);
                 if (qwen4::TryGdnOutputGate(rawCore, z, weight[prefix + "norm.weight"], dataType,
-                        rms_norm_eps, core)) {
+                        rms_norm_eps, core, wantTiled, num_k_heads, num_v_heads)) {
                     core.Reshape(coreDims);
                     batched = true;
+                    coreAlreadyTiled = wantTiled;
                 } else {
                     z.Reshape({1, coreDims[1], num_v_heads * head_v_dim});
                 }

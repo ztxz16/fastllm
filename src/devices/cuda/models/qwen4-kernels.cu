@@ -3641,17 +3641,35 @@ namespace {
 #endif
     }
 
+    template <bool Tiled = false, bool PDL = false>
     __global__ __launch_bounds__(128) void Qwen4GdnOutputGateExact4WKernel(
             const float * __restrict__ input, const float * __restrict__ weight,
             const half * __restrict__ gate, half * __restrict__ output,
-            int totalRows, float eps) {
+            int totalRows, float eps, int keyHeads, int valueHeads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaGridDependencySynchronize();
+#endif
         const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-        if (row >= totalRows) return;
+        if (row >= totalRows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+            if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+            return;
+        }
         const int lane = threadIdx.x & 31;
         const uint64_t offset = (uint64_t)row * 128;
         const float *inRow = input + offset;
         const half *gateRow = gate + offset;
-        half *outRow = output + offset;
+        int destRow = row;
+        if constexpr (Tiled) {
+            const int tok = row / valueHeads;
+            const int vh = row - tok * valueHeads;
+            const int perKey = valueHeads / keyHeads;
+            const int kh = vh / perKey;
+            const int pk = vh - kh * perKey;
+            destRow = tok * valueHeads + pk * keyHeads + kh;
+        }
+        half *outRow = output + (uint64_t)destRow * 128;
 
         const float4 f = *reinterpret_cast<const float4 *>(inRow + lane * 4);
         const half2 r0 = __floats2half2_rn(f.x, f.y);
@@ -3675,6 +3693,9 @@ namespace {
         const half2 o1 = __floats2half2_rn(v1.x * scale * w.z * sig2, v1.y * scale * w.w * sig3);
         *reinterpret_cast<uint2 *>(outRow + lane * 4) = make_uint2(
             *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     }
 
     __global__ void Qwen4LinearReplayRestoreKernel(
@@ -8861,7 +8882,8 @@ bool FastllmCudaQwen4GdnOutputGateExact(
         const fastllm::Data &input,
         const fastllm::Data &normWeight,
         const fastllm::Data &gate,
-        fastllm::Data &output, float eps) {
+        fastllm::Data &output, float eps,
+        bool tiledOutput, int keyHeads, int valueHeads) {
     constexpr int CHANNELS = 128;
     if (input.dataDevice != fastllm::DataDevice::CUDA ||
         normWeight.dataDevice != fastllm::DataDevice::CUDA ||
@@ -8895,56 +8917,69 @@ bool FastllmCudaQwen4GdnOutputGateExact(
         return false;
     }
 
+    const int totalRows = (int)(count / CHANNELS);
+    const bool validTiled = tiledOutput && keyHeads > 0 && valueHeads > 0 &&
+        (valueHeads % keyHeads) == 0 && (totalRows % valueHeads) == 0;
+    if (tiledOutput && !validTiled) return false;
+    const bool aligned4W =
+        ((uintptr_t(input.cudaData) | uintptr_t(normWeight.cudaData)) & 15u) == 0u &&
+        ((uintptr_t(gate.cudaData) | uintptr_t(output.cudaData)) & 7u) == 0u;
+    if (validTiled && !aligned4W) return false;
+
     bool launchedPdl = false;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
     if (FastllmCudaRuntimeArch() >= 90) {
-        static thread_local int prevDev = -1;
-        static thread_local bool pdlOk = false;
-        const int dev = FastllmCudaGetDevice();
-        if (dev != prevDev) {
-            cudaFuncAttributes attr{};
-            auto rc = cudaFuncGetAttributes(&attr, Qwen4GdnOutputGateExactKernel<true>);
-            pdlOk = (rc == cudaSuccess && attr.binaryVersion >= 90 && attr.ptxVersion >= 90);
-            if (rc != cudaSuccess) cudaGetLastError();
-            prevDev = dev;
-        }
-        if (pdlOk) {
-            cudaLaunchAttribute attr{};
-            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-            attr.val.programmaticStreamSerializationAllowed = 1;
-            cudaLaunchConfig_t cfg{};
-            cfg.gridDim = dim3((int)(count / CHANNELS));
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.dynamicSmemBytes = 0;
+        cfg.stream = cudaStreamPerThread;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        if (aligned4W) {
+            cfg.gridDim = dim3((totalRows + 3) / 4);
+            cfg.blockDim = dim3(128);
+            if (validTiled) {
+                launchedPdl = (cudaLaunchKernelEx(&cfg, Qwen4GdnOutputGateExact4WKernel<true, true>,
+                    (const float*)input.cudaData, (const float*)normWeight.cudaData,
+                    (const half*)gate.cudaData, (half*)output.cudaData,
+                    totalRows, eps, keyHeads, valueHeads) == cudaSuccess);
+            } else {
+                launchedPdl = (cudaLaunchKernelEx(&cfg, Qwen4GdnOutputGateExact4WKernel<false, true>,
+                    (const float*)input.cudaData, (const float*)normWeight.cudaData,
+                    (const half*)gate.cudaData, (half*)output.cudaData,
+                    totalRows, eps, keyHeads, valueHeads) == cudaSuccess);
+            }
+        } else {
+            cfg.gridDim = dim3(totalRows);
             cfg.blockDim = dim3(32);
-            cfg.dynamicSmemBytes = 0;
-            cfg.stream = cudaStreamPerThread;
-            cfg.attrs = &attr;
-            cfg.numAttrs = 1;
             launchedPdl = (cudaLaunchKernelEx(&cfg, Qwen4GdnOutputGateExactKernel<true>,
-                (const float*)input.cudaData,
-                (const float*)normWeight.cudaData,
-                (const half*)gate.cudaData,
-                (half*)output.cudaData, eps) == cudaSuccess);
+                (const float*)input.cudaData, (const float*)normWeight.cudaData,
+                (const half*)gate.cudaData, (half*)output.cudaData, eps) == cudaSuccess);
         }
     }
 #endif
     if (!launchedPdl) {
-        const int totalRows = (int)(count / CHANNELS);
-        if (totalRows >= 64 &&
-            ((uintptr_t(input.cudaData) | uintptr_t(normWeight.cudaData)) & 15u) == 0u &&
-            ((uintptr_t(gate.cudaData) | uintptr_t(output.cudaData)) & 7u) == 0u) {
-            Qwen4GdnOutputGateExact4WKernel<<<
-                (totalRows + 3) / 4, 128, 0, cudaStreamPerThread>>>(
-                (const float*)input.cudaData,
-                (const float*)normWeight.cudaData,
-                (const half*)gate.cudaData,
-                (half*)output.cudaData, totalRows, eps);
+        if (aligned4W) {
+            if (validTiled) {
+                Qwen4GdnOutputGateExact4WKernel<true, false><<<
+                    (totalRows + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+                    (const float*)input.cudaData, (const float*)normWeight.cudaData,
+                    (const half*)gate.cudaData, (half*)output.cudaData,
+                    totalRows, eps, keyHeads, valueHeads);
+            } else {
+                Qwen4GdnOutputGateExact4WKernel<false, false><<<
+                    (totalRows + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+                    (const float*)input.cudaData, (const float*)normWeight.cudaData,
+                    (const half*)gate.cudaData, (half*)output.cudaData,
+                    totalRows, eps, keyHeads, valueHeads);
+            }
         } else {
             Qwen4GdnOutputGateExactKernel<false><<<
                 totalRows, 32, 0, cudaStreamPerThread>>>(
-                (const float*)input.cudaData,
-                (const float*)normWeight.cudaData,
-                (const half*)gate.cudaData,
-                (half*)output.cudaData, eps);
+                (const float*)input.cudaData, (const float*)normWeight.cudaData,
+                (const half*)gate.cudaData, (half*)output.cudaData, eps);
         }
     }
     DeviceSync();
@@ -11603,7 +11638,11 @@ bool LaunchBatchGdnCaptureUpdatesIndirect(const Data &qkv, const Data &alpha, co
                     keyHeads, valueHeads, recurrentEps, inverseHead);
             }
         };
-        runV(std::integral_constant<int, 32>{});
+        if (count == 1 && FastllmCudaRuntimeArch() >= 120) {
+            runV(std::integral_constant<int, 16>{});
+        } else {
+            runV(std::integral_constant<int, 32>{});
+        }
     };
     if (alpha.dataType == FLOAT32) launch(static_cast<const float *>(alpha.cudaData));
     else if (alpha.dataType == FLOAT16) launch(static_cast<const half *>(alpha.cudaData));

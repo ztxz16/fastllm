@@ -17,7 +17,7 @@ bool TryTopExperts(const Data &input, const Data &weight, int top, bool normaliz
     if (!normalize || top != 8 || input.dataType != FLOAT32 || weight.dataType != FLOAT16 ||
         input.dataDevice != CUDA || weight.dataDevice != CUDA || input.dims.size() != 2 ||
         weight.dims.size() != 2 || input.dims[1] != weight.dims[1] || weight.dims[0] != 256 ||
-        input.dims[0] < 1 || input.dims[0] > 4 || input.dataDeviceIds.size() != 1 ||
+        input.dims[0] < 1 || input.dataDeviceIds.size() != 1 ||
         input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds.front() != FastllmCudaGetDevice() ||
         FastllmCudaRuntimeArch() != 120) return false;
     auto prepare = [&](Data &out, DataType type) {
@@ -207,9 +207,7 @@ bool TryGdnVerifyLinear(const Data &input, const Data &weight, Data &output) {
     const auto rows = input.Count(0) / width;
     // The narrow gate pair benefits from one shared reduction. Use GEMM for the
     // bandwidth-heavy projections, without packing an extra copy of their weights.
-    // Up to six rows, native multi-row GEMV reuses the weights more efficiently.
-    // Beyond sixteen rows, leave the projections to the regular Linear dispatch.
-    if (rows < 7 || rows > 16 || width < 1024 || channels < 1024) return false;
+    if (rows < 4 || rows > 64 || width < 1024 || channels < 1024) return false;
     CudaDeviceScope guard(devices);
     if (FastllmCudaRuntimeArch() < 75) return false;
     auto dims = input.dims;
@@ -403,12 +401,12 @@ bool TryCaptureGdn(const Data &qkv, const Data &alpha, const Data &beta, const D
 }
 
 bool TryGdnOutputGate(const Data &core, const Data &z, const Data &weight, DataType activation,
-                      float eps, Data &output) {
+                      float eps, Data &output, bool tiledOutput, int keyHeads, int valueHeads) {
     if (activation != FLOAT16 || core.dataDevice != CUDA || core.dataType != FLOAT32 ||
         z.dataDevice != CUDA || z.dataType != FLOAT16) return false;
     CudaDeviceScope guard(core.dataDeviceIds);
     return PrepareOutput(output, FLOAT16, core.dims, FastllmCudaGetDevice()) &&
-           FastllmCudaQwen4GdnOutputGateExact(core, weight, z, output, eps);
+           FastllmCudaQwen4GdnOutputGateExact(core, weight, z, output, eps, tiledOutput, keyHeads, valueHeads);
 }
 
 bool CanBatchGdn(const Data &input, int keyDim, int valueDim) {

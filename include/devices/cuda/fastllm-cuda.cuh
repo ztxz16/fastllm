@@ -1134,7 +1134,8 @@ bool FastllmCudaQwen4TryGdnChunkOutput(const fastllm::Data &core, const fastllm:
         const fastllm::Data &weight, fastllm::Data &output, float eps);
 bool FastllmCudaQwen4GdnOutputGateExact(
         const fastllm::Data &input, const fastllm::Data &normWeight,
-        const fastllm::Data &gate, fastllm::Data &output, float eps);
+        const fastllm::Data &gate, fastllm::Data &output, float eps,
+        bool tiledOutput = false, int keyHeads = 0, int valueHeads = 0);
 
 struct FastllmCudaQwen4LinearReplayItem {
     const fastllm::Data *convInput = nullptr;

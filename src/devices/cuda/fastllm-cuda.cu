@@ -13995,38 +13995,55 @@ __device__ __noinline__ void FastllmRouter256Top8LegacyTieFallback(
     int cId[2][TOPK];
     for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
         const int sel = lane + halfIdx * 32;
-        float lVal[4];
-        int lId[4];
 #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            lId[p] = sel + p * 64;
-            lVal[p] = FastllmRouterLogitToFloat(rowLogits[lId[p]]);
+        for (int rank = 0; rank < TOPK; ++rank) {
+            cKey[halfIdx][rank] = -1.0e100f;
+            cId[halfIdx][rank] = -1;
         }
 #pragma unroll
-        for (int a = 0; a < 4; ++a) {
-            for (int b = a + 1; b < 4; ++b) {
-                if (lVal[b] > lVal[a]) {
-                    float tv = lVal[a]; lVal[a] = lVal[b]; lVal[b] = tv;
-                    int ti = lId[a]; lId[a] = lId[b]; lId[b] = ti;
+        for (int p = 0; p < 4; ++p) {
+            const int expert = sel + p * 64;
+            const float key = FastllmRouterLogitToFloat(rowLogits[expert]);
+#pragma unroll
+            for (int rank = 0; rank < TOPK; ++rank) {
+                if (key > cKey[halfIdx][rank]) {
+#pragma unroll
+                    for (int shift = TOPK - 1; shift > rank; --shift) {
+                        cKey[halfIdx][shift] = cKey[halfIdx][shift - 1];
+                        cId[halfIdx][shift] = cId[halfIdx][shift - 1];
+                    }
+                    cKey[halfIdx][rank] = key;
+                    cId[halfIdx][rank] = expert;
+                    break;
                 }
             }
         }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) { cKey[halfIdx][i] = lVal[i]; cId[halfIdx][i] = lId[i]; }
-#pragma unroll
-        for (int i = 4; i < TOPK; ++i) { cKey[halfIdx][i] = -1.0e30f; cId[halfIdx][i] = -1; }
     }
-    {
-        float mK[TOPK]; int mI[TOPK];
-        int i0 = 0, i1 = 0;
-#pragma unroll
-        for (int k = 0; k < TOPK; ++k) {
-            if (cKey[0][i0] >= cKey[1][i1]) { mK[k] = cKey[0][i0]; mI[k] = cId[0][i0]; ++i0; }
-            else { mK[k] = cKey[1][i1]; mI[k] = cId[1][i1]; ++i1; }
+    auto mergeLegacy = [](float (&aK)[TOPK], int (&aI)[TOPK], const float (&bK)[TOPK], const int (&bI)[TOPK]) {
+        int pos0 = 0, pos1 = 0;
+        while (pos0 + pos1 < TOPK) {
+            if (aK[pos0] > bK[pos1]) pos0++;
+            else pos1++;
+        }
+        pos0--;
+        pos1--;
+        float mK[TOPK];
+        int mI[TOPK];
+        for (int pos = TOPK - 1; pos >= 0; --pos) {
+            if (pos1 < 0 || (pos0 >= 0 && aK[pos0] < bK[pos1])) {
+                mK[pos] = aK[pos0];
+                mI[pos] = aI[pos0];
+                pos0--;
+            } else {
+                mK[pos] = bK[pos1];
+                mI[pos] = bI[pos1];
+                pos1--;
+            }
         }
 #pragma unroll
-        for (int k = 0; k < TOPK; ++k) { cKey[0][k] = mK[k]; cId[0][k] = mI[k]; }
-    }
+        for (int k = 0; k < TOPK; ++k) { aK[k] = mK[k]; aI[k] = mI[k]; }
+    };
+    mergeLegacy(cKey[0], cId[0], cKey[1], cId[1]);
     for (int off = 16; off > 0; off >>= 1) {
         float oK[TOPK]; int oI[TOPK];
 #pragma unroll
@@ -14035,26 +14052,22 @@ __device__ __noinline__ void FastllmRouter256Top8LegacyTieFallback(
             oI[k] = __shfl_down_sync(0xffffffffu, cId[0][k], off);
         }
         if (lane < off) {
-            float mK[TOPK]; int mI[TOPK];
-            int i0 = 0, i1 = 0;
-#pragma unroll
-            for (int k = 0; k < TOPK; ++k) {
-                if (cKey[0][i0] >= oK[i1]) { mK[k] = cKey[0][i0]; mI[k] = cId[0][i0]; ++i0; }
-                else { mK[k] = oK[i1]; mI[k] = oI[i1]; ++i1; }
-            }
-#pragma unroll
-            for (int k = 0; k < TOPK; ++k) { cKey[0][k] = mK[k]; cId[0][k] = mI[k]; }
+            mergeLegacy(cKey[0], cId[0], oK, oI);
         }
     }
     if (lane == 0) {
-        float mx = cKey[0][0];
-        float ex[TOPK], s = 0.0f;
+        const float mx = cKey[0][0];
+        float ex[TOPK];
 #pragma unroll
         for (int k = 0; k < TOPK; ++k) {
-            ex[k] = (cId[0][k] >= 0 && isfinite(cKey[0][k])) ? expf(cKey[0][k] - mx) : 0.0f;
-            s += ex[k];
+            ex[k] = expf(cKey[0][k] - mx);
         }
-        if (!isfinite(s) || fabsf(s) < 1.e-20f) s = 1.0f;
+        // Match FastllmWriteNormalizedLogitsTop8 __shfl_down_sync(16,8,4,2,1) reduction order exactly.
+        const float s04 = ex[0] + ex[4];
+        const float s15 = ex[1] + ex[5];
+        const float s26 = ex[2] + ex[6];
+        const float s37 = ex[3] + ex[7];
+        const float s = (s04 + s26) + (s15 + s37);
 #pragma unroll
         for (int k = 0; k < TOPK; ++k) {
             ids[k] = cId[0][k];
@@ -14437,6 +14450,112 @@ __device__ __forceinline__ void FastllmFusedSoftmaxSelectExpert256Top8Row(
             tokenScore[rank] = probabilities[expert] / selectedSum * routeScale;
         }
     }
+}
+
+template <typename T>
+__global__ __launch_bounds__(128, 4)
+void FastllmFusedSoftmaxSelectExpert256Top8Warp4Kernel(
+        const T * __restrict__ logits, int32_t * __restrict__ index,
+        float * __restrict__ score, int tokens, float routeScale) {
+    constexpr int TOPK = 8;
+    const int warpInBlock = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int token = (blockIdx.x << 2) + warpInBlock;
+    if (token >= tokens) return;
+    const T *rowLogits = logits + (size_t)token * 256;
+    int32_t *ids = index + (size_t)token * TOPK;
+    float *outScores = score + (size_t)token * TOPK;
+
+    uint64_t k0, k1, k2, k3, k4, k5, k6, k7;
+    if constexpr (std::is_same_v<T, float>) {
+        const float4 v0 = reinterpret_cast<const float4 *>(rowLogits)[lane];
+        const float4 v1 = reinterpret_cast<const float4 *>(rowLogits)[lane + 32];
+        k0 = FastllmPackRouter256Key(v0.x, lane * 4 + 0);
+        k1 = FastllmPackRouter256Key(v0.y, lane * 4 + 1);
+        k2 = FastllmPackRouter256Key(v0.z, lane * 4 + 2);
+        k3 = FastllmPackRouter256Key(v0.w, lane * 4 + 3);
+        k4 = FastllmPackRouter256Key(v1.x, 128 + lane * 4 + 0);
+        k5 = FastllmPackRouter256Key(v1.y, 128 + lane * 4 + 1);
+        k6 = FastllmPackRouter256Key(v1.z, 128 + lane * 4 + 2);
+        k7 = FastllmPackRouter256Key(v1.w, 128 + lane * 4 + 3);
+    } else if constexpr (std::is_same_v<T, half>) {
+        const uint4 raw = reinterpret_cast<const uint4 *>(rowLogits)[lane];
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
+        const int base = lane * 8;
+        k0 = FastllmPackRouter256Key(f0.x, base + 0);
+        k1 = FastllmPackRouter256Key(f0.y, base + 1);
+        k2 = FastllmPackRouter256Key(f1.x, base + 2);
+        k3 = FastllmPackRouter256Key(f1.y, base + 3);
+        k4 = FastllmPackRouter256Key(f2.x, base + 4);
+        k5 = FastllmPackRouter256Key(f2.y, base + 5);
+        k6 = FastllmPackRouter256Key(f3.x, base + 6);
+        k7 = FastllmPackRouter256Key(f3.y, base + 7);
+    } else {
+        k0 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[0 * 32 + lane]), 0 * 32 + lane);
+        k1 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[1 * 32 + lane]), 1 * 32 + lane);
+        k2 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[2 * 32 + lane]), 2 * 32 + lane);
+        k3 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[3 * 32 + lane]), 3 * 32 + lane);
+        k4 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[4 * 32 + lane]), 4 * 32 + lane);
+        k5 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[5 * 32 + lane]), 5 * 32 + lane);
+        k6 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[6 * 32 + lane]), 6 * 32 + lane);
+        k7 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[7 * 32 + lane]), 7 * 32 + lane);
+    }
+
+    auto cswap = [](uint64_t &a, uint64_t &b) {
+        const uint64_t hi = a > b ? a : b;
+        const uint64_t lo = a > b ? b : a;
+        a = hi; b = lo;
+    };
+    cswap(k0, k1); cswap(k2, k3); cswap(k4, k5); cswap(k6, k7);
+    cswap(k0, k2); cswap(k1, k3); cswap(k4, k6); cswap(k5, k7);
+    cswap(k1, k2); cswap(k5, k6); cswap(k0, k4); cswap(k3, k7);
+    cswap(k1, k5); cswap(k2, k6);
+    cswap(k1, k4); cswap(k3, k6);
+    cswap(k2, k4); cswap(k3, k5);
+    cswap(k3, k4);
+
+    float myTopVal = -1.0e38f;
+    int myTopId = 256;
+    uint32_t prevValBits = 0u;
+    bool hasTie = false;
+
+#pragma unroll
+    for (int step = 0; step <= TOPK; ++step) {
+        uint64_t wK = k0;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const uint64_t oK = __shfl_xor_sync(0xffffffffu, wK, d);
+            if (oK > wK) wK = oK;
+        }
+        if (step < TOPK) {
+            if (k0 == wK) {
+                k0 = k1; k1 = k2; k2 = k3; k3 = k4;
+                k4 = k5; k5 = k6; k6 = k7; k7 = 0ull;
+            }
+            if (lane == step) {
+                myTopVal = FastllmUnpackRouter256Val(wK);
+                myTopId = 255 - int(wK & 511ull);
+            }
+            const uint32_t curBits = uint32_t(wK >> 9);
+            if (step > 0 && curBits == prevValBits) hasTie = true;
+            prevValBits = curBits;
+        } else {
+            if (uint32_t(wK >> 9) == prevValBits) hasTie = true;
+        }
+    }
+
+    if (__builtin_expect(hasTie, 0)) {
+        FastllmRouter256Top8LegacyTieFallback(rowLogits, ids, outScores, routeScale, lane);
+        return;
+    }
+
+    FastllmWriteNormalizedLogitsTop8(
+        lane < TOPK ? myTopVal : -1.0e30f,
+        lane < TOPK ? myTopId : -1,
+        lane, ids, outScores, routeScale);
 }
 
 template <typename T, int BLOCK_THREADS, bool NORMALIZE_SELECTED_LOGITS>
@@ -14832,6 +14951,11 @@ static bool FastllmCudaFusedSelectExpert(
                     <<<tokens, 32, 0, cudaStreamPerThread>>>(
                         (const half*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale);
             }
+        } else if (useSelectedLogitFastPath && arch >= 75 && tokens > 256) {
+            FastllmFusedSoftmaxSelectExpert256Top8Warp4Kernel<half>
+                <<<(tokens + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+                    (const half*)cudaLogits, cudaIndex, cudaScore,
+                    tokens, routeScale);
         } else if (useSelectedLogitFastPath) {
             FastllmFusedSoftmaxSelectExpertFp16Packed256Top8Kernel
                 <<<tokens, 32>>>(
@@ -14897,6 +15021,11 @@ static bool FastllmCudaFusedSelectExpert(
             FastllmFusedSoftmaxSelectExpert256Top8BitonicKernel<float, true>
                 <<<tokens, 256, 0, cudaStreamPerThread>>>(
                     (const float*)cudaLogits, cudaIndex, cudaScore, tokens, routeScale);
+        } else if (useSelectedLogitFastPath && arch >= 75 && tokens > 256) {
+            FastllmFusedSoftmaxSelectExpert256Top8Warp4Kernel<float>
+                <<<(tokens + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+                    (const float*)cudaLogits, cudaIndex, cudaScore,
+                    tokens, routeScale);
         } else if (useSelectedLogitFastPath) {
             FastllmFusedSoftmaxSelectExpert256Top8Kernel<float, 64, true>
                 <<<tokens, 64>>>(

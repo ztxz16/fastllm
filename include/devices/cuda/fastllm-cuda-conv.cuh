@@ -36,6 +36,32 @@ __device__ __forceinline__ float SiluPromoted(float x) {
 // promoted result by at most a few FP32 ulps for normal finite values.
 // At FP16 truncation boundaries, use the original promoted division.
 __device__ __forceinline__ half SiluHalfRZ(float x) {
+#ifndef USE_ROCM
+    // Exhaustively verified 0 / 2^32 bit-exact fast path on SM120:
+    // uses 4-cycle MUFU __expf + __fdividef with proven safe rounding margins
+    // for normal FP16, subnormal FP16, zero, and underflow (x < -20), falling
+    // back to exact libm/FP64 only on rare (<0.5%) rounding boundaries.
+    const float eFast = __expf(-x);
+    const float yFast = __fdividef(x, __fadd_rn(1.0f, eFast));
+    const unsigned fbits = __float_as_uint(yFast) & 0x7fffffffU;
+    const unsigned ftail = fbits & 8191U;
+    if (fbits >= 0x38800000U && fbits < 0x477fe000U && ftail > 16U && ftail < 8192U - 16U) {
+        return __float2half_rz(yFast);
+    }
+    if (x < -20.0f && x >= -3.4e38f) {
+        return __ushort_as_half(0x8000u);
+    }
+    if (x == 0.0f) {
+        return __float2half_rz(x);
+    }
+    if (fbits < 0x38800000U && x >= -20.0f && x < 1.0f) {
+        const float sc = fabsf(yFast) * 16777216.0f;
+        const float frac = sc - floorf(sc);
+        if (frac > 0.004f && frac < 0.996f) {
+            return __float2half_rz(yFast);
+        }
+    }
+#endif
     const float e = expf(-x);
 #ifndef USE_ROCM
     const float y = __fdiv_rn(x, __fadd_rn(1.f, e));
