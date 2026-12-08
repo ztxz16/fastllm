@@ -31959,6 +31959,7 @@ namespace fastllm {
             bool reserveBatchedScratch = false;
             std::vector<size_t> captureAllocations;
             bool warmed = false, disabled = false;
+            std::thread::id warmedThread;
             std::vector<void*> reserved;
 
             void Clear() {
@@ -31968,13 +31969,15 @@ namespace fastllm {
                 exec = graph = nullptr;
                 reserved.clear();
                 warmed = false;
+                warmedThread = std::thread::id();
             }
 
             template<class Body> void Run(Body &&body, bool enabled, Qwen35DFlashComputeWorkspace *tp = nullptr) {
                 // Persistent eager buffers do not require graph capture.
                 if (!enabled) { body(); return; }
                 Qwen35CudaGraphPointerTableScope pointerScope(this);
-                if (disabled || !warmed) {
+                const std::thread::id currentThread = std::this_thread::get_id();
+                if (disabled || !warmed || (!exec && warmedThread != currentThread)) {
                     std::optional<FastllmCudaAllocationRecorder> allocations;
                     std::optional<FastllmCudaGraphPreparation> preparing;
                     if (!disabled && reserveBatchedScratch) {
@@ -31984,6 +31987,7 @@ namespace fastllm {
                     }
                     body();
                     warmed = true;
+                    warmedThread = currentThread;
                     return;
                 }
                 auto launch = [&]() {
@@ -32064,11 +32068,23 @@ namespace fastllm {
         Data tokenIds, kvViews, attentionScratch, candidates, selector;
         std::thread::id batchDraftThread;
         bool triedSelectorBooks = false;
+        bool ownsSelectorBooks = true;
         void *selectorBooks = nullptr;
         size_t bookBytes = 0;
         Data transitionScores, batchResults;
         std::shared_ptr<Qwen35DFlashBatchReadback> readback;
-        void PrepareSelectorBooks(Data &pred, Data &succ, int vocab, int rank, int k, bool budgeted = false) {
+        static void PrepareSharedSelectorBooks(std::shared_ptr<Qwen35DFlashComputeWorkspace> &books, int device,
+                Data &pred, Data &succ, int vocab, int rank, int k) {
+            if (books) return;
+            books = std::make_shared<Qwen35DFlashComputeWorkspace>();
+            books->device = device;
+            books->PrepareSelectorBooks(pred, succ, vocab, rank, k);
+            if (!books->selectorBooks) {
+                FastllmCudaClearBigBuffer();
+                books->PrepareSelectorBooks(pred, succ, vocab, rank, k);
+            }
+        }
+        void PrepareSelectorBooks(Data &pred, Data &succ, int vocab, int rank, int k) {
             if (k < 1 || k > 32 || rank < 1 || rank > 256 ||
                 pred.dims != std::vector<int>({vocab, rank}) || pred.dims != succ.dims ||
                 pred.dataType != BFLOAT16 || succ.dataType != BFLOAT16 ||
@@ -32078,7 +32094,7 @@ namespace fastllm {
             bookBytes = pred.GetBytes();
             uint64_t free = 0, total = 0;
             if (!FastllmCudaGetMemoryInfo(device, free, total) ||
-                double(free) < 2 * bookBytes + (budgeted ? double(128ULL << 20) : total * (1.0 - GetGpuMemRatio()))) {
+                double(free) < 2 * bookBytes + double(128ULL << 20)) {
                 return;
             }
             const auto status = FastllmCudaTryDirectMalloc(&selectorBooks, 2 * bookBytes);
@@ -32116,7 +32132,7 @@ namespace fastllm {
             tokenIds.FreeSpace(); kvViews.FreeSpace(); attentionScratch.FreeSpace();
             candidates.FreeSpace(); selector.FreeSpace();
             transitionScores.FreeSpace();
-            if (selectorBooks) FastllmCudaDirectFree(selectorBooks);
+            if (selectorBooks && ownsSelectorBooks) FastllmCudaDirectFree(selectorBooks);
             FastllmCudaSetDevice(previous);
         }
     };
@@ -32602,9 +32618,19 @@ namespace fastllm {
 
         if (compute && wantSelectedGraph && !compute->triedSelectorBooks) {
             compute->triedSelectorBooks = true;
-            compute->PrepareSelectorBooks(weight["dflash.candidate_selector.predecessor_codebook"],
+            auto &sharedBooks = GetQwen35CudaGraphWorkspace(this, device).dflashBatchBooks;
+            Qwen35DFlashComputeWorkspace::PrepareSharedSelectorBooks(sharedBooks, device,
+                weight["dflash.candidate_selector.predecessor_codebook"],
                 weight["dflash.candidate_selector.successor_codebook"], weight["lm_head.weight"].dims[0],
-                dflashSelectorRank, dflashSelectorTopK, true);
+                dflashSelectorRank, dflashSelectorTopK);
+            if (sharedBooks->selectorBooks) {
+                compute->selectorBooks = sharedBooks->selectorBooks;
+                compute->bookBytes = sharedBooks->bookBytes;
+                compute->ownsSelectorBooks = false;
+                if (compute->activeRows > 1) {
+                    compute->PrepareTransitionScores(1, compute->activeRows - 1, dflashSelectorTopK);
+                }
+            }
         }
         const bool selectOnDevice = compute && wantSelectedGraph && compute->selectorBooks;
         const FastllmDFlashSelection *deviceSelection = nullptr;
@@ -33748,14 +33774,10 @@ namespace fastllm {
             FastllmCudaDFlashGraphAttentionSupported(dflashHeads, dflashKvHeads, blockSize, dflashSlidingWindow)) {
             auto &workspace = GetQwen35CudaGraphWorkspace(this, device);
             auto &sharedBooks = workspace.dflashBatchBooks;
-            if (!sharedBooks) {
-                sharedBooks = std::make_shared<Qwen35DFlashComputeWorkspace>();
-                sharedBooks->device = device;
-                sharedBooks->PrepareSelectorBooks(
-                    weight["dflash.candidate_selector.predecessor_codebook"],
-                    weight["dflash.candidate_selector.successor_codebook"], weight["lm_head.weight"].dims[0],
-                    dflashSelectorRank, dflashSelectorTopK, true);
-            }
+            Qwen35DFlashComputeWorkspace::PrepareSharedSelectorBooks(sharedBooks, device,
+                weight["dflash.candidate_selector.predecessor_codebook"],
+                weight["dflash.candidate_selector.successor_codebook"], weight["lm_head.weight"].dims[0],
+                dflashSelectorRank, dflashSelectorTopK);
             if (sharedBooks->selectorBooks) {
                 books = sharedBooks.get();
                 auto &state = workspace.dflashBatches[{batch, runtimeBlockSize}];

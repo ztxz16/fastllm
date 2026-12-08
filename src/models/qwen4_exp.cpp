@@ -12709,12 +12709,16 @@ namespace fastllm {
                 if (GetMaxTokens() > 0) context = std::min(context, GetMaxTokens());
                 if (tokensLimit > 0) context = std::min(context, tokensLimit);
                 const int drafts = Qwen4MtpDraftsPerStep();
+                const int dflashLookahead = (threadTpState && threadTpState->hasDFlash)
+                    ? threadTpState->dflashLookahead
+                    : (dflash ? dflash->Lookahead() : 0);
                 const int steps = std::min(2 * (drafts + 1), std::max(0, context - 1));
+                const int sampleSteps = std::min(2 * (std::max(drafts, dflashLookahead) + 1), std::max(0, context - 1));
                 const int length = std::max(1, std::min(GetChunkedPrefillSize(), context - steps));
                 std::printf("[Fastllm] Qwen4-Exp runtime warmup: prefill %d tokens, decode %d steps, MTP %d.\n",
                     length, steps, drafts);
                 std::fflush(stdout);
-                run(std::min(length, 16), steps, true);
+                run(std::min(length, 16), sampleSteps, true);
 #ifndef USE_ROCM
                 if (executionMode == ExecutionMode::Gpu && threadTpRank < 0) {
                     std::vector<int> devices;

@@ -6450,7 +6450,7 @@ retryPoolAllocation:
             FastllmCudaSetThreadError();
             return nullptr;
         }
-        if (!sharingScratch && !frozen && !FastllmCudaGraphMemoryPoolActive()) {
+        if (!sharingScratch && !frozen && !fastllmCudaGraphWorkspaceReserving && !FastllmCudaGraphMemoryPoolActive()) {
             if (void *slice = fastllm::TryAllocatePrefillTemporary(id, size)) return allocationSucceeded(slice);
         }
         state = FastllmCudaCheckedMallocRaw(&ret, size, __FILE__, __LINE__);
@@ -6556,7 +6556,7 @@ retryPoolAllocation:
         FastllmCudaSetThreadError();
         return nullptr;
     }
-    if (!sharingScratch && !frozen && !FastllmCudaGraphMemoryPoolActive()) {
+    if (!sharingScratch && !frozen && !fastllmCudaGraphWorkspaceReserving && !FastllmCudaGraphMemoryPoolActive()) {
         if (void *slice = fastllm::TryAllocatePrefillTemporary(id, size)) return allocationSucceeded(slice);
     }
     state = FastllmCudaCheckedMallocRaw(&ret, size, __FILE__, __LINE__);
