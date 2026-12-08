@@ -9586,49 +9586,6 @@ namespace fastllm {
         }
     }
 
-    static bool Qwen4AdaptiveDFlashVerifyEnabled() {
-        static const bool enabled = [] {
-            const char *env = std::getenv("FASTLLM_QWEN4_ADAPTIVE_VERIFY_WIDTH");
-            return !(env && std::strcmp(env, "0") == 0);
-        }();
-        return enabled;
-    }
-
-    static int Qwen4SelectDFlashVerifyDrafts(int maxDrafts, int batch, float meanEma,
-                                             float meanLastAccepted, int prevWidth, int minRounds) {
-        if (!Qwen4AdaptiveDFlashVerifyEnabled() || maxDrafts <= 3) return maxDrafts;
-        const int low = std::min(maxDrafts, 3);
-        const int mid = std::min(maxDrafts, 5);
-        if (minRounds <= 0) return low;
-        const int cur = prevWidth > 0 ? prevWidth : low;
-        if (batch <= 1) {
-            if (cur <= low) {
-                if (meanLastAccepted >= 3.0f && meanEma >= 2.35f) return mid;
-                return low;
-            }
-            if (cur <= mid) {
-                if (meanLastAccepted >= 5.0f && meanEma >= 3.8f) return maxDrafts;
-                if (meanLastAccepted <= 2.0f && meanEma < 2.6f) return low;
-                return mid;
-            }
-            if (meanLastAccepted <= 2.0f && meanEma < 2.6f) return low;
-            if (meanLastAccepted <= 4.0f && meanEma < 4.0f) return mid;
-            return maxDrafts;
-        }
-        if (cur <= low) {
-            if (meanLastAccepted >= 2.6f || meanEma >= 2.45f) return mid;
-            return low;
-        }
-        if (cur <= mid) {
-            if (meanLastAccepted >= 4.4f || meanEma >= 4.0f) return maxDrafts;
-            if (meanLastAccepted <= 2.0f && meanEma < 2.35f) return low;
-            return mid;
-        }
-        if (meanLastAccepted <= 2.0f && meanEma < 2.4f) return low;
-        if (meanLastAccepted <= 4.0f && meanEma < 4.0f) return mid;
-        return maxDrafts;
-    }
-
     std::vector<int> Qwen4ExpModel::ForwardBatchInternal(
             int batch,
             const Data &inputIds,
@@ -9786,17 +9743,6 @@ namespace fastllm {
                          int(requestState->processedTokens.size()) >= generationConfig.input_token_length));
                     mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, inputIds.dims[1],
                         ready ? result.back() : -1, generationConfig);
-                    mtp.dflashAcceptedEma = 2.0f;
-                    mtp.dflashLastAccepted = 0;
-                    mtp.dflashLastVerified = 0;
-                    mtp.dflashVerifyRounds = 0;
-                    if (!mtp.proposals.empty()) {
-                        const int initDrafts = Qwen4SelectDFlashVerifyDrafts(
-                            int(mtp.proposals.size()), 1, mtp.dflashAcceptedEma, 0.0f, 0, 0);
-                        if (initDrafts > 0 && initDrafts < int(mtp.proposals.size())) {
-                            mtp.proposals.resize(initDrafts);
-                        }
-                    }
                 }
                 if (!prefill) MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length);
                 return result;
@@ -9966,7 +9912,7 @@ namespace fastllm {
                 const bool okAsync = !generationConfig.IsSimpleGreedy() && pinnedPleCtx != nullptr &&
                     asyncProposalView.tokensCuda != nullptr && asyncProposalView.hostTokens != nullptr &&
                     asyncProposalView.hostIds != nullptr && asyncProposalView.hostProbs != nullptr &&
-                    !mtp.proposals.empty() && asyncProposalView.slots >= int(mtp.proposals.size());
+                    asyncProposalView.slots == int(mtp.proposals.size());
                 if (okAsync) {
                     useAsyncDeviceProposal = true;
                     if (requestState->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
@@ -10033,11 +9979,10 @@ namespace fastllm {
             threadTpOwner->ShareVerification(threadTpRank, targetTokens, verificationAccepted);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (useAsyncDeviceProposal) {
-            const int verifySlots = int(mtp.proposals.size());
             mtp.proposals.assign(asyncProposalView.hostTokens,
-                                 asyncProposalView.hostTokens + verifySlots);
+                                 asyncProposalView.hostTokens + asyncProposalView.slots);
             auto *idFloats = reinterpret_cast<float *>(candidateIds.cpuData);
-            for (int i = 0; i < verifySlots; ++i) {
+            for (int i = 0; i < asyncProposalView.slots; ++i) {
                 candidateTokens[i + 1] = mtp.proposals[i];
                 if (idFloats) idFloats[i + 1] = float(mtp.proposals[i]);
             }
@@ -10116,25 +10061,16 @@ namespace fastllm {
             }
             mtp.targetCheckpoint.transfer->MarkVerifyReady(FastllmCudaGetDevice());
 #endif
-            mtp.RecordDFlashVerification(acceptedDrafts);
             mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, committedInputs,
                 verifiedOutputs.back(), generationConfig, allowAsyncDraft);
             FinishTargetVerification(candidateIds, candidatePositionIds, candidateTokens, committedInputs,
                 pastKeyValues, *requestState, false);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             const auto pv = dflash->PendingProposal(*mtp.dflashSession);
-            const int maxDrafts = (pv.pending && pv.slots > 0) ? pv.slots : int(mtp.proposals.size());
-            const int nextDrafts = Qwen4SelectDFlashVerifyDrafts(
-                maxDrafts, 1, mtp.dflashAcceptedEma, float(acceptedDrafts), mtp.dflashLastVerified, mtp.dflashVerifyRounds);
             if (pv.pending && pv.slots > 0) {
-                mtp.proposals.assign(nextDrafts, -1);
-            } else {
-                if (nextDrafts > 0 && nextDrafts < int(mtp.proposals.size())) {
-                    mtp.proposals.resize(nextDrafts);
-                }
-                if (requestState->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
-                    mtp.targetCheckpoint.transfer->Synchronize();
-                }
+                mtp.proposals.assign(pv.slots, -1);
+            } else if (requestState->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
+                mtp.targetCheckpoint.transfer->Synchronize();
             }
 #elif defined(USE_CUDA)
             if (requestState->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {

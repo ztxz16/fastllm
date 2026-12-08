@@ -478,19 +478,6 @@ namespace fastllm {
             std::shared_ptr<void> verificationSampler;
             std::vector<int> proposals;
             std::deque<int> pendingOutputTokens;
-            float dflashAcceptedEma = 2.0f;
-            int dflashLastAccepted = 0;
-            int dflashLastVerified = 0;
-            int dflashVerifyRounds = 0;
-
-            void RecordDFlashVerification(int accepted) {
-                dflashLastAccepted = accepted;
-                dflashLastVerified = int(proposals.size());
-                dflashAcceptedEma = dflashVerifyRounds == 0 ? float(accepted)
-                    : 0.55f * dflashAcceptedEma + 0.45f * float(accepted);
-                ++dflashVerifyRounds;
-            }
-
             Data deferredTargetHidden;
             int deferredPosition = -1;
             bool hasDeferredTargetHidden = false;
