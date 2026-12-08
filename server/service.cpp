@@ -200,8 +200,10 @@ struct Service::Impl {
             model->SetDataType(FLOAT32);
         else if (naive || !tp.empty())
             model->SetDataType(BFLOAT16);
-        if (o.values.contains("moe_atype"))
-            model->SetMoeAtype(dtype(o.get("moe_atype")));
+        if (o.values.contains("moe_atype")) {
+            auto ma = o.get("moe_atype");
+            model->SetMoeAtype((ma == "nvfp4" || ma == "fp4") ? FP4_E2M1 : dtype(ma));
+        }
         auto kv = o.get("kv_cache_dtype", "auto");
         if (kv != "auto")
             model->SetKVCacheDataType(kv == "fp4" || kv == "fp4_e2m1" ? FP4_E2M1 : dtype(kv));

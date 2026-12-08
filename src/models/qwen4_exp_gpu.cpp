@@ -7,6 +7,7 @@
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
 #include "qwen4_exp_tp.h"
 #endif
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -35,6 +36,10 @@ namespace fastllm {
             const Data &input, Data &output, bool reduceOutput,
             PrefillStageContext *, MoEPrepared *prepared,
             const std::function<void()> &sharedGraph) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        fastllm::cuda::nvfp4_tma_moe::OptInW4A4Scope optInW4A4Scope(
+            useCustomMoeAtype && moeAtype == DataType::FP4_E2M1);
+#endif
         const int deviceLayer = plan.deviceLayer;
         const std::string &mlp = plan.mlpPrefix;
         auto &moeWeights = *plan.weights;

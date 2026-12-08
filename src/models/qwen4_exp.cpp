@@ -2042,6 +2042,15 @@ namespace fastllm {
 #endif
     }
 
+    void Qwen4ExpModel::SetMoeAtype(DataType type) {
+        if (type == DataType::FP4_E2M1) {
+            this->moeAtype = type;
+            this->useCustomMoeAtype = true;
+        } else {
+            basellm::SetMoeAtype(type);
+        }
+    }
+
     void Qwen4ExpModel::InitParams() {
         // The public checkpoint is multimodal and stores text settings below
         // text_config.  FastLLM's common initializer consumes flat keys.

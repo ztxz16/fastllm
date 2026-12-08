@@ -839,8 +839,10 @@ extern "C" {
             model->SetMoeAtype(fastllm::DataType::FLOAT32);
         } else if (atypeStr == "mxfp8") {
             model->SetMoeAtype(fastllm::DataType::FP8_E4M3);
+        } else if (atypeStr == "nvfp4" || atypeStr == "fp4") {
+            model->SetMoeAtype(fastllm::DataType::FP4_E2M1);
         } else {
-            fastllm::ErrorInFastLLM("set_model_moe_atype error: moe_atype should be auto, float32, float16, bfloat16 or mxfp8 (ERNIE SM120 TP4).");
+            fastllm::ErrorInFastLLM("set_model_moe_atype error: moe_atype should be auto, float32, float16, bfloat16, mxfp8 (ERNIE SM120 TP4), or nvfp4 (Qwen4 SM120 opt-in W4A4).");
         }
         return;
     }

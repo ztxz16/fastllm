@@ -42,6 +42,7 @@ namespace fastllm {
         ~Qwen4ExpModel() override;
 
         void InitParams() override;
+        void SetMoeAtype(DataType type) override;
         void Prepare() override;
         bool DeferDenseWeight(const std::string &name) const override;
         bool RetainCudaWorkspace() const override;

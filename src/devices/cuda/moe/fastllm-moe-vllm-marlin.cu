@@ -23,6 +23,22 @@
 #include "devices/cuda/fastllm-mxfp4-marlin-tp.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
+#include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
+
+namespace fastllm::cuda::nvfp4_tma_moe {
+namespace {
+thread_local bool gThreadOptInW4A4 = false;
+bool EnvOptInW4A4() {
+    static const bool enabled = []() {
+        const char *env = std::getenv("FASTLLM_MOE_W4A4");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+    return enabled;
+}
+} // namespace
+bool IsOptInW4A4Active() { return gThreadOptInW4A4 || EnvOptInW4A4(); }
+void SetThreadOptInW4A4(bool enabled) { gThreadOptInW4A4 = enabled; }
+} // namespace fastllm::cuda::nvfp4_tma_moe
 
 #include "devices/cuda/low_latency/router.cuh"
 #include "devices/cuda/fastllm-cuda-pdl.cuh"
@@ -4244,6 +4260,15 @@ struct Nvfp4E4M3MarlinLayerCache {
     float *gateGlobalScale = nullptr;
     float *downGlobalScale = nullptr;
 
+    bool tmaReady = false;
+    uint8_t *tmaGateUpCodes = nullptr;
+    uint8_t *tmaGateUpScales = nullptr;
+    float *tmaGateGlobal = nullptr;
+    float *tmaUpGlobal = nullptr;
+    uint8_t *tmaDownCodes = nullptr;
+    uint8_t *tmaDownScales = nullptr;
+    float *tmaDownGlobal = nullptr;
+
     int32_t *expertCounts = nullptr;
     int32_t *expertStarts = nullptr;
     AwqMarlinRouteStorage smallRoutes;
@@ -4336,6 +4361,21 @@ static void ReleaseNvfp4E4M3CacheStorage(
     ReleaseAwqRouteStorage(cache.largeRoutes);
     ReleaseDirect(cache.workspace);
     ReleaseDirect(cache.temporaryOutput);
+    ReleaseDirect(cache.tmaGateUpCodes);
+    ReleaseDirect(cache.tmaGateUpScales);
+    ReleaseDirect(cache.tmaGateGlobal);
+    ReleaseDirect(cache.tmaUpGlobal);
+    ReleaseDirect(cache.tmaDownCodes);
+    ReleaseDirect(cache.tmaDownScales);
+    ReleaseDirect(cache.tmaDownGlobal);
+    cache.tmaGateUpCodes = nullptr;
+    cache.tmaGateUpScales = nullptr;
+    cache.tmaGateGlobal = nullptr;
+    cache.tmaUpGlobal = nullptr;
+    cache.tmaDownCodes = nullptr;
+    cache.tmaDownScales = nullptr;
+    cache.tmaDownGlobal = nullptr;
+    cache.tmaReady = false;
     cache.gateWeight = nullptr;
     cache.downWeight = nullptr;
     cache.gateScale = nullptr;
@@ -4619,6 +4659,44 @@ static bool BuildNvfp4E4M3LayerCache(
         (size_t)experts * sizeof(int32_t));
     cache.expertStarts = (int32_t *)AllocateDirect(
         (size_t)experts * sizeof(int32_t));
+
+    bool buildTma = false;
+    std::vector<float> tmaGateGlobals, tmaUpGlobals, tmaDownGlobals;
+#ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
+    if (fastllm::cuda::nvfp4_tma_moe::IsOptInW4A4Active() && !bf16 &&
+        hidden == 2048 && intermediate == 512 && experts <= 256 &&
+        fastllm::cuda::nvfp4_tma_moe::Supported(device)) {
+        const size_t tmaBytes =
+            (gateWeightBytes + downWeightBytes + gateScaleValues + downScaleValues) * experts +
+            size_t(experts) * 3 * sizeof(float);
+        size_t curFree = 0, curTotal = 0;
+        if (cudaMemGetInfo(&curFree, &curTotal) == cudaSuccess &&
+            curFree >= tmaBytes + transposeBytes + (size_t(4) << 30)) {
+            cache.tmaGateUpCodes = (uint8_t *)AllocateDirect(gateWeightBytes * experts);
+            cache.tmaGateUpScales = (uint8_t *)AllocateDirect(gateScaleValues * experts);
+            cache.tmaGateGlobal = (float *)AllocateDirect(size_t(experts) * sizeof(float));
+            cache.tmaUpGlobal = (float *)AllocateDirect(size_t(experts) * sizeof(float));
+            cache.tmaDownCodes = (uint8_t *)AllocateDirect(downWeightBytes * experts);
+            cache.tmaDownScales = (uint8_t *)AllocateDirect(downScaleValues * experts);
+            cache.tmaDownGlobal = (float *)AllocateDirect(size_t(experts) * sizeof(float));
+            if (cache.tmaGateUpCodes && cache.tmaGateUpScales && cache.tmaGateGlobal &&
+                cache.tmaUpGlobal && cache.tmaDownCodes && cache.tmaDownScales && cache.tmaDownGlobal) {
+                buildTma = true;
+                tmaGateGlobals.assign(experts, 0.0f);
+                tmaUpGlobals.assign(experts, 0.0f);
+                tmaDownGlobals.assign(experts, 0.0f);
+            } else {
+                ReleaseDirect(cache.tmaGateUpCodes); cache.tmaGateUpCodes = nullptr;
+                ReleaseDirect(cache.tmaGateUpScales); cache.tmaGateUpScales = nullptr;
+                ReleaseDirect(cache.tmaGateGlobal); cache.tmaGateGlobal = nullptr;
+                ReleaseDirect(cache.tmaUpGlobal); cache.tmaUpGlobal = nullptr;
+                ReleaseDirect(cache.tmaDownCodes); cache.tmaDownCodes = nullptr;
+                ReleaseDirect(cache.tmaDownScales); cache.tmaDownScales = nullptr;
+                ReleaseDirect(cache.tmaDownGlobal); cache.tmaDownGlobal = nullptr;
+            }
+        }
+    }
+#endif
     cache.workspace = (int *)AllocateDirect(workspaceBytes);
     cache.temporaryOutput = (float *)AllocateDirect(
         temporaryFloats * sizeof(float));
@@ -4684,6 +4762,29 @@ static bool BuildNvfp4E4M3LayerCache(
             downSource = sourceScratch + gateSourceBytes;
         }
 
+#ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
+        if (buildTma) {
+            if (gate.scales.size() < 2 || down.scales.size() < 1 ||
+                cudaMemcpyAsync(cache.tmaGateUpCodes + gateWeightBytes * expert,
+                                gateSource, gateWeightBytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+                !fastllm::cuda::nvfp4_tma_moe::SwizzleExpertScales(
+                    gateSource + gateWeightBytes,
+                    cache.tmaGateUpScales + gateScaleValues * expert,
+                    gateRows, hidden, (void *)stream) ||
+                cudaMemcpyAsync(cache.tmaDownCodes + downWeightBytes * expert,
+                                downSource, downWeightBytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+                !fastllm::cuda::nvfp4_tma_moe::SwizzleExpertScales(
+                    downSource + downWeightBytes,
+                    cache.tmaDownScales + downScaleValues * expert,
+                    hidden, intermediate, (void *)stream)) {
+                buildTma = false;
+            } else {
+                tmaGateGlobals[expert] = gate.scales[0];
+                tmaUpGlobals[expert] = gate.scales[1];
+                tmaDownGlobals[expert] = down.scales[0];
+            }
+        }
+#endif
         if (bf16) {
             TransposeRowPackedFp4Kernel<<<
                 (gateQWeightCount + threads - 1) / threads, threads, 0, stream>>>(
@@ -4753,6 +4854,18 @@ static bool BuildNvfp4E4M3LayerCache(
             cudaMemcpyAsync(cache.downGlobalScale, downGlobals.data(),
                             downGlobals.size() * sizeof(float),
                             cudaMemcpyHostToDevice, stream) == cudaSuccess;
+#ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
+        if (success && buildTma) {
+            if (cudaMemcpyAsync(cache.tmaGateGlobal, tmaGateGlobals.data(),
+                                tmaGateGlobals.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+                cudaMemcpyAsync(cache.tmaUpGlobal, tmaUpGlobals.data(),
+                                tmaUpGlobals.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+                cudaMemcpyAsync(cache.tmaDownGlobal, tmaDownGlobals.data(),
+                                tmaDownGlobals.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess) {
+                cache.tmaReady = true;
+            }
+        }
+#endif
     }
     void *layout = nullptr;
     if (success) success = cudaGetSymbolAddress(&layout, directMarlinRows) == cudaSuccess;
@@ -4789,6 +4902,13 @@ static bool BuildNvfp4E4M3LayerCache(
             cache.sourceWeightBytes / 1048576.0,
             cache.sourceDirectWeights, experts * 2);
         std::fflush(stderr);
+        if (cache.tmaReady) {
+            std::fprintf(stderr,
+                "[FastLLM] opt-in SM120 TMA NVFP4 W4A4 routed MoE prefill cache enabled on GPU %d "
+                "(%d experts, H=%d, N=%d; decode remains W4A16 Marlin).\n",
+                device, experts, hidden, intermediate);
+            std::fflush(stderr);
+        }
     }
     return true;
 }
@@ -4991,6 +5111,60 @@ static bool RunNvfp4E4M3MarlinMoe(
     const auto outputTypeHint = bf16SharedOutput ? fastllm::BFLOAT16 :
         (fp16SharedOutput ? fastllm::FLOAT16 :
          ((shared || customActivation) ? fastllm::FLOAT32 : input.dataType));
+#ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
+    if (fastllm::cuda::nvfp4_tma_moe::IsOptInW4A4Active() && cache->tmaReady &&
+        !smallBatch && !isEp && !bf16 && !groupedRows && !customActivation && !skipAbsent &&
+        outputTypeHint == fastllm::FLOAT32 && batch >= 256 && topk == 8 &&
+        cache->hidden == 2048 && cache->intermediate == 512 && cache->experts <= 256 &&
+        !FastllmCudaGraphIsCapturingFast() &&
+        (!shared || (reinterpret_cast<uintptr_t>(shared) & 15u) == 0u)) {
+        if (groupedRows || shared) {
+            output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
+        }
+        if (output.cudaData && output.dataType != fastllm::FLOAT32) output.FreeSpace();
+        output.dataType = fastllm::FLOAT32;
+        output.dataDevice = fastllm::DataDevice::CUDA;
+        output.dataDeviceIds = input.dataDeviceIds;
+        output.Resize(input.dims);
+        output.Allocate(false);
+        if (output.cudaData != nullptr && (reinterpret_cast<uintptr_t>(output.cudaData) & 15u) == 0u) {
+            fastllm::cuda::nvfp4_tma_moe::PrefillParams p{};
+            p.weights.gateUpCodes = cache->tmaGateUpCodes;
+            p.weights.gateUpScales = cache->tmaGateUpScales;
+            p.weights.gateGlobal = cache->tmaGateGlobal;
+            p.weights.upGlobal = cache->tmaUpGlobal;
+            p.weights.downCodes = cache->tmaDownCodes;
+            p.weights.downScales = cache->tmaDownScales;
+            p.weights.downGlobal = cache->tmaDownGlobal;
+            p.weights.experts = cache->experts;
+            p.weights.hidden = cache->hidden;
+            p.weights.intermediate = cache->intermediate;
+            p.input = input.cudaData;
+            p.floatInput = (input.dataType == fastllm::FLOAT32);
+            p.indices = indices;
+            p.scores = scores;
+            p.shared = shared;
+            p.sharedGate = sharedGate;
+            p.output = static_cast<float *>(output.cudaData);
+            p.batch = batch;
+            p.topk = topk;
+            p.swigluLimit = swigluLimit;
+            p.device = cache->device;
+            p.sms = cache->sms;
+            p.stream = (void *)stream;
+            if (beforeReduceHook && *beforeReduceHook) {
+                p.beforeOutputWrite = *beforeReduceHook;
+            } else if (parallelJoinLayer >= 0) {
+                p.beforeOutputWrite = [parallelJoinLayer]() {
+                    FastllmCudaGraphMarkParallelJoin(parallelJoinLayer);
+                };
+            }
+            if (fastllm::cuda::nvfp4_tma_moe::ExecutePrefill(p)) {
+                return true;
+            }
+        }
+    }
+#endif
     constexpr int kFusedW4A16SliceBatch = 8192;
     const bool useFusedW4A16Prefill =
         FusedNvfp4MarlinPrefillEnabled() && !useSm120Fp4Prefill && !smallBatch &&
