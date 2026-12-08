@@ -1281,6 +1281,56 @@ __global__ void SwigluRowsKernel(const T *__restrict__ gateUp,
     output[id] = FromFloat<T>(value);
 }
 
+template <typename T>
+__global__ void SwigluRowsEpKernel(const T *__restrict__ gateUp,
+                                   T *__restrict__ output,
+                                   const int32_t *__restrict__ indices,
+                                   int ownerRank, int ownerCount,
+                                   int rows, int intermediate, float limit = 0.0f) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int expert = indices[row];
+    if (expert < 0 || (expert % ownerCount) != ownerRank) return;
+    const T *input = gateUp + (size_t)row * intermediate * 2;
+    T *out = output + (size_t)row * intermediate;
+    if constexpr (std::is_same_v<T, half>) {
+        if ((intermediate & 7) == 0) {
+            const int vecs = intermediate >> 3;
+            const uint4 *g4 = reinterpret_cast<const uint4 *>(input);
+            const uint4 *u4 = reinterpret_cast<const uint4 *>(input + intermediate);
+            uint4 *o4 = reinterpret_cast<uint4 *>(out);
+            auto act2 = [&](uint32_t gw, uint32_t uw) -> uint32_t {
+                half2 gh = *reinterpret_cast<const half2 *>(&gw);
+                half2 uh = *reinterpret_cast<const half2 *>(&uw);
+                float g0 = __low2float(gh), g1 = __high2float(gh);
+                float u0 = __low2float(uh), u1 = __high2float(uh);
+                if (limit > 0.0f) {
+                    g0 = fminf(g0, limit); g1 = fminf(g1, limit);
+                    u0 = fmaxf(-limit, fminf(u0, limit)); u1 = fmaxf(-limit, fminf(u1, limit));
+                }
+                half2 rh = __floats2half2_rn((g0 / (1.0f + expf(-g0))) * u0,
+                                             (g1 / (1.0f + expf(-g1))) * u1);
+                return *reinterpret_cast<const uint32_t *>(&rh);
+            };
+            for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
+                const uint4 gv = g4[i], uv = u4[i];
+                o4[i] = make_uint4(act2(gv.x, uv.x), act2(gv.y, uv.y),
+                                   act2(gv.z, uv.z), act2(gv.w, uv.w));
+            }
+            return;
+        }
+    }
+    for (int col = threadIdx.x; col < intermediate; col += blockDim.x) {
+        float gate = ToFloat(input[col]);
+        float up = ToFloat(input[intermediate + col]);
+        if (limit > 0.0f) {
+            gate = fminf(gate, limit);
+            up = fmaxf(-limit, fminf(up, limit));
+        }
+        out[col] = FromFloat<T>((gate / (1.0f + expf(-gate))) * up);
+    }
+}
+
 template <typename T, typename OutT = T, bool JOIN_SHARED = false>
 __global__ void ReduceEpRowsKernel(const T *__restrict__ expertRows,
                                    const int32_t *__restrict__ globalIndices,
@@ -1393,9 +1443,10 @@ __global__ void SumAwqMoeRowsFloatKernel(const T *__restrict__ rows,
 struct alignas(8) Nvfp4Row1Half4Out { half2 a, b; };
 
 // Finish a local FP32 expert branch in slot order before adding its shared branch.
-template <typename Output, typename Shared, bool PDL = false>
+template <typename Output, typename Shared, bool PDL = false, bool EpFilter = false>
 __global__ void SumMarlinRowsAddShared(const ushort4 *rows, const Shared *shared, const half *gate, Output *output,
-                                      int topk, int vectors) {
+                                      int topk, int vectors,
+                                      const int32_t *epIndices = nullptr, int epOwnerRank = 0, int epOwnerCount = 1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     if constexpr (PDL) cudaGridDependencySynchronize();
 #endif
@@ -1411,6 +1462,10 @@ __global__ void SumMarlinRowsAddShared(const ushort4 *rows, const Shared *shared
     const size_t base = token * topk * vectors + column;
     float4 sum = {};
     for (int slot = 0; slot < topk; ++slot) {
+        if constexpr (EpFilter) {
+            const int e = epIndices[token * topk + slot];
+            if (e < 0 || (e % epOwnerCount) != epOwnerRank) continue;
+        }
         const ushort4 v = rows[base + size_t(slot) * vectors];
         sum.x += __half2float(__ushort_as_half(v.x));
         sum.y += __half2float(__ushort_as_half(v.y));
@@ -3799,6 +3854,8 @@ struct Nvfp4E4M3MarlinLayerCache {
     std::atomic<bool> retired {false};
     int device = -1;
     int experts = 0;
+    int epOwnerRank = 0;
+    int epOwnerCount = 1;
     int hidden = 0;
     int intermediate = 0;
     int sms = 0;
@@ -3835,7 +3892,7 @@ static bool Nvfp4E4M3CompactFallbackUnavailable(
         if (weight != nullptr &&
             (weight->dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3 ||
              weight->dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED) &&
-            weight->cudaData == nullptr) {
+            weight->Count(0) > 0 && weight->cudaData == nullptr) {
             return true;
         }
     }
@@ -3969,29 +4026,53 @@ static bool BuildNvfp4E4M3LayerCache(
 
     const bool bf16 =
         weights[2]->dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED;
-    const int experts = weightsBatch / 2 - 1;
-    const int gateRows = weights[2]->dims[0];
-    const int hidden = weights[2]->dims[1];
+    const int totalExperts = weightsBatch / 2 - 1;
+    int epOwnerRank = 0;
+    int epOwnerCount = 1;
+    if (!bf16 && totalExperts >= 2 && (totalExperts % 2) == 0 &&
+        weights[4] != nullptr && weights[5] != nullptr &&
+        weights[4]->dims.size() == 2 && weights[5]->dims.size() == 2) {
+        if (weights[2]->dims[0] > 0 && weights[4]->dims[0] == 0) {
+            epOwnerCount = 2;
+            epOwnerRank = 0;
+        } else if (weights[2]->dims[0] == 0 && weights[4]->dims[0] > 0) {
+            epOwnerCount = 2;
+            epOwnerRank = 1;
+        }
+    }
+    const int firstGateSlot = 2 + epOwnerRank * 2;
+    fastllm::Data *firstGate = weights[firstGateSlot];
+    fastllm::Data *firstDown = weights[firstGateSlot + 1];
+    const int experts = totalExperts / epOwnerCount;
+    const int gateRows = firstGate->dims[0];
+    const int hidden = firstGate->dims[1];
     const int intermediate = gateRows / 2;
     if (experts <= 0 || gateRows <= 0 || hidden <= 0 ||
         (gateRows & 1) != 0 || gateRows % (bf16 ? 256 : 128) != 0 ||
         hidden % 128 != 0 || intermediate % 64 != 0 ||
-        weights[3]->dims[0] != hidden ||
-        weights[3]->dims[1] != intermediate ||
+        firstDown->dims[0] != hidden ||
+        firstDown->dims[1] != intermediate ||
         ((size_t)gateRows * (hidden / 16)) % 64 != 0 ||
         ((size_t)hidden * (intermediate / 16)) % 64 != 0) {
         return false;
     }
-    for (int expert = 0; expert < experts; ++expert) {
-        int slot = 2 + expert * 2;
+    for (int ge = 0; ge < totalExperts; ++ge) {
+        const int slot = 2 + ge * 2;
         if (weights[slot] == nullptr || weights[slot + 1] == nullptr ||
-            weights[slot]->dataType != weights[2]->dataType ||
-            weights[slot + 1]->dataType != weights[2]->dataType ||
-            !ValidateNvfp4E4M3Weight(
-                weights[slot], gateRows, hidden, 2) ||
-            !ValidateNvfp4E4M3Weight(
-                weights[slot + 1], hidden, intermediate, 1)) {
+            weights[slot]->dataType != firstGate->dataType ||
+            weights[slot + 1]->dataType != firstGate->dataType) {
             return false;
+        }
+        if ((ge % epOwnerCount) == epOwnerRank) {
+            if (!ValidateNvfp4E4M3Weight(weights[slot], gateRows, hidden, 2) ||
+                !ValidateNvfp4E4M3Weight(weights[slot + 1], hidden, intermediate, 1)) {
+                return false;
+            }
+        } else {
+            if (weights[slot]->dims.size() != 2 || weights[slot + 1]->dims.size() != 2 ||
+                weights[slot]->dims[0] != 0 || weights[slot + 1]->dims[1] != 0) {
+                return false;
+            }
         }
     }
 
@@ -4062,8 +4143,8 @@ static bool BuildNvfp4E4M3LayerCache(
         temporaryFloats * sizeof(float) +
         workspaceBytes +
         (size_t)experts * 3 * sizeof(int32_t);
-    const size_t gateSourceBytes = weights[2]->GetBytes();
-    const size_t downSourceBytes = weights[3]->GetBytes();
+    const size_t gateSourceBytes = firstGate->GetBytes();
+    const size_t downSourceBytes = firstDown->GetBytes();
     const size_t expertSourceBytes = gateSourceBytes + downSourceBytes;
     const size_t sourceBytes = expertSourceBytes * experts;
     const size_t transposeBytes = std::max(gateWeightBytes, downWeightBytes);
@@ -4110,14 +4191,15 @@ static bool BuildNvfp4E4M3LayerCache(
     if (stageSource) {
         hostSource.resize(sourceBytes);
         for (int expert = 0; expert < experts; ++expert) {
+            const int gSlot = 2 + (expert * epOwnerCount + epOwnerRank) * 2;
             float commonGlobal = 0.0f;
-            if ((!bf16 && (!GetNvfp4E4M3CommonGlobal(*weights[2 + expert * 2], commonGlobal) ||
-                !GetNvfp4E4M3CommonGlobal(*weights[3 + expert * 2], commonGlobal))) ||
+            if ((!bf16 && (!GetNvfp4E4M3CommonGlobal(*weights[gSlot], commonGlobal) ||
+                !GetNvfp4E4M3CommonGlobal(*weights[gSlot + 1], commonGlobal))) ||
                 cudaMemcpy(hostSource.data() + expertSourceBytes * expert,
-                           weights[2 + expert * 2]->cudaData, gateSourceBytes,
+                           weights[gSlot]->cudaData, gateSourceBytes,
                            cudaMemcpyDeviceToHost) != cudaSuccess ||
                 cudaMemcpy(hostSource.data() + expertSourceBytes * expert + gateSourceBytes,
-                           weights[3 + expert * 2]->cudaData, downSourceBytes,
+                           weights[gSlot + 1]->cudaData, downSourceBytes,
                            cudaMemcpyDeviceToHost) != cudaSuccess) {
                 return false;
             }
@@ -4137,6 +4219,8 @@ static bool BuildNvfp4E4M3LayerCache(
     cache.bf16 = bf16;
     cache.device = device;
     cache.experts = experts;
+    cache.epOwnerRank = epOwnerRank;
+    cache.epOwnerCount = epOwnerCount;
     cache.hidden = hidden;
     cache.intermediate = intermediate;
     cache.sms = sms;
@@ -4187,8 +4271,9 @@ static bool BuildNvfp4E4M3LayerCache(
         cudaMemsetAsync(cache.workspace, 0, workspaceBytes, stream) ==
         cudaSuccess;
     for (int expert = 0; expert < experts && success; ++expert) {
-        fastllm::Data &gate = *weights[2 + expert * 2];
-        fastllm::Data &down = *weights[3 + expert * 2];
+        const int gSlot = 2 + (expert * epOwnerCount + epOwnerRank) * 2;
+        fastllm::Data &gate = *weights[gSlot];
+        fastllm::Data &down = *weights[gSlot + 1];
         float gateCommon = 0.0f;
         float downCommon = 0.0f;
         if (bf16) {
@@ -4490,8 +4575,10 @@ static bool RunNvfp4E4M3MarlinMoe(
         }
         return false;
     }
+    const bool isEp = (cache->epOwnerCount > 1);
+    const int totalExperts = cache->experts * cache->epOwnerCount;
     if (input.dims[1] != cache->hidden || cache->device != FastllmCudaGetDevice() ||
-        cache->bf16 != bf16 || weightsBatch != (cache->experts + 1) * 2) {
+        cache->bf16 != bf16 || weightsBatch != (totalExperts + 1) * 2) {
         FailNvfp4E4M3MarlinAfterRepack(
             "received an incompatible hidden size", cache.get());
     }
@@ -4500,7 +4587,7 @@ static bool RunNvfp4E4M3MarlinMoe(
 
     const int routes = batch * topk;
     if (groupedRows && (!bf16 || batch < 2 || batch > 8)) return false;
-    const bool smallBatch = groupedRows || routes <= cache->experts * (bf16 ? 4 : 16);
+    const bool smallBatch = groupedRows || routes <= totalExperts * (bf16 ? 4 : 16);
     // Sparse prefill routing wastes rows in the 32-row tile. The 16x256x64
     // tile reduces padding and reuses each activation across more columns.
     // Each gate/up half must be 256-column aligned because it has its own
@@ -4510,7 +4597,8 @@ static bool RunNvfp4E4M3MarlinMoe(
         routes <= cache->experts * 16 && cache->hidden % 256 == 0 &&
         cache->intermediate % 256 == 0;
     const bool sm75Prefill = !bf16 && !smallBatch && !customActivation && !skipAbsent &&
-        batch >= 2048 && topk == 8 && cache->hidden == 2048 && cache->intermediate == 256 &&
+        batch >= 2048 && topk == 8 && cache->hidden == 2048 &&
+        (cache->intermediate == 256 || (isEp && cache->intermediate == 512)) &&
         FastllmCudaRuntimeArch() == 75;
     const int downBlock = smallBatch ? 8 : (narrowPrefill ? 16 : 32);
     const int gateBlock = (bf16 || sm75Prefill || cache->intermediate%128) ? downBlock : (smallBatch ? 8 : 64);
@@ -4536,7 +4624,7 @@ static bool RunNvfp4E4M3MarlinMoe(
     gateOutput.dataDeviceIds = input.dataDeviceIds;
     constexpr int contigMaxBatch = 2;
     const bool useRow1Contig =
-        batch >= 1 && batch <= contigMaxBatch && !bf16 && input.dataType == fastllm::DataType::FLOAT32 &&
+        !isEp && batch >= 1 && batch <= contigMaxBatch && !bf16 && input.dataType == fastllm::DataType::FLOAT32 &&
         !customActivation && !skipAbsent && !groupedRows &&
         (cache->hidden % 256) == 0 && (cache->intermediate % 256) == 0 &&
         cache->hidden <= 8192 && cache->intermediate <= 4096 &&
@@ -4578,7 +4666,7 @@ static bool RunNvfp4E4M3MarlinMoe(
     // The input quantizer, routing prefix scan and SwiGLU each use one CTA.
     // Reserve space for static reductions within the default 48 KiB CTA limit.
     constexpr int64_t maxSharedItems = (48 * 1024 - 64) / sizeof(int);
-    if (!useRow1Contig && precision == fastllm::MoeActivationPrecision::AllowQuantized && !bf16 && !groupedRows &&
+    if (!isEp && !useRow1Contig && precision == fastllm::MoeActivationPrecision::AllowQuantized && !bf16 && !groupedRows &&
         outputType == input.dataType && !customActivation && (!shared || (!sharedGate && input.dataType == fastllm::FLOAT32)) &&
         !skipAbsent && smallBatch && !fastllm::kernels::bypassDepth &&
         batch > 1 && int64_t(routes) + cache->experts <= maxSharedItems &&
@@ -4727,9 +4815,9 @@ static bool RunNvfp4E4M3MarlinMoe(
     // The routes are padded to gateBlock per expert and indexed in downBlock rows.
     const int sm75PrefillRowTiles = sm75Prefill
         ? (int64_t(routes) + int64_t(cache->experts) * (gateBlock - 1)) / downBlock : 0;
-    const bool packDecodeRows = sm75Decode && batch == 4 && !skipAbsent;
+    const bool packDecodeRows = sm75Decode && batch == 4 && !skipAbsent && !isEp;
     const bool sm75GroupedRoutes = sm75Decode && !packDecodeRows && !groupedRows &&
-        !skipAbsent && batch >= 2 && routes <= 256 && gateBlock == 8 && downBlock == 8;
+        !skipAbsent && !isEp && batch >= 2 && routes <= 256 && gateBlock == 8 && downBlock == 8;
     const bool convertDecodeInput = packDecodeRows && input.dataType == fastllm::FLOAT32;
     const void *marlinInput = input.cudaData;
     if (input.dataType == fastllm::DataType::FLOAT32 && !convertDecodeInput) {
@@ -4775,7 +4863,7 @@ static bool RunNvfp4E4M3MarlinMoe(
             indices, routeStorage->sortedTokenIds, routeStorage->gateExpertIds,
             routeStorage->downExpertIds, routeStorage->numTokensPadded, routes, cache->experts);
     } else if (smallBatch && batch <= DirectMarlinRows::MaxRows &&
-               topk <= DirectMarlinRows::MaxTopK && !groupedDecode && !skipAbsent) {
+               topk <= DirectMarlinRows::MaxTopK && !groupedDecode && !skipAbsent && !isEp) {
         sorted = cache->directRows->tokens;
         padded = cache->directRows->padded + routes;
         gateExperts = downExperts = indices;
@@ -4785,7 +4873,7 @@ static bool RunNvfp4E4M3MarlinMoe(
             routeStorage->sortedTokenIds,
             routeStorage->gateExpertIds, routeStorage->downExpertIds,
             routeStorage->numTokensPadded, routes, cache->experts,
-            gateBlock, downBlock, stream);
+            gateBlock, downBlock, stream, cache->epOwnerRank, cache->epOwnerCount);
     }
     if (cudaPeekAtLastError() != cudaSuccess) {
         FailNvfp4E4M3MarlinAfterRepack(
@@ -4815,6 +4903,13 @@ static bool RunNvfp4E4M3MarlinMoe(
     } else if (bf16) {
         SwigluRowsKernel<<<(activationElements + threads - 1) / threads, threads, 0, stream>>>(
             (const __nv_bfloat16 *)gateOutput.cudaData, (__nv_bfloat16 *)activation.cudaData,
+            routes, cache->intermediate, swigluLimit);
+    } else if (isEp) {
+        const int epSwigluThreads = (cache->intermediate % 8 == 0 && cache->intermediate / 8 <= 64) ? 64 : 128;
+        SwigluRowsEpKernel<<<routes, epSwigluThreads, 0, stream>>>(
+            (const half *)gateOutput.cudaData,
+            (half *)activation.cudaData,
+            indices, cache->epOwnerRank, cache->epOwnerCount,
             routes, cache->intermediate, swigluLimit);
     } else {
         SwigluRowsKernel<<<
@@ -4849,8 +4944,16 @@ static bool RunNvfp4E4M3MarlinMoe(
         auto finish = [&](auto *out) {
             const dim3 grid(batch, (vectors + threads - 1) / threads);
             auto launch = [&](auto *value) {
-                SumMarlinRowsAddShared<<<grid, threads, 0, stream>>>(
-                    static_cast<const ushort4 *>(gateOutput.cudaData), value, sharedGate, out, topk, vectors);
+                if (isEp) {
+                    SumMarlinRowsAddShared<std::remove_cv_t<std::remove_pointer_t<decltype(out)>>,
+                                           std::remove_cv_t<std::remove_pointer_t<decltype(value)>>, false, true>
+                        <<<grid, threads, 0, stream>>>(
+                            static_cast<const ushort4 *>(gateOutput.cudaData), value, sharedGate, out,
+                            topk, vectors, indices, cache->epOwnerRank, cache->epOwnerCount);
+                } else {
+                    SumMarlinRowsAddShared<<<grid, threads, 0, stream>>>(
+                        static_cast<const ushort4 *>(gateOutput.cudaData), value, sharedGate, out, topk, vectors);
+                }
             };
             if (sharedGate) launch(static_cast<const ushort4 *>(shared));
             else launch(static_cast<const float4 *>(shared));
@@ -4858,6 +4961,17 @@ static bool RunNvfp4E4M3MarlinMoe(
         if (bf16SharedOutput) finish(static_cast<ushort4 *>(output.cudaData));
         else if (fp16SharedOutput) finish(static_cast<Nvfp4Row1Half4Out *>(output.cudaData));
         else finish(static_cast<float4 *>(output.cudaData));
+    } else if (isEp) {
+        const int outputElements = batch * cache->hidden;
+        if (output.dataType == fastllm::DataType::FLOAT32) {
+            ReduceEpRowsKernel<half, float, false><<<(outputElements + threads - 1) / threads, threads, 0, stream>>>(
+                (const half *)gateOutput.cudaData, indices, (float *)output.cudaData,
+                batch, topk, cache->epOwnerRank, cache->epOwnerCount, cache->hidden);
+        } else {
+            ReduceEpRowsKernel<half, half, false><<<(outputElements + threads - 1) / threads, threads, 0, stream>>>(
+                (const half *)gateOutput.cudaData, indices, (half *)output.cudaData,
+                batch, topk, cache->epOwnerRank, cache->epOwnerCount, cache->hidden);
+        }
     } else if (output.dataType == fastllm::DataType::FLOAT32) {
         const int outputElements = batch * cache->hidden;
         auto sum = skipAbsent ? SumAwqMoeRowsFloatKernel<half, true> : SumAwqMoeRowsFloatKernel<half>;

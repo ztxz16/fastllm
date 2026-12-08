@@ -39,7 +39,8 @@ bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &rout
         Data &down, Data &gate, std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared) {
     const bool reuse = prefill && FastllmCudaCanShareMarlinPrefillInput(
         experts.data(), experts.size(), uint64_t(input.dims.front()) * topK);
-    const bool deferGate = reuse && experts[2]->dims.size() == 2 && experts[2]->dims[0] > 0;
+    const bool deferGate = reuse && ((experts[2]->dims.size() == 2 && experts[2]->dims[0] > 0) ||
+        (experts.size() >= 6 && experts[4] && experts[4]->dims.size() == 2 && experts[4]->dims[0] > 0));
     return TryRouterSharedPrefill(input, router, gateUp, down, gate, logits, shared,
                                   reuse ? &halfInput : nullptr, deferGate ? &terms : nullptr);
 }

@@ -198,9 +198,13 @@ namespace fastllm {
 #ifdef USE_CUDA
         FastllmCudaGraphMarkParallelFirstDone(deviceLayer);
         FastllmCudaGraphMarkParallelSecondBegin(deviceLayer);
+        const bool expert1Empty = moeWeights.size() < 6 || !moeWeights[4] || !moeWeights[5] ||
+            (moeWeights[4]->dims == std::vector<int>({0, input.dims.back()}) &&
+             moeWeights[5]->dims == std::vector<int>({input.dims.back(), 0}));
         if (threadTpRank >= 0 && moeWeights.size() >= 4 && moeWeights[2] && moeWeights[3] &&
             moeWeights[2]->dims == std::vector<int>({0, input.dims.back()}) &&
-            moeWeights[3]->dims == std::vector<int>({input.dims.back(), 0})) {
+            moeWeights[3]->dims == std::vector<int>({input.dims.back(), 0}) &&
+            expert1Empty) {
             FastllmCudaGraphMarkParallelJoin(deviceLayer);
             if (bf16Reduction) ToDataType(sharedOutput, output, BFLOAT16);
             else if (fp16Reduction) ToDataType(sharedOutput, output, FLOAT16);

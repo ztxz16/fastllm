@@ -86,11 +86,31 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
+    static bool Qwen4TpMoeEpEnabled() {
+        static const bool enabled = []() {
+            const char *env = std::getenv("FASTLLM_QWEN4_TP_MOE_EP");
+            return env && std::strcmp(env, "1") == 0;
+        }();
+        return enabled;
+    }
+
     static DivisionScheme Qwen4ExpertTpDivision(const Data &source, const Data &down,
                                                 const std::vector<int> &devices, int axis,
-                                                int layer) {
+                                                int layer, int expert = -1, bool allowEp = false) {
         const int count = devices.size();
         const int width = axis == 0 ? source.dims[0] / 2 : source.dims[1];
+        if (allowEp && Qwen4TpMoeEpEnabled() && count == 2 && expert >= 0 &&
+            source.dataType == DataType::NVFP4_BLOCK_16_E4M3) {
+            const int owner = (expert + layer) & 1;
+            DivisionScheme scheme;
+            for (int r = 0; r < count; ++r) {
+                const int end = (r == owner) ? width : 0;
+                scheme[devices[r]] = {{0, end}};
+                if (axis == 0)
+                    scheme[devices[r]].push_back({width, width + end});
+            }
+            return scheme;
+        }
         // The expert backend owns tile alignment for both the accelerated and fallback paths.
         int splitUnit = source.dataType == DataType::NVFP4_BLOCK_16_E4M3
             ? FastllmCudaNvfp4ExpertShardAlignment(devices) : 128;
@@ -272,7 +292,8 @@ namespace fastllm {
                 if (source.dataType == DataType::NVFP4_BLOCK_16_E4M3)
                     source.cudaRepackSource = true;
                 auto scheme = Qwen4ExpertTpDivision(source, down, devices, axis,
-                                                    std::min(layer, block_cnt - 1));
+                                                    std::min(layer, block_cnt - 1), expert,
+                                                    layer < block_cnt && num_experts % 2 == 0 && !threadTpState->hybrid.hostMoe);
                 Data bias;
                 AssertInFastLLM(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true),
                                 "Qwen4 TP failed to stream " + source.name);
@@ -343,7 +364,9 @@ namespace fastllm {
         auto &tp = *threadTpState;
         auto &devices = tp.devices;
         const int count = devices.size();
-        const bool expertWeight = name.find(".mlp.experts.") != std::string::npos;
+        constexpr char expertTag[] = ".mlp.experts.";
+        const size_t expertPos = name.find(expertTag);
+        const bool expertWeight = expertPos != std::string::npos;
         const bool mtpExpert = expertWeight && name.rfind("mtp.", 0) == 0;
         const int expertLayer = expertWeight ? (mtpExpert ? block_cnt - 1 :
             std::atoi(name.c_str() + name.find("layers.") + 7)) : -1;
@@ -443,8 +466,10 @@ namespace fastllm {
                               : name.substr(0, name.size() -
                                                    std::string("gateup_proj.weight").size()) +
                                     "down_proj.weight";
+                const int expertId = std::atoi(name.c_str() + expertPos + sizeof(expertTag) - 1);
                 scheme = Qwen4ExpertTpDivision(source, weight.weight.at(downName), devices,
-                                               axis, expertLayer);
+                                               axis, expertLayer, expertId,
+                                               !mtpExpert && num_experts % 2 == 0 && !tp.hybrid.hostMoe);
             } else if (axis >= 0) {
                 scheme = axis == 0 ? equalScheme(source.dims[0] / 2, 2)
                                    : equalScheme(source.dims[1]);
