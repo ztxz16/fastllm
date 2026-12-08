@@ -1756,6 +1756,58 @@ __device__ __forceinline__ void Nvfp4Row1AccumStripe(
     }
 }
 
+__device__ __forceinline__ uint4 Nvfp4Row1LdU4(const uint4 *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint4 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(ptr));
+    return r;
+#else
+    return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint2 Nvfp4Row1LdU2(const uint2 *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint2 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];\n"
+        : "=r"(r.x), "=r"(r.y) : "l"(ptr));
+    return r;
+#else
+    return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ void Nvfp4Row1AccumStripes(
+        const uint4 *wPtr, const uint2 *sPtr, const half *sx, int kgStart,
+        int kgCount, int nStripes, int stripe, int lane, int c8, int r0, int r1,
+        uint4 vCur, uint2 scCur, float acc[4][2]) {
+    uint4 vNxt{};
+    uint2 scNxt{};
+    if (kgCount > 1) {
+        const int s1 = (kgStart + 1) * nStripes + stripe;
+        vNxt = Nvfp4Row1LdU4(wPtr + s1 * 32 + lane);
+        scNxt = Nvfp4Row1LdU2(sPtr + s1 * 8 + c8);
+    }
+    for (int lg = 0; lg < kgCount; ++lg) {
+        const int kBase = lg << 4;
+        const half2 x02 = __halves2half2(sx[kBase + r0], sx[kBase + r0 + 8]);
+        const half2 x13 = __halves2half2(sx[kBase + r1], sx[kBase + r1 + 8]);
+        uint4 vPf{};
+        uint2 scPf{};
+        if (lg + 2 < kgCount) {
+            const int sp = (kgStart + lg + 2) * nStripes + stripe;
+            vPf = Nvfp4Row1LdU4(wPtr + sp * 32 + lane);
+            scPf = Nvfp4Row1LdU2(sPtr + sp * 8 + c8);
+        }
+        Nvfp4Row1AccumStripe(vCur, scCur, x02, x13, acc);
+        vCur = vNxt;
+        scCur = scNxt;
+        vNxt = vPf;
+        scNxt = scPf;
+    }
+}
+
 template <int WARPS, int SK, bool PDL = false>
 __global__ __launch_bounds__(WARPS * 32)
 void Nvfp4Row1GateUpContigKernel(
@@ -1804,14 +1856,12 @@ void Nvfp4Row1GateUpContigKernel(
     const int nStripes = n >> 6;
 
     float acc[4][2] = {{0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}};
-    for (int lg = 0; lg < kgCount; ++lg) {
-        const int kBase = lg << 4;
-        const half2 x02 = __halves2half2(sx[kBase + r0], sx[kBase + r0 + 8]);
-        const half2 x13 = __halves2half2(sx[kBase + r1], sx[kBase + r1 + 8]);
-        const int stripeId = (kgStart + lg) * nStripes + stripe;
-        const uint4 v = __ldg(wPtr + stripeId * 32 + lane);
-        const uint2 sc = __ldg(sPtr + stripeId * 8 + c8);
-        Nvfp4Row1AccumStripe(v, sc, x02, x13, acc);
+    if (kgCount > 0) {
+        const int s0 = kgStart * nStripes + stripe;
+        uint4 vCur = Nvfp4Row1LdU4(wPtr + s0 * 32 + lane);
+        uint2 scCur = Nvfp4Row1LdU2(sPtr + s0 * 8 + c8);
+        Nvfp4Row1AccumStripes(wPtr, sPtr, sx, kgStart, kgCount, nStripes, stripe,
+                             lane, c8, r0, r1, vCur, scCur, acc);
     }
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
@@ -1910,27 +1960,11 @@ void Nvfp4Row1DownContigFloatKernel(
     __syncthreads();
 
     float acc[4][2] = {{0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}};
-    for (int lg = 0; lg < kgCount; ++lg) {
-        const int kBase = lg << 4;
-        const half2 x02 = __halves2half2(sx[kBase + r0], sx[kBase + r0 + 8]);
-        const half2 x13 = __halves2half2(sx[kBase + r1], sx[kBase + r1 + 8]);
-        uint4 v;
-        uint2 sc;
-        if constexpr (PDL) {
-            if (lg == 0) {
-                v = v0;
-                sc = sc0;
-            } else {
-                const int stripeId = (kgStart + lg) * nStripes + stripe;
-                v = __ldg(wPtr + stripeId * 32 + lane);
-                sc = __ldg(sPtr + stripeId * 8 + c8);
-            }
-        } else {
-            const int stripeId = (kgStart + lg) * nStripes + stripe;
-            v = __ldg(wPtr + stripeId * 32 + lane);
-            sc = __ldg(sPtr + stripeId * 8 + c8);
-        }
-        Nvfp4Row1AccumStripe(v, sc, x02, x13, acc);
+    if (kgCount > 0) {
+        uint4 vCur = PDL ? v0 : Nvfp4Row1LdU4(wPtr + (kgStart * nStripes + stripe) * 32 + lane);
+        uint2 scCur = PDL ? sc0 : Nvfp4Row1LdU2(sPtr + (kgStart * nStripes + stripe) * 8 + c8);
+        Nvfp4Row1AccumStripes(wPtr, sPtr, sx, kgStart, kgCount, nStripes, stripe,
+                             lane, c8, r0, r1, vCur, scCur, acc);
     }
 #pragma unroll
     for (int p = 0; p < 4; ++p) {

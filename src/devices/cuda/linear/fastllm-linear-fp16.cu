@@ -3352,6 +3352,88 @@ void Qwen4FusedRouter256Top8StreamSm120Kernel(
 #endif
 }
 
+
+// SM120 single-row (n == 1, m == 2048) exact FP32xFP16 fused 256-expert top-8 router.
+// 128 CTAs x 128 threads (2 experts/CTA), 1 single 256-bit v8.b32 weight load per expert
+// prefetched before PDL sync (zero loop), coherent ld.global.ca for A.
+template <bool PDL>
+__global__ __launch_bounds__(128)
+void Qwen4FusedRouter256Top8V8Row1Sm120Kernel(
+        const float * __restrict__ A,
+        const half * __restrict__ W,
+        float * __restrict__ logitsBuf,
+        int * __restrict__ arriveCounter,
+        int32_t * __restrict__ outIndex,
+        float * __restrict__ outScore,
+        float routeScale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int eid0 = blockIdx.x * 2;
+    const int eid1 = eid0 + 1;
+    const int k = tid * 16;
+
+    const FastllmU32x8 w0 = FastllmFp16LdV8EvictBoth(W + (size_t)eid0 * 2048 + k);
+    const FastllmU32x8 w1 = FastllmFp16LdV8EvictBoth(W + (size_t)eid1 * 2048 + k);
+#if CUDART_VERSION >= 12000
+    if constexpr (PDL) {
+        cudaGridDependencySynchronize();
+        asm volatile("" ::: "memory");
+    }
+#endif
+    float4 a0, a1, a2, a3;
+    if constexpr (PDL) {
+        asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(a0.x),"=f"(a0.y),"=f"(a0.z),"=f"(a0.w) : "l"(A + k) : "memory");
+        asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(a1.x),"=f"(a1.y),"=f"(a1.z),"=f"(a1.w) : "l"(A + k + 4) : "memory");
+        asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(a2.x),"=f"(a2.y),"=f"(a2.z),"=f"(a2.w) : "l"(A + k + 8) : "memory");
+        asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(a3.x),"=f"(a3.y),"=f"(a3.z),"=f"(a3.w) : "l"(A + k + 12) : "memory");
+    } else {
+        a0 = *reinterpret_cast<const float4 *>(A + k);
+        a1 = *reinterpret_cast<const float4 *>(A + k + 4);
+        a2 = *reinterpret_cast<const float4 *>(A + k + 8);
+        a3 = *reinterpret_cast<const float4 *>(A + k + 12);
+    }
+    auto dot16 = [&](const FastllmU32x8 &w) {
+        const half2 *h = reinterpret_cast<const half2 *>(w.v);
+        float acc = 0.f;
+        float2 b;
+        b = __half22float2(h[0]); acc = fmaf(a0.x, b.x, acc); acc = fmaf(a0.y, b.y, acc);
+        b = __half22float2(h[1]); acc = fmaf(a0.z, b.x, acc); acc = fmaf(a0.w, b.y, acc);
+        b = __half22float2(h[2]); acc = fmaf(a1.x, b.x, acc); acc = fmaf(a1.y, b.y, acc);
+        b = __half22float2(h[3]); acc = fmaf(a1.z, b.x, acc); acc = fmaf(a1.w, b.y, acc);
+        b = __half22float2(h[4]); acc = fmaf(a2.x, b.x, acc); acc = fmaf(a2.y, b.y, acc);
+        b = __half22float2(h[5]); acc = fmaf(a2.z, b.x, acc); acc = fmaf(a2.w, b.y, acc);
+        b = __half22float2(h[6]); acc = fmaf(a3.x, b.x, acc); acc = fmaf(a3.y, b.y, acc);
+        b = __half22float2(h[7]); acc = fmaf(a3.z, b.x, acc); acc = fmaf(a3.w, b.y, acc);
+        return acc;
+    };
+    const float s0 = FastllmWarpSum(dot16(w0));
+    const float s1 = FastllmWarpSum(dot16(w1));
+    __shared__ float sw0[4], sw1[4];
+    if (lane == 0) { sw0[warp] = s0; sw1[warp] = s1; }
+    __syncthreads();
+    if (tid == 0) {
+        __stcg(logitsBuf + eid0, (sw0[0] + sw0[1]) + (sw0[2] + sw0[3]));
+        __stcg(logitsBuf + eid1, (sw1[0] + sw1[1]) + (sw1[2] + sw1[3]));
+    }
+    __syncthreads();
+    __threadfence();
+    __shared__ int sIsLast;
+    if (tid == 0) {
+        sIsLast = (atomicAdd(arriveCounter, 1) + 1 == 128) ? 1 : 0;
+        if (sIsLast) atomicExch(arriveCounter, 0);
+    }
+    __syncthreads();
+    if (sIsLast && warp == 0) {
+        FastllmRouterTC256Top8WarpSelect(logitsBuf, outIndex, outScore, routeScale, lane);
+    }
+#if CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#endif
+}
+
 // SM120 B1/small-batch (rows <= 8) multi-row-per-warp L1-bypass FP32xFP16 GEMV/GEMM.
 // Reuses FP32 input A across ROWS_PER_WARP output rows (2x or 4x less A L1/L2 traffic!).
 template <int PART, int ROWS_PER_WARP, int WARPS, bool EXTRA_GATE, bool GATED>
@@ -3459,6 +3541,38 @@ bool FastllmCudaQwen4FusedRouter256Top8(
         return false;
     }
 #if !defined(USE_ROCM)
+    if (n == 1 && m == 2048 && FastllmCudaRuntimeArch() >= 120 &&
+        Qwen4HasKernelImage<Qwen4FusedRouter256Top8V8Row1Sm120Kernel<false>, 120>() &&
+        (reinterpret_cast<uintptr_t>(weight) & 31) == 0) {
+        SplitKWorkspace sc;
+        if (sc.PrepareRaw(256, 1)) {
+#if CUDART_VERSION >= 12000
+            cudaLaunchAttribute attr{};
+            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = dim3(128);
+            cfg.blockDim = dim3(128);
+            cfg.dynamicSmemBytes = 0;
+            cfg.stream = cudaStreamPerThread;
+            cfg.attrs = &attr;
+            cfg.numAttrs = 1;
+            if (cudaLaunchKernelEx(&cfg, Qwen4FusedRouter256Top8V8Row1Sm120Kernel<true>,
+                    static_cast<const float *>(input), static_cast<const half *>(weight),
+                    sc.partials, sc.counters,
+                    static_cast<int32_t *>(outIndex), static_cast<float *>(outScore),
+                    routeScale) == cudaSuccess) {
+                return true;
+            }
+#endif
+            Qwen4FusedRouter256Top8V8Row1Sm120Kernel<false><<<128, 128, 0, cudaStreamPerThread>>>(
+                static_cast<const float *>(input), static_cast<const half *>(weight),
+                sc.partials, sc.counters,
+                static_cast<int32_t *>(outIndex), static_cast<float *>(outScore),
+                routeScale);
+            if (cudaGetLastError() == cudaSuccess) return true;
+        }
+    }
     if (n >= 2 && n <= 8 && FastllmCudaRuntimeArch() == 120 && m >= 1024 && (m % 1024) == 0) {
         SplitKWorkspace sc;
         if (sc.PrepareRaw(size_t(n) * 256, 1)) {
