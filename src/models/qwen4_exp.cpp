@@ -35,6 +35,9 @@
 
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
+#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+#include "devices/cuda/qwen4-hc-prefill-sm120.h"
+#endif
 #include "devices/cuda/qwen4-qsa-workspace.h"
 #include "devices/cuda/cudaworkspace.h"
 #include "fastllm-cuda.cuh"
@@ -10517,7 +10520,14 @@ namespace fastllm {
             }
             const int rows = hiddenStates->dims[1];
             const int fullWidth = hiddenStates->dims[2];
-            if (rows < (hcSeqParallel ? 64 : tileRowsCfg * 2) || model.hcCount != 4 || (fullWidth % 16) != 0) {
+            const bool sm120Hc =
+#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+                !hiddenStates->dataDeviceIds.empty() &&
+                CanUseSm120HcPrefill(rows, fullWidth, model.hcCount, hiddenStates->dataDeviceIds.front());
+#else
+                false;
+#endif
+            if (rows < (hcSeqParallel ? 64 : (sm120Hc ? 128 : tileRowsCfg * 2)) || model.hcCount != 4 || (fullWidth % 16) != 0) {
                 return false;
             }
             const int width = fullWidth / model.hcCount;
@@ -10590,6 +10600,14 @@ namespace fastllm {
             auto *down = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_down.weight"], downScratch, device);
             auto *up = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_up.weight"], upScratch, device);
             if (!down || !up) return false;
+#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+            if (sm120Hc && TrySm120HcPrefill(*hiddenStates, &block, &prevInjection,
+                    normWeight, *down, *up, inject, model.hcCount, model.rms_norm_eps,
+                    dest, mixedOut, &injectionOut)) {
+                if (!consume) std::swap(hiddenStates, nextHiddenStates);
+                return true;
+            }
+#endif
             for (int first = 0; first < rows; ) {
                 const int rem = rows - first;
                 const int cnt = (rem <= tileRowsCfg + 32) ? rem : tileRowsCfg;
@@ -11296,24 +11314,56 @@ namespace fastllm {
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
         } else {
-            Data *normalizedAttention = &attentionNorm;
-            if (hasCarriedAttentionNorm) {
-                normalizedAttention = &f.carriedAttentionNorm;
-            } else {
-                GroupedRMSNorm(
-                    *hiddenStates,
-                    this->weight[attentionHyperPrefix + "hc_norm.weight"],
-                    attentionNorm);
+            bool sm120NoBlockDone = false;
+#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+            if (!hasCarriedAttentionNorm && !qwen4MtpDecodeEquivalentTarget &&
+                f.verificationCapture == nullptr && f.targetMultiHidden == nullptr &&
+                attnMixType == FLOAT16 && hiddenStates && hiddenStates->dataDevice == CUDA &&
+                hiddenStates->dataType == FLOAT32 && hiddenStates->dims.size() == 3 &&
+                hiddenStates->dims[0] == 1 && hiddenStates->dataDeviceIds.size() == 1 &&
+                CanUseSm120HcPrefill(hiddenStates->dims[1], hiddenStates->dims[2],
+                                     this->hcCount, hiddenStates->dataDeviceIds.front())) {
+                const int dev = hiddenStates->dataDeviceIds.front();
+                const int rows = hiddenStates->dims[1];
+                const int width = hiddenStates->dims[2] / this->hcCount;
+                Data &normW = this->weight[attentionHyperPrefix + "hc_norm.weight"];
+                Data downScratch, upScratch, injScratch;
+                auto *down = qwen4::HyperPrefillWeight(this->weight[attentionHyperPrefix + "input_mix_weight_down.weight"], downScratch, dev);
+                auto *up = qwen4::HyperPrefillWeight(this->weight[attentionHyperPrefix + "input_mix_weight_up.weight"], upScratch, dev);
+                auto *inj = qwen4::HyperPrefillWeight(this->weight[attentionHyperPrefix + "block_inject_weight.weight"], injScratch, dev);
+                if (normW.dataDevice == CUDA && normW.dataType == FLOAT32 && down && up && inj) {
+                    auto prep = [&](Data &d, DataType dt, const std::vector<int> &dims) {
+                        d.FreeSpace(); d.dataType = dt; d.UpdateUnitSize(); d.Resize(dims);
+                        d.ToDevice(CUDA, {dev}, false); d.Allocate(false);
+                    };
+                    prep(attnMixDest, FLOAT16, {1, rows, width});
+                    prep(attentionInjection, FLOAT32, {1, rows, this->hcCount});
+                    sm120NoBlockDone = TrySm120HcPrefill(*hiddenStates, nullptr, nullptr,
+                        normW, *down, *up, inj, this->hcCount, this->rms_norm_eps,
+                        *hiddenStates, attnMixDest, &attentionInjection);
+                }
             }
-            Data *attentionProjection =
-                hasCarriedAttentionProjection
-                    ? &carriedAttentionProjection : nullptr;
-            HyperMixNormalized(*normalizedAttention, attentionHyperPrefix,
-                               attnMixDest, &attentionInjection,
-                               attentionProjection, hiddenStates, attnMixType);
-            normalizedAttention->FreeSpace();
-            if (attentionProjection != nullptr) {
-                carriedAttentionProjection.FreeSpace();
+#endif
+            if (!sm120NoBlockDone) {
+                Data *normalizedAttention = &attentionNorm;
+                if (hasCarriedAttentionNorm) {
+                    normalizedAttention = &f.carriedAttentionNorm;
+                } else {
+                    GroupedRMSNorm(
+                        *hiddenStates,
+                        this->weight[attentionHyperPrefix + "hc_norm.weight"],
+                        attentionNorm);
+                }
+                Data *attentionProjection =
+                    hasCarriedAttentionProjection
+                        ? &carriedAttentionProjection : nullptr;
+                HyperMixNormalized(*normalizedAttention, attentionHyperPrefix,
+                                   attnMixDest, &attentionInjection,
+                                   attentionProjection, hiddenStates, attnMixType);
+                normalizedAttention->FreeSpace();
+                if (attentionProjection != nullptr) {
+                    carriedAttentionProjection.FreeSpace();
+                }
             }
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
@@ -11446,7 +11496,13 @@ namespace fastllm {
                 hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
                 hiddenStates->dataType == DataType::FLOAT32 &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
-                (f.hcSeqParallel || hiddenStates->dims[1] >= qwen4::HyperPrefillTileRows * 2)) {
+                (f.hcSeqParallel || hiddenStates->dims[1] >= qwen4::HyperPrefillTileRows * 2
+#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+                 || (!hiddenStates->dataDeviceIds.empty() &&
+                     CanUseSm120HcPrefill(hiddenStates->dims[1], hiddenStates->dims[2],
+                                          this->hcCount, hiddenStates->dataDeviceIds.front()))
+#endif
+                )) {
                 carryMlpBlock = true;
                 hasCarriedAttentionNorm = false;
                 hasCarriedAttentionProjection = false;
