@@ -61,7 +61,7 @@ __global__ void Qwen4SparseQK(const half *query, const half *key, const int32_t 
 #endif
 }
 
-template <bool DECODE = false, typename Output = half, bool STAGED = false, bool BATCHED_SPLIT = false, bool Physical = false>
+template <bool DECODE = false, typename Output = half, bool STAGED = false, bool BATCHED_SPLIT = false>
 __global__ void Qwen4SparsePV(const half *probabilities, const half *value, const int32_t *indices,
                               Output *output, int sequence, int queryHeads, int groups, int length,
                               int dim, int width, int rowStart, uint64_t valueStride,
@@ -100,10 +100,10 @@ __global__ void Qwen4SparsePV(const half *probabilities, const half *value, cons
         for (int i = threadIdx.x; i < 16 * 8; i += blockDim.x) {
             const int column = blockIdx.x * 64 + (i % 8) * 8;
             const int index = selected + i / 8;
-            const int token = index < width ? indices[uint64_t(Physical ? localRow : row) * width + index] : -1;
+            const int token = index < width ? indices[uint64_t(row) * width + index] : -1;
             *reinterpret_cast<uint4 *>(v + (i / 8) * 72 + (i % 8) * 8) =
-                column < dim && token >= 0 && (Physical || token < length)
-                    ? address.LoadHalf8<Physical || STAGED>(true, STAGED ? staged : value, kvHead, token, valueStride, column)
+                column < dim && token >= 0 && token < length
+                    ? address.LoadHalf8<STAGED>(true, STAGED ? staged : value, kvHead, token, valueStride, column)
                     : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
@@ -154,9 +154,10 @@ __global__ void Qwen4SparseBatchReduce(const float *partials,half *output,
 // Fused SM70 WMMA Flash-Sparse QSA Prefill (D=256, GQA<=16, Bc=32).
 // Eliminates scores HBM traffic and FastllmCudaSoftmax while reaching 3 blocks/SM
 // (24 warps/SM, 27.3 KB static SMEM) and L2 KV reuse across adjacent query rows.
+template <bool FP8 = false>
 __global__ __launch_bounds__(256) void Qwen4SparseFlashSm70(
-        const half * __restrict__ query, const half * __restrict__ key,
-        const half * __restrict__ value, const int32_t * __restrict__ indices,
+        const half * __restrict__ query, const void * __restrict__ key,
+        const void * __restrict__ value, const int32_t * __restrict__ indices,
         half * __restrict__ output, int sequence, int queryHeads, int groups,
         int length, int width, uint64_t keyStride, uint64_t valueStride,
         float scale, Qwen4CacheAddress address, const int32_t *pagePlanCounts) {
@@ -230,9 +231,8 @@ __global__ __launch_bounds__(256) void Qwen4SparseFlashSm70(
         for (int s = 0; s < 4; ++s) {
             const int i = tid + s * 256;
             const int r = i >> 5, c = (i & 31) << 3;
-            *reinterpret_cast<uint4 *>(&shBuf.kv[r][c]) =
-                shValid[r] == 1 ? *reinterpret_cast<const uint4 *>(key + shOffK[r] + c)
-                                : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&shBuf.kv[r][c]) = shValid[r] == 1
+                ? Qwen4LoadKV8<FP8>(key, shOffK[r] + c) : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
 
@@ -293,9 +293,8 @@ __global__ __launch_bounds__(256) void Qwen4SparseFlashSm70(
         for (int s = 0; s < 4; ++s) {
             const int i = tid + s * 256;
             const int r = i >> 5, c = (i & 31) << 3;
-            *reinterpret_cast<uint4 *>(&shBuf.kv[r][c]) =
-                shValid[r] == 1 ? *reinterpret_cast<const uint4 *>(value + shOffV[r] + c)
-                                : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&shBuf.kv[r][c]) = shValid[r] == 1
+                ? Qwen4LoadKV8<FP8>(value, shOffV[r] + c) : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
 
@@ -453,9 +452,10 @@ __global__ __launch_bounds__(256) void Qwen4SparsePage4PlanSm70(
 // Phase 2 of SM70 multi-query page4 sparse FlashAttention (Bq=8, G=8 -> M=64, Bn=16, D=256).
 // Loads each shared page4 KV block ONCE for all 8 queries x 8 Q-heads = 64 Q rows,
 // achieving 100% WMMA utilization, in-register accO[8] rescaling, and 2 CTAs/SM (45.0 KB SMEM, <=128 regs).
+template <bool FP8 = false>
 __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
-        const half * __restrict__ query, const half * __restrict__ key,
-        const half * __restrict__ value,
+        const half * __restrict__ query, const void * __restrict__ key,
+        const void * __restrict__ value,
         const int32_t * __restrict__ planPages,
         const uint32_t * __restrict__ planMasks,
         const int32_t * __restrict__ planCounts,
@@ -581,8 +581,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
 
     uint4 kReg0 = make_uint4(0, 0, 0, 0), kReg1 = make_uint4(0, 0, 0, 0);
     if (numActivePages > 0) {
-        if (shTokMask[kvR0]) kReg0 = *reinterpret_cast<const uint4 *>(key + shOffK[kvR0] + kvC);
-        if (shTokMask[kvR1]) kReg1 = *reinterpret_cast<const uint4 *>(key + shOffK[kvR1] + kvC);
+        if (shTokMask[kvR0]) kReg0 = Qwen4LoadKV8<FP8>(key, shOffK[kvR0] + kvC);
+        if (shTokMask[kvR1]) kReg1 = Qwen4LoadKV8<FP8>(key, shOffK[kvR1] + kvC);
     }
 
     for (int pBase = 0; pBase < numActivePages; pBase += 4) {
@@ -606,8 +606,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
             wmma::store_matrix_sync(&shBuf.qkPart[kHalf][rBase][0], qc, 20, wmma::mem_row_major);
         }
         // Issue V global loads BEFORE Softmax so HBM latency overlaps with exp2f Softmax.
-        uint4 vReg0 = shTokMask[kvR0] ? *reinterpret_cast<const uint4 *>(value + shOffV[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
-        uint4 vReg1 = shTokMask[kvR1] ? *reinterpret_cast<const uint4 *>(value + shOffV[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
+        uint4 vReg0 = shTokMask[kvR0] ? Qwen4LoadKV8<FP8>(value, shOffV[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
+        uint4 vReg1 = shTokMask[kvR1] ? Qwen4LoadKV8<FP8>(value, shOffV[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
         const uint8_t colMask = shTokMask[myCol16];
         __syncthreads();
 
@@ -671,8 +671,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
         *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = vReg1;
         // Issue NEXT tile K global loads right now to overlap with PV WMMA.
         if (nextPBase < numActivePages) {
-            kReg0 = shTokMask[kvR0] ? *reinterpret_cast<const uint4 *>(key + shOffK[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
-            kReg1 = shTokMask[kvR1] ? *reinterpret_cast<const uint4 *>(key + shOffK[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
+            kReg0 = shTokMask[kvR0] ? Qwen4LoadKV8<FP8>(key, shOffK[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
+            kReg1 = shTokMask[kvR1] ? Qwen4LoadKV8<FP8>(key, shOffK[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
 

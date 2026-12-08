@@ -916,15 +916,40 @@ namespace {
         }
     }
 
-    __device__ __forceinline__ unsigned Qwen4Fp8Pair(unsigned short packed) {
-        const __half2_raw pair = __nv_cvt_fp8x2_to_halfraw2(packed, __NV_E4M3);
+    template<bool Shifted = false, bool HighPair = false>
+    __device__ __forceinline__ unsigned Qwen4Fp8Pair(unsigned word) {
+#if !defined(__CUDA_ARCH__) || defined(USE_ROCM) || __CUDA_ARCH__ < 530 || __CUDA_ARCH__ >= 890
+        const __half2_raw pair = __nv_cvt_fp8x2_to_halfraw2(
+            static_cast<unsigned short>(HighPair ? word >> 16 : word), __NV_E4M3);
         return unsigned(pair.x) | (unsigned(pair.y) << 16);
+#else
+        // Widen two E4M3 bytes to FP16 at 1/256 scale. Preserve the sign and
+        // map the reserved E4M3 NaN codes to FP16 NaNs before restoring scale.
+        const unsigned lanes = __byte_perm(word, 0u, HighPair ? 0x3424u : 0x1404u);
+        const unsigned magnitude = (lanes >> 1) & 0x3f803f80u;
+        const unsigned nan = (magnitude + 0x00800080u) & 0x40004000u;
+        const unsigned bits = (lanes & 0x80008000u) | magnitude | nan;
+        if constexpr (Shifted) return bits;
+        const half2 v = __halves2half2(__ushort_as_half(bits), __ushort_as_half(bits >> 16));
+        const __half2_raw pair = __hmul2(v, __float2half2_rn(256.0f));
+        return unsigned(pair.x) | (unsigned(pair.y) << 16);
+#endif
+    }
+
+    template<bool Shifted = false>
+    __device__ __forceinline__ uint4 Qwen4Fp8Unpack8(uint2 bits) {
+        return make_uint4(Qwen4Fp8Pair<Shifted>(bits.x), Qwen4Fp8Pair<Shifted, true>(bits.x),
+                          Qwen4Fp8Pair<Shifted>(bits.y), Qwen4Fp8Pair<Shifted, true>(bits.y));
     }
 
     __device__ __forceinline__ uint4 Qwen4Fp8Load8(const void *base, uint64_t offset) {
-        const uint2 bits = *reinterpret_cast<const uint2 *>(static_cast<const uint8_t *>(base) + offset);
-        return make_uint4(Qwen4Fp8Pair(bits.x), Qwen4Fp8Pair(bits.x >> 16),
-                          Qwen4Fp8Pair(bits.y), Qwen4Fp8Pair(bits.y >> 16));
+        return Qwen4Fp8Unpack8(*reinterpret_cast<const uint2 *>(static_cast<const uint8_t *>(base) + offset));
+    }
+
+    template<bool FP8>
+    __device__ __forceinline__ uint4 Qwen4LoadKV8(const void *base, uint64_t offset) {
+        if constexpr (FP8) return Qwen4Fp8Load8(base, offset);
+        else return *reinterpret_cast<const uint4 *>(static_cast<const half *>(base) + offset);
     }
 
     struct Qwen4CacheAddress {
@@ -10182,9 +10207,12 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     const uint64_t headTiles = uint64_t(key.dims[0]) * ((uint64_t(groups) + 15) / 16);
     if (headTiles > 65535)
         return false;
+    if ((key.pagedKVCacheData && key.pagedKVCacheData->dataType != key.dataType) ||
+        (value.pagedKVCacheData && value.pagedKVCacheData->dataType != value.dataType))
+        return false;
     const auto address = Qwen4GetCacheAddress(key, value);
-    const auto *keyData = static_cast<const half *>(Qwen4CachePayload(key));
-    const auto *valueData = static_cast<const half *>(Qwen4CachePayload(value));
+    const void *keyData = Qwen4CachePayload(key);
+    const void *valueData = Qwen4CachePayload(value);
     if (!keyData || !valueData || (reinterpret_cast<uintptr_t>(keyData) & 15) ||
         (reinterpret_cast<uintptr_t>(valueData) & 15))
         return false;
@@ -10266,91 +10294,102 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
             }
         }
     }
-    if (arch == 70 && !address.fp8 && !tiered && dim == 256 && groups <= 16 && width > 0) {
+    if (arch == 70 && !tiered && dim == 256 && groups <= 16 && width > 0) {
         static thread_local int spCarveoutDev = -1;
         if (spCarveoutDev != device) {
-            cudaFuncSetAttribute(Qwen4SparseFlashSm70, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(Qwen4SparseFlashSm70<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(Qwen4SparseFlashSm70<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(Qwen4SparsePage4PlanSm70, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(Qwen4SparsePage4PlanSm70, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-            cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm70, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm70<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm70<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaGetLastError();
             spCarveoutDev = device;
         }
         output.Resize(query.dims);
         output.Allocate(false);
         const float roundedScale = __half2float(__float2half_rn(scale));
-        auto launchRows = [&](const int32_t *pagePlanCounts) {
-            Qwen4SparseFlashSm70<<<dim3(rows, int(headTiles)), 256, 0, cudaStreamPerThread>>>(
-                static_cast<const half *>(query.cudaData), keyData, valueData,
-                static_cast<const int32_t *>(indices.cudaData), static_cast<half *>(output.cudaData),
-                rows, heads, groups, key.dims[1], width, key.strides[0], value.strides[0],
-                roundedScale, address, pagePlanCounts);
-        };
-        const int numPages = (key.dims[1] + 3) / 4;
-        if (groups == 8 && rows >= 16 && numPages > 0 && numPages <= 16384) {
-            const int numGroups = (rows + 7) / 8;
-            const size_t pagesBytes = (size_t(numGroups) * numPages * sizeof(int32_t) + 255) & ~size_t(255);
-            const size_t masksBytes = (size_t(numGroups) * numPages * sizeof(uint32_t) + 255) & ~size_t(255);
-            const size_t countsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
-            const size_t planNeed = pagesBytes + masksBytes + countsBytes;
-            size_t planAvail = 0;
-            bool ownPlan = false;
-            void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
-            if (planScratch && planAvail >= planNeed) {
-                auto *base = static_cast<uint8_t *>(planScratch);
-                auto *planPages = reinterpret_cast<int32_t *>(base);
-                auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);
-                auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes);
-                Qwen4SparsePage4PlanSm70<<<numGroups, 256, size_t(numPages) * sizeof(uint32_t), cudaStreamPerThread>>>(
-                    static_cast<const int32_t *>(indices.cudaData),
-                    planPages, planMasks, planCounts,
-                    rows, width, key.dims[1], numPages, numPages);
-                Qwen4SparseFlashPage4Sm70<<<dim3(numGroups, int(key.dims[0])), 256, 0, cudaStreamPerThread>>>(
+        auto launchSm70 = [&](auto fp8Tag) {
+            constexpr bool isFp8 = decltype(fp8Tag)::value;
+            auto launchRows = [&](const int32_t *pagePlanCounts) {
+                Qwen4SparseFlashSm70<isFp8><<<dim3(rows, int(headTiles)), 256, 0, cudaStreamPerThread>>>(
                     static_cast<const half *>(query.cudaData), keyData, valueData,
-                    planPages, planMasks, planCounts,
-                    static_cast<half *>(output.cudaData),
-                    rows, heads, key.dims[1], numPages,
-                    key.strides[0], value.strides[0], roundedScale, address);
-                launchRows(planCounts);
-                const auto err = cudaGetLastError();
-                if (ownPlan) DeviceSync();
-                FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
-                AssertInFastLLM(err == cudaSuccess, "Qwen4 SM70 page4 sparse prefill launch failed.");
-                return true;
+                    static_cast<const int32_t *>(indices.cudaData), static_cast<half *>(output.cudaData),
+                    rows, heads, groups, key.dims[1], width, key.strides[0], value.strides[0],
+                    roundedScale, address, pagePlanCounts);
+            };
+            const int numPages = (key.dims[1] + 3) / 4;
+            if (groups == 8 && rows >= 16 && numPages > 0 && numPages <= 16384) {
+                const int numGroups = (rows + 7) / 8;
+                const size_t pagesBytes = (size_t(numGroups) * numPages * sizeof(int32_t) + 255) & ~size_t(255);
+                const size_t masksBytes = (size_t(numGroups) * numPages * sizeof(uint32_t) + 255) & ~size_t(255);
+                const size_t countsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
+                const size_t planNeed = pagesBytes + masksBytes + countsBytes;
+                size_t planAvail = 0;
+                bool ownPlan = false;
+                void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
+                if (planScratch && planAvail >= planNeed) {
+                    auto *base = static_cast<uint8_t *>(planScratch);
+                    auto *planPages = reinterpret_cast<int32_t *>(base);
+                    auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);
+                    auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes);
+                    Qwen4SparsePage4PlanSm70<<<numGroups, 256, size_t(numPages) * sizeof(uint32_t), cudaStreamPerThread>>>(
+                        static_cast<const int32_t *>(indices.cudaData),
+                        planPages, planMasks, planCounts,
+                        rows, width, key.dims[1], numPages, numPages);
+                    Qwen4SparseFlashPage4Sm70<isFp8><<<dim3(numGroups, int(key.dims[0])), 256, 0, cudaStreamPerThread>>>(
+                        static_cast<const half *>(query.cudaData), keyData, valueData,
+                        planPages, planMasks, planCounts,
+                        static_cast<half *>(output.cudaData),
+                        rows, heads, key.dims[1], numPages,
+                        key.strides[0], value.strides[0], roundedScale, address);
+                    launchRows(planCounts);
+                    const auto err = cudaGetLastError();
+                    if (ownPlan) DeviceSync();
+                    FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
+                    AssertInFastLLM(err == cudaSuccess, "Qwen4 SM70 page4 sparse prefill launch failed.");
+                    return;
+                }
             }
-        }
-        launchRows(nullptr);
-        AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 SM70 fused sparse prefill launch failed.");
+            launchRows(nullptr);
+            AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 SM70 fused sparse prefill launch failed.");
+        };
+        if (address.fp8) launchSm70(std::true_type{});
+        else launchSm70(std::false_type{});
         return true;
     }
     const bool stage = tiered && !tiered->HasResidentPrefix(key.dims[1]);
     constexpr int sparseTileRowsCfg = 512;
     const int tileRows = std::min(rows, sparseTileRowsCfg);
-    const bool resolvePages = !address.fp8 && !tiered && arch >= 75 && dim == 256 && rows >= 128 && width >= 512 &&
-        address.pageLen > 0 && address.keyPages && address.valuePages && width <= (INT_MAX / tileRows / 16) * 16 &&
+    const bool bulkShape = !tiered && arch >= 75 && dim == 256 && rows >= 128 && width >= 512;
+    // Older PTX can run on newer GPUs without containing the SM75 MMA body.
+    static thread_local int bulkDevice = -1;
+    static thread_local bool hasBulkImage = false;
+    if (bulkShape && bulkDevice != device) {
+        cudaFuncAttributes image{};
+        hasBulkImage = cudaFuncGetAttributes(&image, Qwen4BulkQKAsync<true, false>) == cudaSuccess &&
+                       image.ptxVersion >= 75;
+        if (hasBulkImage && arch == 75) {
+            auto preferShared = [](auto kernel) {
+                if (cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                         cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
+            };
+            preferShared(Qwen4BulkQKAsync<false, false>);
+            preferShared(Qwen4BulkQKAsync<true, false>);
+            preferShared(Qwen4BulkQKAsync<false, true>);
+            preferShared(Qwen4BulkQKAsync<true, true>);
+            preferShared(Qwen4PagedPrefillPVCoalesced<false>);
+            preferShared(Qwen4PagedPrefillPVCoalesced<true>);
+        }
+        bulkDevice = device;
+    }
+    const bool bulk = bulkShape && hasBulkImage;
+    const bool resolvePages = bulk && address.keyPages && address.valuePages &&
         !key.pagedKVCacheData->dims.empty() && !value.pagedKVCacheData->dims.empty() &&
         std::max(key.pagedKVCacheData->dims[0], value.pagedKVCacheData->dims[0]) <= INT_MAX / address.pageLen;
-    // PTX compiled for an older virtual architecture can run on a newer GPU.
-    // Check the compiled target before issuing the register-MMA implementation.
-    static thread_local int pvDevice = -1;
-    static thread_local bool registerPV = false;
-    if (resolvePages && pvDevice != device) {
-        cudaFuncAttributes attributes{};
-        registerPV = cudaFuncGetAttributes(&attributes, Qwen4PagedPrefillPVCoalesced) == cudaSuccess &&
-                     attributes.ptxVersion >= 75;
-        if (registerPV && arch == 75) {
-            if (cudaFuncSetAttribute(Qwen4BulkQKAsync<false>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                     cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
-            if (cudaFuncSetAttribute(Qwen4BulkQKAsync<true>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                     cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
-            if (cudaFuncSetAttribute(Qwen4PagedPrefillPVCoalesced, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                     cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
-        }
-        pvDevice = device;
-    }
     // Round only the temporary score/page rows. Padded logits are -infinity
     // and padded values are zero, so they contribute nothing to softmax or PV.
-    const int pitch = resolvePages && registerPV ? (width + 15) / 16 * 16 : width;
+    const int pitch = resolvePages ? (width + 15) / 16 * 16 : width;
     Data resolved(INT32);
     if (resolvePages) {
         resolved.Resize({2, tileRows, pitch});
@@ -10383,8 +10422,9 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         const int n = std::min(tileRows, rows - start);
         scores.Resize({n, heads, pitch});
         const dim3 qkGrid((width + 63) / 64, n, static_cast<unsigned int>(headTiles));
-        auto attend = [&](auto staged, auto physical) {
+        auto attend = [&](auto staged, auto physical, auto fp8Tag) {
             constexpr bool resolvedPages = decltype(physical)::value;
+            constexpr bool isFp8 = decltype(fp8Tag)::value;
             const auto *keyIds = static_cast<const int*>(indices.cudaData);
             const auto *valueIds = keyIds;
             if constexpr (resolvedPages) {
@@ -10397,65 +10437,50 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
                 valueIds = v;
             }
             constexpr bool stagedKv = decltype(staged)::value;
-            if (!address.fp8 && arch >= 75 && dim == 256 && !tiered && rows >= 128 && width >= 512) {
-                if constexpr (resolvedPages) {
-                    if (registerPV) {
-                        if (groups <= 8) {
-                            Qwen4BulkQKAsync<true><<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
-                                static_cast<const half *>(query.cudaData), keyData, keyIds,
-                                static_cast<half *>(scores.cudaData), rows, heads, groups, pitch,
-                                start, roundedScale, address, width);
-                        } else {
-                            Qwen4BulkQKAsync<false><<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
-                                static_cast<const half *>(query.cudaData), keyData, keyIds,
-                                static_cast<half *>(scores.cudaData), rows, heads, groups, pitch,
-                                start, roundedScale, address, width);
-                        }
-                    } else {
-                        Qwen4BulkQK<resolvedPages><<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
-                            static_cast<const half *>(query.cudaData), keyData, keyIds,
-                            static_cast<half *>(scores.cudaData), rows, heads, groups, key.dims[1], pitch,
-                            start, key.strides[0], roundedScale, address, width);
-                    }
-                } else {
-                    Qwen4BulkQK<resolvedPages><<<dim3((pitch + 255) / 256, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
+            const dim3 bulkGrid((pitch + 255) / 256, n, qkGrid.z);
+            if constexpr (resolvedPages) {
+                auto runQK = [&](auto compact) {
+                    Qwen4BulkQKAsync<decltype(compact)::value, isFp8><<<bulkGrid, 128, 0, cudaStreamPerThread>>>(
                         static_cast<const half *>(query.cudaData), keyData, keyIds,
-                        static_cast<half *>(scores.cudaData), rows, heads, groups, key.dims[1], pitch,
-                        start, key.strides[0], roundedScale, address, width);
-                }
+                        static_cast<half *>(scores.cudaData), rows, heads, groups, pitch,
+                        start, roundedScale, address, width);
+                };
+                if (groups <= 8) runQK(std::true_type{});
+                else runQK(std::false_type{});
+            } else if (bulk) {
+                Qwen4BulkQK<isFp8><<<bulkGrid, 128, 0, cudaStreamPerThread>>>(
+                    static_cast<const half *>(query.cudaData), keyData, keyIds,
+                    static_cast<half *>(scores.cudaData), rows, heads, groups, key.dims[1], width,
+                    start, key.strides[0], roundedScale, address);
             } else {
                 Qwen4SparseQK<false, stagedKv><<<qkGrid, 128,
                     (16 + 64) * (dim + 8) * sizeof(half) + 1024 * sizeof(float), cudaStreamPerThread>>>(
-                    (const half *)query.cudaData, keyData,
+                    (const half *)query.cudaData, static_cast<const half *>(keyData),
                     (const int32_t *)indices.cudaData, (half *)scores.cudaData, rows, heads, groups,
                     key.dims[1], dim, width, start, key.strides[0], roundedScale, address,
                     nullptr, (const half *)stagedKey.cudaData);
             }
             FastllmCudaSoftmax(scores, scores, -1);
             if constexpr (resolvedPages) {
-                if (registerPV) {
-                    if (dim == 256) {
-                        Qwen4PagedPrefillPVCoalesced<<<dim3(1, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
-                            static_cast<const half *>(scores.cudaData), valueData, valueIds,
-                            static_cast<half *>(output.cudaData), rows, heads, groups, address.heads, pitch, start);
-                        return;
-                    }
-                    Qwen4PagedPrefillPV<<<dim3(dim / 64, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
-                        static_cast<const half *>(scores.cudaData), valueData, valueIds,
-                        static_cast<half *>(output.cudaData), rows, heads, groups, address.heads, pitch, start);
-                    return;
-                }
+                Qwen4PagedPrefillPVCoalesced<isFp8><<<dim3(1, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
+                    static_cast<const half *>(scores.cudaData), valueData, valueIds,
+                    static_cast<half *>(output.cudaData), rows, heads, groups, address.heads, pitch, start);
+            } else {
+                Qwen4SparsePV<false, half, stagedKv><<<dim3((dim + 63) / 64, n, qkGrid.z), 128,
+                    0, cudaStreamPerThread>>>(
+                    (const half *)scores.cudaData, static_cast<const half *>(valueData),
+                    valueIds, (half *)output.cudaData, rows, heads, groups,
+                    key.dims[1], dim, width, start, value.strides[0], address,
+                    nullptr, (const half *)stagedValue.cudaData);
             }
-            Qwen4SparsePV<false, half, stagedKv, false, resolvedPages><<<dim3((dim + 63) / 64, n, qkGrid.z), 128,
-                0, cudaStreamPerThread>>>(
-                (const half *)scores.cudaData, valueData,
-                valueIds, (half *)output.cudaData, rows, heads, groups,
-                key.dims[1], dim, width, start, value.strides[0], address,
-                nullptr, (const half *)stagedValue.cudaData);
         };
-        if (resolvePages) attend(std::false_type{}, std::true_type{});
-        else if (stage) attend(std::true_type{}, std::false_type{});
-        else attend(std::false_type{}, std::false_type{});
+        auto dispatch = [&](auto fp8Tag) {
+            if (resolvePages) attend(std::false_type{}, std::true_type{}, fp8Tag);
+            else if (stage) attend(std::true_type{}, std::false_type{}, fp8Tag);
+            else attend(std::false_type{}, std::false_type{}, fp8Tag);
+        };
+        if (address.fp8) dispatch(std::true_type{});
+        else dispatch(std::false_type{});
     }
     AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 sparse prefill launch failed.");
 
