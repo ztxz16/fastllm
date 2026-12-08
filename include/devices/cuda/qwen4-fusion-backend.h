@@ -167,6 +167,17 @@ bool TryBatchGdnSequenceCapture(const Data &qkv, const Data &alpha, const Data &
                                 const std::vector<GdnSeqCaptureRow> &rows,
                                 GdnHeads heads, Data &core,
                                 const void *deviceSpec = nullptr);
+bool TryProjectGdnFusedConvSeq(const Data &input, const Data &qkvWeight, const Data &zWeight,
+                               const Data &betaWeight, const Data &alphaWeight,
+                               const Data &convWeight, const std::vector<GdnSeqConvRow> &rows,
+                               Data &convolved, Data &z, Data &beta, Data &alpha,
+                               int taps, const void *deviceSpec = nullptr);
+bool TryBatchGdnSequenceCaptureFusedGate(const Data &qkv, const Data &alpha, const Data &beta,
+                                         const Data &aLog, const Data &dtBias,
+                                         const Data &z, const Data &normWeight,
+                                         const std::vector<GdnSeqCaptureRow> &rows,
+                                         GdnHeads heads, float normEps, Data &coreOut,
+                                         bool tiledOutput, const void *deviceSpec = nullptr);
 bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSARequest> &requests,
                       int keyHeads, int headDim, int indexDim, int ratio, int budget, int device,
                       int &maxCap, int &cacheLayouts, int &maxPageLen, bool &allowTC);

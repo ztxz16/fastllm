@@ -206,8 +206,9 @@ void step_norm_tiled_kernel(
     const float *k = a.qkv + (keyHeads + qh) * S;
     const float *v = a.qkv + (2 * keyHeads + head) * S;
 
+    constexpr int reductionRows = VTILE < 32 ? (VTILE * KGROUPS) / 32 : KGROUPS;
     __shared__ float sq[S], sk[S], warpQ[4], warpK[4], gates[2];
-    __shared__ float redKv[KGROUPS][VTILE], redO[KGROUPS][VTILE];
+    __shared__ float redKv[reductionRows][VTILE + 1], redO[reductionRows][VTILE + 1];
     __shared__ __align__(8) float sCore[S];
     __shared__ int sIsLast;
 
@@ -240,28 +241,43 @@ void step_norm_tiled_kernel(
     __syncthreads();
 
     const float g = gates[1];
+    const float vVal = __ldg(v + vcol);
     float kvPart = 0.f;
 #pragma unroll
     for (int r = 0; r < KPER; ++r) {
         s[r] *= g;
-        kvPart += s[r] * sk[kBase + r];
+        kvPart = fmaf(s[r], sk[kBase + r], kvPart);
     }
-    redKv[ty][tx] = kvPart;
+    if constexpr (VTILE < 32) {
+#pragma unroll
+        for (int offset = 16; offset >= VTILE; offset >>= 1)
+            kvPart += __shfl_xor_sync(0xffffffffu, kvPart, offset);
+        if (lane < VTILE) redKv[warp][tx] = kvPart;
+    } else {
+        redKv[ty][tx] = kvPart;
+    }
     __syncthreads();
 
     float kvCol = redKv[0][tx];
 #pragma unroll
-    for (int grp = 1; grp < KGROUPS; ++grp) kvCol += redKv[grp][tx];
-    const float delta = (v[vcol] - kvCol) * gates[0];
+    for (int w = 1; w < reductionRows; ++w) kvCol += redKv[w][tx];
+    const float delta = (vVal - kvCol) * gates[0];
 
     float oPart = 0.f;
 #pragma unroll
     for (int r = 0; r < KPER; ++r) {
-        s[r] += sk[kBase + r] * delta;
-        oPart += s[r] * sq[kBase + r];
+        s[r] = fmaf(sk[kBase + r], delta, s[r]);
+        oPart = fmaf(s[r], sq[kBase + r], oPart);
         stateOut[(kBase + r) * S + vcol] = s[r];
     }
-    redO[ty][tx] = oPart;
+    if constexpr (VTILE < 32) {
+#pragma unroll
+        for (int offset = 16; offset >= VTILE; offset >>= 1)
+            oPart += __shfl_xor_sync(0xffffffffu, oPart, offset);
+        if (lane < VTILE) redO[warp][tx] = oPart;
+    } else {
+        redO[ty][tx] = oPart;
+    }
     __syncthreads();
 
     const int headSlot = b * valueHeads + head;
@@ -269,7 +285,7 @@ void step_norm_tiled_kernel(
     if (ty == 0) {
         float oc = redO[0][tx];
 #pragma unroll
-        for (int grp = 1; grp < KGROUPS; ++grp) oc += redO[grp][tx];
+        for (int w = 1; w < reductionRows; ++w) oc += redO[w][tx];
         __stcg(headCore + vcol, oc);
         __threadfence();
     }

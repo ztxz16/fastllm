@@ -672,6 +672,7 @@ namespace fastllm {
         Qwen4AttentionInput(input, typed, dataType);
         LinearAttentionProjections projections{&qkv, &z, &beta, &alpha};
         std::vector<LinearAttentionConvolution> convolutions(batch.size());
+        bool batchedSeqConv = false;
 #ifdef USE_CUDA
         bool canBatchSeq = !independentDecode && (batch.size() > 1 || useIndirect) && (useIndirect || batch.size() <= 32) &&
             !GetKVCacheInCPU() && qwen4MtpDecodeEquivalentTarget && linearConvKernel == 4 &&
@@ -686,9 +687,31 @@ namespace fastllm {
                 }
             }
         }
-        bool batchedSeqConv = false;
+        std::vector<qwen4::GdnSeqConvRow> convRows;
+        if (canBatchSeq) {
+            convRows.reserve(batch.size());
+            for (const auto &row : batch) {
+                convRows.push_back({&row.cache[layer].first, &row.capture->linearConvInputs[layer],
+                                    row.start, row.length});
+            }
+        }
+        auto useSequenceConvolution = [&] {
+            for (size_t i = 0; i < batch.size(); ++i) {
+                Qwen4BatchView(convolutions[i].values, convolvedRows, batch[i].start, batch[i].length);
+                convolutions[i].sequential = true;
+                convolutions[i].mixedPrefill = false;
+            }
+            batchedSeqConv = true;
+        };
+        if (canBatchSeq && threadTpRank < 0 && !threadTpState &&
+            qwen4::TryProjectGdnFusedConvSeq(typed, weight[prefix + "in_proj_qkv.weight"],
+                weight[prefix + "in_proj_z.weight"], weight[prefix + "in_proj_b.weight"],
+                weight[prefix + "in_proj_a.weight"], weight[prefix + "conv1d.weight"],
+                convRows, convolvedRows, z, beta, alpha, linearConvKernel, indirectConvSpec)) {
+            useSequenceConvolution();
+        }
 #endif
-        ProjectLinearAttention(layer, typed, projections, [&] {
+        auto convolve = [&] {
 #ifdef USE_CUDA
             if (independentDecode && !GetKVCacheInCPU() && typed.dataDevice == CUDA) {
                 std::vector<Data*> histories;
@@ -702,24 +725,11 @@ namespace fastllm {
                     return;
                 }
             }
-            if (canBatchSeq) {
-                std::vector<qwen4::GdnSeqConvRow> convRows;
-                convRows.reserve(batch.size());
-                for (const auto &row : batch) {
-                    convRows.push_back({&row.cache[layer].first, &row.capture->linearConvInputs[layer],
-                                        row.start, row.length});
-                }
-                if (qwen4::TryBatchGdnSequenceConvolution(qkv, weight[prefix + "conv1d.weight"],
-                                                          convRows, linearConvKernel, convolvedRows,
-                                                          indirectConvSpec)) {
-                    batchedSeqConv = true;
-                    for (size_t i = 0; i < batch.size(); ++i) {
-                        Qwen4BatchView(convolutions[i].values, convolvedRows, batch[i].start, batch[i].length);
-                        convolutions[i].sequential = true;
-                        convolutions[i].mixedPrefill = false;
-                    }
-                    return;
-                }
+            if (canBatchSeq &&
+                qwen4::TryBatchGdnSequenceConvolution(qkv, weight[prefix + "conv1d.weight"],
+                    convRows, linearConvKernel, convolvedRows, indirectConvSpec)) {
+                useSequenceConvolution();
+                return;
             }
 #endif
             for (size_t i = 0; i < batch.size(); ++i) {
@@ -733,7 +743,8 @@ namespace fastllm {
                 input.CopyFrom(view);
                 ConvolveLinearAttention(layer, input, row.cache[layer].first, convolutions[i], capture);
             }
-        });
+        };
+        if (!batchedSeqConv) ProjectLinearAttention(layer, typed, projections, convolve);
         bool batched = false;
         bool coreAlreadyTiled = false;
         auto &outProjWeight = weight[prefix + "out_proj.weight"];
@@ -763,13 +774,21 @@ namespace fastllm {
                 });
             }
             const qwen4::GdnHeads heads{num_k_heads, num_v_heads, head_k_dim, head_v_dim};
+            const bool wantTiled = GdnOutputUsesTiledLayout(outProjWeight);
+            if (dataType == DataType::FLOAT16 &&
+                qwen4::TryBatchGdnSequenceCaptureFusedGate(convolvedRows, alpha, beta,
+                    weight[prefix + "A_log"], weight[prefix + "dt_bias"], z,
+                    weight[prefix + "norm.weight"], seqRows, heads, rms_norm_eps,
+                    core, wantTiled, indirectGdnSpec)) {
+                batched = true;
+                coreAlreadyTiled = wantTiled;
+            }
             Data rawCore;
-            if (qwen4::TryBatchGdnSequenceCapture(convolvedRows, alpha, beta, weight[prefix + "A_log"],
+            if (!batched && qwen4::TryBatchGdnSequenceCapture(convolvedRows, alpha, beta, weight[prefix + "A_log"],
                     weight[prefix + "dt_bias"], seqRows, heads, rawCore, indirectGdnSpec)) {
                 const auto coreDims = rawCore.dims;
                 rawCore.Reshape({-1, head_v_dim});
                 z.Reshape({-1, head_v_dim});
-                const bool wantTiled = GdnOutputUsesTiledLayout(outProjWeight);
                 if (qwen4::TryGdnOutputGate(rawCore, z, weight[prefix + "norm.weight"], dataType,
                         rms_norm_eps, core, wantTiled, num_k_heads, num_v_heads)) {
                     core.Reshape(coreDims);

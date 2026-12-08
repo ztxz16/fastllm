@@ -2976,6 +2976,20 @@ __device__ __forceinline__ FastllmU32x8 FastllmFp16LdV8CacheA(const void *ptr) {
 }
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+struct FastllmGdnSeqConvSpecVal {
+    static constexpr int MAX_REQS = 8;
+    FastllmCudaGdnSeqConvItem items[MAX_REQS];
+    int count;
+    __device__ __forceinline__ int Count() const { return count; }
+    __device__ __forceinline__ const FastllmCudaGdnSeqConvItem &Item(int i) const { return items[i]; }
+};
+struct FastllmGdnSeqConvSpecPtr {
+    const FastllmCudaGdnSeqConvItem *items;
+    int count;
+    __device__ __forceinline__ int Count() const { return count; }
+    __device__ __forceinline__ const FastllmCudaGdnSeqConvItem &Item(int i) const { return items[i]; }
+};
+
 template <int K_UNROLL, bool PDL>
 __device__ __forceinline__ float4 FastllmDirectTcProjectionTile(
         const half *A, const half *W, int N, int M, int baseRow, int g, int t) {
@@ -3040,6 +3054,95 @@ __device__ __forceinline__ float4 FastllmDirectTcProjectionTile(
 #endif
 }
 
+template <int K_UNROLL, bool PDL, class ConvSpecArg>
+__global__ __launch_bounds__(32)
+void FastllmGemmFp16MultiLinearDirectTcV8FusedConvSm120Kernel(
+        const half * __restrict__ A,
+        FastllmHalfMultiLinearStreamSpec spec,
+        const float * __restrict__ convWeight,
+        ConvSpecArg convSpec,
+        float * __restrict__ convOut,
+        int N, int M) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const int lane = threadIdx.x;
+    const int tileId = blockIdx.x;
+    int job = 0;
+    while (job + 1 < spec.count && tileId >= spec.tileOff[job + 1]) ++job;
+    const int baseRow = (tileId - spec.tileOff[job]) * 16;
+    const half * __restrict__ W = spec.w[job];
+    half * __restrict__ C = spec.out[job];
+    const int K = spec.k[job];
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const float4 acc = FastllmDirectTcProjectionTile<K_UNROLL, PDL>(A, W, N, M, baseRow, g, t);
+    const int n0 = t * 2, n1 = t * 2 + 1;
+    if (job == 0) {
+        const half h0 = __float2half_rn(acc.x);
+        const half h1 = __float2half_rn(acc.y);
+        const half h2 = __float2half_rn(acc.z);
+        const half h3 = __float2half_rn(acc.w);
+        const int r0 = baseRow + g;
+        const int r1 = r0 + 8;
+
+        const unsigned short b0 = __half_as_ushort(h0);
+        const unsigned short b1 = __half_as_ushort(h1);
+        const unsigned short b2 = __half_as_ushort(h2);
+        const unsigned short b3 = __half_as_ushort(h3);
+        const int quadBase = g * 4;
+        unsigned short rawH[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const unsigned short a0s = __shfl_sync(0xffffffffu, b0, quadBase + q);
+            const unsigned short a1s = __shfl_sync(0xffffffffu, b1, quadBase + q);
+            const unsigned short c0s = __shfl_sync(0xffffffffu, b2, quadBase + q);
+            const unsigned short c1s = __shfl_sync(0xffffffffu, b3, quadBase + q);
+            rawH[q * 2 + 0] = (t == 0) ? a0s : c0s;
+            rawH[q * 2 + 1] = (t == 0) ? a1s : c1s;
+        }
+        if (t < 2) {
+            const int ch = (t == 0) ? r0 : r1;
+            const float4 wv = reinterpret_cast<const float4 *>(convWeight)[ch];
+            const int reqCount = convSpec.Count();
+            for (int req = 0; req < reqCount; ++req) {
+                const FastllmCudaGdnSeqConvItem it = convSpec.Item(req);
+                const int seqLen = it.seqLen;
+                if (seqLen <= 0) continue;
+                const int rowBase = it.startRow;
+                float4 *hPtr = reinterpret_cast<float4 *>(it.state) + ch;
+                const float4 hv = *hPtr;
+                float s0 = hv.x, s1 = hv.y, s2 = hv.z, s3 = hv.w;
+                half *capBase = static_cast<half *>(it.captureOut);
+                half *cap = capBase ? (capBase + ch) : nullptr;
+                float *outBase = convOut + (size_t)rowBase * K + ch;
+                for (int tok = 0; tok < seqLen; ++tok) {
+                    const half raw = __ushort_as_half(rawH[rowBase + tok]);
+                    if (cap) cap[(size_t)tok * K] = raw;
+                    const float d = __half2float(raw);
+                    float value = fastllm::cuda_conv::Accumulate<half, false>(0.f, s1, wv.x);
+                    value = fastllm::cuda_conv::Accumulate<half, false>(value, s2, wv.y);
+                    value = fastllm::cuda_conv::Accumulate<half, false>(value, s3, wv.z);
+                    value = fastllm::cuda_conv::Accumulate<half, false>(value, d, wv.w);
+                    outBase[(size_t)tok * K] = fastllm::cuda_conv::SiluPromoted(value);
+                    s0 = s1; s1 = s2; s2 = s3; s3 = d;
+                }
+                *hPtr = make_float4(s0, s1, s2, s3);
+            }
+        }
+    } else {
+        if (n0 < N) {
+            C[(size_t)n0 * K + baseRow + g] = __float2half_rn(acc.x);
+            C[(size_t)n0 * K + baseRow + g + 8] = __float2half_rn(acc.z);
+        }
+        if (n1 < N) {
+            C[(size_t)n1 * K + baseRow + g] = __float2half_rn(acc.y);
+            C[(size_t)n1 * K + baseRow + g + 8] = __float2half_rn(acc.w);
+        }
+    }
+#endif
+}
+#endif
+
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 template <int K_UNROLL, bool PDL>
 __global__ __launch_bounds__(32)
 void FastllmGemmFp16MultiLinearDirectTcV8Sm120Kernel(
@@ -4111,6 +4214,119 @@ bool FastllmCudaHalfMultiLinear(
         if(selected<0)selected=0;
     }
     return RunHalfMultiLinear(&operation,selected);
+}
+
+bool FastllmCudaHalfMultiLinearFusedConv1DSeq(
+        const fastllm::Data &input, const fastllm::Data *const *weights,
+        fastllm::Data *const *outputs, int count,
+        const fastllm::Data &convWeight, const std::vector<FastllmCudaGdnSeqConvItem> &items,
+        fastllm::Data &convOutput, const void *indirectSpec, int indirectCount) {
+#if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
+    return false;
+#else
+    if (fastllm::kernels::Enabled() ||
+        FastllmCudaRuntimeArch() < 120 ||
+        count != 4 || weights == nullptr || outputs == nullptr ||
+        input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataType != fastllm::DataType::FLOAT16 ||
+        input.cudaData == nullptr || input.dims.size() != 3 || input.dims[0] != 1 ||
+        input.multiDeviceData) {
+        return false;
+    }
+    const int rows = input.dims[1];
+    const int columns = input.dims[2];
+    if (rows < 2 || rows > 8 || columns < 1024 || (columns % 256) != 0 ||
+        (reinterpret_cast<uintptr_t>(input.cudaData) & 31u) != 0u) {
+        return false;
+    }
+    const int reqCount = indirectSpec ? indirectCount : int(items.size());
+    if (reqCount < 1 || reqCount > FastllmGdnSeqConvSpecVal::MAX_REQS) return false;
+    const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+    auto checkDev = [&](const fastllm::Data *d) {
+        if (!d || d->dataDevice != fastllm::DataDevice::CUDA || !d->cudaData || d->multiDeviceData) return false;
+        const int dd = d->dataDeviceIds.empty() ? device : d->dataDeviceIds[0];
+        return dd == device;
+    };
+    FastllmHalfMultiLinearStreamSpec spec{};
+    spec.count = 4;
+    spec.tileOff[0] = 0;
+    for (int i = 0; i < 4; ++i) {
+        const fastllm::Data *w = weights[i];
+        if (!checkDev(w) || w->dataType != fastllm::DataType::FLOAT16 ||
+            w->dims.size() != 2 || w->dims[1] != columns || w->dims[0] <= 0 ||
+            (w->dims[0] % 16) != 0 ||
+            (reinterpret_cast<uintptr_t>(w->cudaData) & 31u) != 0u) {
+            return false;
+        }
+        spec.w[i] = reinterpret_cast<const half *>(w->cudaData);
+        spec.k[i] = w->dims[0];
+        spec.tileOff[i + 1] = spec.tileOff[i] + w->dims[0] / 16;
+        if (i > 0) {
+            fastllm::Data *o = outputs[i];
+            std::vector<int> expDims = input.dims;
+            expDims.back() = w->dims[0];
+            if (!checkDev(o) || o->dataType != fastllm::DataType::FLOAT16 || o->dims != expDims) return false;
+            spec.out[i] = reinterpret_cast<half *>(o->cudaData);
+        } else {
+            spec.out[0] = nullptr;
+        }
+    }
+    const int channels = spec.k[0];
+    std::vector<int> expConvDims = input.dims;
+    expConvDims.back() = channels;
+    if (!checkDev(&convWeight) || convWeight.dataType != fastllm::DataType::FLOAT32 ||
+        convWeight.Count(0) != uint64_t(channels) * 4 ||
+        (reinterpret_cast<uintptr_t>(convWeight.cudaData) & 15u) != 0u ||
+        !checkDev(&convOutput) || convOutput.dataType != fastllm::DataType::FLOAT32 ||
+        convOutput.dims != expConvDims) {
+        return false;
+    }
+    FastllmGdnSeqConvSpecVal directSpec{};
+    if (!indirectSpec) {
+        directSpec.count = reqCount;
+        for (int i = 0; i < reqCount; ++i) {
+            const auto &it = items[i];
+            if (!it.state || (reinterpret_cast<uintptr_t>(it.state) & 15u) != 0u ||
+                it.seqLen <= 0 || it.startRow < 0 || it.startRow + it.seqLen > rows) {
+                return false;
+            }
+            for (int j = 0; j < i; ++j) if (it.state == items[j].state) return false;
+            directSpec.items[i] = it;
+        }
+    }
+    auto launch = [&](auto convSpecArg) -> bool {
+        using CArg = decltype(convSpecArg);
+        if (!Qwen4HasKernelImage<FastllmGemmFp16MultiLinearDirectTcV8FusedConvSm120Kernel<4, false, CArg>, 120>()) return false;
+#if CUDART_VERSION >= 12000
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(spec.tileOff[4]);
+        cfg.blockDim = dim3(32);
+        cfg.dynamicSmemBytes = 0;
+        cfg.stream = cudaStreamPerThread;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        if (cudaLaunchKernelEx(&cfg, FastllmGemmFp16MultiLinearDirectTcV8FusedConvSm120Kernel<4, true, CArg>,
+                reinterpret_cast<const half *>(input.cudaData), spec,
+                static_cast<const float *>(convWeight.cudaData), convSpecArg,
+                static_cast<float *>(convOutput.cudaData), rows, columns) == cudaSuccess) {
+            return true;
+        }
+#endif
+        FastllmGemmFp16MultiLinearDirectTcV8FusedConvSm120Kernel<4, false, CArg>
+            <<<spec.tileOff[4], 32, 0, cudaStreamPerThread>>>(
+                reinterpret_cast<const half *>(input.cudaData), spec,
+                static_cast<const float *>(convWeight.cudaData), convSpecArg,
+                static_cast<float *>(convOutput.cudaData), rows, columns);
+        return cudaGetLastError() == cudaSuccess;
+    };
+    if (indirectSpec) {
+        return launch(FastllmGdnSeqConvSpecPtr{static_cast<const FastllmCudaGdnSeqConvItem *>(indirectSpec), reqCount});
+    }
+    return launch(directSpec);
+#endif
 }
 
 // Batch-1 projection specialization for the two input widths used by Qwen3.5

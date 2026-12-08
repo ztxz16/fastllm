@@ -437,6 +437,12 @@ bool LaunchBatchGdnCaptureUpdatesIndirect(const Data &qkv, const Data &alpha, co
                                           const Data &aLog, const Data &dtBias,
                                           const void *deviceSpec, int count,
                                           Data &output, int keyHeads, int valueHeads, float recurrentEps);
+bool LaunchBatchGdnCaptureUpdatesFusedGateIndirect(
+        const Data &qkv, const Data &alpha, const Data &beta,
+        const Data &aLog, const Data &dtBias, const Data &z, const Data &normWeight,
+        const void *deviceSpec, int count,
+        Data &coreOut, int keyHeads, int valueHeads,
+        float recurrentEps, float normEps, bool tiledOutput);
 
 bool TryBatchGdnSequenceConvolution(const Data &qkv, const Data &weight,
                                     const std::vector<GdnSeqConvRow> &rows,
@@ -497,6 +503,96 @@ bool TryBatchGdnSequenceCapture(const Data &qkv, const Data &alpha, const Data &
     }
     return FastllmCudaQwen4BatchGdnCaptureUpdates(qkv, alpha, beta, aLog, dtBias, items, core,
                                                  heads.keys, heads.values, 1e-6f);
+}
+
+bool TryProjectGdnFusedConvSeq(const Data &input, const Data &qkvWeight, const Data &zWeight,
+                               const Data &betaWeight, const Data &alphaWeight,
+                               const Data &convWeight, const std::vector<GdnSeqConvRow> &rows,
+                               Data &convolved, Data &z, Data &beta, Data &alpha,
+                               int taps, const void *deviceSpec) {
+    if (taps != 4 || input.dataDevice != CUDA || input.dataType != FLOAT16 ||
+        input.dims.size() != 3 || input.dims[0] != 1 || input.dims[1] < 2 || input.dims[1] > 8 ||
+        input.dims[2] < 1024 || input.dims[2] % 256 != 0 || rows.empty()) {
+        return false;
+    }
+    const auto &devices = input.dataDeviceIds;
+    if (devices.size() != 1) return false;
+    const Data *weights[4] = {&qkvWeight, &zWeight, &betaWeight, &alphaWeight};
+    for (int i = 0; i < 4; ++i) {
+        if (weights[i]->dataDevice != CUDA || weights[i]->dataType != FLOAT16 ||
+            !weights[i]->cudaData || weights[i]->dims.size() != 2 ||
+            weights[i]->dims[1] != input.dims[2]) {
+            return false;
+        }
+    }
+    if (convWeight.dataDevice != CUDA || convWeight.dataType != FLOAT32 || !convWeight.cudaData) return false;
+    CudaDeviceScope guard(devices);
+    if (FastllmCudaRuntimeArch() < 120) return false;
+    int endRow = 0;
+    for (const auto &row : rows) {
+        if (row.startRow != endRow || row.seqLen < 1 || row.seqLen > input.dims[1] - endRow) return false;
+        endRow += row.seqLen;
+    }
+    if (endRow != input.dims[1]) return false;
+    const int device = FastllmCudaGetDevice();
+    auto prep = [&](Data &out, DataType dt, int width) {
+        auto dims = input.dims;
+        dims.back() = width;
+        return PrepareOutput(out, dt, dims, device);
+    };
+    const int channels = qkvWeight.dims[0];
+    if (!prep(convolved, FLOAT32, channels) ||
+        !prep(z, FLOAT16, zWeight.dims[0]) ||
+        !prep(beta, FLOAT16, betaWeight.dims[0]) ||
+        !prep(alpha, FLOAT16, alphaWeight.dims[0])) {
+        return false;
+    }
+    std::vector<FastllmCudaGdnSeqConvItem> items;
+    if (!deviceSpec) {
+        items.reserve(rows.size());
+        for (const auto &r : rows) {
+            if (!r.convState || r.convState->dataDevice != CUDA || !r.convState->cudaData ||
+                r.convState->dataType != FLOAT32 || r.convState->Count(0) != uint64_t(channels) * 4) {
+                return false;
+            }
+            void *capPtr = nullptr;
+            if (r.convCapture) {
+                if (!PrepareOutput(*r.convCapture, FLOAT16, {1, r.seqLen, channels}, device)) return false;
+                capPtr = r.convCapture->cudaData;
+            }
+            items.push_back({static_cast<float *>(r.convState->cudaData), capPtr, r.startRow, r.seqLen});
+        }
+    }
+    Data *outputs[4] = {nullptr, &z, &beta, &alpha};
+    return FastllmCudaHalfMultiLinearFusedConv1DSeq(
+        input, weights, outputs, 4, convWeight, items, convolved, deviceSpec, int(rows.size()));
+}
+
+bool TryBatchGdnSequenceCaptureFusedGate(const Data &qkv, const Data &alpha, const Data &beta,
+                                         const Data &aLog, const Data &dtBias,
+                                         const Data &z, const Data &normWeight,
+                                         const std::vector<GdnSeqCaptureRow> &rows,
+                                         GdnHeads heads, float normEps, Data &coreOut,
+                                         bool tiledOutput, const void *deviceSpec) {
+    if (!deviceSpec || qkv.dataDevice != CUDA || qkv.dataType != FLOAT32 ||
+        qkv.dims.size() != 3 || qkv.dims[0] != 1 || qkv.dims[1] <= 0 ||
+        heads.keys <= 0 || heads.values <= 0 || qkv.dims[2] != 2 * heads.keys * heads.keyDim + heads.values * heads.valueDim ||
+        alpha.dims != std::vector<int>{1, qkv.dims[1], heads.values} || beta.dims != alpha.dims ||
+        aLog.Count(0) != heads.values || dtBias.Count(0) != heads.values ||
+        z.dataDevice != CUDA || z.dataType != FLOAT16 ||
+        !SupportsGdnDimensions(heads.keyDim, heads.valueDim) || rows.empty()) {
+        return false;
+    }
+    CudaDeviceScope guard(qkv.dataDeviceIds);
+    const int device = FastllmCudaGetDevice();
+    const int totalRows = qkv.dims[1];
+    if (!PrepareOutput(coreOut, FLOAT16, {1, totalRows, heads.values * heads.valueDim}, device)) {
+        return false;
+    }
+    return LaunchBatchGdnCaptureUpdatesFusedGateIndirect(
+        qkv, alpha, beta, aLog, dtBias, z, normWeight,
+        deviceSpec, int(rows.size()), coreOut,
+        heads.keys, heads.values, 1e-6f, normEps, tiledOutput);
 }
 
 bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &alpha, const Data &beta,

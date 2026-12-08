@@ -2207,6 +2207,17 @@ bool FastllmCudaHalfMatMulFloat16(const fastllm::Data &input, fastllm::Data &wei
 bool FastllmCudaHalfMultiLinear(
     const fastllm::Data &input, const fastllm::Data *const *weights,
     fastllm::Data *const *outputs, int count);
+struct FastllmCudaGdnSeqConvItem {
+    float *state;
+    void *captureOut;
+    int startRow;
+    int seqLen;
+};
+bool FastllmCudaHalfMultiLinearFusedConv1DSeq(
+    const fastllm::Data &input, const fastllm::Data *const *weights,
+    fastllm::Data *const *outputs, int count,
+    const fastllm::Data &convWeight, const std::vector<FastllmCudaGdnSeqConvItem> &items,
+    fastllm::Data &convOutput, const void *indirectSpec = nullptr, int indirectCount = 0);
 enum FastllmCudaLinearFp16Path {
     FASTLLM_CUDA_LINEAR_FP16_PATH_AUTO = 0,
     FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE = 1,
