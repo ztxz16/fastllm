@@ -7,6 +7,8 @@
  */
 
 #include "fastllm-cuda.cuh"
+#include "sm75-linear.cuh"
+#include "../models/qwen4-kernel-image.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -18,6 +20,7 @@
 #include <mutex>
 #include <map>
 #include <set>
+#include <tuple>
 
 #define MARLIN_NAMESPACE_NAME fastllm_marlin_dense_fp8
 #include "marlin_dense_fp8/kernel.h"
@@ -522,6 +525,327 @@ static bool TuneSm75Nvfp4DecodeLaunch(
     return true;
 }
 
+
+// SM75 dense NVFP4 Marlin launch tuning for steady-state small-M decode/verify
+// shapes (C1..C4: M=1..32) when falling back to Marlin (e.g. M=25..32 on
+// o_proj/qkv_ctx/fc_proj). Preserves exact Marlin NVFP4->FP16 dequant and FP32
+// accumulation; leaves prefill (M>32) and other SMs untouched.
+static bool TuneSm75Nvfp4SmallMLaunch(
+        int device, int arch, int sizeM, int sizeN, int sizeK,
+        int sms, int maxShared, KernelFn &kernel, int &threads,
+        int &blocks, int &shared) {
+    if (arch != 75 || sms != 68 || sizeM < 1 || sizeM > 32 ||
+        sizeK % 128 != 0 || sizeN % 64 != 0) {
+        return false;
+    }
+    int wantK = 0, wantN = 0, wantBlocks = 0, wantShared = maxShared;
+    if (sizeN == 512 && sizeK == 2048) {
+        wantK = 128; wantN = 64; wantBlocks = 32;
+        wantShared = (sizeM <= 16) ? maxShared : 32 * 1024;
+    } else if (sizeN == 124160 && sizeK == 2048) {
+        if (sizeM <= 16) {
+            wantK = 128; wantN = 128; wantBlocks = 128; wantShared = 32 * 1024;
+        } else {
+            wantK = 128; wantN = 64; wantBlocks = 136; wantShared = 32 * 1024;
+        }
+    } else if ((sizeN == 2048 && (sizeK == 2048 || sizeK == 6144 || sizeK == 10240)) ||
+               ((sizeN == 2560 || sizeN == 12288) && sizeK == 2048)) {
+        wantK = 128; wantN = 64;
+        if (sizeN == 2048 && sizeK == 2048 && sizeM <= 8) {
+            wantBlocks = 64; wantShared = maxShared;
+        } else {
+            wantBlocks = (sizeM > 16 && (sizeN == 2048 || sizeN == 2560) && sizeK != 6144)
+                ? 136 : 128;
+            wantShared = 32 * 1024;
+        }
+    } else {
+        return false;
+    }
+    if ((wantBlocks + 1) * wantN > sms * 256 || wantBlocks >= sms * 4 || wantShared > maxShared) {
+        return false;
+    }
+    int tunedThreads = 0;
+    KernelFn tunedKernel = PickFp4Kernel(sizeM, wantK, wantN, sizeM <= 8, 2, tunedThreads);
+    if (tunedKernel == nullptr) return false;
+    static thread_local std::map<std::tuple<int, KernelFn, int>, int> residency;
+    const auto key = std::make_tuple(device, tunedKernel, wantShared);
+    auto it = residency.find(key);
+    if (it == residency.end()) {
+        int active = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &active, tunedKernel, tunedThreads, wantShared) != cudaSuccess) {
+            return false;
+        }
+        it = residency.emplace(key, active).first;
+    }
+    if (wantBlocks > it->second * sms) return false;
+    kernel = tunedKernel;
+    threads = tunedThreads;
+    blocks = wantBlocks;
+    shared = wantShared;
+    return true;
+}
+
+// SM75 zero-spinlock direct-Marlin NVFP4 HMMA kernel.
+// Reads the exact existing Marlin-packed b_q_weight (128-bit uint4 coalesced)
+// and S0E5M3 b_scales (uint2), decodes NVFP4->FP16 in registers with zero
+// weight shared memory, accumulates in FP32 via mma.sync.aligned.m16n8k8,
+// multiplies by FP32 global_scale, and writes FP16 output.
+__device__ __forceinline__ uint32_t Sm75Nvfp4DecodePairBits(uint32_t word, half2 scale) {
+    uint32_t bits = ((word & 0x00080008u) << 12) | ((word & 0x00070007u) << 9);
+    half2 h = __hmul2(*reinterpret_cast<half2 *>(&bits), scale);
+    return *reinterpret_cast<uint32_t *>(&h);
+}
+
+__device__ __forceinline__ half2 Sm75Nvfp4S0E5M3ToHalf2(uint32_t byteVal) {
+    return __half2half2(__ushort_as_half((uint16_t)((byteVal & 0xFFu) << 7)));
+}
+
+template <int NT, int K_WARPS, int SPLIT_K>
+__global__ __launch_bounds__(K_WARPS * 32)
+void Sm75Nvfp4MarlinDirectSw4Kernel(
+        const half * __restrict__ X,
+        const uint32_t * __restrict__ W,
+        const uint8_t * __restrict__ S,
+        const float * __restrict__ globalScale,
+        half * __restrict__ C,
+        float * __restrict__ scratch,
+        int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr int BN = 64;
+    constexpr int BM = NT * 8;
+    constexpr int THREADS = K_WARPS * 32;
+
+    const int tile64 = blockIdx.x;
+    const int skIdx = (SPLIT_K > 1) ? blockIdx.y : 0;
+    const int nBase = tile64 * BN;
+
+    const int tid = threadIdx.x;
+    const int wk = tid >> 5;
+    const int lane = tid & 31;
+    const int groupID = lane >> 2;
+    const int tidInGroup = lane & 3;
+
+    const int numGroups = K >> 4;
+    const int gStart = (SPLIT_K > 1) ? (numGroups * skIdx) / SPLIT_K : 0;
+    const int gEnd   = (SPLIT_K > 1) ? (numGroups * (skIdx + 1)) / SPLIT_K : numGroups;
+    const size_t wGroupStride = (size_t)(N >> 6) * 128;
+
+    float d0[4][NT], d1[4][NT], d2[4][NT], d3[4][NT];
+#pragma unroll
+    for (int s = 0; s < 4; ++s)
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+            d0[s][nt] = d1[s][nt] = d2[s][nt] = d3[s][nt] = 0.0f;
+
+    const half *xRowPtr[NT];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        int r = nt * 8 + groupID;
+        xRowPtr[nt] = X + (size_t)(r < M ? r : 0) * K;
+    }
+
+    int g = gStart + wk;
+    if (g < gEnd) {
+        uint4 qw = __ldg(reinterpret_cast<const uint4 *>(W + (size_t)g * wGroupStride + (size_t)tile64 * 128) + lane);
+        uint2 su = __ldg(reinterpret_cast<const uint2 *>(S + (size_t)g * N + (size_t)tile64 * 64 + groupID * 8));
+        uint32_t b_k0[NT], b_k1[NT];
+        int kOff0 = g * 16 + tidInGroup * 2;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            b_k0[nt] = __ldg(reinterpret_cast<const uint32_t *>(xRowPtr[nt] + kOff0));
+            b_k1[nt] = __ldg(reinterpret_cast<const uint32_t *>(xRowPtr[nt] + kOff0 + 8));
+        }
+
+        for (;;) {
+            int gNext = g + K_WARPS;
+            uint4 qwNext;
+            uint2 suNext;
+            uint32_t bk0Next[NT], bk1Next[NT];
+            if (gNext < gEnd) {
+                qwNext = __ldg(reinterpret_cast<const uint4 *>(W + (size_t)gNext * wGroupStride + (size_t)tile64 * 128) + lane);
+                suNext = __ldg(reinterpret_cast<const uint2 *>(S + (size_t)gNext * N + (size_t)tile64 * 64 + groupID * 8));
+                int kN0 = gNext * 16 + tidInGroup * 2;
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    bk0Next[nt] = __ldg(reinterpret_cast<const uint32_t *>(xRowPtr[nt] + kN0));
+                    bk1Next[nt] = __ldg(reinterpret_cast<const uint32_t *>(xRowPtr[nt] + kN0 + 8));
+                }
+            }
+
+            uint32_t qArr[4] = {qw.x, qw.y, qw.z, qw.w};
+            half2 s0Arr[4] = {
+                Sm75Nvfp4S0E5M3ToHalf2(su.x),        Sm75Nvfp4S0E5M3ToHalf2(su.x >> 8),
+                Sm75Nvfp4S0E5M3ToHalf2(su.y),        Sm75Nvfp4S0E5M3ToHalf2(su.y >> 8)
+            };
+            half2 s1Arr[4] = {
+                Sm75Nvfp4S0E5M3ToHalf2(su.x >> 16),  Sm75Nvfp4S0E5M3ToHalf2(su.x >> 24),
+                Sm75Nvfp4S0E5M3ToHalf2(su.y >> 16),  Sm75Nvfp4S0E5M3ToHalf2(su.y >> 24)
+            };
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                uint32_t q = qArr[s];
+                uint32_t a0_k0 = Sm75Nvfp4DecodePairBits(q, s0Arr[s]);
+                uint32_t a1_k0 = Sm75Nvfp4DecodePairBits(q >> 8, s1Arr[s]);
+                uint32_t a0_k1 = Sm75Nvfp4DecodePairBits(q >> 4, s0Arr[s]);
+                uint32_t a1_k1 = Sm75Nvfp4DecodePairBits(q >> 12, s1Arr[s]);
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    fastllm_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt],
+                                     a0_k0, a1_k0, b_k0[nt]);
+                    fastllm_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt],
+                                     a0_k1, a1_k1, b_k1[nt]);
+                }
+            }
+            if (gNext >= gEnd) break;
+            g = gNext;
+            qw = qwNext;
+            su = suNext;
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                b_k0[nt] = bk0Next[nt];
+                b_k1[nt] = bk1Next[nt];
+            }
+        }
+    }
+
+    const float gs = __ldg(globalScale);
+    if constexpr (K_WARPS == 1 && SPLIT_K == 1) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            int col0 = nBase + s * 16 + groupID, col1 = col0 + 8;
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                int r0 = nt * 8 + tidInGroup * 2, r1 = r0 + 1;
+                if (r0 < M) {
+                    C[(size_t)r0 * N + col0] = __float2half_rn(d0[s][nt] * gs);
+                    C[(size_t)r0 * N + col1] = __float2half_rn(d2[s][nt] * gs);
+                }
+                if (r1 < M) {
+                    C[(size_t)r1 * N + col0] = __float2half_rn(d1[s][nt] * gs);
+                    C[(size_t)r1 * N + col1] = __float2half_rn(d3[s][nt] * gs);
+                }
+            }
+        }
+    } else {
+        __shared__ float red[K_WARPS][16][BM + 1];
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                int c0 = nt * 8 + tidInGroup * 2;
+                red[wk][groupID    ][c0 + 0] = d0[s][nt];
+                red[wk][groupID    ][c0 + 1] = d1[s][nt];
+                red[wk][groupID + 8][c0 + 0] = d2[s][nt];
+                red[wk][groupID + 8][c0 + 1] = d3[s][nt];
+            }
+            __syncthreads();
+            constexpr int ELEMS = 16 * BM;
+            for (int idx = tid; idx < ELEMS; idx += THREADS) {
+                int tok = idx >> 4, nLoc = idx & 15;
+                if (tok < M) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < K_WARPS; ++k) sum += red[k][nLoc][tok];
+                    size_t off = (size_t)tok * N + nBase + s * 16 + nLoc;
+                    if constexpr (SPLIT_K == 1) {
+                        C[off] = __float2half_rn(sum * gs);
+                    } else {
+                        scratch[(size_t)skIdx * M * N + off] = sum;
+                    }
+                }
+            }
+            if (s + 1 < 4) __syncthreads();
+        }
+
+    }
+#endif
+}
+
+template <int Splits>
+__global__ void Sm75Nvfp4Finish(const float *partials, const float *scale, half *output, int count) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < count) {
+        output[idx] = __float2half_rn(fastllm_sm75::SumSplits<Splits>(partials, count, idx) * __ldg(scale));
+    }
+}
+
+template <int Tiles, int Warps, int Splits>
+static bool LaunchSm75Nvfp4(const half *input, const uint32_t *weight,
+                            const uint8_t *scales, const float *globalScale, half *output,
+                            int rows, int columns, int inner) {
+    if (!Qwen4HasKernelImage<Sm75Nvfp4MarlinDirectSw4Kernel<Tiles, Warps, Splits>, 75>()) return false;
+    fastllm_sm75::SplitPartials workspace;
+    const int count = rows * columns;
+    if constexpr (Splits > 1) {
+        if (!workspace.Allocate((size_t)Splits * count)) return false;
+    }
+    Sm75Nvfp4MarlinDirectSw4Kernel<Tiles, Warps, Splits><<<dim3(columns / 64, Splits), Warps * 32, 0, cudaStreamPerThread>>>(
+        input, weight, scales, globalScale, output, workspace.Get(), rows, columns, inner);
+    if constexpr (Splits > 1) {
+        if (cudaGetLastError() != cudaSuccess) return false;
+        Sm75Nvfp4Finish<Splits><<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            workspace.Get(), globalScale, output, count);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool TrySm75Nvfp4DirectGemm(
+        int arch, int sms,
+        const void *a, const uint32_t *b_q_weight, const void *b_scales,
+        const float *global_scale, void *c,
+        int size_m, int size_n, int size_k) {
+    if (arch != 75 || sms != 68 || size_m < 1 || size_m > 32 ||
+        (size_n % 64) != 0 || (size_k % 64) != 0 ||
+        (uintptr_t(a) & 15) != 0 || (uintptr_t(b_q_weight) & 15) != 0 ||
+        (uintptr_t(b_scales) & 7) != 0) {
+        return false;
+    }
+
+    int kw = 0, sk = 0;
+    if (size_n == 512 && size_k == 2048) {
+        kw = 4; sk = 8;
+    } else if ((size_n == 2048 || size_n == 2560) && size_k == 2048) {
+        if (size_m > 24) return false;
+        kw = 4; sk = 4;
+    } else if (size_n == 2048 && size_k == 6144) {
+        kw = 4; sk = (size_m <= 8) ? 8 : 4;
+    } else if (size_n == 2048 && size_k == 10240) {
+        if (size_m > 24) return false;
+        kw = 4; sk = (size_m <= 16) ? 8 : 4;
+    } else if (size_n == 12288 && size_k == 2048) {
+        kw = 4; sk = 1;
+    } else if (size_n == 124160 && size_k == 2048) {
+        sk = 1;
+        if (size_m <= 8) kw = 2;
+        else if (size_m <= 16) kw = 1;
+        else if (size_m <= 24) kw = 4;
+        else kw = 2;
+    } else {
+        return false;
+    }
+
+    auto launch = [&](auto ntTag) {
+        constexpr int NT = decltype(ntTag)::value;
+        using Launch = decltype(&LaunchSm75Nvfp4<NT, 1, 1>);
+        Launch fn = nullptr;
+        if (sk == 8) fn = LaunchSm75Nvfp4<NT, 4, 8>;
+        else if (sk == 4) fn = LaunchSm75Nvfp4<NT, 4, 4>;
+        else if (kw == 4) fn = LaunchSm75Nvfp4<NT, 4, 1>;
+        else if (kw == 2) fn = LaunchSm75Nvfp4<NT, 2, 1>;
+        else fn = LaunchSm75Nvfp4<NT, 1, 1>;
+        return fn(static_cast<const half *>(a), b_q_weight,
+                  static_cast<const uint8_t *>(b_scales), global_scale, static_cast<half *>(c),
+                  size_m, size_n, size_k);
+    };
+
+    if (size_m <= 8)       return launch(std::integral_constant<int, 1>{});
+    if (size_m <= 16)      return launch(std::integral_constant<int, 2>{});
+    if (size_m <= 24)      return launch(std::integral_constant<int, 3>{});
+    return launch(std::integral_constant<int, 4>{});
+}
+
 static bool PrepareKernels(int device) {
     int prev = -1;
     cudaGetDevice(&prev);
@@ -939,6 +1263,13 @@ extern "C" bool FastllmCudaMarlinHalfNVFP4Gemm(
                            cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
     if (sms <= 0 || maxShared <= 0) return false;
 
+    const int arch = DeviceArch();
+    if (arch == 75 && size_m <= 32 &&
+        TrySm75Nvfp4DirectGemm(arch, sms, a, b_q_weight, b_scales,
+                               global_scale, c, size_m, size_n, size_k)) {
+        return true;
+    }
+
     int maxMBlock = size_m <= 8
         ? 8 : std::min(64, ((size_m + 15) / 16) * 16);
     size_t cTmpElems = (size_t)sms * maxMBlock * 256;
@@ -948,7 +1279,6 @@ extern "C" bool FastllmCudaMarlinHalfNVFP4Gemm(
         cTmp = GetCTmp(device).ptr;
     }
 
-    const int arch = DeviceArch();
     const int stages = arch == 75 ? 2 : 4;
     const int numGroups = size_k / 16;
     int row = 0;
@@ -980,9 +1310,15 @@ extern "C" bool FastllmCudaMarlinHalfNVFP4Gemm(
         if (kernel == nullptr) return false;
 
         int launchShared = maxShared;
+        bool tunedSm75 = false;
         if (size_m <= 8) {
-            TuneSm75Nvfp4DecodeLaunch(
+            tunedSm75 = TuneSm75Nvfp4DecodeLaunch(
                 device, arch, chunkM, size_n, size_k, sms, false,
+                kernel, threads, blocks, launchShared);
+        }
+        if (!tunedSm75 && arch == 75 && size_m <= 32) {
+            TuneSm75Nvfp4SmallMLaunch(
+                device, arch, chunkM, size_n, size_k, sms, maxShared,
                 kernel, threads, blocks, launchShared);
         }
 
