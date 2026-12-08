@@ -2209,6 +2209,391 @@ void FastllmQwen4HyperMixTCV2Kernel(
 }
 
 
+
+namespace fastllm_hc_v8 {
+template <bool PDL>
+__device__ __forceinline__ float4 ld_f4_in(const float *p) {
+    float4 v;
+    if constexpr (PDL) {
+        asm volatile("ld.global.ca.v4.f32 {%0, %1, %2, %3}, [%4];\n"
+            : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+            : "l"(p) : "memory");
+    } else {
+        v = *reinterpret_cast<const float4 *>(p);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float dot_h16_f4(
+        const FastllmU32x8 &w, const float4 &a0, const float4 &a1,
+        const float4 &a2, const float4 &a3, float acc) {
+    const half2 *h = reinterpret_cast<const half2 *>(w.v);
+    float2 b;
+    b = __half22float2(h[0]); acc = fmaf(a0.x, b.x, acc); acc = fmaf(a0.y, b.y, acc);
+    b = __half22float2(h[1]); acc = fmaf(a0.z, b.x, acc); acc = fmaf(a0.w, b.y, acc);
+    b = __half22float2(h[2]); acc = fmaf(a1.x, b.x, acc); acc = fmaf(a1.y, b.y, acc);
+    b = __half22float2(h[3]); acc = fmaf(a1.z, b.x, acc); acc = fmaf(a1.w, b.y, acc);
+    b = __half22float2(h[4]); acc = fmaf(a2.x, b.x, acc); acc = fmaf(a2.y, b.y, acc);
+    b = __half22float2(h[5]); acc = fmaf(a2.z, b.x, acc); acc = fmaf(a2.w, b.y, acc);
+    b = __half22float2(h[6]); acc = fmaf(a3.x, b.x, acc); acc = fmaf(a3.y, b.y, acc);
+    b = __half22float2(h[7]); acc = fmaf(a3.z, b.x, acc); acc = fmaf(a3.w, b.y, acc);
+    return acc;
+}
+} // namespace fastllm_hc_v8
+
+// SM120 Direct-TC v8.b32 pipelined HC down+injection projection for n in [2..8], FP16 input.
+// Uses WARPS=8, SPLIT_K=6 (102 CTAs = 1 full wave on 110-SM GPUs) with 2-step weight prefetch
+// before PDL sync and early PDL trigger before split-K reduction.
+template <typename OutActT, int WARPS, int SPLIT_K, bool PDL>
+__global__ __launch_bounds__(WARPS * 32)
+void FastllmGemvHyperProjectDirectTcV8Sm120Kernel(
+        const half * __restrict__ A, const half * __restrict__ downWeight,
+        const half * __restrict__ injectionWeight,
+        OutActT * __restrict__ activated, float * __restrict__ injection,
+        const float * __restrict__ downBias, const float * __restrict__ injectionBias,
+        float * __restrict__ partials, int * __restrict__ arriveCount,
+        int n, int m, int downRows, int injectionRows, int groups) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int mTile = blockIdx.x, sk = blockIdx.y;
+    const int downTiles = (downRows + 15) >> 4;
+    const bool isInj = mTile >= downTiles;
+    const int rowBase = isInj ? (mTile - downTiles) * 16 : mTile * 16;
+    const int maxRows = isInj ? injectionRows : downRows;
+    const half * __restrict__ W = isInj ? injectionWeight : downWeight;
+
+    const int r0 = rowBase + g;
+    const int r1 = rowBase + g + 8;
+    const half *wPtr0 = W + (size_t)(r0 < maxRows ? r0 : 0) * m;
+    const half *wPtr1 = W + (size_t)(r1 < maxRows ? r1 : 0) * m;
+    const half *aPtr = A + (size_t)(g < n ? g : 0) * m;
+
+    const int totalSteps = m >> 6;
+    const int stepStart = (totalSteps * sk) / SPLIT_K;
+    const int stepEnd = (totalSteps * (sk + 1)) / SPLIT_K;
+
+    const int s0 = stepStart + warp;
+    const int s1 = s0 + WARPS;
+    FastllmU32x8 w0c{}, w1c{}, w0n{}, w1n{};
+    if (s0 < stepEnd) {
+        w0c = FastllmFp16LdV8EvictBoth(wPtr0 + (s0 << 6) + t * 16);
+        w1c = FastllmFp16LdV8EvictBoth(wPtr1 + (s0 << 6) + t * 16);
+    }
+    if (s1 < stepEnd) {
+        w0n = FastllmFp16LdV8EvictBoth(wPtr0 + (s1 << 6) + t * 16);
+        w1n = FastllmFp16LdV8EvictBoth(wPtr1 + (s1 << 6) + t * 16);
+    }
+#if CUDART_VERSION >= 12000
+    if constexpr (PDL) {
+        cudaGridDependencySynchronize();
+        asm volatile("" ::: "memory");
+    }
+#endif
+
+    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+    for (int step = s0; step < stepEnd; step += WARPS) {
+        const FastllmU32x8 x0 = FastllmFp16LdV8CacheA(aPtr + (step << 6) + t * 16);
+        const int sn = step + 2 * WARPS;
+        FastllmU32x8 w0f{}, w1f{};
+        if (sn < stepEnd) {
+            w0f = FastllmFp16LdV8EvictBoth(wPtr0 + (sn << 6) + t * 16);
+            w1f = FastllmFp16LdV8EvictBoth(wPtr1 + (sn << 6) + t * 16);
+        }
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(w0c.v[p * 2]), "r"(w1c.v[p * 2]),
+                  "r"(w0c.v[p * 2 + 1]), "r"(w1c.v[p * 2 + 1]),
+                  "r"(x0.v[p * 2]), "r"(x0.v[p * 2 + 1]));
+        }
+        w0c = w0n; w1c = w1n;
+        w0n = w0f; w1n = w1f;
+    }
+
+    __shared__ float sWarp[WARPS][128];
+    sWarp[warp][lane * 4 + 0] = d0;
+    sWarp[warp][lane * 4 + 1] = d1;
+    sWarp[warp][lane * 4 + 2] = d2;
+    sWarp[warp][lane * 4 + 3] = d3;
+    __syncthreads();
+#if CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    if (tid < 128) {
+        float s = 0.f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) s += sWarp[w][tid];
+        partials[((size_t)mTile * SPLIT_K + sk) * 128 + tid] = s;
+    }
+    __syncthreads();
+    __threadfence();
+    __shared__ int sIsLast;
+    if (tid == 0) {
+        sIsLast = (atomicAdd(&arriveCount[mTile], 1) == SPLIT_K - 1) ? 1 : 0;
+        if (sIsLast) atomicExch(&arriveCount[mTile], 0);
+    }
+    __syncthreads();
+    if (sIsLast && warp == 0) {
+        float sv0 = 0.f, sv1 = 0.f, sv2 = 0.f, sv3 = 0.f;
+        const float *pBase = partials + (size_t)mTile * SPLIT_K * 128 + lane * 4;
+#pragma unroll
+        for (int s = 0; s < SPLIT_K; ++s) {
+            float4 v;
+            asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];\n"
+                : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                : "l"(pBase + s * 128));
+            sv0 += v.x; sv1 += v.y; sv2 += v.z; sv3 += v.w;
+        }
+        auto emit = [&](int rLoc, int tok, float val) {
+            if (rLoc < maxRows && tok < n) {
+                const float biasVal = isInj
+                    ? (injectionBias ? __ldg(injectionBias + rLoc) : 0.0f)
+                    : (downBias ? __ldg(downBias + rLoc) : 0.0f);
+                const float sc = (val + biasVal) / (float)groups;
+                const float gt = 1.0f / (1.0f + expf(-sc));
+                if (isInj) {
+                    injection[(size_t)tok * injectionRows + rLoc] = gt * 2.0f;
+                } else {
+                    const float actVal = sc * gt;
+                    if constexpr (std::is_same_v<OutActT, half>)
+                        activated[(size_t)tok * downRows + rLoc] = __float2half_rn(actVal);
+                    else
+                        activated[(size_t)tok * downRows + rLoc] = actVal;
+                }
+            }
+        };
+        emit(r0, t * 2, sv0);
+        emit(r0, t * 2 + 1, sv1);
+        emit(r1, t * 2, sv2);
+        emit(r1, t * 2 + 1, sv3);
+    }
+#endif
+}
+
+// SM120 Direct-TC v8.b32 HC up-projection + 4-group mix for n in [2..8], rank == 256, FP16 lowRank.
+// Packs 4 channels x 4 groups = 16 rows per warp (grid = channels / 4 = 512 CTAs, 1 warp/CTA,
+// ZERO shared memory, ZERO __syncthreads()), prefetches all 8 weight v8 loads before PDL sync.
+template <typename OutT, bool PDL>
+__global__ __launch_bounds__(32)
+void FastllmQwen4HyperMixDirectTcV8Sm120Kernel(
+        const float * __restrict__ normalized, const half * __restrict__ lowRank,
+        const half * __restrict__ upWeight, OutT * __restrict__ output,
+        int n, int channels) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const int lane = threadIdx.x;
+    const int g = lane >> 2, t = lane & 3;
+    const int chBase = blockIdx.x * 4;
+    const int grp0 = g >> 2, cLocal = g & 3;
+    const int ch = chBase + cLocal;
+    const half *wPtr0 = upWeight + (size_t)(grp0 * channels + ch) * 256;
+    const half *wPtr1 = upWeight + (size_t)((grp0 + 2) * channels + ch) * 256;
+    const half *aPtr = lowRank + (size_t)(g < n ? g : 0) * 256;
+
+    const FastllmU32x8 w0_0 = FastllmFp16LdV8EvictBoth(wPtr0 + t * 16);
+    const FastllmU32x8 w1_0 = FastllmFp16LdV8EvictBoth(wPtr1 + t * 16);
+    const FastllmU32x8 w0_1 = FastllmFp16LdV8EvictBoth(wPtr0 + 64 + t * 16);
+    const FastllmU32x8 w1_1 = FastllmFp16LdV8EvictBoth(wPtr1 + 64 + t * 16);
+    const FastllmU32x8 w0_2 = FastllmFp16LdV8EvictBoth(wPtr0 + 128 + t * 16);
+    const FastllmU32x8 w1_2 = FastllmFp16LdV8EvictBoth(wPtr1 + 128 + t * 16);
+    const FastllmU32x8 w0_3 = FastllmFp16LdV8EvictBoth(wPtr0 + 192 + t * 16);
+    const FastllmU32x8 w1_3 = FastllmFp16LdV8EvictBoth(wPtr1 + 192 + t * 16);
+#if CUDART_VERSION >= 12000
+    if constexpr (PDL) {
+        cudaGridDependencySynchronize();
+        asm volatile("" ::: "memory");
+    }
+#endif
+
+    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+    const FastllmU32x8 x0 = FastllmFp16LdV8CacheA(aPtr + t * 16);
+    const FastllmU32x8 x1 = FastllmFp16LdV8CacheA(aPtr + 64 + t * 16);
+    const FastllmU32x8 x2 = FastllmFp16LdV8CacheA(aPtr + 128 + t * 16);
+    const FastllmU32x8 x3 = FastllmFp16LdV8CacheA(aPtr + 192 + t * 16);
+    auto mma4 = [&](const FastllmU32x8 &wa, const FastllmU32x8 &wb,
+                    const FastllmU32x8 &xa) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(wa.v[p * 2]), "r"(wb.v[p * 2]),
+                  "r"(wa.v[p * 2 + 1]), "r"(wb.v[p * 2 + 1]),
+                  "r"(xa.v[p * 2]), "r"(xa.v[p * 2 + 1]));
+        }
+    };
+    mma4(w0_0, w1_0, x0);
+    mma4(w0_1, w1_1, x1);
+    mma4(w0_2, w1_2, x2);
+    mma4(w0_3, w1_3, x3);
+#if CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+
+    const float g1_t0 = __shfl_xor_sync(0xffffffffu, d0, 16);
+    const float g1_t1 = __shfl_xor_sync(0xffffffffu, d1, 16);
+    const float g3_t0 = __shfl_xor_sync(0xffffffffu, d2, 16);
+    const float g3_t1 = __shfl_xor_sync(0xffffffffu, d3, 16);
+    if (lane < 16) {
+        auto writeTok = [&](int tok, float l0, float l1, float l2, float l3) {
+            if (tok < n) {
+                const float s0 = 1.0f / (1.0f + expf(-l0));
+                const float s1 = 1.0f / (1.0f + expf(-l1));
+                const float s2 = 1.0f / (1.0f + expf(-l2));
+                const float s3 = 1.0f / (1.0f + expf(-l3));
+                const float *nr = normalized + (size_t)tok * 4 * channels;
+                float mixed = __ldg(&nr[ch]) * s0;
+                mixed = fmaf(__ldg(&nr[(size_t)channels + ch]), s1, mixed);
+                mixed = fmaf(__ldg(&nr[(size_t)2 * channels + ch]), s2, mixed);
+                mixed = fmaf(__ldg(&nr[(size_t)3 * channels + ch]), s3, mixed);
+                const float outVal = mixed * 0.25f;
+                if constexpr (std::is_same_v<OutT, half>) {
+                    output[(size_t)tok * channels + ch] = __float2half_rz(outVal);
+                } else {
+                    output[(size_t)tok * channels + ch] = outVal;
+                }
+            }
+        };
+        writeTok(t * 2, d0, g1_t0, d2, g3_t0);
+        writeTok(t * 2 + 1, d1, g1_t1, d3, g3_t1);
+    }
+#endif
+}
+
+// SM120 single-row FP32xFP16 HC down+injection projection (m == 8192) using 256-bit v8.b32
+// register prefetch before PDL sync (zero smem weight staging) and early PDL trigger.
+template <bool PDL>
+__global__ __launch_bounds__(256)
+void FastllmGemvFp32Fp16HyperProjectV8Sm120Kernel(
+        const float * __restrict__ A, const half * __restrict__ downWeight,
+        const half * __restrict__ injectionWeight,
+        float * __restrict__ activated, float * __restrict__ injection,
+        const float * __restrict__ downBias, const float * __restrict__ injectionBias,
+        int downRows, int injectionRows, int groups) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const int combinedRow = blockIdx.x;
+    const bool isInj = combinedRow >= downRows;
+    const int row = isInj ? combinedRow - downRows : combinedRow;
+    if (row >= (isInj ? injectionRows : downRows)) {
+#if CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
+    const half * __restrict__ W = (isInj ? injectionWeight : downWeight) + (size_t)row * 8192;
+    const int tid = threadIdx.x;
+    const int k0 = tid * 16;
+    const int k1 = 4096 + k0;
+    const FastllmU32x8 w0 = FastllmFp16LdV8EvictBoth(W + k0);
+    const FastllmU32x8 w1 = FastllmFp16LdV8EvictBoth(W + k1);
+#if CUDART_VERSION >= 12000
+    if constexpr (PDL) {
+        cudaGridDependencySynchronize();
+        asm volatile("" ::: "memory");
+    }
+#endif
+    float sum = fastllm_hc_v8::dot_h16_f4(w0,
+        fastllm_hc_v8::ld_f4_in<PDL>(A + k0),
+        fastllm_hc_v8::ld_f4_in<PDL>(A + k0 + 4),
+        fastllm_hc_v8::ld_f4_in<PDL>(A + k0 + 8),
+        fastllm_hc_v8::ld_f4_in<PDL>(A + k0 + 12), 0.f);
+    sum = fastllm_hc_v8::dot_h16_f4(w1,
+        fastllm_hc_v8::ld_f4_in<PDL>(A + k1),
+        fastllm_hc_v8::ld_f4_in<PDL>(A + k1 + 4),
+        fastllm_hc_v8::ld_f4_in<PDL>(A + k1 + 8),
+        fastllm_hc_v8::ld_f4_in<PDL>(A + k1 + 12), sum);
+#if CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    __shared__ float sw[8];
+    if ((tid & 31) == 0) sw[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        const float tot = (sw[0] + sw[1] + sw[2] + sw[3]) + (sw[4] + sw[5] + sw[6] + sw[7]);
+        const float biasVal = isInj
+            ? (injectionBias ? __ldg(injectionBias + row) : 0.0f)
+            : (downBias ? __ldg(downBias + row) : 0.0f);
+        const float sc = (tot + biasVal) / (float)groups;
+        const float gt = 1.0f / (1.0f + expf(-sc));
+        if (isInj) injection[row] = gt * 2.0f;
+        else activated[row] = sc * gt;
+    }
+#endif
+}
+
+// SM120 single-row FP32xFP16 HC up-projection + 4-group mix (rank == 256, 4 ch/CTA, 64t/CTA).
+// 16 threads/ch read the entire 256-half weight row in 1 v8.b32 load before PDL sync.
+template <typename OutT, bool PDL>
+__global__ __launch_bounds__(64)
+void FastllmQwen4HyperMixV8DecodeSm120Kernel(
+        const float * __restrict__ normalized, const float * __restrict__ lowRank,
+        const half * __restrict__ upWeight, OutT * __restrict__ output,
+        int channels) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const int sub = threadIdx.x >> 4;
+    const int sl = threadIdx.x & 15;
+    const int ch = blockIdx.x * 4 + sub;
+    if (ch >= channels) {
+#if CUDART_VERSION >= 12000
+        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
+    const int k = sl * 16;
+    const FastllmU32x8 w0 = FastllmFp16LdV8EvictBoth(upWeight + (size_t)ch * 256 + k);
+    const FastllmU32x8 w1 = FastllmFp16LdV8EvictBoth(upWeight + (size_t)(channels + ch) * 256 + k);
+    const FastllmU32x8 w2 = FastllmFp16LdV8EvictBoth(upWeight + (size_t)(2 * channels + ch) * 256 + k);
+    const FastllmU32x8 w3 = FastllmFp16LdV8EvictBoth(upWeight + (size_t)(3 * channels + ch) * 256 + k);
+#if CUDART_VERSION >= 12000
+    if constexpr (PDL) {
+        cudaGridDependencySynchronize();
+        asm volatile("" ::: "memory");
+    }
+#endif
+    const float4 a0 = fastllm_hc_v8::ld_f4_in<PDL>(lowRank + k);
+    const float4 a1 = fastllm_hc_v8::ld_f4_in<PDL>(lowRank + k + 4);
+    const float4 a2 = fastllm_hc_v8::ld_f4_in<PDL>(lowRank + k + 8);
+    const float4 a3 = fastllm_hc_v8::ld_f4_in<PDL>(lowRank + k + 12);
+    float s0 = fastllm_hc_v8::dot_h16_f4(w0, a0, a1, a2, a3, 0.f);
+    float s1 = fastllm_hc_v8::dot_h16_f4(w1, a0, a1, a2, a3, 0.f);
+    float s2 = fastllm_hc_v8::dot_h16_f4(w2, a0, a1, a2, a3, 0.f);
+    float s3 = fastllm_hc_v8::dot_h16_f4(w3, a0, a1, a2, a3, 0.f);
+#if CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        s0 += __shfl_xor_sync(0xffffffffu, s0, off);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, off);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, off);
+        s3 += __shfl_xor_sync(0xffffffffu, s3, off);
+    }
+    if (sl == 0) {
+        const float g0 = 1.0f / (1.0f + expf(-s0));
+        const float g1 = 1.0f / (1.0f + expf(-s1));
+        const float g2 = 1.0f / (1.0f + expf(-s2));
+        const float g3 = 1.0f / (1.0f + expf(-s3));
+        float mixed = normalized[ch] * g0;
+        mixed = fmaf(normalized[(size_t)channels + ch], g1, mixed);
+        mixed = fmaf(normalized[(size_t)2 * channels + ch], g2, mixed);
+        mixed = fmaf(normalized[(size_t)3 * channels + ch], g3, mixed);
+        const float outVal = mixed * 0.25f;
+        if constexpr (std::is_same_v<OutT, half>) {
+            output[ch] = __float2half_rz(outVal);
+        } else {
+            output[ch] = outVal;
+        }
+    }
+#endif
+}
+
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
 static bool Qwen4HyperProjectSupportsPdl() {
     if (FastllmCudaRuntimeArch() < 90) return false;

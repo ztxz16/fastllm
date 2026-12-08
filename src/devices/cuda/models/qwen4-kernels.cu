@@ -1,5 +1,6 @@
 #include "devices/cuda/fastllm-cuda-conv.cuh"
 #include "fastllm-cuda.cuh"
+#include "qwen4-kernel-image.cuh"
 #include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/attention/fastllm-attention-dtype.cuh"
@@ -6936,28 +6937,6 @@ bool FinishFactoredMix(const Data &residual, const Data &scales, const Data &wei
 }
 }
 #endif
-
-// A newer GPU may be running PTX built for an older SM. Only dispatch
-// architecture-specific kernels when their compiled image contains the implementation.
-template<auto Kernel, int MinimumSm>
-static bool Qwen4HasKernelImage() {
-#ifdef USE_ROCM
-    return false;
-#else
-    static thread_local int lastDevice = -1;
-    static thread_local bool supported = false;
-    int device = -1;
-    if (cudaGetDevice(&device) != cudaSuccess) return false;
-    if (device != lastDevice) {
-        cudaFuncAttributes attr{};
-        const auto status = cudaFuncGetAttributes(&attr, Kernel);
-        supported = status == cudaSuccess && attr.ptxVersion >= MinimumSm;
-        if (status != cudaSuccess) cudaGetLastError();
-        lastDevice = device;
-    }
-    return supported;
-#endif
-}
 
 static bool Qwen4SelectBlocksRaw(const float *scores, int32_t *selectedBlocks,
         int rows, int scoreCapacity, int selectedK, int queryStart,
