@@ -160,16 +160,6 @@ namespace fastllm {
         const std::string indexer = attention + "indexer.";
         Data typed, projected;
         Qwen4AttentionInput(input, typed, dataType);
-        // The two projections read the same packed input and have disjoint outputs.
-        // Their scratch lifetimes are recorded by the common graph scheduler.
-        const int projectionRegion = projectionsReady ? 0 : FastllmCudaGraphBeginIndependentRegion();
-        Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected);
-        if (projectionRegion) {
-            FastllmCudaGraphMarkParallelFirstDone(projectionRegion);
-            FastllmCudaGraphMarkParallelSecondBegin(projectionRegion);
-        }
-        if (!projectionsReady) ProjectFullAttention(attention, typed, projections);
-        if (projectionRegion) FastllmCudaGraphMarkParallelJoin(projectionRegion);
         auto &qn = weight[attention + "q_norm.weight"];
         auto &kn = weight[attention + "k_norm.weight"];
         auto &iqn = weight[indexer + "q_layernorm.weight"];
@@ -181,6 +171,25 @@ namespace fastllm {
             if (!Qwen4PrepareDecodeGraphWorkspace(*pagedBatchMeta, INT32, {int(batch.size()), FastllmQwen4PagedDecodeMeta::batchStride},
                     FastllmCudaGetDevice())) return false;
         } else pagedBatchMeta = nullptr;
+        if (indirectQsaPack && !projectionsReady) {
+            return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
+                *projections.value, projected, qn, kn, iqn, ikn, unprojected,
+                num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
+                indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
+                indirectQsaPack, indirectQsaMaxCap,
+                [&]() { Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected); },
+                [&]() { ProjectFullAttention(attention, typed, projections); });
+        }
+        // The two projections read the same packed input and have disjoint outputs.
+        // Their scratch lifetimes are recorded by the common graph scheduler.
+        const int projectionRegion = projectionsReady ? 0 : FastllmCudaGraphBeginIndependentRegion();
+        Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected);
+        if (projectionRegion) {
+            FastllmCudaGraphMarkParallelFirstDone(projectionRegion);
+            FastllmCudaGraphMarkParallelSecondBegin(projectionRegion);
+        }
+        if (!projectionsReady) ProjectFullAttention(attention, typed, projections);
+        if (projectionRegion) FastllmCudaGraphMarkParallelJoin(projectionRegion);
         if (indirectQsaPack) {
             return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
                 *projections.value, projected, qn, kn, iqn, ikn, unprojected,

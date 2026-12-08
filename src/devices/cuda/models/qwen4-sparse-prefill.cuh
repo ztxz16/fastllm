@@ -436,6 +436,10 @@ __global__ __launch_bounds__(256) void Qwen4SparsePage4PlanSm70(
             shTotal = acc;
         }
         __syncthreads();
+        if (shTotal > maxPlanPages) {
+            if (tid == 0) planCounts[g] = -1;
+            return;
+        }
         if (m != 0u) {
             const int dst = shWarpOff[warp] + __popc(ballot & lanePrefixMask);
             outPages[dst] = p;

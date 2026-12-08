@@ -978,6 +978,330 @@ __global__ void FastllmMaskedAttentionPointersKernel(
     }
 }
 
+namespace {
+__device__ __forceinline__ int DenseSwizzleCol8(int row, int col8) {
+    return col8 ^ (row & 7);
+}
+__device__ __forceinline__ void DenseLdMatrixX4(unsigned r[4], const void *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+#endif
+}
+__device__ __forceinline__ void DenseLdMatrixX2(unsigned r[2], const void *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
+#endif
+}
+__device__ __forceinline__ void DenseLdMatrixX2Trans(unsigned r[2], const void *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+    asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
+#endif
+}
+__device__ __forceinline__ void DenseMmaF32(float d[4], const unsigned a[4], const unsigned b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+
+// SM80+ exact FP32-accum FlashAttention for GQA-8 D=256 dense/masked prefill (e.g. QSA prefix <= 2048).
+// Replaces serial per-head cublasHgemm + MaskedSoftmax + cublasHgemm with a single fused launch,
+// automatically skipping completely masked tiles (e.g. 50% causal upper triangle).
+__global__ __launch_bounds__(256, 2) void DenseMaskedFlashAttn256Sm80(
+        const half * __restrict__ qd,
+        const half * __restrict__ kd,
+        const half * __restrict__ vd,
+        const half * __restrict__ maskd,
+        half * __restrict__ od,
+        int q1, int k1, int kvHeadsPerBatch, int maskType,
+        uint64_t qHeadStride, uint64_t qRowStride,
+        uint64_t kHeadStride, uint64_t kRowStride,
+        uint64_t vHeadStride, uint64_t vRowStride,
+        uint64_t maskStride, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int g = blockIdx.x;
+    const int kvHead = blockIdx.y;
+    const int qStart = g * 8;
+    const int activeQ = min(8, q1 - qStart);
+    if (activeQ <= 0) return;
+    const int firstHead = kvHead * 8;
+    const half *headMask = maskd ? (maskd + uint64_t(kvHead / kvHeadsPerBatch) * maskStride) : nullptr;
+    const half *kHeadPtr = kd + uint64_t(kvHead) * kHeadStride;
+    const half *vHeadPtr = vd + uint64_t(kvHead) * vHeadStride;
+
+    __shared__ __align__(16) half shQ[64][256];       // 32,768 B (XOR-swizzled)
+    __shared__ __align__(16) union {
+        half kv[16][264];                             // 8,448 B
+        float qkPartF32[2][64][16];                   // 8,192 B
+        half outStage[64][32];                        // 4,096 B
+    } shBuf;
+    __shared__ __align__(16) half shP[64][16];        // 2,048 B (XOR-swizzled)
+    __shared__ float shAlpha[64];                     // 256 B
+    __shared__ uint8_t shTokMask[16];                 // 16 B
+    __shared__ uint8_t shWarpAny[4];                  // 4 B
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rTile = warp >> 1;      // 0..3
+    const int kHalf = warp & 1;       // 0..1
+    const int rBase = rTile * 16;     // 0, 16, 32, 48
+    const int cBase = kHalf * 128;    // 0 or 128
+    const int group = lane >> 2;      // 0..7
+    const int pair = (lane & 3) * 2;  // 0, 2, 4, 6
+    const int accR0 = rBase + group;
+    const int accR1 = rBase + 8 + group;
+
+    const int kvR0 = tid >> 5;        // 0..7
+    const int kvR1 = kvR0 + 8;        // 8..15
+    const int kvC = (tid & 31) << 3;  // 0, 8, ..., 248
+
+    // Load Q[64, 256] once into XOR-swizzled shQ.
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int i = tid + s * 256;
+        const int r = i >> 5;
+        const int col8 = i & 31;
+        const int c = col8 << 3;
+        const int q = r >> 3;
+        const int h = r & 7;
+        uint4 qVec = (q < activeQ)
+            ? *reinterpret_cast<const uint4 *>(
+                  qd + uint64_t(firstHead + h) * qHeadStride + uint64_t(qStart + q) * qRowStride + c)
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4 *>(&shQ[r][DenseSwizzleCol8(r, col8) << 3]) = qVec;
+    }
+
+    float accO[16][4];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        accO[j][0] = 0.0f; accO[j][1] = 0.0f; accO[j][2] = 0.0f; accO[j][3] = 0.0f;
+    }
+
+    const int myHalfWarp = tid >> 4;
+    const int myCol16 = tid & 15;
+    const int myQBit = myHalfWarp >> 1;
+    const int pStoreCol = myCol16 ^ ((myHalfWarp & 1) << 3);
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float scaleLog2 = scale * LOG2E;
+    float rowMax[4] = {-1.0e38f, -1.0e38f, -1.0e38f, -1.0e38f};
+    float rowSum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int qLdRow = rBase + (lane & 15);
+    const int qLdCol8Off = lane >> 4;
+    const int pLdCol8 = qLdCol8Off ^ ((qLdRow >> 2) & 1);
+    const int kLdRow0 = lane & 7;
+    const int kLdRow1 = 8 + kLdRow0;
+    const int kLdColOff = ((lane >> 3) & 1) * 8;
+    const int vLdRow = lane & 15;
+    const int qSwMask = qLdRow & 7;
+    const int cBase8 = kHalf * 16;
+
+    const int causalLimit = (headMask == nullptr && maskType == 0)
+        ? min(k1, max(0, k1 - q1 + qStart + activeQ))
+        : k1;
+
+    __syncthreads();
+
+    for (int kBase = 0; kBase < causalLimit; kBase += 16) {
+        if (headMask != nullptr) {
+            if (tid < 128) {
+                const int mk = tid >> 3;  // 0..15
+                const int mq = tid & 7;   // 0..7
+                const bool valid = (mq < activeQ) && (kBase + mk < k1) &&
+                                   (__half2float(headMask[uint64_t(qStart + mq) * k1 + kBase + mk]) <= 0.99f);
+                const unsigned ballot = __ballot_sync(0xffffffffu, valid);
+                if (mq == 0) {
+                    shTokMask[mk] = static_cast<uint8_t>((ballot >> (tid & 24)) & 0xffu);
+                }
+                if ((tid & 31) == 0) {
+                    shWarpAny[tid >> 5] = (ballot != 0u) ? 1 : 0;
+                }
+            }
+            __syncthreads();
+            if (!(shWarpAny[0] | shWarpAny[1] | shWarpAny[2] | shWarpAny[3])) {
+                __syncthreads();
+                continue;
+            }
+        } else if (maskType == 0) {
+            if (tid < 16) {
+                const int tok = kBase + tid;
+                uint8_t m = 0;
+                if (tok < k1) {
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        if (q < activeQ && tok <= k1 - q1 + qStart + q) m |= static_cast<uint8_t>(1u << q);
+                    }
+                }
+                shTokMask[tid] = m;
+            }
+            __syncthreads();
+        } else {
+            if (tid < 16) {
+                shTokMask[tid] = (kBase + tid < k1) ? static_cast<uint8_t>((1u << activeQ) - 1u) : 0u;
+            }
+            __syncthreads();
+        }
+
+        // Load K[16, 256] directly into padded shBuf.kv.
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR0][kvC]) = shTokMask[kvR0]
+            ? *reinterpret_cast<const uint4 *>(kHeadPtr + uint64_t(kBase + kvR0) * kRowStride + kvC)
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = shTokMask[kvR1]
+            ? *reinterpret_cast<const uint4 *>(kHeadPtr + uint64_t(kBase + kvR1) * kRowStride + kvC)
+            : make_uint4(0, 0, 0, 0);
+        __syncthreads();
+
+        // Exact FP32 QK^T MMA.
+        float qc0[4] = {0.f, 0.f, 0.f, 0.f};
+        float qc1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 2
+        for (int d8 = 0; d8 < 16; d8 += 2) {
+            unsigned qa[4], kb0[2], kb1[2];
+            const int qCol = ((cBase8 + d8 + qLdCol8Off) ^ qSwMask) << 3;
+            const int kCol = cBase + (d8 << 3) + kLdColOff;
+            DenseLdMatrixX4(qa, &shQ[qLdRow][qCol]);
+            DenseLdMatrixX2(kb0, &shBuf.kv[kLdRow0][kCol]);
+            DenseLdMatrixX2(kb1, &shBuf.kv[kLdRow1][kCol]);
+            DenseMmaF32(qc0, qa, kb0);
+            DenseMmaF32(qc1, qa, kb1);
+        }
+
+        // Prefetch V[16, 256] while computing online softmax.
+        const uint4 vReg0 = shTokMask[kvR0]
+            ? *reinterpret_cast<const uint4 *>(vHeadPtr + uint64_t(kBase + kvR0) * vRowStride + kvC)
+            : make_uint4(0, 0, 0, 0);
+        const uint4 vReg1 = shTokMask[kvR1]
+            ? *reinterpret_cast<const uint4 *>(vHeadPtr + uint64_t(kBase + kvR1) * vRowStride + kvC)
+            : make_uint4(0, 0, 0, 0);
+        __syncthreads();
+        shBuf.qkPartF32[kHalf][accR0][pair + 0]     = qc0[0];
+        shBuf.qkPartF32[kHalf][accR0][pair + 1]     = qc0[1];
+        shBuf.qkPartF32[kHalf][accR1][pair + 0]     = qc0[2];
+        shBuf.qkPartF32[kHalf][accR1][pair + 1]     = qc0[3];
+        shBuf.qkPartF32[kHalf][accR0][8 + pair + 0] = qc1[0];
+        shBuf.qkPartF32[kHalf][accR0][8 + pair + 1] = qc1[1];
+        shBuf.qkPartF32[kHalf][accR1][8 + pair + 0] = qc1[2];
+        shBuf.qkPartF32[kHalf][accR1][8 + pair + 1] = qc1[3];
+        __syncthreads();
+
+        // Online softmax across 16 keys in FP32.
+        const bool active = ((shTokMask[myCol16] >> myQBit) & 1u) != 0u;
+        const uint32_t halfBallot = __ballot_sync(0xffffffffu, active) >> (lane & 16);
+        const bool anyAct = (halfBallot & 0xffffu) != 0u;
+        const int r0 = myHalfWarp * 4;
+        if (!anyAct) {
+            if (myCol16 == 0) {
+                shAlpha[r0 + 0] = 1.0f; shAlpha[r0 + 1] = 1.0f;
+                shAlpha[r0 + 2] = 1.0f; shAlpha[r0 + 3] = 1.0f;
+            }
+            shP[r0 + 0][pStoreCol] = __float2half_rn(0.0f);
+            shP[r0 + 1][pStoreCol] = __float2half_rn(0.0f);
+            shP[r0 + 2][pStoreCol] = __float2half_rn(0.0f);
+            shP[r0 + 3][pStoreCol] = __float2half_rn(0.0f);
+        } else {
+#pragma unroll
+            for (int rg = 0; rg < 4; rg += 2) {
+                const float dot0 = shBuf.qkPartF32[0][r0 + rg + 0][myCol16] +
+                                   shBuf.qkPartF32[1][r0 + rg + 0][myCol16];
+                const float dot1 = shBuf.qkPartF32[0][r0 + rg + 1][myCol16] +
+                                   shBuf.qkPartF32[1][r0 + rg + 1][myCol16];
+                const float s0 = active ? (dot0 * scaleLog2) : -1.0e38f;
+                const float s1 = active ? (dot1 * scaleLog2) : -1.0e38f;
+                float tm0 = s0, tm1 = s1;
+#pragma unroll
+                for (int d = 8; d > 0; d >>= 1) {
+                    tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, d));
+                    tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, d));
+                }
+                const float nm0 = fmaxf(rowMax[rg + 0], tm0);
+                const float nm1 = fmaxf(rowMax[rg + 1], tm1);
+                const float al0 = (rowMax[rg + 0] <= -1.0e30f) ? 0.0f : exp2f(rowMax[rg + 0] - nm0);
+                const float al1 = (rowMax[rg + 1] <= -1.0e30f) ? 0.0f : exp2f(rowMax[rg + 1] - nm1);
+                const float p0 = active ? exp2f(s0 - nm0) : 0.0f;
+                const float p1 = active ? exp2f(s1 - nm1) : 0.0f;
+                float ts0 = p0, ts1 = p1;
+#pragma unroll
+                for (int d = 8; d > 0; d >>= 1) {
+                    ts0 += __shfl_xor_sync(0xffffffffu, ts0, d);
+                    ts1 += __shfl_xor_sync(0xffffffffu, ts1, d);
+                }
+                rowSum[rg + 0] = rowSum[rg + 0] * al0 + ts0;
+                rowSum[rg + 1] = rowSum[rg + 1] * al1 + ts1;
+                rowMax[rg + 0] = nm0;
+                rowMax[rg + 1] = nm1;
+                if (myCol16 == 0) {
+                    shAlpha[r0 + rg + 0] = al0;
+                    shAlpha[r0 + rg + 1] = al1;
+                }
+                shP[r0 + rg + 0][pStoreCol] = __float2half_rn(p0);
+                shP[r0 + rg + 1][pStoreCol] = __float2half_rn(p1);
+            }
+        }
+        __syncthreads();
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR0][kvC]) = vReg0;
+        *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = vReg1;
+        __syncthreads();
+
+        // Exact FP32 PV MMA.
+        const float a0 = shAlpha[accR0];
+        const float a1 = shAlpha[accR1];
+        unsigned pa[4];
+        DenseLdMatrixX4(pa, &shP[qLdRow][pLdCol8 << 3]);
+        const half *vBasePtr = &shBuf.kv[vLdRow][cBase];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            accO[j][0] *= a0; accO[j][1] *= a0;
+            accO[j][2] *= a1; accO[j][3] *= a1;
+            unsigned vb[2];
+            DenseLdMatrixX2Trans(vb, vBasePtr + j * 8);
+            DenseMmaF32(accO[j], pa, vb);
+        }
+        __syncthreads();
+    }
+
+    if (myCol16 == 0) {
+#pragma unroll
+        for (int rr = 0; rr < 4; ++rr) shAlpha[myHalfWarp * 4 + rr] = rowSum[rr];
+    }
+    __syncthreads();
+
+    const float inv0 = shAlpha[accR0] > 0.0f ? (1.0f / shAlpha[accR0]) : 0.0f;
+    const float inv1 = shAlpha[accR1] > 0.0f ? (1.0f / shAlpha[accR1]) : 0.0f;
+    const int outR = tid >> 2, outChunk = tid & 3, outQ = outR >> 3, outH = outR & 7;
+    const int stageCol = outChunk * 8, halfBlock = (outChunk >> 1) * 128 + (outChunk & 1) * 8;
+#pragma unroll
+    for (int pass = 0; pass < 8; ++pass) {
+        const int j0 = pass * 2, j1 = j0 + 1;
+        *reinterpret_cast<half2 *>(&shBuf.outStage[accR0][kHalf * 16 + pair]) =
+            __floats2half2_rn(accO[j0][0] * inv0, accO[j0][1] * inv0);
+        *reinterpret_cast<half2 *>(&shBuf.outStage[accR1][kHalf * 16 + pair]) =
+            __floats2half2_rn(accO[j0][2] * inv1, accO[j0][3] * inv1);
+        *reinterpret_cast<half2 *>(&shBuf.outStage[accR0][kHalf * 16 + 8 + pair]) =
+            __floats2half2_rn(accO[j1][0] * inv0, accO[j1][1] * inv0);
+        *reinterpret_cast<half2 *>(&shBuf.outStage[accR1][kHalf * 16 + 8 + pair]) =
+            __floats2half2_rn(accO[j1][2] * inv1, accO[j1][3] * inv1);
+        __syncthreads();
+        if (outQ < activeQ) {
+            const int col = halfBlock + pass * 16;
+            const uint4 oVec = *reinterpret_cast<const uint4 *>(&shBuf.outStage[outR][stageCol]);
+            const uint64_t dst = (uint64_t(firstHead + outH) * q1 + (qStart + outQ)) * 256 + col;
+            *reinterpret_cast<uint4 *>(od + dst) = oVec;
+        }
+        __syncthreads();
+    }
+#endif
+}
+} // namespace
+
 static bool TryBatchedMaskedHalfAttention(
         const fastllm::Data &q, const fastllm::Data &k,
         const fastllm::Data &v, const fastllm::Data &mask,
@@ -1443,6 +1767,40 @@ FastllmCudaPermute(*((fastllm::Data*)&output), {1, 0, 2});
     
     // Fallback 到原始实现
     half beta = __float2half_rn(0.0f), one = __float2half_rn(1.0f), hscale = __float2half_rn(scale);
+
+    const bool maskOk = (maskd == nullptr && (maskType == 0 || maskType == 2)) ||
+        (maskd != nullptr && mask.dataType == fastllm::DataType::FLOAT16 &&
+         mask.dims.size() >= 2 && mask.strides.size() == mask.dims.size() &&
+         mask.dims.back() == k1 && mask.strides.back() == 1 &&
+         mask.dims[mask.dims.size() - 2] == q1 && mask.strides[mask.dims.size() - 2] == k1);
+    if (FastllmCudaRuntimeArch() >= 80 && !FastllmCudaGraphIsCapturingFast() &&
+        q2 == 256 && v2 == 256 && group == 8 && q0 == k0 * 8 &&
+        k0 > 0 && k0 <= 65535 && batch > 0 && (k0 % batch) == 0 &&
+        q1 >= 64 && k1 >= 64 && maskOk &&
+        q.strides.size() == 3 && k.strides.size() == 3 && v.strides.size() == 3 &&
+        q.strides[2] == 1 && k.strides[2] == 1 && v.strides[2] == 1 &&
+        (q.strides[1] & 7) == 0 && (k.strides[1] & 7) == 0 && (v.strides[1] & 7) == 0 &&
+        (q.Count(1) & 7) == 0 && (k.Count(1) & 7) == 0 && (v.Count(1) & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(qd) | reinterpret_cast<uintptr_t>(kd) |
+          reinterpret_cast<uintptr_t>(vd) | reinterpret_cast<uintptr_t>(od)) & 15u) == 0u) {
+        static thread_local int dfDev = -1;
+        int curDev = FastllmCudaGetDevice();
+        if (dfDev != curDev) {
+            cudaFuncSetAttribute(DenseMaskedFlashAttn256Sm80, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaGetLastError();
+            dfDev = curDev;
+        }
+        const float roundedScale = float(__float2half_rn(scale));
+        DenseMaskedFlashAttn256Sm80<<<dim3((q1 + 7) / 8, k0), 256>>>(
+            qd, kd, vd, maskd, od, q1, k1, k0 / batch, maskType,
+            uint64_t(q.Count(1)), uint64_t(q.strides[1]),
+            uint64_t(k.Count(1)), uint64_t(k.strides[1]),
+            uint64_t(v.Count(1)), uint64_t(v.strides[1]),
+            uint64_t(maskStride), roundedScale);
+        if (cudaGetLastError() == cudaSuccess) {
+            return true;
+        }
+    }
 
     if (use_custom_mask && TryBatchedMaskedHalfAttention(q, k, v, mask, output, group, scale)) {
         return true;

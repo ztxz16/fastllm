@@ -1539,6 +1539,9 @@ namespace fastllm {
         if (sequence == 1) {
             state.geometricCacheGrowthReadyLayers.insert(stateLayer);
         }
+        qGate.FreeSpace();
+        key.FreeSpace();
+        value.FreeSpace();
 
         Data context, gatedContext;
         Qwen4PrefillTemporaries({&context, &gatedContext});
@@ -1551,13 +1554,16 @@ namespace fastllm {
 #ifdef USE_CUDA
             if (batch == 1 && qsaDeviceCompatibleMask && query.dataDevice == DataDevice::CUDA) {
                 Qwen4CudaDeviceGuard deviceGuard(query.dataDeviceIds);
-                splitCausalAttention = FastllmCudaQwen4CausalPrefill(
-                    query, pastKey, pastValue, qsaIndices, context, attentionGroup,
-                    attentionScale, previousLength,
-                    std::max(this->indexerBudget, kQwen4SparsePrefillMinContext));
-                if (!splitCausalAttention && sequence > 1)
+                if (sequence > 1) {
                     fusedOutput = FastllmCudaQwen4GatedSparsePrefill(
                         query, pastKey, pastValue, qsaIndices, gate, gatedContext, attentionScale);
+                }
+                if (!fusedOutput) {
+                    splitCausalAttention = FastllmCudaQwen4CausalPrefill(
+                        query, pastKey, pastValue, qsaIndices, context, attentionGroup,
+                        attentionScale, previousLength,
+                        std::max(this->indexerBudget, kQwen4SparsePrefillMinContext));
+                }
             }
 #endif
             if (!splitCausalAttention && !fusedOutput) {
@@ -1609,6 +1615,10 @@ namespace fastllm {
             PermuteSelf(context, {1, 0, 2});
             SigmoidMulTo(context, gate);
         }
+        qsaIndices.FreeSpace();
+        qsaMask.FreeSpace();
+        query.FreeSpace();
+        gate.FreeSpace();
         if (outputProjectionInput) {
             outputProjectionInput->CopyFrom(fusedOutput ? gatedContext : context);
             return;

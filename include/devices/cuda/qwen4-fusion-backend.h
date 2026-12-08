@@ -177,7 +177,9 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
                               const Data &indexKeyNorm, Data &output,
                               int heads, int keyHeads, int headDim, int indexHeads, int indexDim,
                               int ratio, int budget, int rotaryDim, float theta, float eps,
-                              Data *pagedBatchMeta, const void *devicePack, int overrideCapacity);
+                              Data *pagedBatchMeta, const void *devicePack, int overrideCapacity,
+                              const std::function<void()> &projectIndex = {},
+                              const std::function<void()> &projectQkv = {});
 bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &alpha, const Data &beta,
                        const Data &z, const Data &aLog, const Data &dtBias, const Data &norm,
                        int keyHeads, int valueHeads, int valueDim, float normEps, Data &output,
