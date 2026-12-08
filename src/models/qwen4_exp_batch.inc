@@ -1947,6 +1947,39 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #if defined(USE_CUDA) && !defined(USE_ROCM)
     std::set<void *> waitedProposalEvents;
 #endif
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    int harmonizedBatchDrafts = 0;
+    if (!threadTpOwner && dflash && Qwen4AdaptiveDFlashVerifyEnabled()) {
+        int verifyCount = 0;
+        int minAvail = INT_MAX;
+        int minRounds = INT_MAX;
+        int prevWidth = 0;
+        float sumEma = 0.0f, sumLast = 0.0f;
+        bool allDFlash = true;
+        for (auto *r : requests) {
+            if (!r->verify) continue;
+            auto &mtp = *r->state->mtpState;
+            if (!mtp.dflashSession) { allDFlash = false; break; }
+            auto pv = dflash->PendingProposal(*mtp.dflashSession);
+            const int avail = pv.pending ? pv.slots
+                : (!mtp.dflashSession->proposal.proposalTokens.empty()
+                   ? int(mtp.dflashSession->proposal.proposalTokens.size())
+                   : int(mtp.proposals.size()));
+            if (avail <= 0) { allDFlash = false; break; }
+            minAvail = std::min(minAvail, avail);
+            minRounds = std::min(minRounds, mtp.dflashVerifyRounds);
+            if (mtp.dflashLastVerified > 0) prevWidth = std::max(prevWidth, mtp.dflashLastVerified);
+            sumEma += mtp.dflashAcceptedEma;
+            sumLast += float(mtp.dflashLastAccepted);
+            verifyCount++;
+        }
+        if (allDFlash && verifyCount > 0 && minAvail > 3) {
+            harmonizedBatchDrafts = Qwen4SelectDFlashVerifyDrafts(
+                minAvail, verifyCount, sumEma / float(verifyCount),
+                sumLast / float(verifyCount), prevWidth, minRounds);
+        }
+    }
+#endif
     for (size_t i = 0; i < requests.size(); ++i) {
         auto *r = requests[i];
         r->tokens = Qwen4HostInts(r->input);
@@ -1958,11 +1991,21 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (dflash && mtp.dflashSession) {
                 auto pv = dflash->PendingProposal(*mtp.dflashSession);
+                if (harmonizedBatchDrafts > 0) {
+                    if (pv.pending && pv.slots >= harmonizedBatchDrafts) {
+                        mtp.proposals.assign(harmonizedBatchDrafts, -1);
+                    } else if (!pv.pending && int(mtp.dflashSession->proposal.proposalTokens.size()) >= harmonizedBatchDrafts) {
+                        const auto &pt = mtp.dflashSession->proposal.proposalTokens;
+                        mtp.proposals.assign(pt.begin(), pt.begin() + harmonizedBatchDrafts);
+                    } else if (int(mtp.proposals.size()) > harmonizedBatchDrafts) {
+                        mtp.proposals.resize(harmonizedBatchDrafts);
+                    }
+                }
                 if (pv.pending) {
                     const bool okAsync = !r->config->IsSimpleGreedy() &&
                         pinnedPleCtx != nullptr && pv.tokensCuda != nullptr &&
                         pv.hostTokens != nullptr && pv.hostIds != nullptr && pv.hostProbs != nullptr &&
-                        pv.slots == int(mtp.proposals.size());
+                        !mtp.proposals.empty() && pv.slots >= int(mtp.proposals.size());
                     if (okAsync) {
                         usedAsyncProposal[i] = true;
                         asyncViews[i] = pv;
@@ -1975,13 +2018,20 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                         r->state->activeDeviceProposalTokens = pv.tokensCuda;
                         r->state->activeDeviceProposalAnchor = r->tokens.front();
                     } else {
+                        const int wantSlots = int(mtp.proposals.size());
                         if (mtp.targetCheckpoint.transfer) mtp.targetCheckpoint.transfer->Synchronize();
                         dflash->MaterializePendingProposal(*mtp.dflashSession, mtp.proposals);
+                        if (wantSlots > 0 && wantSlots < int(mtp.proposals.size())) {
+                            mtp.proposals.resize(wantSlots);
+                        }
                     }
                 } else {
                     if (!mtp.proposals.empty() && mtp.proposals[0] < 0 &&
                         !mtp.dflashSession->proposal.proposalTokens.empty()) {
-                        mtp.proposals = mtp.dflashSession->proposal.proposalTokens;
+                        const int wantSlots = int(mtp.proposals.size());
+                        const auto &pt = mtp.dflashSession->proposal.proposalTokens;
+                        const int copySlots = std::min(wantSlots, int(pt.size()));
+                        mtp.proposals.assign(pt.begin(), pt.begin() + copySlots);
                     }
                 }
             }
@@ -2168,9 +2218,10 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                     if (pv.readyEvent && syncedProposalEvents.insert(pv.readyEvent).second) {
                         FastllmCudaEventSynchronize(pv.readyEvent);
                     }
-                    mtp.proposals.assign(pv.hostTokens, pv.hostTokens + pv.slots);
+                    const int verifySlots = int(mtp.proposals.size());
+                    mtp.proposals.assign(pv.hostTokens, pv.hostTokens + verifySlots);
                     auto *idFloats = reinterpret_cast<float *>(r.input.cpuData);
-                    for (int k = 0; k < pv.slots; ++k) {
+                    for (int k = 0; k < verifySlots; ++k) {
                         r.tokens[k + 1] = mtp.proposals[k];
                         if (idFloats) idFloats[k + 1] = float(mtp.proposals[k]);
                     }
@@ -2201,6 +2252,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 while (accepted < (int)mtp.proposals.size() &&
                     (r.config->IsSimpleGreedy() ? r.verified[accepted] == mtp.proposals[accepted]
                                                : r.accepted[accepted] != 0)) ++accepted;
+                mtp.RecordDFlashVerification(accepted);
                 const int committed = accepted + 1;
                 r.output.assign(mtp.proposals.begin(), mtp.proposals.begin() + accepted);
                 r.output.push_back(r.verified[accepted]);
@@ -2246,12 +2298,24 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                     return br->config && !br->config->IsSimpleGreedy();
                 });
 #endif
+            float sumEma = 0.0f, sumLast = 0.0f;
+            int minRounds = INT_MAX, prevWidth = 0;
+            for (auto *rp : verifyReqs) {
+                const auto &mtp = *rp->state->mtpState;
+                sumEma += mtp.dflashAcceptedEma;
+                sumLast += float(mtp.dflashLastAccepted);
+                minRounds = std::min(minRounds, mtp.dflashVerifyRounds);
+                prevWidth = std::max(prevWidth, mtp.dflashLastVerified);
+            }
             if (allowAsyncBatchOut) {
                 const int slots = asyncDraft.slots;
+                const int nextDrafts = Qwen4SelectDFlashVerifyDrafts(
+                    slots, int(verifyReqs.size()), sumEma / float(verifyReqs.size()),
+                    sumLast / float(verifyReqs.size()), prevWidth, minRounds);
                 dflash->SetBatchPendingProposals(asyncDraft);
                 for (size_t k = 0; k < verifyReqs.size(); ++k) {
                     auto &mtp = *verifyReqs[k]->state->mtpState;
-                    mtp.proposals.assign(slots, -1);
+                    mtp.proposals.assign(nextDrafts, -1);
                 }
                 anyAsyncDFlash = true;
             } else {
@@ -2261,7 +2325,14 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 for (size_t k = 0; k < verifyReqs.size(); ++k) {
                     auto &r = *verifyReqs[k];
                     auto &mtp = *r.state->mtpState;
+                    const int slots = int(batchProposals[k].size());
+                    const int nextDrafts = Qwen4SelectDFlashVerifyDrafts(
+                        slots, int(verifyReqs.size()), sumEma / float(verifyReqs.size()),
+                        sumLast / float(verifyReqs.size()), prevWidth, minRounds);
                     mtp.proposals = std::move(batchProposals[k]);
+                    if (nextDrafts > 0 && nextDrafts < int(mtp.proposals.size())) {
+                        mtp.proposals.resize(nextDrafts);
+                    }
                     if (r.state->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
                         mtp.targetCheckpoint.transfer->Synchronize();
                     }
@@ -2307,9 +2378,10 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (usedAsyncProposal[i]) {
             const auto &pv = asyncViews[i];
-            mtp.proposals.assign(pv.hostTokens, pv.hostTokens + pv.slots);
+            const int verifySlots = int(mtp.proposals.size());
+            mtp.proposals.assign(pv.hostTokens, pv.hostTokens + verifySlots);
             auto *idFloats = reinterpret_cast<float *>(r.input.cpuData);
-            for (int k = 0; k < pv.slots; ++k) {
+            for (int k = 0; k < verifySlots; ++k) {
                 r.tokens[k + 1] = mtp.proposals[k];
                 if (idFloats) idFloats[k + 1] = float(mtp.proposals[k]);
             }
