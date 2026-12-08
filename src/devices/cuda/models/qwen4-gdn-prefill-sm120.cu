@@ -11,6 +11,8 @@
 #include <cuda_fp16.h>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <string>
 
 namespace fastllm {
 namespace {
@@ -541,11 +543,22 @@ bool Dense(const Data &tensor, DataType type, const std::vector<int> &devices, s
 }
 }  // namespace
 
+bool CanUseSm120GdnPrompt(const Data &qkv, int keyHeads, int vHeads,
+                          int keyDim, int valueDim, int tokens) {
+    const char *env = std::getenv("FASTLLM_QWEN4_SM120_GDN_PREFILL");
+    if (env && *env && std::string(env) == "0") return false;
+    if (qkv.dataDevice != CUDA || qkv.dataType != FLOAT16 || qkv.dataDeviceIds.size() != 1 ||
+        keyHeads != HK || vHeads != valueHeads || keyDim != S || valueDim != S ||
+        tokens < 64) return false;
+    CudaDeviceScope device(qkv.dataDeviceIds);
+    return FastllmCudaRuntimeArch() == 120 && !FastllmCudaGraphIsCapturingFast();
+}
+
 bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const Data &decay,
                        const Data &beta, const Data &z, const Data &norm, Data &state,
                        Data &output, int tokens, float eps, bool tiledOutput) {
     const auto &devices = qkv.dataDeviceIds;
-    if (devices.size() != 1 || tokens < 256 || !std::isfinite(eps) || eps < 0) return false;
+    if (devices.size() != 1 || tokens < 64 || !std::isfinite(eps) || eps < 0) return false;
     CudaDeviceScope device(devices);
     if (FastllmCudaRuntimeArch() != 120 || FastllmCudaGraphIsCapturingFast()) return false;
     const size_t rows = tokens;

@@ -234,11 +234,19 @@ namespace fastllm {
             LinearAttentionProjections prepared{&qkv, &z, &beta, &alpha};
             ProjectLinearAttention(layer, typedInput, prepared, [&] {
 #ifdef USE_CUDA
+                const bool useSm120Resident =
+#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
+                    !capture && !recurrentUpdates && batch == 1 && dataType == FLOAT16 &&
+                    CanUseSm120GdnPrompt(qkv, num_k_heads, num_v_heads, head_k_dim, head_v_dim, sequence);
+#else
+                    false;
+#endif
                 if (canDeferFusedConvPostConv &&
                     qkv.dataDevice == DataDevice::CUDA &&
                     qkv.dataType == DataType::FLOAT16 &&
-                    qwen4::SelectGdnPrefill(qkv, head_k_dim, head_v_dim, kGdnChunkSize) ==
-                        qwen4::GdnPrefill::MixedChunk) {
+                    (useSm120Resident ||
+                     qwen4::SelectGdnPrefill(qkv, head_k_dim, head_v_dim, kGdnChunkSize) ==
+                         qwen4::GdnPrefill::MixedChunk)) {
                     qkv.Reshape({batch, sequence, -1});
                     pastConv.isKVCache = true;
                     pastConv.isLinearAttention = true;
@@ -434,12 +442,10 @@ namespace fastllm {
                 convWeight.ToDevice(activeConvDevice, activeConvDeviceIds);
             }
 #ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
-            const char *resident = std::getenv("FASTLLM_QWEN4_SM120_GDN_PREFILL");
-            const bool useResident = resident ? std::string(resident) == "1" : convWeight.isBasaltWeight;
-            if (useResident && !capture && !recurrentUpdates && batch == 1 &&
-                num_k_heads == 16 && num_v_heads == 32 && head_k_dim == 128 && head_v_dim == 128 &&
-                sequence >= 256 && dataType == FLOAT16) {
+            if (!capture && !recurrentUpdates && batch == 1 && dataType == FLOAT16 &&
+                CanUseSm120GdnPrompt(qkv, num_k_heads, num_v_heads, head_k_dim, head_v_dim, sequence)) {
                 Data gated;
+                Qwen4PrefillTemporaries({&gated});
                 Data &affine = weight[linear + "norm.weight"];
                 affine.ToDevice(activeConvDevice, activeConvDeviceIds);
                 Data &projection = weight[linear + "out_proj.weight"];
@@ -447,6 +453,12 @@ namespace fastllm {
                 if (TrySm120GdnPrompt(qkv, convWeight, pastConv, decay, beta, z, affine,
                                       pastRecurrent, gated, sequence, rms_norm_eps, tiledOutput)) {
                     pastConv.expansionDims = pastConv.dims;
+                    if (trimPrefill) {
+                        ReleasePrefillTemporary(localQkv);
+                        ReleasePrefillTemporary(z);
+                        ReleasePrefillTemporary(localBeta);
+                        ReleasePrefillTemporary(localAlpha);
+                    }
                     if (outputProjectionInput) {
                         outputProjectionInput->CopyFrom(gated);
                     } else {
