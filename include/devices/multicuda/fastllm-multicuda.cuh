@@ -236,6 +236,15 @@ bool FastllmTryTP2P2PAllReduceAdd(void* data, void* dest, int count, int dataTyp
 // submit matching tensors. Unsupported configurations leave the tensors alone.
 void FastllmWarmTP2P2PAllReduce();
 bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count, int dataType, int deviceId);
+// Multi-SM TP=2 direct P2P NVLink/PCIe collectives for prefill (no staging buffer).
+// Return false without mutating buffers if P2P or shape is ineligible.
+bool FastllmTryTP2DirectP2PExchangeSlices(void *fullBuf, size_t rank0OffsetBytes, size_t rank0Bytes,
+                                          size_t rank1OffsetBytes, size_t rank1Bytes, int deviceId);
+bool FastllmTryTP2DirectP2PReduceScatter(const void *src, void *dst, int totalCount,
+                                         int dataType, int deviceId);
+bool FastllmTryTP2DirectP2PAllGather(const void *localSrc, void *fullDst, int localCount,
+                                     int dataType, int deviceId);
+bool FastllmTryTP2DirectP2PAllReduce(void *data, int count, int dataType, int deviceId);
 void FastllmNcclReduce(void* data, void* dest, int count, int dataType, int root, int deviceId);
 void FastllmCudaPackMoeEpPacket(void *packet, const void *hidden, size_t hiddenBytes,
                                const int32_t *indices, const float *scores, int topk);

@@ -783,6 +783,10 @@ namespace fastllm {
 #ifndef USE_ROCM
         if (!threadTpOwner->hybrid.hostMoe && qwen4::TryLargePeerReduction(
                 data.cudaData, data.cudaData, data.Count(0), data.dataType, device)) return;
+        if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->devices.size() == 2 &&
+            FastllmTryTP2DirectP2PAllReduce(data.cudaData, data.Count(0), data.dataType, device)) {
+            return;
+        }
 #endif
         // The NCCL wrapper owns both host submission boundaries and bypasses
         // them during capture. Repeating those waits here adds another rank
