@@ -6,6 +6,7 @@ namespace fastllm {
     extern thread_local bool qwen4MtpDecodeEquivalentTarget;
     extern thread_local bool qwen4IndependentDecode;
     extern thread_local bool qwen4ThreadTpExecution;
+    extern thread_local bool qwen4SpReduceScatter;
     void Qwen4BatchView(Data &view, const Data &source, int start, int rows);
     void Qwen4BatchPack(const std::vector<Data*> &parts, Data &output);
     void Qwen4AttentionInput(const Data &input, Data &output, DataType type);

@@ -195,6 +195,9 @@ namespace fastllm {
         void ThreadTpAllReduce(Data &data);
         bool ThreadTpExchangeQsaSlices(Data &selected, const std::vector<int> &rowStarts,
                                        const std::vector<int> &rowCounts);
+        bool ThreadTpReduceScatterRows(Data &data);
+        bool ThreadTpAllGatherRows(const Data &local, Data &full);
+        void ThreadTpBroadcastFromRank(Data &data, int rootRank);
         int ThreadTpWorldSize() const;
         bool ThreadTpAllTrue(bool value);
         void RemoveThreadTpRequest(const Data *key, bool completed = false);

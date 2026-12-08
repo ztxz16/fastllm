@@ -749,6 +749,8 @@ namespace fastllm {
 #endif
     }
 
+    thread_local bool qwen4SpReduceScatter = false;
+
     int Qwen4ExpModel::ThreadTpWorldSize() const {
         return (threadTpRank >= 0 && threadTpOwner != nullptr)
             ? (int)threadTpOwner->devices.size() : 0;
@@ -785,6 +787,104 @@ namespace fastllm {
 #endif
     }
 
+    bool Qwen4ExpModel::ThreadTpReduceScatterRows(Data &data) {
+#ifdef USE_CUDA
+        if (threadTpRank < 0 || !threadTpOwner) return false;
+        const int tpSize = (int)threadTpOwner->devices.size();
+        if (tpSize != 2 || data.dataDevice != DataDevice::CUDA || data.cudaData == nullptr ||
+            data.dims.size() != 3 || data.dims[0] != 1 || (data.dims[1] % tpSize) != 0) {
+            return false;
+        }
+        const int device = threadTpOwner->devices[threadTpRank];
+        const int localRows = data.dims[1] / tpSize;
+        const int cols = data.dims[2];
+        Data local;
+        Qwen4PrefillTemporaries({&local});
+        local.dataType = data.dataType;
+        local.UpdateUnitSize();
+        local.dataDevice = DataDevice::CUDA;
+        local.dataDeviceIds = {device};
+        local.Resize({1, localRows, cols});
+        local.Allocate(false);
+        bool ok = false;
+#ifndef USE_ROCM
+        if (!threadTpOwner->hybrid.hostMoe) {
+            ok = FastllmTryTP2DirectP2PReduceScatter(
+                data.cudaData, local.cudaData, (int)data.Count(0), data.dataType, device);
+        }
+#endif
+        if (!ok) {
+            ok = FastllmNcclReduceScatter(
+                data.cudaData, local.cudaData, (int)local.Count(0), data.dataType, device);
+        }
+        if (!ok) return false;
+        std::swap(data.cudaData, local.cudaData);
+        std::swap(data.cudaWorkspace, local.cudaWorkspace);
+        std::swap(data.cudaDataBorrowed, local.cudaDataBorrowed);
+        std::swap(data.isFake, local.isFake);
+        std::swap(data.directMemory, local.directMemory);
+        std::swap(data.expansionSize, local.expansionSize);
+        std::swap(data.expansionBytes, local.expansionBytes);
+        std::swap(data.expansionDims, local.expansionDims);
+        data.Resize({1, localRows, cols});
+        return true;
+#else
+        (void)data;
+        return false;
+#endif
+    }
+
+    bool Qwen4ExpModel::ThreadTpAllGatherRows(const Data &local, Data &full) {
+#ifdef USE_CUDA
+        if (threadTpRank < 0 || !threadTpOwner) return false;
+        const int tpSize = (int)threadTpOwner->devices.size();
+        if (tpSize != 2 || local.dataDevice != DataDevice::CUDA || local.cudaData == nullptr ||
+            local.dims.size() != 3 || local.dims[0] != 1) {
+            return false;
+        }
+        const int device = threadTpOwner->devices[threadTpRank];
+        const int localRows = local.dims[1];
+        const int cols = local.dims[2];
+        if (full.dataDevice != DataDevice::CUDA || full.dataType != local.dataType ||
+            full.dims != std::vector<int>{1, localRows * tpSize, cols} || !full.cudaData ||
+            full.dataDeviceIds != std::vector<int>{device}) {
+            full.FreeSpace();
+            full.dataType = local.dataType;
+            full.UpdateUnitSize();
+            full.dataDevice = DataDevice::CUDA;
+            full.dataDeviceIds = {device};
+            full.Resize({1, localRows * tpSize, cols});
+            full.Allocate(false);
+        }
+        bool ok = false;
+#ifndef USE_ROCM
+        if (!threadTpOwner->hybrid.hostMoe) {
+            ok = FastllmTryTP2DirectP2PAllGather(
+                local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device);
+        }
+#endif
+        if (!ok) {
+            ok = FastllmNcclAllGather(
+                local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device);
+        }
+        return ok;
+#else
+        (void)local; (void)full;
+        return false;
+#endif
+    }
+
+    void Qwen4ExpModel::ThreadTpBroadcastFromRank(Data &data, int rootRank) {
+#ifdef USE_CUDA
+        if (threadTpRank < 0 || !threadTpOwner) return;
+        const int device = threadTpOwner->devices[threadTpRank];
+        const int rootDevice = threadTpOwner->devices[rootRank];
+        FastllmNcclBroadcast(data.cudaData, (int)data.Count(0), data.dataType, rootDevice, device);
+#else
+        (void)data; (void)rootRank;
+#endif
+    }
+
     void Qwen4ExpModel::ThreadTpAllReduce(Data &data) {
 #ifdef USE_CUDA
         if (threadTpRank < 0)
@@ -792,6 +892,10 @@ namespace fastllm {
         AssertInFastLLM(data.dataDevice == DataDevice::CUDA && data.cudaData != nullptr &&
                             data.Count(0) <= std::numeric_limits<int>::max(),
                         "Qwen4 TP reduction has invalid storage.");
+        if (qwen4SpReduceScatter) {
+            AssertInFastLLM(ThreadTpReduceScatterRows(data), "Qwen4 TP row reduce-scatter failed.");
+            return;
+        }
         const int device = threadTpOwner->devices[threadTpRank];
 #ifndef USE_ROCM
         if (!threadTpOwner->hybrid.hostMoe &&

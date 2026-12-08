@@ -917,6 +917,14 @@ namespace fastllm {
         }
     }
 
+    struct Qwen4ReduceScatterScope {
+        bool previous;
+        explicit Qwen4ReduceScatterScope(bool enable) : previous(qwen4SpReduceScatter) {
+            qwen4SpReduceScatter = enable;
+        }
+        ~Qwen4ReduceScatterScope() { qwen4SpReduceScatter = previous; }
+    };
+
     void Qwen4PrefillTemporaries(std::initializer_list<Data *> tensors) {
 #ifdef USE_CUDA
         BindPrefillTemporaries(tensors);
@@ -10182,6 +10190,7 @@ namespace fastllm {
         bool hasCarriedAttentionNorm = false;
         bool hasCarriedAttentionProjection = false;
         bool hasFinalHyperNorm = false;
+        bool hcSeqParallel = false;
         bool usedDecodeCudaGraph = false;
         bool logitsReady = false;
         bool packedEmbeddingReady = false;
@@ -10314,7 +10323,7 @@ namespace fastllm {
             }
             const int rows = hiddenStates->dims[1];
             const int fullWidth = hiddenStates->dims[2];
-            if (rows < tileRowsCfg * 2 || model.hcCount != 4 || (fullWidth % 16) != 0) {
+            if (rows < (hcSeqParallel ? 64 : tileRowsCfg * 2) || model.hcCount != 4 || (fullWidth % 16) != 0) {
                 return false;
             }
             const int width = fullWidth / model.hcCount;
@@ -10443,6 +10452,7 @@ namespace fastllm {
     void Qwen4ExpModel::ForwardState::EndLayer(int layer) { work->model.EndForwardLayer(*work, layer); }
     std::vector<int> Qwen4ExpModel::ForwardState::Finish() { return work->model.FinishForward(*work); }
     void Qwen4ExpModel::ForwardState::RunExperts(int layer) {
+        Qwen4ReduceScatterScope spGuard(work->hcSeqParallel);
         work->model.RunMoE(layer, work->layerData->mlpInput,
                           work->mlpBlock->output, true, work->prefill);
     }
@@ -10923,6 +10933,40 @@ namespace fastllm {
             carriedAttentionProjection.FreeSpace();
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (threadTpRank >= 0 && threadTpOwner != nullptr &&
+                threadTpOwner->devices.size() == 2 && !threadTpOwner->hybrid.hostMoe &&
+                executionMode == ExecutionMode::Gpu &&
+                !f.prefill && !verificationCapture && !targetMultiHidden && !f.allVerificationTokens &&
+                !qwen4MtpDecodeEquivalentTarget && !qwen4IndependentDecode &&
+                !FastllmCudaGraphIsCapturingFast() && !Qwen4TensorDumpDirectory() &&
+                hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
+                hiddenStates->dataType == DataType::FLOAT32 &&
+                hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
+                hiddenStates->dims[1] >= 256 && (hiddenStates->dims[1] % 2) == 0 &&
+                this->hcCount == 4 && (this->embed_dim % 4) == 0) {
+                const int fullRows = hiddenStates->dims[1];
+                const int halfRows = fullRows / 2;
+                const int fullWidth = hiddenStates->dims[2];
+                const int dev = threadTpOwner->devices[threadTpRank];
+                nextHiddenStates->FreeSpace();
+                nextHiddenStates->dataType = DataType::FLOAT32;
+                nextHiddenStates->UpdateUnitSize();
+                nextHiddenStates->dataDevice = DataDevice::CUDA;
+                nextHiddenStates->dataDeviceIds = {dev};
+                nextHiddenStates->Resize({1, halfRows, fullWidth});
+                nextHiddenStates->Allocate(false);
+                const size_t halfBytes = (size_t)halfRows * fullWidth * sizeof(float);
+                const size_t offsetBytes = (size_t)threadTpRank * halfBytes;
+                FastllmCudaCopyFromDeviceToDevice(
+                    nextHiddenStates->cudaData,
+                    static_cast<uint8_t *>(hiddenStates->cudaData) + offsetBytes,
+                    halfBytes);
+                std::swap(hiddenStates, nextHiddenStates);
+                nextHiddenStates->FreeSpace();
+                f.hcSeqParallel = true;
+            }
+#endif
 
             // PLE's host lookup separates the TP layer-0 graph from the
             // backbone. From here the standard linear-attention,
@@ -11020,15 +11064,18 @@ namespace fastllm {
         const std::string attentionHyperPrefix =
             layerPrefix + "attn_hyper_connection.";
         const DataType attnMixType = dataType == FLOAT16 ? FLOAT16 : FLOAT32;
+        Data localAttentionInput;
+        if (f.hcSeqParallel) Qwen4PrefillTemporaries({&localAttentionInput});
+        Data &attnMixDest = f.hcSeqParallel ? localAttentionInput : attentionInput;
         if (f.mlpBlock) {
             if (!f.TryTiledFactoredHyperRead(f.mlpBlock->output, f.mlpBlock->injection,
-                    attentionHyperPrefix, attentionInput, attentionInjection, attnMixType)) {
+                    attentionHyperPrefix, attnMixDest, attentionInjection, attnMixType)) {
                 Data *projSt = f.ProjectionStorage(attentionHyperPrefix, f.carriedAttentionProjection);
                 f.AdvanceHyperResidual(f.mlpBlock->output, f.mlpBlock->injection,
                     this->weight[attentionHyperPrefix + "hc_norm.weight"],
                     f.carriedAttentionNorm, projSt);
                 HyperMixNormalized(f.carriedAttentionNorm, attentionHyperPrefix,
-                                   attentionInput, &attentionInjection,
+                                   attnMixDest, &attentionInjection,
                                    projSt, hiddenStates, attnMixType);
                 f.carriedAttentionNorm.FreeSpace();
                 if (projSt) f.carriedAttentionProjection.FreeSpace();
@@ -11049,7 +11096,7 @@ namespace fastllm {
                 hasCarriedAttentionProjection
                     ? &carriedAttentionProjection : nullptr;
             HyperMixNormalized(*normalizedAttention, attentionHyperPrefix,
-                               attentionInput, &attentionInjection,
+                               attnMixDest, &attentionInjection,
                                attentionProjection, hiddenStates, attnMixType);
             normalizedAttention->FreeSpace();
             if (attentionProjection != nullptr) {
@@ -11058,43 +11105,51 @@ namespace fastllm {
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
         }
+        if (f.hcSeqParallel) {
+            AssertInFastLLM(ThreadTpAllGatherRows(localAttentionInput, attentionInput),
+                            "Qwen4 HC-SP attention AllGather failed.");
+            localAttentionInput.FreeSpace();
+        }
         f.mlpBlock.emplace();
         Qwen4PrefillTemporaries({&f.mlpBlock->injection, &f.mlpBlock->output});
         if (dflash && !requestState->mtpDisabled && requestState->mtpState && requestState->mtpState->dflashSession) {
             dflash->Capture(*requestState->mtpState->dflashSession, layer, attentionInput);
         }
         const Data *layerPositionIds = &f.positionIds;
-        if (this->IsLinearAttentionLayer(layer)) {
-            RunLinearAttention(layer, attentionInput, pastKeyValues[layer].first,
-                               pastKeyValues[layer].second, attentionOutput,
-                               verificationCapture, inputIds.dims[1] > 1);
-        } else {
-            f.EnsureFallbackCausalMask();
-            layerPositionIds = &f.PositionsFor(attentionInput);
+        {
+            Qwen4ReduceScatterScope spGuard(f.hcSeqParallel);
+            if (this->IsLinearAttentionLayer(layer)) {
+                RunLinearAttention(layer, attentionInput, pastKeyValues[layer].first,
+                                   pastKeyValues[layer].second, attentionOutput,
+                                   verificationCapture, inputIds.dims[1] > 1);
+            } else {
+                f.EnsureFallbackCausalMask();
+                layerPositionIds = &f.PositionsFor(attentionInput);
 #ifdef USE_CUDA
-            if (!(requestState->causalServingCache && Qwen4IsPagedKV(pastKeyValues[layer].first) &&
-                  pastKeyValues[layer].first.pagedKVCacheData->auxiliaryPages) &&
-                f.qsaPreviousLength == 0 && qsaDeviceCompatibleMask &&
-                !requestState->hasMultimodalInput && attentionInput.dataDevice == CUDA) {
-                // Both ordinary and pipelined prefill know the complete
-                // prompt before their first chunk. Reserve before decode
-                // can cross an aligned QSA compression-group boundary.
-                GetQsaHostMirror(*requestState, layer)->ReserveForPrefill(
-                    std::max(generationConfig.input_token_length, inputIds.dims[1]),
-                    generationConfig.output_token_limit, indexerHeadDim);
-            }
+                if (!(requestState->causalServingCache && Qwen4IsPagedKV(pastKeyValues[layer].first) &&
+                      pastKeyValues[layer].first.pagedKVCacheData->auxiliaryPages) &&
+                    f.qsaPreviousLength == 0 && qsaDeviceCompatibleMask &&
+                    !requestState->hasMultimodalInput && attentionInput.dataDevice == CUDA) {
+                    // Both ordinary and pipelined prefill know the complete
+                    // prompt before their first chunk. Reserve before decode
+                    // can cross an aligned QSA compression-group boundary.
+                    GetQsaHostMirror(*requestState, layer)->ReserveForPrefill(
+                        std::max(generationConfig.input_token_length, inputIds.dims[1]),
+                        generationConfig.output_token_limit, indexerHeadDim);
+                }
 #endif
-            RunFullAttention(layer, attentionInput,
-                             *effectiveAttentionMask,
-                             *layerPositionIds,
-                             qsaDeviceCompatibleMask,
-                             pastKeyValues[layer].first,
-                             pastKeyValues[layer].second,
-                             *requestState,
-                             attentionOutput,
-                             verificationCapture == nullptr ? nullptr :
-                                 &verificationCapture->qsaRawKeys[layer],
-                             f.decodeReserveTokens);
+                RunFullAttention(layer, attentionInput,
+                                 *effectiveAttentionMask,
+                                 *layerPositionIds,
+                                 qsaDeviceCompatibleMask,
+                                 pastKeyValues[layer].first,
+                                 pastKeyValues[layer].second,
+                                 *requestState,
+                                 attentionOutput,
+                                 verificationCapture == nullptr ? nullptr :
+                                     &verificationCapture->qsaRawKeys[layer],
+                                 f.decodeReserveTokens);
+            }
         }
         DumpTensorIfRequested("layer_" + std::to_string(layer) +
                               "_attention", attentionOutput);
@@ -11112,8 +11167,11 @@ namespace fastllm {
         const DataType mlpPrefillType = (dataType == FLOAT16 &&
             executionMode == ExecutionMode::Gpu && !qwen4MtpDecodeEquivalentTarget)
             ? DataType::FLOAT16 : DataType::FLOAT32;
+        Data localMlpInput;
+        if (f.hcSeqParallel) Qwen4PrefillTemporaries({&localMlpInput});
+        Data &mlpMixDest = f.hcSeqParallel ? localMlpInput : f.layerData->mlpInput;
         if (f.TryTiledFactoredHyperRead(attentionOutput, attentionInjection,
-                mlpHyperPrefix, f.layerData->mlpInput, f.mlpBlock->injection, mlpPrefillType)) {
+                mlpHyperPrefix, mlpMixDest, f.mlpBlock->injection, mlpPrefillType)) {
 #ifdef USE_CUDA
             if (Qwen4ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture) {
                 ReleasePrefillTemporary(attentionInput);
@@ -11136,10 +11194,15 @@ namespace fastllm {
 #endif
 
             HyperMixNormalized(mlpNorm, mlpHyperPrefix,
-                               f.layerData->mlpInput, &f.mlpBlock->injection,
+                               mlpMixDest, &f.mlpBlock->injection,
                                mlpProjectionStorage, hiddenStates, mlpPrefillType);
             mlpNorm.FreeSpace();
             mlpProjection.FreeSpace();
+        }
+        if (f.hcSeqParallel) {
+            AssertInFastLLM(ThreadTpAllGatherRows(localMlpInput, f.layerData->mlpInput),
+                            "Qwen4 HC-SP MLP AllGather failed.");
+            localMlpInput.FreeSpace();
         }
         return false;
     }
@@ -11170,7 +11233,7 @@ namespace fastllm {
                 hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
                 hiddenStates->dataType == DataType::FLOAT32 &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
-                hiddenStates->dims[1] >= qwen4::HyperPrefillTileRows * 2) {
+                (f.hcSeqParallel || hiddenStates->dims[1] >= qwen4::HyperPrefillTileRows * 2)) {
                 carryMlpBlock = true;
                 hasCarriedAttentionNorm = false;
                 hasCarriedAttentionProjection = false;
@@ -11285,26 +11348,51 @@ namespace fastllm {
             return {0};
         }
         if (!usedDecodeCudaGraph && !f.logitsReady) {
-            Data finalHidden;
+            Data lastHidden;
             AssertInFastLLM(hasFinalHyperNorm,
                             "Qwen4-Exp final hyper norm was not produced.");
-            if (targetMultiHidden != nullptr) {
-                targetMultiHidden->CopyFrom(*hiddenStates);
-            }
-            HyperMixNormalized(
-                finalHyperNorm, languagePrefix + "hyper_connection_mixer.",
-                finalHidden, nullptr);
-            finalHyperNorm.FreeSpace();
-            DumpTensorIfRequested("final_hidden", finalHidden);
-            Data lastHidden;
-            if (allVerificationTokens != nullptr) {
-                lastHidden.CopyFrom(finalHidden);
-            } else if (finalHidden.dims[1] > 1) {
-                Split(finalHidden, 1, finalHidden.dims[1] - 1,
-                      finalHidden.dims[1], lastHidden);
+            if (f.hcSeqParallel) {
+                const int ownerRank = (int)threadTpOwner->devices.size() - 1;
+                if (threadTpRank == ownerRank) {
+                    Data finalHidden;
+                    HyperMixNormalized(
+                        finalHyperNorm, languagePrefix + "hyper_connection_mixer.",
+                        finalHidden, nullptr);
+                    finalHyperNorm.FreeSpace();
+                    Split(finalHidden, 1, finalHidden.dims[1] - 1,
+                          finalHidden.dims[1], lastHidden);
+                    if (lastHidden.dataType != DataType::FLOAT32) {
+                        ToDataType(lastHidden, DataType::FLOAT32);
+                    }
+                } else {
+                    finalHyperNorm.FreeSpace();
+                    lastHidden.dataType = DataType::FLOAT32;
+                    lastHidden.UpdateUnitSize();
+                    lastHidden.dataDevice = DataDevice::CUDA;
+                    lastHidden.dataDeviceIds = {threadTpOwner->devices[threadTpRank]};
+                    lastHidden.Resize({1, 1, this->embed_dim});
+                    lastHidden.Allocate(false);
+                }
+                ThreadTpBroadcastFromRank(lastHidden, ownerRank);
             } else {
-                lastHidden.FakeFrom(finalHidden, 0);
-                lastHidden.Resize(finalHidden.dims);
+                Data finalHidden;
+                if (targetMultiHidden != nullptr) {
+                    targetMultiHidden->CopyFrom(*hiddenStates);
+                }
+                HyperMixNormalized(
+                    finalHyperNorm, languagePrefix + "hyper_connection_mixer.",
+                    finalHidden, nullptr);
+                finalHyperNorm.FreeSpace();
+                DumpTensorIfRequested("final_hidden", finalHidden);
+                if (allVerificationTokens != nullptr) {
+                    lastHidden.CopyFrom(finalHidden);
+                } else if (finalHidden.dims[1] > 1) {
+                    Split(finalHidden, 1, finalHidden.dims[1] - 1,
+                          finalHidden.dims[1], lastHidden);
+                } else {
+                    lastHidden.FakeFrom(finalHidden, 0);
+                    lastHidden.Resize(finalHidden.dims);
+                }
             }
 
             ProjectTargetLogits(lastHidden, logits, allVerificationTokens != nullptr);
