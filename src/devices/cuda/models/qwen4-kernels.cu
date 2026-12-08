@@ -6422,6 +6422,7 @@ namespace {
         };
 
         if (bucketCount <= (uint32_t)MAX_CAND && (pivotBin > 0 || !shHasNeg)) {
+            const uint32_t pivTag = 0x800u | pivotBin;
             if (aligned16) {
                 const int fullIters = (vecCount + THREADS - 1) / THREADS;
                 for (int it = 0; it < fullIters; ++it) {
@@ -6433,19 +6434,28 @@ namespace {
                         Qwen4QSAOrderedFloatBits(v.x), Qwen4QSAOrderedFloatBits(v.y),
                         Qwen4QSAOrderedFloatBits(v.z), Qwen4QSAOrderedFloatBits(v.w)
                     };
+                    const uint32_t t0 = o[0] >> 20;
+                    const uint32_t t1 = o[1] >> 20;
+                    const uint32_t t2 = o[2] >> 20;
+                    const uint32_t t3 = o[3] >> 20;
+                    const uint32_t tMax = max(max(t0, t1), max(t2, t3));
+                    if (__any_sync(0xffffffffu, ok && (tMax >= pivTag))) {
+                        const uint32_t t[4] = {t0, t1, t2, t3};
 #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const uint32_t b = (o[c] < 0x80000000u) ? 0u : ((o[c] >> 20) & 0x7FFu);
-                        emitBallotHi(ok && (b > pivotBin), base + c);
-                        emitBallotCand(ok && (b == pivotBin), o[c], base + c);
+                        for (int c = 0; c < 4; ++c) {
+                            emitBallotHi(ok && (t[c] > pivTag), base + c);
+                            emitBallotCand(ok && (t[c] == pivTag), o[c], base + c);
+                        }
                     }
                 }
                 if (tailBase < rowBlocks) {
                     const bool ok = tailBase + tid < rowBlocks;
                     const uint32_t o = ok ? Qwen4QSAOrderedFloatBits(row[tailBase + tid]) : 0u;
-                    const uint32_t b = (o < 0x80000000u) ? 0u : ((o >> 20) & 0x7FFu);
-                    emitBallotHi(ok && (b > pivotBin), tailBase + tid);
-                    emitBallotCand(ok && (b == pivotBin), o, tailBase + tid);
+                    const uint32_t tg = o >> 20;
+                    if (__any_sync(0xffffffffu, ok && (tg >= pivTag))) {
+                        emitBallotHi(ok && (tg > pivTag), tailBase + tid);
+                        emitBallotCand(ok && (tg == pivTag), o, tailBase + tid);
+                    }
                 }
             } else {
                 const int fullIters = (rowBlocks + THREADS - 1) / THREADS;
@@ -8786,8 +8796,8 @@ static bool FastllmCudaQwen4QSASelectLaunch(
             if (err == cudaSuccess) fusedSelected = true;
             else if (err != cudaErrorInvalidConfiguration && err != cudaErrorLaunchOutOfResources &&
                      err != cudaErrorNoKernelImageForDevice && err != cudaErrorInvalidDeviceFunction) return false;
-        } else if (Qwen4HasKernelImage<Qwen4QSARadixSelectStreamFusedKernel<512, 2048>, 70>()) {
-            Qwen4QSARadixSelectStreamFusedKernel<512, 2048><<<rows, 512, 0, cudaStreamPerThread>>>(
+        } else if (Qwen4HasKernelImage<Qwen4QSARadixSelectStreamFusedKernel<512, 4096>, 70>()) {
+            Qwen4QSARadixSelectStreamFusedKernel<512, 4096><<<rows, 512, 0, cudaStreamPerThread>>>(
                 scores, indicesDst, rows, scoreCapacity, selectedK, outputWidth, queryStart, keyLength);
             const cudaError_t err = cudaGetLastError();
             if (err == cudaSuccess) fusedSelected = true;
@@ -11731,10 +11741,14 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
     output.Allocate(false);
     if ((uintptr_t(output.cudaData) & 15) != 0) return false;
 
+    static const bool kEnableWindowedPage4Plan = []() {
+        const char *v = std::getenv("FASTLLM_QWEN4_WINDOWED_PAGE4_PLAN");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
     const int numPages = (key.dims[1] + 3) / 4;
-    if (unionReady && groups == 8 && rows >= 16 && numPages > 0 && numPages <= 16384 && ((keyStride | valueStride) & 255ULL) == 0ULL) {
+    if (unionReady && groups == 8 && rows >= 16 && numPages > 0 && (kEnableWindowedPage4Plan || numPages <= 16384) && ((keyStride | valueStride) & 255ULL) == 0ULL) {
         const int numGroups = (rows + 7) / 8;
-        const int maxPlanPages = std::min(numPages, ((width + 3) / 4) * 6 + 64);
+        const int maxPlanPages = std::min(numPages, ((width + 3) / 4) * 8 + 16);
         const size_t pagesBytes = (size_t(numGroups) * maxPlanPages * sizeof(int32_t) + 255) & ~size_t(255);
         const size_t masksBytes = (size_t(numGroups) * maxPlanPages * sizeof(uint32_t) + 255) & ~size_t(255);
         const size_t countsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
@@ -11747,7 +11761,8 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
             auto *planPages = reinterpret_cast<int32_t *>(base);
             auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);
             auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes);
-            Qwen4SparsePage4PlanSm70<<<numGroups, 256, size_t(numPages) * sizeof(uint32_t), cudaStreamPerThread>>>(
+            const size_t planSmem = size_t(std::min(numPages, 16384)) * sizeof(uint32_t);
+            Qwen4SparsePage4PlanSm70<<<numGroups, 256, planSmem, cudaStreamPerThread>>>(
                 static_cast<const int32_t *>(indices.cudaData),
                 planPages, planMasks, planCounts,
                 rows, width, key.dims[1], numPages, maxPlanPages);
@@ -11876,12 +11891,16 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         }
         const int pitch = (width + 15) / 16 * 16;
         const size_t fallbackShared = size_t(groups) * pitch * sizeof(half) + size_t(pitch) * sizeof(int);
-        if (sp80Ready && numPages > 0 && numPages <= 16384 && fallbackShared <= size_t(sp80FallbackSmem) && ((key.strides.empty() ? 0ULL : key.strides[0]) & 255ULL) == 0ULL && ((value.strides.empty() ? 0ULL : value.strides[0]) & 255ULL) == 0ULL) {
+        static const bool kEnableWindowedPage4PlanSparse = []() {
+            const char *v = std::getenv("FASTLLM_QWEN4_WINDOWED_PAGE4_PLAN");
+            return !(v && v[0] == '0' && v[1] == '\0');
+        }();
+        if (sp80Ready && numPages > 0 && (kEnableWindowedPage4PlanSparse || numPages <= 16384) && fallbackShared <= size_t(sp80FallbackSmem) && ((key.strides.empty() ? 0ULL : key.strides[0]) & 255ULL) == 0ULL && ((value.strides.empty() ? 0ULL : value.strides[0]) & 255ULL) == 0ULL) {
             output.Resize(query.dims);
             output.Allocate(false);
             if ((uintptr_t(output.cudaData) & 15) == 0) {
                 const int numGroups = (rows + 7) / 8;
-                const int maxPlanPages = std::min(numPages, ((width + 3) / 4) * 6 + 64);
+                const int maxPlanPages = std::min(numPages, ((width + 3) / 4) * 8 + 16);
                 const size_t pagesBytes = (size_t(numGroups) * maxPlanPages * sizeof(int32_t) + 255) & ~size_t(255);
                 const size_t masksBytes = (size_t(numGroups) * maxPlanPages * sizeof(uint32_t) + 255) & ~size_t(255);
                 const size_t countsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
@@ -11897,7 +11916,8 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
                     auto *planPages = reinterpret_cast<int32_t *>(base);
                     auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);
                     auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes);
-                    Qwen4SparsePage4PlanSm70<<<numGroups, 256, size_t(numPages) * sizeof(uint32_t), cudaStreamPerThread>>>(
+                    const size_t planSmem = size_t(std::min(numPages, 16384)) * sizeof(uint32_t);
+                    Qwen4SparsePage4PlanSm70<<<numGroups, 256, planSmem, cudaStreamPerThread>>>(
                         static_cast<const int32_t *>(indices.cudaData),
                         planPages, planMasks, planCounts,
                         rows, width, key.dims[1], numPages, maxPlanPages);

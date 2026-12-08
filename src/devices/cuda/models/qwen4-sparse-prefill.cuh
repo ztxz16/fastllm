@@ -359,6 +359,7 @@ __global__ __launch_bounds__(256) void Qwen4SparsePage4PlanSm70(
         uint32_t * __restrict__ planMasks,
         int32_t * __restrict__ planCounts,
         int rows, int width, int length, int numPages, int maxPlanPages) {
+    constexpr int kWindowPages = 16384;
     extern __shared__ uint32_t shMask[];
     __shared__ int shWarpCount[8];
     __shared__ int shWarpOff[8];
@@ -369,61 +370,94 @@ __global__ __launch_bounds__(256) void Qwen4SparsePage4PlanSm70(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    for (int i = tid; i < numPages; i += 256) {
-        shMask[i] = 0u;
-    }
-    __syncthreads();
-
-    // Each warp scans 1 query row of the 8-query group.
-    const int row = g * 8 + warp;
-    bool repeated = false;
-    auto addMask = [&](int page, uint32_t mask) {
-        const uint32_t previous = atomicOr(&shMask[page], mask);
-        repeated |= (previous & mask) != 0;
-    };
-    if (row < rows) {
-        const int32_t *rowIdx = indices + uint64_t(row) * width;
-        const int vec4 = width >> 2;
-        const uint32_t fullMask = 0x01010101u << warp;
-        for (int j = lane; j < vec4; j += 32) {
-            const int b = j << 2;
-            const int t0 = rowIdx[b + 0];
-            const int t1 = rowIdx[b + 1];
-            const int t2 = rowIdx[b + 2];
-            const int t3 = rowIdx[b + 3];
-            if (t0 >= 0 && (t0 & 3) == 0 && t1 == t0 + 1 && t2 == t0 + 2 && t3 == t0 + 3 && t3 < length) {
-                addMask(t0 >> 2, fullMask);
-            } else {
-                if (t0 >= 0 && t0 < length) addMask(t0 >> 2, 1u << ((t0 & 3) * 8 + warp));
-                if (t1 >= 0 && t1 < length) addMask(t1 >> 2, 1u << ((t1 & 3) * 8 + warp));
-                if (t2 >= 0 && t2 < length) addMask(t2 >> 2, 1u << ((t2 & 3) * 8 + warp));
-                if (t3 >= 0 && t3 < length) addMask(t3 >> 2, 1u << ((t3 & 3) * 8 + warp));
-            }
-        }
-        const int tail = (vec4 << 2) + lane;
-        if (tail < width) {
-            const int t = rowIdx[tail];
-            if (t >= 0 && t < length) {
-                addMask(t >> 2, 1u << ((t & 3) * 8 + warp));
-            }
-        }
-    }
     if (tid == 0) shTotal = 0;
-    // A bitmap drops multiplicity. Keep repeated indices in the row-wise path.
-    if (__syncthreads_or(repeated)) {
-        if (tid == 0) planCounts[g] = -1;
-        return;
-    }
+    const int row = g * 8 + warp;
+    const int32_t *rowIdx = (row < rows) ? (indices + uint64_t(row) * width) : nullptr;
+    const int vec4 = width >> 2;
+    const uint32_t fullMask = 0x01010101u << warp;
+    const int tail = (vec4 << 2) + lane;
 
     int32_t *outPages = planPages + size_t(g) * maxPlanPages;
     uint32_t *outMasks = planMasks + size_t(g) * maxPlanPages;
-    const unsigned lanePrefixMask = (1u << lane) - 1u;
 
-    for (int base = 0; base < numPages; base += 256) {
-        const int p = base + tid;
-        const uint32_t m = (p < numPages) ? shMask[p] : 0u;
-        const unsigned ballot = __ballot_sync(0xffffffffu, m != 0u);
-        if (lane == 0) shWarpCount[warp] = __popc(ballot);
+    // Process arbitrary context lengths in fixed 64 KB (16,384-page) windows
+    // with 2-barrier bank-conflict-free contiguous-chunk compaction.
+    for (int wStart = 0; wStart < numPages; wStart += kWindowPages) {
+        const int wLen = min(kWindowPages, numPages - wStart);
+        const int wEnd = wStart + wLen;
+
+        const int wVec4 = wLen >> 2;
+        uint4 *shMask4 = reinterpret_cast<uint4 *>(shMask);
+        for (int i = tid; i < wVec4; i += 256) {
+            shMask4[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        const int wTail = (wVec4 << 2) + tid;
+        if (wTail < wLen) {
+            shMask[wTail] = 0u;
+        }
+        __syncthreads();
+
+        // Each warp scans 1 query row of the 8-query group.
+        bool repeated = false;
+        auto addMask = [&](int page, uint32_t mask) {
+            if (page >= wStart && page < wEnd) {
+                const uint32_t previous = atomicOr(&shMask[page - wStart], mask);
+                repeated |= (previous & mask) != 0;
+            }
+        };
+        if (rowIdx != nullptr) {
+            for (int j = lane; j < vec4; j += 32) {
+                const int b = j << 2;
+                const int t0 = rowIdx[b + 0];
+                const int t1 = rowIdx[b + 1];
+                const int t2 = rowIdx[b + 2];
+                const int t3 = rowIdx[b + 3];
+                if (t0 >= 0 && (t0 & 3) == 0 && t1 == t0 + 1 && t2 == t0 + 2 && t3 == t0 + 3 && t3 < length) {
+                    addMask(t0 >> 2, fullMask);
+                } else {
+                    if (t0 >= 0 && t0 < length) addMask(t0 >> 2, 1u << ((t0 & 3) * 8 + warp));
+                    if (t1 >= 0 && t1 < length) addMask(t1 >> 2, 1u << ((t1 & 3) * 8 + warp));
+                    if (t2 >= 0 && t2 < length) addMask(t2 >> 2, 1u << ((t2 & 3) * 8 + warp));
+                    if (t3 >= 0 && t3 < length) addMask(t3 >> 2, 1u << ((t3 & 3) * 8 + warp));
+                }
+            }
+            if (tail < width) {
+                const int t = rowIdx[tail];
+                if (t >= 0 && t < length) {
+                    addMask(t >> 2, 1u << ((t & 3) * 8 + warp));
+                }
+            }
+        }
+        // A bitmap drops multiplicity. Keep repeated indices in the row-wise path.
+        if (__syncthreads_or(repeated)) {
+            if (tid == 0) planCounts[g] = -1;
+            return;
+        }
+
+        // Odd chunk stride (<= 65) guarantees gcd(chunk, 32) == 1 (zero SMEM bank conflicts)
+        // and preserves strictly ascending global page order across threads & windows.
+        const int chunk = ((wLen + 255) >> 8) | 1;
+        const int cStart = tid * chunk;
+        const int cEnd = min(wLen, cStart + chunk);
+        uint64_t active0 = 0ULL;
+        uint32_t active64 = 0u;
+        int myCount = 0;
+        for (int i = cStart; i < cEnd; ++i) {
+            if (shMask[i] != 0u) {
+                const int k = i - cStart;
+                if (k < 64) active0 |= (1ULL << k);
+                else active64 = 1u;
+                ++myCount;
+            }
+        }
+
+        int val = myCount;
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffu, val, offset);
+            if (lane >= offset) val += n;
+        }
+        if (lane == 31) shWarpCount[warp] = val;
         __syncthreads();
         if (tid == 0) {
             int acc = shTotal;
@@ -439,12 +473,24 @@ __global__ __launch_bounds__(256) void Qwen4SparsePage4PlanSm70(
             if (tid == 0) planCounts[g] = -1;
             return;
         }
-        if (m != 0u) {
-            const int dst = shWarpOff[warp] + __popc(ballot & lanePrefixMask);
-            outPages[dst] = p;
-            outMasks[dst] = m;
+        int dst = shWarpOff[warp] + (val - myCount);
+        while (active0) {
+            const int off = __ffsll(static_cast<long long>(active0)) - 1;
+            active0 &= active0 - 1ULL;
+            const int idx = cStart + off;
+            outPages[dst] = wStart + idx;
+            outMasks[dst] = shMask[idx];
+            ++dst;
         }
-        __syncthreads();
+        if (active64) {
+            const int idx = cStart + 64;
+            outPages[dst] = wStart + idx;
+            outMasks[dst] = shMask[idx];
+            ++dst;
+        }
+        if (wEnd < numPages) {
+            __syncthreads();
+        }
     }
     if (tid == 0) planCounts[g] = shTotal;
 }
