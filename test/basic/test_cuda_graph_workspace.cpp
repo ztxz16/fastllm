@@ -14,6 +14,23 @@ int main(int argc, char **) {
     CHECK(cudaSetDevice(0));
     std::unique_ptr<fastllm::CudaMemoryReservation> reservation;
     if (argc > 1) reservation.reset(new fastllm::CudaMemoryReservation(0, size_t(2) << 30));
+    constexpr size_t leaseBytes = 3 << 20;
+    void *first = FastllmCudaMalloc(leaseBytes);
+    REQUIRE(first && !fastllm::BorrowIdleCudaWorkspace(0, leaseBytes));
+    FastllmCudaFree(first);
+    auto idle = fastllm::BorrowIdleCudaWorkspace(0, leaseBytes);
+    if (reservation) {
+        REQUIRE(!idle);
+    } else {
+        REQUIRE(idle && idle->Capacity() == leaseBytes && idle->Allocate(leaseBytes) == first);
+        REQUIRE(!fastllm::BorrowIdleCudaWorkspace(0, leaseBytes));
+        void *active = FastllmCudaMalloc(leaseBytes);
+        REQUIRE(active && active != first);
+        idle.reset();
+        auto next = fastllm::BorrowIdleCudaWorkspace(0, leaseBytes);
+        REQUIRE(next && next->Allocate(leaseBytes) == first);
+        FastllmCudaFree(active);
+    }
     std::vector<size_t> outer,inner;
     {
         FastllmCudaAllocationRecorder record(&outer);

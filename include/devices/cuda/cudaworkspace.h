@@ -48,6 +48,9 @@ private:
     size_t liveBytes = 0, peakBytes = 0;
 };
 
+// Lease only completed, unpinned big buffers from the eager pool. May fail without allocating.
+std::shared_ptr<CudaWorkspace> BorrowIdleCudaWorkspace(int device, size_t bytes);
+
 std::shared_ptr<CudaWorkspace> SetCudaWorkspace(std::shared_ptr<CudaWorkspace> workspace);
 bool TryAllocateCudaWorkspace(int device, size_t bytes, void **pointer);
 // Explicit allocation for persistent storage, without redirecting scratch

@@ -10,6 +10,7 @@
 
 #define FASTLLM_CUDA_NO_MALLOC_CHECK_MACRO
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "devices/cuda/fastllm-cuda-token-constraint.h"
 #include "devices/cuda/fastllm-cuda-v41-gguf.h"
 #ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
@@ -6004,6 +6005,58 @@ static size_t FastllmCudaReleaseIdleCachedBuffersForDevice(int id) {
         cudaBuffersMinId[id] = (int)cudaBuffers.size();
     }
     return released;
+}
+
+std::shared_ptr<fastllm::CudaWorkspace> fastllm::BorrowIdleCudaWorkspace(int device, size_t bytes) {
+    if (device < 0 || !bytes || FastllmCudaGraphIsCapturingFast() || FastllmCudaGraphMemoryPoolActive() ||
+        FastllmCudaPoolFrozen(device) || HasCudaReservation(device)) return {};
+    CudaDeviceScope scope({device});
+    auto view = FastllmGetCudaMemPoolView(device);
+    std::vector<CudaWorkspace::Region> regions;
+    {
+        std::lock_guard<std::mutex> lock(*view.lock);
+        std::vector<CudaMemoryBuffer *> available, selected;
+        for (auto &block : *view.bigBuffers) {
+            // Avoid pinning a much larger prefill buffer for a small checkpoint.
+            if (block.size > bytes && block.size - bytes > bytes) continue;
+            if (!block.busy && !block.graphPins && !block.graphScratchGroup &&
+                !IsCudaReservationPointer(block.data) && !FastllmCudaGraphPoolPointerProtectedLocked(block.data) &&
+                FastllmCudaBufferReadyForReuseLocked(block)) {
+                available.push_back(&block);
+            }
+        }
+        std::sort(available.begin(), available.end(),
+            [](auto *a, auto *b) { return a->size < b->size; });
+        size_t needed = bytes;
+        while (needed && !available.empty()) {
+            auto it = std::lower_bound(available.begin(), available.end(), needed,
+                [](auto *block, size_t size) { return block->size / 256 * 256 < size; });
+            if (it == available.end()) --it;
+            auto *block = *it;
+            const size_t capacity = block->size / 256 * 256;
+            selected.push_back(block);
+            regions.push_back({block->data, capacity});
+            needed -= std::min(needed, capacity);
+            available.erase(it);
+        }
+        if (needed) return {};
+        for (auto *block : selected) block->busy = true;
+    }
+    auto release = [device](const std::vector<CudaWorkspace::Region> &blocks) {
+        CudaDeviceScope scope({device});
+        // Eviction can run on a different thread after a partially failed restore.
+        ForceDeviceSync();
+        for (const auto &region : blocks) FastllmCudaFree(region.data);
+    };
+    try {
+        // Ordinary eager frees may lack a release event. All previous producers
+        // must finish before a different thread starts using the leased blocks.
+        ForceDeviceSync();
+        return std::make_shared<CudaWorkspace>(device, regions, [release, regions]() { release(regions); });
+    } catch (...) {
+        release(regions);
+        throw;
+    }
 }
 
 std::shared_ptr<fastllm::CudaWorkspace> fastllm::TakeIdleCudaPrefillWorkspace(size_t continuationBytes) {
