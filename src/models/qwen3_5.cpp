@@ -5111,7 +5111,11 @@ namespace fastllm {
             }
         };
 
+        using Qwen35SnapshotStorage = std::map<int, std::shared_ptr<CudaWorkspace>>;
+
         struct Qwen35LinearPrefixSnapshot : RecurrentPrefixKey {
+            // The tensors below may be views; release their storage last.
+            Qwen35SnapshotStorage borrowed;
             std::vector<int> inputTail;
             std::vector<ResponseContext::PrefixImage> images;
             int mtpNextToken = -1;
@@ -5142,6 +5146,7 @@ namespace fastllm {
         using Qwen35PrefixStore = RecurrentPrefixStore<Qwen35LinearPrefixSnapshot>;
         struct Qwen35PrefixHistory {
             Qwen35PrefixStore store;
+            std::weak_ptr<Qwen35LinearPrefixSnapshot> borrowedTail;
             std::unordered_map<const ResponseContext*, Qwen35PrefixStore::Entry> heldCheckpoints;
         };
         static std::map<const Qwen3_5Model*, Qwen35PrefixHistory> &Qwen35LinearPrefixSnapshots() {
@@ -5206,7 +5211,22 @@ namespace fastllm {
             return 0;
         }
 
-        static bool Qwen35SnapshotCopyTensor(const Data &src, Data &dst, bool resident = false) {
+        // Bind an immutable view without invoking Data's persistent allocator.
+        static bool Qwen35BindSnapshotStorage(const Qwen35SnapshotStorage &storage,
+                int device, Data &dst) {
+            auto rank = storage.find(device);
+            const size_t bytes = dst.GetBytes();
+            if (rank == storage.end() || !bytes) return false;
+            dst.cudaData = rank->second->Allocate(bytes);
+            if (!dst.cudaData) return false;
+            dst.cudaDataBorrowed = true;
+            dst.dataDevice = DataDevice::CUDA;
+            dst.dataDeviceIds = {device};
+            return true;
+        }
+
+        static bool Qwen35SnapshotCopyTensor(const Data &src, Data &dst, bool resident = false,
+                const Qwen35SnapshotStorage *borrowed = nullptr) {
             if (src.dims.empty()) {
                 return false;
             }
@@ -5217,6 +5237,7 @@ namespace fastllm {
                 (!Qwen35DataUsesLinearSlot(src, src.pagedKVCacheData, slot) ||
                  src.pageLen != 1 || src.cudaData == nullptr)) return false;
             if (src.isPagedKVCache && !src.isLinearAttention) {
+                if (borrowed) return false; // The paged MTP copy below stages through host memory.
                 PagedCacheManager *pool = src.pagedKVCacheData;
                 if (pool == nullptr || pool->cudaData == nullptr ||
                     src.dims.size() != 3 || src.unitSizeDiv != 1) return false;
@@ -5255,7 +5276,16 @@ namespace fastllm {
                 return false;
             }
             if (resident && src.dataDevice == DataDevice::CUDA) {
-                dst.directMemory = true;
+                if (borrowed) {
+                    dst.dataType = src.dataType;
+                    dst.Resize(src.dims);
+                    dst.expansionDims = src.expansionDims;
+                    dst.strides = src.strides;
+                    const int device = src.dataDeviceIds.empty() ? GetPointerDeviceId(src.cudaData) : src.dataDeviceIds[0];
+                    if (!Qwen35BindSnapshotStorage(*borrowed, device, dst)) return false;
+                } else {
+                    dst.directMemory = true;
+                }
                 dst.CopyFrom(src);
             } else if (src.dataDevice == DataDevice::CUDA) {
                 // Copy directly to the CPU snapshot, avoiding a temporary CUDA
@@ -5298,7 +5328,7 @@ namespace fastllm {
         }
 
         static bool Qwen35SnapshotCopyCompactTensor(
-                const Data &src, Data &dst) {
+                const Data &src, Data &dst, const Qwen35SnapshotStorage *borrowed) {
             if (src.dims.size() != 3 || src.multiDeviceData ||
                 src.dataType != DataType::FLOAT16 ||
                 src.strides.size() != 3 || src.strides[2] != 1 ||
@@ -5320,16 +5350,18 @@ namespace fastllm {
             const size_t rowBytes = (size_t)src.dims[1] * src.dims[2] * sizeof(uint16_t);
             if (src.dataDevice == DataDevice::CUDA) {
                 const int device = src.dataDeviceIds.empty() ? GetPointerDeviceId(src.cudaData) : src.dataDeviceIds[0];
-                if (resident) dst.dataDeviceIds = {device};
-                const int previous = FastllmCudaGetDevice();
-                FastllmCudaSetDevice(device);
-                dst.Allocate();
+                CudaDeviceScope scope({device});
+                if (borrowed) {
+                    if (!Qwen35BindSnapshotStorage(*borrowed, device, dst)) return false;
+                } else {
+                    if (resident) dst.dataDeviceIds = {device};
+                    dst.Allocate();
+                }
                 for (int head = 0; head < src.dims[0]; ++head) {
                     const auto *row = (const uint8_t*)src.cudaData + (size_t)head * src.strides[0] * sizeof(uint16_t);
                     if (resident) FastllmCudaCopyFromDeviceToDevice((uint8_t*)dst.cudaData + head * rowBytes, (void*)row, rowBytes);
                     else FastllmCudaCopyFromDeviceToHost(dst.cpuData + head * rowBytes, (void*)row, rowBytes);
                 }
-                FastllmCudaSetDevice(previous);
             } else {
                 dst.Allocate();
                 for (int head = 0; head < src.dims[0]; ++head)
@@ -5348,13 +5380,16 @@ namespace fastllm {
             return dst.cpuData != nullptr || dst.cudaData != nullptr;
         }
 
-        static void Qwen35CountSnapshotBytes(const Data &src, std::map<int, uint64_t> &bytes) {
+        static void Qwen35CountSnapshotBytes(const Data &src, std::map<int, uint64_t> &bytes, bool compact = false) {
             if (src.multiDeviceData && !src.multiDeviceDatas.empty()) {
                 for (const auto &rank : src.multiDeviceDatas)
-                    if (rank.second) Qwen35CountSnapshotBytes(*rank.second, bytes);
+                    if (rank.second) Qwen35CountSnapshotBytes(*rank.second, bytes, compact);
             } else if (src.dataDevice == DataDevice::CUDA && src.cudaData) {
                 const int device = src.dataDeviceIds.empty() ? GetPointerDeviceId(src.cudaData) : src.dataDeviceIds[0];
-                bytes[device] += std::max<uint64_t>(src.GetBytes(), src.expansionBytes);
+                const uint64_t size = compact && src.dims.size() == 3 ?
+                    GetDataBytes(src.dataType, src.dims[0], (size_t)src.dims[1] * src.dims[2]) :
+                    std::max<uint64_t>(src.GetBytes(), src.expansionBytes);
+                bytes[device] += (size + 255) / 256 * 256;
             }
         }
 
@@ -5382,6 +5417,7 @@ namespace fastllm {
                 if (free <= reserve || free - reserve < rank.second) return 0;
                 uint64_t resident = 0, largest = rank.second;
                 store.ForEach([&](const Qwen35LinearPrefixSnapshot &s) {
+                    if (!s.borrowed.empty()) return;
                     auto it = s.deviceBytes.find(rank.first);
                     if (it == s.deviceBytes.end()) return;
                     resident += it->second;
@@ -5397,7 +5433,7 @@ namespace fastllm {
 
         static bool Qwen35SnapshotCopyCache(
                 const Data &src,
-                Qwen35LinearPrefixSnapshotCache &dst) {
+                Qwen35LinearPrefixSnapshotCache &dst, const Qwen35SnapshotStorage *borrowed) {
             dst.valid = false;
             dst.multiDevice = src.multiDeviceData && !src.multiDeviceDatas.empty();
             dst.dataDeviceIds = src.dataDeviceIds;
@@ -5414,14 +5450,14 @@ namespace fastllm {
                         continue;
                     }
                     Data &copied = dst.locals[it.first];
-                    if (!Qwen35SnapshotCopyTensor(*it.second, copied, !GetHistoryCacheInCPU())) {
+                    if (!Qwen35SnapshotCopyTensor(*it.second, copied, !GetHistoryCacheInCPU(), borrowed)) {
                         return false;
                     }
                 }
                 dst.valid = !dst.locals.empty();
                 return dst.valid;
             }
-            dst.valid = Qwen35SnapshotCopyTensor(src, dst.single, !GetHistoryCacheInCPU());
+            dst.valid = Qwen35SnapshotCopyTensor(src, dst.single, !GetHistoryCacheInCPU(), borrowed);
             return dst.valid;
         }
 
@@ -10509,13 +10545,34 @@ namespace fastllm {
                 auto it = dflashContexts.find(context);
                 if (it == dflashContexts.end()) return false;
                 for (const auto &kv : it->second.draftKeyValues) {
-                    Qwen35CountSnapshotBytes(kv.first, snapshot->deviceBytes);
-                    Qwen35CountSnapshotBytes(kv.second, snapshot->deviceBytes);
+                    Qwen35CountSnapshotBytes(kv.first, snapshot->deviceBytes, true);
+                    Qwen35CountSnapshotBytes(kv.second, snapshot->deviceBytes, true);
                 }
             }
-            recordLimit = Qwen35DeviceSnapshotLimit(this, *snapshot, recordLimit);
-            if (!recordLimit) return false;
+            const int deviceLimit = Qwen35DeviceSnapshotLimit(this, *snapshot, recordLimit);
+            if (deviceLimit > 0) {
+                recordLimit = deviceLimit;
+            } else {
+                if (!requireDFlash || currentLen != promptCheckpoint) return false;
+                {
+                    std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
+                    auto &history = Qwen35LinearPrefixSnapshots()[this];
+                    // Under pressure allow one prompt tail. A concurrent lookup or
+                    // unfinished capture retains its slot until the reader is done.
+                    if (!history.borrowedTail.expired()) {
+                        history.store.EraseIdleIf([](const auto &old) { return !old.borrowed.empty(); });
+                        if (!history.borrowedTail.expired()) return false;
+                    }
+                    history.borrowedTail = snapshot;
+                }
+                for (const auto &rank : snapshot->deviceBytes) {
+                    auto arena = BorrowIdleCudaWorkspace(rank.first, rank.second);
+                    if (!arena) return false;
+                    snapshot->borrowed.emplace(rank.first, std::move(arena));
+                }
+            }
         }
+        const auto *borrowed = snapshot->borrowed.empty() ? nullptr : &snapshot->borrowed;
         snapshot->layers.resize(this->block_cnt);
         for (int i = 0; i < this->block_cnt; i++) {
             if (!Qwen35LayerIsLinearAttention(this, i)) {
@@ -10523,8 +10580,8 @@ namespace fastllm {
             }
             snapshot->layers[i].linear = true;
             if (i >= (int)context->pastKeyValues.size() ||
-                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].first, snapshot->layers[i].first) ||
-                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].second, snapshot->layers[i].second)) {
+                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].first, snapshot->layers[i].first, borrowed) ||
+                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].second, snapshot->layers[i].second, borrowed)) {
                 return false;
             }
         }
@@ -10554,10 +10611,10 @@ namespace fastllm {
                         value.dims[2] != dflashHeadDim ||
                         !Qwen35SnapshotCopyCompactTensor(
                             key,
-                            snapshot->dflashKeyValues[layer].first) ||
+                            snapshot->dflashKeyValues[layer].first, borrowed) ||
                         !Qwen35SnapshotCopyCompactTensor(
                             value,
-                            snapshot->dflashKeyValues[layer].second)) {
+                            snapshot->dflashKeyValues[layer].second, borrowed)) {
                         return false;
                     }
                 }
