@@ -349,22 +349,32 @@ extern "C" {
 
     DLL_EXPORT struct ModelManager {
         std::mutex locker;
-        std::map <int, std::unique_ptr<fastllm::basellm> > models;
+        // Caller holds locker through construction and registration.
+        int RegisterLocked(std::unique_ptr<fastllm::basellm> model) {
+            auto &entries = Entries();
+            const int handle = static_cast<int>(entries.size());
+            entries.push_back(std::move(model));
+            return handle;
+        }
 
         fastllm::basellm *GetModel(int handle) {
-            locker.lock();
-            auto ret = models[handle].get();
-            locker.unlock();
-            return ret;
+            std::lock_guard<std::mutex> guard(locker);
+            auto &entries = Entries();
+            return handle >= 0 && size_t(handle) < entries.size() ? entries[handle].get() : nullptr;
         }
 
         std::unique_ptr<fastllm::basellm> TakeModel(int handle) {
             std::lock_guard<std::mutex> guard(locker);
-            auto it = models.find(handle);
-            if (it == models.end()) {
-                return nullptr;
-            }
-            return std::move(it->second);
+            auto &entries = Entries();
+            if (handle < 0 || size_t(handle) >= entries.size()) return nullptr;
+            return std::move(entries[handle]);
+        }
+
+    private:
+        static std::vector<std::unique_ptr<fastllm::basellm>> &Entries() {
+            // Destroy models before the backend registries used by their destructors.
+            static std::vector<std::unique_ptr<fastllm::basellm>> entries;
+            return entries;
         }
     };
 
@@ -569,12 +579,7 @@ extern "C" {
     }
 
     DLL_EXPORT bool set_tool_call_constraint_llm_model(int modelId, char *payload) {
-        bool modelExists = false;
-        models.locker.lock();
-        auto it = models.models.find(modelId);
-        modelExists = it != models.models.end() && it->second != nullptr;
-        models.locker.unlock();
-        if (!modelExists) {
+        if (!models.GetModel(modelId)) {
             return false;
         }
         if (payload == nullptr || std::string(payload) == "null") {
@@ -586,38 +591,29 @@ extern "C" {
     }
 
     DLL_EXPORT int create_llm_model(char *path) {
-        models.locker.lock();
-        int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMModelFromFile(path);
-        models.locker.unlock();
-        return id;
+        std::lock_guard<std::mutex> guard(models.locker);
+        return models.RegisterLocked(fastllm::CreateLLMModelFromFile(path));
     }
 
     DLL_EXPORT void export_llm_model_fromhf(char *path, int dataType, int groupCnt, char *lora, char *outputPath, 
                                             bool useMoe, int moeDataType, int moeGroupCnt, char *dtypeConfigString) {
-        models.locker.lock();
+        std::lock_guard<std::mutex> guard(models.locker);
         fastllm::ExportLLMModelFromHF(path, (fastllm::DataType)dataType, groupCnt, outputPath, "", lora, 
                         useMoe, (fastllm::DataType)moeDataType, moeGroupCnt, dtypeConfigString);
-        models.locker.unlock();
-        return;
     }
 
     DLL_EXPORT int create_llm_model_fromhf(char *path, int dataType, int groupCnt, bool skipTokenizer, char *lora, 
                                         bool useMoe, int moeDataType, int moeGroupCnt, char *dtypeConfigString) {
-        models.locker.lock();
-        int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMModelFromHF(path, (fastllm::DataType)dataType, groupCnt, skipTokenizer, "", lora, 
-                            false, useMoe, (fastllm::DataType)moeDataType, moeGroupCnt, dtypeConfigString);
-        models.locker.unlock();
-        return id;
+        std::lock_guard<std::mutex> guard(models.locker);
+        return models.RegisterLocked(fastllm::CreateLLMModelFromHF(
+            path, (fastllm::DataType)dataType, groupCnt, skipTokenizer, "", lora,
+            false, useMoe, (fastllm::DataType)moeDataType, moeGroupCnt, dtypeConfigString));
     }
 
     DLL_EXPORT int create_llm_model_fromhf_with_config(char *path, int dataType, int groupCnt, bool skipTokenizer, char *config) {
-        models.locker.lock();
-        int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMModelFromHF(path, (fastllm::DataType)dataType, groupCnt, skipTokenizer, (std::string)config);
-        models.locker.unlock();
-        return id;
+        std::lock_guard<std::mutex> guard(models.locker);
+        return models.RegisterLocked(fastllm::CreateLLMModelFromHF(
+            path, (fastllm::DataType)dataType, groupCnt, skipTokenizer, (std::string)config));
     }
 
     DLL_EXPORT const char *get_llm_context_result() {
@@ -639,9 +635,7 @@ extern "C" {
             auto model = fastllm::CreateLLMModelFromHF(path, (fastllm::DataType)dataType,
                 groupCnt, skipTokenizer, "", lora, false, useMoe, (fastllm::DataType)moeDataType,
                 moeGroupCnt, dtypeConfigString, {maxLength, ropeScaling == nullptr ? "" : ropeScaling}, pdPrefill);
-            int id = models.models.size();
-            models.models[id] = std::move(model);
-            return id;
+            return models.RegisterLocked(std::move(model));
         } catch (const std::exception &error) {
             fastllmPytoolsContextResult = error.what();
         } catch (const char *error) {
@@ -676,9 +670,7 @@ extern "C" {
                 path, oriPath, mtpPath == nullptr ? "" : mtpPath,
                 mmprojPath == nullptr ? "" : mmprojPath,
                 {maxLength, ropeScaling == nullptr ? "" : ropeScaling});
-            int id = models.models.size();
-            models.models[id] = std::move(model);
-            return id;
+            return models.RegisterLocked(std::move(model));
         } catch (const std::exception &error) {
             fastllmPytoolsContextResult = error.what();
         } catch (const char *error) {
@@ -690,47 +682,32 @@ extern "C" {
     }
 
     DLL_EXPORT int create_llm_model_from_gguf(char *path, char *oriPath) {
-        models.locker.lock();
-        int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMModelFromGGUFFile(path, oriPath);
-        models.locker.unlock();
-        return id;
+        std::lock_guard<std::mutex> guard(models.locker);
+        return models.RegisterLocked(fastllm::CreateLLMModelFromGGUFFile(path, oriPath));
     }
 
     DLL_EXPORT int create_llm_model_from_gguf_with_mtp(
             char *path, char *oriPath, char *mtpPath) {
-        models.locker.lock();
-        int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMModelFromGGUFFile(
-            path, oriPath, mtpPath);
-        models.locker.unlock();
-        return id;
+        std::lock_guard<std::mutex> guard(models.locker);
+        return models.RegisterLocked(fastllm::CreateLLMModelFromGGUFFile(
+            path, oriPath, mtpPath));
     }
 
     DLL_EXPORT int create_llm_model_from_gguf_with_mmproj(
             char *path, char *oriPath, char *mmprojPath) {
-        models.locker.lock();
-        int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMModelFromGGUFFile(
-            path, oriPath, "", mmprojPath);
-        models.locker.unlock();
-        return id;
+        std::lock_guard<std::mutex> guard(models.locker);
+        return models.RegisterLocked(fastllm::CreateLLMModelFromGGUFFile(
+            path, oriPath, "", mmprojPath));
     }
 
     DLL_EXPORT int create_llm_tokenizer_fromhf(char *path) {
-        models.locker.lock();
-        int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMTokenizerFromHF(path);
-        models.locker.unlock();
-        return id;
+        std::lock_guard<std::mutex> guard(models.locker);
+        return models.RegisterLocked(fastllm::CreateLLMTokenizerFromHF(path));
     }
 
     DLL_EXPORT int create_empty_llm_model(char *type) {
-        models.locker.lock();
-        int id = models.models.size();
-        models.models[id] = fastllm::CreateEmptyLLMModel(type);
-        models.locker.unlock();
-        return id;
+        std::lock_guard<std::mutex> guard(models.locker);
+        return models.RegisterLocked(fastllm::CreateEmptyLLMModel(type));
     }
 
     DLL_EXPORT int get_tokenizer_vocab_size(int modelId) {
