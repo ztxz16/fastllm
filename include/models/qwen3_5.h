@@ -474,6 +474,11 @@ namespace fastllm {
         bool dflashEnabled = false;
         bool dflashWeightsPrepared = false;
         Data dflashNvfp4DraftLmHead;
+        // External single-device drafts use the target's projection, including its scales and device layout.
+        Data *dflashTargetLmHead = nullptr;
+        Data &DFlashLmHead() {
+            return dflashTargetLmHead ? *dflashTargetLmHead : weight["lm_head.weight"];
+        }
         std::unordered_map<int, Data> dflashDraftLmHeads;
         struct DFlashPeerHeadCache;
         std::shared_ptr<DFlashPeerHeadCache> dflashPeerHeadCache;

@@ -201,11 +201,7 @@ namespace fastllm {
             BindEmbedding(target, device);
             Data &head = source.at("lm_head.weight");
             head.ToDevice(CUDA, {device}, true);
-            Data &view = weight["lm_head.weight"];
-            view.FakeFrom(head, 0);
-            view.Resize(head.dims);
-            view.name = "lm_head.weight";
-            view.weightType = head.weightType;
+            dflashTargetLmHead = &head;
             AssertInFastLLM(HasDFlashWeights(), "DFlash draft checkpoint is incomplete.");
             bound = true;
         }

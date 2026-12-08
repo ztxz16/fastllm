@@ -29648,7 +29648,7 @@ namespace fastllm {
             }
         }
         return has(language_prefix + "embed_tokens.weight") &&
-               has("lm_head.weight");
+               (dflashTargetLmHead ? !dflashTargetLmHead->dims.empty() : has("lm_head.weight"));
     }
 
     int Qwen3_5Model::DFlashDraftsPerStep() const {
@@ -29910,7 +29910,7 @@ namespace fastllm {
             int device;
             ~Restore() { if (device >= 0) FastllmCudaSetDevice(device); }
         } restore{previousDevice};
-        Data &head = weight["lm_head.weight"];
+        Data &head = DFlashLmHead();
         if (devices.size() == 1 && !head.multiDeviceData) {
             std::vector<int> ids;
             mtp_shortlist::Shard plan;
@@ -30017,7 +30017,8 @@ namespace fastllm {
         AssertInFastLLM(candidates.dataDevice == DataDevice::CPU &&
             candidates.dataType == DataType::FLOAT32 && candidates.Count(0) % 2 == 0,
             "DFlash shortlist candidates must be host token/score pairs.\n");
-        const bool single = !weight.weight.at("lm_head.weight").multiDeviceData;
+        const Data &head = dflashTargetLmHead ? *dflashTargetLmHead : weight.weight.at("lm_head.weight");
+        const bool single = !head.multiDeviceData;
         float *pairs = reinterpret_cast<float*>(candidates.cpuData);
         for (uint64_t i = 0; i < candidates.Count(0); i += 2) {
             const int proxy = (int)(pairs[i] + 1.0e-3f);
@@ -30278,7 +30279,7 @@ namespace fastllm {
                     if (!w.multiDeviceData) Qwen35QuantizeDraftWeights({&w});
                 }
             }
-            Data &head = weight["lm_head.weight"];
+            Data &head = DFlashLmHead();
             if (!head.multiDeviceData && supported(head)) {
                 PrepareDFlashDraftShortlist({device});
             }
@@ -30555,7 +30556,7 @@ namespace fastllm {
         if (local != dflashDraftLmHeads.end() &&
             (selected == dflashDraftTokenIds.end() || compact)) {
             head = &local->second;
-        } else if (!weight["lm_head.weight"].multiDeviceData && !dflashNvfp4DraftLmHead.dims.empty()) {
+        } else if (!DFlashLmHead().multiDeviceData && !dflashNvfp4DraftLmHead.dims.empty()) {
             head = &dflashNvfp4DraftLmHead;
         }
         Qwen3CudaDirectRunner &runner = Qwen35DFlashThreadLocalRunner(device);
@@ -32465,7 +32466,7 @@ namespace fastllm {
         const bool useImplicitAttention = Qwen35EnvDefaultEnabled("FASTLLM_CUDA_DFLASH_IMPLICIT_ATTENTION");
         // Volta serves the original dense vocabulary head and FP16 backbone.
         // Both can replay with the GEMM scratch recorded during graph warmup.
-        const Data &head = weight["lm_head.weight"];
+        const Data &head = DFlashLmHead();
         const bool voltaDenseHead = useComputeGraphs && FastllmCudaRuntimeArch() == 70 &&
             !head.multiDeviceData && head.dataDevice == DataDevice::CUDA && head.cudaData &&
             head.dataDeviceIds == std::vector<int>{device} &&
@@ -32621,7 +32622,7 @@ namespace fastllm {
             auto &sharedBooks = GetQwen35CudaGraphWorkspace(this, device).dflashBatchBooks;
             Qwen35DFlashComputeWorkspace::PrepareSharedSelectorBooks(sharedBooks, device,
                 weight["dflash.candidate_selector.predecessor_codebook"],
-                weight["dflash.candidate_selector.successor_codebook"], weight["lm_head.weight"].dims[0],
+                weight["dflash.candidate_selector.successor_codebook"], DFlashLmHead().dims[0],
                 dflashSelectorRank, dflashSelectorTopK);
             if (sharedBooks->selectorBooks) {
                 compute->selectorBooks = sharedBooks->selectorBooks;
@@ -32685,7 +32686,7 @@ namespace fastllm {
                 selection.candidateIds = (int *)out.ids.cudaData;
                 selection.probabilities = (float *)out.probs.cudaData;
                 selection.anchor = anchorToken;
-                selection.vocab = weight["lm_head.weight"].dims[0];
+                selection.vocab = DFlashLmHead().dims[0];
                 selection.temperature = greedy ? 0.0f : std::max(1.e-5f, generationConfig.temperature);
                 if (!greedy)
                     for (int pos = 0; pos < slots; ++pos) selection.uniforms[pos] = Qwen35DFlashSelectorUniform();
@@ -33137,14 +33138,14 @@ namespace fastllm {
             Data fullLogits;
             Data replicatedHidden;
             if (draftDevices.size() == 1) {
-                RunDFlashLmHead(device, lmHeadHidden, weight["lm_head.weight"], *GetEmptyData(), fullLogits, useShortlist);
+                RunDFlashLmHead(device, lmHeadHidden, DFlashLmHead(), *GetEmptyData(), fullLogits, useShortlist);
                 ToDataType(fullLogits, DataType::FLOAT32);
                 fullLogits.Reshape({lmHeadRows, fullLogits.dims.back()});
             } else {
                 AssertInFastLLM(
                     threadTpWeightsPrepared.load(std::memory_order_acquire) &&
                         threadTpPreparedDevices == draftDevices &&
-                        weight["lm_head.weight"].multiDeviceData &&
+                        DFlashLmHead().multiDeviceData &&
                         !threadTpLmHeadScheme.empty(),
                     "DFlash TP draft requires prepared target lm_head shards.\n");
                 replicatedHidden.CopyFrom(lmHeadHidden);
@@ -33186,7 +33187,7 @@ namespace fastllm {
                 // [slots, vocab] FP32 tensor over PCIe, and gives every producer
                 // stream an explicit completion boundary before its temporaries
                 // can be recycled by the scheduler thread.
-                Data &lmHead = weight["lm_head.weight"];
+                Data &lmHead = DFlashLmHead();
                 Data &lmHeadBias =
                     GetThreadTensorParallelBias("lm_head.weight.tp_bias");
                 auto tryCudaFastTopK = [&]() -> bool {
@@ -33776,7 +33777,7 @@ namespace fastllm {
             auto &sharedBooks = workspace.dflashBatchBooks;
             Qwen35DFlashComputeWorkspace::PrepareSharedSelectorBooks(sharedBooks, device,
                 weight["dflash.candidate_selector.predecessor_codebook"],
-                weight["dflash.candidate_selector.successor_codebook"], weight["lm_head.weight"].dims[0],
+                weight["dflash.candidate_selector.successor_codebook"], DFlashLmHead().dims[0],
                 dflashSelectorRank, dflashSelectorTopK);
             if (sharedBooks->selectorBooks) {
                 books = sharedBooks.get();
@@ -33839,7 +33840,7 @@ namespace fastllm {
                 FastllmDFlashSelection sel{};
                 if (batchPacket) sel.verifyIds = static_cast<float *>(batchPacket->verifyIds.cudaData) + b * (slots + 1);
                 sel.anchor = anchorTokens[b];
-                sel.vocab = weight["lm_head.weight"].dims[0];
+                sel.vocab = DFlashLmHead().dims[0];
                 sel.temperature = std::max(1.e-5f, generationConfigs[b]->temperature);
                 sel.tokens = dst + b * slots;
                 sel.candidateIds = dst + tokenCount + size_t(b)*slots*dflashSelectorTopK;
@@ -33876,7 +33877,7 @@ namespace fastllm {
                     else books->PrepareLinear(w);
                 }
             }
-            auto &headW = weight["lm_head.weight"];
+            auto &headW = DFlashLmHead();
             if (headW.multiDeviceData) books->PrepareShards(headW);
             else books->PrepareLinear(headW);
             books->preparedLinears = true;
@@ -34280,8 +34281,8 @@ namespace fastllm {
                                       dflashTpPeerHeadActive, candidateTopK, projectSelector);
         } else if (draftDevices.size() == 1) {
             Data fullLogits;
-            if (!(!useShortlist && books && books->Project(slotHidden, weight["lm_head.weight"], fullLogits, true))) {
-                RunDFlashLmHead(device, slotHidden, weight["lm_head.weight"], *GetEmptyData(), fullLogits, useShortlist);
+            if (!(!useShortlist && books && books->Project(slotHidden, DFlashLmHead(), fullLogits, true))) {
+                RunDFlashLmHead(device, slotHidden, DFlashLmHead(), *GetEmptyData(), fullLogits, useShortlist);
             }
             fullLogits.Reshape(
                 {totalLmHeadRows, fullLogits.dims.back()});
@@ -34299,7 +34300,7 @@ namespace fastllm {
             AssertInFastLLM(
                 threadTpWeightsPrepared.load(std::memory_order_acquire) &&
                     threadTpPreparedDevices == draftDevices &&
-                    weight["lm_head.weight"].multiDeviceData &&
+                    DFlashLmHead().multiDeviceData &&
                     !threadTpLmHeadScheme.empty(),
                 "DFlash TP batched draft requires prepared lm_head shards.\n");
             Data replicatedHidden;
@@ -34307,7 +34308,7 @@ namespace fastllm {
                 replicatedHidden.CopyFrom(slotHidden);
                 PrepareMultiCudaReplicatedData(replicatedHidden, draftDevices, true);
             }
-            Data &lmHead = weight["lm_head.weight"];
+            Data &lmHead = DFlashLmHead();
             Data &lmHeadBias =
                 GetThreadTensorParallelBias("lm_head.weight.tp_bias");
             const int tpSize = (int)draftDevices.size();
