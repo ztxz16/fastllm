@@ -344,7 +344,7 @@ class Geometry:
     attention_score_heads: int = 1  # dense GQA fallback may materialize one score matrix per query head
     kv_reallocation: list = field(default_factory=list)  # largest growing tensor bytes/token/layer
     kv_padding: list = field(default_factory=list)  # per-session capacity rounding bytes/layer
-    tp_kv_heads: int = 0  # Qwen3.5 GQA KV heads available for TP sharding
+    tp_kv_heads: int = 0  # GQA KV heads available for TP sharding
     gguf_expert_bytes: dict = field(default_factory=dict)  # packed per-expert bytes by layer
     disk_prefill: dict = field(default_factory=dict)  # bounded V4.1 BF16 workspace phases (native/GGUF)
     runtime: dict = field(default_factory=dict)  # persistent V4.1 allocations, separate from request scratch
@@ -571,6 +571,7 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
     result = Geometry(family, layers, context, hidden, experts, topk, inter, kv, state,
                       score_divisor, width, chunk, streamed_kv, dspark_block)
     if family == "qwen4":
+        result.tp_kv_heads = heads
         result.prefill_retained_width = hidden * int(get("hc_count", "hyper_connection.count", 4)) * 8
     if family == "deepseek_v41":
         result.runtime = {
@@ -1532,22 +1533,35 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
     context = min(context, tokens)
     batch = max(1, int(args.max_batch))
     page = args.page_size if args.page_size > 0 else 128
-    tokens = math.ceil(tokens / page) * page
     streaming = bool(kv_resident)
+    if not streaming:
+        tokens = math.ceil(tokens / page) * page
     kv_host_bytes = 0
     if streaming:
         if (model.family != "qwen4" or not model.streamed_kv or args.atype != "float16" or
-                batch != 1 or args.tokens != context or
+                not context <= args.tokens <= context * batch or
                 not 0 < kv_resident < context or kv_resident % 4):
             raise ValueError("Hybrid auto: unsupported exact KV streaming configuration")
         # Match Qwen4's validation: include a possible draft layer even with
         # MTP off, plus provisional tokens and page alignment. The compressed
         # QSA index remains on the GPU for the entire logical context.
-        logical = (context + args.mtp + 4) // 4 * 4
+        request_capacity = (context + args.mtp + 4) // 4 * 4
+        # Each active request owns its rounded pages, hot slots and metadata.
+        logical = ((args.tokens + batch * (args.mtp + 3) + 3) // 4) * 4
+        resident_total = min(logical, batch * kv_resident)
         layer_bytes = max(model.streamed_kv)
         target_bytes = sum(model.streamed_kv[:model.layers])
-        kv_host_bytes = math.ceil(logical * (target_bytes + layer_bytes) / MiB) * MiB
-        page_metadata = ((3 * (logical // 4) + 2 * (kv_resident // 4) + 3) & ~1) * 4 + 16
+        ranks = len(mapping) if mode == "tp" else 1
+        head_copies = math.ceil(ranks / model.tp_kv_heads) if model.tp_kv_heads else 1
+        kv_host_bytes = math.ceil(logical * (target_bytes + layer_bytes) * head_copies / MiB) * MiB
+        page_metadata = (3 * (logical // 4) + 2 * (resident_total // 4) + 3 * batch) * 4 + 16 * batch
+        # The GPU index stores one pooled key per compression group. Its pinned
+        # fallback mirror stores an FP32 key and position for every source row
+        # on every TP rank. ReserveForPrefill rounds each request to 4096 rows.
+        index_row = sum((kv - raw) * model.score_divisor + 4
+                        for kv, raw in zip(model.kv, model.streamed_kv) if raw)
+        mirror_rows = (tokens + batch * (args.mtp + 4095)) // 4096 * 4096
+        mirror_bytes = ranks * mirror_rows * index_row
     ratio = float(args.gpu_mem_ratio)
     if not 0 < ratio <= 1:
         raise ValueError("Hybrid auto: gpu_mem_ratio must be in (0, 1]")
@@ -1623,7 +1637,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 workspace = _workspace_bytes(args, model, rows, context, mode, resident, gguf_mmq=gguf_mmq)
             if streaming:
                 # Prefill stages one complete KV layer per device.
-                workspace += logical * layer_bytes
+                workspace += request_capacity * layer_bytes
             # GGUF host prefill retains raw/canonical upload rings and
             # 256 MiB lookahead, independently of activation scratch.
             # These packed-weight buffers coexist with activation scratch and
@@ -1717,7 +1731,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                                               logical_tokens * model.kv_reallocation[layer])
                     if streaming and model.streamed_kv[layer]:
                         raw = model.streamed_kv[layer]
-                        kv_bytes = logical * (model.kv[layer] - raw) + kv_resident * raw + page_metadata
+                        kv_bytes = logical * (model.kv[layer] - raw) + resident_total * raw + page_metadata
                     capacity_kv[d] += kv_bytes
                     dense_bytes = dense[layer]
                     if model.family == "qwen35" and mode == "tp" and layer < model.layers:
@@ -1865,9 +1879,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 if snapshot or (cuda_cache > 0 and args.moe_device == "cpu" and not getattr(args, "_host_moe_shared", False)):
                     host_required += host_experts
             if streaming:
-                # Full pinned KV replaces the normal request mirror. Retain
-                # the index allowance; prefix reuse is disabled by KVMem.
-                host_required += kv_host_bytes + logical * (sum(model.kv) - sum(model.streamed_kv))
+                host_required += kv_host_bytes + mirror_bytes
             else:
                 host_required += tokens * sum(model.kv)  # request mirrors / saved prefix
             cpu_cache = 0 if args.moe_device != "disk" else (

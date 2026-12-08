@@ -1451,7 +1451,7 @@ namespace fastllm {
             pastValue.UpdateUnitSize();
         }
         if (executionMode == ExecutionMode::Hybrid && kvMemConfig.enabled && previousLength == 0)
-            PrepareHybridKvMemCache(stateLayer, key, keyCacheDesc.dims[0], pastKey, pastValue);
+            PrepareHybridKvMemCache(stateLayer, key, keyCacheDesc.dims[0], state.kvMemTokens, pastKey, pastValue);
         const int unitLength = !GetKVCacheInCPU() &&
             keyCacheDesc.dataDevice == DataDevice::CUDA ? 128 : 64;
         const bool geometricGrowth =

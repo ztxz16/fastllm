@@ -1946,6 +1946,21 @@ class HybridAutoTest(unittest.TestCase):
             saved = full["gpu_estimated_bytes"][d] - streamed["gpu_estimated_bytes"][d]
             self.assertGreater(saved, 120 * MiB)
             self.assertLess(saved, 128 * MiB)
+        a.max_batch = 2
+        a.tokens += 8193  # The shared KVMem budget need not be a multiple of the GPU page.
+        concurrent = auto.plan(a, g, costs, "pp", {0: 1, 1: 1}, gpu, ram, kv_resident=32768)
+        self.assertEqual(concurrent["total_tokens"], a.tokens)
+        self.assertEqual(concurrent["kvmem"]["max_tokens"], a.max_context_length)
+        # Doubling the index width adds an uncompressed FP32 key per token
+        # in each of four layers. The K/V-only host_mib stays the same.
+        wide = copy.deepcopy(g)
+        wide.kv = [2304] * 4
+        wider = auto.plan(a, wide, costs, "pp", {0: 1, 1: 1}, gpu, ram, kv_resident=32768)
+        self.assertEqual(wider["kvmem"], concurrent["kvmem"])
+        self.assertEqual(wider["host_estimated_bytes"] - concurrent["host_estimated_bytes"],
+                         ((a.tokens + 2 * 4095) // 4096 * 4096) * 128 * 4 * 4)
+        self.assertGreater(concurrent["kvmem"]["host_mib"], streamed["kvmem"]["host_mib"])
+        self.assertGreater(concurrent["gpu_estimated_bytes"][0], streamed["gpu_estimated_bytes"][0])
         a.moe_device_layers = 0
         with self.assertRaises(ValueError):
             auto.plan(a, g, costs, "pp", {0: 1, 1: 1}, gpu, ram,

@@ -1314,7 +1314,11 @@ class AutoConfigTest(unittest.TestCase):
         fp8 = copy.copy(a)
         fp8.kv_cache_dtype = 'fp8_e4m3'
         self.assertEqual(auto.kv_residencies(fp8, self.g), [0, 32768, 16384, 8192])
-        for changes in ({'max_batch': 2}, {'atype': 'bfloat16'},
+        concurrent = copy.copy(a)
+        concurrent.max_batch = 2
+        concurrent.tokens += 8192
+        self.assertEqual(auto.kv_residencies(concurrent, self.g), [0, 32768, 16384, 8192])
+        for changes in ({'max_batch': 0}, {'atype': 'bfloat16'},
                         {'tokens': 262144}, {'prefix_cache': 'true'}, {'cache_history': 'true'},
                         {'kvmem': '{"enabled":false}'}):
             with self.subTest(changes=changes):

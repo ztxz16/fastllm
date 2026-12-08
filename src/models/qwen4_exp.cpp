@@ -9668,6 +9668,7 @@ namespace fastllm {
 
         if (requestState->mtpState == nullptr) {
             requestState->mtpState = std::make_shared<MtpRuntimeState>();
+            requestState->mtpState->attentionState.kvMemTokens = requestState->kvMemTokens;
         }
         MtpRuntimeState &mtp = *requestState->mtpState;
         if (dflash && !mtp.dflashSession) {
@@ -11675,6 +11676,14 @@ namespace fastllm {
         return ForwardHybrid(batch, inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, lastTokens, retLogits, targetMultiHidden, allVerificationTokens, verificationAccepted, verificationCapture, recordPrefixSnapshot, allowDecodeCudaGraph, decodeEquivalentGdn, hostInputTokens, materializeCausalMaskOnGraphFallback, precomputedEmbedding, prefill);
     }
 
+    static int Qwen4RequestKvTokens(const ResponseContext &context, int limit) {
+        const int output = context.generationConfig.output_token_limit;
+        // The last sampled token does not need a KV row.
+        if (output <= 0) return std::max(1, limit);
+        const int64_t end = int64_t(context.inputTokens) + output - 1;
+        return static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(end, limit)));
+    }
+
     void Qwen4ExpModel::OnResponseContextCreated(ResponseContext *context) {
         if (context == nullptr) {
             return;
@@ -11765,6 +11774,8 @@ namespace fastllm {
             if (!context->pastKeyValues.empty()) {
                 auto &state = this->requestStates[&context->pastKeyValues[0].first];
                 state = RequestState();
+                if (kvMemConfig.enabled && maxBatch > 1)
+                    state.kvMemTokens = Qwen4RequestKvTokens(*context, kvMemConfig.maxTokens);
                 state.cacheOwner = &context->pastKeyValues;
                 state.prefixSessionKey = context->requestMetadata.sessionKey;
                 state.hasMultimodalInput = !context->multimodalInput.empty();
@@ -11775,7 +11786,7 @@ namespace fastllm {
                 // and short-context attention retain their established path.
                 state.reusableGraphRequest = GetFastllmEnv().cudaGraph && !autoWarmupRunning.load() &&
                     !threadTpState && threadTpRank < 0 &&
-                    servingCache &&
+                    servingCache && !state.kvMemTokens &&
                     Qwen4CudaOnlyDeviceMap(deviceMap) && !GetKVCacheInCPU() &&
                     !saveHistoryChat && !Qwen4PrefixCacheEnabled() &&
                     !state.hasMultimodalInput && context->cacheLen == 0 &&
@@ -11796,21 +11807,19 @@ namespace fastllm {
     }
 
     bool Qwen4ExpModel::HasServingCapacity(const ServingCache &cache, const ResponseContext *context) const {
-        const auto *pool = GetPagedKVCacheManager(kvCacheId, true);
-        if (!pool || kvMemConfig.enabled) return true;
-        // Full output credit prevents a group of admitted decoders all waiting
-        // for one another's last page. Physical pages are claimed only on write.
-        const int limit = std::min(tokensLimit, max_positions);
-        auto pageCredit = [&](const ResponseContext *owner) -> long long {
-            int64_t end = limit;
-            const int output = owner->generationConfig.output_token_limit;
-            if (output > 0) end = std::min(end, int64_t(owner->inputTokens) + output - 1);
-            end = std::max<int64_t>(1, end) + cache.verifyLookahead;
-            return (end + pool->pageLen - 1) / pool->pageLen;
+        if (kvMemConfig.enabled && maxBatch == 1) return true;
+        const auto *pool = kvMemConfig.enabled ? nullptr : GetPagedKVCacheManager(kvCacheId, true);
+        if (!kvMemConfig.enabled && !pool) return true;
+        const int limit = pool ? std::min(tokensLimit, max_positions) : kvMemConfig.maxTokens;
+        // Paged KV reserves physical pages including lookahead. KVMem reserves
+        // logical tokens; its host budget already includes per-slot lookahead.
+        auto credit = [&](const ResponseContext &owner) -> int64_t {
+            const int64_t tokens = Qwen4RequestKvTokens(owner, limit);
+            return pool ? (tokens + cache.verifyLookahead + pool->pageLen - 1) / pool->pageLen : tokens;
         };
-        long long pages = pageCredit(context);
-        for (const auto *owner : cache.requestOwners) if (owner) pages += pageCredit(owner);
-        return pages <= pool->maxPages;
+        int64_t reserved = credit(*context);
+        for (const auto *owner : cache.requestOwners) if (owner) reserved += credit(*owner);
+        return reserved <= (pool ? pool->maxPages : tokensLimit);
     }
 
     bool Qwen4ExpModel::CanAdmitResponseContext(const ResponseContext *context) const {
@@ -11832,6 +11841,22 @@ namespace fastllm {
         if (slot == owners.end() || !HasServingCapacity(*cache, context)) return false;
         *slot = context;
         return true;
+    }
+
+    void Qwen4ExpModel::OnResponseContextFinished(ResponseContext *context) {
+        if (!kvMemConfig.enabled || maxBatch <= 1 || !context || !context->isEnding) return;
+        {
+            std::lock_guard<std::mutex> guard(stateMutex);
+            auto *cache = RequestAdmissionCache();
+            if (!cache || std::find(cache->requestOwners.begin(), cache->requestOwners.end(),
+                                    context) == cache->requestOwners.end()) return;
+        }
+        // The output queue may outlive its request. Release graphs, pinned KV
+        // and recurrent pages before the scheduler admits the next owner.
+        OnResponseContextRemoved(context);
+        context->pastKeyValues.clear();
+        // The scheduler still visits each layer descriptor after this callback.
+        context->pastKeyValues.resize(block_cnt);
     }
 
     void Qwen4ExpModel::OnResponseContextRemoved(ResponseContext *context) {
@@ -12190,7 +12215,7 @@ namespace fastllm {
         if (GetMaxTokens() > 0) capacity = std::min<long long>(capacity, GetMaxTokens());
         if (tokensLimit > 0) capacity = std::min<long long>(capacity, tokensLimit);
         const bool hybridKvMem = executionMode == ExecutionMode::Hybrid && kvMemConfig.enabled;
-        if (hybridKvMem) capacity = kvMemConfig.maxTokens;
+        if (hybridKvMem) capacity = tokensLimit;
         if (kvCacheLimit > 0 && !hybridKvMem) {
             capacity = std::min(capacity,
                 std::max(0LL, kvCacheLimit - totalFixedBytes) / totalBytesPerToken);
@@ -12421,7 +12446,7 @@ namespace fastllm {
                 auto &destination = layer < block_cnt ? reserved->layers[layer] : reserved->mtp;
                 // Full KV belongs to each tiered request, not a full-context
                 // global GPU page pool. Fixed linear states keep their pool.
-                if (reserved->kvMemStorage.count(layer)) continue;
+                if (hybridKvMem && !linear) continue;
                 for (int component = 0; component < 2; ++component) {
                     const Shape &shape = component == 0 ? source.first : source.second;
                     auto &manager = component == 0 ? destination.first : destination.second;
@@ -12666,6 +12691,10 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::WarmUp() {
+        if (kvMemConfig.enabled) {
+            ValidateKvMemModel(kvMemConfig);
+            max_positions = kvMemConfig.maxTokens;
+        }
         Prepare();
         if (servingCache || (threadTpState && !threadTpState->ranks.empty() &&
             std::all_of(threadTpState->ranks.begin(), threadTpState->ranks.end(),

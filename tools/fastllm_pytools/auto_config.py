@@ -296,7 +296,7 @@ def kv_residencies(args, model):
     from .util import _fastllm_env_flag_enabled
     if (not model.streamed_kv or model.family != "qwen4" or args.kvmem is not None or
             args.atype != "float16" or
-            args.max_batch != 1 or args.tokens != args.max_context_length or
+            not args.max_context_length <= args.tokens <= args.max_context_length * args.max_batch or
             _fastllm_env_flag_enabled("FASTLLM_SKIP_WARMUP")):
         return [0]
     # KVMem cannot preserve prefix/history reuse. Keep reuse enabled by

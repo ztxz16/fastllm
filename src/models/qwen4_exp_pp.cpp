@@ -80,8 +80,10 @@ namespace fastllm {
             }
             // Once workers start, never retry a partially appended request through
             // serial Forward. All fallback checks must precede this boundary.
-            if (mtp && !request->mtpState)
+            if (mtp && !request->mtpState) {
                 request->mtpState = std::make_shared<MtpRuntimeState>();
+                request->mtpState->attentionState.kvMemTokens = request->kvMemTokens;
+            }
             request->causalServingCache |= generationConfig.causalServingCache || autoWarmupRunning.load();
             if (request->mtpState) request->mtpState->attentionState.causalServingCache = request->causalServingCache;
             AcquireServingCache(cache, *request, sequence);

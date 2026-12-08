@@ -47,6 +47,7 @@ namespace fastllm {
         bool RetainCudaWorkspace() const override;
         ExecutionMode GetExecutionMode() const { return executionMode; }
         void ConfigureKvMem(const KvMemConfig &config) override;
+        bool SupportsKvMemBatch() const override { return SupportsKvMem() && maxBatch > 1; }
         bool SupportsKvMem() const override { return executionMode == ExecutionMode::Hybrid; }
         void ValidateKvMemModel(const KvMemConfig &config) const override;
 
@@ -128,6 +129,7 @@ namespace fastllm {
                 const std::vector<int> &seqLens, std::vector<std::pair<Data*, Data*>> &pastKeyValues,
                 const std::vector<GenerationConfig> &generationConfigs,
                 const LastTokensManager &lastTokens, std::vector<std::vector<float>*> *logits) override;
+        void OnResponseContextFinished(ResponseContext *context) override;
         void OnResponseContextRemoved(ResponseContext *context) override;
         bool PopPendingResponseToken(ResponseContext *context, int previousToken,
                                      int &token) override;
@@ -226,6 +228,7 @@ namespace fastllm {
                               const std::vector<BatchedRequest*> &drafts);
 #endif
         struct RequestState {
+            int kvMemTokens = 0;
             std::shared_ptr<RequestBatchState> batchState;
             // Non-owning scheduler cache vector; its lifetime spans Forward.
             std::vector<std::pair<Data, Data>> *cacheOwner = nullptr;
@@ -379,12 +382,14 @@ namespace fastllm {
             return servingCache && !servingCache->nativeMtpVerifiers.empty();
         }
         ServingCache *RequestAdmissionCache() const;
+        int KvMemLookahead() const;
+        int64_t KvMemPoolTokens(const KvMemConfig &config) const;
         bool HasServingCapacity(const ServingCache &cache, const ResponseContext *context) const;
         void CommitServingPages(Qwen4PagedAppendBatch &pages);
         std::shared_ptr<CudaWorkspace> prefillReservation;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);
         void ReserveServingCache(std::vector<std::pair<Data, Data>> &warmupCache);
-        void PrepareHybridKvMemCache(int layer, const Data &key, int heads,
+        void PrepareHybridKvMemCache(int layer, const Data &key, int heads, int requestTokens,
                                     Data &pastKey, Data &pastValue);
         size_t RetainHybridKvMemStorage(const std::vector<std::pair<Data, Data>> &cache,
                                       const std::shared_ptr<KvMemCache> &mtp,

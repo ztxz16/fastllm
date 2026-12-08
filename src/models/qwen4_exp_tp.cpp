@@ -1218,19 +1218,23 @@ namespace fastllm {
         bool hasMultimodalInput = precomputedEmbedding != nullptr;
         std::vector<ResponseContext::PrefixImage> prefixImages;
         int mediaEnd = 0;
+        int kvMemTokens = 0;
         std::string prefixSessionKey;
         {
             // Preserve the request-wide restriction even on a later decode
             // call (or a direct one-token ForwardMultimodal call).
             std::lock_guard<std::mutex> lock(stateMutex);
             const auto found = requestStates.find(key);
-            if (found != requestStates.end()) prefixSessionKey = found->second.prefixSessionKey;
-            if (hasMultimodalInput && found != requestStates.end()) {
-                prefixImages = found->second.prefixImages;
-                mediaEnd = found->second.mediaEnd;
+            if (found != requestStates.end()) {
+                const auto &state = found->second;
+                prefixSessionKey = state.prefixSessionKey;
+                kvMemTokens = state.kvMemTokens;
+                if (hasMultimodalInput) {
+                    prefixImages = state.prefixImages;
+                    mediaEnd = state.mediaEnd;
+                }
+                hasMultimodalInput |= state.hasMultimodalInput;
             }
-            hasMultimodalInput = hasMultimodalInput ||
-                                 (found != requestStates.end() && found->second.hasMultimodalInput);
         }
         if (!hasMultimodalInput && batch == 1 &&
             inputIds.dims == std::vector<int>({1, 1}) && !pastKeyValues.front().first.dims.empty()) {
@@ -1263,7 +1267,8 @@ namespace fastllm {
                 generationConfig.input_token_length >= indexerBudget &&
                 std::all_of(tp.ranks.begin(), tp.ranks.end(),
                     [](const auto &rank) { return rank->servingCache != nullptr; });
-            const bool reusable = ((Qwen4MtpDraftsPerStep() == 0 && !tp.hasDFlash) || reuseMtpGraphs) &&
+            const bool reusable = !(kvMemConfig.enabled && maxBatch > 1) &&
+                ((Qwen4MtpDraftsPerStep() == 0 && !tp.hasDFlash) || reuseMtpGraphs) &&
                 batch == 1 && (GetFastllmEnv().cudaGraph || tp.hybrid.hostMoe) &&
                 Qwen4TpDecodeFitsCapacityClass(generationConfig, indexerBudget) &&
                 std::all_of(pastKeyValues.begin(), pastKeyValues.end(),
@@ -1375,6 +1380,7 @@ namespace fastllm {
                         }
                     }
                 }
+                if (kvMemTokens) model.requestStates[&cache.front().first].kvMemTokens = kvMemTokens;
                 if (generationConfig.causalServingCache)
                     model.requestStates[&cache.front().first].prefixSessionKey = prefixSessionKey;
                 if (entry->reuseMtpGraphs) {

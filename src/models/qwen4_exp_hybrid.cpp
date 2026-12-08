@@ -1,5 +1,6 @@
 // Independent hybrid forward; tensor blocks and CUDA kernels remain shared.
 #include "qwen4_exp_execution.h"
+#include "qwen_dflash_runtime.h"
 #include "qwen4_exp_hybrid.h"
 #include "qwen4_exp_tp.h"
 #include "models/qwen4_paged_cache.h"
@@ -491,6 +492,17 @@ namespace fastllm {
         WarmupNumaMoeWeights();
     }
 
+    int Qwen4ExpModel::KvMemLookahead() const {
+        const auto *tp = threadTpOwner ? threadTpOwner : threadTpState.get();
+        if (tp && tp->hasDFlash) return tp->dflashLookahead;
+        return dflash ? dflash->Lookahead() : Qwen4MtpDraftsPerStep();
+    }
+
+    int64_t Qwen4ExpModel::KvMemPoolTokens(const KvMemConfig &config) const {
+        const int64_t total = int64_t(config.maxTokens) * std::max(1, maxBatch);
+        return maxBatch > 1 && GetMaxTokens() > 0 ? std::min<int64_t>(total, GetMaxTokens()) : total;
+    }
+
     void Qwen4ExpModel::ConfigureKvMem(const KvMemConfig &config) {
         if (mainLoop != nullptr || autoWarmupRunning.load() || kvMemLocked ||
             GetPagedKVCacheManager(kvCacheId, true) != nullptr)
@@ -502,20 +514,20 @@ namespace fastllm {
 #ifndef USE_CUDA
         throw std::invalid_argument("KVMem requires a CUDA build");
 #else
-        if (maxBatch > 1) throw std::invalid_argument("KVMem currently requires max_batch=1");
-        if (config.maxTokens > max_positions)
-            throw std::invalid_argument("KVMem logical context exceeds the model's configured context");
         if (GetFastllmEnv().skipWarmup) throw std::invalid_argument("KVMem requires warmup");
         ValidateKvMemModel(config);
         kvMemConfig = config;
-        maxBatch = 1;
+        maxBatch = std::max(1, maxBatch);
         saveHistoryChat = false;
-        tokensLimit = promptLimit = config.maxTokens;
+        tokensLimit = static_cast<int>(KvMemPoolTokens(config));
+        promptLimit = config.maxTokens;
 #endif
     }
 
     void Qwen4ExpModel::ValidateKvMemModel(const KvMemConfig &config) const {
         if (!config.enabled) return;
+        if (config.maxTokens > max_positions)
+            throw std::invalid_argument("KVMem logical context exceeds the model's configured context");
         if (!SupportsKvMem())
             throw std::invalid_argument("Qwen4 KVMem requires the Hybrid execution path");
         if (GetKVCacheInCPU() || deviceMap.empty() || dataType != FLOAT16 ||
@@ -536,13 +548,21 @@ namespace fastllm {
         for (int layer = 0; layer < block_cnt; ++layer) layers += !IsLinearAttentionLayer(layer);
         if (!layers) throw std::invalid_argument("Qwen4 KVMem requires full-attention layers");
         ++layers;
-        const uint64_t tokens = (uint64_t(config.maxTokens) + Qwen4MtpDraftsPerStep() + 4) / 4 * 4;
-        const auto rowBytes = GetDataBytes(kvCacheDataType, num_key_value_heads, head_dim);
+        const int64_t pool = KvMemPoolTokens(config);
+        const int64_t slots = std::max(1, maxBatch);
+        const int64_t drafts = KvMemLookahead();
+        if (pool < config.maxTokens || pool + slots * (drafts + 4) > std::numeric_limits<int>::max())
+            throw std::invalid_argument("Qwen4 KVMem token pool must fit one max_tokens request and its verification workspace");
+        // Each request rounds its own host allocation to four-token pages.
+        const uint64_t tokens = pool + slots * (drafts + 3);
+        // TP can replicate a KV head when there are more ranks than heads.
+        const int heads = threadTpState ? std::max(num_key_value_heads, int(threadTpState->devices.size())) : num_key_value_heads;
+        const auto rowBytes = GetDataBytes(kvCacheDataType, heads, head_dim);
         if (rowBytes > config.hostBytes / 2 / layers / tokens)
             throw std::invalid_argument("Qwen4 KVMem host budget cannot back target and MTP KV");
     }
 
-    void Qwen4ExpModel::PrepareHybridKvMemCache(int layer, const Data &key, int heads,
+    void Qwen4ExpModel::PrepareHybridKvMemCache(int layer, const Data &key, int heads, int requestTokens,
                                                Data &pastKey, Data &pastValue) {
 #ifdef USE_CUDA
         Qwen4CudaDeviceGuard deviceGuard(key.dataDeviceIds);
@@ -561,7 +581,8 @@ namespace fastllm {
         if (storage) storage->Reset();
         else {
             KvMemConfig storageConfig = kvMemConfig;
-            storageConfig.maxTokens += Qwen4MtpDraftsPerStep();
+            if (requestTokens > 0) storageConfig.maxTokens = requestTokens;
+            storageConfig.maxTokens += KvMemLookahead();
             storage = std::make_shared<Qwen4KvMem>(storageConfig, kvCacheDataType,
                 heads, head_dim, key.dataDeviceIds.front());
         }
@@ -574,6 +595,7 @@ namespace fastllm {
             const std::shared_ptr<KvMemCache> &mtp, ServingCache &reserved) const {
         size_t bytes = 0;
 #ifdef USE_CUDA
+        if (maxBatch > 1) return 0;  // Concurrent requests own their backing storage.
         for (int layer = 0; layer <= block_cnt; ++layer) {
             auto owner = layer == block_cnt ? mtp : cache[layer].first.kvMemCache;
             if (!owner) continue;

@@ -6,7 +6,9 @@ Qwen3/3.5 适配支持单卡 CUDA 普通解码，以及 Qwen3.5 的 DFlash/MTP �
 
 ## Qwen4 QSA
 
-单请求混推支持 FP16 激活搭配 FP16 或 FP8 E4M3 KV。两种精度沿用原生 QSA 选页。主存保存完整 K/V，GPU 每层保留 `resident_tokens` 个热 token（4 的倍数）。冷页、热槽和 prefill 共用的一层临时 KV 均采用所选精度。FP8 将这些 K/V 数据减半，QSA 索引和页表单独计费。启用 KVMem 时关闭跨请求前缀复用。
+Qwen4 混推支持 FP16 激活搭配 FP16 或 FP8 E4M3 KV。两种精度沿用原生 QSA 选页。主存保存完整 K/V，GPU 每层保留 `resident_tokens` 个热 token（4 的倍数）。冷页、热槽和 prefill 共用的一层临时 KV 均采用所选精度。FP8 将这些 K/V 数据减半，QSA 索引和页表单独计费。启用 KVMem 时关闭跨请求前缀复用。
+
+设置 `--max_batch` 可让多个请求同时解码。`max_tokens` 是单请求长度上限，`--tokens` 是所有活跃请求的 KV 总预算，省略时取 `max_batch × max_tokens`。调度器按输入长度加最大输出长度（末个输出 token 不占 KV）预留空间；未限制输出时按单请求上限预留。超出总预算的请求会排队，完成或取消后释放额度。每个请求、每层分别使用最多 `resident_tokens` 个 GPU 热 token，`host_mib` 须能覆盖总 KV、页对齐及验证尾部。主机还需为 QSA 索引镜像留出空间：每个全注意力层、每个 TP rank，每 token 另需 `4 × (indexer_head_dim + 1)` 字节，初始容量按每请求 4096 行对齐。
 
 ## Inkling-2-Mini
 

@@ -49,7 +49,7 @@ DeepSeek 混推的 `--auto` 在上下文预算不变的前提下，先争取 chu
 
 Qwen4 混推默认保留前缀缓存和历史对话复用，后续请求可复用已计算的相同文本前缀。自动规划不会为了扩大专家缓存而关闭复用；完整 KV 放不下时，调整专家驻留、缓存和设备配置，仍无可行方案则在加载前报错，不自动缩短上下文。
 
-只有显式设置 `--prefix_cache false --cache_history false` 时，自动规划才考虑精确 QSA KV streaming；对应 JSON 配置和现有 `FASTLLM_PREFIX_CACHE` 环境变量也遵循这一规则。该模式不复用跨请求的前缀和历史，但保留原生注意力选页。适用范围为现有支持的 Qwen4 FP16 激活、FP16 或 FP8 E4M3 KV 的 QSA 单请求混推路径，可使用单卡、PP 或 TP；不启用其他模型的近似 KVMem。跳过 warmup、指定其他精度、多请求或指定不等于单请求上下文的总 token 容量时，不自动启用。显式 `--kvmem` 仍需配合原有手动参数。
+只有显式设置 `--prefix_cache false --cache_history false` 时，自动规划才考虑精确 QSA KV streaming；对应 JSON 配置和现有 `FASTLLM_PREFIX_CACHE` 环境变量也遵循这一规则。该模式不复用跨请求的前缀和历史，但保留原生注意力选页。适用范围为现有支持的 Qwen4 FP16 激活、FP16 或 FP8 E4M3 KV 的 QSA 混推路径，可使用单卡、PP 或 TP；不启用其他模型的近似 KVMem。多请求时按总 token 容量计算主存并按每条请求计算 GPU 热缓存。总容量须介于单请求上限与该上限乘以并发数之间。跳过 warmup 或指定其他激活精度时，不自动启用。显式 `--kvmem` 仍需配合原有手动参数。
 
 允许 streaming 时，上下文容量达到 64K 后优先使用每层 32K 显存池，将腾出的显存用于专家缓存或驻留。若各卡仍能容纳自己负责的全部专家，完整显存 KV 也参与延迟比较。32K 池不可行时再尝试 16K、8K 池；较短上下文仅在完整 KV 放不下时考虑 streaming。所有方案保留逻辑上下文容量；完整 KV 按所选精度放在 pinned 主存，索引仍覆盖全部上下文。预算包括主存 KV、GPU 页表和 prefill 临时使用的一整层 KV，保留原有显存安全余量。主存专家加 KV streaming 的优先级高于磁盘专家；主存不足或 streaming 不可行时仍可退回完整显存 KV。最终 `[auto]` 日志中的 `automatic.kv_streaming` 和 `kvmem` 给出实际选择。
 

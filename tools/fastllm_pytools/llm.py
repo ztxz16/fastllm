@@ -3732,9 +3732,12 @@ class model:
         on each device, reusing that workspace between layers. This also supports
         PP/TP and CUDA Graph; sink/recent/retrieval policy parameters do not apply
         to native QSA. Pure GPU and CPU execution modes do not enable Qwen4 KVMem.
-        Qwen4 resident_tokens must be divisible by 4. Prefix reuse and concurrent
-        requests are disabled in those adapters; the full max_tokens context
-        remains available. MiMo/Naive N0.5 supports CUDA TP with an explicit
+        Qwen4 resident_tokens is per request and must be divisible by 4. Set
+        max_batch before KVMem to serve concurrent requests. max_tokens bounds
+        each request and --tokens bounds their combined KV reservation (default:
+        max_batch * max_tokens). host_mib must cover the pool and per-slot
+        padding. Allow extra host memory for the uncompressed QSA index mirror.
+        Cross-request prefix reuse is disabled. MiMo/Naive N0.5 supports CUDA TP with an explicit
         max_batch set before KVMem, BF16/FP8 KV and CUDA Graph. Its Indexer stays
         on GPU and preserves exact TopK; prefill stages one layer at a time.
         MiMo KVMem supports DSpark, shared paged prefixes and GPU SWA/draft checkpoints.

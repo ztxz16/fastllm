@@ -39,6 +39,31 @@ static void ModelPolicy(DataType cacheType = FLOAT16) {
         if (accepted) {
             Check(model.kvMemConfig.enabled && !model.saveHistoryChat && model.tokensLimit == 16384,
                   "native QSA configuration did not reach Hybrid adapter");
+            const int oldTokens = GetMaxTokens();
+            model.maxBatch = 2;
+            SetMaxTokens(24576);
+            base.ConfigureKvMem(cfg);
+            Check(model.SupportsKvMemBatch() && model.maxBatch == 2 &&
+                  model.promptLimit == cfg.maxTokens && model.tokensLimit == 24576,
+                  "Qwen4 concurrent KVMem must distinguish per-request and shared limits");
+            // A smaller provisional configuration must not shrink the model's
+            // native context before the caller finishes configuring the pool.
+            KvMemConfig shorter = cfg;
+            shorter.maxTokens /= 2;
+            base.ConfigureKvMem(shorter);
+            base.ConfigureKvMem(cfg);
+            SetMaxTokens(cfg.maxTokens - 1);
+            bool tooSmall = false;
+            try { base.ConfigureKvMem(cfg); } catch (const std::invalid_argument &) { tooSmall = true; }
+            Check(tooSmall, "accepted a pool smaller than one max_tokens request");
+            SetMaxTokens(-1);
+            base.ConfigureKvMem(cfg);
+            Check(model.tokensLimit == 2 * cfg.maxTokens, "Qwen4 default KVMem pool size");
+            cfg.hostBytes = 1;
+            bool tooLittleHost = false;
+            try { base.ConfigureKvMem(cfg); } catch (const std::invalid_argument &) { tooLittleHost = true; }
+            Check(tooLittleHost, "accepted insufficient aggregate pinned host memory");
+            SetMaxTokens(oldTokens);
             model.kvMemLocked = true;
             cfg.enabled = false;
             bool rejected = false;
