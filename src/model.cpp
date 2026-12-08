@@ -4623,6 +4623,8 @@ namespace fastllm {
             allWeightNames.insert(weightName);
             model->weight.AddEmptyWeight(weightName, {1}, DataType::FLOAT32);
             readGGUFTasks[i].weight = &model->weight.weight[weightName];
+            // External draft and vision tensors can share this loader with the target.
+            readGGUFTasks[i].weight->isBasaltWeight = isBasalt && readGGUFTasks[i].fileName == fileName;
             readGGUFTaskDict[readGGUFTasks[i].name] = &readGGUFTasks[i];
             totalLoadBytes += ggml_nbytes(&readGGUFTasks[i].tensor);
         }
@@ -4780,6 +4782,22 @@ namespace fastllm {
 #endif
                 model->MoveSpecialWeightToCudaIfNeeded(rule.output, mergeData);
             }
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+            // The GGUF loader concatenates gate and up rows before their original Data objects
+            // are published. Carry both archive planes in the same order as the merged weight.
+            if (mergeData.isBasaltWeight && !basalt.denseI8.empty() && rule.type == "linearSwiglu" && rule.inputs.size() == 2 &&
+                mergeData.dataType == DATA_GGUF_FORMAT && mergeData.ggmlType == GGML_TYPE_Q6_K) {
+                auto projection = [&](const std::string &name) -> const BasaltI8Projection * {
+                    const auto task = readGGUFTaskDict.find(name);
+                    if (task == readGGUFTaskDict.end() || task->second->tensor.type != GGML_TYPE_Q6_K ||
+                        task->second->replaceType != GGUFWeightReplaceRule::GGUFWeightReplaceDirect) return nullptr;
+                    const auto found = basalt.denseI8.find(task->second->tensor.name);
+                    return found == basalt.denseI8.end() ? nullptr : &found->second;
+                };
+                const auto *gate = projection(rule.inputs[0]), *up = projection(rule.inputs[1]);
+                if (gate && up) RegisterBasaltI8Pair(mergeData, *gate, *up);
+            }
+#endif
             allFinishNames.insert(rule.output);
             model->OnWeightLoaded(rule.output, allFinishNames);
             for (const auto &input : rule.inputs) model->weight.weight.erase(input);
@@ -4921,6 +4939,18 @@ namespace fastllm {
                                 const auto scale = nvfp4Scales.find(task->tensor.name);
                                 WeightImportGGUFTensor(task->weight, &task->tensor, task->fileName, task->offset,
                                                        task->replaceType, scale == nvfp4Scales.end() ? 1.f : scale->second);
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+                                const bool denseQ6 = task->tensor.type == GGML_TYPE_Q6_K &&
+                                    task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect;
+                                const bool archiveHc = task->tensor.type == GGML_TYPE_Q8_0 &&
+                                    task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplacePlanarQ8;
+                                if (task->weight->isBasaltWeight && (denseQ6 || archiveHc) && !basalt.denseI8.empty()) {
+                                    auto it = basalt.denseI8.find(task->tensor.name);
+                                    if (it != basalt.denseI8.end() &&
+                                        task->weight->dims == std::vector<int>{it->second.out, it->second.in})
+                                        RegisterBasaltI8Projection(*task->weight, it->second);
+                                }
+#endif
                             }
                         } else if (externalMtpReadTaskDict.find(weightName) !=
                                    externalMtpReadTaskDict.end()) {
@@ -4972,6 +5002,7 @@ namespace fastllm {
                             merged.Resize(job.dims);
                             merged.name = job.merge->output;
                             merged.isModelWeight = true;
+                            merged.isBasaltWeight = isBasalt;
                             merged.isGGUFData = true;
                             merged.expansionSize = merged.Count(0);
                             merged.expansionBytes = job.bytes;
@@ -4985,6 +5016,7 @@ namespace fastllm {
                             AssertInFastLLM(inserted.inserted, "Duplicate exclusive GGUF merge output.");
                             for (const auto *input : job.inputs) {
                                 allFinishNames.insert(input->name);
+                                inserted.position->second.isBasaltWeight &= input->weight->isBasaltWeight;
                                 inserted.position->second.forceGGUFFp32Dequant |= input->weight->forceGGUFFp32Dequant;
                             }
                             finishMergedWeight(*job.merge, inserted.position->second);
@@ -5028,7 +5060,9 @@ namespace fastllm {
                                         continue;
                                     }
                                     int dim0Len = 0;
+                                    bool allBasalt = isBasalt;
                                     for (auto input : it.inputs) {
+                                        allBasalt = allBasalt && model->weight[input].isBasaltWeight;
                                         dim0Len += model->weight[input].dims[0];
                                     }
                                     if (model->weight[it.inputs[0]].dims.size() == 1) {
@@ -5045,6 +5079,7 @@ namespace fastllm {
                                         Data &mergeData = model->weight[mergeName];
                                         mergeData.name = mergeName;
                                         mergeData.isModelWeight = true;
+                                        mergeData.isBasaltWeight = allBasalt;
                                         for (const auto &input : it.inputs) {
                                             mergeData.isGGUFData = mergeData.isGGUFData ||
                                                 model->weight[input].isGGUFData ||
@@ -5075,6 +5110,7 @@ namespace fastllm {
                                         Data &mergeData = model->weight[mergeName];
                                         mergeData.name = mergeName;
                                         mergeData.isModelWeight = true;
+                                        mergeData.isBasaltWeight = allBasalt;
                                         for (const auto &input : it.inputs) {
                                             mergeData.isGGUFData = mergeData.isGGUFData ||
                                                 model->weight[input].isGGUFData ||

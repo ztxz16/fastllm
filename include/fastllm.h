@@ -633,6 +633,7 @@ namespace fastllm {
         int weightId;
         bool isRegistered = false;
 
+        bool isBasaltWeight = false; // Select archive-specific prefill defaults for this weight.
         bool isGGUFData = false; // gguf格式的数据
         void *ggmlTensor = nullptr;
         int ggmlType = -1;

@@ -1,8 +1,11 @@
 #include "fastllm-cuda-gguf-projections.h"
+#include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "fastllm-cuda-gguf-linear-add.h"
 #include "fastllm-gguf-mmvq-dispatch.cuh"
 
 #include <cuda_bf16.h>
+#include <mutex>
+#include <unordered_map>
 
 namespace fastllm_gguf_mmq {
 
@@ -342,7 +345,6 @@ static __global__ void q6_verify_direct(const char * __restrict__ weight, const 
     __shared__ int tiles[Warps][16 * MMQ_MMA_TILE_X_K_Q6_K];
     __shared__ float red[Warps][Fragment::ne][WARP_SIZE];
     const int lane = threadIdx.x, warp = threadIdx.z;
-    const int rowBase = blockIdx.y * 8;
     const int stride = blocks * sizeof(block_q6_K);
     weight += size_t(blockIdx.x) * 16 * stride;
     float sum[Fragment::ne] = {};
@@ -358,7 +360,7 @@ static __global__ void q6_verify_direct(const char * __restrict__ weight, const 
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
             float values[Fragment::ne];
-            const auto *q = reinterpret_cast<const int *>(input + (size_t(block) * 2 + h) * qRowStride + rowBase);
+            const auto *q = reinterpret_cast<const int *>(input + (size_t(block) * 2 + h) * qRowStride);
             vec_dot_q6_K_q8_1_mma<8, 16, 1, false>(tiles[warp], q, values, h * WARP_SIZE);
             #pragma unroll
             for (int j = 0; j < Fragment::ne; ++j) {
@@ -373,7 +375,7 @@ static __global__ void q6_verify_direct(const char * __restrict__ weight, const 
     __syncthreads();
     if constexpr (Warps == 4 && Fragment::ne == 4) {
         const int element = warp;
-        const int r = rowBase + Fragment::get_j(element);
+        const int r = Fragment::get_j(element);
         if (r < rows) {
             float tot = red[0][element][lane] + red[1][element][lane] +
                         red[2][element][lane] + red[3][element][lane];
@@ -384,7 +386,7 @@ static __global__ void q6_verify_direct(const char * __restrict__ weight, const 
         #pragma unroll
         for (int j = 0; j < Fragment::ne / Warps; ++j) {
             const int element = warp + j * Warps;
-            const int r = rowBase + Fragment::get_j(element);
+            const int r = Fragment::get_j(element);
             if (r < rows) {
                 float tot = red[0][element][lane];
                 #pragma unroll
@@ -402,6 +404,703 @@ static __global__ void q6_verify_direct(const char * __restrict__ weight, const 
 #endif
 }
 
+template <typename OutputType, int Warps, int RowTiles>
+static __global__ void q6_verify_direct_tiled(const char * __restrict__ weight, const block_q8_1_mmq * __restrict__ input,
+                                              OutputType * __restrict__ output, int blocks, int channels,
+                                              int rows, int qRowStride) {
+#if defined(INT8_MMA_AVAILABLE)
+    using Fragment = mma_int_C_I16J8;
+    __shared__ union {
+        int tiles[Warps][16 * MMQ_MMA_TILE_X_K_Q6_K];
+        float red[Warps][RowTiles][Fragment::ne][WARP_SIZE];
+    } smem;
+    const int lane = threadIdx.x, warp = threadIdx.z;
+    const int stride = blocks * sizeof(block_q6_K);
+    weight += size_t(blockIdx.x) * 16 * stride;
+    float sum[RowTiles][Fragment::ne];
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < Fragment::ne; ++j)
+            sum[rt][j] = 0.0f;
+    for (int block = warp; block < blocks; block += Warps) {
+        load_tiles_q6_K<16, 1, false>(weight, smem.tiles[warp], block, 15, stride);
+        __syncwarp();
+        float sc[Fragment::ne];
+        #pragma unroll
+        for (int j = 0; j < Fragment::ne; ++j) {
+            const int offset = Fragment::get_i(j) * MMQ_MMA_TILE_X_K_Q6_K + 2 * WARP_SIZE;
+            sc[j] = __int_as_float(smem.tiles[warp][offset]);
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                float values[Fragment::ne];
+                const auto *q = reinterpret_cast<const int *>(
+                    input + (size_t(block) * 2 + h) * qRowStride + rt * 8);
+                vec_dot_q6_K_q8_1_mma<8, 16, 1, false>(smem.tiles[warp], q, values, h * WARP_SIZE);
+                #pragma unroll
+                for (int j = 0; j < Fragment::ne; ++j) {
+                    sum[rt][j] = __fmaf_rn(values[j], sc[j], sum[rt][j]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt) {
+        #pragma unroll
+        for (int j = 0; j < Fragment::ne; ++j) {
+            smem.red[warp][rt][j][lane] = sum[rt][j];
+        }
+    }
+    __syncthreads();
+    if constexpr (Warps == 4 && Fragment::ne == 4) {
+        const int element = warp;
+        const int outCol = blockIdx.x * 16 + Fragment::get_i(element);
+        const int jOff = Fragment::get_j(element);
+        #pragma unroll
+        for (int rt = 0; rt < RowTiles; ++rt) {
+            const int r = rt * 8 + jOff;
+            if (r < rows) {
+                float tot = smem.red[0][rt][element][lane] + smem.red[1][rt][element][lane] +
+                            smem.red[2][rt][element][lane] + smem.red[3][rt][element][lane];
+                output[size_t(r) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < Fragment::ne / Warps; ++j) {
+            const int element = warp + j * Warps;
+            const int outCol = blockIdx.x * 16 + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = smem.red[0][rt][element][lane];
+                    #pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += smem.red[w][rt][element][lane];
+                    output[size_t(r) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <typename OutputType>
+static void launch_q6_verify_direct(const char *weight, const block_q8_1_mmq *input,
+                                    OutputType *output, int blocks, int channels,
+                                    int rows, int qRowStride, cudaStream_t stream) {
+    const int rowTiles = (rows + 7) / 8;
+    const int gridX = channels / 16;
+    if (rowTiles == 1) {
+        if (blocks > 2) {
+            q6_verify_direct<OutputType, 4><<<dim3(gridX, 1), dim3(32, 1, 4), 0, stream>>>(
+                weight, input, output, blocks, channels, rows, qRowStride);
+        } else {
+            q6_verify_direct<OutputType, 2><<<dim3(gridX, 1), dim3(32, 1, 2), 0, stream>>>(
+                weight, input, output, blocks, channels, rows, qRowStride);
+        }
+        return;
+    }
+    auto dispatch = [&](auto warpsTag, auto tilesTag) {
+        constexpr int W = decltype(warpsTag)::value;
+        constexpr int RT = decltype(tilesTag)::value;
+        q6_verify_direct_tiled<OutputType, W, RT><<<dim3(gridX, 1), dim3(32, 1, W), 0, stream>>>(
+            weight, input, output, blocks, channels, rows, qRowStride);
+    };
+    auto dispatchTiles = [&](auto warpsTag) {
+        if (rowTiles == 2) dispatch(warpsTag, std::integral_constant<int, 2>{});
+        else if (rowTiles == 3) dispatch(warpsTag, std::integral_constant<int, 3>{});
+        else dispatch(warpsTag, std::integral_constant<int, 4>{});
+    };
+    if (blocks > 2) dispatchTiles(std::integral_constant<int, 4>{});
+    else dispatchTiles(std::integral_constant<int, 2>{});
+}
+
+struct alignas(16) Q6PackedTile {
+    uint4 ql[4][32];
+    uint2 qh[4][32];
+    uint4 scales[16];
+    half  d[16];
+};
+static_assert(sizeof(Q6PackedTile) == 3360, "Q6PackedTile must match 16 * sizeof(block_q6_K)");
+
+static __device__ __forceinline__ uint8_t extract_q6_u6(const block_q6_K &b, int k) {
+    const int half128 = k >> 7;
+    const int rem128 = k & 127;
+    const int quad = rem128 >> 5;
+    const int l = rem128 & 31;
+    const uint8_t *ql = b.ql + half128 * 64;
+    const uint8_t *qh = b.qh + half128 * 32;
+    const uint8_t lo = (quad & 2) ? (ql[l + (quad & 1) * 32] >> 4)
+                                  : (ql[l + (quad & 1) * 32] & 0xFu);
+    const uint8_t hi = (qh[l] >> (quad * 2)) & 3u;
+    return uint8_t(lo | (hi << 4));
+}
+
+static __global__ void repack_q6_k_tiles_kernel(
+        const block_q6_K * __restrict__ src,
+        Q6PackedTile * __restrict__ outTiles,
+        int blocks) {
+    const int nTile = blockIdx.x;
+    const int blk = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
+    const int kWord = lane & 3;
+    const block_q6_K &b0 = src[size_t(nTile * 16 + row0) * blocks + blk];
+    const block_q6_K &b1 = src[size_t(nTile * 16 + row1) * blocks + blk];
+    Q6PackedTile *dst = outTiles + size_t(nTile) * blocks + blk;
+    for (int g = 0; g < 4; ++g) {
+        uint32_t qlw[4] = {0u, 0u, 0u, 0u};
+        uint32_t qh01 = 0u, qh23 = 0u;
+        for (int s = 0; s < 4; ++s) {
+            const int sb = g * 4 + s;
+            uint32_t w = 0u;
+            uint32_t qhp = 0u;
+            for (int byte = 0; byte < 4; ++byte) {
+                const int k = sb * 16 + kWord * 4 + byte;
+                const uint8_t u0 = extract_q6_u6(b0, k);
+                const uint8_t u1 = extract_q6_u6(b1, k);
+                const uint32_t qlByte = uint32_t(u0 & 0xFu) | (uint32_t(u1 & 0xFu) << 4);
+                const uint32_t qhNib = uint32_t((u0 >> 4) & 3u) | (uint32_t((u1 >> 4) & 3u) << 2);
+                w |= qlByte << (8 * byte);
+                qhp |= qhNib << (8 * byte);
+            }
+            qlw[s] = w;
+            if (s == 0) qh01 |= qhp;
+            else if (s == 1) qh01 |= (qhp << 4);
+            else if (s == 2) qh23 |= qhp;
+            else qh23 |= (qhp << 4);
+        }
+        dst->ql[g][lane] = make_uint4(qlw[0], qlw[1], qlw[2], qlw[3]);
+        dst->qh[g][lane] = make_uint2(qh01, qh23);
+    }
+    if (lane < 16) {
+        const block_q6_K &br = src[size_t(nTile * 16 + lane) * blocks + blk];
+        uint32_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
+        for (int i = 0; i < 4; ++i) {
+            s0 |= uint32_t(uint8_t(br.scales[0 + i])) << (8 * i);
+            s1 |= uint32_t(uint8_t(br.scales[4 + i])) << (8 * i);
+            s2 |= uint32_t(uint8_t(br.scales[8 + i])) << (8 * i);
+            s3 |= uint32_t(uint8_t(br.scales[12 + i])) << (8 * i);
+        }
+        dst->scales[lane] = make_uint4(s0, s1, s2, s3);
+        uint16_t dbits = 0;
+        memcpy(&dbits, &br.d, sizeof(dbits));
+        dst->d[lane] = __ushort_as_half(dbits);
+    }
+}
+
+__device__ __forceinline__ uint4 q6_ld_stream_u4(const uint4 *ptr) {
+    uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+#else
+    v = __ldg(ptr);
+#endif
+    return v;
+}
+__device__ __forceinline__ uint2 q6_ld_stream_u2(const uint2 *ptr) {
+    uint2 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+#else
+    v = __ldg(ptr);
+#endif
+    return v;
+}
+
+template <typename OutputType, int Warps, int RowTiles>
+static __global__ void __launch_bounds__(Warps * 32, (Warps <= 4 && RowTiles <= 3) ? 4 : 2)
+q6_packed_verify(const Q6PackedTile * __restrict__ tiles,
+                 const block_q8_1_mmq * __restrict__ input,
+                 OutputType * __restrict__ output,
+                 int blocks, int channels, int rows, int qRowStride) {
+#if defined(INT8_MMA_AVAILABLE)
+    using Fragment = mma_int_C_I16J8;
+    __shared__ float red[Warps][RowTiles][Fragment::ne][WARP_SIZE];
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.z;
+    const int rowBase = blockIdx.y * (RowTiles * 8);
+    if (rowBase >= rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
+    const int kWord = lane & 3;
+    const int jEven = kWord * 2;
+    const Q6PackedTile *baseTile = tiles + size_t(blockIdx.x) * blocks;
+
+    float sum[RowTiles][4];
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            sum[rt][j] = 0.0f;
+
+    for (int block = warp; block < blocks; block += Warps) {
+        const Q6PackedTile *tile = baseTile + block;
+        const uint4 sc0 = __ldg(&tile->scales[row0]);
+        const uint4 sc1 = __ldg(&tile->scales[row1]);
+        const float d0 = __half2float(__ldg(&tile->d[row0]));
+        const float d1 = __half2float(__ldg(&tile->d[row1]));
+
+        float tmp[RowTiles][4];
+        #pragma unroll
+        for (int rt = 0; rt < RowTiles; ++rt)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                tmp[rt][j] = 0.0f;
+
+        uint4 qlCur = q6_ld_stream_u4(&tile->ql[0][lane]);
+        uint2 qhCur = q6_ld_stream_u2(&tile->qh[0][lane]);
+
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            uint4 qlNext;
+            uint2 qhNext;
+            if (g + 1 < 4) {
+                qlNext = q6_ld_stream_u4(&tile->ql[g + 1][lane]);
+                qhNext = q6_ld_stream_u2(&tile->qh[g + 1][lane]);
+            }
+            const int h = g >> 1;
+            const int q8Base = (g & 1) * 2;
+            const uint32_t sc0g = (g == 0) ? sc0.x : (g == 1) ? sc0.y : (g == 2) ? sc0.z : sc0.w;
+            const uint32_t sc1g = (g == 0) ? sc1.x : (g == 1) ? sc1.y : (g == 2) ? sc1.z : sc1.w;
+            const int s0_0 = int(int8_t(sc0g & 0xFFu));
+            const int s0_1 = int(int8_t((sc0g >> 8) & 0xFFu));
+            const int s0_2 = int(int8_t((sc0g >> 16) & 0xFFu));
+            const int s0_3 = int(int8_t((sc0g >> 24) & 0xFFu));
+            const int s1_0 = int(int8_t(sc1g & 0xFFu));
+            const int s1_1 = int(int8_t((sc1g >> 8) & 0xFFu));
+            const int s1_2 = int(int8_t((sc1g >> 16) & 0xFFu));
+            const int s1_3 = int(int8_t((sc1g >> 24) & 0xFFu));
+
+            // Pair 0: q8 = q8Base + 0 (sub-blocks 4*g+0, 4*g+1)
+            mma_int_A_I16K4 A0, A1;
+            A0.x[0] = __vsubss4((qlCur.x & 0x0F0F0F0Fu) | ((qhCur.x << 4) & 0x30303030u), 0x20202020u);
+            A0.x[1] = __vsubss4(((qlCur.x >> 4) & 0x0F0F0F0Fu) | ((qhCur.x << 2) & 0x30303030u), 0x20202020u);
+            A1.x[0] = __vsubss4((qlCur.y & 0x0F0F0F0Fu) | (qhCur.x & 0x30303030u), 0x20202020u);
+            A1.x[1] = __vsubss4(((qlCur.y >> 4) & 0x0F0F0F0Fu) | ((qhCur.x >> 2) & 0x30303030u), 0x20202020u);
+
+            const block_q8_1_mmq *yBase = input + (size_t(block) * 2 + h) * qRowStride + rowBase;
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                mma_int_B_J8K4 B0, B1;
+                B0.x[0] = __ldg(yQs + q8Base * 8 + 0 + kWord);
+                B1.x[0] = __ldg(yQs + q8Base * 8 + 4 + kWord);
+                const float dB0 = __ldg(&yBlk[jEven + 0].d4[q8Base]);
+                const float dB1 = __ldg(&yBlk[jEven + 1].d4[q8Base]);
+                mma_int_C_I16J8 C0, C1;
+                C0.mma_K4(A0, B0);
+                C1.mma_K4(A1, B1);
+                tmp[rt][0] += float(C0.x[0] * s0_0 + C1.x[0] * s0_1) * dB0;
+                tmp[rt][1] += float(C0.x[1] * s0_0 + C1.x[1] * s0_1) * dB1;
+                tmp[rt][2] += float(C0.x[2] * s1_0 + C1.x[2] * s1_1) * dB0;
+                tmp[rt][3] += float(C0.x[3] * s1_0 + C1.x[3] * s1_1) * dB1;
+            }
+
+            // Pair 1: q8 = q8Base + 1 (sub-blocks 4*g+2, 4*g+3)
+            A0.x[0] = __vsubss4((qlCur.z & 0x0F0F0F0Fu) | ((qhCur.y << 4) & 0x30303030u), 0x20202020u);
+            A0.x[1] = __vsubss4(((qlCur.z >> 4) & 0x0F0F0F0Fu) | ((qhCur.y << 2) & 0x30303030u), 0x20202020u);
+            A1.x[0] = __vsubss4((qlCur.w & 0x0F0F0F0Fu) | (qhCur.y & 0x30303030u), 0x20202020u);
+            A1.x[1] = __vsubss4(((qlCur.w >> 4) & 0x0F0F0F0Fu) | ((qhCur.y >> 2) & 0x30303030u), 0x20202020u);
+
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                mma_int_B_J8K4 B0, B1;
+                B0.x[0] = __ldg(yQs + (q8Base + 1) * 8 + 0 + kWord);
+                B1.x[0] = __ldg(yQs + (q8Base + 1) * 8 + 4 + kWord);
+                const float dB0 = __ldg(&yBlk[jEven + 0].d4[q8Base + 1]);
+                const float dB1 = __ldg(&yBlk[jEven + 1].d4[q8Base + 1]);
+                mma_int_C_I16J8 C0, C1;
+                C0.mma_K4(A0, B0);
+                C1.mma_K4(A1, B1);
+                tmp[rt][0] += float(C0.x[0] * s0_2 + C1.x[0] * s0_3) * dB0;
+                tmp[rt][1] += float(C0.x[1] * s0_2 + C1.x[1] * s0_3) * dB1;
+                tmp[rt][2] += float(C0.x[2] * s1_2 + C1.x[2] * s1_3) * dB0;
+                tmp[rt][3] += float(C0.x[3] * s1_2 + C1.x[3] * s1_3) * dB1;
+            }
+            if (g + 1 < 4) {
+                qlCur = qlNext;
+                qhCur = qhNext;
+            }
+        }
+
+        #pragma unroll
+        for (int rt = 0; rt < RowTiles; ++rt) {
+            sum[rt][0] = __fmaf_rn(tmp[rt][0], d0, sum[rt][0]);
+            sum[rt][1] = __fmaf_rn(tmp[rt][1], d0, sum[rt][1]);
+            sum[rt][2] = __fmaf_rn(tmp[rt][2], d1, sum[rt][2]);
+            sum[rt][3] = __fmaf_rn(tmp[rt][3], d1, sum[rt][3]);
+        }
+    }
+
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            red[warp][rt][j][lane] = sum[rt][j];
+    __syncthreads();
+
+    if constexpr (Warps >= 4) {
+        if (warp < 4) {
+            const int element = warp;
+            const int outCol = blockIdx.x * 16 + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rowBase + rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+                    #pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[size_t(r) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4 / Warps; ++j) {
+            const int element = warp + j * Warps;
+            const int outCol = blockIdx.x * 16 + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rowBase + rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+                    #pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[size_t(r) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <typename OutputType>
+struct Q6PackedMulti3Spec {
+    const Q6PackedTile *tiles[3];
+    OutputType *outputs[3];
+    int channels[3];
+    int tileOff[4];
+};
+
+template <typename OutputType, int Warps, int RowTiles>
+static __global__ void __launch_bounds__(Warps * 32, (Warps <= 4 && RowTiles <= 3) ? 4 : 2)
+q6_packed_verify_multi3(Q6PackedMulti3Spec<OutputType> spec,
+                        const block_q8_1_mmq * __restrict__ input,
+                        int blocks, int rows, int qRowStride) {
+#if defined(INT8_MMA_AVAILABLE)
+    using Fragment = mma_int_C_I16J8;
+    __shared__ float red[Warps][RowTiles][Fragment::ne][WARP_SIZE];
+    const int tileId = blockIdx.x;
+    const int rowBase = blockIdx.y * (RowTiles * 8);
+    if (tileId >= spec.tileOff[3] || rowBase >= rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
+    const int mIdx = (tileId < spec.tileOff[1]) ? 0 : ((tileId < spec.tileOff[2]) ? 1 : 2);
+    const int localTile = tileId - spec.tileOff[mIdx];
+    const Q6PackedTile *baseTile = spec.tiles[mIdx] + size_t(localTile) * blocks;
+    OutputType *output = spec.outputs[mIdx];
+    const int channels = spec.channels[mIdx];
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.z;
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
+    const int kWord = lane & 3;
+    const int jEven = kWord * 2;
+
+    float sum[RowTiles][4];
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            sum[rt][j] = 0.0f;
+
+    for (int block = warp; block < blocks; block += Warps) {
+        const Q6PackedTile *tile = baseTile + block;
+        const uint4 sc0 = __ldg(&tile->scales[row0]);
+        const uint4 sc1 = __ldg(&tile->scales[row1]);
+        const float d0 = __half2float(__ldg(&tile->d[row0]));
+        const float d1 = __half2float(__ldg(&tile->d[row1]));
+
+        float tmp[RowTiles][4];
+        #pragma unroll
+        for (int rt = 0; rt < RowTiles; ++rt)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                tmp[rt][j] = 0.0f;
+
+        uint4 qlCur = q6_ld_stream_u4(&tile->ql[0][lane]);
+        uint2 qhCur = q6_ld_stream_u2(&tile->qh[0][lane]);
+
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            uint4 qlNext;
+            uint2 qhNext;
+            if (g + 1 < 4) {
+                qlNext = q6_ld_stream_u4(&tile->ql[g + 1][lane]);
+                qhNext = q6_ld_stream_u2(&tile->qh[g + 1][lane]);
+            }
+            const int h = g >> 1;
+            const int q8Base = (g & 1) * 2;
+            const uint32_t sc0g = (g == 0) ? sc0.x : (g == 1) ? sc0.y : (g == 2) ? sc0.z : sc0.w;
+            const uint32_t sc1g = (g == 0) ? sc1.x : (g == 1) ? sc1.y : (g == 2) ? sc1.z : sc1.w;
+            const int s0_0 = int(int8_t(sc0g & 0xFFu));
+            const int s0_1 = int(int8_t((sc0g >> 8) & 0xFFu));
+            const int s0_2 = int(int8_t((sc0g >> 16) & 0xFFu));
+            const int s0_3 = int(int8_t((sc0g >> 24) & 0xFFu));
+            const int s1_0 = int(int8_t(sc1g & 0xFFu));
+            const int s1_1 = int(int8_t((sc1g >> 8) & 0xFFu));
+            const int s1_2 = int(int8_t((sc1g >> 16) & 0xFFu));
+            const int s1_3 = int(int8_t((sc1g >> 24) & 0xFFu));
+
+            mma_int_A_I16K4 A0, A1;
+            A0.x[0] = __vsubss4((qlCur.x & 0x0F0F0F0Fu) | ((qhCur.x << 4) & 0x30303030u), 0x20202020u);
+            A0.x[1] = __vsubss4(((qlCur.x >> 4) & 0x0F0F0F0Fu) | ((qhCur.x << 2) & 0x30303030u), 0x20202020u);
+            A1.x[0] = __vsubss4((qlCur.y & 0x0F0F0F0Fu) | (qhCur.x & 0x30303030u), 0x20202020u);
+            A1.x[1] = __vsubss4(((qlCur.y >> 4) & 0x0F0F0F0Fu) | ((qhCur.x >> 2) & 0x30303030u), 0x20202020u);
+
+            const block_q8_1_mmq *yBase = input + (size_t(block) * 2 + h) * qRowStride + rowBase;
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                mma_int_B_J8K4 B0, B1;
+                B0.x[0] = __ldg(yQs + q8Base * 8 + 0 + kWord);
+                B1.x[0] = __ldg(yQs + q8Base * 8 + 4 + kWord);
+                const float dB0 = __ldg(&yBlk[jEven + 0].d4[q8Base]);
+                const float dB1 = __ldg(&yBlk[jEven + 1].d4[q8Base]);
+                mma_int_C_I16J8 C0, C1;
+                C0.mma_K4(A0, B0);
+                C1.mma_K4(A1, B1);
+                tmp[rt][0] += float(C0.x[0] * s0_0 + C1.x[0] * s0_1) * dB0;
+                tmp[rt][1] += float(C0.x[1] * s0_0 + C1.x[1] * s0_1) * dB1;
+                tmp[rt][2] += float(C0.x[2] * s1_0 + C1.x[2] * s1_1) * dB0;
+                tmp[rt][3] += float(C0.x[3] * s1_0 + C1.x[3] * s1_1) * dB1;
+            }
+
+            A0.x[0] = __vsubss4((qlCur.z & 0x0F0F0F0Fu) | ((qhCur.y << 4) & 0x30303030u), 0x20202020u);
+            A0.x[1] = __vsubss4(((qlCur.z >> 4) & 0x0F0F0F0Fu) | ((qhCur.y << 2) & 0x30303030u), 0x20202020u);
+            A1.x[0] = __vsubss4((qlCur.w & 0x0F0F0F0Fu) | (qhCur.y & 0x30303030u), 0x20202020u);
+            A1.x[1] = __vsubss4(((qlCur.w >> 4) & 0x0F0F0F0Fu) | ((qhCur.y >> 2) & 0x30303030u), 0x20202020u);
+
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                mma_int_B_J8K4 B0, B1;
+                B0.x[0] = __ldg(yQs + (q8Base + 1) * 8 + 0 + kWord);
+                B1.x[0] = __ldg(yQs + (q8Base + 1) * 8 + 4 + kWord);
+                const float dB0 = __ldg(&yBlk[jEven + 0].d4[q8Base + 1]);
+                const float dB1 = __ldg(&yBlk[jEven + 1].d4[q8Base + 1]);
+                mma_int_C_I16J8 C0, C1;
+                C0.mma_K4(A0, B0);
+                C1.mma_K4(A1, B1);
+                tmp[rt][0] += float(C0.x[0] * s0_2 + C1.x[0] * s0_3) * dB0;
+                tmp[rt][1] += float(C0.x[1] * s0_2 + C1.x[1] * s0_3) * dB1;
+                tmp[rt][2] += float(C0.x[2] * s1_2 + C1.x[2] * s1_3) * dB0;
+                tmp[rt][3] += float(C0.x[3] * s1_2 + C1.x[3] * s1_3) * dB1;
+            }
+            if (g + 1 < 4) {
+                qlCur = qlNext;
+                qhCur = qhNext;
+            }
+        }
+
+        #pragma unroll
+        for (int rt = 0; rt < RowTiles; ++rt) {
+            sum[rt][0] = __fmaf_rn(tmp[rt][0], d0, sum[rt][0]);
+            sum[rt][1] = __fmaf_rn(tmp[rt][1], d0, sum[rt][1]);
+            sum[rt][2] = __fmaf_rn(tmp[rt][2], d1, sum[rt][2]);
+            sum[rt][3] = __fmaf_rn(tmp[rt][3], d1, sum[rt][3]);
+        }
+    }
+
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            red[warp][rt][j][lane] = sum[rt][j];
+    __syncthreads();
+
+    if constexpr (Warps >= 4) {
+        if (warp < 4) {
+            const int element = warp;
+            const int outCol = localTile * 16 + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rowBase + rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+                    #pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[size_t(r) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+struct Q6PackedKey {
+    int device;
+    const void *src;
+    int channels;
+    int cols;
+    bool operator==(const Q6PackedKey &o) const {
+        return device == o.device && src == o.src && channels == o.channels && cols == o.cols;
+    }
+};
+struct Q6PackedKeyHash {
+    size_t operator()(const Q6PackedKey &k) const {
+        size_t h = std::hash<const void *>{}(k.src);
+        h ^= size_t(k.device) * 0x9e3779b97f4a7c15ULL;
+        h ^= (size_t(k.channels) << 16) ^ size_t(k.cols);
+        return h;
+    }
+};
+static std::mutex gQ6PackedMu;
+static std::unordered_map<Q6PackedKey, Q6PackedTile *, Q6PackedKeyHash> gQ6PackedCache;
+static thread_local bool gNextQ6RepackAllowed = false;
+
+static const Q6PackedTile *GetOrRepackQ6KWeight(int device, const void *src, int channels, int cols,
+                                                 bool allowRepack) {
+    if (!allowRepack || !src || channels < 512 || cols < 512 || (channels % 16) != 0 || (cols % 256) != 0)
+        return nullptr;
+    const Q6PackedKey key{device, src, channels, cols};
+    {
+        std::lock_guard<std::mutex> lock(gQ6PackedMu);
+        auto it = gQ6PackedCache.find(key);
+        if (it != gQ6PackedCache.end()) return it->second;
+    }
+    if (FastllmCudaGraphIsCapturing()) return nullptr;
+    const int blocks = cols / 256;
+    const size_t nTiles = size_t(channels / 16) * blocks;
+    const size_t bytes = nTiles * sizeof(Q6PackedTile);
+    size_t freeMem = 0, totalMem = 0;
+    if (cudaMemGetInfo(&freeMem, &totalMem) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    if (freeMem < bytes + (384ULL << 20)) {
+        FastllmCudaClearBigBuffer();
+        if (cudaMemGetInfo(&freeMem, &totalMem) != cudaSuccess || freeMem < bytes + (384ULL << 20)) {
+            cudaGetLastError();
+            return nullptr;
+        }
+    }
+    Q6PackedTile *buf = nullptr;
+    if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    repack_q6_k_tiles_kernel<<<dim3(channels / 16, blocks), 32, 0, cudaStreamPerThread>>>(
+        static_cast<const block_q6_K *>(src), buf, blocks);
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFree(buf);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(gQ6PackedMu);
+    auto [it, inserted] = gQ6PackedCache.emplace(key, buf);
+    if (!inserted) cudaFree(buf);
+    return it->second;
+}
+
+template <typename OutputType>
+static void launch_q6_packed_verify(const Q6PackedTile *packed, const block_q8_1_mmq *input,
+                                    OutputType *output, int blocks, int channels,
+                                    int rows, int qRowStride, cudaStream_t stream) {
+    const int rowTiles = (rows + 7) / 8;
+    const int gridX = channels / 16;
+    const int gridY = (rows > 32) ? ((rows + 31) / 32) : 1;
+    auto dispatch = [&](auto warpsTag, auto tilesTag) {
+        constexpr int W = decltype(warpsTag)::value;
+        constexpr int RT = decltype(tilesTag)::value;
+        q6_packed_verify<OutputType, W, RT><<<dim3(gridX, gridY), dim3(32, 1, W), 0, stream>>>(
+            packed, input, output, blocks, channels, rows, qRowStride);
+    };
+    auto dispatchTiles = [&](auto warpsTag) {
+        if (rowTiles == 1) dispatch(warpsTag, std::integral_constant<int, 1>{});
+        else if (rowTiles == 2) dispatch(warpsTag, std::integral_constant<int, 2>{});
+        else if (rowTiles == 3) dispatch(warpsTag, std::integral_constant<int, 3>{});
+        else dispatch(warpsTag, std::integral_constant<int, 4>{});
+    };
+    if ((gridX == 128 || gridX == 32) && blocks >= 8) {
+        dispatchTiles(std::integral_constant<int, 8>{});
+    } else if (blocks > 2) {
+        dispatchTiles(std::integral_constant<int, 4>{});
+    } else {
+        dispatchTiles(std::integral_constant<int, 2>{});
+    }
+}
+
+template <typename OutputType>
+static void launch_q6_packed_verify_multi3(const Q6PackedTile *const packed[3],
+                                           const block_q8_1_mmq *input,
+                                           OutputType *const outputs[3],
+                                           const int widths[3], int blocks,
+                                           int rows, int qRowStride, cudaStream_t stream) {
+    Q6PackedMulti3Spec<OutputType> spec{};
+    spec.tileOff[0] = 0;
+    for (int i = 0; i < 3; ++i) {
+        spec.tiles[i] = packed[i];
+        spec.outputs[i] = outputs[i];
+        spec.channels[i] = widths[i];
+        spec.tileOff[i + 1] = spec.tileOff[i] + widths[i] / 16;
+    }
+    const int rowTiles = (rows + 7) / 8;
+    const int gridX = spec.tileOff[3];
+    const int gridY = (rows > 32) ? ((rows + 31) / 32) : 1;
+    auto dispatch = [&](auto tilesTag) {
+        constexpr int RT = decltype(tilesTag)::value;
+        q6_packed_verify_multi3<OutputType, 4, RT><<<dim3(gridX, gridY), dim3(32, 1, 4), 0, stream>>>(
+            spec, input, blocks, rows, qRowStride);
+    };
+    if (rowTiles == 1) dispatch(std::integral_constant<int, 1>{});
+    else if (rowTiles == 2) dispatch(std::integral_constant<int, 2>{});
+    else if (rowTiles == 3) dispatch(std::integral_constant<int, 3>{});
+    else dispatch(std::integral_constant<int, 4>{});
+}
+
 static bool q6_verify_direct_supported(int device) {
     static thread_local int cachedDev = -1;
     static thread_local bool cachedOk = false;
@@ -416,14 +1115,15 @@ static bool q6_verify_direct_supported(int device) {
 }
 
 static bool q6_verify_rows(int rows) {
-    return rows >= 4 && rows <= 16 && (rows < 8 || rows % 8 == 0);
+    return rows >= 4 && rows <= 32;
 }
 
 template <bool MatchQ8Projection = false, typename InputType, typename OutputType>
 static bool matmul_shared(
         const InputType *input, const void *const *weights, OutputType *const *outputs,
         const ggml_type *types, const int *widths, int jobs,
-        int rows, int cols, cudaStream_t stream, float *q8ProjectionNorms = nullptr) {
+        int rows, int cols, cudaStream_t stream, float *q8ProjectionNorms = nullptr,
+        const FastllmCudaGGUFProjectionHooks *hooks = nullptr) {
     if (jobs <= 0 || rows <= 0 || cols <= 0) return false;
     // Exact batches use MMVQ's single-token reduction order.
     if (rows <= kMaxMmvqRows && rows < fastllm::FastllmCudaGetLinearExactBatchThreshold()) {
@@ -472,12 +1172,17 @@ static bool matmul_shared(
     // the packed activation payload. ggml reserves one maximum-size tile as a
     // guard region for the same reason. Its values need not be initialized:
     // they belong only to output rows masked by the checked write-back path.
-    bool allQ6Direct = (!MatchQ8Projection && cc >= 1200 && q6_verify_rows(chunk_rows) && cols >= 256 && (cols % 256) == 0 &&
-        q6_verify_direct_supported(device));
+    const bool q6RowsPackedWide = (chunk_rows > 32 && chunk_rows <= 64 && chunk_rows == rows && gNextQ6RepackAllowed);
+    bool allQ6Direct = (!MatchQ8Projection && cc >= 1200 && (q6_verify_rows(chunk_rows) || q6RowsPackedWide) &&
+        cols >= 256 && (cols % 256) == 0 && q6_verify_direct_supported(device));
     for (int j = 0; j < jobs && allQ6Direct; ++j) {
         if (types[j] != GGML_TYPE_Q6_K || widths[j] <= 0 || (widths[j] % 16) != 0) allQ6Direct = false;
+        if (allQ6Direct && q6RowsPackedWide &&
+            !GetOrRepackQ6KWeight(device, weights[j], widths[j], cols, gNextQ6RepackAllowed)) {
+            allQ6Direct = false;
+        }
     }
-    const int qRowStrideChunk = (allQ6Direct && chunk_rows < 8) ? 8 : chunk_rows;
+    const int qRowStrideChunk = allQ6Direct ? ((chunk_rows + 7) / 8) * 8 : chunk_rows;
     const size_t quantized_payload_count =
         static_cast<size_t>(qRowStrideChunk) * padded_cols / (4 * QK8_1);
     const size_t quantized_count = quantized_payload_count + quantized_guard_count;
@@ -512,6 +1217,42 @@ static bool matmul_shared(
         return mmq_get_q8_1_ds_layout(types[a]) == mmq_get_q8_1_ds_layout(types[b]) &&
             smallQ5[a] == smallQ5[b];
     };
+    const bool hasHooks = hooks && (hooks->preparing || hooks->prepared || hooks->projected);
+    if (allQ6Direct && chunk_rows == rows) {
+        const int blocks = cols / 256;
+        if (hasHooks && hooks->preparing) hooks->preparing();
+        launch_quantize<MatchQ8Projection>(types[0], input, quantized, rows, cols, padded_cols,
+            stream, smallQ5[0], qRowStrideChunk);
+        if (hasHooks && hooks->prepared) hooks->prepared();
+        if (!hasHooks && jobs == 3 && blocks > 2) {
+            const Q6PackedTile *packed3[3] = {
+                GetOrRepackQ6KWeight(device, weights[0], widths[0], cols, gNextQ6RepackAllowed),
+                GetOrRepackQ6KWeight(device, weights[1], widths[1], cols, gNextQ6RepackAllowed),
+                GetOrRepackQ6KWeight(device, weights[2], widths[2], cols, gNextQ6RepackAllowed),
+            };
+            if (packed3[0] && packed3[1] && packed3[2]) {
+                launch_q6_packed_verify_multi3(packed3, quantized, outputs, widths, blocks,
+                    rows, qRowStrideChunk, stream);
+                FastllmCudaFree(quantized);
+                return true;
+            }
+        }
+        for (int j = 0; j < jobs; ++j) {
+            const Q6PackedTile *packed = GetOrRepackQ6KWeight(
+                device, weights[j], widths[j], cols, gNextQ6RepackAllowed);
+            if (packed) {
+                launch_q6_packed_verify(packed, quantized, outputs[j], blocks, widths[j],
+                    rows, qRowStrideChunk, stream);
+            } else {
+                launch_q6_verify_direct(static_cast<const char *>(weights[j]), quantized,
+                    outputs[j], blocks, widths[j], rows, qRowStrideChunk, stream);
+            }
+            if (hasHooks && hooks->projected) hooks->projected(j);
+        }
+        FastllmCudaFree(quantized);
+        return true;
+    }
+
     for (int offset = 0; offset < rows; offset += chunk_rows) {
         const int count = std::min(chunk_rows, rows - offset);
         args.ne11 = count; args.stride11 = count;
@@ -519,7 +1260,7 @@ static bool matmul_shared(
             bool already = false;
             for (int j = 0; j < first; ++j) already |= sameQuantizer(first, j);
             if (already) continue;
-            const int qStride = (allQ6Direct && count < 8) ? 8 : count;
+            const int qStride = allQ6Direct ? ((count + 7) / 8) * 8 : count;
             launch_quantize<MatchQ8Projection>(types[first], input + size_t(offset) * cols,
                 quantized, count, cols, padded_cols, stream, smallQ5[first], qStride);
             for (int j = first; j < jobs; ++j) if (sameQuantizer(first, j)) {
@@ -527,21 +1268,8 @@ static bool matmul_shared(
                     q6_verify_rows(count) && (qStride % 8) == 0 &&
                     cols >= 256 && (cols % 256) == 0 && widths[j] > 0 && (widths[j] % 16) == 0 &&
                     q6_verify_direct_supported(device)) {
-                    const int blocks = cols / 256;
-                    const int nTilesY = (count + 7) / 8;
-                    if (blocks > 2) {
-                        q6_verify_direct<OutputType, 4><<<dim3(widths[j] / 16, nTilesY), dim3(32, 1, 4), 0, stream>>>(
-                            static_cast<const char *>(weights[j]),
-                            static_cast<const block_q8_1_mmq *>(quantized),
-                            outputs[j] + size_t(offset) * widths[j],
-                            blocks, widths[j], count, qStride);
-                    } else {
-                        q6_verify_direct<OutputType, 2><<<dim3(widths[j] / 16, nTilesY), dim3(32, 1, 2), 0, stream>>>(
-                            static_cast<const char *>(weights[j]),
-                            static_cast<const block_q8_1_mmq *>(quantized),
-                            outputs[j] + size_t(offset) * widths[j],
-                            blocks, widths[j], count, qStride);
-                    }
+                    launch_q6_verify_direct(static_cast<const char *>(weights[j]), quantized,
+                        outputs[j] + size_t(offset) * widths[j], cols / 256, widths[j], count, qStride, stream);
                 } else {
                     args.x = static_cast<const char *>(weights[j]);
                     args.ne01 = args.ne0 = widths[j];
@@ -558,6 +1286,11 @@ static bool matmul_shared(
                 }
             }
         }
+    }
+    if (hasHooks) {
+        if (hooks->preparing) hooks->preparing();
+        if (hooks->prepared) hooks->prepared();
+        if (hooks->projected) for (int j = 0; j < jobs; ++j) hooks->projected(j);
     }
 
     if (float_output) FastllmCudaFree(float_output);
@@ -794,26 +1527,72 @@ bool FastllmCudaHalfGgufGateUpSiluMulMMVQ(
 
 // Share activation quantization between compatible MMQ layouts. Mixed GGUF
 // formats remain separate projection jobs and share only identical quantizers.
-bool FastllmCudaGGUFMMQShared(const fastllm::Data &input,
-        fastllm::Data *const *weights, fastllm::Data *const *outputs, int count) {
+// The source storage may be returned to the CUDA allocator when a model is
+// unloaded or moved. Forget every derived view before that address is reused.
+void FastllmCudaReleasePackedQ6KWeight(const void *source) {
+    using namespace fastllm_gguf_mmq;
+    std::vector<std::pair<int, Q6PackedTile *>> retired;
+    {
+        std::lock_guard<std::mutex> lock(gQ6PackedMu);
+        for (auto it = gQ6PackedCache.begin(); it != gQ6PackedCache.end();) {
+            if (it->first.src != source) {
+                ++it;
+                continue;
+            }
+            retired.emplace_back(it->first.device, it->second);
+            it = gQ6PackedCache.erase(it);
+        }
+    }
+    if (!retired.empty()) {
+        fastllm::CudaDeviceScope scope;
+        for (const auto &entry : retired) {
+            FastllmCudaSetDevice(entry.first);
+            cudaFree(entry.second);
+        }
+    }
+}
+
+void FastllmCudaSetNextQ6KRepackAllowed(bool allowed) {
+    fastllm_gguf_mmq::gNextQ6RepackAllowed = allowed;
+}
+
+static bool FastllmCudaGGUFMMQSharedImpl(const fastllm::Data &input,
+        fastllm::Data *const *weights, fastllm::Data *const *outputs, int count,
+        const FastllmCudaGGUFProjectionHooks *hooks) {
     if (count < 2 || !weights || !outputs) return false;
     std::vector<const void *> w(count);
     std::vector<ggml_type> types(count);
     std::vector<int> widths(count);
+    bool allModelWeights = true;
     for (int i = 0; i < count; ++i) {
         if (weights[i]->forceGGUFFp32Dequant) return false;
+        allModelWeights &= (weights[i]->isModelWeight && !weights[i]->isFake && !weights[i]->cudaDataBorrowed);
         w[i] = weights[i]->cudaData; types[i] = static_cast<ggml_type>(weights[i]->ggmlType);
         widths[i] = weights[i]->dims[0];
     }
     const int cols = input.dims.back(), rows = input.Count(0) / cols;
+    const bool prevAllow = fastllm_gguf_mmq::gNextQ6RepackAllowed;
+    fastllm_gguf_mmq::gNextQ6RepackAllowed = allModelWeights;
+    struct RestoreGuard { bool &slot; bool prev; ~RestoreGuard() { slot = prev; } } guard{fastllm_gguf_mmq::gNextQ6RepackAllowed, prevAllow};
     auto launch = [&](auto *x) {
         using T = std::remove_pointer_t<decltype(x)>;
         std::vector<T *> y(count);
         for (int i = 0; i < count; ++i) y[i] = static_cast<T *>(outputs[i]->cudaData);
         return fastllm_gguf_mmq::matmul_shared(x, w.data(), y.data(), types.data(), widths.data(),
-            count, rows, cols, cudaStreamPerThread);
+            count, rows, cols, cudaStreamPerThread, nullptr, hooks);
     };
     if (input.dataType == fastllm::BFLOAT16) return launch(static_cast<__nv_bfloat16 *>(input.cudaData));
     if (input.dataType == fastllm::FLOAT16) return launch(static_cast<half *>(input.cudaData));
     return false;
+}
+
+bool FastllmCudaGGUFMMQShared(const fastllm::Data &input,
+        fastllm::Data *const *weights, fastllm::Data *const *outputs, int count) {
+    return FastllmCudaGGUFMMQSharedImpl(input, weights, outputs, count, nullptr);
+}
+
+bool FastllmCudaGGUFMMQShared(const fastllm::Data &input,
+        fastllm::Data *const *weights, fastllm::Data *const *outputs, int count,
+        const FastllmCudaGGUFProjectionHooks &hooks) {
+    return FastllmCudaGGUFMMQSharedImpl(input, weights, outputs, count, &hooks);
 }

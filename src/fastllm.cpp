@@ -66,6 +66,7 @@ namespace py = pybind11;
 #include <mutex>
 
 #include "gguf.h"
+#include "basalt-i8.h"
 
 namespace fastllm {
 #ifdef USE_NUMAS
@@ -1203,6 +1204,7 @@ namespace fastllm {
         this->cudaNativeNvfp4Layout = false;
         this->dataType = ori.dataType;
         this->kvCacheFp8Indexer = ori.kvCacheFp8Indexer;
+        this->isBasaltWeight = ori.isBasaltWeight;
         this->isGGUFData = ori.isGGUFData || ori.dataType == DataType::DATA_GGUF_FORMAT;
         this->ggmlType = ori.ggmlType;
         this->IsRepacked = ori.IsRepacked;
@@ -1292,6 +1294,7 @@ namespace fastllm {
         if (ori.dataType == DataType::EXL3) { blockK = ori.blockK; blockM = ori.blockM; }
         bool needRebuildGGUFTensor = ori.dataType == DataType::DATA_GGUF_FORMAT &&
                                      (this->ggmlTensor == nullptr || this->ggmlType != ori.ggmlType);
+        this->isBasaltWeight = ori.isBasaltWeight;
         this->isGGUFData = ori.isGGUFData || ori.dataType == DataType::DATA_GGUF_FORMAT;
         this->ggmlType = ori.ggmlType;
         this->IsRepacked = ori.IsRepacked;
@@ -2613,6 +2616,9 @@ namespace fastllm {
     }
 
     Data::~Data() {
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+        if (isBasaltWeight) ForgetBasaltI8Projection(*this);
+#endif
 #ifdef USE_CUDA
         if (this->dataType == DataType::EXL3 && !this->isFake) FastllmCudaReleaseExl3(this);
 #endif

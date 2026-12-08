@@ -697,6 +697,7 @@ static void InitMultiCudaLocalTensorMeta(const fastllm::Data &src, fastllm::Data
         dst.scales = src.scales;
     }
     dst.perChannelAxis = src.perChannelAxis;
+    dst.isBasaltWeight = src.isBasaltWeight;
     dst.isGGUFData = src.isGGUFData || src.dataType == fastllm::DataType::DATA_GGUF_FORMAT;
     dst.ggmlType = src.ggmlType;
     dst.IsRepacked = src.IsRepacked;

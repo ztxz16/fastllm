@@ -68,6 +68,9 @@ bool FastllmCudaGGUFGroupedGemv(const fastllm::Data &input, fastllm::Data &weigh
 // Internal MMQ bridge; caller validates tensor layout, aliases and device ownership.
 bool FastllmCudaGGUFMMQShared(const fastllm::Data &input, fastllm::Data *const *weights,
                               fastllm::Data *const *outputs, int count);
+bool FastllmCudaGGUFMMQShared(const fastllm::Data &input, fastllm::Data *const *weights,
+                              fastllm::Data *const *outputs, int count,
+                              const FastllmCudaGGUFProjectionHooks &hooks);
 
 // Project each GPU route against its expert's contiguous GGUF matrix. Consecutive
 // routes may share an input row. Negative expert IDs produce zero rows.

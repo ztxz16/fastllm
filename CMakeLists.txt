@@ -733,6 +733,12 @@ if (USE_CUDA)
             set_property(SOURCE src/devices/multicuda/fastllm-custom-allreduce.cu
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NAIVE_VERIFY_SM120)
         endif()
+        if (NOT CUDA_NO_TENSOR_CORE)
+            list(APPEND FASTLLM_CUDA_SM120_SOURCES src/devices/cuda/linear/fastllm-basalt-i8-sm120.cu)
+            set_property(SOURCE src/fastllm.cpp src/model.cpp src/models/qwen4_exp.cpp third_party/gguf/basalt.cpp
+                src/devices/cuda/fastllm-ggml-cuda.cu src/devices/cuda/linear/fastllm-linear-fp16.cu
+                APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_BASALT_I8_SM120)
+        endif()
         set_property(SOURCE src/fastllm.cpp src/models/deepseekv41.cpp src/models/deepseekv41_dspark.cpp
             src/devices/multicuda/multicudadevice.cpp
             APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_CUTLASS_MXFP8_SM120)

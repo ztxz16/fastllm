@@ -829,7 +829,17 @@ static bool FastllmGGUFPrefillDequant(int rows) {
 #endif
 }
 
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+#include "basalt-i8.h"
+#endif
+
 bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+    if (n >= 256 && bias.dims.empty()) {
+        fastllm::Data *weights[] = {&weight}, *outputs[] = {&output};
+        if (fastllm::TryBasaltI8Prefill(input, weights, outputs, 1)) return true;
+    }
+#endif
     if ((ggml_type)weight.ggmlType == GGML_TYPE_BF16) {
         return FastllmCudaHalfMatMulBFloat16(
             input, weight, bias, output, n, m, k);
@@ -870,10 +880,15 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
     auto dequant = ggml_get_to_fp16_cuda(ggufType);
     auto has_vec_dot = get_has_vec_dot_q_cuda(ggufType);
     cudaStream_t stream = cudaStreamPerThread;
-    const bool usedMmq = !forceDequant && !allowSmallMmvq &&
-        FastllmCudaHalfMatMulGGUFMMQ(
+    extern void FastllmCudaSetNextQ6KRepackAllowed(bool allowed);
+    bool usedMmq = false;
+    if (!forceDequant && !allowSmallMmvq) {
+        FastllmCudaSetNextQ6KRepackAllowed(weight.isModelWeight && !weight.isFake && !weight.cudaDataBorrowed);
+        usedMmq = FastllmCudaHalfMatMulGGUFMMQ(
             cudaInput, weight.cudaData, cudaOutput, weight.ggmlType,
             n, m, k, stream);
+        FastllmCudaSetNextQ6KRepackAllowed(false);
+    }
     const bool usedPlanar = (!forceDequant || allowSmallMmvq) && !usedMmq &&
         GgufTryPlanarProjection(cudaInput, weight.cudaData, cudaOutput,
             weight.ggmlType, n, m, k, 0);
@@ -1196,8 +1211,8 @@ static bool GgufSharedInputsValid(const fastllm::Data &input,
 
 static bool FastllmGgufQ6KDirectSharedEligible(int rows, int columns, fastllm::Data *const *weights, int count) {
     constexpr int minRows = 4;
-    constexpr int maxRows = 16;
-    if (rows < minRows || rows > maxRows || (rows >= 8 && (rows % 8) != 0) ||
+    constexpr int maxRows = 32;
+    if (rows < minRows || rows > maxRows ||
         columns < 256 || (columns % 256) != 0 || FastllmCudaRuntimeArch() < 120) {
         return false;
     }
@@ -1212,6 +1227,9 @@ static bool FastllmGgufQ6KDirectSharedEligible(int rows, int columns, fastllm::D
 bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
         fastllm::Data *const *weights, fastllm::Data *const *outputs, int count) {
     if (!GgufSharedInputsValid(input, weights, outputs, count)) return false;
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+    if (fastllm::TryBasaltI8Prefill(input, weights, outputs, count)) return true;
+#endif
     const int columns = input.dims.back(), rows = input.Count(0)/columns;
     if (rows > MMVQ_MAX_BATCH_SIZE || FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count))
         return FastllmCudaGGUFMMQShared(input, weights, outputs, count);
@@ -1254,10 +1272,18 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
         fastllm::Data *const *weights, fastllm::Data *const *outputs, int count,
         const FastllmCudaGGUFProjectionHooks &hooks) {
     if (!GgufSharedInputsValid(input, weights, outputs, count)) return false;
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+    if (fastllm::TryBasaltI8Prefill(input, weights, outputs, count)) {
+        if (hooks.preparing) hooks.preparing();
+        if (hooks.prepared) hooks.prepared();
+        if (hooks.projected) for (int i = 0; i < count; ++i) hooks.projected(i);
+        return true;
+    }
+#endif
     const int columns = input.dims.back(), rows = input.Count(0) / columns;
-    if (rows <= MMVQ_MAX_BATCH_SIZE && FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count)) {
-        // Let caller fork independent QKV+Conv and Z branches so both hit q6_verify_direct in parallel!
-        return false;
+    if (FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count)) {
+        if (FastllmCudaGGUFMMQShared(input, weights, outputs, count, hooks)) return true;
+        if (rows <= MMVQ_MAX_BATCH_SIZE && (hooks.prepared || hooks.projected)) return false;
     }
     if (rows > MMVQ_MAX_BATCH_SIZE) {
         // MMQ bounds scratch by chunking rows and may reorder jobs by layout.

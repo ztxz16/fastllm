@@ -6,6 +6,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -130,6 +131,41 @@ namespace {
         for (auto &task : model.weights) {
             if (task.tensor.type == GGML_TYPE_Q6_K && task.name.find(".mlp.shared_expert.") != std::string::npos)
                 task.replaceType = GGUFWeightReplaceRule::GGUFWeightReplaceDirect;
+        }
+    }
+
+    void readDenseI8(BasaltModel &model, Archive &file, const json11::Json &meta, const std::string &path) {
+        const auto &index = meta["dense_i8"];
+        if (index.is_null() || !file.contains("dense_i8") ||
+            index["block"].string_value() != "row" || index["scale"].string_value() != "fp32") return;
+        const auto section = file.section("dense_i8");
+        const auto &params = model.params;
+        const int keyHeads = params["qwen4exp.ssm.group_count"].int_value();
+        const int valueHeads = params["qwen4exp.ssm.time_step_rank"].int_value();
+        const int keyDim = params["qwen4exp.ssm.state_size"].int_value();
+        const int inner = params["qwen4exp.ssm.inner_size"].int_value();
+        const char *hc = std::getenv("FASTLLM_BASALT_HC_I8_PREFILL");
+        const bool includeHc = !hc || std::strcmp(hc, "1") == 0;
+        for (const auto &[name, entry] : index["tensors"].object_items()) {
+            if (!includeHc && (name.find(".hc_") != std::string::npos || name.compare(0, 10, "output_hc_") == 0)) continue;
+            const int in = integer(entry["in"], INT_MAX, name), out = integer(entry["out"], INT_MAX, name);
+            if (!in || !out || in % 128 || out % 128) continue;
+            const auto codes = integer(entry["offset"], section.bytes, name);
+            const auto scales = integer(entry["scales_offset"], section.bytes, name);
+            require(uint64_t(in) * out <= section.bytes - codes && uint64_t(out) * sizeof(float) <= section.bytes - scales,
+                    "invalid dense_i8 extent for " + name);
+            BasaltI8Projection p{path, section.offset + codes, section.offset + scales, in, out};
+            const bool qkv = name.find(".attn_qkv.weight") != std::string::npos;
+            if (qkv || name.find(".attn_gate.weight") != std::string::npos) {
+                const int64_t first = qkv ? 2LL * keyHeads * keyDim : 0;
+                if (keyHeads <= 0 || valueHeads <= 0 || valueHeads % keyHeads || keyDim <= 0 ||
+                    inner <= 0 || inner % valueHeads || first < 0 || first + inner != out) continue;
+                p.firstValueRow = int(first);
+                p.keyHeads = keyHeads;
+                p.valueHeads = valueHeads;
+                p.headDim = inner / valueHeads;
+            }
+            model.denseI8.emplace(name, std::move(p));
         }
     }
 
@@ -268,6 +304,10 @@ BasaltModel ReadBasaltModel(const std::string &path, bool readWeights) {
     require(!model.params["qwen4exp.ple.layers"].array_items().empty(), "missing Qwen4 PLE layer configuration");
     if (readWeights) {
         readDense(model, file, meta["tensors"], path);
+#if defined(FASTLLM_ENABLE_BASALT_I8_SM120)
+        const char *denseI8 = std::getenv("FASTLLM_BASALT_DENSE_I8_PREFILL");
+        if (!denseI8 || std::strcmp(denseI8, "1") == 0) readDenseI8(model, file, meta, path);
+#endif
         selectHcWeights(model, file);
         readExperts(model, file, path);
     }

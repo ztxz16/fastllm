@@ -3632,6 +3632,7 @@ bool FastllmCudaMoePrefillCache::Begin(fastllm::Data **weights, int experts,
             // without Resize using an unset ggmlType or rewriting the source.
             alias->dims = source.dims; alias->strides = source.strides;
             alias->ggmlType = source.ggmlType; alias->ggmlTensor = source.ggmlTensor;
+            alias->isBasaltWeight = source.isBasaltWeight;
             alias->isGGUFData = source.isGGUFData; alias->IsRepacked = source.IsRepacked;
             alias->disableGGUFRepack = source.disableGGUFRepack;
             alias->forceGGUFFp32Dequant = source.forceGGUFFp32Dequant;

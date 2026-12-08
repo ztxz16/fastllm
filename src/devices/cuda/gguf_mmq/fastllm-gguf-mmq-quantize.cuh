@@ -84,17 +84,16 @@ static __global__ void quantize_mmq_q8_1(
             output[block].d2s6[quant_index / 64] = __float2half(scale);
         }
     } else {
-        if (quant_index % 32 != 0) {
-            return;
-        }
-        if constexpr (layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            scale = fmaxf(-65504.0f, fminf(65504.0f, scale));
-            sum = fmaxf(-65504.0f, fminf(65504.0f, sum));
-            output[block].ds4[quant_index / 32] =
-                make_half2(__float2half(scale), __float2half(sum));
-        } else {
-            // Match the Q8_1 FP16 block scale even though MMQ stores it in a float plane.
-            output[block].d4[quant_index / 32] = MatchQ8Projection ? __half2float(__float2half(scale)) : scale;
+        if (quant_index % 32 == 0) {
+            if constexpr (layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+                scale = fmaxf(-65504.0f, fminf(65504.0f, scale));
+                sum = fmaxf(-65504.0f, fminf(65504.0f, sum));
+                output[block].ds4[quant_index / 32] =
+                    make_half2(__float2half(scale), __float2half(sum));
+            } else {
+                // Match the Q8_1 FP16 block scale even though MMQ stores it in a float plane.
+                output[block].d4[quant_index / 32] = MatchQ8Projection ? __half2float(__float2half(scale)) : scale;
+            }
         }
     }
 }

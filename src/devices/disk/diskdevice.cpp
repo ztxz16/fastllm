@@ -768,6 +768,7 @@ namespace fastllm {
         loaded->mins = weight->mins;
         loaded->zeros = weight->zeros;
         loaded->halfScales = weight->halfScales;
+        loaded->isBasaltWeight = weight->isBasaltWeight;
         loaded->isGGUFData = weight->isGGUFData;
         loaded->ggmlType = weight->ggmlType;
         loaded->IsRepacked = weight->IsRepacked;
@@ -1087,6 +1088,7 @@ namespace fastllm {
         dst.groupCnt = src.groupCnt;
         dst.blockK = src.blockK;
         dst.blockM = src.blockM;
+        dst.isBasaltWeight = src.isBasaltWeight;
         dst.isGGUFData = src.isGGUFData;
         dst.ggmlType = src.ggmlType;
         dst.IsRepacked = src.IsRepacked;
@@ -2461,6 +2463,7 @@ namespace fastllm {
 
     static std::unique_ptr<Data> AllocateDiskGGUFHost(const Data &src, DiskWeightStorage &storage) {
         auto dst = std::make_unique<Data>(DATA_GGUF_FORMAT, src.ggmlType, src.dims);
+        dst->isBasaltWeight = src.isBasaltWeight;
         dst->isGGUFData = src.isGGUFData;
         dst->disableGGUFRepack = true;
         dst->forceGGUFFp32Dequant = src.forceGGUFFp32Dequant;
@@ -3209,6 +3212,7 @@ namespace fastllm {
         if (type == DataType::DATA_AUTO_NONE) return nullptr;
         auto result = std::make_unique<Data>(type);
         result->ggmlType = source.ggmlType;
+        result->isBasaltWeight = source.isBasaltWeight;
         result->isGGUFData = source.isGGUFData;
         result->disableGGUFRepack = source.dataType == DataType::DATA_GGUF_FORMAT;
         result->forceGGUFFp32Dequant = source.forceGGUFFp32Dequant;

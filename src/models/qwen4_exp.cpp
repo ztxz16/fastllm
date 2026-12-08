@@ -1,3 +1,6 @@
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+#include "basalt-i8.h"
+#endif
 #include "qwen_dflash_runtime.h"
 #include <random>
 #include "utils/qwen38_hybrid.h"
@@ -10402,10 +10405,8 @@ namespace fastllm {
             Data &normWeight = model.weight[prefix + "hc_norm.weight"];
             if (normWeight.dataDevice != DataDevice::CUDA || normWeight.dataType != DataType::FLOAT32) return false;
             Data downScratch, injectScratch, upScratch;
-            auto *down = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_down.weight"], downScratch, device);
             auto *inject = qwen4::HyperPrefillWeight(model.weight[prefix + "block_inject_weight.weight"], injectScratch, device);
-            auto *up = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_up.weight"], upScratch, device);
-            if (!down || !inject || !up) return false;
+            if (!inject) return false;
             const bool consume = (hiddenStates == &hiddenBuffers[0] || hiddenStates == &hiddenBuffers[1]) &&
                 !hiddenStates->isFake && !hiddenStates->cudaDataBorrowed;
             Data &dest = consume ? *hiddenStates : *nextHiddenStates;
@@ -10449,6 +10450,19 @@ namespace fastllm {
             };
 
             Data tileScales, tileProj;
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+            // One batch amortizes the low-rank GEMM and per-token conversions. The backend
+            // declines before updating the residual if its full-size scratch cannot be reserved.
+            if (TryBasaltHcPrefill(*hiddenStates, block, prevInjection, model.rms_norm_eps, dest, tileScales,
+                                   normWeight, model.weight[prefix + "input_mix_weight_down.weight"],
+                                   model.weight[prefix + "input_mix_weight_up.weight"], *inject, mixedOut, injectionOut)) {
+                if (!consume) std::swap(hiddenStates, nextHiddenStates);
+                return true;
+            }
+#endif
+            auto *down = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_down.weight"], downScratch, device);
+            auto *up = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_up.weight"], upScratch, device);
+            if (!down || !up) return false;
             for (int first = 0; first < rows; ) {
                 const int rem = rows - first;
                 const int cnt = (rem <= tileRowsCfg + 32) ? rem : tileRowsCfg;
@@ -10459,6 +10473,14 @@ namespace fastllm {
                 makeRowView(dstV, dest, first, cnt, fullWidth);
                 makeRowView(mixV, mixedOut, first, cnt, width);
                 makeRowView(injV, injectionOut, first, cnt, model.hcCount);
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+                if (TryBasaltHcPrefill(inV, blkV, prevInjV, model.rms_norm_eps, dstV, tileScales, normWeight,
+                                       model.weight[prefix + "input_mix_weight_down.weight"],
+                                       model.weight[prefix + "input_mix_weight_up.weight"], *inject, mixV, injV)) {
+                    first += cnt;
+                    continue;
+                }
+#endif
                 if (!qwen4::TryFactoredNorm(inV, blkV, prevInjV, normWeight, model.hcCount,
                                             model.rms_norm_eps, dstV, tileScales, tileProj) ||
                     !qwen4::TryFactoredHyperMix(dstV, tileProj, tileScales, normWeight,

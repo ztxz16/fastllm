@@ -2472,12 +2472,20 @@ bool FastllmCudaCoalesceHalfWeights(fastllm::Data *const *weights, int count) {
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 static void ReleaseSharedWeightFp16(const fastllm::Data *weight);
 void FastllmCudaReleasePackedHcQ8(const fastllm::Data *weight);
+void FastllmCudaReleasePackedQ6KWeight(const void *source);
+#endif
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+#include "basalt-i8.h"
 #endif
 void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
+#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+    if (weight->isBasaltWeight) fastllm::ReleaseBasaltI8DeviceCopies(*weight);
+#endif
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (weight->dataType == fastllm::DATA_GGUF_FORMAT) {
         ReleaseSharedWeightFp16(weight);
         FastllmCudaReleasePackedHcQ8(weight);
+        if (weight->ggmlType == GGML_TYPE_Q6_K) FastllmCudaReleasePackedQ6KWeight(weight->cudaData);
         return;
     }
 #endif
