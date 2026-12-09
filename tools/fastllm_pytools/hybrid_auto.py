@@ -513,7 +513,7 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
         score_divisor = min(r for r in ratios if r > 0)
         # Only Qwen4 Hybrid has exact QSA streaming. Other KVMem adapters
         # change attention selection and must never be enabled by this policy.
-        if (kv_dtype in ("float16", "fp8_e4m3") and dim in (128, 256) and
+        if (kv_dtype in ("float16", "fp8_e4m3", "fp4") and dim in (128, 256) and
                 all(r in (0, 4) for r in ratios) and
                 int(config.get("indexer_compress_ratio", 4)) == 4 and
                 int(get("indexer_budget", "attention.indexer.top_k", 2048)) > 0):

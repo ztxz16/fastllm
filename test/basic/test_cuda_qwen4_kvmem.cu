@@ -99,7 +99,7 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
     GPU(k, device); GPU(v, device);
     k.expansionDims = k.dims; v.expansionDims = v.dims;
     owner->Attach(hk, hv, owner);
-    Check(owner->Stats().hostBytes == 2 * GetDataBytes(cacheType, length, heads * dim), "host KV payload");
+    Check(owner->Stats().hostBytes == 2 * GetDataBytes(cacheType, owner->capacity, heads * dim), "host KV payload");
     Check(hk.expansionBytes == GetDataBytes(cacheType, resident, heads * dim), "resident KV payload");
     Data refK(cacheType), refV(cacheType);
     Data &fullK = cacheType == FLOAT16 ? k : refK;
@@ -151,7 +151,17 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
         }
         C(cudaMemcpy(ids.cudaData, selected.data(), selected.size() * 4, cudaMemcpyHostToDevice));
     };
+    const bool gatherDecode = rows == 1 && FastllmCudaRuntimeArch() == 70;
+    Data compactK(FLOAT16, {heads, width, dim}), compactV(FLOAT16, compactK.dims), mask;
+    if (gatherDecode) { GPU(compactK, device); GPU(compactV, device); }
     auto run = [&](Data &key, Data &value, Data &out, const int *meta = nullptr) {
+        if (gatherDecode) {
+            Check(meta ? FastllmCudaQwen4GatherKVGraph(key, value, ids, meta, compactK, compactV)
+                       : FastllmCudaQwen4GatherKV(key, value, ids, compactK, compactV), "Volta KV gather");
+            Check(FastllmCudaHalfAttention(q, compactK, compactV, mask, out, group, scale, 1),
+                  "Volta gathered attention");
+            return;
+        }
         if (causal) {
             Check(FastllmCudaQwen4CausalPrefill(q, key, value, ids, out, group, scale,
                                              length - rows, 4096), "causal host KV dispatch");
@@ -161,6 +171,25 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
             ? FastllmCudaQwen4SparseDecode(q, key, value, ids, out, group, scale, meta)
             : FastllmCudaQwen4SparsePrefill(q, key, value, ids, out, group, scale), "sparse dispatch");
     };
+    if (rows == 1 && !gatherDecode && cacheType == FP4_E2M1) {
+        // A row with one valid token must return exactly that token's decoded value.
+        // Empty sparse entries must not receive probability mass.
+        std::fill(selected.begin(), selected.end(), -1);
+        selected[0] = length - 1;
+        C(cudaMemcpy(ids.cudaData, selected.data(), selected.size() * sizeof(int), cudaMemcpyHostToDevice));
+        run(hk, hv, b);
+        Data oneId(INT32, {1, 1}), ck(FLOAT16, {heads, 1, dim}), cv(FLOAT16, ck.dims);
+        GPU(oneId, device); GPU(ck, device); GPU(cv, device);
+        C(cudaMemcpy(oneId.cudaData, selected.data(), sizeof(int), cudaMemcpyHostToDevice));
+        Check(FastllmCudaQwen4GatherKV(hk, hv, oneId, ck, cv), "single-token reference");
+        std::vector<half> reference(cv.Count(0)), actual(b.Count(0));
+        C(cudaMemcpy(reference.data(), cv.cudaData, reference.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        C(cudaMemcpy(actual.data(), b.cudaData, actual.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        for (int h = 0; h < heads * group; ++h)
+            for (int d = 0; d < dim; ++d)
+                Check(float(actual[h * dim + d]) == float(reference[(h / group) * dim + d]),
+                      "invalid FP4 tokens received probability");
+    }
     for (int round = 0; round < 6; ++round) {
         select(length, round + 5);
         run(fullK, fullV, a); run(hk, hv, b); Equal(a, b);
@@ -221,12 +250,30 @@ int main(int argc, char **argv) {
         cudaDeviceProp properties{};
         if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0 ||
             cudaGetDeviceProperties(&properties, 0) != cudaSuccess ||
-            properties.major * 10 + properties.minor < 75) {
-            puts("FASTLLM_TEST_SKIP_NO_DEVICE: QSA KVMem requires SM75+");
+            properties.major * 10 + properties.minor < 70) {
+            puts("FASTLLM_TEST_SKIP_NO_DEVICE: QSA KVMem requires SM70+");
             return 0;
         }
         setvbuf(stdout, nullptr, _IONBF, 0);
         SetThreads(2);
+        const int arch = FastllmCudaRuntimeArch();
+        auto fp4Tests = [&] {
+            ModelPolicy(FP4_E2M1);
+            Run(0, 2, 128, 1, 4, 4, 16384, false, FP4_E2M1);
+            Run(0, 2, 128, 32, 1024, 4, 8192, false, FP4_E2M1);
+            Run(0, 2, 128, 256, 1024, 4, 4225, true, FP4_E2M1);
+            if (arch >= 80) {
+                for (auto type : {FP8_E4M3, FP4_E2M1}) {
+                    Run(0, 2, 256, 32, 1024, 8, 8192, false, type);
+                    Run(0, 2, 256, 32, 2048, 8, 2048, false, type);
+                }
+            }
+        };
+        if (argc == 2 && std::strcmp(argv[1], "--fp4") == 0) {
+            fp4Tests();
+            return 0;
+        }
+        if (arch < 75) { fp4Tests(); return 0; }
         if (argc == 2 && std::strcmp(argv[1], "--pin-recovery") == 0) {
             // Each K/V allocation crosses several bounded registrations.
             // Random sparse selection, eviction, rollback and graph replay
@@ -254,6 +301,7 @@ int main(int argc, char **argv) {
         }
         ModelPolicy();
         ModelPolicy(FP8_E4M3);
+        fp4Tests();
         Run(0, 2, 256, 1, 4, 4, 16384, false, FP8_E4M3);
         Run(0, 2, 256, 32, 1024, 4, 16384, false, FP8_E4M3);
         for (int device = 0; device < std::min(devices, 2); ++device)

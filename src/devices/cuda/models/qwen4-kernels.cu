@@ -979,7 +979,8 @@ namespace {
         const int32_t *keyPages = nullptr;
         const int32_t *valuePages = nullptr;
         int pageLen = 0, heads = 0, headDim = 0;
-        bool fp8 = false;
+        bool fp8 = false, contiguousTokenMajor = false;
+        __device__ __forceinline__ bool TokenMajorRows() const { return pageLen > 0 || contiguousTokenMajor; }
         // Number of 16-element quantization blocks in one physical FP4 page.
         unsigned fp4Blocks = 0;
         const int *residentSlots = nullptr;
@@ -1012,10 +1013,20 @@ namespace {
                 return *reinterpret_cast<const uint4 *>(static_cast<const half *>(base) + offset);
             }
         }
+        __device__ __forceinline__ PackedRow Fp4TokenRow(const void *base, int head, uint64_t token) const {
+            const auto *data = static_cast<const uint8_t *>(base) + (token * heads + head) * (fp4Blocks * 9u);
+            return {data, data + fp4Blocks * 8};
+        }
         // The page table already gives the physical page. Build both row pointers
         // directly so the attention tile does not divide the physical offset a second time.
         __device__ __forceinline__ PackedRow ReadFp4Row(bool value, const void *base, int head,
                                                          int token, uint64_t stride) const {
+            if (residentSlots) {
+                const int slot = residentSlots[token / 4];
+                const uint64_t row = slot < 0 ? token : uint64_t(slot) * 4 + token % 4;
+                return Fp4TokenRow(slot < 0 ? (value ? hostValue : hostKey) : base, head, row);
+            }
+            if (contiguousTokenMajor) return Fp4TokenRow(base, head, token);
             if (!pageLen) return Fp4Row(base, uint64_t(head) * stride + uint64_t(token) * headDim);
             const unsigned logical = unsigned(token) / unsigned(pageLen);
             const unsigned local = unsigned(token) - logical * unsigned(pageLen);
@@ -1059,6 +1070,18 @@ namespace {
         template<typename T>
         __device__ __forceinline__ void StoreBlock(bool value, void *base, int head, int token,
                                                    uint64_t stride, int col, const T *input) const {
+            if (residentSlots) {
+                // Each token/head row stores its codes followed by its block scales.
+                // Keep the host authoritative even for recently restored hot slots.
+                const size_t rowBytes = size_t(fp4Blocks) * 9;
+                const int slot = residentSlots[token / 4];
+                uint8_t *mirror = slot < 0 ? nullptr : static_cast<uint8_t *>(base) +
+                    ((uint64_t(slot) * 4 + token % 4) * heads + head) * rowBytes;
+                auto *host = static_cast<uint8_t *>(value ? hostValue : hostKey) +
+                    (uint64_t(token) * heads + head) * rowBytes;
+                FastllmWriteFP4KVBlock(host, input, col, headDim, mirror);
+                return;
+            }
             FastllmWriteFP4KVBlock(static_cast<uint8_t *>(base), input,
                 Offset(value, head, token, stride) + col, uint64_t(fp4Blocks) * 16);
         }
@@ -1121,6 +1144,7 @@ namespace {
                                                    int token, uint64_t stride, int col) const {
             const uint64_t offset = (uint64_t(token) * heads + head) * headDim + col;
             if (fp4Blocks) {
+                if constexpr (TokenMajor) return Fp4TokenRow(base, head, token).Load8(col);
                 return ReadFp4Row(value, base, head, token, stride).Load8(col);
             }
             if (fp8) {
@@ -1136,6 +1160,7 @@ namespace {
         __device__ __forceinline__ uint64_t Offset(
                 bool value, int head, int token, uint64_t stride) const {
             if (pageLen == 0) {
+                if (contiguousTokenMajor) return (uint64_t(token) * heads + head) * headDim;
                 return uint64_t(head) * stride + uint64_t(token) * headDim;
             }
             const int page = (value ? valuePages : keyPages)[token / pageLen];
@@ -12479,7 +12504,23 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         (reinterpret_cast<uintptr_t>(valueData) & 15))
         return false;
     const auto *tiered = Qwen4GetKvMem(key);
-    if (arch >= 80 && !tiered && dim == 256 && groups == 8 && rows >= 16 && width > 0) {
+    const bool stage = tiered && !tiered->HasResidentPrefix(key.dims[1]);
+    Data stagedKey(key.dataType), stagedValue(value.dataType);
+    if (stage) {
+        // Prefill reuses one layer's staging area across all attention layers.
+        // Stable capacity avoids accumulating differently sized free buffers
+        // as prompt chunks grow. Only the active prefix is copied from host.
+        for (Data *tensor : {&stagedKey, &stagedValue}) {
+            tensor->Resize({key.dims[0], tiered->capacity, dim});
+            tensor->dataDevice = CUDA;
+            tensor->dataDeviceIds = {device};
+            tensor->Allocate(false);
+        }
+        AssertInFastLLM(tiered->StagePrefix(stagedKey.cudaData, stagedValue.cudaData, key.dims[1]),
+            "Qwen4 KVMem prefill staging failed.");
+    }
+    if (arch >= 80 && dim == 256 && groups == 8 && rows >= 16 && width > 0 &&
+        (!tiered || address.fp8 || address.fp4Blocks)) {
         using namespace qwen4_prefill;
         const int numPages = (key.dims[1] + 3) / 4;
         static thread_local int sp80Dev = -1;
@@ -12545,13 +12586,18 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
                         planPages, planMasks, planCounts,
                         rows, width, key.dims[1], numPages, maxPlanPages,
                         overflowGroups, overflowCount);
+                    // Prefix-resident and staged KVMem buffers have the same token-major rows.
+                    // Their physical FP4 scale blocks stay row-local in both cases.
+                    auto layout = address;
+                    layout.residentSlots = nullptr;
+                    layout.contiguousTokenMajor = tiered != nullptr;
                     auto launch = [&](auto fp8) {
                         LaunchUnionPrefill<decltype(fp8)::value, false>(
                             static_cast<const half *>(query.cudaData),
-                            keyData, valueData,
+                            stage ? stagedKey.cudaData : keyData, stage ? stagedValue.cudaData : valueData,
                             static_cast<const int *>(indices.cudaData), nullptr, static_cast<half *>(output.cudaData),
                             planPages, planMasks, planCounts, rows, heads, int(key.dims[0]), groups, key.dims[1], width,
-                            maxPlanPages, keyStride, valueStride, roundedScale, address, fallbackShared,
+                            maxPlanPages, keyStride, valueStride, roundedScale, layout, fallbackShared,
                             256, 0, overflowGroups, overflowCount);
                     };
                     if (address.fp8 || address.fp4Blocks) launch(std::true_type{});
@@ -12630,7 +12676,6 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         return true;
     }
 
-    const bool stage = tiered && !tiered->HasResidentPrefix(key.dims[1]);
     constexpr int sparseTileRowsCfg = 512;
     const int tileRows = std::min(rows, sparseTileRowsCfg);
     const bool bulkShape = !tiered && arch >= 75 && dim == 256 && rows >= 128 && width >= 512;
@@ -12673,20 +12718,6 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     scores.dataDevice = CUDA;
     scores.dataDeviceIds = {device};
     scores.Allocate(false);
-    Data stagedKey(key.dataType), stagedValue(value.dataType);
-    if (stage) {
-        // Prefill reuses one layer's staging area across all attention layers.
-        // Stable capacity avoids accumulating differently sized free buffers
-        // as prompt chunks grow. Only the active prefix is copied from host.
-        for (Data *tensor : {&stagedKey, &stagedValue}) {
-            tensor->Resize({key.dims[0], tiered->capacity, dim});
-            tensor->dataDevice = CUDA;
-            tensor->dataDeviceIds = {device};
-            tensor->Allocate(false);
-        }
-        AssertInFastLLM(tiered->StagePrefix(stagedKey.cudaData, stagedValue.cudaData, key.dims[1]),
-            "Qwen4 KVMem prefill staging failed.");
-    }
     output.Resize(query.dims);
     output.Allocate(false);
     const float roundedScale = __half2float(__float2half_rn(scale));

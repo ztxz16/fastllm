@@ -179,10 +179,10 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
         }
         const int v0 = valueRows[k + group], v1 = valueRows[k + group + 8];
         const uint64_t vOff0 = v0 >= 0
-            ? (address.pageLen > 0 ? (uint64_t(v0) * address.heads + kvHead) * Dim : uint64_t(kvHead) * valueStride + uint64_t(v0) * Dim)
+            ? (address.TokenMajorRows() ? (uint64_t(v0) * address.heads + kvHead) * Dim : uint64_t(kvHead) * valueStride + uint64_t(v0) * Dim)
             : 0;
         const uint64_t vOff1 = v1 >= 0
-            ? (address.pageLen > 0 ? (uint64_t(v1) * address.heads + kvHead) * Dim : uint64_t(kvHead) * valueStride + uint64_t(v1) * Dim)
+            ? (address.TokenMajorRows() ? (uint64_t(v1) * address.heads + kvHead) * Dim : uint64_t(kvHead) * valueStride + uint64_t(v1) * Dim)
             : 0;
 #pragma unroll
         for (int n = 0; n < cols / 8; ++n) {
@@ -360,7 +360,7 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
     const int kvR1 = kvR0 + 8;        // 8..15
     const int kvC = (tid & 31) << 3;  // 0, 8, ..., 248
     const bool page4Contig = (address.pageLen == 0) || ((address.pageLen & 3) == 0);
-    const uint32_t tokStepRow = address.pageLen > 0 ? uint32_t(address.heads) : 1u;
+    const uint32_t tokStepRow = address.TokenMajorRows() ? uint32_t(address.heads) : 1u;
 
     // Load Q[64, 256] once into XOR-swizzled shQ[q*8 + h][col].
 #pragma unroll

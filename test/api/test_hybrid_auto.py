@@ -1939,6 +1939,10 @@ class HybridAutoTest(unittest.TestCase):
             fp8 = auto.geometry(md, "fp8_e4m3", mtp)
             self.assertEqual(fp8.streamed_kv, [n // 2 for n in g.streamed_kv])
             self.assertEqual(fp8.kv, [n - raw // 2 for n, raw in zip(g.kv, g.streamed_kv)])
+            fp4 = auto.geometry(md, "fp4", mtp)
+            self.assertEqual(fp4.streamed_kv, [raw // 32 * 9 for raw in g.streamed_kv])
+            self.assertEqual(fp4.kv, [n - raw + packed for n, raw, packed in
+                                      zip(g.kv, g.streamed_kv, fp4.streamed_kv)])
         for dtype in ("bfloat16", "float32"):
             self.assertEqual(auto.geometry(md, dtype, 0).streamed_kv, [])
         for changes in ({"head_dim": 64}, {"indexer_budget": 0}, {"indexer_compress_ratio": 8},

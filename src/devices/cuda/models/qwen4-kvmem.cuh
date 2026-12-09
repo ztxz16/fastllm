@@ -73,7 +73,8 @@ namespace fastllm {
         if (heads <= 0 || dim <= 0 || dim % 8 || config.maxTokens <= 0 ||
             config.maxTokens > std::numeric_limits<int>::max() - pageTokens ||
             config.residentTokens <= 0 || config.residentTokens > std::numeric_limits<int>::max() - pageTokens ||
-            (type != FLOAT16 && type != BFLOAT16 && type != FLOAT32 && type != FP8_E4M3))
+            (type != FLOAT16 && type != BFLOAT16 && type != FLOAT32 && type != FP8_E4M3 && type != FP4_E2M1) ||
+            (type == FP4_E2M1 && dim != 128 && dim != 256))
             throw std::invalid_argument("Qwen4 KVMem: invalid storage shape or type");
         logicalPages = (config.maxTokens + pageTokens - 1) / pageTokens;
         residentPages = std::min(logicalPages,

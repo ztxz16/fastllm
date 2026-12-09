@@ -533,9 +533,9 @@ namespace fastllm {
         if (!SupportsKvMem())
             throw std::invalid_argument("Qwen4 KVMem requires the Hybrid execution path");
         if (GetKVCacheInCPU() || deviceMap.empty() || dataType != FLOAT16 ||
-            (kvCacheDataType != FLOAT16 && kvCacheDataType != FP8_E4M3) || (head_dim != 128 && head_dim != 256) ||
+            (kvCacheDataType != FLOAT16 && kvCacheDataType != FP8_E4M3 && kvCacheDataType != FP4_E2M1) || (head_dim != 128 && head_dim != 256) ||
             indexerCompressRatio != 4 || indexerBudget <= 0)
-            throw std::invalid_argument("Qwen4 KVMem requires CUDA FP16 QSA with FP16 or E4M3 KV (head_dim 128/256, compression ratio 4)");
+            throw std::invalid_argument("Qwen4 KVMem requires CUDA FP16 QSA with FP16, E4M3 or block-scaled E2M1 KV (head_dim 128/256, compression ratio 4)");
         for (const auto &entry : deviceMap) {
             if (entry.first != "cuda" && entry.first.rfind("cuda:", 0) != 0)
                 throw std::invalid_argument("Qwen4 KVMem requires CUDA attention devices");

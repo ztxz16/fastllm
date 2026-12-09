@@ -51,13 +51,11 @@ __device__ __forceinline__ void FastllmReadFP4KVVector(
 
 template <typename T>
 __device__ __forceinline__ void FastllmWriteFP4KVBlock(
-        uint8_t *cache, const T *input, size_t logicalOffset, size_t pageElements) {
+        uint8_t *cache, const T *input, size_t logicalOffset, size_t pageElements, uint8_t *mirrorPage = nullptr) {
     // Caller provides one lane for each aligned block of 16 contiguous values.
     const size_t page = logicalOffset / pageElements;
     const size_t offset = logicalOffset % pageElements;
     uint8_t *pageData = cache + page * (pageElements / 16 * 9);
-    uint8_t *packed = pageData + offset / 2;
-    uint8_t *sf = pageData + pageElements / 2 + offset / 16;
     float values[16];
     float amax = 0.0f;
 #pragma unroll
@@ -66,7 +64,6 @@ __device__ __forceinline__ void FastllmWriteFP4KVBlock(
         amax = fmaxf(amax, fabsf(values[i]));
     }
     const __nv_fp8_e4m3 scale(amax / 6.0f);
-    *sf = scale.__x;
     const float roundedScale = float(scale);
     const float invScale = roundedScale > 0.0f ? 1.0f / roundedScale : 0.0f;
     uint32_t encoded[2] = {};
@@ -76,17 +73,23 @@ __device__ __forceinline__ void FastllmWriteFP4KVBlock(
             (FastllmFP4KVEncode(values[2 * i + 1] * invScale) << 4);
         encoded[i / 4] |= byte << ((i % 4) * 8);
     }
-    // Row-packed caches can have a 4-byte-aligned stride (e.g. 108 bytes).
-    // Keep byte stores for unaligned views; never touch an adjacent block.
-    if ((reinterpret_cast<uintptr_t>(packed) & 7) == 0) {
-        *reinterpret_cast<uint2 *>(packed) = make_uint2(encoded[0], encoded[1]);
-    } else if ((reinterpret_cast<uintptr_t>(packed) & 3) == 0) {
-        reinterpret_cast<uint32_t *>(packed)[0] = encoded[0];
-        reinterpret_cast<uint32_t *>(packed)[1] = encoded[1];
-    } else {
+    auto write = [&](uint8_t *page) {
+        page[pageElements / 2 + offset / 16] = scale.__x;
+        uint8_t *packed = page + offset / 2;
+        // Row-packed caches can have a 4-byte-aligned stride (e.g. 108 bytes).
+        // Keep byte stores for unaligned views; never touch an adjacent block.
+        if ((reinterpret_cast<uintptr_t>(packed) & 7) == 0) {
+            *reinterpret_cast<uint2 *>(packed) = make_uint2(encoded[0], encoded[1]);
+        } else if ((reinterpret_cast<uintptr_t>(packed) & 3) == 0) {
+            reinterpret_cast<uint32_t *>(packed)[0] = encoded[0];
+            reinterpret_cast<uint32_t *>(packed)[1] = encoded[1];
+        } else {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) packed[i] = encoded[i / 4] >> ((i % 4) * 8);
-    }
+            for (int i = 0; i < 8; ++i) packed[i] = encoded[i / 4] >> ((i % 4) * 8);
+        }
+    };
+    write(pageData);
+    if (mirrorPage) write(mirrorPage);
 }
 
 template <typename DstT, typename SrcT>
