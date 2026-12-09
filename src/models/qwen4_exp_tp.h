@@ -99,5 +99,12 @@ namespace fastllm {
         std::shared_ptr<PinnedInputStaging> prefillPleUpload;
         uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
         bool dpVerifyWave = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        struct VisionRank {
+            std::unordered_map<std::string, Data> weights;
+            std::shared_ptr<CudaWorkspace> workspace;
+        };
+        std::vector<VisionRank> visionRanks;
+#endif
     };
 } // namespace fastllm

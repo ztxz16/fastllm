@@ -47,6 +47,7 @@
 #include "fastllm-cuda-mtp.cuh"
 #include "devices/cuda/fastllm-cuda-sampling.h"
 #ifndef USE_ROCM
+#include "devices/cuda/fastllm-cuda-vision.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
@@ -4164,17 +4165,42 @@ namespace fastllm {
 
     namespace {
         constexpr int visionMlpChunkRows = 2048;
+
+        std::string VisionDeviceSetting() {
+            const char *device = std::getenv("FASTLLM_QWEN4_VISION_DEVICE");
+            return device && *device ? device : "auto";
+        }
     }
 
-    size_t Qwen4ExpModel::VisionWorkspaceBytes(int patches) const {
+    size_t Qwen4ExpModel::VisionWorkspaceBytes(int patches, bool primaryRank) const {
         constexpr size_t slab = 16ULL << 20;
         const size_t rows = patches;
         const size_t element = dataType == FLOAT32 ? 4 : 2;
         const size_t hidden = rows * visionHiddenSize * element;
-        const size_t attention = 12 * hidden + std::min<size_t>(32ULL << 20, rows * rows * 2);
-        const size_t mlp = 4 * hidden + std::min<size_t>(rows, visionMlpChunkRows) * visionIntermediateSize * 12;
+        size_t ranks = 1;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (threadTpState && !threadTpState->visionRanks.empty()) ranks = threadTpState->devices.size();
+#endif
+        // The residual and reduced FP32 projection stay full-width. Packed QKV,
+        // padded attention tiles and MLP activations follow the local shard.
+        size_t attnHidden = ranks == 1 ? 12 * hidden : 4 * hidden + 10 * hidden / ranks;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (ranks > 1 && dataType == FLOAT16 && visionHeadDim == 72) {
+            const size_t localHeads = visionNumHeads / ranks;
+            const size_t staged = std::min(rows * localHeads,
+                    std::max<size_t>(rows, FastllmVisionAttentionHeadRows));
+            // Full residual, FP32 partial and allocator slack; local QKV + output.
+            // Four padded tiles cover Q, K, V and the attention result.
+            // Rank zero retains the patch projection across attention. Allow a full
+            // additional half-width buffer for fragmentation around this long-lived allocation.
+            const size_t fullWidth = primaryRank ? 3 * hidden : 2 * hidden + hidden / 2;
+            attnHidden = fullWidth + 4 * hidden / ranks + 4 * staged * 128 * element;
+        }
+#endif
+        const size_t attention = attnHidden + std::min<size_t>(32ULL << 20, rows * rows * 2);
+        const size_t mlp = 4 * hidden + std::min<size_t>(rows, visionMlpChunkRows) * (visionIntermediateSize / ranks) * 12;
         const size_t pixels = rows * 3 * visionTemporalPatchSize * visionPatchSize * visionPatchSize * (4 + element);
-        return (std::max({attention, mlp, pixels + hidden}) + 2 * slab - 1) / slab * slab;
+        return (std::max({attention, mlp, primaryRank ? pixels + hidden : size_t(0)}) + 2 * slab - 1) / slab * slab;
     }
 
     void Qwen4ExpModel::WarmVisionCudaWeights(int device) {
@@ -4194,14 +4220,89 @@ namespace fastllm {
 #endif
     }
 
+    std::string Qwen4ExpModel::VisionDevice() const {
+        const std::string setting = VisionDeviceSetting();
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (threadTpState && !threadTpState->hybrid.hostMoe && (setting == "auto" || setting == "cuda"))
+            return "cuda:" + std::to_string(threadTpState->devices.front());
+#endif
+        return setting == "auto" ? SelectDeviceFromMap(deviceMap, 1, std::max(1, block_cnt)) : setting;
+    }
+
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    void Qwen4ExpModel::PrepareVisionRanks() {
+        const std::string setting = VisionDeviceSetting();
+        if (!threadTpState || threadTpState->hybrid.hostMoe || dataType != FLOAT16 ||
+            (setting != "cuda" && setting != "auto")) return;
+        auto &tp = *threadTpState;
+        const int count = tp.devices.size();
+        if (visionNumHeads % count || visionIntermediateSize % count) return;
+        const std::string blocks = visualPrefix + "blocks.";
+        for (auto &entry : weight.weight) {
+            if (!Qwen4StartsWith(entry.first, blocks)) continue;
+            auto &w = entry.second;
+            if (w.isGGUFData || (w.dataType != FLOAT16 && w.dataType != FLOAT32) ||
+                (w.dims.size() == 2 && w.dataType != FLOAT16)) return;
+        }
+        Qwen4CudaDeviceGuard deviceGuard;
+        AssertInFastLLM(FastllmInitNccl(tp.devices), "Vision TP cannot initialize NCCL.");
+        if (tp.hybrid.workerCpus.empty()) tp.hybrid.workerCpus = HybridWorkerCpuSets(tp.devices);
+        decltype(tp.visionRanks) ranks(count);
+        for (auto &entry : weight.weight) {
+            const auto &name = entry.first;
+            if (!Qwen4StartsWith(name, blocks)) continue;
+            Data &source = entry.second;
+            if (source.dims.empty()) continue;
+            source.ToDevice(DataDevice::CPU);
+            const bool qkv = name.find(".attn.qkv.") != std::string::npos;
+            const bool column = qkv || name.find(".mlp.linear_fc1.") != std::string::npos;
+            const bool row = name.find(".attn.proj.weight") != std::string::npos ||
+                             name.find(".mlp.linear_fc2.weight") != std::string::npos;
+            const bool rowBias = name.find(".attn.proj.bias") != std::string::npos ||
+                                 name.find(".mlp.linear_fc2.bias") != std::string::npos;
+            if (rowBias)
+                AssertInFastLLM(source.Count(0) == visionHiddenSize, "Invalid vision TP bias shape: " + name);
+
+            // Split Q, K and V separately along their head ranges.
+            auto dims = source.dims;
+            size_t block = 0;
+            int slices = 0;
+            if (column || row) {
+                const int parts = qkv ? 3 : 1, axis = row ? 1 : 0;
+                AssertInFastLLM(dims.size() <= 2 && axis < (int)dims.size() &&
+                                dims[axis] > 0 && dims[axis] % (parts * count) == 0,
+                                "Invalid vision TP weight shape: " + name);
+                dims[axis] /= count;
+                const size_t inner = !row && dims.size() == 2 ? dims[1] : 1;
+                block = (dims[axis] / parts) * inner * source.unitSize;
+                slices = row ? dims[0] : parts;
+            }
+            for (int r = 0; r < count; ++r) {
+                Data &target = ranks[r].weights[name];
+                if (column || row) {
+                    target.dataType = source.dataType;
+                    target.Resize(dims);
+                    target.Allocate(false);
+                    for (int i = 0; i < slices; ++i)
+                        std::memcpy(target.cpuData + i * block, source.cpuData + (i * count + r) * block, block);
+                } else {
+                    target.CopyFrom(source);
+                }
+                if (rowBias && target.dataType != FLOAT32) ToDataTypeForceCPU(target, FLOAT32);
+                target.isModelWeight = true;
+                target.ToDevice(DataDevice::CUDA, std::vector<int>{tp.devices[r]});
+            }
+        }
+        tp.visionRanks = std::move(ranks);
+    }
+#endif
+
     void Qwen4ExpModel::Prepare() {
 #ifdef USE_CUDA
         const char *setting = std::getenv("FASTLLM_QWEN35_MM_MAX_PATCHES");
         const int patches = setting ? std::atoi(setting) : 0;
         if (patches <= 0 || visionWorkspace || threadTpRank >= 0 || visionDepth == 0) return;
-        const char *overrideDevice = std::getenv("FASTLLM_QWEN4_VISION_DEVICE");
-        const std::string device = overrideDevice && *overrideDevice && std::string(overrideDevice) != "auto"
-            ? overrideDevice : SelectDeviceFromMap(deviceMap, 1, std::max(1, block_cnt));
+        const std::string device = VisionDevice();
         if (!Qwen4StartsWith(device, "cuda")) return;
 
         Qwen4CudaDeviceGuard guard;
@@ -4211,10 +4312,28 @@ namespace fastllm {
         AssertInFastLLM(patches >= merge * merge, "Vision patch budget is smaller than a merged token.");
         WarmVisionCudaWeights(gpu);
         const size_t bytes = VisionWorkspaceBytes(patches);
-        visionWorkspace = std::make_shared<CudaWorkspace>(gpu, bytes);
+        auto rootWorkspace = std::make_shared<CudaWorkspace>(gpu, bytes);
+#if !defined(USE_ROCM)
+        if (threadTpState && !threadTpState->visionRanks.empty()) {
+            const auto &devices = threadTpState->devices;
+            std::vector<std::shared_ptr<CudaWorkspace>> workspaces(devices.size());
+            const size_t peerBytes = VisionWorkspaceBytes(patches, false);
+            for (size_t r = 1; r < devices.size(); ++r)
+                workspaces[r] = std::make_shared<CudaWorkspace>(devices[r], peerBytes);
+            for (size_t r = 1; r < devices.size(); ++r)
+                threadTpState->visionRanks[r].workspace = std::move(workspaces[r]);
+            printf("[Vision] Encoder TP=%zu, up to %d patches per item before KV allocation:", devices.size(), patches);
+            for (size_t r = 0; r < devices.size(); ++r)
+                printf(" cuda:%d %.0f MiB", devices[r], (r == 0 ? bytes : peerBytes) / 1048576.0);
+            printf(".\n");
+        } else
+#endif
+        {
+            printf("[Vision] Reserved %.0f MiB on cuda:%d for up to %d patches per item before KV allocation.\n",
+                   bytes / 1048576.0, gpu, patches);
+        }
+        visionWorkspace = std::move(rootWorkspace);
         visionWorkspaceMaxPatches = patches;
-        printf("[Vision] Reserved %.0f MiB on cuda:%d for up to %d patches per item before KV allocation.\n",
-               bytes / 1048576.0, gpu, patches);
 #endif
     }
 
@@ -4233,7 +4352,8 @@ namespace fastllm {
                 this->visionIntermediateSize > 0 &&
                 this->visionOutHiddenSize > 0 &&
                 this->visionNumPositionEmbeddings > 0 &&
-                this->visionNumGridPerSide > 0,
+                this->visionNumGridPerSide > 0 && this->visionPatchSize > 0 &&
+                this->visionTemporalPatchSize > 0 && this->visionSpatialMergeSize > 0,
             "Qwen4-Exp vision_config is incomplete.");
         AssertInFastLLM(
             this->visionHiddenSize % this->visionNumHeads == 0 &&
@@ -4282,6 +4402,9 @@ namespace fastllm {
             patchWeight.Reshape({this->visionHiddenSize, patchDim});
         }
 
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        PrepareVisionRanks();
+#endif
         this->visionPrepared = true;
     }
 
@@ -4328,6 +4451,105 @@ namespace fastllm {
         }
     }
 
+    void Qwen4ExpModel::RunVisionBlocks(std::unordered_map<std::string, Data> &weights, Data &hiddenStates,
+            const std::vector<float> &positionsH, const std::vector<float> &positionsW,
+            int temporalChunks, int spatialPatchCount, int heads, int rankDevice) {
+        const int patchCount = temporalChunks * spatialPatchCount;
+        const float attentionScale = std::pow((float)visionHeadDim, -0.5f);
+        const int localWidth = heads * visionHeadDim;
+
+        auto projectResidual = [&](Data &x, Data &w, Data &bias, Data &residual) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (rankDevice >= 0) {
+                // Preserve the unsharded projection's activation precision, but
+                // combine row shards in FP32 before rounding and adding bias.
+                const bool floatInput = x.dataType == FLOAT32;
+                if (floatInput) ToDataType(x, FLOAT16);
+                Data partial(FLOAT32);
+                auto shape = x.dims;
+                shape.back() = w.dims[0];
+                partial.Resize(shape);
+                partial.ToDevice(DataDevice::CUDA, {rankDevice}, false);
+                partial.Allocate(false);
+                AssertInFastLLM(FastllmCudaVisionLinearFloat32(x, w, partial),
+                                "Vision TP partial projection failed.");
+                threadTpState->Barrier();
+                FastllmNcclAllReduceNoCustom(partial.cudaData, partial.cudaData,
+                    partial.Count(0), FLOAT32, rankDevice);
+                FastllmCudaVisionProjectionResidual(partial, bias, residual, floatInput);
+                return;
+            }
+#endif
+            Data out;
+            Linear(x, w, bias, out);
+            if (out.dataType != residual.dataType) ToDataType(out, residual.dataType);
+            AddTo(residual, out);
+        };
+        Data positionH(FLOAT32, {1, patchCount}, positionsH);
+        Data positionW(FLOAT32, {1, patchCount}, positionsW);
+        Data visionAngles;
+        for (int layer = 0; layer < this->visionDepth; layer++) {
+            Data blockInput, qkv, attentionOutput;
+            const std::string prefix = visualPrefix + "blocks." +
+                std::to_string(layer);
+            LayerNorm(
+                hiddenStates, weights[prefix + ".norm1.weight"],
+                weights[prefix + ".norm1.bias"], -1, blockInput);
+            Linear(
+                blockInput, weights[prefix + ".attn.qkv.weight"],
+                weights[prefix + ".attn.qkv.bias"], qkv);
+            blockInput.FreeSpace();
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (!FastllmCudaVisionAttention(qkv, positionH, positionW, visionAngles,
+                                            temporalChunks, heads, visionHeadDim, attentionOutput))
+#endif
+            {
+                Data query, key, value;
+                Split(qkv, -1, 0, localWidth, query);
+                Split(qkv, -1, localWidth, 2 * localWidth, key);
+                Split(qkv, -1, 2 * localWidth, 3 * localWidth, value);
+                qkv.FreeSpace();
+                for (Data *part : {&query, &key, &value})
+                    part->Reshape({1, patchCount, heads, visionHeadDim});
+                ApplyVisionRotary(query, positionH, positionW);
+                ApplyVisionRotary(key, positionH, positionW);
+                for (Data *part : {&query, &key, &value}) {
+                    PermuteSelf(*part, {0, 2, 1, 3});
+                    part->Reshape({heads * temporalChunks, spatialPatchCount, visionHeadDim});
+                }
+                Attention(query, key, value, *GetEmptyData(), attentionOutput, 1, attentionScale, 2);
+                query.FreeSpace();
+                key.FreeSpace();
+                value.FreeSpace();
+                attentionOutput.Reshape({heads, temporalChunks, spatialPatchCount, visionHeadDim});
+                PermuteSelf(attentionOutput, {1, 2, 0, 3});
+                attentionOutput.Reshape({1, patchCount, localWidth});
+            }
+            qkv.FreeSpace();
+            projectResidual(attentionOutput, weights[prefix + ".attn.proj.weight"],
+                            weights[prefix + ".attn.proj.bias"], hiddenStates);
+            attentionOutput.FreeSpace();
+
+            // Norm and both MLP projections are independent per patch. Only attention
+            // needs the complete spatial sequence. Preserve the original FP32 GELU.
+            for (int start = 0; start < patchCount; start += visionMlpChunkRows) {
+                const int rows = std::min(visionMlpChunkRows, patchCount - start);
+                Data residual, norm, intermediate;
+                residual.FakeFrom(hiddenStates, (size_t)start * visionHiddenSize * hiddenStates.unitSize);
+                residual.Resize({1, rows, visionHiddenSize});
+                residual.dataDeviceIds = hiddenStates.dataDeviceIds;
+                LayerNorm(residual, weights[prefix + ".norm2.weight"],
+                          weights[prefix + ".norm2.bias"], -1, norm);
+                Linear(norm, weights[prefix + ".mlp.linear_fc1.weight"],
+                       weights[prefix + ".mlp.linear_fc1.bias"], intermediate);
+                if (intermediate.dataType != FLOAT32) ToDataType(intermediate, FLOAT32);
+                GeluNew(intermediate, intermediate);
+                projectResidual(intermediate, weights[prefix + ".mlp.linear_fc2.weight"],
+                                weights[prefix + ".mlp.linear_fc2.bias"], residual);
+            }
+        }
+    }
+
     void Qwen4ExpModel::EncodeVisualItems(
             const std::vector<Data *> &rawInputs,
             const Data *gridThwData, bool isVideo,
@@ -4366,24 +4588,11 @@ namespace fastllm {
             visualPrefix + "patch_embed.proj.weight";
         const std::string patchBiasName =
             visualPrefix + "patch_embed.proj.bias";
-        const float attentionScale =
-            std::pow((float)this->visionHeadDim, -0.5f);
-        std::string visionDevice = SelectDeviceFromMap(
-            this->deviceMap, 1, std::max(1, this->block_cnt));
-        const char *visionOverride = std::getenv("FASTLLM_QWEN4_VISION_DEVICE");
-        if (visionOverride && visionOverride[0] && std::string(visionOverride) != "auto") {
-            visionDevice = visionOverride;
-            AssertInFastLLM(visionDevice == "cpu" || visionDevice == "cuda" ||
-                Qwen4StartsWith(visionDevice, "cuda:"),
-                "Qwen4 vision device must be auto, cpu, cuda or cuda:N.");
-            ApplyDeviceMap({{visionDevice, 1}}, 1, 1);
-            if (visionDevice == "cpu") {
-                for (auto &entry : this->weight.weight)
-                    if (Qwen4StartsWith(entry.first, visualPrefix))
-                        entry.second.ToDevice(DataDevice::CPU);
-            }
-        } else {
-            ApplyDeviceMap(this->deviceMap, 1, std::max(1, this->block_cnt));
+        const std::string visionDevice = VisionDevice();
+        ApplyDeviceMap({{visionDevice, 1}}, 1, 1);
+        if (visionDevice == "cpu") {
+            for (auto &entry : weight.weight)
+                if (Qwen4StartsWith(entry.first, visualPrefix)) entry.second.ToDevice(DataDevice::CPU);
         }
         // CPU LayerNorm and the vision nonlinearities consume FP32. Keep
         // checkpoint weights in their original representation, but do not
@@ -4470,65 +4679,76 @@ namespace fastllm {
                 sourceWidth = rawCpu.dims[1];
             }
 
-            std::vector<float> patches, positionsH, positionsW;
-            Qwen4BuildVisionPatches(
-                reinterpret_cast<float *>(rawCpu.cpuData),
-                sourceFrames, sourceHeight, sourceWidth,
-                grid[0], grid[1], grid[2], this->visionPatchSize,
-                this->visionTemporalPatchSize,
-                this->visionSpatialMergeSize,
-                this->visionImageMean, this->visionImageStd,
-                patches, positionsH, positionsW);
-
-            const int patchDim = 3 * this->visionTemporalPatchSize *
-                this->visionPatchSize * this->visionPatchSize;
-            const int temporalChunks = grid[0];
-            const int spatialPatchCount = grid[1] * grid[2];
-            AssertInFastLLM(
-                patches.size() == (size_t)patchCount * patchDim &&
-                    positionsH.size() == (size_t)patchCount &&
-                    positionsW.size() == (size_t)patchCount,
-                "Qwen4-Exp vision patch packing size is invalid.");
-
-            Data pixelInput(
-                DataType::FLOAT32, {patchCount, patchDim}, patches);
-            Data pixelOnDevice(pixelInput);
+            const int temporalChunks = grid[0], spatialPatchCount = grid[1] * grid[2];
+            std::vector<float> positionsH, positionsW;
+            Data pixelOnDevice;
             Data &patchWeight = this->weight[patchWeightName];
-            if (patchWeight.dataType == DataType::FLOAT16 ||
-                patchWeight.dataType == DataType::BFLOAT16) {
-                // Match Conv3d.forward in Transformers, which casts pixels to
-                // the patch projection's checkpoint dtype before convolution.
-                ToDataType(pixelOnDevice, patchWeight.dataType);
-            }
-            if (visionDevice == "cpu") {
-                // Preserve checkpoint pixel rounding before host FP32 math.
-                ToDataType(pixelOnDevice, DataType::FLOAT32);
-            }
-#ifdef USE_CUDA
-            if (visionDevice == "cuda" ||
-                Qwen4StartsWith(visionDevice, "cuda:")) {
-                int device = FastllmCudaGetDevice();
-                if (Qwen4StartsWith(visionDevice, "cuda:")) {
-                    try {
-                        device = std::stoi(visionDevice.substr(5));
-                    } catch (...) {
-                        AssertInFastLLM(
-                            false,
-                            "Qwen4-Exp vision received an invalid CUDA device name.");
-                    }
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            const int merge = visionSpatialMergeSize;
+            if (gpu >= 0 && patchWeight.dataType == FLOAT16 &&
+                sourceHeight == (int64_t)grid[1] * visionPatchSize &&
+                sourceWidth == (int64_t)grid[2] * visionPatchSize &&
+                grid[1] % merge == 0 && grid[2] % merge == 0 &&
+                grid[0] == (sourceFrames + visionTemporalPatchSize - 1) / visionTemporalPatchSize) {
+                FastllmCudaVisionPackPixels(rawCpu, pixelOnDevice, gpu, sourceFrames, grid[1], grid[2],
+                                            visionPatchSize, visionTemporalPatchSize, merge,
+                                            visionImageMean, visionImageStd);
+                positionsH.resize(patchCount);
+                positionsW.resize(patchCount);
+                for (int i = 0; i < patchCount; ++i) {
+                    int block = (i % spatialPatchCount) / (merge * merge);
+                    positionsH[i] = (block / (grid[2] / merge)) * merge + i / merge % merge;
+                    positionsW[i] = (block % (grid[2] / merge)) * merge + i % merge;
                 }
-                pixelOnDevice.ToDevice(
-                    DataDevice::CUDA, std::vector<int>({device}));
             } else
 #endif
-            if (patchWeight.dataDevice != DataDevice::CPU) {
-                if (!patchWeight.dataDeviceIds.empty()) {
-                    pixelOnDevice.ToDevice(
-                        patchWeight.dataDevice, patchWeight.dataDeviceIds);
-                } else {
-                    pixelOnDevice.ToDevice(patchWeight.dataDevice);
+            {
+                std::vector<float> patches;
+                Qwen4BuildVisionPatches(
+                    reinterpret_cast<float *>(rawCpu.cpuData),
+                    sourceFrames, sourceHeight, sourceWidth,
+                    grid[0], grid[1], grid[2], this->visionPatchSize,
+                    this->visionTemporalPatchSize,
+                    this->visionSpatialMergeSize,
+                    this->visionImageMean, this->visionImageStd,
+                    patches, positionsH, positionsW);
+
+                const int patchDim = 3 * this->visionTemporalPatchSize *
+                    this->visionPatchSize * this->visionPatchSize;
+                AssertInFastLLM(
+                    patches.size() == (size_t)patchCount * patchDim &&
+                        positionsH.size() == (size_t)patchCount &&
+                        positionsW.size() == (size_t)patchCount,
+                    "Qwen4-Exp vision patch packing size is invalid.");
+
+                Data pixelInput(
+                    DataType::FLOAT32, {patchCount, patchDim}, patches);
+                pixelOnDevice.CopyFrom(pixelInput);
+                if (patchWeight.dataType == DataType::FLOAT16 ||
+                    patchWeight.dataType == DataType::BFLOAT16) {
+                    // Match Conv3d.forward in Transformers, which casts pixels to
+                    // the patch projection's checkpoint dtype before convolution.
+                    ToDataType(pixelOnDevice, patchWeight.dataType);
+                }
+                if (visionDevice == "cpu") {
+                    // Preserve checkpoint pixel rounding before host FP32 math.
+                    ToDataType(pixelOnDevice, DataType::FLOAT32);
+                }
+#ifdef USE_CUDA
+                if (gpu >= 0) {
+                    pixelOnDevice.ToDevice(DataDevice::CUDA, std::vector<int>{gpu});
+                } else
+#endif
+                if (patchWeight.dataDevice != DataDevice::CPU) {
+                    if (!patchWeight.dataDeviceIds.empty()) {
+                        pixelOnDevice.ToDevice(
+                            patchWeight.dataDevice, patchWeight.dataDeviceIds);
+                    } else {
+                        pixelOnDevice.ToDevice(patchWeight.dataDevice);
+                    }
                 }
             }
+            rawCpu.FreeSpace();
             Data hiddenStates;
             Linear(pixelOnDevice, patchWeight,
                    this->weight[patchBiasName], hiddenStates);
@@ -4539,121 +4759,70 @@ namespace fastllm {
             hiddenStates.Reshape(
                 {1, patchCount, this->visionHiddenSize});
 
-            Data positionWeight(
-                this->weight[visualPrefix + "pos_embed.weight"]);
-            positionWeight.ToDevice(DataDevice::CPU);
-            if (positionWeight.dataType != DataType::FLOAT32) {
-                ToDataType(positionWeight, DataType::FLOAT32);
+            Data &positionTable = this->weight[visualPrefix + "pos_embed.weight"];
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (!FastllmCudaVisionAddPosition(hiddenStates, positionTable, visionNumGridPerSide,
+                                              grid[1], grid[2], visionSpatialMergeSize))
+#endif
+            {
+                Data positionWeight(positionTable);
                 positionWeight.ToDevice(DataDevice::CPU);
-            }
-            AssertInFastLLM(
-                positionWeight.dims.size() == 2 &&
-                    positionWeight.dims[0] ==
-                        this->visionNumPositionEmbeddings &&
-                    positionWeight.dims[1] == this->visionHiddenSize,
-                "Qwen4-Exp vision position embedding shape is invalid.");
-            std::vector<float> interpolatedPosition;
-            Qwen4BuildInterpolatedPositionEmbedding(
-                reinterpret_cast<float *>(positionWeight.cpuData),
-                this->visionHiddenSize, this->visionNumGridPerSide,
-                grid[0], grid[1], grid[2],
-                this->visionSpatialMergeSize, interpolatedPosition);
-            Data positionEmbedding(
-                DataType::FLOAT32,
-                {1, patchCount, this->visionHiddenSize},
-                interpolatedPosition);
-            positionEmbedding.ToDevice(
-                hiddenStates.dataDevice, hiddenStates.dataDeviceIds);
-            if (positionEmbedding.dataType != hiddenStates.dataType) {
-                ToDataType(positionEmbedding, hiddenStates.dataType);
-            }
-            AddTo(hiddenStates, positionEmbedding);
-            positionEmbedding.FreeSpace();
-
-            Data positionH(
-                DataType::FLOAT32, {1, patchCount}, positionsH);
-            Data positionW(
-                DataType::FLOAT32, {1, patchCount}, positionsW);
-            for (int layer = 0; layer < this->visionDepth; layer++) {
-                Data blockInput, qkv, query, key, value;
-                Data attentionOutput;
-                const std::string prefix = visualPrefix + "blocks." +
-                    std::to_string(layer);
-                LayerNorm(
-                    hiddenStates, this->weight[prefix + ".norm1.weight"],
-                    this->weight[prefix + ".norm1.bias"], -1, blockInput);
-                Linear(
-                    blockInput, this->weight[prefix + ".attn.qkv.weight"],
-                    this->weight[prefix + ".attn.qkv.bias"], qkv);
-                blockInput.FreeSpace();
-                Split(qkv, -1, 0, this->visionHiddenSize, query);
-                Split(qkv, -1, this->visionHiddenSize,
-                      this->visionHiddenSize * 2, key);
-                Split(qkv, -1, this->visionHiddenSize * 2,
-                      this->visionHiddenSize * 3, value);
-                qkv.FreeSpace();
-                query.Reshape({1, patchCount, this->visionNumHeads,
-                               this->visionHeadDim});
-                key.Reshape({1, patchCount, this->visionNumHeads,
-                             this->visionHeadDim});
-                value.Reshape({1, patchCount, this->visionNumHeads,
-                               this->visionHeadDim});
-                ApplyVisionRotary(query, positionH, positionW);
-                ApplyVisionRotary(key, positionH, positionW);
-                PermuteSelf(query, {0, 2, 1, 3});
-                PermuteSelf(key, {0, 2, 1, 3});
-                PermuteSelf(value, {0, 2, 1, 3});
-                query.Reshape({this->visionNumHeads * temporalChunks,
-                               spatialPatchCount, this->visionHeadDim});
-                key.Reshape({this->visionNumHeads * temporalChunks,
-                             spatialPatchCount, this->visionHeadDim});
-                value.Reshape({this->visionNumHeads * temporalChunks,
-                               spatialPatchCount, this->visionHeadDim});
-                Attention(query, key, value, *GetEmptyData(),
-                          attentionOutput, 1, attentionScale, 2);
-                query.FreeSpace();
-                key.FreeSpace();
-                value.FreeSpace();
-                attentionOutput.Reshape(
-                    {this->visionNumHeads, temporalChunks,
-                     spatialPatchCount, this->visionHeadDim});
-                PermuteSelf(attentionOutput, {1, 2, 0, 3});
-                attentionOutput.Reshape(
-                    {1, patchCount, this->visionHiddenSize});
-                // Linear cannot overwrite its input: host output-column
-                // workers still read that input while other workers write.
-                Data projectedAttention;
-                Linear(
-                    attentionOutput,
-                    this->weight[prefix + ".attn.proj.weight"],
-                    this->weight[prefix + ".attn.proj.bias"],
-                    projectedAttention);
-                attentionOutput.FreeSpace();
-                if (projectedAttention.dataType != hiddenStates.dataType) {
-                    ToDataType(projectedAttention, hiddenStates.dataType);
+                if (positionWeight.dataType != DataType::FLOAT32) {
+                    ToDataType(positionWeight, DataType::FLOAT32);
+                    positionWeight.ToDevice(DataDevice::CPU);
                 }
-                AddTo(hiddenStates, projectedAttention);
-                projectedAttention.FreeSpace();
-
-                // Norm and both MLP projections are independent per patch. Only attention
-                // needs the complete spatial sequence. Preserve the original FP32 GELU.
-                for (int start = 0; start < patchCount; start += visionMlpChunkRows) {
-                    const int rows = std::min(visionMlpChunkRows, patchCount - start);
-                    Data residual, norm, intermediate, output;
-                    residual.FakeFrom(hiddenStates, (size_t)start * visionHiddenSize * hiddenStates.unitSize);
-                    residual.Resize({1, rows, visionHiddenSize});
-                    residual.dataDeviceIds = hiddenStates.dataDeviceIds;
-                    LayerNorm(residual, this->weight[prefix + ".norm2.weight"],
-                              this->weight[prefix + ".norm2.bias"], -1, norm);
-                    Linear(norm, this->weight[prefix + ".mlp.linear_fc1.weight"],
-                           this->weight[prefix + ".mlp.linear_fc1.bias"], intermediate);
-                    if (intermediate.dataType != FLOAT32) ToDataType(intermediate, FLOAT32);
-                    GeluNew(intermediate, intermediate);
-                    Linear(intermediate, this->weight[prefix + ".mlp.linear_fc2.weight"],
-                           this->weight[prefix + ".mlp.linear_fc2.bias"], output);
-                    if (output.dataType != hiddenStates.dataType) ToDataType(output, hiddenStates.dataType);
-                    AddTo(residual, output);
+                AssertInFastLLM(
+                    positionWeight.dims.size() == 2 &&
+                        positionWeight.dims[0] ==
+                            this->visionNumPositionEmbeddings &&
+                        positionWeight.dims[1] == this->visionHiddenSize,
+                    "Qwen4-Exp vision position embedding shape is invalid.");
+                std::vector<float> interpolatedPosition;
+                Qwen4BuildInterpolatedPositionEmbedding(
+                    reinterpret_cast<float *>(positionWeight.cpuData),
+                    this->visionHiddenSize, this->visionNumGridPerSide,
+                    grid[0], grid[1], grid[2],
+                    this->visionSpatialMergeSize, interpolatedPosition);
+                Data positionEmbedding(
+                    DataType::FLOAT32,
+                    {1, patchCount, this->visionHiddenSize},
+                    interpolatedPosition);
+                positionEmbedding.ToDevice(
+                    hiddenStates.dataDevice, hiddenStates.dataDeviceIds);
+                if (positionEmbedding.dataType != hiddenStates.dataType) {
+                    ToDataType(positionEmbedding, hiddenStates.dataType);
                 }
+                AddTo(hiddenStates, positionEmbedding);
+            }
+
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (threadTpState && !threadTpState->visionRanks.empty()) {
+                auto &tp = *threadTpState;
+                AssertInFastLLM(hiddenStates.Count(0) <= INT_MAX, "Vision TP collective exceeds its element limit.");
+                std::lock_guard<std::mutex> lock(tp.forwardMutex);
+                FastllmCudaSyncCurrentThreadStream();
+                tp.RunRanks([&](int r) {
+                    const int device = tp.devices[r];
+                    auto &rank = tp.visionRanks[r];
+                    CudaWorkspaceScope rankWorkspace(r == 0 ? scratch : rank.workspace);
+                    Data replica(hiddenStates.dataType);
+                    if (r != 0) {
+                        replica.Resize(hiddenStates.dims);
+                        replica.ToDevice(DataDevice::CUDA, {device}, false);
+                        replica.Allocate(false);
+                    }
+                    Data &local = r ? replica : hiddenStates;
+                    tp.Barrier();
+                    FastllmNcclBroadcast(local.cudaData, local.Count(0), local.dataType, tp.devices.front(), device);
+                    RunVisionBlocks(rank.weights, local, positionsH, positionsW, temporalChunks,
+                                    spatialPatchCount, visionNumHeads / tp.devices.size(), device);
+                });
+                FastllmCudaSetDevice(gpu);
+            } else
+#endif
+            {
+                RunVisionBlocks(weight.weight, hiddenStates, positionsH, positionsW, temporalChunks,
+                                spatialPatchCount, visionNumHeads, -1);
             }
 
             Data mergerInput;
@@ -4661,6 +4830,7 @@ namespace fastllm {
                 hiddenStates, this->weight[visualPrefix + "merger.norm.weight"],
                 this->weight[visualPrefix + "merger.norm.bias"],
                 -1, mergerInput);
+            hiddenStates.FreeSpace();
             const int mergeUnit = this->visionSpatialMergeSize *
                 this->visionSpatialMergeSize;
             AssertInFastLLM(
@@ -4675,6 +4845,7 @@ namespace fastllm {
                 this->weight[visualPrefix + "merger.linear_fc1.weight"],
                 this->weight[visualPrefix + "merger.linear_fc1.bias"],
                 mergerHidden);
+            mergerInput.FreeSpace();
             if (mergerHidden.dataType != DataType::FLOAT32) {
                 ToDataType(mergerHidden, DataType::FLOAT32);
             }

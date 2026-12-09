@@ -623,7 +623,7 @@ namespace fastllm {
         int visionWorkspaceMaxPatches = 0;
         bool visionCudaWarmed = false;
         void WarmVisionCudaWeights(int device);
-        size_t VisionWorkspaceBytes(int patches) const;
+        size_t VisionWorkspaceBytes(int patches, bool primaryRank = true) const;
         int visionDepth = 0;
         int visionHiddenSize = 0;
         int visionNumHeads = 0;
@@ -701,6 +701,13 @@ namespace fastllm {
         void PrepareMtpDraftSubsetHead();
         bool IsLinearAttentionLayer(int layer) const;
         void PrepareVision();
+        std::string VisionDevice() const;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        void PrepareVisionRanks();
+#endif
+        void RunVisionBlocks(std::unordered_map<std::string, Data> &weights, Data &hiddenStates,
+                             const std::vector<float> &positionsH, const std::vector<float> &positionsW,
+                             int temporalChunks, int spatialPatchCount, int heads, int rankDevice);
         void ApplyVisionRotary(Data &input, const Data &posX,
                                const Data &posY);
         void ApplyTextRotary(Data &input, const Data &positionIds);
