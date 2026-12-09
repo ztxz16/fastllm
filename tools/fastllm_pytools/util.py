@@ -2176,8 +2176,8 @@ def make_normal_llm_model(args, startup_progress = None):
         raise ValueError("--attn-dp-size must be positive")
     if attention_dp > 1:
         if is_qwen38_flash_next_model:
-            if attention_dp != 2 or getattr(args, "ep", None) != 2 or speculative_algorithm not in ("", "none"):
-                raise ValueError("Experimental Qwen4 Attention DP requires DP2, EP2 and ordinary text inference")
+            if attention_dp != 2 or getattr(args, "ep", None) != 2 or speculative_algorithm not in ("", "none", "dflash"):
+                raise ValueError("Experimental Qwen4 Attention DP requires DP2, EP2 and ordinary or DFlash2 text inference")
             if getattr(args, "kvmem", None) is not None:
                 raise ValueError("Experimental Qwen4 Attention DP requires device-local KV")
             prefix = getattr(args, "prefix_cache", "") or os.environ.get("FASTLLM_PREFIX_CACHE", "")
@@ -2193,7 +2193,7 @@ def make_normal_llm_model(args, startup_progress = None):
         world = _thread_tp_cuda_device_count(getattr(args, "tp", ""))
         if world < attention_dp or world % attention_dp:
             raise ValueError("--attn-dp-size must divide the total --tp device count")
-        if speculative_algorithm not in ("", "none", "dspark"):
+        if speculative_algorithm not in ("", "none", "dspark") and not (is_qwen38_flash_next_model and speculative_algorithm == "dflash"):
             raise ValueError("Attention DP currently supports DSpark or ordinary decoding")
     if (prefill_batch_tokens == 0 and not (prefill_batch_auto and attention_dp > 1) and
             (any(prefill_values[1:]) or any(prefill_scheduling.values()))):

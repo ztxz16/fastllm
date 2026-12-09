@@ -203,6 +203,7 @@ namespace fastllm {
         std::unique_ptr<ThreadTpState> threadTpState;
         ThreadTpState *threadTpOwner = nullptr;
         int threadTpRank = -1;
+        ThreadTpState *attentionDpExpertGroup = nullptr;
         int attentionDpRank = -1;
         using DpCache = std::vector<std::pair<Data, Data>>;
         std::vector<int> ForwardDpRequests(const Data &ids, const std::vector<Data*> &masks,

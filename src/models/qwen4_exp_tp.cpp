@@ -621,11 +621,14 @@ namespace fastllm {
                     }
                 }
             }
-            if (rank > 0) model->dflash.reset();
+            if (rank > 0 && !tp.attentionDp2) model->dflash.reset();
             tp.ranks.push_back(std::move(model));
         }
         bool tp2DraftHead = false;
-        if (this->dflash != nullptr) {
+        if (tp.attentionDp2 && dflash) {
+            tp.hasDFlash = true;
+            tp.dflashLookahead = dflash->Lookahead();
+        } else if (this->dflash != nullptr) {
             tp.hasDFlash = true;
             tp.dflashLookahead = this->dflash->Lookahead();
             if (!tp.ranks[0]->dflash) {
@@ -648,6 +651,13 @@ namespace fastllm {
         std::sort(names.begin(), names.end());
         for (const std::string &name : names) {
             Data &source = weight.weight.at(name);
+            if (tp.attentionDp2 && tp.hasDFlash && name.rfind("dflash.", 0) == 0) {
+                source.ToDevice(CPU);
+                for (int r = 0; r < count; ++r)
+                    Qwen4CopyTpReplica(source, tp.ranks[r]->weight[name], devices[r]);
+                source.FreeSpace();
+                continue;
+            }
             if (name.find(languagePrefix) != 0 && name != "lm_head.weight" &&
                 name.find("mtp.") != 0)
                 continue;
@@ -760,7 +770,14 @@ namespace fastllm {
             }
         }
 #endif
-        if (tp.hasDFlash && tp.ranks[0]->dflash) {
+        if (tp.attentionDp2 && tp.hasDFlash) {
+            for (int r = 0; r < count; ++r) {
+                auto &local = *tp.ranks[r];
+                local.dflash->BindForTpRank0(local, devices[r]);
+                local.dflash->BindEmbedding(local, devices[r]);
+            }
+            std::printf("[Qwen4 DP2/EP2] DFlash2 on both attention owners, lookahead=%d.\n", tp.dflashLookahead);
+        } else if (tp.hasDFlash && tp.ranks[0]->dflash) {
             tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], devices[0]);
             if (tp2DraftHead) {
                 tp.ranks[0]->dflash->BindTp2DraftHeads(
@@ -771,6 +788,8 @@ namespace fastllm {
             rank->PrepareMoEExecutionPlans();
             if (tp.attentionDp2) {
                 rank->attentionDpRank = rank->threadTpRank;
+                rank->attentionDpExpertGroup = &tp;
+                if (tp.hasDFlash) rank->threadTpOwner = nullptr;
                 rank->threadTpRank = -1; // Rank-local dense layers and request state.
             }
         }
@@ -998,6 +1017,20 @@ namespace fastllm {
 
         // Keep the cache and all rank queues alive through a scheduler read or pop.
         std::lock_guard<std::mutex> guard(forwardMutex);
+        if (attentionDp2) {
+            auto owner = dpOwners.find(key);
+            if (owner == dpOwners.end()) return output;
+            auto &states = ranks[owner->second]->requestStates;
+            auto state = states.find(key);
+            if (state == states.end() || !state->second.mtpState) return output;
+            auto &mtp = *state->second.mtpState;
+            output.hasProposals = !mtp.proposals.empty();
+            if (!mtp.pendingOutputTokens.empty()) {
+                output.pendingToken = mtp.pendingOutputTokens.front();
+                if (consumePending) mtp.pendingOutputTokens.pop_front();
+            }
+            return output;
+        }
         const auto it = caches.find(key);
         if (it == caches.end() || !it->second || it->second->failed) return output;
         const auto &cache = *it->second;
