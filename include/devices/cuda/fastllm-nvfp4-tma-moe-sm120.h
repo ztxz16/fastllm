@@ -1,5 +1,7 @@
 #pragma once
 
+#include "utils/moe_prefill_precision.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -46,16 +48,18 @@ bool SwizzleExpertScales(const uint8_t *src, uint8_t *dst, int rows, int k, void
 // Execute opt-in SM120 TMA NVFP4 W4A4 routed MoE prefill (returns false to fall back to W4A16).
 bool ExecutePrefill(const PrefillParams &params);
 
-// Thread-local opt-in scope (strictly OFF by default unless user requests --moe_atype nvfp4 or FASTLLM_MOE_W4A4=1).
-bool IsOptInW4A4Active();
-void SetThreadOptInW4A4(bool enabled);
+Nvfp4PrefillMode GetW4A4Mode();
+void SetW4A4Mode(Nvfp4PrefillMode mode);
+inline bool IsOptInW4A4Active() { return GetW4A4Mode() != Nvfp4PrefillMode::Disabled; }
 
 struct OptInW4A4Scope {
-    bool prev;
-    explicit OptInW4A4Scope(bool enabled) : prev(IsOptInW4A4Active()) {
-        SetThreadOptInW4A4(enabled);
+    Nvfp4PrefillMode previous;
+    explicit OptInW4A4Scope(Nvfp4PrefillMode mode) : previous(GetW4A4Mode()) {
+        SetW4A4Mode(mode);
     }
-    ~OptInW4A4Scope() { SetThreadOptInW4A4(prev); }
+    ~OptInW4A4Scope() { SetW4A4Mode(previous); }
+    OptInW4A4Scope(const OptInW4A4Scope &) = delete;
+    OptInW4A4Scope &operator=(const OptInW4A4Scope &) = delete;
 };
 
 } // namespace fastllm::cuda::nvfp4_tma_moe

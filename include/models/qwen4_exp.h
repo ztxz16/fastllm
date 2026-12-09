@@ -7,6 +7,7 @@
 
 #include "qwen3_next.h"
 #include "utils/execution_mode.h"
+#include "utils/moe_prefill_precision.h"
 #include "utils/image_embedding_cache.h"
 #include "devices/disk/diskdevice.h"
 
@@ -43,6 +44,7 @@ namespace fastllm {
 
         void InitParams() override;
         void SetMoeAtype(DataType type) override;
+        void SetNvfp4PrefillMode(Nvfp4PrefillMode mode);
         void Prepare() override;
         bool DeferDenseWeight(const std::string &name) const override;
         bool RetainCudaWorkspace() const override;
@@ -201,6 +203,7 @@ namespace fastllm {
         int StreamingThreadTpExpertLayer(const std::string &weightName) const;
         int StreamingThreadTpReplicaLayer(const std::string &weightName) const;
         bool IsStreamingHybridBackboneWeight(const std::string &weightName) const;
+        Nvfp4PrefillMode nvfp4Prefill = Nvfp4PrefillMode::Disabled;
         bool loadingHybridBackbone = false;
         void FinishHybridBackboneLoad();
         int SplitThreadTpWeight(const std::string &name, Data &source);

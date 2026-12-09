@@ -38,8 +38,7 @@ namespace fastllm {
             const std::function<void()> &sharedGraph,
             const Data *precomputedHalfInput) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        fastllm::cuda::nvfp4_tma_moe::OptInW4A4Scope optInW4A4Scope(
-            useCustomMoeAtype && moeAtype == DataType::FP4_E2M1);
+        fastllm::cuda::nvfp4_tma_moe::OptInW4A4Scope optInW4A4Scope(nvfp4Prefill);
 #endif
         const int deviceLayer = plan.deviceLayer;
         const std::string &mlp = plan.mlpPrefix;

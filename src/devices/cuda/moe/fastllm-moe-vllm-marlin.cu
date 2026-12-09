@@ -26,18 +26,9 @@
 #include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
 
 namespace fastllm::cuda::nvfp4_tma_moe {
-namespace {
-thread_local bool gThreadOptInW4A4 = false;
-bool EnvOptInW4A4() {
-    static const bool enabled = []() {
-        const char *env = std::getenv("FASTLLM_MOE_W4A4");
-        return env && env[0] == '1' && env[1] == '\0';
-    }();
-    return enabled;
-}
-} // namespace
-bool IsOptInW4A4Active() { return gThreadOptInW4A4 || EnvOptInW4A4(); }
-void SetThreadOptInW4A4(bool enabled) { gThreadOptInW4A4 = enabled; }
+static thread_local Nvfp4PrefillMode w4a4Mode = Nvfp4PrefillMode::Disabled;
+Nvfp4PrefillMode GetW4A4Mode() { return w4a4Mode; }
+void SetW4A4Mode(Nvfp4PrefillMode mode) { w4a4Mode = mode; }
 } // namespace fastllm::cuda::nvfp4_tma_moe
 
 #include "devices/cuda/low_latency/router.cuh"

@@ -7,6 +7,7 @@
 #include "models/naive_n05_flash.h"
 #include "models/clover.h"
 #include "models/inkling2.h"
+#include "models/qwen4_exp.h"
 #include "models/hy4_flash.h"
 #include "parallel/model.h"
 #include "devices/disk/diskdevice.h"
@@ -839,10 +840,17 @@ extern "C" {
             model->SetMoeAtype(fastllm::DataType::FLOAT32);
         } else if (atypeStr == "mxfp8") {
             model->SetMoeAtype(fastllm::DataType::FP8_E4M3);
+        } else if (atypeStr == "nvfp4-fast") {
+            auto *qwen = dynamic_cast<fastllm::Qwen4ExpModel *>(model);
+            if (!qwen) {
+                fastllm::ErrorInFastLLM("nvfp4-fast MoE activation requires a Qwen4 model.");
+                return;
+            }
+            qwen->SetNvfp4PrefillMode(fastllm::Nvfp4PrefillMode::Fast);
         } else if (atypeStr == "nvfp4" || atypeStr == "fp4") {
             model->SetMoeAtype(fastllm::DataType::FP4_E2M1);
         } else {
-            fastllm::ErrorInFastLLM("set_model_moe_atype error: moe_atype should be auto, float32, float16, bfloat16, mxfp8 (ERNIE SM120 TP4), or nvfp4 (Qwen4 SM120 opt-in W4A4).");
+            fastllm::ErrorInFastLLM("set_model_moe_atype error: moe_atype should be auto, float32, float16, bfloat16, mxfp8 (ERNIE SM120 TP4), or nvfp4/nvfp4-fast (Qwen4 SM120 opt-in W4A4).");
         }
         return;
     }

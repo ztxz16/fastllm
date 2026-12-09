@@ -2046,12 +2046,17 @@ namespace fastllm {
 #endif
     }
 
+    void Qwen4ExpModel::SetNvfp4PrefillMode(Nvfp4PrefillMode mode) {
+        basellm::SetMoeAtype(DataType::DATA_AUTO_NONE);
+        nvfp4Prefill = mode;
+    }
+
     void Qwen4ExpModel::SetMoeAtype(DataType type) {
         if (type == DataType::FP4_E2M1) {
-            this->moeAtype = type;
-            this->useCustomMoeAtype = true;
+            SetNvfp4PrefillMode(Nvfp4PrefillMode::Ordered);
         } else {
             basellm::SetMoeAtype(type);
+            nvfp4Prefill = Nvfp4PrefillMode::Disabled;
         }
     }
 
