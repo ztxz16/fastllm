@@ -592,7 +592,7 @@ static __global__ void Sm75Nvfp4Decode(
     constexpr int n = Gate ? Inter * 2 : 2048, k = Gate ? 2048 : Inter;
     marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE2M1f.id(),
         marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(),
-        128, 1, NBlocks, KBlocks, true, 2, 1, false, false, false, false, false, 0, true>(
+        128, 1, NBlocks, KBlocks, true, 2, 1, false, false, true, false, false, 0, true>(
         a, b, c, tmp, nullptr, nullptr, scales, global, nullptr, nullptr,
         sorted, expertIds, padded, scores, Gate ? 8 : 1, !Gate && multiply,
         k / 16, rows, n, k, locks, false, false, true, blockIdx.x, gridDim.x, blockIdx.y);
@@ -601,9 +601,8 @@ static __global__ void Sm75Nvfp4Decode(
 
 static void ConfigureSm75Nvfp4DecodeKernels() {
     MarlinMoeKernelFn sm75Kernels[] = {
-        Sm75Nvfp4Decode<true, 4, 8, 256>, Sm75Nvfp4Decode<true, 8, 4, 256>,
-        Sm75Nvfp4Decode<false, 8, 4, 256>, Sm75Nvfp4Decode<true, 4, 8, 512>,
-        Sm75Nvfp4Decode<true, 8, 4, 512>, Sm75Nvfp4Decode<false, 8, 4, 512>,
+        Sm75Nvfp4Decode<true, 4, 8, 256>, Sm75Nvfp4Decode<false, 8, 4, 256>,
+        Sm75Nvfp4Decode<true, 4, 8, 512>, Sm75Nvfp4Decode<false, 8, 4, 512>,
     };
     for (MarlinMoeKernelFn k : sm75Kernels) {
         if (cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -656,23 +655,17 @@ static bool LaunchNvfp4E4M3MarlinMoe(
     int sharedMemory = GetNvfp4E4M3MarlinMoeSharedMemorySize(
         gate && !shortN, smallBatch, bf16, narrowPrefill);
     if (sm75Decode) {
-        // The gate has enough routes to fill the wider N128 tile at four tokens.
-        const bool narrowN = gate && rows < 4;
+        // Keep the K tile and its reduction order independent of how many
+        // later draft tokens route to this expert.
         const int inter = gate ? (outputColumns / 2) : inputColumns;
         if (inter == 256) {
-            kernel = narrowN ? Sm75Nvfp4Decode<true, 4, 8, 256> :
-                     gate ? Sm75Nvfp4Decode<true, 8, 4, 256> : Sm75Nvfp4Decode<false, 8, 4, 256>;
+            kernel = gate ? Sm75Nvfp4Decode<true, 4, 8, 256> : Sm75Nvfp4Decode<false, 8, 4, 256>;
         } else {
-            kernel = narrowN ? Sm75Nvfp4Decode<true, 4, 8, 512> :
-                     gate ? Sm75Nvfp4Decode<true, 8, 4, 512> : Sm75Nvfp4Decode<false, 8, 4, 512>;
+            kernel = gate ? Sm75Nvfp4Decode<true, 4, 8, 512> : Sm75Nvfp4Decode<false, 8, 4, 512>;
         }
         threads = 128;
-        sharedMemory = (narrowN ? 16 : 15) * 1024;
-        blocks = sms * (gate && singleToken ? 3 : 4);
-        // Keep split-K on single-token down for numerical agreement with the decode baseline.
-        if (!gate && !singleToken) {
-            blocks = std::min(blocks, rows * (outputColumns / 128));
-        }
+        sharedMemory = (gate ? 16 : 15) * 1024;
+        blocks = sms * 4;
     }
     if (bf16 && smallBatch && singleToken) {
         // Each route owns one padded 8-row block; the selected kernel has

@@ -75,7 +75,8 @@ struct Fixture {
     }
 };
 static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
-                float amplitude = .15f, bool expectMarlin = true, bool spreadRoutes = false, bool w4a8 = false) {
+                float amplitude = .15f, bool expectMarlin = true, bool spreadRoutes = false, bool w4a8 = false,
+                std::vector<uint16_t> *firstRow = nullptr) {
     const int H=f.hidden,I=f.intermediate,E=f.experts;
     bool bf16 = f.weights[2]->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED;
     DataType dtype = bf16 ? DataType::BFLOAT16 : DataType::FLOAT16;
@@ -124,6 +125,14 @@ static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
         half v; std::memcpy(&v,&bits,2); return __half2float(v);
     };
     Cuda(cudaMemcpy(actual.data(),y.cudaData,actual.size()*2,cudaMemcpyDeviceToHost));
+    if (firstRow) {
+        if (firstRow->empty()) {
+            firstRow->assign(actual.begin(), actual.begin() + H);
+        } else {
+            Check(std::equal(firstRow->begin(), firstRow->end(), actual.begin()),
+                  "other routed rows changed the first MoE result");
+        }
+    }
     if (w4a8) {
         // The same planar weights must retain Marlin arithmetic for ordinary callers.
         Data reference(dtype, {m,H});
@@ -619,7 +628,13 @@ int main(int argc, char **argv) { try {
     if (prop.major == 7 && prop.minor == 5 && argc == 1) {
         FastllmCudaSetDevice(0); SetThreads(4);
         Fixture f(43, false, true, 2048, 512, 16, true, true);
-        for (int rows : {1, 2, 3, 4, 5}) Run(f, rows, 8, 0.f, .15f, true, true);
+        std::vector<uint16_t> firstRow;
+        for (int rows : {1, 2, 3, 4, 5, 8, 16})
+            Run(f, rows, 8, 0.f, .15f, true, true, false, &firstRow);
+        Fixture shard(43, false, true, 2048, 256, 16, true, true);
+        firstRow.clear();
+        for (int rows : {1, 4, 8, 16})
+            Run(shard, rows, 8, 0.f, .15f, true, true, false, &firstRow);
         CheckDecodeInputConversion(f);
         return 0;
     }
