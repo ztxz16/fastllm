@@ -1016,7 +1016,8 @@ bool FastllmCudaQwen4AttentionPrepare(
         fastllm::Data &query, fastllm::Data &gate,
         fastllm::Data &keyCache, fastllm::Data &valueCache,
         int headDim, int rotaryDim, int sectionH, int sectionW,
-        float eps, float ropeTheta, int previousLength);
+        float eps, float ropeTheta, int previousLength,
+        bool skipGateCopy = false);
 bool FastllmCudaQwen4AttentionOutput(
         const fastllm::Data &context, const fastllm::Data &gate,
         fastllm::Data &output);

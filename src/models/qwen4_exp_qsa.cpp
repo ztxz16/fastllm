@@ -1484,11 +1484,17 @@ namespace fastllm {
                 cudaPositions.ToDevice(DataDevice::CUDA, qGate.dataDeviceIds);
                 positions = &cudaPositions;
             }
+            static const bool kDeferQsaGate = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_DEFER_QSA_GATE");
+                return !(e && std::string(e) == "0");
+            }();
+            const bool skipGateCopy = kDeferQsaGate && batch == 1 && sequence >= 32 &&
+                qsaDeviceCompatibleMask && !qsaIndices.dims.empty() && qGate.dataType == FLOAT16;
             fusedPrepared = FastllmCudaQwen4AttentionPrepare(
                 qGate, key, value, qNorm, kNorm, *positions,
                 query, gate, pastKey, pastValue, this->head_dim, this->rotary_dim,
                 this->mropeSections[1], this->mropeSections[2],
-                this->rms_norm_eps, this->rope_base, previousLength);
+                this->rms_norm_eps, this->rope_base, previousLength, skipGateCopy);
         }
 #endif
         bool appendedWithStridedCudaCache = fusedPrepared;
@@ -1539,7 +1545,10 @@ namespace fastllm {
         if (sequence == 1) {
             state.geometricCacheGrowthReadyLayers.insert(stateLayer);
         }
-        qGate.FreeSpace();
+        const bool deferredGate = fusedPrepared && gate.dims.empty() && !qGate.dims.empty();
+        if (!deferredGate) {
+            qGate.FreeSpace();
+        }
         key.FreeSpace();
         value.FreeSpace();
 
@@ -1556,7 +1565,15 @@ namespace fastllm {
                 Qwen4CudaDeviceGuard deviceGuard(query.dataDeviceIds);
                 if (sequence > 1) {
                     fusedOutput = FastllmCudaQwen4GatedSparsePrefill(
-                        query, pastKey, pastValue, qsaIndices, gate, gatedContext, attentionScale);
+                        query, pastKey, pastValue, qsaIndices, deferredGate ? qGate : gate, gatedContext, attentionScale);
+                }
+                if (deferredGate) {
+                    if (!fusedOutput) {
+                        qGate.Reshape({batch, sequence, -1, this->head_dim * 2});
+                        Split(qGate, -1, this->head_dim, this->head_dim * 2, gate);
+                        gate.Reshape({batch, sequence, -1});
+                    }
+                    qGate.FreeSpace();
                 }
                 if (!fusedOutput) {
                     splitCausalAttention = FastllmCudaQwen4CausalPrefill(

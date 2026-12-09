@@ -6951,15 +6951,16 @@ namespace {
         return f;
     }
 
-    template <bool Fp8KV = false>
-    __global__ void Qwen4PreparePrefillHeads(const half *qGate, const half *key, const half *value,
-            const float *qWeight, const float *kWeight, const float *positions,
-            half *query, half *gate, void *keyCacheRaw, void *valueCacheRaw, int sequence, int qHeads, int kvHeads,
+    template <bool Fp8KV = false, bool SkipGate = false>
+    __global__ void Qwen4PreparePrefillHeads(const half *__restrict__ qGate, const half *__restrict__ key,
+            const half *__restrict__ value, const float *__restrict__ qWeight, const float *__restrict__ kWeight,
+            const float *__restrict__ positions, half *__restrict__ query, half *__restrict__ gate,
+            void *__restrict__ keyCacheRaw, void *__restrict__ valueCacheRaw, int sequence, int qHeads, int kvHeads,
             int posStride, bool interleaved, int sectionH, int sectionW, float eps, float theta,
             Qwen4RopeFreqs32 freqs,
             int previous, uint64_t keyStride, uint64_t valueStride, Qwen4CacheAddress address) {
         const int row = blockIdx.x, token = row % sequence, batch = row / sequence;
-        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
         __shared__ float sine[32], cosine[32];
         if (!warp) {
             const int axis = lane % 3 == 1 && lane < sectionH * 3 ? 1 :
@@ -6969,59 +6970,80 @@ namespace {
             sincosf(angle, &sine[lane], &cosine[lane]);
         }
         __syncthreads();
-        for (int head = warp; head < qHeads + kvHeads; head += blockDim.x / 32) {
+        const int col = lane * 8;
+        const float4 qw0 = *reinterpret_cast<const float4 *>(qWeight + col);
+        const float4 qw1 = *reinterpret_cast<const float4 *>(qWeight + col + 4);
+        const float4 kw0 = *reinterpret_cast<const float4 *>(kWeight + col);
+        const float4 kw1 = *reinterpret_cast<const float4 *>(kWeight + col + 4);
+        for (int head = warp; head < qHeads + kvHeads; head += blockDim.x >> 5) {
             const bool isQuery = head < qHeads;
             const int h = isQuery ? head : head - qHeads;
             const half *input = isQuery ? qGate + (uint64_t(row) * qHeads + h) * 512 :
                                           key + (uint64_t(row) * kvHeads + h) * 256;
-            const float *weight = isQuery ? qWeight : kWeight;
-            float2 x[4];
+            const uint4 rawIn = *reinterpret_cast<const uint4 *>(input + col);
+            const half2 *hIn = reinterpret_cast<const half2 *>(&rawIn);
+            const float2 x0 = __half22float2(hIn[0]);
+            const float2 x1 = __half22float2(hIn[1]);
+            const float2 x2 = __half22float2(hIn[2]);
+            const float2 x3 = __half22float2(hIn[3]);
+            float sum = fmaf(x0.x, x0.x, fmaf(x0.y, x0.y, fmaf(x1.x, x1.x, fmaf(x1.y, x1.y,
+                        fmaf(x2.x, x2.x, fmaf(x2.y, x2.y, fmaf(x3.x, x3.x, x3.y * x3.y)))))));
 #pragma unroll
-            for (int t = 0; t < 4; ++t)
-                x[t] = __half22float2(*reinterpret_cast<const half2 *>(input + 64 * t + 2 * lane));
-            float sums[2] = {};
+            for (int offset = 16; offset > 0; offset >>= 1)
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+            const float scale = rsqrtf(sum * (1.0f / 256.0f) + eps);
+            const float4 w0 = isQuery ? qw0 : kw0;
+            const float4 w1 = isQuery ? qw1 : kw1;
+            half2 r[4];
+            r[0] = __floats2half2_rn(x0.x * scale * w0.x, x0.y * scale * w0.y);
+            r[1] = __floats2half2_rn(x1.x * scale * w0.z, x1.y * scale * w0.w);
+            r[2] = __floats2half2_rn(x2.x * scale * w1.x, x2.y * scale * w1.y);
+            r[3] = __floats2half2_rn(x3.x * scale * w1.z, x3.y * scale * w1.w);
 #pragma unroll
-            for (int t = 0; t < 4; ++t) sums[t % 2] += x[t].x * x[t].x + x[t].y * x[t].y;
-#pragma unroll
-            for (int offset = 16; offset; offset >>= 1) {
-                sums[0] += __shfl_down_sync(0xffffffffu, sums[0], offset);
-                sums[1] += __shfl_down_sync(0xffffffffu, sums[1], offset);
-            }
-            const float scale = rsqrtf(__shfl_sync(0xffffffffu, sums[0] + sums[1], 0) / 256 + eps);
-            const uint64_t cacheHead = batch * kvHeads + h;
-            const uint64_t kOff = isQuery ? 0ULL : address.Offset(false, cacheHead, previous + token, keyStride);
-            const uint64_t vOff = isQuery ? 0ULL : address.Offset(true, cacheHead, previous + token, valueStride);
-            half *dstQ = isQuery ? query + ((uint64_t(batch * qHeads + h) * sequence + token) * 256) : nullptr;
-            half *sideQ = isQuery ? gate + (uint64_t(row) * qHeads + h) * 256 : nullptr;
-            const half *sideInput = isQuery ? input + 256 : value + (uint64_t(row) * kvHeads + h) * 256;
-#pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                const int col = t * 64 + 2 * lane;
-                const float2 w = *reinterpret_cast<const float2 *>(weight + col);
-                half2 result = __floats2half2_rn(x[t].x * scale * w.x, x[t].y * scale * w.y);
-                if (t == 0) {
-                    const float2 self = __half22float2(result);
-                    const float2 peer = make_float2(__shfl_xor_sync(0xffffffff, self.x, 16),
-                                                    __shfl_xor_sync(0xffffffff, self.y, 16));
-                    const int j = col % 32;
-                    result = lane < 16 ?
-                        __floats2half2_rn(self.x*cosine[j]-peer.x*sine[j], self.y*cosine[j+1]-peer.y*sine[j+1]) :
-                        __floats2half2_rn(peer.x*sine[j]+self.x*cosine[j], peer.y*sine[j+1]+self.y*cosine[j+1]);
+            for (int k = 0; k < 4; ++k) {
+                const float2 self = __half22float2(r[k]);
+                const float2 peer = make_float2(__shfl_xor_sync(0xffffffffu, self.x, 4),
+                                                __shfl_xor_sync(0xffffffffu, self.y, 4));
+                if (lane < 8) {
+                    const int j = (lane & 3) * 8 + 2 * k;
+                    r[k] = (lane < 4)
+                        ? __floats2half2_rn(self.x * cosine[j] - peer.x * sine[j], self.y * cosine[j + 1] - peer.y * sine[j + 1])
+                        : __floats2half2_rn(peer.x * sine[j] + self.x * cosine[j], peer.y * sine[j + 1] + self.y * cosine[j + 1]);
                 }
-                const half2 sideVal = *reinterpret_cast<const half2 *>(sideInput + col);
-                if (isQuery) {
-                    *reinterpret_cast<half2 *>(dstQ + col) = result;
-                    *reinterpret_cast<half2 *>(sideQ + col) = sideVal;
-                } else if constexpr (Fp8KV) {
-                    const __half2_raw rRaw = *reinterpret_cast<const __half2_raw *>(&result);
-                    const __half2_raw sRaw = *reinterpret_cast<const __half2_raw *>(&sideVal);
-                    *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(keyCacheRaw) + kOff + col) =
-                        __nv_cvt_halfraw2_to_fp8x2(rRaw, __NV_SATFINITE, __NV_E4M3);
-                    *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(valueCacheRaw) + vOff + col) =
-                        __nv_cvt_halfraw2_to_fp8x2(sRaw, __NV_SATFINITE, __NV_E4M3);
+            }
+            uint4 outVec;
+            half2 *oH = reinterpret_cast<half2 *>(&outVec);
+            oH[0] = r[0]; oH[1] = r[1]; oH[2] = r[2]; oH[3] = r[3];
+            if (isQuery) {
+                half *dstQ = query + ((uint64_t(batch * qHeads + h) * sequence + token) * 256);
+                *reinterpret_cast<uint4 *>(dstQ + col) = outVec;
+                if constexpr (!SkipGate) {
+                    half *sideQ = gate + (uint64_t(row) * qHeads + h) * 256;
+                    *reinterpret_cast<uint4 *>(sideQ + col) = *reinterpret_cast<const uint4 *>(input + 256 + col);
+                }
+            } else {
+                const uint64_t cacheHead = batch * kvHeads + h;
+                const uint64_t kOff = address.Offset(false, cacheHead, previous + token, keyStride);
+                const uint64_t vOff = address.Offset(true, cacheHead, previous + token, valueStride);
+                const uint4 vVec = *reinterpret_cast<const uint4 *>(value + (uint64_t(row) * kvHeads + h) * 256 + col);
+                if constexpr (Fp8KV) {
+                    const half2 *vH = reinterpret_cast<const half2 *>(&vVec);
+                    uint16_t kPacked[4], vPacked[4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const __half2_raw rRaw = *reinterpret_cast<const __half2_raw *>(&r[k]);
+                        const __half2_raw sRaw = *reinterpret_cast<const __half2_raw *>(&vH[k]);
+                        kPacked[k] = __nv_cvt_halfraw2_to_fp8x2(rRaw, __NV_SATFINITE, __NV_E4M3);
+                        vPacked[k] = __nv_cvt_halfraw2_to_fp8x2(sRaw, __NV_SATFINITE, __NV_E4M3);
+                    }
+                    uint2 kOut, vOut;
+                    memcpy(&kOut, kPacked, 8);
+                    memcpy(&vOut, vPacked, 8);
+                    *reinterpret_cast<uint2 *>(static_cast<uint8_t *>(keyCacheRaw) + kOff + col) = kOut;
+                    *reinterpret_cast<uint2 *>(static_cast<uint8_t *>(valueCacheRaw) + vOff + col) = vOut;
                 } else {
-                    *reinterpret_cast<half2 *>(static_cast<half *>(keyCacheRaw) + kOff + col) = result;
-                    *reinterpret_cast<half2 *>(static_cast<half *>(valueCacheRaw) + vOff + col) = sideVal;
+                    *reinterpret_cast<uint4 *>(static_cast<half *>(keyCacheRaw) + kOff + col) = outVec;
+                    *reinterpret_cast<uint4 *>(static_cast<half *>(valueCacheRaw) + vOff + col) = vVec;
                 }
             }
         }
@@ -9462,7 +9484,8 @@ bool FastllmCudaQwen4AttentionPrepare(
         fastllm::Data &query, fastllm::Data &gate,
         fastllm::Data &keyCache, fastllm::Data &valueCache,
         int headDim, int rotaryDim, int sectionH, int sectionW,
-        float eps, float ropeTheta, int previousLength) {
+        float eps, float ropeTheta, int previousLength,
+        bool skipGateCopy) {
     const int device = FastllmCudaGetDevice();
     if (headDim <= 0 || headDim >= 512 || headDim % 4 ||
         rotaryDim <= 0 || rotaryDim > headDim || rotaryDim % 2 ||
@@ -9501,7 +9524,20 @@ bool FastllmCudaQwen4AttentionPrepare(
             previousLength < 0 || (int64_t)previousLength + sequence > capacity[1]) return false;
     }
     Qwen4AttentionAllocate(query, qGate, {batch * qHeads, sequence, headDim}, false);
-    Qwen4AttentionAllocate(gate, qGate, {batch, sequence, qHeads * headDim}, false);
+    const bool isFp8Cache = (keyCache.dataType == fastllm::FP8_E4M3);
+    const bool fastPrefillVec =
+        (keyCache.dataType == fastllm::FLOAT16 || isFp8Cache) && qGate.dataType == fastllm::FLOAT16 &&
+        sequence >= 32 && headDim == 256 && rotaryDim == 64 &&
+        !keyCache.kvMemCache && !valueCache.kvMemCache &&
+        !(keyCache.strides[0] & 7) && !(valueCache.strides[0] & 7) &&
+        !((uintptr_t(qGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) | uintptr_t(query.cudaData)) & 15) &&
+        !((uintptr_t(Qwen4CachePayload(keyCache)) | uintptr_t(Qwen4CachePayload(valueCache))) & (isFp8Cache ? 7 : 15)) &&
+        !((uintptr_t(qNorm.cudaData) | uintptr_t(kNorm.cudaData)) & 15);
+    const bool doSkipGate = fastPrefillVec && skipGateCopy;
+    if (!doSkipGate) {
+        Qwen4AttentionAllocate(gate, qGate, {batch, sequence, qHeads * headDim}, false);
+    }
+    const bool canUseFast = fastPrefillVec && (doSkipGate || !(uintptr_t(gate.cudaData) & 15));
     auto launch = [&](auto scalar) {
         using T = decltype(scalar);
         Qwen4AttentionPrepareKernel<T><<<batch * sequence * (qHeads + kvHeads), 64, 0, cudaStreamPerThread>>>(
@@ -9512,30 +9548,24 @@ bool FastllmCudaQwen4AttentionPrepare(
             headDim, rotaryDim, positions.dims[1], interleaved, sectionH, sectionW,
             eps, ropeTheta, previousLength, keyCache.strides[0], valueCache.strides[0], Qwen4GetCacheAddress(keyCache, valueCache));
     };
-    const bool isFp8Cache = (keyCache.dataType == fastllm::FP8_E4M3);
-    if ((keyCache.dataType == fastllm::FLOAT16 || isFp8Cache) && qGate.dataType == fastllm::FLOAT16 && sequence >= 32 && headDim == 256 && rotaryDim == 64 &&
-        !keyCache.kvMemCache && !valueCache.kvMemCache && !(keyCache.strides[0] % 2) && !(valueCache.strides[0] % 2) &&
-        !((uintptr_t(qGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData)) & 3) &&
-        !((uintptr_t(Qwen4CachePayload(keyCache)) | uintptr_t(Qwen4CachePayload(valueCache))) & (isFp8Cache ? 1 : 3)) &&
-        !((uintptr_t(qNorm.cudaData) | uintptr_t(kNorm.cudaData)) & 7)) {
+    if (canUseFast) {
         const Qwen4RopeFreqs32 freqs = MakeQwen4RopeFreqs32(ropeTheta);
         const int prepThreads = 256;
+        auto runFast = [&](auto fp8Tag, auto skipTag) {
+            Qwen4PreparePrefillHeads<decltype(fp8Tag)::value, decltype(skipTag)::value><<<batch * sequence, prepThreads, 0, cudaStreamPerThread>>>(
+                (const half *)qGate.cudaData, (const half *)key.cudaData, (const half *)value.cudaData,
+                (const float *)qNorm.cudaData, (const float *)kNorm.cudaData, (const float *)positions.cudaData,
+                (half *)query.cudaData, doSkipGate ? nullptr : (half *)gate.cudaData, Qwen4CachePayload(keyCache),
+                Qwen4CachePayload(valueCache), sequence, qHeads, kvHeads, positions.dims[1],
+                interleaved, sectionH, sectionW, eps, ropeTheta, freqs, previousLength, keyCache.strides[0],
+                valueCache.strides[0], Qwen4GetCacheAddress(keyCache, valueCache));
+        };
         if (isFp8Cache) {
-            Qwen4PreparePrefillHeads<true><<<batch * sequence, prepThreads, 0, cudaStreamPerThread>>>(
-                (const half *)qGate.cudaData, (const half *)key.cudaData, (const half *)value.cudaData,
-                (const float *)qNorm.cudaData, (const float *)kNorm.cudaData, (const float *)positions.cudaData,
-                (half *)query.cudaData, (half *)gate.cudaData, Qwen4CachePayload(keyCache),
-                Qwen4CachePayload(valueCache), sequence, qHeads, kvHeads, positions.dims[1],
-                interleaved, sectionH, sectionW, eps, ropeTheta, freqs, previousLength, keyCache.strides[0],
-                valueCache.strides[0], Qwen4GetCacheAddress(keyCache, valueCache));
+            if (doSkipGate) runFast(std::true_type{}, std::true_type{});
+            else runFast(std::true_type{}, std::false_type{});
         } else {
-            Qwen4PreparePrefillHeads<false><<<batch * sequence, prepThreads, 0, cudaStreamPerThread>>>(
-                (const half *)qGate.cudaData, (const half *)key.cudaData, (const half *)value.cudaData,
-                (const float *)qNorm.cudaData, (const float *)kNorm.cudaData, (const float *)positions.cudaData,
-                (half *)query.cudaData, (half *)gate.cudaData, Qwen4CachePayload(keyCache),
-                Qwen4CachePayload(valueCache), sequence, qHeads, kvHeads, positions.dims[1],
-                interleaved, sectionH, sectionW, eps, ropeTheta, freqs, previousLength, keyCache.strides[0],
-                valueCache.strides[0], Qwen4GetCacheAddress(keyCache, valueCache));
+            if (doSkipGate) runFast(std::false_type{}, std::true_type{});
+            else runFast(std::false_type{}, std::false_type{});
         }
     } else if (qGate.dataType == fastllm::DataType::FLOAT32) launch(float{});
     else if (qGate.dataType == fastllm::DataType::FLOAT16) launch(half{});
@@ -11784,8 +11814,11 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
     const int groups = heads / kvHeads;
     if (query.dims[2] != Dim || key.dims[2] != Dim || rows < 16 || indices.dims[0] != rows ||
         width < 128 || width > 3072 || heads % kvHeads ||
-        groups < 8 || groups > 16 || key.dims[1] <= 0 || heads > INT_MAX / Dim ||
-        gate.dims != std::vector<int>({1, rows, heads * Dim})) return false;
+        groups < 8 || groups > 16 || key.dims[1] <= 0 || heads > INT_MAX / Dim) return false;
+    const bool packedQGate = (gate.dims == std::vector<int>({1, rows, heads * Dim * 2}));
+    if (!packedQGate && gate.dims != std::vector<int>({1, rows, heads * Dim})) return false;
+    const int gateHeadStride = packedQGate ? (Dim * 2) : Dim;
+    const int gateHeadOffset = packedQGate ? Dim : 0;
     for (auto *pool : {key.pagedKVCacheData, value.pagedKVCacheData})
         if (pool->dataType != key.dataType || !pool->cudaData || (uintptr_t(pool->cudaData) & 15) ||
             pool->dims.size() != 4 || pool->dims[0] <= 0 || pool->dims[0] > INT_MAX / key.pageLen ||
@@ -11874,7 +11907,7 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
                     static_cast<const half *>(query.cudaData), keyData, valueData,
                     static_cast<const int *>(indices.cudaData), static_cast<const half *>(gate.cudaData), static_cast<half *>(output.cudaData),
                     planPages, planMasks, planCounts, rows, heads, kvHeads, groups, key.dims[1], width,
-                    maxPlanPages, keyStride, valueStride, roundedScale, address, fallbackShared);
+                    maxPlanPages, keyStride, valueStride, roundedScale, address, fallbackShared, gateHeadStride, gateHeadOffset);
             };
             if (isFp8) launch(std::true_type{});
             else launch(std::false_type{});
@@ -11891,13 +11924,13 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
             static_cast<const half *>(query.cudaData), keyData, valueData,
             static_cast<const int *>(indices.cudaData), static_cast<const half *>(gate.cudaData),
             static_cast<half *>(output.cudaData), rows, heads, groups, key.dims[1], width,
-            keyStride, valueStride, roundedScale, address, nullptr);
+            keyStride, valueStride, roundedScale, address, nullptr, gateHeadStride, gateHeadOffset);
     } else {
         PagedGated<false, true><<<dim3(rows, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
             static_cast<const half *>(query.cudaData), keyData, valueData,
             static_cast<const int *>(indices.cudaData), static_cast<const half *>(gate.cudaData),
             static_cast<half *>(output.cudaData), rows, heads, groups, key.dims[1], width,
-            keyStride, valueStride, roundedScale, address, nullptr);
+            keyStride, valueStride, roundedScale, address, nullptr, gateHeadStride, gateHeadOffset);
     }
     AssertInFastLLM(cudaGetLastError() == cudaSuccess, "QSA gated prefill launch failed.");
     return true;

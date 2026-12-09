@@ -272,7 +272,8 @@ template <class In, int DV> struct ChunkShared {
 };
 // a warp's float2 reads of 8 rows x its 8 columns spread over the banks
 template <int DV> __device__ __forceinline__ int value_index(int row, int col) {
-    if constexpr (DV >= 32) return row * DV + (col ^ ((row & 3) * 8));
+    if constexpr (DV == 48) return row * DV + (col ^ (((row >> 2) & 1) * 8));
+    else if constexpr (DV >= 32) return row * DV + (col ^ ((row & 3) * 8));
     else if constexpr (DV == 16) return row * DV + (col ^ (((row >> 1) & 1) * 8));
     else return row * DV + col;
 }
@@ -485,6 +486,66 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
     else consume<In, HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
 }
 
+template <class In, int HV, int MaxDV>
+__device__ __forceinline__ void produce_var(ChunkShared<In, MaxDV>& sm, const In* __restrict__ qkv, const QkChunk* __restrict__ qk,
+                                            const Control* __restrict__ ctl, int head, int vstart, int dv, int chunks, int T, int lane) {
+    constexpr int C = conv_channels<HV>();
+    constexpr int EL = 16 / (int) sizeof(In);
+    const int perRow = dv * (int) sizeof(In) / 16;
+    const int totalPieces = CK * perRow;
+    const QkChunk* qsrc = qk + (int64_t) (head / (HV / HK)) * chunks;
+    const Control* csrc = ctl + (int64_t) head * chunks;
+    const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int slot = chunk % ST;
+        if (chunk >= ST) mbar_wait(&sm.empty[slot], ((chunk / ST) - 1) & 1);
+        Stage<In, MaxDV>& st = sm.stage[slot];
+        const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
+        uint4* qd = reinterpret_cast<uint4*>(&st.qk);
+#pragma unroll
+        for (int i = lane; i < (int) (sizeof(QkTile) / 16); i += 32) cp16(qd + i, qs + i, 16);
+        const uint4* cs = reinterpret_cast<const uint4*>(csrc + chunk);
+        uint4* cd = reinterpret_cast<uint4*>(&st.control);
+#pragma unroll
+        for (int i = lane; i < (int) (sizeof(ControlTile) / 16); i += 32) cp16(cd + i, cs + i, 16);
+        for (int i = lane; i < totalPieces; i += 32) {
+            const int row = i / perRow, col = (i % perRow) * EL, t = chunk * CK + row;
+            cp16(st.value + value_index<MaxDV>(row, col), vsrc + (int64_t) (t < T ? t : 0) * C + col, t < T ? 16 : 0);
+        }
+        mbar_arrive_cp_async(&sm.full[slot]);
+    }
+}
+
+template <class In, int HV>
+__global__ void __launch_bounds__(7 * 32, 1) gdn_chunk_kernel_3way(float* __restrict__ state, const float* __restrict__ hist,
+                                                                   const In* __restrict__ qkv,
+                                                                   const float* __restrict__ conv_w,
+                                                                   const QkChunk* __restrict__ qk,
+                                                                   const Control* __restrict__ ctl,
+                                                                   half* __restrict__ y, int T) {
+    constexpr int MaxDV = 48;
+    constexpr int MaxNC = 6;
+    extern __shared__ __align__(16) unsigned char backing[];
+    auto& sm = *reinterpret_cast<ChunkShared<In, MaxDV>*>(backing);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int head = blockIdx.x / 3, slot3 = blockIdx.x % 3;
+    const int vstart = (slot3 == 0) ? 0 : (slot3 == 1 ? 48 : 88);
+    const int nc = (slot3 == 0) ? 6 : 5;
+    const int dv = nc * 8;
+    const int chunks = (T + CK - 1) / CK;
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int i = 0; i < ST; ++i) {
+            mbar_init(&sm.full[i], 32);
+            mbar_init(&sm.empty[i], nc);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+    if (warp == MaxNC) produce_var<In, HV, MaxDV>(sm, qkv, qk, ctl, head, vstart, dv, chunks, T, lane);
+    else if (warp < nc) consume<In, HV, MaxDV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
+}
+
 constexpr int valueHeads = 32;
 constexpr int headSize = 128;
 constexpr int channels = 8192;
@@ -500,8 +561,8 @@ void NormalizeAndGate(const half *__restrict__ core, const half *__restrict__ z,
         const size_t base = (size_t(blockIdx.x) * valueHeads + head) * headSize;
         const int outputHead = tiledOutput ? (head % (valueHeads / HK)) * HK + head / (valueHeads / HK) : head;
         const size_t outputBase = (size_t(blockIdx.x) * valueHeads + outputHead) * headSize;
-        const uint2 cRaw = *reinterpret_cast<const uint2 *>(core + base + col4);
-        const uint2 zRaw = *reinterpret_cast<const uint2 *>(z + base + col4);
+        const uint2 cRaw = __ldcs(reinterpret_cast<const uint2 *>(core + base + col4));
+        const uint2 zRaw = __ldcs(reinterpret_cast<const uint2 *>(z + base + col4));
         const float2 c01 = __half22float2(*reinterpret_cast<const half2 *>(&cRaw.x));
         const float2 c23 = __half22float2(*reinterpret_cast<const half2 *>(&cRaw.y));
         const float2 z01 = __half22float2(*reinterpret_cast<const half2 *>(&zRaw.x));
@@ -569,14 +630,32 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
         !Dense(state, FLOAT32, devices, valueHeads * headSize * headSize) ||
         (!empty && (history.dims != std::vector<int>{1, channels, 4} || !Dense(history, FLOAT32, devices, channels * 4)))) return false;
 
-    constexpr int stripe = 32;
-    using Shared = ChunkShared<half, stripe>;
+    static std::atomic<int> deviceSms[64]{};
     static std::atomic<bool> configured[64]{};
     const int id = devices.front();
     if (id < 0 || id >= 64) return false;
+    int sms = deviceSms[id].load(std::memory_order_acquire);
+    if (sms <= 0) {
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, id) != cudaSuccess || sms <= 0) sms = 128;
+        deviceSms[id].store(sms, std::memory_order_release);
+    }
+    static const int envStripe = []() {
+        const char *e = std::getenv("FASTLLM_GDN_SM120_STRIPE");
+        return e ? std::atoi(e) : 0;
+    }();
+    int mode = envStripe;
+    if (mode != 32 && mode != 48 && mode != 64) {
+        mode = (sms >= 96 && sms < 128) ? 48 : (sms >= 128 ? 32 : 64);
+    }
     if (!configured[id].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, stripe>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 int(sizeof(Shared))) != cudaSuccess) {
+        bool ok =
+            cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, 32>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 int(sizeof(ChunkShared<half, 32>))) == cudaSuccess &&
+            cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 int(sizeof(ChunkShared<half, 64>))) == cudaSuccess &&
+            cudaFuncSetAttribute(gdn_chunk_kernel_3way<half, valueHeads>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 int(sizeof(ChunkShared<half, 48>))) == cudaSuccess;
+        if (!ok) {
             cudaGetLastError();
             return false;
         }
@@ -608,8 +687,16 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
     gdn_prepare_kernel<half, valueHeads><<<HK * chunks, NTH, 0, stream>>>(
         previous, input, convWeights, static_cast<const half *>(decay.cudaData), static_cast<const half *>(beta.cudaData),
         1e-6f * headSize, tokens, qk, control);
-    gdn_chunk_kernel<half, valueHeads, stripe><<<valueHeads * (headSize / stripe), (stripe / 8 + 1) * 32, sizeof(Shared), stream>>>(
-        static_cast<float *>(state.cudaData), previous, input, convWeights, qk, control, core, tokens);
+    if (mode == 48) {
+        gdn_chunk_kernel_3way<half, valueHeads><<<valueHeads * 3, 7 * 32, sizeof(ChunkShared<half, 48>), stream>>>(
+            static_cast<float *>(state.cudaData), previous, input, convWeights, qk, control, core, tokens);
+    } else if (mode == 64) {
+        gdn_chunk_kernel<half, valueHeads, 64><<<valueHeads * 2, 9 * 32, sizeof(ChunkShared<half, 64>), stream>>>(
+            static_cast<float *>(state.cudaData), previous, input, convWeights, qk, control, core, tokens);
+    } else {
+        gdn_chunk_kernel<half, valueHeads, 32><<<valueHeads * 4, 5 * 32, sizeof(ChunkShared<half, 32>), stream>>>(
+            static_cast<float *>(state.cudaData), previous, input, convWeights, qk, control, core, tokens);
+    }
     SaveConvHistory<<<(channels + 255) / 256, 256, 0, stream>>>(input, convState, tokens);
     NormalizeAndGate<<<tokens, 8 * 32, 0, stream>>>(core, static_cast<const half *>(z.cudaData),
         static_cast<const float *>(norm.cudaData), eps, static_cast<half *>(output.cudaData), tiledOutput);
