@@ -737,6 +737,11 @@ namespace fastllm {
         // Only adapters that can detach all private KV/SWA without resetting sampling identity may opt in.
         virtual bool SupportsKVReplay() const { return false; }
         virtual void ReleaseKVForReplay(ResponseContext *context);
+        // Model-owned page pools check all active rows, including speculative writes,
+        // before the scheduler dispatches the next forward.
+        virtual bool HasKVForNextStep() const { return true; }
+        virtual bool CanReplayKV(const ResponseContext &context) const;
+        int KVReservationTokens(const ResponseContext &context, int limit, int horizon = 0) const;
         bool SetKVAdmissionReserve(int tokens);
         int GetKVAdmissionWindow() const;
         virtual bool TryAdmitResponseContext(ResponseContext *context) { return true; }
@@ -1036,6 +1041,9 @@ namespace fastllm {
 
         // True when consuming the entire media prefix on P leaves self-contained decode state.
         virtual bool SupportsPDMedia(const ResponseContext * = nullptr) const { return false; }
+
+        // A model may normalize a generated text position and join ordinary decode batching.
+        virtual bool PrepareMediaDecode(ResponseContext &, Data &) { return false; }
     };
 }
 

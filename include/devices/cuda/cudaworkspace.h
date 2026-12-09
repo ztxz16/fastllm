@@ -13,6 +13,10 @@ class CudaWorkspaceExhausted : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+class PagedKVExhausted : public CudaWorkspaceExhausted {
+public:
+    using CudaWorkspaceExhausted::CudaWorkspaceExhausted;
+};
 // A bounded CUDA arena. Allocate/release outside graph capture and order device
 // work before reusing freed storage. Outstanding allocations retain their owner.
 class CudaWorkspace {

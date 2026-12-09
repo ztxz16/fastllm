@@ -735,6 +735,49 @@ struct Qwen4PrefixCacheTestAccess {
         Check(model.tokensLimit == 2048, "long-context QSA scratch displaced a valid short KV pool");
     }
 
+    static void TestPagedAdmission(int device) {
+        const int page = GetPageLen();
+        Qwen4ExpModel model;
+        model.block_cnt = 1;
+        model.linearLayers = {false};
+        model.maxBatch = 2;
+        model.max_positions = 2 * page;
+        model.tokensLimit = 2 * (page + 1);
+        model.kvCacheLimit = 0;
+        std::vector<std::pair<Data, Data>> warmup(1);
+        Input(warmup[0].first, warmup[0].second, FLOAT16, 1, 1, 0, device);
+        model.ReserveServingCache(warmup);
+
+        ResponseContext first, second;
+        first.inputTokens = second.inputTokens = page;
+        first.generationConfig.output_token_limit = second.generationConfig.output_token_limit = 2;
+        Check(model.TryAdmitResponseContext(&first), "first paged request was rejected");
+        Check(model.CanAdmitResponseContext(&second), "second request requires its own partial page");
+        ++second.generationConfig.output_token_limit;
+        Check(!model.CanAdmitResponseContext(&second), "page padding increased the logical token budget");
+
+        model.executionMode = ExecutionMode::Gpu;
+        model.max_positions = 1 << 20;
+        first.inputTokens = second.inputTokens = 1;
+        first.generationConfig.output_token_limit = second.generationConfig.output_token_limit = -1;
+        second.prefixImages.resize(1);
+        Check(!model.CanAdmitResponseContext(&second), "image keys alone cannot reconstruct the prompt");
+        second.multimodalInput["image_frames"].push_back(new Data());
+        Check(model.CanAdmitResponseContext(&second), "retained image frames did not receive replay credit");
+        delete second.multimodalInput["image_frames"].front();
+        second.multimodalInput.clear();
+        second.prefixImages.clear();
+        second.generationConfig.output_token_limit = 4096;
+        Check(model.CanAdmitResponseContext(&second), "a long output allowance blocked a short text prompt");
+        second.generationConfig.output_token_limit = -1;
+        Check(model.TryAdmitResponseContext(&second), "unbounded requests reserved the whole pool at admission");
+        first.allTokens.resize(page + 1);
+        second.allTokens.resize(page + 1);
+        Check(model.HasKVForNextStep(), "a fitting decode step was retracted");
+        second.allTokens.push_back(1);
+        Check(!model.HasKVForNextStep(), "decode growth crossed the aggregate token limit");
+    }
+
     static void TestPeerPressure() {
         Qwen4ExpModel::ThreadTpState tp;
         tp.devices = {0, 1};
@@ -900,6 +943,7 @@ int main() {
             Qwen4PrefixCacheTestAccess::TestTiledPLE(device);
             Qwen4PrefixCacheTestAccess::TestWarmupMirrors(device);
             Qwen4PrefixCacheTestAccess::TestTightAutoCapacity(device);
+            Qwen4PrefixCacheTestAccess::TestPagedAdmission(device);
             Qwen4PrefixCacheTestAccess::TestPools(device);
         }
         if (devices.size() >= 2) Qwen4PrefixCacheTestAccess::TestPeerPressure();

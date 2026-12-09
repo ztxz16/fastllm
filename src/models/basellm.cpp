@@ -1561,6 +1561,39 @@ namespace fastllm {
         exit(0);
     }
 
+    static std::vector<int> ForwardMediaRequest(basellm *model, ResponseContext &ctx, const Data &ids,
+            const Data &mask, const Data &positions, const GenerationConfig &config,
+            const LastTokensManager &history, std::vector<std::vector<float> *> *logits) {
+        if (!ctx.replayingKV || !ctx.curTokens)
+            return model->ForwardMultimodal(ids, mask, positions, ctx.pastKeyValues, ctx.multimodalInput,
+                                            config, history, logits);
+
+        // Media features and M-RoPE metadata describe the original prompt. Rebuild
+        // it first, then teacher-force only the text already published to the client.
+        const int length = ids.dims.at(1), prompt = ctx.inputTokens;
+        AssertInFastLLM(prompt > 0 && length == prompt + ctx.curTokens, "Incomplete multimodal replay history.");
+        GenerationConfig prefill = config;
+        // The replayed text is committed history, including after the media prompt ends.
+        prefill.input_token_length = length;
+        const int chunk = std::max(1, model->GetChunkedPrefillSize());
+        std::vector<int> result;
+        for (int start = 0; start < length;) {
+            const int end = start ? start + std::min(chunk, length - start) : prompt;
+            Data tokens, pos, partMask;
+            SplitPrefillInput(ids, start, end - start, tokens);
+            SplitPrefillInput(positions, start, end - start, pos);
+            if (!mask.dims.empty()) {
+                Data rows;
+                Split(mask, -2, start, end, rows);
+                Split(rows, -1, 0, end, partMask);
+            }
+            result = model->ForwardMultimodal(tokens, partMask, pos, ctx.pastKeyValues, ctx.multimodalInput,
+                end == length ? config : prefill, history, end == length ? logits : nullptr);
+            start = end;
+        }
+        return result;
+    }
+
     // Manager topology is stable while one scheduling pass holds dictLocker.
     // Enumerate/deduplicate it once for all waiting prompts in that pass.
     struct ResidentPrefixManagers {
@@ -2054,6 +2087,8 @@ namespace fastllm {
     }
 
     static void RestoreDeferredHistory(basellm *model, ResponseContext *ctx) {
+        // Rebuild image positions from the complete original prompt on replay.
+        if (ctx->replayingKV && !ctx->multimodalInput.empty()) return;
         if (ctx->cacheLen == 0 &&
             ((model->ManagesPagedKVAdmission() && !model->IsPDDecode()) ||
              (ctx->multimodalInput.empty() && model->DeferHistoryCacheRestore())) &&
@@ -3223,10 +3258,31 @@ namespace fastllm {
         }
     }
 
+    bool basellm::CanReplayKV(const ResponseContext &context) const {
+        return context.multimodalInput.empty() && context.prefixImages.empty() && !context.pdPending;
+    }
+
+    int basellm::KVReservationTokens(const ResponseContext &context, int limit, int horizon) const {
+        int64_t end = limit;
+        const int output = context.generationConfig.output_token_limit;
+        if (output > 0) end = std::min(end, int64_t(context.inputTokens) + output - 1);
+        if (horizon > 0 && CanReplayKV(context)) {
+            const int64_t length = std::max<int64_t>(context.inputTokens, context.allTokens.size());
+            end = std::min(end, length + horizon - 1);
+        }
+        return static_cast<int>(std::max<int64_t>(1, end));
+    }
+
     int basellm::GetKVAdmissionWindow() const {
-        if (kvAdmissionReserve == 0 || !prefillScheduling.chunked || prefillBatchPolicy.targetTokens <= 0 ||
-            pdRuntime || !SupportsPrefillBatching() || !SupportsSharedPagedKVPool() || !SupportsKVReplay())
+        if (kvAdmissionReserve == 0 || pdRuntime || !SupportsKVReplay())
             return 0;
+        if (ManagesPagedKVAdmission()) {
+            // Keep speculative admission useful on small pools as well as long-context servers.
+            return kvAdmissionReserve < 0 ? std::min(4096LL, std::max<long long>(GetPageLen(),
+                tokensLimit / (8LL * std::max(1, maxBatch)))) : kvAdmissionReserve;
+        }
+        if (!prefillScheduling.chunked || prefillBatchPolicy.targetTokens <= 0 ||
+            !SupportsPrefillBatching() || !SupportsSharedPagedKVPool()) return 0;
         return kvAdmissionReserve < 0 ? 4096 : kvAdmissionReserve;
     }
 
@@ -3588,6 +3644,7 @@ namespace fastllm {
                     const bool growthReserved = sharedKvPool || modelPageAdmission;
                     const int maxPromptTokens = model->max_positions - (sharedKvPool ? 1 : 0);
                     const int kvAdmissionWindow = model->GetKVAdmissionWindow();
+                    const bool managedReplay = modelPageAdmission && kvAdmissionWindow > 0;
                     if (model->kvAdmissionReserve > 0 && kvAdmissionWindow == 0)
                         fprintf(stderr, "[Fastllm] KV admission reserve unavailable for this configuration; using full reservation.\n");
                     bool recoveringKV = false;
@@ -3769,8 +3826,8 @@ namespace fastllm {
                             return extra;
                         };
                         auto canReplay = [&](ResponseContext *ctx) {
-                            return kvAdmissionWindow > 0 && preallocatedPagedCache && ctx->multimodalInput.empty() && !ctx->pdPending &&
-                                (long long)pagedManager->maxPages * pageLen >= model->max_positions;
+                            return kvAdmissionWindow > 0 && preallocatedPagedCache && model->CanReplayKV(*ctx) &&
+                                (managedReplay || (long long)pagedManager->maxPages * pageLen >= model->max_positions);
                         };
                         auto reserveHorizon = [&](ResponseContext *ctx) {
                             return canReplay(ctx) && !recoveringKV ? kvAdmissionWindow : 0;
@@ -3779,7 +3836,7 @@ namespace fastllm {
                         bool recoveryRequestsLive = false;
                         int activeDecode = 0, activeRequests = 0;
                         std::vector<PrefillGroupLoad> groupLoads(prefillGroups);
-                        if (hasPrefillRequests || batchPrefill || sharedKvPool) for (auto &entry : model->responseContextDict.dicts) {
+                        if (hasPrefillRequests || batchPrefill || sharedKvPool || managedReplay) for (auto &entry : model->responseContextDict.dicts) {
                             auto *ctx = entry.second;
                             if (recoveringKV && ctx->originalCachedInputTokens >= 0 && !ctx->isEnding)
                                 recoveryRequestsLive = true;
@@ -3817,28 +3874,40 @@ namespace fastllm {
                             ctx->prefillPreview.reset();
                             if (!ctx->replayingKV) model->OnResponseContextCreated(ctx);
                         };
-                        // Replay-capable adapters use a single physical admission domain. Only
-                        // walk active rows a second time when the rolling forecast exceeds it.
+                        auto retractForReplay = [&](ResponseContext *ctx) {
+                            if (ctx->originalCachedInputTokens < 0) ctx->originalCachedInputTokens = ctx->cacheLen;
+                            if (model->verbose)
+                                std::printf("[Fastllm] KV pressure: pausing request after %d output tokens; %zu tokens to replay.\n",
+                                            ctx->curTokens, ctx->allTokens.size());
+                            ctx->replayingKV = true;
+                            restartPrefill(ctx);
+                            recoveringKV = true;
+                        };
+                        // A short forecast can exhaust the budget while the next forward
+                        // still fits. Retract only when a real step would no longer fit.
+                        bool mustRetract = managedReplay && activeRequests > 1 && !model->HasKVForNextStep();
                         if (kvAdmissionWindow > 0 && !reservedPages.empty()) {
                             const long long available = freePagedPages(reservedPages.begin()->first);
                             if (reservedPages.begin()->second > available) {
                                 long long needed = 0;
-                                ResponseContext *victim = nullptr;
                                 for (const auto &entry : model->responseContextDict.dicts) {
                                     auto *ctx = entry.second;
-                                    if (ctx->isEnding || (ctx->NeedsPrefill() && !ctx->prefillOffset)) continue;
-                                    const bool eligible = canReplay(ctx);
-                                    needed += remainingPages(ctx, eligible ? 1 : 0);
-                                    if (eligible && (!victim || ctx->queuedAt > victim->queuedAt)) victim = ctx;
+                                    if (!ctx->isEnding && (!ctx->NeedsPrefill() || ctx->prefillOffset))
+                                        needed += remainingPages(ctx, canReplay(ctx) ? 1 : 0);
                                 }
-                                if (needed > available && victim) {
-                                    if (victim->originalCachedInputTokens < 0)
-                                        victim->originalCachedInputTokens = victim->cacheLen;
-                                    victim->replayingKV = true;
-                                    restartPrefill(victim);
-                                    recoveringKV = true;
-                                    continue;
-                                }
+                                mustRetract |= needed > available;
+                            }
+                        }
+                        if (mustRetract) {
+                            ResponseContext *victim = nullptr;
+                            for (const auto &entry : model->responseContextDict.dicts) {
+                                auto *ctx = entry.second;
+                                if (ctx->isEnding || (ctx->NeedsPrefill() && !ctx->prefillOffset) || !canReplay(ctx)) continue;
+                                if (!victim || ctx->queuedAt > victim->queuedAt) victim = ctx;
+                            }
+                            if (victim) {
+                                retractForReplay(victim);
+                                continue;
                             }
                         }
                         // Requests that survived or resumed under pressure get full credit until
@@ -3883,6 +3952,8 @@ namespace fastllm {
                                 const bool lp = left->NeedsPrefill(), rp = right->NeedsPrefill();
                                 if (lp != rp) return lp;
                                 if (lp) {
+                                    if (managedReplay && recoveringKV && left->replayingKV != right->replayingKV)
+                                        return left->replayingKV;
                                     // A completed chunk rejoins behind work that has already
                                     // waited. Original arrival order would let one long prompt
                                     // monopolize its DP quota until every chunk completes.
@@ -4121,6 +4192,8 @@ namespace fastllm {
                                     }
                                 }
                                 const bool needsSlot = it.second->NeedsPrefill() && !it.second->prefillOffset;
+                                if (managedReplay && recoveringKV && needsSlot &&
+                                    (activeRequests + admittedNew > 0 || !it.second->replayingKV)) continue;
                                 if (needsSlot && activeRequests + admittedNew >= maxBatch) continue;
 
                                 if (it.second->cacheLen + it.second->currentTokens.size() > maxTotalLens ||
@@ -4376,16 +4449,35 @@ namespace fastllm {
 #ifdef USE_CUDA
                             try {
 #endif
+                            std::vector<bool> mediaForward;
+                            for (size_t row = 0; row < selectedContexts.size(); ++row) {
+                                auto &ctx = *selectedContexts[row];
+                                if (ctx.multimodalInput.empty()) continue;
+                                if (!prefillTokens && !ctx.replayingKV && seqLens[row] == 1 && positionIds[row] &&
+                                    model->PrepareMediaDecode(ctx, *positionIds[row])) continue;
+                                if (mediaForward.empty()) mediaForward.resize(selectedContexts.size());
+                                mediaForward[row] = true;
+                            }
                             if (seqLens.size() > 1) {
-                                if (!model->canDoBatchForward) {
+                                if (!model->canDoBatchForward || !mediaForward.empty()) {
                                     // Capture request owners under dictLocker above, as
                                     // the single-request and batched paths already do.
                                     // Forward must not block token consumers, new
                                     // requests or cancellation behind GPU/NUMA work.
+                                    int offset = 0;
                                     for (int i = 0; i < handles.size(); i++) {
-                                        Data inputIdNow = Data(DataType::FLOAT32, {1, 1}, {ids[i]});
+                                        Data inputIdNow;
+                                        SplitPrefillInput(inputIds, offset, seqLens[i], inputIdNow);
+                                        offset += seqLens[i];
                                         LastTokensManager singleTokens;
                                         singleTokens.units.push_back(tokensManager.units[i]);
+                                        if (!mediaForward.empty() && mediaForward[i]) {
+                                            std::vector<std::vector<float> *> rowLogits{logits[i]};
+                                            ret.push_back(ForwardMediaRequest(model, *selectedContexts[i], inputIdNow,
+                                                attentionMasks[i] == nullptr ? Data() : *attentionMasks[i], *positionIds[i],
+                                                generationConfigs[i], singleTokens, &rowLogits).at(0));
+                                            continue;
+                                        }
                                         ret.push_back(model->Forward(inputIdNow,
                                                             attentionMasks[i] == nullptr ? Data() : *attentionMasks[i],
                                                             *positionIds[i],
@@ -4433,10 +4525,10 @@ namespace fastllm {
                                         }
                                     }
                                 } else {
-                                    if (!singleContext->multimodalInput.empty()) {
-                                        ret = model->ForwardMultimodal(inputIds,
+                                    if (!mediaForward.empty()) {
+                                        ret = ForwardMediaRequest(model, *singleContext, inputIds,
                                                             attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],
-                                                            *positionIds[0], *pastKeyValue1, singleContext->multimodalInput,
+                                                            *positionIds[0],
                                                             generationConfigs[0], tokensManager, &logits);
                                     } else {
                                         if (isSingleText && seqLens[0] >= 64 && !pastKeyValue1->empty()) {
@@ -4470,9 +4562,23 @@ namespace fastllm {
                                 forwardLocker.unlock();
                                 if (!dictLocker.owns_lock()) dictLocker.lock();
                                 fprintf(stderr, "[Fastllm] %s\n", error.what());
+                                // A peer can reject a grant after prefix COW or snapshot retention.
+                                // Forward may already have touched private state, but has not
+                                // published tokens. Rebuild affected rows from committed history.
+                                const bool retryPages = managedReplay && dynamic_cast<const PagedKVExhausted *>(&error) &&
+                                    std::all_of(selectedContexts.begin(), selectedContexts.end(), canReplay) &&
+                                    (handles.size() > 1 || std::any_of(model->responseContextDict.dicts.begin(),
+                                        model->responseContextDict.dicts.end(), [&](const auto &entry) {
+                                            return entry.first != handles.front() && !entry.second->isEnding &&
+                                                (!entry.second->NeedsPrefill() || entry.second->prefillOffset);
+                                        }));
                                 for (int handle : handles) {
                                     auto *context = model->responseContextDict.GetHandle(handle);
                                     if (context) {
+                                        if (retryPages) {
+                                            retractForReplay(context);
+                                            continue;
+                                        }
                                         context->isEnding = true;
                                         context->error = ResponseContextErrorPromptTooLong;
                                     }

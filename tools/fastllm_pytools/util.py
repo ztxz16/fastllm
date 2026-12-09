@@ -1066,7 +1066,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('--prefill_fairness_ms', type=int, default=0,
                         help='繁忙时连续 prefill 达此毫秒后安排等长 decode 时间，0关闭；需 prefill_chunked')
     parser.add_argument('--kv_admission_reserve', type=int, default=None,
-                        help='接纳新请求时为后续输出预估的 token 数。Naive 独立 TP 纯 GPU、无草稿的分块攒批默认 4096；0 按完整输出上限预留')
+                        help='接纳请求时为后续输出预估的 token 数。Qwen4 纯 GPU 多请求默认随 KV 池大小调整，Naive 独立 TP 纯 GPU 无草稿分块攒批默认 4096。设为 0 按完整输出上限预留')
     fast_prefill = parser.add_mutually_exclusive_group()
     fast_prefill.add_argument('--fast_prefill', '--fast-prefill', action='store_true',
                              help='开启DeepSeek-V4.1快速 prefill；该模型的--auto默认开启，可用--no_fast_prefill关闭')

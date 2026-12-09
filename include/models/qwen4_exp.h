@@ -114,6 +114,10 @@ namespace fastllm {
                                     int &cacheLen) override;
         bool TryRestoreMultimodalHistoryCache(ResponseContext *context) override;
         bool ManagesPagedKVAdmission() const override;
+        bool SupportsKVReplay() const override;
+        bool CanReplayKV(const ResponseContext &context) const override;
+        void ReleaseKVForReplay(ResponseContext *context) override;
+        bool HasKVForNextStep() const override;
         bool CanAdmitResponseContext(const ResponseContext *context) const override;
         bool TryAdmitResponseContext(ResponseContext *context) override;
         void OnResponseContextCreated(ResponseContext *context) override;
@@ -384,7 +388,7 @@ namespace fastllm {
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
         int64_t KvMemPoolTokens(const KvMemConfig &config) const;
-        bool HasServingCapacity(const ServingCache &cache, const ResponseContext *context) const;
+        bool HasServingCapacity(const ServingCache &cache, const ResponseContext *candidate, int horizon) const;
         void CommitServingPages(Qwen4PagedAppendBatch &pages);
         std::shared_ptr<CudaWorkspace> prefillReservation;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);

@@ -203,6 +203,7 @@ class ReplayModel : public SchedulerModel {
     }
 public:
     int retractions = 0;
+    int mediaContinuations = 0;
     bool cancelOnReplay = false;
     std::atomic<int> victimIndex{-1};
     ReplayModel(int stopAt, int reserve) : SchedulerModel(CacheView::Paged, 256, 8, 8), stopAt(stopAt) {
@@ -213,6 +214,9 @@ public:
               SetKVAdmissionReserve(reserve), "KV replay configuration failed");
     }
     bool SupportsKVReplay() const override { return true; }
+    bool CanReplayKV(const ResponseContext &ctx) const override {
+        return ctx.multimodalInput.count("image_frames") || basellm::CanReplayKV(ctx);
+    }
     bool SupportsSharedPagedKVPool() const override { return true; }
     bool SupportsPrefillBatching() const override { return true; }
     bool SupportsChunkedPrefillScheduling() const override { return true; }
@@ -230,6 +234,16 @@ public:
         SchedulerModel::Forward(ids, mask, positions, cache, cfg, hist, logits);
         return Next(cache[0].first, (const float *)ids.cpuData, ids.Count(0));
     }
+    std::vector<int> ForwardMultimodal(const Data &ids, const Data &mask, const Data &positions,
+            std::vector<std::pair<Data, Data>> &cache, const std::map<std::string, std::vector<Data *>> &media,
+            const GenerationConfig &cfg, const LastTokensManager &hist, std::vector<std::vector<float> *> *logits) override {
+        Check(media.at("image_frames").at(0) != nullptr, "lost original media");
+        const int length = cache.front().first.dims.empty() ? 0 : cache.front().first.dims[1];
+        Check(((const float *)positions.cpuData)[0] == length, "media position changed across replay");
+        if (!length) Check(ids.Count(0) == 12, "generated text was treated as the original image prompt");
+        else if (ids.Count(0) > 1) ++mediaContinuations;
+        return {Forward(ids, mask, positions, cache, cfg, hist, logits && !logits->empty() ? logits->front() : nullptr)};
+    }
     std::vector<int> ForwardBatch(int n, const Data &ids, const std::vector<Data *> &masks,
             const std::vector<Data *> &positions, const std::vector<int> &lengths,
             std::vector<std::pair<Data *,Data *>> &kv, const std::vector<GenerationConfig> &cfg,
@@ -244,7 +258,7 @@ public:
     }
 };
 
-void ReplayPressure(int stopAt, int reserve, bool cancel = false) {
+void ReplayPressure(int stopAt, int reserve, bool cancel = false, bool media = false) {
     constexpr int count = 8, prompt = 12;
     ReplayModel model(stopAt, reserve);
     model.cancelOnReplay = cancel;
@@ -253,8 +267,11 @@ void ReplayPressure(int stopAt, int reserve, bool cancel = false) {
     cfg.output_token_limit = 110;
     cfg.add_special_tokens = false;
     std::vector<int> handles;
-    for (int i = 0; i < count; ++i)
-        handles.push_back(model.LaunchResponseTokens(std::vector<int>(prompt, i+1), cfg));
+    for (int i = 0; i < count; ++i) {
+        std::map<std::string, std::vector<Data *>> inputs;
+        if (media) inputs["image_frames"].push_back(new Data());
+        handles.push_back(model.LaunchResponseTokens(std::vector<int>(prompt, i+1), cfg, inputs));
+    }
     model.Resume();
     std::vector<uint32_t> hashes(count);
     for (int i = 0; i < count; ++i)
@@ -290,6 +307,7 @@ void ReplayPressure(int stopAt, int reserve, bool cancel = false) {
         std::this_thread::yield();
     }
     model.CheckReleased();
+    if (media) Check(model.mediaContinuations > 0, "multimodal replay was not exercised");
     Check((model.retractions > 0) == (reserve > 0 && stopAt > 32), "expected pressure behavior");
     if (reserve && stopAt <= 32) Check(model.peakActiveCaches > 2, "reduced reservation did not admit more requests");
 }
@@ -496,6 +514,7 @@ int main() {
         OverlappingPageViews();
         for (int stopAt : {20, 100, 128}) for (int reserve : {0, 8}) ReplayPressure(stopAt, reserve);
         ReplayPressure(100, 8, true);
+        ReplayPressure(100, 8, false, true);
         PagedBatchLimit();
         QueuedPrefillOrder();
         SharedPoolPressure();
