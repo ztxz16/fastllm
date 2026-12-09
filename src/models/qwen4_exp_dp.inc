@@ -59,15 +59,18 @@
         graph.tpModel = this;
     }
 
-    void Qwen4ExpModel::RunDpPeerVerification() {
+    void Qwen4ExpModel::RunDpPeerExperts() {
         auto &tp = *attentionDpExpertGroup;
-        const int rows = tp.dpRows[1 - attentionDpRank];
-        Qwen4MtpGdnModeGuard verifyMode(true);
+        Qwen4MtpGdnModeGuard verifyMode(tp.dpVerifyWave);
         auto experts = [&] {
             Data unused;
             for (int layer = 0; layer < block_cnt; ++layer) RunDpExperts(layer, nullptr, unused);
         };
-        if (!AgreeGraph(GetFastllmEnv().cudaGraph)) { experts(); return; }
+        if (!tp.dpVerifyWave || !AgreeGraph(GetFastllmEnv().cudaGraph)) {
+            experts();
+            return;
+        }
+        const int rows = tp.dpRows[1 - attentionDpRank];
         if (!servingBatchState) servingBatchState = std::make_shared<RequestBatchState>();
         auto &entry = servingBatchState->Select(1, RequestBatchState::IndirectKey(1, rows), maxBatch);
         if (!entry) entry = std::make_shared<BatchGraph>();
@@ -233,7 +236,7 @@
                     tp.dpRows[r] = verifyCount[r] ? int(verifyCount[r]) * (1 + proposals[queues[r][next[r]]]) : 0;
                 tp.RunRanks([&](int r) {
                     if (verifyCount[r]) runBatch(r, next[r], verifyCount[r]);
-                    else tp.ranks[r]->RunDpPeerVerification();
+                    else tp.ranks[r]->RunDpPeerExperts();
                 });
                 next[0] += verifyCount[0];
                 next[1] += verifyCount[1];
@@ -274,9 +277,7 @@
                 auto &model = *tp.ranks[r];
                 const int i = slot[r];
                 if (i < 0) {
-                    Qwen4MtpGdnModeGuard verifyMode(false);
-                    Data unused;
-                    for (int layer = 0; layer < block_cnt; ++layer) model.RunDpExperts(layer, nullptr, unused);
+                    model.RunDpPeerExperts();
                     return;
                 }
                 const float *first = reinterpret_cast<const float*>(ids.cpuData) + offsets[i];

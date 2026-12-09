@@ -249,7 +249,7 @@ namespace fastllm {
 #ifdef USE_CUDA
         bool AgreeGraph(bool value);
         void BindDpGraphPair(BatchGraph &graph);
-        void RunDpPeerVerification();
+        void RunDpPeerExperts();
         bool TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &requests);
         bool PrepareBatchGraph(std::shared_ptr<BatchGraph> &graph,
             const std::vector<ForwardState*> &frames,
