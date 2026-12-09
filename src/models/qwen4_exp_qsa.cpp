@@ -1567,8 +1567,15 @@ namespace fastllm {
         if (sequence == 1) {
             state.geometricCacheGrowthReadyLayers.insert(stateLayer);
         }
-        const bool deferredGate = fusedPrepared && gate.dims.empty() && !qGate.dims.empty();
-        if (!deferredGate) {
+        bool packedGate = fusedPrepared && gate.dims.empty() && !qGate.dims.empty();
+        auto unpackGate = [&] {
+            qGate.Reshape({batch, sequence, -1, this->head_dim * 2});
+            Split(qGate, -1, this->head_dim, this->head_dim * 2, gate);
+            gate.Reshape({batch, sequence, -1});
+            qGate.FreeSpace();
+            packedGate = false;
+        };
+        if (!packedGate) {
             qGate.FreeSpace();
         }
         key.FreeSpace();
@@ -1589,24 +1596,18 @@ namespace fastllm {
                 if (sequence > 1) {
                     if (!outputProjectionInput) {
                         fusedOutProj = qwen4::TryGatedSparsePrefillOutProj(
-                            query, pastKey, pastValue, qsaIndices, deferredGate ? qGate : gate,
+                            query, pastKey, pastValue, qsaIndices, packedGate ? qGate : gate,
                             this->weight[attention + "o_proj.weight"], output, attentionScale);
                         fusedOutput = fusedOutProj;
                     }
                     if (!fusedOutput) {
                         fusedOutput = FastllmCudaQwen4GatedSparsePrefill(
-                            query, pastKey, pastValue, qsaIndices, deferredGate ? qGate : gate, gatedContext, attentionScale);
+                            query, pastKey, pastValue, qsaIndices, packedGate ? qGate : gate, gatedContext, attentionScale);
                     }
-                }
-                if (deferredGate) {
-                    if (!fusedOutput) {
-                        qGate.Reshape({batch, sequence, -1, this->head_dim * 2});
-                        Split(qGate, -1, this->head_dim, this->head_dim * 2, gate);
-                        gate.Reshape({batch, sequence, -1});
-                    }
-                    qGate.FreeSpace();
                 }
                 if (!fusedOutput) {
+                    // Only the SM75 fallback retains the larger packed buffer during attention.
+                    if (packedGate && FastllmCudaRuntimeArch() != 75) unpackGate();
                     splitCausalAttention = FastllmCudaQwen4CausalPrefill(
                         query, pastKey, pastValue, qsaIndices, context, attentionGroup,
                         attentionScale, previousLength,
@@ -1654,10 +1655,11 @@ namespace fastllm {
 #ifdef USE_CUDA
         if (!fusedOutput && context.dataDevice == DataDevice::CUDA) {
             Qwen4CudaDeviceGuard deviceGuard(context.dataDeviceIds);
-            fusedOutput = FastllmCudaQwen4AttentionOutput(context, gate, gatedContext);
+            fusedOutput = FastllmCudaQwen4AttentionOutput(context, packedGate ? qGate : gate, gatedContext);
         }
 #endif
         if (!fusedOutput) {
+            if (packedGate) unpackGate();
             PermuteSelf(context, {1, 0, 2});
             context.Reshape({sequence, batch, -1});
             PermuteSelf(context, {1, 0, 2});
@@ -1666,6 +1668,7 @@ namespace fastllm {
         qsaIndices.FreeSpace();
         qsaMask.FreeSpace();
         query.FreeSpace();
+        if (packedGate) qGate.FreeSpace();
         gate.FreeSpace();
         if (outputProjectionInput) {
             outputProjectionInput->CopyFrom(fusedOutput ? gatedContext : context);

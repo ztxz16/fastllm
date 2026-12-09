@@ -6979,7 +6979,10 @@ namespace {
             const float *__restrict__ positions, half *__restrict__ query, half *__restrict__ gate,
             void *__restrict__ keyCacheRaw, void *__restrict__ valueCacheRaw, int sequence, int qHeads, int kvHeads,
             int posStride, bool interleaved, int sectionH, int sectionW, float eps, float theta,
-            Qwen4RopeFreqs32 freqs,
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12010 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+            __grid_constant__
+#endif
+            const Qwen4RopeFreqs32 freqs,
             int previous, uint64_t keyStride, uint64_t valueStride, Qwen4CacheAddress address) {
         const int row = blockIdx.x, token = row % sequence, batch = row / sequence;
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -7184,7 +7187,7 @@ namespace {
         }
     }
 
-    template <typename T>
+    template <typename T, bool PackedGate = false>
     __global__ void Qwen4AttentionOutputKernel(
             const T *context, const T *gate, T *output,
             uint64_t count, int heads, int sequence, int headDim,
@@ -7196,7 +7199,8 @@ namespace {
             const int token = row % sequence, batch = row / sequence;
             const uint64_t source = (batch * heads + head) * contextHeadStride +
                                     (uint64_t)token * headDim + d;
-            output[i] = Qwen4AttentionGate(context[source], gate[i]);
+            const uint64_t gateIndex = PackedGate ? 2 * (i - d) + headDim + d : i;
+            output[i] = Qwen4AttentionGate(context[source], gate[gateIndex]);
         }
     }
 
@@ -9646,22 +9650,29 @@ bool FastllmCudaQwen4AttentionOutput(
         context.dims[0] <= 0 || context.dims[0] % gate.dims[0] ||
         context.dims[1] <= 0 || context.dims[2] <= 0 ||
         context.dims[1] != gate.dims[1] ||
-        gate.dims[2] != context.dims[0] / gate.dims[0] * context.dims[2] ||
         context.strides[2] != 1 || context.strides[1] != (uint64_t)context.dims[2] ||
         context.strides[0] < (uint64_t)context.dims[1] * context.dims[2] ||
         &output == &context || &output == &gate) return false;
-    // The gate kernel writes every element, including every row on replay.
-    Qwen4AttentionAllocate(output, gate, gate.dims, false);
-    const uint64_t count = gate.Count(0);
+    const int heads = context.dims[0] / gate.dims[0];
+    const int64_t width = int64_t(heads) * context.dims[2];
+    const bool packed = gate.dims[2] == 2 * width && gate.dataType == fastllm::FLOAT16;
+    if (!packed && gate.dims[2] != width) return false;
+    if (packed) Qwen4AttentionAllocate(output, gate, {gate.dims[0], gate.dims[1], int(width)}, false);
+    else Qwen4AttentionAllocate(output, gate, gate.dims, false);
+    const uint64_t count = output.Count(0);
     const int blocks = std::min<uint64_t>(65535, (count + 255) / 256);
     auto launch = [&](auto scalar) {
         using T = decltype(scalar);
         Qwen4AttentionOutputKernel<T><<<blocks, 256, 0, cudaStreamPerThread>>>(
             (const T*)context.cudaData, (const T*)gate.cudaData, (T*)output.cudaData,
-            count, context.dims[0] / gate.dims[0], context.dims[1], context.dims[2],
+            count, heads, context.dims[1], context.dims[2],
             context.strides[0]);
     };
-    if (context.dataType == fastllm::DataType::FLOAT32) launch(float{});
+    if (packed) {
+        Qwen4AttentionOutputKernel<half, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            (const half*)context.cudaData, (const half*)gate.cudaData, (half*)output.cudaData,
+            count, heads, context.dims[1], context.dims[2], context.strides[0]);
+    } else if (context.dataType == fastllm::DataType::FLOAT32) launch(float{});
     else if (context.dataType == fastllm::DataType::FLOAT16) launch(half{});
     else launch(__nv_bfloat16{});
     DeviceSync();

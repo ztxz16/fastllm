@@ -198,6 +198,20 @@ static void Run(DataType type, int batch, int sequence, int dim, bool mrope, int
                 type == FLOAT32 ? "FP32_TOLERANCE" : "EXACT");
 }
 
+static void CheckPackedOutputGate() {
+    constexpr int batch = 2, rows = 33, heads = 3, dim = 256;
+    Data packed(FLOAT16), gate(FLOAT16), context(FLOAT16), expected(FLOAT16), actual(FLOAT16);
+    Init(packed, {batch, rows, heads, 2 * dim}, 1);
+    Init(context, {batch * heads, rows, dim}, 31);
+    Split(packed, -1, dim, 2 * dim, gate);
+    gate.Reshape({batch, rows, heads * dim});
+    packed.Reshape({batch, rows, 2 * heads * dim});
+    Require(FastllmCudaQwen4AttentionOutput(context, gate, expected), "contiguous gate rejected");
+    Require(FastllmCudaQwen4AttentionOutput(context, packed, actual), "packed gate rejected");
+    Require(actual.dims == expected.dims && Read(actual) == Read(expected), "packed output gate differs");
+    std::puts("PASS packed output gate");
+}
+
 static void CheckPrefillIndexCompression() {
     constexpr int rows = 133, groups = rows / 4, dim = 128;
     Data keys(FLOAT32), positions(FLOAT32), norm(FLOAT32), actual(FLOAT32);
@@ -269,6 +283,7 @@ int main() {
     try {
         if (FastllmCudaGetDeviceCount() < 1) return 77;
         FastllmCudaSetDevice(0); SetThreads(2);
+        CheckPackedOutputGate();
 #ifndef USE_ROCM
         CheckPackedIndexer();
 #endif
