@@ -757,6 +757,8 @@ namespace fastllm {
         bool TryCommitPLEPrefix(RequestState &state, const Data &normalized,
                                 const std::vector<int> &tokens, int count);
 #ifdef USE_CUDA
+        bool StagePackedPrefillPLE(const std::vector<int> &tokens, RequestState &state,
+            std::shared_ptr<PinnedInputStaging> &staging, Data &embedding, int device);
         bool StagePackedPLE(const std::vector<std::array<int,3>> &keys, PinnedInputStaging &staging,
                             Data &destination, const std::vector<int> &dims, int device, bool overlapUpload = false);
 #endif

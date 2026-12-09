@@ -1306,6 +1306,14 @@ namespace fastllm {
         const Data *pleScale = nullptr;
 
 #ifdef USE_CUDA
+        static PinnedInputStaging &ForDevice(std::shared_ptr<PinnedInputStaging> &slot, int device) {
+            if (!slot || slot->device != device) {
+                slot = std::make_shared<PinnedInputStaging>();
+                slot->device = device;
+            }
+            return *slot;
+        }
+
         void ReserveHost(size_t bytes) {
             // This storage can be reused after request migration or rollback,
             // so protect the host buffer explicitly instead of relying on a
@@ -1798,25 +1806,8 @@ namespace fastllm {
 #endif
             if (!staged && packedPrefill && inputIds.dims[1] > 1 && hostInputTokens &&
                 hostInputTokens->size() == size_t(inputIds.dims[1])) {
-                // Queue the preceding layer before gathering the host-resident
-                // rows. Its GPU work can cover both the gather and the upload.
-                std::vector<std::array<int, 3>> keys;
-                keys.reserve(hostInputTokens->size());
-                int p1 = state.previousToken1 < 0 ? eosToken : state.previousToken1;
-                int p2 = state.previousToken2 < 0 ? eosToken : state.previousToken2;
-                for (int token : *hostInputTokens) {
-                    keys.push_back({token, p1, p2});
-                    AdvancePLEHistory(token, eosToken, p1, p2);
-                }
-                auto &staging = threadTpOwner->prefillPleUpload;
-                if (!staging) staging = std::make_shared<PinnedInputStaging>();
-                staged = StagePackedPLE(keys, *staging, embedding, {1, inputIds.dims[1], pleEmbedDim},
-                                        threadTpOwner->devices.front(), true);
-                if (staged) {
-                    state.previousToken1 = p1;
-                    state.previousToken2 = p2;
-                    state.processedTokens.insert(state.processedTokens.end(), hostInputTokens->begin(), hostInputTokens->end());
-                }
+                staged = StagePackedPrefillPLE(*hostInputTokens, state, threadTpOwner->prefillPleUpload,
+                                              embedding, threadTpOwner->devices.front());
             }
             RunPLE(hyperInput, inputIds, state, output, hostInputTokens, prefetched, nullptr,
                    staged ? &embedding : nullptr);
@@ -3302,6 +3293,25 @@ namespace fastllm {
     }
 #endif
 
+    bool Qwen4ExpModel::StagePackedPrefillPLE(const std::vector<int> &tokens, RequestState &state,
+            std::shared_ptr<PinnedInputStaging> &staging, Data &embedding, int device) {
+        int p1 = state.previousToken1 < 0 ? eosToken : state.previousToken1;
+        int p2 = state.previousToken2 < 0 ? eosToken : state.previousToken2;
+        std::vector<std::array<int, 3>> keys;
+        keys.reserve(tokens.size());
+        for (int token : tokens) {
+            keys.push_back({token, p1, p2});
+            AdvancePLEHistory(token, eosToken, p1, p2);
+        }
+        auto &upload = PinnedInputStaging::ForDevice(staging, device);
+        if (!StagePackedPLE(keys, upload, embedding, {1, int(tokens.size()), pleEmbedDim}, device, true))
+            return false;
+        state.previousToken1 = p1;
+        state.previousToken2 = p2;
+        state.processedTokens.insert(state.processedTokens.end(), tokens.begin(), tokens.end());
+        return true;
+    }
+
     bool Qwen4ExpModel::StagePackedPLE(const std::vector<std::array<int,3>> &keys,
             PinnedInputStaging &staging, Data &destination, const std::vector<int> &dims, int device, bool overlapUpload) {
         auto &pleShards = staging.pleShards;
@@ -3626,9 +3636,9 @@ namespace fastllm {
             RequestState &state, Data &embeddingData, const std::vector<int> *hostInputTokens,
             const DiskEmbeddingRowReader::Ticket *prefetched) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (inputIds.dims.size() == 2 && inputIds.dims[0] == 1 &&
-            inputIds.dims[1] > 1 && inputIds.dims[1] <= 65535 &&
-            hyperInput.dataDevice == DataDevice::CUDA && !hyperInput.multiDeviceData) {
+        const bool cudaPrefill = inputIds.dims.size() == 2 && inputIds.dims[0] == 1 && inputIds.dims[1] > 1 &&
+            hyperInput.dataDevice == DataDevice::CUDA && !hyperInput.multiDeviceData;
+        if (cudaPrefill && inputIds.dims[1] <= 65535) {
             const int dev = hyperInput.dataDeviceIds.empty() ? FastllmCudaGetDevice() : hyperInput.dataDeviceIds[0];
             if (EnsurePinnedPleContext(dev)) {
                 const int seq = inputIds.dims[1];
@@ -3680,11 +3690,7 @@ namespace fastllm {
                 }
             }
         }
-#endif
-#if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (inputIds.dims.size() == 2 && inputIds.dims[0] == 1 && inputIds.dims[1] > 1 &&
-            hyperInput.dataDevice == DataDevice::CUDA && !hyperInput.multiDeviceData &&
-            pleDiskReader != nullptr && pleNgramDiskWeight.isDiskWeight &&
+        if (cudaPrefill && pleDiskReader != nullptr && pleNgramDiskWeight.isDiskWeight &&
             pleNgramDiskWeight.dataType == DataType::FP8_E4M3 &&
             int64_t(this->ngramHeads) * this->ngramHeadDim == this->pleEmbedDim &&
             size_t(inputIds.dims[1]) * size_t(this->pleEmbedDim) <= size_t(INT_MAX)) {
@@ -3772,23 +3778,27 @@ namespace fastllm {
                     FastllmCudaSetDevice(dev);
                     const size_t rawBytes = size_t(seq) * size_t(this->pleEmbedDim);
                     AssertInFastLLM(raw.size() == rawBytes, "Qwen4 prefill FP8 disk PLE byte count mismatch.");
-                    auto &rawStage = state.pleRawFp8Staging;
-                    if (!rawStage || rawStage->device != dev) {
-                        rawStage = std::make_shared<PinnedInputStaging>();
-                        rawStage->device = dev;
-                    }
-                    rawStage->ReserveHost(rawBytes);
-                    std::memcpy(rawStage->host, raw.data(), rawBytes);
+                    auto &rawStage = PinnedInputStaging::ForDevice(state.pleRawFp8Staging, dev);
+                    rawStage.ReserveHost(rawBytes);
+                    std::memcpy(rawStage.host, raw.data(), rawBytes);
                     embeddingData.dataType = FLOAT32;
                     embeddingData.UpdateUnitSize();
                     embeddingData.Resize({1, seq, this->pleEmbedDim});
                     embeddingData.ToDevice(DataDevice::CUDA, std::vector<int>{dev}, false);
                     embeddingData.Allocate(false);
-                    AssertInFastLLM(rawStage->DecodePLE(embeddingData, rawBytes, pleScaleVal, dev, true),
+                    AssertInFastLLM(rawStage.DecodePLE(embeddingData, rawBytes, pleScaleVal, dev, true),
                                     "Qwen4 prefill FP8 PLE decode failed.");
                     return;
                 }
             }
+        }
+        // Gather packed rows while the preceding PP layer runs on the GPU.
+        if (cudaPrefill && !threadTpOwner && deviceMap.size() > 1 && !pleDiskReader &&
+            hostInputTokens && hostInputTokens->size() == size_t(inputIds.dims[1]) &&
+            !FastllmCudaGraphIsCapturingFast()) {
+            const int device = hyperInput.dataDeviceIds.empty() ? FastllmCudaGetDevice() : hyperInput.dataDeviceIds.front();
+            Qwen4CudaDeviceGuard guard({device});
+            if (StagePackedPrefillPLE(*hostInputTokens, state, state.pleRawFp8Staging, embeddingData, device)) return;
         }
 #endif
         auto embeddings = PLEEmbeddingRows(inputIds, state, hostInputTokens, prefetched);
@@ -3805,18 +3815,14 @@ namespace fastllm {
             const int device = directCuda ? (embeddingData.dataDeviceIds.empty()
                 ? FastllmCudaGetDevice() : embeddingData.dataDeviceIds[0]) : threadTpOwner->devices[0];
             FastllmCudaSetDevice(device);
-            auto &staging = state.pleStaging;
-            if (!staging || staging->device != device) {
-                staging = std::make_shared<PinnedInputStaging>();
-                staging->device = device;
-            }
-            Data &destination = directCuda ? embeddingData : staging->storage;
+            auto &staging = PinnedInputStaging::ForDevice(state.pleStaging, device);
+            Data &destination = directCuda ? embeddingData : staging.storage;
             AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(destination,
                 DataType::FLOAT32, embeddingData.dims, device), "Qwen4 PLE CUDA allocation failed.");
-            staging->Upload(destination, embeddings.data(), embeddingData.GetBytes());
+            staging.Upload(destination, embeddings.data(), embeddingData.GetBytes());
             if (!directCuda) {
-                embeddingData.FakeFrom(staging->storage, 0);
-                embeddingData.Resize(staging->storage.dims);
+                embeddingData.FakeFrom(staging.storage, 0);
+                embeddingData.Resize(staging.storage.dims);
                 embeddingData.dataDeviceIds = {device};
             }
         } else
@@ -8572,6 +8578,9 @@ namespace fastllm {
         snapshot->stateBytes = stateBytes;
         snapshot->tokens = state.processedTokens;
         snapshot->state = state;
+        // Upload buffers belong to the active request, including across prefix restores.
+        snapshot->state.pleStaging.reset();
+        snapshot->state.pleRawFp8Staging.reset();
         snapshot->state.prefixSessionKey.clear();
         if (state.mtpState) {
             snapshot->state.mtpState = CloneMtpPrefixState(*state.mtpState, cachedLen);

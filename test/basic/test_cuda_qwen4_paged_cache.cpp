@@ -859,9 +859,14 @@ struct Qwen4PrefixCacheTestAccess {
         state.indexerTailPositionTensors.at(1)->Resize({3});
         for (const auto &tail : {state.indexerTailKeyTensors.at(1), state.indexerTailPositionTensors.at(1)})
             Check(cudaMemset(tail->cudaData, 0, tail->GetBytes()) == cudaSuccess, "initialize QSA tail");
+        // Track ownership of opaque upload scratch independently of its storage.
+        state.pleStaging = {std::make_shared<int>(0), nullptr};
+        state.pleRawFp8Staging = state.pleStaging;
         model.MaybeRecordPrefixSnapshot(cache, state);
         Check(model.prefixSnapshots.size() == 1, "paged prefix snapshot missing");
         auto &snapshot = model.prefixSnapshots[0];
+        Check(snapshot->state.pleStaging.use_count() == 0 && snapshot->state.pleRawFp8Staging.use_count() == 0,
+              "prefix snapshot retained request-local PLE upload buffers");
         Check(snapshot->layers[1].first.pageIndex == cache[1].first.pageIndex,
               "prefix snapshot copied nonlinear KV instead of sharing pages");
         const auto &full = snapshot->layers[1];
