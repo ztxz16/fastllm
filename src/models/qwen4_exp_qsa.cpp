@@ -16,7 +16,7 @@
 
 namespace fastllm {
     namespace {
-        constexpr int kQwen4SparsePrefillMinContext = 4096;
+        constexpr int kQwen4SparsePrefillMinContext = 2048;
 
         class Qwen4RangeTask final : public MultiThreadBaseOp {
         public:
