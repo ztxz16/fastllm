@@ -191,7 +191,13 @@ namespace fastllm {
             }
             if (!routedFast) {
                 Linear(flattened, gateW, Data(), routerLogits);
-                ToDataType(routerLogits, DataType::FLOAT32);
+                const bool directFp16Router =
+                    routerLogits.dataDevice == CUDA && routerLogits.dataType == FLOAT16 &&
+                    routerLogits.dims.size() == 2 && routerLogits.dims[1] == 256 &&
+                    num_experts_per_tok == 8 && norm_topk_prob;
+                if (!directFp16Router) {
+                    ToDataType(routerLogits, DataType::FLOAT32);
+                }
             }
 #else
             Linear(flattened, weight[mlp + "gate.weight"], Data(), routerLogits);

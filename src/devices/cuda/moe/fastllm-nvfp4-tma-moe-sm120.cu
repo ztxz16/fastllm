@@ -355,7 +355,7 @@ __device__ __forceinline__ int swizzle_off(int row, int col_byte) {
 }
 
 template <class C>
-struct alignas(128) TmaSmem {
+struct TmaSmem {
     alignas(128) uint8_t a[C::stages][C::cols * C::code_bytes];
     alignas(128) uint8_t b[C::stages][C::branches][C::feats * C::code_bytes];
     alignas(128) uint32_t aScales[C::stages][C::cols][4];
@@ -363,7 +363,6 @@ struct alignas(128) TmaSmem {
     uint64_t full[C::stages], empty[C::stages];
     int tokens[C::gate ? 1 : C::cols];
     float weights[C::gate ? 1 : C::cols];
-    float rowScales[C::gate ? C::cols : 1];
 };
 
 template <class C>
@@ -382,7 +381,8 @@ void TmaNvfp4MoeKernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     extern __shared__ uint8_t smemRaw[];
     auto &tile = *reinterpret_cast<TmaSmem<C> *>(smemRaw);
-    float *epiScratch = reinterpret_cast<float *>(smemRaw + sizeof(TmaSmem<C>));
+    constexpr size_t epiOff = (sizeof(TmaSmem<C>) + 15u) & ~size_t(15u);
+    float *epiScratch = reinterpret_cast<float *>(smemRaw + epiOff);
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -408,7 +408,10 @@ void TmaNvfp4MoeKernel(
     const int a_scale_row = ((lane & 1) * 8) + (lane >> 2);
     const int b_scale_row = lane >> 2;
 
-    for (int task = blockIdx.x; task < totalTasks; task += gridDim.x) {
+    constexpr int kChunk = 2;
+    for (int item = 0; ; ++item) {
+        const int task = (blockIdx.x + (item / kChunk) * gridDim.x) * kChunk + (item % kChunk);
+        if (task >= totalTasks) break;
         const int j = task / rowTiles;
         const int rt = task % rowTiles;
         const int e = g.jobExperts[j];
@@ -456,11 +459,7 @@ void TmaNvfp4MoeKernel(
         const int cw = warp - 1;
         const int ctid = tid - 32;
         constexpr int cThreads = C::warps * 32;
-        if constexpr (C::gate) {
-            for (int c = ctid; c < cols; c += cThreads)
-                tile.rowScales[c] = packedRowScale[packed + c];
-            asm volatile("bar.sync 1, %0;" :: "r"(cThreads) : "memory");
-        } else {
+        if constexpr (!C::gate) {
             for (int c = ctid; c < cols; c += cThreads) {
                 const int a = g.assignments[packed + c];
                 tile.tokens[c] = a / C::topk;
@@ -504,21 +503,27 @@ void TmaNvfp4MoeKernel(
                     }
 #pragma unroll
                     for (int br = 0; br < C::branches; ++br) {
-#pragma unroll
-                        for (int n = 0; n < C::mmas_n; ++n) {
+                        auto loadB = [&](int n) -> uint3 {
                             const int fBase = wn * C::warp_feats + n * 8;
                             uint32_t b0, b1;
                             ldmatrix_x2(b0, b1,
                                         tile.b[stage][br] + swizzle_off<C>(fBase + b_row, half * 32 + b_byte));
                             const int rLoc = (rowBegin & 127) + fBase + b_scale_row;
                             const uint32_t bSc = tile.bScales[stage][br][(half * 32 + (rLoc & 31)) * 4 + (rLoc >> 5)];
+                            return make_uint3(b0, b1, bSc);
+                        };
+                        uint3 wCur = loadB(0);
+#pragma unroll
+                        for (int n = 0; n < C::mmas_n; ++n) {
+                            const uint3 wUse = wCur;
+                            if (n + 1 < C::mmas_n) wCur = loadB(n + 1);
 #pragma unroll
                             for (int m = 0; m < C::mmas_m; ++m) {
                                 if (colBegin + m * 16 >= cols) continue;
                                 auto &d = acc[m][br][n];
                                 mma_nvfp4_e4m3(d[0], d[1], d[2], d[3],
                                                aReg[m][0], aReg[m][1], aReg[m][2], aReg[m][3],
-                                               b0, b1, aSc[m], bSc);
+                                               wUse.x, wUse.y, aSc[m], wUse.z);
                             }
                         }
                     }
@@ -540,10 +545,10 @@ void TmaNvfp4MoeKernel(
                 for (int m = 0; m < C::mmas_m; ++m) {
                     const int c0 = colBegin + m * 16 + tokOff;
                     const int c1 = c0 + 8;
-                    const float gS0 = (c0 < cols) ? (tile.rowScales[c0] * gGlob) : 0.0f;
-                    const float uS0 = (c0 < cols) ? (tile.rowScales[c0] * uGlob) : 0.0f;
-                    const float gS1 = (c1 < cols) ? (tile.rowScales[c1] * gGlob) : 0.0f;
-                    const float uS1 = (c1 < cols) ? (tile.rowScales[c1] * uGlob) : 0.0f;
+                    const float rs0 = (c0 < cols) ? __ldg(packedRowScale + packed + c0) : 0.0f;
+                    const float rs1 = (c1 < cols) ? __ldg(packedRowScale + packed + c1) : 0.0f;
+                    const float gS0 = rs0 * gGlob, uS0 = rs0 * uGlob;
+                    const float gS1 = rs1 * gGlob, uS1 = rs1 * uGlob;
 #pragma unroll
                     for (int n = 0; n < C::mmas_n; n += 2) {
                         auto siluMul = [&](float gv, float uv) -> float {
@@ -551,7 +556,9 @@ void TmaNvfp4MoeKernel(
                                 gv = fminf(gv, swigluLimit);
                                 uv = fmaxf(-swigluLimit, fminf(uv, swigluLimit));
                             }
-                            return (gv / (1.0f + __expf(-gv))) * uv;
+                            float th;
+                            asm("tanh.approx.f32 %0, %1;" : "=f"(th) : "f"(gv * 0.5f));
+                            return gv * fmaf(th, 0.5f, 0.5f) * uv;
                         };
                         auto emit16 = [&](int cIdx, float gS, float uS, int pOff) {
                             const bool live = (cIdx < cols);
@@ -590,7 +597,6 @@ void TmaNvfp4MoeKernel(
                     }
                 }
             }
-            asm volatile("bar.sync 1, %0;" :: "r"(cThreads) : "memory");
         } else {
             if (colBegin < cols) {
                 const float dFactor = kInvProductDivisor * gateGlobal[e];
@@ -675,7 +681,8 @@ using DownC32  = TmaCfg<2048, 512, 8, false,  32, 128, 128, 2, 4, 1, 2>;
 
 template <class C>
 constexpr int KernelSmemBytes() {
-    return int(sizeof(TmaSmem<C>)) + (C::gate ? 0 : int(C::warps * C::epi_cols * C::epi_stride * sizeof(float)));
+    constexpr size_t base = (sizeof(TmaSmem<C>) + 15u) & ~size_t(15u);
+    return int(base) + (C::gate ? 0 : int(C::warps * C::epi_cols * C::epi_stride * sizeof(float)));
 }
 
 static bool MakeMap2D(CUtensorMap &m, const void *ptr, uint64_t cols, uint64_t rows,
@@ -803,6 +810,8 @@ bool Supported(int device) {
             cudaGetLastError();
             return false;
         }
+        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        cudaGetLastError();
         return true;
     };
     if (ok) {

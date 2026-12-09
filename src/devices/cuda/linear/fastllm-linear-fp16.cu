@@ -6597,6 +6597,38 @@ bool FastllmCudaQwen4SharedExpert(
 #ifndef USE_ROCM
 #ifndef CUDA_NO_TENSOR_CORE
 namespace {
+__global__ __launch_bounds__(128)
+void FastllmGemvFp16N1Kernel(
+        const half * __restrict__ input,
+        const half * __restrict__ weight,
+        half * __restrict__ output,
+        int n, int m) {
+    const int row = (blockIdx.x << 2) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= n) return;
+    const uint4 *x4 = reinterpret_cast<const uint4 *>(input + size_t(row) * m);
+    const uint4 *w4 = reinterpret_cast<const uint4 *>(weight);
+    const int m8 = m >> 3;
+    float acc = 0.0f;
+    for (int i = lane; i < m8; i += 32) {
+        const uint4 xv = x4[i];
+        const uint4 wv = __ldg(w4 + i);
+        const half2 *xh = reinterpret_cast<const half2 *>(&xv);
+        const half2 *wh = reinterpret_cast<const half2 *>(&wv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 xf = __half22float2(xh[j]);
+            const float2 wf = __half22float2(wh[j]);
+            acc = fmaf(xf.x, wf.x, fmaf(xf.y, wf.y, acc));
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) output[row] = __float2half_rn(acc);
+}
+
 __global__ void SharedSwigluToHalf(const half *gateUp, half *hidden, int width) {
     const int row = blockIdx.y;
     const int col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -6606,6 +6638,33 @@ __global__ void SharedSwigluToHalf(const half *gateUp, half *hidden, int width) 
         hidden[size_t(row) * width + col] =
             __float2half_rz((x / (1.0f + expf(-x))) * __half2float(gate[width + col]));
     }
+}
+
+__global__ __launch_bounds__(256)
+void SharedSwigluToHalfVec8Kernel(const half * __restrict__ gateUp, half * __restrict__ hidden,
+                                  int rows, int width) {
+    const int w8 = width >> 3;
+    const size_t total = size_t(rows) * w8;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const size_t row = idx / w8;
+    const int c8 = static_cast<int>(idx - row * w8);
+    const uint4 *g4 = reinterpret_cast<const uint4 *>(gateUp + row * size_t(2 * width));
+    const uint4 gv = g4[c8];
+    const uint4 uv = g4[w8 + c8];
+    const half2 *gh = reinterpret_cast<const half2 *>(&gv);
+    const half2 *uh = reinterpret_cast<const half2 *>(&uv);
+    uint4 outv;
+    half2 *oh = reinterpret_cast<half2 *>(&outv);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 g = __half22float2(gh[j]);
+        const float2 u = __half22float2(uh[j]);
+        const float y0 = (g.x / (1.0f + expf(-g.x))) * u.x;
+        const float y1 = (g.y / (1.0f + expf(-g.y))) * u.y;
+        oh[j] = __halves2half2(__float2half_rz(y0), __float2half_rz(y1));
+    }
+    reinterpret_cast<uint4 *>(hidden)[idx] = outv;
 }
 
 __global__ void SharedGateToFloat(const half2 *down, const half *gate, float2 *out, int pairs) {
@@ -6678,7 +6737,8 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
         AssertInFastLLM(PrepareOutput(dst, type, {rows, columns}, devices.front()),
                         "Qwen shared expert prefill allocation failed.");
     };
-    allocate(routerLogits, FLOAT32, experts);
+    const bool directFp16Router = (experts == 256);
+    allocate(routerLogits, directFp16Router ? FLOAT16 : FLOAT32, experts);
     if (terms) allocate(terms->down, FLOAT16, width);
     else allocate(sharedOutput, FLOAT32, width);
     Data localActivation, projected, hidden, localScalar;
@@ -6687,7 +6747,7 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
     Data &activationBuf = halfInput ? *halfInput : localActivation;
     if (!inputIsHalf) allocate(activationBuf, FLOAT16, width);
     const Data &activation = inputIsHalf ? input : activationBuf;
-    allocate(projected, FLOAT16, std::max({2 * inner, experts, (halfInput || inputIsHalf) && !terms ? width : 0}));
+    allocate(projected, FLOAT16, std::max({2 * inner, directFp16Router ? 0 : experts, (halfInput || inputIsHalf) && !terms ? width : 0}));
     allocate(hidden, FLOAT16, inner);
     allocate(scalar, FLOAT16, 1);
     // Use the same contraction and rounding points as the independent FP32 Linear calls.
@@ -6703,12 +6763,34 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
 
     const int n = rows * width, r = rows * experts;
     if (!inputIsHalf) FastllmCudaFloat2HalfKernel<<<(n-1)/256+1, 256>>>((float *)input.cudaData, (half *)activationBuf.cudaData, n);
-    project(router, activation, projected);
-    FastllmCudaHalf2FloatKernel<<<(r-1)/256+1, 256>>>((half *)projected.cudaData, (float *)routerLogits.cudaData, r);
-    project(gate, activation, scalar);
+    if (directFp16Router) {
+        project(router, activation, routerLogits);
+    } else {
+        project(router, activation, projected);
+        FastllmCudaHalf2FloatKernel<<<(r-1)/256+1, 256>>>((half *)projected.cudaData, (float *)routerLogits.cudaData, r);
+    }
+    if ((width & 7) == 0 && rows >= 32 &&
+        (reinterpret_cast<uintptr_t>(activation.cudaData) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(gate.cudaData) & 15u) == 0u) {
+        FastllmGemvFp16N1Kernel<<<(rows + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(activation.cudaData),
+            static_cast<const half *>(gate.cudaData),
+            static_cast<half *>(scalar.cudaData), rows, width);
+    } else {
+        project(gate, activation, scalar);
+    }
     project(gateUp, activation, projected);
-    SharedSwigluToHalf<<<dim3((inner-1)/256+1, rows), 256>>>(
-        (half *)projected.cudaData, (half *)hidden.cudaData, inner);
+    if ((inner & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(projected.cudaData) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(hidden.cudaData) & 15u) == 0u) {
+        const size_t totalVec8 = size_t(rows) * (inner >> 3);
+        SharedSwigluToHalfVec8Kernel<<<(totalVec8 + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(projected.cudaData),
+            static_cast<half *>(hidden.cudaData), rows, inner);
+    } else {
+        SharedSwigluToHalf<<<dim3((inner-1)/256+1, rows), 256>>>(
+            (half *)projected.cudaData, (half *)hidden.cudaData, inner);
+    }
     // The up projection has been consumed. Reuse its storage when routed
     // experts will read the converted input after the shared expert.
     Data &downOutput = terms ? terms->down : ((halfInput || inputIsHalf) ? projected : activationBuf);
@@ -8582,6 +8664,13 @@ namespace {
             half *input, half *weight, half *output, half *bias,
             int n, int m, int k, bool addTo) {
         if (TryFastllmCudaHopperFp16Head(input, weight, output, bias, n, m, k, addTo)) return true;
+        if (!addTo && !bias && k == 1 && n >= 64 && (m & 7) == 0 &&
+            (reinterpret_cast<uintptr_t>(input) & 15u) == 0u &&
+            (reinterpret_cast<uintptr_t>(weight) & 15u) == 0u) {
+            FastllmGemvFp16N1Kernel<<<(n + 3) / 4, 128, 0, cudaStreamPerThread>>>(input, weight, output, n, m);
+            if (cudaPeekAtLastError() == cudaSuccess) return true;
+            cudaGetLastError();
+        }
         if (!addTo && !bias && FastllmCudaTryHalfMatMulSplitKTC(input, weight, output, n, m, k)) return true;
         auto fastllmCublasHandle = getFastllmCublasHandle();
         cublasStatus_t status;

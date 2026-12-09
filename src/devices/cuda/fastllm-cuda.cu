@@ -14258,20 +14258,62 @@ void FastllmFusedSoftmaxSelectExpert256Top8WarpKernel(
         k6 = FastllmPackRouter256Key(v1.z, 128 + lane * 4 + 2);
         k7 = FastllmPackRouter256Key(v1.w, 128 + lane * 4 + 3);
     } else if constexpr (std::is_same_v<T, half>) {
+        // Specialized 32-bit key ((orderedFp16 << 8) | (255 - id)) + SM80+ redux.sync.max.u32.
         const uint4 raw = reinterpret_cast<const uint4 *>(rowLogits)[lane];
-        const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
-        const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
-        const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
-        const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
+        const uint16_t *h16 = reinterpret_cast<const uint16_t *>(&raw);
         const int base = lane * 8;
-        k0 = FastllmPackRouter256Key(f0.x, base + 0);
-        k1 = FastllmPackRouter256Key(f0.y, base + 1);
-        k2 = FastllmPackRouter256Key(f1.x, base + 2);
-        k3 = FastllmPackRouter256Key(f1.y, base + 3);
-        k4 = FastllmPackRouter256Key(f2.x, base + 4);
-        k5 = FastllmPackRouter256Key(f2.y, base + 5);
-        k6 = FastllmPackRouter256Key(f3.x, base + 6);
-        k7 = FastllmPackRouter256Key(f3.y, base + 7);
+        auto packH = [](uint16_t rawBits, int id) -> uint32_t {
+            uint32_t bits = static_cast<uint32_t>(rawBits);
+            if (bits == 0x8000u) bits = 0u;
+            const uint32_t ordered = (bits & 0x8000u) ? (~bits & 0xffffu) : (bits | 0x8000u);
+            return (ordered << 8) | static_cast<uint32_t>(255 - id);
+        };
+        uint32_t u0 = packH(h16[0], base + 0), u1 = packH(h16[1], base + 1);
+        uint32_t u2 = packH(h16[2], base + 2), u3 = packH(h16[3], base + 3);
+        uint32_t u4 = packH(h16[4], base + 4), u5 = packH(h16[5], base + 5);
+        uint32_t u6 = packH(h16[6], base + 6), u7 = packH(h16[7], base + 7);
+        auto cswap32 = [](uint32_t &a, uint32_t &b) {
+            const uint32_t hi = max(a, b);
+            const uint32_t lo = min(a, b);
+            a = hi; b = lo;
+        };
+        cswap32(u0, u1); cswap32(u2, u3); cswap32(u4, u5); cswap32(u6, u7);
+        cswap32(u0, u2); cswap32(u1, u3); cswap32(u4, u6); cswap32(u5, u7);
+        cswap32(u1, u2); cswap32(u5, u6); cswap32(u0, u4); cswap32(u3, u7);
+        cswap32(u1, u5); cswap32(u2, u6);
+        cswap32(u1, u4); cswap32(u3, u6);
+        cswap32(u2, u4); cswap32(u3, u5);
+        cswap32(u3, u4);
+
+        float myTopVal = -1.0e38f;
+        int myTopId = 256;
+#pragma unroll
+        for (int step = 0; step < TOPK; ++step) {
+            uint32_t wK = u0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(wK) : "r"(u0));
+#else
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                wK = max(wK, __shfl_xor_sync(0xffffffffu, wK, d));
+            }
+#endif
+            if (u0 == wK) {
+                u0 = u1; u1 = u2; u2 = u3; u3 = u4;
+                u4 = u5; u5 = u6; u6 = u7; u7 = 0u;
+            }
+            if (lane == step) {
+                const uint32_t ordered = wK >> 8;
+                const uint32_t bits = (ordered & 0x8000u) ? (ordered & 0x7fffu) : (~ordered & 0xffffu);
+                myTopVal = __half2float(__ushort_as_half(static_cast<uint16_t>(bits)));
+                myTopId = 255 - int(wK & 0xffu);
+            }
+        }
+        FastllmWriteNormalizedLogitsTop8(
+            lane < TOPK ? myTopVal : -1.0e30f,
+            lane < TOPK ? myTopId : -1,
+            lane, ids, outScores, routeScale);
+        return;
     } else {
         k0 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[0 * 32 + lane]), 0 * 32 + lane);
         k1 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[1 * 32 + lane]), 1 * 32 + lane);
@@ -14617,20 +14659,62 @@ void FastllmFusedSoftmaxSelectExpert256Top8Warp4Kernel(
         k6 = FastllmPackRouter256Key(v1.z, 128 + lane * 4 + 2);
         k7 = FastllmPackRouter256Key(v1.w, 128 + lane * 4 + 3);
     } else if constexpr (std::is_same_v<T, half>) {
+        // Specialized 32-bit key ((orderedFp16 << 8) | (255 - id)) + SM80+ redux.sync.max.u32.
         const uint4 raw = reinterpret_cast<const uint4 *>(rowLogits)[lane];
-        const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
-        const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
-        const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
-        const float2 f3 = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
+        const uint16_t *h16 = reinterpret_cast<const uint16_t *>(&raw);
         const int base = lane * 8;
-        k0 = FastllmPackRouter256Key(f0.x, base + 0);
-        k1 = FastllmPackRouter256Key(f0.y, base + 1);
-        k2 = FastllmPackRouter256Key(f1.x, base + 2);
-        k3 = FastllmPackRouter256Key(f1.y, base + 3);
-        k4 = FastllmPackRouter256Key(f2.x, base + 4);
-        k5 = FastllmPackRouter256Key(f2.y, base + 5);
-        k6 = FastllmPackRouter256Key(f3.x, base + 6);
-        k7 = FastllmPackRouter256Key(f3.y, base + 7);
+        auto packH = [](uint16_t rawBits, int id) -> uint32_t {
+            uint32_t bits = static_cast<uint32_t>(rawBits);
+            if (bits == 0x8000u) bits = 0u;
+            const uint32_t ordered = (bits & 0x8000u) ? (~bits & 0xffffu) : (bits | 0x8000u);
+            return (ordered << 8) | static_cast<uint32_t>(255 - id);
+        };
+        uint32_t u0 = packH(h16[0], base + 0), u1 = packH(h16[1], base + 1);
+        uint32_t u2 = packH(h16[2], base + 2), u3 = packH(h16[3], base + 3);
+        uint32_t u4 = packH(h16[4], base + 4), u5 = packH(h16[5], base + 5);
+        uint32_t u6 = packH(h16[6], base + 6), u7 = packH(h16[7], base + 7);
+        auto cswap32 = [](uint32_t &a, uint32_t &b) {
+            const uint32_t hi = max(a, b);
+            const uint32_t lo = min(a, b);
+            a = hi; b = lo;
+        };
+        cswap32(u0, u1); cswap32(u2, u3); cswap32(u4, u5); cswap32(u6, u7);
+        cswap32(u0, u2); cswap32(u1, u3); cswap32(u4, u6); cswap32(u5, u7);
+        cswap32(u1, u2); cswap32(u5, u6); cswap32(u0, u4); cswap32(u3, u7);
+        cswap32(u1, u5); cswap32(u2, u6);
+        cswap32(u1, u4); cswap32(u3, u6);
+        cswap32(u2, u4); cswap32(u3, u5);
+        cswap32(u3, u4);
+
+        float myTopVal = -1.0e38f;
+        int myTopId = 256;
+#pragma unroll
+        for (int step = 0; step < TOPK; ++step) {
+            uint32_t wK = u0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(wK) : "r"(u0));
+#else
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                wK = max(wK, __shfl_xor_sync(0xffffffffu, wK, d));
+            }
+#endif
+            if (u0 == wK) {
+                u0 = u1; u1 = u2; u2 = u3; u3 = u4;
+                u4 = u5; u5 = u6; u6 = u7; u7 = 0u;
+            }
+            if (lane == step) {
+                const uint32_t ordered = wK >> 8;
+                const uint32_t bits = (ordered & 0x8000u) ? (ordered & 0x7fffu) : (~ordered & 0xffffu);
+                myTopVal = __half2float(__ushort_as_half(static_cast<uint16_t>(bits)));
+                myTopId = 255 - int(wK & 0xffu);
+            }
+        }
+        FastllmWriteNormalizedLogitsTop8(
+            lane < TOPK ? myTopVal : -1.0e30f,
+            lane < TOPK ? myTopId : -1,
+            lane, ids, outScores, routeScale);
+        return;
     } else {
         k0 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[0 * 32 + lane]), 0 * 32 + lane);
         k1 = FastllmPackRouter256Key(FastllmRouterLogitToFloat(rowLogits[1 * 32 + lane]), 1 * 32 + lane);
