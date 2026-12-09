@@ -455,6 +455,27 @@ static __global__ void Sm75Nvfp4Prefill(
 #endif
 }
 
+static __global__ void Sm75Nvfp4GateSwiglu256(
+        const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *, const float *,
+        const int4 *scales, const float *global, const int4 *, const int *,
+        const int *sorted, const int *expertIds, const int *padded, const float *scores,
+        int, bool, int, int rows, int, int, int *locks, bool, bool, bool) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // One CTA owns two matching 32 x 128 tiles, with the same sorted rows.
+    int4 gate[4];
+#pragma unroll 1
+    for (int phase = 0; phase < 2; ++phase) {
+        const unsigned tile = (blockIdx.x / 2) * 4 + blockIdx.x % 2 + phase * 2;
+        marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE2M1f.id(),
+            marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(), 128, 2, 8, 4, false, 2,
+            1, false, false, true, false, false, 0, false, false, false, true>(
+            a, b, c, tmp, nullptr, nullptr, scales, global, nullptr, nullptr,
+            sorted, expertIds, padded, scores, 8, false, 128, rows, 512, 2048,
+            locks, false, false, true, tile, gridDim.x * 2, 0, {}, gate, phase == 0);
+    }
+#endif
+}
+
 static void ConfigureSm75Nvfp4DecodeKernels();
 static bool PrepareNvfp4E4M3MarlinMoeKernels(int device, bool bf16 = false) {
     if (bf16 && !MarlinMoeDeviceSupported(device)) return false;
@@ -631,7 +652,7 @@ static bool LaunchNvfp4E4M3MarlinMoe(
         int inputColumns, int *workspace, cudaStream_t stream, int sms,
         bool bf16, bool narrowPrefill, bool singleToken,
         bool groupedRows, bool sm75Decode, int sm75PrefillRowTiles, const int32_t *row32Experts,
-        bool useSplitKTail) {
+        bool useSplitKTail, bool fuseGate = false) {
     int threads = 0;
     MarlinMoeKernelFn kernel = GetNvfp4E4M3MarlinMoeKernel(
         gate, smallBatch, threads, bf16, narrowPrefill);
@@ -704,6 +725,8 @@ static bool LaunchNvfp4E4M3MarlinMoe(
     if (sm75PrefillRowTiles) {
         const int tiles = static_cast<int>(std::min<int64_t>(INT_MAX,
             int64_t(sm75PrefillRowTiles) * (outputColumns / 128)));
+        if (fuseGate) return launch(Sm75Nvfp4GateSwiglu256, tiles / 2, 128,
+                                    kSm75Nvfp4M32N128SharedBytes, row32Experts);
         const bool inter512 = gate ? (outputColumns == 1024) : (inputColumns == 512);
         MarlinMoeKernelFn prefillFn = inter512
             ? (gate ? Sm75Nvfp4Prefill<true, 512> : Sm75Nvfp4Prefill<false, 512>)
@@ -1619,12 +1642,13 @@ __global__ void SumAwqMoeRowsHalfVec8Kernel(const uint4 *__restrict__ rows,
     output[idx] = out;
 }
 
+template<bool AddPeer = false>
 __global__ void SumAwqMoeRowsHalfVec8GatedSharedKernel(
         const uint4 *__restrict__ rows,
         const uint4 *__restrict__ sharedRows,
         const half *__restrict__ sharedGate,
         uint4 *__restrict__ output,
-        int batch, int topk, int vecsPerRow) {
+        int batch, int topk, int vecsPerRow, const uint4 *peer = nullptr) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = batch * vecsPerRow;
     if (idx >= total) return;
@@ -1661,6 +1685,12 @@ __global__ void SumAwqMoeRowsHalfVec8GatedSharedKernel(
     oh[1] = mulAddNoFma(__floats2half2_rn(s2, s3), sh[1], gp2);
     oh[2] = mulAddNoFma(__floats2half2_rn(s4, s5), sh[2], gp2);
     oh[3] = mulAddNoFma(__floats2half2_rn(s6, s7), sh[3], gp2);
+    if constexpr (AddPeer) {
+        const uint4 other = peer[idx];
+        const half2 *ph = reinterpret_cast<const half2 *>(&other);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) oh[i] = __hadd2(oh[i], ph[i]);
+    }
     output[idx] = out;
 }
 
@@ -4940,7 +4970,8 @@ static bool RunNvfp4E4M3MarlinMoe(
         fastllm::MoeActivationPrecision precision = fastllm::MoeActivationPrecision::Preserve,
         bool groupedRows = false,
         const fastllm::CudaMoeActivation *customActivation = nullptr, bool skipAbsent = false,
-        const void *shared = nullptr, bool bf16SharedOutput = false, const half *sharedGate = nullptr, int parallelJoinLayer = -1, bool block16Only = false, const std::function<void()> *beforeReduceHook = nullptr, bool fp16SharedOutput = false) {
+        const void *shared = nullptr, bool bf16SharedOutput = false, const half *sharedGate = nullptr, int parallelJoinLayer = -1, bool block16Only = false, const std::function<void()> *beforeReduceHook = nullptr, bool fp16SharedOutput = false,
+        fastllm::TpPrefillCombine *combine = nullptr) {
     if (input.dataDevice != fastllm::DataDevice::CUDA ||
         (input.dataType != fastllm::DataType::FLOAT16 &&
          input.dataType != fastllm::DataType::FLOAT32 &&
@@ -5367,16 +5398,18 @@ static bool RunNvfp4E4M3MarlinMoe(
         if (skipAbsent && cudaMemsetAsync(gateOutput.cudaData, 0,
                 size_t(routes) * 2 * cache->intermediate * sizeof(half), stream) != cudaSuccess)
             FailNvfp4E4M3MarlinAfterRepack("local gate initialization", cache.get());
+        const bool fuseGate = sm75Prefill && fp16SharedOutput && sharedGate && !isEp && cache->intermediate == 256 &&
+            !useSplitKTail && swigluLimit == 0.f && marlinInput != activation.cudaData;
         if (!LaunchNvfp4E4M3MarlinMoe(
                 true, smallBatch, marlinInput, cache->gateWeight,
-                gateOutput.cudaData, cache->temporaryOutput,
+                fuseGate ? activation.cudaData : gateOutput.cudaData, cache->temporaryOutput,
                 cache->gateScale, cache->gateGlobalScale,
                 sorted, gateExperts,
                 padded, scores, topk, false,
                 batch, cache->intermediate * 2, cache->hidden,
                 cache->workspace, stream, cache->sms,
                 bf16, narrowPrefill, batch == 1, groupedRows, sm75Decode,
-                sm75PrefillRowTiles, downExperts, useSplitKTail)) {
+                sm75PrefillRowTiles, downExperts, useSplitKTail, fuseGate)) {
             FailNvfp4E4M3MarlinAfterRepack(
                 "gate/up Marlin launch", cache.get());
         }
@@ -5392,7 +5425,7 @@ static bool RunNvfp4E4M3MarlinMoe(
             SwigluRowsEpKernel<<<routes, epSwigluThreads, 0, stream>>>(
                 (const half *)gateOutput.cudaData, (half *)activation.cudaData, indices,
                 cache->epOwnerRank, cache->epOwnerCount, routes, cache->intermediate, swigluLimit);
-        } else if ((cache->intermediate & 7) == 0 &&
+        } else if (!fuseGate && (cache->intermediate & 7) == 0 &&
                    ((reinterpret_cast<uintptr_t>(gateOutput.cudaData) |
                      reinterpret_cast<uintptr_t>(activation.cudaData)) & 15u) == 0u) {
             const int vecsPerRow = cache->intermediate >> 3;
@@ -5401,7 +5434,7 @@ static bool RunNvfp4E4M3MarlinMoe(
                 reinterpret_cast<const uint4 *>(gateOutput.cudaData),
                 reinterpret_cast<uint4 *>(activation.cudaData),
                 routes, vecsPerRow, swigluLimit);
-        } else {
+        } else if (!fuseGate) {
             SwigluRowsKernel<<<
                 (activationElements + threads - 1) / threads,
                 threads, 0, stream>>>(
@@ -5437,6 +5470,26 @@ static bool RunNvfp4E4M3MarlinMoe(
           reinterpret_cast<uintptr_t>(output.cudaData)) & 15u) == 0u) {
         const int vecsPerRow = cache->hidden >> 3;
         const int totalVecs = batch * vecsPerRow;
+        if (combine && sm75Prefill && cache->intermediate == 256 && batch % 2 == 0) {
+            const auto *rows = static_cast<const uint4 *>(gateOutput.cudaData);
+            const auto *sharedRows = static_cast<const uint4 *>(shared);
+            const int halfRows = batch / 2;
+            *combine = [=](int part, const void *peer, void *dst) {
+                const size_t offset = size_t(part) * halfRows * vecsPerRow;
+                const int blocks = (halfRows * vecsPerRow + threads - 1) / threads;
+                if (peer) {
+                    SumAwqMoeRowsHalfVec8GatedSharedKernel<true><<<blocks, threads, 0, stream>>>(
+                        rows + offset * topk, sharedRows + offset, sharedGate + part * halfRows,
+                        static_cast<uint4 *>(dst), halfRows, topk, vecsPerRow, static_cast<const uint4 *>(peer));
+                } else {
+                    SumAwqMoeRowsHalfVec8GatedSharedKernel<false><<<blocks, threads, 0, stream>>>(
+                        rows + offset * topk, sharedRows + offset, sharedGate + part * halfRows,
+                        static_cast<uint4 *>(dst), halfRows, topk, vecsPerRow);
+                }
+                if (cudaPeekAtLastError() != cudaSuccess) FastllmCudaSetThreadError();
+            };
+            return true;
+        }
         SumAwqMoeRowsHalfVec8GatedSharedKernel<<<
             (totalVecs + threads - 1) / threads,
             threads, 0, stream>>>(
@@ -6302,6 +6355,14 @@ bool FastllmCudaTryMarlinPrefillAddSharedTyped(const fastllm::Data &input, const
         const fastllm::Data &score, const fastllm::Data &shared, fastllm::Data &output,
         fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, fastllm::DataType outputType,
         const fastllm::Data *sharedGate) {
+    return FastllmCudaTryMarlinPrefillCombineRows(input, index, score, shared, output, gateUp,
+        middle, weights, count, outputType, sharedGate, nullptr);
+}
+
+bool FastllmCudaTryMarlinPrefillCombineRows(const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, const fastllm::Data &shared, fastllm::Data &output,
+        fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, fastllm::DataType outputType,
+        const fastllm::Data *sharedGate, fastllm::TpPrefillCombine *combine) {
     using namespace fastllm;
     if (outputType != FLOAT32 && outputType != FLOAT16 && outputType != BFLOAT16) return false;
     if (index.dims.size() != 2 || !FastllmCudaCanShareMarlinPrefillInput(weights, count, index.Count(0)) ||
@@ -6338,7 +6399,7 @@ bool FastllmCudaTryMarlinPrefillAddSharedTyped(const fastllm::Data &input, const
     return fastllm_marlin_moe::RunNvfp4E4M3MarlinMoe(input, gateUp, middle, output, weights, count,
         static_cast<const int32_t *>(index.cudaData), static_cast<const float *>(score.cudaData),
         input.dims[0], index.dims[1], 0.f, fastllm::MoeActivationPrecision::Preserve, false, nullptr, false, shared.cudaData, outputType == BFLOAT16,
-        sharedGate ? static_cast<const half *>(sharedGate->cudaData) : nullptr, -1, false, nullptr, outputType == FLOAT16);
+        sharedGate ? static_cast<const half *>(sharedGate->cudaData) : nullptr, -1, false, nullptr, outputType == FLOAT16, combine);
 }
 
 bool FastllmCudaTryMarlinPrefillAddShared(const fastllm::Data &input, const fastllm::Data &index,

@@ -2,6 +2,7 @@
 #define FASTLLM_CUDA_CUH
 
 #include "fastllm.h"
+#include "parallel/prefill_combine.h"
 #include <unordered_set>
 
 // Device-resident request/chunk offsets shared by the ragged GDN frontend,
@@ -2301,6 +2302,10 @@ bool FastllmCudaTryMarlinPrefillAddSharedTyped(const fastllm::Data &input, const
         const fastllm::Data &score, const fastllm::Data &shared, fastllm::Data &output,
         fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, fastllm::DataType outputType,
         const fastllm::Data *sharedGate);
+bool FastllmCudaTryMarlinPrefillCombineRows(const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, const fastllm::Data &shared, fastllm::Data &output,
+        fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, fastllm::DataType outputType,
+        const fastllm::Data *sharedGate, fastllm::TpPrefillCombine *combine);
 // Independent BF16 rows preserve the batch-1 Marlin reduction schedule.
 // Returns false before launching when the shape cannot share bounded scratch.
 bool FastllmCudaMergeMOENVFP4E4M3MarlinRows(

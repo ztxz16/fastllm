@@ -548,7 +548,7 @@ def _explain_thread_tp_arg(original, normalized):
     else:
         print(f"[tp] --tp {spec}: completed as CUDA device list => {normalized}")
 
-def _configure_expert_parallel(args, is_naive_n05_model):
+def _configure_expert_parallel(args, is_naive_n05_model, is_qwen38_flash_next_model):
     # Run after saved settings/model metadata and TP device normalization,
     # before importing/creating the native model. Explicit CLI settings beat
     # the EP environment setting used by native callers.
@@ -557,14 +557,15 @@ def _configure_expert_parallel(args, is_naive_n05_model):
         value = os.environ.get("FASTLLM_EP", "")
     if value == "" or value is None:
         return
-    if str(value) not in ("1", "4", "8"):
-        raise ValueError("--ep supports 1 (MoE TP), 4 or 8 (MiMo MegaMoE EP)")
+    if str(value) not in ("1", "2", "4", "8"):
+        raise ValueError("--ep supports 1 (MoE TP), 2 (Qwen4 NVFP4 EP), or 4/8 (MiMo MegaMoE EP)")
     ep = int(value)
-    if ep in (4, 8):
-        if not is_naive_n05_model:
-            raise ValueError("--ep 4/8 currently supports MiMo DSA / Naive-N0.5 FP8 or MXFP4 models")
-        if _thread_tp_cuda_device_count(getattr(args, "tp", "")) != ep:
-            raise ValueError(f"--ep {ep} requires exactly {ep} TP devices")
+    if ep == 2 and not is_qwen38_flash_next_model:
+        raise ValueError("--ep 2 requires a Qwen4 / Qwen3.8 Flash Next model with compact NVFP4 routed experts")
+    if ep in (4, 8) and not is_naive_n05_model:
+        raise ValueError("--ep 4/8 currently supports MiMo DSA / Naive-N0.5 FP8 or MXFP4 models")
+    if ep > 1 and _thread_tp_cuda_device_count(getattr(args, "tp", "")) != ep:
+        raise ValueError(f"--ep {ep} requires exactly {ep} TP devices")
     os.environ["FASTLLM_EP"] = str(ep)
     args.ep = ep
 
@@ -1084,8 +1085,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('--tp', type = str, default = "", help = '线程级张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto。Duo 用此参数选择流水线和视频分块的 GPU，支持 1、2、4、8 张卡。')
     parser.add_argument('--attn-dp-size', type=int, default=1,
                         help='Attention DP组数；组内TP宽度为--tp总卡数/此值，支持DeepSeek V4.1及Naive/MiMo GPU路径')
-    parser.add_argument('--ep', type = int, choices = (1, 4, 8), default = None,
-                        help = '专家并行数；1为原MoE TP路径（默认），4/8支持MiMo FP8/MXFP4/H20内置MegaMoE或MXFP4/SM120预编译原生后端；需配合相同大小的--tp')
+    parser.add_argument('--ep', type = int, choices = (1, 2, 4, 8), default = None,
+                        help = '专家并行数（FASTLLM_EP）；1为MoE TP（默认），2支持Qwen4全GPU紧凑NVFP4路由专家，4/8支持MiMo FP8/MXFP4/H20内置MegaMoE或MXFP4/SM120预编译原生后端；需配合相同大小的--tp')
     parser.add_argument('--moe_device', type = str, default = "", help = 'moe使用的设备')
     parser.add_argument('--moe_device_layers', type = _integer_or_auto, default = -1, help = '后面多少层moe使用moe_device，-1表示全部；auto在混推加载前规划GPU驻留前缀')
     parser.add_argument('--moe_cuda_cache', '--moe-cuda-cache',
@@ -1978,7 +1979,7 @@ def make_normal_llm_model(args, startup_progress = None):
     if raw_tp_arg != "" and normalized_tp_arg != raw_tp_arg:
         args.tp = normalized_tp_arg
     _explain_thread_tp_arg(raw_tp_arg, normalized_tp_arg)
-    _configure_expert_parallel(args, is_naive_n05_model)
+    _configure_expert_parallel(args, is_naive_n05_model, is_qwen38_flash_next_model)
 
     if (_uses_thread_tp(getattr(args, "tp", ""))):
         tp_device = _first_thread_tp_cuda_device(args.tp)

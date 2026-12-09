@@ -5,6 +5,7 @@
 #pragma once
 
 #include "fastllm.h"
+#include "parallel/prefill_combine.h"
 
 #include <cstdint>
 #include <functional>
@@ -242,6 +243,8 @@ bool FastllmTryTP2DirectP2PExchangeSlices(void *fullBuf, size_t rank0OffsetBytes
                                           size_t rank1OffsetBytes, size_t rank1Bytes, int deviceId);
 bool FastllmTryTP2DirectP2PReduceScatter(const void *src, void *dst, int totalCount,
                                          int dataType, int deviceId);
+bool FastllmTryTP2DirectP2PCombineReduceScatter(void *src, void *dst, int totalCount,
+                                         int dataType, int deviceId, const fastllm::TpPrefillCombine &combine);
 bool FastllmTryTP2DirectP2PAllGather(const void *localSrc, void *fullDst, int localCount,
                                      int dataType, int deviceId);
 bool FastllmTryTP2DirectP2PAllReduce(void *data, int count, int dataType, int deviceId);

@@ -35,6 +35,7 @@ class NaiveTensorParallelCliTest(unittest.TestCase):
             with patch.dict(os.environ, environment or {}, clear=True), \
                     patch.dict(sys.modules, {"ftllm": fake}), \
                     patch("fastllm_pytools.util._has_cuda_device", return_value=True), \
+                    patch("fastllm_pytools.util._cuda_device_count", return_value=8), \
                     redirect_stdout(io.StringIO()):
                 make_normal_llm_model(args)
                 self.native_env = dict(os.environ)
@@ -386,6 +387,18 @@ class NaiveTensorParallelCliTest(unittest.TestCase):
         self.configure(["--tp", "8", "--ep", "8"], environment={"FASTLLM_EP": "1"})
         self.assertEqual(self.native_env["FASTLLM_EP"], "8")
 
+    def test_qwen4_ep2_environment_and_cli(self):
+        for options, env, expected in [
+                ([], {"FASTLLM_EP": "2"}, 2), (["--ep", "2"], {"FASTLLM_EP": "1"}, 2),
+                (["--ep", "1"], {"FASTLLM_EP": "2"}, 1)]:
+            with self.subTest(options=options):
+                args = self.configure(["--tp", "2", *options], model_type="qwen4_moe", environment=env)
+                self.assertEqual(args.ep, expected)
+                self.assertEqual(self.native_env["FASTLLM_EP"], str(expected))
+
+        with self.assertRaisesRegex(ValueError, "requires exactly 2"):
+            self.configure(["--tp", "4", "--ep", "2"], model_type="qwen4_moe")
+
     def test_ep_requires_matching_tp_devices(self):
         for ep, sizes in ((4, (None, "1", "8")), (8, (None, "1", "4"))):
             for tp in sizes:
@@ -395,8 +408,10 @@ class NaiveTensorParallelCliTest(unittest.TestCase):
     def test_ep_rejects_unsupported_model_and_saved_value(self):
         with self.assertRaisesRegex(ValueError, "currently supports MiMo"):
             self.configure(["--tp", "8", "--ep", "8"], model_type="llama")
+        with self.assertRaisesRegex(ValueError, "requires a Qwen4"):
+            self.configure([], saved={"tp": "2", "ep": 2})
         with self.assertRaisesRegex(ValueError, "supports 1"):
-            self.configure([], saved={"tp": "8", "ep": 2})
+            self.configure([], saved={"tp": "8", "ep": 3})
 
     def test_tp_does_not_enable_ep_implicitly(self):
         args = self.configure(["--tp", "8"])

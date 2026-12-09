@@ -6,6 +6,7 @@
 #define FASTLLM_QWEN4_EXP_H
 
 #include "qwen3_next.h"
+#include "parallel/prefill_combine.h"
 #include "utils/execution_mode.h"
 #include "utils/moe_prefill_precision.h"
 #include "utils/image_embedding_cache.h"
@@ -212,7 +213,7 @@ namespace fastllm {
         void ThreadTpAllReduce(Data &data);
         bool ThreadTpExchangeQsaSlices(Data &selected, const std::vector<int> &rowStarts,
                                        const std::vector<int> &rowCounts);
-        bool ThreadTpReduceScatterRows(Data &data);
+        bool ThreadTpReduceScatterRows(Data &data, const fastllm::TpPrefillCombine &combine = {});
         bool ThreadTpAllGatherRows(const Data &local, Data &full);
         void ThreadTpBroadcastFromRank(Data &data, int rootRank);
         int ThreadTpWorldSize() const;

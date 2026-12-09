@@ -4751,6 +4751,11 @@ bool FastllmTryTP2DirectP2PExchangeSlices(void *fullBuf, size_t rank0OffsetBytes
 
 bool FastllmTryTP2DirectP2PReduceScatter(const void *src, void *dst, int totalCount,
                                          int dataType, int deviceId) {
+    return FastllmTryTP2DirectP2PCombineReduceScatter(const_cast<void *>(src), dst, totalCount, dataType, deviceId, {});
+}
+
+bool FastllmTryTP2DirectP2PCombineReduceScatter(void *src, void *dst, int totalCount,
+                                         int dataType, int deviceId, const fastllm::TpPrefillCombine &combine) {
     if (dataType != fastllm::DataType::FLOAT16 &&
         dataType != fastllm::DataType::BFLOAT16 &&
         dataType != fastllm::DataType::FLOAT32) return false;
@@ -4767,14 +4772,19 @@ bool FastllmTryTP2DirectP2PReduceScatter(const void *src, void *dst, int totalCo
                          ((halfBytes & 15u) == 0u);
     const int slot = (int)(st.seq[rank] & (FastllmTp2DirectP2PState::kSlots - 1));
     st.reqSrc[rank] = src;
-    st.reqDst[rank] = dst;
-    if (!BeginDirectTransfer(st, rank, slot, aligned && src != nullptr && dst != nullptr, totalCount, dataType)) return false;
     const int peer = 1 - rank;
-    const size_t offBytes = (rank == 0) ? 0u : halfBytes;
-    LaunchTp2DirectAdd(dst,
-                       static_cast<const char *>(st.reqSrc[rank]) + offBytes,
-                       static_cast<const char *>(st.reqSrc[peer]) + offBytes,
-                       halfCount, dataType, stream);
+    if (combine && aligned && src && dst) {
+        combine(peer, nullptr, static_cast<char *>(src) + peer * halfBytes);
+    }
+    if (!BeginDirectTransfer(st, rank, slot, aligned && src != nullptr && dst != nullptr, totalCount, dataType)) return false;
+    const size_t offBytes = rank * halfBytes;
+    const char *peerHalf = static_cast<const char *>(st.reqSrc[peer]) + offBytes;
+    if (combine) {
+        combine(rank, peerHalf, dst);
+    } else {
+        LaunchTp2DirectAdd(dst, static_cast<const char *>(st.reqSrc[rank]) + offBytes,
+                           peerHalf, halfCount, dataType, stream);
+    }
     FinishDirectStage(st, rank, slot, st.evDone);
     st.seq[rank]++;
     return true;

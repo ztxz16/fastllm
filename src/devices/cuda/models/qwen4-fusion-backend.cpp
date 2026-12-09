@@ -59,14 +59,20 @@ bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const
 
 bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
         std::vector<Data*> &experts, DataType outputType, Data &output, Data &gateUp, Data &middle) {
+    return TryMerge(input, index, score, shared, experts, outputType, output, gateUp, middle, nullptr);
+}
+
+bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
+        std::vector<Data*> &experts, DataType outputType, Data &output, Data &gateUp, Data &middle,
+        fastllm::TpPrefillCombine *combine) {
     if (terms.preinitialized) {
         if (outputType != FLOAT32 || !output.cudaData || output.dataType != FLOAT32) return false;
         return FastllmCudaTryMarlinPrefillAddSharedTyped(halfInput.cudaData ? halfInput : input, index, score,
             output, output, gateUp, middle, experts.data(), experts.size(), outputType, nullptr);
     }
-    return FastllmCudaTryMarlinPrefillAddSharedTyped(halfInput.cudaData ? halfInput : input, index, score,
+    return FastllmCudaTryMarlinPrefillCombineRows(halfInput.cudaData ? halfInput : input, index, score,
         terms.gate.cudaData ? terms.down : shared, output, gateUp, middle, experts.data(), experts.size(),
-        outputType, terms.gate.cudaData ? &terms.gate : nullptr);
+        outputType, terms.gate.cudaData ? &terms.gate : nullptr, combine);
 }
 
 void ResidentExpertPrefill::FinishShared(Data &output, const Data *preinitSource) const {

@@ -309,14 +309,21 @@ namespace fastllm {
             return;
         }
         if (deferSharedGate) SigmoidMulTo(sharedOutput, sharedGate);
+        TpPrefillCombine combine;
+        const bool scatter = qwen4SpReduceScatter && fp16Reduction && input.dims[0] == 1;
         if (direct && !prepared && !(qwen4IndependentDecode && bf16Reduction) && !qwen4MtpDecodeEquivalentTarget &&
             executionMode == ExecutionMode::Gpu &&
             expertPrefill.TryMerge(expertInput, index, score, sharedOutput, moeWeights,
-                                   bf16Reduction ? BFLOAT16 : (fp16Reduction ? FLOAT16 : FLOAT32), output, w1, w2)) {
+                                   bf16Reduction ? BFLOAT16 : (fp16Reduction ? FLOAT16 : FLOAT32), output, w1, w2,
+                                   scatter ? &combine : nullptr)) {
             FastllmCudaGraphMarkParallelJoin(deviceLayer);
             output.Reshape(input.dims);
             ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
-            if (reduceOutput) ThreadTpAllReduce(output);
+            if (combine) {
+                AssertInFastLLM(ThreadTpReduceScatterRows(output, combine), "Qwen4 MoE reduce-scatter failed.");
+            } else if (reduceOutput) {
+                ThreadTpAllReduce(output);
+            }
             return;
         }
         expertPrefill.FinishShared(sharedOutput, preinitSharedOut);

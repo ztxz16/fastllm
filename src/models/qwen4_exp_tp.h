@@ -11,6 +11,7 @@ namespace fastllm {
     struct Qwen4ExpModel::ThreadTpState {
         std::vector<int> devices;
         HybridTpState hybrid;
+        bool routedExpertEp2 = false;
         bool mtpGpuExperts = false;
         bool hasDFlash = false;
         int dflashLookahead = 0;

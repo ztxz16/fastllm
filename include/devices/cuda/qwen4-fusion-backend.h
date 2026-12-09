@@ -1,5 +1,6 @@
 #pragma once
 #include "fastllm.h"
+#include "parallel/prefill_combine.h"
 struct FastllmCudaQwen4QSARequest;
 
 namespace fastllm::qwen4 {
@@ -93,6 +94,9 @@ struct ResidentExpertPrefill {
             std::vector<Data*> &experts, bool bf16Output, Data &output, Data &gateUp, Data &middle);
     bool TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
             std::vector<Data*> &experts, DataType outputType, Data &output, Data &gateUp, Data &middle);
+    bool TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
+            std::vector<Data*> &experts, DataType outputType, Data &output, Data &gateUp, Data &middle,
+            TpPrefillCombine *combine);
     void FinishShared(Data &output, const Data *preinitSource = nullptr) const;
 private:
     Data halfInput;

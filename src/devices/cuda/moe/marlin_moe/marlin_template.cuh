@@ -245,7 +245,7 @@ template <const fastllm_marlin_moe_types::ScalarTypeId a_type_id,  // A ScalarTy
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
           const bool nvfp4_gate_up = false,  // independent gate/up global scales
-          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_mxfp4 = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false
+          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_mxfp4 = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false, bool paired_swiglu = false
           >
 __device__ __forceinline__ void MarlinBody(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -279,7 +279,7 @@ __device__ __forceinline__ void MarlinBody(
     bool has_bias,
     bool use_atomic_add,  // whether to use atomic add to reduce
     bool use_fp32_reduce, unsigned cta, unsigned grid_width, unsigned group = 0,
-    fastllm_marlin_verify::ExpertTile verify_tile = {}
+    fastllm_marlin_verify::ExpertTile verify_tile = {}, int4 *gate_frag = nullptr, bool save_gate = false
 ) {
   // Each threadblock processes one "stripe" of the B matrix with (roughly) the
   // same size, which might involve multiple column "slices" (of width 16 *
@@ -1995,7 +1995,22 @@ __device__ __forceinline__ void MarlinBody(
         int64_t true_idx = sorted_row * c_gl_stride + c_gl_wr % c_gl_stride;
         c_scalar_t2 topk_weight_score;
         if (mul_topk_weights) topk_weight_score = sh_block_topk_weights[row];
-        if (use_atomic_add && slice_count > 1 || mul_topk_weights) {
+        if constexpr (paired_swiglu) {
+          if (save_gate) {
+            gate_frag[i] = sh_red[c_sh_rd];
+          } else {
+            const int4 up = sh_red[c_sh_rd];
+            int4 result;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              float g = __half2float(reinterpret_cast<const half *>(&gate_frag[i])[j]);
+              float u = __half2float(reinterpret_cast<const half *>(&up)[j]);
+              reinterpret_cast<half *>(&result)[j] = __float2half_rn((g / (1.f + expf(-g))) * u);
+            }
+            const int stride = c_gl_stride / 2;
+            C[sorted_row * stride + c_gl_wr % stride] = result;
+          }
+        } else if (use_atomic_add && slice_count > 1 || mul_topk_weights) {
           c_scalar_t2* C_half2 = reinterpret_cast<c_scalar_t2*>(&C[true_idx]);
           c_scalar_t2* sh_red_half2 =
               reinterpret_cast<c_scalar_t2*>(&sh_red[c_sh_rd]);

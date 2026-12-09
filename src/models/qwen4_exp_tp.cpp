@@ -86,21 +86,15 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
-    static bool Qwen4TpMoeEpEnabled() {
-        static const bool enabled = []() {
-            const char *env = std::getenv("FASTLLM_QWEN4_TP_MOE_EP");
-            return env && std::strcmp(env, "1") == 0;
-        }();
-        return enabled;
-    }
-
     static DivisionScheme Qwen4ExpertTpDivision(const Data &source, const Data &down,
                                                 const std::vector<int> &devices, int axis,
-                                                int layer, int expert = -1, bool allowEp = false) {
+                                                int layer, int expert, bool useEp2) {
         const int count = devices.size();
         const int width = axis == 0 ? source.dims[0] / 2 : source.dims[1];
-        if (allowEp && Qwen4TpMoeEpEnabled() && count == 2 && expert >= 0 &&
-            source.dataType == DataType::NVFP4_BLOCK_16_E4M3) {
+        if (useEp2) {
+            AssertInFastLLM(source.dataType == DataType::NVFP4_BLOCK_16_E4M3 &&
+                                down.dataType == DataType::NVFP4_BLOCK_16_E4M3,
+                            "Qwen4 --ep 2 requires compact NVFP4 routed experts.");
             const int owner = (expert + layer) & 1;
             DivisionScheme scheme;
             for (int r = 0; r < count; ++r) {
@@ -293,7 +287,7 @@ namespace fastllm {
                     source.cudaRepackSource = true;
                 auto scheme = Qwen4ExpertTpDivision(source, down, devices, axis,
                                                     std::min(layer, block_cnt - 1), expert,
-                                                    layer < block_cnt && num_experts % 2 == 0 && !threadTpState->hybrid.hostMoe);
+                                                    layer < block_cnt && threadTpState->routedExpertEp2);
                 Data bias;
                 AssertInFastLLM(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true),
                                 "Qwen4 TP failed to stream " + source.name);
@@ -313,9 +307,15 @@ namespace fastllm {
 #ifdef USE_CUDA
         if (threadTpRank >= 0 || threadTpState)
             return;
+        const char *ep = std::getenv("FASTLLM_EP");
+        const bool ep2 = ep && std::strcmp(ep, "2") == 0;
+        AssertInFastLLM(!ep || !*ep || std::strcmp(ep, "1") == 0 || ep2,
+                        "Qwen4 --ep supports 1 (MoE TP) or 2 (NVFP4 expert parallel).");
         const char *env = std::getenv("FASTLLM_TP");
-        if (env == nullptr || *env == 0)
+        if (env == nullptr || *env == 0) {
+            AssertInFastLLM(!ep2, "Qwen4 --ep 2 requires exactly 2 TP devices.");
             return;
+        }
         std::string spec(env);
         std::vector<int> devices;
         std::map<int, int> ratios;
@@ -336,6 +336,7 @@ namespace fastllm {
         }
         AssertInFastLLM(std::set<int>(devices.begin(), devices.end()).size() == devices.size(),
                         "Qwen4 TP device IDs must be unique.");
+        AssertInFastLLM(!ep2 || devices.size() == 2, "Qwen4 --ep 2 requires exactly 2 TP devices.");
         if (devices.size() <= 1)
             return;
         AssertInFastLLM(Qwen4CudaOnlyDeviceMap(deviceMap), "Qwen4 TP requires CUDA dense weights.");
@@ -348,6 +349,9 @@ namespace fastllm {
         threadTpState.reset(new ThreadTpState());
         threadTpState->devices = std::move(devices);
         threadTpState->hybrid.Init(*this, threadTpState->devices);
+        AssertInFastLLM(!ep2 || (!threadTpState->hybrid.hostMoe && num_experts % 2 == 0),
+                        "Qwen4 --ep 2 requires an even number of routed experts, all on GPU.");
+        threadTpState->routedExpertEp2 = ep2;
 #ifndef USE_ROCM
         threadTpState->mtpGpuExperts = Qwen4MtpDraftsPerStep() > 0;
 #endif
@@ -469,7 +473,7 @@ namespace fastllm {
                 const int expertId = std::atoi(name.c_str() + expertPos + sizeof(expertTag) - 1);
                 scheme = Qwen4ExpertTpDivision(source, weight.weight.at(downName), devices,
                                                axis, expertLayer, expertId,
-                                               !mtpExpert && num_experts % 2 == 0 && !tp.hybrid.hostMoe);
+                                               !mtpExpert && tp.routedExpertEp2);
             } else if (axis >= 0) {
                 scheme = axis == 0 ? equalScheme(source.dims[0] / 2, 2)
                                    : equalScheme(source.dims[1]);
@@ -812,7 +816,7 @@ namespace fastllm {
 #endif
     }
 
-    bool Qwen4ExpModel::ThreadTpReduceScatterRows(Data &data) {
+    bool Qwen4ExpModel::ThreadTpReduceScatterRows(Data &data, const fastllm::TpPrefillCombine &combine) {
 #ifdef USE_CUDA
         if (threadTpRank < 0 || !threadTpOwner) return false;
         const int tpSize = (int)threadTpOwner->devices.size();
@@ -834,11 +838,15 @@ namespace fastllm {
         bool ok = false;
 #ifndef USE_ROCM
         if (!threadTpOwner->hybrid.hostMoe) {
-            ok = FastllmTryTP2DirectP2PReduceScatter(
-                data.cudaData, local.cudaData, (int)data.Count(0), data.dataType, device);
+            ok = FastllmTryTP2DirectP2PCombineReduceScatter(
+                data.cudaData, local.cudaData, (int)data.Count(0), data.dataType, device, combine);
         }
 #endif
         if (!ok) {
+            if (combine) {
+                combine(0, nullptr, data.cudaData);
+                combine(1, nullptr, static_cast<char *>(data.cudaData) + local.GetBytes());
+            }
             ok = FastllmNcclReduceScatter(
                 data.cudaData, local.cudaData, (int)local.Count(0), data.dataType, device);
         }

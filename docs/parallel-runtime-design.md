@@ -108,7 +108,7 @@ Attention 和 MoE 是同一批设备的两种分解，不能计算成 `A * T * E
 
 对外拟保留 `--tp` 现有的设备选择语义，新增 `--attn-dp-size A`，例如 `--tp 8 --attn-dp-size 4` 表示八卡实例、Attention DP4、Attention TP2。`--tp 2 --attn-dp-size 4` 是非法组合，不解释为八卡。完整模型副本 DP 与 Attention DP 使用不同概念，首期不复用 `--dp-size` 表达两者。
 
-内部统一通过 `ParallelOptions` 解析拓扑。当前 `--ep` 有 MiMo 专用的枚举与校验，新运行时不能通过放宽整数检查就宣称其他模型支持 EP/TP 混合。旧命令维持旧路径；显式选择新并行模式时，先解析布局，再依据模型、权重格式和后端 capability 校验。启动摘要必须显示 `world / attn_dp / attn_tp / moe_ep / moe_tp / dense_tp`，未支持的组合在加载权重前报错。
+内部统一通过 `ParallelOptions` 解析拓扑。`--ep` 与 `FASTLLM_EP` 都指定专家并行度，命令行优先。默认值 1 表示专家按 TP 切分。Qwen4 支持 TP2 配合 EP2，要求偶数个紧凑 NVFP4 路由专家全部位于 GPU。MiMo 的 MegaMoE 路径支持 EP4 和 EP8。旧命令维持旧路径；显式选择新并行模式时，先解析布局，再依据模型、权重格式和后端 capability 校验。启动摘要必须显示 `world / attn_dp / attn_tp / moe_ep / moe_tp / dense_tp`，未支持的组合在加载权重前报错。
 
 SGLang 的 Attention DP 同样在 TP 设备域内划分 attention 组；其 EP 与专家 TP 的可用组合还取决于通信后端。这里只对齐并行概念，不假设不同后端具有相同能力。[Attention DP 说明](https://github.com/sgl-project/sglang/blob/main/docs/docs/advanced_features/dp_dpa_smg_guide.mdx)，[EP 后端说明](https://github.com/sgl-project/sglang/blob/main/docs/docs/advanced_features/expert_parallelism.mdx)。
 
