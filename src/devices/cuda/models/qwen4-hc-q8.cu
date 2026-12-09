@@ -5,6 +5,10 @@
 #define GGML_COMMON_DECL_CUDA
 #include "../fastllm-gguf-dequant.cuh"
 #include "../low_latency/data_layout.h"
+#ifdef FASTLLM_ENABLE_CUTLASS_FP8
+#include <cuda_fp8.h>
+#include "devices/cuda/fastllm-cuda.cuh"
+#endif
 #ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
 #include "devices/cuda/qwen4-hc-prefill-sm120.h"
 #endif
@@ -1271,6 +1275,30 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
 #if defined(CUDA_NO_TENSOR_CORE)
     return false;
 #else
+#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+    if (down.dataType == FP8_E4M3 && up.dataType == FP8_E4M3 && (!inject || inject->dataType == FP8_E4M3) &&
+        groups == 4 && input.dataDevice == CUDA && input.dataDeviceIds.size() == 1 &&
+        !input.dims.empty() && input.dims.back() == 8192 && (mixedType == FLOAT16 || mixedType == FLOAT32) &&
+        bool(inject) == bool(injection) && bool(block) == bool(residual) && bool(block) == bool(previousInjection)) {
+        using cuda::low_latency::DataOverlap;
+        for (const Data *read : std::array<const Data *, 7>{&input, block, previousInjection, &norm, &down, &up, inject})
+            if (read && (DataOverlap(mixed, *read) || (residual && DataOverlap(*residual, *read)) ||
+                         (injection && DataOverlap(*injection, *read)))) return false;
+        if ((injection && DataOverlap(*injection, mixed)) || (residual && DataOverlap(*residual, mixed)) ||
+            (injection && residual && DataOverlap(*injection, *residual))) return false;
+        const int device = input.dataDeviceIds.front();
+        CudaDeviceScope guard(input.dataDeviceIds);
+        if (FastllmCudaRuntimeArch() != 120) return false;
+        auto dims = input.dims;
+        dims.back() /= groups;
+        if (!PrepareOutput(mixed, mixedType, dims, device)) return false;
+        if (residual && !PrepareOutput(*residual, FLOAT32, input.dims, device)) return false;
+        dims.back() = groups;
+        if (injection && !PrepareOutput(*injection, FLOAT32, dims, device)) return false;
+        return TrySm120HcPrefill(input, block, previousInjection, norm, down, up, inject,
+                                 groups, eps, residual ? *residual : mixed, mixed, injection);
+    }
+#endif
     if (GetLowMemMode() || FastllmCudaRuntimeArch() < 80) return false;
     auto packed = [](const Data &w) {
         return w.dataType == DATA_GGUF_FORMAT && w.ggmlType == GGML_TYPE_Q8_0 && !w.IsRepacked &&
@@ -1507,6 +1535,72 @@ Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
 #endif
 }
 
+#ifdef FASTLLM_ENABLE_CUTLASS_FP8
+// The injection has only one output per HC group. Compute it directly to
+// avoid padding the matrix or materializing a dequantized weight.
+static __global__ void BlockFp8Injection(const float *x, const __nv_fp8_e4m3 *w,
+                                         const float *scales, float *out, int channels,
+                                         int groups, int scaleRows) {
+    const int row = blockIdx.x / groups, group = blockIdx.x % groups;
+    x += size_t(row) * channels;
+    w += size_t(group) * channels;
+    scales += size_t(group / scaleRows) * (channels / 128);
+    float sum = 0;
+    for (int k = threadIdx.x; k < channels; k += blockDim.x)
+        sum = fmaf(x[k], float(w[k]) * scales[k / 128], sum);
+    __shared__ float partial[8];
+    sum = HcWarpSum(sum);
+    if ((threadIdx.x & 31) == 0) partial[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        sum = HcWarpSum(threadIdx.x < 8 ? partial[threadIdx.x] : 0.f);
+        if (threadIdx.x == 0) out[blockIdx.x] = 2.f / (1.f + expf(-sum / groups));
+    }
+}
+
+static bool TryBlockFp8HyperMix(const Data &x, Data &down, Data &up, Data *inject,
+                                int groups, DataType type, Data &mixed, Data *injection) {
+    using cuda::low_latency::DataOverlap;
+    if (down.dataType != FP8_E4M3 || up.dataType != FP8_E4M3 || x.dataType != FLOAT32 ||
+        x.dims.empty() || x.dataDeviceIds.size() != 1 || groups <= 0 || bool(inject) != bool(injection) ||
+        (type != FLOAT32 && type != FLOAT16) || down.dims.size() != 2) return false;
+    const int channels = x.dims.back(), device = x.dataDeviceIds.front();
+    if (channels <= 0 || channels % 128 || channels % groups || down.dims[1] != channels ||
+        up.dims != std::vector<int>({channels, down.dims[0]}) ||
+        (inject && (inject->dims != std::vector<int>({groups, channels}) ||
+                    !cuda::low_latency::DenseData(*inject, device) ||
+                    !FastllmCudaCanUnpackBlockFp8LinearWeight(*inject)))) return false;
+    for (const Data *read : std::array<const Data *, 4>{&x, &down, &up, inject})
+        if (read && (DataOverlap(mixed, *read) || (injection && DataOverlap(*injection, *read)))) return false;
+    if (injection && DataOverlap(mixed, *injection)) return false;
+    const auto rows = x.Count(0) / channels;
+    if (rows > INT_MAX / groups || rows > INT_MAX / (channels / groups)) return false;
+    CudaDeviceScope scope(x.dataDeviceIds);
+    Data lowRank, logits, floatMix;
+    if (!TryBlockFp8Projection(x, down, lowRank) ||
+        !FastllmCudaQwen4HyperPrepare(lowRank, lowRank, groups) ||
+        !TryBlockFp8Projection(lowRank, up, logits)) return false;
+    auto dims = x.dims;
+    dims.back() /= groups;
+    Data &dst = type == FLOAT32 ? mixed : floatMix;
+    if (!PrepareOutput(dst, FLOAT32, dims, device) || !FastllmCudaQwen4HyperMix(x, logits, dst, groups)) return false;
+    if (type == FLOAT16 && (!PrepareOutput(mixed, type, dims, device) ||
+        !FastllmFloatToHalf(dst.cudaData, mixed.cudaData, int(dst.Count(0))))) return false;
+    if (inject) {
+        dims.back() = groups;
+        if (!PrepareOutput(*injection, FLOAT32, dims, device)) return false;
+        const float *scales = FastllmCudaBlockFp8Scales(*inject);
+        if (!scales) return false;
+        BlockFp8Injection<<<int(rows) * groups, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const float *>(x.cudaData), static_cast<const __nv_fp8_e4m3 *>(inject->cudaData),
+            scales, static_cast<float *>(injection->cudaData),
+            channels, groups, inject->blockK);
+        checkCudaErrors("block FP8 HC injection", cudaGetLastError());
+    }
+    return true;
+}
+#endif
+
 bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int groups,
                        DataType type, Data &mixed, Data *injection) {
 #ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
@@ -1522,6 +1616,9 @@ bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int gr
         if (PrepareOutput(mixed, type, {1, x.dims[1], x.dims[2] / groups}, x.dataDeviceIds[0]) &&
             TrySm120HcNormalizedMix(x, down, up, groups, mixed)) return true;
     }
+#endif
+#ifdef FASTLLM_ENABLE_CUTLASS_FP8
+    if (TryBlockFp8HyperMix(x, down, up, inject, groups, type, mixed, injection)) return true;
 #endif
     auto packed = [](const Data &w) {
         return w.dataType == DATA_GGUF_FORMAT && w.ggmlType == GGML_TYPE_Q8_0 && !w.IsRepacked &&
