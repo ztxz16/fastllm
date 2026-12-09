@@ -198,7 +198,8 @@ bool FastllmCudaVisionAttention(fastllm::Data &qkv, fastllm::Data &positionH,
                         -1, 0.0f, scale, 1.0f, 10000.0f);
                     auto status = DensePrefillHalf128(params, false, cudaStreamPerThread);
                     if (status == cudaErrorInvalidConfiguration || status == cudaErrorLaunchOutOfResources ||
-                        status == cudaErrorNotSupported || status == cudaErrorInvalidDeviceFunction) {
+                        status == cudaErrorNotSupported || status == cudaErrorInvalidDeviceFunction ||
+                        status == cudaErrorNoKernelImageForDevice) {
                         cudaGetLastError();
                         result.FreeSpace();
                         flash = false;
