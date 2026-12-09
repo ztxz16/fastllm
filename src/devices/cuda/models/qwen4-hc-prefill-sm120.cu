@@ -38,12 +38,6 @@ __device__ __forceinline__ void st_cs_f4(float4 *p, float4 v) {
     asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
                  :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
 }
-__device__ __forceinline__ uint4 ld_cs_u4(const uint4 *p) {
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-    return v;
-}
 __device__ __forceinline__ void st_wb_u4(uint4 *p, uint4 v) {
     asm volatile("st.global.wb.v4.u32 [%0], {%1,%2,%3,%4};"
                  :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
@@ -52,14 +46,14 @@ __device__ __forceinline__ void mbar_init(uint64_t *b, int cnt) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(smem_u32(b)), "r"(cnt) : "memory");
 }
 __device__ __forceinline__ void mbar_expect(uint64_t *b, int bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(smem_u32(b)), "r"(bytes) : "memory");
+    asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;" :: "r"(smem_u32(b)), "r"(bytes) : "memory");
 }
 __device__ __forceinline__ void mbar_wait(uint64_t *b, int parity) {
-    asm volatile("{\n.reg .pred p;\nL_%=:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n@!p bra L_%=;\n}\n"
+    asm volatile("{\n.reg .pred p;\nL_%=:\nmbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n@!p bra L_%=;\n}\n"
                  :: "r"(smem_u32(b)), "r"(parity) : "memory");
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t *b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(smem_u32(b)) : "memory");
+    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" :: "r"(smem_u32(b)) : "memory");
 }
 __device__ __forceinline__ void tma_2d(void *dst, const CUtensorMap *map, int x, int y, uint64_t *bar) {
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n"
@@ -69,9 +63,10 @@ __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void *smem) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(smem)));
 }
-__device__ __forceinline__ void ldsm2(uint32_t &r0, uint32_t &r1, const void *smem) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(r0), "=r"(r1) : "r"(smem_u32(smem)));
+__device__ __forceinline__ float sigmoid_tanh(float x) {
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x * 0.5f));
+    return fmaf(t, 0.5f, 0.5f);
 }
 __device__ __forceinline__ void mma_f32(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -123,14 +118,14 @@ void HcCombineNormInjectKernel(
         float4 v1 = ld_cs_f4(rIn + rBase + fIdx1);
         if constexpr (HasBlock) {
             if constexpr (BlockIsFp32) {
-                const float4 b0 = ld_cs_f4(static_cast<const float4 *>(block) + bBaseF4 + fIdx0);
-                const float4 b1 = ld_cs_f4(static_cast<const float4 *>(block) + bBaseF4 + fIdx1);
+                const float4 b0 = __ldg(static_cast<const float4 *>(block) + bBaseF4 + fIdx0);
+                const float4 b1 = __ldg(static_cast<const float4 *>(block) + bBaseF4 + fIdx1);
                 v0.x = fmaf(b0.x, gate, v0.x); v0.y = fmaf(b0.y, gate, v0.y);
                 v0.z = fmaf(b0.z, gate, v0.z); v0.w = fmaf(b0.w, gate, v0.w);
                 v1.x = fmaf(b1.x, gate, v1.x); v1.y = fmaf(b1.y, gate, v1.y);
                 v1.z = fmaf(b1.z, gate, v1.z); v1.w = fmaf(b1.w, gate, v1.w);
             } else {
-                const uint4 raw = ld_cs_u4(static_cast<const uint4 *>(block) + bBaseU4 + uIdx);
+                const uint4 raw = __ldg(static_cast<const uint4 *>(block) + bBaseU4 + uIdx);
                 const float2 b0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
                 const float2 b1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
                 const float2 b2 = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
@@ -226,7 +221,7 @@ __global__ void SiluDiv4HalfInplaceKernel(half2 *__restrict__ x, int count2) {
     if (idx >= count2) return;
     const float2 v = __half22float2(x[idx]);
     const float a = v.x * 0.25f, b = v.y * 0.25f;
-    x[idx] = __floats2half2_rn(a / (1.0f + __expf(-a)), b / (1.0f + __expf(-b)));
+    x[idx] = __floats2half2_rn(a * sigmoid_tanh(a), b * sigmoid_tanh(b));
 }
 
 struct TmaUpSmem {
@@ -269,13 +264,15 @@ void HcUpMixTmaFp32AccKernel(
                 for (int s = 0; s < HC; ++s)
                     tma_2d(sm.B[st] + s * BD * BK, &mapW, kt * BK, s * N + d0, &sm.full[st]);
             }
-            const int lastSt = (KT - 1) % ST;
-            mbar_wait(&sm.empty[lastSt], ((KT - 1) / ST) & 1);
+            // Overlap 4-stream normH TMA into freed stages 0 and 2 while consumers execute kt=7 (stage 1).
+            static_assert(KT == 8 && ST == 3, "Overlapped normH TMA assumes KT=8, ST=3");
+            mbar_wait(&sm.empty[2], 1); // kt=5 finished using stage 2
+            mbar_wait(&sm.empty[0], 0); // kt=6 finished using stage 0
             mbar_expect(&sm.epiBar, HC * BM * BD * 2);
-            half *normDst = reinterpret_cast<half *>(rawSmem);
-#pragma unroll
-            for (int s = 0; s < HC; ++s)
-                tma_2d(normDst + s * BM * BD, &mapN, s * N + d0, t0, &sm.epiBar);
+            tma_2d(sm.A[0], &mapN, 0 * N + d0, t0, &sm.epiBar);
+            tma_2d(sm.A[2], &mapN, 1 * N + d0, t0, &sm.epiBar);
+            tma_2d(sm.B[0], &mapN, 2 * N + d0, t0, &sm.epiBar);
+            tma_2d(sm.B[2], &mapN, 3 * N + d0, t0, &sm.epiBar);
         }
         return;
     }
@@ -293,7 +290,7 @@ void HcUpMixTmaFp32AccKernel(
 
     const int aRowLane = (lane & 7) + ((lane >> 3) & 1) * 8;
     const int aChBase = (lane >> 4) & 1;
-    const int bRowLane = lane & 7;
+    const int bRowLane = (lane & 7) + ((lane >> 4) & 1) * 8;
     const int bChBase = (lane >> 3) & 1;
 
 #pragma unroll 1
@@ -310,12 +307,12 @@ void HcUpMixTmaFp32AccKernel(
                 ldsm4(aF[m], aTile + swz64B(wm * 32 + m * 16 + aRowLane, kk * 2 + aChBase));
 #pragma unroll
             for (int s = 0; s < HC; ++s) {
+                uint32_t bF[4];
+                ldsm4(bF, bTile + swz64B(s * BD + wd * 16 + bRowLane, kk * 2 + bChBase));
 #pragma unroll
-                for (int dt = 0; dt < 2; ++dt) {
-                    uint32_t b0, b1;
-                    ldsm2(b0, b1, bTile + swz64B(s * BD + wd * 16 + dt * 8 + bRowLane, kk * 2 + bChBase));
-#pragma unroll
-                    for (int m = 0; m < 2; ++m) mma_f32(acc[m][s][dt], aF[m], b0, b1);
+                for (int m = 0; m < 2; ++m) {
+                    mma_f32(acc[m][s][0], aF[m], bF[0], bF[1]);
+                    mma_f32(acc[m][s][1], aF[m], bF[2], bF[3]);
                 }
             }
         }
@@ -324,8 +321,10 @@ void HcUpMixTmaFp32AccKernel(
     }
 
     mbar_wait(&sm.epiBar, 0);
-    const half *normSrc = reinterpret_cast<const half *>(rawSmem);
-    half *outSmem = reinterpret_cast<half *>(rawSmem) + HC * BM * BD;
+    // Ensure all 8 consumer warps finished reading sm.A[1] (kt=7) before reusing it as outSmem.
+    asm volatile("bar.sync 1, 256;\n" ::: "memory");
+    const half *nPtr[HC] = {sm.A[0], sm.A[2], sm.B[0], sm.B[2]};
+    half *outSmem = sm.A[1];
 
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
@@ -340,12 +339,12 @@ void HcUpMixTmaFp32AccKernel(
             float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
 #pragma unroll
             for (int s = 0; s < HC; ++s) {
-                const float2 xf0 = __half22float2(*reinterpret_cast<const half2 *>(normSrc + s * BM * BD + idx0));
-                const float2 xf1 = __half22float2(*reinterpret_cast<const half2 *>(normSrc + s * BM * BD + idx1));
-                s0 = fmaf(xf0.x, 1.0f / (1.0f + __expf(-acc[m][s][dt][0])), s0);
-                s1 = fmaf(xf0.y, 1.0f / (1.0f + __expf(-acc[m][s][dt][1])), s1);
-                s2 = fmaf(xf1.x, 1.0f / (1.0f + __expf(-acc[m][s][dt][2])), s2);
-                s3 = fmaf(xf1.y, 1.0f / (1.0f + __expf(-acc[m][s][dt][3])), s3);
+                const float2 xf0 = __half22float2(*reinterpret_cast<const half2 *>(nPtr[s] + idx0));
+                const float2 xf1 = __half22float2(*reinterpret_cast<const half2 *>(nPtr[s] + idx1));
+                s0 = fmaf(xf0.x, sigmoid_tanh(acc[m][s][dt][0]), s0);
+                s1 = fmaf(xf0.y, sigmoid_tanh(acc[m][s][dt][1]), s1);
+                s2 = fmaf(xf1.x, sigmoid_tanh(acc[m][s][dt][2]), s2);
+                s3 = fmaf(xf1.y, sigmoid_tanh(acc[m][s][dt][3]), s3);
             }
             *reinterpret_cast<half2 *>(outSmem + lr0 * 32 + ld) = __floats2half2_rn(s0 * 0.25f, s1 * 0.25f);
             *reinterpret_cast<half2 *>(outSmem + lr1 * 32 + ld) = __floats2half2_rn(s2 * 0.25f, s3 * 0.25f);
@@ -410,7 +409,8 @@ bool RunDownLt(int device, int rows, const half *downW, const half *normH,
                         const float a1 = 1.0f, b0 = 0.0f;
                         float bestMs = 1e30f;
                         cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-                        const bool canTime = (found > 1) && !FastllmCudaGraphIsCapturingFast() &&
+                        const bool canTime = (found > 1) && (rows >= 1024) &&
+                                             !FastllmCudaGraphIsCapturingFast() &&
                                              cudaEventCreate(&ev0) == cudaSuccess &&
                                              cudaEventCreate(&ev1) == cudaSuccess;
                         for (int i = 0; i < found; ++i) {
@@ -550,7 +550,7 @@ bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *pr
         }
     }
 
-    int tileRowsCfg = 1024;
+    int tileRowsCfg = 1280;
     if (const char *tEnv = std::getenv("FASTLLM_QWEN4_SM120_HC_TILE")) {
         int v = std::atoi(tEnv);
         if (v >= 128 && v <= 4096 && (v % 128) == 0) tileRowsCfg = v;
