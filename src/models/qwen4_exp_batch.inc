@@ -301,7 +301,7 @@ bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &r
     std::vector<ThreadTpState::RequestCache*> slots;
     for (const auto *r : requests) {
         auto it = tp.caches.find(&r->cache->front().first);
-        if (it == tp.caches.end() || !it->second || it->second->failed || r->state->hasMultimodalInput)
+        if (it == tp.caches.end() || !it->second || it->second->failed || r->state->UsesMediaPositions())
             return false;
         slots.push_back(it->second.get());
     }
@@ -358,7 +358,7 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
     // Resident decode previously missed that entry; share the batch backend.
     if (executionMode != ExecutionMode::Gpu || !GetFastllmEnv().cudaGraph ||
         threadTpRank >= 0 || kvMemConfig.enabled ||
-        state.hasMultimodalInput || GetKVCacheInCPU() ||
+        state.UsesMediaPositions() || GetKVCacheInCPU() ||
         !Qwen4CudaOnlyDeviceMap(deviceMap) || inputIds.dims != std::vector<int>({1, 1}) ||
         cache.empty() || cache.front().first.dims.empty()) return false;
     const bool mtp = !state.mtpDisabled && MtpSupportsGenerationConfig(config);
@@ -532,7 +532,7 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
         // accepted prefix lengths and sampling configurations in the same batch.
         if (seqLens[i] != 1 || threadTpRank >= 0 ||
             scalarTpMtp ||
-            r.state->hasMultimodalInput || kvMemConfig.enabled || (usesMtp && !r.verify)) {
+            r.state->UsesMediaPositions() || kvMemConfig.enabled || (usesMtp && !r.verify)) {
             result[i] = ForwardBatchInternal(1, r.input, r.mask, r.position, *r.cache,
                 *r.config, r.lastTokens, r.logits.empty() ? nullptr : &r.logits)[0];
         } else {
@@ -719,7 +719,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 decodeEmbedding.weight != nullptr, stageIndirectVerify)
             ? ownedGraph.get() : nullptr;
         if (threadTpRank >= 0) {
-            if (!ThreadTpAllTrue(graph != nullptr)) graph = nullptr;
+            // Whole and segmented graphs issue different TP collectives. If a
+            // peer cannot use the same mode, all ranks take the eager path.
+            if (!ThreadTpAllTrue(graph && decodeEmbedding.weight) &&
+                !ThreadTpAllTrue(graph && !decodeEmbedding.weight)) graph = nullptr;
             if (graph && !ThreadTpAllTrue(!graph->changed) && !graph->changed) graph->Reset();
         }
         for (size_t i = 0; i < frames.size(); ++i) {

@@ -379,13 +379,13 @@ namespace fastllm {
         auto existingIndex = state.indexerBlockKeyTensors.find(layer);
         const bool paged = existingIndex != state.indexerBlockKeyTensors.end() && existingIndex->second &&
             Qwen4IsPagedIndex(*existingIndex->second);
-        const int axes = paged && state.hasMultimodalInput ? 3 : 1;
+        const int axes = paged && state.UsesMediaPositions() ? 3 : 1;
         const bool useDeviceQsa =
             deviceCompatibleMask &&
             query.dataDevice == DataDevice::CUDA &&
             currentRawKeys.dataDevice == DataDevice::CUDA &&
             positionIds.dataDevice == DataDevice::CUDA &&
-            (paged || (!(previousLength > 0 &&
+            (paged || (!state.hasMultimodalInput && !(previousLength > 0 &&
               positionCache.size() == (size_t)previousLength * 3) &&
             !(positionIds.dims.size() == 2 && positionIds.dims[0] == 3)));
         if (useDeviceQsa) {

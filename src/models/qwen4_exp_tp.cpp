@@ -1221,8 +1221,6 @@ namespace fastllm {
         int kvMemTokens = 0;
         std::string prefixSessionKey;
         {
-            // Preserve the request-wide restriction even on a later decode
-            // call (or a direct one-token ForwardMultimodal call).
             std::lock_guard<std::mutex> lock(stateMutex);
             const auto found = requestStates.find(key);
             if (found != requestStates.end()) {
@@ -1236,7 +1234,7 @@ namespace fastllm {
                 hasMultimodalInput |= state.hasMultimodalInput;
             }
         }
-        if (!hasMultimodalInput && batch == 1 &&
+        if (!precomputedEmbedding && batch == 1 &&
             inputIds.dims == std::vector<int>({1, 1}) && !pastKeyValues.front().first.dims.empty()) {
             const auto output = tp.ReadMtpOutput(key, true);
             if (output.pendingToken >= 0) return {output.pendingToken};
@@ -1304,10 +1302,6 @@ namespace fastllm {
                 }
             }
         }
-        // Visual replacement embeddings cannot initialize the text draft KV.
-        // Keep subsequent decode calls on the same ordinary TP path as prefill.
-        if (precomputedEmbedding)
-            entry->mtpDisabled = true;
         auto &caches = entry->ranks;
         std::vector<int> hostInputTokens;
         if (batch == 1 && inputIds.dims.size() == 2 && inputIds.dims[0] == 1 &&
@@ -1389,7 +1383,6 @@ namespace fastllm {
                 if (hasMultimodalInput) {
                     auto &state = model.requestStates[&cache.front().first];
                     state.hasMultimodalInput = true;
-                    state.mtpDisabled = true;
                     if (precomputedEmbedding) {
                         state.prefixImages = prefixImages;
                         state.mediaEnd = mediaEnd;
@@ -1398,9 +1391,9 @@ namespace fastllm {
                 // Every rank runs the same proposal/acceptance state machine.
                 // Global vocabulary sampling keeps rollback and collectives aligned.
                 auto tokens =
-                    (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash) && !entry->mtpDisabled
-                        ? model.ForwardBatch(batch, ids, mask, positions, cache, generationConfig,
-                                             lastTokens, r == 0 ? logits : nullptr)
+                    (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash)
+                        ? model.ForwardPrepared(batch, ids, mask, positions, cache, generationConfig,
+                            lastTokens, r == 0 ? logits : nullptr, precomputedEmbedding ? &embedding : nullptr)
                         : model.ForwardTarget(batch, ids, mask, positions, cache, generationConfig,
                                               lastTokens, r == 0 ? logits : nullptr, nullptr,
                                               nullptr, nullptr, nullptr, !hasMultimodalInput || precomputedEmbedding,

@@ -88,6 +88,7 @@ namespace fastllm {
                 const LastTokensManager &lastTokens = LastTokensManager(),
                 std::vector<std::vector<float> *> *logits = nullptr) override;
 
+        bool PrepareMediaDecode(ResponseContext &context, Data &position) override;
         std::vector<int> ForwardMultimodal(
                 const Data &inputIds,
                 const Data &attentionMask,
@@ -180,12 +181,18 @@ namespace fastllm {
         void ResetDecodeServingState(RequestState &state, bool freezeGraphs = false);
         bool WithDecodeServingCache(std::vector<std::pair<Data, Data>> &cache,
                 const std::function<bool(std::vector<std::pair<Data, Data>> &)> &forward);
+        std::vector<int> ForwardPrepared(
+                int batch, const Data &inputIds, const Data &attentionMask,
+                const Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+                const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
+                std::vector<std::vector<float> *> *retLogits,
+                const Data *embedding);
         std::vector<int> ForwardBatchInternal(
                 int batch, const Data &inputIds, const Data &attentionMask,
                 const Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                 const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                 std::vector<std::vector<float> *> *retLogits,
-                PrefillStageContext *prefill = nullptr);
+                PrefillStageContext *prefill = nullptr, const Data *precomputedEmbedding = nullptr);
         std::unique_ptr<ThreadTpState> threadTpState;
         ThreadTpState *threadTpOwner = nullptr;
         int threadTpRank = -1;
@@ -280,6 +287,8 @@ namespace fastllm {
             // Token IDs cannot identify image/video embeddings or M-RoPE state.
             // Keep this flag through decode, including direct C++ forwards.
             bool hasMultimodalInput = false;
+            bool scalarMediaDecode = false;
+            bool UsesMediaPositions() const { return hasMultimodalInput && !scalarMediaDecode; }
             std::vector<ResponseContext::PrefixImage> prefixImages;
             int mediaEnd = 0;
             std::vector<int> processedTokens;
@@ -488,7 +497,7 @@ namespace fastllm {
             std::vector<int> proposals;
             std::deque<int> pendingOutputTokens;
             Data deferredTargetHidden;
-            int deferredPosition = -1;
+            std::vector<int> deferredPosition;
             bool hasDeferredTargetHidden = false;
             TargetRuntimeCheckpoint targetCheckpoint;
             bool targetCheckpointPrepared = false;
@@ -934,6 +943,10 @@ namespace fastllm {
             const std::map<int, int> &qsaLengths,
             RequestRuntimeCheckpoint &checkpoint,
             Qwen4RuntimeTensorCopies *pendingCopies = nullptr);
+        static void SetMediaDecodePositions(RequestState &state, bool scalar);
+        bool PrepareMediaDecode(std::vector<std::pair<Data, Data>> &cache,
+            const std::map<std::string, std::vector<Data *>> &media, Data &position);
+        bool TruncateMultimodalHostQsa(RequestState &state, int layer, int length);
         void RestoreRequestRuntimeCheckpoint(
             RequestState &state,
             const RequestRuntimeCheckpoint &checkpoint,

@@ -916,7 +916,7 @@ struct Qwen4GGUFTestAccess {
         mtp->pendingOutputTokens = {14, 15};
         mtp->proposalCount = 2;
         mtp->hasDeferredTargetHidden = true;
-        mtp->deferredPosition = 42;
+        mtp->deferredPosition = {42};
         mtp->targetCheckpointPrepared = true;
         mtp->attentionState.processedTokens = {8, 9};
         mtp->attentionState.previousToken1 = 11;
@@ -965,7 +965,7 @@ struct Qwen4GGUFTestAccess {
             Check(state.mtpState == mtp && mtp->key.cudaData == key && mtp->key.dims[1] == 0 &&
                   mtp->value.dims[1] == 0 && mtp->proposals.empty() && mtp->pendingOutputTokens.empty() &&
                   mtp->proposalCount == 0 && !mtp->hasDeferredTargetHidden &&
-                  mtp->deferredPosition == -1 && !mtp->targetCheckpointPrepared &&
+                  mtp->deferredPosition.empty() && !mtp->targetCheckpointPrepared &&
                   mtp->targetCheckpoint.linearSecond[0].cudaData == checkpoint &&
                   mtp->attentionState.decodeGraphsFrozen && mtp->attentionState.processedTokens.empty() &&
                   mtp->attentionState.previousToken1 == -1 &&

@@ -32302,6 +32302,10 @@ namespace fastllm {
         if (st.graph) { FastllmCudaGraphDestroy(st.graph); st.graph = nullptr; }
         if (!st.reserved.empty()) { FastllmCudaGraphMemoryPoolRelease(st.reserved); st.reserved.clear(); }
         st.disabled = true;
+        // Retry eagerly with a clean capture status. This TP worker also runs
+        // the target verifier when the scheduler switches back to one request.
+        FastllmCudaClearThreadError();
+        FastllmCudaClearGraphError();
         peerBody();
 #else
         (void)peerDevice; (void)rows;

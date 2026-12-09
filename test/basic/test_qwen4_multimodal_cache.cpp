@@ -319,6 +319,72 @@ struct Qwen4PrefixCacheTestAccess {
                retry == std::vector<int>{1000 + length};
     }
 
+    static bool TestColdMediaAdmission() {
+        Qwen4ExpModel model;
+        Configure(model);
+        ResponseContext ctx;
+        ctx.Init(1, FLOAT32, FLOAT32);
+        ctx.allTokens = {1, model.imageTokenId, model.imageTokenId, 2, 3};
+        ctx.inputTokens = static_cast<int>(ctx.allTokens.size());
+        ctx.generationConfig.input_token_length = 1;
+        ctx.multimodalInput["image_frames"] = {new Data(FLOAT32)};
+        Data *digest = new Data(INT32, {1, 8});
+        digest->Allocate();
+        std::fill_n(reinterpret_cast<int *>(digest->cpuData), 8, 42);
+        ctx.multimodalInput["image_cache_keys"] = {digest};
+
+        model.OnResponseContextCreated(&ctx);
+        const auto &state = model.requestStates.at(&ctx.pastKeyValues.front().first);
+        const bool valid = ctx.generationConfig.input_token_length == ctx.inputTokens &&
+            ctx.prefixImages.size() == 1 && ctx.prefixImages.front().first == 1 &&
+            state.prefixImages == ctx.prefixImages && state.hasMultimodalInput;
+        model.OnResponseContextRemoved(&ctx);
+        return valid;
+    }
+
+    static bool TestMediaTextTail() {
+        Qwen4ExpModel::RequestState state;
+        state.hasMultimodalInput = true;
+        state.mtpState = std::make_shared<Qwen4ExpModel::MtpRuntimeState>();
+        auto &draft = state.mtpState->attentionState;
+        draft.hasMultimodalInput = true;
+        const std::vector<float> triples{7, 7, 7, 8, 8, 8};
+        for (auto *owner : {&state, &draft})
+            owner->indexerTailPositionTensors[0] =
+                std::make_shared<Data>(FLOAT32, std::vector<int>{2, 3}, triples);
+        for (bool scalar : {true, false}) {
+            Qwen4ExpModel::SetMediaDecodePositions(state, scalar);
+            for (auto *owner : {&state, &draft}) {
+                const Data &tail = *owner->indexerTailPositionTensors.at(0);
+                const auto expected = scalar ? std::vector<float>{7, 8} : triples;
+                if (!owner->hasMultimodalInput || owner->UsesMediaPositions() == scalar ||
+                    tail.dims != (scalar ? std::vector<int>{2} : std::vector<int>{2, 3}) ||
+                    !std::equal(expected.begin(), expected.end(), reinterpret_cast<const float *>(tail.cpuData)))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    static bool TestDraftPositionRollback() {
+        Qwen4ExpModel model;
+        Configure(model);
+        Qwen4ExpModel::RequestState state;
+        state.hasMultimodalInput = true;
+        state.indexerRawKeys[0] = {1, 2, 3};
+        state.indexerPositions[0] = {1, 1, 1, 2, 4, 5, 2, 4, 6};
+        state.indexerBlockKeys[0] = {10};
+        Qwen4ExpModel::RequestRuntimeCheckpoint checkpoint;
+        model.CaptureRequestRuntimeCheckpoint(state, {{0, 3}}, checkpoint);
+        state.indexerRawKeys[0].push_back(4);
+        state.indexerPositions[0].insert(state.indexerPositions[0].end(), {7, 7, 7});
+        state.indexerBlockKeys[0].push_back(20);
+        model.RestoreRequestRuntimeCheckpoint(state, checkpoint);
+        return state.indexerRawKeys[0] == std::vector<float>{1, 2, 3} &&
+            state.indexerPositions[0] == std::vector<float>{1, 1, 1, 2, 4, 5, 2, 4, 6} &&
+            state.indexerBlockKeys[0] == std::vector<float>{10};
+    }
+
     static bool TestImageIdentity(int length) {
         Qwen4ExpModel model;
         Configure(model);
@@ -453,6 +519,9 @@ int main() {
     auto check = [&](bool condition, const char *message) {
         if (!condition) { std::cerr << message << '\n'; ++failures; }
     };
+    check(Qwen4PrefixCacheTestAccess::TestColdMediaAdmission(), "cold image prompt lost its length or cache identity");
+    check(Qwen4PrefixCacheTestAccess::TestMediaTextTail(), "text positions changed after compact/restore");
+    check(Qwen4PrefixCacheTestAccess::TestDraftPositionRollback(), "draft rollback lost image coordinates");
     check(Qwen4PrefixCacheTestAccess::TestImageIdentity(length),
           "image digest, positions or boundary not enforced");
     check(Qwen4PrefixCacheTestAccess::TestServingSlotAdmission(),

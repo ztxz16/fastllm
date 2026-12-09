@@ -63,7 +63,6 @@ namespace fastllm {
             std::vector<Cache> ranks;
             bool ownsRankZero = false;
             bool failed = false;
-            bool mtpDisabled = false;
             bool startupReserved = false;
             bool reuseMtpGraphs = false;
         };
