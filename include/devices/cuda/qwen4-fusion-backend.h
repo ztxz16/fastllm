@@ -190,8 +190,8 @@ bool TryBatchGdnSequenceCapture(const Data &qkv, const Data &alpha, const Data &
                                 const std::vector<GdnSeqCaptureRow> &rows,
                                 GdnHeads heads, Data &core,
                                 const void *deviceSpec = nullptr);
-bool TryProjectGdnFusedConvSeq(const Data &input, const Data &qkvWeight, const Data &zWeight,
-                               const Data &betaWeight, const Data &alphaWeight,
+bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight,
+                               Data &betaWeight, Data &alphaWeight,
                                const Data &convWeight, const std::vector<GdnSeqConvRow> &rows,
                                Data &convolved, Data &z, Data &beta, Data &alpha,
                                int taps, const void *deviceSpec = nullptr);

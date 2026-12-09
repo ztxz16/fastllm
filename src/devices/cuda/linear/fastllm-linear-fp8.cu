@@ -13,6 +13,9 @@
 //
 
 #include "fastllm-cuda.cuh"
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+#include "devices/cuda/fastllm-fp8-small-sm120.h"
+#endif
 #include "devices/cuda/fastllm-fp8-auxiliary.h"
 #include "devices/cuda/fastllm-mxfp8-projection.h"
 #include "fastllm.h"
@@ -2069,6 +2072,14 @@ bool FastllmCudaWarmupFp8E4M3Sm70(fastllm::Data &weight, int rows) {
 }
 
 bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+    // Small FP32 GEMV keeps the input exponent range. The scalar-output kernel
+    // also accumulates directly in FP32; the other MMA kernels cast activations to half.
+    if ((n >= 16 || k == 1) &&
+        fastllm::TryFastllmCudaSm120SmallFp8Linear(input, weight, bias, output, n, m, k)) {
+        return true;
+    }
+#endif
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, bias, k);
 
     float *cudaScales = (float*)weight.extraCudaData[0];

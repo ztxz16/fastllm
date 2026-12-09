@@ -3059,6 +3059,11 @@ namespace {
                 headNextState[(uint64_t)(kBase + r) * VALUE_DIM + valueChannel] = s[r];
             }
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        // Recurrence is complete for all CTAs; allow PDL-enabled out_proj to launch
+        // and prefetch static weights while the single last CTA per head finishes FUSE_GATE.
+        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
         if constexpr (FUSE_GATE) {
             if (ty == 0) __threadfence();
             __syncthreads();
@@ -3103,9 +3108,6 @@ namespace {
                 }
             }
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-        if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
-#endif
     }
 
     template <typename T>

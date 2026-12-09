@@ -37,6 +37,32 @@ static float DecodeE4M3(unsigned char code) {
     return code & 128 ? -magnitude : magnitude;
 }
 
+static void CheckSmallFp32ActivationRange() {
+    constexpr int in = 256, out = 32;
+    Data weight(FP8_E4M3, {out, in});
+    weight.blockM = 128;
+    weight.blockK = out;
+    weight.scales = {1.0f, 1.0f};
+    weight.Allocate();
+    std::memset(weight.cpuData, 0x38, weight.GetBytes());  // E4M3 1.0
+    weight.ToDevice(CUDA, std::vector<int>{0});
+    Data bias;
+    for (int rows : {1, 8, 15}) {
+        std::vector<float> values(rows * in, 0.0f);
+        for (int r = 0; r < rows; ++r) values[r * in] = (r % 2 ? -131072.0f : 131072.0f);
+        Data input(FLOAT32, {rows, in}, values), output(FLOAT32, {rows, out});
+        input.ToDevice(CUDA, std::vector<int>{0});
+        output.ToDevice(CUDA, std::vector<int>{0});
+        output.Allocate();
+        Require(FastllmCudaMatMulFloatFP8E4M3(input, weight, bias, output, rows, in, out),
+                "small FP32 x FP8 linear failed");
+        output.ToDevice(CPU);
+        const auto *actual = reinterpret_cast<const float *>(output.cpuData);
+        for (int i = 0; i < rows * out; ++i)
+            Require(actual[i] == values[(i / out) * in], "small FP32 linear narrowed the activation range");
+    }
+}
+
 int main() {
     try {
         int devices = 0;
@@ -46,6 +72,7 @@ int main() {
         if (properties.major < 8) return 77;
         ApplyDeviceMap({{"cpu", 1}}, 0, 1);
         FastllmCudaSetDevice(0);
+        CheckSmallFp32ActivationRange();
         std::mt19937 random(59);
         int cases = 0;
         std::vector<std::pair<int, int>> shapes = {

@@ -2,6 +2,9 @@
 #ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
 #include "devices/cuda/qwen4-w8a16-prefill-sm120.h"
 #endif
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+#include "devices/cuda/fastllm-fp8-small-sm120.h"
+#endif
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
@@ -173,21 +176,35 @@ static bool TrySharedQuantizedProjections(const Data &input, Data *const *weight
     if (!allGguf && !allFp8) return false;
     CudaDeviceScope guard(input.dataDeviceIds);
     const int dev = FastllmCudaGetDevice();
-    if (allFp8) {
-#ifndef USE_ROCM
-        const int m = input.dims.back();
-        const uint64_t n64 = input.Count(0) / m;
-        if (n64 == 0 || n64 > INT_MAX) return false;
-        const int n = static_cast<int>(n64);
-        for (int i = 0; i < count; ++i) {
-            if (!FastllmCudaCutlassCanLinearFP8E4M3Block128(*weights[i], input.dataType, n, m, weights[i]->dims[0]))
-                return false;
-        }
+    auto prepareOutputs = [&] {
         auto dims = input.dims;
         for (int i = 0; i < count; ++i) {
             dims.back() = weights[i]->dims[0];
             if (!PrepareOutput(*outputs[i], input.dataType, dims, dev)) return false;
         }
+        return true;
+    };
+    if (allFp8) {
+#ifndef USE_ROCM
+        const int m = input.dims.back();
+        if (m <= 0) return false;
+        const uint64_t n64 = input.Count(0) / m;
+        if (n64 == 0 || n64 > INT_MAX) return false;
+        const int n = static_cast<int>(n64);
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+        if (!hooks.preparing && !hooks.prepared && !hooks.projected &&
+            n >= 1 && n <= 64 && count <= 4 && FastllmCudaRuntimeArch() == 120) {
+            if (!prepareOutputs()) return false;
+            if (TryFastllmCudaSm120SmallFp8MultiLinear(input, weights, outputs, count)) {
+                return true;
+            }
+        }
+#endif
+        for (int i = 0; i < count; ++i) {
+            if (!FastllmCudaCutlassCanLinearFP8E4M3Block128(*weights[i], input.dataType, n, m, weights[i]->dims[0]))
+                return false;
+        }
+        if (!prepareOutputs()) return false;
         auto afterQuant = [&] {
             if (hooks.preparing) hooks.preparing();
             if (hooks.prepared) hooks.prepared();
@@ -197,11 +214,7 @@ static bool TrySharedQuantizedProjections(const Data &input, Data *const *weight
         return false;
 #endif
     }
-    auto dims = input.dims;
-    for (int i = 0; i < count; ++i) {
-        dims.back() = weights[i]->dims[0];
-        if (!PrepareOutput(*outputs[i], input.dataType, dims, dev)) return false;
-    }
+    if (!prepareOutputs()) return false;
     return FastllmCudaGGUFLinearShared(input, weights, outputs, count, hooks);
 }
 
@@ -572,29 +585,41 @@ bool TryBatchGdnSequenceCapture(const Data &qkv, const Data &alpha, const Data &
                                                  heads.keys, heads.values, 1e-6f);
 }
 
-bool TryProjectGdnFusedConvSeq(const Data &input, const Data &qkvWeight, const Data &zWeight,
-                               const Data &betaWeight, const Data &alphaWeight,
+bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight,
+                               Data &betaWeight, Data &alphaWeight,
                                const Data &convWeight, const std::vector<GdnSeqConvRow> &rows,
                                Data &convolved, Data &z, Data &beta, Data &alpha,
                                int taps, const void *deviceSpec) {
     if (taps != 4 || input.dataDevice != CUDA || input.dataType != FLOAT16 ||
-        input.dims.size() != 3 || input.dims[0] != 1 || input.dims[1] < 2 || input.dims[1] > 8 ||
-        input.dims[2] < 1024 || input.dims[2] % 256 != 0 || rows.empty()) {
+        input.dims.size() != 3 || input.dims[0] != 1 || input.dims[1] < 1 || input.dims[1] > 32 ||
+        input.dims[2] < 256 || input.dims[2] % 128 != 0 || rows.empty()) {
         return false;
     }
     const auto &devices = input.dataDeviceIds;
     if (devices.size() != 1) return false;
-    const Data *weights[4] = {&qkvWeight, &zWeight, &betaWeight, &alphaWeight};
+    Data *weights[4] = {&qkvWeight, &zWeight, &betaWeight, &alphaWeight};
+    bool allFp16 = true, allFp8 = true;
     for (int i = 0; i < 4; ++i) {
-        if (weights[i]->dataDevice != CUDA || weights[i]->dataType != FLOAT16 ||
-            !weights[i]->cudaData || weights[i]->dims.size() != 2 ||
-            weights[i]->dims[1] != input.dims[2]) {
+        if (weights[i]->dataDevice != CUDA || !weights[i]->cudaData ||
+            weights[i]->dims.size() != 2 || weights[i]->dims[1] != input.dims[2]) {
             return false;
         }
+        allFp16 = allFp16 && (weights[i]->dataType == FLOAT16);
+        allFp8 = allFp8 && (weights[i]->dataType == FP8_E4M3);
+    }
+    if (!allFp16 && !allFp8) return false;
+    if (allFp16 && (input.dims[1] < 2 || input.dims[1] > 8 || input.dims[2] < 1024 || input.dims[2] % 256 != 0)) {
+        return false;
     }
     if (convWeight.dataDevice != CUDA || convWeight.dataType != FLOAT32 || !convWeight.cudaData) return false;
     CudaDeviceScope guard(devices);
-    if (FastllmCudaRuntimeArch() < 120) return false;
+    const int arch = FastllmCudaRuntimeArch();
+    if (arch < 120) return false;
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+    if (allFp8 && arch != 120) return false;
+#else
+    if (allFp8) return false;
+#endif
     int endRow = 0;
     for (const auto &row : rows) {
         if (row.startRow != endRow || row.seqLen < 1 || row.seqLen > input.dims[1] - endRow) return false;
@@ -631,6 +656,12 @@ bool TryProjectGdnFusedConvSeq(const Data &input, const Data &qkvWeight, const D
         }
     }
     Data *outputs[4] = {nullptr, &z, &beta, &alpha};
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+    if (allFp8) {
+        return TryFastllmCudaSm120SmallFp8GdnFusedConvSeq(
+            input, weights, outputs, 4, convWeight, items, convolved, deviceSpec, int(rows.size()));
+    }
+#endif
     return FastllmCudaHalfMultiLinearFusedConv1DSeq(
         input, weights, outputs, 4, convWeight, items, convolved, deviceSpec, int(rows.size()));
 }

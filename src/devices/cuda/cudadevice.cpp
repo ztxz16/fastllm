@@ -24,6 +24,9 @@
 #include "devices/cuda/cudadevice.h"
 
 #include "fastllm-cuda.cuh"
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+#include "devices/cuda/fastllm-fp8-small-sm120.h"
+#endif
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
@@ -6665,6 +6668,9 @@ namespace fastllm {
                 FastllmCudaHalfMatMulFloatInt4NoZero(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3) {
                 if (
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+                    !TryFastllmCudaSm120SmallFp8Linear(input, weight, bias, output, n, m, k) &&
+#endif
 #ifdef FASTLLM_ENABLE_DEEPGEMM_FP8_SM90
                     !TryCudaDeepGemmLinearFp8Sm90(input, weight, bias, output, n, m, k) &&
 #endif
