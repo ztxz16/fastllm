@@ -10343,7 +10343,7 @@ namespace fastllm {
         if (dflash && mtp.dflashSession) {
             asyncProposalView = dflash->PendingProposal(*mtp.dflashSession);
             if (asyncProposalView.pending) {
-                const bool okAsync = !generationConfig.IsSimpleGreedy() && pinnedPleCtx != nullptr &&
+                const bool okAsync = GetCudaEmbedding() && !GetLowMemMode() && !generationConfig.IsSimpleGreedy() && pinnedPleCtx != nullptr &&
                     asyncProposalView.tokensCuda != nullptr && asyncProposalView.hostTokens != nullptr &&
                     asyncProposalView.hostIds != nullptr && asyncProposalView.hostProbs != nullptr &&
                     asyncProposalView.slots == int(mtp.proposals.size());

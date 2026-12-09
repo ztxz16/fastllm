@@ -630,13 +630,17 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             return frame->work->inputIds.dims[1] == 1 && !frame->work->verificationCapture;
         });
     BatchGraph *lastGraph = nullptr;
+    // PrepareBatchGraph copies the already embedded residual into graph-owned
+    // storage before each replay when TP keeps its embedding table on the host.
+    const bool stagedTpVerify = !independentDecode && threadTpRank >= 0 && attentionDpRank < 0 &&
+        threadTpOwner && threadTpOwner->hasDFlash && !decodeEmbedding.weight;
     int uniformVerifyRows = (!frames.empty() ? frames.front()->work->inputIds.dims[1] : 0);
     bool useIndirectVerifyGraph = executionMode == ExecutionMode::Gpu &&
         !GetKVCacheInCPU() && !kvMemConfig.enabled && dataType == FLOAT16 &&
         linearConvKernel == 4 && head_k_dim == 128 && head_v_dim == 128 &&
         !frames.empty() && frames.size() <= 65535 &&
         Qwen4CudaOnlyDeviceMap(deviceMap) &&
-        ((!independentDecode && (decodeEmbedding.weight != nullptr || dpVerify) && qwen4MtpDecodeEquivalentTarget &&
+        ((!independentDecode && (decodeEmbedding.weight != nullptr || dpVerify || stagedTpVerify) && qwen4MtpDecodeEquivalentTarget &&
           uniformVerifyRows >= 2 && uniformVerifyRows <= 8) ||
          (independentDecode && uniformVerifyRows == 1));
     for (size_t i = 0; useIndirectVerifyGraph && i < frames.size(); ++i) {
@@ -1025,6 +1029,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
     };
 #ifdef USE_CUDA
+    const bool stagedVerifyGraph = graph && graph->indirectVerify && stagedTpVerify;
     if (graph && graph->CanReplay()) {
         for (int layer = firstLayer; layer < endLayer; ++layer) {
             auto &table = weights[layer];
@@ -1049,7 +1054,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         graph->dflashPreValid = false;
         graph->dflashPreRows = 0;
         const bool preAllowedRank = (threadTpRank < 0) || (threadTpRank == 0);
-        bool allVerifyWithDFlash = preAllowedRank && decodeEmbedding.weight && dflash &&
+        bool allVerifyWithDFlash = preAllowedRank && (decodeEmbedding.weight || stagedVerifyGraph) && dflash &&
             !frames.empty() && firstLayer == 0 && endLayer == block_cnt &&
             rows >= 1 && rows <= (threadTpRank < 0 && frames.size() == 1 ? 8 : 64);
         for (size_t i = 0; i < frames.size() && allVerifyWithDFlash; ++i) {
@@ -1101,7 +1106,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     }
     // DP ranks capture the same EP collective sequence inside their local target graphs.
 #ifdef USE_CUDA
-    const bool flatWholeGraph = graph && (decodeEmbedding.weight || dpWave);
+    const bool flatWholeGraph = graph && (decodeEmbedding.weight || dpWave || stagedVerifyGraph);
 #endif
     auto runLayerRange = [&](int rangeBegin, int rangeEnd, bool runHead) {
     for (int layer = rangeBegin; layer < rangeEnd; ++layer) {
@@ -1412,11 +1417,15 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     };
 #ifdef USE_CUDA
     const bool splitFlatPle = flatWholeGraph && !dpWave && hasPendingDiskPle && pleLayer > firstLayer && pleLayer < endLayer;
+    auto embedGraphTokens = [&] {
+        if (decodeEmbedding.weight)
+            AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
+                *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
+    };
     if (splitFlatPle) {
         if (threadTpRank < 0) graph->PrepareCandidates(frames, weight["lm_head.weight"].dims.front());
         graph->Dense(0, [&] {
-            AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
-                *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
+            embedGraphTokens();
             runLayerRange(firstLayer, pleLayer, false);
         });
         finishPendingDiskPle(false);
@@ -1433,9 +1442,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         finishPendingDiskPle(true);
         if (threadTpRank < 0) graph->PrepareCandidates(frames, weight["lm_head.weight"].dims.front());
         graph->Dense(0, [&] {
-            if (decodeEmbedding.weight)
-                AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
-                    *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
+            embedGraphTokens();
             runLayerRange(firstLayer, endLayer, true);
             if (threadTpRank < 0) graph->CollectCandidates();
         });
@@ -1982,7 +1989,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             if (dflash && mtp.dflashSession) {
                 auto pv = dflash->PendingProposal(*mtp.dflashSession);
                 if (pv.pending) {
-                    const bool okAsync = !r->config->IsSimpleGreedy() &&
+                    const bool okAsync = GetCudaEmbedding() && !GetLowMemMode() && !r->config->IsSimpleGreedy() &&
                         pinnedPleCtx != nullptr && pv.tokensCuda != nullptr &&
                         pv.hostTokens != nullptr && pv.hostIds != nullptr && pv.hostProbs != nullptr &&
                         pv.slots == int(mtp.proposals.size());

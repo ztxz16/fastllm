@@ -33775,7 +33775,10 @@ namespace fastllm {
         const bool graphTp = devices.size() > 1 && threadTpWeightsPrepared.load(std::memory_order_acquire) &&
             threadTpPreparedDevices == devices && !threadTpLmHeadScheme.empty() &&
             (!dflashTpBackbonePrepared || dflashTpPairedMlpPrepared) && FastllmCudaPeerAccessInit(devices);
-        if ((devices.size() <= 1 || graphTp) && dflashHeadDim == 128 && useCudaEmbedding && !useShortlist && sampled &&
+        const bool nativeHostType = embedWeight.dataType == FLOAT16 || embedWeight.dataType == BFLOAT16 ||
+            embedWeight.dataType == FLOAT32;
+        const bool hostLookup = embedWeight.lockInCPU && embedWeight.dataDevice == CPU && embedWeight.cpuData && nativeHostType;
+        if ((devices.size() <= 1 || graphTp) && dflashHeadDim == 128 && (useCudaEmbedding || hostLookup) && !useShortlist && sampled &&
             Qwen35EnvDefaultEnabled("FASTLLM_CUDA_GRAPH") && useImplicitAttention &&
             FastllmCudaDFlashGraphAttentionSupported(dflashHeads, dflashKvHeads, blockSize, dflashSlidingWindow)) {
             auto &workspace = GetQwen35CudaGraphWorkspace(this, device);
@@ -33801,6 +33804,8 @@ namespace fastllm {
         const size_t tokenCount = size_t(batch) * slots;
         const size_t viewsBytes = size_t(batch) * dflashLayers * sizeof(FastllmDFlashKvView);
         const size_t selectionOffset = viewsBytes + 2 * totalTokens * sizeof(float);
+        Data hostRows;
+        size_t embeddingOffset = 0;
         Qwen35DFlashBatchReadback *batchPacket = nullptr;
         if (graph) {
             if (qwen35SpeculativeScheduler == this) {
@@ -33826,6 +33831,14 @@ namespace fastllm {
                 batchPacket->anchors = anchorTokens;
             }
             std::vector<uint8_t> packet(selectionOffset + batch * sizeof(FastllmDFlashSelection));
+            if (!useCudaEmbedding) {
+                // Copy just this round's rows in the existing input upload.
+                // Replay reads them at a fixed offset, including new anchor IDs.
+                Qwen35CpuEmbeddingDirect(inputIds, embedWeight, hostRows, embedWeight.dataType);
+                embeddingOffset = (packet.size() + 15) & ~size_t(15);
+                packet.resize(embeddingOffset + hostRows.GetBytes());
+                memcpy(packet.data() + embeddingOffset, hostRows.cpuData, hostRows.GetBytes());
+            }
             const Data append(FLOAT16, {dflashKvHeads, blockSize, dflashHeadDim});
             for (int b = 0; b < batch; ++b) {
                 const std::vector<int> cacheShape{dflashKvHeads, cachedTokens[b], dflashHeadDim};
@@ -33895,20 +33908,20 @@ namespace fastllm {
         Data &ropePositions = graph ? graph->positions : positions;
         auto computeDraft = [&](Data &candidateTopK, Data &selectorHidden) {
         Data hiddenStates, attentionScratch;
-        if (graph) {
-            Embedding(graph->tokenIds,*draftEmbedWeight,hiddenStates);
+        if (graph && !useCudaEmbedding) {
+            // An in-place conversion could free a pointer inside the shared upload.
+            Data staged;
+            Data &view = hostRows.dataType == BFLOAT16 ? hiddenStates : staged;
+            view.FakeFrom(graph->kvViews, embeddingOffset);
+            view.dataType = hostRows.dataType;
+            view.Resize(hostRows.dims);
+            if (hostRows.dataType != BFLOAT16) ToDataType(view, hiddenStates, BFLOAT16);
         } else if (useCudaEmbedding) {
-            inputIds.ToDevice(DataDevice::CUDA, {device}, true);
-            Embedding(inputIds, *draftEmbedWeight, hiddenStates);
+            if (!graph) inputIds.ToDevice(DataDevice::CUDA, {device}, true);
+            Embedding(graph ? graph->tokenIds : inputIds, *draftEmbedWeight, hiddenStates);
         } else {
-            DataType hostEmbeddingType = embedWeight.dataType;
-            if (hostEmbeddingType != DataType::FLOAT16 &&
-                hostEmbeddingType != DataType::BFLOAT16 &&
-                hostEmbeddingType != DataType::FLOAT32) {
-                hostEmbeddingType = DataType::BFLOAT16;
-            }
             Qwen35CpuEmbeddingDirect(inputIds, embedWeight, hiddenStates,
-                                     hostEmbeddingType);
+                                     nativeHostType ? embedWeight.dataType : BFLOAT16);
             hiddenStates.ToDevice(DataDevice::CUDA, {device}, true);
         }
         if (hiddenStates.dataType != DataType::BFLOAT16) {

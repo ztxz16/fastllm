@@ -83,7 +83,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     }
     g.device = device; g.recorder.device = device;
     const int64_t plannedRows = servingCache ? int64_t(maxBatch) * (1LL + servingCache->verifyLookahead) : 0;
-    g.reuseLayerScratch = indirectVerify && embedTokens && !draft && hasDFlash &&
+    g.reuseLayerScratch = indirectVerify && (embedTokens || (threadTpRank >= 0 && attentionDpRank < 0 && packedVerify)) && !draft && hasDFlash &&
         plannedRows > 0 && plannedRows <= INT_MAX && count * hidden.front()->dims[1] <= size_t(plannedRows);
     g.firstLayer = firstLayer; g.endLayer = endLayer;
     if (g.indirectVerify != indirectVerify) {
