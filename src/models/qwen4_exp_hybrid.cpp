@@ -504,6 +504,8 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::ConfigureKvMem(const KvMemConfig &config) {
+        if (config.enabled && SupportsPrefillBatching())
+            throw std::invalid_argument("Qwen4 attention DP2 requires device-local KV");
         if (mainLoop != nullptr || autoWarmupRunning.load() || kvMemLocked ||
             GetPagedKVCacheManager(kvCacheId, true) != nullptr)
             throw std::invalid_argument("KVMem must be configured before warmup or inference");

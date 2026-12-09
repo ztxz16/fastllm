@@ -53,13 +53,14 @@ struct Qwen4ExpModel::RequestBatchState {
     static Key IndirectKey(size_t batch, int rowsPerRequest) {
         return {kIndirectKeyTag, uint64_t(batch), uint64_t(rowsPerRequest)};
     }
+    static bool IsIndirect(const Key &key) { return key.size() >= 3 && key.front() == kIndirectKeyTag; }
     std::map<int, std::shared_ptr<BatchGraph::TargetWorkspace>> targetWorkspaces;
     std::map<int, std::map<Key, Entry>> graphs;
     std::map<int, size_t> peakRows;
     uint64_t clock = 0;
     std::shared_ptr<BatchGraph> &Select(int phase, const Key &key, int capacity, const ServingCache *cache = nullptr) {
         auto &variants = graphs[phase];
-        const bool isIndirect = key.size() == 3 && key[0] == kIndirectKeyTag;
+        const bool isIndirect = IsIndirect(key);
         size_t rows = 0;
         if (isIndirect) {
             rows = size_t(key[1]) * size_t(key[2]);
@@ -76,7 +77,7 @@ struct Qwen4ExpModel::RequestBatchState {
                     auto oldest = variants.end();
                     for (auto it = variants.begin(); it != variants.end(); ++it) {
                         const auto &k = it->first;
-                        if (cache && cache->graphBatchStride && k.size() == 3 && k[0] == kIndirectKeyTag &&
+                        if (cache && cache->graphBatchStride && k.size() == 3 && IsIndirect(k) &&
                             (k[2] == 1 || k[2] == uint64_t(cache->verifyLookahead + 1)) &&
                             ServingCache::GraphBatchPrefix(int(k[1]), capacity, cache->graphBatchStride) == int(k[1])) continue;
                         if (oldest == variants.end() || it->second.used < oldest->second.used) oldest = it;
@@ -95,7 +96,7 @@ struct Qwen4ExpModel::RequestBatchState {
         size_t retained = 0;
         auto largest = variants.end();
         for (auto it = variants.begin(); it != variants.end(); ++it) {
-            if (it->first.size() == 3 && it->first[0] == kIndirectKeyTag) continue;
+            if (IsIndirect(it->first)) continue;
             retained += it->second.rows;
             if (it->second.rows == peakRows[phase] &&
                 (largest == variants.end() || it->second.used > largest->second.used)) largest = it;
@@ -109,7 +110,7 @@ struct Qwen4ExpModel::RequestBatchState {
                  retained + rows > 2 * peakRows[phase])) {
             auto oldest = variants.end();
             for (auto it = variants.begin(); it != variants.end(); ++it) {
-                if (it->first.size() == 3 && it->first[0] == kIndirectKeyTag) continue;
+                if (IsIndirect(it->first)) continue;
                 if (retainLargest && it == largest) continue;
                 if (oldest == variants.end() || it->second.used < oldest->second.used) oldest = it;
             }
@@ -121,7 +122,7 @@ struct Qwen4ExpModel::RequestBatchState {
     }
     void Remove(const RequestState *state) {
         for (auto &phase : graphs) for (auto it = phase.second.begin(); it != phase.second.end();) {
-            if (it->first.size() == 3 && it->first[0] == kIndirectKeyTag) {
+            if (IsIndirect(it->first)) {
                 ++it;
                 continue;
             }
@@ -580,7 +581,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #ifdef USE_CUDA
     BatchGraph::DecodeEmbedding decodeEmbedding;
     const bool dpVerify = attentionDpRank >= 0 && dflash && frames.front()->work->verificationCapture;
-    packedEmbedding = !dpVerify && decodeEmbedding.Prepare(*this, frames);
+    packedEmbedding = decodeEmbedding.Prepare(*this, frames);
     // Keep one contiguous CUDA residual from token lookup through graph staging.
     // Individual frames still own KV reservation, PLE history and prefix state.
     if (!packedEmbedding && frames.size() > 1 && executionMode == ExecutionMode::Gpu && GetCudaEmbedding() &&
@@ -660,6 +661,12 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             graphKey.push_back(frame->work->inputIds.dims[1]);
         }
     }
+    const bool dpWave = dpVerify && attentionDpExpertGroup->dpVerifyWave;
+    if (dpWave) {
+        // Peer row count determines both the collective and its payload.
+        graphKey.push_back(0);
+        graphKey.push_back(attentionDpExpertGroup->dpRows[1 - attentionDpRank]);
+    }
 #else
     constexpr bool independentDecode = false;
 #endif
@@ -722,6 +729,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         BatchGraph *graph = PrepareBatchGraph(ownedGraph, frames, {}, initial, firstLayer, endLayer, stageInput,
                 decodeEmbedding.weight != nullptr, stageIndirectVerify)
             ? ownedGraph.get() : nullptr;
+        if (dpWave && !AgreeGraph(graph != nullptr)) graph = nullptr;
         if (threadTpRank >= 0) {
             // Whole and segmented graphs issue different TP collectives. If a
             // peer cannot use the same mode, all ranks take the eager path.
@@ -997,6 +1005,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 graph->pleUpload.Upload(embedding, pleRows.data(), embedding.GetBytes());
             }
         }
+        if (dpWave && graph) BindDpGraphPair(*graph);
         lastGraph = graph;
 #else
         constexpr bool graph = false;
@@ -1090,10 +1099,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
 #endif
     }
-    // A resident single GPU owns every operation. Expert mailboxes and TP keep
-    // their existing graph segments and collective ordering.
+    // DP ranks capture the same EP collective sequence inside their local target graphs.
 #ifdef USE_CUDA
-    const bool flatWholeGraph = graph && decodeEmbedding.weight;
+    const bool flatWholeGraph = graph && (decodeEmbedding.weight || dpWave);
 #endif
     auto runLayerRange = [&](int rangeBegin, int rangeEnd, bool runHead) {
     for (int layer = rangeBegin; layer < rangeEnd; ++layer) {
@@ -1300,8 +1308,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         // admission, dynamic routing and NUMA small-batch dispatch see all rows.
 #ifdef USE_CUDA
         if (graph && attentionDpRank >= 0) {
-            // EP rendezvous stays outside the device-local dense graphs. Its
-            // reduction swaps buffers; the residual graph needs a stable input.
+            // Reduce-scatter can swap its output allocation. The residual reads a stable address.
             Data reduced;
             RunDpExperts(layer, &mlpInput, reduced);
             AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(mlpOutput, reduced.dataType, reduced.dims, graph->device) &&
@@ -1404,7 +1411,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     if (runHead && endLayer == block_cnt) head();
     };
 #ifdef USE_CUDA
-    const bool splitFlatPle = flatWholeGraph && hasPendingDiskPle && pleLayer > firstLayer && pleLayer < endLayer;
+    const bool splitFlatPle = flatWholeGraph && !dpWave && hasPendingDiskPle && pleLayer > firstLayer && pleLayer < endLayer;
     if (splitFlatPle) {
         if (threadTpRank < 0) graph->PrepareCandidates(frames, weight["lm_head.weight"].dims.front());
         graph->Dense(0, [&] {
@@ -1426,8 +1433,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         finishPendingDiskPle(true);
         if (threadTpRank < 0) graph->PrepareCandidates(frames, weight["lm_head.weight"].dims.front());
         graph->Dense(0, [&] {
-            AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
-                *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
+            if (decodeEmbedding.weight)
+                AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
+                    *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
             runLayerRange(firstLayer, endLayer, true);
             if (threadTpRank < 0) graph->CollectCandidates();
         });
@@ -1442,7 +1450,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     if (graph) {
         const bool verifying = std::any_of(frames.begin(), frames.end(),
             [](const ForwardState *frame) { return frame->work->verificationCapture != nullptr; });
-        if (attentionDpRank < 0) graph->Seal(verifying ? "verify" : "decode", rows, flatWholeGraph, splitFlatPle);
+        if (attentionDpRank < 0 || dpWave) graph->Seal(verifying ? "verify" : "decode", rows, flatWholeGraph, splitFlatPle);
     }
 #endif
     }
@@ -2035,7 +2043,9 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
     }
     const int batch = int(frames.size());
     int first = batch;
-    if (servingCache && servingCache->graphBatchStride > 1 && batch <= maxBatch) {
+    // A DP verification wave pairs one target invocation with its peer.
+    if ((!attentionDpExpertGroup || !attentionDpExpertGroup->dpVerifyWave) &&
+        servingCache && servingCache->graphBatchStride > 1 && batch <= maxBatch) {
         const int rows = requests.front()->input.dims[1];
         const bool verify = requests.front()->verify;
         const bool planned = rows == (verify ? servingCache->verifyLookahead + 1 : 1) &&

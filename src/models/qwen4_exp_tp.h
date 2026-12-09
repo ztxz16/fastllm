@@ -95,6 +95,9 @@ namespace fastllm {
         ~ThreadTpState();
 
         void Barrier();
+        bool AllTrue(int rank, bool value);
         std::shared_ptr<PinnedInputStaging> prefillPleUpload;
+        uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
+        bool dpVerifyWave = false;
     };
 } // namespace fastllm

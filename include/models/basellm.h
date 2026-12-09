@@ -1044,6 +1044,9 @@ namespace fastllm {
 
         // A model may normalize a generated text position and join ordinary decode batching.
         virtual bool PrepareMediaDecode(ResponseContext &, Data &) { return false; }
+
+        // Checked before request ownership or scheduler state changes.
+        const char *MultimodalRequestError() const;
     };
 }
 

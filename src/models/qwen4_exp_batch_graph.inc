@@ -236,6 +236,7 @@ struct Qwen4ExpModel::BatchGraph {
     std::set<TransferRef, std::owner_less<TransferRef>> activeTransfers;
     bool ready = true, changed = false;
     int minWarmups = 1;
+    uint64_t dpGeneration = 0;
     Qwen4ExpModel *tpModel = nullptr;
     ~BatchGraph() { Reset(); }
     void Reset() {
@@ -245,6 +246,7 @@ struct Qwen4ExpModel::BatchGraph {
             if (auto t = w.lock()) t->Synchronize();
         }
         activeTransfers.clear();
+        dpGeneration = 0;
         residentExec = nullptr;
         residentExecPart1 = nullptr;
         complete.Reset();
@@ -326,7 +328,7 @@ struct Qwen4ExpModel::BatchGraph {
         }
         bool sealed = resident ? (residentExec != nullptr && (!splitPle || residentExecPart1 != nullptr))
                                : ready && complete.Compose(children, std::move(handles));
-        if (tpModel && !tpModel->ThreadTpAllTrue(sealed)) { complete.Reset(); residentExec = nullptr; sealed = false; }
+        if (tpModel && !tpModel->AgreeGraph(sealed)) { complete.Reset(); residentExec = nullptr; sealed = false; }
         if (sealed)
             std::fprintf(stderr, "[Fastllm] Qwen cross-request %s full graph ready: requests=%zu rows=%d cuda:%d.\n",
                 phase, requests.size(), rows, device);

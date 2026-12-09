@@ -13,7 +13,6 @@ namespace fastllm {
     void Qwen4PrefillTemporaries(std::initializer_list<Data *> tensors);
     int Qwen4MtpDraftsPerStep();
     const char *Qwen4TensorDumpDirectory();
-    bool Qwen4PrefixCacheEnabled();
     bool Qwen4StartsWith(const std::string &value, const std::string &prefix);
     bool Qwen4EndsWith(const std::string &value, const std::string &suffix);
     bool Qwen4CudaOnlyDeviceMap(const std::map<std::string, int> &deviceMap);

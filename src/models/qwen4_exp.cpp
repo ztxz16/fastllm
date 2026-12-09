@@ -66,6 +66,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -1284,8 +1285,8 @@ namespace fastllm {
         return path && *path ? path : nullptr;
     }
 
-    bool Qwen4PrefixCacheEnabled() {
-        return Qwen4EnvFlagEnabled("FASTLLM_PREFIX_CACHE", true);
+    bool Qwen4ExpModel::PrefixCacheEnabled() const {
+        return attentionDpRank < 0 && !SupportsPrefillBatching() && Qwen4EnvFlagEnabled("FASTLLM_PREFIX_CACHE", true);
     }
 
     int Qwen4MtpDraftsPerStep() {
@@ -1500,7 +1501,7 @@ namespace fastllm {
         void RunPrefix(Segment &segment, Compute &&compute, bool allowCapture, Qwen4ExpModel *tpModel = nullptr,
                        int minWarmups = 1, const void *serialWorkspace = nullptr) {
 #ifdef USE_CUDA
-            auto agree = [&](bool value) { return tpModel ? tpModel->ThreadTpAllTrue(value) : value; };
+            auto agree = [&](bool value) { return tpModel ? tpModel->AgreeGraph(value) : value; };
             if (segment.captured) {
                 if (FastllmCudaGraphLaunch(segment.exec)) return;
                 AssertInFastLLM(!tpModel, "Qwen TP graph replay failed");
@@ -1543,7 +1544,7 @@ namespace fastllm {
                     FastllmCudaReserveGraphWorkspace(segment.allocationRequests);
             }
             ok = agree(ok);
-            if (ok && (!tpModel || tpModel->threadTpRank == 0)) ok = pool = FastllmCudaGraphMemoryPoolBegin();
+            if (ok && (!tpModel || std::max(tpModel->threadTpRank, tpModel->attentionDpRank) == 0)) ok = pool = FastllmCudaGraphMemoryPoolBegin();
             ok = agree(ok);
             bool capturing = false;
             if (ok) {
@@ -8242,7 +8243,7 @@ namespace fastllm {
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength) const {
         if (kvMemConfig.enabled || (state.hasMultimodalInput && state.prefixImages.empty()) || autoWarmupRunning.load() ||
-            (servingCache && servingCache->preCapturingGraphs) || !Qwen4PrefixCacheEnabled() ||
+            (servingCache && servingCache->preCapturingGraphs) || !PrefixCacheEnabled() ||
             (int)pastKeyValues.size() < this->block_cnt) {
             return false;
         }
@@ -8699,7 +8700,7 @@ namespace fastllm {
     bool Qwen4ExpModel::FindHistoryForRequest(std::vector<int> &inputTokens, int &cacheLen,
             const std::vector<ResponseContext::PrefixImage> &images) {
         cacheLen = 0;
-        if (!Qwen4PrefixCacheEnabled() || inputTokens.size() <= 1) {
+        if (!PrefixCacheEnabled() || inputTokens.size() <= 1) {
             return false;
         }
 
@@ -9090,6 +9091,7 @@ namespace fastllm {
             const GenerationConfig &generationConfig,
             const LastTokensManager &lastTokens,
             std::vector<std::vector<float> *> *retLogits) {
+        if (const char *error = MultimodalRequestError()) throw std::invalid_argument(error);
         AssertInFastLLM(
             inputIds.dims.size() == 2 && inputIds.dims[0] == 1,
             "Qwen4-Exp multimodal inference supports one request at a time.");
@@ -12281,7 +12283,6 @@ namespace fastllm {
             return;
         }
         if (SupportsPrefillBatching() && !context->pastKeyValues.empty()) {
-            AssertInFastLLM(context->multimodalInput.empty(), "Experimental Qwen4 DP2 supports text.");
             std::lock_guard<std::mutex> guard(stateMutex);
             requestStates[&context->pastKeyValues.front().first].cacheOwner = &context->pastKeyValues;
             return;
@@ -12394,7 +12395,7 @@ namespace fastllm {
                     !threadTpState && threadTpRank < 0 &&
                     servingCache && !state.kvMemTokens &&
                     Qwen4CudaOnlyDeviceMap(deviceMap) && !GetKVCacheInCPU() &&
-                    !saveHistoryChat && !Qwen4PrefixCacheEnabled() &&
+                    !saveHistoryChat && !PrefixCacheEnabled() &&
                     !state.hasMultimodalInput && context->cacheLen == 0 &&
                     (int)context->allTokens.size() >= indexerBudget;
 #endif
@@ -12827,7 +12828,7 @@ namespace fastllm {
                     if (pagedIndex) {
                         const int page = fullPageLen;
                         const int slots = std::max(1, maxBatch);
-                        const int tailWords = layer < block_cnt && Qwen4PrefixCacheEnabled() ? (ratio - 1) * (indexerHeadDim + 3) : 0;
+                        const int tailWords = layer < block_cnt && PrefixCacheEnabled() ? (ratio - 1) * (indexerHeadDim + 3) : 0;
                         budget.additional += ((2LL * slots + tailWords) * sizeof(float) + page - 1) / page;
                         budget.fixed += 2LL * ratio * (indexerHeadDim + 3) * sizeof(float);
                     }
@@ -12876,7 +12877,7 @@ namespace fastllm {
             capacity = std::min(capacity, pageLimit * fullPageLen);
         const bool autoCapacity = GetMaxTokens() <= 0 && !hybridKvMem;
         const int chunkRows = GetChunkedPrefillSize();
-        if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() && Qwen4PrefixCacheEnabled() &&
+        if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() && PrefixCacheEnabled() &&
             chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows) {
             // The first warm chunk has no retained prefix checkpoints. Later
             // chunks coexist with recurrent snapshots and the next draft's inputs.
@@ -13148,7 +13149,7 @@ namespace fastllm {
                         meta->Resize({linearSlots, 2 * pages + 2 * ratio * (indexerHeadDim + 3)});
                         meta->Allocate();
                         allocatedBytes += meta->GetBytes();
-                        if (layer < block_cnt && Qwen4PrefixCacheEnabled()) {
+                        if (layer < block_cnt && PrefixCacheEnabled()) {
                             auto &tails = reserved->prefixTails[layer];
                             tails = std::make_shared<Data>(FLOAT32);
                             tails->dataDevice = CUDA;

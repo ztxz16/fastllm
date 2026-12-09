@@ -112,6 +112,8 @@ namespace fastllm {
 
         void WarmUp() override;
         void ConfigureAttentionParallel(int size) override;
+        const char *AttentionParallelMediaError() const override;
+        bool SetSaveHistoryChat(bool save) override;
         bool SupportsPrefillBatching() const override;
         void HintPrefillTokens(const Data *cacheKey, const Data &allInputIds, int chunkSize) override;
         PagedCacheManager *GetPagedKVCacheManager(int layerIndex, bool isKey) const override;
@@ -205,6 +207,7 @@ namespace fastllm {
         int threadTpRank = -1;
         ThreadTpState *attentionDpExpertGroup = nullptr;
         int attentionDpRank = -1;
+        bool PrefixCacheEnabled() const;
         using DpCache = std::vector<std::pair<Data, Data>>;
         std::vector<int> ForwardDpRequests(const Data &ids, const std::vector<Data*> &masks,
             const std::vector<Data*> &positions, const std::vector<int> &lengths,
@@ -244,6 +247,9 @@ namespace fastllm {
         struct BatchedRequest;
         struct BatchGraph;
 #ifdef USE_CUDA
+        bool AgreeGraph(bool value);
+        void BindDpGraphPair(BatchGraph &graph);
+        void RunDpPeerVerification();
         bool TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &requests);
         bool PrepareBatchGraph(std::shared_ptr<BatchGraph> &graph,
             const std::vector<ForwardState*> &frames,

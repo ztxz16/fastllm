@@ -7,6 +7,7 @@ class AttentionParallelModel {
 public:
     virtual ~AttentionParallelModel() = default;
     virtual void ConfigureAttentionParallel(int attentionDP) = 0;
+    virtual const char *AttentionParallelMediaError() const { return nullptr; }
 };
 }}
 #endif

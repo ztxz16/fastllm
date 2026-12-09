@@ -309,11 +309,11 @@ namespace fastllm {
             return;
         const char *ep = std::getenv("FASTLLM_EP");
         const bool ep2 = ep && std::strcmp(ep, "2") == 0;
-        AssertInFastLLM(!ep || !*ep || std::strcmp(ep, "1") == 0 || ep2,
-                        "Qwen4 --ep supports 1 (MoE TP) or 2 (NVFP4 expert parallel).");
+        if (ep && *ep && std::strcmp(ep, "1") != 0 && !ep2)
+            throw std::invalid_argument("Qwen4 --ep supports 1 (MoE TP) or 2 (NVFP4 expert parallel)");
         const char *env = std::getenv("FASTLLM_TP");
         if (env == nullptr || *env == 0) {
-            AssertInFastLLM(!ep2, "Qwen4 --ep 2 requires exactly 2 TP devices.");
+            if (ep2) throw std::invalid_argument("Qwen4 --ep 2 requires exactly 2 TP devices");
             return;
         }
         std::string spec(env);
@@ -336,7 +336,8 @@ namespace fastllm {
         }
         AssertInFastLLM(std::set<int>(devices.begin(), devices.end()).size() == devices.size(),
                         "Qwen4 TP device IDs must be unique.");
-        AssertInFastLLM(!ep2 || devices.size() == 2, "Qwen4 --ep 2 requires exactly 2 TP devices.");
+        if (ep2 && devices.size() != 2)
+            throw std::invalid_argument("Qwen4 --ep 2 requires exactly 2 TP devices");
         if (devices.size() <= 1)
             return;
         AssertInFastLLM(Qwen4CudaOnlyDeviceMap(deviceMap), "Qwen4 TP requires CUDA dense weights.");
@@ -349,8 +350,8 @@ namespace fastllm {
         threadTpState.reset(new ThreadTpState());
         threadTpState->devices = std::move(devices);
         threadTpState->hybrid.Init(*this, threadTpState->devices);
-        AssertInFastLLM(!ep2 || (!threadTpState->hybrid.hostMoe && num_experts % 2 == 0),
-                        "Qwen4 --ep 2 requires an even number of routed experts, all on GPU.");
+        if (ep2 && (threadTpState->hybrid.hostMoe || num_experts % 2))
+            throw std::invalid_argument("Qwen4 --ep 2 requires an even number of routed experts, all on GPU");
         threadTpState->routedExpertEp2 = ep2;
 #ifndef USE_ROCM
         threadTpState->mtpGpuExperts = Qwen4MtpDraftsPerStep() > 0;
@@ -625,12 +626,11 @@ namespace fastllm {
             tp.ranks.push_back(std::move(model));
         }
         bool tp2DraftHead = false;
-        if (tp.attentionDp2 && dflash) {
+        if (dflash) {
             tp.hasDFlash = true;
             tp.dflashLookahead = dflash->Lookahead();
-        } else if (this->dflash != nullptr) {
-            tp.hasDFlash = true;
-            tp.dflashLookahead = this->dflash->Lookahead();
+        }
+        if (dflash && !tp.attentionDp2) {
             if (!tp.ranks[0]->dflash) {
                 tp.ranks[0]->dflash = std::move(this->dflash);
             }
@@ -865,7 +865,8 @@ namespace fastllm {
         local.Allocate(false);
         bool ok = false;
 #ifndef USE_ROCM
-        if (!threadTpOwner->hybrid.hostMoe) {
+        if (!threadTpOwner->hybrid.hostMoe &&
+            !(threadTpOwner->dpVerifyWave && FastllmCudaGraphIsCapturingFast())) {
             ok = FastllmTryTP2DirectP2PCombineReduceScatter(
                 data.cudaData, local.cudaData, (int)data.Count(0), data.dataType, device, combine);
         }
@@ -919,7 +920,8 @@ namespace fastllm {
         }
         bool ok = false;
 #ifndef USE_ROCM
-        if (!threadTpOwner->hybrid.hostMoe) {
+        if (!threadTpOwner->hybrid.hostMoe &&
+            !(threadTpOwner->dpVerifyWave && FastllmCudaGraphIsCapturingFast())) {
             ok = FastllmTryTP2DirectP2PAllGather(
                 local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device);
         }
@@ -953,6 +955,11 @@ namespace fastllm {
         AssertInFastLLM(data.dataDevice == DataDevice::CUDA && data.cudaData != nullptr &&
                             data.Count(0) <= std::numeric_limits<int>::max(),
                         "Qwen4 TP reduction has invalid storage.");
+        if (attentionDpRank >= 0 && threadTpOwner->dpVerifyWave && !qwen4SpReduceScatter) {
+            FastllmNcclAllReduceNoCustom(data.cudaData, data.cudaData, data.Count(0), data.dataType,
+                                         threadTpOwner->devices[threadTpRank]);
+            return;
+        }
         if (qwen4SpReduceScatter) {
             AssertInFastLLM(ThreadTpReduceScatterRows(data), "Qwen4 TP row reduce-scatter failed.");
             return;
@@ -1001,12 +1008,14 @@ namespace fastllm {
     bool Qwen4ExpModel::ThreadTpAllTrue(bool value) {
         if (threadTpRank < 0)
             return value;
-        auto &tp = *threadTpOwner;
-        tp.votes[threadTpRank] = value;
-        tp.Barrier();
-        const bool result =
-            std::all_of(tp.votes.begin(), tp.votes.end(), [](int vote) { return vote != 0; });
-        tp.Barrier();
+        return threadTpOwner->AllTrue(threadTpRank, value);
+    }
+
+    bool Qwen4ExpModel::ThreadTpState::AllTrue(int rank, bool value) {
+        votes[rank] = value;
+        Barrier();
+        const bool result = std::all_of(votes.begin(), votes.end(), [](int vote) { return vote != 0; });
+        Barrier();
         return result;
     }
 
@@ -1265,7 +1274,8 @@ namespace fastllm {
 #ifdef USE_CUDA
         ThreadTpState &tp = *threadTpState;
         if (tp.attentionDp2) {
-            AssertInFastLLM(!precomputedEmbedding && batch == 1, "Qwen4 DP2 currently supports text requests.");
+            if (precomputedEmbedding || batch != 1)
+                throw std::invalid_argument("Qwen4 DP2 single-request forward requires one text request");
             return ForwardDpRequests(inputIds, {const_cast<Data*>(&attentionMask)}, {const_cast<Data*>(&positionIds)},
                 {inputIds.dims.at(1)}, {&pastKeyValues}, {generationConfig}, lastTokens, logits);
         }
@@ -1315,7 +1325,7 @@ namespace fastllm {
             const bool reuseMtpGraphs = Qwen4MtpDraftsPerStep() > 0 &&
                 GetFastllmEnv().cudaGraph &&
                 !autoWarmupRunning.load() && maxBatch == 1 &&
-                !GetKVCacheInCPU() && !saveHistoryChat && !Qwen4PrefixCacheEnabled() &&
+                !GetKVCacheInCPU() && !saveHistoryChat && !PrefixCacheEnabled() &&
                 !hasMultimodalInput && generationConfig.IsSimpleGreedy() &&
                 generationConfig.input_token_length >= indexerBudget &&
                 std::all_of(tp.ranks.begin(), tp.ranks.end(),

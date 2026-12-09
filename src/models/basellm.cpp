@@ -3,6 +3,7 @@
 //
 
 #include "basellm.h"
+#include "parallel/model.h"
 #include "models/mimo_tool_grammar.h"
 #include "utils.h"
 #include "utils/cuda_cache_budget.h"
@@ -3517,14 +3518,20 @@ namespace fastllm {
         }
     }
 
+    const char *basellm::MultimodalRequestError() const {
+        if (kvMemConfig.enabled) return "KVMem currently supports text-only requests";
+        const auto *layout = dynamic_cast<const parallel::AttentionParallelModel *>(this);
+        return layout ? layout->AttentionParallelMediaError() : nullptr;
+    }
+
     int basellm::LaunchResponseTokens(const std::vector<int> &inputTokens,
                                       const fastllm::GenerationConfig &generationConfig,
                                       const std::map <std::string, std::vector <Data*> > &multimodalInput,
                                       const RequestMetadata &metadata) {
         if (metadata.sessionKey.size() > 512)
             throw std::invalid_argument("session key exceeds 512 bytes");
-        if (kvMemConfig.enabled && !multimodalInput.empty()) {
-            throw std::invalid_argument("KVMem currently supports text-only requests");
+        if (!multimodalInput.empty()) {
+            if (const char *error = MultimodalRequestError()) throw std::invalid_argument(error);
         }
         mainLoopLocker.lock();
         if (mainLoop == nullptr) {
