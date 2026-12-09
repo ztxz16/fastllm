@@ -1502,7 +1502,9 @@ namespace fastllm {
         if (tp.attentionDp2) {
             auto owner = tp.dpOwners.find(key);
             if (owner != tp.dpOwners.end()) {
-                tp.ranks[owner->second]->requestStates.erase(key);
+                auto &rank = *tp.ranks[owner->second];
+                rank.InvalidateServingBatchGraphs(key);
+                rank.requestStates.erase(key);
                 tp.dpOwners.erase(owner);
             }
             return;

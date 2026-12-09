@@ -579,7 +579,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     bool packedEmbedding = false;
 #ifdef USE_CUDA
     BatchGraph::DecodeEmbedding decodeEmbedding;
-    packedEmbedding = decodeEmbedding.Prepare(*this, frames);
+    const bool dpVerify = attentionDpRank >= 0 && dflash && frames.front()->work->verificationCapture;
+    packedEmbedding = !dpVerify && decodeEmbedding.Prepare(*this, frames);
     // Keep one contiguous CUDA residual from token lookup through graph staging.
     // Individual frames still own KV reservation, PLE history and prefix state.
     if (!packedEmbedding && frames.size() > 1 && executionMode == ExecutionMode::Gpu && GetCudaEmbedding() &&
@@ -634,7 +635,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         linearConvKernel == 4 && head_k_dim == 128 && head_v_dim == 128 &&
         !frames.empty() && frames.size() <= 65535 &&
         Qwen4CudaOnlyDeviceMap(deviceMap) &&
-        ((!independentDecode && decodeEmbedding.weight != nullptr && qwen4MtpDecodeEquivalentTarget &&
+        ((!independentDecode && (decodeEmbedding.weight != nullptr || dpVerify) && qwen4MtpDecodeEquivalentTarget &&
           uniformVerifyRows >= 2 && uniformVerifyRows <= 8) ||
          (independentDecode && uniformVerifyRows == 1));
     for (size_t i = 0; useIndirectVerifyGraph && i < frames.size(); ++i) {
@@ -1282,7 +1283,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
         HyperRead(residual,mlp,mlpInput,&mlpInjection,&attentionOutput,&injection,&next);
 #ifdef USE_CUDA
-        if (graph) graph->Route(*this, targetMoePlans[layer], *scratch);
+        if (graph && attentionDpRank < 0) graph->Route(*this, targetMoePlans[layer], *scratch);
 #endif
         };
 #ifdef USE_CUDA
@@ -1298,7 +1299,15 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         // One route and expert invocation for every request segment. Cache
         // admission, dynamic routing and NUMA small-batch dispatch see all rows.
 #ifdef USE_CUDA
-        if (graph && flatWholeGraph) {
+        if (graph && attentionDpRank >= 0) {
+            // EP rendezvous stays outside the device-local dense graphs. Its
+            // reduction swaps buffers; the residual graph needs a stable input.
+            Data reduced;
+            RunDpExperts(layer, &mlpInput, reduced);
+            AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(mlpOutput, reduced.dataType, reduced.dims, graph->device) &&
+                FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(mlpOutput.cudaData, reduced.cudaData, reduced.GetBytes()),
+                "Qwen4 DP graph could not publish expert output.");
+        } else if (graph && flatWholeGraph) {
             RunMoE(targetMoePlans[layer], mlpInput, mlpOutput);
         } else if (graph) graph->Experts(*this, layer*3+1, targetMoePlans[layer], *scratch,
             frames.front()->work->requestState->batchState->experts[layer]); else
@@ -1308,7 +1317,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         auto tail = [&] {
 #ifdef USE_CUDA
         if (graph) {
-            graph->Join(*scratch);
+            if (attentionDpRank < 0) graph->Join(*scratch);
             if (layer + 1 == pleLayer || (layer + 1 == endLayer && endLayer < block_cnt)) {
                 HyperCombine(next, mlpOutput, mlpInjection, scratch->residual);
                 return;
@@ -1433,7 +1442,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     if (graph) {
         const bool verifying = std::any_of(frames.begin(), frames.end(),
             [](const ForwardState *frame) { return frame->work->verificationCapture != nullptr; });
-        graph->Seal(verifying ? "verify" : "decode", rows, flatWholeGraph, splitFlatPle);
+        if (attentionDpRank < 0) graph->Seal(verifying ? "verify" : "decode", rows, flatWholeGraph, splitFlatPle);
     }
 #endif
     }
@@ -2220,6 +2229,8 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 verifyConfigs.push_back(r.config);
             }
             // 1. Append accepted target hidden features to DFlash KV in one batched GPU step.
+            std::optional<Qwen4DraftCaptureScope> dpDraftCapture;
+            if (attentionDpRank >= 0) dpDraftCapture.emplace();
             const int dflashDev = dflash->AppendBatch(*this, verifySessions, verifyCommitted);
             // 2. Launch ONE batched DFlash Draft CUDA graph asynchronously BEFORE CPU target
             //    commit prep so Draft runs on GPU while CPU submits FinishTargetVerification

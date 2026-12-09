@@ -9971,6 +9971,10 @@ namespace fastllm {
                 } else
 #endif
                 if (dflash) {
+#ifdef USE_CUDA
+                    std::optional<Qwen4DraftCaptureScope> dpDraftCapture;
+                    if (attentionDpRank >= 0) dpDraftCapture.emplace();
+#endif
                     const bool ready = prefill ? prefill->sampleOutput : (!this->isIntermediateChunkedPrefill &&
                         (generationConfig.input_token_length <= 0 ||
                          int(requestState->processedTokens.size()) >= generationConfig.input_token_length));

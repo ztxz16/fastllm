@@ -3,8 +3,9 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         const std::vector<ForwardState*> &frames, const std::vector<BatchedRequest*> &drafts,
         const std::vector<Data*> &hidden, int firstLayer, int endLayer, const Data *packedHidden,
         bool embedTokens, bool indirectVerify) {
-    // DP ranks rendezvous at each expert layer in the eager executor.
-    if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState || attentionDpRank >= 0 ||
+    const bool dpVerify = attentionDpRank >= 0 && dflash && drafts.empty() && !frames.empty() &&
+        std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; });
+    if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState || (attentionDpRank >= 0 && !dpVerify) ||
         (threadTpRank >= 0 && (!drafts.empty() || executionMode != ExecutionMode::Gpu)) ||
         kvMemConfig.enabled || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
     if (executionMode == ExecutionMode::Hybrid) {
