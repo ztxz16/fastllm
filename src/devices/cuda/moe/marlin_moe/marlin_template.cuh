@@ -245,8 +245,7 @@ template <const fastllm_marlin_moe_types::ScalarTypeId a_type_id,  // A ScalarTy
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
           const bool nvfp4_gate_up = false,  // independent gate/up global scales
-          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_mxfp4 = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false,
-          const bool fused_swiglu = false, const bool contiguous_in = false, const bool contiguous_out = false, const bool scatter_f32_out = false
+          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_mxfp4 = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false
           >
 __device__ __forceinline__ void MarlinBody(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -496,8 +495,6 @@ __device__ __forceinline__ void MarlinBody(
       reinterpret_cast<int*>(sh_rd_block_sorted_ids_int4);
   c_scalar_t2* sh_block_topk_weights =
       reinterpret_cast<c_scalar_t2*>(sh_block_topk_weights_int4);
-  float* sh_block_topk_weights_f32 =
-      reinterpret_cast<float*>(sh_block_topk_weights_int4);
 
   int32_t block_num_valid_tokens = 0;
   int32_t locks_off = 0;
@@ -590,15 +587,7 @@ __device__ __forceinline__ void MarlinBody(
       sh_rd_block_sorted_ids[threadIdx.x] = idx / top_k;
 
       if (mul_topk_weights) {
-        if constexpr (scatter_f32_out) {
-          float value = topk_weights_ptr[idx < prob_m_top_k ? idx : 0];
-          if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f &&
-                        s_type == fastllm_marlin_moe_types::kFE4M3fn)
-            value *= global_scale_f32;
-          sh_block_topk_weights_f32[threadIdx.x] = value;
-        } else {
-          sh_block_topk_weights[threadIdx.x] = route_weight(idx);
-        }
+        sh_block_topk_weights[threadIdx.x] = route_weight(idx);
       }
     }
 
@@ -840,23 +829,16 @@ __device__ __forceinline__ void MarlinBody(
       (threadIdx.x % 32) / (16 / (m_block_size_8 ? 2 : 1));
   a_sh_rd += 2 * ((threadIdx.x / 32) / tb_n_warps) * b_sh_wr_iters;
 
-  auto compute_b_gl_rd = [&]() {
-    if constexpr (fused_swiglu) {
-      constexpr int b_half_sh = b_sh_stride / 2;
-      const int b_col = threadIdx.x % b_sh_stride;
-      const int b_row = threadIdx.x / b_sh_stride;
-      const int col_off = (b_col < b_half_sh)
-          ? (b_half_sh * slice_col + b_col)
-          : ((b_gl_stride >> 1) + b_half_sh * slice_col + (b_col - b_half_sh));
-      return B_expert_off + b_gl_stride * b_row + col_off + b_gl_rd_delta_o * slice_row;
-    } else {
-      int r = (threads <= b_sh_stride)
-          ? threadIdx.x
-          : (b_gl_stride * (threadIdx.x / b_sh_stride) + (threadIdx.x % b_sh_stride));
-      return r + B_expert_off + b_sh_stride * slice_col + b_gl_rd_delta_o * slice_row;
-    }
-  };
-  int b_gl_rd = compute_b_gl_rd();
+  int b_gl_rd;
+  if (threads <= b_sh_stride) {
+    b_gl_rd = threadIdx.x;
+  } else {
+    b_gl_rd =
+        b_gl_stride * (threadIdx.x / b_sh_stride) + (threadIdx.x % b_sh_stride);
+  }
+
+  b_gl_rd += B_expert_off + b_sh_stride * slice_col;
+  b_gl_rd += b_gl_rd_delta_o * slice_row;
   auto b_sh_rd = threadIdx.x * b_thread_vecs;
   b_sh_rd += b_sh_rd / b_sh_stride * (b_sh_stride * (b_sh_wr_iters - 1));
 
@@ -875,19 +857,9 @@ __device__ __forceinline__ void MarlinBody(
       s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) +
                 s_sh_stride * slice_col + threadIdx.x;
     } else {
-      if constexpr (fused_swiglu) {
-        constexpr int s_half_sh = s_sh_stride / 2;
-        const int s_col = threadIdx.x % s_sh_stride;
-        const int col_off = (s_col < s_half_sh)
-            ? (s_half_sh * slice_col + s_col)
-            : ((s_gl_stride >> 1) + s_half_sh * slice_col + (s_col - s_half_sh));
-        s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
-                                 threadIdx.x / s_sh_stride) + col_off;
-      } else {
-        s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
-                                 threadIdx.x / s_sh_stride) +
-                  s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
-      }
+      s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
+                               threadIdx.x / s_sh_stride) +
+                s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
     }
   }
   auto s_sh_wr = threadIdx.x;
@@ -1095,11 +1067,8 @@ __device__ __forceinline__ void MarlinBody(
         for (int i = 0; i < a_sh_wr_iters; i++) {
           int row = a_gl_rd_delta_i / a_gl_stride * i + a_gl_rd_row;
           int64_t sorted_row = 0;
-          if constexpr (contiguous_in) {
-            sorted_row = int64_t(block_id) * moe_block_size + row;
-          } else if (!m_block_size_8 || row < 8) {
+          if (!m_block_size_8 || row < 8)
             sorted_row = sh_rd_block_sorted_ids[row];
-          }
           int64_t true_idx =
               sorted_row * a_gl_stride + a_gl_rd_col + a_gl_rd_delta_o * a_off;
           cp_async4_pred(&sh_a_stage[a_sh_wr_trans[i]], &A[true_idx],
@@ -2016,100 +1985,42 @@ __device__ __forceinline__ void MarlinBody(
     }
     __syncthreads();
 
-  if constexpr (fused_swiglu && std::is_same_v<c_scalar_t, half>) {
-    constexpr int out_cols = thread_n_blocks;
-    constexpr int rows_per_iter = threads / out_cols;
-    const int out_stride = prob_n / 16;
-    const int col_local = threadIdx.x % out_cols;
-    const int row0 = threadIdx.x / out_cols;
-  #pragma unroll
-    for (int i = 0; i < div_ceil(16 * thread_m_blocks, rows_per_iter); i++) {
-      const int row = row0 + i * rows_per_iter;
-      if (row < block_num_valid_tokens) {
-        const int64_t out_row = contiguous_out
-            ? (int64_t(block_id) * moe_block_size + row)
-            : int64_t(sh_block_sorted_ids[row]);
-        const int sh_off = row * c_sh_stride + col_local;
-        int4 gv = sh_red[sh_off];
-        int4 uv = sh_red[sh_off + out_cols];
-        const half2 *gh = reinterpret_cast<const half2*>(&gv);
-        const half2 *uh = reinterpret_cast<const half2*>(&uv);
-        int4 ov;
-        half2 *oh = reinterpret_cast<half2*>(&ov);
-  #pragma unroll
-        for (int a = 0; a < 4; a++) {
-          float2 gf = __half22float2(gh[a]);
-          float2 uf = __half22float2(uh[a]);
-          float r0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
-          float r1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
-          oh[a] = __floats2half2_rn(r0, r1);
-        }
-        C[out_row * out_stride + slice_col * out_cols + col_local] = ov;
-      }
-    }
-  } else {
   #pragma unroll
     for (int i = 0;
          i < div_ceil(16 * thread_m_blocks, threads / (2 * thread_n_blocks));
          i++) {
       int row = c_gl_wr / c_gl_stride;
       if (row < block_num_valid_tokens) {
-        if constexpr (scatter_f32_out && std::is_same_v<c_scalar_t, half>) {
-          const int64_t token_id = sh_rd_block_sorted_ids[row];
-          const int col_vec = c_gl_wr % c_gl_stride;
-          const float tw = sh_block_topk_weights_f32[row];
-          float *dst = reinterpret_cast<float*>(C) + token_id * int64_t(prob_n) + col_vec * 8;
-          const half2 *sh_h2 = reinterpret_cast<const half2*>(&sh_red[c_sh_rd]);
-          float2 v0 = __half22float2(sh_h2[0]);
-          float2 v1 = __half22float2(sh_h2[1]);
-          float2 v2 = __half22float2(sh_h2[2]);
-          float2 v3 = __half22float2(sh_h2[3]);
-          float a0 = v0.x * tw, a1 = v0.y * tw, a2 = v1.x * tw, a3 = v1.y * tw;
-          float a4 = v2.x * tw, a5 = v2.y * tw, a6 = v3.x * tw, a7 = v3.y * tw;
-  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-          asm volatile("red.global.add.v4.f32 [%0], {%1,%2,%3,%4};"
-                       : : "l"(dst), "f"(a0), "f"(a1), "f"(a2), "f"(a3) : "memory");
-          asm volatile("red.global.add.v4.f32 [%0], {%1,%2,%3,%4};"
-                       : : "l"(dst + 4), "f"(a4), "f"(a5), "f"(a6), "f"(a7) : "memory");
-  #else
-          atomicAdd(dst + 0, a0); atomicAdd(dst + 1, a1);
-          atomicAdd(dst + 2, a2); atomicAdd(dst + 3, a3);
-          atomicAdd(dst + 4, a4); atomicAdd(dst + 5, a5);
-          atomicAdd(dst + 6, a6); atomicAdd(dst + 7, a7);
-  #endif
-        } else {
-          int64_t sorted_row = sh_block_sorted_ids[row];
-          int64_t true_idx = sorted_row * c_gl_stride + c_gl_wr % c_gl_stride;
-          c_scalar_t2 topk_weight_score;
-          if (mul_topk_weights) topk_weight_score = sh_block_topk_weights[row];
-          if (use_atomic_add && slice_count > 1 || mul_topk_weights) {
-            c_scalar_t2* C_half2 = reinterpret_cast<c_scalar_t2*>(&C[true_idx]);
-            c_scalar_t2* sh_red_half2 =
-                reinterpret_cast<c_scalar_t2*>(&sh_red[c_sh_rd]);
-            if (mul_topk_weights) {
+        int64_t sorted_row = sh_block_sorted_ids[row];
+        int64_t true_idx = sorted_row * c_gl_stride + c_gl_wr % c_gl_stride;
+        c_scalar_t2 topk_weight_score;
+        if (mul_topk_weights) topk_weight_score = sh_block_topk_weights[row];
+        if (use_atomic_add && slice_count > 1 || mul_topk_weights) {
+          c_scalar_t2* C_half2 = reinterpret_cast<c_scalar_t2*>(&C[true_idx]);
+          c_scalar_t2* sh_red_half2 =
+              reinterpret_cast<c_scalar_t2*>(&sh_red[c_sh_rd]);
+          if (mul_topk_weights) {
   #pragma unroll
-              for (int a = 0; a < 4; a++) {
-                sh_red_half2[a] = __hmul2(sh_red_half2[a], topk_weight_score);
-              }
+            for (int a = 0; a < 4; a++) {
+              sh_red_half2[a] = __hmul2(sh_red_half2[a], topk_weight_score);
             }
+          }
 
-            if (use_atomic_add && slice_count > 1) {
+          if (use_atomic_add && slice_count > 1) {
   #pragma unroll
-              for (int a = 0; a < 4; a++) {
-                atomicAdd(&C_half2[a], sh_red_half2[a]);
-              }
-            } else {
-              C[true_idx] = *reinterpret_cast<int4*>(sh_red_half2);
+            for (int a = 0; a < 4; a++) {
+              atomicAdd(&C_half2[a], sh_red_half2[a]);
             }
           } else {
-            C[true_idx] = sh_red[c_sh_rd];
+            C[true_idx] = *reinterpret_cast<int4*>(sh_red_half2);
           }
+        } else {
+          C[true_idx] = sh_red[c_sh_rd];
         }
         c_gl_wr += c_gl_wr_delta;
         c_sh_rd += c_sh_rd_delta;
       }
     }
-  }
     __syncthreads();
   };
 
@@ -2416,7 +2327,9 @@ __device__ __forceinline__ void MarlinBody(
       if (slice_iters) {
         a_gl_rd_col =
             a_gl_rd_delta_o * slice_row + threadIdx.x % a_gl_rd_delta_o;
-        b_gl_rd = compute_b_gl_rd();
+        b_gl_rd = B_expert_off + b_gl_stride * (threadIdx.x / b_sh_stride) +
+                  (threadIdx.x % b_sh_stride);
+        b_gl_rd += b_sh_stride * slice_col + b_gl_rd_delta_o * slice_row;
 
         bias_gl_rd = (thread_n_blocks * 16 / 8) * slice_col + threadIdx.x;
         // Update slice k/n for scales loading
@@ -2437,21 +2350,10 @@ __device__ __forceinline__ void MarlinBody(
                 zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) +
                 zp_sh_stride * slice_col + threadIdx.x;
           } else {
-            if constexpr (fused_swiglu) {
-              constexpr int s_half_sh = s_sh_stride / 2;
-              const int s_col = threadIdx.x % s_sh_stride;
-              const int col_off = (s_col < s_half_sh)
-                  ? (s_half_sh * slice_col + s_col)
-                  : ((s_gl_stride >> 1) + s_half_sh * slice_col + (s_col - s_half_sh));
-              s_gl_rd =
-                  s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
-                                 threadIdx.x / s_sh_stride) + col_off;
-            } else {
-              s_gl_rd =
-                  s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
-                                 threadIdx.x / s_sh_stride) +
-                  s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
-            }
+            s_gl_rd =
+                s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
+                               threadIdx.x / s_sh_stride) +
+                s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
             zp_gl_rd =
                 zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
                                 threadIdx.x / zp_sh_stride) +
@@ -2471,8 +2373,7 @@ template <fastllm_marlin_moe_types::ScalarTypeId a_type_id, fastllm_marlin_moe_t
           fastllm_marlin_moe_types::ScalarTypeId c_type_id, fastllm_marlin_moe_types::ScalarTypeId s_type_id,
           int threads, int thread_m_blocks, int thread_n_blocks, int thread_k_blocks,
           bool m_block_size_8, int stages, int group_blocks, bool is_zp_float, bool nvfp4_gate_up = false,
-          bool full_k = false, bool fold_mxfp4_bias = false, bool indexed_mxfp4 = false, bool pdl = false, int verify_n = 0,
-          bool fused_swiglu = false, bool contiguous_in = false, bool contiguous_out = false, bool scatter_f32_out = false>
+          bool full_k = false, bool fold_mxfp4_bias = false, bool indexed_mxfp4 = false, bool pdl = false, int verify_n = 0>
 __global__ void Marlin(
     const int4 *A, const int4 *B, int4 *C, int4 *C_tmp,
     const int4 *bias, const float *a_scales, const int4 *scales, const float *global_scale,
@@ -2482,8 +2383,7 @@ __global__ void Marlin(
   if constexpr (pdl) fastllm::cuda_launch::DependencyStart();
   MarlinBody<a_type_id, b_type_id, c_type_id, s_type_id, threads, thread_m_blocks,
              thread_n_blocks, thread_k_blocks, m_block_size_8, stages, group_blocks,
-             is_zp_float, nvfp4_gate_up, full_k, fold_mxfp4_bias, indexed_mxfp4, verify_n,
-             false, false, false, fused_swiglu, contiguous_in, contiguous_out, scatter_f32_out>(
+             is_zp_float, nvfp4_gate_up, full_k, fold_mxfp4_bias, indexed_mxfp4, verify_n>(
       A, B, C, C_tmp, bias, a_scales, scales, global_scale, zp, g_idx, sorted, experts,
       padded, weights, top_k, multiply, groups, m, n, k, locks, has_bias, atomic,
       fp32_reduce, blockIdx.x, gridDim.x);
