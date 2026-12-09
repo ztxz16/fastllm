@@ -623,6 +623,122 @@ __global__ void ScoresMultiRow(Batch batch, Geometry g, const half * __restrict_
     }
 }
 
+// SM80+ TF32 Tensor Core multi-row QSA indexer scoring (indexDim=128, indexHeads=4, <=8 rows/req).
+// Losslessly converts FP16 queries and rounds FP32 compressed keys to TF32 (preserving full FP32 exponent
+// range and FP32 accumulation), applying exact per-token causal mask and paged/non-paged block mapping.
+template<class Batch = Requests, int WARPS = 4>
+__global__ __launch_bounds__(WARPS * 32, 4)
+void ScoresMultiRowMmaTf32(Batch batch, Geometry g, const half * __restrict__ query) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(CUDA_NO_TENSOR_CORE)
+    constexpr int THREADS = WARPS * 32;
+    constexpr int BLOCKS_PER_CTA = WARPS * 8;
+    const Request &r = batch.items[blockIdx.y];
+    const int validRows = r.valid ? min(r.rows, max(0, *r.valid)) : r.rows;
+    if (validRows <= 0 || validRows > 8) return;
+    const int baseLen = r.meta[0];
+    const int maxBlocks = min((baseLen + validRows) / g.ratio, r.capacity);
+    const int budgetBlocks = g.budget / g.ratio;
+    const int ctaBlkBase = blockIdx.x * BLOCKS_PER_CTA;
+    if (maxBlocks <= budgetBlocks || ctaBlkBase >= maxBlocks) return;
+
+    __shared__ __align__(16) uint4 sQ[32][16]; // 8 KB: up to 8 tokens x 4 heads x 128 half
+    const uint4 *qSrc = reinterpret_cast<const uint4 *>(query + uint64_t(r.start) * 4 * 128);
+    const int totalU4 = validRows * 4 * 16;
+    for (int i = threadIdx.x; i < 512; i += THREADS) {
+        reinterpret_cast<uint4 *>(sQ)[i] = (i < totalU4) ? __ldg(qSrc + i) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int group = lane >> 2; // 0..7
+    const int tid4 = lane & 3;   // 0..3
+    const int blkBase = ctaBlkBase + warp * 8;
+    if (blkBase >= maxBlocks) return;
+
+    const int myBlk = min(blkBase + group, maxBlocks - 1);
+    const float *bp = r.blocks + uint64_t(r.indexPages.Row(myBlk)) * 128;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(r.blocks) & 15u) == 0u;
+
+    auto toTf32 = [](float x) -> uint32_t {
+        uint32_t out;
+        asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(out) : "f"(x));
+        return out;
+    };
+    auto mmaTf32 = [](float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    };
+
+    float acc0[4]{}, acc1[4]{};
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int kOff4 = c * 8 + tid4 * 2;
+        float4 f0, f1;
+        if (aligned16) {
+            const float4 *bv = reinterpret_cast<const float4 *>(bp);
+            f0 = __ldg(bv + kOff4 + 0);
+            f1 = __ldg(bv + kOff4 + 1);
+        } else {
+            const int o0 = kOff4 * 4, o1 = (kOff4 + 1) * 4;
+            f0 = make_float4(bp[o0], bp[o0 + 1], bp[o0 + 2], bp[o0 + 3]);
+            f1 = make_float4(bp[o1], bp[o1 + 1], bp[o1 + 2], bp[o1 + 3]);
+        }
+        // Split each FP32 key into kHi + kLo in TF32 (21-bit combined mantissa; FP16 query is lossless in TF32).
+        auto splitLo = [&](float f, uint32_t hi) -> uint32_t {
+            const float rem = ((hi & 0x7f800000u) == 0x7f800000u) ? 0.0f : (f - __uint_as_float(hi));
+            return toTf32(rem);
+        };
+        const uint32_t b0Hi[4] = {toTf32(f0.x), toTf32(f0.z), toTf32(f1.x), toTf32(f1.z)};
+        const uint32_t b1Hi[4] = {toTf32(f0.y), toTf32(f0.w), toTf32(f1.y), toTf32(f1.w)};
+        const uint32_t b0Lo[4] = {splitLo(f0.x, b0Hi[0]), splitLo(f0.z, b0Hi[1]),
+                                  splitLo(f1.x, b0Hi[2]), splitLo(f1.z, b0Hi[3])};
+        const uint32_t b1Lo[4] = {splitLo(f0.y, b1Hi[0]), splitLo(f0.w, b1Hi[1]),
+                                  splitLo(f1.y, b1Hi[2]), splitLo(f1.w, b1Hi[3])};
+        const int u4Off = c * 4 + tid4;
+        auto doTile = [&](float (&acc)[4], int rBase) {
+            const uint4 q0 = sQ[rBase + group][u4Off];
+            const uint4 q1 = sQ[rBase + group + 8][u4Off];
+            const uint32_t q0w[4] = {q0.x, q0.y, q0.z, q0.w};
+            const uint32_t q1w[4] = {q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 a0f = __half22float2(*reinterpret_cast<const half2 *>(&q0w[p]));
+                const float2 a1f = __half22float2(*reinterpret_cast<const half2 *>(&q1w[p]));
+                const uint32_t a[4] = {__float_as_uint(a0f.x), __float_as_uint(a1f.x),
+                                       __float_as_uint(a0f.y), __float_as_uint(a1f.y)};
+                mmaTf32(acc, a, b0Hi[p], b1Hi[p]);
+                mmaTf32(acc, a, b0Lo[p], b1Lo[p]);
+            }
+        };
+        doTile(acc0, 0);
+        if (validRows > 4) doTile(acc1, 16);
+    }
+
+    const float invS = rsqrtf(128.0f);
+    auto reduceEmit = [&](float (&acc)[4], int tokBase) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = fmaxf(acc[j], 0.0f);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            const int tok = tokBase + (group >> 2) + (j >= 2 ? 2 : 0);
+            const int blk = blkBase + tid4 * 2 + (j & 1);
+            if ((group & 3) == 0 && tok < validRows) {
+                const int blocksT = (baseLen + tok + 1) / g.ratio;
+                if (blocksT > budgetBlocks && blk < blocksT && blk < r.capacity) {
+                    r.scores[uint64_t(tok) * r.capacity + blk] = v * invS;
+                }
+            }
+        }
+    };
+    reduceEmit(acc0, 0);
+    if (validRows > 4) reduceEmit(acc1, 4);
+#endif
+}
+
 template<class Batch>
 __device__ __forceinline__ void WriteSelectedIndices(const Batch &batch, Geometry g, const Request &r,
         int row, int length, const int32_t *blocks, int32_t *indices, const int32_t *pagedBatchMeta) {
@@ -1114,10 +1230,359 @@ __global__ __launch_bounds__(THREADS, 2) void SelectExpandZeroSort(
 #endif
 }
 
+// SM80+ single-chunk 1-pass exponent-anchored replicated-histogram TopK + coalesced expand
+// (ratio=4, selected<=512, complete <= 256*ITEMS).
+// A coarse histogram finds the cutoff bin. Rank small boundary bins directly and
+// use exact radix selection for larger bins. Ties prefer the lowest block index.
+template<class Batch, int ITEMS = 10>
+__global__ __launch_bounds__(256, 3) void SelectExpandFast1Pass(
+        Batch batch, Geometry g, int32_t * __restrict__ indices, int32_t * __restrict__ pagedBatchMeta, int firstRow) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int THREADS = 256;
+    constexpr int WARPS = THREADS / 32; // 8
+    constexpr int COPIES = 4;
+
+    const int row = firstRow + blockIdx.x;
+    const Request &r = batch.Find(row);
+    const int token = row - r.start;
+    const int selected = g.budget / g.ratio;
+    const int width = g.budget + g.ratio - 1;
+    const int length = r.valid && token >= *r.valid ? 0 : r.meta[0] + token + 1;
+    const int complete = min(length / g.ratio, r.capacity);
+    int32_t *blocks = r.selected + uint64_t(token) * selected;
+    const int tid = threadIdx.x;
+
+    if (complete <= selected) {
+        for (int i = tid; i < selected; i += THREADS) blocks[i] = i < complete ? i : -1;
+        if (!g.pagedDecode) {
+            for (int i = tid; i < width; i += THREADS)
+                indices[uint64_t(row) * width + i] = i < length ? i : -1;
+            return;
+        }
+        __syncthreads();
+        WriteSelectedIndices(batch, g, r, row, length, blocks, indices, pagedBatchMeta);
+        return;
+    }
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int copy = warp & (COPIES - 1);
+    const float *inRow = r.scores + uint64_t(token) * r.capacity;
+    const int perT = (complete + 255) >> 8; // <= ITEMS
+    const int base = tid * perT;
+    const int myCnt = max(0, min(perT, complete - base));
+
+    __shared__ __align__(8) uint32_t hist[COPIES][256]; // 4 KB (reused for bKeys[256] and sBlocks[512])
+    __shared__ uint32_t warpBuf[WARPS];
+    __shared__ uint32_t warpPos[WARPS];
+    __shared__ uint32_t warpZero[WARPS];
+    __shared__ uint32_t shMax, shPosCnt, shZeroCnt;
+    __shared__ uint32_t shCutoff, shRem, shBoundary, shBCnt;
+    __shared__ uint32_t shSubBin, shSubExcl;
+    __shared__ uint64_t shPivotKey;
+
+#pragma unroll
+    for (int i = 0; i < COPIES; ++i) hist[i][tid] = 0u;
+
+    uint32_t keys[ITEMS];
+    uint32_t localMax = 0u;
+    uint32_t localPos = 0u;
+    uint32_t localZero = 0u;
+
+#pragma unroll
+    for (int j = 0; j < ITEMS; ++j) {
+        if (j < myCnt) {
+            const uint32_t k = Qwen4QSAOrderedFloatBits(__ldg(inRow + base + j));
+            keys[j] = k;
+            localMax = max(localMax, k);
+            if (k > 0x80000000u) ++localPos;
+            else if (k == 0x80000000u) ++localZero;
+        } else {
+            keys[j] = 0u;
+        }
+    }
+
+    localMax = __reduce_max_sync(0xffffffffu, localMax);
+    localPos = __reduce_add_sync(0xffffffffu, localPos);
+    localZero = __reduce_add_sync(0xffffffffu, localZero);
+    if (lane == 0) {
+        warpBuf[warp] = localMax;
+        warpPos[warp] = localPos;
+        warpZero[warp] = localZero;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const uint32_t m = __reduce_max_sync(0xffffffffu, tid < WARPS ? warpBuf[tid] : 0u);
+        const uint32_t pCnt = __reduce_add_sync(0xffffffffu, tid < WARPS ? warpPos[tid] : 0u);
+        const uint32_t zCnt = __reduce_add_sync(0xffffffffu, tid < WARPS ? warpZero[tid] : 0u);
+        if (tid == 0) {
+            shMax = m;
+            shPosCnt = pCnt;
+            shZeroCnt = zCnt;
+            shBCnt = 0u;
+        }
+    }
+    __syncthreads();
+
+    auto scan256Desc = [&](uint32_t &outExcl, uint32_t &outCnt) {
+        const uint32_t myBin = 255u - uint32_t(tid);
+        const uint32_t cnt = hist[0][myBin] + hist[1][myBin] + hist[2][myBin] + hist[3][myBin];
+        uint32_t wScan = cnt;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const uint32_t t = __shfl_up_sync(0xffffffffu, wScan, o);
+            if (lane >= o) wScan += t;
+        }
+        if (lane == 31) warpBuf[warp] = wScan;
+        __syncthreads();
+        if (tid < WARPS) {
+            uint32_t ws = warpBuf[tid];
+#pragma unroll
+            for (int o = 1; o < WARPS; o <<= 1) {
+                const uint32_t t = __shfl_up_sync(0xffu, ws, o);
+                if (tid >= o) ws += t;
+            }
+            warpBuf[tid] = ws;
+        }
+        __syncthreads();
+        outCnt = cnt;
+        outExcl = (wScan - cnt) + (warp > 0 ? warpBuf[warp - 1] : 0u);
+    };
+
+    const uint32_t posCnt = shPosCnt;
+    const uint32_t zeroCnt = shZeroCnt;
+    const uint32_t maxKey = shMax;
+    const uint32_t baseKey = (maxKey > (0x80000000u + (4u << 23))) ? (maxKey - (4u << 23)) : 0x80000000u;
+    auto posBinOf = [baseKey](uint32_t k) -> uint32_t {
+        return (k <= baseKey) ? 0u : min(255u, (k - baseKey) >> 17);
+    };
+
+    bool usePivot32 = false;
+    bool takeAllCutoff = false;
+    uint32_t cutoff = 0u;
+    uint64_t pivotKey64 = 0ull;
+    uint32_t pivot32 = 0u;
+    uint32_t tiesNeeded = 0u;
+
+    bool radix = false;
+    uint32_t radixRank = uint32_t(selected);
+    if (posCnt <= uint32_t(selected) && posCnt + zeroCnt >= uint32_t(selected)) {
+        usePivot32 = true;
+        pivot32 = 0x80000000u;
+        tiesNeeded = uint32_t(selected) - posCnt;
+
+    } else if (posCnt > uint32_t(selected)) {
+        uint32_t localBin0 = 0u;
+#pragma unroll
+        for (int j = 0; j < ITEMS; ++j) {
+            if (j < myCnt) {
+                const uint32_t k = keys[j];
+                if (k > 0x80000000u) {
+                    const uint32_t b = posBinOf(k);
+                    if (b == 0u) ++localBin0;
+                    else atomicAdd(&hist[copy][b], 1u);
+                }
+            }
+        }
+        localBin0 = __reduce_add_sync(0xffffffffu, localBin0);
+        if (lane == 0 && localBin0) atomicAdd(&hist[copy][0], localBin0);
+        __syncthreads();
+
+        uint32_t excl = 0u, cnt = 0u;
+        scan256Desc(excl, cnt);
+        if (excl < uint32_t(selected) && excl + cnt >= uint32_t(selected)) {
+            shCutoff = 255u - uint32_t(tid);
+            shRem = uint32_t(selected) - excl;
+            shBoundary = cnt;
+        }
+        __syncthreads();
+
+        cutoff = shCutoff;
+        const uint32_t rem = shRem;
+        const uint32_t boundary = shBoundary;
+        takeAllCutoff = (rem == boundary);
+
+        if (!takeAllCutoff && boundary <= 256u) {
+            uint64_t *bKeys = reinterpret_cast<uint64_t *>(&hist[0][0]);
+#pragma unroll
+            for (int j = 0; j < ITEMS; ++j) {
+                if (j < myCnt) {
+                    const uint32_t k = keys[j];
+                    if (k > 0x80000000u && posBinOf(k) == cutoff) {
+                        const uint32_t pos = atomicAdd(&shBCnt, 1u);
+                        bKeys[pos] = (uint64_t(k) << 32) | uint64_t(0xffffffffu - uint32_t(base + j));
+                    }
+                }
+            }
+            __syncthreads();
+            if (uint32_t(tid) < boundary) {
+                const uint64_t my = bKeys[tid];
+                uint32_t better = 0u;
+                for (uint32_t p = 0; p < boundary; ++p) better += uint32_t(bKeys[p] > my);
+                if (better == rem - 1u) shPivotKey = my;
+            }
+            __syncthreads();
+            pivotKey64 = shPivotKey;
+        } else if (!takeAllCutoff) {
+            radix = true;
+            radixRank = rem;
+        }
+    } else {
+        radix = true;
+    }
+
+    if (radix) {
+        usePivot32 = true;
+        uint32_t prefix = 0u;
+        uint32_t curRem = radixRank;
+        const bool restrictBin = posCnt > uint32_t(selected);
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 24 - pass * 8;
+            const uint32_t pmask = (pass == 0) ? 0u : (~0u << (32 - pass * 8));
+#pragma unroll
+            for (int i = 0; i < COPIES; ++i) hist[i][tid] = 0u;
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < ITEMS; ++j) {
+                if (j < myCnt) {
+                    const uint32_t k = keys[j];
+                    if ((k & pmask) == prefix &&
+                        (!restrictBin || (k > 0x80000000u && posBinOf(k) == cutoff))) {
+                        atomicAdd(&hist[copy][(k >> shift) & 255u], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+            uint32_t exclSub = 0u, cntSub = 0u;
+            scan256Desc(exclSub, cntSub);
+            if (exclSub < curRem && exclSub + cntSub >= curRem) {
+                shSubBin = 255u - uint32_t(tid);
+                shSubExcl = exclSub;
+            }
+            __syncthreads();
+            prefix |= (shSubBin << shift);
+            curRem -= shSubExcl;
+        }
+        pivot32 = prefix;
+        tiesNeeded = curRem;
+    }
+
+    uint32_t hiMask = 0u, eqMask = 0u;
+    if (!usePivot32) {
+#pragma unroll
+        for (int j = 0; j < ITEMS; ++j) {
+            if (j < myCnt) {
+                const uint32_t k = keys[j];
+                if (k > 0x80000000u) {
+                    const uint32_t b = posBinOf(k);
+                    bool take = (b > cutoff);
+                    if (b == cutoff) {
+                        if (takeAllCutoff) take = true;
+                        else {
+                            const uint64_t k64 = (uint64_t(k) << 32) | uint64_t(0xffffffffu - uint32_t(base + j));
+                            take = (k64 >= pivotKey64);
+                        }
+                    }
+                    if (take) hiMask |= (1u << j);
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < ITEMS; ++j) {
+            if (j < myCnt) {
+                const uint32_t k = keys[j];
+                if (k > pivot32) hiMask |= (1u << j);
+                else if (k == pivot32) eqMask |= (1u << j);
+            }
+        }
+    }
+
+    const uint32_t packed = (__popc(hiMask) << 16) | __popc(eqMask);
+    uint32_t wScan = packed;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t t = __shfl_up_sync(0xffffffffu, wScan, off);
+        if (lane >= off) wScan += t;
+    }
+    if (lane == 31) warpBuf[warp] = wScan;
+    __syncthreads();
+    if (tid < WARPS) {
+        uint32_t ws = warpBuf[tid];
+#pragma unroll
+        for (int off = 1; off < WARPS; off <<= 1) {
+            const uint32_t t = __shfl_up_sync(0xffu, ws, off);
+            if (tid >= off) ws += t;
+        }
+        warpBuf[tid] = ws;
+    }
+    __syncthreads();
+
+    int32_t *sBlocks = reinterpret_cast<int32_t *>(&hist[0][0]); // 2 KB inside 4 KB hist
+    const uint32_t excl = (wScan - packed) + (warp > 0 ? warpBuf[warp - 1] : 0u);
+    uint32_t curHi = excl >> 16;
+    uint32_t curEq = excl & 0xffffu;
+#pragma unroll
+    for (int j = 0; j < ITEMS; ++j) {
+        int32_t emitPos = -1;
+        if (hiMask & (1u << j)) {
+            emitPos = (int32_t)(curHi + min(curEq, tiesNeeded));
+            ++curHi;
+        } else if (eqMask & (1u << j)) {
+            if (curEq < tiesNeeded) emitPos = (int32_t)(curHi + curEq);
+            ++curEq;
+        }
+        if (emitPos >= 0) {
+            const int32_t bIdx = base + j;
+            sBlocks[emitPos] = bIdx;
+            blocks[emitPos] = bIdx;
+        }
+    }
+    __syncthreads();
+
+    const int tail = length & 3;
+    if (g.pagedDecode) {
+        uint64_t pagedBase = uint64_t(row) * (selected + 1);
+        if (pagedBatchMeta && batch.count > 1) {
+            const int *qptr = pagedBatchMeta + size_t(batch.first) * FastllmQwen4PagedDecodeMeta::batchStride;
+            pagedBase = uint64_t(batch.first) * (selected + 1) + qptr[batch.count + 1 + row - batch.first];
+        }
+        for (int i = tid; i < selected; i += THREADS) {
+            const int tok = sBlocks[i] * 4;
+            const int physical = r.address.keyPages[tok / r.address.pageLen];
+            indices[pagedBase + i] = physical * (r.address.pageLen / 4) + (tok % r.address.pageLen) / 4;
+        }
+        if (tid == 0 && tail > 0) {
+            const int tok = complete * 4;
+            const int physical = r.address.keyPages[tok / r.address.pageLen];
+            indices[pagedBase + selected] = physical * (r.address.pageLen / 4) + (tok % r.address.pageLen) / 4;
+        }
+    } else {
+        int32_t *idxOut = indices + uint64_t(row) * width;
+        const int totalIdx = selected * 4;
+        for (int i = tid; i < totalIdx; i += THREADS) {
+            idxOut[i] = sBlocks[i >> 2] * 4 + (i & 3);
+        }
+        if (tid < 3) {
+            idxOut[totalIdx + tid] = (tid < tail) ? (complete * 4 + tid) : -1;
+        }
+    }
+#endif
+}
+
 template<class Batch>
 static void LaunchSelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t *meta,
                                int first, int count, int capacity) {
     if (g.ratio == 4 && g.budget / g.ratio <= 512) {
+        if (capacity <= 2560 && Qwen4HasKernelImage<SelectExpandFast1Pass<Batch, 10>, 80>()) {
+            SelectExpandFast1Pass<Batch, 10><<<count, 256, 0, cudaStreamPerThread>>>(batch, g, indices, meta, first);
+            return;
+        }
+        if (capacity <= 4096 && Qwen4HasKernelImage<SelectExpandFast1Pass<Batch, 16>, 80>()) {
+            SelectExpandFast1Pass<Batch, 16><<<count, 256, 0, cudaStreamPerThread>>>(batch, g, indices, meta, first);
+            return;
+        }
         if (capacity <= 4096 && Qwen4HasKernelImage<SelectExpandZeroSort<Batch, 512, 1>, 70>()) {
             SelectExpandZeroSort<Batch, 512, 1><<<count, 512, 0, cudaStreamPerThread>>>(batch, g, indices, meta, first);
             return;
@@ -1721,6 +2186,15 @@ static void PrepareQsaRequests(const std::vector<Batch> &batches,
                 if (i == 0 && count == n && p.count > 0 && gridX > 0 && gridX <= 65535 &&
                     g.indexDim == 128 && g.indexHeads > 0 && g.indexHeads <= 8 &&
                     maxRequestRows >= 2 && maxRequestRows <= 8) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+                    if (g.indexHeads == 4 &&
+                        ((uintptr_t(indexQuery.cudaData) & 15u) == 0u) &&
+                        Qwen4HasKernelImage<ScoresMultiRowMmaTf32<Batch, 4>, 80>()) {
+                        const int gridMma = (capacity + 31) / 32;
+                        ScoresMultiRowMmaTf32<Batch, 4><<<dim3(gridMma, p.count), 128, 0, cudaStreamPerThread>>>(
+                            p, g, (const half*)indexQuery.cudaData);
+                    } else
+#endif
                     if (g.indexHeads <= 4) {
                         ScoresMultiRow<4, Batch><<<dim3(gridX, p.count), 128, 0, cudaStreamPerThread>>>(
                             p, g, (const half*)indexQuery.cudaData);

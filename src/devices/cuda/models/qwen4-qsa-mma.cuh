@@ -267,6 +267,9 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         }
     }
     __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
 
     const int totalFloat4 = activeHeads * (D / 4);
     for (int idx = tid; idx < totalFloat4; idx += 128) {
@@ -275,9 +278,6 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         float *dst = partialO + ((uint64_t(row) * g.heads + gh) * splits + chunk) * D;
         reinterpret_cast<float4*>(dst)[d4] = reinterpret_cast<const float4*>(&sOut[h][0])[d4];
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-    cudaTriggerProgrammaticLaunchCompletion();
-#endif
 #endif
 }
 
@@ -336,6 +336,9 @@ void MergeGateVec4Kernel(Geometry g, const float * __restrict__ partialO,
         if (lane == 0) sInvSum = sum > 0.0f ? (1.0f / sum) : 0.0f;
     }
     __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
+#endif
 
     const float4 *oBase = reinterpret_cast<const float4 *>(partialO + (uint64_t(row) * g.heads + head) * splits * D);
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -372,9 +375,6 @@ void MergeGateVec4Kernel(Geometry g, const float * __restrict__ partialO,
         *reinterpret_cast<half2 *>(oPtr) = __halves2half2(o0, o1);
         *reinterpret_cast<half2 *>(oPtr + 2) = __halves2half2(o2, o3);
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-    if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
-#endif
 }
 
 template<int D, int Chunk>
