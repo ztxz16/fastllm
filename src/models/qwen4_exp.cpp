@@ -9284,15 +9284,21 @@ namespace fastllm {
         // addresses across requests, but erase both buffers before reusing
         // the slot so neither ordinary decode nor MTP sees prior tokens.
         if (UseFullHybridGraph() || state.batchState) {
+            std::map<int, std::pair<std::vector<void*>, std::vector<size_t>>> pleZeros;
             for (int index = 0; index < 2; ++index) {
                 auto &history = state.pleConvHistoryTensors[index];
                 if (history && history->dataDevice == CUDA && history->cudaData &&
                     !history->isFake && !history->cudaDataBorrowed) {
-                    if (!history->dataDeviceIds.empty())
-                        FastllmCudaSetDevice(history->dataDeviceIds.front());
-                    FastllmCudaMemset0(history->cudaData, history->GetBytes());
+                    const int dev = history->dataDeviceIds.empty() ? -1 : history->dataDeviceIds.front();
+                    pleZeros[dev].first.push_back(history->cudaData);
+                    pleZeros[dev].second.push_back(history->GetBytes());
                     fresh.pleConvHistoryTensors[index] = std::move(history);
                 }
+            }
+            for (auto &kv : pleZeros) {
+                if (kv.first >= 0) FastllmCudaSetDevice(kv.first);
+                qwen4::Memset0BatchAsync(kv.second.first.data(), kv.second.second.data(),
+                                         (int)kv.second.first.size());
             }
         }
 #endif
@@ -9488,12 +9494,32 @@ namespace fastllm {
                     ResetDecodeServingState(state, reused && slot->devices.size() != 1 && !UseFullHybridGraph());
                     state.servingSlot = slot.get();
                 }
+                std::map<int, std::pair<std::vector<void*>, std::vector<size_t>>> linearZeros;
                 for (int layer = 0; reused && layer < block_cnt; ++layer)
                     for (Data *tensor : {&slot->cache[layer].first, &slot->cache[layer].second}) {
-                        if (!tensor->dataDeviceIds.empty()) FastllmCudaSetDevice(tensor->dataDeviceIds.front());
-                        if (IsLinearAttentionLayer(layer)) tensor->Allocate(0.0f);
-                        else if (!tensor->dims.empty()) Qwen4ResizeKVCache(*tensor, 0);
+                        if (IsLinearAttentionLayer(layer)) {
+                            if (tensor->dataDevice == DataDevice::CUDA && tensor->cudaData && tensor->expansionBytes > 0) {
+                                const uint64_t bytes = tensor->expansionDims.empty() &&
+                                    !tensor->isModelWeight && !tensor->isKVCache
+                                    ? std::min(tensor->GetBytes(), tensor->expansionBytes)
+                                    : tensor->expansionBytes;
+                                const int dev = tensor->dataDeviceIds.empty() ? -1 : tensor->dataDeviceIds.front();
+                                linearZeros[dev].first.push_back(tensor->cudaData);
+                                linearZeros[dev].second.push_back((size_t)bytes);
+                            } else {
+                                if (!tensor->dataDeviceIds.empty()) FastllmCudaSetDevice(tensor->dataDeviceIds.front());
+                                tensor->Allocate(0.0f);
+                            }
+                        } else if (!tensor->dims.empty()) {
+                            if (!tensor->dataDeviceIds.empty()) FastllmCudaSetDevice(tensor->dataDeviceIds.front());
+                            Qwen4ResizeKVCache(*tensor, 0);
+                        }
                     }
+                for (auto &kv : linearZeros) {
+                    if (kv.first >= 0) FastllmCudaSetDevice(kv.first);
+                    qwen4::Memset0BatchAsync(kv.second.first.data(), kv.second.second.data(),
+                                             (int)kv.second.first.size());
+                }
             }
             if (slot->asyncReadyPending && slot->asyncReadyEvent) {
                 Qwen4CudaDeviceGuard deviceGuard;

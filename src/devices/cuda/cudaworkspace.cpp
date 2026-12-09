@@ -218,19 +218,27 @@ size_t CudaWorkspace::LiveBytes() const {
     return liveBytes;
 }
 
+namespace {
+void *CurrentThreadStreamTag() {
+    static std::atomic<std::uintptr_t> nextId{1};
+    thread_local std::uintptr_t tag = (nextId.fetch_add(1, std::memory_order_relaxed) << 1) | 1u;
+    return reinterpret_cast<void *>(tag);
+}
+}
+
 void *CudaWorkspace::Allocate(size_t bytes) {
     if (bytes > std::numeric_limits<size_t>::max() - alignment + 1) return nullptr;
     bytes = std::max(alignment, (bytes + alignment - 1) / alignment * alignment);
     std::lock_guard<std::mutex> guard(mutex);
     // Reuse across host/GPU worker streams with device-side dependencies;
-    // do not put a host synchronization on every temporary tensor release.
+    // keep at most one latest event per producer stream (streams are FIFO),
+    // and skip redundant self-stream waits/queries on the calling thread stream.
+    void *myTag = CurrentThreadStreamTag();
     size_t pendingCount = 0;
     for (auto item : pending) {
-        if (item.first) {
-            FreeLocked(item.first);
-            item.first = nullptr;
-        }
-        if (FastllmCudaEventComplete(item.second)) {
+        if (item.first == myTag) {
+            pending[pendingCount++] = item;
+        } else if (FastllmCudaEventComplete(item.second)) {
             FastllmCudaEventDestroy(item.second);
         } else {
             // A later allocation may use a different stream and another slice
@@ -260,11 +268,24 @@ void CudaWorkspace::Free(void *pointer) {
 }
 
 void CudaWorkspace::FreeAfterStream(void *pointer, void *stream, bool currentThread) {
-    void *event = FastllmCudaEventCreate();
+    // An explicit stream may be cudaStreamPerThread on several host threads.
+    // Only coalesce events when the producer thread identity is unambiguous.
+    void *tag = currentThread ? CurrentThreadStreamTag() : nullptr;
+    std::lock_guard<std::mutex> guard(mutex);
+    FreeLocked(pointer);
+    void *event = nullptr;
+    for (auto &item : pending) {
+        if (tag && item.first == tag) {
+            event = item.second;
+            break;
+        }
+    }
+    if (!event) {
+        event = FastllmCudaEventCreate();
+        pending.emplace_back(tag, event);
+    }
     if (currentThread) FastllmCudaEventRecordCurrentThread(event);
     else FastllmCudaEventRecord(event, stream);
-    std::lock_guard<std::mutex> guard(mutex);
-    pending.emplace_back(pointer, event);
 }
 
 void CudaWorkspace::FreeLocked(void *pointer) {

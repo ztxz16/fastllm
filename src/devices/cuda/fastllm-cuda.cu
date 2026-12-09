@@ -6851,6 +6851,9 @@ void FastllmCudaForceFree(void *ret) {
 }
 
 bool FastllmCudaFreeAfterStream(void *ret, cudaStream_t stream) {
+        if (stream == cudaStreamPerThread) {
+            return fastllm::TryFreeCudaWorkspace(ret);
+        }
     if (ret == nullptr) {
         return true;
     }

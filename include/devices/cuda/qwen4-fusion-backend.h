@@ -4,6 +4,7 @@ struct FastllmCudaQwen4QSARequest;
 
 namespace fastllm::qwen4 {
 bool RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups);
+void Memset0BatchAsync(void *const *ptrs, const size_t *bytes, int count);
 bool TryFusedPlePrefillInplace(
     const Data &embedding, Data &hyperResidual,
     const Data &keyProjWeight, const Data &valueProjWeight,

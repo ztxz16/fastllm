@@ -11937,6 +11937,64 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
 #endif
 }
 
+namespace fastllm::qwen4 {
+struct BatchZero64 {
+    void *ptrs[64];
+    size_t bytes[64];
+    int count;
+};
+
+__global__ void Qwen4BatchZeroKernel(BatchZero64 args) {
+    const size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    for (int i = 0; i < args.count; ++i) {
+        uint8_t *p = static_cast<uint8_t *>(args.ptrs[i]);
+        const size_t n = args.bytes[i];
+        if (!p || n == 0) continue;
+        if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+            const size_t n16 = n >> 4;
+            uint4 *p4 = reinterpret_cast<uint4 *>(p);
+            for (size_t j = tid; j < n16; j += stride) {
+                p4[j] = make_uint4(0u, 0u, 0u, 0u);
+            }
+            const size_t rem = n16 << 4;
+            for (size_t j = rem + tid; j < n; j += stride) {
+                p[j] = 0;
+            }
+        } else {
+            for (size_t j = tid; j < n; j += stride) {
+                p[j] = 0;
+            }
+        }
+    }
+}
+
+void Memset0BatchAsync(void *const *ptrs, const size_t *bytes, int count) {
+    if (!ptrs || !bytes || count <= 0) return;
+    if (count == 1) {
+        FastllmCudaMemset0AsyncCurrentThread(ptrs[0], bytes[0]);
+        return;
+    }
+    int offset = 0;
+    while (offset < count) {
+        BatchZero64 args{};
+        const int n = std::min(64, count - offset);
+        size_t totalBytes = 0;
+        for (int i = 0; i < n; ++i) {
+            args.ptrs[i] = ptrs[offset + i];
+            args.bytes[i] = bytes[offset + i];
+            totalBytes += bytes[offset + i];
+        }
+        args.count = n;
+        if (totalBytes > 0) {
+            const int blocks = std::max(1, std::min(110, int((totalBytes + 4095) / 4096)));
+            Qwen4BatchZeroKernel<<<blocks, 256, 0, cudaStreamPerThread>>>(args);
+        }
+        offset += n;
+    }
+}
+}  // namespace fastllm::qwen4
+
 bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Data &key,
                                    const fastllm::Data &value, const fastllm::Data &indices,
                                    fastllm::Data &output, int groups, float scale) {
