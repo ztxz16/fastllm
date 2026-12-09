@@ -32476,8 +32476,17 @@ namespace fastllm {
             !head.multiDeviceData && head.dataDevice == DataDevice::CUDA && head.cudaData &&
             head.dataDeviceIds == std::vector<int>{device} &&
             (head.dataType == DataType::FLOAT16 || head.dataType == DataType::BFLOAT16);
+#ifdef USE_ROCM
+        constexpr bool blockFp8Head = false;
+#else
+        const bool blockFp8Head = useComputeGraphs && head.dataType == DataType::FP8_E4M3 &&
+            !head.multiDeviceData && head.dataDeviceIds == std::vector<int>{device} && head.dims.size() == 2 &&
+            FastllmCudaCutlassCanLinearFP8E4M3Block128(head, DataType::BFLOAT16,
+                std::max(8, blockSize), head.dims[1], head.dims[0]);
+#endif
         const bool wantFullGraph = useComputeGraphs && useImplicitAttention && devices.size() <= 1 &&
-            !dflashTpBackbonePrepared && !useShortlist && (voltaDenseHead || !dflashNvfp4DraftLmHead.dims.empty()) &&
+            !dflashTpBackbonePrepared && !useShortlist &&
+            (voltaDenseHead || blockFp8Head || !dflashNvfp4DraftLmHead.dims.empty()) &&
             dflashHeadDim == 128 && FastllmCudaDFlashGraphAttentionSupported(
                 dflashHeads, dflashKvHeads, blockSize, dflashSlidingWindow);
         const bool greedy = generationConfig.IsSimpleGreedy();

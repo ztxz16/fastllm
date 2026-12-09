@@ -1776,6 +1776,7 @@ bool FastllmCudaMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight
 bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 // The half panel uses the same 1/256 weight convention as the W8A16 Linear GEMM.
 bool FastllmCudaCanUnpackBlockFp8LinearWeight(const fastllm::Data &weight);
+float *FastllmCudaBlockFp8Scales(fastllm::Data &weight);
 void FastllmCudaUnpackBlockFp8LinearWeight(fastllm::Data &weight, int firstRow, int rows, void *halfPanel);
 bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
     const fastllm::Data &input, fastllm::Data &output);

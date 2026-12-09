@@ -893,11 +893,15 @@ __device__ __forceinline__ void FastllmDequantFp8E4M3x16(uint4 bw, half2 Bv[8]) 
 // Warp MultiRow GEMV: each warp owns ROWS consecutive output channels and
 // reuses the same activation tile across those rows (cuts A traffic ~ROWS×).
 // Requires m % 16 == 0. Generic blockM/blockK path.
-template <int WARPS_PER_BLOCK, int PART, int ROWS>
+template <int WARPS_PER_BLOCK, int PART, int ROWS, bool BatchGrid = false>
 __global__ void FastllmGemvHalfFP8E4M3KernelWarpMultiRow(const half * __restrict__ A, const uint8_t * __restrict__ B,
                                                     half * __restrict__ C, const half * __restrict__ bias,
                                                     const float * __restrict__ scales,
                                                     int m, int k, int blockM, int blockK) {
+    if constexpr (BatchGrid) {
+        A += size_t(blockIdx.y) * PART * m;
+        C += size_t(blockIdx.y) * PART * k;
+    }
     const int warpId = threadIdx.x >> 5;
     const int laneId = threadIdx.x & 31;
     const int st0 = blockIdx.x * (WARPS_PER_BLOCK * ROWS) + warpId * ROWS;
@@ -1196,6 +1200,15 @@ void LaunchFastllmGemmFp16FP8E4M3(half *input, uint8_t *weight, half *output, ha
         return;
     }
     if (TryFastllmRowFP8(input, weight, output, bias, scales, n, m, k, blockM, blockK)) {
+        return;
+    }
+
+    // A narrow output supplies only a handful of CTAs when batching inside a
+    // warp. Spread independent tokens over the grid with the same dot product.
+    if (n >= 2 && n <= 16 && k <= 64 && m % 128 == 0 && blockM == 128 &&
+        blockK == k && FastllmCudaRuntimeArch() == 120) {
+        FastllmGemvHalfFP8E4M3KernelWarpMultiRow<2, 1, 1, true><<<dim3((k + 1) / 2, n), 64>>>(
+            input, weight, output, bias, scales, m, k, blockM, blockK);
         return;
     }
 
@@ -1792,6 +1805,16 @@ static void FastllmCudaFP8E4M3EnsureScalesOnDevice(fastllm::Data &weight) {
         }
         weight.extraCudaData[0] = cudaScales;
     }
+}
+
+// The block scale table belongs to the weight. A graph may only reference a
+// table initialized before capture.
+float *FastllmCudaBlockFp8Scales(fastllm::Data &weight) {
+    if (weight.extraCudaData.empty() || !weight.extraCudaData[0]) {
+        if (FastllmCudaGraphIsCapturingFast()) return nullptr;
+        FastllmCudaFP8E4M3EnsureScalesOnDevice(weight);
+    }
+    return static_cast<float *>(weight.extraCudaData[0]);
 }
 
 bool FastllmCudaCanUnpackBlockFp8LinearWeight(const fastllm::Data &w) {

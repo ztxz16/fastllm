@@ -6953,7 +6953,8 @@ static void LaunchVocabGemv8(const float *input, const half *weight, float *outp
     }
 }
 
-bool fastllm::qwen4::TryDFlashVerifyHead(const Data &input, const Data &weight, Data &output) {
+bool fastllm::qwen4::TryDFlashVerifyHead(const Data &input, Data &weight, Data &output) {
+    if (weight.dataType == FP8_E4M3) return TryBlockFp8Projection(input, weight, output);
     const auto &devices = input.dataDeviceIds;
     if (input.dataType != FLOAT32 || weight.dataType != FLOAT16 || devices.size() != 1 ||
         weight.dims.size() != 2 || !DenseOn(input, devices) || !DenseOn(weight, devices) ||

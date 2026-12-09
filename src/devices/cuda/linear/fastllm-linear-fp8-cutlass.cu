@@ -1,5 +1,7 @@
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
+#include "../low_latency/data_layout.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "../ernie55/dispatch.h"
 
 #include <cuda_bf16.h>
@@ -290,6 +292,15 @@ __device__ inline void FastllmCutlassLoad4AsFloat(const T *__restrict__ ptr, flo
 __device__ inline uint8_t FastllmCutlassFloatToFp8Byte(float v) {
     v = fminf(448.0f, fmaxf(-448.0f, v));
     return cutlass::float_e4m3_t(v).storage;
+}
+
+template <>
+__device__ inline void FastllmCutlassLoad4AsFloat<float>(const float *ptr, float (&values)[4]) {
+    const float4 v = *reinterpret_cast<const float4 *>(ptr);
+    values[0] = v.x;
+    values[1] = v.y;
+    values[2] = v.z;
+    values[3] = v.w;
 }
 
 __device__ inline uint32_t FastllmCutlassPackFp8x4(float v0, float v1, float v2, float v3) {
@@ -1005,6 +1016,48 @@ static bool FastllmDispatchCutlassFp8Blockwise(
 } // namespace fastllm_cuda_cutlass_fp8
 
 #endif
+
+// The verifier and HC carry FP32 residuals. Quantize directly from them and
+// store the FP32 accumulator, including when replaying with graph-owned scratch.
+bool fastllm::qwen4::TryBlockFp8Projection(const Data &input, Data &weight, Data &output) {
+#if defined(FASTLLM_ENABLE_CUTLASS_FP8) && (defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) || defined(FASTLLM_CUTLASS_FP8_ENABLE_SM121))
+    using namespace fastllm_cuda_cutlass_fp8;
+    if (input.dataType != FLOAT32 || input.dims.empty() || weight.dataType != FP8_E4M3 ||
+        weight.dims.size() != 2 || weight.blockM != 128 || weight.blockK != 128) return false;
+    const int width = weight.dims[1], columns = weight.dims[0];
+    if (width <= 0 || columns <= 0 || width % 128 || columns % 128 || input.dims.back() != width ||
+        weight.scales.size() != size_t(columns / 128) * (width / 128)) return false;
+    const int device = FastllmCudaGetDevice();
+    if (!cuda::low_latency::DenseData(input, device) || !cuda::low_latency::DenseData(weight, device) ||
+        cuda::low_latency::DataOverlap(output, input) || cuda::low_latency::DataOverlap(output, weight) ||
+        !FastllmCutlassFp8CompiledForRuntimeArch(FastllmCudaRuntimeArch())) return false;
+    const auto rowCount = input.Count(0) / width;
+    if (!rowCount || rowCount > INT_MAX / (width / 128) || !CudaCutlassFp8Allowed(int(rowCount))) return false;
+    const int rows = int(rowCount), blocks = rows * (width / 128);
+    cudaStream_t stream = cudaStreamPerThread;
+    if (FastllmCudaHasFp8MarlinLayout(weight)) return false;
+    auto *weightScales = FastllmCudaBlockFp8Scales(weight);
+    if (!weightScales) return false;
+    void *scratch = nullptr;
+    if (FastllmCudaTryMalloc(&scratch, size_t(rows) * width + size_t(blocks) * sizeof(float)) !=
+        FASTLLM_CUDA_TRY_MALLOC_SUCCESS || !scratch) return false;
+    std::unique_ptr<void, decltype(&FastllmCudaFree)> lease(scratch, FastllmCudaFree);
+    auto *packed = static_cast<cutlass::float_e4m3_t *>(scratch);
+    auto *scales = reinterpret_cast<float *>(packed + size_t(rows) * width);
+    auto shape = input.dims;
+    shape.back() = columns;
+    if (!PrepareOutput(output, FLOAT32, shape, device)) return false;
+    constexpr int warps = 8;
+    FastllmCutlassQuantInputFp8PackedWarpKernel<float, warps><<<1 + (blocks - 1) / warps, 256, 0, stream>>>(
+        static_cast<const float *>(input.cudaData), packed, scales, rows, width, width / 128);
+    checkCudaErrors("block FP8 projection activation quantization", cudaGetLastError());
+    return FastllmDispatchCutlassFp8Blockwise(packed, static_cast<cutlass::float_e4m3_t *>(weight.cudaData),
+        scales, weightScales,
+        static_cast<float *>(output.cudaData), rows, columns, width, stream);
+#else
+    return false;
+#endif
+}
 
 static bool FastllmCudaCutlassLinearFP8E4M3Block128Impl(
     const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias,
