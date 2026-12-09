@@ -76,7 +76,7 @@ struct Fixture {
 };
 static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
                 float amplitude = .15f, bool expectMarlin = true, bool spreadRoutes = false, bool w4a8 = false,
-                std::vector<uint16_t> *firstRow = nullptr) {
+                std::vector<uint16_t> *firstRow = nullptr, int referenceStride = 1) {
     const int H=f.hidden,I=f.intermediate,E=f.experts;
     bool bf16 = f.weights[2]->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED;
     DataType dtype = bf16 ? DataType::BFLOAT16 : DataType::FLOAT16;
@@ -146,7 +146,7 @@ static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
     }
     double err = 0, norm = 0;
     size_t gateClipped=0, upHighClipped=0, upLowClipped=0;
-    for (int r = 0; r < m; ++r) {
+    for (int r = 0; r < m; r += referenceStride) {
         std::vector<double> ref(H,0);
         for (int t = 0; t < topk; ++t) {
             int e = ix[r * topk + t]; auto &g = f.decoded[e * 2]; auto &d = f.decoded[e * 2 + 1];
@@ -631,6 +631,8 @@ int main(int argc, char **argv) { try {
         std::vector<uint16_t> firstRow;
         for (int rows : {1, 2, 3, 4, 5, 8, 16})
             Run(f, rows, 8, 0.f, .15f, true, true, false, &firstRow);
+        // Full-width prefill: sample four rows against FP64 and replay every row.
+        Run(f, 4096, 8, 0.f, .15f, true, true, false, nullptr, 1365);
         Fixture shard(43, false, true, 2048, 256, 16, true, true);
         firstRow.clear();
         for (int rows : {1, 4, 8, 16})
