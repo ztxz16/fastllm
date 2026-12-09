@@ -36,8 +36,7 @@ bool isQwen4(const Json &cfg) {
     return false;
 }
 
-void configureDraft(const Options &o, const Json &cfg) {
-    const bool qwenDp = o.number("attn_dp_size", 1) > 1 && isQwen4(cfg);
+void configureDraft(const Options &o, bool qwenDp) {
     if (qwenDp && o.values.contains("dspark") && o.get("dspark") != "0")
         throw std::invalid_argument("Qwen4 attention DP2 supports ordinary or DFlash2 decoding only");
     if (qwenDp && o.values.contains("draft")) {
@@ -169,7 +168,9 @@ struct Service::Impl {
             setenv("FASTLLM_TP", tp.c_str(), 1);
         if (o.values.contains("ep"))
             setenv("FASTLLM_EP", o.get("ep").c_str(), 1);
-        configureDraft(o, cfg);
+        const int dp = o.number("attn_dp_size", 1);
+        const bool qwenDp = dp > 1 && isQwen4(cfg);
+        configureDraft(o, qwenDp);
         const char *draftWidth = std::getenv("FASTLLM_DSPARK_TOKENS");
         const bool autoDraft = draftWidth && std::string_view(draftWidth) == "auto";
         if (autoDraft) {
@@ -259,7 +260,7 @@ struct Service::Impl {
                                                      : NaiveIndexerCompute::FP8Direct);
             naive->SetIndexerTPStorage(store != "replicated", store == "context_shard");
         }
-        if (int dp = o.number("attn_dp_size", 1); dp > 1) {
+        if (dp > 1) {
             auto *layout = dynamic_cast<parallel::AttentionParallelModel *>(model.get());
             if (!layout)
                 throw std::invalid_argument("Model has no attention DP adapter");
@@ -284,13 +285,13 @@ struct Service::Impl {
             model->SetChunkedPrefillSize(n);
         bool history =
             boolean(o.get("prefix_cache", o.get("cache_history", naive && !tp.empty() ? "true" : "false")));
-        if (!model->SetSaveHistoryChat(history && o.role != "decode"))
-            throw std::invalid_argument("History caching is not supported with the selected configuration");
+        const bool historyConfigured = model->SetSaveHistoryChat(history && o.role != "decode");
+        if (qwenDp && !historyConfigured)
+            throw std::invalid_argument("History caching is not supported with Qwen4 attention DP2");
         if (o.values.contains("kv_admission_reserve") &&
             !model->SetKVAdmissionReserve(o.number("kv_admission_reserve", 0)))
             throw std::invalid_argument("Invalid KV admission reserve");
         int prefillBudget = o.number("prefill_batch_tokens", 0);
-        const int dp = o.number("attn_dp_size", 1);
         if (dp > 1 && !o.values.contains("prefill_batch_tokens")) {
             int batch = o.number("max_batch", -1);
             int64_t total = int64_t(model->GetChunkedPrefillSize()) * (batch > 0 ? std::min(dp, batch) : dp);
