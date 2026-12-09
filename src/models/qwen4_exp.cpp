@@ -102,6 +102,10 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
                                      void *outputDevice, int rows);
 bool FastllmCudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
                                                 void *outputDevice, int rows);
+bool FastllmCudaQwen4PrefetchPinnedPleHalfAsync(void *opaque, const int32_t *hostTokenIds, int32_t p1, int32_t p2,
+                                                void *outputHalfDevice, int rows);
+bool FastllmCudaQwen4WaitPinnedPleAsync(void *opaque);
+void FastllmCudaQwen4SyncPinnedPleAsync(void *opaque);
 #endif
 
 namespace fastllm {
@@ -10382,6 +10386,13 @@ namespace fastllm {
         std::unique_ptr<PrefillWorkspaceScope> prefillWorkspace;
 #endif
         Data pleGraphEmbedding;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        Data pleAsyncEmbedding;
+        bool pleAsyncPending = false;
+        int pleAsyncNextP1 = -1;
+        int pleAsyncNextP2 = -1;
+        std::vector<int> pleAsyncTokens;
+#endif
         Data embedding;
         Data hiddenBuffers[2];
         Data *hiddenStates = nullptr;
@@ -10654,6 +10665,12 @@ namespace fastllm {
         }
 
         ~ForwardWorkspace() {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (pleAsyncPending && model.pinnedPleCtx) {
+                FastllmCudaQwen4SyncPinnedPleAsync(model.pinnedPleCtx);
+                pleAsyncPending = false;
+            }
+#endif
 #ifdef USE_CUDA
             FastllmCudaSetLinearExactBatchThreshold(previousLinearExactBatchThreshold);
 #endif
@@ -11169,6 +11186,68 @@ namespace fastllm {
             return ForwardState::Skip;
         }
 
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (layer == 0 && this->pleLayer > 0 &&
+            threadTpRank < 0 && verificationCapture == nullptr &&
+            executionMode == ExecutionMode::Gpu &&
+            !FastllmCudaGraphIsCapturingFast() &&
+            f.pleGraphEmbedding.dims.empty() && !f.pleAsyncPending &&
+            hiddenStates->dataDevice == DataDevice::CUDA && !hiddenStates->multiDeviceData &&
+            hiddenStates->dataType == DataType::FLOAT32 &&
+            hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
+            hiddenStates->dims[1] >= 32 && hiddenStates->dims[1] <= 65535 &&
+            this->hcCount == 4 && this->embed_dim == 2048 && this->pleConvKernel == 4 &&
+            inputIds.dims.size() == 2 && inputIds.dims[0] == 1 && inputIds.dims[1] == hiddenStates->dims[1]) {
+            static const bool fusedPleOn = []() {
+                const char *env = std::getenv("FASTLLM_QWEN4_FUSED_PLE_PREFILL");
+                return !(env != nullptr && std::string(env) == "0");
+            }();
+            const int dev = hiddenStates->dataDeviceIds.empty() ? FastllmCudaGetDevice() : hiddenStates->dataDeviceIds[0];
+            if (fusedPleOn && EnsurePinnedPleContext(dev)) {
+                const int seq = inputIds.dims[1];
+                std::vector<int> extracted;
+                const std::vector<int> *tokPtr = hostInputTokens;
+                if (!tokPtr || tokPtr->size() < size_t(seq)) {
+                    Data idsCpu;
+                    const Data *srcIds = &inputIds;
+                    if (inputIds.dataDevice != DataDevice::CPU || inputIds.dataType != DataType::FLOAT32) {
+                        ToDataType(inputIds, idsCpu, DataType::FLOAT32);
+                        idsCpu.ToDevice(DataDevice::CPU);
+                        srcIds = &idsCpu;
+                    }
+                    if (srcIds->cpuData) {
+                        const float *vals = reinterpret_cast<const float *>(srcIds->cpuData);
+                        extracted.resize(seq);
+                        for (int i = 0; i < seq; ++i) extracted[i] = int(vals[i] + 0.01f);
+                        tokPtr = &extracted;
+                    }
+                }
+                if (tokPtr && tokPtr->size() >= size_t(seq)) {
+                    FastllmCudaSetDevice(dev);
+                    int p1 = requestState->previousToken1 < 0 ? eosToken : requestState->previousToken1;
+                    int p2 = requestState->previousToken2 < 0 ? eosToken : requestState->previousToken2;
+                    f.pleAsyncEmbedding.FreeSpace();
+                    f.pleAsyncEmbedding.dataType = DataType::FLOAT16;
+                    f.pleAsyncEmbedding.UpdateUnitSize();
+                    f.pleAsyncEmbedding.Resize({1, seq, pleEmbedDim});
+                    f.pleAsyncEmbedding.ToDevice(DataDevice::CUDA, std::vector<int>{dev}, false);
+                    f.pleAsyncEmbedding.Allocate(false);
+                    if (FastllmCudaQwen4PrefetchPinnedPleHalfAsync(
+                            pinnedPleCtx, tokPtr->data(), p1, p2, f.pleAsyncEmbedding.cudaData, seq)) {
+                        int np1 = p1, np2 = p2;
+                        for (int i = 0; i < seq; ++i) AdvancePLEHistory((*tokPtr)[i], eosToken, np1, np2);
+                        f.pleAsyncNextP1 = np1;
+                        f.pleAsyncNextP2 = np2;
+                        f.pleAsyncTokens.assign(tokPtr->begin(), tokPtr->begin() + seq);
+                        f.pleAsyncPending = true;
+                    } else {
+                        f.pleAsyncEmbedding.FreeSpace();
+                    }
+                }
+            }
+        }
+#endif
+
         if (layer == this->pleLayer) {
             Data pleOutput;
             Qwen4PrefillTemporaries({&pleOutput});
@@ -11186,7 +11265,19 @@ namespace fastllm {
                 hiddenStates->dims[1] >= 2 &&
                 this->hcCount == 4 && this->embed_dim == 2048 && this->pleConvKernel == 4) {
                 Data localEmbedding;
+                bool consumedAsyncPle = false;
                 Data *embPtr = f.pleGraphEmbedding.dims.empty() ? nullptr : &f.pleGraphEmbedding;
+                if (!embPtr && f.pleAsyncPending) {
+                    FastllmCudaQwen4WaitPinnedPleAsync(pinnedPleCtx);
+                    f.pleAsyncPending = false;
+                    requestState->previousToken1 = f.pleAsyncNextP1;
+                    requestState->previousToken2 = f.pleAsyncNextP2;
+                    requestState->processedTokens.insert(requestState->processedTokens.end(),
+                        f.pleAsyncTokens.begin(), f.pleAsyncTokens.end());
+                    f.pleAsyncTokens.clear();
+                    embPtr = &f.pleAsyncEmbedding;
+                    consumedAsyncPle = true;
+                }
                 if (!embPtr) {
                     PreparePLEEmbedding(*hiddenStates, inputIds, *requestState, localEmbedding,
                                         hostInputTokens, &plePrefetch);
@@ -11252,7 +11343,13 @@ namespace fastllm {
                     requestState->pleConvHistoryIndex = nextIndex;
                     pleAddedInplace = true;
                 } else {
+                    if (embPtr->dataType != DataType::FLOAT32) {
+                        ToDataType(*embPtr, DataType::FLOAT32);
+                    }
                     RunPLEProjection(*embPtr, *hiddenStates, *requestState, pleOutput, nullptr);
+                }
+                if (consumedAsyncPle) {
+                    f.pleAsyncEmbedding.FreeSpace();
                 }
             } else
 #endif
