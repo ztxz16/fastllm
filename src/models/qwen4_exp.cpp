@@ -2889,6 +2889,14 @@ namespace fastllm {
         }
         const char *requested = std::getenv("FASTLLM_EXECUTION_MODE");
         executionMode = ResolveExecutionMode(requested, placements);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        std::vector<CudaPrefillStage> stages;
+        if (deviceMap.size() > 1 && BuildCudaPrefillStages(deviceMap, block_cnt, stages)) {
+            // Single-chunk prefill also transfers hidden states between adjacent stages.
+            for (size_t i = 1; i < stages.size(); ++i)
+                FastllmCudaPeerAccessInit({stages[i - 1].device, stages[i].device});
+        }
+#endif
         std::printf("[Fastllm] FASTLLM_EXECUTION_MODE=%s -> %s (Qwen4)\n",
             requested ? requested : "auto", ExecutionModeName(executionMode));
     }
