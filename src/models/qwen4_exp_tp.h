@@ -12,6 +12,11 @@ namespace fastllm {
         std::vector<int> devices;
         HybridTpState hybrid;
         bool routedExpertEp2 = false;
+        bool attentionDp2 = false;
+        int nextDpOwner = 0;
+        std::map<const Data *, int> dpOwners;
+        int dpRows[2] = {};
+        DataType dpInputType[2] = {};
         bool mtpGpuExperts = false;
         bool hasDFlash = false;
         int dflashLookahead = 0;

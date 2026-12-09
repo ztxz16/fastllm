@@ -371,6 +371,8 @@ namespace fastllm {
         constexpr char expertTag[] = ".mlp.experts.";
         const size_t expertPos = name.find(expertTag);
         const bool expertWeight = expertPos != std::string::npos;
+        if (tp.attentionDp2 && !expertWeight && name.find(".mlp.shared_expert.") == std::string::npos)
+            return -1;
         const bool mtpExpert = expertWeight && name.rfind("mtp.", 0) == 0;
         const int expertLayer = expertWeight ? (mtpExpert ? block_cnt - 1 :
             std::atoi(name.c_str() + name.find("layers.") + 7)) : -1;
@@ -554,10 +556,11 @@ namespace fastllm {
             model->maxBatch = maxBatch;
             model->max_positions = max_positions;
             model->kvMemConfig = kvMemConfig;
-            model->num_k_heads = num_k_heads / count;
-            model->num_v_heads = num_v_heads / count;
-            model->num_attention_heads = num_attention_heads / count;
-            model->num_key_value_heads = std::max(1, num_key_value_heads / count);
+            const int attnWidth = tp.attentionDp2 ? 1 : count;
+            model->num_k_heads = num_k_heads / attnWidth;
+            model->num_v_heads = num_v_heads / attnWidth;
+            model->num_attention_heads = num_attention_heads / attnWidth;
+            model->num_key_value_heads = std::max(1, num_key_value_heads / attnWidth);
             model->deviceMap = {{"cuda:" + std::to_string(devices[rank]), 1}};
             // Preserve the layer boundaries, but execute every CUDA expert
             // shard on its own rank's device. Host layers retain their policy.
@@ -764,16 +767,22 @@ namespace fastllm {
                     devices, {&tp.ranks[0]->weight["lm_head.weight"], &tp.ranks[1]->weight["lm_head.weight"]});
             }
         }
-        for (auto &rank : tp.ranks)
+        for (auto &rank : tp.ranks) {
             rank->PrepareMoEExecutionPlans();
+            if (tp.attentionDp2) {
+                rank->attentionDpRank = rank->threadTpRank;
+                rank->threadTpRank = -1; // Rank-local dense layers and request state.
+            }
+        }
         FastllmCudaSetDevice(devices.front());
 #if defined(__GLIBC__)
         // Return released TP source allocations before prefill warmup peaks.
         malloc_trim(0);
 #endif
-        std::printf("[Qwen4 TP] %d ranks ready (linear heads %d/%d, Q/KV heads %d/%d per rank).\n",
-                    count, num_k_heads / count, num_v_heads / count, num_attention_heads / count,
-                    std::max(1, num_key_value_heads / count));
+        const auto &rank = *tp.ranks.front();
+        std::printf("[Qwen4 %s] %d ranks ready (linear heads %d/%d, Q/KV heads %d/%d per rank).\n",
+                    tp.attentionDp2 ? "DP2/EP2" : "TP", count, rank.num_k_heads, rank.num_v_heads,
+                    rank.num_attention_heads, rank.num_key_value_heads);
         std::fflush(stdout);
 #endif
     }
@@ -1215,6 +1224,8 @@ namespace fastllm {
     }
 #endif
 
+#include "qwen4_exp_dp.inc"
+
     std::vector<int> Qwen4ExpModel::ForwardThreadTp(
         int batch, const Data &inputIds, const Data &attentionMask, const Data &positionIds,
         std::vector<std::pair<Data, Data>> &pastKeyValues, const GenerationConfig &generationConfig,
@@ -1222,6 +1233,11 @@ namespace fastllm {
         const Data *precomputedEmbedding) {
 #ifdef USE_CUDA
         ThreadTpState &tp = *threadTpState;
+        if (tp.attentionDp2) {
+            AssertInFastLLM(!precomputedEmbedding && batch == 1, "Qwen4 DP2 currently supports text requests.");
+            return ForwardDpRequests(inputIds, {const_cast<Data*>(&attentionMask)}, {const_cast<Data*>(&positionIds)},
+                {inputIds.dims.at(1)}, {&pastKeyValues}, {generationConfig}, lastTokens, logits);
+        }
         const Data *key = &pastKeyValues[0].first;
         bool hasMultimodalInput = precomputedEmbedding != nullptr;
         std::vector<ResponseContext::PrefixImage> prefixImages;
@@ -1452,6 +1468,14 @@ namespace fastllm {
             return;
         ThreadTpState &tp = *threadTpState;
         std::lock_guard<std::mutex> guard(tp.forwardMutex);
+        if (tp.attentionDp2) {
+            auto owner = tp.dpOwners.find(key);
+            if (owner != tp.dpOwners.end()) {
+                tp.ranks[owner->second]->requestStates.erase(key);
+                tp.dpOwners.erase(owner);
+            }
+            return;
+        }
         auto found = tp.caches.find(key);
         if (found == tp.caches.end())
             return;

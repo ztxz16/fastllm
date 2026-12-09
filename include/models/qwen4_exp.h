@@ -6,6 +6,7 @@
 #define FASTLLM_QWEN4_EXP_H
 
 #include "qwen3_next.h"
+#include "parallel/model.h"
 #include "parallel/prefill_combine.h"
 #include "utils/execution_mode.h"
 #include "utils/moe_prefill_precision.h"
@@ -38,7 +39,7 @@ namespace fastllm {
     struct Qwen4RuntimeTensorCopies;
     struct Qwen4RuntimeTensorTransfer;
     struct Qwen4TargetCommitPlan;
-    class Qwen4ExpModel : public Qwen3NextModel {
+    class Qwen4ExpModel : public Qwen3NextModel, public parallel::AttentionParallelModel {
     public:
         Qwen4ExpModel();
         ~Qwen4ExpModel() override;
@@ -110,6 +111,8 @@ namespace fastllm {
                 std::vector<float> *logits, int &outputToken) override;
 
         void WarmUp() override;
+        void ConfigureAttentionParallel(int size) override;
+        bool SupportsPrefillBatching() const override;
         void HintPrefillTokens(const Data *cacheKey, const Data &allInputIds, int chunkSize) override;
         PagedCacheManager *GetPagedKVCacheManager(int layerIndex, bool isKey) const override;
         std::vector<std::pair<int, PagedCacheManager *>> GetPagedKVCacheManagers(
@@ -200,6 +203,13 @@ namespace fastllm {
         std::unique_ptr<ThreadTpState> threadTpState;
         ThreadTpState *threadTpOwner = nullptr;
         int threadTpRank = -1;
+        int attentionDpRank = -1;
+        using DpCache = std::vector<std::pair<Data, Data>>;
+        std::vector<int> ForwardDpRequests(const Data &ids, const std::vector<Data*> &masks,
+            const std::vector<Data*> &positions, const std::vector<int> &lengths,
+            const std::vector<DpCache*> &caches, const std::vector<GenerationConfig> &configs,
+            const LastTokensManager &last, std::vector<std::vector<float>*> *logits);
+        void RunDpExperts(int layer, const Data *input, Data &output);
         void InitThreadTp();
         int StreamingThreadTpExpertLayer(const std::string &weightName) const;
         int StreamingThreadTpReplicaLayer(const std::string &weightName) const;

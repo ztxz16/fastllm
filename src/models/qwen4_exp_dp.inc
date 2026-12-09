@@ -1,0 +1,125 @@
+    void Qwen4ExpModel::ConfigureAttentionParallel(int size) {
+        if (size == 1) return;
+        AssertInFastLLM(size == 2 && threadTpState && threadTpState->devices.size() == 2 &&
+                        threadTpState->routedExpertEp2 && !threadTpState->hybrid.hostMoe &&
+                        threadTpState->ranks.empty(), "Qwen4 attention DP2 requires two GPU EP ranks before warmup.");
+        threadTpState->attentionDp2 = true;
+    }
+
+    bool Qwen4ExpModel::SupportsPrefillBatching() const {
+        return threadTpState && threadTpState->attentionDp2;
+    }
+
+    void Qwen4ExpModel::RunDpExperts(int layer, const Data *input, Data &output) {
+#ifdef USE_CUDA
+        auto &tp = *threadTpOwner;
+        const int r = attentionDpRank;
+        struct Restore {
+            int &rank;
+            bool previous;
+            ~Restore() { rank = -1; qwen4SpReduceScatter = previous; }
+        } restore{threadTpRank, qwen4SpReduceScatter};
+        threadTpRank = r;
+        Data full;
+        // Experts are partitioned by expert ID; the shared expert stays tensor-parallel.
+        // Both ranks evaluate their partial MoE for the same row order. Reduce-scatter
+        // returns just the rows belonging to the next rank-local attention layer.
+        const bool paired = tp.dpRows[0] && tp.dpRows[1];
+        qwen4SpReduceScatter = paired;
+        if (paired) {
+            AssertInFastLLM(input && ThreadTpAllGatherRows(*input, full), "DP2 expert input all-gather failed.");
+        } else {
+            const int root = tp.dpRows[0] ? 0 : 1;
+            if (input) tp.dpInputType[r] = input->dataType;
+            tp.Barrier();
+            full.dataType = tp.dpInputType[root];
+            full.UpdateUnitSize();
+            full.dataDevice = DataDevice::CUDA;
+            full.dataDeviceIds = {tp.devices[r]};
+            full.Resize({1, tp.dpRows[root], embed_dim});
+            full.Allocate(false);
+            if (input) {
+                AssertInFastLLM(input->GetBytes() == full.GetBytes() &&
+                    FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(full.cudaData, input->cudaData, full.GetBytes()),
+                    "Qwen4 DP expert input copy failed.");
+            }
+            ThreadTpBroadcastFromRank(full, root);
+        }
+        RunGpuMoE(targetMoePlans[layer], full, output, true, nullptr, nullptr, {});
+#else
+        ErrorInFastLLM("Qwen4 DP2 requires CUDA.");
+#endif
+    }
+
+    std::vector<int> Qwen4ExpModel::ForwardDpRequests(const Data &ids, const std::vector<Data*> &masks,
+            const std::vector<Data*> &positions, const std::vector<int> &lengths,
+            const std::vector<DpCache*> &caches, const std::vector<GenerationConfig> &configs,
+            const LastTokensManager &last, std::vector<std::vector<float>*> *logits) {
+#ifdef USE_CUDA
+        auto &tp = *threadTpState;
+        std::lock_guard<std::mutex> lock(tp.forwardMutex);
+        PrepareThreadTp();
+        AssertInFastLLM(ids.dataDevice == CPU && ids.dataType == FLOAT32 && ids.cpuData,
+                        "Qwen4 DP2 expects packed CPU token ids.");
+        std::vector<int> result(lengths.size(), -1);
+        std::vector<std::vector<int>> queues(2);
+        std::vector<int> offsets(lengths.size());
+        int load[2] = {};
+        for (const auto &entry : tp.dpOwners) ++load[entry.second];
+        int offset = 0;
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            const auto *key = &caches.at(i)->front().first;
+            auto owner = tp.dpOwners.find(key);
+            if (owner == tp.dpOwners.end()) {
+                int rank = load[0] == load[1] ? tp.nextDpOwner : (load[0] < load[1] ? 0 : 1);
+                ++load[rank];
+                tp.nextDpOwner = 1 - rank;
+                owner = tp.dpOwners.emplace(key, rank).first;
+            }
+            queues[owner->second].push_back((int)i);
+            offsets[i] = offset;
+            offset += lengths[i];
+        }
+        size_t next[2] = {};
+        while (next[0] < queues[0].size() || next[1] < queues[1].size()) {
+            int slot[2] = {-1, -1};
+            for (int r = 0; r < 2; ++r)
+                if (next[r] < queues[r].size()) slot[r] = queues[r][next[r]];
+            // The existing pairwise collectives require equal row counts. Unequal
+            // chunks run separately without padding requests or migrating their KV.
+            if (slot[0] >= 0 && slot[1] >= 0 && lengths[slot[0]] != lengths[slot[1]]) slot[1] = -1;
+            for (int r = 0; r < 2; ++r) {
+                tp.dpRows[r] = slot[r] >= 0 ? lengths[slot[r]] : 0;
+                if (slot[r] >= 0) ++next[r];
+            }
+            if (std::max(tp.dpRows[0], tp.dpRows[1]) > 1)
+                std::fprintf(stderr, "[Qwen4 DP2/EP2] attention rows per owner [%d,%d]\n", tp.dpRows[0], tp.dpRows[1]);
+            tp.RunRanks([&](int r) {
+                auto &model = *tp.ranks[r];
+                const int i = slot[r];
+                if (i < 0) {
+                    Data unused;
+                    for (int layer = 0; layer < block_cnt; ++layer) model.RunDpExperts(layer, nullptr, unused);
+                    return;
+                }
+                const float *first = reinterpret_cast<const float*>(ids.cpuData) + offsets[i];
+                std::vector<float> values(first, first + lengths[i]);
+                std::vector<int> host(values.begin(), values.end());
+                Data localIds(FLOAT32, {1, lengths[i]}, values);
+                Data mask, pos;
+                if (masks.at(i)) mask.CopyFrom(*masks[i]);
+                pos.CopyFrom(*positions.at(i));
+                LastTokensManager history;
+                if (i < (int)last.units.size()) history.units.push_back(last.units[i]);
+                std::vector<std::vector<float>*> out{logits && i < (int)logits->size() ? (*logits)[i] : nullptr};
+                auto tokens = model.ForwardTarget(1, localIds, mask, pos, *caches.at(i), configs.at(i), history,
+                    &out, nullptr, nullptr, nullptr, nullptr, false, false, false, &host);
+                result[i] = tokens.at(0);
+            });
+        }
+        return result;
+#else
+        ErrorInFastLLM("Qwen4 DP2 requires CUDA.");
+        return {};
+#endif
+    }

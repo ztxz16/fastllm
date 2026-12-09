@@ -35,6 +35,10 @@ namespace fastllm {
                                PrefillStageContext *prefill, MoEPrepared *prepared,
                                const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace,
                                const Data *precomputedHalfInput) {
+        if (attentionDpRank >= 0) {
+            RunDpExperts(layer, &input, output);
+            return;
+        }
         RunMoE(targetMoePlans[layer], input, output, reduceOutput, prefill, prepared, sharedGraph, batchWorkspace, precomputedHalfInput);
     }
 

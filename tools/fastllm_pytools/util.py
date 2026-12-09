@@ -2175,8 +2175,17 @@ def make_normal_llm_model(args, startup_progress = None):
     if attention_dp < 1:
         raise ValueError("--attn-dp-size must be positive")
     if attention_dp > 1:
-        if not (is_deepseek_v41_model or is_naive_n05_model):
-            raise ValueError("Attention DP requires a DeepSeek V4.1 or Naive/MiMo adapter")
+        if is_qwen38_flash_next_model:
+            if attention_dp != 2 or getattr(args, "ep", None) != 2 or speculative_algorithm not in ("", "none"):
+                raise ValueError("Experimental Qwen4 Attention DP requires DP2, EP2 and ordinary text inference")
+            if getattr(args, "kvmem", None) is not None:
+                raise ValueError("Experimental Qwen4 Attention DP requires device-local KV")
+            prefix = getattr(args, "prefix_cache", "") or os.environ.get("FASTLLM_PREFIX_CACHE", "")
+            if str(prefix).strip().lower() not in ("", "0", "false", "off", "no"):
+                raise ValueError("Prefix cache is not implemented for experimental Qwen4 Attention DP")
+            os.environ["FASTLLM_PREFIX_CACHE"] = "0"
+        elif not (is_deepseek_v41_model or is_naive_n05_model):
+            raise ValueError("Attention DP requires a DeepSeek V4.1, Naive/MiMo, or Qwen4 EP2 adapter")
         if is_naive_n05_model and indexer_storage == "layer_shard":
             raise ValueError("Naive Attention DP supports replicated or context_shard Indexer storage")
         if is_naive_n05_model and args.kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "fp4", "nvfp4", "fp4_e2m1"):

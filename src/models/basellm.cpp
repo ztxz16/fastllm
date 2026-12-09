@@ -4071,6 +4071,14 @@ namespace fastllm {
                                 capacityLimited |= batchFull;
                             }
                             const auto now = PrefillBatchPolicy::Clock::now();
+                            // The experimental Qwen4 DP adapter needs both attention owners for
+                            // full throughput. Briefly yield the queue lock on an idle server
+                            // when the caller explicitly requests a collection window.
+                            if (model->model_type == "qwen4_exp" && !activeDecode && candidates == 1 &&
+                                !capacityLimited && policy.maxWaitMs > 0 && now < policy.Deadline(oldest)) {
+                                model->dictCV.wait_until(dictLocker, policy.Deadline(oldest));
+                                continue;
+                            }
                             const char *reason = scheduling.balanceDP
                                 ? DecidePrefillGroups(policy, groupLoads, batchFull, oldest, now)
                                 : policy.Decide(pendingTokens, candidates, activeDecode, capacityLimited, oldest, now);

@@ -12275,6 +12275,12 @@ namespace fastllm {
         if (context == nullptr) {
             return;
         }
+        if (SupportsPrefillBatching() && !context->pastKeyValues.empty()) {
+            AssertInFastLLM(context->multimodalInput.empty(), "Experimental Qwen4 DP2 supports text.");
+            std::lock_guard<std::mutex> guard(stateMutex);
+            requestStates[&context->pastKeyValues.front().first].cacheOwner = &context->pastKeyValues;
+            return;
+        }
         // Admission can defer the first prefix lookup until after this request state
         // is created. The first (cold) forward still needs the image identity to publish.
         if (!context->multimodalInput.empty()) {
@@ -13341,6 +13347,8 @@ namespace fastllm {
             max_positions = kvMemConfig.maxTokens;
         }
         Prepare();
+        const bool dp = SupportsPrefillBatching();
+        if (dp) PrepareThreadTp();
         if (servingCache || (threadTpState && !threadTpState->ranks.empty() &&
             std::all_of(threadTpState->ranks.begin(), threadTpState->ranks.end(),
                 [](const auto &rank) { return rank->servingCache != nullptr; }))) return;
@@ -13397,9 +13405,11 @@ namespace fastllm {
         try {
             // As in paged AutoWarmup, load lazy weights before warming the
             // configured prefill chunk and both serving sampling paths.
-            run(1, 0, false);
+            // Populate real KV shapes on the attention owner so the scheduler
+            // can derive its byte budget for DP just as it does for TP.
+            run(dp ? std::max(1, std::min(64, max_positions)) : 1, 0, false);
 #ifdef USE_CUDA
-            if (!GetKVCacheInCPU() && Qwen4CudaOnlyDeviceMap(deviceMap)) {
+            if (!dp && !GetKVCacheInCPU() && Qwen4CudaOnlyDeviceMap(deviceMap)) {
                 WarmupNumaMoeWeights();
                 int context = max_positions;
                 if (GetMaxTokens() > 0) context = std::min(context, GetMaxTokens());
@@ -13438,7 +13448,7 @@ namespace fastllm {
                         cache[layer].second.dims[0] * cache[layer].second.dims[2];
                 }
             }
-            ReserveServingCache(cache);
+            if (!dp) ReserveServingCache(cache);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             const auto &reserved = threadTpState && !threadTpState->ranks.empty()
                 ? threadTpState->ranks.front()->servingCache : servingCache;

@@ -459,6 +459,9 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
         inputIds.dims.size() == 2 && inputIds.dims[0] == 1 &&
         inputIds.Count(0) == std::accumulate(seqLens.begin(), seqLens.end(), uint64_t(0)),
         "Qwen4 received an invalid request batch.");
+    if (SupportsPrefillBatching())
+        return ForwardDpRequests(inputIds, attentionMasks, positionIds, seqLens, caches,
+                                 generationConfigs, lastTokens, logits);
     PrepareWeights();
     std::lock_guard<std::mutex> servingGuard(decodeServingMutex);
     std::vector<std::vector<std::pair<Data, Data>>*> bound;
