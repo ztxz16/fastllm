@@ -15,6 +15,7 @@
 - **启动多模态预分配 (`--multimodal`)**: Qwen3.5 架构族（包括相应 Qwen3.8）和 Qwen4 的视觉权重与 CUDA 临时工作区在 KV cache 定容前分配，后续视觉编码复用固定工作区。默认关闭；开启后启动时间增加，可用 KV 容量相应减少。工作区按 processor 的单张图片/单个视频像素上限确定，多张图片逐张复用；修改 processor 上限后需重启，超出预算的 native 输入会报错。
   多模态特征和完整文本 embedding 保留在 CPU，文本 prefill 只上传当前分块。图片总量仍受上下文长度和系统内存限制，工作区不限制文本侧其他缓存。
   Qwen3.5 架构族的 CUDA 视觉跟随普通 `--tp` 的设备与比例，支持奇数卡，多卡时优先采用 TP 放置。Qwen4 纯 CUDA TP 在视觉块使用 FP16、注意力头数和 MLP 中间维度均可均分时，会把视觉块分到各卡；`--vision_device cuda:N` 可将 Qwen4 视觉固定到一张卡。`--vision_device cpu` 使用主存。
+- **禁用视频 (`--no_video`)**：服务在读取视频前拒绝视频请求，图片和文本可以正常使用。与 `--multimodal` 一起使用时，启动预留只看处理器的单张图片上限。单独使用时沿用按需分配。
 - **权重类型 (`--dtype`)**: 指定模型的权重类型，适用于读取Hugging Face模型时。可以指定为`float16`, `int8`, `int4`, `int4g`(int4分组量化)，例如：
 ```bash
 --dtype float16  # 使用float16权重（不量化）

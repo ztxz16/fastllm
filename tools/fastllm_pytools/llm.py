@@ -2381,11 +2381,10 @@ class model:
                             tool_choice = None, chat_template_kwargs = None) -> int:
         if enable_thinking is None:
             enable_thinking = self.enable_thinking
-        if images or videos:
-            self.validate_multimodal_request()
         multimodal_images = list(images or [])
         multimodal_videos = list(videos or [])
         if multimodal_images or multimodal_videos:
+            self.validate_multimodal_request(has_video=bool(multimodal_videos))
             architecture = self._get_architecture()
             if architecture == "Inkling2LoopForConditionalGeneration":
                 return self._inkling_image_prompt(self.trans_conversation(conversation), multimodal_images, multimodal_videos,
@@ -2942,7 +2941,7 @@ class model:
         multimodal_images = list(images or [])
         multimodal_videos = list(videos or [])
         if (len(multimodal_images) > 0 or len(multimodal_videos) > 0):
-            self.validate_multimodal_request()
+            self.validate_multimodal_request(has_video=bool(multimodal_videos))
             architecture = self._get_architecture()
             if architecture == "Inkling2LoopForConditionalGeneration":
                 if conversation is None:
@@ -3702,7 +3701,9 @@ class model:
             raise ValueError(error.decode("utf-8", errors="replace"))
         self._attention_dp_size = size
 
-    def validate_multimodal_request(self):
+    def validate_multimodal_request(self, *, has_video=False):
+        if has_video and getattr(self, "no_video", False):
+            raise ValueError("Video input is disabled by --no_video.")
         if getattr(self, "_attention_dp_size", 1) > 1:
             query = getattr(fastllm_lib, "get_multimodal_request_error", None)
             reason = query(self.model) if query else None

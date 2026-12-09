@@ -43,6 +43,12 @@ class MultimodalWarmupTest(unittest.TestCase):
             args.path = str(model / "model.gguf")
             apply_multimodal_warmup_env(args, True)
             self.assertEqual(os.environ["FASTLLM_QWEN35_MM_MAX_PATCHES"], "262144")
+            args = make_normal_parser("test").parse_args(["--no_video", "--path", folder])
+            apply_multimodal_warmup_env(args, True)
+            self.assertNotIn("FASTLLM_QWEN35_MM_MAX_PATCHES", os.environ)
+            args.multimodal = True
+            apply_multimodal_warmup_env(args, True)
+            self.assertEqual(os.environ["FASTLLM_QWEN35_MM_MAX_PATCHES"], "65536")
 
     def test_unsupported_model_fails_before_loading(self):
         with patch.dict(os.environ, {}, clear=True):

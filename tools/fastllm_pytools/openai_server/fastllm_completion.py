@@ -1408,6 +1408,8 @@ class FastLLmCompletion:
           if part_type == "video_url" or (
               part_type is None and "video_url" in it
           ):
+              if getattr(self.model, "no_video", False):
+                  self.model.validate_multimodal_request(has_video=True)
               video_url = self._extract_openai_video_url(it)
               video, temp_path = self._load_video_from_url(video_url)
               media.videos.append(video)

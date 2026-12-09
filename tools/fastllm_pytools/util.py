@@ -615,9 +615,10 @@ def apply_multimodal_warmup_env(args, supports_vision_workspace):
     if min(config["patch_size"], config["temporal_patch_size"], config["merge_size"]) <= 0:
         raise ValueError("Invalid multimodal patch size in processor configuration")
     patch_area = config["patch_size"] ** 2
-    # Do not divide the video limit by temporal_patch_size: short clips
-    # are padded after resizing and can consume the full pixel budget.
-    max_pixels = max(config["image_max_pixels"], config["video_max_pixels"])
+    max_pixels = config["image_max_pixels"]
+    if not getattr(args, "no_video", False):
+        # Short clips are padded after resizing and can consume the full video pixel budget.
+        max_pixels = max(max_pixels, config["video_max_pixels"])
     max_patches = max((max_pixels + patch_area - 1) // patch_area, config["merge_size"] ** 2)
     os.environ["FASTLLM_QWEN35_MM_MAX_PATCHES"] = str(max_patches)
 
@@ -1082,6 +1083,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help = 'Qwen3.5/Qwen4 视觉编码器设备: auto/cpu/cuda/cuda:N；Qwen3.5 CUDA视觉随普通TP设备与比例，多卡时cuda:N不单独覆盖')
     parser.add_argument('--multimodal', action = 'store_true',
                         help = 'Qwen3.5/Qwen3.8/Qwen4 启动时加载视觉权重，按处理器的单项图片/视频上限预留工作区，再分配 KV cache')
+    parser.add_argument('--no_video', '--no-video', action='store_true',
+                        help='禁用视频输入；启用 --multimodal 时只按单张图片上限预留视觉工作区')
     parser.add_argument('--tp', type = str, default = "", help = '线程级张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto。Duo 用此参数选择流水线和视频分块的 GPU，支持 1、2、4、8 张卡。')
     parser.add_argument('--attn-dp-size', type=int, default=1,
                         help='Attention DP组数；组内TP宽度为--tp总卡数/此值，支持DeepSeek V4.1及Naive/MiMo GPU路径')
@@ -2382,6 +2385,7 @@ def make_normal_llm_model(args, startup_progress = None):
                             indexer_tp_storage = indexer_storage,
                             pd_prefill = pd_prefill,
                             **({"dfly2_block_size": dfly2_block_size} if dfly2_block_size else {}))
+        model.no_video = getattr(args, "no_video", False)
         if hybrid_auto_plan is not None:
             model.hybrid_auto_plan = hybrid_auto_plan
         if is_clover_model:
