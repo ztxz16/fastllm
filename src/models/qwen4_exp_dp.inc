@@ -82,6 +82,48 @@
         }
         size_t next[2] = {};
         while (next[0] < queues[0].size() || next[1] < queues[1].size()) {
+            // Pack one-token continuations on each attention owner. Identical
+            // row counts let the existing EP collectives preserve rank/row order.
+            size_t pairs = 0;
+            while (next[0] + pairs < queues[0].size() && next[1] + pairs < queues[1].size()) {
+                bool decode = true;
+                for (int r = 0; r < 2; ++r) {
+                    const int i = queues[r][next[r] + pairs];
+                    decode &= lengths[i] == 1 &&
+                              tp.ranks[r]->requestStates.count(&caches[i]->front().first) != 0;
+                }
+                if (!decode) break;
+                ++pairs;
+            }
+            if (pairs > 1) {
+                tp.dpRows[0] = tp.dpRows[1] = int(pairs);
+                tp.RunRanks([&](int r) {
+                    auto &model = *tp.ranks[r];
+                    std::vector<BatchedRequest> local(pairs);
+                    std::vector<BatchedRequest*> batch;
+                    batch.reserve(pairs);
+                    for (size_t row = 0; row < pairs; ++row) {
+                        const int i = queues[r][next[r] + row];
+                        auto &req = local[row];
+                        req.cache = caches[i];
+                        req.state = &model.requestStates.at(&req.cache->front().first);
+                        req.config = &configs[i];
+                        req.resultIndex = i;
+                        req.input.CopyFrom(Data(FLOAT32, {1, 1},
+                            std::vector<float>{reinterpret_cast<const float*>(ids.cpuData)[offsets[i]]}));
+                        req.position.CopyFrom(*positions[i]);
+                        if (masks[i]) req.mask.CopyFrom(*masks[i]);
+                        if (i < int(last.units.size())) req.lastTokens.units.push_back(last.units[i]);
+                        if (logits && i < int(logits->size())) req.logits.push_back((*logits)[i]);
+                        batch.push_back(&req);
+                    }
+                    model.ForwardMtpBatch(batch);
+                    for (const auto &req : local) result[req.resultIndex] = req.output.at(0);
+                });
+                next[0] += pairs;
+                next[1] += pairs;
+                continue;
+            }
             int slot[2] = {-1, -1};
             for (int r = 0; r < 2; ++r)
                 if (next[r] < queues[r].size()) slot[r] = queues[r][next[r]];

@@ -12246,6 +12246,7 @@ namespace fastllm {
 #endif
 
 #include "qwen4_exp_batch.inc"
+#include "qwen4_exp_dp.inc"
 
     std::vector<int> Qwen4ExpModel::ForwardTarget(
             int batch,

@@ -1224,8 +1224,6 @@ namespace fastllm {
     }
 #endif
 
-#include "qwen4_exp_dp.inc"
-
     std::vector<int> Qwen4ExpModel::ForwardThreadTp(
         int batch, const Data &inputIds, const Data &attentionMask, const Data &positionIds,
         std::vector<std::pair<Data, Data>> &pastKeyValues, const GenerationConfig &generationConfig,
