@@ -35,7 +35,8 @@ namespace fastllm {
             const MoEExecutionPlan &plan,
             const Data &input, Data &output, bool reduceOutput,
             PrefillStageContext *, MoEPrepared *prepared,
-            const std::function<void()> &sharedGraph) {
+            const std::function<void()> &sharedGraph,
+            const Data *precomputedHalfInput) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         fastllm::cuda::nvfp4_tma_moe::OptInW4A4Scope optInW4A4Scope(
             useCustomMoeAtype && moeAtype == DataType::FP4_E2M1);
@@ -159,12 +160,31 @@ namespace fastllm {
                 return;
             }
         }
+        Data flattenedHalf;
+        const Data *halfView = nullptr;
+        if (precomputedHalfInput && precomputedHalfInput->cudaData &&
+            precomputedHalfInput->dataType == FLOAT16 && precomputedHalfInput->dims == input.dims) {
+            flattenedHalf.FakeFrom(*precomputedHalfInput, 0);
+            flattenedHalf.Resize(precomputedHalfInput->dims);
+            flattenedHalf.Reshape({input.dims[0] * input.dims[1], input.dims.back()});
+            halfView = &flattenedHalf;
+        }
+        const auto preinitMoeDevice = SelectSpecialWeightDevice(mlp + "experts.0.gateup_proj.weight", deviceLayer);
+        const auto preinitOutputDevice = SelectDeviceFromMap(deviceMap, deviceLayer + 1, block_cnt);
+        Data *preinitSharedOut = nullptr;
+        if (!prepared && !qwen4MtpDecodeEquivalentTarget && executionMode == ExecutionMode::Gpu &&
+            preinitMoeDevice == preinitOutputDevice && !bf16Reduction && !fp16Reduction &&
+            threadTpRank < 0 && fastllm::cuda::nvfp4_tma_moe::IsOptInW4A4Active() &&
+            flattened.dims[0] >= 256 && num_experts_per_tok == 8 && flattened.dims[1] == 2048 &&
+            &output != &input && (!output.cudaData || output.cudaData != input.cudaData)) {
+            preinitSharedOut = &output;
+        }
         qwen4::ResidentExpertPrefill expertPrefill;
         if (!prepared && !qwen4MtpDecodeEquivalentTarget && executionMode == ExecutionMode::Gpu) {
             projectedShared = expertPrefill.ProjectRouterAndShared(flattened, weight[mlp + "gate.weight"],
                 weight[mlp + "shared_expert.gateup_proj.weight"], weight[mlp + "shared_expert.down_proj.weight"],
                 weight[mlp + "shared_expert_gate.weight"], moeWeights, num_experts_per_tok, gpuPrefill,
-                routerLogits, sharedOutput);
+                routerLogits, sharedOutput, halfView, preinitSharedOut);
         }
 #endif
         if (prepared) {
@@ -300,7 +320,7 @@ namespace fastllm {
             if (reduceOutput) ThreadTpAllReduce(output);
             return;
         }
-        expertPrefill.FinishShared(sharedOutput);
+        expertPrefill.FinishShared(sharedOutput, preinitSharedOut);
 #endif
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (direct && fp16Reduction && executionMode == ExecutionMode::Gpu &&

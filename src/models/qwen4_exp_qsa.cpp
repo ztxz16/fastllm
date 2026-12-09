@@ -218,7 +218,8 @@ namespace fastllm {
                                       Data &qsaMask,
                                       Data &qsaIndices,
                                       Data *rawKeyCapture,
-                                      bool fixedCausalWidth) {
+                                      bool fixedCausalWidth,
+                                      const Data *preprojectedIndexQk) {
         const int batch = input.dims[0];
         const int sequence = input.dims[1];
         AssertInFastLLM(batch == 1 && sequence > 0,
@@ -226,10 +227,15 @@ namespace fastllm {
 
         const std::string indexer = attentionPrefix + "indexer.";
         Data typedInput, projected, query, currentRawKeys;
-        Qwen4AttentionInput(input, typedInput, this->dataType);
-        Linear(typedInput,
-               this->weight[indexer + "index_qk_proj.weight"],
-               Data(), projected);
+        if (preprojectedIndexQk && preprojectedIndexQk->cudaData) {
+            projected.FakeFrom(*preprojectedIndexQk, 0);
+            projected.Resize(preprojectedIndexQk->dims);
+        } else {
+            Qwen4AttentionInput(input, typedInput, this->dataType);
+            Linear(typedInput,
+                   this->weight[indexer + "index_qk_proj.weight"],
+                   Data(), projected);
+        }
         const int queryColumns =
             this->indexerHeads * this->indexerHeadDim;
         Data &indexNorm = this->weight[indexer + "q_layernorm.weight"];
@@ -1414,18 +1420,38 @@ namespace fastllm {
             Qwen4BindPagedIndex(pastKey, previousLength, PagedIndexTokenLimit(), state.indexerBlockKeyTensors[stateLayer]);
         }
 #endif
+        Data indexProjected, qGate, query, key, value, gate;
+        Qwen4PrefillTemporaries({&indexProjected, &qGate, &query, &key, &value, &gate});
+        bool preprojectedAll = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!projections && sequence > 1 && !qwen4MtpDecodeEquivalentTarget &&
+            typedInput.dataDevice == DataDevice::CUDA && typedInput.dataType == DataType::FLOAT16) {
+            const std::string indexKey = attention + "indexer.index_qk_proj.weight";
+            auto itIdx = this->weight.weight.find(indexKey);
+            if (itIdx != this->weight.weight.end()) {
+                Data *qsaWeights[] = {
+                    &itIdx->second,
+                    &this->weight[attention + "q_proj.weight"],
+                    &this->weight[attention + "k_proj.weight"],
+                    &this->weight[attention + "v_proj.weight"]
+                };
+                Data *qsaOutputs[] = {&indexProjected, &qGate, &key, &value};
+                preprojectedAll = qwen4::TryProjectQsaWithIndexer(typedInput, qsaWeights, qsaOutputs);
+            }
+        }
+#endif
         BuildQSAMask(stateLayer, attention, typedInput,
                      attentionMask, positionIds,
                      previousLength, qsaDeviceCompatibleMask,
-                     state, qsaMask, qsaIndices, qsaRawKeyCapture);
+                     state, qsaMask, qsaIndices, qsaRawKeyCapture, false,
+                     preprojectedAll ? &indexProjected : nullptr);
+        indexProjected.FreeSpace();
 
-        Data qGate, query, key, value, gate;
-        Qwen4PrefillTemporaries({&qGate, &query, &key, &value, &gate});
         if (projections) {
             qGate.CopyFrom(*projections->queryGate);
             key.CopyFrom(*projections->key);
             value.CopyFrom(*projections->value);
-        } else {
+        } else if (!preprojectedAll) {
             FullAttentionProjections prepared{&qGate, &key, &value};
             ProjectFullAttention(attention, typedInput, prepared);
         }
@@ -1484,11 +1510,7 @@ namespace fastllm {
                 cudaPositions.ToDevice(DataDevice::CUDA, qGate.dataDeviceIds);
                 positions = &cudaPositions;
             }
-            static const bool kDeferQsaGate = []() {
-                const char *e = std::getenv("FASTLLM_QWEN4_DEFER_QSA_GATE");
-                return !(e && std::string(e) == "0");
-            }();
-            const bool skipGateCopy = kDeferQsaGate && batch == 1 && sequence >= 32 &&
+            const bool skipGateCopy = batch == 1 && sequence >= 32 &&
                 qsaDeviceCompatibleMask && !qsaIndices.dims.empty() && qGate.dataType == FLOAT16;
             fusedPrepared = FastllmCudaQwen4AttentionPrepare(
                 qGate, key, value, qNorm, kNorm, *positions,
@@ -1555,6 +1577,7 @@ namespace fastllm {
         Data context, gatedContext;
         Qwen4PrefillTemporaries({&context, &gatedContext});
         bool fusedOutput = false;
+        bool fusedOutProj = false;
         const int attentionGroup = query.dims[0] / pastKey.dims[0];
         const float attentionScale =
             1.0f / std::sqrt((float)this->head_dim);
@@ -1564,8 +1587,16 @@ namespace fastllm {
             if (batch == 1 && qsaDeviceCompatibleMask && query.dataDevice == DataDevice::CUDA) {
                 Qwen4CudaDeviceGuard deviceGuard(query.dataDeviceIds);
                 if (sequence > 1) {
-                    fusedOutput = FastllmCudaQwen4GatedSparsePrefill(
-                        query, pastKey, pastValue, qsaIndices, deferredGate ? qGate : gate, gatedContext, attentionScale);
+                    if (!outputProjectionInput) {
+                        fusedOutProj = qwen4::TryGatedSparsePrefillOutProj(
+                            query, pastKey, pastValue, qsaIndices, deferredGate ? qGate : gate,
+                            this->weight[attention + "o_proj.weight"], output, attentionScale);
+                        fusedOutput = fusedOutProj;
+                    }
+                    if (!fusedOutput) {
+                        fusedOutput = FastllmCudaQwen4GatedSparsePrefill(
+                            query, pastKey, pastValue, qsaIndices, deferredGate ? qGate : gate, gatedContext, attentionScale);
+                    }
                 }
                 if (deferredGate) {
                     if (!fusedOutput) {
@@ -1640,8 +1671,10 @@ namespace fastllm {
             outputProjectionInput->CopyFrom(fusedOutput ? gatedContext : context);
             return;
         }
-        Linear(fusedOutput ? gatedContext : context,
-               this->weight[attention + "o_proj.weight"], Data(), output);
+        if (!fusedOutProj) {
+            Linear(fusedOutput ? gatedContext : context,
+                   this->weight[attention + "o_proj.weight"], Data(), output);
+        }
         ThreadTpAllReduce(output);
     }
 

@@ -1773,6 +1773,9 @@ bool FastllmCudaMatMulFloat32(const fastllm::Data &input, fastllm::Data &weight,
 bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
+// The half panel uses the same 1/256 weight convention as the W8A16 Linear GEMM.
+bool FastllmCudaCanUnpackBlockFp8LinearWeight(const fastllm::Data &weight);
+void FastllmCudaUnpackBlockFp8LinearWeight(fastllm::Data &weight, int firstRow, int rows, void *halfPanel);
 bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
     const fastllm::Data &input, fastllm::Data &output);
 // Requires dense, unrepacked weights on a single CUDA device.
@@ -2834,6 +2837,10 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128Swiglu(const fastllm::Data &input, 
 bool FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output, float alpha, bool overwrite, int n, int m, int k);
 bool FastllmCudaCutlassLinearFP8E4M3PerChannel(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaCutlassLinearFP8E4M3Block128(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
+bool FastllmCudaCutlassCanLinearFP8E4M3Block128(const fastllm::Data &weight, fastllm::DataType actType, int n, int m, int k);
+bool FastllmCudaCutlassAcquireFp8InputScratch(int rows, int cols, void **quantOut, float **scalesOut);
+bool FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(const void *quantInput, const float *inputScales, fastllm::Data &weight, fastllm::Data &output, int n, int m, int k);
+bool FastllmCudaCutlassLinearFP8E4M3Block128Multi(const fastllm::Data &input, fastllm::Data *const *weights, fastllm::Data *const *outputs, int count, const std::function<void()> &afterQuantize = {}, const std::function<void(int)> &afterEach = {});
 bool FastllmCudaCutlassLinearFP8E4M3Block128Add(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaCutlassLinearFP8E4M3Block128FromRMSNorm(const fastllm::Data &input, fastllm::Data &normWeight, float eps, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaCutlassLinearFP8E4M3Block128FromRMSNormMaterialize(

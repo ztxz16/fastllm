@@ -11,6 +11,9 @@
 #include "fastllm.h"
 #include "utils.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
+#include "devices/cuda/qwen4-w8a16-prefill-sm120.h"
+#endif
 #include "../fastllm-gguf-dequant.cuh"
 #include "fastllm-kernel-benchmark.cuh"
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
@@ -6705,8 +6708,9 @@ void fastllm::qwen4::SharedExpertTerms::Materialize(Data &output) const {
 #endif
 }
 
-bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &router, const Data &gateUp,
-        const Data &down, const Data &gate, Data &routerLogits, Data &sharedOutput, Data *halfInput, SharedExpertTerms *terms) {
+bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, Data &router, Data &gateUp,
+        Data &down, Data &gate, Data &routerLogits, Data &sharedOutput, Data *halfInput, SharedExpertTerms *terms,
+        const Data *precomputedHalf, Data *preinitOutput) {
 #ifdef CUDA_NO_TENSOR_CORE
     return false;
 #else
@@ -6715,8 +6719,12 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
         devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
         (input.dataType != FLOAT32 && input.dataType != FLOAT16) || !DenseOn(input, devices) || FastllmCudaGraphIsCapturing()) return false;
     const int rows = input.dims[0], width = input.dims[1];
+    const bool fp8Shared = gateUp.dataType == FP8_E4M3;
+    if (fp8Shared && (input.dataType != FLOAT32 || !FastllmCudaCanUnpackBlockFp8LinearWeight(gateUp) ||
+        !FastllmCudaCanUnpackBlockFp8LinearWeight(down) || !FastllmCudaCanUnpackBlockFp8LinearWeight(gate))) return false;
+    if (router.dataType != FLOAT16) return false;
     for (const Data *w : {&router, &gateUp, &down, &gate}) {
-        if (w->dataType != FLOAT16 || w->dims.size() != 2 || !DenseOn(*w, devices)) return false;
+        if ((!fp8Shared && w->dataType != FLOAT16) || w->dims.size() != 2 || !DenseOn(*w, devices)) return false;
     }
     const int inner = down.dims[1], experts = router.dims[0];
     if (width % 2 || inner > INT_MAX/2 || down.dims[0] != width ||
@@ -6724,13 +6732,13 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
         gateUp.dims != std::vector<int>{2 * inner, width} ||
         rows > INT_MAX / std::max({width, experts, 2 * inner})) return false;
 
-    if (terms && (terms->down.cudaData || terms->gate.cudaData)) return false;
+    if (terms && (terms->down.cudaData || terms->gate.cudaData || terms->preinitialized)) return false;
     if (SharesStorage(routerLogits, sharedOutput) || (halfInput &&
         (SharesStorage(*halfInput, routerLogits) || SharesStorage(*halfInput, sharedOutput)))) return false;
     for (const Data *out : {&routerLogits, &sharedOutput, halfInput}) {
         if (!out) continue;
         if (out->isFake || out->multiDeviceData) return false;
-        for (const Data *read : {&input, &router, &gateUp, &down, &gate})
+        for (const Data *read : std::initializer_list<const Data *>{&input, &router, &gateUp, &down, &gate})
             if (SharesStorage(*out, *read)) return false;
     }
     auto allocate = [&](Data &dst, DataType type, int columns) {
@@ -6739,37 +6747,90 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, const Data &route
     };
     const bool directFp16Router = (experts == 256);
     allocate(routerLogits, directFp16Router ? FLOAT16 : FLOAT32, experts);
-    if (terms) allocate(terms->down, FLOAT16, width);
-    else allocate(sharedOutput, FLOAT32, width);
     Data localActivation, projected, hidden, localScalar;
     Data &scalar = terms ? terms->gate : localScalar;
     const bool inputIsHalf = (input.dataType == FLOAT16);
+    const bool usePrecomputedHalf = !inputIsHalf && !halfInput && precomputedHalf &&
+        precomputedHalf->dataType == FLOAT16 && precomputedHalf->dims == input.dims &&
+        DenseOn(*precomputedHalf, devices);
     Data &activationBuf = halfInput ? *halfInput : localActivation;
-    if (!inputIsHalf) allocate(activationBuf, FLOAT16, width);
-    const Data &activation = inputIsHalf ? input : activationBuf;
-    allocate(projected, FLOAT16, std::max({2 * inner, directFp16Router ? 0 : experts, (halfInput || inputIsHalf) && !terms ? width : 0}));
-    allocate(hidden, FLOAT16, inner);
+    if (!inputIsHalf && !usePrecomputedHalf) allocate(activationBuf, FLOAT16, width);
+    const Data &activation = inputIsHalf ? input : (usePrecomputedHalf ? *precomputedHalf : activationBuf);
     allocate(scalar, FLOAT16, 1);
-    // Use the same contraction and rounding points as the independent FP32 Linear calls.
+
     auto handle = getFastllmCublasHandle();
     const half alpha = __float2half_rn(1.f), beta = __float2half_rn(0.f);
-    auto project = [&](const Data &w, const Data &from, Data &to) {
+    const int n = rows * width, r = rows * experts;
+    if (!inputIsHalf && !usePrecomputedHalf) {
+        if (fp8Shared) FastllmFloatToHalf(input.cudaData, activationBuf.cudaData, n);
+        else FastllmCudaFloat2HalfKernel<<<(n-1)/256+1, 256>>>((float *)input.cudaData, (half *)activationBuf.cudaData, n);
+    }
+    auto projectFp16 = [&](const Data &w, const Data &from, Data &to) {
         const int k = w.dims[0], m = w.dims[1];
         const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, k, rows, m, &alpha,
             w.cudaData, CUDA_R_16F, m, from.cudaData, CUDA_R_16F, m, &beta, to.cudaData,
             CUDA_R_16F, k, CUDA_R_16F, CUBLAS_GEMM_DEFAULT);
         AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS, "Qwen shared expert prefill GEMM failed.");
     };
-
-    const int n = rows * width, r = rows * experts;
-    if (!inputIsHalf) FastllmCudaFloat2HalfKernel<<<(n-1)/256+1, 256>>>((float *)input.cudaData, (half *)activationBuf.cudaData, n);
     if (directFp16Router) {
-        project(router, activation, routerLogits);
+        projectFp16(router, activation, routerLogits);
     } else {
-        project(router, activation, projected);
+        allocate(projected, FLOAT16, experts);
+        projectFp16(router, activation, projected);
         FastllmCudaHalf2FloatKernel<<<(r-1)/256+1, 256>>>((half *)projected.cudaData, (float *)routerLogits.cudaData, r);
     }
-    if ((width & 7) == 0 && rows >= 32 &&
+
+#ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
+    if (fp8Shared) {
+        bool canPreinit = (terms != nullptr && preinitOutput != nullptr &&
+                           !preinitOutput->isFake && !preinitOutput->multiDeviceData);
+        if (canPreinit) {
+            for (const Data *other : std::initializer_list<const Data *>{
+                     &input, &router, &gateUp, &down, &gate, &routerLogits, &sharedOutput,
+                     halfInput, precomputedHalf, &activation}) {
+                if (other && SharesStorage(*preinitOutput, *other)) {
+                    canPreinit = false;
+                    break;
+                }
+            }
+        }
+        const bool fuseGateToF32 = (!terms || canPreinit);
+        Data &nativeOut = canPreinit ? *preinitOutput : (terms ? terms->down : sharedOutput);
+        allocate(nativeOut, fuseGateToF32 ? FLOAT32 : FLOAT16, width);
+        if (TrySm120Fp8SharedExpert(activation, gateUp, down, gate, scalar, nativeOut, fuseGateToF32)) {
+            if (canPreinit) terms->preinitialized = true;
+            return true;
+        }
+    }
+#endif
+
+    if (terms) allocate(terms->down, FLOAT16, width);
+    else allocate(sharedOutput, FLOAT32, width);
+    allocate(projected, FLOAT16, std::max({2 * inner, directFp16Router ? 0 : experts, (halfInput || inputIsHalf) && !terms ? width : 0}));
+    allocate(hidden, FLOAT16, inner);
+    // Use the same contraction and rounding points as the independent FP32 Linear calls.
+    Data weightScratch;
+    if (fp8Shared) {
+        const int capacity = int(std::max(gateUp.Count(0), down.Count(0)));
+        AssertInFastLLM(PrepareOutput(weightScratch, FLOAT16, {capacity}, devices.front()),
+                        "Qwen shared expert weight scratch allocation failed.");
+    }
+    auto project = [&](Data &w, const Data &from, Data &to) {
+        const int k = w.dims[0], m = w.dims[1];
+        const bool fp8 = w.dataType == FP8_E4M3;
+        const void *matrix = w.cudaData;
+        if (fp8) {
+            FastllmCudaUnpackBlockFp8LinearWeight(w, 0, k, weightScratch.cudaData);
+            matrix = weightScratch.cudaData;
+        }
+        const half scale = fp8 ? __float2half_rn(256.f) : alpha;
+        const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, k, rows, m, &scale,
+            matrix, CUDA_R_16F, m, from.cudaData, CUDA_R_16F, m, &beta, to.cudaData,
+            CUDA_R_16F, k, CUDA_R_16F, CUBLAS_GEMM_DEFAULT);
+        AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS, "Qwen shared expert prefill GEMM failed.");
+    };
+
+    if (gate.dataType == FLOAT16 && (width & 7) == 0 && rows >= 32 &&
         (reinterpret_cast<uintptr_t>(activation.cudaData) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(gate.cudaData) & 15u) == 0u) {
         FastllmGemvFp16N1Kernel<<<(rows + 3) / 4, 128, 0, cudaStreamPerThread>>>(

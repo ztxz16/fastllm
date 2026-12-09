@@ -1,5 +1,6 @@
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
+#include "../ernie55/dispatch.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -291,11 +293,18 @@ __device__ inline uint8_t FastllmCutlassFloatToFp8Byte(float v) {
 }
 
 __device__ inline uint32_t FastllmCutlassPackFp8x4(float v0, float v1, float v2, float v3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t lo, hi;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v1), "f"(v0));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v3), "f"(v2));
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+#else
     uint32_t b0 = FastllmCutlassFloatToFp8Byte(v0);
     uint32_t b1 = FastllmCutlassFloatToFp8Byte(v1);
     uint32_t b2 = FastllmCutlassFloatToFp8Byte(v2);
     uint32_t b3 = FastllmCutlassFloatToFp8Byte(v3);
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+#endif
 }
 
 template <typename T>
@@ -925,10 +934,15 @@ static bool FastllmRunCutlassFp8Blockwise(
                                : cute::make_shape(batch, outFeatures, inFeatures, 1);
     typename GemmKernel::EpilogueArguments epilogueArgs{{}, output, cStride, output, dStride};
     cutlass::KernelHardwareInfo hwInfo;
-    int device = 0;
-    cudaGetDevice(&device);
+    const int device = FastllmCudaGetDevice();
     hwInfo.device_id = device;
-    hwInfo.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device);
+    static int sCachedSmCount[64] = {};
+    int smCount = (device >= 0 && device < 64) ? sCachedSmCount[device] : 0;
+    if (smCount <= 0) {
+        smCount = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device);
+        if (device >= 0 && device < 64 && smCount > 0) sCachedSmCount[device] = smCount;
+    }
+    hwInfo.sm_count = smCount;
 
     typename GemmKernel::Arguments args{
         cutlass::gemm::GemmUniversalMode::kGemm,
@@ -1121,6 +1135,161 @@ bool FastllmCudaCutlassLinearFP8E4M3Block128(
     fastllm::Data &output, int n, int m, int k) {
     return FastllmCudaCutlassLinearFP8E4M3Block128Impl(
         input, weight, bias, output, n, m, k, false);
+}
+
+bool FastllmCudaCutlassCanLinearFP8E4M3Block128(
+    const fastllm::Data &weight, fastllm::DataType actType, int n, int m, int k) {
+#if defined(FASTLLM_ENABLE_CUTLASS_FP8) && \
+    (defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) || defined(FASTLLM_CUTLASS_FP8_ENABLE_SM121))
+    using namespace fastllm_cuda_cutlass_fp8;
+    if (!fastllm::CudaCutlassFp8Allowed(n) || m <= 0 || k <= 0 || (m % 128) != 0 || (k % 128) != 0) return false;
+    if (actType != fastllm::DataType::FLOAT16 && actType != fastllm::DataType::BFLOAT16) return false;
+    if (weight.dataDevice != fastllm::DataDevice::CUDA || weight.cudaData == nullptr ||
+        weight.dataType != fastllm::DataType::FP8_E4M3 ||
+        weight.blockM != 128 || weight.blockK != 128 || weight.scales.empty() ||
+        FastllmCudaHasFp8MarlinLayout(weight)) return false;
+    const int arch = FastllmCudaRuntimeArch();
+    return FastllmCutlassFp8CompiledForRuntimeArch(arch);
+#else
+    (void)weight; (void)actType; (void)n; (void)m; (void)k;
+    return false;
+#endif
+}
+
+bool FastllmCudaCutlassAcquireFp8InputScratch(int rows, int cols, void **quantOut, float **scalesOut) {
+#if defined(FASTLLM_ENABLE_CUTLASS_FP8) && \
+    (defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) || defined(FASTLLM_CUTLASS_FP8_ENABLE_SM121))
+    using namespace fastllm_cuda_cutlass_fp8;
+    if (!quantOut || !scalesOut || rows <= 0 || cols <= 0 || (cols % 128) != 0) return false;
+    const int arch = FastllmCudaRuntimeArch();
+    if (!FastllmCutlassFp8CompiledForRuntimeArch(arch) || !FastllmCutlassUseWarpQuant()) return false;
+    FastllmCutlassFp8Scratch *scratch = nullptr;
+    if (!FastllmCutlassEnsureScratch(rows, cols, 0, scratch)) return false;
+    *quantOut = scratch->input;
+    *scalesOut = scratch->inputScales;
+    return true;
+#else
+    (void)rows; (void)cols; (void)quantOut; (void)scalesOut;
+    return false;
+#endif
+}
+
+bool FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+    const void *quantInput, const float *inputScales, fastllm::Data &weight,
+    fastllm::Data &output, int n, int m, int k) {
+#if defined(FASTLLM_ENABLE_CUTLASS_FP8) && \
+    (defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) || defined(FASTLLM_CUTLASS_FP8_ENABLE_SM121))
+    using namespace fastllm_cuda_cutlass_fp8;
+    if (!quantInput || !inputScales || !FastllmCudaCutlassCanLinearFP8E4M3Block128(weight, output.dataType, n, m, k) ||
+        output.dataDevice != fastllm::DataDevice::CUDA || output.cudaData == nullptr) return false;
+    FastllmCutlassFp8WeightCache *cache = nullptr;
+    cudaStream_t stream = 0;
+    if (!FastllmCutlassEnsureWeightCache(weight, m, k, stream, cache)) return false;
+    void *outputData = FastllmCudaPrepareOutput(output);
+    if (!outputData) return false;
+    bool ok = false;
+    if (output.dataType == fastllm::DataType::FLOAT16) {
+        ok = FastllmDispatchCutlassFp8Blockwise(
+            const_cast<cutlass::float_e4m3_t *>(static_cast<const cutlass::float_e4m3_t *>(quantInput)),
+            cache->weightTN, const_cast<float *>(inputScales), cache->weightScales,
+            static_cast<cutlass::half_t *>(outputData), n, k, m, stream);
+    } else {
+        ok = FastllmDispatchCutlassFp8Blockwise(
+            const_cast<cutlass::float_e4m3_t *>(static_cast<const cutlass::float_e4m3_t *>(quantInput)),
+            cache->weightTN, const_cast<float *>(inputScales), cache->weightScales,
+            static_cast<cutlass::bfloat16_t *>(outputData), n, k, m, stream);
+    }
+    FastllmCudaFinishOutput(output, outputData);
+    return ok;
+#else
+    (void)quantInput; (void)inputScales; (void)weight; (void)output; (void)n; (void)m; (void)k;
+    return false;
+#endif
+}
+
+bool FastllmCudaCutlassLinearFP8E4M3Block128Multi(
+    const fastllm::Data &input, fastllm::Data *const *weights, fastllm::Data *const *outputs, int count,
+    const std::function<void()> &afterQuantize, const std::function<void(int)> &afterEach) {
+#if defined(FASTLLM_ENABLE_CUTLASS_FP8) && \
+    (defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) || defined(FASTLLM_CUTLASS_FP8_ENABLE_SM121))
+    using namespace fastllm_cuda_cutlass_fp8;
+    if (count < 2 || count > 8 || !weights || !outputs || input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.cudaData == nullptr || input.dims.empty() ||
+        (input.dataType != fastllm::DataType::FLOAT16 && input.dataType != fastllm::DataType::BFLOAT16)) {
+        return false;
+    }
+    const int m = input.dims.back();
+    const uint64_t n64 = input.Count(0) / m;
+    if (n64 == 0 || n64 > INT_MAX) return false;
+    const int n = static_cast<int>(n64);
+    for (int i = 0; i < count; ++i) {
+        if (!weights[i] || !outputs[i] || weights[i]->dims.size() != 2 || weights[i]->dims[1] != m ||
+            outputs[i]->dataType != input.dataType || outputs[i]->dataDevice != fastllm::DataDevice::CUDA ||
+            outputs[i]->cudaData == nullptr) return false;
+        if (!FastllmCudaCutlassCanLinearFP8E4M3Block128(*weights[i], input.dataType, n, m, weights[i]->dims[0]))
+            return false;
+    }
+
+    FastllmCutlassFp8Scratch *scratch = nullptr;
+    FastllmCutlassFp8WeightCache *caches[8] = {};
+    cudaStream_t stream = 0;
+    if (!FastllmCutlassEnsureScratch(n, m, stream, scratch)) return false;
+    for (int i = 0; i < count; ++i) {
+        if (!FastllmCutlassEnsureWeightCache(*weights[i], m, weights[i]->dims[0], stream, caches[i]))
+            return false;
+    }
+
+    void *inputData = FastllmCudaPrepareInput(input);
+    if (!inputData) return false;
+    const int scaleCols = (m + 127) / 128;
+    if (FastllmCutlassUseWarpQuant() && (m % 128) == 0) {
+        constexpr int warpQuantWarps = 8;
+        const int tasks = n * scaleCols;
+        dim3 grid((tasks + warpQuantWarps - 1) / warpQuantWarps);
+        if (input.dataType == fastllm::DataType::FLOAT16) {
+            FastllmCutlassQuantInputFp8PackedWarpKernel<half, warpQuantWarps><<<grid, warpQuantWarps * 32, 0, stream>>>(
+                static_cast<const half *>(inputData), scratch->input, scratch->inputScales, n, m, scaleCols);
+        } else {
+            FastllmCutlassQuantInputFp8PackedWarpKernel<__nv_bfloat16, warpQuantWarps><<<grid, warpQuantWarps * 32, 0, stream>>>(
+                static_cast<const __nv_bfloat16 *>(inputData), scratch->input, scratch->inputScales, n, m, scaleCols);
+        }
+    } else {
+        dim3 grid(n, scaleCols);
+        if (input.dataType == fastllm::DataType::FLOAT16) {
+            FastllmCutlassQuantInputFp8Kernel<<<grid, 256, 0, stream>>>(
+                static_cast<const half *>(inputData), scratch->input, scratch->inputScales, n, m, scaleCols);
+        } else {
+            FastllmCutlassQuantInputFp8Kernel<<<grid, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16 *>(inputData), scratch->input, scratch->inputScales, n, m, scaleCols);
+        }
+    }
+    FastllmCudaFinishInput(input, inputData);
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    if (afterQuantize) afterQuantize();
+
+    bool ok = true;
+    for (int i = 0; i < count && ok; ++i) {
+        const int k = weights[i]->dims[0];
+        void *outputData = FastllmCudaPrepareOutput(*outputs[i]);
+        if (!outputData) { ok = false; break; }
+        if (input.dataType == fastllm::DataType::FLOAT16) {
+            ok = FastllmDispatchCutlassFp8Blockwise(
+                scratch->input, caches[i]->weightTN, scratch->inputScales, caches[i]->weightScales,
+                static_cast<cutlass::half_t *>(outputData), n, k, m, stream);
+        } else {
+            ok = FastllmDispatchCutlassFp8Blockwise(
+                scratch->input, caches[i]->weightTN, scratch->inputScales, caches[i]->weightScales,
+                static_cast<cutlass::bfloat16_t *>(outputData), n, k, m, stream);
+        }
+        FastllmCudaFinishOutput(*outputs[i], outputData);
+        if (ok && afterEach) afterEach(i);
+    }
+    return ok;
+#else
+    (void)input; (void)weights; (void)outputs; (void)count; (void)afterQuantize; (void)afterEach;
+    return false;
+#endif
 }
 
 bool FastllmCudaCutlassBf16Fp8Split(const fastllm::Data &input, fastllm::Data &weight,

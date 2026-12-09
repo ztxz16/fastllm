@@ -380,6 +380,7 @@ namespace fastllm {
         std::vector<int> dims = input.dims;
         dims.back() /= groups;
         output.dataType = input.dataType;
+        output.UpdateUnitSize();
         output.Resize(dims);
     }
 

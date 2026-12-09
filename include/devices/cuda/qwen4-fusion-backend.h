@@ -4,10 +4,9 @@ struct FastllmCudaQwen4QSARequest;
 
 namespace fastllm::qwen4 {
 bool RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups);
-void Memset0BatchAsync(void *const *ptrs, const size_t *bytes, int count);
 bool TryFusedPlePrefillInplace(
     const Data &embedding, Data &hyperResidual,
-    const Data &keyProjWeight, const Data &valueProjWeight,
+    Data &keyProjWeight, Data &valueProjWeight,
     const Data &normKeyWeight, const Data &normQueryWeight, const Data &normConvWeight,
     const Data &convWeight, const Data &historyIn, Data &historyOut,
     int hcCount, int convKernel, int dilation, float eps);
@@ -20,9 +19,15 @@ inline bool SupportsSingleProjectedMix(const Data &up, int groups) {
 enum class GdnProjectionPass { Forward, IndependentDecode, Verify };
 void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, Data &alphaWeight,
                 Data &qkv, Data &z, Data &beta, Data &alpha, GdnProjectionPass pass, bool independentRegions,
-                const std::function<void()> &qkvReady);
+                const std::function<void()> &qkvReady,
+                const Data *aLog = nullptr, const Data *dtBias = nullptr, bool *fusedGatesDone = nullptr);
 bool TryGdnVerifyLinear(const Data &input, const Data &weight, Data &output);
 bool TryProjectQsa(const Data &input, Data *const *weights, Data *const *outputs, bool decodeEquivalent);
+bool TryProjectQsaWithIndexer(const Data &input, Data *const *weights, Data *const *outputs);
+bool TryGatedSparsePrefillOutProj(const Data &query, const Data &key, const Data &value,
+                                  const Data &indices, const Data &gate, Data &oProjWeight,
+                                  Data &output, float scale);
+void Memset0BatchAsync(void *const *ptrs, const size_t *bytes, int count);
 
 // Down + injection -> SiLU / sigmoid -> up -> grouped residual mix.
 // A decline precedes all output writes. An error after submission propagates.
@@ -41,6 +46,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
                         Data &norm, Data &down, Data &up, Data *inject, Data *residual, Data &mixed,
                         Data *injection, DataType mixedType, int groups, float eps);
 // The result borrows the weight or caller-owned scratch for the duration of this HC block.
+DataType HyperPrefillMixType(const Data &weight, DataType preferred);
 Data *HyperPrefillWeight(Data &weight, Data &scratch, int device);
 constexpr int HyperPrefillTileRows = 2048;
 bool SupportsBFloat16Reduction();
@@ -75,25 +81,28 @@ std::shared_ptr<const PrefillL2Policy> TunePrefillL2(const std::vector<int> &dev
 
 struct SharedExpertTerms {
     Data down, gate;
+    bool preinitialized = false;
     void Materialize(Data &output) const;
 };
 
 struct ResidentExpertPrefill {
     bool ProjectRouterAndShared(const Data &input, Data &router, Data &gateUp, Data &down, Data &gate,
-            std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared);
+            std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared,
+            const Data *precomputedHalf = nullptr, Data *preinitOutput = nullptr);
     bool TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
             std::vector<Data*> &experts, bool bf16Output, Data &output, Data &gateUp, Data &middle);
     bool TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
             std::vector<Data*> &experts, DataType outputType, Data &output, Data &gateUp, Data &middle);
-    void FinishShared(Data &output) const;
+    void FinishShared(Data &output, const Data *preinitSource = nullptr) const;
 private:
     Data halfInput;
     SharedExpertTerms terms;
 };
 
-bool TryRouterSharedPrefill(const Data &input, const Data &router, const Data &gateUp, const Data &down,
-                            const Data &gate, Data &routerLogits, Data &sharedOutput, Data *halfInput = nullptr,
-                            SharedExpertTerms *terms = nullptr);
+bool TryRouterSharedPrefill(const Data &input, Data &router, Data &gateUp, Data &down,
+                            Data &gate, Data &routerLogits, Data &sharedOutput, Data *halfInput = nullptr,
+                            SharedExpertTerms *terms = nullptr, const Data *precomputedHalf = nullptr,
+                            Data *preinitOutput = nullptr);
 bool TryGdnDecayMask(Data &decay, const Data &kkt, Data &mask, Data &attention);
 bool TryPrepareIndexer(const Data &packed, const Data &weight, const Data &positions,
                        int heads, int channels, int rotary, float eps, float theta, Data &query, Data &key);

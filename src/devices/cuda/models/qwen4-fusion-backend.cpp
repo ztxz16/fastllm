@@ -1,4 +1,7 @@
 #include "devices/cuda/qwen4-fusion-backend.h"
+#ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
+#include "devices/cuda/qwen4-w8a16-prefill-sm120.h"
+#endif
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
@@ -36,13 +39,17 @@ bool TryTopExperts(const Data &input, const Data &weight, int top, bool normaliz
 
 bool SupportsBFloat16Reduction() { return FastllmCudaRuntimeArch() >= 80; }
 bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &router, Data &gateUp,
-        Data &down, Data &gate, std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared) {
+        Data &down, Data &gate, std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared,
+        const Data *precomputedHalf, Data *preinitOutput) {
     const bool reuse = prefill && FastllmCudaCanShareMarlinPrefillInput(
         experts.data(), experts.size(), uint64_t(input.dims.front()) * topK);
     const bool deferGate = reuse && ((experts[2]->dims.size() == 2 && experts[2]->dims[0] > 0) ||
         (experts.size() >= 6 && experts[4] && experts[4]->dims.size() == 2 && experts[4]->dims[0] > 0));
+    // The FP8 shared branch has a local W8A16 input. Routed A4 quantization still uses the FP32 residual.
     return TryRouterSharedPrefill(input, router, gateUp, down, gate, logits, shared,
-                                  reuse ? &halfInput : nullptr, deferGate ? &terms : nullptr);
+                                  reuse && gateUp.dataType == FLOAT16 ? &halfInput : nullptr,
+                                  deferGate ? &terms : nullptr, precomputedHalf,
+                                  deferGate ? preinitOutput : nullptr);
 }
 
 bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
@@ -52,12 +59,28 @@ bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const
 
 bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
         std::vector<Data*> &experts, DataType outputType, Data &output, Data &gateUp, Data &middle) {
+    if (terms.preinitialized) {
+        if (outputType != FLOAT32 || !output.cudaData || output.dataType != FLOAT32) return false;
+        return FastllmCudaTryMarlinPrefillAddSharedTyped(halfInput.cudaData ? halfInput : input, index, score,
+            output, output, gateUp, middle, experts.data(), experts.size(), outputType, nullptr);
+    }
     return FastllmCudaTryMarlinPrefillAddSharedTyped(halfInput.cudaData ? halfInput : input, index, score,
         terms.gate.cudaData ? terms.down : shared, output, gateUp, middle, experts.data(), experts.size(),
         outputType, terms.gate.cudaData ? &terms.gate : nullptr);
 }
 
-void ResidentExpertPrefill::FinishShared(Data &output) const {
+void ResidentExpertPrefill::FinishShared(Data &output, const Data *preinitSource) const {
+    if (terms.preinitialized) {
+        if (preinitSource && preinitSource->cudaData && preinitSource != &output) {
+            CudaDeviceScope guard(preinitSource->dataDeviceIds);
+            AssertInFastLLM(PrepareOutput(output, preinitSource->dataType, preinitSource->dims, FastllmCudaGetDevice()),
+                            "Qwen preinitialized shared output fallback allocation failed.");
+            AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                                output.cudaData, preinitSource->cudaData, preinitSource->GetBytes()),
+                            "Qwen preinitialized shared output fallback copy failed.");
+        }
+        return;
+    }
     if (terms.gate.cudaData) {
         CudaDeviceScope guard(terms.down.dataDeviceIds);
         terms.Materialize(output);
@@ -134,15 +157,44 @@ static bool TrySharedQuantizedProjections(const Data &input, Data *const *weight
                                    int count, const FastllmCudaGGUFProjectionHooks &hooks) {
     if (input.dataDevice != CUDA || input.dataType != FLOAT16 || input.dims.empty() || count < 2)
         return false;
+    bool allGguf = true, allFp8 = true;
     for (int i = 0; i < count; ++i) {
-        if (!weights[i] || !outputs[i] || weights[i]->dataType != DATA_GGUF_FORMAT ||
-            weights[i]->dims.size() != 2 || weights[i]->dims[1] != input.dims.back()) return false;
+        if (!weights[i] || !outputs[i] || weights[i]->dims.size() != 2 ||
+            weights[i]->dims[1] != input.dims.back()) return false;
+        allGguf = allGguf && (weights[i]->dataType == DATA_GGUF_FORMAT);
+        allFp8 = allFp8 && (weights[i]->dataType == FP8_E4M3);
     }
+    if (!allGguf && !allFp8) return false;
     CudaDeviceScope guard(input.dataDeviceIds);
+    const int dev = FastllmCudaGetDevice();
+    if (allFp8) {
+#ifndef USE_ROCM
+        const int m = input.dims.back();
+        const uint64_t n64 = input.Count(0) / m;
+        if (n64 == 0 || n64 > INT_MAX) return false;
+        const int n = static_cast<int>(n64);
+        for (int i = 0; i < count; ++i) {
+            if (!FastllmCudaCutlassCanLinearFP8E4M3Block128(*weights[i], input.dataType, n, m, weights[i]->dims[0]))
+                return false;
+        }
+        auto dims = input.dims;
+        for (int i = 0; i < count; ++i) {
+            dims.back() = weights[i]->dims[0];
+            if (!PrepareOutput(*outputs[i], input.dataType, dims, dev)) return false;
+        }
+        auto afterQuant = [&] {
+            if (hooks.preparing) hooks.preparing();
+            if (hooks.prepared) hooks.prepared();
+        };
+        return FastllmCudaCutlassLinearFP8E4M3Block128Multi(input, weights, outputs, count, afterQuant, hooks.projected);
+#else
+        return false;
+#endif
+    }
     auto dims = input.dims;
     for (int i = 0; i < count; ++i) {
         dims.back() = weights[i]->dims[0];
-        if (!PrepareOutput(*outputs[i], input.dataType, dims, FastllmCudaGetDevice())) return false;
+        if (!PrepareOutput(*outputs[i], input.dataType, dims, dev)) return false;
     }
     return FastllmCudaGGUFLinearShared(input, weights, outputs, count, hooks);
 }
@@ -220,7 +272,9 @@ bool TryGdnVerifyLinear(const Data &input, const Data &weight, Data &output) {
 
 void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, Data &alphaWeight,
                 Data &qkv, Data &z, Data &beta, Data &alpha, GdnProjectionPass pass, bool independentRegions,
-                const std::function<void()> &qkvReady) {
+                const std::function<void()> &qkvReady,
+                const Data *aLog, const Data *dtBias, bool *fusedGatesDone) {
+    if (fusedGatesDone) *fusedGatesDone = false;
     const Data *weights[] = {
         &qkvWeight, &zWeight, &betaWeight, &alphaWeight};
     Data *outputs[] = {&qkv, &z, &beta, &alpha};
@@ -234,6 +288,9 @@ void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, D
         return;
     }
     auto projectGates = [&] {
+#ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
+        if (TrySm120Fp8GdnProjAb(input, betaWeight, alphaWeight, beta, alpha, aLog, dtBias, fusedGatesDone)) return;
+#endif
         const Data *weights[] = {&betaWeight, &alphaWeight};
         Data *outputs[] = {&beta, &alpha};
         if (!TryMultiLinear(input, weights, outputs, 2, true)) {
@@ -290,6 +347,10 @@ bool TryProjectQsa(const Data &input, Data *const *weights, Data *const *outputs
     }
     return TrySharedQuantizedProjections(input, weights, outputs, 3, {}) ||
            TryMultiLinear(input, weights, outputs, 3, decodeEquivalent);
+}
+
+bool TryProjectQsaWithIndexer(const Data &input, Data *const *weights, Data *const *outputs) {
+    return TrySharedQuantizedProjections(input, weights, outputs, 4, {});
 }
 
 int HyperProjectTcMaxN() {

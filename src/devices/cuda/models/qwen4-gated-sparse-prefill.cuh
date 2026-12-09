@@ -60,20 +60,37 @@ __device__ __forceinline__ unsigned LoadKvPair(const void *base, uint64_t elemOf
 // One CTA owns one query row and one KV head. Supports both FP16 and FP8 KV,
 // fused gate or raw [heads, rows, Dim] output, and optional skip of groups
 // already handled by UnionPage4Sm80 (planCounts[row >> 3] >= 0).
-template <bool FP8 = false, bool FusedGate = true>
+template <bool FP8 = false, bool FusedGate = true, bool QuantFp8 = false>
 __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, const void *key, const void *value,
         const int *indices, const half *gate, half *output, int rows, int heads, int groups,
         int length, int width, uint64_t keyStride, uint64_t valueStride,
         float scale, Qwen4CacheAddress address, const int32_t *planCounts = nullptr,
-        int gateHeadStride = Dim, int gateHeadOffset = 0) {
+        int gateHeadStride = Dim, int gateHeadOffset = 0,
+        const int32_t *overflowGroups = nullptr, const int32_t *overflowCount = nullptr,
+        uint8_t *quantOut = nullptr, float *scalesOut = nullptr) {
 #if __CUDA_ARCH__ >= 800
-    const int row = blockIdx.x, kvHead = blockIdx.y, firstHead = kvHead * groups;
-    if (planCounts && planCounts[row >> 3] >= 0) return;
+    const int kvHead = blockIdx.y, firstHead = kvHead * groups;
+    int totalWork = rows;
+    if (overflowCount != nullptr) {
+        const int nOv = *overflowCount;
+        if (nOv <= 0) return;
+        totalWork = nOv * 8;
+    }
     extern __shared__ __align__(16) char storage[];
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, group = lane / 4, pair = (lane % 4) * 2;
     const int pitch = (width + 15) / 16 * 16;
     half *scores = reinterpret_cast<half *>(storage);
     int *valueRows = reinterpret_cast<int *>(scores + groups * pitch);
+    for (int work = blockIdx.x; work < totalWork; work += gridDim.x) {
+    int row;
+    if (overflowCount != nullptr) {
+        const int g = overflowGroups[work >> 3];
+        row = (g << 3) + (work & 7);
+        if (row >= rows) continue;
+    } else {
+        row = work;
+        if (planCounts && planCounts[row >> 3] >= 0) continue;
+    }
     const int *selected = indices + uint64_t(row) * width;
     for (int col = threadIdx.x; col < pitch; col += blockDim.x) {
         const int token = col < width ? selected[col] : -1;
@@ -181,29 +198,103 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
             Mma(acc[n], a, b);
         }
     }
+    if constexpr (QuantFp8 && FusedGate) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+        const int t = lane & 3;
+        const int hb = warp >> 3;
+        const int wInHb = warp & 7;
+        float gVals[2][cols / 8][2];
+        float wMax[2] = {0.0f, 0.0f};
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const int localHead = group + h * 8;
-        if (localHead >= groups) continue;
-        const uint64_t headIdx = uint64_t(row) * heads + firstHead + localHead;
-        const uint64_t base = FusedGate
-            ? headIdx * Dim + offset
-            : (uint64_t(firstHead + localHead) * rows + row) * Dim + offset;
-        const uint64_t gateBase = FusedGate
-            ? headIdx * uint64_t(gateHeadStride) + uint64_t(gateHeadOffset) + offset
-            : 0ULL;
+        for (int h = 0; h < 2; ++h) {
+            const int localHead = group + h * 8;
+            const bool active = (localHead < groups);
+            float m = 0.0f;
+            if (active) {
+                const uint64_t headIdx = uint64_t(row) * heads + firstHead + localHead;
+                const uint64_t gateBase = headIdx * uint64_t(gateHeadStride) + uint64_t(gateHeadOffset) + offset;
 #pragma unroll
-        for (int n = 0; n < cols / 8; ++n) {
-            const uint64_t dst = base + n * 8;
-            if constexpr (FusedGate) {
-                const half2 g = *reinterpret_cast<const half2 *>(gate + gateBase + n * 8);
-                *reinterpret_cast<half2 *>(output + dst) = __halves2half2(
-                    Qwen4AttentionGate(__float2half_rn(acc[n][2*h]), __low2half(g)),
-                    Qwen4AttentionGate(__float2half_rn(acc[n][2*h+1]), __high2half(g)));
-            } else {
-                *reinterpret_cast<half2 *>(output + dst) = __floats2half2_rn(acc[n][2*h], acc[n][2*h+1]);
+                for (int n = 0; n < cols / 8; ++n) {
+                    const half2 g = *reinterpret_cast<const half2 *>(gate + gateBase + n * 8);
+                    const float v0 = __half2float(Qwen4AttentionGate(__float2half_rn(acc[n][2 * h]), __low2half(g)));
+                    const float v1 = __half2float(Qwen4AttentionGate(__float2half_rn(acc[n][2 * h + 1]), __high2half(g)));
+                    gVals[h][n][0] = v0;
+                    gVals[h][n][1] = v1;
+                    m = fmaxf(m, fmaxf(fabsf(v0), fabsf(v1)));
+                }
+            }
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            wMax[h] = m;
+        }
+        __syncthreads();
+        float *shMax = reinterpret_cast<float *>(storage);
+        if (t == 0) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int localHead = group + h * 8;
+                if (localHead < groups) {
+                    shMax[(localHead * 2 + hb) * 8 + wInHb] = wMax[h];
+                }
             }
         }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int localHead = group + h * 8;
+            if (localHead >= groups) continue;
+            float maxAbs = 0.0f;
+            const float *mPtr = shMax + (localHead * 2 + hb) * 8;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                maxAbs = fmaxf(maxAbs, mPtr[w]);
+            }
+            const float sc = fmaxf(maxAbs, 1.0e-10f) * (1.0f / 448.0f);
+            if (wInHb == 0 && t == 0) {
+                scalesOut[size_t((firstHead + localHead) * 2 + hb) * rows + row] = sc;
+            }
+            const float invSc = 1.0f / sc;
+            const uint64_t headIdx = uint64_t(row) * heads + firstHead + localHead;
+            const uint64_t base = headIdx * Dim + offset;
+#pragma unroll
+            for (int n = 0; n < cols / 8; ++n) {
+                uint16_t packed;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+                    : "=h"(packed)
+                    : "f"(gVals[h][n][1] * invSc), "f"(gVals[h][n][0] * invSc));
+                *reinterpret_cast<uint16_t *>(quantOut + base + n * 8) = packed;
+            }
+        }
+#endif
+    } else {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int localHead = group + h * 8;
+            if (localHead >= groups) continue;
+            const uint64_t headIdx = uint64_t(row) * heads + firstHead + localHead;
+            const uint64_t base = FusedGate
+                ? headIdx * Dim + offset
+                : (uint64_t(firstHead + localHead) * rows + row) * Dim + offset;
+            const uint64_t gateBase = FusedGate
+                ? headIdx * uint64_t(gateHeadStride) + uint64_t(gateHeadOffset) + offset
+                : 0ULL;
+#pragma unroll
+            for (int n = 0; n < cols / 8; ++n) {
+                const uint64_t dst = base + n * 8;
+                if constexpr (FusedGate) {
+                    const half2 g = *reinterpret_cast<const half2 *>(gate + gateBase + n * 8);
+                    *reinterpret_cast<half2 *>(output + dst) = __halves2half2(
+                        Qwen4AttentionGate(__float2half_rn(acc[n][2*h]), __low2half(g)),
+                        Qwen4AttentionGate(__float2half_rn(acc[n][2*h+1]), __high2half(g)));
+                } else {
+                    *reinterpret_cast<half2 *>(output + dst) = __floats2half2_rn(acc[n][2*h], acc[n][2*h+1]);
+                }
+            }
+        }
+    }
+    if (work + gridDim.x < totalWork) {
+        __syncthreads();
+    }
     }
 #endif
 }
@@ -579,7 +670,7 @@ __device__ __forceinline__ void MmaF32Full(float d[4], const unsigned a[4], unsi
 // Eliminates cross-warp qkPartF32 & shP shared memory, reduces barriers 4x, overlaps V cp.async
 // behind in-register online softmax, skips accO rescaling when alpha==1, and uses ldmatrix.x4.
 // Exact 49,152 B static SMEM (2 CTAs/SM on SM120) with 0 local spills.
-template <bool FP8, bool FusedGate>
+template <bool FP8, bool FusedGate, bool QuantFp8 = false>
 __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
         const half * __restrict__ query,
         const void * __restrict__ key,
@@ -591,7 +682,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
         half * __restrict__ output,
         int sequence, int heads, int keyLen, int maxPlanPages,
         uint64_t keyStride, uint64_t valueStride, float scale,
-        Qwen4CacheAddress address, int gateHeadStride = 256, int gateHeadOffset = 0) {
+        Qwen4CacheAddress address, int gateHeadStride = 256, int gateHeadOffset = 0,
+        uint8_t * __restrict__ quantOut = nullptr, float * __restrict__ scalesOut = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int g = blockIdx.x;
     const int kvHead = blockIdx.y;
@@ -678,23 +770,60 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
 
     __syncthreads();
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    constexpr bool warpPlan = !FP8 && FusedGate && QuantFp8;
+#else
+    constexpr bool warpPlan = false;
+#endif
+    // Eight lanes resolve independent union pages before the next QK iteration.
+    struct LanePage { uint32_t mask; uint64_t key, value; bool valid; };
+    auto readPage = [&](int base) {
+        const bool inPlan = lane < 8 && base + lane < pageCount;
+        const uint32_t mask = inPlan ? __ldg(gMasks + base + lane) : 0;
+        const int pg = inPlan ? __ldg(gPages + base + lane) : -1;
+        const int tok = pg < 0 || !(mask & (0xffu << (kvRowOff * 8))) ? -1 : pg * 4 + kvRowOff;
+        const bool valid = static_cast<unsigned>(tok) < static_cast<unsigned>(keyLen);
+        return LanePage{mask, valid ? resolveOff(false,tok) : 0, valid ? resolveOff(true,tok) : 0, valid};
+    };
+    LanePage current{};
+    if constexpr (warpPlan) current = readPage(0);
     for (int pBase = 0; pBase < pageCount; pBase += 8) {
+        const uint32_t laneMask = current.mask;
+        const uint64_t laneKey = current.key, laneVal = current.value;
+        const unsigned validPages = warpPlan ? __ballot_sync(0xffffffffu, current.valid) : 0;
         int tokIds[8];
+        auto lookupValue = [&](int s, bool &valid) -> uint64_t {
+            if constexpr (warpPlan) {
+                valid = (validPages & (1u << s)) != 0;
+                return __shfl_sync(0xffffffffu, laneVal, s) + kvCol;
+            } else {
+                const int tok = tokIds[s];
+                valid = unsigned(tok) < unsigned(keyLen);
+                return valid ? resolveOff(true, tok) + kvCol : 0;
+            }
+        };
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             const int r = s * 4 + kvRowOff;
-            const bool vp = (pBase + s < pageCount);
-            const uint32_t pm = vp ? __ldg(&gMasks[pBase + s]) : 0u;
-            const uint8_t tm = static_cast<uint8_t>((pm >> (kvRowOff * 8)) & 0xffu);
-            const int pg = vp ? __ldg(&gPages[pBase + s]) : -1;
-            const int tok = (pg >= 0 && tm) ? (pg * 4 + kvRowOff) : -1;
-            tokIds[s] = tok;
-            const bool valid = (tok >= 0 && tok < keyLen);
+            bool valid;
+            uint64_t kOff;
+            if constexpr (warpPlan) {
+                valid = (validPages & (1u << s)) != 0;
+                kOff = __shfl_sync(0xffffffffu, laneKey, s) + kvCol;
+            } else {
+                const bool inPlan = pBase + s < pageCount;
+                const uint32_t mask = inPlan ? __ldg(gMasks + pBase + s) : 0;
+                const int page = inPlan ? __ldg(gPages + pBase + s) : -1;
+                const int tok = page < 0 || !(mask & (0xffu << (kvRowOff * 8))) ? -1 : page * 4 + kvRowOff;
+                tokIds[s] = tok;
+                valid = unsigned(tok) < unsigned(keyLen);
+                kOff = valid ? resolveOff(false, tok) + kvCol : 0;
+            }
             if constexpr (FP8) {
-                const uint4 kVec = valid ? LoadKv8<true>(key, resolveOff(false, tok) + kvCol) : make_uint4(0, 0, 0, 0);
+                const uint4 kVec = valid ? LoadKv8<true>(key, kOff) : make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4 *>(&shKV[r][SwizzleCol8(r, kvCol8) << 3]) = kVec;
             } else {
-                const half *kPtr = valid ? (static_cast<const half *>(key) + resolveOff(false, tok) + kvCol)
+                const half *kPtr = valid ? (static_cast<const half *>(key) + kOff)
                                          : static_cast<const half *>(key);
                 CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], kPtr, valid);
             }
@@ -729,15 +858,16 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
 #pragma unroll
             for (int s = 0; s < 8; ++s) {
                 const int r = s * 4 + kvRowOff;
-                const int tok = tokIds[s];
-                const bool valid = (tok >= 0 && tok < keyLen);
-                const half *vPtr = valid ? (static_cast<const half *>(value) + resolveOff(true, tok) + kvCol)
+                bool valid;
+                const uint64_t vOff = lookupValue(s, valid);
+                const half *vPtr = valid ? (static_cast<const half *>(value) + vOff)
                                          : static_cast<const half *>(value);
                 CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], vPtr, valid);
             }
             CpAsyncCommitGroup();
         }
 
+        if constexpr (warpPlan) current = readPage(pBase + 8);
         // 100% In-register online softmax across 32 keys.
         float s0[8], s1[8];
         float tm0 = -1.0e38f, tm1 = -1.0e38f;
@@ -745,7 +875,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const int pIdx = nt * 2 + (t >> 1);
-            const uint32_t pm = (pBase + pIdx < pageCount) ? __ldg(&gMasks[pBase + pIdx]) : 0u;
+            const uint32_t pm = warpPlan ? __shfl_sync(0xffffffffu, laneMask, pIdx)
+                    : (pBase + pIdx < pageCount ? __ldg(gMasks + pBase + pIdx) : 0u);
             const int shift0 = (t & 1) * 16;
             const uint8_t mk0 = static_cast<uint8_t>((pm >> shift0) & 0xffu);
             const uint8_t mk1 = static_cast<uint8_t>((pm >> (shift0 + 8)) & 0xffu);
@@ -812,9 +943,9 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
 #pragma unroll
             for (int s = 0; s < 8; ++s) {
                 const int r = s * 4 + kvRowOff;
-                const int tok = tokIds[s];
-                const bool valid = (tok >= 0 && tok < keyLen);
-                const uint4 vVec = valid ? LoadKv8<true>(value, resolveOff(true, tok) + kvCol) : make_uint4(0, 0, 0, 0);
+                bool valid;
+                const uint64_t vOff = lookupValue(s, valid);
+                const uint4 vVec = valid ? LoadKv8<true>(value, vOff) : make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4 *>(&shKV[r][SwizzleCol8(r, kvCol8) << 3]) = vVec;
             }
             __syncthreads();
@@ -842,14 +973,66 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
 
     const float inv0 = (rowSum0 > 0.f) ? (1.f / rowSum0) : 0.f;
     const float inv1 = (rowSum1 > 0.f) ? (1.f / rowSum1) : 0.f;
+    if constexpr (QuantFp8 && FusedGate) {
+        if (pageCount == 0) __syncthreads();
+    }
     auto writeRow = [&](int qBit, float inv, int idxOff) {
         if (qBit >= activeQ) return;
         const uint64_t hIdx = uint64_t(qStart + qBit) * heads + firstHead + group;
+        const half *gRow = FusedGate ? (gate + hIdx * uint64_t(gateHeadStride) + uint64_t(gateHeadOffset)) : nullptr;
+        if constexpr (QuantFp8 && FusedGate) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+            uint8_t *shOut = reinterpret_cast<uint8_t *>(shQ);
+            uint8_t *shRow = shOut + (qBit * 8 + group) * 256;
+#pragma unroll
+            for (int hb = 0; hb < 2; ++hb) {
+                const int jBase = hb * 16;
+                float maxAbs = 0.0f;
+#pragma unroll
+                for (int jj = 0; jj < 16; ++jj) {
+                    const int j = jBase + jj;
+                    const int col = j * 8 + pair;
+                    const half2 oVal = __floats2half2_rn(accO[j][idxOff + 0] * inv, accO[j][idxOff + 1] * inv);
+                    const half2 gVal = *reinterpret_cast<const half2 *>(gRow + col);
+                    const float v0 = __half2float(Qwen4AttentionGate(__low2half(oVal), __low2half(gVal)));
+                    const float v1 = __half2float(Qwen4AttentionGate(__high2half(oVal), __high2half(gVal)));
+                    accO[j][idxOff + 0] = v0;
+                    accO[j][idxOff + 1] = v1;
+                    maxAbs = fmaxf(maxAbs, fmaxf(fabsf(v0), fabsf(v1)));
+                }
+                maxAbs = fmaxf(maxAbs, __shfl_xor_sync(0xffffffffu, maxAbs, 1));
+                maxAbs = fmaxf(maxAbs, __shfl_xor_sync(0xffffffffu, maxAbs, 2));
+                const float sc = fmaxf(maxAbs, 1.0e-10f) * (1.0f / 448.0f);
+                if (t == 0) {
+                    scalesOut[size_t((firstHead + group) * 2 + hb) * sequence + (qStart + qBit)] = sc;
+                }
+                const float invSc = 1.0f / sc;
+#pragma unroll
+                for (int jj = 0; jj < 16; ++jj) {
+                    const int j = jBase + jj;
+                    const int col = j * 8 + pair;
+                    uint16_t packed;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+                        : "=h"(packed)
+                        : "f"(accO[j][idxOff + 1] * invSc), "f"(accO[j][idxOff + 0] * invSc));
+                    *reinterpret_cast<uint16_t *>(shRow + col) = packed;
+                }
+            }
+            __syncwarp();
+            uint4 *shOut4 = reinterpret_cast<uint4 *>(shOut + (qBit * 8) * 256);
+            uint4 *gOut4 = reinterpret_cast<uint4 *>(
+                quantOut + (uint64_t(qStart + qBit) * heads + firstHead) * 256ULL);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                gOut4[i * 32 + lane] = shOut4[i * 32 + lane];
+            }
+#endif
+            return;
+        }
         const uint64_t rowBase = FusedGate
             ? hIdx * 256ULL
             : (uint64_t(firstHead + group) * sequence + (qStart + qBit)) * 256ULL;
         half *dst = output + rowBase;
-        const half *gRow = FusedGate ? (gate + hIdx * uint64_t(gateHeadStride) + uint64_t(gateHeadOffset)) : nullptr;
 #pragma unroll
         for (int j = 0; j < 32; ++j) {
             const int col = j * 8 + pair;
@@ -875,10 +1058,11 @@ static void LaunchUnionPrefill(const half *query, const void *key, const void *v
         const int32_t *planPages, const uint32_t *planMasks, const int32_t *planCounts,
         int rows, int heads, int kvHeads, int groups, int keyLength, int width, int maxPlanPages,
         uint64_t keyStride, uint64_t valueStride, float scale, Qwen4CacheAddress address, size_t fallbackShared,
-        int gateHeadStride = 256, int gateHeadOffset = 0) {
+        int gateHeadStride = 256, int gateHeadOffset = 0,
+        const int32_t *overflowGroups = nullptr, const int32_t *overflowCount = nullptr) {
     const dim3 grid((rows + 7) / 8, kvHeads);
     if ((FusedGate || !FP8) && !address.residentSlots) {
-        UnionPage4FullDSm80<FP8, FusedGate><<<grid, 128, 0, cudaStreamPerThread>>>(
+        UnionPage4FullDSm80<FP8, FusedGate, false><<<grid, 128, 0, cudaStreamPerThread>>>(
             query, key, value, planPages, planMasks, planCounts, gate, output,
             rows, heads, keyLength, maxPlanPages, keyStride, valueStride, scale, address, gateHeadStride, gateHeadOffset);
     } else {
@@ -887,9 +1071,35 @@ static void LaunchUnionPrefill(const half *query, const void *key, const void *v
             rows, heads, keyLength, maxPlanPages, keyStride, valueStride, scale, address, gateHeadStride, gateHeadOffset);
     }
     // A negative plan count leaves that query group to the per-row kernel.
-    PagedGated<FP8, FusedGate><<<dim3(rows, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
+    // When overflowGroups/overflowCount are provided, use a compact persistent grid so the common
+    // zero-overflow case exits in a single wave instead of launching rows * kvHeads no-op CTAs.
+    const int fallbackGridX = overflowCount
+        ? std::max(1, std::min(rows, std::max(1, 110 / std::max(1, kvHeads))))
+        : rows;
+    PagedGated<FP8, FusedGate, false><<<dim3(fallbackGridX, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
         query, key, value, indices, gate, output, rows, heads, groups, keyLength, width,
-        keyStride, valueStride, scale, address, planCounts, gateHeadStride, gateHeadOffset);
+        keyStride, valueStride, scale, address, planCounts, gateHeadStride, gateHeadOffset,
+        overflowGroups, overflowCount);
+}
+
+template <bool FP8>
+static void LaunchUnionPrefillQuantFp8(const half *query, const void *key, const void *value,
+        const int *indices, const half *gate, uint8_t *quantOut, float *scalesOut,
+        const int32_t *planPages, const uint32_t *planMasks, const int32_t *planCounts,
+        int rows, int heads, int kvHeads, int groups, int keyLength, int width, int maxPlanPages,
+        uint64_t keyStride, uint64_t valueStride, float scale, Qwen4CacheAddress address, size_t fallbackShared,
+        int gateHeadStride, int gateHeadOffset,
+        const int32_t *overflowGroups, const int32_t *overflowCount) {
+    const dim3 grid((rows + 7) / 8, kvHeads);
+    UnionPage4FullDSm80<FP8, true, true><<<grid, 128, 0, cudaStreamPerThread>>>(
+        query, key, value, planPages, planMasks, planCounts, gate, nullptr,
+        rows, heads, keyLength, maxPlanPages, keyStride, valueStride, scale, address,
+        gateHeadStride, gateHeadOffset, quantOut, scalesOut);
+    const int fallbackGridX = std::max(1, std::min(rows, std::max(1, 110 / std::max(1, kvHeads))));
+    PagedGated<FP8, true, true><<<dim3(fallbackGridX, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
+        query, key, value, indices, gate, nullptr, rows, heads, groups, keyLength, width,
+        keyStride, valueStride, scale, address, planCounts, gateHeadStride, gateHeadOffset,
+        overflowGroups, overflowCount, quantOut, scalesOut);
 }
 
 } // namespace qwen4_prefill

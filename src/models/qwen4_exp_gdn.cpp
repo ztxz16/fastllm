@@ -64,7 +64,10 @@ namespace fastllm {
 
     void Qwen4ExpModel::ProjectLinearAttention(int layer, Data &input,
                                                LinearAttentionProjections &projections,
-                                               const std::function<void()> &qkvReady) {
+                                               const std::function<void()> &qkvReady,
+                                               bool fuseGateActivations,
+                                               bool *fusedGatesDone) {
+        if (fusedGatesDone) *fusedGatesDone = false;
         const std::string linear = languagePrefix + "layers." + std::to_string(layer) + ".linear_attn.";
         auto &qkv = *projections.qkv;
         auto &z = *projections.z;
@@ -75,8 +78,20 @@ namespace fastllm {
         Data &betaWeight = this->weight[linear + "in_proj_b.weight"];
         Data &alphaWeight = this->weight[linear + "in_proj_a.weight"];
 #ifdef USE_CUDA
+        Data *aLogPtr = nullptr, *dtBiasPtr = nullptr;
+        if (fuseGateActivations && fusedGatesDone && input.dataDevice == DataDevice::CUDA && !input.dataDeviceIds.empty()) {
+            Data &aLog = this->weight[linear + "A_log"];
+            Data &dtBias = this->weight[linear + "dt_bias"];
+            if (aLog.dataDevice != DataDevice::CUDA || aLog.dataDeviceIds != input.dataDeviceIds)
+                aLog.ToDevice(DataDevice::CUDA, input.dataDeviceIds);
+            if (dtBias.dataDevice != DataDevice::CUDA || dtBias.dataDeviceIds != input.dataDeviceIds)
+                dtBias.ToDevice(DataDevice::CUDA, input.dataDeviceIds);
+            aLogPtr = &aLog;
+            dtBiasPtr = &dtBias;
+        }
         qwen4::ProjectGdn(input, qkvWeight, zWeight, betaWeight, alphaWeight, qkv, z, beta, alpha,
-                          GdnProjectionPass(), threadTpRank < 0 && !threadTpState, qkvReady);
+                          GdnProjectionPass(), threadTpRank < 0 && !threadTpState, qkvReady,
+                          aLogPtr, dtBiasPtr, fusedGatesDone);
 #else
         Linear(input, qkvWeight, Data(), qkv);
         if (qkvReady) qkvReady();
@@ -223,6 +238,7 @@ namespace fastllm {
 #else
         const bool canDeferFusedConvPostConv = false;
 #endif
+        bool fusedGateActivationsDone = false;
         if (projections) {
             z.CopyFrom(*projections->z);
             beta.CopyFrom(*projections->beta); alpha.CopyFrom(*projections->alpha);
@@ -231,6 +247,12 @@ namespace fastllm {
                 ConvolveLinearAttention(layer, qkv, pastConv, convolution, convInputCapture);
             }
         } else {
+            const bool canFuseGateActivations =
+                canDeferFusedConvPostConv && !capture && !recurrentUpdates && !alphaCapture && !betaCapture &&
+                batch == 1 && dataType == DataType::FLOAT16 &&
+                typedInput.dataDevice == DataDevice::CUDA &&
+                num_k_heads == 16 && num_v_heads == 32 && head_k_dim == 128 && head_v_dim == 128 &&
+                sequence >= kGdnChunkSize;
             LinearAttentionProjections prepared{&qkv, &z, &beta, &alpha};
             ProjectLinearAttention(layer, typedInput, prepared, [&] {
 #ifdef USE_CUDA
@@ -261,7 +283,7 @@ namespace fastllm {
                 }
 #endif
                 ConvolveLinearAttention(layer, qkv, pastConv, convolution, convInputCapture);
-            });
+            }, canFuseGateActivations, &fusedGateActivationsDone);
         }
 #ifdef USE_CUDA
         const bool trimPrefill = prefillReservation && executionMode == ExecutionMode::Gpu && batch == 1 &&
@@ -402,7 +424,10 @@ namespace fastllm {
         const int valueDimension = this->num_v_heads * this->head_v_dim;
         const float inverseHead = 1.0f / std::sqrt((float)this->head_k_dim);
         Data decay;
-        if (mixedGdnPrefill) {
+        if (fusedGateActivationsDone) {
+            decay.FakeFrom(alpha, 0);
+            decay.Resize(alpha.dims);
+        } else if (mixedGdnPrefill) {
             SigmoidMambaSoftplus(beta, alpha, this->weight[linear + "A_log"],
                                  this->weight[linear + "dt_bias"], decay);
         } else {
@@ -450,8 +475,13 @@ namespace fastllm {
                 affine.ToDevice(activeConvDevice, activeConvDeviceIds);
                 Data &projection = weight[linear + "out_proj.weight"];
                 const bool tiledOutput = !outputProjectionInput && GdnOutputUsesTiledLayout(projection);
+                bool fusedOutProjDone = false;
+                const bool tryFuseOutProj = !outputProjectionInput && projection.dataType == DataType::FP8_E4M3;
                 if (TrySm120GdnPrompt(qkv, convWeight, pastConv, decay, beta, z, affine,
-                                      pastRecurrent, gated, sequence, rms_norm_eps, tiledOutput)) {
+                                      pastRecurrent, gated, sequence, rms_norm_eps, tiledOutput,
+                                      tryFuseOutProj ? &projection : nullptr,
+                                      tryFuseOutProj ? &output : nullptr,
+                                      tryFuseOutProj ? &fusedOutProjDone : nullptr)) {
                     pastConv.expansionDims = pastConv.dims;
                     if (trimPrefill) {
                         ReleasePrefillTemporary(localQkv);
@@ -462,7 +492,9 @@ namespace fastllm {
                     if (outputProjectionInput) {
                         outputProjectionInput->CopyFrom(gated);
                     } else {
-                        Linear(gated, projection, Data(), output);
+                        if (!fusedOutProjDone) {
+                            Linear(gated, projection, Data(), output);
+                        }
                         ThreadTpAllReduce(output);
                     }
                     return;

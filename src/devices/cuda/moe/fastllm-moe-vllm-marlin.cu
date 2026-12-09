@@ -6314,10 +6314,16 @@ bool FastllmCudaTryMarlinPrefillAddSharedTyped(const fastllm::Data &input, const
             tensor->strides[1] != 1 || tensor->strides[0] != size_t(tensor->dims[1])) return false;
     }
     if (&output == &gateUp || &output == &middle || &gateUp == &middle) return false;
+    const bool allowInPlaceShared = (!sharedGate && outputType == FLOAT32 && shared.dataType == FLOAT32 &&
+        output.dataDevice == CUDA && output.cudaData && output.cudaData == shared.cudaData &&
+        output.dataType == FLOAT32 && output.dims == input.dims);
     for (const Data *dest : {&output, &gateUp, &middle}) {
         if (dest->isFake || dest->multiDeviceData) return false;
-        for (const Data *source : {&input, &index, &score, &shared, sharedGate})
-            if (source && (dest == source || (dest->cudaData && dest->cudaData == source->cudaData))) return false;
+        for (const Data *source : {&input, &index, &score, &shared, sharedGate}) {
+            if (!source) continue;
+            if (allowInPlaceShared && dest == &output && source == &shared) continue;
+            if (dest == source || (dest->cudaData && dest->cudaData == source->cudaData)) return false;
+        }
     }
     if (index.Count(0) > INT_MAX ||
         input.Count(0) > INT_MAX) return false;

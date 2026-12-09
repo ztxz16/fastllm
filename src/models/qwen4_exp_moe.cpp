@@ -33,15 +33,17 @@ namespace fastllm {
 
     void Qwen4ExpModel::RunMoE(int layer, const Data &input, Data &output, bool reduceOutput,
                                PrefillStageContext *prefill, MoEPrepared *prepared,
-                               const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace) {
-        RunMoE(targetMoePlans[layer], input, output, reduceOutput, prefill, prepared, sharedGraph, batchWorkspace);
+                               const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace,
+                               const Data *precomputedHalfInput) {
+        RunMoE(targetMoePlans[layer], input, output, reduceOutput, prefill, prepared, sharedGraph, batchWorkspace, precomputedHalfInput);
     }
 
     void Qwen4ExpModel::RunMoE(const MoEExecutionPlan &plan, const Data &input, Data &output,
                                bool reduceOutput, PrefillStageContext *prefill,
-                               MoEPrepared *prepared, const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace) {
+                               MoEPrepared *prepared, const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace,
+                               const Data *precomputedHalfInput) {
         if (plan.backend == ExecutionMode::Gpu) {
-            RunGpuMoE(plan, input, output, reduceOutput, prefill, prepared, sharedGraph);
+            RunGpuMoE(plan, input, output, reduceOutput, prefill, prepared, sharedGraph, precomputedHalfInput);
         } else {
             RunHybridMoE(plan, input, output, reduceOutput, prefill, prepared, sharedGraph, batchWorkspace);
         }

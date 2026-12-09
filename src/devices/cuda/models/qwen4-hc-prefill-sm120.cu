@@ -11,8 +11,8 @@
 #include <cublasLt.h>
 #include <algorithm>
 #include <atomic>
+#include <type_traits>
 #include <cmath>
-#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
@@ -77,9 +77,48 @@ __device__ __forceinline__ int swz64B(int row, int ch8) {
     return row * 32 + ((ch8 ^ ((row >> 1) & 3)) << 3);
 }
 
+// Scales for the fixed HC matrices fit in the kernel parameter bank. Keeping the
+// table with the launch also avoids a device-side cache keyed by a weight address.
+struct HcBlockScales {
+    float v[128];
+};
+struct NoHcScales {};
+template<bool Fp8> using HcScales = std::conditional_t<Fp8, HcBlockScales, NoHcScales>;
+
+__device__ __forceinline__ uint32_t HcHalf2Bits(half2 pair) { return *reinterpret_cast<const uint32_t *>(&pair); }
+
+__device__ __forceinline__ half2 E4m3Pair(unsigned short codes) {
+    uint32_t pair;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(pair) : "h"(codes));
+    return *reinterpret_cast<const half2 *>(&pair);
+}
+
+template <typename Kernel, typename... Args>
+static inline void LaunchHcPdl(Kernel fn, dim3 grid, dim3 block, size_t smem, cudaStream_t stream, bool pdl, Args... args) {
+#if CUDART_VERSION >= 12000
+    if (pdl) {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = block;
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream = stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        cudaLaunchKernelEx(&cfg, fn, args...);
+        return;
+    }
+#else
+    (void)pdl;
+#endif
+    fn<<<grid, block, smem, stream>>>(args...);
+}
+
 // Stage A: 1 CTA = 1 token, 4 streams x 128 threads = 512 threads.
 // Each thread processes 2 x 8 = 16 elements (4 float4 of R = 2 uint4 of half).
-template <bool HasBlock, bool BlockIsFp32, bool ComputeInject>
+template <bool HasBlock, bool BlockIsFp32, bool ComputeInject, bool Fp8 = false>
 __global__ __launch_bounds__(512, 2)
 void HcCombineNormInjectKernel(
     const float4 *__restrict__ rIn,
@@ -90,7 +129,8 @@ void HcCombineNormInjectKernel(
     float4 *__restrict__ rOut,
     uint4 *__restrict__ normH,         // [rows, D/8]
     float *__restrict__ nextInj,       // [rows, 4]
-    int rows, float eps)
+    int rows, float eps, const __grid_constant__ HcScales<Fp8> scales = {},
+    bool waitPrevForNormH = false)
 {
     constexpr int F4_PER_STREAM = N / 4; // 512
     constexpr int U4_PER_STREAM = N / 8; // 256
@@ -154,6 +194,17 @@ void HcCombineNormInjectKernel(
         sScale[stream] = rsqrtf(tot * (1.0f / float(N)) + eps);
     }
     __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    // When overlapping with the previous tile HcUpMixTma epilogue, rIn/block/rOut are
+    // disjoint; wait for HcUpMixTma to finish reading the shared normH tile before writing it.
+    if (waitPrevForNormH) {
+        cudaGridDependencySynchronize();
+        asm volatile("fence.proxy.async.global;" ::: "memory");
+    }
+    cudaTriggerProgrammaticLaunchCompletion();
+#else
+    (void)waitPrevForNormH;
+#endif
 
     const float sc = sScale[stream];
     float dot[4] = {0.f, 0.f, 0.f, 0.f};
@@ -186,15 +237,25 @@ void HcCombineNormInjectKernel(
             const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                const uint4 iw = __ldg(injectW + size_t(g) * (D / 8) + wBaseU4 + uIdx);
-                const float2 w0 = __half22float2(*reinterpret_cast<const half2 *>(&iw.x));
-                const float2 w1 = __half22float2(*reinterpret_cast<const half2 *>(&iw.y));
-                const float2 w2 = __half22float2(*reinterpret_cast<const half2 *>(&iw.z));
-                const float2 w3 = __half22float2(*reinterpret_cast<const half2 *>(&iw.w));
-                float d = dot[g];
-                d = fmaf(f0.x, w0.x, fmaf(f0.y, w0.y, fmaf(f1.x, w1.x, fmaf(f1.y, w1.y, d))));
-                d = fmaf(f2.x, w2.x, fmaf(f2.y, w2.y, fmaf(f3.x, w3.x, fmaf(f3.y, w3.y, d))));
-                dot[g] = d;
+                if constexpr (Fp8) {
+                    const uint2 iw = __ldg(reinterpret_cast<const uint2 *>(injectW)
+                            + size_t(g) * (D / 8) + wBaseU4 + uIdx);
+                    float2 v = __ffma2_rn(f0, __half22float2(E4m3Pair(iw.x)), {0.f, 0.f});
+                    v = __ffma2_rn(f1, __half22float2(E4m3Pair(iw.x >> 16)), v);
+                    v = __ffma2_rn(f2, __half22float2(E4m3Pair(iw.y)), v);
+                    v = __ffma2_rn(f3, __half22float2(E4m3Pair(iw.y >> 16)), v);
+                    dot[g] = fmaf(v.x + v.y, scales.v[(wBaseU4 + uIdx) / 16], dot[g]);
+                } else {
+                    const uint4 iw = __ldg(injectW + size_t(g) * (D / 8) + wBaseU4 + uIdx);
+                    const float2 w0 = __half22float2(*reinterpret_cast<const half2 *>(&iw.x));
+                    const float2 w1 = __half22float2(*reinterpret_cast<const half2 *>(&iw.y));
+                    const float2 w2 = __half22float2(*reinterpret_cast<const half2 *>(&iw.z));
+                    const float2 w3 = __half22float2(*reinterpret_cast<const half2 *>(&iw.w));
+                    float d = dot[g];
+                    d = fmaf(f0.x, w0.x, fmaf(f0.y, w0.y, fmaf(f1.x, w1.x, fmaf(f1.y, w1.y, d))));
+                    d = fmaf(f2.x, w2.x, fmaf(f2.y, w2.y, fmaf(f3.x, w3.x, fmaf(f3.y, w3.y, d))));
+                    dot[g] = d;
+                }
             }
         }
     }
@@ -214,6 +275,9 @@ void HcCombineNormInjectKernel(
             nextInj[size_t(row) * HC + tid] = (1.0f / (1.0f + expf(-d * 0.25f))) * 2.0f;
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    asm volatile("fence.proxy.async.global;" ::: "memory");
+#endif
 }
 
 __global__ void SiluDiv4HalfInplaceKernel(half2 *__restrict__ x, int count2) {
@@ -230,12 +294,14 @@ struct TmaUpSmem {
     alignas(8) uint64_t full[3], empty[3], epiBar;
 };
 
+template<bool Fp8 = false, bool FloatOutput = false>
 __global__ __launch_bounds__(288, 2)
 void HcUpMixTmaFp32AccKernel(
     const __grid_constant__ CUtensorMap mapL,
     const __grid_constant__ CUtensorMap mapW,
     const __grid_constant__ CUtensorMap mapN,
-    half *__restrict__ mixedOut, int T)
+    void *__restrict__ mixedOut, int T, const __grid_constant__ HcScales<Fp8> scales = {},
+    half *__restrict__ mixedHalfOut = nullptr)
 {
     constexpr int BM = 128, BD = 32, BN = HC * BD, BK = 32, ST = 3, KT = LR / BK;
     extern __shared__ __align__(128) unsigned char rawSmem[];
@@ -254,7 +320,11 @@ void HcUpMixTmaFp32AccKernel(
 
     if (warp == 8) {
         if (lane == 0) {
-            constexpr int txBytes = (BM + BN) * BK * 2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+            cudaGridDependencySynchronize();
+        asm volatile("fence.proxy.async.global;" ::: "memory");
+#endif
+            constexpr int txBytes = BM * BK * 2 + BN * BK * (Fp8 ? 1 : 2);
             for (int kt = 0; kt < KT; ++kt) {
                 const int st = kt % ST;
                 if (kt >= ST) mbar_wait(&sm.empty[st], ((kt / ST) - 1) & 1);
@@ -308,11 +378,41 @@ void HcUpMixTmaFp32AccKernel(
 #pragma unroll
             for (int s = 0; s < HC; ++s) {
                 uint32_t bF[4];
-                ldsm4(bF, bTile + swz64B(s * BD + wd * 16 + bRowLane, kk * 2 + bChBase));
+                if constexpr (Fp8) {
+                    const uint8_t *codes = reinterpret_cast<const uint8_t *>(bTile + s * BD * BK);
+                    // The TMA box holds 32 bytes per output row, with no swizzle.
+                    const int col = wd * 16 + (lane >> 2), k = kk * 16 + (lane & 3) * 2;
+
+                    #pragma unroll
+                    for (int n = 0; n < 2; ++n) {
+                        #pragma unroll
+                        for (int part = 0; part < 2; ++part) {
+                            bF[n * 2 + part] = HcHalf2Bits(E4m3Pair(*reinterpret_cast<const uint16_t *>(
+                                    codes + (col + n * 8) * BK + k + part * 8)));
+                        }
+                    }
+                } else {
+                    ldsm4(bF, bTile + swz64B(s * BD + wd * 16 + bRowLane, kk * 2 + bChBase));
+                }
 #pragma unroll
                 for (int m = 0; m < 2; ++m) {
                     mma_f32(acc[m][s][0], aF[m], bF[0], bF[1]);
                     mma_f32(acc[m][s][1], aF[m], bF[2], bF[3]);
+                }
+            }
+        }
+        if constexpr (Fp8) {
+            if (kt == 3 || kt == 7) {
+                #pragma unroll
+                for (int s = 0; s < HC; ++s) {
+                    const int b = ((s * N + d0) / 128) * 2;
+                    const float f = scales.v[b + (kt == 7)];
+                    #pragma unroll
+                    for (int m = 0; m < 2; ++m)
+                        #pragma unroll
+                        for (int n = 0; n < 2; ++n)
+                            #pragma unroll
+                            for (int e = 0; e < 4; ++e) acc[m][s][n][e] *= f;
                 }
             }
         }
@@ -323,8 +423,12 @@ void HcUpMixTmaFp32AccKernel(
     mbar_wait(&sm.epiBar, 0);
     // Ensure all 8 consumer warps finished reading sm.A[1] (kt=7) before reusing it as outSmem.
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    // All reads of lowRank/normH are complete; allow the next tile HcCombineNormInjectKernel to
+    // launch and compute rOut/RMSNorm while this CTA finishes epilogue stores.
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
     const half *nPtr[HC] = {sm.A[0], sm.A[2], sm.B[0], sm.B[2]};
-    half *outSmem = sm.A[1];
 
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
@@ -346,19 +450,57 @@ void HcUpMixTmaFp32AccKernel(
                 s2 = fmaf(xf1.x, sigmoid_tanh(acc[m][s][dt][2]), s2);
                 s3 = fmaf(xf1.y, sigmoid_tanh(acc[m][s][dt][3]), s3);
             }
-            *reinterpret_cast<half2 *>(outSmem + lr0 * 32 + ld) = __floats2half2_rn(s0 * 0.25f, s1 * 0.25f);
-            *reinterpret_cast<half2 *>(outSmem + lr1 * 32 + ld) = __floats2half2_rn(s2 * 0.25f, s3 * 0.25f);
+            if constexpr (FloatOutput) {
+                float *fSmem0 = reinterpret_cast<float *>(sm.A[1]);
+                float *fSmem1 = reinterpret_cast<float *>(sm.B[1]);
+                float *p0 = (lr0 < 64) ? (fSmem0 + lr0 * 32 + ld) : (fSmem1 + (lr0 - 64) * 32 + ld);
+                float *p1 = (lr1 < 64) ? (fSmem0 + lr1 * 32 + ld) : (fSmem1 + (lr1 - 64) * 32 + ld);
+                *reinterpret_cast<float2 *>(p0) = {s0 * 0.25f, s1 * 0.25f};
+                *reinterpret_cast<float2 *>(p1) = {s2 * 0.25f, s3 * 0.25f};
+            } else {
+                half *outSmem = sm.A[1];
+                *reinterpret_cast<half2 *>(outSmem + lr0 * 32 + ld) = __floats2half2_rn(s0 * 0.25f, s1 * 0.25f);
+                *reinterpret_cast<half2 *>(outSmem + lr1 * 32 + ld) = __floats2half2_rn(s2 * 0.25f, s3 * 0.25f);
+            }
         }
     }
     asm volatile("bar.sync 1, 256;\n" ::: "memory");
-    for (int id = tid; id < BM * 4; id += 256) {
-        const int row = id >> 2, ch = id & 3;
-        if (t0 + row < T) {
-            reinterpret_cast<uint4 *>(mixedOut + size_t(t0 + row) * N + d0)[ch] =
-                reinterpret_cast<const uint4 *>(outSmem + row * 32)[ch];
+    if constexpr (FloatOutput) {
+        float *fSmem0 = reinterpret_cast<float *>(sm.A[1]);
+        float *fSmem1 = reinterpret_cast<float *>(sm.B[1]);
+        for (int id = tid; id < BM * 4; id += 256) {
+            const int row = id >> 2, ch = id & 3;
+            if (t0 + row < T) {
+                const float *src = (row < 64) ? (fSmem0 + row * 32) : (fSmem1 + (row - 64) * 32);
+                const float4 f0 = reinterpret_cast<const float4 *>(src)[ch * 2 + 0];
+                const float4 f1 = reinterpret_cast<const float4 *>(src)[ch * 2 + 1];
+                float4 *dstF = reinterpret_cast<float4 *>(static_cast<float *>(mixedOut) + size_t(t0 + row) * N + d0);
+                if (mixedHalfOut) {
+                    st_cs_f4(dstF + ch * 2 + 0, f0);
+                    st_cs_f4(dstF + ch * 2 + 1, f1);
+                    const half2 h0 = __floats2half2_rn(f0.x, f0.y), h1 = __floats2half2_rn(f0.z, f0.w);
+                    const half2 h2 = __floats2half2_rn(f1.x, f1.y), h3 = __floats2half2_rn(f1.z, f1.w);
+                    const uint4 u{HcHalf2Bits(h0), HcHalf2Bits(h1), HcHalf2Bits(h2), HcHalf2Bits(h3)};
+                    st_wb_u4(reinterpret_cast<uint4 *>(mixedHalfOut + size_t(t0 + row) * N + d0) + ch, u);
+                } else {
+                    dstF[ch * 2 + 0] = f0;
+                    dstF[ch * 2 + 1] = f1;
+                }
+            }
+        }
+    } else {
+        half *outSmem = sm.A[1];
+        for (int id = tid; id < BM * 4; id += 256) {
+            const int row = id >> 2, ch = id & 3;
+            if (t0 + row < T) {
+                reinterpret_cast<uint4 *>(static_cast<half *>(mixedOut) + size_t(t0 + row) * N + d0)[ch] =
+                    reinterpret_cast<const uint4 *>(outSmem + row * 32)[ch];
+            }
         }
     }
 }
+
+#include "qwen4-hc-prefill-fp8.cuh"
 
 struct DownLtPlan {
     cublasLtMatmulDesc_t desc = nullptr;
@@ -369,9 +511,10 @@ struct DownLtPlan {
 
 struct DeviceHcState {
     cublasLtHandle_t lt = nullptr;
-    bool smemConfigured = false;
+    bool smemConfigured[3] = {};
     std::map<int, DownLtPlan> plans;
-    std::map<const void *, CUtensorMap> mapWCache;
+    std::map<std::pair<const void *, int>, CUtensorMap> mapWCache;
+    std::map<const void *, CUtensorMap> downBCache;
 };
 
 std::mutex gHcStateMutex;
@@ -457,15 +600,16 @@ bool RunDownLt(int device, int rows, const half *downW, const half *normH,
                           lowRank, plan.lC, lowRank, plan.lC, &plan.algo, ws, wsBytes, stream) == CUBLAS_STATUS_SUCCESS;
 }
 
-bool EncodeFp16Tma(CUtensorMap &map, const void *ptr, uint64_t cols, uint64_t rows,
-                   uint32_t boxCols, uint32_t boxRows) {
+bool EncodeHcTma(CUtensorMap &map, const void *ptr, uint64_t cols, uint64_t rows,
+                   uint32_t boxCols, uint32_t boxRows, bool fp8 = false,
+                 CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_64B) {
     uint64_t dims[2] = {cols, rows};
-    uint64_t strides[1] = {cols * 2};
+    uint64_t strides[1] = {cols * (fp8 ? 1u : 2u)};
     uint32_t box[2] = {boxCols, boxRows};
     uint32_t elemStride[2] = {1, 1};
-    return cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2,
+    return cuTensorMapEncodeTiled(&map, fp8 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2,
                                   const_cast<void *>(ptr), dims, strides, box, elemStride,
-                                  CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                                  CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle,
                                   CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
                                   CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
@@ -484,19 +628,17 @@ bool IsDenseCuda(const Data &t, DataType dt, const std::vector<int> &devices, si
 } // namespace
 
 bool CanUseSm120HcPrefill(int rows, int fullWidth, int hcCount, int device) {
-    const char *env = std::getenv("FASTLLM_QWEN4_SM120_HC_PREFILL");
-    if (env && *env && std::string(env) == "0") return false;
     if (rows < 128 || fullWidth != D || hcCount != HC || device < 0 || device >= 64) return false;
     std::vector<int> devs{device};
     CudaDeviceScope scope(devs);
     return FastllmCudaRuntimeArch() == 120 && !FastllmCudaGraphIsCapturingFast();
 }
 
-bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *prevInjection,
-                       const Data &normWeight, const Data &downWeight,
+static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const Data *prevInjection,
+                       const Data *normWeight, const Data &downWeight,
                        const Data &upWeight, const Data *injectWeight,
                        int hcCount, float eps, Data &residualOut,
-                       Data &mixedOut, Data *injectionOut) {
+                       Data &mixedOut, Data *injectionOut, Data *mixedHalfOut = nullptr) {
     if (residualIn.dataDevice != CUDA || residualIn.dataDeviceIds.size() != 1 ||
         residualIn.dataType != FLOAT32 || residualIn.dims.size() != 3 ||
         residualIn.dims[0] != 1 || residualIn.dims[2] != D || hcCount != HC ||
@@ -511,28 +653,57 @@ bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *pr
     if (bool(injectWeight) != bool(injectionOut)) return false;
 
     const auto &devs = residualIn.dataDeviceIds;
+    const bool fp8 = downWeight.dataType == FP8_E4M3;
+    const auto wtype = fp8 ? FP8_E4M3 : FLOAT16;
+    HcBlockScales downScales{}, upScales{}, injectScales{};
+    auto readScales = [](const Data &w, int out, int inner, HcBlockScales &table) {
+        const size_t count = size_t((out + 127) / 128) * (inner / 128);
+        if (w.blockM != 128 || w.blockK < std::min(128, out) ||
+            (out > 128 && w.blockK != 128) || w.IsRepacked || FastllmCudaHasFp8MarlinLayout(w) ||
+            w.scales.size() != count || count > 128) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (!std::isfinite(w.scales[i]) || w.scales[i] < 0.f) return false;
+            table.v[i] = w.scales[i];
+        }
+        return true;
+    };
+    if (fp8 && (!readScales(downWeight, LR, D, downScales) || !readScales(upWeight, D, LR, upScales) ||
+                (computeInject && !readScales(*injectWeight, HC, D, injectScales)))) return false;
+    if (fp8) {
+        // Rescale the first K-block into the second block's units so that the
+        // second MMA can reuse the same FP32 accumulator registers.
+        for (int i = 0; i < D / 128 * 2; i += 2) {
+            if (upScales.v[i + 1] == 0.f) return false;
+            const float ratio = upScales.v[i] / upScales.v[i + 1];
+            if (!std::isfinite(ratio) || ratio > 0x1p48f || (upScales.v[i] && ratio < 0x1p-48f)) return false;
+            upScales.v[i] = ratio;
+        }
+    }
     if (!IsDenseCuda(residualIn, FLOAT32, devs, size_t(rows) * D) ||
-        !IsDenseCuda(normWeight, FLOAT32, devs, D) ||
-        !IsDenseCuda(downWeight, FLOAT16, devs, size_t(LR) * D) ||
-        !IsDenseCuda(upWeight, FLOAT16, devs, size_t(D) * LR) ||
+        (normWeight && !IsDenseCuda(*normWeight, FLOAT32, devs, D)) ||
+        !IsDenseCuda(downWeight, wtype, devs, size_t(LR) * D) ||
+        !IsDenseCuda(upWeight, wtype, devs, size_t(D) * LR) ||
         downWeight.dims != std::vector<int>({LR, D}) ||
         upWeight.dims != std::vector<int>({D, LR})) return false;
-    if (computeInject && (!IsDenseCuda(*injectWeight, FLOAT16, devs, size_t(HC) * D) ||
+    if (computeInject && (!IsDenseCuda(*injectWeight, wtype, devs, size_t(HC) * D) ||
                           injectWeight->dims != std::vector<int>({HC, D}))) return false;
     if (hasBlock) {
         if ((block->dataType != FLOAT16 && block->dataType != FLOAT32) ||
             !IsDenseCuda(*block, block->dataType, devs, size_t(rows) * N) ||
             !IsDenseCuda(*prevInjection, FLOAT32, devs, size_t(rows) * HC)) return false;
     }
-    if (mixedOut.dataType != FLOAT16 || !IsDenseCuda(mixedOut, FLOAT16, devs, size_t(rows) * N)) return false;
+    const bool floatOutput = fp8 && mixedOut.dataType == FLOAT32;
+    if ((!floatOutput && mixedOut.dataType != FLOAT16) || !IsDenseCuda(mixedOut, mixedOut.dataType, devs, size_t(rows) * N)) return false;
+    if (mixedHalfOut && (!floatOutput || !IsDenseCuda(*mixedHalfOut, FLOAT16, devs, size_t(rows) * N))) return false;
     if (hasBlock && !IsDenseCuda(residualOut, FLOAT32, devs, size_t(rows) * D)) return false;
     if (computeInject && !IsDenseCuda(*injectionOut, FLOAT32, devs, size_t(rows) * HC)) return false;
 
     // Alignment checks (16-byte aligned for float4/uint4/TMA)
     auto aligned16 = [](const void *p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
-    if (!aligned16(residualIn.cudaData) || !aligned16(normWeight.cudaData) ||
+    if (!aligned16(residualIn.cudaData) || (normWeight && !aligned16(normWeight->cudaData)) ||
         !aligned16(downWeight.cudaData) || !aligned16(upWeight.cudaData) ||
         !aligned16(mixedOut.cudaData)) return false;
+    if (mixedHalfOut && !aligned16(mixedHalfOut->cudaData)) return false;
     if (hasBlock && (!aligned16(block->cudaData) || !aligned16(residualOut.cudaData))) return false;
     if (computeInject && !aligned16(injectWeight->cudaData)) return false;
 
@@ -540,21 +711,23 @@ bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *pr
     {
         std::lock_guard<std::mutex> lock(gHcStateMutex);
         auto &st = gHcStates[device];
-        if (!st.smemConfigured) {
-            if (cudaFuncSetAttribute(HcUpMixTmaFp32AccKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     int(sizeof(TmaUpSmem))) != cudaSuccess) {
+        const int kernelKind = fp8 + floatOutput;
+        if (!st.smemConfigured[kernelKind]) {
+            auto configure = [](auto kernel) {
+                return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(TmaUpSmem));
+            };
+            const auto status = floatOutput ? configure(HcUpMixTmaFp32AccKernel<true, true>)
+                              : fp8 ? configure(HcUpMixTmaFp32AccKernel<true>)
+                                    : configure(HcUpMixTmaFp32AccKernel<false>);
+            if (status != cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
-            st.smemConfigured = true;
+            st.smemConfigured[kernelKind] = true;
         }
     }
 
-    int tileRowsCfg = 1280;
-    if (const char *tEnv = std::getenv("FASTLLM_QWEN4_SM120_HC_TILE")) {
-        int v = std::atoi(tEnv);
-        if (v >= 128 && v <= 4096 && (v % 128) == 0) tileRowsCfg = v;
-    }
+    const int tileRowsCfg = fp8 ? 1024 : 1280;
     const int maxTile = std::min(rows, tileRowsCfg);
     const size_t normBytes = ((size_t(maxTile) * D * sizeof(half) + 255) & ~size_t(255));
     const size_t lrBytes = ((size_t(maxTile) * LR * sizeof(half) + 255) & ~size_t(255));
@@ -564,42 +737,63 @@ bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *pr
         void *ptr = nullptr;
         ~Scratch() { if (ptr) FastllmCudaFree(ptr); }
     } scratch;
-    if (FastllmCudaTryMalloc(&scratch.ptr, normBytes + lrBytes + ltWsBytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+    if (FastllmCudaTryMalloc(&scratch.ptr, normBytes + lrBytes + (fp8 ? size_t(maxTile) * LR * 8 * sizeof(float) : ltWsBytes)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
         return false;
 
     half *normH = static_cast<half *>(scratch.ptr);
     half *lowRank = reinterpret_cast<half *>(static_cast<uint8_t *>(scratch.ptr) + normBytes);
     void *ltWs = static_cast<uint8_t *>(scratch.ptr) + normBytes + lrBytes;
 
-    CUtensorMap mapW{};
+    cudaStream_t stream = cudaStreamPerThread;
+    CUtensorMap mapW{}, downB{};
     {
         std::lock_guard<std::mutex> lock(gHcStateMutex);
-        auto &cache = gHcStates[device].mapWCache;
-        auto it = cache.find(upWeight.cudaData);
-        if (it != cache.end()) {
+        auto &st = gHcStates[device];
+        const auto wKey = std::make_pair(upWeight.cudaData, fp8 ? 1 : 0);
+        auto it = st.mapWCache.find(wKey);
+        if (it != st.mapWCache.end()) {
             mapW = it->second;
         } else {
-            if (!EncodeFp16Tma(mapW, upWeight.cudaData, LR, D, 32, 32)) return false;
-            cache.emplace(upWeight.cudaData, mapW);
+            if (!EncodeHcTma(mapW, upWeight.cudaData, LR, D, 32, 32, fp8, fp8 ? CU_TENSOR_MAP_SWIZZLE_NONE : CU_TENSOR_MAP_SWIZZLE_64B)) return false;
+            st.mapWCache.emplace(wKey, mapW);
+        }
+        if (fp8) {
+            auto dit = st.downBCache.find(downWeight.cudaData);
+            if (dit != st.downBCache.end()) {
+                downB = dit->second;
+            } else {
+                if (!EncodeHcTma(downB, downWeight.cudaData, D, LR, 64, 64, true)) return false;
+                st.downBCache.emplace(downWeight.cudaData, downB);
+            }
         }
     }
 
-    cudaStream_t stream = cudaStreamPerThread;
     const float4 *rInPtr = static_cast<const float4 *>(residualIn.cudaData);
     float4 *rOutPtr = hasBlock ? static_cast<float4 *>(residualOut.cudaData) : nullptr;
-    const float4 *normWPtr = static_cast<const float4 *>(normWeight.cudaData);
+    const float4 *normWPtr = normWeight ? static_cast<const float4 *>(normWeight->cudaData) : nullptr;
     const uint4 *injWPtr = computeInject ? static_cast<const uint4 *>(injectWeight->cudaData) : nullptr;
     const half *downWPtr = static_cast<const half *>(downWeight.cudaData);
     half *mixedPtr = static_cast<half *>(mixedOut.cudaData);
+    half *mixedHalfPtr = mixedHalfOut ? static_cast<half *>(mixedHalfOut->cudaData) : nullptr;
     float *nextInjPtr = computeInject ? static_cast<float *>(injectionOut->cudaData) : nullptr;
     const float *prevInjPtr = hasBlock ? static_cast<const float *>(prevInjection->cudaData) : nullptr;
     const bool blockFp32 = hasBlock && (block->dataType == FLOAT32);
 
-    CUtensorMap mapL{}, mapN{};
-    int encodedCnt = -1;
+    // Plan all descriptors before any in-place residual update, including a
+    // short final tile. Every full tile then reuses the same scratch maps.
+    struct TileMaps { CUtensorMap low, normalized, downInput; };
+    TileMaps maps[2]{};
+    const int remainder = rows % maxTile;
+    for (int i = 0; i < 1 + int(remainder != 0); ++i) {
+        const int count = i ? remainder : maxTile;
+        if (!EncodeHcTma(maps[i].low, lowRank, LR, count, 32, 128) ||
+            !EncodeHcTma(maps[i].normalized, normH, D, count, 32, 128) ||
+            (fp8 && !EncodeHcTma(maps[i].downInput, normH, D, count, 64, 64, false, CU_TENSOR_MAP_SWIZZLE_128B)))
+            return false;
+    }
     for (int first = 0; first < rows; ) {
-        const int rem = rows - first;
-        const int cnt = (rem <= tileRowsCfg + 128 && rem <= maxTile) ? rem : std::min(rem, maxTile);
+        const int cnt = std::min(rows - first, maxTile);
+        const auto &tile = maps[cnt < maxTile];
 
         const float4 *rInTile = rInPtr + size_t(first) * (D / 4);
         float4 *rOutTile = hasBlock ? (rOutPtr + size_t(first) * (D / 4)) : nullptr;
@@ -611,7 +805,22 @@ bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *pr
         const float *prevInjTile = hasBlock ? (prevInjPtr + size_t(first) * HC) : nullptr;
         float *nextInjTile = computeInject ? (nextInjPtr + size_t(first) * HC) : nullptr;
 
-        if (hasBlock) {
+        if (!normWeight) {
+            const int vectors = cnt * (D / 4);
+            HcPackNormalized<<<(vectors + 255) / 256, 256, 0, stream>>>(
+                rInTile, reinterpret_cast<uint2 *>(normH), vectors);
+        } else if (fp8 && computeInject) {
+            const bool overlapPrev = (first > 0);
+            auto launch = [&](auto has, auto isFloat) {
+                LaunchHcPdl(HcCombineNormInjectKernel<decltype(has)::value, decltype(isFloat)::value, true, true>,
+                    dim3(cnt), dim3(512), 0, stream, overlapPrev,
+                    rInTile, blkTile, prevInjTile, normWPtr, injWPtr, rOutTile,
+                    reinterpret_cast<uint4 *>(normH), nextInjTile, cnt, eps, injectScales, overlapPrev);
+            };
+            if (!hasBlock) launch(std::false_type{}, std::false_type{});
+            else if (blockFp32) launch(std::true_type{}, std::true_type{});
+            else launch(std::true_type{}, std::false_type{});
+        } else if (hasBlock) {
             if (blockFp32) {
                 if (computeInject)
                     HcCombineNormInjectKernel<true, true, true><<<cnt, 512, 0, stream>>>(
@@ -642,29 +851,45 @@ bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *pr
                     reinterpret_cast<uint4 *>(normH), nextInjTile, cnt, eps);
         }
 
-        if (!RunDownLt(device, cnt, downWPtr, normH, lowRank, ltWs, ltWsBytes, stream)) {
+        if (fp8) {
+            LaunchHcFp8Down(tile.downInput, downB, downScales, static_cast<float *>(ltWs), lowRank, cnt, stream);
+        } else if (!RunDownLt(device, cnt, downWPtr, normH, lowRank, ltWs, ltWsBytes, stream)) {
             AssertInFastLLM(first == 0, "SM120 HC down cuBLASLt failed mid-sequence.");
             return false;
         }
         const int count2 = cnt * (LR / 2);
-        SiluDiv4HalfInplaceKernel<<<(count2 + 255) / 256, 256, 0, stream>>>(
+        if (!fp8) SiluDiv4HalfInplaceKernel<<<(count2 + 255) / 256, 256, 0, stream>>>(
             reinterpret_cast<half2 *>(lowRank), count2);
 
-        if (cnt != encodedCnt) {
-            if (!EncodeFp16Tma(mapL, lowRank, LR, cnt, 32, 128) ||
-                !EncodeFp16Tma(mapN, normH, D, cnt, 32, 128)) {
-                AssertInFastLLM(first == 0, "SM120 HC TMA encode failed mid-sequence.");
-                return false;
-            }
-            encodedCnt = cnt;
-        }
         dim3 grid(N / 32, (cnt + 127) / 128);
-        HcUpMixTmaFp32AccKernel<<<grid, 288, sizeof(TmaUpSmem), stream>>>(
-            mapL, mapW, mapN, mixedPtr + size_t(first) * N, cnt);
+        if (floatOutput) LaunchHcPdl(HcUpMixTmaFp32AccKernel<true, true>, grid, dim3(288), sizeof(TmaUpSmem), stream, true,
+            tile.low, mapW, tile.normalized, static_cast<void *>(static_cast<float *>(mixedOut.cudaData) + size_t(first) * N),
+            cnt, upScales, mixedHalfPtr ? (mixedHalfPtr + size_t(first) * N) : nullptr);
+        else if (fp8) LaunchHcPdl(HcUpMixTmaFp32AccKernel<true, false>, grid, dim3(288), sizeof(TmaUpSmem), stream, true,
+            tile.low, mapW, tile.normalized, static_cast<void *>(mixedPtr + size_t(first) * N),
+            cnt, upScales, static_cast<half *>(nullptr));
+        else LaunchHcPdl(HcUpMixTmaFp32AccKernel<false, false>, grid, dim3(288), sizeof(TmaUpSmem), stream, true,
+            tile.low, mapW, tile.normalized, static_cast<void *>(mixedPtr + size_t(first) * N),
+            cnt, NoHcScales{}, static_cast<half *>(nullptr));
 
         first += cnt;
     }
-    return cudaGetLastError() == cudaSuccess;
+    const cudaError_t status = cudaGetLastError();
+    if (fp8) AssertInFastLLM(status == cudaSuccess, "SM120 FP8 HC kernel launch failed.");
+    return status == cudaSuccess;
+}
+
+bool TrySm120HcPrefill(const Data &input, const Data *block, const Data *previous,
+                       const Data &norm, const Data &down, const Data &up, const Data *inject,
+                       int groups, float eps, Data &residual, Data &mixed, Data *injection,
+                       Data *mixedHalfOut) {
+    return RunSm120HcPrefill(input, block, previous, &norm, down, up, inject,
+                             groups, eps, residual, mixed, injection, mixedHalfOut);
+}
+
+bool TrySm120HcNormalizedMix(const Data &input, const Data &down, const Data &up, int groups, Data &mixed) {
+    return down.dataType == FP8_E4M3 && RunSm120HcPrefill(input, nullptr, nullptr, nullptr, down, up,
+                                                         nullptr, groups, 0.f, mixed, mixed, nullptr);
 }
 
 } // namespace fastllm

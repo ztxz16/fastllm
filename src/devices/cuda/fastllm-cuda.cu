@@ -4342,12 +4342,8 @@ bool fastllm::qwen4::TryPrepareIndexer(const Data &packed, const Data &weight, c
     const int batch = packed.dims[0], sequence = packed.dims[1];
     if (!PrepareOutput(query, FLOAT16, {batch, sequence, heads, channels}, devices[0]) ||
         !PrepareOutput(key, FLOAT16, {batch, sequence, channels}, devices[0])) return false;
-    static const bool enableFastQsa = []() {
-        const char *env = std::getenv("FASTLLM_QWEN4_FAST_QSA_PREFILL");
-        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
-    }();
     const uint64_t tokens = uint64_t(batch) * sequence;
-    if (enableFastQsa && rotary == 64 && heads <= 16 && tokens <= INT_MAX &&
+    if (rotary == 64 && heads <= 16 && tokens <= INT_MAX &&
         ((uintptr_t(packed.cudaData) | uintptr_t(query.cudaData) | uintptr_t(key.cudaData)) & 15u) == 0u &&
         (uintptr_t(weight.cudaData) & 7u) == 0u) {
         const auto &fullFreqs = FastllmPreciseRopeFrequencies(rotary, theta);
@@ -6851,13 +6847,13 @@ void FastllmCudaForceFree(void *ret) {
 }
 
 bool FastllmCudaFreeAfterStream(void *ret, cudaStream_t stream) {
-        if (stream == cudaStreamPerThread) {
-            return fastllm::TryFreeCudaWorkspace(ret);
-        }
     if (ret == nullptr) {
         return true;
     }
     if (fastllm::IsCudaWorkspacePointer(ret)) {
+        if (stream == cudaStreamPerThread) {
+            return fastllm::TryFreeCudaWorkspace(ret);
+        }
         return fastllm::TryFreeCudaWorkspaceAfterStream(ret, reinterpret_cast<void *>(stream));
     }
     FastllmCudaGraphCaptureIdentity captureIdentity =

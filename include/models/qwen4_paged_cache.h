@@ -412,7 +412,7 @@ namespace fastllm {
         if (cache.dataDevice == DataDevice::CUDA && cache.cudaData && cache.dims == dims) {
             FastllmCudaCopyFromDeviceToDevice(pointer, cache.cudaData, bytes);
         } else {
-            FastllmCudaMemset0(pointer, bytes);
+            FastllmCudaMemset0AsyncCurrentThread(pointer, bytes);
         }
         Qwen4ReleasePagedReference(cache);
         cache.FreeSpace();

@@ -583,6 +583,57 @@ void NormalizeAndGate(const half *__restrict__ core, const half *__restrict__ z,
     }
 }
 
+// Fuses NormalizeAndGate with exact FP16-rounded block-128 FP8 quantization for CUTLASS out_proj.
+// 1 token per CTA (8 warps across consecutive heads) preserves contiguous DRAM/L2 row locality.
+__global__ __launch_bounds__(256, 6)
+void NormalizeAndGateQuantFp8(const half *__restrict__ core, const half *__restrict__ z,
+                              const float *__restrict__ weight, float eps,
+                              uint8_t *__restrict__ quantOut, float *__restrict__ scalesOut,
+                              int tokens, bool tiledOutput) {
+    const int tok = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int col4 = lane << 2;
+    const float4 w4 = *reinterpret_cast<const float4 *>(weight + col4);
+    for (int head = threadIdx.x >> 5; head < valueHeads; head += blockDim.x >> 5) {
+        const size_t base = (size_t(tok) * valueHeads + head) * headSize;
+        const int outputHead = tiledOutput ? (head % (valueHeads / HK)) * HK + head / (valueHeads / HK) : head;
+        const size_t outputBase = (size_t(tok) * valueHeads + outputHead) * headSize;
+        const uint2 cRaw = __ldcs(reinterpret_cast<const uint2 *>(core + base + col4));
+        const uint2 zRaw = __ldcs(reinterpret_cast<const uint2 *>(z + base + col4));
+        const float2 c01 = __half22float2(*reinterpret_cast<const half2 *>(&cRaw.x));
+        const float2 c23 = __half22float2(*reinterpret_cast<const half2 *>(&cRaw.y));
+        const float2 z01 = __half22float2(*reinterpret_cast<const half2 *>(&zRaw.x));
+        const float2 z23 = __half22float2(*reinterpret_cast<const half2 *>(&zRaw.y));
+        float sum = fmaf(c01.x, c01.x, fmaf(c01.y, c01.y, fmaf(c23.x, c23.x, c23.y * c23.y)));
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        const float inv = rsqrtf(sum * (1.0f / float(headSize)) + eps);
+        const float o0 = c01.x * inv * w4.x * (1.f / (1.f + __expf(-z01.x)));
+        const float o1 = c01.y * inv * w4.y * (1.f / (1.f + __expf(-z01.y)));
+        const float o2 = c23.x * inv * w4.z * (1.f / (1.f + __expf(-z23.x)));
+        const float o3 = c23.y * inv * w4.w * (1.f / (1.f + __expf(-z23.y)));
+        // Round through FP16 to preserve the exact quantization boundary of NormalizeAndGate -> FP8 quant.
+        const float2 f01 = __half22float2(__floats2half2_rn(o0, o1));
+        const float2 f23 = __half22float2(__floats2half2_rn(o2, o3));
+        float maxAbs = fmaxf(fmaxf(fabsf(f01.x), fabsf(f01.y)), fmaxf(fabsf(f23.x), fabsf(f23.y)));
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            maxAbs = fmaxf(maxAbs, __shfl_down_sync(0xffffffffu, maxAbs, offset));
+        maxAbs = __shfl_sync(0xffffffffu, maxAbs, 0);
+        const float scale = fmaxf(maxAbs, 1.0e-10f) * (1.0f / 448.0f);
+        if (lane == 0) {
+            scalesOut[size_t(outputHead) * tokens + tok] = scale;
+        }
+        const float invScale = 1.0f / scale;
+        uint16_t lo, hi;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(f01.y * invScale), "f"(f01.x * invScale));
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(f23.y * invScale), "f"(f23.x * invScale));
+        reinterpret_cast<uint32_t *>(quantOut + outputBase)[lane] =
+            static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+    }
+}
+
 __global__ void SaveConvHistory(const half *qkv, float *history, int tokens) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= channels) return;
@@ -606,8 +657,6 @@ bool Dense(const Data &tensor, DataType type, const std::vector<int> &devices, s
 
 bool CanUseSm120GdnPrompt(const Data &qkv, int keyHeads, int vHeads,
                           int keyDim, int valueDim, int tokens) {
-    const char *env = std::getenv("FASTLLM_QWEN4_SM120_GDN_PREFILL");
-    if (env && *env && std::string(env) == "0") return false;
     if (qkv.dataDevice != CUDA || qkv.dataType != FLOAT16 || qkv.dataDeviceIds.size() != 1 ||
         keyHeads != HK || vHeads != valueHeads || keyDim != S || valueDim != S ||
         tokens < 64) return false;
@@ -617,7 +666,9 @@ bool CanUseSm120GdnPrompt(const Data &qkv, int keyHeads, int vHeads,
 
 bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const Data &decay,
                        const Data &beta, const Data &z, const Data &norm, Data &state,
-                       Data &output, int tokens, float eps, bool tiledOutput) {
+                       Data &output, int tokens, float eps, bool tiledOutput,
+                       Data *fusedOutProjWeight, Data *fusedOutProjOut, bool *fusedOutProjDone) {
+    if (fusedOutProjDone) *fusedOutProjDone = false;
     const auto &devices = qkv.dataDeviceIds;
     if (devices.size() != 1 || tokens < 64 || !std::isfinite(eps) || eps < 0) return false;
     CudaDeviceScope device(devices);
@@ -639,14 +690,7 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, id) != cudaSuccess || sms <= 0) sms = 128;
         deviceSms[id].store(sms, std::memory_order_release);
     }
-    static const int envStripe = []() {
-        const char *e = std::getenv("FASTLLM_GDN_SM120_STRIPE");
-        return e ? std::atoi(e) : 0;
-    }();
-    int mode = envStripe;
-    if (mode != 32 && mode != 48 && mode != 64) {
-        mode = (sms >= 96 && sms < 128) ? 48 : (sms >= 128 ? 32 : 64);
-    }
+    const int mode = (sms >= 96 && sms < 128) ? 48 : (sms >= 128 ? 32 : 64);
     if (!configured[id].load(std::memory_order_acquire)) {
         bool ok =
             cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, 32>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -673,8 +717,29 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
         history.dataType = FLOAT32; history.UpdateUnitSize(); history.Resize({1, channels, 4});
         history.dataDevice = CUDA; history.dataDeviceIds = devices; history.Allocate(false);
     }
-    output.dataType = FLOAT16; output.UpdateUnitSize(); output.Resize({1, tokens, hidden});
-    output.dataDevice = CUDA; output.dataDeviceIds = devices; output.Allocate(false);
+    void *quantPtr = nullptr;
+    float *scalesPtr = nullptr;
+    bool fuseOutProj = false;
+    int outFeatures = 0;
+    if (fusedOutProjWeight && fusedOutProjOut && fusedOutProjDone &&
+        fusedOutProjWeight->dims.size() == 2 && fusedOutProjWeight->dims[1] == hidden &&
+        fusedOutProjWeight->dataDevice == CUDA && fusedOutProjWeight->dataDeviceIds == devices) {
+        outFeatures = fusedOutProjWeight->dims[0];
+        if (FastllmCudaCutlassCanLinearFP8E4M3Block128(*fusedOutProjWeight, FLOAT16, tokens, hidden, outFeatures) &&
+            FastllmCudaCutlassAcquireFp8InputScratch(tokens, hidden, &quantPtr, &scalesPtr)) {
+            fusedOutProjOut->dataType = FLOAT16;
+            fusedOutProjOut->UpdateUnitSize();
+            fusedOutProjOut->Resize({1, tokens, outFeatures});
+            fusedOutProjOut->dataDevice = CUDA;
+            fusedOutProjOut->dataDeviceIds = devices;
+            fusedOutProjOut->Allocate(false);
+            fuseOutProj = (fusedOutProjOut->cudaData != nullptr);
+        }
+    }
+    if (!fuseOutProj) {
+        output.dataType = FLOAT16; output.UpdateUnitSize(); output.Resize({1, tokens, hidden});
+        output.dataDevice = CUDA; output.dataDeviceIds = devices; output.Allocate(false);
+    }
 
     const auto *input = static_cast<const half *>(qkv.cudaData);
     const auto *convWeights = static_cast<const float *>(conv.cudaData);
@@ -698,6 +763,20 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
             static_cast<float *>(state.cudaData), previous, input, convWeights, qk, control, core, tokens);
     }
     SaveConvHistory<<<(channels + 255) / 256, 256, 0, stream>>>(input, convState, tokens);
+    if (fuseOutProj) {
+        NormalizeAndGateQuantFp8<<<tokens, 8 * 32, 0, stream>>>(
+            core, static_cast<const half *>(z.cudaData), static_cast<const float *>(norm.cudaData), eps,
+            static_cast<uint8_t *>(quantPtr), scalesPtr, tokens, tiledOutput);
+        AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill quant failed.");
+        if (FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+                quantPtr, scalesPtr, *fusedOutProjWeight, *fusedOutProjOut, tokens, hidden, outFeatures)) {
+            *fusedOutProjDone = true;
+            return true;
+        }
+        // Rare fallback if CUTLASS weight cache declined: materialize gated FP16 for caller Linear.
+        output.dataType = FLOAT16; output.UpdateUnitSize(); output.Resize({1, tokens, hidden});
+        output.dataDevice = CUDA; output.dataDeviceIds = devices; output.Allocate(false);
+    }
     NormalizeAndGate<<<tokens, 8 * 32, 0, stream>>>(core, static_cast<const half *>(z.cudaData),
         static_cast<const float *>(norm.cudaData), eps, static_cast<half *>(output.cudaData), tiledOutput);
     AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill failed.");

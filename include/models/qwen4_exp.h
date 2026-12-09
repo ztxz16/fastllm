@@ -769,7 +769,8 @@ namespace fastllm {
                           RequestState &state,
                           Data &qsaMask, Data &qsaIndices,
                           Data *rawKeyCapture = nullptr,
-                          bool fixedCausalWidth = false);
+                          bool fixedCausalWidth = false,
+                          const Data *preprojectedIndexQk = nullptr);
         void MaterializeQsaHostHistory(int layer, int length,
                                        RequestState &state);
         struct FullAttentionProjections { Data *queryGate, *key, *value; };
@@ -785,7 +786,9 @@ namespace fastllm {
                                   FullAttentionProjections &projections);
         void ProjectLinearAttention(int layer, Data &input,
                                     LinearAttentionProjections &projections,
-                                    const std::function<void()> &qkvReady = {});
+                                    const std::function<void()> &qkvReady = {},
+                                    bool fuseGateActivations = false,
+                                    bool *fusedGatesDone = nullptr);
         void ConvolveLinearAttention(int layer, Data &qkv, Data &pastConv,
                                      LinearAttentionConvolution &convolution,
                                      Data *convInputCapture = nullptr);
@@ -905,11 +908,13 @@ namespace fastllm {
         void RunMoE(int layer, const Data &input, Data &output,
                    bool reduceOutput = true, PrefillStageContext *prefill = nullptr,
                    MoEPrepared *prepared = nullptr,
-                   const std::function<void()> &sharedGraph = {}, HybridMoeBatch *batchWorkspace = nullptr);
+                   const std::function<void()> &sharedGraph = {}, HybridMoeBatch *batchWorkspace = nullptr,
+                   const Data *precomputedHalfInput = nullptr);
         void RunMoE(const MoEExecutionPlan &plan, const Data &input, Data &output,
                     bool reduceOutput = true, PrefillStageContext *prefill = nullptr,
                     MoEPrepared *prepared = nullptr,
-                    const std::function<void()> &sharedGraph = {}, HybridMoeBatch *batchWorkspace = nullptr);
+                    const std::function<void()> &sharedGraph = {}, HybridMoeBatch *batchWorkspace = nullptr,
+                    const Data *precomputedHalfInput = nullptr);
 
         bool HasMtpWeights() const;
         bool MtpSupportsGenerationConfig(
@@ -1056,7 +1061,8 @@ namespace fastllm {
             const Data *precomputedEmbedding, PrefillStageContext *prefill);
         void RunGpuMoE(const MoEExecutionPlan &plan,
             const Data &input, Data &output, bool reduceOutput, PrefillStageContext *prefill,
-            MoEPrepared *prepared, const std::function<void()> &sharedGraph);
+            MoEPrepared *prepared, const std::function<void()> &sharedGraph,
+            const Data *precomputedHalfInput = nullptr);
         void RunHybridMoE(const MoEExecutionPlan &plan,
             const Data &input, Data &output, bool reduceOutput, PrefillStageContext *prefill,
             MoEPrepared *prepared, const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace);

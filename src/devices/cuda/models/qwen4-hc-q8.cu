@@ -5,6 +5,9 @@
 #define GGML_COMMON_DECL_CUDA
 #include "../fastllm-gguf-dequant.cuh"
 #include "../low_latency/data_layout.h"
+#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+#include "devices/cuda/qwen4-hc-prefill-sm120.h"
+#endif
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -1476,10 +1479,20 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
 #endif
 }
 
+DataType HyperPrefillMixType(const Data &weight, DataType preferred) {
+    // The generic FP8 HC materializes its normalized mix in FP32. Preserve
+    // this boundary for downstream projections and the shared MoE branch.
+    return weight.dataType == FP8_E4M3 ? FLOAT32 : preferred;
+}
+
 Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
     if (w.dataDevice != CUDA || !w.cudaData || w.dataDeviceIds.size() != 1 ||
         w.dataDeviceIds[0] != device) return nullptr;
     if (w.dataType == FLOAT16) return &w;
+#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+    if (w.dataType == FP8_E4M3 && FastllmCudaRuntimeArch() == 120 &&
+        w.blockM == 128 && !w.IsRepacked && !FastllmCudaHasFp8MarlinLayout(w)) return &w;
+#endif
 #ifdef CUDA_NO_TENSOR_CORE
     return nullptr;
 #else
@@ -1496,6 +1509,20 @@ Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
 
 bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int groups,
                        DataType type, Data &mixed, Data *injection) {
+#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+    if (!inject && !injection && down.dataType == FP8_E4M3 && up.dataType == FP8_E4M3 &&
+        x.dims.size() == 3 && x.dims[0] == 1 && x.dataType == FLOAT32 && x.dataDevice == CUDA &&
+        x.dataDeviceIds.size() == 1 && (type == FLOAT16 || type == FLOAT32) &&
+        CanUseSm120HcPrefill(x.dims[1], x.dims[2], groups, x.dataDeviceIds[0])) {
+        using cuda::low_latency::DataOverlap;
+        if (DataOverlap(x, mixed) || DataOverlap(down, mixed) || DataOverlap(up, mixed)) return false;
+        CudaDeviceScope scope(x.dataDeviceIds);
+        down.ToDevice(CUDA, x.dataDeviceIds);
+        up.ToDevice(CUDA, x.dataDeviceIds);
+        if (PrepareOutput(mixed, type, {1, x.dims[1], x.dims[2] / groups}, x.dataDeviceIds[0]) &&
+            TrySm120HcNormalizedMix(x, down, up, groups, mixed)) return true;
+    }
+#endif
     auto packed = [](const Data &w) {
         return w.dataType == DATA_GGUF_FORMAT && w.ggmlType == GGML_TYPE_Q8_0 && !w.IsRepacked &&
                !w.multiDeviceData && w.dims.size() == 2;

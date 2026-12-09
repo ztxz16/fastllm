@@ -358,7 +358,9 @@ __global__ __launch_bounds__(256) void Qwen4SparsePage4PlanSm70(
         int32_t * __restrict__ planPages,
         uint32_t * __restrict__ planMasks,
         int32_t * __restrict__ planCounts,
-        int rows, int width, int length, int numPages, int maxPlanPages) {
+        int rows, int width, int length, int numPages, int maxPlanPages,
+        int32_t * __restrict__ overflowGroups = nullptr,
+        int32_t * __restrict__ overflowCount = nullptr) {
     constexpr int kWindowPages = 16384;
     extern __shared__ uint32_t shMask[];
     __shared__ int shWarpCount[8];
@@ -430,7 +432,13 @@ __global__ __launch_bounds__(256) void Qwen4SparsePage4PlanSm70(
         }
         // A bitmap drops multiplicity. Keep repeated indices in the row-wise path.
         if (__syncthreads_or(repeated)) {
-            if (tid == 0) planCounts[g] = -1;
+            if (tid == 0) {
+                planCounts[g] = -1;
+                if (overflowGroups && overflowCount) {
+                    const int slot = atomicAdd(overflowCount, 1);
+                    overflowGroups[slot] = g;
+                }
+            }
             return;
         }
 
@@ -470,7 +478,13 @@ __global__ __launch_bounds__(256) void Qwen4SparsePage4PlanSm70(
         }
         __syncthreads();
         if (shTotal > maxPlanPages) {
-            if (tid == 0) planCounts[g] = -1;
+            if (tid == 0) {
+                planCounts[g] = -1;
+                if (overflowGroups && overflowCount) {
+                    const int slot = atomicAdd(overflowCount, 1);
+                    overflowGroups[slot] = g;
+                }
+            }
             return;
         }
         int dst = shWarpOff[warp] + (val - myCount);

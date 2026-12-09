@@ -1794,6 +1794,25 @@ static void FastllmCudaFP8E4M3EnsureScalesOnDevice(fastllm::Data &weight) {
     }
 }
 
+bool FastllmCudaCanUnpackBlockFp8LinearWeight(const fastllm::Data &w) {
+    if (w.dataType != fastllm::FP8_E4M3 || !w.cudaData || w.dataDevice != fastllm::CUDA ||
+        w.multiDeviceData || w.isGGUFData || w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] <= 0 ||
+        w.strides.size() != 2 || w.strides[0] != size_t(w.dims[1]) || w.strides[1] != 1 ||
+        w.blockM != 128 || (w.blockK != 128 && w.blockK != std::min(128, w.dims[0])) ||
+        w.IsRepacked || FastllmCudaHasFp8MarlinLayout(w)) return false;
+    const size_t blocks = size_t(1 + (w.dims[0] - 1) / w.blockK) * (1 + (w.dims[1] - 1) / 128);
+    return blocks == w.scales.size() && w.Count(0) <= INT_MAX;
+}
+
+void FastllmCudaUnpackBlockFp8LinearWeight(fastllm::Data &weight, int firstRow, int rows, void *halfPanel) {
+    FastllmCudaFP8E4M3EnsureScalesOnDevice(weight);
+    const int width = weight.dims[1], scaleCols = (width - 1) / weight.blockM + 1;
+    FastllmCudaFP8E4M32HalfKernel<<<rows, 256, 0, cudaStreamPerThread>>>(
+        static_cast<uint8_t *>(weight.cudaData) + size_t(firstRow) * width,
+        static_cast<float *>(weight.extraCudaData[0]) + size_t(firstRow / weight.blockK) * scaleCols,
+        static_cast<half *>(halfPanel), rows, width, weight.blockK, weight.blockM);
+}
+
 namespace fastllm {
 static bool IsLocalDenseHeadData(const Data &d, int device) {
     if (!d.cudaData || d.dataDevice != DataDevice::CUDA || d.multiDeviceData ||

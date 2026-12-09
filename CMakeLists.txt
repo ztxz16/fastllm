@@ -737,11 +737,14 @@ if (USE_CUDA)
             list(APPEND FASTLLM_CUDA_SM120_SOURCES src/devices/cuda/linear/fastllm-basalt-i8-sm120.cu
                 src/devices/cuda/models/qwen4-gdn-prefill-sm120.cu
                 src/devices/cuda/models/qwen4-hc-prefill-sm120.cu
+                src/devices/cuda/models/qwen4-w8a16-prefill-sm120.cu
                 src/devices/cuda/moe/fastllm-nvfp4-tma-moe-sm120.cu)
             set_property(SOURCE src/models/qwen4_exp_gdn.cpp
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_GDN_SM120)
-            set_property(SOURCE src/models/qwen4_exp.cpp
+            set_property(SOURCE src/models/qwen4_exp.cpp src/devices/cuda/models/qwen4-hc-q8.cu
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_HC_SM120)
+            set_property(SOURCE src/devices/cuda/linear/fastllm-linear-fp16.cu src/devices/cuda/models/qwen4-fusion-backend.cpp
+                APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_W8A16_SM120)
             set_property(SOURCE src/devices/cuda/moe/fastllm-moe-vllm-marlin.cu
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120)
             set_property(SOURCE src/fastllm.cpp src/model.cpp src/models/qwen4_exp.cpp third_party/gguf/basalt.cpp
