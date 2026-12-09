@@ -4003,12 +4003,17 @@ namespace fastllm {
             // CUDA instead of silently falling back to a host conversion.
             ToDataType(queryNormed, keyNormed.dataType);
             ToDataType(value, keyNormed.dataType);
-            fastllm::Qwen4PLEGate(
-                keyNormed, queryNormed, value,
-                this->hcCount, gatedData);
-            GroupedRMSNorm(
-                gatedData, this->weight[ple + "norm_conv.weight"],
-                normalized);
+            Data &normWeight = this->weight[ple + "norm_conv.weight"];
+            bool fusedGateNorm = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            fusedGateNorm = threadTpRank >= 0 && sequence >= 128 && !normalizedCapture && !stableHistory &&
+                qwen4::TryPlePrefillGateNorm(keyNormed, queryNormed, value, normWeight,
+                                            gatedData, normalized, hcCount, rms_norm_eps);
+#endif
+            if (!fusedGateNorm) {
+                fastllm::Qwen4PLEGate(keyNormed, queryNormed, value, this->hcCount, gatedData);
+                GroupedRMSNorm(gatedData, normWeight, normalized);
+            }
 
             Data &convWeight = this->weight[ple + "conv1d.weight"];
             if (convWeight.dataType != DataType::FLOAT32) {

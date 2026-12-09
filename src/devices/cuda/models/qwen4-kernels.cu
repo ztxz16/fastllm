@@ -1757,10 +1757,11 @@ namespace {
         activated[index] = Qwen4HyperActivatedValue(input[index], groups);
     }
 
-    template <typename T, int THREADS, bool PARALLEL = false>
+    template <typename T, int THREADS, bool PARALLEL = false, bool Norm2048 = false>
     __global__ void Qwen4PLEGateKernel(
             const T *key, const T *query, const T *value,
-            float *output, int rows, int groups, int groupChannels) {
+            float *output, int rows, int groups, int groupChannels,
+            const float *normWeight = nullptr, float *normalized = nullptr, float eps = 0.f) {
         const int item = blockIdx.x;
         if (item >= rows * groups) {
             return;
@@ -1807,6 +1808,41 @@ namespace {
         __syncthreads();
 
         const uint64_t valueBase = (uint64_t)row * groupChannels;
+        if constexpr (Norm2048) {
+            // Map two float4 vectors per thread to the same 512 virtual lanes as
+            // GroupedRMSNorm. The convolution consumes both the gated and normalized values.
+            static_assert(THREADS == 256 && std::is_same_v<T, float>);
+            __shared__ float warpSquares[16], normScale;
+            float4 gated[2];
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int i = threadIdx.x + part * THREADS;
+                const float4 v = reinterpret_cast<const float4 *>(value + valueBase)[i];
+                const float4 g = {probability * v.x, probability * v.y, probability * v.z, probability * v.w};
+                gated[part] = g;
+                reinterpret_cast<float4 *>(output + base)[i] = g;
+                float sum = g.x * g.x + g.y * g.y + g.z * g.z + g.w * g.w;
+                for (int offset = 16; offset; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
+                if (!(threadIdx.x & 31)) warpSquares[i >> 5] = sum;
+            }
+            __syncthreads();
+            if (threadIdx.x < 32) {
+                float sum = threadIdx.x < 16 ? warpSquares[threadIdx.x] : 0.f;
+                for (int offset = 16; offset; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
+                if (!threadIdx.x) normScale = rsqrtf(sum / 2048.f + eps);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int i = threadIdx.x + part * THREADS;
+                const float4 w = reinterpret_cast<const float4 *>(normWeight + group * 2048)[i];
+                const float4 g = gated[part];
+                reinterpret_cast<float4 *>(normalized + base)[i] = {
+                    g.x * normScale * w.x, g.y * normScale * w.y,
+                    g.z * normScale * w.z, g.w * normScale * w.w};
+            }
+            return;
+        }
         for (int channel = threadIdx.x; channel < groupChannels;
              channel += THREADS) {
             output[base + channel] = probability *
@@ -1831,6 +1867,27 @@ namespace {
         // One lane owns this request/channel across all taps, including the shift.
         for (int row = 1; row < length; ++row) history[size_t(row-1)*channels] = history[size_t(row)*channels];
         history[size_t(length-1)*channels] = input[item];
+    }
+
+    // Reuse each normalized sample across four taps in a dilated time chain.
+    // Keep the reference tap order and emit the PLE delta for TP broadcast.
+    __global__ void Qwen4PLEPrefillConv4Kernel(const float *input, const float *gated,
+            const float4 *weight, const float *history, float *output, int rows, int channels, int dilation) {
+        const int c = blockIdx.x * blockDim.x + threadIdx.x;
+        const int first = (blockIdx.y / dilation) * 8 * dilation + blockIdx.y % dilation;
+        if (c >= channels || first >= rows) return;
+        const float4 w = weight[c];
+        auto sample = [&](int r) {
+            return r < 0 ? history[size_t(r + 3 * dilation) * channels + c] : input[size_t(r) * channels + c];
+        };
+        float a = sample(first - 3 * dilation), b = sample(first - 2 * dilation), d = sample(first - dilation);
+        for (int i = 0, row = first; i < 8 && row < rows; ++i, row += dilation) {
+            const size_t offset = size_t(row) * channels + c;
+            const float e = input[offset];
+            const float sum = fmaf(e, w.w, fmaf(d, w.z, fmaf(b, w.y, a * w.x)));
+            output[offset] = gated[offset] + sum / (1.f + expf(-sum));
+            a = b; b = d; d = e;
+        }
     }
 
     __global__ void Qwen4PLECausalConvKernel(
@@ -7679,14 +7736,23 @@ bool FastllmCudaQwen4PLECausalConv(
         65535, (outputCount + threads - 1) / threads);
     const int historyBlocks = std::min<uint64_t>(
         65535, (historyCount + threads - 1) / threads);
-    Qwen4PLECausalConvKernel<<<
-        outputBlocks, threads, 0, cudaStreamPerThread>>>(
-        (const float*)normalized.cudaData,
-        (const float*)gated.cudaData,
-        (const float*)weight.cudaData,
-        (const float*)history.cudaData,
-        (float*)output.cudaData, outputCount, sequence, channels,
-        kernel, dilation, historyLength);
+    if (kernel == 4 && sequence >= 128 && dilation <= 32 && sequence <= 65535 &&
+        !(uintptr_t(weight.cudaData) & 15) && FastllmCudaRuntimeArch() == 75) {
+        const int waves = (sequence + 8 * dilation - 1) / (8 * dilation);
+        Qwen4PLEPrefillConv4Kernel<<<dim3((channels + threads - 1) / threads, waves * dilation),
+            threads, 0, cudaStreamPerThread>>>((const float*)normalized.cudaData, (const float*)gated.cudaData,
+                (const float4*)weight.cudaData, (const float*)history.cudaData, (float*)output.cudaData,
+                sequence, channels, dilation);
+    } else {
+        Qwen4PLECausalConvKernel<<<
+            outputBlocks, threads, 0, cudaStreamPerThread>>>(
+            (const float*)normalized.cudaData,
+            (const float*)gated.cudaData,
+            (const float*)weight.cudaData,
+            (const float*)history.cudaData,
+            (float*)output.cudaData, outputCount, sequence, channels,
+            kernel, dilation, historyLength);
+    }
     Qwen4PLEUpdateHistoryKernel<<<
         historyBlocks, threads, 0, cudaStreamPerThread>>>(
         (const float*)normalized.cudaData,
@@ -9485,6 +9551,29 @@ static void Qwen4AttentionAllocate(fastllm::Data &data,
     data.Resize(shape);
     data.ToDevice(fastllm::DataDevice::CUDA, reference.dataDeviceIds, false);
     data.Allocate(initialize);
+}
+
+bool fastllm::qwen4::TryPlePrefillGateNorm(const Data &key, const Data &query, const Data &value,
+        Data &normWeight, Data &gated, Data &normalized, int groups, float eps) {
+    if (groups != 4 || key.dims.size() != 3 || key.dims[0] != 1 || key.dims[1] < 128 ||
+        key.dims[1] > 65535 || key.dims[2] != groups * 2048 || query.dims != key.dims ||
+        value.dims.size() != 3 || value.dims[0] != 1 || value.dims[1] != key.dims[1] || value.dims[2] != 2048 ||
+        normWeight.Count(0) != size_t(groups * 2048) ||
+        normWeight.dataType != FLOAT32 || key.dataType != FLOAT32 || query.dataType != FLOAT32 || value.dataType != FLOAT32 ||
+        fastllm::kernels::Enabled() || FastllmCudaRuntimeArch() != 75 || FastllmCudaGraphIsCapturingFast()) return false;
+    const int device = FastllmCudaGetDevice();
+    for (const Data *t : {&key, &query, &value}) {
+        if (!Qwen4AttentionCudaData(*t, device) || (uintptr_t(t->cudaData) & 15)) return false;
+    }
+    normWeight.ToDevice(CUDA, key.dataDeviceIds);
+    if (!Qwen4AttentionCudaData(normWeight, device) || (uintptr_t(normWeight.cudaData) & 15)) return false;
+    Qwen4AttentionAllocate(gated, key, key.dims, false);
+    Qwen4AttentionAllocate(normalized, key, key.dims, false);
+    Qwen4PLEGateKernel<float, 256, true, true><<<key.dims[1] * groups, 256, 0, cudaStreamPerThread>>>(
+        (const float*)key.cudaData, (const float*)query.cudaData, (const float*)value.cudaData,
+        (float*)gated.cudaData, key.dims[1], groups, 2048, (const float*)normWeight.cudaData,
+        (float*)normalized.cudaData, eps);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 // Store only the unfinished group. Existing prefix slots survive an append

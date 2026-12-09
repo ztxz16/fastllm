@@ -5,6 +5,8 @@ struct FastllmCudaQwen4QSARequest;
 
 namespace fastllm::qwen4 {
 bool RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups);
+bool TryPlePrefillGateNorm(const Data &key, const Data &query, const Data &value,
+    Data &normWeight, Data &gated, Data &normalized, int groups, float eps);
 bool TryFusedPlePrefillInplace(
     const Data &embedding, Data &hyperResidual,
     Data &keyProjWeight, Data &valueProjWeight,
