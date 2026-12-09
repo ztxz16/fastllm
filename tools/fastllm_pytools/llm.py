@@ -473,6 +473,16 @@ fastllm_lib.launch_response_llm_model_multimodal.argtypes = [ctypes.c_int, ctype
                                                             ctypes.c_float, ctypes.c_float, ctypes.c_bool,
                                                             ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
 fastllm_lib.launch_response_llm_model_multimodal.restype = ctypes.c_int
+if hasattr(fastllm_lib, "get_multimodal_request_error"):
+    fastllm_lib.get_multimodal_request_error.argtypes = [ctypes.c_int]
+    fastllm_lib.get_multimodal_request_error.restype = ctypes.c_char_p
+
+    def _check_multimodal_handle(result, func, args):
+        if result < 0:
+            raise ValueError(fastllm_lib.get_llm_context_result().decode("utf-8", errors="replace"))
+        return result
+
+    fastllm_lib.launch_response_llm_model_multimodal.errcheck = _check_multimodal_handle
 
 
 fastllm_lib.add_cache_llm_model.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
@@ -2371,8 +2381,8 @@ class model:
                             tool_choice = None, chat_template_kwargs = None) -> int:
         if enable_thinking is None:
             enable_thinking = self.enable_thinking
-        if getattr(self, "kvmem_enabled", False) and (images or videos):
-            raise ValueError("KVMem currently supports text-only requests")
+        if images or videos:
+            self.validate_multimodal_request()
         multimodal_images = list(images or [])
         multimodal_videos = list(videos or [])
         if multimodal_images or multimodal_videos:
@@ -2932,6 +2942,7 @@ class model:
         multimodal_images = list(images or [])
         multimodal_videos = list(videos or [])
         if (len(multimodal_images) > 0 or len(multimodal_videos) > 0):
+            self.validate_multimodal_request()
             architecture = self._get_architecture()
             if architecture == "Inkling2LoopForConditionalGeneration":
                 if conversation is None:
@@ -3689,6 +3700,16 @@ class model:
         error = setter(self.model, size)
         if error:
             raise ValueError(error.decode("utf-8", errors="replace"))
+        self._attention_dp_size = size
+
+    def validate_multimodal_request(self):
+        if getattr(self, "_attention_dp_size", 1) > 1:
+            query = getattr(fastllm_lib, "get_multimodal_request_error", None)
+            reason = query(self.model) if query else None
+            if reason:
+                raise ValueError(reason.decode("utf-8", errors="replace"))
+        if getattr(self, "kvmem_enabled", False):
+            raise ValueError("KVMem currently supports text-only requests")
 
     def warmup(self, pd_prefill=False):
         if isinstance(pd_prefill, dict):

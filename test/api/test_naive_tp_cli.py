@@ -399,6 +399,18 @@ class NaiveTensorParallelCliTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires exactly 2"):
             self.configure(["--tp", "4", "--ep", "2"], model_type="qwen4_moe")
 
+    def test_qwen4_dp2_prefix_cache(self):
+        options = ["--tp", "2", "--ep", "2", "--attn-dp-size", "2"]
+        self.configure(options, model_type="qwen4_moe")
+        self.assertNotIn("FASTLLM_PREFIX_CACHE", self.native_env)
+        self.configure(options + ["--prefix_cache", "false"], model_type="qwen4_moe",
+                       environment={"FASTLLM_PREFIX_CACHE": "true"})
+        self.assertEqual(self.native_env["FASTLLM_PREFIX_CACHE"], "false")
+        with self.assertRaisesRegex(ValueError, "Prefix cache"):
+            self.configure(options, model_type="qwen4_moe", environment={"FASTLLM_PREFIX_CACHE": "true"})
+        with self.assertRaisesRegex(ValueError, "Prefix cache"):
+            self.configure(options + ["--cache_history", "true"], model_type="qwen4_moe")
+
     def test_ep_requires_matching_tp_devices(self):
         for ep, sizes in ((4, (None, "1", "8")), (8, (None, "1", "4"))):
             for tp in sizes:

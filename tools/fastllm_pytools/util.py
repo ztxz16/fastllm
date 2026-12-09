@@ -1861,7 +1861,8 @@ def make_normal_llm_model(args, startup_progress = None):
             is_step3p7 = (architecture == 'Step3p7ForConditionalGeneration' or
                           model_type == 'step3p7')
             if args.cache_history == "" and (is_moe_model or is_step3p5 or is_inkling_model):
-                args.cache_history = "true"
+                if not (is_qwen38_flash_next_model and getattr(args, "attn_dp_size", 1) > 1):
+                    args.cache_history = "true"
             if is_step3p5:
                 is_thread_tp_moe_model = True
                 if (args.moe_device == "" and not(args.device and args.device != "")):
@@ -2180,12 +2181,16 @@ def make_normal_llm_model(args, startup_progress = None):
                 raise ValueError("Experimental Qwen4 Attention DP requires DP2, EP2 and ordinary or DFlash2 text inference")
             if getattr(args, "kvmem", None) is not None:
                 raise ValueError("Experimental Qwen4 Attention DP requires device-local KV")
-            prefix = getattr(args, "prefix_cache", "") or os.environ.get("FASTLLM_PREFIX_CACHE", "")
-            if str(prefix).strip().lower() not in ("", "0", "false", "off", "no"):
+            prefix = getattr(args, "prefix_cache", "")
+            if prefix in ("", None):
+                prefix = os.environ.get("FASTLLM_PREFIX_CACHE", "")
+            if str(prefix).strip().lower() not in ("", "0", "false", "off", "no") or _arg_enabled(args.cache_history):
                 raise ValueError("Prefix cache is not implemented for experimental Qwen4 Attention DP")
-            os.environ["FASTLLM_PREFIX_CACHE"] = "0"
-        elif not (is_deepseek_v41_model or is_naive_n05_model):
-            raise ValueError("Attention DP requires a DeepSeek V4.1, Naive/MiMo, or Qwen4 EP2 adapter")
+        else:
+            if not (is_deepseek_v41_model or is_naive_n05_model):
+                raise ValueError("Attention DP requires a DeepSeek V4.1, Naive/MiMo, or Qwen4 EP2 adapter")
+            if speculative_algorithm not in ("", "none", "dspark"):
+                raise ValueError("Attention DP currently supports DSpark or ordinary decoding")
         if is_naive_n05_model and indexer_storage == "layer_shard":
             raise ValueError("Naive Attention DP supports replicated or context_shard Indexer storage")
         if is_naive_n05_model and args.kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "fp4", "nvfp4", "fp4_e2m1"):
@@ -2193,8 +2198,6 @@ def make_normal_llm_model(args, startup_progress = None):
         world = _thread_tp_cuda_device_count(getattr(args, "tp", ""))
         if world < attention_dp or world % attention_dp:
             raise ValueError("--attn-dp-size must divide the total --tp device count")
-        if speculative_algorithm not in ("", "none", "dspark") and not (is_qwen38_flash_next_model and speculative_algorithm == "dflash"):
-            raise ValueError("Attention DP currently supports DSpark or ordinary decoding")
     if (prefill_batch_tokens == 0 and not (prefill_batch_auto and attention_dp > 1) and
             (any(prefill_values[1:]) or any(prefill_scheduling.values()))):
         raise ValueError("prefill coalescing and scheduling require a positive token budget")

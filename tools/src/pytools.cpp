@@ -1264,6 +1264,10 @@ extern "C" {
         }
     }
 
+    DLL_EXPORT const char *get_multimodal_request_error(int modelId) {
+        return models.GetModel(modelId)->MultimodalRequestError();
+    }
+
     DLL_EXPORT int launch_response_llm_model_multimodal(int modelId, int len, int *values, 
                                   char *multimodal_json, uint8_t *multimodal_data,
                                   int max_length, int min_length, bool do_sample, float top_p, int top_k,
@@ -1280,6 +1284,10 @@ extern "C" {
         }
         auto model = models.GetModel(modelId);
 
+        if (const char *reason = model->MultimodalRequestError()) {
+            fastllmPytoolsContextResult = reason;
+            return -1;
+        }
         std::string error;
         auto multimodal_config = json11::Json::parse(multimodal_json, error);
         std::vector <float> imageInput;

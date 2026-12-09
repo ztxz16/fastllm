@@ -167,6 +167,10 @@ class FastLLmCompletion:
       if session:
           options["session_key"] = session
       images, videos = options.get("images"), options.get("videos")
+      if images or videos:
+          validate_media = getattr(self.model, "validate_multimodal_request", None)
+          if validate_media:
+              validate_media()
       template = {key: options.get(key) for key in (
           "enable_thinking", "tools", "thinking_effort", "tool_choice", "chat_template_kwargs")}
 

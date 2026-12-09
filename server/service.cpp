@@ -8,6 +8,7 @@
 #include "models/naive_n05_flash.h"
 #include <string_view>
 #include "models/mimo_tool_grammar.h"
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <fstream>
@@ -23,6 +24,44 @@
 namespace serving {
 using namespace fastllm;
 namespace {
+bool isQwen4(const Json &cfg) {
+    static const std::set<std::string> types = {"qwen4_exp", "qwen4_exp_text", "qwen4_moe",
+        "qwen4_moe_text", "qwen3_8_flash_next", "qwen3_8_flash_next_text"};
+    const auto text = cfg.find("text_config");
+    if (types.count(cfg.value("model_type", "")) ||
+        (text != cfg.end() && text->is_object() && types.count(text->value("model_type", "")))) return true;
+    for (const auto &arch : cfg.value("architectures", std::vector<std::string>{}))
+        if (arch == "Qwen4ExpForConditionalGeneration" || arch == "Qwen4MoeForConditionalGeneration" ||
+            arch == "Qwen3_8FlashNextForConditionalGeneration") return true;
+    return false;
+}
+
+void configureDraft(const Options &o, const Json &cfg) {
+    const bool qwenDp = o.number("attn_dp_size", 1) > 1 && isQwen4(cfg);
+    if (qwenDp && o.values.contains("dspark") && o.get("dspark") != "0")
+        throw std::invalid_argument("Qwen4 attention DP2 supports ordinary or DFlash2 decoding only");
+    if (qwenDp && o.values.contains("draft")) {
+        const auto draft = readJson(o.get("draft") + "/config.json");
+        const auto architectures = draft.value("architectures", std::vector<std::string>{});
+        if (std::find(architectures.begin(), architectures.end(), "DFlash2DraftModel") == architectures.end())
+            throw std::invalid_argument("Qwen4 attention DP2 requires a DFlash2 draft checkpoint");
+        const int block = draft.value("dflash_config", Json::object()).value("block_size", 0);
+        const int tokens = o.number("draft_tokens", block - 1);
+        if (tokens < 1 || tokens >= block)
+            throw std::invalid_argument("DFlash2 --draft_tokens must be between 1 and checkpoint block_size - 1");
+        setenv("FASTLLM_DFLASH_MODEL_PATH", o.get("draft").c_str(), 1);
+        setenv("FASTLLM_DFLASH_BLOCK_SIZE", std::to_string(tokens + 1).c_str(), 1);
+    } else if (o.values.contains("draft"))
+        setenv("FASTLLM_DSPARK_MODEL_PATH", o.get("draft").c_str(), 1);
+    if (o.values.contains("speculative_dspark_confidence_threshold"))
+        setenv("FASTLLM_DSPARK_CONFIDENCE_THRESHOLD",
+               o.get("speculative_dspark_confidence_threshold").c_str(), 1);
+    if (o.values.contains("dspark") || (o.values.contains("draft_tokens") && !qwenDp))
+        setenv("FASTLLM_DSPARK_TOKENS", o.get("dspark", o.get("draft_tokens")).c_str(), 1);
+    if (qwenDp && !o.values.contains("draft") && o.values.contains("draft_tokens"))
+        throw std::invalid_argument("Qwen4 attention DP2 --draft_tokens requires a DFlash2 draft checkpoint");
+}
+
 DataType dtype(const std::string &value) {
     static const std::map<std::string, DataType> types = {
         {"auto", DATA_AUTO_SOURCE}, {"float16", FLOAT16},   {"fp16", FLOAT16}, {"float32", FLOAT32},
@@ -130,13 +169,7 @@ struct Service::Impl {
             setenv("FASTLLM_TP", tp.c_str(), 1);
         if (o.values.contains("ep"))
             setenv("FASTLLM_EP", o.get("ep").c_str(), 1);
-        if (o.values.contains("draft"))
-            setenv("FASTLLM_DSPARK_MODEL_PATH", o.get("draft").c_str(), 1);
-        if (o.values.contains("speculative_dspark_confidence_threshold"))
-            setenv("FASTLLM_DSPARK_CONFIDENCE_THRESHOLD",
-                   o.get("speculative_dspark_confidence_threshold").c_str(), 1);
-        if (o.values.contains("dspark") || o.values.contains("draft_tokens"))
-            setenv("FASTLLM_DSPARK_TOKENS", o.get("dspark", o.get("draft_tokens")).c_str(), 1);
+        configureDraft(o, cfg);
         const char *draftWidth = std::getenv("FASTLLM_DSPARK_TOKENS");
         const bool autoDraft = draftWidth && std::string_view(draftWidth) == "auto";
         if (autoDraft) {
@@ -251,7 +284,8 @@ struct Service::Impl {
             model->SetChunkedPrefillSize(n);
         bool history =
             boolean(o.get("prefix_cache", o.get("cache_history", naive && !tp.empty() ? "true" : "false")));
-        model->SetSaveHistoryChat(history && o.role != "decode");
+        if (!model->SetSaveHistoryChat(history && o.role != "decode"))
+            throw std::invalid_argument("History caching is not supported with the selected configuration");
         if (o.values.contains("kv_admission_reserve") &&
             !model->SetKVAdmissionReserve(o.number("kv_admission_reserve", 0)))
             throw std::invalid_argument("Invalid KV admission reserve");
