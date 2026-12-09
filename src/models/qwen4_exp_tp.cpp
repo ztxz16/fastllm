@@ -14,6 +14,7 @@
 #include "../devices/cuda/linear/packed-half-weights.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #endif
 #include <algorithm>
 #include <chrono>
@@ -717,7 +718,9 @@ namespace fastllm {
                 // needs this replicated weight's parent CPU payload anymore.
                 source.FreeSpace();
             }
-            if (source.dataType == DataType::NVFP4_BLOCK_16_E4M3 && expertWeight) {
+            const bool residentFp8 = !mtpExpert && source.dataType == FP8_E4M3 && dataType == FLOAT16 &&
+                !tp.hybrid.hostMoe && !tp.routedExpertEp2;
+            if (expertWeight && (source.dataType == NVFP4_BLOCK_16_E4M3 || residentFp8)) {
                 const int layer = mtpExpert ? block_cnt : expertLayer;
                 if (++compactLayerCounts[layer] == num_experts * 2) {
                     // Repack each layer immediately to release small source
@@ -728,6 +731,12 @@ namespace fastllm {
                             mtpExpert ? tp.ranks[r]->mtpMoeWeights : tp.ranks[r]->weights[layer];
                         if (experts[2]->dims[0] == 0)
                             continue;
+                        if (residentFp8) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+                            PrepareCudaBlockFp8MarlinMoe(experts.data(), experts.size());
+#endif
+                            continue;
+                        }
                         AssertInFastLLM(
                             FastllmCudaPrepareNVFP4E4M3Moe(experts.data(), experts.size()),
                             "Qwen4 TP could not prepare compact NVFP4 layer " +

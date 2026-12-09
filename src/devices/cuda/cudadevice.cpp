@@ -10985,6 +10985,13 @@ namespace fastllm {
         clearIfOnOtherDevice(w3);
         clearIfOnOtherDevice(output);
 #ifndef USE_ROCM
+        if (weightsBatch >= 4 && weights[2] && weights[2]->dataType == FP8_E4M3_MARLIN) {
+            AssertInFastLLM(gateType == MoeGateSwiglu && swigluLimit == 0.f && !deepSeekV41 &&
+                (!weights[0] || sharedScale == 0.f) && precision == MoeActivationPrecision::AllowQuantized &&
+                RunCudaBlockFp8MarlinMoe(input, index, score, w1, w2, w3, output, weights, weightsBatch),
+                "Unsupported packed block FP8 MoE activation.");
+            return;
+        }
         if (weightsBatch >= 4 && weights[2] && weights[2]->dataType == NVFP4_BLOCK_16_S884) {
             AssertInFastLLM(gateType == MoeGateSwiglu && swigluLimit == 0.f && !deepSeekV41 &&
                             (!weights[0] || sharedScale == 0.f), "Unsupported Volta packed MoE activation.");
@@ -11038,6 +11045,10 @@ namespace fastllm {
                         input, index, score, w3, w1, w2, output, weights, weightsBatch)) return;
                 if (TryCudaSm70Nvfp4Decode(input, index, score, w1, output, weights, weightsBatch, sharedScale)) return;
             }
+            if (weightsBatch >= 4 && weights && weights[2] && weights[2]->dataType == FP8_E4M3 &&
+                gateType == MoeGateSwiglu && swigluLimit == 0.f && (!weights[0] || sharedScale == 0.f) &&
+                precision == MoeActivationPrecision::AllowQuantized && FastllmCudaRuntimeArch() == 75 &&
+                RunCudaBlockFp8MarlinMoe(input, index, score, w1, w2, w3, output, weights, weightsBatch)) return;
             if (swigluLimit == 0.f && precision == MoeActivationPrecision::AllowQuantized &&
                 TryCudaResidentFp8MoE(input, output, index, score, w1, weights, weightsBatch, sharedScale, gateType)) return;
 #endif
@@ -11286,6 +11297,27 @@ namespace fastllm {
                         Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch, float swigluLimit, bool deepSeekV41) {
         RunCudaMergeMOE(input, output, index, score, w1, w2, w3, weights, biass, sharedScale, gateType,
                         weightsBatch, swigluLimit, deepSeekV41, MoeActivationPrecision::Preserve);
+    }
+
+    void ResizeCudaMoeOutput(const Data &input, Data &output) {
+        if (&input == &output) return;
+        if (output.cudaData && output.dataType != input.dataType) {
+            // Data::Allocate counts elements. Retyping without resetting that
+            // count can overstate the capacity even when this request fits.
+            if (output.isFake || output.cudaDataBorrowed) {
+                const auto bytes = output.GetBytes();
+                AssertInFastLLM(input.GetBytes() <= bytes, "MoE output exceeds its borrowed CUDA view.");
+                output.expansionSize = bytes * input.unitSizeDiv / input.unitSize;
+            } else {
+                output.FreeSpace();
+            }
+        }
+        output.dataType = input.dataType;
+        output.Resize(input.dims);
+    }
+
+    void CudaMergeMOE::Reshape(const std::string &, const DataDict &datas, const FloatDict &, const IntDict &) {
+        ResizeCudaMoeOutput(*datas.at("input"), *datas.at("output"));
     }
 
     void CudaMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,

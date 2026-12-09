@@ -5,6 +5,8 @@
 struct CUstream_st;
 
 namespace fastllm {
+void ResizeCudaMoeOutput(const Data &input, Data &output);
+
 // Both projections and route reduction belong to MergeMOE. A model can
 // supply the intermediate activation when it includes quantization and
 // must consume route scores before the down projection.
@@ -85,10 +87,15 @@ bool TryCudaSm70Nvfp4Decode(const Data &input, const Data &indices, const Data &
                             Data &middle, Data &output, Data **weights, int count, float sharedScale);
 void RunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &scores, Data &output,
                          Data &activation, Data &projected, Data &metadata, Data **weights, int count);
+bool PrepareCudaBlockFp8MarlinMoe(Data **weights, int count);
+bool RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, const Data &scores,
+                              Data &activation, Data &projection, Data &routing, Data &output,
+                              Data **weights, int count);
 bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
                               Data &middle, Data &output, Data **weights, int count);
 bool GetCudaIndexedMoeSlots(Data **weights, int weightsBatch, CudaIndexedMoeSlots &slots);
 bool GetCudaVectorizedFp8MoeSlots(Data **weights, int weightsBatch, CudaIndexedMoeSlots &slots);
+bool GetCudaBlockFp8MarlinSlots(Data **weights, int count, CudaIndexedMoeSlots &slots);
 bool PrepareCudaIndexedMoeWeights(Data **weights, int weightsBatch);
 void ReleaseCudaIndexedMoeWeights(Data **weights);
 void ReleaseCudaNvfp4ExpertTables(const Data *weight, int device);

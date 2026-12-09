@@ -455,24 +455,53 @@ static __global__ void Sm75Nvfp4Prefill(
 #endif
 }
 
-static __global__ void Sm75Nvfp4GateSwiglu256(
-        const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *, const float *,
-        const int4 *scales, const float *global, const int4 *, const int *,
-        const int *sorted, const int *expertIds, const int *padded, const float *scores,
-        int, bool, int, int rows, int, int, int *locks, bool, bool, bool) {
+template<bool BlockFp8>
+static __device__ __forceinline__ void Sm75GateSwigluTiles(
+        const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *scales, const float *global,
+        const int *sorted, const int *expertIds, const int *padded, const float *scores, int rows, int *locks) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     // One CTA owns two matching 32 x 128 tiles, with the same sorted rows.
     int4 gate[4];
 #pragma unroll 1
     for (int phase = 0; phase < 2; ++phase) {
         const unsigned tile = (blockIdx.x / 2) * 4 + blockIdx.x % 2 + phase * 2;
-        marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE2M1f.id(),
-            marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(), 128, 2, 8, 4, false, 2,
-            1, false, false, true, false, false, 0, false, false, false, true>(
+        marlin_kernel::MarlinBody<marlin_types::kFloat16.id(),
+            BlockFp8 ? marlin_types::kFE4M3fn.id() : marlin_types::kFE2M1f.id(), marlin_types::kFloat16.id(),
+            BlockFp8 ? marlin_types::kFloat16.id() : marlin_types::kFE4M3fn.id(), 128, 2, 8, 4, false, 2,
+            BlockFp8 ? 8 : 1, false, false, true, false, BlockFp8, 0, false, false, false, true, BlockFp8>(
             a, b, c, tmp, nullptr, nullptr, scales, global, nullptr, nullptr,
-            sorted, expertIds, padded, scores, 8, false, 128, rows, 512, 2048,
+            sorted, expertIds, padded, scores, 8, false, BlockFp8 ? 16 : 128, rows, 512, 2048,
             locks, false, false, true, tile, gridDim.x * 2, 0, {}, gate, phase == 0);
     }
+#endif
+}
+
+static __global__ void Sm75Nvfp4GateSwiglu256(
+        const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *, const float *,
+        const int4 *scales, const float *global, const int4 *, const int *,
+        const int *sorted, const int *expertIds, const int *padded, const float *scores,
+        int, bool, int, int rows, int, int, int *locks, bool, bool, bool) {
+    Sm75GateSwigluTiles<false>(a, b, c, tmp, scales, global, sorted, expertIds, padded, scores, rows, locks);
+}
+
+static __global__ void Sm75BlockFp8GateSwiglu256(
+        const half *x, uint8_t **weights, half *act, float **scales,
+        const int *sorted, const int *tiles, const int *padded, const float *scores, int rows) {
+    Sm75GateSwigluTiles<true>(reinterpret_cast<const int4 *>(x), reinterpret_cast<const int4 *>(weights),
+        reinterpret_cast<int4 *>(act), nullptr, reinterpret_cast<const int4 *>(scales), nullptr,
+        sorted, tiles, padded, scores, rows, nullptr);
+}
+
+static __global__ void Sm75BlockFp8Down256(
+        const half *x, uint8_t **weights, half *y, float **scales,
+        const int *sorted, const int *tiles, const int *padded, const float *scores, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(),
+        marlin_types::kFloat16.id(), marlin_types::kFloat16.id(), 128, 2, 8, 4, false, 2,
+        8, false, false, true, false, true, 0, false, false, false, false, true>(
+        reinterpret_cast<const int4 *>(x), reinterpret_cast<const int4 *>(weights), reinterpret_cast<int4 *>(y),
+        nullptr, nullptr, nullptr, reinterpret_cast<const int4 *>(scales), nullptr, nullptr, nullptr,
+        sorted, tiles, padded, scores, 1, false, 2, rows, 2048, 256, nullptr, false, false, false, blockIdx.x, gridDim.x);
 #endif
 }
 
@@ -4021,6 +4050,95 @@ struct DirectMarlinRows {
 };
 static __device__ __align__(16) DirectMarlinRows directMarlinRows{};
 
+// Block-scaled E4M3 has one FP32 scale per 128x128 weight tile. Each CTA
+// completes its K reduction in FP32 regardless of the other routed tokens.
+template <bool Packed, int Tile = 8>
+static constexpr auto BlockFp8Marlin = marlin_kernel::Marlin<
+    marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(),
+    marlin_types::kFloat16.id(), marlin_types::kFloat16.id(),
+    128, Tile == 32 ? 2 : 1, 8, 4, Tile == 8, 2, 8, false, false, true, false, true, false, 0, Packed>;
+
+// An index-bit exchange is an involution. Each thread owns one disjoint
+// byte pair; bits that already agree do not move. No device scratch is needed.
+__global__ void SwapExpertIndexBits(uint8_t **bank, unsigned low, unsigned high) {
+    const unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned base = (pair & (low - 1)) | ((pair & ~(low - 1)) << 1);
+    base = (base & (high - 1)) | ((base & ~(high - 1)) << 1);
+    auto *w = bank[blockIdx.y];
+    const uint8_t saved = w[base | low];
+    w[base | low] = w[base | high];
+    w[base | high] = saved;
+}
+
+static void PackBlockFp8Bank(uint8_t **bank, int experts, unsigned n, unsigned k) {
+    // In a Marlin 16x64 tile a lane holds four columns with K bytes
+    // interleaved as [0,8,1,9]. Power-of-two dimensions make the entire
+    // row-major -> Marlin transform a permutation of the index bits.
+    auto sourceIndex = [=](unsigned d) {
+        const unsigned tile = d >> 10, lane = (d >> 5) & 31;
+        const unsigned row = tile % (n / 64) * 64 + ((d >> 3) & 3) * 16 + lane / 4 + ((d >> 2) & 1) * 8;
+        const unsigned col = tile / (n / 64) * 16 + 2 * (lane & 3) + ((d >> 1) & 1) + 8 * (d & 1);
+        return row * k + col;
+    };
+    unsigned position[32];
+    for (int i = 0; i < 32; ++i) position[i] = 1u << i;
+    const dim3 grid(n * k / (4 * 256), experts);
+    for (int i = 0; (1u << i) < n * k; ++i) {
+        const auto want = sourceIndex(1u << i);
+        int j = i;
+        while (position[j] != want) ++j;
+        if (j == i) continue;
+        SwapExpertIndexBits<<<grid, 256, 0, cudaStreamPerThread>>>(bank, 1u << i, 1u << j);
+        std::swap(position[i], position[j]);
+    }
+}
+
+static bool BlockFp8MarlinSupported() {
+#ifdef CUDA_NO_TENSOR_CORE
+    return false;
+#else
+    static thread_local int checkedDevice = -1;
+    static thread_local bool supported = false;
+    const int device = FastllmCudaGetDevice();
+    if (device != checkedDevice) {
+        cudaFuncAttributes attr{};
+        supported = false;
+        if (FastllmCudaRuntimeArch() == 75) {
+            cudaError_t status = cudaFuncGetAttributes(&attr, BlockFp8Marlin<false>);
+            if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice)
+                cudaGetLastError();
+            else if (status != cudaSuccess)
+                throw std::runtime_error(cudaGetErrorString(status));
+            supported = status == cudaSuccess && attr.binaryVersion == 75 && attr.ptxVersion >= 75;
+        }
+        checkedDevice = device;
+    }
+    return supported;
+#endif
+}
+
+template <class T, int Width = 1>
+__global__ void SumBlockFp8Routes(const half *values, const int *ids, const float *scores,
+                                  T *result, int rows, int top, int hidden, int experts) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * Width;
+    if (i >= rows * hidden) return;
+    const int route = (i / hidden) * top;
+    float sum[Width]{};
+    for (int j = 0; j < top; ++j) {
+        if (static_cast<unsigned>(ids[route + j]) >= experts) continue;
+        const auto *v = values + size_t(route + j) * hidden + i % hidden;
+        if constexpr (Width == 1) sum[0] = fmaf(__half2float(*v), scores[route + j], sum[0]);
+        else {
+            const uint4 fragment = *reinterpret_cast<const uint4 *>(v);
+#pragma unroll
+            for (int col = 0; col < Width; ++col)
+                sum[col] = fmaf(__half2float(reinterpret_cast<const half *>(&fragment)[col]), scores[route + j], sum[col]);
+        }
+    }
+#pragma unroll
+    for (int col = 0; col < Width; ++col) result[i + col] = static_cast<T>(sum[col]);
+}
+
 // MXFP8 W8A16 uses the same BF16 tensor cores, scale permutation and GPU
 // routing as the FP4 Marlin path. Full-K tiles need no split-K locks or
 // partial outputs and give each routed row a batch-independent reduction.
@@ -6515,6 +6633,163 @@ bool FastllmCudaMergeMOENVFP4E4M3MarlinIndexedClamped(
         int batch, int topk, float swigluLimit) {
     return fastllm_marlin_moe::RunNvfp4E4M3MarlinMoe(input, gateOutput, activation, output, weights,
         weightsBatch, indices, scores, batch, topk, swigluLimit);
+}
+
+bool fastllm::PrepareCudaBlockFp8MarlinMoe(Data **weights, int count) {
+    using namespace fastllm_marlin_moe;
+    if (!weights || count < 4 || count % 2 || count / 2 - 1 > 65535 || !weights[2] || !weights[3] ||
+        FastllmCudaGraphIsCapturingFast() || !BlockFp8MarlinSupported()) return false;
+    CudaIndexedMoeSlots slots{};
+    const auto layout = weights[2]->dataType;
+    if (layout != FP8_E4M3 && layout != FP8_E4M3_MARLIN) return false;
+    const int device = FastllmCudaGetDevice();
+    std::set<const void *> addresses;
+    for (int i = 2; i < count; ++i) {
+        const auto *w = weights[i];
+        if (!w || w->isFake || w->cudaDataBorrowed || !w->cudaData || w->dataType != layout || w->dataDevice != CUDA ||
+            w->dataDeviceIds.size() != 1 || w->dataDeviceIds.front() != device || w->dims.size() != 2 ||
+            w->blockM != 128 || w->blockK != 128 || !addresses.insert(w->cudaData).second) return false;
+        for (int d : w->dims) if (d < 128 || (d & (d - 1))) return false;
+        if (int64_t(w->dims[0]) * w->dims[1] > INT_MAX) return false;
+    }
+    if (!GetCudaBlockFp8MarlinSlots(weights, count, slots)) return false;
+    if (layout == FP8_E4M3_MARLIN) return true;
+    PackBlockFp8Bank(slots.gate, count / 2 - 1, weights[2]->dims[0], weights[2]->dims[1]);
+    PackBlockFp8Bank(slots.down, count / 2 - 1, weights[3]->dims[0], weights[3]->dims[1]);
+    cudaError_t err = cudaStreamSynchronize(cudaStreamPerThread);
+    if (err == cudaSuccess) err = cudaGetLastError();
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+    for (int i = 2; i < count; ++i) weights[i]->dataType = FP8_E4M3_MARLIN;
+    return true;
+}
+
+bool fastllm::RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, const Data &scores,
+                                      Data &activation, Data &projection, Data &routing, Data &output,
+                                      Data **weights, int count) {
+    using namespace fastllm_marlin_moe;
+    if ((input.dataType != FLOAT32 && input.dataType != FLOAT16) || input.dataDevice != CUDA ||
+        input.dims.size() != 2 || !input.cudaData || indices.dataDevice != CUDA || scores.dataDevice != CUDA ||
+        indices.dataType != INT32 || scores.dataType != FLOAT32 || indices.dims.size() != 2 ||
+        indices.dims != scores.dims || indices.dims[0] != input.dims[0] || !indices.cudaData || !scores.cudaData ||
+        !weights || count < 4 || count % 2 || !weights[2] || !weights[3] ||
+        (weights[2]->dataType != FP8_E4M3 && weights[2]->dataType != FP8_E4M3_MARLIN) ||
+        weights[3]->dataType != weights[2]->dataType ||
+        weights[2]->dims.size() != 2 || weights[3]->dims.size() != 2) return false;
+    const int rows = input.dims[0], hidden = input.dims[1], top = indices.dims[1];
+    const int inter = weights[3]->dims[1], experts = count / 2 - 1;
+    if (hidden <= 0 || inter <= 0 || rows <= 0 || top <= 0 || top > experts ||
+        hidden % 128 || inter % 128 || weights[2]->blockM != 128 || weights[2]->blockK != 128 ||
+        weights[3]->blockM != 128 || weights[3]->blockK != 128 ||
+        weights[2]->dims[0] != 2LL * inter || weights[2]->dims[1] != hidden ||
+        weights[3]->dims[0] != hidden) return false;
+    CudaIndexedMoeSlots slots{};
+    if (!BlockFp8MarlinSupported() || !GetCudaBlockFp8MarlinSlots(weights, count, slots)) return false;
+    const bool packed = weights[2]->dataType == FP8_E4M3_MARLIN;
+    // Use idle prefill storage for larger groups. Decode graphs and constrained
+    // prefill keep the original upper bound on owned projection buffers.
+    int chunk = std::min(rows, 256);
+    auto release = [](void *p) { TryFreeCudaWorkspace(p); };
+    std::unique_ptr<void, decltype(release)> workspace(nullptr, release);
+    const int activationWidth = std::max(hidden, top * inter);
+    const int projectedWidth = std::max(2 * inter, hidden);
+    if (packed && rows >= 512 && !FastllmCudaGraphIsCapturingFast()) {
+        for (int candidate = std::min(4096, rows); candidate >= 512; candidate /= 2) {
+            const size_t bytes = size_t(candidate) * (activationWidth + size_t(top) * projectedWidth) * sizeof(half);
+            void *p = TryAllocatePrefillTemporary(FastllmCudaGetDevice(), bytes);
+            if (!p && CurrentPrefillWorkspace() && CurrentPrefillWorkspace()->Device() == FastllmCudaGetDevice())
+                p = AllocateCudaWorkspace(CurrentPrefillWorkspace(), bytes, false);
+            if (p) {
+                workspace.reset(p);
+                chunk = candidate;
+                break;
+            }
+        }
+    }
+    const int routes = chunk * top;
+    int tile = 8;
+    auto kernel = packed ? BlockFp8Marlin<true> : BlockFp8Marlin<false>;
+    if (packed && rows >= 128) {
+        tile = routes >= int64_t(experts) * 16 ? 32 : 16;
+        kernel = tile == 32 ? BlockFp8Marlin<true, 32> : BlockFp8Marlin<true, 16>;
+    }
+    const bool fuseGate = tile == 32 && hidden == 2048 && inter == 256 && top == 8;
+    const int capacity = routes + std::min(routes, experts) * (tile - 1);
+    const int blocks = (capacity + tile - 1) / tile;
+    auto scratch = [&](Data &tensor, size_t bytes) {
+        tensor.dataDevice = CUDA;
+        tensor.dataDeviceIds = input.dataDeviceIds;
+        tensor.UpdateUnitSize();
+        tensor.Resize({int((bytes + tensor.unitSize - 1) / tensor.unitSize)});
+        tensor.Allocate(false);
+    };
+    if (!workspace) {
+        scratch(activation, size_t(chunk) * activationWidth * sizeof(half));
+        scratch(projection, size_t(routes) * projectedWidth * sizeof(half));
+    }
+    scratch(routing, size_t(capacity + blocks + 2 * experts + 1) * sizeof(int));
+    ResizeCudaMoeOutput(input, output);
+    output.dataDevice = CUDA;
+    output.dataDeviceIds = input.dataDeviceIds;
+    output.Allocate(false);
+    if ((!workspace && (!activation.cudaData || !projection.cudaData)) || !routing.cudaData || !output.cudaData)
+        throw std::runtime_error("Block FP8 Marlin MoE workspace allocation failed");
+    auto *sorted = static_cast<int *>(routing.cudaData), *tiles = sorted + capacity;
+    auto *counts = tiles + blocks, *starts = counts + experts, *padded = starts + experts;
+    auto *act = static_cast<half *>(workspace ? workspace.get() : activation.cudaData);
+    auto *proj = workspace ? act + size_t(chunk) * activationWidth : static_cast<half *>(projection.cudaData);
+    const auto stream = cudaStreamPerThread;
+    for (int first = 0; first < rows; first += chunk) {
+        const int batch = std::min(chunk, rows - first), nr = batch * top;
+        const auto *ids = static_cast<const int *>(indices.cudaData) + size_t(first) * top;
+        const auto *mix = static_cast<const float *>(scores.cudaData) + size_t(first) * top;
+        if (tile == 8 && nr <= 128)
+            BuildGroupedMoeRowsKernel<<<1, 128, 0, stream>>>(ids, sorted, tiles, nullptr, padded, nr, experts);
+        else if (tile == 8 && nr <= 256)
+            BuildGroupedMoeRows256Kernel<<<1, 256, 0, stream>>>(ids, sorted, tiles, nullptr, padded, nr, experts);
+        else
+            LaunchAwqMoeRouteMetadata(ids, counts, starts, sorted, tiles, nullptr, padded, nr, experts, tile, tile, stream);
+        const size_t offset = size_t(first) * hidden;
+        const int rowTiles = (nr + std::min(nr, experts) * (tile - 1) + tile - 1) / tile;
+        half *converted = fuseGate ? proj : act;
+        const half *x = converted;
+        if (input.dataType == FLOAT32) {
+            FastllmCudaFloat2HalfKernel<<<(batch * hidden + 255) / 256, 256, 0, stream>>>(
+                static_cast<float *>(input.cudaData) + offset, converted, batch * hidden);
+        } else {
+            x = static_cast<const half *>(input.cudaData) + offset;
+        }
+        auto project = [&](const half *a, uint8_t **w, float **scales, int m, int n, int k, int fanout) {
+            int grid = std::min<int64_t>(int64_t(rowTiles) * (n / 128), 1024);
+            kernel<<<grid, 128, 32768, stream>>>(
+                reinterpret_cast<const int4 *>(a), reinterpret_cast<const int4 *>(w), reinterpret_cast<int4 *>(proj),
+                nullptr, nullptr, nullptr, reinterpret_cast<const int4 *>(scales), nullptr, nullptr, nullptr,
+                sorted, tiles, padded, mix, fanout, false, k / 128, m, n, k, nullptr, false, false, false);
+        };
+        if (fuseGate) {
+            Sm75BlockFp8GateSwiglu256<<<rowTiles * 2, 128, 32768, stream>>>(
+                x, slots.gate, act, slots.gateScales, sorted, tiles, padded, mix, batch);
+            Sm75BlockFp8Down256<<<rowTiles * 16, 128, 32768, stream>>>(
+                act, slots.down, proj, slots.downScales, sorted, tiles, padded, mix, nr);
+        } else {
+            project(x, slots.gate, slots.gateScales, batch, 2 * inter, hidden, top);
+            const int vectors = nr * (inter / 8);
+            SwigluRowsHalfVec8Kernel<<<(vectors + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const uint4 *>(proj), reinterpret_cast<uint4 *>(act), nr, inter / 8, 0.f);
+            project(act, slots.down, slots.downScales, nr, hidden, inter, 1);
+        }
+        auto combine = [&](auto *dst) {
+            using T = std::remove_pointer_t<decltype(dst)>;
+            const int cols = batch * hidden;
+            if (tile == 8)
+                SumBlockFp8Routes<T><<<(cols + 255) / 256, 256, 0, stream>>>(proj, ids, mix, dst + offset, batch, top, hidden, experts);
+            else
+                SumBlockFp8Routes<T,8><<<(cols / 8 + 255) / 256, 256, 0, stream>>>(proj, ids, mix, dst + offset, batch, top, hidden, experts);
+        };
+        if (output.dataType == FLOAT32) combine(static_cast<float *>(output.cudaData));
+        else combine(static_cast<half *>(output.cudaData));
+    }
+    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("Block FP8 Marlin MoE launch failed");
+    return true;
 }
 
 bool fastllm::RunCudaNvfp4MarlinMoe(const Data &input, Data &gateUp, Data &middle, Data &output,

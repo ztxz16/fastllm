@@ -4864,6 +4864,7 @@ struct FastllmMoeFp8ExpertTable {
     bool aligned16 = false;
     bool inited = false;
     bool exactHalfScales = false;
+    bool blockMarlinScales = false;
     int experts = 0;
     int hidden = 0;
     int inter = 0;
@@ -4953,6 +4954,7 @@ bool FastllmCudaRegisterMoeFp8ExpertTableFromPacked(fastllm::Data **weights, int
     // Replacing an existing table invalidates its original per-expert alignment check.
     cached.aligned16 = false;
     cached.exactHalfScales = false;
+    cached.blockMarlinScales = false;
     cached.inited = true;
     cached.experts = experts;
     cached.hidden = hidden;
@@ -4965,8 +4967,11 @@ bool FastllmCudaRegisterMoeFp8ExpertTableFromPacked(fastllm::Data **weights, int
 }
 
 static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatch, int hidden, int inter,
-                                        FastllmMoeFp8ExpertTable *&table) {
-    if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1)) {
+                                        FastllmMoeFp8ExpertTable *&table,
+                                        fastllm::DataType layout = fastllm::FP8_E4M3) {
+    // The pointer table survives in-place packing. Raw kernels must still
+    // reject Marlin bytes when the table is already in the registry.
+    if (!weights || weightsBatch < 4 || (weightsBatch & 1) || !weights[2] || weights[2]->dataType != layout) {
         return false;
     }
     int experts = weightsBatch / 2 - 1;
@@ -4994,11 +4999,22 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
     // These endpoints cover both the smallest subnormal and the largest finite value.
     // Check host scales once at registration, never on graph replay.
     bool exactHalf = false;
+    bool blockMarlinScales = false;
     uintptr_t addresses = 0;
 #ifndef USE_ROCM
     const int arch = FastllmCudaRuntimeArch();
     exactHalf = arch == 60 || arch == 70;
+    blockMarlinScales = arch == 75;
 #endif
+    // Only select W8A16 when scaling even the largest finite E4M3 value
+    // cannot overflow FP16, and the smallest nonzero value can survive.
+    auto fitsMarlin = [](const fastllm::Data &w) {
+        return w.blockM == 128 && w.blockK == 128 &&
+               w.scales.size() == size_t((w.dims[0] + 127) / 128) * ((w.dims[1] + 127) / 128) &&
+               std::all_of(w.scales.begin(), w.scales.end(), [](float s) {
+                   return s == 0.0f || (std::abs(s) >= 0x1p-15f && std::abs(s) <= 128.0f);
+               });
+    };
     auto fitsHalf = [](const fastllm::Data &w) {
         const size_t count = size_t((w.dims[0] - 1) / w.blockK + 1) * ((w.dims[1] - 1) / w.blockM + 1);
         return w.scales.size() == count && std::all_of(w.scales.begin(), w.scales.end(), [](float s) {
@@ -5037,6 +5053,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         }
 
         exactHalf = exactHalf && fitsHalf(*gateup) && fitsHalf(*down);
+        blockMarlinScales = blockMarlinScales && fitsMarlin(*gateup) && fitsMarlin(*down);
         FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, gateup->dims[0]);
         FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*down, emptyBias, hidden);
         if (gateup->extraCudaData.size() == 0 || down->extraCudaData.size() == 0) {
@@ -5070,6 +5087,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
 
     cached.aligned16 = (addresses & 15) == 0;
     cached.exactHalfScales = exactHalf;
+    cached.blockMarlinScales = blockMarlinScales;
     cached.inited = true;
     cached.experts = experts;
     cached.hidden = hidden;
@@ -6568,17 +6586,22 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(const fastllm::Data &input, f
 #endif
 
 namespace fastllm {
-static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slots, bool &exactHalfScales, bool requireAlignedFp8 = false) {
+enum class IndexedMoeLayout { Any, AlignedFp8, BlockFp8Marlin };
+
+static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slots,
+                            IndexedMoeLayout layout = IndexedMoeLayout::Any, bool *exactHalfScales = nullptr) {
     if (!weights || count < 4 || !weights[2] || weights[2]->dims.size() != 2) return false;
     const int hidden = weights[2]->dims[1], inter = weights[2]->dims[0] / 2;
-    if (weights[2]->dataType == FP8_E4M3) {
+    if (weights[2]->dataType == FP8_E4M3 ||
+        (layout == IndexedMoeLayout::BlockFp8Marlin && weights[2]->dataType == FP8_E4M3_MARLIN)) {
         FastllmMoeFp8ExpertTable *table = nullptr;
-        if (!FastllmGetMoeFp8ExpertTable(weights, count, hidden, inter, table)) return false;
-        if (requireAlignedFp8 && !table->aligned16) return false;
-        exactHalfScales = table->exactHalfScales;
+        if (!FastllmGetMoeFp8ExpertTable(weights, count, hidden, inter, table, weights[2]->dataType)) return false;
+        if (layout != IndexedMoeLayout::Any && !table->aligned16) return false;
+        if (layout == IndexedMoeLayout::BlockFp8Marlin && !table->blockMarlinScales) return false;
+        if (exactHalfScales) *exactHalfScales = table->exactHalfScales;
         slots = {table->gateWeights, table->downWeights, table->gateScales, table->downScales,
                  table->gateBlockM, table->gateBlockK, table->downBlockM, table->downBlockK};
-    } else if (!requireAlignedFp8 && weights[2]->dataType == NVFP4_BLOCK_16) {
+    } else if (layout == IndexedMoeLayout::Any && weights[2]->dataType == NVFP4_BLOCK_16) {
         FastllmMoeNVFP4ExpertTable *table = nullptr;
         if (!FastllmGetMoeNVFP4ExpertTable(weights, count, hidden, inter, table)) return false;
         slots = {table->gateWeights, table->downWeights};
@@ -6587,13 +6610,15 @@ static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slot
 }
 
 bool GetCudaIndexedMoeSlots(Data **weights, int count, CudaIndexedMoeSlots &slots) {
-    bool exactHalf = false;
-    return getIndexedSlots(weights, count, slots, exactHalf);
+    return getIndexedSlots(weights, count, slots);
 }
 
 bool GetCudaVectorizedFp8MoeSlots(Data **weights, int count, CudaIndexedMoeSlots &slots) {
-    bool exactHalf = false;
-    return getIndexedSlots(weights, count, slots, exactHalf, true);
+    return getIndexedSlots(weights, count, slots, IndexedMoeLayout::AlignedFp8);
+}
+
+bool GetCudaBlockFp8MarlinSlots(Data **weights, int count, CudaIndexedMoeSlots &slots) {
+    return getIndexedSlots(weights, count, slots, IndexedMoeLayout::BlockFp8Marlin);
 }
 
 bool PrepareCudaIndexedMoeWeights(Data **weights, int count) {
@@ -6620,7 +6645,7 @@ void ReleaseCudaNvfp4ExpertTables(const Data *weight, int device) {
 
 void ReleaseCudaIndexedMoeWeights(Data **weights) {
     auto key = std::make_pair(FastllmCudaGetDevice(), (const void *)weights[2]);
-    if (weights[2]->dataType == FP8_E4M3) {
+    if (weights[2]->dataType == FP8_E4M3 || weights[2]->dataType == FP8_E4M3_MARLIN) {
         std::lock_guard<std::mutex> guard(fastllmMoeFp8ExpertTablesMutex);
         auto it = fastllmMoeFp8ExpertTables.find(key);
         if (it == fastllmMoeFp8ExpertTables.end()) return;
@@ -6773,7 +6798,7 @@ bool RunCudaIndexedMoeWithActivation(const Data &input, Data &output, const Data
         weights[2]->dims.size() != 2 || input.dims[1] != weights[2]->dims[1]) return false;
     CudaIndexedMoeSlots slots{};
     bool exactHalfScales = false;
-    if (!getIndexedSlots(weights, count, slots, exactHalfScales)) return false;
+    if (!getIndexedSlots(weights, count, slots, IndexedMoeLayout::Any, &exactHalfScales)) return false;
 #ifndef USE_ROCM
     const int arch = FastllmCudaRuntimeArch();
     if (arch == 60 || arch == 70) {

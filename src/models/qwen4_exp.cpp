@@ -2012,7 +2012,7 @@ namespace fastllm {
         servingCache.reset();
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         auto releaseResidentFp8 = [](std::vector<Data *> &layer) {
-            if (layer.size() < 4 || !layer[2] || layer[2]->dataType != FP8_E4M3 ||
+            if (layer.size() < 4 || !layer[2] || (layer[2]->dataType != FP8_E4M3 && layer[2]->dataType != FP8_E4M3_MARLIN) ||
                 layer[2]->dataDevice != CUDA || layer[2]->dataDeviceIds.empty()) return;
             CudaDeviceScope device(layer[2]->dataDeviceIds);
             ReleaseCudaIndexedMoeWeights(layer.data());

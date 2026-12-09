@@ -52,7 +52,7 @@ template <const fastllm_marlin_moe_types::ScalarTypeId a_type_id,
           const bool m_block_size_8, const int stages,
           const int group_blocks, const bool is_zp_float,
           const bool nvfp4_gate_up = false,
-          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_mxfp4 = false, const bool pdl = false, int verify_n = 0>
+          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_weights = false, const bool pdl = false, int verify_n = 0, bool packed_block_fp8 = false>
 __global__ void Marlin(
     const int4 *A, const int4 *B,
     int4 *C, int4 *C_tmp,
@@ -72,6 +72,34 @@ __global__ void Marlin(
 }  // namespace MARLIN_NAMESPACE_NAME
 
 #else
+
+// One int4 in an E4M3 Marlin 16x64 tile carries four output columns,
+// with K bytes interleaved as [0, 8, 1, 9]. Read those fragments directly
+// from the resident expert. Its row-major bytes can still serve other ops.
+__device__ __forceinline__ int4 ReadBlockFp8Fragment(const int4 *weight, int idx, int n, int k) {
+  const int within = idx % 64;
+  const int lane = within / 2;
+  const int row = (idx % n) / 64 * 64 + (within % 2) * 32 + lane / 4;
+  const int column_pair = lane % 4;
+  // Four lanes cooperate on four rows. Each loads 16 consecutive K bytes
+  // once, then transposes the four packed words into the Marlin lane order.
+  uint4 raw = *reinterpret_cast<const uint4 *>(reinterpret_cast<const uint8_t *>(weight) +
+      size_t(row + column_pair * 8) * k + (idx / n) * 16);
+  unsigned words[4] = {__byte_perm(raw.x, raw.z, 0x5140), __byte_perm(raw.x, raw.z, 0x7362),
+                       __byte_perm(raw.y, raw.w, 0x5140), __byte_perm(raw.y, raw.w, 0x7362)};
+  #pragma unroll
+  for (int bit = 1; bit <= 2; bit *= 2) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) if (!(i & bit)) {
+      const bool high = (column_pair & bit) != 0;
+      unsigned exchange = high ? words[i] : words[i + bit];
+      exchange = __shfl_xor_sync(0xffffffffu, exchange, bit * 2);
+      if (high) words[i] = exchange;
+      else words[i + bit] = exchange;
+    }
+  }
+  return make_int4(words[0], words[1], words[2], words[3]);
+}
 
 // Instruction for loading a full 16x16 matrix fragment of operand A from shared
 // memory, directly in tensor core layout.
@@ -245,7 +273,7 @@ template <const fastllm_marlin_moe_types::ScalarTypeId a_type_id,  // A ScalarTy
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
           const bool nvfp4_gate_up = false,  // independent gate/up global scales
-          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_mxfp4 = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false, bool paired_swiglu = false
+          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_weights = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false, bool paired_swiglu = false, bool packed_block_fp8 = false
           >
 __device__ __forceinline__ void MarlinBody(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -294,10 +322,11 @@ __device__ __forceinline__ void MarlinBody(
   // reductions as possible.
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-  // Only the FP16 NVFP4 two-stage specializations are dispatched on Turing.
+  // Turing uses FP16 Tensor Cores and a two-stage weight pipeline.
   // Discard unsupported BF16 / four-stage bodies in fat-binary builds.
   if constexpr (a_type_id == fastllm_marlin_moe_types::kFloat16.id() &&
-                s_type_id == fastllm_marlin_moe_types::kFE4M3fn.id() && stages == 2) {
+                (s_type_id == fastllm_marlin_moe_types::kFE4M3fn.id() ||
+                 (indexed_weights && b_type_id == fastllm_marlin_moe_types::kFE4M3fn.id())) && stages == 2) {
 #endif
   #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   // FP8 computation is only supported for Ada Lovelace or newer architectures.
@@ -310,10 +339,11 @@ __device__ __forceinline__ void MarlinBody(
     return;
   #endif
 
+  constexpr bool block_fp8 = indexed_weights && b_type_id == fastllm_marlin_moe_types::kFE4M3fn.id();
   // Eight verification rows and eight expert slots. Fix only dimensions and
   // launch flags; the routing tiles and split-K schedule remain data dependent.
   if constexpr (verify_n != 0) {
-    static_assert(indexed_mxfp4 && (verify_n == 512 || verify_n == 4096));
+    static_assert(indexed_weights && (verify_n == 512 || verify_n == 4096));
     constexpr bool down = verify_n == 4096;
     prob_n = verify_n;
     prob_k = down ? 256 : 4096;
@@ -333,7 +363,7 @@ __device__ __forceinline__ void MarlinBody(
       fastllm_marlin_moe_types::ScalarType::from_id(b_type_id).size_bits();
   // Disable use_fp16_accum for NVFP4 and cases when group_size == -1 &&
   // num_bits == 4
-  constexpr bool use_fp16_accum =
+  constexpr bool use_fp16_accum = !block_fp8 &&
       a_type_id == fastllm_marlin_moe_types::kFloat16.id() &&
       (!(b_type_id == fastllm_marlin_moe_types::kFE2M1f.id() && s_type_id == fastllm_marlin_moe_types::kFE4M3fn.id()) &&
        !(group_blocks == -1 && num_bits == 4));
@@ -478,6 +508,7 @@ __device__ __forceinline__ void MarlinBody(
   int64_t expert_id = 0;  // use int64 to avoid computation result overflow
   int old_expert_id = 0;
   const int4 *const weights_base = B;
+  const int4 *const scale_tables = scales_ptr;
   int64_t B_expert_off = 0;
 
   float* sh_a_s = reinterpret_cast<float*>(sh);
@@ -611,7 +642,10 @@ __device__ __forceinline__ void MarlinBody(
       global_scale_f32 = global_scale_ptr[expert_id * (nvfp4_gate_up ? 2 : 1)];
     }
 
-    if constexpr (indexed_mxfp4) {
+    if constexpr (block_fp8) {
+      B = reinterpret_cast<const int4 *const *>(weights_base)[expert_id];
+      scales_ptr = reinterpret_cast<const int4 *const *>(scale_tables)[expert_id];
+    } else if constexpr (indexed_weights) {
       // Each TP expert keeps its own allocation: packed nibbles followed by UE8M0 scales.
       B = reinterpret_cast<const int4 *const *>(weights_base)[expert_id];
       scales_ptr = B + int64_t(prob_n) * prob_k / (pack_factor * 4);
@@ -1084,7 +1118,10 @@ __device__ __forceinline__ void MarlinBody(
             b_gl_rd + (i % count) * threads +
             b_gl_stride * (i / count) * div_ceil(threads, b_sh_stride);
 
-        cp_async4(&sh_b_stage[threads * i + threadIdx.x], &B[b_gl_idx]);
+        if constexpr (block_fp8 && !packed_block_fp8)
+          sh_b_stage[threads * i + threadIdx.x] = ReadBlockFp8Fragment(B, b_gl_idx, prob_n, prob_k);
+        else
+          cp_async4(&sh_b_stage[threads * i + threadIdx.x], &B[b_gl_idx]);
       }
 
       b_gl_rd += b_gl_rd_delta_o;
@@ -1111,7 +1148,15 @@ __device__ __forceinline__ void MarlinBody(
           // Only fetch scales if this tile starts a new group
           if (pipe % div_ceil(group_blocks, thread_k_blocks) == 0) {
             if (s_sh_wr_pred) {
-              cp_async4(&sh_s_stage[s_sh_wr], &scales_ptr[s_gl_rd]);
+              if constexpr (block_fp8) {
+                // A 128x128 block has one FP32 scale for all eight columns of this vector.
+                int col = (s_gl_rd * 8) % prob_n, group = (s_gl_rd * 8) / prob_n;
+                float scale = reinterpret_cast<const float *>(scales_ptr)[(col / 128) * (prob_k / 128) + group];
+                unsigned pair = __half_as_ushort(__float2half_rn(scale * 256.0f)) * 0x10001u;
+                sh_s_stage[s_sh_wr] = make_int4(pair, pair, pair, pair);
+              } else {
+                cp_async4(&sh_s_stage[s_sh_wr], &scales_ptr[s_gl_rd]);
+              }
             }
             s_gl_rd += s_gl_rd_delta * s_tb_groups;
           }
@@ -2005,7 +2050,8 @@ __device__ __forceinline__ void MarlinBody(
             for (int j = 0; j < 8; ++j) {
               float g = __half2float(reinterpret_cast<const half *>(&gate_frag[i])[j]);
               float u = __half2float(reinterpret_cast<const half *>(&up)[j]);
-              reinterpret_cast<half *>(&result)[j] = __float2half_rn((g / (1.f + expf(-g))) * u);
+              const float exponent = block_fp8 ? __expf(-g) : expf(-g);
+              reinterpret_cast<half *>(&result)[j] = __float2half_rn((g / (1.f + exponent)) * u);
             }
             const int stride = c_gl_stride / 2;
             C[sorted_row * stride + c_gl_wr % stride] = result;
@@ -2388,7 +2434,7 @@ template <fastllm_marlin_moe_types::ScalarTypeId a_type_id, fastllm_marlin_moe_t
           fastllm_marlin_moe_types::ScalarTypeId c_type_id, fastllm_marlin_moe_types::ScalarTypeId s_type_id,
           int threads, int thread_m_blocks, int thread_n_blocks, int thread_k_blocks,
           bool m_block_size_8, int stages, int group_blocks, bool is_zp_float, bool nvfp4_gate_up = false,
-          bool full_k = false, bool fold_mxfp4_bias = false, bool indexed_mxfp4 = false, bool pdl = false, int verify_n = 0>
+          bool full_k = false, bool fold_mxfp4_bias = false, bool indexed_weights = false, bool pdl = false, int verify_n = 0, bool packed_block_fp8 = false>
 __global__ void Marlin(
     const int4 *A, const int4 *B, int4 *C, int4 *C_tmp,
     const int4 *bias, const float *a_scales, const int4 *scales, const float *global_scale,
@@ -2398,7 +2444,8 @@ __global__ void Marlin(
   if constexpr (pdl) fastllm::cuda_launch::DependencyStart();
   MarlinBody<a_type_id, b_type_id, c_type_id, s_type_id, threads, thread_m_blocks,
              thread_n_blocks, thread_k_blocks, m_block_size_8, stages, group_blocks,
-             is_zp_float, nvfp4_gate_up, full_k, fold_mxfp4_bias, indexed_mxfp4, verify_n>(
+             is_zp_float, nvfp4_gate_up, full_k, fold_mxfp4_bias, indexed_weights, verify_n,
+             false, false, false, false, packed_block_fp8>(
       A, B, C, C_tmp, bias, a_scales, scales, global_scale, zp, g_idx, sorted, experts,
       padded, weights, top_k, multiply, groups, m, n, k, locks, has_bias, atomic,
       fp32_reduce, blockIdx.x, gridDim.x);

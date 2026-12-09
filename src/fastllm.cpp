@@ -877,7 +877,7 @@ namespace fastllm {
         } else if (type == DataType::NVFP4_BLOCK_32_E8M0) {
             int blocks = (columns - 1) / 32 + 1;
             return rows * blocks * (16 + sizeof(uint8_t));
-        } else if (type == DataType::FP8_E4M3) {
+        } else if (type == DataType::FP8_E4M3 || type == DataType::FP8_E4M3_MARLIN) {
             return rows * columns * sizeof(uint8_t);
         } else if (type == DataType::INT4_PERCHANNEL) {
             return rows * (columns / 2 + 2 * sizeof(float));
@@ -2063,6 +2063,7 @@ namespace fastllm {
             this->unitSize = 2;
             this->unitSizeDiv = 1;
         } else if (this->dataType == DataType::INT8 || this->dataType == DataType::FP8_E4M3 ||
+                   this->dataType == DataType::FP8_E4M3_MARLIN ||
                    this->dataType == DataType::FP8_E4M3_PERCHANNEL) {
             this->unitSize = 1;
             this->unitSizeDiv = 1;
