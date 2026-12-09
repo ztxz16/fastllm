@@ -12170,23 +12170,22 @@ namespace fastllm {
                 HyperMixNormalized(lastNorm, languagePrefix + "hyper_connection_mixer.", lastHidden, nullptr);
                 finalHyperNorm.FreeSpace();
             } else {
-                Data finalHidden;
                 if (targetMultiHidden != nullptr) {
                     targetMultiHidden->CopyFrom(*hiddenStates);
                 }
+                // The vocabulary projection must own its input through the GEMV.
+                // Only a multi-row prompt needs a separate buffer to select its last row.
+                const bool selectLastRow = !allVerificationTokens && finalHyperNorm.dims[1] > 1;
+                Data allRows;
+                Data &finalHidden = selectLastRow ? allRows : lastHidden;
                 HyperMixNormalized(
                     finalHyperNorm, languagePrefix + "hyper_connection_mixer.",
                     finalHidden, nullptr);
                 finalHyperNorm.FreeSpace();
                 DumpTensorIfRequested("final_hidden", finalHidden);
-                if (allVerificationTokens != nullptr) {
-                    lastHidden.CopyFrom(finalHidden);
-                } else if (finalHidden.dims[1] > 1) {
+                if (selectLastRow) {
                     Split(finalHidden, 1, finalHidden.dims[1] - 1,
                           finalHidden.dims[1], lastHidden);
-                } else {
-                    lastHidden.FakeFrom(finalHidden, 0);
-                    lastHidden.Resize(finalHidden.dims);
                 }
             }
 
