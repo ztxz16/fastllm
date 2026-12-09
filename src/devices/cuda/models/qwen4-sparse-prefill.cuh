@@ -55,7 +55,7 @@ __global__ void Qwen4SparseQK(const half *query, const half *key, const int32_t 
             const int token = indices[uint64_t(row) * width + selected];
             scores[(uint64_t(blockIdx.y) * queryHeads + firstHead + h) * width + selected] =
                 __float2half_rn(token >= 0 && token < length ? dots[warp * 256 + i] * scale
-                                                             : (DECODE && !address.fp8 ? 0.0f : -10000.0f));
+                                                             : (DECODE && !address.fp8 && !address.fp4Blocks ? 0.0f : -10000.0f));
         }
     }
 #endif
@@ -232,7 +232,7 @@ __global__ __launch_bounds__(256) void Qwen4SparseFlashSm70(
             const int i = tid + s * 256;
             const int r = i >> 5, c = (i & 31) << 3;
             *reinterpret_cast<uint4 *>(&shBuf.kv[r][c]) = shValid[r] == 1
-                ? Qwen4LoadKV8<FP8>(key, shOffK[r] + c) : make_uint4(0, 0, 0, 0);
+                ? address.LoadVector8<FP8>(key, shOffK[r] + c) : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
 
@@ -294,7 +294,7 @@ __global__ __launch_bounds__(256) void Qwen4SparseFlashSm70(
             const int i = tid + s * 256;
             const int r = i >> 5, c = (i & 31) << 3;
             *reinterpret_cast<uint4 *>(&shBuf.kv[r][c]) = shValid[r] == 1
-                ? Qwen4LoadKV8<FP8>(value, shOffV[r] + c) : make_uint4(0, 0, 0, 0);
+                ? address.LoadVector8<FP8>(value, shOffV[r] + c) : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
 
@@ -641,8 +641,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
 
     uint4 kReg0 = make_uint4(0, 0, 0, 0), kReg1 = make_uint4(0, 0, 0, 0);
     if (numActivePages > 0) {
-        if (shTokMask[kvR0]) kReg0 = Qwen4LoadKV8<FP8>(key, shOffK[kvR0] + kvC);
-        if (shTokMask[kvR1]) kReg1 = Qwen4LoadKV8<FP8>(key, shOffK[kvR1] + kvC);
+        if (shTokMask[kvR0]) kReg0 = address.LoadVector8<FP8>(key, shOffK[kvR0] + kvC);
+        if (shTokMask[kvR1]) kReg1 = address.LoadVector8<FP8>(key, shOffK[kvR1] + kvC);
     }
 
     for (int pBase = 0; pBase < numActivePages; pBase += 4) {
@@ -666,8 +666,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
             wmma::store_matrix_sync(&shBuf.qkPart[kHalf][rBase][0], qc, 20, wmma::mem_row_major);
         }
         // Issue V global loads BEFORE Softmax so HBM latency overlaps with exp2f Softmax.
-        uint4 vReg0 = shTokMask[kvR0] ? Qwen4LoadKV8<FP8>(value, shOffV[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
-        uint4 vReg1 = shTokMask[kvR1] ? Qwen4LoadKV8<FP8>(value, shOffV[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
+        uint4 vReg0 = shTokMask[kvR0] ? address.LoadVector8<FP8>(value, shOffV[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
+        uint4 vReg1 = shTokMask[kvR1] ? address.LoadVector8<FP8>(value, shOffV[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
         const uint8_t colMask = shTokMask[myCol16];
         __syncthreads();
 
@@ -731,8 +731,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
         *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = vReg1;
         // Issue NEXT tile K global loads right now to overlap with PV WMMA.
         if (nextPBase < numActivePages) {
-            kReg0 = shTokMask[kvR0] ? Qwen4LoadKV8<FP8>(key, shOffK[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
-            kReg1 = shTokMask[kvR1] ? Qwen4LoadKV8<FP8>(key, shOffK[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
+            kReg0 = shTokMask[kvR0] ? address.LoadVector8<FP8>(key, shOffK[kvR0] + kvC) : make_uint4(0, 0, 0, 0);
+            kReg1 = shTokMask[kvR1] ? address.LoadVector8<FP8>(key, shOffK[kvR1] + kvC) : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
 

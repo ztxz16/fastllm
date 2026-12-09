@@ -135,7 +135,7 @@ namespace fastllm {
         std::vector<FastllmCudaQwen4QSARequest> batch;
         for (const auto &r : requests) {
             if (!r.state || !r.graph || !r.key || !r.value ||
-                (r.key->dataType != FLOAT16 && r.key->dataType != FP8_E4M3) || r.value->dataType != r.key->dataType) return false;
+                (r.key->dataType != FLOAT16 && r.key->dataType != FP8_E4M3 && r.key->dataType != FP4_E2M1) || r.value->dataType != r.key->dataType) return false;
             auto &state = *r.state;
             auto &graph = *r.graph;
             auto tail = state.indexerTailKeyTensors.find(layer);

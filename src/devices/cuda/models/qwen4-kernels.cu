@@ -3,7 +3,7 @@
 #include "qwen4-kernel-image.cuh"
 #include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
-#include "devices/cuda/attention/fastllm-attention-dtype.cuh"
+#include "devices/cuda/attention/fastllm-fp4-kv.cuh"
 #include "devices/cuda/qwen4-qsa-workspace.h"
 #include "devices/cuda/fastllm-cuda-hybrid-dsa.h"
 #include "fastllm-cuda-rope.cuh"
@@ -971,10 +971,8 @@ namespace {
         return Qwen4Fp8Unpack8(*reinterpret_cast<const uint2 *>(static_cast<const uint8_t *>(base) + offset));
     }
 
-    template<bool FP8>
-    __device__ __forceinline__ uint4 Qwen4LoadKV8(const void *base, uint64_t offset) {
-        if constexpr (FP8) return Qwen4Fp8Load8(base, offset);
-        else return *reinterpret_cast<const uint4 *>(static_cast<const half *>(base) + offset);
+    inline bool Qwen4IsQuantizedKV(fastllm::DataType type) {
+        return type == fastllm::FP8_E4M3 || type == fastllm::FP4_E2M1;
     }
 
     struct Qwen4CacheAddress {
@@ -982,8 +980,88 @@ namespace {
         const int32_t *valuePages = nullptr;
         int pageLen = 0, heads = 0, headDim = 0;
         bool fp8 = false;
+        // Number of 16-element quantization blocks in one physical FP4 page.
+        unsigned fp4Blocks = 0;
         const int *residentSlots = nullptr;
         void *hostKey = nullptr, *hostValue = nullptr;
+
+        struct PackedRow {
+            const uint8_t *data, *scales;
+            __device__ __forceinline__ float Load(int col) const {
+                __nv_fp8_e4m3 scale;
+                scale.__x = __ldg(scales + col / 16);
+                return FastllmFP4KVDecode(__ldg(data + col / 2) >> ((col & 1) * 4)) * float(scale);
+            }
+            __device__ __forceinline__ uint4 Load8(int col) const {
+                return FastllmReadFP4KVHalf8(data + col / 2, scales + col / 16);
+            }
+        };
+        __device__ __forceinline__ PackedRow Fp4Row(const void *base, uint64_t offset) const {
+            const uint64_t block = offset >> 4;
+            const unsigned inPage = (fp4Blocks & (fp4Blocks - 1)) == 0
+                ? unsigned(block) & (fp4Blocks - 1) : unsigned(block % fp4Blocks);
+            const auto *page = static_cast<const uint8_t *>(base) + (block - inPage) * 9;
+            return {page + inPage * 8 + ((offset & 15) >> 1), page + fp4Blocks * 8 + inPage};
+        }
+        template<bool Quantized>
+        __device__ __forceinline__ uint4 LoadVector8(const void *base, uint64_t offset) const {
+            if constexpr (Quantized) {
+                if (fp4Blocks) return Fp4Row(base, offset).Load8(0);
+                return Qwen4Fp8Load8(base, offset);
+            } else {
+                return *reinterpret_cast<const uint4 *>(static_cast<const half *>(base) + offset);
+            }
+        }
+        // The page table already gives the physical page. Build both row pointers
+        // directly so the attention tile does not divide the physical offset a second time.
+        __device__ __forceinline__ PackedRow ReadFp4Row(bool value, const void *base, int head,
+                                                         int token, uint64_t stride) const {
+            if (!pageLen) return Fp4Row(base, uint64_t(head) * stride + uint64_t(token) * headDim);
+            const unsigned logical = unsigned(token) / unsigned(pageLen);
+            const unsigned local = unsigned(token) - logical * unsigned(pageLen);
+            const unsigned physical = (value ? valuePages : keyPages)[logical];
+            const auto *page = static_cast<const uint8_t *>(base) + uint64_t(physical) * fp4Blocks * 9;
+            const unsigned block = (local * heads + head) * (headDim / 16);
+            return {page + block * 8, page + fp4Blocks * 8 + block};
+        }
+        // Lanes in a warp own adjacent pairs (decode) or eight values (prefill).
+        // Cooperatively choose the same rounded block16 scale as the scalar writer.
+        template<int N>
+        __device__ __forceinline__ void StoreFp4Vector(void *base, uint64_t offset, const half *values) const {
+            static_assert(N == 2 || N == 8);
+            float amax = 0.0f;
+#pragma unroll
+            for (int i = 0; i < N; ++i) amax = fmaxf(amax, fabsf(__half2float(values[i])));
+#pragma unroll
+            for (int d = 1; d < 16 / N; d *= 2)
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+            const __nv_fp8_e4m3 scale(amax / 6.0f);
+            const float s = float(scale), inv = s > 0 ? 1.0f / s : 0.0f;
+            const auto row = Fp4Row(base, offset);
+            if (!(offset & 15)) *const_cast<uint8_t *>(row.scales) = scale.__x;
+            unsigned codes = 0;
+#pragma unroll
+            for (int i = 0; i < N; i += 2) {
+                const float lo = __half2float(values[i]) * inv, hi = __half2float(values[i + 1]) * inv;
+                unsigned pair;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ == 1200)
+                asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q,%2,%1; cvt.u32.u8 %0,q; }"
+                    : "=r"(pair) : "f"(lo), "f"(hi));
+#else
+                pair = FastllmFP4KVEncode(lo) | (unsigned(FastllmFP4KVEncode(hi)) << 4);
+#endif
+                codes |= pair << (4 * i);
+            }
+            if constexpr (N == 8) *reinterpret_cast<unsigned *>(const_cast<uint8_t *>(row.data)) = codes;
+            else *const_cast<uint8_t *>(row.data) = codes;
+        }
+
+        template<typename T>
+        __device__ __forceinline__ void StoreBlock(bool value, void *base, int head, int token,
+                                                   uint64_t stride, int col, const T *input) const {
+            FastllmWriteFP4KVBlock(static_cast<uint8_t *>(base), input,
+                Offset(value, head, token, stride) + col, uint64_t(fp4Blocks) * 16);
+        }
 
         template <typename T>
         __device__ __forceinline__ const T *Read(
@@ -997,6 +1075,7 @@ namespace {
 
         template <typename T>
         __device__ __forceinline__ float LoadFloat(const T *base, uint64_t offset) const {
+            if (fp4Blocks) return Fp4Row(base, offset).Load(offset & 1);
             return fp8 ? float(reinterpret_cast<const __nv_fp8_e4m3 *>(base)[offset])
                        : FastllmAttentionValueToFloat(base[offset]);
         }
@@ -1004,6 +1083,9 @@ namespace {
         template <typename T>
         __device__ __forceinline__ T Load(bool value, const T *base, int head, int token,
                                           uint64_t stride, int col) const {
+            if (fp4Blocks) {
+                return FastllmAttentionFloatToValue<T>(ReadFp4Row(value, base, head, token, stride).Load(col));
+            }
             if (fp8) {
                 const auto *row = Read(value, reinterpret_cast<const __nv_fp8_e4m3 *>(base), head, token, stride);
                 return FastllmAttentionFloatToValue<T>(float(row[col]));
@@ -1038,6 +1120,9 @@ namespace {
         __device__ __forceinline__ uint4 LoadHalf8(bool value, const void *base, int head,
                                                    int token, uint64_t stride, int col) const {
             const uint64_t offset = (uint64_t(token) * heads + head) * headDim + col;
+            if (fp4Blocks) {
+                return ReadFp4Row(value, base, head, token, stride).Load8(col);
+            }
             if (fp8) {
                 const auto *bytes = static_cast<const uint8_t *>(base);
                 if constexpr (TokenMajor) return Qwen4Fp8Load8(bytes, offset);
@@ -1050,7 +1135,9 @@ namespace {
 
         __device__ __forceinline__ uint64_t Offset(
                 bool value, int head, int token, uint64_t stride) const {
-            if (pageLen == 0) return (uint64_t)head * stride + (uint64_t)token * headDim;
+            if (pageLen == 0) {
+                return uint64_t(head) * stride + uint64_t(token) * headDim;
+            }
             const int page = (value ? valuePages : keyPages)[token / pageLen];
             return (((uint64_t)page * pageLen + token % pageLen) * heads + head) * headDim;
         }
@@ -1082,6 +1169,10 @@ namespace {
             address.keyPages = (const int32_t*)key.cudaData;
             address.valuePages = (const int32_t*)value.cudaData;
             address.pageLen = key.pageLen;
+        }
+        if (key.dataType == fastllm::FP4_E2M1) {
+            const unsigned elements = address.pageLen ? address.pageLen * address.heads * address.headDim : address.headDim;
+            address.fp4Blocks = elements / 16;
         }
         return address;
     }
@@ -7111,6 +7202,11 @@ namespace {
                 const uint64_t vOff = address.Offset(true, cacheHead, previous + token, valueStride);
                 const uint4 vVec = *reinterpret_cast<const uint4 *>(value + (uint64_t(row) * kvHeads + h) * 256 + col);
                 if constexpr (Fp8KV) {
+                    if (address.fp4Blocks) {
+                        address.StoreFp4Vector<8>(keyCacheRaw, kOff + col, reinterpret_cast<const half *>(&outVec));
+                        address.StoreFp4Vector<8>(valueCacheRaw, vOff + col, reinterpret_cast<const half *>(&vVec));
+                        continue;
+                    }
                     const half2 *vH = reinterpret_cast<const half2 *>(&vVec);
                     uint16_t kPacked[4], vPacked[4];
 #pragma unroll
@@ -7192,6 +7288,7 @@ namespace {
         __syncthreads();
         auto storeKey = [&](int d, T v) {
             if (isQuery) query[((uint64_t)(batch * qHeads + h) * sequence + token) * headDim + d] = v;
+            else if (address.fp4Blocks) normalized[d] = Qwen4CudaToFloat(v);
             else address.Store(false, keyCache, batch * kvHeads + h, previousLength + token,
                                keyHeadStride, d, v);
         };
@@ -7214,6 +7311,16 @@ namespace {
         }
         for (int d = rotaryDim + tid; d < headDim; d += 64) {
             storeKey(d, Qwen4CudaFromFloat<T>(normalized[d]));
+        }
+        if (!isQuery && address.fp4Blocks) {
+            __syncthreads();
+            for (int col = 16 * tid; col < headDim; col += 16 * blockDim.x) {
+                address.StoreBlock(false, keyCache, batch * kvHeads + h, previousLength + token, keyHeadStride,
+                    col, normalized + col);
+                address.StoreBlock(true, valueCache, batch * kvHeads + h, previousLength + token, valueHeadStride,
+                    col, value + ((uint64_t)row * kvHeads + h) * headDim + col);
+            }
+            return;
         }
         for (int d = tid; d < headDim; d += 64) {
             if (isQuery) {
@@ -7282,6 +7389,15 @@ namespace {
             const int column = item % headDim;
             const int token = (item / headDim) % sequence;
             const int head = item / (sequence * headDim);
+            if (address.fp4Blocks) {
+                if (!(column & 15)) {
+                    address.StoreBlock(false, keyCache, head, tokenBase + token, keyCacheHeadStride, column,
+                        key + uint64_t(head) * keyInputHeadStride + uint64_t(token) * headDim + column);
+                    address.StoreBlock(true, valueCache, head, tokenBase + token, valueCacheHeadStride, column,
+                        value + uint64_t(head) * valueInputHeadStride + uint64_t(token) * headDim + column);
+                }
+                continue;
+            }
             address.Store(false, keyCache, head, tokenBase + token, keyCacheHeadStride, column,
                 key[(uint64_t)head * keyInputHeadStride + (uint64_t)token * headDim + column]);
             address.Store(true, valueCache, head, tokenBase + token, valueCacheHeadStride, column,
@@ -9670,7 +9786,7 @@ bool FastllmCudaQwen4AttentionPrepare(
     for (const auto *cache : {&keyCache, &valueCache}) {
         const auto &capacity = cache->expansionDims.empty() ? cache->dims : cache->expansionDims;
         if (!Qwen4AttentionCudaData(*cache, device, false) ||
-            (cache->dataType != qGate.dataType && cache->dataType != fastllm::FP8_E4M3) || capacity.size() != 3 ||
+            (cache->dataType != qGate.dataType && !Qwen4IsQuantizedKV(cache->dataType)) || capacity.size() != 3 ||
             capacity[0] != batch * kvHeads || capacity[2] != headDim ||
             cache->strides.size() != 3 || cache->strides[2] != 1 ||
             cache->strides[1] != (uint64_t)headDim ||
@@ -9678,14 +9794,14 @@ bool FastllmCudaQwen4AttentionPrepare(
             previousLength < 0 || (int64_t)previousLength + sequence > capacity[1]) return false;
     }
     Qwen4AttentionAllocate(query, qGate, {batch * qHeads, sequence, headDim}, false);
-    const bool isFp8Cache = (keyCache.dataType == fastllm::FP8_E4M3);
+    const bool packedCache = Qwen4IsQuantizedKV(keyCache.dataType);
     const bool fastPrefillVec =
-        (keyCache.dataType == fastllm::FLOAT16 || isFp8Cache) && qGate.dataType == fastllm::FLOAT16 &&
+        (keyCache.dataType == fastllm::FLOAT16 || packedCache) && qGate.dataType == fastllm::FLOAT16 &&
         sequence >= 32 && headDim == 256 && rotaryDim == 64 &&
         !keyCache.kvMemCache && !valueCache.kvMemCache &&
         !(keyCache.strides[0] & 7) && !(valueCache.strides[0] & 7) &&
         !((uintptr_t(qGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) | uintptr_t(query.cudaData)) & 15) &&
-        !((uintptr_t(Qwen4CachePayload(keyCache)) | uintptr_t(Qwen4CachePayload(valueCache))) & (isFp8Cache ? 7 : 15)) &&
+        !((uintptr_t(Qwen4CachePayload(keyCache)) | uintptr_t(Qwen4CachePayload(valueCache))) & (packedCache ? 7 : 15)) &&
         !((uintptr_t(qNorm.cudaData) | uintptr_t(kNorm.cudaData)) & 15);
     const bool doSkipGate = fastPrefillVec && skipGateCopy;
     if (!doSkipGate) {
@@ -9714,7 +9830,7 @@ bool FastllmCudaQwen4AttentionPrepare(
                 interleaved, sectionH, sectionW, eps, ropeTheta, freqs, previousLength, keyCache.strides[0],
                 valueCache.strides[0], Qwen4GetCacheAddress(keyCache, valueCache));
         };
-        if (isFp8Cache) {
+        if (packedCache) {
             if (doSkipGate) runFast(std::true_type{}, std::true_type{});
             else runFast(std::true_type{}, std::false_type{});
         } else {
@@ -9809,7 +9925,7 @@ static bool FastllmCudaQwen4KVAppendImpl(
         keyCache.cudaData == nullptr || valueCache.cudaData == nullptr ||
         !Qwen4CudaActivationType(key.dataType) ||
         value.dataType != key.dataType || valueCache.dataType != keyCache.dataType ||
-        (keyCache.dataType != key.dataType && keyCache.dataType != fastllm::FP8_E4M3) || key.dims.size() != 3 ||
+        (keyCache.dataType != key.dataType && !Qwen4IsQuantizedKV(keyCache.dataType)) || key.dims.size() != 3 ||
         value.dims != key.dims || heads <= 0 || sequence <= 0 ||
         headDim <= 0 || keyCacheHeads != heads ||
         valueCacheHeads != heads || keyCacheDim != headDim ||
@@ -9893,7 +10009,7 @@ static bool FastllmCudaQwen4GatherKVImpl(
         indices.cudaData == nullptr || compactKey.cudaData == nullptr ||
         compactValue.cudaData == nullptr ||
         !Qwen4CudaActivationType(compactKey.dataType) || value.dataType != key.dataType ||
-        (key.dataType != compactKey.dataType && key.dataType != fastllm::FP8_E4M3) ||
+        (key.dataType != compactKey.dataType && !Qwen4IsQuantizedKV(key.dataType)) ||
         compactValue.dataType != compactKey.dataType ||
         indices.dataType != fastllm::DataType::INT32 ||
         key.dims.size() != 3 || value.dims != key.dims ||
@@ -10047,7 +10163,7 @@ static bool FastllmCudaQwen4PrepareSparseBatchImpl(
         packedQuery.cudaData == nullptr || compactKey.cudaData == nullptr ||
         compactValue.cudaData == nullptr || paddingMask.cudaData == nullptr ||
         !Qwen4CudaActivationType(query.dataType) ||
-        (key.dataType != query.dataType && key.dataType != fastllm::FP8_E4M3) || value.dataType != key.dataType ||
+        (key.dataType != query.dataType && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
         packedQuery.dataType != query.dataType ||
         compactKey.dataType != query.dataType ||
         compactValue.dataType != query.dataType ||
@@ -11881,7 +11997,7 @@ bool FastllmCudaQwen4CausalPrefill(const fastllm::Data &query, const fastllm::Da
     return false;
 #else
     using namespace fastllm;
-    if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && key.dataType != FP8_E4M3) || value.dataType != key.dataType ||
+    if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
         indices.dataType != INT32 || query.dims.size() != 3 || key.dims.size() != 3 ||
         value.dims != key.dims || indices.dims.size() != 2 || groups <= 0 ||
         query.dims[0] != key.dims[0] * groups || query.dims[2] != key.dims[2] ||
@@ -11963,7 +12079,7 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
     if (arch < 80 || FastllmCudaGraphIsCapturingFast() ||
         query.dims.size() != 3 || key.dims.size() != 3 || value.dims != key.dims ||
         indices.dims.size() != 2 || query.dataType != FLOAT16 || gate.dataType != FLOAT16 ||
-        (key.dataType != FLOAT16 && key.dataType != FP8_E4M3) || value.dataType != key.dataType ||
+        (key.dataType != FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
         indices.dataType != INT32 ||
         !key.isPagedKVCache || !value.isPagedKVCache || key.kvMemCache || value.kvMemCache ||
         !key.pagedKVCacheData || !value.pagedKVCacheData || key.pageLen <= 0 || key.pageLen != value.pageLen ||
@@ -11985,7 +12101,7 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
             pool->dims.size() != 4 || pool->dims[0] <= 0 || pool->dims[0] > INT_MAX / key.pageLen ||
             pool->dims[1] != key.pageLen || pool->dims[2] != kvHeads || pool->dims[3] != Dim) return false;
     if ((uintptr_t(query.cudaData) | uintptr_t(gate.cudaData)) & 15) return false;
-    const bool isFp8 = key.dataType == FP8_E4M3;
+    const bool packedKV = Qwen4IsQuantizedKV(key.dataType);
     const uint64_t keyStride = key.strides.empty() ? 0ULL : key.strides[0];
     const uint64_t valueStride = value.strides.empty() ? 0ULL : value.strides[0];
     const auto address = Qwen4GetCacheAddress(key, value);
@@ -12073,7 +12189,7 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
                     maxPlanPages, keyStride, valueStride, roundedScale, address, fallbackShared, gateHeadStride, gateHeadOffset,
                     overflowGroups, overflowCount);
             };
-            if (isFp8) launch(std::true_type{});
+            if (packedKV) launch(std::true_type{});
             else launch(std::false_type{});
             const auto err = cudaGetLastError();
             if (ownPlan) FastllmCudaSyncCurrentThreadStream();
@@ -12083,7 +12199,7 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
         }
     }
 
-    if (isFp8) {
+    if (packedKV) {
         PagedGated<true, true><<<dim3(rows, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
             static_cast<const half *>(query.cudaData), keyData, valueData,
             static_cast<const int *>(indices.cudaData), static_cast<const half *>(gate.cudaData),
@@ -12115,7 +12231,7 @@ bool TryGatedSparsePrefillOutProj(const Data &query, const Data &key, const Data
     if (arch < 89 || FastllmCudaGraphIsCapturingFast() ||
         query.dims.size() != 3 || key.dims.size() != 3 || value.dims != key.dims ||
         indices.dims.size() != 2 || query.dataType != FLOAT16 || gate.dataType != FLOAT16 ||
-        (key.dataType != FLOAT16 && key.dataType != FP8_E4M3) || value.dataType != key.dataType ||
+        (key.dataType != FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
         indices.dataType != INT32 ||
         !key.isPagedKVCache || !value.isPagedKVCache || key.kvMemCache || value.kvMemCache ||
         !key.pagedKVCacheData || !value.pagedKVCacheData || key.pageLen <= 0 || key.pageLen != value.pageLen ||
@@ -12212,7 +12328,7 @@ bool TryGatedSparsePrefillOutProj(const Data &query, const Data &key, const Data
         return false;
     }
 
-    const bool isFp8 = key.dataType == FP8_E4M3;
+    const bool packedKV = Qwen4IsQuantizedKV(key.dataType);
     const void *keyData = Qwen4CachePayload(key);
     const void *valueData = Qwen4CachePayload(value);
     const float roundedScale = float(__float2half_rn(scale));
@@ -12238,7 +12354,7 @@ bool TryGatedSparsePrefillOutProj(const Data &query, const Data &key, const Data
             maxPlanPages, keyStride, valueStride, roundedScale, address, fallbackShared,
             gateHeadStride, gateHeadOffset, overflowGroups, overflowCount);
     };
-    if (isFp8) launch(std::true_type{});
+    if (packedKV) launch(std::true_type{});
     else launch(std::false_type{});
     const auto err = cudaGetLastError();
     if (ownPlan) FastllmCudaSyncCurrentThreadStream();
@@ -12314,7 +12430,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     return false;
 #else
     using namespace fastllm;
-    if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && key.dataType != FP8_E4M3) || value.dataType != key.dataType ||
+    if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
         output.dataType != FLOAT16 || indices.dataType != INT32 || query.dims.size() != 3 ||
         key.dims.size() != 3 || value.dims != key.dims || indices.dims.size() != 2 || groups <= 0 ||
         int64_t(query.dims[0]) != int64_t(key.dims[0]) * groups || query.dims[1] != indices.dims[0] ||
@@ -12431,13 +12547,14 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
                         overflowGroups, overflowCount);
                     auto launch = [&](auto fp8) {
                         LaunchUnionPrefill<decltype(fp8)::value, false>(
-                            static_cast<const half *>(query.cudaData), keyData, valueData,
+                            static_cast<const half *>(query.cudaData),
+                            keyData, valueData,
                             static_cast<const int *>(indices.cudaData), nullptr, static_cast<half *>(output.cudaData),
                             planPages, planMasks, planCounts, rows, heads, int(key.dims[0]), groups, key.dims[1], width,
                             maxPlanPages, keyStride, valueStride, roundedScale, address, fallbackShared,
                             256, 0, overflowGroups, overflowCount);
                     };
-                    if (address.fp8) launch(std::true_type{});
+                    if (address.fp8 || address.fp4Blocks) launch(std::true_type{});
                     else launch(std::false_type{});
                     const auto err = cudaGetLastError();
                     if (ownPlan) FastllmCudaSyncCurrentThreadStream();
@@ -12508,10 +12625,11 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
             launchRows(nullptr);
             AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 SM70 fused sparse prefill launch failed.");
         };
-        if (address.fp8) launchSm70(std::true_type{});
+        if (address.fp8 || address.fp4Blocks) launchSm70(std::true_type{});
         else launchSm70(std::false_type{});
         return true;
     }
+
     const bool stage = tiered && !tiered->HasResidentPrefix(key.dims[1]);
     constexpr int sparseTileRowsCfg = 512;
     const int tileRows = std::min(rows, sparseTileRowsCfg);
@@ -12537,7 +12655,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         }
         bulkDevice = device;
     }
-    const bool bulk = bulkShape && hasBulkImage;
+    const bool bulk = bulkShape && hasBulkImage && (!address.fp4Blocks || address.keyPages);
     const bool resolvePages = bulk && address.keyPages && address.valuePages &&
         !key.pagedKVCacheData->dims.empty() && !value.pagedKVCacheData->dims.empty() &&
         std::max(key.pagedKVCacheData->dims[0], value.pagedKVCacheData->dims[0]) <= INT_MAX / address.pageLen;
@@ -12578,7 +12696,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         const dim3 qkGrid((width + 63) / 64, n, static_cast<unsigned int>(headTiles));
         auto attend = [&](auto staged, auto physical, auto fp8Tag) {
             constexpr bool resolvedPages = decltype(physical)::value;
-            constexpr bool isFp8 = decltype(fp8Tag)::value;
+            constexpr int packed = decltype(fp8Tag)::value;
             const auto *keyIds = static_cast<const int*>(indices.cudaData);
             const auto *valueIds = keyIds;
             if constexpr (resolvedPages) {
@@ -12594,15 +12712,15 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
             const dim3 bulkGrid((pitch + 255) / 256, n, qkGrid.z);
             if constexpr (resolvedPages) {
                 auto runQK = [&](auto compact) {
-                    Qwen4BulkQKAsync<decltype(compact)::value, isFp8><<<bulkGrid, 128, 0, cudaStreamPerThread>>>(
+                    Qwen4BulkQKAsync<decltype(compact)::value, packed><<<bulkGrid, 128, 0, cudaStreamPerThread>>>(
                         static_cast<const half *>(query.cudaData), keyData, keyIds,
                         static_cast<half *>(scores.cudaData), rows, heads, groups, pitch,
                         start, roundedScale, address, width);
                 };
                 if (groups <= 8) runQK(std::true_type{});
                 else runQK(std::false_type{});
-            } else if (bulk) {
-                Qwen4BulkQK<isFp8><<<bulkGrid, 128, 0, cudaStreamPerThread>>>(
+            } else if (bulk && !address.fp4Blocks) {
+                Qwen4BulkQK<packed == 1><<<bulkGrid, 128, 0, cudaStreamPerThread>>>(
                     static_cast<const half *>(query.cudaData), keyData, keyIds,
                     static_cast<half *>(scores.cudaData), rows, heads, groups, key.dims[1], width,
                     start, key.strides[0], roundedScale, address);
@@ -12616,9 +12734,9 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
             }
             FastllmCudaSoftmax(scores, scores, -1);
             if constexpr (resolvedPages) {
-                Qwen4PagedPrefillPVCoalesced<isFp8><<<dim3(1, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
+                Qwen4PagedPrefillPVCoalesced<packed><<<dim3(1, n, qkGrid.z), 128, 0, cudaStreamPerThread>>>(
                     static_cast<const half *>(scores.cudaData), valueData, valueIds,
-                    static_cast<half *>(output.cudaData), rows, heads, groups, address.heads, pitch, start);
+                    static_cast<half *>(output.cudaData), rows, heads, groups, address.heads, pitch, start, address);
             } else {
                 Qwen4SparsePV<false, half, stagedKv><<<dim3((dim + 63) / 64, n, qkGrid.z), 128,
                     0, cudaStreamPerThread>>>(
@@ -12633,7 +12751,8 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
             else if (stage) attend(std::true_type{}, std::false_type{}, fp8Tag);
             else attend(std::false_type{}, std::false_type{}, fp8Tag);
         };
-        if (address.fp8) dispatch(std::true_type{});
+        if (address.fp4Blocks) dispatch(std::integral_constant<int, 2>{});
+        else if (address.fp8) dispatch(std::true_type{});
         else dispatch(std::false_type{});
     }
     AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 sparse prefill launch failed.");
@@ -12653,7 +12772,7 @@ bool FastllmCudaQwen4SparseDecode(const fastllm::Data &query, const fastllm::Dat
     return false;
 #else
     using namespace fastllm;
-    if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && key.dataType != FP8_E4M3) || value.dataType != key.dataType ||
+    if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
         indices.dataType != INT32 || query.dims.size() != 3 || key.dims.size() != 3 ||
         value.dims != key.dims || indices.dims.size() != 2 || groups <= 0 || groups > 32 ||
         int64_t(query.dims[0]) != int64_t(key.dims[0]) * groups || query.dims[1] != 1 ||
@@ -12725,7 +12844,7 @@ static bool Qwen4SparseBatchSupported(const fastllm::Data &query,const fastllm::
     return false;
 #else
     using namespace fastllm;
-    if(query.dataType!=FLOAT16 || (key.dataType!=FLOAT16 && key.dataType!=FP8_E4M3) || value.dataType!=key.dataType ||
+    if(query.dataType!=FLOAT16 || (key.dataType!=FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType!=key.dataType ||
        indices.dataType!=INT32 || query.dims.size()!=3 || key.dims.size()!=3 ||
        value.dims!=key.dims || indices.dims.size()!=2 || groups<=0 || groups>32 ||
        int64_t(query.dims[0])!=int64_t(key.dims[0])*groups || query.dims[1]<=0 ||
@@ -12846,7 +12965,7 @@ bool FastllmCudaQwen4SparseBatchGraph(const fastllm::Data &query,const fastllm::
     uint32_t scaleBits;std::memcpy(&scaleBits,&scale,sizeof(scale));
     kernels::Signature sig{{8,FastllmCudaRuntimeArch(),FastllmCudaGetDevice(),query.dims[1],
         query.dims[2],indices.dims[1],groups,key.dims[0],(int64_t)key.strides[0],(int64_t)scaleBits,
-        Qwen4GetKvMem(key)?1:key.isPagedKVCache?2:0,key.dataType==FP8_E4M3}};
+        Qwen4GetKvMem(key)?1:key.isPagedKVCache?2:0,int(key.dataType)}};
     kernels::CudaOutputsCase c{{&operation,RunSparseBatch,SparseBatchUnsupported,nullptr,0,false},
         {{output.cudaData,output.Count(0),FLOAT16}}};
     const int selected = kernels::SelectCudaOutputs(sparseBatchFamily, sig, c, -1);

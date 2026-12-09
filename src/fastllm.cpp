@@ -2565,7 +2565,7 @@ namespace fastllm {
         // and Count(axis) can be zero even though expansionBytes is nonzero.
         const bool hasValues = std::all_of(this->dims.begin(), this->dims.end(),
                                           [](int size) { return size > 0; });
-        int input1Stride = this->Count(axis);
+        const uint64_t input1Stride = this->Count(axis);
 
         this->strides.resize(dims.size(), 1);
         this->strides.back() = 1;
@@ -2573,18 +2573,21 @@ namespace fastllm {
             this->strides[i] = std::max(this->dims[i + 1], dims[i + 1]) * this->strides[i + 1];
         }
         this->expansionDims = dims;
+        auto strideBytes = [&](uint64_t elements) -> size_t {
+            return this->dataType == FP4_E2M1 ? GetDataBytes(FP4_E2M1, 1, elements)
+                                              : elements * this->unitSize;
+        };
         if (this->expansionBytes != 0) {
             if (this->dataDevice == DataDevice::CPU) {
                 uint8_t *old = this->cpuData;
                 MallocSpace(this->strides[0] * std::max(this->dims[0], dims[0]));
                 int outer = hasValues ? this->Count(0) / this->Count(axis) : 0;
-                int input0Stride = this->Count(axis);
-                int inner = this->strides[axis];
-                int unitSize = this->unitSize;
-                for (int o = 0; o < outer; o++) {
-                    memcpy(this->cpuData + o * input0Stride * unitSize,
-                           old + o * input1Stride * unitSize,
-                           this->dims[axis] * inner * unitSize);
+                if (outer > 0) {
+                    const size_t dstPitch = strideBytes(this->Count(axis));
+                    const size_t srcPitch = strideBytes(input1Stride);
+                    const size_t width = strideBytes(this->dims[axis] * this->strides[axis]);
+                    for (int o = 0; o < outer; ++o)
+                        memcpy(this->cpuData + o * dstPitch, old + o * srcPitch, width);
                 }
                 delete[] old;
             } else if (this->dataDevice == DataDevice::CUDA) {
@@ -2593,12 +2596,9 @@ namespace fastllm {
                 bool oldBorrowed = this->cudaDataBorrowed;
                 MallocSpace(this->strides[0] * std::max(this->dims[0], dims[0]));
                 int outer = hasValues ? this->Count(0) / this->Count(axis) : 0;
-                int input0Stride = this->Count(axis);
-                int inner = this->strides[axis];
-                int unitSize = this->unitSize;
                 if (outer > 0) {
-                    FastllmCudaMemcpy2DDeviceToDevice((uint8_t*)this->cudaData, input0Stride * unitSize,
-                                                (uint8_t*)old, input1Stride * unitSize, this->dims[axis] * inner * unitSize, outer);
+                    FastllmCudaMemcpy2DDeviceToDevice(this->cudaData, strideBytes(this->Count(axis)),
+                        old, strideBytes(input1Stride), strideBytes(this->dims[axis] * this->strides[axis]), outer);
                 }
                 if (!oldBorrowed) {
                     CudaFreeForData(*this, old);

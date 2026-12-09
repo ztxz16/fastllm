@@ -5335,8 +5335,8 @@ namespace fastllm {
 
     void basellm::SetKVCacheDataType(DataType dataType) {
         if (dataType == DataType::FP4_E2M1 && this->model_type != "qwen3_5" &&
-            this->model_type != "deepseek_v41") {
-            ErrorInFastLLM("FP4 KV cache currently supports the Qwen3.5 CUDA paged attention path and DeepSeek-V4.1 only.");
+            this->model_type != "deepseek_v41" && this->model_type != "qwen4_exp") {
+            ErrorInFastLLM("FP4 KV cache requires Qwen3.5, Qwen4-Exp or DeepSeek-V4.1 CUDA attention.");
         }
 #ifndef USE_CUDA
         if (dataType == DataType::FP8_E4M3 || dataType == DataType::FP4_E2M1) {

@@ -254,7 +254,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             }
             if (!PrepareFullAttentionGraphStorage(layer, key, value, state, a.rows, device,
                     &graph.verification, layerSig, packedDecode ? &pageTables : nullptr)) return false;
-            const bool supportedKV = (key.dataType == FLOAT16 || key.dataType == FP8_E4M3) &&
+            const bool supportedKV = (key.dataType == FLOAT16 || key.dataType == FP8_E4M3 || key.dataType == FP4_E2M1) &&
                 value.dataType == key.dataType;
             pagedDecode = pagedDecode && supportedKV && Qwen4IsPagedKV(key) && Qwen4IsPagedKV(value) &&
                 key.pageLen == value.pageLen && key.pageLen % indexerCompressRatio == 0 &&

@@ -21,7 +21,7 @@ __device__ __forceinline__ void QsaCpAsync16(void *smemPtr, const void *gmemPtr,
 }
 __device__ __forceinline__ int QsaSwizzle8(int r, int col8) { return col8 ^ (r & 7); }
 
-template<int D, int H, int Chunk, class Batch = Requests, bool Fp8 = false>
+template<int D, int H, int Chunk, class Batch = Requests, int Packed = 0>
 __global__ __launch_bounds__(128)
 void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int32_t * __restrict__ indices, float * __restrict__ partialO,
@@ -56,9 +56,10 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
     const int groupID = lane >> 2;
     const int tidInGroup = lane & 3;
 
-    using Stored = std::conditional_t<Fp8, uint8_t, half>;
-    __shared__ const Stored *kPtr[Chunk];
-    __shared__ const Stored *vPtr[Chunk];
+    using Stored = std::conditional_t<Packed != 0, uint8_t, half>;
+    using Row = std::conditional_t<Packed == 2, Qwen4CacheAddress::PackedRow, const Stored *>;
+    __shared__ Row kPtr[Chunk];
+    __shared__ Row vPtr[Chunk];
     __shared__ int validMask[Chunk];
     bool valid = false;
 
@@ -67,13 +68,18 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int id = (validRow && idxPos < width) ? indices[uint64_t(row) * width + idxPos] : -1;
         if (id >= 0 && id < length) {
             validMask[tid] = 1;
-            kPtr[tid] = r.address.Read(false, reinterpret_cast<const Stored *>(r.key), kvh, id, r.keyStride);
-            vPtr[tid] = r.address.Read(true, reinterpret_cast<const Stored *>(r.value), kvh, id, r.valueStride);
+            if constexpr (Packed == 2) {
+                kPtr[tid] = r.address.ReadFp4Row(false, r.key, kvh, id, r.keyStride);
+                vPtr[tid] = r.address.ReadFp4Row(true, r.value, kvh, id, r.valueStride);
+            } else {
+                kPtr[tid] = r.address.Read(false, reinterpret_cast<const Stored *>(r.key), kvh, id, r.keyStride);
+                vPtr[tid] = r.address.Read(true, reinterpret_cast<const Stored *>(r.value), kvh, id, r.valueStride);
+            }
             valid = true;
         } else {
             validMask[tid] = 0;
-            kPtr[tid] = nullptr;
-            vPtr[tid] = nullptr;
+            kPtr[tid] = {};
+            vPtr[tid] = {};
         }
     }
 
@@ -90,7 +96,7 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
     __shared__ float sScores[H][Chunk];
     __shared__ half  sProb[H][Chunk];
 
-    auto loadTile = [&](const Stored *const *ptrs, int tBase, int buf) {
+    auto loadTile = [&](const Row *ptrs, int tBase, int buf) {
         constexpr int TOTAL_VECS = 16 * (D / 8);
         constexpr int COLS8 = D / 8;
 #pragma unroll
@@ -98,12 +104,13 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
             const int rr = idx / COLS8;
             const int c8 = idx % COLS8;
             const int t = tBase + rr;
-            const Stored *base = ptrs[t];
+            const Row base = ptrs[t];
             auto &dst = sKV[buf][rr][QsaSwizzle8(rr, c8)];
-            if constexpr (Fp8) dst = base ? Qwen4Fp8Load8(base, c8 * 8) : make_uint4(0, 0, 0, 0);
+            if constexpr (Packed == 2) dst = base.data ? base.Load8(c8 * 8) : make_uint4(0, 0, 0, 0);
+            else if constexpr (Packed == 1) dst = base ? Qwen4Fp8Load8(base, c8 * 8) : make_uint4(0, 0, 0, 0);
             else QsaCpAsync16(&dst, base ? base + c8 * 8 : nullptr, base != nullptr);
         }
-        if constexpr (!Fp8) asm volatile("cp.async.commit_group;\n" ::: "memory");
+        if constexpr (!Packed) asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
 
     loadTile(kPtr, 0, 0);
@@ -134,10 +141,10 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int buf = tt & 1;
         if (tt + 1 < T_TILES) {
             loadTile(kPtr, (tt + 1) * 16, buf ^ 1);
-            if constexpr (!Fp8) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            if constexpr (!Packed) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
         } else {
             loadTile(vPtr, 0, buf ^ 1);
-            if constexpr (!Fp8) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            if constexpr (!Packed) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
         }
         __syncthreads();
 
@@ -218,9 +225,9 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int buf = (vBuf0 + tt) & 1;
         if (tt + 1 < T_TILES) {
             loadTile(vPtr, (tt + 1) * 16, buf ^ 1);
-            if constexpr (!Fp8) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            if constexpr (!Packed) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
         } else {
-            if constexpr (!Fp8) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            if constexpr (!Packed) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         }
         __syncthreads();
 

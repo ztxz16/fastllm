@@ -55,7 +55,7 @@ __global__ void Qwen4BulkQK(const half *query, const void *key, const int *indic
         for (int t = 0; t < 16; ++t) {
             const uint64_t loc = __shfl_sync(0xffffffffu, offset, t);
             *reinterpret_cast<uint4 *>(&kv[warp][t][lane * 8]) = (mask & (1u << t))
-                ? Qwen4LoadKV8<FP8>(key, loc + lane * 8) : make_uint4(0, 0, 0, 0);
+                ? address.LoadVector8<FP8>(key, loc + lane * 8) : make_uint4(0, 0, 0, 0);
         }
         __syncwarp();
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
@@ -83,20 +83,21 @@ __global__ void Qwen4BulkQK(const half *query, const void *key, const int *indic
 
 // A warp loads four resolved KV rows, eight elements per lane. FP16 can use
 // cp.async on Ampere and later. FP8 stays packed until the shared-memory store.
-template<bool FP8>
+template<int Packed>
 struct Qwen4PagedKVTile {
     const void *data;
     int heads, head;
-    using Vector = std::conditional_t<FP8, uint2, uint4>;
+    Qwen4CacheAddress address;
+    using Vector = std::conditional_t<Packed == 1, uint2, uint4>;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    static constexpr bool asyncCopy = !FP8;
+    static constexpr bool asyncCopy = Packed == 0;
 #else
     static constexpr bool asyncCopy = false;
 #endif
     // SM75 preserves the half subnormals used by this scaled E4M3 encoding.
     // Factor its power-of-two correction out of the inner MMA loop.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-    static constexpr bool shifted = FP8;
+    static constexpr bool shifted = Packed == 1;
 #else
     static constexpr bool shifted = false;
 #endif
@@ -109,7 +110,9 @@ struct Qwen4PagedKVTile {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int physical = indices[(threadIdx.x / 32) * 4 + i];
-            if constexpr (FP8) {
+            if constexpr (Packed == 2) {
+                regs[i] = physical < 0 ? make_uint4(0, 0, 0, 0) : address.Fp4Row(data, offset(physical)).Load8(0);
+            } else if constexpr (Packed == 1) {
                 regs[i] = physical < 0 ? make_uint2(0, 0) : *reinterpret_cast<const uint2 *>(
                     static_cast<const uint8_t *>(data) + offset(physical));
             } else {
@@ -124,7 +127,7 @@ struct Qwen4PagedKVTile {
         for (int i = 0; i < 4; ++i) {
             const int row = (threadIdx.x / 32) * 4 + i;
             auto *out = reinterpret_cast<uint4 *>(dst[row]) + ((threadIdx.x % 32) ^ (row & 7));
-            if constexpr (FP8) *out = Qwen4Fp8Unpack8<shifted>(regs[i]);
+            if constexpr (Packed == 1) *out = Qwen4Fp8Unpack8<shifted>(regs[i]);
             else *out = regs[i];
         }
     }
@@ -155,7 +158,7 @@ struct Qwen4PagedKVTile {
 // Splits D=256 across 4 warps (64 dims/warp => only 16 qFrag regs/thread, ~50 regs total).
 // When Compact8 is true (groups <= 8), shrinks reduction scratch to 8 heads; on SM75
 // (no cp.async) also uses single-buffered K/red SMEM (10 KB total -> 6 blocks/SM vs 2).
-template <bool Compact8 = false, bool FP8 = false>
+template <bool Compact8 = false, int Packed = 0>
 __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
         const void * __restrict__ key, const int * __restrict__ indices,
         half * __restrict__ scores, int rows, int queryHeads, int groups,
@@ -167,7 +170,7 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
 #else
     constexpr int kStages = Compact8 ? 1 : 2;
 #endif
-    using Tile = Qwen4PagedKVTile<FP8>;
+    using Tile = Qwen4PagedKVTile<Packed>;
     const float scoreScale = Tile::shifted ? scale * 256.0f : scale;
     constexpr int kRedHeads = Compact8 ? 8 : 16;
     __shared__ __align__(16) half kSmem[kStages][16][256];
@@ -237,7 +240,7 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
     __syncthreads();
 
     const int *rowIndices = indices + uint64_t(local) * width;
-    const Tile keys{key, address.heads, head};
+    const Tile keys{key, address.heads, head, address};
     keys.load(rowIndices + blockBase, kSmem[0]);
     if constexpr (Tile::asyncCopy) asm volatile("cp.async.wait_group 0;");
     __syncthreads();
@@ -352,14 +355,14 @@ __global__ void Qwen4BulkQKAsync(const half * __restrict__ query,
 }
 
 // Coalesced full-row SMEM + ldmatrix.trans PV kernel for D=256 paged QSA prefill.
-template <bool FP8 = false>
+template <int Packed = 0>
 __global__ void Qwen4PagedPrefillPVCoalesced(const half * __restrict__ prob,
         const void * __restrict__ value, const int * __restrict__ physical,
         half * __restrict__ output, int sequence, int heads, int groups,
-        int kvHeads, int width, int start) {
+        int kvHeads, int width, int start, Qwen4CacheAddress address) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int dim = 256;
-    using Tile = Qwen4PagedKVTile<FP8>;
+    using Tile = Qwen4PagedKVTile<Packed>;
     __shared__ __align__(16) half vSmem[2][16][256];
 
     const int warp = threadIdx.x >> 5;
@@ -379,7 +382,7 @@ __global__ void Qwen4PagedPrefillPVCoalesced(const half * __restrict__ prob,
     float acc[8][4] = {};
     if (width <= 0) return;
 
-    const Tile values{value, kvHeads, kv};
+    const Tile values{value, kvHeads, kv, address};
     values.load(indices, vSmem[0]);
     if constexpr (!Tile::asyncCopy) __syncthreads();
     const int rLd = lane & 15;

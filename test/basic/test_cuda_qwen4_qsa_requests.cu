@@ -17,8 +17,45 @@ static void Check(bool x,const char *s){if(!x)throw std::runtime_error(s);}
 static void Cuda(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 static float Half(float x){return __half2float(__float2half_rn(x));}
 static std::vector<float> Random(size_t n,int seed,bool half=false){std::mt19937 r(seed);std::normal_distribution<float>d(0,.4);std::vector<float>x(n);for(auto &v:x){v=d(r);if(half)v=Half(v);}return x;}
+// Independent E2M1 oracle: nearest magnitude with ties to an even code.
+static constexpr float magnitudes[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+static void PackBlock(const float *input, uint8_t *codes, uint8_t &scaleByte, float *decoded) {
+    float amax = 0;
+    for (int i = 0; i < 16; ++i) amax = std::max(amax, std::abs(input[i]));
+    const __nv_fp8_e4m3 scale(amax / 6);
+    scaleByte = scale.__x;
+    const float invScale = float(scale) ? 1.0f / float(scale) : 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float v = std::abs(input[i]) * invScale;
+        int best = 0;
+        for (int j = 1; j < 8; ++j) {
+            const float d = std::abs(v - magnitudes[j]), old = std::abs(v - magnitudes[best]);
+            if (d < old || (d == old && !(j & 1))) best = j;
+        }
+        const unsigned code = best | (std::signbit(input[i]) ? 8 : 0);
+        if (i % 2) codes[i / 2] |= code << 4;
+        else codes[i / 2] = code;
+        if (decoded) decoded[i] = std::copysign(magnitudes[best] * float(scale), input[i]);
+    }
+}
+static size_t Fp4PageElements(const Data &d) {
+    return d.dims.size() == 4 ? size_t(d.dims[1]) * d.dims[2] * d.dims[3] : d.dims.back();
+}
+static void RoundFp4(float *data, size_t count) {
+    uint8_t codes[8], scale;
+    for (size_t i = 0; i < count; i += 16) PackBlock(data + i, codes, scale, data + i);
+}
 static void Upload(Data &d,const std::vector<float>&x){
     if(d.dataType==FLOAT16){std::vector<half>v(x.size());for(size_t i=0;i<x.size();++i)v[i]=__float2half_rn(x[i]);Cuda(cudaMemcpy(d.cudaData,v.data(),v.size()*2,cudaMemcpyHostToDevice));}
+    else if (d.dataType == FP4_E2M1) {
+        const size_t page = Fp4PageElements(d);
+        std::vector<uint8_t> bytes(x.size() / 16 * 9);
+        for (size_t i = 0; i < x.size(); i += 16) {
+            auto *p = bytes.data() + i / page * (page / 16 * 9);
+            PackBlock(x.data() + i, p + i % page / 2, p[page / 2 + i % page / 16], nullptr);
+        }
+        Cuda(cudaMemcpy(d.cudaData, bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
+    }
     else if (d.dataType == FP8_E4M3) {
         std::vector<__nv_fp8_e4m3> values(x.size());
         std::transform(x.begin(), x.end(), values.begin(), [](float f) { return __nv_fp8_e4m3(f); });
@@ -37,7 +74,18 @@ static double Compare(Data &d,const std::vector<float>&ref,double tolerance,cons
         Cuda(cudaMemcpy(values.data(), storage.cudaData, values.size() * sizeof(T), cudaMemcpyDeviceToHost));
         std::transform(values.begin(), values.end(), physical.begin(), [](T f) { return float(f); });
     };
-    if (storage.dataType == FP8_E4M3) read(__nv_fp8_e4m3{});
+    if (storage.dataType == FP4_E2M1) {
+        const size_t page = Fp4PageElements(storage);
+        std::vector<uint8_t> bytes(physical.size() / 16 * 9);
+        Cuda(cudaMemcpy(bytes.data(), storage.cudaData, bytes.size(), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < physical.size(); ++i) {
+            const auto *p = bytes.data() + i / page * (page / 16 * 9);
+            const unsigned code = p[i % page / 2] >> (4 * (i % 2));
+            __nv_fp8_e4m3 scale;
+            scale.__x = p[page / 2 + i % page / 16];
+            physical[i] = (code & 8 ? -1 : 1) * magnitudes[code & 7] * float(scale);
+        }
+    } else if (storage.dataType == FP8_E4M3) read(__nv_fp8_e4m3{});
     else if (storage.dataType == FLOAT16) read(half{});
     else read(float{});
     if (d.isPagedKVCache) {
@@ -80,6 +128,7 @@ static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,i
         r.k=Random(size_t(kh)*r.kcap*dim,11+i,true);r.v=Random(size_t(kh)*r.vcap*dim,29+i,true);r.t=Random(ratio*id,47+i);r.p.resize(ratio);for(int j=0;j<ratio;++j)r.p[j]=r.previous-r.previous%ratio+j;r.b=Random(r.bcap*id,67+i);
         if (cacheType == FP8_E4M3) for (auto *v : {&r.k, &r.v})
             for (float &f : *v) f = float(__nv_fp8_e4m3(f));
+        if (cacheType == FP4_E2M1) for (auto *v : {&r.k, &r.v}) RoundFp4(v->data(), v->size());
         Upload(r.key,r.k);Upload(r.value,r.v);Upload(r.tail,r.t);Upload(r.tailPos,r.p);Upload(r.blocks,r.b);
         if(paged){auto convert=[&](Data &d,PagedCacheManager &pool,const std::vector<float>&x,int capacity){const int pageLen=pagedDecode?16:13,pages=((pagedDecode?r.vcap:capacity)+pageLen-1)/pageLen;
             pool.dataType=cacheType;pool.UpdateUnitSize();pool.pageLen=pageLen;pool.Resize({pages+3,pageLen,kh,dim});Allocate(pool);pool.SetMaxPages(pages+3);
@@ -127,7 +176,7 @@ static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,i
             for (auto *d : {&p->key,&p->value}) {
                 auto &src=*d->pagedKVCacheData;
                 auto &dst=d==&p->key ? sharedKeys : sharedValues;
-                Cuda(cudaMemcpy((uint8_t*)dst.cudaData+size_t(base)*dst.pageLen*kh*dim*dst.unitSize,
+                Cuda(cudaMemcpy((uint8_t*)dst.cudaData+size_t(base) * (dst.GetBytes() / dst.dims[0]),
                     src.cudaData,src.GetBytes(),cudaMemcpyDeviceToDevice));
                 src.ReleasePageIndices(d->pageIndex);
                 for (int &id : d->pageIndex) id += base;
@@ -175,6 +224,10 @@ static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,i
                     }
                 }
             }
+            if (cacheType == FP4_E2M1) for (int h = 0; h < kh; ++h) {
+                RoundFp4(r.k.data() + (size_t(h)*r.kcap+r.previous)*dim, size_t(r.valid)*dim);
+                RoundFp4(r.v.data() + (size_t(h)*r.vcap+r.previous)*dim, size_t(r.valid)*dim);
+            }
             Compare(r.capture,raw,0,"raw verifier capture");Compare(r.key,r.k,.001,"key cache and untouched regions");Compare(r.value,r.v,0,"value cache and untouched regions");Compare(r.tail,r.t,0,"tail state");Compare(r.tailPos,r.p,0,"tail positions");Compare(r.blocks,r.b,2e-5,"compressed blocks and untouched regions");
             for(int t=0;t<r.valid;++t){int row=r.start+t,length=r.previous+t+1,blocks=length/ratio,choose=std::min(blocks,budget/ratio);std::vector<float>scores(blocks);std::vector<int>order(blocks);std::iota(order.begin(),order.end(),0);
                 for(int b=0;b<blocks;++b){float s=0;for(int h=0;h<ih;++h){float dot=0;for(int d=0;d<id;++d)dot+=iq[(size_t(row)*ih+h)*id+d]*r.b[size_t(b)*id+d];s+=std::max(dot,0.f);}scores[b]=s/std::sqrt(float(id));}
@@ -203,6 +256,78 @@ static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,i
     FastllmCudaGraphExecDestroy(exec);FastllmCudaGraphDestroy(graph);FastllmCudaGraphMemoryPoolRelease(pins);
     printf("PASS paged=%d requests=%d sequence=%d rows=%d heads=%d/%d dim=%d index=%d/%d ratio=%d budget=%d L2=%g eager+2 changed-input graph replays\n",paged,count,sequence,total,heads,kh,dim,ih,id,ratio,budget,maximum);fflush(stdout);
 }
+static void CheckFp4SnapshotCopy() {
+    constexpr int heads = 3, tokens = 4, dim = 128;
+    const size_t rowBytes = GetDataBytes(FP4_E2M1, 1, dim);
+    Data cache(FP4_E2M1, {heads, tokens, dim});
+    Allocate(cache);
+    std::vector<uint8_t> original(heads * tokens * rowBytes);
+    std::mt19937 rng(132);
+    for (auto &byte : original) byte = static_cast<uint8_t>(rng());
+    Cuda(cudaMemcpy(cache.cudaData, original.data(), original.size(), cudaMemcpyHostToDevice));
+
+    // Give each head spare rows, then take a snapshot that starts inside the original prompt.
+    cache.Expansion({heads, tokens + 5, dim});
+    Data snapshot(FP4_E2M1, {heads, 2, dim});
+    Allocate(snapshot);
+    Split(cache, 1, 1, 3, snapshot);
+    Check(snapshot.dataDevice == CUDA, "FP4 snapshot did not use CUDA");
+    std::vector<uint8_t> actual(heads * 2 * rowBytes);
+    Cuda(cudaMemcpy(actual.data(), snapshot.cudaData, actual.size(), cudaMemcpyDeviceToHost));
+    for (int head = 0; head < heads; ++head) {
+        const auto first = original.begin() + (head * tokens + 1) * rowBytes;
+        Check(std::equal(first, first + 2 * rowBytes, actual.begin() + head * 2 * rowBytes),
+              "FP4 snapshot changed packed values or scales");
+    }
+}
+
+static void CheckFp4Prefill() {
+    constexpr int rows = 1024, heads = 8, dim = 256, width = 513, pageLen = 17, pages = 63;
+    Data query(FLOAT16, {heads, rows, dim}), indices(INT32, {rows, width});
+    Allocate(query);
+    Upload(query, Random(query.Count(0), 194, true));
+    Allocate(indices);
+    std::vector<int> ids(rows * width);
+    for (int i = 0; i < rows * width; ++i) ids[i] = (17 * (i % width) + i / width) % (pages * pageLen);
+    Cuda(cudaMemcpy(indices.cudaData, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+
+    Data expected(FLOAT16, query.dims), actual(FLOAT16, query.dims);
+    Allocate(expected);
+    Allocate(actual);
+    // Use independently rounded FP16 values as the oracle for the packed prefill path.
+    for (auto type : {FLOAT16, FP4_E2M1}) {
+        PagedCacheManager keys, values;
+        Data k(type, {1, pages * pageLen, dim}), v(type, k.dims);
+        for (auto *view : {&k, &v}) {
+            const bool isKey = view == &k;
+            auto &pool = isKey ? keys : values;
+            pool.dataType = type;
+            pool.UpdateUnitSize();
+            pool.Resize({pages, pageLen, 1, dim});
+            Allocate(pool);
+            auto input = Random(pool.Count(0), isKey ? 171 : 189, true);
+            if (type == FLOAT16) RoundFp4(input.data(), input.size());
+            Upload(pool, input);
+            std::vector<int> table(pages);
+            for (int i = 0; i < pages; ++i) table[i] = isKey ? pages - 1 - i : (i + 1) % pages;
+            view->dataDevice = CUDA;
+            view->dataDeviceIds = {0};
+            view->cudaData = FastllmCudaMalloc(pages * sizeof(int));
+            Cuda(cudaMemcpy(view->cudaData, table.data(), pages * sizeof(int), cudaMemcpyHostToDevice));
+            view->isPagedKVCache = true;
+            view->pagedKVCacheData = &pool;
+            view->pageLen = pageLen;
+        }
+        Check(FastllmCudaQwen4SparsePrefill(query, k, v, indices, type == FLOAT16 ? expected : actual,
+                                            heads, 1.f / std::sqrt(float(dim))), "packed prefill dispatch");
+    }
+    std::vector<half> result(expected.Count(0));
+    Cuda(cudaMemcpy(result.data(), expected.cudaData, result.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    std::vector<float> reference(result.begin(), result.end());
+    const double error = Compare(actual, reference, 0.003, "packed prefill attention");
+    printf("PASS paged FP4 prefill versus independently dequantized FP16 L2=%g\n", error);
+}
+
 int main(int argc,char**argv){try{
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -210,6 +335,12 @@ int main(int argc,char**argv){try{
         return 0;
     }
     FastllmCudaSetDevice(0);
+    const int arch = FastllmCudaRuntimeArch();
+    if (arch == 70 || arch >= 75) {
+        CheckFp4SnapshotCopy();
+        CheckFp4Prefill();
+    }
+    if (argc > 1 && std::string(argv[1]) == "--fp4-prefill") return 0;
     const bool reference = argc > 1 && std::string(argv[1]) == "--reference";
     const char *policy = argc == 1 ? R"({"mode":"off"})" : reference
         ? R"({"mode":"quick","families":["attention.qsa.requests.fp16"],"force":{"attention.qsa.requests.fp16":"cuda.qsa.requests.reference64"}})"
@@ -223,6 +354,8 @@ int main(int argc,char**argv){try{
     // the selection boundary with the same captured graph and new metadata.
     Case(1,1,4,1,128,2,128,4,128,true,17);
     Case(2,3,4,1,128,2,128,4,128,true,126);
+    Case(2,7,8,1,256,2,128,4,128,true,126,false,FP4_E2M1);
+    Case(1,1,4,1,128,2,128,4,128,false,17,false,FP4_E2M1);
     // Single-row FP8 cache writes must bypass the aligned FP16 prepare kernel.
     Case(1,1,4,1,128,2,128,4,128,false,17,false,FP8_E4M3);
     Case(2,7,12,1,256,2,128,4,128,true,126,false,FP8_E4M3);

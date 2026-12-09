@@ -379,6 +379,8 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
         family = "qwen4"
         if kv_dtype in ("fp8", "float8"):
             kv_dtype = "fp8_e4m3"
+        elif kv_dtype in ("nvfp4", "fp4_e2m1"):
+            kv_dtype = "fp4"
     elif family in ("glm5next", "glm5-next", "glm5_next", "glm5_next_text"):
         family = "glm5"
     elif family == "qwen3":
@@ -475,7 +477,7 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
     if min(layers, hidden, context, experts, topk, inter) <= 0:
         raise ValueError("Hybrid auto: non-positive model dimensions")
     unit = {"auto": 2, "float16": 2, "bfloat16": 2, "float32": 4, "fp8_e4m3": 1}.get(kv_dtype)
-    if unit is None and not (family == "deepseek_v41" and kv_dtype == "fp4"):
+    if unit is None and not (family in ("deepseek_v41", "qwen4") and kv_dtype == "fp4"):
         raise ValueError("Hybrid auto: unsupported KV precision")
     kv, state = [0] * layers, [0] * layers
     streamed_kv = []
@@ -483,6 +485,9 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
     if family == "qwen4":
         heads = int(get("num_key_value_heads", "attention.head_count_kv"))
         dim = int(get("head_dim", "attention.key_length"))
+        if kv_dtype == "fp4" and dim not in (128, 256):
+            raise ValueError("Qwen4 FP4 KV requires a head dimension of 128 or 256")
+        kv_pair_bytes = heads * 2 * (dim // 16 * 9 if kv_dtype == "fp4" else dim * unit)
         interval = int(get("full_attention_interval", "full_attention_interval", 4))
         ratios = get("compress_ratios", "attention.compress_ratios", [0 if (i + 1) % interval else 4 for i in range(layers)])
         if not arch and "layer_types" in config:
@@ -499,11 +504,11 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
         idxdim = int(get("indexer_head_dim", "attention.indexer.key_length", 128))
         for i in range(layers):
             if ratios[i] > 0:
-                kv[i] = heads * dim * 2 * unit + math.ceil(idxdim * 4 / ratios[i])
+                kv[i] = kv_pair_bytes + math.ceil(idxdim * 4 / ratios[i])
             else:
                 state[i] = linear_heads * linear_dim * (linear_width // linear_heads) * 4 + max(3 * linear_width, linear_width + 2 * key_heads * linear_dim) * kernel * 4
         if mtp:
-            kv.append(heads * dim * 2 * unit + math.ceil(idxdim * 4 / min(r for r in ratios if r > 0)))
+            kv.append(kv_pair_bytes + math.ceil(idxdim * 4 / min(r for r in ratios if r > 0)))
             state.append(0)
         score_divisor = min(r for r in ratios if r > 0)
         # Only Qwen4 Hybrid has exact QSA streaming. Other KVMem adapters
@@ -512,7 +517,7 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
                 all(r in (0, 4) for r in ratios) and
                 int(config.get("indexer_compress_ratio", 4)) == 4 and
                 int(get("indexer_budget", "attention.indexer.top_k", 2048)) > 0):
-            streamed_kv = [heads * dim * 2 * unit if n else 0 for n in kv]
+            streamed_kv = [kv_pair_bytes if n else 0 for n in kv]
         width = hidden * int(get("hc_count", "hyper_connection.count", 4)) * 8 + linear_width * 12
         chunk = 4096
     elif family == "glm5":

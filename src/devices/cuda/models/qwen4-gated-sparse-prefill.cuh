@@ -38,17 +38,13 @@ __device__ __forceinline__ void LdMatrixX2Trans(unsigned *b, const void *smemPtr
 }
 
 template <bool FP8>
-__device__ __forceinline__ uint4 LoadKv8(const void *base, uint64_t elemOffset) {
+__device__ __forceinline__ unsigned LoadKvPair(const Qwen4CacheAddress &address, const void *base, uint64_t elemOffset) {
     if constexpr (FP8) {
-        return Qwen4Fp8Load8(base, elemOffset);
-    } else {
-        return *reinterpret_cast<const uint4 *>(static_cast<const half *>(base) + elemOffset);
-    }
-}
-
-template <bool FP8>
-__device__ __forceinline__ unsigned LoadKvPair(const void *base, uint64_t elemOffset) {
-    if constexpr (FP8) {
+        if (address.fp4Blocks) {
+            const auto row = address.Fp4Row(base, elemOffset & ~uint64_t(7));
+            const uint4 v = row.Load8(0);
+            return reinterpret_cast<const unsigned *>(&v)[(elemOffset & 7) >> 1];
+        }
         const unsigned short packed = *reinterpret_cast<const unsigned short *>(
             static_cast<const uint8_t *>(base) + elemOffset);
         return Qwen4Fp8Pair(packed);
@@ -127,8 +123,8 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
             for (int d = 0; d < Dim / 16; ++d) {
                 unsigned b[2] = {};
                 if (mask & (1u << slot)) {
-                    b[0] = LoadKvPair<FP8>(key, off + d * 16 + pair);
-                    b[1] = LoadKvPair<FP8>(key, off + d * 16 + pair + 8);
+                    b[0] = LoadKvPair<FP8>(address, key, off + d * 16 + pair);
+                    b[1] = LoadKvPair<FP8>(address, key, off + d * 16 + pair + 8);
                 }
                 Mma(dot[n], q[d], b);
             }
@@ -191,8 +187,8 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
 #pragma unroll
         for (int n = 0; n < cols / 8; ++n) {
             unsigned b[2] = {};
-            if (v0 >= 0) b[0] = LoadKvPair<FP8>(value, vOff0 + offset + n * 8);
-            if (v1 >= 0) b[1] = LoadKvPair<FP8>(value, vOff1 + offset + n * 8);
+            if (v0 >= 0) b[0] = LoadKvPair<FP8>(address, value, vOff0 + offset + n * 8);
+            if (v1 >= 0) b[1] = LoadKvPair<FP8>(address, value, vOff1 + offset + n * 8);
             asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b[0]) : "r"(b[0]));
             asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b[1]) : "r"(b[1]));
             Mma(acc[n], a, b);
@@ -364,7 +360,7 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
     const int kvR1 = kvR0 + 8;        // 8..15
     const int kvC = (tid & 31) << 3;  // 0, 8, ..., 248
     const bool page4Contig = (address.pageLen == 0) || ((address.pageLen & 3) == 0);
-    const uint32_t tokStepRow = (address.pageLen == 0) ? 1u : uint32_t(address.heads);
+    const uint32_t tokStepRow = address.pageLen > 0 ? uint32_t(address.heads) : 1u;
 
     // Load Q[64, 256] once into XOR-swizzled shQ[q*8 + h][col].
 #pragma unroll
@@ -443,8 +439,8 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
 
     uint4 kReg0 = make_uint4(0, 0, 0, 0), kReg1 = make_uint4(0, 0, 0, 0);
     if (numActivePages > 0) {
-        if (shTokMask[0][kvR0]) kReg0 = LoadKv8<FP8>(key, (uint64_t(shOffK[0][kvR0]) << 8) + kvC);
-        if (shTokMask[0][kvR1]) kReg1 = LoadKv8<FP8>(key, (uint64_t(shOffK[0][kvR1]) << 8) + kvC);
+        if (shTokMask[0][kvR0]) kReg0 = address.LoadVector8<FP8>(key, (uint64_t(shOffK[0][kvR0]) << 8) + kvC);
+        if (shTokMask[0][kvR1]) kReg1 = address.LoadVector8<FP8>(key, (uint64_t(shOffK[0][kvR1]) << 8) + kvC);
     }
 
     const int qLdRow = rBase + (lane & 15);
@@ -478,8 +474,8 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
                 Mma(qc0, qa, kb0);
                 Mma(qc1, qa, kb1);
             }
-            uint4 vReg0 = shTokMask[slot][kvR0] ? LoadKv8<FP8>(value, (uint64_t(shOffV[slot][kvR0]) << 8) + kvC) : make_uint4(0, 0, 0, 0);
-            uint4 vReg1 = shTokMask[slot][kvR1] ? LoadKv8<FP8>(value, (uint64_t(shOffV[slot][kvR1]) << 8) + kvC) : make_uint4(0, 0, 0, 0);
+            uint4 vReg0 = shTokMask[slot][kvR0] ? address.LoadVector8<FP8>(value, (uint64_t(shOffV[slot][kvR0]) << 8) + kvC) : make_uint4(0, 0, 0, 0);
+            uint4 vReg1 = shTokMask[slot][kvR1] ? address.LoadVector8<FP8>(value, (uint64_t(shOffV[slot][kvR1]) << 8) + kvC) : make_uint4(0, 0, 0, 0);
             if (nextPBase < numActivePages) loadTileMeta(nextPBase, slot ^ 1);
             __syncthreads();
             shBuf.qkPartF32[kHalf][accR0][pair + 0]     = qc0[0];
@@ -548,8 +544,8 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
             *reinterpret_cast<uint4 *>(&shBuf.kv[kvR0][kvC]) = vReg0;
             *reinterpret_cast<uint4 *>(&shBuf.kv[kvR1][kvC]) = vReg1;
             if (nextPBase < numActivePages) {
-                kReg0 = shTokMask[slot ^ 1][kvR0] ? LoadKv8<FP8>(key, (uint64_t(shOffK[slot ^ 1][kvR0]) << 8) + kvC) : make_uint4(0, 0, 0, 0);
-                kReg1 = shTokMask[slot ^ 1][kvR1] ? LoadKv8<FP8>(key, (uint64_t(shOffK[slot ^ 1][kvR1]) << 8) + kvC) : make_uint4(0, 0, 0, 0);
+                kReg0 = shTokMask[slot ^ 1][kvR0] ? address.LoadVector8<FP8>(key, (uint64_t(shOffK[slot ^ 1][kvR0]) << 8) + kvC) : make_uint4(0, 0, 0, 0);
+                kReg1 = shTokMask[slot ^ 1][kvR1] ? address.LoadVector8<FP8>(key, (uint64_t(shOffK[slot ^ 1][kvR1]) << 8) + kvC) : make_uint4(0, 0, 0, 0);
             }
             __syncthreads();
 
@@ -820,7 +816,7 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                 kOff = valid ? resolveOff(false, tok) + kvCol : 0;
             }
             if constexpr (FP8) {
-                const uint4 kVec = valid ? LoadKv8<true>(key, kOff) : make_uint4(0, 0, 0, 0);
+                const uint4 kVec = valid ? address.LoadVector8<true>(key, kOff) : make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4 *>(&shKV[r][SwizzleCol8(r, kvCol8) << 3]) = kVec;
             } else {
                 const half *kPtr = valid ? (static_cast<const half *>(key) + kOff)
@@ -945,7 +941,7 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                 const int r = s * 4 + kvRowOff;
                 bool valid;
                 const uint64_t vOff = lookupValue(s, valid);
-                const uint4 vVec = valid ? LoadKv8<true>(value, vOff) : make_uint4(0, 0, 0, 0);
+                const uint4 vVec = valid ? address.LoadVector8<true>(value, vOff) : make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4 *>(&shKV[r][SwizzleCol8(r, kvCol8) << 3]) = vVec;
             }
             __syncthreads();

@@ -5871,9 +5871,10 @@ namespace fastllm {
         Data &value = *datas.find("value")->second;
         Data &indices = *datas.find("indices")->second;
         const int group = intParams.find("group")->second;
+        const bool packedKV = key.dataType == FP8_E4M3 || key.dataType == FP4_E2M1;
         return (query.dataType == DataType::FLOAT32 ||
-                query.dataType == DataType::FLOAT16 || (key.dataType == FP8_E4M3 && query.dataType == BFLOAT16)) &&
-               (key.dataType == query.dataType || key.dataType == FP8_E4M3) &&
+                query.dataType == DataType::FLOAT16 || (packedKV && query.dataType == BFLOAT16)) &&
+               (key.dataType == query.dataType || packedKV) &&
                value.dataType == key.dataType &&
                indices.dataType == DataType::INT32 &&
                query.dims.size() == 3 && key.dims.size() == 3 &&
@@ -5899,7 +5900,7 @@ namespace fastllm {
         if (sequence == 1 && FastllmCudaQwen4SparseDecode(query, key, value, indices, output, group, scale)) {
             return;
         }
-        if (sequence > 1 || key.dataType == FP8_E4M3) {
+        if (sequence > 1 || key.dataType == FP8_E4M3 || key.dataType == FP4_E2M1) {
             if (key.dataType == query.dataType && !key.isPagedKVCache && !value.isPagedKVCache && !key.kvMemCache &&
                 FastllmCudaTryTritonQwen4SparseAttention(
                     query, key, value, indices,
@@ -7103,15 +7104,17 @@ namespace fastllm {
         end = std::max(0, std::min(input.dims[axis], end));
 
         int outer = input.Count(0) / input.Count(axis);
-        int inputStride = input.Count(axis);
-        int outputStride = output.Count(axis);
-        int channels = input.dims[axis];
-        int inner = input.strides[axis];
-        int unitSize = input.unitSize;
-
-        FastllmCudaMemcpy2DDeviceToDevice((uint8_t*)output.cudaData, outputStride * unitSize,
-                                          (uint8_t*)input.cudaData + start * inner * unitSize, inputStride * unitSize,
-                                          (end - start) * inner * unitSize, outer);
+        // FP4 snapshots copy whole rows so their block scales travel with the values.
+        if (input.dataType == FP4_E2M1)
+            AssertInFastLLM(axis < dimsLen - 1, "FP4 KV split requires complete rows.");
+        auto strideBytes = [&](uint64_t elements) -> size_t {
+            return input.dataType == FP4_E2M1 ? GetDataBytes(FP4_E2M1, 1, elements)
+                                              : elements * input.unitSize;
+        };
+        const size_t innerBytes = strideBytes(input.strides[axis]);
+        FastllmCudaMemcpy2DDeviceToDevice(output.cudaData, strideBytes(output.Count(axis)),
+            static_cast<const uint8_t *>(input.cudaData) + start * innerBytes,
+            strideBytes(input.Count(axis)), (end - start) * innerBytes, outer);
     }
 
     void CudaSplitOp::Run(const std::string &opType, const fastllm::DataDict &datas,

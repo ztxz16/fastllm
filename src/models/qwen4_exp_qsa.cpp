@@ -1457,10 +1457,12 @@ namespace fastllm {
         }
         // Reserve using the final head-major shape before preparing Q/K/V.
         // This lets the fused path write K/V directly into the existing cache.
-        const bool fp8KV = kvCacheDataType == FP8_E4M3;
-        AssertInFastLLM(!fp8KV || (!GetKVCacheInCPU() && key.dataDevice == CUDA),
-                        "Qwen4 FP8 KV requires CUDA attention.");
-        Data keyCacheDesc(fp8KV ? FP8_E4M3 : key.dataType);
+        const bool quantizedKV = kvCacheDataType == FP8_E4M3 || kvCacheDataType == FP4_E2M1;
+        AssertInFastLLM(!quantizedKV || (!GetKVCacheInCPU() && key.dataDevice == CUDA),
+                        "Qwen4 quantized KV requires CUDA attention.");
+        AssertInFastLLM(kvCacheDataType != FP4_E2M1 || head_dim == 128 || head_dim == 256,
+                        "Qwen4 FP4 KV requires head_dim 128 or 256.");
+        Data keyCacheDesc(quantizedKV ? kvCacheDataType : key.dataType);
         keyCacheDesc.Resize({batch * key.dims.back() / this->head_dim,
                              sequence, this->head_dim});
         keyCacheDesc.dataDevice = key.dataDevice;
@@ -1560,7 +1562,7 @@ namespace fastllm {
             Qwen4ResizeKVCache(pastKey, previousLength + sequence);
             Qwen4ResizeKVCache(pastValue, previousLength + sequence);
         } else {
-            AssertInFastLLM(!fp8KV && !Qwen4IsPagedKV(pastKey) && !pastKey.kvMemCache, "Qwen4 KV append failed.\n");
+            AssertInFastLLM(!quantizedKV && !Qwen4IsPagedKV(pastKey) && !pastKey.kvMemCache, "Qwen4 KV append failed.\n");
             CatDirect(pastKey, key, 1);
             CatDirect(pastValue, value, 1);
         }
@@ -1620,7 +1622,7 @@ namespace fastllm {
                                      qsaIndices, attentionGroup,
                                      attentionScale, context);
             }
-        } else if (Qwen4IsPagedKV(pastKey) || pastKey.kvMemCache || fp8KV) {
+        } else if (Qwen4IsPagedKV(pastKey) || pastKey.kvMemCache || quantizedKV) {
             if (Qwen4IsPagedKV(pastKey) && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
                 pastKey.pageIndex == pastValue.pageIndex && query.dataType == FLOAT16) {
                 Data qs, ps, pages, last;

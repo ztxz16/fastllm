@@ -172,6 +172,9 @@ __global__ void Prepare(Batch batch, Geometry g, QsaInvFreq freqs, const half *q
         if (dst) {
             dst[pair] = outA;
             dst[pair + halfRot] = outB;
+        } else if (r.address.fp4Blocks) {
+            values[pair] = __half2float(outA);
+            values[pair + halfRot] = __half2float(outB);
         } else {
             const int cachePos = r.meta[0] + token;
             r.address.Store(false, r.key, h, cachePos, r.keyStride, pair, outA);
@@ -181,11 +184,19 @@ __global__ void Prepare(Batch batch, Geometry g, QsaInvFreq freqs, const half *q
     for (int d = g.rotary + tid; d < dim; d += 64) {
         const half outV = __float2half_rn(values[d]);
         if (dst) dst[d] = outV;
-        else r.address.Store(false, r.key, h, r.meta[0] + token, r.keyStride, d, outV);
+        else if (!r.address.fp4Blocks) r.address.Store(false, r.key, h, r.meta[0] + token, r.keyStride, d, outV);
     }
     if (!dst) {
         const half *vSrc = value + (uint64_t(row) * g.keyHeads + h) * dim;
         const int cachePos = r.meta[0] + token;
+        if (r.address.fp4Blocks) {
+            __syncthreads();
+            for (int col = 16 * tid; col < dim; col += 16 * blockDim.x) {
+                r.address.StoreBlock(false, r.key, h, cachePos, r.keyStride, col, values + col);
+                r.address.StoreBlock(true, r.value, h, cachePos, r.valueStride, col, vSrc + col);
+            }
+            return;
+        }
         for (int d = tid; d < dim; d += 64)
             r.address.Store(true, r.value, h, cachePos, r.valueStride, d, vSrc[d]);
     }
@@ -247,7 +258,22 @@ __global__ __launch_bounds__(128) void Prepare256Fast(
     } else {
         const int cachePos = r.meta[0] + token;
         const half2 v2 = reinterpret_cast<const half2 *>(value + (uint64_t(row) * g.keyHeads + h) * 256)[tid];
-        if (!r.address.fp8 && !r.address.residentSlots) {
+        if (r.address.fp4Blocks) {
+            if (tid < halfRot) {
+                const float angle = QsaRopeAngle(float(int(r.positions[token])), tid, g.rotary, g.theta, freqs);
+                float si, co;
+                sincosf(angle, &si, &co);
+                const float a = values[tid], b = values[tid + halfRot];
+                values[tid] = a * co - b * si;
+                values[tid + halfRot] = a * si + b * co;
+            }
+            __syncthreads();
+            const half2 k2 = __floats2half2_rn(values[2 * tid], values[2 * tid + 1]);
+            r.address.StoreFp4Vector<2>(r.key, r.address.Offset(false, h, cachePos, r.keyStride) + tid * 2,
+                                       reinterpret_cast<const half *>(&k2));
+            r.address.StoreFp4Vector<2>(r.value, r.address.Offset(true, h, cachePos, r.valueStride) + tid * 2,
+                                       reinterpret_cast<const half *>(&v2));
+        } else if (!r.address.fp8 && !r.address.residentSlots) {
             half *kDst = r.key + r.address.Offset(false, h, cachePos, r.keyStride);
             half *vDst = r.value + r.address.Offset(true, h, cachePos, r.valueStride);
             if (tid < halfRot) {
@@ -1610,7 +1636,7 @@ __device__ __forceinline__ void WriteEmptyPartials(float *partials, int heads) {
 // Strata chunked attention, generalized to independent cache strides, ragged
 // rows and head groups. Each KV tile is reused across query heads. The merge
 // also applies the existing FastLLM FP16 output/sigmoid rounding boundaries.
-template<int D, int H, int Chunk, class Batch, bool UseFp8Lookup>
+template<int D, int H, int Chunk, class Batch, bool UseFp8Lookup, bool Fp4 = false>
 __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry g,
         const half *query, const int32_t *indices, float *partials, int firstRow) {
     const int row = firstRow + blockIdx.y;
@@ -1656,8 +1682,27 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
         }
     }
     __syncthreads();
+    // Resolve scale and value planes once per selected row, including non-contiguous physical pages.
+    __shared__ Qwen4CacheAddress::PackedRow kRows[Fp4 ? Chunk : 1], vRows[Fp4 ? Chunk : 1];
+    if constexpr (Fp4) {
+        if (tid < Chunk && ids[tid] >= 0) {
+            kRows[tid] = r.address.Fp4Row(r.key, keyOffsets[tid]);
+            vRows[tid] = r.address.Fp4Row(r.value, valueOffsets[tid]);
+        }
+        __syncthreads();
+    }
     for (int c = warp; c < Chunk; c += 8) {
         float k[D / 32];
+        if constexpr (Fp4) {
+            if (ids[c] >= 0) {
+                const auto at = kRows[c];
+                FastllmReadFP4KVVector<D/32>(at.data + lane * (D / 64),
+                    at.scales + lane * (D / 32) / 16, k, fp8ToFloat);
+            } else {
+#pragma unroll
+                for (float &v : k) v = 0;
+            }
+        } else
 #pragma unroll
         for (int i = 0; i < D / 32; ++i)
             k[i] = ids[c] < 0 ? 0 : loadKV(r.key, keyOffsets[c] + lane * (D / 32) + i);
@@ -1693,7 +1738,12 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
         float acc[H] = {};
         for (int c = 0; c < Chunk; ++c) {
             if (ids[c] < 0) continue;
-            const float v = loadKV(r.value, valueOffsets[c] + tid);
+            float v;
+            if constexpr (Fp4) {
+                const auto at = vRows[c];
+                v = FastllmFP4KVDecode(__ldg(at.data + tid / 2) >> (4 * (tid & 1))) *
+                    fp8ToFloat[__ldg(at.scales + tid / 16)];
+            } else v = loadKV(r.value, valueOffsets[c] + tid);
 #pragma unroll
             for (int h = 0; h < H; ++h) acc[h] = fmaf(probabilities[h][c], v, acc[h]);
         }
@@ -1929,9 +1979,9 @@ struct AttentionCase {
     int totalRows;
     bool allowTC;
     const std::vector<IndirectRequests> *indirectPacks = nullptr;
-    bool fp8 = false;
+    fastllm::DataType kvType = fastllm::FLOAT16;
 };
-enum class SimtKernel { Chunked, Reference, Fp8Lookup };
+enum class SimtKernel { Chunked, Reference, Fp8Lookup, Fp4Lookup };
 
 template<int D, int H, int Chunk, SimtKernel kernel = SimtKernel::Chunked>
 void LaunchAttention(const AttentionCase &c) {
@@ -1946,7 +1996,8 @@ void LaunchAttention(const AttentionCase &c) {
                 Attention<D,H,Chunk,PackT><<<grid,256,0,cudaStreamPerThread>>>(
                     pack,c.g,c.query,c.indices,c.scratch,first);
             } else {
-                AttentionReference<D,H,Chunk,PackT,kernel == SimtKernel::Fp8Lookup><<<grid,256,0,cudaStreamPerThread>>>(
+                AttentionReference<D,H,Chunk,PackT,kernel == SimtKernel::Fp8Lookup || kernel == SimtKernel::Fp4Lookup,
+                                   kernel == SimtKernel::Fp4Lookup><<<grid,256,0,cudaStreamPerThread>>>(
                     pack,c.g,c.query,c.indices,c.scratch,first);
             }
             MergeGate<D,Chunk><<<dim3(c.g.heads,count),D,0,cudaStreamPerThread>>>(
@@ -1975,7 +2026,8 @@ void LaunchAttentionTC(const AttentionCase &c) {
                     <<<dim3(splits, count, c.g.keyHeads * tiles), 128, 0, cudaStreamPerThread>>>(
                         pack, c.g, c.query, c.indices, partialO, partialML, first);
             };
-            if (c.fp8) attend(std::true_type{});
+            if (c.kvType == fastllm::FP4_E2M1) attend(std::integral_constant<int, 2>{});
+            else if (c.kvType == fastllm::FP8_E4M3) attend(std::true_type{});
             else attend(std::false_type{});
             bool launchedMerge = false;
             if (splits <= 128 && (uintptr_t(partialO) & 15) == 0) {
@@ -2017,7 +2069,11 @@ void LaunchAttentionTC(const AttentionCase &c) {
 bool RunAttention(void *opaque, int impl) {
     const auto &c = *static_cast<AttentionCase*>(opaque);
     const int groups = c.g.heads / c.g.keyHeads;
-    if (impl == 2 && c.fp8 && c.g.dim == 256 && groups == 8 && FastllmCudaRuntimeArch() == 75) {
+    if (impl == 2 && c.kvType == fastllm::FP4_E2M1 && c.g.dim == 256 && groups <= 8) {
+        LaunchAttention<256, 8, 64, SimtKernel::Fp4Lookup>(c);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
+    if (impl == 2 && c.kvType == fastllm::FP8_E4M3 && c.g.dim == 256 && groups == 8 && FastllmCudaRuntimeArch() == 75) {
         LaunchAttention<256, 8, 64, SimtKernel::Fp8Lookup>(c);
         return cudaPeekAtLastError() == cudaSuccess;
     }
@@ -2026,8 +2082,12 @@ bool RunAttention(void *opaque, int impl) {
         auto launchChunk = [&](auto dTag, auto hTag) {
             constexpr int D = decltype(dTag)::value;
             constexpr int H = decltype(hTag)::value;
-            if constexpr (H == 8) LaunchAttentionTC<D, H, 128>(c);
-            else LaunchAttentionTC<D, H, 64>(c);
+            // Packed FP4 expands in registers. Shorter splits provide more independent
+            // CTAs to hide the scale and code loads at decode and verification sizes.
+            if constexpr (H == 8) {
+                if (c.kvType == fastllm::FP4_E2M1) LaunchAttentionTC<D, H, 64>(c);
+                else LaunchAttentionTC<D, H, 128>(c);
+            } else LaunchAttentionTC<D, H, 64>(c);
         };
         if (c.g.dim == 256) {
             if (groups <= 8 || (groups % 8 == 0 && groups != 16))
@@ -2097,7 +2157,7 @@ template<class OnDevice>
 static bool Qwen4ValidBatchKV(const FastllmCudaQwen4QSARequest &request, fastllm::DataType type,
                               int heads, int dim, const OnDevice &onDevice, std::set<const void *> &owners) {
     using namespace fastllm;
-    if (type != FLOAT16 && type != FP8_E4M3) return false;
+    if (type != FLOAT16 && !Qwen4IsQuantizedKV(type)) return false;
     for (const Data *kv : {request.key, request.value}) {
         if (!onDevice(*kv, type) || Qwen4GetKvMem(*kv) || kv->dims.size() != 3 ||
             kv->dims[0] != heads || kv->dims[1] < 0 || kv->dims[2] != dim ||
@@ -2326,14 +2386,14 @@ bool FastllmCudaQwen4QSABatchGraph(
     if (queryGate.Count(0) != uint64_t(rows)*heads*headDim*2 ||
         key.Count(0) != uint64_t(rows)*keyHeads*headDim || value.Count(0) != key.Count(0) ||
         indexProjection.Count(0) != uint64_t(rows)*(indexHeads+1)*indexDim) return false;
-    const bool pagedDecode = std::all_of(requests.begin(),requests.end(),[ratio](const auto &r) {
+    const bool pagedDecode = requests.front().key->dataType != FP4_E2M1 && std::all_of(requests.begin(),requests.end(),[ratio](const auto &r) {
         return r.rows == 1 && r.meta->Count(0) == FastllmQwen4PagedDecodeMeta::words &&
             r.key->isPagedKVCache && r.key->pageLen % ratio == 0 && r.key->pageIndex == r.value->pageIndex;
     }) && FastllmCudaFlashInferSupported();
     if (pagedBatchMeta && (!onDevice(*pagedBatchMeta, INT32) || !dense(*pagedBatchMeta) ||
         pagedBatchMeta->Count(0) < uint64_t(rows) * FastllmQwen4PagedDecodeMeta::batchStride)) return false;
     const int width = budget + ratio - 1;
-    const bool fp8KV = requests.front().key->dataType == FP8_E4M3;
+    const auto kvType = requests.front().key->dataType;
     const bool allowTC = !pagedDecode && SupportsSparseDecodeMma(headDim, width) &&
         (reinterpret_cast<uintptr_t>(queryGate.cudaData) % 16 == 0) &&
         std::all_of(requests.begin(), requests.end(), [](const auto &r) {
@@ -2397,9 +2457,9 @@ bool FastllmCudaQwen4QSABatchGraph(
     // Only stateless attention is benchmarked: mutable KV/tails above execute
     // once, while every candidate reads the same frozen state and selection.
     AttentionCase operation{&packs,g,(const half*)query.cudaData,(const half*)queryGate.cudaData,
-        (const int32_t*)indices.cudaData,(float*)scratch.cudaData,(half*)output.cudaData,rows,allowTC,nullptr,fp8KV};
-    int selected = allowTC ? 3 : (fp8KV ? 2 : 0);
-    if (!fp8KV && kernels::Enabled()) {
+        (const int32_t*)indices.cudaData,(float*)scratch.cudaData,(half*)output.cudaData,rows,allowTC,nullptr,kvType};
+    int selected = allowTC ? 3 : (Qwen4IsQuantizedKV(kvType) ? 2 : 0);
+    if (kvType == FLOAT16 && kernels::Enabled()) {
         kernels::Signature signature{{15,FastllmCudaRuntimeArch(),device,rows,heads,keyHeads,headDim,width,
             int64_t(requests.size()),cacheLayouts | (allowTC ? 4 : 0),maxPageLength,maxRequestRows}};
         kernels::CudaOutputsCase trial{{&operation,RunAttention,[](void *ctx,int impl) {
@@ -2497,6 +2557,7 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
     }
     // Graph replay embeds the MMA storage specialization as well as the page layout.
     if (requests.front().key->dataType == FP8_E4M3) cacheLayouts |= 8;
+    if (requests.front().key->dataType == FP4_E2M1) cacheLayouts |= 16;
     // A replacement request can change the alignment required by the captured SM75 decode kernel.
     constexpr int alignedDecodeLayout = 1 << 2;
     if (rows == int(requests.size()) && FastllmCudaRuntimeArch() == 75 && AlignedFp16QsaDecodeRequests(requests))
@@ -2547,7 +2608,7 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
             indexProjection.Count(0) != uint64_t(rows) * (indexHeads + 1) * indexDim) return false;
     }
     const int width = budget + ratio - 1;
-    const bool fp8KV = requests.front().key->dataType == FP8_E4M3;
+    const auto kvType = requests.front().key->dataType;
     const bool kvSupportsTC = SupportsSparseDecodeMma(headDim, width) &&
         std::all_of(requests.begin(), requests.end(), [](const auto &r) {
             return (reinterpret_cast<uintptr_t>(Qwen4CachePayload(*r.key)) % 16 == 0) &&
@@ -2577,8 +2638,8 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
 
     AttentionCase operation{nullptr, g, (const half*)query.cudaData, (const half*)queryGate.cudaData,
         (const int32_t*)indices.cudaData, (float*)scratch.cudaData, (half*)output.cudaData,
-        rows, allowTC, &indirectPacks, fp8KV};
-    const int selected = allowTC ? 3 : (fp8KV ? 2 : 0);
+        rows, allowTC, &indirectPacks, kvType};
+    const int selected = allowTC ? 3 : (Qwen4IsQuantizedKV(kvType) ? 2 : 0);
     AssertInFastLLM(RunAttention(&operation, selected) && cudaGetLastError() == cudaSuccess,
         "Qwen indirect QSA graph launch failed");
     DeviceSync();

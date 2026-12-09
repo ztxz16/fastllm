@@ -2,6 +2,7 @@
 #define FASTLLM_FP4_KV_CUH
 
 #include "fastllm-attention-dtype.cuh"
+#include "devices/cuda/fastllm-fp4-unpack.cuh"
 #include <cstdint>
 #include <type_traits>
 
@@ -23,6 +24,13 @@ __device__ __forceinline__ float FastllmFP4KVDecode(uint8_t code) {
     const float value = magnitude < 2 ? magnitude * 0.5f :
         __int_as_float(((126 + (magnitude >> 1)) << 23) | ((magnitude & 1) << 22));
     return code & 8 ? -value : value;
+}
+
+__device__ __forceinline__ uint4 FastllmReadFP4KVHalf8(const uint8_t *packed, const uint8_t *sf) {
+    __nv_fp8_e4m3 scale;
+    scale.__x = __ldg(sf);
+    return fastllm_fp4::ExpandWord(__ldg(reinterpret_cast<const unsigned *>(packed)),
+                                  __half2half2(static_cast<half>(scale)));
 }
 
 // One aligned load for 4/8 consecutive values, sharing their block16 scale.
