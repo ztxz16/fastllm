@@ -1076,12 +1076,24 @@ __device__ __forceinline__ void BuildGroupedMoeRows(
 }
 
 #ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
-__global__ void BuildTmaRoutePlan(const int *indices, int *plan, int routes, int experts) {
+template<int Threads>
+__global__ void BuildTmaRoutePlan(const int *indices, int *plan, int routes, int experts,
+                                  const float4 *input, half2 *converted, size_t vectors) {
     constexpr int chunk = fastllm::cuda::nvfp4_tma_moe::RouteChunk;
+    const int planBlocks = 1 + (routes - 1) / chunk;
+    if (blockIdx.x >= planBlocks) {
+        const size_t i = size_t(blockIdx.x - planBlocks) * Threads + threadIdx.x;
+        if (i < vectors) {
+            const float4 x = input[i];
+            converted[2 * i] = __halves2half2(__float2half_rz(x.x), __float2half_rz(x.y));
+            converted[2 * i + 1] = __halves2half2(__float2half_rz(x.z), __float2half_rz(x.w));
+        }
+        return;
+    }
     const int first = blockIdx.x * chunk, count = min(chunk, routes - first);
     int *tile = plan + size_t(blockIdx.x) * fastllm::cuda::nvfp4_tma_moe::RouteChunkStride;
-    BuildGroupedMoeRows<chunk, true>(indices + first, tile, tile + 8 * count, nullptr, tile + 9 * count,
-                               count, experts, 0, 1);
+    BuildGroupedMoeRows<Threads, true>(indices + first, tile, tile + 8 * count, nullptr, tile + 9 * count,
+                                      count, experts, 0, 1);
 }
 #endif
 
@@ -5118,8 +5130,7 @@ static bool RunTmaNvfp4Moe(const Nvfp4E4M3MarlinLayerCache &cache, const fastllm
         if (inPlace) return false;
     }
 
-    // The gate consumes the original activation directly. Only its routed FP16
-    // results and the optional route plan share this workspace.
+    // The activation workspace holds routed FP16 rows followed by their plan.
     const bool grouped = batch > 1 && !skipAbsent && !customActivation;
     const size_t middleElements = routeCount * cache.intermediate;
     const size_t capacity = middleElements + (grouped ? 2 * tma::RoutePlanInts(routes) : 0);
@@ -5141,14 +5152,25 @@ static bool RunTmaNvfp4Moe(const Nvfp4E4M3MarlinLayerCache &cache, const fastllm
     if (!gateOutput.cudaData || !activation.cudaData) FailNvfp4E4M3MarlinAfterRepack("workspace allocation", &cache);
 
     int *plan = nullptr;
+    const bool direct = floatInput && batch <= kNvfp4DirectDecodeMaxBatch && !skipAbsent && !customActivation;
+    const bool convertInput = grouped && floatInput && !direct && routes <= tma::RouteChunk;
     if (grouped) {
         plan = reinterpret_cast<int *>(static_cast<half *>(activation.cudaData) + middleElements);
-        BuildTmaRoutePlan<<<1 + (routes - 1) / tma::RouteChunk, tma::RouteChunk, 0, stream>>>(
-            indices, plan, routes, cache.experts);
+        // Convert small verification batches once while packing routes. The down projection
+        // can reuse the same storage after the gate has consumed the FP16 input.
+        const size_t vectors = convertInput ? size_t(batch) * cache.hidden / 4 : 0;
+        auto pack = [&](auto threadsTag) {
+            constexpr int threads = decltype(threadsTag)::value;
+            const int blocks = 1 + (routes - 1) / tma::RouteChunk + (vectors + threads - 1) / threads;
+            BuildTmaRoutePlan<threads><<<blocks, threads, 0, stream>>>(indices, plan, routes, cache.experts,
+                static_cast<const float4 *>(input.cudaData), static_cast<half2 *>(gateOutput.cudaData), vectors);
+        };
+        if (routes <= 64) pack(std::integral_constant<int, 64>{});
+        else pack(std::integral_constant<int, tma::RouteChunk>{});
     }
     // Match the existing FP32 decode path's activation rounding and FP32 down partials.
-    const bool direct = floatInput && batch <= kNvfp4DirectDecodeMaxBatch && !skipAbsent && !customActivation;
-    tma::GateW4A16(weights, input.cudaData, floatInput, direct, indices, routes, topk, swigluLimit,
+    const void *gateInput = convertInput ? gateOutput.cudaData : input.cudaData;
+    tma::GateW4A16(weights, gateInput, floatInput && !convertInput, direct, indices, routes, topk, swigluLimit,
                    customActivation ? gateOutput.cudaData : activation.cudaData, !customActivation, plan, stream);
     if (customActivation) {
         fastllm::Data gateRows(fastllm::FLOAT16, {routes, 2 * cache.intermediate}, fastllm::CUDA, gateOutput.cudaData);

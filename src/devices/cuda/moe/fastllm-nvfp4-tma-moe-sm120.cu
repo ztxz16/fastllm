@@ -1049,6 +1049,15 @@ bool Supported(int device) {
     return ok;
 }
 
+// Each routed weight pair is streamed once per tile. Prefer keeping the
+// activation rows and block scales in L1 across adjacent output tiles.
+__device__ __forceinline__ uint2 LoadRoutedWeight(const uint2 *p) {
+    uint2 value;
+    asm("ld.global.L1::evict_first.L2::64B.v2.u32 {%0,%1}, [%2];"
+        : "=r"(value.x), "=r"(value.y) : "l"(p));
+    return value;
+}
+
 // The native TMA pack is row-major E2M1 plus tiled UE4M3 scales. The
 // same FP16 MMA used by compact Linear can consume it without repacking.
 template<bool Gate, bool FloatInput, bool Grouped, int KWarps>
@@ -1084,7 +1093,10 @@ __global__ void RoutedW4A16Kernel(const uint8_t *codes, const uint8_t *scales,
         const auto *s = scales + size_t(expert) * columns * groups;
         for (int tile = warp; tile < width / 64; tile += KWarps) {
             const int group = 4 * tile + part;
-            const uint2 a = w[size_t(col) * groups + group], b = w[size_t(paired) * groups + group];
+            const uint2 *aPtr = w + size_t(col) * groups + group;
+            const uint2 *bPtr = w + size_t(paired) * groups + group;
+            const uint2 a = Grouped ? LoadRoutedWeight(aPtr) : *aPtr;
+            const uint2 b = Grouped ? LoadRoutedWeight(bPtr) : *bPtr;
             const half2 sa = fastllm_compact_gemv::BlockScale(s[fastllm_native_layout::ScaleIndex(col, group, groups)]);
             const half2 sb = fastllm_compact_gemv::BlockScale(s[fastllm_native_layout::ScaleIndex(paired, group, groups)]);
             const size_t offset = size_t(row) * width + group * 16;
