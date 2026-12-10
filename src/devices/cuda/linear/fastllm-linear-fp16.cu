@@ -6953,7 +6953,7 @@ static void LaunchVocabGemv8(const float *input, const half *weight, float *outp
     }
 }
 
-bool fastllm::qwen4::TryDFlashVerifyHead(const Data &input, Data &weight, Data &output) {
+bool fastllm::qwen4::TryVerifyHead(const Data &input, Data &weight, Data &output) {
     if (weight.dataType == FP8_E4M3) return TryBlockFp8Projection(input, weight, output);
     const auto &devices = input.dataDeviceIds;
     if (input.dataType != FLOAT32 || weight.dataType != FLOAT16 || devices.size() != 1 ||
@@ -6973,7 +6973,7 @@ bool fastllm::qwen4::TryDFlashVerifyHead(const Data &input, Data &weight, Data &
     auto *y = static_cast<float *>(output.cudaData);
     void *workspace = nullptr;
     if (FastllmCudaTryMalloc(&workspace, elements * sizeof(half)) == FASTLLM_CUDA_TRY_MALLOC_ERROR) {
-        ErrorInFastLLM("Qwen4 DFlash verifier could not prepare its projection workspace.");
+        ErrorInFastLLM("Qwen4 verifier could not prepare its projection workspace.");
     }
     if (!workspace) {
         // Keep FP32 inputs and results when the pool cannot fit the conversion.
@@ -6993,7 +6993,7 @@ bool fastllm::qwen4::TryDFlashVerifyHead(const Data &input, Data &weight, Data &
                                &alpha, w, CUDA_R_16F, width, packed, CUDA_R_16F, width,
                                &beta, y, CUDA_R_32F, vocab, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     FastllmCudaFree(packed);
-    AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS, "Qwen4 DFlash verifier output projection failed.");
+    AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS, "Qwen4 verifier output projection failed.");
     return true;
 }
 #endif

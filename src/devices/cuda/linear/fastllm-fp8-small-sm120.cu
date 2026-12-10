@@ -564,7 +564,11 @@ void Sm120Fp8Block128GdnFusedConvSeqKernel(
 bool TryFastllmCudaSm120SmallFp8Linear(const Data &input, Data &weight, const Data &bias,
                                        Data &output, int n, int m, int k) {
     if (FastllmCudaRuntimeArch() != 120) return false;
-    if (n <= 0 || n > 64 || m < 256 || (m % 128) != 0 || k <= 0 || k > 32768) return false;
+    if (n <= 0 || m < 256 || (m % 128) != 0 || k <= 0 || k > 32768) return false;
+    // Sub-block output widths cannot use the blockwise CUTLASS GEMM. During
+    // capture, tile additional rows here instead of staging weights for cuBLAS.
+    if (n > 64 && (input.dataType != FLOAT16 || k < 16 || k >= 128 ||
+                   (n - 1) / 16 >= 65535 || !FastllmCudaGraphIsCapturingFast())) return false;
     if (k != 1 && (k < 16 || (k % 16) != 0)) return false;
     if ((input.dataType != DataType::FLOAT16 && input.dataType != DataType::FLOAT32) ||
         output.dataType != input.dataType) {

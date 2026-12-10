@@ -12112,8 +12112,7 @@ namespace fastllm {
     void Qwen4ExpModel::ProjectTargetLogits(Data &hidden, Data &logits, bool verifying) {
         Data &head = weight["lm_head.weight"];
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (verifying && (dflash || (threadTpOwner && threadTpOwner->hasDFlash)) &&
-            qwen4::TryDFlashVerifyHead(hidden, head, logits)) return;
+        if (verifying && qwen4::TryVerifyHead(hidden, head, logits)) return;
 #endif
         Linear(hidden, head, Data(), logits);
     }
@@ -12236,7 +12235,9 @@ namespace fastllm {
             ToDataType(logits, DataType::FLOAT32);
         }
         if (f.batchSampledToken) return {*f.batchSampledToken};
-        if (f.verificationPrecomputed && allVerificationTokens != nullptr && !allVerificationTokens->empty()) {
+        if (f.verificationPrecomputed) {
+            AssertInFastLLM(allVerificationTokens && !allVerificationTokens->empty(),
+                            "Qwen4 batch verification produced no tokens.");
             return {allVerificationTokens->front()};
         }
         int tpToken;
@@ -12247,10 +12248,7 @@ namespace fastllm {
             if (asynchronousVerification) finishExperts();
             return {tpToken};
         }
-        if (f.verificationPrecomputed) {
-            // EOS masking and DFlash verification were already executed in batch.
-        } else if (allVerificationTokens != nullptr &&
-            generationConfig.output_token_least > 0) {
+        if (allVerificationTokens != nullptr && generationConfig.output_token_least > 0) {
 #ifdef USE_CUDA
             const int rows = inputIds.dims[1];
             std::vector<int> resetLengths(rows, 0);
@@ -12339,10 +12337,8 @@ namespace fastllm {
                 if (dflash && proposal.dflashSession) {
                     if (verificationCapture) PrepareTargetCommitPlan(pastKeyValues, *verificationCapture);
                     finishExperts();
-                    if (!f.verificationPrecomputed) {
-                        dflash->Verify(*proposal.dflashSession, logits, *hostInputTokens, generationConfig,
-                                       *allVerificationTokens, *verificationAccepted);
-                    }
+                    dflash->Verify(*proposal.dflashSession, logits, *hostInputTokens, generationConfig,
+                                   *allVerificationTokens, *verificationAccepted);
                 } else {
                     VerifyNativeMtpLogits({&f}, logits, [&] {
                         if (verificationCapture) PrepareTargetCommitPlan(pastKeyValues, *verificationCapture);

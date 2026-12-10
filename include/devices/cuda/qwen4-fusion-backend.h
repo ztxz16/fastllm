@@ -40,7 +40,7 @@ int HyperProjectTcMaxN();
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows,
                                bool independent = true);
 #if !defined(USE_ROCM)
-bool TryDFlashVerifyHead(const Data &input, Data &weight, Data &output);
+bool TryVerifyHead(const Data &input, Data &weight, Data &output);
 bool TryBlockFp8Projection(const Data &input, Data &weight, Data &output);
 bool TryTopExperts(const Data &input, const Data &weight, int top, bool normalize,
                    float scale, Data &index, Data &score);

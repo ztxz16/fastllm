@@ -1851,7 +1851,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     }
 #endif
 #ifdef USE_CUDA
-    if (!threadTpOwner && dflash && graph && frames.size() > 1 &&
+    if (!threadTpOwner && graph && frames.size() > 1 &&
         logits.dataDevice == CUDA && logits.dataType == FLOAT32 && !logits.multiDeviceData &&
         logits.cudaData != nullptr && !logits.dims.empty() && logits.dims.back() > 0 &&
         !Qwen4TensorDumpDirectory()) {
@@ -1869,7 +1869,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 cfg.output_logits ||
                 cfg.repeat_penalty != 1.0f || cfg.tool_call_token_mask ||
                 !cfg.tool_call_allowed_token_ids.empty() ||
-                !f.requestState || !f.requestState->mtpState || !f.requestState->mtpState->dflashSession) {
+                !f.requestState || !f.requestState->mtpState ||
+                (dflash && !f.requestState->mtpState->dflashSession)) {
                 canBatchVerify = false;
             }
         }
@@ -1898,23 +1899,36 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                             "Qwen4 batch EOS masking failed.");
                     }
                 }
-                if (f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
-                if (f.samplingSubmitted) { f.samplingSubmitted(); f.samplingSubmitted = {}; }
             }
-            std::vector<const QwenDFlashSession*> vSessions(frames.size());
-            std::vector<const std::vector<int>*> vInputs(frames.size());
-            std::vector<const GenerationConfig*> vConfigs(frames.size());
-            std::vector<std::vector<int>*> vOuts(frames.size());
-            std::vector<std::vector<unsigned char>*> vAccs(frames.size());
-            for (size_t i = 0; i < frames.size(); ++i) {
-                auto &f = *frames[i]->work;
-                vSessions[i] = f.requestState->mtpState->dflashSession.get();
-                vInputs[i] = f.hostInputTokens;
-                vConfigs[i] = &f.generationConfig;
-                vOuts[i] = f.allVerificationTokens;
-                vAccs[i] = f.verificationAccepted;
+            auto prepareCommit = [&] {
+                for (auto *frame : frames) {
+                    auto &f = *frame->work;
+                    if (f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
+                    if (f.samplingSubmitted) { f.samplingSubmitted(); f.samplingSubmitted = {}; }
+                }
+            };
+            if (dflash) {
+                prepareCommit();
+                std::vector<const QwenDFlashSession*> vSessions(frames.size());
+                std::vector<const std::vector<int>*> vInputs(frames.size());
+                std::vector<const GenerationConfig*> vConfigs(frames.size());
+                std::vector<std::vector<int>*> vOuts(frames.size());
+                std::vector<std::vector<unsigned char>*> vAccs(frames.size());
+                for (size_t i = 0; i < frames.size(); ++i) {
+                    auto &f = *frames[i]->work;
+                    vSessions[i] = f.requestState->mtpState->dflashSession.get();
+                    vInputs[i] = f.hostInputTokens;
+                    vConfigs[i] = &f.generationConfig;
+                    vOuts[i] = f.allVerificationTokens;
+                    vAccs[i] = f.verificationAccepted;
+                }
+                dflash->VerifyBatch(vSessions, logits, vInputs, vConfigs, vOuts, vAccs);
+            } else {
+                std::vector<ForwardWorkspace*> lanes;
+                lanes.reserve(frames.size());
+                for (auto *frame : frames) lanes.push_back(frame->work.get());
+                VerifyNativeMtpLogits(lanes, logits, prepareCommit);
             }
-            dflash->VerifyBatch(vSessions, logits, vInputs, vConfigs, vOuts, vAccs);
             for (auto *frame : frames) frame->work->verificationPrecomputed = true;
         }
     }
