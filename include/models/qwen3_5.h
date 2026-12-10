@@ -646,6 +646,7 @@ namespace fastllm {
         void PrepareDFlashTp2DraftHeads(
                 const std::vector<int> &devices,
                 const std::vector<Data*> &lmHeadShards);
+        int DFlashTp2HeadRows(int device) const;
         void LaunchDFlashTp2PeerDraftHead(int peerDevice, int rows);
         void RunDFlashTp2HostDraftHead(
                 int device, Data &slotHidden, int rows, bool inGraph, bool peerActive,

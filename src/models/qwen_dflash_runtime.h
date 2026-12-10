@@ -46,9 +46,7 @@ namespace fastllm {
             // Qwen4 runs the draft on the root, with an optional peer vocabulary
             // shard. Use the loaded shard width, including alignment padding.
             long long localVocab = root ? vocab : 0;
-            const auto shard = dflashDraftLmHeads.find(device);
-            if (HasTp2DraftHeads() && shard != dflashDraftLmHeads.end() && shard->second.dims.size() == 2)
-                localVocab = shard->second.dims.front();
+            if (HasTp2DraftHeads()) localVocab = DFlashTp2HeadRows(device);
             const long long graphLanes = int64_t(maxBatch) * (maxBatch + 1LL) / 2;
             long long scratchLanes = graphLanes;
             if (largestFirst) {
@@ -237,6 +235,9 @@ namespace fastllm {
             } else {
                 view.FakeFrom(parentHead, 0);
                 view.Resize(parentHead.dims);
+                view.blockK = parentHead.blockK;
+                view.blockM = parentHead.blockM;
+                view.scales = parentHead.scales;
                 view.name = "lm_head.weight";
                 view.weightType = parentHead.weightType;
             }
@@ -262,6 +263,9 @@ namespace fastllm {
                 Data &owned = weight["lm_head.weight"];
                 owned = Data();
                 owned.CopyFrom(parentHead);
+                owned.blockK = parentHead.blockK;
+                owned.blockM = parentHead.blockM;
+                owned.scales = parentHead.scales;
                 owned.ToDevice(CUDA, {device}, true);
             }
             if (wasCpu) {

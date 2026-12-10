@@ -1518,6 +1518,7 @@ namespace fastllm {
             if (segment.disabled || !segment.warmed) {
                 segment.allocationRequests.clear();
                 FastllmCudaAllocationRecorder record(&segment.allocationRequests);
+                FastllmCudaGraphPreparation preparation;
 #ifndef USE_ROCM
                 FastllmCudaSplitKGraphCounters::Scope counters(
                     segment.splitKCounters, FastllmCudaSplitKGraphCounters::Scope::Measure);
@@ -11789,7 +11790,10 @@ namespace fastllm {
                                         std::to_string(layer) + ".";
         const std::string attentionHyperPrefix =
             layerPrefix + "attn_hyper_connection.";
-        const bool keepAttentionFp32 = (dflash && !requestState->mtpDisabled &&
+        // A sequence-parallel AllGather must use the same element type on every
+        // rank. Only the draft owner has a local DFlash session.
+        const bool keepAttentionFp32 = (f.hcSeqParallel && threadTpOwner && threadTpOwner->hasDFlash) ||
+            (dflash && !requestState->mtpDisabled &&
             requestState->mtpState && requestState->mtpState->dflashSession) ||
             Qwen4TensorDumpDirectory() != nullptr;
         const DataType attnMixType = dataType == FLOAT16 ? FLOAT16 : FLOAT32;

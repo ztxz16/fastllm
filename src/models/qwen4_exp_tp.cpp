@@ -397,8 +397,18 @@ namespace fastllm {
         const bool linear = name.find(".linear_attn.") != std::string::npos;
         const bool full = name.find(".self_attn.") != std::string::npos &&
                           name.find(".indexer.") == std::string::npos;
+        auto canSplitFp8Head = [&]() {
+            if (source.dataType != FP8_E4M3 || source.IsRepacked ||
+                source.blockK <= 0 || source.blockM <= 0) return false;
+            for (int r = 1; r < count; ++r) {
+                if (qwen4_tp::VocabRange(source.dims[0], count, r).first % source.blockK) return false;
+            }
+            return true;
+        };
         if (name == "lm_head.weight" && source.dims.size() == 2 &&
             (source.dataType == DataType::FLOAT16 ||
+             (source.dataType == NVFP4_BLOCK_16 && !source.IsRepacked) ||
+             canSplitFp8Head() ||
              (source.dataType == DataType::DATA_GGUF_FORMAT && source.ggmlType >= 0 &&
               !source.IsRepacked)) &&
             source.dims[0] / 256 >= count && source.dims[0] <= (1 << 24)) {
