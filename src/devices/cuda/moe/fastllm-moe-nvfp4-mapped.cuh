@@ -31,10 +31,11 @@ __global__ void SelectPageableNVFP4(const MappedNVFP4Expert *table, const int32_
 constexpr unsigned kMappedBlocks = 32, kMappedThreads = 64;
 constexpr unsigned kMappedTile = kMappedThreads * 2;
 
+template<bool Exchange = false>
 __global__ void CopyMappedNVFP4Experts(const MappedNVFP4Expert *__restrict__ table, uint8_t *destination,
         const int32_t *experts, const int32_t *slots, const int32_t *count,
         const uint64_t *slotOffsets, size_t stride, size_t downOffset, size_t scalesOffset,
-        unsigned gateUnits, unsigned downUnits) {
+        unsigned gateUnits, unsigned downUnits, ExchangeView view = {}, int base = 0) {
     const unsigned gateTiles = (gateUnits + kMappedTile - 1) / kMappedTile;
     const unsigned tiles = gateTiles + (downUnits + kMappedTile - 1) / kMappedTile;
     const unsigned total = unsigned(*count) * tiles;
@@ -42,8 +43,8 @@ __global__ void CopyMappedNVFP4Experts(const MappedNVFP4Expert *__restrict__ tab
     // when gate and down have different alignments or the last tile is short.
     for (unsigned t = blockIdx.x; t < total; t += gridDim.x) {
         const unsigned i = t / tiles, tile = t - i * tiles;
-        const int key = experts[i];
-        const auto &source = table[key];
+        const int key = base + experts[i];
+        const auto &source = table[Exchange ? view.homes[key] : key];
         if (!source.gate) continue;
         const int slot = slots[i];
         auto *dst = destination + (slotOffsets ? slotOffsets[slot] : size_t(slot) * stride);
@@ -67,12 +68,27 @@ __global__ void CopyMappedNVFP4Experts(const MappedNVFP4Expert *__restrict__ tab
 #pragma unroll
         for (unsigned j = 0; j < 2; ++j) {
             if (first + j * kMappedThreads >= len) continue;
+            // One thread owns both ends of this vector. The incoming bytes
+            // are already in registers before the evictee reuses their home.
+            if (Exchange && slot < view.exclusive)
+                const_cast<uint4 *>(src)[index[j]] = out[index[j]];
             out[index[j]] = data[j];
         }
         if (!tile && threadIdx.x < 3)
             reinterpret_cast<float *>(dst + scalesOffset)[threadIdx.x] = table[key].scale[threadIdx.x];
     }
-
+    if constexpr (Exchange) {
+        if (!total) return;
+        // Every thread must finish using the old homes before the last
+        // arriving CTA publishes the new mapping. No CTA waits for another.
+        // atomicInc wraps to zero for the next serialized cache operation.
+        __shared__ int last;
+        __threadfence_system();
+        __syncthreads();
+        if (!threadIdx.x) last = atomicInc(view.Arrivals(), gridDim.x - 1) == gridDim.x - 1;
+        __syncthreads();
+        if (last) CommitExpertExchange(view, base, experts, slots, count);
+    }
 }
 
 struct MappedNVFP4Source {
@@ -112,6 +128,7 @@ struct MappedNVFP4Source {
         // Opt in: locking the entire CPU expert set can increase both system
         // memory pressure and refill latency on discrete GPUs.
         const char *cap = std::getenv("FASTLLM_NVFP4_PIN_MB");
+        if (group.exchange && (!cap || !*cap)) cap = "auto";
         if (!cap || !*cap) return;
         size_t limit = SIZE_MAX;
         if (std::strcmp(cap, "auto") != 0) {
@@ -149,6 +166,7 @@ struct MappedNVFP4Source {
         // fits. Shared edge pages are conservatively charged to both here.
         size_t remaining = budget;
         for (size_t a = 0; a < weights.size(); a += 2) {
+            if (group.exchange && group.exchange->plan.homes[a/2] < 0) continue;
             const auto &l = group.LayerLayout(int(a / 2 / experts));
             if (l.gateScaleBytes != 2 * sizeof(float) || l.downScaleBytes != sizeof(float)) continue;
             size_t cost = 0;
@@ -264,7 +282,7 @@ struct MappedNVFP4Source {
                 pinned -= s.pageBytes;
             }
         }
-        const bool mixed = std::any_of(mappedByLayer.begin(), mappedByLayer.end(),
+        const bool mixed = !group.exchange && std::any_of(mappedByLayer.begin(), mappedByLayer.end(),
             [=](int n) { return n > 0 && n < experts; });
         const size_t bytes = table.size() * sizeof(MappedNVFP4Expert);
         if (mappedExperts && (cudaMalloc(&deviceTable, bytes) != cudaSuccess ||
@@ -277,7 +295,7 @@ struct MappedNVFP4Source {
         }
         std::fprintf(stderr, "[Fastllm] NVFP4 host mapping cuda:%d: %zu/%zu experts, %zu segments, "
             "pinned=%zu bytes, weights=%zu bytes, budget=%zu bytes, failures=%d, lowRAM=%d, last=%s.\n",
-            device, mappedExperts, table.size(),
+            device, mappedExperts, table.size() - (group.exchange ? group.exchange->plan.owners.size() : 0),
             registrations, pinned, covered, budget,
             failures, int(lowMemory), cudaGetErrorString(lastError));
     }

@@ -258,6 +258,10 @@ struct PageableExpertSource {
             } catch (const std::bad_alloc &) {
                 compact.Reset();
             }
+            if (group.exchange) {
+                return compact.deviceTable && compact.mappedExperts + group.exchange->plan.owners.size()
+                    == group.compactHostWeights.size() / 2;
+            }
             if (compact.mappedExperts == group.compactHostWeights.size() / 2) return true;
 #endif
             shards = 1;
@@ -461,6 +465,15 @@ struct PageableExpertSource {
             return cudaGetLastError() == cudaSuccess;
         }
 #ifndef USE_ROCM
+        if (group.exchange) {
+            const auto &l = group.layout;
+            const auto view = group.exchange->view;
+            const int base = table * l.experts;
+            CopyMappedNVFP4Experts<true><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
+                compact.deviceTable, destination, experts, slots, count, slotOffsets, l.recordStride,
+                l.downOffset, l.scalesOffset, unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), view, base);
+            return cudaGetLastError() == cudaSuccess;
+        }
         if (const int direct = compact.Mapped(table)) {
             const auto &l = group.LayerLayout(table);
             const auto *sources = compact.deviceTable + size_t(table) * l.experts;
@@ -470,7 +483,7 @@ struct PageableExpertSource {
                 SelectPageableNVFP4<<<1, 32, 0, stream>>>(sources, experts, slots, count, stage);
                 PublishPageableExperts<<<1, 32, 0, stream>>>(mapped, table, stage->experts, &stage->count);
             }
-            CopyMappedNVFP4Experts<<<kMappedBlocks, kMappedThreads, 0, stream>>>(
+            CopyMappedNVFP4Experts<false><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
                 sources, destination, experts, slots, count, slotOffsets, l.recordStride,
                 l.downOffset, l.scalesOffset, unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16));
             if (!mixed) return cudaGetLastError() == cudaSuccess;

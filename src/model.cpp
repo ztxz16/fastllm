@@ -87,6 +87,7 @@
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
+#include "devices/cuda/fastllm-moe-exchange.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
 
@@ -796,6 +797,9 @@ namespace fastllm {
                 alreadyRegisteredCount++;
                 continue;
             }
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (IsMoeExchangeWeight(&data)) continue;
+#endif
             AssertInFastLLM(
                 !data.isDiskWeight && data.cpuData != nullptr && data.dims.size() == 2,
                 "AutoWarmup can't register NUMA MoE weight: " + weightName + "\n");

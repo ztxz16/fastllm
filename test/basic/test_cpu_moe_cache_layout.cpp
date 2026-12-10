@@ -1,12 +1,39 @@
 #include "devices/cuda/fastllm-cuda-cache-layout.h"
+#include "devices/moe_exchange.h"
 #include <cstdio>
 #include <random>
 #include <stdexcept>
 
 static void Check(bool ok) { if (!ok) throw std::runtime_error("invalid cache slot plan"); }
+static void CheckExchange() {
+    fastllm::MoeExchangePlan plan;
+    Check(!plan.Init(2, 64, 8, 8, 100));
+    Check(!plan.Init(2, 64, 129, 8, 100));
+    Check(!plan.Init(std::numeric_limits<int>::max(), 256, 64, 8, 42));
+    Check(plan.Init(22, 256, 1137, 8, 1137));
+    Check(plan.owners.size() == 1129 && plan.homes.size() == 5632);
+    auto homes = plan.homes, owners = plan.owners;
+    std::mt19937 random(2218);
+    for (int i = 0; i < 20000; ++i) {
+        const int key = int(random() % homes.size());
+        if (homes[key] < 0) continue;
+        const int slot = int(random() % owners.size());
+        const int victim = owners[slot];
+        Check(homes[victim] == ~slot);
+        std::swap(homes[key], homes[victim]);
+        owners[slot] = key;
+        if (i % 100 == 0) Check(plan.Valid(homes, owners));
+    }
+    Check(plan.Valid(homes, owners));
+    owners[0] = owners[1];
+    Check(!plan.Valid(homes, owners));
+    Check(plan.Init(1, 128, 64, 8, 7) && plan.owners.size() == 7);
+    Check(plan.Valid(plan.homes, plan.owners));
+}
 int main() {
     using fastllm::cuda::PlanCacheSlots;
     try {
+        CheckExchange();
         std::mt19937 random(38094);
         for (int test = 0; test < 1000; ++test) {
             const int experts = 16 + random() % 500, layers = 1 + random() % 48;

@@ -6,6 +6,7 @@
 //
 
 #include <sys/mman.h>
+#include <unistd.h>
 #include <fcntl.h>
 
 #include "devices/numas/numasdevice.h"
@@ -5139,6 +5140,29 @@ namespace fastllm {
     }
 
     int GetNumasMoeShardCount() { return GetNumaConfig()->numaCnt; }
+
+    // Keep the canonical compact byte layout for bidirectional GPU transfers.
+    // Bind only complete payload pages, never allocator headers or neighbours.
+    bool PlaceMoeExchangePages(uint8_t *data, size_t bytes) {
+        const long page = sysconf(_SC_PAGESIZE);
+        if (!data || page <= 0) return false;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(data);
+        const uintptr_t begin = (addr + page - 1) / page * page;
+        const uintptr_t end = (addr + bytes) / page * page;
+        if (begin >= end) return false;
+        HostMoePlacementScope bound(false);
+        NumaMask nodes(numa_allocate_nodemask(), numa_bitmask_free);
+        if (!nodes) return false;
+        numa_bitmask_clearall(nodes.get());
+        const int count = GetNumasMoeShardCount();
+        for (int i = 0; i < count; ++i) {
+            int id = GetNumasPhysicalNode(i);
+            if (id < 0 || static_cast<unsigned>(id) >= nodes->size) return false;
+            numa_bitmask_setbit(nodes.get(), id);
+        }
+        return count > 0 && mbind(reinterpret_cast<void *>(begin), end - begin, MPOL_INTERLEAVE,
+                                  nodes->maskp, nodes->size, MPOL_MF_MOVE | MPOL_MF_STRICT) == 0;
+    }
 
     std::vector<std::vector<int>> GetNumasExpertWorkerIds() {
         HostMoePlacementScope placement(false);
