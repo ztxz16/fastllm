@@ -8,6 +8,8 @@
 // previous recorder; recording never changes allocation or free behavior.
 void *FastllmCudaBeginAllocationRecording(std::vector<size_t> *requests);
 void FastllmCudaEndAllocationRecording(void *recording);
+// True when the active pool retains allocations captured on cudaStreamPerThread.
+bool FastllmCudaGraphPoolTracksCurrentCapture();
 class FastllmCudaAllocationRecorder {
     void *recording;
 public:

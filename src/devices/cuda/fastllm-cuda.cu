@@ -293,6 +293,12 @@ static bool FastllmCudaGraphCaptureIdentityRegisteredLocked(
         fastllmCudaGraphPoolCaptureIds.end();
 }
 
+bool FastllmCudaGraphPoolTracksCurrentCapture() {
+    const auto identity = FastllmCudaGraphCurrentCaptureIdentity();
+    std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
+    return FastllmCudaGraphCaptureIdentityRegisteredLocked(identity);
+}
+
 // Called while the owning device-pool lock is held. All pool transitions use
 // the same pool -> graph lock order, so finalization cannot race an allocation
 // or free of the pointer being classified.

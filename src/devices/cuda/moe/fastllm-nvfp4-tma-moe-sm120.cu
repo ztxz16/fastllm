@@ -1,4 +1,6 @@
 #include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
+#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-graph-workspace.h"
 
 #include "../linear/fastllm-compact-nvfp4-gemv.cuh"
 
@@ -11,6 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 
@@ -20,6 +23,7 @@ namespace {
 constexpr int kHistBlocks = 64;
 constexpr int kMaxExperts = 256;
 constexpr int kMaxSliceBatch = 8192;
+constexpr int kStreamedInputMinRows = 4096;
 constexpr float kProductDivisor = 8.0f;
 constexpr float kInvProductDivisor = 0.125f;
 
@@ -919,21 +923,10 @@ static bool LaunchTmaStage(
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-struct DeviceWorkspace {
-    // Eager prefills from different host workers may share a device, but never
-    // the contents of this scratch space. Keep one allocation per device.
-    std::mutex submit;
-    cudaEvent_t lastUse = nullptr;
+struct WorkspaceView {
     int maxRoutes = 0;
+    RouteGroups groups{};
     int *hist = nullptr;
-    int *counts = nullptr;
-    int *offsets = nullptr;
-    int *assignments = nullptr;
-    int *packedOf = nullptr;
-    int *jobExperts = nullptr;
-    int *jobCols = nullptr;
-    int *numJobs = nullptr;
-    int *workCursor = nullptr;
     float *rowScale = nullptr;
     uint8_t *inCodes = nullptr;
     uint8_t *inScales = nullptr;
@@ -943,11 +936,41 @@ struct DeviceWorkspace {
     cudaEvent_t routesReady = nullptr;
     cudaEvent_t routesDone = nullptr;
 
+    // A null base computes the allocation size. Align each tensor-map base
+    // independently, including when the number of routes is not a tile multiple.
+    size_t Layout(void *base, int routes) {
+        size_t offset = 0;
+        auto take = [&](auto *&ptr, size_t count) {
+            offset = (offset + 127) & ~size_t(127);
+            if (base) ptr = reinterpret_cast<std::decay_t<decltype(ptr)>>(static_cast<uint8_t *>(base) + offset);
+            offset += count * sizeof(*ptr);
+        };
+        take(hist, kHistBlocks * kMaxExperts);
+        take(groups.counts, kMaxExperts);
+        take(groups.offsets, kMaxExperts + 1);
+        take(groups.assignments, routes);
+        take(groups.packedOf, routes);
+        take(groups.jobExperts, routes / 16 + kMaxExperts);
+        take(groups.jobCols, routes / 16 + kMaxExperts);
+        take(groups.numJobs, 1);
+        take(groups.workCursor, 1);
+        take(rowScale, routes);
+        take(inCodes, size_t(routes) * (2048 / 2));
+        take(inScales, size_t(routes) * (2048 / 16));
+        take(prodCodes, size_t(routes) * (512 / 2));
+        take(prodScales, size_t(routes) * (512 / 16));
+        if (base) maxRoutes = routes;
+        return offset;
+    }
+};
+
+struct DeviceWorkspace : WorkspaceView {
+    std::mutex submit;
+    cudaEvent_t lastUse = nullptr;
+    void *storage = nullptr;
+
     void Release() {
-        auto rel = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
-        rel(hist); rel(counts); rel(offsets);
-        rel(assignments); rel(packedOf); rel(jobExperts); rel(jobCols); rel(numJobs); rel(workCursor);
-        rel(rowScale); rel(inCodes); rel(inScales); rel(prodCodes); rel(prodScales);
+        if (storage) { cudaFree(storage); storage = nullptr; }
         if (lastUse) { cudaEventDestroy(lastUse); lastUse = nullptr; }
         if (routesDone) { cudaEventDestroy(routesDone); routesDone = nullptr; }
         if (routesReady) { cudaEventDestroy(routesReady); routesReady = nullptr; }
@@ -960,37 +983,18 @@ struct DeviceWorkspace {
     bool Ensure(int routes) {
         if (routes <= maxRoutes) return true;
         Release();
-        const int cap = std::max(routes, 4096 * 8);
-        bool ok =
-            cudaEventCreateWithFlags(&lastUse, cudaEventDisableTiming) == cudaSuccess &&
-            cudaMalloc(&hist, size_t(kHistBlocks) * kMaxExperts * sizeof(int)) == cudaSuccess &&
-            cudaMalloc(&counts, size_t(kMaxExperts) * sizeof(int)) == cudaSuccess &&
-            cudaMalloc(&offsets, size_t(kMaxExperts + 1) * sizeof(int)) == cudaSuccess &&
-            cudaMalloc(&assignments, size_t(cap) * sizeof(int)) == cudaSuccess &&
-            cudaMalloc(&packedOf, size_t(cap) * sizeof(int)) == cudaSuccess &&
-            cudaMalloc(&jobExperts, size_t(cap / 16 + kMaxExperts) * sizeof(int)) == cudaSuccess &&
-            cudaMalloc(&jobCols, size_t(cap / 16 + kMaxExperts) * sizeof(int)) == cudaSuccess &&
-            cudaMalloc(&numJobs, sizeof(int)) == cudaSuccess &&
-            cudaMalloc(&workCursor, sizeof(int)) == cudaSuccess &&
-            cudaMalloc(&rowScale, size_t(cap) * sizeof(float)) == cudaSuccess &&
-            cudaMalloc(&inCodes, size_t(cap) * (2048 / 2)) == cudaSuccess &&
-            cudaMalloc(&inScales, size_t(cap) * (2048 / 16)) == cudaSuccess &&
-            cudaMalloc(&prodCodes, size_t(cap) * (512 / 2)) == cudaSuccess &&
-            cudaMalloc(&prodScales, size_t(cap) * (512 / 16)) == cudaSuccess;
+        const bool ok = cudaEventCreateWithFlags(&lastUse, cudaEventDisableTiming) == cudaSuccess &&
+            cudaMalloc(&storage, Layout(nullptr, routes)) == cudaSuccess;
         if (!ok) {
             cudaGetLastError();
             Release();
             return false;
         }
-        if (!routeStream) cudaStreamCreateWithFlags(&routeStream, cudaStreamNonBlocking);
-        if (!routesReady) cudaEventCreateWithFlags(&routesReady, cudaEventDisableTiming);
-        if (!routesDone) cudaEventCreateWithFlags(&routesDone, cudaEventDisableTiming);
-        maxRoutes = cap;
+        cudaStreamCreateWithFlags(&routeStream, cudaStreamNonBlocking);
+        cudaEventCreateWithFlags(&routesReady, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&routesDone, cudaEventDisableTiming);
+        Layout(storage, routes);
         return true;
-    }
-
-    RouteGroups Groups() const {
-        return {counts, offsets, assignments, packedOf, jobExperts, jobCols, numJobs, workCursor};
     }
 };
 
@@ -1201,11 +1205,10 @@ bool SwizzleExpertScales(const uint8_t *src, uint8_t *dst, int rows, int k, void
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-static bool EnqueuePrefill(const PrefillParams &p, DeviceWorkspace &ws) {
+static bool EnqueuePrefill(const PrefillParams &p, WorkspaceView &ws) {
     const auto &w = p.weights;
-    const bool atomicDown = GetW4A4Mode() == Nvfp4PrefillMode::Fast && AtomicDownSupported(p.device);
     bool joined = false;
-    const RouteGroups g = ws.Groups();
+    const RouteGroups &g = ws.groups;
     for (int sliceStart = 0; sliceStart < p.batch; sliceStart += kMaxSliceBatch) {
         const int sliceBatch = std::min(kMaxSliceBatch, p.batch - sliceStart);
         const int sliceRoutes = sliceBatch * p.topk;
@@ -1228,7 +1231,7 @@ static bool EnqueuePrefill(const PrefillParams &p, DeviceWorkspace &ws) {
         float *sliceOut = p.output + size_t(sliceStart) * w.hidden;
 
         cudaStream_t mainStream = static_cast<cudaStream_t>(p.stream);
-        const bool streamOut = (sliceBatch >= 4096);
+        const bool streamOut = sliceBatch >= kStreamedInputMinRows;
         const bool overlapRoutes = streamOut &&
             ws.routeStream && ws.routesReady && ws.routesDone;
         cudaStream_t rStream = overlapRoutes ? ws.routeStream : mainStream;
@@ -1260,21 +1263,21 @@ static bool EnqueuePrefill(const PrefillParams &p, DeviceWorkspace &ws) {
         if (p.floatInput) {
             if (streamOut) {
                 PrepareA4InputKernel<2048, 8, true, true><<<sliceBatch, 128, 0, mainStream>>>(
-                    sliceIn, ws.packedOf,
+                    sliceIn, g.packedOf,
                     codes, scales, rowScale, sliceBatch);
             } else {
                 PrepareA4InputKernel<2048, 8, true, false><<<sliceBatch, 128, 0, mainStream>>>(
-                    sliceIn, ws.packedOf,
+                    sliceIn, g.packedOf,
                     ws.inCodes, ws.inScales, ws.rowScale, sliceBatch);
             }
         } else {
             if (streamOut) {
                 PrepareA4InputKernel<2048, 8, false, true><<<sliceBatch, 128, 0, mainStream>>>(
-                    sliceIn, ws.packedOf,
+                    sliceIn, g.packedOf,
                     codes, scales, rowScale, sliceBatch);
             } else {
                 PrepareA4InputKernel<2048, 8, false, false><<<sliceBatch, 128, 0, mainStream>>>(
-                    sliceIn, ws.packedOf,
+                    sliceIn, g.packedOf,
                     ws.inCodes, ws.inScales, ws.rowScale, sliceBatch);
             }
         }
@@ -1284,13 +1287,14 @@ static bool EnqueuePrefill(const PrefillParams &p, DeviceWorkspace &ws) {
         if (streamOut) {
             GatherA4ExpertRows<2048, 8><<<(sliceRoutes + 7) / 8, 256, 0, mainStream>>>(
                 reinterpret_cast<const uint4 *>(codes), reinterpret_cast<const uint32_t *>(scales), rowScale,
-                ws.assignments, reinterpret_cast<uint4 *>(ws.inCodes), reinterpret_cast<uint32_t *>(ws.inScales),
+                g.assignments, reinterpret_cast<uint4 *>(ws.inCodes), reinterpret_cast<uint32_t *>(ws.inScales),
                 ws.rowScale, sliceRoutes);
         }
         if (cudaPeekAtLastError() != cudaSuccess) return false;
 
         bool ok = false;
         if (cols == 128) {
+            const bool atomicDown = GetW4A4Mode() == Nvfp4PrefillMode::Fast && AtomicDownSupported(p.device);
             auto down = atomicDown ? LaunchTmaStage<DownAtomic> : LaunchTmaStage<DownC128>;
             ok = LaunchTmaStage<GateC128>(
                      ws.inCodes, ws.inScales, w.gateUpCodes, w.gateUpScales,
@@ -1339,7 +1343,7 @@ bool ExecutePrefill(const PrefillParams &p) {
         !w.upGlobal || !w.downCodes || !w.downScales || !w.downGlobal ||
         !p.input || !p.indices || !p.scores || !p.output ||
         w.hidden != 2048 || w.intermediate != 512 || p.topk != 8 ||
-        w.experts <= 0 || w.experts > kMaxExperts || p.batch < 256 || p.sms <= 0 ||
+        w.experts <= 0 || w.experts > kMaxExperts || p.batch <= 0 || p.sms <= 0 ||
         (reinterpret_cast<uintptr_t>(p.output) & 15u) != 0u ||
         (p.shared && (reinterpret_cast<uintptr_t>(p.shared) & 15u) != 0u)) {
         return false;
@@ -1347,14 +1351,34 @@ bool ExecutePrefill(const PrefillParams &p) {
 
     cudaStream_t stream = static_cast<cudaStream_t>(p.stream);
     cudaStreamCaptureStatus capture;
-    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) return false;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture == cudaStreamCaptureStatusInvalidated) return false;
+    if (capture == cudaStreamCaptureStatusActive &&
+        (stream != cudaStreamPerThread || !FastllmCudaGraphPoolTracksCurrentCapture())) return false;
+    const int routes = std::min(p.batch, kMaxSliceBatch) * p.topk;
+    if (p.batch < kStreamedInputMinRows || FastllmCudaGraphMemoryPoolActive() || FastllmCudaGraphPreparationActive()) {
+        // Record the same allocation during warm-up that capture will pin.
+        WorkspaceView ws;
+        void *storage = nullptr;
+        if (FastllmCudaTryMalloc(&storage, ws.Layout(nullptr, routes)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+        auto release = [stream, capture](void *ptr) {
+            if (capture == cudaStreamCaptureStatusActive) {
+                FastllmCudaFree(ptr); // The graph pool retains the allocation for replay.
+            } else if (!FastllmCudaFreeAfterStream(ptr, stream)) {
+                checkCudaErrors("W4A4 workspace release", cudaStreamSynchronize(stream));
+                FastllmCudaFree(ptr);
+            }
+        };
+        std::unique_ptr<void, decltype(release)> scratch(storage, release);
+        ws.Layout(storage, routes);
+        return EnqueuePrefill(p, ws);
+    }
     DeviceWorkspace *ws;
     {
         std::lock_guard<std::mutex> guard(gWorkspaceMutex);
         ws = &gWorkspaces[p.device];
     }
     std::lock_guard<std::mutex> submit(ws->submit);
-    if (!ws->Ensure(std::min(p.batch, kMaxSliceBatch) * p.topk)) return false;
+    if (!ws->Ensure(routes)) return false;
     if (cudaStreamWaitEvent(stream, ws->lastUse, 0) != cudaSuccess) return false;
     const bool ok = EnqueuePrefill(p, *ws);
     if (cudaEventRecord(ws->lastUse, stream) != cudaSuccess) {

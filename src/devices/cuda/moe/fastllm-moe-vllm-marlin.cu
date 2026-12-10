@@ -5098,10 +5098,9 @@ static bool RunTmaNvfp4Moe(const Nvfp4E4M3MarlinLayerCache &cache, const fastllm
     if (routeCount > INT_MAX) FailNvfp4E4M3MarlinAfterRepack("route capacity exceeded", &cache);
     const int routes = static_cast<int>(routeCount);
     const bool inPlace = shared && shared == output.cudaData;
-    const bool fastPrefill = tma::IsOptInW4A4Active() && !customActivation && !skipAbsent &&
-        outputType == fastllm::FLOAT32 && topk == 8 && batch >= 256 && routes > cache.experts * 16 &&
-        !FastllmCudaGraphIsCapturingFast();
-    if (inPlace && !fastPrefill) return false;
+    const bool useW4A4 = tma::IsOptInW4A4Active() && !customActivation && !skipAbsent &&
+        outputType == fastllm::FLOAT32 && topk == 8 && batch >= tma::MinW4A4Rows;
+    if (inPlace && !useW4A4) return false;
     if (shared) output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
     PrepareNvfp4MoeOutput(input, output, outputType);
     if (!output.cudaData) FailNvfp4E4M3MarlinAfterRepack("output allocation", &cache);
@@ -5109,7 +5108,7 @@ static bool RunTmaNvfp4Moe(const Nvfp4E4M3MarlinLayerCache &cache, const fastllm
         if (beforeReduceHook && *beforeReduceHook) (*beforeReduceHook)();
         else if (parallelJoinLayer >= 0) FastllmCudaGraphMarkParallelJoin(parallelJoinLayer);
     };
-    if (fastPrefill) {
+    if (useW4A4) {
         tma::PrefillParams p{};
         p.weights = weights;
         p.input = input.cudaData;

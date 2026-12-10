@@ -10,6 +10,7 @@
 #include "utils/kernel_registry.h"
 #include <algorithm>
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -623,6 +624,65 @@ static void CheckDecodeInputConversion(Fixture &f) {
     std::puts("FP32 decode input conversion PASS");
 }
 
+static void CheckW4A4GraphReplay(Fixture &f, int rows) {
+    constexpr int topk = 8;
+    cuda::nvfp4_tma_moe::OptInW4A4Scope ordered(Nvfp4PrefillMode::Ordered);
+    Data x(FLOAT32, {rows, f.hidden}), ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk});
+    for (auto *d : {&x, &ids, &scores}) d->Allocate(false);
+    auto *indices = reinterpret_cast<int *>(ids.cpuData);
+    for (int i = 0; i < rows * topk; ++i) {
+        indices[i] = i % f.experts;
+        reinterpret_cast<float *>(scores.cpuData)[i] = float(1 + i % topk) / 36;
+    }
+    for (int i = 0; i < rows * f.hidden; ++i)
+        reinterpret_cast<float *>(x.cpuData)[i] = .15f * std::sin(i * .137f);
+    for (auto *d : {&x, &ids, &scores}) Move(*d);
+    Data gate, activation, out;
+    auto run = [&] {
+        Check(FastllmCudaMergeMOENVFP4E4M3MarlinIndexed(x, gate, activation, out,
+            f.weights.data(), f.weights.size(), static_cast<int *>(ids.cudaData),
+            static_cast<float *>(scores.cudaData), rows, topk), "W4A4 verify dispatch failed");
+    };
+    std::vector<float> reference(rows * f.hidden), actual(reference.size());
+    auto readOutput = [&](std::vector<float> &values) {
+        Cuda(cudaMemcpy(values.data(), out.cudaData, out.GetBytes(), cudaMemcpyDeviceToHost));
+    };
+    {
+        cuda::nvfp4_tma_moe::OptInW4A4Scope w4a16(Nvfp4PrefillMode::Disabled);
+        run();
+        readOutput(reference);
+    }
+    std::vector<size_t> allocations;
+    {
+        FastllmCudaAllocationRecorder record(&allocations);
+        FastllmCudaGraphPreparation preparation;
+        run();
+    }
+    readOutput(actual);
+    Check((actual == reference) == (rows < cuda::nvfp4_tma_moe::MinW4A4Rows),
+          "unexpected W4A4 dispatch at the row threshold");
+    Check(FastllmCudaReserveGraphWorkspace(allocations) && FastllmCudaGraphPrepareCaptureDevice() &&
+          FastllmCudaGraphMemoryPoolBegin() && FastllmCudaGraphBeginCapture(), "W4A4 capture setup failed");
+    run();
+    void *graph = nullptr, *exec = nullptr;
+    std::vector<void *> pins;
+    Check(FastllmCudaGraphEndCapture(&graph) && FastllmCudaGraphMemoryPoolEnd(pins) &&
+          FastllmCudaGraphInstantiate(graph, &exec), "W4A4 capture failed");
+    std::vector<int> routes(rows * topk);
+    for (int i = 0; i < rows * topk; ++i) routes[i] = (i + 3) % f.experts;
+    Cuda(cudaMemcpy(ids.cudaData, routes.data(), routes.size() * sizeof(int), cudaMemcpyHostToDevice));
+    run();
+    readOutput(reference);
+    Check(reference != actual, "changed expert routes should change the output");
+    Cuda(cudaMemset(out.cudaData, 0, out.GetBytes()));
+    Check(FastllmCudaGraphLaunch(exec), "W4A4 replay failed");
+    readOutput(actual);
+    Check(actual == reference, "W4A4 replay disagrees with eager routing");
+    FastllmCudaGraphExecDestroy(exec);
+    FastllmCudaGraphDestroy(graph);
+    FastllmCudaGraphMemoryPoolRelease(pins);
+}
+
 // Measure after the compact source is released and before any token workspace
 // is allocated. A second pack of these eight experts would occupy 13.5 MiB.
 static void CheckSingleExpertLayout() {
@@ -647,6 +707,8 @@ static void CheckSingleExpertLayout() {
             Run(f, 1, 2);
             Run(f, 8, 2, 0.f, .15f, true, true, false, nullptr, 7);
             Run(f, 33, 8, 0.f, .15f, true, true, false, nullptr, 32);
+            for (int rows : {cuda::nvfp4_tma_moe::MinW4A4Rows - 1, cuda::nvfp4_tma_moe::MinW4A4Rows, 4096})
+                CheckW4A4GraphReplay(f, rows);
             CheckLocalPrefill(f, 8);
         }
         FastllmCudaReleaseMergeMOEVllmMarlinCache(f.weights[2]);

@@ -45,7 +45,10 @@ bool Supported(int device);
 // Swizzle one expert's raw [rows, k/16] E4M3 scales into TMA [rows/128, k/64, 32, 4] u32 layout.
 bool SwizzleExpertScales(const uint8_t *src, uint8_t *dst, int rows, int k, void *stream);
 
-// Execute opt-in SM120 TMA NVFP4 W4A4 routed MoE prefill (returns false to fall back to W4A16).
+// Below this many input rows, routing and the sliced down projection favor W4A16.
+constexpr int MinW4A4Rows = 96;
+
+// Execute opt-in SM120 TMA NVFP4 W4A4 routed MoE (returns false to fall back to W4A16).
 bool ExecutePrefill(const PrefillParams &params);
 
 // Each independently sorted chunk stores eight route slots per tile, an expert ID
