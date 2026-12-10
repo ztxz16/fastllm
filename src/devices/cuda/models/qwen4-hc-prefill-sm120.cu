@@ -1011,10 +1011,15 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
     if (hasBlock && (!aligned16(block->cudaData) || !aligned16(residualOut.cudaData))) return false;
     if (computeInject && !aligned16(injectWeight->cudaData)) return false;
 
-    const bool useFp8Opt = fp8 && needsTma && !FastllmCudaGraphIsCapturingFast();
+    bool useFp8Opt = fp8 && needsTma;
     if (needsTma) {
         std::lock_guard<std::mutex> lock(gHcStateMutex);
         auto &st = gHcStates[device];
+        const int upIdx = floatOutput ? 2 : 1;
+        // Reuse the FP8 kernels configured during warmup so replay keeps
+        // the same projection arithmetic without changing attributes in capture.
+        if (useFp8Opt && FastllmCudaGraphIsCapturingFast())
+            useFp8Opt = st.optSmemConfigured[0] && st.optSmemConfigured[upIdx];
         if (useFp8Opt) {
             if (!st.optSmemConfigured[0]) {
                 if (cudaFuncSetAttribute(HcFp8DownPartialWs<64, 128, 64, 1, 8, kHcDownWsSplits, 3, 2>,
@@ -1023,7 +1028,6 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
                 }
                 st.optSmemConfigured[0] = true;
             }
-            const int upIdx = floatOutput ? 2 : 1;
             if (!st.optSmemConfigured[upIdx]) {
                 const auto status = floatOutput
                     ? cudaFuncSetAttribute(HcUpMixTmaFp8OptKernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(TmaUpOptSmem))

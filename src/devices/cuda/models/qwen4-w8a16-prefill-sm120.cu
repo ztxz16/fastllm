@@ -642,7 +642,8 @@ bool TrySm120Fp8GdnProjAb(const Data &input, const Data &betaWeight, const Data 
                           Data &betaOut, Data &alphaOut,
                           const Data *aLog, const Data *dtBias, bool *fusedGatesDone) {
     if (fusedGatesDone) *fusedGatesDone = false;
-    if (FastllmCudaRuntimeArch() != 120 || FastllmCudaGraphIsCapturingFast()) return false;
+    if (FastllmCudaRuntimeArch() != 120 ||
+        (FastllmCudaGraphIsCapturingFast() && !FastllmCudaGraphMemoryPoolActive())) return false;
     const auto &devices = input.dataDeviceIds;
     if (devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
         input.dataType != FLOAT16 || input.dims.size() < 2 || !DenseOn(input, devices)) return false;

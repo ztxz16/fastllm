@@ -2216,7 +2216,7 @@ static cublasStatus_t FastllmGemmHalfWeightPanel(cublasHandle_t handle, const ha
 }
 
 bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, bias, k);
+    FastllmCudaFP8E4M3EnsureScalesOnDevice(weight);
     FastllmCudaFP8E4M3EnsureHalfBiasOnDevice(weight, bias, k);
 
     int nativeDevice = -1;
