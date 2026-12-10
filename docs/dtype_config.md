@@ -1,5 +1,17 @@
 ## 基本用法
 
+Qwen4-35B-A3B 可以在启动时直接量化原目录中的 BF16/FP16 稠密投影。
+
+```bash
+ftllm server /data/models/Qwen4-35B-A3B-NVFP4 --projection_type fp8
+ftllm server /data/models/Qwen4-35B-A3B-NVFP4 --projection_type fp4
+```
+
+`fp8_e4m3` 是 `fp8` 的别名。两档均保留 FP16 MoE 路由、已有的量化权重和外接草稿权重。
+内置 MTP 的投影随 MTP 加载，视觉投影在首次加载视觉塔时按所选精度量化，再按视觉后端要求以 FP16 使用。
+文本投影使用已有的 `--dtype_config` 规则时，匹配的规则优先。要转换的投影需放在内存或显存中。
+转换在每次加载时进行，原模型文件保持原样。
+
 通过 原始模型 + 量化配置文件，可以使用、导出不同格式的量化模型
 
 例如我们使用模型

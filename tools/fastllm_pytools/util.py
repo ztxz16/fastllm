@@ -1028,6 +1028,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='禁止自动选择低显存模式；保留正常CUDA embedding和GPU token handoff策略，并按实际显存需求规划')
     parser.add_argument('--dtype', type = str, default = "auto", help = '权重类型（读取HF模型时有效；auto默认使用float16，带缩放因子的FP8源权重保持FP8）')
     parser.add_argument('--moe_dtype', type = str, default = "", help = 'MOE层使用的权重类型（读取HF模型时有效）')
+    parser.add_argument('--projection_type', choices=('fp8', 'fp8_e4m3', 'fp4'),
+                        help='载入 Qwen4 safetensors 时量化浮点稠密投影。FP8 为 E4M3，FP4 模式的小投影仍用 FP8。')
     moe_precision = parser.add_mutually_exclusive_group()
     moe_precision.add_argument('--moe_atype', default="", help='MoE 激活类型：auto、float32、float16、bfloat16；ERNIE SM120 TP4 支持 mxfp8；Qwen4 SM120 支持 nvfp4（固定顺序归约）和 nvfp4-fast（允许原子归约）')
     moe_precision.add_argument('--w4a4', dest='moe_atype', action='store_const', const='nvfp4-fast',
@@ -2384,6 +2386,7 @@ def make_normal_llm_model(args, startup_progress = None):
                             indexer_compute_dtype = getattr(args, "indexer_compute_dtype", "auto"),
                             indexer_tp_storage = indexer_storage,
                             pd_prefill = pd_prefill,
+                            **({"projection_type": args.projection_type} if getattr(args, "projection_type", None) else {}),
                             **({"dfly2_block_size": dfly2_block_size} if dfly2_block_size else {}))
         model.no_video = getattr(args, "no_video", False)
         if hybrid_auto_plan is not None:

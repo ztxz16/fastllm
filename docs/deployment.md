@@ -133,6 +133,7 @@ CLI 会持续演进，`ftllm <command> --help` 是当前安装版本的最终依
 | `-t, --threads` | CPU/NUMA 线程数；`-1` 表示自动选择 |
 | `--dtype` | 加载 HF 权重时的权重类型；默认 `auto`，已量化模型通常不应覆盖 |
 | `--moe_dtype` | 单独设置 MoE 权重类型 |
+| `--projection_type` | 载入 Qwen4 系列 HF safetensors 时量化 BF16/FP16 稠密投影。`fp8` 和 `fp8_e4m3` 均使用 128×128 块缩放 E4M3。`fp4` 对两个维度均 ≥128、元素数 ≥1,048,576 且输入维度为 16 倍数的大投影使用 NVFP4，其余使用 FP8。路由器保留 FP16。 |
 | `--atype` / `--moe_atype` | 设置普通层和 MoE 层的激活类型 |
 | `--kv_cache_dtype` | KV Cache 类型：`auto`、`float16`、`bfloat16`、`fp8_e4m3` 或 `fp4`，需模型与后端支持 |
 | `--dtype_config` | 动态量化配置文件，参见[动态量化说明](dtype_config.md) |

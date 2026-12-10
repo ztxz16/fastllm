@@ -131,6 +131,7 @@ The CLI evolves continuously, so `ftllm <command> --help` is authoritative for t
 | `-t, --threads` | CPU/NUMA thread count; `-1` selects it automatically |
 | `--dtype` | Weight type when loading HF weights; defaults to `auto` and should normally not override an already quantized checkpoint |
 | `--moe_dtype` | Set the MoE weight type separately |
+| `--projection_type` | Quantize BF16/FP16 dense projections when loading Qwen4-family HF safetensors. Both `fp8` and `fp8_e4m3` use 128×128 block-scaled E4M3. With `fp4`, NVFP4 applies to matrices with both dimensions ≥128, at least 1,048,576 elements and input width divisible by 16. Smaller or unaligned projections use FP8. Routers retain FP16. |
 | `--atype` / `--moe_atype` | Activation types for regular and MoE layers |
 | `--kv_cache_dtype` | KV-cache type: `auto`, `float16`, `bfloat16`, `fp8_e4m3`, or `fp4`; requires model and backend support |
 | `--dtype_config` | Dynamic quantization configuration; see the [quantization guide](dtype_config.md) |

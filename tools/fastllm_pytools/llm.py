@@ -401,6 +401,10 @@ if hasattr(fastllm_lib, "create_llm_model_fromhf_with_context"):
     fastllm_lib.create_llm_model_fromhf_with_context.argtypes = (
         fastllm_lib.create_llm_model_fromhf.argtypes + [ctypes.c_int, ctypes.c_char_p])
     fastllm_lib.create_llm_model_fromhf_with_context.restype = ctypes.c_int
+    if hasattr(fastllm_lib, "create_llm_model_fromhf_with_projection"):
+        fastllm_lib.create_llm_model_fromhf_with_projection.argtypes = (
+            fastllm_lib.create_llm_model_fromhf_with_context.argtypes + [ctypes.c_bool, ctypes.c_int])
+        fastllm_lib.create_llm_model_fromhf_with_projection.restype = ctypes.c_int
     if hasattr(fastllm_lib, "create_pd_prefill_model_fromhf_with_context"):
         fastllm_lib.create_pd_prefill_model_fromhf_with_context.argtypes = fastllm_lib.create_llm_model_fromhf_with_context.argtypes
         fastllm_lib.create_pd_prefill_model_fromhf_with_context.restype = ctypes.c_int
@@ -1510,7 +1514,14 @@ class model:
                   indexer_dtype: str = "auto",
                   indexer_tp_storage: str = "replicated",
                   indexer_compute_dtype: str = "auto", pd_prefill: bool = False,
-                  dfly2_block_size: int = 0):
+                  dfly2_block_size: int = 0, projection_type: str = ""):
+        if projection_type:
+            if projection_type not in ("fp8", "fp8_e4m3", "fp4"):
+                raise ValueError("projection_type must be fp8, fp8_e4m3 or fp4")
+            if id != -99999 or graph is not None or model_json or not os.path.isdir(path):
+                raise ValueError("projection_type requires a Hugging Face safetensors directory")
+            if not hasattr(fastllm_lib, "create_llm_model_fromhf_with_projection"):
+                raise RuntimeError("Rebuild the FastLLM library for projection_type support")
         if dfly2_block_size and not hasattr(fastllm_lib, "enable_dfly2_llm_model"):
             raise RuntimeError("The loaded FastLLM library requires a rebuild for DFly2")
         if indexer_compute_dtype not in ("auto", "fp8", "fp8_direct"):
@@ -1709,13 +1720,17 @@ class model:
                         ctypes.c_bool(skip_tokenizer), model_json.encode())
                 elif hasattr(fastllm_lib, "create_llm_model_fromhf_with_context"):
                     factory = fastllm_lib.create_llm_model_fromhf_with_context
-                    if pd_prefill:
+                    extra = ()
+                    if projection_type:
+                        factory = fastllm_lib.create_llm_model_fromhf_with_projection
+                        extra = (pd_prefill, 4 if projection_type == "fp4" else 8)
+                    elif pd_prefill:
                         factory = getattr(fastllm_lib, "create_pd_prefill_model_fromhf_with_context", factory)
                     self.model = factory(
                         path.encode(), fastllm_data_type_dict[dtype], int4g_groupcnt,
                         ctypes.c_bool(skip_tokenizer), lora.encode(),
                         use_moe_dtype, fastllm_data_type_dict[moe_dtype], moe_int4g_groupcnt,
-                        dtype_config.encode(), max_context_length, rope_scaling.encode())
+                        dtype_config.encode(), max_context_length, rope_scaling.encode(), *extra)
                     if self.model < 0:
                         raise ValueError(fastllm_lib.get_llm_context_result().decode("utf-8", errors="replace"))
                 else:

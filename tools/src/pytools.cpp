@@ -629,13 +629,14 @@ extern "C" {
 
     static int CreateHFModelWithContext(char *path, int dataType, int groupCnt,
             bool skipTokenizer, char *lora, bool useMoe, int moeDataType, int moeGroupCnt,
-            char *dtypeConfigString, int maxLength, char *ropeScaling, bool pdPrefill) {
+            char *dtypeConfigString, int maxLength, char *ropeScaling, bool pdPrefill,
+            fastllm::DataType projectionType = fastllm::DATA_AUTO_NONE) {
         fastllmPytoolsContextResult.clear();
         try {
             std::lock_guard<std::mutex> guard(models.locker);
             auto model = fastllm::CreateLLMModelFromHF(path, (fastllm::DataType)dataType,
                 groupCnt, skipTokenizer, "", lora, false, useMoe, (fastllm::DataType)moeDataType,
-                moeGroupCnt, dtypeConfigString, {maxLength, ropeScaling == nullptr ? "" : ropeScaling}, pdPrefill);
+                moeGroupCnt, dtypeConfigString, {maxLength, ropeScaling == nullptr ? "" : ropeScaling}, pdPrefill, projectionType);
             return models.RegisterLocked(std::move(model));
         } catch (const std::exception &error) {
             fastllmPytoolsContextResult = error.what();
@@ -659,6 +660,18 @@ extern "C" {
             char *dtypeConfigString, int maxLength, char *ropeScaling) {
         return CreateHFModelWithContext(path, dataType, groupCnt, skipTokenizer, lora, useMoe,
                 moeDataType, moeGroupCnt, dtypeConfigString, maxLength, ropeScaling, true);
+    }
+
+    DLL_EXPORT int create_llm_model_fromhf_with_projection(char *path, int dataType, int groupCnt,
+            bool skipTokenizer, char *lora, bool useMoe, int moeDataType, int moeGroupCnt,
+            char *dtypeConfigString, int maxLength, char *ropeScaling, bool pdPrefill, int projectionBits) {
+        if (projectionBits != 4 && projectionBits != 8) {
+            fastllmPytoolsContextResult = "Projection precision must be 4 or 8 bits.";
+            return -1;
+        }
+        return CreateHFModelWithContext(path, dataType, groupCnt, skipTokenizer, lora, useMoe,
+                moeDataType, moeGroupCnt, dtypeConfigString, maxLength, ropeScaling, pdPrefill,
+                projectionBits == 4 ? fastllm::NVFP4_BLOCK_16 : fastllm::FP8_E4M3);
     }
 
     DLL_EXPORT int create_llm_model_from_gguf_with_context(
