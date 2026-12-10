@@ -170,6 +170,7 @@ void *FastllmBorrowCudaTempBuffer(size_t needBytes, size_t *outBytes, bool *outO
         if (outBytes != nullptr) {
             *outBytes = workspaceBytes;
         }
+        FastllmCudaGraphRecordSharedResource(workspace);
         return workspace;
     }
 
@@ -211,6 +212,7 @@ void *FastllmBorrowCudaTempBuffer(size_t needBytes, size_t *outBytes, bool *outO
     if (outBytes != nullptr) {
         *outBytes = holder.size;
     }
+    FastllmCudaGraphRecordSharedResource(holder.data);
     return holder.data;
 }
 

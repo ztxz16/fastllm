@@ -276,6 +276,7 @@ bool FastllmCudaGraphQwen35MoeSelfTest();
 // must still be disjoint; shared library workspaces retain serial dependencies.
 int FastllmCudaGraphBeginIndependentRegion();
 void FastllmCudaGraphRecordCollective();
+void FastllmCudaGraphRecordSharedResource(void *workspace);
 inline bool FastllmCudaGraphSetParallelMarkersEnabled(bool enabled) {
     return FastllmCudaGraphSetQwen35MoeMarkersEnabled(enabled);
 }

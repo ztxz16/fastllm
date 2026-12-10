@@ -654,9 +654,9 @@ static void PrepareFastllmCublasGraphWorkspace(FastllmCublasState *state, int id
     }
 }
 
-// cuBLAS handles retain a persistent workspace outside the temporary pool.
-// Its captured users must remain ordered even with isolated branch scratch.
-static void FastllmCudaGraphRecordSharedResource(void *resource) {
+// Keep graph branches ordered when they write the same external workspace.
+void FastllmCudaGraphRecordSharedResource(void *resource) {
+    if (!resource) return;
     const auto identity = FastllmCudaGraphCurrentCaptureIdentity();
     if (!identity.valid) return;
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);

@@ -21,6 +21,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <vector>
 
 #define MARLIN_NAMESPACE_NAME fastllm_marlin_dense_fp8
 #include "marlin_dense_fp8/kernel.h"
@@ -947,39 +948,20 @@ static bool EnsureFp4Kernels(int device) {
     return ready[device] == 1;
 }
 
-struct CTmpBuf {
-    float *ptr = nullptr;
-    size_t elems = 0;
-    int device = -1;
-};
-
-static CTmpBuf &GetCTmp(int device) {
-    static CTmpBuf bufs[16];
-    if (device < 0 || device >= 16) device = 0;
-    return bufs[device];
-}
-
-static bool EnsureCTmp(int device, size_t elems) {
-    CTmpBuf &b = GetCTmp(device);
-    if (b.device == device && b.ptr != nullptr && b.elems >= elems) return true;
-    // A captured graph keeps this address even when later eager prefills use
-    // larger M tiles. Reserve the largest reduction tile on first use so the
-    // cached buffer never moves underneath an existing FP8/NVFP4 graph.
-    int sms = 0;
-    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) !=
-            cudaSuccess || sms <= 0) return false;
-    elems = std::max(elems, (size_t)sms * 64 * 256);
-    int prev = -1;
-    cudaGetDevice(&prev);
-    if (prev != device) cudaSetDevice(device);
-    if (b.ptr) FastllmCudaFree(b.ptr);
-    FastllmCudaClearThreadError();
-    b.ptr = (float *)FastllmCudaMalloc(elems * sizeof(float));
-    b.elems = (b.ptr && !FastllmCudaGetThreadError()) ? elems : 0;
-    b.device = device;
-    if (!b.ptr) FastllmCudaClearThreadError();
-    if (prev >= 0 && prev != device) cudaSetDevice(prev);
-    return b.ptr != nullptr;
+// A graph keeps this reduction workspace across replays. Allocate the largest
+// tile once per device, outside the transient graph and prefill arenas.
+static float *MarlinReductionWorkspace(int device, int sms) {
+    struct Workspace {
+        std::mutex mutex;
+        void *ptr = nullptr;
+    };
+    static std::vector<Workspace> buffers(FastllmCudaGetDeviceCount());
+    if (device < 0 || size_t(device) >= buffers.size()) return nullptr;
+    auto &buffer = buffers[device];
+    std::lock_guard<std::mutex> lock(buffer.mutex);
+    if (!buffer.ptr && FastllmCudaTryDirectMalloc(&buffer.ptr, size_t(sms) * 64 * 256 * sizeof(float)) !=
+                       FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return nullptr;
+    return static_cast<float *>(buffer.ptr);
 }
 
 }  // namespace
@@ -1032,10 +1014,10 @@ extern "C" bool FastllmCudaMarlinHalfFP8Gemm(
     cudaDeviceGetAttribute(&maxShared, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     if (sms <= 0 || maxShared <= 0) return false;
 
-    // vLLM: c_tmp = sms * max_m_block * max_thread_n
-    int maxMBlock = size_m <= 8 ? 8 : std::min(64, ((size_m + 15) / 16) * 16);
-    size_t cTmpElems = (size_t)sms * maxMBlock * 256;
-    if (!EnsureCTmp(dev, cTmpElems)) return false;
+    float *cTmp = MarlinReductionWorkspace(dev, sms);
+    if (!cTmp) return false;
+    FastllmCudaGraphRecordSharedResource(cTmp);
+    FastllmCudaGraphRecordSharedResource(workspace);
 
     int numGroups = (group_size == -1) ? 1 : (size_k / group_size);
     int groupBlocks = (group_size == -1) ? -1 : (group_size / 16);
@@ -1072,7 +1054,7 @@ extern "C" bool FastllmCudaMarlinHalfFP8Gemm(
             reinterpret_cast<const int4 *>(chunkA),
             reinterpret_cast<const int4 *>(b_q_weight),
             reinterpret_cast<int4 *>(chunkC),
-            reinterpret_cast<int4 *>(GetCTmp(dev).ptr),
+            reinterpret_cast<int4 *>(cTmp),
             nullptr, nullptr,
             reinterpret_cast<const int4 *>(b_scales),
             nullptr, nullptr, nullptr,
@@ -1101,8 +1083,11 @@ static bool BFloat16MXFP8Gemm(
     cudaDeviceGetAttribute(&shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
     // Small-M parallel reduction needs two 16-row fragments per CTA, at
     // most 2 * sms * 16 * 128 floats; this existing workspace is larger.
-    if (sms <= 0 || shared <= 0 || !EnsureCTmp(device, (size_t)sms * 64 * 256))
-        return false;
+    if (sms <= 0 || shared <= 0) return false;
+    float *cTmp = MarlinReductionWorkspace(device, sms);
+    if (!cTmp) return false;
+    FastllmCudaGraphRecordSharedResource(cTmp);
+    FastllmCudaGraphRecordSharedResource(workspace);
     const int tile = columns % 128 != 0 ? 1 : 0;
     // Configure every tail specialization before entering a capture. A later
     // prefill may have a different tail, but the captured scratch never moves.
@@ -1180,7 +1165,7 @@ static bool BFloat16MXFP8Gemm(
             reinterpret_cast<const int4 *>(static_cast<const uint16_t *>(a) + (size_t)row * inner),
             reinterpret_cast<const int4 *>(weight),
             reinterpret_cast<int4 *>(static_cast<char *>(c) + (size_t)row * columns * (floatOutput ? 4 : 2)),
-            reinterpret_cast<int4 *>(GetCTmp(device).ptr), nullptr, nullptr,
+            reinterpret_cast<int4 *>(cTmp), nullptr, nullptr,
             reinterpret_cast<const int4 *>(scales), nullptr, nullptr, nullptr,
             inner / 32, count, columns, inner, inner, workspace,
             false, false, true, shared);
@@ -1270,14 +1255,11 @@ extern "C" bool FastllmCudaMarlinHalfNVFP4Gemm(
         return true;
     }
 
-    int maxMBlock = size_m <= 8
-        ? 8 : std::min(64, ((size_m + 15) / 16) * 16);
-    size_t cTmpElems = (size_t)sms * maxMBlock * 256;
     float *cTmp = static_cast<float *>(c_tmp);
-    if (cTmp == nullptr) {
-        if (!EnsureCTmp(device, cTmpElems)) return false;
-        cTmp = GetCTmp(device).ptr;
-    }
+    if (!cTmp) cTmp = MarlinReductionWorkspace(device, sms);
+    if (!cTmp) return false;
+    FastllmCudaGraphRecordSharedResource(cTmp);
+    FastllmCudaGraphRecordSharedResource(workspace);
 
     const int stages = arch == 75 ? 2 : 4;
     const int numGroups = size_k / 16;
