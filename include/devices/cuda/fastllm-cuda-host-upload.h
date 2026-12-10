@@ -14,12 +14,35 @@
 #include <thread>
 #include <vector>
 #include <deque>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
 #endif
 
 namespace fastllm { namespace cuda {
+
+// These words are also published by the GPU after a system fence. Keep the
+// host operations lock-free and preserve their acquire/release ordering.
+inline unsigned LoadHostSignal(const unsigned *value) {
+#ifdef _MSC_VER
+    static_assert(sizeof(unsigned) == sizeof(long), "32-bit mapped signal required");
+    return static_cast<unsigned>(_InterlockedCompareExchange(
+        reinterpret_cast<volatile long *>(const_cast<unsigned *>(value)), 0, 0));
+#else
+    return __atomic_load_n(value, __ATOMIC_ACQUIRE);
+#endif
+}
+
+inline void StoreHostSignal(unsigned *target, unsigned value) {
+#ifdef _MSC_VER
+    _InterlockedExchange(reinterpret_cast<volatile long *>(target), static_cast<long>(value));
+#else
+    __atomic_store_n(target, value, __ATOMIC_RELEASE);
+#endif
+}
 
 // One helper per device, shared by graph staging and all upload streams.
 // Large copies use two CPUs; small copies stay inline. The helper sleeps
