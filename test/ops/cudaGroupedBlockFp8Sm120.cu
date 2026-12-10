@@ -3,6 +3,7 @@
 // block-FP8 reference needs no GPU GEMM or framework dependency.
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-prefill-workspace.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 #include <cmath>
@@ -29,6 +30,20 @@ float inputValue(int token, int channel) {
 
 float roundHalf(float value) {
     return __half2float(__float2half(value));
+}
+
+template <typename T>
+bool matchesReference(const Data &output, const std::vector<float> &expected, double maxSquaredRelativeError) {
+    std::vector<T> actual(expected.size());
+    FastllmCudaCopyFromDeviceToHost(actual.data(), output.cudaData, actual.size() * sizeof(T));
+    double err = 0, norm = 0;
+    for (size_t j = 0; j < actual.size(); ++j) {
+        double d = static_cast<float>(actual[j]) - expected[j];
+        err += d * d;
+        norm += double(expected[j]) * expected[j];
+    }
+    std::printf("grouped FP8 reference relative L2 %.7g\n", std::sqrt(err / std::max(1., norm)));
+    return err <= norm * maxSquaredRelativeError;
 }
 
 std::unique_ptr<Data> makeWeight(int expert, int n, int k) {
@@ -104,30 +119,39 @@ int main() {
     auto run = [&] {
         return RunCudaGroupedBlockFp8Moe(x, ids, scores, scratch, output, weights.data(), weights.size());
     };
-    auto check = [&] {
-        std::vector<float> actual(expected.size());
-        FastllmCudaCopyFromDeviceToHost(actual.data(), output.cudaData, actual.size() * sizeof(float));
-        double err = 0, norm = 0;
-        for (size_t j = 0; j < actual.size(); ++j) {
-            double d = actual[j] - expected[j];
-            err += d * d;
-            norm += double(expected[j]) * expected[j];
-        }
-        std::printf("grouped FP8 reference relative L2 %.7g\n", std::sqrt(err / std::max(1., norm)));
-        return err <= norm * 1e-7;
-    };
+    auto check = [&] { return matchesReference<float>(output, expected, 1e-7); };
     if (!run()) {
         std::fprintf(stderr, "native block FP8 path was not selected\n");
         return 1;
     }
     if (!check())
         return 1;
+    // A half-input prefill must fit the existing arena, including a ragged last chunk.
+    Data hx(FLOAT16, {rows, hidden}), hout, unusedScratch;
+    hx.Allocate(false);
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < hidden; ++c)
+            reinterpret_cast<half *>(hx.cpuData)[r * hidden + c] = __float2half(inputValue(r, c));
+    hx.ToDevice(CUDA, std::vector<int>{0});
+    auto runHalf = [&] {
+        return RunCudaGroupedBlockFp8Moe(hx, ids, scores, unusedScratch, hout, weights.data(), weights.size());
+    };
+    {
+        auto arena = std::make_shared<CudaWorkspace>(0, 2u << 20);
+        PrefillWorkspaceScope scope(arena);
+        void *occupied = AllocateCudaWorkspace(arena, arena->Capacity());
+        if (!occupied || runHalf() || unusedScratch.cudaData) return 5;
+        void *outputPtr = hout.cudaData;
+        if (!TryFreeCudaWorkspace(occupied) || !runHalf() || hout.dataType != FLOAT16 ||
+            hout.cudaData != outputPtr || unusedScratch.cudaData || arena->LiveBytes() != 0 ||
+            !matchesReference<half>(hout, expected, 4e-6)) return 5;
+    }
     void *graph = nullptr, *exec = nullptr;
     Data coldScratch;
     void *scratchPtr = scratch.cudaData, *outputPtr = output.cudaData;
     if (!FastllmCudaGraphPrepareCaptureDevice() || !FastllmCudaGraphBeginCapture())
         return 2;
-    if (RunCudaGroupedBlockFp8Moe(x, ids, scores, coldScratch, output, weights.data(), weights.size()) ||
+    if (runHalf() || RunCudaGroupedBlockFp8Moe(x, ids, scores, coldScratch, output, weights.data(), weights.size()) ||
         coldScratch.cudaData || !run() || scratch.cudaData != scratchPtr || output.cudaData != outputPtr ||
         !FastllmCudaGraphEndCapture(&graph) || !FastllmCudaGraphInstantiate(graph, &exec))
         return 2;

@@ -2,6 +2,7 @@
 // Both projections share the same compact expert order and scratch.
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
+#include "devices/cuda/fastllm-prefill-workspace.h"
 #include "fastllm-grouped-sm120.cuh"
 #include "cute/tensor.hpp"
 #include "cutlass/detail/blockwise_scale_layout.hpp"
@@ -13,6 +14,8 @@
 #include <cuda_fp8.h>
 #include <algorithm>
 #include <limits>
+#include <memory>
+#include <type_traits>
 
 namespace fastllm {
 namespace {
@@ -150,14 +153,23 @@ __device__ uint32_t packBlock(float4 v, float &scale) {
     return __nv_fp8x4_e4m3(make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv)).__x;
 }
 
-__global__ void packInputs(Workspace w, const float *input, const int *ids, int top, int k) {
+template <class T> __global__ void packInputs(Workspace w, const T *input, const int *ids, int top, int k) {
     int token = blockIdx.x, lane = threadIdx.x % 32;
     int g = blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32;
     if (g >= k / 128)
         return;
     int col = g * 128 + lane * 4;
     float scale;
-    uint32_t q = packBlock(*reinterpret_cast<const float4 *>(input + size_t(token) * k + col), scale);
+    const T *src = input + size_t(token) * k + col;
+    float4 values;
+    if constexpr (std::is_same_v<T, float>) {
+        values = *reinterpret_cast<const float4 *>(src);
+    } else {
+        const auto *pairs = reinterpret_cast<const half2 *>(src);
+        float2 lo = __half22float2(pairs[0]), hi = __half22float2(pairs[1]);
+        values = make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+    uint32_t q = packBlock(values, scale);
     for (int j = 0; j < top; ++j) {
         int route = token * top + j, e = ids[route];
         if (unsigned(e) >= unsigned(w.experts)) {
@@ -199,7 +211,7 @@ __global__ void packActivation(Workspace w, const int *ids, const float *scores,
     }
 }
 
-template <int StaticTop> __global__ void sumRoutes(Workspace w, float *out, int top, int n) {
+template <int StaticTop, class T> __global__ void sumRoutes(Workspace w, T *out, int top, int n) {
     int token = blockIdx.x, col = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
     if (col >= n)
         return;
@@ -214,9 +226,15 @@ template <int StaticTop> __global__ void sumRoutes(Workspace w, float *out, int 
         for (int c = 0; c < 8; ++c)
             acc[c] += __half2float(reinterpret_cast<const half *>(&packed)[c]);
     }
-    float4 *dst = reinterpret_cast<float4 *>(out + size_t(token) * n + col);
-    dst[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
-    dst[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+    T *dst = out + size_t(token) * n + col;
+    if constexpr (std::is_same_v<T, float>) {
+        reinterpret_cast<float4 *>(dst)[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        reinterpret_cast<float4 *>(dst)[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            reinterpret_cast<half2 *>(dst)[j] = __floats2half2_rn(acc[2 * j], acc[2 * j + 1]);
+    }
 }
 
 bool initialize(Gemm &gemm, const Workspace &w, int p, int groups, const KernelHardwareInfo &hw, cudaStream_t stream) {
@@ -240,25 +258,24 @@ bool packedRows(const Data &data) {
     return data.strides.back() == 1 && (data.dims.size() == 1 || data.strides[0] == data.dims[1]);
 }
 
-// Allocate counts elements in the buffer's current dtype. Reusing a narrower
-// allocation as FP32 would overstate its capacity. Capture can only use a
-// buffer that was fully allocated before capture began.
-bool prepareBuffer(Data &buffer, const Data &input, const std::vector<int> &dims, size_t elements, bool capturing) {
-    const bool resident = buffer.dataType == FLOAT32 && buffer.dataDevice == CUDA && buffer.cudaData;
+// A capture may reuse only a preallocated buffer of the requested type.
+bool prepareBuffer(Data &buffer, const Data &input, DataType type, const std::vector<int> &dims, size_t elements, bool capturing) {
+    const size_t bytes = elements * (type == FLOAT16 ? sizeof(half) : sizeof(float));
+    const bool resident = buffer.dataType == type && buffer.dataDevice == CUDA && buffer.cudaData;
     if (buffer.isFake)
         return resident && buffer.dims == dims && packedRows(buffer);
     if (!buffer.expansionDims.empty() && (!resident || buffer.dims != dims || !packedRows(buffer)))
         return false;
-    if (capturing && (!resident || buffer.expansionSize < elements || buffer.expansionBytes / sizeof(float) < elements))
+    if (capturing && (!resident || buffer.expansionSize < elements || buffer.expansionBytes < bytes))
         return false;
     if (!resident && (buffer.expansionSize || buffer.cudaData || buffer.cpuData))
         buffer.FreeSpace();
     buffer.dataDevice = input.dataDevice;
     buffer.dataDeviceIds = input.dataDeviceIds;
-    buffer.dataType = FLOAT32;
+    buffer.dataType = type;
     buffer.Resize(dims);
     buffer.Allocate(false);
-    return buffer.cudaData && buffer.expansionBytes / sizeof(float) >= elements && buffer.expansionSize >= elements;
+    return buffer.cudaData && buffer.expansionBytes >= bytes && buffer.expansionSize >= elements;
 }
 } // namespace
 
@@ -266,12 +283,15 @@ bool RunCudaGroupedBlockFp8Moe(const Data &input, const Data &indices, const Dat
                                Data **weights, int count) {
     int rows = input.dims[0], hidden = input.dims[1], inter = weights[3]->dims[1];
     int top = indices.dims[1], experts = count / 2 - 1;
-    if (hidden % 128 || inter % 128 || weights[2]->blockM != 128 || weights[2]->blockK != 128 ||
+    if ((input.dataType != FLOAT16 && input.dataType != FLOAT32) || hidden % 128 || inter % 128 ||
+        weights[2]->blockM != 128 || weights[2]->blockK != 128 ||
         weights[3]->blockM != 128 || weights[3]->blockK != 128)
         return false;
     if (!packedRows(input) || !packedRows(indices) || !packedRows(scores) ||
         reinterpret_cast<uintptr_t>(input.cudaData) % alignof(float4))
         return false;
+    const bool capturing = FastllmCudaGraphIsCapturingFast();
+    if (input.dataType == FLOAT16 && capturing) return false;
     CudaIndexedMoeSlots slots{};
     if (!GetCudaVectorizedFp8MoeSlots(weights, count, slots))
         return false;
@@ -303,15 +323,34 @@ bool RunCudaGroupedBlockFp8Moe(const Data &input, const Data &indices, const Dat
     }
     if (!chunk)
         return false;
-    const int words = int(workspaceBytes(chunk) / sizeof(float));
-    const bool capturing = FastllmCudaGraphIsCapturingFast();
-    if (!prepareBuffer(scratch, input, {words}, words, capturing) ||
-        !prepareBuffer(output, input, input.dims, size_t(rows) * hidden, capturing))
-        return false;
-    if (reinterpret_cast<uintptr_t>(scratch.cudaData) % alignof(TmaDescriptor) ||
+    // Reserve the required output before lending spare prefill space to scratch.
+    // The ordinary MoE fallback can reuse this output if even one row will not fit.
+    if (!prepareBuffer(output, input, input.dataType, input.dims, size_t(rows) * hidden, capturing)) return false;
+    auto release = [](void *p) { TryFreeCudaWorkspaceAfterStream(p, cudaStreamPerThread); };
+    std::unique_ptr<void, decltype(release)> lease(nullptr, release);
+    void *storage = nullptr;
+    if (input.dataType == FLOAT16) {
+        // The eager half path may borrow prefill memory, never grow the serving pool.
+        const auto &arena = CurrentPrefillWorkspace();
+        while (chunk > 0) {
+            size_t bytes = workspaceBytes(chunk);
+            storage = TryAllocatePrefillTemporary(hw.device_id, bytes);
+            if (!storage && arena && arena->Device() == hw.device_id)
+                storage = AllocateCudaWorkspace(arena, bytes, false);
+            if (storage) break;
+            chunk /= 2;
+        }
+        if (!storage) return false;
+        lease.reset(storage);
+    } else {
+        const int words = int(workspaceBytes(chunk) / sizeof(float));
+        if (!prepareBuffer(scratch, input, FLOAT32, {words}, words, capturing)) return false;
+        storage = scratch.cudaData;
+    }
+    if (reinterpret_cast<uintptr_t>(storage) % alignof(TmaDescriptor) ||
         reinterpret_cast<uintptr_t>(output.cudaData) % alignof(float4))
         return false;
-    Workspace w(scratch.cudaData, chunk * top, experts, hidden, inter, sizes);
+    Workspace w(storage, chunk * top, experts, hidden, inter, sizes);
     auto stream = cudaStreamPerThread;
     Gemm gate, down;
     if (!initialize(gate, w, 0, experts, hw, stream) || !initialize(down, w, 1, experts, hw, stream))
@@ -326,18 +365,23 @@ bool RunCudaGroupedBlockFp8Moe(const Data &input, const Data &indices, const Dat
                                                    {slots.gate, slots.gateScales, 2 * inter, hidden},
                                                    {slots.down, slots.downScales, hidden, inter},
                                                    gate.params().mainloop, down.params().mainloop);
-        packInputs<<<dim3(m, (hidden + 1023) / 1024), 256, 0, stream>>>(
-            w, static_cast<const float *>(input.cudaData) + size_t(begin) * hidden, ids, top, hidden);
-        project(gate, stream);
-        packActivation<<<routes, 128, 0, stream>>>(
-            w, ids, static_cast<const float *>(scores.cudaData) + size_t(begin) * top, inter);
-        project(down, stream);
-        auto *dst = static_cast<float *>(output.cudaData) + size_t(begin) * hidden;
-        dim3 grid(m, (hidden + 1023) / 1024);
-        if (top == 8)
-            sumRoutes<8><<<grid, 128, 0, stream>>>(w, dst, top, hidden);
+        const dim3 grid(m, (hidden + 1023) / 1024);
+        const size_t offset = size_t(begin) * hidden;
+        auto runChunk = [&](const auto *src, auto *dst) {
+            packInputs<<<grid, 256, 0, stream>>>(w, src + offset, ids, top, hidden);
+            project(gate, stream);
+            packActivation<<<routes, 128, 0, stream>>>(
+                w, ids, static_cast<const float *>(scores.cudaData) + size_t(begin) * top, inter);
+            project(down, stream);
+            if (top == 8)
+                sumRoutes<8><<<grid, 128, 0, stream>>>(w, dst + offset, top, hidden);
+            else
+                sumRoutes<0><<<grid, 128, 0, stream>>>(w, dst + offset, top, hidden);
+        };
+        if (input.dataType == FLOAT16)
+            runChunk(static_cast<const half *>(input.cudaData), static_cast<half *>(output.cudaData));
         else
-            sumRoutes<0><<<grid, 128, 0, stream>>>(w, dst, top, hidden);
+            runChunk(static_cast<const float *>(input.cudaData), static_cast<float *>(output.cudaData));
         begin += m;
     }
     return true;

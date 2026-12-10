@@ -6714,7 +6714,7 @@ bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data
                               Data &middle, Data &output, Data **weights, int count) {
     const int rows = input.dims[0], hidden = input.dims[1], top = indices.dims[1];
     const int inter = weights[3]->dims[1];
-    if (!input.cudaData || rows <= 0 || top <= 0 || rows > 65535 / top) return false;
+    if (input.dataType != FLOAT32 || !input.cudaData || rows <= 0 || top <= 0 || rows > 65535 / top) return false;
     CudaIndexedMoeSlots slots{};
     if (!GetCudaIndexedMoeSlots(weights, count, slots)) return false;
     middle.dataDevice = output.dataDevice = input.dataDevice;

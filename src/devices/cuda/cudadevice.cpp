@@ -10936,7 +10936,7 @@ namespace fastllm {
 
     static bool TryCudaResidentFp8MoE(Data &input, Data &output, Data &index, Data &score,
             Data &middle, Data **weights, int count, float sharedScale, MoeGateType gateType) {
-        if (input.dataType != FLOAT32 || input.dataDevice != CUDA || !input.cudaData ||
+        if ((input.dataType != FLOAT32 && input.dataType != FLOAT16) || input.dataDevice != CUDA || !input.cudaData ||
             input.dims.size() != 2 || !weights || count < 4 ||
             count % 2 || (weights[0] && sharedScale != 0) || !weights[2] || !weights[3] ||
             weights[2]->dataType != FP8_E4M3 || weights[3]->dataType != FP8_E4M3 ||
@@ -10948,7 +10948,7 @@ namespace fastllm {
         if (top <= 0 || inter <= 0 || hidden <= 0 || inter % 4 || hidden % 4 ||
             weights[2]->blockM % 4 || weights[3]->blockM % 4 || weights[2]->dims[1] != hidden ||
             weights[2]->dims[0] != 2 * inter || weights[3]->dims[0] != hidden) return false;
-        if (rows > 1 && TryCudaTritonMergeMOEFp8Indexed(input, output, index, score,
+        if (input.dataType == FLOAT32 && rows > 1 && TryCudaTritonMergeMOEFp8Indexed(input, output, index, score,
                 rows, top, middle, weights, count, sharedScale, gateType)) return true;
         if (rows > 64) {
 #ifdef FASTLLM_HAS_GROUPED_BLOCK_FP8_SM120
