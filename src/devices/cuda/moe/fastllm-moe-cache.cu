@@ -11,6 +11,9 @@
 
 #include "fastllm-cuda.cuh"
 #include "utils/host_nvfp4.h"
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12030
+#include "devices/cuda/fastllm-cuda-launch.cuh"
+#endif
 #include "fastllm-cuda-v41-gguf.h"
 #if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
 #include "devices/cuda/fastllm-moe-graph-timing.cuh"
@@ -30,6 +33,7 @@
 #include "fastllm-moe-stages.cuh"
 #include "devices/moe_decode_scheduler.h"
 #include "devices/moe_exchange.h"
+#include "devices/cuda/fastllm-nvfp4-split-policy.h"
 #include "devices/cuda/fastllm-moe-exchange.h"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "devices/moe_frequency_policy.h"
@@ -369,6 +373,7 @@ struct DecodePolicyState {
 
 struct NativeMoeMailbox;
 struct PageableExpertSource;
+struct NVFP4Split;
 void FinishNativeMoeMailbox(struct DeviceCache &cache, bool observe);
 
 struct DeviceCache {
@@ -435,6 +440,7 @@ struct DeviceCache {
     std::unique_ptr<PureBatchWorkspace> pureBatch;
     std::shared_ptr<NativeMoeMailbox> nativeMailbox;
     std::shared_ptr<PageableExpertSource> pageableSource;
+    std::shared_ptr<NVFP4Split> nvfp4Split;
     std::shared_ptr<FastllmCudaMoeExpertParallel> batchHybrid;
     std::array<uint64_t, 8> cooperativeStats{};
     std::array<std::array<uint64_t, 8>, 4> phaseStats{};
@@ -566,6 +572,10 @@ bool StandardNativeGGUFSupported(const OffloadGroup &group) {
 
 // The source adapter also serves graph-selected cache misses without CUDA calls on its CPU producer.
 #ifndef USE_ROCM
+bool NVFP4CpuSplitEnabled() {
+    const char *value = std::getenv("FASTLLM_NVFP4_CPU_SPLIT");
+    return !value || std::strcmp(value, "0") != 0;
+}
 #include "fastllm-moe-exchange.cuh"
 #endif
 #include "fastllm-moe-pageable-source.cuh"
@@ -1942,9 +1952,58 @@ __device__ __forceinline__ void AccumulateCompactE4M3(
     }
 }
 
+// Extract directly from the source word. The pseudo-float keeps the
+// original sign bit and magnitude, including negative zero and subnormals.
+template<int N>
+__device__ __forceinline__ float NVFP4WordValue(uint32_t word) {
+    static_assert(N >= 0 && N < 8);
+    constexpr int shift = 22 - 4 * N;
+    uint32_t magnitude;
+    if constexpr (shift >= 0) magnitude = word << shift;
+    else magnitude = word >> -shift;
+    const uint32_t sign = (word << (28 - 4 * N)) & 0x80000000u;
+    return __uint_as_float(sign | (magnitude & 0x01c00000u));
+}
+
+struct CompactNVFP4Activations {
+    float4 low, high;
+};
+
+template <bool VectorInput, typename T>
+__device__ __forceinline__ CompactNVFP4Activations LoadCompactNVFP4Activations(
+        const T *activation, int word) {
+    const int offset = word << 3;
+    float4 a, b;
+    if constexpr (VectorInput) {
+        static_assert(std::is_same_v<T, float>);
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 12090
+        // LaunchNVFP4Cache checks both bases. Each word advances by 32 bytes.
+        // Keep the Down read after cudaGridDependencySynchronize.
+        asm volatile("ld.global.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=f"(a.x), "=f"(a.y), "=f"(a.z), "=f"(a.w),
+              "=f"(b.x), "=f"(b.y), "=f"(b.z), "=f"(b.w)
+            : "l"(activation + offset) : "memory");
+#else
+        const auto *p = reinterpret_cast<const float4 *>(activation + offset);
+        a = p[0];
+        b = p[1];
+#endif
+    } else {
+        a = make_float4(ActivationTraits<T>::ToFloat(activation[offset]),
+                        ActivationTraits<T>::ToFloat(activation[offset + 1]),
+                        ActivationTraits<T>::ToFloat(activation[offset + 2]),
+                        ActivationTraits<T>::ToFloat(activation[offset + 3]));
+        b = make_float4(ActivationTraits<T>::ToFloat(activation[offset + 4]),
+                        ActivationTraits<T>::ToFloat(activation[offset + 5]),
+                        ActivationTraits<T>::ToFloat(activation[offset + 6]),
+                        ActivationTraits<T>::ToFloat(activation[offset + 7]));
+    }
+    return {a, b};
+}
+
 template <typename T>
-__device__ __forceinline__ void AccumulateCompactE4M3WordPair(
-        const T *activation, int word, const uint8_t *weight, int row,
+__device__ __forceinline__ void AccumulateCompactE4M3Values(
+        CompactNVFP4Activations values, int word, const uint8_t *weight, int row,
         int rows, int columns, int scaleCols, float globalScale,
         float &lowSum, float &highSum) {
     const int packedPerRow = columns >> 1;
@@ -1957,31 +2016,28 @@ __device__ __forceinline__ void AccumulateCompactE4M3WordPair(
     const float scale = ActivationTraits<T>::E4M3ToFloat(
         scaleData[static_cast<size_t>(row) * scaleCols + (word >> 1)]) *
         globalScale;
-    const int offset = word << 3;
-    const uint8_t packed01 = static_cast<uint8_t>(packed);
-    const uint8_t packed23 = static_cast<uint8_t>(packed >> 8);
-    const uint8_t packed45 = static_cast<uint8_t>(packed >> 16);
-    const uint8_t packed67 = static_cast<uint8_t>(packed >> 24);
+    const float4 a = values.low, b = values.high;
     const float low =
-        ActivationTraits<T>::ToFloat(activation[offset]) *
-            NVFP4PseudoToFloat(packed01 & 0xf) +
-        ActivationTraits<T>::ToFloat(activation[offset + 1]) *
-            NVFP4PseudoToFloat(packed01 >> 4) +
-        ActivationTraits<T>::ToFloat(activation[offset + 2]) *
-            NVFP4PseudoToFloat(packed23 & 0xf) +
-        ActivationTraits<T>::ToFloat(activation[offset + 3]) *
-            NVFP4PseudoToFloat(packed23 >> 4);
+        a.x * NVFP4WordValue<0>(packed) +
+        a.y * NVFP4WordValue<1>(packed) +
+        a.z * NVFP4WordValue<2>(packed) +
+        a.w * NVFP4WordValue<3>(packed);
     const float high =
-        ActivationTraits<T>::ToFloat(activation[offset + 4]) *
-            NVFP4PseudoToFloat(packed45 & 0xf) +
-        ActivationTraits<T>::ToFloat(activation[offset + 5]) *
-            NVFP4PseudoToFloat(packed45 >> 4) +
-        ActivationTraits<T>::ToFloat(activation[offset + 6]) *
-            NVFP4PseudoToFloat(packed67 & 0xf) +
-        ActivationTraits<T>::ToFloat(activation[offset + 7]) *
-            NVFP4PseudoToFloat(packed67 >> 4);
+        b.x * NVFP4WordValue<4>(packed) +
+        b.y * NVFP4WordValue<5>(packed) +
+        b.z * NVFP4WordValue<6>(packed) +
+        b.w * NVFP4WordValue<7>(packed);
     lowSum += (low * NVFP4MagicScale()) * scale;
     highSum += (high * NVFP4MagicScale()) * scale;
+}
+
+template <bool VectorInput = false, typename T>
+__device__ __forceinline__ void AccumulateCompactE4M3WordPair(
+        const T *activation, int word, const uint8_t *weight, int row,
+        int rows, int columns, int scaleCols, float globalScale,
+        float &lowSum, float &highSum) {
+    AccumulateCompactE4M3Values<T>(LoadCompactNVFP4Activations<VectorInput>(activation, word),
+        word, weight, row, rows, columns, scaleCols, globalScale, lowSum, highSum);
 }
 
 __device__ __forceinline__ float ReduceVirtual64(
@@ -1998,11 +2054,21 @@ __device__ __forceinline__ float ReduceVirtual64(
     return half + __shfl_sync(0xffffffffu, half, 16);
 }
 
-template <typename T, int RowPairsPerBlock>
+template <typename T, int RowPairsPerBlock, bool Vector2048x512 = false>
 __global__ void FastllmNVFP4OffloadGateExactWideKernel(
         const T *input, const int32_t *routeSlots,
         const uint8_t *records, T *output, int topk, int hidden, int inter,
         int scaleCols, size_t recordStride, size_t scalesOffset) {
+    if constexpr (Vector2048x512) {
+        hidden = 2048;
+        inter = 512;
+        scaleCols = 128;
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12030
+        // Signal even for blocks skipped by the CPU routing mask. Only a
+        // programmatically dependent Down may start before Gate/Up ends.
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * RowPairsPerBlock + warp;
@@ -2021,13 +2087,21 @@ __global__ void FastllmNVFP4OffloadGateExactWideKernel(
     float gateLow = 0.0f, gateHigh = 0.0f;
     float upLow = 0.0f, upHigh = 0.0f;
     const int words = hidden >> 3;
-    for (int word = lane; word < words; word += 32) {
-        AccumulateCompactE4M3WordPair(
-            input, word, record, row, inter * 2, hidden, scaleCols,
+    auto accumulate = [&](int word) {
+        const auto values = LoadCompactNVFP4Activations<Vector2048x512>(input, word);
+        AccumulateCompactE4M3Values<T>(
+            values, word, record, row, inter * 2, hidden, scaleCols,
             globalScales[0], gateLow, gateHigh);
-        AccumulateCompactE4M3WordPair(
-            input, word, record, row + inter, inter * 2, hidden,
+        AccumulateCompactE4M3Values<T>(
+            values, word, record, row + inter, inter * 2, hidden,
             scaleCols, globalScales[1], upLow, upHigh);
+    };
+    if constexpr (Vector2048x512) {
+        // Overlap two iterations' loads without reordering the FP32 sums.
+#pragma unroll 2
+        for (int word = lane; word < words; word += 32) accumulate(word);
+    } else {
+        for (int word = lane; word < words; word += 32) accumulate(word);
     }
     const float gate = ReduceVirtual64(gateLow, gateHigh);
     const float up = ReduceVirtual64(upLow, upHigh);
@@ -2193,29 +2267,44 @@ __global__ void FastllmNVFP4OffloadDownExactWideKernel(
 // Hybrid execution publishes each expert independently; its final router
 // reduction is a separate operator. Map a half-warp to an output, without
 // allocating inactive expert warps or synchronizing unrelated routes.
-template <typename T, int Rows = 16>
+template <typename T, int Rows = 16, bool Vector2048x512 = false, bool Dependent = false>
 __global__ void FastllmNVFP4DownExpertsKernel(const T *input,
         const int32_t *routeSlots, const uint8_t *records, float *output,
         int inter, int hidden, int scaleCols, size_t recordStride,
         size_t downOffset, size_t scalesOffset,
         const int32_t *routeMap = nullptr, const uint64_t *slotOffsets = nullptr,
         const int32_t *activeRouteCount = nullptr, int firstRoute = 0) {
+    if constexpr (Vector2048x512) {
+        hidden = 2048;
+        inter = 512;
+        scaleCols = 32;
+    }
     const int row = blockIdx.x * Rows + threadIdx.x / 16;
     const int lane = threadIdx.x & 15;
     const int route = firstRoute + blockIdx.y;
     if (row >= hidden || (activeRouteCount && route >= *activeRouteCount)) return;
     const int slot = routeSlots[route];
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12030
+    // The routing table was committed before Gate/Up. Its output activation
+    // is the first dependent read and must wait for all producing blocks.
+    // The split join can stage scores while Down computes the GPU rows.
+    // Trigger before returning for a route that was assigned to the CPU.
+    if constexpr (Dependent) fastllm::cuda_launch::DependencyStart();
+#endif
+    // A CPU route still needs a zero GPU row on every replay.
+    if (slot < 0) {
+        if (lane == 0) output[size_t(routeMap ? routeMap[route] : route) * hidden + row] = 0.0f;
+        return;
+    }
     float low0 = 0, high0 = 0, low1 = 0, high1 = 0;
-    if (slot >= 0) {
-        const uint8_t *record = records + (slotOffsets ? slotOffsets[slot] : size_t(slot) * recordStride);
-        const float scale = reinterpret_cast<const float *>(record + scalesOffset)[2];
-        for (int word = lane; word < (inter >> 3); word += 32) {
-            AccumulateCompactE4M3WordPair(input + size_t(route) * inter, word,
-                record + downOffset, row, hidden, inter, scaleCols, scale, low0, high0);
-            if (word + 16 < (inter >> 3))
-                AccumulateCompactE4M3WordPair(input + size_t(route) * inter, word + 16,
-                    record + downOffset, row, hidden, inter, scaleCols, scale, low1, high1);
-        }
+    const uint8_t *record = records + (slotOffsets ? slotOffsets[slot] : size_t(slot) * recordStride);
+    const float scale = reinterpret_cast<const float *>(record + scalesOffset)[2];
+    for (int word = lane; word < (inter >> 3); word += 32) {
+        AccumulateCompactE4M3WordPair<Vector2048x512>(input + size_t(route) * inter, word,
+            record + downOffset, row, hidden, inter, scaleCols, scale, low0, high0);
+        if (word + 16 < (inter >> 3))
+            AccumulateCompactE4M3WordPair<Vector2048x512>(input + size_t(route) * inter, word + 16,
+                record + downOffset, row, hidden, inter, scaleCols, scale, low1, high1);
     }
     const unsigned mask = __activemask();
     for (int offset = 8; offset > 0; offset >>= 1) {
@@ -2247,12 +2336,43 @@ bool CanBorrowCompactPair(const fastllm::Data &gate, const fastllm::Data &down, 
 
 #include "fastllm-moe-nvfp4-batch.cuh"
 
-template <typename T>
+template <typename T, typename Cache>
 bool LaunchNVFP4Cache(const fastllm::Data &input, fastllm::Data &gateOutput,
                        fastllm::Data &output, const OffloadLayout &layout,
-                       const DeviceCache &cache, const float *scores, int topk,
-                       float *perExpert = nullptr, const FastllmCudaMoeStageEvents &events = {}) {
+                       const Cache &cache, const float *scores, int topk,
+                       float *perExpert = nullptr, const FastllmCudaMoeStageEvents &events = {},
+                       bool *dependentDown = nullptr) {
+    if (dependentDown) *dependentDown = false;
     if (SupportsNVFP4WideDecode(layout)) {
+        if constexpr (std::is_same_v<T, float>) {
+            if (perExpert && layout.hidden == 2048 && layout.inter == 512 &&
+                layout.gateScaleCols == 128 && layout.downScaleCols == 32 &&
+                !((uintptr_t(input.cudaData) | uintptr_t(gateOutput.cudaData)) & 31)) {
+                constexpr int pairs = 8, rows = 8;
+                FastllmNVFP4OffloadGateExactWideKernel<float, pairs, true>
+                    <<<dim3(512 / pairs, topk), pairs * 32, 0, cudaStreamPerThread>>>(
+                        static_cast<const float *>(input.cudaData), cache.routeSlots, cache.records,
+                        static_cast<float *>(gateOutput.cudaData), topk, 2048, 512, 128,
+                        layout.recordStride, layout.scalesOffset);
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12030
+                if (!events.downReady && !events.gateDone && !events.downStart && FastllmCudaRuntimeArch() >= 90) {
+                    if (dependentDown) *dependentDown = true;
+                    return fastllm::cuda_launch::Launch<FastllmNVFP4DownExpertsKernel<float, rows, true, true>>(
+                        dim3(2048 / rows, topk), dim3(rows * 16), 0, cudaStreamPerThread,
+                        static_cast<const float *>(gateOutput.cudaData), cache.routeSlots, cache.records,
+                        perExpert, 512, 2048, 32, layout.recordStride, layout.downOffset, layout.scalesOffset,
+                        static_cast<const int32_t *>(nullptr), static_cast<const uint64_t *>(nullptr),
+                        static_cast<const int32_t *>(nullptr), 0);
+                }
+#endif
+                if (!FastllmMoeWaitDown(events)) return false;
+                FastllmNVFP4DownExpertsKernel<float, rows, true>
+                    <<<dim3(2048 / rows, topk), rows * 16, 0, cudaStreamPerThread>>>(
+                        static_cast<const float *>(gateOutput.cudaData), cache.routeSlots, cache.records,
+                        perExpert, 512, 2048, 32, layout.recordStride, layout.downOffset, layout.scalesOffset);
+                return cudaGetLastError() == cudaSuccess;
+            }
+        }
         constexpr int rowPairsPerBlock = 4;
         const dim3 gateGrid(
             (layout.inter + rowPairsPerBlock - 1) / rowPairsPerBlock,
@@ -6612,6 +6732,8 @@ bool fastllm::RunMoeExchange(const Data &input, const Data &ids, const Data &sco
                                       score + size_t(i) * x.topk, x.topk))
             throw std::runtime_error("Failed to run the mounted expert exchange");
     }
+    if (input.dims[0] > 1 && x.history)
+        x.ObservePrompt(table, index, input.dims[0], group->layout.experts, int(group->tableKeys.size()));
     return true;
 }
 #endif
@@ -6896,3 +7018,8 @@ bool FastllmCudaCreateNativeMoeReplayGraph(void *graph, void *const *handles, in
     return false;
 #endif
 }
+
+#ifndef USE_ROCM
+#include "fastllm-nvfp4-split.cuh"
+#include "fastllm-host-nvfp4-graph.cuh"
+#endif

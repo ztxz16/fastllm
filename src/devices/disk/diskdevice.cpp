@@ -476,6 +476,37 @@ namespace fastllm {
         ReadDiskPartRange(part, 0, part.bytes, dst);
     }
 
+    bool CopyDiskNVFP4Record(const Data &weight, uint8_t *destination) {
+        if (!weight.isDiskWeight || weight.dataType != NVFP4_BLOCK_16_E4M3 ||
+            weight.dims.size() != 2 || weight.blockK != 1 || weight.blockM != 16) return false;
+        const size_t codes = GetNVFP4WeightBytes(weight.dims[0], weight.dims[1]);
+        const size_t scales = GetNVFP4ScaleBytes(weight.dims[0], weight.dims[1], 1, 16);
+        size_t dataBytes = 0, scaleBytes = 0;
+        for (const auto &part : weight.diskWeightParts) {
+            size_t offset;
+            if (part.isScalePart) {
+                if (part.scaleOffset != scaleBytes || part.bytes > scales - scaleBytes) return false;
+                offset = codes + scaleBytes;
+                scaleBytes += part.bytes;
+            } else {
+                if (part.sourceDataType != weight.dataType || part.bytes > codes - dataBytes) return false;
+                offset = dataBytes;
+                dataBytes += part.bytes;
+            }
+            if (!destination) continue;
+            const int fd = GetDiskFileCache().Get(part.fileName);
+            if (fd < 0) return false;
+            for (size_t done = 0; done < part.bytes;) {
+                const auto n = pread(fd, destination + offset + done, part.bytes - done,
+                                         part.fileOffset + done);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return false;
+                done += n;
+            }
+        }
+        return dataBytes == codes && scaleBytes == scales;
+    }
+
     static float BF16ToFloat(uint16_t v) {
         uint32_t u = (uint32_t)v << 16;
         float ret;

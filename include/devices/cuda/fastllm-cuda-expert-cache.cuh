@@ -28,6 +28,8 @@ struct ExpertCacheView {
 
 namespace expert_cache_detail {
 
+struct AlwaysAdmit { static constexpr bool selective = false; };
+
 struct Candidate {
     unsigned long long age;
     int slot;
@@ -65,11 +67,12 @@ __device__ __forceinline__ Candidate BlockMin(Candidate value,
 
 // CachedItems == 0 scans metadata in tiles instead of imposing a maximum cache
 // size or allocating an array proportional to capacity in shared memory.
-template<int Threads, int CachedItems, int MaxQueries>
-__global__ void LruEnsureKernel(
+template<int Threads, int CachedItems, int MaxQueries, class Admission, int ScanSlots = 0>
+__device__ __forceinline__ void LruEnsureBlock(
         ExpertCacheView cache, const int32_t *indices, int keyBase,
         int numExperts, int queries, int32_t *routeSlots,
-        int32_t *missingExperts, int32_t *missingSlots, int32_t *numMissing) {
+        int32_t *missingExperts, int32_t *missingSlots, int32_t *numMissing,
+        Admission admission) {
     __shared__ int keys[MaxQueries];
     __shared__ int resident[MaxQueries];
     __shared__ int firstMissing[MaxQueries];
@@ -124,6 +127,25 @@ __global__ void LruEnsureKernel(
     __syncthreads();
     if (misses == 0) return;
 
+    // A selective caller provides at least 2 * queries slots. The last
+    // queries slots are reusable scratch. Prefill may have populated some
+    // of them, so a hit in this batch must still be honored and protected.
+    const int scratch = end - queries;
+    int nextScratch = scratch;
+    static_assert(!ScanSlots || (Admission::selective && !CachedItems && ScanSlots >= MaxQueries),
+                  "rotating eviction windows need space for the full request");
+    // A bounded rotating window affects victim selection only. Hit lookup
+    // still consults the whole partition, including any protected scratch hit.
+    int scanBegin = cache.slotBegin;
+    int scanEnd = Admission::selective ? scratch : end;
+    if constexpr (ScanSlots > 0) {
+        const int regular = scratch - cache.slotBegin;
+        if (regular > ScanSlots) {
+            const int windows = 1 + (regular - 1) / ScanSlots;
+            scanBegin += min(int(unsigned(tick) % windows) * ScanSlots, regular - ScanSlots);
+            scanEnd = scanBegin + ScanSlots;
+        }
+    }
     unsigned long long ages[CachedItems > 0 ? CachedItems : 1];
     if constexpr (CachedItems > 0) {
         #pragma unroll
@@ -131,6 +153,10 @@ __global__ void LruEnsureKernel(
             int slot = cache.slotBegin + tid + i * Threads;
             unsigned long long age = slot < end ? cache.lastUsed[slot] : ULLONG_MAX;
             ages[i] = age == tick ? ULLONG_MAX : age;
+            if constexpr (Admission::selective) {
+                if (slot >= scratch) ages[i] = ULLONG_MAX;
+                else if (age != tick) ages[i] = admission.Rank(cache.slotKeys[slot], age, tick);
+            }
         }
     }
     for (int m = 0; m < misses; ++m) {
@@ -142,20 +168,37 @@ __global__ void LruEnsureKernel(
                 if (slot < end) best = Earlier(best, Candidate{ages[i], slot});
             }
         } else {
-            for (int slot = cache.slotBegin + tid; slot < end; slot += Threads) {
+            // Large partitions cannot keep all ages in registers. Apply
+            // the same protection and admission rules during each scan.
+            for (int slot = scanBegin + tid; slot < scanEnd; slot += Threads) {
                 unsigned long long age = cache.lastUsed[slot];
-                best = Earlier(best, Candidate{age == tick ? ULLONG_MAX : age, slot});
+                if (age == tick) continue;
+                if constexpr (Admission::selective)
+                    age = admission.Rank(cache.slotKeys[slot], age, tick);
+                best = Earlier(best, Candidate{age, slot});
             }
         }
         best = BlockMin<Threads>(best, warps);
         if (tid == 0) {
             victims[m] = best.slot;
-            if constexpr (CachedItems == 0) cache.lastUsed[best.slot] = tick;
+            if constexpr (Admission::selective) {
+                if (!admission.Keep(incoming[m], cache.slotKeys[best.slot], tick)) {
+                    // At most queries - misses slots can be current hits.
+                    while (cache.lastUsed[nextScratch] == tick) ++nextScratch;
+                    victims[m] = nextScratch++;
+                    admission.Bypass();
+                }
+            }
+            // A bypass consumes scratch only. Its proposed victim must
+            // remain eligible for a subsequent admission in this batch.
+            if constexpr (CachedItems == 0) cache.lastUsed[victims[m]] = tick;
         }
+        if constexpr (Admission::selective) __syncthreads();
         if constexpr (CachedItems > 0) {
             #pragma unroll
             for (int i = 0; i < CachedItems; ++i)
-                if (cache.slotBegin + tid + i * Threads == best.slot) ages[i] = ULLONG_MAX;
+                if (cache.slotBegin + tid + i * Threads ==
+                    (Admission::selective ? victims[m] : best.slot)) ages[i] = ULLONG_MAX;
         }
         __syncthreads();
     }
@@ -167,10 +210,15 @@ __global__ void LruEnsureKernel(
             if (cache.hostKeyToSlot) cache.hostKeyToSlot[oldKey] = -1;
         }
         int key = incoming[m];
-        cache.slotKeys[slot] = key;
-        cache.keyToSlot[key] = slot;
-        if (cache.hostKeyToSlot) cache.hostKeyToSlot[key] = slot;
-        cache.lastUsed[slot] = tick;
+        if (Admission::selective && slot >= scratch) {
+            cache.slotKeys[slot] = -1;
+            cache.lastUsed[slot] = 0;
+        } else {
+            cache.slotKeys[slot] = key;
+            cache.keyToSlot[key] = slot;
+            if (cache.hostKeyToSlot) cache.hostKeyToSlot[key] = slot;
+            cache.lastUsed[slot] = tick;
+        }
         missingExperts[m] = key - keyBase;
         missingSlots[m] = slot;
     }
@@ -180,6 +228,17 @@ __global__ void LruEnsureKernel(
             routeSlots[q] = victims[missingRank[q]];
 }
 
+template<int Threads, int CachedItems, int MaxQueries, class Admission, int ScanSlots = 0>
+__global__ void LruEnsureKernel(
+        ExpertCacheView cache, const int32_t *indices, int keyBase,
+        int numExperts, int queries, int32_t *routeSlots,
+        int32_t *missingExperts, int32_t *missingSlots, int32_t *numMissing,
+        Admission admission) {
+    LruEnsureBlock<Threads, CachedItems, MaxQueries, Admission, ScanSlots>(
+        cache, indices, keyBase, numExperts, queries, routeSlots,
+        missingExperts, missingSlots, numMissing, admission);
+}
+
 template<int Threads, int MaxQueries>
 inline void Launch(ExpertCacheView cache, const int32_t *indices,
                    int keyBase, int numExperts, int queries,
@@ -187,10 +246,10 @@ inline void Launch(ExpertCacheView cache, const int32_t *indices,
                    int32_t *missing, cudaStream_t stream) {
     if ((cache.slotCount ? cache.slotCount : cache.slots) <= Threads * 16)
         LruEnsureKernel<Threads, 16, MaxQueries><<<1, Threads, 0, stream>>>(
-            cache, indices, keyBase, numExperts, queries, routes, experts, slots, missing);
+            cache, indices, keyBase, numExperts, queries, routes, experts, slots, missing, AlwaysAdmit{});
     else
         LruEnsureKernel<Threads, 0, MaxQueries><<<1, Threads, 0, stream>>>(
-            cache, indices, keyBase, numExperts, queries, routes, experts, slots, missing);
+            cache, indices, keyBase, numExperts, queries, routes, experts, slots, missing, AlwaysAdmit{});
 }
 } // namespace expert_cache_detail
 

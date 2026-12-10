@@ -4500,6 +4500,14 @@ if (UNIT_TEST)
         add_test(NAME cuda_nvfp4_compact_moe COMMAND cuda_nvfp4_compact_moe_test)
         set_tests_properties(cuda_nvfp4_compact_moe PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
 
+        if (NOT USE_ROCM)
+            add_executable(cuda_host_nvfp4_graph_test test/basic/test_cuda_host_nvfp4_graph.cpp)
+            target_link_libraries(cuda_host_nvfp4_graph_test PRIVATE fastllm ${FASTLLM_TEST_CUDART})
+            target_include_directories(cuda_host_nvfp4_graph_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            add_test(NAME cuda_host_nvfp4_graph COMMAND cuda_host_nvfp4_graph_test)
+            set_tests_properties(cuda_host_nvfp4_graph PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+        endif()
+
         add_executable(cuda_moe_cache_test test/basic/test_cuda_moe_cache.cu)
         target_link_libraries(cuda_moe_cache_test PRIVATE fastllm)
         set_target_properties(cuda_moe_cache_test PROPERTIES

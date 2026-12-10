@@ -26,12 +26,54 @@ __device__ __forceinline__ void CommitExpertExchange(ExchangeView view, int base
 // A prompt runs all its rows in one layer before advancing to the next.
 // Save just the suffix covered by the decode reuse window. The cache step
 // identifies which layers actually belong to the same pass.
+struct NVFP4PromptTable {
+    static_assert(16 * kMaxTopK <= 256, "prompt suffix must fit the merge block");
+    unsigned long long end;
+    int rows;
+    int32_t ids[16 * kMaxTopK];
+};
+
+__global__ void RecordNVFP4Prompt(NVFP4PromptTable *table, const unsigned long long *step,
+                                  const int32_t *ids, int rows, int topk) {
+    if (!threadIdx.x) {
+        table->end = *step;
+        table->rows = rows;
+    }
+    const int n = min(rows, 16) * topk;
+    if (threadIdx.x < n) table->ids[threadIdx.x] = ids[size_t(rows) * topk - n + threadIdx.x];
+}
+
+__global__ void SeedNVFP4Reuse(const NVFP4PromptTable *prompt, fastllm::NVFP4Reuse *history,
+                               int layers, int experts, int topk) {
+    const int layer = blockIdx.x, first = blockIdx.y * blockDim.x;
+    const auto &table = prompt[layer], &last = prompt[layers - 1];
+    const int rows = last.rows;
+    if (table.rows != rows || last.end - table.end != size_t(layers - 1 - layer) * rows) return;
+    __shared__ unsigned touches[256];
+    const int lane = threadIdx.x;
+    touches[lane] = 0;
+    __syncthreads();
+    const int n = min(rows, 16);
+    if (lane < n * topk) {
+        const unsigned expert = unsigned(table.ids[lane]) - unsigned(first);
+        if (expert < blockDim.x) atomicOr(touches + expert, 1u << (n - 1 - lane / topk));
+    }
+    __syncthreads();
+    if (first + lane >= experts || !touches[lane]) return;
+    auto &key = history[layer * experts + first + lane];
+    const auto epoch = fastllm::NVFP4Reuse::Sweep(last.end, layers);
+    key = {epoch, key.Recent(epoch) | touches[lane]};
+}
+
 struct ExpertExchange {
     int device, topk, limit;
     bool numa, seeded = false, active = false, discard = false;
     fastllm::MoeExchangePlan plan;
     fastllm::MoeExchangeLoad *load = nullptr; // valid only until Seed commits
     ExchangeView view;
+    fastllm::NVFP4Reuse *history = nullptr;
+    NVFP4PromptTable *prompt = nullptr;
+    const unsigned long long *step = nullptr;
     std::vector<fastllm::Data *> tensors;
     std::unordered_set<const fastllm::Data *> managed;
     std::vector<std::unique_ptr<uint8_t[]>> payloads;
@@ -39,8 +81,18 @@ struct ExpertExchange {
     ExpertExchange(int d, int k, int n, bool placement)
         : device(d), topk(k), limit(n), numa(placement) {}
     ~ExpertExchange() {
+        if (history) cudaFree(history);
         if (view.homes) cudaFree(view.homes);
         if (view.owners) cudaFree(view.owners);
+    }
+
+    void ObservePrompt(int table, const int32_t *ids, int rows, int experts, int layers) const {
+        RecordNVFP4Prompt<<<1, 16 * kMaxTopK, 0, cudaStreamPerThread>>>(prompt + table, step, ids, rows, topk);
+        checkCudaErrors("NVFP4 prompt routes", cudaGetLastError());
+        if (table + 1 != layers) return;
+        const dim3 grid(layers, (experts + 255) / 256);
+        SeedNVFP4Reuse<<<grid, 256, 0, cudaStreamPerThread>>>(prompt, history, layers, experts, topk);
+        checkCudaErrors("NVFP4 prompt history", cudaGetLastError());
     }
 
     bool Plan(const OffloadGroup &group, DeviceCache &cache) {
@@ -73,6 +125,7 @@ struct ExpertExchange {
             cudaMalloc(&view.homes, keyBytes) != cudaSuccess ||
             cudaMalloc(&view.owners, slotBytes + sizeof(unsigned)) != cudaSuccess ||
             cudaMemset(view.Arrivals(), 0, sizeof(unsigned)) != cudaSuccess) return false;
+        InitHistory(group, cache);
         for (int slot = 0; slot < view.exclusive; ++slot) {
             int key = plan.owners[slot];
             auto *dst = cache.records + size_t(slot) * l.recordStride;
@@ -106,6 +159,23 @@ struct ExpertExchange {
         }
         seeded = true;
         return true;
+    }
+
+    void InitHistory(const OffloadGroup &group, const DeviceCache &cache) {
+        // Prefill may precede graph construction. Keep this optional state
+        // with the exchange so captured and eager calls see the same history.
+        if (topk > 1 && cache.slots >= 2 * topk && NVFP4CpuSplitEnabled()) {
+            const size_t bytes = group.totalRecords * sizeof(*history) + group.tableKeys.size() * sizeof(*prompt);
+            if (cudaMalloc(&history, bytes) == cudaSuccess &&
+                cudaMemsetAsync(history, 0, bytes, cudaStreamPerThread) == cudaSuccess) {
+                prompt = reinterpret_cast<NVFP4PromptTable *>(history + group.totalRecords);
+                step = cache.step;
+            } else {
+                cudaGetLastError();
+                if (history) cudaFree(history);
+                history = nullptr;
+            }
+        }
     }
 
     void Publish(const OffloadGroup &group, const DeviceCache &cache) {

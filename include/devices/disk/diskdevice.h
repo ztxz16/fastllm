@@ -197,6 +197,7 @@ namespace fastllm {
     private:
         bool direct;
     };
+    bool CopyDiskNVFP4Record(const Data &weight, uint8_t *destination);
 }
 
 #endif

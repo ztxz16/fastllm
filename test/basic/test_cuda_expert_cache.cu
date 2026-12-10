@@ -129,8 +129,88 @@ static void Run(const std::vector<Request> &requests, int experts, int records,
     if(exec) Check(cudaGraphExecDestroy(exec)); if(g) Check(cudaGraphDestroy(g)); Check(cudaStreamDestroy(stream));
     std::printf("PASS slots=%d experts=%d topk=%d threads=%d graph=%d steps=%zu passes=%d\n",slots,experts,k,threads,graph,n,passes);
 }
+struct SelectiveTestPolicy {
+    static constexpr bool selective = true;
+    int *bypassed;
+    __device__ unsigned long long Rank(int key, unsigned long long age, unsigned long long) const {
+        return key == 0 ? 1000 : age;
+    }
+    __device__ bool Keep(int key, int, unsigned long long) const { return key == 10; }
+    __device__ void Bypass() const { ++*bypassed; }
+};
+
+template<int CachedItems>
+static void TestScratch() {
+    Buffer<int> map(16), owners(8), ids(4), routes(4), missing(4), slots(4), count(1), bypassed(1);
+    Buffer<unsigned long long> ages(8), clock(1);
+    Mirror mirror(16);
+    std::vector<int> initial(16, -1);
+    for (int i = 0; i < 8; ++i) initial[i] = mirror.host[i] = i;
+    map.put(initial);
+    owners.put({0,1,2,3,4,5,6,7});
+    ages.put({1,2,3,4,5,6,7,8});
+    clock.put({8});
+    bypassed.clear();
+    fastllm::cuda::ExpertCacheView cache{map.data, owners.data, ages.data, clock.data,
+                                        nullptr, nullptr, 8, mirror.device};
+    auto ensure = [&](std::vector<int> r) {
+        ids.put(r);
+        fastllm::cuda::expert_cache_detail::LruEnsureKernel<128,CachedItems,4><<<1,128>>>(
+            cache, ids.data, 0, 16, 4, routes.data, missing.data, slots.data, count.data,
+            SelectiveTestPolicy{bypassed.data});
+        Check(cudaGetLastError());
+        Check(cudaDeviceSynchronize());
+        const auto index = map.get();
+        if (!std::equal(index.begin(), index.end(), mirror.host)) throw std::runtime_error("stale host mirror");
+    };
+    // A prefill hit in scratch slot 4 must survive both temporary loads.
+    // The promoted key takes slot 1, preserving the older but hotter key 0.
+    ensure({4,8,9,10});
+    if (routes.get() != std::vector<int>({4,5,6,1}) || owners.get() != std::vector<int>({0,10,2,3,4,-1,-1,7}) ||
+        map.get()[8] != -1 || map.get()[9] != -1 || bypassed.get()[0] != 2)
+        throw std::runtime_error("invalid scratch routing or protected eviction");
+    ensure({10,8,8,-1});
+    if (count.get()[0] != 1 || routes.get() != std::vector<int>({1,4,4,-1}) || bypassed.get()[0] != 3)
+        throw std::runtime_error("temporary record was cached or duplicate recopy");
+    ensure({11,12,13,14});
+    if (routes.get() != std::vector<int>({4,5,6,7}) || bypassed.get()[0] != 7)
+        throw std::runtime_error("all-temporary replay exceeded scratch");
+    std::puts("PASS scratch, resident hits, protected eviction, duplicate and invalid routes");
+}
+
+template<int Window>
+static void TestLargeAdmission() {
+    constexpr int capacity = 5745, n = capacity + 4;
+    Buffer<int> map(n), owners(capacity), ids(4), routes(4), missing(4), slots(4), count(1), bypassed(1);
+    Buffer<unsigned long long> ages(capacity), clock(1);
+    std::vector<int> keys(capacity), index(n,-1);
+    std::vector<unsigned long long> age(capacity, 7);
+    for (int i=0; i<capacity; ++i) keys[i]=index[i]=i;
+    // Key 10 is the only admissible miss. The oldest slot lies beyond
+    // 4096, and must remain eligible after bypassing an earlier key.
+    index[10]=-1; keys[10]=capacity; index[capacity]=10;
+    index[8]=-1; keys[8]=capacity+1; index[capacity+1]=8;
+    age[5400]=1; age[0]=0; age[capacity-1]=0;
+    map.put(index); owners.put(keys); ages.put(age); clock.put({9}); bypassed.clear();
+    ids.put({8,10,capacity-4,capacity+2});
+    fastllm::cuda::ExpertCacheView cache{map.data,owners.data,ages.data,clock.data,nullptr,nullptr,capacity};
+    fastllm::cuda::expert_cache_detail::LruEnsureKernel<256,0,4,SelectiveTestPolicy,Window><<<1,256>>>(
+        cache,ids.data,0,n,4,routes.data,missing.data,slots.data,count.data,SelectiveTestPolicy{bypassed.data});
+    Check(cudaGetLastError());
+    const auto got=map.get();
+    if (routes.get()!=std::vector<int>({capacity-3,5400,capacity-4,capacity-2}) ||
+        got[8]!=-1 || got[10]!=5400 || got[5400]!=-1 || got[capacity+2]!=-1 ||
+        got[0]!=0 || got[capacity-4]!=capacity-4 || bypassed.get()[0]!=2)
+        throw std::runtime_error("large selective cache corrupted a hit, victim or scratch slot");
+    std::puts("PASS 5745-slot selective admission");
+}
+
 int main(int argc,char **argv) {
     try {
+        if (argc < 3) {
+            TestScratch<16>(); TestScratch<0>();
+            TestLargeAdmission<0>(); TestLargeAdmission<512>();
+        }
         if(argc>=3) {
             std::ifstream file(argv[1],std::ios::binary); int row[16]; std::vector<Request> requests;
             while(file.read(reinterpret_cast<char *>(row),sizeof(row))) {
