@@ -43,6 +43,11 @@ namespace fastllm {
         int groupCnt, bool skipTokenizer, const std::string &modelConfig, const std::string &loraPath,
         bool weightOnly, bool useMoeDataType, DataType moeDataType, int moeGroupCnt,
         const std::string &dtypeConfigString, const ContextOptions &contextOptions, bool pdPrefillOnly);
+    std::unique_ptr<basellm> CreateLLMModelFromHF(const std::string &modelPath, DataType linearDataType,
+        int groupCnt, bool skipTokenizer, const std::string &modelConfig, const std::string &loraPath,
+        bool weightOnly, bool useMoeDataType, DataType moeDataType, int moeGroupCnt,
+        const std::string &dtypeConfigString, const ContextOptions &contextOptions, bool pdPrefillOnly,
+        DataType projectionType);
     
     void ExportLLMModelFromHF(const std::string &modelPath, 
                             DataType linearDataType, 

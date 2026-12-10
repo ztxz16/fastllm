@@ -4,6 +4,7 @@
 #include "model.h"
 #include "fastllm.h"
 #include "weights/safetensors_source.h"
+#include "weights/projection_quantization.h"
 #include "weights/hy4_flash_experts.h"
 #include "weights/row_concat.h"
 #include "executor.h"
@@ -12,6 +13,7 @@
 #endif
 #include <sstream>
 #include <fstream>
+#include <future>
 #include <regex>
 #include <iomanip>
 #include <cstdlib>
@@ -962,12 +964,17 @@ namespace fastllm {
             std::vector<uint8_t> raw(part.bytes);
             if (!file.seekg(part.fileOffset) || !file.read((char *)raw.data(), raw.size()))
                 throw std::runtime_error("Cannot read " + it->first + " from " + part.fileName);
-            if (part.sourceDataType != loadType) {
-                std::vector<uint8_t> converted(count * (loadType == FLOAT32 ? 4 : 2));
-                ConvertDataType(raw.data(), part.sourceDataType, converted.data(), loadType, count);
-                raw.swap(converted);
+            if (loadType == FP8_E4M3 || loadType == NVFP4_BLOCK_16) {
+                LoadQuantizedProjection(tensor, loadType, part.sourceDataType,
+                                        reinterpret_cast<const uint16_t *>(raw.data()));
+            } else {
+                if (part.sourceDataType != loadType) {
+                    std::vector<uint8_t> converted(count * (loadType == FLOAT32 ? 4 : 2));
+                    ConvertDataType(raw.data(), part.sourceDataType, converted.data(), loadType, count);
+                    raw.swap(converted);
+                }
+                tensor.CreateFromOriData(WeightType::AUTO, loadType, raw.data(), nullptr, nullptr, -1);
             }
-            tensor.CreateFromOriData(WeightType::AUTO, loadType, raw.data(), nullptr, nullptr, -1);
             bytes += part.bytes;
             it = deferredDenseWeights.erase(it);
         }
@@ -1187,6 +1194,7 @@ namespace fastllm {
         float *minsBuffer = nullptr, *scalesBuffer = nullptr;
         int blockK = -1, blockM = -1;
         std::shared_ptr<const TensorSource> source;
+        DataType projectionFormat = DATA_AUTO_NONE; // Only applies to the original tensor name.
 
         SafeTensorItem() {} 
 
@@ -1661,26 +1669,11 @@ namespace fastllm {
         }
 
         void ReadRawData(void *output, size_t outputBytes) const {
-            AssertInFastLLM(
-                output != nullptr && outputBytes == this->bytes,
-                "SafeTensorItem.ReadRawData error: destination size does not match tensor " +
-                this->tensorName + ".");
-            FILE *file = fopen(this->fileName.c_str(), "rb");
-            AssertInFastLLM(
-                file != nullptr,
-                "SafeTensorItem.ReadRawData error: cannot open tensor file for " +
-                this->tensorName + ".");
-#if defined(_WIN32) || defined(_WIN64)
-            _fseeki64(file, this->data_offsets[0], 0);
-#else
-            fseek(file, this->data_offsets[0], 0);
-#endif
-            const size_t readBytes = fread(output, 1, outputBytes, file);
-            fclose(file);
-            AssertInFastLLM(
-                readBytes == outputBytes,
-                "SafeTensorItem.ReadRawData error: failed to read tensor " +
-                this->tensorName + ".");
+            if (!output || outputBytes != bytes)
+                throw std::runtime_error("Invalid safetensors range: " + tensorName);
+            std::ifstream file(fileName, std::ios::binary);
+            if (!file.seekg(data_offsets[0]) || !file.read(static_cast<char *>(output), outputBytes))
+                throw std::runtime_error("Cannot read " + tensorName + " from " + fileName);
         }
 
         // compressed-tensors' asymmetric pack-quantized layout keeps the
@@ -2362,6 +2355,22 @@ namespace fastllm {
         weight.cpuData = tensor.buffer;
         tensor.buffer = nullptr;
         return true;
+    }
+
+    static DataType SelectDenseProjectionFormat(const SafeTensorItem &tensor, const std::string &name,
+                                                DataType mapped, DataType requested) {
+        if (tensor.source || (tensor.dtype != "BF16" && tensor.dtype != "F16") ||
+            tensor.intShape.size() != 2 || tensor.intShape[0] <= 0 || tensor.intShape[1] <= 0 ||
+            name != tensor.tensorName || !StringEndWith(name, ".weight") ||
+            name.find(".mlp.experts.") != std::string::npos) return DATA_AUTO_NONE;
+        // Restrict the policy to registered target-model linears and the
+        // explicitly FP16 vision matrices. External draft models keep their own policy.
+        const bool vision = StringStartWith(name, "model.visual.") && mapped == FLOAT16;
+        const bool text = mapped == DATA_AUTO_LINEAR && (name == "lm_head.weight" ||
+            StringStartWith(name, "model.language_model.") || StringStartWith(name, "mtp."));
+        if (!text && !vision) return DATA_AUTO_NONE;
+        if (StringEndWith(name, ".mlp.gate.weight")) return FLOAT16;
+        return DenseProjectionType(requested, tensor.intShape[0], tensor.intShape[1]);
     }
 
     static bool ResolveAwqUnquantizedDataType(const std::string &sourceDataType,
@@ -3277,8 +3286,9 @@ namespace fastllm {
 
     extern std::map <DataType, std::vector <std::string> > dataTypeNames;
 
-    void ParseDataType(std::string weightName, std::vector <std::pair <std::string, std::string> > &dtypeRules, 
-                        DataType &dataType, int &groupCnt, int &ggmlType) {
+    static bool ParseDataType(const std::string &weightName,
+                              const std::vector<std::pair<std::string, std::string>> &dtypeRules,
+                              DataType &dataType, int &groupCnt, int &ggmlType) {
         std::string matchedType = "";
         for (int i = 0; i < dtypeRules.size(); i++) {
             std::regex pattern(dtypeRules[i].first);
@@ -3326,7 +3336,8 @@ namespace fastllm {
                     }
                 }
             }
-        }        
+        }
+        return !matchedType.empty();
     }
 
     static bool IsExportLinearAutoDataType(DataType dataType) {
@@ -5286,6 +5297,16 @@ namespace fastllm {
                                                     DataType linearDataType, int groupCnt, bool skipTokenizer, const std::string &modelConfig,
                                                     const std::string &loraPath, bool weightOnly, bool useMoeDataType, DataType moeDataType, int moeGroupCnt,
                                                     const std::string &dtypeConfigString, const ContextOptions &contextOptions, bool pdPrefillOnly) {
+        return CreateLLMModelFromHF(modelPath, linearDataType, groupCnt, skipTokenizer, modelConfig,
+                loraPath, weightOnly, useMoeDataType, moeDataType, moeGroupCnt, dtypeConfigString,
+                contextOptions, pdPrefillOnly, DATA_AUTO_NONE);
+    }
+
+    std::unique_ptr<basellm> CreateLLMModelFromHF(const std::string &modelPath, DataType linearDataType,
+            int groupCnt, bool skipTokenizer, const std::string &modelConfig, const std::string &loraPath,
+            bool weightOnly, bool useMoeDataType, DataType moeDataType, int moeGroupCnt,
+            const std::string &dtypeConfigString, const ContextOptions &contextOptions, bool pdPrefillOnly,
+            DataType projectionType) {
         if (moeGroupCnt == -1) {
             moeGroupCnt = groupCnt;
         }
@@ -5468,6 +5489,10 @@ namespace fastllm {
         std::unique_ptr<basellm> modelOwner(CreateModelWithType(modelType));
         basellm *model = modelOwner.get();
         model->pdPrefillOnly = pdPrefillOnly;
+        if (projectionType != DATA_AUTO_NONE &&
+            (model->model_struct != "qwen4_exp" || (projectionType != FP8_E4M3 && projectionType != NVFP4_BLOCK_16))) {
+            throw std::invalid_argument("--projection_type requires a Qwen4-Exp family safetensors model and fp8 or fp4.");
+        }
         if (isJsonModel) {
             ((GraphLLMModel*)model)->graphLLMModelConfig->Init(modelConfig);
         }
@@ -5783,10 +5808,11 @@ namespace fastllm {
                 allWeightNames.insert(weightName);
                 auto dataType = defaultLinearType(it.second, tensorName);
                 int ggmlType = -1;
+                bool explicitRule = false;
                 if (canApplyDtypeRule(weightName, it.second) &&
                     dtypeRules.size() > 0) {
                     int groupCnt = -1;
-                    ParseDataType(weightName, dtypeRules, dataType, groupCnt, ggmlType);
+                    explicitRule = ParseDataType(weightName, dtypeRules, dataType, groupCnt, ggmlType);
 
                     // 如果原始权重不是FP8_E4M3格式，目前不做转换
                     if (tensor.dtype != "F8_E4M3" && dataType == DataType::FP8_E4M3) {
@@ -5827,6 +5853,15 @@ namespace fastllm {
                     dataType = oriDataType = tensor.source->StoredType();
                 if (tensor.dtype == "I64") {
                     dataType = DataType::INT32PARAM;
+                }
+                if (projectionType != DATA_AUTO_NONE && !explicitRule) {
+                    const auto format = SelectDenseProjectionFormat(tensor, weightName, it.second, projectionType);
+                    if (format != DATA_AUTO_NONE) {
+                        if (tensor.bytes != (uint64_t)tensor.intShape[0] * tensor.intShape[1] * sizeof(uint16_t))
+                            throw std::runtime_error("Invalid projection weight size: " + weightName);
+                        tensor.projectionFormat = format;
+                        dataType = it.second == FLOAT16 ? FLOAT16 : format;
+                    }
                 }
                 if (it.second == DATA_AUTO_CONV) {
                     std::vector <int> realShape = tensor.intShape;
@@ -5874,7 +5909,6 @@ namespace fastllm {
                          });
 
         // 4.2 读取
-        std::vector <std::thread*> threads;
         int threadNum = std::min(16, std::max(4, (int)GetAlivePool()->threads.size()));
         std::mutex locker;
         int cnt = 0;
@@ -5900,12 +5934,25 @@ namespace fastllm {
         std::vector <std::string> serialTensors, parallelTensors;
         serialTensors.reserve(tensors.size());
         parallelTensors.reserve(tensors.size());
+        std::map<DataType, int> projectionCounts;
         for (auto &tensorName : tensors) {
+            if (projectionType != DATA_AUTO_NONE) {
+                const auto &tensor = safeTensors.itmeDict.at(tensorName);
+                if (tensor.projectionFormat != DATA_AUTO_NONE) {
+                    if (GetDiskLazyWeightType(model, tensorName, tensor.bytes, mergeIndex) != WeightType::NONE)
+                        throw std::invalid_argument("--projection_type requires memory-resident projections: " + tensorName);
+                    ++projectionCounts[tensor.projectionFormat];
+                }
+            }
             if (model->ShouldLoadWeightSeriallyBeforeOthers(tensorName, tensorMap[tensorName])) {
                 serialTensors.push_back(tensorName);
             } else {
                 parallelTensors.push_back(tensorName);
             }
+        }
+        if (projectionType != DATA_AUTO_NONE) {
+            printf("[FastLLM] Projection loading plan: %d block FP8, %d NVFP4, %d FP16 routers.\n",
+                   projectionCounts[FP8_E4M3], projectionCounts[NVFP4_BLOCK_16], projectionCounts[FLOAT16]);
         }
         tensors.swap(parallelTensors);
         loadProgressTotal = std::max(1, (int)serialTensors.size() + (int)tensors.size());
@@ -6051,13 +6098,6 @@ namespace fastllm {
                             if (canApplyDtypeRule(weightName, it.second) &&
                                 dtypeRules.size() > 0) {
                                 ParseDataType(weightName, dtypeRules, dataType, curGroupCnt, ggmlType);
-/*
-                                printf("weight \"%s\" -> %s", weightName.c_str(), dataTypeNames[dataType][0].c_str());
-                                if (DefaultGroupCnts.find(dataType) != DefaultGroupCnts.end()) {
-                                    printf("%d", curGroupCnt);
-                                }
-                                printf("\n");
-*/
                             }
                             if (isAwqModel) {
                                 ResolveAwqUnquantizedDataType(tensor.dtype, dataType);
@@ -6133,6 +6173,12 @@ namespace fastllm {
 
                             if (tensor.source && tensor.source->StoredType() != DATA_AUTO_NONE)
                                 dataType = oriDataType = tensor.source->StoredType();
+                            const DataType format = tensor.projectionFormat != DATA_AUTO_NONE && weightName == tensorName
+                                ? tensor.projectionFormat : DATA_AUTO_NONE;
+                            if (format != DATA_AUTO_NONE) {
+                                oriDataType = tensor.dtype == "BF16" ? BFLOAT16 : FLOAT16;
+                                dataType = destinationWeight->dataType;
+                            }
                             WeightType diskLazyWeightType = GetDiskLazyWeightType(
                                 model, weightName, tensor.bytes, mergeIndex);
                             bool diskLazyWeight = diskLazyWeightType != WeightType::NONE;
@@ -6152,7 +6198,8 @@ namespace fastllm {
                                 part.sourceDataType = stored;
                                 std::lock_guard<std::mutex> lock(model->deferredDenseWeightsMutex);
                                 model->deferredDenseWeights.emplace(weightName,
-                                    basellm::DeferredDenseWeight{std::move(part), oriDataType});
+                                    basellm::DeferredDenseWeight{std::move(part),
+                                        format != DATA_AUTO_NONE ? format : oriDataType});
                             } else if (diskLazyWeight) {
                                 if (packedInt4Info.isAffine) {
                                     ErrorInFastLLM(
@@ -6229,6 +6276,10 @@ namespace fastllm {
                                         weightShapeTensor,
                                         packedInt4Info.groupCnt);
                                     scaleTensor.ClearBuffer();
+                                } else if (format != DATA_AUTO_NONE) {
+                                    tensor.ClearBuffer();
+                                    tensor.buffer = new uint8_t[tensor.bytes];
+                                    tensor.ReadRawData(tensor.buffer, tensor.bytes);
                                 } else if (scaleTensorName == "") {
                                     tensor.CreateBuffer(oriDataType);
                                 } else if(!isAwqModel) {
@@ -6339,7 +6390,10 @@ namespace fastllm {
                                         tensor.Transpose(oriDataType);
                                     }
                                     Data &loadedWeight = *destinationWeight;
-                                    if (!TryAdoptSafeTensorBuffer(
+                                    if (format != DATA_AUTO_NONE) {
+                                        LoadQuantizedProjection(loadedWeight, format, oriDataType,
+                                            reinterpret_cast<const uint16_t *>(tensor.buffer));
+                                    } else if (!TryAdoptSafeTensorBuffer(
                                             loadedWeight, tensor, oriDataType,
                                             tensorMap[tensorName].size() == 1,
                                             it.second == DATA_AUTO_CONV,
@@ -6546,6 +6600,14 @@ namespace fastllm {
                     }
         };
 
+        auto loadParts = [&](const std::vector<std::pair<int, int>> &ranges) {
+            std::vector<std::future<void>> workers;
+            for (const auto &range : ranges) {
+                if (range.first < range.second)
+                    workers.push_back(std::async(std::launch::async, loadSafeTensorRange, range.first, range.second));
+            }
+            for (auto &worker : workers) worker.get();
+        };
         activeTensors = &serialTensors;
         int serialStart = 0;
         while (serialStart < (int)serialTensors.size()) {
@@ -6568,30 +6630,14 @@ namespace fastllm {
             if (groupThreadNum <= 1) {
                 loadSafeTensorRange(serialStart, serialEnd);
             } else {
-                std::vector <std::thread*> groupThreads;
-                auto groupParts = buildSafeTensorParts(serialTensors, serialStart, serialEnd, groupThreadNum);
-                for (auto &part : groupParts) {
-                    if (part.first < part.second) {
-                        groupThreads.push_back(new std::thread(loadSafeTensorRange, part.first, part.second));
-                    }
-                }
-                for (int i = 0; i < groupThreads.size(); i++) {
-                    groupThreads[i]->join();
-                    delete groupThreads[i];
-                }
+                loadParts(buildSafeTensorParts(serialTensors, serialStart, serialEnd, groupThreadNum));
             }
             model->OnWeightLoadGroupFinished();
             serialStart = serialEnd;
         }
         activeTensors = &tensors;
 
-        for (int i = 0; i < threadNum; i++) {
-            threads.push_back(new std::thread(loadSafeTensorRange, parts[i].first, parts[i].second));
-        }
-        for (int i = 0; i < threads.size(); i++) {
-            threads[i]->join();
-            delete threads[i];
-        }
+        loadParts(parts);
         model->OnWeightLoadGroupFinished();
         model->OnModelWeightsLoaded();
 

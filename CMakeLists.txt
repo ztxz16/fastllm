@@ -1472,6 +1472,12 @@ if (UNIT_TEST)
     set_tests_properties(weight_source PROPERTIES TIMEOUT 60
         PASS_REGULAR_EXPRESSION "PASS: compound weight sources and common row concatenation")
 
+    add_executable(projection_quantization_test test/basic/test_projection_quantization.cpp)
+    target_link_libraries(projection_quantization_test PRIVATE fastllm)
+    add_test(NAME projection_quantization COMMAND projection_quantization_test)
+    set_tests_properties(projection_quantization PROPERTIES
+        PASS_REGULAR_EXPRESSION "Projection quantization passed")
+
     add_executable(exl3_test test/basic/test_exl3.cpp)
     target_link_libraries(exl3_test PRIVATE fastllm)
     add_test(NAME exl3_cpu COMMAND exl3_test)
