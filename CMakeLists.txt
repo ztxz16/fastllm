@@ -5023,6 +5023,12 @@ if (UNIT_TEST)
                 LABELS cuda TIMEOUT 60 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
         endforeach()
 
+        add_executable(cuda_nvfp4_graph_and_topk_test test/cuda/test_nvfp4_graph_and_topk.cpp)
+        target_link_libraries(cuda_nvfp4_graph_and_topk_test PRIVATE fastllm)
+        target_include_directories(cuda_nvfp4_graph_and_topk_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        fastllm_add_checked_test(cuda_nvfp4_graph_and_topk cuda_nvfp4_graph_and_topk_test "ALL REGRESSION CHECKS PASSED" 180)
+        set_tests_properties(cuda_nvfp4_graph_and_topk PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
         add_executable(customAllReduceRegression test/ops/customAllReduceRegression.cpp)
         target_link_libraries(customAllReduceRegression fastllm)
         target_include_directories(customAllReduceRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

@@ -5809,22 +5809,36 @@ bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Dat
 
     auto fastllmCublasHandle = getFastllmCublasHandle();
     half *cudaFp16Input = (half *) FastllmCudaMalloc((size_t)n * m * sizeof(half));
-    half *cudaFp16Output = (half *) FastllmCudaMalloc((size_t)n * k * sizeof(half));
 
     size_t wsBytes = 0;
     bool ownScratch = false;
-    half *cudaFp16Weight = (half *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(half), &wsBytes, &ownScratch);
-    size_t bytesPerRow = (size_t)m * sizeof(half);
-    int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
+    const size_t bytesPerRow = (size_t)m * sizeof(half);
+    const size_t requestBytes = FastllmDequantPanelBytes(k, bytesPerRow);
+    half *cudaFp16Weight = (half *) FastllmBorrowDequantScratch(requestBytes, &wsBytes, &ownScratch);
+    auto releaseScratch = [&] {
+        if (cudaFp16Input) FastllmCudaFree(cudaFp16Input);
+        FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
+    };
+    auto fail = [&](const char *message) -> bool {
+        releaseScratch();
+        FastllmCudaFinishInput(input, cudaInput);
+        if (output.dataDevice != fastllm::CUDA && cudaOutput) FastllmCudaFree(cudaOutput);
+        if (FastllmCudaGraphMemoryPoolActive() && FastllmCudaGraphIsCapturingFast()) {
+            FastllmCudaSetThreadError();
+            return false;
+        }
+        throw std::runtime_error(message);
+    };
+    if (!cudaInput || !cudaOutput || !cudaFp16Input || !cudaFp16Weight || wsBytes < bytesPerRow)
+        return fail("NVFP4 FP32 projection workspace unavailable");
+    const int maxRowsPerChunk = std::min<size_t>(k, std::min(wsBytes, requestBytes) / bytesPerRow);
 
     int len = n * m;
     int threadPerBlock = std::min(256, len);
     FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaInput, cudaFp16Input, len);
 
-    const __half h_alpha = __float2half_rn(1.0f);
-    const __half h_beta = __float2half_rn(0.0f);
-    cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_16F, ComputeType = CUDA_R_16F;
-    cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+    const float h_alpha = 1.0f;
+    const float h_beta = 0.0f;
     int dequantThreads = std::min(256, m);
 
     for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
@@ -5833,31 +5847,22 @@ bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Dat
             (uint8_t*)weight.cudaData,
             cudaFp16Weight, m, packedBytesPerRow, kOff, planar, compactScales);
 
-        status = cublasGemmEx(fastllmCublasHandle,
+        const auto status = cublasGemmEx(fastllmCublasHandle,
                               CUBLAS_OP_T, CUBLAS_OP_N,
                               kc, n, m,
-                              &h_alpha, cudaFp16Weight, AType,
-                              m, cudaFp16Input, BType,
+                              &h_alpha, cudaFp16Weight, CUDA_R_16F,
+                              m, cudaFp16Input, CUDA_R_16F,
                               m, &h_beta,
-                              cudaFp16Output + kOff, CType,
-                              k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
-        if (status != CUBLAS_STATUS_SUCCESS) {
-            printf("Error: cublas error (MatMulFloatNVFP4Block16).\n");
-            throw("cublas error");
-            exit(0);
-        }
+                              cudaOutput + kOff, CUDA_R_32F,
+                              k, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS) return fail("cuBLAS NVFP4 FP32 projection failed");
     }
 
-    len = n * k;
-    threadPerBlock = std::min(256, len);
-    FastllmCudaHalf2FloatKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaFp16Output, cudaOutput, len);
     if (bias.dims.size() > 0) {
         FastllmCudaBiasKernel <<< n, 256 >>>(cudaOutput, cudaBiasData, k);
     }
 
-    FastllmCudaFree(cudaFp16Input);
-    FastllmCudaFree(cudaFp16Output);
-    FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
+    releaseScratch();
     FastllmCudaFinishInput(input, cudaInput);
     FastllmCudaFinishOutput(output, cudaOutput);
     return true;
@@ -6260,7 +6265,14 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
         FastllmCudaFinishOutput(output, cudaOutput);
         return true;
     }
-    if (FastllmCudaNVFP4UseGemv(n)) {
+    bool useGemv = FastllmCudaNVFP4UseGemv(n);
+#ifndef USE_ROCM
+    // The canonical draft down weight needs BF16 output range on every GPU.
+    // Before Ampere, cuBLAS cannot run the BF16 GEMM used for larger batches.
+    if (!useGemv && weight.dataType == fastllm::NVFP4_BLOCK_16 && FastllmCudaRuntimeArch() < 80)
+        useGemv = true;
+#endif
+    if (useGemv) {
         LaunchFastllmGemmNVFP4Block16Layout(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
             cudaBiasData, n, m, k, (int)packedBytesPerRow, planar, compactScales);
         FastllmCudaFinishInput(input, cudaInput);
