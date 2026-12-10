@@ -1066,10 +1066,8 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
         void *ptr = nullptr;
         ~Scratch() { if (ptr) FastllmCudaFree(ptr); }
     } scratch;
-    auto useWsDown = [useFp8Opt](int n) { return useFp8Opt && n >= 512; };
-    auto partialBytes = [&](int n) {
-        const int splits = useWsDown(n) ? kHcDownWsSplits : HcFp8DownSplits(n);
-        return size_t(n) * LR * splits * sizeof(float);
+    auto partialBytes = [](int n) {
+        return size_t(n) * LR * HcFp8DownSplits(n) * sizeof(float);
     };
     const size_t downBytes = fp8 ? std::max(rows != finalTile ? partialBytes(regularTile) : size_t(0),
                                              partialBytes(finalTile)) : ltWsBytes;
@@ -1262,8 +1260,9 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
             first += cnt;
             continue;
         }
-        if (useWsDown(cnt)) {
-            LaunchHcFp8DownWs5(tile.downInput, downB128, downScales,
+        // Preserve the reference split-K grouping before SiLU and FP16 rounding.
+        if (useFp8Opt && cnt >= 512 && HcFp8DownSplits(cnt) == kHcDownWsSplits) {
+            LaunchHcFp8DownWs(tile.downInput, downB128, downScales,
                 static_cast<float *>(ltWs), lowRank, cnt, stream);
         } else if (fp8) {
             auto launch = [&](auto partitions) {
