@@ -511,7 +511,7 @@ bool TryBatchGdnConvolution(const Data &qkv, const Data &weight, const std::vect
 }
 
 bool LaunchBatchGdnConv1DIndirect(const Data &qkv, const Data &weight,
-                                  const void *deviceSpec, int count, int maxSeq,
+                                  const void *deviceSpec, int count,
                                   Data &output);
 bool LaunchBatchGdnCaptureUpdatesIndirect(const Data &qkv, const Data &alpha, const Data &beta,
                                           const Data &aLog, const Data &dtBias,
@@ -535,9 +535,7 @@ bool TryBatchGdnSequenceConvolution(const Data &qkv, const Data &weight,
     const int channels = qkv.dims[2];
     if (!PrepareOutput(output, FLOAT32, qkv.dims, device)) return false;
     if (deviceSpec) {
-        int maxSeq = 0;
-        for (const auto &r : rows) maxSeq = std::max(maxSeq, r.seqLen);
-        return LaunchBatchGdnConv1DIndirect(qkv, weight, deviceSpec, int(rows.size()), maxSeq, output);
+        return LaunchBatchGdnConv1DIndirect(qkv, weight, deviceSpec, int(rows.size()), output);
     }
     std::vector<FastllmCudaQwen4BatchGdnConvItem> items;
     items.reserve(rows.size());

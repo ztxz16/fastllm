@@ -12770,7 +12770,7 @@ namespace fastllm {
         int maxBs = std::min(limit, maxPrecap);
         const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : nativeDrafts;
         const int verifyRows = drafts + 1;
-        if (maxBs < 1 || verifyRows > 8) return;
+        if (maxBs < 1 || verifyRows > (nativeDrafts ? 9 : 8)) return;
         const auto &cache = isTp ? threadTpState->ranks.front()->servingCache : servingCache;
         const int stride = hasDraft ? cache->graphBatchStride : 0;
         if (stride) maxBs = limit;

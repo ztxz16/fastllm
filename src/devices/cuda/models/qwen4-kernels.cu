@@ -14555,14 +14555,14 @@ bool FillBatchConv1DSpec(void *hostOut, const std::vector<GdnSeqConvRow> &rows,
                          int totalRows, int channels, int device) {
     using namespace fastllm;
     const int count = int(rows.size());
-    if (!hostOut || count <= 0 || count > 65535 || channels <= 0) return false;
+    if (!hostOut || count <= 0 || count > 65535 || channels <= 0 || totalRows <= 0) return false;
     auto *dst = static_cast<Qwen4BatchConv1DItem *>(hostOut);
     for (int i = 0; i < count; ++i) {
         const auto &it = rows[i];
         if (!it.convState || !Qwen4DenseCudaTensor(*it.convState, device) ||
             it.convState->dataType != FLOAT32 || it.convState->Count(0) != uint64_t(channels) * 4 ||
             (reinterpret_cast<uintptr_t>(it.convState->cudaData) & 15u) != 0u ||
-            it.seqLen <= 0 || it.seqLen > 8 || it.startRow < 0 || it.startRow + it.seqLen > totalRows)
+            it.seqLen <= 0 || it.startRow < 0 || it.startRow > totalRows - it.seqLen)
             return false;
         half *capPtr = nullptr;
         if (it.convCapture) {
@@ -14637,10 +14637,10 @@ bool FillBatchGdnSeqSpec(void *hostOut, const std::vector<GdnSeqCaptureRow> &row
 }
 
 bool LaunchBatchGdnConv1DIndirect(const Data &qkv, const Data &weight,
-                                  const void *deviceSpec, int count, int maxSeq,
+                                  const void *deviceSpec, int count,
                                   Data &output) {
     using namespace fastllm;
-    if (!deviceSpec || count <= 0 || count > 65535 || maxSeq <= 0 || maxSeq > 8)
+    if (!deviceSpec || count <= 0 || count > 65535)
         return false;
     const int device = FastllmCudaGetDevice();
     if (!Qwen4DenseCudaTensor(qkv, device) || !Qwen4DenseCudaTensor(weight, device) ||

@@ -642,7 +642,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         !frames.empty() && frames.size() <= 65535 &&
         Qwen4CudaOnlyDeviceMap(deviceMap) &&
         ((!independentDecode && (decodeEmbedding.weight != nullptr || dpVerify || stagedTpVerify) && qwen4MtpDecodeEquivalentTarget &&
-          uniformVerifyRows >= 2 && uniformVerifyRows <= 8) ||
+          uniformVerifyRows >= 2 && uniformVerifyRows <= (UsesNativeMtpServingGraphs() ? 9 : 8)) ||
          (independentDecode && uniformVerifyRows == 1));
     for (size_t i = 0; useIndirectVerifyGraph && i < frames.size(); ++i) {
         const auto &f = *frames[i]->work;
