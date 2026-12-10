@@ -100,16 +100,31 @@ struct Qwen4MtpSamplingTestAccess {
             std::vector<int> output(rows);
             std::vector<unsigned char> flags(drafts);
             if (rank == 0) {
+                q.sampleProposal = true;
                 FastllmMtpProposalView view{static_cast<float*>(q.proposalLogits.cudaData),
                     static_cast<float*>(q.proposalLogsumexp.cudaData), static_cast<int*>(q.sampledTokenIds.cudaData)};
                 std::unique_ptr<void, decltype(&FastllmCudaMtpDestroyVerifier)> plan(
                     FastllmCudaMtpCreateVerifier(), FastllmCudaMtpDestroyVerifier);
                 float temperature[rows] = {1, 1, 1, 1}, topP[rows] = {.95f, .95f, .95f, .95f};
                 int topK[rows] = {20, 20, 20, 20}, accepted = -1;
-                if (!FastllmCudaMtpVerifierEnqueue(plan.get(), static_cast<float*>(tp.gatheredLogits.cudaData),
-                    &view, temperature, topK, topP, 1, drafts, vocab, true) ||
-                    !FastllmCudaMtpVerifierResolve(plan.get(), output.data(), &accepted) || accepted != 1)
-                    throw std::runtime_error("wrong accepted prefix for sharded p and q");
+                for (int active : {1, 2, drafts}) {
+                    q.proposals.assign(expected.begin(), expected.begin() + active);
+                    std::vector<int> input{7};
+                    input.insert(input.end(), q.proposals.begin(), q.proposals.end());
+                    if (!q.MatchesSampledPrefix(input, active, vocab))
+                        throw std::runtime_error("valid sampled prefix was rejected");
+                    input.back() = 7;
+                    if (q.MatchesSampledPrefix(input, active, vocab))
+                        throw std::runtime_error("mismatched proposal ID was accepted");
+                    if (!FastllmCudaMtpVerifierEnqueue(plan.get(), static_cast<float*>(tp.gatheredLogits.cudaData),
+                        &view, temperature, topK, topP, 1, active, vocab, true) ||
+                        !FastllmCudaMtpVerifierResolve(plan.get(), output.data(), &accepted) ||
+                        accepted != 1 || output[0] != expected[0] || output[1] != split + 1)
+                        throw std::runtime_error("wrong verification result for sampled prefix");
+                }
+                --q.proposalCount;
+                if (q.MatchesSampledPrefix({7, expected[0], expected[1], expected[2]}, drafts, vocab))
+                    throw std::runtime_error("uninitialized proposal row was accepted");
                 flags.front() = 1;
             }
             tp.ShareVerification(rank, output, flags);

@@ -12379,6 +12379,19 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
+    bool Qwen4ExpModel::MtpRuntimeState::MatchesSampledPrefix(
+            const std::vector<int> &inputTokens, int drafts, int vocab) const {
+        // The dense-attention boundary can shorten the active chain after sampling.
+        // Row i of each saved buffer still belongs to proposal i in the prefix.
+        return sampleProposal && drafts > 0 && proposalCount >= drafts &&
+            proposalLogits.dims.size() == 2 && proposalLogits.dims[0] >= proposalCount &&
+            proposalLogits.dims[1] == vocab &&
+            proposalLogsumexp.dims.size() == 1 && proposalLogsumexp.dims[0] >= proposalCount &&
+            sampledTokenIds.dims.size() == 1 && sampledTokenIds.dims[0] >= proposalCount &&
+            int(proposals.size()) == drafts && int(inputTokens.size()) == drafts + 1 &&
+            std::equal(proposals.begin(), proposals.end(), inputTokens.begin() + 1);
+    }
+
     void Qwen4ExpModel::VerifyNativeMtpLogits(const std::vector<ForwardWorkspace*> &lanes, Data &logits,
                                               const std::function<void()> &submitted) {
         const int batch = int(lanes.size()), rows = lanes.front()->inputIds.dims[1], drafts = rows - 1;
@@ -12390,10 +12403,7 @@ namespace fastllm {
         std::vector<int> topKs;
         for (auto *f : lanes) {
             auto &q = *f->requestState->mtpState;
-            AssertInFastLLM(q.sampleProposal && q.proposalCount == drafts &&
-                int(q.proposals.size()) == drafts && f->hostInputTokens && int(f->hostInputTokens->size()) == rows &&
-                std::equal(q.proposals.begin(), q.proposals.end(), f->hostInputTokens->begin() + 1) &&
-                q.proposalLogits.dims == std::vector<int>({drafts, vocab}),
+            AssertInFastLLM(f->hostInputTokens && q.MatchesSampledPrefix(*f->hostInputTokens, drafts, vocab),
                 "Qwen4 native MTP verification requires the distribution and IDs of the actual draft.");
             for (Data *data : {&q.proposalLogits, &q.proposalLogsumexp, &q.sampledTokenIds})
                 data->ToDevice(CUDA, std::vector<int>{device});

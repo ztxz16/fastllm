@@ -533,6 +533,9 @@ namespace fastllm {
             int plePrefetchP1 = -1;
             int plePrefetchP2 = -1;
             size_t plePrefetchSlot = 0;
+#ifdef USE_CUDA
+            bool MatchesSampledPrefix(const std::vector<int> &inputTokens, int drafts, int vocab) const;
+#endif
         };
 
         struct PrefixLayerSnapshot {
