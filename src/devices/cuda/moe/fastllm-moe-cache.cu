@@ -5368,7 +5368,6 @@ void FastllmCudaEndMoeDecode(void *state) {
 }
 
 namespace {
-#ifdef USE_NUMAS
 int V41CacheOption(const char *name, int fallback) {
     const char *v = std::getenv(name);
     if (!v || !*v)
@@ -5377,8 +5376,6 @@ int V41CacheOption(const char *name, int fallback) {
     long n = std::strtol(v, &end, 10);
     return end != v && !*end && n >= 0 && n <= 1000000 ? int(n) : fallback;
 }
-
-#endif
 } // namespace
 
 #ifdef USE_NUMAS
