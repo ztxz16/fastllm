@@ -145,6 +145,7 @@ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *output, int 
     __syncthreads();
 
     int total = sCount;
+    __syncthreads();
     if (total > 1024) {
         // Guaranteed: at most 63*16 = 1008 elements are strictly > tau.
         if (!threadIdx.x) sCount = 0;
