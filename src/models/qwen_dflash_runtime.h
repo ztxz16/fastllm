@@ -208,7 +208,8 @@ namespace fastllm {
                 if (current->first.rfind("dflash.", 0) == 0) weight.weight.insert(source.extract(current));
             }
             BindEmbedding(target, device);
-            Data &head = source.at("lm_head.weight");
+            auto original = weight.weight.find(QwenDFlashCheckpointHead);
+            Data &head = original == weight.weight.end() ? source.at("lm_head.weight") : original->second;
             head.ToDevice(CUDA, {device}, true);
             dflashTargetLmHead = &head;
             AssertInFastLLM(HasDFlashWeights(), "DFlash draft checkpoint is incomplete.");
@@ -230,7 +231,9 @@ namespace fastllm {
             auto current = it++;
             if (current->first.rfind("dflash.", 0) == 0) weight.weight.insert(source.extract(current));
         }
-        Data &parentHead = source.at("lm_head.weight");
+        auto original = weight.weight.find(QwenDFlashCheckpointHead);
+        const bool independentHead = original != weight.weight.end();
+        Data &parentHead = independentHead ? original->second : source.at("lm_head.weight");
         const bool wasCpu = parentHead.dataDevice == CPU;
         if (!deferHeadForTp2) {
             parentHead.ToDevice(CUDA, {device}, true);
@@ -270,6 +273,12 @@ namespace fastllm {
                 view.Resize(dflashNvfp4DraftLmHead.dims);
                 view.name = "lm_head.weight";
                 view.weightType = dflashNvfp4DraftLmHead.weightType;
+                if (independentHead) weight.weight.erase(QwenDFlashCheckpointHead);
+            } else if (independentHead) {
+                weight.weight.erase("lm_head.weight");
+                auto node = weight.weight.extract(QwenDFlashCheckpointHead);
+                node.key() = node.mapped().name = "lm_head.weight";
+                weight.weight.insert(std::move(node));
             } else {
                 Data &owned = weight["lm_head.weight"];
                 owned = Data();
@@ -279,7 +288,7 @@ namespace fastllm {
                 owned.scales = parentHead.scales;
                 owned.ToDevice(CUDA, {device}, true);
             }
-            if (wasCpu) {
+            if (!independentHead && wasCpu) {
                 parentHead.ToDevice(CPU);
             }
         }

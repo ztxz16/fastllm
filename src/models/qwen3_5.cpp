@@ -30362,6 +30362,12 @@ namespace fastllm {
             }
             fflush(stdout);
         }
+        const auto originalHead = weight.weight.find(QwenDFlashCheckpointHead);
+        if (originalHead != weight.weight.end() && dflashTargetLmHead == &originalHead->second &&
+            !dflashNvfp4DraftLmHead.dims.empty()) {
+            dflashTargetLmHead = &dflashNvfp4DraftLmHead;
+            weight.weight.erase(originalHead);
+        }
         dflashWeightsPrepared = true;
         dflashWeightsPreparedDevice = device;
         PrepareDFlashBackboneTensorParallelWeights(device);
@@ -32257,17 +32263,47 @@ namespace fastllm {
         AssertInFastLLM(replicated || lmHeadShards[0]->dims[0] + lmHeadShards[1]->dims[0] == full[0],
                         "TP2 draft head shards do not cover the vocabulary.");
         const int prevDev = FastllmCudaGetDevice();
+        auto original = weight.weight.find(QwenDFlashCheckpointHead);
+        const Data *checkpoint = original == weight.weight.end() ? nullptr : &original->second;
+        if (checkpoint) {
+            AssertInFastLLM((checkpoint->dataType == FLOAT16 || checkpoint->dataType == BFLOAT16) &&
+                            checkpoint->cpuData && checkpoint->dims == full, "Invalid checkpoint draft head.");
+        }
         Data *heads[] = {lmHeadShards[0], lmHeadShards[1]};
         for (int r = 0; r < (replicated ? 1 : 2); ++r) {
             const int dev = devices[r];
             Data &src = *lmHeadShards[r];
             FastllmCudaSetDevice(dev);
-            const bool canonicalFp4 = src.dataType == NVFP4_BLOCK_16 && !src.IsRepacked;
-            if (!canonicalFp4 && (replicated || !FastllmCudaMarlinNVFP4Supported(src.dims[0], src.dims[1]))) continue;
+            const bool canonicalFp4 = !checkpoint && src.dataType == NVFP4_BLOCK_16 && !src.IsRepacked;
+            const bool keepNative = !canonicalFp4 &&
+                (replicated || !FastllmCudaMarlinNVFP4Supported(src.dims[0], src.dims[1]));
+            if (!checkpoint && keepNative) continue;
+
+            // Transfer the staging allocation to the draft if it needs the native shard.
+            decltype(dflashDraftLmHeads) staging;
+            Data *draftSource = &src;
+            if (checkpoint) {
+                Data &dense = staging[dev];
+                dense.dataType = checkpoint->dataType;
+                dense.UpdateUnitSize();
+                dense.dataDevice = CUDA;
+                dense.directMemory = true; // Release the checkpoint staging shard immediately after quantization.
+                dense.dataDeviceIds = {dev};
+                dense.Resize(src.dims);
+                dense.Allocate(false);
+                const size_t first = r == 0 ? 0 : lmHeadShards[0]->dims[0];
+                FastllmCudaCopyFromHostToDevice(dense.cudaData, checkpoint->cpuData + first * full[1] * sizeof(uint16_t),
+                                                dense.GetBytes());
+                draftSource = &dense;
+            }
             Data &q = dflashDraftLmHeads[dev];
-            if (q.dims.empty() && !Qwen35CopyOrQuantizeDraftHead(src, q)) {
+            if (keepNative || (q.dims.empty() && !Qwen35CopyOrQuantizeDraftHead(*draftSource, q))) {
                 dflashDraftLmHeads.erase(dev);
-                continue; // The target's native Linear already supports this resident shard.
+                if (checkpoint) {
+                    dflashDraftLmHeads.insert(staging.extract(dev));
+                    heads[r] = draftSource;
+                }
+                continue;
             }
             q.name = "dflash.draft_lm_head_nvfp4.cuda:" + std::to_string(dev);
             q.weightType = WeightType::LINEAR;
@@ -32276,18 +32312,18 @@ namespace fastllm {
             heads[r] = &q;
         }
         if (replicated) {
-            dflashTargetLmHead = lmHeadShards[0];
-            FastllmCudaSetDevice(prevDev);
-            return;
+            dflashTargetLmHead = checkpoint ? heads[0] : lmHeadShards[0];
+        } else {
+            FastllmCudaSetDevice(devices[1]);
+            dflashPeerHeadCache = std::make_shared<DFlashPeerHeadCache>(
+                devices[0], devices[1], *heads[0], *heads[1]);
+            printf("[Qwen3.5 DFlash2 TP2] sharded draft head across cuda:%d,%d ([%d,%d] + [%d,%d], %s / %s).\n",
+                   devices[0], devices[1], heads[0]->dims[0], full[1], heads[1]->dims[0], full[1],
+                   heads[0]->dataType == NVFP4_BLOCK_16 ? "NVFP4" : "native",
+                   heads[1]->dataType == NVFP4_BLOCK_16 ? "NVFP4" : "native");
+            fflush(stdout);
         }
-        FastllmCudaSetDevice(devices[1]);
-        dflashPeerHeadCache = std::make_shared<DFlashPeerHeadCache>(
-            devices[0], devices[1], *heads[0], *heads[1]);
-        printf("[Qwen3.5 DFlash2 TP2] sharded draft head across cuda:%d,%d ([%d,%d] + [%d,%d], %s / %s).\n",
-               devices[0], devices[1], heads[0]->dims[0], full[1], heads[1]->dims[0], full[1],
-               heads[0] == lmHeadShards[0] ? "native" : "NVFP4",
-               heads[1] == lmHeadShards[1] ? "native" : "NVFP4");
-        fflush(stdout);
+        if (checkpoint) weight.weight.erase(original);
         FastllmCudaSetDevice(prevDev);
 #else
         (void)devices; (void)lmHeadShards;

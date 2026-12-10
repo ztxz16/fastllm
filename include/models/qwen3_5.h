@@ -24,6 +24,7 @@ namespace fastllm {
     class CudaWorkspace;
     int Qwen35ConfiguredMtpDrafts();
     int Qwen35MtpProfileInterval();
+    inline constexpr char QwenDFlashCheckpointHead[] = "dflash.source_lm_head.weight";
     struct Qwen35DFlashDeviceProposal;
     struct DFlashDeviceProposalView {
         const void *tokensCuda = nullptr;
@@ -474,7 +475,7 @@ namespace fastllm {
         bool dflashEnabled = false;
         bool dflashWeightsPrepared = false;
         Data dflashNvfp4DraftLmHead;
-        // External single-device drafts use the target's projection, including its scales and device layout.
+        // External drafts may borrow the target head or own a head prepared from the checkpoint.
         Data *dflashTargetLmHead = nullptr;
         Data &DFlashLmHead() {
             return dflashTargetLmHead ? *dflashTargetLmHead : weight["lm_head.weight"];

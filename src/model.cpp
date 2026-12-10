@@ -5792,6 +5792,7 @@ namespace fastllm {
         std::set <std::string> allWeightNames; // 所有创建了的weight name
         std::set <std::string> allFinishNames; // 转换好的weight name
 
+        Data *draftSourceHead = nullptr;
         int prepareTotal = std::max(1, (int)tensors.size());
         ReportModelLoadProgress("weights_prepare", 0, prepareTotal);
         for (auto &tensorName : tensors) {
@@ -5867,6 +5868,12 @@ namespace fastllm {
                         if (tensor.bytes != (uint64_t)tensor.intShape[0] * tensor.intShape[1] * sizeof(uint16_t))
                             throw std::runtime_error("Invalid projection weight size: " + weightName);
                         tensor.projectionFormat = format;
+                        if (weightName == "lm_head.weight" && !dflashPath.empty()) {
+                            // Keep the checkpoint head until the draft prepares its own native or quantized shards.
+                            model->weight.AddEmptyWeight(QwenDFlashCheckpointHead, tensor.intShape,
+                                                         dataType == BFLOAT16 ? BFLOAT16 : FLOAT16);
+                            draftSourceHead = &model->weight.weight.at(QwenDFlashCheckpointHead);
+                        }
                         dataType = it.second == FLOAT16 ? FLOAT16 : format;
                     }
                 }
@@ -6398,6 +6405,9 @@ namespace fastllm {
                                     }
                                     Data &loadedWeight = *destinationWeight;
                                     if (format != DATA_AUTO_NONE) {
+                                        if (draftSourceHead && weightName == "lm_head.weight")
+                                            draftSourceHead->CreateFromOriData(WeightType::AUTO, oriDataType,
+                                                tensor.buffer, nullptr, nullptr);
                                         LoadQuantizedProjection(loadedWeight, format, oriDataType,
                                             reinterpret_cast<const uint16_t *>(tensor.buffer));
                                     } else if (!TryAdoptSafeTensorBuffer(
