@@ -13210,7 +13210,9 @@ namespace fastllm {
                 laneLimit = std::min(laneLimit, privateBudget / budget.privateGraphRow / (lookahead + 2));
             }
             graphStride = 1;
-            if (autoCapacity && allBatches > laneLimit) {
+            // An explicit KV token limit still shares the device with the
+            // verifier. Bound graph residency independently of KV sizing.
+            if (allBatches > laneLimit) {
                 // Minimize resident rows, favoring power-of-two batches that
                 // are common in serving. Include the configured limit exactly.
                 for (int step = 2; step <= linearSlots; ) {
@@ -13222,7 +13224,7 @@ namespace fastllm {
             }
             retainedRows = ServingCache::GraphBatchLanes(linearSlots, graphStride) * (lookahead + 2LL);
         }
-        const bool shareDraftScratch = autoCapacity && graphStride == 1 &&
+        const bool shareDraftScratch = graphStride == 1 &&
             linearSlots <= qwen4::BatchQsaPackCapacity() &&
             (targets.size() == 1 || servingDraft->HasTp2DraftHeads());
         for (auto &item : budgets) {
@@ -13253,7 +13255,7 @@ namespace fastllm {
                 const bool rootRank = device == shapes.front().front().first.device;
                 const long long vocab = Qwen4DictInt(weight.dicts, "vocab_size", 0);
                 graphBytes += servingDraft->DraftGraphBytes(device, rootRank, vocab, linearSlots, shareDraftScratch);
-                if (graphStride == 1 && autoCapacity) {
+                if (graphStride == 1) {
                     // Only one complete target is live. Convolution/alpha/beta
                     // records wait for previous rollback readers before reuse.
                     graphBytes -= (retainedRows - verifyRows) * budget.linearRecordRow;
@@ -13306,7 +13308,7 @@ namespace fastllm {
             reserved->continuedPrefillBytes = capacity > chunkRows ? budgets[device].continuedPrefill : 0;
             reserved->qsaHostMirrors = std::move(hostMirrors[rank]);
             reserved->verifyLookahead = lookahead;
-            if (autoCapacity) reserved->graphBatchStride = graphStride;
+            reserved->graphBatchStride = graphStride;
             reserved->layers.resize(block_cnt);
             reserved->pageMetadata.resize(shapes[rank].size());
             reserved->prefixTails.resize(shapes[rank].size());
