@@ -120,7 +120,7 @@ static void testDynamicGraph(int device, bool cpuReference) {
         static_cast<const FastllmDFlashKvView*>(view.cudaData),scratch,output,active,window,scale); };
     cudaGraph_t graph; cudaGraphExec_t exec;
     std::vector<std::unique_ptr<Data>> live;
-    for (int cached : {1,127,128,519,520,2047,2600,35}) {
+    for (int cached : {1,127,128,519,520,888,889,2047,2600,35}) {
         const int keys=cached+rows;
         auto &k=*live.emplace_back(new Data(FLOAT16));
         auto &v=*live.emplace_back(new Data(FLOAT16));
@@ -170,7 +170,11 @@ static void testDynamicGraph(int device, bool cpuReference) {
         FastllmCudaCopyFromDeviceToHost(got.data(),output.cudaData,got.size()*2);
         for(int t=0;t<rows;++t) for(int h=0;h<heads;++h) for(int d=0;d<128;++d) {
             float a=float(got[(t*heads+h)*128+d]),b=float(__float2bfloat16(expected[(h*rows+t)*128+d]));
-            CHECK(std::abs(a-b)<=1.e-4f+std::abs(b)*0.008f);
+            if (cpuReference) {
+                CHECK(std::abs(a-b)<=1.e-4f+std::abs(b)*0.008f);
+            } else {
+                CHECK(a == b);
+            }
         }
     }
     CUDA(cudaGraphExecDestroy(exec));CUDA(cudaGraphDestroy(graph));

@@ -29752,13 +29752,16 @@ namespace fastllm {
                weight.name.compare(weight.name.size() - suffix.size(), suffix.size(), suffix) == 0;
     }
 
+    static bool Qwen35DFlashBf16Down(const Data &weight) {
+        return weight.dataType == NVFP4_BLOCK_16 && !weight.IsRepacked && Qwen35DFlashMlpDown(weight);
+    }
+
     void Qwen3_5Model::RunDFlashLinear(Data &input, Data &originalWeight, const Data &bias, Data &output, Data *halfInputScratch) {
         const auto it = dflashNvfp4ViewWeights.find(originalWeight.name);
         Data &linearWeight = it == dflashNvfp4ViewWeights.end() ? originalWeight : it->second;
         // The down projection feeds the residual convolution. Its finite
         // output may exceed 65504 before that convolution and the next norm.
-        if (linearWeight.dataType == NVFP4_BLOCK_16 && !linearWeight.IsRepacked &&
-            Qwen35DFlashMlpDown(linearWeight)) {
+        if (Qwen35DFlashBf16Down(linearWeight)) {
             if (input.dataType == BFLOAT16) {
                 Linear(input, linearWeight, bias, output);
             } else {
@@ -32594,9 +32597,10 @@ namespace fastllm {
                         const bool bf16Controller = w.dataType == DataType::BFLOAT16 &&
                             Qwen35DFlashControllerProjection(suffix) && FastllmCudaRuntimeArch() == 120;
                         const bool voltaFp16 = wantFullGraph && voltaDenseHead && w.dataType == DataType::FLOAT16;
+                        const bool bf16Down = Qwen35DFlashBf16Down(w) && FastllmCudaRuntimeArch() == 120;
                         if (w.multiDeviceData || w.dataDevice != DataDevice::CUDA || !w.cudaData ||
                             w.dataDeviceIds != std::vector<int>{device} ||
-                            (!voltaFp16 && !bf16Controller && (w.dataType != DataType::NVFP4_BLOCK_16 ||
+                            (!voltaFp16 && !bf16Controller && !bf16Down && (w.dataType != DataType::NVFP4_BLOCK_16 ||
                                                 !FastllmCudaHasNVFP4MarlinLayout(w)))) {
                             ready = false; break;
                         }

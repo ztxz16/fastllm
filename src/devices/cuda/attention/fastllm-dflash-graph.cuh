@@ -171,27 +171,39 @@ __global__ void MergeDraftRows(const half *partials, const float *lse, OutT *out
     lse += size_t(request) * maxStates;
     out += size_t(request) * rows * heads * 128;
     const int splits = SplitCount(min(cache[request].tokens, window - 1) + rows);
-    const int head = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
-    flashinfer::vec_t<float, 4> value;
+    // MergeStatesDispatched<128> uses 16 lanes of eight FP16 values and
+    // eight groups of splits once the split count reaches the query length.
+    constexpr int elements = 8, lanes = 128 / elements, groups = 128 / lanes;
+    const int head = blockIdx.x, row = blockIdx.y, offset = threadIdx.x * elements;
+    const bool grouped = splits > 1 && splits >= rows;
+    if (!grouped && threadIdx.y != 0) return;
+    flashinfer::vec_t<float, elements> value;
     if (splits == 1) {
-        value.cast_load(partials + (row * heads + head) * 128 + lane * 4);
+        value.cast_load(partials + (row * heads + head) * 128 + offset);
     } else {
-        flashinfer::state_t<4> state;
-        for (int split = 0; split < splits; ++split) {
+        flashinfer::state_t<elements> state;
+        for (int split = threadIdx.y; split < splits; split += grouped ? groups : 1) {
             int i = (row * splits + split) * heads + head;
-            value.cast_load(partials + i * 128 + lane * 4);
+            value.cast_load(partials + i * 128 + offset);
             state.merge(value, lse[i], 1.f);
         }
         state.normalize();
+        if (grouped) {
+            __shared__ half partialValues[groups * 128];
+            __shared__ float partialLse[groups];
+            flashinfer::threadblock_sync_state<lanes, groups, elements>(state, partialValues, partialLse);
+            if (threadIdx.y != 0) return;
+            state.normalize();
+        }
         value = state.o;
     }
-    flashinfer::vec_t<OutT, 4> rounded;
-    for (int d = 0; d < 4; ++d) {
+    flashinfer::vec_t<OutT, elements> rounded;
+    for (int d = 0; d < elements; ++d) {
         const __nv_bfloat16 bf = __float2bfloat16_rn(__half2float(__float2half_rn(value[d])));
         if constexpr (std::is_same_v<OutT, half>) rounded[d] = __float2half_rn(__bfloat162float(bf));
         else rounded[d] = bf;
     }
-    rounded.store(out + (row * heads + head) * 128 + lane * 4);
+    rounded.store(out + (row * heads + head) * 128 + offset);
 }
 #endif
 } // namespace fastllm_dflash_attention
@@ -259,10 +271,10 @@ void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data
         LaunchGraphAttention<64>(params, cache, states, batch, maxSplits, kvHeads, groupedRows);
     }
     if (outHalf) {
-        MergeDraftRows<half><<<dim3(heads, rows, batch), 32, 0, cudaStreamPerThread>>>(
+        MergeDraftRows<half><<<dim3(heads, rows, batch), dim3(16, 8), 0, cudaStreamPerThread>>>(
             partials, lse, static_cast<half *>(output.cudaData), cache, heads, rows, window, states);
     } else {
-        MergeDraftRows<__nv_bfloat16><<<dim3(heads, rows, batch), 32, 0, cudaStreamPerThread>>>(
+        MergeDraftRows<__nv_bfloat16><<<dim3(heads, rows, batch), dim3(16, 8), 0, cudaStreamPerThread>>>(
             partials, lse, static_cast<__nv_bfloat16 *>(output.cudaData), cache, heads, rows, window, states);
     }
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DFlash graph attention launch failed");
