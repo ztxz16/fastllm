@@ -4307,6 +4307,7 @@ public:
 };
 
 struct Nvfp4E4M3MarlinLayerCache {
+    bool hostMarlin = false;
     bool sm75SplitKTailReady = false;
     int fp4PrefillMinBatch = 0;
     const DirectMarlinRows *directRows = nullptr;
@@ -4413,10 +4414,14 @@ static void ReleaseNvfp4E4M3CacheStorage(
         originalDevice != cache.device) {
         restoreDevice = cudaSetDevice(cache.device) == cudaSuccess;
     }
-    ReleaseDirect(cache.gateWeight);
-    ReleaseDirect(cache.downWeight);
-    ReleaseDirect(cache.gateScale);
-    ReleaseDirect(cache.downScale);
+    auto releaseMarlin = [&](void *p) {
+        if (cache.hostMarlin) { if (p) cudaFreeHost(p); }
+        else ReleaseDirect(p);
+    };
+    releaseMarlin(cache.gateWeight);
+    releaseMarlin(cache.downWeight);
+    releaseMarlin(cache.gateScale);
+    releaseMarlin(cache.downScale);
     ReleaseDirect(cache.gateGlobalScale);
     ReleaseDirect(cache.downGlobalScale);
     ReleaseDirect(cache.expertCounts);
@@ -4706,13 +4711,31 @@ static bool BuildNvfp4E4M3LayerCache(
     cache.hidden = hidden;
     cache.intermediate = intermediate;
     cache.sms = sms;
-    cache.gateWeight = (uint32_t *)AllocateDirect(
+    // Isolated prefill experiment. Keep a functional short-row fallback off device.
+    cache.hostMarlin = false;
+#ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
+    cache.hostMarlin = fastllm::cuda::nvfp4_tma_moe::IsOptInW4A4Active() &&
+        !bf16 && epOwnerCount == 1 && experts == 256 && hidden == 2048 && intermediate == 512 &&
+        fastllm::cuda::nvfp4_tma_moe::Supported(device);
+#endif
+    auto allocMarlin = [&](size_t bytes) -> void * {
+        if (!cache.hostMarlin) return AllocateDirect(bytes);
+        void *host = nullptr, *mapped = nullptr;
+        if (cudaHostAlloc(&host, bytes, cudaHostAllocMapped) != cudaSuccess)
+            return nullptr;
+        if (cudaHostGetDevicePointer(&mapped, host, 0) != cudaSuccess || mapped != host) {
+            cudaFreeHost(host);
+            return nullptr;
+        }
+        return mapped;
+    };
+    cache.gateWeight = (uint32_t *)allocMarlin(
         gateWeightBytes * experts);
-    cache.downWeight = (uint32_t *)AllocateDirect(
+    cache.downWeight = (uint32_t *)allocMarlin(
         downWeightBytes * experts);
-    cache.gateScale = (uint8_t *)AllocateDirect(
+    cache.gateScale = (uint8_t *)allocMarlin(
         gateScaleValues * experts);
-    cache.downScale = (uint8_t *)AllocateDirect(
+    cache.downScale = (uint8_t *)allocMarlin(
         downScaleValues * experts);
     cache.gateGlobalScale = (float *)AllocateDirect(
         (size_t)experts * (bf16 || tmaLayout ? 2 : 1) * sizeof(float));
@@ -4889,6 +4912,10 @@ static bool BuildNvfp4E4M3LayerCache(
                      "[FastLLM] NVFP4 E4M3 repacked via CPU staging on GPU %d "
                      "(%.1f MiB source, %.1f MiB device scratch).\n",
                      device, sourceBytes / 1048576.0, scratchBytes / 1048576.0);
+    }
+    if (cache.hostMarlin) {
+        if (!cache.tmaReady) { std::fprintf(stderr, "FULL_TMA_BUILD_FAILED\n"); std::abort(); }
+        std::fprintf(stderr, "FULL_TMA_LAYER_READY\n");
     }
     cache.ready = true;
     static std::atomic<unsigned long long> announcedDevices[2]{};
