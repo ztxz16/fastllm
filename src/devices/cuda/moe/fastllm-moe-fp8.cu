@@ -1727,18 +1727,16 @@ __global__ void FastllmGemvTypedFP8E4M3TopKDownReduceIndexedKernel(T *A, const i
     }
 }
 
-// Batch-1 hidden=2048/inter=256/topk=8 specialization for the indexed-weight
-// path: one warp computes one output and one CTA computes eight outputs. Each
+// One warp computes one output and one CTA computes eight outputs. Each
 // lane reproduces the work of two lanes from the legacy 64-thread kernel, then
 // performs the old stride-32 merge before the warp shuffle reduction. This
 // keeps the floating-point reduction tree intact while removing block-wide
 // barriers and cutting the number of launched CTAs.
-template <typename T>
+template <typename T, int INTER = 256, bool Batched = false>
 __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKSwigluIndexedWarpKernel(
         const T *A, const int32_t *indices, uint8_t **weights, float **scalesPtrs,
         T *C) {
     constexpr int HIDDEN = 2048;
-    constexpr int INTER = 256;
     constexpr int TOPK = 8;
     constexpr int BLOCK = 128;
     constexpr int LEGACY_THREADS = 64;
@@ -1747,12 +1745,13 @@ __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKSwigluIndexedW
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
     int p = blockIdx.x * OUTPUTS_PER_CTA + warp;
-    int topkSlot = blockIdx.y;
-    if (p >= INTER || topkSlot >= TOPK) {
+    const int route = blockIdx.y;
+    if (p >= INTER) {
         return;
     }
 
-    int expertIdx = indices[topkSlot];
+    if constexpr (Batched) A += size_t(route / TOPK) * HIDDEN;
+    int expertIdx = indices[route];
     const uint8_t *weight = weights[expertIdx];
     const float *scales = scalesPtrs[expertIdx];
     const uint8_t *baseGate = weight + (size_t)p * HIDDEN;
@@ -1790,16 +1789,15 @@ __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKSwigluIndexedW
         const float magicScaleConstant = FastllmMoeFp8Traits<T>::magicScale();
         gate = FastllmMoeFp8Round<T>(gate * magicScaleConstant);
         up = FastllmMoeFp8Round<T>(up * magicScaleConstant);
-        C[(size_t)topkSlot * INTER + p] =
+        C[(size_t)route * INTER + p] =
             FastllmMoeFp8Traits<T>::fromFloat((gate / (1.0f + expf(-gate))) * up);
     }
 }
 
-template <typename T>
+template <typename T, int INTER = 256, bool Batched = false>
 __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKDownReduceIndexedWarpKernel(
         const T *A, const int32_t *indices, uint8_t **weights, float **scalesPtrs,
         T *C, const float *scores) {
-    constexpr int INTER = 256;
     constexpr int HIDDEN = 2048;
     constexpr int TOPK = 8;
     constexpr int BLOCK = 128;
@@ -1814,25 +1812,28 @@ __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKDownReduceInde
 
     float out = 0.0f;
     constexpr unsigned int FULL_WARP_MASK = 0xffffffffu;
+    const size_t token = Batched ? blockIdx.y : 0;
+    const size_t firstRoute = token * TOPK;
 #pragma unroll
     for (int topkSlot = 0; topkSlot < TOPK; topkSlot++) {
-        int expertIdx = indices[topkSlot];
+        size_t route = firstRoute + topkSlot;
+        int expertIdx = indices[route];
         const uint8_t *weight = weights[expertIdx];
         const float *scales = scalesPtrs[expertIdx];
         const uint8_t *baseWeight = weight + (size_t)st * INTER;
         const float *rowScales = scales + (st / BLOCK) * (INTER / BLOCK);
-        const T *expertInput = A + (size_t)topkSlot * INTER;
+        const T *expertInput = A + route * INTER;
 
-        int offset0 = lane * 4;
-        int offset1 = (lane + 32) * 4;
         float sum0 = 0.0f;
         float sum1 = 0.0f;
-        FastllmMoeFp8Accumulate4Legacy(expertInput, offset0,
-                                       *(const uint32_t*)(baseWeight + offset0),
-                                       rowScales[offset0 / BLOCK], sum0);
-        FastllmMoeFp8Accumulate4Legacy(expertInput, offset1,
-                                       *(const uint32_t*)(baseWeight + offset1),
-                                       rowScales[offset1 / BLOCK], sum1);
+#pragma unroll
+        for (int base = 0; base < INTER; base += 64 * 4) {
+            int offset0 = base + lane * 4, offset1 = base + (lane + 32) * 4;
+            FastllmMoeFp8Accumulate4Legacy(expertInput, offset0,
+                                           *(const uint32_t*)(baseWeight + offset0), rowScales[offset0 / BLOCK], sum0);
+            FastllmMoeFp8Accumulate4Legacy(expertInput, offset1,
+                                           *(const uint32_t*)(baseWeight + offset1), rowScales[offset1 / BLOCK], sum1);
+        }
         float sum = sum0 + sum1;
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
@@ -1840,11 +1841,11 @@ __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKDownReduceInde
         }
         if (lane == 0) {
             out += FastllmMoeFp8Round<T>(sum * FastllmMoeFp8Traits<T>::magicScale()) *
-                   scores[topkSlot];
+                   scores[route];
         }
     }
     if (lane == 0) {
-        C[st] = FastllmMoeFp8Traits<T>::fromFloat(out);
+        C[token * HIDDEN + st] = FastllmMoeFp8Traits<T>::fromFloat(out);
     }
 }
 
@@ -6728,6 +6729,17 @@ bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data
     auto *out = static_cast<float *>(output.cudaData);
     const auto *ids = static_cast<const int32_t *>(indices.cudaData);
     const auto *mix = static_cast<const float *>(scores.cudaData);
+    if (hidden == 2048 && top == 8 && (inter == 256 || inter == 512) &&
+        slots.gateBlockM == 128 && slots.gateBlockK == 128 && slots.downBlockM == 128 && slots.downBlockK == 128 &&
+        FastllmCudaRuntimeArch() == 120) {
+        auto gateUp = inter == 256 ? FastllmGemvTypedFP8E4M3TopKSwigluIndexedWarpKernel<float, 256, true> :
+                                     FastllmGemvTypedFP8E4M3TopKSwigluIndexedWarpKernel<float, 512, true>;
+        auto down = inter == 256 ? FastllmGemvTypedFP8E4M3TopKDownReduceIndexedWarpKernel<float, 256, true> :
+                                   FastllmGemvTypedFP8E4M3TopKDownReduceIndexedWarpKernel<float, 512, true>;
+        gateUp<<<dim3(inter / 8, rows * top), 256, 0, cudaStreamPerThread>>>(x, ids, slots.gate, slots.gateScales, mid);
+        down<<<dim3(hidden / 8, rows), 256, 0, cudaStreamPerThread>>>(mid, ids, slots.down, slots.downScales, out, mix);
+        return true;
+    }
     FastllmGemvTypedFP8E4M3SmallBatchTopKSwigluIndexedKernel<float, 64>
         <<<dim3(inter, rows * top), 64, 0, cudaStreamPerThread>>>(x, ids, slots.gate, slots.gateScales,
             mid, rows, top, hidden, inter, slots.gateBlockM, slots.gateBlockK);
