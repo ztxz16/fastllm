@@ -2,6 +2,11 @@
 #include "qwen4_exp_execution.h"
 #include "qwen_dflash_runtime.h"
 #include "qwen4_exp_hybrid.h"
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+#include "devices/cuda/host-nvfp4-graph.h"
+#include "devices/cuda/fastllm-moe-exchange.h"
+#include "devices/moe_decode_scheduler.h"
+#endif
 #include "qwen4_exp_tp.h"
 #include "models/qwen4_paged_cache.h"
 #include "executor.h"
@@ -442,10 +447,83 @@ namespace fastllm {
                 Qwen4EndsWith(weightName, ".down_proj.weight"));
     }
 
+    std::vector<std::string> Qwen4ExpModel::HybridNVFP4Placements() const {
+        if (threadTpState || threadTpRank >= 0 || dflash || Qwen4MtpDraftsPerStep() != 0 ||
+            deviceMap.size() != 1 || !Qwen4CudaOnlyDeviceMap(deviceMap)) return {};
+        std::vector<std::string> placements;
+        placements.reserve(block_cnt);
+        for (int layer = 0; layer < block_cnt; ++layer)
+            placements.push_back(SelectMoeDeviceForLayer(layer));
+        return placements;
+    }
+
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    static int HybridBackboneDevice(const std::string &backbone) {
+        std::map<int, int> ratios;
+        const auto devices = ParseDeviceIds(backbone, "cuda", ratios);
+        if (devices.size() == 1) return devices.front();
+        return backbone == "cuda" ? FastllmCudaGetDevice() : -1;
+    }
+
+    void Qwen4ExpModel::PrepareHybridExpertLoad() {
+        const auto placements = HybridNVFP4Placements();
+        if (placements.empty()) return;
+        const auto &backbone = deviceMap.begin()->first;
+        if (!moeExchangeLoad && !kvMemConfig.enabled && hcCount == 4 &&
+            indexerCompressRatio == 4 && indexerHeadDim == 128) {
+            moeExchangeLoad = BeginMoeExchangeLoad(placements, HybridBackboneDevice(backbone),
+                                                   num_experts, num_experts_per_tok);
+        }
+    }
+
+    void Qwen4ExpModel::StageHybridExpert(const std::string &weightName) {
+        if (!Qwen4StartsWith(weightName, languagePrefix + "layers.")) return;
+        const auto pos = weightName.find(".mlp.experts.");
+        const auto layer = specialWeightLayerIds.find(weightName);
+        if (pos == std::string::npos || layer == specialWeightLayerIds.end()) return;
+        const char *start = weightName.c_str() + pos + sizeof(".mlp.experts.") - 1;
+        char *end = nullptr;
+        const long expert = std::strtol(start, &end, 10);
+        const bool down = std::strcmp(end, ".down_proj.weight") == 0;
+        if (end == start || expert < 0 || expert >= num_experts ||
+            (!down && std::strcmp(end, ".gateup_proj.weight") != 0)) return;
+        auto it = weight.weight.find(weightName);
+        if (it != weight.weight.end())
+            StageMoeExchangeWeight(*moeExchangeLoad, layer->second, int(expert), down, it->second);
+    }
+
+#endif
+
     void Qwen4ExpModel::PrepareHybridExperts(bool hasMtpWeights) {
         // DiskMergeMOE owns the GPU tier for whole disk layers, including
         // models with CUDA-resident layers. Other placements keep their planner.
         const bool diskCache = !DiskMoeLayerIndices(weights).empty();
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        // Validate placement before NUMA repacks the canonical source. Only
+        // opt in for models whose eager and graph paths share one GPU cache.
+        stagedNVFP4Layers.clear();
+        std::vector<std::string> placements;
+        int graphDevice = -1;
+        if (!kvMemConfig.enabled && num_experts_per_tok > 0 &&
+            num_experts_per_tok <= MoeDecodeScheduler::maxExperts && hcCount == 4 &&
+            indexerCompressRatio == 4 && indexerHeadDim == 128 && GetMoeCudaCacheBytes() > 0) {
+            placements = HybridNVFP4Placements();
+            if (!placements.empty()) graphDevice = HybridBackboneDevice(deviceMap.begin()->first);
+        }
+        if (!diskCache && graphDevice >= 0) {
+            stagedNVFP4Layers = HostNVFP4Graph::PrepareExchange(
+                weights, placements, graphDevice, num_experts_per_tok, moeExchangeLoad.get());
+            if (!stagedNVFP4Layers.empty()) {
+                moeExchangeLoad.reset();
+                WarmupNumaMoeWeights();
+                return;
+            }
+        }
+        if (moeExchangeLoad) {
+            CancelMoeExchangeLoad(*moeExchangeLoad);
+            moeExchangeLoad.reset();
+        }
+#endif
         if (MoeCudaCacheRequested() && !diskCache) {
             HybridMoeCachePlan cache(HybridMoeMath::Qwen38FlashNext);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -484,6 +562,12 @@ namespace fastllm {
                                      "configured MoE device.\n");
             }
         }
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        // The staged backend executes routed projections on CUDA. Preserve an
+        // explicit CPU-compute placement when the expert GPU budget is zero.
+        if (graphDevice >= 0)
+            stagedNVFP4Layers = HostNVFP4Graph::StagedLayers(weights, placements, graphDevice);
+#endif
         // Direct API callers can skip AutoWarmup. Register all NUMA experts
         // before requests (and before TP borrows their storage), even without
         // a CUDA expert cache. Lazy per-route registration frees source heaps

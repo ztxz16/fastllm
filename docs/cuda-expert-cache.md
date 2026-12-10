@@ -138,6 +138,22 @@ with on-demand refills remains available through the cache operator without
 NUMA registration. Decode and verification batches of up to nine rows use
 the cache; larger prefill batches retain the configured CPU/NUMA backend.
 
+### Single-GPU NVFP4 hybrid decode
+
+Qwen4 can use a single GPU cache for both prefill and graph decode with
+`--moe_device cpu` or a supported NUMA placement. Set
+`FASTLLM_MOE_EXCHANGE=auto` before loading to distribute compact experts
+between host memory and GPU slots. The loader can release the original
+host payload after the handoff. Exchange is opt-in. Ineligible layouts and
+placements keep their existing weight storage.
+
+`FASTLLM_NVFP4_PIN_MB=auto` registers eligible host ranges within the
+available budget (automatic with exchange). A numeric MiB limit caps
+registration, and zero selects staged transfers. Unmapped experts can
+still refill the cache. With CUDA Graph enabled, supported single-token
+routes can run CPU experts alongside the GPU path. Set
+`FASTLLM_NVFP4_CPU_SPLIT=0` to disable CPU routing.
+
 ## GGUF dynamic decode and verification
 
 Ordinary GGUF experts registered with NUMA can overlap resident GPU work,

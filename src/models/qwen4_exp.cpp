@@ -38,6 +38,7 @@
 #ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
 #include "devices/cuda/qwen4-hc-prefill-sm120.h"
 #endif
+#include "devices/cuda/fastllm-moe-exchange.h"
 #include "devices/cuda/qwen4-qsa-workspace.h"
 #include "devices/cuda/cudaworkspace.h"
 #include "fastllm-cuda.cuh"
@@ -2022,6 +2023,9 @@ namespace fastllm {
         releaseResidentFp8(mtpMoeWeights);
 #endif
         if (threadTpRank < 0 || !threadTpOwner->hybrid.hostMoe) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            DiscardMoeExchange(weights);
+#endif
             ReleaseMoeCudaCache(this->weights);
         }
 #ifdef USE_CUDA
@@ -2456,6 +2460,9 @@ namespace fastllm {
         }
         auto mapped = basellm::GetTensorMap(ordinary);
         if (compactNvfp4Experts) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            PrepareHybridExpertLoad();
+#endif
             for (auto &source : mapped) {
                 for (auto &target : source.second) {
                     if (this->moeLinears.find(target.first) !=
@@ -2473,6 +2480,9 @@ namespace fastllm {
     void Qwen4ExpModel::OnWeightLoaded(
             const std::string &weightName,
             const std::set<std::string> &finishedWeightNames) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (moeExchangeLoad) StageHybridExpert(weightName);
+#endif
         if ((weightName != kMtpPackedGateName && weightName != kMtpPackedDownName) ||
             finishedWeightNames.count(kMtpPackedGateName) == 0 ||
             finishedWeightNames.count(kMtpPackedDownName) == 0) {

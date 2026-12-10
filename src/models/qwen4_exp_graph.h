@@ -2,6 +2,10 @@
 #include <algorithm>
 #include "qwen4_exp.h"
 #include "utils/hybrid_moe.h"
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+#include "devices/cuda/fastllm-splitk-workspace.h"
+#include "devices/cuda/host-nvfp4-graph.h"
+#endif
 namespace fastllm {
     // Attention work depends on the live context, never the full reserved KV
     // arena. Coarse geometric widths bound recaptures and temporary memory.
@@ -22,6 +26,9 @@ namespace fastllm {
             void *exec = nullptr;
             std::vector<void*> reservedPointers;
             std::vector<size_t> allocationRequests;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            FastllmCudaSplitKGraphCounters splitKCounters;
+#endif
         };
 
         std::mutex mutex;
@@ -38,6 +45,7 @@ namespace fastllm {
             Data output;
             MoEPrepared moe;
             bool remoteGraphReported = false;
+            bool stagingUnavailable = false;
         };
         // CPU experts execute between dense graphs. Each boundary owns stable
         // storage, with dtype and shape established by its eager warmup.
@@ -66,6 +74,9 @@ namespace fastllm {
         // Each QSA remainder owns a composition of the existing dense graphs
         // and shared-backend MoE children; their source storage stays alive.
         std::map<int, HybridFullGraph> hybridFullGraphs;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        std::unique_ptr<HostNVFP4Graph> hostExperts;
+#endif
 
 
         // Layer 0 has no growing full-attention cache. Keep its TP graph

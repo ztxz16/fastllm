@@ -25,7 +25,10 @@ namespace fastllm {
 #endif
 
     bool Qwen4ExpModel::UseFullHybridGraph() const {
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!stagedNVFP4Layers.empty() && executionMode == ExecutionMode::Hybrid && GetFastllmEnv().cudaGraph)
+            return true;
+#ifdef USE_NUMAS
         // Match the measured Qwen3.8 Flash Next architecture. An environment
         // left by another model must not enable this path for other Qwen variants.
         const char *enabled = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
@@ -34,9 +37,9 @@ namespace fastllm {
             num_experts_per_tok == 10 && hcCount == 4 &&
             indexerCompressRatio == 4 && indexerHeadDim == 128 &&
             GetFastllmEnv().cudaGraph && enabled && std::strcmp(enabled, "1") == 0;
-#else
-        return false;
 #endif
+#endif
+        return false;
     }
 
     Qwen4ExpModel::DecodeGraphPolicy
@@ -44,6 +47,10 @@ namespace fastllm {
 #if !defined(USE_CUDA) || defined(USE_ROCM)
         return {};
 #else
+        // The placement plan already checked every expert. Looking up the
+        // eager cache here can allocate it just to select this graph policy.
+        if (!stagedNVFP4Layers.empty() && hiddenStates.dims.size() == 3 &&
+            hiddenStates.dims[1] == 1) return {true, true};
         // Check the supported cache shape before querying availability,
         // which lazily allocates the device cache. Cached verifier rows run
         // entirely on CUDA, so their configured NUMA fallback is graph-safe.
@@ -204,7 +211,7 @@ namespace fastllm {
         }
     }
     bool Qwen4ExpModel::DecodeGraphExecution::TryRunHybridFull() {
-#if defined(USE_NUMAS) && !defined(USE_ROCM)
+#if !defined(USE_ROCM)
         if (!model.UseFullHybridGraph() || hybridEagerAttention ||
             (graphSequence != 1 && !mtpTargetGraph))
             return false;
@@ -215,8 +222,16 @@ namespace fastllm {
             auto &boundary = graphState->hybridBoundaries[layer];
             if (boundary.moe.result.peerOutput || !boundary.output.cudaData) return false;
             auto &weights = model.weights[layer];
-            auto *current = FastllmCudaNativeMoeGraphOwner(weights.data(), weights.size(), graphSequence);
-            if (current) {
+            if (!model.stagedNVFP4Layers.empty()) {
+                if (model.stagedNVFP4Layers[layer]) {
+                    if (!graphState->hostExperts || !graphState->hostExperts->Child(layer) ||
+                        !boundary.moe.result.sharedDeferred) return false;
+                    residentKeys.push_back(-1);
+                } else {
+                    if (boundary.moe.result.sharedDeferred) return false;
+                    residentKeys.push_back(8 * joinedKeyOffset + layer);
+                }
+            } else if (auto *current = FastllmCudaNativeMoeGraphOwner(weights.data(), weights.size(), graphSequence)) {
                 if (!boundary.moe.result.sharedDeferred || boundary.output.dataType != FLOAT32 ||
                     (owner && current != owner)) return false;
                 owner = current;
@@ -251,13 +266,26 @@ namespace fastllm {
             std::vector<const void *> children;
             std::vector<void *> handles;
             bool ok = true;
+            int stagedLayers = 0, residentLayers = 0;
             for (int layer = graphStartLayer; layer < graphEndLayer; ++layer) {
                 const int index = layer - graphStartLayer;
                 auto &boundary = graphState->hybridBoundaries[layer];
                 children.push_back(graphState->segments[denseKeys[index]].graph);
+                if (void *staged = graphState->hostExperts ? graphState->hostExperts->Child(layer) : nullptr) {
+                    auto shared = graphState->segments[sharedKeys[index]].graph;
+                    if (auto *fork = graphState->hostExperts->ParallelChild(layer, shared)) {
+                        children.push_back(fork);
+                    } else {
+                        children.push_back(shared);
+                        children.push_back(staged);
+                    }
+                    ++stagedLayers;
+                    continue;
+                }
                 if (residentKeys[index] >= 0) {
                     children.push_back(graphState->segments[sharedKeys[index]].graph);
                     children.push_back(graphState->segments[residentKeys[index]].graph);
+                    ++residentLayers;
                     continue;
                 }
                 Data input;
@@ -286,10 +314,13 @@ namespace fastllm {
                     graphStartLayer, graphEndLayer);
                 return false;
             }
-            std::fprintf(stderr, "[Fastllm] Qwen4 hybrid full graph ready: cuda:%d layers %d..%d rows=%d remainder=%d.\n",
-                device, graphStartLayer, graphEndLayer, graphSequence, wholeGraphRemainder);
+            std::fprintf(stderr, "[Fastllm] Qwen4 hybrid full graph ready: cuda:%d layers %d..%d rows=%d remainder=%d "
+                "resident=%d staged=%d.\n", device, graphStartLayer, graphEndLayer, graphSequence,
+                wholeGraphRemainder, residentLayers, stagedLayers);
         }
+        if (graphState->hostExperts) graphState->hostExperts->WakeForReplay();
         AssertInFastLLM(full.graph.Launch(), "Qwen4 hybrid full graph replay failed");
+        if (graphState->hostExperts) graphState->hostExperts->Finish();
         return true;
 #else
         return false;
@@ -337,10 +368,39 @@ namespace fastllm {
                     model.RunSharedExpert(
                         model.languagePrefix + "layers." + std::to_string(layer) + ".mlp.",
                         flattened, gateUp, hidden, gate, boundary.moe.result.sharedOutput);
-                    ToDataType(boundary.moe.result.sharedOutput, DataType::FLOAT32);
+                    auto sharedType = DataType::FLOAT32;
+#ifndef USE_ROCM
+                    // Both compact NVFP4 routes produce the activation dtype.
+                    // Finish the cast in the producing graph: converting this
+                    // buffer in the resident child could replace its address.
+                    if (!model.stagedNVFP4Layers.empty() && !boundary.stagingUnavailable)
+                        sharedType = boundary.input.dataType;
+#endif
+                    ToDataType(boundary.moe.result.sharedOutput, sharedType);
                 });
             };
             auto &weights = model.weights[layer];
+#ifndef USE_ROCM
+            if (!model.stagedNVFP4Layers.empty() && model.stagedNVFP4Layers[layer] &&
+                !boundary.stagingUnavailable && model.UseFullHybridGraph() && graphSequence == 1) {
+                if (!graphState->hostExperts) graphState->hostExperts = std::make_unique<HostNVFP4Graph>();
+                if (graphState->hostExperts->Prepare(layer, weights, boundary.input, boundary.moe.index,
+                                                     boundary.moe.score, boundary.output)) {
+                    boundary.moe.result.Reset();
+                    sharedGraph();
+                    boundary.moe.result.sharedOutput.Reshape(boundary.input.dims);
+                    boundary.moe.result.sharedDeferred = true;
+                    AssertInFastLLM(graphState->hostExperts->Launch(layer), "NVFP4 expert graph launch failed");
+                    continue;
+                }
+                // Keep the fallback join and shared-output type stable until
+                // graph-state reset. No downstream segment has seen this
+                // layer's output yet, even if Prepare allocated it.
+                boundary.stagingUnavailable = true;
+                FastllmCudaClearLastError();
+                boundary.output.FreeSpace();
+            }
+#endif
             const bool remoteResident = model.threadTpRank < 0 && Qwen4RemoteResidentExpert(weights, device);
             const bool localResident = model.UseFullHybridGraph() && weights.size() > 2 && weights[2] &&
                 weights[2]->dataDevice == CUDA && weights[2]->dataDeviceIds == std::vector<int>{device};
@@ -358,12 +418,12 @@ namespace fastllm {
                                 "Qwen4 hybrid MoE graph boundary changed storage.");
             };
             if (captureResident) {
-                // Capture the remote routed projection after its shared
-                // expert graph. The callback must not nest another capture.
+                // Capture the resident routed projection and join after its
+                // shared expert graph. The callback cannot nest a capture.
                 sharedGraph();
-                const int remoteKey = 8 * joinedKeyOffset + layer;
-                runCapturedSegment(remoteKey, runMoe);
-                if (remoteResident && !boundary.remoteGraphReported && graphState->segments[remoteKey].captured) {
+                const int residentKey = 8 * joinedKeyOffset + layer;
+                runCapturedSegment(residentKey, runMoe);
+                if (remoteResident && !boundary.remoteGraphReported && graphState->segments[residentKey].captured) {
                     std::fprintf(stderr, "[Fastllm] Qwen4 remote expert graph ready: cuda:%d -> cuda:%d layer=%d rows=%d.\n",
                         device, weights[2]->dataDeviceIds.front(), layer, graphSequence);
                     boundary.remoteGraphReported = true;
@@ -372,8 +432,18 @@ namespace fastllm {
         }
         const auto &last = graphState->hybridBoundaries[graphEndLayer - 1].moe;
         const int joinMask = last.result.JoinMask();
-        runCapturedSegment(graphEndLayer + joinMask * joinedKeyOffset,
-                           [&]() { RunHybridFinalBody(); });
+        runCapturedSegment(graphEndLayer + joinMask * joinedKeyOffset, [&]() {
+#ifndef USE_ROCM
+            if (graphState->hostExperts && graphEndLayer == model.block_cnt) {
+                graphState->hostExperts->OverlapCacheUpdate([&]() { RunHybridFinalBody(); });
+                return;
+            }
+#endif
+            RunHybridFinalBody();
+        });
+#ifndef USE_ROCM
+        if (graphState->hostExperts) graphState->hostExperts->Finish();
+#endif
     }
 #endif
 } // namespace fastllm

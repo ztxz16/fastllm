@@ -38,6 +38,9 @@ namespace fastllm {
             FastllmCudaSetDevice(device);
         }
         hybridFullGraphs.clear();
+#ifndef USE_ROCM
+        hostExperts.reset();
+#endif
         for (auto &item : segments) {
             Segment &segment = item.second;
             if (segment.exec != nullptr) {
@@ -54,11 +57,15 @@ namespace fastllm {
             }
             segment.captured = false;
         }
+        // Release per-segment CUDA storage on the graph's device, after all
+        // parent graphs and the child executables that reference it are gone.
+        segments.clear();
         if (previousDevice >= 0) {
             FastllmCudaSetDevice(previousDevice);
         }
-#endif
+#else
         segments.clear();
+#endif
     }
 
     void Qwen4ExpModel::DecodeCudaGraphState::Reset(int newDevice) {
@@ -1105,6 +1112,10 @@ namespace fastllm {
                 segment.allocationRequests.clear();
                 FastllmCudaAllocationRecorder record(
                     (threadTpRank < 0 || prepareReusableTp) ? &segment.allocationRequests : nullptr);
+#ifndef USE_ROCM
+                FastllmCudaSplitKGraphCounters::Scope counters(
+                    segment.splitKCounters, FastllmCudaSplitKGraphCounters::Scope::Measure);
+#endif
                 runBody();
                 segment.warmed = true;
                 if (FastllmCudaMergeMOEUsedGraphUnsafeFallback()) {
@@ -1133,6 +1144,9 @@ namespace fastllm {
                 // their events. Retire every producer on this device before
                 // entering capture; graph replay needs no such synchronization.
                 ForceDeviceSync();
+#ifndef USE_ROCM
+                segment.splitKCounters.Reserve();
+#endif
                 captureOk = ThreadTpAllTrue(!FastllmCudaGetThreadError());
             }
             if (captureOk && (threadTpRank < 0 || prepareReusableTp)) {
@@ -1163,6 +1177,10 @@ namespace fastllm {
                 const bool previousParallelMarkers =
                     FastllmCudaGraphSetParallelMarkersEnabled(enableParallelRegions);
                 try {
+#ifndef USE_ROCM
+                    FastllmCudaSplitKGraphCounters::Scope counters(
+                        segment.splitKCounters, FastllmCudaSplitKGraphCounters::Scope::Capture);
+#endif
                     runBody();
                 } catch (...) {
                     bodyThrew = true;

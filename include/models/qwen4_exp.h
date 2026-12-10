@@ -39,6 +39,7 @@ namespace fastllm {
     class HybridMoePeerRuntime;
     class HybridMoeBatch;
     struct HybridMoeRemoteWorkspace;
+    struct MoeExchangeLoad;
     struct Qwen4RuntimeTensorCopies;
     struct Qwen4RuntimeTensorTransfer;
     struct Qwen4TargetCommitPlan;
@@ -161,6 +162,8 @@ namespace fastllm {
         struct DecodeGraphExecution;
         struct DecodeGraphPolicy { bool hybridDense = false; bool eligible = false; };
         bool UseFullHybridGraph() const;
+        std::vector<bool> stagedNVFP4Layers;
+        std::shared_ptr<MoeExchangeLoad> moeExchangeLoad;
         DecodeGraphPolicy GpuDecodeGraphPolicy() const;
         DecodeGraphPolicy HybridDecodeGraphPolicy(const Data &hiddenStates, bool mtpTargetGraph);
         struct PinnedInputStaging;
@@ -224,6 +227,11 @@ namespace fastllm {
         Nvfp4PrefillMode nvfp4Prefill = Nvfp4PrefillMode::Disabled;
         bool loadingHybridBackbone = false;
         void FinishHybridBackboneLoad();
+        std::vector<std::string> HybridNVFP4Placements() const;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        void PrepareHybridExpertLoad();
+        void StageHybridExpert(const std::string &weightName);
+#endif
         int SplitThreadTpWeight(const std::string &name, Data &source);
         void StreamHybridThreadTpWeight(const std::string &name, Data &source);
         void PrepareThreadTp();
