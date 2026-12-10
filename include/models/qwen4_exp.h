@@ -971,7 +971,7 @@ namespace fastllm {
             const MtpRuntimeState &source, int cachedLen) const;
 #ifdef USE_CUDA
         int SampleMtpDraftLogits(MtpRuntimeState &state, const Data &logits,
-            bool deviceSampling, int sampledTokenOffset);
+            bool deviceSampling, int sampledTokenOffset, float *embeddingToken = nullptr);
         std::vector<int> SampleThreadTpMtpBatch(const std::vector<MtpRuntimeState*> &states, const Data &shard);
         bool TryRunMtpDraftFullGraph(MtpRuntimeState &state, const Data &targetHidden,
             const Data &inputEmbeds, const Data &positions, int segmentKey, bool deviceSampling,
@@ -1040,7 +1040,8 @@ namespace fastllm {
             const std::function<void()> &publishKv);
         std::vector<int> RunMtpDraftBatch(const std::vector<BatchedRequest*> &requests,
                                         const std::vector<Data*> &hidden,
-                                        std::vector<Data> &nextHidden, std::vector<float> &probabilities);
+                                        std::vector<Data> &nextHidden, std::vector<float> &probabilities,
+                                        const Data *deviceIds, float *nextEmbeddingIds);
         void ForwardMtpBatch(const std::vector<BatchedRequest*> &requests,
             const std::function<void()> &publishKv = {});
         bool TryForwardDecodeBatch(const Data &inputIds, const Data &attentionMask,

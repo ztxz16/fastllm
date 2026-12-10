@@ -47,6 +47,7 @@ namespace {
 #include "qwen4_exp_batch_graph.inc"
 struct Qwen4ExpModel::RequestBatchState {
 #ifdef USE_CUDA
+    Data draftEmbeddingIds;
     static constexpr uint64_t kIndirectKeyTag = 0xfeedfacecafebeefULL;
     struct Entry { std::shared_ptr<BatchGraph> graph; uint64_t used = 0; size_t rows = 0; };
     using Key = std::vector<uint64_t>;
@@ -2453,15 +2454,9 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 
 std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         const std::vector<BatchedRequest*> &requests, const std::vector<Data*> &hidden,
-        std::vector<Data> &nextHidden, std::vector<float> &probabilities) {
+        std::vector<Data> &nextHidden, std::vector<float> &probabilities,
+        const Data *deviceIds, float *nextEmbeddingIds) {
     ApplyDeviceMap(deviceMap, block_cnt, block_cnt);
-    std::vector<int> starts;
-    std::vector<float> tokens;
-    int rows = 0;
-    for (auto *r : requests) {
-        starts.push_back(rows); rows += r->tokens.size();
-        tokens.insert(tokens.end(), r->tokens.begin(), r->tokens.end());
-    }
     Data localHidden, localEmbeddings;
 #ifdef USE_CUDA
     for (auto *r : requests) {
@@ -2502,20 +2497,30 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     constexpr bool graph = false;
     auto &targetHidden = localHidden; auto &embeddings = localEmbeddings;
 #endif
+    std::vector<int> starts(requests.size());
+    std::vector<float> tokens;
+    int rows = 0;
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto &source = requests[i]->tokens;
+        starts[i] = rows;
+        int span = int(source.size());
 #ifdef USE_CUDA
-    if (graph) {
-        rows = 0; tokens.clear(); starts.clear();
-        for (size_t i = 0; i < requests.size(); ++i) {
-            starts.push_back(rows); rows += graph->requests[i]->rows;
-            auto &source = requests[i]->tokens;
+        if (graph) span = graph->requests[i]->rows;
+#endif
+        rows += span;
+        if (!deviceIds) {
             tokens.insert(tokens.end(), source.begin(), source.end());
-            tokens.resize(rows, source.back());
+            if (span > int(source.size())) tokens.resize(rows, source.back());
         }
     }
-#endif
-    Data tokenIds(FLOAT32, {1, rows}, tokens);
     if (!graph) Qwen4BatchPack(hidden, targetHidden);
-    RunMtpEmbedding(tokenIds, localEmbeddings);
+    if (deviceIds) {
+        AssertInFastLLM(deviceIds->Count(0) == rows, "Qwen MTP device token shape mismatch");
+        RunMtpEmbedding(*deviceIds, localEmbeddings);
+    } else {
+        Data tokenIds(FLOAT32, {1, rows}, tokens);
+        RunMtpEmbedding(tokenIds, localEmbeddings);
+    }
 #ifdef USE_CUDA
     if (graph) AssertInFastLLM(Qwen4PrepareDecodeGraphTensor(embeddings, localEmbeddings, graph->device),
         "Qwen batch draft embedding staging failed");
@@ -2705,7 +2710,8 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         Qwen4BatchView(row, logits, i, 1);
 #ifdef USE_CUDA
         if (mtp.sampleProposal) {
-            SampleMtpDraftLogits(mtp, row, true, mtp.proposalCount);
+            SampleMtpDraftLogits(mtp, row, true, mtp.proposalCount,
+                nextEmbeddingIds ? nextEmbeddingIds + i : nullptr);
             continue;
         }
 #endif
@@ -2717,11 +2723,13 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     }
 #ifdef USE_CUDA
     // Queue sampling for the whole batch before any host readback.
-    for (size_t i = 0; i < requests.size(); ++i) {
-        auto &mtp = *requests[i]->state->mtpState;
-        if (mtp.sampleProposal)
-            FastllmCudaCopyFromDeviceToHost(&result[i],
-                (int*)mtp.sampledTokenIds.cudaData + mtp.proposalCount - 1, sizeof(int));
+    if (!nextEmbeddingIds) {
+        for (size_t i = 0; i < requests.size(); ++i) {
+            auto &mtp = *requests[i]->state->mtpState;
+            if (mtp.sampleProposal)
+                FastllmCudaCopyFromDeviceToHost(&result[i],
+                    static_cast<int*>(mtp.sampledTokenIds.cudaData) + mtp.proposalCount - 1, sizeof(int));
+        }
     }
 #endif
     return result;
@@ -2740,11 +2748,45 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         mtp.proposalTemperature = r->config->temperature;
         hidden.push_back(&r->hidden);
     }
+    if (active.empty() || count <= 0) return;
+    Data *deviceTokens = nullptr;
+#ifdef USE_CUDA
+    const Data &embedding = weight[languagePrefix + "embed_tokens.weight"];
+    const int device = FastllmCudaGetDevice();
+    const auto draftDevice = SelectDeviceFromMap(deviceMap, block_cnt, block_cnt);
+    if (!threadTpOwner && !threadTpState && threadTpRank < 0 &&
+        (draftDevice == "cuda:" + std::to_string(device) || (draftDevice == "cuda" && device == 0)) &&
+        GetCudaEmbedding() && !GetLowMemMode() &&
+        !embedding.lockInCPU && !embedding.multiDeviceData && embedding.dataDevice == CUDA && embedding.cudaData &&
+        (embedding.dataType == BFLOAT16 || embedding.dataType == FLOAT16 || embedding.dataType == FLOAT32) &&
+        embedding.dataDeviceIds.size() == 1 && embedding.dataDeviceIds.front() == device &&
+        embedding.dims.size() == 2 && embedding.dims[0] <= (1 << 24) &&
+        std::all_of(active.begin(), active.end(), [&](const auto *r) {
+            return r->state->mtpState->sampleProposal && r->hidden.dataDevice == CUDA &&
+                r->hidden.dataDeviceIds == embedding.dataDeviceIds;
+        })) {
+        auto &ids = active.front()->state->batchState->draftEmbeddingIds;
+        // Sampling keeps every lane active. Step-major IDs feed the next GPU
+        // embedding directly and are read back together for target verification.
+        if (Qwen4PrepareDecodeGraphWorkspace(ids, FLOAT32, {count, int(active.size())}, device)) deviceTokens = &ids;
+    }
+#endif
     std::vector<Data> previous;
     for (int step = 0; step < count && !active.empty(); ++step) {
         std::vector<Data> next;
         std::vector<float> probabilities;
-        auto tokens = RunMtpDraftBatch(active, hidden, next, probabilities);
+        Data inputIds;
+        float *nextIds = nullptr;
+        if (deviceTokens) {
+            const size_t offset = size_t(step) * active.size();
+            nextIds = static_cast<float*>(deviceTokens->cudaData) + offset;
+            if (step > 0) {
+                inputIds.FakeFrom(*deviceTokens, (offset - active.size()) * sizeof(float));
+                inputIds.Resize({1, int(active.size())});
+            }
+        }
+        auto tokens = RunMtpDraftBatch(active, hidden, next, probabilities,
+            deviceTokens && step > 0 ? &inputIds : nullptr, nextIds);
         std::vector<BatchedRequest*> remaining;
         hidden.clear();
         for (size_t i = 0; i < active.size(); ++i) {
@@ -2773,4 +2815,16 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         Qwen4ResizeKVCache(mtp.value, lengths[entry.first].second);
         RestoreRequestRuntimeCheckpoint(mtp.attentionState, entry.second);
     }
+#ifdef USE_CUDA
+    if (deviceTokens) {
+        std::vector<float> ids(size_t(count) * requests.size());
+        FastllmCudaCopyFromDeviceToHost(ids.data(), deviceTokens->cudaData, ids.size() * sizeof(float));
+        for (size_t i = 0; i < requests.size(); ++i) {
+            auto &proposals = requests[i]->state->mtpState->proposals;
+            for (int step = 0; step < count; ++step)
+                proposals[step] = int(ids[size_t(step) * requests.size() + i]);
+            requests[i]->tokens.front() = proposals.back();
+        }
+    }
+#endif
 }

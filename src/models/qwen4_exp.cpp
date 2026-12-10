@@ -7074,7 +7074,7 @@ namespace fastllm {
 
 #ifdef USE_CUDA
     int Qwen4ExpModel::SampleMtpDraftLogits(MtpRuntimeState &state, const Data &shard,
-            bool deviceSampling, int sampledTokenOffset) {
+            bool deviceSampling, int sampledTokenOffset, float *embeddingToken) {
         // Draw once from the global vocabulary. Rank zero retains the same q row
         // and sampled ID for rejection sampling. Every shard consumes that ID.
         if (threadTpOwner) {
@@ -7096,7 +7096,8 @@ namespace fastllm {
         const int vocab = logits.dims.back();
         const auto out = state.PrepareDraftOutput(vocab, device);
         AssertInFastLLM(FastllmCudaMtpSampleDraftLogits(static_cast<const float*>(logits.cudaData),
-            out.logits, out.logsumexp, out.token, out.floatToken, &state.proposalTemperature, 1, vocab),
+            out.logits, out.logsumexp, out.token, embeddingToken ? embeddingToken : out.floatToken,
+            &state.proposalTemperature, 1, vocab),
             "Qwen4-Exp MTP proposal sampling failed.");
         ++state.proposalCount;
         if (deviceSampling) return -1;
