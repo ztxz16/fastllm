@@ -3177,6 +3177,22 @@ namespace fastllm {
 #endif
     }
 
+    void Qwen4ExpModel::ProjectMtpDraftLogits(Data &hidden, bool useSubset, Data &logits) {
+        Data &head = useSubset ? mtpDraftSubsetHead :
+            mtpDraftLmHeadReady ? mtpDraftLmHeadWeight : weight["lm_head.weight"];
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!useSubset && qwen4::TryBlockFp8Projection(hidden, head, logits, true)) return;
+#endif
+        Data halfInput, projected;
+        Data *input = &hidden;
+        if (!useSubset && mtpDraftLmHeadReady && hidden.dataType == FLOAT32) {
+            ToDataType(hidden, halfInput, FLOAT16);
+            input = &halfInput;
+        }
+        Linear(*input, head, Data(), projected);
+        ToDataType(projected, logits, FLOAT32);
+    }
+
     void Qwen4ExpModel::MaterializePLEHostHistory(
             RequestState &state) {
         const int channels = this->hcCount * this->embed_dim;
@@ -7323,16 +7339,10 @@ namespace fastllm {
                 full.moe.result.sharedOutput.Reshape({1, 1, embed_dim});
                 AddTo(full.moeOutput, full.moe.result.sharedOutput);
             } else RunMoE(draftMoePlan, full.mlpInput, full.moeOutput);
-            Data sampleHidden, halfHead, headLogits, top;
+            Data sampleHidden, top;
             HyperRead(full.afterAttention,"mtp.hyper_connection_mixer.",sampleHidden,nullptr,
                 &full.moeOutput,&full.mlpInjection,&full.multiHidden);
-            Data &head = useSubset ? mtpDraftSubsetHead : mtpDraftLmHeadReady ? mtpDraftLmHeadWeight : weight["lm_head.weight"];
-            Data *headInput = &sampleHidden;
-            if (!useSubset && mtpDraftLmHeadReady && sampleHidden.dataType == FLOAT32) {
-                ToDataType(sampleHidden, halfHead, FLOAT16); headInput = &halfHead;
-            }
-            Linear(*headInput, head, Data(), headLogits);
-            ToDataType(headLogits, full.logits, FLOAT32);
+            ProjectMtpDraftLogits(sampleHidden, useSubset, full.logits);
             if (state.sampleProposal) return;
             if (deviceSampling) {
                 AssertInFastLLM(FastllmCudaGreedySamplingWithFloatOutput((float *)full.logits.cudaData,
@@ -7815,7 +7825,7 @@ namespace fastllm {
         Data &mlpOutput = graphAfterMoe
             ? draftGraphSegment->tailBranchOutput : localMlpOutput;
         Data localMultiHidden, finalNorm, sampleHidden;
-        Data localLogits, headLogits, top, halfHeadInput, tpCandidates;
+        Data localLogits, top, tpCandidates;
         Data &logits = draftGraphSegment == nullptr
             ? localLogits : draftGraphSegment->logits;
         Data &multiHidden = draftGraphSegment != nullptr
@@ -7848,23 +7858,7 @@ namespace fastllm {
             }
 
             if (!useDraftSubset) PrepareMtpDraftLmHeadWeight();
-            Data &draftLmHead = useDraftSubset ? mtpDraftSubsetHead : this->mtpDraftLmHeadReady
-                ? this->mtpDraftLmHeadWeight
-                : this->weight["lm_head.weight"];
-            Data *headInput = &sampleHidden;
-            if (!useDraftSubset && this->mtpDraftLmHeadReady &&
-                sampleHidden.dataType == DataType::FLOAT32) {
-                // The packed FP8 CUDA GEMV is specialized for FP16/BF16
-                // activations.  Its generic FP32 fallback materializes the
-                // whole 1.27 GB head as FP16 on every call, which is slower
-                // than the original head. Casting this one row selects the
-                // direct packed-weight kernel.
-                ToDataType(
-                    sampleHidden, halfHeadInput, DataType::FLOAT16);
-                headInput = &halfHeadInput;
-            }
-            Linear(*headInput, draftLmHead, Data(), headLogits);
-            ToDataType(headLogits, logits, DataType::FLOAT32);
+            ProjectMtpDraftLogits(sampleHidden, useDraftSubset, logits);
 #ifdef USE_CUDA
             // Capture only the shard logits. Each replay gets a fresh global draw.
             if (state.sampleProposal) return true;

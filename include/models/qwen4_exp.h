@@ -713,6 +713,7 @@ namespace fastllm {
 
         void PrepareWeights();
         void PrepareMtpDraftLmHeadWeight();
+        void ProjectMtpDraftLogits(Data &hidden, bool useSubset, Data &logits);
         void PrepareMtpDraftSubsetHead();
         bool IsLinearAttentionLayer(int layer) const;
         void PrepareVision();

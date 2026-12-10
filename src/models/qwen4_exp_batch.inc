@@ -2672,15 +2672,10 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
 #ifdef USE_CUDA
     if (graph) graph->Join(graph->layers[block_cnt]);
 #endif
-    Data sampleHidden, halfHeadInput, headLogits;
+    Data sampleHidden;
     HyperRead(afterAttention,"mtp.hyper_connection_mixer.",sampleHidden,nullptr,
         &mlpOutput,&mlpInjection,&multiHidden);
-    Data *headInput = &sampleHidden;
-    if (mtpDraftLmHeadReady && sampleHidden.dataType == FLOAT32) {
-        ToDataType(sampleHidden, halfHeadInput, FLOAT16); headInput = &halfHeadInput;
-    }
-    Linear(*headInput, mtpDraftLmHeadReady ? mtpDraftLmHeadWeight : weight["lm_head.weight"], Data(), headLogits);
-    ToDataType(headLogits, logits, FLOAT32);
+    ProjectMtpDraftLogits(sampleHidden, false, logits);
     };
 #ifdef USE_CUDA
     if (graph) { graph->Dense(2, tail); graph->Seal("draft", rows); } else

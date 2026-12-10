@@ -41,7 +41,7 @@ bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &
                                bool independent = true);
 #if !defined(USE_ROCM)
 bool TryVerifyHead(const Data &input, Data &weight, Data &output);
-bool TryBlockFp8Projection(const Data &input, Data &weight, Data &output);
+bool TryBlockFp8Projection(const Data &input, Data &weight, Data &output, bool fullDraftHead = false);
 bool TryTopExperts(const Data &input, const Data &weight, int top, bool normalize,
                    float scale, Data &index, Data &score);
 bool TryPackedHyperMix(const Data &normalized, Data &down, Data &up, Data *inject, int groups,

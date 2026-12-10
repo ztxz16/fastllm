@@ -195,9 +195,13 @@ namespace fastllm {
     }
 
     bool CudaCutlassFp8Allowed(int rows) {
+        return CudaCutlassFp8Allowed(rows, ernie55::ScopedDispatch::CutlassMinBatch());
+    }
+
+    bool CudaCutlassFp8Allowed(int rows, int defaultMinBatch) {
         if (!CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8", true)) return false;
         return rows >= std::max(CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH",
-                                          ernie55::ScopedDispatch::CutlassMinBatch()),
+                                          defaultMinBatch),
                                 FastllmCudaGetLinearExactBatchThreshold());
     }
 

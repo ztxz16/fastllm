@@ -1024,7 +1024,7 @@ static bool FastllmDispatchCutlassFp8Blockwise(
 
 // The verifier and HC carry FP32 residuals. Quantize directly from them and
 // store the FP32 accumulator, including when replaying with graph-owned scratch.
-bool fastllm::qwen4::TryBlockFp8Projection(const Data &input, Data &weight, Data &output) {
+bool fastllm::qwen4::TryBlockFp8Projection(const Data &input, Data &weight, Data &output, bool fullDraftHead) {
 #if defined(FASTLLM_ENABLE_CUTLASS_FP8) && (defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) || defined(FASTLLM_CUTLASS_FP8_ENABLE_SM121))
     using namespace fastllm_cuda_cutlass_fp8;
     if (input.dataType != FLOAT32 || input.dims.empty() || weight.dataType != FP8_E4M3 ||
@@ -1037,7 +1037,11 @@ bool fastllm::qwen4::TryBlockFp8Projection(const Data &input, Data &weight, Data
         cuda::low_latency::DataOverlap(output, input) || cuda::low_latency::DataOverlap(output, weight) ||
         !FastllmCutlassFp8CompiledForRuntimeArch(FastllmCudaRuntimeArch())) return false;
     const auto rowCount = input.Count(0) / width;
-    if (!rowCount || rowCount > INT_MAX / (width / 128) || !CudaCutlassFp8Allowed(int(rowCount))) return false;
+    if (!rowCount || rowCount > INT_MAX / (width / 128)) return false;
+    // A full draft vocabulary fills the GPU along its output axis even with two
+    // requests. Reuse the weight tiles across rows; a single row favors GEMV.
+    if (!(fullDraftHead ? CudaCutlassFp8Allowed(int(rowCount), 2) : CudaCutlassFp8Allowed(int(rowCount))))
+        return false;
     const int rows = int(rowCount), blocks = rows * (width / 128);
     cudaStream_t stream = cudaStreamPerThread;
     if (FastllmCudaHasFp8MarlinLayout(weight)) return false;
