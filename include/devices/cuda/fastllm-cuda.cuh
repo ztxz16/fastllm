@@ -552,6 +552,11 @@ void FastllmCudaMemcpyBetweenDevices(int dstId, void *dst, int srcId, void *src,
 void FastllmCudaCopyOrderedPeer(int dstId, void *dst, int srcId, void *src, size_t size);
 bool FastllmCudaMemcpyPeerAsyncCurrentThread(
     int dstId, void *dst, int srcId, const void *src, size_t size);
+// The caller orders the source and owns the destination's per-thread stream.
+// Pitches and width are in bytes. A false result lets the caller stage the copy.
+bool FastllmCudaCopyPeerRowsAsync(int dstId, void *dst, size_t dstPitch,
+                                  int srcId, const void *src, size_t srcPitch,
+                                  size_t width, size_t rows);
 void FastllmCudaBeginPeerCopyCurrentThread();
 bool FastllmCudaMemcpyPeerAsyncPeerStream(
     int dstId, void *dst, int srcId, const void *src, size_t size);

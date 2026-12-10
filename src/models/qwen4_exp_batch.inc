@@ -1769,9 +1769,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 }
             }
             if (!sparseDone) {
-                tp.GatherLogits(threadTpRank, logits);
-                if (threadTpRank == 0) {
-                    Qwen4CudaDeviceGuard vguard({tp.devices.front()});
+                tp.GatherLogits(threadTpRank, logits, [&] {
                     tp.sharedVerifiedTokens.assign(frames.size(), std::vector<int>(commonSeq, -1));
                     tp.sharedAcceptedFlags.assign(frames.size(), {});
                     for (size_t i = 0; i < frames.size(); ++i) {
@@ -1836,8 +1834,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                             }
                         }
                     }
-                }
-                tp.Barrier();
+                });
                 for (size_t b = 0; b < frames.size(); ++b) {
                     auto &f = *frames[b]->work;
                     if (f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);

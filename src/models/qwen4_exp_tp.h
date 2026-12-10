@@ -42,7 +42,7 @@ namespace fastllm {
 #endif
         std::atomic<bool> rankFailed{false};
 #ifdef USE_CUDA
-        void GatherLogits(int rank, const Data &shard);
+        void GatherLogits(int rank, const Data &shard, const std::function<void()> &consume = {});
 #endif
         int BroadcastToken(int rank, int token);
         void ShareVerification(int rank, std::vector<int> &tokens, std::vector<unsigned char> &accepted);

@@ -7949,6 +7949,44 @@ bool FastllmCudaValidatePointerRange(const void *ptr, size_t bytes,
     return offset <= allocation && bytes <= allocation - offset;
 }
 
+static bool CanCopyCudaPeer(int dstId, int srcId) {
+    static const bool forceStaged = []() {
+        const char *value = std::getenv("FASTLLM_CUDA_FORCE_STAGED_COPY");
+        if (!value || !*value) return false;
+        std::string lowered(value);
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        return lowered != "0" && lowered != "false" && lowered != "off" && lowered != "no";
+    }();
+    if (forceStaged) return false;
+    int peer = 0;
+    if (cudaDeviceCanAccessPeer(&peer, dstId, srcId) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return peer != 0;
+}
+
+bool FastllmCudaCopyPeerRowsAsync(int dstId, void *dst, size_t dstPitch,
+                                  int srcId, const void *src, size_t srcPitch,
+                                  size_t width, size_t rows) {
+    if (dstId == srcId)
+        return FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(dst, dstPitch, src, srcPitch, width, rows);
+#ifndef USE_ROCM
+    if (CanCopyCudaPeer(dstId, srcId)) {
+        cudaMemcpy3DPeerParms copy{};
+        copy.srcDevice = srcId;
+        copy.srcPtr = make_cudaPitchedPtr(const_cast<void *>(src), srcPitch, width, rows);
+        copy.dstDevice = dstId;
+        copy.dstPtr = make_cudaPitchedPtr(dst, dstPitch, width, rows);
+        copy.extent = make_cudaExtent(width, rows, 1);
+        if (cudaMemcpy3DPeerAsync(&copy, cudaStreamPerThread) == cudaSuccess) return true;
+        cudaGetLastError();
+    }
+#endif
+    return false;
+}
+
 static void CopyBetweenDevices(int dstId, void *dst, int srcId, void *src, size_t size, bool callerOrdered) {
     if (size == 0 || dst == src) {
         return;
@@ -7962,32 +8000,6 @@ static void CopyBetweenDevices(int dstId, void *dst, int srcId, void *src, size_
         return;
     }
     int oriId = FastllmCudaGetDevice();
-    int canPeerAccess = 0;
-    cudaError_t state = cudaDeviceCanAccessPeer(&canPeerAccess, dstId, srcId);
-    if (state != cudaSuccess) {
-        cudaGetLastError();
-        canPeerAccess = 0;
-    }
-    // Keep the no-P2P path testable on development systems whose GPUs normally
-    // have peer access. Cache the process-wide setting so normal copies do not
-    // pay for getenv/string parsing on every decode step.
-    static const bool forceStagedCopy = []() {
-        const char *value =
-            std::getenv("FASTLLM_CUDA_FORCE_STAGED_COPY");
-        if (value == nullptr || value[0] == '\0') {
-            return false;
-        }
-        std::string lowered(value);
-        std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-                       [](unsigned char c) {
-                           return (char)std::tolower(c);
-                       });
-        return lowered != "0" && lowered != "false" &&
-               lowered != "off" && lowered != "no";
-    }();
-    if (forceStagedCopy) {
-        canPeerAccess = 0;
-    }
     cudaError_t switchState = cudaSetDevice(dstId);
     bool destinationCapturing = false;
     if (switchState == cudaSuccess) {
@@ -8006,6 +8018,8 @@ static void CopyBetweenDevices(int dstId, void *dst, int srcId, void *src, size_
         return;
     }
     const char *failedStage = "cudaMemcpyPeerAsync";
+    cudaError_t state = cudaSuccess;
+    const bool canPeerAccess = CanCopyCudaPeer(dstId, srcId);
     if (canPeerAccess) {
         if (callerOrdered && (oriId == srcId || oriId == dstId)) {
             state = cudaMemcpyPeerAsync(dst, dstId, src, srcId, size, cudaStreamPerThread);

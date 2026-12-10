@@ -1100,7 +1100,8 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
-    void Qwen4ExpModel::ThreadTpState::GatherLogits(int rank, const Data &logits) {
+    void Qwen4ExpModel::ThreadTpState::GatherLogits(int rank, const Data &logits,
+                                                    const std::function<void()> &consume) {
         const auto range = qwen4_tp::VocabRange(vocabSize, devices.size(), rank);
         const int width = range.second - range.first;
         AssertInFastLLM(width > 0 && logits.dataDevice == CUDA && logits.dataType == FLOAT32 &&
@@ -1108,27 +1109,36 @@ namespace fastllm {
                         "Qwen4 TP sampling needs contiguous vocabulary shards.");
         const int rows = int(logits.Count(0) / width);
         shardLogits[rank] = &logits;
-        FastllmCudaSyncCurrentThreadStream();
+        if (rank != 0) FastllmCudaSyncCurrentThreadStream();
         Barrier();
         if (rank == 0) {
+            Qwen4CudaDeviceGuard deviceGuard({devices.front()});
             auto dims = logits.dims;
             dims.back() = vocabSize;
             AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(gatheredLogits, DataType::FLOAT32,
                                                              dims, devices[0]),
                             "Qwen4 TP could not allocate full sampling logits.");
+            // Other ranks can release their shards as soon as they leave the barrier,
+            // including when sampling throws after one or more copies were enqueued.
+            struct FinishShardReads {
+                ~FinishShardReads() { FastllmCudaSyncCurrentThreadStream(); }
+            } finishShardReads;
             for (int r = 0; r < (int)devices.size(); ++r) {
                 const auto part = qwen4_tp::VocabRange(vocabSize, devices.size(), r);
                 const size_t partWidth = size_t(part.second - part.first);
-                float *srcBase = static_cast<float *>(shardLogits[r]->cudaData);
-                float *dstBase = static_cast<float *>(gatheredLogits.cudaData);
-                for (int row = 0; row < rows; ++row) {
-                    FastllmCudaMemcpyBetweenDevices(
-                        devices[0], dstBase + size_t(row) * vocabSize + part.first, devices[r],
-                        srcBase + size_t(row) * partWidth, partWidth * sizeof(float));
+                float *src = static_cast<float *>(shardLogits[r]->cudaData);
+                float *dst = static_cast<float *>(gatheredLogits.cudaData) + part.first;
+                const size_t bytes = partWidth * sizeof(float);
+                if (!FastllmCudaCopyPeerRowsAsync(devices[0], dst, size_t(vocabSize) * sizeof(float),
+                        devices[r], src, bytes, bytes, rows)) {
+                    AssertInFastLLM(r != 0, "Qwen4 TP local logits copy failed.");
+                    for (int row = 0; row < rows; ++row)
+                        FastllmCudaCopyOrderedPeer(devices[0], dst + size_t(row) * vocabSize, devices[r],
+                                                   src + size_t(row) * partWidth, bytes);
                 }
             }
+            if (consume) consume();
         }
-        // The copy helper completes both peer and staged transfers before return.
         Barrier();
     }
 #endif
