@@ -477,6 +477,9 @@ bool FastllmCudaMarlinHalfNVFP4Swiglu(const void *a, const uint32_t *b_q_weight,
 bool FastllmCudaHasFp8MarlinLayout(const fastllm::Data &weight);
 // Initialization of bias-free weights only, before use by other streams.
 bool FastllmCudaPrepareFp8MarlinLayout(fastllm::Data &weight);
+// Prepare and execute bias-free projections whose output requires the BF16 exponent range.
+bool FastllmCudaPrepareFp8MarlinWideLinear(fastllm::Data &weight);
+bool FastllmCudaMarlinFp8WideLinear(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output);
 bool FastllmCudaTryMarlinHalfMatMulFloatFP8E4M3(const fastllm::Data &input,
                                                 fastllm::Data &weight,
                                                 const fastllm::Data &bias,

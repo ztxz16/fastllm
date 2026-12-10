@@ -29761,7 +29761,15 @@ namespace fastllm {
         Data &linearWeight = it == dflashNvfp4ViewWeights.end() ? originalWeight : it->second;
         // The down projection feeds the residual convolution. Its finite
         // output may exceed 65504 before that convolution and the next norm.
-        if (Qwen35DFlashBf16Down(linearWeight)) {
+        if (Qwen35DFlashBf16Down(linearWeight) ||
+            (linearWeight.dataType == FP8_E4M3 && Qwen35DFlashMlpDown(linearWeight))) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (linearWeight.dataType == FP8_E4M3 && FastllmCudaHasFp8MarlinLayout(linearWeight)) {
+                AssertInFastLLM(bias.dims.empty() && FastllmCudaMarlinFp8WideLinear(input, linearWeight, output),
+                                "Invalid packed DFlash down projection.");
+                return;
+            }
+#endif
             if (input.dataType == BFLOAT16) {
                 Linear(input, linearWeight, bias, output);
             } else {
@@ -30130,6 +30138,10 @@ namespace fastllm {
                 return;
             }
             it->second.ToDevice(DataDevice::CUDA, {device}, true);
+#ifndef USE_ROCM
+            if (it->second.dataType == FP8_E4M3 && Qwen35DFlashMlpDown(it->second))
+                FastllmCudaPrepareFp8MarlinWideLinear(it->second);
+#endif
             if (useFp16LinearWeights &&
                 it->second.dataType == DataType::BFLOAT16) {
                 ToDataType(it->second, DataType::FLOAT16);

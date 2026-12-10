@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
 #include "fastllm.h"
+#include "utils/utils.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include <algorithm>
 #include <cmath>
@@ -20,6 +21,40 @@ float Decode(unsigned char v) {
                        : std::ldexp(mantissa / 8.0f, -6);
     return v & 128 ? -x : x;
 }
+void CheckWideOutput(int device) {
+    using namespace fastllm;
+    FastllmCudaSetDevice(device);
+    if (FastllmCudaRuntimeArch() != 75) return;
+    constexpr int k = 512, n = 128;
+    Data weight(FP8_E4M3, {n, k});
+    weight.blockK = weight.blockM = 128;
+    weight.Allocate();
+    std::fill_n(weight.cpuData, n * k, 0x38); // E4M3 encodes 1.0 as 0x38.
+    weight.scales.assign(k / 128, 512.0f);
+    weight.ToDevice(CUDA, std::vector<int>{device});
+    void *storage = weight.cudaData;
+    Require(!FastllmCudaPrepareFp8MarlinWideLinear(weight) && !FastllmCudaHasFp8MarlinLayout(weight),
+            "scale outside Marlin range must retain native FP8 layout");
+    weight.scales.assign(k / 128, 1.0f);
+    Require(FastllmCudaPrepareFp8MarlinWideLinear(weight) && weight.cudaData == storage,
+            "wide projection must prepare in place");
+
+    const float values[] = {0.0f, 0.5f, -1024.0f, 65536.0f};
+    Data input(BFLOAT16, {4, k}), output;
+    input.Allocate();
+    auto *src = reinterpret_cast<uint16_t *>(input.cpuData);
+    for (int r = 0; r < 4; ++r)
+        std::fill_n(src + r * k, k, Float32ToBFloat16RNEBits(values[r]));
+    input.ToDevice(CUDA, std::vector<int>{device});
+    Require(FastllmCudaMarlinFp8WideLinear(input, weight, output), "wide Marlin projection failed");
+    output.ToDevice(CPU);
+    Require(output.dataType == BFLOAT16 && output.dims == std::vector<int>({4, n}), "invalid wide output");
+    const auto *dst = reinterpret_cast<const uint16_t *>(output.cpuData);
+    for (int r = 0; r < 4; ++r)
+        for (int col = 0; col < n; ++col)
+            Require(dst[r * n + col] == Float32ToBFloat16RNEBits(values[r] * k), "wide output mismatch");
+}
+
 bool Run(int device, int k, int n) {
     using namespace fastllm;
     FastllmCudaSetDevice(device);
@@ -89,6 +124,7 @@ int main() {
     int devices=0;if(cudaGetDeviceCount(&devices)!=cudaSuccess || !devices)return 77;
     try {
         for(int device=0;device<devices;++device) {
+            CheckWideOutput(device);
             if (!Run(device,512,384) || !Run(device,5120,8704) || !Run(device,8704,5120)) return 77;
         }
         std::puts("FP8 explicit Marlin preparation: PASS");

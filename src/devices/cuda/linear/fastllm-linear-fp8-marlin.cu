@@ -29,6 +29,7 @@
 #include <cstring>
 #include <mutex>
 #include <map>
+#include <limits>
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -483,6 +484,117 @@ extern "C" bool FastllmCudaPrepareFp8MarlinLayout(fastllm::Data &weight) {
     fastllm::Data emptyBias;
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, emptyBias, weight.dims[0]);
     return EnsureFp8MarlinOnDevice(weight, weight.dims[1], weight.dims[0]);
+}
+
+extern "C" bool FastllmCudaPrepareFp8MarlinWideLinear(fastllm::Data &weight) {
+    // Turing stores 256 times the E4M3 block scale in half. Keep other scales
+    // in their original layout for BF16 Linear.
+    if (FastllmCudaRuntimeArch() != 75 || weight.dims.size() != 2 || weight.dims[0] <= 0 || weight.dims[1] <= 0 ||
+        weight.scales.size() != ((size_t(weight.dims[0]) + FP8_GROUP_SIZE - 1) / FP8_GROUP_SIZE) *
+                                ((size_t(weight.dims[1]) + FP8_GROUP_SIZE - 1) / FP8_GROUP_SIZE) ||
+        !std::all_of(weight.scales.begin(), weight.scales.end(), [](float scale) {
+            return scale == 0 || (scale >= 0x1p-22f && scale <= 65504.0f / 256);
+        })) return false;
+    return FastllmCudaPrepareFp8MarlinLayout(weight);
+}
+
+// Turing Marlin stores its result in half. Scale each activation row by an exact
+// power of two so both the GEMM input and the unrounded residual fit that store.
+// Restore the exponent directly into BF16, before the residual convolution.
+template<class T>
+static __global__ void PackWideMarlinRows(const T *src, half *packed, int *shifts,
+                                         int cols, int targetExponent) {
+    const T *row = src + size_t(blockIdx.x) * cols;
+    float peak = 0;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x)
+        peak = fmaxf(peak, fabsf(float(row[i])));
+    __shared__ float maxima[8];
+    const int lane = threadIdx.x & 31;
+    for (int delta = 16; delta; delta /= 2)
+        peak = fmaxf(peak, __shfl_down_sync(0xffffffffu, peak, delta));
+    if (lane == 0) maxima[threadIdx.x >> 5] = peak;
+    __syncthreads();
+    __shared__ int shift;
+    if (threadIdx.x == 0) {
+        float maximum = 0;
+        for (int i = 0; i < 8; ++i) maximum = fmaxf(maximum, maxima[i]);
+        shifts[blockIdx.x] = shift = maximum > 0 && isfinite(maximum)
+            ? targetExponent - ilogbf(maximum) : 0;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < cols; i += blockDim.x)
+        packed[size_t(blockIdx.x) * cols + i] = __float2half_rn(scalbnf(float(row[i]), shift));
+}
+
+static __global__ void RestoreWideMarlinRows(const half *src, const int *shifts,
+                                            __nv_bfloat16 *dst, int rows, int cols) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= cols) return;
+    for (unsigned row = blockIdx.y; row < static_cast<unsigned>(rows); row += gridDim.y) {
+        const size_t i = size_t(row) * cols + col;
+        dst[i] = __float2bfloat16(scalbnf(__half2float(src[i]), -shifts[row]));
+    }
+}
+
+extern "C" bool FastllmCudaMarlinFp8WideLinear(const fastllm::Data &input, fastllm::Data &weight,
+                                              fastllm::Data &output) {
+    using namespace fastllm;
+    if (!HasFp8MarlinOnDevice(weight) || weight.dims.size() != 2 || input.dataDevice != CUDA ||
+        !input.cudaData || input.dims.empty() ||
+        (input.dataType != BFLOAT16 && input.dataType != FLOAT16) ||
+        input.dataDeviceIds != weight.dataDeviceIds || input.dims.back() != weight.dims[1] ||
+        weight.scales.empty()) return false;
+    const auto dense = [](const Data &data) {
+        if (data.dims.empty() || data.strides.size() != data.dims.size() || data.strides.back() != 1) return false;
+        for (size_t i = 1; i < data.dims.size(); ++i)
+            if (data.strides[i - 1] != data.strides[i] * data.dims[i]) return false;
+        return true;
+    };
+    if (!dense(input) || &input == &output) return false;
+    const int inner = weight.dims[1], cols = weight.dims[0];
+    const auto rowCount = input.Count(0) / inner;
+    if (!rowCount || rowCount > std::numeric_limits<int>::max()) return false;
+    const int rows = static_cast<int>(rowCount);
+    auto dims = input.dims;
+    dims.back() = cols;
+    if ((output.isFake || output.cudaDataBorrowed) && (output.dims != dims || !output.cudaData)) return false;
+    if ((output.cudaData || output.cpuData) && (output.dataDevice != CUDA ||
+        output.dataDeviceIds != input.dataDeviceIds || output.unitSize != sizeof(half))) {
+        if (output.isFake || output.cudaDataBorrowed) return false;
+        output.FreeSpace();
+    }
+    output.dataDevice = CUDA;
+    output.dataDeviceIds = input.dataDeviceIds;
+    output.dataType = BFLOAT16;
+    output.UpdateUnitSize();
+    output.Resize(dims);
+    if (!dense(output)) return false;
+    output.Allocate(false);
+    // 448 is the largest finite E4M3 value. Bound even a fully coherent dot
+    // product, with headroom for Marlin's half-rounded weight scales.
+    const float maxScale = *std::max_element(weight.scales.begin(), weight.scales.end());
+    const int exponent = std::min(10, 13 - std::ilogb(std::max(1.0f, 448.0f * maxScale * inner)));
+    size_t inCount = size_t(rows) * inner, outCount = size_t(rows) * cols;
+    auto *x = static_cast<half *>(FastllmCudaMalloc((inCount + outCount) * sizeof(half) + rows * sizeof(int)));
+    if (!x) return false;
+    half *y = x + inCount;
+    int *shifts = reinterpret_cast<int *>(y + outCount);
+    if (input.dataType == BFLOAT16)
+        PackWideMarlinRows<<<rows, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const __nv_bfloat16 *>(input.cudaData), x, shifts, inner, exponent);
+    else
+        PackWideMarlinRows<<<rows, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(input.cudaData), x, shifts, inner, exponent);
+    bool ok = cudaPeekAtLastError() == cudaSuccess && FastllmCudaMarlinHalfFP8Gemm(x, static_cast<const uint32_t *>(weight.cudaData),
+        weight.extraCudaHalfData[FP8_MARLIN_SCALES_HALF_IDX], y, rows, cols, inner, FP8_GROUP_SIZE,
+        static_cast<int *>(weight.extraCudaData[FP8_MARLIN_WORKSPACE_IDX]));
+    if (ok) {
+        RestoreWideMarlinRows<<<dim3((cols + 255) / 256, std::min(rows, 65535)), 256, 0, cudaStreamPerThread>>>(
+            y, shifts, static_cast<__nv_bfloat16 *>(output.cudaData), rows, cols);
+        ok = cudaPeekAtLastError() == cudaSuccess;
+    }
+    FastllmCudaFree(x);
+    return ok;
 }
 
 extern "C" bool FastllmCudaTryMarlinHalfMatMulFloatFP8E4M3(

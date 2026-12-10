@@ -1201,7 +1201,6 @@ namespace fastllm {
         float *minsBuffer = nullptr, *scalesBuffer = nullptr;
         int blockK = -1, blockM = -1;
         std::shared_ptr<const TensorSource> source;
-        DataType projectionFormat = DATA_AUTO_NONE; // Only applies to the original tensor name.
 
         SafeTensorItem() {} 
 
@@ -2368,10 +2367,14 @@ namespace fastllm {
                                                 DataType mapped, DataType requested) {
         if (tensor.source || (tensor.dtype != "BF16" && tensor.dtype != "F16") ||
             tensor.intShape.size() != 2 || tensor.intShape[0] <= 0 || tensor.intShape[1] <= 0 ||
-            name != tensor.tensorName || !StringEndWith(name, ".weight") ||
+            !StringEndWith(name, ".weight") ||
             name.find(".mlp.experts.") != std::string::npos) return DATA_AUTO_NONE;
-        // Restrict the policy to registered target-model linears and the
-        // explicitly FP16 vision matrices. External draft models keep their own policy.
+        if (name != tensor.tensorName) {
+            if (StringStartWith(name, "dflash.layers.") && StringEndWith(name, ".mlp.down_proj.weight") &&
+                name == "dflash." + tensor.tensorName)
+                return DenseProjectionType(requested, tensor.intShape[0], tensor.intShape[1]);
+            return DATA_AUTO_NONE;
+        }
         const bool vision = StringStartWith(name, "model.visual.") && mapped == FLOAT16;
         const bool text = mapped == DATA_AUTO_LINEAR && (name == "lm_head.weight" ||
             StringStartWith(name, "model.language_model.") || StringStartWith(name, "mtp."));
@@ -5792,6 +5795,7 @@ namespace fastllm {
         std::set <std::string> allWeightNames; // 所有创建了的weight name
         std::set <std::string> allFinishNames; // 转换好的weight name
 
+        std::map<std::pair<std::string, std::string>, DataType> projectionFormats;
         Data *draftSourceHead = nullptr;
         int prepareTotal = std::max(1, (int)tensors.size());
         ReportModelLoadProgress("weights_prepare", 0, prepareTotal);
@@ -5867,7 +5871,7 @@ namespace fastllm {
                     if (format != DATA_AUTO_NONE) {
                         if (tensor.bytes != (uint64_t)tensor.intShape[0] * tensor.intShape[1] * sizeof(uint16_t))
                             throw std::runtime_error("Invalid projection weight size: " + weightName);
-                        tensor.projectionFormat = format;
+                        projectionFormats[{tensorName, weightName}] = format;
                         if (weightName == "lm_head.weight" && !dflashPath.empty()) {
                             // Keep the checkpoint head until the draft prepares its own native or quantized shards.
                             model->weight.AddEmptyWeight(QwenDFlashCheckpointHead, tensor.intShape,
@@ -5952,10 +5956,12 @@ namespace fastllm {
         for (auto &tensorName : tensors) {
             if (projectionType != DATA_AUTO_NONE) {
                 const auto &tensor = safeTensors.itmeDict.at(tensorName);
-                if (tensor.projectionFormat != DATA_AUTO_NONE) {
-                    if (GetDiskLazyWeightType(model, tensorName, tensor.bytes, mergeIndex) != WeightType::NONE)
-                        throw std::invalid_argument("--projection_type requires memory-resident projections: " + tensorName);
-                    ++projectionCounts[tensor.projectionFormat];
+                for (const auto &mapping : tensorMap[tensorName]) {
+                    const auto format = projectionFormats.find({tensorName, mapping.first});
+                    if (format == projectionFormats.end()) continue;
+                    if (GetDiskLazyWeightType(model, mapping.first, tensor.bytes, mergeIndex) != WeightType::NONE)
+                        throw std::invalid_argument("--projection_type requires memory-resident projections: " + mapping.first);
+                    ++projectionCounts[format->second];
                 }
             }
             if (model->ShouldLoadWeightSeriallyBeforeOthers(tensorName, tensorMap[tensorName])) {
@@ -6187,8 +6193,9 @@ namespace fastllm {
 
                             if (tensor.source && tensor.source->StoredType() != DATA_AUTO_NONE)
                                 dataType = oriDataType = tensor.source->StoredType();
-                            const DataType format = tensor.projectionFormat != DATA_AUTO_NONE && weightName == tensorName
-                                ? tensor.projectionFormat : DATA_AUTO_NONE;
+                            const auto projection = projectionFormats.empty() ? projectionFormats.end() :
+                                projectionFormats.find({tensorName, weightName});
+                            const DataType format = projection == projectionFormats.end() ? DATA_AUTO_NONE : projection->second;
                             if (format != DATA_AUTO_NONE) {
                                 oriDataType = tensor.dtype == "BF16" ? BFLOAT16 : FLOAT16;
                                 dataType = destinationWeight->dataType;
