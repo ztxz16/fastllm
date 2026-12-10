@@ -88,6 +88,39 @@ struct Qwen4MtpSamplingTestAccess {
                 data.ToDevice(CUDA, std::vector<int>{rank});
                 return data;
             };
+            // Two independent chains, on unequal vocabulary shards. Check the
+            // exact saved q rows used for rejection sampling, not just the IDs.
+            Qwen4ExpModel::MtpRuntimeState left, right;
+            left.proposalTemperature = 0.5f;
+            right.proposalTemperature = 2.0f;
+            for (int step = 0; step < drafts; ++step) {
+                const std::vector<int> wanted{expected[step], expected[(step + 1) % drafts]};
+                auto logits = shard(wanted);
+                if (tp.ranks[rank]->SampleThreadTpMtpBatch({&left, &right}, logits) != wanted)
+                    throw std::runtime_error("batched TP draft IDs diverged");
+            }
+            if (left.proposalCount != drafts || right.proposalCount != drafts)
+                throw std::runtime_error("a TP rank lost sampled draft slots");
+            if (rank == 0) {
+                for (auto *state : {&left, &right}) {
+                    std::vector<float> saved(drafts * vocab), lse(drafts);
+                    std::vector<int> ids(drafts);
+                    FastllmCudaCopyFromDeviceToHost(saved.data(), state->proposalLogits.cudaData,
+                                                    saved.size() * sizeof(float));
+                    FastllmCudaCopyFromDeviceToHost(lse.data(), state->proposalLogsumexp.cudaData,
+                                                    lse.size() * sizeof(float));
+                    FastllmCudaCopyFromDeviceToHost(ids.data(), state->sampledTokenIds.cudaData,
+                                                    ids.size() * sizeof(int));
+                    for (int step = 0; step < drafts; ++step) {
+                        const int id = expected[(step + int(state == &right)) % drafts];
+                        if (ids[step] != id || lse[step] != 0)
+                            throw std::runtime_error("incorrect cached TP draft ID or normalization");
+                        for (int v = 0; v < vocab; ++v)
+                            if (saved[step * vocab + v] != (v == id ? 0.f : -1000.f / state->proposalTemperature))
+                                throw std::runtime_error("cached TP proposal distribution differs from the shard");
+                    }
+                }
+            }
             for (int id : expected) {
                 auto logits = shard({id});
                 if (tp.ranks[rank]->SampleMtpDraftLogits(q, logits, false, 0) != id)

@@ -25,6 +25,9 @@
 #include <string>
 #include <vector>
 
+#ifdef USE_CUDA
+struct FastllmMtpDraftOutput;
+#endif
 namespace fastllm {
     namespace qwen4 { struct PrefillL2Policy; }
     class CudaWorkspace;
@@ -534,6 +537,7 @@ namespace fastllm {
             int plePrefetchP2 = -1;
             size_t plePrefetchSlot = 0;
 #ifdef USE_CUDA
+            FastllmMtpDraftOutput PrepareDraftOutput(int vocab, int device);
             bool MatchesSampledPrefix(const std::vector<int> &inputTokens, int drafts, int vocab) const;
 #endif
         };
@@ -959,6 +963,7 @@ namespace fastllm {
 #ifdef USE_CUDA
         int SampleMtpDraftLogits(MtpRuntimeState &state, const Data &logits,
             bool deviceSampling, int sampledTokenOffset);
+        std::vector<int> SampleThreadTpMtpBatch(const std::vector<MtpRuntimeState*> &states, const Data &shard);
         bool TryRunMtpDraftFullGraph(MtpRuntimeState &state, const Data &targetHidden,
             const Data &inputEmbeds, const Data &positions, int segmentKey, bool deviceSampling,
             Data *sampledTokenIds, Data *sampledTokenValues, int sampledTokenOffset,

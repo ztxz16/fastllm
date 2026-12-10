@@ -6,7 +6,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     const bool dpVerify = attentionDpRank >= 0 && dflash && drafts.empty() && !frames.empty() &&
         std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; });
     if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState || (attentionDpRank >= 0 && !dpVerify) ||
-        (threadTpRank >= 0 && (!drafts.empty() || executionMode != ExecutionMode::Gpu)) ||
+        (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu) ||
         kvMemConfig.enabled || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
     if (executionMode == ExecutionMode::Hybrid) {
 #ifdef USE_ROCM

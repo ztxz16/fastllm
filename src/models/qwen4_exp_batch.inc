@@ -2412,9 +2412,17 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             drafts.push_back(&r);
         }
     }
-    if (threadTpOwner) {
-        // Draft heads are vocabulary-sharded. Use the TP proposal chain so every
-        // rank commits the same global IDs before the next batched target pass.
+    bool batchDraft = !threadTpOwner;
+#ifdef USE_CUDA
+    if (threadTpOwner && drafts.size() > 1) {
+        batchDraft = ThreadTpAllTrue(executionMode == ExecutionMode::Gpu && !threadTpOwner->hybrid.hostMoe &&
+            std::all_of(drafts.begin(), drafts.end(), [](const auto *r) {
+                return !r->config->IsSimpleGreedy() && r->positions.size() == r->tokens.size() &&
+                       r->state->mtpState->key.dims.size() == 3;
+            }));
+    }
+#endif
+    if (!batchDraft) {
         for (auto *r : drafts)
             GenerateMtpProposals(*r->state->mtpState, *r->config, r->hidden, r->tokens, r->positions);
     } else if (!drafts.empty()) GenerateMtpProposalBatch(drafts);
@@ -2457,11 +2465,12 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         qwen4::CanBatchQsa(*hidden.front(), dataType, indexerKvHeads, head_dim);
     for (size_t i = 1; indirect && i < requests.size(); ++i) indirect = draftRows(i) == rowsPerRequest;
     BatchGraph *graph = nullptr;
-    if (indirect) {
+    if (ThreadTpAllTrue(indirect)) {
         // All draft steps with this shape execute the same layer. The sampler owns
         // the per-step RNG and proposal slot outside the graph.
         auto &owned = pool.Select(0, RequestBatchState::IndirectKey(requests.size(), rowsPerRequest), maxBatch);
-        if (PrepareBatchGraph(owned, {}, requests, hidden, 0, -1, nullptr, false, true)) graph = owned.get();
+        if (ThreadTpAllTrue(PrepareBatchGraph(owned, {}, requests, hidden, 0, -1, nullptr, false, true)))
+            graph = owned.get();
     }
     if (!graph) {
         RequestBatchState::Key key;
@@ -2470,8 +2479,9 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             key.push_back(draftRows(i));
         }
         auto &owned = pool.Select(requests.front()->state->mtpState->proposals.size(), key, maxBatch);
-        if (PrepareBatchGraph(owned, {}, requests, hidden)) graph = owned.get();
+        if (ThreadTpAllTrue(PrepareBatchGraph(owned, {}, requests, hidden))) graph = owned.get();
     }
+    if (graph && threadTpOwner && !ThreadTpAllTrue(!graph->changed) && !graph->changed) graph->Reset();
     auto &targetHidden = graph ? graph->hidden : localHidden;
     auto &embeddings = graph ? graph->embeddings : localEmbeddings;
 #else
@@ -2622,6 +2632,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     Data unprojected;
     Qwen4BatchPack(attentionPointers, unprojected);
     Linear(unprojected, weight[prefix + "self_attn.o_proj.weight"], Data(), attention);
+    ThreadTpAllReduce(attention);
     Qwen4BatchPack(injectionPointers, injection);
     HyperRead(projected,prefix+"mlp_hyper_connection.",mlpInput,&mlpInjection,
         &attention,&injection,&afterAttention);
@@ -2665,11 +2676,22 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
 #ifdef USE_CUDA
     if (graph) FinishBatchGraph(*graph, {}, requests);
 #endif
+    nextHidden.resize(requests.size());
+    for (size_t i = 0; i < requests.size(); ++i) {
+        Split(multiHidden, 1, i, i + 1, nextHidden[i]);
+    }
+    probabilities.assign(requests.size(), 1);
+#ifdef USE_CUDA
+    if (threadTpOwner) {
+        std::vector<MtpRuntimeState*> states;
+        states.reserve(requests.size());
+        for (auto *request : requests) states.push_back(request->state->mtpState.get());
+        return SampleThreadTpMtpBatch(states, logits);
+    }
+#endif
     std::vector<int> result(requests.size(), -1);
-    nextHidden.resize(requests.size()); probabilities.assign(requests.size(), 1);
     for (size_t i = 0; i < requests.size(); ++i) {
         auto &mtp = *requests[i]->state->mtpState;
-        Split(multiHidden, 1, i, i + 1, nextHidden[i]);
         Data row;
         Qwen4BatchView(row, logits, i, 1);
 #ifdef USE_CUDA

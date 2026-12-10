@@ -7059,41 +7059,65 @@ namespace fastllm {
             }
         }
         const Data &logits = threadTpOwner ? threadTpOwner->gatheredLogits : shard;
-        AssertInFastLLM(logits.dataDevice == DataDevice::CUDA && logits.cudaData != nullptr,
-            "Qwen4-Exp sampled MTP proposals require full CUDA logits.");
-        const int device = logits.dataDeviceIds.empty()
-            ? FastllmCudaGetDevice() : logits.dataDeviceIds[0];
-        Qwen4CudaDeviceGuard samplingDeviceGuard({device});
-        const int capacity = Qwen4MtpDraftsPerStep();
         const int slot = state.proposalCount;
+        AssertInFastLLM(!deviceSampling || sampledTokenOffset == slot,
+                        "Qwen4-Exp MTP proposal slot is out of sync.");
+        AssertInFastLLM(logits.dataDevice == CUDA && logits.cudaData,
+                        "Qwen4-Exp sampled MTP proposals require full CUDA logits.");
+        const int device = logits.dataDeviceIds.empty() ? FastllmCudaGetDevice() : logits.dataDeviceIds.front();
+        Qwen4CudaDeviceGuard guard({device});
         const int vocab = logits.dims.back();
-        AssertInFastLLM(slot < capacity &&
-            (!deviceSampling || sampledTokenOffset == slot),
-            "Qwen4-Exp MTP proposal slot is out of sync.");
-        AssertInFastLLM(
-            Qwen4PrepareDecodeGraphWorkspace(state.proposalLogits,
-                DataType::FLOAT32, {capacity, vocab}, device) &&
-            Qwen4PrepareDecodeGraphWorkspace(state.proposalLogsumexp,
-                DataType::FLOAT32, {capacity}, device) &&
-            Qwen4PrepareDecodeGraphWorkspace(state.sampledTokenIds,
-                DataType::INT32, {capacity}, device) &&
-            Qwen4PrepareDecodeGraphWorkspace(state.sampledTokenValues,
-                DataType::FLOAT32, {capacity}, device),
-            "Qwen4-Exp MTP proposal buffers could not be allocated.");
-        AssertInFastLLM(FastllmCudaMtpSampleDraftLogits(
-            (const float*)logits.cudaData,
-            (float*)state.proposalLogits.cudaData + (size_t)slot * vocab,
-            (float*)state.proposalLogsumexp.cudaData + slot,
-            (int*)state.sampledTokenIds.cudaData + slot,
-            (float*)state.sampledTokenValues.cudaData + slot,
-            &state.proposalTemperature, 1, vocab),
+        const auto out = state.PrepareDraftOutput(vocab, device);
+        AssertInFastLLM(FastllmCudaMtpSampleDraftLogits(static_cast<const float*>(logits.cudaData),
+            out.logits, out.logsumexp, out.token, out.floatToken, &state.proposalTemperature, 1, vocab),
             "Qwen4-Exp MTP proposal sampling failed.");
-        state.proposalCount++;
+        ++state.proposalCount;
         if (deviceSampling) return -1;
         int sampledProposalToken = -1;
-        FastllmCudaCopyFromDeviceToHost(&sampledProposalToken,
-            (int*)state.sampledTokenIds.cudaData + slot, sizeof(int));
+        FastllmCudaCopyFromDeviceToHost(&sampledProposalToken, out.token, sizeof(sampledProposalToken));
         return threadTpOwner ? threadTpOwner->BroadcastToken(threadTpRank, sampledProposalToken) : sampledProposalToken;
+    }
+
+    FastllmMtpDraftOutput Qwen4ExpModel::MtpRuntimeState::PrepareDraftOutput(int vocab, int device) {
+        const int capacity = Qwen4MtpDraftsPerStep();
+        const int slot = proposalCount;
+        AssertInFastLLM(slot >= 0 && slot < capacity,
+            "Qwen4-Exp MTP proposal slot is out of sync.");
+        AssertInFastLLM(
+            Qwen4PrepareDecodeGraphWorkspace(proposalLogits,
+                DataType::FLOAT32, {capacity, vocab}, device) &&
+            Qwen4PrepareDecodeGraphWorkspace(proposalLogsumexp,
+                DataType::FLOAT32, {capacity}, device) &&
+            Qwen4PrepareDecodeGraphWorkspace(sampledTokenIds,
+                DataType::INT32, {capacity}, device) &&
+            Qwen4PrepareDecodeGraphWorkspace(sampledTokenValues,
+                DataType::FLOAT32, {capacity}, device),
+            "Qwen4-Exp MTP proposal buffers could not be allocated.");
+        return {static_cast<float*>(proposalLogits.cudaData) + size_t(slot) * vocab,
+                static_cast<float*>(proposalLogsumexp.cudaData) + slot,
+                static_cast<int*>(sampledTokenIds.cudaData) + slot,
+                static_cast<float*>(sampledTokenValues.cudaData) + slot};
+    }
+
+    std::vector<int> Qwen4ExpModel::SampleThreadTpMtpBatch(const std::vector<MtpRuntimeState*> &states,
+                                                          const Data &shard) {
+        auto &tp = *threadTpOwner;
+        tp.GatherLogits(threadTpRank, shard, [&] {
+            std::vector<FastllmMtpDraftOutput> outputs(states.size());
+            std::vector<float> temperatures(states.size());
+            for (size_t i = 0; i < states.size(); ++i) {
+                outputs[i] = states[i]->PrepareDraftOutput(tp.vocabSize, tp.devices.front());
+                temperatures[i] = states[i]->proposalTemperature;
+            }
+            tp.sharedProposals.resize(states.size());
+            AssertInFastLLM(FastllmCudaMtpSampleDraftLogitsBatch(static_cast<const float*>(tp.gatheredLogits.cudaData),
+                outputs.data(), temperatures.data(), tp.sharedProposals.data(), int(states.size()), tp.vocabSize),
+                "Qwen4 TP batched MTP proposal sampling failed.");
+        });
+        for (auto *state : states) ++state->proposalCount;
+        auto result = tp.sharedProposals;
+        tp.Barrier();
+        return result;
     }
 
     bool Qwen4ExpModel::TryRunMtpDraftFullGraph(
