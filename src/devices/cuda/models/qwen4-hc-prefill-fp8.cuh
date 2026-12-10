@@ -501,14 +501,15 @@ void HcFp8DownPartialWs(const __grid_constant__ CUtensorMap aMap, const __grid_c
 }
 
 constexpr int kHcDownWsSmemBytes = (3 * 64 * (64 * 2 + 128) + 16 * 3 + 127) / 128 * 128;
+constexpr int kHcDownWsSplits = 5;
 
 static void LaunchHcFp8DownWs5(const CUtensorMap &aMap, const CUtensorMap &bMap, const HcBlockScales &scales,
                                float *partial, half *out, int rows, cudaStream_t stream) {
-    auto fn = HcFp8DownPartialWs<64, 128, 64, 1, 8, 5, 3, 2>;
+    auto fn = HcFp8DownPartialWs<64, 128, 64, 1, 8, kHcDownWsSplits, 3, 2>;
     // Disable PDL on DownWs5 to avoid early preemption of Stage A waves on 170 SMs.
-    LaunchHcPdl(fn, dim3(LR / 128, (rows + 63) / 64, 5), dim3(288), kHcDownWsSmemBytes, stream, false,
+    LaunchHcPdl(fn, dim3(LR / 128, (rows + 63) / 64, kHcDownWsSplits), dim3(288), kHcDownWsSmemBytes, stream, false,
                 aMap, bMap, scales, partial, rows);
     const int pairs = rows * LR / 2;
-    LaunchHcPdl(HcFp8DownSilu<5>, dim3((pairs + 255) / 256), dim3(256), 0, stream, true,
+    LaunchHcPdl(HcFp8DownSilu<kHcDownWsSplits>, dim3((pairs + 255) / 256), dim3(256), 0, stream, true,
                 reinterpret_cast<const float2 *>(partial), reinterpret_cast<half2 *>(out), pairs);
 }

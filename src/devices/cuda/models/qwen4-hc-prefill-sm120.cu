@@ -1017,7 +1017,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
         auto &st = gHcStates[device];
         if (useFp8Opt) {
             if (!st.optSmemConfigured[0]) {
-                if (cudaFuncSetAttribute(HcFp8DownPartialWs<64, 128, 64, 1, 8, 5, 3, 2>,
+                if (cudaFuncSetAttribute(HcFp8DownPartialWs<64, 128, 64, 1, 8, kHcDownWsSplits, 3, 2>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, kHcDownWsSmemBytes) != cudaSuccess) {
                     cudaGetLastError(); return false;
                 }
@@ -1066,7 +1066,11 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
         void *ptr = nullptr;
         ~Scratch() { if (ptr) FastllmCudaFree(ptr); }
     } scratch;
-    auto partialBytes = [](int n) { return size_t(n) * LR * HcFp8DownSplits(n) * sizeof(float); };
+    auto useWsDown = [useFp8Opt](int n) { return useFp8Opt && n >= 512; };
+    auto partialBytes = [&](int n) {
+        const int splits = useWsDown(n) ? kHcDownWsSplits : HcFp8DownSplits(n);
+        return size_t(n) * LR * splits * sizeof(float);
+    };
     const size_t downBytes = fp8 ? std::max(rows != finalTile ? partialBytes(regularTile) : size_t(0),
                                              partialBytes(finalTile)) : ltWsBytes;
     const size_t downBytesAligned = ((downBytes + 255) & ~size_t(255));
@@ -1258,7 +1262,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
             first += cnt;
             continue;
         }
-        if (useFp8Opt && cnt >= 512) {
+        if (useWsDown(cnt)) {
             LaunchHcFp8DownWs5(tile.downInput, downB128, downScales,
                 static_cast<float *>(ltWs), lowRank, cnt, stream);
         } else if (fp8) {
