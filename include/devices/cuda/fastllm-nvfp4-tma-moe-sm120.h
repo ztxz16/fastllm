@@ -48,6 +48,19 @@ bool SwizzleExpertScales(const uint8_t *src, uint8_t *dst, int rows, int k, void
 // Execute opt-in SM120 TMA NVFP4 W4A4 routed MoE prefill (returns false to fall back to W4A16).
 bool ExecutePrefill(const PrefillParams &params);
 
+// Each independently sorted chunk stores eight route slots per tile, an expert ID
+// per tile and the number of padded routes. The metadata lives in the activation workspace.
+constexpr int RouteChunk = 256;
+// The route packer initializes each tile with int4 stores.
+constexpr int RouteChunkStride = RouteChunk * 9 + 4;
+inline size_t RoutePlanInts(int routes) { return size_t(routes) * 9 + 4 * ((routes - 1) / RouteChunk + 1); }
+
+// Routed FP16 projections read the same native weights in decode, verification and prefill fallback.
+void GateW4A16(const WeightsView &w, const void *input, bool floatInput, bool direct, const int *ids,
+               int routes, int topk, float limit, void *output, bool fused, const int *plan, void *stream);
+void DownW4A16(const WeightsView &w, const void *input, const int *ids, const float *scores, int routes,
+               float *output, bool direct, const int *plan, void *stream);
+
 Nvfp4PrefillMode GetW4A4Mode();
 void SetW4A4Mode(Nvfp4PrefillMode mode);
 inline bool IsOptInW4A4Active() { return GetW4A4Mode() != Nvfp4PrefillMode::Disabled; }

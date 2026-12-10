@@ -1,5 +1,7 @@
 #include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
 
+#include "../linear/fastllm-compact-nvfp4-gemv.cuh"
+
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <type_traits>
 
 namespace fastllm::cuda::nvfp4_tma_moe {
 namespace {
@@ -995,6 +998,136 @@ bool Supported(int device) {
     }
     cache[device] = ok;
     return ok;
+}
+
+// The native TMA pack is row-major E2M1 plus tiled UE4M3 scales. The
+// same FP16 MMA used by compact Linear can consume it without repacking.
+template<bool Gate, bool FloatInput, bool Grouped, int KWarps>
+__global__ void RoutedW4A16Kernel(const uint8_t *codes, const uint8_t *scales,
+        const float *global, const float *upGlobal, const void *input, const int *ids,
+        const float *scores, void *output, int experts, int width, int columns,
+        int topk, float limit, bool fusedGate, bool direct, const int *plan, int routes) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int part = lane % 4, fragment = lane / 4;
+    const int tile = blockIdx.x;
+    const int first = tile / RouteChunk * RouteChunk;
+    const int count = min(RouteChunk, routes - first);
+    const int *slots = nullptr;
+    int route = tile, expert;
+    if constexpr (Grouped) {
+        const int *chunk = plan + size_t(tile / RouteChunk) * RouteChunkStride;
+        const int offset = tile % RouteChunk;
+        if (offset * 8 >= chunk[9 * count]) return;
+        slots = chunk + offset * 8;
+        route = first + min(slots[fragment], count - 1);
+        expert = chunk[8 * count + offset];
+    } else {
+        expert = ids[tile];
+    }
+    const int colBase = blockIdx.y * (Gate ? 8 : 16);
+    const int col = colBase + fragment;
+    const int paired = col + (Gate ? columns / 2 : 8);
+    const int row = Gate ? route / topk : route;
+    const int groups = width / 16;
+    float acc[4] = {};
+    if (unsigned(expert) < unsigned(experts)) {
+        const auto *w = reinterpret_cast<const uint2 *>(codes) + size_t(expert) * columns * groups;
+        const auto *s = scales + size_t(expert) * columns * groups;
+        for (int tile = warp; tile < width / 64; tile += KWarps) {
+            const int group = 4 * tile + part;
+            const uint2 a = w[size_t(col) * groups + group], b = w[size_t(paired) * groups + group];
+            const half2 sa = fastllm_compact_gemv::BlockScale(s[fastllm_native_layout::ScaleIndex(col, group, groups)]);
+            const half2 sb = fastllm_compact_gemv::BlockScale(s[fastllm_native_layout::ScaleIndex(paired, group, groups)]);
+            const size_t offset = size_t(row) * width + group * 16;
+            uint4 x[2];
+            if constexpr (FloatInput) {
+                const auto *v = reinterpret_cast<const float4 *>(static_cast<const float *>(input) + offset);
+                half2 pairs[8];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float4 f = v[i];
+                    pairs[2 * i] = direct ? __floats2half2_rn(f.x, f.y) : __halves2half2(__float2half_rz(f.x), __float2half_rz(f.y));
+                    pairs[2 * i + 1] = direct ? __floats2half2_rn(f.z, f.w) : __halves2half2(__float2half_rz(f.z), __float2half_rz(f.w));
+                }
+                memcpy(x, pairs, sizeof(x));
+            } else {
+                const auto *v = reinterpret_cast<const uint4 *>(static_cast<const half *>(input) + offset);
+                x[0] = v[0]; x[1] = v[1];
+            }
+            fastllm_compact_gemv::DotWeightRows(acc, fastllm_fp4::ExpandWord(a.x, sa), fastllm_fp4::ExpandWord(b.x, sb), x[0]);
+            fastllm_compact_gemv::DotWeightRows(acc, fastllm_fp4::ExpandWord(a.y, sa), fastllm_fp4::ExpandWord(b.y, sb), x[1]);
+        }
+    }
+    __shared__ float4 partial[KWarps][Grouped ? 32 : 8];
+    if (Grouped || part == 0)
+        partial[warp][Grouped ? lane : fragment] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    __syncthreads();
+    if (warp || (!Grouped && part != 0)) return;
+    float4 sum = {};
+#pragma unroll
+    for (int i = 0; i < KWarps; ++i) {
+        const float4 v = partial[i][Grouped ? lane : fragment];
+        sum.x += v.x; sum.z += v.z;
+        if constexpr (Grouped) { sum.y += v.y; sum.w += v.w; }
+    }
+    const bool valid = unsigned(expert) < unsigned(experts);
+    const float scale = valid ? global[expert] : 0.f;
+#pragma unroll
+    for (int j = 0; j < (Grouped ? 2 : 1); ++j) {
+        int target = tile;
+        if constexpr (Grouped) {
+            if (slots[2 * part + j] >= count) continue;
+            target = first + slots[2 * part + j];
+        }
+        float a = j ? sum.y : sum.x, b = j ? sum.w : sum.z;
+        if constexpr (Gate) {
+            const half g = __float2half_rn(a * scale);
+            const half u = __float2half_rn(b * (valid ? upGlobal[expert] : 0.f));
+            if (fusedGate) {
+                float gate = __half2float(g), up = __half2float(u);
+                if (limit > 0.f) { gate = fminf(gate, limit); up = fminf(fmaxf(up, -limit), limit); }
+                static_cast<half *>(output)[size_t(target) * (columns / 2) + col] =
+                    __float2half_rn(gate / (1.f + expf(-gate)) * up);
+            } else {
+                half *dest = static_cast<half *>(output) + size_t(target) * columns;
+                dest[col] = g; dest[paired] = u;
+            }
+        } else {
+            const float factor = scale * (scores && valid ? scores[target] : 1.f);
+            float *dest = static_cast<float *>(output) + size_t(target) * columns;
+            dest[col] = direct ? a * factor : __half2float(__float2half_rn(a * factor));
+            dest[paired] = direct ? b * factor : __half2float(__float2half_rn(b * factor));
+        }
+    }
+}
+
+void GateW4A16(const WeightsView &w, const void *input, bool floatInput, bool direct, const int *ids,
+               int routes, int topk, float limit, void *output, bool fused, const int *plan, void *stream) {
+    auto launch = [&](auto floatTag, auto groupedTag) {
+        constexpr bool fp32 = decltype(floatTag)::value, grouped = decltype(groupedTag)::value;
+        constexpr int kw = grouped ? 8 : 4;
+        RoutedW4A16Kernel<true, fp32, grouped, kw><<<dim3(routes, w.intermediate / 8), kw * 32,
+            0, static_cast<cudaStream_t>(stream)>>>(w.gateUpCodes, w.gateUpScales, w.gateGlobal,
+            w.upGlobal, input, ids, nullptr, output, w.experts, w.hidden, 2 * w.intermediate, topk, limit, fused, direct, plan, routes);
+    };
+    if (floatInput) {
+        if (plan) launch(std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
+    } else if (plan) launch(std::false_type{}, std::true_type{});
+    else launch(std::false_type{}, std::false_type{});
+}
+
+void DownW4A16(const WeightsView &w, const void *input, const int *ids, const float *scores, int routes,
+               float *output, bool direct, const int *plan, void *stream) {
+    auto launch = [&](auto groupedTag) {
+        constexpr bool grouped = decltype(groupedTag)::value;
+        constexpr int kw = 4;
+        RoutedW4A16Kernel<false, false, grouped, kw><<<dim3(routes, w.hidden / 16), kw * 32,
+            0, static_cast<cudaStream_t>(stream)>>>(w.downCodes, w.downScales, w.downGlobal, nullptr, input, ids, scores,
+            output, w.experts, w.intermediate, w.hidden, 1, 0.f, false, direct, plan, routes);
+    };
+    if (plan) launch(std::true_type{});
+    else launch(std::false_type{});
 }
 
 bool SwizzleExpertScales(const uint8_t *src, uint8_t *dst, int rows, int k, void *streamPtr) {

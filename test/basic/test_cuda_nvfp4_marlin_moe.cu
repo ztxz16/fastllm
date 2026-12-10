@@ -4,6 +4,7 @@
 #include "fastllm.h"
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
+#include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "utils/kernel_registry.h"
@@ -169,8 +170,10 @@ static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
     Check(nrmse < (w4a8 ? .05 : .01), w4a8 ? "W4A8 exceeds 5% vs unquantized FP64"
                                           : "FP64 reference NRMSE exceeds 1 percent");
     if (limit > 0.0f) Check(gateClipped && upHighClipped && upLowClipped, "fixture did not exercise all clamp branches");
+    const char *mode = w4a8 ? "w4a8" : (!expectMarlin ? "native" :
+        (cuda::nvfp4_tma_moe::IsOptInW4A4Active() ? "tma-w4a16" : "marlin"));
     std::printf("mode=%s dtype=%s m=%d topk=%d limit=%g FP64_nrmse=%.8g clipped=%zu/%zu/%zu\n",
-        w4a8 ? "w4a8" : expectMarlin ? "marlin" : "native",bf16 ? "bf16" : "fp16",m,topk,limit,nrmse,gateClipped,upHighClipped,upLowClipped);
+        mode,bf16 ? "bf16" : "fp16",m,topk,limit,nrmse,gateClipped,upHighClipped,upLowClipped);
     std::fflush(stdout);
     if (!expectMarlin) return; // Native fallback synchronizes routing on CPU.
     cudaGraph_t graph; cudaGraphExec_t exec;
@@ -392,15 +395,15 @@ __global__ void WeightGateRows(const half *pair, const float *scores, half *mid,
     }
 }
 
-static void CheckLocalPrefill(int rows) {
+static void CheckLocalPrefill(Fixture &fixture, int rows) {
     struct Activation : CudaMoeActivation {
         void Run(const Data &g, const Data &scores, Data &mid, int rows, int width) const override {
+            Check(g.dims == std::vector<int>({rows, 2 * width}), "incorrect gate/up view for custom activation");
             const int elements = rows * width;
             WeightGateRows<<<(elements + 255) / 256, 256, 0, cudaStreamPerThread>>>(
                 (const half *)g.cudaData, (const float *)scores.cudaData, (half *)mid.cudaData, elements, width);
         }
     } activation;
-    Fixture fixture(43, false, true);
     const int top = 4, hidden = fixture.hidden;
     Data x(FLOAT16, {rows, hidden}), ids(INT32, {rows, top}), scores(FLOAT32, {rows, top});
     x.Allocate(false);
@@ -438,7 +441,6 @@ static void CheckLocalPrefill(int rows) {
             Check(std::isfinite(actual[i]) && std::abs(actual[i] - expected[i]) <= .001f * (1.f + std::abs(expected[i])),
                   "local expert reduction mismatch");
     }
-    ReleaseCudaMergeMOE(fixture.weights.data(), fixture.weights.size());
 }
 
 static void CheckDecodeSharedOutputWidth() {
@@ -621,10 +623,53 @@ static void CheckDecodeInputConversion(Fixture &f) {
     std::puts("FP32 decode input conversion PASS");
 }
 
+// Measure after the compact source is released and before any token workspace
+// is allocated. A second pack of these eight experts would occupy 13.5 MiB.
+static void CheckSingleExpertLayout() {
+    auto buildCost = [](Nvfp4PrefillMode mode) {
+        Fixture f(42, false, true, 2048, 512, 8, true, true);
+        // With one common Marlin global, this adjustment would be rounded
+        // away in the block scales. The TMA pack stores both globals exactly.
+        for (int e = 0; e < f.experts; ++e) {
+            f.weights[2 + e * 2]->scales[1] *= 1.03125f;
+            auto &gate = f.decoded[2 * e];
+            for (size_t i = gate.size() / 2; i < gate.size(); ++i) gate[i] *= 1.03125f;
+        }
+        Cuda(cudaDeviceSynchronize());
+        size_t before, after, total;
+        Cuda(cudaMemGetInfo(&before, &total));
+        cuda::nvfp4_tma_moe::OptInW4A4Scope precision(mode);
+        Check(FastllmCudaPrepareNVFP4E4M3Moe(f.weights.data(), f.weights.size()), "expert pack failed");
+        Cuda(cudaDeviceSynchronize());
+        Cuda(cudaMemGetInfo(&after, &total));
+        if (mode == Nvfp4PrefillMode::Fast) {
+            // Different gate/up globals and block scales must survive source release.
+            Run(f, 1, 2);
+            Run(f, 8, 2, 0.f, .15f, true, true, false, nullptr, 7);
+            Run(f, 33, 8, 0.f, .15f, true, true, false, nullptr, 32);
+            CheckLocalPrefill(f, 8);
+        }
+        FastllmCudaReleaseMergeMOEVllmMarlinCache(f.weights[2]);
+        return int64_t(before) - int64_t(after);
+    };
+    const auto marlin = buildCost(Nvfp4PrefillMode::Disabled);
+    const auto w4a4 = buildCost(Nvfp4PrefillMode::Fast);
+    Check(w4a4 <= marlin + (2 << 20), "W4A4 retained another expert weight layout");
+}
+
 int main(int argc, char **argv) { try {
     int devices = 0; cudaDeviceProp prop{};
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0 ||
         cudaGetDeviceProperties(&prop,0) != cudaSuccess) return 77;
+    if (argc == 2 && std::strcmp(argv[1], "--single-expert-layout") == 0) {
+        size_t freeBytes, total;
+        Cuda(cudaMemGetInfo(&freeBytes, &total));
+        if (prop.major != 12 || freeBytes < (size_t(5) << 30)) return 77;
+        FastllmCudaSetDevice(0);
+        CheckSingleExpertLayout();
+        std::puts("Single expert layout PASS");
+        return 0;
+    }
     if (prop.major == 7 && prop.minor == 5 && argc == 1) {
         FastllmCudaSetDevice(0); SetThreads(4);
         Fixture f(43, false, true, 2048, 512, 16, true, true);
@@ -661,7 +706,9 @@ int main(int argc, char **argv) { try {
     kernels::Bypass reference;
     CheckActivation();
     if (argc == 1 || (argc == 2 && std::strcmp(argv[1], "--local-prefill") == 0)) {
-        for (int rows : {CudaMarlinDirectMaxRows + 1, 256}) CheckLocalPrefill(rows);
+        Fixture local(43, false, true);
+        for (int rows : {CudaMarlinDirectMaxRows + 1, 256}) CheckLocalPrefill(local, rows);
+        ReleaseCudaMergeMOE(local.weights.data(), local.weights.size());
         if (argc == 2) { std::puts("Local prefill PASS"); return 0; }
     }
     if (argc == 2 && std::strcmp(argv[1], "--grouped-decode") == 0) {
