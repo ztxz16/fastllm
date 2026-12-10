@@ -32251,9 +32251,13 @@ namespace fastllm {
         }
         auto peerBody = [&]() {
             Qwen3CudaDirectRunner &runner = Qwen35DFlashThreadLocalRunner(peerDevice);
+            // A pool miss may synchronize the device. Reserve the Linear output
+            // before queuing the GPU wait for a draft graph still being prepared.
+            Data localLogits;
+            Qwen35DFlashComputeWorkspace::PrepareTensor(localLogits, peerDevice, st.localHidden.dataType,
+                                                       {1, rows, headShard.dims[0]});
             AssertInFastLLM(::FastllmTP2DraftHeadPeerWaitLoad(st.localHidden.cudaData, st.localHidden.GetBytes()),
                             "DFlash TP2 peer draft head wait/load failed.");
-            Data localLogits;
             qwen3cuda::Qwen3CudaLinear(runner, st.localHidden, headShard, *GetEmptyData(), localLogits);
             localLogits.Reshape({rows, localLogits.dims.back()});
             AssertInFastLLM(Qwen35DFlashShardTopK(runner, localLogits, st.localPacked, st.localScratch, topK, offset1),
