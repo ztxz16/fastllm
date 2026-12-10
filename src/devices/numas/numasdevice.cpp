@@ -65,6 +65,7 @@
 #ifndef USE_ROCM
 #include "../cuda/gguf_mmq/fastllm-gguf-moe-glm5.h"
 #include "devices/cuda/fastllm-cuda-v41-gguf.h"
+#include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-moe-prefetch.h"
 #endif
 #endif
@@ -4459,6 +4460,11 @@ namespace fastllm {
         if (it == datas.end() || !it->second || count < 4 || count % 2) return false;
         auto **weights = reinterpret_cast<Data **>(it->second);
         if (!weights[2]) return false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        // The unbound NUMA path repacks and frees CPU payloads on first use.
+        // Keep ordinary CPU fallback for tables mounted by the compact cache.
+        if (FastllmCudaMoeCacheBorrowsCompactWeights(weights, count)) return false;
+#endif
         auto bias = datas.find("biass");
         if (bias != datas.end() && bias->second &&
             (!params.count("biass___batch") || params.at("biass___batch") != count)) return false;

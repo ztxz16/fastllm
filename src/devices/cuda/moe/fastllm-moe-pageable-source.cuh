@@ -164,7 +164,10 @@ struct PageableExpertSource {
         }
         capacity = std::min(kMaxTopK, group.layout.experts);
         int shards = group.sharedLayout.shards;
-        if (!group.rawHostWeights.empty()) {
+        if (!group.compactHostWeights.empty()) {
+            shards = 1;
+            stride = group.layout.recordStride;
+        } else if (!group.rawHostWeights.empty()) {
             shards=1; for (const auto &l:group.layerLayouts) stride=std::max(stride,l.recordStride);
         } else if (!group.ggufSources.empty()) {
             for (const auto &s : group.ggufSources) { stride = std::max(stride, s.stride); shards = std::max(shards, s.shards); }
@@ -233,11 +236,19 @@ struct PageableExpertSource {
         return true;
     }
     void Stage(int table, int expert, int slot) {
-        if (!group.rawHostWeights.empty()) {
-            const auto &l=group.LayerLayout(table);const size_t key=(size_t(table)*l.experts+expert)*2;
-            auto *dst=records+size_t(slot)*stride;
-            copies->Copy(dst,group.rawHostWeights[key]->cpuData,l.gateBytes);
-            copies->Copy(dst+l.downOffset,group.rawHostWeights[key+1]->cpuData,l.downBytes);
+        const bool compact = !group.compactHostWeights.empty();
+        if (compact || !group.rawHostWeights.empty()) {
+            const auto &weights = compact ? group.compactHostWeights : group.rawHostWeights;
+            const auto &layout = group.LayerLayout(table);
+            const size_t key = (size_t(table) * layout.experts + expert) * 2;
+            const auto &gate = *weights[key], &down = *weights[key + 1];
+            auto *dst = records + size_t(slot) * stride;
+            copies->Copy(dst, gate.cpuData, layout.gateBytes);
+            copies->Copy(dst + layout.downOffset, down.cpuData, layout.downBytes);
+            if (compact) {
+                memcpy(dst + layout.scalesOffset, gate.scales.data(), layout.gateScaleBytes);
+                memcpy(dst + layout.scalesOffset + layout.gateScaleBytes, down.scales.data(), layout.downScaleBytes);
+            }
             return;
         }
         const bool gguf = !group.ggufSources.empty();
@@ -276,7 +287,7 @@ struct PageableExpertSource {
         }
         PublishPageableExperts<<<1, 32, 0, stream>>>(mapped, table, experts, count);
         WaitPageableExperts<<<1, 1, 0, stream>>>(mapped, count);
-        if (!group.rawHostWeights.empty()) {
+        if (!group.rawHostWeights.empty() || !group.compactHostWeights.empty()) {
             const auto &l=group.LayerLayout(table);
             return fastllm::cuda::CopyRecords({mappedRecords,destination,stride,l.recordStride,l.recordStride,slotOffsets},
                 mapped->identity,slots,&mapped->count,maxRecords,launch,stream);

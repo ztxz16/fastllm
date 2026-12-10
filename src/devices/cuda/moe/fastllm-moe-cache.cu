@@ -438,6 +438,7 @@ struct OffloadGroup {
     // The weight shards are borrowed from the model's prefill backend.
     // Canonical opaque CPU matrices: borrowed, never duplicated or repacked.
     std::vector<const fastllm::Data *> rawHostWeights;
+    std::vector<const fastllm::Data *> compactHostWeights;
     std::vector<void *> numaPointers;
     bool mappedWeights = true;
     bool cpuDecodeReady = false;
@@ -1696,7 +1697,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
 
     std::fprintf(stderr,
         "[Fastllm] %s GPU expert cache: %d slots, %.3f GiB, "
-        "%zu records in mapped host storage; refill grid %d x %d.\n",
+        "%zu host records; refill grid %d x %d.\n",
         FormatName(group.layout.weightType), cache.slots,
         static_cast<double>(cache.recordBytes) /
             (1024.0 * 1024.0 * 1024.0),
@@ -2179,6 +2180,15 @@ bool SupportsNVFP4WideDecode(const OffloadLayout &l) {
         l.downBlockM == 16 && l.hidden % 128 == 0 && l.inter % 128 == 0;
 }
 
+bool CanBorrowCompactPair(const fastllm::Data &gate, const fastllm::Data &down, const OffloadLayout &layout) {
+    const auto contiguousHost = [](const fastllm::Data &w) {
+        return w.cpuData && !w.isDiskWeight && !w.multiDeviceData && w.numasData.empty() &&
+            w.strides.size() == 2 && w.strides[0] == w.dims[1] && w.strides[1] == 1;
+    };
+    return layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3 && SupportsNVFP4WideDecode(layout) &&
+        contiguousHost(gate) && contiguousHost(down);
+}
+
 #include "fastllm-moe-nvfp4-batch.cuh"
 
 template <typename T>
@@ -2281,10 +2291,33 @@ bool FastllmCudaPrepareMoeCache(
         allowStreaming, {}, false);
 }
 
+bool FastllmCudaCanBorrowHostMoeLayer(const FastllmCudaMoeCacheLayer &layer) {
+    if (!layer.weights || layer.weightsBatch < 4 || layer.weightsBatch % 2 ||
+        layer.deepSeekV41 || layer.glm5 || layer.swigluLimit != 0.0f) return false;
+    OffloadLayout first;
+    for (int i = 2; i < layer.weightsBatch; i += 2) {
+        auto *gate = layer.weights[i], *down = layer.weights[i + 1];
+        OffloadLayout layout;
+        if (!gate || gate->dataType != fastllm::NVFP4_BLOCK_16_E4M3 ||
+            !ValidateWeightPair(gate, down, i == 2 ? nullptr : &first, layout) ||
+            !CanBorrowCompactPair(*gate, *down, layout)) return false;
+        if (i == 2) first = layout;
+    }
+    return true;
+}
+
 bool FastllmCudaPrepareMoeCacheWithBudgets(
         const FastllmCudaMoeCacheLayer *layers, int layerCount,
         const std::function<void()> &registerNumaWeights, bool allowStreaming,
         const std::map<int, uint64_t> &deviceBudgets, bool fullyResident) {
+    return FastllmCudaPrepareMoeCacheWithBudgets(layers, layerCount, registerNumaWeights, allowStreaming,
+        deviceBudgets, fullyResident, FastllmCompactHostWeights::Snapshot);
+}
+
+bool FastllmCudaPrepareMoeCacheWithBudgets(
+        const FastllmCudaMoeCacheLayer *layers, int layerCount,
+        const std::function<void()> &registerNumaWeights, bool allowStreaming,
+        const std::map<int, uint64_t> &deviceBudgets, bool fullyResident, FastllmCompactHostWeights hostWeights) {
     if (!FastllmCudaMoeCacheRequested() && !(allowStreaming && registerNumaWeights)) {
         return false;
     }
@@ -2309,10 +2342,12 @@ bool FastllmCudaPrepareMoeCacheWithBudgets(
     const bool canonicalGlmGGUF = layers[0].glm5 && layers[0].weights[2] &&
         layers[0].weights[2]->dataType == fastllm::DataType::DATA_GGUF_FORMAT;
     if ((layers[0].deepSeekV41 || layers[0].glm5) && !registerNumaWeights) return false;
+    if (!layers[0].weights[2]) return false;
     const bool opaqueFormat = layers[0].weights[2]->dataType==fastllm::EXL3;
     const bool registerBeforeSnapshot = opaqueFormat || layers[0].deepSeekV41 ||
         (layers[0].glm5 && !canonicalGlmGGUF);
     if (registerBeforeSnapshot) {
+        if (!registerNumaWeights) return false;
         registerNumaWeights();
     }
     const bool rawHost = opaqueFormat && layers[0].weights[2]->numasData.empty();
@@ -2466,6 +2501,9 @@ bool FastllmCudaPrepareMoeCacheWithBudgets(
     // including transiently during load; registration retains sole ownership.
     const auto *backend = FindExpertCacheBackend(layout.weightType);
     const auto *storage = backend ? backend->storage : nullptr;
+    const bool borrowCompact = hostWeights == FastllmCompactHostWeights::BorrowImmutable && !registerNumaWeights &&
+        layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3 &&
+        std::all_of(layers, layers + layerCount, FastllmCudaCanBorrowHostMoeLayer);
     // Borrow supported NUMA layouts; snapshot only formats whose CPU packing
     // cannot yet be restored. GPU records always retain canonical GGUF bytes.
     const bool shareNuma = !opaqueFormat && bool(registerNumaWeights) &&
@@ -2480,7 +2518,7 @@ bool FastllmCudaPrepareMoeCacheWithBudgets(
     size_t hostBytes = 0;
     for (int layer = 0; layer < layerCount; ++layer) {
         group->layerHostOffsets.push_back(hostBytes);
-        hostBytes += size_t(experts) * ((rawHost || shareGGUF) ? 0 :
+        hostBytes += size_t(experts) * ((rawHost || shareGGUF || borrowCompact) ? 0 :
             (shareNuma ? hostStride : group->LayerLayout(layer).recordStride));
     }
     void *host = nullptr;
@@ -2512,6 +2550,10 @@ bool FastllmCudaPrepareMoeCacheWithBudgets(
     }
     group->tableKeys.reserve(layerCount);
     std::vector<fastllm::Data *> expertWeights;
+    if (borrowCompact) {
+        group->compactHostWeights.reserve(group->totalRecords * 2);
+        group->mappedWeights = false;
+    }
     if (shareNuma || shareGGUF) expertWeights.reserve(group->totalRecords * 2);
     for (int layer = 0; layer < layerCount; ++layer) {
         group->tableKeys.push_back(layers[layer].weights[2]);
@@ -2523,7 +2565,10 @@ bool FastllmCudaPrepareMoeCacheWithBudgets(
             uint8_t *record = hostBytes ? group->hostRecords +
                 group->layerHostOffsets[layer] + size_t(expert) *
                     (shareNuma ? hostStride : recordLayout.recordStride) : nullptr;
-            if (rawHost) {
+            if (borrowCompact) {
+                group->compactHostWeights.push_back(gate);
+                group->compactHostWeights.push_back(down);
+            } else if (rawHost) {
                 group->rawHostWeights.push_back(gate); group->rawHostWeights.push_back(down);
                 gate->hostMoeUnbound = gate->numasData.empty();
                 down->hostMoeUnbound = down->numasData.empty();
@@ -2589,13 +2634,15 @@ bool FastllmCudaPrepareMoeCacheWithBudgets(
         TableRegistry()[group->tableKeys[layer]] = {rawGroup, layer};
     }
     Groups().push_back(std::move(group));
-    std::fprintf(stderr,
-        "[Fastllm] Prepared %d x %d %s experts in %.3f "
-        "GiB of %s host storage (record %zu bytes).\n",
-        layerCount, experts, FormatName(layout.weightType),
-        static_cast<double>(hostBytes) /
-            (1024.0 * 1024.0 * 1024.0),
-        rawGroup->deviceHostRecords ? "mapped" : "ordinary", layout.recordStride);
+    if (borrowCompact) {
+        std::fprintf(stderr, "[Fastllm] Borrowing %d x %d immutable CPU NVFP4 experts (record %zu bytes).\n",
+                     layerCount, experts, layout.recordStride);
+    } else {
+        std::fprintf(stderr,
+            "[Fastllm] Prepared %d x %d %s experts in %.3f GiB of %s host storage (record %zu bytes).\n",
+            layerCount, experts, FormatName(layout.weightType), double(hostBytes) / (1ULL << 30),
+            rawGroup->deviceHostRecords ? "mapped" : "ordinary", layout.recordStride);
+    }
     return true;
 }
 
@@ -2639,6 +2686,14 @@ bool FastllmCudaMoeCacheIsQwen38(fastllm::Data **weights, int weightsBatch) {
     if (!weights || weightsBatch < 4) return false;
     auto found = TableRegistry().find(weights[2]);
     return found != TableRegistry().end() && found->second.group->qwen38FlashNext;
+}
+
+bool FastllmCudaMoeCacheBorrowsCompactWeights(fastllm::Data *const *weights, int count) {
+    if (!weights || count < 4 || !weights[2] || weights[2]->dataType != fastllm::NVFP4_BLOCK_16_E4M3)
+        return false;
+    std::lock_guard<std::mutex> lock(RegistryMutex());
+    const auto it = TableRegistry().find(weights[2]);
+    return it != TableRegistry().end() && !it->second.group->compactHostWeights.empty();
 }
 
 bool FastllmCudaCanRunMoeCache(

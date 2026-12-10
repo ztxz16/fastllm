@@ -214,10 +214,16 @@ bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeight
             std::make_pair(int(gate->dataType), int(down->dataType));
         groups[key].push_back(layer);
     }
+    auto prepareGroup = [&](const std::vector<FastllmCudaMoeCacheLayer> &group,
+                            const std::map<int, uint64_t> &budgets) {
+        const auto source = allCpu && !registerWeights ? FastllmCompactHostWeights::BorrowImmutable
+                                                       : FastllmCompactHostWeights::Snapshot;
+        return FastllmCudaPrepareMoeCacheWithBudgets(group.data(), int(group.size()), registerWeights,
+            allowStreaming, budgets, fullyResident, source);
+    };
     if (groups.size() == 1) {
         // Preserve the original budget and registration behavior for uniform models.
-        if (!FastllmCudaPrepareMoeCacheWithBudgets(cacheLayers.data(), static_cast<int>(cacheLayers.size()),
-                registerWeights, allowStreaming, deviceBudgets, fullyResident)) return false;
+        if (!prepareGroup(cacheLayers, deviceBudgets)) return false;
         return FastllmCudaSetMoeCacheBudgetFraction(const_cast<Data **>(layers.front().weights),
             layers.front().count, budgetFraction);
     }
@@ -247,8 +253,7 @@ bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeight
                 ? uint64_t(GetMoeCudaCacheDeviceBytes(device) * budgetFraction) : explicitBudget->second;
             budgets[device] = owned > 0 ? uint64_t(budget * (part / owned)) : 0;
         }
-        const bool ok = FastllmCudaPrepareMoeCacheWithBudgets(group.data(), int(group.size()),
-            registerWeights, allowStreaming, budgets, fullyResident) &&
+        const bool ok = prepareGroup(group, budgets) &&
             FastllmCudaSetMoeCacheBudgetFraction(const_cast<Data **>(group.front().weights),
                 group.front().weightsBatch, double(budgetFraction * (bytes(group, -1) / total)));
         prepared = prepared && ok;

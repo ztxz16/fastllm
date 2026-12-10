@@ -85,6 +85,7 @@
 
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
@@ -319,7 +320,7 @@ namespace fastllm {
         }
         std::vector<FastllmCudaMoeCacheLayer> layers;
         layers.reserve(layerWeights.size());
-        bool allNuma = true;
+        bool allNuma = true, allCpu = true;
         for (int layer = 0; layer < static_cast<int>(layerWeights.size()); ++layer) {
             const std::string device = SelectMoeDeviceForLayer(layer);
             // GPU-resident layers keep their own expert layout. Register only
@@ -327,6 +328,7 @@ namespace fastllm {
             const bool numa = device == "numa" || device.compare(0, 5, "numa:") == 0;
             if (device != "cpu" && !numa) continue;
             allNuma = allNuma && numa;
+            allCpu = allCpu && !numa;
             const auto &weights = layerWeights[layer];
             layers.push_back({
                 weights.data(),
@@ -339,8 +341,9 @@ namespace fastllm {
             registerNumaWeights = [this] { WarmupNumaMoeWeights(); };
         }
 #endif
-        return FastllmCudaPrepareMoeCache(
-            layers.data(), static_cast<int>(layers.size()), registerNumaWeights);
+        return FastllmCudaPrepareMoeCacheWithBudgets(layers.data(), int(layers.size()),
+            registerNumaWeights, false, {}, false, allCpu ? FastllmCompactHostWeights::BorrowImmutable
+                                                          : FastllmCompactHostWeights::Snapshot);
 #else
         (void)layerWeights;
         return false;

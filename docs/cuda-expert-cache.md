@@ -124,6 +124,13 @@ GEMM task boundaries must meet the corresponding block/row alignment rules.
 FP32 hybrid decode and small batches reuse the FP8/NVFP4 scheduling paths;
 unsupported CPU layouts or input types retain the existing fallback.
 
+For plain CPU placement, the cache can borrow contiguous, immutable NVFP4
+gate/up and down weights with 1-by-16 scale blocks, 128-aligned expert
+dimensions and standard SwiGLU. Keep the tensors and their scales alive
+until cache release. Cache misses stage only the requested experts in a
+bounded transfer buffer. Placement through the NUMA backend keeps its registered
+layout, including unbound CPU placement used for CPU/GPU split decode.
+
 Adapters that cannot borrow registered NUMA storage take an immutable mapped host snapshot before destructive repacking.
 This fallback adds host RAM usage, approximately the number of experts times the largest
 record stride, in addition to CPU expert storage. Pure GPU expert execution

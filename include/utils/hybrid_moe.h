@@ -65,9 +65,9 @@ bool MoeHasNativeFp32Output(const Data *weight, HybridMoeMath math);
 bool HybridMoeMeasuredNativePrefill(const Data *gate, const Data *down,
                                    HybridMoeMath math);
 
-// A short-lived preparation plan borrows the original expert tables. GPU and
-// disk-resident layers stay outside the host cache. CPU tables register as one
-// unbound shard; NUMA tables use the supplied placement-aware registration.
+// The plan is short-lived. The model keeps mounted CPU expert descriptors,
+// payloads and scales immutable until cache release. CPU tables can use their
+// canonical layout or register as an unbound NUMA shard. GPU/disk layers are skipped.
 class HybridMoeCachePlan {
 public:
     explicit HybridMoeCachePlan(HybridMoeMath math = HybridMoeMath::Standard,

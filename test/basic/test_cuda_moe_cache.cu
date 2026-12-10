@@ -87,7 +87,7 @@ static void CheckLayeredModelCache(std::vector<fastllm::Data *> &hostWeights) {
 template<class T>
 static void Run(fastllm::DataType dtype, int hidden, int inter,
                 fastllm::DataType weightType = fastllm::DataType::NVFP4_BLOCK_16_E4M3,
-                int batch = 1) {
+                int batch = 1, bool borrow = false) {
     constexpr int experts = 32, topk = 10;
     std::vector<std::unique_ptr<fastllm::Data>> owned;
     std::vector<fastllm::Data *> weights(2 * (experts + 1), nullptr);
@@ -142,7 +142,30 @@ static void Run(fastllm::DataType dtype, int hidden, int inter,
         Require(!FastllmCudaPrepareMoeCache(&layer, 1), "unaligned FP8 scale block accepted");
         weights[2]->blockM = 128;
     }
-    Require(FastllmCudaPrepareMoeCache(&layer, 1), "valid table rejected");
+    if (borrow) {
+        layer.swigluLimit = 10.f;
+        Require(!FastllmCudaCanBorrowHostMoeLayer(layer), "clipped SwiGLU accepted");
+        layer.swigluLimit = 0;
+        weights.back()->multiDeviceData = true;
+        Require(!FastllmCudaCanBorrowHostMoeLayer(layer), "sharded final expert accepted");
+        weights.back()->multiDeviceData = false;
+#ifdef USE_NUMAS
+        Require(FastllmCudaPrepareMoeCacheWithBudgets(&layer, 1, {}, false, {}, false,
+                    FastllmCompactHostWeights::BorrowImmutable), "ordinary CPU cache preparation failed");
+        Require(!fastllm::CanRunHostMoe({{"weights", reinterpret_cast<fastllm::Data *>(weights.data())}},
+                    {{"weights___batch", int(weights.size())}}), "CPU fallback may repack borrowed weights");
+#else
+        fastllm::HybridMoeCachePlan plan;
+        plan.Add(weights, "cpu");
+        Require(plan.Prepare(), "ordinary CPU cache preparation failed");
+#endif
+    } else {
+        Require(FastllmCudaPrepareMoeCache(&layer, 1), "valid table rejected");
+    }
+    Require(FastllmCudaMoeCacheBorrowsCompactWeights(weights.data(), int(weights.size())) == borrow,
+            "incorrect NVFP4 storage lifetime");
+    const bool checkSnapshot = !borrow && weightType == fastllm::NVFP4_BLOCK_16_E4M3;
+    if (checkSnapshot) weights[3]->scales[0] = 0; // First miss still needs the original down scale.
 
     fastllm::Data input(dtype, {batch, hidden}), index(fastllm::DataType::INT32, {batch, topk});
     fastllm::Data score(fastllm::DataType::FLOAT32, {batch, topk}), gate, output;
@@ -216,11 +239,23 @@ static void Run(fastllm::DataType dtype, int hidden, int inter,
     }
     cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
     FastllmCudaReleaseMoeCache(weights.data(), weights.size());
+    Require(!FastllmCudaMoeCacheBorrowsCompactWeights(weights.data(), int(weights.size())),
+            "released table retained host weights");
+    if (checkSnapshot) weights[3]->scales[0] = 1.f / 32;
     Require(!supported(), "released table still registered");
     FastllmCudaReleaseMoeCache(weights.data(), weights.size());
     if (dtype == fastllm::DataType::FLOAT32 && hidden == 128 && batch == 1) {
         CheckLayeredModelCache(weights);
     }
+#ifdef USE_NUMAS
+    if (borrow) {
+        fastllm::HybridMoeCachePlan plan;
+        plan.Add(weights, "cpu");
+        Require(plan.Prepare() && FastllmCudaCanRunMoeHybrid(weights.data(), int(weights.size())),
+                "unbound CPU placement lost hybrid decode");
+        FastllmCudaReleaseMoeCache(weights.data(), weights.size());
+    }
+#endif
     fastllm::SetMoeCudaCacheBytes(0);
     std::printf("PASS adapter weight=%d dtype=%d hidden=%d inter=%d batch=%d, graph/eviction/release/validation\n",
                 int(weightType), int(dtype), hidden, inter, batch);
@@ -1170,6 +1205,7 @@ int main(int argc, char **argv) {
         CheckSharedByteViews();
         CheckDecodeScheduler();
         CheckDecodePolicy();
+        Run<float>(fastllm::FLOAT32, 128, 128, fastllm::NVFP4_BLOCK_16_E4M3, 1, true);
         for (int columns : {17, 128, 640, 4096}) {
             for (int batch : {1, 4, 31, 32, 65}) {
                 ComparePlanarLinear<float>(fastllm::DataType::FLOAT32, columns, batch);

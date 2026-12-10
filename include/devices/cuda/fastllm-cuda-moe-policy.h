@@ -1,9 +1,22 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <map>
 #include <vector>
 
 namespace fastllm { class Data; }
+struct FastllmCudaMoeCacheLayer;
+
+// BorrowImmutable permits the backend to read ordinary CPU expert tensors
+// and scales until cache release. Registered NUMA weights use their own layout.
+enum class FastllmCompactHostWeights { Snapshot, BorrowImmutable };
+bool FastllmCudaPrepareMoeCacheWithBudgets(const FastllmCudaMoeCacheLayer *layers, int count,
+    const std::function<void()> &registerNumaWeights, bool allowStreaming,
+    const std::map<int, uint64_t> &budgets, bool fullyResident, FastllmCompactHostWeights hostWeights);
+bool FastllmCudaCanBorrowHostMoeLayer(const FastllmCudaMoeCacheLayer &layer);
+// A mounted canonical table must stay readable by graph replay on CPU fallback.
+bool FastllmCudaMoeCacheBorrowsCompactWeights(fastllm::Data *const *weights, int count);
 
 // Decode-only mode selection; the ordinary cache and hybrid capability APIs
 // keep their existing meaning. Begin/End bracket a complete sampled token.
