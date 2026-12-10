@@ -327,8 +327,6 @@ namespace fastllm {
             return;
         }
         expertPrefill.FinishShared(sharedOutput, preinitSharedOut);
-#endif
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (direct && fp16Reduction && executionMode == ExecutionMode::Gpu &&
             sharedOutput.dataType == FLOAT32 &&
             FastllmCudaTryNvfp4MarlinAddShared(expertInput, index, score, sharedOutput,
@@ -356,10 +354,19 @@ namespace fastllm {
                 return;
             }
         }
+        // Drafts execute one routed row per request, including in a captured
+        // graph. Keep their device routes intact at every supported batch size.
+        const bool indexedDraft = direct && plan.weights == draftMoePlan.weights &&
+            FastllmCudaFloat32MergeMOEBFloat16Indexed(expertInput, index, score, w3, w1, w2,
+                routedOutput, moeWeights.data(), int(moeWeights.size()));
+#else
+        constexpr bool indexedDraft = false;
 #endif
-        MergeMOE(expertInput, index, score, moeWeights, moeBiass, w1, w2, w3,
-                 temporaryInput, temporaryOutput, 1.0f, routedOutput, deviceLayer, executionMode == ExecutionMode::Gpu
-                     ? MoeActivationPrecision::AllowQuantized : MoeActivationPrecision::Preserve);
+        if (!indexedDraft) {
+            MergeMOE(expertInput, index, score, moeWeights, moeBiass, w1, w2, w3,
+                     temporaryInput, temporaryOutput, 1.0f, routedOutput, deviceLayer, executionMode == ExecutionMode::Gpu
+                         ? MoeActivationPrecision::AllowQuantized : MoeActivationPrecision::Preserve);
+        }
 #ifdef USE_CUDA
         FastllmCudaGraphMarkParallelJoin(deviceLayer);
 #endif

@@ -934,7 +934,7 @@ bool FastllmCudaFloat32MergeMOEBFloat16Indexed(
         fastllm::Data **weights, int weightsBatch) {
     using namespace fastllm;
     if (input.dataType != FLOAT32 || input.dims.size() != 2 ||
-        input.dims[0] < 1 || input.dims[0] > 4 || input.dims[1] <= 0 ||
+        input.dims[0] < 1 || input.dims[1] <= 0 ||
         index.dataType != INT32 || score.dataType != FLOAT32 ||
         index.dims.size() != 2 || index.dims[0] != input.dims[0] ||
         index.dims[1] < 1 || index.dims[1] > 16 || score.dims != index.dims ||
@@ -952,6 +952,8 @@ bool FastllmCudaFloat32MergeMOEBFloat16Indexed(
     if (!resident(input) || !resident(index) || !resident(score)) return false;
     const int batch = input.dims[0], hidden = input.dims[1];
     const int topk = index.dims[1], inter = weights[2]->dims[0] / 2;
+    // Each route occupies one grid.y entry. SwiGLU indexes its input with ints.
+    if (batch > 65535 / topk || int64_t(batch) * topk * (2 * inter) > INT_MAX) return false;
     const int experts = weightsBatch / 2 - 1;
     std::vector<FastllmBf16ExpertPointers> gateTables((experts + 255) / 256);
     std::vector<FastllmBf16ExpertPointers> downTables(gateTables.size());

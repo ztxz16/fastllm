@@ -59,6 +59,32 @@ static void Run(int batch, int hidden, int inter, int experts, int topk) {
         Check(cudaMemcpy(score.cudaData,scales.data(),scales.size()*sizeof(float),cudaMemcpyHostToDevice));
     };
     auto fallback=[&]() {
+        if (batch > 4) {
+            // The eager grouped GEMM may round activations for a busy expert.
+            // Run its FP32-input GEMV reference in the multi-row reduction order.
+            for (int row = 0; row < batch; ++row) {
+                std::vector<int> order(topk);
+                std::iota(order.begin(), order.end(), 0);
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                    return ids[row * topk + a] < ids[row * topk + b];
+                });
+                Data rowInput, rowIndex(INT32, {1, topk}), rowScore(FLOAT32, {1, topk});
+                rowInput.FakeFrom(*input, size_t(row) * hidden * sizeof(float));
+                rowInput.Resize({1, hidden});
+                rowIndex.Allocate(false); rowScore.Allocate(false);
+                for (int j = 0; j < topk; ++j) {
+                    reinterpret_cast<int*>(rowIndex.cpuData)[j] = ids[row * topk + order[j]];
+                    reinterpret_cast<float*>(rowScore.cpuData)[j] = scales[row * topk + order[j]];
+                }
+                Data out(FLOAT32, {1, hidden});
+                out.ToDevice(DataDevice::CUDA, {0}, false);
+                DoCudaMergeMOE(rowInput, out, rowIndex, rowScore, r1, r2, r3,
+                    weights.data(), biases.data(), 1.0f, MoeGateSwiglu, weights.size());
+                Check(cudaMemcpy(expected.data() + size_t(row) * hidden, out.cudaData,
+                    size_t(hidden) * sizeof(float), cudaMemcpyDeviceToHost));
+            }
+            return;
+        }
         Data hostIndex(INT32,{batch,topk}), hostScore(FLOAT32,{batch,topk});
         hostIndex.Allocate(false);hostScore.Allocate(false);
         std::memcpy(hostIndex.cpuData,ids.data(),ids.size()*sizeof(int32_t));
@@ -79,8 +105,13 @@ static void Run(int batch, int hidden, int inter, int experts, int topk) {
     };
     auto grouped=[&]() {
         FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
-        DoCudaMergeMOE(*input,actual,index,score,w1,w2,w3,
-            weights.data(),biases.data(),1.0f,MoeGateSwiglu,weights.size());
+        if (batch > 4) {
+            Require(FastllmCudaFloat32MergeMOEBFloat16Indexed(*input, index, score, w3, w1, w2,
+                actual, weights.data(), weights.size()), "wide device routing unavailable");
+        } else {
+            DoCudaMergeMOE(*input,actual,index,score,w1,w2,w3,
+                weights.data(),biases.data(),1.0f,MoeGateSwiglu,weights.size());
+        }
         Require(!FastllmCudaMergeMOEUsedGraphUnsafeFallback(),"grouped path fell back to CPU");
     };
     for (int turn=0;turn<3;++turn) {route(turn);fallback();grouped();verify();}
@@ -119,6 +150,9 @@ int main() {
         }
         Run(4,129,128,257,16);
         Run(4,129,256,17,16);
+        Run(5,129,128,257,16);
+        Run(8,2560,256,17,8);
+        Run(16,128,31,17,5);
         std::cout<<"BF16 grouped MoE: exact generic reference, changing GPU routes, graph replay and fallback guards PASS"<<std::endl;
         return 0;
     } catch(const std::exception &error) {std::cerr<<error.what()<<std::endl;return 1;}
