@@ -1,6 +1,7 @@
 #include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include <cuda_runtime_api.h>
+#include <atomic>
 #include <iostream>
 #include <chrono>
 #include <memory>
@@ -17,11 +18,51 @@ static void Check(bool value, const char *what) {
     if (!value) throw std::runtime_error(what);
 }
 
+static void CheckBorrowedArenaAcrossDevices() {
+    if (FastllmCudaGetDeviceCount() < 2) return;
+    FastllmCudaSetDevice(1);
+    void *done = FastllmCudaEventCreate();
+    FastllmCudaSetDevice(0);
+    void *base = FastllmCudaDirectMalloc(512);
+    {
+        CudaWorkspace arena(0, {{base, 512}}, [] {});
+        void *first = arena.Allocate(256), *second = arena.Allocate(256);
+        std::atomic<bool> release{false};
+        Check(cudaLaunchHostFunc(cudaStreamPerThread, [](void *p) {
+            auto &ready = *static_cast<std::atomic<bool> *>(p);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!ready.load() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+        }, &release) == cudaSuccess, "cannot hold producer stream");
+        arena.FreeAfterStream(first, nullptr, true);
+        FastllmCudaSetDevice(1);
+        void *again = arena.Allocate(256);
+        FastllmCudaEventRecordCurrentThread(done);
+        arena.FreeAfterStream(second, nullptr, true);
+        // The allocation on GPU 1 must wait even though the host thread is the same.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        cudaError_t status;
+        do {
+            status = cudaEventQuery(static_cast<cudaEvent_t>(done));
+        } while (status == cudaErrorNotReady && std::chrono::steady_clock::now() < deadline);
+        release.store(true);
+        FastllmCudaEventSynchronize(done);
+        FastllmCudaSetDevice(0);
+        FastllmCudaSyncCurrentThreadStream();
+        arena.Free(again);
+        Check(again == first && status == cudaErrorNotReady && !FastllmCudaGetThreadError(),
+              "borrowed arena confused per-thread streams on different devices");
+    }
+    FastllmCudaEventDestroy(done);
+    FastllmCudaDirectFree(base);
+}
+
 int main() {
     if (FastllmCudaGetDeviceCount() < 1) return 77;
     try {
         constexpr size_t MiB = 1024 * 1024;
         FastllmCudaSetDevice(0);
+        CheckBorrowedArenaAcrossDevices();
         FastllmCudaClearBigBufferAll();
         auto reserve = std::make_unique<CudaMemoryReservation>(0, 64 * MiB);
         void *raw = nullptr;

@@ -31,11 +31,15 @@ namespace fastllm {
         if (!cache)
             return;
         for (size_t r = 0; r < ranks.size(); ++r) {
+#ifdef USE_CUDA
+            Qwen4CudaDeviceGuard deviceGuard({devices[r]});
+#endif
             const Data *localKey =
                 r == 0 && !cache->ownsRankZero ? key : &cache->ranks[r].front().first;
             ranks[r]->InvalidateServingBatchGraphs(localKey);
             ranks[r]->decodeCudaGraphStates.erase(localKey);
             ranks[r]->requestStates.erase(localKey);
+            cache->ranks[r].clear();
         }
         cache.reset();
         if (caches.empty()) {

@@ -193,14 +193,14 @@ CudaWorkspace::CudaWorkspace(int device, std::vector<Region> regions,
 CudaWorkspace::~CudaWorkspace() {
     const int previous = FastllmCudaGetDevice();
     FastllmCudaSetDevice(device);
+    for (const auto &item : pending) {
+        FastllmCudaEventSynchronize(item.event);
+        FastllmCudaEventDestroy(item.event);
+    }
     if (release) {
         if (GetFastllmEnv().printProfile) std::fprintf(stderr,
             "[Fastllm] Borrowed workspace cuda:%d: peak %.2f MiB / %.2f MiB.\n",
             device, peakBytes / 1048576.0, capacity / 1048576.0);
-        for (auto &item : pending) {
-            FastllmCudaEventSynchronize(item.second);
-            FastllmCudaEventDestroy(item.second);
-        }
         release();
     } else {
         ForceDeviceSync();
@@ -234,16 +234,17 @@ void *CudaWorkspace::Allocate(size_t bytes) {
     // keep at most one latest event per producer stream (streams are FIFO),
     // and skip redundant self-stream waits/queries on the calling thread stream.
     void *myTag = CurrentThreadStreamTag();
+    const int myDevice = pending.empty() ? -1 : FastllmCudaGetDevice();
     size_t pendingCount = 0;
     for (auto item : pending) {
-        if (item.first == myTag) {
+        if (item.threadTag == myTag && item.device == myDevice) {
             pending[pendingCount++] = item;
-        } else if (FastllmCudaEventComplete(item.second)) {
-            FastllmCudaEventDestroy(item.second);
+        } else if (FastllmCudaEventComplete(item.event)) {
+            FastllmCudaEventDestroy(item.event);
         } else {
             // A later allocation may use a different stream and another slice
             // of this released range. Keep the fence until it completes.
-            FastllmCudaCurrentThreadStreamWaitEvent(item.second);
+            FastllmCudaCurrentThreadStreamWaitEvent(item.event);
             pending[pendingCount++] = item;
         }
     }
@@ -269,20 +270,21 @@ void CudaWorkspace::Free(void *pointer) {
 
 void CudaWorkspace::FreeAfterStream(void *pointer, void *stream, bool currentThread) {
     // An explicit stream may be cudaStreamPerThread on several host threads.
-    // Only coalesce events when the producer thread identity is unambiguous.
+    // The per-thread default stream is distinct on each CUDA device.
     void *tag = currentThread ? CurrentThreadStreamTag() : nullptr;
+    const int producerDevice = currentThread ? FastllmCudaGetDevice() : -1;
     std::lock_guard<std::mutex> guard(mutex);
     FreeLocked(pointer);
     void *event = nullptr;
     for (auto &item : pending) {
-        if (tag && item.first == tag) {
-            event = item.second;
+        if (tag && item.threadTag == tag && item.device == producerDevice) {
+            event = item.event;
             break;
         }
     }
     if (!event) {
         event = FastllmCudaEventCreate();
-        pending.emplace_back(tag, event);
+        pending.push_back({tag, producerDevice, event});
     }
     if (currentThread) FastllmCudaEventRecordCurrentThread(event);
     else FastllmCudaEventRecord(event, stream);

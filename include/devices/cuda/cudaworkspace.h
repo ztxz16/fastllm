@@ -45,7 +45,12 @@ private:
     size_t capacity;
     void *base = nullptr;
     std::function<void()> release;
-    std::vector<std::pair<void *, void *>> pending;
+    struct PendingEvent {
+        void *threadTag;
+        int device;
+        void *event;
+    };
+    std::vector<PendingEvent> pending;
     void FreeLocked(void *pointer);
     mutable std::mutex mutex;
     std::map<size_t, size_t> available, allocated;
