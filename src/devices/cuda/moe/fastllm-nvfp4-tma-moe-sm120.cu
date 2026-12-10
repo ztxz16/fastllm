@@ -126,6 +126,7 @@ struct RouteGroups {
     int *jobExperts;  // [maxJobs]
     int *jobCols;     // [maxJobs]
     int *numJobs;     // [1]
+    int *workCursor;  // [1] atomic dynamic task counter (reset per slice)
 };
 
 template <typename Kernel, typename... Args>
@@ -199,6 +200,7 @@ __global__ void ScanRoutesJobsKernel(int *__restrict__ hist, RouteGroups g,
         }
         g.offsets[experts] = acc;
         *g.numJobs = jacc;
+        if (g.workCursor) *g.workCursor = 0;
     }
     __syncthreads();
     if (e < experts) {
@@ -388,8 +390,11 @@ struct alignas(128) TmaMaps {
 };
 
 template <int H, int I, int TopK, bool Gate, int Cols, int Feats, int StepK, int Stages,
-          int RowWarps, int TokWarps, int BlocksPerSm, bool AtomicDown = false>
+          int RowWarps, int TokWarps, int BlocksPerSm, bool AtomicDown = false,
+          int Chunk = 2, bool DynWork = false>
 struct TmaCfg {
+    static constexpr int kChunk = Chunk;
+    static constexpr bool dyn_work = DynWork;
     [[maybe_unused]] static constexpr int hidden = H, inter = I, topk = TopK;
     // Input FP4 codes are dead after gate/up: reuse their H/2 bytes per route.
     static constexpr int downStripWidth = H / (2 * sizeof(float));
@@ -430,6 +435,8 @@ struct TmaSmem {
     alignas(128) uint32_t aScales[C::stages][C::cols][4];
     alignas(128) uint32_t bScales[C::stages][C::branches][C::scale_box_bytes / 4];
     uint64_t full[C::stages], empty[C::stages];
+    uint64_t dynReady[C::dyn_work ? 4 : 1], dynFree[C::dyn_work ? 4 : 1];
+    int dynTask[C::dyn_work ? 4 : 1];
     int routeIds[C::gate ? 1 : C::cols];
     float weights[C::gate ? 1 : C::cols];
 };
@@ -459,6 +466,13 @@ void TmaNvfp4MoeKernel(
             mbarrier_init(&tile.full[s], 1);
             mbarrier_init(&tile.empty[s], C::warps);
         }
+        if constexpr (C::dyn_work) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                mbarrier_init(&tile.dynReady[s], 1);
+                mbarrier_init(&tile.dynFree[s], C::warps);
+            }
+        }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
@@ -482,9 +496,35 @@ void TmaNvfp4MoeKernel(
     const int a_scale_row = ((lane & 1) * 8) + (lane >> 2);
     const int b_scale_row = lane >> 2;
 
-    constexpr int kChunk = 2;
+    constexpr int kChunk = C::kChunk;
+    int dynChunkBase = 0;
     for (int item = 0; ; ++item) {
-        const int task = (blockIdx.x + (item / kChunk) * gridDim.x) * kChunk + (item % kChunk);
+        int task;
+        if constexpr (C::dyn_work) {
+            const int cIdx = item / kChunk;
+            const int slot = cIdx & 3;
+            if ((item % kChunk) == 0) {
+                if (warp == 0) {
+                    if (lane == 0) {
+                        if (cIdx >= 4) mbarrier_wait(&tile.dynFree[slot], ((cIdx - 4) >> 2) & 1);
+                        dynChunkBase = atomicAdd(g.workCursor, kChunk);
+                        tile.dynTask[slot] = dynChunkBase;
+                        mbarrier_arrive(&tile.dynReady[slot]);
+                    }
+                    dynChunkBase = __shfl_sync(0xffffffffu, dynChunkBase, 0);
+                } else {
+                    mbarrier_wait(&tile.dynReady[slot], (cIdx >> 2) & 1);
+                    if (lane == 0) {
+                        dynChunkBase = tile.dynTask[slot];
+                        mbarrier_arrive(&tile.dynFree[slot]);
+                    }
+                    dynChunkBase = __shfl_sync(0xffffffffu, dynChunkBase, 0);
+                }
+            }
+            task = dynChunkBase + (item % kChunk);
+        } else {
+            task = (blockIdx.x + (item / kChunk) * gridDim.x) * kChunk + (item % kChunk);
+        }
         if (task >= totalTasks) break;
         const int j = task / rowTiles;
         int rt = task % rowTiles;
@@ -681,7 +721,7 @@ void TmaNvfp4MoeKernel(
             // Transpose the MMA fragment in warp-local shared memory so each
             // vector update covers four consecutive output features.
             constexpr int stride = C::warp_feats + 4;
-            float *scratch = reinterpret_cast<float *>(smemRaw + sizeof(TmaSmem<C>)) + cw * 16 * stride;
+            float *scratch = reinterpret_cast<float *>(smemRaw + sizeof(TmaSmem<C>)) + cw * 8 * stride;
             const int feature = rowBegin + wn * C::warp_feats;
             if (colBegin < cols) {
                 const float scale = kInvProductDivisor * gateGlobal[e];
@@ -690,28 +730,29 @@ void TmaNvfp4MoeKernel(
                     const int base = colBegin + m * 16;
 #pragma unroll
                     for (int half = 0; half < 2; ++half) {
-                        const int row = (lane >> 2) + half * 8;
-                        const float factor = base + row < cols ? tile.weights[base + row] * scale : 0.0f;
+                        const int hBase = base + half * 8;
+                        const int r8 = lane >> 2;
+                        const float factor = hBase + r8 < cols ? tile.weights[hBase + r8] * scale : 0.0f;
 #pragma unroll
                         for (int n = 0; n < C::mmas_n; ++n) {
-                            *reinterpret_cast<float2 *>(scratch + row * stride + n * 8 + (lane & 3) * 2) =
+                            *reinterpret_cast<float2 *>(scratch + r8 * stride + n * 8 + (lane & 3) * 2) =
                                 {acc[m][0][n][half * 2] * factor, acc[m][0][n][half * 2 + 1] * factor};
                         }
-                    }
-                    __syncwarp();
+                        __syncwarp();
 #pragma unroll
-                    for (int i = lane; i < 16 * (C::warp_feats / 4); i += 32) {
-                        const int row = i / (C::warp_feats / 4);
-                        if (base + row < cols) {
-                            const int col = (i % (C::warp_feats / 4)) * 4;
-                            float4 v = *reinterpret_cast<float4 *>(scratch + row * stride + col);
-                            const int token = tile.routeIds[base + row] / C::topk;
-                            float *dst = outF32 + size_t(token) * C::hidden + feature + col;
-                            asm volatile("red.global.add.v4.f32 [%0], {%1,%2,%3,%4};" ::
-                                "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+                        for (int i = lane; i < 8 * (C::warp_feats / 4); i += 32) {
+                            const int row = i / (C::warp_feats / 4);
+                            if (hBase + row < cols) {
+                                const int col = (i % (C::warp_feats / 4)) * 4;
+                                float4 v = *reinterpret_cast<float4 *>(scratch + row * stride + col);
+                                const int token = tile.routeIds[hBase + row] / C::topk;
+                                float *dst = outF32 + size_t(token) * C::hidden + feature + col;
+                                asm volatile("red.global.add.v4.f32 [%0], {%1,%2,%3,%4};" ::
+                                    "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+                            }
                         }
+                        __syncwarp();
                     }
-                    __syncwarp();
                 }
             }
             asm volatile("bar.sync 1, %0;" :: "r"(cThreads) : "memory");
@@ -749,11 +790,11 @@ void TmaNvfp4MoeKernel(
 #endif
 }
 
-using GateC128 = TmaCfg<2048, 512, 8, true,  128,  64, 128, 2, 2, 4, 2>;
+using GateC128 = TmaCfg<2048, 512, 8, true,  128,  64, 256, 2, 2, 4, 1, false, 2, false>;
 using DownC128 = TmaCfg<2048, 512, 8, false, 128, 128, 256, 2, 4, 2, 1>;
 // Tile geometry, within-expert scheduling and coalesced writeback follow nInfer:
 // https://github.com/Neroued/ninfer/blob/main/src/ops/moe/kernels/cuda/block_scaled/nvfp4/tma.cuh (Apache-2.0).
-using DownAtomic = TmaCfg<2048, 512, 8, false, 160, 128, 128, 2, 4, 2, 2, true>;
+using DownAtomic = TmaCfg<2048, 512, 8, false, 128, 128, 256, 2, 4, 2, 1, true, 1, true>;
 using GateC64  = TmaCfg<2048, 512, 8, true,   64,  64, 128, 3, 2, 2, 2>;
 using DownC64  = TmaCfg<2048, 512, 8, false,  64, 128, 128, 2, 4, 2, 2>;
 using GateC32  = TmaCfg<2048, 512, 8, true,   32,  64, 128, 2, 2, 1, 2>;
@@ -761,7 +802,7 @@ using DownC32  = TmaCfg<2048, 512, 8, false,  32, 128, 128, 2, 4, 1, 2>;
 
 template <class C>
 constexpr int KernelSmemBytes() {
-    constexpr size_t scratch = C::atomicDown ? C::warps * 16 * (C::warp_feats + 4) * sizeof(float) : 0;
+    constexpr size_t scratch = C::atomicDown ? C::warps * 8 * (C::warp_feats + 4) * sizeof(float) : 0;
     return (sizeof(TmaSmem<C>) + scratch + 15u) & ~size_t(15u);
 }
 
@@ -857,9 +898,15 @@ static bool LaunchTmaStage(
     const int grid = sms * C::blocks_per_sm;
     constexpr int width = C::gate || C::atomicDown ? C::rows : C::downStripWidth;
     if constexpr (C::atomicDown) {
-        RetileExpertJobs<<<1, kMaxExperts, 0, stream>>>(g, experts, C::cols);
-        WriteExpertOutput<C><<<(tokens * (width / 4) + 255) / 256, 256, 0, stream>>>(
-            nullptr, reinterpret_cast<float4 *>(outF32), 0, tokens, shared, gate);
+        if constexpr (C::cols != GateC128::cols) {
+            RetileExpertJobs<<<1, kMaxExperts, 0, stream>>>(g, experts, C::cols);
+        }
+        // When shared expert already preinitialized outF32 in-place (shared == outF32 && !gate),
+        // WriteExpertOutput is an exact no-op self-copy; skipping it also enables direct Gate->Down PDL.
+        if (shared != static_cast<const void *>(outF32) || gate != nullptr) {
+            WriteExpertOutput<C><<<(tokens * (width / 4) + 255) / 256, 256, 0, stream>>>(
+                nullptr, reinterpret_cast<float4 *>(outF32), 0, tokens, shared, gate);
+        }
     }
     for (int first = 0; first < C::rows; first += width) {
         LaunchMoePdl(TmaNvfp4MoeKernel<C>, dim3(grid), dim3(C::threads), size_t(smem), stream, true,
@@ -886,6 +933,7 @@ struct DeviceWorkspace {
     int *jobExperts = nullptr;
     int *jobCols = nullptr;
     int *numJobs = nullptr;
+    int *workCursor = nullptr;
     float *rowScale = nullptr;
     uint8_t *inCodes = nullptr;
     uint8_t *inScales = nullptr;
@@ -898,7 +946,7 @@ struct DeviceWorkspace {
     void Release() {
         auto rel = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
         rel(hist); rel(counts); rel(offsets);
-        rel(assignments); rel(packedOf); rel(jobExperts); rel(jobCols); rel(numJobs);
+        rel(assignments); rel(packedOf); rel(jobExperts); rel(jobCols); rel(numJobs); rel(workCursor);
         rel(rowScale); rel(inCodes); rel(inScales); rel(prodCodes); rel(prodScales);
         if (lastUse) { cudaEventDestroy(lastUse); lastUse = nullptr; }
         if (routesDone) { cudaEventDestroy(routesDone); routesDone = nullptr; }
@@ -923,6 +971,7 @@ struct DeviceWorkspace {
             cudaMalloc(&jobExperts, size_t(cap / 16 + kMaxExperts) * sizeof(int)) == cudaSuccess &&
             cudaMalloc(&jobCols, size_t(cap / 16 + kMaxExperts) * sizeof(int)) == cudaSuccess &&
             cudaMalloc(&numJobs, sizeof(int)) == cudaSuccess &&
+            cudaMalloc(&workCursor, sizeof(int)) == cudaSuccess &&
             cudaMalloc(&rowScale, size_t(cap) * sizeof(float)) == cudaSuccess &&
             cudaMalloc(&inCodes, size_t(cap) * (2048 / 2)) == cudaSuccess &&
             cudaMalloc(&inScales, size_t(cap) * (2048 / 16)) == cudaSuccess &&
@@ -941,7 +990,7 @@ struct DeviceWorkspace {
     }
 
     RouteGroups Groups() const {
-        return {counts, offsets, assignments, packedOf, jobExperts, jobCols, numJobs};
+        return {counts, offsets, assignments, packedOf, jobExperts, jobCols, numJobs, workCursor};
     }
 };
 

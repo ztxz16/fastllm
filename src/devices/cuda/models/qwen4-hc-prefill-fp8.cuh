@@ -397,3 +397,118 @@ static void LaunchHcFp8Down(const CUtensorMap &aMap, const CUtensorMap &bMap, co
     LaunchHcPdl(HcFp8DownSilu<splits>, dim3((pairs + 255) / 256), dim3(256), 0, stream, true,
                 reinterpret_cast<const float2 *>(partial), reinterpret_cast<half2 *>(out), pairs);
 }
+
+
+template<int BM, int BN, int BK, int WM, int WN, int Splits, int Stages, int MinBlocks>
+__global__ __launch_bounds__((WM * WN + 1) * 32, MinBlocks)
+void HcFp8DownPartialWs(const __grid_constant__ CUtensorMap aMap, const __grid_constant__ CUtensorMap bMap,
+                        const __grid_constant__ HcBlockScales scales, float *partial, int rows) {
+    constexpr int AM = BM / WM / 16, AN = BN / WN / 8;
+    constexpr int totalKB = D / 128, stepsPerKB = 128 / BK;
+    const int sp = blockIdx.z;
+    const int kb0 = (sp * totalKB) / Splits;
+    const int kb1 = ((sp + 1) * totalKB) / Splits;
+    const int steps = (kb1 - kb0) * stepsPerKB;
+    const int k0 = kb0 * 128;
+    struct Storage {
+        alignas(128) half a[Stages][BM][BK];
+        alignas(128) uint8_t b[Stages][BN][BK];
+        alignas(8) uint64_t full[Stages], empty[Stages];
+    };
+    extern __shared__ __align__(1024) char storage[];
+    auto &sm = *reinterpret_cast<Storage *>(storage);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    if (threadIdx.x == 0) {
+        #pragma unroll
+        for (int s = 0; s < Stages; ++s) {
+            mbar_init(&sm.full[s], 1);
+            mbar_init(&sm.empty[s], WM * WN);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+    if (warp == WM * WN) {
+        if (lane != 0) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+        cudaGridDependencySynchronize();
+        asm volatile("fence.proxy.async.global;" ::: "memory");
+#endif
+        for (int step = 0; step < steps; ++step) {
+            const int st = step % Stages, k = k0 + step * BK;
+            if (step >= Stages) mbar_wait(&sm.empty[st], ((step / Stages) - 1) & 1);
+            mbar_expect(&sm.full[st], BK * (BM * 2 + BN));
+            tma_2d(sm.a[st], &aMap, k, m0, &sm.full[st]);
+            tma_2d(sm.b[st], &bMap, k, n0, &sm.full[st]);
+        }
+        return;
+    }
+    const int wm = warp / WN, wn = warp % WN;
+    float acc[AM][AN][4]{}, block[AM][AN][4]{};
+    const int nScaleRow = ((n0 + wn * AN * 8) / 128) * totalKB;
+    for (int step = 0; step < steps; ++step) {
+        const int st = step % Stages;
+        mbar_wait(&sm.full[st], (step / Stages) & 1);
+        #pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            uint32_t af[AM][4];
+            #pragma unroll
+            for (int m = 0; m < AM; ++m) {
+                const int row = (wm * AM + m) * 16 + (lane & 15);
+                const int ch = (kk / 8 + (lane >> 4)) ^ ((row / (64 / BK)) & (BK / 8 - 1));
+                ldsm4(af[m], sm.a[st][row] + ch * 8);
+            }
+            #pragma unroll
+            for (int n = 0; n < AN; ++n) {
+                const int col = (wn * AN + n) * 8 + (lane >> 2);
+                const int chunk = (kk / 16) ^ ((col / (128 / BK)) & (BK / 16 - 1));
+                const uint8_t *w = sm.b[st][col] + chunk * 16 + (lane & 3) * 2;
+                const uint32_t b0 = HcHalf2Bits(E4m3Pair(*reinterpret_cast<const uint16_t *>(w)));
+                const uint32_t b1 = HcHalf2Bits(E4m3Pair(*reinterpret_cast<const uint16_t *>(w + 8)));
+                #pragma unroll
+                for (int m = 0; m < AM; ++m) mma_f32(block[m][n], af[m], b0, b1);
+            }
+        }
+        __syncwarp();
+        if (lane == 0) mbar_arrive(&sm.empty[st]);
+        if ((step + 1) % stepsPerKB == 0) {
+            const float scale = scales.v[nScaleRow + kb0 + step / stepsPerKB];
+            #pragma unroll
+            for (int m = 0; m < AM; ++m)
+                #pragma unroll
+                for (int n = 0; n < AN; ++n)
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        acc[m][n][e] = fmaf(block[m][n][e], scale, acc[m][n][e]);
+                        block[m][n][e] = 0.f;
+                    }
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    #pragma unroll
+    for (int m = 0; m < AM; ++m)
+        #pragma unroll
+        for (int n = 0; n < AN; ++n) {
+            const int col = n0 + (wn * AN + n) * 8 + (lane & 3) * 2;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = m0 + (wm * AM + m) * 16 + (lane >> 2) + h * 8;
+                if (row < rows) *reinterpret_cast<float2 *>(partial + (size_t(sp) * rows + row) * LR + col) = {acc[m][n][2 * h], acc[m][n][2 * h + 1]};
+            }
+        }
+}
+
+constexpr int kHcDownWsSmemBytes = (3 * 64 * (64 * 2 + 128) + 16 * 3 + 127) / 128 * 128;
+
+static void LaunchHcFp8DownWs5(const CUtensorMap &aMap, const CUtensorMap &bMap, const HcBlockScales &scales,
+                               float *partial, half *out, int rows, cudaStream_t stream) {
+    auto fn = HcFp8DownPartialWs<64, 128, 64, 1, 8, 5, 3, 2>;
+    // Disable PDL on DownWs5 to avoid early preemption of Stage A waves on 170 SMs.
+    LaunchHcPdl(fn, dim3(LR / 128, (rows + 63) / 64, 5), dim3(288), kHcDownWsSmemBytes, stream, false,
+                aMap, bMap, scales, partial, rows);
+    const int pairs = rows * LR / 2;
+    LaunchHcPdl(HcFp8DownSilu<5>, dim3((pairs + 255) / 256), dim3(256), 0, stream, true,
+                reinterpret_cast<const float2 *>(partial), reinterpret_cast<half2 *>(out), pairs);
+}

@@ -115,21 +115,23 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
                                                              const float* __restrict__ conv_w,
                                                              const half* __restrict__ gate,
                                                              const half* __restrict__ beta, float eps, int T,
-                                                             QkChunk* __restrict__ qk_out, Control* __restrict__ ctl_out) {
+                                                             QkChunk* __restrict__ qk_out, Control* __restrict__ ctl_out,
+                                                             int segStart = 0) {
     constexpr int C = conv_channels<HV>(), G = HV / HK;
     __shared__ PrepareShared<G> sm;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int qh = blockIdx.x % HK, chunk = blockIdx.x / HK;
     const int start = chunk * CK, length = min(CK, T - start);
+    const int gStart = segStart + start;
     // the conv: thread = channel (q for warps 0 .. 3, k for 4 .. 7), sliding down the chunk's rows
     const int col = tid & (S - 1), ch = (tid < S ? 0 : HK * S) + qh * S + col;
     const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
     const float w[4] = {wv.x, wv.y, wv.z, wv.w};
     const auto input = [&](int t) { return t >= 0 ? ld1(qkv + (int64_t) t * C + ch) : (hist ? hist[ch * 4 + t + 4] : 0.0f); };
-    float x0 = input(start - 3), x1 = input(start - 2), x2 = input(start - 1), v[CK];
+    float x0 = input(gStart - 3), x1 = input(gStart - 2), x2 = input(gStart - 1), v[CK];
 #pragma unroll
     for (int r = 0; r < CK; ++r) {
-        const float x = r < length ? ld1(qkv + (int64_t) (start + r) * C + ch) : 0.0f;
+        const float x = r < length ? ld1(qkv + (int64_t) (gStart + r) * C + ch) : 0.0f;
         v[r] = r < length ? conv_silu<In>(x0, x1, x2, x, w) : 0.0f;
         x0 = x1; x1 = x2; x2 = x;
     }
@@ -159,7 +161,7 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
         const int j = tid / CK, i = tid % CK, head = qh * G + j;
         const int live = min(32, CK * G - 32 * warp);
         const unsigned mask = live == 32 ? 0xffffffffu : (1u << live) - 1u;
-        const int64_t off = (int64_t) (start + i) * HV + head;
+        const int64_t off = (int64_t) (gStart + i) * HV + head;
         float g = i < length ? __half2float(gate[off]) : 0.0f;
         sm.beta[j][i] = i < length ? __half2float(beta[off]) : 0.0f;
 #pragma unroll
@@ -266,9 +268,9 @@ template <class In, int DV> struct alignas(16) Stage {
     ControlTile control;
     In value[CK * DV];   // the stripe's conv inputs, [token][column] swizzled by value_index
 };
-template <class In, int DV> struct ChunkShared {
-    Stage<In, DV> stage[ST];
-    uint64_t full[ST], empty[ST];
+template <class In, int DV, int Stages = ST> struct ChunkShared {
+    Stage<In, DV> stage[Stages];
+    uint64_t full[Stages], empty[Stages];
 };
 // a warp's float2 reads of 8 rows x its 8 columns spread over the banks
 template <int DV> __device__ __forceinline__ int value_index(int row, int col) {
@@ -330,17 +332,18 @@ __device__ __forceinline__ void matrix_x(float (&acc)[4], const float* m, const 
 }
 
 // The producer only copies: the q/k and control packets and the stripe's raw value rows (zero past T).
-template <class In, int HV, int DV>
-__device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __restrict__ qkv, const QkChunk* __restrict__ qk,
-                                        const Control* __restrict__ ctl, int head, int vstart, int chunks, int T, int lane) {
+template <class In, int HV, int DV, int Stages = ST>
+__device__ __forceinline__ void produce(ChunkShared<In, DV, Stages>& sm, const In* __restrict__ qkv, const QkChunk* __restrict__ qk,
+                                        const Control* __restrict__ ctl, int head, int vstart, int chunks, int T, int lane,
+                                        int segStart = 0) {
     constexpr int C = conv_channels<HV>();
     constexpr int PER_ROW = DV * (int) sizeof(In) / 16, EL = 16 / (int) sizeof(In);   // 16-byte pieces a row, values a piece
     const QkChunk* qsrc = qk + (int64_t) (head / (HV / HK)) * chunks;
     const Control* csrc = ctl + (int64_t) head * chunks;
-    const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
+    const In* vsrc = qkv + (int64_t) segStart * C + 2 * HK * S + head * S + vstart;
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        const int slot = chunk % ST;
-        if (chunk >= ST) mbar_wait(&sm.empty[slot], ((chunk / ST) - 1) & 1);
+        const int slot = chunk % Stages;
+        if (chunk >= Stages) mbar_wait(&sm.empty[slot], ((chunk / Stages) - 1) & 1);
         Stage<In, DV>& st = sm.stage[slot];
         const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
         uint4* qd = reinterpret_cast<uint4*>(&st.qk);
@@ -364,10 +367,10 @@ __device__ __forceinline__ float2 ld2(const half* p) { return __half22float2(*re
 // The consumers convolve their own values: lane (g, t) the rows g and g + 8 of its columns 2t, 2t + 1, from the rows
 // g - 3 .. g and g + 5 .. g + 8; the rows before the chunk are the previous chunk's 13 .. 15 (lanes g = 5 .. 7 keep
 // their row g + 8), or the history before the first.
-template <class In, int HV, int DV>
-__device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restrict__ state, const float* __restrict__ hist,
-                                        const float* __restrict__ conv_w, half* __restrict__ y, int head, int vstart,
-                                        int chunks, int T, int warp, int lane) {
+template <class In, int HV, int DV, int Stages = ST>
+__device__ __forceinline__ void consume(ChunkShared<In, DV, Stages>& sm, float* __restrict__ state, const float* __restrict__ hist,
+                                        const In* __restrict__ qkv, const float* __restrict__ conv_w, half* __restrict__ y,
+                                        int head, int vstart, int chunks, int T, int warp, int lane, int segStart = 0) {
     constexpr int MT = S / 16;   // key tiles
     const int g = lane / 4, t = lane & 3;
     const size_t rs = S;   // state row stride: state[value head][key][value]
@@ -385,14 +388,23 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
     float w0[4], w1[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) { w0[i] = conv_w[ch * 4 + i]; w1[i] = conv_w[(ch + 1) * 4 + i]; }
-    float2 last = hist && g >= 5 ? make_float2(hist[ch * 4 + g - 4], hist[(ch + 1) * 4 + g - 4]) : make_float2(0.0f, 0.0f);
+    constexpr int C_CH = conv_channels<HV>();
+    float2 last = make_float2(0.0f, 0.0f);
+    if (g >= 5) {
+        const int prevT = segStart + g - 8;
+        if (prevT >= 0 && qkv != nullptr) {
+            last = ld2(qkv + (int64_t) prevT * C_CH + ch);
+        } else if (hist) {
+            last = make_float2(hist[ch * 4 + prevT + 4], hist[(ch + 1) * 4 + prevT + 4]);
+        }
+    }
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        const int slot = chunk % ST;
+        const int slot = chunk % Stages;
         float2 prev[3];
 #pragma unroll
         for (int i = 0; i < 3; ++i)
             prev[i] = make_float2(__shfl_sync(0xffffffffu, last.x, (5 + i) * 4 + t), __shfl_sync(0xffffffffu, last.y, (5 + i) * 4 + t));
-        mbar_wait(&sm.full[slot], (chunk / ST) & 1);
+        mbar_wait(&sm.full[slot], (chunk / Stages) & 1);
         const Stage<In, DV>& sg = sm.stage[slot];
         const ControlTile& p = sg.control;
         float hist_acc[4] = {}, pred[4] = {};
@@ -460,30 +472,30 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
     }
 }
 
-template <class In, int HV, int DV>
+template <class In, int HV, int DV, int Stages = ST>
 __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ hist,
                                                                      const In* __restrict__ qkv,
                                                                      const float* __restrict__ conv_w,
                                                                      const QkChunk* __restrict__ qk,
                                                                      const Control* __restrict__ ctl,
-                                                                     half* __restrict__ y, int T) {
+                                                                     half* __restrict__ y, int T, int segStart = 0) {
     constexpr int NC = DV / 8;   // consumer warps
     extern __shared__ __align__(16) unsigned char backing[];
-    auto& sm = *reinterpret_cast<ChunkShared<In, DV>*>(backing);
+    auto& sm = *reinterpret_cast<ChunkShared<In, DV, Stages>*>(backing);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = blockIdx.x / (S / DV), vstart = (blockIdx.x % (S / DV)) * DV;
     const int chunks = (T + CK - 1) / CK;
     if (threadIdx.x == 0) {
 #pragma unroll
-        for (int i = 0; i < ST; ++i) {
+        for (int i = 0; i < Stages; ++i) {
             mbar_init(&sm.full[i], 32);   // the producer's cp.async arrivals
             mbar_init(&sm.empty[i], NC);
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
-    if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
-    else consume<In, HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
+    if (warp == NC) produce<In, HV, DV, Stages>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane, segStart);
+    else consume<In, HV, DV, Stages>(sm, state, hist, qkv, conv_w, y, head, vstart, chunks, T, warp, lane, segStart);
 }
 
 template <class In, int HV, int MaxDV>
@@ -543,7 +555,7 @@ __global__ void __launch_bounds__(7 * 32, 1) gdn_chunk_kernel_3way(float* __rest
     }
     __syncthreads();
     if (warp == MaxNC) produce_var<In, HV, MaxDV>(sm, qkv, qk, ctl, head, vstart, dv, chunks, T, lane);
-    else if (warp < nc) consume<In, HV, MaxDV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
+    else if (warp < nc) consume<In, HV, MaxDV>(sm, state, hist, qkv, conv_w, y, head, vstart, chunks, T, warp, lane);
 }
 
 constexpr int valueHeads = 32;
@@ -589,17 +601,19 @@ __global__ __launch_bounds__(256, 6)
 void NormalizeAndGateQuantFp8(const half *__restrict__ core, const half *__restrict__ z,
                               const float *__restrict__ weight, float eps,
                               uint8_t *__restrict__ quantOut, float *__restrict__ scalesOut,
-                              int tokens, bool tiledOutput) {
-    const int tok = blockIdx.x;
+                              int tokens, bool tiledOutput, int segStart = 0) {
+    const int localTok = blockIdx.x;
+    const int tok = segStart + localTok;
     const int lane = threadIdx.x & 31;
     const int col4 = lane << 2;
     const float4 w4 = *reinterpret_cast<const float4 *>(weight + col4);
     for (int head = threadIdx.x >> 5; head < valueHeads; head += blockDim.x >> 5) {
-        const size_t base = (size_t(tok) * valueHeads + head) * headSize;
+        const size_t cBase = (size_t(localTok) * valueHeads + head) * headSize;
+        const size_t zBase = (size_t(tok) * valueHeads + head) * headSize;
         const int outputHead = tiledOutput ? (head % (valueHeads / HK)) * HK + head / (valueHeads / HK) : head;
         const size_t outputBase = (size_t(tok) * valueHeads + outputHead) * headSize;
-        const uint2 cRaw = __ldcs(reinterpret_cast<const uint2 *>(core + base + col4));
-        const uint2 zRaw = __ldcs(reinterpret_cast<const uint2 *>(z + base + col4));
+        const uint2 cRaw = __ldcs(reinterpret_cast<const uint2 *>(core + cBase + col4));
+        const uint2 zRaw = __ldcs(reinterpret_cast<const uint2 *>(z + zBase + col4));
         const float2 c01 = __half22float2(*reinterpret_cast<const half2 *>(&cRaw.x));
         const float2 c23 = __half22float2(*reinterpret_cast<const half2 *>(&cRaw.y));
         const float2 z01 = __half22float2(*reinterpret_cast<const half2 *>(&zRaw.x));
@@ -699,20 +713,14 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
                                  int(sizeof(ChunkShared<half, 64>))) == cudaSuccess &&
             cudaFuncSetAttribute(gdn_chunk_kernel_3way<half, valueHeads>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  int(sizeof(ChunkShared<half, 48>))) == cudaSuccess;
+        cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, 32, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             int(sizeof(ChunkShared<half, 32, 8>)));
         if (!ok) {
             cudaGetLastError();
             return false;
         }
         configured[id].store(true, std::memory_order_release);
     }
-    const size_t chunks = (rows + CK - 1) / CK;
-    const size_t packetBytes = chunks * (HK * sizeof(QkChunk) + valueHeads * sizeof(Control));
-    struct Workspace {
-        void *data = nullptr;
-        ~Workspace() { if (data) FastllmCudaFree(data); }
-    } scratch;
-    if (FastllmCudaTryMalloc(&scratch.data, packetBytes + rows * hidden * sizeof(half)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
-        return false;
     if (empty) {
         history.dataType = FLOAT32; history.UpdateUnitSize(); history.Resize({1, channels, 4});
         history.dataDevice = CUDA; history.dataDeviceIds = devices; history.Allocate(false);
@@ -745,10 +753,167 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
     const auto *convWeights = static_cast<const float *>(conv.cudaData);
     auto *convState = static_cast<float *>(history.cudaData);
     const float *previous = empty ? nullptr : convState;
+    auto stream = cudaStreamPerThread;
+
+    // On >=160-SM SM120 GPUs (e.g. RTX 5090, 170 SMs), gdn_chunk uses 128 CTAs with 91 KB SMEM (ST=8),
+    // leaving 42 idle SMs. Segmenting long prefills (tokens >= 4096) with double-buffered L2-resident
+    // scratch overlaps gdn_prepare(s+1) and NormalizeAndGateQuantFp8(s) on the idle SMs behind gdn_chunk(s)
+    // with 100% bit-identical state and output semantics.
+    const bool useOverlappedSeg = (mode == 32 && sms >= 160 && fuseOutProj && tokens >= 4096);
+    if (useOverlappedSeg) {
+        struct OverlapCtx {
+            std::atomic<bool> ready{false};
+            cudaStream_t chunkStream = nullptr;
+            cudaStream_t prepStream = nullptr;
+            cudaStream_t normStream = nullptr;
+            cudaEvent_t evStart = nullptr;
+            cudaEvent_t evPrep[2] = {nullptr, nullptr};
+            cudaEvent_t evChunk[2] = {nullptr, nullptr};
+            cudaEvent_t evCoreDone[3] = {nullptr, nullptr, nullptr};
+            cudaEvent_t evNorm[3] = {nullptr, nullptr, nullptr};
+            cudaEvent_t evHist = nullptr;
+        };
+        static OverlapCtx ctxPool[64];
+        OverlapCtx &ctx = ctxPool[id];
+        if (!ctx.ready.load(std::memory_order_acquire)) {
+            int lowP = 0, highP = 0;
+            cudaDeviceGetStreamPriorityRange(&lowP, &highP);
+            bool ok = cudaStreamCreateWithPriority(&ctx.chunkStream, cudaStreamNonBlocking, highP) == cudaSuccess &&
+                      cudaStreamCreateWithPriority(&ctx.prepStream, cudaStreamNonBlocking, lowP) == cudaSuccess &&
+                      cudaStreamCreateWithPriority(&ctx.normStream, cudaStreamNonBlocking, lowP) == cudaSuccess &&
+                      cudaEventCreateWithFlags(&ctx.evStart, cudaEventDisableTiming) == cudaSuccess &&
+                      cudaEventCreateWithFlags(&ctx.evHist, cudaEventDisableTiming) == cudaSuccess;
+            for (int i = 0; i < 2 && ok; ++i) {
+                ok = cudaEventCreateWithFlags(&ctx.evPrep[i], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&ctx.evChunk[i], cudaEventDisableTiming) == cudaSuccess;
+            }
+            for (int i = 0; i < 3 && ok; ++i) {
+                ok = cudaEventCreateWithFlags(&ctx.evCoreDone[i], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&ctx.evNorm[i], cudaEventDisableTiming) == cudaSuccess;
+            }
+            if (ok) ctx.ready.store(true, std::memory_order_release);
+            else cudaGetLastError();
+        }
+        if (ctx.ready.load(std::memory_order_acquire)) {
+            std::vector<int> segs;
+            if (tokens == 8192) {
+                // Monotonically decreasing segments: prep(s+1) on 42 idle SMs always finishes before chunk(s),
+                // and final 512-token norm epilogue takes only ~6 us.
+                segs = {2816, 2560, 2304, 512};
+            } else {
+                const int tail = std::min(512, (tokens / 4));
+                const int rem = tokens - tail;
+                const int alignedRem = rem - (rem % CK);
+                const int nMain = std::max(1, (alignedRem + 2560 - 1) / 2560);
+                int left = alignedRem;
+                for (int i = 0; i < nMain; ++i) {
+                    int base = ((left / (nMain - i)) + CK - 1) / CK * CK;
+                    base = std::min(base, left);
+                    if (base > 0) { segs.push_back(base); left -= base; }
+                }
+                const int finalSeg = tokens - (alignedRem - left);
+                if (finalSeg > 0) segs.push_back(finalSeg);
+            }
+            int maxSeg = 0;
+            for (int st : segs) maxSeg = std::max(maxSeg, st);
+            const size_t segChunksMax = (size_t(maxSeg) + CK - 1) / CK;
+            const size_t segPacketBytes = segChunksMax * (HK * sizeof(QkChunk) + valueHeads * sizeof(Control));
+            const size_t pktStride = (segPacketBytes + 255u) & ~size_t(255u);
+            const size_t coreStride = (size_t(maxSeg) * hidden * sizeof(half) + 255u) & ~size_t(255u);
+            // 2-slot qk/control buffers + 3-slot core buffers so chunk(s) never stalls waiting for norm(s-2).
+            struct SegWorkspace {
+                void *data = nullptr;
+                ~SegWorkspace() { if (data) FastllmCudaFree(data); }
+            } segScratch;
+            if (FastllmCudaTryMalloc(&segScratch.data, 2 * pktStride + 3 * coreStride) == FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+                auto getPkt = [&](int b, QkChunk *&qk, Control *&ctl) {
+                    auto *base = static_cast<char *>(segScratch.data) + size_t(b) * pktStride;
+                    qk = reinterpret_cast<QkChunk *>(base);
+                    ctl = reinterpret_cast<Control *>(qk + HK * segChunksMax);
+                };
+                auto getCore = [&](int c) -> half * {
+                    auto *base = static_cast<char *>(segScratch.data) + 2 * pktStride + size_t(c) * coreStride;
+                    return reinterpret_cast<half *>(base);
+                };
+
+                QkChunk *qk0 = nullptr; Control *ctl0 = nullptr;
+                getPkt(0, qk0, ctl0);
+                gdn_prepare_kernel<half, valueHeads><<<HK * ((segs[0] + CK - 1) / CK), NTH, 0, stream>>>(
+                    previous, input, convWeights, static_cast<const half *>(decay.cudaData),
+                    static_cast<const half *>(beta.cudaData), 1e-6f * headSize, segs[0], qk0, ctl0, 0);
+                cudaEventRecord(ctx.evStart, stream);
+                cudaStreamWaitEvent(ctx.chunkStream, ctx.evStart, 0);
+                cudaStreamWaitEvent(ctx.prepStream, ctx.evStart, 0);
+                cudaStreamWaitEvent(ctx.normStream, ctx.evStart, 0);
+
+                const int nSeg = static_cast<int>(segs.size());
+                int curStart = 0;
+                for (int sIdx = 0; sIdx < nSeg; ++sIdx) {
+                    const int b = sIdx & 1;
+                    const int cb = sIdx % 3;
+                    QkChunk *qk = nullptr; Control *ctl = nullptr;
+                    getPkt(b, qk, ctl);
+                    half *core = getCore(cb);
+                    const int sStart = curStart;
+                    const int sT = segs[sIdx];
+                    curStart += sT;
+                    if (sIdx > 0) cudaStreamWaitEvent(ctx.chunkStream, ctx.evPrep[b], 0);
+                    if (sIdx >= 3) cudaStreamWaitEvent(ctx.chunkStream, ctx.evNorm[cb], 0);
+                    gdn_chunk_kernel<half, valueHeads, 32, 8><<<valueHeads * 4, 5 * 32, sizeof(ChunkShared<half, 32, 8>), ctx.chunkStream>>>(
+                        static_cast<float *>(state.cudaData), previous, input, convWeights, qk, ctl, core, sT, sStart);
+                    cudaEventRecord(ctx.evChunk[b], ctx.chunkStream);
+                    cudaEventRecord(ctx.evCoreDone[cb], ctx.chunkStream);
+
+                    if (sIdx + 1 < nSeg) {
+                        const int nb = (sIdx + 1) & 1;
+                        if (sIdx >= 1) cudaStreamWaitEvent(ctx.prepStream, ctx.evChunk[nb], 0);
+                        QkChunk *nqk = nullptr; Control *nctl = nullptr;
+                        getPkt(nb, nqk, nctl);
+                        const int nsT = segs[sIdx + 1];
+                        gdn_prepare_kernel<half, valueHeads><<<HK * ((nsT + CK - 1) / CK), NTH, 0, ctx.prepStream>>>(
+                            previous, input, convWeights, static_cast<const half *>(decay.cudaData),
+                            static_cast<const half *>(beta.cudaData), 1e-6f * headSize, nsT, nqk, nctl, curStart);
+                        cudaEventRecord(ctx.evPrep[nb], ctx.prepStream);
+                    }
+                    cudaStreamWaitEvent(ctx.normStream, ctx.evCoreDone[cb], 0);
+                    if (sIdx == 0) {
+                        SaveConvHistory<<<(channels + 255) / 256, 256, 0, ctx.normStream>>>(input, convState, tokens);
+                        cudaEventRecord(ctx.evHist, ctx.normStream);
+                    }
+                    NormalizeAndGateQuantFp8<<<sT, 8 * 32, 0, ctx.normStream>>>(
+                        core, static_cast<const half *>(z.cudaData), static_cast<const float *>(norm.cudaData), eps,
+                        static_cast<uint8_t *>(quantPtr), scalesPtr, tokens, tiledOutput, sStart);
+                    cudaEventRecord(ctx.evNorm[cb], ctx.normStream);
+                }
+                cudaStreamWaitEvent(stream, ctx.evNorm[(nSeg - 1) % 3], 0);
+                if (nSeg >= 2) cudaStreamWaitEvent(stream, ctx.evNorm[(nSeg - 2) % 3], 0);
+                if (nSeg >= 3) cudaStreamWaitEvent(stream, ctx.evNorm[(nSeg - 3) % 3], 0);
+                cudaStreamWaitEvent(stream, ctx.evHist, 0);
+                AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill overlapped quant failed.");
+                if (FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+                        quantPtr, scalesPtr, *fusedOutProjWeight, *fusedOutProjOut, tokens, hidden, outFeatures)) {
+                    *fusedOutProjDone = true;
+                    return true;
+                }
+                // Rare fallback if CUTLASS weight cache declined: materialize gated FP16 via standard path below.
+                output.dataType = FLOAT16; output.UpdateUnitSize(); output.Resize({1, tokens, hidden});
+                output.dataDevice = CUDA; output.dataDeviceIds = devices; output.Allocate(false);
+                fuseOutProj = false;
+            }
+        }
+    }
+
+    const size_t chunks = (rows + CK - 1) / CK;
+    const size_t packetBytes = chunks * (HK * sizeof(QkChunk) + valueHeads * sizeof(Control));
+    struct Workspace {
+        void *data = nullptr;
+        ~Workspace() { if (data) FastllmCudaFree(data); }
+    } scratch;
+    if (FastllmCudaTryMalloc(&scratch.data, packetBytes + rows * hidden * sizeof(half)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+        return false;
     auto *qk = static_cast<QkChunk *>(scratch.data);
     auto *control = reinterpret_cast<Control *>(qk + HK * chunks);
     auto *core = reinterpret_cast<half *>(static_cast<char *>(scratch.data) + packetBytes);
-    auto stream = cudaStreamPerThread;
     gdn_prepare_kernel<half, valueHeads><<<HK * chunks, NTH, 0, stream>>>(
         previous, input, convWeights, static_cast<const half *>(decay.cudaData), static_cast<const half *>(beta.cudaData),
         1e-6f * headSize, tokens, qk, control);

@@ -623,6 +623,177 @@ void HcUpMixTmaFp32AccKernel(
     }
 }
 
+struct TmaUpOptSmem {
+    alignas(128) half A[2][64][64];
+    alignas(128) uint8_t B[2][HC][32][64];
+    alignas(8) uint64_t full[2], empty[2], epiBar;
+};
+
+template<bool FloatOutput = false>
+__global__ __launch_bounds__(160, 3)
+void HcUpMixTmaFp8OptKernel(
+    const __grid_constant__ CUtensorMap mapL,
+    const __grid_constant__ CUtensorMap mapW,
+    const __grid_constant__ CUtensorMap mapN,
+    void *__restrict__ mixedOut, int T, const __grid_constant__ HcBlockScales scales,
+    half *__restrict__ mixedHalfOut = nullptr)
+{
+    constexpr int BM = 64, BD = 32, BK = 64, AM = 4, KT = 4, ST = 2, CW = 4;
+    extern __shared__ __align__(128) unsigned char rawSmem[];
+    auto &sm = *reinterpret_cast<TmaUpOptSmem *>(rawSmem);
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int t0 = blockIdx.y * BM, d0 = blockIdx.x * BD;
+
+    if (tid == 0) {
+#pragma unroll
+        for (int s = 0; s < ST; ++s) { mbar_init(&sm.full[s], 1); mbar_init(&sm.empty[s], CW); }
+        mbar_init(&sm.epiBar, 1);
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+
+    if (warp == CW) {
+        if (lane == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+            cudaGridDependencySynchronize();
+            asm volatile("fence.proxy.async.global;" ::: "memory");
+#endif
+            constexpr int txBytes = BM * BK * 2 + HC * BD * BK;
+            for (int kt = 0; kt < KT; ++kt) {
+                const int st = kt % ST;
+                if (kt >= ST) mbar_wait(&sm.empty[st], ((kt / ST) - 1) & 1);
+                mbar_expect(&sm.full[st], txBytes);
+                tma_2d(sm.A[st], &mapL, kt * BK, t0, &sm.full[st]);
+#pragma unroll
+                for (int s = 0; s < HC; ++s)
+                    tma_2d(sm.B[st][s], &mapW, kt * BK, s * N + d0, &sm.full[st]);
+            }
+            mbar_wait(&sm.empty[0], 1);
+            mbar_expect(&sm.epiBar, HC * BM * BD * 2);
+            tma_2d(sm.A[0], &mapN, 0 * N + d0, t0, &sm.epiBar);
+            tma_2d(&sm.A[0][0][0] + BM * BD, &mapN, 1 * N + d0, t0, &sm.epiBar);
+            tma_2d(sm.B[0], &mapN, 2 * N + d0, t0, &sm.epiBar);
+            tma_2d(reinterpret_cast<half *>(sm.B[0]) + BM * BD, &mapN, 3 * N + d0, t0, &sm.epiBar);
+        }
+        return;
+    }
+
+    const int wd = warp;
+    float acc[AM][HC][4]{};
+
+#pragma unroll 1
+    for (int kt = 0; kt < KT; ++kt) {
+        const int st = kt % ST;
+        mbar_wait(&sm.full[st], (kt / ST) & 1);
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            uint32_t aF[AM][4];
+#pragma unroll
+            for (int m = 0; m < AM; ++m) {
+                const int row = m * 16 + (lane & 15);
+                const int ch = (kk / 8 + (lane >> 4)) ^ ((row / (64 / BK)) & (BK / 8 - 1));
+                ldsm4(aF[m], sm.A[st][row] + ch * 8);
+            }
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                const int col = wd * 8 + (lane >> 2);
+                const int chunk = (kk / 16) ^ ((col / (128 / BK)) & (BK / 16 - 1));
+                const uint8_t *w = sm.B[st][s][col] + chunk * 16 + (lane & 3) * 2;
+                const uint32_t b0 = HcHalf2Bits(E4m3Pair(*reinterpret_cast<const uint16_t *>(w)));
+                const uint32_t b1 = HcHalf2Bits(E4m3Pair(*reinterpret_cast<const uint16_t *>(w + 8)));
+#pragma unroll
+                for (int m = 0; m < AM; ++m) mma_f32(acc[m][s], aF[m], b0, b1);
+            }
+        }
+        if ((kt + 1) % 2 == 0) {
+            const int blk = kt / 2;
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                const float f = scales.v[((s * N + d0) / 128) * 2 + blk];
+#pragma unroll
+                for (int m = 0; m < AM; ++m)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) acc[m][s][e] *= f;
+            }
+        }
+        __syncwarp();
+        if (lane == 0) mbar_arrive(&sm.empty[st]);
+    }
+
+    mbar_wait(&sm.epiBar, 0);
+    asm volatile("bar.sync 1, 128;\n" ::: "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    const half *nPtr[HC] = {
+        &sm.A[0][0][0], &sm.A[0][0][0] + BM * BD,
+        reinterpret_cast<const half *>(sm.B[0]), reinterpret_cast<const half *>(sm.B[0]) + BM * BD
+    };
+
+    const int g = lane >> 2, t = lane & 3;
+    const int ld = wd * 8 + t * 2;
+    const int ch8 = ld >> 3, off8 = ld & 7;
+#pragma unroll
+    for (int m = 0; m < AM; ++m) {
+        const int lr0 = m * 16 + g, lr1 = lr0 + 8;
+        const int idx0 = swz64B(lr0, ch8) + off8;
+        const int idx1 = swz64B(lr1, ch8) + off8;
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            const float2 xf0 = __half22float2(*reinterpret_cast<const half2 *>(nPtr[s] + idx0));
+            const float2 xf1 = __half22float2(*reinterpret_cast<const half2 *>(nPtr[s] + idx1));
+            s0 = fmaf(xf0.x, sigmoid_tanh(acc[m][s][0]), s0);
+            s1 = fmaf(xf0.y, sigmoid_tanh(acc[m][s][1]), s1);
+            s2 = fmaf(xf1.x, sigmoid_tanh(acc[m][s][2]), s2);
+            s3 = fmaf(xf1.y, sigmoid_tanh(acc[m][s][3]), s3);
+        }
+        if constexpr (FloatOutput) {
+            float *fSmem = reinterpret_cast<float *>(sm.A[1]);
+            *reinterpret_cast<float2 *>(fSmem + lr0 * BD + ld) = {s0 * 0.25f, s1 * 0.25f};
+            *reinterpret_cast<float2 *>(fSmem + lr1 * BD + ld) = {s2 * 0.25f, s3 * 0.25f};
+        } else {
+            half *outSmem = &sm.A[1][0][0];
+            *reinterpret_cast<half2 *>(outSmem + lr0 * BD + ld) = __floats2half2_rn(s0 * 0.25f, s1 * 0.25f);
+            *reinterpret_cast<half2 *>(outSmem + lr1 * BD + ld) = __floats2half2_rn(s2 * 0.25f, s3 * 0.25f);
+        }
+    }
+    asm volatile("bar.sync 1, 128;\n" ::: "memory");
+    if constexpr (FloatOutput) {
+        const float *fSmem = reinterpret_cast<const float *>(sm.A[1]);
+        for (int id = tid; id < BM * 4; id += 128) {
+            const int row = id >> 2, ch = id & 3;
+            if (t0 + row < T) {
+                const float *src = fSmem + row * BD;
+                const float4 f0 = reinterpret_cast<const float4 *>(src)[ch * 2 + 0];
+                const float4 f1 = reinterpret_cast<const float4 *>(src)[ch * 2 + 1];
+                float4 *dstF = reinterpret_cast<float4 *>(static_cast<float *>(mixedOut) + size_t(t0 + row) * N + d0);
+                if (mixedHalfOut) {
+                    st_cs_f4(dstF + ch * 2 + 0, f0);
+                    st_cs_f4(dstF + ch * 2 + 1, f1);
+                    const half2 h0 = __floats2half2_rn(f0.x, f0.y), h1 = __floats2half2_rn(f0.z, f0.w);
+                    const half2 h2 = __floats2half2_rn(f1.x, f1.y), h3 = __floats2half2_rn(f1.z, f1.w);
+                    const uint4 u{HcHalf2Bits(h0), HcHalf2Bits(h1), HcHalf2Bits(h2), HcHalf2Bits(h3)};
+                    st_wb_u4(reinterpret_cast<uint4 *>(mixedHalfOut + size_t(t0 + row) * N + d0) + ch, u);
+                } else {
+                    dstF[ch * 2 + 0] = f0;
+                    dstF[ch * 2 + 1] = f1;
+                }
+            }
+        }
+    } else {
+        const half *outSmem = &sm.A[1][0][0];
+        for (int id = tid; id < BM * 4; id += 128) {
+            const int row = id >> 2, ch = id & 3;
+            if (t0 + row < T) {
+                reinterpret_cast<uint4 *>(static_cast<half *>(mixedOut) + size_t(t0 + row) * N + d0)[ch] =
+                    reinterpret_cast<const uint4 *>(outSmem + row * BD)[ch];
+            }
+        }
+    }
+}
+
 #include "qwen4-hc-prefill-fp8.cuh"
 
 struct DownLtPlan {
@@ -635,9 +806,12 @@ struct DownLtPlan {
 struct DeviceHcState {
     cublasLtHandle_t lt = nullptr;
     bool smemConfigured[3] = {};
+    bool optSmemConfigured[3] = {};
     std::map<int, DownLtPlan> plans;
     std::map<std::pair<const void *, int>, CUtensorMap> mapWCache;
+    std::map<const void *, CUtensorMap> mapWOptCache;
     std::map<const void *, CUtensorMap> downBCache;
+    std::map<const void *, CUtensorMap> downB128Cache;
 };
 
 std::mutex gHcStateMutex;
@@ -837,23 +1011,42 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
     if (hasBlock && (!aligned16(block->cudaData) || !aligned16(residualOut.cudaData))) return false;
     if (computeInject && !aligned16(injectWeight->cudaData)) return false;
 
+    const bool useFp8Opt = fp8 && needsTma && !FastllmCudaGraphIsCapturingFast();
     if (needsTma) {
         std::lock_guard<std::mutex> lock(gHcStateMutex);
         auto &st = gHcStates[device];
-        const int kernelKind = fp8 + floatOutput;
-        if (!st.smemConfigured[kernelKind]) {
-            if (FastllmCudaGraphIsCapturingFast()) return false;
-            auto configure = [](auto kernel) {
-                return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(TmaUpSmem));
-            };
-            const auto status = floatOutput ? configure(HcUpMixTmaFp32AccKernel<true, true>)
-                              : fp8 ? configure(HcUpMixTmaFp32AccKernel<true>)
-                                    : configure(HcUpMixTmaFp32AccKernel<false>);
-            if (status != cudaSuccess) {
-                cudaGetLastError();
-                return false;
+        if (useFp8Opt) {
+            if (!st.optSmemConfigured[0]) {
+                if (cudaFuncSetAttribute(HcFp8DownPartialWs<64, 128, 64, 1, 8, 5, 3, 2>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, kHcDownWsSmemBytes) != cudaSuccess) {
+                    cudaGetLastError(); return false;
+                }
+                st.optSmemConfigured[0] = true;
             }
-            st.smemConfigured[kernelKind] = true;
+            const int upIdx = floatOutput ? 2 : 1;
+            if (!st.optSmemConfigured[upIdx]) {
+                const auto status = floatOutput
+                    ? cudaFuncSetAttribute(HcUpMixTmaFp8OptKernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(TmaUpOptSmem))
+                    : cudaFuncSetAttribute(HcUpMixTmaFp8OptKernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(TmaUpOptSmem));
+                if (status != cudaSuccess) { cudaGetLastError(); return false; }
+                st.optSmemConfigured[upIdx] = true;
+            }
+        } else {
+            const int kernelKind = fp8 + floatOutput;
+            if (!st.smemConfigured[kernelKind]) {
+                if (FastllmCudaGraphIsCapturingFast()) return false;
+                auto configure = [](auto kernel) {
+                    return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(TmaUpSmem));
+                };
+                const auto status = floatOutput ? configure(HcUpMixTmaFp32AccKernel<true, true>)
+                                  : fp8 ? configure(HcUpMixTmaFp32AccKernel<true>)
+                                        : configure(HcUpMixTmaFp32AccKernel<false>);
+                if (status != cudaSuccess) {
+                    cudaGetLastError();
+                    return false;
+                }
+                st.smemConfigured[kernelKind] = true;
+            }
         }
     }
 
@@ -890,17 +1083,34 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
         : nullptr;
 
     cudaStream_t stream = cudaStreamPerThread;
-    CUtensorMap mapW{}, downB{};
+    CUtensorMap mapW{}, mapWOpt{}, downB{}, downB128{};
     if (needsTma) {
         std::lock_guard<std::mutex> lock(gHcStateMutex);
         auto &st = gHcStates[device];
-        const auto wKey = std::make_pair(upWeight.cudaData, fp8 ? 1 : 0);
-        auto it = st.mapWCache.find(wKey);
-        if (it != st.mapWCache.end()) {
-            mapW = it->second;
+        if (useFp8Opt) {
+            auto oit = st.mapWOptCache.find(upWeight.cudaData);
+            if (oit != st.mapWOptCache.end()) {
+                mapWOpt = oit->second;
+            } else {
+                if (!EncodeHcTma(mapWOpt, upWeight.cudaData, LR, D, 64, 32, true, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
+                st.mapWOptCache.emplace(upWeight.cudaData, mapWOpt);
+            }
+            auto d128 = st.downB128Cache.find(downWeight.cudaData);
+            if (d128 != st.downB128Cache.end()) {
+                downB128 = d128->second;
+            } else {
+                if (!EncodeHcTma(downB128, downWeight.cudaData, D, LR, 64, 128, true, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
+                st.downB128Cache.emplace(downWeight.cudaData, downB128);
+            }
         } else {
-            if (!EncodeHcTma(mapW, upWeight.cudaData, LR, D, 32, 32, fp8, fp8 ? CU_TENSOR_MAP_SWIZZLE_NONE : CU_TENSOR_MAP_SWIZZLE_64B)) return false;
-            st.mapWCache.emplace(wKey, mapW);
+            const auto wKey = std::make_pair(upWeight.cudaData, fp8 ? 1 : 0);
+            auto it = st.mapWCache.find(wKey);
+            if (it != st.mapWCache.end()) {
+                mapW = it->second;
+            } else {
+                if (!EncodeHcTma(mapW, upWeight.cudaData, LR, D, 32, 32, fp8, fp8 ? CU_TENSOR_MAP_SWIZZLE_NONE : CU_TENSOR_MAP_SWIZZLE_64B)) return false;
+                st.mapWCache.emplace(wKey, mapW);
+            }
         }
         if (fp8) {
             auto dit = st.downBCache.find(downWeight.cudaData);
@@ -930,10 +1140,17 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
     TileMaps maps[2]{};
     for (int i = 0; needsTma && i < 1 + int(finalTile != regularTile); ++i) {
         const int count = i ? finalTile : regularTile;
-        if (!EncodeHcTma(maps[i].low, lowRank, LR, count, 32, 128) ||
-            !EncodeHcTma(maps[i].normalized, normH, D, count, 32, 128) ||
-            (fp8 && !EncodeHcTma(maps[i].downInput, normH, D, count, 64, 64, false, CU_TENSOR_MAP_SWIZZLE_128B)))
-            return false;
+        if (useFp8Opt) {
+            if (!EncodeHcTma(maps[i].low, lowRank, LR, count, 64, 64, false, CU_TENSOR_MAP_SWIZZLE_128B) ||
+                !EncodeHcTma(maps[i].normalized, normH, D, count, 32, 64, false, CU_TENSOR_MAP_SWIZZLE_64B) ||
+                !EncodeHcTma(maps[i].downInput, normH, D, count, 64, 64, false, CU_TENSOR_MAP_SWIZZLE_128B))
+                return false;
+        } else {
+            if (!EncodeHcTma(maps[i].low, lowRank, LR, count, 32, 128) ||
+                !EncodeHcTma(maps[i].normalized, normH, D, count, 32, 128) ||
+                (fp8 && !EncodeHcTma(maps[i].downInput, normH, D, count, 64, 64, false, CU_TENSOR_MAP_SWIZZLE_128B)))
+                return false;
+        }
     }
     for (int first = 0; first < rows; ) {
         const int cnt = rows - first == finalTile ? finalTile : regularTile;
@@ -1041,7 +1258,10 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
             first += cnt;
             continue;
         }
-        if (fp8) {
+        if (useFp8Opt && cnt >= 512) {
+            LaunchHcFp8DownWs5(tile.downInput, downB128, downScales,
+                static_cast<float *>(ltWs), lowRank, cnt, stream);
+        } else if (fp8) {
             auto launch = [&](auto partitions) {
                 LaunchHcFp8Down<decltype(partitions)::value>(tile.downInput, downB, downScales,
                     static_cast<float *>(ltWs), lowRank, cnt, stream);
@@ -1059,16 +1279,26 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
         if (!fp8) SiluDiv4HalfInplaceKernel<<<(count2 + 255) / 256, 256, 0, stream>>>(
             reinterpret_cast<half2 *>(lowRank), count2);
 
-        dim3 grid(N / 32, (cnt + 127) / 128);
-        if (floatOutput) LaunchHcPdl(HcUpMixTmaFp32AccKernel<true, true>, grid, dim3(288), sizeof(TmaUpSmem), stream, true,
-            tile.low, mapW, tile.normalized, static_cast<void *>(static_cast<float *>(mixedOut.cudaData) + size_t(first) * N),
-            cnt, upScales, mixedHalfPtr ? (mixedHalfPtr + size_t(first) * N) : nullptr);
-        else if (fp8) LaunchHcPdl(HcUpMixTmaFp32AccKernel<true, false>, grid, dim3(288), sizeof(TmaUpSmem), stream, true,
-            tile.low, mapW, tile.normalized, static_cast<void *>(mixedPtr + size_t(first) * N),
-            cnt, upScales, static_cast<half *>(nullptr));
-        else LaunchHcPdl(HcUpMixTmaFp32AccKernel<false, false>, grid, dim3(288), sizeof(TmaUpSmem), stream, true,
-            tile.low, mapW, tile.normalized, static_cast<void *>(mixedPtr + size_t(first) * N),
-            cnt, NoHcScales{}, static_cast<half *>(nullptr));
+        if (useFp8Opt) {
+            dim3 grid(N / 32, (cnt + 63) / 64);
+            if (floatOutput) LaunchHcPdl(HcUpMixTmaFp8OptKernel<true>, grid, dim3(160), sizeof(TmaUpOptSmem), stream, true,
+                tile.low, mapWOpt, tile.normalized, static_cast<void *>(static_cast<float *>(mixedOut.cudaData) + size_t(first) * N),
+                cnt, upScales, mixedHalfPtr ? (mixedHalfPtr + size_t(first) * N) : nullptr);
+            else LaunchHcPdl(HcUpMixTmaFp8OptKernel<false>, grid, dim3(160), sizeof(TmaUpOptSmem), stream, true,
+                tile.low, mapWOpt, tile.normalized, static_cast<void *>(mixedPtr + size_t(first) * N),
+                cnt, upScales, static_cast<half *>(nullptr));
+        } else {
+            dim3 grid(N / 32, (cnt + 127) / 128);
+            if (floatOutput) LaunchHcPdl(HcUpMixTmaFp32AccKernel<true, true>, grid, dim3(288), sizeof(TmaUpSmem), stream, true,
+                tile.low, mapW, tile.normalized, static_cast<void *>(static_cast<float *>(mixedOut.cudaData) + size_t(first) * N),
+                cnt, upScales, mixedHalfPtr ? (mixedHalfPtr + size_t(first) * N) : nullptr);
+            else if (fp8) LaunchHcPdl(HcUpMixTmaFp32AccKernel<true, false>, grid, dim3(288), sizeof(TmaUpSmem), stream, true,
+                tile.low, mapW, tile.normalized, static_cast<void *>(mixedPtr + size_t(first) * N),
+                cnt, upScales, static_cast<half *>(nullptr));
+            else LaunchHcPdl(HcUpMixTmaFp32AccKernel<false, false>, grid, dim3(288), sizeof(TmaUpSmem), stream, true,
+                tile.low, mapW, tile.normalized, static_cast<void *>(mixedPtr + size_t(first) * N),
+                cnt, NoHcScales{}, static_cast<half *>(nullptr));
+        }
 
         first += cnt;
     }

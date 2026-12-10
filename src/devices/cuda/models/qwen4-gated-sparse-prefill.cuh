@@ -652,6 +652,16 @@ __device__ __forceinline__ void LdMatrixX4Trans(unsigned r[4], const void *ptr) 
 #endif
 }
 
+__device__ __forceinline__ float FastExp2Approx(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return exp2f(x);
+#endif
+}
+
 __device__ __forceinline__ void MmaF32Full(float d[4], const unsigned a[4], unsigned b0, unsigned b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -681,7 +691,13 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
         Qwen4CacheAddress address, int gateHeadStride = 256, int gateHeadOffset = 0,
         uint8_t * __restrict__ quantOut = nullptr, float * __restrict__ scalesOut = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const int g = blockIdx.x;
+#if __CUDA_ARCH__ == 1200
+    constexpr bool warpPlan = !FP8 && FusedGate && QuantFp8;
+#else
+    constexpr bool warpPlan = false;
+#endif
+    // Longest-job-first scheduling on SM120 causal prefill avoids heavy tail waves.
+    const int g = warpPlan ? ((gridDim.x - 1) - blockIdx.x) : blockIdx.x;
     const int kvHead = blockIdx.y;
     const int pageCount = planCounts[g];
     if (pageCount < 0) return;
@@ -766,11 +782,6 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
 
     __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
-    constexpr bool warpPlan = !FP8 && FusedGate && QuantFp8;
-#else
-    constexpr bool warpPlan = false;
-#endif
     // Eight lanes resolve independent union pages before the next QK iteration.
     struct LanePage { uint32_t mask; uint64_t key, value; bool valid; };
     auto readPage = [&](int base) {
@@ -781,190 +792,357 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
         const bool valid = static_cast<unsigned>(tok) < static_cast<unsigned>(keyLen);
         return LanePage{mask, valid ? resolveOff(false,tok) : 0, valid ? resolveOff(true,tok) : 0, valid};
     };
-    LanePage current{};
-    if constexpr (warpPlan) current = readPage(0);
-    for (int pBase = 0; pBase < pageCount; pBase += 8) {
-        const uint32_t laneMask = current.mask;
-        const uint64_t laneKey = current.key, laneVal = current.value;
-        const unsigned validPages = warpPlan ? __ballot_sync(0xffffffffu, current.valid) : 0;
-        int tokIds[8];
-        auto lookupValue = [&](int s, bool &valid) -> uint64_t {
-            if constexpr (warpPlan) {
-                valid = (validPages & (1u << s)) != 0;
-                return __shfl_sync(0xffffffffu, laneVal, s) + kvCol;
+    if constexpr (warpPlan) {
+        const uint32_t warpBitMask = 0x03030303u << (warp * 2);
+        auto issueHalf = [&](bool isVal, int sStart, uint64_t laneOff, unsigned validPages) {
+            const half *basePtr = static_cast<const half *>(isVal ? value : key);
+#pragma unroll
+            for (int ds = 0; ds < 4; ++ds) {
+                const int s = sStart + ds;
+                const int r = s * 4 + kvRowOff;
+                const bool valid = (validPages & (1u << s)) != 0;
+                const uint64_t off = __shfl_sync(0xffffffffu, laneOff, s) + kvCol;
+                const half *ptr = valid ? (basePtr + off) : basePtr;
+                CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], ptr, valid);
+            }
+            CpAsyncCommitGroup();
+        };
+        LanePage current = readPage(0);
+        if (pageCount > 0) {
+            const unsigned v0 = __ballot_sync(0xffffffffu, current.valid);
+            issueHalf(false, 0, current.key, v0);
+            issueHalf(false, 4, current.key, v0);
+        }
+        for (int pBase = 0; pBase < pageCount; pBase += 8) {
+            const uint32_t laneMask = current.mask;
+            const uint64_t laneVal = current.value;
+            const unsigned validPages = __ballot_sync(0xffffffffu, current.valid);
+            const unsigned warpAct = __ballot_sync(0xffffffffu, (laneMask & warpBitMask) != 0u);
+            const bool hasLo = (warpAct & 0x0fu) != 0u;
+            const bool hasHi = (warpAct & 0xf0u) != 0u;
+
+            float qk[4][4];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                qk[nt][0] = 0.f; qk[nt][1] = 0.f; qk[nt][2] = 0.f; qk[nt][3] = 0.f;
+            }
+            CpAsyncWaitGroup<1>();
+            __syncthreads();
+            if (hasLo) {
+#pragma unroll 2
+                for (int d8 = 0; d8 < 32; d8 += 2) {
+                    unsigned qa[4], kb01[4];
+                    LdMatrixX4(qa, &shQ[qLdRow][((d8 + qLdCol8Off) ^ qSwMask) << 3]);
+                    LdMatrixX4(kb01, &shKV[kLdRow01][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
+                    MmaF32Full(qk[0], qa, kb01[0], kb01[1]);
+                    MmaF32Full(qk[1], qa, kb01[2], kb01[3]);
+                }
+            }
+            __syncthreads();
+            issueHalf(true, 0, laneVal, validPages);
+            CpAsyncWaitGroup<1>();
+            __syncthreads();
+            if (hasHi) {
+#pragma unroll 2
+                for (int d8 = 0; d8 < 32; d8 += 2) {
+                    unsigned qa[4], kb23[4];
+                    LdMatrixX4(qa, &shQ[qLdRow][((d8 + qLdCol8Off) ^ qSwMask) << 3]);
+                    LdMatrixX4(kb23, &shKV[kLdRow23][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
+                    MmaF32Full(qk[2], qa, kb23[0], kb23[1]);
+                    MmaF32Full(qk[3], qa, kb23[2], kb23[3]);
+                }
+            }
+            __syncthreads();
+            issueHalf(true, 4, laneVal, validPages);
+
+            const bool hasNext = (pBase + 8 < pageCount);
+            if (hasNext) current = readPage(pBase + 8);
+            const unsigned nextValid = hasNext ? __ballot_sync(0xffffffffu, current.valid) : 0u;
+
+            unsigned pa[2][4];
+            bool any0 = false, any1 = false;
+            if (hasLo || hasHi) {
+                float s0[8], s1[8];
+                float tm0 = -1.0e38f, tm1 = -1.0e38f;
+                uint32_t m0Bits = 0u, m1Bits = 0u;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int pIdx = nt * 2 + (t >> 1);
+                    const uint32_t pm = __shfl_sync(0xffffffffu, laneMask, pIdx);
+                    const int shift0 = (t & 1) * 16;
+                    const uint8_t mk0 = static_cast<uint8_t>((pm >> shift0) & 0xffu);
+                    const uint8_t mk1 = static_cast<uint8_t>((pm >> (shift0 + 8)) & 0xffu);
+                    const bool a00 = ((mk0 >> qBit0) & 1u) != 0u;
+                    const bool a01 = ((mk1 >> qBit0) & 1u) != 0u;
+                    const bool a10 = ((mk0 >> qBit1) & 1u) != 0u;
+                    const bool a11 = ((mk1 >> qBit1) & 1u) != 0u;
+                    m0Bits |= (uint32_t(a00) << (nt * 2)) | (uint32_t(a01) << (nt * 2 + 1));
+                    m1Bits |= (uint32_t(a10) << (nt * 2)) | (uint32_t(a11) << (nt * 2 + 1));
+                    s0[nt * 2 + 0] = a00 ? (qk[nt][0] * scaleLog2) : -1.0e38f;
+                    s0[nt * 2 + 1] = a01 ? (qk[nt][1] * scaleLog2) : -1.0e38f;
+                    s1[nt * 2 + 0] = a10 ? (qk[nt][2] * scaleLog2) : -1.0e38f;
+                    s1[nt * 2 + 1] = a11 ? (qk[nt][3] * scaleLog2) : -1.0e38f;
+                    tm0 = fmaxf(tm0, fmaxf(s0[nt * 2 + 0], s0[nt * 2 + 1]));
+                    tm1 = fmaxf(tm1, fmaxf(s1[nt * 2 + 0], s1[nt * 2 + 1]));
+                }
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 1));
+                tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 1));
+                tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 2));
+
+                any0 = (tm0 > -1.0e30f);
+                any1 = (tm1 > -1.0e30f);
+                const float nm0 = any0 ? fmaxf(rowMax0, tm0) : rowMax0;
+                const float nm1 = any1 ? fmaxf(rowMax1, tm1) : rowMax1;
+                const float al0 = (!any0) ? 1.0f : ((rowMax0 <= -1.0e30f) ? 0.0f : FastExp2Approx(rowMax0 - nm0));
+                const float al1 = (!any1) ? 1.0f : ((rowMax1 <= -1.0e30f) ? 0.0f : FastExp2Approx(rowMax1 - nm1));
+
+                float ts0 = 0.f, ts1 = 0.f;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const float p00 = (m0Bits & (1u << (nt * 2 + 0))) ? FastExp2Approx(s0[nt * 2 + 0] - nm0) : 0.f;
+                    const float p01 = (m0Bits & (1u << (nt * 2 + 1))) ? FastExp2Approx(s0[nt * 2 + 1] - nm0) : 0.f;
+                    const float p10 = (m1Bits & (1u << (nt * 2 + 0))) ? FastExp2Approx(s1[nt * 2 + 0] - nm1) : 0.f;
+                    const float p11 = (m1Bits & (1u << (nt * 2 + 1))) ? FastExp2Approx(s1[nt * 2 + 1] - nm1) : 0.f;
+                    ts0 += p00 + p01;
+                    ts1 += p10 + p11;
+                    const half2 h0 = __floats2half2_rn(p00, p01);
+                    const half2 h1 = __floats2half2_rn(p10, p11);
+                    pa[nt >> 1][(nt & 1) * 2 + 0] = *reinterpret_cast<const unsigned *>(&h0);
+                    pa[nt >> 1][(nt & 1) * 2 + 1] = *reinterpret_cast<const unsigned *>(&h1);
+                }
+                ts0 += __shfl_xor_sync(0xffffffffu, ts0, 1);
+                ts0 += __shfl_xor_sync(0xffffffffu, ts0, 2);
+                ts1 += __shfl_xor_sync(0xffffffffu, ts1, 1);
+                ts1 += __shfl_xor_sync(0xffffffffu, ts1, 2);
+                rowSum0 = rowSum0 * al0 + ts0;
+                rowSum1 = rowSum1 * al1 + ts1;
+                rowMax0 = nm0;
+                rowMax1 = nm1;
+                if (al0 != 1.0f) {
+#pragma unroll
+                    for (int j = 0; j < 32; ++j) { accO[j][0] *= al0; accO[j][1] *= al0; }
+                }
+                if (al1 != 1.0f) {
+#pragma unroll
+                    for (int j = 0; j < 32; ++j) { accO[j][2] *= al1; accO[j][3] *= al1; }
+                }
+            }
+
+            CpAsyncWaitGroup<1>();
+            __syncthreads();
+            if ((any0 || any1) && hasLo) {
+                const int vr = vLdRow;
+                unsigned vbCur[4];
+                LdMatrixX4Trans(vbCur, &shKV[vr][(vLdCol8Off ^ vSwMask) << 3]);
+#pragma unroll
+                for (int j = 0; j < 32; j += 2) {
+                    unsigned vbNext[4];
+                    if (j + 2 < 32) {
+                        LdMatrixX4Trans(vbNext, &shKV[vr][(((j + 2) + vLdCol8Off) ^ vSwMask) << 3]);
+                    }
+                    MmaF32Full(accO[j + 0], pa[0], vbCur[0], vbCur[1]);
+                    MmaF32Full(accO[j + 1], pa[0], vbCur[2], vbCur[3]);
+                    if (j + 2 < 32) {
+                        vbCur[0] = vbNext[0]; vbCur[1] = vbNext[1];
+                        vbCur[2] = vbNext[2]; vbCur[3] = vbNext[3];
+                    }
+                }
+            }
+            __syncthreads();
+            if (hasNext) {
+                issueHalf(false, 0, current.key, nextValid);
+                CpAsyncWaitGroup<1>();
             } else {
+                CpAsyncWaitGroup<0>();
+            }
+            __syncthreads();
+            if ((any0 || any1) && hasHi) {
+                const int vr = 16 + vLdRow;
+                unsigned vbCur[4];
+                LdMatrixX4Trans(vbCur, &shKV[vr][(vLdCol8Off ^ vSwMask) << 3]);
+#pragma unroll
+                for (int j = 0; j < 32; j += 2) {
+                    unsigned vbNext[4];
+                    if (j + 2 < 32) {
+                        LdMatrixX4Trans(vbNext, &shKV[vr][(((j + 2) + vLdCol8Off) ^ vSwMask) << 3]);
+                    }
+                    MmaF32Full(accO[j + 0], pa[1], vbCur[0], vbCur[1]);
+                    MmaF32Full(accO[j + 1], pa[1], vbCur[2], vbCur[3]);
+                    if (j + 2 < 32) {
+                        vbCur[0] = vbNext[0]; vbCur[1] = vbNext[1];
+                        vbCur[2] = vbNext[2]; vbCur[3] = vbNext[3];
+                    }
+                }
+            }
+            __syncthreads();
+            if (hasNext) {
+                issueHalf(false, 4, current.key, nextValid);
+            }
+        }
+    } else {
+        for (int pBase = 0; pBase < pageCount; pBase += 8) {
+            int tokIds[8];
+            auto lookupValue = [&](int s, bool &valid) -> uint64_t {
                 const int tok = tokIds[s];
                 valid = unsigned(tok) < unsigned(keyLen);
                 return valid ? resolveOff(true, tok) + kvCol : 0;
-            }
-        };
+            };
 #pragma unroll
-        for (int s = 0; s < 8; ++s) {
-            const int r = s * 4 + kvRowOff;
-            bool valid;
-            uint64_t kOff;
-            if constexpr (warpPlan) {
-                valid = (validPages & (1u << s)) != 0;
-                kOff = __shfl_sync(0xffffffffu, laneKey, s) + kvCol;
-            } else {
+            for (int s = 0; s < 8; ++s) {
+                const int r = s * 4 + kvRowOff;
                 const bool inPlan = pBase + s < pageCount;
                 const uint32_t mask = inPlan ? __ldg(gMasks + pBase + s) : 0;
                 const int page = inPlan ? __ldg(gPages + pBase + s) : -1;
                 const int tok = page < 0 || !(mask & (0xffu << (kvRowOff * 8))) ? -1 : page * 4 + kvRowOff;
                 tokIds[s] = tok;
-                valid = unsigned(tok) < unsigned(keyLen);
-                kOff = valid ? resolveOff(false, tok) + kvCol : 0;
-            }
-            if constexpr (FP8) {
-                const uint4 kVec = valid ? address.LoadVector8<true>(key, kOff) : make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4 *>(&shKV[r][SwizzleCol8(r, kvCol8) << 3]) = kVec;
-            } else {
-                const half *kPtr = valid ? (static_cast<const half *>(key) + kOff)
-                                         : static_cast<const half *>(key);
-                CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], kPtr, valid);
-            }
-        }
-        if constexpr (!FP8) {
-            CpAsyncCommitGroup();
-            CpAsyncWaitGroup<0>();
-        }
-        __syncthreads();
-
-        // Exact FP32 QK^T (16 x 32 across full D=256).
-        float qk[4][4];
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            qk[nt][0] = 0.f; qk[nt][1] = 0.f; qk[nt][2] = 0.f; qk[nt][3] = 0.f;
-        }
-#pragma unroll 2
-        for (int d8 = 0; d8 < 32; d8 += 2) {
-            unsigned qa[4], kb01[4], kb23[4];
-            LdMatrixX4(qa, &shQ[qLdRow][((d8 + qLdCol8Off) ^ qSwMask) << 3]);
-            LdMatrixX4(kb01, &shKV[kLdRow01][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
-            LdMatrixX4(kb23, &shKV[kLdRow23][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
-            MmaF32Full(qk[0], qa, kb01[0], kb01[1]);
-            MmaF32Full(qk[1], qa, kb01[2], kb01[3]);
-            MmaF32Full(qk[2], qa, kb23[0], kb23[1]);
-            MmaF32Full(qk[3], qa, kb23[2], kb23[3]);
-        }
-
-        // For FP16 KV, immediately launch V cp.async so DRAM fetch overlaps 100% with softmax + rescale.
-        if constexpr (!FP8) {
-            __syncthreads();
-#pragma unroll
-            for (int s = 0; s < 8; ++s) {
-                const int r = s * 4 + kvRowOff;
-                bool valid;
-                const uint64_t vOff = lookupValue(s, valid);
-                const half *vPtr = valid ? (static_cast<const half *>(value) + vOff)
-                                         : static_cast<const half *>(value);
-                CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], vPtr, valid);
-            }
-            CpAsyncCommitGroup();
-        }
-
-        if constexpr (warpPlan) current = readPage(pBase + 8);
-        // 100% In-register online softmax across 32 keys.
-        float s0[8], s1[8];
-        float tm0 = -1.0e38f, tm1 = -1.0e38f;
-        uint32_t m0Bits = 0u, m1Bits = 0u;
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int pIdx = nt * 2 + (t >> 1);
-            const uint32_t pm = warpPlan ? __shfl_sync(0xffffffffu, laneMask, pIdx)
-                    : (pBase + pIdx < pageCount ? __ldg(gMasks + pBase + pIdx) : 0u);
-            const int shift0 = (t & 1) * 16;
-            const uint8_t mk0 = static_cast<uint8_t>((pm >> shift0) & 0xffu);
-            const uint8_t mk1 = static_cast<uint8_t>((pm >> (shift0 + 8)) & 0xffu);
-            const bool a00 = ((mk0 >> qBit0) & 1u) != 0u;
-            const bool a01 = ((mk1 >> qBit0) & 1u) != 0u;
-            const bool a10 = ((mk0 >> qBit1) & 1u) != 0u;
-            const bool a11 = ((mk1 >> qBit1) & 1u) != 0u;
-            m0Bits |= (uint32_t(a00) << (nt * 2)) | (uint32_t(a01) << (nt * 2 + 1));
-            m1Bits |= (uint32_t(a10) << (nt * 2)) | (uint32_t(a11) << (nt * 2 + 1));
-            s0[nt * 2 + 0] = a00 ? (qk[nt][0] * scaleLog2) : -1.0e38f;
-            s0[nt * 2 + 1] = a01 ? (qk[nt][1] * scaleLog2) : -1.0e38f;
-            s1[nt * 2 + 0] = a10 ? (qk[nt][2] * scaleLog2) : -1.0e38f;
-            s1[nt * 2 + 1] = a11 ? (qk[nt][3] * scaleLog2) : -1.0e38f;
-            tm0 = fmaxf(tm0, fmaxf(s0[nt * 2 + 0], s0[nt * 2 + 1]));
-            tm1 = fmaxf(tm1, fmaxf(s1[nt * 2 + 0], s1[nt * 2 + 1]));
-        }
-        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 1));
-        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
-        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 1));
-        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 2));
-
-        const bool any0 = (tm0 > -1.0e30f);
-        const bool any1 = (tm1 > -1.0e30f);
-        const float nm0 = any0 ? fmaxf(rowMax0, tm0) : rowMax0;
-        const float nm1 = any1 ? fmaxf(rowMax1, tm1) : rowMax1;
-        const float al0 = (!any0) ? 1.0f : ((rowMax0 <= -1.0e30f) ? 0.0f : exp2f(rowMax0 - nm0));
-        const float al1 = (!any1) ? 1.0f : ((rowMax1 <= -1.0e30f) ? 0.0f : exp2f(rowMax1 - nm1));
-
-        unsigned pa[2][4];
-        float ts0 = 0.f, ts1 = 0.f;
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const float p00 = (m0Bits & (1u << (nt * 2 + 0))) ? exp2f(s0[nt * 2 + 0] - nm0) : 0.f;
-            const float p01 = (m0Bits & (1u << (nt * 2 + 1))) ? exp2f(s0[nt * 2 + 1] - nm0) : 0.f;
-            const float p10 = (m1Bits & (1u << (nt * 2 + 0))) ? exp2f(s1[nt * 2 + 0] - nm1) : 0.f;
-            const float p11 = (m1Bits & (1u << (nt * 2 + 1))) ? exp2f(s1[nt * 2 + 1] - nm1) : 0.f;
-            ts0 += p00 + p01;
-            ts1 += p10 + p11;
-            const half2 h0 = __floats2half2_rn(p00, p01);
-            const half2 h1 = __floats2half2_rn(p10, p11);
-            pa[nt >> 1][(nt & 1) * 2 + 0] = *reinterpret_cast<const unsigned *>(&h0);
-            pa[nt >> 1][(nt & 1) * 2 + 1] = *reinterpret_cast<const unsigned *>(&h1);
-        }
-        ts0 += __shfl_xor_sync(0xffffffffu, ts0, 1);
-        ts0 += __shfl_xor_sync(0xffffffffu, ts0, 2);
-        ts1 += __shfl_xor_sync(0xffffffffu, ts1, 1);
-        ts1 += __shfl_xor_sync(0xffffffffu, ts1, 2);
-        rowSum0 = rowSum0 * al0 + ts0;
-        rowSum1 = rowSum1 * al1 + ts1;
-        rowMax0 = nm0;
-        rowMax1 = nm1;
-
-        if (al0 != 1.0f) {
-#pragma unroll
-            for (int j = 0; j < 32; ++j) { accO[j][0] *= al0; accO[j][1] *= al0; }
-        }
-        if (al1 != 1.0f) {
-#pragma unroll
-            for (int j = 0; j < 32; ++j) { accO[j][2] *= al1; accO[j][3] *= al1; }
-        }
-
-        if constexpr (FP8) {
-            __syncthreads();
-#pragma unroll
-            for (int s = 0; s < 8; ++s) {
-                const int r = s * 4 + kvRowOff;
-                bool valid;
-                const uint64_t vOff = lookupValue(s, valid);
-                const uint4 vVec = valid ? address.LoadVector8<true>(value, vOff) : make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4 *>(&shKV[r][SwizzleCol8(r, kvCol8) << 3]) = vVec;
-            }
-            __syncthreads();
-        } else {
-            CpAsyncWaitGroup<0>();
-            __syncthreads();
-        }
-
-        // Exact FP32 PV MMA (2 passes x 16 ldmatrix.x4.trans = 64 MMAs).
-        if (any0 || any1) {
-#pragma unroll
-            for (int kp = 0; kp < 2; ++kp) {
-                const int vr = kp * 16 + vLdRow;
-#pragma unroll
-                for (int j = 0; j < 32; j += 2) {
-                    unsigned vb[4];
-                    LdMatrixX4Trans(vb, &shKV[vr][((j + vLdCol8Off) ^ vSwMask) << 3]);
-                    MmaF32Full(accO[j + 0], pa[kp], vb[0], vb[1]);
-                    MmaF32Full(accO[j + 1], pa[kp], vb[2], vb[3]);
+                const bool valid = unsigned(tok) < unsigned(keyLen);
+                const uint64_t kOff = valid ? resolveOff(false, tok) + kvCol : 0;
+                if constexpr (FP8) {
+                    const uint4 kVec = valid ? address.LoadVector8<true>(key, kOff) : make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4 *>(&shKV[r][SwizzleCol8(r, kvCol8) << 3]) = kVec;
+                } else {
+                    const half *kPtr = valid ? (static_cast<const half *>(key) + kOff)
+                                             : static_cast<const half *>(key);
+                    CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], kPtr, valid);
                 }
             }
+            if constexpr (!FP8) {
+                CpAsyncCommitGroup();
+                CpAsyncWaitGroup<0>();
+            }
+            __syncthreads();
+
+            float qk[4][4];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                qk[nt][0] = 0.f; qk[nt][1] = 0.f; qk[nt][2] = 0.f; qk[nt][3] = 0.f;
+            }
+#pragma unroll 2
+            for (int d8 = 0; d8 < 32; d8 += 2) {
+                unsigned qa[4], kb01[4], kb23[4];
+                LdMatrixX4(qa, &shQ[qLdRow][((d8 + qLdCol8Off) ^ qSwMask) << 3]);
+                LdMatrixX4(kb01, &shKV[kLdRow01][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
+                LdMatrixX4(kb23, &shKV[kLdRow23][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
+                MmaF32Full(qk[0], qa, kb01[0], kb01[1]);
+                MmaF32Full(qk[1], qa, kb01[2], kb01[3]);
+                MmaF32Full(qk[2], qa, kb23[0], kb23[1]);
+                MmaF32Full(qk[3], qa, kb23[2], kb23[3]);
+            }
+
+            if constexpr (!FP8) {
+                __syncthreads();
+#pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    const int r = s * 4 + kvRowOff;
+                    bool valid;
+                    const uint64_t vOff = lookupValue(s, valid);
+                    const half *vPtr = valid ? (static_cast<const half *>(value) + vOff)
+                                             : static_cast<const half *>(value);
+                    CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], vPtr, valid);
+                }
+                CpAsyncCommitGroup();
+            }
+
+            float s0[8], s1[8];
+            float tm0 = -1.0e38f, tm1 = -1.0e38f;
+            uint32_t m0Bits = 0u, m1Bits = 0u;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int pIdx = nt * 2 + (t >> 1);
+                const uint32_t pm = pBase + pIdx < pageCount ? __ldg(gMasks + pBase + pIdx) : 0u;
+                const int shift0 = (t & 1) * 16;
+                const uint8_t mk0 = static_cast<uint8_t>((pm >> shift0) & 0xffu);
+                const uint8_t mk1 = static_cast<uint8_t>((pm >> (shift0 + 8)) & 0xffu);
+                const bool a00 = ((mk0 >> qBit0) & 1u) != 0u;
+                const bool a01 = ((mk1 >> qBit0) & 1u) != 0u;
+                const bool a10 = ((mk0 >> qBit1) & 1u) != 0u;
+                const bool a11 = ((mk1 >> qBit1) & 1u) != 0u;
+                m0Bits |= (uint32_t(a00) << (nt * 2)) | (uint32_t(a01) << (nt * 2 + 1));
+                m1Bits |= (uint32_t(a10) << (nt * 2)) | (uint32_t(a11) << (nt * 2 + 1));
+                s0[nt * 2 + 0] = a00 ? (qk[nt][0] * scaleLog2) : -1.0e38f;
+                s0[nt * 2 + 1] = a01 ? (qk[nt][1] * scaleLog2) : -1.0e38f;
+                s1[nt * 2 + 0] = a10 ? (qk[nt][2] * scaleLog2) : -1.0e38f;
+                s1[nt * 2 + 1] = a11 ? (qk[nt][3] * scaleLog2) : -1.0e38f;
+                tm0 = fmaxf(tm0, fmaxf(s0[nt * 2 + 0], s0[nt * 2 + 1]));
+                tm1 = fmaxf(tm1, fmaxf(s1[nt * 2 + 0], s1[nt * 2 + 1]));
+            }
+            tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 1));
+            tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
+            tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 1));
+            tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 2));
+
+            const bool any0 = (tm0 > -1.0e30f);
+            const bool any1 = (tm1 > -1.0e30f);
+            const float nm0 = any0 ? fmaxf(rowMax0, tm0) : rowMax0;
+            const float nm1 = any1 ? fmaxf(rowMax1, tm1) : rowMax1;
+            const float al0 = (!any0) ? 1.0f : ((rowMax0 <= -1.0e30f) ? 0.0f : FastExp2Approx(rowMax0 - nm0));
+            const float al1 = (!any1) ? 1.0f : ((rowMax1 <= -1.0e30f) ? 0.0f : FastExp2Approx(rowMax1 - nm1));
+
+            unsigned pa[2][4];
+            float ts0 = 0.f, ts1 = 0.f;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const float p00 = (m0Bits & (1u << (nt * 2 + 0))) ? FastExp2Approx(s0[nt * 2 + 0] - nm0) : 0.f;
+                const float p01 = (m0Bits & (1u << (nt * 2 + 1))) ? FastExp2Approx(s0[nt * 2 + 1] - nm0) : 0.f;
+                const float p10 = (m1Bits & (1u << (nt * 2 + 0))) ? FastExp2Approx(s1[nt * 2 + 0] - nm1) : 0.f;
+                const float p11 = (m1Bits & (1u << (nt * 2 + 1))) ? FastExp2Approx(s1[nt * 2 + 1] - nm1) : 0.f;
+                ts0 += p00 + p01;
+                ts1 += p10 + p11;
+                const half2 h0 = __floats2half2_rn(p00, p01);
+                const half2 h1 = __floats2half2_rn(p10, p11);
+                pa[nt >> 1][(nt & 1) * 2 + 0] = *reinterpret_cast<const unsigned *>(&h0);
+                pa[nt >> 1][(nt & 1) * 2 + 1] = *reinterpret_cast<const unsigned *>(&h1);
+            }
+            ts0 += __shfl_xor_sync(0xffffffffu, ts0, 1);
+            ts0 += __shfl_xor_sync(0xffffffffu, ts0, 2);
+            ts1 += __shfl_xor_sync(0xffffffffu, ts1, 1);
+            ts1 += __shfl_xor_sync(0xffffffffu, ts1, 2);
+            rowSum0 = rowSum0 * al0 + ts0;
+            rowSum1 = rowSum1 * al1 + ts1;
+            rowMax0 = nm0;
+            rowMax1 = nm1;
+
+            if (al0 != 1.0f) {
+#pragma unroll
+                for (int j = 0; j < 32; ++j) { accO[j][0] *= al0; accO[j][1] *= al0; }
+            }
+            if (al1 != 1.0f) {
+#pragma unroll
+                for (int j = 0; j < 32; ++j) { accO[j][2] *= al1; accO[j][3] *= al1; }
+            }
+
+            if constexpr (FP8) {
+                __syncthreads();
+#pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    const int r = s * 4 + kvRowOff;
+                    bool valid;
+                    const uint64_t vOff = lookupValue(s, valid);
+                    const uint4 vVec = valid ? address.LoadVector8<true>(value, vOff) : make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4 *>(&shKV[r][SwizzleCol8(r, kvCol8) << 3]) = vVec;
+                }
+                __syncthreads();
+            } else {
+                CpAsyncWaitGroup<0>();
+                __syncthreads();
+            }
+
+            if (any0 || any1) {
+#pragma unroll
+                for (int kp = 0; kp < 2; ++kp) {
+                    const int vr = kp * 16 + vLdRow;
+#pragma unroll
+                    for (int j = 0; j < 32; j += 2) {
+                        unsigned vb[4];
+                        LdMatrixX4Trans(vb, &shKV[vr][((j + vLdCol8Off) ^ vSwMask) << 3]);
+                        MmaF32Full(accO[j + 0], pa[kp], vb[0], vb[1]);
+                        MmaF32Full(accO[j + 1], pa[kp], vb[2], vb[3]);
+                    }
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     const float inv0 = (rowSum0 > 0.f) ? (1.f / rowSum0) : 0.f;
