@@ -48,6 +48,7 @@ namespace {
 struct Qwen4ExpModel::RequestBatchState {
 #ifdef USE_CUDA
     Data draftEmbeddingIds;
+    Data draftPeaks;
     static constexpr uint64_t kIndirectKeyTag = 0xfeedfacecafebeefULL;
     struct Entry { std::shared_ptr<BatchGraph> graph; uint64_t used = 0; size_t rows = 0; };
     using Key = std::vector<uint64_t>;
@@ -1690,10 +1691,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                                 }
                             } else {
                                 const auto &q = f.requestState->mtpState->dflashSession->proposal;
-                                if (selectorTopK <= 0 || q.proposalTokens.size() != size_t(draftTokens) ||
-                                    q.proposalCandidateIds.size() != size_t(draftTokens) * selectorTopK ||
+                                if (selectorTopK <= 0 || q.proposalTokens.size() < size_t(draftTokens) ||
+                                    q.proposalCandidateIds.size() < size_t(draftTokens) * selectorTopK ||
                                     q.proposalCandidateProbs.size() != q.proposalCandidateIds.size() ||
-                                    !std::equal(q.proposalTokens.begin(), q.proposalTokens.end(), f.hostInputTokens->begin() + 1) ||
+                                    !std::equal(q.proposalTokens.begin(), q.proposalTokens.begin() + draftTokens, f.hostInputTokens->begin() + 1) ||
                                     dflash->PendingProposal(*f.requestState->mtpState->dflashSession).pending) {
                                     exactOk = false;
                                     break;
@@ -1991,6 +1992,22 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #if defined(USE_CUDA) && !defined(USE_ROCM)
     std::set<void *> waitedProposalEvents;
 #endif
+    const float minP = DraftMinProbability();
+    if (minP > 0.f && (!attentionDpExpertGroup || !attentionDpExpertGroup->dpVerifyWave)) {
+        // A common prefix keeps all lanes in a single rectangular verification
+        // graph. Each position depends only on the preceding proposal prefix.
+        int width = std::numeric_limits<int>::max();
+        for (auto *r : requests) {
+            if (r->verify) width = ConfidentDrafts(*r->state->mtpState, width, minP);
+        }
+#ifdef USE_CUDA
+        if (threadTpOwner && threadTpOwner->hasDFlash && attentionDpRank < 0)
+            width = threadTpOwner->BroadcastToken(threadTpRank, width);
+#endif
+        for (auto *r : requests) {
+            if (r->verify) r->state->mtpState->proposals.resize(width);
+        }
+    }
     for (size_t i = 0; i < requests.size(); ++i) {
         auto *r = requests[i];
         r->tokens = Qwen4HostInts(r->input);
@@ -2006,10 +2023,11 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                     const bool okAsync = GetCudaEmbedding() && !GetLowMemMode() && !r->config->IsSimpleGreedy() &&
                         pinnedPleCtx != nullptr && pv.tokensCuda != nullptr &&
                         pv.hostTokens != nullptr && pv.hostIds != nullptr && pv.hostProbs != nullptr &&
-                        pv.slots == int(mtp.proposals.size());
+                        pv.slots >= int(mtp.proposals.size());
                     if (okAsync) {
                         usedAsyncProposal[i] = true;
                         asyncViews[i] = pv;
+                        asyncViews[i].slots = int(mtp.proposals.size());
                         if (pv.readyEvent && waitedProposalEvents.insert(pv.readyEvent).second) {
                             FastllmCudaCurrentThreadStreamWaitEvent(pv.readyEvent);
                         }
@@ -2020,12 +2038,14 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                         r->state->activeDeviceProposalAnchor = r->tokens.front();
                     } else {
                         if (mtp.targetCheckpoint.transfer) mtp.targetCheckpoint.transfer->Synchronize();
-                        dflash->MaterializePendingProposal(*mtp.dflashSession, mtp.proposals);
+                        dflash->MaterializePendingPrefix(*mtp.dflashSession, mtp.proposals);
                     }
                 } else {
                     if (!mtp.proposals.empty() && mtp.proposals[0] < 0 &&
                         !mtp.dflashSession->proposal.proposalTokens.empty()) {
-                        mtp.proposals = mtp.dflashSession->proposal.proposalTokens;
+                        const auto &tokens = mtp.dflashSession->proposal.proposalTokens;
+                        AssertInFastLLM(tokens.size() >= mtp.proposals.size(), "Incomplete DFlash token prefix.");
+                        std::copy_n(tokens.begin(), mtp.proposals.size(), mtp.proposals.begin());
                     }
                 }
             }
@@ -2069,7 +2089,8 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         servingCache && servingCache->graphBatchStride > 1 && batch <= maxBatch) {
         const int rows = requests.front()->input.dims[1];
         const bool verify = requests.front()->verify;
-        const bool planned = rows == (verify ? servingCache->verifyLookahead + 1 : 1) &&
+        const bool planned = (rows == (verify ? servingCache->verifyLookahead + 1 : 1) ||
+            (minP > 0 && verify && rows >= 2 && rows <= servingCache->verifyLookahead + 1)) &&
             std::all_of(requests.begin(), requests.end(), [&](const BatchedRequest *request) {
                 return request->verify == verify && request->input.dims[1] == rows;
             });
@@ -2455,7 +2476,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         const std::vector<BatchedRequest*> &requests, const std::vector<Data*> &hidden,
         std::vector<Data> &nextHidden, std::vector<float> &probabilities,
-        const Data *deviceIds, float *nextEmbeddingIds) {
+        const Data *deviceIds, float *nextEmbeddingIds, float *peaks) {
     ApplyDeviceMap(deviceMap, block_cnt, block_cnt);
     Data localHidden, localEmbeddings;
 #ifdef USE_CUDA
@@ -2700,7 +2721,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         std::vector<MtpRuntimeState*> states;
         states.reserve(requests.size());
         for (auto *request : requests) states.push_back(request->state->mtpState.get());
-        return SampleThreadTpMtpBatch(states, logits);
+        return SampleThreadTpMtpBatch(states, logits, peaks);
     }
 #endif
     std::vector<int> result(requests.size(), -1);
@@ -2711,7 +2732,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
 #ifdef USE_CUDA
         if (mtp.sampleProposal) {
             SampleMtpDraftLogits(mtp, row, true, mtp.proposalCount,
-                nextEmbeddingIds ? nextEmbeddingIds + i : nullptr);
+                nextEmbeddingIds ? nextEmbeddingIds + i : nullptr, peaks ? peaks + i : nullptr);
             continue;
         }
 #endif
@@ -2719,7 +2740,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         TopK(row, top, 1); top.ToDevice(CPU);
         auto *values = reinterpret_cast<float*>(top.cpuData);
         result[i] = int(values[0] + 1e-3f);
-        if (Qwen4MtpMinProbability() > 0) probabilities[i] = Qwen4TopProbability(row, values[1]);
+        if (mtp.proposalMinProbability > 0.f) probabilities[i] = Qwen4TopProbability(row, values[1]);
     }
 #ifdef USE_CUDA
     // Queue sampling for the whole batch before any host readback.
@@ -2737,6 +2758,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
 
 void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> &requests) {
     const int count = Qwen4MtpDraftsPerStep();
+    const float minP = DraftMinProbability();
     std::vector<BatchedRequest*> active = requests;
     std::vector<Data*> hidden;
     std::map<BatchedRequest*, RequestRuntimeCheckpoint> checkpoints;
@@ -2745,6 +2767,7 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         auto &mtp = *r->state->mtpState;
         mtp.proposals.clear(); mtp.proposalCount = 0;
         mtp.sampleProposal = !r->config->IsSimpleGreedy();
+        mtp.proposalMinProbability = minP;
         mtp.proposalTemperature = r->config->temperature;
         hidden.push_back(&r->hidden);
     }
@@ -2772,6 +2795,16 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
     }
 #endif
     std::vector<Data> previous;
+    float *peaks = nullptr;
+#ifdef USE_CUDA
+    if (minP > 0.f && threadTpRank <= 0 && std::all_of(active.begin(), active.end(),
+            [](const auto *r) { return r->state->mtpState->sampleProposal; })) {
+        auto &buf = active.front()->state->batchState->draftPeaks;
+        AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(buf, FLOAT32, {int(active.size())}, device),
+            "Qwen4 batched MTP confidence buffer allocation failed.");
+        peaks = static_cast<float*>(buf.cudaData);
+    }
+#endif
     for (int step = 0; step < count && !active.empty(); ++step) {
         std::vector<Data> next;
         std::vector<float> probabilities;
@@ -2786,17 +2819,35 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
             }
         }
         auto tokens = RunMtpDraftBatch(active, hidden, next, probabilities,
-            deviceTokens && step > 0 ? &inputIds : nullptr, nextIds);
+            deviceTokens && step > 0 ? &inputIds : nullptr, nextIds, peaks);
+        bool stop = false;
+#ifdef USE_CUDA
+        if (minP > 0.f) {
+            bool confident = true;
+            if (peaks) {
+                // One compact read for the entire batch, after every lane's sampler.
+                FastllmCudaCopyFromDeviceToHost(probabilities.data(), peaks, probabilities.size() * sizeof(float));
+                confident = std::all_of(probabilities.begin(), probabilities.end(), [minP](float p) { return p >= minP; });
+            } else if (threadTpRank <= 0) {
+                confident = std::all_of(active.begin(), active.end(), [&](const auto *r) {
+                    const auto &mtp = *r->state->mtpState;
+                    return !mtp.sampleProposal || mtp.LastProposalMeetsThreshold(minP);
+                });
+            }
+            stop = !ThreadTpAllTrue(confident);
+            if (stop && step > 0) break;
+        }
+#endif
         std::vector<BatchedRequest*> remaining;
         hidden.clear();
         for (size_t i = 0; i < active.size(); ++i) {
             auto *r = active[i]; auto &mtp = *r->state->mtpState;
-            if (step == 0 && count > 1) {
+            if (step == 0 && count > 1 && !stop) {
                 lengths[r] = {mtp.key.dims[1], mtp.value.dims[1]};
                 CaptureRequestRuntimeCheckpoint(mtp.attentionState,
                     {{block_cnt, mtp.key.dims[1]}}, checkpoints[r]);
             }
-            if (!mtp.sampleProposal && probabilities[i] < Qwen4MtpMinProbability()) {
+            if (!mtp.sampleProposal && probabilities[i] < minP) {
                 if (step == 0) mtp.targetCheckpointPrepared = false;
                 continue;
             }
@@ -2808,6 +2859,7 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         // hidden remain valid until the next complete draft call has consumed it.
         previous = std::move(next);
         active = std::move(remaining);
+        if (stop) break;
     }
     for (auto &entry : checkpoints) {
         auto &mtp = *entry.first->state->mtpState;
@@ -2817,11 +2869,12 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
     }
 #ifdef USE_CUDA
     if (deviceTokens) {
-        std::vector<float> ids(size_t(count) * requests.size());
+        const int kept = int(requests.front()->state->mtpState->proposals.size());
+        std::vector<float> ids(size_t(kept) * requests.size());
         FastllmCudaCopyFromDeviceToHost(ids.data(), deviceTokens->cudaData, ids.size() * sizeof(float));
         for (size_t i = 0; i < requests.size(); ++i) {
             auto &proposals = requests[i]->state->mtpState->proposals;
-            for (int step = 0; step < count; ++step)
+            for (int step = 0; step < kept; ++step)
                 proposals[step] = int(ids[size_t(step) * requests.size() + i]);
             requests[i]->tokens.front() = proposals.back();
         }

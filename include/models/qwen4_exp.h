@@ -522,7 +522,9 @@ namespace fastllm {
             // Actual temperature-scaled draft distribution, as in Qwen3.5.
             Data proposalLogits;
             Data proposalLogsumexp;
+            Data proposalPeakProbability;
             float proposalTemperature = 1.0f;
+            float proposalMinProbability = 0.0f;
             bool sampleProposal = false;
             int proposalCount = 0;
             std::shared_ptr<MtpDraftCudaGraphState> draftGraphState;
@@ -545,7 +547,8 @@ namespace fastllm {
             int plePrefetchP2 = -1;
             size_t plePrefetchSlot = 0;
 #ifdef USE_CUDA
-            FastllmMtpDraftOutput PrepareDraftOutput(int vocab, int device);
+            FastllmMtpDraftOutput PrepareDraftOutput(int vocab, int device, float *peak = nullptr);
+            bool LastProposalMeetsThreshold(float minProbability) const;
             bool MatchesSampledPrefix(const std::vector<int> &inputTokens, int drafts, int vocab) const;
 #endif
         };
@@ -971,8 +974,8 @@ namespace fastllm {
             const MtpRuntimeState &source, int cachedLen) const;
 #ifdef USE_CUDA
         int SampleMtpDraftLogits(MtpRuntimeState &state, const Data &logits,
-            bool deviceSampling, int sampledTokenOffset, float *embeddingToken = nullptr);
-        std::vector<int> SampleThreadTpMtpBatch(const std::vector<MtpRuntimeState*> &states, const Data &shard);
+            bool deviceSampling, int sampledTokenOffset, float *embeddingToken = nullptr, float *peak = nullptr);
+        std::vector<int> SampleThreadTpMtpBatch(const std::vector<MtpRuntimeState*> &states, const Data &shard, float *peaks);
         bool TryRunMtpDraftFullGraph(MtpRuntimeState &state, const Data &targetHidden,
             const Data &inputEmbeds, const Data &positions, int segmentKey, bool deviceSampling,
             Data *sampledTokenIds, Data *sampledTokenValues, int sampledTokenOffset,
@@ -1041,7 +1044,7 @@ namespace fastllm {
         std::vector<int> RunMtpDraftBatch(const std::vector<BatchedRequest*> &requests,
                                         const std::vector<Data*> &hidden,
                                         std::vector<Data> &nextHidden, std::vector<float> &probabilities,
-                                        const Data *deviceIds, float *nextEmbeddingIds);
+                                        const Data *deviceIds, float *nextEmbeddingIds, float *peaks);
         void ForwardMtpBatch(const std::vector<BatchedRequest*> &requests,
             const std::function<void()> &publishKv = {});
         bool TryForwardDecodeBatch(const Data &inputIds, const Data &attentionMask,
@@ -1050,6 +1053,8 @@ namespace fastllm {
             const LastTokensManager &lastTokens, std::vector<std::vector<float>*> *logits,
             int &token);
         void RunMtpEmbedding(const Data &tokenIds, Data &embeddings);
+        float DraftMinProbability() const;
+        int ConfidentDrafts(const MtpRuntimeState &mtp, int limit, float minProbability) const;
         void GenerateMtpProposals(MtpRuntimeState &mtp, const GenerationConfig &config, const Data &hidden,
             const std::vector<int> &tokens, const std::vector<int> &positions);
         void GenerateMtpProposalBatch(const std::vector<BatchedRequest*> &requests);

@@ -44,12 +44,13 @@ void ProposalCase() {
         std::copy(base.begin(), base.end(), x.begin() + (size_t)b * vocab);
         t[b] = b % 2 ? 0.7f : 1.5f;
     }
-    Buffer<float> logits(x), saved(x.size()), lse(batch), floats(batch);
+    Buffer<float> logits(x), saved(x.size()), lse(batch), floats(batch), peak(batch);
     Buffer<int> ids(batch);
     Require(FastllmCudaMtpSampleDraftLogits(logits.p, saved.p, lse.p, ids.p,
-        floats.p, t.data(), batch, vocab), "Gumbel sampling failed");
+        floats.p, t.data(), batch, vocab, peak.p), "Gumbel sampling failed");
     auto cache = saved.Read(), normalizers = lse.Read(), floatIds = floats.Read();
     auto tokens = ids.Read();
+    auto peaks = peak.Read();
     int counts[2][9] = {};
     for (int b = 0; b < batch; ++b) {
         Require(tokens[b] >= 0 && tokens[b] < 9 && floatIds[b] == tokens[b], "invalid draft token");
@@ -61,6 +62,7 @@ void ProposalCase() {
             sum += std::exp(double(expected));
         }
         Require(std::fabs(normalizers[b] - std::log(sum)) < 2e-6, "proposal normalizer mismatch");
+        Require(std::fabs(peaks[b] - 1.0 / sum) < 2e-6, "proposal peak probability mismatch");
     }
     for (int g = 0; g < 2; ++g) {
         double sum = 0;
@@ -347,7 +349,8 @@ void IndirectBatchCase(int batch, int drafts, bool owned = false) {
     const int vocab = 257, guard = 11, pitch = drafts + guard;
     Buffer<float> cache(std::vector<float>((size_t)batch * pitch * vocab, 123)),
                   lse(std::vector<float>(batch * pitch, 123)),
-                  floatTokens(std::vector<float>(batch * pitch, 123));
+                  floatTokens(std::vector<float>(batch * pitch, 123)),
+                  peaks(std::vector<float>(batch, -1));
     Buffer<int> tokens(std::vector<int>(batch * pitch, -7));
     std::vector<float> ts(batch), logits((size_t)batch * vocab, -INFINITY);
     std::vector<int> hostTokens(batch);
@@ -362,18 +365,19 @@ void IndirectBatchCase(int batch, int drafts, bool owned = false) {
             logits[(size_t)b * vocab + id(b,d)] = .5f;
             size_t slot = (batch - 1 - b) * pitch + d;
             outputs[b] = {cache.p + slot * vocab, lse.p + slot, tokens.p + slot,
-                          b % 2 ? nullptr : floatTokens.p + slot};
+                b % 2 ? nullptr : floatTokens.p + slot, b % 2 ? nullptr : peaks.p + b};
         }
         Buffer<float> input(logits);
         Require(FastllmCudaMtpSampleDraftLogitsBatch(input.p, outputs.data(), ts.data(),
             d % 2 ? nullptr : hostTokens.data(), batch, vocab), "indirect draft failed");
         auto observed = tokens.Read();
-        auto floats = floatTokens.Read(), normalizers = lse.Read(), saved = cache.Read();
+        auto floats = floatTokens.Read(), normalizers = lse.Read(), saved = cache.Read(), confidence = peaks.Read();
         for (int b = 0; b < batch; ++b) {
             size_t slot = (batch - 1 - b) * pitch + d;
             Require(observed[slot] == id(b,d), "indirect token mapping failed");
             if (d % 2 == 0) Require(hostTokens[b] == id(b,d), "batched host tokens mismatch");
             if (b % 2 == 0) Require(floats[slot] == id(b,d), "indirect float token mapping failed");
+            Require(confidence[b] == (b % 2 ? -1.f : 1.f), "indirect peak mapping failed");
             Require(std::fabs(normalizers[slot] - .5f/ts[b]) < 1e-6, "indirect normalizer mismatch");
             Require(std::fabs(saved[slot*vocab+id(b,d)] - .5f/ts[b]) < 1e-6, "indirect logits mismatch");
         }

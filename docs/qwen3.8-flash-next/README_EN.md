@@ -36,6 +36,7 @@ Only add options you want to override:
 | Set the per-GPU expert cache | `--moe_cuda_cache 7g`; `0` disables it |
 | Set threads and prefill chunk size | `--threads 32 --chunked_prefill_size 4096` |
 | Set embedded MTP draft tokens | `--mtp 3`; requires matching weights; `0` disables it |
+| Qwen4 draft threshold for sampled decoding | Add `--draft_min_p 0.5` to a DFlash2 or MTP command. The existing `--mtp_min_p` spelling also works. Range 0–1, default 0 (disabled). When any request's peak proposal probability falls below the threshold, the whole batch verifies the preceding prefix, keeping at least one draft. MTP also skips subsequent draft steps. At high concurrency, one uncertain request can shorten verification for the entire batch. Check throughput alongside acceptance when tuning. |
 | Load a matching external MTP model | `--draft /path/to/mtp.gguf` |
 | Disable all speculative decoding | `--speculative_algorithm off` |
 

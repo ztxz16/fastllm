@@ -53,13 +53,28 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
     def test_mtp_confidence_is_optional_and_validates_probability(self):
         parser = make_normal_parser("test")
         self.assertIsNone(parser.parse_args([]).mtp_min_p)
-        for flag in ("--mtp_min_p", "--mtp-min-p"):
+        for flag in ("--mtp_min_p", "--mtp-min-p", "--draft_min_p", "--draft-min-p"):
             for value in ("0", "0.5", "1"):
                 self.assertEqual(parser.parse_args([flag, value]).mtp_min_p, float(value))
             for value in ("-0.1", "1.1", "nan", "inf", "invalid"):
                 with self.subTest(flag=flag, value=value), redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit):
                         parser.parse_args([flag, value])
+
+    def test_qwen4_dflash_passes_threshold_to_loader(self):
+        with tempfile.TemporaryDirectory() as target, tempfile.TemporaryDirectory() as draft:
+            self.write_draft_config(target, {"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]})
+            self.write_draft_config(draft, {"architectures": ["DFlash2DraftModel"], "dflash_config": {"block_size": 8}})
+            api = types.ModuleType("ftllm")
+            api.llm = MagicMock()
+            parser = make_normal_parser("test")
+            with patch.dict(sys.modules, {"ftllm": api}), patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
+                args = parser.parse_args([target, "--device", "cuda", "--draft", draft, "--draft_min_p", "0.5"])
+                make_normal_llm_model(args)
+                self.assertEqual(args.speculative_algorithm, "dflash")
+                self.assertEqual(os.environ["FASTLLM_QWEN4_MTP_MIN_P"], "0.5")
+                with self.assertRaisesRegex(ValueError, "--draft_min_p requires"):
+                    make_normal_llm_model(parser.parse_args([target, "--device", "cuda", "--draft_min_p", "0.5"]))
 
     def configure_without_target(self, argv):
         args = make_normal_parser("test").parse_args(argv)

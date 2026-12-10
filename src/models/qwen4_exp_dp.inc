@@ -232,8 +232,21 @@
             }
             tp.dpVerifyWave = verifyCount[0] || verifyCount[1];
             if (tp.dpVerifyWave) {
-                for (int r = 0; r < 2; ++r)
-                    tp.dpRows[r] = verifyCount[r] ? int(verifyCount[r]) * (1 + proposals[queues[r][next[r]]]) : 0;
+                for (int r = 0; r < 2; ++r) {
+                    int width = verifyCount[r] ? proposals[queues[r][next[r]]] : 0;
+                    auto &model = *tp.ranks[r];
+                    if (const float minP = model.DraftMinProbability(); minP > 0.f && verifyCount[r]) {
+                        auto stateAt = [&](size_t j) -> MtpRuntimeState& {
+                            const int i = queues[r][next[r] + j];
+                            return *model.requestStates.at(&caches[i]->front().first).mtpState;
+                        };
+                        for (size_t j = 0; j < verifyCount[r]; ++j)
+                            width = model.ConfidentDrafts(stateAt(j), width, minP);
+                        for (size_t j = 0; j < verifyCount[r]; ++j)
+                            stateAt(j).proposals.resize(width);
+                    }
+                    tp.dpRows[r] = int(verifyCount[r]) * (1 + width);
+                }
                 tp.RunRanks([&](int r) {
                     if (verifyCount[r]) runBatch(r, next[r], verifyCount[r]);
                     else tp.ranks[r]->RunDpPeerExperts();

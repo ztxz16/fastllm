@@ -168,7 +168,7 @@ __global__ void DraftKernel(const float *logits, float *saved, Partial *partials
 template<bool Indirect = false>
 __global__ void FinishDraftKernel(const Partial *partials, float *lse, int *output,
         float *floatOutput, int blocks, unsigned long long *counter,
-        const FastllmMtpDraftOutput *outputs = nullptr) {
+        const FastllmMtpDraftOutput *outputs = nullptr, float *peakProbability = nullptr) {
     int row = blockIdx.x, tid = threadIdx.x;
     Partial v{-INFINITY, 0, -INFINITY, 0x7fffffff};
     for (int b = tid; b < blocks; b += Threads) {
@@ -183,6 +183,8 @@ __global__ void FinishDraftKernel(const Partial *partials, float *lse, int *outp
     if (tid == 0) {
         const float normalizer = reduced.max + logf(reduced.sum);
         const int token = isfinite(reduced.best) ? reduced.token : -1;
+        float *peak = Indirect ? outputs[row].peakProbability : (peakProbability ? peakProbability + row : nullptr);
+        if (peak) *peak = reduced.sum > 0.f ? 1.f / reduced.sum : 0.f;
         if constexpr (Indirect) {
             *outputs[row].logsumexp = normalizer;
             *outputs[row].token = token;
@@ -612,7 +614,7 @@ void FastllmCudaMtpGraphReject(const float *p, const float *q, const int *tokens
 }
 
 bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *saved, float *lse,
-        int *output, float *floatOutput, const float *temperatures, int batch, int vocab) {
+        int *output, float *floatOutput, const float *temperatures, int batch, int vocab, float *peakProbability) {
     if (!logits || !saved || !lse || !output || !temperatures || batch <= 0 || vocab <= 0) return false;
     auto &ws = GetWorkspace();
     int blocks = (vocab + Tile - 1) / Tile;
@@ -623,7 +625,7 @@ bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *saved, float *l
         logits, saved, ws.partials, uniform ? nullptr : ws.temperatures,
         temperatures[0], vocab, blocks, ws.seed, ws.counter);
     FinishDraftKernel<false><<<batch, Threads, 0, cudaStreamPerThread>>>(
-        ws.partials, lse, output, floatOutput, blocks, ws.counter);
+        ws.partials, lse, output, floatOutput, blocks, ws.counter, nullptr, peakProbability);
     return cudaGetLastError() == cudaSuccess;
 }
 

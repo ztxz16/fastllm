@@ -116,7 +116,7 @@ namespace fastllm {
         void SetBatchPendingProposals(DraftBatchAsync &state) const;
         DFlashDeviceProposalView PendingProposal(const QwenDFlashSession &session) const;
         void ClearPendingProposal(QwenDFlashSession &session) const;
-        void MaterializePendingProposal(QwenDFlashSession &session, std::vector<int> &outTokens) const;
+        void MaterializePendingPrefix(QwenDFlashSession &session, std::vector<int> &tokens) const;
 #ifdef USE_CUDA
         struct HostProposal {
             const int *tokens;
@@ -157,8 +157,11 @@ namespace fastllm {
     inline void QwenDFlashRuntime::ClearPendingProposal(QwenDFlashSession &session) const {
         ClearDFlashDeviceProposalPending(session.proposal);
     }
-    inline void QwenDFlashRuntime::MaterializePendingProposal(QwenDFlashSession &session, std::vector<int> &outTokens) const {
-        MaterializeDFlashDeviceProposal(session.proposal, outTokens);
+    inline void QwenDFlashRuntime::MaterializePendingPrefix(QwenDFlashSession &session, std::vector<int> &tokens) const {
+        const size_t width = tokens.size();
+        MaterializeDFlashDeviceProposal(session.proposal, tokens);
+        AssertInFastLLM(tokens.size() >= width, "Incomplete DFlash token prefix.");
+        tokens.resize(width);
     }
 
     inline void QwenDFlashRuntime::Capture(QwenDFlashSession &session, int layer, const Data &input, bool borrow) const {

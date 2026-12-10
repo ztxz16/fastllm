@@ -40,6 +40,7 @@ ftllm server /data/models/Qwen3.8-Flash-Next-GSQ-RCO/Q2_0/Qwen3.8-Flash-Next-GSQ
 | 固定每卡专家缓存 | `--moe_cuda_cache 7g`，`0` 关闭 |
 | 固定线程或输入分块 | `--threads 32 --chunked_prefill_size 4096` |
 | 内置 MTP 草稿数 | `--mtp 3`，需要对应权重；`0` 关闭 |
+| Qwen4 非贪婪推测的草稿阈值 | DFlash2、MTP 均可加 `--draft_min_p 0.5`（原参数 `--mtp_min_p` 仍有效）。范围 0～1，默认 0 关闭。任一请求的最高提议概率低于阈值时，全批截到前一位置，至少保留一个草稿。MTP 同时停止后续草稿计算。大并发时，一条低置信度请求可能缩短整批验证，调参时应同时看吞吐和接受率。 |
 | 加载匹配的外置 MTP | `--draft /path/to/mtp.gguf` |
 | 关闭全部推测解码 | `--speculative_algorithm off` |
 

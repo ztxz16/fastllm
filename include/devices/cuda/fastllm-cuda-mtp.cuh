@@ -68,6 +68,7 @@ struct FastllmMtpDraftOutput {
     float *logsumexp;
     int *token;
     float *floatToken;
+    float *peakProbability = nullptr;
 };
 
 // Proposal logits are cached AFTER temperature, before normalization. All
@@ -76,7 +77,7 @@ struct FastllmMtpDraftOutput {
 // captured graphs require its per-worker scratch addresses to remain stable.
 bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *proposalLogits,
     float *proposalLogsumexp, int *output, float *floatOutput,
-    const float *temperatures, int batch, int vocab);
+    const float *temperatures, int batch, int vocab, float *peakProbability = nullptr);
 
 // Target probabilities have already received the ordinary sampling constraints.
 // Only the first rejection (or bonus) is sampled. Outputs and prefix lengths
