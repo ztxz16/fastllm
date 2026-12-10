@@ -12308,8 +12308,6 @@ bool TryGatedSparsePrefillOutProj(const Data &query, const Data &key, const Data
         if (quantReady) {
             quantReady = cudaFuncSetAttribute(Qwen4SparsePage4PlanSm70, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) == cudaSuccess;
             cudaFuncSetAttribute(Qwen4SparsePage4PlanSm70, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(Qwen4SparsePage4PlanBucketSm120, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-            cudaFuncSetAttribute(Qwen4SparsePage4PlanBucketSm120, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(UnionPage4FullDSm80<false, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(UnionPage4FullDSm80<true, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             const int dynLimit = std::min(limit - int(pAttr.sharedSizeBytes) - 1024, 96 * 1024);
@@ -12367,19 +12365,11 @@ bool TryGatedSparsePrefillOutProj(const Data &query, const Data &key, const Data
     auto *overflowCount = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes + countsBytes + ovGroupsBytes);
     cudaMemsetAsync(overflowCount, 0, sizeof(int32_t), cudaStreamPerThread);
     const size_t planSmem = size_t(std::min(numPages, 16384)) * sizeof(uint32_t);
-    if (!packedKV && numPages <= 16384) {
-        Qwen4SparsePage4PlanBucketSm120<<<numGroups, 256, planSmem, cudaStreamPerThread>>>(
-            static_cast<const int32_t *>(indices.cudaData),
-            planPages, planMasks, planCounts,
-            rows, width, key.dims[1], numPages, maxPlanPages,
-            overflowGroups, overflowCount);
-    } else {
-        Qwen4SparsePage4PlanSm70<<<numGroups, 256, planSmem, cudaStreamPerThread>>>(
-            static_cast<const int32_t *>(indices.cudaData),
-            planPages, planMasks, planCounts,
-            rows, width, key.dims[1], numPages, maxPlanPages,
-            overflowGroups, overflowCount);
-    }
+    Qwen4SparsePage4PlanSm70<<<numGroups, 256, planSmem, cudaStreamPerThread>>>(
+        static_cast<const int32_t *>(indices.cudaData),
+        planPages, planMasks, planCounts,
+        rows, width, key.dims[1], numPages, maxPlanPages,
+        overflowGroups, overflowCount);
     auto launch = [&](auto fp8) {
         LaunchUnionPrefillQuantFp8<decltype(fp8)::value>(
             static_cast<const half *>(query.cudaData), keyData, valueData,

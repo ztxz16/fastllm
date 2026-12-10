@@ -76,8 +76,7 @@ using FastllmCutlassExactResidualCallbacks =
 
 template <class OutType, int ScaleGranularityM, int ScaleGranularityN, int ScaleGranularityK,
           class MmaTileShape, class ClusterShape, class EpilogueScheduler,
-          class MainloopScheduler, bool SwapAB = false, bool ExactResidual = false,
-          class TileScheduler = void>
+          class MainloopScheduler, bool SwapAB = false, bool ExactResidual = false>
 struct FastllmCutlassFp8BlockwiseGemm {
     static constexpr bool swap_ab = SwapAB;
     static constexpr bool exact_residual = ExactResidual;
@@ -156,7 +155,7 @@ struct FastllmCutlassFp8BlockwiseGemm {
             MainloopScheduler>::CollectiveOp>;
 
     using KernelType = FastllmEnableSm120Family<cutlass::gemm::kernel::GemmUniversal<
-        Shape<int, int, int, int>, CollectiveMainloop, CollectiveEpilogue, TileScheduler>>;
+        Shape<int, int, int, int>, CollectiveMainloop, CollectiveEpilogue>>;
 
     struct GemmKernel : public KernelType {};
 };
@@ -194,17 +193,6 @@ struct FastllmSm120Fp8SwapABConfig {
         KernelSchedule, true, ExactResidual>;
 };
 
-template <typename OutType, bool ExactResidual = false>
-struct FastllmSm120Fp8StreamKConfig {
-    using KernelSchedule = cutlass::gemm::KernelTmaWarpSpecializedBlockwiseCooperativeSm120;
-    using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
-    using TileShape = Shape<_128, _128, _128>;
-    using ClusterShape = Shape<_1, _1, _1>;
-    using Gemm = FastllmCutlassFp8BlockwiseGemm<
-        OutType, 1, 128, 128, TileShape, ClusterShape, EpilogueSchedule,
-        KernelSchedule, false, ExactResidual, cutlass::gemm::StreamKScheduler>;
-};
-
 struct FastllmCutlassFp8Scratch {
     std::mutex mutex;
     cutlass::float_e4m3_t *input = nullptr;
@@ -216,9 +204,6 @@ struct FastllmCutlassFp8Scratch {
     // not free storage that an earlier graph still references.
     std::vector<cutlass::float_e4m3_t*> retiredInputs;
     std::vector<float*> retiredInputScales;
-    void *gemmWorkspace = nullptr;
-    size_t gemmWorkspaceBytes = 0;
-    std::vector<void*> retiredWorkspaces;
 };
 
 struct FastllmCutlassFp8WeightCache {
@@ -989,26 +974,15 @@ static bool FastllmRunCutlassFp8Blockwise(
         if (FastllmCutlassIsStreamCapturing(stream)) {
             return false;
         }
-        FastllmCutlassFp8Scratch *entry = nullptr;
-        {
-            std::lock_guard<std::mutex> guard(g_cutlassScratchMutex);
-            entry = &g_cutlassScratchByDevice[device];
+        workspace = FastllmCudaMalloc(workspaceBytes);
+        if (workspace == nullptr) {
+            return false;
         }
-        std::lock_guard<std::mutex> guard(entry->mutex);
-        if (entry->gemmWorkspaceBytes < workspaceBytes) {
-            void *newWs = FastllmCudaMalloc(workspaceBytes);
-            if (newWs == nullptr) {
-                return false;
-            }
-            if (entry->gemmWorkspace != nullptr) {
-                entry->retiredWorkspaces.push_back(entry->gemmWorkspace);
-            }
-            entry->gemmWorkspace = newWs;
-            entry->gemmWorkspaceBytes = workspaceBytes;
-        }
-        workspace = entry->gemmWorkspace;
     }
     status = gemm.run(args, workspace, stream);
+    if (workspace != nullptr) {
+        FastllmCudaFree(workspace);
+    }
     return status == cutlass::Status::kSuccess;
 }
 
@@ -1028,39 +1002,14 @@ static bool FastllmDispatchCutlassFp8Blockwise(
             return FastllmRunCutlassFp8Blockwise<Gemm>(
                 input, weightTN, inputScales, weightScales, output, batch, outFeatures, inFeatures, stream);
         }
-        using Gemm =
-            typename FastllmSm120Fp8SwapABConfig<OutType, ExactResidual, 32>::Gemm;
-        return FastllmRunCutlassFp8Blockwise<Gemm>(
-            input, weightTN, inputScales, weightScales, output, batch, outFeatures, inFeatures, stream);
-    }
-    if constexpr (!ExactResidual && !std::is_same_v<OutType, float>) {
-        if (batch >= 2048 && outFeatures >= 1024 && outFeatures <= 2048 && inFeatures >= 2048 &&
-            !FastllmCutlassIsStreamCapturing(stream)) {
-            const int device = FastllmCudaGetDevice();
-            static int sSmCache[64] = {};
-            int sms = (device >= 0 && device < 64) ? sSmCache[device] : 0;
-            if (sms <= 0) {
-                sms = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device);
-                if (device >= 0 && device < 64 && sms > 0) sSmCache[device] = sms;
-            }
-            if (sms > 0) {
-                const int tiles = ((batch + 127) / 128) * ((outFeatures + 127) / 128);
-                const int rem = tiles % sms;
-                // Use deterministic Stream-K when a small trailing wave would otherwise idle most SMs
-                // (e.g., 8192x2048 -> 1024 tiles = 6*170 + 4 on RTX 5090).
-                if (tiles > sms && rem > 0 && rem * 2 < sms) {
-                    using SkGemm = typename FastllmSm120Fp8StreamKConfig<OutType, false>::Gemm;
-                    if (FastllmRunCutlassFp8Blockwise<SkGemm>(
-                            input, weightTN, inputScales, weightScales, output, batch, outFeatures, inFeatures, stream)) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    if (batch >= 2048 && outFeatures == 4096 && inFeatures == 2048) {
+        if (batch >= 2048 && outFeatures == 4096 && inFeatures == 2048) {
         using SwGemm = typename FastllmSm120Fp8SwapABConfig<OutType, ExactResidual, 64>::Gemm;
         return FastllmRunCutlassFp8Blockwise<SwGemm>(
+            input, weightTN, inputScales, weightScales, output, batch, outFeatures, inFeatures, stream);
+    }
+    using Gemm =
+            typename FastllmSm120Fp8SwapABConfig<OutType, ExactResidual, 32>::Gemm;
+        return FastllmRunCutlassFp8Blockwise<Gemm>(
             input, weightTN, inputScales, weightScales, output, batch, outFeatures, inFeatures, stream);
     }
     using Gemm =

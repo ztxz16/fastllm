@@ -652,16 +652,6 @@ __device__ __forceinline__ void LdMatrixX4Trans(unsigned r[4], const void *ptr) 
 #endif
 }
 
-__device__ __forceinline__ float FastExp2Approx(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    float r;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
-    return r;
-#else
-    return exp2f(x);
-#endif
-}
-
 __device__ __forceinline__ void MmaF32Full(float d[4], const unsigned a[4], unsigned b0, unsigned b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -894,16 +884,16 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                 any1 = (tm1 > -1.0e30f);
                 const float nm0 = any0 ? fmaxf(rowMax0, tm0) : rowMax0;
                 const float nm1 = any1 ? fmaxf(rowMax1, tm1) : rowMax1;
-                const float al0 = (!any0) ? 1.0f : ((rowMax0 <= -1.0e30f) ? 0.0f : FastExp2Approx(rowMax0 - nm0));
-                const float al1 = (!any1) ? 1.0f : ((rowMax1 <= -1.0e30f) ? 0.0f : FastExp2Approx(rowMax1 - nm1));
+                const float al0 = (!any0) ? 1.0f : ((rowMax0 <= -1.0e30f) ? 0.0f : exp2f(rowMax0 - nm0));
+                const float al1 = (!any1) ? 1.0f : ((rowMax1 <= -1.0e30f) ? 0.0f : exp2f(rowMax1 - nm1));
 
                 float ts0 = 0.f, ts1 = 0.f;
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
-                    const float p00 = (m0Bits & (1u << (nt * 2 + 0))) ? FastExp2Approx(s0[nt * 2 + 0] - nm0) : 0.f;
-                    const float p01 = (m0Bits & (1u << (nt * 2 + 1))) ? FastExp2Approx(s0[nt * 2 + 1] - nm0) : 0.f;
-                    const float p10 = (m1Bits & (1u << (nt * 2 + 0))) ? FastExp2Approx(s1[nt * 2 + 0] - nm1) : 0.f;
-                    const float p11 = (m1Bits & (1u << (nt * 2 + 1))) ? FastExp2Approx(s1[nt * 2 + 1] - nm1) : 0.f;
+                    const float p00 = (m0Bits & (1u << (nt * 2 + 0))) ? exp2f(s0[nt * 2 + 0] - nm0) : 0.f;
+                    const float p01 = (m0Bits & (1u << (nt * 2 + 1))) ? exp2f(s0[nt * 2 + 1] - nm0) : 0.f;
+                    const float p10 = (m1Bits & (1u << (nt * 2 + 0))) ? exp2f(s1[nt * 2 + 0] - nm1) : 0.f;
+                    const float p11 = (m1Bits & (1u << (nt * 2 + 1))) ? exp2f(s1[nt * 2 + 1] - nm1) : 0.f;
                     ts0 += p00 + p01;
                     ts1 += p10 + p11;
                     const half2 h0 = __floats2half2_rn(p00, p01);
@@ -1076,17 +1066,17 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
             const bool any1 = (tm1 > -1.0e30f);
             const float nm0 = any0 ? fmaxf(rowMax0, tm0) : rowMax0;
             const float nm1 = any1 ? fmaxf(rowMax1, tm1) : rowMax1;
-            const float al0 = (!any0) ? 1.0f : ((rowMax0 <= -1.0e30f) ? 0.0f : FastExp2Approx(rowMax0 - nm0));
-            const float al1 = (!any1) ? 1.0f : ((rowMax1 <= -1.0e30f) ? 0.0f : FastExp2Approx(rowMax1 - nm1));
+            const float al0 = (!any0) ? 1.0f : ((rowMax0 <= -1.0e30f) ? 0.0f : exp2f(rowMax0 - nm0));
+            const float al1 = (!any1) ? 1.0f : ((rowMax1 <= -1.0e30f) ? 0.0f : exp2f(rowMax1 - nm1));
 
             unsigned pa[2][4];
             float ts0 = 0.f, ts1 = 0.f;
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
-                const float p00 = (m0Bits & (1u << (nt * 2 + 0))) ? FastExp2Approx(s0[nt * 2 + 0] - nm0) : 0.f;
-                const float p01 = (m0Bits & (1u << (nt * 2 + 1))) ? FastExp2Approx(s0[nt * 2 + 1] - nm0) : 0.f;
-                const float p10 = (m1Bits & (1u << (nt * 2 + 0))) ? FastExp2Approx(s1[nt * 2 + 0] - nm1) : 0.f;
-                const float p11 = (m1Bits & (1u << (nt * 2 + 1))) ? FastExp2Approx(s1[nt * 2 + 1] - nm1) : 0.f;
+                const float p00 = (m0Bits & (1u << (nt * 2 + 0))) ? exp2f(s0[nt * 2 + 0] - nm0) : 0.f;
+                const float p01 = (m0Bits & (1u << (nt * 2 + 1))) ? exp2f(s0[nt * 2 + 1] - nm0) : 0.f;
+                const float p10 = (m1Bits & (1u << (nt * 2 + 0))) ? exp2f(s1[nt * 2 + 0] - nm1) : 0.f;
+                const float p11 = (m1Bits & (1u << (nt * 2 + 1))) ? exp2f(s1[nt * 2 + 1] - nm1) : 0.f;
                 ts0 += p00 + p01;
                 ts1 += p10 + p11;
                 const half2 h0 = __floats2half2_rn(p00, p01);
