@@ -232,6 +232,7 @@ enum FastllmQwen4PleFormat : int {
     FASTLLM_QWEN4_PLE_FP8_E4M3 = 0,
     FASTLLM_QWEN4_PLE_Q8_0     = 1,
     FASTLLM_QWEN4_PLE_IQ4_NL   = 2,
+    FASTLLM_QWEN4_PLE_BF16     = 3,
 };
 
 void *FastllmCudaQwen4CreatePinnedPle(

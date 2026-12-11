@@ -3330,6 +3330,10 @@ namespace fastllm {
                 if (w.dataDevice != CPU || !w.cpuData) return false;
                 shardFmt = FASTLLM_QWEN4_PLE_FP8_E4M3;
                 shardRowBytes = size_t(ngramHeadDim);
+            } else if (w.dataType == BFLOAT16) {
+                if (w.dataDevice != CPU || !w.cpuData) return false;
+                shardFmt = FASTLLM_QWEN4_PLE_BF16;
+                shardRowBytes = size_t(ngramHeadDim) * sizeof(uint16_t);
             } else if (w.dataType == DATA_GGUF_FORMAT && ngramHeadDim % 32 == 0 &&
                        (w.ggmlType == GGML_TYPE_Q8_0 || w.ggmlType == GGML_TYPE_IQ4_NL)) {
                 shardFmt = w.ggmlType == GGML_TYPE_Q8_0 ? FASTLLM_QWEN4_PLE_Q8_0 : FASTLLM_QWEN4_PLE_IQ4_NL;

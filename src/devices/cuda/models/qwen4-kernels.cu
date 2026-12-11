@@ -13130,6 +13130,13 @@ static __device__ __forceinline__ void decode_pinned_ple_row_generic(
         const float * __restrict__ fp8Lut,
         float * __restrict__ dstRow,
         int pleFormat, size_t rowBytes, int headDim, int tid) {
+    if (pleFormat == FASTLLM_QWEN4_PLE_BF16) {
+        for (int c = tid; c < headDim; c += blockDim.x) {
+            const uint32_t bits = uint32_t(srcRow[2 * c]) | (uint32_t(srcRow[2 * c + 1]) << 8);
+            dstRow[c] = __uint_as_float(bits << 16);
+        }
+        return;
+    }
     if (pleFormat == FASTLLM_QWEN4_PLE_IQ4_NL) {
         if (headDim <= 512 && (reinterpret_cast<uintptr_t>(srcRow) & 1u) == 0u) {
             __shared__ uint16_t sRow[144]; // up to 288 bytes (headDim <= 512 -> 16 * 18 = 288B)
@@ -13563,6 +13570,80 @@ void Qwen4GatherPinnedPle128Q8Kernel(
     }
 }
 
+// Coalesced PCIe pinned BF16 PLE gather for headDim==128, ngramHeads==16:
+// 1 CTA (128 threads) handles all 16 heads of 1 token (16 subwarps x 8 lanes).
+// Each 8-lane subwarp issues two coalesced 128-byte (8 x uint4) PCIe reads for
+// the 256-byte BF16 row and writes 4 coalesced float4 HBM stores.
+__global__ __launch_bounds__(128)
+void Qwen4GatherPinnedPle128Bf16Kernel(
+        const int32_t * __restrict__ tokenIds,
+        const int32_t * __restrict__ history,
+        uint8_t *const * __restrict__ shardPtrs,
+        const uint64_t * __restrict__ multipliers,
+        const int64_t * __restrict__ headVocabSizes,
+        const int64_t * __restrict__ headOffsets,
+        float * __restrict__ output,
+        int rows, int rowsPerShard, int shardCount,
+        int headsPerNgram, int eosToken) {
+    __shared__ int sTok[3];
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x;
+    if (tid == 0 && row < rows) {
+        const int tok = tokenIds[row];
+        const int p1 = (row >= 1) ? tokenIds[row - 1] : history[0];
+        const int p2 = (row >= 1 && tokenIds[row - 1] == eosToken)
+            ? eosToken
+            : ((row >= 2) ? tokenIds[row - 2] : ((row == 1) ? history[0] : history[1]));
+        sTok[0] = tok; sTok[1] = p1; sTok[2] = p2;
+    }
+    __syncthreads();
+    if (row >= rows) return;
+
+    const int head = tid >> 3;     // 0..15
+    const int lane8 = tid & 7;     // 0..7
+    const int leader = (tid & 31) & ~7;
+    const unsigned submask = 0xffu << leader;
+
+    uintptr_t srcPtrInt = 0;
+    if (lane8 == 0) {
+        const int ngram = head / headsPerNgram + 2;
+        uint64_t mixedBits = static_cast<uint64_t>(static_cast<int64_t>(sTok[0])) * multipliers[0];
+        for (int pos = 1; pos < ngram; ++pos) {
+            mixedBits ^= static_cast<uint64_t>(static_cast<int64_t>(sTok[pos])) * multipliers[pos];
+        }
+        const int64_t mixedSigned = static_cast<int64_t>(mixedBits);
+        const int64_t vocab = headVocabSizes[head];
+        int64_t rem = mixedSigned % vocab;
+        if (rem < 0) rem += vocab;
+        const int64_t hashRow = headOffsets[head] + rem;
+        const int shardIdx = static_cast<int>(hashRow / rowsPerShard);
+        const int localRow = static_cast<int>(hashRow % rowsPerShard);
+        if (shardIdx >= 0 && shardIdx < shardCount && localRow >= 0 && localRow < rowsPerShard) {
+            srcPtrInt = reinterpret_cast<uintptr_t>(shardPtrs[shardIdx] + static_cast<size_t>(localRow) * 256u);
+        }
+    }
+    const unsigned lo = __shfl_sync(submask, static_cast<unsigned>(srcPtrInt & 0xffffffffull), leader);
+    const unsigned hi = __shfl_sync(submask, static_cast<unsigned>(srcPtrInt >> 32), leader);
+    const uintptr_t ptr = (static_cast<uintptr_t>(hi) << 32) | static_cast<uintptr_t>(lo);
+    if (!ptr) return;
+
+    const uint4 *src4 = reinterpret_cast<const uint4 *>(ptr);
+    const uint4 v0 = src4[lane8];
+    const uint4 v1 = src4[lane8 + 8];
+    float4 *dst4 = reinterpret_cast<float4 *>(output + (static_cast<size_t>(row) * 16 + head) * 128);
+    auto store8 = [&](const uint4 &v, int outPairIdx) {
+        const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(&v);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        const float2 f2 = __bfloat1622float2(b2[2]);
+        const float2 f3 = __bfloat1622float2(b2[3]);
+        dst4[outPairIdx]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+        dst4[outPairIdx + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    };
+    store8(v0, lane8 * 2);
+    store8(v1, (lane8 + 8) * 2);
+}
+
 // High-throughput coalesced PCIe pinned IQ4_NL PLE gather for headDim==128, ngramHeads==16:
 // 1 CTA (128 threads) handles all 16 heads of 1 token (16 subwarps x 8 lanes).
 // Each 72-byte IQ4_NL row (4 blocks x 18 bytes, 8-byte aligned) is fetched strictly within [0..71]
@@ -13732,7 +13813,9 @@ void *FastllmCudaQwen4CreatePinnedPle(
         return nullptr;
     }
     size_t expectedRowBytes = 0;
-    if (pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3) {
+    if (pleFormat == FASTLLM_QWEN4_PLE_BF16) {
+        expectedRowBytes = size_t(ngramHeadDim) * sizeof(uint16_t);
+    } else if (pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3) {
         if (!fp8Lut256) return nullptr;
         expectedRowBytes = static_cast<size_t>(ngramHeadDim);
     } else if (pleFormat == FASTLLM_QWEN4_PLE_Q8_0) {
@@ -13836,6 +13919,17 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
     auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
     if (!ctx || !tokenIdsDevice || !historyDevice || !outputDevice || rows <= 0 || rows > 65535) return false;
     const bool outAligned16 = (reinterpret_cast<uintptr_t>(outputDevice) & 15u) == 0u;
+    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_BF16 && ctx->shardsAligned16 &&
+        ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16 && outAligned16) {
+        Qwen4GatherPinnedPle128Bf16Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
+            static_cast<const int32_t *>(tokenIdsDevice),
+            static_cast<const int32_t *>(historyDevice),
+            ctx->dShardPtrs, ctx->dMultipliers, ctx->dHeadVocabSizes, ctx->dHeadOffsets,
+            static_cast<float *>(outputDevice),
+            rows, ctx->rowsPerShard, ctx->shardCount,
+            ctx->headsPerNgram, ctx->eosToken);
+        return cudaGetLastError() == cudaSuccess;
+    }
     if (ctx->pleFormat == FASTLLM_QWEN4_PLE_IQ4_NL && ctx->shardsAligned8 && rows >= 8 &&
         ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16 && outAligned16) {
         Qwen4GatherPinnedPle128IQ4NLKernel<<<rows, 128, 0, cudaStreamPerThread>>>(

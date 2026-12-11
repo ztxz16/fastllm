@@ -535,6 +535,7 @@ namespace fastllm {
         }
         if (name == "lm_head.weight" && source.dims.size() == 2 &&
             (source.dataType == DataType::FLOAT16 ||
+             source.dataType == DataType::BFLOAT16 ||
              (source.dataType == NVFP4_BLOCK_16 && !source.IsRepacked) ||
              canSplitFp8Head() ||
              (source.dataType == DataType::DATA_GGUF_FORMAT && source.ggmlType >= 0 &&
