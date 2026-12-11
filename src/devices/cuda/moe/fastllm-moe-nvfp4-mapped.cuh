@@ -35,7 +35,8 @@ template<bool Exchange = false, bool Swap = Exchange>
 __global__ void CopyMappedNVFP4Experts(const MappedNVFP4Expert *__restrict__ table, uint8_t *destination,
         const int32_t *experts, const int32_t *slots, const int32_t *count,
         const uint64_t *slotOffsets, size_t stride, size_t downOffset, size_t scalesOffset,
-        unsigned gateUnits, unsigned downUnits, ExchangeView view = {}, int base = 0) {
+        unsigned gateUnits, unsigned downUnits, ExchangeView view = {}, int base = 0,
+        const float *blockScales = nullptr, unsigned scaleCount = 3) {
     const unsigned gateTiles = (gateUnits + kMappedTile - 1) / kMappedTile;
     const unsigned tiles = gateTiles + (downUnits + kMappedTile - 1) / kMappedTile;
     const unsigned total = unsigned(*count) * tiles;
@@ -78,8 +79,11 @@ __global__ void CopyMappedNVFP4Experts(const MappedNVFP4Expert *__restrict__ tab
             }
             out[index[j]] = data[j];
         }
-        if (!tile && threadIdx.x < 3)
-            reinterpret_cast<float *>(dst + scalesOffset)[threadIdx.x] = table[key].scale[threadIdx.x];
+        if (!tile) {
+            const float *scales = blockScales ? blockScales + size_t(key) * scaleCount : table[key].scale;
+            for (unsigned s = threadIdx.x; s < scaleCount; s += blockDim.x)
+                reinterpret_cast<float *>(dst + scalesOffset)[s] = scales[s];
+        }
     }
     if constexpr (Swap) {
         if (!total) return;
@@ -107,6 +111,7 @@ struct MappedNVFP4Source {
     std::vector<int> mappedByLayer;
     MappedNVFP4Expert *deviceTable = nullptr;
     PageableNVFP4Misses *pending = nullptr;
+    float *blockScales = nullptr; // FP8 scales follow the logical expert across physical swaps.
     size_t mappedExperts = 0;
 
     MappedNVFP4Source() = default;
@@ -115,6 +120,8 @@ struct MappedNVFP4Source {
     ~MappedNVFP4Source() { Reset(); }
 
     void Reset() {
+        if (blockScales) cudaFree(blockScales);
+        blockScales = nullptr;
         if (pending) cudaFree(pending);
         if (deviceTable) cudaFree(deviceTable);
         pending = nullptr;
@@ -172,7 +179,7 @@ struct MappedNVFP4Source {
         for (size_t a = 0; a < weights.size(); a += 2) {
             if (group.exchange && group.exchange->plan.homes[a/2] < 0) continue;
             const auto &l = group.LayerLayout(int(a / 2 / experts));
-            if (l.gateScaleBytes != 2 * sizeof(float) || l.downScaleBytes != sizeof(float)) continue;
+            if (!group.exchange && (l.gateScaleBytes != 2 * sizeof(float) || l.downScaleBytes != sizeof(float))) continue;
             size_t cost = 0;
             const size_t start = ranges.size();
             for (size_t i : {a, a + 1}) {
@@ -258,12 +265,23 @@ struct MappedNVFP4Source {
         };
         // Pair by expert, not by virtual address. A partial budget should buy
         // usable gate/down pairs even when the loader interleaves layers.
+        if (group.exchange && group.layout.weightType == fastllm::FP8_E4M3) {
+            std::vector<float> scales;
+            for (const auto *weight : weights)
+                scales.insert(scales.end(), weight->scales.begin(), weight->scales.end());
+            if (cudaMalloc(&blockScales, scales.size() * sizeof(float)) != cudaSuccess ||
+                cudaMemcpy(blockScales, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaGetLastError(); Reset(); return;
+            }
+        }
         for (size_t i = 0; i < table.size() && !lowMemory && consecutive < 4; ++i) {
             const size_t a = 2 * i, b = a + 1;
             auto &d = table[i];
-            d.scale[0] = weights[a]->scales[0];
-            d.scale[1] = weights[a]->scales[1];
-            d.scale[2] = weights[b]->scales[0];
+            if (group.layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3) {
+                d.scale[0] = weights[a]->scales[0];
+                d.scale[1] = weights[a]->scales[1];
+                d.scale[2] = weights[b]->scales[0];
+            }
             if (owner[a] == SIZE_MAX || owner[b] == SIZE_MAX) continue;
             const auto *gate = resolve(a);
             if (!gate) continue;
@@ -297,7 +315,7 @@ struct MappedNVFP4Source {
             std::fprintf(stderr, "[Fastllm] NVFP4 mapping metadata unavailable, using staged uploads.\n");
             return;
         }
-        std::fprintf(stderr, "[Fastllm] NVFP4 host mapping cuda:%d: %zu/%zu experts, %zu segments, "
+        std::fprintf(stderr, "[Fastllm] Expert host mapping cuda:%d: %zu/%zu experts, %zu segments, "
             "pinned=%zu bytes, weights=%zu bytes, budget=%zu bytes, failures=%d, lowRAM=%d, last=%s.\n",
             device, mappedExperts, table.size() - (group.exchange ? group.exchange->plan.owners.size() : 0),
             registrations, pinned, covered, budget,

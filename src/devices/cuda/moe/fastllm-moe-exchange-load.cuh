@@ -10,11 +10,17 @@ static int ExchangeLimit() {
     return *option >= '0' && *option <= '9' && !*end && n <= INT_MAX ? int(n) : 0;
 }
 
+static bool ExchangeType(DataType type) {
+    return type == NVFP4_BLOCK_16_E4M3 || type == FLOAT16 || type == FP8_E4M3 ||
+           type == FP8_E4M3_BLOCK_128 || type == DATA_GGUF_FORMAT;
+}
+
 static bool ExchangeMatrix(const Data &w) {
-    return w.dataType == NVFP4_BLOCK_16_E4M3 && w.dataDevice == CPU &&
+    return ExchangeType(w.dataType) && w.dataDevice == CPU &&
         !w.isFake && !w.isDiskWeight && !w.mapFile && !w.multiDeviceData && !w.cudaData &&
         !w.isPinned && w.numasData.empty() && w.dims.size() == 2 &&
-        w.blockK == 1 && w.blockM == 16 && w.dims[0] > 0 && w.dims[1] > 0 &&
+        !w.IsRepacked && (w.dataType != NVFP4_BLOCK_16_E4M3 || (w.blockK == 1 && w.blockM == 16)) &&
+        w.dims[0] > 0 && w.dims[1] > 0 &&
         !(w.dims[0] % 128) && !(w.dims[1] % 128) && w.expansionBytes == w.GetBytes();
 }
 
@@ -38,7 +44,7 @@ std::shared_ptr<MoeExchangeLoad> BeginMoeExchangeLoad(const std::vector<std::str
 }
 
 bool StageMoeExchangeWeight(MoeExchangeLoad &load, int layer, int expert, bool down, Data &w) {
-    if (load.disabled || layer < 0 || size_t(layer) >= load.tableIds.size() || load.tableIds[layer] < 0 ||
+    if (w.dataType != NVFP4_BLOCK_16_E4M3 || load.disabled || layer < 0 || size_t(layer) >= load.tableIds.size() || load.tableIds[layer] < 0 ||
         expert < 0 || expert >= load.experts || !w.cpuData || !ExchangeMatrix(w) ||
         w.scales.size() != (down ? 1 : 2)) return false;
     const size_t bytes = w.GetBytes();

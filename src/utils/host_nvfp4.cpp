@@ -1,5 +1,7 @@
 #include "utils/host_nvfp4.h"
+#include "gguf.h"
 #include "devices/cpu/cpudevice.h"
+#include "devices/cpu/computeutils.h"
 #include "utils.h"
 #if defined(__AVX2__) && (defined(_MSC_VER) || (defined(__F16C__) && defined(__FMA__)))
 #include <immintrin.h>
@@ -10,6 +12,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <type_traits>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -273,6 +276,210 @@ void HostNVFP4DecodeRows(const Data &w, const float *input, float *output,
 #else
     throw std::runtime_error("Compact host NVFP4 decode requires AVX2, F16C and FMA");
 #endif
+}
+
+// Compact exchange homes keep the checkpoint row order. Decode each weight
+// vector once for all the tokens sharing it, retaining FP32 accumulation.
+template<int N>
+static void CanonicalRowDots(const float *weight, const float *input, int cols, float *out, int stride) {
+    int c = 0;
+    float values[N]{};
+#if defined(__AVX512F__)
+    __m512 sum[N];
+    for (auto &v : sum) v = _mm512_setzero_ps();
+    for (; c + 16 <= cols; c += 16) {
+        const auto w = _mm512_loadu_ps(weight + c);
+        for (int i = 0; i < N; ++i) sum[i] = _mm512_fmadd_ps(w, _mm512_loadu_ps(input + size_t(i)*cols + c), sum[i]);
+    }
+    for (int i = 0; i < N; ++i) values[i] = _mm512_reduce_add_ps(sum[i]);
+#elif defined(FASTLLM_HOST_NVFP4_AVX2)
+    __m256 sum[N];
+    for (auto &v : sum) v = _mm256_setzero_ps();
+    for (; c + 8 <= cols; c += 8) {
+        const auto w = _mm256_loadu_ps(weight + c);
+        for (int i = 0; i < N; ++i) sum[i] = _mm256_fmadd_ps(w, _mm256_loadu_ps(input + size_t(i)*cols + c), sum[i]);
+    }
+    for (int i = 0; i < N; ++i) {
+        float lanes[8]; _mm256_storeu_ps(lanes, sum[i]);
+        for (float v : lanes) values[i] += v;
+    }
+#endif
+    for (; c < cols; ++c) for (int i = 0; i < N; ++i) values[i] += weight[c] * input[size_t(i)*cols + c];
+    for (int i = 0; i < N; ++i) out[size_t(i)*stride] = values[i];
+}
+
+#if defined(__AVX512F__) && defined(FASTLLM_HOST_NVFP4_AVX2)
+// E4M3's seven magnitude bits occupy consecutive FP16 exponent/mantissa
+// positions. The exponent bias difference is exactly eight, including subnormals.
+template<int N>
+static void CanonicalFp8Dots(const uint8_t *weight, const float *scales, int block, const float *input,
+                             int cols, float *out, int stride) {
+    __m512 sum[N];
+    for (auto &v : sum) v = _mm512_setzero_ps();
+    for (int first = 0; first < cols; first += block) {
+        __m512 part[N];
+        for (auto &v : part) v = _mm512_setzero_ps();
+        const int end = std::min(first+block, cols);
+        for (int c = first; c < end; c += 16) {
+            auto q = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(weight+c)));
+            auto h = _mm256_or_si256(_mm256_and_si256(q, _mm256_set1_epi16(short(0x8000))),
+                                     _mm256_and_si256(_mm256_slli_epi16(q, 7), _mm256_set1_epi16(0x3f80)));
+            auto w = _mm512_mul_ps(_mm512_cvtph_ps(h), _mm512_set1_ps(256.f));
+            for (int i = 0; i < N; ++i)
+                part[i] = _mm512_fmadd_ps(w, _mm512_loadu_ps(input + size_t(i)*cols+c), part[i]);
+        }
+        const auto scale = _mm512_set1_ps(scales[first/block]);
+        for (int i = 0; i < N; ++i) sum[i] = _mm512_fmadd_ps(part[i], scale, sum[i]);
+    }
+    for (int i = 0; i < N; ++i) out[size_t(i)*stride] = _mm512_reduce_add_ps(sum[i]);
+}
+
+// Decode the K-block in registers for one routed token. Multi-row projections
+// below share the unpacked row across tokens. Both accumulate the original
+// activation in float, without a second activation quantization.
+template<class Block>
+static void SingleKQuantProjection(const Block *weights, const float *input, int cols,
+                                   int first, int last, float *output) {
+    const int blocks = cols / QK_K;
+    for (int row = first; row < last; ++row) {
+        __m512 sum = _mm512_setzero_ps();
+        for (int b = 0; b < blocks; ++b) {
+            const Block &w = weights[size_t(row)*blocks+b];
+            const float d = half_to_float(w.d);
+            for (int sub = 0; sub < 8; ++sub) {
+                float scale[2], offset = 0;
+                if constexpr (std::is_same_v<Block, block_q6_K>) {
+                    scale[0] = d*w.scales[sub*2];
+                    scale[1] = d*w.scales[sub*2+1];
+                } else {
+                    const auto *s = w.scales;
+                    const int factor = sub < 4 ? s[sub]&63 : (s[sub+4]&15) | ((s[sub-4]>>6)<<4);
+                    const int minimum = sub < 4 ? s[sub+4]&63 : (s[sub+4]>>4) | ((s[sub]>>6)<<4);
+                    scale[0] = scale[1] = d*factor;
+                    offset = half_to_float(w.dmin)*minimum;
+                }
+                for (int half = 0; half < 2; ++half) {
+                    const int pos = 16*half;
+                    __m128i codes;
+                    if constexpr (std::is_same_v<Block, block_q6_K>) {
+                        auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w.ql + (sub/4)*64 + (sub&1)*32 + pos));
+                        auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w.qh + (sub/4)*32 + pos));
+                        lo = _mm_and_si128(_mm_srli_epi16(lo, (sub&2)*2), _mm_set1_epi8(15));
+                        hi = _mm_and_si128(_mm_srli_epi16(hi, (sub&3)*2), _mm_set1_epi8(3));
+                        codes = _mm_sub_epi8(_mm_or_si128(lo, _mm_slli_epi16(hi,4)), _mm_set1_epi8(32));
+                    } else {
+                        codes = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w.qs + (sub/2)*32 + pos));
+                        codes = _mm_and_si128(_mm_srli_epi16(codes, (sub&1)*4), _mm_set1_epi8(15));
+                        if constexpr (std::is_same_v<Block, block_q5_K>) {
+                            const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w.qh + pos));
+                            const auto set = _mm_and_si128(_mm_srli_epi16(hi, sub), _mm_set1_epi8(1));
+                            codes = _mm_or_si128(codes, _mm_slli_epi16(set,4));
+                        }
+                    }
+                    const auto q = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(codes));
+                    auto v = _mm512_mul_ps(q, _mm512_set1_ps(scale[half]));
+                    if constexpr (!std::is_same_v<Block, block_q6_K>) v = _mm512_sub_ps(v, _mm512_set1_ps(offset));
+                    sum = _mm512_fmadd_ps(v, _mm512_loadu_ps(input + b*QK_K + sub*32 + pos), sum);
+                }
+            }
+        }
+        output[row-first] = _mm512_reduce_add_ps(sum);
+    }
+}
+#endif
+
+// Apply a row kernel to all routed tokens, sharing each weight vector across its tile.
+template<class F>
+static void ForProjectionRows(int count, F dot) {
+    int i = 0;
+    auto tile = [&](auto n) {
+        dot(i, n);
+        i += decltype(n)::value;
+    };
+    while (i + 8 <= count) tile(std::integral_constant<int, 8>{});
+    if (i + 4 <= count) tile(std::integral_constant<int, 4>{});
+    if (i + 2 <= count) tile(std::integral_constant<int, 2>{});
+    if (i < count) tile(std::integral_constant<int, 1>{});
+}
+
+static void CanonicalProjection(const Data &w, const uint8_t *payload, const float *input,
+                                int count, int first, int last, float *out) {
+    const int cols = w.dims[1], stride = last - first;
+    if (w.dataType == FLOAT16) {
+        MultiThreadLinearFloat32Float16Op(const_cast<float *>(input),
+            reinterpret_cast<uint16_t *>(const_cast<uint8_t *>(payload)) + size_t(first)*cols,
+            nullptr, out, count, cols, stride, 0, stride).Run();
+        return;
+    }
+#if defined(__AVX512F__) && defined(FASTLLM_HOST_NVFP4_AVX2)
+    if (w.dataType == DATA_GGUF_FORMAT && count == 1 && cols % QK_K == 0) {
+        switch (w.ggmlType) {
+            case GGML_TYPE_Q4_K: return SingleKQuantProjection(reinterpret_cast<const block_q4_K *>(payload), input, cols, first, last, out);
+            case GGML_TYPE_Q5_K: return SingleKQuantProjection(reinterpret_cast<const block_q5_K *>(payload), input, cols, first, last, out);
+            case GGML_TYPE_Q6_K: return SingleKQuantProjection(reinterpret_cast<const block_q6_K *>(payload), input, cols, first, last, out);
+        }
+    }
+#endif
+    thread_local std::vector<float> decoded;
+    decoded.resize(cols);
+    for (int row = first; row < last; ++row) {
+        if (w.dataType == FP8_E4M3) {
+#if defined(__AVX512F__) && defined(FASTLLM_HOST_NVFP4_AVX2)
+            if (cols % 16 == 0 && w.blockM % 16 == 0) {
+                const auto *q = payload + size_t(row)*cols;
+                const auto *scales = w.scales.data() + size_t(row / w.blockK) * ((cols+w.blockM-1)/w.blockM);
+                ForProjectionRows(count, [&](int i, auto n) {
+                    CanonicalFp8Dots<decltype(n)::value>(q, scales, w.blockM, input + size_t(i)*cols, cols,
+                                                         out + size_t(i)*stride + row-first, stride);
+                });
+                continue;
+            }
+#endif
+            static constexpr FP8E4M3ToFP32Manager lut;
+            const int blocks = (cols + w.blockM - 1) / w.blockM;
+            const uint8_t *q = payload + size_t(row)*cols;
+            for (int b = 0; b < blocks; ++b) {
+                const float scale = w.scales[size_t(row / w.blockK)*blocks + b];
+                int c = b*w.blockM, end = std::min(cols, c+w.blockM);
+                for (; c < end; ++c) decoded[c] = lut.dict[q[c]] * scale;
+            }
+        } else {
+            const auto type = static_cast<ggml_type>(w.ggmlType);
+            ggml_type_to_float(type)(payload + row * ggml_row_size(type, cols), decoded.data(), cols);
+        }
+        ForProjectionRows(count, [&](int i, auto n) {
+            CanonicalRowDots<decltype(n)::value>(decoded.data(), input + size_t(i)*cols, cols,
+                                                 out + size_t(i)*stride + row-first, stride);
+        });
+    }
+}
+
+static void CanonicalExpertRows(const Data &w, const uint8_t *payload, const float *input, float *output,
+                                int count, int first, int last, bool gate, DataType activation) {
+    CanonicalProjection(w, payload, input, count, first, last, output);
+    const size_t elements = size_t(count) * (last-first);
+    const auto round = [activation](float v) { return activation == FLOAT16 ? half_to_float(float_to_half(v)) : v; };
+    if (gate) {
+        thread_local std::vector<float> up;
+        up.resize(elements);
+        const int offset = w.dims[0]/2;
+        CanonicalProjection(w, payload, input, count, first+offset, last+offset, up.data());
+        for (size_t i = 0; i < elements; ++i) {
+            const float g = round(output[i]);
+            output[i] = round(g / (1.f + std::exp(-g)) * round(up[i]));
+        }
+    } else if (activation == FLOAT16) {
+        for (size_t i = 0; i < elements; ++i) output[i] = round(output[i]);
+    }
+}
+
+void HostExchangeDecodeRows(const Data &w, const float *input, float *output,
+                            int first, int last, bool gate, DataType activation, const uint8_t *payload) {
+    if (w.dataType == NVFP4_BLOCK_16_E4M3) {
+        HostNVFP4DecodeRows(w, input, output, first, last, gate, activation, payload);
+    } else {
+        CanonicalExpertRows(w, payload, input, output + first, 1, first, last, gate, activation);
+    }
 }
 
 void HostNVFP4HalfToFloat(const uint16_t *src, float *dst, size_t count) {

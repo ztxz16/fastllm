@@ -6,6 +6,9 @@ namespace fastllm {
 size_t HostExpertPinBudget(const char *luid, unsigned nodeMask, size_t &pageSize);
 bool HostExpertPinHeadroom();
 bool HostNVFP4DecodeSupported(DataType activation);
+// CPU branch of a typed exchange. Payload is the current physical host home.
+void HostExchangeDecodeRows(const Data &weight, const float *input, float *output,
+                            int first, int last, bool gate, DataType activation, const uint8_t *payload);
 void HostNVFP4DecodeRows(const Data &weight, const float *input, float *output,
                          int first, int last, bool gate, DataType activation,
                          const uint8_t *payload = nullptr);

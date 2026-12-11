@@ -1,8 +1,11 @@
 #include "utils/kernel_registry.h"
+#include "utils/host_nvfp4.h"
 #include "fastllm.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-moe-prefetch.h"
+#include "devices/cuda/fastllm-moe-exchange.h"
+#include "devices/cuda/host-nvfp4-graph.h"
 #include "devices/cuda/fastllm-cuda-moe-cache-stats.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #include "gguf.h"
@@ -1306,6 +1309,134 @@ static void CpuExpertReference(const float *input, float *output,
             1, inter, hidden, 0, hidden / nodes).Run();
 }
 
+static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGML_TYPE_Q4_K) {
+    using namespace fastllm;
+    constexpr int dim = 256, experts = 24, topk = 4;
+    std::vector<std::unique_ptr<Data>> owned;
+    std::vector<Data *> table(2 * (experts + 1));
+    std::vector<std::vector<uint8_t>> original;
+    std::vector<std::vector<float>> decoded;
+    for (int expert = 0; expert < experts; ++expert) for (int part = 0; part < 2; ++part) {
+        const int rows = part ? dim : 2 * dim;
+        const int seed = expert * 2 + part + 1;
+        std::unique_ptr<Data> w;
+        if (dtype == DATA_GGUF_FORMAT) {
+            w = Weight(part ? GGML_TYPE_Q6_K : gateType, rows, dim, seed);
+            const uint16_t scale = __half_as_ushort(__float2half(.0001f * (1 + seed % 3)));
+            for (int b = 0; b < rows * dim / 256; ++b) {
+                if (part) reinterpret_cast<block_q6_K *>(w->cpuData)[b].d = scale;
+                else if (gateType == GGML_TYPE_Q5_K) {
+                    auto &q = reinterpret_cast<block_q5_K *>(w->cpuData)[b];
+                    q.d = q.dmin = scale;
+                } else {
+                    auto &q = reinterpret_cast<block_q4_K *>(w->cpuData)[b];
+                    q.d = q.dmin = scale;
+                }
+            }
+        } else {
+            w = std::make_unique<Data>(dtype, std::vector<int>{rows, dim});
+            w->Allocate(false);
+            if (dtype == FLOAT16) {
+                for (int i=0; i<rows*dim; ++i)
+                    reinterpret_cast<half *>(w->cpuData)[i] = __float2half(.03f*std::sin(.007f*i + seed));
+            } else {
+                w->blockK = w->blockM = 128;
+                w->scales.resize(rows/128 * (dim/128));
+                for (size_t j=0; j<w->scales.size(); ++j) w->scales[j] = .0001f * (1 + (seed+j)%13);
+                for (int i=0; i<rows*dim; ++i) w->cpuData[i] = (i+seed)%127 | ((i/7+seed)%2 ? 128 : 0);
+            }
+        }
+        if (dtype == DATA_GGUF_FORMAT) decoded.push_back(Decode(*w));
+        else {
+            auto &values = decoded.emplace_back(rows * dim);
+            for (int i = 0; i < rows * dim; ++i) {
+                if (dtype == FLOAT16) values[i] = float(reinterpret_cast<half *>(w->cpuData)[i]);
+                else {
+                    const unsigned code = w->cpuData[i], exp = (code >> 3) & 15, frac = code & 7;
+                    values[i] = (code & 128 ? -1.f : 1.f) * std::ldexp(float(exp ? 8 + frac : frac), exp ? int(exp) - 10 : -9) *
+                        w->scales[(i / dim / 128) * (dim / 128) + i % dim / 128];
+                }
+            }
+        }
+        if (expert == 0 && HostNVFP4DecodeSupported(FLOAT32)) {
+            float x[dim], actual[dim]{};
+            for (int c = 0; c < dim; ++c) x[c] = std::cos(c*.09f);
+            const int first = 17, last = dim-3;
+            HostExchangeDecodeRows(*w, x, actual, first, last, part == 0, FLOAT32, w->cpuData);
+            const auto &values = decoded.back();
+            auto dot = [&](int row) {
+                double sum = 0;
+                for (int c = 0; c < dim; ++c) sum += double(values[row*dim+c])*x[c];
+                return sum;
+            };
+            double error = 0, norm = 0;
+            for (int row = first; row < last; ++row) {
+                double ref = dot(row);
+                if (!part) ref = (ref / (1.0 + std::exp(-ref))) * dot(row+dim);
+                error += std::pow(ref-actual[row],2); norm += ref*ref;
+            }
+            Require(norm > 0 && error < norm*1e-8, "CPU expert projection disagrees with unpacked FP64 reference");
+        }
+        original.emplace_back(w->cpuData, w->cpuData + w->GetBytes());
+        table[2 + expert*2 + part] = w.get(); owned.push_back(std::move(w));
+    }
+    const size_t record = table[2]->GetBytes() + table[3]->GetBytes() +
+        sizeof(float) * (table[2]->scales.size() + table[3]->scales.size());
+    SetMoeCudaCacheBytes(16 * ((record + 127)/128*128));
+    // A resident layer must really be on this GPU. Reject the plan before moving any expert.
+    Require(HostNVFP4Graph::PrepareExchange({table, table}, {"cpu", "cuda:0"}, 0, topk).empty(),
+            "typed exchange accepted CPU weights as a resident GPU layer");
+    Require(owned.front()->cpuData != nullptr, "rejected placement took ownership of a weight");
+    Require(PrepareMoeExchange({table}, {"cpu"}, 0, topk), "typed exchange not mounted");
+    for (auto &w : owned) Require(!w->cpuData && IsMoeExchangeWeight(w.get()), "host shadow survived");
+    for (int rows : {1, 8, 65}) {
+        Data x(FLOAT16, {rows, dim}), ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk}), a, b;
+        Gpu(x); Gpu(ids); Gpu(scores);
+        std::vector<half> input(rows*dim), got(input.size()), ref(input.size());
+        std::vector<int> ix(rows*topk); std::vector<float> s(ix.size());
+        for (int i=0; i<int(input.size()); ++i) input[i] = __float2half(std::cos(i*.09f));
+        for (int i=0; i<int(ix.size()); ++i) { ix[i] = (11 + i*5) % experts; s[i] = .1f * (1+i%topk); }
+        Cuda(cudaMemcpy(x.cudaData,input.data(),input.size()*sizeof(half),cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(ids.cudaData,ix.data(),ix.size()*sizeof(int),cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(scores.cudaData,s.data(),s.size()*sizeof(float),cudaMemcpyHostToDevice));
+        Require(RunMoeExchange(x,ids,scores,a,table.data(),int(table.size())), "exchange projection failed");
+        Require(RunCachedMoeRows(x,ids,scores,b,table.data(),int(table.size())), "indexed reference failed");
+        Cuda(cudaMemcpy(got.data(),a.cudaData,got.size()*sizeof(half),cudaMemcpyDeviceToHost));
+        Cuda(cudaMemcpy(ref.data(),b.cudaData,ref.size()*sizeof(half),cudaMemcpyDeviceToHost));
+        if (rows == 1)
+            CheckReference(GGML_TYPE_F16, FLOAT16, 0, rows, dim, dim, topk, decoded, input, s, ix, got, false, false);
+        double diff=0, norm=0;
+        for (size_t i=0;i<got.size();++i) { double x=float(ref[i]); diff+=std::pow(float(got[i])-x,2); norm+=x*x; }
+        Require(norm>0 && diff<norm*(dtype == DATA_GGUF_FORMAT ? .0016 : .000025), "typed prefill disagrees with indexed reference");
+    }
+    {
+        // The model passes a three-dimensional boundary to the captured
+        // single-token operator. Change routes without changing its addresses.
+        Data x(FLOAT32, {1, 1, dim}), ids(INT32, {1, topk}), scores(FLOAT32, {1, topk}), output;
+        Gpu(x); Gpu(ids); Gpu(scores);
+        std::vector<float> input(dim), actual(dim), s(topk);
+        std::vector<int32_t> ix(topk);
+        for (int i = 0; i < dim; ++i) input[i] = std::cos(i * .09f);
+        for (int i = 0; i < topk; ++i) s[i] = .1f * (i + 1);
+        Cuda(cudaMemcpy(x.cudaData, input.data(), dim * sizeof(float), cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(scores.cudaData, s.data(), topk * sizeof(float), cudaMemcpyHostToDevice));
+        HostNVFP4Graph graph;
+        Require(graph.Prepare(0, table, x, ids, scores, output), "typed expert graph not captured");
+        for (int step = 0; step < 12; ++step) {
+            for (int k = 0; k < topk; ++k) ix[k] = (step * 3 + k * 5) % experts;
+            Cuda(cudaMemcpy(ids.cudaData, ix.data(), topk * sizeof(int32_t), cudaMemcpyHostToDevice));
+            Require(graph.Launch(0), "typed expert graph replay failed");
+            graph.Finish();
+            Cuda(cudaMemcpy(actual.data(), output.cudaData, dim * sizeof(float), cudaMemcpyDeviceToHost));
+            CheckReference(GGML_TYPE_F16, FLOAT32, step, 1, dim, dim, topk, decoded, input, s, ix, actual, false, false);
+        }
+    }
+    FastllmCudaReleaseMoeCache(table.data(),int(table.size()));
+    for (size_t i=0;i<owned.size();++i)
+        Require(owned[i]->cpuData && !std::memcmp(original[i].data(),owned[i]->cpuData,original[i].size()), "restored the wrong expert bytes");
+    SetMoeCudaCacheBytes(0);
+}
+
 // Native safetensors carry no GGUF metadata. Check the same NUMA bytes as
 // indexed decode projections and as interleaved, directly reusable prefill rows.
 static void RunNativeHalfCache() {
@@ -2206,6 +2337,11 @@ int main(int argc, char **argv) {
             fastllm::SetThreads(4);
             RunPrefillCached(0, true);
             std::puts("PASS: native cached GGUF prefill, independent CPU oracle and cache reuse"); return 0;
+        }
+        if (argc > 1 && std::strcmp(argv[1], "--typed-exchange") == 0) {
+            for (auto type : {fastllm::FLOAT16, fastllm::FP8_E4M3, fastllm::DATA_GGUF_FORMAT}) CheckTypedExchange(type);
+            CheckTypedExchange(fastllm::DATA_GGUF_FORMAT, GGML_TYPE_Q5_K);
+            std::puts("PASS: typed exchange swaps, grouped projections and exact restoration"); return 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--native-fp16-cache") == 0) {
             fastllm::SetThreads(4);

@@ -138,14 +138,20 @@ with on-demand refills remains available through the cache operator without
 NUMA registration. Decode and verification batches of up to nine rows use
 the cache; larger prefill batches retain the configured CPU/NUMA backend.
 
-### Single-GPU NVFP4 hybrid decode
+### Single-GPU expert exchange
 
 Qwen4 can use a single GPU cache for both prefill and graph decode with
 `--moe_device cpu` or a supported NUMA placement. Set
 `FASTLLM_MOE_EXCHANGE=auto` before loading to distribute compact experts
-between host memory and GPU slots. The loader can release the original
-host payload after the handoff. Exchange is opt-in. Ineligible layouts and
-placements keep their existing weight storage.
+between host memory and GPU slots within the configured expert-cache budget.
+Supported sources include compact NVFP4, native FP16, block-scaled E4M3
+and supported canonical GGUF expert pairs. Layers with different GGUF
+gate/up or down encodings share the byte budget across compatible pools.
+An exclusive GPU slot owns its expert payload and releases the original host
+allocation. An eviction transfers that payload to the incoming expert's former
+host allocation. NVFP4 can stage exclusive slots during loading. Other formats
+release their host payloads during cache preparation. Exchange is opt-in.
+Ineligible layouts and placements keep their existing weight storage.
 
 `FASTLLM_NVFP4_PIN_MB=auto` registers eligible host ranges within the
 available budget (automatic with exchange). A numeric MiB limit caps

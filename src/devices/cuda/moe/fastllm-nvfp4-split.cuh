@@ -392,9 +392,22 @@ struct NVFP4Split {
     std::condition_variable wake;
     bool replay = false;
 
+    // Scale host bandwidth for wider records. The compact NVFP4 engine
+    // already saturates its small decode projections with eight workers.
+    static int DecodeWorkers(const OffloadGroup &g) {
+        int desired = 8;
+        if (g.exchange && g.layout.weightType != fastllm::NVFP4_BLOCK_16_E4M3) {
+            const auto bytes = g.layout.gateBytes + g.layout.downBytes;
+            // K-quants also unpack per-subblock integer scales and minima.
+            const size_t bytesPerWorker = g.layout.weightType == fastllm::DATA_GGUF_FORMAT ? 128u<<10 : 256u<<10;
+            desired = int(std::clamp<size_t>((bytes + bytesPerWorker-1) / bytesPerWorker, 8, 32));
+        }
+        return std::max(1, std::min(desired, fastllm::GetThreads()));
+    }
+
     NVFP4Split(OffloadGroup &g, DeviceCache &c, int routes, fastllm::DataType activation)
         : group(g), ownerCache(c), type(activation), topk(routes),
-          threads(std::max(1, std::min(8, fastllm::GetThreads()))),
+          threads(DecodeWorkers(g)),
           hidden(g.layout.hidden), inter(g.layout.inter) {}
 
     ~NVFP4Split() {
@@ -476,8 +489,8 @@ struct NVFP4Split {
         intermediate.resize(size_t(topk) * inter);
         helpers.Start(threads - 1, [this](RowQueue::Batch batch) { Project(batch); });
         worker = std::thread([this] { Run(); });
-        std::fprintf(stderr, "[Fastllm] NVFP4 adaptive graph split enabled: %d CPU workers, "
-            "%d layers, %d routes, activation=%d.\n", threads, int(group.tableKeys.size()), topk, int(type));
+        std::fprintf(stderr, "[Fastllm] %s adaptive graph split enabled: %d CPU workers, "
+            "%d layers, %d routes, activation=%d.\n", FormatName(group.layout), threads, int(group.tableKeys.size()), topk, int(type));
         return true;
     }
 
@@ -503,7 +516,8 @@ struct NVFP4Split {
         CopyMappedNVFP4Experts<true><<<kMappedBlocks, kMappedThreads, 0, side>>>(
             c.pageableSource->compact.deviceTable, c.records, c.missExperts, c.missSlots, c.missCount,
             c.slotOffsets, l.recordStride, l.downOffset, l.scalesOffset, unsigned(l.gateBytes / 16),
-            unsigned(l.downBytes / 16), view, 0);
+            unsigned(l.downBytes / 16), view, 0, c.pageableSource->compact.blockScales,
+            unsigned((l.gateScaleBytes + l.downScaleBytes) / sizeof(float)));
         checkCudaErrors("NVFP4 promotion copy", cudaGetLastError());
         checkCudaErrors("NVFP4 promotion fence", cudaEventRecord(promotionsDone, side));
         try {
@@ -527,7 +541,7 @@ struct NVFP4Split {
             float *mid = intermediate.data() + size_t(i) * inter;
             const float *src = p ? p->vectors + size_t(i)*hidden : input;
             float *dst = p ? p->vectors + size_t(i)*hidden : output + size_t(host->routes[i])*hidden;
-            fastllm::HostNVFP4DecodeRows(weight, gate ? src : mid,
+            fastllm::HostExchangeDecodeRows(weight, gate ? src : mid,
                 gate ? mid : dst, first, last, gate, p ? p->type : type, payload);
         });
     }
@@ -644,8 +658,14 @@ struct NVFP4Split {
                     cache.missCount, cache.slotOffsets, topk, cache.copyLaunch, stream)) return false;
         } else if (!EnsureCachedExperts(&group, &cache, table, step->gpuIds, topk, stream)) return false;
         bool dependentDown = false;
-        if (!LaunchNVFP4Cache<T>(x, gate, out, group.layout, cache, scores, topk, perExpert,
-                                 {}, &dependentDown)) return false;
+        const auto &layout = group.LayerLayout(table);
+        if (layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3) {
+            if (!LaunchNVFP4Cache<T>(x, gate, out, layout, cache, scores, topk, perExpert,
+                                     {}, &dependentDown)) return false;
+        } else {
+            const auto *backend = FindExpertCacheBackend(layout.weightType);
+            if (!backend || !backend->compute(x, gate, out, layout, cache, scores, topk, perExpert)) return false;
+        }
         if constexpr (std::is_same_v<T, float>) {
             if (hidden == 2048 && topk == 8 &&
                 !((uintptr_t(mappedOutput) | uintptr_t(perExpert) | uintptr_t(out.cudaData)) & 15)) {

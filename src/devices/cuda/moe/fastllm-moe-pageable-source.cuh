@@ -472,11 +472,13 @@ struct PageableExpertSource {
             if (temporary) {
                 CopyMappedNVFP4Experts<true, false><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
                     compact.deviceTable, destination, experts, slots, count, slotOffsets, l.recordStride,
-                    l.downOffset, l.scalesOffset, unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), view, base);
+                    l.downOffset, l.scalesOffset, unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), view, base,
+                    compact.blockScales, unsigned((l.gateScaleBytes + l.downScaleBytes) / sizeof(float)));
             } else {
                 CopyMappedNVFP4Experts<true, true><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
                     compact.deviceTable, destination, experts, slots, count, slotOffsets, l.recordStride,
-                    l.downOffset, l.scalesOffset, unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), view, base);
+                    l.downOffset, l.scalesOffset, unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), view, base,
+                    compact.blockScales, unsigned((l.gateScaleBytes + l.downScaleBytes) / sizeof(float)));
             }
             return cudaGetLastError() == cudaSuccess;
         }

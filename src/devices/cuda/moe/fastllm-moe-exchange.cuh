@@ -68,6 +68,12 @@ __global__ void SeedNVFP4Reuse(const NVFP4PromptTable *prompt, fastllm::NVFP4Reu
     key = {epoch, key.Recent(epoch) | touches[lane]};
 }
 
+bool HostExchangeProjectionSupported(const fastllm::Data &weight) {
+    using namespace fastllm;
+    return weight.dataType == FLOAT16 || weight.dataType == FP8_E4M3 ||
+           (weight.dataType == DATA_GGUF_FORMAT && ggml_type_to_float(static_cast<ggml_type>(weight.ggmlType)));
+}
+
 struct ExpertExchange {
     int device, topk, limit;
     bool numa, seeded = false, active = false, discard = false;
@@ -143,7 +149,7 @@ struct ExpertExchange {
     }
 
     bool Plan(const OffloadGroup &group, DeviceCache &cache) {
-        if (cache.slotOffsets || !group.layerLayouts.empty() ||
+        if (cache.slotOffsets ||
             !plan.Init(int(group.tableKeys.size()), group.layout.experts, cache.slots, topk, limit))
             return false;
         view.exclusive = int(plan.owners.size());
@@ -181,10 +187,11 @@ struct ExpertExchange {
             int key = plan.owners[slot];
             auto *dst = cache.records + size_t(slot) * l.recordStride;
             const auto &gate = *tensors[2 * key], &down = *tensors[2 * key + 1];
-            const float scales[3] = {gate.scales[0], gate.scales[1], down.scales[0]};
+
             if ((gate.cpuData && cudaMemcpy(dst, gate.cpuData, l.gateBytes, cudaMemcpyHostToDevice) != cudaSuccess) ||
                 (down.cpuData && cudaMemcpy(dst + l.downOffset, down.cpuData, l.downBytes, cudaMemcpyHostToDevice) != cudaSuccess) ||
-                cudaMemcpy(dst + l.scalesOffset, scales, sizeof(scales), cudaMemcpyHostToDevice) != cudaSuccess)
+                (l.gateScaleBytes && cudaMemcpy(dst + l.scalesOffset, gate.scales.data(), l.gateScaleBytes, cudaMemcpyHostToDevice) != cudaSuccess) ||
+                (l.downScaleBytes && cudaMemcpy(dst + l.scalesOffset + l.gateScaleBytes, down.scales.data(), l.downScaleBytes, cudaMemcpyHostToDevice) != cudaSuccess))
                 return false;
             slots[key] = slot;
         }

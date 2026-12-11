@@ -3,26 +3,8 @@
 #include "devices/disk/diskdevice.h"
 
 namespace fastllm {
-std::vector<bool> HostNVFP4Graph::PrepareExchange(const std::vector<std::vector<Data *>> &layers,
-        const std::vector<std::string> &placements, int device, int topk, MoeExchangeLoad *load) {
-    if (!ExchangeLimit()) {
-        if (load) CancelMoeExchangeLoad(*load);
-        return {};
-    }
-    auto compact = placements;
-    for (auto &p : compact) if (p == "numa" || p.rfind("numa:", 0) == 0) p = "cpu";
-    auto mask = StagedLayers(layers, compact, device, load);
-    if (mask.empty()) {
-        if (load) CancelMoeExchangeLoad(*load);
-        return {};
-    }
-    if (!PrepareMoeExchange(layers, placements, device, topk, load)) return {};
-    return mask;
-}
-
-std::vector<bool> HostNVFP4Graph::StagedLayers(const std::vector<std::vector<Data *>> &layers,
-                                              const std::vector<std::string> &placements, int device,
-                                              const MoeExchangeLoad *load) {
+static std::vector<bool> CheckHostGraphLayers(const std::vector<std::vector<Data *>> &layers,
+        const std::vector<std::string> &placements, int device, const MoeExchangeLoad *load, bool exchange) {
     if (device < 0 || layers.empty() || layers.size() != placements.size() ||
         layers.front().size() < 4 || !layers.front()[2] || !layers.front()[3]) return {};
     const auto &gate = layers.front()[2]->dims, &down = layers.front()[3]->dims;
@@ -35,7 +17,8 @@ std::vector<bool> HostNVFP4Graph::StagedLayers(const std::vector<std::vector<Dat
         const auto &table = layers[layer];
         const auto &placement = placements[layer];
         const bool disk = placement == "disk";
-        const bool host = disk || placement == "cpu";
+        const bool numa = placement == "numa" || placement.rfind("numa:", 0) == 0;
+        const bool host = disk || placement == "cpu" || (exchange && numa);
         if (!host && placement != "cuda") {
             std::map<int, int> ratios;
             if (placement.compare(0, 5, "cuda:") != 0 ||
@@ -44,9 +27,12 @@ std::vector<bool> HostNVFP4Graph::StagedLayers(const std::vector<std::vector<Dat
         if (table.size() != layers.front().size() || table.size() % 2 || table[0] || table[1]) return {};
         for (size_t i = 2; i < table.size(); ++i) {
             auto *w = table[i];
-            if (!w || w->dataType != NVFP4_BLOCK_16_E4M3 || w->dims != (i % 2 ? down : gate) ||
+            if (!w || w->dims != (i % 2 ? down : gate) ||
                 w->multiDeviceData || !w->numasData.empty() || w->isDiskWeight != disk) return {};
-            if (host) {
+            if (w->dataType != NVFP4_BLOCK_16_E4M3 && (!exchange || disk || !ExchangeType(w->dataType))) return {};
+            if (host && exchange && !disk && w->dataType != NVFP4_BLOCK_16_E4M3) {
+                if (!w->cpuData || !ExchangeMatrix(*w)) return {};
+            } else if (host) {
                 if (w->dataDevice != CPU || w->blockK != 1 || w->blockM != 16 ||
                     w->scales.size() != (i % 2 ? 1 : 2) ||
                     (disk ? !CopyDiskNVFP4Record(*w, nullptr) :
@@ -61,6 +47,22 @@ std::vector<bool> HostNVFP4Graph::StagedLayers(const std::vector<std::vector<Dat
     }
     if (std::find(staged.begin(), staged.end(), true) == staged.end()) return {};
     return staged;
+}
+
+std::vector<bool> HostNVFP4Graph::PrepareExchange(const std::vector<std::vector<Data *>> &layers,
+        const std::vector<std::string> &placements, int device, int topk, MoeExchangeLoad *load) {
+    auto mask = ExchangeLimit() ? CheckHostGraphLayers(layers, placements, device, load, true) : std::vector<bool>{};
+    if (mask.empty()) {
+        if (load) CancelMoeExchangeLoad(*load);
+        return {};
+    }
+    if (!PrepareMoeExchange(layers, placements, device, topk, load)) return {};
+    return mask;
+}
+
+std::vector<bool> HostNVFP4Graph::StagedLayers(const std::vector<std::vector<Data *>> &layers,
+        const std::vector<std::string> &placements, int device, const MoeExchangeLoad *load) {
+    return CheckHostGraphLayers(layers, placements, device, load, false);
 }
 
 struct HostNVFP4Graph::Impl {
@@ -86,7 +88,7 @@ struct HostNVFP4Graph::Impl {
     int32_t *ids = nullptr;
     uint8_t *records = nullptr;
     Data gateOutput;
-    std::shared_ptr<NVFP4Split> split;
+    std::vector<std::shared_ptr<NVFP4Split>> splits;
 #ifdef _WIN32
     std::vector<std::weak_ptr<PageableExpertSource>> producers;
 #endif
@@ -211,9 +213,12 @@ void *HostNVFP4Graph::ParallelChild(int layer, void *independent) {
 void *HostNVFP4Graph::Prepare(int layer, const std::vector<Data *> &table, const Data &input,
                               const Data &index, const Data &score, Data &output) {
     if (void *graph = Child(layer)) return graph;
-    if (table.size() < 4 || !table[2] || !table[3] ||
-        table[2]->dataDevice != CPU || table[3]->dataDevice != CPU ||
-        table[2]->dataType != NVFP4_BLOCK_16_E4M3 || table[3]->dataType != NVFP4_BLOCK_16_E4M3 ||
+    if (table.size() < 4 || !table[2] || !table[3]) return nullptr;
+    int tableId = -1;
+    auto *group = FindGroup(table.data(), static_cast<int>(table.size()), &tableId);
+    if (table[2]->dataDevice != CPU || table[3]->dataDevice != CPU ||
+        ((table[2]->dataType != NVFP4_BLOCK_16_E4M3 || table[3]->dataType != NVFP4_BLOCK_16_E4M3) &&
+         (!group || !group->exchange || !group->exchange->active)) ||
         table[2]->dims.size() != 2 || table[3]->dims.size() != 2) return nullptr;
     const int routes = index.Count(0);
     if (!input.cudaData || !score.cudaData || !index.cudaData || routes < 1 || routes > kMaxTopK ||
@@ -221,8 +226,6 @@ void *HostNVFP4Graph::Prepare(int layer, const std::vector<Data *> &table, const
         (index.dataType != INT32 && index.dataType != INT32PARAM) ||
         input.Count(0) != table[2]->dims[1] ||
         (input.dataType != FLOAT32 && input.dataType != FLOAT16 && input.dataType != BFLOAT16)) return nullptr;
-    int tableId = -1;
-    auto *group = FindGroup(table.data(), static_cast<int>(table.size()), &tableId);
     if (group && group->layout.swigluLimit != 0.f) return nullptr;
     auto &s = *impl;
     if (!s.Allocate(*table[2], *table[3], routes, input.dataType)) return nullptr;
@@ -239,8 +242,13 @@ void *HostNVFP4Graph::Prepare(int layer, const std::vector<Data *> &table, const
     if (group && group->exchange && (!cache || !group->exchange->active ||
         group->exchange->topk != routes || group->exchange->device != s.device)) return nullptr;
     if (!cache && !s.PrepareGather()) return nullptr;
-    const bool adaptive = cache && NVFP4CpuSplitEnabled() &&
-        routes > 1 && SupportsNVFP4WideDecode(group->layout) && HostNVFP4DecodeSupported(input.dataType);
+    // Indexed FP8 only exposes per-expert partials for FP32 activations.
+    const bool typedSplit = group && group->exchange &&
+        HostExchangeProjectionSupported(*table[2]) && HostExchangeProjectionSupported(*table[3]) &&
+        (table[2]->dataType != FP8_E4M3 || input.dataType == FLOAT32);
+    const bool adaptive = cache && NVFP4CpuSplitEnabled() && routes > 1 &&
+        HostNVFP4DecodeSupported(input.dataType) &&
+        ((group->layout.weightType == NVFP4_BLOCK_16_E4M3 && SupportsNVFP4WideDecode(group->layout)) || typedSplit);
     if (adaptive && !cache->nvfp4Split) {
         try {
             auto plan = std::make_shared<NVFP4Split>(*group, *cache, routes, input.dataType);
@@ -251,20 +259,29 @@ void *HostNVFP4Graph::Prepare(int layer, const std::vector<Data *> &table, const
         }
     }
     const bool split = adaptive && cache->nvfp4Split && cache->nvfp4Split->topk == routes &&
-        cache->nvfp4Split->type == input.dataType && (!s.split || s.split == cache->nvfp4Split);
-    if (split) s.split = cache->nvfp4Split;
+        cache->nvfp4Split->type == input.dataType;
+    if (split && std::find(s.splits.begin(), s.splits.end(), cache->nvfp4Split) == s.splits.end())
+        s.splits.push_back(cache->nvfp4Split);
     auto stream = cudaStreamPerThread;
     if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return nullptr;
     const float *scores = static_cast<const float *>(score.cudaData);
+    // Indexed expert kernels take a two-dimensional token matrix. The model
+    // graph may retain a batch/sequence axis on the same stable storage.
+    Data x, y;
+    x.FakeFrom(input, 0); x.Resize({1, s.layout.hidden});
+    y.FakeFrom(output, 0); y.Resize(x.dims);
     bool ok;
     if (split) {
         const auto *ids = static_cast<const int32_t *>(index.cudaData);
         ok = input.dataType == FLOAT16
-            ? s.split->Capture<half>(*cache, tableId, input, ids, scores, s.gateOutput, output)
-            : s.split->Capture<float>(*cache, tableId, input, ids, scores, s.gateOutput, output);
+            ? cache->nvfp4Split->Capture<half>(*cache, tableId, x, ids, scores, s.gateOutput, y)
+            : cache->nvfp4Split->Capture<float>(*cache, tableId, x, ids, scores, s.gateOutput, y);
     } else if (cache) {
-        ok = EnsureCachedExperts(group, cache, tableId, static_cast<const int32_t *>(index.cudaData), routes, stream) &&
-             ComputeNVFP4Cache(input, s.gateOutput, output, group->layout, *cache, scores, routes, nullptr);
+        const auto &layout = group->LayerLayout(tableId);
+        const auto *backend = FindExpertCacheBackend(layout.weightType);
+        ok = backend && EnsureCachedExperts(group, cache, tableId,
+                 static_cast<const int32_t *>(index.cudaData), routes, stream) &&
+             backend->compute(x, s.gateOutput, y, layout, *cache, scores, routes, nullptr);
     } else {
         ok = cudaMemcpyAsync(s.ids, index.cudaData, routes * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
             cudaLaunchHostFunc(stream, Impl::Gather, child.get()) == cudaSuccess &&
@@ -293,7 +310,7 @@ void *HostNVFP4Graph::Prepare(int layer, const std::vector<Data *> &table, const
 }
 
 void HostNVFP4Graph::WakeForReplay() {
-    if (impl->split) impl->split->WakeForReplay();
+    for (auto &split : impl->splits) split->WakeForReplay();
 #ifdef _WIN32
     for (auto &p : impl->producers)
         if (auto source = p.lock()) source->WakeForReplay();
@@ -305,13 +322,14 @@ bool HostNVFP4Graph::Launch(int layer) {
     return cudaGraphLaunch(impl->layers.at(layer)->exec, cudaStreamPerThread) == cudaSuccess;
 }
 void HostNVFP4Graph::OverlapCacheUpdate(const std::function<void()> &tail) {
-    if (impl->split) impl->split->OverlapCacheUpdate(tail);
-    else tail();
+    if (impl->splits.empty()) { tail(); return; }
+    for (size_t i = 1; i < impl->splits.size(); ++i) impl->splits[i]->OverlapCacheUpdate([] {});
+    impl->splits.front()->OverlapCacheUpdate(tail);
 }
 void HostNVFP4Graph::Finish() {
     if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
         throw std::runtime_error("Host NVFP4 graph execution failed");
     if (impl->failure) std::rethrow_exception(impl->failure);
-    if (impl->split) impl->split->Observe();
+    for (auto &split : impl->splits) split->Observe();
 }
 }
