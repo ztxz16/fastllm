@@ -2059,8 +2059,22 @@ struct AttentionCase {
 };
 enum class SimtKernel { Chunked, Reference, Fp8Lookup, Fp4Lookup };
 
+constexpr int QsaTcHeadTile(int groups) {
+    return groups <= 8 || (groups % 8 == 0 && groups != 16) ? 8 : 16;
+}
+constexpr int QsaTcChunk(int headTile, fastllm::DataType kvType) {
+    return headTile == 8 && kvType != fastllm::FP4_E2M1 ? 128 : 64;
+}
+int QsaScratchSplits(int width, int groups, fastllm::DataType kvType, bool fixedTc) {
+    // SIMT and autotune candidates can use 64 keys per split. A fixed MMA
+    // dispatch can reserve exactly the partials consumed by its merge.
+    const int chunk = fixedTc ? QsaTcChunk(QsaTcHeadTile(groups), kvType) : 64;
+    return 1 + (width - 1) / chunk;
+}
+
 template<int D, int H, int Chunk, SimtKernel kernel = SimtKernel::Chunked>
 void LaunchAttention(const AttentionCase &c) {
+    static_assert(Chunk >= 64, "Update the QSA scratch bound for a smaller SIMT tile");
     const int splits = (c.g.budget + c.g.ratio - 2 + Chunk) / Chunk;
     const int tiles = (c.g.heads / c.g.keyHeads + H - 1) / H;
     auto runTyped = [&](auto typeTag) {
@@ -2178,27 +2192,17 @@ bool RunAttention(void *opaque, int impl) {
     }
     if (impl == 3) {
         if (!c.allowTC) return false;
-        auto launchChunk = [&](auto dTag, auto hTag) {
+        const int headTile = QsaTcHeadTile(groups);
+        auto launchMma = [&](auto dTag) {
             constexpr int D = decltype(dTag)::value;
-            constexpr int H = decltype(hTag)::value;
             // Packed FP4 expands in registers. Shorter splits provide more independent
             // CTAs to hide the scale and code loads at decode and verification sizes.
-            if constexpr (H == 8) {
-                if (c.kvType == fastllm::FP4_E2M1) LaunchAttentionTC<D, H, 64>(c);
-                else LaunchAttentionTC<D, H, 128>(c);
-            } else LaunchAttentionTC<D, H, 64>(c);
+            if (QsaTcChunk(headTile, c.kvType) == 128) LaunchAttentionTC<D, 8, 128>(c);
+            else if (headTile == 8) LaunchAttentionTC<D, 8, 64>(c);
+            else LaunchAttentionTC<D, 16, 64>(c);
         };
-        if (c.g.dim == 256) {
-            if (groups <= 8 || (groups % 8 == 0 && groups != 16))
-                launchChunk(std::integral_constant<int, 256>{}, std::integral_constant<int, 8>{});
-            else
-                launchChunk(std::integral_constant<int, 256>{}, std::integral_constant<int, 16>{});
-        } else {
-            if (groups <= 8 || (groups % 8 == 0 && groups != 16))
-                launchChunk(std::integral_constant<int, 128>{}, std::integral_constant<int, 8>{});
-            else
-                launchChunk(std::integral_constant<int, 128>{}, std::integral_constant<int, 16>{});
-        }
+        if (c.g.dim == 256) launchMma(std::integral_constant<int, 256>{});
+        else launchMma(std::integral_constant<int, 128>{});
         return cudaPeekAtLastError() == cudaSuccess;
     }
     auto launch = [&](auto dimension, auto heads, auto chunk) {
@@ -2534,7 +2538,8 @@ bool FastllmCudaQwen4QSABatchGraph(
         });
     if (actType == BFLOAT16 && kvType != BFLOAT16) return false;
     if (actType == FLOAT16 && kvType == BFLOAT16) return false;
-    const int splits = allowTC ? (width + 31) / 32 : (width + 63) / 64;
+    const bool tune = actType == FLOAT16 && kvType == FLOAT16 && kernels::Enabled();
+    const int splits = QsaScratchSplits(width, heads / keyHeads, kvType, allowTC && !tune);
     Data query(actType,{rows,heads,headDim}), indexQuery(actType,{rows,indexHeads,indexDim}),
         indices(INT32,{rows,pagedDecode ? budget/ratio+1 : width}), scratch(FLOAT32,{rows,splits,heads,headDim+2});
     output.dataType = actType;output.UpdateUnitSize();output.Resize({1,rows,heads*headDim});
@@ -2599,7 +2604,7 @@ bool FastllmCudaQwen4QSABatchGraph(
     AttentionCase operation{&packs,g,query.cudaData,queryGate.cudaData,
         (const int32_t*)indices.cudaData,(float*)scratch.cudaData,output.cudaData,rows,allowTC,nullptr,kvType,actType};
     int selected = allowTC ? 3 : (Qwen4IsQuantizedKV(kvType) ? 2 : 0);
-    if (actType == FLOAT16 && kvType == FLOAT16 && kernels::Enabled()) {
+    if (tune) {
         kernels::Signature signature{{15,FastllmCudaRuntimeArch(),device,rows,heads,keyHeads,headDim,width,
             int64_t(requests.size()),cacheLayouts | (allowTC ? 4 : 0),maxPageLength,maxRequestRows}};
         kernels::CudaOutputsCase trial{{&operation,RunAttention,[](void *ctx,int impl) {
@@ -2760,11 +2765,10 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
                    (reinterpret_cast<uintptr_t>(Qwen4CachePayload(*r.value)) % 16 == 0) &&
                    (r.key->strides[0] % 8 == 0 && r.value->strides[0] % 8 == 0);
         });
-    const int splits = kvSupportsTC ? (width + 31) / 32 : (width + 63) / 64;
     Data query(actType, {rows, heads, headDim}), indexQuery(actType, {rows, indexHeads, indexDim}),
-        indices(INT32, {rows, width}), scratch(FLOAT32, {rows, splits, heads, headDim + 2});
+        indices(INT32, {rows, width});
     output.dataType = actType; output.UpdateUnitSize(); output.Resize({1, rows, heads * headDim});
-    for (Data *d : {&query, &indexQuery, &indices, &scratch, &output}) {
+    for (Data *d : {&query, &indexQuery, &indices, &output}) {
         d->ToDevice(CUDA, std::vector<int>{device}, false);
         d->Allocate(false);
     }
@@ -2780,6 +2784,9 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
             projectIndex, projectQkv);
 
     const bool allowTC = kvSupportsTC && (reinterpret_cast<uintptr_t>(queryGate.cudaData) % 16 == 0);
+    const int splits = QsaScratchSplits(width, heads / keyHeads, kvType, allowTC);
+    Data scratch(FLOAT32, {rows, splits, heads, headDim + 2});
+    scratch.ToDevice(CUDA, {device}, false); scratch.Allocate(false);
 
     AttentionCase operation{nullptr, g, query.cudaData, queryGate.cudaData,
         (const int32_t*)indices.cudaData, (float*)scratch.cudaData, output.cudaData,
