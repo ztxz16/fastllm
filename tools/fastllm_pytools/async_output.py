@@ -2,6 +2,7 @@
 import asyncio
 import atexit
 import ctypes
+import logging
 import threading
 from collections import defaultdict, deque
 
@@ -10,6 +11,21 @@ _registry_lock = threading.Lock()
 _batch_tokens = 64
 _symbols = ("get_response_generation_llm_model", "abort_response_generation_llm_model",
             "wake_response_output_llm_model", "fetch_responses_llm_model")
+
+
+class ModelOutputUnavailable(RuntimeError):
+    """The model cannot currently deliver generation output."""
+
+
+def _abort_failed_request(lib, model, handle, generation=0):
+    try:
+        if not generation:
+            generation = lib.get_response_generation_llm_model(model, handle)
+        if generation:
+            lib.abort_response_generation_llm_model(model, handle, generation)
+    except Exception:
+        # A cleanup error must not strand consumers waiting for the original failure.
+        logging.exception("Could not abort model %s request %s after output failure", model, handle)
 
 
 def _configure(lib):
@@ -73,6 +89,7 @@ class _Reader:
         self.commands = deque()
         self.stopping = False
         self.stopped = False
+        self.unavailable = None
         self.in_read = False
         self.wake_scheduled = False
         self.thread = threading.Thread(target=self.run, name="fastllm-output", daemon=True)
@@ -82,6 +99,10 @@ class _Reader:
         with self.condition:
             if self.stopping or self.stopped:
                 if command == "add":
+                    if self.unavailable:
+                        raise ModelOutputUnavailable(self.unavailable)
+                    if self.stopping:
+                        raise ModelOutputUnavailable("Model output reader was closed")
                     raise RuntimeError("Model output reader is closed")
                 return
             self.commands.append((command, stream))
@@ -124,11 +145,19 @@ class _Reader:
                     stream.cancelled = True
                     self.post("remove", stream)
 
+    def native_available(self):
+        # A zero-request, zero-timeout fetch checks the runtime's shutdown flag
+        # without consuming any stream's tokens or changing its wake version.
+        return self.lib.fetch_responses_llm_model(
+            self.model, None, None, 0, 1, None, 0, None, 0, 0,
+            ctypes.byref(ctypes.c_uint64())) == 0
+
     def run(self):
         entries = {}
         version = ctypes.c_uint64(0)
         capacity = 0
-        failure = RuntimeError("Model output reader was closed")
+        failure = ModelOutputUnavailable("Model output reader was closed")
+        retried = False
         try:
             while True:
                 with self.condition:
@@ -179,8 +208,15 @@ class _Reader:
                 finally:
                     with self.condition:
                         self.in_read = False
+                if ready == -1:
+                    # The native core returns -1 before consuming any tokens.
+                    if not retried and self.native_available():
+                        retried = True
+                        continue
+                    raise ModelOutputUnavailable("Native model output is unavailable (fetch returned -1)")
                 if ready < 0:
                     raise RuntimeError("Native model output reader stopped (%d)" % ready)
+                retried = False
                 packets = []
                 for i in range(ready):
                     row, offset, length, status, cached, missed, generated = records[i*7:i*7+7]
@@ -196,10 +232,20 @@ class _Reader:
         finally:
             with self.condition:
                 self.in_read = False
+                if not self.stopping and isinstance(failure, ModelOutputUnavailable):
+                    self.unavailable = str(failure)
                 self.stopped = True
                 pending = [stream for command, stream in self.commands if command == "add"]
                 self.commands.clear()
-            self.dispatch([(stream, failure) for stream in list(entries.values()) + pending])
+            streams = list(entries.values()) + pending
+            if self.unavailable:
+                logging.error("Model %s output stopped with %d registered and %d pending streams: %s",
+                              self.model, len(entries), len(pending), self.unavailable)
+                for handle in {stream.handle for stream in streams}:
+                    registered = entries.get(handle)
+                    _abort_failed_request(self.lib, self.model, handle,
+                                          registered.generation if registered else 0)
+            self.dispatch([(stream, failure) for stream in streams])
 
     def close(self):
         with self.condition:
@@ -210,16 +256,41 @@ class _Reader:
         self.thread.join()
 
 
+def _available_reader(key):
+    # Called under _registry_lock. Only a failed reader needs a native probe.
+    reader = _readers.get(key)
+    if reader is not None and reader.unavailable:
+        reader.thread.join()
+        if not reader.native_available():
+            raise ModelOutputUnavailable(reader.unavailable)
+        del _readers[key]
+        return None
+    return reader
+
+
+def check_output_available(lib, model):
+    key = (id(lib), model)
+    reader = _readers.get(key)
+    if reader is not None and reader.unavailable:
+        with _registry_lock:
+            _available_reader(key)
+
+
 def open_output_stream(lib, model, handle):
     """Return None for an older core, preserving its per-request fetch implementation."""
     key = (id(lib), model)
     with _registry_lock:
-        reader = _readers.get(key)
-        if reader is None:
-            if not _configure(lib):
-                return None
-            reader = _readers[key] = _Reader(lib, model)
-        return OutputStream(reader, handle)
+        try:
+            reader = _available_reader(key)
+            if reader is None:
+                if not _configure(lib):
+                    return None
+                reader = _readers[key] = _Reader(lib, model)
+            return OutputStream(reader, handle)
+        except ModelOutputUnavailable:
+            # Admission and registration can straddle a reader failure.
+            _abort_failed_request(lib, model, handle)
+            raise
 
 
 def close_output_reader(lib, model):

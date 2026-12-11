@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from test_async_output import Backend
 from test_qwen35_reasoning import (
     FakeQwen35Model, RawRequest, completion, request,
 )
@@ -138,6 +139,16 @@ class NativeContextLengthTest(unittest.IsolatedAsyncioTestCase):
         model._decode_fastllm_token = lambda token: b"prompt too long"
         return model
 
+    def output_backend(self, tokens, status):
+        native = Backend()
+        native.create(7)
+        native.publish(7, tokens, status)
+        native.can_fetch_response_llm_model = Mock(return_value=True)
+        native.fetch_response_llm_model = Mock(side_effect=[*tokens, status])
+        native.abort_response_llm_model = Mock()
+        self.addCleanup(self.llm.async_output.close_output_reader, native, 123)
+        return native
+
     async def test_native_error_raises_and_discards_failed_tokenizer_cache(self):
         for hf in (False, True):
             for save_history in (False, True):
@@ -145,10 +156,7 @@ class NativeContextLengthTest(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(hf=hf, save_history=save_history,
                                       asynchronous=asynchronous):
                         model = self.make_model(hf, save_history)
-                        native = Mock()
-                        native.can_fetch_response_llm_model.return_value = True
-                        native.fetch_response_llm_model.return_value = -2
-                        native.fetch_response_tokens_batch_llm_model.return_value = -2
+                        native = self.output_backend([], -2)
                         with patch.object(self.llm, "fastllm_lib", native):
                             with self.assertRaises(PromptTooLongError):
                                 if asynchronous:
@@ -158,6 +166,7 @@ class NativeContextLengthTest(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn(7, model.current_tokenizer_cache)
                         model.tokenizer_cache.add.assert_not_called()
                         native.abort_response_llm_model.assert_not_called()
+                        self.assertEqual(native.cancelled, [])
 
     async def test_native_normal_text_and_end_are_unchanged(self):
         for hf in (False, True):
@@ -166,17 +175,7 @@ class NativeContextLengthTest(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(hf=hf, save_history=save_history,
                                       asynchronous=asynchronous):
                         model = self.make_model(hf, save_history)
-                        native = Mock()
-                        native.can_fetch_response_llm_model.return_value = True
-                        native.fetch_response_llm_model.side_effect = [42, -1]
-                        batches = iter([42, -1])
-
-                        def fetch_batch(model_id, handle, buffer, capacity):
-                            token = next(batches)
-                            buffer[0] = token
-                            return 1 if token >= 0 else token
-
-                        native.fetch_response_tokens_batch_llm_model.side_effect = fetch_batch
+                        native = self.output_backend([42], -1)
                         with patch.object(self.llm, "fastllm_lib", native):
                             if asynchronous:
                                 chunks = [chunk async for chunk in model.stream_response_handle_async(7)]

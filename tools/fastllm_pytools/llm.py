@@ -25,8 +25,10 @@ except ImportError:
     from inkling2_multimodal import image_messages, image_payload
 
 try:
+    from . import async_output
     from .generation_errors import PromptTooLongError
 except ImportError:
+    import async_output
     from generation_errors import PromptTooLongError
 
 try:
@@ -1492,6 +1494,8 @@ def try_load_hf_tokenizer(path):
     return ret
 
 class model:
+    _released = False
+
     def __init__ (self, path : str,
                   id : int = -99999,
                   dtype : str = "float16",
@@ -2912,6 +2916,7 @@ class model:
                         tool_call_constraint: Optional[Dict[str, Any]] = None,
                         clover_options: Optional[Dict[str, Any]] = None,
                         session_key: Optional[str] = None, _prepared_input_ids = None):
+        self.check_output_available()
         session_bytes = (session_key or "").encode("utf-8")
         if len(session_bytes) > 512 or b"\0" in session_bytes:
             raise ValueError("session key must contain at most 512 UTF-8 bytes without NUL")
@@ -3390,14 +3395,18 @@ class model:
                 yield cur
 
     async def stream_response_handle_async(self, handle, response_statistics = None):
+        if self._released:
+            raise async_output.ModelOutputUnavailable("Model has been released")
+        source = None
+        history = self.current_tokenizer_cache.get(handle) if self.save_history else None
         try:
-            from .async_output import open_output_stream
-        except ImportError:
-            from async_output import open_output_stream
-        source = open_output_stream(fastllm_lib, self.model, handle)
-        try:
+            source = async_output.open_output_stream(fastllm_lib, self.model, handle)
             async for text in self._stream_response_handle_async(handle, response_statistics, source):
                 yield text
+        except async_output.ModelOutputUnavailable:
+            if history is not None and self.current_tokenizer_cache.get(handle) is history:
+                self.current_tokenizer_cache.pop(handle)
+            raise
         finally:
             if source is not None:
                 source.close()
@@ -3640,12 +3649,14 @@ class model:
     def disable_adapter(self):
         fastllm_lib.disable_adapter(self.model)
     
+    def check_output_available(self):
+        if self._released:
+            raise async_output.ModelOutputUnavailable("Model has been released")
+        async_output.check_output_available(fastllm_lib, self.model)
+
     def release_memory(self):
-        try:
-            from .async_output import close_output_reader
-        except ImportError:
-            from async_output import close_output_reader
-        close_output_reader(fastllm_lib, self.model)
+        self._released = True
+        async_output.close_output_reader(fastllm_lib, self.model)
         fastllm_lib.release_memory(self.model)
     
     def configure_host_prefix_cache(self, size_bytes: int = 0, *, kv_bytes=None, swa_bytes=None):

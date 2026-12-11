@@ -37,8 +37,10 @@ from .structured_output import (prepare_structured_output,
                                 validate_structured_output)
 
 try:
+    from ..async_output import ModelOutputUnavailable
     from ..generation_errors import PromptTooLongError
 except ImportError:
+    from async_output import ModelOutputUnavailable
     from generation_errors import PromptTooLongError
 
 try:
@@ -226,6 +228,9 @@ class FastLLmCompletion:
       return ErrorResponse(message=message,
                             type=err_type,
                             code=status_code.value)
+
+  def _model_unavailable_response(self, error):
+      return self.create_error_response(str(error), "server_error", HTTPStatus.SERVICE_UNAVAILABLE)
 
   def _normalize_sampling_args(self, top_p: float, top_k: int, temperature: float):
       do_sample = True
@@ -1210,8 +1215,13 @@ class FastLLmCompletion:
           message=f"The model `{request.model}` does not exist.",
           err_type="NotFoundError",
           status_code=HTTPStatus.NOT_FOUND)
-    else:
-      return None
+    check = getattr(self.model, "check_output_available", None)
+    if check is not None:
+      try:
+        check()
+      except ModelOutputUnavailable as error:
+        return self._model_unavailable_response(error)
+    return None
 
   def _build_message_content(
       self, parts: List[Dict[str, Any]]
@@ -3232,6 +3242,8 @@ class FastLLmCompletion:
       try:
           input_token_len, handle = await self._launch_api_request(
               messages, launch_kwargs, raw_request, parser_request)
+      except ModelOutputUnavailable as error:
+          return self._model_unavailable_response(error)
       except (ValueError, TemplateError) as error:
           # Deterministic input/template failures must reach the SDK as a 400.
           # An uncaught exception becomes a 500, which Claude Code retries.
@@ -3260,6 +3272,9 @@ class FastLLmCompletion:
                   input_token_len, parser_request,
                   response_statistics = response_statistics,
                   emit_reasoning_content = emit_reasoning_content)
+          except ModelOutputUnavailable as e:
+              self._release_conversation_handle(request_id, handle)
+              return self._model_unavailable_response(e)
           except PromptTooLongError as e:
               self._release_conversation_handle(request_id, handle)
               return self.create_error_response(str(e))
@@ -3478,6 +3493,8 @@ class FastLLmCompletion:
       try:
           input_token_len, handle = await self._launch_api_request(
               messages, launch_kwargs, raw_request, effective_request)
+      except ModelOutputUnavailable as error:
+          return self._model_unavailable_response(error)
       except (ValueError, TemplateError) as error:
           # Invalid input must not trigger the client's HTTP 500 retry loop.
           return self.create_error_response(
@@ -3514,6 +3531,9 @@ class FastLLmCompletion:
                   input_token_len, think = need_think_prefix,
                   emit_reasoning_content = emit_reasoning_content,
                   response_statistics = response_statistics)
+          except ModelOutputUnavailable as e:
+              self._release_conversation_handle(request_id, handle)
+              return self._model_unavailable_response(e)
           except PromptTooLongError as e:
               self._release_conversation_handle(request_id, handle)
               return self.create_error_response(str(e))
@@ -4020,6 +4040,10 @@ class FastLLmCompletion:
                                                    exclude_none = True)
                 yield f"data: {flush_data}\n\n"
         yield f"data: {data}\n\n"
+      except ModelOutputUnavailable as e:
+        self._release_conversation_handle(request_id, handle)
+        error = self._model_unavailable_response(e)
+        yield f"data: {json.dumps({'error': error.model_dump()})}\n\n"
       except ValueError as e:
         # A native context error is terminal: fetching it already freed the
         # backend handle, which another request may have reused.
@@ -4331,15 +4355,15 @@ class FastLLmCompletion:
           yield self._create_anthropic_sse_event(
               "message_stop",
               MessageStopEvent())
-      except ValueError as e:
-          if isinstance(e, PromptTooLongError):
+      except (ValueError, ModelOutputUnavailable) as e:
+          if isinstance(e, (PromptTooLongError, ModelOutputUnavailable)):
               self._release_conversation_handle(request_id, handle)
           elif self._abort_conversation_handle(request_id, handle):
               logging.info(f"Abort failed Anthropic streaming request: {request_id}")
           error_data = json.dumps({
               "type": "error",
               "error": {
-                  "type": "invalid_request_error",
+                  "type": "api_error" if isinstance(e, ModelOutputUnavailable) else "invalid_request_error",
                   "message": str(e),
               }
           })

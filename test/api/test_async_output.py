@@ -191,5 +191,56 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
     async def test_old_core_falls_back(self):
         self.assertIsNone(transport.open_output_stream(object(),1,123))
 
+    async def test_transient_stop_keeps_tokens_and_reader(self):
+        real_fetch = self.lib.fetch_responses_llm_model.fn
+        calls = []
+        def fetch(*args):
+            calls.append(args[3])
+            return -1 if len(calls) == 1 else real_fetch(*args)
+        self.lib.fetch_responses_llm_model.fn = fetch
+        stream = self.stream(1)
+        self.lib.publish(1, [7, 8], -1)
+        self.assertEqual((await self.read_all(stream))[0], [7, 8])
+        self.assertEqual(calls[:3], [1, 0, 1])
+        self.assertFalse(stream.reader.stopped)
+
+    async def test_shutdown_and_recovery_do_not_poison_new_requests(self):
+        real_fetch = self.lib.fetch_responses_llm_model.fn
+        self.lib.fetch_responses_llm_model.fn = lambda *args: -1
+        with self.assertLogs(level="ERROR"), self.assertRaises(transport.ModelOutputUnavailable):
+            stream = self.stream(1)
+            await self.read_all(stream)
+        for _ in range(3):
+            with self.assertRaises(transport.ModelOutputUnavailable):
+                transport.check_output_available(self.lib, 1)
+        self.assertFalse(stream.reader.thread.is_alive())
+        self.lib.fetch_responses_llm_model.fn = real_fetch
+        transport.check_output_available(self.lib, 1)
+        new = self.stream(2)
+        self.lib.publish(2, [9], -1)
+        self.assertEqual((await self.read_all(new))[0], [9])
+        self.assertIsNot(new.reader, stream.reader)
+
+    async def test_failing_batch_with_live_probe_only_retries_once(self):
+        calls = []
+        def fetch(*args):
+            calls.append(args[3])
+            return -1 if args[3] else 0
+        self.lib.fetch_responses_llm_model.fn = fetch
+        with self.assertLogs(level="ERROR"), self.assertRaises(transport.ModelOutputUnavailable):
+            await self.read_all(self.stream(1))
+        self.assertEqual(calls, [1, 0, 1])
+        self.assertEqual(self.lib.cancelled, [(1, 1)])
+
+    async def test_failed_abort_still_delivers_the_reader_error(self):
+        def failed_abort(*args):
+            raise RuntimeError("request cleanup failed")
+
+        self.lib.fetch_responses_llm_model.fn = lambda *args: -1
+        self.lib.abort_response_generation_llm_model.fn = failed_abort
+        with self.assertLogs(level="ERROR"), self.assertRaisesRegex(
+                transport.ModelOutputUnavailable, "fetch returned -1"):
+            await asyncio.wait_for(self.read_all(self.stream(1)), 1)
+
 
 if __name__ == '__main__': unittest.main()

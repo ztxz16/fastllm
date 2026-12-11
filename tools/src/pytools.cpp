@@ -19,6 +19,7 @@
 #include <csignal>
 #include <cstdint>
 #include <exception>
+#include <shared_mutex>
 #include <string>
 
 #ifdef USE_CUDA
@@ -354,27 +355,45 @@ extern "C" {
         int RegisterLocked(std::unique_ptr<fastllm::basellm> model) {
             auto &entries = Entries();
             const int handle = static_cast<int>(entries.size());
-            entries.push_back(std::move(model));
+            entries.push_back(std::make_unique<Entry>(std::move(model)));
             return handle;
         }
 
-        fastllm::basellm *GetModel(int handle) {
+        fastllm::basellm *GetModel(int handle, std::shared_lock<std::shared_mutex> *outputLock = nullptr) {
             std::lock_guard<std::mutex> guard(locker);
             auto &entries = Entries();
-            return handle >= 0 && size_t(handle) < entries.size() ? entries[handle].get() : nullptr;
+            if (handle < 0 || size_t(handle) >= entries.size() || !entries[handle]) return nullptr;
+            auto &entry = *entries[handle];
+            if (outputLock) *outputLock = std::shared_lock<std::shared_mutex>(entry.outputMutex);
+            return entry.model.get();
         }
 
         std::unique_ptr<fastllm::basellm> TakeModel(int handle) {
-            std::lock_guard<std::mutex> guard(locker);
-            auto &entries = Entries();
-            if (handle < 0 || size_t(handle) >= entries.size()) return nullptr;
-            return std::move(entries[handle]);
+            std::unique_ptr<Entry> entry;
+            {
+                std::lock_guard<std::mutex> guard(locker);
+                auto &entries = Entries();
+                if (handle < 0 || size_t(handle) >= entries.size()) return nullptr;
+                entry = std::move(entries[handle]);
+            }
+            if (!entry || !entry->model) return nullptr;
+            // New output calls can no longer find the model. Wake outstanding
+            // reads and wait for them without holding the registry lock.
+            entry->model->WakeResponseOutput();
+            std::unique_lock<std::shared_mutex> drained(entry->outputMutex);
+            return std::move(entry->model);
         }
 
     private:
-        static std::vector<std::unique_ptr<fastllm::basellm>> &Entries() {
+        struct Entry {
+            explicit Entry(std::unique_ptr<fastllm::basellm> m) : model(std::move(m)) {}
+            std::unique_ptr<fastllm::basellm> model;
+            std::shared_mutex outputMutex;
+        };
+
+        static std::vector<std::unique_ptr<Entry>> &Entries() {
             // Destroy models before the backend registries used by their destructors.
-            static std::vector<std::unique_ptr<fastllm::basellm>> entries;
+            static std::vector<std::unique_ptr<Entry>> entries;
             return entries;
         }
     };
@@ -808,6 +827,7 @@ extern "C" {
         // and process-wide caches are still alive instead of deferring it to
         // ModelManager's static destruction during interpreter shutdown.
         auto model = models.TakeModel(modelId);
+        if (!model) return;
         model.reset();
 #ifdef USE_NUMAS
         fastllm::ClearNumasMoeRuntimeCache();
@@ -1500,15 +1520,20 @@ extern "C" {
     }
 
     DLL_EXPORT uint64_t get_response_generation_llm_model(int modelId, int handleId) {
-        return models.GetModel(modelId)->GetResponseGeneration(handleId);
+        std::shared_lock<std::shared_mutex> lock;
+        auto *model = models.GetModel(modelId, &lock);
+        return model ? model->GetResponseGeneration(handleId) : 0;
     }
 
     DLL_EXPORT void abort_response_generation_llm_model(int modelId, int handleId, uint64_t generation) {
-        if (generation) models.GetModel(modelId)->AbortResponse(handleId, generation);
+        if (!generation) return;
+        std::shared_lock<std::shared_mutex> lock;
+        if (auto *model = models.GetModel(modelId, &lock)) model->AbortResponse(handleId, generation);
     }
 
     DLL_EXPORT void wake_response_output_llm_model(int modelId) {
-        models.GetModel(modelId)->WakeResponseOutput();
+        std::shared_lock<std::shared_mutex> lock;
+        if (auto *model = models.GetModel(modelId, &lock)) model->WakeResponseOutput();
     }
 
     DLL_EXPORT int fetch_responses_llm_model(int modelId, const int *handles,
@@ -1516,7 +1541,10 @@ extern "C" {
             int *tokens, int tokenCapacity, int *records, int recordCapacity,
             int timeoutMs, uint64_t *version) {
         if (!version) return -2;
-        return models.GetModel(modelId)->FetchResponses(handles, generations, requests,
+        std::shared_lock<std::shared_mutex> lock;
+        auto *model = models.GetModel(modelId, &lock);
+        if (!model) return -1;
+        return model->FetchResponses(handles, generations, requests,
             maxTokensPerRequest, tokens, tokenCapacity, records, recordCapacity, timeoutMs, *version);
     }
 
