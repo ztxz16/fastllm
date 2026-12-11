@@ -2334,7 +2334,7 @@ bool FastllmCudaQwen4QSABatchGraph(
         indexQueryNorm.Count(0) != indexDim || indexKeyNorm.Count(0) != indexDim) return false;
     std::vector<Requests> packs;
     int rows = 0, capacity = 0, cacheLayouts = 0, maxPageLength = 0, maxRequestRows = 0;
-    std::set<const void*> owners;
+    std::set<const void*> owners, pagedBlockOwners;
     for (const auto &r : requests) {
         if (!r.key || !r.value || !r.tailKeys || !r.tailPositions || !r.blocks || !r.positions ||
             !r.meta || !r.scores || !r.selected || r.rows <= 0 || r.rows > INT_MAX - rows) return false;
@@ -2342,8 +2342,16 @@ bool FastllmCudaQwen4QSABatchGraph(
             !Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners)) return false;
         for (const Data *d : std::vector<const Data*>{r.tailKeys,r.tailPositions,r.blocks,r.positions,r.scores})
             if (!onDevice(*d,FLOAT32)) return false;
-        for (const Data *d : {r.tailKeys,r.tailPositions,r.blocks,r.scores,r.selected})
-            if (!owners.insert(d->cudaData).second || &output == d) return false;
+        for (const Data *d : {r.tailKeys,r.tailPositions,r.blocks,r.scores,r.selected}) {
+            if (&output == d) return false;
+            if (d == r.blocks && Qwen4HasIndexPages(*r.blocks)) {
+                if (!r.blocks->pagedKVCacheData || !r.blocks->pagedKVCacheData->auxiliaryPages ||
+                    !onDevice(*r.blocks->pagedKVCacheData->auxiliaryPages, FLOAT32) ||
+                    !pagedBlockOwners.insert(r.blocks->cudaData).second) return false;
+            } else if (!owners.insert(d->cudaData).second) {
+                return false;
+            }
+        }
         const auto &tailCapacity = r.tailKeys->expansionDims.empty() ? r.tailKeys->dims : r.tailKeys->expansionDims;
         const auto &positionCapacity = r.tailPositions->expansionDims.empty() ? r.tailPositions->dims : r.tailPositions->expansionDims;
         if (!onDevice(*r.meta,INT32) || r.meta->Count(0) < 1 || !onDevice(*r.selected,INT32) ||
