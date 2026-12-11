@@ -222,11 +222,12 @@ static bool TrySharedQuantizedProjections(const Data &input, Data *const *weight
 
 static bool TryMultiLinear(const Data &input, const Data *const *weights,
                     Data *const *outputs, int count, bool independent) {
-    if (!independent && (input.dims.size() < 2 || input.dims[1] != 1) && !kernels::Enabled()) return false;
+    const bool isBf16 = (input.dataType == DataType::BFLOAT16);
+    if (!isBf16 && !independent && (input.dims.size() < 2 || input.dims[1] != 1) && !kernels::Enabled()) return false;
     if (weights == nullptr || outputs == nullptr ||
         count < 2 || count > 4 ||
         input.dataDevice != DataDevice::CUDA ||
-        input.dataType != DataType::FLOAT16 ||
+        (input.dataType != DataType::FLOAT16 && !isBf16) ||
         input.cudaData == nullptr || input.multiDeviceData ||
         input.dims.empty() || input.dims.back() <= 0) {
         return false;
@@ -239,13 +240,14 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
         inputCount != (uint64_t)rows * columns) {
         return false;
     }
+    if (isBf16 && rows > 8) return false;
     const int device = input.dataDeviceIds.empty()
         ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
     for (int i = 0; i < count; i++) {
         const Data *weight = weights[i];
         if (weight == nullptr || outputs[i] == nullptr ||
             weight->dataDevice != DataDevice::CUDA ||
-            weight->dataType != DataType::FLOAT16 ||
+            weight->dataType != input.dataType ||
             weight->cudaData == nullptr ||
             weight->multiDeviceData || weight->dims.size() != 2 ||
             weight->dims[0] <= 0 || weight->dims[1] != columns ||
@@ -260,9 +262,12 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
         std::vector<int> dims = input.dims;
         dims.back() = weights[i]->dims[0];
         if (!PrepareOutput(
-                *outputs[i], DataType::FLOAT16, dims, device)) {
+                *outputs[i], input.dataType, dims, device)) {
             return false;
         }
+    }
+    if (isBf16) {
+        return FastllmCudaBf16MultiLinear(input, weights, outputs, count);
     }
     return FastllmCudaHalfMultiLinear(
         input, weights, outputs, count);
@@ -424,6 +429,9 @@ bool TryProjectQsa(const Data &input, Data *const *weights, Data *const *outputs
 }
 
 bool TryProjectQsaWithIndexer(const Data &input, Data *const *weights, Data *const *outputs) {
+    if (input.dataType == DataType::BFLOAT16 && TryMultiLinear(input, weights, outputs, 4, true)) {
+        return true;
+    }
     return TrySharedQuantizedProjections(input, weights, outputs, 4, {});
 }
 
@@ -473,6 +481,28 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
 #if !defined(USE_ROCM)
     if (TryPackedHyperRead(input, block, previousInjection, norm, down, up, inject,
             residual, mixed, injection, mixedType, groups, eps)) return true;
+    if (groups == 4 && input.dataDevice == CUDA && input.dataType == FLOAT32 &&
+        !input.dims.empty() && input.dims.back() == 8192 &&
+        down.dataType == BFLOAT16 && up.dataType == BFLOAT16 &&
+        (!inject || inject->dataType == BFLOAT16) && norm.dataType == FLOAT32 &&
+        (mixedType == BFLOAT16 || mixedType == FLOAT32) &&
+        bool(inject) == bool(injection) &&
+        bool(block) == bool(residual) && bool(block) == bool(previousInjection)) {
+        CudaDeviceScope guard(input.dataDeviceIds);
+        for (Data *w : {&norm, &down, &up, inject})
+            if (w) w->ToDevice(CUDA, input.dataDeviceIds);
+        auto mixedDims = input.dims; mixedDims.back() /= groups;
+        auto injectDims = input.dims; injectDims.back() = groups;
+        const int device = FastllmCudaGetDevice();
+        bool ready = PrepareOutput(mixed, mixedType, mixedDims, device);
+        if (residual && residual != &input) ready = ready && PrepareOutput(*residual, FLOAT32, input.dims, device);
+        if (injection) ready = ready && PrepareOutput(*injection, FLOAT32, injectDims, device);
+        if (ready && FastllmCudaQwen4HyperReadBf16(
+                input, block, previousInjection, norm, down, up, inject,
+                residual, mixed, injection, groups, eps)) {
+            return true;
+        }
+    }
 #endif
     if (kernels::Enabled() && groups > 0 && input.dataDevice == CUDA && input.dataType == FLOAT32 &&
         !input.dims.empty() && input.dims.back() > 0 && input.dims.back() % groups == 0 && down.dataType == FLOAT16 && up.dataType == FLOAT16 &&

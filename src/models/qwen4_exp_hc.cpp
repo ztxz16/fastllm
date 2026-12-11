@@ -151,6 +151,7 @@ namespace fastllm {
         fastllm::Qwen4HyperCombineRMSNorm(
             hyperInput, blockOutput, injectionWeights, normWeight,
             this->rms_norm_eps, this->hcCount, output, normalized,
-            normalizedStorage, DataType::FLOAT16);
+            normalizedStorage,
+            this->dataType == DataType::BFLOAT16 ? DataType::BFLOAT16 : DataType::FLOAT16);
     }
 }

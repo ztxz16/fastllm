@@ -2223,6 +2223,15 @@ bool FastllmCudaHalfMatMulFloat16(const fastllm::Data &input, fastllm::Data &wei
 bool FastllmCudaHalfMultiLinear(
     const fastllm::Data &input, const fastllm::Data *const *weights,
     fastllm::Data *const *outputs, int count);
+bool FastllmCudaBf16MultiLinear(
+    const fastllm::Data &input, const fastllm::Data *const *weights,
+    fastllm::Data *const *outputs, int count);
+bool FastllmCudaQwen4HyperReadBf16(
+    const fastllm::Data &input, const fastllm::Data *block,
+    const fastllm::Data *previousInjection, const fastllm::Data &norm,
+    const fastllm::Data &down, const fastllm::Data &up,
+    const fastllm::Data *inject, fastllm::Data *residual,
+    fastllm::Data &mixed, fastllm::Data *injection, int groups, float eps);
 struct FastllmCudaGdnSeqConvItem {
     float *state;
     void *captureOut;

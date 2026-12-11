@@ -10980,19 +10980,12 @@ namespace fastllm {
             if (device != FastllmCudaGetDevice()) return false;
             Data &normWeight = model.weight[prefix + "hc_norm.weight"];
             if (normWeight.dataDevice != DataDevice::CUDA || normWeight.dataType != DataType::FLOAT32) return false;
-            Data downScratch, injectScratch, upScratch;
-            auto *inject = qwen4::HyperPrefillWeight(model.weight[prefix + "block_inject_weight.weight"], injectScratch, device);
-            if (!inject) return false;
+            Data &rawDown = model.weight[prefix + "input_mix_weight_down.weight"];
+            Data &rawUp = model.weight[prefix + "input_mix_weight_up.weight"];
+            Data &rawInject = model.weight[prefix + "block_inject_weight.weight"];
             const bool consume = (hiddenStates == &hiddenBuffers[0] || hiddenStates == &hiddenBuffers[1]) &&
                 !hiddenStates->isFake && !hiddenStates->cudaDataBorrowed;
             Data &dest = consume ? *hiddenStates : *nextHiddenStates;
-            if (!consume) {
-                dest.dataType = DataType::FLOAT32;
-                dest.UpdateUnitSize();
-                dest.Resize(hiddenStates->dims);
-                dest.ToDevice(DataDevice::CUDA, {device}, false);
-                dest.Allocate(false);
-            }
             auto prepFull = [&](Data &d, DataType dt, const std::vector<int> &dims) {
                 if (d.dataDevice != DataDevice::CUDA || d.dataType != dt || d.dims != dims ||
                     !d.cudaData || d.dataDeviceIds != std::vector<int>{device} ||
@@ -11005,6 +10998,26 @@ namespace fastllm {
                     d.Allocate(false);
                 }
             };
+            if (fullWidth == 8192 &&
+                rawDown.dataDevice == DataDevice::CUDA && rawDown.dataType == DataType::BFLOAT16 &&
+                rawUp.dataDevice == DataDevice::CUDA && rawUp.dataType == DataType::BFLOAT16 &&
+                rawInject.dataDevice == DataDevice::CUDA && rawInject.dataType == DataType::BFLOAT16 &&
+                (mixedType == DataType::BFLOAT16 || mixedType == DataType::FLOAT32)) {
+                if (!consume) prepFull(dest, DataType::FLOAT32, hiddenStates->dims);
+                prepFull(mixedOut, mixedType, {1, rows, width});
+                prepFull(injectionOut, DataType::FLOAT32, {1, rows, model.hcCount});
+                if (mixedHalfOut) mixedHalfOut->FreeSpace();
+                if (FastllmCudaQwen4HyperReadBf16(*hiddenStates, &block, &prevInjection, normWeight,
+                        rawDown, rawUp, &rawInject, &dest, mixedOut, &injectionOut,
+                        model.hcCount, model.rms_norm_eps)) {
+                    if (!consume) std::swap(hiddenStates, nextHiddenStates);
+                    return true;
+                }
+            }
+            Data downScratch, injectScratch, upScratch;
+            auto *inject = qwen4::HyperPrefillWeight(model.weight[prefix + "block_inject_weight.weight"], injectScratch, device);
+            if (!inject) return false;
+            if (!consume) prepFull(dest, DataType::FLOAT32, hiddenStates->dims);
             const DataType effectiveMixType = (sm120Hc && !preserveFp8Float)
                 ? mixedType : qwen4::HyperPrefillMixType(*inject, mixedType);
             prepFull(mixedOut, effectiveMixType, {1, rows, width});
@@ -12197,6 +12210,7 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (!qwen4MtpDecodeEquivalentTarget &&
                 f.verificationCapture == nullptr && f.targetMultiHidden == nullptr &&
+                Qwen4TensorDumpDirectory() == nullptr &&
                 hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
                 hiddenStates->dataType == DataType::FLOAT32 &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
