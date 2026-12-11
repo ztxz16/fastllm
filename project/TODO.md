@@ -323,6 +323,32 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [EP-15](#ep-15) | Prefill CUDA Graph 支持 | 待实现（方案待定） | 待验证 | 未验收 | 确定长度适配、捕获范围、回退策略及验收方案；本次仅记录 |
 | [EP-16](#ep-16) | 混合 Prefill/Decode 轮次的 Graph 协商差异 | 待改进（方案待定） | 已核对当前策略及上游代码；改进待验证 | 未验收 | 结合 EP-15 讨论整组能力协商及回退条件；差异见独立功能清单，本次仅记录 |
 
+### 模型初始化与权重加载
+
+功能总入口见 [CPU 权重卸载功能清单](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md)。[第一部分](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md)保存初始化策略与用例，[第二部分](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime)留待讨论推理时的权重使用。
+
+| 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
+| --- | --- | --- | --- | --- | --- |
+| <a id="load-01"></a>[LOAD-01](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-01) | 单卡初始化时多线程读取 safetensors 权重分片 | 已有 C++ 按张量范围分派读取线程的实现 | CPU 卸载场景待验证 | 未验收 | 核对不同分片的读取是否并发，以及各参数的内容和目标设备是否正确 |
+| <a id="load-02"></a>[LOAD-02](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-02) | CPU 权重卸载总开关 `--enable-cpu-weight-offload`，默认关闭 | 设计已确认，待实现 | 待验证 | 未验收 | 接入正式启动入口和权重加载器，核对开关两种状态下的权重放置 |
+| <a id="load-03"></a>[LOAD-03](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-03) | CPU 权重卸载分组选层对齐 vLLM | 设计已确认，待实现 | 待验证 | 未验收 | 按默认值、完整组和末尾不足一组的示例核对选层及权重范围 |
+| [LOAD-04](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#budget) | 每卡 CPU 常驻权重预算 | 已记录需求 | 待验证 | 未验收 | 核对恰好达标、整张量跨过预算、候选耗尽三种停止点 |
+| [LOAD-05](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#filter) | 参数名筛选与本地卸载清单 | 已记录需求 | 待验证 | 未验收 | 核对全模型无匹配时的拒绝、筛选与预算组合 |
+| [LOAD-06](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#tp) | TP 各 rank 的 CPU 权重分片 | 已记录需求 | 待验证 | 未验收 | 逐 rank 核对实际参数、分片、预算及内容 |
+| [LOAD-07](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#dp) | 普通 DP 各副本的 CPU 常驻权重 | 已记录需求 | 待验证 | 未验收 | 每个副本独立对照单卡预期 |
+| [LOAD-08](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#attention-ep) | Attention DP/EP 各 rank 的 CPU 常驻权重 | 已记录需求 | 待验证 | 未验收 | 核对复制权重、专家编号及本地无匹配项 |
+| [LOAD-09](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-cpu) | 无磁盘层的 CPU 分页专家存储 | 已记录需求 | 待验证 | 未验收 | 核对专家范围、完整内容及内存容量边界 |
+| [LOAD-10](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-single-gpu) | 专家分页的单卡启动限制 | 已记录需求 | 待验证 | 未验收 | 验证多卡配置拒绝及合法单卡对照 |
+| [LOAD-11](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-disk) | 磁盘层开启时的初始专家放置 | 已记录需求 | 待验证 | 未验收 | 对比 CPU 能容纳全部或部分专家时的 CPU 和磁盘内容 |
+| [LOAD-12](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-restart) | 原模型重启复用专家磁盘缓存 | 已记录需求 | 待验证 | 未验收 | 确认缓存命中并核对实际恢复的专家内容 |
+| [LOAD-13](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-stale) | 替换源权重后的专家缓存失效 | 已记录需求 | 待验证 | 未验收 | 原路径重启并核对实际加载的新专家权重 |
+| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 首期支持预取和 UVA 直读的需求已确认，方案讨论中 | 待验证 | 未验收 | 明确两种方式的硬件条件，并按模型、GPU 和推理阶段比较延迟与显存占用 |
+| [LOAD-15](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-prefill-only) | PD 仅 P 开启专家分页 | 用例设计已确认 | 待验证 | 未验收 | 核对 P 单卡分页及 D 两个 TP rank 的默认放置 |
+| [LOAD-16](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-decode-only) | PD 仅 D 开启分组卸载 | 用例设计已确认 | 待验证 | 未验收 | 核对 D 卸载第 3 层及 P 的默认放置 |
+| [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 用例设计已确认 | 待验证 | 未验收 | 用第 0 层专家和第 3 层 Attention 权重核对两端各自的放置 |
+| [LOAD-18](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-missing-switch) | P 开启卸载时 D 缺少总开关 | 用例设计已确认 | 待验证 | 未验收 | 核对 D 读取权重前报错及 PD 未就绪 |
+| [LOAD-19](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-paging-topology) | PD 专家分页按开启端校验单卡限制 | 用例设计已确认 | 待验证 | 未验收 | 与 LOAD-15 对照，核对 D 因本端 TP=2 拒绝分页及 PD 未就绪 |
+
 ### 通用 KV 与实例路由
 
 | 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
