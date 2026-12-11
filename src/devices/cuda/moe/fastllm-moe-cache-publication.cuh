@@ -29,6 +29,9 @@ __device__ inline void PublishAdmission(int32_t *keys, int32_t *slotKeys, int32_
         if (mappedKeys)
             mappedKeys[old] = -1;
     }
+    const int prevSlot = keys[key];
+    if (prevSlot >= 0 && prevSlot != slot && slotKeys[prevSlot] == key)
+        slotKeys[prevSlot] = -1;
     keys[key] = slot;
     slotKeys[slot] = key;
     lastUsed[slot] = age;

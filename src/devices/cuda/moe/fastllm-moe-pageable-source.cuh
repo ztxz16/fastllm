@@ -453,7 +453,7 @@ struct PageableExpertSource {
     }
     bool Copy(int table, uint8_t *destination, const int32_t *experts,
             const int32_t *slots, const int32_t *count, const uint64_t *slotOffsets,
-            int maxRecords, fastllm::cuda::RecordCopyLaunch launch, cudaStream_t stream, bool fullGraph = false) {
+            int maxRecords, fastllm::cuda::RecordCopyLaunch launch, cudaStream_t stream, bool fullGraph = false, bool temporary = false) {
         Check();
         if (fullGraph && rawDma) return rawDma->Copy(table, destination, experts, slots, count, slotOffsets, stream);
         if (directPointers) {
@@ -469,9 +469,15 @@ struct PageableExpertSource {
             const auto &l = group.layout;
             const auto view = group.exchange->view;
             const int base = table * l.experts;
-            CopyMappedNVFP4Experts<true><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
-                compact.deviceTable, destination, experts, slots, count, slotOffsets, l.recordStride,
-                l.downOffset, l.scalesOffset, unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), view, base);
+            if (temporary) {
+                CopyMappedNVFP4Experts<true, false><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
+                    compact.deviceTable, destination, experts, slots, count, slotOffsets, l.recordStride,
+                    l.downOffset, l.scalesOffset, unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), view, base);
+            } else {
+                CopyMappedNVFP4Experts<true, true><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
+                    compact.deviceTable, destination, experts, slots, count, slotOffsets, l.recordStride,
+                    l.downOffset, l.scalesOffset, unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), view, base);
+            }
             return cudaGetLastError() == cudaSuccess;
         }
         if (const int direct = compact.Mapped(table)) {

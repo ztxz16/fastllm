@@ -120,15 +120,6 @@ struct HostNVFP4Graph::Impl {
         layout.downOffset = AlignUp(layout.gateBytes, 16);
         layout.scalesOffset = AlignUp(layout.downOffset + layout.downBytes, 16);
         layout.recordStride = AlignUp(layout.scalesOffset + 3 * sizeof(float), 128);
-        const size_t bytes = layout.recordStride * routes;
-        if (cudaMallocHost(&ids, routes * sizeof(int32_t)) != cudaSuccess ||
-            cudaMallocHost(&records, bytes) != cudaSuccess ||
-            cudaMalloc(&deviceCache.records, bytes) != cudaSuccess ||
-            cudaMalloc(&deviceCache.routeSlots, routes * sizeof(int32_t)) != cudaSuccess) return false;
-        std::memset(records, 0, bytes);
-        std::iota(ids, ids + routes, 0);
-        if (cudaMemcpy(deviceCache.routeSlots, ids, routes * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
-            return false;
         gateOutput.dataType = type;
         gateOutput.UpdateUnitSize();
         gateOutput.Resize({routes, layout.inter});
@@ -136,6 +127,24 @@ struct HostNVFP4Graph::Impl {
         gateOutput.Allocate(false);
         ready = gateOutput.cudaData != nullptr;
         return ready;
+    }
+
+    bool PrepareGather() {
+        const size_t bytes = layout.recordStride * topk;
+        if (!ids && cudaMallocHost(&ids, topk * sizeof(int32_t)) != cudaSuccess) return false;
+        if (!records) {
+            if (cudaMallocHost(&records, bytes) != cudaSuccess) return false;
+            std::memset(records, 0, bytes);
+        }
+        if (!deviceCache.records && cudaMalloc(&deviceCache.records, bytes) != cudaSuccess) return false;
+        if (deviceCache.routeSlots) return true;
+        if (cudaMalloc(&deviceCache.routeSlots, topk * sizeof(int32_t)) != cudaSuccess) return false;
+        std::iota(ids, ids + topk, 0);
+        if (cudaMemcpy(deviceCache.routeSlots, ids, topk * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess)
+            return true;
+        cudaFree(deviceCache.routeSlots);
+        deviceCache.routeSlots = nullptr;
+        return false;
     }
 
     static void CUDART_CB Gather(void *raw) noexcept {
@@ -229,6 +238,7 @@ void *HostNVFP4Graph::Prepare(int layer, const std::vector<Data *> &table, const
     auto *cache = group && !group->compactHostWeights.empty() ? GetDeviceCache(*group) : nullptr;
     if (group && group->exchange && (!cache || !group->exchange->active ||
         group->exchange->topk != routes || group->exchange->device != s.device)) return nullptr;
+    if (!cache && !s.PrepareGather()) return nullptr;
     const bool adaptive = cache && NVFP4CpuSplitEnabled() &&
         routes > 1 && SupportsNVFP4WideDecode(group->layout) && HostNVFP4DecodeSupported(input.dataType);
     if (adaptive && !cache->nvfp4Split) {

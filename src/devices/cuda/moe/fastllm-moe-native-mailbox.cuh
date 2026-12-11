@@ -14,6 +14,7 @@ struct NativeMoeControl {
     alignas(64) unsigned computed = 0;
     alignas(64) unsigned planned = 0;
     int stagedCount = 0;
+    int cpuHasWork = 0;
     alignas(64) int stagedByHits[kMaxTopK + 1];
     // Route storage follows the control header, sized for this graph's batch.
     // Derive addresses from the local host/device mapping, without assuming UVA
@@ -24,6 +25,7 @@ struct NativeMoeControl {
     __host__ __device__ int32_t *staged() const { return ids() + 2 * routes; }
     __host__ __device__ int32_t *gpu() const { return ids() + 3 * routes; }
     __host__ __device__ float *scores() const { return reinterpret_cast<float *>(ids() + 4 * routes); }
+    __host__ __device__ int32_t *homes() const { return ids() + 5 * routes; }
     int32_t stagedExperts[kMaxTopK], stagedSlots[kMaxTopK];
 };
 
@@ -88,49 +90,64 @@ __global__ void PublishStandardMoe(NativeMoeControl *box, float *hostInput, floa
         const T *input, const int32_t *indices, const float *scores,
         const int32_t *keys, const int32_t *slotKeys, int32_t *slots,
         unsigned long long *hits, unsigned long long *misses,
-        int base, int experts, int hidden, int rows, int topk) {
+        int base, int experts, int hidden, int rows, int topk,
+        const int32_t *exchangeHomes = nullptr) {
     for (int c = threadIdx.x; c < rows * hidden; c += blockDim.x)
         hostInput[c] = deviceInput[c] = ActivationTraits<T>::ToFloat(input[c]);
     if (rows == 1) {
         if (threadIdx.x < 32) {
             const int r = threadIdx.x, e = r < topk ? indices[r] : -1, key = base + e;
-            const int slot = e >= 0 && e < experts ?
+            const bool valid = r < topk && e >= 0 && e < experts;
+            const int slot = valid ?
                 fastllm::cuda::moe_admission::LoadAdmission(keys + key) : -1;
-            const bool resident = slot >= 0 && slotKeys[slot] == key;
-            const unsigned mask = __ballot_sync(0xffffffffu, r < topk && resident);
-            if (!r) { *hits += __popc(mask); *misses += topk - __popc(mask); }
+            const bool resident = valid && slot >= 0 && slotKeys[slot] == key;
+            const unsigned validMask = __ballot_sync(0xffffffffu, valid);
+            const unsigned resMask = __ballot_sync(0xffffffffu, resident);
+            const unsigned missMask = validMask & ~resMask;
+            const int numHits = __popc(resMask);
+            const int numMisses = __popc(missMask);
+            if (!r) { *hits += numHits; *misses += numMisses; }
             if (r < topk) {
                 box->ids()[r] = e; box->scores()[r] = scores[r];
                 box->resident()[r] = slots[r] = resident ? slot : -1;
-                const int selected = box->stagedByHits[__popc(mask)];
-                const int at = fastllm::cuda::dsv41_cache::NativeStagedSlot(mask, r, selected);
+                if (exchangeHomes) box->homes()[r] = valid ? exchangeHomes[key] : -1;
+                const int maxSel = box->stagedByHits[max(0, topk - numMisses)];
+                const int selected = min(numMisses, maxSel);
+                const bool isMiss = ((missMask >> r) & 1u) != 0;
+                const int missRank = __popc(missMask & ((1u << r) - 1u));
+                const int at = isMiss && missRank < selected ? missRank : -1;
                 box->staged()[r] = slots[topk + r] = at;
-                box->gpu()[r] = slots[2 * topk + r] = resident || at >= 0 ? e : -1;
+                box->gpu()[r] = slots[2 * topk + r] = (resident || at >= 0) ? e : -1;
                 if (at >= 0) { slots[3 * topk + at] = e; slots[4 * topk + at] = at; }
                 if (!r) box->stagedCount = slots[5 * topk] = selected;
             }
         }
     } else for (int route = threadIdx.x; route < rows * topk; route += blockDim.x) {
         const int e = indices[route], key = base + e;
-        int slot = e >= 0 && e < experts ?
+        const bool valid = e >= 0 && e < experts;
+        int slot = valid ?
             fastllm::cuda::moe_admission::LoadAdmission(keys + key) : -1;
         if (slot >= 0 && slotKeys[slot] != key) slot = -1;
         box->ids()[route] = e; box->scores()[route] = scores[route];
         box->resident()[route] = slots[route] = slot;
-        atomicAdd(slot >= 0 ? hits : misses, 1ULL);
+        if (exchangeHomes) box->homes()[route] = valid ? exchangeHomes[key] : -1;
+        if (valid) atomicAdd(slot >= 0 ? hits : misses, 1ULL);
     }
     __threadfence_system(); __syncthreads();
     if (!threadIdx.x) atomicExch_system(&box->published, 1u);
 }
 
 __global__ void ReduceStandardMailbox(const float *cpu, const float *resident, const float *staged,
-        const int32_t *residentSlots, const int32_t *gpu, const float *scores,
-        float *output, int hidden, int topk, bool fused) {
+        const int32_t *ids, const int32_t *residentSlots, const int32_t *gpu, const float *scores,
+        float *output, int hidden, int topk, bool fused,
+        bool cpuRowSummed = false, const int *cpuHasWork = nullptr) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (col >= hidden) return;
-    float sum = 0;
+    float sum = (cpuRowSummed && (!cpuHasWork || *cpuHasWork)) ? cpu[size_t(row) * hidden + col] : 0.0f;
     for (int k = 0; k < topk; ++k) {
         const int route = row * topk + k;
+        if (ids[route] < 0) continue;
+        if (cpuRowSummed && residentSlots[route] < 0 && gpu[route] < 0) continue;
         const float *source = residentSlots[route] >= 0 ? resident : gpu[route] >= 0 ? staged : cpu;
         const float value = source[size_t(route) * hidden + col];
         sum = fused ? __fmaf_rn(value, scores[route], sum) : __fadd_rn(sum, __fmul_rn(value, scores[route]));
@@ -348,7 +365,7 @@ struct NativeMoeMailbox {
         bool Init(const OffloadLayout &layout, int selected, int device, int inputRows = 1, std::shared_ptr<ComputeScratch> shared = {}) {
             standard = !layout.deepSeekV41 && !layout.glm5;
             hidden = layout.hidden; topk = selected; rows = inputRows; routes = rows * topk;
-            if (cudaHostAlloc(&host, sizeof(*host) + size_t(routes) * 5 * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess ||
+            if (cudaHostAlloc(&host, sizeof(*host) + size_t(routes) * 6 * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess ||
                 cudaHostGetDevicePointer(&mapped, host, 0) != cudaSuccess ||
                 cudaHostAlloc(&hostData, (routes + rows) * hidden * sizeof(float), cudaHostAllocMapped) != cudaSuccess ||
                 cudaHostGetDevicePointer(&mappedData, hostData, 0) != cudaSuccess ||
@@ -356,7 +373,7 @@ struct NativeMoeMailbox {
                 (!standard && rows > 1 && cudaMalloc(&routeMap, routes * sizeof(int32_t)) != cudaSuccess)) return false;
             new (host) NativeMoeControl{};
             host->routes = routes;
-            std::fill_n(host->ids(), size_t(routes) * 5, int32_t(0));
+            std::fill_n(host->ids(), size_t(routes) * 6, int32_t(0));
             std::fill_n(hostData, (routes + rows) * hidden, 0.0f);
             for (auto *e : {&begin, &residentDone, &stagedBegin, &done, &completed, &uploadBegin, &uploadDone})
                 if (cudaEventCreate(e) != cudaSuccess) return false;
@@ -503,25 +520,32 @@ struct NativeMoeMailbox {
                     __atomic_store_n(&box.computed, 1u, __ATOMIC_RELEASE);
                     continue;
                 }
-                int hits = 0;
+                int hits = 0, activeRoutes = 0;
                 std::array<int, kMaxTopK> order{};
                 for (int i = 0; i < w.topk; ++i) {
-                    fastllm::AssertInFastLLM(box.ids()[i] >= 0 && box.ids()[i] < layout.experts,
+                    const int e = box.ids()[i];
+                    fastllm::AssertInFastLLM(e >= -1 && e < layout.experts,
                                            "Native mailbox invalid expert ID.");
+                    if (e < 0) {
+                        if (!full) { box.gpu()[i] = -1; box.staged()[i] = -1; }
+                        continue;
+                    }
+                    ++activeRoutes;
                     if (box.resident()[i] >= 0) {
                         if (!full) order[hits] = i;
                         ++hits;
                     }
                     if (!full) {
-                        box.gpu()[i] = box.resident()[i] >= 0 ? box.ids()[i] : -1;
+                        box.gpu()[i] = box.resident()[i] >= 0 ? e : -1;
                         box.staged()[i] = -1;
                     }
                 }
                 int next = hits;
                 for (int i = 0; !full && i < w.topk; ++i)
-                    if (box.resident()[i] < 0) order[next++] = i;
+                    if (box.ids()[i] >= 0 && box.resident()[i] < 0) order[next++] = i;
                 cache.frequency->Observe(w.table * layout.experts, box.ids(), w.topk);
-                const int staged = full ? box.stagedCount : w.cost.SelectDecodeMisses(w.topk - hits, hits);
+                const int activeMisses = activeRoutes - hits;
+                const int staged = full ? box.stagedCount : std::min(activeMisses, w.cost.SelectDecodeMisses(activeMisses, hits));
                 for (int i = 0; !full && i < staged; ++i) {
                     const int route = order[hits + i];
                     box.staged()[route] = i; box.gpu()[route] = box.ids()[route];
@@ -548,14 +572,21 @@ struct NativeMoeMailbox {
                     checkCudaErrors("Native staged done", cudaEventRecord(w.done, copy->copyStream));
                     w.submitted.store(true, std::memory_order_release);
                 };
-                fastllm::NumasMoeDecodeExpertsWithOverlap(w.hostData, w.hostData + w.hidden,
-                    w.weights.data(), box.ids(), box.gpu(), w.topk, w.modelLayer, upload,
-                    w.standard ? nullptr : box.scores(), layout.swigluLimit, 32, &cpuUs);
-                w.cost.ObserveDecodeCpu(w.topk - hits - staged, cpuUs);
+                upload();
+                const int cpuRoutes = activeRoutes - hits - staged;
+                if (group.exchange) {
+                    cpuUs = RunExchangeCpu(w, layout, cpuRoutes);
+                } else if (cpuRoutes > 0) {
+                    std::lock_guard<std::mutex> cpuPoolLock(HostMoePoolMutex());
+                    fastllm::NumasMoeDecodeExpertsWithOverlap(w.hostData, w.hostData + w.hidden,
+                        w.weights.data(), box.ids(), box.gpu(), w.topk, w.modelLayer, {},
+                        w.standard ? nullptr : box.scores(), layout.swigluLimit, 32, &cpuUs);
+                }
+                if (cpuRoutes > 0) w.cost.ObserveDecodeCpu(cpuRoutes, cpuUs);
                 ++w.cost.calls;
                 {
-                    const uint64_t d[8] = {1, uint64_t(w.topk), uint64_t(hits), uint64_t(w.topk-hits),
-                        uint64_t(hits+staged), uint64_t(w.topk-hits-staged), uint64_t(hits), 0};
+                    const uint64_t d[8] = {1, uint64_t(activeRoutes), uint64_t(hits), uint64_t(activeMisses),
+                        uint64_t(hits+staged), uint64_t(cpuRoutes), uint64_t(hits), 0};
                     for (int i = 0; i < 8; ++i) {
                         cache.cooperativeStats[i] += d[i];
                         if (r.phase != FastllmMoeRoutePhase::Unspecified) cache.phaseStats[int(r.phase)][i] += d[i];
@@ -566,6 +597,7 @@ struct NativeMoeMailbox {
                 if (!error) error = std::current_exception();
                 // Release the graph before reporting the failure on the main
                 // thread. Invalid output is never returned as a successful step.
+                box.cpuHasWork = 0;
                 std::fill_n(w.hostData + w.rows * w.hidden, w.routes * w.hidden, 0.0f);
                 if (w.rows > 1 && !__atomic_load_n(&box.planned, __ATOMIC_ACQUIRE)) {
                     std::fill_n(box.staged(), w.routes, -1); std::fill_n(box.gpu(), w.routes, -1);
@@ -583,18 +615,94 @@ struct NativeMoeMailbox {
             __atomic_store_n(&box.computed, 1u, __ATOMIC_RELEASE);
         }
     }
+    double RunExchangeCpu(Layer &w, const OffloadLayout &layout, int cpuRoutes) {
+        auto &box = *w.host;
+        if (cpuRoutes <= 0) {
+            box.cpuHasWork = 0;
+            return 0.0;
+        }
+        auto &x = *group.exchange;
+#ifdef USE_NUMAS
+        if (x.numa && x.prefillNumaWorkers.empty()) {
+            x.prefillNumaWorkers = fastllm::GetNumasExpertWorkerIds();
+            if (x.prefillNumaNodes <= 0) x.prefillNumaNodes = int(x.prefillNumaWorkers.size());
+        }
+#endif
+        const int base = w.table * layout.experts;
+        const int nodes = x.prefillNumaNodes > 0 ? x.prefillNumaNodes : 1;
+        static thread_local std::vector<int> uniqueExperts, uniqueHomes, expertStarts, routeOrder;
+        static thread_local std::vector<fastllm::HostNVFP4PrefillTask> cpuTasks;
+        uniqueExperts.clear();
+        uniqueHomes.clear();
+        routeOrder.clear();
+        for (int r = 0; r < w.routes; ++r) {
+            const int e = box.ids()[r];
+            if (e < 0 || box.gpu()[r] >= 0) continue;
+            const int home = box.homes()[r];
+            fastllm::AssertInFastLLM(home >= 0, "Native exchange mailbox missing host home for CPU route.");
+            if (std::find(uniqueExperts.begin(), uniqueExperts.end(), e) == uniqueExperts.end()) {
+                uniqueExperts.push_back(e);
+                uniqueHomes.push_back(home);
+            }
+        }
+        expertStarts.resize(uniqueExperts.size() + 1);
+        for (size_t u = 0; u < uniqueExperts.size(); ++u) {
+            expertStarts[u] = int(routeOrder.size());
+            const int ue = uniqueExperts[u];
+            for (int r = 0; r < w.routes; ++r) {
+                if (box.ids()[r] == ue && box.gpu()[r] < 0) routeOrder.push_back(r);
+            }
+        }
+        expertStarts[uniqueExperts.size()] = int(routeOrder.size());
+        cpuTasks.clear();
+        cpuTasks.reserve(uniqueExperts.size());
+        for (size_t u = 0; u < uniqueExperts.size(); ++u) {
+            const int e = uniqueExperts[u];
+            const int home = uniqueHomes[u];
+            const int start = expertStarts[u];
+            const int cnt = expertStarts[u + 1] - start;
+            if (cnt <= 0) continue;
+            const size_t wi = 2 * (size_t(base) + e);
+            const size_t pi = 2 * size_t(home);
+            cpuTasks.push_back({
+                x.tensors[wi], x.tensors[wi + 1],
+                x.payloads[pi].get(), x.payloads[pi + 1].get(),
+                routeOrder.data() + start, cnt,
+                x.numa ? (home % nodes) : 0
+            });
+        }
+        static const std::vector<std::vector<int>> emptyWorkers;
+        double elapsed = 0.0;
+        {
+            std::lock_guard<std::mutex> cpuPoolLock(HostMoePoolMutex());
+            const double begin = HybridNowUs();
+            fastllm::HostNVFP4PrefillGrouped(
+                cpuTasks, w.hostData, box.scores(),
+                w.hostData + size_t(w.rows) * w.hidden,
+                w.rows, w.topk, w.hidden, layout.inter,
+                fastllm::FLOAT32,
+                x.numa ? x.prefillNumaWorkers : emptyWorkers);
+            elapsed = HybridNowUs() - begin;
+        }
+        box.cpuHasWork = 1;
+        return elapsed;
+    }
     void RunBatch(Layer &w, FastllmMoeRoutePhase phase, const OffloadLayout &layout) {
         auto &box = *w.host;
         std::vector<int> missed, reuse;
         w.hits = 0;
+        int activeRoutes = 0;
         for (int r = 0; r < w.routes; ++r) {
-            fastllm::AssertInFastLLM(box.ids()[r] >= 0 && box.ids()[r] < layout.experts,
+            const int e = box.ids()[r];
+            fastllm::AssertInFastLLM(e >= -1 && e < layout.experts,
                                    "Native verifier mailbox invalid expert ID.");
             box.staged()[r] = -1;
-            box.gpu()[r] = box.resident()[r] >= 0 ? box.ids()[r] : -1;
+            if (e < 0) { box.gpu()[r] = -1; continue; }
+            ++activeRoutes;
+            box.gpu()[r] = box.resident()[r] >= 0 ? e : -1;
             if (box.resident()[r] >= 0) { ++w.hits; continue; }
-            auto found = std::find(missed.begin(), missed.end(), box.ids()[r]);
-            if (found == missed.end()) { missed.push_back(box.ids()[r]); reuse.push_back(1); }
+            auto found = std::find(missed.begin(), missed.end(), e);
+            if (found == missed.end()) { missed.push_back(e); reuse.push_back(1); }
             else ++reuse[found - missed.begin()];
         }
         for (size_t i = 0; i < missed.size(); ++i) for (size_t j = i + 1; j < missed.size(); ++j)
@@ -612,8 +720,12 @@ struct NativeMoeMailbox {
         // The CPU producer publishes a complete immutable plan and submits no
         // CUDA work. The graph can already execute shared and resident experts.
         __atomic_store_n(&box.planned, 1u, __ATOMIC_RELEASE);
-        const int cpuRoutes = w.routes - w.hits - w.stagedRoutes;
-        if (cpuRoutes > 0) {
+        const int cpuRoutes = activeRoutes - w.hits - w.stagedRoutes;
+        if (group.exchange) {
+            const double cpuUs = RunExchangeCpu(w, layout, cpuRoutes);
+            if (cpuRoutes > 0) w.cost.cpuExpert.Observe(cpuUs / cpuRoutes);
+        } else if (cpuRoutes > 0) {
+            std::lock_guard<std::mutex> cpuPoolLock(HostMoePoolMutex());
             const double begin = HybridNowUs();
             // Cache preparation already validated every immutable weight.
             // Reuse that result, as the segmented verifier does, instead of
@@ -632,7 +744,7 @@ struct NativeMoeMailbox {
             w.cost.cpuExpert.Observe((HybridNowUs() - begin) / cpuRoutes);
         }
         ++w.cost.calls;
-        const uint64_t d[8] = {1, uint64_t(w.routes), uint64_t(w.hits), uint64_t(w.routes-w.hits),
+        const uint64_t d[8] = {1, uint64_t(activeRoutes), uint64_t(w.hits), uint64_t(activeRoutes-w.hits),
             uint64_t(w.hits+w.stagedRoutes), uint64_t(cpuRoutes), uint64_t(w.hits), 0};
         for (int i = 0; i < 8; ++i) {
             cache.cooperativeStats[i] += d[i];
@@ -729,7 +841,8 @@ struct NativeMoeMailbox {
                 static_cast<float *>(w.compute->quantized.cudaData), typed,
                 static_cast<const int32_t *>(index.cudaData), static_cast<const float *>(score.cudaData),
                 cache.keyToSlot, cache.slotKeys, w.slots, cache.hitCount, cache.totalMissCount,
-                w.table * layout.experts, layout.experts, w.hidden, w.rows, w.topk);
+                w.table * layout.experts, layout.experts, w.hidden, w.rows, w.topk,
+                group.exchange ? group.exchange->view.homes : nullptr);
         };
         switch (input.dataType) {
         case fastllm::FLOAT16: launch(static_cast<const half *>(input.cudaData)); break;
@@ -984,7 +1097,7 @@ struct NativeMoeMailbox {
             const int maxStaged = w.rows > 1 ? kMaxTopK : topk;
             if (cache.pageableSource) {
                 if (!cache.pageableSource->Copy(table, fullCopy->records, stagedExperts, stagedSlots,
-                        stagedCount, nullptr, maxStaged, launch, cudaStreamPerThread, true)) return false;
+                        stagedCount, nullptr, maxStaged, launch, cudaStreamPerThread, true, true)) return false;
             } else if (!group.ggufSources.empty()) {
                 const auto &source = group.ggufSources[table];
                 auto *pointers = cache.numaPointers + size_t(table) * layout.experts * 2 * source.shards;
@@ -1050,8 +1163,10 @@ struct NativeMoeMailbox {
                 static_cast<__nv_bfloat16 *>(output.cudaData),w.hidden,topk);
             else if (w.standard) ReduceStandardMailbox<<<dim3((w.hidden+255)/256, w.rows), 256, 0, cudaStreamPerThread>>>(
                 w.mappedData + w.rows * w.hidden, w.compute->partial, w.compute->partial + w.routes * w.hidden,
-                w.slots, w.slots + 2 * w.routes, static_cast<const float *>(score.cudaData),
-                static_cast<float *>(output.cudaData), w.hidden, topk, w.rows > 1);
+                static_cast<const int32_t *>(index.cudaData), w.slots, w.slots + 2 * w.routes,
+                static_cast<const float *>(score.cudaData),
+                static_cast<float *>(output.cudaData), w.hidden, topk, w.rows > 1,
+                group.exchange != nullptr, group.exchange ? &w.mapped->cpuHasWork : nullptr);
             else fastllm::cuda::dsv41_cache::Reduce<<<dim3((w.hidden+255)/256, w.rows), 256, 0, cudaStreamPerThread>>>(
                 w.mappedData+w.rows*w.hidden, w.compute->partial, w.slots+2*w.routes, static_cast<const int32_t *>(index.cudaData),
                 static_cast<__nv_bfloat16 *>(output.cudaData), w.hidden, topk);
@@ -1137,6 +1252,7 @@ struct NativeMoeMailbox {
             for (auto *layer : entry.second) {
                 auto &w = *layer;
                 if (w.pure) continue;
+                w.host->cpuHasWork = 0;
                 __atomic_store_n(&w.host->published, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&w.host->computed, 0u, __ATOMIC_RELEASE);
                 if (w.rows > 1) {
@@ -1149,9 +1265,13 @@ struct NativeMoeMailbox {
             owner.launchCanceled.store(false, std::memory_order_release);
             owner.queue.swap(pending[groupIndex++]);
         }
-        for (const auto &entry : groups)
+        for (const auto &entry : groups) {
+            auto &owner = *entry.first;
+            if (owner.group.exchange && owner.cache.admissionDone)
+                checkCudaErrors("Exchange admission wait", cudaStreamWaitEvent(cudaStreamPerThread, owner.cache.admissionDone, 0));
             if (std::any_of(entry.second.begin(), entry.second.end(), [](Layer *w) { return !w->pure; }))
-                entry.first->wake.notify_one();
+                owner.wake.notify_one();
+        }
         if (!FastllmCudaGraphLaunch(exec)) {
             // Cancel all waiters before draining any one backend.
             for (const auto &entry : groups)

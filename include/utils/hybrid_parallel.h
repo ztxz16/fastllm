@@ -35,7 +35,7 @@ public:
             lock = std::unique_lock<std::mutex>(*mutex, std::defer_lock);
             // Large NUMA batches release/reacquire the pool around GPU work.
             // Generic CPU work and decode keep the guard throughout the call.
-            if (input.dataDevice != DataDevice::CUDA || input.dims[0] < 1024) lock.lock();
+            if (input.dataDevice != DataDevice::CUDA || input.dims[0] < 512) lock.lock();
         }
 #if defined(USE_CUDA) && defined(USE_NUMAS)
         pipeline.emplace(workspace, mutex && (numa || HostMoeIsUnbound()) ? &lock : nullptr);

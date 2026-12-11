@@ -71,6 +71,8 @@
 #include <cub/device/device_radix_sort.cuh>
 #ifndef USE_ROCM
 #include <cuda.h>
+#include <mma.h>
+#include "devices/cuda/fastllm-fp4-unpack.cuh"
 #endif
 #include "fastllm-moe-deepseekv41-cache.cuh"
 #include "fastllm-moe-mxfp4-batch.cuh"
@@ -442,6 +444,7 @@ struct DeviceCache {
     std::shared_ptr<PageableExpertSource> pageableSource;
     std::shared_ptr<NVFP4Split> nvfp4Split;
     std::shared_ptr<FastllmCudaMoeExpertParallel> batchHybrid;
+    std::shared_ptr<void> ordinaryPrefill;
     std::array<uint64_t, 8> cooperativeStats{};
     std::array<std::array<uint64_t, 8>, 4> phaseStats{};
     std::unique_ptr<DecodePolicyState> decode;
@@ -1312,6 +1315,7 @@ void ReleaseDeviceCache(DeviceCache &cache) {
     if (cache.frequencyUploadEnd) cudaEventDestroy(cache.frequencyUploadEnd);
     if (cache.frequencyReadersDone) cudaEventDestroy(cache.frequencyReadersDone);
     cudaFreeHost(cache.frequencyHostChanges);
+    cache.ordinaryPrefill.reset();
     if (cache.admissionStream) cudaStreamDestroy(cache.admissionStream);
     cache = DeviceCache();
 }
@@ -1438,6 +1442,7 @@ bool NativeMailboxOwnsLayer(const OffloadGroup &group, const DeviceCache &cache,
 }
 
 bool CanOverlapNativeAdmissions(const OffloadGroup &group, const DeviceCache &cache) {
+    if (group.exchange) return false;
     if (group.layout.deepSeekV41 && Dsv41GpuCacheRequested()) return false;
     // A mailbox can outlive its active mode. Never extend its acquire/release
     // protocol to another cache owner or an unpartitioned multi-GPU group.
@@ -2637,7 +2642,7 @@ static bool PrepareMoeCacheImpl(
     std::unique_ptr<OffloadGroup> group(new OffloadGroup());
     group->exchange = exchange;
     group->scopeWeights.assign(layers[0].weights, layers[0].weights + layers[0].weightsBatch);
-    group->qwen38FlashNext = layers[0].qwen38FlashNext;
+    group->qwen38FlashNext = layers[0].qwen38FlashNext || (exchange != nullptr);
     group->layout = layout;
     group->deviceBudgets = deviceBudgets;
     group->fullyResident = fullyResident;
@@ -2801,6 +2806,8 @@ static bool PrepareMoeCacheImpl(
         for (int layer = 0; layer < layerCount; ++layer)
             group->cpuDecodeReady &= fastllm::CanRunNumasMoeDecodeExperts(
                 layers[layer].weights, layers[layer].weightsBatch);
+    } else if (exchange) {
+        group->cpuDecodeReady = fastllm::HostNVFP4DecodeSupported(fastllm::FLOAT32);
     }
 #endif
     group->nativeStandardGGUF = (group->qwen38FlashNext || (layout.standardFp8Graph &&
@@ -2865,7 +2872,7 @@ static bool TryPrepareMoeExchange(const std::vector<std::vector<Data *>> &tables
             table.size() > INT_MAX || FindGroup(table.data(), int(table.size()))) return false;
         for (size_t i = 2; i < table.size(); ++i) {
             auto *w = table[i];
-            if (!w || !ExchangeMatrix(*w) || !exchange->managed.insert(w).second) return false;
+            if (!w || !ExchangeMatrix(*w)) return false;
             if (w->cpuData) {
                 if (!allocations.insert(w->cpuData).second) return false;
             } else {
@@ -2881,6 +2888,9 @@ static bool TryPrepareMoeExchange(const std::vector<std::vector<Data *>> &tables
         layers.push_back({table.data(), int(table.size())});
     }
     if (layers.empty() || (load && matched != load->offsets.size())) return false;
+    exchange->managed.assign(exchange->tensors.begin(), exchange->tensors.end());
+    std::sort(exchange->managed.begin(), exchange->managed.end(), std::less<const Data *>());
+    if (std::adjacent_find(exchange->managed.begin(), exchange->managed.end()) != exchange->managed.end()) return false;
     exchange->numa = numa;
     CudaDeviceScope scope(std::vector<int>{device});
     if (!PrepareMoeCacheImpl(layers.data(), int(layers.size()), {}, false, {}, false,
@@ -2918,7 +2928,8 @@ bool IsMoeExchangeWeight(const Data *weight) {
         weight->dataType != NVFP4_BLOCK_16_E4M3) return false;
     std::lock_guard<std::mutex> guard(RegistryMutex());
     for (const auto &group : Groups())
-        if (group->exchange && group->exchange->managed.count(weight)) return true;
+        if (group->exchange && std::binary_search(group->exchange->managed.begin(),
+                group->exchange->managed.end(), weight, std::less<const Data *>())) return true;
     return false;
 }
 
@@ -3474,23 +3485,33 @@ __global__ void LookupHybridRoutes(const int32_t *indices, const int32_t *keys,
 }
 
 // Residency is resolved on the GPU; CPU misses never demand-fill a slot.
+// Non-nested mutex protecting only CPU thread-pool calls when multiple GPU
+// owners (e.g. TP2 EP2 ranks) execute routed MoE concurrently on the same layer.
+// Never held across GPU kernel launches, DMA submissions, mailbox waits, or NCCL.
+static std::mutex &HostMoePoolMutex() {
+    static std::mutex m;
+    return m;
+}
+
 __global__ void LookupFrequencyRoutes(const int32_t *indices, const int32_t *keys,
         const int32_t *slotKeys, int32_t *result, int32_t *gpuIndices, int32_t *routeSlots,
         unsigned long long *hits, unsigned long long *misses, int base, int experts, int topk) {
     const int r = threadIdx.x;
     const int expert = r < topk ? indices[r] : -1;
+    const bool valid = r < topk && expert >= 0 && expert < experts;
     const int key = base + expert;
-    const int slot = expert >= 0 && expert < experts ? keys[key] : -1;
-    const bool resident = slot >= 0 && slotKeys[slot] == key;
-    const unsigned mask = __ballot_sync(0xffffffff, r < topk && resident);
+    const int slot = valid ? keys[key] : -1;
+    const bool resident = valid && slot >= 0 && slotKeys[slot] == key;
+    const unsigned validMask = __ballot_sync(0xffffffff, valid);
+    const unsigned mask = __ballot_sync(0xffffffff, resident);
     if (r == 0) {
         *hits += __popc(mask);
-        *misses += topk - __popc(mask);
+        *misses += __popc(validMask & ~mask);
     }
     if (r < topk) {
         result[r] = expert;
         result[kMaxTopK + r] = resident ? slot : -1;
-        gpuIndices[r] = resident ? expert : -1;
+        gpuIndices[r] = !valid ? -2 : (resident ? expert : -1);
         routeSlots[r] = resident ? slot : -1;
     }
 }
@@ -3581,7 +3602,8 @@ __global__ void ReduceHybridExperts(const float *cpu, const float *gpu,
     if (col >= hidden) return;
     float sum = 0;
     for (int r = 0; r < topk; ++r) {
-        const float value = (gpuIndices[r] < 0 ? cpu : gpu)[r * hidden + col];
+        if (gpuIndices[r] == -2) continue;
+        const float value = (gpuIndices[r] == -1 ? cpu : gpu)[r * hidden + col];
         sum = __fadd_rn(sum, __fmul_rn(value, scores[r]));
     }
     output[col] = sum;
@@ -3600,7 +3622,7 @@ __global__ void ReduceExpertParallel(const float *cpu, const float *gpu,
     output += row * hidden;
     float sum = 0;
     for (int r = 0; r < topk; ++r) {
-        if (owners[r] == rank || (owners[r] < 0 && rank == routingRank)) {
+        if (owners[r] == rank || (owners[r] == -1 && rank == routingRank)) {
             const float value = (owners[r] < 0 ? cpu : gpu)[r * hidden + col];
             // Preserve NUMA's fused FP32 weighted accumulation. Splitting the
             // product and sum adds a rounding even when every route is on CPU.
@@ -3618,13 +3640,17 @@ double HybridNowUs() {
 } // namespace
 
 static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
+    const int managedSlots = group->exchange ? group->exchange->view.exclusive : cache->slots;
     if (!cache->frequency) {
-        std::vector<int> keys(group->totalRecords), slots(cache->slots);
+        std::vector<int> keys(group->totalRecords), slots(managedSlots);
         std::vector<uint64_t> recordBytes(group->totalRecords);
         std::unordered_map<int, int> partitions;
         for (int layer = 0; layer < int(group->tableKeys.size()); ++layer) {
-            const auto span = cache->layerSlots.empty() ?
-                fastllm::cuda::CacheSlotSpan{0, cache->slots} : cache->layerSlots[layer];
+            auto span = cache->layerSlots.empty() ?
+                fastllm::cuda::CacheSlotSpan{0, managedSlots} : cache->layerSlots[layer];
+            if (group->exchange && span.begin + span.count > managedSlots) {
+                span.count = std::max(0, managedSlots - span.begin);
+            }
             const auto bytes = group->LayerLayout(layer).recordStride;
             const int id = partitions.emplace(span.begin, partitions.size()).first->second;
             std::fill_n(recordBytes.begin() + layer * group->layout.experts, group->layout.experts, bytes);
@@ -3656,7 +3682,7 @@ static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
         // snapshot must observe the complete payload/residency publication,
         // including when the caller deliberately skipped the ordinary wait.
         WaitCacheAdmission(*cache);
-        std::vector<int> owners(cache->slots);
+        std::vector<int> owners(managedSlots);
         if (!owners.empty()) checkCudaErrors("MoE frequency residency", cudaMemcpyAsync(owners.data(), cache->slotKeys,
             owners.size() * sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
         checkCudaErrors("MoE frequency residency", cudaStreamSynchronize(cudaStreamPerThread));
@@ -3698,7 +3724,7 @@ std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaBorrowMoeWorkspace(
         fastllm::Data **weights, int weightsBatch, size_t bytes) {
     if (!bytes || FastllmCudaGraphIsCapturingFast()) return {};
     auto *group = FindHybridGroup(weights, weightsBatch);
-    if (!group || group->fullyResident || group->tensorParallelRequested ||
+    if (!group || group->exchange || group->fullyResident || group->tensorParallelRequested ||
         !group->expertDevices.empty()) return {};
     auto *cache = GetDeviceCache(*group);
     if (!cache) return {};
@@ -4719,7 +4745,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
             }
             checkCudaErrors("EP routing", cudaStreamSynchronize(cudaStreamPerThread));
             for (int r = 0; r < routes; ++r)
-                work.ready &= work.Indices()[r] >= 0 && work.Indices()[r] < work.group->layout.experts;
+                work.ready &= work.Indices()[r] >= -1 && work.Indices()[r] < work.group->layout.experts;
         }
     }
     if (rank != routingRank && work.cache && work.cache->hostKeyToSlot) {
@@ -4795,7 +4821,8 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
         std::copy(root.Indices(), root.Indices() + routes, work.Indices());
     }
     for (int r = 0; r < routes; ++r) {
-        work.Selected()[r] = work.Indices()[r] % count == rank ? work.Indices()[r] : -1;
+        const int e = work.Indices()[r];
+        work.Selected()[r] = (e >= 0 && e % count == rank) ? e : -1;
     }
     int candidate = -1;
     if (work.cache) {
@@ -4883,7 +4910,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     for (int r = 0; r < routes; ++r) {
         if (work.Selected()[r] >= 0) continue;
         const int expert = work.Indices()[r];
-        if (expert % count != rank) continue;
+        if (expert < 0 || expert % count != rank) continue;
         auto found = std::find(missedExperts.begin(), missedExperts.end(), expert);
         if (found == missedExperts.end()) { missedExperts.push_back(expert); reuse.push_back(1); }
         else ++reuse[found - missedExperts.begin()];
@@ -4926,10 +4953,12 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
             activeRanks += other.hits > 0 || other.selected > 0;
     }
     for (int r = 0; r < routes; ++r) {
-        const int owner = work.Indices()[r] % count;
+        const int expert = work.Indices()[r];
+        if (expert < 0) { work.Owners()[r] = -2; continue; }
+        const int owner = expert % count;
         auto &assigned = *state.ranks[owner];
         work.Owners()[r] = assigned.Selected()[r] >= 0 || assigned.stagedSlots[r] >= 0 ? owner : -1;
-        cpuCount += work.Owners()[r] < 0;
+        cpuCount += work.Owners()[r] == -1;
     }
     const int gpuCount = hits + stagedRoutes;
     const bool groupedEnabled = v41Batch && layout.weightType == NVFP4_BLOCK_32_E8M0 &&
@@ -5199,22 +5228,26 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     double cpuStart = 0;
     double cpuElapsedUs = 0;
     if (overlapCpu) {
+        submitGpu();
         cpuStart = HybridNowUs();
+        std::lock_guard<std::mutex> cpuPoolLock(HostMoePoolMutex());
         if (scoredBatch)
             NumasMoeVerifyExpertsWithOverlap(reinterpret_cast<const uint16_t *>(root.host), root.CpuOutput(),
                 rows, weights, weightsBatch, root.Indices(), root.Owners(), root.Scores(), topk, layer,
-                layout.swigluLimit, true, v41Batch ? 32 : 128, submitGpu, &cpuElapsedUs, work.group->cpuDecodeReady);
+                layout.swigluLimit, true, v41Batch ? 32 : 128, {}, &cpuElapsedUs, work.group->cpuDecodeReady);
         else NumasMoeDecodeExpertsBatchWithOverlap(root.host, root.CpuOutput(), rows, weights, weightsBatch,
-            root.Indices(), root.Owners(), root.Scores(), topk, layer, submitGpu, &cpuElapsedUs);
+            root.Indices(), root.Owners(), root.Scores(), topk, layer, {}, &cpuElapsedUs);
     } else {
         submitGpu();
     }
     if (rank == routingRank) {
         const double start = HybridNowUs();
         if (cpuCount) {
-            if (!overlapCpu)
+            if (!overlapCpu) {
+                std::lock_guard<std::mutex> cpuPoolLock(HostMoePoolMutex());
                 NumasMoeDecodeExpertsBatch(root.host, root.CpuOutput(), rows, weights, weightsBatch,
                     root.Indices(), root.Owners(), root.Scores(), topk, layer);
+            }
             const double cpuUs = cpuElapsedUs > 0 ? cpuElapsedUs :
                 HybridNowUs() - (overlapCpu ? cpuStart : start);
             state.cpuTime.Observe(cpuUs);
@@ -5474,6 +5507,7 @@ void *FastllmCudaBeginMoeDecode(fastllm::Data **weights, int weightsBatch, int t
 
 static int EndMoeFrequencyStep(DeviceCache &cache) {
     cache.frequencyActive = false;
+    if (cache.frequencyResidencyDirty) return 0;
     auto &group = *cache.frequencyGroup;
     auto *budget = cache.frequencyStepUs > 0 ? cache.frequencyRuntime.get() : nullptr;
     if (budget) {
@@ -5526,10 +5560,10 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         cudaFreeHost(cache.frequencyHostChanges);
         cache.frequencyHostChanges = nullptr;
         checkCudaErrors("MoE admission metadata", cudaHostAlloc(&cache.frequencyHostChanges,
-            2 * count * sizeof(int32_t), cudaHostAllocDefault));
+            (2 * count + 1) * sizeof(int32_t), cudaHostAllocDefault));
         cache.frequencyChangeCapacity = count;
         cache.frequencyChanges.dataType = fastllm::INT32;
-        cache.frequencyChanges.Resize({2, count});
+        cache.frequencyChanges.Resize({2 * count + 1});
         cache.frequencyChanges.ToDevice(fastllm::CUDA, {cache.device}, false);
         cache.frequencyChanges.Allocate(false);
     }
@@ -5578,6 +5612,22 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
     checkCudaErrors("MoE admission readers", cudaEventRecord(cache.frequencyReadersDone, cudaStreamPerThread));
     checkCudaErrors("MoE admission readers", cudaStreamWaitEvent(stream, cache.frequencyReadersDone, 0));
     if(budget) checkCudaErrors("MoE upload begin",cudaEventRecord(cache.frequencyUploadBegin,stream));
+#ifndef USE_ROCM
+    if (group.exchange) {
+        const auto &l = group.layout;
+        cache.frequencyHostChanges[2 * count] = count;
+        checkCudaErrors("MoE exchange admission metadata", cudaMemcpyAsync(changes, cache.frequencyHostChanges,
+            (2 * count + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CopyMappedNVFP4Experts<true, true><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
+            cache.pageableSource->compact.deviceTable, cache.records,
+            changes, changes + count, changes + 2 * count,
+            cache.slotOffsets, l.recordStride, l.downOffset, l.scalesOffset,
+            unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), group.exchange->view, 0);
+        checkCudaErrors("MoE exchange swap", cudaGetLastError());
+        cache.uploadedExpertBytes += size_t(count) * (l.gateBytes + l.downBytes);
+        if (budget) cache.frequencyUploadBytes += size_t(count) * l.recordStride;
+    } else
+#endif
     for (int i = 0; i < count; ++i) {
         const auto a = admissions[i];
         const int table = a.key / group.layout.experts, expert = a.key % group.layout.experts;
@@ -5628,7 +5678,7 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         cache.uploadedExpertBytes += layout.gateBytes + layout.downBytes;
         if(budget) cache.frequencyUploadBytes += layout.recordStride;
     }
-    if (!concurrent) checkCudaErrors("MoE admission metadata", cudaMemcpyAsync(changes, cache.frequencyHostChanges,
+    if (!concurrent && !group.exchange) checkCudaErrors("MoE admission metadata", cudaMemcpyAsync(changes, cache.frequencyHostChanges,
         2 * count * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     PublishCacheAdmissions<<<(count + 255) / 256, 256, 0, stream>>>(
         cache.keyToSlot, cache.slotKeys, cache.mappedKeyToSlot, cache.lastUsed, cache.step, changes, count, concurrent);
@@ -6033,6 +6083,12 @@ NativeMoeMailbox::Layer *NativeMoeMailbox::CreatePureFull(int table, const fastl
 }
 #endif
 
+static bool RunOrdinaryNVFP4Prefill(OffloadGroup &group, DeviceCache &cache, int table,
+                                    const fastllm::Data &input, const fastllm::Data &index,
+                                    const fastllm::Data &score, fastllm::Data &output,
+                                    fastllm::Data **weights, int weightsBatch,
+                                    const std::function<void()> &launchParallel);
+
 static bool MergeMOEHybrid(const fastllm::Data &input,
         const fastllm::Data &index, const fastllm::Data &score,
         fastllm::Data &output, fastllm::Data **weights, int weightsBatch, int layer,
@@ -6042,6 +6098,19 @@ static bool MergeMOEHybrid(const fastllm::Data &input,
         if (devices && devices->size() > 1) return false;
         if (launchParallel) launchParallel();
         return fastllm::RunMoeExchange(input, index, score, output, weights, weightsBatch);
+    }
+#endif
+#if defined(USE_NUMAS) && !defined(USE_ROCM)
+    if ((!devices || devices->size() <= 1) && input.dims.size() == 2 && input.dims[0] >= 8 &&
+        input.dataType == fastllm::FLOAT32 && weights && weightsBatch >= 4 && weights[2]) {
+        int table = -1;
+        auto *group = FindHybridGroup(weights, weightsBatch, &table);
+        if (group && !group->exchange && group->layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3) {
+            auto *cache = GetDeviceCache(*group);
+            if (cache && RunOrdinaryNVFP4Prefill(*group, *cache, table, input, index, score, output,
+                                                 weights, weightsBatch, launchParallel))
+                return true;
+        }
     }
 #endif
 #ifdef USE_NUMAS
@@ -6291,11 +6360,16 @@ static bool MergeMOEHybrid(const fastllm::Data &input,
             memcpy(work.host + col, &value, sizeof(value));
         }
     }
-    int hits = 0;
+    int hits = 0, active = 0;
     std::array<int, kMaxTopK> order;
     for (int r = 0; r < topk; ++r) {
-        fastllm::AssertInFastLLM(hostIndices[r] >= 0 && hostIndices[r] < layout.experts,
+        fastllm::AssertInFastLLM(hostIndices[r] >= -1 && hostIndices[r] < layout.experts,
                                "Hybrid MoE received an invalid expert index.\n");
+        if (hostIndices[r] < 0) {
+            gpuIndices[r] = -2;
+            continue;
+        }
+        ++active;
         hits += resident[r] >= 0;
         gpuIndices[r] = -1;
     }
@@ -6305,10 +6379,11 @@ static bool MergeMOEHybrid(const fastllm::Data &input,
         cache->decode->policy.ObserveRoutes(tableId * layout.experts, hostIndices, topk);
     }
     int next = 0;
-    for (int r = 0; r < topk; ++r) if (resident[r] >= 0) order[next++] = r;
-    for (int r = 0; r < topk; ++r) if (resident[r] < 0) order[next++] = r;
-    const int staged = overlap ? overlap->layers[tableId].SelectDecodeMisses(topk - hits, hits) : 0;
-    int gpu = frequency ? hits + staged : work.scheduler.SelectGpuCount(topk, hits, group->tableKeys.size());
+    for (int r = 0; r < topk; ++r) if (hostIndices[r] >= 0 && resident[r] >= 0) order[next++] = r;
+    for (int r = 0; r < topk; ++r) if (hostIndices[r] >= 0 && resident[r] < 0) order[next++] = r;
+    const int activeMisses = active - hits;
+    const int staged = overlap ? std::min(activeMisses, overlap->layers[tableId].SelectDecodeMisses(activeMisses, hits)) : 0;
+    int gpu = frequency ? hits + staged : std::min(active, work.scheduler.SelectGpuCount(active, hits, group->tableKeys.size()));
     if (scoredBfloat && !frequency) {
         // Optional calibration override; unset uses the measured scheduler.
         const int count = V41CacheOption(layout.glm5 ? "FASTLLM_GLM5_MOE_CACHE_GPU_EXPERTS" :
@@ -6472,22 +6547,25 @@ static bool MergeMOEHybrid(const fastllm::Data &input,
             overlap->layers[tableId].dispatch.Observe(HybridNowUs() - submitStart);
         }
     };
-    if (!frequency) submitGpu();
+    submitGpu();
     const double cpuStart = HybridNowUs();
     double cpuElapsedUs = 0;
-    if (frequency) {
-        fastllm::NumasMoeDecodeExpertsWithOverlap(work.host, cpuOutput, weights,
-            hostIndices, gpuIndices, topk, layer, submitGpu,
-            scoredBfloat ? hostScores : nullptr, layout.swigluLimit, layout.glm5 ? 128 : 32,
-            overlap ? &cpuElapsedUs : nullptr);
-    } else {
-        fastllm::NumasMoeDecodeExperts(work.host, cpuOutput, weights,
-            hostIndices, gpuIndices, topk, layer,
-            scoredBfloat ? hostScores : nullptr, layout.swigluLimit, layout.glm5 ? 128 : 32);
+    if (gpu < active) {
+        std::lock_guard<std::mutex> cpuPoolLock(HostMoePoolMutex());
+        if (frequency) {
+            fastllm::NumasMoeDecodeExpertsWithOverlap(work.host, cpuOutput, weights,
+                hostIndices, gpuIndices, topk, layer, {},
+                scoredBfloat ? hostScores : nullptr, layout.swigluLimit, layout.glm5 ? 128 : 32,
+                overlap ? &cpuElapsedUs : nullptr);
+        } else {
+            fastllm::NumasMoeDecodeExperts(work.host, cpuOutput, weights,
+                hostIndices, gpuIndices, topk, layer,
+                scoredBfloat ? hostScores : nullptr, layout.swigluLimit, layout.glm5 ? 128 : 32);
+        }
     }
-    if (gpu < topk) {
-        if (!frequency) work.scheduler.cpu[topk - gpu].Observe(HybridNowUs() - cpuStart);
-        if (overlap) overlap->layers[tableId].ObserveDecodeCpu(topk - gpu, cpuElapsedUs);
+    if (gpu < active) {
+        if (!frequency) work.scheduler.cpu[active - gpu].Observe(HybridNowUs() - cpuStart);
+        if (overlap) overlap->layers[tableId].ObserveDecodeCpu(active - gpu, cpuElapsedUs);
         // The prior completion protects both buffers, and the CPU workers
         // have finished producing this result. Upload beside the GPU expert
         // kernels already queued on the compute stream, then join at Reduce.
@@ -6532,7 +6610,7 @@ static bool MergeMOEHybrid(const fastllm::Data &input,
     work.previousGpu = gpu;
     work.previousMisses = std::max(0, gpu - hits);
     ++work.scheduler.calls;
-    work.cpuRoutes += topk - gpu;
+    work.cpuRoutes += active - gpu;
     work.gpuRoutes += gpu;
     work.residentRoutes += std::min(gpu, hits);
     work.allResidentRoutes += hits;
@@ -6694,6 +6772,42 @@ bool FastllmCudaMergeMOECache(
 }
 
 #ifndef USE_ROCM
+#include "fastllm-moe-exchange-prefill.cuh"
+#include "fastllm-moe-ordinary-nvfp4-prefill.cuh"
+
+// Preserve each rank's cache ownership when a grouped prefill cannot run.
+bool fastllm::RunCachedMoeRows(const Data &input, const Data &ids, const Data &scores,
+                               Data &output, Data **weights, int count, int first) {
+    if (!PackedCacheRows(input) || !PackedCacheRows(ids) || !PackedCacheRows(scores) ||
+        ids.dims != scores.dims || input.dims[0] != ids.dims[0] ||
+        first < 0 || first > input.dims[0] || ids.dims[1] <= 0 ||
+        (ids.dataType != INT32 && ids.dataType != INT32PARAM) || scores.dataType != FLOAT32 ||
+        !input.cudaData || !ids.cudaData || !scores.cudaData || ids.dataDeviceIds != input.dataDeviceIds ||
+        scores.dataDeviceIds != input.dataDeviceIds) return false;
+    if (!first) {
+        output.dataType = input.dataType;
+        output.UpdateUnitSize();
+        output.Resize(input.dims);
+        output.ToDevice(CUDA, input.dataDeviceIds, false);
+        output.Allocate(false);
+    }
+    Data gate;
+    const auto *index = static_cast<const int32_t *>(ids.cudaData);
+    const auto *score = static_cast<const float *>(scores.cudaData);
+    const int topk = ids.dims[1];
+    for (int i = first; i < input.dims[0]; i += FASTLLM_CUDA_MOE_CACHE_MAX_BATCH) {
+        const int n = std::min(input.dims[0] - i, FASTLLM_CUDA_MOE_CACHE_MAX_BATCH);
+        const size_t offset = size_t(i) * input.dims[1] * input.unitSize;
+        Data a, b;
+        a.FakeFrom(input, offset); a.Resize({n, input.dims[1]});
+        b.FakeFrom(output, offset); b.Resize(a.dims);
+        if (!FastllmCudaMergeMOECache(a, gate, b, weights, count, index + size_t(i) * topk,
+                                      score + size_t(i) * topk, topk))
+            return false;
+    }
+    return true;
+}
+
 bool fastllm::RunMoeExchange(const Data &input, const Data &ids, const Data &scores, Data &output,
                               Data **weights, int count) {
     if (!weights || count < 4 || !weights[2] || weights[2]->cpuData) return false;
@@ -6722,16 +6836,32 @@ bool fastllm::RunMoeExchange(const Data &input, const Data &ids, const Data &sco
     Data gate;
     const auto *index = static_cast<const int32_t *>(ids.cudaData);
     const auto *score = static_cast<const float *>(scores.cudaData);
-    for (int i = 0; i < input.dims[0]; i += FASTLLM_CUDA_MOE_CACHE_MAX_BATCH) {
-        const int n = std::min(input.dims[0] - i, FASTLLM_CUDA_MOE_CACHE_MAX_BATCH);
-        const size_t offset = size_t(i) * input.dims[1] * input.unitSize;
-        Data a, b;
-        a.FakeFrom(input, offset); a.Resize({n, input.dims[1]});
-        b.FakeFrom(output, offset); b.Resize(a.dims);
-        if (!FastllmCudaMergeMOECache(a, gate, b, weights, count, index + size_t(i) * x.topk,
-                                      score + size_t(i) * x.topk, x.topk))
-            throw std::runtime_error("Failed to run the mounted expert exchange");
+    int first = 0;
+    if (input.dims[0] > FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
+        (routePhase == FastllmMoeRoutePhase::Unspecified || routePhase == FastllmMoeRoutePhase::SmallPrefill) &&
+        !FastllmCudaGraphIsCapturingFast()) {
+        // Keep the suffix on demand admission so a completed prompt leaves hot
+        // decode experts in the cache even when no decode graph existed yet.
+        const int bulk = input.dims[0] - 1;
+        auto *cache = GetDeviceCache(*group);
+        cudaStreamCaptureStatus capture;
+        if (cache && cudaStreamIsCapturing(cudaStreamPerThread, &capture) == cudaSuccess &&
+            capture == cudaStreamCaptureStatusNone) {
+            auto runSuffix = [&]() {
+                const size_t offset = size_t(bulk) * input.dims[1] * input.unitSize;
+                Data a, b;
+                a.FakeFrom(input, offset); a.Resize({1, input.dims[1]});
+                b.FakeFrom(output, offset); b.Resize(a.dims);
+                if (!FastllmCudaMergeMOECache(a, gate, b, weights, count,
+                                              index + size_t(bulk) * x.topk,
+                                              score + size_t(bulk) * x.topk, x.topk))
+                    throw std::runtime_error("Failed to run the mounted expert exchange");
+            };
+            first = RunExchangePrefill(*group, *cache, table, input, index, score, output, bulk, runSuffix);
+        }
     }
+    if (first < input.dims[0] && !RunCachedMoeRows(input, ids, scores, output, weights, count, first))
+        throw std::runtime_error("Failed to run the mounted expert exchange");
     if (input.dims[0] > 1 && x.history)
         x.ObservePrompt(table, index, input.dims[0], group->layout.experts, int(group->tableKeys.size()));
     return true;
@@ -6883,6 +7013,23 @@ extern "C" bool fastllm_moe_cuda_cache_prefill_stats(int device, uint64_t *value
     }
     ok &= cudaSetDevice(previous) == cudaSuccess;
     return ok;
+}
+
+__global__ void FastllmFilterExpertParallelRoutesKernel(int32_t *ids, int count, int rank, int worldSize) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        int e = ids[i];
+        ids[i] = (e >= 0 && (e % worldSize) == rank) ? (e / worldSize) : -1;
+    }
+}
+
+extern "C" void FastllmCudaFilterExpertParallelRoutes(int32_t *ids, int count, int rank, int worldSize) {
+    if (!ids || count <= 0 || worldSize <= 1 || rank < 0 || rank >= worldSize) return;
+    const int threads = 256;
+    const int blocks = (count + threads - 1) / threads;
+    FastllmFilterExpertParallelRoutesKernel<<<blocks, threads, 0, cudaStreamPerThread>>>(
+        ids, count, rank, worldSize);
+    checkCudaErrors("FastllmCudaFilterExpertParallelRoutes", cudaGetLastError());
 }
 
 void *FastllmCudaNativeMoeGraphOwner(fastllm::Data **weights, int weightsBatch, int rows) {

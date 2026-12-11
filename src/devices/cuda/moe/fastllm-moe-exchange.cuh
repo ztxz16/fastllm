@@ -15,12 +15,15 @@ struct ExchangeView {
 
 __device__ __forceinline__ void CommitExpertExchange(ExchangeView view, int base, const int32_t *experts,
                                                      const int32_t *slots, const int32_t *count) {
-    int i = threadIdx.x;
-    if (i >= *count || slots[i] >= view.exclusive) return;
-    int slot = slots[i], key = base + experts[i], victim = view.owners[slot];
-    view.homes[victim] = view.homes[key];
-    view.homes[key] = ~slot;
-    view.owners[slot] = key;
+    for (int i = threadIdx.x; i < *count; i += blockDim.x) {
+        const int slot = slots[i];
+        if (slot >= view.exclusive) continue;
+        const int key = base + experts[i], victim = view.owners[slot];
+        if (view.homes[key] < 0) continue;
+        view.homes[victim] = view.homes[key];
+        view.homes[key] = ~slot;
+        view.owners[slot] = key;
+    }
 }
 
 // A prompt runs all its rows in one layer before advancing to the next.
@@ -75,15 +78,59 @@ struct ExpertExchange {
     NVFP4PromptTable *prompt = nullptr;
     const unsigned long long *step = nullptr;
     std::vector<fastllm::Data *> tensors;
-    std::unordered_set<const fastllm::Data *> managed;
+    std::vector<const fastllm::Data *> managed;
+    fastllm::cuda::MappedHostBuffer prefillHost;
+    size_t prefillBytes = 0;
+    bool prefillChecked = false;
+    int prefillArch = 0;
+    double prefillCpuUnitUs = 0, prefillGpuResUnitUs = 0, prefillGpuStageUnitUs = 0;
+    double prefillCpuOverheadUs = 75.0, prefillSuffixUs = 190.0;
+    int prefillCpuSamples = 0, prefillGpuResSamples = 0, prefillGpuStageSamples = 0, prefillSuffixSamples = 0;
+    bool prefillPendingTiming = false;
+    bool prefillPendingHasRes = false, prefillPendingHasStage = false, prefillPendingHasSuffix = false;
+    double prefillPendingResUnits = 0.0, prefillPendingStageUnits = 0.0;
+    int prefillNumaNodes = 0;
+    std::vector<std::vector<int>> prefillNumaWorkers;
+    cudaStream_t prefillCopyStream = nullptr, prefillD2hStream = nullptr;
+    cudaEvent_t prefillStart = nullptr, prefillEnd = nullptr, prefillSuffixEnd = nullptr;
+    cudaEvent_t prefillInputReady = nullptr, prefillMetaDone = nullptr, prefillInputDone = nullptr;
+    cudaEvent_t prefillResEnd = nullptr;
+    cudaEvent_t prefillStageReady[4]{}, prefillComputeDone[4]{};
     std::vector<std::unique_ptr<uint8_t[]>> payloads;
 
     ExpertExchange(int d, int k, int n, bool placement)
         : device(d), topk(k), limit(n), numa(placement) {}
     ~ExpertExchange() {
+        int prev = -1;
+        cudaGetDevice(&prev);
+        if (device >= 0) cudaSetDevice(device);
+        if (prefillPendingTiming || prefillCopyStream || prefillD2hStream) {
+            cudaStreamSynchronize(cudaStreamPerThread);
+            prefillPendingTiming = false;
+        }
+        if (prefillCopyStream) {
+            cudaStreamSynchronize(prefillCopyStream);
+            cudaStreamDestroy(prefillCopyStream);
+        }
+        if (prefillD2hStream) {
+            cudaStreamSynchronize(prefillD2hStream);
+            cudaStreamDestroy(prefillD2hStream);
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (prefillStageReady[i]) cudaEventDestroy(prefillStageReady[i]);
+            if (prefillComputeDone[i]) cudaEventDestroy(prefillComputeDone[i]);
+        }
+        if (prefillResEnd) cudaEventDestroy(prefillResEnd);
+        if (prefillInputReady) cudaEventDestroy(prefillInputReady);
+        if (prefillMetaDone) cudaEventDestroy(prefillMetaDone);
+        if (prefillInputDone) cudaEventDestroy(prefillInputDone);
+        if (prefillStart) cudaEventDestroy(prefillStart);
+        if (prefillEnd) cudaEventDestroy(prefillEnd);
+        if (prefillSuffixEnd) cudaEventDestroy(prefillSuffixEnd);
         if (history) cudaFree(history);
         if (view.homes) cudaFree(view.homes);
         if (view.owners) cudaFree(view.owners);
+        if (prev >= 0) cudaSetDevice(prev);
     }
 
     void ObservePrompt(int table, const int32_t *ids, int rows, int experts, int layers) const {
@@ -104,9 +151,13 @@ struct ExpertExchange {
         payloads.resize(tensors.size());
 #ifdef USE_NUMAS
         if (numa) {
+            const int nodes = fastllm::GetNumasMoeShardCount();
+            prefillNumaNodes = nodes;
             for (size_t i = 0; i < tensors.size(); ++i) {
-                if (plan.homes[i/2] >= 0 && !fastllm::PlaceMoeExchangePages(
-                        tensors[i]->cpuData, tensors[i]->GetBytes())) return false;
+                const int home = plan.homes[i/2];
+                if (home >= 0 && !fastllm::PlaceMoeExchangePages(
+                        tensors[i]->cpuData, tensors[i]->GetBytes(),
+                        nodes > 0 ? home % nodes : -1)) return false;
             }
         }
 #endif
@@ -196,6 +247,13 @@ struct ExpertExchange {
     // instead drops the pool without allocating the missing host payloads.
     void Restore(const OffloadGroup &group, const DeviceCache &cache) {
         if (!seeded || discard) return;
+        if (prefillPendingTiming) {
+            cudaStreamSynchronize(cudaStreamPerThread);
+            prefillPendingTiming = false;
+        }
+        if (cache.admissionDone) {
+            checkCudaErrors("expert exchange admission sync", cudaEventSynchronize(cache.admissionDone));
+        }
         std::vector<int32_t> homes(plan.homes.size()), owners(plan.owners.size());
         checkCudaErrors("expert exchange homes", cudaMemcpy(homes.data(), view.homes,
             homes.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -220,4 +278,5 @@ struct ExpertExchange {
         }
         seeded = active = false;
     }
+
 };

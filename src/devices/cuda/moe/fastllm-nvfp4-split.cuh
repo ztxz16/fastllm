@@ -385,6 +385,7 @@ struct NVFP4Split {
     using RowQueue = fastllm::HostMoeRows<kMaxTopK>;
     RowQueue rows;
     RowQueue::Helpers helpers;
+    const ExchangeCpuWork *prefillWork = nullptr;
     fastllm::NVFP4SplitPolicy policy;
     std::unique_ptr<std::atomic<uint64_t>[]> workNs;
     std::mutex wakeMutex;
@@ -517,13 +518,17 @@ struct NVFP4Split {
 
     void Project(RowQueue::Batch batch) {
         rows.Drain(batch, [this](int i, bool gate, int first, int last) {
-            const size_t key = size_t(host->table) * group.layout.experts + host->ids[i];
+            const auto *p = prefillWork;
+            const int expert = p ? p->ids[p->routes[i]] : host->ids[i];
+            const size_t key = size_t(p ? p->table : host->table) * group.layout.experts + expert;
             const auto &weight = *group.compactHostWeights[key * 2 + (gate ? 0 : 1)];
             const uint8_t *payload = group.exchange ?
-                group.exchange->payloads[size_t(host->homes[i]) * 2 + (gate ? 0 : 1)].get() : nullptr;
+                group.exchange->payloads[size_t(p ? p->homes[expert] : host->homes[i]) * 2 + (gate ? 0 : 1)].get() : nullptr;
             float *mid = intermediate.data() + size_t(i) * inter;
-            fastllm::HostNVFP4DecodeRows(weight, gate ? input : mid,
-                gate ? mid : output + size_t(host->routes[i]) * hidden, first, last, gate, type, payload);
+            const float *src = p ? p->vectors + size_t(i)*hidden : input;
+            float *dst = p ? p->vectors + size_t(i)*hidden : output + size_t(host->routes[i])*hidden;
+            fastllm::HostNVFP4DecodeRows(weight, gate ? src : mid,
+                gate ? mid : dst, first, last, gate, p ? p->type : type, payload);
         });
     }
 
@@ -660,4 +665,34 @@ struct NVFP4Split {
         return cudaGetLastError() == cudaSuccess;
     }
 };
+
+void ProjectExchangeCpu(DeviceCache &cache, ExpertExchange &exchange, const ExchangeCpuWork &work, int count,
+                        int experts, int hidden, int inter, float *mid) {
+    if (auto split = cache.nvfp4Split.get()) {
+        for (int first = 0; first < count; first += split->topk) {
+            const int n = std::min(split->topk, count - first);
+            auto w = work;
+            w.routes += first;
+            w.vectors += size_t(first) * hidden;
+            split->prefillWork = &w;
+            const auto batch = split->rows.Reset(n, split->threads, inter, hidden);
+            if (split->threads > 1) split->helpers.Publish(batch);
+            split->Project(batch);
+            split->rows.Wait();
+            split->prefillWork = nullptr;
+        }
+        return;
+    }
+    // A first prompt can precede decode graph setup. Use the requesting
+    // thread and the existing compact host kernels without creating a pool.
+    for (int j = 0; j < count; ++j) {
+        const int e = work.ids[work.routes[j]];
+        const size_t wi = 2 * (size_t(work.table) * experts + e), pi = 2 * size_t(work.homes[e]);
+        float *v = work.vectors + size_t(j) * hidden;
+        fastllm::HostNVFP4DecodeRows(*exchange.tensors[wi], v, mid, 0, inter, true, work.type,
+                                     exchange.payloads[pi].get());
+        fastllm::HostNVFP4DecodeRows(*exchange.tensors[wi + 1], mid, v, 0, hidden, false, work.type,
+                                     exchange.payloads[pi + 1].get());
+    }
+}
 }

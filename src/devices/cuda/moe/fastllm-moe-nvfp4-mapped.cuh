@@ -31,7 +31,7 @@ __global__ void SelectPageableNVFP4(const MappedNVFP4Expert *table, const int32_
 constexpr unsigned kMappedBlocks = 32, kMappedThreads = 64;
 constexpr unsigned kMappedTile = kMappedThreads * 2;
 
-template<bool Exchange = false>
+template<bool Exchange = false, bool Swap = Exchange>
 __global__ void CopyMappedNVFP4Experts(const MappedNVFP4Expert *__restrict__ table, uint8_t *destination,
         const int32_t *experts, const int32_t *slots, const int32_t *count,
         const uint64_t *slotOffsets, size_t stride, size_t downOffset, size_t scalesOffset,
@@ -44,7 +44,9 @@ __global__ void CopyMappedNVFP4Experts(const MappedNVFP4Expert *__restrict__ tab
     for (unsigned t = blockIdx.x; t < total; t += gridDim.x) {
         const unsigned i = t / tiles, tile = t - i * tiles;
         const int key = base + experts[i];
-        const auto &source = table[Exchange ? view.homes[key] : key];
+        const int home = Exchange ? view.homes[key] : key;
+        if (home < 0) continue;
+        const auto &source = table[home];
         if (!source.gate) continue;
         const int slot = slots[i];
         auto *dst = destination + (slotOffsets ? slotOffsets[slot] : size_t(slot) * stride);
@@ -70,14 +72,16 @@ __global__ void CopyMappedNVFP4Experts(const MappedNVFP4Expert *__restrict__ tab
             if (first + j * kMappedThreads >= len) continue;
             // One thread owns both ends of this vector. The incoming bytes
             // are already in registers before the evictee reuses their home.
-            if (Exchange && slot < view.exclusive)
-                const_cast<uint4 *>(src)[index[j]] = out[index[j]];
+            if constexpr (Swap) {
+                if (slot < view.exclusive)
+                    const_cast<uint4 *>(src)[index[j]] = out[index[j]];
+            }
             out[index[j]] = data[j];
         }
         if (!tile && threadIdx.x < 3)
             reinterpret_cast<float *>(dst + scalesOffset)[threadIdx.x] = table[key].scale[threadIdx.x];
     }
-    if constexpr (Exchange) {
+    if constexpr (Swap) {
         if (!total) return;
         // Every thread must finish using the old homes before the last
         // arriving CTA publishes the new mapping. No CTA waits for another.
@@ -301,4 +305,29 @@ struct MappedNVFP4Source {
     }
 
     int Mapped(int layer) const { return deviceTable ? mappedByLayer[layer] : 0; }
+
+    // Split H2D DMA at cudaHostRegister segment boundaries (CUDA permits direct
+    // GPU loads across adjacent registrations, but cudaMemcpyAsync must stay
+    // within a single registration).
+    cudaError_t CopyToDeviceAsync(void *destination, const void *source, size_t bytes,
+                                  cudaStream_t stream) const {
+        if (!bytes) return cudaSuccess;
+        auto *dst = static_cast<uint8_t *>(destination);
+        auto *src = static_cast<const uint8_t *>(source);
+        auto addr = reinterpret_cast<uintptr_t>(src);
+        auto it = std::upper_bound(segments.begin(), segments.end(), addr,
+            [](uintptr_t v, const Segment &s) { return v < s.end; });
+        if (it == segments.end() || !it->alias || addr < it->begin)
+            return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+        while (bytes) {
+            if (it == segments.end() || !it->alias || addr < it->begin || addr >= it->end)
+                return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+            const size_t chunk = std::min(bytes, size_t(it->end - addr));
+            const cudaError_t rc = cudaMemcpyAsync(dst, src, chunk, cudaMemcpyHostToDevice, stream);
+            if (rc != cudaSuccess) return rc;
+            dst += chunk; src += chunk; addr += chunk; bytes -= chunk;
+            if (addr == it->end) ++it;
+        }
+        return cudaSuccess;
+    }
 };

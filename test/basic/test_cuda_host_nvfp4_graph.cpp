@@ -750,6 +750,91 @@ static void TestNVFP4SplitGraph(int hidden, int cacheMiB, const char *pinMiB, bo
     for (const auto &w : storage) Check(w.cpuNVFP4Scales.empty(), "NVFP4 split expanded host scales");
     std::puts("PASS NVFP4 split graph, cache hits, CPU/GPU routes and compact scale storage");
 }
+// Mount two independent caches before running either one. A prompt longer than
+// the borrowed scratch capacity must tile without losing the evicted payloads.
+static void TestExchangePromptOwners(int deviceCount) {
+    constexpr int layers = 4, experts = 128, hidden = 128, topk = 4, rows = 197;
+    struct Owner {
+        std::vector<Data> weights;
+        std::vector<std::vector<Data *>> tables;
+        Owner() : weights(layers * experts * 2), tables(layers, std::vector<Data *>(2 + 2 * experts)) {}
+    };
+    std::vector<Owner> owners(std::min(2, deviceCount));
+    SetEnv("FASTLLM_MOE_EXCHANGE", "auto");
+    SetMoeCudaCacheBytes(160 * 27776);
+    for (int d = 0; d < int(owners.size()); ++d) {
+        FastllmCudaSetDevice(d);
+        auto &owner = owners[d];
+        for (int i = 0; i < int(owner.weights.size()); ++i) {
+            auto &w = owner.weights[i];
+            w.dataType = NVFP4_BLOCK_16_E4M3;
+            w.UpdateUnitSize();
+            w.blockK = 1;
+            w.blockM = 16;
+            w.Resize({i % 2 ? hidden : 2 * hidden, hidden});
+            w.scales.assign(i % 2 ? 1 : 2, (1 + (i + d) % 5) / 1024.f);
+            w.Allocate(false);
+            std::memset(w.cpuData, 0x11 * (1 + (i + d) % 7), w.Count(0) / 2);
+            std::memset(w.cpuData + w.Count(0) / 2, 0x38, w.GetBytes() - w.Count(0) / 2);
+            owner.tables[i / (2 * experts)][2 + i % (2 * experts)] = &w;
+        }
+        Check(PrepareMoeExchange(owner.tables, std::vector<std::string>(layers, "cpu"), d, topk),
+              "cannot mount independent exchange owner");
+    }
+    for (int d = int(owners.size()) - 1; d >= 0; --d) {
+        FastllmCudaSetDevice(d);
+        auto &owner = owners[d];
+        for (auto dtype : {FLOAT32, FLOAT16}) {
+            std::vector<float> values(rows * hidden);
+            for (int i = 0; i < int(values.size()); ++i)
+                values[i] = float(1 + i % 17) / 16;
+            Data x(FLOAT32, {rows, hidden}, values), ids(INT32, {rows, topk}),
+                scores(FLOAT32, {rows, topk}, std::vector<float>(rows * topk, .25f)), out;
+            ToDataTypeForceCPU(x, dtype);
+            ids.Allocate();
+            auto keys = reinterpret_cast<int32_t *>(ids.cpuData);
+            for (int r = 0; r < rows; ++r)
+                for (int k = 0; k < topk; ++k) {
+                    const int i = r * topk + k;
+                    keys[i] = (r % 11 == 0 || i % 5 == 0) ? -1 : i % experts;
+                }
+            for (Data *v : {&x, &ids, &scores})
+                v->ToDevice(CUDA, std::vector<int>{d});
+            for (auto &table : owner.tables) {
+                Check(RunMoeExchange(x, ids, scores, out, table.data(), int(table.size())),
+                      "grouped exchange prompt");
+                const auto got = Read(out);
+                Data fallback;
+                Check(RunCachedMoeRows(x, ids, scores, fallback, table.data(), int(table.size()), 0),
+                      "rank-local prompt fallback");
+                const auto ref = Read(fallback);
+                double error = 0, energy = 0;
+                for (int r = 0; r < rows; ++r) {
+                    for (int h = 0; h < hidden; ++h) {
+                        const int i = r * hidden + h;
+                        if (r % 11 == 0)
+                            Check(ref[i] == 0 && got[i] == 0, "nonlocal experts contributed to this rank");
+                        const double diff = got[i] - ref[i];
+                        error += diff * diff;
+                        energy += double(ref[i]) * ref[i];
+                    }
+                }
+                Check(energy > 0 && error < energy * (dtype == FLOAT32 ? 1.e-8 : 1.e-5),
+                      "grouped exchange differs from row reference");
+            }
+        }
+        FastllmCudaReleaseMoeCache(owner.tables[0].data(), int(owner.tables[0].size()));
+        for (int i = 0; i < int(owner.weights.size()); ++i) {
+            const auto &w = owner.weights[i];
+            Check(w.cpuData && w.cpuData[0] == 0x11 * (1 + (i + d) % 7), "exchange restored wrong expert");
+        }
+    }
+    SetMoeCudaCacheBytes(0);
+    SetEnv("FASTLLM_MOE_EXCHANGE", nullptr);
+    FastllmCudaSetDevice(0);
+    std::printf("PASS grouped exchange prompt on %zu independent GPU owner(s)\n", owners.size());
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
@@ -758,6 +843,7 @@ int main() {
     TestHostMoeRows();
     TestNVFP4SplitPolicy();
     TestExpertExchange();
+    TestExchangePromptOwners(devices);
     TestNVFP4SplitGraph(128, 1, nullptr);
     // Misaligned gate and a half-full last tile in the down matrix.
     TestNVFP4SplitGraph(128, 1, "auto");

@@ -18,6 +18,10 @@ bool PrepareMoeExchange(const std::vector<std::vector<Data *>> &tables,
                         const std::vector<std::string> &placements, int device, int topk,
                         MoeExchangeLoad *load = nullptr);
 bool IsMoeExchangeWeight(const Data *weight);
+// An expert-parallel rank owns its cache and consumes only its local routes.
+// When resuming after a grouped prefix, output already contains those rows.
+bool RunCachedMoeRows(const Data &input, const Data &ids, const Data &scores, Data &output,
+                      Data **weights, int count, int first = 0);
 void DiscardMoeExchange(const std::vector<std::vector<Data *>> &tables);
 // Eager decode and prefill use the same residency maps as captured decode.
 bool RunMoeExchange(const Data &input, const Data &ids, const Data &scores, Data &output,

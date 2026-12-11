@@ -172,6 +172,7 @@ cublasHandle_t getFastllmCublasFp32ReductionHandle();
 void FastllmCudaPickInput(uint8_t *input, uint8_t *partInput, int rows, int cols, int *cudaIndex);
 void FastllmCudaPickOutputFloat(float *partOutput, float *output, int rows, int cols, int *index, float *scales);
 void FastllmCudaPickOutput(uint8_t *partOutput, uint8_t *output, int rows, int cols, int *index, float *scales, fastllm::DataType dataType);
+void FastllmCudaFilterExpertParallelRoutes(int32_t *ids, int count, int rank, int worldSize);
 
 void DeviceSync();
 void ForceDeviceSync();
