@@ -2831,7 +2831,8 @@ static bool PrepareMoeCacheImpl(
             group->cpuDecodeReady &= fastllm::CanRunNumasMoeDecodeExperts(
                 layers[layer].weights, layers[layer].weightsBatch);
     } else if (exchange) {
-        group->cpuDecodeReady = layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3 && fastllm::HostNVFP4DecodeSupported(fastllm::FLOAT32);
+        group->cpuDecodeReady = (layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3 ||
+                                 layout.standardFp8Graph) && fastllm::HostNVFP4DecodeSupported(fastllm::FLOAT32);
     }
 #endif
     group->nativeStandardGGUF = (IsFp16ProjectionPair(layout) || group->qwen38FlashNext || (layout.standardFp8Graph &&
@@ -2912,6 +2913,7 @@ static bool TryPrepareMoeExchange(const std::vector<std::vector<Data *>> &tables
             exchange->tensors.push_back(w);
         }
         layers.push_back({table.data(), int(table.size())});
+        layers.back().standardFp8Graph = table[2]->dataType == FP8_E4M3 && NVFP4CpuSplitEnabled();
     }
     if (layers.empty() || (load && matched != load->offsets.size())) return false;
     exchange->managed.assign(exchange->tensors.begin(), exchange->tensors.end());
@@ -7145,7 +7147,7 @@ void *FastllmCudaNativeMoeGraphOwner(fastllm::Data **weights, int weightsBatch, 
          !(layout.weightType==fastllm::EXL3 && Exl3HybridShape(layout)) && !supportedGGUF))) return nullptr;
     // Preserve the existing readiness fence for non-Qwen models.
     auto *cache = GetDeviceCache(*group, !standard);
-    if (!cache) return nullptr;
+    if (!cache || (group->exchange && standardFp8 && !cache->frequency)) return nullptr;
     if (layout.deepSeekV41 && Dsv41GpuCacheRequested()) {
         // Pure caches have independent device residency and no host dispatcher.
         // PP placement is still enforced by the layer's local slot partition.

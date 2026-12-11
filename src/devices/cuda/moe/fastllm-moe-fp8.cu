@@ -5844,8 +5844,11 @@ __global__ static void Fp8IndexedProjection(const float *inputs, float *outputs,
     if (lane == 0) {
         v *= FastllmMoeFp8Traits<float>::magicScale();
         if constexpr (Gate) {
-            v = fminf(v, limit);
-            u = fmaxf(-limit, fminf(u * FastllmMoeFp8Traits<float>::magicScale(), limit));
+            u *= FastllmMoeFp8Traits<float>::magicScale();
+            if (limit > 0) {
+                v = fminf(v, limit);
+                u = fmaxf(-limit, fminf(u, limit));
+            }
             v = (v / (1.0f + expf(-v))) * u;
         }
         outputs[size_t(route) * channels + channel] = v;
@@ -5855,11 +5858,21 @@ __global__ static void Fp8IndexedProjection(const float *inputs, float *outputs,
 bool FastllmCudaMoeFP8IndexedProjections(const float *input, float *gate, float *partial,
         const FastllmCudaMoeFP8CacheView &view, const int32_t *slots, int rows, int topk,
         int hidden, int inter, float limit) {
-    const int routes = rows * topk;
-    Fp8IndexedProjection<true><<<dim3(inter / 4, routes), 128, 0, cudaStreamPerThread>>>(
-        input, gate, slots, view.gateWeights, view.gateScales, topk, hidden, inter, limit);
-    Fp8IndexedProjection<false><<<dim3(hidden / 4, routes), 128, 0, cudaStreamPerThread>>>(
-        gate, partial, slots, view.downWeights, view.downScales, topk, inter, hidden, limit);
+    // Keep complete tokens together when the route grid exceeds CUDA's grid.y limit.
+    if (topk <= 0 || topk > 65535 || rows <= 0) return false;
+    const int tile = 65535 / topk;
+    for (int first = 0; first < rows;) {
+        const int count = std::min(rows - first, tile);
+        const int routes = count * topk;
+        const size_t base = size_t(first) * topk;
+        Fp8IndexedProjection<true><<<dim3(inter / 4, routes), 128, 0, cudaStreamPerThread>>>(
+            input + size_t(first) * hidden, gate + base * inter, slots + base,
+            view.gateWeights, view.gateScales, topk, hidden, inter, limit);
+        Fp8IndexedProjection<false><<<dim3(hidden / 4, routes), 128, 0, cudaStreamPerThread>>>(
+            gate + base * inter, partial + base * hidden, slots + base,
+            view.downWeights, view.downScales, topk, inter, hidden, limit);
+        first += count;
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

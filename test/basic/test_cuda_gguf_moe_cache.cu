@@ -1,5 +1,6 @@
 #include "utils/kernel_registry.h"
 #include "utils/host_nvfp4.h"
+#include "utils/hybrid_moe.h"
 #include "fastllm.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
@@ -1431,6 +1432,40 @@ static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGM
             CheckReference(GGML_TYPE_F16, FLOAT32, step, 1, dim, dim, topk, decoded, input, s, ix, actual, false, false);
         }
     }
+    // One captured expert plan must handle new routes without replacing its graph
+    // or reading stale temporary-slot scales. Include non-power-of-two verifier widths.
+#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+    if (dtype == FP8_E4M3 && HostNVFP4DecodeSupported(FLOAT32)) {
+        for (const int rows : {8, 16, 24, 32, 65}) {
+            Data x(FLOAT32, {rows, dim}), ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk}), output;
+            Gpu(x); Gpu(ids); Gpu(scores);
+            std::vector<float> input(rows * dim), actual(input.size()), s(rows * topk);
+            std::vector<int32_t> ix(s.size());
+            for (size_t i = 0; i < input.size(); ++i) input[i] = std::cos(i * .09f);
+            for (size_t i = 0; i < s.size(); ++i) s[i] = .1f * (1 + i % topk);
+            Cuda(cudaMemcpy(x.cudaData, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
+            Cuda(cudaMemcpy(scores.cudaData, s.data(), s.size() * sizeof(float), cudaMemcpyHostToDevice));
+            HybridMoeDecodeGroup step;
+            Require(step.Begin(0, table.data(), int(table.size()), topk), "FP8 exchange decode scope unavailable");
+            void *child = nullptr;
+            void *handle = FastllmCudaCreateNativeMoeFullGraph(x, ids, scores, output,
+                table.data(), int(table.size()), 0, nullptr, &child);
+            HybridMoeGraph graph;
+            Require(handle && child && graph.Compose({child}, {handle}), "FP8 exchange batch graph unavailable");
+            for (int pass = 0; pass < 2; ++pass) {
+                for (size_t i = 0; i < ix.size(); ++i) {
+                    ix[i] = (5 * i + 11 * pass) % experts;
+                    if (pass && (i / topk) % 5 == 0) ix[i] = -1;
+                }
+                Cuda(cudaMemcpy(ids.cudaData, ix.data(), ix.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                Require(graph.Launch(), "FP8 exchange batch graph replay failed");
+                Cuda(cudaMemcpy(actual.data(), output.cudaData, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CheckReference(GGML_TYPE_F32, FLOAT32, pass, rows, dim, dim, topk,
+                    decoded, input, s, ix, actual, false, false);
+            }
+        }
+    }
+#endif
     FastllmCudaReleaseMoeCache(table.data(),int(table.size()));
     for (size_t i=0;i<owned.size();++i)
         Require(owned[i]->cpuData && !std::memcmp(original[i].data(),owned[i]->cpuData,original[i].size()), "restored the wrong expert bytes");
