@@ -5538,6 +5538,48 @@ __global__ void FastllmCudaNVFP4Block162BFloat16Kernel(uint8_t *a, __nv_bfloat16
     }
     const float *rowScales = planar ? (const float *)(a + fastllm::NVFP4PlanarScaleOffset(sourceRow, blocks)) : nullptr;
     __nv_bfloat16 *rowOut = b + (size_t)row * m;
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (!compactScales && (m & 15) == 0 && (reinterpret_cast<uintptr_t>(rowOut) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(rowData) & 3u) == 0u) {
+        auto byteToF2 = [](unsigned q) -> float2 {
+            const unsigned lut = __byte_perm(0x3e3c3800u, 0x46444240u, q & 0x77u);
+            const unsigned halves = __byte_perm(lut, 0u, 0x1404u) |
+                ((q & 8u) << 12) | ((q & 128u) << 24);
+            return __half22float2(*reinterpret_cast<const half2 *>(&halves));
+        };
+        auto pack4 = [&](uint32_t word, float sc) -> uint4 {
+            uint4 out;
+            __nv_bfloat162 *dst2 = reinterpret_cast<__nv_bfloat162 *>(&out);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 p = byteToF2((word >> (k * 8)) & 0xFFu);
+                dst2[k] = __floats2bfloat162_rn(p.x * sc, p.y * sc);
+            }
+            return out;
+        };
+        uint4 *outVec = reinterpret_cast<uint4 *>(rowOut);
+        if (planar && (reinterpret_cast<uintptr_t>(rowData) & 7u) == 0u) {
+            const uint2 *wVec = reinterpret_cast<const uint2 *>(rowData);
+            for (int block = tid; block < blocks; block += blockDim.x) {
+                const uint2 raw = __ldg(wVec + block);
+                const float sc = __ldg(rowScales + block);
+                outVec[block * 2 + 0] = pack4(raw.x, sc);
+                outVec[block * 2 + 1] = pack4(raw.y, sc);
+            }
+        } else {
+            for (int block = tid; block < blocks; block += blockDim.x) {
+                const uint8_t *bd = rowData + size_t(block) * (planar ? 8 : 12);
+                const uint32_t w0 = __ldg(reinterpret_cast<const uint32_t *>(bd));
+                const uint32_t w1 = __ldg(reinterpret_cast<const uint32_t *>(bd + 4));
+                const float sc = planar ? __ldg(rowScales + block)
+                                        : __ldg(reinterpret_cast<const float *>(bd + 8));
+                outVec[block * 2 + 0] = pack4(w0, sc);
+                outVec[block * 2 + 1] = pack4(w1, sc);
+            }
+        }
+        return;
+    }
+#endif
     for (int i = tid; i < m; i += blockDim.x) {
         int block = i >> 4;
         int offset = i & 15;
@@ -6283,6 +6325,10 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
     }
     bool useGemv = FastllmCudaNVFP4UseGemv(n);
 #ifndef USE_ROCM
+    // On SM120, vectorized NVFP4->BF16 dequant + BF16 cuBLAS beats multi-row GEMV starting at n >= 8
+    // (eliminating the linear GEMV spike at C=1..3 for fixed-7 draft down projections).
+    if (useGemv && !compactScales && n >= 8 && (m & 15) == 0 && k >= 1024 && FastllmCudaRuntimeArch() >= 120)
+        useGemv = false;
     // The canonical draft down weight needs BF16 output range on every GPU.
     // Before Ampere, cuBLAS cannot run the BF16 GEMM used for larger batches.
     if (!useGemv && weight.dataType == fastllm::NVFP4_BLOCK_16 && FastllmCudaRuntimeArch() < 80)
