@@ -14177,6 +14177,40 @@ __device__ __noinline__ void FastllmRouter256Top8LegacyTieFallback(
         }
     }
     auto mergeLegacy = [](float (&aK)[TOPK], int (&aI)[TOPK], const float (&bK)[TOPK], const int (&bI)[TOPK]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        // Compare the left list with the reversed right list. Strict comparison
+        // gives the right side the last slot on a tie, as in the serial merge.
+        float keys[TOPK];
+        int entries[TOPK];
+#pragma unroll
+        for (int i = 0; i < TOPK; ++i) {
+            const int j = TOPK - 1 - i;
+            const bool left = aK[i] > bK[j];
+            keys[i] = left ? aK[i] : bK[j];
+            entries[i] = left ? (i << 9) | (aI[i] + 1) : ((TOPK + j) << 9) | (bI[j] + 1);
+        }
+        // The survivors form a bitonic sequence. Within an equal-value run
+        // the legacy output places the retained left entries first.
+#pragma unroll
+        for (int d = TOPK / 2; d > 0; d /= 2) {
+#pragma unroll
+            for (int pair = 0; pair < TOPK / 2; ++pair) {
+                const int i = (pair / d) * (2 * d) + pair % d, j = i + d;
+                const float a = keys[i], b = keys[j];
+                const int x = entries[i], y = entries[j];
+                const bool swap = a < b || (a == b && x > y);
+                keys[i] = swap ? b : a;
+                keys[j] = swap ? a : b;
+                entries[i] = swap ? y : x;
+                entries[j] = swap ? x : y;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < TOPK; ++i) {
+            aK[i] = keys[i];
+            aI[i] = (entries[i] & 511) - 1;
+        }
+#else
         int pos0 = 0, pos1 = 0;
         while (pos0 + pos1 < TOPK) {
             if (aK[pos0] > bK[pos1]) pos0++;
@@ -14199,6 +14233,7 @@ __device__ __noinline__ void FastllmRouter256Top8LegacyTieFallback(
         }
 #pragma unroll
         for (int k = 0; k < TOPK; ++k) { aK[k] = mK[k]; aI[k] = mI[k]; }
+#endif
     };
     mergeLegacy(cKey[0], cId[0], cKey[1], cId[1]);
     for (int off = 16; off > 0; off >>= 1) {
