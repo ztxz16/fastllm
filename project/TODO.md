@@ -343,6 +343,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-12](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-restart) | 原模型重启复用专家磁盘缓存 | 已记录需求 | 待验证 | 未验收 | 确认缓存命中并核对实际恢复的专家内容 |
 | [LOAD-13](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-stale) | 替换源权重后的专家缓存失效 | 已记录需求 | 待验证 | 未验收 | 原路径重启并核对实际加载的新专家权重 |
 | [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时使用 CPU 常驻权重 | 待讨论 | 待定 | 未验收 | 基于第一部分放置结果讨论访问、搬运与预取 |
+| [LOAD-15](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-prefill-only) | PD 仅 P 开启专家分页 | 用例设计已确认 | 待验证 | 未验收 | 核对 P 单卡分页及 D 两个 TP rank 的默认放置 |
+| [LOAD-16](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-decode-only) | PD 仅 D 开启分组卸载 | 用例设计已确认 | 待验证 | 未验收 | 核对 D 卸载第 3 层及 P 的默认放置 |
+| [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 用例设计已确认 | 待验证 | 未验收 | 用第 0 层专家和第 3 层 Attention 权重核对两端各自的放置 |
+| [LOAD-18](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-missing-switch) | P 开启卸载时 D 缺少总开关 | 用例设计已确认 | 待验证 | 未验收 | 核对 D 读取权重前报错及 PD 未就绪 |
+| [LOAD-19](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-paging-topology) | PD 专家分页按开启端校验单卡限制 | 用例设计已确认 | 待验证 | 未验收 | 与 LOAD-15 对照，核对 D 因本端 TP=2 拒绝分页及 PD 未就绪 |
 
 ### 通用 KV 与实例路由
 

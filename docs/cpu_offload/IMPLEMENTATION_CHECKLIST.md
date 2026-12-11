@@ -4,7 +4,7 @@
 
 | 部分 | 范围 |
 | --- | --- |
-| [第一部分：初始化时的权重放置与测试用例](INITIALIZATION_AND_TEST_CASES.md) | 已整理命令行、预算与筛选、分组选层、各 rank 的权重归属、单卡专家分页与重启恢复。文中用例用于后续验收 |
+| [第一部分：初始化时的权重放置与测试用例](INITIALIZATION_AND_TEST_CASES.md) | 已整理命令行、预算与筛选、分组选层、各 rank 的权重归属、单卡专家分页与重启恢复，以及 [PD 两端独立配置与启动校验](INITIALIZATION_AND_TEST_CASES.md#pd-offload) |
 | [第二部分：推理时使用 CPU 常驻权重](#runtime) | 后续讨论 GPU 何时取权重，以及如何验证推理时的访问与搬运 |
 
 | 编号 | 功能 | 适用场景 |
