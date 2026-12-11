@@ -29,6 +29,26 @@ bool TryFastllmCudaFp8GdnFusedConvSeq(
     const Data &convWeight, const std::vector<FastllmCudaGdnSeqConvItem> &items,
     Data &convOutput, const void *indirectSpec = nullptr, int indirectCount = 0);
 
+// Portable SM75+ fused block-128 FP8 HyperConnection Read (optional combine + grouped RMSNorm
+// + down + optional inject + up + grouped weighted mix) and Mix (normalized input -> down/inject/up/mix).
+bool TryFastllmCudaFp8HyperRead(
+    const Data &input, const Data *block, const Data *previousInjection,
+    Data &norm, Data &down, Data &up, Data *inject, Data *residual, Data &mixed,
+    Data *injection, DataType mixedType, int groups, float eps);
+
+bool TryFastllmCudaFp8HyperMix(
+    const Data &normalized, Data &down, Data &up, Data *inject,
+    int groups, DataType mixedType, Data &mixed, Data *injection);
+
+// Portable SM75+ fused block-128 FP8 Shared Expert (decode/verify/graph & prefill).
+bool TryFastllmCudaFp8SharedExpert(
+    const Data &input, Data &gateUpWeight, Data &downWeight, Data &gateWeight,
+    Data &gateUp, Data &hidden, Data &gate, Data &output);
+
+bool TryFastllmCudaFp8SharedExpertPrefill(
+    const Data &activation, Data &gateUpWeight, Data &downWeight, Data &gateWeight,
+    Data &scalarOut, Data &out, bool fuseGateToF32);
+
 // Portable SM75+ general block-128 FP8_E4M3 linear fusions.
 bool TryFastllmCudaBlockFp8LinearAdd(
     const Data &input, Data &weight, const Data &bias, Data &output);

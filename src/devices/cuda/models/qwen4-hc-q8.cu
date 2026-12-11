@@ -1,5 +1,6 @@
 #ifndef USE_ROCM
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/fastllm-fp8-fused.h"
 #include "devices/cuda/fastllm-cuda-launch.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #define GGML_COMMON_DECL_CUDA
@@ -1281,24 +1282,41 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
         !input.dims.empty() && input.dims.back() == 8192 && (mixedType == FLOAT16 || mixedType == FLOAT32) &&
         bool(inject) == bool(injection) && bool(block) == bool(residual) && bool(block) == bool(previousInjection)) {
         using cuda::low_latency::DataOverlap;
-        for (const Data *read : std::array<const Data *, 7>{&input, block, previousInjection, &norm, &down, &up, inject})
+        bool overlap = false;
+        for (const Data *read : std::array<const Data *, 7>{&input, block, previousInjection, &norm, &down, &up, inject}) {
             if (read && (DataOverlap(mixed, *read) || (residual && DataOverlap(*residual, *read)) ||
-                         (injection && DataOverlap(*injection, *read)))) return false;
-        if ((injection && DataOverlap(*injection, mixed)) || (residual && DataOverlap(*residual, mixed)) ||
-            (injection && residual && DataOverlap(*injection, *residual))) return false;
-        const int device = input.dataDeviceIds.front();
-        CudaDeviceScope guard(input.dataDeviceIds);
-        if (FastllmCudaRuntimeArch() != 120) return false;
-        auto dims = input.dims;
-        dims.back() /= groups;
-        if (!PrepareOutput(mixed, mixedType, dims, device)) return false;
-        if (residual && !PrepareOutput(*residual, FLOAT32, input.dims, device)) return false;
-        dims.back() = groups;
-        if (injection && !PrepareOutput(*injection, FLOAT32, dims, device)) return false;
-        return TrySm120HcPrefill(input, block, previousInjection, norm, down, up, inject,
-                                 groups, eps, residual ? *residual : mixed, mixed, injection);
+                         (injection && DataOverlap(*injection, *read)))) {
+                overlap = true;
+                break;
+            }
+        }
+        if (!overlap &&
+            !((injection && DataOverlap(*injection, mixed)) || (residual && DataOverlap(*residual, mixed)) ||
+              (injection && residual && DataOverlap(*injection, *residual)))) {
+            const int device = input.dataDeviceIds.front();
+            CudaDeviceScope guard(input.dataDeviceIds);
+            if (FastllmCudaRuntimeArch() == 120) {
+                auto dims = input.dims;
+                dims.back() /= groups;
+                if (PrepareOutput(mixed, mixedType, dims, device) &&
+                    (!residual || PrepareOutput(*residual, FLOAT32, input.dims, device))) {
+                    dims.back() = groups;
+                    if ((!injection || PrepareOutput(*injection, FLOAT32, dims, device)) &&
+                        TrySm120HcPrefill(input, block, previousInjection, norm, down, up, inject,
+                                          groups, eps, residual ? *residual : mixed, mixed, injection)) {
+                        return true;
+                    }
+                }
+            }
+        }
     }
 #endif
+    if (down.dataType == FP8_E4M3 && up.dataType == FP8_E4M3 && (!inject || inject->dataType == FP8_E4M3)) {
+        if (TryFastllmCudaFp8HyperRead(input, block, previousInjection, norm, down, up, inject,
+                                       residual, mixed, injection, mixedType, groups, eps)) {
+            return true;
+        }
+    }
     if (GetLowMemMode() || FastllmCudaRuntimeArch() < 80) return false;
     auto packed = [](const Data &w) {
         return w.dataType == DATA_GGUF_FORMAT && w.ggmlType == GGML_TYPE_Q8_0 && !w.IsRepacked &&
@@ -1619,6 +1637,11 @@ bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int gr
 #endif
 #ifdef FASTLLM_ENABLE_CUTLASS_FP8
     if (TryBlockFp8HyperMix(x, down, up, inject, groups, type, mixed, injection)) return true;
+#endif
+#ifndef CUDA_NO_TENSOR_CORE
+    if (down.dataType == FP8_E4M3 && up.dataType == FP8_E4M3 && (!inject || inject->dataType == FP8_E4M3)) {
+        if (TryFastllmCudaFp8HyperMix(x, down, up, inject, groups, type, mixed, injection)) return true;
+    }
 #endif
     auto packed = [](const Data &w) {
         return w.dataType == DATA_GGUF_FORMAT && w.ggmlType == GGML_TYPE_Q8_0 && !w.IsRepacked &&

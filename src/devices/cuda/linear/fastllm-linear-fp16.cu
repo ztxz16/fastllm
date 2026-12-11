@@ -11,6 +11,7 @@
 #include "fastllm.h"
 #include "utils.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/fastllm-fp8-fused.h"
 #ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
 #include "devices/cuda/qwen4-w8a16-prefill-sm120.h"
 #endif
@@ -6324,6 +6325,15 @@ bool FastllmCudaQwen4SharedExpert(
             return false;
         }
     }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (gateUpWeight.dataType == DataType::FP8_E4M3 && downWeight.dataType == DataType::FP8_E4M3 &&
+        (gateWeight.dataType == DataType::FP8_E4M3 || gateWeight.dataType == DataType::FLOAT16)) {
+        if (TryFastllmCudaFp8SharedExpert(
+                input, gateUpWeight, downWeight, gateWeight, gateUp, hidden, gate, output)) {
+            return true;
+        }
+    }
+#endif
     const uint64_t rows = input.Count(0) / inputWidth;
     const bool isGgufShared = (gateUpWeight.dataType == DataType::DATA_GGUF_FORMAT ||
                                downWeight.dataType == DataType::DATA_GGUF_FORMAT);
@@ -6780,7 +6790,7 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, Data &router, Dat
         FastllmCudaHalf2FloatKernel<<<(r-1)/256+1, 256>>>((half *)projected.cudaData, (float *)routerLogits.cudaData, r);
     }
 
-#ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (fp8Shared) {
         bool canPreinit = (terms != nullptr && preinitOutput != nullptr &&
                            !preinitOutput->isFake && !preinitOutput->multiDeviceData);
@@ -6797,7 +6807,13 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, Data &router, Dat
         const bool fuseGateToF32 = (!terms || canPreinit);
         Data &nativeOut = canPreinit ? *preinitOutput : (terms ? terms->down : sharedOutput);
         allocate(nativeOut, fuseGateToF32 ? FLOAT32 : FLOAT16, width);
+#ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
         if (TrySm120Fp8SharedExpert(activation, gateUp, down, gate, scalar, nativeOut, fuseGateToF32)) {
+            if (canPreinit) terms->preinitialized = true;
+            return true;
+        }
+#endif
+        if (TryFastllmCudaFp8SharedExpertPrefill(activation, gateUp, down, gate, scalar, nativeOut, fuseGateToF32)) {
             if (canPreinit) terms->preinitialized = true;
             return true;
         }

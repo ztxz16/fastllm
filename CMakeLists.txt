@@ -545,6 +545,7 @@ if (USE_CUDA)
         src/devices/cuda/linear/fastllm-gdn-input.cu
         src/devices/cuda/linear/fastllm-fp8-linear-add.cu
         src/devices/cuda/linear/fastllm-fp8-multi-gdn.cu
+        src/devices/cuda/linear/fastllm-fp8-hc-shared.cu
         src/devices/cuda/linear/fastllm-fp8-general-fusions.cu
         src/devices/cuda/linear/fastllm-nvfp4-fused.cu
         src/devices/cuda/linear/fastllm-linear-fp8.cu
