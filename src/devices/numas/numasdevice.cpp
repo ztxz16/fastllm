@@ -5143,7 +5143,7 @@ namespace fastllm {
 
     // Keep the canonical compact byte layout for bidirectional GPU transfers.
     // Bind only complete payload pages, never allocator headers or neighbours.
-    bool PlaceMoeExchangePages(uint8_t *data, size_t bytes) {
+    bool PlaceMoeExchangePages(uint8_t *data, size_t bytes, int numaNode) {
         const long page = sysconf(_SC_PAGESIZE);
         if (!data || page <= 0) return false;
         const uintptr_t addr = reinterpret_cast<uintptr_t>(data);
@@ -5153,15 +5153,26 @@ namespace fastllm {
         HostMoePlacementScope bound(false);
         NumaMask nodes(numa_allocate_nodemask(), numa_bitmask_free);
         if (!nodes) return false;
-        numa_bitmask_clearall(nodes.get());
         const int count = GetNumasMoeShardCount();
+        if (count <= 0) return false;
+        if (numaNode >= 0) {
+            const int id = GetNumasPhysicalNode(numaNode % count);
+            if (id >= 0 && static_cast<unsigned>(id) < nodes->size) {
+                numa_bitmask_clearall(nodes.get());
+                numa_bitmask_setbit(nodes.get(), id);
+                if (mbind(reinterpret_cast<void *>(begin), end - begin, MPOL_BIND,
+                          nodes->maskp, nodes->size, MPOL_MF_MOVE | MPOL_MF_STRICT) == 0)
+                    return true;
+            }
+        }
+        numa_bitmask_clearall(nodes.get());
         for (int i = 0; i < count; ++i) {
             int id = GetNumasPhysicalNode(i);
             if (id < 0 || static_cast<unsigned>(id) >= nodes->size) return false;
             numa_bitmask_setbit(nodes.get(), id);
         }
-        return count > 0 && mbind(reinterpret_cast<void *>(begin), end - begin, MPOL_INTERLEAVE,
-                                  nodes->maskp, nodes->size, MPOL_MF_MOVE | MPOL_MF_STRICT) == 0;
+        return mbind(reinterpret_cast<void *>(begin), end - begin, MPOL_INTERLEAVE,
+                     nodes->maskp, nodes->size, MPOL_MF_MOVE | MPOL_MF_STRICT) == 0;
     }
 
     std::vector<std::vector<int>> GetNumasExpertWorkerIds() {
@@ -8934,7 +8945,7 @@ namespace fastllm {
         auto &groups = work.groupedGemmExperts;
         routes.clear(); groups.clear();
         for (int r = 0; r < rows * topk; ++r)
-            if (gpuIndices[r] < 0) routes.push_back(r);
+            if (indices[r] >= 0 && gpuIndices[r] < 0) routes.push_back(r);
         if (routes.empty()) {
             if (cpuElapsedUs) *cpuElapsedUs = 0;
             if (submitGpu) (*submitGpu)();
@@ -9055,7 +9066,7 @@ namespace fastllm {
             int overlapRow = -1;
             if (submitGpu) {
                 for (int r = 0; r < rows * topk; ++r)
-                    if (gpuIndices[r] < 0) { overlapRow = r / topk; break; }
+                    if (indices[r] >= 0 && gpuIndices[r] < 0) { overlapRow = r / topk; break; }
                 if (overlapRow < 0) (*submitGpu)();
                 else {
                     double elapsed = 0;
@@ -9081,7 +9092,7 @@ namespace fastllm {
         const double start = cpuElapsedUs ? NumasProfileNowMs() * 1000 : 0;
         std::unordered_set<int> cpuExperts;
         for (int r = 0; r < rows * topk; ++r)
-            if (gpuIndices[r] < 0) cpuExperts.insert(indices[r] + 1);
+            if (indices[r] >= 0 && gpuIndices[r] < 0) cpuExperts.insert(indices[r] + 1);
         if (cpuExperts.empty()) return;
         Data x(FLOAT32, {rows, hidden}, DataDevice::CPU, (void *)input);
         Data ids(INT32, {rows, topk}, DataDevice::CPU, (void *)indices);
@@ -9415,7 +9426,7 @@ namespace fastllm {
                     {rows, hidden}, DataDevice::CPU, output);
         std::unordered_set<int> cpuExperts;
         for (int r = 0; r < rows * topk; ++r)
-            if (gpuIndices[r] < 0) cpuExperts.insert(indices[r] + 1);
+            if (indices[r] >= 0 && gpuIndices[r] < 0) cpuExperts.insert(indices[r] + 1);
         if (cpuExperts.empty()) {
             if (submitGpu) submitGpu();
             return;
