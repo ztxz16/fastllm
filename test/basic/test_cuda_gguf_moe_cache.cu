@@ -1306,6 +1306,79 @@ static void CpuExpertReference(const float *input, float *output,
             1, inter, hidden, 0, hidden / nodes).Run();
 }
 
+// Native safetensors carry no GGUF metadata. Check the same NUMA bytes as
+// indexed decode projections and as interleaved, directly reusable prefill rows.
+static void RunNativeHalfCache() {
+    using namespace fastllm;
+    constexpr int hidden = 256, inter = 128, experts = 24, topk = 4;
+    std::vector<std::unique_ptr<Data>> owned;
+    std::vector<Data *> weights(2 * (experts + 1));
+    std::vector<std::vector<float>> reference;
+    for (int expert = 0; expert < experts; ++expert) for (int part = 0; part < 2; ++part) {
+        const int rows = part ? hidden : 2 * inter, cols = part ? inter : hidden;
+        auto weight = std::make_unique<Data>(FLOAT16, std::vector<int>{rows, cols});
+        weight->Allocate(false);
+        reference.emplace_back(rows * cols);
+        for (int i = 0; i < rows * cols; ++i) {
+            half value = __float2half(.04f * std::sin(float(11 * expert + i % cols + 3 * (i / cols))));
+            reinterpret_cast<half *>(weight->cpuData)[i] = value;
+            reference.back()[i] = __half2float(value);
+        }
+        weights[(expert + 1) * 2 + part] = weight.get();
+        owned.push_back(std::move(weight));
+    }
+    SetMoeCudaCacheBytes(16 * (weights[2]->GetBytes() + weights[3]->GetBytes()));
+    FastllmCudaMoeCacheLayer layer{weights.data(), int(weights.size())};
+    Require(FastllmCudaPrepareMoeCache(&layer, 1, [&] {
+        for (size_t i = 2; i < weights.size(); ++i)
+            RegisterNumas(weights[i], i % 2 ? "linear" : "linearSwiglu");
+    }), "native FP16 cache preparation failed");
+    for (int rows : {1, 8}) {
+        Data input(FLOAT32, {rows, hidden}), ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk}), gate, output;
+        Gpu(input); Gpu(ids); Gpu(scores);
+        std::vector<float> x(rows * hidden), score(rows * topk), actual(x.size());
+        std::vector<int32_t> route(rows * topk);
+        for (int i = 0; i < int(x.size()); ++i) x[i] = std::cos(float(i) * .07f);
+        for (int i = 0; i < rows * topk; ++i) { route[i] = (i + rows) % 8; score[i] = (i % topk + 1) * .1f; }
+        Cuda(cudaMemcpy(input.cudaData, x.data(), x.size()*sizeof(float), cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(ids.cudaData, route.data(), route.size()*sizeof(int32_t), cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(scores.cudaData, score.data(), score.size()*sizeof(float), cudaMemcpyHostToDevice));
+        Require(FastllmCudaMergeMOECache(input, gate, output, weights.data(), int(weights.size()),
+            static_cast<int32_t *>(ids.cudaData), static_cast<float *>(scores.cudaData), topk), "native FP16 projection failed");
+        Cuda(cudaMemcpy(actual.data(), output.cudaData, actual.size()*sizeof(float), cudaMemcpyDeviceToHost));
+        CheckReference(GGML_TYPE_F16, FLOAT32, 0, rows, hidden, inter, topk, reference, x, score, route, actual, false, false);
+        if (rows > 1) {
+            // Preserve CPU-owned route positions when requests share an expert.
+            std::vector<int32_t> slots(route.size(), -1);
+            for (size_t i = 1; i < slots.size(); i += 3) slots[i] = 0;
+            std::vector<float> grouped(route.size() * hidden), serial(grouped.size());
+            NumasMoeDecodeExpertsBatch(x.data(), grouped.data(), rows, weights.data(), int(weights.size()),
+                route.data(), slots.data(), score.data(), topk, 0);
+            for (int r = 0; r < rows; ++r)
+                NumasMoeDecodeExperts(x.data() + r * hidden, serial.data() + r * topk * hidden, weights.data(),
+                    route.data() + r * topk, slots.data() + r * topk, topk, 0);
+            for (size_t i = 0; i < serial.size(); ++i)
+                Require(std::abs(grouped[i] - serial[i]) <= 1e-3f * std::max(1.f, std::abs(serial[i])),
+                        "FP16 CPU grouped routes differ from single-row decode");
+        }
+        FastllmCudaMoePrefillResidents residents;
+        Require(FastllmCudaGetMoePrefillResidents(weights.data(), experts, residents, false) &&
+            residents.nativeWeights && residents.sharedWeights, "prefill cannot borrow native FP16 weights");
+        for (int part = 0; part < 2; ++part) {
+            const int idx = route[0] * 2 + part;
+            auto &weight = *weights[idx + 2];
+            Require(residents.weights[idx] && !weight.numasData.empty() && !weight.cpuData, "missing FP16 resident or sole NUMA owner");
+            std::vector<uint8_t> bytes(weight.GetBytes());
+            Cuda(cudaMemcpy(bytes.data(), residents.weights[idx], bytes.size(), cudaMemcpyDeviceToHost));
+            const size_t shard = bytes.size() / weight.numasData.size();
+            for (size_t n = 0; n < weight.numasData.size(); ++n)
+                Require(!std::memcmp(bytes.data() + n * shard, weight.numasData[n], shard), "FP16 resident payload differs from NUMA rows");
+        }
+    }
+    FastllmCudaReleaseMoeCache(weights.data(), int(weights.size()));
+    SetMoeCudaCacheBytes(0);
+}
+
 static void RunSharedGGUFRecords() {
     using namespace fastllm_gguf_restore;
     constexpr int experts = 3;
@@ -2133,6 +2206,11 @@ int main(int argc, char **argv) {
             fastllm::SetThreads(4);
             RunPrefillCached(0, true);
             std::puts("PASS: native cached GGUF prefill, independent CPU oracle and cache reuse"); return 0;
+        }
+        if (argc > 1 && std::strcmp(argv[1], "--native-fp16-cache") == 0) {
+            fastllm::SetThreads(4);
+            RunNativeHalfCache();
+            std::puts("PASS: native FP16 cache projections and prefill aliases"); return 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--shared-weights") == 0) {
             RunSharedGGUFRecords();

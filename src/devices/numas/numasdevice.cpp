@@ -9052,8 +9052,8 @@ namespace fastllm {
         HostMoePlacementScope placement(weights[2]);
         if (cpuElapsedUs) *cpuElapsedUs = 0;
         const int hidden = weights[2]->dims[1];
-        if (rows > 1 &&
-            weights[2]->dataType == DATA_GGUF_FORMAT && weights[3]->dataType == DATA_GGUF_FORMAT) {
+        const auto type = weights[2]->dataType;
+        if (rows > 1 && type == weights[3]->dataType && (type == DATA_GGUF_FORMAT || type == FLOAT16)) {
             NumasMoeGroupedExpertsBatch(input, output, rows, weights, indices, gpuIndices,
                                     topk, layer, submitGpu, cpuElapsedUs);
             return;

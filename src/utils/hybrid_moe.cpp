@@ -137,6 +137,7 @@ bool HybridMoeMeasuredNativePrefill(const Data *gate, const Data *down, HybridMo
     switch (gate->dataType) {
     case FP8_E4M3_BLOCK_128:
         return true;
+    case FLOAT16:
     case FP8_E4M3: case FP8_E4M3_PERCHANNEL:
         return math == HybridMoeMath::Standard;
     case NVFP4_BLOCK_16: case NVFP4_BLOCK_16_E4M3:
