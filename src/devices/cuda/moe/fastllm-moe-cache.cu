@@ -84,6 +84,8 @@
 
 #ifndef USE_ROCM
 namespace fastllm {
+void DoCudaMergeMOEFromCPU(Data &, Data &, Data &, Data &, Data &, Data &, Data &, Data **, Data **,
+        float, bool, const std::unordered_set<int> &, bool, MoeGateType, bool, float, int, bool, bool);
 struct MoeExchangeLoad {
     int device, experts, topk, limit, tables = 0, slots = 0;
     size_t stride = 0, downOffset = 0;
@@ -6904,6 +6906,19 @@ bool fastllm::RunMoeExchange(const Data &input, const Data &ids, const Data &sco
     const auto *index = static_cast<const int32_t *>(ids.cudaData);
     const auto *score = static_cast<const float *>(scores.cudaData);
     int first = 0;
+    if (group->layout.weightType != NVFP4_BLOCK_16_E4M3 && input.dims[0] > 1 &&
+        !FastllmCudaGraphIsCapturingFast()) {
+        cudaStreamCaptureStatus capture;
+        checkCudaErrors("exchange prefill capture status", cudaStreamIsCapturing(cudaStreamPerThread, &capture));
+        if (capture == cudaStreamCaptureStatusNone) {
+            auto *cache = GetDeviceCache(*group);
+            if (!cache) throw std::runtime_error("Mounted expert exchange lost its device cache");
+            RunCanonicalExchangePrefill(*group, *cache, table, input, ids, scores, output);
+            if (x.history && routePhase != FastllmMoeRoutePhase::Verify)
+                x.ObservePrompt(table, index, input.dims[0], group->layout.experts, int(group->tableKeys.size()), true);
+            return true;
+        }
+    }
     if (group->layout.weightType == NVFP4_BLOCK_16_E4M3 && input.dims[0] > FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
         (routePhase == FastllmMoeRoutePhase::Unspecified || routePhase == FastllmMoeRoutePhase::SmallPrefill) &&
         !FastllmCudaGraphIsCapturingFast()) {

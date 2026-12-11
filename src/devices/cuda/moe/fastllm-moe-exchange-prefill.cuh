@@ -6,6 +6,173 @@
 #endif
 
 namespace {
+template<typename T>
+__global__ void MergeExchangePartial(T *output, const float *cpu, size_t elements) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < elements) output[i] = ActivationTraits<T>::FromFloat(ActivationTraits<T>::ToFloat(output[i]) + cpu[i]);
+}
+
+// Snapshot physical ownership before a bulk prompt. The existing grouped
+// operator borrows GPU homes and stages CPU homes in bounded groups. Decode
+// cannot change ownership until the operator's readers have finished.
+void RunCanonicalExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table,
+        const fastllm::Data &input, const fastllm::Data &ids, const fastllm::Data &scores, fastllm::Data &output) {
+    using namespace fastllm;
+    auto &x = *group.exchange;
+    const auto &l = group.LayerLayout(table);
+    const int experts = l.experts, base = table * experts;
+    Data index(INT32, ids.dims), score(FLOAT32, scores.dims);
+    index.Allocate(false); score.Allocate(false);
+    x.prefillHomes.resize(experts);
+    const auto stream = cudaStreamPerThread;
+    checkCudaErrors("exchange prefill homes", cudaMemcpyAsync(x.prefillHomes.data(), x.view.homes + base,
+        experts * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors("exchange prefill routes", cudaMemcpyAsync(index.cpuData, ids.cudaData, ids.GetBytes(), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors("exchange prefill scores", cudaMemcpyAsync(score.cpuData, scores.cudaData, scores.GetBytes(), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors("exchange prefill route ready", cudaStreamSynchronize(stream));
+    std::unordered_set<int> selected;
+    const auto *routes = reinterpret_cast<const int *>(index.cpuData);
+    for (int r = 0; r < ids.Count(0); ++r) {
+        if (routes[r] == -1) continue; // A different EP rank owns this route.
+        if (unsigned(routes[r]) >= unsigned(experts)) throw std::runtime_error("Invalid exchange prefill route");
+        selected.insert(routes[r] + 1);
+    }
+    if (x.prefillViews.empty()) {
+        x.prefillViews.resize(2 * experts);
+        x.prefillWeights.resize(2 * (experts + 1));
+        for (int i = 0; i < 2 * experts; ++i) {
+            auto &view = x.prefillViews[i];
+            view.isFake = true;
+            view.isModelWeight = true;
+            x.prefillWeights[i + 2] = &view;
+        }
+    }
+    for (int expert = 0; expert < experts; ++expert) for (int part : {0, 1}) {
+        auto &v = x.prefillViews[expert * 2 + part];
+        auto &w = *x.tensors[2 * (base + expert) + part];
+        v.dataType = w.dataType; v.ggmlType = w.ggmlType; v.ggmlTensor = w.ggmlTensor;
+        v.blockK = w.blockK; v.blockM = w.blockM;
+        v.dims = w.dims; v.strides = w.strides; v.UpdateUnitSize();
+        v.expansionBytes = w.GetBytes(); v.expansionSize = w.Count(0);
+        v.dataDeviceIds = {x.device}; v.disableGGUFRepack = true;
+        const int home = x.prefillHomes[expert];
+        v.cpuData = home < 0 ? nullptr : x.payloads[size_t(home)*2+part].get();
+        v.cudaData = home < 0 ? cache.records + size_t(~home)*l.recordStride + (part ? l.downOffset : 0) : nullptr;
+        v.dataDevice = home < 0 ? CUDA : CPU;
+        v.cudaDataBorrowed = home < 0;
+        if (w.dataType == FP8_E4M3) {
+            const size_t offset = size_t(base + expert) * (l.gateScaleBytes + l.downScaleBytes) + (part ? l.gateScaleBytes : 0);
+            v.extraCudaData = {cache.pageableSource->compact.blockScales + offset / sizeof(float), nullptr};
+            v.extraCudaHalfData = {nullptr};
+        }
+    }
+    Data in, out, w1, w2, w3;
+    in.FakeFrom(input, 0); in.Resize(input.dims);
+    out.FakeFrom(output, 0); out.Resize(output.dims);
+    const int rows = input.dims[0];
+    const bool small = rows <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH;
+    auto &cost = small ? x.verifyCost : x.bulkCost;
+    auto submitGpu = [&] {
+        if (selected.empty()) {
+            checkCudaErrors("empty exchange subset", cudaMemsetAsync(out.cudaData, 0, out.GetBytes(), stream));
+        } else DoCudaMergeMOEFromCPU(in, out, index, score, w1, w2, w3, x.prefillWeights.data(), nullptr,
+            0, true, selected, false, MoeGateSwiglu, false, 0, 0, false, false);
+        checkCudaErrors("exchange prefill readers", cudaStreamSynchronize(stream));
+    };
+    const auto &weight = *x.tensors[2*base];
+    if (!NVFP4CpuSplitEnabled() || !HostNVFP4DecodeSupported(input.dataType) ||
+        !HostExchangeProjectionSupported(weight) || !HostExchangeProjectionSupported(*x.tensors[2*base+1])) {
+        submitGpu();
+        return;
+    }
+    const int topk = ids.dims[1], hidden = l.hidden;
+    std::vector<std::vector<int>> byExpert(experts);
+    std::vector<int> cold;
+    for (int r = 0; r < rows*topk; ++r) if (routes[r] >= 0) byExpert[routes[r]].push_back(r);
+    for (int e = 0; e < experts; ++e) if (x.prefillHomes[e] >= 0 && !byExpert[e].empty()) cold.push_back(e);
+    if (cold.empty()) { submitGpu(); return; }
+    // Each cold upload costs one record independently of the number of rows.
+    // Keep high-reuse experts on GPU and balance the two observed critical paths.
+    std::stable_sort(cold.begin(), cold.end(), [&](int a, int b) { return byExpert[a].size() < byExpert[b].size(); });
+    const double totalGpuUnits = cold.size() + .01*size_t(rows)*topk;
+    int split = std::max(1, int(cold.size()*3/4));
+    double cpuUnits = 0, gpuUnits = totalGpuUnits;
+    if (cost.cpu > 0 && cost.gpu > 0) {
+        double best = cost.gpu * totalGpuUnits;
+        split = 0;
+        for (size_t i = 0; i < cold.size(); ++i) {
+            const auto n = byExpert[cold[i]].size();
+            cpuUnits += 8 + n; gpuUnits -= 1 + .01*n;
+            const double elapsed = std::max(cpuUnits*cost.cpu, gpuUnits*cost.gpu);
+            if (elapsed < best) { best = elapsed; split = int(i)+1; }
+        }
+    }
+    if (!split) { submitGpu(); return; }
+    const size_t elements = size_t(rows)*hidden, packed = input.dataType == FLOAT16 ? input.GetBytes() : 0;
+    const size_t hostBytes = 2*elements*sizeof(float) + packed;
+    if (x.prefillBytes < hostBytes) {
+        if (x.prefillHost.Allocate(hostBytes) != cudaSuccess || !x.prefillHost.Device()) {
+            cudaGetLastError(); x.prefillBytes = 0;
+            submitGpu(); return;
+        }
+        x.prefillBytes = hostBytes;
+    }
+#ifdef USE_NUMAS
+    if (x.numa && x.prefillNumaWorkers.empty()) x.prefillNumaWorkers = GetNumasExpertWorkerIds();
+#endif
+    auto *hostInput = static_cast<float *>(x.prefillHost.Host());
+    auto *hostOutput = hostInput + elements;
+    void *raw = packed ? static_cast<void *>(hostOutput + elements) : hostInput;
+    checkCudaErrors("exchange host expert inputs", cudaMemcpyAsync(raw, input.cudaData, input.GetBytes(), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors("exchange host inputs ready", cudaStreamSynchronize(stream));
+    if (packed) HostNVFP4HalfToFloat(static_cast<const uint16_t *>(raw), hostInput, elements);
+    std::vector<HostNVFP4PrefillTask> tasks;
+    cpuUnits = 0; gpuUnits = totalGpuUnits;
+    for (int i = 0; i < split; ++i) {
+        const int e = cold[i], home = x.prefillHomes[e], n = int(byExpert[e].size());
+        selected.erase(e+1);
+        cpuUnits += 8+n; gpuUnits -= 1+.01*n;
+        for (int first = 0; first < n; first += 16)
+            tasks.push_back({x.tensors[2*(base+e)], x.tensors[2*(base+e)+1], x.payloads[2*home].get(),
+                x.payloads[2*home+1].get(), byExpert[e].data()+first, std::min(16,n-first),
+                home % std::max(1, x.prefillNumaNodes)});
+    }
+    using Clock = std::chrono::steady_clock;
+    double cpuUs = 0.0, gpuUs = 0.0;
+    std::unique_lock<std::mutex> guard(HostMoePoolMutex());
+    HostNVFP4PrefillGrouped(tasks, hostInput, reinterpret_cast<const float *>(score.cpuData), hostOutput,
+        rows, topk, hidden, l.inter, input.dataType, x.prefillNumaWorkers, [&] {
+            auto start = Clock::now();
+            submitGpu();
+            gpuUs = std::chrono::duration<double, std::micro>(Clock::now()-start).count();
+        }, &cpuUs);
+    guard.unlock();
+    auto update = [](double &average, double value) { average = average > 0 ? .75*average + .25*value : value; };
+    if (cpuUs > 0) update(cost.cpu, cpuUs / cpuUnits);
+    if (gpuUnits > .01 && gpuUs > 0) update(cost.gpu, gpuUs / gpuUnits);
+    auto *partial = static_cast<const float *>(x.prefillHost.Device()) + elements;
+    const int blocks = int((elements+255)/256);
+    if (input.dataType == FLOAT32)
+        MergeExchangePartial<float><<<blocks,256,0,stream>>>(static_cast<float *>(output.cudaData), partial, elements);
+    else
+        MergeExchangePartial<half><<<blocks,256,0,stream>>>(static_cast<half *>(output.cudaData), partial, elements);
+    checkCudaErrors("exchange merge host experts", cudaGetLastError());
+    checkCudaErrors("exchange release host partial", cudaStreamSynchronize(stream));
+    if (small) return;
+    ++cache.prefillStats[0];
+    const size_t weightBytes = l.gateBytes + l.downBytes;
+    for (int id : selected) {
+        const int e = id-1;
+        ++cache.prefillStats[1];
+        cache.prefillStats[2] += byExpert[e].size();
+        if (x.prefillHomes[e] < 0) {
+            ++cache.prefillStats[3];
+            cache.prefillStats[4] += byExpert[e].size();
+            cache.prefillStats[5] += weightBytes;
+        } else cache.prefillStats[6] += weightBytes;
+    }
+}
+
 struct ExchangeCpuWork {
     const int *ids, *routes, *homes;
     float *vectors;

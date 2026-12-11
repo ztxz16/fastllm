@@ -36,9 +36,12 @@ struct NVFP4PromptTable {
     int32_t ids[16 * kMaxTopK];
 };
 
-__global__ void RecordNVFP4Prompt(NVFP4PromptTable *table, const unsigned long long *step,
-                                  const int32_t *ids, int rows, int topk) {
+__global__ void RecordNVFP4Prompt(NVFP4PromptTable *table, unsigned long long *step,
+                                  const int32_t *ids, int rows, int topk, bool borrowed) {
     if (!threadIdx.x) {
+        // Borrowed grouped weights bypass the per-row LRU update. Advance
+        // its token clock here so all layers agree on the prompt suffix.
+        if (borrowed) *step += rows;
         table->end = *step;
         table->rows = rows;
     }
@@ -82,7 +85,7 @@ struct ExpertExchange {
     ExchangeView view;
     fastllm::NVFP4Reuse *history = nullptr;
     NVFP4PromptTable *prompt = nullptr;
-    const unsigned long long *step = nullptr;
+    unsigned long long *step = nullptr;
     std::vector<fastllm::Data *> tensors;
     std::vector<const fastllm::Data *> managed;
     fastllm::cuda::MappedHostBuffer prefillHost;
@@ -103,6 +106,11 @@ struct ExpertExchange {
     cudaEvent_t prefillResEnd = nullptr;
     cudaEvent_t prefillStageReady[4]{}, prefillComputeDone[4]{};
     std::vector<std::unique_ptr<uint8_t[]>> payloads;
+    std::vector<fastllm::Data> prefillViews;
+    std::vector<fastllm::Data *> prefillWeights;
+    std::vector<int> prefillHomes;
+    struct CanonicalCost { double cpu = 0, gpu = 0; };
+    CanonicalCost bulkCost, verifyCost;
 
     ExpertExchange(int d, int k, int n, bool placement)
         : device(d), topk(k), limit(n), numa(placement) {}
@@ -139,8 +147,8 @@ struct ExpertExchange {
         if (prev >= 0) cudaSetDevice(prev);
     }
 
-    void ObservePrompt(int table, const int32_t *ids, int rows, int experts, int layers) const {
-        RecordNVFP4Prompt<<<1, 16 * kMaxTopK, 0, cudaStreamPerThread>>>(prompt + table, step, ids, rows, topk);
+    void ObservePrompt(int table, const int32_t *ids, int rows, int experts, int layers, bool borrowed = false) const {
+        RecordNVFP4Prompt<<<1, 16 * kMaxTopK, 0, cudaStreamPerThread>>>(prompt + table, step, ids, rows, topk, borrowed);
         checkCudaErrors("NVFP4 prompt routes", cudaGetLastError());
         if (table + 1 != layers) return;
         const dim3 grid(layers, (experts + 255) / 256);

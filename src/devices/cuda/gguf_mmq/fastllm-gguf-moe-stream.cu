@@ -154,6 +154,11 @@ static Pipeline *GetPipeline(int device, bool create = true) {
     return pipeline.get();
 }
 
+static bool BorrowedCanonicalPair(const fastllm::Data &gate, const fastllm::Data &down, int gt, int dt) {
+    return gate.cudaDataBorrowed && down.cudaDataBorrowed && gate.cudaData && down.cudaData &&
+           !gate.IsRepacked && !down.IsRepacked && gate.ggmlType == gt && down.ggmlType == dt;
+}
+
 static bool RunPipelined(const fastllm::Data &input, fastllm::Data &gate,
         fastllm::Data &workspace, fastllm::Data &output, fastllm::Data **weights,
         int expertCount, const int32_t *indices, const float *scores, int topk,
@@ -171,6 +176,21 @@ static bool RunPipelined(const fastllm::Data &input, fastllm::Data &gate,
         resident.gateType = gt; resident.downType = dt;
         resident.hidden = hidden; resident.inter = inter;
     } else FastllmCudaGetMoePrefillResidents(weights, expertCount, resident, glm5);
+    if (!disk && !cross && !glm5 && !nativeV41 && resident.weights.empty()) {
+        // Canonical exchange views may carry a resident pair directly; their
+        // host addresses have been released and cannot be used for staging.
+        for (int e : experts) {
+            auto *gate = weights[2*e], *down = weights[2*e+1];
+            if (!BorrowedCanonicalPair(*gate, *down, gt, dt)) continue;
+            if (resident.weights.empty()) {
+                resident.weights.resize(size_t(expertCount)*2);
+                resident.gateType = gt; resident.downType = dt;
+                resident.hidden = hidden; resident.inter = inter;
+            }
+            resident.weights[2*(e-1)] = gate->cudaData;
+            resident.weights[2*(e-1)+1] = down->cudaData;
+        }
+    }
     // Generic probes can share a GLM weight table, but this pipeline restores
     // canonical records. Never read or publish those in a native NUMA cache.
     if (resident.nativeGlm && !glm5) return false;
@@ -711,12 +731,13 @@ bool FastllmCudaMergeMOEGGUFHost(const fastllm::Data &input,
         const int g = Ordinary(gu->ggmlType), d = Ordinary(down->ggmlType);
         if (gt < 0) { gt = g; dt = d; inter = down->dims[1]; }
         if (g < 0 || d < 0 || g != gt || d != dt || inter != down->dims[1]) return false;
+        const bool resident = !deepSeekV4Mode && !glm5 && !crossSwiglu && BorrowedCanonicalPair(*gu, *down, gt, dt);
         for (int part = 0; part < 2; ++part) {
             const auto *w = weights[2*e+part];
             if (w->dataType != fastllm::DATA_GGUF_FORMAT || w->dims[0]%4 ||
                 w->dims[1]%ggml_blck_size((ggml_type)Ordinary(w->ggmlType)) ||
-                (!w->cpuData && (w->numasData.empty() ||
-                 w->dims[0]%(4*w->numasData.size()) ||
+                (!w->cpuData && !resident &&
+                 (w->numasData.empty() || w->dims[0]%(4*w->numasData.size()) ||
                  std::any_of(w->numasData.begin(), w->numasData.end(),
                     [](const uint8_t *p) { return p == nullptr; })))) return false;
         }

@@ -153,6 +153,15 @@ host allocation. NVFP4 can stage exclusive slots during loading. Other formats
 release their host payloads during cache preparation. Exchange is opt-in.
 Ineligible layouts and placements keep their existing weight storage.
 
+For FP16, block-scaled E4M3 and GGUF, eager prefill groups routes by expert.
+The GPU reads its resident experts in place. The CPU can compute cold experts
+while the GPU stages and computes the rest. The split uses measured worker
+completion and GPU time, with separate estimates for small batches and bulk
+prefill. Host workers reuse each unpacked weight row across routed tokens.
+When the host operator is unavailable, the GPU handles the selected experts.
+The pinned scratch holds activations and partial sums and is reused across
+layers in the same expert pool.
+
 `FASTLLM_NVFP4_PIN_MB=auto` registers eligible host ranges within the
 available budget (automatic with exchange). A numeric MiB limit caps
 registration, and zero selects staged transfers. Unmapped experts can

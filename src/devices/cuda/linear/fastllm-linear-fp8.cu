@@ -2017,7 +2017,7 @@ bool FastllmCudaFp8E4M3PrepareSm70Layout(fastllm::Data &weight,
     }
     // Graph replays retain the original weight and scale pointers. An eager
     // call between replays must not overwrite or free their storage.
-    if (weight.IsRepacked || fastllm::GetFastllmEnv().cudaGraph ||
+    if (weight.isFake || weight.cudaDataBorrowed || weight.IsRepacked || fastllm::GetFastllmEnv().cudaGraph ||
         (!warmup && FastllmCudaGetNcclForceSync()) ||
         rows <= kSm70Fp8NativeMaxRows ||
         rows > kSm70Fp8RepackMaxRows || weight.blockM != 128 ||

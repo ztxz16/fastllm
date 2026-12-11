@@ -39,7 +39,7 @@ void HostNVFP4PrefillGrouped(const std::vector<HostNVFP4PrefillTask> &tasks,
                              int rows, int topk, int hidden, int inter,
                              DataType activation,
                              const std::vector<std::vector<int>> &numaWorkers = {},
-                             const std::function<void()> &whileRunning = {});
+                             const std::function<void()> &whileRunning = {}, double *workerUs = nullptr);
 
 void HostNVFP4PackedPrefillGrouped(const std::vector<HostNVFP4PackedPrefillTask> &tasks,
                                    int totalCpuRoutes,

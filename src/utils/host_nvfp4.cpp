@@ -12,6 +12,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <type_traits>
 #include <cmath>
 #include <cstring>
@@ -854,6 +855,21 @@ static void RunPrefillTaskDispatch(const HostNVFP4PrefillTask &task,
                                    const float *scores, float *output,
                                    PaddedSpinLock *locks, int colTile, int colBlocks,
                                    int topk, int hidden, int inter, DataType activation, bool useAvx512) {
+    if (task.gate->dataType != NVFP4_BLOCK_16_E4M3) {
+        thread_local std::vector<float> inputs, middle, result;
+        inputs.resize(size_t(task.count)*hidden);
+        middle.resize(size_t(task.count)*inter);
+        result.resize(inputs.size());
+        for (int r = 0; r < task.count; ++r)
+            std::copy_n(input + size_t(task.order[r]/topk)*inStride, hidden, inputs.data() + size_t(r)*hidden);
+        CanonicalExpertRows(*task.gate, task.gatePayload, inputs.data(), middle.data(), task.count, 0, inter, true, activation);
+        CanonicalExpertRows(*task.down, task.downPayload, middle.data(), result.data(), task.count, 0, hidden, false, activation);
+        for (int r = 0; r < task.count; ++r) {
+            const int route = task.order[r], row = route/topk;
+            AccumulateRowLocked(locks, row, output + size_t(row)*hidden, result.data() + size_t(r)*hidden, hidden, scores[route]);
+        }
+        return;
+    }
 #if defined(__AVX512F__)
     if (useAvx512 && (hidden & 31) == 0 && (inter & 31) == 0 && task.count >= 1 && task.count <= 9) {
         switch (task.count) {
@@ -888,6 +904,7 @@ struct PrefillGroupedWorkerOp : MultiThreadBaseOp {
     int rows, colTile, colBlocks, topk, hidden, inter;
     DataType activation;
     bool useAvx512;
+    std::chrono::steady_clock::time_point *completed = nullptr;
 
     void Run() override {
         // Parallel zeroing of output [rows, hidden] across all workers (~5 us!)
@@ -913,6 +930,7 @@ struct PrefillGroupedWorkerOp : MultiThreadBaseOp {
                                        colTile, colBlocks, topk, hidden, inter, activation, useAvx512);
             }
         }
+        if (completed) *completed = std::chrono::steady_clock::now();
     }
 };
 
@@ -1105,9 +1123,11 @@ struct DecodeParallelWorkerOp : MultiThreadBaseOp {
     int rows = 0, topk = 0, hidden = 0, inter = 0;
     DataType activation = FLOAT32;
     bool useAvx512 = false;
+    std::chrono::steady_clock::time_point *completed = nullptr;
 
     void Run() override {
-        const bool fastAvx = useAvx512 && (hidden & 31) == 0 && (inter & 31) == 0;
+        const bool fastAvx = useAvx512 && tasks->front().gate->dataType == NVFP4_BLOCK_16_E4M3 &&
+            (hidden & 31) == 0 && (inter & 31) == 0;
         // Phase 1: Gate + Up + SwiGLU across NUMA-bucketed (task, interChunk) jobs.
         for (int offset = 0; offset < numBuckets; ++offset) {
             const int b = (preferredBucket + offset) % numBuckets;
@@ -1137,7 +1157,7 @@ struct DecodeParallelWorkerOp : MultiThreadBaseOp {
 #endif
                 for (int r = 0; r < t.count; ++r) {
                     const int tok = t.order[r] / topk;
-                    HostNVFP4DecodeRows(*t.gate, input + size_t(tok) * hidden,
+                    HostExchangeDecodeRows(*t.gate, input + size_t(tok) * hidden,
                                         midBase + size_t(r) * inter, job.i0, job.i1, true,
                                         activation, t.gatePayload);
                 }
@@ -1181,14 +1201,18 @@ struct DecodeParallelWorkerOp : MultiThreadBaseOp {
                 float tmp[64];
                 for (int r = 0; r < t.count; ++r) {
                     const int route = t.order[r], tok = route / topk;
-                    HostNVFP4DecodeRows(*t.down, midBase + size_t(r) * inter,
-                                        tmp - j0, j0, j1, false, activation, t.downPayload);
+                    if (t.down->dataType == NVFP4_BLOCK_16_E4M3)
+                        HostNVFP4DecodeRows(*t.down, midBase + size_t(r) * inter,
+                                            tmp - j0, j0, j1, false, activation, t.downPayload);
+                    else CanonicalExpertRows(*t.down, t.downPayload, midBase + size_t(r)*inter,
+                                             tmp, 1, j0, j1, false, activation);
                     const float sc = scores[route];
                     float *dst = output + size_t(tok) * hidden + j0;
                     for (int c = 0; c < width; ++c) dst[c] += tmp[c] * sc;
                 }
             }
         }
+        if (completed) *completed = std::chrono::steady_clock::now();
     }
 };
 
@@ -1199,7 +1223,8 @@ void HostNVFP4PrefillGrouped(const std::vector<HostNVFP4PrefillTask> &tasks,
                              int rows, int topk, int hidden, int inter,
                              DataType activation,
                              const std::vector<std::vector<int>> &numaWorkers,
-                             const std::function<void()> &whileRunning) {
+                             const std::function<void()> &whileRunning, double *workerUs) {
+    if (workerUs) *workerUs = 0.0;
     if (tasks.empty() || rows <= 0 || hidden <= 0 || inter <= 0) {
         if (whileRunning) whileRunning();
         return;
@@ -1249,7 +1274,8 @@ void HostNVFP4PrefillGrouped(const std::vector<HostNVFP4PrefillTask> &tasks,
             }
             if (int(midBuf.size()) < totalRoutes * inter) midBuf.resize(size_t(totalRoutes) * inter);
 #if defined(__AVX512F__)
-            const bool fastAvx = useAvx512 && (hidden & 31) == 0 && (inter & 31) == 0;
+            const bool fastAvx = useAvx512 && tasks.front().gate->dataType == NVFP4_BLOCK_16_E4M3 &&
+                (hidden & 31) == 0 && (inter & 31) == 0;
             if (fastAvx) {
                 if (tablesBuf.size() < tasks.size() * 768) tablesBuf.resize(tasks.size() * 768);
                 for (size_t ti = 0; ti < tasks.size(); ++ti) {
@@ -1284,6 +1310,9 @@ void HostNVFP4PrefillGrouped(const std::vector<HostNVFP4PrefillTask> &tasks,
             const int numColBlocks = (hidden + colChunk - 1) / colChunk;
             std::unique_ptr<PaddedAtomicInt[]> gateCursors(new PaddedAtomicInt[numBuckets]);
             PaddedAtomicInt phase1Barrier, colCursor;
+            using Clock = std::chrono::steady_clock;
+            const auto start = workerUs ? Clock::now() : Clock::time_point{};
+            std::vector<Clock::time_point> completed(workerUs ? nWorkers : 0);
             std::vector<DecodeParallelWorkerOp> ops(nWorkers);
             for (int i = 0; i < nWorkers; ++i) {
                 auto &op = ops[i];
@@ -1293,6 +1322,7 @@ void HostNVFP4PrefillGrouped(const std::vector<HostNVFP4PrefillTask> &tasks,
                 op.gateBuckets = &gateBuckets;
                 op.gateCursors = gateCursors.get();
                 op.phase1Barrier = &phase1Barrier;
+                if (workerUs) op.completed = &completed[i];
                 op.colCursor = &colCursor;
                 op.numBuckets = numBuckets;
                 op.preferredBucket = allWorkers[i].second;
@@ -1320,17 +1350,22 @@ void HostNVFP4PrefillGrouped(const std::vector<HostNVFP4PrefillTask> &tasks,
                 }
             }
             for (int i = 0; i < nWorkers; ++i) pool->Wait(allWorkers[i].first);
+            if (workerUs)
+                *workerUs = std::chrono::duration<double, std::micro>(*std::max_element(completed.begin(), completed.end()) - start).count();
             return;
         }
     }
-    if (!pool || tasks.size() == 1) {
+    auto runSerial = [&] {
+        using Clock = std::chrono::steady_clock;
         if (whileRunning) whileRunning();
+        const auto start = workerUs ? Clock::now() : Clock::time_point{};
         std::memset(output, 0, size_t(rows) * hidden * sizeof(float));
         for (const auto &t : tasks)
             RunPrefillTaskDispatch(t, input, hidden, input, scores, output, lockBuf.get(),
                                    colTile, colBlocks, topk, hidden, inter, activation, useAvx512);
-        return;
-    }
+        if (workerUs) *workerUs = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+    };
+    if (!pool || tasks.size() == 1) return runSerial();
 
     int numBuckets = 1;
     std::vector<std::pair<int, int>> activeWorkers;
@@ -1347,14 +1382,7 @@ void HostNVFP4PrefillGrouped(const std::vector<HostNVFP4PrefillTask> &tasks,
         for (int i = 0; i < count; ++i)
             activeWorkers.push_back({interval.first + i, 0});
     }
-    if (activeWorkers.size() <= 1) {
-        if (whileRunning) whileRunning();
-        std::memset(output, 0, size_t(rows) * hidden * sizeof(float));
-        for (const auto &t : tasks)
-            RunPrefillTaskDispatch(t, input, hidden, input, scores, output, lockBuf.get(),
-                                   colTile, colBlocks, topk, hidden, inter, activation, useAvx512);
-        return;
-    }
+    if (activeWorkers.size() <= 1) return runSerial();
 
     std::vector<std::vector<int>> buckets(numBuckets);
     for (int i = 0; i < int(tasks.size()); ++i) {
@@ -1370,6 +1398,9 @@ void HostNVFP4PrefillGrouped(const std::vector<HostNVFP4PrefillTask> &tasks,
     std::unique_ptr<PaddedAtomicInt[]> cursors(new PaddedAtomicInt[numBuckets]);
     PaddedAtomicInt zeroBarrier;
     const int nWorkers = int(activeWorkers.size());
+    using Clock = std::chrono::steady_clock;
+    const auto start = workerUs ? Clock::now() : Clock::time_point{};
+    std::vector<Clock::time_point> completed(workerUs ? nWorkers : 0);
     std::vector<PrefillGroupedWorkerOp> ops(nWorkers);
     for (int i = 0; i < nWorkers; ++i) {
         auto &op = ops[i];
@@ -1393,6 +1424,7 @@ void HostNVFP4PrefillGrouped(const std::vector<HostNVFP4PrefillTask> &tasks,
         op.inter = inter;
         op.activation = activation;
         op.useAvx512 = useAvx512;
+        if (workerUs) op.completed = &completed[i];
         pool->PushOp(activeWorkers[i].first, &op);
     }
     if (whileRunning) {
@@ -1406,6 +1438,8 @@ void HostNVFP4PrefillGrouped(const std::vector<HostNVFP4PrefillTask> &tasks,
     for (int i = 0; i < nWorkers; ++i) {
         pool->Wait(activeWorkers[i].first);
     }
+    if (workerUs)
+        *workerUs = std::chrono::duration<double, std::micro>(*std::max_element(completed.begin(), completed.end()) - start).count();
 }
 
 // ============================================================================
