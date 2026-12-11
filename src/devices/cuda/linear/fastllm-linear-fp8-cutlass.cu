@@ -2,6 +2,7 @@
 #include "fastllm.h"
 #include "../low_latency/data_layout.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/fastllm-fp8-fused.h"
 #include "../ernie55/dispatch.h"
 
 #include <cuda_bf16.h>
@@ -1489,9 +1490,13 @@ bool FastllmCudaCutlassLinearFP8E4M3Block128FromRMSNorm(
     const fastllm::Data &input, fastllm::Data &normWeight, float eps,
     fastllm::Data &weight, const fastllm::Data &bias,
     fastllm::Data &output, int n, int m, int k) {
-    return FastllmCudaCutlassLinearFP8E4M3Block128FromRMSNormImpl(
-        input, normWeight, eps, nullptr,
-        weight, bias, output, n, m, k);
+    if (FastllmCudaCutlassLinearFP8E4M3Block128FromRMSNormImpl(
+            input, normWeight, eps, nullptr,
+            weight, bias, output, n, m, k)) {
+        return true;
+    }
+    return fastllm::TryFastllmCudaBlockFp8RMSNormLinear(
+        input, normWeight, eps, nullptr, weight, bias, output, n, m, k);
 }
 
 bool FastllmCudaCutlassLinearFP8E4M3Block128FromRMSNormMaterialize(
@@ -1499,9 +1504,13 @@ bool FastllmCudaCutlassLinearFP8E4M3Block128FromRMSNormMaterialize(
     fastllm::Data &normOutput,
     fastllm::Data &weight, const fastllm::Data &bias,
     fastllm::Data &output, int n, int m, int k) {
-    return FastllmCudaCutlassLinearFP8E4M3Block128FromRMSNormImpl(
-        input, normWeight, eps, &normOutput,
-        weight, bias, output, n, m, k);
+    if (FastllmCudaCutlassLinearFP8E4M3Block128FromRMSNormImpl(
+            input, normWeight, eps, &normOutput,
+            weight, bias, output, n, m, k)) {
+        return true;
+    }
+    return fastllm::TryFastllmCudaBlockFp8RMSNormLinear(
+        input, normWeight, eps, &normOutput, weight, bias, output, n, m, k);
 }
 
 static bool FastllmCudaCutlassLinearFP8E4M3Block128FromGdnOutputGateImpl(
@@ -1682,7 +1691,13 @@ bool FastllmCudaCutlassLinearFP8E4M3Block128FromGdnOutputGate(
     int batch, int seqLen, int gateOffset, int gateHeads, float eps,
     fastllm::Data &weight, const fastllm::Data &bias,
     fastllm::Data &output, int n, int m, int k) {
-    return FastllmCudaCutlassLinearFP8E4M3Block128FromGdnOutputGateImpl(
+    if (FastllmCudaCutlassLinearFP8E4M3Block128FromGdnOutputGateImpl(
+            headMajorInput, normWeight, combinedGateInput,
+            batch, seqLen, gateOffset, gateHeads, eps,
+            weight, bias, output, n, m, k, false)) {
+        return true;
+    }
+    return fastllm::TryFastllmCudaBlockFp8GdnOutputGateLinear(
         headMajorInput, normWeight, combinedGateInput,
         batch, seqLen, gateOffset, gateHeads, eps,
         weight, bias, output, n, m, k, false);
@@ -1695,7 +1710,13 @@ bool FastllmCudaCutlassLinearFP8E4M3Block128FromGdnOutputGateAdd(
     int batch, int seqLen, int gateOffset, int gateHeads, float eps,
     fastllm::Data &weight, const fastllm::Data &bias,
     fastllm::Data &output, int n, int m, int k) {
-    return FastllmCudaCutlassLinearFP8E4M3Block128FromGdnOutputGateImpl(
+    if (FastllmCudaCutlassLinearFP8E4M3Block128FromGdnOutputGateImpl(
+            headMajorInput, normWeight, combinedGateInput,
+            batch, seqLen, gateOffset, gateHeads, eps,
+            weight, bias, output, n, m, k, true)) {
+        return true;
+    }
+    return fastllm::TryFastllmCudaBlockFp8GdnOutputGateLinear(
         headMajorInput, normWeight, combinedGateInput,
         batch, seqLen, gateOffset, gateHeads, eps,
         weight, bias, output, n, m, k, true);
@@ -1835,13 +1856,21 @@ static bool FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluImpl(
 bool FastllmCudaCutlassLinearFP8E4M3Block128FromSwiglu(
     const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias,
     fastllm::Data &output, int n, int m, int k) {
-    return FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluImpl(
+    if (FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluImpl(
+            input, weight, bias, output, n, m, k, false)) {
+        return true;
+    }
+    return fastllm::TryFastllmCudaBlockFp8SwigluLinear(
         input, weight, bias, output, n, m, k, false);
 }
 
 bool FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluAdd(
     const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias,
     fastllm::Data &output, int n, int m, int k) {
-    return FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluImpl(
+    if (FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluImpl(
+            input, weight, bias, output, n, m, k, true)) {
+        return true;
+    }
+    return fastllm::TryFastllmCudaBlockFp8SwigluLinear(
         input, weight, bias, output, n, m, k, true);
 }

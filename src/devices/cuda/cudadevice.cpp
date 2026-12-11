@@ -14,6 +14,7 @@
 #include "devices/cuda/fastllm-cuda-gdn.h"
 #include "devices/cuda/fastllm-cuda-rmsnorm-small-linear.h"
 #include "devices/cuda/fastllm-cuda-fp8-linear-add.h"
+#include "devices/cuda/fastllm-fp8-fused.h"
 #include "devices/cuda/fastllm-cuda-nvfp4-fused.h"
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 //
@@ -6889,6 +6890,9 @@ namespace fastllm {
             if (TryCudaCutlassLinearFp8Block128(input, weight, bias, output, n, m, weight.dims[0], true)) {
                 return;
             }
+#ifndef USE_ROCM
+            if (TryFastllmCudaBlockFp8LinearAdd(input, weight, bias, output)) return;
+#endif
         }
         DoCudaLinear(input, weight, bias, middle);
         FastllmCudaAddTo(output, middle, 1.0f);
@@ -6922,9 +6926,12 @@ namespace fastllm {
         }
         int n = input.Count(0) / gateup;
         if (!CanUseCudaCutlassSwigluLinear(n) &&
-            !(CanUseCudaTritonSwigluLinear(n, !bias.dims.empty()) &&
-              !FastllmCudaHasFp8MarlinLayout(weight))) {
+            !(CanUseCudaTritonSwigluLinear(n, !bias.dims.empty()) && !FastllmCudaHasFp8MarlinLayout(weight))) {
+#ifndef USE_ROCM
+            if (!CanFastllmCudaBlockFp8SwigluLinear(input, weight, bias, output)) return false;
+#else
             return false;
+#endif
         }
         int inter = gateup / 2;
         int hidden = output.dims.back();
@@ -6985,11 +6992,19 @@ namespace fastllm {
         int n = input.Count(0) / input.dims.back();
         int m = input.dims.back() / 2;
         int k = weight.dims[0];
+        const bool cutlass = CanUseCudaCutlassSwigluLinear(n);
+#ifndef USE_ROCM
+        if (cutlass && FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluAdd(input, weight, bias, output, n, m, k))
+            return;
+#endif
         middle.Allocate(false);
-        bool ok = (CanUseCudaCutlassSwigluLinear(n) &&
+        bool ok = (cutlass &&
                    FastllmCudaCutlassLinearFP8E4M3Block128FromSwiglu(input, weight, bias, middle, n, m, k)) ||
                   DoCudaTritonSwigluLinear(input, weight, bias, middle);
         if (!ok) {
+#ifndef USE_ROCM
+            if (!cutlass && TryFastllmCudaBlockFp8SwigluLinear(input, weight, bias, output, n, m, k, true)) return;
+#endif
             Data swiglu;
             DoCudaSwigluReshape(input, swiglu);
             DoCudaSwiglu(input, swiglu);
@@ -7029,6 +7044,10 @@ namespace fastllm {
     bool DoCudaLinearSwiglu(Data &input, Data &weight, const Data &bias, Data &middle, Data &output) {
         if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED &&
             FastllmCudaTryCompactNvfp4LinearSwiglu(input, weight, bias, output)) return true;
+#ifndef USE_ROCM
+        if (weight.dataType == DataType::FP8_E4M3 &&
+            TryFastllmCudaBlockFp8LinearSwiglu(input, weight, bias, output)) return true;
+#endif
         int n = input.Count(0) / input.dims.back();
         int m = input.dims.back();
         int k = weight.dims[0];

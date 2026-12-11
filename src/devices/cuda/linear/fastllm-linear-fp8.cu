@@ -17,6 +17,7 @@
 #include "devices/cuda/fastllm-fp8-small-sm120.h"
 #endif
 #include "devices/cuda/fastllm-fp8-auxiliary.h"
+#include "devices/cuda/fastllm-fp8-fused.h"
 #include "devices/cuda/fastllm-mxfp8-projection.h"
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda-fp8.h"
@@ -2081,6 +2082,11 @@ bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &we
     }
 #endif
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, bias, k);
+
+    if (!FastllmCudaFp8E4M3HasSm70Layout(weight) && n >= 1 && n <= 64 &&
+        fastllm::TryFastllmCudaBlockFp8FloatLinear(input, weight, bias, output)) {
+        return true;
+    }
 
     float *cudaScales = (float*)weight.extraCudaData[0];
     float *cudaBiasData = (float*)weight.extraCudaData[1];

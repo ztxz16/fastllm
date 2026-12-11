@@ -544,6 +544,7 @@ if (USE_CUDA)
         src/devices/cuda/linear/fastllm-gdn-prepare-wy.cu
         src/devices/cuda/linear/fastllm-gdn-input.cu
         src/devices/cuda/linear/fastllm-fp8-linear-add.cu
+        src/devices/cuda/linear/fastllm-fp8-general-fusions.cu
         src/devices/cuda/linear/fastllm-nvfp4-fused.cu
         src/devices/cuda/linear/fastllm-linear-fp8.cu
         src/devices/cuda/linear/fastllm-linear-fp8-marlin.cu
@@ -4392,6 +4393,15 @@ if (UNIT_TEST)
         set_tests_properties(cuda_fp8_mlp_prefill PROPERTIES
             LABELS cuda TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
             ENVIRONMENT "FT_FLOAT_WORKSPACE_SIZE=256M")
+
+        if (NOT CUDA_NO_TENSOR_CORE)
+            add_executable(fp8FloatProjectionRegression test/ops/fp8FloatProjectionRegression.cu)
+            target_link_libraries(fp8FloatProjectionRegression PRIVATE fastllm)
+            set_target_properties(fp8FloatProjectionRegression PROPERTIES
+                CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+            add_test(NAME cuda_fp8_float_projection COMMAND fp8FloatProjectionRegression)
+            set_tests_properties(cuda_fp8_float_projection PROPERTIES LABELS cuda SKIP_RETURN_CODE 77)
+        endif()
 
         add_executable(cudaFp8MarlinMultiRowRegression test/ops/cudaFp8MarlinMultiRowRegression.cu)
         target_link_libraries(cudaFp8MarlinMultiRowRegression PRIVATE fastllm)

@@ -1,4 +1,5 @@
 #include "devices/cuda/fastllm-cuda-rmsnorm-small-linear.h"
+#include "devices/cuda/fastllm-fp8-fused.h"
 #include "devices/cuda/fastllm-rmsnorm-small-linear.cuh"
 #include "devices/cuda/fastllm-rmsnorm-small-linear-mixed.cuh"
 #include "gguf.h"
@@ -96,6 +97,9 @@ bool FastllmCudaRMSNormSmallLinearCanRun(const Data &x, const Data &g, const Dat
     const char *flag = std::getenv("FASTLLM_CUDA_RMSNORM_SMALL_LINEAR");
     if (flag && (!std::strcmp(flag, "0") || !std::strcmp(flag, "false")))
         return false;
+    if (w.dataType == DataType::FP8_E4M3) {
+        return FastllmCudaBlockFp8RMSNormSmallLinearCanRun(x, g, w, b, y, o);
+    }
     const bool mixed = MixedWeight(x, w);
     if ((x.dataType != FLOAT16 && x.dataType != BFLOAT16) || (!mixed && w.dataType != x.dataType) ||
         g.dataType != FLOAT32 || w.IsRepacked || w.dims.size() != 2 || x.dims.empty())
@@ -149,6 +153,11 @@ bool FastllmCudaRMSNormSmallLinearCanRun(const Data &x, const Data &g, const Dat
 }
 void FastllmCudaRMSNormSmallLinear(const Data &x, const Data &g, const Data &w, const Data &b, Data &y,
                                    Data &o, float eps) {
+    if (w.dataType == DataType::FP8_E4M3) {
+        AssertInFastLLM(FastllmCudaBlockFp8RMSNormSmallLinear(x, g, const_cast<Data &>(w), b, y, o, eps),
+                        "Block FP8 RMSNormSmallLinear launch failed.\n");
+        return;
+    }
     if (x.Count(0) / w.dims[1] > 8) {
         const int rows = x.Count(0) / w.dims[1], channels = w.dims[0];
         rmssmall::BatchedRows<5120><<<dim3((channels + 3) / 4, (rows + 1) / 2), 256, 0, cudaStreamPerThread>>>(
