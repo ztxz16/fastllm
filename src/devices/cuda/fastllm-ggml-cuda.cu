@@ -713,8 +713,15 @@ static bool GgufSharedProjectionCanRun(const fastllm::Data &input,
         tensor->nb[0] != ggml_type_size(type) || tensor->nb[1] != ggml_row_size(type, columns)) return false;
     if (rows == MMVQ_MAX_BATCH_SIZE && !weight.forceGGUFFp32Dequant) {
         int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, FastllmCudaGetDevice()) != cudaSuccess ||
-            major >= 10) return false;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, FastllmCudaGetDevice()) != cudaSuccess)
+            return false;
+        if (major >= 10) {
+            const bool q8DirectShared = sharedLinear && type == GGML_TYPE_Q8_0 &&
+                !bfloat16 && columns >= 128 && (columns % 128) == 0 && outputs >= 16 && (outputs % 16) == 0;
+            const bool q5DirectShared = sharedLinear && type == GGML_TYPE_Q5_K &&
+                !bfloat16 && columns >= 256 && (columns % 256) == 0 && outputs >= 16 && (outputs % 16) == 0;
+            if (!q8DirectShared && !q5DirectShared) return false;
+        }
     }
     return true;
 }
@@ -1224,6 +1231,26 @@ static bool FastllmGgufQ6KDirectSharedEligible(int rows, int columns, fastllm::D
     return true;
 }
 
+static bool FastllmGgufQ8DirectSharedEligible(const fastllm::Data &input, int rows, int columns,
+                                              fastllm::Data *const *weights, int count) {
+    if (input.dataType != fastllm::FLOAT16 || rows < 8 || rows > 32 ||
+        columns < 128 || (columns % 128) != 0 || FastllmCudaRuntimeArch() < 120) {
+        return false;
+    }
+    if (count <= 0 || !weights[0]) return false;
+    const int t0 = weights[0]->ggmlType;
+    if (t0 != GGML_TYPE_Q8_0 && !(t0 == GGML_TYPE_Q5_K && columns >= 256 && (columns % 256) == 0)) {
+        return false;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (!weights[i] || weights[i]->ggmlType != t0 ||
+            weights[i]->forceGGUFFp32Dequant || weights[i]->dims[0] < 16 || (weights[i]->dims[0] % 16) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
         fastllm::Data *const *weights, fastllm::Data *const *outputs, int count) {
     if (!GgufSharedInputsValid(input, weights, outputs, count)) return false;
@@ -1231,7 +1258,9 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
     if (fastllm::TryBasaltI8Prefill(input, weights, outputs, count)) return true;
 #endif
     const int columns = input.dims.back(), rows = input.Count(0)/columns;
-    if (rows > MMVQ_MAX_BATCH_SIZE || FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count))
+    if (rows > MMVQ_MAX_BATCH_SIZE ||
+        FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count) ||
+        FastllmGgufQ8DirectSharedEligible(input, rows, columns, weights, count))
         return FastllmCudaGGUFMMQShared(input, weights, outputs, count);
 #if !defined(USE_ROCM)
     bool planar = input.dataType == fastllm::FLOAT16;
@@ -1285,7 +1314,8 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
         if (FastllmCudaGGUFMMQShared(input, weights, outputs, count, hooks)) return true;
         if (rows <= MMVQ_MAX_BATCH_SIZE && (hooks.prepared || hooks.projected)) return false;
     }
-    if (rows > MMVQ_MAX_BATCH_SIZE) {
+    if (rows > MMVQ_MAX_BATCH_SIZE ||
+        (rows == MMVQ_MAX_BATCH_SIZE && FastllmGgufQ8DirectSharedEligible(input, rows, columns, weights, count))) {
         // MMQ bounds scratch by chunking rows and may reorder jobs by layout.
         // Keep that scheduler and notify consumers once all outputs are ready.
         if (!FastllmCudaGGUFMMQShared(input, weights, outputs, count)) return false;

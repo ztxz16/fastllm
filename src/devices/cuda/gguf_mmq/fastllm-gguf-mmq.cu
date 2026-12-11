@@ -1,4 +1,5 @@
 #include "fastllm-cuda-gguf-projections.h"
+#include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "fastllm-cuda-gguf-linear-add.h"
 #include "fastllm-gguf-mmvq-dispatch.cuh"
@@ -227,17 +228,17 @@ static void launch_quantize(
             if (q5MmvqSum) {
                 quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, InputType, true>
                     <<<blocks, threads, 0, stream>>>(
-                        input, quantized, cols, rows, padded_cols);
+                        input, quantized, cols, rows, padded_cols, grid_y);
                 break;
             }
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, InputType>
                 <<<blocks, threads, 0, stream>>>(
-                    input, quantized, cols, rows, padded_cols);
+                    input, quantized, cols, rows, padded_cols, grid_y);
             break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, InputType>
                 <<<blocks, threads, 0, stream>>>(
-                    input, quantized, cols, rows, padded_cols);
+                    input, quantized, cols, rows, padded_cols, grid_y);
             break;
     }
 }
@@ -405,7 +406,7 @@ static __global__ void q6_verify_direct(const char * __restrict__ weight, const 
 }
 
 template <typename OutputType, int Warps, int RowTiles>
-static __global__ void q6_verify_direct_tiled(const char * __restrict__ weight, const block_q8_1_mmq * __restrict__ input,
+static __device__ __forceinline__ void q6_verify_direct_tiled_impl(const char * __restrict__ weight, const block_q8_1_mmq * __restrict__ input,
                                               OutputType * __restrict__ output, int blocks, int channels,
                                               int rows, int qRowStride) {
 #if defined(INT8_MMA_AVAILABLE)
@@ -432,17 +433,69 @@ static __global__ void q6_verify_direct_tiled(const char * __restrict__ weight, 
             const int offset = Fragment::get_i(j) * MMQ_MMA_TILE_X_K_Q6_K + 2 * WARP_SIZE;
             sc[j] = __int_as_float(smem.tiles[warp][offset]);
         }
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
+        if constexpr (RowTiles <= 3) {
+            // For RowTiles <= 3, vec_dot_q6_K_q8_1_mma keeps B/dB loads contiguous per tile
+            // and fits cleanly inside 128 regs/thread (4 blocks/SM via __launch_bounds__).
             #pragma unroll
-            for (int rt = 0; rt < RowTiles; ++rt) {
-                float values[Fragment::ne];
-                const auto *q = reinterpret_cast<const int *>(
-                    input + (size_t(block) * 2 + h) * qRowStride + rt * 8);
-                vec_dot_q6_K_q8_1_mma<8, 16, 1, false>(smem.tiles[warp], q, values, h * WARP_SIZE);
+            for (int h = 0; h < 2; ++h) {
                 #pragma unroll
-                for (int j = 0; j < Fragment::ne; ++j) {
-                    sum[rt][j] = __fmaf_rn(values[j], sc[j], sum[rt][j]);
+                for (int rt = 0; rt < RowTiles; ++rt) {
+                    float values[Fragment::ne];
+                    const auto *q = reinterpret_cast<const int *>(
+                        input + (size_t(block) * 2 + h) * qRowStride + rt * 8);
+                    vec_dot_q6_K_q8_1_mma<8, 16, 1, false>(smem.tiles[warp], q, values, h * WARP_SIZE);
+                    #pragma unroll
+                    for (int j = 0; j < Fragment::ne; ++j) {
+                        sum[rt][j] = __fmaf_rn(values[j], sc[j], sum[rt][j]);
+                    }
+                }
+            }
+        } else {
+            // For RowTiles >= 4, stream Q6_K A-fragments and int8 sub-scales ONCE per 32-elem
+            // K-slice and reuse across all RowTiles to drop REG from ~146 (spills) to ~68 (STK:0).
+            const int *x_qs = smem.tiles[warp];
+            const int *x_sc = x_qs + WARP_SIZE * 2 + WARP_SIZE / QI6_K;
+            #pragma unroll 1
+            for (int h = 0; h < 2; ++h) {
+                const int k00 = h * WARP_SIZE;
+                const auto *inBase = input + (size_t(block) * 2 + h) * qRowStride;
+                #pragma unroll 1
+                for (int k01 = 0; k01 < WARP_SIZE; k01 += 8) {
+                    const int k0 = k00 + k01;
+                    const int scShift0 = ((k0 / 4) & 3) * 8;
+                    const int scShift1 = scShift0 + 8;
+                    int sc0[Fragment::ne / 2], sc1[Fragment::ne / 2];
+                    #pragma unroll
+                    for (int l = 0; l < Fragment::ne / 2; ++l) {
+                        const int sc_packed = x_sc[Fragment::get_i(2 * l) * MMQ_MMA_TILE_X_K_Q6_K + k0 / 16];
+                        sc0[l] = int(int8_t((sc_packed >> scShift0) & 0xFF));
+                        sc1[l] = int(int8_t((sc_packed >> scShift1) & 0xFF));
+                    }
+                    mma_int_A_I16K4 A0, A1;
+                    A0.load(x_qs + k00 + k01 + 0, MMQ_MMA_TILE_X_K_Q6_K);
+                    A1.load(x_qs + k00 + k01 + 4, MMQ_MMA_TILE_X_K_Q6_K);
+                    #pragma unroll
+                    for (int rt = 0; rt < RowTiles; ++rt) {
+                        const int   *y    = reinterpret_cast<const int *>(inBase + rt * 8);
+                        const int   *y_qs = y + 4;
+                        const float *y_df = reinterpret_cast<const float *>(y);
+                        mma_int_B_J8K4 B0, B1;
+                        B0.load(y_qs + k01 + 0, MMQ_TILE_Y_K);
+                        B1.load(y_qs + k01 + 4, MMQ_TILE_Y_K);
+                        float dB[Fragment::ne / 2];
+                        #pragma unroll
+                        for (int l = 0; l < Fragment::ne / 2; ++l) {
+                            dB[l] = y_df[Fragment::get_j(l) * MMQ_TILE_Y_K + k01 / QI8_1];
+                        }
+                        mma_int_C_I16J8 C0, C1;
+                        C0.mma_K4(A0, B0);
+                        C1.mma_K4(A1, B1);
+                        #pragma unroll
+                        for (int l = 0; l < Fragment::ne; ++l) {
+                            const int acc = C0.x[l] * sc0[l / 2] + C1.x[l] * sc1[l / 2];
+                            sum[rt][l] = __fmaf_rn(float(acc), sc[l] * dB[l % 2], sum[rt][l]);
+                        }
+                    }
                 }
             }
         }
@@ -495,6 +548,20 @@ static __global__ void q6_verify_direct_tiled(const char * __restrict__ weight, 
 #endif
 }
 
+template <typename OutputType, int Warps, int RowTiles>
+static __global__ __launch_bounds__(Warps * 32, 4) void q6_verify_direct_tiled(
+        const char * __restrict__ weight, const block_q8_1_mmq * __restrict__ input,
+        OutputType * __restrict__ output, int blocks, int channels, int rows, int qRowStride) {
+    q6_verify_direct_tiled_impl<OutputType, Warps, RowTiles>(weight, input, output, blocks, channels, rows, qRowStride);
+}
+
+template <typename OutputType, int Warps, int RowTiles>
+static __global__ void q6_verify_direct_tiled_stream(
+        const char * __restrict__ weight, const block_q8_1_mmq * __restrict__ input,
+        OutputType * __restrict__ output, int blocks, int channels, int rows, int qRowStride) {
+    q6_verify_direct_tiled_impl<OutputType, Warps, RowTiles>(weight, input, output, blocks, channels, rows, qRowStride);
+}
+
 template <typename OutputType>
 static void launch_q6_verify_direct(const char *weight, const block_q8_1_mmq *input,
                                     OutputType *output, int blocks, int channels,
@@ -514,8 +581,13 @@ static void launch_q6_verify_direct(const char *weight, const block_q8_1_mmq *in
     auto dispatch = [&](auto warpsTag, auto tilesTag) {
         constexpr int W = decltype(warpsTag)::value;
         constexpr int RT = decltype(tilesTag)::value;
-        q6_verify_direct_tiled<OutputType, W, RT><<<dim3(gridX, 1), dim3(32, 1, W), 0, stream>>>(
-            weight, input, output, blocks, channels, rows, qRowStride);
+        if constexpr (RT <= 3) {
+            q6_verify_direct_tiled<OutputType, W, RT><<<dim3(gridX, 1), dim3(32, 1, W), 0, stream>>>(
+                weight, input, output, blocks, channels, rows, qRowStride);
+        } else {
+            q6_verify_direct_tiled_stream<OutputType, W, RT><<<dim3(gridX, 1), dim3(32, 1, W), 0, stream>>>(
+                weight, input, output, blocks, channels, rows, qRowStride);
+        }
     };
     auto dispatchTiles = [&](auto warpsTag) {
         if (rowTiles == 2) dispatch(warpsTag, std::integral_constant<int, 2>{});
@@ -1101,6 +1173,730 @@ static void launch_q6_packed_verify_multi3(const Q6PackedTile *const packed[3],
     else dispatch(std::integral_constant<int, 4>{});
 }
 
+
+__device__ __forceinline__ int q8_get_int_b2(const void *p, int i) {
+    const auto *v = static_cast<const uint16_t *>(p);
+    return int(uint32_t(__ldg(&v[2 * i])) | (uint32_t(__ldg(&v[2 * i + 1])) << 16));
+}
+
+// Branchless 4-byte-aligned loader for 2 consecutive block_q8_0 (68 bytes = 17 uint32_t).
+// Exploits sizeof(block_q8_0) == 34 so 4 blocks == 136 bytes (always 8-byte aligned when weight is 4-byte aligned).
+__device__ __forceinline__ void q8_load_even_aligned(
+        const uint32_t * __restrict__ p, int lane, int kWord,
+        int &eLo, int &eHi, float &dEven, float &dOdd) {
+    const uint32_t u0 = __ldg(p + kWord);
+    const uint32_t u1 = __ldg(p + 4 + kWord);
+    const uint32_t u8 = __ldg(p + 8);
+    const uint32_t dEvenBits = __shfl_sync(0xffffffffu, u0, lane & ~3);
+    dEven = __half2float(__ushort_as_half(uint16_t(dEvenBits & 0xFFFFu)));
+    dOdd  = __half2float(__ushort_as_half(uint16_t(u8 >> 16)));
+    const uint32_t uNext0 = __shfl_down_sync(0xffffffffu, u0, 1);
+    const uint32_t uP4    = __shfl_sync(0xffffffffu, u1, lane & ~3);
+    const uint32_t uNext1 = __shfl_down_sync(0xffffffffu, u1, 1);
+    eLo = int(__funnelshift_r(u0, (kWord < 3) ? uNext0 : uP4, 16));
+    eHi = int(__funnelshift_r(u1, (kWord < 3) ? uNext1 : u8, 16));
+}
+
+// Coalesced 4-block (136 B -> 256 B) Q8_0 -> FP16 dequantizer for transient prefill cuBLAS TC.
+static __global__ void __launch_bounds__(256)
+dequant_q8_0_to_half_4blk(const void * __restrict__ srcRaw, half * __restrict__ dst, size_t totalChunks) {
+    __shared__ uint32_t sRaw[8][34];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t chunk = size_t(blockIdx.x) * 8 + warp;
+    if (chunk >= totalChunks) return;
+    const uint32_t *src = reinterpret_cast<const uint32_t *>(srcRaw) + chunk * 34;
+    sRaw[warp][lane] = __ldg(src + lane);
+    if (lane < 2) sRaw[warp][32 + lane] = __ldg(src + 32 + lane);
+    __syncwarp();
+    const block_q8_0 *blks = reinterpret_cast<const block_q8_0 *>(sRaw[warp]);
+    const int sub = lane >> 3;
+    const int k = lane & 7;
+    const float d = __half2float(blks[sub].d);
+    const int8_t *q = blks[sub].qs + k * 4;
+    const half2 h0 = make_half2(__float2half(float(q[0]) * d), __float2half(float(q[1]) * d));
+    const half2 h1 = make_half2(__float2half(float(q[2]) * d), __float2half(float(q[3]) * d));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t *>(&h0);
+    out.y = *reinterpret_cast<const uint32_t *>(&h1);
+    reinterpret_cast<uint2 *>(dst)[chunk * 32 + lane] = out;
+}
+
+static __global__ void __launch_bounds__(256)
+dequant_q5_k_to_half(const void * __restrict__ srcRaw, half * __restrict__ dst, size_t totalBlocks) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const size_t gid = size_t(blockIdx.x) * 8 + warp;
+    if (gid >= totalBlocks) return;
+    const block_q5_K *b = reinterpret_cast<const block_q5_K *>(srcRaw) + gid;
+    const int sub = lane >> 2;
+    const int k = lane & 3;
+    const float2 dm = __half22float2(__ldg(&b->dm));
+    uint32_t sc, m;
+    if (sub < 4) {
+        sc = __ldg(&b->scales[sub]) & 63u;
+        m  = __ldg(&b->scales[sub + 4]) & 63u;
+    } else {
+        const uint32_t sHi = __ldg(&b->scales[sub + 4]);
+        sc = (sHi & 0xFu) | ((__ldg(&b->scales[sub - 4]) >> 6) << 4);
+        m  = (sHi >> 4)   | ((__ldg(&b->scales[sub])     >> 6) << 4);
+    }
+    const float d = dm.x * float(sc);
+    const float minv = dm.y * float(m);
+    const uint32_t *qs32 = reinterpret_cast<const uint32_t *>(b->qs + (sub >> 1) * 32);
+    const uint32_t *qh32 = reinterpret_cast<const uint32_t *>(b->qh);
+    const int shift = (sub & 1) * 4;
+    const uint32_t q0 = __ldg(qs32 + k * 2 + 0);
+    const uint32_t q1 = __ldg(qs32 + k * 2 + 1);
+    const uint32_t h0 = __ldg(qh32 + k * 2 + 0);
+    const uint32_t h1 = __ldg(qh32 + k * 2 + 1);
+    uint4 outRaw;
+    half *oH = reinterpret_cast<half *>(&outRaw);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t v0 = ((q0 >> (i * 8 + shift)) & 0xFu) | (((h0 >> (i * 8 + sub)) & 1u) << 4);
+        const uint32_t v1 = ((q1 >> (i * 8 + shift)) & 0xFu) | (((h1 >> (i * 8 + sub)) & 1u) << 4);
+        oH[i]     = __float2half(__fmaf_rn(d, float(v0), -minv));
+        oH[i + 4] = __float2half(__fmaf_rn(d, float(v1), -minv));
+    }
+    reinterpret_cast<uint4 *>(dst)[gid * 32 + lane] = outRaw;
+}
+
+template <typename OutputType, int Warps, int RowTiles>
+static __global__ void __launch_bounds__(Warps * 32, (Warps <= 4 && RowTiles <= 3) ? 4 : 2)
+q8_verify_direct(const char * __restrict__ weight,
+                 const block_q8_1_mmq * __restrict__ input,
+                 OutputType * __restrict__ output,
+                 int blocks128, int channels, int rows, int qRowStride) {
+#if defined(INT8_MMA_AVAILABLE) && __CUDA_ARCH__ >= 800
+    using Fragment = mma_int_C_I16J8;
+    __shared__ float red[Warps][RowTiles][Fragment::ne][WARP_SIZE];
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.z;
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
+    const int kWord = lane & 3;
+    const int jEven = kWord * 2;
+    const int chanBase = blockIdx.x * 16;
+    const size_t rowStrideBytes = size_t(blocks128) * 4 * sizeof(block_q8_0);
+    const block_q8_0 *w0Base = reinterpret_cast<const block_q8_0 *>(weight + size_t(chanBase + row0) * rowStrideBytes);
+    const block_q8_0 *w1Base = reinterpret_cast<const block_q8_0 *>(weight + size_t(chanBase + row1) * rowStrideBytes);
+
+    float sum[RowTiles][4];
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            sum[rt][j] = 0.0f;
+
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(weight) & 3u) == 0u;
+    if (aligned4) {
+        for (int block = warp; block < blocks128; block += Warps) {
+            const uint32_t *p0 = reinterpret_cast<const uint32_t *>(w0Base + block * 4);
+            const uint32_t *p1 = reinterpret_cast<const uint32_t *>(w1Base + block * 4);
+            const block_q8_1_mmq *yBase = input + size_t(block) * qRowStride;
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint32_t *g0 = p0 + g * 17;
+                const uint32_t *g1 = p1 + g * 17;
+                mma_int_A_I16K8 Ae;
+                float d0e, d0o, d1e, d1o;
+                q8_load_even_aligned(g0, lane, kWord, Ae.x[0], Ae.x[2], d0e, d0o);
+                q8_load_even_aligned(g1, lane, kWord, Ae.x[1], Ae.x[3], d1e, d1o);
+                const int subE = g * 2;
+                const int subO = g * 2 + 1;
+                #pragma unroll
+                for (int rt = 0; rt < RowTiles; ++rt) {
+                    const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                    const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                    mma_int_B_J8K8 Be;
+                    Be.x[0] = __ldg(yQs + subE * 8 + kWord);
+                    Be.x[1] = __ldg(yQs + subE * 8 + 4 + kWord);
+                    const float dBe0 = __ldg(&yBlk[jEven + 0].d4[subE]);
+                    const float dBe1 = __ldg(&yBlk[jEven + 1].d4[subE]);
+                    mma_int_C_I16J8 Ce;
+                    Ce.mma_K8(Ae, Be);
+                    sum[rt][0] = __fmaf_rn(float(Ce.x[0]), d0e * dBe0, sum[rt][0]);
+                    sum[rt][1] = __fmaf_rn(float(Ce.x[1]), d0e * dBe1, sum[rt][1]);
+                    sum[rt][2] = __fmaf_rn(float(Ce.x[2]), d1e * dBe0, sum[rt][2]);
+                    sum[rt][3] = __fmaf_rn(float(Ce.x[3]), d1e * dBe1, sum[rt][3]);
+                }
+                mma_int_A_I16K8 Ao;
+                Ao.x[0] = int(__ldg(g0 + 9 + kWord));
+                Ao.x[1] = int(__ldg(g1 + 9 + kWord));
+                Ao.x[2] = int(__ldg(g0 + 13 + kWord));
+                Ao.x[3] = int(__ldg(g1 + 13 + kWord));
+                #pragma unroll
+                for (int rt = 0; rt < RowTiles; ++rt) {
+                    const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                    const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                    mma_int_B_J8K8 Bo;
+                    Bo.x[0] = __ldg(yQs + subO * 8 + kWord);
+                    Bo.x[1] = __ldg(yQs + subO * 8 + 4 + kWord);
+                    const float dBo0 = __ldg(&yBlk[jEven + 0].d4[subO]);
+                    const float dBo1 = __ldg(&yBlk[jEven + 1].d4[subO]);
+                    mma_int_C_I16J8 Co;
+                    Co.mma_K8(Ao, Bo);
+                    sum[rt][0] = __fmaf_rn(float(Co.x[0]), d0o * dBo0, sum[rt][0]);
+                    sum[rt][1] = __fmaf_rn(float(Co.x[1]), d0o * dBo1, sum[rt][1]);
+                    sum[rt][2] = __fmaf_rn(float(Co.x[2]), d1o * dBo0, sum[rt][2]);
+                    sum[rt][3] = __fmaf_rn(float(Co.x[3]), d1o * dBo1, sum[rt][3]);
+                }
+            }
+        }
+    } else {
+        for (int block = warp; block < blocks128; block += Warps) {
+            const block_q8_0 *w0Blk = w0Base + block * 4;
+            const block_q8_0 *w1Blk = w1Base + block * 4;
+            const block_q8_1_mmq *yBase = input + size_t(block) * qRowStride;
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const float d0 = __half2float(__ldg(&w0Blk[sub].d));
+                const float d1 = __half2float(__ldg(&w1Blk[sub].d));
+                mma_int_A_I16K8 A;
+                A.x[0] = q8_get_int_b2(w0Blk[sub].qs, kWord);
+                A.x[1] = q8_get_int_b2(w1Blk[sub].qs, kWord);
+                A.x[2] = q8_get_int_b2(w0Blk[sub].qs, kWord + 4);
+                A.x[3] = q8_get_int_b2(w1Blk[sub].qs, kWord + 4);
+                #pragma unroll
+                for (int rt = 0; rt < RowTiles; ++rt) {
+                    const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                    const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                    mma_int_B_J8K8 B;
+                    B.x[0] = __ldg(yQs + sub * 8 + kWord);
+                    B.x[1] = __ldg(yQs + sub * 8 + 4 + kWord);
+                    const float dB0 = __ldg(&yBlk[jEven + 0].d4[sub]);
+                    const float dB1 = __ldg(&yBlk[jEven + 1].d4[sub]);
+                    mma_int_C_I16J8 C;
+                    C.mma_K8(A, B);
+                    sum[rt][0] = __fmaf_rn(float(C.x[0]), d0 * dB0, sum[rt][0]);
+                    sum[rt][1] = __fmaf_rn(float(C.x[1]), d0 * dB1, sum[rt][1]);
+                    sum[rt][2] = __fmaf_rn(float(C.x[2]), d1 * dB0, sum[rt][2]);
+                    sum[rt][3] = __fmaf_rn(float(C.x[3]), d1 * dB1, sum[rt][3]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            red[warp][rt][j][lane] = sum[rt][j];
+    __syncthreads();
+
+    if constexpr (Warps >= 4) {
+        if (warp < 4) {
+            const int element = warp;
+            const int outCol = chanBase + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+                    #pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[size_t(r) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4 / Warps; ++j) {
+            const int element = warp + j * Warps;
+            const int outCol = chanBase + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+                    #pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[size_t(r) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <typename OutputType>
+struct Q8DirectMultiSpec {
+    const char *w0, *w1, *w2;
+    OutputType *o0, *o1, *o2;
+    int c0, c1, c2;
+    int t1, t2, jobs;
+};
+
+template <typename OutputType, int Warps, int RowTiles>
+static __global__ void __launch_bounds__(Warps * 32, (Warps <= 4 && RowTiles <= 3) ? 4 : 2)
+q8_verify_direct_multi(Q8DirectMultiSpec<OutputType> spec,
+                       const block_q8_1_mmq * __restrict__ input,
+                       int blocks128, int rows, int qRowStride) {
+#if defined(INT8_MMA_AVAILABLE) && __CUDA_ARCH__ >= 800
+    using Fragment = mma_int_C_I16J8;
+    __shared__ float red[Warps][RowTiles][Fragment::ne][WARP_SIZE];
+    const int bx = int(blockIdx.x);
+    const bool isJ2 = (spec.jobs >= 3 && bx >= spec.t2);
+    const bool isJ1 = (!isJ2 && spec.jobs >= 2 && bx >= spec.t1);
+    const char *weight = isJ2 ? spec.w2 : (isJ1 ? spec.w1 : spec.w0);
+    OutputType *output = isJ2 ? spec.o2 : (isJ1 ? spec.o1 : spec.o0);
+    const int channels = isJ2 ? spec.c2 : (isJ1 ? spec.c1 : spec.c0);
+    const int localTile = bx - (isJ2 ? spec.t2 : (isJ1 ? spec.t1 : 0));
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.z;
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
+    const int kWord = lane & 3;
+    const int jEven = kWord * 2;
+    const int chanBase = localTile * 16;
+    const size_t rowStrideBytes = size_t(blocks128) * 4 * sizeof(block_q8_0);
+    const block_q8_0 *w0Base = reinterpret_cast<const block_q8_0 *>(weight + size_t(chanBase + row0) * rowStrideBytes);
+    const block_q8_0 *w1Base = reinterpret_cast<const block_q8_0 *>(weight + size_t(chanBase + row1) * rowStrideBytes);
+
+    float sum[RowTiles][4];
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            sum[rt][j] = 0.0f;
+
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(weight) & 3u) == 0u;
+    if (aligned4) {
+        for (int block = warp; block < blocks128; block += Warps) {
+            const uint32_t *p0 = reinterpret_cast<const uint32_t *>(w0Base + block * 4);
+            const uint32_t *p1 = reinterpret_cast<const uint32_t *>(w1Base + block * 4);
+            const block_q8_1_mmq *yBase = input + size_t(block) * qRowStride;
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint32_t *g0 = p0 + g * 17;
+                const uint32_t *g1 = p1 + g * 17;
+                mma_int_A_I16K8 Ae;
+                float d0e, d0o, d1e, d1o;
+                q8_load_even_aligned(g0, lane, kWord, Ae.x[0], Ae.x[2], d0e, d0o);
+                q8_load_even_aligned(g1, lane, kWord, Ae.x[1], Ae.x[3], d1e, d1o);
+                const int subE = g * 2;
+                const int subO = g * 2 + 1;
+                #pragma unroll
+                for (int rt = 0; rt < RowTiles; ++rt) {
+                    const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                    const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                    mma_int_B_J8K8 Be;
+                    Be.x[0] = __ldg(yQs + subE * 8 + kWord);
+                    Be.x[1] = __ldg(yQs + subE * 8 + 4 + kWord);
+                    const float dBe0 = __ldg(&yBlk[jEven + 0].d4[subE]);
+                    const float dBe1 = __ldg(&yBlk[jEven + 1].d4[subE]);
+                    mma_int_C_I16J8 Ce;
+                    Ce.mma_K8(Ae, Be);
+                    sum[rt][0] = __fmaf_rn(float(Ce.x[0]), d0e * dBe0, sum[rt][0]);
+                    sum[rt][1] = __fmaf_rn(float(Ce.x[1]), d0e * dBe1, sum[rt][1]);
+                    sum[rt][2] = __fmaf_rn(float(Ce.x[2]), d1e * dBe0, sum[rt][2]);
+                    sum[rt][3] = __fmaf_rn(float(Ce.x[3]), d1e * dBe1, sum[rt][3]);
+                }
+                mma_int_A_I16K8 Ao;
+                Ao.x[0] = int(__ldg(g0 + 9 + kWord));
+                Ao.x[1] = int(__ldg(g1 + 9 + kWord));
+                Ao.x[2] = int(__ldg(g0 + 13 + kWord));
+                Ao.x[3] = int(__ldg(g1 + 13 + kWord));
+                #pragma unroll
+                for (int rt = 0; rt < RowTiles; ++rt) {
+                    const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                    const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                    mma_int_B_J8K8 Bo;
+                    Bo.x[0] = __ldg(yQs + subO * 8 + kWord);
+                    Bo.x[1] = __ldg(yQs + subO * 8 + 4 + kWord);
+                    const float dBo0 = __ldg(&yBlk[jEven + 0].d4[subO]);
+                    const float dBo1 = __ldg(&yBlk[jEven + 1].d4[subO]);
+                    mma_int_C_I16J8 Co;
+                    Co.mma_K8(Ao, Bo);
+                    sum[rt][0] = __fmaf_rn(float(Co.x[0]), d0o * dBo0, sum[rt][0]);
+                    sum[rt][1] = __fmaf_rn(float(Co.x[1]), d0o * dBo1, sum[rt][1]);
+                    sum[rt][2] = __fmaf_rn(float(Co.x[2]), d1o * dBo0, sum[rt][2]);
+                    sum[rt][3] = __fmaf_rn(float(Co.x[3]), d1o * dBo1, sum[rt][3]);
+                }
+            }
+        }
+    } else {
+        for (int block = warp; block < blocks128; block += Warps) {
+            const block_q8_0 *w0Blk = w0Base + block * 4;
+            const block_q8_0 *w1Blk = w1Base + block * 4;
+            const block_q8_1_mmq *yBase = input + size_t(block) * qRowStride;
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const float d0 = __half2float(__ldg(&w0Blk[sub].d));
+                const float d1 = __half2float(__ldg(&w1Blk[sub].d));
+                mma_int_A_I16K8 A;
+                A.x[0] = q8_get_int_b2(w0Blk[sub].qs, kWord);
+                A.x[1] = q8_get_int_b2(w1Blk[sub].qs, kWord);
+                A.x[2] = q8_get_int_b2(w0Blk[sub].qs, kWord + 4);
+                A.x[3] = q8_get_int_b2(w1Blk[sub].qs, kWord + 4);
+                #pragma unroll
+                for (int rt = 0; rt < RowTiles; ++rt) {
+                    const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                    const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                    mma_int_B_J8K8 B;
+                    B.x[0] = __ldg(yQs + sub * 8 + kWord);
+                    B.x[1] = __ldg(yQs + sub * 8 + 4 + kWord);
+                    const float dB0 = __ldg(&yBlk[jEven + 0].d4[sub]);
+                    const float dB1 = __ldg(&yBlk[jEven + 1].d4[sub]);
+                    mma_int_C_I16J8 C;
+                    C.mma_K8(A, B);
+                    sum[rt][0] = __fmaf_rn(float(C.x[0]), d0 * dB0, sum[rt][0]);
+                    sum[rt][1] = __fmaf_rn(float(C.x[1]), d0 * dB1, sum[rt][1]);
+                    sum[rt][2] = __fmaf_rn(float(C.x[2]), d1 * dB0, sum[rt][2]);
+                    sum[rt][3] = __fmaf_rn(float(C.x[3]), d1 * dB1, sum[rt][3]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            red[warp][rt][j][lane] = sum[rt][j];
+    __syncthreads();
+
+    if constexpr (Warps >= 4) {
+        if (warp < 4) {
+            const int element = warp;
+            const int outCol = chanBase + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+                    #pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[size_t(r) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <typename OutputType>
+static void launch_q8_verify_direct(const char *weight, const block_q8_1_mmq *input,
+                                    OutputType *output, int blocks128, int channels,
+                                    int rows, int qRowStride, cudaStream_t stream) {
+    const int rowTiles = (rows + 7) / 8;
+    const int gridX = channels / 16;
+    auto dispatch = [&](auto warpsTag, auto tilesTag) {
+        constexpr int W = decltype(warpsTag)::value;
+        constexpr int RT = decltype(tilesTag)::value;
+        q8_verify_direct<OutputType, W, RT><<<dim3(gridX, 1), dim3(32, 1, W), 0, stream>>>(
+            weight, input, output, blocks128, channels, rows, qRowStride);
+    };
+    auto dispatchTiles = [&](auto warpsTag) {
+        if (rowTiles == 1) dispatch(warpsTag, std::integral_constant<int, 1>{});
+        else if (rowTiles == 2) dispatch(warpsTag, std::integral_constant<int, 2>{});
+        else if (rowTiles == 3) dispatch(warpsTag, std::integral_constant<int, 3>{});
+        else dispatch(warpsTag, std::integral_constant<int, 4>{});
+    };
+    if ((gridX <= 64 && blocks128 >= 8) || (rowTiles <= 3 && gridX <= 128 && blocks128 >= 16))
+        dispatchTiles(std::integral_constant<int, 8>{});
+    else if (rowTiles == 4 && gridX <= 128 && blocks128 >= 16)
+        dispatch(std::integral_constant<int, 6>{}, std::integral_constant<int, 4>{});
+    else if (blocks128 >= 4) dispatchTiles(std::integral_constant<int, 4>{});
+    else dispatchTiles(std::integral_constant<int, 2>{});
+}
+
+template <typename OutputType>
+static void launch_q8_verify_direct_multi(const void *const *weights, const block_q8_1_mmq *input,
+                                          OutputType *const *outputs, const int *widths, int jobs,
+                                          int blocks128, int rows, int qRowStride, cudaStream_t stream) {
+    Q8DirectMultiSpec<OutputType> spec{};
+    spec.jobs = jobs;
+    spec.w0 = static_cast<const char *>(weights[0]);
+    spec.o0 = outputs[0];
+    spec.c0 = widths[0];
+    spec.t1 = widths[0] / 16;
+    if (jobs >= 2) {
+        spec.w1 = static_cast<const char *>(weights[1]);
+        spec.o1 = outputs[1];
+        spec.c1 = widths[1];
+        spec.t2 = spec.t1 + widths[1] / 16;
+    } else {
+        spec.t2 = spec.t1;
+    }
+    if (jobs >= 3) {
+        spec.w2 = static_cast<const char *>(weights[2]);
+        spec.o2 = outputs[2];
+        spec.c2 = widths[2];
+    }
+    const int rowTiles = (rows + 7) / 8;
+    const int gridX = spec.t2 + ((jobs >= 3) ? (widths[2] / 16) : 0);
+    auto dispatch = [&](auto warpsTag, auto tilesTag) {
+        constexpr int W = decltype(warpsTag)::value;
+        constexpr int RT = decltype(tilesTag)::value;
+        q8_verify_direct_multi<OutputType, W, RT><<<dim3(gridX, 1), dim3(32, 1, W), 0, stream>>>(
+            spec, input, blocks128, rows, qRowStride);
+    };
+    auto dispatchTiles = [&](auto warpsTag) {
+        if (rowTiles == 1) dispatch(warpsTag, std::integral_constant<int, 1>{});
+        else if (rowTiles == 2) dispatch(warpsTag, std::integral_constant<int, 2>{});
+        else if (rowTiles == 3) dispatch(warpsTag, std::integral_constant<int, 3>{});
+        else dispatch(warpsTag, std::integral_constant<int, 4>{});
+    };
+    if (gridX <= 64 && blocks128 >= 8) dispatchTiles(std::integral_constant<int, 8>{});
+    else dispatchTiles(std::integral_constant<int, 4>{});
+}
+
+static bool q8_verify_direct_supported(int device) {
+    static thread_local int cachedDev = -1;
+    static thread_local bool cachedOk = false;
+    if (cachedDev != device) {
+        cudaFuncAttributes attributes{};
+        const auto status = cudaFuncGetAttributes(&attributes, q8_verify_direct<half, 4, 1>);
+        if (status != cudaSuccess) cudaGetLastError();
+        cachedOk = (status == cudaSuccess && attributes.ptxVersion >= 80);
+        cachedDev = device;
+    }
+    return cachedOk;
+}
+
+template <typename OutputType>
+struct Q5DirectMultiSpec {
+    const char *w0, *w1, *w2;
+    OutputType *o0, *o1, *o2;
+    int c0, c1, c2;
+    int t1, t2, jobs;
+};
+
+static __device__ __forceinline__ void q5k_extract_sc_mn(
+    uint32_t s0, uint32_t s1, uint32_t s2, int sub,
+    float dmX, float dmY, float &dOut, float &mOut) {
+    uint32_t sc, mn;
+    if (sub < 4) {
+        sc = (s0 >> (8 * sub)) & 63u;
+        mn = (s1 >> (8 * sub)) & 63u;
+    } else {
+        const int i = sub - 4;
+        const uint32_t b2 = (s2 >> (8 * i)) & 0xFFu;
+        sc = (b2 & 0xFu) | ((((s0 >> (8 * i)) >> 6) & 3u) << 4);
+        mn = (b2 >> 4)   | ((((s1 >> (8 * i)) >> 6) & 3u) << 4);
+    }
+    dOut = dmX * float(sc);
+    mOut = dmY * float(mn);
+}
+
+template <typename OutputType, int Warps, int RowTiles>
+static __global__ void __launch_bounds__(Warps * 32, (Warps <= 4 && RowTiles <= 3) ? 4 : ((Warps <= 4 && RowTiles == 4) ? 3 : 2))
+q5_verify_direct_multi(Q5DirectMultiSpec<OutputType> spec,
+                       const block_q8_1_mmq * __restrict__ input,
+                       int blocks256, int rows, int qRowStride) {
+#if defined(INT8_MMA_AVAILABLE) && __CUDA_ARCH__ >= 800
+    using Fragment = mma_int_C_I16J8;
+    __shared__ float red[Warps][RowTiles][Fragment::ne][WARP_SIZE];
+    const int bx = int(blockIdx.x);
+    const bool isJ2 = (spec.jobs >= 3 && bx >= spec.t2);
+    const bool isJ1 = (!isJ2 && spec.jobs >= 2 && bx >= spec.t1);
+    const char *weight = isJ2 ? spec.w2 : (isJ1 ? spec.w1 : spec.w0);
+    OutputType *output = isJ2 ? spec.o2 : (isJ1 ? spec.o1 : spec.o0);
+    const int channels = isJ2 ? spec.c2 : (isJ1 ? spec.c1 : spec.c0);
+    const int localTile = bx - (isJ2 ? spec.t2 : (isJ1 ? spec.t1 : 0));
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.z;
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
+    const int kWord = lane & 3;
+    const int jEven = kWord * 2;
+    const int quadBase = lane & ~3;
+    const int chanBase = localTile * 16;
+    const size_t rowStrideBytes = size_t(blocks256) * sizeof(block_q5_K);
+    const block_q5_K *w0Base = reinterpret_cast<const block_q5_K *>(weight + size_t(chanBase + row0) * rowStrideBytes);
+    const block_q5_K *w1Base = reinterpret_cast<const block_q5_K *>(weight + size_t(chanBase + row1) * rowStrideBytes);
+
+    float sum[RowTiles][4];
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            sum[rt][j] = 0.0f;
+
+    auto load32_split = [&](const uint8_t *ptr, uint32_t &lo, uint32_t &hi) {
+        const uint2 v = __ldg(reinterpret_cast<const uint2 *>(ptr) + kWord);
+        const uint32_t lx = __shfl_sync(0xffffffffu, v.x, quadBase + (kWord >> 1));
+        const uint32_t ly = __shfl_sync(0xffffffffu, v.y, quadBase + (kWord >> 1));
+        const uint32_t hx = __shfl_sync(0xffffffffu, v.x, quadBase + 2 + (kWord >> 1));
+        const uint32_t hy = __shfl_sync(0xffffffffu, v.y, quadBase + 2 + (kWord >> 1));
+        lo = (kWord & 1) ? ly : lx;
+        hi = (kWord & 1) ? hy : hx;
+    };
+
+    for (int block = warp; block < blocks256; block += Warps) {
+        const block_q5_K *b0 = w0Base + block;
+        const block_q5_K *b1 = w1Base + block;
+        const uint32_t h0 = __ldg(reinterpret_cast<const uint32_t *>(b0) + kWord);
+        const uint32_t h1 = __ldg(reinterpret_cast<const uint32_t *>(b1) + kWord);
+        const uint32_t dm0u = __shfl_sync(0xffffffffu, h0, quadBase + 0);
+        const uint32_t s00  = __shfl_sync(0xffffffffu, h0, quadBase + 1);
+        const uint32_t s01  = __shfl_sync(0xffffffffu, h0, quadBase + 2);
+        const uint32_t s02  = __shfl_sync(0xffffffffu, h0, quadBase + 3);
+        const uint32_t dm1u = __shfl_sync(0xffffffffu, h1, quadBase + 0);
+        const uint32_t s10  = __shfl_sync(0xffffffffu, h1, quadBase + 1);
+        const uint32_t s11  = __shfl_sync(0xffffffffu, h1, quadBase + 2);
+        const uint32_t s12  = __shfl_sync(0xffffffffu, h1, quadBase + 3);
+        const float2 dm0 = __half22float2(*reinterpret_cast<const half2 *>(&dm0u));
+        const float2 dm1 = __half22float2(*reinterpret_cast<const half2 *>(&dm1u));
+        uint32_t qh0_lo, qh0_hi, qh1_lo, qh1_hi;
+        load32_split(b0->qh, qh0_lo, qh0_hi);
+        load32_split(b1->qh, qh1_lo, qh1_hi);
+
+        auto runSub = [&](const mma_int_A_I16K8 &A, const block_q8_1_mmq *yBase, int subQ8,
+                          float d0, float m0, float d1, float m1) {
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const block_q8_1_mmq *yBlk = yBase + rt * 8;
+                const int *yQs = reinterpret_cast<const int *>(yBlk[row0].qs);
+                mma_int_B_J8K8 B;
+                B.x[0] = __ldg(yQs + subQ8 * 8 + kWord);
+                B.x[1] = __ldg(yQs + subQ8 * 8 + 4 + kWord);
+                const float2 ds0 = __half22float2(__ldg(&yBlk[jEven + 0].ds4[subQ8]));
+                const float2 ds1 = __half22float2(__ldg(&yBlk[jEven + 1].ds4[subQ8]));
+                mma_int_C_I16J8 C;
+                C.mma_K8(A, B);
+                sum[rt][0] = __fmaf_rn(float(C.x[0]), d0 * ds0.x, __fmaf_rn(-m0, ds0.y, sum[rt][0]));
+                sum[rt][1] = __fmaf_rn(float(C.x[1]), d0 * ds1.x, __fmaf_rn(-m0, ds1.y, sum[rt][1]));
+                sum[rt][2] = __fmaf_rn(float(C.x[2]), d1 * ds0.x, __fmaf_rn(-m1, ds0.y, sum[rt][2]));
+                sum[rt][3] = __fmaf_rn(float(C.x[3]), d1 * ds1.x, __fmaf_rn(-m1, ds1.y, sum[rt][3]));
+            }
+        };
+
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            uint32_t q0_lo, q0_hi, q1_lo, q1_hi;
+            load32_split(b0->qs + c * 32, q0_lo, q0_hi);
+            load32_split(b1->qs + c * 32, q1_lo, q1_hi);
+            const int subE = c * 2;
+            const int subO = subE + 1;
+            const block_q8_1_mmq *yBase = input + (size_t(block) * 2 + (c >> 1)) * qRowStride;
+            float d0, m0, d1, m1;
+            q5k_extract_sc_mn(s00, s01, s02, subE, dm0.x, dm0.y, d0, m0);
+            q5k_extract_sc_mn(s10, s11, s12, subE, dm1.x, dm1.y, d1, m1);
+            mma_int_A_I16K8 A;
+            A.x[0] = int((q0_lo & 0x0F0F0F0Fu) | (((qh0_lo >> subE) & 0x01010101u) << 4));
+            A.x[2] = int((q0_hi & 0x0F0F0F0Fu) | (((qh0_hi >> subE) & 0x01010101u) << 4));
+            A.x[1] = int((q1_lo & 0x0F0F0F0Fu) | (((qh1_lo >> subE) & 0x01010101u) << 4));
+            A.x[3] = int((q1_hi & 0x0F0F0F0Fu) | (((qh1_hi >> subE) & 0x01010101u) << 4));
+            runSub(A, yBase, (c & 1) * 2, d0, m0, d1, m1);
+
+            q5k_extract_sc_mn(s00, s01, s02, subO, dm0.x, dm0.y, d0, m0);
+            q5k_extract_sc_mn(s10, s11, s12, subO, dm1.x, dm1.y, d1, m1);
+            A.x[0] = int(((q0_lo >> 4) & 0x0F0F0F0Fu) | (((qh0_lo >> subO) & 0x01010101u) << 4));
+            A.x[2] = int(((q0_hi >> 4) & 0x0F0F0F0Fu) | (((qh0_hi >> subO) & 0x01010101u) << 4));
+            A.x[1] = int(((q1_lo >> 4) & 0x0F0F0F0Fu) | (((qh1_lo >> subO) & 0x01010101u) << 4));
+            A.x[3] = int(((q1_hi >> 4) & 0x0F0F0F0Fu) | (((qh1_hi >> subO) & 0x01010101u) << 4));
+            runSub(A, yBase, (c & 1) * 2 + 1, d0, m0, d1, m1);
+        }
+    }
+
+    #pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            red[warp][rt][j][lane] = sum[rt][j];
+    __syncthreads();
+
+    if constexpr (Warps >= 4) {
+        if (warp < 4) {
+            const int element = warp;
+            const int outCol = chanBase + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+                    #pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[size_t(r) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4 / Warps; ++j) {
+            const int element = warp + j * Warps;
+            const int outCol = chanBase + Fragment::get_i(element);
+            const int jOff = Fragment::get_j(element);
+            #pragma unroll
+            for (int rt = 0; rt < RowTiles; ++rt) {
+                const int r = rt * 8 + jOff;
+                if (r < rows) {
+                    float tot = red[0][rt][element][lane];
+                    #pragma unroll
+                    for (int w = 1; w < Warps; ++w) tot += red[w][rt][element][lane];
+                    output[size_t(r) * channels + outCol] = mmq_io<OutputType>::from_float(tot);
+                }
+            }
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <typename OutputType>
+static void launch_q5_verify_direct_multi(const void *const *weights, const block_q8_1_mmq *input,
+                                          OutputType *const *outputs, const int *widths, int jobs,
+                                          int blocks256, int rows, int qRowStride, cudaStream_t stream) {
+    Q5DirectMultiSpec<OutputType> spec{};
+    spec.jobs = jobs;
+    spec.w0 = static_cast<const char *>(weights[0]);
+    spec.o0 = outputs[0];
+    spec.c0 = widths[0];
+    spec.t1 = widths[0] / 16;
+    if (jobs >= 2) {
+        spec.w1 = static_cast<const char *>(weights[1]);
+        spec.o1 = outputs[1];
+        spec.c1 = widths[1];
+        spec.t2 = spec.t1 + widths[1] / 16;
+    } else {
+        spec.t2 = spec.t1;
+    }
+    if (jobs >= 3) {
+        spec.w2 = static_cast<const char *>(weights[2]);
+        spec.o2 = outputs[2];
+        spec.c2 = widths[2];
+    }
+    const int gridX = spec.t2 + ((jobs >= 3) ? (widths[2] / 16) : 0);
+    const int rowTiles = (rows + 7) / 8;
+    auto dispatch = [&](auto wTag, auto rtTag) {
+        constexpr int W = decltype(wTag)::value;
+        constexpr int RT = decltype(rtTag)::value;
+        q5_verify_direct_multi<OutputType, W, RT><<<dim3(gridX, 1), dim3(32, 1, W), 0, stream>>>(
+            spec, input, blocks256, rows, qRowStride);
+    };
+    auto dispatchTiles = [&](auto wTag) {
+        if (rowTiles == 1) dispatch(wTag, std::integral_constant<int, 1>{});
+        else if (rowTiles == 2) dispatch(wTag, std::integral_constant<int, 2>{});
+        else if (rowTiles == 3) dispatch(wTag, std::integral_constant<int, 3>{});
+        else dispatch(wTag, std::integral_constant<int, 4>{});
+    };
+    if (blocks256 >= 4) dispatchTiles(std::integral_constant<int, 4>{});
+    else dispatchTiles(std::integral_constant<int, 2>{});
+}
+
 static bool q6_verify_direct_supported(int device) {
     static thread_local int cachedDev = -1;
     static thread_local bool cachedOk = false;
@@ -1155,14 +1951,87 @@ static bool matmul_shared(
     // Bound activation and FP32 output scratch independently of the prefill
     // length. Reuse it on the caller's stream, like the dense Marlin row loop,
     // instead of sending long inputs to the dequantized GEMM fallback.
+    if constexpr (std::is_same_v<InputType, half> && std::is_same_v<OutputType, half>) {
+        bool allCublasHalf = (!MatchQ8Projection && cc >= 1200 && rows >= 512 &&
+            cols >= 128 && (cols % 128) == 0 && !FastllmCudaGraphIsCapturing() &&
+            static_cast<size_t>(output_cols) * cols * sizeof(half) <= kMmqBufferBytes);
+        for (int j = 0; j < jobs && allCublasHalf; ++j) {
+            const bool okQ8 = (types[j] == GGML_TYPE_Q8_0);
+            const bool okQ5 = (types[j] == GGML_TYPE_Q5_K && (cols % 256) == 0);
+            if ((!okQ8 && !okQ5) || (reinterpret_cast<uintptr_t>(weights[j]) & 3u) != 0u)
+                allCublasHalf = false;
+        }
+        if (allCublasHalf) {
+            half *wScratch = nullptr;
+            if (FastllmCudaTryMalloc(reinterpret_cast<void **>(&wScratch),
+                                     static_cast<size_t>(output_cols) * cols * sizeof(half)) ==
+                FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+                cublasHandle_t handle = getFastllmCublasHandle();
+                cudaStream_t prevStream = nullptr;
+                const bool savedStream = (cublasGetStream(handle, &prevStream) == CUBLAS_STATUS_SUCCESS);
+                if (savedStream && prevStream != stream) cublasSetStream(handle, stream);
+                const bool hasHooksCublas = hooks && (hooks->preparing || hooks->prepared || hooks->projected);
+                if (hasHooksCublas && hooks->preparing) hooks->preparing();
+                if (hasHooksCublas && hooks->prepared) hooks->prepared();
+                const float alpha = 1.0f, beta = 0.0f;
+                bool ok = true;
+                for (int j = 0; j < jobs && ok; ++j) {
+                    if (types[j] == GGML_TYPE_Q8_0) {
+                        const size_t totalChunks = static_cast<size_t>(widths[j]) * (cols / 128);
+                        dequant_q8_0_to_half_4blk<<<static_cast<unsigned int>((totalChunks + 7) / 8), 256, 0, stream>>>(
+                            weights[j], wScratch, totalChunks);
+                    } else {
+                        const size_t totalBlocks = static_cast<size_t>(widths[j]) * (cols / 256);
+                        dequant_q5_k_to_half<<<static_cast<unsigned int>((totalBlocks + 7) / 8), 256, 0, stream>>>(
+                            weights[j], wScratch, totalBlocks);
+                    }
+                    if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                     widths[j], rows, cols,
+                                     &alpha, wScratch, CUDA_R_16F, cols,
+                                     input, CUDA_R_16F, cols,
+                                     &beta, outputs[j], CUDA_R_16F, widths[j],
+                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        ok = false;
+                    }
+                    if (ok && hasHooksCublas && hooks->projected) hooks->projected(j);
+                }
+                if (savedStream && prevStream != stream) cublasSetStream(handle, prevStream);
+                FastllmCudaFree(wScratch);
+                if (ok && cudaGetLastError() == cudaSuccess) return true;
+                cudaGetLastError();
+            }
+        }
+    }
     const size_t quantized_guard_count = get_mmq_x_max_host(cc);
     const size_t quantized_row_bytes =
         static_cast<size_t>(padded_cols) / (4 * QK8_1) * sizeof(block_q8_1_mmq);
     // Each scratch buffer is capped separately. Small projections can process
     // more rows per launch; wide projections still split into bounded chunks.
     // The quantizer uses grid.y for rows, whose CUDA limit is 65535.
-    size_t max_rows = std::min({size_t(65535),
-        (kMmqBufferBytes - quantized_guard_count * sizeof(block_q8_1_mmq)) / quantized_row_bytes,
+    const int nsm = ggml_cuda_info().devices[device].nsm;
+    const int mmqYHost = get_mmq_y_host(cc);
+    const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
+    size_t quant_max_rows = std::min(size_t(65535),
+        (kMmqBufferBytes - quantized_guard_count * sizeof(block_q8_1_mmq)) / quantized_row_bytes);
+    if (quant_max_rows == 0) return false;
+    if (quant_max_rows >= 128) quant_max_rows = quant_max_rows / 128 * 128;
+    const int direct_chunk_rows = static_cast<int>(std::min(static_cast<size_t>(rows), quant_max_rows));
+    bool allPrefillDirect = (!MatchQ8Projection && cc >= 1200 && smpbo >= 80 * 1024 && direct_chunk_rows > 64);
+    for (int j = 0; j < jobs && allPrefillDirect; ++j) {
+        if (types[j] != GGML_TYPE_Q8_0 && types[j] != GGML_TYPE_Q4_K &&
+            types[j] != GGML_TYPE_Q5_K && types[j] != GGML_TYPE_Q6_K) {
+            allPrefillDirect = false;
+            break;
+        }
+        const int nty = (widths[j] + mmqYHost - 1) / mmqYHost;
+        const int ntx = (direct_chunk_rows + 127) / 128;
+        const int rem = rows % direct_chunk_rows;
+        const int lastNtx = rem > 0 ? (rem + 127) / 128 : ntx;
+        if (rem > 0 && rem <= 64) allPrefillDirect = false;
+        if (int64_t(nty) * ntx < int64_t(2) * nsm || int64_t(nty) * lastNtx < int64_t(2) * nsm)
+            allPrefillDirect = false;
+    }
+    size_t max_rows = allPrefillDirect ? quant_max_rows : std::min({quant_max_rows,
         kMmqBufferBytes / (static_cast<size_t>(output_cols) * sizeof(float))});
     if (max_rows == 0) return false;
     if (max_rows >= 128) max_rows = max_rows / 128 * 128;
@@ -1182,7 +2051,19 @@ static bool matmul_shared(
             allQ6Direct = false;
         }
     }
-    const int qRowStrideChunk = allQ6Direct ? ((chunk_rows + 7) / 8) * 8 : chunk_rows;
+    bool allQ8Direct = (!MatchQ8Projection && !allQ6Direct && cc >= 800 && chunk_rows == rows &&
+        rows >= 1 && rows <= 32 && cols >= 128 && (cols % 128) == 0 && q8_verify_direct_supported(device));
+    for (int j = 0; j < jobs && allQ8Direct; ++j) {
+        if (types[j] != GGML_TYPE_Q8_0 || widths[j] < 16 || (widths[j] % 16) != 0) allQ8Direct = false;
+    }
+    bool allQ5Direct = (!MatchQ8Projection && !allQ6Direct && !allQ8Direct && cc >= 800 && chunk_rows == rows &&
+        rows >= 1 && rows <= 32 && cols >= 256 && (cols % 256) == 0 && q8_verify_direct_supported(device));
+    for (int j = 0; j < jobs && allQ5Direct; ++j) {
+        if (types[j] != GGML_TYPE_Q5_K || widths[j] < 16 || (widths[j] % 16) != 0 ||
+            (reinterpret_cast<uintptr_t>(weights[j]) & 7u) != 0u) allQ5Direct = false;
+    }
+    if (allQ6Direct || allQ8Direct || allQ5Direct) allPrefillDirect = false;
+    const int qRowStrideChunk = (allQ6Direct || allQ8Direct || allQ5Direct) ? ((chunk_rows + 7) / 8) * 8 : chunk_rows;
     const size_t quantized_payload_count =
         static_cast<size_t>(qRowStrideChunk) * padded_cols / (4 * QK8_1);
     const size_t quantized_count = quantized_payload_count + quantized_guard_count;
@@ -1194,7 +2075,7 @@ static bool matmul_shared(
         FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
         return false;
     }
-    if (!allQ6Direct) {
+    if (!allQ6Direct && !allQ8Direct && !allQ5Direct && !allPrefillDirect) {
         if (FastllmCudaTryMalloc(reinterpret_cast<void **>(&float_output),
                                  output_count * sizeof(float)) !=
             FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
@@ -1218,6 +2099,49 @@ static bool matmul_shared(
             smallQ5[a] == smallQ5[b];
     };
     const bool hasHooks = hooks && (hooks->preparing || hooks->prepared || hooks->projected);
+    if (allQ5Direct && chunk_rows == rows) {
+        const int blocks256 = cols / 256;
+        if (hasHooks && hooks->preparing) hooks->preparing();
+        launch_quantize<MatchQ8Projection>(types[0], input, quantized, rows, cols, padded_cols,
+            stream, false, qRowStrideChunk);
+        if (hasHooks && hooks->prepared) hooks->prepared();
+        if (!hasHooks && jobs >= 1 && jobs <= 3) {
+            launch_q5_verify_direct_multi(weights, quantized, outputs, widths, jobs,
+                blocks256, rows, qRowStrideChunk, stream);
+            FastllmCudaFree(quantized);
+            return true;
+        }
+        for (int j = 0; j < jobs; ++j) {
+            const void *w1[1] = { weights[j] };
+            OutputType *o1[1] = { outputs[j] };
+            const int wd1[1] = { widths[j] };
+            launch_q5_verify_direct_multi(w1, quantized, o1, wd1, 1,
+                blocks256, rows, qRowStrideChunk, stream);
+            if (hasHooks && hooks->projected) hooks->projected(j);
+        }
+        FastllmCudaFree(quantized);
+        return true;
+    }
+    if (allQ8Direct && chunk_rows == rows) {
+        const int blocks128 = cols / 128;
+        if (hasHooks && hooks->preparing) hooks->preparing();
+        launch_quantize<MatchQ8Projection>(types[0], input, quantized, rows, cols, padded_cols,
+            stream, false, qRowStrideChunk);
+        if (hasHooks && hooks->prepared) hooks->prepared();
+        if (!hasHooks && (jobs == 2 || jobs == 3) && blocks128 >= 4) {
+            launch_q8_verify_direct_multi(weights, quantized, outputs, widths, jobs,
+                blocks128, rows, qRowStrideChunk, stream);
+            FastllmCudaFree(quantized);
+            return true;
+        }
+        for (int j = 0; j < jobs; ++j) {
+            launch_q8_verify_direct(static_cast<const char *>(weights[j]), quantized,
+                outputs[j], blocks128, widths[j], rows, qRowStrideChunk, stream);
+            if (hasHooks && hooks->projected) hooks->projected(j);
+        }
+        FastllmCudaFree(quantized);
+        return true;
+    }
     if (allQ6Direct && chunk_rows == rows) {
         const int blocks = cols / 256;
         if (hasHooks && hooks->preparing) hooks->preparing();

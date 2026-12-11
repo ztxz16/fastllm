@@ -3648,7 +3648,10 @@ static __device__ __forceinline__ void mmq_write_back_dp4a(
                 continue;
             }
 
-            dst[j*stride + i] = sum[(j0/nwarps) * (mmq_y/WARP_SIZE) + i0/WARP_SIZE];
+            const float out_val = sum[(j0/nwarps) * (mmq_y/WARP_SIZE) + i0/WARP_SIZE];
+            if constexpr (std::is_same_v<Output, half>) dst[j*stride + i] = __float2half(out_val);
+            else if constexpr (std::is_same_v<Output, __nv_bfloat16>) dst[j*stride + i] = __float2bfloat16(out_val);
+            else dst[j*stride + i] = out_val;
         }
     }
 }
@@ -3686,7 +3689,10 @@ static __device__ __forceinline__ void mmq_write_back_mma(
                     continue;
                 }
 
-                dst[j*stride + i] = sum[(j0/mma_C::J + n)*mma_C::ne + l];
+                const float out_val = sum[(j0/mma_C::J + n)*mma_C::ne + l];
+                if constexpr (std::is_same_v<Output, half>) dst[j*stride + i] = __float2half(out_val);
+                else if constexpr (std::is_same_v<Output, __nv_bfloat16>) dst[j*stride + i] = __float2bfloat16(out_val);
+                else dst[j*stride + i] = out_val;
             }
         }
     }

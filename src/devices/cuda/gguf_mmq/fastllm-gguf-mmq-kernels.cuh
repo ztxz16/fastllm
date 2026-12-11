@@ -9,14 +9,14 @@ namespace fastllm_gguf_mmq {
 // Defined only in the IQ1 instantiation unit; other types discard the call.
 static void ensure_iq1s_grid(cudaStream_t stream);
 
-template <ggml_type type, int mmq_x, int nwarps, bool need_check>
-static __global__ void mul_mat_q_xy(
+template <ggml_type type, int mmq_x, int nwarps, bool need_check, typename OutputType = float>
+static __global__ void __launch_bounds__(nwarps * WARP_SIZE, 1) mul_mat_q_xy(
         const char *__restrict__ x, const char *__restrict__ y,
-        float *__restrict__ output, int ne00, int ne01, int stride01,
+        OutputType *__restrict__ output, int ne00, int ne01, int stride01,
         int ne10, int ne11, int stride11, int ne0) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr bool fixup = false;
-    mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup>(
+    mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, mmq_type_traits, false, OutputType>(
         x, y, output, nullptr, ne00, ne01, stride01, ne10, ne11,
         stride11, ne0, blockIdx.x, blockIdx.y, 0, ne00 / qk);
 }
@@ -48,6 +48,16 @@ static void launch_mul_mat_q_to_output(
             CUDA_CHECK(cudaFuncSetAttribute(
                 mul_mat_q_xy<
                     type, mmq_x, MMQ_NWARPS, true>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+        }
+        if constexpr (mmq_x == 128) {
+            CUDA_CHECK(cudaFuncSetAttribute(
+                mul_mat_q_xy<
+                    type, mmq_x, MMQ_NWARPS, false, OutputType>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+            CUDA_CHECK(cudaFuncSetAttribute(
+                mul_mat_q_xy<
+                    type, mmq_x, MMQ_NWARPS, true, OutputType>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
         }
         shared_limit_raised[device] = true;
@@ -82,6 +92,28 @@ static void launch_mul_mat_q_to_output(
             }
             launch_mmq_output_conversion(args.dst, output,
                 (size_t)args.ne11 * args.ne0, stream);
+            return;
+        }
+    }
+
+    // Large prefill batches (mmq_x == 128) have hundreds to thousands of output
+    // tiles on SM120. Writing OutputType directly avoids the intermediate FP32
+    // output buffer and eliminates the stream-K fixup pass entirely.
+    if constexpr (mmq_x == 128) {
+        if (cc >= 1200 && int64_t(output_tiles.x) * output_tiles.y >= int64_t(2) * nsm) {
+            if (args.ne01 % mmq_y == 0) {
+                mul_mat_q_xy<type, mmq_x, MMQ_NWARPS, false, OutputType><<<
+                    output_tiles, threads, shared_bytes, stream>>>(
+                        args.x, args.y, output, args.ne00, args.ne01,
+                        args.stride01, args.ne10, args.ne11, args.stride11,
+                        args.ne0);
+            } else {
+                mul_mat_q_xy<type, mmq_x, MMQ_NWARPS, true, OutputType><<<
+                    output_tiles, threads, shared_bytes, stream>>>(
+                        args.x, args.y, output, args.ne00, args.ne01,
+                        args.stride01, args.ne10, args.ne11, args.stride11,
+                        args.ne0);
+            }
             return;
         }
     }

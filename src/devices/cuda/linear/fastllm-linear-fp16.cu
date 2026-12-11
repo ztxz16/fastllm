@@ -6182,6 +6182,109 @@ __global__ void SharedSigmoidHalf2ToFloat2Kernel(
     dst[size_t(row) * width2 + col] = make_float2(v.x * s, v.y * s);
 }
 
+template <int Warps, int RowTiles>
+__global__ void __launch_bounds__(Warps * 32, 2)
+FastllmQwen4SharedDownDirectKernel(
+        const half * __restrict__ input,
+        const half * __restrict__ weight,
+        float * __restrict__ output,
+        const float * __restrict__ gateBuf,
+        int rows, int M, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ float red[Warps][RowTiles][4][32];
+    const int ctaOut = blockIdx.x * 16;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.z;
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
+    const int kWord = lane & 3;
+    const uint32_t *w0Base = reinterpret_cast<const uint32_t *>(weight + size_t(ctaOut + row0) * M);
+    const uint32_t *w1Base = reinterpret_cast<const uint32_t *>(weight + size_t(ctaOut + row1) * M);
+
+    float d0[RowTiles], d1[RowTiles], d2[RowTiles], d3[RowTiles];
+#pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt) d0[rt] = d1[rt] = d2[rt] = d3[rt] = 0.f;
+
+    for (int k = warp * 16; k < M; k += Warps * 16) {
+        const int kw = k >> 1;
+        const uint32_t a0 = __ldg(w0Base + kw + kWord);
+        const uint32_t a2 = __ldg(w0Base + kw + 4 + kWord);
+        const uint32_t a1 = __ldg(w1Base + kw + kWord);
+        const uint32_t a3 = __ldg(w1Base + kw + 4 + kWord);
+#pragma unroll
+        for (int rt = 0; rt < RowTiles; ++rt) {
+            const int rIn = rt * 8 + row0;
+            uint32_t b0 = 0u, b1 = 0u;
+            if (rIn < rows) {
+                const uint32_t *inP = reinterpret_cast<const uint32_t *>(input + size_t(rIn) * M + k);
+                b0 = __ldg(inP + kWord);
+                b1 = __ldg(inP + 4 + kWord);
+            }
+            FastllmSharedMmaM16N8K16(d0[rt], d1[rt], d2[rt], d3[rt], a0, a1, a2, a3, b0, b1);
+        }
+    }
+
+#pragma unroll
+    for (int rt = 0; rt < RowTiles; ++rt) {
+        red[warp][rt][0][lane] = d0[rt];
+        red[warp][rt][1][lane] = d1[rt];
+        red[warp][rt][2][lane] = d2[rt];
+        red[warp][rt][3][lane] = d3[rt];
+    }
+    __syncthreads();
+
+    if (warp < 4) {
+        const int el = warp;
+        const int outCol = ctaOut + (lane >> 2) + (el >= 2 ? 8 : 0);
+        const int jOff = (lane & 3) * 2 + (el & 1);
+#pragma unroll
+        for (int rt = 0; rt < RowTiles; ++rt) {
+            const int r = rt * 8 + jOff;
+            if (r < rows) {
+                float tot = red[0][rt][el][lane];
+#pragma unroll
+                for (int w = 1; w < Warps; ++w) tot += red[w][rt][el][lane];
+                const float g = gateBuf[r];
+                output[size_t(r) * K + outCol] = tot * (1.f / (1.f + __expf(-g)));
+            }
+        }
+    }
+#endif
+}
+
+__global__ void FastllmQwen4SharedF32ToF16GateKernel(
+        const float * __restrict__ input,
+        half * __restrict__ outHalf,
+        const half * __restrict__ gateW,
+        float * __restrict__ gateBuf,
+        int M) {
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    float acc = 0.f;
+    for (int k = tid * 4; k < M; k += blockDim.x * 4) {
+        const float4 v = __ldg(reinterpret_cast<const float4 *>(input + size_t(r) * M + k));
+        const half2 h0 = __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
+        const half2 h1 = __halves2half2(__float2half_rn(v.z), __float2half_rn(v.w));
+        *reinterpret_cast<uint2 *>(outHalf + size_t(r) * M + k) =
+            make_uint2(*reinterpret_cast<const uint32_t *>(&h0),
+                       *reinterpret_cast<const uint32_t *>(&h1));
+        const uint2 wv = __ldg(reinterpret_cast<const uint2 *>(gateW + k));
+        const float2 wf0 = __half22float2(*reinterpret_cast<const half2 *>(&wv.x));
+        const float2 wf1 = __half22float2(*reinterpret_cast<const half2 *>(&wv.y));
+        acc += v.x * wf0.x + v.y * wf0.y + v.z * wf1.x + v.w * wf1.y;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    __shared__ float sm[8];
+    if ((tid & 31) == 0) sm[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) sum += sm[w];
+        gateBuf[r] = sum;
+    }
+}
+
 __global__ void SharedSigmoidMulFloat2Kernel(
         float2 * __restrict__ dst, const float * __restrict__ gate, int width2) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -6436,8 +6539,60 @@ bool FastllmCudaQwen4SharedExpert(
                     (float *)gate.cudaData, (int)rows, inputWidth, 2 * intermediate);
             SharedSwigluToHalf<<<dim3((intermediate + 255) / 256, (unsigned)rows), 256, 0, cudaStreamPerThread>>>(
                 (const half *)gateUp.cudaData, (half *)hidden.cudaData, intermediate);
-            FastllmQwen4SharedTCKernel<half, float, 4, false, true>
-                <<<dim3(inputWidth / 16, nTiles8), 128, 0, cudaStreamPerThread>>>(
+            if (rows <= 8) {
+                FastllmQwen4SharedDownDirectKernel<8, 1>
+                    <<<dim3(inputWidth / 16, 1), dim3(32, 1, 8), 0, cudaStreamPerThread>>>(
+                        (const half *)hidden.cudaData, downFp16,
+                        (float *)output.cudaData, (const float *)gate.cudaData,
+                        (int)rows, intermediate, inputWidth);
+            } else {
+                FastllmQwen4SharedDownDirectKernel<8, 2>
+                    <<<dim3(inputWidth / 16, 1), dim3(32, 1, 8), 0, cudaStreamPerThread>>>(
+                        (const half *)hidden.cudaData, downFp16,
+                        (float *)output.cudaData, (const float *)gate.cudaData,
+                        (int)rows, intermediate, inputWidth);
+            }
+            return true;
+        } else if (rows > 16 && rows <= 64 && FastllmCudaRuntimeArch() >= 120 &&
+                   input.cudaData != output.cudaData && (inputWidth % 4) == 0) {
+            // On SM120, rows=17..64 avoids the 2-wave grid.y=2 weight reload in SharedTC16Kernel
+            // via fused FP32->FP16+gate and FP32-accumulate cuBLAS Tensor Core GEMMs.
+            const int nRows = static_cast<int>(rows);
+            FastllmQwen4SharedF32ToF16GateKernel<<<dim3(1, (unsigned)nRows), 256, 0, cudaStreamPerThread>>>(
+                (const float *)input.cudaData, (half *)output.cudaData,
+                (const half *)gateWeight.cudaData, (float *)gate.cudaData, inputWidth);
+            auto handle = getFastllmCublasHandle();
+            const float alphaF = 1.0f, betaF = 0.0f;
+            if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                             2 * intermediate, nRows, inputWidth, &alphaF,
+                             gateUpFp16, CUDA_R_16F, inputWidth,
+                             output.cudaData, CUDA_R_16F, inputWidth,
+                             &betaF, gateUp.cudaData, CUDA_R_16F, 2 * intermediate,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+                SharedSwigluToHalf<<<dim3((intermediate + 255) / 256, (unsigned)nRows), 256, 0, cudaStreamPerThread>>>(
+                    (const half *)gateUp.cudaData, (half *)hidden.cudaData, intermediate);
+                if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                 inputWidth, nRows, intermediate, &alphaF,
+                                 downFp16, CUDA_R_16F, intermediate,
+                                 hidden.cudaData, CUDA_R_16F, intermediate,
+                                 &betaF, output.cudaData, CUDA_R_32F, inputWidth,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+                    const int width2 = inputWidth / 2;
+                    SharedSigmoidMulFloat2Kernel<<<dim3((width2 + 255) / 256, (unsigned)nRows), 256, 0, cudaStreamPerThread>>>(
+                        (float2 *)output.cudaData, (const float *)gate.cudaData, width2);
+                    return cudaGetLastError() == cudaSuccess;
+                }
+            }
+            const unsigned nTiles = (unsigned)((rows + 15) / 16);
+            FastllmQwen4SharedTC16Kernel<float, half, 8, true, false>
+                <<<dim3((2 * intermediate) / 16 + 1, nTiles), 256, 0, cudaStreamPerThread>>>(
+                    (const float *)input.cudaData, gateUpFp16,
+                    (half *)gateUp.cudaData, (const half *)gateWeight.cudaData,
+                    (float *)gate.cudaData, (int)rows, inputWidth, 2 * intermediate);
+            SharedSwigluToHalf<<<dim3((intermediate + 255) / 256, (unsigned)rows), 256, 0, cudaStreamPerThread>>>(
+                (const half *)gateUp.cudaData, (half *)hidden.cudaData, intermediate);
+            FastllmQwen4SharedTC16Kernel<half, float, 4, false, true>
+                <<<dim3(inputWidth / 16, nTiles), 128, 0, cudaStreamPerThread>>>(
                     (const half *)hidden.cudaData, downFp16,
                     (float *)output.cudaData, nullptr, (float *)gate.cudaData,
                     (int)rows, intermediate, inputWidth);
