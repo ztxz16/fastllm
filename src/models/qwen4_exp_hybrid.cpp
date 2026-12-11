@@ -122,7 +122,8 @@ namespace fastllm {
             Qwen4StartsWith(mlp, "mtp.");
         const bool hostMoe = threadTpRank >= 0 && threadTpOwner->hybrid.hostMoeLayers[deviceLayer] &&
             !residentTpDraft;
-        const bool runRoutedExperts = !hostMoe || threadTpRank == 0;
+        const bool ep2Hybrid = hostMoe && hybridEpWorld > 1;
+        const bool runRoutedExperts = !hostMoe || threadTpRank == 0 || ep2Hybrid;
         const std::string moeDevice = SelectSpecialWeightDevice(
             mlp + "experts.0.gateup_proj.weight", deviceLayer);
 #ifdef USE_NUMAS
@@ -157,7 +158,7 @@ namespace fastllm {
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
         const bool sharedHostMoe = IsSharedHostMoeDevice(moeDevice);
         const bool hostPrefill =
-            hostMoe && sharedHostMoe && batch * sequence >= kNumasMoeGpuPrefillMinRows;
+            hostMoe && !ep2Hybrid && sharedHostMoe && batch * sequence >= kNumasMoeGpuPrefillMinRows;
         const std::vector<int> prefillDevices =
             prefill ? std::vector<int>{FastllmCudaGetDevice()} : std::vector<int>{};
         NumasMoeCudaAssistScope assistScope(
@@ -259,7 +260,7 @@ namespace fastllm {
             }
         }
 #endif
-        if (hostMoe && threadTpOwner->hybrid.expertParallel &&
+        if (hostMoe && !ep2Hybrid && threadTpOwner->hybrid.expertParallel &&
             batch * sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH && MoeCudaCacheRequested()) {
             selectExperts();
             if (runExpertParallel([&](Data &target) {
@@ -371,6 +372,11 @@ namespace fastllm {
         if (outputDevice.find("cuda") == 0) {
             hybridMoe = fastllm::RunHybridMoe(flattened, expertIndex, expertScore, output,
                                               moeWeights.data(), moeWeights.size(), deviceLayer);
+            if (!hybridMoe && ep2Hybrid) {
+                hybridMoe = RunCachedMoeRows(flattened, expertIndex, expertScore, output,
+                                             moeWeights.data(), moeWeights.size());
+                AssertInFastLLM(hybridMoe, "Qwen4 hybrid rank could not execute its local expert cache.");
+            }
         }
 #endif
         const bool useMoeCudaCache =
@@ -448,7 +454,7 @@ namespace fastllm {
     }
 
     std::vector<std::string> Qwen4ExpModel::HybridNVFP4Placements() const {
-        if (threadTpState || threadTpRank >= 0 || dflash || Qwen4MtpDraftsPerStep() != 0 ||
+        if (threadTpState || threadTpRank >= 0 || Qwen4MtpDraftsPerStep() != 0 ||
             deviceMap.size() != 1 || !Qwen4CudaOnlyDeviceMap(deviceMap)) return {};
         std::vector<std::string> placements;
         placements.reserve(block_cnt);
@@ -523,6 +529,115 @@ namespace fastllm {
             CancelMoeExchangeLoad(*moeExchangeLoad);
             moeExchangeLoad.reset();
         }
+#endif
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (MoeCudaCacheRequested() && !diskCache && threadTpState && threadTpState->hybrid.hostMoe &&
+            !threadTpState->attentionDp2 && threadTpState->devices.size() >= 2 &&
+            num_experts > 0 && (num_experts % int(threadTpState->devices.size())) == 0) {
+            const int world = int(threadTpState->devices.size());
+            bool allNvfp4 = int(weights.size()) >= block_cnt;
+            for (int layer = 0; layer < block_cnt && allNvfp4; ++layer) {
+                if (!threadTpState->hybrid.hostMoeLayers[layer]) { allNvfp4 = false; break; }
+                const auto &w = weights[layer];
+                if (int(w.size()) != 2 + 2 * num_experts || !w[2] || !w[3] ||
+                    (w[2]->dataType != DataType::NVFP4_BLOCK_16_E4M3 &&
+                     w[2]->dataType != DataType::NVFP4_BLOCK_16_E4M3_PACKED)) {
+                    allNvfp4 = false;
+                }
+            }
+            if (allNvfp4) {
+                const int localExperts = num_experts / world;
+                threadTpState->hybrid.hybridEpWeights.assign(
+                    world, std::vector<std::vector<Data *>>(block_cnt, std::vector<Data *>(2 + 2 * localExperts, nullptr)));
+                for (int r = 0; r < world; ++r) {
+                    for (int layer = 0; layer < block_cnt; ++layer) {
+                        auto &dst = threadTpState->hybrid.hybridEpWeights[r][layer];
+                        dst[0] = weights[layer][0];
+                        dst[1] = weights[layer][1];
+                        for (int le = 0; le < localExperts; ++le) {
+                            const int ge = le * world + r;
+                            dst[2 + 2 * le] = weights[layer][2 + 2 * ge];
+                            dst[3 + 2 * le] = weights[layer][3 + 2 * ge];
+                        }
+                    }
+                }
+                if (!kvMemConfig.enabled && num_experts_per_tok > 0 &&
+                    num_experts_per_tok <= MoeDecodeScheduler::maxExperts && hcCount == 4 &&
+                    indexerCompressRatio == 4 && indexerHeadDim == 128 &&
+                    Qwen4MtpDraftsPerStep() == 0 && GetMoeCudaCacheBytes() > 0) {
+                    std::vector<std::string> epPlacements;
+                    epPlacements.reserve(block_cnt);
+                    for (int layer = 0; layer < block_cnt; ++layer)
+                        epPlacements.push_back(SelectMoeDeviceForLayer(layer));
+                    bool allExchange = true;
+                    int preparedRanks = 0;
+                    for (int r = 0; r < world; ++r) {
+                        auto mask = HostNVFP4Graph::PrepareExchange(
+                            threadTpState->hybrid.hybridEpWeights[r], epPlacements,
+                            threadTpState->devices[r], num_experts_per_tok, nullptr);
+                        if (mask.empty()) {
+                            allExchange = false;
+                            break;
+                        }
+                        ++preparedRanks;
+                    }
+                    if (allExchange) {
+                        threadTpState->hybrid.hybridEp = true;
+                        threadTpState->hybrid.expertParallel.reset();
+                        std::fprintf(stderr,
+                            "[Fastllm] Qwen4 TP-Hybrid EP%d Exchange ready: %d ranks x %d disjoint experts/layer (%d/rank), exclusive GPU/NUMA exchange.\n",
+                            world, world, localExperts, localExperts * block_cnt);
+                        WarmupNumaMoeWeights();
+                        return;
+                    }
+                    for (int r = 0; r < preparedRanks; ++r)
+                        ReleaseMoeCudaCache(threadTpState->hybrid.hybridEpWeights[r]);
+                }
+                bool allPrepared = true;
+                for (int r = 0; r < world && allPrepared; ++r) {
+                    HybridMoeCachePlan rankCache(HybridMoeMath::Qwen38FlashNext);
+                    const int dev = threadTpState->devices[r];
+                    for (int layer = 0; layer < block_cnt; ++layer) {
+                        rankCache.Add(threadTpState->hybrid.hybridEpWeights[r][layer],
+                                      SelectMoeDeviceForLayer(layer), dev);
+                    }
+                    std::function<void()> registerRankNuma = [&, r] {
+#ifdef USE_NUMAS
+                        std::vector<std::pair<Data *, std::string>> pending;
+                        pending.reserve(size_t(block_cnt) * size_t(localExperts) * 2);
+                        bool anyCpu = false;
+                        for (int layer = 0; layer < block_cnt; ++layer) {
+                            const std::string mdev = SelectMoeDeviceForLayer(layer);
+                            if (mdev == "cpu") anyCpu = true;
+                            const auto &tbl = threadTpState->hybrid.hybridEpWeights[r][layer];
+                            for (size_t i = 2; i < tbl.size(); ++i) {
+                                if (tbl[i] && !IsNumasLinearWeightRegistered(tbl[i])) {
+                                    pending.push_back({tbl[i], (i % 2) ? "linear" : "linearSwiglu"});
+                                }
+                            }
+                        }
+                        if (!pending.empty()) {
+                            RegisterHostMoeWeightBatch(pending, anyCpu);
+                        }
+#endif
+                    };
+                    allPrepared &= rankCache.Prepare(registerRankNuma);
+                }
+                if (allPrepared) {
+                    WarmupNumaMoeWeights();
+                    threadTpState->hybrid.hybridEp = true;
+                    threadTpState->hybrid.expertParallel.reset();
+                    std::fprintf(stderr,
+                        "[Fastllm] Qwen4 TP-Hybrid EP%d ready: %d ranks x %d disjoint experts/layer (%d/rank), independent GPU caches.\n",
+                        world, world, localExperts, localExperts * block_cnt);
+                    return;
+                }
+                for (int r = 0; r < world; ++r)
+                    ReleaseMoeCudaCache(threadTpState->hybrid.hybridEpWeights[r]);
+                threadTpState->hybrid.hybridEpWeights.clear();
+            }
+        }
+
 #endif
         if (MoeCudaCacheRequested() && !diskCache) {
             HybridMoeCachePlan cache(HybridMoeMath::Qwen38FlashNext);

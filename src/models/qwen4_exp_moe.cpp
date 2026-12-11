@@ -53,13 +53,23 @@ namespace fastllm {
         }
     }
     void Qwen4ExpModel::SelectMoEExperts(Data &routerLogits, Data &expertIndex, Data &expertScore) {
+        bool selected = false;
 #ifdef USE_CUDA
         if (qwen4::TrySelectExperts(routerLogits, num_experts_per_tok, norm_topk_prob,
-                                    routed_scaling_factor, expertIndex, expertScore)) return;
+                                    routed_scaling_factor, expertIndex, expertScore)) selected = true;
 #endif
-        Softmax(routerLogits, routerLogits, -1);
-        SelectExpert(routerLogits, expertIndex, expertScore, this->num_experts_per_tok,
-                     this->norm_topk_prob, this->routed_scaling_factor, nullptr);
+        if (!selected) {
+            Softmax(routerLogits, routerLogits, -1);
+            SelectExpert(routerLogits, expertIndex, expertScore, this->num_experts_per_tok,
+                         this->norm_topk_prob, this->routed_scaling_factor, nullptr);
+        }
+#ifdef USE_CUDA
+        if (hybridEpWorld > 1 && expertIndex.dataDevice == DataDevice::CUDA && expertIndex.cudaData) {
+            FastllmCudaFilterExpertParallelRoutes(
+                reinterpret_cast<int32_t *>(expertIndex.cudaData),
+                (int)expertIndex.Count(0), hybridEpRank, hybridEpWorld);
+        }
+#endif
     }
     void Qwen4ExpModel::RunSharedExpert(const std::string &mlp, Data &flattened, Data &sharedGateUp,
                                         Data &sharedHidden, Data &sharedGate, Data &sharedResult,
@@ -109,7 +119,7 @@ namespace fastllm {
         flattened.Resize(input.dims);
         flattened.Reshape({input.dims[0] * input.dims[1], input.dims.back()});
         const bool hostMoe = threadTpRank >= 0 && threadTpOwner->hybrid.hostMoeLayers[layer];
-        if (!hostMoe || threadTpRank == 0) {
+        if (!hostMoe || threadTpRank == 0 || hybridEpWorld > 1) {
             Data routerLogits;
             Linear(flattened, this->weight[mlp + "gate.weight"], Data(), routerLogits);
             ToDataType(routerLogits, DataType::FLOAT32);

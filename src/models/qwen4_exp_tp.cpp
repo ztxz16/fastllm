@@ -602,8 +602,17 @@ namespace fastllm {
             model->preparedWeights.store(true, std::memory_order_release); // Parent already applied norm offsets.
             model->weights.assign(block_cnt, std::vector<Data *>(2 + 2 * num_experts, nullptr));
             model->biass = model->weights;
+            if (tp.hybrid.hybridEp) {
+                model->hybridEpRank = rank;
+                model->hybridEpWorld = count;
+            }
             for (int layer = 0; layer < block_cnt; ++layer) {
                 if (tp.hybrid.hostMoeLayers[layer]) {
+                    if (tp.hybrid.hybridEp) {
+                        model->weights[layer] = tp.hybrid.hybridEpWeights[rank][layer];
+                        model->biass[layer].assign(model->weights[layer].size(), nullptr);
+                        continue;
+                    }
                     // The parent outlives its ranks and owns NUMA registration.
                     // EP shares the unsplit tables; its NUMA subset runs once.
                     model->weights[layer] = weights[layer];

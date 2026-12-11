@@ -211,6 +211,8 @@ namespace fastllm {
         std::unique_ptr<ThreadTpState> threadTpState;
         ThreadTpState *threadTpOwner = nullptr;
         int threadTpRank = -1;
+        int hybridEpRank = -1;
+        int hybridEpWorld = 0;
         ThreadTpState *attentionDpExpertGroup = nullptr;
         int attentionDpRank = -1;
         bool PrefixCacheEnabled() const;

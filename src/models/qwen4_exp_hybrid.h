@@ -6,7 +6,9 @@
 namespace fastllm {
     struct Qwen4ExpModel::HybridTpState {
         bool hostMoe = false;
+        bool hybridEp = false;
         std::vector<bool> hostMoeLayers;
+        std::vector<std::vector<std::vector<Data *>>> hybridEpWeights;
         std::vector<std::vector<int>> workerCpus;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         std::shared_ptr<FastllmCudaMoeExpertParallel> expertParallel;

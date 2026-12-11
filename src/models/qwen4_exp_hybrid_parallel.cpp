@@ -114,7 +114,7 @@ namespace fastllm {
         // device ranges. Draft proposals and small prefill chunks are not
         // verifier steps and must not start an independent admission cycle.
         if (!mtpIteration && model.executionMode == ExecutionMode::Hybrid &&
-            model.threadTpRank < 0 && (inputIds.dims[1] == 1 || verifierPolicy) &&
+            (model.threadTpRank < 0 || model.hybridEpWorld > 1) && (inputIds.dims[1] == 1 || verifierPolicy) &&
             Qwen4CudaOnlyDeviceMap(model.deviceMap) && !model.weights.empty()) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (model.hybridOwnedPp) {

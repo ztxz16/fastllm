@@ -6,8 +6,11 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     const bool dpVerify = attentionDpRank >= 0 && dflash && drafts.empty() && !frames.empty() &&
         std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; });
     if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState || (attentionDpRank >= 0 && !dpVerify) ||
-        (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu) ||
+        (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu && !(executionMode == ExecutionMode::Hybrid && hybridEpWorld > 1)) ||
         kvMemConfig.enabled || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
+    const bool exchangeGraph = !weights.empty() && weights[0].size() > 2 && IsMoeExchangeWeight(weights[0][2]);
+    const bool fullHybridGraph = executionMode == ExecutionMode::Hybrid &&
+        ((threadTpRank >= 0 && hybridEpWorld > 1) || exchangeGraph);
     if (executionMode == ExecutionMode::Hybrid) {
 #ifdef USE_ROCM
         // Batched hybrid graphs require the CUDA native expert child graph.
@@ -15,6 +18,15 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
 #else
         const char *hybridGraph = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
         if (hybridGraph && std::strcmp(hybridGraph, "1") != 0) return false;
+        if (drafts.empty() && !fullHybridGraph) {
+            int totalRows = 0;
+            for (const Data *part : hidden) {
+                if (part && part->dims.size() >= 2) totalRows += part->dims[1];
+            }
+            // Ordinary hybrid verification uses the eager grouped experts for wide batches.
+            if (totalRows >= 8 && !weights.empty() && weights[0].size() > 2 && weights[0][2] &&
+                weights[0][2]->dataType == DataType::NVFP4_BLOCK_16_E4M3) return false;
+        }
 #endif
     }
     const bool draft = !drafts.empty();
@@ -42,7 +54,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         // Batched QSA emits all causally visible positions while they fit in the
         // index budget, including each row of a speculative verifier.
         if (previous < indexerBudget) {
-            if (executionMode != ExecutionMode::Gpu ||
+            if ((executionMode != ExecutionMode::Gpu && !fullHybridGraph) ||
                 !qwen4::CanBatchQsa(part, dataType, indexerKvHeads, head_dim)) return false;
             if (!indirectVerify && (draft ||
                 (frames[i]->work->verificationCapture ? !hasDFlash : part.dims[1] != 1))) return false;
@@ -199,7 +211,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             count, head_dim, int64_t(indexerBudget) + indexerCompressRatio - 1);
         bool pagedDecode = !draft && !capture && !indirectVerify && a.rows == 1 && !indexedDecode &&
             (hasShortContext || graph.decodeMeta.Count(0) == pagedWords) &&
-            executionMode == ExecutionMode::Gpu &&
+            (executionMode == ExecutionMode::Gpu || fullHybridGraph) &&
             FastllmCudaFlashInferSupported();
         graph.verification.runtimeCheckpoint = capture ? capture->runtimeCheckpoint : nullptr;
         if (shareRecords && graph.verification.runtimeCheckpoint) {

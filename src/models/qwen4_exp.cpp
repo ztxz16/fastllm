@@ -2000,6 +2000,7 @@ namespace fastllm {
             this->decodeCudaGraphStates.clear();
             this->requestStates.clear();
         }
+        ClearServingBatchGraphs();
         servingCache.reset();
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         auto releaseResidentFp8 = [](std::vector<Data *> &layer) {
@@ -2011,7 +2012,7 @@ namespace fastllm {
         for (auto &layer : weights) releaseResidentFp8(layer);
         releaseResidentFp8(mtpMoeWeights);
 #endif
-        if (threadTpRank < 0 || !threadTpOwner->hybrid.hostMoe) {
+        if (threadTpRank < 0 || !threadTpOwner->hybrid.hostMoe || hybridEpWorld > 1) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             DiscardMoeExchange(weights);
 #endif

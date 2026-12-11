@@ -289,7 +289,7 @@ struct Qwen4ExpModel::BatchGraph {
             m.RunSharedExpert(plan.mlpPrefix, x, gate, mid, scale, projected);
             ToDataType(projected, layer.moe.result.sharedOutput, FLOAT32);
         };
-        recorder.RunPrefix(shared, sharedBody, true, nullptr, minWarmups);
+        recorder.RunPrefix(shared, sharedBody, true, tpModel, minWarmups);
         Data x; x.FakeFrom(layer.input, 0); x.Resize({layer.input.dims[1], m.embed_dim});
         AssertInFastLLM(eager.Run(x, layer.moe.index, layer.moe.score, layer.output,
             plan.weights->data(), plan.weights->size(), plan.deviceLayer), "Qwen batch graph expert warmup failed");

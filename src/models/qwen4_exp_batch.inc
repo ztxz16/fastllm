@@ -291,7 +291,7 @@ void Qwen4ExpModel::SampleIndependentTpBatch(BatchGraph &graph,
 // The parent owns scheduler order and each rank owns its recurrent and KV state.
 // Both ranks must use the same row ordering for reductions and vocabulary gather.
 bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &requests) {
-    if (!threadTpState || requests.empty() || threadTpState->hybrid.hostMoe ||
+    if (!threadTpState || requests.empty() ||
         !GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || kvMemConfig.enabled ||
         dataType != FLOAT16) return false;
     if (!threadTpState->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
@@ -359,7 +359,9 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
 #else
     // Hybrid scalar decode already owns its cache/NUMA graph lifecycle.
     // Resident decode previously missed that entry; share the batch backend.
-    if (executionMode != ExecutionMode::Gpu || !GetFastllmEnv().cudaGraph ||
+    const bool tpHybridSingleGraph = executionMode == ExecutionMode::Hybrid &&
+        threadTpState && threadTpState->hybrid.hybridEp;
+    if ((executionMode != ExecutionMode::Gpu && !tpHybridSingleGraph) || !GetFastllmEnv().cudaGraph ||
         threadTpRank >= 0 || kvMemConfig.enabled ||
         state.UsesMediaPositions() || GetKVCacheInCPU() ||
         !Qwen4CudaOnlyDeviceMap(deviceMap) || inputIds.dims != std::vector<int>({1, 1}) ||
@@ -637,7 +639,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     const bool stagedTpVerify = !independentDecode && threadTpRank >= 0 && attentionDpRank < 0 &&
         threadTpOwner && threadTpOwner->hasDFlash && !decodeEmbedding.weight;
     int uniformVerifyRows = (!frames.empty() ? frames.front()->work->inputIds.dims[1] : 0);
-    bool useIndirectVerifyGraph = executionMode == ExecutionMode::Gpu &&
+    const bool tpHybridRankGraph = executionMode == ExecutionMode::Hybrid &&
+        threadTpRank >= 0 && hybridEpWorld > 1;
+    bool useIndirectVerifyGraph = (executionMode == ExecutionMode::Gpu || tpHybridRankGraph) &&
         !GetKVCacheInCPU() && !kvMemConfig.enabled && dataType == FLOAT16 &&
         linearConvKernel == 4 && head_k_dim == 128 && head_v_dim == 128 &&
         !frames.empty() && frames.size() <= 65535 &&
@@ -1108,7 +1112,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     }
     // DP ranks capture the same EP collective sequence inside their local target graphs.
 #ifdef USE_CUDA
-    const bool flatWholeGraph = graph && (decodeEmbedding.weight || dpWave || stagedVerifyGraph);
+    const bool flatWholeGraph = graph && executionMode != ExecutionMode::Hybrid && (decodeEmbedding.weight || dpWave || stagedVerifyGraph);
 #endif
     auto runLayerRange = [&](int rangeBegin, int rangeEnd, bool runHead) {
     for (int layer = rangeBegin; layer < rangeEnd; ++layer) {
@@ -1332,6 +1336,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #ifdef USE_CUDA
         if (graph) {
             if (attentionDpRank < 0) graph->Join(*scratch);
+            if (threadTpRank >= 0 && attentionDpRank < 0 && !flatWholeGraph) ThreadTpAllReduce(mlpOutput);
             if (layer + 1 == pleLayer || (layer + 1 == endLayer && endLayer < block_cnt)) {
                 HyperCombine(next, mlpOutput, mlpInjection, scratch->residual);
                 return;
@@ -1517,7 +1522,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     }
 #endif
 #ifdef USE_CUDA
-    if (threadTpOwner && threadTpOwner->vocabSize > 0 && graph && !frames.empty() &&
+    if (threadTpOwner && threadTpOwner->vocabSize > 0 && !frames.empty() &&
         frames.front()->work->verificationCapture &&
         logits.dataDevice == CUDA && logits.dataType == FLOAT32 && !logits.multiDeviceData &&
         logits.cudaData != nullptr && !logits.dims.empty() && logits.dims.back() > 0 &&
@@ -1549,7 +1554,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         const int width = range.second - range.first;
         const int capacity = FastllmCudaLogitsTopKCapacity;
         const int device = tp.devices[threadTpRank];
-        bool canSparse = allVerifying && !nativeSampled && width >= capacity &&
+        bool canSparse = graph != nullptr && allVerifying && !nativeSampled && width >= capacity &&
             logits.dims.back() == width && logits.Count(0) == uint64_t(rows) * width;
         std::vector<FastllmCudaTopKRow> topkInputs;
         if (canSparse) topkInputs.reserve(rows);
@@ -1570,11 +1575,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
         const size_t scratchBytes = canSparse ? FastllmCudaLogitsTopKWorkspaceBytes(rows, width) : 0;
         const size_t candCount = size_t(rows) * capacity;
-        auto &sampling = graph->Sampling();
-        canSparse = canSparse && scratchBytes > 0 && (scratchBytes + 3) / 4 <= INT_MAX &&
+        auto *sampling = graph ? &graph->Sampling() : nullptr;
+        canSparse = canSparse && sampling != nullptr && scratchBytes > 0 && (scratchBytes + 3) / 4 <= INT_MAX &&
             candCount <= INT_MAX / 2 &&
-            Qwen4PrepareDecodeGraphWorkspace(sampling.scratch, INT32, {int((scratchBytes + 3) / 4)}, device) &&
-            Qwen4PrepareDecodeGraphWorkspace(sampling.candidates, INT32, {int(candCount * 2)}, device);
+            Qwen4PrepareDecodeGraphWorkspace(sampling->scratch, INT32, {int((scratchBytes + 3) / 4)}, device) &&
+            Qwen4PrepareDecodeGraphWorkspace(sampling->candidates, INT32, {int(candCount * 2)}, device);
 
         bool sparseDone = false;
         const bool doSparse = ThreadTpAllTrue(canSparse);
@@ -1616,9 +1621,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     if (f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
                     if (f.samplingSubmitted) { f.samplingSubmitted(); f.samplingSubmitted = {}; }
                 }
-                auto *selected = static_cast<FastllmCudaTopKCandidate *>(sampling.candidates.cudaData);
+                auto *selected = static_cast<FastllmCudaTopKCandidate *>(sampling->candidates.cudaData);
                 bool okTopK = FastllmCudaLogitsTopK(topkInputs.data(), rows, width, selected,
-                    sampling.scratch.cudaData, scratchBytes);
+                    sampling->scratch.cudaData, scratchBytes);
                 std::vector<FastllmCudaTopKCandidate> fallbackHost;
                 if (okTopK) {
                     struct PinnedTopKHost {
@@ -1853,7 +1858,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     }
 #endif
 #ifdef USE_CUDA
-    if (!threadTpOwner && graph && frames.size() > 1 &&
+    if (!threadTpOwner && frames.size() > 1 &&
         logits.dataDevice == CUDA && logits.dataType == FLOAT32 && !logits.multiDeviceData &&
         logits.cudaData != nullptr && !logits.dims.empty() && logits.dims.back() > 0 &&
         !Qwen4TensorDumpDirectory()) {
