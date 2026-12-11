@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 总开关 | `--enable-cpu-weight-offload` | 默认关闭。省略全部卸载选项时沿用原加载方式 |
 | 普通卸载 | `--cpu-offload-gb G`、可选的 `--cpu-offload-params` | 每张 GPU 的预算为 G GiB。按名称筛选时，只考虑匹配的参数 |
-| 分组卸载 | `--offload-group-size N`、`--offload-num-in-group M` | 按 vLLM 的规则选层。N 默认 0，M 默认 1 |
+| 分组卸载 | `--offload-group-size N`、`--offload-num-in-group M`、可选的 `--offload-prefetch-step S` | N、M 决定选层，默认分别为 0、1。启用分组后默认预取，S 默认为 1，按实际卸载层计步。[预取步长与示例](IMPLEMENTATION_CHECKLIST.md#group-prefetch) |
 | 专家分页 | `--enable-paged-experts`、可选的 `--paged-experts-enable-disk` | 单卡 MoE 的路由专家分页；磁盘开关依赖分页开关 |
 
 - **缺少总开关**：显式传入任何卸载选项都应报错，包括手写 `--cpu-offload-gb 0`。解析器自动给出的默认值不算显式传参。
