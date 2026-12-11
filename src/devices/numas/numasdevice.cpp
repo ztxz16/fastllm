@@ -9116,7 +9116,7 @@ namespace fastllm {
         const int32_t *gpuIndices, const float *scores, int topk, int layer,
         const std::function<void()> &submitGpu) {
         NumasMoeDecodeExpertsBatchImpl(input, output, rows, weights, weightsBatch,
-            indices, gpuIndices, scores, topk, layer, &submitGpu);
+            indices, gpuIndices, scores, topk, layer, submitGpu ? &submitGpu : nullptr);
     }
 
     void NumasMoeDecodeExpertsBatchWithOverlap(const float *input, float *output, int rows,
@@ -9124,7 +9124,7 @@ namespace fastllm {
         const int32_t *gpuIndices, const float *scores, int topk, int layer,
         const std::function<void()> &submitGpu, double *cpuElapsedUs) {
         NumasMoeDecodeExpertsBatchImpl(input, output, rows, weights, weightsBatch,
-            indices, gpuIndices, scores, topk, layer, &submitGpu, cpuElapsedUs);
+            indices, gpuIndices, scores, topk, layer, submitGpu ? &submitGpu : nullptr, cpuElapsedUs);
     }
 
     // Group scored packed-weight routes without changing the single-row
