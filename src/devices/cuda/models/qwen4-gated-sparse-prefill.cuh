@@ -1,13 +1,66 @@
 namespace qwen4_prefill {
 constexpr int Dim = 256, Warps = 16;
 
-__device__ __forceinline__ void Mma(float *c, const unsigned *a, const unsigned *b) {
+template <typename T>
+struct PrefillElem;
+
+template <>
+struct PrefillElem<half> {
+    using Vec2 = half2;
+    static __device__ __forceinline__ half FromFloat(float x) { return __float2half_rn(x); }
+    static __device__ __forceinline__ float ToFloat(half x) { return __half2float(x); }
+    static __device__ __forceinline__ half2 Floats2Vec2(float a, float b) { return __floats2half2_rn(a, b); }
+    static __device__ __forceinline__ half2 MakeVec2(half a, half b) { return __halves2half2(a, b); }
+    static __device__ __forceinline__ half Lo(half2 v) { return __low2half(v); }
+    static __device__ __forceinline__ half Hi(half2 v) { return __high2half(v); }
+    static __device__ __forceinline__ void Mma(float *c, const unsigned *a, const unsigned *b) {
 #if __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 #endif
+    }
+    static __device__ __forceinline__ void MmaFull(float d[4], const unsigned a[4], unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+    }
+};
+
+template <>
+struct PrefillElem<__nv_bfloat16> {
+    using Vec2 = __nv_bfloat162;
+    static __device__ __forceinline__ __nv_bfloat16 FromFloat(float x) { return __float2bfloat16_rn(x); }
+    static __device__ __forceinline__ float ToFloat(__nv_bfloat16 x) { return __bfloat162float(x); }
+    static __device__ __forceinline__ __nv_bfloat162 Floats2Vec2(float a, float b) { return __floats2bfloat162_rn(a, b); }
+    static __device__ __forceinline__ __nv_bfloat162 MakeVec2(__nv_bfloat16 a, __nv_bfloat16 b) { return __halves2bfloat162(a, b); }
+    static __device__ __forceinline__ __nv_bfloat16 Lo(__nv_bfloat162 v) { return __low2bfloat16(v); }
+    static __device__ __forceinline__ __nv_bfloat16 Hi(__nv_bfloat162 v) { return __high2bfloat16(v); }
+    static __device__ __forceinline__ void Mma(float *c, const unsigned *a, const unsigned *b) {
+#if __CUDA_ARCH__ >= 800
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+    }
+    static __device__ __forceinline__ void MmaFull(float d[4], const unsigned a[4], unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+    }
+};
+
+template <typename T = half>
+__device__ __forceinline__ void Mma(float *c, const unsigned *a, const unsigned *b) {
+    PrefillElem<T>::Mma(c, a, b);
 }
 
 __device__ __forceinline__ void LdMatrixX4(unsigned *a, const void *smemPtr) {
@@ -49,16 +102,16 @@ __device__ __forceinline__ unsigned LoadKvPair(const Qwen4CacheAddress &address,
             static_cast<const uint8_t *>(base) + elemOffset);
         return Qwen4Fp8Pair(packed);
     } else {
-        return *reinterpret_cast<const unsigned *>(static_cast<const half *>(base) + elemOffset);
+        return *reinterpret_cast<const unsigned *>(static_cast<const uint16_t *>(base) + elemOffset);
     }
 }
 
 // One CTA owns one query row and one KV head. Supports both FP16 and FP8 KV,
 // fused gate or raw [heads, rows, Dim] output, and optional skip of groups
 // already handled by UnionPage4Sm80 (planCounts[row >> 3] >= 0).
-template <bool FP8 = false, bool FusedGate = true, bool QuantFp8 = false>
-__global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, const void *key, const void *value,
-        const int *indices, const half *gate, half *output, int rows, int heads, int groups,
+template <bool FP8 = false, bool FusedGate = true, bool QuantFp8 = false, typename T = half>
+__global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const T *query, const void *key, const void *value,
+        const int *indices, const T *gate, T *output, int rows, int heads, int groups,
         int length, int width, uint64_t keyStride, uint64_t valueStride,
         float scale, Qwen4CacheAddress address, const int32_t *planCounts = nullptr,
         int gateHeadStride = Dim, int gateHeadOffset = 0,
@@ -75,7 +128,9 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
     extern __shared__ __align__(16) char storage[];
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, group = lane / 4, pair = (lane % 4) * 2;
     const int pitch = (width + 15) / 16 * 16;
-    half *scores = reinterpret_cast<half *>(storage);
+    using E = PrefillElem<T>;
+    using Vec2 = typename E::Vec2;
+    T *scores = reinterpret_cast<T *>(storage);
     int *valueRows = reinterpret_cast<int *>(scores + groups * pitch);
     for (int work = blockIdx.x; work < totalWork; work += gridDim.x) {
     int row;
@@ -126,7 +181,7 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
                     b[0] = LoadKvPair<FP8>(address, key, off + d * 16 + pair);
                     b[1] = LoadKvPair<FP8>(address, key, off + d * 16 + pair + 8);
                 }
-                Mma(dot[n], q[d], b);
+                Mma<T>(dot[n], q[d], b);
             }
         }
 #pragma unroll
@@ -136,24 +191,24 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
 #pragma unroll
             for (int n = 0; n < 2; ++n) {
                 const int slot = n * 8 + pair, col0 = tile * 16 + slot;
-                const half2 s = __floats2half2_rn(
+                const Vec2 s = E::Floats2Vec2(
                     mask & (1u << slot) ? dot[n][2*h] * scale : (col0 < width ? -10000.f : -INFINITY),
                     mask & (2u << slot) ? dot[n][2*h+1] * scale : (col0+1 < width ? -10000.f : -INFINITY));
-                *reinterpret_cast<half2 *>(scores + localHead * pitch + col0) = s;
+                *reinterpret_cast<Vec2 *>(scores + localHead * pitch + col0) = s;
             }
         }
     }
     __syncthreads();
     for (int h = warp; h < groups; h += Warps) {
-        half *p = scores + h * pitch;
+        T *p = scores + h * pitch;
         float high = -1e10f;
-        for (int col = lane; col < pitch; col += 32) high = fmaxf(high, float(p[col]));
+        for (int col = lane; col < pitch; col += 32) high = fmaxf(high, E::ToFloat(p[col]));
         for (int d = 16; d; d /= 2) high = fmaxf(high, __shfl_xor_sync(0xffffffff, high, d));
         float sum[8] = {};
         for (int col = lane; col < pitch; col += 256) {
 #pragma unroll
             for (int i = 0; i < 8; ++i)
-                if (col + 32*i < pitch) sum[i] += expf(float(p[col + 32*i]) - high);
+                if (col + 32*i < pitch) sum[i] += expf(E::ToFloat(p[col + 32*i]) - high);
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) sum[i] += sum[i+4];
@@ -164,7 +219,7 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
         total = __shfl_sync(0xffffffff, total, 0);
         const float inverse = 1.0 / (fabsf(total) < 1e-6f ? 0.0001f : total);
         for (int col = lane; col < pitch; col += 32)
-            p[col] = __float2half_rn(expf(float(p[col]) - high) * inverse);
+            p[col] = E::FromFloat(expf(E::ToFloat(p[col]) - high) * inverse);
     }
     __syncthreads();
     constexpr int cols = Dim / Warps;
@@ -191,7 +246,7 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
             if (v1 >= 0) b[1] = LoadKvPair<FP8>(address, value, vOff1 + offset + n * 8);
             asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b[0]) : "r"(b[0]));
             asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(b[1]) : "r"(b[1]));
-            Mma(acc[n], a, b);
+            Mma<T>(acc[n], a, b);
         }
     }
     if constexpr (QuantFp8 && FusedGate) {
@@ -211,9 +266,9 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
                 const uint64_t gateBase = headIdx * uint64_t(gateHeadStride) + uint64_t(gateHeadOffset) + offset;
 #pragma unroll
                 for (int n = 0; n < cols / 8; ++n) {
-                    const half2 g = *reinterpret_cast<const half2 *>(gate + gateBase + n * 8);
-                    const float v0 = __half2float(Qwen4AttentionGate(__float2half_rn(acc[n][2 * h]), __low2half(g)));
-                    const float v1 = __half2float(Qwen4AttentionGate(__float2half_rn(acc[n][2 * h + 1]), __high2half(g)));
+                    const Vec2 g = *reinterpret_cast<const Vec2 *>(gate + gateBase + n * 8);
+                    const float v0 = E::ToFloat(Qwen4AttentionGate(E::FromFloat(acc[n][2 * h]), E::Lo(g)));
+                    const float v1 = E::ToFloat(Qwen4AttentionGate(E::FromFloat(acc[n][2 * h + 1]), E::Hi(g)));
                     gVals[h][n][0] = v0;
                     gVals[h][n][1] = v1;
                     m = fmaxf(m, fmaxf(fabsf(v0), fabsf(v1)));
@@ -278,12 +333,12 @@ __global__ __launch_bounds__(Warps * 32, 1) void PagedGated(const half *query, c
             for (int n = 0; n < cols / 8; ++n) {
                 const uint64_t dst = base + n * 8;
                 if constexpr (FusedGate) {
-                    const half2 g = *reinterpret_cast<const half2 *>(gate + gateBase + n * 8);
-                    *reinterpret_cast<half2 *>(output + dst) = __halves2half2(
-                        Qwen4AttentionGate(__float2half_rn(acc[n][2*h]), __low2half(g)),
-                        Qwen4AttentionGate(__float2half_rn(acc[n][2*h+1]), __high2half(g)));
+                    const Vec2 g = *reinterpret_cast<const Vec2 *>(gate + gateBase + n * 8);
+                    *reinterpret_cast<Vec2 *>(output + dst) = E::MakeVec2(
+                        Qwen4AttentionGate(E::FromFloat(acc[n][2*h]), E::Lo(g)),
+                        Qwen4AttentionGate(E::FromFloat(acc[n][2*h+1]), E::Hi(g)));
                 } else {
-                    *reinterpret_cast<half2 *>(output + dst) = __floats2half2_rn(acc[n][2*h], acc[n][2*h+1]);
+                    *reinterpret_cast<Vec2 *>(output + dst) = E::Floats2Vec2(acc[n][2*h], acc[n][2*h+1]);
                 }
             }
         }
@@ -303,16 +358,16 @@ __device__ __forceinline__ int SwizzleCol8(int row, int col8) {
     return col8 ^ (row & 7);
 }
 
-template <bool FP8, bool FusedGate>
+template <bool FP8, bool FusedGate, typename T = half>
 __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
-        const half * __restrict__ query,
+        const T * __restrict__ query,
         const void * __restrict__ key,
         const void * __restrict__ value,
         const int32_t * __restrict__ planPages,
         const uint32_t * __restrict__ planMasks,
         const int32_t * __restrict__ planCounts,
-        const half * __restrict__ gate,
-        half * __restrict__ output,
+        const T * __restrict__ gate,
+        T * __restrict__ output,
         int sequence, int heads, int keyLen, int maxPlanPages,
         uint64_t keyStride, uint64_t valueStride, float scale,
         Qwen4CacheAddress address, int gateHeadStride = 256, int gateHeadOffset = 0) {
@@ -329,13 +384,15 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
 
     // Padded shKV[16][264] gives single-base-pointer immediate offsets for K/V ldmatrix (zero register bloat).
     // XOR-swizzled shQ[64][256] and shP[64][16] eliminate bank conflicts without padding.
-    __shared__ __align__(16) half shQ[64][256];          // 32,768 B
+    using E = PrefillElem<T>;
+    using Vec2 = typename E::Vec2;
+    __shared__ __align__(16) T shQ[64][256];             // 32,768 B
     __shared__ __align__(16) union {
-        half kv[16][264];                                // 8,448 B (16B aligned per row, 0 bank conflicts)
+        T kv[16][264];                                   // 8,448 B (16B aligned per row, 0 bank conflicts)
         float qkPartF32[2][64][16];                      // 8,192 B
-        half outStage[64][32];                           // 4,096 B (epilogue only)
+        T outStage[64][32];                              // 4,096 B (epilogue only)
     } shBuf;
-    __shared__ __align__(16) half shP[64][16];           // 2,048 B (XOR-swizzled)
+    __shared__ __align__(16) T shP[64][16];              // 2,048 B (XOR-swizzled)
     __shared__ float shAlpha[64];                        // 256 B (reused for shRowSum in epilogue)
     __shared__ uint32_t shOffK[2][16];                   // 128 B (token offset >> 8; D=256)
     __shared__ uint32_t shOffV[2][16];                   // 128 B
@@ -471,8 +528,8 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
                 LdMatrixX4(qa, &shQ[qLdRow][qCol]);
                 LdMatrixX2(kb0, &shBuf.kv[kLdRow0][kCol]);
                 LdMatrixX2(kb1, &shBuf.kv[kLdRow1][kCol]);
-                Mma(qc0, qa, kb0);
-                Mma(qc1, qa, kb1);
+                Mma<T>(qc0, qa, kb0);
+                Mma<T>(qc1, qa, kb1);
             }
             uint4 vReg0 = shTokMask[slot][kvR0] ? address.LoadVector8<FP8>(value, (uint64_t(shOffV[slot][kvR0]) << 8) + kvC) : make_uint4(0, 0, 0, 0);
             uint4 vReg1 = shTokMask[slot][kvR1] ? address.LoadVector8<FP8>(value, (uint64_t(shOffV[slot][kvR1]) << 8) + kvC) : make_uint4(0, 0, 0, 0);
@@ -497,10 +554,10 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
                     shAlpha[r0 + 0] = 1.0f; shAlpha[r0 + 1] = 1.0f;
                     shAlpha[r0 + 2] = 1.0f; shAlpha[r0 + 3] = 1.0f;
                 }
-                shP[r0 + 0][pStoreCol] = __float2half_rn(0.0f);
-                shP[r0 + 1][pStoreCol] = __float2half_rn(0.0f);
-                shP[r0 + 2][pStoreCol] = __float2half_rn(0.0f);
-                shP[r0 + 3][pStoreCol] = __float2half_rn(0.0f);
+                shP[r0 + 0][pStoreCol] = E::FromFloat(0.0f);
+                shP[r0 + 1][pStoreCol] = E::FromFloat(0.0f);
+                shP[r0 + 2][pStoreCol] = E::FromFloat(0.0f);
+                shP[r0 + 3][pStoreCol] = E::FromFloat(0.0f);
             } else {
 #pragma unroll
                 for (int rg = 0; rg < 4; rg += 2) {
@@ -536,8 +593,8 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
                         shAlpha[r0 + rg + 0] = al0;
                         shAlpha[r0 + rg + 1] = al1;
                     }
-                    shP[r0 + rg + 0][pStoreCol] = __float2half_rn(p0);
-                    shP[r0 + rg + 1][pStoreCol] = __float2half_rn(p1);
+                    shP[r0 + rg + 0][pStoreCol] = E::FromFloat(p0);
+                    shP[r0 + rg + 1][pStoreCol] = E::FromFloat(p1);
                 }
             }
             __syncthreads();
@@ -553,14 +610,14 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
             const float a1 = shAlpha[accR1];
             unsigned pa[4];
             LdMatrixX4(pa, &shP[qLdRow][pLdCol8 << 3]);
-            const half *vBasePtr = &shBuf.kv[vLdRow][cBase];
+            const T *vBasePtr = &shBuf.kv[vLdRow][cBase];
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 accO[j][0] *= a0; accO[j][1] *= a0;
                 accO[j][2] *= a1; accO[j][3] *= a1;
                 unsigned vb[2];
                 LdMatrixX2Trans(vb, vBasePtr + j * 8);
-                Mma(accO[j], pa, vb);
+                Mma<T>(accO[j], pa, vb);
             }
             __syncthreads();
         }
@@ -588,14 +645,14 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
     for (int pass = 0; pass < 8; ++pass) {
         const int j0 = pass * 2;
         const int j1 = j0 + 1;
-        *reinterpret_cast<half2 *>(&shBuf.outStage[accR0][kHalf * 16 + pair]) =
-            __floats2half2_rn(accO[j0][0] * inv0, accO[j0][1] * inv0);
-        *reinterpret_cast<half2 *>(&shBuf.outStage[accR1][kHalf * 16 + pair]) =
-            __floats2half2_rn(accO[j0][2] * inv1, accO[j0][3] * inv1);
-        *reinterpret_cast<half2 *>(&shBuf.outStage[accR0][kHalf * 16 + 8 + pair]) =
-            __floats2half2_rn(accO[j1][0] * inv0, accO[j1][1] * inv0);
-        *reinterpret_cast<half2 *>(&shBuf.outStage[accR1][kHalf * 16 + 8 + pair]) =
-            __floats2half2_rn(accO[j1][2] * inv1, accO[j1][3] * inv1);
+        *reinterpret_cast<Vec2 *>(&shBuf.outStage[accR0][kHalf * 16 + pair]) =
+            E::Floats2Vec2(accO[j0][0] * inv0, accO[j0][1] * inv0);
+        *reinterpret_cast<Vec2 *>(&shBuf.outStage[accR1][kHalf * 16 + pair]) =
+            E::Floats2Vec2(accO[j0][2] * inv1, accO[j0][3] * inv1);
+        *reinterpret_cast<Vec2 *>(&shBuf.outStage[accR0][kHalf * 16 + 8 + pair]) =
+            E::Floats2Vec2(accO[j1][0] * inv0, accO[j1][1] * inv0);
+        *reinterpret_cast<Vec2 *>(&shBuf.outStage[accR1][kHalf * 16 + 8 + pair]) =
+            E::Floats2Vec2(accO[j1][2] * inv1, accO[j1][3] * inv1);
         __syncthreads();
         if (outQ < activeQ) {
             const int col = halfBlock + pass * 16;
@@ -604,10 +661,10 @@ __global__ __launch_bounds__(256, 2) void UnionPage4Sm80(
                 const uint64_t hIdx = uint64_t(qStart + outQ) * heads + firstHead + outH;
                 const uint64_t dst = hIdx * 256 + col;
                 const uint4 gVec = *reinterpret_cast<const uint4 *>(gate + hIdx * uint64_t(gateHeadStride) + uint64_t(gateHeadOffset) + col);
-                const half *oH = reinterpret_cast<const half *>(&oVec);
-                const half *gH = reinterpret_cast<const half *>(&gVec);
+                const T *oH = reinterpret_cast<const T *>(&oVec);
+                const T *gH = reinterpret_cast<const T *>(&gVec);
                 uint4 res;
-                half *rH = reinterpret_cast<half *>(&res);
+                T *rH = reinterpret_cast<T *>(&res);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     rH[k] = Qwen4AttentionGate(oH[k], gH[k]);
@@ -652,13 +709,9 @@ __device__ __forceinline__ void LdMatrixX4Trans(unsigned r[4], const void *ptr) 
 #endif
 }
 
+template <typename T = half>
 __device__ __forceinline__ void MmaF32Full(float d[4], const unsigned a[4], unsigned b0, unsigned b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#endif
+    PrefillElem<T>::MmaFull(d, a, b0, b1);
 }
 
 // SM80/SM120 Full-D-in-registers FlashAttention-2 sparse UnionPage4 kernel:
@@ -666,16 +719,16 @@ __device__ __forceinline__ void MmaF32Full(float d[4], const unsigned a[4], unsi
 // Eliminates cross-warp qkPartF32 & shP shared memory, reduces barriers 4x, overlaps V cp.async
 // behind in-register online softmax, skips accO rescaling when alpha==1, and uses ldmatrix.x4.
 // Exact 49,152 B static SMEM (2 CTAs/SM on SM120) with 0 local spills.
-template <bool FP8, bool FusedGate, bool QuantFp8 = false>
+template <bool FP8, bool FusedGate, bool QuantFp8 = false, typename T = half>
 __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
-        const half * __restrict__ query,
+        const T * __restrict__ query,
         const void * __restrict__ key,
         const void * __restrict__ value,
         const int32_t * __restrict__ planPages,
         const uint32_t * __restrict__ planMasks,
         const int32_t * __restrict__ planCounts,
-        const half * __restrict__ gate,
-        half * __restrict__ output,
+        const T * __restrict__ gate,
+        T * __restrict__ output,
         int sequence, int heads, int keyLen, int maxPlanPages,
         uint64_t keyStride, uint64_t valueStride, float scale,
         Qwen4CacheAddress address, int gateHeadStride = 256, int gateHeadOffset = 0,
@@ -697,8 +750,10 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
     if (activeQ <= 0) return;
     const int firstHead = kvHead * 8;
 
-    __shared__ __align__(16) half shQ[64][256];     // 32,768 B (XOR-swizzled)
-    __shared__ __align__(16) half shKV[32][256];    // 16,384 B (XOR-swizzled)
+    using E = PrefillElem<T>;
+    using Vec2 = typename E::Vec2;
+    __shared__ __align__(16) T shQ[64][256];        // 32,768 B (XOR-swizzled)
+    __shared__ __align__(16) T shKV[32][256];       // 16,384 B (XOR-swizzled)
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;                      // 0..3 (2 queries x 8 heads per warp)
@@ -785,14 +840,14 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
     if constexpr (warpPlan) {
         const uint32_t warpBitMask = 0x03030303u << (warp * 2);
         auto issueHalf = [&](bool isVal, int sStart, uint64_t laneOff, unsigned validPages) {
-            const half *basePtr = static_cast<const half *>(isVal ? value : key);
+            const T *basePtr = static_cast<const T *>(isVal ? value : key);
 #pragma unroll
             for (int ds = 0; ds < 4; ++ds) {
                 const int s = sStart + ds;
                 const int r = s * 4 + kvRowOff;
                 const bool valid = (validPages & (1u << s)) != 0;
                 const uint64_t off = __shfl_sync(0xffffffffu, laneOff, s) + kvCol;
-                const half *ptr = valid ? (basePtr + off) : basePtr;
+                const T *ptr = valid ? (basePtr + off) : basePtr;
                 CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], ptr, valid);
             }
             CpAsyncCommitGroup();
@@ -824,8 +879,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     unsigned qa[4], kb01[4];
                     LdMatrixX4(qa, &shQ[qLdRow][((d8 + qLdCol8Off) ^ qSwMask) << 3]);
                     LdMatrixX4(kb01, &shKV[kLdRow01][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
-                    MmaF32Full(qk[0], qa, kb01[0], kb01[1]);
-                    MmaF32Full(qk[1], qa, kb01[2], kb01[3]);
+                    MmaF32Full<T>(qk[0], qa, kb01[0], kb01[1]);
+                    MmaF32Full<T>(qk[1], qa, kb01[2], kb01[3]);
                 }
             }
             __syncthreads();
@@ -838,8 +893,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     unsigned qa[4], kb23[4];
                     LdMatrixX4(qa, &shQ[qLdRow][((d8 + qLdCol8Off) ^ qSwMask) << 3]);
                     LdMatrixX4(kb23, &shKV[kLdRow23][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
-                    MmaF32Full(qk[2], qa, kb23[0], kb23[1]);
-                    MmaF32Full(qk[3], qa, kb23[2], kb23[3]);
+                    MmaF32Full<T>(qk[2], qa, kb23[0], kb23[1]);
+                    MmaF32Full<T>(qk[3], qa, kb23[2], kb23[3]);
                 }
             }
             __syncthreads();
@@ -896,8 +951,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     const float p11 = (m1Bits & (1u << (nt * 2 + 1))) ? exp2f(s1[nt * 2 + 1] - nm1) : 0.f;
                     ts0 += p00 + p01;
                     ts1 += p10 + p11;
-                    const half2 h0 = __floats2half2_rn(p00, p01);
-                    const half2 h1 = __floats2half2_rn(p10, p11);
+                    const Vec2 h0 = E::Floats2Vec2(p00, p01);
+                    const Vec2 h1 = E::Floats2Vec2(p10, p11);
                     pa[nt >> 1][(nt & 1) * 2 + 0] = *reinterpret_cast<const unsigned *>(&h0);
                     pa[nt >> 1][(nt & 1) * 2 + 1] = *reinterpret_cast<const unsigned *>(&h1);
                 }
@@ -931,8 +986,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     if (j + 2 < 32) {
                         LdMatrixX4Trans(vbNext, &shKV[vr][(((j + 2) + vLdCol8Off) ^ vSwMask) << 3]);
                     }
-                    MmaF32Full(accO[j + 0], pa[0], vbCur[0], vbCur[1]);
-                    MmaF32Full(accO[j + 1], pa[0], vbCur[2], vbCur[3]);
+                    MmaF32Full<T>(accO[j + 0], pa[0], vbCur[0], vbCur[1]);
+                    MmaF32Full<T>(accO[j + 1], pa[0], vbCur[2], vbCur[3]);
                     if (j + 2 < 32) {
                         vbCur[0] = vbNext[0]; vbCur[1] = vbNext[1];
                         vbCur[2] = vbNext[2]; vbCur[3] = vbNext[3];
@@ -957,8 +1012,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     if (j + 2 < 32) {
                         LdMatrixX4Trans(vbNext, &shKV[vr][(((j + 2) + vLdCol8Off) ^ vSwMask) << 3]);
                     }
-                    MmaF32Full(accO[j + 0], pa[1], vbCur[0], vbCur[1]);
-                    MmaF32Full(accO[j + 1], pa[1], vbCur[2], vbCur[3]);
+                    MmaF32Full<T>(accO[j + 0], pa[1], vbCur[0], vbCur[1]);
+                    MmaF32Full<T>(accO[j + 1], pa[1], vbCur[2], vbCur[3]);
                     if (j + 2 < 32) {
                         vbCur[0] = vbNext[0]; vbCur[1] = vbNext[1];
                         vbCur[2] = vbNext[2]; vbCur[3] = vbNext[3];
@@ -992,8 +1047,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     const uint4 kVec = valid ? address.LoadVector8<true>(key, kOff) : make_uint4(0, 0, 0, 0);
                     *reinterpret_cast<uint4 *>(&shKV[r][SwizzleCol8(r, kvCol8) << 3]) = kVec;
                 } else {
-                    const half *kPtr = valid ? (static_cast<const half *>(key) + kOff)
-                                             : static_cast<const half *>(key);
+                    const T *kPtr = valid ? (static_cast<const T *>(key) + kOff)
+                                          : static_cast<const T *>(key);
                     CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], kPtr, valid);
                 }
             }
@@ -1014,10 +1069,10 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                 LdMatrixX4(qa, &shQ[qLdRow][((d8 + qLdCol8Off) ^ qSwMask) << 3]);
                 LdMatrixX4(kb01, &shKV[kLdRow01][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
                 LdMatrixX4(kb23, &shKV[kLdRow23][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
-                MmaF32Full(qk[0], qa, kb01[0], kb01[1]);
-                MmaF32Full(qk[1], qa, kb01[2], kb01[3]);
-                MmaF32Full(qk[2], qa, kb23[0], kb23[1]);
-                MmaF32Full(qk[3], qa, kb23[2], kb23[3]);
+                MmaF32Full<T>(qk[0], qa, kb01[0], kb01[1]);
+                MmaF32Full<T>(qk[1], qa, kb01[2], kb01[3]);
+                MmaF32Full<T>(qk[2], qa, kb23[0], kb23[1]);
+                MmaF32Full<T>(qk[3], qa, kb23[2], kb23[3]);
             }
 
             if constexpr (!FP8) {
@@ -1027,8 +1082,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     const int r = s * 4 + kvRowOff;
                     bool valid;
                     const uint64_t vOff = lookupValue(s, valid);
-                    const half *vPtr = valid ? (static_cast<const half *>(value) + vOff)
-                                             : static_cast<const half *>(value);
+                    const T *vPtr = valid ? (static_cast<const T *>(value) + vOff)
+                                          : static_cast<const T *>(value);
                     CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], vPtr, valid);
                 }
                 CpAsyncCommitGroup();
@@ -1079,8 +1134,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                 const float p11 = (m1Bits & (1u << (nt * 2 + 1))) ? exp2f(s1[nt * 2 + 1] - nm1) : 0.f;
                 ts0 += p00 + p01;
                 ts1 += p10 + p11;
-                const half2 h0 = __floats2half2_rn(p00, p01);
-                const half2 h1 = __floats2half2_rn(p10, p11);
+                const Vec2 h0 = E::Floats2Vec2(p00, p01);
+                const Vec2 h1 = E::Floats2Vec2(p10, p11);
                 pa[nt >> 1][(nt & 1) * 2 + 0] = *reinterpret_cast<const unsigned *>(&h0);
                 pa[nt >> 1][(nt & 1) * 2 + 1] = *reinterpret_cast<const unsigned *>(&h1);
             }
@@ -1126,8 +1181,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     for (int j = 0; j < 32; j += 2) {
                         unsigned vb[4];
                         LdMatrixX4Trans(vb, &shKV[vr][((j + vLdCol8Off) ^ vSwMask) << 3]);
-                        MmaF32Full(accO[j + 0], pa[kp], vb[0], vb[1]);
-                        MmaF32Full(accO[j + 1], pa[kp], vb[2], vb[3]);
+                        MmaF32Full<T>(accO[j + 0], pa[kp], vb[0], vb[1]);
+                        MmaF32Full<T>(accO[j + 1], pa[kp], vb[2], vb[3]);
                     }
                 }
             }
@@ -1143,7 +1198,7 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
     auto writeRow = [&](int qBit, float inv, int idxOff) {
         if (qBit >= activeQ) return;
         const uint64_t hIdx = uint64_t(qStart + qBit) * heads + firstHead + group;
-        const half *gRow = FusedGate ? (gate + hIdx * uint64_t(gateHeadStride) + uint64_t(gateHeadOffset)) : nullptr;
+        const T *gRow = FusedGate ? (gate + hIdx * uint64_t(gateHeadStride) + uint64_t(gateHeadOffset)) : nullptr;
         if constexpr (QuantFp8 && FusedGate) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
             uint8_t *shOut = reinterpret_cast<uint8_t *>(shQ);
@@ -1156,10 +1211,10 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                 for (int jj = 0; jj < 16; ++jj) {
                     const int j = jBase + jj;
                     const int col = j * 8 + pair;
-                    const half2 oVal = __floats2half2_rn(accO[j][idxOff + 0] * inv, accO[j][idxOff + 1] * inv);
-                    const half2 gVal = *reinterpret_cast<const half2 *>(gRow + col);
-                    const float v0 = __half2float(Qwen4AttentionGate(__low2half(oVal), __low2half(gVal)));
-                    const float v1 = __half2float(Qwen4AttentionGate(__high2half(oVal), __high2half(gVal)));
+                    const Vec2 oVal = E::Floats2Vec2(accO[j][idxOff + 0] * inv, accO[j][idxOff + 1] * inv);
+                    const Vec2 gVal = *reinterpret_cast<const Vec2 *>(gRow + col);
+                    const float v0 = E::ToFloat(Qwen4AttentionGate(E::Lo(oVal), E::Lo(gVal)));
+                    const float v1 = E::ToFloat(Qwen4AttentionGate(E::Hi(oVal), E::Hi(gVal)));
                     accO[j][idxOff + 0] = v0;
                     accO[j][idxOff + 1] = v1;
                     maxAbs = fmaxf(maxAbs, fmaxf(fabsf(v0), fabsf(v1)));
@@ -1196,18 +1251,18 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
         const uint64_t rowBase = FusedGate
             ? hIdx * 256ULL
             : (uint64_t(firstHead + group) * sequence + (qStart + qBit)) * 256ULL;
-        half *dst = output + rowBase;
+        T *dst = output + rowBase;
 #pragma unroll
         for (int j = 0; j < 32; ++j) {
             const int col = j * 8 + pair;
-            const half2 oVal = __floats2half2_rn(accO[j][idxOff + 0] * inv, accO[j][idxOff + 1] * inv);
+            const Vec2 oVal = E::Floats2Vec2(accO[j][idxOff + 0] * inv, accO[j][idxOff + 1] * inv);
             if constexpr (FusedGate) {
-                const half2 gVal = *reinterpret_cast<const half2 *>(gRow + col);
-                *reinterpret_cast<half2 *>(dst + col) = __halves2half2(
-                    Qwen4AttentionGate(__low2half(oVal), __low2half(gVal)),
-                    Qwen4AttentionGate(__high2half(oVal), __high2half(gVal)));
+                const Vec2 gVal = *reinterpret_cast<const Vec2 *>(gRow + col);
+                *reinterpret_cast<Vec2 *>(dst + col) = E::MakeVec2(
+                    Qwen4AttentionGate(E::Lo(oVal), E::Lo(gVal)),
+                    Qwen4AttentionGate(E::Hi(oVal), E::Hi(gVal)));
             } else {
-                *reinterpret_cast<half2 *>(dst + col) = oVal;
+                *reinterpret_cast<Vec2 *>(dst + col) = oVal;
             }
         }
     };
@@ -1216,9 +1271,9 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
 #endif
 }
 
-template <bool FP8, bool FusedGate>
-static void LaunchUnionPrefill(const half *query, const void *key, const void *value,
-        const int *indices, const half *gate, half *output,
+template <bool FP8, bool FusedGate, typename T = half>
+static void LaunchUnionPrefill(const T *query, const void *key, const void *value,
+        const int *indices, const T *gate, T *output,
         const int32_t *planPages, const uint32_t *planMasks, const int32_t *planCounts,
         int rows, int heads, int kvHeads, int groups, int keyLength, int width, int maxPlanPages,
         uint64_t keyStride, uint64_t valueStride, float scale, Qwen4CacheAddress address, size_t fallbackShared,
@@ -1226,11 +1281,11 @@ static void LaunchUnionPrefill(const half *query, const void *key, const void *v
         const int32_t *overflowGroups = nullptr, const int32_t *overflowCount = nullptr) {
     const dim3 grid((rows + 7) / 8, kvHeads);
     if ((FusedGate || !FP8) && !address.residentSlots) {
-        UnionPage4FullDSm80<FP8, FusedGate, false><<<grid, 128, 0, cudaStreamPerThread>>>(
+        UnionPage4FullDSm80<FP8, FusedGate, false, T><<<grid, 128, 0, cudaStreamPerThread>>>(
             query, key, value, planPages, planMasks, planCounts, gate, output,
             rows, heads, keyLength, maxPlanPages, keyStride, valueStride, scale, address, gateHeadStride, gateHeadOffset);
     } else {
-        UnionPage4Sm80<FP8, FusedGate><<<grid, 256, 0, cudaStreamPerThread>>>(
+        UnionPage4Sm80<FP8, FusedGate, T><<<grid, 256, 0, cudaStreamPerThread>>>(
             query, key, value, planPages, planMasks, planCounts, gate, output,
             rows, heads, keyLength, maxPlanPages, keyStride, valueStride, scale, address, gateHeadStride, gateHeadOffset);
     }
@@ -1240,7 +1295,7 @@ static void LaunchUnionPrefill(const half *query, const void *key, const void *v
     const int fallbackGridX = overflowCount
         ? std::max(1, std::min(rows, std::max(1, 110 / std::max(1, kvHeads))))
         : rows;
-    PagedGated<FP8, FusedGate, false><<<dim3(fallbackGridX, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
+    PagedGated<FP8, FusedGate, false, T><<<dim3(fallbackGridX, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
         query, key, value, indices, gate, output, rows, heads, groups, keyLength, width,
         keyStride, valueStride, scale, address, planCounts, gateHeadStride, gateHeadOffset,
         overflowGroups, overflowCount);
@@ -1255,12 +1310,12 @@ static void LaunchUnionPrefillQuantFp8(const half *query, const void *key, const
         int gateHeadStride, int gateHeadOffset,
         const int32_t *overflowGroups, const int32_t *overflowCount) {
     const dim3 grid((rows + 7) / 8, kvHeads);
-    UnionPage4FullDSm80<FP8, true, true><<<grid, 128, 0, cudaStreamPerThread>>>(
-        query, key, value, planPages, planMasks, planCounts, gate, nullptr,
+    UnionPage4FullDSm80<FP8, true, true, half><<<grid, 128, 0, cudaStreamPerThread>>>(
+        query, key, value, planPages, planMasks, planCounts, gate, static_cast<half *>(nullptr),
         rows, heads, keyLength, maxPlanPages, keyStride, valueStride, scale, address,
         gateHeadStride, gateHeadOffset, quantOut, scalesOut);
     const int fallbackGridX = std::max(1, std::min(rows, std::max(1, 110 / std::max(1, kvHeads))));
-    PagedGated<FP8, true, true><<<dim3(fallbackGridX, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
+    PagedGated<FP8, true, true, half><<<dim3(fallbackGridX, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
         query, key, value, indices, gate, nullptr, rows, heads, groups, keyLength, width,
         keyStride, valueStride, scale, address, planCounts, gateHeadStride, gateHeadOffset,
         overflowGroups, overflowCount, quantOut, scalesOut);

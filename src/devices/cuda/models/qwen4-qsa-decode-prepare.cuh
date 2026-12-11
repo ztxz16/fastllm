@@ -2,14 +2,16 @@
 
 // Single-launch fused decode preparation: runs Q norm+RoPE, K norm+RoPE+KV cache store,
 // Index Q norm+RoPE, and Index K tail/compress concurrently in one grid without stream fork/join.
-template<class Batch>
+template<class Batch, typename T = half>
 __global__ __launch_bounds__(64) void PrepareDecodeFused(
         Batch batch, Geometry g, QsaInvFreq freqs,
-        const half * __restrict__ qgate, const half * __restrict__ key,
-        const half * __restrict__ value, const half * __restrict__ index,
+        const T * __restrict__ qgate, const T * __restrict__ key,
+        const T * __restrict__ value, const T * __restrict__ index,
         const float * __restrict__ qn, const float * __restrict__ kn,
         const float * __restrict__ iqn, const float * __restrict__ ikn,
-        half * __restrict__ query, half * __restrict__ indexQuery, int firstRow) {
+        T * __restrict__ query, T * __restrict__ indexQuery, int firstRow) {
+    using E = QsaElem<T>;
+    using Vec2 = typename E::Vec2;
     const int row = firstRow + blockIdx.y;
     const Request &r = batch.Find(row);
     const int token = row - r.start;
@@ -23,12 +25,12 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
 
     if (role == compressRole) {
         const int dim = g.indexDim;
-        const half *raw = index + uint64_t(row) * (g.indexHeads + 1) * dim + g.indexHeads * dim;
+        const T *raw = index + uint64_t(row) * (g.indexHeads + 1) * dim + g.indexHeads * dim;
         const int posIdx = r.meta[0] + token;
         const int tailSlot = posIdx % g.ratio;
         for (int d = tid * 2; d < dim; d += 128) {
-            const half2 h2 = *reinterpret_cast<const half2*>(raw + d);
-            const float2 f2 = __half22float2(h2);
+            const Vec2 h2 = *reinterpret_cast<const Vec2*>(raw + d);
+            const float2 f2 = E::ToFloat2(h2);
             if (r.capture) *reinterpret_cast<float2*>(r.capture + uint64_t(token) * dim + d) = f2;
             if (valid) *reinterpret_cast<float2*>(r.tail + uint64_t(tailSlot) * dim + d) = f2;
         }
@@ -81,20 +83,22 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
     const bool isK = !isQ && role < g.heads + g.keyHeads;
     const int h = isQ ? role : isK ? (role - g.heads) : (role - g.heads - g.keyHeads);
     const int dim = (!isQ && !isK) ? g.indexDim : g.dim;
-    const half *src = isQ ? qgate + (uint64_t(row) * g.heads + h) * 2 * dim :
+    const T *src = isQ ? qgate + (uint64_t(row) * g.heads + h) * 2 * dim :
         isK ? key + (uint64_t(row) * g.keyHeads + h) * dim :
         index + uint64_t(row) * (g.indexHeads + 1) * dim + h * dim;
     const float *weight = isQ ? qn : isK ? kn : iqn;
     const int cachePos = r.meta[0] + token;
-    half *dst = isQ ? query + (uint64_t(row) * g.heads + h) * dim :
+    T *rKey = reinterpret_cast<T*>(r.key);
+    T *rVal = reinterpret_cast<T*>(r.value);
+    T *dst = isQ ? query + (uint64_t(row) * g.heads + h) * dim :
         (!isK) ? indexQuery + (uint64_t(row) * g.indexHeads + h) * dim :
-        (!r.address.residentSlots ? r.key + r.address.Offset(false, h, cachePos, r.keyStride) : nullptr);
+        (!r.address.residentSlots ? rKey + r.address.Offset(false, h, cachePos, r.keyStride) : nullptr);
 
     if (dim == 256) {
         const uint2 raw = *reinterpret_cast<const uint2*>(src + tid * 4);
-        const half2 *h2 = reinterpret_cast<const half2*>(&raw);
-        const float2 f0 = __half22float2(h2[0]);
-        const float2 f1 = __half22float2(h2[1]);
+        const Vec2 *h2 = reinterpret_cast<const Vec2*>(&raw);
+        const float2 f0 = E::ToFloat2(h2[0]);
+        const float2 f1 = E::ToFloat2(h2[1]);
         const float4 w = *reinterpret_cast<const float4*>(weight + tid * 4);
         float sum = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
         sum = Sum(sum);
@@ -103,12 +107,12 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
         if (!tid) scale = rsqrtf((sums[0] + sums[1]) * (1.0f / 256.0f) + g.eps);
         __syncthreads();
         const float sc = scale;
-        const half2 n0 = __float22half2_rn(make_float2(f0.x * sc * w.x, f0.y * sc * w.y));
-        const half2 n1 = __float22half2_rn(make_float2(f1.x * sc * w.z, f1.y * sc * w.w));
+        const Vec2 n0 = E::FromFloat2(make_float2(f0.x * sc * w.x, f0.y * sc * w.y));
+        const Vec2 n1 = E::FromFloat2(make_float2(f1.x * sc * w.z, f1.y * sc * w.w));
         const int dBase = tid * 4;
         if (dBase < g.rotary) {
-            const float2 r0 = __half22float2(n0);
-            const float2 r1 = __half22float2(n1);
+            const float2 r0 = E::ToFloat2(n0);
+            const float2 r1 = E::ToFloat2(n1);
             sRot[dBase] = r0.x; sRot[dBase + 1] = r0.y;
             sRot[dBase + 2] = r1.x; sRot[dBase + 3] = r1.y;
         } else {
@@ -118,24 +122,24 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
             if (dst) {
                 *reinterpret_cast<uint2*>(dst + dBase) = pack;
             } else {
-                const half *hp = reinterpret_cast<const half*>(&pack);
-                for (int e = 0; e < 4; ++e) r.address.Store(false, r.key, h, cachePos, r.keyStride, dBase + e, hp[e]);
+                const T *hp = reinterpret_cast<const T*>(&pack);
+                for (int e = 0; e < 4; ++e) r.address.Store(false, rKey, h, cachePos, r.keyStride, dBase + e, hp[e]);
             }
         }
         if (isK) {
             const uint2 vRaw = *reinterpret_cast<const uint2*>(value + (uint64_t(row) * g.keyHeads + h) * 256 + dBase);
             if (!r.address.residentSlots) {
-                half *vDst = r.value + r.address.Offset(true, h, cachePos, r.valueStride);
+                T *vDst = rVal + r.address.Offset(true, h, cachePos, r.valueStride);
                 *reinterpret_cast<uint2*>(vDst + dBase) = vRaw;
             } else {
-                const half *vp = reinterpret_cast<const half*>(&vRaw);
-                for (int e = 0; e < 4; ++e) r.address.Store(true, r.value, h, cachePos, r.valueStride, dBase + e, vp[e]);
+                const T *vp = reinterpret_cast<const T*>(&vRaw);
+                for (int e = 0; e < 4; ++e) r.address.Store(true, rVal, h, cachePos, r.valueStride, dBase + e, vp[e]);
             }
         }
     } else {
         // dim == 128: 2 elements per thread
-        const half2 h2 = *reinterpret_cast<const half2*>(src + tid * 2);
-        const float2 f0 = __half22float2(h2);
+        const Vec2 h2 = *reinterpret_cast<const Vec2*>(src + tid * 2);
+        const float2 f0 = E::ToFloat2(h2);
         const float2 w = *reinterpret_cast<const float2*>(weight + tid * 2);
         float sum = f0.x * f0.x + f0.y * f0.y;
         sum = Sum(sum);
@@ -144,27 +148,27 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
         if (!tid) scale = rsqrtf((sums[0] + sums[1]) * (1.0f / 128.0f) + g.eps);
         __syncthreads();
         const float sc = scale;
-        const half2 n0 = __float22half2_rn(make_float2(f0.x * sc * w.x, f0.y * sc * w.y));
+        const Vec2 n0 = E::FromFloat2(make_float2(f0.x * sc * w.x, f0.y * sc * w.y));
         const int dBase = tid * 2;
         if (dBase < g.rotary) {
-            const float2 r0 = __half22float2(n0);
+            const float2 r0 = E::ToFloat2(n0);
             sRot[dBase] = r0.x; sRot[dBase + 1] = r0.y;
         } else {
             if (dst) {
-                *reinterpret_cast<half2*>(dst + dBase) = n0;
+                *reinterpret_cast<Vec2*>(dst + dBase) = n0;
             } else {
-                r.address.Store(false, r.key, h, cachePos, r.keyStride, dBase, __low2half(n0));
-                r.address.Store(false, r.key, h, cachePos, r.keyStride, dBase + 1, __high2half(n0));
+                r.address.Store(false, rKey, h, cachePos, r.keyStride, dBase, E::Lo(n0));
+                r.address.Store(false, rKey, h, cachePos, r.keyStride, dBase + 1, E::Hi(n0));
             }
         }
         if (isK) {
-            const half2 vRaw = *reinterpret_cast<const half2*>(value + (uint64_t(row) * g.keyHeads + h) * 128 + dBase);
+            const Vec2 vRaw = *reinterpret_cast<const Vec2*>(value + (uint64_t(row) * g.keyHeads + h) * 128 + dBase);
             if (!r.address.residentSlots) {
-                half *vDst = r.value + r.address.Offset(true, h, cachePos, r.valueStride);
-                *reinterpret_cast<half2*>(vDst + dBase) = vRaw;
+                T *vDst = rVal + r.address.Offset(true, h, cachePos, r.valueStride);
+                *reinterpret_cast<Vec2*>(vDst + dBase) = vRaw;
             } else {
-                r.address.Store(true, r.value, h, cachePos, r.valueStride, dBase, __low2half(vRaw));
-                r.address.Store(true, r.value, h, cachePos, r.valueStride, dBase + 1, __high2half(vRaw));
+                r.address.Store(true, rVal, h, cachePos, r.valueStride, dBase, E::Lo(vRaw));
+                r.address.Store(true, rVal, h, cachePos, r.valueStride, dBase + 1, E::Hi(vRaw));
             }
         }
     }
@@ -176,14 +180,14 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
         float si, co;
         sincosf(angle, &si, &co);
         const float a = sRot[tid], b = sRot[tid + halfRot];
-        const half outA = __float2half_rn(a * co - b * si);
-        const half outB = __float2half_rn(a * si + b * co);
+        const T outA = E::FromFloat(a * co - b * si);
+        const T outB = E::FromFloat(a * si + b * co);
         if (dst) {
             dst[tid] = outA;
             dst[tid + halfRot] = outB;
         } else {
-            r.address.Store(false, r.key, h, cachePos, r.keyStride, tid, outA);
-            r.address.Store(false, r.key, h, cachePos, r.keyStride, tid + halfRot, outB);
+            r.address.Store(false, rKey, h, cachePos, r.keyStride, tid, outA);
+            r.address.Store(false, rKey, h, cachePos, r.keyStride, tid + halfRot, outB);
         }
     }
 }

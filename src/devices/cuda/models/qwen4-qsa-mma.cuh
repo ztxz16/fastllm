@@ -21,11 +21,12 @@ __device__ __forceinline__ void QsaCpAsync16(void *smemPtr, const void *gmemPtr,
 }
 __device__ __forceinline__ int QsaSwizzle8(int r, int col8) { return col8 ^ (r & 7); }
 
-template<int D, int H, int Chunk, class Batch = Requests, int Packed = 0>
+template<int D, int H, int Chunk, class Batch = Requests, int Packed = 0, typename T = half>
 __global__ __launch_bounds__(128)
-void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
+void AttentionTC(Batch batch, Geometry g, const T * __restrict__ query,
         const int32_t * __restrict__ indices, float * __restrict__ partialO,
         float2 * __restrict__ partialML, int firstRow) {
+    using E = QsaElem<T>;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(D == 128 || D == 256, "D must be 128 or 256");
     static_assert(H == 8 || H == 16, "H must be 8 or 16");
@@ -56,7 +57,7 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
     const int groupID = lane >> 2;
     const int tidInGroup = lane & 3;
 
-    using Stored = std::conditional_t<Packed != 0, uint8_t, half>;
+    using Stored = std::conditional_t<Packed != 0, uint8_t, T>;
     using Row = std::conditional_t<Packed == 2, Qwen4CacheAddress::PackedRow, const Stored *>;
     __shared__ Row kPtr[Chunk];
     __shared__ Row vPtr[Chunk];
@@ -94,7 +95,7 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
     __shared__ __align__(16) uint4 sKV[2][16][D / 8];
     __shared__ float sRed[WARPS][16][H];
     __shared__ float sScores[H][Chunk];
-    __shared__ half  sProb[H][Chunk];
+    __shared__ T     sProb[H][Chunk];
 
     auto loadTile = [&](const Row *ptrs, int tBase, int buf) {
         constexpr int TOTAL_VECS = 16 * (D / 8);
@@ -120,7 +121,7 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
         const int h = nt * 8 + groupID;
-        const half *qPtr = (h < activeHeads)
+        const T *qPtr = (h < activeHeads)
             ? query + (uint64_t(row) * g.heads + kvh * groups + firstHead + h) * D + dWarpBase : nullptr;
 #pragma unroll
         for (int ks = 0; ks < K_STEPS; ++ks) {
@@ -163,11 +164,7 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
                          : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(saddr));
 #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                    : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(qFrag[nt][ks][0]), "r"(qFrag[nt][ks][1]));
+                E::Mma16x8x16(acc[nt], a0, a1, a2, a3, qFrag[nt][ks][0], qFrag[nt][ks][1]);
             }
         }
 
@@ -198,7 +195,7 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         for (int c = lane; c < Chunk; c += 32) {
             const float p = (validMask[c] && h < activeHeads && maximum > -FLT_MAX * 0.5f)
                 ? __expf(sScores[h][c] - maximum) : 0.0f;
-            sProb[h][c] = __float2half_rn(p);
+            sProb[h][c] = E::FromFloat(p);
             sum += p;
         }
         sum = Sum(sum);
@@ -249,11 +246,7 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
                          : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(saddr));
 #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                    : "+f"(outAcc[mt][nt][0]), "+f"(outAcc[mt][nt][1]), "+f"(outAcc[mt][nt][2]), "+f"(outAcc[mt][nt][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(pFrag[nt][0]), "r"(pFrag[nt][1]));
+                E::Mma16x8x16(outAcc[mt][nt], a0, a1, a2, a3, pFrag[nt][0], pFrag[nt][1]);
             }
         }
         if (tt + 1 < T_TILES) __syncthreads();
@@ -288,11 +281,13 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
 #endif
 }
 
-template<int D, int Chunk, bool PDL = false>
+template<int D, int Chunk, bool PDL = false, typename T = half>
 __global__ __launch_bounds__(256)
 void MergeGateVec4Kernel(Geometry g, const float * __restrict__ partialO,
-        const float2 * __restrict__ partialML, const half * __restrict__ qgate,
-        half * __restrict__ output, int firstRow) {
+        const float2 * __restrict__ partialML, const T * __restrict__ qgate,
+        T * __restrict__ output, int firstRow) {
+    using E = QsaElem<T>;
+    using Vec2 = typename E::Vec2;
     static_assert(D == 256 || D == 128);
     constexpr int D4 = D / 4;
     constexpr int GROUPS = 256 / D4;
@@ -371,24 +366,25 @@ void MergeGateVec4Kernel(Geometry g, const float * __restrict__ partialO,
         }
         const float inv = sInvSum;
         const int d = d4 * 4;
-        const half *gPtr = qgate + (uint64_t(row) * g.heads + head) * 2 * D + D + d;
-        half *oPtr = output + (uint64_t(row) * g.heads + head) * D + d;
-        const half2 g01 = *reinterpret_cast<const half2 *>(gPtr);
-        const half2 g23 = *reinterpret_cast<const half2 *>(gPtr + 2);
-        const half o0 = Qwen4AttentionGate(__float2half_rn(tot.x * inv), __low2half(g01));
-        const half o1 = Qwen4AttentionGate(__float2half_rn(tot.y * inv), __high2half(g01));
-        const half o2 = Qwen4AttentionGate(__float2half_rn(tot.z * inv), __low2half(g23));
-        const half o3 = Qwen4AttentionGate(__float2half_rn(tot.w * inv), __high2half(g23));
-        *reinterpret_cast<half2 *>(oPtr) = __halves2half2(o0, o1);
-        *reinterpret_cast<half2 *>(oPtr + 2) = __halves2half2(o2, o3);
+        const T *gPtr = qgate + (uint64_t(row) * g.heads + head) * 2 * D + D + d;
+        T *oPtr = output + (uint64_t(row) * g.heads + head) * D + d;
+        const Vec2 g01 = *reinterpret_cast<const Vec2 *>(gPtr);
+        const Vec2 g23 = *reinterpret_cast<const Vec2 *>(gPtr + 2);
+        const T o0 = Qwen4AttentionGate(E::FromFloat(tot.x * inv), E::Lo(g01));
+        const T o1 = Qwen4AttentionGate(E::FromFloat(tot.y * inv), E::Hi(g01));
+        const T o2 = Qwen4AttentionGate(E::FromFloat(tot.z * inv), E::Lo(g23));
+        const T o3 = Qwen4AttentionGate(E::FromFloat(tot.w * inv), E::Hi(g23));
+        *reinterpret_cast<Vec2 *>(oPtr) = E::MakeVec2(o0, o1);
+        *reinterpret_cast<Vec2 *>(oPtr + 2) = E::MakeVec2(o2, o3);
     }
 }
 
-template<int D, int Chunk>
+template<int D, int Chunk, typename T = half>
 __global__ __launch_bounds__(256)
 void MergeGateParallel(Geometry g, const float * __restrict__ partialO,
-        const float2 * __restrict__ partialML, const half * __restrict__ qgate,
-        half * __restrict__ output, int firstRow) {
+        const float2 * __restrict__ partialML, const T * __restrict__ qgate,
+        T * __restrict__ output, int firstRow) {
+    using E = QsaElem<T>;
     constexpr int D_SPLITS = D / 32;
     constexpr int WARPS = 8;
     const int row = firstRow + blockIdx.y;
@@ -447,8 +443,8 @@ void MergeGateParallel(Geometry g, const float * __restrict__ partialO,
     if (warp == 0) {
         const float total = sAcc[0][lane] + sAcc[1][lane] + sAcc[2][lane] + sAcc[3][lane]
                           + sAcc[4][lane] + sAcc[5][lane] + sAcc[6][lane] + sAcc[7][lane];
-        const half context = __float2half_rn(total * sInvSum);
-        const half gate = qgate[(uint64_t(row) * g.heads + head) * 2 * D + D + d];
+        const T context = E::FromFloat(total * sInvSum);
+        const T gate = qgate[(uint64_t(row) * g.heads + head) * 2 * D + D + d];
         output[(uint64_t(row) * g.heads + head) * D + d] = Qwen4AttentionGate(context, gate);
     }
 }

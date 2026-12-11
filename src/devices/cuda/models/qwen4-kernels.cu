@@ -9941,7 +9941,8 @@ bool FastllmCudaQwen4AttentionOutput(
         &output == &context || &output == &gate) return false;
     const int heads = context.dims[0] / gate.dims[0];
     const int64_t width = int64_t(heads) * context.dims[2];
-    const bool packed = gate.dims[2] == 2 * width && gate.dataType == fastllm::FLOAT16;
+    const bool packed = gate.dims[2] == 2 * width &&
+        (gate.dataType == fastllm::FLOAT16 || gate.dataType == fastllm::BFLOAT16);
     if (!packed && gate.dims[2] != width) return false;
     if (packed) Qwen4AttentionAllocate(output, gate, {gate.dims[0], gate.dims[1], int(width)}, false);
     else Qwen4AttentionAllocate(output, gate, gate.dims, false);
@@ -9955,9 +9956,15 @@ bool FastllmCudaQwen4AttentionOutput(
             context.strides[0]);
     };
     if (packed) {
-        Qwen4AttentionOutputKernel<half, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
-            (const half*)context.cudaData, (const half*)gate.cudaData, (half*)output.cudaData,
-            count, heads, context.dims[1], context.dims[2], context.strides[0]);
+        if (context.dataType == fastllm::DataType::BFLOAT16) {
+            Qwen4AttentionOutputKernel<__nv_bfloat16, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                (const __nv_bfloat16*)context.cudaData, (const __nv_bfloat16*)gate.cudaData,
+                (__nv_bfloat16*)output.cudaData, count, heads, context.dims[1], context.dims[2], context.strides[0]);
+        } else {
+            Qwen4AttentionOutputKernel<half, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                (const half*)context.cudaData, (const half*)gate.cudaData, (half*)output.cudaData,
+                count, heads, context.dims[1], context.dims[2], context.strides[0]);
+        }
     } else if (context.dataType == fastllm::DataType::FLOAT32) launch(float{});
     else if (context.dataType == fastllm::DataType::FLOAT16) launch(half{});
     else launch(__nv_bfloat16{});
@@ -12232,10 +12239,14 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
     using namespace qwen4_prefill;
     const int device = FastllmCudaGetDevice();
     const int arch = FastllmCudaRuntimeArch();
+    const bool isBf16 = (query.dataType == BFLOAT16);
+    const bool validTypes = isBf16
+        ? (gate.dataType == BFLOAT16 && key.dataType == BFLOAT16 && value.dataType == BFLOAT16)
+        : (query.dataType == FLOAT16 && gate.dataType == FLOAT16 &&
+           (key.dataType == FLOAT16 || Qwen4IsQuantizedKV(key.dataType)) && value.dataType == key.dataType);
     if (arch < 80 || FastllmCudaGraphIsCapturingFast() ||
         query.dims.size() != 3 || key.dims.size() != 3 || value.dims != key.dims ||
-        indices.dims.size() != 2 || query.dataType != FLOAT16 || gate.dataType != FLOAT16 ||
-        (key.dataType != FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
+        indices.dims.size() != 2 || !validTypes ||
         indices.dataType != INT32 ||
         !key.isPagedKVCache || !value.isPagedKVCache || key.kvMemCache || value.kvMemCache ||
         !key.pagedKVCacheData || !value.pagedKVCacheData || key.pageLen <= 0 || key.pageLen != value.pageLen ||
@@ -12263,7 +12274,9 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
     const auto address = Qwen4GetCacheAddress(key, value);
     const void *keyData = Qwen4CachePayload(key);
     const void *valueData = Qwen4CachePayload(value);
-    const float roundedScale = float(__float2half_rn(scale));
+    const float roundedScale = isBf16
+        ? __bfloat162float(__float2bfloat16_rn(scale))
+        : float(__float2half_rn(scale));
 
     static thread_local int lastUnionDev = -1;
     static thread_local bool unionReady = false;
@@ -12280,6 +12293,8 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
             cudaFuncSetAttribute(UnionPage4Sm80<true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(UnionPage4FullDSm80<false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(UnionPage4FullDSm80<true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(UnionPage4Sm80<false, true, __nv_bfloat16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(UnionPage4FullDSm80<false, true, false, __nv_bfloat16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaGetLastError();
         }
         lastUnionDev = device;
@@ -12295,6 +12310,7 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
             const int dynLimit = std::min(limit - int(attr.sharedSizeBytes) - 1024, 96 * 1024);
             cudaFuncSetAttribute(PagedGated<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, dynLimit);
             cudaFuncSetAttribute(PagedGated<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, dynLimit);
+            cudaFuncSetAttribute(PagedGated<false, true, false, __nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, dynLimit);
             cudaGetLastError();
             fallbackSmemLimit = dynLimit;
         }
@@ -12302,7 +12318,7 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
     }
     if (fallbackShared > size_t(fallbackSmemLimit)) return false;
 
-    output.dataType = FLOAT16;
+    output.dataType = query.dataType;
     output.UpdateUnitSize();
     output.Resize({1, rows, heads * Dim});
     output.dataDevice = CUDA;
@@ -12337,16 +12353,26 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
                 planPages, planMasks, planCounts,
                 rows, width, key.dims[1], numPages, maxPlanPages,
                 overflowGroups, overflowCount);
-            auto launch = [&](auto fp8) {
-                LaunchUnionPrefill<decltype(fp8)::value, true>(
-                    static_cast<const half *>(query.cudaData), keyData, valueData,
-                    static_cast<const int *>(indices.cudaData), static_cast<const half *>(gate.cudaData), static_cast<half *>(output.cudaData),
+            if (isBf16) {
+                LaunchUnionPrefill<false, true, __nv_bfloat16>(
+                    static_cast<const __nv_bfloat16 *>(query.cudaData), keyData, valueData,
+                    static_cast<const int *>(indices.cudaData), static_cast<const __nv_bfloat16 *>(gate.cudaData),
+                    static_cast<__nv_bfloat16 *>(output.cudaData),
                     planPages, planMasks, planCounts, rows, heads, kvHeads, groups, key.dims[1], width,
                     maxPlanPages, keyStride, valueStride, roundedScale, address, fallbackShared, gateHeadStride, gateHeadOffset,
                     overflowGroups, overflowCount);
-            };
-            if (packedKV) launch(std::true_type{});
-            else launch(std::false_type{});
+            } else {
+                auto launch = [&](auto fp8) {
+                    LaunchUnionPrefill<decltype(fp8)::value, true, half>(
+                        static_cast<const half *>(query.cudaData), keyData, valueData,
+                        static_cast<const int *>(indices.cudaData), static_cast<const half *>(gate.cudaData), static_cast<half *>(output.cudaData),
+                        planPages, planMasks, planCounts, rows, heads, kvHeads, groups, key.dims[1], width,
+                        maxPlanPages, keyStride, valueStride, roundedScale, address, fallbackShared, gateHeadStride, gateHeadOffset,
+                        overflowGroups, overflowCount);
+                };
+                if (packedKV) launch(std::true_type{});
+                else launch(std::false_type{});
+            }
             const auto err = cudaGetLastError();
             if (ownPlan) FastllmCudaSyncCurrentThreadStream();
             FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
@@ -12355,7 +12381,13 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
         }
     }
 
-    if (packedKV) {
+    if (isBf16) {
+        PagedGated<false, true, false, __nv_bfloat16><<<dim3(rows, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
+            static_cast<const __nv_bfloat16 *>(query.cudaData), keyData, valueData,
+            static_cast<const int *>(indices.cudaData), static_cast<const __nv_bfloat16 *>(gate.cudaData),
+            static_cast<__nv_bfloat16 *>(output.cudaData), rows, heads, groups, key.dims[1], width,
+            keyStride, valueStride, roundedScale, address, nullptr, gateHeadStride, gateHeadOffset);
+    } else if (packedKV) {
         PagedGated<true, true><<<dim3(rows, kvHeads), Warps * 32, fallbackShared, cudaStreamPerThread>>>(
             static_cast<const half *>(query.cudaData), keyData, valueData,
             static_cast<const int *>(indices.cudaData), static_cast<const half *>(gate.cudaData),
@@ -12723,7 +12755,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
                     layout.residentSlots = nullptr;
                     layout.contiguousTokenMajor = tiered != nullptr;
                     auto launch = [&](auto fp8) {
-                        LaunchUnionPrefill<decltype(fp8)::value, false>(
+                        LaunchUnionPrefill<decltype(fp8)::value, false, half>(
                             static_cast<const half *>(query.cudaData),
                             stage ? stagedKey.cudaData : keyData, stage ? stagedValue.cudaData : valueData,
                             static_cast<const int *>(indices.cudaData), nullptr, static_cast<half *>(output.cudaData),

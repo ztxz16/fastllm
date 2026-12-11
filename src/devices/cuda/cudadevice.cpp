@@ -5307,8 +5307,9 @@ namespace fastllm {
         AssertInFastLLM(q.dataType == k.dataType && q.dataType == v.dataType,
                         "Attention: q, k, v's datatype should be same.\n");
         AssertInFastLLM(q.dataType == DataType::FLOAT32 ||
-                        q.dataType == DataType::FLOAT16, 
-                        "Attention's input's type should be float32 or float16.\n");
+                        q.dataType == DataType::FLOAT16 ||
+                        q.dataType == DataType::BFLOAT16,
+                        "Attention's input's type should be float32, float16 or bfloat16.\n");
 
         DoCudaAttentionReshape(q, v, output);
     }
@@ -5334,6 +5335,19 @@ namespace fastllm {
 #else
             FastllmCudaHalfAttention(q, k, v, mask, output, group, scale, maskType);
 #endif
+        } else if (q.dataType == DataType::BFLOAT16) {
+            Data q32, k32, v32, mask32, output32;
+            ToDataType(q, q32, DataType::FLOAT32);
+            ToDataType(k, k32, DataType::FLOAT32);
+            ToDataType(v, v32, DataType::FLOAT32);
+            output32.dataType = DataType::FLOAT32;
+            output32.Resize(output.dims);
+            output32.ToDevice(output.dataDevice, output.dataDeviceIds, false);
+            output32.Allocate(false);
+            if (mask.dims.size() > 0)
+                ToDataType(mask, mask32, DataType::FLOAT32);
+            FastllmCudaAttention(q32, k32, v32, mask32, output32, group, scale, maskType);
+            ToDataType(output32, output, DataType::BFLOAT16);
         }
     }
 
@@ -5878,7 +5892,8 @@ namespace fastllm {
         const int group = intParams.find("group")->second;
         const bool packedKV = key.dataType == FP8_E4M3 || key.dataType == FP4_E2M1;
         return (query.dataType == DataType::FLOAT32 ||
-                query.dataType == DataType::FLOAT16 || (packedKV && query.dataType == BFLOAT16)) &&
+                query.dataType == DataType::FLOAT16 ||
+                query.dataType == DataType::BFLOAT16) &&
                (key.dataType == query.dataType || packedKV) &&
                value.dataType == key.dataType &&
                indices.dataType == DataType::INT32 &&

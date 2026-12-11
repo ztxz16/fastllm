@@ -1623,8 +1623,14 @@ namespace fastllm {
                                      attentionScale, context);
             }
         } else if (Qwen4IsPagedKV(pastKey) || pastKey.kvMemCache || quantizedKV) {
+            const bool pagedDenseTypeOk =
+                query.dataType == FLOAT16
+#ifdef USE_CUDA
+                || (query.dataType == BFLOAT16 && FastllmCudaFlashInferSupported())
+#endif
+                ;
             if (Qwen4IsPagedKV(pastKey) && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
-                pastKey.pageIndex == pastValue.pageIndex && query.dataType == FLOAT16) {
+                pastKey.pageIndex == pastValue.pageIndex && pagedDenseTypeOk) {
                 Data qs, ps, pages, last;
                 GeneratePagedBatchParams(query, {&pastKey}, 1, qs, ps, pages, last, {sequence});
                 AttentionPagedBatch(query, pastKey, pastValue, qs, ps, pages, last,

@@ -832,7 +832,7 @@ bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &al
 }
 
 bool CanBatchQsa(const Data &input, DataType activation, int indexKvHeads, int headDim) {
-    return input.dataDevice == CUDA && activation == FLOAT16 && indexKvHeads == 1 &&
+    return input.dataDevice == CUDA && (activation == FLOAT16 || activation == BFLOAT16) && indexKvHeads == 1 &&
            (headDim == 128 || headDim == 256);
 }
 bool CanCompressQsa(int sequence, int ratio, int headDim, int rotaryDim) {
