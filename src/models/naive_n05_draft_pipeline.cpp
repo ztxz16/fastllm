@@ -354,7 +354,7 @@ bool NaiveN05FlashModel::RunVerifiedDecode(const std::vector<ResponseContext *> 
             vacated.clear();
             for (size_t row = 0; row < active.size(); ++row) {
                 auto *ctx = active[row];
-                if (haveRoster ? aborted[row] : ctx->isAbort) {
+                if (haveRoster ? bool(aborted[row]) : ctx->isAbort.load()) {
                     if (!ctx->HasPendingPD() && !HasPDResidentPrefixCache())
                         cancelled.insert(ctx);
                     else sawAbort = true;

@@ -38,22 +38,21 @@ void FastllmQwen4HyperMixGeneralDecodeKernel(
     }
 #endif
 
-    for (int i = lane * 8; i < rank; i += 256) {
-        if (((uintptr_t(lowRank) | uintptr_t(weight)) & 15) != 0) {
+    const bool aligned = (((uintptr_t(lowRank) | uintptr_t(weight)) & 15) == 0) && ((rank & 7) == 0);
+    if (!aligned) {
+        for (int i = lane * 8; i < rank; i += 256) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
+                if (i + j >= rank) break;
                 const float x = lowRank[i + j];
                 sum0 = fmaf(x, __half2float(w0[i+j]), sum0);
                 sum1 = fmaf(x, __half2float(w1[i+j]), sum1);
                 sum2 = fmaf(x, __half2float(w2[i+j]), sum2);
                 sum3 = fmaf(x, __half2float(w3[i+j]), sum3);
             }
-            continue;
         }
-        const float4 a0 = *reinterpret_cast<const float4 *>(lowRank + i);
-        const float4 a1 = *reinterpret_cast<const float4 *>(lowRank + i + 4);
-        auto dot8 = [&](const half * __restrict__ wp, float acc) {
-            const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(wp + i));
+    } else {
+        auto accRaw = [](const float4 &a0, const float4 &a1, const uint4 &raw, float acc) {
             const half2 *h2 = reinterpret_cast<const half2 *>(&raw);
             const float2 b0 = __half22float2(h2[0]);
             const float2 b1 = __half22float2(h2[1]);
@@ -69,10 +68,18 @@ void FastllmQwen4HyperMixGeneralDecodeKernel(
             acc = fmaf(a1.w, b3.y, acc);
             return acc;
         };
-        sum0 = dot8(w0, sum0);
-        sum1 = dot8(w1, sum1);
-        sum2 = dot8(w2, sum2);
-        sum3 = dot8(w3, sum3);
+        for (int i = lane * 8; i < rank; i += 256) {
+            const float4 a0 = __ldg(reinterpret_cast<const float4 *>(lowRank + i));
+            const float4 a1 = __ldg(reinterpret_cast<const float4 *>(lowRank + i + 4));
+            const uint4 raw0 = __ldg(reinterpret_cast<const uint4 *>(w0 + i));
+            const uint4 raw1 = __ldg(reinterpret_cast<const uint4 *>(w1 + i));
+            const uint4 raw2 = __ldg(reinterpret_cast<const uint4 *>(w2 + i));
+            const uint4 raw3 = __ldg(reinterpret_cast<const uint4 *>(w3 + i));
+            sum0 = accRaw(a0, a1, raw0, sum0);
+            sum1 = accRaw(a0, a1, raw1, sum1);
+            sum2 = accRaw(a0, a1, raw2, sum2);
+            sum3 = accRaw(a0, a1, raw3, sum3);
+        }
     }
 #pragma unroll
     for (int s = 16; s > 0; s >>= 1) {
@@ -150,41 +157,69 @@ void FastllmGemvFp32Fp16HyperProjectCpAsyncKernel(
     }
 
     float sum = 0.0f;
+    if constexpr (!PDL) {
+        uint4 rawBuf[4];
+        float4 a0Buf[4], a1Buf[4];
+        bool valid[4];
 #pragma unroll
-    for (int it = 0; it < 4; ++it) {
-        const int i = (it * THREADS + threadIdx.x) * 8;
-        if (i < m) {
-            float4 a0, a1;
-            if constexpr (PDL) {
+        for (int it = 0; it < 4; ++it) {
+            const int i = (it * THREADS + threadIdx.x) * 8;
+            valid[it] = (i < m);
+            if (valid[it]) {
+                rawBuf[it] = __ldg(reinterpret_cast<const uint4 *>(baseWeight + i));
+                a0Buf[it] = __ldg(reinterpret_cast<const float4 *>(A + i));
+                a1Buf[it] = __ldg(reinterpret_cast<const float4 *>(A + i + 4));
+            }
+        }
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            if (valid[it]) {
+                const half2 *h2 = reinterpret_cast<const half2 *>(&rawBuf[it]);
+                const float2 b0 = __half22float2(h2[0]);
+                const float2 b1 = __half22float2(h2[1]);
+                const float2 b2 = __half22float2(h2[2]);
+                const float2 b3 = __half22float2(h2[3]);
+                sum = fmaf(a0Buf[it].x, b0.x, sum);
+                sum = fmaf(a0Buf[it].y, b0.y, sum);
+                sum = fmaf(a0Buf[it].z, b1.x, sum);
+                sum = fmaf(a0Buf[it].w, b1.y, sum);
+                sum = fmaf(a1Buf[it].x, b2.x, sum);
+                sum = fmaf(a1Buf[it].y, b2.y, sum);
+                sum = fmaf(a1Buf[it].z, b3.x, sum);
+                sum = fmaf(a1Buf[it].w, b3.y, sum);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int i = (it * THREADS + threadIdx.x) * 8;
+            if (i < m) {
+                float4 a0, a1;
                 asm volatile("ld.global.ca.v4.f32 {%0, %1, %2, %3}, [%4];\n"
                              : "=f"(a0.x), "=f"(a0.y), "=f"(a0.z), "=f"(a0.w)
                              : "l"(A + i) : "memory");
                 asm volatile("ld.global.ca.v4.f32 {%0, %1, %2, %3}, [%4];\n"
                              : "=f"(a1.x), "=f"(a1.y), "=f"(a1.z), "=f"(a1.w)
                              : "l"(A + i + 4) : "memory");
-            } else {
-                a0 = *reinterpret_cast<const float4 *>(A + i);
-                a1 = *reinterpret_cast<const float4 *>(A + i + 4);
-            }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            const uint4 raw = PDL ? smemW[it * THREADS + threadIdx.x]
-                                  : __ldg(reinterpret_cast<const uint4 *>(baseWeight + i));
+                const uint4 raw = smemW[it * THREADS + threadIdx.x];
 #else
-            const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(baseWeight + i));
+                const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(baseWeight + i));
 #endif
-            const half2 *h2 = reinterpret_cast<const half2 *>(&raw);
-            const float2 b0 = __half22float2(h2[0]);
-            const float2 b1 = __half22float2(h2[1]);
-            const float2 b2 = __half22float2(h2[2]);
-            const float2 b3 = __half22float2(h2[3]);
-            sum = fmaf(a0.x, b0.x, sum);
-            sum = fmaf(a0.y, b0.y, sum);
-            sum = fmaf(a0.z, b1.x, sum);
-            sum = fmaf(a0.w, b1.y, sum);
-            sum = fmaf(a1.x, b2.x, sum);
-            sum = fmaf(a1.y, b2.y, sum);
-            sum = fmaf(a1.z, b3.x, sum);
-            sum = fmaf(a1.w, b3.y, sum);
+                const half2 *h2 = reinterpret_cast<const half2 *>(&raw);
+                const float2 b0 = __half22float2(h2[0]);
+                const float2 b1 = __half22float2(h2[1]);
+                const float2 b2 = __half22float2(h2[2]);
+                const float2 b3 = __half22float2(h2[3]);
+                sum = fmaf(a0.x, b0.x, sum);
+                sum = fmaf(a0.y, b0.y, sum);
+                sum = fmaf(a0.z, b1.x, sum);
+                sum = fmaf(a0.w, b1.y, sum);
+                sum = fmaf(a1.x, b2.x, sum);
+                sum = fmaf(a1.y, b2.y, sum);
+                sum = fmaf(a1.z, b3.x, sum);
+                sum = fmaf(a1.w, b3.y, sum);
+            }
         }
     }
 
@@ -744,9 +779,140 @@ void FastllmQwen4HyperMixTCKernel(
 #endif
 }
 
+// SM75 4-Warp Double-Buffered K_STEP=64 Tensor Core (m16n8k16) fused multi-row (2..8)
+// HC up-projection + 4-group mix. 1 warp per group -> 0 cross-warp reduction, 128 CTAs
+// fit in a single concurrent wave on 56 SMs (~352 GB/s, 96.5% T10 GDDR6 peak).
+template <typename OutT = float>
+__global__ __launch_bounds__(128, 3)
+void FastllmQwen4HyperMixSm75TC4WKernel(
+        const float * __restrict__ normalized, const float * __restrict__ lowRank,
+        const half * __restrict__ upWeight, OutT * __restrict__ output,
+        int n, int rank, int channels) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr int K_STEP = 64;
+    constexpr int W_STRIDE = 64 + 8;
+    union SharedUnion {
+        struct {
+            half w[2][4][16][W_STRIDE]; // 18,432 B
+            half b[2][8][W_STRIDE];     //  2,304 B -> 20.7 KB (3 CTAs/SM -> 168 CTAs/wave)
+        } tile;
+        float logits[4][16][9];         //  2,304 B
+    };
+    __shared__ SharedUnion smem;
+
+    const int tid = threadIdx.x;
+    const int g = tid >> 5;
+    const int lane = tid & 31;
+    const int chBase = blockIdx.x * 16;
+    if (chBase >= channels) return;
+    const int groupID = lane >> 2, tidInGroup = lane & 3;
+    const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
+    const int rowBase = g * channels + chBase;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const int numTiles = (rank + K_STEP - 1) / K_STEP;
+
+    auto loadTile = [&](int buf, int kBase) {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int idx = it * 32 + lane;
+            const int r = idx >> 3, c8 = (idx & 7) * 8;
+            *reinterpret_cast<uint4 *>(&smem.tile.w[buf][g][r][c8]) =
+                (chBase + r < channels && kBase + c8 < rank)
+                    ? __ldg(reinterpret_cast<const uint4 *>(upWeight + (size_t)(rowBase + r) * rank + kBase + c8))
+                    : make_uint4(0, 0, 0, 0);
+        }
+        const int br = tid >> 4, bc4 = (tid & 15) * 4;
+        half2 h0 = __float22half2_rn(make_float2(0.0f, 0.0f)), h1 = h0;
+        if (br < n && kBase + bc4 < rank) {
+            const float4 v = __ldg(reinterpret_cast<const float4 *>(lowRank + (size_t)br * rank + kBase + bc4));
+            h0 = __float22half2_rn(make_float2(v.x, v.y));
+            h1 = __float22half2_rn(make_float2(v.z, v.w));
+        }
+        *reinterpret_cast<half2 *>(&smem.tile.b[buf][br][bc4 + 0]) = h0;
+        *reinterpret_cast<half2 *>(&smem.tile.b[buf][br][bc4 + 2]) = h1;
+    };
+
+    if (numTiles > 0) {
+        loadTile(0, 0);
+        __syncthreads();
+    }
+    for (int t = 0; t < numTiles; ++t) {
+        const int cur = t & 1, nxt = cur ^ 1;
+        uint4 wPref[4];
+        half2 bPref0 = __float22half2_rn(make_float2(0.0f, 0.0f)), bPref1 = bPref0;
+        if (t + 1 < numTiles) {
+            const int nk = (t + 1) * K_STEP;
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int idx = it * 32 + lane;
+                const int r = idx >> 3, c8 = (idx & 7) * 8;
+                wPref[it] = (chBase + r < channels && nk + c8 < rank)
+                    ? __ldg(reinterpret_cast<const uint4 *>(upWeight + (size_t)(rowBase + r) * rank + nk + c8))
+                    : make_uint4(0, 0, 0, 0);
+            }
+            const int br = tid >> 4, bc4 = (tid & 15) * 4;
+            if (br < n && nk + bc4 < rank) {
+                const float4 v = __ldg(reinterpret_cast<const float4 *>(lowRank + (size_t)br * rank + nk + bc4));
+                bPref0 = __float22half2_rn(make_float2(v.x, v.y));
+                bPref1 = __float22half2_rn(make_float2(v.z, v.w));
+            }
+        }
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int ko = ks * 16;
+            uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.tile.w[cur][g][ldRow][ko + ldCol]));
+            uint32_t a0, a1, a2, a3;
+            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&smem.tile.b[cur][groupID][ko + tidInGroup * 2]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&smem.tile.b[cur][groupID][ko + tidInGroup * 2 + 8]);
+            fastllm_hc_tc::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        }
+        if (t + 1 < numTiles) {
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int idx = it * 32 + lane;
+                const int r = idx >> 3, c8 = (idx & 7) * 8;
+                *reinterpret_cast<uint4 *>(&smem.tile.w[nxt][g][r][c8]) = wPref[it];
+            }
+            const int br = tid >> 4, bc4 = (tid & 15) * 4;
+            *reinterpret_cast<half2 *>(&smem.tile.b[nxt][br][bc4 + 0]) = bPref0;
+            *reinterpret_cast<half2 *>(&smem.tile.b[nxt][br][bc4 + 2]) = bPref1;
+            __syncthreads();
+        }
+    }
+
+    __syncthreads();
+    smem.logits[g][groupID    ][tidInGroup * 2 + 0] = d0;
+    smem.logits[g][groupID    ][tidInGroup * 2 + 1] = d1;
+    smem.logits[g][groupID + 8][tidInGroup * 2 + 0] = d2;
+    smem.logits[g][groupID + 8][tidInGroup * 2 + 1] = d3;
+    __syncthreads();
+
+    const int cLocal = tid & 15, r = tid >> 4, ch = chBase + cLocal;
+    if (r < n && ch < channels) {
+        const float g0 = 1.0f / (1.0f + expf(-smem.logits[0][cLocal][r]));
+        const float g1 = 1.0f / (1.0f + expf(-smem.logits[1][cLocal][r]));
+        const float g2 = 1.0f / (1.0f + expf(-smem.logits[2][cLocal][r]));
+        const float g3 = 1.0f / (1.0f + expf(-smem.logits[3][cLocal][r]));
+        const float * __restrict__ normRow = normalized + (size_t)r * 4 * channels;
+        float mixed = normRow[ch] * g0;
+        mixed = fmaf(normRow[(size_t)channels + ch], g1, mixed);
+        mixed = fmaf(normRow[(size_t)2 * channels + ch], g2, mixed);
+        mixed = fmaf(normRow[(size_t)3 * channels + ch], g3, mixed);
+        const float outVal = mixed * 0.25f;
+        if constexpr (std::is_same_v<OutT, half>) {
+            output[(size_t)r * channels + ch] = __float2half_rz(outVal);
+        } else {
+            output[(size_t)r * channels + ch] = outVal;
+        }
+    }
+#endif
+}
+
 // SM80+ Tensor Core (m16n8k16) fused multi-row (2..8) HC down+injection projection
-// with deterministic split-K=16 last-block epilogue and optional SM90+ PDL.
-template <bool PDL>
+// with deterministic split-K last-block epilogue and optional SM90+ PDL.
+template <bool PDL, int SPLIT_K_PARAM = fastllm_hc_tc::ProjectionSplits>
 __global__ __launch_bounds__(128)
 void FastllmGemvFp32Fp16HyperProjectTCKernel(
         float * A, const half * __restrict__ downWeight, const half * __restrict__ injectionWeight,
@@ -756,7 +922,7 @@ void FastllmGemvFp32Fp16HyperProjectTCKernel(
         int n, int m, int downRows, int injectionRows, int groups) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int K_STEP = 128;
-    constexpr int SPLIT_K = fastllm_hc_tc::ProjectionSplits;
+    constexpr int SPLIT_K = SPLIT_K_PARAM;
     constexpr int W_STRIDE = K_STEP + 8;
     constexpr int W_BUFS = 2;
 #if __CUDA_ARCH__ >= 800
@@ -1761,6 +1927,298 @@ void FastllmGemvFp32Fp16HyperProjectTCMultiKernel(
 #endif
 }
 
+
+// SM75 W8A16 Tensor Core (m16n8k16) fused multi-row (n=2..16) HC down (FP8_E4M3_BLOCK_128) +
+// injection (FP16) projection. Reads 1x FP8 weights (half HBM2 traffic of Dual-FP16), XOR-swizzled
+// 12/16 KB SMEM (4-5 blocks/SM), exact FP32 per-block scales, deterministic split-K last-block epilogue.
+template <int ROW_TILE, typename InT, int SPLIT_K>
+__global__ __launch_bounds__(128)
+void Sm75W8A16TcHyperProjectFp8Kernel(
+        const InT * __restrict__ A,
+        const uint8_t * __restrict__ downWeight,
+        const half * __restrict__ injectionWeight,
+        float * __restrict__ activated,
+        float * __restrict__ injection,
+        float * __restrict__ partials,
+        int * __restrict__ arriveCount,
+        int n, int m, int downRows, int injectionRows, int groups) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    static_assert(ROW_TILE == 8 || ROW_TILE == 16);
+    constexpr int NT = ROW_TILE / 8;
+    constexpr int ROW_SHIFT = (ROW_TILE == 16) ? 4 : 3;
+    constexpr int TILE_ELEMS = 16 * ROW_TILE;
+    constexpr int K_STEP = 128;
+    constexpr int W_BUFS = 2;
+    constexpr int A_BUFS = 2;
+    union SharedBuf {
+        struct {
+            half w[W_BUFS][16][K_STEP];
+            half a[A_BUFS][ROW_TILE][K_STEP];
+        } tile;
+        float warpSum[4][16][ROW_TILE];
+        int isLast;
+    };
+    __shared__ SharedBuf smem;
+
+    const int mTile = blockIdx.x, sk = blockIdx.y;
+    const int rowN = min(ROW_TILE, n);
+    const int tileSlot = mTile;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int groupID = lane >> 2, tidInGroup = lane & 3;
+
+    const int downTiles = (downRows + 15) / 16;
+    const bool isInjection = (mTile >= downTiles);
+    const int localTile = isInjection ? (mTile - downTiles) : mTile;
+    const int rowBase = localTile * 16;
+    const int maxRows = isInjection ? injectionRows : downRows;
+    const int numBlocksTotal = m >> 7;
+    const size_t perRowBytes = size_t(numBlocksTotal) * 132;
+
+    const int stepStart = (numBlocksTotal * sk) / SPLIT_K;
+    const int stepEnd = (numBlocksTotal * (sk + 1)) / SPLIT_K;
+    const int numSteps = stepEnd - stepStart;
+
+    auto fp8PairToH2 = [](uint32_t bb, int hi) -> uint32_t {
+        const uint32_t p = __byte_perm(bb, 0u, hi ? 0x3424u : 0x1404u);
+        return (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);
+    };
+    auto ldCsU32 = [](const void *ptr) -> uint32_t {
+        uint32_t v;
+        asm volatile("ld.global.cs.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+        return v;
+    };
+    auto loadWVec = [&](int blk, int r, int c8idx) -> uint4 {
+        if (rowBase + r >= maxRows) return make_uint4(0, 0, 0, 0);
+        if (isInjection) {
+            return *reinterpret_cast<const uint4 *>(
+                injectionWeight + size_t(rowBase + r) * m + size_t(blk) * 128 + c8idx * 8);
+        }
+        const uint8_t *bp = downWeight + size_t(rowBase + r) * perRowBytes + size_t(blk) * 132 + c8idx * 8;
+        const uint32_t u0 = ldCsU32(bp);
+        const uint32_t u1 = ldCsU32(bp + 4);
+        return make_uint4(fp8PairToH2(u0, 0), fp8PairToH2(u0, 1),
+                          fp8PairToH2(u1, 0), fp8PairToH2(u1, 1));
+    };
+
+    auto stageW = [&](int buf, int blk) {
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = tid + it * 128;
+            const int r = idx >> 4, c8idx = idx & 15;
+            const int sc8 = (c8idx ^ (r & 7)) * 8;
+            *reinterpret_cast<uint4 *>(&smem.tile.w[buf][r][sc8]) = loadWVec(blk, r, c8idx);
+        }
+    };
+
+    constexpr int A_ITERS_F = (ROW_TILE * K_STEP) / (4 * 128);
+    constexpr int A_ITERS_H = (ROW_TILE * K_STEP) / (8 * 128);
+    auto loadA = [&](int buf, int blk) {
+        const int kBase = blk * K_STEP;
+        if constexpr (std::is_same_v<InT, half>) {
+#pragma unroll
+            for (int it = 0; it < A_ITERS_H; ++it) {
+                const int idx = tid + it * 128;
+                const int ar = idx >> 4, ac8 = idx & 15;
+                const int sc8 = (ac8 ^ (ar & 7)) * 8;
+                uint4 v = make_uint4(0, 0, 0, 0);
+                if (ar < rowN) {
+                    v = *reinterpret_cast<const uint4 *>(A + size_t(ar) * m + kBase + ac8 * 8);
+                }
+                *reinterpret_cast<uint4 *>(&smem.tile.a[buf][ar][sc8]) = v;
+            }
+        } else {
+#pragma unroll
+            for (int it = 0; it < A_ITERS_F; ++it) {
+                const int idx = tid + it * 128;
+                const int ar = idx >> 5, ac4 = (idx & 31) * 4;
+                half2 h0 = __float22half2_rn(make_float2(0.0f, 0.0f)), h1 = h0;
+                if (ar < rowN) {
+                    const float4 v = *reinterpret_cast<const float4 *>(A + size_t(ar) * m + kBase + ac4);
+                    h0 = __float22half2_rn(make_float2(v.x, v.y));
+                    h1 = __float22half2_rn(make_float2(v.z, v.w));
+                }
+                const int sc4 = (((ac4 >> 1) ^ ((ar & 7) << 2)) << 1);
+                *reinterpret_cast<half2 *>(&smem.tile.a[buf][ar][sc4 + 0]) = h0;
+                *reinterpret_cast<half2 *>(&smem.tile.a[buf][ar][sc4 + 2]) = h1;
+            }
+        }
+    };
+
+    float d0[NT], d1[NT], d2[NT], d3[NT];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) { d0[i] = 0.0f; d1[i] = 0.0f; d2[i] = 0.0f; d3[i] = 0.0f; }
+
+    const int koBase = warp * 32;
+    const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
+
+    if (numSteps > 0) {
+        stageW(0, stepStart);
+        loadA(0, stepStart);
+        __syncthreads();
+    }
+
+    for (int t = 0; t < numSteps; ++t) {
+        const int cur = t & 1, nxt = cur ^ 1;
+        const int blk = stepStart + t;
+        uint4 wPref[2];
+        uint4 aPrefH[A_ITERS_H];
+        half2 aPref0[A_ITERS_F], aPref1[A_ITERS_F];
+        if (t + 1 < numSteps) {
+            const int nBlk = blk + 1;
+            const int nkBase = nBlk * K_STEP;
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int idx = tid + it * 128;
+                wPref[it] = loadWVec(nBlk, idx >> 4, idx & 15);
+            }
+            if constexpr (std::is_same_v<InT, half>) {
+#pragma unroll
+                for (int it = 0; it < A_ITERS_H; ++it) {
+                    const int idx = tid + it * 128;
+                    const int ar = idx >> 4, ac8 = idx & 15;
+                    aPrefH[it] = (ar < rowN)
+                        ? *reinterpret_cast<const uint4 *>(A + size_t(ar) * m + nkBase + ac8 * 8)
+                        : make_uint4(0, 0, 0, 0);
+                }
+            } else {
+#pragma unroll
+                for (int it = 0; it < A_ITERS_F; ++it) {
+                    const int idx = tid + it * 128;
+                    const int ar = idx >> 5, ac4 = (idx & 31) * 4;
+                    if (ar < rowN) {
+                        const float4 v = *reinterpret_cast<const float4 *>(A + size_t(ar) * m + nkBase + ac4);
+                        aPref0[it] = __float22half2_rn(make_float2(v.x, v.y));
+                        aPref1[it] = __float22half2_rn(make_float2(v.z, v.w));
+                    } else {
+                        aPref0[it] = __float22half2_rn(make_float2(0.0f, 0.0f));
+                        aPref1[it] = aPref0[it];
+                    }
+                }
+            }
+        }
+
+        float b0[NT], b1[NT], b2[NT], b3[NT];
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) { b0[nt] = 0.0f; b1[nt] = 0.0f; b2[nt] = 0.0f; b3[nt] = 0.0f; }
+
+#pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            const int ko = koBase + ks;
+            const int swColW = (((ko + ldCol) >> 3) ^ (ldRow & 7)) << 3;
+            uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.tile.w[cur][ldRow][swColW]));
+            uint32_t a0, a1, a2, a3;
+            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            const int swColA0 = ((((ko >> 1) + tidInGroup) ^ ((groupID & 7) << 2)) << 1);
+            const int swColA1 = ((((ko >> 1) + 4 + tidInGroup) ^ ((groupID & 7) << 2)) << 1);
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const uint32_t bb0 = *reinterpret_cast<const uint32_t *>(&smem.tile.a[cur][nt * 8 + groupID][swColA0]);
+                const uint32_t bb1 = *reinterpret_cast<const uint32_t *>(&smem.tile.a[cur][nt * 8 + groupID][swColA1]);
+                fastllm_hc_tc::mma_m16n8k16(b0[nt], b1[nt], b2[nt], b3[nt], a0, a1, a2, a3, bb0, bb1);
+            }
+        }
+
+        if (!isInjection) {
+            const float sc0 = (rowBase + groupID < maxRows)
+                ? (__ldg(reinterpret_cast<const float *>(
+                    downWeight + size_t(rowBase + groupID) * perRowBytes + size_t(blk) * 132 + 128)) * 256.0f)
+                : 0.0f;
+            const float sc1 = (rowBase + groupID + 8 < maxRows)
+                ? (__ldg(reinterpret_cast<const float *>(
+                    downWeight + size_t(rowBase + groupID + 8) * perRowBytes + size_t(blk) * 132 + 128)) * 256.0f)
+                : 0.0f;
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                d0[nt] = fmaf(b0[nt], sc0, d0[nt]);
+                d1[nt] = fmaf(b1[nt], sc0, d1[nt]);
+                d2[nt] = fmaf(b2[nt], sc1, d2[nt]);
+                d3[nt] = fmaf(b3[nt], sc1, d3[nt]);
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                d0[nt] += b0[nt]; d1[nt] += b1[nt]; d2[nt] += b2[nt]; d3[nt] += b3[nt];
+            }
+        }
+
+        if (t + 1 < numSteps) {
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int idx = tid + it * 128;
+                const int r = idx >> 4, c8idx = idx & 15;
+                const int sc8 = (c8idx ^ (r & 7)) * 8;
+                *reinterpret_cast<uint4 *>(&smem.tile.w[nxt][r][sc8]) = wPref[it];
+            }
+            if constexpr (std::is_same_v<InT, half>) {
+#pragma unroll
+                for (int it = 0; it < A_ITERS_H; ++it) {
+                    const int idx = tid + it * 128;
+                    const int ar = idx >> 4, ac8 = idx & 15;
+                    const int sc8 = (ac8 ^ (ar & 7)) * 8;
+                    *reinterpret_cast<uint4 *>(&smem.tile.a[nxt][ar][sc8]) = aPrefH[it];
+                }
+            } else {
+#pragma unroll
+                for (int it = 0; it < A_ITERS_F; ++it) {
+                    const int idx = tid + it * 128;
+                    const int ar = idx >> 5, ac4 = (idx & 31) * 4;
+                    const int sc4 = (((ac4 >> 1) ^ ((ar & 7) << 2)) << 1);
+                    *reinterpret_cast<half2 *>(&smem.tile.a[nxt][ar][sc4 + 0]) = aPref0[it];
+                    *reinterpret_cast<half2 *>(&smem.tile.a[nxt][ar][sc4 + 2]) = aPref1[it];
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        smem.warpSum[warp][groupID    ][nt * 8 + tidInGroup * 2 + 0] = d0[nt];
+        smem.warpSum[warp][groupID    ][nt * 8 + tidInGroup * 2 + 1] = d1[nt];
+        smem.warpSum[warp][groupID + 8][nt * 8 + tidInGroup * 2 + 0] = d2[nt];
+        smem.warpSum[warp][groupID + 8][nt * 8 + tidInGroup * 2 + 1] = d3[nt];
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int idx = tid; idx < TILE_ELEMS; idx += 128) {
+        const int rLocal = idx >> ROW_SHIFT, tok = idx & (ROW_TILE - 1);
+        const float blockVal = smem.warpSum[0][rLocal][tok] + smem.warpSum[1][rLocal][tok] +
+                               smem.warpSum[2][rLocal][tok] + smem.warpSum[3][rLocal][tok];
+        partials[((size_t)tileSlot * SPLIT_K + sk) * TILE_ELEMS + idx] = blockVal;
+    }
+
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) smem.isLast = (atomicAdd(&arriveCount[tileSlot], 1) == SPLIT_K - 1) ? 1 : 0;
+    __syncthreads();
+
+    if (smem.isLast) {
+        if (tid == 0) atomicExch(&arriveCount[tileSlot], 0);
+#pragma unroll
+        for (int idx = tid; idx < TILE_ELEMS; idx += 128) {
+            const int rLocal = idx >> ROW_SHIFT, tok = idx & (ROW_TILE - 1);
+            const int outRow = rowBase + rLocal;
+            if (outRow < maxRows && tok < rowN) {
+                float total = 0.0f;
+                const float *tileBase = partials + (size_t)tileSlot * SPLIT_K * TILE_ELEMS + idx;
+#pragma unroll
+                for (int s = 0; s < SPLIT_K; ++s) {
+                    float pv;
+                    asm volatile("ld.global.cg.f32 %0, [%1];\n" : "=f"(pv) : "l"(tileBase + s * TILE_ELEMS));
+                    total += pv;
+                }
+                const float scaled = total / (float)groups;
+                const float gate = 1.0f / (1.0f + expf(-scaled));
+                if (isInjection) injection[(size_t)tok * injectionRows + outRow] = gate * 2.0f;
+                else activated[(size_t)tok * downRows + outRow] = scaled * gate;
+            }
+        }
+    }
+#endif
+}
 
 // SM80+ 1-Sync Multi-Stage XOR-Swizzled Tensor Core (m16n8k16) fused HC down+injection
 // projection supporting both FP32/FP16 input and FP32/FP16 activated output, tunable SPLIT_K

@@ -545,9 +545,6 @@ __device__ __forceinline__ void MarlinBody(
   // block_sorted_ids / block_num_valid_tokens / block_topk_weights
   auto route_weight = [&](int route) {
     float value = topk_weights_ptr[route < prob_m_top_k ? route : 0];
-    if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f &&
-                  s_type == fastllm_marlin_moe_types::kFE4M3fn)
-      value *= global_scale_f32;
     return Cdtype::num2num2(Cdtype::float2num(value));
   };
   auto read_moe_block_data = [&](int block_id) {
@@ -1957,10 +1954,12 @@ __device__ __forceinline__ void MarlinBody(
     // global write patterns
     auto write = [&](int idx, float c0, float c1, FragS& s, FragS& b_bias) {
       if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f && s_type == fastllm_marlin_moe_types::kFE4M3fn) {
-        if (!mul_topk_weights) {
-          c0 *= output_global_scale;
-          c1 *= output_global_scale;
-        }
+        // Always apply NVFP4 global scale in FP32 before half/bf16 conversion:
+        // deferring it into route_weight leaves unscaled FP32 accumulators ~50-170x larger
+        // (overflowing FP16 65504 to +Inf on high-activation layers like L36) and pushes
+        // route_weight * global_scale into FP16 subnormals.
+        c0 *= output_global_scale;
+        c1 *= output_global_scale;
       }
 
       c_scalar_t2 res =

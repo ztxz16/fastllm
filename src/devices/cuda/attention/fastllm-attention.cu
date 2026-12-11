@@ -1,6 +1,7 @@
 #include <type_traits>
 #include "devices/cuda/fastllm-dflash-graph.h"
 #include "fastllm-attention-common.cuh"
+#include "utils/prefix_cache_logging.h"
 
 #ifdef FASTLLM_ENABLE_FLASHINFER
 #include "devices/cuda/fastllm-dense-prefill.cuh"
@@ -902,7 +903,7 @@ __global__ __launch_bounds__(THREADS) void FastllmMaskedSoftmaxHalfVec8Kernel(
         if (vi < numVecs) {
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                float e = exp2f(vals[v][k] * LOG2E - maxLog2);
+                float e = (vals[v][k] > -9000.0f) ? exp2f(vals[v][k] * LOG2E - maxLog2) : 0.0f;
                 vals[v][k] = e;
                 localSum += e;
             }
@@ -941,10 +942,10 @@ static void LaunchHalfAttentionSoftmax(half *scores, const half *mask, int rows,
         (uintptr_t(scores) & 15u) == 0u &&
         (!mask || ((uintptr_t(mask) & 15u) == 0u && (maskBatchStride & 7u) == 0u && (maskRowStride & 7u) == 0u))) {
         if (keys <= 2048) {
-            FastllmMaskedSoftmaxHalfVec8Kernel<256, 1><<<rows, 256>>>(
+            FastllmMaskedSoftmaxHalfVec8Kernel<256, 1><<<rows, 256, 0, cudaStreamPerThread>>>(
                 scores, mask, queries, keys, headsPerMask, maskBatchStride, maskRowStride);
         } else {
-            FastllmMaskedSoftmaxHalfVec8Kernel<512, 1><<<rows, 512>>>(
+            FastllmMaskedSoftmaxHalfVec8Kernel<512, 1><<<rows, 512, 0, cudaStreamPerThread>>>(
                 scores, mask, queries, keys, headsPerMask, maskBatchStride, maskRowStride);
         }
         return;
@@ -952,10 +953,10 @@ static void LaunchHalfAttentionSoftmax(half *scores, const half *mask, int rows,
     auto launch = [&](auto block) {
         constexpr int threads = decltype(block)::value;
         if (mask) {
-            FastllmMaskedSoftmaxHalfKernel<threads><<<rows, threads>>>(
+            FastllmMaskedSoftmaxHalfKernel<threads><<<rows, threads, 0, cudaStreamPerThread>>>(
                 scores, mask, queries, keys, headsPerMask, maskBatchStride, maskRowStride);
         } else {
-            FastllmSoftmaxKernelInner1<threads><<<rows, threads>>>(scores, scores, rows, keys);
+            FastllmSoftmaxKernelInner1<threads><<<rows, threads, 0, cudaStreamPerThread>>>(scores, scores, rows, keys);
         }
     };
     if (keys < 8) launch(std::integral_constant<int, 1>{});

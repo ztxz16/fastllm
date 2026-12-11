@@ -165,6 +165,10 @@ void *FastllmCudaPrepareOutput(fastllm::Data &output);
 void FastllmCudaFinishInput(const fastllm::Data &input, void *data);
 void FastllmCudaFinishOutput(fastllm::Data &output, void *data);
 cublasHandle_t getFastllmCublasHandle();
+// The calling thread gets its own cuBLAS handle per device (used by the background vision worker).
+void FastllmCudaUsePrivateCublasHandle(bool enable);
+// Frees on this device become stream-ordered for every thread (background vision encode shares the device).
+void FastllmCudaEnableDeferredFreeDevice(int device);
 // Separate, immutable precision mode for BF16 output with FP32 reductions.
 // Returns null if unsupported or first requested during graph capture.
 cublasHandle_t getFastllmCublasFp32ReductionHandle();
@@ -179,6 +183,7 @@ void FastllmCudaSyncCurrentThreadStream();
 void FastllmInitCublas(void);
 
 void *FastllmCudaStreamCreate(bool nonBlocking = true);
+void *FastllmCudaStreamCreateLowestPriority();
 void *FastllmCudaStreamCreateHighPriority(bool nonBlocking = true);
 void FastllmCudaStreamDestroy(void *stream);
 void FastllmCudaStreamSynchronize(void *stream);
@@ -197,6 +202,9 @@ bool FastllmCudaEventComplete(void *event);
 float FastllmCudaEventElapsedTime(void *start, void *end);
 void FastllmCudaStreamWaitEvent(void *stream, void *event);
 void FastllmCudaCurrentThreadStreamWaitEvent(void *event);
+// §④：非阻塞就绪查询（1=已就绪 0=未就绪 -1=错误）。D2-stream 的 EventReady 需要它；
+// 没有它就只能退化成 cudaEventSynchronize 阻塞等待（PumpCopy 线程会被占住）。
+int FastllmCudaEventQuery(void *event);
 
 bool FastllmCudaGraphBeginCapture();
 // Register a stream joined to an existing capture by a cross-device event.
@@ -326,6 +334,7 @@ void FastllmCudaMallocBigBuffer(size_t size);
 void FastllmCudaClearBigBuffer();
 // Bounded workspace reuse for models that explicitly opt in between forwards.
 void FastllmCudaTrimBigBuffer();
+void FastllmCudaTrimBigBufferCurrentDevice();
 void FastllmCudaClearBigBufferCurrentDevice();
 void FastllmCudaClearBigBufferAll();
 #ifdef __CUDACC__
@@ -373,6 +382,14 @@ bool FastllmCudaIsWeightSlabPointer(const void *pointer);
 void FastllmCudaMemPoolStats();
 void * FastllmCudaDirectMalloc(size_t size);
 void FastllmCudaDirectFree(void *ret);
+// 权重源分片竞技场：compact NVFP4 专家分片数量极大（每层每 rank 1024 个），逐个
+// cudaMalloc/cudaFree 在接近满载的卡上要 90~240us/次，累计可超过 90s。这里按
+// (device, layer) 用固定大小块链 + 用户态 bump 切片，把分配/释放次数从约 25 万降到几千。
+// 用法：分片分配前 SetCudaWeightArenaLayer(layer)，整层重排完成后 ReleaseCudaWeightArena(layer)。
+void SetCudaWeightArenaLayer(int layer);
+void *TryAllocateFromCudaWeightArena(size_t bytes);
+bool FreeCudaWeightArenaPointer(void *pointer);
+void ReleaseCudaWeightArena(int layer);
 void FastllmCudaMemset0(void *ret, size_t size);
 void FastllmCudaMemset0AsyncCurrentThread(void *ret, size_t size);
 
@@ -382,6 +399,8 @@ void FastllmCudaMemset0AsyncCurrentThread(void *ret, size_t size);
 // pool storage and registered capture can pin it for the lifetime of the graph.
 // Pass the returned ownership flag to Release after the last use on the stream.
 void *FastllmBorrowCudaTempBuffer(size_t needBytes, size_t *outBytes, bool *outOwn);
+// The calling thread borrows scratch from its own per-device buffer (background vision worker).
+void FastllmCudaUsePrivateScratch(bool enable);
 void FastllmReleaseCudaTempBuffer(void *ptr, bool own);
 
 // 借用 FlashInfer 的 d_float_workspace 作为临时 scratch（例如 INT4 反量化为 FP16 的临时缓冲）。
@@ -1786,6 +1805,8 @@ float *FastllmCudaBlockFp8Scales(fastllm::Data &weight);
 void FastllmCudaUnpackBlockFp8LinearWeight(fastllm::Data &weight, int firstRow, int rows, void *halfPanel);
 bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
     const fastllm::Data &input, fastllm::Data &output);
+void FastllmCudaFP8E4M3Block128ToHalfScaled(
+    const uint8_t *src, void *dstHalf, int rows, int cols);
 // Requires dense, unrepacked weights on a single CUDA device.
 // Supports FP16/BF16, per-row FP8, INT4/INT4_NOZERO/INT4_GROUP, and contiguous
 // GGUF weights with a CUDA FP16 decoder. GGUF conversion uses bounded staging.
@@ -2650,6 +2671,10 @@ bool FastllmCudaHalfMergeMOEFP8E4M3GroupedIndexed(const fastllm::Data &input, fa
                                                   const int *routeRows, const float *routeScales,
                                                   const int *routePositions, const int *expertStarts, const int *expertCounts,
                                                   int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter);
+bool FastllmCudaHalfMergeMOEFP8E4M3Sm75TensorCore(const fastllm::Data &input, fastllm::Data &output,
+                                                  const fastllm::Data &index, const fastllm::Data &score,
+                                                  fastllm::Data **weights, int weightsBatch,
+                                                  int batch, int topk, int hidden, int inter);
 bool FastllmCudaHalfMergeMOENVFP4Batch1(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
                                         fastllm::Data **gateups, fastllm::Data **downs, const float *scores,
                                         bool scoresOnCuda, int topk, int hidden, int inter);

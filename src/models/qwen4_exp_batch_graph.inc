@@ -80,7 +80,10 @@ struct Qwen4ExpModel::BatchGraph {
     // TP top-k is submitted after graph execution. Candidate readback finishes
     // before the next batch, so its scratch and output may span all shapes.
     SamplerWorkspace &Sampling() { return targetWorkspace ? targetWorkspace->sampler : sampler; }
-    PinnedInputStaging pleUpload, decodeUpload, tokenUpload, pleHistoryUpload;
+    Data samplingScratch, samplingTopK;
+    Data draftTokenIds, draftOutId, draftOutFloat;
+    Data draftSampleCtrl, draftSamplePartial, draftSampleScratch;
+    PinnedInputStaging pleUpload, decodeUpload, tokenUpload, pleHistoryUpload, draftTokenUpload, draftSampleCtrlUpload;
     bool usePinnedPle = false;
     bool capturedPinnedPle = false;
     bool usePackedDiskPle = false;

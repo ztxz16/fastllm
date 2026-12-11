@@ -92,7 +92,9 @@ struct SharedExpertTerms {
 struct ResidentExpertPrefill {
     bool ProjectRouterAndShared(const Data &input, Data &router, Data &gateUp, Data &down, Data &gate,
             std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared,
-            const Data *precomputedHalf = nullptr, Data *preinitOutput = nullptr);
+            const Data *precomputedHalf = nullptr, Data *preinitOutput = nullptr,
+            Data *fusedIndex = nullptr, Data *fusedScore = nullptr,
+            bool normTopkProb = false, float routeScale = 1.0f, bool *fusedRoutedOut = nullptr);
     bool TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
             std::vector<Data*> &experts, bool bf16Output, Data &output, Data &gateUp, Data &middle);
     bool TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
@@ -109,20 +111,26 @@ private:
 bool TryRouterSharedPrefill(const Data &input, Data &router, Data &gateUp, Data &down,
                             Data &gate, Data &routerLogits, Data &sharedOutput, Data *halfInput = nullptr,
                             SharedExpertTerms *terms = nullptr, const Data *precomputedHalf = nullptr,
-                            Data *preinitOutput = nullptr);
+                            Data *preinitOutput = nullptr,
+                            Data *fusedIndex = nullptr, Data *fusedScore = nullptr,
+                            int fusedTopK = 0, bool normTopkProb = false, float routeScale = 1.0f,
+                            bool *fusedRoutedOut = nullptr);
 bool TryGdnDecayMask(Data &decay, const Data &kkt, Data &mask, Data &attention);
 bool TryPrepareIndexer(const Data &packed, const Data &weight, const Data &positions,
                        int heads, int channels, int rotary, float eps, float theta, Data &query, Data &key);
 bool TryGdnQkMask(Data &attention, const Data &mask);
 bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Data &scales, const Data &affine,
                          Data &down, Data &inject, Data &up, int groups, Data &mixed, Data &injection,
-                         DataType mixedType = FLOAT32);
+                         DataType mixedType = FLOAT32, bool precomputedInjection = false);
 bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection, const Data &weight,
-                     int groups, float eps, Data &residual, Data &scales, Data &projection);
+                     int groups, float eps, Data &residual, Data &scales, Data &projection,
+                     const Data *nextInjectWeight = nullptr, Data *nextInjectionOut = nullptr,
+                     bool *fusedInjectOut = nullptr);
 bool TryFactoredMix(const Data &residual, const Data &scales, const Data &weight, const Data &lowRank,
                     Data &up, int groups, Data &mixed);
 bool FinishFactoredMix(const Data &residual, const Data &scales, const Data &weight,
                        const Data &logits, int groups, Data &mixed);
+bool FinishHalfMix(const Data &halfNormalized, const Data &logits, int groups, Data &mixed);
 #endif
 bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int groups, Data &mixed);
 

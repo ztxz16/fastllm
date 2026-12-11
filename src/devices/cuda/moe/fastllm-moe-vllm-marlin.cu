@@ -19,6 +19,7 @@
 #include "devices/cuda/fastllm-cuda-activation.cuh"
 #include "devices/cuda/fastllm-cuda-router-topk.cuh"
 #include "fastllm-cuda.cuh"
+#include "utils/load_stage_timing.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #include "devices/cuda/fastllm-mxfp4-marlin-tp.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
@@ -660,6 +661,7 @@ static __global__ void Sm75Nvfp4Decode(
 
 static void ConfigureSm75Nvfp4DecodeKernels() {
     MarlinMoeKernelFn sm75Kernels[] = {
+        Sm75Nvfp4Decode<true, 4, 8, 128>, Sm75Nvfp4Decode<false, 8, 4, 128>,
         Sm75Nvfp4Decode<true, 4, 8, 256>, Sm75Nvfp4Decode<false, 8, 4, 256>,
         Sm75Nvfp4Decode<true, 4, 8, 512>, Sm75Nvfp4Decode<false, 8, 4, 512>,
     };
@@ -718,7 +720,9 @@ static bool LaunchNvfp4E4M3MarlinMoe(
         // Keep the K tile and its reduction order independent of how many
         // later draft tokens route to this expert.
         const int inter = gate ? (outputColumns / 2) : inputColumns;
-        if (inter == 256) {
+        if (inter == 128) {
+            kernel = gate ? Sm75Nvfp4Decode<true, 4, 8, 128> : Sm75Nvfp4Decode<false, 8, 4, 128>;
+        } else if (inter == 256) {
             kernel = gate ? Sm75Nvfp4Decode<true, 4, 8, 256> : Sm75Nvfp4Decode<false, 8, 4, 256>;
         } else {
             kernel = gate ? Sm75Nvfp4Decode<true, 4, 8, 512> : Sm75Nvfp4Decode<false, 8, 4, 512>;
@@ -4557,6 +4561,10 @@ static bool BuildNvfp4E4M3LayerCache(
 
     int device = 0;
     int sms = 0;
+    fastllm::LoadStageTiming &loadTiming = fastllm::GetLoadStageTiming();
+    loadTiming.repackBuilds.fetch_add(1, std::memory_order_relaxed);
+    loadTiming.repackExperts.fetch_add((uint64_t)experts, std::memory_order_relaxed);
+    const auto repackPrologueStart = std::chrono::steady_clock::now();
     if (cudaGetDevice(&device) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount,
                                device) != cudaSuccess ||
@@ -4673,21 +4681,32 @@ static bool BuildNvfp4E4M3LayerCache(
     // Keep the fast GPU-only repack when it fits. Under memory pressure,
     // retain one layer on the host before releasing any source allocation.
     // The device then only needs one expert's compact weights as scratch.
+    if (fastllm::LoadStageTimingEnabled()) {
+        loadTiming.repackPrologueUs.fetch_add(
+            (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - repackPrologueStart).count(),
+            std::memory_order_relaxed);
+    }
     std::vector<uint8_t> hostSource;
     if (stageSource) {
+        loadTiming.repackStageBuilds.fetch_add(1, std::memory_order_relaxed);
+        loadTiming.repackStageBytes.fetch_add(sourceBytes, std::memory_order_relaxed);
         hostSource.resize(sourceBytes);
-        for (int expert = 0; expert < experts; ++expert) {
-            const int gSlot = 2 + (expert * epOwnerCount + epOwnerRank) * 2;
-            float commonGlobal = 0.0f;
-            if ((!bf16 && (!GetNvfp4E4M3CommonGlobal(*weights[gSlot], commonGlobal) ||
-                !GetNvfp4E4M3CommonGlobal(*weights[gSlot + 1], commonGlobal))) ||
-                cudaMemcpy(hostSource.data() + expertSourceBytes * expert,
-                           weights[gSlot]->cudaData, gateSourceBytes,
-                           cudaMemcpyDeviceToHost) != cudaSuccess ||
-                cudaMemcpy(hostSource.data() + expertSourceBytes * expert + gateSourceBytes,
-                           weights[gSlot + 1]->cudaData, downSourceBytes,
-                           cudaMemcpyDeviceToHost) != cudaSuccess) {
-                return false;
+        {
+            fastllm::ScopedLoadTimer _stageIn(loadTiming.repackStageInUs);
+            for (int expert = 0; expert < experts; ++expert) {
+                const int gSlot = 2 + (expert * epOwnerCount + epOwnerRank) * 2;
+                float commonGlobal = 0.0f;
+                if ((!bf16 && (!GetNvfp4E4M3CommonGlobal(*weights[gSlot], commonGlobal) ||
+                    !GetNvfp4E4M3CommonGlobal(*weights[gSlot + 1], commonGlobal))) ||
+                    cudaMemcpy(hostSource.data() + expertSourceBytes * expert,
+                               weights[gSlot]->cudaData, gateSourceBytes,
+                               cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    cudaMemcpy(hostSource.data() + expertSourceBytes * expert + gateSourceBytes,
+                               weights[gSlot + 1]->cudaData, downSourceBytes,
+                               cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    return false;
+                }
             }
         }
         releaseSourceWeights();
@@ -4718,6 +4737,13 @@ static bool BuildNvfp4E4M3LayerCache(
     cache.hidden = hidden;
     cache.intermediate = intermediate;
     cache.sms = sms;
+    uint32_t *standardQWeight = nullptr;
+    const size_t gateQWeightCount =
+        (size_t)(hidden / 8) * gateRows;
+    const size_t downQWeightCount =
+        (size_t)(intermediate / 8) * hidden;
+    {
+    fastllm::ScopedLoadTimer _allocT(loadTiming.repackAllocUs);
     cache.gateWeight = (uint32_t *)AllocateDirect(
         gateWeightBytes * experts);
     cache.downWeight = (uint32_t *)AllocateDirect(
@@ -4745,21 +4771,23 @@ static bool BuildNvfp4E4M3LayerCache(
         return failBuild();
     }
 
-    const size_t gateQWeightCount =
-        (size_t)(hidden / 8) * gateRows;
-    const size_t downQWeightCount =
-        (size_t)(intermediate / 8) * hidden;
-    uint32_t *standardQWeight = (uint32_t *)AllocateDirect(
+    standardQWeight = (uint32_t *)AllocateDirect(
         scratchBytes);
     if (scratchBytes && standardQWeight == nullptr) {
         return failBuild();
+    }
     }
 
     std::vector<float> gateGlobals(experts * (bf16 || tmaLayout ? 2 : 1));
     std::vector<float> downGlobals(experts);
     cudaStream_t stream = cudaStreamPerThread;
     constexpr int threads = 256;
-    bool success = !workspaceBytes || cudaMemsetAsync(cache.workspace, 0, workspaceBytes, stream) == cudaSuccess;
+    bool success = false;
+    {
+    fastllm::ScopedLoadTimer _loop(loadTiming.repackLoopCpuUs);
+    success = !workspaceBytes ||
+        cudaMemsetAsync(cache.workspace, 0, workspaceBytes, stream) ==
+        cudaSuccess;
     for (int expert = 0; expert < experts && success; ++expert) {
         const int gSlot = 2 + (expert * epOwnerCount + epOwnerRank) * 2;
         fastllm::Data &gate = *weights[gSlot];
@@ -4789,9 +4817,10 @@ static bool BuildNvfp4E4M3LayerCache(
         const uint8_t *downSource = (const uint8_t *)down.cudaData;
         if (stageSource) {
             auto *sourceScratch = (uint8_t *)standardQWeight + transposeBytes;
-            success = cudaMemcpyAsync(
+            { fastllm::ScopedLoadTimer _h2d(loadTiming.repackStageH2dUs);
+              success = cudaMemcpyAsync(
                 sourceScratch, hostSource.data() + expertSourceBytes * expert,
-                expertSourceBytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+                expertSourceBytes, cudaMemcpyHostToDevice, stream) == cudaSuccess; }
             if (!success) {
                 break;
             }
@@ -4882,11 +4911,18 @@ static bool BuildNvfp4E4M3LayerCache(
                             downGlobals.size() * sizeof(float),
                             cudaMemcpyHostToDevice, stream) == cudaSuccess;
     }
+    }
     void *layout = nullptr;
     if (success && !tmaLayout) success = cudaGetSymbolAddress(&layout, directMarlinRows) == cudaSuccess;
     cache.directRows = static_cast<const DirectMarlinRows *>(layout);
-    cudaError_t syncState = cudaStreamSynchronize(stream);
+    cudaError_t syncState;
+    {
+        fastllm::ScopedLoadTimer _sync(loadTiming.repackSyncUs);
+        syncState = cudaStreamSynchronize(stream);
+    }
     success = success && syncState == cudaSuccess;
+    {
+    fastllm::ScopedLoadTimer _relT(loadTiming.repackReleaseUs);
     ReleaseDirect(standardQWeight);
     if (!success) {
         return failBuild();
@@ -4894,6 +4930,7 @@ static bool BuildNvfp4E4M3LayerCache(
 
     if (!stageSource) {
         releaseSourceWeights();
+    }
     }
 
     if (stageSource) {
@@ -5044,6 +5081,7 @@ static void ReleaseNvfp4E4M3LayerCache(const fastllm::Data *key) {
 static void PrepareNvfp4MoeOutput(const fastllm::Data &input, fastllm::Data &output, fastllm::DataType type) {
     if (output.cudaData && output.dataType != type) output.FreeSpace();
     output.dataType = type;
+    output.UpdateUnitSize();
     output.dataDevice = fastllm::CUDA;
     output.dataDeviceIds = input.dataDeviceIds;
     output.Resize(input.dims);
@@ -5267,6 +5305,7 @@ static bool RunNvfp4E4M3MarlinMoe(
         output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
     }
     gateOutput.dataType = bf16 ? fastllm::DataType::BFLOAT16 : fastllm::DataType::FLOAT16;
+    gateOutput.UpdateUnitSize();
     gateOutput.dataDevice = fastllm::DataDevice::CUDA;
     gateOutput.dataDeviceIds = input.dataDeviceIds;
     const bool useRow1Contig =
@@ -5283,6 +5322,7 @@ static bool RunNvfp4E4M3MarlinMoe(
                        : std::max(cache->hidden, cache->intermediate * 2)});
     gateOutput.Allocate(false);
     activation.dataType = gateOutput.dataType;
+    activation.UpdateUnitSize();
     activation.dataDevice = fastllm::DataDevice::CUDA;
     activation.dataDeviceIds = input.dataDeviceIds;
     const int inputElements = batch * cache->hidden;
@@ -5431,8 +5471,14 @@ static bool RunNvfp4E4M3MarlinMoe(
     }
 
     constexpr int threads = 256;
+    static const bool enableSm75Decode128 = []() {
+        const char *e = std::getenv("FASTLLM_SM75_NVFP4_DECODE_128");
+        return !(e && e[0] == '0');
+    }();
     const bool sm75Decode = !bf16 && smallBatch && batch <= 32 && topk == 8 &&
-        cache->hidden == 2048 && (cache->intermediate == 256 || cache->intermediate == 512) &&
+        cache->hidden == 2048 &&
+        ((enableSm75Decode128 && cache->intermediate == 128) ||
+         cache->intermediate == 256 || cache->intermediate == 512) &&
         FastllmCudaRuntimeArch() == 75;
     // The routes are padded to gateBlock per expert and indexed in downBlock rows.
     const int sm75PrefillRowTiles = sm75Prefill
@@ -6400,6 +6446,42 @@ int FastllmCudaNvfp4ExpertShardAlignment(const std::vector<int> &devices) {
 bool FastllmCudaPrepareNVFP4E4M3Moe(fastllm::Data **weights, int weightsBatch) {
     return fastllm_marlin_moe::GetOrBuildNvfp4E4M3LayerCache(
         weights, weightsBatch) != nullptr;
+}
+
+struct FastllmNvfp4MarlinCacheView {
+    int device = -1;
+    int experts = 0;
+    int hidden = 0;
+    int intermediate = 0;
+    int sms = 0;
+    bool bf16 = false;
+    const uint32_t *gateWeight = nullptr;
+    const uint32_t *downWeight = nullptr;
+    const uint8_t *gateScale = nullptr;
+    const uint8_t *downScale = nullptr;
+    const float *gateGlobalScale = nullptr;
+    const float *downGlobalScale = nullptr;
+};
+
+bool FastllmCudaGetNvfp4MarlinCacheView(
+        fastllm::Data **weights, int weightsBatch, FastllmNvfp4MarlinCacheView &view) {
+    auto cache = fastllm_marlin_moe::GetOrBuildNvfp4E4M3LayerCache(weights, weightsBatch);
+    if (!cache || !cache->ready || cache->retired.load(std::memory_order_acquire)) {
+        return false;
+    }
+    view.device = cache->device;
+    view.experts = cache->experts;
+    view.hidden = cache->hidden;
+    view.intermediate = cache->intermediate;
+    view.sms = cache->sms;
+    view.bf16 = cache->bf16;
+    view.gateWeight = cache->gateWeight;
+    view.downWeight = cache->downWeight;
+    view.gateScale = cache->gateScale;
+    view.downScale = cache->downScale;
+    view.gateGlobalScale = cache->gateGlobalScale;
+    view.downGlobalScale = cache->downGlobalScale;
+    return true;
 }
 
 void FastllmCudaReleaseMergeMOEVllmMarlinCache(

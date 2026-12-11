@@ -19,6 +19,8 @@ namespace fastllm {
         DataType dpInputType[2] = {};
         bool mtpGpuExperts = false;
         bool hasDFlash = false;
+        bool hasPersistentPrefixCache = false;
+        std::function<bool()> reclaimPersistentLeases;
         int dflashLookahead = 0;
         bool bf16MoeReduce = false;
         bool bf16PrefillMoeReduce = false;
@@ -32,6 +34,11 @@ namespace fastllm {
         std::vector<DraftCandidate> draftCandidates;
         std::vector<const Data *> shardLogits;
         Data gatheredLogits;
+        float *sharedProposalLogitsPtr = nullptr;
+        float *sharedProposalLsePtr = nullptr;
+        int32_t *sharedSampledTokPtr = nullptr;
+        int32_t *sharedSparseIdsPtr = nullptr;
+        float *sharedSparseProbsPtr = nullptr;
         std::vector<int> sharedProposals;
         std::vector<std::vector<int>> sharedVerifiedTokens;
         std::vector<std::vector<unsigned char>> sharedAcceptedFlags;
@@ -96,6 +103,17 @@ namespace fastllm {
 
         void Barrier();
         bool AllTrue(int rank, bool value);
+        std::atomic<int> pairArrived[2] = {{0}, {0}};
+        std::atomic<unsigned> pairGen[2] = {{0}, {0}};
+        void PairBarrier(int group) {
+            const unsigned g = pairGen[group].load(std::memory_order_acquire);
+            if (pairArrived[group].fetch_add(1, std::memory_order_acq_rel) == 1) {
+                pairArrived[group].store(0, std::memory_order_relaxed);
+                pairGen[group].store(g + 1, std::memory_order_release);
+            } else {
+                while (pairGen[group].load(std::memory_order_acquire) == g) {}
+            }
+        }
         std::shared_ptr<PinnedInputStaging> prefillPleUpload;
         uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
         bool dpVerifyWave = false;
@@ -106,5 +124,9 @@ namespace fastllm {
         };
         std::vector<VisionRank> visionRanks;
 #endif
+        const uint8_t *sharedPleRawHost = nullptr;
     };
+    extern thread_local const Data *g_qwen4MmPrecomputedEmbed;
+    extern thread_local const Qwen4VisualPatch *g_qwen4MmVisualPatch;
+    bool Qwen4MmMtpEnabled();
 } // namespace fastllm

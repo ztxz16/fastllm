@@ -29,7 +29,9 @@ namespace fastllm {
                                      std::shared_ptr<Data> &blocks) {
         auto &pool = *key.pagedKVCacheData;
         auto &storage = *pool.auxiliaryPages;
-        const int rowsPerPage = storage.dims[1], dim = storage.dims[2];
+        const int rowsPerPage = storage.dims[1];
+        const int dim = (storage.dataType == DataType::INT8 && (storage.dims[2] == 132 || storage.dims[2] == 144))
+            ? 128 : storage.dims[2];
         const int ratio = pool.pageLen / rowsPerPage;
         if (!blocks || !Qwen4IsPagedIndex(*blocks)) blocks = std::make_shared<Data>();
         auto &view = *blocks;
@@ -40,14 +42,14 @@ namespace fastllm {
         view.dataDeviceIds = key.dataDeviceIds;
         view.pagedKVCacheData = &pool;
         view.pageLen = rowsPerPage;
-        view.dataType = FLOAT32;
+        view.dataType = storage.dataType;
         view.UpdateUnitSize();
         const int capacity = std::min(int64_t(pool.maxPages) * rowsPerPage,
             (std::max<int64_t>(tokens, contextLimit) + ratio - 1) / ratio);
         view.strides = {uint64_t(dim), 1};
         view.expansionDims = {capacity, dim};
         view.expansionSize = uint64_t(capacity) * dim;
-        view.expansionBytes = view.expansionSize * sizeof(float);
+        view.expansionBytes = view.expansionSize * view.unitSize;
         view.Resize({tokens / ratio, dim});
     }
 

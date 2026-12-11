@@ -3,7 +3,7 @@
 
 // Native SM80+ FP16 Tensor Core split-K sparse paged GQA attention + 8-warp split-parallel MergeGate.
 __device__ __forceinline__ uint32_t QsaSmemAddr(const void *p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 #else
     return 0;
@@ -17,6 +17,26 @@ __device__ __forceinline__ void QsaCpAsync16(void *smemPtr, const void *gmemPtr,
     } else {
         *reinterpret_cast<uint4*>(smemPtr) = make_uint4(0, 0, 0, 0);
     }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    *reinterpret_cast<uint4*>(smemPtr) = pred ? __ldg(reinterpret_cast<const uint4*>(gmemPtr)) : make_uint4(0, 0, 0, 0);
+#endif
+}
+__device__ __forceinline__ void QsaMma16x8x16(
+        float &c0, float &c1, float &c2, float &c3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%7, %8}, {%9}, {%0, %1, %2, %3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
 #endif
 }
 __device__ __forceinline__ int QsaSwizzle8(int r, int col8) { return col8 ^ (r & 7); }
@@ -26,7 +46,7 @@ __global__ __launch_bounds__(128)
 void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int32_t * __restrict__ indices, float * __restrict__ partialO,
         float2 * __restrict__ partialML, int firstRow) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     static_assert(D == 128 || D == 256, "D must be 128 or 256");
     static_assert(H == 8 || H == 16, "H must be 8 or 16");
     static_assert(Chunk % 16 == 0 && Chunk <= 128, "Chunk 16..128");
@@ -66,7 +86,7 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
     if (tid < Chunk) {
         const int idxPos = chunk * Chunk + tid;
         const int id = (validRow && idxPos < width) ? indices[uint64_t(row) * width + idxPos] : -1;
-        if (id >= 0 && id < length) {
+        if (id >= 0 && id < length && r.address.OwnsToken(id)) {
             validMask[tid] = 1;
             if constexpr (Packed == 2) {
                 kPtr[tid] = r.address.ReadFp4Row(false, r.key, kvh, id, r.keyStride);
@@ -110,7 +130,9 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
             else if constexpr (Packed == 1) dst = base ? Qwen4Fp8Load8(base, c8 * 8) : make_uint4(0, 0, 0, 0);
             else QsaCpAsync16(&dst, base ? base + c8 * 8 : nullptr, base != nullptr);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (!Packed) asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     };
 
     loadTile(kPtr, 0, 0);
@@ -141,10 +163,14 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int buf = tt & 1;
         if (tt + 1 < T_TILES) {
             loadTile(kPtr, (tt + 1) * 16, buf ^ 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (!Packed) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
         } else {
             loadTile(vPtr, 0, buf ^ 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (!Packed) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
         }
         __syncthreads();
 
@@ -163,11 +189,8 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
                          : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(saddr));
 #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                    : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(qFrag[nt][ks][0]), "r"(qFrag[nt][ks][1]));
+                QsaMma16x8x16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                              a0, a1, a2, a3, qFrag[nt][ks][0], qFrag[nt][ks][1]);
             }
         }
 
@@ -225,9 +248,13 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
         const int buf = (vBuf0 + tt) & 1;
         if (tt + 1 < T_TILES) {
             loadTile(vPtr, (tt + 1) * 16, buf ^ 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (!Packed) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
         } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (!Packed) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
         }
         __syncthreads();
 
@@ -249,11 +276,8 @@ void AttentionTC(Batch batch, Geometry g, const half * __restrict__ query,
                          : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(saddr));
 #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                    : "+f"(outAcc[mt][nt][0]), "+f"(outAcc[mt][nt][1]), "+f"(outAcc[mt][nt][2]), "+f"(outAcc[mt][nt][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(pFrag[nt][0]), "r"(pFrag[nt][1]));
+                QsaMma16x8x16(outAcc[mt][nt][0], outAcc[mt][nt][1], outAcc[mt][nt][2], outAcc[mt][nt][3],
+                              a0, a1, a2, a3, pFrag[nt][0], pFrag[nt][1]);
             }
         }
         if (tt + 1 < T_TILES) __syncthreads();
@@ -381,6 +405,92 @@ void MergeGateVec4Kernel(Geometry g, const float * __restrict__ partialO,
         const half o3 = Qwen4AttentionGate(__float2half_rn(tot.w * inv), __high2half(g23));
         *reinterpret_cast<half2 *>(oPtr) = __halves2half2(o0, o1);
         *reinterpret_cast<half2 *>(oPtr + 2) = __halves2half2(o2, o3);
+    }
+}
+
+// M13-E: Split-K merge for Pair-Split-KV decode/verify: outputs normalized localO [rows, heads, D] FP16
+// and natural-exp localML [rows, heads] float2{mx, sum} without applying gate yet.
+template<int D, int Chunk>
+__global__ __launch_bounds__(256)
+void MergeLocalMLVec4Kernel(Geometry g, const float * __restrict__ partialO,
+        const float2 * __restrict__ partialML, half * __restrict__ localO,
+        float2 * __restrict__ localML, int firstRow) {
+    static_assert(D == 256 || D == 128);
+    constexpr int D4 = D / 4;
+    constexpr int GROUPS = 256 / D4;
+    const int row = firstRow + blockIdx.y;
+    const int head = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = tid / D4;
+    const int d4 = tid - grp * D4;
+    const int splits = (g.budget + g.ratio - 2 + Chunk) / Chunk;
+
+    __shared__ float sW[128];
+    __shared__ float sInvSum;
+    __shared__ float4 sAcc[GROUPS][D4];
+
+    const float2 *mlBase = partialML + (uint64_t(row) * g.heads + head) * splits;
+    if (warp == 0) {
+        float mLocal[4], lLocal[4];
+        float mx = -FLT_MAX;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int c = p * 32 + lane;
+            if (c < splits) {
+                const float2 ml = mlBase[c];
+                mLocal[p] = ml.x; lLocal[p] = ml.y;
+                mx = fmaxf(mx, ml.x);
+            } else {
+                mLocal[p] = -FLT_MAX; lLocal[p] = 0.0f;
+            }
+        }
+        mx = Max(mx);
+        float sum = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int c = p * 32 + lane;
+            if (c < splits) {
+                const float w = (mLocal[p] > -FLT_MAX * 0.5f) ? __expf(mLocal[p] - mx) : 0.0f;
+                sW[c] = w;
+                sum = fmaf(lLocal[p], w, sum);
+            }
+        }
+        sum = Sum(sum);
+        if (lane == 0) {
+            sInvSum = sum > 0.0f ? (1.0f / sum) : 0.0f;
+            localML[uint64_t(row) * g.heads + head] = make_float2(mx, sum);
+        }
+    }
+    __syncthreads();
+
+    const float4 *oBase = reinterpret_cast<const float4 *>(partialO + (uint64_t(row) * g.heads + head) * splits * D);
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int c = grp; c < splits; c += GROUPS) {
+        const float w = sW[c];
+        if (w != 0.0f) {
+            const float4 ov = oBase[uint64_t(c) * D4 + d4];
+            acc.x = fmaf(ov.x, w, acc.x);
+            acc.y = fmaf(ov.y, w, acc.y);
+            acc.z = fmaf(ov.z, w, acc.z);
+            acc.w = fmaf(ov.w, w, acc.w);
+        }
+    }
+    sAcc[grp][d4] = acc;
+    __syncthreads();
+
+    if (grp == 0) {
+        float4 tot = sAcc[0][d4];
+#pragma unroll
+        for (int k = 1; k < GROUPS; ++k) {
+            const float4 v = sAcc[k][d4];
+            tot.x += v.x; tot.y += v.y; tot.z += v.z; tot.w += v.w;
+        }
+        const float inv = sInvSum;
+        half *oPtr = localO + (uint64_t(row) * g.heads + head) * D + d4 * 4;
+        *reinterpret_cast<half2 *>(oPtr) = __floats2half2_rn(tot.x * inv, tot.y * inv);
+        *reinterpret_cast<half2 *>(oPtr + 2) = __floats2half2_rn(tot.z * inv, tot.w * inv);
     }
 }
 
