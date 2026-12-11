@@ -3339,6 +3339,9 @@ namespace {
     __device__ __forceinline__ void Qwen4GdnOutputGateExactDevice(
             const float *input, const float *weight, const half *gate,
             half *output, float eps);
+    __device__ __forceinline__ void Qwen4GdnOutputGateExactDevice(
+            const float *input, const float *weight, const __nv_bfloat16 *gate,
+            __nv_bfloat16 *output, float eps);
 
     struct Qwen4LinearReplayPointers {
         const void *convInput;
@@ -3953,6 +3956,40 @@ namespace {
         Qwen4GdnNormGate(input, weight, gate, output, eps);
     }
 
+    __device__ __forceinline__ void Qwen4GdnOutputGateExactDevice(
+            const float *input, const float *weight, const __nv_bfloat16 *gate, __nv_bfloat16 *output, float eps) {
+        constexpr int CHANNELS = 128;
+        const int lane = threadIdx.x & 31;
+        const __nv_bfloat162 r0 = __floats2bfloat162_rn(input[lane * 2], input[lane * 2 + 1]);
+        const __nv_bfloat162 r1 = __floats2bfloat162_rn(input[(lane + 32) * 2], input[(lane + 32) * 2 + 1]);
+        const float2 v0 = __bfloat1622float2(r0);
+        const float2 v1 = __bfloat1622float2(r1);
+        float sum0 = v0.x * v0.x + v0.y * v0.y;
+        float sum1 = v1.x * v1.x + v1.y * v1.y;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum0 += __shfl_down_sync(0xffffffffu, sum0, offset);
+            sum1 += __shfl_down_sync(0xffffffffu, sum1, offset);
+        }
+        float scale = 0.0f;
+        if (lane == 0) scale = rsqrtf((sum0 + sum1) / CHANNELS + eps);
+        scale = __shfl_sync(0xffffffffu, scale, 0);
+        const __nv_bfloat162 g0 = reinterpret_cast<const __nv_bfloat162 *>(gate)[lane];
+        const __nv_bfloat162 g1 = reinterpret_cast<const __nv_bfloat162 *>(gate)[lane + 32];
+        __nv_bfloat162 *out2 = reinterpret_cast<__nv_bfloat162 *>(output);
+        const float2 vals[2] = {v0, v1};
+        const float2 gs[2] = {__bfloat1622float2(g0), __bfloat1622float2(g1)};
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int idx = lane + part * 32;
+            const float rms0 = __bfloat162float(__float2bfloat16_rn(vals[part].x * scale * __ldg(weight + idx * 2)));
+            const float rms1 = __bfloat162float(__float2bfloat16_rn(vals[part].y * scale * __ldg(weight + idx * 2 + 1)));
+            const float sig0 = 1.0f / (1.0f + __expf(-gs[part].x));
+            const float sig1 = 1.0f / (1.0f + __expf(-gs[part].y));
+            out2[idx] = __floats2bfloat162_rn(rms0 * sig0, rms1 * sig1);
+        }
+    }
+
     __global__ void Qwen4GdnChunkOutputGate(const half *core, const half *gate, const float *weight,
             half *output, int sequence, int padded, int heads, int totalRows, float eps) {
         const int row = blockIdx.x * 4 + threadIdx.x / 32;
@@ -3978,10 +4015,10 @@ namespace {
 #endif
     }
 
-    template <bool Tiled = false, bool PDL = false>
+    template <bool Tiled = false, bool PDL = false, typename OutT = half>
     __global__ __launch_bounds__(128) void Qwen4GdnOutputGateExact4WKernel(
             const float * __restrict__ input, const float * __restrict__ weight,
-            const half * __restrict__ gate, half * __restrict__ output,
+            const OutT * __restrict__ gate, OutT * __restrict__ output,
             int totalRows, float eps, int keyHeads, int valueHeads) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
         if constexpr (PDL) cudaGridDependencySynchronize();
@@ -3996,7 +4033,7 @@ namespace {
         const int lane = threadIdx.x & 31;
         const uint64_t offset = (uint64_t)row * 128;
         const float *inRow = input + offset;
-        const half *gateRow = gate + offset;
+        const OutT *gateRow = gate + offset;
         int destRow = row;
         if constexpr (Tiled) {
             const int tok = row / valueHeads;
@@ -4006,13 +4043,17 @@ namespace {
             const int pk = vh - kh * perKey;
             destRow = tok * valueHeads + pk * keyHeads + kh;
         }
-        half *outRow = output + (uint64_t)destRow * 128;
+        OutT *outRow = output + (uint64_t)destRow * 128;
 
         const float4 f = *reinterpret_cast<const float4 *>(inRow + lane * 4);
-        const half2 r0 = __floats2half2_rn(f.x, f.y);
-        const half2 r1 = __floats2half2_rn(f.z, f.w);
-        const float2 v0 = __half22float2(r0);
-        const float2 v1 = __half22float2(r1);
+        float2 v0, v1;
+        if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
+            v0 = __bfloat1622float2(__floats2bfloat162_rn(f.x, f.y));
+            v1 = __bfloat1622float2(__floats2bfloat162_rn(f.z, f.w));
+        } else {
+            v0 = __half22float2(__floats2half2_rn(f.x, f.y));
+            v1 = __half22float2(__floats2half2_rn(f.z, f.w));
+        }
         float sum = v0.x * v0.x + v0.y * v0.y + v1.x * v1.x + v1.y * v1.y;
 #pragma unroll
         for (int s = 16; s > 0; s >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, s);
@@ -4020,16 +4061,29 @@ namespace {
 
         const float4 w = __ldg(reinterpret_cast<const float4 *>(weight) + lane);
         const uint2 graw = *reinterpret_cast<const uint2 *>(gateRow + lane * 4);
-        const float2 g0 = __half22float2(*reinterpret_cast<const half2 *>(&graw.x));
-        const float2 g1 = __half22float2(*reinterpret_cast<const half2 *>(&graw.y));
+        float2 g0, g1;
+        if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
+            g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&graw.x));
+            g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&graw.y));
+        } else {
+            g0 = __half22float2(*reinterpret_cast<const half2 *>(&graw.x));
+            g1 = __half22float2(*reinterpret_cast<const half2 *>(&graw.y));
+        }
         const float sig0 = 1.0f / (1.0f + __expf(-g0.x));
         const float sig1 = 1.0f / (1.0f + __expf(-g0.y));
         const float sig2 = 1.0f / (1.0f + __expf(-g1.x));
         const float sig3 = 1.0f / (1.0f + __expf(-g1.y));
-        const half2 o0 = __floats2half2_rn(v0.x * scale * w.x * sig0, v0.y * scale * w.y * sig1);
-        const half2 o1 = __floats2half2_rn(v1.x * scale * w.z * sig2, v1.y * scale * w.w * sig3);
-        *reinterpret_cast<uint2 *>(outRow + lane * 4) = make_uint2(
-            *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
+        if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
+            const __nv_bfloat162 o0 = __floats2bfloat162_rn(v0.x * scale * w.x * sig0, v0.y * scale * w.y * sig1);
+            const __nv_bfloat162 o1 = __floats2bfloat162_rn(v1.x * scale * w.z * sig2, v1.y * scale * w.w * sig3);
+            *reinterpret_cast<uint2 *>(outRow + lane * 4) = make_uint2(
+                *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
+        } else {
+            const half2 o0 = __floats2half2_rn(v0.x * scale * w.x * sig0, v0.y * scale * w.y * sig1);
+            const half2 o1 = __floats2half2_rn(v1.x * scale * w.z * sig2, v1.y * scale * w.w * sig3);
+            *reinterpret_cast<uint2 *>(outRow + lane * 4) = make_uint2(
+                *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
+        }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
         if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -11059,15 +11113,16 @@ static bool Qwen4CanRunGdnDecodeOutput(
         const fastllm::Data &gate, fastllm::Data &state,
         fastllm::Data &output, int keyHeads, int valueHeads,
         float recurrentEps, float normEps, bool tiledOutput) {
-    if (!Qwen4CanRunGatedDeltaRule(qkv, alpha, beta, aLog, dtBias, state,
-            output, keyHeads, valueHeads, 128, 128, fastllm::DataType::FLOAT16) ||
+    const fastllm::DataType actType = alpha.dataType;
+    if ((actType != fastllm::DataType::FLOAT16 && actType != fastllm::DataType::BFLOAT16) ||
+        !Qwen4CanRunGatedDeltaRule(qkv, alpha, beta, aLog, dtBias, state,
+            output, keyHeads, valueHeads, 128, 128, actType) ||
         qkv.dims[0] <= 0 || qkv.dims[1] != 1 ||
-        alpha.dataType != fastllm::DataType::FLOAT16 ||
         normWeight.dataDevice != fastllm::DataDevice::CUDA ||
         gate.dataDevice != fastllm::DataDevice::CUDA ||
         normWeight.cudaData == nullptr || gate.cudaData == nullptr ||
         normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        gate.dataType != fastllm::DataType::FLOAT16 ||
+        gate.dataType != actType ||
         normWeight.Count(0) != 128 || !(normEps > 0.0f) ||
         gate.Count(0) != (uint64_t)qkv.dims[0] * valueHeads * 128 ||
         output.Count(0) != gate.Count(0)) {
@@ -11099,6 +11154,34 @@ bool FastllmCudaQwen4GatedDeltaRuleDecodeOutput(
         float recurrentEps, float normEps, bool tiledOutput) {
     if (!Qwen4CanRunGdnDecodeOutput(qkv,alpha,beta,aLog,dtBias,normWeight,gate,state,
             output,keyHeads,valueHeads,recurrentEps,normEps,tiledOutput)) return false;
+    if (alpha.dataType == fastllm::DataType::BFLOAT16) {
+        const float invHead = 1.f / std::sqrt(128.f);
+        constexpr int cap = fastllm_strata_gdn::RequestsT<__nv_bfloat16>::CAPACITY;
+        for (int first = 0; first < qkv.dims[0]; first += cap) {
+            const int count = std::min(cap, qkv.dims[0] - first);
+            fastllm_strata_gdn::RequestsT<__nv_bfloat16> tile{};
+            for (int i = 0; i < count; ++i) {
+                const int b = first + i;
+                float *cur = (float*)state.cudaData + size_t(b) * valueHeads * 128 * 128;
+                tile.items[i] = {(const float*)qkv.cudaData + size_t(b) * (2 * keyHeads + valueHeads) * 128,
+                    (const __nv_bfloat16*)alpha.cudaData + size_t(b) * valueHeads,
+                    (const __nv_bfloat16*)beta.cudaData + size_t(b) * valueHeads,
+                    (const __nv_bfloat16*)gate.cudaData + size_t(b) * valueHeads * 128,
+                    cur, cur, (__nv_bfloat16*)output.cudaData + size_t(b) * valueHeads * 128};
+            }
+            if (!TryTiledGdn(tile, count, (const float*)aLog.cudaData, (const float*)dtBias.cudaData,
+                    (const float*)normWeight.cudaData, keyHeads, valueHeads, recurrentEps, normEps, invHead, tiledOutput)) {
+                fastllm_strata_gdn::step_norm_kernel<2, false, fastllm_strata_gdn::RequestsT<__nv_bfloat16>><<<
+                    dim3(valueHeads, count), dim3(128, 2), 0, cudaStreamPerThread>>>(
+                    tile, (const float*)aLog.cudaData, (const float*)dtBias.cudaData, (const float*)normWeight.cudaData,
+                    keyHeads, valueHeads, recurrentEps, normEps, invHead, tiledOutput);
+            }
+        }
+        fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess,
+                               "Qwen4 fused BF16 GDN decode launch failed.");
+        DeviceSync();
+        return true;
+    }
     GdnDecodeCase operation{{}, (const float*)aLog.cudaData,
         (const float*)dtBias.cudaData, (const float*)normWeight.cudaData,
         keyHeads, valueHeads, recurrentEps, normEps, tiledOutput};
@@ -11156,6 +11239,36 @@ bool FastllmCudaQwen4GatedDeltaRuleDecodeOutputBatch(
         for (const Data *d:reads) if (overlap(*writes[i],*d)) return false;
         for (size_t j=0;j<i;++j) if (overlap(*writes[i],*writes[j])) return false;
     }
+    const DataType actType = requests.front().alpha->dataType;
+    for (const auto &r : requests) {
+        if (r.alpha->dataType != actType) return false;
+    }
+    if (actType == BFLOAT16) {
+        const float invHead = 1.f / std::sqrt(128.f);
+        constexpr int cap = fastllm_strata_gdn::RequestsT<__nv_bfloat16>::CAPACITY;
+        for (size_t first = 0; first < requests.size(); first += cap) {
+            const int count = int(std::min<size_t>(cap, requests.size() - first));
+            fastllm_strata_gdn::RequestsT<__nv_bfloat16> tile{};
+            for (int i = 0; i < count; ++i) {
+                const auto &r = requests[first + i];
+                tile.items[i] = {(const float*)r.qkv->cudaData,
+                    (const __nv_bfloat16*)r.alpha->cudaData, (const __nv_bfloat16*)r.beta->cudaData,
+                    (const __nv_bfloat16*)r.gate->cudaData, (const float*)r.state->cudaData,
+                    (float*)r.state->cudaData, (__nv_bfloat16*)r.output->cudaData};
+            }
+            if (!TryTiledGdn(tile, count, (const float*)aLog.cudaData, (const float*)dtBias.cudaData,
+                    (const float*)normWeight.cudaData, keyHeads, valueHeads, recurrentEps, normEps, invHead, tiledOutput)) {
+                fastllm_strata_gdn::step_norm_kernel<2, false, fastllm_strata_gdn::RequestsT<__nv_bfloat16>><<<
+                    dim3(valueHeads, count), dim3(128, 2), 0, cudaStreamPerThread>>>(
+                    tile, (const float*)aLog.cudaData, (const float*)dtBias.cudaData, (const float*)normWeight.cudaData,
+                    keyHeads, valueHeads, recurrentEps, normEps, invHead, tiledOutput);
+            }
+        }
+        fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess,
+                               "Qwen4 fused BF16 GDN decode batch launch failed.");
+        DeviceSync();
+        return true;
+    }
     GdnDecodeCase operation{{}, (const float*)aLog.cudaData,
         (const float*)dtBias.cudaData, (const float*)normWeight.cudaData,
         keyHeads, valueHeads, recurrentEps, normEps, tiledOutput};
@@ -11206,8 +11319,8 @@ bool FastllmCudaQwen4GdnOutputGateExact(
         output.dataDevice != fastllm::DataDevice::CUDA ||
         input.dataType != fastllm::DataType::FLOAT32 ||
         normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        gate.dataType != fastllm::DataType::FLOAT16 ||
-        output.dataType != fastllm::DataType::FLOAT16 ||
+        (gate.dataType != fastllm::DataType::FLOAT16 && gate.dataType != fastllm::DataType::BFLOAT16) ||
+        output.dataType != gate.dataType ||
         input.cudaData == nullptr || normWeight.cudaData == nullptr ||
         gate.cudaData == nullptr || output.cudaData == nullptr ||
         input.multiDeviceData || normWeight.multiDeviceData ||
@@ -11240,6 +11353,24 @@ bool FastllmCudaQwen4GdnOutputGateExact(
         ((uintptr_t(input.cudaData) | uintptr_t(normWeight.cudaData)) & 15u) == 0u &&
         ((uintptr_t(gate.cudaData) | uintptr_t(output.cudaData)) & 7u) == 0u;
     if (validTiled && !aligned4W) return false;
+    if (gate.dataType == fastllm::DataType::BFLOAT16) {
+        if (!aligned4W) return false;
+        if (validTiled) {
+            Qwen4GdnOutputGateExact4WKernel<true, false, __nv_bfloat16><<<
+                (totalRows + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+                (const float*)input.cudaData, (const float*)normWeight.cudaData,
+                (const __nv_bfloat16*)gate.cudaData, (__nv_bfloat16*)output.cudaData,
+                totalRows, eps, keyHeads, valueHeads);
+        } else {
+            Qwen4GdnOutputGateExact4WKernel<false, false, __nv_bfloat16><<<
+                (totalRows + 3) / 4, 128, 0, cudaStreamPerThread>>>(
+                (const float*)input.cudaData, (const float*)normWeight.cudaData,
+                (const __nv_bfloat16*)gate.cudaData, (__nv_bfloat16*)output.cudaData,
+                totalRows, eps, keyHeads, valueHeads);
+        }
+        DeviceSync();
+        return cudaGetLastError() == cudaSuccess;
+    }
 
     bool launchedPdl = false;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
@@ -15001,9 +15132,11 @@ bool LaunchBatchGdnDecodeOutputIndirect(const Data &qkv, const Data &alpha, cons
         if (!Qwen4DenseCudaTensor(*d, device)) return false;
     const int qkvChannels = (2 * keyHeads + valueHeads) * 128;
     const int gateChannels = valueHeads * 128;
-    if (qkv.dataType != FLOAT32 || alpha.dataType != FLOAT16 || beta.dataType != FLOAT16 ||
-        z.dataType != FLOAT16 || aLog.dataType != FLOAT32 || dtBias.dataType != FLOAT32 ||
-        norm.dataType != FLOAT32 || output.dataType != FLOAT16 ||
+    const DataType actType = alpha.dataType;
+    if (qkv.dataType != FLOAT32 || (actType != FLOAT16 && actType != BFLOAT16) ||
+        beta.dataType != actType || z.dataType != actType ||
+        aLog.dataType != FLOAT32 || dtBias.dataType != FLOAT32 ||
+        norm.dataType != FLOAT32 || output.dataType != actType ||
         qkv.dims != std::vector<int>({1, count, qkvChannels}) ||
         alpha.dims != std::vector<int>({1, count, valueHeads}) ||
         beta.dims != std::vector<int>({1, count, valueHeads}) ||
@@ -15011,26 +15144,30 @@ bool LaunchBatchGdnDecodeOutputIndirect(const Data &qkv, const Data &alpha, cons
         output.dims != std::vector<int>({1, count, gateChannels})) return false;
     const float invHead = 1.f / std::sqrt(128.f);
     auto *const *statePtrs = static_cast<float *const *>(deviceSpec);
-    fastllm_strata_gdn::IndirectRequests batch{
-        static_cast<const float *>(qkv.cudaData),
-        static_cast<const half *>(alpha.cudaData),
-        static_cast<const half *>(beta.cudaData),
-        static_cast<const half *>(z.cudaData),
-        statePtrs,
-        static_cast<half *>(output.cudaData),
-        size_t(qkvChannels), size_t(gateChannels), size_t(gateChannels),
-        valueHeads
+    auto runTyped = [&](auto tag) {
+        using T = decltype(tag);
+        fastllm_strata_gdn::IndirectRequestsT<T> batch{
+            static_cast<const float *>(qkv.cudaData),
+            static_cast<const T *>(alpha.cudaData),
+            static_cast<const T *>(beta.cudaData),
+            static_cast<const T *>(z.cudaData),
+            statePtrs,
+            static_cast<T *>(output.cudaData),
+            size_t(qkvChannels), size_t(gateChannels), size_t(gateChannels),
+            valueHeads
+        };
+        if (TryTiledGdn(batch, count, static_cast<const float *>(aLog.cudaData),
+                        static_cast<const float *>(dtBias.cudaData), static_cast<const float *>(norm.cudaData),
+                        keyHeads, valueHeads, recurrentEps, normEps, invHead, tiledOutput)) return true;
+        fastllm_strata_gdn::step_norm_kernel<2, false, fastllm_strata_gdn::IndirectRequestsT<T>><<<
+            dim3(valueHeads, count), dim3(128, 2), 0, cudaStreamPerThread>>>(
+            batch, static_cast<const float *>(aLog.cudaData),
+            static_cast<const float *>(dtBias.cudaData),
+            static_cast<const float *>(norm.cudaData),
+            keyHeads, valueHeads, recurrentEps, normEps, invHead, tiledOutput);
+        return cudaGetLastError() == cudaSuccess;
     };
-    if (TryTiledGdn(batch, count, static_cast<const float *>(aLog.cudaData),
-                    static_cast<const float *>(dtBias.cudaData), static_cast<const float *>(norm.cudaData),
-                    keyHeads, valueHeads, recurrentEps, normEps, invHead, tiledOutput)) return true;
-    fastllm_strata_gdn::step_norm_kernel<2, false, fastllm_strata_gdn::IndirectRequests><<<
-        dim3(valueHeads, count), dim3(128, 2), 0, cudaStreamPerThread>>>(
-        batch, static_cast<const float *>(aLog.cudaData),
-        static_cast<const float *>(dtBias.cudaData),
-        static_cast<const float *>(norm.cudaData),
-        keyHeads, valueHeads, recurrentEps, normEps, invHead, tiledOutput);
-    return cudaGetLastError() == cudaSuccess;
+    return actType == BFLOAT16 ? runTyped(__nv_bfloat16{}) : runTyped(half{});
 }
 
 bool FillBatchConv1DSpec(void *hostOut, const std::vector<GdnSeqConvRow> &rows,

@@ -6722,7 +6722,7 @@ namespace fastllm {
                         group.second, workspace.pointers, workspace.cache,
                         committedInputs, this->linearConvKernel, true,
                         this->num_k_heads, this->num_v_heads,
-                        this->head_k_dim, this->head_v_dim, 1e-6f,
+                        this->head_k_dim, this->head_v_dim, 1e-6f / this->head_k_dim,
                         singleDeviceReplay, false)) {
                     for (int layer : replayLayers[replayDevice]) {
                         cudaReplayedLayers[layer] = true;
@@ -6768,7 +6768,7 @@ namespace fastllm {
                 this->weight[linear + "dt_bias"],
                 pastKeyValues[layer].second,
                 this->num_k_heads, this->num_v_heads,
-                this->head_k_dim, this->head_v_dim, 1e-6f,
+                this->head_k_dim, this->head_v_dim, 1e-6f / this->head_k_dim,
                 unusedCore);
         }
         for (int layer : linearReplayLayers) {

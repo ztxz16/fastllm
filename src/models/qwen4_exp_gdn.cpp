@@ -258,17 +258,18 @@ namespace fastllm {
 #ifdef USE_CUDA
                 const bool useSm120Resident =
 #ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
-                    !capture && !recurrentUpdates && batch == 1 && dataType == FLOAT16 &&
+                    !capture && !recurrentUpdates && batch == 1 &&
+                    (dataType == FLOAT16 || dataType == BFLOAT16) &&
                     CanUseSm120GdnPrompt(qkv, num_k_heads, num_v_heads, head_k_dim, head_v_dim, sequence);
 #else
                     false;
 #endif
                 if (canDeferFusedConvPostConv &&
                     qkv.dataDevice == DataDevice::CUDA &&
-                    qkv.dataType == DataType::FLOAT16 &&
                     (useSm120Resident ||
-                     qwen4::SelectGdnPrefill(qkv, head_k_dim, head_v_dim, kGdnChunkSize) ==
-                         qwen4::GdnPrefill::MixedChunk)) {
+                     (qkv.dataType == DataType::FLOAT16 &&
+                      qwen4::SelectGdnPrefill(qkv, head_k_dim, head_v_dim, kGdnChunkSize) ==
+                          qwen4::GdnPrefill::MixedChunk))) {
                     qkv.Reshape({batch, sequence, -1});
                     pastConv.isKVCache = true;
                     pastConv.isLinearAttention = true;
@@ -354,7 +355,7 @@ namespace fastllm {
                     this->weight[linear + "dt_bias"],
                     pastRecurrent, this->num_k_heads,
                     this->num_v_heads, this->head_k_dim,
-                    this->head_v_dim, 1e-6f, core);
+                    this->head_v_dim, 1e-6f / this->head_k_dim, core);
             } else {
                 bool capturedUpdates = false;
 #ifdef USE_CUDA
@@ -369,7 +370,7 @@ namespace fastllm {
                     this->weight[linear + "dt_bias"],
                     pastRecurrent, this->num_k_heads,
                     this->num_v_heads, this->head_k_dim,
-                    this->head_v_dim, 1e-6f, core,
+                    this->head_v_dim, 1e-6f / this->head_k_dim, core,
                     recurrentStateOutput);
             }
 #ifdef USE_CUDA
@@ -412,7 +413,10 @@ namespace fastllm {
             return;
         }
 
-        if (mixedGdnPrefill) {
+        // Keep BF16 GDN decay/beta in FP32 (matching modeling_qwen4_exp.py) to avoid
+        // 7-bit BF16 log-decay quantization drift across chunk cumulative sums.
+        const bool fp16MixedGates = mixedGdnPrefill && this->dataType == DataType::FLOAT16;
+        if (fp16MixedGates) {
             ToDataType(beta, DataType::FLOAT16);
             ToDataType(alpha, DataType::FLOAT16);
         } else {
@@ -427,7 +431,7 @@ namespace fastllm {
         if (fusedGateActivationsDone) {
             decay.FakeFrom(alpha, 0);
             decay.Resize(alpha.dims);
-        } else if (mixedGdnPrefill) {
+        } else if (fp16MixedGates) {
             SigmoidMambaSoftplus(beta, alpha, this->weight[linear + "A_log"],
                                  this->weight[linear + "dt_bias"], decay);
         } else {
@@ -467,7 +471,8 @@ namespace fastllm {
                 convWeight.ToDevice(activeConvDevice, activeConvDeviceIds);
             }
 #ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
-            if (!capture && !recurrentUpdates && batch == 1 && dataType == FLOAT16 &&
+            if (!capture && !recurrentUpdates && batch == 1 &&
+                (dataType == FLOAT16 || dataType == BFLOAT16) &&
                 CanUseSm120GdnPrompt(qkv, num_k_heads, num_v_heads, head_k_dim, head_v_dim, sequence)) {
                 Data gated;
                 Qwen4PrefillTemporaries({&gated});
@@ -505,7 +510,7 @@ namespace fastllm {
                 qkv, convWeight, pastConv, *invScale, decay, beta,
                 batch, sequence, this->num_k_heads, this->num_v_heads,
                 this->head_k_dim, this->head_v_dim,
-                1e-6f, inverseHead,
+                1e-6f / this->head_k_dim, inverseHead,
                 scaledQuery, paddedKey, paddedValue,
                 paddedDecay, paddedBeta, keyBeta, valueBeta);
             if (fusedPostConv) {
@@ -520,7 +525,7 @@ namespace fastllm {
                     decay, beta,
                     batch, sequence, this->num_k_heads, this->num_v_heads,
                     this->head_k_dim, this->head_v_dim,
-                    1e-6f, inverseHead,
+                    1e-6f / this->head_k_dim, inverseHead,
                     normalizedQuery, normalizedKey,
                     scaledQuery, paddedKey, paddedValue,
                     paddedDecay, paddedBeta, keyBeta, valueBeta);
@@ -531,7 +536,7 @@ namespace fastllm {
                 decay, beta,
                 batch, sequence, this->num_k_heads, this->num_v_heads,
                 this->head_k_dim, this->head_v_dim,
-                1e-6f, inverseHead,
+                1e-6f / this->head_k_dim, inverseHead,
                 normalizedQuery, normalizedKey,
                 scaledQuery, paddedKey, paddedValue,
                 paddedDecay, paddedBeta, keyBeta, valueBeta);
@@ -569,8 +574,8 @@ namespace fastllm {
                 key.CopyFrom(expandedKey);
             }
 
-            RMSNorm(query, *invScale, 1e-6f, query);
-            RMSNorm(key, *invScale, 1e-6f, key);
+            RMSNorm(query, *invScale, 1e-6f / this->head_k_dim, query);
+            RMSNorm(key, *invScale, 1e-6f / this->head_k_dim, key);
             if (!mixedGdnPrefill) {
                 ToDataType(query, DataType::FLOAT32);
                 ToDataType(key, DataType::FLOAT32);

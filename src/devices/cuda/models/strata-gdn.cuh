@@ -26,29 +26,37 @@ SOFTWARE.
 #pragma once
 namespace fastllm_strata_gdn {
 constexpr int S = 128;
-struct Request {
+__device__ __forceinline__ float GdnToFloat(half x) { return __half2float(x); }
+__device__ __forceinline__ float GdnToFloat(__nv_bfloat16 x) { return __bfloat162float(x); }
+template <typename T = half>
+struct RequestT {
+    using Scalar = T;
     const float *qkv;
-    const half *alpha, *beta, *gate;
+    const T *alpha, *beta, *gate;
     const float *state;
     float *nextState;
-    half *output;
+    T *output;
 };
-struct Requests {
+template <typename T = half>
+struct RequestsT {
+    using Scalar = T;
     // Reserve the trailing kernel parameters within the portable 4 KiB argument limit.
-    static constexpr int CAPACITY = (4096 - 256) / sizeof(Request);
-    Request items[CAPACITY];
-    __device__ __forceinline__ const Request &Get(int b) const { return items[b]; }
+    static constexpr int CAPACITY = (4096 - 256) / sizeof(RequestT<T>);
+    RequestT<T> items[CAPACITY];
+    __device__ __forceinline__ const RequestT<T> &Get(int b) const { return items[b]; }
 };
-struct IndirectRequests {
+template <typename T = half>
+struct IndirectRequestsT {
+    using Scalar = T;
     const float *qkvBase;
-    const half *alphaBase, *betaBase, *gateBase;
+    const T *alphaBase, *betaBase, *gateBase;
     float *const *states;
-    half *outputBase;
+    T *outputBase;
     size_t qkvStride, gateStride, outputStride;
     int valueHeads;
-    __device__ __forceinline__ Request Get(int b) const {
+    __device__ __forceinline__ RequestT<T> Get(int b) const {
         float *st = states[b];
-        return Request{
+        return RequestT<T>{
             qkvBase + size_t(b) * qkvStride,
             alphaBase + size_t(b) * valueHeads,
             betaBase + size_t(b) * valueHeads,
@@ -58,6 +66,9 @@ struct IndirectRequests {
         };
     }
 };
+using Request = RequestT<half>;
+using Requests = RequestsT<half>;
+using IndirectRequests = IndirectRequestsT<half>;
 // FastLLM adapter: [head,K,V] state and grouped value heads, explicit
 // state input/output for safe tuning, original Q/K normalization and FP16
 // output boundaries. Independent requests occupy grid.y; no logical row cap.
@@ -68,7 +79,7 @@ __global__ __launch_bounds__(S * RG) void step_norm_kernel(Batch requests,
         float inverseHead, bool tiledOutput) {
     constexpr int RPG = S / RG;
     static_assert(RG == 1 || RG == 2 || RG == 4);
-    const Request a = requests.Get(blockIdx.y);
+    const auto a = requests.Get(blockIdx.y);
     const int head = blockIdx.x, col = threadIdx.x, rg = threadIdx.y;
     const int tid = rg * S + col, repeat = valueHeads / keyHeads;
     const int qh = head / repeat;
@@ -103,8 +114,8 @@ __global__ __launch_bounds__(S * RG) void step_norm_kernel(Batch requests,
         }
     }
     if (tid == 0) {
-        const float alpha = __half2float(a.alpha[head]) + dtBias[head];
-        const float beta = __half2float(a.beta[head]);
+        const float alpha = GdnToFloat(a.alpha[head]) + dtBias[head];
+        const float beta = GdnToFloat(a.beta[head]);
         const float softplus = alpha > 20.f ? alpha : log1p(expf(alpha));
         gates[0] = 1.0 / (1.0 + expf(-beta));
         gates[1] = expf(-expf(aLog[head]) * softplus);
@@ -177,7 +188,7 @@ void step_norm_tiled_kernel(
     const int head = blockIdx.x / TILES;
     const int tile = blockIdx.x - head * TILES;
     const int b = blockIdx.y;
-    const Request a = requests.Get(b);
+    const auto a = requests.Get(b);
     const int tid = threadIdx.x;
     const int tx = tid & (VTILE - 1);
     const int ty = tid / VTILE;
@@ -226,8 +237,8 @@ void step_norm_tiled_kernel(
         warpK[warp] = ks;
     }
     if (tid == 0) {
-        const float alpha = __half2float(a.alpha[head]) + dtBias[head];
-        const float beta = __half2float(a.beta[head]);
+        const float alpha = GdnToFloat(a.alpha[head]) + dtBias[head];
+        const float beta = GdnToFloat(a.beta[head]);
         const float softplus = alpha > 20.f ? alpha : log1p(expf(alpha));
         gates[0] = 1.0 / (1.0 + expf(-beta));
         gates[1] = expf(-expf(aLog[head]) * softplus);
