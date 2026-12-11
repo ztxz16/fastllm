@@ -245,7 +245,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                             return TargetWorkspace::Bind(view, slab, type, device, recordRows, int(i) * a.rows, dims);
                         };
                         auto &slabs = shareRecords ? g.targetWorkspace->records[layer] : g.layers[layer].records;
-                        if (!bindRecord(graph.verification.linearConvInputs[layer], slabs.conv, FLOAT16, gdnConvChannels) ||
+                        if (!bindRecord(graph.verification.linearConvInputs[layer], slabs.conv, dataType, gdnConvChannels) ||
                             !bindRecord(graph.verification.linearAlphas[layer], slabs.alpha, dataType, num_v_heads) ||
                             !bindRecord(graph.verification.linearBetas[layer], slabs.beta, dataType, num_v_heads) ||
                             !prepareGraphWs(updTarget, FLOAT32,
@@ -266,7 +266,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             }
             if (!PrepareFullAttentionGraphStorage(layer, key, value, state, a.rows, device,
                     &graph.verification, layerSig, packedDecode ? &pageTables : nullptr)) return false;
-            const bool supportedKV = (key.dataType == FLOAT16 || key.dataType == FP8_E4M3 || key.dataType == FP4_E2M1) &&
+            const bool supportedKV = (key.dataType == FLOAT16 || key.dataType == BFLOAT16 || key.dataType == FP8_E4M3 || key.dataType == FP4_E2M1) &&
                 value.dataType == key.dataType;
             pagedDecode = pagedDecode && supportedKV && Qwen4IsPagedKV(key) && Qwen4IsPagedKV(value) &&
                 key.pageLen == value.pageLen && key.pageLen % indexerCompressRatio == 0 &&

@@ -55,6 +55,7 @@ namespace fastllm {
                     "Qwen4 decode graph can only enter before a linear-attention layer.");
                 model.RunLinearAttention(layer, linearAttentionInput, pastKeyValues[layer].first,
                     pastKeyValues[layer].second, linearAttentionOutput, verificationCapture, graphSequence > 1);
+                if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
                 currentAttentionOutput = &linearAttentionOutput;
                 currentAttentionInjection = &linearAttentionInjection;
             }
@@ -64,6 +65,7 @@ namespace fastllm {
             model.HyperRead(graphState->hiddenStates[0],mlpHyperPrefix,mlpInput,&mlpInjection,
                 currentAttentionOutput,currentAttentionInjection,&graphState->hiddenStates[1]);
             model.RunMoE(layer, mlpInput, mlpOutput);
+            if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
 
             if (layer + 1 == model.block_cnt) {
                 const std::string finalHyperPrefix =
@@ -97,6 +99,7 @@ namespace fastllm {
             }
             RunGpuSegmentBody(startLayer, nextFullLayer,
                               startLayer != graphStartLayer || !startBeforeAttention);
+            if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
             if (nextFullLayer >= model.block_cnt) {
                 break;
             }

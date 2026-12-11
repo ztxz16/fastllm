@@ -293,7 +293,7 @@ void Qwen4ExpModel::SampleIndependentTpBatch(BatchGraph &graph,
 bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &requests) {
     if (!threadTpState || requests.empty() ||
         !GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || kvMemConfig.enabled ||
-        dataType != FLOAT16) return false;
+        (dataType != FLOAT16 && dataType != BFLOAT16)) return false;
     if (!threadTpState->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
         (threadTpState->ranks.empty() || !threadTpState->ranks.front()->UsesNativeMtpServingGraphs() ||
          !std::all_of(requests.begin(), requests.end(), [](const auto *r) {
@@ -645,7 +645,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     const bool tpHybridRankGraph = executionMode == ExecutionMode::Hybrid &&
         threadTpRank >= 0 && hybridEpWorld > 1;
     bool useIndirectVerifyGraph = (executionMode == ExecutionMode::Gpu || tpHybridRankGraph) &&
-        !GetKVCacheInCPU() && !kvMemConfig.enabled && dataType == FLOAT16 &&
+        !GetKVCacheInCPU() && !kvMemConfig.enabled && (dataType == FLOAT16 || (executionMode == ExecutionMode::Gpu && dataType == BFLOAT16)) &&
         linearConvKernel == 4 && head_k_dim == 128 && head_v_dim == 128 &&
         !frames.empty() && frames.size() <= 65535 &&
         Qwen4CudaOnlyDeviceMap(deviceMap) &&
@@ -1382,7 +1382,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #endif
         const auto headType = weight["lm_head.weight"].dataType;
         if (headInput.dataType == FLOAT32 &&
-            (headType == FLOAT16 || (allVerifying && headType == FP8_E4M3))) {
+            (headType == FLOAT16 || headType == BFLOAT16 || (allVerifying && headType == FP8_E4M3))) {
             ProjectTargetLogits(headInput, output, allVerifying);
         } else {
             Data projected;

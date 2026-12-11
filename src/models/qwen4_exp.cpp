@@ -8344,12 +8344,14 @@ namespace fastllm {
             HyperMixNormalized(norm, attnPrefix, attnInput, &attnInjection);
             norm.FreeSpace();
             RunLinearAttention(0, attnInput, pastConv, pastRecurrent, attnOutput);
+            if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
             Data residual, mlpNorm, mlpInput, mlpInjection, mlpOutput;
             HyperCombineRMSNorm(input, attnOutput, attnInjection,
                 this->weight[mlpPrefix + "hc_norm.weight"], residual, mlpNorm);
             HyperMixNormalized(mlpNorm, mlpPrefix, mlpInput, &mlpInjection);
             mlpNorm.FreeSpace();
             RunMoE(0, mlpInput, mlpOutput);
+            if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
             HyperCombine(residual, mlpOutput, mlpInjection, graphState->hiddenStates[1]);
         };
         auto &segment = graphState->segments[0];
@@ -11963,7 +11965,7 @@ namespace fastllm {
             (dflash && !requestState->mtpDisabled &&
             requestState->mtpState && requestState->mtpState->dflashSession) ||
             Qwen4TensorDumpDirectory() != nullptr;
-        const DataType attnMixType = dataType == FLOAT16 ? FLOAT16 : FLOAT32;
+        const DataType attnMixType = (dataType == FLOAT16 || dataType == BFLOAT16) ? dataType : FLOAT32;
         Data localAttentionInput;
         if (f.hcSeqParallel) Qwen4PrefillTemporaries({&localAttentionInput});
         Data &attnMixDest = f.hcSeqParallel ? localAttentionInput : attentionInput;
@@ -12098,9 +12100,9 @@ namespace fastllm {
         }
         const std::string mlpHyperPrefix =
             layerPrefix + "mlp_hyper_connection.";
-        const DataType mlpPrefillType = (dataType == FLOAT16 &&
+        const DataType mlpPrefillType = ((dataType == FLOAT16 || dataType == BFLOAT16) &&
             executionMode == ExecutionMode::Gpu && !qwen4MtpDecodeEquivalentTarget)
-            ? DataType::FLOAT16 : DataType::FLOAT32;
+            ? dataType : DataType::FLOAT32;
         Data localMlpInput;
         if (f.hcSeqParallel) Qwen4PrefillTemporaries({&localMlpInput});
         Data &mlpMixDest = f.hcSeqParallel ? localMlpInput : f.layerData->mlpInput;
@@ -12912,7 +12914,7 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (threadTpRank >= 0) return;
         if (executionMode != ExecutionMode::Gpu || !GetFastllmEnv().cudaGraph ||
-            GetKVCacheInCPU() || kvMemConfig.enabled || dataType != DataType::FLOAT16 ||
+            GetKVCacheInCPU() || kvMemConfig.enabled || (dataType != DataType::FLOAT16 && dataType != DataType::BFLOAT16) ||
             !Qwen4CudaOnlyDeviceMap(deviceMap)) return;
 
         const bool isTp = threadTpState != nullptr;
