@@ -5,6 +5,7 @@
 #ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
 #include "devices/cuda/fastllm-fp8-small-sm120.h"
 #endif
+#include "devices/cuda/fastllm-fp8-fused.h"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
@@ -191,20 +192,21 @@ static bool TrySharedQuantizedProjections(const Data &input, Data *const *weight
         const uint64_t n64 = input.Count(0) / m;
         if (n64 == 0 || n64 > INT_MAX) return false;
         const int n = static_cast<int>(n64);
-#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
-        if (!hooks.preparing && !hooks.prepared && !hooks.projected &&
-            n >= 1 && n <= 64 && count <= 4 && FastllmCudaRuntimeArch() == 120) {
+        const int arch = FastllmCudaRuntimeArch();
+        const bool trySmall = arch >= 75 && n <= 64 && count <= 4 &&
+                              !hooks.preparing && !hooks.prepared && !hooks.projected;
+        if (trySmall) {
             if (!prepareOutputs()) return false;
-            if (TryFastllmCudaSm120SmallFp8MultiLinear(input, weights, outputs, count)) {
-                return true;
-            }
-        }
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+            if (arch == 120 && TryFastllmCudaSm120SmallFp8MultiLinear(input, weights, outputs, count)) return true;
 #endif
+            if (TryFastllmCudaFp8MultiLinear(input, weights, outputs, count)) return true;
+        }
         for (int i = 0; i < count; ++i) {
             if (!FastllmCudaCutlassCanLinearFP8E4M3Block128(*weights[i], input.dataType, n, m, weights[i]->dims[0]))
                 return false;
         }
-        if (!prepareOutputs()) return false;
+        if (!trySmall && !prepareOutputs()) return false;
         auto afterQuant = [&] {
             if (hooks.preparing) hooks.preparing();
             if (hooks.prepared) hooks.prepared();
@@ -306,9 +308,62 @@ void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, D
         if (qkvReady) qkvReady();
         return;
     }
+#ifndef USE_ROCM
+    if (input.dataDevice == CUDA && input.dataType == FLOAT16 && !input.dims.empty() &&
+        qkvWeight.dataType == FP8_E4M3 && zWeight.dataType == FP8_E4M3 &&
+        betaWeight.dataType == FP8_E4M3 && alphaWeight.dataType == FP8_E4M3) {
+        const int m = input.dims.back();
+        const uint64_t n64 = m > 0 ? input.Count(0) / m : 0;
+        if (m >= 128 && (m % 128) == 0 && n64 >= 1 && n64 <= 64 && input.dataDeviceIds.size() == 1) {
+            CudaDeviceScope guard(input.dataDeviceIds);
+            const int arch = FastllmCudaRuntimeArch();
+            const int n = static_cast<int>(n64);
+            // On SM120, keep the existing non-capture TMA A/B + CUTLASS overlap path for n>=32, k=32.
+            const bool keepSm120Prefill =
+                (arch == 120 && n >= 32 && !FastllmCudaGraphIsCapturingFast() &&
+                 qkvWeight.dims.size() == 2 && zWeight.dims.size() == 2 &&
+                 betaWeight.dims.size() == 2 && alphaWeight.dims.size() == 2 && betaWeight.dims[0] == 32 && alphaWeight.dims[0] == 32 &&
+                 FastllmCudaCutlassCanLinearFP8E4M3Block128(qkvWeight, FLOAT16, n, m, qkvWeight.dims[0]) &&
+                 FastllmCudaCutlassCanLinearFP8E4M3Block128(zWeight, FLOAT16, n, m, zWeight.dims[0]));
+            if (!keepSm120Prefill && arch >= 75) {
+                const int dev = FastllmCudaGetDevice();
+                Data *fp8Weights[4] = {&qkvWeight, &zWeight, &betaWeight, &alphaWeight};
+                bool ready = true;
+                auto dims = input.dims;
+                for (int i = 0; i < 4; ++i) {
+                    if (fp8Weights[i]->dims.size() != 2 || fp8Weights[i]->dims[1] != m) {
+                        ready = false;
+                        break;
+                    }
+                    dims.back() = fp8Weights[i]->dims[0];
+                    if (!PrepareOutput(*outputs[i], FLOAT16, dims, dev)) {
+                        ready = false;
+                        break;
+                    }
+                }
+                if (ready) {
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+                    if (arch == 120 && (!aLog || !dtBias || !fusedGatesDone) &&
+                        TryFastllmCudaSm120SmallFp8MultiLinear(input, fp8Weights, outputs, 4)) {
+                        if (qkvReady) qkvReady();
+                        return;
+                    }
+#endif
+                    if (TryFastllmCudaFp8MultiLinear(input, fp8Weights, outputs, 4, aLog, dtBias, fusedGatesDone)) {
+                        if (qkvReady) qkvReady();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+#endif
     auto projectGates = [&] {
 #ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
         if (TrySm120Fp8GdnProjAb(input, betaWeight, alphaWeight, beta, alpha, aLog, dtBias, fusedGatesDone)) return;
+#endif
+#ifndef USE_ROCM
+        if (TryFastllmCudaFp8GdnProjAb(input, betaWeight, alphaWeight, beta, alpha, aLog, dtBias, fusedGatesDone)) return;
 #endif
         const Data *weights[] = {&betaWeight, &alphaWeight};
         Data *outputs[] = {&beta, &alpha};
@@ -590,7 +645,7 @@ bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight
                                int taps, const void *deviceSpec) {
     if (taps != 4 || input.dataDevice != CUDA || input.dataType != FLOAT16 ||
         input.dims.size() != 3 || input.dims[0] != 1 || input.dims[1] < 1 || input.dims[1] > 32 ||
-        input.dims[2] < 256 || input.dims[2] % 128 != 0 || rows.empty()) {
+        input.dims[2] < 128 || input.dims[2] % 128 != 0 || rows.empty()) {
         return false;
     }
     const auto &devices = input.dataDeviceIds;
@@ -612,12 +667,8 @@ bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight
     if (convWeight.dataDevice != CUDA || convWeight.dataType != FLOAT32 || !convWeight.cudaData) return false;
     CudaDeviceScope guard(devices);
     const int arch = FastllmCudaRuntimeArch();
-    if (arch < 120) return false;
-#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
-    if (allFp8 && arch != 120) return false;
-#else
-    if (allFp8) return false;
-#endif
+    if (allFp16 && arch < 120) return false;
+    if (allFp8 && arch < 75) return false;
     int endRow = 0;
     for (const auto &row : rows) {
         if (row.startRow != endRow || row.seqLen < 1 || row.seqLen > input.dims[1] - endRow) return false;
@@ -654,12 +705,21 @@ bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight
         }
     }
     Data *outputs[4] = {nullptr, &z, &beta, &alpha};
-#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
     if (allFp8) {
-        return TryFastllmCudaSm120SmallFp8GdnFusedConvSeq(
-            input, weights, outputs, 4, convWeight, items, convolved, deviceSpec, int(rows.size()));
-    }
+#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
+        if (arch == 120 &&
+            TryFastllmCudaSm120SmallFp8GdnFusedConvSeq(
+                input, weights, outputs, 4, convWeight, items, convolved, deviceSpec, int(rows.size()))) {
+            return true;
+        }
 #endif
+#ifndef USE_ROCM
+        return TryFastllmCudaFp8GdnFusedConvSeq(
+            input, weights, outputs, 4, convWeight, items, convolved, deviceSpec, int(rows.size()));
+#else
+        return false;
+#endif
+    }
     return FastllmCudaHalfMultiLinearFusedConv1DSeq(
         input, weights, outputs, 4, convWeight, items, convolved, deviceSpec, int(rows.size()));
 }

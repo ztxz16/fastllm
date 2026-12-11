@@ -6,6 +6,29 @@
 
 namespace fastllm {
 
+// Portable SM75+ block-128 FP8_E4M3 W8A16 shared-input multi-linear (2..4 outputs).
+// Supports both row-major and Marlin-packed block-128 FP8 weights per tensor.
+// When count == 4 and aLog/dtBias/fusedGatesDone are provided, optionally fuses
+// exact Sigmoid(beta) on output[2] and MambaSoftplus(alpha, aLog, dtBias) on output[3].
+bool TryFastllmCudaFp8MultiLinear(
+    const Data &input, Data *const *weights, Data *const *outputs, int count,
+    const Data *aLog = nullptr, const Data *dtBias = nullptr, bool *fusedGatesDone = nullptr);
+
+// Portable SM75+ standalone GDN A/B narrow block-128 FP8 projection merge.
+// Supports arbitrary valid rows >= 1 (including CUDA graph capture) and narrow k (e.g. 16, 32),
+// with optional fused Sigmoid(beta) and MambaSoftplus(alpha, aLog, dtBias).
+bool TryFastllmCudaFp8GdnProjAb(
+    const Data &input, Data &betaWeight, Data &alphaWeight,
+    Data &betaOut, Data &alphaOut,
+    const Data *aLog = nullptr, const Data *dtBias = nullptr, bool *fusedGatesDone = nullptr);
+
+// Portable SM75+ fused GDN 4-way block-128 FP8 input projection + 4-tap causal depthwise conv1d
+// + SiLU + history update & speculative rollback capture (direct or indirect deviceSpec).
+bool TryFastllmCudaFp8GdnFusedConvSeq(
+    const Data &input, Data *const *weights, Data *const *outputs, int count,
+    const Data &convWeight, const std::vector<FastllmCudaGdnSeqConvItem> &items,
+    Data &convOutput, const void *indirectSpec = nullptr, int indirectCount = 0);
+
 // Portable SM75+ general block-128 FP8_E4M3 linear fusions.
 bool TryFastllmCudaBlockFp8LinearAdd(
     const Data &input, Data &weight, const Data &bias, Data &output);
