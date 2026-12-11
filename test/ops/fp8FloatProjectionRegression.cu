@@ -9,8 +9,11 @@
 
 using namespace fastllm;
 
+// This test and the portable FP8 kernels use the same CUDA target architectures.
+static __global__ void ProjectionTestImage() {}
+
 static int checkProjection(int inner, int columns, std::initializer_list<int> rowCounts,
-                           bool testMarlin, int arch) {
+                           bool testMarlin, int arch, bool expectFused = true) {
     const std::vector<int> devices{0};
     const int scaleBlocks = inner / 128;
     Data weight(FP8_E4M3, {columns, inner});
@@ -65,7 +68,9 @@ static int checkProjection(int inner, int columns, std::initializer_list<int> ro
                     return 1;
                 }
             }
-            if (!TryFastllmCudaBlockFp8FloatLinear(input, weight, noBias, out)) return 1;
+            const bool fused = TryFastllmCudaBlockFp8FloatLinear(input, weight, noBias, out);
+            if (!expectFused) return fused ? 1 : 0;
+            if (!fused) return 1;
             out.ToDevice(CPU);
             const auto *actual = reinterpret_cast<const float *>(out.cpuData);
             for (int r = 0; r < rows; ++r) {
@@ -92,6 +97,9 @@ int main() {
     const int arch = prop.major * 10 + prop.minor;
     if (arch < 75) return 77;
     FastllmCudaSetDevice(0);
+    cudaFuncAttributes image{};
+    if (cudaFuncGetAttributes(&image, ProjectionTestImage) != cudaSuccess) return 1;
+    if (image.ptxVersion < 75) return checkProjection(256, 256, {1}, false, arch, false);
     if (checkProjection(256, 256, {1, 3, 8, 17, 64}, true, arch)) return 1;
     // The SM75 vocabulary projection decodes the weights once for two eight-row tiles.
     if (arch == 75) return checkProjection(2048, 32768, {16, 32}, false, arch);

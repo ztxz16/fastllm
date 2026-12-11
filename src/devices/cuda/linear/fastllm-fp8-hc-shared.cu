@@ -338,7 +338,6 @@ static bool RunFp8HcPipeline(
     Data *residual, Data &mixed, Data *injection,
     DataType mixedType, int groups, float eps)
 {
-    if (!DeviceSupportsSm75Fp8Fused()) return false;
     if (groups != 4 || input.dataDevice != DataDevice::CUDA || input.dataType != DataType::FLOAT32 ||
         input.dataDeviceIds.size() != 1 || input.dims.empty() ||
         (mixedType != DataType::FLOAT32 && mixedType != DataType::FLOAT16) ||
@@ -351,6 +350,7 @@ static bool RunFp8HcPipeline(
 
     const int device = input.dataDeviceIds.front();
     CudaDeviceScope guard(input.dataDeviceIds);
+    if (!Fp8FusedImageSupports()) return false;
     if (device != FastllmCudaGetDevice() || !cuda::low_latency::DenseData(input, device)) {
         return false;
     }
@@ -1122,7 +1122,6 @@ bool TryFastllmCudaFp8SharedExpert(
     const Data &input, Data &gateUpWeight, Data &downWeight, Data &gateWeight,
     Data &gateUp, Data &hidden, Data &gate, Data &output)
 {
-    if (!DeviceSupportsSm75Fp8Fused()) return false;
     if (input.dataDevice != DataDevice::CUDA || input.dataType != DataType::FLOAT32 ||
         input.multiDeviceData || input.dims.empty() || input.dims.back() <= 0 ||
         downWeight.dims.size() != 2 || gateUpWeight.dims.size() != 2 || gateWeight.dims.size() != 2) {
@@ -1147,6 +1146,7 @@ bool TryFastllmCudaFp8SharedExpert(
 
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
     CudaDeviceScope guard(input.dataDeviceIds);
+    if (!Fp8FusedImageSupports()) return false;
     if (device != FastllmCudaGetDevice() ||
         !cuda::low_latency::DenseData(input, device)) {
         return false;
@@ -1249,13 +1249,13 @@ bool TryFastllmCudaFp8SharedExpertPrefill(
     const Data &activation, Data &gateUpWeight, Data &downWeight, Data &gateWeight,
     Data &scalarOut, Data &out, bool fuseGateToF32)
 {
-    if (!DeviceSupportsSm75Fp8Fused()) return false;
     const auto &devices = activation.dataDeviceIds;
     if (devices.size() != 1 || activation.dataType != DataType::FLOAT16 ||
         activation.dims.size() != 2) {
         return false;
     }
     CudaDeviceScope guard(devices);
+    if (!Fp8FusedImageSupports()) return false;
     const int device = devices.front();
     if (device != FastllmCudaGetDevice() || !cuda::low_latency::DenseData(activation, device)) {
         return false;

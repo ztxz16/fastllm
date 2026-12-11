@@ -721,7 +721,7 @@ bool TryFastllmCudaFp8MultiLinear(
     const Data *aLog, const Data *dtBias, bool *fusedGatesDone)
 {
     if (fusedGatesDone) *fusedGatesDone = false;
-    if (!DeviceSupportsSm75Fp8Fused()) return false;
+    if (!Fp8FusedImageSupports()) return false;
     if (!weights || !outputs || count < 2 || count > 4 ||
         input.dataType != DataType::FLOAT16 || input.dims.empty()) {
         return false;
@@ -823,10 +823,10 @@ bool TryFastllmCudaFp8GdnProjAb(
     const Data *aLog, const Data *dtBias, bool *fusedGatesDone)
 {
     if (fusedGatesDone) *fusedGatesDone = false;
-    if (!DeviceSupportsSm75Fp8Fused()) return false;
     const auto &devices = input.dataDeviceIds;
     if (devices.size() != 1 || input.dataType != DataType::FLOAT16 || input.dims.size() < 2) return false;
     CudaDeviceScope scope(devices);
+    if (!Fp8FusedImageSupports()) return false;
     const int device = devices.front();
     if (device != FastllmCudaGetDevice() || !cuda::low_latency::DenseData(input, device)) {
         return false;
@@ -991,7 +991,7 @@ bool TryFastllmCudaFp8GdnFusedConvSeq(
     const Data &convWeight, const std::vector<FastllmCudaGdnSeqConvItem> &items,
     Data &convOutput, const void *indirectSpec, int indirectCount)
 {
-    if (!DeviceSupportsSm75Fp8Fused()) return false;
+    if (!Fp8FusedImageSupports()) return false;
     if (count != 4 || !weights || !outputs || input.dataType != DataType::FLOAT16 ||
         input.dims.size() != 3 || input.dims[0] != 1) {
         return false;

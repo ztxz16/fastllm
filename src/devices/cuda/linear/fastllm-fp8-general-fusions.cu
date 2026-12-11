@@ -79,11 +79,9 @@ __device__ __forceinline__ float2 Unpack2ToFloats(uint32_t raw) {
     }
 }
 
-static inline bool SupportsDtypeOnRuntimeArch(DataType dt) {
-    if (!DeviceSupportsSm75Fp8Fused()) return false;
-    if (dt == DataType::FLOAT16) return true;
-    if (dt == DataType::BFLOAT16) return FastllmCudaRuntimeArch() >= 80;
-    return false;
+static inline bool Fp8FusedImageSupportsDtype(DataType dtype) {
+    return (dtype == DataType::FLOAT16 || dtype == DataType::BFLOAT16) &&
+           Fp8FusedImageSupports(dtype == DataType::BFLOAT16 ? 80 : 75);
 }
 
 struct ScratchGuard {
@@ -1213,7 +1211,7 @@ void Fp8GdnOutputGateToHalfKernel(
 bool TryFastllmCudaBlockFp8LinearAdd(
     const Data &input, Data &weight, const Data &bias, Data &output)
 {
-    if (!SupportsDtypeOnRuntimeArch(input.dataType) || output.dataType != input.dataType) return false;
+    if (output.dataType != input.dataType) return false;
     if (input.dataDevice != DataDevice::CUDA || output.dataDevice != DataDevice::CUDA ||
         input.dims.empty() || output.dims.empty() || weight.dims.size() != 2) {
         return false;
@@ -1229,6 +1227,7 @@ bool TryFastllmCudaBlockFp8LinearAdd(
 
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
     CudaDeviceScope guard(input.dataDeviceIds);
+    if (!Fp8FusedImageSupportsDtype(input.dataType)) return false;
     if (device != FastllmCudaGetDevice() ||
         !cuda::low_latency::DenseData(input, device) ||
         !cuda::low_latency::DenseData(output, device)) {
@@ -1265,7 +1264,6 @@ bool TryFastllmCudaBlockFp8LinearAdd(
 bool TryFastllmCudaBlockFp8FloatLinear(
     const Data &input, Data &weight, const Data &bias, Data &output)
 {
-    if (!DeviceSupportsSm75Fp8Fused()) return false;
     if (input.dataType != DataType::FLOAT32 || output.dataType != DataType::FLOAT32 ||
         input.dataDevice != DataDevice::CUDA || output.dataDevice != DataDevice::CUDA ||
         input.dims.empty() || output.dims.empty() || weight.dims.size() != 2) {
@@ -1283,6 +1281,7 @@ bool TryFastllmCudaBlockFp8FloatLinear(
 
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
     CudaDeviceScope guard(input.dataDeviceIds);
+    if (!Fp8FusedImageSupports()) return false;
     if (device != FastllmCudaGetDevice() ||
         !cuda::low_latency::DenseData(input, device) ||
         !cuda::low_latency::DenseData(output, device)) {
@@ -1339,7 +1338,7 @@ bool TryFastllmCudaBlockFp8FloatLinear(
 bool TryFastllmCudaBlockFp8LinearSwiglu(
     const Data &input, Data &weight, const Data &bias, Data &output)
 {
-    if (!SupportsDtypeOnRuntimeArch(input.dataType) || output.dataType != input.dataType) return false;
+    if (output.dataType != input.dataType) return false;
     if (input.dataDevice != DataDevice::CUDA || output.dataDevice != DataDevice::CUDA ||
         input.dims.empty() || output.dims.empty() || weight.dims.size() != 2) {
         return false;
@@ -1358,6 +1357,7 @@ bool TryFastllmCudaBlockFp8LinearSwiglu(
 
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
     CudaDeviceScope guard(input.dataDeviceIds);
+    if (!Fp8FusedImageSupportsDtype(input.dataType)) return false;
     if (device != FastllmCudaGetDevice() ||
         !cuda::low_latency::DenseData(input, device) ||
         !cuda::low_latency::DenseData(output, device)) {
@@ -1414,7 +1414,7 @@ bool TryFastllmCudaBlockFp8LinearSwiglu(
 bool CanFastllmCudaBlockFp8SwigluLinear(
     const Data &input, const Data &weight, const Data &bias, const Data &output)
 {
-    if (!SupportsDtypeOnRuntimeArch(input.dataType) || output.dataType != input.dataType) return false;
+    if (output.dataType != input.dataType) return false;
     if (input.dims.empty() || output.dims.empty() || weight.dims.size() != 2) return false;
     const int gateUp = input.dims.back();
     if (gateUp < 256 || (gateUp % 256) != 0) return false;
@@ -1426,14 +1426,15 @@ bool CanFastllmCudaBlockFp8SwigluLinear(
         return false;
     }
     if (!bias.dims.empty() && bias.dataType != DataType::FLOAT32) return false;
-    return true;
+    CudaDeviceScope guard(input.dataDeviceIds);
+    return Fp8FusedImageSupportsDtype(input.dataType);
 }
 
 bool TryFastllmCudaBlockFp8SwigluLinear(
     const Data &input, Data &weight, const Data &bias, Data &output,
     int n, int m, int k, bool addResidual)
 {
-    if (!SupportsDtypeOnRuntimeArch(input.dataType) || output.dataType != input.dataType) return false;
+    if (output.dataType != input.dataType) return false;
     if (n <= 0 || m < 128 || (m % 128) != 0 || k <= 0 ||
         input.dataDevice != DataDevice::CUDA || output.dataDevice != DataDevice::CUDA ||
         input.dims.empty() || input.dims.back() != 2 * m ||
@@ -1443,6 +1444,7 @@ bool TryFastllmCudaBlockFp8SwigluLinear(
     }
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
     CudaDeviceScope guard(input.dataDeviceIds);
+    if (!Fp8FusedImageSupportsDtype(input.dataType)) return false;
     if (device != FastllmCudaGetDevice() ||
         !cuda::low_latency::DenseData(input, device) ||
         !cuda::low_latency::DenseData(output, device)) {
@@ -1534,7 +1536,7 @@ bool TryFastllmCudaBlockFp8RMSNormLinear(
     Data *normOutput, Data &weight, const Data &bias,
     Data &output, int n, int m, int k)
 {
-    if (!SupportsDtypeOnRuntimeArch(input.dataType) || output.dataType != input.dataType) return false;
+    if (output.dataType != input.dataType) return false;
     if (n <= 0 || m < 128 || (m % 128) != 0 || k <= 0 || !std::isfinite(eps) || eps < 0.0f ||
         input.dataDevice != DataDevice::CUDA || normWeight.dataDevice != DataDevice::CUDA ||
         output.dataDevice != DataDevice::CUDA || input.dims.empty() || input.dims.back() != m ||
@@ -1544,6 +1546,7 @@ bool TryFastllmCudaBlockFp8RMSNormLinear(
     }
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
     CudaDeviceScope guard(input.dataDeviceIds);
+    if (!Fp8FusedImageSupportsDtype(input.dataType)) return false;
     if (device != FastllmCudaGetDevice() ||
         !cuda::low_latency::DenseData(input, device) ||
         !cuda::low_latency::DenseData(normWeight, device) ||
@@ -1670,7 +1673,7 @@ bool FastllmCudaBlockFp8RMSNormSmallLinearCanRun(
     const Data &input, const Data &normWeight, const Data &weight,
     const Data &bias, const Data &normOutput, const Data &output)
 {
-    if (!SupportsDtypeOnRuntimeArch(input.dataType)) return false;
+    if (!Fp8FusedImageSupportsDtype(input.dataType)) return false;
     if (weight.dataType != DataType::FP8_E4M3 || normWeight.dataType != DataType::FLOAT32 ||
         weight.dims.size() != 2 || input.dims.empty()) {
         return false;
@@ -1772,7 +1775,6 @@ bool TryFastllmCudaBlockFp8GdnOutputGateLinear(
     Data &weight, const Data &bias, Data &output,
     int n, int m, int k, bool addResidual)
 {
-    if (!DeviceSupportsSm75Fp8Fused()) return false;
     if (batch <= 0 || seqLen <= 0 || gateOffset < 0 || gateHeads <= 0 ||
         n != batch * seqLen || m != gateHeads * 128 || m <= 0 || k <= 0 ||
         (m % 128) != 0 || !std::isfinite(eps) || eps < 0.0f ||
@@ -1801,6 +1803,7 @@ bool TryFastllmCudaBlockFp8GdnOutputGateLinear(
     const int device = headMajorInput.dataDeviceIds.empty()
         ? FastllmCudaGetDevice() : headMajorInput.dataDeviceIds[0];
     CudaDeviceScope guard(headMajorInput.dataDeviceIds);
+    if (!Fp8FusedImageSupports()) return false;
     if (device != FastllmCudaGetDevice() ||
         !cuda::low_latency::DenseData(headMajorInput, device) ||
         !cuda::low_latency::DenseData(combinedGateInput, device) ||

@@ -36,11 +36,25 @@ static inline bool ValidBlock128Fp8RowMajor(const Data &w, int device, int m, in
     return ValidBlock128Fp8Weight(w, device, m, k, isMarlin) && !isMarlin;
 }
 
-static inline bool DeviceSupportsSm75Fp8Fused() {
+// The probe shares the translation unit's CUDA image with the fused kernels.
+// JIT on a newer GPU cannot enable code omitted by its original __CUDA_ARCH__.
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+static __global__ void Fp8FusedImageProbe() {}
+#endif
+
+static inline bool Fp8FusedImageSupports(int minimumArch = 75) {
 #if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
     return false;
 #else
-    return FastllmCudaRuntimeArch() >= 75;
+    const int device = FastllmCudaGetDevice();
+    static thread_local int cachedDevice = -1, imageArch = 0;
+    if (device != cachedDevice) {
+        cudaFuncAttributes image{};
+        if (cudaFuncGetAttributes(&image, Fp8FusedImageProbe) != cudaSuccess) return false;
+        imageArch = image.ptxVersion;
+        cachedDevice = device;
+    }
+    return imageArch >= minimumArch;
 #endif
 }
 
