@@ -542,6 +542,7 @@ __global__ void Down(const T *gateOutput, T *output, View view,
 }
 
 #include "fastllm-moe-gguf-batch.cuh"
+#include "fastllm-moe-gguf-kbatch.cuh"
 
 bool GroupedIQType(int type) {
     return type==GGML_TYPE_IQ2_XXS || type==GGML_TYPE_IQ2_XS || type==GGML_TYPE_IQ2_S ||
@@ -1527,7 +1528,7 @@ bool FastllmCudaMergeMOEGGUFResidentIndexed(
         const int32_t *indices, const float *scores, int topk) {
     using fastllm_gguf_moe::AllocateTensor;
     if (topk <= 0 || topk > 32 || !indices || !scores ||
-        input.dataDevice != fastllm::CUDA || !input.cudaData || input.dims.size() != 2 || input.dims[0] <= 0 || input.dims[0] > 4096 ||
+        input.dataDevice != fastllm::CUDA || !input.cudaData || input.dims.size() != 2 || input.dims[0] <= 0 ||
         !fastllm_gguf_moe::IsActivationType(input.dataType) ||
         !weights || weightsBatch < 4 || weightsBatch%2 || !weights[2] || !weights[3] ||
         weights[2]->dataType != fastllm::DATA_GGUF_FORMAT || weights[2]->dims.size() != 2 ||
@@ -1538,16 +1539,60 @@ bool FastllmCudaMergeMOEGGUFResidentIndexed(
     if (!layer) return false;
     const int rows = input.dims[0];
     if (rows > 32) {
-        const size_t bytes = FastllmCudaMoeGGUFGroupedWorkspaceBytes(
-            layer->gateType, layer->downType, rows, layer->hidden,
+        int chunkRows = rows;
+        size_t bytes = FastllmCudaMoeGGUFGroupedWorkspaceBytes(
+            layer->gateType, layer->downType, chunkRows, layer->hidden,
             layer->inter, layer->experts, topk);
+        while ((!bytes || bytes > size_t(INT32_MAX)) && chunkRows > 64) {
+            chunkRows = (chunkRows + 1) / 2;
+            bytes = FastllmCudaMoeGGUFGroupedWorkspaceBytes(
+                layer->gateType, layer->downType, chunkRows, layer->hidden,
+                layer->inter, layer->experts, topk);
+        }
         if (!bytes || bytes > size_t(INT32_MAX)) return false;
-        AllocateTensor(gate, input.dataType, {rows*topk, layer->inter}, device);
         AllocateTensor(output, input.dataType, {rows, layer->hidden}, device);
         AllocateTensor(workspace, fastllm::INT8, {int(bytes)}, device);
-        return FastllmCudaMoeGGUFGrouped(input, gate, output, layer->table,
-            indices, scores, workspace.cudaData, layer->gateType,
-            layer->downType, layer->hidden, layer->inter, layer->experts, topk);
+        if (layer->gateType == GGML_TYPE_IQ1_M)
+            AllocateTensor(gate, input.dataType, {chunkRows*topk, layer->inter}, device);
+        else
+            AllocateTensor(gate, input.dataType, {1, 1}, device);
+        if (chunkRows == rows) {
+            return FastllmCudaMoeGGUFGrouped(input, gate, output, layer->table,
+                indices, scores, workspace.cudaData, layer->gateType,
+                layer->downType, layer->hidden, layer->inter, layer->experts, topk);
+        }
+        const size_t elemBytes = input.dataType == fastllm::FLOAT32 ? sizeof(float) : sizeof(half);
+        for (int first = 0; first < rows; first += chunkRows) {
+            const int count = std::min(chunkRows, rows - first);
+            fastllm::Data inSlice, outSlice;
+            inSlice.FakeFrom(input, size_t(first) * layer->hidden * elemBytes);
+            inSlice.Resize({count, layer->hidden});
+            outSlice.FakeFrom(output, size_t(first) * layer->hidden * elemBytes);
+            outSlice.Resize({count, layer->hidden});
+            if (!FastllmCudaMoeGGUFGrouped(inSlice, gate, outSlice, layer->table,
+                    indices + size_t(first) * topk, scores + size_t(first) * topk,
+                    workspace.cudaData, layer->gateType, layer->downType,
+                    layer->hidden, layer->inter, layer->experts, topk)) return false;
+        }
+        return true;
+    }
+    if (kbatch_moe::IsKBatchSupported(layer->gateType, layer->downType, layer->hidden, layer->inter)) {
+        const size_t kbBytes = kbatch_moe::KBatchWorkspaceBytes(rows, layer->hidden, layer->inter, topk);
+        if (kbBytes && kbBytes <= size_t(INT32_MAX)) {
+            AllocateTensor(output, input.dataType, {rows, layer->hidden}, device);
+            AllocateTensor(workspace, fastllm::INT8, {int(kbBytes)}, device);
+            const ResidentView view{static_cast<const uint8_t *const *>(layer->table), indices,
+                layer->experts, layer->gateType, layer->downType, layer->hidden, layer->inter,
+                workspace.cudaData, kbBytes};
+            bool ok = false;
+            switch (input.dataType) {
+                case fastllm::FLOAT32: ok = kbatch_moe::TryRunKBatch<float>(input, output, view, scores, rows, topk); break;
+                case fastllm::FLOAT16: ok = kbatch_moe::TryRunKBatch<half>(input, output, view, scores, rows, topk); break;
+                case fastllm::BFLOAT16: ok = kbatch_moe::TryRunKBatch<__nv_bfloat16>(input, output, view, scores, rows, topk); break;
+                default: break;
+            }
+            if (ok) return true;
+        }
     }
     const int routes = rows * topk;
     AllocateTensor(gate, input.dataType, {routes, layer->inter}, device);

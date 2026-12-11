@@ -75,8 +75,10 @@ size_t FastllmCudaMoeGGUFGroupedWorkspaceBytes(int gateType, int downType,
         : (grouped_moe::MatrixType(gateType, hidden) ||
           (gateType == GGML_TYPE_IQ1_M && hidden%256 == 0)) &&
           grouped_moe::MatrixType(downType, inter);
-    if (rows <= 32 || rows > 4096 || experts <= 0 || experts > 1024 || topk <= 0 || topk > 32 ||
-        rows*topk+experts*(grouped_moe::kTile-1)+grouped_moe::kTile-1 > 65535 ||
+    const int64_t routes = int64_t(rows) * topk;
+    const int64_t capacity = ((routes + int64_t(experts)*(grouped_moe::kTile-1) + grouped_moe::kTile-1) / grouped_moe::kTile) * grouped_moe::kTile;
+    if (rows <= 32 || rows > 65535 || experts <= 0 || experts > 1024 || topk <= 0 || topk > 32 ||
+        capacity / grouped_moe::kTile > 65535 || (deepSeekV41 && (rows > 4096 || capacity > 65535)) ||
         hidden <= 0 || hidden > 24576 || inter <= 0 || inter > 24576 ||
         !typesSupported) return 0;
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
