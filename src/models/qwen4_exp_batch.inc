@@ -361,7 +361,10 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
     // Resident decode previously missed that entry; share the batch backend.
     const bool tpHybridSingleGraph = executionMode == ExecutionMode::Hybrid &&
         threadTpState && threadTpState->hybrid.hybridEp;
-    if ((executionMode != ExecutionMode::Gpu && !tpHybridSingleGraph) || !GetFastllmEnv().cudaGraph ||
+    const bool ppExchangeSingleGraph = executionMode == ExecutionMode::Hybrid &&
+        !threadTpState && threadTpRank < 0 && hybridOwnedPp &&
+        !weights.empty() && weights[0].size() > 2 && IsMoeExchangeWeight(weights[0][2]);
+    if ((executionMode != ExecutionMode::Gpu && !tpHybridSingleGraph && !ppExchangeSingleGraph) || !GetFastllmEnv().cudaGraph ||
         threadTpRank >= 0 || kvMemConfig.enabled ||
         state.UsesMediaPositions() || GetKVCacheInCPU() ||
         !Qwen4CudaOnlyDeviceMap(deviceMap) || inputIds.dims != std::vector<int>({1, 1}) ||
@@ -2164,7 +2167,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             QwenDFlashRuntime::DraftBatchAsync asyncDraft;
             std::vector<std::vector<int>> batchProposals;
             const bool tp2DraftHead = tp.devices.size() == 2 && tp.ranks[0]->dflash &&
-                                      tp.ranks[0]->dflash->HasTp2DraftHeads();
+                                      tp.ranks[0]->dflash->UsesTp2PeerDraftHead(verifyConfigs);
             if (threadTpRank == 0 && dflash) {
                 Qwen4DraftCaptureScope allowDraft;
                 const int dflashDev = dflash->AppendBatch(*this, verifySessions, verifyCommitted);

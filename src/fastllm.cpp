@@ -1244,6 +1244,10 @@ namespace fastllm {
             throw std::runtime_error("KVMem cache snapshots require an explicit backend implementation");
         }
 #ifdef USE_CUDA
+        struct RestoreCopyDevice {
+            int device = -1;
+            ~RestoreCopyDevice() { if (device >= 0) FastllmCudaSetDevice(device); }
+        } restoreDevice;
         if (this->cudaNativeNvfp4Layout) FastllmCudaRestoreNativeNvfp4(*this);
         if (this->dataDevice == DataDevice::CPU && ori.dataDevice == DataDevice::CPU &&
             this->cudaData == nullptr && !this->multiDeviceData) {
@@ -1251,11 +1255,9 @@ namespace fastllm {
         } else {
             // A clone belongs to the source device. The executor may currently
             // point at another pipeline stage while saving an MTP checkpoint.
+            // Keep restoreDevice active across Allocate/MallocSpace and D2D copy.
             const int callerDevice = FastllmCudaGetDevice();
-            struct RestoreCopyDevice {
-                int device;
-                ~RestoreCopyDevice() { FastllmCudaSetDevice(device); }
-            } restoreDevice{callerDevice};
+            restoreDevice.device = callerDevice;
             if (ori.dataDevice == DataDevice::CUDA) {
                 int sourceDevice = ori.dataDeviceIds.empty() ? callerDevice : ori.dataDeviceIds[0];
                 if (ori.cudaData != nullptr && !FastllmCudaGraphIsCapturingFast()) {

@@ -81,6 +81,14 @@ namespace fastllm {
             PrepareDFlashTp2DraftHeads(devices, lmHeadShards);
         }
         bool HasTp2DraftHeads() const { return bool(dflashPeerHeadCache); }
+        bool UsesTp2PeerDraftHead(const std::vector<const GenerationConfig*> &configs) const {
+            if (!HasTp2DraftHeads() || configs.empty()) return false;
+            // Peer GPU spin-wait draft head requires the allocation-free graphed sampled path;
+            // eager greedy draft allocates temporary tensors on rank 0 which can deadlock with
+            // rank 1 peer spin-wait kernels under CUDA peer-access/MPS.
+            return GetFastllmEnv().cudaGraph && std::all_of(configs.begin(), configs.end(),
+                [](const GenerationConfig *c) { return c && !c->IsSimpleGreedy(); });
+        }
         void SetTp2PeerHeadActive(bool active) { dflashTpPeerHeadActive = active; }
         void LaunchTp2PeerDraftHead(int peerDevice, int rows) {
             LaunchDFlashTp2PeerDraftHead(peerDevice, rows);
@@ -288,7 +296,11 @@ namespace fastllm {
         // Host TP ranks borrow the same table. Moving a rank's view to
         // CUDA can release the CPU storage still used by its peers.
         const bool hostLookup = owner.lockInCPU || GetLowMemMode() || !GetCudaEmbedding();
-        owner.ToDevice(hostLookup ? CPU : CUDA, {device}, true);
+        const bool peerCuda = !hostLookup && owner.dataDevice == CUDA && owner.cudaData != nullptr &&
+            !owner.dataDeviceIds.empty() && owner.dataDeviceIds[0] != device;
+        if (!peerCuda) {
+            owner.ToDevice(hostLookup ? CPU : CUDA, {device}, true);
+        }
         Data &view = weight[name];
         view = Data();
         view.FakeFrom(owner, 0);

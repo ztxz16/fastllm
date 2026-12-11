@@ -637,7 +637,46 @@ namespace fastllm {
                 threadTpState->hybrid.hybridEpWeights.clear();
             }
         }
-
+        if (MoeCudaCacheRequested() && !diskCache && !threadTpState && threadTpRank < 0 &&
+            !kvMemConfig.enabled && num_experts_per_tok > 0 &&
+            num_experts_per_tok <= MoeDecodeScheduler::maxExperts && hcCount == 4 &&
+            indexerCompressRatio == 4 && indexerHeadDim == 128 &&
+            Qwen4MtpDraftsPerStep() == 0 && GetMoeCudaCacheBytes() > 0 &&
+            int(weights.size()) >= block_cnt) {
+            std::vector<CudaPrefillStage> ppStages;
+            if (BuildCudaPrefillStages(deviceMap, block_cnt, ppStages) && ppStages.size() >= 2) {
+                bool allExchange = true;
+                std::vector<std::vector<std::vector<Data *>>> stageTables(ppStages.size());
+                int preparedStages = 0;
+                for (size_t s = 0; s < ppStages.size(); ++s) {
+                    const auto &st = ppStages[s];
+                    std::vector<std::string> stPlacements;
+                    stageTables[s].reserve(st.endLayer - st.firstLayer);
+                    stPlacements.reserve(st.endLayer - st.firstLayer);
+                    for (int layer = st.firstLayer; layer < st.endLayer; ++layer) {
+                        stageTables[s].push_back(weights[layer]);
+                        stPlacements.push_back(SelectMoeDeviceForLayer(layer));
+                    }
+                    auto mask = HostNVFP4Graph::PrepareExchange(
+                        stageTables[s], stPlacements, st.device, num_experts_per_tok, nullptr);
+                    if (mask.empty()) {
+                        allExchange = false;
+                        break;
+                    }
+                    ++preparedStages;
+                }
+                if (allExchange) {
+                    hybridOwnedPp = true;
+                    std::fprintf(stderr,
+                        "[Fastllm] Qwen4 PP-Hybrid Exchange ready: %zu stages (%d layers total), per-stage exclusive GPU/NUMA exchange.\n",
+                        ppStages.size(), block_cnt);
+                    WarmupNumaMoeWeights();
+                    return;
+                }
+                for (int s = 0; s < preparedStages; ++s)
+                    ReleaseMoeCudaCache(stageTables[s]);
+            }
+        }
 #endif
         if (MoeCudaCacheRequested() && !diskCache) {
             HybridMoeCachePlan cache(HybridMoeMath::Qwen38FlashNext);

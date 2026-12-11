@@ -5170,9 +5170,23 @@ namespace fastllm {
             generationConfig.top_p <= 1.0f;
         const auto *tp = threadTpOwner ? threadTpOwner : threadTpState.get();
         const bool hasDFlash = dflash != nullptr || (tp && tp->hasDFlash);
-        const bool draftAvailable = hasDFlash
-            ? executionMode == ExecutionMode::Gpu && deviceMap.size() <= 1
-            : HasMtpWeights();
+        bool dflashTopologyOk = Qwen4CudaOnlyDeviceMap(this->deviceMap) &&
+            (executionMode == ExecutionMode::Gpu || executionMode == ExecutionMode::Hybrid);
+        if (hasDFlash && deviceMap.size() > 1) {
+            if (tp || !dflash) {
+                dflashTopologyOk = false;
+            } else {
+                const std::string lastDev = SelectDeviceFromMap(this->deviceMap, this->block_cnt, this->block_cnt);
+                for (int l = 0; l < this->block_cnt; ++l) {
+                    if (dflash->Captures(l) &&
+                        SelectDeviceFromMap(this->deviceMap, l + 1, this->block_cnt) != lastDev) {
+                        dflashTopologyOk = false;
+                        break;
+                    }
+                }
+            }
+        }
+        const bool draftAvailable = hasDFlash ? dflashTopologyOk : HasMtpWeights();
         if (tp && (Qwen4TensorDumpDirectory() || (!hasDFlash && !greedy && tp->vocabSize <= 0)))
             return false;
         return draftAvailable && (greedy || samplingSupported) &&

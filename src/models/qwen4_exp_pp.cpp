@@ -1,6 +1,9 @@
 // Layer-partitioned chunked prefill pipeline.
 #include "qwen4_exp_execution.h"
+#include "qwen_dflash_runtime.h"
 #include "qwen4_exp_hybrid.h"
+#include <cmath>
+#include <cstring>
 #include "models/qwen4_paged_cache.h"
 #include "executor.h"
 #include "utils.h"
@@ -17,7 +20,9 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         const int chunkSize = GetChunkedPrefillSize();
         if (threadTpState || threadTpRank >= 0 ||
-            !generationConfig.IsSimpleGreedy() || saveHistoryChat || GetKVCacheInCPU() ||
+            generationConfig.output_logits ||
+            std::fabs(generationConfig.repeat_penalty - 1.0f) > 1.0e-6f ||
+            saveHistoryChat || GetKVCacheInCPU() ||
             GetHistoryCacheInCPU() || GetLowMemMode() || GetFastllmEnv().printProfile ||
             FastllmCudaGraphIsCapturingFast() || inputIds.dataDevice != DataDevice::CPU ||
             inputIds.dataType != FLOAT32 || !inputIds.cpuData || inputIds.dims.size() != 2 ||
@@ -35,11 +40,21 @@ namespace fastllm {
                 !kv.second.pageIndex.empty())
                 return false;
         PrepareWeights();
-        const bool mtp = Qwen4MtpDraftsPerStep() > 0;
-        // Keep shared CUDA embedding migration and unsupported MTP modes on
-        // their serial path. The hybrid auto policy selects CPU embedding.
-        if (mtp && (executionMode != ExecutionMode::Hybrid || GetCudaEmbedding() ||
-                    !MtpSupportsGenerationConfig(generationConfig)))
+        const bool nativeMtp = Qwen4MtpDraftsPerStep() > 0;
+        const bool useDFlash = dflash != nullptr && MtpSupportsGenerationConfig(generationConfig);
+        if (useDFlash) {
+            for (int l = 0; l < block_cnt; ++l) {
+                if (dflash->Captures(l) &&
+                    !(stages.back().firstLayer <= l && l < stages.back().endLayer)) {
+                    return false;
+                }
+            }
+        }
+        const bool mtp = nativeMtp || useDFlash;
+        // Keep shared CUDA embedding migration and unsupported native MTP modes on
+        // their serial path. DFlash supports peer CUDA embedding without migration.
+        if (nativeMtp && (executionMode != ExecutionMode::Hybrid || GetCudaEmbedding() ||
+                          !MtpSupportsGenerationConfig(generationConfig)))
             return false;
         RequestState *request;
         {

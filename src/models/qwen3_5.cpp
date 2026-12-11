@@ -2772,9 +2772,9 @@ namespace fastllm {
 
         class Qwen35ScopedGenericExecutor {
         public:
-            explicit Qwen35ScopedGenericExecutor(const std::string &firstDevice)
+            explicit Qwen35ScopedGenericExecutor(const std::string &firstDevice,
+                    Executor &executor = Qwen35ThreadLocalGenericExecutor())
                     : oldExecutor(GetExecutor()) {
-                Executor &executor = Qwen35ThreadLocalGenericExecutor();
                 if (!firstDevice.empty()) {
                     executor.SetFirstDevice(firstDevice);
                 }
@@ -32177,6 +32177,21 @@ namespace fastllm {
 #endif
 
 #ifdef USE_CUDA
+    static void Qwen35ReadPeerDraftEmbedding(const Data &ids, Data &weight, Data &hostRows) {
+        const int device = weight.dataDeviceIds.front();
+        // The outer draft executor must keep its device while the peer handles the embedding.
+        static thread_local Executor peerExecutor;
+        CudaDeviceScope selected({device});
+        Qwen35ScopedGenericExecutor executor("cuda:" + std::to_string(device), peerExecutor);
+        Data localIds;
+        localIds.CopyFrom(ids);
+        localIds.ToDevice(DataDevice::CUDA, {device}, true);
+        Data rows;
+        Embedding(localIds, weight, rows);
+        hostRows.CopyFrom(rows);
+        hostRows.ToDevice(DataDevice::CPU);
+    }
+
     struct Qwen3_5Model::DFlashPeerHeadCache {
         struct PeerGraphEntry {
             void *graph = nullptr;
@@ -32185,6 +32200,7 @@ namespace fastllm {
             Data localHidden, localPacked, localScratch;
             bool warmed = false;
             bool disabled = false;
+            int captureFailures = 0;
             ~PeerGraphEntry() {
                 if (exec) FastllmCudaGraphExecDestroy(exec);
                 if (graph) FastllmCudaGraphDestroy(graph);
@@ -32328,8 +32344,16 @@ namespace fastllm {
         // logits can use the same addresses; inputs and outputs remain per shape.
         FastllmCudaGraphScratchGroup scratchGroup(&cache);
         bool pool = FastllmCudaGraphPrepareCaptureDevice() && FastllmCudaGraphMemoryPoolBegin();
+        if (!pool) {
+            // Rank 0 may hold the process-wide graph memory-pool transaction while
+            // capturing its own draft proposal graph on this same round; retry next round.
+            FastllmCudaClearThreadError();
+            FastllmCudaClearGraphError();
+            peerBody();
+            return;
+        }
         bool captured = false;
-        if (pool && FastllmCudaGraphBeginCapture()) {
+        if (FastllmCudaGraphBeginCapture()) {
             try {
                 peerBody();
             } catch (...) {
@@ -32357,7 +32381,7 @@ namespace fastllm {
         if (st.exec) { FastllmCudaGraphExecDestroy(st.exec); st.exec = nullptr; }
         if (st.graph) { FastllmCudaGraphDestroy(st.graph); st.graph = nullptr; }
         if (!st.reserved.empty()) { FastllmCudaGraphMemoryPoolRelease(st.reserved); st.reserved.clear(); }
-        st.disabled = true;
+        if (++st.captureFailures >= 4) st.disabled = true;
         // Retry eagerly with a clean capture status. This TP worker also runs
         // the target verifier when the scheduler switches back to one request.
         FastllmCudaClearThreadError();
@@ -32522,6 +32546,13 @@ namespace fastllm {
             draftEmbedWeight->cudaData != nullptr &&
             !draftEmbedWeight->dataDeviceIds.empty() &&
             draftEmbedWeight->dataDeviceIds[0] == device;
+        const bool peerCudaEmbedding = !useCudaEmbedding &&
+            draftEmbedWeight->dataDevice == DataDevice::CUDA &&
+            draftEmbedWeight->cudaData != nullptr &&
+            !draftEmbedWeight->dataDeviceIds.empty() &&
+            draftEmbedWeight->dataDeviceIds[0] != device;
+        if (peerCudaEmbedding && !generationConfig.IsSimpleGreedy() && Qwen35CudaGraphEnabled())
+            return RunDFlashDraftBatch(device, devices, {anchorToken}, {&generationConfig}, {&context}).front();
         Qwen35DFlashComputeWorkspace *compute = nullptr;
         const bool useComputeGraphs = Qwen35CudaGraphEnabled();
         const bool useImplicitAttention = Qwen35EnvDefaultEnabled("FASTLLM_CUDA_DFLASH_IMPLICIT_ATTENTION");
@@ -32803,10 +32834,15 @@ namespace fastllm {
                     hostEmbeddingType != DataType::FLOAT32) {
                     hostEmbeddingType = DataType::BFLOAT16;
                 }
-                Qwen35CpuEmbeddingDirect(
-                    inputIds, embedWeight, hiddenStates,
-                    hostEmbeddingType);
-                hiddenStates.ToDevice(DataDevice::CUDA, {device}, true);
+                if (peerCudaEmbedding) {
+                    Qwen35ReadPeerDraftEmbedding(inputIds, *draftEmbedWeight, hiddenStates);
+                    hiddenStates.ToDevice(DataDevice::CUDA, {device}, true);
+                } else {
+                    Qwen35CpuEmbeddingDirect(
+                        inputIds, embedWeight, hiddenStates,
+                        hostEmbeddingType);
+                    hiddenStates.ToDevice(DataDevice::CUDA, {device}, true);
+                }
             }
             if (compute) {
                 // BF16 embedding weights can produce FP32 output. Keep that
@@ -33762,9 +33798,16 @@ namespace fastllm {
             batch > 0 && (int)anchorTokens.size() == batch &&
                 (int)generationConfigs.size() == batch,
             "DFlash batched draft input size mismatch.\n");
-        if (batch == 1 && ((devices.size() <= 1 && (asyncOut == nullptr)) ||
-                           !generationConfigs[0] ||
-                           generationConfigs[0]->IsSimpleGreedy() || !Qwen35CudaGraphEnabled())) {
+        const auto embedItEarly = weight.weight.find(language_prefix + "embed_tokens.weight");
+        const bool peerCudaEmbedEarly = embedItEarly != weight.weight.end() &&
+            embedItEarly->second.dataDevice == DataDevice::CUDA &&
+            embedItEarly->second.cudaData != nullptr &&
+            !embedItEarly->second.dataDeviceIds.empty() &&
+            embedItEarly->second.dataDeviceIds[0] != device;
+        if (batch == 1 && !dflashTpPeerHeadActive &&
+            ((!peerCudaEmbedEarly && devices.size() <= 1 && (asyncOut == nullptr)) ||
+             !generationConfigs[0] ||
+             generationConfigs[0]->IsSimpleGreedy() || !Qwen35CudaGraphEnabled())) {
             AssertInFastLLM(contexts[0] != nullptr &&
                                 generationConfigs[0] != nullptr,
                             "DFlash single draft input is null.\n");
@@ -33843,7 +33886,13 @@ namespace fastllm {
             (!dflashTpBackbonePrepared || dflashTpPairedMlpPrepared) && FastllmCudaPeerAccessInit(devices);
         const bool nativeHostType = embedWeight.dataType == FLOAT16 || embedWeight.dataType == BFLOAT16 ||
             embedWeight.dataType == FLOAT32;
-        const bool hostLookup = embedWeight.lockInCPU && embedWeight.dataDevice == CPU && embedWeight.cpuData && nativeHostType;
+        const bool peerCudaEmbedding = !useCudaEmbedding &&
+            draftEmbedWeight->dataDevice == DataDevice::CUDA &&
+            draftEmbedWeight->cudaData != nullptr &&
+            !draftEmbedWeight->dataDeviceIds.empty() &&
+            draftEmbedWeight->dataDeviceIds[0] != device && nativeHostType;
+        const bool hostLookup = peerCudaEmbedding ||
+            (embedWeight.lockInCPU && embedWeight.dataDevice == CPU && embedWeight.cpuData && nativeHostType);
         if ((devices.size() <= 1 || graphTp) && dflashHeadDim == 128 && (useCudaEmbedding || hostLookup) && !useShortlist && sampled &&
             Qwen35EnvDefaultEnabled("FASTLLM_CUDA_GRAPH") && useImplicitAttention &&
             FastllmCudaDFlashGraphAttentionSupported(dflashHeads, dflashKvHeads, blockSize, dflashSlidingWindow)) {
@@ -33900,7 +33949,11 @@ namespace fastllm {
             if (!useCudaEmbedding) {
                 // Copy just this round's rows in the existing input upload.
                 // Replay reads them at a fixed offset, including new anchor IDs.
-                Qwen35CpuEmbeddingDirect(inputIds, embedWeight, hostRows, embedWeight.dataType);
+                if (peerCudaEmbedding) {
+                    Qwen35ReadPeerDraftEmbedding(inputIds, *draftEmbedWeight, hostRows);
+                } else {
+                    Qwen35CpuEmbeddingDirect(inputIds, embedWeight, hostRows, embedWeight.dataType);
+                }
                 embeddingOffset = (packet.size() + 15) & ~size_t(15);
                 packet.resize(embeddingOffset + hostRows.GetBytes());
                 memcpy(packet.data() + embeddingOffset, hostRows.cpuData, hostRows.GetBytes());
@@ -33985,6 +34038,9 @@ namespace fastllm {
         } else if (useCudaEmbedding) {
             if (!graph) inputIds.ToDevice(DataDevice::CUDA, {device}, true);
             Embedding(graph ? graph->tokenIds : inputIds, *draftEmbedWeight, hiddenStates);
+        } else if (peerCudaEmbedding) {
+            Qwen35ReadPeerDraftEmbedding(inputIds, *draftEmbedWeight, hiddenStates);
+            hiddenStates.ToDevice(DataDevice::CUDA, {device}, true);
         } else {
             Qwen35CpuEmbeddingDirect(inputIds, embedWeight, hiddenStates,
                                      nativeHostType ? embedWeight.dataType : BFLOAT16);
