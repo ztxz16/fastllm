@@ -92,24 +92,6 @@
 bool FastllmCudaQwen4MaskEosLogits(
     float *logits, int rows, int vocab, const int *eosIds, int count, uint32_t rowMask);
 #endif
-#if defined(USE_CUDA) && !defined(USE_ROCM)
-void *FastllmCudaQwen4CreatePinnedPle(
-        int device,
-        const void *const *hostShards, const size_t *shardBytes, int shardCount,
-        int rowsPerShard, int ngramHeads, int headsPerNgram, int ngramHeadDim, int eosToken,
-        const uint64_t *multipliers, int multCount,
-        const int64_t *headVocabSizes, const int64_t *headOffsets,
-        const float *fp8Lut256);
-void FastllmCudaQwen4DestroyPinnedPle(void *opaque);
-bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
-                                     void *outputDevice, int rows);
-bool FastllmCudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
-                                                void *outputDevice, int rows);
-bool FastllmCudaQwen4PrefetchPinnedPleHalfAsync(void *opaque, const int32_t *hostTokenIds, int32_t p1, int32_t p2,
-                                                void *outputHalfDevice, int rows);
-bool FastllmCudaQwen4WaitPinnedPleAsync(void *opaque);
-void FastllmCudaQwen4SyncPinnedPleAsync(void *opaque);
-#endif
 
 namespace fastllm {
 #ifdef USE_NUMAS
@@ -122,6 +104,15 @@ namespace fastllm {
 
 #ifdef USE_CUDA
     namespace {
+        bool Qwen4HasDraftEmbedding(const WeightMap &weights, const std::string &prefix, int width) {
+            const auto it = weights.weight.find(prefix + "embed_tokens.weight");
+            if (it == weights.weight.end()) return false;
+            const Data &table = it->second;
+            return !table.lockInCPU && table.dataDevice == CUDA && table.cudaData && !table.multiDeviceData &&
+                (table.dataType == BFLOAT16 || table.dataType == FLOAT16 || table.dataType == FLOAT32) &&
+                table.dims.size() == 2 && table.dims[1] == width;
+        }
+
         struct Qwen4DraftCaptureScope {
             bool previous = FastllmCudaGraphSetManagedCaptureOnly(false);
             ~Qwen4DraftCaptureScope() { FastllmCudaGraphSetManagedCaptureOnly(previous); }
@@ -3268,40 +3259,47 @@ namespace fastllm {
         shardBytes.reserve(ngramShardCount);
 
         int rowsPerShard = 0;
-        bool isQ8_0 = false;
+        int pleFormat = -1;
+        size_t rowBytes = 0;
         for (int i = 0; i < ngramShardCount; ++i) {
             auto it = weight.weight.find(base + "shard_" + std::to_string(i) + ".weight");
             if (it == weight.weight.end()) return false;
             Data &w = it->second;
-            const bool shardQ8 = w.dataType == DATA_GGUF_FORMAT && (ggml_type)w.ggmlType == GGML_TYPE_Q8_0 &&
-                (ngramHeadDim % 32) == 0;
-            if (i == 0) isQ8_0 = shardQ8;
-            else if (shardQ8 != isQ8_0) return false;
-            if (isQ8_0) {
-                if (w.isDiskWeight || w.multiDeviceData ||
-                    w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] != ngramHeadDim) {
-                    return false;
-                }
-                if (w.dataDevice != CPU || !w.cpuData) w.ToDevice(DataDevice::CPU);
-                if (!w.cpuData) return false;
-                if (i == 0) rowsPerShard = w.dims[0];
-                else if (w.dims[0] != rowsPerShard) return false;
-                hostPtrs.push_back(w.cpuData);
-                shardBytes.push_back(size_t(w.dims[0]) * (size_t(ngramHeadDim) / 32u) * 34u);
+            int shardFmt;
+            size_t shardRowBytes;
+            if (w.dataType == FP8_E4M3) {
+                if (w.dataDevice != CPU || !w.cpuData) return false;
+                shardFmt = FASTLLM_QWEN4_PLE_FP8_E4M3;
+                shardRowBytes = size_t(ngramHeadDim);
+            } else if (w.dataType == DATA_GGUF_FORMAT && ngramHeadDim % 32 == 0 &&
+                       (w.ggmlType == GGML_TYPE_Q8_0 || w.ggmlType == GGML_TYPE_IQ4_NL)) {
+                shardFmt = w.ggmlType == GGML_TYPE_Q8_0 ? FASTLLM_QWEN4_PLE_Q8_0 : FASTLLM_QWEN4_PLE_IQ4_NL;
+                shardRowBytes = ggml_row_size((ggml_type)w.ggmlType, ngramHeadDim);
             } else {
-                if (w.isDiskWeight || w.dataType != FP8_E4M3 || w.dataDevice != CPU || !w.cpuData ||
-                    w.multiDeviceData || w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] != ngramHeadDim) {
-                    return false;
-                }
-                if (i == 0) rowsPerShard = w.dims[0];
-                else if (w.dims[0] != rowsPerShard) return false;
-                hostPtrs.push_back(w.cpuData);
-                shardBytes.push_back(w.GetBytes());
+                return false;
             }
+            if (i == 0) {
+                pleFormat = shardFmt;
+                rowBytes = shardRowBytes;
+            } else if (shardFmt != pleFormat || shardRowBytes != rowBytes) {
+                return false;
+            }
+            if (w.isDiskWeight || w.multiDeviceData ||
+                w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] != ngramHeadDim) {
+                return false;
+            }
+            if (w.dataDevice != CPU || !w.cpuData) w.ToDevice(DataDevice::CPU);
+            if (!w.cpuData) return false;
+            if (i == 0) rowsPerShard = w.dims[0];
+            else if (w.dims[0] != rowsPerShard) return false;
+            hostPtrs.push_back(w.cpuData);
+            shardBytes.push_back(pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3
+                ? w.GetBytes()
+                : size_t(w.dims[0]) * rowBytes);
         }
         const float *lutPtr = nullptr;
         float lut[256];
-        if (!isQ8_0) {
+        if (pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3) {
             auto scaleIt = weight.weight.find(base + "weight_scale");
             if (scaleIt == weight.weight.end()) return false;
             const Data &scaleW = scaleIt->second;
@@ -3315,7 +3313,7 @@ namespace fastllm {
             device, hostPtrs.data(), shardBytes.data(), ngramShardCount,
             rowsPerShard, ngramHeads, headsPerNgram, ngramHeadDim, eosToken,
             pleMultipliers.data(), int(pleMultipliers.size()),
-            pleHeadVocabSizes.data(), pleHeadOffsets.data(), lutPtr);
+            pleHeadVocabSizes.data(), pleHeadOffsets.data(), pleFormat, rowBytes, lutPtr);
         return pinnedPleCtx != nullptr;
     }
 #endif
@@ -3690,21 +3688,19 @@ namespace fastllm {
                     FastllmCudaSetDevice(dev);
                     int p1 = state.previousToken1 < 0 ? eosToken : state.previousToken1;
                     int p2 = state.previousToken2 < 0 ? eosToken : state.previousToken2;
-                    int32_t histHost[2] = {p1, p2};
-                    Data tokDev(DataType::INT32, {seq}), histDev(DataType::INT32, {2});
-                    for (Data *t : {&tokDev, &histDev}) {
-                        t->dataDevice = DataDevice::CUDA;
-                        t->dataDeviceIds = {dev};
-                        t->Allocate(false);
+                    const bool preAllocated = embeddingData.dataDevice == DataDevice::CUDA &&
+                        embeddingData.cudaData != nullptr && !embeddingData.multiDeviceData &&
+                        embeddingData.dataType == FLOAT32 &&
+                        embeddingData.dims == std::vector<int>{1, seq, pleEmbedDim} &&
+                        (embeddingData.dataDeviceIds.empty() || embeddingData.dataDeviceIds == std::vector<int>{dev});
+                    if (!preAllocated) {
+                        embeddingData.dataType = FLOAT32;
+                        embeddingData.UpdateUnitSize();
+                        embeddingData.Resize({1, seq, pleEmbedDim});
+                        embeddingData.ToDevice(DataDevice::CUDA, std::vector<int>{dev}, false);
+                        embeddingData.Allocate(false);
                     }
-                    FastllmCudaCopyFromHostToDevice(tokDev.cudaData, const_cast<int *>(tokPtr->data()), size_t(seq) * sizeof(int32_t));
-                    FastllmCudaCopyFromHostToDevice(histDev.cudaData, histHost, 2 * sizeof(int32_t));
-                    embeddingData.dataType = FLOAT32;
-                    embeddingData.UpdateUnitSize();
-                    embeddingData.Resize({1, seq, pleEmbedDim});
-                    embeddingData.ToDevice(DataDevice::CUDA, std::vector<int>{dev}, false);
-                    embeddingData.Allocate(false);
-                    if (FastllmCudaQwen4GatherPinnedPle(pinnedPleCtx, tokDev.cudaData, histDev.cudaData,
+                    if (FastllmCudaQwen4GatherPinnedPleFromHost(pinnedPleCtx, tokPtr->data(), p1, p2,
                             embeddingData.cudaData, seq)) {
                         for (int i = 0; i < seq; ++i) AdvancePLEHistory((*tokPtr)[i], eosToken, p1, p2);
                         state.previousToken1 = p1;
@@ -10456,7 +10452,8 @@ namespace fastllm {
         if (dflash && mtp.dflashSession) {
             asyncProposalView = dflash->PendingProposal(*mtp.dflashSession);
             if (asyncProposalView.pending) {
-                const bool okAsync = GetCudaEmbedding() && !GetLowMemMode() && !generationConfig.IsSimpleGreedy() && pinnedPleCtx != nullptr &&
+                const bool okAsync = GetCudaEmbedding() && !GetLowMemMode() && !generationConfig.IsSimpleGreedy() &&
+                    pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) &&
                     asyncProposalView.tokensCuda != nullptr && asyncProposalView.hostTokens != nullptr &&
                     asyncProposalView.hostIds != nullptr && asyncProposalView.hostProbs != nullptr &&
                     asyncProposalView.slots >= int(mtp.proposals.size());
@@ -10601,7 +10598,7 @@ namespace fastllm {
         if (dflash) {
             bool allowAsyncDraft = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-            allowAsyncDraft = pinnedPleCtx != nullptr && !generationConfig.IsSimpleGreedy() &&
+            allowAsyncDraft = pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && !generationConfig.IsSimpleGreedy() &&
                 threadTpRank < 0 && !threadTpState && executionMode == ExecutionMode::Gpu &&
                 !kvMemConfig.enabled && !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph &&
                 GetCudaEmbedding() && !GetLowMemMode();
@@ -10636,7 +10633,7 @@ namespace fastllm {
         if (dflash) {
             bool allowAsyncDraft = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-            allowAsyncDraft = pinnedPleCtx != nullptr && !generationConfig.IsSimpleGreedy() &&
+            allowAsyncDraft = pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && !generationConfig.IsSimpleGreedy() &&
                 threadTpRank < 0 && !threadTpState && executionMode == ExecutionMode::Gpu &&
                 !kvMemConfig.enabled && !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph &&
                 GetCudaEmbedding() && !GetLowMemMode();
@@ -11645,15 +11642,20 @@ namespace fastllm {
                 bool consumedAsyncPle = false;
                 Data *embPtr = f.pleGraphEmbedding.dims.empty() ? nullptr : &f.pleGraphEmbedding;
                 if (!embPtr && f.pleAsyncPending) {
-                    FastllmCudaQwen4WaitPinnedPleAsync(pinnedPleCtx);
+                    const bool asyncOk = FastllmCudaQwen4WaitPinnedPleAsync(pinnedPleCtx);
                     f.pleAsyncPending = false;
-                    requestState->previousToken1 = f.pleAsyncNextP1;
-                    requestState->previousToken2 = f.pleAsyncNextP2;
-                    requestState->processedTokens.insert(requestState->processedTokens.end(),
-                        f.pleAsyncTokens.begin(), f.pleAsyncTokens.end());
-                    f.pleAsyncTokens.clear();
-                    embPtr = &f.pleAsyncEmbedding;
-                    consumedAsyncPle = true;
+                    if (asyncOk) {
+                        requestState->previousToken1 = f.pleAsyncNextP1;
+                        requestState->previousToken2 = f.pleAsyncNextP2;
+                        requestState->processedTokens.insert(requestState->processedTokens.end(),
+                            f.pleAsyncTokens.begin(), f.pleAsyncTokens.end());
+                        f.pleAsyncTokens.clear();
+                        embPtr = &f.pleAsyncEmbedding;
+                        consumedAsyncPle = true;
+                    } else {
+                        f.pleAsyncTokens.clear();
+                        f.pleAsyncEmbedding.FreeSpace();
+                    }
                 }
                 if (!embPtr) {
                     PreparePLEEmbedding(*hiddenStates, inputIds, *requestState, localEmbedding,

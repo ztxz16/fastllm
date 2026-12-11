@@ -2029,7 +2029,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 auto pv = dflash->PendingProposal(*mtp.dflashSession);
                 if (pv.pending) {
                     const bool okAsync = GetCudaEmbedding() && !GetLowMemMode() && !r->config->IsSimpleGreedy() &&
-                        pinnedPleCtx != nullptr && pv.tokensCuda != nullptr &&
+                        pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && pv.tokensCuda != nullptr &&
                         pv.hostTokens != nullptr && pv.hostIds != nullptr && pv.hostProbs != nullptr &&
                         pv.slots >= int(mtp.proposals.size());
                     if (okAsync) {
@@ -2205,8 +2205,9 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 
         }
     }
+    const bool canAsyncSingleDFlash = pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim);
     if (!ranBatchedDFlash && !threadTpOwner && dflash &&
-        (requests.size() > 1 || (requests.size() == 1 && pinnedPleCtx == nullptr))) {
+        (requests.size() > 1 || (requests.size() == 1 && !canAsyncSingleDFlash))) {
         std::vector<BatchedRequest*> verifyReqs;
         std::vector<QwenDFlashSession*> verifySessions;
         std::vector<int> verifyCommitted;
@@ -2229,7 +2230,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             else if (commonDev != d) { allSameDev = false; break; }
             verifyReqs.push_back(&r);
         }
-        if (allSameDev && (verifyReqs.size() > 1 || (verifyReqs.size() == 1 && pinnedPleCtx == nullptr))) {
+        if (allSameDev && (verifyReqs.size() > 1 || (verifyReqs.size() == 1 && !canAsyncSingleDFlash))) {
             ranBatchedDFlash = true;
             std::set<void *> syncedProposalEvents;
             for (size_t i = 0; i < requests.size(); ++i) {
@@ -2315,7 +2316,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #if !defined(USE_ROCM)
             allowAsyncBatchOut = asyncDraft.active &&
                 asyncDraft.resultsCuda != nullptr && asyncDraft.slots > 0 &&
-                pinnedPleCtx != nullptr && threadTpRank < 0 && !threadTpState &&
+                pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && threadTpRank < 0 && !threadTpState &&
                 executionMode == ExecutionMode::Gpu && !kvMemConfig.enabled &&
                 !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph && GetCudaEmbedding() &&
                 !GetLowMemMode() && verifyReqs.size() == requests.size() &&
@@ -2416,7 +2417,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             bool allowAsyncDraft = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             allowAsyncDraft = requests.size() == 1 &&
-                pinnedPleCtx != nullptr && !r.config->IsSimpleGreedy() &&
+                pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && !r.config->IsSimpleGreedy() &&
                 threadTpRank < 0 && !threadTpState && executionMode == ExecutionMode::Gpu &&
                 !kvMemConfig.enabled && !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph &&
                 GetCudaEmbedding() && !GetLowMemMode();

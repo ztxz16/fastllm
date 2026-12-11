@@ -6461,7 +6461,7 @@ namespace fastllm {
         const Data &weight = *datas.at("weight");
         if (GetLowMemMode() || !GetCudaEmbedding() || weight.lockInCPU ||
             (weight.dataType == DataType::DATA_GGUF_FORMAT &&
-             (!qwen38ForwardActive || weight.IsRepacked || weight.dims.size() != 2 ||
+             (weight.IsRepacked || weight.dims.size() != 2 ||
               !GGUFSupportsCudaEmbedding((ggml_type)weight.ggmlType) ||
               weight.dims[1] % ggml_blck_size((ggml_type)weight.ggmlType)))) {
             return false;

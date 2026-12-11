@@ -226,3 +226,30 @@ bool TryBatchPle(Data &residual, const Data &keyWeight, const Data &valueWeight,
                  const Data &norm, const std::vector<const Data *> &histories, int embed, int groups,
                  int kernel, int dilation, float eps, const std::function<void(Data &, Data &, Data &)> &project);
 }
+
+#if !defined(USE_ROCM)
+enum FastllmQwen4PleFormat : int {
+    FASTLLM_QWEN4_PLE_FP8_E4M3 = 0,
+    FASTLLM_QWEN4_PLE_Q8_0     = 1,
+    FASTLLM_QWEN4_PLE_IQ4_NL   = 2,
+};
+
+void *FastllmCudaQwen4CreatePinnedPle(
+        int device,
+        const void *const *hostShards, const size_t *shardBytes, int shardCount,
+        int rowsPerShard, int ngramHeads, int headsPerNgram, int ngramHeadDim, int eosToken,
+        const uint64_t *multipliers, int multCount,
+        const int64_t *headVocabSizes, const int64_t *headOffsets,
+        int pleFormat, size_t rowBytes, const float *fp8Lut256);
+void FastllmCudaQwen4DestroyPinnedPle(void *opaque);
+bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
+                                     void *outputDevice, int rows);
+bool FastllmCudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
+                                                void *outputDevice, int rows);
+bool FastllmCudaQwen4PrefetchPinnedPleHalfAsync(void *opaque, const int32_t *hostTokenIds, int32_t p1, int32_t p2,
+                                                void *outputHalfDevice, int rows);
+bool FastllmCudaQwen4WaitPinnedPleAsync(void *opaque);
+void FastllmCudaQwen4SyncPinnedPleAsync(void *opaque);
+bool FastllmCudaQwen4GatherPinnedPleFromHost(void *opaque, const int32_t *hostTokens, int32_t p1, int32_t p2,
+                                             void *outputDevice, int rows);
+#endif
