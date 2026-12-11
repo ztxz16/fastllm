@@ -99,19 +99,72 @@ __device__ void Moe16ExpertDownRow(const T *middle, const T *weight,
     sum = WarpSum(sum);
     if (lane == 0) parts[(size_t)task * hidden + d] = Moe16Cast<T>(sum * scores[task]);
 }
-template<typename T>
+template<typename T, int WARPS = 8>
 __global__ void Moe16ExpertGate(const T *input, const T *weight,
         const int *indices, T *middle, int hidden, int intermediate,
         int experts, int topk) {
     Moe16ExpertGateRow<T>(input, weight, indices, middle, hidden, intermediate, experts,
-        topk, blockIdx.y, blockIdx.x * 8 + threadIdx.x / 32);
+        topk, blockIdx.y, blockIdx.x * WARPS + threadIdx.x / 32);
 }
-template<typename T>
+template<typename T, int WARPS = 8>
 __global__ void Moe16ExpertDown(const T *middle, const T *weight,
         const int *indices, const float *scores, T *parts,
         int hidden, int intermediate, int experts) {
     Moe16ExpertDownRow<T>(middle, weight, indices, scores, parts, hidden, intermediate,
-        experts, blockIdx.y, blockIdx.x * 8 + threadIdx.x / 32);
+        experts, blockIdx.y, blockIdx.x * WARPS + threadIdx.x / 32);
+}
+
+// 4 output rows per warp for small-row Down projection (16 rows/CTA, 4x fewer CTAs,
+// 4 independent uint4 weight loads in flight per thread, 4x activation reuse).
+template<typename T>
+__global__ __launch_bounds__(128)
+void Moe16ExpertDown4Row(const T * __restrict__ middle, const T * __restrict__ weight,
+        const int * __restrict__ indices, const float * __restrict__ scores, T * __restrict__ parts,
+        int hidden, int intermediate, int experts) {
+    const int task = blockIdx.y;
+    const int expert = indices[task];
+    const int d0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 4;
+    if ((unsigned)expert >= (unsigned)experts || d0 >= hidden) return;
+    const int lane = threadIdx.x & 31;
+    const T *x = middle + (size_t)task * intermediate;
+    const T *wBase = weight + ((size_t)expert * hidden + d0) * intermediate;
+    const int rem = hidden - d0;
+    const bool has1 = rem > 1, has2 = rem > 2, has3 = rem > 3;
+
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    for (int k = lane * 8; k < intermediate; k += 256) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(x + k));
+        const uint4 wv0 = __ldg(reinterpret_cast<const uint4 *>(wBase + k));
+        const uint4 wv1 = has1 ? __ldg(reinterpret_cast<const uint4 *>(wBase + intermediate + k)) : make_uint4(0,0,0,0);
+        const uint4 wv2 = has2 ? __ldg(reinterpret_cast<const uint4 *>(wBase + 2 * intermediate + k)) : make_uint4(0,0,0,0);
+        const uint4 wv3 = has3 ? __ldg(reinterpret_cast<const uint4 *>(wBase + 3 * intermediate + k)) : make_uint4(0,0,0,0);
+        const Moe16Pair<T> *xp = reinterpret_cast<const Moe16Pair<T> *>(&xv);
+        const Moe16Pair<T> *p0 = reinterpret_cast<const Moe16Pair<T> *>(&wv0);
+        const Moe16Pair<T> *p1 = reinterpret_cast<const Moe16Pair<T> *>(&wv1);
+        const Moe16Pair<T> *p2 = reinterpret_cast<const Moe16Pair<T> *>(&wv2);
+        const Moe16Pair<T> *p3 = reinterpret_cast<const Moe16Pair<T> *>(&wv3);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 a = Moe16Float2(xp[j]);
+            const float2 g0 = Moe16Float2(p0[j]);
+            s0 = fmaf(a.x, g0.x, s0); s0 = fmaf(a.y, g0.y, s0);
+            if (has1) { const float2 g1 = Moe16Float2(p1[j]); s1 = fmaf(a.x, g1.x, s1); s1 = fmaf(a.y, g1.y, s1); }
+            if (has2) { const float2 g2 = Moe16Float2(p2[j]); s2 = fmaf(a.x, g2.x, s2); s2 = fmaf(a.y, g2.y, s2); }
+            if (has3) { const float2 g3 = Moe16Float2(p3[j]); s3 = fmaf(a.x, g3.x, s3); s3 = fmaf(a.y, g3.y, s3); }
+        }
+    }
+    s0 = WarpSum(s0);
+    if (has1) s1 = WarpSum(s1);
+    if (has2) s2 = WarpSum(s2);
+    if (has3) s3 = WarpSum(s3);
+    if (lane == 0) {
+        const float sc = scores[task];
+        T *dst = parts + (size_t)task * hidden + d0;
+        dst[0] = Moe16Cast<T>(s0 * sc);
+        if (has1) dst[1] = Moe16Cast<T>(s1 * sc);
+        if (has2) dst[2] = Moe16Cast<T>(s2 * sc);
+        if (has3) dst[3] = Moe16Cast<T>(s3 * sc);
+    }
 }
 // Group routes in their original token order. An expert can occur at most
 // once per token. Each expert therefore needs only `rows` task slots.
@@ -202,6 +255,7 @@ __global__ void Moe16ExpertTiles(int *workspace, int rows, int experts) {
 // Small decode batches build stable expert rows and tile descriptors in one
 // CTA. Warp peer masks give each route its rank; preceding warp/chunk counts
 // preserve token order without atomically scattering the output list.
+template<int TileM = 16>
 __global__ void Moe16ExpertRowsAndTiles(const int *indices, int *workspace,
         int rows, int topk, int experts) {
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
@@ -232,7 +286,7 @@ __global__ void Moe16ExpertRowsAndTiles(const int *indices, int *workspace,
         for (int w = 0; w < 8; ++w) totals[tid] += counts[w][tid];
         __syncthreads();
     }
-    const int count = (totals[tid] + 15) / 16;
+    const int count = (totals[tid] + TileM - 1) / TileM;
     if (tid < experts) workspace[(size_t)tid * (rows + 1) + rows] = totals[tid];
     int inclusive = count;
     for (int d = 1; d < 32; d *= 2) {
@@ -248,16 +302,17 @@ __global__ void Moe16ExpertRowsAndTiles(const int *indices, int *workspace,
     }
     int *tiles = workspace + (size_t)experts * (rows + 1);
     if (tid == 0) tiles[0] = total;
-    for (int m = 0; m < count; ++m) tiles[1 + before + m] = tid * (rows + 1) + m * 16;
+    for (int m = 0; m < count; ++m) tiles[1 + before + m] = tid * (rows + 1) + m * TileM;
 }
 
+template<int TileM = 16>
 void Moe16BuildExpertTiles(const int *indices, int *workspace, int rows, int topk,
                            int experts, cudaStream_t stream) {
     if (rows * topk <= 512)
-        Moe16ExpertRowsAndTiles<<<1, 256, 0, stream>>>(indices, workspace, rows, topk, experts);
+        Moe16ExpertRowsAndTiles<TileM><<<1, 256, 0, stream>>>(indices, workspace, rows, topk, experts);
     else {
         Moe16BuildExpertRows(indices, workspace, rows, topk, experts, stream);
-        Moe16ExpertTiles<16><<<1, 256, 0, stream>>>(workspace, rows, experts);
+        Moe16ExpertTiles<TileM><<<1, 256, 0, stream>>>(workspace, rows, experts);
     }
 }
 
@@ -412,6 +467,509 @@ __global__ void MoeBF16ProjectionGemm(const void *const *weights, int pointerStr
         products + size_t(start) * width, width, columns, copies);
 }
 
+
+// Grouped-vectorized BF16/FP16 MoE decode for small batches (rows=4..16).
+// Shares each 128-bit weight load across 1..4 tokens routed to the same expert with zero WMMA padding.
+template<typename T, bool Gate>
+__global__ __launch_bounds__(128)
+void Moe16ExpertGroupedVec4(const T * __restrict__ input, const T * __restrict__ weight,
+        const float * __restrict__ scores, const int * __restrict__ workspace,
+        T * __restrict__ output, int rows, int hidden, int intermediate, int experts, int topk) {
+    const int *tiles = workspace + size_t(experts) * (rows + 1);
+    const int nTiles = tiles[0] < 0 ? -tiles[0] : tiles[0];
+    if (blockIdx.y >= nTiles) return;
+    const int index = tiles[1 + blockIdx.y];
+    const int expert = index / (rows + 1);
+    const int offsetInExp = index % (rows + 1);
+    const int totalInExp = workspace[size_t(expert) * (rows + 1) + rows];
+    const int routeCount = min(4, totalInExp - offsetInExp);
+    if (routeCount <= 0) return;
+
+    const int inWidth = Gate ? hidden : intermediate;
+    const int outWidth = Gate ? intermediate : hidden;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * 4 + warp;
+    if (d >= outWidth) return;
+
+    int tasks[4];
+    const T *inPtrs[4];
+    const int *routes = workspace + index;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (r < routeCount) {
+            const int task = routes[r];
+            tasks[r] = task;
+            inPtrs[r] = input + size_t(Gate ? (task / topk) : task) * inWidth;
+        } else {
+            tasks[r] = -1;
+            inPtrs[r] = nullptr;
+        }
+    }
+
+    const T *wBase = weight + (size_t(expert) * outWidth * (Gate ? 2 : 1) + d) * inWidth;
+    const T *uBase = Gate ? (wBase + size_t(outWidth) * inWidth) : nullptr;
+
+    if (routeCount == 1) {
+        const T *x = inPtrs[0];
+        float gAcc = 0.f, uAcc = 0.f;
+        for (int k = lane * 8; k < inWidth; k += 256) {
+            const uint4 xv = *reinterpret_cast<const uint4 *>(x + k);
+            const uint4 gv = *reinterpret_cast<const uint4 *>(wBase + k);
+            const Moe16Pair<T> *xp = reinterpret_cast<const Moe16Pair<T> *>(&xv);
+            const Moe16Pair<T> *gp = reinterpret_cast<const Moe16Pair<T> *>(&gv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 a = Moe16Float2(xp[j]), g = Moe16Float2(gp[j]);
+                gAcc = fmaf(a.x, g.x, gAcc); gAcc = fmaf(a.y, g.y, gAcc);
+            }
+            if constexpr (Gate) {
+                const uint4 uv = *reinterpret_cast<const uint4 *>(uBase + k);
+                const Moe16Pair<T> *up = reinterpret_cast<const Moe16Pair<T> *>(&uv);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 a = Moe16Float2(xp[j]), u = Moe16Float2(up[j]);
+                    uAcc = fmaf(a.x, u.x, uAcc); uAcc = fmaf(a.y, u.y, uAcc);
+                }
+            }
+        }
+        gAcc = WarpSum(gAcc);
+        if constexpr (Gate) uAcc = WarpSum(uAcc);
+        if (lane == 0) {
+            if constexpr (Gate) {
+                float gv = Moe16Float(Moe16Cast<T>(gAcc));
+                float uv = Moe16Float(Moe16Cast<T>(uAcc));
+                output[size_t(tasks[0]) * outWidth + d] = Moe16Cast<T>(gv / (1.f + expf(-gv)) * uv);
+            } else {
+                output[size_t(tasks[0]) * outWidth + d] = Moe16Cast<T>(gAcc * scores[tasks[0]]);
+            }
+        }
+        return;
+    }
+
+    float gAcc[4] = {0.f, 0.f, 0.f, 0.f};
+    float uAcc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int k = lane * 8; k < inWidth; k += 256) {
+        const uint4 gv = *reinterpret_cast<const uint4 *>(wBase + k);
+        const Moe16Pair<T> *gp = reinterpret_cast<const Moe16Pair<T> *>(&gv);
+        float2 gf[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) gf[j] = Moe16Float2(gp[j]);
+        float2 uf[4];
+        if constexpr (Gate) {
+            const uint4 uv = *reinterpret_cast<const uint4 *>(uBase + k);
+            const Moe16Pair<T> *up = reinterpret_cast<const Moe16Pair<T> *>(&uv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) uf[j] = Moe16Float2(up[j]);
+        }
+        for (int r = 0; r < routeCount; ++r) {
+            const uint4 xv = *reinterpret_cast<const uint4 *>(inPtrs[r] + k);
+            const Moe16Pair<T> *xp = reinterpret_cast<const Moe16Pair<T> *>(&xv);
+            float gs = gAcc[r], us = uAcc[r];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 a = Moe16Float2(xp[j]);
+                gs = fmaf(a.x, gf[j].x, gs); gs = fmaf(a.y, gf[j].y, gs);
+                if constexpr (Gate) {
+                    us = fmaf(a.x, uf[j].x, us); us = fmaf(a.y, uf[j].y, us);
+                }
+            }
+            gAcc[r] = gs;
+            if constexpr (Gate) uAcc[r] = us;
+        }
+    }
+    for (int r = 0; r < routeCount; ++r) {
+        float g = WarpSum(gAcc[r]);
+        float u = Gate ? WarpSum(uAcc[r]) : 0.f;
+        if (lane == 0) {
+            if constexpr (Gate) {
+                g = Moe16Float(Moe16Cast<T>(g));
+                u = Moe16Float(Moe16Cast<T>(u));
+                output[size_t(tasks[r]) * outWidth + d] = Moe16Cast<T>(g / (1.f + expf(-g)) * u);
+            } else {
+                output[size_t(tasks[r]) * outWidth + d] = Moe16Cast<T>(g * scores[tasks[r]]);
+            }
+        }
+    }
+}
+
+// M=64, N=64, K=32 true overlapped double-buffered WMMA grouped MoE GEMM for prefill.
+// 4x less expert weight traffic than M=16, 32 KiB static smem (high SM120 occupancy), true cp.async overlap.
+template<typename T, bool Gate>
+__global__ __launch_bounds__(256)
+void Moe16ExpertGemmM64(const T * __restrict__ input, const T * __restrict__ weight,
+        const float * __restrict__ scores, const int * __restrict__ workspace,
+        T * __restrict__ output, int rows, int hidden, int intermediate, int experts, int topk) {
+#if __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    const int *tiles = workspace + size_t(experts) * (rows + 1);
+    const int nTiles = tiles[0] < 0 ? -tiles[0] : tiles[0];
+    if (blockIdx.y >= nTiles) return;
+    const int index = tiles[1 + blockIdx.y];
+    const int expert = index / (rows + 1);
+    const int routeCount = min(64, workspace[size_t(expert) * (rows + 1) + rows] - index % (rows + 1));
+    if (routeCount <= 0) return;
+
+    const int *routes = workspace + index;
+    weight += size_t(expert) * hidden * intermediate * (Gate ? 2 : 1);
+    constexpr int M = 64, N = 64, K = 32, LD = K + 8;
+    const int inputWidth = Gate ? hidden : intermediate;
+    const int outputWidth = Gate ? intermediate : hidden;
+    const int colBase = blockIdx.x * N;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int warpM = warp >> 2; // 0..1 (32 rows each = 2 x 16)
+    const int warpN = warp & 3;  // 0..3 (16 cols each)
+
+    __shared__ __align__(32) union {
+        struct {
+            T a[2 * M * LD];
+            T b[2 * N * LD];
+            T u[Gate ? 2 * N * LD : 1];
+        } st;
+        float epi[Gate ? 2 : 1][M * N];
+    } smem;
+    __shared__ int tasks[M], inputRows[M];
+    if (tid < M) {
+        const int task = (tid < routeCount) ? routes[tid] : -1;
+        tasks[tid] = task;
+        inputRows[tid] = (Gate && task >= 0) ? (task / topk) : task;
+    }
+    __syncthreads();
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2], up[2];
+    wmma::fill_fragment(acc[0], 0.f); wmma::fill_fragment(acc[1], 0.f);
+    if constexpr (Gate) {
+        wmma::fill_fragment(up[0], 0.f); wmma::fill_fragment(up[1], 0.f);
+    }
+
+    auto load = [&](int k, int stage) {
+        T *pa = smem.st.a + stage * M * LD;
+        T *pb = smem.st.b + stage * N * LD;
+        T *pu = Gate ? (smem.st.u + stage * N * LD) : nullptr;
+        // M * K = 2048 elements = 256 uint4s -> exactly 1 uint4 per thread!
+        const int aRow = tid >> 2;         // 0..63
+        const int aCol = (tid & 3) << 3;   // 0, 8, 16, 24
+        const int srcRow = inputRows[aRow];
+        const bool aValid = (srcRow >= 0) && (k + aCol < inputWidth);
+        Moe16CopyAsync16(pa + aRow * LD + aCol,
+                         input + (aValid ? (size_t(srcRow) * inputWidth + k + aCol) : 0), aValid);
+
+        const int bRow = colBase + aRow;
+        const bool bValid = (bRow < outputWidth) && (k + aCol < inputWidth);
+        const size_t bOff = size_t(bRow) * inputWidth + k + aCol;
+        Moe16CopyAsync16(pb + aRow * LD + aCol,
+                         weight + (bValid ? bOff : 0), bValid);
+        if constexpr (Gate) {
+            Moe16CopyAsync16(pu + aRow * LD + aCol,
+                             weight + (bValid ? (bOff + size_t(outputWidth) * inputWidth) : 0), bValid);
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+
+    load(0, 0);
+    for (int k = 0; k < inputWidth; k += K) {
+        const int stage = (k / K) & 1;
+        const bool hasNext = (k + K < inputWidth);
+        if (hasNext) {
+            load(k + K, 1 - stage);
+            asm volatile("cp.async.wait_group 1;");
+        } else {
+            asm volatile("cp.async.wait_group 0;");
+        }
+        __syncthreads();
+        const T *pa = smem.st.a + stage * M * LD;
+        const T *pb = smem.st.b + stage * N * LD;
+        const T *pu = Gate ? (smem.st.u + stage * N * LD) : nullptr;
+#pragma unroll
+        for (int j = 0; j < K; j += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, T, wmma::row_major> fa0, fa1;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, T, wmma::col_major> fb;
+            wmma::load_matrix_sync(fa0, pa + (warpM * 32) * LD + j, LD);
+            wmma::load_matrix_sync(fa1, pa + (warpM * 32 + 16) * LD + j, LD);
+            wmma::load_matrix_sync(fb, pb + warpN * 16 * LD + j, LD);
+            wmma::mma_sync(acc[0], fa0, fb, acc[0]);
+            wmma::mma_sync(acc[1], fa1, fb, acc[1]);
+            if constexpr (Gate) {
+                wmma::load_matrix_sync(fb, pu + warpN * 16 * LD + j, LD);
+                wmma::mma_sync(up[0], fa0, fb, up[0]);
+                wmma::mma_sync(up[1], fa1, fb, up[1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(&smem.epi[0][(warpM * 32) * N + warpN * 16], acc[0], N, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.epi[0][(warpM * 32 + 16) * N + warpN * 16], acc[1], N, wmma::mem_row_major);
+    if constexpr (Gate) {
+        wmma::store_matrix_sync(&smem.epi[1][(warpM * 32) * N + warpN * 16], up[0], N, wmma::mem_row_major);
+        wmma::store_matrix_sync(&smem.epi[1][(warpM * 32 + 16) * N + warpN * 16], up[1], N, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    for (int i = tid; i < M * N; i += 256) {
+        const int r = i >> 6;
+        const int c = i & 63;
+        const int task = tasks[r];
+        const int col = colBase + c;
+        if (task < 0 || col >= outputWidth) continue;
+        float v = smem.epi[0][i];
+        if constexpr (Gate) {
+            v = Moe16Float(Moe16Cast<T>(v));
+            float uv = Moe16Float(Moe16Cast<T>(smem.epi[1][i]));
+            v = v / (1.f + expf(-v)) * uv;
+        } else {
+            v *= scores[task];
+        }
+        output[size_t(task) * outputWidth + col] = Moe16Cast<T>(v);
+    }
+#endif
+}
+
+// Grouped-vectorized 4-row-per-warp Down projection for C4-C16 decode.
+// 16 output rows per 128-thread CTA -> 4x fewer CTAs (40960 -> 10240 at C8),
+// 4x activation reuse across output rows AND across 1..4 tokens per expert.
+template<typename T>
+__global__ __launch_bounds__(128)
+void Moe16ExpertGroupedVec4Down4(const T * __restrict__ input, const T * __restrict__ weight,
+        const float * __restrict__ scores, const int * __restrict__ workspace,
+        T * __restrict__ output, int rows, int hidden, int intermediate, int experts) {
+    const int *tiles = workspace + size_t(experts) * (rows + 1);
+    const int nTiles = tiles[0] < 0 ? -tiles[0] : tiles[0];
+    if (blockIdx.y >= nTiles) return;
+    const int index = tiles[1 + blockIdx.y];
+    const int expert = index / (rows + 1);
+    const int offsetInExp = index % (rows + 1);
+    const int totalInExp = workspace[size_t(expert) * (rows + 1) + rows];
+    const int routeCount = min(4, totalInExp - offsetInExp);
+    if (routeCount <= 0) return;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d0 = (blockIdx.x * 4 + warp) * 4;
+    if (d0 >= hidden) return;
+    const int rem = hidden - d0;
+    const bool full4 = (rem >= 4);
+
+    int tasks[4];
+    const T *inPtrs[4];
+    const int *routes = workspace + index;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (r < routeCount) {
+            const int task = routes[r];
+            tasks[r] = task;
+            inPtrs[r] = input + size_t(task) * intermediate;
+        } else {
+            tasks[r] = -1;
+            inPtrs[r] = nullptr;
+        }
+    }
+
+    const T *wBase = weight + (size_t(expert) * hidden + d0) * intermediate;
+    if (routeCount == 1 && full4) {
+        const T *x = inPtrs[0];
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+        for (int k = lane * 8; k < intermediate; k += 256) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(x + k));
+            const uint4 wv0 = __ldg(reinterpret_cast<const uint4 *>(wBase + k));
+            const uint4 wv1 = __ldg(reinterpret_cast<const uint4 *>(wBase + intermediate + k));
+            const uint4 wv2 = __ldg(reinterpret_cast<const uint4 *>(wBase + 2 * intermediate + k));
+            const uint4 wv3 = __ldg(reinterpret_cast<const uint4 *>(wBase + 3 * intermediate + k));
+            const Moe16Pair<T> *xp = reinterpret_cast<const Moe16Pair<T> *>(&xv);
+            const Moe16Pair<T> *p0 = reinterpret_cast<const Moe16Pair<T> *>(&wv0);
+            const Moe16Pair<T> *p1 = reinterpret_cast<const Moe16Pair<T> *>(&wv1);
+            const Moe16Pair<T> *p2 = reinterpret_cast<const Moe16Pair<T> *>(&wv2);
+            const Moe16Pair<T> *p3 = reinterpret_cast<const Moe16Pair<T> *>(&wv3);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 a = Moe16Float2(xp[j]);
+                const float2 g0 = Moe16Float2(p0[j]), g1 = Moe16Float2(p1[j]);
+                const float2 g2 = Moe16Float2(p2[j]), g3 = Moe16Float2(p3[j]);
+                s0 = fmaf(a.x, g0.x, s0); s0 = fmaf(a.y, g0.y, s0);
+                s1 = fmaf(a.x, g1.x, s1); s1 = fmaf(a.y, g1.y, s1);
+                s2 = fmaf(a.x, g2.x, s2); s2 = fmaf(a.y, g2.y, s2);
+                s3 = fmaf(a.x, g3.x, s3); s3 = fmaf(a.y, g3.y, s3);
+            }
+        }
+        s0 = WarpSum(s0); s1 = WarpSum(s1); s2 = WarpSum(s2); s3 = WarpSum(s3);
+        if (lane == 0) {
+            const float sc = scores[tasks[0]];
+            T *dst = output + size_t(tasks[0]) * hidden + d0;
+            dst[0] = Moe16Cast<T>(s0 * sc); dst[1] = Moe16Cast<T>(s1 * sc);
+            dst[2] = Moe16Cast<T>(s2 * sc); dst[3] = Moe16Cast<T>(s3 * sc);
+        }
+        return;
+    }
+
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) acc[i][r] = 0.f;
+
+    for (int k = lane * 8; k < intermediate; k += 256) {
+        const uint4 wv0 = __ldg(reinterpret_cast<const uint4 *>(wBase + k));
+        const uint4 wv1 = (rem > 1) ? __ldg(reinterpret_cast<const uint4 *>(wBase + intermediate + k)) : make_uint4(0,0,0,0);
+        const uint4 wv2 = (rem > 2) ? __ldg(reinterpret_cast<const uint4 *>(wBase + 2 * intermediate + k)) : make_uint4(0,0,0,0);
+        const uint4 wv3 = (rem > 3) ? __ldg(reinterpret_cast<const uint4 *>(wBase + 3 * intermediate + k)) : make_uint4(0,0,0,0);
+        const Moe16Pair<T> *p0 = reinterpret_cast<const Moe16Pair<T> *>(&wv0);
+        const Moe16Pair<T> *p1 = reinterpret_cast<const Moe16Pair<T> *>(&wv1);
+        const Moe16Pair<T> *p2 = reinterpret_cast<const Moe16Pair<T> *>(&wv2);
+        const Moe16Pair<T> *p3 = reinterpret_cast<const Moe16Pair<T> *>(&wv3);
+        float2 g0[4], g1[4], g2[4], g3[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            g0[j] = Moe16Float2(p0[j]);
+            if (rem > 1) g1[j] = Moe16Float2(p1[j]);
+            if (rem > 2) g2[j] = Moe16Float2(p2[j]);
+            if (rem > 3) g3[j] = Moe16Float2(p3[j]);
+        }
+        for (int r = 0; r < routeCount; ++r) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(inPtrs[r] + k));
+            const Moe16Pair<T> *xp = reinterpret_cast<const Moe16Pair<T> *>(&xv);
+            float s0 = acc[0][r], s1 = acc[1][r], s2 = acc[2][r], s3 = acc[3][r];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 a = Moe16Float2(xp[j]);
+                s0 = fmaf(a.x, g0[j].x, s0); s0 = fmaf(a.y, g0[j].y, s0);
+                if (rem > 1) { s1 = fmaf(a.x, g1[j].x, s1); s1 = fmaf(a.y, g1[j].y, s1); }
+                if (rem > 2) { s2 = fmaf(a.x, g2[j].x, s2); s2 = fmaf(a.y, g2[j].y, s2); }
+                if (rem > 3) { s3 = fmaf(a.x, g3[j].x, s3); s3 = fmaf(a.y, g3[j].y, s3); }
+            }
+            acc[0][r] = s0; acc[1][r] = s1; acc[2][r] = s2; acc[3][r] = s3;
+        }
+    }
+    for (int r = 0; r < routeCount; ++r) {
+        const float s0 = WarpSum(acc[0][r]);
+        const float s1 = (rem > 1) ? WarpSum(acc[1][r]) : 0.f;
+        const float s2 = (rem > 2) ? WarpSum(acc[2][r]) : 0.f;
+        const float s3 = (rem > 3) ? WarpSum(acc[3][r]) : 0.f;
+        if (lane == 0) {
+            const float sc = scores[tasks[r]];
+            T *dst = output + size_t(tasks[r]) * hidden + d0;
+            dst[0] = Moe16Cast<T>(s0 * sc);
+            if (rem > 1) dst[1] = Moe16Cast<T>(s1 * sc);
+            if (rem > 2) dst[2] = Moe16Cast<T>(s2 * sc);
+            if (rem > 3) dst[3] = Moe16Cast<T>(s3 * sc);
+        }
+    }
+}
+
+// Overlapped double-buffered M=64, N=128, K=32 BF16/FP16 Down GEMM for large prefill.
+// Halves CTA count & x gathers vs N=64 while fitting in 32 KiB static shared memory (3 CTAs/SM on SM120).
+template<typename T>
+__global__ __launch_bounds__(256)
+void Moe16ExpertGemmM64DownN128(const T * __restrict__ input, const T * __restrict__ weight,
+        const float * __restrict__ scores, const int * __restrict__ workspace,
+        T * __restrict__ output, int rows, int hidden, int intermediate, int experts) {
+#if __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    const int *tiles = workspace + size_t(experts) * (rows + 1);
+    const int nTiles = tiles[0] < 0 ? -tiles[0] : tiles[0];
+    if (blockIdx.y >= nTiles) return;
+    const int index = tiles[1 + blockIdx.y];
+    const int expert = index / (rows + 1);
+    const int routeCount = min(64, workspace[size_t(expert) * (rows + 1) + rows] - index % (rows + 1));
+    if (routeCount <= 0) return;
+
+    const int *routes = workspace + index;
+    weight += size_t(expert) * hidden * intermediate;
+    constexpr int M = 64, N = 128, K = 32, LD = K + 8;
+    const int colBase = blockIdx.x * N;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int warpM = warp >> 2; // 0..1 (32 rows each = 2 x 16)
+    const int warpN = warp & 3;  // 0..3 (32 cols each = 2 x 16)
+
+    __shared__ __align__(32) union {
+        struct {
+            T a[2 * M * LD];
+            T b[2 * N * LD];
+        } st;
+        float epi[M * N];
+    } smem;
+    __shared__ int tasks[M];
+    if (tid < M) {
+        tasks[tid] = (tid < routeCount) ? routes[tid] : -1;
+    }
+    __syncthreads();
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            wmma::fill_fragment(acc[i][j], 0.f);
+
+    auto load = [&](int k, int stage) {
+        T *pa = smem.st.a + stage * M * LD;
+        T *pb = smem.st.b + stage * N * LD;
+        // A: 64 x 32 = 256 uint4s -> 1 per thread
+        const int aRow = tid >> 2;
+        const int aCol = (tid & 3) << 3;
+        const int srcTask = tasks[aRow];
+        const bool aValid = (srcTask >= 0) && (k + aCol < intermediate);
+        Moe16CopyAsync16(pa + aRow * LD + aCol,
+                         input + (aValid ? (size_t(srcTask) * intermediate + k + aCol) : 0), aValid);
+        // B: 128 x 32 = 512 uint4s -> 2 per thread
+        const int bRow0 = colBase + aRow;
+        const bool bValid0 = (bRow0 < hidden) && (k + aCol < intermediate);
+        Moe16CopyAsync16(pb + aRow * LD + aCol,
+                         weight + (bValid0 ? (size_t(bRow0) * intermediate + k + aCol) : 0), bValid0);
+        const int bRow1 = colBase + aRow + 64;
+        const bool bValid1 = (bRow1 < hidden) && (k + aCol < intermediate);
+        Moe16CopyAsync16(pb + (aRow + 64) * LD + aCol,
+                         weight + (bValid1 ? (size_t(bRow1) * intermediate + k + aCol) : 0), bValid1);
+        asm volatile("cp.async.commit_group;");
+    };
+
+    load(0, 0);
+    for (int k = 0; k < intermediate; k += K) {
+        const int stage = (k / K) & 1;
+        const bool hasNext = (k + K < intermediate);
+        if (hasNext) {
+            load(k + K, 1 - stage);
+            asm volatile("cp.async.wait_group 1;");
+        } else {
+            asm volatile("cp.async.wait_group 0;");
+        }
+        __syncthreads();
+        const T *pa = smem.st.a + stage * M * LD;
+        const T *pb = smem.st.b + stage * N * LD;
+#pragma unroll
+        for (int j = 0; j < K; j += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, T, wmma::row_major> fa0, fa1;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, T, wmma::col_major> fb0, fb1;
+            wmma::load_matrix_sync(fa0, pa + (warpM * 32) * LD + j, LD);
+            wmma::load_matrix_sync(fa1, pa + (warpM * 32 + 16) * LD + j, LD);
+            wmma::load_matrix_sync(fb0, pb + (warpN * 32) * LD + j, LD);
+            wmma::load_matrix_sync(fb1, pb + (warpN * 32 + 16) * LD + j, LD);
+            wmma::mma_sync(acc[0][0], fa0, fb0, acc[0][0]);
+            wmma::mma_sync(acc[1][0], fa1, fb0, acc[1][0]);
+            wmma::mma_sync(acc[0][1], fa0, fb1, acc[0][1]);
+            wmma::mma_sync(acc[1][1], fa1, fb1, acc[1][1]);
+        }
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(&smem.epi[(warpM * 32) * N + warpN * 32], acc[0][0], N, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.epi[(warpM * 32 + 16) * N + warpN * 32], acc[1][0], N, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.epi[(warpM * 32) * N + warpN * 32 + 16], acc[0][1], N, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.epi[(warpM * 32 + 16) * N + warpN * 32 + 16], acc[1][1], N, wmma::mem_row_major);
+    __syncthreads();
+
+    for (int i = tid; i < M * N; i += 256) {
+        const int r = i >> 7;
+        const int c = i & 127;
+        const int task = tasks[r];
+        const int col = colBase + c;
+        if (task < 0 || col >= hidden) continue;
+        output[size_t(task) * hidden + col] = Moe16Cast<T>(smem.epi[i] * scores[task]);
+    }
+#endif
+}
+
 int Moe16CompiledArch() {
     int device;
     if (cudaGetDevice(&device) != cudaSuccess) return 0;
@@ -437,8 +995,8 @@ bool Moe16UseBatched(int rows, int hidden, int intermediate, bool fp16) {
     const int arch = Moe16CompiledArch();
     return arch >= 70 && arch < 80;
 }
-size_t Moe16MetadataBytes(int rows, int experts, int topk) {
-    const size_t words = size_t(experts) * (rows + 1) + experts + (rows * topk + 15) / 16 + 1;
+size_t Moe16MetadataBytes(int rows, int experts, int topk, int tileRows = 16) {
+    const size_t words = size_t(experts) * (rows + 1) + experts + (size_t(rows) * topk + tileRows - 1) / tileRows + 1;
     return (words * sizeof(int) + 255) / 256 * 256;
 }
 // The expert table is rebuilt on the GPU on every graph replay. cuBLAS sees a
@@ -610,7 +1168,14 @@ bool FastllmCudaMoe16Impl(const void *input, const void *gateUp, const void *dow
         return false;
     if (!input || !gateUp || !down || !indices || !scores || !middle || !parts || !output ||
         rows < 1 || hidden < 1 || intermediate < 1 || experts < 1 || topk < 1 ||
-        topk > experts || topk > 16 || rows > 65535 / topk) return false;
+        topk > experts || topk > 16) return false;
+    const bool groupedEligible = workspace && rows >= 4 && hidden >= 512 && intermediate >= 128 &&
+        experts <= 256 && Moe16TensorCores<T>();
+    if (rows > 65535 / topk) {
+        if (!groupedEligible || rows > 65535) return false;
+        const int64_t tiles64 = std::min<int64_t>(experts, int64_t(rows) * topk) + (int64_t(rows) * topk + 15) / 16;
+        if (tiles64 > 65535) return false;
+    }
     cudaStream_t s = stream ? (cudaStream_t)stream : cudaStreamPerThread;
 #if CUDART_VERSION >= 12000
     if (workspace && packed &&
@@ -628,9 +1193,31 @@ bool FastllmCudaMoe16Impl(const void *input, const void *gateUp, const void *dow
     bool grouped = !batched && workspace && rows >= 4 && hidden >= 512 && intermediate >= 128 &&
         experts <= 256 && Moe16TensorCores<T>();
     if (grouped) {
-        Moe16BuildExpertTiles(indices, workspace, rows, topk, experts, s);
-        int tiles = min(experts, rows * topk) + (rows * topk + 15) / 16;
-        if (rows <= 32) {
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(gateUp) |
+                                 reinterpret_cast<uintptr_t>(down) | reinterpret_cast<uintptr_t>(middle)) & 15) == 0 &&
+                               (hidden % 8 == 0) && (intermediate % 8 == 0);
+        if (std::is_same_v<T, __nv_bfloat16> && rows <= 16 && rows * topk <= 128 && aligned16) {
+            Moe16BuildExpertTiles<4>(indices, workspace, rows, topk, experts, s);
+            const int tiles = min(experts, rows * topk) + (rows * topk + 3) / 4;
+            Moe16ExpertGroupedVec4<T, true><<<dim3((intermediate + 3) / 4, tiles), 128, 0, s>>>(
+                (const T *)input, (const T *)gateUp, scores, workspace,
+                (T *)middle, rows, hidden, intermediate, experts, topk);
+            Moe16ExpertGroupedVec4Down4<T><<<dim3((hidden + 15) / 16, tiles), 128, 0, s>>>(
+                (const T *)middle, (const T *)down, scores, workspace,
+                (T *)parts, rows, hidden, intermediate, experts);
+        } else if (std::is_same_v<T, __nv_bfloat16> && rows >= 2048 && aligned16 && (hidden % 32 == 0) && (intermediate % 32 == 0) &&
+                   Moe16CompiledArch() >= 80) {
+            Moe16BuildExpertTiles<64>(indices, workspace, rows, topk, experts, s);
+            const int tiles = min(experts, rows * topk) + (rows * topk + 63) / 64;
+            Moe16ExpertGemmM64<T, true><<<dim3((intermediate + 63) / 64, tiles), 256, 0, s>>>(
+                (const T *)input, (const T *)gateUp, scores, workspace,
+                (T *)middle, rows, hidden, intermediate, experts, topk);
+            Moe16ExpertGemmM64DownN128<T><<<dim3((hidden + 127) / 128, tiles), 256, 0, s>>>(
+                (const T *)middle, (const T *)down, scores, workspace,
+                (T *)parts, rows, hidden, intermediate, experts);
+        } else if (rows <= 32) {
+            Moe16BuildExpertTiles<16>(indices, workspace, rows, topk, experts, s);
+            int tiles = min(experts, rows * topk) + (rows * topk + 15) / 16;
             Moe16ExpertGemm<T, true, 32, 128><<<dim3((intermediate + 31) / 32, tiles), 64, 0, s>>>(
                 (const T *)input, (const T *)gateUp, scores, workspace,
                 (T *)middle, rows, hidden, intermediate, experts, topk);
@@ -638,6 +1225,8 @@ bool FastllmCudaMoe16Impl(const void *input, const void *gateUp, const void *dow
                 (const T *)middle, (const T *)down, scores, workspace,
                 (T *)parts, rows, hidden, intermediate, experts, topk);
         } else {
+            Moe16BuildExpertTiles<16>(indices, workspace, rows, topk, experts, s);
+            int tiles = min(experts, rows * topk) + (rows * topk + 15) / 16;
             Moe16ExpertGemm<T, true, 64, 64><<<dim3((intermediate + 63) / 64, tiles), 128, 0, s>>>(
                 (const T *)input, (const T *)gateUp, scores, workspace,
                 (T *)middle, rows, hidden, intermediate, experts, topk);
@@ -647,12 +1236,20 @@ bool FastllmCudaMoe16Impl(const void *input, const void *gateUp, const void *dow
         }
     }
     if (!grouped && !batched) {
-        Moe16ExpertGate<T><<<dim3((intermediate + 7) / 8, rows * topk), 256, 0, s>>>(
+        Moe16ExpertGate<T, 4><<<dim3((intermediate + 3) / 4, rows * topk), 128, 0, s>>>(
             (const T *)input, (const T *)gateUp, indices,
             (T *)middle, hidden, intermediate, experts, topk);
-        Moe16ExpertDown<T><<<dim3((hidden + 7) / 8, rows * topk), 256, 0, s>>>(
-            (const T *)middle, (const T *)down, indices, scores,
-            (T *)parts, hidden, intermediate, experts);
+        const bool downAligned16 = ((reinterpret_cast<uintptr_t>(middle) | reinterpret_cast<uintptr_t>(down)) & 15) == 0 &&
+            (intermediate % 8 == 0);
+        if (std::is_same_v<T, __nv_bfloat16> && downAligned16) {
+            Moe16ExpertDown4Row<T><<<dim3((hidden + 15) / 16, rows * topk), 128, 0, s>>>(
+                (const T *)middle, (const T *)down, indices, scores,
+                (T *)parts, hidden, intermediate, experts);
+        } else {
+            Moe16ExpertDown<T, 4><<<dim3((hidden + 3) / 4, rows * topk), 128, 0, s>>>(
+                (const T *)middle, (const T *)down, indices, scores,
+                (T *)parts, hidden, intermediate, experts);
+        }
     }
     if (shared)
         Moe16SumExperts<T, true>((const T *)parts, indices, (T *)output, rows, hidden,
@@ -666,8 +1263,15 @@ bool FastllmCudaMoe16Impl(const void *input, const void *gateUp, const void *dow
 std::size_t FastllmCudaMoe16WorkspaceBytes(int rows, int hidden, int intermediate,
         int experts, int topk, bool fp16) {
     if (rows < 1 || hidden < 1 || intermediate < 1 || experts < 1 || topk < 1 ||
-        topk > experts || topk > 16 || rows > 65535 / topk) return 0;
-    size_t bytes = Moe16MetadataBytes(rows, experts, topk);
+        topk > experts || topk > 16) return 0;
+    if (rows > 65535 / topk) {
+        const bool groupedEligible = rows >= 4 && hidden >= 512 && intermediate >= 128 &&
+            experts <= 256 && (fp16 ? Moe16TensorCores<__half>() : Moe16TensorCores<__nv_bfloat16>());
+        const int64_t tiles64 = std::min<int64_t>(experts, int64_t(rows) * topk) + (int64_t(rows) * topk + 15) / 16;
+        if (!groupedEligible || rows > 65535 || tiles64 > 65535) return 0;
+    }
+    const bool smallBf16 = !fp16 && rows <= 16 && rows * topk <= 128;
+    size_t bytes = Moe16MetadataBytes(rows, experts, topk, smallBf16 ? 4 : 16);
     if (Moe16UseBatched(rows, hidden, intermediate, fp16)) {
         const size_t tasks = size_t(rows) * topk;
         bytes += tasks * (6 * sizeof(void *) + size_t(2) * intermediate * sizeof(__half) +

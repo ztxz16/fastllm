@@ -929,6 +929,37 @@ namespace fastllm {
                value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
     }
 
+    bool Qwen4ParsePackedExpertName(const std::string &name, const std::string &languagePrefix,
+                                    int blockCnt, int &layer, bool &isGate) {
+        if (name == kMtpPackedGateName) {
+            layer = blockCnt;
+            isGate = true;
+            return true;
+        }
+        if (name == kMtpPackedDownName) {
+            layer = blockCnt;
+            isGate = false;
+            return true;
+        }
+        const std::string layersPrefix = languagePrefix + "layers.";
+        if (!Qwen4StartsWith(name, layersPrefix)) return false;
+        const char *start = name.c_str() + layersPrefix.size();
+        char *end = nullptr;
+        const long parsed = std::strtol(start, &end, 10);
+        if (end == start || parsed < 0 || parsed >= blockCnt) return false;
+        if (std::strcmp(end, ".mlp.experts.gate_up_proj") == 0) {
+            layer = int(parsed);
+            isGate = true;
+            return true;
+        }
+        if (std::strcmp(end, ".mlp.experts.down_proj") == 0) {
+            layer = int(parsed);
+            isGate = false;
+            return true;
+        }
+        return false;
+    }
+
 #ifdef USE_CUDA
     bool Qwen4ReusePrefillWorkspace(int sequence) {
         if (sequence < 32 || FastllmCudaGraphIsCapturingFast()) return false;
@@ -1932,6 +1963,8 @@ namespace fastllm {
             languagePrefix + "layers.*.mlp.experts.*.up_proj.weight",
             languagePrefix + "layers.*.mlp.experts.*.down_proj.weight",
             languagePrefix + "layers.*.mlp.experts.*.gateup_proj.weight",
+            languagePrefix + "layers.*.mlp.experts.gate_up_proj",
+            languagePrefix + "layers.*.mlp.experts.down_proj",
             languagePrefix + "layers.*.ple.key_proj.weight",
             languagePrefix + "layers.*.ple.value_proj.weight",
             "mtp.fc_embedding.weight",
@@ -2407,11 +2440,19 @@ namespace fastllm {
                 result[name].push_back({name, visualType});
                 continue;
             }
-            if (name == kMtpPackedGateName || name == kMtpPackedDownName) {
-                // ModelOpt leaves the packed MTP experts in BF16. Keep the
-                // source precision and split the expert axis after loading;
-                // these tensors must not inherit the target's NVFP4 layout.
-                result[name].push_back({name, DataType::BFLOAT16});
+            int packedExpertLayer = -1;
+            bool packedExpertIsGate = false;
+            if (Qwen4ParsePackedExpertName(name, languagePrefix, block_cnt,
+                                           packedExpertLayer, packedExpertIsGate)) {
+                if (packedExpertLayer == block_cnt) {
+                    // ModelOpt leaves the packed MTP experts in BF16. Keep the
+                    // source precision and split the expert axis after loading;
+                    // these tensors must not inherit the target's NVFP4 layout.
+                    result[name].push_back({name, DataType::BFLOAT16});
+                } else {
+                    this->moeLinears.insert(name);
+                    result[name].push_back({name, DataType::DATA_AUTO_LINEAR});
+                }
                 continue;
             }
             if (name.find("ple_embedding.layer_multipliers") != std::string::npos ||
@@ -2464,9 +2505,22 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (moeExchangeLoad) StageHybridExpert(weightName);
 #endif
-        if ((weightName != kMtpPackedGateName && weightName != kMtpPackedDownName) ||
-            finishedWeightNames.count(kMtpPackedGateName) == 0 ||
-            finishedWeightNames.count(kMtpPackedDownName) == 0) {
+        int packedLayer = -1;
+        bool packedIsGate = false;
+        const bool isPackedExpert = Qwen4ParsePackedExpertName(
+            weightName, languagePrefix, block_cnt, packedLayer, packedIsGate);
+        const std::string packedPrefix = isPackedExpert
+            ? (packedLayer == block_cnt
+                   ? kQwen4MtpExpertPrefix
+                   : languagePrefix + "layers." + std::to_string(packedLayer) + ".mlp.experts.")
+            : std::string();
+        const std::string packedGateName = isPackedExpert ? packedPrefix + "gate_up_proj" : std::string();
+        const std::string packedDownName = isPackedExpert ? packedPrefix + "down_proj" : std::string();
+        // Streaming TP GPU expert layers are sharded directly from the 3D CPU
+        // tensors inside OnWeightLoadGroupFinished without an intermediate CPU unpack.
+        if (!isPackedExpert || StreamingThreadTpExpertLayer(weightName) >= 0 ||
+            finishedWeightNames.count(packedGateName) == 0 ||
+            finishedWeightNames.count(packedDownName) == 0) {
 #ifdef USE_CUDA
             // TP needs host weights; routed experts have their own placement path.
             if (threadTpState || threadTpRank >= 0 ||
@@ -2529,8 +2583,8 @@ namespace fastllm {
 #endif
             return;
         }
-        auto gate = this->weight.weight.find(kMtpPackedGateName);
-        auto down = this->weight.weight.find(kMtpPackedDownName);
+        auto gate = this->weight.weight.find(packedGateName);
+        auto down = this->weight.weight.find(packedDownName);
         if (gate == this->weight.weight.end() ||
             down == this->weight.weight.end()) {
             return;
@@ -2545,7 +2599,7 @@ namespace fastllm {
             downProj.dims[1] > 0 && downProj.dims[2] > 0 &&
             gateUp.dims[1] == 2 * downProj.dims[2] &&
             gateUp.dims[2] == downProj.dims[1],
-            "Qwen4-Exp packed MTP expert shapes are inconsistent.\n");
+            "Qwen4-Exp packed expert shapes are inconsistent.\n");
         for (const Data *source : {&gateUp, &downProj}) {
             AssertInFastLLM(
                 source->dataDevice == DataDevice::CPU &&
@@ -2553,15 +2607,15 @@ namespace fastllm {
                 (source->dataType == DataType::FLOAT16 ||
                  source->dataType == DataType::BFLOAT16 ||
                  source->dataType == DataType::FLOAT32),
-                "Qwen4-Exp packed MTP experts require CPU floating-point weights.\n");
+                "Qwen4-Exp packed experts require CPU floating-point weights.\n");
         }
         for (int expert = 0; expert < this->num_experts; expert++) {
             for (const Data *source : {&gateUp, &downProj}) {
                 const bool isGate = source == &gateUp;
-                const std::string name = kQwen4MtpExpertPrefix + std::to_string(expert) +
+                const std::string name = packedPrefix + std::to_string(expert) +
                     (isGate ? ".gateup_proj.weight" : ".down_proj.weight");
                 AssertInFastLLM(this->weight.weight.count(name) == 0,
-                    "Qwen4-Exp checkpoint mixes packed and separate MTP experts.\n");
+                    "Qwen4-Exp checkpoint mixes packed and separate experts.\n");
                 Data &target = this->weight.weight[name];
                 target = Data(source->dataType,
                               {source->dims[1], source->dims[2]});
@@ -2588,8 +2642,8 @@ namespace fastllm {
                 MoveSpecialWeightToCudaIfNeeded(name, target);
             }
         }
-        this->weight.weight.erase(kMtpPackedGateName);
-        this->weight.weight.erase(kMtpPackedDownName);
+        this->weight.weight.erase(packedGateName);
+        this->weight.weight.erase(packedDownName);
     }
 
     void Qwen4ExpModel::RestoreGdnOutputWeight(Data &out, int tpSize) {
@@ -2858,14 +2912,19 @@ namespace fastllm {
                 return false;
             }
         }
-        for (int expert = 0; expert < this->num_experts; expert++) {
-            const std::string prefix = "mtp.layers.0.mlp.experts." +
-                std::to_string(expert) + ".";
-            if (this->weight.weight.find(prefix + "gateup_proj.weight") ==
-                    this->weight.weight.end() ||
-                this->weight.weight.find(prefix + "down_proj.weight") ==
-                    this->weight.weight.end()) {
-                return false;
+        const bool hasPackedMtpExperts =
+            this->weight.weight.find(kMtpPackedGateName) != this->weight.weight.end() &&
+            this->weight.weight.find(kMtpPackedDownName) != this->weight.weight.end();
+        if (!hasPackedMtpExperts) {
+            for (int expert = 0; expert < this->num_experts; expert++) {
+                const std::string prefix = "mtp.layers.0.mlp.experts." +
+                    std::to_string(expert) + ".";
+                if (this->weight.weight.find(prefix + "gateup_proj.weight") ==
+                        this->weight.weight.end() ||
+                    this->weight.weight.find(prefix + "down_proj.weight") ==
+                        this->weight.weight.end()) {
+                    return false;
+                }
             }
         }
         return true;

@@ -15,6 +15,8 @@ namespace fastllm {
     const char *Qwen4TensorDumpDirectory();
     bool Qwen4StartsWith(const std::string &value, const std::string &prefix);
     bool Qwen4EndsWith(const std::string &value, const std::string &suffix);
+    bool Qwen4ParsePackedExpertName(const std::string &name, const std::string &languagePrefix,
+                                    int blockCnt, int &layer, bool &isGate);
     bool Qwen4CudaOnlyDeviceMap(const std::map<std::string, int> &deviceMap);
     bool Qwen4CudaOrNumaOnlyDeviceMap(const std::map<std::string, int> &deviceMap);
     void Qwen4EnsureAppendCapacity(Data &cache, const Data &append, int axis, int quantum,

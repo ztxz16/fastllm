@@ -8,6 +8,7 @@
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
+#include "devices/cuda/fastllm-moe.h"
 #include "qwen4_exp_tp.h"
 #endif
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -69,6 +70,97 @@ namespace fastllm {
             !bf16Reduction && reduceOutput && threadTpRank >= 0 &&
             !threadTpOwner->hybrid.hostMoe && dataType == FLOAT16 &&
             (input.dataType == FLOAT32 || input.dataType == FLOAT16);
+        // Resident packed 3D BF16 experts: vectorized GEMV for small decode (rows < 4)
+        // and SM80+/SM120 BF16 Tensor Core grouped GEMM for batched decode & prefill,
+        // with fused shared-expert epilogue and zero host synchronization.
+        if (!prepared && executionMode == ExecutionMode::Gpu && dataType == BFLOAT16 &&
+            flattened.dataDevice == CUDA && flattened.cudaData &&
+            flattened.dataDeviceIds.size() == 1) {
+            const auto packedGateIt = weight.weight.find(mlp + "experts.gate_up_proj");
+            const auto packedDownIt = weight.weight.find(mlp + "experts.down_proj");
+            const auto moeDevice0 = SelectSpecialWeightDevice(mlp + "experts.0.gateup_proj.weight", deviceLayer);
+            const auto outDevice0 = SelectDeviceFromMap(deviceMap, deviceLayer + 1, block_cnt);
+            if (moeDevice0 == outDevice0 &&
+                packedGateIt != weight.weight.end() && packedDownIt != weight.weight.end()) {
+                const Data &packedGate = packedGateIt->second;
+                const Data &packedDown = packedDownIt->second;
+                const int rows = flattened.dims[0];
+                const int hidden = flattened.dims[1];
+                if (packedGate.dataDevice == CUDA && packedGate.cudaData &&
+                    packedDown.dataDevice == CUDA && packedDown.cudaData &&
+                    packedGate.dataType == BFLOAT16 && packedDown.dataType == BFLOAT16 &&
+                    packedGate.dataDeviceIds == flattened.dataDeviceIds &&
+                    packedDown.dataDeviceIds == flattened.dataDeviceIds &&
+                    packedGate.dims.size() == 3 && packedDown.dims.size() == 3 &&
+                    packedGate.dims[0] == packedDown.dims[0] && packedDown.dims[1] == hidden &&
+                    packedDown.dims[2] > 0 && packedGate.dims[1] == 2 * packedDown.dims[2] &&
+                    packedGate.dims[2] == hidden) {
+                    const int experts = packedGate.dims[0];
+                    const int inter = packedDown.dims[2];
+                    const int topk = num_experts_per_tok;
+                    const int dev = flattened.dataDeviceIds.front();
+                    const size_t wsBytes = rows >= 4
+                        ? FastllmCudaMoe16WorkspaceBytes(rows, hidden, inter, experts, topk, false)
+                        : 0;
+                    const bool shapeOk = topk > 0 && topk <= experts && topk <= 16 &&
+                        (rows < 4 || (wsBytes > 0 && (wsBytes + 3) / 4 <= size_t(std::numeric_limits<int>::max())));
+                    if (shapeOk) {
+                        // Keep router logits on original input precision for exact routing.
+                        Linear(flattened, weight[mlp + "gate.weight"], Data(), routerLogits);
+                        ToDataType(routerLogits, DataType::FLOAT32);
+                        SelectMoEExperts(routerLogits, index, score);
+                        Data bf16InBuf;
+                        if (rows >= 32) Qwen4PrefillTemporaries({&bf16InBuf});
+                        Data &moeIn = flattened.dataType == BFLOAT16 ? flattened : bf16InBuf;
+                        if (flattened.dataType != BFLOAT16) {
+                            ToDataType(flattened, bf16InBuf, BFLOAT16);
+                        }
+                        Data sharedGateUp, sharedHidden, sharedGate;
+                        if (rows >= 32) Qwen4PrefillTemporaries({&sharedGateUp, &sharedHidden, &sharedGate, &sharedOutput});
+                        RunSharedExpert(mlp, moeIn, sharedGateUp, sharedHidden, sharedGate, sharedOutput, true);
+                        Data middle, parts, moeWs;
+                        if (rows >= 32) Qwen4PrefillTemporaries({&middle, &parts, &moeWs});
+                        auto prep = [&](Data &d, DataType dt, const std::vector<int> &dims) {
+                            d.dataType = dt;
+                            d.UpdateUnitSize();
+                            d.dataDevice = CUDA;
+                            d.dataDeviceIds = {dev};
+                            d.Resize(dims);
+                            d.Allocate(false);
+                        };
+                        prep(middle, BFLOAT16, {rows, topk, inter});
+                        prep(parts, BFLOAT16, {rows, topk, hidden});
+                        prep(output, BFLOAT16, input.dims);
+                        int *wsPtr = nullptr;
+                        if (wsBytes > 0) {
+                            prep(moeWs, INT32, {int((wsBytes + 3) / 4)});
+                            wsPtr = static_cast<int *>(moeWs.cudaData);
+                        }
+                        const bool fuseShared = sharedOutput.dataDevice == CUDA && sharedOutput.cudaData &&
+                            sharedOutput.dataType == BFLOAT16 && sharedGate.dataDevice == CUDA &&
+                            sharedGate.cudaData && sharedGate.dataType == BFLOAT16;
+                        if (!fuseShared) SigmoidMulTo(sharedOutput, sharedGate);
+                        AssertInFastLLM(
+                            FastllmCudaMoe16(moeIn.cudaData, packedGate.cudaData, packedDown.cudaData,
+                                             static_cast<const int *>(index.cudaData),
+                                             static_cast<const float *>(score.cudaData),
+                                             middle.cudaData, parts.cudaData, output.cudaData,
+                                             rows, hidden, inter, experts, topk, nullptr, wsPtr, nullptr,
+                                             fuseShared ? sharedOutput.cudaData : nullptr,
+                                             fuseShared ? sharedGate.cudaData : nullptr, 1, false),
+                            "Qwen4 packed BF16 FastllmCudaMoe16 failed.");
+                        if (!fuseShared) {
+                            sharedOutput.Reshape(input.dims);
+                            if (sharedOutput.dataType != BFLOAT16) ToDataType(sharedOutput, BFLOAT16);
+                            AddTo(output, sharedOutput);
+                        }
+                        ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
+                        if (reduceOutput) ThreadTpAllReduce(output);
+                        return;
+                    }
+                }
+            }
+        }
 #else
         constexpr bool bf16Reduction = false;
         constexpr bool fp16Reduction = false;

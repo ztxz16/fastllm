@@ -172,7 +172,9 @@ void Experts(int rows, int hidden, int inter, int experts, int topk, bool cluste
         // metadata rather than relying on the physical GPU architecture.
         bool grouped = actualGuard[64 + rows] != guard[64 + rows];
         if (grouped && rows >= 4 && rows * topk <= 512 && hidden >= 512 && inter >= 128 && experts <= 256) {
-            std::vector<int> expectedTiles;
+            std::vector<int> expectedTiles, smallTiles;
+            const bool smallBatch = !fp16 && rows <= 16 && rows * topk <= 128 &&
+                !inputOffset && !outputOffset && hidden % 8 == 0 && inter % 8 == 0;
             for (int e = 0; e < experts; ++e) {
                 std::vector<int> tasks;
                 for (int task = 0; task < rows * topk; ++task) if (routes[task] == e) tasks.push_back(task);
@@ -181,10 +183,16 @@ void Experts(int rows, int hidden, int inter, int experts, int topk, bool cluste
                 Require(std::equal(tasks.begin(), tasks.end(), actualGuard.begin() + offset), "fused expert order differs");
                 for (int first = 0; first < (int)tasks.size(); first += 16)
                     expectedTiles.push_back(e * (rows + 1) + first);
+                if (smallBatch) for (int first = 0; first < (int)tasks.size(); first += 4)
+                    smallTiles.push_back(e * (rows + 1) + first);
             }
             const size_t offset = 64 + (size_t)experts * (rows + 1);
-            Require(actualGuard[offset] == (int)expectedTiles.size(), "fused expert tile count differs");
-            Require(std::equal(expectedTiles.begin(), expectedTiles.end(), actualGuard.begin() + offset + 1), "fused expert tiles differ");
+            auto matchesTiles = [&](const std::vector<int> &tiles) {
+                return actualGuard[offset] == static_cast<int>(tiles.size()) &&
+                    std::equal(tiles.begin(), tiles.end(), actualGuard.begin() + offset + 1);
+            };
+            Require(matchesTiles(expectedTiles) || (smallBatch && matchesTiles(smallTiles)),
+                    "fused expert tiles differ");
         } else if (!grouped) {
             const size_t metadataWords = size_t(experts) * (rows + 1) + experts +
                 (rows * topk + 15) / 16 + 1;
@@ -246,6 +254,8 @@ int main(int argc, char **argv) {
         int count = 0; if (cudaGetDeviceCount(&count) != cudaSuccess || !count) return 77;
         Check(cudaSetDevice(0));
         for (int rows : {1, 2, 3}) Experts(rows, 512, 128, 17, 4, false);
+        // Five rows for each of eight experts require 16 four-row tile descriptors.
+        Experts(5, 512, 128, 8, 8, true);
         Experts(16, 512, 128, 17, 4, false, 0, 0, true, 0, 1, true);
         Experts(128, 512, 128, 17, 4, false, 1, 1, false, 0, 1, true);
         Experts(4, 130, 67, 9, 4, false);

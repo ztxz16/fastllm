@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <utility>
 #if defined(__GLIBC__)
@@ -149,6 +150,100 @@ namespace fastllm {
 #endif
 
 #ifdef USE_CUDA
+    static void Qwen4StreamPackedTpExperts(Data &gateUp, Data &downProj,
+                                           const std::vector<int> &devices,
+                                           int layer, int blockCnt, int numExperts,
+                                           bool useEp2) {
+        AssertInFastLLM(!useEp2, "Qwen4 --ep 2 requires compact NVFP4 routed experts.");
+        const int count = (int)devices.size();
+        AssertInFastLLM(count > 0 && gateUp.dims.size() == 3 && downProj.dims.size() == 3 &&
+                            numExperts > 0 && gateUp.dims[0] == numExperts &&
+                            downProj.dims[0] == numExperts &&
+                            downProj.dims[1] > 0 && downProj.dims[2] > 0 &&
+                            gateUp.dims[1] == 2 * downProj.dims[2] &&
+                            gateUp.dims[2] == downProj.dims[1] &&
+                            gateUp.dataType == downProj.dataType &&
+                            (gateUp.dataType == DataType::BFLOAT16 ||
+                             gateUp.dataType == DataType::FLOAT16 ||
+                             gateUp.dataType == DataType::FLOAT32) &&
+                            gateUp.cpuData != nullptr && downProj.cpuData != nullptr,
+                        "Qwen4 TP streaming packed experts have invalid shapes or dtypes.");
+        const int hidden = downProj.dims[1];
+        const int inter = downProj.dims[2];
+        const size_t elemBytes = gateUp.dataType == DataType::FLOAT32 ? 4u : 2u;
+        const int splitUnit = (inter % 128 == 0 && (inter / 128) >= count) ? 128 : 1;
+        AssertInFastLLM(inter % splitUnit == 0 && (inter / splitUnit) >= count,
+                        "Qwen4 TP packed expert intermediate dimension is not divisible.");
+        const int balLayer = std::min(layer, std::max(0, blockCnt - 1));
+        std::vector<std::pair<int, int>> ranges(count);
+        int offset = 0;
+        for (int r = 0; r < count; ++r) {
+            const int blocks = inter / splitUnit / count +
+                               ((r + balLayer) % count < (inter / splitUnit) % count ? 1 : 0);
+            const int end = offset + blocks * splitUnit;
+            ranges[r] = {offset, end};
+            offset = end;
+        }
+        AssertInFastLLM(offset == inter, "Qwen4 TP packed expert split coverage mismatch.");
+        gateUp.multiDeviceData = true;
+        downProj.multiDeviceData = true;
+        const size_t srcGateRowBytes = size_t(hidden) * elemBytes;
+        const size_t srcGateExpertBytes = size_t(2) * inter * srcGateRowBytes;
+        const size_t srcDownRowBytes = size_t(inter) * elemBytes;
+        const size_t srcDownExpertBytes = size_t(hidden) * srcDownRowBytes;
+        std::vector<uint8_t> staging;
+        for (int r = 0; r < count; ++r) {
+            const int st = ranges[r].first;
+            const int ed = ranges[r].second;
+            const int localInter = ed - st;
+            const int dev = devices[r];
+            FastllmCudaSetDevice(dev);
+            auto localGate = std::make_unique<Data>(gateUp.dataType, std::vector<int>{numExperts, 2 * localInter, hidden});
+            localGate->name = gateUp.name;
+            localGate->isModelWeight = true;
+            localGate->weightType = WeightType::LINEAR;
+            localGate->dataDevice = DataDevice::CUDA;
+            localGate->dataDeviceIds = {dev};
+            localGate->Allocate(false);
+            const size_t dstGateHalfBytes = size_t(localInter) * srcGateRowBytes;
+            const size_t dstGateTotalBytes = size_t(numExperts) * 2 * dstGateHalfBytes;
+            staging.resize(dstGateTotalBytes);
+            for (int e = 0; e < numExperts; ++e) {
+                const uint8_t *srcE = gateUp.cpuData + size_t(e) * srcGateExpertBytes;
+                uint8_t *dstE = staging.data() + size_t(e) * 2 * dstGateHalfBytes;
+                std::memcpy(dstE, srcE + size_t(st) * srcGateRowBytes, dstGateHalfBytes);
+                std::memcpy(dstE + dstGateHalfBytes, srcE + size_t(inter + st) * srcGateRowBytes, dstGateHalfBytes);
+            }
+            FastllmCudaCopyFromHostToDevice(localGate->cudaData, staging.data(), dstGateTotalBytes);
+            gateUp.multiDeviceDatas.emplace(dev, localGate.get());
+            localGate.release();
+            auto localDown = std::make_unique<Data>(downProj.dataType, std::vector<int>{numExperts, hidden, localInter});
+            localDown->name = downProj.name;
+            localDown->isModelWeight = true;
+            localDown->weightType = WeightType::LINEAR;
+            localDown->dataDevice = DataDevice::CUDA;
+            localDown->dataDeviceIds = {dev};
+            localDown->Allocate(false);
+            const size_t dstDownRowBytes = size_t(localInter) * elemBytes;
+            const size_t dstDownTotalBytes = size_t(numExperts) * hidden * dstDownRowBytes;
+            staging.resize(dstDownTotalBytes);
+            for (int e = 0; e < numExperts; ++e) {
+                const uint8_t *srcE = downProj.cpuData + size_t(e) * srcDownExpertBytes;
+                uint8_t *dstE = staging.data() + size_t(e) * hidden * dstDownRowBytes;
+                for (int h = 0; h < hidden; ++h) {
+                    std::memcpy(dstE + size_t(h) * dstDownRowBytes,
+                                srcE + size_t(h) * srcDownRowBytes + size_t(st) * elemBytes,
+                                dstDownRowBytes);
+                }
+            }
+            FastllmCudaCopyFromHostToDevice(localDown->cudaData, staging.data(), dstDownTotalBytes);
+            downProj.multiDeviceDatas.emplace(dev, localDown.get());
+            localDown.release();
+        }
+        gateUp.FreeSpace();
+        downProj.FreeSpace();
+    }
+
     static void Qwen4StreamTpReplica(Data &source, const std::vector<int> &devices) {
         AssertInFastLLM(source.cpuData && !source.multiDeviceData &&
                             source.multiDeviceDatas.empty() && source.dims.size() == 2,
@@ -274,7 +369,25 @@ namespace fastllm {
         // Upload one layer before reading the next; the parent owns the shards
         // until PrepareThreadTp transfers them to rank models. Splitting again
         // there reuses these shards without retaining or rereading CPU payloads.
-        for (int expert = 0; layer >= 0 && expert < num_experts; ++expert) {
+        bool handledPackedLayer = false;
+        if (layer >= 0) {
+            const std::string layerPrefix =
+                layer == block_cnt
+                    ? kQwen4MtpExpertPrefix
+                    : languagePrefix + "layers." + std::to_string(layer) + ".mlp.experts.";
+            auto packedGateIt = weight.weight.find(layerPrefix + "gate_up_proj");
+            auto packedDownIt = weight.weight.find(layerPrefix + "down_proj");
+            if (packedGateIt != weight.weight.end() || packedDownIt != weight.weight.end()) {
+                AssertInFastLLM(packedGateIt != weight.weight.end() &&
+                                packedDownIt != weight.weight.end(),
+                                "Qwen4 TP packed expert layer is missing gate_up_proj or down_proj.");
+                Qwen4StreamPackedTpExperts(packedGateIt->second, packedDownIt->second, devices,
+                                           layer, block_cnt, num_experts,
+                                           layer < block_cnt && threadTpState->routedExpertEp2);
+                handledPackedLayer = true;
+            }
+        }
+        for (int expert = 0; layer >= 0 && !handledPackedLayer && expert < num_experts; ++expert) {
             const std::string prefix =
                 (layer == block_cnt
                      ? kQwen4MtpExpertPrefix
@@ -405,6 +518,21 @@ namespace fastllm {
             }
             return true;
         };
+        int packedLayer = -1;
+        bool packedIsGate = false;
+        if (Qwen4ParsePackedExpertName(name, languagePrefix, block_cnt, packedLayer, packedIsGate)) {
+            if (!source.multiDeviceData) {
+                const std::string layerPrefix = packedLayer == block_cnt
+                    ? kQwen4MtpExpertPrefix
+                    : languagePrefix + "layers." + std::to_string(packedLayer) + ".mlp.experts.";
+                Qwen4StreamPackedTpExperts(
+                    weight.weight.at(layerPrefix + "gate_up_proj"),
+                    weight.weight.at(layerPrefix + "down_proj"),
+                    devices, packedLayer, block_cnt, num_experts,
+                    packedLayer < block_cnt && tp.routedExpertEp2);
+            }
+            return -1;
+        }
         if (name == "lm_head.weight" && source.dims.size() == 2 &&
             (source.dataType == DataType::FLOAT16 ||
              (source.dataType == NVFP4_BLOCK_16 && !source.IsRepacked) ||
@@ -715,6 +843,10 @@ namespace fastllm {
                 continue;
             }
             const std::vector<int> originalDims = source.dims;
+            int packedExpertLayer = -1;
+            bool packedExpertIsGate = false;
+            const bool isPacked3DExpert = Qwen4ParsePackedExpertName(
+                name, languagePrefix, block_cnt, packedExpertLayer, packedExpertIsGate);
             const int axis = SplitThreadTpWeight(name, source);
             if (source.multiDeviceData) {
                 // Both split weights and streamed replicas transfer their
@@ -729,6 +861,31 @@ namespace fastllm {
                         std::vector<int> dims = originalDims;
                         dims[0] = local.dims[0];
                         local.Reshape(dims);
+                    }
+                    if (isPacked3DExpert) {
+                        AssertInFastLLM(local.dims.size() == 3 && local.dims[0] == num_experts &&
+                                        local.dataDevice == DataDevice::CUDA && local.cudaData != nullptr,
+                                        "Qwen4 TP packed expert shard has invalid GPU layout.");
+                        const std::string layerPrefix = packedExpertLayer == block_cnt
+                            ? kQwen4MtpExpertPrefix
+                            : languagePrefix + "layers." + std::to_string(packedExpertLayer) + ".mlp.experts.";
+                        const std::string suffix = packedExpertIsGate ? ".gateup_proj.weight" : ".down_proj.weight";
+                        const size_t expertBytes = local.GetBytes() / size_t(num_experts);
+                        for (int e = 0; e < num_experts; ++e) {
+                            const std::string viewName = layerPrefix + std::to_string(e) + suffix;
+                            Data &view = tp.ranks[r]->weight[viewName];
+                            view.FreeSpace();
+                            view.dataType = local.dataType;
+                            view.UpdateUnitSize();
+                            view.Resize({local.dims[1], local.dims[2]});
+                            view.dataDevice = DataDevice::CUDA;
+                            view.dataDeviceIds = {devices[r]};
+                            view.isFake = true;
+                            view.isModelWeight = true;
+                            view.weightType = WeightType::LINEAR;
+                            view.name = viewName;
+                            view.cudaData = static_cast<uint8_t *>(local.cudaData) + expertBytes * size_t(e);
+                        }
                     }
                 }
             } else {
