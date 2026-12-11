@@ -12,6 +12,7 @@
 | [LOAD-01](#load-01) | 初始化时多线程读取 safetensors 权重分片 | 单卡启动，部分参数常驻 CPU，其余常驻 GPU |
 | [LOAD-02](#load-02) | CPU 权重卸载总开关 | 启动时选择是否启用权重常驻 CPU 的策略 |
 | [LOAD-03](#load-03) | 按 vLLM 规则分组选层 | 初始化时，每组选择末尾指定位置上的层 |
+| [LOAD-20](#group-prefetch) | 分组卸载默认使用预取，步长对齐 vLLM | 推理时按实际卸载层的顺序提前准备 GPU 权重 |
 
 <a id="load-01"></a>
 
@@ -66,7 +67,7 @@
 | 6 | 4 | 1 | 3 |
 | 7 | 4 | 2 | 2、3、6 |
 
-同时检查 N 为 0 时分组关闭、N 为 4 且 M 为 5 时启动报错。推理阶段的预取时机留待单独讨论。
+同时检查 N 为 0 时分组关闭、N 为 4 且 M 为 5 时启动报错。推理时的默认读取方式和预取步长见 [LOAD-20](#group-prefetch)。
 
 <a id="runtime"></a>
 
@@ -74,4 +75,12 @@
 
 **已确认的首期需求**　FastLLM 在推理时提供两种读取 CPU 常驻权重的方式。预取将即将用到的权重提前复制到显存，供 GPU 计算时读取。UVA 直读由 GPU 在计算时直接访问映射到其地址空间的主机内存。该需求适用于单卡、多卡并行（TP、DP、Attention DP/EP）以及 PD 分离部署。
 
-以第一部分记录的各 rank 权重位置和内容为基线，后续讨论两种读取方式的硬件条件、选择方式、预取时机及推理验证。模型、GPU 和负载都会影响选择，默认策略待实测后确定。
+以第一部分记录的各 rank 权重位置和内容为基线，后续讨论两种读取方式的硬件条件、显式选择方式和推理验证。
+
+<a id="group-prefetch"></a>
+
+### LOAD-20｜分组卸载的默认读取方式与预取步长
+
+开启总开关 `--enable-cpu-weight-offload` 并启用分组卸载后，默认使用预取。可选参数 `--offload-prefetch-step S` 控制沿**实际卸载层序列**提前多少步准备权重，默认值为 1。分组预取启用时，S 必须为正整数。CPU 常驻哪些层仍由分组参数决定。[vLLM 步长默认值，offload.py:66](https://github.com/vllm-project/vllm/blob/81444e56e051fa540c533d01841c09a9f826c3c0/vllm/config/offload.py#L66) · [启用时的校验，offload.py:107](https://github.com/vllm-project/vllm/blob/81444e56e051fa540c533d01841c09a9f826c3c0/vllm/config/offload.py#L107)
+
+例如，12 层模型设置 `--offload-group-size 4 --offload-num-in-group 1`，卸载层依次为 3、7、11。验收时比较省略步长、显式设为 1 和设为 2 三种配置：前两者都先准备第 3 层，第 3 层计算完后发起第 7 层的预取；步长为 2 时先准备第 3、7 层，第 3 层计算完后发起第 11 层的预取。三种配置的 CPU 常驻权重清单相同。步长为 0 或负数时，分组预取配置应在加载权重前报错。[vLLM 首批预取，prefetch.py:390](https://github.com/vllm-project/vllm/blob/81444e56e051fa540c533d01841c09a9f826c3c0/vllm/model_executor/offloader/prefetch.py#L390) · [后续预取，prefetch.py:248](https://github.com/vllm-project/vllm/blob/81444e56e051fa540c533d01841c09a9f826c3c0/vllm/model_executor/offloader/prefetch.py#L248)

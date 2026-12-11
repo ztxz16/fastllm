@@ -348,6 +348,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 用例设计已确认 | 待验证 | 未验收 | 用第 0 层专家和第 3 层 Attention 权重核对两端各自的放置 |
 | [LOAD-18](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-missing-switch) | P 开启卸载时 D 缺少总开关 | 用例设计已确认 | 待验证 | 未验收 | 核对 D 读取权重前报错及 PD 未就绪 |
 | [LOAD-19](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-paging-topology) | PD 专家分页按开启端校验单卡限制 | 用例设计已确认 | 待验证 | 未验收 | 与 LOAD-15 对照，核对 D 因本端 TP=2 拒绝分页及 PD 未就绪 |
+| [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取及 `--offload-prefetch-step` 步长对齐 vLLM | 设计已确认，待实现 | 待验证 | 未验收 | 比较默认步长、步长 1 和 2 的实际预取顺序，核对分组预取拒绝非正步长 |
 
 ### 通用 KV 与实例路由
 
