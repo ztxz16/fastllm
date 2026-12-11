@@ -37,6 +37,9 @@
 #ifndef USE_ROCM
 #include "../fastllm-mxfp4-math.cuh"
 #include "fastllm-nvfp4-s884.cuh"
+#ifndef CUDA_NO_TENSOR_CORE
+#include "fastllm-nvfp4-wide-sm75.cuh"
+#endif
 #include "fastllm-fp8-block-sm70.cuh"
 #endif
 
@@ -6235,6 +6238,13 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
     const bool compactScales = weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED;
     const size_t packedBytesPerRow = fastllm::GetDataBytes(weight.dataType, 1, m);
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (!cudaBiasData && weight.dataType == fastllm::NVFP4_BLOCK_16 && !weight.IsRepacked &&
+        weight.blockK == 1 && weight.blockM == 16 &&
+        nvfp4_wide_sm75::TryProject(cudaInput, weight.cudaData, cudaOutput, n, m, k)) {
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
     if (compactScales && nvfp4Scope && nvfp4Scope->marlin && !cudaBiasData &&
         FastllmCudaCompactMarlinLinear(*nvfp4Scope->marlin, nvfp4Scope->plan, weight, cudaInput, cudaOutput, n, k, m)) {
         FastllmCudaFinishInput(input, cudaInput);

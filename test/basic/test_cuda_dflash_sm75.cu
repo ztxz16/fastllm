@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -133,6 +134,70 @@ static void checkMixedDraftConvolution(int device, bool addResidual) {
     }
 }
 
+// Keep the native NVFP4 codes and float scales in the reference. Exercise the
+// ordinary tensor-core tiles and BF16 inputs outside the lossless half range.
+static void checkWideDraftDown(int device) {
+    constexpr int width = 6144, columns = 2048, patterns = 16;
+    constexpr float levels[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    Data weight(NVFP4_BLOCK_16, {columns, width});
+    weight.blockK = 1;
+    weight.blockM = 16;
+    weight.Allocate();
+    std::vector<float> referenceWeights(patterns * width);
+    for (int col = 0; col < columns; ++col) {
+        for (int k = 0; k < width; k += 16) {
+            const int pattern = col % patterns;
+            auto *block = weight.cpuData + (size_t(col) * width + k) / 16 * 12;
+            const float scale = .11379f * (1 + (pattern + k / 16) % 3);
+            std::memcpy(block + 8, &scale, sizeof(scale));
+            for (int i = 0; i < 8; ++i) {
+                const int a = (pattern + i + k / 16) % 16, b = (3 * i + pattern) % 16;
+                block[i] = a | (b << 4);
+                if (col < patterns) {
+                    auto *dst = &referenceWeights[col * width + k + 2 * i];
+                    dst[0] = (a & 8 ? -1 : 1) * levels[a & 7] * scale;
+                    dst[1] = (b & 8 ? -1 : 1) * levels[b & 7] * scale;
+                }
+            }
+        }
+    }
+    weight.ToDevice(DataDevice::CUDA, {device}, true);
+    for (int rows : {1, 3, 7, 8, 9, 15, 16, 23, 24, 31, 32, 33, 63, 65}) {
+        std::vector<float> x(rows * width);
+        for (int r = 0; r < rows; ++r) {
+            const float magnitude = r % 4 == 1 ? 1.e5f : r % 4 == 2 ? 1.e-12f : 1.f;
+            for (int k = 0; k < width; ++k) {
+                const float scale = (r < 8 && k < width / 2) ? 1.f : magnitude;
+                x[r * width + k] = RoundFloat32ToBFloat16RNE(scale * ((k + r) % 23 - 11));
+            }
+        }
+        Data input(BFLOAT16, {rows, width}, x), output(BFLOAT16, {rows, columns}), bias;
+        input.ToDevice(DataDevice::CUDA, {device}, true);
+        output.dataDevice = CUDA;
+        output.dataDeviceIds = {device};
+        output.Allocate();
+        CHECK(FastllmCudaBFloat16MatMulNVFP4Block16(input, weight, bias, output, rows, width, columns));
+        output.ToDevice(DataDevice::CPU);
+        const auto *actual = reinterpret_cast<const uint16_t *>(output.cpuData);
+        bool exceedsHalf = false;
+        for (int r = 0; r < rows; ++r) {
+            for (int p = 0; p < patterns; ++p) {
+                double expected = 0, absSum = 0;
+                for (int k = 0; k < width; ++k) {
+                    const double v = double(x[r * width + k]) * referenceWeights[p * width + k];
+                    expected += v;
+                    absSum += std::abs(v);
+                }
+                exceedsHalf |= std::abs(expected) > 65504;
+                const double tolerance = .004 * std::abs(expected) + 2.e-6 * absSum;
+                for (int col = p; col < columns; col += patterns)
+                    CHECK(std::abs(BFloat16BitsToFloat32(actual[r * columns + col]) - expected) <= tolerance);
+            }
+        }
+        if (rows > 1) CHECK(exceedsHalf);
+    }
+}
+
 int main(int argc,char **argv) {
     try {
         int count = 0;
@@ -140,6 +205,7 @@ int main(int argc,char **argv) {
         int device=argc>1?std::atoi(argv[1]):0;CUDA(cudaSetDevice(device));
         cudaDeviceProp prop;CUDA(cudaGetDeviceProperties(&prop,device));
         if(prop.major!=7 || prop.minor!=5) return 77;
+        checkWideDraftDown(device);
         checkMixedDraftConvolution(device, false);
         checkMixedDraftConvolution(device, true);
         // Capacity padding poisons all unused slots. These cases cover growing
