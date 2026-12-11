@@ -342,7 +342,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-11](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-disk) | 磁盘层开启时的初始专家放置 | 已记录需求 | 待验证 | 未验收 | 对比 CPU 能容纳全部或部分专家时的 CPU 和磁盘内容 |
 | [LOAD-12](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-restart) | 原模型重启复用专家磁盘缓存 | 已记录需求 | 待验证 | 未验收 | 确认缓存命中并核对实际恢复的专家内容 |
 | [LOAD-13](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-stale) | 替换源权重后的专家缓存失效 | 已记录需求 | 待验证 | 未验收 | 原路径重启并核对实际加载的新专家权重 |
-| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时使用 CPU 常驻权重 | 待讨论 | 待定 | 未验收 | 基于第一部分放置结果讨论访问、搬运与预取 |
+| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 首期支持预取和 UVA 直读的需求已确认，方案讨论中 | 待验证 | 未验收 | 明确两种方式的硬件条件，并按模型、GPU 和推理阶段比较延迟与显存占用 |
 | [LOAD-15](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-prefill-only) | PD 仅 P 开启专家分页 | 用例设计已确认 | 待验证 | 未验收 | 核对 P 单卡分页及 D 两个 TP rank 的默认放置 |
 | [LOAD-16](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-decode-only) | PD 仅 D 开启分组卸载 | 用例设计已确认 | 待验证 | 未验收 | 核对 D 卸载第 3 层及 P 的默认放置 |
 | [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 用例设计已确认 | 待验证 | 未验收 | 用第 0 层专家和第 3 层 Attention 权重核对两端各自的放置 |
