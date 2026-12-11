@@ -273,7 +273,7 @@ template <const fastllm_marlin_moe_types::ScalarTypeId a_type_id,  // A ScalarTy
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
           const bool nvfp4_gate_up = false,  // independent gate/up global scales
-          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_weights = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false, bool paired_swiglu = false, bool packed_block_fp8 = false
+          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_weights = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false, bool paired_swiglu = false, bool packed_block_fp8 = false, bool stream_expert_weights = false
           >
 __device__ __forceinline__ void MarlinBody(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -1120,6 +1120,10 @@ __device__ __forceinline__ void MarlinBody(
 
         if constexpr (block_fp8 && !packed_block_fp8)
           sh_b_stage[threads * i + threadIdx.x] = ReadBlockFp8Fragment(B, b_gl_idx, prob_n, prob_k);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        else if constexpr (stream_expert_weights)
+          sh_b_stage[threads * i + threadIdx.x] = __ldcs(&B[b_gl_idx]);
+#endif
         else
           cp_async4(&sh_b_stage[threads * i + threadIdx.x], &B[b_gl_idx]);
       }

@@ -649,9 +649,12 @@ static __global__ void Sm75Nvfp4Decode(
         int, bool multiply, int, int rows, int, int, int *locks, bool, bool, bool) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     constexpr int n = Gate ? Inter * 2 : 2048, k = Gate ? 2048 : Inter;
+    // A routed 256-wide expert streams once through the SM75 decode tile.
+    constexpr bool streamExpertWeights = Inter == 256;
     marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE2M1f.id(),
         marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(),
-        128, 1, NBlocks, KBlocks, true, 2, 1, false, false, true, false, false, 0, true>(
+        128, 1, NBlocks, KBlocks, true, 2, 1, false, false, true, false, false, 0, true,
+        false, false, false, false, streamExpertWeights>(
         a, b, c, tmp, nullptr, nullptr, scales, global, nullptr, nullptr,
         sorted, expertIds, padded, scores, Gate ? 8 : 1, !Gate && multiply,
         k / 16, rows, n, k, locks, false, false, true, blockIdx.x, gridDim.x, blockIdx.y);
