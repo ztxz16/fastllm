@@ -1892,10 +1892,124 @@ static void RunHybrid(ggml_type format, int rows, bool single = false, bool freq
 }
 #endif
 
+// Exercise both the plain expert IDs and the compact descriptors against decoded
+// GGUF weights. Sampling every seventeenth row covers both ends of skewed groups.
+static void RunGroupedMMQTiles(ggml_type gateType, ggml_type downType) {
+    constexpr int rows = 1089, width = 256, experts = 9, topk = 2;
+    std::vector<std::unique_ptr<fastllm::Data>> weights;
+    std::vector<void *> pointers;
+    std::vector<std::vector<float>> decoded;
+    for (int e = 0; e < experts; ++e) {
+        for (int part = 0; part < 2; ++part) {
+            auto w = Weight(part ? downType : gateType, part ? width : 2 * width, width, 2 * e + part);
+            decoded.push_back(Decode(*w));
+            w->ToDevice(fastllm::CUDA);
+            pointers.push_back(w->cudaData);
+            weights.push_back(std::move(w));
+        }
+    }
+    fastllm::Data table(fastllm::INT32, {int(pointers.size() * sizeof(void *) / sizeof(int))});
+    Gpu(table);
+    Cuda(cudaMemcpy(table.cudaData, pointers.data(), pointers.size() * sizeof(void *), cudaMemcpyHostToDevice));
+    for (int count : {65, rows}) {
+        const size_t bytes = FastllmCudaMoeGGUFGroupedWorkspaceBytes(gateType, downType, count, width, width, experts, topk);
+        Require(bytes > 0, "grouped MMQ was not admitted");
+        fastllm::Data input(fastllm::FLOAT32, {count, width}), output(fastllm::FLOAT32, {count, width});
+        fastllm::Data gate(fastllm::FLOAT32, {count * topk, width}), ids(fastllm::INT32, {count, topk});
+        fastllm::Data scores(fastllm::FLOAT32, {count, topk}), workspace(fastllm::INT32, {int((bytes + 3) / 4)});
+        for (auto *d : {&input, &output, &gate, &ids, &scores, &workspace}) Gpu(*d);
+        std::vector<float> x(count * width), score(count * topk), actual(count * width);
+        std::vector<int32_t> route(count * topk);
+        for (int i = 0; i < count * width; ++i) x[i] = 0.37f * std::sin(i * 0.713f);
+        for (int r = 0; r < count; ++r) {
+            route[r * topk] = 0;
+            const int p = r % 513;
+            route[r * topk + 1] = p < 15 ? 1 : p < 47 ? 2 : p < 80 ? 3 :
+                                  p < 143 ? 4 : p < 208 ? 5 : p < 335 ? 6 : 7;
+            score[r * topk] = 0.375f;
+            score[r * topk + 1] = 0.625f;
+        }
+        Cuda(cudaMemcpy(input.cudaData, x.data(), input.GetBytes(), cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(ids.cudaData, route.data(), ids.GetBytes(), cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(scores.cudaData, score.data(), scores.GetBytes(), cudaMemcpyHostToDevice));
+        auto launch = [&] {
+            Require(FastllmCudaMoeGGUFGrouped(input, gate, output, table.cudaData,
+                static_cast<const int32_t *>(ids.cudaData), static_cast<const float *>(scores.cudaData),
+                workspace.cudaData, gateType, downType, width, width, experts, topk), "grouped MMQ launch failed");
+        };
+        launch();
+        Cuda(cudaDeviceSynchronize());
+        Cuda(cudaMemcpy(actual.data(), output.cudaData, output.GetBytes(), cudaMemcpyDeviceToHost));
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        Cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        launch();
+        Cuda(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        Cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        Cuda(cudaMemsetAsync(output.cudaData, 0, output.GetBytes(), cudaStreamPerThread));
+        Cuda(cudaGraphLaunch(exec, cudaStreamPerThread));
+        Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+        std::vector<float> replay(count * width);
+        Cuda(cudaMemcpy(replay.data(), output.cudaData, output.GetBytes(), cudaMemcpyDeviceToHost));
+        Require(actual == replay, "grouped MMQ graph and eager outputs differ");
+        Cuda(cudaGraphExecDestroy(exec));
+        Cuda(cudaGraphDestroy(graph));
+        double err = 0, norm = 0;
+        for (int r = 0; r < count; r += 17) {
+            auto q = Q8Reference(x.data() + r * width, width);
+            std::vector<float> expected(width);
+            for (int k = 0; k < topk; ++k) {
+                int e = route[r * topk + k];
+                auto &gu = decoded[2 * e]; auto &down = decoded[2 * e + 1];
+                std::vector<float> activation(width);
+                for (int j = 0; j < width; ++j) {
+                    float g = 0, u = 0;
+                    for (int c = 0; c < width; ++c) {
+                        g += gu[j * width + c] * q[c];
+                        u += gu[(j + width) * width + c] * q[c];
+                    }
+                    activation[j] = g / (1.0f + std::exp(-g)) * u;
+                }
+                auto mid = Q8Reference(activation.data(), width);
+                for (int j = 0; j < width; ++j) {
+                    float v = 0;
+                    for (int c = 0; c < width; ++c) v += down[j * width + c] * mid[c];
+                    expected[j] += score[r * topk + k] * v;
+                }
+            }
+            for (int j = 0; j < width; ++j) {
+                const double diff = double(actual[r * width + j]) - expected[j];
+                err += diff * diff;
+                norm += double(expected[j]) * expected[j];
+            }
+        }
+        double l2 = std::sqrt(err / norm);
+        std::printf("gate=%d down=%d rows=%d relative L2=%.6g\n", gateType, downType, count, l2);
+        Require(l2 < 0.01, "grouped MMQ disagrees with decoded weights");
+    }
+}
+
 int main(int argc, char **argv) {
     try {
         int count = 0; Cuda(cudaGetDeviceCount(&count)); if (!count) { std::puts("SKIP: no CUDA device"); return 0; }
         Cuda(cudaSetDevice(0));
+        if (argc == 2 && std::strcmp(argv[1], "--grouped-mmq-tiles") == 0) {
+            cudaDeviceProp prop{};
+            Cuda(cudaGetDeviceProperties(&prop, 0));
+            const int sm = 10 * prop.major + prop.minor;
+            const char *mode = std::getenv("FASTLLM_GGUF_W8A8");
+            if (sm < 61 || (sm < 75 && mode && !std::strcmp(mode, "0"))) {
+                Require(!FastllmCudaMoeGGUFGroupedWorkspaceBytes(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
+                    1089, 256, 256, 9, 2), "unexpected DP4A grouped MMQ admission");
+                std::puts("PASS: grouped MMQ fallback.");
+                return 0;
+            }
+            for (auto pair : {std::make_pair(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS),
+                              std::make_pair(GGML_TYPE_IQ3_S, GGML_TYPE_Q4_K),
+                              std::make_pair(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K)})
+                RunGroupedMMQTiles(pair.first, pair.second);
+            return 0;
+        }
         if (argc == 1 || std::strcmp(argv[1], "--clipped-k-decode") == 0) {
             for (auto gate : {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K})
                 for (auto down : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K})

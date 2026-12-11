@@ -494,6 +494,11 @@ struct StreamKTraits<X, Y, Warps, Check, GGML_TYPE_IQ4_XS>
     static constexpr vec_dot_mmq_t    vec_dot_mma = StreamQ80D4Mma<X, Y, Warps>;
 };
 
+static bool StreamKType(int type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+           type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ4_XS;
+}
+
 static bool MatrixType(int type, int columns) {
     if (columns <= 0) return false;
     if (type == GGML_TYPE_Q2_0) return columns%64 == 0;
@@ -792,33 +797,38 @@ __global__ void BuildStreamKTiles(const int * __restrict__ counts,
                                   int * __restrict__ tileExperts,
                                   int * __restrict__ cursors,
                                   int * __restrict__ tileMeta,
-                                  int experts, int capTiles) {
+                                  int experts, int capTiles, int wideTile = 128) {
     __shared__ int sNum[3];
     if (threadIdx.x < 3) sNum[threadIdx.x] = 0;
     __syncthreads();
     for (int e = threadIdx.x; e < experts; e += blockDim.x) {
         const int rows = counts[e];
         if (rows <= 0) continue;
-        const int full128 = rows / 128;
-        const int tail = rows - full128 * 128;
-        const int add128 = full128 + (tail > 64 ? 1 : 0);
-        if (add128 > 0) {
-            const int base = atomicAdd(&sNum[0], add128);
-            for (int t = 0; t < add128; ++t) {
-                tileExperts[base + t] = (e << 16) | (t * 8);
-            }
+        const int full = rows / wideTile;
+        const int tail = rows % wideTile;
+        const int count = full + (tail > wideTile / 2);
+        if (count) {
+            const int base = atomicAdd(&sNum[0], count);
+            for (int t = 0; t < count; ++t)
+                tileExperts[base + t] = (e << 16) | (t * (wideTile / kTile));
         }
-        if (tail > 32 && tail <= 64) {
-            const int idx = atomicAdd(&sNum[1], 1);
-            cursors[idx] = (e << 16) | (full128 * 8);
-        } else if (tail > 0 && tail <= 32) {
-            const int idx = atomicAdd(&sNum[2], 1);
-            tileExperts[capTiles - 1 - idx] = (e << 16) | (full128 * 8);
+        if (tail && tail <= wideTile / 2) {
+            const int item = (e << 16) | (full * (wideTile / kTile));
+            if (tail > 32) cursors[atomicAdd(&sNum[1], 1)] = item;
+            else tileExperts[capTiles - 1 - atomicAdd(&sNum[2], 1)] = item;
         }
     }
     __syncthreads();
     if (threadIdx.x < 3) tileMeta[threadIdx.x] = sNum[threadIdx.x];
 }
+
+// MMA and DP4A dot products consume different shared-memory weight layouts.
+template<int X, int Y, int Warps, bool Check, ggml_type Type>
+#ifdef INT8_MMA_AVAILABLE
+using GroupedStreamTraits = StreamKTraits<X, Y, Warps, Check, Type>;
+#else
+using GroupedStreamTraits = mmq_type_traits<X, Y, Warps, Check, Type>;
+#endif
 
 template<ggml_type Type, int Tile, class OutputT, int Bucket>
 __global__ void __launch_bounds__(MMQ_NWARPS * 32, (Tile <= 32) ? 2 : 1)
@@ -837,7 +847,7 @@ MatmulStreamKCompact(const uint8_t *const *weights, int part,
     int tileRows = counts[e] - localRow;
     if (tileRows > Tile) tileRows = Tile;
     const int padded = ((columns + 255) / 256) * 256;
-    mul_mat_q_process_tile<Type, Tile, MMQ_NWARPS, true, false, StreamKTraits, (Tile > kTile), OutputT>(
+    mul_mat_q_process_tile<Type, Tile, MMQ_NWARPS, true, false, GroupedStreamTraits, (Tile > kTile), OutputT>(
         reinterpret_cast<const char *>(weights[2 * e + part]),
         reinterpret_cast<const char *>(input + begin + localRow),
         output + size_t(begin + localRow) * width,
@@ -859,7 +869,7 @@ MatmulStreamK(const uint8_t *const *weights, int part,
     int tileRows = counts[e] - localRow;
     if (tileRows > Tile) tileRows = Tile;
     const int padded = ((columns + 255) / 256) * 256;
-    mul_mat_q_process_tile<Type, Tile, MMQ_NWARPS, true, false, StreamKTraits, (Tile > kTile), OutputT>(
+    mul_mat_q_process_tile<Type, Tile, MMQ_NWARPS, true, false, GroupedStreamTraits, (Tile > kTile), OutputT>(
         reinterpret_cast<const char *>(weights[2 * e + part]),
         reinterpret_cast<const char *>(input + begin + localRow),
         output + size_t(begin + localRow) * width,
@@ -1394,9 +1404,17 @@ static bool RunPrefillCublasHalf(
 
 #include "fastllm-gguf-moe-hmma.cuh"
 
+static int CompactTileWidth(int type, const ggml_cuda_device_info::cuda_device_info &dev) {
+    const auto ggmlType = static_cast<ggml_type>(type);
+    const int y = get_mmq_y_host(dev.cc);
+    if (dev.cc >= 800 && mmq_get_shmem(ggmlType, 128, y, dev.cc) <= dev.smpbo) return 128;
+    if (mmq_get_shmem(ggmlType, 64, y, dev.cc) <= dev.smpbo) return 64;
+    return 0;
+}
+
 template<class OutputT>
 static void MatrixStreamK(int type, const uint8_t *const *weights, int part, Workspace &w, OutputT *products,
-                          int experts, int routes, int columns, int width, bool compactReady, cudaStream_t stream) {
+                          int experts, int routes, int columns, int width, int compactWidth, cudaStream_t stream) {
     const int device = ggml_cuda_get_device();
     const auto &dev = ggml_cuda_info().devices[device];
     const int cc = dev.cc;
@@ -1404,15 +1422,35 @@ static void MatrixStreamK(int type, const uint8_t *const *weights, int part, Wor
     const int capTiles = w.capacity / kTile;
     auto dispatch = [&](auto typeTag) {
         constexpr ggml_type T = decltype(typeTag)::value;
-        const bool can128 = (cc >= 800 && mmq_get_shmem<T>(128, outputTile, cc) <= dev.smpbo);
-        if (compactReady && can128) {
-            const int max128 = std::min(capTiles, routes / 128 + experts);
-            LaunchMatrixStreamKCompact<T, 128, OutputT, 0>(weights, part, w, products, max128, columns, width, stream);
-            LaunchMatrixStreamKCompact<T, 64, OutputT, 1>(weights, part, w, products, experts, columns, width, stream);
-            LaunchMatrixStreamKCompact<T, 32, OutputT, 2>(weights, part, w, products, experts, columns, width, stream);
-        } else if (w.inputRows >= FastllmCudaGGUFExpertGroups::wideBatchRows) {
+        if (compactWidth) {
+            const int maxWide = std::min(capTiles, routes / compactWidth + experts);
+            auto &pool = GetFusedHmmaStreamPool(device);
+            std::unique_lock<std::mutex> submission(pool.submissionMutex, std::defer_lock);
+            if (!FastllmCudaGraphIsCapturing()) submission.lock();
+            const bool overlap = submission.owns_lock() && pool.Ensure();
+            if (overlap) {
+                CUDA_CHECK(cudaEventRecord(pool.ev0, stream));
+                if (compactWidth == 128) CUDA_CHECK(cudaStreamWaitEvent(pool.s1, pool.ev0, 0));
+                CUDA_CHECK(cudaStreamWaitEvent(pool.s2, pool.ev0, 0));
+            }
+            if (compactWidth == 128) {
+                LaunchMatrixStreamKCompact<T, 128, OutputT, 0>(weights, part, w, products, maxWide, columns, width, stream);
+                LaunchMatrixStreamKCompact<T, 64, OutputT, 1>(weights, part, w, products, experts, columns, width, overlap ? pool.s1 : stream);
+            } else {
+                LaunchMatrixStreamKCompact<T, 64, OutputT, 0>(weights, part, w, products, maxWide, columns, width, stream);
+            }
+            LaunchMatrixStreamKCompact<T, 32, OutputT, 2>(weights, part, w, products, experts, columns, width, overlap ? pool.s2 : stream);
+            if (overlap) {
+                if (compactWidth == 128) {
+                    CUDA_CHECK(cudaEventRecord(pool.ev1, pool.s1));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, pool.ev1, 0));
+                }
+                CUDA_CHECK(cudaEventRecord(pool.ev2, pool.s2));
+                CUDA_CHECK(cudaStreamWaitEvent(stream, pool.ev2, 0));
+            }
+        } else if (w.inputRows >= FastllmCudaGGUFExpertGroups::wideBatchRows && mmq_get_shmem<T>(64, outputTile, cc) <= dev.smpbo) {
             LaunchMatrixStreamK<T, 64, OutputT>(weights, part, w, products, experts, columns, width, stream);
-        } else if (w.inputRows >= 256) {
+        } else if (w.inputRows >= 256 && mmq_get_shmem<T>(32, outputTile, cc) <= dev.smpbo) {
             LaunchMatrixStreamK<T, 32, OutputT>(weights, part, w, products, experts, columns, width, stream);
         } else {
             LaunchMatrixStreamK<T, kTile, OutputT>(weights, part, w, products, experts, columns, width, stream);
@@ -1457,6 +1495,104 @@ __global__ void GatherQuantized(const block_q8_1 *input, block_q8_1_mmq *output,
         destination[word] = value;
     }
 }
+// Bit-exact vectorized GatherQuantized (1 block = 1 row, 8 warps, coalesced uint32 stores).
+template<bool Ds4 = false>
+__global__ void GatherQuantizedVec(const block_q8_1 * __restrict__ input, block_q8_1_mmq * __restrict__ output,
+                                   const int * __restrict__ groupRoutes, const int * __restrict__ activeRows,
+                                   int columns, int capacity, int topk, int rowOffset = 0) {
+    const int row = rowOffset + blockIdx.x;
+    if (row >= *activeRows) return;
+    const int route = groupRoutes[row];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int numB128 = columns >> 7;
+    const block_q8_1 *tokBase = (route >= 0) ? (input + size_t(route / topk) * (columns >> 5)) : nullptr;
+    for (int b = warp; b < numB128; b += 8) {
+        auto &dst = output[size_t(b) * capacity + row];
+        uint32_t qv = 0;
+        if (tokBase) {
+            const int sb = lane >> 3;
+            const auto &src = tokBase[b * 4 + sb];
+            qv = __ldg(reinterpret_cast<const uint32_t *>(src.qs) + (lane & 7));
+            if ((lane & 7) == 0) {
+                if constexpr (Ds4) {
+                    const float2 ds = __half22float2(__ldg(&src.ds));
+                    dst.ds4[sb] = make_half2(__float2half(fmaxf(-65504.f, fminf(65504.f, ds.x))),
+                                             __float2half(fmaxf(-65504.f, fminf(65504.f, ds.y))));
+                } else {
+                    dst.d4[sb] = __low2float(__ldg(&src.ds));
+                }
+            }
+        } else if ((lane & 7) == 0) {
+            if constexpr (Ds4) dst.ds4[lane >> 3] = make_half2(__float2half(0.f), __float2half(0.f));
+            else dst.d4[lane >> 3] = 0.0f;
+        }
+        reinterpret_cast<uint32_t *>(dst.qs)[lane] = qv;
+    }
+}
+
+// Bit-exact vectorized SwiGLU + Q8_1_MMQ quantize for half Gate+Up output (uint2 loads + uint32 packed stores).
+template<bool Ds4 = false>
+__global__ void ActivateAndQuantizeVecHalf(const half * __restrict__ products, block_q8_1_mmq * __restrict__ output,
+                                           const int * __restrict__ groupRoutes, const int * __restrict__ activeRows,
+                                           int inter, int capacity, int rowOffset = 0) {
+    const int row = rowOffset + blockIdx.x;
+    if (row >= *activeRows) return;
+    const int route = groupRoutes[row];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int sb   = lane >> 3;
+    const int numB128 = inter >> 7;
+    for (int b = warp; b < numB128; b += 4) {
+        const int col = b * 128 + lane * 4;
+        float v[4] = {0.f, 0.f, 0.f, 0.f};
+        if (route >= 0) {
+            const uint2 gRaw = __ldg(reinterpret_cast<const uint2 *>(products + size_t(row) * 2 * inter + col));
+            const uint2 uRaw = __ldg(reinterpret_cast<const uint2 *>(products + size_t(row) * 2 * inter + inter + col));
+            const half *gH = reinterpret_cast<const half *>(&gRaw);
+            const half *uH = reinterpret_cast<const half *>(&uRaw);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float g = __half2float(gH[i]), u = __half2float(uH[i]);
+                v[i] = __half2float(__float2half(g / (1.0f + expf(-g)) * u));
+            }
+        }
+        float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        #pragma unroll
+        for (int m = 4; m; m >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+        }
+        float sum = 0.0f;
+        if constexpr (Ds4) {
+            // Match the scalar warp tree over the 32 consecutive channels.
+            float partial[4] = {v[0], v[1], v[2], v[3]};
+            #pragma unroll
+            for (int m = 4; m; m >>= 1) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    partial[i] += __shfl_xor_sync(0xffffffffu, partial[i], m);
+            }
+            sum = (partial[0] + partial[2]) + (partial[1] + partial[3]);
+        }
+        const float scale = amax / 127.0f;
+        uint32_t pk;
+        int8_t *pb = reinterpret_cast<int8_t *>(&pk);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) pb[i] = (amax == 0.0f) ? 0 : int8_t(roundf(v[i] / scale));
+        auto &q = output[size_t(b) * capacity + row];
+        reinterpret_cast<uint32_t *>(q.qs)[lane] = pk;
+        if ((lane & 7) == 0) {
+            if constexpr (Ds4) {
+                const float sc = fmaxf(-65504.0f, fminf(65504.0f, scale));
+                const float sm = fmaxf(-65504.0f, fminf(65504.0f, sum));
+                q.ds4[sb] = make_half2(__float2half(sc), __float2half(sm));
+            } else {
+                q.d4[sb] = __half2float(__float2half_rn(scale));
+            }
+        }
+    }
+}
+
 // IQ1_M retains its existing Q8 dot arithmetic until an MMQ tile loader is
 // available. This is only the gate/up fallback; its down still uses MMQ.
 template<class T>
@@ -1611,33 +1747,55 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
                     RouteInput<T>{gate}, w.quantized, w.groupRoutes, w.offsets+experts, inter, w.capacity, row0);
         }
     }
-    auto isStreamKType = [](int t) {
-        return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
-               t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ4_XS;
-    };
-    const bool gtStreamK = isStreamKType(gt);
-    const bool dtStreamK = isStreamKType(dt);
-    const bool canCompact =
-        w.inputRows >= FastllmCudaGGUFExpertGroups::wideBatchRows &&
-        experts > 0 && experts < 65536 && (w.capacity / kTile) < 65536;
-    const bool compactGate = gtStreamK && dtStreamK && canCompact;
-    const bool compactDown = dtStreamK && canCompact;
+    const bool gtStreamK = StreamKType(gt);
+    const bool dtStreamK = StreamKType(dt);
+    const bool canCompact = w.inputRows >= FastllmCudaGGUFExpertGroups::wideBatchRows &&
+        experts < 65536 && w.capacity / kTile < 65536;
+    const auto &dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    int compactDown = canCompact && dtStreamK ? CompactTileWidth(dt, dev) : 0;
+    // Both projections share tileExperts. Only replace ordinary IDs when every
+    // remaining consumer can use the same packed list.
+    const int compactGate = compactDown && gtStreamK ?
+        std::min(compactDown, CompactTileWidth(gt, dev)) : 0;
+    if (compactGate) compactDown = compactGate;
     if (compactGate) {
         BuildStreamKTiles<<<1, 256, 0, stream>>>(
-            w.counts, w.tileExperts, w.cursors, w.tileMeta, experts, w.capacity / kTile);
+            w.counts, w.tileExperts, w.cursors, w.tileMeta, experts, w.capacity / kTile, compactGate);
     }
     if (gt != GGML_TYPE_IQ1_M) {
-        if (NeedsDs4(gt))
+        if ((hidden & 255) == 0) {
+            for (int row0 = 0; row0 < w.capacity; row0 += 32768) {
+                const int chunk = std::min(32768, w.capacity - row0);
+                if (NeedsDs4(gt))
+                    GatherQuantizedVec<true> <<<chunk, 256, 0, stream>>>(
+                        q, w.quantized, w.groupRoutes, w.offsets+experts, hidden, w.capacity, topk, row0);
+                else
+                    GatherQuantizedVec<false><<<chunk, 256, 0, stream>>>(
+                        q, w.quantized, w.groupRoutes, w.offsets+experts, hidden, w.capacity, topk, row0);
+            }
+        } else if (NeedsDs4(gt)) {
             GatherQuantized<true><<<dim3((w.capacity+7)/8, ((hidden+255)/256)*2), 256, 0, stream>>>(
                 q, w.quantized, w.groupRoutes, w.offsets+experts, hidden, w.capacity, topk);
-        else
+        } else {
             GatherQuantized<false><<<dim3((w.capacity+7)/8, ((hidden+255)/256)*2), 256, 0, stream>>>(
                 q, w.quantized, w.groupRoutes, w.offsets+experts, hidden, w.capacity, topk);
+        }
         if (gtStreamK) {
             T *tProducts = reinterpret_cast<T *>(w.products);
             MatrixStreamK<T>(gt, weights, 0, w, tProducts, experts, routes, hidden, 2*inter, compactGate, stream);
             for (int row0 = 0; row0 < w.capacity; row0 += 32768) {
                 const int chunk = std::min(32768, w.capacity - row0);
+                if constexpr (std::is_same<T, half>::value) {
+                    if ((inter & 255) == 0 && (reinterpret_cast<uintptr_t>(tProducts) & 7) == 0) {
+                        if (NeedsDs4(dt))
+                            ActivateAndQuantizeVecHalf<true> <<<chunk, 128, 0, stream>>>(
+                                tProducts, w.quantized, w.groupRoutes, w.offsets+experts, inter, w.capacity, row0);
+                        else
+                            ActivateAndQuantizeVecHalf<false><<<chunk, 128, 0, stream>>>(
+                                tProducts, w.quantized, w.groupRoutes, w.offsets+experts, inter, w.capacity, row0);
+                        continue;
+                    }
+                }
                 if (NeedsDs4(dt))
                     ActivateAndQuantize<T, true, T><<<dim3((inter+255)/256, chunk), 256, 0, stream>>>(
                         tProducts, w.quantized, w.groupRoutes, w.offsets+experts, inter, w.capacity, row0);
@@ -1662,7 +1820,7 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
     if (dtStreamK) {
         if (compactDown && !compactGate) {
             BuildStreamKTiles<<<1, 256, 0, stream>>>(
-                w.counts, w.tileExperts, w.cursors, w.tileMeta, experts, w.capacity / kTile);
+                w.counts, w.tileExperts, w.cursors, w.tileMeta, experts, w.capacity / kTile, compactDown);
         }
         T *tProducts = reinterpret_cast<T *>(w.products);
         MatrixStreamK<T>(dt, weights, 1, w, tProducts, experts, routes, inter, hidden, compactDown, stream);
@@ -1748,7 +1906,7 @@ __global__ void DiskIQ1MStreamedGate(const block_q8_1 *input, float *products,
     }
 }
 
-template<class T>
+template<bool Ds4 = false, class T>
 __global__ void ActivateQuantizeStreamed(const float *products,
         block_q8_1_mmq *output, T *gate, const int *routes,
         int inter, int capacity) {
@@ -1763,13 +1921,21 @@ __global__ void ActivateQuantizeStreamed(const float *products,
         if (gate) gate[size_t(route) * inter + col] = value;
     }
     const float x = mmq_io<T>::to_float(value);
-    float maximum = fabsf(x);
+    float maximum = fabsf(x), sum = x;
 #pragma unroll
-    for (int m = 16; m; m >>= 1) maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, m));
+    for (int m = 16; m; m >>= 1) {
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, m));
+        if constexpr (Ds4) sum += __shfl_xor_sync(0xffffffff, sum, m);
+    }
     const float scale = maximum / 127.0f;
     auto &q = output[size_t(col / 128) * capacity + row];
     q.qs[col % 128] = maximum == 0 ? 0 : int8_t(roundf(x / scale));
-    if (col % 32 == 0) q.d4[(col % 128) / 32] = __half2float(__float2half_rn(scale));
+    if (col % 32 == 0) {
+        const int block = (col % 128) / 32;
+        if constexpr (Ds4)
+            q.ds4[block] = __floats2half2_rn(fminf(65504.f, scale), fminf(65504.f, fmaxf(-65504.f, sum)));
+        else q.d4[block] = __half2float(__float2half_rn(scale));
+    }
 }
 
 template<class T, bool Compact = false>
@@ -1836,18 +2002,32 @@ static bool RunStreamed(StreamedMoePhase phase, const T *input, T *gate, T *outp
         w.counts = const_cast<int *>(batch.counts); w.offsets = const_cast<int *>(batch.offsets);
         w.tileExperts = const_cast<int *>(batch.tileExperts); w.groupRoutes = const_cast<int *>(batch.routes);
         w.quantized = s.quantized; w.products = s.products;
+        const auto &device = ggml_cuda_info().devices[ggml_cuda_get_device()];
+        const bool dp4a = !int8_mma_available(device.cc);
+        auto project = [&](int type, int part, int columns, int width) {
+            if (dp4a)
+                MatrixStreamK(type, batch.weights, part, w, w.products, batch.experts,
+                              w.activeRows, columns, width, 0, stream);
+            else Matrix(type, batch.weights, part, w, batch.experts, columns, width, stream);
+        };
         if (batch.diskIQ1M && gt == GGML_TYPE_IQ1_M) {
             DiskIQ1MStreamedGate<<<dim3((inter + 7) / 8, batch.rows), 256,
                 size_t(hidden / 32) * sizeof(block_q8_1), stream>>>(s.input, s.products,
                     batch.weights, batch.routes, batch.tileExperts, hidden, inter, topk);
         } else {
-            GatherQuantized<<<dim3((batch.rows + 7) / 8, ((hidden + 255) / 256) * 2), 256, 0, stream>>>(
-                s.input, s.quantized, batch.routes, batch.offsets + batch.experts, hidden, capacity, topk);
-            Matrix(gt, batch.weights, 0, w, batch.experts, hidden, 2 * inter, stream);
+            const dim3 grid((batch.rows + 7) / 8, ((hidden + 255) / 256) * 2);
+            if (dp4a && NeedsDs4(gt))
+                GatherQuantized<true><<<grid, 256, 0, stream>>>(s.input, s.quantized, batch.routes, batch.offsets + batch.experts, hidden, capacity, topk);
+            else
+                GatherQuantized<false><<<grid, 256, 0, stream>>>(s.input, s.quantized, batch.routes, batch.offsets + batch.experts, hidden, capacity, topk);
+            project(gt, 0, hidden, 2 * inter);
         }
-        ActivateQuantizeStreamed<<<dim3((inter + 255) / 256, batch.rows), 256, 0, stream>>>(
-            s.products, s.quantized, gate, batch.routes, inter, capacity);
-        Matrix(dt, batch.weights, 1, w, batch.experts, inter, hidden, stream);
+        const dim3 activationGrid((inter + 255) / 256, batch.rows);
+        if (dp4a && NeedsDs4(dt))
+            ActivateQuantizeStreamed<true><<<activationGrid, 256, 0, stream>>>(s.products, s.quantized, gate, batch.routes, inter, capacity);
+        else
+            ActivateQuantizeStreamed<false><<<activationGrid, 256, 0, stream>>>(s.products, s.quantized, gate, batch.routes, inter, capacity);
+        project(dt, 1, inter, hidden);
         if (batch.compactScratch)
             ScatterStreamed<T, true><<<(batch.rows * hidden + 255) / 256, 256, 0, stream>>>(
                 s.products, s.routes, batch.routes, batch.rows, hidden, s.valid);

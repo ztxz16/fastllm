@@ -5,15 +5,16 @@
 #include "fastllm-gguf-mmq-common.cuh"
 #include "fastllm-gguf-moe-stream.cuh"
 #include "fastllm-gguf-moe-glm5.h"
+#include "fastllm-gguf-w8a8.h"
 #include "../moe/fastllm-moe-v41-q8.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <mutex>
 #include <type_traits>
 
-#include <mutex>
-
 namespace fastllm_gguf_mmq {
+
 #include "mmq.cuh"
 #include "fastllm-gguf-mmq-iq1.cuh"
 #include "../moe/fastllm-moe-gguf-q8.cuh"
@@ -28,6 +29,7 @@ static void ResidentMatrix(int type, const uint8_t *const *weights, int part, Wo
     else Matrix(type, weights, part, w, experts, columns, width, stream);
 }
 } // namespace grouped_moe
+
 } // namespace fastllm_gguf_mmq
 
 size_t fastllm_gguf_mmq::Glm5GroupedWorkspaceBytes(int gateType, int downType,
@@ -82,7 +84,13 @@ size_t FastllmCudaMoeGGUFGroupedWorkspaceBytes(int gateType, int downType,
         hidden <= 0 || hidden > 24576 || inter <= 0 || inter > 24576 ||
         !typesSupported) return 0;
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (!int8_mma_available(cc)) return 0;
+    if (!int8_mma_available(cc)) {
+        if (!GgufW8A8Enabled() || deepSeekV41 || cc < MIN_CC_DP4A || cc >= CC_TURING ||
+            !grouped_moe::StreamKType(gateType) || !grouped_moe::StreamKType(downType)) return 0;
+        const auto &dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+        for (int type : {gateType, downType})
+            if (mmq_get_shmem(static_cast<ggml_type>(type), grouped_moe::kTile, get_mmq_y_host(cc), cc) > dev.smpbo) return 0;
+    }
     return grouped_moe::Workspace(nullptr, rows, hidden, inter, experts, topk).bytes;
 }
 
