@@ -30,6 +30,43 @@ static void ResidentMatrix(int type, const uint8_t *const *weights, int part, Wo
 }
 } // namespace grouped_moe
 
+#ifdef FASTLLM_HAS_GGUF_W8A8_SM120
+void LaunchColdMmqStreamKCompactHalf(
+        int type, const uint8_t *const *weights, int part,
+        const void *qMmqIn, half *products,
+        const int *counts, const int *coldOffsets,
+        const int *tileExperts, const int *cursors, const int *tileMeta,
+        int experts, int routes, int coldCapTiles, int columns, int width,
+        int coldCapacity, int hotThresh, cudaStream_t stream) {
+    using namespace grouped_moe;
+    Workspace w(nullptr, 1, columns, width, experts, 1);
+    w.capacity = coldCapacity;
+    w.activeRows = coldCapacity;
+    w.counts = const_cast<int *>(counts);
+    w.offsets = const_cast<int *>(coldOffsets);
+    w.tileExperts = const_cast<int *>(tileExperts);
+    w.cursors = const_cast<int *>(cursors);
+    w.tileMeta = const_cast<int *>(tileMeta);
+    w.quantized = const_cast<block_q8_1_mmq *>(static_cast<const block_q8_1_mmq *>(qMmqIn));
+    auto dispatch = [&](auto typeTag) {
+        constexpr ggml_type T = decltype(typeTag)::value;
+        if (hotThresh > 64) {
+            const int max128 = std::min(coldCapTiles, routes / 128 + experts);
+            LaunchMatrixStreamKCompact<T, 128, half, 0>(weights, part, w, products, max128, columns, width, stream);
+        }
+        if (hotThresh > 32) {
+            LaunchMatrixStreamKCompact<T, 64, half, 1>(weights, part, w, products, experts, columns, width, stream);
+        }
+        LaunchMatrixStreamKCompact<T, 32, half, 2>(weights, part, w, products, experts, columns, width, stream);
+    };
+    if (type == GGML_TYPE_Q4_K) dispatch(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
+    else if (type == GGML_TYPE_Q5_K) dispatch(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});
+    else if (type == GGML_TYPE_Q6_K) dispatch(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});
+    else if (type == GGML_TYPE_IQ3_S) dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{});
+    else if (type == GGML_TYPE_IQ3_XXS) dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{});
+    else if (type == GGML_TYPE_IQ4_XS) dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{});
+}
+#endif
 } // namespace fastllm_gguf_mmq
 
 size_t fastllm_gguf_mmq::Glm5GroupedWorkspaceBytes(int gateType, int downType,
@@ -91,7 +128,15 @@ size_t FastllmCudaMoeGGUFGroupedWorkspaceBytes(int gateType, int downType,
         for (int type : {gateType, downType})
             if (mmq_get_shmem(static_cast<ggml_type>(type), grouped_moe::kTile, get_mmq_y_host(cc), cc) > dev.smpbo) return 0;
     }
-    return grouped_moe::Workspace(nullptr, rows, hidden, inter, experts, topk).bytes;
+    size_t bytes = grouped_moe::Workspace(nullptr, rows, hidden, inter, experts, topk).bytes;
+#ifdef FASTLLM_HAS_GGUF_W8A8_SM120
+    if (!deepSeekV41 && cc == 1200 && fastllm_gguf_mmq::GgufW8A8Enabled()) {
+        const size_t w8Bytes = fastllm_gguf_mmq::PrefillW8A8Sm120WorkspaceBytes(
+            gateType, downType, rows, hidden, inter, experts, topk);
+        if (w8Bytes > bytes) bytes = w8Bytes;
+    }
+#endif
+    return bytes;
 }
 
 bool fastllm_gguf_mmq::RunGrouped(const fastllm::Data &input, fastllm::Data &gate,
@@ -101,13 +146,14 @@ bool fastllm_gguf_mmq::RunGrouped(const fastllm::Data &input, fastllm::Data &gat
         cudaEvent_t downWeightsReady) {
     using namespace fastllm_gguf_mmq;
     if (deepSeekV41 && input.dataType != fastllm::BFLOAT16) return false;
-    if (!FastllmCudaMoeGGUFGroupedWorkspaceBytes(gateType, downType,
-        input.dims[0], hidden, inter, experts, topk, deepSeekV41)) return false;
+    const size_t wsBytes = FastllmCudaMoeGGUFGroupedWorkspaceBytes(gateType, downType,
+        input.dims[0], hidden, inter, experts, topk, deepSeekV41);
+    if (!wsBytes) return false;
     const auto *weights = static_cast<const uint8_t *const *>(weightPointers);
     switch (input.dataType) {
 #define GROUPED_RUN(DType, T) case fastllm::DType: return grouped_moe::Run( \
             static_cast<const T *>(input.cudaData), static_cast<T *>(gate.cudaData), \
-            static_cast<T *>(output.cudaData), weights, indices, scores, workspace, \
+            static_cast<T *>(output.cudaData), weights, indices, scores, workspace, wsBytes, \
             gateType, downType, input.dims[0], hidden, inter, experts, topk, deepSeekV41, swigluLimit, downWeightsReady);
         GROUPED_RUN(FLOAT32, float)
         GROUPED_RUN(FLOAT16, half)

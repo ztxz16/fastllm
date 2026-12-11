@@ -196,6 +196,7 @@ Qwen3.5 系列的 MTP 和 DFlash 草稿支持以下设置。启用相应的草�
 | `FASTLLM_MTP_FP8_MARLIN` | `1` | Qwen3.5 TP MTP 在初始化时为符合已有 Marlin 条件的 FP8 草稿分片准备计算布局，避免多行草稿首次调用错过布局转换。不改变权重量化格式，保留现有架构/后端选择；`0` 恢复延迟准备。已在 SM75/TP2 验证 |
 | `FASTLLM_CUDA_GDN_SEQUENCE_PREPARE` | `1` | 批量短序列 GDN 在 K/V 维度均为 128、batch≥4 的 eager 路径预计算 Q/K 归一化与门控系数，避免各状态分块重复计算。保留逐 token FP16 状态舍入及前缀快照；小批量、其他 V 维度和 Graph 保留旧路径。`0` 关闭；已在 SM75/TP2 验证 |
 | `FASTLLM_MTP_DRAFT_TOKEN_IDS` | 未设置 | 可选的单卡或多卡 MTP 草稿词表 token ID 文件，仅在启用 NVFP4 转换时使用；未设置或为 `0` 时使用完整词表。多卡按原词表分片筛选并映射回全局 token ID，对齐填充只重复已有候选。筛选词表只用于贪心草稿，随机采样使用完整输出头，目标模型仍使用完整词表验证 |
+| `FASTLLM_GGUF_W8A8` | `1` | GGUF CUDA 预填充加速。SM61–72 的分组专家使用 Q8 激活；SM120 的 W8A8 稠密投影与热点专家对权重和激活按 256 个值一组临时量化。可能改变生成结果。设为 `0` 同时关闭这两条路径。 |
 | `FASTLLM_DFLASH_DRAFT_TOKEN_IDS` | 未设置 | DFlash2 贪心请求的可选 token ID 文本清单（空白分隔）。单卡支持原编码 GGUF 或 NVFP4 草稿头，多卡支持 NVFP4；每个连续词表分片至少需有 selector top-k 个候选。对齐填充在 top-k 前移除，选择后恢复原 token ID。完整目标头保留，缩表额外占用草稿头显存，覆盖不足可能降低接受率；启用前应验证任务速度与输出一致性。随机采样使用完整词表；非法或不支持的清单回退完整词表。`FASTLLM_DRAFT_QUANT=off` 时不启用 |
 | `FASTLLM_DFLASH_ATTENTION` | 未设置时在支持的 SM75 和 SM80+ 设备上开启 | `0` 关闭，`1` 开启融合 DFlash 滑窗 attention。要求编入 FlashInfer、head_dim=128、每请求 1～16 个 query、query 数 × GQA 分组数 ≤64、窗口至少容纳本轮 query。批量草稿整图的融合入口要求 SM80+，形状和工作区另行检查。 |
 

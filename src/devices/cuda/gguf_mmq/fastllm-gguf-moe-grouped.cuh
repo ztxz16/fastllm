@@ -1705,10 +1705,20 @@ static void PrepareRoutes(const uint8_t *const *weights, const int *indices,
 #include "fastllm-gguf-moe-glm5.cuh"
 template<class T>
 static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weights,
-                 const int *indices, const float *scores, void *workspace,
+                 const int *indices, const float *scores, void *workspace, size_t workspaceBytes,
                  int gt, int dt, int rows, int hidden, int inter, int experts, int topk,
                  bool deepSeekV41, float swigluLimit, cudaEvent_t downWeightsReady) {
     const auto stream = cudaStreamPerThread;
+#ifdef FASTLLM_HAS_GGUF_W8A8_SM120
+    if constexpr (std::is_same<T, half>::value) {
+        if (!deepSeekV41 && swigluLimit <= 0.0f && fastllm_gguf_mmq::GgufW8A8Enabled() &&
+            fastllm_gguf_mmq::RunPrefillW8A8Sm120(input, output, weights, indices, scores,
+                workspace, workspaceBytes, gt, dt, rows, hidden, inter, experts, topk,
+                downWeightsReady, stream)) {
+            return true;
+        }
+    }
+#endif
     Workspace w(workspace, rows, hidden, inter, experts, topk);
     const int routes = rows*topk;
     PrepareRoutes(weights, indices, w, routes, experts, stream);

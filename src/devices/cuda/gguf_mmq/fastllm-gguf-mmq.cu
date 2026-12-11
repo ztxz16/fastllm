@@ -3,6 +3,9 @@
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "fastllm-cuda-gguf-linear-add.h"
 #include "fastllm-gguf-mmvq-dispatch.cuh"
+#ifdef FASTLLM_HAS_GGUF_W8A8_SM120
+#include "fastllm-gguf-w8a8.h"
+#endif
 
 #include <cuda_bf16.h>
 #include <mutex>
@@ -1952,6 +1955,18 @@ static bool matmul_shared(
     // length. Reuse it on the caller's stream, like the dense Marlin row loop,
     // instead of sending long inputs to the dequantized GEMM fallback.
     if constexpr (std::is_same_v<InputType, half> && std::is_same_v<OutputType, half>) {
+#ifdef FASTLLM_HAS_GGUF_W8A8_SM120
+        if (!MatchQ8Projection && cc == 1200 && GgufW8A8Enabled()) {
+            int rawTypes[8];
+            if (jobs <= 8) {
+                for (int j = 0; j < jobs; ++j) rawTypes[j] = static_cast<int>(types[j]);
+                if (TryRunDenseLinearW8A8Sm120(input, weights, outputs, rawTypes, widths, jobs,
+                        rows, cols, kMmqBufferBytes, hooks, stream)) {
+                    return true;
+                }
+            }
+        }
+#endif
         bool allCublasHalf = (!MatchQ8Projection && cc >= 1200 && rows >= 512 &&
             cols >= 128 && (cols % 128) == 0 && !FastllmCudaGraphIsCapturing() &&
             static_cast<size_t>(output_cols) * cols * sizeof(half) <= kMmqBufferBytes);
