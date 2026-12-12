@@ -2011,19 +2011,24 @@ __global__ void GatePaged(T *context, const T *queryGate, int dim) {
 // SM70 fused Compress (blockIdx.x == 0) + Prepare256Fast (blockIdx.x >= 1) for single-request
 // short-context dense verification (rows <= 8, headDim == 256, indexDim == 128, ratio == 4).
 // Updates r.tail, r.tailPositions, r.blocks, r.capture identically to CompressAndIndexQuery128.
-template<class Batch>
+template<class Batch, bool ForMma>
 __global__ __launch_bounds__(128)
 void Sm70QsaPrepCompress256(
         Batch batch, Geometry g, QsaInvFreq freqs,
         const half * __restrict__ qgate, const half * __restrict__ key,
         const half * __restrict__ value, const half * __restrict__ index,
         const float * __restrict__ qn, const float * __restrict__ kn,
-        const float * __restrict__ indexKeyNorm, half * __restrict__ query) {
+        const float * __restrict__ indexKeyNorm, half * __restrict__ query,
+        int32_t * __restrict__ denseIndices) {
     const Request &r = batch.items[blockIdx.y];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int halfRot = g.rotary >> 1;
+    auto rotate = [](float angle, float *si, float *co) {
+        if constexpr (ForMma) sincosf(angle, si, co);
+        else __sincosf(angle, si, co);
+    };
 
     if (blockIdx.x < 2) {
         const int nValid = r.valid ? min(r.rows, *r.valid) : r.rows;
@@ -2051,16 +2056,15 @@ void Sm70QsaPrepCompress256(
             }
             const float prePos0 = (preSlots > 0) ? r.tailPositions[0] : (nValid > 0 ? r.positions[0] : 0.0f);
 
-            const int rem = totalSlots & 3;
-            const int remStart = totalSlots - rem;
-            if (nValid > 0) {
-                for (int j = 0; j < rem; ++j) {
-                    const int sIdx = remStart + j;
-                    if (sIdx >= preSlots) {
-                        r.tail[uint64_t(j) * 128 + tid] = raw[sIdx - preSlots];
-                        if (tid == 0) r.tailPositions[j] = r.positions[sIdx - preSlots];
-                    }
-                }
+            // All lanes must read slot zero's old position before it is
+            // overwritten. The MMA path mirrors the four-slot ring writes
+            // of CompressAndIndexQuery128, including inactive tail slots.
+            __syncthreads();
+            const int count = ForMma ? min(nValid, 4) : min(nValid, totalSlots & 3);
+            for (int i = nValid - count; i < nValid; ++i) {
+                const int slot = (preSlots + i) & 3;
+                r.tail[uint64_t(slot) * 128 + tid] = raw[i];
+                if (tid == 0) r.tailPositions[slot] = r.positions[i];
             }
             if (numBlocks >= 1) {
                 const float v0 = (0 < preSlots) ? preTail[0] : raw[0 - preSlots];
@@ -2082,7 +2086,7 @@ void Sm70QsaPrepCompress256(
                     if (tid < halfRot) {
                         const float angle = QsaRopeAngle(float(int(prePos0)), tid, g.rotary, g.theta, freqs);
                         float si, co;
-                        __sincosf(angle, &si, &co);
+                        rotate(angle, &si, &co);
                         const float a = values[tid], b = values[tid + halfRot];
                         dst[tid] = a * co - b * si;
                         dst[tid + halfRot] = a * si + b * co;
@@ -2112,7 +2116,7 @@ void Sm70QsaPrepCompress256(
                 if (tid < halfRot) {
                     const float angle = QsaRopeAngle(float(int(pos0)), tid, g.rotary, g.theta, freqs);
                     float si, co;
-                    __sincosf(angle, &si, &co);
+                    rotate(angle, &si, &co);
                     const float a = values[tid], b = values[tid + halfRot];
                     dst[tid] = a * co - b * si;
                     dst[tid + halfRot] = a * si + b * co;
@@ -2130,6 +2134,14 @@ void Sm70QsaPrepCompress256(
     if (token >= r.rows) return;
     if (r.valid && token >= *r.valid) return;
     const int row = r.start + token;
+    if constexpr (ForMma) {
+        // The whole prefix fits. Keep logical token order here; the MMA
+        // kernel performs the normal paged address translation.
+        const int width = g.budget + g.ratio - 1;
+        const int length = r.meta[0] + token + 1;
+        for (int i = role * blockDim.x + tid; i < width; i += roles * blockDim.x)
+            denseIndices[uint64_t(row) * width + i] = i < length ? i : -1;
+    }
     const bool isQ = role < g.heads;
     const int h = isQ ? role : role - g.heads;
     const half *src = isQ ? qgate + (uint64_t(row) * g.heads + h) * 512
@@ -2165,7 +2177,7 @@ void Sm70QsaPrepCompress256(
             const float pos = float(int(r.positions[token]));
             const float angle = QsaRopeAngle(pos, tid, g.rotary, g.theta, freqs);
             float si, co;
-            __sincosf(angle, &si, &co);
+            rotate(angle, &si, &co);
             const float a = values[tid], b = values[tid + halfRot];
             dst[tid] = __float2half_rn(a * co - b * si);
             dst[tid + halfRot] = __float2half_rn(a * si + b * co);
@@ -2182,7 +2194,7 @@ void Sm70QsaPrepCompress256(
             const float pos = float(int(r.positions[token]));
             const float angle = QsaRopeAngle(pos, tid, g.rotary, g.theta, freqs);
             float si, co;
-            __sincosf(angle, &si, &co);
+            rotate(angle, &si, &co);
             const float a = values[tid], b = values[tid + halfRot];
             kDst[tid] = __float2half_rn(a * co - b * si);
             kDst[tid + halfRot] = __float2half_rn(a * si + b * co);
@@ -3129,10 +3141,11 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
     if (actType != FLOAT16 && actType != BFLOAT16) return false;
     if (actType == BFLOAT16 && kvType != BFLOAT16) return false;
     if (actType == FLOAT16 && kvType == BFLOAT16) return false;
-    if (!deferredProj) {
-        for (const Data *d : {&queryGate, &key, &value, &indexProjection})
-            if (!onDevice(*d, actType)) return false;
-    }
+    auto projectionsReady = [&] {
+        return onDevice(queryGate, actType) && onDevice(key, actType) &&
+               onDevice(value, actType) && onDevice(indexProjection, actType);
+    };
+    if (!deferredProj && !projectionsReady()) return false;
     for (const Data *d : {&queryNorm, &keyNorm, &indexQueryNorm, &indexKeyNorm})
         if (!onDevice(*d, FLOAT32)) return false;
     int rows = 0, maxRequestRows = 0, capacity = overrideCapacity;
@@ -3167,15 +3180,33 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
     const auto *dItems = static_cast<const Request *>(devicePack);
     std::vector<IndirectRequests> indirectPacks{IndirectRequests{dItems, int(requests.size()), 0, rows}};
 
-    // SM70 2-kernel short-context dense QSA fast path (kvLen + rows <= budget, FP16 KV):
-    // Kernel 1: Sm70QsaPrepCompress256 (Compress + Prepare256Fast, exact indexer state & rollback capture)
-    // Kernel 2: Sm70QsaDenseAttnMerge256 (fused causal dense attention + split merge + sigmoid gate)
-    if (!deferredProj && actType == FLOAT16 && kvType == FLOAT16 && CanFuseShortQsa(requests, budget) &&
+    // Dense eligibility is part of the graph key. Preserve the index cache
+    // and rollback capture even when scoring and selection can be skipped.
+    const bool shortQsa = actType == FLOAT16 && kvType == FLOAT16 &&
         (heads == 4 || heads == 8 || heads == 16) && (keyHeads == 1 || keyHeads == 2) &&
-        (heads % keyHeads) == 0 && headDim == 256 && indexDim == 128 && ratio == 4 &&
-        rotaryDim <= 128 && (rotaryDim & 1) == 0 &&
+        headDim == 256 && indexDim == 128 && ratio == 4 &&
+        rotaryDim <= 128 && (rotaryDim & 1) == 0 && CanFuseShortQsa(requests, budget);
+    const bool wideDense = shortQsa && kvSupportsTC && rows > 32 && projectIndex && projectQkv &&
+        FastllmCudaRuntimeArch() == 120;
+    if (wideDense) {
+        projectIndex();
+        projectQkv();
+    }
+    const bool alignedDense = shortQsa && (!deferredProj || (wideDense && projectionsReady())) &&
         ((uintptr_t(queryGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) |
-          uintptr_t(query.cudaData)) & 15u) == 0u) {
+          uintptr_t(query.cudaData)) & 15u) == 0u;
+    auto prepareDense = [&](auto forMma) {
+        constexpr bool mma = decltype(forMma)::value;
+        int32_t *denseIndices = mma ? static_cast<int32_t *>(indices.cudaData) : nullptr;
+        const dim3 prep(2 + (heads + keyHeads) * maxRequestRows, requests.size());
+        Sm70QsaPrepCompress256<IndirectRequests, mma><<<prep, 128, 0, cudaStreamPerThread>>>(
+            indirectPacks.front(), g, invFreqs,
+            (const half *)queryGate.cudaData, (const half *)key.cudaData,
+            (const half *)value.cudaData, (const half *)indexProjection.cudaData,
+            (const float *)queryNorm.cudaData, (const float *)keyNorm.cudaData,
+            (const float *)indexKeyNorm.cudaData, (half *)query.cudaData, denseIndices);
+    };
+    if (alignedDense && !wideDense) {
         const int numCounters = rows * heads;
         int *rowCounters = FastllmCudaSplitKGraphCounters::Scope::Take(numCounters);
         Data fallbackCounters;
@@ -3194,14 +3225,8 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
             Data sm70Scratch(FLOAT32, {rows, sm70Splits, heads, headDim + 2});
             sm70Scratch.ToDevice(CUDA, std::vector<int>{device}, false);
             sm70Scratch.Allocate(false);
-            const IndirectRequests pack{dItems, int(requests.size()), 0, rows};
-            const dim3 prep(2 + (heads + keyHeads) * maxRequestRows, requests.size());
-            Sm70QsaPrepCompress256<<<prep, 128, 0, cudaStreamPerThread>>>(
-                pack, g, invFreqs,
-                (const half *)queryGate.cudaData, (const half *)key.cudaData,
-                (const half *)value.cudaData, (const half *)indexProjection.cudaData,
-                (const float *)queryNorm.cudaData, (const float *)keyNorm.cudaData,
-                (const float *)indexKeyNorm.cudaData, (half *)query.cudaData);
+            prepareDense(std::false_type{});
+            const auto &pack = indirectPacks.front();
             if (heads == 4) {
                 Sm70QsaDenseAttnMerge256<IndirectRequests, 10><<<dim3(10, 4, rows), 256, 0, cudaStreamPerThread>>>(
                     pack, g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
@@ -3217,10 +3242,14 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
         }
     }
 
-    PrepareQsaRequests(indirectPacks, requests, g, invFreqs, queryGate, key, value, indexProjection,
-            queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
-            pagedBatchMeta, capacity, maxRequestRows, FastllmCudaRuntimeArch() == 75,
-            projectIndex, projectQkv);
+    if (wideDense && alignedDense) {
+        prepareDense(std::true_type{});
+    } else {
+        PrepareQsaRequests(indirectPacks, requests, g, invFreqs, queryGate, key, value, indexProjection,
+                queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
+                pagedBatchMeta, capacity, maxRequestRows, FastllmCudaRuntimeArch() == 75,
+                wideDense ? nullptr : projectIndex, wideDense ? nullptr : projectQkv);
+    }
 
     const bool allowTC = kvSupportsTC && (reinterpret_cast<uintptr_t>(queryGate.cudaData) % 16 == 0);
     const int splits = QsaScratchSplits(width, heads / keyHeads, kvType, allowTC);

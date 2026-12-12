@@ -64,9 +64,18 @@ void AttentionTC(Batch batch, Geometry g, const T * __restrict__ query,
     __shared__ int validMask[Chunk];
     bool valid = false;
 
+    // The selector emits the chosen full blocks followed by the partial
+    // block. No more than length indices can be live, even in a wide graph.
+    if (!validRow || chunk * Chunk >= length) {
+        if (tid < activeHeads) {
+            const int gh = kvh * groups + firstHead + tid;
+            partialML[(uint64_t(row) * g.heads + gh) * splits + chunk] = make_float2(-FLT_MAX, 0.0f);
+        }
+        return;
+    }
     if (tid < Chunk) {
         const int idxPos = chunk * Chunk + tid;
-        const int id = (validRow && idxPos < width) ? indices[uint64_t(row) * width + idxPos] : -1;
+        const int id = idxPos < width ? indices[uint64_t(row) * width + idxPos] : -1;
         if (id >= 0 && id < length) {
             validMask[tid] = 1;
             if constexpr (Packed == 2) {
