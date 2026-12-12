@@ -6305,6 +6305,8 @@ FastllmQwen4SharedDownDirectKernel(
 #endif
 }
 
+// Preserve the conversion used by the corresponding unfused GEMM.
+template<bool Truncate = false>
 __global__ void FastllmQwen4SharedF32ToF16GateKernel(
         const float * __restrict__ input,
         half * __restrict__ outHalf,
@@ -6313,11 +6315,12 @@ __global__ void FastllmQwen4SharedF32ToF16GateKernel(
         int M) {
     const int r = blockIdx.y;
     const int tid = threadIdx.x;
+    auto convert = [](float x) { return Truncate ? __float2half_rz(x) : __float2half_rn(x); };
     float acc = 0.f;
     for (int k = tid * 4; k < M; k += blockDim.x * 4) {
         const float4 v = __ldg(reinterpret_cast<const float4 *>(input + size_t(r) * M + k));
-        const half2 h0 = __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
-        const half2 h1 = __halves2half2(__float2half_rn(v.z), __float2half_rn(v.w));
+        const half2 h0 = __halves2half2(convert(v.x), convert(v.y));
+        const half2 h1 = __halves2half2(convert(v.z), convert(v.w));
         *reinterpret_cast<uint2 *>(outHalf + size_t(r) * M + k) =
             make_uint2(*reinterpret_cast<const uint32_t *>(&h0),
                        *reinterpret_cast<const uint32_t *>(&h1));
@@ -6672,11 +6675,17 @@ bool FastllmCudaQwen4SharedExpert(
         const int nRows = static_cast<int>(rows);
         const int totalIn = nRows * inputWidth;
         // output is [rows, inputWidth] FP32 (4B/elem); use it temporarily for FP16 input (2B/elem) before down GEMM.
-        FastllmCudaFloat2HalfKernel<<<(totalIn + 255) / 256, 256, 0, cudaStreamPerThread>>>(
-            (float *)input.cudaData, (half *)output.cudaData, totalIn);
-        if (!FastllmCudaFp32HalfMatMulFloat32(
-                input.cudaData, gateWeight.cudaData, gate.cudaData, nRows, inputWidth, 1)) {
-            return false;
+        if (sharedArch == 120 && inputWidth == 2048 && intermediate == 512 && rows <= 256) {
+            FastllmQwen4SharedF32ToF16GateKernel<true><<<dim3(1, nRows), 256, 0, cudaStreamPerThread>>>(
+                (const float *)input.cudaData, (half *)output.cudaData,
+                (const half *)gateWeight.cudaData, (float *)gate.cudaData, inputWidth);
+        } else {
+            FastllmCudaFloat2HalfKernel<<<(totalIn + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                (float *)input.cudaData, (half *)output.cudaData, totalIn);
+            if (!FastllmCudaFp32HalfMatMulFloat32(
+                    input.cudaData, gateWeight.cudaData, gate.cudaData, nRows, inputWidth, 1)) {
+                return false;
+            }
         }
         auto handle = getFastllmCublasHandle();
         const half alphaH = __float2half_rn(1.0f), betaH = __float2half_rn(0.0f);

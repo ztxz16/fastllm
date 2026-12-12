@@ -7,9 +7,12 @@
 
 namespace fastllm {
 namespace {
+
+// The packed tile stores the expert id in 8 bits and its route offset in 12.
+constexpr int kS884MaxCompactRoutes = 1 << 12;
 template<bool WriteTokenIdx>
 __device__ __forceinline__ void Sort256Routes(const int *ids, int *offsets,
-                                              int *positions, int *order, int routes, int top) {
+                                              int *positions, int *order, int routes, int top, int *tiles = nullptr) {
     __shared__ int sCount[256];
     __shared__ int sOff[256];
     __shared__ int warpTotals[8];
@@ -17,6 +20,13 @@ __device__ __forceinline__ void Sort256Routes(const int *ids, int *offsets,
     sCount[tid] = 0;
     __syncthreads();
 
+    // The first route per thread stays in registers. Only block zero sorts;
+    // extra ranks are bounded by the 4096-route launch limit.
+    extern __shared__ unsigned short extraRanks[];
+    for (int i = 256 + tid; i < routes; i += 256) {
+        const int e = ids[i];
+        if ((unsigned)e < 256u) extraRanks[i - 256] = atomicAdd(&sCount[e], 1);
+    }
     int myExp = -1;
     int myRank = 0;
     if (tid < routes) {
@@ -30,7 +40,11 @@ __device__ __forceinline__ void Sort256Routes(const int *ids, int *offsets,
     const int cnt = sCount[tid];
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    int sum = cnt;
+    // Under the 4096-route bound, both exclusive prefixes fit in one int.
+    // Reuse the route scan to compact 16-token expert tiles in weight order.
+    const int blocks = tiles ? (cnt + 15) / 16 : 0;
+    const int both = cnt | (blocks << 16);
+    int sum = both;
 #pragma unroll
     for (int d = 1; d < 32; d <<= 1) {
         const int v = __shfl_up_sync(0xffffffffu, sum, d);
@@ -48,12 +62,28 @@ __device__ __forceinline__ void Sort256Routes(const int *ids, int *offsets,
         warpTotals[lane] = wt;
     }
     __syncthreads();
-    const int base = (warp > 0 ? warpTotals[warp - 1] : 0) + sum - cnt;
+    const int prefix = (warp > 0 ? warpTotals[warp - 1] : 0) + sum - both;
+    const int base = prefix & 65535;
+    if (tiles) {
+        if (tid == 255) tiles[0] = (prefix >> 16) + blocks;
+        for (int b = 0; b < blocks; ++b) {
+            const int start = base + b * 16;
+            tiles[1 + (prefix >> 16) + b] = tid | (start << 8) | (min(cnt - b * 16, 16) << 20);
+        }
+    }
     sOff[tid] = base;
     offsets[tid] = base;
     if (tid == 255) offsets[256] = base + cnt;
     __syncthreads();
 
+    for (int i = 256 + tid; i < routes; i += 256) {
+        const int e = ids[i];
+        if ((unsigned)e < 256u) {
+            const int pos = sOff[e] + extraRanks[i - 256];
+            positions[i] = pos;
+            order[pos] = WriteTokenIdx ? (i / top) : i;
+        }
+    }
     if (tid < routes && (unsigned)myExp < 256u) {
         const int pos = sOff[myExp] + myRank;
         positions[tid] = pos;
@@ -71,9 +101,9 @@ void FusedRouteSort256Kernel(const int *ids, int *offsets, int *positions, int *
 // can be prepared independently before its graph node.
 __global__ __launch_bounds__(256)
 void SortRoutesAndConvertInput(const int *ids, int *offsets, int *positions, int *order, int routes, int top,
-                               const float4 * __restrict__ src, uint2 * __restrict__ dst, int vecCount) {
+                               const float4 * __restrict__ src, uint2 * __restrict__ dst, int vecCount, int *tiles) {
     if (blockIdx.x == 0) {
-        Sort256Routes<true>(ids, offsets, positions, order, routes, top);
+        Sort256Routes<true>(ids, offsets, positions, order, routes, top, tiles);
         return;
     }
     const int i = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
@@ -355,7 +385,7 @@ void Sm70GateUpSwigluE4M3IndexedKernel(
 #endif
 }
 
-template <bool Gate>
+template <bool Gate, int MaxRows, bool Compact = false>
 __global__ __launch_bounds__(Gate ? 256 : 128)
 void Sm70GroupedE4M3Kernel(
         const half * __restrict__ input, half * __restrict__ output,
@@ -363,10 +393,21 @@ void Sm70GroupedE4M3Kernel(
         const int * __restrict__ offsets, const int * __restrict__ inputIdxs) {
 #if __CUDA_ARCH__ >= 700
     constexpr int kSplitWarps = 4;
-    const int expert = blockIdx.z;
-    const int start = offsets[expert];
-    const int end = offsets[expert + 1];
-    if (start >= end) return;
+    // A non-native device image always implements one eight-row tile.
+    constexpr int RowsPerBlock = __CUDA_ARCH__ == 1200 ? MaxRows : 8;
+    int expert, start, end;
+    if constexpr (Compact) {
+        if (blockIdx.z >= offsets[0]) return;
+        const int work = offsets[1 + blockIdx.z];
+        expert = work & 255;
+        start = (work >> 8) & (kS884MaxCompactRoutes - 1);
+        end = start + (work >> 20);
+    } else {
+        expert = blockIdx.z;
+        start = offsets[expert] + int(blockIdx.y) * RowsPerBlock;
+        end = offsets[expert + 1];
+        if (start >= end) return;
+    }
 
     const int outCols = Gate ? (n / 2) : n;
     const int pairGroups = k / 32;
@@ -380,26 +421,56 @@ void Sm70GroupedE4M3Kernel(
     const int warp = threadIdx.x >> 5;
     const int side = Gate ? (warp >> 2) : 0;
     const int split = warp & 3;
-    const int owner = (lane & 3) + ((lane & 16) >> 2);
-    const int col = (lane & 12) * 2 + owner;
     const int tile = blockIdx.x + side * (outCols / 32);
     const half2 gPow8 = __float2half2_rn(__ldg(globalPerTile + tile) * 256.0f);
+#if __CUDA_ARCH__ == 1200
+    // Quad lanes write pairs of rows. Four floats of padding shift each
+    // pair by eight banks so that a warp fills all 32 banks in one pass.
+    __shared__ float partial[Gate ? 2 : 1][kSplitWarps][RowsPerBlock][36];
+#else
+    const int owner = (lane & 3) + ((lane & 16) >> 2);
+    const int col = (lane & 12) * 2 + owner;
     const half2 kPow14 = __float2half2_rn(16384.0f);
 
     const uint4 * __restrict__ wBase = words128 + size_t(tile) * pairGroups * 32 + col;
     const uint16_t * __restrict__ sBase = scales16 + size_t(tile) * pairGroups * 32 + col;
 
-    __shared__ float partial[Gate ? 2 : 1][kSplitWarps][8][32];
+    __shared__ float partial[Gate ? 2 : 1][kSplitWarps][RowsPerBlock][32];
+#endif
 
-    for (int base = start; base < end; base += 8) {
-        const int cnt = (end - base < 8) ? (end - base) : 8;
+    for (int base = start; base < end; base += gridDim.y * RowsPerBlock) {
+        const int cnt = min(end - base, RowsPerBlock);
 #if __CUDA_ARCH__ == 1200
-        int token=lane>>2;
-        const half *x=token<cnt ? input+size_t(inputIdxs?inputIdxs[base+token]:base+token)*k : nullptr;
-        float acc[8]={};
-        q4sm120::expert<0,0,4>(acc,basePtr,tile,x,split,k,n);
+        const int token = lane >> 2;
+        const half *x = token < cnt ? input + size_t(inputIdxs ? inputIdxs[base + token] : base + token) * k : nullptr;
+        float acc[8] = {};
+        if (RowsPerBlock == 16 && cnt > 8) {
+            // Two independent M8 fragments share each packed K32 load.
+            const int next = base + 8 + token;
+            const half *y = next < end ? input + size_t(inputIdxs ? inputIdxs[next] : next) * k : nullptr;
+            const auto *w = words128 + size_t(tile) * k + lane;
+            const auto *sc = reinterpret_cast<const unsigned *>(scales16) +
+                size_t(tile) * (k / 2) + (lane >> 1);
+            float second[8] = {};
+#pragma unroll 2
+            for (int pg = split; pg < pairGroups; pg += kSplitWarps) {
+                const uint4 v = __ldg(w + pg * 32);
+                const unsigned sf = __ldg(sc + pg * 16);
+                const int off = 4 * pg + (lane & 3);
+                const uint4 lo = __ldg(reinterpret_cast<const uint4 *>(x) + off);
+                const uint4 hi = y ? __ldg(reinterpret_cast<const uint4 *>(y) + off) : make_uint4(0, 0, 0, 0);
+                q4sm120::block(acc, v, sf, gPow8, lo);
+                q4sm120::block(second, v, sf, gPow8, hi);
+            }
 #pragma unroll
-        for(int j=0;j<8;j++)partial[side][split][(lane&3)*2+(j&1)][token+8*(j>>1)]=acc[j];
+            for (int j = 0; j < 8; ++j)
+                partial[side][split][8 + (lane & 3) * 2 + (j & 1)][token + 8 * (j >> 1)] = second[j];
+        } else {
+            q4sm120::expert<0, 0, kSplitWarps>(acc, basePtr, tile, x, split, k, n);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            partial[side][split][(lane & 3) * 2 + (j & 1)][token + 8 * (j >> 1)] = acc[j];
 #else
         const half * __restrict__ xRow =
             (owner < cnt) ? (input + size_t(inputIdxs ? inputIdxs[base + owner] : (base + owner)) * k) : nullptr;
@@ -445,6 +516,7 @@ void Sm70GroupedE4M3Kernel(
             }
             output[size_t(base + r) * outCols + blockIdx.x * 32 + c] = __float2half_rn(gate);
         }
+        if constexpr (Compact && RowsPerBlock == 16) break;
         __syncthreads();
     }
 #endif
@@ -486,7 +558,9 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
     const bool indexedGate = !indexed && input.dataType == FLOAT16 &&
         (routes > 256 || (experts == 256 && top == 8 && rows >= 8 && hidden == 2048 && inter == 128));
     const bool indexedFloatGate = !indexed && input.dataType == FLOAT32 && experts == 256 &&
-        routes <= 256 &&
+        (routes <= 256 || (routes <= kS884MaxCompactRoutes && table->weightType == NVFP4_BLOCK_16_S884_E4M3 &&
+                           FastllmCudaRuntimeArch() == 120)) &&
+        rows <= INT_MAX / (hidden >> 2) &&
         (reinterpret_cast<uintptr_t>(input.cudaData) & 15) == 0;
     prepare(activation, FLOAT16, {routes, (indexed || indexedGate) ? inter : std::max(hidden, inter)});
     prepare(projected, FLOAT16, {routes, indexed ? hidden : std::max(2 * inter, hidden)});
@@ -521,7 +595,10 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
         // Offsets, both route permutations, and two device pointer descriptors
         // per expert. The two projections reuse the same descriptor workspace.
         const size_t descriptorOffset = (size_t(experts + 1) + 2 * size_t(routes) + 3) / 4 * 4;
-        const size_t words = descriptorOffset + awq_sm70::ResidentNvfp4WorkspaceBytes(experts) / sizeof(int);
+        const bool compact = indexedFloatGate && isE4M3 && routes > 256;
+        const int maxTiles = compact ? experts + (routes - 1) / 16 : 0;
+        const size_t words = descriptorOffset + (compact ? size_t(maxTiles + 1) :
+            awq_sm70::ResidentNvfp4WorkspaceBytes(experts) / sizeof(int));
         if (words > INT_MAX) throw std::overflow_error("SM70 NVFP4 route metadata is too large");
         prepare(metadata, INT32, {int(words)});
         auto *offsets = static_cast<int *>(metadata.cudaData);
@@ -530,9 +607,10 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
         void *descriptors = offsets + descriptorOffset;
         if (indexedFloatGate) {
             const int vecCount = rows * (hidden >> 2);
-            SortRoutesAndConvertInput<<<1 + (vecCount + 255) / 256, 256, 0, stream>>>(
+            SortRoutesAndConvertInput<<<1 + (unsigned(vecCount) + 255) / 256, 256,
+                std::max(0, routes - 256) * sizeof(unsigned short), stream>>>(
                 ids, offsets, positions, order, routes, top,
-                static_cast<const float4 *>(input.cudaData), reinterpret_cast<uint2 *>(a), vecCount);
+                static_cast<const float4 *>(input.cudaData), reinterpret_cast<uint2 *>(a), vecCount, compact ? static_cast<int *>(descriptors) : nullptr);
         } else if (experts == 256 && routes <= 256) {
             if (indexedGate) {
                 FusedRouteSort256Kernel<true><<<1, 256, 0, stream>>>(ids, offsets, positions, order, routes, top);
@@ -565,15 +643,27 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
             else gather(static_cast<const __nv_bfloat16 *>(input.cudaData));
         }
         if (isE4M3) {
-            const dim3 gateGrid(inter / 32, 1, experts), downGrid(hidden / 32, 1, experts);
-            // If gateInput aliases 'a' (when gather wrote to 'a' or indexedFloatGate converted into 'a'),
-            // write gate+swiglu output to 'p' first, then run down from 'p' into 'a' or use non-aliasing buffer!
-            half *actDst = (gateInput == a) ? p : a;
-            half *downDst = (actDst == p) ? a : p;
-            Sm70GroupedE4M3Kernel<true><<<gateGrid, 256, 0, stream>>>(
-                gateInput, actDst, hidden, 2 * inter, table->gateWeights, offsets, gateIdxs);
-            Sm70GroupedE4M3Kernel<false><<<downGrid, 128, 0, stream>>>(
-                actDst, downDst, inter, hidden, table->downWeights, offsets, nullptr);
+            // Compact tiles already encode their row range. Otherwise stripe
+            // long lists over CTAs without changing the reduction along K.
+            const bool stripe = !compact && FastllmCudaRuntimeArch() == 120;
+            const bool paired = stripe && routes > 256;
+            const int groups = stripe ? std::min(8, 1 + (rows - 1) / (paired ? 128 : 64)) : 1;
+            const int tiles = compact ? maxTiles : experts;
+            const int *work = compact ? static_cast<const int *>(descriptors) : offsets;
+            // Reuse the input buffer only after the gate has consumed it.
+            half *actDst = gateInput == a ? p : a;
+            half *downDst = actDst == p ? a : p;
+            auto launch = [&](auto tile, auto compactTag) {
+                constexpr int width = decltype(tile)::value;
+                constexpr bool packed = decltype(compactTag)::value;
+                Sm70GroupedE4M3Kernel<true, width, packed><<<dim3(inter / 32, groups, tiles), 256, 0, stream>>>(
+                    gateInput, actDst, hidden, 2 * inter, table->gateWeights, work, gateIdxs);
+                Sm70GroupedE4M3Kernel<false, width, packed><<<dim3(hidden / 32, groups, tiles), 128, 0, stream>>>(
+                    actDst, downDst, inter, hidden, table->downWeights, work, nullptr);
+            };
+            if (compact) launch(std::integral_constant<int, 16>{}, std::true_type{});
+            else if (paired) launch(std::integral_constant<int, 16>{}, std::false_type{});
+            else launch(std::integral_constant<int, 8>{}, std::false_type{});
             p = downDst;
         } else {
             const bool gateOk = table->gateOperands
