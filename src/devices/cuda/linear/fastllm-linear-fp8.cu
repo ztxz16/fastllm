@@ -6269,6 +6269,8 @@ bool FastllmCudaNvfp4Scope::IsBatched() {
     return nvfp4Scope && nvfp4Scope->batched;
 }
 
+#include "fastllm-nvfp4-wide-sm120.cuh"
+
 bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weight, bias, k);
 
@@ -6282,7 +6284,8 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (!cudaBiasData && weight.dataType == fastllm::NVFP4_BLOCK_16 && !weight.IsRepacked &&
         weight.blockK == 1 && weight.blockM == 16 &&
-        nvfp4_wide_sm75::TryProject(cudaInput, weight.cudaData, cudaOutput, n, m, k)) {
+        (nvfp4_wide_sm75::TryProject(cudaInput, weight.cudaData, cudaOutput, n, m, k) ||
+         nvfp4_wide_sm120::TryProject(cudaInput, weight.cudaData, cudaOutput, n, m, k))) {
         FastllmCudaFinishInput(input, cudaInput);
         FastllmCudaFinishOutput(output, cudaOutput);
         return true;

@@ -20237,9 +20237,11 @@ __global__ void FastllmDFlashPrepareQkvBf16Kernel(
         const float *__restrict__ kNormWeight, const float *__restrict__ positionIds,
         const float *__restrict__ ropeInvFreq, half *__restrict__ query,
         half *__restrict__ key, half *__restrict__ value, int tokens, int projectionStride,
-        int queryHeads, int kvHeads, float eps, const FastllmDFlashKvView *__restrict__ kvCacheView) {
+        int queryHeads, int kvHeads, float eps, const FastllmDFlashKvView *__restrict__ kvCacheView, int requestWidth) {
     constexpr int headDim = 128, halfDim = headDim / 2;
     const int token = blockIdx.x;
+    const int localToken = kvCacheView ? token % requestWidth : token;
+    if (kvCacheView) kvCacheView += token / requestWidth;
     const int firstHead = blockIdx.y * (blockDim.x / 32);
     const int head = firstHead + threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
@@ -20258,7 +20260,7 @@ __global__ void FastllmDFlashPrepareQkvBf16Kernel(
         const int vh = head - queryHeads - kvHeads;
         half *out = kvCacheView
             ? (static_cast<half *>(kvCacheView[0].value) + size_t(vh) * kvCacheView[0].valueStride +
-               size_t(kvCacheView[0].tokens + token) * headDim)
+               size_t(kvCacheView[0].tokens + localToken) * headDim)
             : (value + (size_t(vh) * tokens + token) * headDim);
         half2 *out2 = reinterpret_cast<half2 *>(out);
         if constexpr (std::is_same_v<InT, half>) {
@@ -20311,7 +20313,7 @@ __global__ void FastllmDFlashPrepareQkvBf16Kernel(
     } else if (kvCacheView) {
         const int kh = head - queryHeads;
         out = static_cast<half *>(kvCacheView[0].key) + size_t(kh) * kvCacheView[0].keyStride +
-              size_t(kvCacheView[0].tokens + token) * headDim;
+              size_t(kvCacheView[0].tokens + localToken) * headDim;
     } else {
         out = key + (size_t(head - queryHeads) * tokens + token) * headDim;
     }
@@ -20342,7 +20344,9 @@ bool FastllmCudaDFlashPrepareQKVFused(
         fastllm::Data &key,
         fastllm::Data &value,
         int tokens, int queryHeads, int kvHeads, int headDim, float eps,
-        const FastllmDFlashKvView *kvCacheView) {
+        const FastllmDFlashKvView *kvCacheView, int requestWidth) {
+    if (requestWidth == 0) requestWidth = tokens;
+    if (kvCacheView && (requestWidth <= 0 || tokens % requestWidth)) return false;
     if (tokens <= 0 || queryHeads <= 0 || kvHeads <= 0 || headDim != 128 ||
         (qkv.dataType != fastllm::DataType::BFLOAT16 &&
          qkv.dataType != fastllm::DataType::FLOAT16) ||
@@ -20398,7 +20402,7 @@ bool FastllmCudaDFlashPrepareQKVFused(
                 (half *)query.cudaData, (half *)key.cudaData,
                 (half *)value.cudaData,
                 tokens, qkv.dims[2], queryHeads, kvHeads,
-                eps, kvCacheView);
+                eps, kvCacheView, requestWidth);
     } else {
         FastllmDFlashPrepareQkvBf16Kernel<__nv_bfloat16><<<
             dim3(tokens, (heads + headsPerBlock - 1) / headsPerBlock), 32 * headsPerBlock, 0, cudaStreamPerThread>>>(
@@ -20410,7 +20414,7 @@ bool FastllmCudaDFlashPrepareQKVFused(
                 (half *)query.cudaData, (half *)key.cudaData,
                 (half *)value.cudaData,
                 tokens, qkv.dims[2], queryHeads, kvHeads,
-                eps, kvCacheView);
+                eps, kvCacheView, requestWidth);
     }
     cudaError_t state = cudaPeekAtLastError();
     if (state != cudaSuccess) {
@@ -21068,7 +21072,7 @@ bool FastllmCudaDFlashTopK(
 
     int *candidateIds = (int*)packedCandidates.cudaData;
     float *candidateScores = (float*)(candidateIds + (size_t)rows * topk);
-    if (FastllmCudaRuntimeArch() == 70 && logits.dataType == fastllm::DataType::FLOAT16 &&
+    if ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && logits.dataType == fastllm::DataType::FLOAT16 &&
         fastllm::qwen4::TrySm70DFlashTopK1(logits.cudaData, candidateIds, candidateScores,
                                           rows, channels, topk, globalIdOffset, device)) {
         return true;

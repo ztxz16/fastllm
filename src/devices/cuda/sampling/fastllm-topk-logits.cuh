@@ -769,7 +769,7 @@ bool Run(const Operation &c) {
         Candidate *out = c.output ? c.output + size_t(begin) * Capacity : nullptr;
         auto *sharded = c.sharded ? c.sharded + begin : nullptr;
         if constexpr (Items == 16) {
-            int *sm70Counters = (!sharded && FastllmCudaRuntimeArch() == 70 &&
+            int *sm70Counters = (!sharded && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) &&
                                  (vocabBlocks == 8 || vocabBlocks == 16) &&
                                  c.vocab < (1 << 18) && out != nullptr)
                                     ? GetSm70TopKRowCounters() : nullptr;

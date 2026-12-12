@@ -33088,7 +33088,7 @@ namespace fastllm {
         // Volta serves the original dense vocabulary head and FP16 backbone.
         // Both can replay with the GEMM scratch recorded during graph warmup.
         const Data &head = DFlashLmHead();
-        const bool voltaDenseHead = useComputeGraphs && FastllmCudaRuntimeArch() == 70 &&
+        const bool voltaDenseHead = useComputeGraphs && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) &&
             !head.multiDeviceData && head.dataDevice == DataDevice::CUDA && head.cudaData &&
             head.dataDeviceIds == std::vector<int>{device} &&
             (head.dataType == DataType::FLOAT16 || head.dataType == DataType::BFLOAT16);
@@ -34597,7 +34597,8 @@ namespace fastllm {
         }
         const std::string draftQuantMode = Qwen35DraftQuantMode();
         const bool sm70DraftPackEligible = graph && !books->preparedLinears &&
-            !GetLowMemMode() && FastllmCudaRuntimeArch() == 70 &&
+            !GetLowMemMode() &&
+            (FastllmCudaRuntimeArch() == 70 || (devices.size() == 1 && FastllmCudaRuntimeArch() == 120)) &&
             ((devices.size() == 1 && totalTokens <= 32) ||
              (graphTp && devices.size() >= 2 && totalTokens <= 8));
         // Only the historical TP4 path (devices.size() > 2 && quantMode == "nvfp4") may
@@ -34796,7 +34797,7 @@ namespace fastllm {
                     item.first->Allocate(false);
                 }
                 const FastllmDFlashKvView *fusedKvView =
-                    (graph && batch == 1 && FastllmCudaRuntimeArch() == 70)
+                    (graph && ((batch == 1 && FastllmCudaRuntimeArch() == 70) || FastllmCudaRuntimeArch() == 120))
                         ? (reinterpret_cast<const FastllmDFlashKvView *>(graph->kvViews.cudaData) +
                            size_t(layerIndex) * batch)
                         : nullptr;
@@ -34806,7 +34807,7 @@ namespace fastllm {
                     weight[prefix + "self_attn.k_norm.weight"],
                     ropePositions, dflashRopeInvFreq,
                     query, key, value, totalTokens, dflashHeads,
-                    dflashKvHeads, dflashHeadDim, dflashRmsNormEps, fusedKvView);
+                    dflashKvHeads, dflashHeadDim, dflashRmsNormEps, fusedKvView, blockSize);
                 if (!fusedQkvPrepared) {
                     for (Data *output : {&query, &key, &value}) {
                         output->FreeSpace();
@@ -34876,7 +34877,7 @@ namespace fastllm {
                     ? DataType::FLOAT16 : DataType::BFLOAT16;
                 attentionHeads.UpdateUnitSize();
                 ::fastllm::Qwen3CudaPrepareLocalOutput(attentionScratch, device);
-                const bool skipWriteKv = fusedQkvPrepared && graph && batch == 1 && FastllmCudaRuntimeArch() == 70 &&
+                const bool skipWriteKv = fusedQkvPrepared && graph && ((batch == 1 && FastllmCudaRuntimeArch() == 70) || FastllmCudaRuntimeArch() == 120) &&
                     mergedQkvIt != weight.weight.end();
                 FastllmCudaDFlashGraphAttention(query, key, value, views + size_t(layerIndex)*batch,
                     attentionScratch, attentionHeads, runtimeBlockSize, dflashSlidingWindow,
@@ -35318,7 +35319,12 @@ namespace fastllm {
                                       dflashTpPeerHeadActive, candidateTopK, projectSelector);
         } else if (draftDevices.size() == 1) {
             Data fullLogits;
-            if (!(!useShortlist && books && books->Project(slotHidden, DFlashLmHead(), fullLogits, true))) {
+            // Reuse an already prepared NVFP4 proposal head on a single Blackwell GPU.
+            // The exact FP16 projection remains available when draft quantization is off.
+            const bool hasDraftHead = FastllmCudaRuntimeArch() == 120 && !dflashNvfp4DraftLmHead.dims.empty() &&
+                dflashNvfp4DraftLmHead.cudaData && draftQuantMode != "off";
+            if (hasDraftHead || useShortlist || !books ||
+                !books->Project(slotHidden, DFlashLmHead(), fullLogits, true)) {
                 RunDFlashLmHead(device, slotHidden, DFlashLmHead(), *GetEmptyData(), fullLogits, useShortlist);
             }
             fullLogits.Reshape(

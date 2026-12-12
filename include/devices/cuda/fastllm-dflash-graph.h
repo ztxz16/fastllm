@@ -52,7 +52,7 @@ bool FastllmCudaDFlashPrepareQKVFused(
         fastllm::Data &key,
         fastllm::Data &value,
         int tokens, int queryHeads, int kvHeads, int headDim, float eps,
-        const FastllmDFlashKvView *kvCacheView);
+        const FastllmDFlashKvView *kvCacheView, int requestWidth = 0);
 
 bool FastllmCudaDFlashGraphAttentionSupported(int heads, int kvHeads, int rows, int window);
 void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data &k,

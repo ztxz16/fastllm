@@ -1,3 +1,4 @@
+#include "devices/cuda/qwen4-sm120-mma.cuh"
 #include <math_constants.h>
 
 // Fixed graph topology over FlashInfer's DFlash prefill math. Only the active
@@ -33,7 +34,7 @@ __device__ __forceinline__ uint16_t DFlashFloatToBf16BitsRne(float f) {
 
 __device__ __forceinline__ void DFlashMma884(
         float acc[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
     asm volatile(
         "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
@@ -54,15 +55,27 @@ void Sm70DFlashMmaAttn128(
         float * __restrict__ partials,
         int * __restrict__ counters,
         __nv_bfloat16 * __restrict__ out,
-        int heads, int kvHeads, int rows, int active, int window, float scale) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+        int heads, int kvHeads, int rows, int active, int window, float scale, bool asHalf) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+    auto encode = [=](float x) {
+        const half y = __float2half_rn(x);
+        return asHalf ? __half_as_ushort(y) : DFlashFloatToBf16BitsRne(__half2float(y));
+    };
     constexpr float kLog2E = 1.4426950408889634f;
     const int head = blockIdx.x;
     const int split = blockIdx.y;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+#if __CUDA_ARCH__ == 1200
+    const int qp = lane & 3;
+    const int rLane = lane >> 2;
+#else
     const int qp = (lane >> 2) & 3;
     const int rLane = (lane & 3) | ((lane & 16) >> 2);
-    const auto view = cache[0];
+#endif
+    const auto view = cache[blockIdx.z];
+    out += size_t(blockIdx.z) * rows * heads * 128;
+    partials += size_t(blockIdx.z) * heads * kSplits * 1040;
+    counters += blockIdx.z * heads;
     const int kvHead = head / (heads / kvHeads);
     const int minFirst = max(0, view.tokens - window + 1);
     const int end = view.tokens + active;
@@ -96,7 +109,7 @@ void Sm70DFlashMmaAttn128(
     if (tileBegin < tileEnd) {
         const half *kH = static_cast<const half *>(view.key) + size_t(kvHead) * view.keyStride;
         const half *vH = static_cast<const half *>(view.value) + size_t(kvHead) * view.valueStride;
-        const half *qRow = q + (size_t(head) * rows + rLane) * 128 + qp * 32;
+        const half *qRow = q + ((size_t(head) * gridDim.z + blockIdx.z) * rows + rLane) * 128 + qp * 32;
         const uint4 q0 = (rLane < rows) ? __ldg(reinterpret_cast<const uint4 *>(qRow + 0))  : make_uint4(0,0,0,0);
         const uint4 q1 = (rLane < rows) ? __ldg(reinterpret_cast<const uint4 *>(qRow + 8))  : make_uint4(0,0,0,0);
         const uint4 q2 = (rLane < rows) ? __ldg(reinterpret_cast<const uint4 *>(qRow + 16)) : make_uint4(0,0,0,0);
@@ -126,16 +139,31 @@ void Sm70DFlashMmaAttn128(
             const uint4 v3 = okV ? __ldg(reinterpret_cast<const uint4 *>(vSrc + 24)) : make_uint4(0,0,0,0);
 
             float sAcc[8] = {};
+#if __CUDA_ARCH__ == 1200
+            fastllm::q4sm120::mma(sAcc,k0.x,0,k0.y,0,q0.x,q0.y);
+            fastllm::q4sm120::mma(sAcc,k0.z,0,k0.w,0,q0.z,q0.w);
+            fastllm::q4sm120::mma(sAcc,k1.x,0,k1.y,0,q1.x,q1.y);
+            fastllm::q4sm120::mma(sAcc,k1.z,0,k1.w,0,q1.z,q1.w);
+            fastllm::q4sm120::mma(sAcc,k2.x,0,k2.y,0,q2.x,q2.y);
+            fastllm::q4sm120::mma(sAcc,k2.z,0,k2.w,0,q2.z,q2.w);
+            fastllm::q4sm120::mma(sAcc,k3.x,0,k3.y,0,q3.x,q3.y);
+            fastllm::q4sm120::mma(sAcc,k3.z,0,k3.w,0,q3.z,q3.w);
+#else
             DFlashMma884(sAcc, q0.x, q0.y, k0.x, k0.y); DFlashMma884(sAcc, q0.z, q0.w, k0.z, k0.w);
             DFlashMma884(sAcc, q1.x, q1.y, k1.x, k1.y); DFlashMma884(sAcc, q1.z, q1.w, k1.z, k1.w);
             DFlashMma884(sAcc, q2.x, q2.y, k2.x, k2.y); DFlashMma884(sAcc, q2.z, q2.w, k2.z, k2.w);
             DFlashMma884(sAcc, q3.x, q3.y, k3.x, k3.y); DFlashMma884(sAcc, q3.z, q3.w, k3.z, k3.w);
+#endif
 
             *reinterpret_cast<uint4 *>(&sm.loop.sV[warp][vTok][vSeg + 0])  = v0;
             *reinterpret_cast<uint4 *>(&sm.loop.sV[warp][vTok][vSeg + 8])  = v1;
             *reinterpret_cast<uint4 *>(&sm.loop.sV[warp][vTok][vSeg + 16]) = v2;
             *reinterpret_cast<uint4 *>(&sm.loop.sV[warp][vTok][vSeg + 24]) = v3;
 
+#if __CUDA_ARCH__ == 1200
+            sm.loop.sScore[warp][2*qp][rLane] = sAcc[0] * scaleLog2;
+            sm.loop.sScore[warp][2*qp+1][rLane] = sAcc[1] * scaleLog2;
+#else
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 sAcc[i] += __shfl_xor_sync(0xffffffffu, sAcc[i], 4);
@@ -149,6 +177,7 @@ void Sm70DFlashMmaAttn128(
                     sm.loop.sScore[warp][rr][cc] = sAcc[i] * scaleLog2;
                 }
             }
+#endif
             __syncwarp();
 
 #pragma unroll
@@ -180,6 +209,23 @@ void Sm70DFlashMmaAttn128(
             }
             __syncwarp();
 
+#if __CUDA_ARCH__ == 1200
+            const unsigned prob = *reinterpret_cast<const unsigned *>(&sm.loop.sP[warp][rLane][2*qp]);
+#pragma unroll
+            for (int nt=0; nt<8; ++nt) {
+                const int c = nt*16 + rLane;
+                const half *v = &sm.loop.sV[warp][qp*2][c];
+                const half2 a = __halves2half2(v[0],v[136]);
+                const half2 b = __halves2half2(v[8],v[144]);
+                float *d = &accO[nt/2][(nt&1)*4];
+#pragma unroll
+                for(int i=0;i<4;i++) d[i] *= sAlpha[warp][2*qp+(i&1)];
+                asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3])
+                    : "r"(*reinterpret_cast<const unsigned *>(&a)), "r"(*reinterpret_cast<const unsigned *>(&b)), "r"(prob));
+            }
+#else
             const uint4 pReg = *reinterpret_cast<const uint4 *>(&sm.loop.sP[warp][rLane][0]);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -197,6 +243,7 @@ void Sm70DFlashMmaAttn128(
                 DFlashMma884(accO[nt], pReg.x, pReg.y, *reinterpret_cast<const uint32_t *>(&vb0), *reinterpret_cast<const uint32_t *>(&vb1));
                 DFlashMma884(accO[nt], pReg.z, pReg.w, *reinterpret_cast<const uint32_t *>(&vb2), *reinterpret_cast<const uint32_t *>(&vb3));
             }
+#endif
             __syncwarp();
         }
         __syncthreads();
@@ -213,8 +260,13 @@ void Sm70DFlashMmaAttn128(
         for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
+#if __CUDA_ARCH__ == 1200
+                const int rr = qp*2 + (i&1);
+                const int cc = nt*32 + (i>>1)*8 + rLane;
+#else
                 const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
                 const int cc = nt * 32 + qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+#endif
                 const float wSc = (sM[warp][rr] == -CUDART_INF_F) ? 0.f : DFlashFastExp2(sM[warp][rr] - mCta[rr]);
                 sm.sOut[warp][rr][cc] = accO[nt][i] * wSc;
             }
@@ -237,10 +289,10 @@ void Sm70DFlashMmaAttn128(
                 }
                 const float inv = den > 0.f ? (1.f / den) : 0.f;
                 uint16_t b[4] = {
-                    DFlashFloatToBf16BitsRne(__half2float(__float2half_rn(sum.x * inv))),
-                    DFlashFloatToBf16BitsRne(__half2float(__float2half_rn(sum.y * inv))),
-                    DFlashFloatToBf16BitsRne(__half2float(__float2half_rn(sum.z * inv))),
-                    DFlashFloatToBf16BitsRne(__half2float(__float2half_rn(sum.w * inv)))
+                    encode(sum.x * inv),
+                    encode(sum.y * inv),
+                    encode(sum.z * inv),
+                    encode(sum.w * inv)
                 };
                 uint2 packed;
                 memcpy(&packed, b, sizeof(packed));
@@ -327,43 +379,16 @@ void Sm70DFlashMmaAttn128(
         }
         const float inv = sm.merge.sInvDen[r];
         uint16_t b[4] = {
-            DFlashFloatToBf16BitsRne(__half2float(__float2half_rn(acc.x * inv))),
-            DFlashFloatToBf16BitsRne(__half2float(__float2half_rn(acc.y * inv))),
-            DFlashFloatToBf16BitsRne(__half2float(__float2half_rn(acc.z * inv))),
-            DFlashFloatToBf16BitsRne(__half2float(__float2half_rn(acc.w * inv)))
+            encode(acc.x * inv),
+            encode(acc.y * inv),
+            encode(acc.z * inv),
+            encode(acc.w * inv)
         };
         uint2 packed;
         memcpy(&packed, b, sizeof(packed));
         *reinterpret_cast<uint2 *>(out + (size_t(r) * heads + head) * 128 + d4) = packed;
     }
 #endif
-}
-
-struct Sm70DFlashMmaScratch {
-    float *partials = nullptr;
-    int *counters = nullptr;
-};
-inline Sm70DFlashMmaScratch *GetSm70DFlashMmaScratch(int dev) {
-    static Sm70DFlashMmaScratch s[8];
-    if (dev < 0 || dev >= 8) return nullptr;
-    if (!s[dev].partials) {
-        cudaStreamCaptureMode prev = cudaStreamCaptureModeRelaxed;
-        bool switched = (cudaThreadExchangeStreamCaptureMode(&prev) == cudaSuccess);
-        float *p = nullptr;
-        int *c = nullptr;
-        if (cudaMalloc(&p, size_t(16) * 5 * 1040 * sizeof(float)) == cudaSuccess &&
-            cudaMalloc(&c, 32 * sizeof(int)) == cudaSuccess &&
-            cudaMemset(c, 0, 32 * sizeof(int)) == cudaSuccess) {
-            s[dev].partials = p;
-            s[dev].counters = c;
-        } else {
-            if (p) cudaFree(p);
-            if (c) cudaFree(c);
-            cudaGetLastError();
-        }
-        if (switched) cudaThreadExchangeStreamCaptureMode(&prev);
-    }
-    return s[dev].partials ? &s[dev] : nullptr;
 }
 
 // Each warp reduces its own subsequence of keys. Read cache views at replay
@@ -557,7 +582,7 @@ bool FastllmCudaDFlashGraphAttentionSupported(int heads, int kvHeads, int rows, 
         kvHeads <= 0 || kvHeads > 65535 || heads <= 0 || heads > INT_MAX / 128 ||
         heads % kvHeads != 0 || window < rows || window > INT_MAX - rows)
         return false;
-    if (FastllmCudaRuntimeArch() == 70) return true;
+    if ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120)) return true;
 #ifdef FASTLLM_ENABLE_FLASHINFER
     return heads / kvHeads <= 64 / rows && int64_t(rows) * heads *
                fastllm_dflash_attention::SplitCount(window - 1 + rows) * 260 <= INT_MAX &&
@@ -581,20 +606,24 @@ void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data
         WriteProposalKv<<<dim3((rows * kvHeads * 16 + 127) / 128, batch), 128, 0, cudaStreamPerThread>>>(
             static_cast<const uint4 *>(k.cudaData), static_cast<const uint4 *>(v.cudaData), cache, rows, kvHeads);
     }
-    if (FastllmCudaRuntimeArch() == 70) {
+    if ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120)) {
         const int gqa = heads / kvHeads;
-        if (batch == 1 && heads == 16 && kvHeads >= 1 && (heads % kvHeads == 0) && rows >= 1 && rows <= 8) {
-            int dev = 0;
-            cudaGetDevice(&dev);
-            if (auto *ms = GetSm70DFlashMmaScratch(dev)) {
-                Sm70DFlashMmaAttn128<8, 5><<<dim3(heads, 5), 256, 0, cudaStreamPerThread>>>(
-                    static_cast<const half *>(q.cudaData), cache,
-                    ms->partials, ms->counters,
-                    static_cast<__nv_bfloat16 *>(output.cudaData),
-                    heads, kvHeads, rows, activeRows, window, scale);
-                if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DFlash SM70 MMA graph attention launch failed");
-                return;
-            }
+        if ((batch == 1 || FastllmCudaRuntimeArch() == 120) && heads == 16 &&
+            kvHeads >= 1 && (heads % kvHeads == 0) && rows >= 1 && rows <= 8) {
+            constexpr int splits = 5, stride = 1040;
+            const int states = heads * splits * stride;
+            scratch.dataType = fastllm::INT8;
+            scratch.Resize({batch, int((states + heads) * sizeof(float))});
+            scratch.Allocate(false);
+            auto *partials = static_cast<float *>(scratch.cudaData);
+            auto *counters = reinterpret_cast<int *>(partials + size_t(batch) * states);
+            cudaMemsetAsync(counters, 0, size_t(batch) * heads * sizeof(int), cudaStreamPerThread);
+            Sm70DFlashMmaAttn128<8, splits><<<dim3(heads, splits, batch), 256, 0, cudaStreamPerThread>>>(
+                static_cast<const half *>(q.cudaData), cache, partials, counters,
+                static_cast<__nv_bfloat16 *>(output.cudaData),
+                heads, kvHeads, rows, activeRows, window, scale, outHalf);
+            if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DFlash SM70 MMA graph attention launch failed");
+            return;
         }
         if (batch == 1 && heads * rows <= 128) {
             SimtGraphAttentionTiled<1, 16><<<dim3(heads, rows, batch), 512, 0, cudaStreamPerThread>>>(
