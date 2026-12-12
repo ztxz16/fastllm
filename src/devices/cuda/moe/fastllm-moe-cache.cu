@@ -464,11 +464,12 @@ struct CooperativeMoe;
 struct MailboxMoe;
 struct Glm5TensorParallel;
 struct ExpertExchange;
+using MoeCacheFamily = std::vector<const fastllm::Data *>;
 struct OffloadGroup {
     // Keys are looked up through the lifetime-managed registry before use.
     // Identity of the shared family also prevents a reused Data address from
     // joining an unrelated model after a member has been released.
-    std::shared_ptr<std::vector<const fastllm::Data *>> family;
+    std::shared_ptr<const MoeCacheFamily> family;
     std::vector<fastllm::Data *> scopeWeights;
     OffloadLayout layout;
     // GGUF layers keep their actual record size in host storage and share
@@ -2521,7 +2522,9 @@ bool FastllmCudaPrepareMoeCacheWithBudgets(
 static bool PrepareMoeCacheImpl(
         const FastllmCudaMoeCacheLayer *layers, int layerCount,
         const std::function<void()> &registerNumaWeights, bool allowStreaming,
-        const std::map<int, uint64_t> &deviceBudgets, bool fullyResident, FastllmCompactHostWeights hostWeights, const std::shared_ptr<ExpertExchange> &exchange) {
+        const std::map<int, uint64_t> &deviceBudgets, bool fullyResident, FastllmCompactHostWeights hostWeights,
+        const std::shared_ptr<ExpertExchange> &exchange,
+        const std::shared_ptr<const MoeCacheFamily> &family = {}) {
     if (!FastllmCudaMoeCacheRequested() && !(allowStreaming && registerNumaWeights)) {
         return false;
     }
@@ -2665,6 +2668,7 @@ static bool PrepareMoeCacheImpl(
             budget.second > DeviceCacheBudgetBytes(budget.first)) return false;
     std::unique_ptr<OffloadGroup> group(new OffloadGroup());
     group->exchange = exchange;
+    group->family = family;
     group->scopeWeights.assign(layers[0].weights, layers[0].weights + layers[0].weightsBatch);
     group->qwen38FlashNext = layers[0].qwen38FlashNext || (exchange != nullptr);
     group->layout = layout;
@@ -2830,9 +2834,17 @@ static bool PrepareMoeCacheImpl(
         for (int layer = 0; layer < layerCount; ++layer)
             group->cpuDecodeReady &= fastllm::CanRunNumasMoeDecodeExperts(
                 layers[layer].weights, layers[layer].weightsBatch);
+#ifndef USE_ROCM
     } else if (exchange) {
+        // Exchange owns canonical payloads, including F16 pairs represented
+        // by the GGUF backend. CPU tasks resolve the current home at replay.
+        const bool hostGGUF = layout.weightType == fastllm::DATA_GGUF_FORMAT && NVFP4CpuSplitEnabled() &&
+            HostExchangeProjectionSupported(*layers[0].weights[2]) &&
+            HostExchangeProjectionSupported(*layers[0].weights[3]);
         group->cpuDecodeReady = (layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3 ||
-                                 layout.standardFp8Graph) && fastllm::HostNVFP4DecodeSupported(fastllm::FLOAT32);
+                                 layout.standardFp8Graph || hostGGUF) &&
+                                fastllm::HostNVFP4DecodeSupported(fastllm::FLOAT32);
+#endif
     }
 #endif
     group->nativeStandardGGUF = (IsFp16ProjectionPair(layout) || group->qwen38FlashNext || (layout.standardFp8Graph &&
@@ -2870,7 +2882,8 @@ namespace fastllm {
 #include "fastllm-moe-exchange-load.cuh"
 static bool TryPrepareMoeExchange(const std::vector<std::vector<Data *>> &tables,
                         const std::vector<std::string> &placements, int device, int topk, MoeExchangeLoad *load,
-                        uint64_t groupBudget = 0, int exclusiveLimit = INT_MAX) {
+                        uint64_t groupBudget = 0, int exclusiveLimit = INT_MAX,
+                        const std::shared_ptr<const MoeCacheFamily> &family = {}) {
     const int limit = ExchangeLimit();
     if (!limit || tables.empty() ||
         tables.size() != placements.size() || device < 0 || topk < 1 || topk > kMaxTopK ||
@@ -2924,7 +2937,7 @@ static bool TryPrepareMoeExchange(const std::vector<std::vector<Data *>> &tables
     std::map<int, uint64_t> budgets;
     if (groupBudget) budgets[device] = groupBudget;
     if (!PrepareMoeCacheImpl(layers.data(), int(layers.size()), {}, false, budgets, false,
-                             FastllmCompactHostWeights::Snapshot, exchange)) return false;
+                             FastllmCompactHostWeights::Snapshot, exchange, family)) return false;
     const auto &first = layers.front();
     auto *group = FindGroup(first.weights, first.weightsBatch);
     if (!group || group->exchange != exchange) return false;
@@ -2970,6 +2983,10 @@ bool PrepareMoeExchange(const std::vector<std::vector<Data *>> &tables,
         }
         if (pools.size() > 1) {
             const uint64_t budget = DeviceCacheBudgetBytes(device);
+            // One decode scope per device must start every format pool before
+            // a graph containing their expert children can be replayed.
+            auto family = std::make_shared<MoeCacheFamily>();
+            for (const auto &entry : pools) family->push_back(entry.second.tables.front()[2]);
             std::vector<Pool *> completed;
             for (auto &entry : pools) {
                 auto &pool = entry.second;
@@ -2977,7 +2994,7 @@ bool PrepareMoeExchange(const std::vector<std::vector<Data *>> &tables,
                 const auto bytes = uint64_t(budget * fraction);
                 const int limit = int(ExchangeLimit() * fraction);
                 if (!bytes || !limit || !TryPrepareMoeExchange(pool.tables, pool.placements, device, topk,
-                                                               nullptr, bytes, limit)) {
+                                                               nullptr, bytes, limit, family)) {
                     for (auto *p : completed) FastllmCudaReleaseMoeCache(p->tables.front().data(), int(p->tables.front().size()));
                     return false;
                 }
@@ -3040,7 +3057,7 @@ bool FastllmCudaLinkMoeCacheGroups(const std::vector<const fastllm::Data *> &key
             return group->family == existing;
         })) return true;
     for (const auto *group : members) if (!group->deviceCaches.empty()) return false;
-    auto family = std::make_shared<std::vector<const fastllm::Data *>>();
+    auto family = std::make_shared<MoeCacheFamily>();
     for (const auto *group : members) family->push_back(group->tableKeys.front());
     for (auto *group : members) group->family = family;
     return true;
@@ -7147,7 +7164,7 @@ void *FastllmCudaNativeMoeGraphOwner(fastllm::Data **weights, int weightsBatch, 
          !(layout.weightType==fastllm::EXL3 && Exl3HybridShape(layout)) && !supportedGGUF))) return nullptr;
     // Preserve the existing readiness fence for non-Qwen models.
     auto *cache = GetDeviceCache(*group, !standard);
-    if (!cache || (group->exchange && standardFp8 && !cache->frequency)) return nullptr;
+    if (!cache || (group->exchange && !cache->frequency)) return nullptr;
     if (layout.deepSeekV41 && Dsv41GpuCacheRequested()) {
         // Pure caches have independent device residency and no host dispatcher.
         // PP placement is still enforced by the layer's local slot partition.

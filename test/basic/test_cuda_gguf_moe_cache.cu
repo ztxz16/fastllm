@@ -1425,7 +1425,21 @@ static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGM
     Require(HostNVFP4Graph::PrepareExchange({table, table}, {"cpu", "cuda:0"}, 0, topk).empty(),
             "typed exchange accepted CPU weights as a resident GPU layer");
     Require(owned.front()->cpuData != nullptr, "rejected placement took ownership of a weight");
-    Require(PrepareMoeExchange({table}, {"cpu"}, 0, topk), "typed exchange not mounted");
+    // A mixed GGUF model starts one decode scope on the first pool. The
+    // graph below must still resolve the other pool's CPU/GPU dispatcher.
+    std::vector<std::unique_ptr<Data>> peerWeights;
+    std::vector<Data *> peer;
+    if (dtype == DATA_GGUF_FORMAT && gateType == GGML_TYPE_Q5_K) {
+        peer.resize(table.size());
+        for (int e = 0; e < experts; ++e) {
+            peer[2 + 2*e] = peerWeights.emplace_back(Weight(GGML_TYPE_Q4_K, 2*dim, dim, e)).get();
+            peer[3 + 2*e] = peerWeights.emplace_back(Weight(GGML_TYPE_Q6_K, dim, dim, e)).get();
+        }
+        SetMoeCudaCacheBytes(16 * (record + peer[2]->GetBytes() + peer[3]->GetBytes()));
+        Require(PrepareMoeExchange({peer, table}, {"cpu", "cpu"}, 0, topk), "mixed exchange not mounted");
+    } else {
+        Require(PrepareMoeExchange({table}, {"cpu"}, 0, topk), "typed exchange not mounted");
+    }
     for (auto &w : owned) Require(!w->cpuData && IsMoeExchangeWeight(w.get()), "host shadow survived");
     for (int rows : {1, 8, 65}) {
         Data x(FLOAT16, {rows, dim}), ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk}), a, b;
@@ -1472,7 +1486,7 @@ static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGM
     // One captured expert plan must handle new routes without replacing its graph
     // or reading stale temporary-slot scales. Include non-power-of-two verifier widths.
 #if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
-    if (dtype == FP8_E4M3 && HostNVFP4DecodeSupported(FLOAT32)) {
+    if (HostNVFP4DecodeSupported(FLOAT32)) {
         for (const int rows : {8, 16, 24, 32, 65}) {
             Data x(FLOAT32, {rows, dim}), ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk}), output;
             Gpu(x); Gpu(ids); Gpu(scores);
@@ -1483,19 +1497,20 @@ static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGM
             Cuda(cudaMemcpy(x.cudaData, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
             Cuda(cudaMemcpy(scores.cudaData, s.data(), s.size() * sizeof(float), cudaMemcpyHostToDevice));
             HybridMoeDecodeGroup step;
-            Require(step.Begin(0, table.data(), int(table.size()), topk), "FP8 exchange decode scope unavailable");
+            auto &first = peer.empty() ? table : peer;
+            Require(step.Begin(0, first.data(), int(first.size()), topk), "typed exchange decode scope unavailable");
             void *child = nullptr;
             void *handle = FastllmCudaCreateNativeMoeFullGraph(x, ids, scores, output,
                 table.data(), int(table.size()), 0, nullptr, &child);
             HybridMoeGraph graph;
-            Require(handle && child && graph.Compose({child}, {handle}), "FP8 exchange batch graph unavailable");
+            Require(handle && child && graph.Compose({child}, {handle}), "typed exchange batch graph unavailable");
             for (int pass = 0; pass < 2; ++pass) {
                 for (size_t i = 0; i < ix.size(); ++i) {
                     ix[i] = (5 * i + 11 * pass) % experts;
                     if (pass && (i / topk) % 5 == 0) ix[i] = -1;
                 }
                 Cuda(cudaMemcpy(ids.cudaData, ix.data(), ix.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-                Require(graph.Launch(), "FP8 exchange batch graph replay failed");
+                Require(graph.Launch(), "typed exchange batch graph replay failed");
                 Cuda(cudaMemcpy(actual.data(), output.cudaData, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
                 CheckReference(GGML_TYPE_F32, FLOAT32, pass, rows, dim, dim, topk,
                     decoded, input, s, ix, actual, false, false);
@@ -1504,6 +1519,7 @@ static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGM
     }
 #endif
     FastllmCudaReleaseMoeCache(table.data(),int(table.size()));
+    if (!peer.empty()) FastllmCudaReleaseMoeCache(peer.data(), int(peer.size()));
     for (size_t i=0;i<owned.size();++i)
         Require(owned[i]->cpuData && !std::memcmp(original[i].data(),owned[i]->cpuData,original[i].size()), "restored the wrong expert bytes");
     SetMoeCudaCacheBytes(0);

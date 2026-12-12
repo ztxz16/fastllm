@@ -630,46 +630,40 @@ struct NativeMoeMailbox {
 #endif
         const int base = w.table * layout.experts;
         const int nodes = x.prefillNumaNodes > 0 ? x.prefillNumaNodes : 1;
-        static thread_local std::vector<int> uniqueExperts, uniqueHomes, expertStarts, routeOrder;
+        static thread_local std::vector<int> taskByExpert, cursors, routeOrder;
         static thread_local std::vector<fastllm::HostNVFP4PrefillTask> cpuTasks;
-        uniqueExperts.clear();
-        uniqueHomes.clear();
-        routeOrder.clear();
+        // Bucket CPU routes in first-use order. The home is stable until the
+        // graph completes, even when many verification rows share an expert.
+        taskByExpert.assign(layout.experts, -1);
+        cpuTasks.clear();
         for (int r = 0; r < w.routes; ++r) {
             const int e = box.ids()[r];
             if (e < 0 || box.gpu()[r] >= 0) continue;
-            const int home = box.homes()[r];
-            fastllm::AssertInFastLLM(home >= 0, "Native exchange mailbox missing host home for CPU route.");
-            if (std::find(uniqueExperts.begin(), uniqueExperts.end(), e) == uniqueExperts.end()) {
-                uniqueExperts.push_back(e);
-                uniqueHomes.push_back(home);
+            int &task = taskByExpert[e];
+            if (task < 0) {
+                const int home = box.homes()[r];
+                fastllm::AssertInFastLLM(home >= 0 && size_t(home) < x.payloads.size() / 2,
+                    "Native exchange mailbox missing host home for CPU route.");
+                const size_t wi = 2 * (size_t(base) + e), pi = 2 * size_t(home);
+                task = int(cpuTasks.size());
+                cpuTasks.push_back({x.tensors[wi], x.tensors[wi + 1],
+                    x.payloads[pi].get(), x.payloads[pi + 1].get(),
+                    nullptr, 0, x.numa ? (home % nodes) : 0});
             }
+            ++cpuTasks[task].count;
         }
-        expertStarts.resize(uniqueExperts.size() + 1);
-        for (size_t u = 0; u < uniqueExperts.size(); ++u) {
-            expertStarts[u] = int(routeOrder.size());
-            const int ue = uniqueExperts[u];
-            for (int r = 0; r < w.routes; ++r) {
-                if (box.ids()[r] == ue && box.gpu()[r] < 0) routeOrder.push_back(r);
-            }
+        cursors.resize(cpuTasks.size());
+        routeOrder.resize(w.routes);
+        int offset = 0;
+        for (size_t i = 0; i < cpuTasks.size(); ++i) {
+            cursors[i] = offset;
+            cpuTasks[i].order = routeOrder.data() + offset;
+            offset += cpuTasks[i].count;
         }
-        expertStarts[uniqueExperts.size()] = int(routeOrder.size());
-        cpuTasks.clear();
-        cpuTasks.reserve(uniqueExperts.size());
-        for (size_t u = 0; u < uniqueExperts.size(); ++u) {
-            const int e = uniqueExperts[u];
-            const int home = uniqueHomes[u];
-            const int start = expertStarts[u];
-            const int cnt = expertStarts[u + 1] - start;
-            if (cnt <= 0) continue;
-            const size_t wi = 2 * (size_t(base) + e);
-            const size_t pi = 2 * size_t(home);
-            cpuTasks.push_back({
-                x.tensors[wi], x.tensors[wi + 1],
-                x.payloads[pi].get(), x.payloads[pi + 1].get(),
-                routeOrder.data() + start, cnt,
-                x.numa ? (home % nodes) : 0
-            });
+        fastllm::AssertInFastLLM(offset == cpuRoutes, "Exchange CPU route count mismatch.");
+        for (int r = 0; r < w.routes; ++r) {
+            const int e = box.ids()[r];
+            if (e >= 0 && box.gpu()[r] < 0) routeOrder[cursors[taskByExpert[e]]++] = r;
         }
         static const std::vector<std::vector<int>> emptyWorkers;
         double elapsed = 0.0;
