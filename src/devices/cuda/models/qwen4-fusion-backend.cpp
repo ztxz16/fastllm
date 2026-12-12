@@ -99,6 +99,15 @@ DecodeFusion DecodeFusion::Current() {
 #endif
 }
 
+bool DecodeFusion::NeedsHalfProjections(const std::vector<int> &devices, DataType format) {
+    if (format != FP8_E4M3 || devices.empty()) return false;
+    for (int device : devices) {
+        CudaDeviceScope guard({device});
+        if (FastllmCudaRuntimeArch() != 70) return false;
+    }
+    return true;
+}
+
 bool DecodeFusion::boundedHead() const {
 #ifdef USE_ROCM
     return false;
@@ -374,6 +383,13 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
     const uint64_t inputCount = input.Count(0);
     if (inputCount / columns > INT_MAX) return false;
     const int rows = (int)(inputCount / columns);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (!isBf16 && count == 4 && rows > 0 && rows <= 8 && weights[0] && weights[0]->dataType == FP8_E4M3) {
+        CudaDeviceScope guard(input.dataDeviceIds);
+        return DecodeFusion::Current().fusedFp8Projections() &&
+               TryFusedDecodeProjections(input, weights, outputs, count);
+    }
+#endif
     if (rows < 1 ||
         inputCount != (uint64_t)rows * columns) {
         return false;

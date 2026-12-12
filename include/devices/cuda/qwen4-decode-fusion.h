@@ -14,8 +14,13 @@ public:
     static DecodeFusion Current();
     bool hasLocalKernels() const { return arch == 70 || arch == 75 || arch == 120; }
 
-    // Only the peer transport needs agreement across ranks before launching.
-    bool parallelPrefill() const;
+    static bool NeedsHalfProjections(const std::vector<int> &devices, DataType format);
+    bool peerDraftHead(int world) const { return arch == 70 && (world == 2 || world == 4); }
+    bool parallelPrefill(int world) const;
+    bool fusedMtp(int world) const;
+    bool peerMtpSampling(int world) const { return arch == 70 && world == 4; }
+    bool fusedFp8Projections() const { return arch == 70; }
+    // All ranks must agree on the transport before launching.
     bool peerTransport() const { return arch == 70 || arch == 75; }
     bool peerPrepack(int rows, int hidden) const {
         return peerTransport() && rows > 0 && rows <= 8 && hidden == 2048;
@@ -52,7 +57,10 @@ public:
     }
     // Both the producer and consumer must agree before skipping o_proj.
     static bool deferAttention(DataType weight, const Data *core = nullptr) {
-        if (weight != FLOAT16 && !(weight == FP8_E4M3 && Current().arch == 75)) return false;
+        if (weight == FP8_E4M3) {
+            const auto policy = Current();
+            if (policy.arch != 75 && !policy.fusedFp8Projections()) return false;
+        } else if (weight != FLOAT16) return false;
         return !core || (core->dataType == FLOAT16 && core->dataDevice == CUDA && core->cudaData);
     }
     bool halfExpertOutput(DataType activation, DataType input) const {

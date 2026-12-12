@@ -1,20 +1,10 @@
 #pragma once
 #include "devices/cuda/qwen4-decode-fusion.h"
-#include <cstdlib>
-#include <cstring>
 
 namespace fastllm::qwen4 {
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-// The flag is process-wide: graph capture and the cached per-device workspaces
-// must agree on the reduction policy for their entire lifetime.
-inline bool Sm70StrictReduction() {
-    static const bool enabled = [] {
-        const char *value = std::getenv("FASTLLM_SM70_STRICT_REDUCTION");
-        return value && std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
-}
+bool Sm70StrictReduction();
 
 void ReleaseSm70PackedWeights(Data &owner);
 void RetireSm70ScaleTables(uint8_t **gate, uint8_t **down);

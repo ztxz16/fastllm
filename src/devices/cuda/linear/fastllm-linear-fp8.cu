@@ -1082,7 +1082,78 @@ FastllmGemvHalfFP8E4M3KernelWarpMultiRowBlock128(const half * __restrict__ A, co
     }
 }
 
+#ifndef USE_ROCM
+// Two warps keep the original FP32 reduction order. Exchange the first
+// pair of partials in shared memory, then finish inside a single warp.
+template<int Rows>
+__global__ __launch_bounds__(128)
+void Sm70Fp8HeadKernel(const float *input, const uint8_t *weights,
+                      float *output, const float *bias, const float *scales, int cols) {
+    const int col = blockIdx.x * 2 + (threadIdx.x >> 6);
+    const int lane = threadIdx.x & 63;
+    float sums[Rows] = {};
+    const uint32_t *row = reinterpret_cast<const uint32_t *>(weights) + col * 512;
+#pragma unroll 4
+    for (int s = 0; s < 8; ++s) {
+        const int offset = s * 64 + lane;
+        const uint32_t bits = __ldg(row + offset);
+        const float scale = __ldg(scales + (col / 128) * 16 + offset / 32);
+        float w[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned v = bits >> (8 * j);
+            w[j] = __uint_as_float(((v & 128u) << 24) | ((v & 127u) << 20)) * scale;
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const float4 x = __ldg(reinterpret_cast<const float4 *>(input) + r * 512 + offset);
+            sums[r] += x.x * w[0];
+            sums[r] += x.y * w[1];
+            sums[r] += x.z * w[2];
+            sums[r] += x.w * w[3];
+        }
+    }
+    __shared__ float high[Rows][64];
+    const int index = (threadIdx.x >> 6) * 32 + (lane & 31);
+    if (lane >= 32) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) high[r][index] = sums[r];
+    }
+    __syncthreads();
+    if (lane >= 32) return;
+    float diff[Rows] = {};
+#pragma unroll
+    for (int step = 32; step; step >>= 1) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const float peer = step == 32 ? high[r][index] : __shfl_down_sync(0xffffffff, sums[r], step);
+            const float add = peer - diff[r];
+            const float next = sums[r] + add;
+            diff[r] = (next - sums[r]) - add;
+            sums[r] = next;
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r)
+            output[r * cols + col] = sums[r] * 0x1p120f + (bias ? bias[col] : 0.f);
+    }
+}
+#endif
+
 void LaunchFastllmGemmFp32FP8E4M3(float *input, uint8_t *weight, float *output, float *bias, float *scales, int n, int m, int k, int blockM, int blockK) {
+#ifndef USE_ROCM
+    if (m == 2048 && k >= 32768 && k % 256 == 0 && blockM == 128 && blockK == 128 &&
+        uintptr_t(input) % alignof(float4) == 0 && uintptr_t(weight) % alignof(uint32_t) == 0 &&
+        FastllmCudaRuntimeArch() == 70) {
+        switch (n) {
+            case 1: Sm70Fp8HeadKernel<1><<<k / 2, 128>>>(input, weight, output, bias, scales, k); return;
+            case 4: Sm70Fp8HeadKernel<4><<<k / 2, 128>>>(input, weight, output, bias, scales, k); return;
+            case 6: Sm70Fp8HeadKernel<6><<<k / 2, 128>>>(input, weight, output, bias, scales, k); return;
+            case 8: Sm70Fp8HeadKernel<8><<<k / 2, 128>>>(input, weight, output, bias, scales, k); return;
+        }
+    }
+#endif
     if (n == 1) {
         FastllmGemvFP8E4M3Kernel1MultiRow<64, 1> <<< k, 64 >>>(input, weight, output, bias, scales, m, k, blockM, blockK);
     } else if (n == 2) {

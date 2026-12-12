@@ -692,7 +692,7 @@ namespace fastllm {
             FastllmCudaSetDevice(device);
             canReduceBF16 = canReduceBF16 && qwen4::SupportsBFloat16Reduction();
 #ifndef USE_ROCM
-            tp.sm70Prefill = tp.sm70Prefill && qwen4::DecodeFusion::Current().parallelPrefill();
+            tp.sm70Prefill = tp.sm70Prefill && qwen4::DecodeFusion::Current().parallelPrefill(count);
 #endif
             AssertInFastLLM(FastllmCudaGraphPrepareCaptureDevice(),
                             "Qwen4 TP could not prepare CUDA graph device storage.");
