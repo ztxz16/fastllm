@@ -30,6 +30,22 @@ bool FastllmCudaGetSm70Nvfp4ExpertTables(fastllm::Data **weights, int count, int
 namespace fastllm::qwen4 {
 namespace {
 
+// The flag is process-wide: graph capture and the cached per-device workspaces
+// must agree on the reduction policy for their entire lifetime.
+static bool Sm70StrictReduction() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("FASTLLM_SM70_STRICT_REDUCTION");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+template <typename Launch>
+static void DispatchSm70Reduction(Launch launch) {
+    if (Sm70StrictReduction()) launch(std::true_type{});
+    else launch(std::false_type{});
+}
+
 struct alignas(16) Sm70MoeRouteMeta {
     float routerPartials[8][8 * 256]; // Split-K<=8 router logit partials (64 KB)
     alignas(16) half inputHalf[8][2048]; // L2-cached FP16 copy of input for W13 (32 KB)
@@ -49,6 +65,10 @@ struct alignas(128) Sm70W2Scratch {
     int tileDone[64];
     int scaleUnsafeFlag;
     alignas(16) half zeroRow2048[2048];
+};
+
+struct Sm70W2ScratchOrdered : Sm70W2Scratch {
+    float splitSum[5][8][2048];
 };
 
 static std::mutex gSm70SafeScale14Mutex;
@@ -119,8 +139,9 @@ static Sm70W2Scratch *GetSm70W2Scratch(int device) {
     cudaGetDevice(&prev);
     if (prev != device && cudaSetDevice(device) != cudaSuccess) return nullptr;
     Sm70W2Scratch *ws = nullptr;
-    if (cudaMalloc(&ws, sizeof(Sm70W2Scratch)) != cudaSuccess ||
-        cudaMemset(ws, 0, sizeof(Sm70W2Scratch)) != cudaSuccess ||
+    const size_t bytes = Sm70StrictReduction() ? sizeof(Sm70W2ScratchOrdered) : sizeof(Sm70W2Scratch);
+    if (cudaMalloc(&ws, bytes) != cudaSuccess ||
+        cudaMemset(ws, 0, bytes) != cudaSuccess ||
         cudaDeviceSynchronize() != cudaSuccess) {
         if (ws) cudaFree(ws);
         if (prev >= 0 && prev != device) cudaSetDevice(prev);
@@ -2042,6 +2063,14 @@ __device__ __forceinline__ uint64_t PeerLoadU64(const uint64_t *ptr) {
 
 static constexpr uint32_t kSm70HyperMixSentU32 = 0x7f7f7f7fu;
 
+// Each of 64 CTAs owns a fixed 32-channel input partition.
+template <int Width>
+struct alignas(128) HyperMixPartials {
+    float down[8][64][4][Width];
+    float sq[8][4][64];
+    float inj[8][Width / 64][4][64];
+};
+
 struct alignas(128) Sm70HyperMixPeerBuffer {
     uint4 arSent[4][3][64][32];       // 384 KiB: 4 pages x 3 peer slots x 64 CTAs x 32 uint4 (8 rows x 4)
     uint4 loraDirect[4][8][32];       //  16 KiB: Zero-Copy direct all-4-ranks [page][row][rank*8 + v8]
@@ -2067,6 +2096,11 @@ struct alignas(128) Sm70HyperMixPeerBuffer {
     int dflashFcSeq;
     int propSeq;
     int pleSumToggle;
+};
+
+struct Sm70HyperMixPeerBufferOrdered : Sm70HyperMixPeerBuffer {
+    HyperMixPartials<128> partial;
+    float plePartial[8][13][64];
 };
 
 __device__ __forceinline__ void FenceGpuSm70() {
@@ -2248,10 +2282,11 @@ static Sm70HyperMixPeerBuffer *GetOrCreateSm70HyperMixPeerBuffer(int dev) {
     if (prev != dev && cudaSetDevice(dev) != cudaSuccess) return nullptr;
     cudaStream_t pst = GetSm70PackStream(dev);
     Sm70HyperMixPeerBuffer *ring = nullptr;
+    const size_t bytes = Sm70StrictReduction() ? sizeof(Sm70HyperMixPeerBufferOrdered) : sizeof(Sm70HyperMixPeerBuffer);
     const bool ok =
         pst != nullptr &&
-        cudaMalloc(&ring, sizeof(Sm70HyperMixPeerBuffer)) == cudaSuccess &&
-        cudaMemsetAsync(ring, 0, sizeof(Sm70HyperMixPeerBuffer), pst) == cudaSuccess &&
+        cudaMalloc(&ring, bytes) == cudaSuccess &&
+        cudaMemsetAsync(ring, 0, bytes, pst) == cudaSuccess &&
         cudaMemsetAsync(ring->arSent, 0x7f, sizeof(ring->arSent), pst) == cudaSuccess &&
         cudaMemsetAsync(ring->loraDirect, 0x7f, sizeof(ring->loraDirect), pst) == cudaSuccess &&
         cudaMemsetAsync(ring->injDirect, 0x7f, sizeof(ring->injDirect), pst) == cudaSuccess &&
@@ -2367,7 +2402,7 @@ void PackSm70SharedDown64Kernel(const half * __restrict__ src, uint4 * __restric
 
 // LDG.E.128 (.cs streaming!) + Native FP8 E4M3 scales + software prefetch + 4KB sOut (ZERO __syncthreads() in expert loop!).
 // ArDirectPush=true: producer directly pushes 16B uint4 Ex1 vectors to peers' 4-page sentinel ring in sIsLastSlice!
-template <typename OutT, int kInter = 128, bool ArDirectPush = false, int kWorldSize = 4>
+template <typename OutT, int kInter, bool ArDirectPush, int kWorldSize, bool Ordered>
 __global__ __launch_bounds__(128, 8)
 void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         const half * __restrict__ routedAct,
@@ -2402,13 +2437,40 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
     __shared__ float sSharedProb[8];
     __shared__ alignas(16) float sOut[4][8][32]; // 4 KB (half of 256t version!)
 
-    const int numUnique = meta->numUnique;
-    if (tid < numUnique && tid < 64) sDownPtrs[tid] = downTable[meta->uniqueExperts[tid]];
+    __shared__ int orderedEnds[64];
+    __shared__ int orderedCount;
+    int numUnique;
+    if constexpr (Ordered) {
+        // Keep each expert in the same slice regardless of other rows in a verifier batch.
+        if (tid < 32) {
+            int used = 0;
+#pragma unroll
+            for (int first = 0; first < 64; first += 32) {
+                const int idx = first + lane;
+                const int id = idx < meta->numUnique ? meta->uniqueExperts[idx] : -1;
+                const bool match = id >= 0 && id % kSlices == slice;
+                const unsigned mask = __ballot_sync(0xffffffffu, match);
+                if (match) {
+                    const int dst = used + __popc(mask & ((1u << lane) - 1u));
+                    sDownPtrs[dst] = downTable[id];
+                    sUniqueOffsets[dst] = meta->uniqueOffsets[idx];
+                    orderedEnds[dst] = meta->uniqueOffsets[idx + 1];
+                }
+                used += __popc(mask);
+            }
+            if (lane == 0) orderedCount = used;
+        }
+    } else {
+        numUnique = meta->numUnique;
+        if (tid < numUnique && tid < 64) sDownPtrs[tid] = downTable[meta->uniqueExperts[tid]];
+    }
     if (tid < 64) {
         sRouteTokens[tid] = meta->routeTokens[tid];
         sRouteScores[tid] = meta->routeScores[tid];
     }
-    if (tid <= numUnique && tid <= 64) sUniqueOffsets[tid] = meta->uniqueOffsets[tid];
+    if constexpr (!Ordered) {
+        if (tid <= numUnique && tid <= 64) sUniqueOffsets[tid] = meta->uniqueOffsets[tid];
+    }
     if (tid < 8) sSharedProb[tid] = meta->sharedGateProb[tid];
     float *sOutFlat = &sOut[0][0][0];
 #pragma unroll
@@ -2422,9 +2484,12 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
     constexpr size_t kGlobalByteOff = kScalesByteOff + size_t(kHidden) * (kInter / 16);
     const half2 kPow14 = __float2half2_rn(16384.0f);
 
-    if (slice < numUnique) {
+    if constexpr (Ordered) numUnique = orderedCount;
+    const int firstExpert = Ordered ? 0 : slice;
+    constexpr int stride = Ordered ? 1 : kSlices;
+    if (firstExpert < numUnique) {
         if constexpr (kSteps == 1) {
-            const uint8_t *bp0 = sDownPtrs[slice];
+            const uint8_t *bp0 = sDownPtrs[firstExpert];
             uint4 w0 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(bp0) + wElemOff);
             uint16_t s0 = LoadGlobalCsU16(reinterpret_cast<const uint16_t *>(bp0 + kScalesByteOff) + wElemOff);
             float g0 = __ldg(reinterpret_cast<const float *>(bp0 + kGlobalByteOff) + colTile);
@@ -2432,19 +2497,19 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
             uint4 w1 = make_uint4(0, 0, 0, 0);
             uint16_t s1 = 0;
             float g1 = 0.0f;
-            if (slice + kSlices < numUnique) {
-                const uint8_t *bp1 = sDownPtrs[slice + kSlices];
+            if (firstExpert + stride < numUnique) {
+                const uint8_t *bp1 = sDownPtrs[firstExpert + stride];
                 w1 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(bp1) + wElemOff);
                 s1 = LoadGlobalCsU16(reinterpret_cast<const uint16_t *>(bp1 + kScalesByteOff) + wElemOff);
                 g1 = __ldg(reinterpret_cast<const float *>(bp1 + kGlobalByteOff) + colTile);
             }
 
-            for (int uCur = slice; uCur < numUnique; uCur += kSlices) {
+            for (int uCur = firstExpert; uCur < numUnique; uCur += stride) {
                 const uint4 wv = w0;
                 const uint16_t sv = s0;
                 const half2 gPow8 = __float2half2_rn(g0 * 256.0f);
                 const int start = sUniqueOffsets[uCur];
-                const int cnt = sUniqueOffsets[uCur + 1] - start;
+                const int cnt = (Ordered ? orderedEnds[uCur] : sUniqueOffsets[uCur + 1]) - start;
 
                 uint4 a = make_uint4(0, 0, 0, 0), b = make_uint4(0, 0, 0, 0);
                 uint4 c = make_uint4(0, 0, 0, 0), d = make_uint4(0, 0, 0, 0);
@@ -2455,7 +2520,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                 }
 
                 w0 = w1; s0 = s1; g0 = g1;
-                const int uPref = uCur + 2 * kSlices;
+                const int uPref = uCur + 2 * stride;
                 if (uPref < numUnique) {
                     const uint8_t *bpN = sDownPtrs[uPref];
                     w1 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(bpN) + wElemOff);
@@ -2493,17 +2558,17 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                 }
             }
         } else {
-            const uint8_t *bpCur = sDownPtrs[slice];
+            const uint8_t *bpCur = sDownPtrs[firstExpert];
             uint4 wCur = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(bpCur) + wElemOff);
             uint16_t sCur = LoadGlobalCsU16(reinterpret_cast<const uint16_t *>(bpCur + kScalesByteOff) + wElemOff);
             float gCur = __ldg(reinterpret_cast<const float *>(bpCur + kGlobalByteOff) + colTile);
 
-            for (int uCur = slice; uCur < numUnique; uCur += kSlices) {
+            for (int uCur = firstExpert; uCur < numUnique; uCur += stride) {
                 const half2 gPow8 = __float2half2_rn(gCur * 256.0f);
                 const int start = sUniqueOffsets[uCur];
-                const int cnt = sUniqueOffsets[uCur + 1] - start;
+                const int cnt = (Ordered ? orderedEnds[uCur] : sUniqueOffsets[uCur + 1]) - start;
                 const half *xBase = (owner < cnt) ? (routedAct + size_t(start + owner) * kInter) : nullptr;
-                const uint8_t *bpNext = (uCur + kSlices < numUnique) ? sDownPtrs[uCur + kSlices] : nullptr;
+                const uint8_t *bpNext = (uCur + stride < numUnique) ? sDownPtrs[uCur + stride] : nullptr;
                 float gNext = bpNext ? __ldg(reinterpret_cast<const float *>(bpNext + kGlobalByteOff) + colTile) : 0.0f;
 
                 float acc[8] = {};
@@ -2617,7 +2682,11 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         const int rr = idx >> 5;
         const int cc = idx & 31;
         const float sum = (sOut[0][rr][cc] + sOut[1][rr][cc]) + (sOut[2][rr][cc] + sOut[3][rr][cc]);
-        atomicAdd(&w2Ws->accum[rr][colBase + cc], sum);
+        if constexpr (Ordered) {
+            static_cast<Sm70W2ScratchOrdered *>(w2Ws)->splitSum[slice][rr][colBase + cc] = sum;
+        } else {
+            atomicAdd(&w2Ws->accum[rr][colBase + cc], sum);
+        }
     }
     __threadfence();
     __syncthreads();
@@ -2631,10 +2700,30 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
     __syncthreads();
 
     if (sIsLastSlice) {
+        if constexpr (Ordered) {
+            // Each tile's last CTA folds the same five partials in slice order.
+            const auto *partials = static_cast<const Sm70W2ScratchOrdered *>(w2Ws);
+            half *const tmp = reinterpret_cast<half *>(sOutFlat);
+            for (int idx = tid; idx < rows * 32; idx += 128) {
+                const int rr = idx >> 5;
+                const int colOut = colBase + (idx & 31);
+                float sum = 0.0f;
+#pragma unroll
+                for (int i = 0; i < kSlices; ++i)
+                    sum += LoadGlobalCgF32Early(&partials->splitSum[i][rr][colOut]);
+                if constexpr (std::is_same_v<OutT, half>) {
+                    half h = __float2half_rn(sum);
+                    output[size_t(rr) * kHidden + colOut] = h;
+                    if constexpr (ArDirectPush) tmp[idx] = h;
+                } else {
+                    output[size_t(rr) * kHidden + colOut] = sum;
+                }
+            }
+        }
         if constexpr (ArDirectPush && std::is_same_v<OutT, half>) {
             const int page = (LoadGlobalCgS32(&sent.self->hyperMixSeq) + 1) & 3;
             uint4 *sPush = reinterpret_cast<uint4 *>(sOutFlat);
-            if (tid < rows * 4) {
+            if (!Ordered && tid < rows * 4) {
                 const int rr = tid >> 2;
                 const int v4 = tid & 3;
                 const int c0 = colBase + v4 * 8;
@@ -2672,7 +2761,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                     StoreGlobalWtU4(&peer->arSent[page][mySlot][colTile][lane], val);
                 }
             }
-        } else {
+        } else if constexpr (!Ordered) {
             for (int idx = tid; idx < rows * 32; idx += 128) {
                 const int rr = idx >> 5;
                 const int cc = idx & 31;
@@ -3137,36 +3226,39 @@ bool TrySm70FusedMoe3Kernel(
             const half *sdOrig = static_cast<const half *>(sharedDownWeight.cudaData);
             const uint4 *sdPacked = GetOrPackSm70SharedDown(device, inter, sharedDownWeight);
             Sm70HyperMixPeerBuffers sentPeers{};
-            auto launchW2E4M3 = [&](auto interTag) {
+            auto launchW2E4M3 = [&](auto interTag, auto policy) {
+                constexpr bool Ordered = decltype(policy)::value;
                 constexpr int kI = decltype(interTag)::value;
                 if (fp16Output) {
                     if (wantDirectPush && (reinterpret_cast<uintptr_t>(output.cudaData) & 15) == 0 &&
                         GetSm70HyperMixPeerBuffers(device, sentPeers)) {
                         if (sentPeers.worldSize == 2) {
-                            Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, true, 2><<<w2Grid, 128, 0, stream>>>(
+                            Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, true, 2, Ordered><<<w2Grid, 128, 0, stream>>>(
                                 routedAct, sharedAct, downWeights, sdOrig, sdPacked,
                                 meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows);
                         } else {
-                            Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, true, 4><<<w2Grid, 128, 0, stream>>>(
+                            Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, true, 4, Ordered><<<w2Grid, 128, 0, stream>>>(
                                 routedAct, sharedAct, downWeights, sdOrig, sdPacked,
                                 meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows);
                         }
                         gSm70W2Prepushed = true;
                         gSm70W2PrepushedRows = rows;
                     } else {
-                        Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, false, 4><<<w2Grid, 128, 0, stream>>>(
+                        Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, false, 4, Ordered><<<w2Grid, 128, 0, stream>>>(
                             routedAct, sharedAct, downWeights, sdOrig, sdPacked,
                             meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows);
                     }
                 } else {
-                    Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<float, kI, false, 4><<<w2Grid, 128, 0, stream>>>(
+                    Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<float, kI, false, 4, Ordered><<<w2Grid, 128, 0, stream>>>(
                         routedAct, sharedAct, downWeights, sdOrig, sdPacked,
                         meta, w2Ws, static_cast<float *>(output.cudaData), sentPeers, rows);
                 }
             };
-            if (inter == 128) launchW2E4M3(std::integral_constant<int, 128>{});
-            else if (inter == 256) launchW2E4M3(std::integral_constant<int, 256>{});
-            else launchW2E4M3(std::integral_constant<int, 512>{});
+            DispatchSm70Reduction([&](auto policy) {
+                if (inter == 128) launchW2E4M3(std::integral_constant<int, 128>{}, policy);
+                else if (inter == 256) launchW2E4M3(std::integral_constant<int, 256>{}, policy);
+                else launchW2E4M3(std::integral_constant<int, 512>{}, policy);
+            });
         } else {
             const bool downSafe = IsSm70TableSafeScale14(
                 downWeights, experts, size_t(2048) * 128 / 8, (128 / 16) * 2048, w2Ws, stream);
@@ -3266,6 +3358,10 @@ struct alignas(128) Sm70HyperMixWorkspace {
     int hyperMixLocalSeq;
 };
 
+struct Sm70HyperMixWorkspaceOrdered : Sm70HyperMixWorkspace {
+    HyperMixPartials<256> partial;
+};
+
 static std::mutex gSm70HyperMixWsMutex;
 static std::unordered_map<int, Sm70HyperMixWorkspace *> gSm70HyperMixWs;
 
@@ -3285,8 +3381,9 @@ static Sm70HyperMixWorkspace *GetSm70HyperMixWorkspace(int device) {
     cudaGetDevice(&prev);
     if (prev != device && cudaSetDevice(device) != cudaSuccess) return nullptr;
     Sm70HyperMixWorkspace *ws = nullptr;
-    if (cudaMalloc(&ws, sizeof(Sm70HyperMixWorkspace)) != cudaSuccess ||
-        cudaMemset(ws, 0, sizeof(Sm70HyperMixWorkspace)) != cudaSuccess ||
+    const size_t bytes = Sm70StrictReduction() ? sizeof(Sm70HyperMixWorkspaceOrdered) : sizeof(Sm70HyperMixWorkspace);
+    if (cudaMalloc(&ws, bytes) != cudaSuccess ||
+        cudaMemset(ws, 0, bytes) != cudaSuccess ||
         cudaDeviceSynchronize() != cudaSuccess) {
         if (ws) cudaFree(ws);
         if (prev >= 0 && prev != device) cudaSetDevice(prev);
@@ -4842,7 +4939,88 @@ void Qwen4Sm70FusedHyperMixTp4Kernel(
 #endif
 }
 
-template <bool HasBlock, bool HasOutProj, bool HasInject, bool ArPrepushed, typename MixedOutT>
+// Eight CTAs per row. Each CTA folds 1/8 of the down columns, preserving
+// the same FP32 reduction tree for a single token and an eight-row verify.
+struct HyperMixFold {
+    float sum[8][128];
+    float inv[4];
+    float inj[4][4];
+    alignas(16) half out[32];
+    float injection[4];
+};
+
+template <int Width, bool Inject>
+__device__ __forceinline__ void OrderedHyperMixFold(
+        const HyperMixPartials<Width> *parts, HyperMixFold &fold, float *sqOut,
+        float *injOut, int rr, int tile, int rank, float eps) {
+    static_assert(Width == 128 || Width == 256);
+    constexpr int N = Width / 8;
+    constexpr int Count = N * 4;
+    constexpr int Lanes = 512 / Count;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int cell = tid % Count;
+    const int group = tid / Count;
+    const int col = tile * N + cell % N;
+    const int g = cell / N;
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 64; i += Lanes)
+        sum += LoadGlobalCgF32Early(&parts->down[rr][i + group][g][col]);
+    fold.sum[group][cell] = sum;
+    if (warp < 4) {
+        const float *x = &parts->sq[rr][warp][lane];
+        float v = LoadGlobalCgF32Early(x) + LoadGlobalCgF32Early(x + 32);
+#pragma unroll
+        for (int i = 16; i > 0; i >>= 1) v += __shfl_xor_sync(0xffffffffu, v, i);
+        if (lane == 0) {
+            fold.inv[warp] = rsqrtf(v * (1.0f / 2048.0f) + eps);
+            if (tile == 0) sqOut[rr * 4 + warp] = v;
+        }
+    }
+    if constexpr (Inject) {
+        if (tile == 0) {
+            for (int k = warp; k < Width / 16; k += 16) {
+                const float *x = &parts->inj[rr][k >> 2][k & 3][lane];
+                float v = LoadGlobalCgF32Early(x) + LoadGlobalCgF32Early(x + 32);
+#pragma unroll
+                for (int i = 16; i > 0; i >>= 1) v += __shfl_xor_sync(0xffffffffu, v, i);
+                if (lane == 0) fold.inj[k >> 2][k & 3] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < Count) {
+        float v = fold.sum[0][tid];
+#pragma unroll
+        for (int i = 1; i < Lanes; ++i) v += fold.sum[i][tid];
+        fold.sum[0][tid] = v * fold.inv[tid / N];
+    }
+    __syncthreads();
+    if (tid < N) {
+        const float *x = fold.sum[0] + tid;
+        float v = (x[0] + x[N]) + (x[2 * N] + x[3 * N]);
+        if constexpr (Inject) v = __half2float(__float2half_rn(v));
+        v *= 0.25f;
+        const float act = v / (1.0f + __expf(-v));
+        fold.out[tid] = Inject ? __float2half_rz(act) : __float2half_rn(act);
+    }
+    if constexpr (Inject) {
+        if (tile == 0 && tid < Width / 64) {
+            const float *x = fold.inj[tid];
+            const float v = (x[0] * fold.inv[0] + x[1] * fold.inv[1]) +
+                            (x[2] * fold.inv[2] + x[3] * fold.inv[3]);
+            const float sc = __half2float(__float2half_rn(v)) * 0.25f;
+            const float inj = (1.0f / (1.0f + __expf(-sc))) * 2.0f;
+            fold.injection[tid] = inj;
+            injOut[rr * 4 + rank * (Width / 64) + tid] = inj;
+        }
+    }
+    __syncthreads();
+}
+
+template <bool HasBlock, bool HasOutProj, bool HasInject, bool ArPrepushed, typename MixedOutT, bool Ordered>
 __global__ __launch_bounds__(512, 1)
 void Qwen4Sm70FusedHyperMixTp2Kernel(
         const float * __restrict__ hyperInput,
@@ -4882,7 +5060,7 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
     if (bid == 0 && tid == 0) {
         StoreGlobalCgS32(&wsSelf->barDpartPage[clearPage], 0);
     }
-    if (bid == 0) {
+    if (!Ordered && bid == 0) {
         for (int i = tid; i < 1024; i += 512) {
             reinterpret_cast<float4 *>(wsSelf->downF32Tp2[clearPage])[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
@@ -5029,7 +5207,11 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
         const float localRmsSq = sq * (1.0f / 32.0f) + eps;
         const float invL = rsqrtf(localRmsSq);
         if (v4 == 0) {
-            atomicAdd(&wsSelf->sqSum[page][rr * 4 + g], sq);
+            if constexpr (Ordered) {
+                static_cast<Sm70HyperMixPeerBufferOrdered *>(wsSelf)->partial.sq[rr][g][bid] = sq;
+            } else {
+                atomicAdd(&wsSelf->sqSum[page][rr * 4 + g], sq);
+            }
             sLocalRms[rr][g] = localRmsSq * invL;
         }
         const float4 nw = *reinterpret_cast<const float4 *>(&sNormW[g][v4 * 4]);
@@ -5072,7 +5254,12 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
         const int col = i & 127;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            atomicAdd(&wsSelf->downF32Tp2[page][g][rr][col], smem.p2.downPart[g][rr][col] * sLocalRms[rr][g]);
+            if constexpr (Ordered) {
+                auto &part = static_cast<Sm70HyperMixPeerBufferOrdered *>(wsSelf)->partial.down[rr][bid][g];
+                part[col] = smem.p2.downPart[g][rr][col] * sLocalRms[rr][g];
+            } else {
+                atomicAdd(&wsSelf->downF32Tp2[page][g][rr][col], smem.p2.downPart[g][rr][col] * sLocalRms[rr][g]);
+            }
         }
     }
     if constexpr (HasInject) {
@@ -5093,10 +5280,18 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
                     s3 += __shfl_xor_sync(0xffffffffu, s3, d);
                 }
                 if (lane == 0) {
-                    atomicAdd(&wsSelf->injF32Tp2[page][j][0][rr], s0 * sLocalRms[rr][0]);
-                    atomicAdd(&wsSelf->injF32Tp2[page][j][1][rr], s1 * sLocalRms[rr][1]);
-                    atomicAdd(&wsSelf->injF32Tp2[page][j][2][rr], s2 * sLocalRms[rr][2]);
-                    atomicAdd(&wsSelf->injF32Tp2[page][j][3][rr], s3 * sLocalRms[rr][3]);
+                    if constexpr (Ordered) {
+                        auto &inj = static_cast<Sm70HyperMixPeerBufferOrdered *>(wsSelf)->partial.inj[rr][j];
+                        inj[0][bid] = s0 * sLocalRms[rr][0];
+                        inj[1][bid] = s1 * sLocalRms[rr][1];
+                        inj[2][bid] = s2 * sLocalRms[rr][2];
+                        inj[3][bid] = s3 * sLocalRms[rr][3];
+                    } else {
+                        atomicAdd(&wsSelf->injF32Tp2[page][j][0][rr], s0 * sLocalRms[rr][0]);
+                        atomicAdd(&wsSelf->injF32Tp2[page][j][1][rr], s1 * sLocalRms[rr][1]);
+                        atomicAdd(&wsSelf->injF32Tp2[page][j][2][rr], s2 * sLocalRms[rr][2]);
+                        atomicAdd(&wsSelf->injF32Tp2[page][j][3][rr], s3 * sLocalRms[rr][3]);
+                    }
                 }
             }
         }
@@ -5108,63 +5303,91 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
         atomicAdd(&wsSelf->barDpartPage[page], 1);
     }
 
-    // Phase 2.5: Push 128 down cols (16 uint4s) + 2 inj floats (1 uint4) to self & peer
-    if (bid < rows) {
-        const int rr = bid;
-        if (tid == 0) {
-            while (LoadGlobalCgS32(&wsSelf->barDpartPage[page]) < 64) {}
-        }
-        __syncthreads();
-
-        if (tid < 128) {
-            const float i0 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 0]) * (1.0f / float(kHidden)) + eps);
-            const float i1 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 1]) * (1.0f / float(kHidden)) + eps);
-            const float i2 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 2]) * (1.0f / float(kHidden)) + eps);
-            const float i3 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 3]) * (1.0f / float(kHidden)) + eps);
-            const float tot =
-                (LoadGlobalCgF32Early(&wsSelf->downF32Tp2[page][0][rr][tid]) * i0 +
-                 LoadGlobalCgF32Early(&wsSelf->downF32Tp2[page][1][rr][tid]) * i1) +
-                (LoadGlobalCgF32Early(&wsSelf->downF32Tp2[page][2][rr][tid]) * i2 +
-                 LoadGlobalCgF32Early(&wsSelf->downF32Tp2[page][3][rr][tid]) * i3);
-            half sh;
-            if constexpr (HasInject) {
-                const float sc = __half2float(__float2half_rn(tot)) * 0.25f;
-                sh = __float2half_rz(sc / (1.0f + __expf(-sc)));
-            } else {
-                const float sc = tot * 0.25f;
-                sh = __float2half_rn(sc / (1.0f + __expf(-sc)));
+    if constexpr (Ordered) {
+        __shared__ HyperMixFold fold;
+        const auto &partials = static_cast<Sm70HyperMixPeerBufferOrdered *>(wsSelf)->partial;
+        const int outRow = bid & 7;
+        const int outTile = bid >> 3;
+        if (outRow < rows) {
+            if (tid == 0) {
+                while (LoadGlobalCgS32(&wsSelf->barDpartPage[page]) < 64) {}
             }
-            smem.p25.sendRow[tid] = sh;
-        } else if constexpr (HasInject) {
-            if (tid >= 128 && tid < 130) {
-                const int j = tid - 128;
+            __syncthreads();
+            OrderedHyperMixFold<128, HasInject>(&partials, fold, wsSelf->sqSum[page],
+                                             injectionOut, outRow, outTile, rank, eps);
+
+            if (warp < 2 && lane < 2) {
+                const uint4 v = reinterpret_cast<const uint4 *>(fold.out)[lane];
+                Sm70HyperMixPeerBuffer *dst = warp ? wsSelf : peer;
+                StoreGlobalWtU4(&dst->loraDirect[page][outRow][rank * 16 + outTile * 2 + lane], v);
+            }
+            if constexpr (HasInject) {
+                if (outTile == 0 && tid == 2) {
+                    const uint4 iv = make_uint4(__float_as_uint(fold.injection[0]),
+                                                 __float_as_uint(fold.injection[1]), 0u, 0u);
+                    StoreGlobalWtU4(&peer->injDirect[page][rank][outRow], iv);
+                }
+            }
+        }
+    } else {
+        // Phase 2.5: Push 128 down cols (16 uint4s) + 2 inj floats (1 uint4) to self & peer
+        if (bid < rows) {
+            const int rr = bid;
+            if (tid == 0) {
+                while (LoadGlobalCgS32(&wsSelf->barDpartPage[page]) < 64) {}
+            }
+            __syncthreads();
+
+            if (tid < 128) {
                 const float i0 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 0]) * (1.0f / float(kHidden)) + eps);
                 const float i1 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 1]) * (1.0f / float(kHidden)) + eps);
                 const float i2 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 2]) * (1.0f / float(kHidden)) + eps);
                 const float i3 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 3]) * (1.0f / float(kHidden)) + eps);
-                const float iv =
-                    (LoadGlobalCgF32Early(&wsSelf->injF32Tp2[page][j][0][rr]) * i0 +
-                     LoadGlobalCgF32Early(&wsSelf->injF32Tp2[page][j][1][rr]) * i1) +
-                    (LoadGlobalCgF32Early(&wsSelf->injF32Tp2[page][j][2][rr]) * i2 +
-                     LoadGlobalCgF32Early(&wsSelf->injF32Tp2[page][j][3][rr]) * i3);
-                const float scaled = __half2float(__float2half_rn(iv)) * 0.25f;
-                const float injVal = (1.0f / (1.0f + __expf(-scaled))) * 2.0f;
-                injectionOut[rr * 4 + rank * 2 + j] = injVal;
-                smem.p25.injVals[j] = injVal;
-            }
-        }
-        __syncthreads();
-        if (warp < 2) {
-            if (lane < 16) {
-                const uint4 v = reinterpret_cast<const uint4 *>(smem.p25.sendRow)[lane];
-                Sm70HyperMixPeerBuffer *dstRing = (warp == 1) ? wsSelf : peer;
-                StoreGlobalWtU4(&dstRing->loraDirect[page][rr][rank * 16 + lane], v);
+                const float tot =
+                    (LoadGlobalCgF32Early(&wsSelf->downF32Tp2[page][0][rr][tid]) * i0 +
+                     LoadGlobalCgF32Early(&wsSelf->downF32Tp2[page][1][rr][tid]) * i1) +
+                    (LoadGlobalCgF32Early(&wsSelf->downF32Tp2[page][2][rr][tid]) * i2 +
+                     LoadGlobalCgF32Early(&wsSelf->downF32Tp2[page][3][rr][tid]) * i3);
+                half sh;
+                if constexpr (HasInject) {
+                    const float sc = __half2float(__float2half_rn(tot)) * 0.25f;
+                    sh = __float2half_rz(sc / (1.0f + __expf(-sc)));
+                } else {
+                    const float sc = tot * 0.25f;
+                    sh = __float2half_rn(sc / (1.0f + __expf(-sc)));
+                }
+                smem.p25.sendRow[tid] = sh;
             } else if constexpr (HasInject) {
-                if (warp == 0 && lane == 16) {
-                    const uint4 iv = make_uint4(
-                        __float_as_uint(smem.p25.injVals[0]),
-                        __float_as_uint(smem.p25.injVals[1]), 0u, 0u);
-                    StoreGlobalWtU4(&peer->injDirect[page][rank][rr], iv);
+                if (tid >= 128 && tid < 130) {
+                    const int j = tid - 128;
+                    const float i0 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 0]) * (1.0f / float(kHidden)) + eps);
+                    const float i1 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 1]) * (1.0f / float(kHidden)) + eps);
+                    const float i2 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 2]) * (1.0f / float(kHidden)) + eps);
+                    const float i3 = rsqrtf(LoadGlobalCgF32Early(&wsSelf->sqSum[page][rr * 4 + 3]) * (1.0f / float(kHidden)) + eps);
+                    const float iv =
+                        (LoadGlobalCgF32Early(&wsSelf->injF32Tp2[page][j][0][rr]) * i0 +
+                         LoadGlobalCgF32Early(&wsSelf->injF32Tp2[page][j][1][rr]) * i1) +
+                        (LoadGlobalCgF32Early(&wsSelf->injF32Tp2[page][j][2][rr]) * i2 +
+                         LoadGlobalCgF32Early(&wsSelf->injF32Tp2[page][j][3][rr]) * i3);
+                    const float scaled = __half2float(__float2half_rn(iv)) * 0.25f;
+                    const float injVal = (1.0f / (1.0f + __expf(-scaled))) * 2.0f;
+                    injectionOut[rr * 4 + rank * 2 + j] = injVal;
+                    smem.p25.injVals[j] = injVal;
+                }
+            }
+            __syncthreads();
+            if (warp < 2) {
+                if (lane < 16) {
+                    const uint4 v = reinterpret_cast<const uint4 *>(smem.p25.sendRow)[lane];
+                    Sm70HyperMixPeerBuffer *dstRing = (warp == 1) ? wsSelf : peer;
+                    StoreGlobalWtU4(&dstRing->loraDirect[page][rr][rank * 16 + lane], v);
+                } else if constexpr (HasInject) {
+                    if (warp == 0 && lane == 16) {
+                        const uint4 iv = make_uint4(
+                            __float_as_uint(smem.p25.injVals[0]),
+                            __float_as_uint(smem.p25.injVals[1]), 0u, 0u);
+                        StoreGlobalWtU4(&peer->injDirect[page][rank][rr], iv);
+                    }
                 }
             }
         }
@@ -5344,7 +5567,7 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
 #endif
 }
 
-template <bool HasBlock, bool HasOutProj, bool HasInject, typename MixedOutT>
+template <bool HasBlock, bool HasOutProj, bool HasInject, typename MixedOutT, bool Ordered>
 __global__ __launch_bounds__(512, 1)
 void Qwen4Sm70FusedHyperMixLocalKernel(
         const float * __restrict__ hyperInput,
@@ -5381,12 +5604,14 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
             StoreGlobalCgS32(&ws->barDpartLocal[clrSlot], 0);
             StoreGlobalCgS32(&ws->barLoraLocal[clrSlot], 0);
         }
-        for (int i = tid; i < 2048; i += 512) {
-            reinterpret_cast<float4 *>(ws->downF32Local[clrSlot])[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        }
-        if (tid < 32) ws->sqSumLocal[clrSlot][tid] = 0.0f;
-        if (tid < 128) {
-            ws->injF32Local[clrSlot][tid >> 5][(tid >> 3) & 3][tid & 7] = 0.0f;
+        if constexpr (!Ordered) {
+            for (int i = tid; i < 2048; i += 512) {
+                reinterpret_cast<float4 *>(ws->downF32Local[clrSlot])[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            if (tid < 32) ws->sqSumLocal[clrSlot][tid] = 0.0f;
+            if (tid < 128) {
+                ws->injF32Local[clrSlot][tid >> 5][(tid >> 3) & 3][tid & 7] = 0.0f;
+            }
         }
     }
 
@@ -5481,7 +5706,11 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
         const float localRmsSq = sq * (1.0f / 32.0f) + eps;
         const float invL = rsqrtf(localRmsSq);
         if (v4 == 0) {
-            atomicAdd(&ws->sqSumLocal[slot][rr * 4 + g], sq);
+            if constexpr (Ordered) {
+                static_cast<Sm70HyperMixWorkspaceOrdered *>(ws)->partial.sq[rr][g][bid] = sq;
+            } else {
+                atomicAdd(&ws->sqSumLocal[slot][rr * 4 + g], sq);
+            }
             sLocalRms[rr][g] = localRmsSq * invL;
         }
         const float4 nw = *reinterpret_cast<const float4 *>(&sNormW[g][v4 * 4]);
@@ -5536,8 +5765,13 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
 #pragma unroll
             for (int gIt = 0; gIt < 4; ++gIt) {
                 const int g = (gIt + (bid & 3)) & 3;
-                atomicAdd(&ws->downF32Local[slot][g][rr][pass * 128 + col],
-                          smem.p2.downPart[g][rr][col] * sLocalRms[rr][g]);
+                if constexpr (Ordered) {
+                    auto &part = static_cast<Sm70HyperMixWorkspaceOrdered *>(ws)->partial.down[rr][bid][g];
+                    part[pass * 128 + col] = smem.p2.downPart[g][rr][col] * sLocalRms[rr][g];
+                } else {
+                    atomicAdd(&ws->downF32Local[slot][g][rr][pass * 128 + col],
+                              smem.p2.downPart[g][rr][col] * sLocalRms[rr][g]);
+                }
             }
         }
         __syncthreads();
@@ -5561,10 +5795,18 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
                     s3 += __shfl_xor_sync(0xffffffffu, s3, d);
                 }
                 if (lane == 0) {
-                    atomicAdd(&ws->injF32Local[slot][j][0][rr], s0 * sLocalRms[rr][0]);
-                    atomicAdd(&ws->injF32Local[slot][j][1][rr], s1 * sLocalRms[rr][1]);
-                    atomicAdd(&ws->injF32Local[slot][j][2][rr], s2 * sLocalRms[rr][2]);
-                    atomicAdd(&ws->injF32Local[slot][j][3][rr], s3 * sLocalRms[rr][3]);
+                    if constexpr (Ordered) {
+                        auto &inj = static_cast<Sm70HyperMixWorkspaceOrdered *>(ws)->partial.inj[rr][j];
+                        inj[0][bid] = s0 * sLocalRms[rr][0];
+                        inj[1][bid] = s1 * sLocalRms[rr][1];
+                        inj[2][bid] = s2 * sLocalRms[rr][2];
+                        inj[3][bid] = s3 * sLocalRms[rr][3];
+                    } else {
+                        atomicAdd(&ws->injF32Local[slot][j][0][rr], s0 * sLocalRms[rr][0]);
+                        atomicAdd(&ws->injF32Local[slot][j][1][rr], s1 * sLocalRms[rr][1]);
+                        atomicAdd(&ws->injF32Local[slot][j][2][rr], s2 * sLocalRms[rr][2]);
+                        atomicAdd(&ws->injF32Local[slot][j][3][rr], s3 * sLocalRms[rr][3]);
+                    }
                 }
             }
         }
@@ -5576,51 +5818,73 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
         atomicAdd(&ws->barDpartLocal[slot], 1);
     }
 
-    if (bid < rows) {
-        const int rr = bid;
-        if (tid == 0) {
-            while (LoadGlobalCgS32(&ws->barDpartLocal[slot]) < 64) {}
-        }
-        __syncthreads();
-        if (tid < 256) {
-            const float i0 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 0]) * (1.0f / float(kHidden)) + eps);
-            const float i1 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 1]) * (1.0f / float(kHidden)) + eps);
-            const float i2 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 2]) * (1.0f / float(kHidden)) + eps);
-            const float i3 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 3]) * (1.0f / float(kHidden)) + eps);
-            const float tot =
-                (LoadGlobalCgF32Early(&ws->downF32Local[slot][0][rr][tid]) * i0 +
-                 LoadGlobalCgF32Early(&ws->downF32Local[slot][1][rr][tid]) * i1) +
-                (LoadGlobalCgF32Early(&ws->downF32Local[slot][2][rr][tid]) * i2 +
-                 LoadGlobalCgF32Early(&ws->downF32Local[slot][3][rr][tid]) * i3);
-            half sh;
-            if constexpr (HasInject) {
-                const float sc = __half2float(__float2half_rn(tot)) * 0.25f;
-                sh = __float2half_rz(sc / (1.0f + __expf(-sc)));
-            } else {
-                const float sc = tot * 0.25f;
-                sh = __float2half_rn(sc / (1.0f + __expf(-sc)));
+    if constexpr (Ordered) {
+        __shared__ HyperMixFold fold;
+        const auto &partials = static_cast<Sm70HyperMixWorkspaceOrdered *>(ws)->partial;
+        const int outRow = bid & 7;
+        const int outTile = bid >> 3;
+        if (outRow < rows) {
+            if (tid == 0) {
+                while (LoadGlobalCgS32(&ws->barDpartLocal[slot]) < 64) {}
             }
-            ws->lowRankLocal[slot][rr][tid] = sh;
-        } else if constexpr (HasInject) {
-            if (tid >= 256 && tid < 260) {
-                const int j = tid - 256;
+            __syncthreads();
+            OrderedHyperMixFold<256, HasInject>(&partials, fold, ws->sqSumLocal[slot],
+                                             injectionOut, outRow, outTile, 0, eps);
+
+            if (tid < 32) ws->lowRankLocal[slot][outRow][outTile * 32 + tid] = fold.out[tid];
+            __syncthreads();
+            if (tid == 0) {
+                FenceGpuSm70();
+                atomicAdd(&ws->barLoraLocal[slot], 1);
+            }
+        }
+    } else {
+        if (bid < rows) {
+            const int rr = bid;
+            if (tid == 0) {
+                while (LoadGlobalCgS32(&ws->barDpartLocal[slot]) < 64) {}
+            }
+            __syncthreads();
+            if (tid < 256) {
                 const float i0 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 0]) * (1.0f / float(kHidden)) + eps);
                 const float i1 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 1]) * (1.0f / float(kHidden)) + eps);
                 const float i2 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 2]) * (1.0f / float(kHidden)) + eps);
                 const float i3 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 3]) * (1.0f / float(kHidden)) + eps);
-                const float iv =
-                    (LoadGlobalCgF32Early(&ws->injF32Local[slot][j][0][rr]) * i0 +
-                     LoadGlobalCgF32Early(&ws->injF32Local[slot][j][1][rr]) * i1) +
-                    (LoadGlobalCgF32Early(&ws->injF32Local[slot][j][2][rr]) * i2 +
-                     LoadGlobalCgF32Early(&ws->injF32Local[slot][j][3][rr]) * i3);
-                const float scaled = __half2float(__float2half_rn(iv)) * 0.25f;
-                injectionOut[rr * 4 + j] = (1.0f / (1.0f + __expf(-scaled))) * 2.0f;
+                const float tot =
+                    (LoadGlobalCgF32Early(&ws->downF32Local[slot][0][rr][tid]) * i0 +
+                     LoadGlobalCgF32Early(&ws->downF32Local[slot][1][rr][tid]) * i1) +
+                    (LoadGlobalCgF32Early(&ws->downF32Local[slot][2][rr][tid]) * i2 +
+                     LoadGlobalCgF32Early(&ws->downF32Local[slot][3][rr][tid]) * i3);
+                half sh;
+                if constexpr (HasInject) {
+                    const float sc = __half2float(__float2half_rn(tot)) * 0.25f;
+                    sh = __float2half_rz(sc / (1.0f + __expf(-sc)));
+                } else {
+                    const float sc = tot * 0.25f;
+                    sh = __float2half_rn(sc / (1.0f + __expf(-sc)));
+                }
+                ws->lowRankLocal[slot][rr][tid] = sh;
+            } else if constexpr (HasInject) {
+                if (tid >= 256 && tid < 260) {
+                    const int j = tid - 256;
+                    const float i0 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 0]) * (1.0f / float(kHidden)) + eps);
+                    const float i1 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 1]) * (1.0f / float(kHidden)) + eps);
+                    const float i2 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 2]) * (1.0f / float(kHidden)) + eps);
+                    const float i3 = rsqrtf(LoadGlobalCgF32Early(&ws->sqSumLocal[slot][rr * 4 + 3]) * (1.0f / float(kHidden)) + eps);
+                    const float iv =
+                        (LoadGlobalCgF32Early(&ws->injF32Local[slot][j][0][rr]) * i0 +
+                         LoadGlobalCgF32Early(&ws->injF32Local[slot][j][1][rr]) * i1) +
+                        (LoadGlobalCgF32Early(&ws->injF32Local[slot][j][2][rr]) * i2 +
+                         LoadGlobalCgF32Early(&ws->injF32Local[slot][j][3][rr]) * i3);
+                    const float scaled = __half2float(__float2half_rn(iv)) * 0.25f;
+                    injectionOut[rr * 4 + j] = (1.0f / (1.0f + __expf(-scaled))) * 2.0f;
+                }
             }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            FenceGpuSm70();
-            atomicAdd(&ws->barLoraLocal[slot], 1);
+            __syncthreads();
+            if (tid == 0) {
+                FenceGpuSm70();
+                atomicAdd(&ws->barLoraLocal[slot], 1);
+            }
         }
     }
 
@@ -5634,7 +5898,8 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
         wuP0[3] = LoadGlobalCsU4(wuBase0 + 3 * 32);
     }
     if (tid == 0) {
-        while (LoadGlobalCgS32(&ws->barLoraLocal[slot]) < rows) {}
+        const int expected = Ordered ? rows * 8 : rows;
+        while (LoadGlobalCgS32(&ws->barLoraLocal[slot]) < expected) {}
         if (bid == 0) StoreGlobalCgS32(&ws->hyperMixLocalSeq, seq);
     }
     __syncthreads();
@@ -5893,15 +6158,18 @@ bool TrySm70FusedHyperMix(
                 constexpr bool HI = decltype(hiTag)::value;
                 constexpr bool AP = decltype(apTag)::value;
                 if (sentPeers.worldSize == 2) {
-                    if (mixedType == FLOAT16) {
-                        Qwen4Sm70FusedHyperMixTp2Kernel<HB, HO, HI, AP, half><<<64, 512, 0, stream>>>(
-                            hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
-                            static_cast<half *>(mixedOut.cudaData), iOut, sentPeers, rows, outProjK, eps);
-                    } else {
-                        Qwen4Sm70FusedHyperMixTp2Kernel<HB, HO, HI, AP, float><<<64, 512, 0, stream>>>(
-                            hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
-                            static_cast<float *>(mixedOut.cudaData), iOut, sentPeers, rows, outProjK, eps);
-                    }
+                    DispatchSm70Reduction([&](auto policy) {
+                        constexpr bool Ordered = decltype(policy)::value;
+                        if (mixedType == FLOAT16) {
+                            Qwen4Sm70FusedHyperMixTp2Kernel<HB, HO, HI, AP, half, Ordered><<<64, 512, 0, stream>>>(
+                                hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
+                                static_cast<half *>(mixedOut.cudaData), iOut, sentPeers, rows, outProjK, eps);
+                        } else {
+                            Qwen4Sm70FusedHyperMixTp2Kernel<HB, HO, HI, AP, float, Ordered><<<64, 512, 0, stream>>>(
+                                hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
+                                static_cast<float *>(mixedOut.cudaData), iOut, sentPeers, rows, outProjK, eps);
+                        }
+                    });
                 } else {
                     if (mixedType == FLOAT16) {
                         Qwen4Sm70FusedHyperMixTp4Kernel<HB, HO, HI, AP, half><<<64, 512, 0, stream>>>(
@@ -5940,15 +6208,18 @@ bool TrySm70FusedHyperMix(
                 constexpr bool HB = decltype(hbTag)::value;
                 constexpr bool HO = decltype(hoTag)::value;
                 constexpr bool HI = decltype(hiTag)::value;
-                if (mixedType == FLOAT16) {
-                    Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, half><<<64, 512, 0, stream>>>(
-                        hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
-                        static_cast<half *>(mixedOut.cudaData), iOut, ws, rows, outProjK, eps);
-                } else {
-                    Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, float><<<64, 512, 0, stream>>>(
-                        hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
-                        static_cast<float *>(mixedOut.cudaData), iOut, ws, rows, outProjK, eps);
-                }
+                DispatchSm70Reduction([&](auto policy) {
+                    constexpr bool Ordered = decltype(policy)::value;
+                    if (mixedType == FLOAT16) {
+                        Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, half, Ordered><<<64, 512, 0, stream>>>(
+                            hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
+                            static_cast<half *>(mixedOut.cudaData), iOut, ws, rows, outProjK, eps);
+                    } else {
+                        Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, float, Ordered><<<64, 512, 0, stream>>>(
+                            hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
+                            static_cast<float *>(mixedOut.cudaData), iOut, ws, rows, outProjK, eps);
+                    }
+                });
             };
             if (!blockInput) {
                 if (injectWeight) launchLocal(std::false_type{}, std::false_type{}, std::true_type{});
@@ -8080,6 +8351,7 @@ void Qwen4Sm70PleProjShardKernel(
 // 1-Barrier exact FP32 PLE: receives peer key/val shards via 16B uint4 sentinel (4x fewer polls!),
 // factors invK*invQ out of pleDot to eliminate Phase 2 + 2nd GridBarrier64 + 512 KiB keyBuf HBM,
 // computes val^2 in Phase 1, and pushes updated residual via 16B uint4 sentinel to Ranks 1..3!
+template <bool Ordered>
 __global__ __launch_bounds__(256, 4)
 void Qwen4Sm70PleTailFusedPeerKernel(
         const float * __restrict__ keyBufRank0,
@@ -8126,9 +8398,9 @@ void Qwen4Sm70PleTailFusedPeerKernel(
 
     const uint64_t step1 = sStep1;
     const int plePage = int(step1 & 3ULL);
-    const int pleSlot = LoadGlobalCgS32(&sent.self->pleSumToggle) & 1;
+    const int pleSlot = Ordered ? 0 : (LoadGlobalCgS32(&sent.self->pleSumToggle) & 1);
     const int clrSlot = pleSlot ^ 1;
-    if (bid == 0 && tid < 128) {
+    if (!Ordered && bid == 0 && tid < 128) {
         sent.self->pleSums[clrSlot][tid >> 5][(tid >> 2) & 7][tid & 3] = 0.0f;
     }
 
@@ -8173,9 +8445,16 @@ void Qwen4Sm70PleTailFusedPeerKernel(
                 dot += __shfl_xor_sync(0xffffffffu, dot, d);
             }
             if (lane == 0) {
-                atomicAdd(&sent.self->pleSums[pleSlot][0][rr][g], sk);
-                atomicAdd(&sent.self->pleSums[pleSlot][1][rr][g], sq);
-                atomicAdd(&sent.self->pleSums[pleSlot][2][rr][g], dot);
+                if constexpr (Ordered) {
+                    auto &parts = static_cast<Sm70HyperMixPeerBufferOrdered *>(sent.self)->plePartial[rr];
+                    parts[g][bid] = sk;
+                    parts[4 + g][bid] = sq;
+                    parts[8 + g][bid] = dot;
+                } else {
+                    atomicAdd(&sent.self->pleSums[pleSlot][0][rr][g], sk);
+                    atomicAdd(&sent.self->pleSums[pleSlot][1][rr][g], sq);
+                    atomicAdd(&sent.self->pleSums[pleSlot][2][rr][g], dot);
+                }
             }
         }
         if (bid < 16) {
@@ -8201,7 +8480,13 @@ void Qwen4Sm70PleTailFusedPeerKernel(
             float sv = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, d);
-            if (lane == 0) atomicAdd(&sent.self->pleSums[pleSlot][3][rr][0], sv);
+            if (lane == 0) {
+                if constexpr (Ordered) {
+                    static_cast<Sm70HyperMixPeerBufferOrdered *>(sent.self)->plePartial[rr][12][bid] = sv;
+                } else {
+                    atomicAdd(&sent.self->pleSums[pleSlot][3][rr][0], sv);
+                }
+            }
         }
     }
     // THE ONLY FULL-GRID BARRIER IN PLE!
@@ -8209,21 +8494,38 @@ void Qwen4Sm70PleTailFusedPeerKernel(
 
     if (bid < 32 && tid == 0) {
         peer.epochs[bid] = PleNextPeerStep(step1);
-        if (bid == 0) StoreGlobalCgS32(&sent.self->pleSumToggle, clrSlot);
+        if (!Ordered && bid == 0) StoreGlobalCgS32(&sent.self->pleSumToggle, clrSlot);
     }
 
+    __shared__ float stableSum[8][13];
+    if constexpr (Ordered) {
+        // Three groups of four statistics, then one value norm from CTAs 0..15.
+        const auto &partial = static_cast<const Sm70HyperMixPeerBufferOrdered *>(sent.self)->plePartial;
+        for (int k = warp; k < rows * 13; k += 8) {
+            const int rr = k / 13;
+            const int type = k % 13;
+            const float *x = &partial[rr][type][lane];
+            float v = 0.f;
+            if (type < 12) v = LoadGlobalCgF32Early(x) + LoadGlobalCgF32Early(x + 32);
+            else if (lane < 16) v = LoadGlobalCgF32Early(x);
+#pragma unroll
+            for (int i = 16; i > 0; i >>= 1) v += __shfl_xor_sync(0xffffffffu, v, i);
+            if (lane == 0) stableSum[rr][type] = v;
+        }
+        __syncthreads();
+    }
     // Phase 3 (zero-barrier): PLEGate prob + analytical invG using factored invK*invQ!
     const float invSqrtH = 1.0f / sqrtf(float(kHidden));
     if (tid < rows * 4) {
         const int rr = tid >> 2;
         const int g = tid & 3;
-        const float invK = rsqrtf(sent.self->pleSums[pleSlot][0][rr][g] * (1.0f / float(kHidden)) + eps);
-        const float invQ = rsqrtf(sent.self->pleSums[pleSlot][1][rr][g] * (1.0f / float(kHidden)) + eps);
-        float gate = (sent.self->pleSums[pleSlot][2][rr][g] * (invK * invQ)) * invSqrtH;
+        const float invK = rsqrtf((Ordered ? stableSum[rr][g] : sent.self->pleSums[pleSlot][0][rr][g]) * (1.0f / float(kHidden)) + eps);
+        const float invQ = rsqrtf((Ordered ? stableSum[rr][4 + g] : sent.self->pleSums[pleSlot][1][rr][g]) * (1.0f / float(kHidden)) + eps);
+        float gate = ((Ordered ? stableSum[rr][8 + g] : sent.self->pleSums[pleSlot][2][rr][g]) * (invK * invQ)) * invSqrtH;
         if (gate != 0.0f) gate = copysignf(sqrtf(fmaxf(fabsf(gate), 1e-6f)), gate);
         const float p = 1.0f / (1.0f + expf(-gate));
         sProb[rr][g] = p;
-        sInvG[rr][g] = rsqrtf((sent.self->pleSums[pleSlot][3][rr][0] * (p * p)) * (1.0f / float(kHidden)) + eps);
+        sInvG[rr][g] = rsqrtf(((Ordered ? stableSum[rr][12] : sent.self->pleSums[pleSlot][3][rr][0]) * (p * p)) * (1.0f / float(kHidden)) + eps);
     }
     __syncthreads();
 
@@ -8414,18 +8716,20 @@ bool TrySm70PleShardedTp4(
             keyBuf, valBuf, ws, peerPtrs, sent, rows, K);
     }
     if (peer.rank == 0) {
-        Qwen4Sm70PleTailFusedPeerKernel<<<64, 256, 0, stream>>>(
-            keyBuf,
-            static_cast<float *>(hyperInput.cudaData),
-            valBuf,
-            static_cast<const float *>(normKey->cudaData),
-            static_cast<const float *>(normQuery->cudaData),
-            static_cast<const float *>(normConv->cudaData),
-            static_cast<const float *>(convWeight->cudaData),
-            static_cast<const float *>(historyIn->cudaData),
-            static_cast<float *>(historyOut->cudaData),
-            normalizedCapture ? static_cast<float *>(normalizedCapture->cudaData) : nullptr,
-            ws, peerPtrs, sent, rows, eps);
+        DispatchSm70Reduction([&](auto policy) {
+            Qwen4Sm70PleTailFusedPeerKernel<decltype(policy)::value><<<64, 256, 0, stream>>>(
+                keyBuf,
+                static_cast<float *>(hyperInput.cudaData),
+                valBuf,
+                static_cast<const float *>(normKey->cudaData),
+                static_cast<const float *>(normQuery->cudaData),
+                static_cast<const float *>(normConv->cudaData),
+                static_cast<const float *>(convWeight->cudaData),
+                static_cast<const float *>(historyIn->cudaData),
+                static_cast<float *>(historyOut->cudaData),
+                normalizedCapture ? static_cast<float *>(normalizedCapture->cudaData) : nullptr,
+                ws, peerPtrs, sent, rows, eps);
+        });
     } else {
         Qwen4Sm70PlePeerRecvResidualKernel<<<32, 256, 0, stream>>>(
             static_cast<float *>(hyperInput.cudaData), peerPtrs, sent.self, rows);
