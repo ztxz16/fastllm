@@ -4457,6 +4457,11 @@ void FastllmNcclBroadcastFrom(void* send, void* recv, int count, int dataType, i
         return;
     }
 #ifndef USE_ROCM
+    if (g_ncclWorldSize == 2 && rootRank == 0 && dataType == fastllm::FLOAT32 &&
+        count <= 65536 && count % 8192 == 0 && FastllmCudaGraphIsCapturingFast() &&
+        FastllmCudaCustomBroadcastFp32(send, recv, count, deviceId)) {
+        return;
+    }
     if (FastllmTryTP2HostBroadcast(send, recv, count, dataType, rootRank, deviceId)) {
         return;
     }

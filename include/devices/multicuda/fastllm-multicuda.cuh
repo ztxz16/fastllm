@@ -53,6 +53,8 @@ bool FastllmCudaCustomAllReduceInit(const std::vector<int>& devices);
 // Disable the published policy, drain the old device group and release all
 // group-owned signal, scratch and pointer-registration allocations.
 void FastllmCudaCustomAllReduceReset();
+// Capture-only TP2 broadcast from rank zero using the tagged peer transport.
+bool FastllmCudaCustomBroadcastFp32(const void *send, void *recv, int count, int device);
 bool FastllmCudaCustomReduceOwnerBF16(void *data, int count, int owner, int device);
 bool FastllmCudaCustomAllReduce(void* data, void* dest, int count,
                                 int dataType, int deviceId);
