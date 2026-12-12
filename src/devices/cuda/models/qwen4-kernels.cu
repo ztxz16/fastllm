@@ -13040,7 +13040,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
             }
         }
     }
-    if (!tileSource && arch == 70 && dim == 256 && groups <= 16 && width > 0) {
+    if (arch == 70 && dim == 256 && groups <= 16 && width > 0) {
         static thread_local int spCarveoutDev = -1;
         if (spCarveoutDev != device) {
             cudaFuncSetAttribute(Qwen4SparseFlashSm70<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -13059,13 +13059,26 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
         auto launchSm70 = [&](auto fp8Tag, auto groupTag) {
             constexpr int pageGroups = decltype(groupTag)::value;
             constexpr bool isFp8 = decltype(fp8Tag)::value;
-            auto launchRows = [&](const int32_t *pagePlanCounts) {
-                Qwen4SparseFlashSm70<isFp8><<<dim3(rows, int(headTiles)), 256, 0, cudaStreamPerThread>>>(
-                    static_cast<const half *>(query.cudaData), prefillKey, prefillValue,
-                    static_cast<const int32_t *>(indices.cudaData), static_cast<half *>(output.cudaData),
+            auto launchRows = [&](const int32_t *pagePlanCounts, int first, int count) {
+                const auto *ids = static_cast<const int32_t *>(indices.cudaData) + size_t(first) * width;
+                if (tileSource) tileSource->StageSelected(ids, count * width, key, value);
+                // Slice the row pointers but keep the original stride between heads.
+                const size_t offset = size_t(first) * dim;
+                Qwen4SparseFlashSm70<isFp8><<<dim3(count, int(headTiles)), 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const half *>(query.cudaData) + offset, prefillKey, prefillValue,
+                    ids, static_cast<half *>(output.cudaData) + offset,
                     rows, heads, groups, key.dims[1], width, key.strides[0], value.strides[0],
                     roundedScale, layout, pagePlanCounts);
             };
+            // A shared one-token page table may be repopulated between query
+            // tiles. Keep each row's reduction independent of tile boundaries.
+            if (address.pageLen == 1 && key.cudaData == value.cudaData) {
+                const int step = tileSource ? tileRows : rows;
+                for (int first = 0; first < rows; first += step)
+                    launchRows(nullptr, first, std::min(step, rows - first));
+                AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 SM70 paged sparse prefill launch failed.");
+                return;
+            }
             const int numPages = (key.dims[1] + 3) / 4;
             if (groups == pageGroups && rows >= 16 && numPages > 0 && numPages <= 16384) {
                 const int numGroups = (rows + 7) / 8;
@@ -13095,7 +13108,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
                         planPages, planMasks, planCounts, static_cast<half *>(output.cudaData),
                         rows, heads, numPages, key.strides[0], value.strides[0],
                         roundedScale, layout, pageShift, pageMask);
-                    launchRows(planCounts);
+                    launchRows(planCounts, 0, rows);
                     const auto err = cudaGetLastError();
                     if (ownPlan) DeviceSync();
                     FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
@@ -13103,7 +13116,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
                     return;
                 }
             }
-            launchRows(nullptr);
+            launchRows(nullptr, 0, rows);
             AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 SM70 fused sparse prefill launch failed.");
         };
         if (address.fp8 || address.fp4Blocks) {
