@@ -14,12 +14,12 @@ import signal
 import sys
 import time
 import urllib.error
-import urllib.request
 import uuid
 
 from run_process_tp import ROOT, capture, case_process, save_report, wait_case
 from run_weight_offload import ENABLE, PAGE, routed_fixture
 from run_qwen3_shards import partition, save_fixture
+from fastllm_pytools.pd.http import rpc
 
 EXPERT = 'model.layers.0.mlp.experts.0.down_proj.weight'
 ATTENTION = 'model.layers.3.self_attn.o_proj.weight'
@@ -44,6 +44,29 @@ def verify_service(role, log, tensors, places, world):
             expected.add((str(rank), name, place, str(len(payload)), f'{digest:016x}'))
     if len(records) != len(expected) or set(records) != expected:
         raise AssertionError(f'{role}: wrong rank/placement/content, expected={expected} observed={records}')
+
+
+def probe_health(role, port, token):
+    """/**
+     * 使用正式 PD 控制接口检查启动状态。鉴权失败或响应不符时立即报错。
+     * @param role 预期的服务角色 p 或 d。
+     * @param port 本机服务的监听端口。
+     * @param token 启动该服务时传入的认证令牌。
+     * @return 健康响应。连接尚未建立、超时或 HTTP 503 时返回 None 供调用方重试。
+     */"""
+    try:
+        health = rpc(f'http://127.0.0.1:{port}', '/health', token=token, timeout=1)
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code != 503:
+            raise RuntimeError(f'{role}: /health HTTP {error.code}') from error
+        return None
+    except (urllib.error.URLError, TimeoutError):
+        return None
+
+    if health.get('role') != role or health.get('healthy') is not True:
+        raise RuntimeError(f'{role}: invalid /health response')
+    return health
 
 
 def service(stack, root, model, build, role, devices, tp, flags, expected_error, timeout):
@@ -85,16 +108,12 @@ def service(stack, root, model, build, role, devices, tp, flags, expected_error,
                     raise AssertionError('D opened a worker before rejecting its configuration')
                 return None
             raise RuntimeError(f'{role}: exit={code}, see {path}')
-        try:
-            with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=1) as answer:
-                health = json.load(answer)
-            if health.get('role') == role and health.get('healthy'):
-                if expected_error:
-                    raise AssertionError(f'{role} unexpectedly became ready')
-                (path / 'health.json').write_text(json.dumps(health))
-                return health
-        except (urllib.error.URLError, TimeoutError):
-            pass
+        health = probe_health(role, port, env['FT_PD_TOKEN'])
+        if health is not None:
+            if expected_error:
+                raise AssertionError(f'{role} unexpectedly became ready')
+            (path / 'health.json').write_text(json.dumps(health))
+            return health
         time.sleep(.2)
     raise TimeoutError(f'{role} startup exceeded {timeout} seconds')
 
