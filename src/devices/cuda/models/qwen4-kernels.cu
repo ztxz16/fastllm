@@ -1355,6 +1355,16 @@ namespace {
         return cache.isPagedKVCache ? cache.pagedKVCacheData->cudaData : cache.cudaData;
     }
 
+    static void *Qwen4BorrowSparsePlan(const fastllm::Data &value, size_t bytes, bool &own) {
+        size_t available = 0;
+        void *plan = FastllmBorrowCudaTempBuffer(bytes, &available, &own);
+        if (plan && (available < bytes || !fastllm::qwen4::QsaPlanFits(plan, bytes, Qwen4CachePayload(value)))) {
+            FastllmReleaseCudaTempBuffer(plan, own);
+            return nullptr;
+        }
+        return plan;
+    }
+
     Qwen4CacheAddress Qwen4GetCacheAddress(const fastllm::Data &key,
                                            const fastllm::Data &value) {
         Qwen4CacheAddress address;
@@ -12558,10 +12568,9 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
         const size_t ovGroupsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
         const size_t ovCountBytes = 256;
         const size_t planNeed = pagesBytes + masksBytes + countsBytes + ovGroupsBytes + ovCountBytes;
-        size_t planAvail = 0;
         bool ownPlan = false;
-        void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
-        if (planScratch && planAvail >= planNeed) {
+        void *planScratch = Qwen4BorrowSparsePlan(value, planNeed, ownPlan);
+        if (planScratch) {
             auto *base = static_cast<uint8_t *>(planScratch);
             auto *planPages = reinterpret_cast<int32_t *>(base);
             auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);
@@ -12719,13 +12728,9 @@ bool TryGatedSparsePrefillOutProj(const Data &query, const Data &key, const Data
     const size_t ovGroupsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
     const size_t ovCountBytes = 256;
     const size_t planNeed = pagesBytes + masksBytes + countsBytes + ovGroupsBytes + ovCountBytes;
-    size_t planAvail = 0;
     bool ownPlan = false;
-    void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
-    if (!planScratch || planAvail < planNeed) {
-        if (planScratch) FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
-        return false;
-    }
+    void *planScratch = Qwen4BorrowSparsePlan(value, planNeed, ownPlan);
+    if (!planScratch) return false;
 
     output.dataType = FLOAT16;
     output.UpdateUnitSize();
@@ -12951,10 +12956,9 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
                 const size_t ovGroupsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
                 const size_t ovCountBytes = 256;
                 const size_t planNeed = pagesBytes + masksBytes + countsBytes + ovGroupsBytes + ovCountBytes;
-                size_t planAvail = 0;
                 bool ownPlan = false;
-                void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
-                if (planScratch && planAvail >= planNeed) {
+                void *planScratch = Qwen4BorrowSparsePlan(value, planNeed, ownPlan);
+                if (planScratch) {
                     const float roundedScale = __half2float(__float2half_rn(scale));
                     const uint64_t keyStride = key.strides.empty() ? 0ULL : key.strides[0];
                     const uint64_t valueStride = value.strides.empty() ? 0ULL : value.strides[0];
@@ -13027,10 +13031,9 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
                 const size_t masksBytes = (size_t(numGroups) * numPages * sizeof(uint32_t) + 255) & ~size_t(255);
                 const size_t countsBytes = (size_t(numGroups) * sizeof(int32_t) + 255) & ~size_t(255);
                 const size_t planNeed = pagesBytes + masksBytes + countsBytes;
-                size_t planAvail = 0;
                 bool ownPlan = false;
-                void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
-                if (planScratch && planAvail >= planNeed) {
+                void *planScratch = Qwen4BorrowSparsePlan(value, planNeed, ownPlan);
+                if (planScratch) {
                     auto *base = static_cast<uint8_t *>(planScratch);
                     auto *planPages = reinterpret_cast<int32_t *>(base);
                     auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);

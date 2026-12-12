@@ -2,6 +2,8 @@
 #include "models/qwen4_kvmem.h"
 #include "models/qwen4_paged_cache.h"
 #include "models/qwen4_exp.h"
+#include "devices/cuda/cudaworkspace.h"
+#include "devices/cuda/qwen4-qsa-workspace.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -14,6 +16,60 @@
 using namespace fastllm;
 static void Check(bool ok, const char *message) { if (!ok) throw std::runtime_error(message); }
 static void C(cudaError_t e) { Check(e == cudaSuccess, cudaGetErrorString(e)); }
+static void CheckSparseWorkspace() {
+    alignas(256) uint8_t arena[1024];
+    void *tail = qwen4::QsaValueTail(arena, sizeof(arena), 257);
+    Check(tail == arena + 512 && qwen4::QsaPlanFits(arena, 512, tail) &&
+          !qwen4::QsaPlanFits(arena, 513, tail), "page plan overlaps aligned V tail");
+    Check(qwen4::QsaValueTail(arena, sizeof(arena), 1024) == arena &&
+          !qwen4::QsaPlanFits(arena, 1, arena), "full V tail must disable page plan");
+    Check(!qwen4::QsaValueTail(arena, sizeof(arena), 1025) &&
+          !qwen4::QsaValueTail(nullptr, sizeof(arena), 256), "insufficient V arena");
+}
+namespace fastllm {
+struct Qwen4PrefixCacheTestAccess {
+    static void CheckKvPrefill(Qwen4ExpModel &model) {
+        model.servingCache = std::make_shared<Qwen4ExpModel::ServingCache>();
+        auto &slots = model.servingCache->kvPrefillWorkspaces;
+        model.ReserveKvMemPrefill(0, 4096);
+        Check(slots.empty(), "hot KV allocated staging memory");
+        const int oldPage = GetPageLen();
+        const int arch = FastllmCudaRuntimeArch();
+        const bool borrow = model.kvCacheDataType == FP8_E4M3 && (arch == 70 || arch >= 75);
+        if (borrow) {
+            FastllmCudaSetDevice(0);
+            size_t size = 0;
+            Check(FastllmCudaGetFlashInferFloatWorkspace(&size) && size >= 16384 * 128,
+                  "missing sparse prefill workspace");
+            model.num_key_value_heads = 1;
+            model.head_dim = 128;
+            SetPageLen(1);
+        }
+        model.ReserveKvMemPrefill(0, 8193);
+        SetPageLen(oldPage);
+        if (model.kvCacheDataType == FP4_E2M1) {
+            Check(slots.empty(), "FP4 must keep its native cache addressing");
+            return;
+        }
+        auto &arena = slots.at(0).workspace;
+        const size_t stride = GetDataBytes(model.kvCacheDataType, 1,
+                                            model.num_key_value_heads * model.head_dim);
+        Check(arena && arena->Capacity() >= 8193 * stride, "short KV workspace");
+        const size_t capacity = arena->Capacity();
+        if (borrow) Check(capacity == 8194 * stride, "expected one aligned K plane with borrowed V");
+        auto lease = arena;
+        model.ReserveKvMemPrefill(0, 16384);
+        Check(arena == lease, "replaced an active prefill workspace");
+        lease.reset();
+        model.ReserveKvMemPrefill(0, 16384);
+        Check(arena && arena->Capacity() >= 16384 * stride && arena->Capacity() >= capacity,
+              "KV workspace did not grow");
+        auto *base = arena.get();
+        model.ReserveKvMemPrefill(0, 8192);
+        Check(arena.get() == base, "smaller prompt replaced the workspace");
+    }
+};
+}
 static void ModelPolicy(DataType cacheType = FLOAT16) {
     setenv("FASTLLM_EXECUTION_MODE", "auto", 1);
     const auto oldDevices = GetDeviceMap(), oldMoe = GetMoeDeviceMap();
@@ -82,6 +138,7 @@ static void ModelPolicy(DataType cacheType = FLOAT16) {
             bool rejected = false;
             try { base.ConfigureKvMem(cfg); } catch (const std::invalid_argument &) { rejected = true; }
             Check(rejected, "KVMem allowed reconfiguration after warmup");
+            if (placement == 0) Qwen4PrefixCacheTestAccess::CheckKvPrefill(model);
         }
     }
     SetDeviceMap(oldDevices); SetMoeDeviceMap(oldMoe);
@@ -354,6 +411,7 @@ int main(int argc, char **argv) {
             puts("PASS causal split with host-tiered KV and repeated reset");
             return 0;
         }
+        CheckSparseWorkspace();
         ModelPolicy();
         ModelPolicy(FP8_E4M3);
         PrefillAcrossHotWindow(FLOAT16);

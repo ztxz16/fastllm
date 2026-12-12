@@ -412,11 +412,18 @@ namespace fastllm {
             std::vector<std::shared_ptr<Data>> prefixTails;
             // Single-request KVMem can retain the backing store after warmup.
             std::map<int, std::shared_ptr<KvMemCache>> kvMemStorage;
+            // One layer per device. V can reuse the sparse prefill float arena.
+            struct KvPrefillBuffer {
+                size_t requested = 0;
+                bool resizing = false;
+                std::shared_ptr<CudaWorkspace> workspace;
+            };
+            std::map<int, KvPrefillBuffer> kvPrefillWorkspaces;
             // One idle pinned buffer pair per layer, exclusively owned by
             // its next request. The pool never retains logical history.
             std::map<int, std::shared_ptr<QsaHostMirrorTransfer>> qsaHostMirrors;
             std::map<int, std::vector<std::shared_ptr<QsaHostMirrorTransfer>>> qsaHostMirrorExtras;
-            std::mutex qsaHostMirrorMutex;
+            std::mutex qsaMutex;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             std::shared_ptr<const qwen4::PrefillL2Policy> prefillL2;
 #endif
@@ -442,6 +449,7 @@ namespace fastllm {
         void ReserveServingCache(std::vector<std::pair<Data, Data>> &warmupCache);
         void PrepareQsaKvMemCache(int layer, const Data &key, int heads, int requestTokens,
                                     Data &pastKey, Data &pastValue);
+        void ReserveKvMemPrefill(int device, int tokens);
         size_t RetainQsaKvMemStorage(const std::vector<std::pair<Data, Data>> &cache,
                                       const std::shared_ptr<KvMemCache> &mtp,
                                       ServingCache &reserved) const;

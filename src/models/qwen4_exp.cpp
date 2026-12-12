@@ -12052,9 +12052,12 @@ namespace fastllm {
                     // Both ordinary and pipelined prefill know the complete
                     // prompt before their first chunk. Reserve before decode
                     // can cross an aligned QSA compression-group boundary.
+                    const int prompt = std::max(generationConfig.input_token_length, inputIds.dims[1]);
                     GetQsaHostMirror(*requestState, layer)->ReserveForPrefill(
-                        std::max(generationConfig.input_token_length, inputIds.dims[1]),
-                        generationConfig.output_token_limit, indexerHeadDim);
+                        prompt, generationConfig.output_token_limit, indexerHeadDim);
+                    if (kvMemConfig.enabled && servingCache && attentionInput.dataDeviceIds.size() == 1 &&
+                        !FastllmCudaGraphIsCapturingFast())
+                        ReserveKvMemPrefill(attentionInput.dataDeviceIds.front(), prompt);
                 }
 #endif
                 RunFullAttention(layer, attentionInput,

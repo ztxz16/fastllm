@@ -5,7 +5,9 @@
 #include "models/qwen4_paged_cache.h"
 #include "devices/cpu/alivethreadpool.h"
 #ifdef USE_CUDA
+#include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-qsa-workspace.h"
 #include "fastllm-cuda.cuh"
 #endif
 #include <algorithm>
@@ -15,8 +17,147 @@
 #include <numeric>
 
 namespace fastllm {
+#ifdef USE_CUDA
+    static void *Qwen4PrefillValueTail(size_t bytes) {
+#if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
+        return nullptr;
+#else
+        const int arch = FastllmCudaRuntimeArch();
+        if (arch != 70 && arch < 75) return nullptr;
+        size_t capacity = 0;
+        void *arena = FastllmCudaTryGetFlashInferFloatWorkspace(&capacity);
+        return qwen4::QsaValueTail(arena, capacity, bytes);
+#endif
+    }
+
+    void Qwen4ExpModel::ReserveKvMemPrefill(int device, int tokens) {
+        if (tokens <= kvMemConfig.residentTokens || kvCacheDataType == FP4_E2M1) return;
+        const int page = std::max(1, GetPageLen());
+        const int64_t rows = ((int64_t)tokens + page - 1) / page * page;
+        Qwen4CudaDeviceGuard deviceGuard({device});
+        const size_t plane = GetDataBytes(kvCacheDataType, rows, num_key_value_heads * head_dim);
+        // CudaWorkspace rounds capacity down to 256 bytes. An odd page
+        // length and a single 128-wide FP8 head can leave a half block.
+        const size_t required = Qwen4PrefillValueTail(plane) ? plane : 2 * plane;
+        const size_t bytes = (required + 255) & ~size_t(255);
+        std::unique_lock<std::mutex> guard(servingCache->qsaMutex);
+        auto &slot = servingCache->kvPrefillWorkspaces[device];
+        if (slot.requested == bytes || (slot.workspace && slot.workspace->Capacity() >= bytes)) return;
+        if (slot.resizing || slot.workspace.use_count() > 1) return;
+        // CUDA allocation/free may wait for another TP rank using qsaMutex.
+        // Release the old buffer first to avoid a second layer at peak usage.
+        auto workspace = std::move(slot.workspace);
+        slot.resizing = true;
+        slot.requested = bytes;
+        guard.unlock();
+        workspace.reset();
+        try {
+            workspace = std::make_shared<CudaWorkspace>(device, bytes, bytes);
+        } catch (const CudaWorkspaceExhausted &) {
+            // The current live prefix may still fit in the eager allocator.
+        }
+        guard.lock();
+        slot.workspace = std::move(workspace);
+        slot.resizing = false;
+    }
+#endif
+
     namespace {
         constexpr int kQwen4SparsePrefillMinContext = 2048;
+
+#ifdef USE_CUDA
+        // QSA stores hot and host-backed FP16/E4M3 rows in token-major order.
+        // Present those rows to the same paged prefill kernels as device KV.
+        struct Qwen4TieredPrefillView {
+            PagedCacheManager pools[2];
+            Data kv[2];
+            std::shared_ptr<CudaWorkspace> workspace;
+            void *lease = nullptr;
+            bool sharedValue = false;
+
+            void Bind(Qwen4KvMem &storage, const Data &source, bool sparse = false) {
+                Qwen4CudaDeviceGuard guard(source.dataDeviceIds);
+                int pageLen = std::max(1, GetPageLen());
+                const int length = source.dims[1];
+                int pages = (length - 1) / pageLen + 1;
+                const bool hot = storage.HasResidentPrefix(length) &&
+                                 pages * int64_t(pageLen) <= storage.resident;
+                // Copy only the live prefix. A shared V tail is unique on
+                // this device, so lease the entire K workspace in that case.
+                int allocatedPages = pages;
+                bool staged = false;
+                if (!hot && workspace) {
+                    const size_t bytes = GetDataBytes(source.dataType, uint64_t(pages) * pageLen,
+                                                      storage.heads * storage.dim);
+                    void *tail = sparse ? Qwen4PrefillValueTail(bytes) : nullptr;
+                    if (bytes <= workspace->Capacity())
+                        lease = workspace->Allocate(tail ? workspace->Capacity() : 2 * bytes);
+                    if (lease) {
+                        pools[0].cudaData = lease;
+                        pools[1].cudaData = tail ? tail : static_cast<uint8_t *>(lease) + bytes;
+                        sharedValue = tail != nullptr;
+                        pools[0].cudaDataBorrowed = pools[1].cudaDataBorrowed = true;
+                        staged = true;
+                    }
+                }
+                if (!hot && !staged) {
+                    const int step = std::max(1, 32768 / pageLen);
+                    allocatedPages = std::min((storage.capacity - 1) / pageLen + 1,
+                                              (pages - 1) / step * step + step);
+                    const size_t bytes = GetDataBytes(source.dataType, uint64_t(allocatedPages) * pageLen,
+                                                      storage.heads * storage.dim);
+                    staged = true;
+                    for (auto &pool : pools) {
+                        pool.dataDevice = CUDA;
+                        pool.dataDeviceIds = source.dataDeviceIds;
+                        const auto result = FastllmCudaTryMalloc(&pool.cudaData, bytes);
+                        if (result == FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE) { staged = false; break; }
+                        AssertInFastLLM(result == FASTLLM_CUDA_TRY_MALLOC_SUCCESS, "Qwen4 prefill workspace allocation failed.");
+                    }
+                    if (!staged) {
+                        for (auto &pool : pools) pool.FreeSpace();
+                        if (int64_t(pages) * pageLen > storage.capacity)
+                            pageLen = std::gcd(pageLen, storage.capacity);
+                        allocatedPages = pages = (length - 1) / pageLen + 1;
+                    }
+                }
+                for (int i = 0; i < 2; ++i) {
+                    auto &pool = pools[i];
+                    pool.dataType = source.dataType;
+                    pool.UpdateUnitSize();
+                    pool.dataDevice = CUDA;
+                    pool.dataDeviceIds = source.dataDeviceIds;
+                    pool.pageLen = pageLen;
+                    pool.maxPages = allocatedPages;
+                    pool.Resize({allocatedPages, pageLen, storage.heads, storage.dim});
+                    if (!staged) {
+                        pool.cudaData = hot ? (i == 0 ? storage.deviceKey : storage.deviceValue)
+                                            : (i == 0 ? storage.mappedKey : storage.mappedValue);
+                        pool.cudaDataBorrowed = true;
+                    }
+                    auto &view = kv[i];
+                    Qwen4AttachPagedCache(pool, view, i == 0 ? nullptr : kv[0].cudaData);
+                    view.Resize(source.dims);
+                    view.pageIndex.resize(pages);
+                    std::iota(view.pageIndex.begin(), view.pageIndex.end(), 0);
+                    view.lastPageLen = length - (pages - 1) * pageLen;
+                    if (i == 0) Qwen4UpdatePageTable(view);
+                }
+                if (staged)
+                    AssertInFastLLM(storage.StagePrefix(pools[0].cudaData, pools[1].cudaData, length),
+                                    "Qwen4 KVMem prefill staging failed.");
+            }
+
+            ~Qwen4TieredPrefillView() {
+                // The page IDs describe borrowed rows, without a page lease.
+                for (auto &view : kv) view.pageIndex.clear();
+                if (lease) {
+                    Qwen4CudaDeviceGuard guard({workspace->Device()});
+                    workspace->FreeAfterStream(lease, nullptr, true);
+                }
+            }
+        };
+#endif
 
         class Qwen4RangeTask final : public MultiThreadBaseOp {
         public:
@@ -75,7 +216,7 @@ namespace fastllm {
     Qwen4ExpModel::GetQsaHostMirror(RequestState &state, int layer) {
         auto &mirror = state.indexerHostMirrorTransfers[layer];
         if (!mirror && servingCache) {
-            std::lock_guard<std::mutex> guard(servingCache->qsaHostMirrorMutex);
+            std::lock_guard<std::mutex> guard(servingCache->qsaMutex);
             auto &spares = servingCache->qsaHostMirrors;
             const auto found = spares.find(layer);
             if (found != spares.end()) {
@@ -111,7 +252,7 @@ namespace fastllm {
             constexpr int maxMirrorPool = 255;
             const size_t extraLimit = maxBatch > 1
                 ? size_t(std::min(maxMirrorPool, maxBatch - 1)) : 0;
-            std::lock_guard<std::mutex> guard(servingCache->qsaHostMirrorMutex);
+            std::lock_guard<std::mutex> guard(servingCache->qsaMutex);
             if (!servingCache->qsaHostMirrors.count(item.first)) {
                 servingCache->qsaHostMirrors.emplace(item.first, std::move(mirror));
             } else if (extraLimit > 0) {
@@ -1590,49 +1731,87 @@ namespace fastllm {
         const int attentionGroup = query.dims[0] / pastKey.dims[0];
         const float attentionScale =
             1.0f / std::sqrt((float)this->head_dim);
+        Data *keyRows = &pastKey, *valueRows = &pastValue;
+#ifdef USE_CUDA
+        std::unique_ptr<Qwen4TieredPrefillView> tieredView;
+        if (sequence > 1 && !qwen4MtpDecodeEquivalentTarget && qsaDeviceCompatibleMask &&
+            pastKey.dataType != FP4_E2M1 && !FastllmCudaGraphIsCapturingFast()) {
+            if (auto *storage = Qwen4GetKvMem(pastKey)) {
+                tieredView = std::make_unique<Qwen4TieredPrefillView>();
+                if (servingCache && pastKey.dataDeviceIds.size() == 1) {
+                    std::lock_guard<std::mutex> lock(servingCache->qsaMutex);
+                    auto it = servingCache->kvPrefillWorkspaces.find(pastKey.dataDeviceIds.front());
+                    if (it != servingCache->kvPrefillWorkspaces.end())
+                        tieredView->workspace = it->second.workspace;
+                }
+                const bool sparse = batch == 1 && sequence >= 32 && !qsaIndices.dims.empty() &&
+                    query.dataDevice == CUDA && query.dataType == FLOAT16 &&
+                    previousLength >= std::max(indexerBudget, kQwen4SparsePrefillMinContext);
+                tieredView->Bind(*storage, pastKey, sparse);
+                keyRows = &tieredView->kv[0];
+                valueRows = &tieredView->kv[1];
+            }
+        }
+#endif
         if (!qsaIndices.dims.empty()) {
-            bool splitCausalAttention = false;
+            bool contextReady = false;
 #ifdef USE_CUDA
             if (batch == 1 && qsaDeviceCompatibleMask && query.dataDevice == DataDevice::CUDA) {
                 Qwen4CudaDeviceGuard deviceGuard(query.dataDeviceIds);
                 if (sequence > 1) {
                     if (!outputProjectionInput) {
                         fusedOutProj = qwen4::TryGatedSparsePrefillOutProj(
-                            query, pastKey, pastValue, qsaIndices, packedGate ? qGate : gate,
+                            query, *keyRows, *valueRows, qsaIndices, packedGate ? qGate : gate,
                             this->weight[attention + "o_proj.weight"], output, attentionScale);
                         fusedOutput = fusedOutProj;
                     }
                     if (!fusedOutput) {
                         fusedOutput = FastllmCudaQwen4GatedSparsePrefill(
-                            query, pastKey, pastValue, qsaIndices, packedGate ? qGate : gate, gatedContext, attentionScale);
+                            query, *keyRows, *valueRows, qsaIndices, packedGate ? qGate : gate, gatedContext, attentionScale);
                     }
                 }
-                if (!fusedOutput) {
+                if (!fusedOutput && tieredView && tieredView->sharedValue) {
+                    // The native sparse kernels protect V from their page plans.
+                    // Generic attention may need the entire FlashInfer arena.
+                    context.dataType = query.dataType;
+                    context.UpdateUnitSize();
+                    context.dataDevice = CUDA;
+                    context.dataDeviceIds = query.dataDeviceIds;
+                    contextReady = FastllmCudaQwen4SparsePrefill(query, *keyRows, *valueRows,
+                        qsaIndices, context, attentionGroup, attentionScale);
+                    if (!contextReady) {
+                        tieredView = std::make_unique<Qwen4TieredPrefillView>();
+                        tieredView->Bind(*Qwen4GetKvMem(pastKey), pastKey);
+                        keyRows = &tieredView->kv[0];
+                        valueRows = &tieredView->kv[1];
+                    }
+                } else if (!fusedOutput) {
                     if (packedGate && !qwen4::KeepPackedQsaGate()) unpackGate();
-                    splitCausalAttention = FastllmCudaQwen4CausalPrefill(
-                        query, pastKey, pastValue, qsaIndices, context, attentionGroup,
+                    contextReady = FastllmCudaQwen4CausalPrefill(
+                        query, *keyRows, *valueRows, qsaIndices, context, attentionGroup,
                         attentionScale, previousLength,
                         std::max(this->indexerBudget, kQwen4SparsePrefillMinContext));
                 }
             }
 #endif
-            if (!splitCausalAttention && !fusedOutput) {
-                Qwen4SparseAttention(query, pastKey, pastValue,
+            if (!contextReady && !fusedOutput) {
+                Qwen4SparseAttention(query, *keyRows, *valueRows,
                                      qsaIndices, attentionGroup,
                                      attentionScale, context);
             }
-        } else if (Qwen4IsPagedKV(pastKey) || pastKey.kvMemCache || quantizedKV) {
+        } else if (Qwen4IsPagedKV(*keyRows) || keyRows->kvMemCache || quantizedKV) {
+            Data &readKey = *keyRows, &readValue = *valueRows;
             const bool pagedDenseTypeOk =
                 query.dataType == FLOAT16
 #ifdef USE_CUDA
                 || (query.dataType == BFLOAT16 && FastllmCudaFlashInferSupported())
 #endif
                 ;
-            if (Qwen4IsPagedKV(pastKey) && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
-                pastKey.pageIndex == pastValue.pageIndex && pagedDenseTypeOk) {
+            if (Qwen4IsPagedKV(readKey) && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
+                readKey.pageIndex == readValue.pageIndex && pagedDenseTypeOk) {
                 Data qs, ps, pages, last;
-                GeneratePagedBatchParams(query, {&pastKey}, 1, qs, ps, pages, last, {sequence});
-                AttentionPagedBatch(query, pastKey, pastValue, qs, ps, pages, last,
+                GeneratePagedBatchParams(query, {&readKey}, 1, qs, ps, pages, last, {sequence});
+                AttentionPagedBatch(query, readKey, readValue, qs, ps, pages, last,
                                     context, attentionGroup, attentionScale, 1);
                 // Paged attention returns [tokens, heads, dim]; Qwen4's output
                 // fusion consumes the same head-major layout as dense attention.
@@ -1641,22 +1820,25 @@ namespace fastllm {
 #ifdef USE_CUDA
                 // Arbitrary masks and short masked QSA use the original dense
                 // operation. Materialize logical rows, never the reserved capacity.
-                Data indices(INT32, {1, pastKey.dims[1]});
+                Data indices(INT32, {1, readKey.dims[1]});
                 indices.Allocate();
-                std::iota((int*)indices.cpuData, (int*)indices.cpuData + pastKey.dims[1], 0);
-                indices.ToDevice(DataDevice::CUDA, pastKey.dataDeviceIds);
-                Data denseKey(query.dataType, pastKey.dims), denseValue(query.dataType, pastValue.dims);
-                denseKey.ToDevice(DataDevice::CUDA, pastKey.dataDeviceIds, false);
-                denseValue.ToDevice(DataDevice::CUDA, pastValue.dataDeviceIds, false);
+                std::iota((int*)indices.cpuData, (int*)indices.cpuData + readKey.dims[1], 0);
+                indices.ToDevice(DataDevice::CUDA, readKey.dataDeviceIds);
+                Data denseKey(query.dataType, readKey.dims), denseValue(query.dataType, readValue.dims);
+                denseKey.ToDevice(DataDevice::CUDA, readKey.dataDeviceIds, false);
+                denseValue.ToDevice(DataDevice::CUDA, readValue.dataDeviceIds, false);
                 denseKey.Allocate();
                 denseValue.Allocate();
-                AssertInFastLLM(FastllmCudaQwen4GatherKV(pastKey, pastValue, indices, denseKey, denseValue),
+                AssertInFastLLM(FastllmCudaQwen4GatherKV(readKey, readValue, indices, denseKey, denseValue),
                                 "Qwen4 masked paged attention gather failed.\n");
-                Attention(query, denseKey, denseValue, qsaMask, context, attentionGroup, attentionScale, 1);
+                // An empty QSA mask represents the causal prefix. The dense
+                // backend needs the causal flag when reading a multi-row chunk.
+                const int maskType = readKey.kvMemCache && qsaDeviceCompatibleMask && qsaMask.dims.empty() ? 0 : 1;
+                Attention(query, denseKey, denseValue, qsaMask, context, attentionGroup, attentionScale, maskType);
 #endif
             }
         } else {
-            Attention(query, pastKey, pastValue, qsaMask, context,
+            Attention(query, *keyRows, *valueRows, qsaMask, context,
                       attentionGroup, attentionScale, 1);
         }
 #ifdef USE_CUDA
