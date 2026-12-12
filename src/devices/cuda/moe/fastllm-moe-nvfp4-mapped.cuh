@@ -199,14 +199,21 @@ struct MappedNVFP4Source {
         std::sort(ranges.begin(), ranges.end(), [](const Range &a, const Range &b) { return a.begin < b.begin; });
         const size_t chunk = std::min<size_t>(64u << 20, budget) / page * page;
         if (!chunk) return;
+        // Canonical Exchange prefill copies whole matrices. Only the NVFP4
+        // uploader can split a copy across registrations. The page budget
+        // above still applies to matrices larger than the chunk target.
+        const bool wholeMatrix = group.exchange && group.layout.weightType != fastllm::NVFP4_BLOCK_16_E4M3;
         size_t first = 0;
         for (const auto &r : ranges) {
-            if (segments.empty() || r.begin / page >= (segments.back().end + page - 1) / page)
+            if (segments.empty() || r.begin / page >= (segments.back().end + page - 1) / page ||
+                (wholeMatrix && r.begin >= segments.back().end && r.end - segments.back().begin > chunk)) {
                 segments.push_back({r.begin, r.begin});
+            }
             while (segments.back().end < r.end) {
                 auto &s = segments.back();
                 const auto pageBegin = s.begin / page * page;
-                s.end += std::min<size_t>(r.end - s.end, chunk - (s.end - pageBegin));
+                if (wholeMatrix) s.end = r.end;
+                else s.end += std::min<size_t>(r.end - s.end, chunk - (s.end - pageBegin));
                 s.pageBytes = (s.end + page - 1) / page * page - pageBegin;
                 if (s.end < r.end) segments.push_back({s.end, s.end});
             }

@@ -1310,6 +1310,43 @@ static void CpuExpertReference(const float *input, float *output,
             1, inter, hidden, 0, hidden / nodes).Run();
 }
 
+static void CheckExchangeRegistrationBoundary() {
+    using namespace fastllm;
+    // A 66 MiB gate/up matrix necessarily crosses the old 64 MiB cut,
+    // regardless of the address returned by the host allocator.
+    constexpr int experts = 16, hidden = 4096, inter = 4224;
+    const std::vector<int> gateDims{2 * inter, hidden}, downDims{hidden, inter};
+    std::vector<std::unique_ptr<Data>> owned;
+    std::vector<Data *> table(2 * (1 + experts));
+    for (int i = 2; i < int(table.size()); ++i) {
+        owned.push_back(std::make_unique<Data>(FLOAT16, i % 2 ? downDims : gateDims));
+        table[i] = owned.back().get();
+        table[i]->Allocate(false);
+        std::memset(table[i]->cpuData, i, table[i]->GetBytes());
+    }
+    SetMoeCudaCacheBytes(experts * (table[2]->GetBytes() + table[3]->GetBytes()));
+    constexpr int coldGate = 2 * experts;
+    auto *source = table[coldGate]->cpuData;
+    const size_t bytes = table[coldGate]->GetBytes();
+    Data target(FLOAT16, gateDims);
+    Gpu(target);
+    std::vector<uint8_t> result(bytes);
+    Require(PrepareMoeExchange({table}, {"cpu"}, 0, 1), "large typed exchange not mounted");
+    // An unregistered source would bypass the boundary check entirely.
+    void *alias = nullptr;
+    const bool mapped = cudaHostGetDevicePointer(&alias, source, 0) == cudaSuccess && alias;
+    const bool copied = mapped &&
+        cudaMemcpy(target.cudaData, source, bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpyAsync(target.cudaData, source, bytes, cudaMemcpyHostToDevice, cudaStreamPerThread) == cudaSuccess &&
+        cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess &&
+        cudaMemcpy(result.data(), target.cudaData, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    FastllmCudaReleaseMoeCache(table.data(), int(table.size()));
+    Require(mapped, "cold expert matrix was not mapped");
+    Require(copied, "whole expert upload crossed a CUDA host registration");
+    Require(std::all_of(result.begin(), result.end(), [](uint8_t v) { return v == coldGate; }),
+            "whole expert upload changed payload bytes");
+}
+
 static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGML_TYPE_Q4_K) {
     using namespace fastllm;
     constexpr int dim = 256, experts = 24, topk = 4;
@@ -2372,6 +2409,10 @@ int main(int argc, char **argv) {
             fastllm::SetThreads(4);
             RunPrefillCached(0, true);
             std::puts("PASS: native cached GGUF prefill, independent CPU oracle and cache reuse"); return 0;
+        }
+        if (argc > 1 && std::strcmp(argv[1], "--exchange-registration") == 0) {
+            CheckExchangeRegistrationBoundary();
+            std::puts("PASS: whole expert uploads fit their host registration"); return 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--typed-exchange") == 0) {
             for (auto type : {fastllm::FLOAT16, fastllm::FP8_E4M3, fastllm::DATA_GGUF_FORMAT}) CheckTypedExchange(type);
