@@ -12947,6 +12947,13 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
         AssertInFastLLM(tiered->StagePrefix(stagedKey.cudaData, stagedValue.cudaData, key.dims[1]),
             "Qwen4 KVMem prefill staging failed.");
     }
+    // A staged prefix and a fully resident prefix both have contiguous
+    // token-major rows. Use the same attention math as device-only KV.
+    auto layout = address;
+    layout.residentSlots = nullptr;
+    layout.contiguousTokenMajor = tiered != nullptr;
+    const void *prefillKey = stage ? stagedKey.cudaData : keyData;
+    const void *prefillValue = stage ? stagedValue.cudaData : valueData;
     if (!tileSource && arch >= 80 && dim == 256 && groups == 8 && rows >= 16 && width > 0 &&
         (!tiered || address.fp8 || address.fp4Blocks)) {
         using namespace qwen4_prefill;
@@ -13013,15 +13020,10 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
                         planPages, planMasks, planCounts,
                         rows, width, key.dims[1], numPages, maxPlanPages,
                         overflowGroups, overflowCount);
-                    // Prefix-resident and staged KVMem buffers have the same token-major rows.
-                    // Their physical FP4 scale blocks stay row-local in both cases.
-                    auto layout = address;
-                    layout.residentSlots = nullptr;
-                    layout.contiguousTokenMajor = tiered != nullptr;
                     auto launch = [&](auto fp8) {
                         LaunchUnionPrefill<decltype(fp8)::value, false, half>(
                             static_cast<const half *>(query.cudaData),
-                            stage ? stagedKey.cudaData : keyData, stage ? stagedValue.cudaData : valueData,
+                            prefillKey, prefillValue,
                             static_cast<const int *>(indices.cudaData), nullptr, static_cast<half *>(output.cudaData),
                             planPages, planMasks, planCounts, rows, heads, int(key.dims[0]), groups, key.dims[1], width,
                             maxPlanPages, keyStride, valueStride, roundedScale, layout, fallbackShared,
@@ -13038,7 +13040,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
             }
         }
     }
-    if (!tileSource && arch == 70 && !tiered && dim == 256 && groups <= 16 && width > 0) {
+    if (!tileSource && arch == 70 && dim == 256 && groups <= 16 && width > 0) {
         static thread_local int spCarveoutDev = -1;
         if (spCarveoutDev != device) {
             cudaFuncSetAttribute(Qwen4SparseFlashSm70<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -13059,10 +13061,10 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
             constexpr bool isFp8 = decltype(fp8Tag)::value;
             auto launchRows = [&](const int32_t *pagePlanCounts) {
                 Qwen4SparseFlashSm70<isFp8><<<dim3(rows, int(headTiles)), 256, 0, cudaStreamPerThread>>>(
-                    static_cast<const half *>(query.cudaData), keyData, valueData,
+                    static_cast<const half *>(query.cudaData), prefillKey, prefillValue,
                     static_cast<const int32_t *>(indices.cudaData), static_cast<half *>(output.cudaData),
                     rows, heads, groups, key.dims[1], width, key.strides[0], value.strides[0],
-                    roundedScale, address, pagePlanCounts);
+                    roundedScale, layout, pagePlanCounts);
             };
             const int numPages = (key.dims[1] + 3) / 4;
             if (groups == pageGroups && rows >= 16 && numPages > 0 && numPages <= 16384) {
@@ -13089,10 +13091,10 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
                     }
                     const dim3 grid(numGroups, int(key.dims[0]));
                     Qwen4SparseFlashPage4Sm70<isFp8, pageGroups><<<grid, 256, 0, cudaStreamPerThread>>>(
-                        static_cast<const half *>(query.cudaData), keyData, valueData,
+                        static_cast<const half *>(query.cudaData), prefillKey, prefillValue,
                         planPages, planMasks, planCounts, static_cast<half *>(output.cudaData),
                         rows, heads, numPages, key.strides[0], value.strides[0],
-                        roundedScale, address, pageShift, pageMask);
+                        roundedScale, layout, pageShift, pageMask);
                     launchRows(planCounts);
                     const auto err = cudaGetLastError();
                     if (ownPlan) DeviceSync();

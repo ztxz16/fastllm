@@ -265,9 +265,10 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
            device, heads, dim, rows, length, group);
     constexpr int width = 2051;
     KvMemConfig cfg;
-    cfg.enabled = true; cfg.maxTokens = length; cfg.residentTokens = resident;
+    // A fully resident prompt can still occupy only part of the configured cache.
+    cfg.enabled = true; cfg.maxTokens = std::max(length, 2 * resident); cfg.residentTokens = resident;
     auto owner = std::make_shared<Qwen4KvMem>(cfg, cacheType, heads, dim, device);
-    Check(owner->gpuBytes < size_t(2) * length * heads * dim * 2, "unbounded device KV allocation");
+    Check(owner->gpuBytes < size_t(2) * cfg.maxTokens * heads * dim * 2, "unbounded device KV allocation");
     Data k(FLOAT16, {heads, length, dim}), v(FLOAT16, k.dims),
          hk(cacheType, {heads, 0, dim}), hv(cacheType, hk.dims);
     GPU(k, device); GPU(v, device);
@@ -471,18 +472,22 @@ int main(int argc, char **argv) {
             Run(0, 2, 128, 1, 4, 4, 16384, false, FP4_E2M1);
             Run(0, 2, 128, 32, 1024, 4, 8192, false, FP4_E2M1);
             Run(0, 2, 128, 256, 1024, 4, 4225, true, FP4_E2M1);
-            if (arch >= 80) {
+            if (arch == 70 || arch >= 80) {
                 for (auto type : {FP8_E4M3, FP4_E2M1}) {
                     Run(0, 2, 256, 32, 1024, 8, 8192, false, type);
                     Run(0, 2, 256, 32, 2048, 8, 2048, false, type);
                 }
             }
         };
-        if (argc == 2 && std::strcmp(argv[1], "--fp4") == 0) {
+        if ((arch < 75 && argc == 1) || (argc == 2 && std::strcmp(argv[1], "--fp4") == 0)) {
             fp4Tests();
+            if (arch == 70 && argc == 1) {
+                Run(0, 2, 256, 32, 1024, 4, 8192);
+                Run(0, 2, 256, 32, 2048, 4, 2048);
+            }
+            puts("PASS exact QSA host/device storage including FP4 KV");
             return 0;
         }
-        if (arch < 75) { fp4Tests(); return 0; }
         if (argc == 2 && std::strcmp(argv[1], "--pin-recovery") == 0) {
             // Each K/V allocation crosses several bounded registrations.
             // Random sparse selection, eviction, rollback and graph replay
