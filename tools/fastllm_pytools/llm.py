@@ -582,6 +582,9 @@ fastllm_lib.supports_kvmem_prefix_cache_llm_model.restype = ctypes.c_bool
 fastllm_lib.set_kvmem_llm_model.argtypes = (
     [ctypes.c_int, ctypes.c_bool] + [ctypes.c_int] * 6 + [ctypes.c_uint64, ctypes.c_int])
 fastllm_lib.set_kvmem_llm_model.restype = ctypes.c_char_p
+if hasattr(fastllm_lib, "get_kvmem_host_bytes_llm_model"):
+    fastllm_lib.get_kvmem_host_bytes_llm_model.argtypes = [ctypes.c_int]
+    fastllm_lib.get_kvmem_host_bytes_llm_model.restype = ctypes.c_uint64
 if hasattr(fastllm_lib, "set_kvmem_llm_model_v2"):
     fastllm_lib.set_kvmem_llm_model_v2.argtypes = fastllm_lib.set_kvmem_llm_model.argtypes + [ctypes.c_int]
     fastllm_lib.set_kvmem_llm_model_v2.restype = ctypes.c_char_p
@@ -3765,6 +3768,10 @@ class model:
                   prefill_tokens=512, host_mib=8192, retrieval_interval=64, sliding_host_tokens=0):
         """Opt into host-backed KV before warmup.
 
+        host_mib="auto" sizes the KV backing using the model's native
+        validation, including page alignment and speculative workspace.
+        It does not limit other host allocations such as the QSA index.
+
         Inkling keeps full global KV and bounded sliding KV in mapped host memory and caches
         resident_tokens per request and layer on CUDA, sharded under TP. Target
         KV can be FP16/BF16/FP32/FP8, draft KV is FP16. host_mib budgets all
@@ -3775,12 +3782,13 @@ class model:
         Qwen3/3.5 use sparse retrieval on one GPU, changing attention once the
         resident budget is exceeded. FP16/BF16 activations support matching KV or FP8 E4M3 KV.
         Qwen3.5 also supports DFlash/MTP.
-        Qwen4/QSA in Hybrid execution mode keeps the original selection and stores
+        Qwen4/QSA in GPU or Hybrid execution mode keeps the original selection and stores
         FP16, FP8 E4M3 or block-scaled FP4 E2M1 KV in pinned host memory, caching at most resident_tokens per layer
-        on its CUDA device. Prefill temporarily stages one full attention layer
-        on each device, reusing that workspace between layers. This also supports
+        on its CUDA device. Prefill stages at most one full attention layer per
+        device. Causal FP16/E4M3 prefill can read mapped KV directly when the
+        staging allocation does not fit. This also supports
         PP/TP and CUDA Graph; sink/recent/retrieval policy parameters do not apply
-        to native QSA. Pure GPU and CPU execution modes do not enable Qwen4 KVMem.
+        to native QSA. Fully CUDA-resident experts keep the GPU execution path.
         Qwen4 resident_tokens is per request and must be divisible by 4. Set
         max_batch before KVMem to serve concurrent requests. max_tokens bounds
         each request and --tokens bounds their combined KV reservation (default:
@@ -3805,11 +3813,17 @@ class model:
             raise TypeError("enabled must be bool")
         if any(type(value) is not int or not 0 <= value <= 2147483647 for value in (*values, sliding_host_tokens)):
             raise ValueError("KVMem token budgets must be nonnegative 32-bit integers")
-        if type(host_mib) is not int or not 0 < host_mib < (1 << 44):
-            raise ValueError("host_mib must be a positive integer below 2**44")
+        if host_mib == "auto":
+            if not hasattr(fastllm_lib, "get_kvmem_host_bytes_llm_model"):
+                raise ValueError("Automatic KVMem host sizing requires an updated FastLLM library")
+            host_bytes = (1 << 64) - 1
+        elif type(host_mib) is int and 0 < host_mib < (1 << 44):
+            host_bytes = host_mib << 20
+        else:
+            raise ValueError("host_mib must be 'auto' or a positive integer below 2**44")
         if type(retrieval_interval) is not int or not 1 <= retrieval_interval <= 2147483647:
             raise ValueError("retrieval_interval must be a positive 32-bit integer")
-        params = (self.model, enabled, *values, host_mib << 20, retrieval_interval)
+        params = (self.model, enabled, *values, host_bytes, retrieval_interval)
         if hasattr(fastllm_lib, "set_kvmem_llm_model_v2"):
             error = fastllm_lib.set_kvmem_llm_model_v2(*params, sliding_host_tokens)
         else:
@@ -3821,10 +3835,14 @@ class model:
             error = fastllm_lib.set_kvmem_llm_model(*params)
         if error:
             raise ValueError(error.decode("utf-8", errors="replace"))
+        if enabled and host_mib == "auto":
+            host_bytes = fastllm_lib.get_kvmem_host_bytes_llm_model(self.model)
+            print(f"[Fastllm] KVMem: max_tokens={max_tokens}, resident_tokens={resident_tokens} "
+                  f"per request, host KV budget={host_bytes / (1 << 20):.2f} MiB", flush=True)
         archive = getattr(self, "_weight_archive", None)
         if enabled and archive and self.get_type() == "qwen4_exp" and sys.platform.startswith("linux"):
             from .hybrid_auto import make_room_for_pinned_kv
-            make_room_for_pinned_kv(archive, host_mib << 20)
+            make_room_for_pinned_kv(archive, host_bytes)
         self.kvmem_enabled = enabled
         if enabled and not fastllm_lib.supports_kvmem_prefix_cache_llm_model(self.model):
             self.save_history = False

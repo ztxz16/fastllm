@@ -291,6 +291,56 @@ def _deepseek_priority(candidate, model, backend=None):
     return memory.interactive_moe_priority(chunk, cache, 4096 if streamed_disk else 1024)
 
 
+def _requested_qsa_pool(args, model):
+    """Consume an explicit Qwen4 hot-cache size on the private planning copy."""
+    from .util import _arg_enabled, _fastllm_env_flag_enabled
+    if args.kvmem is None or model.family != "qwen4":
+        return 0
+    options = json.loads(args.kvmem)
+    if (not isinstance(options, dict) or set(options) - {"resident_tokens", "host_mib"} or
+            options.get("host_mib", "auto") != "auto"):
+        raise ValueError("Qwen4 --auto expects --kvmem TOKENS; use manual placement for custom KVMem JSON")
+    resident = options.get("resident_tokens")
+    if type(resident) is not int or resident <= 0 or resident % 4:
+        raise ValueError("Qwen4 --kvmem must be a positive multiple of 4")
+    if not model.streamed_kv or args.atype != "float16" or _fastllm_env_flag_enabled("FASTLLM_SKIP_WARMUP"):
+        raise ValueError("Qwen4 --kvmem requires supported QSA geometry, FP16 compute and warmup")
+    if any(_arg_enabled(getattr(args, k)) for k in ("prefix_cache", "cache_history")
+           if k in getattr(args, "_auto_explicit", ())):
+        raise ValueError("Qwen4 --kvmem cannot reuse a prefix or history across requests")
+    if not resident <= args.max_context_length <= args.tokens <= args.max_context_length * args.max_batch:
+        raise ValueError("Qwen4 --kvmem requires resident <= context <= tokens <= context * max_batch")
+    args.prefix_cache = args.cache_history = "false"
+    return resident
+
+
+def _grow_qsa_window(args, plan, native_context, solve):
+    """Let one request borrow the shared pool, then grow the pool if it fits."""
+    # Shorter native windows may still share a larger pool across requests.
+    limit = min(max(native_context, args.max_context_length * args.max_batch), 1048576)
+    trial = copy.copy(args)
+    # Recheck the chosen placement only. A longer window must not demote
+    # experts, shrink the prefill chunk, or reduce the serving batch.
+    trial.moe_device_layers = plan["moe_device_layers"]
+    trial.chunked_prefill_size = plan["chunked_prefill_size"]
+    step = 32768
+    low, high = args.max_context_length // step, (limit + step - 1) // step
+    while low < high:
+        mid = (low + high + 1) // 2
+        window = min(mid * step, limit)
+        trial.max_context_length = min(window, native_context)
+        trial.tokens = max(args.tokens, window)
+        try:
+            candidate = solve(trial)
+        except ValueError:
+            high = mid - 1
+            continue
+        low, plan = mid, candidate
+    args.max_context_length = plan["context_tokens"]
+    args.tokens = plan["total_tokens"]
+    return plan
+
+
 def kv_residencies(args, model):
     """Supported exact streaming pools, without changing context capacity."""
     from .util import _fastllm_env_flag_enabled
@@ -785,7 +835,9 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                   base.kvmem is None and not _fastllm_env_flag_enabled("FASTLLM_SKIP_WARMUP"))
     choices = []
     rejection = "no supported CUDA topology"
-    kv_options = kv_residencies(base, model)
+    requested_pool = _requested_qsa_pool(base, model)
+    grow_qsa = requested_pool and args.max_context_length <= 0 and args.tokens <= 0
+    kv_options = [requested_pool] if requested_pool else kv_residencies(base, model)
     # Try full expert residency before reserving long-context KV. The native
     # warmup measures usable capacity; hybrid and streaming keep their budgets.
     resident_window = 0
@@ -802,7 +854,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                 trial.moe_device, trial.ngram_device = backend, table
                 if backend == "cpu" and model.family != "qwen4" and not base._host_moe_shared and trial.moe_cuda_cache == "auto":
                     trial.moe_cuda_cache = 0
-                memory.validate_options(trial, model)
+                memory.validate_options(trial, model, explicit_kvmem=bool(requested_pool))
                 cached_costs = None
                 implicit_embedding_bytes = None
                 layouts = list(topologies(trial, explicit, info, gpu, family=model.family))
@@ -843,7 +895,10 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                          int(p["resident_layers"] == 0 and p["moe_cuda_cache"] > 0)) if prefer_cache else 0
                             priority = (_deepseek_priority(p, model, backend) if model.family == "deepseek_v41"
                                         else (0, 0, 0))
-                            return (priority, placement, -score, -p["host_estimated_bytes"], -p["resident_layers"])
+                            if requested_pool and p["resident_layers"] == model.layers:
+                                priority = (min(p["chunked_prefill_size"], 1024), 0, 0)
+                            ratio_cost = p["gpu_mem_ratio"] if requested_pool else 0
+                            return (priority, placement, -ratio_cost, -score, -p["host_estimated_bytes"], -p["resident_layers"])
                         # Native embeddings are much larger than packed GGUF
                         # embeddings. On a constrained hybrid GPU, CPU lookup
                         # can preserve prefill capacity and enlarge the expert
@@ -874,6 +929,13 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                 # Bound allocation-page overhead for the small draft expert shards.
                                 resident.cuda_slab = 16
                             variants.insert(0, resident)
+                        def solve(candidate):
+                            return memory.plan(candidate, model, costs, mode, mapping, gpu, ram,
+                                               rank=rank, allow_full_gpu=True, kv_resident=kv_resident,
+                                               explicit_kvmem=bool(requested_pool),
+                                               per_device_cache=model.family == "qwen4",
+                                               implicit_embedding_bytes=0 if candidate.low_gpu_mem else implicit_embedding_bytes,
+                                               hybrid_cpu_embedding=cpu_embedding)
                         for variant in variants:
                             native_candidate = variant is resident
                             batches = [variant.max_batch]
@@ -884,15 +946,16 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                 variant.max_batch = batch
                                 if model.dflash and args.tokens <= 0:
                                     variant.tokens = base.tokens // base.max_batch * batch
+                                if grow_qsa and mode == "tp":
+                                    # TP shares one logical pool. Start with room for one
+                                    # long request and all hot slots, then grow it after
+                                    # selecting a viable chunk and expert placement.
+                                    variant.tokens = max(variant.max_context_length, batch * requested_pool)
                                 if native_candidate and args.tokens <= 0:
                                     window = min(4096, base.max_context_length) if dynamic_pool else base.max_context_length
                                     variant.tokens = window * batch
                                 try:
-                                    p = memory.plan(variant, model, costs, mode, mapping, gpu, ram,
-                                                    rank=rank, allow_full_gpu=True, kv_resident=kv_resident,
-                                                    per_device_cache=model.family == "qwen4",
-                                                    implicit_embedding_bytes=0 if variant.low_gpu_mem else implicit_embedding_bytes,
-                                                    hybrid_cpu_embedding=cpu_embedding)
+                                    p = solve(variant)
                                     break
                                 except ValueError as error:
                                     rejection = str(error)
@@ -943,7 +1006,10 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                 planned = [item for item in planned if not item[1].low_gpu_mem or
                                            relieves_pressure(item[0])]
                         result, prepared, _ = max(planned, key=lambda item: (
+                            bool(requested_pool and item[0]["resident_layers"] == model.layers),
                             item[0]["max_batch"], rank(item[0])[0], item[2], rank(item[0])[1:]))
+                        if grow_qsa:
+                            result = _grow_qsa_window(prepared, result, model.context, solve)
                         if prepared.low_gpu_mem and (model.family == "deepseek_v41" or native_hybrid_embedding):
                             result["low_gpu_mem"] = True
                             notes.append("Hybrid uses CPU embedding to leave GPU memory for prefill and experts")
@@ -952,7 +1018,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                         continue
                     result.update(device=device, tp=tp, moe_device=backend, ngram_device=table,
                                   threads=base.threads, atype=base.atype, kv_cache_dtype=base.kv_cache_dtype,
-                                  max_context_length=base.max_context_length, tokens=prepared.tokens)
+                                  max_context_length=prepared.max_context_length, tokens=prepared.tokens)
                     score = latency_score(result, model, costs, prepared, mode, mapping, info, peers)
                     if kv_resident:
                         notes.append("Exact QSA KV streaming leaves GPU memory for experts; prefix/history reuse disabled")
@@ -981,7 +1047,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     if model.family == "qwen4":
         resident_tp = [item for item in eligible if item[2]["mode"] == "tp" and
                        len(item[2]["gpu_budget_bytes"]) == 2 and item[2]["resident_layers"] == model.layers]
-        if resident_tp and not (base.mtp or model.dflash):
+        if resident_tp and (requested_pool or not (base.mtp or model.dflash)):
             # A resident target can run each layer on both cards during prefill and decode.
             eligible = resident_tp
         elif resident_tp and native_mtp:

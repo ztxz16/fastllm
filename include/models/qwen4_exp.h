@@ -434,6 +434,7 @@ namespace fastllm {
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
         int64_t KvMemPoolTokens(const KvMemConfig &config) const;
+        uint64_t CheckKvMemBudget(const KvMemConfig &config) const;
         bool HasServingCapacity(const ServingCache &cache, const ResponseContext *candidate, int horizon) const;
         void CommitServingPages(Qwen4PagedAppendBatch &pages);
         std::shared_ptr<CudaWorkspace> prefillReservation;

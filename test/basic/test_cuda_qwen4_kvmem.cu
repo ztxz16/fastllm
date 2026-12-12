@@ -46,6 +46,19 @@ static void ModelPolicy(DataType cacheType = FLOAT16) {
             Check(model.SupportsKvMemBatch() && model.maxBatch == 2 &&
                   model.promptLimit == cfg.maxTokens && model.tokensLimit == 24576,
                   "Qwen4 concurrent KVMem must distinguish per-request and shared limits");
+            KvMemConfig automatic = cfg;
+            automatic.hostBytes = UINT64_MAX;
+            base.ConfigureKvMem(automatic);
+            const uint64_t needed = model.kvMemConfig.hostBytes;
+            Check(needed > 0 && needed < cfg.hostBytes && model.tokensLimit == 24576 &&
+                  model.kvMemConfig.residentTokens == 4096,
+                  "automatic host budget changed the shared or per-request limit");
+            automatic.hostBytes = needed;
+            base.ConfigureKvMem(automatic);
+            automatic.hostBytes--;
+            bool belowBudget = false;
+            try { base.ConfigureKvMem(automatic); } catch (const std::invalid_argument &) { belowBudget = true; }
+            Check(belowBudget, "automatic KVMem budget must match native validation");
             // A smaller provisional configuration must not shrink the model's
             // native context before the caller finishes configuring the pool.
             KvMemConfig shorter = cfg;

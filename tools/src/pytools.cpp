@@ -1571,6 +1571,12 @@ extern "C" {
         return models.GetModel(modelId)->SupportsKvMemPrefixCache();
     }
 
+    // UINT64_MAX requests the model's calculated KV backing size. The same
+    // configuration path still validates explicit byte limits.
+    DLL_EXPORT unsigned long long get_kvmem_host_bytes_llm_model(int modelId) {
+        return models.GetModel(modelId)->kvMemConfig.hostBytes;
+    }
+
     DLL_EXPORT const char *set_kvmem_llm_model_v2(int modelId, bool enabled, int maxTokens,
             int residentTokens, int sinkTokens, int recentTokens, int retrievalTokens,
             int prefillTokens, unsigned long long hostBytes, int retrievalInterval, int slidingHostTokens) {

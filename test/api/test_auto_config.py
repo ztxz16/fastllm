@@ -1142,6 +1142,100 @@ class AutoConfigTest(unittest.TestCase):
     def streaming_args(self, *options):
         return self.args('--prefix_cache', 'false', '--cache_history', 'false', *options)
 
+    def test_explicit_kvmem_dflash_uses_single_numa_or_resident_tp2(self):
+        self.streaming_fixture()
+        self.gpu = {d: dict(total=5 * GiB, free=5 * GiB) for d in (0, 1)}
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        self.g.tp_kv_heads = 2
+        options = ('--kvmem', '4096', '--draft', 'draft', '--speculative_algorithm', 'dflash',
+                   '--max_batch', '4', '--tokens', '131072', '--chunked_prefill_size', '256')
+        one = self.args(*options, '--device', 'cuda:0')
+        one.cache_history = 'true'  # MoE default, never requested by the user.
+        single = self.resolve(one)
+        self.assertEqual((one.moe_device, one.cache_history, one.prefix_cache), ('numa', 'false', 'false'))
+        self.assertLess(single['resident_layers'], self.g.layers)
+        two = self.args(*options)
+        dual = self.resolve(two)
+        self.assertEqual((dual['mode'], dual['resident_layers'], two.moe_device_layers), ('tp', 4, 0))
+        for args, plan in [(one, single), (two, dual)]:
+            self.assertEqual((args.max_batch, args.tokens), (4, 131072))
+            self.assertEqual(plan['dflash']['draft_tokens'], 7)
+            self.assertTrue(plan['automatic']['kv_streaming'])
+            self.assertEqual(json.loads(args.kvmem), plan['kvmem'])
+            self.assertEqual(plan['kvmem'], dict(resident_tokens=4096, max_tokens=131072,
+                                                 prefill_tokens=256, host_mib=5122))
+            self.assertLessEqual(plan['host_estimated_bytes'], plan['host_budget_bytes'])
+            for d, used in plan['gpu_estimated_bytes'].items():
+                self.assertLessEqual(used, plan['gpu_budget_bytes'][d])
+
+    def test_kvmem_grows_one_window_without_multiplying_the_pool(self):
+        self.streaming_fixture()
+        self.gpu = {d: dict(total=10 * GiB, free=10 * GiB) for d in (0, 1)}
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        self.g.tp_kv_heads = 2
+        self.g.qsa_budget = 2048
+        options = ('--kvmem', '4096', '--draft', 'draft', '--speculative_algorithm', 'dflash')
+        a = self.args(*options)
+        plan = self.resolve(a)
+        self.assertEqual((plan['mode'], plan['resident_layers'], a.max_batch), ('tp', 4, 4))
+        self.assertEqual((a.max_context_length, a.tokens), (262144, 524288))
+        self.assertEqual(json.loads(a.kvmem)['max_tokens'], a.max_context_length)
+        self.g.context = 1048576
+        b = self.args(*options)
+        larger = self.resolve(b)
+        self.assertGreaterEqual(b.max_context_length, a.tokens)
+        self.assertLess(b.max_context_length, self.g.context)  # limited by host RAM
+        self.assertEqual((b.tokens, b.max_context_length), (larger['total_tokens'], larger['context_tokens']))
+        self.assertEqual((b.max_batch, b.chunked_prefill_size), (a.max_batch, a.chunked_prefill_size))
+        self.assertLessEqual(larger['host_estimated_bytes'], larger['host_budget_bytes'])
+        self.ram = dict(total=96 * GiB, available=96 * GiB)
+        c = self.args(*options)
+        self.resolve(c)
+        self.assertEqual((c.max_context_length, c.tokens), (1048576, 1048576))
+
+    def test_kvmem_tp_uses_tiled_workspace_and_keeps_explicit_gpu_limits(self):
+        self.streaming_fixture()
+        self.g.context = 1048576
+        self.g.kv, self.g.streamed_kv = [2176] * 4, [2048] * 4
+        self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        self.g.tp_kv_heads, self.g.qsa_budget = 2, 2048
+        self.g.activation_width, self.g.prefill_retained_width = 114688, 65536
+        self.gpu = {d: dict(total=3700 << 20, free=3700 << 20) for d in (0, 1)}
+        options = ('--tp', '2', '--kvmem', '4096', '--draft', 'draft',
+                   '--speculative_algorithm', 'dflash', '--max_batch', '4')
+        a = self.args(*options)
+        plan = self.resolve(a)
+        self.assertEqual((plan['resident_layers'], a.chunked_prefill_size), (4, 1024))
+        self.assertEqual((a.max_context_length, a.tokens), (262144, 262144))
+        # Include a complete staged layer even when CUDA supports mapped KV.
+        self.assertGreater(plan['workspace_bytes_per_device'], a.max_context_length * 1024)
+        b = self.args(*options, '--gpu_mem_ratio', '.95')
+        limited = self.resolve(b)
+        self.assertEqual((b.gpu_mem_ratio, b.max_batch), (.95, 4))
+        self.assertLess(b.max_context_length, a.max_context_length)
+        for item in (plan, limited):
+            for dev, budget in item['gpu_budget_bytes'].items():
+                self.assertLessEqual(item['gpu_estimated_bytes'][dev], budget)
+
+    def test_explicit_kvmem_rejects_conflicts_and_keeps_limits(self):
+        self.streaming_fixture()
+        for invalid in (('--prefix_cache', 'true'), ('--cache_history', 'true'),
+                        ('--tokens', '2048'), ('--kv_cache_limit', '1g'),
+                        ('--kvmem', '4097'), ('--kvmem', '{"resident_tokens":4096,"host_mib":64}')):
+            a = self.args('--kvmem', '4096', *invalid)
+            before = vars(a).copy()
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.resolve(a)
+            self.assertEqual(vars(a), before)
+        a = self.args('--kvmem', '4096', '--gpu_mem_ratio', '.8', '--max_batch', '2',
+                      '--max_context_length', '32768', '--kv_cache_dtype', 'fp8_e4m3')
+        result = self.resolve(a)
+        self.assertEqual((a.gpu_mem_ratio, a.max_context_length, a.tokens), (.8, 32768, 65536))
+        self.assertEqual((result['kvmem']['resident_tokens'], result['kv_cache_dtype']), (4096, 'fp8_e4m3'))
+        self.ram['available'] = GiB
+        with self.assertRaises(ValueError):
+            self.resolve(self.args('--kvmem', '4096'))
+
     def test_default_reuse_is_not_disabled_to_fit_memory(self):
         self.streaming_fixture()
         a = self.args('--device', 'cuda:0', '--moe_device', 'numa')

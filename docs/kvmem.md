@@ -4,9 +4,35 @@ KVMem 用有界 GPU 热缓存和主机 KV 保存长上下文。Qwen3/3.5 超过 
 
 Qwen3/3.5 适配支持单卡 CUDA 普通解码，以及 Qwen3.5 的 DFlash/MTP 推测解码。支持 head_dim 为 128/256 的 FP16/BF16 MHA/GQA，KV 可沿用计算精度，也可用 `--kv_cache_dtype fp8_e4m3`。FP8 只在写入 KV 时舍入一次，换页直接搬运原字节，检索索引仍使用 FP32。启用后目标模型使用单请求 eager 路径并关闭历史/prefix 缓存；尚不支持 TP、多模态、滑窗注意力或带位置偏置的目标注意力。未传入配置时，原有缓存、CUDA Graph、融合算子和推测解码路径保持原样。
 
+## 数字简写
+
+`--kvmem 4096` 给**每个活跃请求、每个使用 KVMem 的注意力层**最多 4096 个显存热 token。四个长请求同时运行时，每层最多缓存 16,384 个热 token。短请求按实际预留长度和页大小分配。热缓存按模型的选页策略更新，不保证只包含最近的 4096 个 token。
+
+手动配置时，单请求逻辑上限取模型配置的上下文窗口（含 `--max_context_length` 的调整），指定 `--tokens` 后还受总池大小限制。数字简写继承显式的 `--chunked_prefill_size`。后端按 KV 精度、层数、并发和实际分片等计算主存 KV 预算，启动日志中显示 `host KV budget`。这个数值只覆盖 KV 数据，进程还需要索引、模型权重和临时空间。若要限制主存 KV 预算，可继续用 JSON 指定 `host_mib`。原有 JSON 默认值不变。
+
+Qwen3/3.5 的数字简写会先留出 sink、最近上下文、prefill 和一个边界页，余下空间最多用于检索 4096 个 token。各模型原有的页对齐、最低容量和推理模式要求仍然有效。
+
 ## Qwen4 QSA
 
-Qwen4 混推支持 FP16 激活搭配 FP16 或 FP8 E4M3 KV。两种精度沿用原生 QSA 选页。主存保存完整 K/V，GPU 每层保留 `resident_tokens` 个热 token（4 的倍数）。冷页、热槽和 prefill 共用的一层临时 KV 均采用所选精度。FP8 将这些 K/V 数据减半，QSA 索引和页表单独计费。启用 KVMem 时关闭跨请求前缀复用。
+Qwen4 全 GPU 专家和混推均可使用原生 QSA 选页，支持 FP16 激活搭配 FP16、FP8 E4M3 或分块缩放 FP4 E2M1 KV。主存保存完整 K/V，GPU 每层保留 `resident_tokens` 个热 token（4 的倍数）。冷页、热槽和 prefill 共用的一层临时 KV 均采用所选精度。启用 KVMem 时关闭跨请求前缀复用。
+
+Qwen4 可直接用 `--auto --kvmem 4096`。规划器固定每请求每层的热缓存额度，自动选择设备、专家放置、并发和 chunk。省略 `--draft` 即可使用无外部草稿的配置。需要自定义 `host_mib` 等 JSON 参数时使用手动配置。
+
+```bash
+ftllm server MODEL --auto --kvmem 4096 --draft DRAFT
+```
+
+省略 `--max_context_length` 和 `--tokens` 时，规划器先按每请求最多 128K 选择专家放置、并发和 chunk，再根据显存和主存预算扩大单请求窗口，最多到模型原生窗口和 1M 中的较小值。一个请求可以使用共享池的空闲容量。若单请求上限和共享总量都为 288K，四个并发请求的输入与输出合计最多 288K。具体值见启动日志中的 `max_context_length` 和 `tokens`，可用同名参数手动指定。
+
+下面的手动 TP2 配置让四个请求共享 1,048,576 个逻辑 token，每个请求在每层独享最多 4096 个热 token。模型本身须支持相应上下文，实际可运行长度还取决于显存和主存余量。
+
+```bash
+ftllm server MODEL --tp 2 --draft DRAFT \
+  --max_batch 4 --tokens 1048576 --chunked_prefill_size 1024 \
+  --kv_cache_dtype fp8_e4m3 --kvmem 4096
+```
+
+长文 prefill 时，FP16 和 FP8 E4M3 KV 可在每张卡上跨层复用暂存区。原生稀疏注意力可借用已有的 FlashInfer 工作区尾部存放 V，选页计划只使用前部。空间不足时会改用独立暂存或直接读取映射的主存，后者可能明显降低速度。FP4 KV 保留原有寻址方式。
 
 设置 `--max_batch` 可让多个请求同时解码。`max_tokens` 是单请求长度上限，`--tokens` 是所有活跃请求的 KV 总预算，省略时取 `max_batch × max_tokens`。调度器按输入长度加最大输出长度（末个输出 token 不占 KV）预留空间；未限制输出时按单请求上限预留。超出总预算的请求会排队，完成或取消后释放额度。每个请求、每层分别使用最多 `resident_tokens` 个 GPU 热 token，`host_mib` 须能覆盖总 KV、页对齐及验证尾部。主机还需为 QSA 索引镜像留出空间：每个全注意力层、每个 TP rank，每 token 另需 `4 × (indexer_head_dim + 1)` 字节，初始容量按每请求 4096 行对齐。
 

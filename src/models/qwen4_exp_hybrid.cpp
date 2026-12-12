@@ -755,8 +755,9 @@ namespace fastllm {
         throw std::invalid_argument("KVMem requires a CUDA build");
 #else
         if (GetFastllmEnv().skipWarmup) throw std::invalid_argument("KVMem requires warmup");
-        ValidateKvMemModel(config);
+        const uint64_t hostBytes = CheckKvMemBudget(config);
         kvMemConfig = config;
+        if (config.hostBytes == UINT64_MAX) kvMemConfig.hostBytes = hostBytes;
         maxBatch = std::max(1, maxBatch);
         saveHistoryChat = false;
         tokensLimit = static_cast<int>(KvMemPoolTokens(config));
@@ -765,7 +766,10 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::ValidateKvMemModel(const KvMemConfig &config) const {
-        if (!config.enabled) return;
+        if (config.enabled) CheckKvMemBudget(config);
+    }
+
+    uint64_t Qwen4ExpModel::CheckKvMemBudget(const KvMemConfig &config) const {
         if (config.maxTokens > max_positions)
             throw std::invalid_argument("KVMem logical context exceeds the model's configured context");
         if (!SupportsKvMem())
@@ -800,6 +804,7 @@ namespace fastllm {
         const auto rowBytes = GetDataBytes(kvCacheDataType, heads, head_dim);
         if (rowBytes > config.hostBytes / 2 / layers / tokens)
             throw std::invalid_argument("Qwen4 KVMem host budget cannot back target and MTP KV");
+        return 2 * layers * tokens * rowBytes;
     }
 
     void Qwen4ExpModel::PrepareQsaKvMemCache(int layer, const Data &key, int heads, int requestTokens,

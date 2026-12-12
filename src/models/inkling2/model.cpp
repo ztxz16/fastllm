@@ -335,6 +335,7 @@ void Inkling2Model::ConfigureKvMem(const KvMemConfig &config) {
     if (!beforeKvMem) beforeKvMem.reset(new ServingLimits{max_positions, maxBatch, tokensLimit, promptLimit, saveHistoryChat});
     SetSaveHistoryChat(false);
     kvMemConfig = config;
+    if (config.hostBytes == UINT64_MAX) kvMemConfig.hostBytes = perRequest * batch;
     maxBatch = batch;
     max_positions = promptLimit = config.maxTokens;
     tokensLimit = std::min<int64_t>(GetMaxTokens() > 0 ? GetMaxTokens() : INT_MAX, int64_t(batch) * config.maxTokens);

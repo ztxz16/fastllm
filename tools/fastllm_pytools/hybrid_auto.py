@@ -366,6 +366,8 @@ class Geometry:
     dflash: DFlashBudget = None
     compact_expert_savings: dict = field(default_factory=dict)
     tp_dense_shard_bytes: int = 0
+    gdn_verify_row_bytes: int = 0
+    qsa_budget: int = 0
 
 
 def geometry(metadata, kv_dtype, mtp, dspark=0):
@@ -511,12 +513,12 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
             kv.append(kv_pair_bytes + math.ceil(idxdim * 4 / min(r for r in ratios if r > 0)))
             state.append(0)
         score_divisor = min(r for r in ratios if r > 0)
-        # Only Qwen4 Hybrid has exact QSA streaming. Other KVMem adapters
+        qsa_budget = int(get("indexer_budget", "attention.indexer.top_k", 2048))
+        # Qwen4 keeps exact QSA selection with host-backed KV. Other KVMem adapters
         # change attention selection and must never be enabled by this policy.
         if (kv_dtype in ("float16", "fp8_e4m3", "fp4") and dim in (128, 256) and
                 all(r in (0, 4) for r in ratios) and
-                int(config.get("indexer_compress_ratio", 4)) == 4 and
-                int(get("indexer_budget", "attention.indexer.top_k", 2048)) > 0):
+                int(config.get("indexer_compress_ratio", 4)) == 4 and qsa_budget > 0):
             streamed_kv = [kv_pair_bytes if n else 0 for n in kv]
         width = hidden * int(get("hc_count", "hyper_connection.count", 4)) * 8 + linear_width * 12
         chunk = 4096
@@ -591,7 +593,13 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
                       score_divisor, width, chunk, streamed_kv, dspark_block)
     if family == "qwen4":
         result.tp_kv_heads = heads
+        result.qsa_budget = qsa_budget
         result.prefill_retained_width = hidden * int(get("hc_count", "hyper_connection.count", 4)) * 8
+        # Qwen4ExpModel records rank-one updates and convolution/gate data.
+        # Allow both deferred update slots, per linear layer and verifier row.
+        update = (linear_heads * (linear_dim + 1) + linear_width) * 4
+        record = (2 * key_heads * linear_dim + linear_width) * 2 + 4 * linear_heads
+        result.gdn_verify_row_bytes = 2 * (update + record)
     if family == "deepseek_v41":
         result.runtime = {
             "heads": int(config["num_attention_heads"]), "head_dim": dim,
@@ -1044,7 +1052,8 @@ def weight_costs(tensors, model, args):
             vision = getattr(args, "vision_device", None)
             if vision is None:
                 vision = os.environ.get("FASTLLM_QWEN4_VISION_DEVICE", "auto")
-            if vision != "cpu":
+            # KVMem is text-only. The vision tower stays on the host.
+            if vision != "cpu" and not getattr(args, "kvmem", None):
                 common += size
         elif model.family == "deepseek_v41" and name in ("head.weight", "head.scale", "norm.weight"):
             # PP samples on its final stage. TP retains the conservative
@@ -1060,11 +1069,15 @@ def weight_costs(tensors, model, args):
                 common += size
         elif layer is None:
             common += size
+            if (qwen_tp_weights and getattr(args, "kvmem", None) and name == "lm_head.weight" and
+                    tensor.kind in ("F16", "BF16") and len(tensor.shape) == 2 and
+                    512 <= tensor.shape[0] <= 1 << 24 and tensor.shape[0] % 512 == 0):
+                model.tp_dense_shard_bytes += min(size, tensor.bytes)
         else:
             dense[layer] += size
             # Native Qwen4 splits these projections evenly in SplitThreadTpWeight.
-            # Keep K/V (which may replicate KV heads), the output head, and
-            # unrecognized or quantized layouts at their replicated upper bound.
+            # Keep K/V (which may replicate KV heads) and unrecognized or
+            # quantized layouts at their replicated upper bound.
             if (qwen_tp_weights and layer < model.layers and tensor.kind in ("BF16", "F16") and len(tensor.shape) == 2 and
                     name.endswith((".linear_attn.in_proj_qkv.weight", ".linear_attn.in_proj_z.weight",
                                    ".linear_attn.out_proj.weight", ".self_attn.q_proj.weight",
@@ -1142,9 +1155,16 @@ def _disk_v41_streamed_mmq(args, model, rows, topk):
             rows >= minimum)
 
 
-def _workspace_bytes(args, model, rows, context, mode, resident, *, gguf_mmq=True, prefill=True):
+def _workspace_bytes(args, model, rows, context, mode, resident, *, gguf_mmq=True, prefill=True,
+                     qsa_ranks=0):
     topk = max(model.topk, args.moe_experts)
     scores = _score_workspace(model, rows, context)
+    if qsa_ranks and 0 < model.qsa_budget < context and model.qsa_budget % model.score_divisor == 0:
+        # Match QsaPrefillWorkspaceBound. Scores are tiled, but each rank
+        # assembles block IDs and expanded token indices for the entire chunk.
+        ratio, budget = model.score_divisor, model.qsa_budget
+        scores = min(scores, max(48 * MiB, math.ceil(context / ratio) * 4))
+        scores += rows * (budget // ratio + budget + ratio - 1) * 4
     dense = model.hidden * model.intermediate * 3 * 2
     # Optional dense FP16 dequant/GEMM owns a bounded 64 MiB arena. It can
     # coexist with persistent expert/MMQ scratch; never spend that reservation
@@ -1162,6 +1182,13 @@ def _workspace_bytes(args, model, rows, context, mode, resident, *, gguf_mmq=Tru
         except ValueError:
             workspace = 32  # Conservative for a malformed native atoi value.
         dequant = (64 + workspace) * MiB
+    if qsa_ranks > 1 and resident == model.layers and model.prefill_retained_width:
+        # HC state is replicated. GDN heads and the expert intermediate
+        # dimension are sharded. Attention and MoE reuse layer temporaries.
+        retained = model.prefill_retained_width
+        attention = scores + rows * math.ceil((model.activation_width - retained) / qsa_ranks) * 4
+        expert = rows * topk * (model.hidden + 3 * math.ceil(model.intermediate / qsa_ranks)) * 4 + dense
+        return rows * retained * 4 + max(attention, expert) + dequant
     # The eager host-expert adapter releases its complete GPU workspace at
     # return, including grouped-GGUF scratch. Qwen releases attention tensors
     # before MoE. Charge the larger phase plus shared state, not their sum.
@@ -1535,7 +1562,7 @@ def _standard_full_graph_bytes(args, model, mode, mapping, resident, experts, ba
 
 
 def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_gpu=False,
-         kv_resident=0, per_device_cache=False, implicit_embedding_bytes=0,
+         kv_resident=0, explicit_kvmem=False, per_device_cache=False, implicit_embedding_bytes=0,
          hybrid_cpu_embedding=False, disk_experts=False):
     """Deterministic capacity solver. Explicit fields are never overwritten."""
     experts, dense, common, host, largest, snapshot = costs
@@ -1553,25 +1580,27 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
     batch = max(1, int(args.max_batch))
     page = args.page_size if args.page_size > 0 else 128
     streaming = bool(kv_resident)
+    speculative = max(args.mtp, getattr(args, "dspark", 0), model.dflash.verify - 1 if model.dflash else 0)
     if not streaming:
         tokens = math.ceil(tokens / page) * page
     kv_host_bytes = 0
     if streaming:
         if (model.family != "qwen4" or not model.streamed_kv or args.atype != "float16" or
                 not context <= args.tokens <= context * batch or
-                not 0 < kv_resident < context or kv_resident % 4):
+                not 0 < kv_resident <= context or kv_resident % 4):
             raise ValueError("Hybrid auto: unsupported exact KV streaming configuration")
         # Match Qwen4's validation: include a possible draft layer even with
         # MTP off, plus provisional tokens and page alignment. The compressed
         # QSA index remains on the GPU for the entire logical context.
-        request_capacity = (context + args.mtp + 4) // 4 * 4
+        request_capacity = (context + speculative + 4) // 4 * 4
         # Each active request owns its rounded pages, hot slots and metadata.
-        logical = ((args.tokens + batch * (args.mtp + 3) + 3) // 4) * 4
+        logical = ((tokens + batch * (speculative + 3) + 3) // 4) * 4
         resident_total = min(logical, batch * kv_resident)
         layer_bytes = max(model.streamed_kv)
         target_bytes = sum(model.streamed_kv[:model.layers])
         ranks = len(mapping) if mode == "tp" else 1
-        head_copies = math.ceil(ranks / model.tp_kv_heads) if model.tp_kv_heads else 1
+        kv_shards = min(ranks, model.tp_kv_heads or 1)
+        head_copies = ranks // kv_shards
         kv_host_bytes = math.ceil(logical * (target_bytes + layer_bytes) * head_copies / MiB) * MiB
         page_metadata = (3 * (logical // 4) + 2 * (resident_total // 4) + 3 * batch) * 4 + 16 * batch
         # The GPU index stores one pooled key per compression group. Its pinned
@@ -1579,7 +1608,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         # on every TP rank. ReserveForPrefill rounds each request to 4096 rows.
         index_row = sum((kv - raw) * model.score_divisor + 4
                         for kv, raw in zip(model.kv, model.streamed_kv) if raw)
-        mirror_rows = (tokens + batch * (args.mtp + 4095)) // 4096 * 4096
+        mirror_rows = (tokens + batch * (speculative + 4095)) // 4096 * 4096
         mirror_bytes = ranks * mirror_rows * index_row
     ratio = float(args.gpu_mem_ratio)
     if not 0 < ratio <= 1:
@@ -1613,13 +1642,19 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             raise ValueError("Hybrid auto: moe_device_layers exceeds model depth")
         residents = [0 if host_layers < 0 else model.layers - host_layers]
     if model.dflash:
-        if (mode != "tp" and len(mapping) > 1 or model.layers not in residents or streaming):
+        # Qwen4 can verify DFlash2 with CUDA attention and NUMA experts.
+        # Multi-stage PP cannot guarantee that all capture layers are local.
+        hybrid_dflash = (explicit_kvmem and args.moe_device == "numa" and
+                         os.environ.get("FASTLLM_EXECUTION_MODE") != "gpu")
+        if mode != "tp" and len(mapping) > 1:
+            raise ValueError("Qwen4 DFlash2 requires one GPU or tensor parallel GPUs")
+        if not hybrid_dflash and (model.layers not in residents or (streaming and not explicit_kvmem)):
             raise ValueError("Qwen4 DFlash2 requires a fully CUDA-resident target on one GPU or tensor parallel GPUs")
-        residents = [model.layers]
+        if not hybrid_dflash:
+            residents = [model.layers]
     cache_auto = args.moe_cuda_cache == "auto"
     cpu_auto = args.moe_cpu_cache == "auto"
     selected, selected_score = None, None
-    speculative = max(args.mtp, getattr(args, "dspark", 0), model.dflash.verify - 1 if model.dflash else 0)
     gguf_mmq = all(gpu[d].get("capability", 0) >= 75 for d in mapping)
     native_mtp_tp = (model.family == "qwen4" and args.mtp > 0 and mode == "tp" and
                      args.moe_device_layers == 0)
@@ -1653,10 +1688,12 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                     _workspace_bytes(args, model, prefill_rows, context, mode, resident, gguf_mmq=gguf_mmq),
                     _workspace_bytes(args, model, decode_rows, context, mode, resident, gguf_mmq=gguf_mmq, prefill=False))
             else:
-                workspace = _workspace_bytes(args, model, rows, context, mode, resident, gguf_mmq=gguf_mmq)
+                workspace = _workspace_bytes(args, model, rows, context, mode, resident, gguf_mmq=gguf_mmq,
+                                             qsa_ranks=ranks if streaming and explicit_kvmem else 0)
             if streaming:
-                # Prefill stages one complete KV layer per device.
-                workspace += request_capacity * layer_bytes
+                # Stage one complete layer. Mapped host reads are a last resort:
+                # even after staging succeeds, the next projection needs space.
+                workspace += request_capacity * layer_bytes // kv_shards
             # GGUF host prefill retains raw/canonical upload rings and
             # 256 MiB lookahead, independently of activation scratch.
             # These packed-weight buffers coexist with activation scratch and
@@ -1712,7 +1749,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                         # Both phases need capacity, but their temporaries do
                         # not coexist. The Marlin scratch above stays resident.
                         repack = math.ceil(max(experts, default=0) / len(mapping))
-                        used[d] += max(0, repack - workspace) if model.compact_expert_savings else repack
+                        used[d] += max(0, repack - workspace) if model.compact_expert_savings or explicit_kvmem else repack
             reallocation = dict.fromkeys(mapping, 0)
             logical_kv = dict.fromkeys(mapping, 0)
             capacity_kv = dict.fromkeys(mapping, 0)
@@ -1750,7 +1787,9 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                                               logical_tokens * model.kv_reallocation[layer])
                     if streaming and model.streamed_kv[layer]:
                         raw = model.streamed_kv[layer]
-                        kv_bytes = logical * (model.kv[layer] - raw) + resident_total * raw + page_metadata
+                        # TP splits KV heads. The QSA index and page tables
+                        # are replicated on every rank.
+                        kv_bytes = logical * (model.kv[layer] - raw) + resident_total * raw // kv_shards + page_metadata
                     capacity_kv[d] += kv_bytes
                     dense_bytes = dense[layer]
                     if model.family == "qwen35" and mode == "tp" and layer < model.layers:
@@ -1764,7 +1803,14 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                         # retains only its local recurrent and convolution state
                         # for the request and every speculative checkpoint.
                         state_bytes = math.ceil(state_bytes / len(mapping))
-                    used[d] += dense_bytes + kv_bytes + batch * (speculative + 1) * state_bytes
+                    state_budget = (speculative + 1) * state_bytes
+                    if (explicit_kvmem and qwen_resident_tp and model.dflash and
+                            state_bytes and model.gdn_verify_row_bytes):
+                        # Live state, rollback checkpoint and verifier records.
+                        # Records are rank-local vectors, not full state matrices.
+                        records = (speculative + 1) * model.gdn_verify_row_bytes
+                        state_budget = min(state_budget, 2 * state_bytes + math.ceil(records / len(mapping)))
+                    used[d] += dense_bytes + kv_bytes + batch * state_budget
                 if resident_bytes:
                     allocation_overhead = 0
                     if (model.family == "deepseek_v41" and layer in model.gguf_expert_bytes and
@@ -1792,11 +1838,19 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 # conservative transport bound for those helper devices.
                 if not host_by_device[d] and not cooperative_verify:
                     used[d] -= transport
-            if host_experts == 0 and (not allow_full_gpu or streaming):
+            if host_experts == 0 and (not allow_full_gpu or (streaming and not explicit_kvmem)):
                 continue
             # Only host-backed V4.1 candidates get the higher automatic ratio.
             # Full GPU plans and explicit ratios retain their existing budget.
             candidate_ratio = hybrid_ratio if host_experts else ratio
+            if (explicit_kvmem and qwen_resident_tp and
+                    "gpu_mem_ratio" not in getattr(args, "_auto_explicit", ())):
+                # Prefer full expert residency when it fits with the allocator
+                # guard intact. Preserve explicit ratios and hard byte caps.
+                for limit in (ratio, .95, .98):
+                    if all(used[d] <= gpu_budget(gpu[d], limit, gpu_memory_limit) for d in mapping):
+                        candidate_ratio = limit
+                        break
             gpu_limit = {d: gpu_budget(gpu[d], candidate_ratio, gpu_memory_limit) for d in mapping}
             workspace_before_loan = workspace
             workspace_loan, shared_workspace = _prefill_cache_workspace(
@@ -1966,15 +2020,15 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                      "reduce an explicit cache/resident allocation, use disk experts, or choose smaller context/chunk explicitly")
 
 
-def validate_options(args, model=None):
+def validate_options(args, model=None, *, explicit_kvmem=False):
     _qwen_q8_rules(args)
     mode = os.environ.get("FASTLLM_EXECUTION_MODE", "auto")
-    if model and model.dflash and mode not in ("auto", "gpu"):
-        raise ValueError("Qwen4 DFlash2 requires GPU execution")
+    if model and model.dflash and mode not in ("auto", "gpu") and not (explicit_kvmem and mode == "hybrid"):
+        raise ValueError("Qwen4 DFlash2 auto placement requires GPU execution or KVMem with NUMA experts")
     if str(args.moe_device).lower() not in ("cpu", "numa", "disk") or (
             mode not in ("auto", "hybrid") and not (model and model.dflash and mode == "gpu")):
         raise ValueError("Hybrid auto requires CUDA + --moe_device cpu/numa/disk in auto/hybrid execution mode")
-    if (args.kvmem or args.kv_cache_limit not in ("", "auto") or
+    if ((args.kvmem and not explicit_kvmem) or args.kv_cache_limit not in ("", "auto") or
             args.custom or args.lora or args.multimodal or args.rope_scaling or
             (getattr(args, "speculative_algorithm", "") not in ("", "off", "mtp", "dspark") and
              not (getattr(args, "speculative_algorithm", "") == "dflash" and model and model.dflash)) or
