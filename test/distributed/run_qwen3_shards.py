@@ -41,17 +41,13 @@ def write_safetensors(path, tensors):
     path.write_bytes(struct.pack("<Q", len(text)) + text + b"".join(chunks))
 
 
-def fixture(directory, dtype="F16", tied=False, bias=False, indexed=False, **dimensions):
-    config = dict(model_type="qwen3", num_hidden_layers=2, hidden_size=6,
-                  num_attention_heads=8, num_key_value_heads=2, head_dim=2,
-                  intermediate_size=11, vocab_size=13, tie_word_embeddings=tied)
-    config.update(dimensions)
-    tensors = {}
+def tensor_shapes(config, bias=False):
+    """/** 根据稠密模型配置生成有序的源权重形状，供小型夹具和分块写入共用。 */"""
+    shapes = {}
+    tied = config["tie_word_embeddings"]
 
     def add(name, shape):
-        # 精确可表示的正负浮点数，无随机依赖；不同来源张量具有不同排列。
-        values = [((i * 13 + len(tensors) * 37) % 251 - 125) / 8 for i in range(math.prod(shape))]
-        tensors[name] = {"shape": shape, "dtype": dtype, "data": encode(values, dtype)}
+        shapes[name] = shape
 
     h, d, m, v = (config[k] for k in ("hidden_size", "head_dim", "intermediate_size", "vocab_size"))
     q, kv = config["num_attention_heads"] * d, config["num_key_value_heads"] * d
@@ -76,6 +72,20 @@ def fixture(directory, dtype="F16", tied=False, bias=False, indexed=False, **dim
         if bias:
             add(p + "self_attn.o_proj.bias", [h])
             add(p + "mlp.down_proj.bias", [h])
+    return shapes
+
+
+def fixture(directory, dtype="F16", tied=False, bias=False, indexed=False, **dimensions):
+    config = dict(model_type="qwen3", num_hidden_layers=2, hidden_size=6,
+                  num_attention_heads=8, num_key_value_heads=2, head_dim=2,
+                  intermediate_size=11, vocab_size=13, tie_word_embeddings=tied)
+    config.update(dimensions)
+    tensors = {}
+
+    for name, shape in tensor_shapes(config, bias).items():
+        # 精确可表示的正负浮点数，无随机依赖；不同来源张量具有不同排列。
+        values = [((i * 13 + len(tensors) * 37) % 251 - 125) / 8 for i in range(math.prod(shape))]
+        tensors[name] = {"shape": shape, "dtype": dtype, "data": encode(values, dtype)}
     directory.mkdir()
     save_fixture(directory, config, tensors, indexed)
     return config, tensors
