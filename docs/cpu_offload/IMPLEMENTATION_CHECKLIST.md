@@ -7,6 +7,22 @@
 | [第一部分：初始化时的权重放置与测试用例](INITIALIZATION_AND_TEST_CASES.md) | 已整理命令行、预算与筛选、分组选层、各 rank 的权重归属、单卡专家分页与重启恢复，以及 [PD 两端独立配置与启动校验](INITIALIZATION_AND_TEST_CASES.md#pd-offload) |
 | [第二部分：推理时使用 CPU 常驻权重](#runtime) | 读取方式包括预取、UVA 直读和按需复制，覆盖单卡、多卡并行和 PD 分离部署 |
 
+## 当前代码覆盖范围
+
+普通卸载默认按需 `copy`，显式选择 `uva` 时必须成功建立映射。分组模式使用异步预取。分页模式只在单卡上缓存路由专家，固定 GPU 槽位可原址替换。三种模式共用总开关，每个模型实例独立持有配置、预算和缓存。
+
+| 模块 | 实现语言及职责 | 接入范围 |
+| --- | --- | --- |
+| 启动参数 | Python 解析显式选项、校验依赖和拓扑，并给本服务的 worker 传配置 | 模型工厂、CLI、独立 P/D 服务 |
+| 初始化放置 | C++ 在各 rank 生成最终参数清单，按完整张量选择 CPU/GPU，再并行读取 safetensors | 进程后端的未量化 Qwen3 和 Qwen2 MoE，源 F16/BF16/F32 转 FP16。TP 取本地分片，DP 副本独立装载，EP 取本地专家 |
+| 普通及分组前向 | C++ 管理锁页内存、GPU 临时副本和固定槽。CUDA Runtime 的流与事件保护写入、读取及复用。原 CUDA 算子消费执行地址 | 上述进程后端的 Eager 路径，以及单卡稠密 Qwen3 的线程 Eager 前向。线程路径在 HF 参数整理后、warmup 前安装，并按同一批次管理副本 |
+| 专家分页 | C++ 管理完整专家行、主机容量估算、文件发布及两级 LRU。CUDA C++ 根据实际路由分轮执行专家 | 单卡 Qwen2 MoE。CPU 缓存部分专家时优先装 GPU 缺失的专家。当前接入的模型使用打分路由，前置哈希路由模型尚待接入 |
+| 验证 | Python 通过正式解析器、原生加载检查器及 Eager 会话，核对权重原始字节、实际搬运事件和逐请求基线 | 参数、rank 放置与读取并发、分组、专家换入、磁盘冷启动、重启及过期缓存。显存压力、真实合批、并行及 PD 均待服务器实测 |
+
+进程 worker 需要 Linux CUDA 和构建选项 `BUILD_PROCESS_TP`。单卡稠密 Qwen3 可显式选择 `--tp-backend thread`，或在默认后端指定 `--max_batch` 大于 1 走线程合批。两个后端在各自整理好的推理参数名上应用筛选。选中的模块可以包含融合后的 QKV 或 Gate/Up 权重。只有卸载层或专家实际运行时才产生计算路径证据。
+
+服务器用例覆盖 [命令行](../../test/distributed/run_weight_offload_cli.py)、[初始化放置](../../test/distributed/run_weight_offload_placement.py)、[单卡、TP、EP 的 Eager 推理](../../test/distributed/run_weight_offload.py)、[DP 和 DP×TP 的独立副本](../../test/distributed/run_weight_offload_dp.py)、[P/D 启动配置隔离](../../test/distributed/run_weight_offload_pd.py) 和 [单卡批内权重复用](../../test/distributed/run_weight_offload_batch.py)。进程后端用例的 `--build` 指向服务器已编译的原生程序。批内复用用例的 `--model` 指向本地稠密 Qwen3 checkpoint，并使用已构建的线程推理库。打开 `FASTLLM_WEIGHT_OFFLOAD_TRACE=1` 可记录每个 rank 的参数、地址和字节数，以及分页的路由、补读和换入。各项验收状态见[项目主表](../../project/TODO.md#load-01)。
+
 | 编号 | 功能 | 适用场景 |
 | --- | --- | --- |
 | [LOAD-01](#load-01) | 初始化时多线程读取 safetensors 权重分片 | 单卡启动，部分参数常驻 CPU，其余常驻 GPU |

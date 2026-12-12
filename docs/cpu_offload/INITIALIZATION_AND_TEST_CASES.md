@@ -7,7 +7,7 @@
 | 模式 | 参数 | 含义 |
 | --- | --- | --- |
 | 总开关 | `--enable-cpu-weight-offload` | 默认关闭。省略全部卸载选项时沿用原加载方式 |
-| 普通卸载 | `--cpu-offload-gb G`，可选 `--cpu-offload-params`，可显式指定 `--offload-backend uva` 或 `--offload-backend copy` | 每张 GPU 的预算为 G GiB。名称筛选限定候选权重。显式选 UVA 时启用失败须报错退出，选 copy 时在调用模块时复制所需权重。[UVA 启动规则](IMPLEMENTATION_CHECKLIST.md#budget-uva) · [按需复制](IMPLEMENTATION_CHECKLIST.md#budget-copy) |
+| 普通卸载 | `--cpu-offload-gb G`，可选 `--cpu-offload-params`，可显式指定 `--offload-backend uva` 或 `--offload-backend copy` | 每张 GPU 的预算为 G GiB。名称筛选限定候选权重。省略读取后端时采用按需 copy。显式选 UVA 时启用失败须报错退出，选 copy 时在调用模块时复制所需权重。[UVA 启动规则](IMPLEMENTATION_CHECKLIST.md#budget-uva) · [按需复制](IMPLEMENTATION_CHECKLIST.md#budget-copy) |
 | 分组卸载 | `--offload-group-size N`、`--offload-num-in-group M`、可选的 `--offload-prefetch-step S` | N、M 决定选层，默认分别为 0、1。启用分组后默认预取，S 默认为 1，按实际卸载层计步。[预取步长与示例](IMPLEMENTATION_CHECKLIST.md#group-prefetch) |
 | 专家分页 | `--enable-paged-experts`，可选 `--paged-experts-host-memory-gb G`、`--paged-experts-num-resident` 和 `--paged-experts-enable-disk` | 单卡 MoE 的路由专家分页。三个可选参数都依赖总开关和分页开关。磁盘层开启或关闭时均可指定 [CPU 总预算](#paged-host-budget)。[GPU 槽位数](#paged-gpu-capacity) |
 
@@ -121,7 +121,7 @@ EP 单独验证 `--cpu-offload-params experts.0`。只有持有 E0 的 rank 卸�
 
 自动估算用例省略 G 并开启磁盘层，固定路由 `top_k=1`，保持宿主机内存充足。按估算时刻的容器可用量测试：16 GiB 时每层应放 4 个。14 GiB 时预留 10 GiB 后每层只够 1 个，固定 2 个 GPU 槽位应拒绝启动，改为 1 个应成功。每次均核对实际采用的预算。
 
-**与推理用例的衔接**　启动时 CPU 优先缓存 GPU 未驻留专家仍是候选策略。推理时 GPU 槽满会原址换入。启用磁盘层后，CPU 命中则免读盘；GPU、CPU 双未命中时从磁盘读入 CPU 再复制到 GPU。CPU 缓存有空位时优先使用空位，满时在可替换的槽中按 LRU 选择。[GPU 槽位用例](IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) · [CPU 命中](IMPLEMENTATION_CHECKLIST.md#paged-host-hit) · [CPU 满槽换入](IMPLEMENTATION_CHECKLIST.md#paged-host-replace)
+**与推理用例的衔接**　启用磁盘层且 CPU 只能缓存部分专家时，先从 GPU 初始驻留范围之后的专家开始，按编号循环填充 CPU 槽。推理时 GPU 槽满会原址换入。启用磁盘层后，CPU 命中则免读盘；GPU、CPU 双未命中时从磁盘读入 CPU 再复制到 GPU。CPU 缓存有空位时优先使用空位，满时在可替换的槽中按 LRU 选择。[GPU 槽位用例](IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) · [CPU 命中](IMPLEMENTATION_CHECKLIST.md#paged-host-hit) · [CPU 满槽换入](IMPLEMENTATION_CHECKLIST.md#paged-host-replace)
 
 <a id="pd-offload"></a>
 
