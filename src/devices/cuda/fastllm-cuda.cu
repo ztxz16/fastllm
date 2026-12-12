@@ -21646,10 +21646,8 @@ namespace {
             // Match dense path: if exp(cutS - maxS) underflows to 0.0f, pivot would be 0.0f over whole vocab.
             if (std::exp(cutS - maxS) <= 0.0f) return false;
 
-            int validK = k;
-            while (validK < kDFlashSparseCap && row[validK].token >= 0 && row[validK].score == cutS) {
-                ++validK;
-            }
+            // Exact top-k (ascending token ID tie-break), matching LLMSampling & MaskTopKFirstLogits.
+            const int validK = k;
             for (int i = 0; i < validK; ++i) keptTok[r][i] = row[i].token;
             keptCount[r] = fastllm::dflash::FilterTopP(validK, clampedP[r],
                 [&](int i) { return row[i].score; }, keptProb[r]);
@@ -23819,6 +23817,8 @@ void *FastllmCudaMtpCreateGraphDistribution(int rows, int vocab, void *reuse) {
     auto *ws = new FastllmMtpSamplingWorkspace(rows, vocab, false, true,
                                                static_cast<FastllmMtpSamplingWorkspace *>(reuse));
     if (!ws->scratch) { delete ws; return nullptr; }
+    // Match ordinary LLMSampling and sparse verifiers: top-k first, then top-p.
+    ws->topKFirst = true;
     return ws;
 }
 void FastllmCudaMtpBindProposalSupport(void *workspace, float *probs, int *ids, int steps) {
@@ -32718,6 +32718,19 @@ bool FastllmCudaMtpRebindTargetDistribution(void *graph, void *exec, float *logi
     if (cudaGraphGetNodes(static_cast<cudaGraph_t>(graph), nullptr, &count) != cudaSuccess) return false;
     std::vector<cudaGraphNode_t> nodes(count);
     if (cudaGraphGetNodes(static_cast<cudaGraph_t>(graph), nodes.data(), &count) != cudaSuccess) return false;
+    bool hasScaleTopKFirst = false;
+    for (auto node : nodes) {
+        cudaGraphNodeType type;
+        if (cudaGraphNodeGetType(node, &type) != cudaSuccess) return false;
+        if (type != cudaGraphNodeTypeKernel) continue;
+        cudaKernelNodeParams params{};
+        if (!FastllmCudaGraphInspectKernel(node, params)) return false;
+        if (params.func == (void *)ScaleTopKFirstLogits ||
+            params.func == (void *)ScaleTopKFirstLogitsVec4) {
+            hasScaleTopKFirst = true;
+            break;
+        }
+    }
     int updated = 0;
     for (auto node : nodes) {
         cudaGraphNodeType type;
@@ -32725,10 +32738,15 @@ bool FastllmCudaMtpRebindTargetDistribution(void *graph, void *exec, float *logi
         if (type != cudaGraphNodeTypeKernel) continue;
         cudaKernelNodeParams params{};
         if (!FastllmCudaGraphInspectKernel(node, params)) return false;
-        // These are the only normalization kernels that read target logits.
-        // Their first argument is the input pointer. GetParams owns the
-        // argument storage; change its value without replacing that storage.
-        if (params.func != (void *)FastllmTemperatureSoftmaxPartialKernel<256, 4096> &&
+        // When topKFirst+needTopK is active, only ScaleTopKFirstLogits[Vec4] reads raw
+        // target logits; FastllmTemperatureSoftmaxKernel<1024> reads masked ws.bufferB.
+        if (hasScaleTopKFirst) {
+            if (params.func == (void *)ScaleTopKFirstLogitsVec4) {
+                if ((reinterpret_cast<uintptr_t>(logits) & 15u) != 0u) return false;
+            } else if (params.func != (void *)ScaleTopKFirstLogits) {
+                continue;
+            }
+        } else if (params.func != (void *)FastllmTemperatureSoftmaxPartialKernel<256, 4096> &&
             params.func != (void *)FastllmTemperatureSoftmaxNormalizeKernel<256, 4096> &&
             params.func != (void *)FastllmMtpSoftmaxPartialKernel &&
             params.func != (void *)FastllmMtpSoftmaxNormalizeKernel &&

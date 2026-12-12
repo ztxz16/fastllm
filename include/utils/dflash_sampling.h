@@ -2,9 +2,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace fastllm {
 namespace dflash {
+
+inline bool DFlashBlockVerificationEnabled() {
+    static const bool enabled = []() {
+        const char *e = std::getenv("FASTLLM_DFLASH_BLOCK_VERIFY");
+        return !(e && e[0] == '0');
+    }();
+    return enabled;
+}
 
 // Scores arrive in descending order after top-k, including all cutoff ties.
 template<class Score>
@@ -47,6 +56,92 @@ inline int RejectProposals(int steps, int proposalWidth, const int *proposal,
         }
         return ids[n - 1];
     };
+    if (steps > 1 && steps <= 32 && DFlashBlockVerificationEnabled()) {
+        // Exact Sun et al. (ICLR 2025) Block Verification for sparse top-k/top-p target + sparse draft.
+        // Mathematically guarantees exact joint target distribution prod_i p_i(y_i) while maximizing E[accepted].
+        double c[33];
+        c[0] = 1.0;
+        for (int row = 0; row < steps; ++row) {
+            const int *ids = candidateIds + row * proposalWidth;
+            const float *probs = candidateProbabilities + row * proposalWidth;
+            const int token = proposal[row];
+            double p = 0.0;
+            for (int i = 0; i < count[row]; ++i) {
+                if (targetIds[row][i] == token) { p = double(targetP[row][i]); break; }
+            }
+            double q = 0.0;
+            for (int j = 0; j < proposalWidth; ++j) {
+                if (ids[j] == token) q += double(probs[j]);
+            }
+            c[row + 1] = (q > 0.0 && c[row] > 0.0) ? std::min(1.0, c[row] * (p / q)) : 0.0;
+        }
+        double w[33];
+        w[steps] = c[steps];
+        double rem = std::max(0.0, 1.0 - w[steps]);
+        for (int row = steps - 1; row >= 0; --row) {
+            const int *ids = candidateIds + row * proposalWidth;
+            const float *probs = candidateProbabilities + row * proposalWidth;
+            double overlap = 0.0;
+            for (int i = 0; i < count[row]; ++i) {
+                const int tok = targetIds[row][i];
+                double qTok = 0.0;
+                for (int j = 0; j < proposalWidth; ++j) {
+                    if (ids[j] == tok) qTok += double(probs[j]);
+                }
+                if (qTok > 0.0) {
+                    overlap += std::min(qTok, c[row] * double(targetP[row][i]));
+                }
+            }
+            const double z = std::max(0.0, c[row] - overlap);
+            const double d = std::max(z, 1.0 - overlap);
+            const double wi = (d > 0.0) ? rem * (z / d) : 0.0;
+            w[row] = wi;
+            rem = std::max(0.0, rem - wi);
+        }
+        const double u = double(draw());
+        double cum = 0.0;
+        int acceptLen = -1;
+        for (int k = 0; k <= steps; ++k) {
+            cum += w[k];
+            if (u < cum) { acceptLen = k; break; }
+        }
+        if (acceptLen < 0) {
+            acceptLen = steps;
+            for (int k = steps; k >= 0; --k) {
+                if (w[k] > 0.0) { acceptLen = k; break; }
+            }
+        }
+        for (int row = 0; row < acceptLen; ++row) {
+            output[row] = proposal[row];
+        }
+        if (acceptLen == steps) {
+            output[steps] = sample(targetIds[steps], targetP[steps], count[steps]);
+            return steps;
+        }
+        const int row = acceptLen;
+        const int *ids = candidateIds + row * proposalWidth;
+        const float *probs = candidateProbabilities + row * proposalWidth;
+        float residual[Capacity];
+        double sum = 0.0;
+        for (int i = 0; i < count[row]; ++i) {
+            const int tok = targetIds[row][i];
+            double qTok = 0.0;
+            for (int j = 0; j < proposalWidth; ++j) {
+                if (ids[j] == tok) qTok += double(probs[j]);
+            }
+            const double r = std::max(0.0, c[row] * double(targetP[row][i]) - qTok);
+            residual[i] = float(r);
+            sum += r;
+        }
+        const float *weights = targetP[row];
+        if (sum > 1.0e-12) {
+            const double inverse = 1.0 / sum;
+            for (int i = 0; i < count[row]; ++i) residual[i] = float(double(residual[i]) * inverse);
+            weights = residual;
+        }
+        output[row] = sample(targetIds[row], weights, count[row]);
+        return row;
+    }
     for (int row = 0; row < steps; ++row) {
         const int *ids = candidateIds + row * proposalWidth;
         const float *probabilities = candidateProbabilities + row * proposalWidth;
