@@ -96,7 +96,7 @@ struct Qwen4MtpSamplingTestAccess {
             for (int step = 0; step < drafts; ++step) {
                 const std::vector<int> wanted{expected[step], expected[(step + 1) % drafts]};
                 auto logits = shard(wanted);
-                if (tp.ranks[rank]->SampleThreadTpMtpBatch({&left, &right}, logits) != wanted)
+                if (tp.ranks[rank]->SampleThreadTpMtpBatch({&left, &right}, logits, nullptr) != wanted)
                     throw std::runtime_error("batched TP draft IDs diverged");
             }
             if (left.proposalCount != drafts || right.proposalCount != drafts)
