@@ -44,6 +44,7 @@ def save_report(output, rows, metadata):
     fields = ["case", "backend", "status", "max_abs_error", "mean_abs_error", "failed_elements", "reason"]
     for key in ('model', 'dtype', 'attention_dp', 'ep', 'cuda_graph', 'cache_state', 'legacy_backend',
                 'custom_calls', 'nccl_calls', 'prefix_hits', 'reused_tokens', 'evictions', 'prefix_bytes',
+                'consumed_h2d_bytes',
                 'token_mismatches', 'compared_steps', 'first_divergence_token_1based',
                 'alignment_policy', 'configuration_scope', 'topk', 'near_tie_tol', 'exact_match',
                 'token_match', 'text_match', 'candidate_match', 'near_tie_accepted_directions',
