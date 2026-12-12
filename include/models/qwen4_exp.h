@@ -65,6 +65,7 @@ namespace fastllm {
         void OnWeightLoaded(const std::string &weightName,
                             const std::set<std::string> &finishedWeightNames) override;
         void OnModelWeightsLoaded() override;
+        std::function<bool(const std::string &)> GetHalfProjectionFilter(DataType format) const override;
         int GetWeightLoadPriority(const std::string &tensorName,
                 const std::vector<std::pair<std::string, DataType>> &mappedWeights) const override;
         bool ShouldLoadWeightSeriallyBeforeOthers(const std::string &tensorName,

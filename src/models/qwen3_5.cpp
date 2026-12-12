@@ -10,6 +10,9 @@
 #include "models/qwen3_5_mtp_shortlist.h"
 #include "blocks/baseblock.h"
 #include "executor.h"
+#ifdef USE_CUDA
+#include "devices/cuda/qwen4-decode-fusion.h"
+#endif
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/qwen4-sm70-fusion.h"
 #endif
@@ -610,12 +613,21 @@ namespace fastllm {
     }
 
     static bool Qwen35DFlashTpPairedMlpEligible(
-            const Data &gateup, const Data &down) {
+            const Data &gateup, const Data &down, const std::vector<int> &devices) {
+        // Reservation, deferred upload and TP splitting must all agree on the
+        // final execution type, including projections already stored in half.
+        bool sameType = gateup.dataType == down.dataType;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!sameType && gateup.dataType == BFLOAT16 && down.dataType == FLOAT16) {
+            sameType = qwen4::DecodeFusion::NeedsHalfProjections(devices, FP8_E4M3) &&
+                       Qwen35DFlashFp16LinearWeightsEnabledFor(devices.front());
+        }
+#endif
         return gateup.dims.size() == 2 && down.dims.size() == 2 &&
                gateup.dims[0] > 0 && gateup.dims[0] % 2 == 0 &&
                gateup.dims[1] == down.dims[0] &&
                gateup.dims[0] / 2 == down.dims[1] &&
-               gateup.dataType == down.dataType &&
+               sameType &&
                !down.isFake && !down.cudaDataBorrowed &&
                down.GetBytes() >= Qwen35DFlashTpMinWeightBytes() / 2;
     }
@@ -10035,7 +10047,7 @@ namespace fastllm {
                     auto downIt = weight.weight.find(downName);
                     if (downIt != weight.weight.end() &&
                         Qwen35DFlashTpPairedMlpEligible(
-                            item.second, downIt->second)) {
+                            item.second, downIt->second, devices)) {
                         pairedDownWeightNames.insert(downName);
                     }
                 }
@@ -30084,6 +30096,8 @@ namespace fastllm {
             dflashDraftLmHeads.clear();
             dflashDraftTokenIds.clear();
         }
+        const bool useFp16LinearWeights =
+            Qwen35DFlashFp16LinearWeightsEnabledFor(device);
         std::set<std::string> deferredTpLinearWeights;
         std::vector<int> tpDevices;
         std::map<int, int> tpRatios;
@@ -30106,7 +30120,7 @@ namespace fastllm {
                 auto downIt = weight.weight.find(downName);
                 if (downIt != weight.weight.end() &&
                     Qwen35DFlashTpPairedMlpEligible(
-                        item.second, downIt->second)) {
+                        item.second, downIt->second, tpDevices)) {
                     deferredTpLinearWeights.insert(downName);
                 }
             }
@@ -30117,8 +30131,6 @@ namespace fastllm {
                 it->second.ToDevice(DataDevice::CUDA, {device}, true);
             }
         };
-        const bool useFp16LinearWeights =
-            Qwen35DFlashFp16LinearWeightsEnabledFor(device);
         int convertedLinearWeights = 0;
         auto moveLinear = [&](const std::string &name) {
             auto it = weight.weight.find(name);
@@ -30455,7 +30467,7 @@ namespace fastllm {
                 auto downIt = weight.weight.find(downName);
                 if (downIt == weight.weight.end() ||
                     !Qwen35DFlashTpPairedMlpEligible(
-                        gateup, downIt->second)) {
+                        gateup, downIt->second, devices)) {
                     continue;
                 }
                 Data &down = downIt->second;
@@ -32591,8 +32603,9 @@ namespace fastllm {
         std::vector<Data*> heads = lmHeadShards;
         std::vector<std::unique_ptr<Data>> sm70Packed;
         bool useSm70Packed = false;
-        const bool useSm70TpTransport = (!replicated && !checkpoint && (world == 2 || world == 4) && FastllmCudaRuntimeArch() == 70);
-        bool allFp8Native = useSm70TpTransport;
+        // A separate checkpoint head changes the pack source, not the peer transport.
+        const bool usePeerHead = !replicated && qwen4::DecodeFusion::Current().peerDraftHead(world);
+        bool allFp8Native = usePeerHead && !checkpoint;
         for (int r = 0; r < world && allFp8Native; ++r) {
             const Data &s = *lmHeadShards[r];
             allFp8Native = (s.dataType == FP8_E4M3 && !s.IsRepacked && !s.multiDeviceData &&
@@ -32600,8 +32613,7 @@ namespace fastllm {
                             s.scales.size() == size_t(s.dims[0]));
         }
         const bool allowLossyTp4HeadPack =
-            (!replicated && !checkpoint && world == 4 && FastllmCudaRuntimeArch() == 70 &&
-             Qwen35DraftQuantMode() != "off");
+            usePeerHead && !checkpoint && world == 4 && Qwen35DraftQuantMode() != "off";
         if (allFp8Native || allowLossyTp4HeadPack) {
             sm70Packed.resize(world);
             bool allPacked = true;
@@ -32671,7 +32683,7 @@ namespace fastllm {
             }
         }
         bool useSm70DenseFp16 = false;
-        if (!useSm70Packed && !replicated && (world == 2 || world == 4) && FastllmCudaRuntimeArch() == 70) {
+        if (usePeerHead && !useSm70Packed) {
             bool allDenseFp16 = true;
             for (int r = 0; r < world && allDenseFp16; ++r) {
                 const Data &h = *heads[r];
@@ -32689,7 +32701,7 @@ namespace fastllm {
             dflashTargetLmHead = checkpoint ? heads[0] : lmHeadShards[0];
         } else {
             dflashPeerHeadCache = std::make_shared<DFlashPeerHeadCache>(
-                devices, heads, std::move(sm70Packed), useSm70Packed, useSm70DenseFp16, useSm70TpTransport);
+                devices, heads, std::move(sm70Packed), useSm70Packed, useSm70DenseFp16, usePeerHead);
             if (world == 2) {
                 printf("[Qwen3.5 DFlash2 TP2] sharded draft head across cuda:%d,%d ([%d,%d] + [%d,%d], %s / %s).\n",
                        devices[0], devices[1], heads[0]->dims[0], full[1], heads[1]->dims[0], full[1],

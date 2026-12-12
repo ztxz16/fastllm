@@ -1045,6 +1045,10 @@ namespace fastllm {
         // A model may normalize a generated text position and join ordinary decode batching.
         virtual bool PrepareMediaDecode(ResponseContext &, Data &) { return false; }
 
+        // Selected quantized projections can be stored in half for execution.
+        // Resolve device capabilities once per load, before sharding the weights.
+        virtual std::function<bool(const std::string &)> GetHalfProjectionFilter(DataType) const { return {}; }
+
         // Checked before request ownership or scheduler state changes.
         const char *MultimodalRequestError() const;
     };

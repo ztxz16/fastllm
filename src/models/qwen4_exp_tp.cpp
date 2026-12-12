@@ -485,6 +485,38 @@ namespace fastllm {
 #endif
     }
 
+    std::function<bool(const std::string &)> Qwen4ExpModel::GetHalfProjectionFilter(DataType format) const {
+#if defined(USE_CUDA) && !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        if (format != FP8_E4M3 || embed_dim != 2048 || hcCount != 4 || hcLowRank != 256 ||
+            (!dflash && !(threadTpState && threadTpState->mtpGpuExperts))) return {};
+        std::vector<int> devices;
+        if (threadTpState) {
+            const auto &tp = *threadTpState;
+            if ((tp.devices.size() != 2 && tp.devices.size() != 4) ||
+                tp.hybrid.hostMoe || tp.attentionDp2 || tp.routedExpertEp2) return {};
+            devices = tp.devices;
+        } else {
+            if (deviceMap.size() != 1 || !Qwen4CudaOnlyDeviceMap(deviceMap) ||
+                !Qwen4CudaOnlyDeviceMap(moeDeviceMap) || !Qwen4CudaOnlyDeviceMap(layeredMoeDeviceMap))
+                return {};
+            std::map<int, int> ratios;
+            devices = ParseDeviceIds(deviceMap.begin()->first, "cuda", ratios);
+            if (devices.empty()) devices.push_back(0);
+            if (devices.size() != 1 || devices.front() < 0 || devices.front() >= FastllmCudaGetDeviceCount()) return {};
+        }
+        if (!qwen4::DecodeFusion::NeedsHalfProjections(devices, format)) return {};
+        // Attention consumes block FP8 directly. The other fused projections
+        // need the same quantized values in half layout before TP sharding.
+        return [draftHead = bool(dflash), prefix = languagePrefix](const std::string &name) {
+            return (draftHead && name == "lm_head.weight") || Qwen4StartsWith(name, "dflash.layers.") ||
+                Qwen4StartsWith(name, "mtp.") || (Qwen4StartsWith(name, prefix) &&
+                name.find(".linear_attn.") == std::string::npos && name.find(".self_attn.") == std::string::npos);
+        };
+#else
+        return {};
+#endif
+    }
+
     bool Qwen4ExpModel::ShouldDelaySpecialWeightCudaMove(const std::string &) const {
         // Splitting directly from host storage avoids loading all experts on rank 0.
         return threadTpState != nullptr;

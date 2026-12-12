@@ -5797,6 +5797,7 @@ namespace fastllm {
 
         std::map<std::pair<std::string, std::string>, DataType> projectionFormats;
         Data *draftSourceHead = nullptr;
+        const auto halfProjection = model->GetHalfProjectionFilter(projectionType);
         int prepareTotal = std::max(1, (int)tensors.size());
         ReportModelLoadProgress("weights_prepare", 0, prepareTotal);
         for (auto &tensorName : tensors) {
@@ -5878,7 +5879,9 @@ namespace fastllm {
                                                          dataType == BFLOAT16 ? BFLOAT16 : FLOAT16);
                             draftSourceHead = &model->weight.weight.at(QwenDFlashCheckpointHead);
                         }
-                        dataType = it.second == FLOAT16 ? FLOAT16 : format;
+                        // Keep the requested quantization even when the consumer uses a half layout.
+                        const bool halfLayout = format == projectionType && halfProjection && halfProjection(weightName);
+                        dataType = it.second == FLOAT16 || halfLayout ? FLOAT16 : format;
                     }
                 }
                 if (it.second == DATA_AUTO_CONV) {
