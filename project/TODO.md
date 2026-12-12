@@ -329,41 +329,73 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 | 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
 | --- | --- | --- | --- | --- | --- |
-| <a id="load-01"></a>[LOAD-01](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-01) | 单卡初始化时多线程读取 safetensors 权重分片 | 进程加载器按张量并发读取；线程后端沿用 HF 加载器 | 已静态检查，待服务器验证 | 未验收 | 核对不同分片的读取是否并发，以及各参数的内容和目标设备是否正确 |
-| <a id="load-02"></a>[LOAD-02](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-02) | CPU 权重卸载总开关 `--enable-cpu-weight-offload`，默认关闭 | 正式入口已接入 | 已静态检查，待服务器验证 | 未验收 | 核对开关两种状态下的权重放置 |
-| <a id="load-03"></a>[LOAD-03](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-03) | CPU 权重卸载分组选层对齐 vLLM | C++ 已接入按组选择和本地清单 | 已静态检查，待服务器验证 | 未验收 | 按默认值、完整组和末尾不足一组的示例核对选层及权重范围 |
-| [LOAD-04](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#budget) | 每卡 CPU 常驻权重预算 | 已接入每 rank 完整张量预算 | 已静态检查，待服务器验证 | 未验收 | 核对恰好达标、整张量跨过预算、候选耗尽三种停止点 |
-| [LOAD-05](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#filter) | 参数名筛选与本地卸载清单 | 已接入完整名称片段筛选 | 已静态检查，待服务器验证 | 未验收 | 核对全模型无匹配时的拒绝、筛选与预算组合 |
-| [LOAD-06](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#tp) | TP 各 rank 的 CPU 权重分片 | 已接入 TP 本地分片 | 已静态检查，待服务器验证 | 未验收 | 逐 rank 核对实际参数、分片、预算及内容 |
+| <a id="load-01"></a>[LOAD-01](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-01) | 单卡初始化时多线程读取 safetensors 权重分片 | 进程加载器按张量并发读取；线程后端沿用 HF 加载器 | [用户回传](#load-v100-first)单卡全卸载时 1/4 线程内容、跨分片读重叠通过 | 部分验收 | 补 CPU 和 GPU 各保留部分权重时的串行与并发对照 |
+| <a id="load-02"></a>[LOAD-02](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-02) | CPU 权重卸载总开关 `--enable-cpu-weight-offload`，默认关闭 | 正式入口已接入 | [用户回传](#load-v100-first)单卡默认关闭及启用预算后的实际放置通过 | 验收成功 | 单卡进程后端开关对照完成 |
+| <a id="load-03"></a>[LOAD-03](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-03) | CPU 权重卸载分组选层对齐 vLLM | C++ 已接入按组选择和本地清单 | [用户回传](#load-v100-first)单卡 8 层、分组 3/2 的完整组及尾组放置通过 | 部分验收 | 补默认组选层数、4/1、4/2 与全选时的实际放置 |
+| [LOAD-04](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#budget) | 每卡 CPU 常驻权重预算 | 已接入每 rank 完整张量预算 | [用户回传](#load-v100-first)单卡恰好达标、完整张量跨过预算、候选耗尽均通过 | 验收成功 | TP4 各 rank 分片预算见 LOAD-06 |
+| [LOAD-05](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#filter) | 参数名筛选与本地卸载清单 | 已接入完整名称片段筛选 | [用户回传](#load-v100-first)单卡重叠名称筛选、候选耗尽、全模型无匹配拒绝通过 | 部分验收 | 补匹配项充足、筛选后达到预算即停止的对照 |
+| [LOAD-06](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#tp) | TP 各 rank 的 CPU 权重分片 | 已接入 TP 本地分片 | [用户回传](#load-v100-tp4)TP4 初始化 9/9，逐 rank 清单、分片内容、预算和放置通过 | 验收成功 | 仅涵盖初始化，分组推理另见 LOAD-20 |
 | [LOAD-07](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#dp) | 普通 DP 各副本的 CPU 常驻权重 | 已接入独立进程 DP 副本 | 已静态检查，待服务器验证 | 未验收 | 每个副本独立对照单卡预期 |
-| [LOAD-08](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#attention-ep) | Attention DP/EP 各 rank 的 CPU 常驻权重 | 已接入 Qwen2 MoE Attention DP/EP | 已静态检查，待服务器验证 | 未验收 | 核对复制权重、专家编号及本地无匹配项 |
-| [LOAD-09](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-cpu) | 无磁盘层的 CPU 分页专家存储 | 已接入单卡 Qwen2 MoE 完整主机缓存 | 已静态检查，待服务器验证 | 未验收 | 核对专家范围、完整内容及内存容量边界 |
-| [LOAD-10](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-single-gpu) | 专家分页的单卡启动限制 | 入口和 worker 均校验本端拓扑 | 已静态检查，待服务器验证 | 未验收 | 验证多卡配置拒绝及合法单卡对照 |
-| [LOAD-11](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-disk) | 磁盘层开启时的初始专家放置 | 已接入专家磁盘层和部分主机驻留 | 已静态检查，待服务器验证 | 未验收 | 对比 CPU 能容纳全部或部分专家时的 CPU 和磁盘内容 |
-| [LOAD-12](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-restart) | 原模型重启复用专家磁盘缓存 | 已接入原子发布与重启恢复 | 已静态检查，待服务器验证 | 未验收 | 确认缓存命中并核对实际恢复的专家内容 |
-| [LOAD-13](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-stale) | 替换源权重后的专家缓存失效 | 已接入源文件版本校验 | 已静态检查，待服务器验证 | 未验收 | 原路径重启并核对实际加载的新专家权重 |
-| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 已接入 Qwen 进程 Eager 和单卡稠密 Qwen3 线程 Eager | 已静态检查，待服务器验证 | 未验收 | 按各模式核对实际读取路径与逐请求结果；后续按模型、GPU 和推理阶段比较延迟与显存占用 |
+| [LOAD-08](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#attention-ep) | Attention DP/EP 各 rank 的 CPU 常驻权重 | 已接入 Qwen2 MoE Attention DP/EP | [用户回传](#load-v100-tp4)EP4 专家归属、E2 筛选及无匹配 rank 正常运行 | 部分验收 | 补仅预算配置和复制权重、本地专家的逐张量内容 |
+| [LOAD-09](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-cpu) | 无磁盘层的 CPU 分页专家存储 | 已接入单卡 Qwen2 MoE 完整主机缓存 | [用户回传](#load-v100-tp4)单卡无磁盘分页启动、路由和换入通过 | 部分验收 | 补全部专家的 CPU 内容及容量刚好够、少一个专家的对照 |
+| [LOAD-10](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-single-gpu) | 专家分页的单卡启动限制 | 入口和 worker 均校验本端拓扑 | [用户回传](#load-v100-tp4)合法单卡分页启动通过，另见 [CLI](#load-v100-first) 的 TP、DP、Attention DP/EP 拒绝 | 部分验收 | 补 PP、磁盘开启及 worker 在读权重前拒绝的证据 |
+| [LOAD-11](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-disk) | 磁盘层开启时的初始专家放置 | 已接入专家磁盘层和部分主机驻留 | [用户回传](#load-v100-tp4)主机全量和部分驻留配置均能启动，部分驻留时磁盘全量字节通过 | 部分验收 | 补初始 CPU 内容和全量驻留时的磁盘字节 |
+| [LOAD-12](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-restart) | 原模型重启复用专家磁盘缓存 | 已接入原子发布与重启恢复 | [用户回传](#load-v100-tp4)重启命中、未重读源专家、磁盘内容及生成对照通过 | 部分验收 | 逐项核对恢复到 CPU 的权重内容 |
+| [LOAD-13](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-stale) | 替换源权重后的专家缓存失效 | 已接入源文件版本校验 | [用户回传](#load-v100-tp4)替换 E2 后重建、磁盘内容及新基线生成对照通过 | 部分验收 | 补实际装入的 E2 权重读回 |
+| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 已接入 Qwen 进程 Eager 和单卡稠密 Qwen3 线程 Eager | [用户回传](#load-v100-tp4)单卡、TP4、EP4 生成对照通过，TP4 分组预取复核通过 | 部分验收 | 补普通 DP、PD、线程 Eager 和各路径缺少的取证 |
 | [LOAD-15](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-prefill-only) | PD 仅 P 开启专家分页 | 已接入按 P/D 各自配置启动 | 已静态检查，待服务器验证 | 未验收 | 核对 P 单卡分页及 D 两个 TP rank 的默认放置 |
 | [LOAD-16](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-decode-only) | PD 仅 D 开启分组卸载 | 已接入按 P/D 各自配置启动 | 已静态检查，待服务器验证 | 未验收 | 核对 D 卸载第 3 层及 P 的默认放置 |
 | [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 已接入 P/D 独立模式 | 已静态检查，待服务器验证 | 未验收 | 用第 0 层专家和第 3 层 Attention 权重核对两端各自的放置 |
 | [LOAD-18](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-missing-switch) | P 开启卸载时 D 缺少总开关 | 已接入服务本地开关校验 | 已静态检查，待服务器验证 | 未验收 | 核对 D 读取权重前报错及 PD 未就绪 |
 | [LOAD-19](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-paging-topology) | PD 专家分页按开启端校验单卡限制 | 已接入服务本地拓扑校验 | 已静态检查，待服务器验证 | 未验收 | 与 LOAD-15 对照，核对 D 因本端 TP=2 拒绝分页及 PD 未就绪 |
-| [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取、`--offload-prefetch-step` 步长和触发时机对齐 vLLM | 已接入按实际卸载层推进预取 | 已静态检查，待服务器验证 | 未验收 | 对照首批预取、卸载层计算前等待、前向返回触发及跨轮缓冲槽复用，覆盖默认步长、1、2 和非法值 |
-| [LOAD-21](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva) | 普通卸载显式指定 UVA 时的启动校验 | 已接入严格 UVA 设备及映射检查 | 已静态检查，待服务器验证 | 未验收 | 覆盖仅预算、预算加名称筛选；核对可用时的直读路径，以及启用失败时的错误原因与非零退出码 |
+| [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取、`--offload-prefetch-step` 步长和触发时机对齐 vLLM | 已接入按实际卸载层推进预取 | [用户回传](#load-v100-tp4)单卡步长 1/2 通过，TP4 按 rank 复核两项顺序和槽地址均通过 | 部分验收 | 补 12 层、显式步长 1 和负数拒绝 |
+| [LOAD-21](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva) | 普通卸载显式指定 UVA 时的启动校验 | 已接入严格 UVA 设备及映射检查 | [用户回传](#load-v100-tp4)单卡及 TP4 的 UVA 读取、零 H2D 和 EP4 筛选生成通过 | 部分验收 | 补设备不支持或映射失败时的报错和非零退出码 |
 | [LOAD-22](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy) | 普通卸载显式指定 copy 后端 | 已接入按模块复制及回收 | 已静态检查，待服务器验证 | 未验收 | 单卡及四种并行配置逐 rank 核对复制、显存副本与 CPU 原件，逐请求比较同拓扑全显存 Eager 基线 |
-| [LOAD-23](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | 单卡专家分页通过 `--paged-experts-num-resident` 自动或手动确定每层 GPU 槽位数 | 已接入按 KV 预留或手动槽数分配 | 已静态检查，待服务器验证 | 未验收 | 核对默认与显式 auto、手动 K 的槽位数、KV 预算顺序、非法值和磁盘层容量边界 |
+| [LOAD-23](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | 单卡专家分页通过 `--paged-experts-num-resident` 自动或手动确定每层 GPU 槽位数 | 已接入按 KV 预留或手动槽数分配 | [用户回传](#load-v100-tp4)默认 auto、手动 2 和 6 槽生成通过 | 部分验收 | 补显式 auto、实际容量、KV 预算顺序、非法值和磁盘层边界 |
 | [LOAD-24](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-initial-experts) | 单卡专家分页按编号填充 GPU 初始槽位 | 已接入按编号冷启动 | 已静态检查，待服务器验证 | 未验收 | 首次路由前核对 K=2、K=4 的专家编号和内容，覆盖打乱 checkpoint 顺序 |
-| [LOAD-25](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 单卡专家分页按 CPU 总预算确定每层缓存容量 | 普通路由已接入；前置哈希路由模型待接入 | 已静态检查，待服务器验证 | 未验收 | 核对显式 `--paged-experts-host-memory-gb` 和缺省自动估算、容器限额、逐层驻留数及磁盘开关对应的容量边界 |
+| [LOAD-25](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 单卡专家分页按 CPU 总预算确定每层缓存容量 | 普通路由已接入；前置哈希路由模型待接入 | [用户回传](#load-v100-tp4)全量和部分主机缓存配置运行通过 | 部分验收 | 补逐层容量、自动估算、容器限额和磁盘开关边界 |
 | [LOAD-26](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy-oom) | 普通卸载 copy 权重副本分配失败时上报 OOM | 已接入 CUDA 分配错误传播 | 已静态检查，待服务器验证 | 未验收 | 目标 rank 的 6 GiB 副本仅有 4 GiB 可分配，核对模块分配阶段 OOM、权重位置及通信组结束状态 |
 | [LOAD-27](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva-capacity) | 显存容不下整块权重时通过 UVA 直读计算 | 已接入锁页主机地址映射 | 已静态检查，待服务器验证 | 未验收 | 核对映射地址、整块副本的分配记录及全显存 Eager 基线输出；显式启用失败见 LOAD-21 |
 | [LOAD-28](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-pool) | 分组预取按步长预分配 GPU 缓冲槽 | 已接入固定的逐布局槽位 | 已静态检查，待服务器验证 | 未验收 | 对照两个 3 GiB 槽在显存充足时建池成功、仅有 4 GiB 时启动报 OOM |
-| [LOAD-29](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-reuse) | 分组预取跨层、跨轮复用固定 GPU 槽位 | 已接入复制流和读写事件 | 已静态检查，待服务器验证 | 未验收 | 步长 1 时核对两层共用同一地址、复制与读取的顺序及两轮输出 |
-| [LOAD-30](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) | 专家分页在 GPU 槽位已满时原址换入 | 已接入保留本轮专家与 LRU 复用 | 已静态检查，待服务器验证 | 未验收 | 两槽满载时核对命中保留、LRU 换入的地址与内容，以及跨轮路由输出 |
-| [LOAD-31](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-hit) | 无磁盘分页的 GPU 专家命中 | 已接入 GPU 命中直接计算 | 已静态检查，待服务器验证 | 未验收 | 核对命中专家从驻留槽计算，目标步骤该专家的 CPU 到 GPU 搬运为零 |
-| [LOAD-32](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-waves) | 同批命中的专家数超过 GPU 槽数时分轮计算 | 已接入按专家槽数分轮执行 | 已静态检查，待服务器验证 | 未验收 | 两槽服务三个专家，核对各轮路由覆盖和逐请求合并输出 |
-| [LOAD-33](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-hit) | 磁盘分页的 CPU 缓存命中 | 已接入 CPU 命中换入 | 已静态检查，待服务器验证 | 未验收 | 核对从 CPU 换入目标专家，目标步骤对该专家的磁盘补读为零 |
-| [LOAD-34](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-replace) | 磁盘分页双未命中时按 LRU 复用 CPU 满槽 | 已接入按需补读及 CPU LRU | 已静态检查，待服务器验证 | 未验收 | 核对磁盘到 CPU 再到 GPU 的权重内容、CPU 淘汰对象及下一步 GPU 命中 |
+| [LOAD-29](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-reuse) | 分组预取跨层、跨轮复用固定 GPU 槽位 | 已接入复制流和读写事件 | [用户回传](#load-v100-tp4)单卡及 TP4 小模型同槽复用均通过 | 部分验收 | 补单卡和多卡容量受限时的跨层与跨轮复用 |
+| [LOAD-30](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) | 专家分页在 GPU 槽位已满时原址换入 | 已接入保留本轮专家与 LRU 复用 | [用户回传](#load-v100-tp4)两槽下保留 B、仅换入 C 和后续路由输出通过 | 部分验收 | 补槽地址、权重内容、分配上限及存在两个可选旧槽时的 LRU |
+| [LOAD-31](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-hit) | 无磁盘分页的 GPU 专家命中 | 已接入 GPU 命中直接计算 | [用户回传](#load-v100-tp4)首层仅命中 B 时路由、零 H2D 和生成对照通过 | 部分验收 | 补受限显存下从指定槽读取 B 的证据 |
+| [LOAD-32](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-waves) | 同批命中的专家数超过 GPU 槽数时分轮计算 | 已接入按专家槽数分轮执行 | [用户回传](#load-v100-tp4)两槽路由 A/B/C 各一次、合并输出通过 | 部分验收 | 补每轮至多两槽及各 Token 与专家对应关系 |
+| [LOAD-33](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-hit) | 磁盘分页的 CPU 缓存命中 | 已接入 CPU 命中换入 | [用户回传](#load-v100-tp4)首层 C 从 CPU 换入、目标步骤零补读、生成对照通过 | 验收成功 | 限单卡普通路由、磁盘分页、两槽 |
+| [LOAD-34](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-replace) | 磁盘分页双未命中时按 LRU 复用 CPU 满槽 | 已接入按需补读及 CPU LRU | [用户回传](#load-v100-tp4)磁盘补读、CPU 淘汰顺序和再次路由 E 零搬运通过 | 部分验收 | 补两级槽地址、内容与搬运先后顺序 |
 | [LOAD-35](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#batch-weight-reuse) | 普通 copy 与分组预取在同一批内共用稠密层 GPU 权重副本 | 单卡稠密 Qwen3 批量 Eager 已接入 | 已静态检查，待服务器验证 | 未验收 | 单卡 Eager 分别核对 Decode 合批与逐请求、Prefill 单块与分块时的实际复制字节数及逐请求输出 |
+| [LOAD-V01](#load-v100-first) | V100 初始化检查器与进程 worker 构建 | C++ / CUDA，CUDA 12.6、SM70 | 用户回传构建成功，worker 加载 CUDA 12 版 NCCL | 验收成功 | 推理阶段构建见 LOAD-V04 |
+| [LOAD-V02](#load-v100-first) | CPU 卸载命令行配置校验 | Python 正式解析器 | 用户回传首轮总退出码 0，按串行命令确认 23 项通过 | 验收成功 | 仅涵盖参数解析及拒绝逻辑 |
+| [LOAD-V03](#load-v100-first) | V100 单卡稠密 Qwen3 初始化放置回归 | 进程后端，FP16 双分片小模型 | 用户回传 GPU 0 汇总 PASS，9/9，总退出码 0 | 验收成功 | 四卡放置见 LOAD-06 |
+| [LOAD-V04](#load-v100-tp4) | V100 进程 TP 和 MoE 生成器构建 | C++ / CUDA | 用户回传两个生成器均链接成功 | 验收成功 | 仅涵盖构建 |
+| [LOAD-V05](#load-v100-tp4) | V100 进程 Eager 卸载回归 | 小型 Qwen3 和 Qwen2 MoE | 用户回传原始 23/25，TP4 两项按 rank 复核 2/2，合计 25/25 | 验收成功 | 仅计本组 25 项，复核不重复计数 |
+| [LOAD-V06](#load-v100-tp4) | 多 rank 预取事件解析 | Python 按记录识别 rank、槽号和地址 | 本地合成日志 34/34，复现原报告两条错序，22 项错误输入均被拒绝 | 验收成功 | 只覆盖解析器，GPU 结果见 LOAD-V05 |
+
+<a id="load-v100-first"></a>
+
+**2026-12-12，V100 首轮服务器回传。** 用户在 C.65454449 上运行，根目录为
+`test/distributed/results/20261212T131704Z_offload_first_e596ebe9/`，
+单卡报告子目录为 `20261212T132253Z_offload_placement_7e9ca34e/`。
+回传含 worker 构建完成、独立目录 NCCL 动态库路径、单卡放置汇总 PASS 及总退出码 0。
+参数脚本先于构建执行，按遇错即停的命令和总退出码推定其通过。服务器 Git 提交及逐项 JSON 未随本次日志回传。
+
+<a id="load-v100-tp4"></a>
+
+**2026-12-12，V100 四卡服务器回传。** 用户在 C.65454449 上运行，提交 `bd185feabe66273c664fc40152a8aa5a9928d58a`，
+根目录为 `test/distributed/results/20261212T133030Z_offload_tp4_3c7cf2cc/`。四卡 P2P 读写矩阵均显示 OK。
+`20261212T133031Z_offload_placement_6c3583c6/` 初始化 9/9 通过。原推理报告
+`20261212T133125Z_weight_offload_43bc22bf/` 为 23/25，总退出码 1。
+两项在逐请求生成和各 rank 权重集合检查通过后，因 rank 0 的预取事件顺序判为失败。
+
+用户回传的原日志中，`tp4_group1/native.stderr.log:497` 的第 7 层复制属于 rank 2，
+第 1201、1273 行的结束事件属于 rank 1。`tp4_group2/native.stderr.log:536`、第 610 行的结束事件属于 rank 2。
+旧检查器把同一行中其他 rank 的事件计入 rank 0。分开后四个 rank 的第 3、7 层均各有 6 次开始和结束。
+
+用户另存的复核报告位于 `test/distributed/results/20261212T134217Z_offload_recheck_965c2ce7/`。
+按 `rank-record-v2` 拆分同一行的独立记录，逐 rank 复核六轮预取顺序、槽号及地址，并核对原报告逐请求生成结果。
+用户回传两项 PASS、退出码 0。复核只读取历史证据，原始失败报告保留。
+
+本地以这些混排行和合成事件验证解析，记录在 `test/distributed/results/20261212T134126Z_offload_prefetch_static_263378d9/`，未运行 GPU 推理。
 
 ### 通用 KV 与实例路由
 
