@@ -31,6 +31,7 @@
 #endif
 
 namespace fastllm {
+    class WeightOffload;
     class Data;
 
     class FastllmEnv {
@@ -555,6 +556,7 @@ namespace fastllm {
         uint8_t *cpuData = nullptr; // 数据指针
 
 	    void *cudaData = nullptr;
+        WeightOffload *cpuWeightStore = nullptr; // 线程模型独占 CPU 原件，Data 在模块计算期间借用设备地址。
         bool cudaDataBorrowed = false; // cudaData points into another owner and should not be freed directly
         std::vector <void*> extraCudaData;
         std::vector <void*> extraCudaHalfData;

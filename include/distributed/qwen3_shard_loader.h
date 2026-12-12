@@ -26,6 +26,7 @@ struct ShardTensorPlan {
 
 enum class ShardModel { DenseQwen3, Qwen2Moe, Qwen2MoeTP };
 
+/** 模型加载器持有的 rank 本地静态分片计划，供权重放置及后续推理复用。 */
 struct Qwen3ShardPlan {
     ShardModel model = ShardModel::DenseQwen3;
     uint64_t expertCount = 0, expertsPerToken = 0, sharedIntermediateSize = 0;
@@ -33,6 +34,7 @@ struct Qwen3ShardPlan {
     bool normTopkProb = false;
     int rank = 0, worldSize = 1;
     uint64_t hiddenSize = 0, layerCount = 0, headDim = 0;
+    uint64_t modelContext = 0; // checkpoint 声明的上下文上限，缺省为 0。
     uint64_t queryHeads = 0, kvHeads = 0, vocabSize = 0;
     float rmsNormEps = 1e-6f, ropeTheta = 1000000.0f;
     // 仅限制当前前向；权重读取仍可用于尚未接入的配置。
@@ -43,6 +45,7 @@ struct Qwen3ShardPlan {
     uint64_t vocabBegin = 0, vocabCount = 0;
     uint64_t tensorBytes = 0;
     std::vector<ShardTensorPlan> tensors;
+    std::vector<std::string> remoteExpertNames; // EP 的其他 rank 持有的参数名，用于全模型名称校验。
 };
 
 struct LoadedShardTensor {

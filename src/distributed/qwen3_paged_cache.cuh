@@ -112,10 +112,10 @@ class ProcessPagedKV {
 
 public:
     /** 创建本rank的所有层页池；由执行器保证设备和线程默认流已经就绪。 */
-    ProcessPagedKV(int count, int qh, int kh, int headDim) : qHeads(qh), kvHeads(kh), dim(headDim) {
+    ProcessPagedKV(int count, int qh, int kh, int headDim, int maxPages = -1) : qHeads(qh), kvHeads(kh), dim(headDim) {
         CheckPagedCuda(cudaGetDevice(&device));
         RegisterBuiltinCudaAttentionBackends();
-        for (int i = 0; i < count; ++i) layers.push_back(NewLayer());
+        for (int i = 0; i < count; ++i) layers.push_back(NewLayer(maxPages));
     }
 
     int PageLen() const { return layers.front()->km->pageLen; }

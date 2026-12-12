@@ -1490,7 +1490,29 @@ namespace fastllm {
         };
     }
 
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+    void Qwen3Model::ConfigureWeightOffload(const std::string &config, int device) {
+        if (threadOffload || !GetCudaEmbedding() || GetLowMemMode() || GetFastllmEnv().cudaGraph)
+            throw std::invalid_argument("thread weight offload requires CUDA embedding and Eager execution");
+        FastllmCudaSetDevice(device);
+        auto &embedding = weight["model.embed_tokens.weight"];
+        embedding.ToDevice(DataDevice::CPU);
+        ToDataTypeForceCPU(embedding, dataType);
+        // tied head 复用已转换的 CPU 来源，初始化无需为临时转换分配整份显存。
+        if (!weight.weight.count("lm_head.weight"))
+            weight["lm_head.weight"].CopyFrom(embedding);
+        Prepare();
+        threadOffload.reset(new ThreadWeightOffload(weight, config, device));
+    }
+#endif
+
     Qwen3Model::~Qwen3Model() {
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        if (threadOffload) {
+            ShutdownRuntime();
+            threadOffload.reset();
+        }
+#endif
 #ifdef USE_CUDA
         Qwen3EraseCudaGraphDecodeStates(this);
 #endif
@@ -1507,6 +1529,9 @@ namespace fastllm {
     }
 
     bool Qwen3Model::CanUseGPUForward() const {
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        if (threadOffload) return false; // 固定设备权重的快速路径与动态执行视图不共用。
+#endif
 #ifdef USE_CUDA
         if (GetKVCacheInCPU()) {
             return false;
@@ -3083,6 +3108,9 @@ namespace fastllm {
         const std::vector <GenerationConfig> &generationConfigs,
         const LastTokensManager &lastTokens,
         std::vector <std::vector <float>*> *retLogits) {
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        ThreadWeightOffload::Forward offloadScope(threadOffload.get(), batch, inputIds.Count(0));
+#endif
         int seqLen = inputIds.dims[1];
 
         Data qkv;
@@ -3157,6 +3185,9 @@ namespace fastllm {
 
         int seqlen = hiddenStates.dims[1];
         for (int i = 0; i < block_cnt; i++) {
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+            offloadScope.Enter(i);
+#endif
             ApplyDeviceMap(this->deviceMap, i + 1, block_cnt);
             std::string inputRmsName = "model.layers." + std::to_string(i) + ".input_layernorm.weight";
             std::string mergeQkvWeightName = "model.layers." + std::to_string(i) + ".self_attn.mergeqkv.weight";
@@ -3216,6 +3247,9 @@ namespace fastllm {
             MLPBlock(&attenInput, &weight[swigluWeightName], &weight[downWeightName], &v, &q, &hiddenStates);
         }
 
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        offloadScope.Enter(-1);
+#endif
         std::vector <int> lastRet;
         LLMSamplingBlock(
             this, &hiddenStates,
@@ -3224,6 +3258,9 @@ namespace fastllm {
             pastKeyValues, generationConfigs, lastTokens,
             retLogits, lastRet
         );
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        offloadScope.Finish();
+#endif
         return lastRet;
     }
 
@@ -3231,6 +3268,9 @@ namespace fastllm {
                             const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        ThreadWeightOffload::Forward offloadScope(threadOffload.get(), batch, inputIds.Count(0));
+#endif
         int maxLen = inputIds.dims[1];
         Data hiddenStates;
         Data attenInput;
@@ -3246,6 +3286,9 @@ namespace fastllm {
 
         int seqlen = hiddenStates.dims[1];
         for (int i = 0; i < block_cnt; i++) {
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+            offloadScope.Enter(i);
+#endif
             ApplyDeviceMap(this->deviceMap, i + 1, block_cnt);
             RMSNorm(hiddenStates, this->weight["model.layers." + std::to_string(i) + ".input_layernorm.weight"],
                     rms_norm_eps, attenInput);
@@ -3428,6 +3471,9 @@ namespace fastllm {
             lastHiddenStates = &hiddenStates;
         }
 
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        offloadScope.Enter(-1);
+#endif
         std::vector <int> lastRet;
         {
             auto &hiddenStates = *lastHiddenStates;
@@ -3502,6 +3548,9 @@ namespace fastllm {
         if (cosDataPtr != &cosData)
             delete cosDataPtr;
 
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        offloadScope.Finish();
+#endif
         return lastRet;
     }
 
@@ -3514,6 +3563,9 @@ namespace fastllm {
                                                const std::vector <GenerationConfig> &generationConfigs,
                                                const LastTokensManager &lastTokens,
                                                std::vector <std::vector <float>*> *retLogits) {
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        ThreadWeightOffload::Forward offloadScope(threadOffload.get(), batch, inputIds.Count(0));
+#endif
         int seqLen = inputIds.dims[1];
 
         Data hiddenStates;
@@ -3566,6 +3618,9 @@ namespace fastllm {
 
         int seqlen = hiddenStates.dims[1];
         for (int i = 0; i < block_cnt; i++) {
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+            offloadScope.Enter(i);
+#endif
             ApplyDeviceMap(this->deviceMap, i + 1, block_cnt);
             RMSNorm(hiddenStates, this->weight["model.layers." + std::to_string(i) + ".input_layernorm.weight"],
                     rms_norm_eps, attenInput);
@@ -3834,6 +3889,9 @@ namespace fastllm {
             }
         }
 
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        offloadScope.Enter(-1);
+#endif
         std::vector <int> lastRet;
         LLMSamplingBlock(
             this, &hiddenStates,
@@ -3846,6 +3904,9 @@ namespace fastllm {
             delete sinDataPtr;
         if (cosDataPtr != &cosData)
             delete cosDataPtr;
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        offloadScope.Finish();
+#endif
         return lastRet;
     }
 
