@@ -1,9 +1,9 @@
 #include "weight_offload.h"
+#include "weight_trace.h"
 #include "json11.hpp"
 
 #include <cuda_runtime_api.h>
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -98,8 +98,8 @@ struct WeightOffload::Impl {
 
     void Log(const char *event, const std::string &name, const Entry &entry, void *ptr) const {
         if (trace)
-            std::fprintf(stderr, "[weight-offload] rank=%d mode=%s event=%s name=%s bytes=%zu ptr=%p\n", rank,
-                         mode.c_str(), event, name.c_str(), entry.bytes, ptr);
+            WriteWeightTrace("[weight-offload] rank=%d mode=%s event=%s name=%s bytes=%zu ptr=%p\n", rank,
+                             mode.c_str(), event, name.c_str(), entry.bytes, ptr);
     }
 
     void Schedule(size_t index) {
@@ -211,8 +211,8 @@ WeightOffload::WeightOffload(const std::string &config, const std::vector<Offloa
         slotBytes += layout.second;
     }
     if (s.trace)
-        std::fprintf(stderr, "[weight-capacity] rank=%d mode=prefetch step=%zu slot_bytes=%zu free=%zu\n",
-                     s.rank, s.step, slotBytes, freeBytes);
+        WriteWeightTrace("[weight-capacity] rank=%d mode=prefetch step=%zu slot_bytes=%zu free=%zu\n",
+                         s.rank, s.step, slotBytes, freeBytes);
     if (slotBytes && s.step > freeBytes / slotBytes)
         throw std::runtime_error("prefetch GPU slots: out of memory for step=" + std::to_string(s.step));
 
@@ -226,8 +226,8 @@ WeightOffload::WeightOffload(const std::string &config, const std::vector<Offloa
         }
     }
     if (s.trace)
-        std::fprintf(stderr, "[weight-pool] rank=%d bytes=%llu\n", s.rank,
-                     static_cast<unsigned long long>(s.poolBytes));
+        WriteWeightTrace("[weight-pool] rank=%d bytes=%llu\n", s.rank,
+                         static_cast<unsigned long long>(s.poolBytes));
 }
 
 WeightOffload::~WeightOffload() = default;
@@ -250,7 +250,7 @@ void WeightOffload::Begin(int layer) {
         return;
     s.Schedule(it->second);
     if (s.trace)
-        std::fprintf(stderr, "[weight-layer] rank=%d begin=%d slot=%zu\n", s.rank, layer, it->second % s.step);
+        WriteWeightTrace("[weight-layer] rank=%d begin=%d slot=%zu\n", s.rank, layer, it->second % s.step);
     Check(cudaStreamWaitEvent(s.compute, s.slots[it->second % s.step].ready, 0), "wait for prefetched layer");
 }
 
@@ -265,8 +265,8 @@ void *WeightOffload::Acquire(const std::string &name) {
     if (s.trace && (s.mode == "uva" || (s.mode == "copy" && !ptr))) {
         size_t freeBytes = 0, totalBytes = 0;
         Check(cudaMemGetInfo(&freeBytes, &totalBytes), "weight capacity: " + name);
-        std::fprintf(stderr, "[weight-capacity] rank=%d mode=%s name=%s bytes=%zu free=%zu\n",
-                     s.rank, s.mode.c_str(), name.c_str(), e.bytes, freeBytes);
+        WriteWeightTrace("[weight-capacity] rank=%d mode=%s name=%s bytes=%zu free=%zu\n",
+                         s.rank, s.mode.c_str(), name.c_str(), e.bytes, freeBytes);
     }
     if (s.mode == "prefetch") {
         auto &slot = s.slots[s.indices.at(Layer(name)) % s.step];
@@ -276,8 +276,8 @@ void *WeightOffload::Acquire(const std::string &name) {
     } else if (s.mode == "copy" && !ptr) {
         const auto allocated = cudaMalloc(&e.gpu, e.bytes);
         if (s.trace)
-            std::fprintf(stderr, "[weight-allocation] rank=%d name=%s bytes=%zu result=%d\n",
-                         s.rank, name.c_str(), e.bytes, static_cast<int>(allocated));
+            WriteWeightTrace("[weight-allocation] rank=%d name=%s bytes=%zu result=%d\n",
+                             s.rank, name.c_str(), e.bytes, static_cast<int>(allocated));
         Check(allocated, "copy GPU allocation: " + name);
         const auto copied = cudaMemcpyAsync(e.gpu, e.host, e.bytes, cudaMemcpyHostToDevice, s.compute);
         if (copied != cudaSuccess) {
@@ -310,7 +310,7 @@ void WeightOffload::Finish(int layer) {
         auto &slot = s.slots[index % s.step];
         Check(cudaEventRecord(slot.used, s.compute), "prefetch last use");
         if (s.trace)
-            std::fprintf(stderr, "[weight-layer] rank=%d end=%d slot=%zu\n", s.rank, layer, index % s.step);
+            WriteWeightTrace("[weight-layer] rank=%d end=%d slot=%zu\n", s.rank, layer, index % s.step);
         size_t next = index + s.step;
         // 跨轮按槽回到第一个拥有者。同一层独占槽时也重新准备下一轮。
         if (next >= s.layers.size())

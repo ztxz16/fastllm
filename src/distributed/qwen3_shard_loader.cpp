@@ -1,10 +1,10 @@
 #include "distributed/qwen3_shard_loader.h"
+#include "weight_trace.h"
 #include "json11.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <thread>
@@ -549,9 +549,9 @@ LoadedShardTensor Qwen3ShardLoader::LoadTensor(const std::string &name, uint64_t
                 return static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     at.time_since_epoch()).count());
             };
-            std::fprintf(stderr, "[weight-read] rank=%d thread=%zu start_ns=%lld end_ns=%lld file=%s name=%s\n",
-                         impl->plan.rank, std::hash<std::thread::id>{}(std::this_thread::get_id()),
-                         ns(started), ns(Clock::now()), source.file.c_str(), name.c_str());
+            WriteWeightTrace("[weight-read] rank=%d thread=%zu start_ns=%lld end_ns=%lld file=%s name=%s\n",
+                             impl->plan.rank, std::hash<std::thread::id>{}(std::this_thread::get_id()),
+                             ns(started), ns(Clock::now()), source.file.c_str(), name.c_str());
         }
     }
     Require(destination == tensor.bytes, "internal output size mismatch: " + name);
