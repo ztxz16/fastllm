@@ -357,8 +357,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-25](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 单卡专家分页按 CPU 总预算确定每层缓存容量 | 普通路由已接入；前置哈希路由模型待接入 | [用户回传](#load-v100-tp4)全量和部分主机缓存配置运行通过 | 部分验收 | 补逐层容量、自动估算、容器限额和磁盘开关边界 |
 | [LOAD-26](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy-oom) | 普通卸载 copy 权重副本分配失败时上报 OOM | 已接入 CUDA 分配错误传播 | [用户回传](#load-v100-capacity)单卡和 TP4 在 rank 0 报预期模块 OOM，权重位置、摘要、回收均通过 | 部分验收 | 已验 768 MiB 副本，原始规模及 DP、EP、PD 另验 |
 | [LOAD-27](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva-capacity) | 显存容不下整块权重时通过 UVA 直读计算 | 已接入锁页主机地址映射 | [用户回传](#load-v100-capacity)单卡和 TP4 受限 UVA 映射直读、无副本、生成 exact | 部分验收 | 原始规模及 DP、EP、PD 另验，显式启用失败见 LOAD-21 |
-| [LOAD-28](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-pool) | 分组预取按步长预分配 GPU 缓冲槽 | 已接入固定的逐布局槽位 | [用户回传](#load-v100-capacity)单卡双槽空闲和受限建池通过 | 部分验收 | 补 TP4 双槽复测、原始规模及其他拓扑 |
-| [LOAD-29](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-reuse) | 分组预取跨层、跨轮复用固定 GPU 槽位 | 已接入复制流和读写事件 | [首轮](#load-v100-tp4)小模型同槽复用通过，[第二轮](#load-v100-capacity)单卡分页缓存报 OOM，TP4 记录交错 | 部分验收 | 补受限单槽复测及其他拓扑 |
+| [LOAD-28](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-pool) | 分组预取按步长预分配 GPU 缓冲槽 | 已接入固定的逐布局槽位 | [用户回传复测](#load-v100-capacity)单卡与 TP4 双槽在空闲时建池成功，受限时按预期报建池 OOM | 部分验收 | 原始规模及 DP、EP、PD 另验 |
+| [LOAD-29](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-reuse) | 分组预取跨层、跨轮复用固定 GPU 槽位 | 已接入复制流和读写事件 | [用户回传复测](#load-v100-capacity)单卡与 TP4 受限单槽的跨层、跨轮地址、复制顺序及生成均通过 | 部分验收 | 已验两层三轮，原始规模及 DP、EP、PD 另验 |
 | [LOAD-30](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) | 专家分页在 GPU 槽位已满时原址换入 | 已接入保留本轮专家与 LRU 复用 | [用户回传](#load-v100-tp4)两槽下保留 B、仅换入 C 和后续路由输出通过 | 部分验收 | 补槽地址、权重内容、分配上限及存在两个可选旧槽时的 LRU |
 | [LOAD-31](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-hit) | 无磁盘分页的 GPU 专家命中 | 已接入 GPU 命中直接计算 | [用户回传](#load-v100-tp4)首层仅命中 B 时路由、零 H2D 和生成对照通过 | 部分验收 | 补受限显存下从指定槽读取 B 的证据 |
 | [LOAD-32](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-waves) | 同批命中的专家数超过 GPU 槽数时分轮计算 | 已接入按专家槽数分轮执行 | [用户回传](#load-v100-tp4)两槽路由 A/B/C 各一次、合并输出通过 | 部分验收 | 补每轮至多两槽及各 Token 与专家对应关系 |
@@ -384,8 +384,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-V16](#load-v100-pd) | V100 进程 PD 扩展构建及加载 | C++ / CUDA，SM70 | 用户回传 worker、生成器及 PD 扩展构建通过，Python 实际加载指定构建目录的扩展 | 验收成功 | 仅涵盖构建与加载 |
 | [LOAD-V17](#load-v100-pd) | PD 启动健康探测 | Python 使用正式控制客户端 | 本地 P/D 回环 HTTP 接口及错误分支通过 | 验收成功 | 仅限探测逻辑，未在本地启动原生模型 |
 | [LOAD-V18](#load-v100-pd) | 进程会话启动和卸载的 KV 页池校验 | Python 区分预留容量与页面占用 | 本地合成状态复现旧错误，空池就绪、占用拒绝和卸载残留检查通过 | 验收成功 | 仅限状态校验，V100 专家分页见 LOAD-15、19 |
-| [LOAD-V19](#load-v100-capacity) | 第二轮单卡显存边界 | 正式进程 Eager，合成 FP16 Qwen3 | 用户回传 9/10，单槽受限前向失败 | 部分验收 | 预取 5 项待复测 |
-| [LOAD-V20](#load-v100-capacity) | 第二轮 TP4 显存边界 | 正式进程 Eager，仅 rank 0 限制显存 | 用户回传 6/10，预取对照日志交错影响 4 项 | 部分验收 | 预取 5 项待复测 |
+| [LOAD-V19](#load-v100-capacity) | 第二轮单卡显存边界 | 正式进程 Eager，合成 FP16 Qwen3 | 用户回传模块 5/5、预取复测 5/5，共 **10/10** | 验收成功 | 仅限第二轮缩比配置 |
+| [LOAD-V20](#load-v100-capacity) | 第二轮 TP4 显存边界 | 正式进程 Eager，仅 rank 0 限制显存 | 用户回传模块 5/5、预取复测 5/5，共 **10/10** | 验收成功 | 仅限第二轮缩比配置，复测不重复计数 |
 
 <a id="load-v100-capacity"></a>
 
@@ -398,7 +398,14 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 UVA 生成 exact。单卡双槽受限时可用 535035904 字节，按预期拒绝。单槽已建池，
 前向报 FT paged cache CUDA OOM。TP4 两个空闲对照生成 exact，但共享 stderr 在第 128 字节
 拆开指针，两项受限测试缺少标定。原报告保留。调整建池目标并集中写入日志后，仅复测两组预取。
-按实际通过范围回填 LOAD-26～29，未覆盖的原始规模、DP、EP、PD 和 UVA 映射失败单列保留。
+
+**2026-12-12，用户回传预取复测。** 服务器版本 `a0ef707a`，预取 10/10，退出码 0。
+建池前目标余量由 512 MiB 调至 608 MiB，为建池后的常驻权重、分页缓存及工作区留出空间。
+TP4 的空闲双槽及单槽对照可用 16118972416 字节，受限两项均为 635699200 字节。
+双槽在建池阶段按预期拒绝，单槽跨层及跨轮使用相同地址并通过生成对照。
+按拓扑和配置汇总，模块沿用 `a0c18f61` 的 10 项，预取采用此次复测的 10 项。
+合计 20/20，未重测最初的 512 MiB 单槽压力点。原始 GiB 规模、DP、EP、PD 显存边界
+及 UVA 映射失败分别保留在 LOAD-26～29、LOAD-21。
 
 <a id="load-v100-first"></a>
 
