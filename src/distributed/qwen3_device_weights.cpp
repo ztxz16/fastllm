@@ -136,6 +136,8 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
 
     // 每个张量有唯一写入者；先固定目标序号，再并发读取和转换各 rank 的分片。
     tensors.resize(plan.tensors.size());
+    const auto readOrder = readerCount > 1 && plan.model == ShardModel::DenseQwen3
+        ? loader.ParallelReadOrder() : std::vector<size_t>{};
     std::atomic<size_t> next{0};
     std::atomic<bool> stopping{false};
     auto load = [&]() -> uint64_t {
@@ -143,8 +145,9 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
         std::vector<__half> converted(512 * 1024);
         uint64_t read = 0;
         while (!stopping.load(std::memory_order_relaxed)) {
-            size_t index = next.fetch_add(1, std::memory_order_relaxed);
-            if (index >= plan.tensors.size()) break;
+            const size_t task = next.fetch_add(1, std::memory_order_relaxed);
+            if (task >= plan.tensors.size()) break;
+            const size_t index = readOrder.empty() ? task : readOrder[task];
             const auto &tensor = plan.tensors[index];
             try {
                 bool paged = paging && paging->Contains(tensor.name);
