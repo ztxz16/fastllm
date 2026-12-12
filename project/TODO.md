@@ -342,7 +342,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-11](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-disk) | 磁盘层开启时的初始专家放置 | 已接入专家磁盘层和部分主机驻留 | [用户回传](#load-v100-tp4)主机全量和部分驻留配置均能启动，部分驻留时磁盘全量字节通过 | 部分验收 | 补初始 CPU 内容和全量驻留时的磁盘字节 |
 | [LOAD-12](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-restart) | 原模型重启复用专家磁盘缓存 | 已接入原子发布与重启恢复 | [用户回传](#load-v100-tp4)重启命中、未重读源专家、磁盘内容及生成对照通过 | 部分验收 | 逐项核对恢复到 CPU 的权重内容 |
 | [LOAD-13](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-stale) | 替换源权重后的专家缓存失效 | 已接入源文件版本校验 | [用户回传](#load-v100-tp4)替换 E2 后重建、磁盘内容及新基线生成对照通过 | 部分验收 | 补实际装入的 E2 权重读回 |
-| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 已接入 Qwen 进程 Eager 和单卡稠密 Qwen3 线程 Eager | [用户回传](#load-v100-tp4)单卡、TP4、EP4 生成对照通过，TP4 分组预取复核通过，[普通 DP](#load-v100-dp) 两种拓扑通过 | 部分验收 | 补 PD、线程 Eager 和各路径缺少的取证 |
+| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 已接入 Qwen 进程 Eager 和单卡稠密 Qwen3 线程 Eager | [用户回传](#load-v100-tp4)单卡、TP4、EP4 生成对照及 TP4 预取复核通过，[普通 DP](#load-v100-dp) 两种拓扑通过，[线程 Eager](#load-v100-batch-retry) 12/12 | 部分验收 | 补 PD 实际前向及各路径缺少的取证 |
 | [LOAD-15](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-prefill-only) | PD 仅 P 开启专家分页 | 已接入按 P/D 各自配置启动 | 已静态检查，待服务器验证 | 未验收 | 核对 P 单卡分页及 D 两个 TP rank 的默认放置 |
 | [LOAD-16](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-decode-only) | PD 仅 D 开启分组卸载 | 已接入按 P/D 各自配置启动 | 已静态检查，待服务器验证 | 未验收 | 核对 D 卸载第 3 层及 P 的默认放置 |
 | [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 已接入 P/D 独立模式 | 已静态检查，待服务器验证 | 未验收 | 用第 0 层专家和第 3 层 Attention 权重核对两端各自的放置 |
@@ -363,7 +363,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-32](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-waves) | 同批命中的专家数超过 GPU 槽数时分轮计算 | 已接入按专家槽数分轮执行 | [用户回传](#load-v100-tp4)两槽路由 A/B/C 各一次、合并输出通过 | 部分验收 | 补每轮至多两槽及各 Token 与专家对应关系 |
 | [LOAD-33](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-hit) | 磁盘分页的 CPU 缓存命中 | 已接入 CPU 命中换入 | [用户回传](#load-v100-tp4)首层 C 从 CPU 换入、目标步骤零补读、生成对照通过 | 验收成功 | 限单卡普通路由、磁盘分页、两槽 |
 | [LOAD-34](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-replace) | 磁盘分页双未命中时按 LRU 复用 CPU 满槽 | 已接入按需补读及 CPU LRU | [用户回传](#load-v100-tp4)磁盘补读、CPU 淘汰顺序和再次路由 E 零搬运通过 | 部分验收 | 补两级槽地址、内容与搬运先后顺序 |
-| [LOAD-35](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#batch-weight-reuse) | 普通 copy 与分组预取在同一批内共用稠密层 GPU 权重副本 | 单卡稠密 Qwen3 批量 Eager 已接入 | [用户回传](#load-v100-batch)搬运复核 8/8，首轮 12 项因全显存基线无效均 FAIL | 部分验收 | 采样修复后原配置重跑 12 项，核对生成与搬运 |
+| [LOAD-35](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#batch-weight-reuse) | 普通 copy 与分组预取在同一批内共用稠密层 GPU 权重副本 | 单卡稠密 Qwen3 批量 Eager 已接入 | [用户回传](#load-v100-batch-retry) Qwen3-0.6B，生成与搬运复测 12/12，目标权重 12 MiB | 验收成功 | 限 V100 功能计划的批内复用，清单中 1 GiB 权重规模见 LOAD-35A |
+| [LOAD-35A](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#batch-weight-reuse) | 批内复用清单中的 1 GiB 单张量规模 | 沿用单卡线程 Eager | V100 本轮使用 12 MiB 权重，未覆盖该规模 | 未验收 | 单列规模验证，不计入 V100 的 91 项 |
 | [LOAD-V01](#load-v100-first) | V100 初始化检查器与进程 worker 构建 | C++ / CUDA，CUDA 12.6、SM70 | 用户回传构建成功，worker 加载 CUDA 12 版 NCCL | 验收成功 | 推理阶段构建见 LOAD-V04 |
 | [LOAD-V02](#load-v100-first) | CPU 卸载命令行配置校验 | Python 正式解析器 | 用户回传首轮总退出码 0，按串行命令确认 23 项通过 | 验收成功 | 仅涵盖参数解析及拒绝逻辑 |
 | [LOAD-V03](#load-v100-first) | V100 单卡稠密 Qwen3 初始化放置回归 | 进程后端，FP16 双分片小模型 | 用户回传 GPU 0 汇总 PASS，9/9，总退出码 0 | 验收成功 | 四卡放置见 LOAD-06 |
@@ -373,10 +374,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-V07](#load-v100-dp) | V100 普通 DP 测试的 Python 分词依赖 | 测试脚本生成本地词表和小模型 | 用户回传 `tokenizers` 0.22.1 和 `transformers` 4.57.3 导入成功，DP 测试通过 | 验收成功 | 依赖放在 `/workspace/v100-setup/dp-deps/lib` |
 | [LOAD-V08](#load-v100-dp) | V100 普通 DP 与混合 DP/TP 卸载回归 | DP4、DP2×TP2 各测基线、copy、UVA、预取 | 用户回传汇总 PASS，8/8，退出码 0 | 验收成功 | 限合成稠密模型，额外初始化取证见 LOAD-07 |
 | [LOAD-V09](#load-v100-model) | V100 批内复用测试的 Qwen3-0.6B 模型准备 | 官方未量化权重、分词器及配置 | 用户回传 7/7 文件校验通过，权重和分词器已补齐标准文件名 | 验收成功 | 仅涵盖模型准备，真实模型生成与批内复用见 LOAD-35 |
-| [LOAD-V10](#load-v100-batch) | V100 线程推理库构建及加载 | C++ / CUDA，SM70 | 用户回传编译通过，两个 Python 入口加载同一 CUDA 库 | 验收成功 | 限首轮构建，修复后需增量编译 |
-| [LOAD-V11](#load-v100-batch) | 线程全显存基线返回完整 logits 时的零温度贪心选择 | C++ 全词表采样已修改 | 用户回传首轮 34 个 token 全选成 0，均未命中最高分 | 未验收 | 复测 4 个基线，逐步核对实际 token 与最高分 |
+| [LOAD-V10](#load-v100-batch) | V100 线程推理库构建及加载 | C++ / CUDA，SM70 | 用户回传首轮编译通过，两个 Python 入口加载同一 CUDA 库，[复测](#load-v100-batch-retry)增量构建及加载检查通过 | 验收成功 | 生成与搬运复测见 LOAD-V14 |
+| [LOAD-V11](#load-v100-batch-retry) | 线程全显存基线返回完整 logits 时的零温度贪心选择 | C++ 全词表采样已修改 | 用户回传复测 12/12，包含 4 个基线的逐步贪心校验 | 验收成功 | 限该模型与本组输入，首轮失败证据[保留](#load-v100-batch) |
 | [LOAD-V12](#load-v100-batch) | 单卡批内复用的目标权重搬运量 | copy 与分组预取各 4 种形状 | 用户回传原日志复核 8/8，字节数与前向次数均匹配 | 验收成功 | 仅计目标权重，不计为 8 个完整用例通过 |
 | [LOAD-V13](#load-v100-batch) | 批内复用报告区分基线失效、生成异常、搬运失败 | Python 分开取证，失败返回非零 | 本地合成报告逻辑检查 36/36 | 验收成功 | 仅检查报告逻辑，不计入 91 项服务器用例 |
+| [LOAD-V14](#load-v100-batch-retry) | V100 真实模型单卡批内复用回归 | Qwen3-0.6B，FP16，线程 Eager | 用户回传汇总 PASS，12/12，退出码 0 | 验收成功 | 全显存、copy、预取各 4 项，首轮与复测不重复计数 |
+| [LOAD-V15](../docs/cpu_offload/V100_TEST_PLAN.md#现有脚本与执行顺序) | 4 × V100 首轮功能测试计划 | 7 次运行，91 个用例，按用例去重 | 用户回传 86/91 通过，含参数 23、初始化 18、TP/EP 等推理 25、DP 8、批内复用 12 | 部分验收 | 余 PD 启动隔离 5 项，已提供命令，待用户回传汇总与退出码 |
 
 <a id="load-v100-first"></a>
 
@@ -443,6 +446,15 @@ copy 和分组预取共 68 步均选中本步最高分，但缺少有效的全�
 
 本地 Python 合成检查目录为 `test/distributed/results/20261212T141606Z_offload_batch_static_cbc62363/`。
 覆盖正常报告、基线无效、请求缺失、搬运与生成同时异常、候选等级接受和退出码。未本地编译或运行 GPU。
+
+<a id="load-v100-batch-retry"></a>
+
+**2026-12-12，V100 线程 Eager 批内复用复测。** 用户回传
+`test/distributed/results/20261212T142157Z_offload_batch_retry_2e148dab/`。
+更新主分支并增量构建后，CUDA 库检查通过，线程 Eager 批内权重复用汇总 PASS，退出码 0。
+复测沿用 8 请求合批及逐条 Decode、1024-token Prefill 整块及四分块，分别运行全显存基线、copy 和分组预取。
+汇总通过覆盖 4 个基线、8 个卸载对照及目标权重搬运校验。未回传逐请求接受等级，不推断全部 exact。
+远端 `master` 的 `7ff51ab3` 与 `sk` 的 `5f552b30` 文件树相同。服务器此次具体提交以运行目录中的记录为准。
 
 ### 通用 KV 与实例路由
 
