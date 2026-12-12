@@ -210,7 +210,7 @@ namespace fastllm {
                 PrefillStageContext *prefill = nullptr, const Data *precomputedEmbedding = nullptr);
         std::unique_ptr<ThreadTpState> threadTpState;
         ThreadTpState *threadTpOwner = nullptr;
-        std::map<std::pair<int, int>, uint32_t> sm70PrepackedLayerRanges;
+        std::map<std::pair<int, int>, uint32_t> prepackedPeerLayerRanges;
         int threadTpRank = -1;
         int hybridEpRank = -1;
         int hybridEpWorld = 0;

@@ -53,7 +53,6 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
 DataType HyperPrefillMixType(const Data &weight, DataType preferred);
 Data *HyperPrefillWeight(Data &weight, Data &scratch, int device);
 constexpr int HyperPrefillTileRows = 2048;
-bool SupportsBFloat16Reduction();
 void PrepareLargePeerReduction(const std::vector<int> &devices);
 bool TryLargePeerReduction(void *data, void *dest, int count, int dtype, int device);
 struct PrefillL2Policy {
@@ -137,7 +136,25 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
 bool SupportsGdnDimensions(int keyDim, int valueDim);
 enum class GdnPrefill { Chunk, MixedChunk, Recurrent };
 GdnPrefill SelectGdnPrefill(const Data &qkv, int keyDim, int valueDim, int chunkSize);
+
+bool SupportsBFloat16Reduction();
+bool PreferLongPrefillReuse();
+bool KeepPackedQsaGate();
+bool SupportsGdnConvPrefill();
+bool CanFuseHyperPrefill(const Data &input, int groups);
+bool TryFusedHyperPrefill(const Data &input, const Data *block, const Data *previous,
+                          const Data &norm, const Data &down, const Data &up, const Data *inject,
+                          int groups, float eps, Data &residual, Data &mixed, Data *injection,
+                          Data *mixedHalf = nullptr);
+bool TryPackedHyperPrefill(const Data &input, const Data &block, const Data &previous, float eps,
+                           Data &residual, Data &scales, const Data &norm, Data &down, Data &up,
+                           const Data &inject, Data &mixed, Data &injection);
 struct GdnHeads { int keys, values, keyDim, valueDim; };
+bool CanFuseGdnPrefill(const Data &qkv, DataType activation, GdnHeads heads, int sequence);
+bool TryFusedGdnPrefill(const Data &qkv, const Data &conv, Data &history, const Data &decay,
+                         const Data &beta, const Data &z, const Data &norm, Data &state,
+                         Data &output, int sequence, float eps, bool tiled,
+                         Data *projection, Data &projected, bool &projectionDone);
 bool TryDecodeGdn(const Data &qkv, const Data &alpha, const Data &beta, const Data &aLog,
                   const Data &dt, const Data &norm, const Data &z, Data &state, GdnHeads heads,
                   DataType activation, float normEps, bool tiled, Data &output);

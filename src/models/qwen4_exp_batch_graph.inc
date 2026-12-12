@@ -327,7 +327,7 @@ struct Qwen4ExpModel::BatchGraph {
             ? static_cast<const void *>(tpModel->threadTpOwner) : targetWorkspace.get();
         // Local verification has different live temporaries for each captured shape.
         // Keep the explicit target slabs shared, and pin transient buffers to their own graph.
-        const bool privateTemps = indirectVerify && (!tpModel || !tpModel->threadTpOwner) && FastllmCudaRuntimeArch() == 120;
+        const bool privateTemps = indirectVerify && (!tpModel || !tpModel->threadTpOwner) && qwen4::DecodeFusion::Current().privateGraphTemps();
         recorder.RunPrefix(segment, body, true, tpModel, minWarmups,
                            reuseLayerScratch && !privateTemps ? family : nullptr);
         ready &= segment.captured;

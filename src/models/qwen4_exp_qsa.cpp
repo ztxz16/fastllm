@@ -1608,8 +1608,7 @@ namespace fastllm {
                     }
                 }
                 if (!fusedOutput) {
-                    // Only the SM75 fallback retains the larger packed buffer during attention.
-                    if (packedGate && FastllmCudaRuntimeArch() != 75) unpackGate();
+                    if (packedGate && !qwen4::KeepPackedQsaGate()) unpackGate();
                     splitCausalAttention = FastllmCudaQwen4CausalPrefill(
                         query, pastKey, pastValue, qsaIndices, context, attentionGroup,
                         attentionScale, previousLength,

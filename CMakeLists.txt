@@ -746,9 +746,9 @@ if (USE_CUDA)
                 src/devices/cuda/moe/fastllm-nvfp4-tma-moe-sm120.cu
                 src/devices/cuda/gguf_mmq/fastllm-gguf-moe-w8a8-sm120.cu
                 src/devices/cuda/gguf_mmq/fastllm-gguf-linear-w8a8-sm120.cu)
-            set_property(SOURCE src/models/qwen4_exp_gdn.cpp
+            set_property(SOURCE src/devices/cuda/models/qwen4-fusion-backend.cpp
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_GDN_SM120)
-            set_property(SOURCE src/models/qwen4_exp.cpp src/devices/cuda/models/qwen4-hc-q8.cu
+            set_property(SOURCE src/devices/cuda/models/qwen4-fusion-backend.cpp src/devices/cuda/models/qwen4-hc-q8.cu
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_HC_SM120)
             set_property(SOURCE src/devices/cuda/linear/fastllm-linear-fp16.cu src/devices/cuda/models/qwen4-fusion-backend.cpp
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_W8A16_SM120)
@@ -760,7 +760,7 @@ if (USE_CUDA)
             set_property(SOURCE src/devices/cuda/gguf_mmq/fastllm-gguf-moe-grouped.cu
                 src/devices/cuda/gguf_mmq/fastllm-gguf-mmq.cu
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_HAS_GGUF_W8A8_SM120)
-            set_property(SOURCE src/fastllm.cpp src/model.cpp src/models/qwen4_exp.cpp third_party/gguf/basalt.cpp
+            set_property(SOURCE src/fastllm.cpp src/model.cpp src/devices/cuda/models/qwen4-fusion-backend.cpp third_party/gguf/basalt.cpp
                 src/devices/cuda/fastllm-ggml-cuda.cu src/devices/cuda/linear/fastllm-linear-fp16.cu
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_BASALT_I8_SM120)
         endif()

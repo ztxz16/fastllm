@@ -11,7 +11,7 @@
 #include "utils.h"
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-decode-fusion.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "fastllm-cuda-mtp.cuh"
@@ -190,7 +190,7 @@ namespace fastllm {
             Data *qsaOutputs[4] = {
                 projections.queryGate, projections.key, projections.value, &projected
             };
-            if (typed.dataType == FLOAT16 && qwen4::TrySm70MultiLinear4(typed, qsaWeights, qsaOutputs, 4)) {
+            if (qwen4::TryFusedDecodeProjections(typed, qsaWeights, qsaOutputs, 4)) {
                 return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
                     *projections.value, projected, qn, kn, iqn, ikn, unprojected,
                     num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,

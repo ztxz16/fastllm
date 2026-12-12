@@ -1,6 +1,3 @@
-#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
-#include "basalt-i8.h"
-#endif
 #include "qwen_dflash_runtime.h"
 #include <random>
 #include "utils/qwen38_hybrid.h"
@@ -17,7 +14,7 @@
 
 #include "qwen4_exp.h"
 #ifdef USE_CUDA
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-decode-fusion.h"
 #endif
 #include "utils/dflash_sampling.h"
 #include "qwen4_exp_execution.h"
@@ -38,9 +35,6 @@
 
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
-#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
-#include "devices/cuda/qwen4-hc-prefill-sm120.h"
-#endif
 #include "devices/cuda/fastllm-moe-exchange.h"
 #include "devices/cuda/qwen4-qsa-workspace.h"
 #include "devices/cuda/cudaworkspace.h"
@@ -968,7 +962,7 @@ namespace fastllm {
         if (sequence < 32 || FastllmCudaGraphIsCapturingFast()) return false;
         const char *value = std::getenv("FASTLLM_QWEN38_PREFILL_REUSE");
         if (value) return std::strcmp(value, "1") == 0;
-        return sequence >= 32768 && qwen4ThreadTpExecution && FastllmCudaRuntimeArch() == 75;
+        return sequence >= 32768 && qwen4ThreadTpExecution && qwen4::PreferLongPrefillReuse();
     }
 
 #endif
@@ -10963,14 +10957,8 @@ namespace fastllm {
             }
             const int rows = hiddenStates->dims[1];
             const int fullWidth = hiddenStates->dims[2];
-            const bool sm120Hc =
-#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
-                !hiddenStates->dataDeviceIds.empty() &&
-                CanUseSm120HcPrefill(rows, fullWidth, model.hcCount, hiddenStates->dataDeviceIds.front());
-#else
-                false;
-#endif
-            if (rows < (hcSeqParallel ? 64 : (sm120Hc ? 128 : tileRowsCfg * 2)) || model.hcCount != 4 || (fullWidth % 16) != 0) {
+            const bool fusedHc = qwen4::CanFuseHyperPrefill(*hiddenStates, model.hcCount);
+            if (rows < (hcSeqParallel ? 64 : (fusedHc ? 128 : tileRowsCfg * 2)) || model.hcCount != 4 || (fullWidth % 16) != 0) {
                 return false;
             }
             const int width = fullWidth / model.hcCount;
@@ -11022,11 +11010,11 @@ namespace fastllm {
             auto *inject = qwen4::HyperPrefillWeight(model.weight[prefix + "block_inject_weight.weight"], injectScratch, device);
             if (!inject) return false;
             if (!consume) prepFull(dest, DataType::FLOAT32, hiddenStates->dims);
-            const DataType effectiveMixType = (sm120Hc && !preserveFp8Float)
+            const DataType effectiveMixType = (fusedHc && !preserveFp8Float)
                 ? mixedType : qwen4::HyperPrefillMixType(*inject, mixedType);
             prepFull(mixedOut, effectiveMixType, {1, rows, width});
             const bool wantDualHalf = (mixedHalfOut != nullptr && effectiveMixType == DataType::FLOAT32 &&
-                                       inject->dataType == DataType::FP8_E4M3 && sm120Hc);
+                                       inject->dataType == DataType::FP8_E4M3 && fusedHc);
             if (wantDualHalf) prepFull(*mixedHalfOut, DataType::FLOAT16, {1, rows, width});
             else if (mixedHalfOut) mixedHalfOut->FreeSpace();
             prepFull(injectionOut, DataType::FLOAT32, {1, rows, model.hcCount});
@@ -11049,28 +11037,24 @@ namespace fastllm {
             };
 
             Data tileScales, tileProj;
-#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
             // One batch amortizes the low-rank GEMM and per-token conversions. The backend
             // declines before updating the residual if its full-size scratch cannot be reserved.
-            if (TryBasaltHcPrefill(*hiddenStates, block, prevInjection, model.rms_norm_eps, dest, tileScales,
+            if (qwen4::TryPackedHyperPrefill(*hiddenStates, block, prevInjection, model.rms_norm_eps, dest, tileScales,
                                    normWeight, model.weight[prefix + "input_mix_weight_down.weight"],
                                    model.weight[prefix + "input_mix_weight_up.weight"], *inject, mixedOut, injectionOut)) {
                 if (!consume) std::swap(hiddenStates, nextHiddenStates);
                 return true;
             }
-#endif
             auto *down = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_down.weight"], downScratch, device);
             auto *up = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_up.weight"], upScratch, device);
             if (!down || !up) return false;
-#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
-            if (sm120Hc && TrySm120HcPrefill(*hiddenStates, &block, &prevInjection,
+            if (fusedHc && qwen4::TryFusedHyperPrefill(*hiddenStates, &block, &prevInjection,
                     normWeight, *down, *up, inject, model.hcCount, model.rms_norm_eps,
                     dest, mixedOut, &injectionOut, wantDualHalf ? mixedHalfOut : nullptr)) {
                 if (!consume) std::swap(hiddenStates, nextHiddenStates);
                 return true;
             }
             if (wantDualHalf) mixedHalfOut->FreeSpace();
-#endif
             // The tiled fallback updates the residual in place before projecting it.
             if (down->dataType != FLOAT16 || up->dataType != FLOAT16 || inject->dataType != FLOAT16) {
                 if (effectiveMixType != DataType::FLOAT32) mixedOut.FreeSpace();
@@ -11086,14 +11070,12 @@ namespace fastllm {
                 makeRowView(dstV, dest, first, cnt, fullWidth);
                 makeRowView(mixV, mixedOut, first, cnt, width);
                 makeRowView(injV, injectionOut, first, cnt, model.hcCount);
-#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
-                if (TryBasaltHcPrefill(inV, blkV, prevInjV, model.rms_norm_eps, dstV, tileScales, normWeight,
+                if (qwen4::TryPackedHyperPrefill(inV, blkV, prevInjV, model.rms_norm_eps, dstV, tileScales, normWeight,
                                        model.weight[prefix + "input_mix_weight_down.weight"],
                                        model.weight[prefix + "input_mix_weight_up.weight"], *inject, mixV, injV)) {
                     first += cnt;
                     continue;
                 }
-#endif
                 if (!qwen4::TryFactoredNorm(inV, blkV, prevInjV, normWeight, model.hcCount,
                                             model.rms_norm_eps, dstV, tileScales, tileProj) ||
                     !qwen4::TryFactoredHyperMix(dstV, tileProj, tileScales, normWeight,
@@ -11220,7 +11202,7 @@ namespace fastllm {
         previousLinearExactBatchThreshold = FastllmCudaGetLinearExactBatchThreshold();
         const char *exactVerifyEnv = std::getenv("FASTLLM_CUDA_DFLASH_EXACT_VERIFY");
         const bool forceExactVerify = exactVerifyEnv != nullptr && exactVerifyEnv[0] == '1';
-        const int maxExactVerifyRows = (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) ? 7 : 8;
+        const int maxExactVerifyRows = qwen4::DecodeFusion::Current().exactVerifyRows();
         if (verificationCapture != nullptr && inputIds.dims[1] > 1 &&
             inputIds.dims[1] <= maxExactVerifyRows &&
             (generationConfig.IsSimpleGreedy() || forceExactVerify)) {
@@ -11988,15 +11970,14 @@ namespace fastllm {
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
         } else {
-            bool sm120NoBlockDone = false;
-#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+            bool fusedFirstRead = false;
+#ifdef USE_CUDA
             if (!hasCarriedAttentionNorm && !qwen4MtpDecodeEquivalentTarget &&
                 f.verificationCapture == nullptr && f.targetMultiHidden == nullptr &&
                 attnMixType == FLOAT16 && hiddenStates && hiddenStates->dataDevice == CUDA &&
                 hiddenStates->dataType == FLOAT32 && hiddenStates->dims.size() == 3 &&
                 hiddenStates->dims[0] == 1 && hiddenStates->dataDeviceIds.size() == 1 &&
-                CanUseSm120HcPrefill(hiddenStates->dims[1], hiddenStates->dims[2],
-                                     this->hcCount, hiddenStates->dataDeviceIds.front())) {
+                qwen4::CanFuseHyperPrefill(*hiddenStates, this->hcCount)) {
                 const int dev = hiddenStates->dataDeviceIds.front();
                 const int rows = hiddenStates->dims[1];
                 const int width = hiddenStates->dims[2] / this->hcCount;
@@ -12012,14 +11993,14 @@ namespace fastllm {
                     };
                     prep(attnMixDest, keepAttentionFp32 ? qwen4::HyperPrefillMixType(*down, FLOAT16) : FLOAT16, {1, rows, width});
                     prep(attentionInjection, FLOAT32, {1, rows, this->hcCount});
-                    sm120NoBlockDone = TrySm120HcPrefill(*hiddenStates, nullptr, nullptr,
+                    fusedFirstRead = qwen4::TryFusedHyperPrefill(*hiddenStates, nullptr, nullptr,
                         normW, *down, *up, inj, this->hcCount, this->rms_norm_eps,
                         *hiddenStates, attnMixDest, &attentionInjection);
-                    if (!sm120NoBlockDone) attnMixDest.FreeSpace();
+                    if (!fusedFirstRead) attnMixDest.FreeSpace();
                 }
             }
 #endif
-            if (!sm120NoBlockDone) {
+            if (!fusedFirstRead) {
                 Data *normalizedAttention = &attentionNorm;
                 if (hasCarriedAttentionNorm) {
                     normalizedAttention = &f.carriedAttentionNorm;
@@ -12219,12 +12200,7 @@ namespace fastllm {
                 hiddenStates->dataType == DataType::FLOAT32 &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
                 (f.hcSeqParallel || hiddenStates->dims[1] >= qwen4::HyperPrefillTileRows * 2
-#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
-                 || (!hiddenStates->dataDeviceIds.empty() &&
-                     CanUseSm120HcPrefill(hiddenStates->dims[1], hiddenStates->dims[2],
-                                          this->hcCount, hiddenStates->dataDeviceIds.front()))
-#endif
-                )) {
+                 || qwen4::CanFuseHyperPrefill(*hiddenStates, this->hcCount))) {
                 carryMlpBlock = true;
                 hasCarriedAttentionNorm = false;
                 hasCarriedAttentionProjection = false;

@@ -3262,7 +3262,7 @@ static bool GetLocalFp8Slots(Data **weights, int count, int device, CudaIndexedM
            slots.downBlockM == 128 && slots.downBlockK == 128;
 }
 
-bool CanUseHalfMoeInput(std::vector<Data *> *localWeights, int rows, bool verifying, int device) {
+static bool CanUseHalfMoeInput(std::vector<Data *> *localWeights, int rows, bool verifying, int device) {
     const int arch = FastllmCudaRuntimeArch();
     if (arch == 70) return rows > 0 && rows <= 8;
     if (arch != 120 || !localWeights || localWeights->size() <= 2 || !(*localWeights)[2] ||
@@ -3272,7 +3272,14 @@ bool CanUseHalfMoeInput(std::vector<Data *> *localWeights, int rows, bool verify
     return GetLocalFp8Slots(localWeights->data(), int(localWeights->size()), device, slots);
 }
 
-bool TrySm70FusedMoe3Kernel(
+DataType SelectMoeInput(std::vector<Data *> *localWeights, DataType activation, int hidden,
+                        int rows, bool verifying, int device) {
+    if (activation == FLOAT16 && hidden == 2048 && CanUseHalfMoeInput(localWeights, rows, verifying, device))
+        return FLOAT16;
+    return FLOAT32;
+}
+
+bool TryFusedDecodeMoe(
         const Data &input,
         const Data &routerWeight,
         const Data &sharedGateUpWeight,
@@ -3579,7 +3586,7 @@ bool TrySm70FusedMoe3Kernel(
     return cudaGetLastError() == cudaSuccess;
 }
 
-void Sm70ArmW2DirectPush(bool enable) {
+void ArmExpertDownPush(bool enable) {
     gSm70W2ArmDirectPush = enable;
     if (!enable) {
         gSm70W2Prepushed = false;
@@ -3587,7 +3594,7 @@ void Sm70ArmW2DirectPush(bool enable) {
     }
 }
 
-bool Sm70ConsumeW2Prepushed() {
+bool ConsumeExpertDownPush() {
     const bool v = gSm70W2Prepushed;
     gSm70W2ArmDirectPush = false;
     gSm70W2Prepushed = false;
@@ -6341,8 +6348,9 @@ bool PreferWideVerifyGemm(uint64_t rows) {
     return rows > 32 && FastllmCudaRuntimeArch() == 120 && !DirectVerifyWeights::Enabled();
 }
 
-bool CanSm70FusedHyperMix(int deviceId, int rows, int hcCount, int hidden, int rank, bool needsPeer,
+bool CanFuseDecodeHyperMix(int deviceId, DataType activation, int rows, int hcCount, int hidden, int rank, bool needsPeer,
                           const std::vector<Data *> *localWeights) {
+    if (activation != FLOAT16) return false;
     const int arch = FastllmCudaRuntimeArch();
     if (arch != 70 && arch != 120) return false;
     if (arch == 120 && !CanRunVerifyCohort(deviceId)) return false;
@@ -6364,7 +6372,7 @@ bool CanSm70FusedHyperMix(int deviceId, int rows, int hcCount, int hidden, int r
     return true;
 }
 
-bool TrySm70FusedHyperMix(
+bool TryFusedDecodeHyperMix(
         const Data &hyperInput,
         const Data *blockInput,
         const Data *outProjWeight,
@@ -7803,7 +7811,7 @@ void RetireSm70ScaleTables(uint8_t **gate, uint8_t **down) {
     gSm70SafeScale14Cache.erase(down);
 }
 
-bool TrySm70MultiLinear4(
+bool TryFusedDecodeProjections(
         const Data &input,
         const Data *const *weights,
         Data *const *outputs,
@@ -7913,7 +7921,7 @@ bool TrySm70MultiLinear4(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool TrySm70GdnVerifyFused(
+bool TryFusedGdnVerify(
         const Data &qkv,
         const Data &z,
         const Data &beta,
@@ -8396,7 +8404,7 @@ bool PrepareSm70DFlashFcTp4(int rootDevice, const Data &fcWeight, const void **p
     return true;
 }
 
-bool TrySm70DFlashFcPeerShard(int deviceId, int rows, const std::vector<Data> &features, const void *shard) {
+bool TryDraftFcPeerShard(int deviceId, int rows, const std::vector<Data> &features, const void *shard) {
     if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) || rows != 8 || features.size() != 5 ||
         deviceId < 0 || deviceId >= 8) return false;
     const auto *fcShard = static_cast<const half *>(shard);
@@ -8534,7 +8542,7 @@ bool TrySm70DFlashPrecomputeAllKv(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool TrySm70PleTailFused(
+bool TryFusedPleTail(
         const Data &key,
         Data &hyperInput,
         const Data &value,
@@ -9169,7 +9177,7 @@ void Qwen4Sm70PlePeerRecvResidualKernel(
 
 } // namespace
 
-bool TrySm70PleShardedTp4(
+bool TryShardedPle(
         const Data *pleEmbeddings,
         const Data &keyProjWeight,
         const Data &valProjWeight,
@@ -9530,7 +9538,7 @@ static void FreeSm70DraftBuffer(T *&buffer) {
     buffer = nullptr;
 }
 
-bool FastllmInitSm70Tp4DraftHead(const std::vector<int> &devices, size_t maxRows, int hiddenSize, int topK) {
+bool TryInitPeerDraftHead(const std::vector<int> &devices, size_t maxRows, int hiddenSize, int topK) {
     if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
     const int world = int(devices.size());
     if (world < 2 || world > 4 || maxRows == 0 || hiddenSize <= 0 || topK <= 0 || (hiddenSize & 7) != 0) {
@@ -12007,7 +12015,7 @@ void Sm70RecvProposalTokensKernel(
 
 } // namespace
 
-bool TrySm70PeerProposalTokensSync(
+bool TrySyncPeerProposals(
         int deviceId,
         int tpRank,
         int anchorToken,
@@ -12036,11 +12044,11 @@ bool TrySm70PeerProposalTokensSync(
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-bool IsSm70BoundedHeadEnabled() {
+bool IsBoundedHeadEnabled() {
     return Sm70BoundedHeadEnvEnabled();
 }
 
-void PrewarmSm70BoundedHead(const Data &weight, int deviceId) {
+void PrewarmBoundedHead(const Data &weight, int deviceId) {
     if (!Sm70BoundedHeadEnvEnabled()) return;
     if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return;
     if (weight.dataDevice != CUDA || weight.dataType != FLOAT16 || !weight.cudaData ||
@@ -12048,7 +12056,7 @@ void PrewarmSm70BoundedHead(const Data &weight, int deviceId) {
     GetOrPackSm70BoundedHead(weight, weight.dims[0], deviceId);
 }
 
-bool TrySm70BoundedExactHeadTopK(
+bool TryBoundedExactHeadTopK(
         const Data &hidden,
         const Data &weight,
         void *outCandidates,
@@ -12082,7 +12090,7 @@ bool TrySm70BoundedExactHeadTopK(
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-void PrepackSm70TargetWorkspaces(int deviceId) {
+void PreparePeerDecodeWorkspace(int deviceId) {
     if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return;
     GetSm70PackStream(deviceId);
     GetSm70W2Scratch(deviceId);
@@ -12091,7 +12099,7 @@ void PrepackSm70TargetWorkspaces(int deviceId) {
     GetSm70HyperMixPeerBuffers(deviceId, sentPeers);
 }
 
-void PrepackSm70HyperMixWeights(
+void PreparePeerHyperMixWeights(
         int deviceId,
         bool usePeerShard,
         const Data &downWeight,
@@ -12124,7 +12132,7 @@ void PrepackSm70HyperMixWeights(
     }
 }
 
-void PrepackSm70MoeWeights(
+void PreparePeerMoeWeights(
         int deviceId,
         const Data &routerWeight,
         const Data &sharedGateUpWeight,
@@ -12145,7 +12153,7 @@ void PrepackSm70MoeWeights(
     GetOrPackSm70SharedDown(deviceId, inter, sharedDownWeight);
 }
 
-void PrepackSm70MultiLinear4Weights(
+void PreparePeerProjectionWeights(
         int deviceId,
         const Data *const *weights,
         int count) {

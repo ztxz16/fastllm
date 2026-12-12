@@ -82,7 +82,7 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
         return true;
     }
 
-    void Stage(BatchGraph *graph, Data &hidden, int groups, int tpRank = -1, bool allowSm70PeerBcast = false) {
+    void Stage(BatchGraph *graph, Data &hidden, int groups, int tpRank = -1, bool allowPeerBcast = false) {
         if (!weight) return;
         if (graph) {
             if (!deviceProposalRows.empty()) {
@@ -90,14 +90,14 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
                     int(tokens.size()) == deviceProposalRows[0].slots + 1) {
                     const auto &row = deviceProposalRows[0];
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-                    if (allowSm70PeerBcast && row.slots >= 1 && row.slots <= 7) {
+                    if (allowPeerBcast && row.slots >= 1 && row.slots <= 7) {
                         void *savedEv = qwen4DeferredAsyncProposalEvent;
                         if (tpRank == 0) {
                             Qwen4WaitDeferredAsyncProposalEvent();
                         } else {
                             qwen4DeferredAsyncProposalEvent = nullptr;
                         }
-                        if (qwen4::TrySm70PeerProposalTokensSync(
+                        if (qwen4::TrySyncPeerProposals(
                                 graph->device, tpRank, row.anchor, row.tokensCuda,
                                 graph->tokenUpload.storage.cudaData, row.slots)) {
                             return;

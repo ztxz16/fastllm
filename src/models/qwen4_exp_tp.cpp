@@ -16,7 +16,7 @@
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-decode-fusion.h"
 #endif
 #include <algorithm>
 #include <chrono>
@@ -140,14 +140,7 @@ namespace fastllm {
     static void Qwen4SplitTpExpert(const std::string &name, Data &source, const Data &down,
                                    std::vector<int> &devices, int axis, int layer, bool directMemory,
                                    int expert, bool useEp2) {
-#ifndef USE_ROCM
-        // Pack once on the host, before splitting the output tiles and their scales.
-        if (!useEp2)
-            FastllmCudaPackSm70Nvfp4Expert(source, "qwen4_exp", name, devices);
-#endif
-        // Marlin retires its streamed source shards one layer at a time.
-        if (!directMemory && source.dataType == DataType::NVFP4_BLOCK_16_E4M3)
-            source.cudaRepackSource = true;
+        qwen4::PrepareTpExpert(source, name, devices, useEp2, directMemory);
         auto scheme = Qwen4ExpertTpDivision(source, down, devices, axis, layer, expert, useEp2);
         Data bias;
         if (source.dims.size() != 2)
@@ -695,7 +688,7 @@ namespace fastllm {
 #endif
         for (int device : devices) {
             FastllmCudaSetDevice(device);
-            canReduceBF16 = canReduceBF16 && FastllmCudaRuntimeArch() >= 80;
+            canReduceBF16 = canReduceBF16 && qwen4::SupportsBFloat16Reduction();
             AssertInFastLLM(FastllmCudaGraphPrepareCaptureDevice(),
                             "Qwen4 TP could not prepare CUDA graph device storage.");
         }
@@ -805,8 +798,8 @@ namespace fastllm {
             }
             const size_t draftRows = size_t(std::max(1, maxBatch)) * tp.dflashLookahead;
 #ifndef USE_ROCM
-            if ((devices.size() == 2 || devices.size() == 4) && FastllmCudaRuntimeArch() == 70) {
-                tp2DraftHead = qwen4::FastllmInitSm70Tp4DraftHead(
+            if ((devices.size() == 2 || devices.size() == 4) && qwen4::DecodeFusion::Current().peerTransport()) {
+                tp2DraftHead = qwen4::TryInitPeerDraftHead(
                     devices, draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
             }
 #endif

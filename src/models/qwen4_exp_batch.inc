@@ -1051,16 +1051,17 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
     };
 #ifdef USE_CUDA
+    const auto fusion = qwen4::DecodeFusion::Current();
     const bool stagedVerifyGraph = graph && graph->indirectVerify && stagedTpVerify;
     if (graph) {
 #if !defined(USE_ROCM)
-        const bool allowSm70PeerBcast =
-            (dataType == FLOAT16 && threadTpRank >= 0 && threadTpOwner &&
+        const bool allowPeerBcast =
+            (threadTpRank >= 0 && threadTpOwner &&
              (threadTpOwner->devices.size() == 2 || threadTpOwner->devices.size() == 4) &&
              threadTpOwner->sharedAsyncActive && !threadTpOwner->hybrid.hostMoe &&
-             frames.size() == 1 && FastllmCudaRuntimeArch() == 70 &&
-             qwen4::CanSm70FusedHyperMix(graph->device, rows, hcCount, embed_dim, hcLowRank, true));
-        decodeEmbedding.Stage(graph, hidden[0], hcCount, threadTpRank, allowSm70PeerBcast);
+             frames.size() == 1 && fusion.peerTransport() &&
+             qwen4::CanFuseDecodeHyperMix(graph->device, dataType, rows, hcCount, embed_dim, hcLowRank, true));
+        decodeEmbedding.Stage(graph, hidden[0], hcCount, threadTpRank, allowPeerBcast);
 #else
         decodeEmbedding.Stage(graph, hidden[0], hcCount);
 #endif
@@ -1110,7 +1111,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 graph->dflashPreAllKv);
         }
         if (threadTpOwner && (threadTpOwner->devices.size() == 2 || threadTpOwner->devices.size() == 4) &&
-            FastllmCudaRuntimeArch() == 70 &&
+            fusion.peerTransport() &&
             firstLayer == 0 && endLayer == block_cnt) {
             bool localOk = (rows == 8 && !frames.empty() && !Qwen4TensorDumpDirectory());
             if (threadTpRank == 0) {
@@ -1159,11 +1160,26 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #ifdef USE_CUDA
     const bool flatWholeGraph = graph && executionMode != ExecutionMode::Hybrid && (decodeEmbedding.weight || dpWave || stagedVerifyGraph);
 #endif
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    const int graphHeadWidth = [&]() -> int {
+        if (!graph || endLayer != block_cnt || !allVerifying || Qwen4TensorDumpDirectory() ||
+            !fusion.graphHead(rows, threadTpRank < 0)) return 0;
+        if (threadTpOwner) {
+            if (threadTpOwner->vocabSize <= 0) return 0;
+            const auto range = qwen4_tp::VocabRange(
+                threadTpOwner->vocabSize, int(threadTpOwner->devices.size()), threadTpRank);
+            return range.second - range.first;
+        }
+        if (!fusion.boundedHead()) return 0;
+        const auto &dims = weight["lm_head.weight"].dims;
+        return dims.size() == 2 ? dims[0] : 0;
+    }();
+#endif
     auto runLayerRange = [&](int rangeBegin, int rangeEnd, bool runHead) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
     const int tokensPerRequest = frames.empty() ? 0 : frames.front()->work->inputIds.dims[1];
     const bool uniformHistory = graph && graph->reuseLayerScratch && graph->indirectVerify &&
-        threadTpRank < 0 && FastllmCudaRuntimeArch() == 120 && tokensPerRequest > 0 && tokensPerRequest <= 8 &&
+        threadTpRank < 0 && fusion.groupedPle(tokensPerRequest) &&
         std::all_of(frames.begin(), frames.end(), [&](const auto &frame) {
             return frame->work->inputIds.dims[1] == tokensPerRequest;
         });
@@ -1190,6 +1206,18 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #ifndef USE_ROCM
         auto *const localExperts = flatWholeGraph && threadTpRank < 0 && attentionDpRank < 0
             ? targetMoePlans[layer].weights : nullptr;
+        // A segmented hybrid graph may replay the attention subgraph but
+        // still need to decide how to consume the output of the expert stage.
+        const int hyperMixDev = graph ? graph->device
+            : (residual.dataDeviceIds.empty() ? FastllmCudaGetDevice() : residual.dataDeviceIds.front());
+        auto canLocalMix = [&] {
+            return qwen4::CanFuseDecodeHyperMix(hyperMixDev, dataType, rows, hcCount, embed_dim,
+                                              hcLowRank, false, localExperts);
+        };
+        auto canPeerMix = [&] {
+            return threadTpRank >= 0 && threadTpOwner && !threadTpOwner->hybrid.hostMoe &&
+                qwen4::CanFuseDecodeHyperMix(hyperMixDev, dataType, rows, hcCount, embed_dim, hcLowRank, true);
+        };
 #endif
 #else
         auto &residual = hidden[current]; auto &next = hidden[1-current];
@@ -1257,25 +1285,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #endif
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (!grouped && graph && !independentDecode && graph->indirectVerify &&
-                dataType == FLOAT16 &&
                 frames.size() == 1 && threadTpRank >= 0 && threadTpOwner && !threadTpOwner->hybrid.hostMoe &&
-                FastllmCudaRuntimeArch() == 70 && rows >= 1 && rows <= 8 &&
-                hcCount == 4 && pleConvKernel == 4 && ngramSize == 3 &&
-                pleEmbedDim >= 128 && (pleEmbedDim % 64) == 0 && pleEmbedDim <= 4096) {
+                fusion.shardedPle(dataType, rows, hcCount, pleConvKernel, ngramSize, pleEmbedDim)) {
                 const std::string plePrefix = languagePrefix + "layers." + std::to_string(layer) + ".ple.";
                 Data &kpW = weight[plePrefix + "key_proj.weight"];
                 Data &vpW = weight[plePrefix + "value_proj.weight"];
-                bool localOk = qwen4::CanSm70FusedHyperMix(graph->device, rows, hcCount, embed_dim, hcLowRank, true) &&
-                    kpW.dataDevice == CUDA && kpW.dataType == FLOAT16 && kpW.cudaData && !kpW.multiDeviceData &&
-                    kpW.dims == std::vector<int>({8192, pleEmbedDim}) &&
-                    kpW.dataDeviceIds == std::vector<int>({graph->device}) &&
-                    (reinterpret_cast<uintptr_t>(kpW.cudaData) & 15) == 0 &&
-                    vpW.dataDevice == CUDA && vpW.dataType == FLOAT16 && vpW.cudaData && !vpW.multiDeviceData &&
-                    vpW.dims == std::vector<int>({2048, pleEmbedDim}) &&
-                    vpW.dataDeviceIds == std::vector<int>({graph->device}) &&
-                    (reinterpret_cast<uintptr_t>(vpW.cudaData) & 15) == 0 &&
-                    residual.dataDevice == CUDA && residual.dataType == FLOAT32 && residual.cudaData &&
-                    residual.dims == std::vector<int>({1, rows, 8192});
+                bool localOk = qwen4::CanFuseDecodeHyperMix(graph->device, dataType, rows, hcCount, embed_dim, hcLowRank, true) &&
+                    qwen4::CanShardPleProjections(kpW, vpW, residual, graph->device, rows, pleEmbedDim);
                 if (localOk && threadTpRank == 0) {
                     localOk = ((graph->usePinnedPle || graph->usePackedDiskPle) &&
                         graph->pleEmbeddings.cudaData &&
@@ -1310,21 +1326,21 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         nqW.ToDevice(CUDA, residual.dataDeviceIds);
                         ncW.ToDevice(CUDA, residual.dataDeviceIds);
                         Data preKey, preVal;
-                        AssertInFastLLM(qwen4::TrySm70PleShardedTp4(
+                        AssertInFastLLM(qwen4::TryShardedPle(
                             &graph->pleEmbeddings, kpW, vpW, residual,
                             &preKey, &preVal, &nkW, &nqW, &ncW, &convW,
                             &graph->requests[0]->pleConvHistoryIn,
                             &graph->requests[0]->pleConvHistoryOut,
                             cap0 ? &cap0->pleNormalized : nullptr,
                             hcCount, pleConvKernel, ngramSize, rms_norm_eps, graph->device),
-                            "Qwen SM70 TP4 sharded PLE rank 0 failed");
+                            "Qwen sharded PLE rank 0 failed");
                     } else {
-                        AssertInFastLLM(qwen4::TrySm70PleShardedTp4(
+                        AssertInFastLLM(qwen4::TryShardedPle(
                             nullptr, kpW, vpW, residual,
                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                             nullptr, nullptr, nullptr,
                             hcCount, pleConvKernel, ngramSize, rms_norm_eps, graph->device),
-                            "Qwen SM70 TP4 sharded PLE peer rank failed");
+                            "Qwen sharded PLE peer rank failed");
                     }
                     grouped = true;
                     shardedPleDone = true;
@@ -1348,11 +1364,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     }
                 }
                 const std::string plePrefix = languagePrefix + "layers." + std::to_string(layer) + ".ple.";
-                bool ranSm70GroupedPle = false;
+                bool ranGroupedPle = false;
                 Data preKey, preVal;
                 bool hasPreProj = false;
-                if ((frames.size() == 1 || uniformHistory) && graph->indirectVerify && dataType == FLOAT16 &&
-                    (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120)) {
+                if ((frames.size() == 1 || uniformHistory) && graph->indirectVerify && fusion.groupedPleTail(dataType)) {
                     auto *cap0 = frames[0]->work->verificationCapture ? &graph->requests[0]->attention.verification : nullptr;
                     if (frames.size() > 1) graph->fusedPleInput.CopyFrom(residual);
                     else if (cap0) cap0->pleInput.CopyFrom(residual);
@@ -1371,7 +1386,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     Linear(graph->pleEmbeddings, weight[plePrefix + "key_proj.weight"], Data(), preKey);
                     Linear(graph->pleEmbeddings, weight[plePrefix + "value_proj.weight"], Data(), preVal);
                     hasPreProj = true;
-                    if (qwen4::TrySm70PleTailFused(
+                    if (qwen4::TryFusedPleTail(
                             preKey, residual, preVal,
                             nkW, nqW, ncW, convW,
                             graph->requests[0]->pleConvHistoryIn,
@@ -1385,11 +1400,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                                 Qwen4BatchView(capture.pleNormalized, graph->fusedPleNorm, starts[i], tokensPerRequest);
                             }
                         }
-                        ranSm70GroupedPle = true;
+                        ranGroupedPle = true;
                         grouped = true;
                     }
                 }
-                if (!ranSm70GroupedPle) {
+                if (!ranGroupedPle) {
                 Data allKey, allQuery, allVal;
                 if (hasPreProj) {
                     allVal.FakeFrom(preVal, 0);
@@ -1444,9 +1459,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                             "Qwen pinned GPU PLE gather failed");
                     }
 #endif
-                    bool ranSm70Ple = false;
+                    bool ranFusedPle = false;
 #if !defined(USE_ROCM)
-                    if (!independentDecode && graph->indirectVerify && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120)) {
+                    if (!independentDecode && graph->indirectVerify && fusion.pleTail()) {
                         const std::string plePrefix = languagePrefix + "layers." + std::to_string(pleLayer) + ".ple.";
                         Data &convW = weight[plePrefix + "conv1d.weight"];
                         if (convW.dataType != FLOAT32) {
@@ -1457,7 +1472,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         Data pleKey, pleVal;
                         Linear(graph->requests[i]->ple, weight[plePrefix + "key_proj.weight"], Data(), pleKey);
                         Linear(graph->requests[i]->ple, weight[plePrefix + "value_proj.weight"], Data(), pleVal);
-                        if (qwen4::TrySm70PleTailFused(
+                        if (qwen4::TryFusedPleTail(
                                 pleKey, part, pleVal,
                                 weight[plePrefix + "norm_key.weight"],
                                 weight[plePrefix + "norm_query.weight"],
@@ -1467,11 +1482,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                                 graph->requests[i]->pleConvHistoryOut,
                                 capture ? &capture->pleNormalized : nullptr,
                                 nullptr, hcCount, pleConvKernel, ngramSize, rms_norm_eps, graph->device)) {
-                            ranSm70Ple = true;
+                            ranFusedPle = true;
                         }
                     }
 #endif
-                    if (ranSm70Ple) continue;
+                    if (ranFusedPle) continue;
                     RunPLEProjection(independentDecode ? row : graph->requests[i]->ple, part, *f.requestState, ple,
                         capture ? &capture->pleNormalized : nullptr, true,
                         graph->indirectVerify ? &graph->requests[i]->pleConvHistoryIn : nullptr,
@@ -1505,17 +1520,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         Data attentionInput, injection, attentionOutput;
         auto borrow = [](Data &out, Data &in) {out.FakeFrom(in,0);out.Resize(in.dims);};
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        const int hyperMixDev = graph ? graph->device
-            : (residual.dataDeviceIds.empty() ? FastllmCudaGetDevice() : residual.dataDeviceIds.front());
-        const bool canSm70HyperMixNoPeer = dataType == FLOAT16 &&
-            (rows <= 8 || (graph && graph->indirectVerify && allVerifying && threadTpRank < 0)) &&
-            qwen4::CanSm70FusedHyperMix(hyperMixDev, rows, hcCount, embed_dim, hcLowRank, false, localExperts);
-        const bool canSm70HyperMixPeer = dataType == FLOAT16 && threadTpRank >= 0 && threadTpOwner &&
-            !threadTpOwner->hybrid.hostMoe &&
-            qwen4::CanSm70FusedHyperMix(hyperMixDev, rows, hcCount, embed_dim, hcLowRank, true);
-#else
-        constexpr bool canSm70HyperMixNoPeer = false;
-        constexpr bool canSm70HyperMixPeer = false;
+        const bool canReadMix = fusion.hyperRead(rows, graph && graph->indirectVerify &&
+            allVerifying && threadTpRank < 0) && canLocalMix();
+        const bool peerMix = canPeerMix();
 #endif
 #ifdef USE_CUDA
         if (graph && layer > firstLayer && layer != pleLayer) {
@@ -1527,14 +1534,14 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             borrow(attentionInput,carriedInput); borrow(injection,carriedInjection);
         } else {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-            if (!canSm70HyperMixNoPeer || !qwen4::TrySm70FusedHyperMix(
+            if (!canReadMix || !qwen4::TryFusedDecodeHyperMix(
                     residual, nullptr, nullptr, nullptr,
                     weight[attn + "hc_norm.weight"],
                     weight[attn + "input_mix_weight_down.weight"],
                     weight[attn + "input_mix_weight_up.weight"],
                     &weight[attn + "block_inject_weight.weight"],
                     nullptr, attentionInput, &injection, dataType, hcCount, rms_norm_eps, hyperMixDev,
-                    canSm70HyperMixPeer && (layer != pleLayer || shardedPleDone)))
+                    peerMix && (layer != pleLayer || shardedPleDone)))
 #endif
             HyperRead(residual,attn,attentionInput,&injection,nullptr,nullptr,nullptr,dataType);
         }
@@ -1551,9 +1558,12 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         Data deferredAttnCore;
         const bool isLinear = IsLinearAttentionLayer(layer);
         Data &attnOutProjW = weight[prefix + (isLinear ? "linear_attn.out_proj.weight" : "self_attn.o_proj.weight")];
-        const bool canSm70HyperMixLocal = (threadTpRank < 0 && canSm70HyperMixNoPeer);
-        const bool tryDeferAttnProj = (canSm70HyperMixPeer || canSm70HyperMixLocal) && attnOutProjW.dataType == FLOAT16 &&
-            (!isLinear || !GdnOutputUsesTiledLayout(attnOutProjW));
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        const bool tryDeferAttnProj = (peerMix || (threadTpRank < 0 && canReadMix)) &&
+            fusion.deferAttention(attnOutProjW.dataType) && (!isLinear || !GdnOutputUsesTiledLayout(attnOutProjW));
+#else
+        constexpr bool tryDeferAttnProj = false;
+#endif
         if (isLinear) {
 #ifdef USE_CUDA
             RunBatchGdn(layer, attentionInput, attentionRows, independentDecode, attentionOutput,
@@ -1578,19 +1588,18 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         fusedAttnHyperMix = false;
         if (tryDeferAttnProj && deferredAttnCore.cudaData) {
-            const bool halfExperts = graph && flatWholeGraph && dataType == FLOAT16 &&
-                executionMode == ExecutionMode::Gpu && embed_dim == 2048 &&
-                qwen4::CanUseHalfMoeInput(localExperts, rows, allVerifying, hyperMixDev);
-            const DataType mlpHyperMixOutType = halfExperts ? FLOAT16 : FLOAT32;
-            Data &hyperMixMixedDst = (mlpHyperMixOutType == FLOAT16) ? fusedMlpInput : mlpInput;
-            fusedAttnHyperMix = qwen4::TrySm70FusedHyperMix(
+            const DataType mlpHyperMixOutType = graph && flatWholeGraph && executionMode == ExecutionMode::Gpu
+                ? qwen4::SelectMoeInput(localExperts, dataType, embed_dim, rows, allVerifying, hyperMixDev)
+                : FLOAT32;
+            Data &hyperMixMixedDst = mlpHyperMixOutType == FLOAT32 ? mlpInput : fusedMlpInput;
+            fusedAttnHyperMix = qwen4::TryFusedDecodeHyperMix(
                 residual, &deferredAttnCore, &attnOutProjW, &injection,
                 weight[mlp + "hc_norm.weight"],
                 weight[mlp + "input_mix_weight_down.weight"],
                 weight[mlp + "input_mix_weight_up.weight"],
                 &weight[mlp + "block_inject_weight.weight"],
                 &next, hyperMixMixedDst, &mlpInjection, mlpHyperMixOutType, hcCount, rms_norm_eps, hyperMixDev,
-                canSm70HyperMixPeer);
+                peerMix);
             if (!fusedAttnHyperMix) {
                 Linear(deferredAttnCore, attnOutProjW, Data(), attentionOutput);
                 if (threadTpRank >= 0) ThreadTpAllReduce(attentionOutput);
@@ -1616,18 +1625,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         // One route and expert invocation for every request segment. Cache
         // admission, dynamic routing and NUMA small-batch dispatch see all rows.
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        const int tailHyperMixDev = graph ? graph->device
-            : (next.dataDeviceIds.empty() ? FastllmCudaGetDevice() : next.dataDeviceIds.front());
-        const bool deferMoeReduce = dataType == FLOAT16 && graph && flatWholeGraph && attentionDpRank < 0 &&
-            threadTpRank >= 0 && threadTpOwner &&
-            !threadTpOwner->hybrid.hostMoe && layer + 1 != pleLayer &&
-            !(layer + 1 == endLayer && endLayer < block_cnt) &&
-            qwen4::CanSm70FusedHyperMix(tailHyperMixDev, rows, hcCount, embed_dim, hcLowRank, true);
-        const bool fuseLocalMoeTailHyperMix = dataType == FLOAT16 && graph &&
-            (flatWholeGraph || (localHybridVerify && graph->indirectVerify)) && attentionDpRank < 0 &&
-            threadTpRank < 0 &&
-            layer + 1 != pleLayer && !(layer + 1 == endLayer && endLayer < block_cnt) &&
-            qwen4::CanSm70FusedHyperMix(tailHyperMixDev, rows, hcCount, embed_dim, hcLowRank, false, localExperts);
+        const bool carryMix = graph && attentionDpRank < 0 && layer + 1 != pleLayer &&
+            !(layer + 1 == endLayer && endLayer < block_cnt);
+        const bool deferMoeReduce = carryMix && flatWholeGraph && canPeerMix();
+        const bool fuseLocalMoeTailHyperMix = carryMix && threadTpRank < 0 &&
+            (flatWholeGraph || (localHybridVerify && graph->indirectVerify)) && canLocalMix();
 #else
         constexpr bool deferMoeReduce = false;
         constexpr bool fuseLocalMoeTailHyperMix = false;
@@ -1642,7 +1644,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 "Qwen4 DP graph could not publish expert output.");
         } else if (graph && flatWholeGraph) {
 #if !defined(USE_ROCM)
-            if (deferMoeReduce) qwen4::Sm70ArmW2DirectPush(true);
+            if (deferMoeReduce) qwen4::ArmExpertDownPush(true);
 #endif
             Data &moeIn = (fusedAttnHyperMix && fusedMlpInput.cudaData) ? fusedMlpInput : mlpInput;
             RunMoE(targetMoePlans[layer], moeIn, mlpOutput, !(deferMoeReduce || fuseLocalMoeTailHyperMix));
@@ -1665,10 +1667,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 ? languagePrefix + "hyper_connection_mixer."
                 : languagePrefix + "layers." + std::to_string(layer + 1) + ".attn_hyper_connection.";
 #if !defined(USE_ROCM)
-            const bool w2Prepushed = qwen4::Sm70ConsumeW2Prepushed();
+            const bool w2Prepushed = qwen4::ConsumeExpertDownPush();
             if (deferMoeReduce || fuseLocalMoeTailHyperMix) {
                 const bool isFinal = (layer + 1 == block_cnt);
-                if (qwen4::TrySm70FusedHyperMix(
+                if (qwen4::TryFusedDecodeHyperMix(
                         next, &mlpOutput, nullptr, &mlpInjection,
                         weight[prefix + "hc_norm.weight"],
                         weight[prefix + "input_mix_weight_down.weight"],
@@ -1676,7 +1678,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         isFinal ? nullptr : &weight[prefix + "block_inject_weight.weight"],
                         &scratch->residual, graph->layers[layer].readInput,
                         isFinal ? nullptr : &graph->layers[layer].readInjection,
-                        isFinal ? FLOAT32 : dataType, hcCount, rms_norm_eps, tailHyperMixDev,
+                        isFinal ? FLOAT32 : dataType, hcCount, rms_norm_eps, hyperMixDev,
                         deferMoeReduce, deferMoeReduce && w2Prepushed,
                         joinInMixer ? &scratch->moe.result.sharedOutput : nullptr)) {
                     return;
@@ -1714,7 +1716,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #ifdef USE_CUDA
         Data &headInput = graph ? graph->layers[block_cnt - 1].readInput : finalHidden;
         Data &output = graph ? graph->logits : logits;
-        const int dflashPreRegion = (graph && doPrecomputeDFlash && (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120))
+        const int dflashPreRegion = (graph && doPrecomputeDFlash && fusion.separateDraftRegion())
             ? FastllmCudaGraphBeginIndependentRegion() : 0;
 #else
         Data &headInput = finalHidden, &output = logits;
@@ -1726,19 +1728,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             graph->inGraphTopKBounded = false;
             graph->inGraphTopKCertK = 0;
             graph->inGraphTopKEventValid = false;
-            if ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) &&
-                ((threadTpOwner && threadTpOwner->vocabSize > 0) ||
-                 (!threadTpOwner && qwen4::IsSm70BoundedHeadEnabled() && weight["lm_head.weight"].dims.size() == 2)) &&
-                allVerifying && rows >= 1 && (rows <= 8 || (threadTpRank < 0 && FastllmCudaRuntimeArch() == 120)) && !Qwen4TensorDumpDirectory() &&
-                headInput.dataType == FLOAT32 && weight["lm_head.weight"].dataType == FLOAT16 &&
-                output.dataDevice == CUDA && output.dataType == FLOAT32 && output.cudaData && !output.dims.empty()) {
-                const int width = threadTpOwner
-                    ? [&]() {
-                          const auto range = qwen4_tp::VocabRange(
-                              threadTpOwner->vocabSize, int(threadTpOwner->devices.size()), threadTpRank);
-                          return range.second - range.first;
-                      }()
-                    : weight["lm_head.weight"].dims[0];
+            if (graphHeadWidth > 0 && output.dataDevice == CUDA && output.dataType == FLOAT32 && output.cudaData && !output.dims.empty()) {
+                const int width = graphHeadWidth;
                 const int capacity = FastllmCudaLogitsTopKCapacity;
                 const bool okIg = (width >= capacity && output.dims.back() == width &&
                                    output.Count(0) == uint64_t(rows) * width);
@@ -1750,8 +1741,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     igSampling.pinnedHost && igSampling.pinnedBytes >= igCopyBytes) {
                     auto *igSel = static_cast<FastllmCudaTopKCandidate *>(igSampling.candidates.cudaData);
                     constexpr int kCertK = 32;
-                    if (qwen4::IsSm70BoundedHeadEnabled() &&
-                        qwen4::TrySm70BoundedExactHeadTopK(headInput, weight["lm_head.weight"], igSel,
+                    if (qwen4::TryBoundedExactHeadTopK(headInput, weight["lm_head.weight"], igSel,
                             rows, width, kCertK, graph->device) &&
                         FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(igSampling.pinnedHost, igSel, igCopyBytes)) {
                         graph->inGraphTopKValid = true;
@@ -1785,8 +1775,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         if (graph && !boundedHeadDone) {
             graph->inGraphTopKValid = false;
             graph->inGraphTopKEventValid = false;
-            if (FastllmCudaRuntimeArch() == 70 && threadTpOwner && threadTpOwner->vocabSize > 0 &&
-                allVerifying && rows >= 1 && rows <= 8 && !Qwen4TensorDumpDirectory() &&
+            if (fusion.peerTopK(rows) && threadTpOwner && threadTpOwner->vocabSize > 0 &&
+                allVerifying && !Qwen4TensorDumpDirectory() &&
                 output.dataDevice == CUDA && output.dataType == FLOAT32 && output.cudaData && !output.dims.empty()) {
                 const int worldSize = int(threadTpOwner->devices.size());
                 const auto range = qwen4_tp::VocabRange(threadTpOwner->vocabSize, worldSize, threadTpRank);
@@ -1862,9 +1852,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 preFeatures.emplace_back();
                 Qwen4BatchView(preFeatures.back(), src, starts[0], rows);
             }
-            AssertInFastLLM(qwen4::TrySm70DFlashFcPeerShard(graph->device, rows, preFeatures,
+            AssertInFastLLM(qwen4::TryDraftFcPeerShard(graph->device, rows, preFeatures,
                                                         rootDflash->sm70FcPeerShards[graph->device]),
-                            "Qwen SM70 TP4 DFlash FC peer shard failed");
+                            "Qwen DFlash FC peer shard failed");
         }
 #endif
 #endif
@@ -1878,18 +1868,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     };
 #ifdef USE_CUDA
 #ifndef USE_ROCM
-    if (graph && !graph->residentExec && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) &&
-        ((threadTpOwner && threadTpOwner->vocabSize > 0) ||
-         (!threadTpOwner && qwen4::IsSm70BoundedHeadEnabled() && weight["lm_head.weight"].dims.size() == 2)) &&
-        endLayer == block_cnt &&
-        allVerifying && rows >= 1 && (rows <= 8 || (threadTpRank < 0 && FastllmCudaRuntimeArch() == 120)) && !Qwen4TensorDumpDirectory()) {
-        const int width = threadTpOwner
-            ? [&]() {
-                  const auto range = qwen4_tp::VocabRange(
-                      threadTpOwner->vocabSize, int(threadTpOwner->devices.size()), threadTpRank);
-                  return range.second - range.first;
-              }()
-            : weight["lm_head.weight"].dims[0];
+    if (graph && graphHeadWidth > 0 && !graph->residentExec) {
+        const int width = graphHeadWidth;
         const int capacity = FastllmCudaLogitsTopKCapacity;
         // A captured D2H node retains both addresses. Allocate the shared
         // sampler for the whole serving pool before the first shape captures.
@@ -1916,8 +1896,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     };
 #if !defined(USE_ROCM)
     if (graph && threadTpOwner && !threadTpOwner->hybrid.hostMoe &&
-        FastllmCudaRuntimeArch() == 70 && rows >= 1 && rows <= 8 &&
-        embed_dim == 2048 && !FastllmCudaGraphIsCapturingFast()) {
+        fusion.peerPrepack(rows, embed_dim) && !FastllmCudaGraphIsCapturingFast()) {
         const int dev = graph->device;
         const bool wantIndirectQsa = (graph->QsaPackDevice(firstLayer) != nullptr ||
             [&]() {
@@ -1927,40 +1906,40 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 return false;
             }());
         // A rank owns its weights and executes one layer range at a time.
-        auto &doneBits = sm70PrepackedLayerRanges[{firstLayer, endLayer}];
+        auto &doneBits = prepackedPeerLayerRanges[{firstLayer, endLayer}];
         const uint32_t needBits = 1u | (wantIndirectQsa ? 2u : 4u);
         if ((doneBits & needBits) != needBits) {
             if ((doneBits & 1u) == 0) {
-                qwen4::PrepackSm70TargetWorkspaces(dev);
+                qwen4::PreparePeerDecodeWorkspace(dev);
                 for (int l = firstLayer; l < endLayer; ++l) {
                     const std::string pfx = languagePrefix + "layers." + std::to_string(l) + ".";
                     const std::string attnPfx = pfx + "attn_hyper_connection.";
                     const std::string mlpPfx = pfx + "mlp_hyper_connection.";
                     const bool isLin = IsLinearAttentionLayer(l);
                     const Data &outProjW = weight[pfx + (isLin ? "linear_attn.out_proj.weight" : "self_attn.o_proj.weight")];
-                    const bool canDeferOp = outProjW.dataType == FLOAT16 &&
+                    const bool canDeferOp = fusion.deferAttention(outProjW.dataType) &&
                         (!isLin || !GdnOutputUsesTiledLayout(outProjW));
-                    qwen4::PrepackSm70HyperMixWeights(
+                    qwen4::PreparePeerHyperMixWeights(
                         dev, true,
                         weight[attnPfx + "input_mix_weight_down.weight"],
                         weight[attnPfx + "input_mix_weight_up.weight"],
                         &weight[attnPfx + "block_inject_weight.weight"],
                         nullptr);
                     if (l == pleLayer) {
-                        qwen4::PrepackSm70HyperMixWeights(
+                        qwen4::PreparePeerHyperMixWeights(
                             dev, false,
                             weight[attnPfx + "input_mix_weight_down.weight"],
                             weight[attnPfx + "input_mix_weight_up.weight"],
                             &weight[attnPfx + "block_inject_weight.weight"],
                             nullptr);
                     }
-                    qwen4::PrepackSm70HyperMixWeights(
+                    qwen4::PreparePeerHyperMixWeights(
                         dev, true,
                         weight[mlpPfx + "input_mix_weight_down.weight"],
                         weight[mlpPfx + "input_mix_weight_up.weight"],
                         &weight[mlpPfx + "block_inject_weight.weight"],
                         canDeferOp ? &outProjW : nullptr);
-                    qwen4::PrepackSm70MoeWeights(
+                    qwen4::PreparePeerMoeWeights(
                         dev,
                         weight[pfx + "mlp.gate.weight"],
                         weight[pfx + "mlp.shared_expert.gateup_proj.weight"],
@@ -1972,19 +1951,17 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                             &weight[pfx + "linear_attn.in_proj_b.weight"],
                             &weight[pfx + "linear_attn.in_proj_a.weight"]
                         };
-                        qwen4::PrepackSm70MultiLinear4Weights(dev, gdnW, 4);
+                        qwen4::PreparePeerProjectionWeights(dev, gdnW, 4);
                     }
                 }
                 if (endLayer == block_cnt) {
                     const std::string mixPfx = languagePrefix + "hyper_connection_mixer.";
-                    qwen4::PrepackSm70HyperMixWeights(
+                    qwen4::PreparePeerHyperMixWeights(
                         dev, true,
                         weight[mixPfx + "input_mix_weight_down.weight"],
                         weight[mixPfx + "input_mix_weight_up.weight"],
                         nullptr, nullptr);
-                    if (weight["lm_head.weight"].dataType == FLOAT16 && qwen4::IsSm70BoundedHeadEnabled()) {
-                        qwen4::PrewarmSm70BoundedHead(weight["lm_head.weight"], dev);
-                    }
+                    qwen4::PrewarmBoundedHead(weight["lm_head.weight"], dev);
                 }
             }
             if ((wantIndirectQsa && (doneBits & 2u) == 0) || (!wantIndirectQsa && (doneBits & 4u) == 0)) {
@@ -1998,14 +1975,14 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                             &weight[attnPfx + "v_proj.weight"],
                             &weight[attnPfx + "indexer.index_qk_proj.weight"]
                         };
-                        qwen4::PrepackSm70MultiLinear4Weights(dev, qsaW, 4);
+                        qwen4::PreparePeerProjectionWeights(dev, qsaW, 4);
                     } else {
                         const Data *qsaW[3] = {
                             &weight[attnPfx + "q_proj.weight"],
                             &weight[attnPfx + "k_proj.weight"],
                             &weight[attnPfx + "v_proj.weight"]
                         };
-                        qwen4::PrepackSm70MultiLinear4Weights(dev, qsaW, 3);
+                        qwen4::PreparePeerProjectionWeights(dev, qsaW, 3);
                     }
                 }
             }
@@ -2033,10 +2010,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     } else if (flatWholeGraph) {
         finishPendingDiskPle(true);
 #ifndef USE_ROCM
-        if ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && endLayer == block_cnt &&
-            weight["lm_head.weight"].dataType == FLOAT16 &&
-            qwen4::IsSm70BoundedHeadEnabled()) {
-            qwen4::PrewarmSm70BoundedHead(weight["lm_head.weight"], graph->device);
+        if (endLayer == block_cnt && fusion.boundedHead()) {
+            qwen4::PrewarmBoundedHead(weight["lm_head.weight"], graph->device);
         }
 #endif
         if (threadTpRank < 0) graph->PrepareCandidates(frames, weight["lm_head.weight"].dims.front());
@@ -3499,7 +3474,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         (requests.size() > 1 ||
          (requests.size() == 1 &&
           (!canAsyncSingleDFlash ||
-           ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && requests[0]->config && !requests[0]->config->IsSimpleGreedy()))))) {
+           (qwen4::DecodeFusion::Current().groupSingleDraft() && requests[0]->config && !requests[0]->config->IsSimpleGreedy()))))) {
         std::vector<BatchedRequest*> verifyReqs;
         std::vector<QwenDFlashSession*> verifySessions;
         std::vector<int> verifyCommitted;
@@ -3526,7 +3501,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             (verifyReqs.size() > 1 ||
              (verifyReqs.size() == 1 &&
               (!canAsyncSingleDFlash ||
-               ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && verifyReqs[0]->config && !verifyReqs[0]->config->IsSimpleGreedy()))))) {
+               (qwen4::DecodeFusion::Current().groupSingleDraft() && verifyReqs[0]->config && !verifyReqs[0]->config->IsSimpleGreedy()))))) {
             ranBatchedDFlash = true;
             std::set<void *> syncedProposalEvents;
             for (size_t i = 0; i < requests.size(); ++i) {
