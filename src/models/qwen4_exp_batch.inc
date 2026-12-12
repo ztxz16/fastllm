@@ -363,19 +363,20 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
 #ifndef USE_CUDA
     return false;
 #else
-    // Hybrid scalar decode already owns its cache/NUMA graph lifecycle.
-    // Resident decode previously missed that entry; share the batch backend.
-    const bool tpHybridSingleGraph = executionMode == ExecutionMode::Hybrid &&
-        threadTpState && threadTpState->hybrid.hybridEp;
-    const bool ppExchangeSingleGraph = executionMode == ExecutionMode::Hybrid &&
-        !threadTpState && threadTpRank < 0 && hybridOwnedPp &&
-        Qwen4HasExchangeExperts(weights);
-    if ((executionMode != ExecutionMode::Gpu && !tpHybridSingleGraph && !ppExchangeSingleGraph) || !GetFastllmEnv().cudaGraph ||
+    if (executionMode == ExecutionMode::Cpu || !GetFastllmEnv().cudaGraph ||
         threadTpRank >= 0 || kvMemConfig.enabled ||
         state.UsesMediaPositions() || GetKVCacheInCPU() ||
         !Qwen4CudaOnlyDeviceMap(deviceMap) || inputIds.dims != std::vector<int>({1, 1}) ||
         cache.empty() || cache.front().first.dims.empty()) return false;
     const bool mtp = !state.mtpDisabled && MtpSupportsGenerationConfig(config);
+    if (executionMode == ExecutionMode::Hybrid) {
+        // Even one DFlash request verifies multiple rows. Keep ordinary
+        // single-device decode on its dedicated one-token expert graph.
+        const bool tpGraph = threadTpState && threadTpState->hybrid.hybridEp;
+        const bool singleVerify = mtp && dflash && attentionDpRank < 0 && deviceMap.size() == 1;
+        const bool exchangeGraph = !threadTpState && (hybridOwnedPp || singleVerify) && Qwen4HasExchangeExperts(weights);
+        if (!tpGraph && !exchangeGraph) return false;
+    }
     if (mtp) {
         const bool hasProposals = threadTpState ? threadTpState->ReadMtpOutput(&cache.front().first, false).hasProposals
                                                : state.mtpState && !state.mtpState->proposals.empty();
