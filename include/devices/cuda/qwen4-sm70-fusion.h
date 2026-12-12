@@ -185,6 +185,20 @@ bool FastllmSm70DraftEmbedRmsNormBf16(const Data &tokenIds, const Data &embedWei
                                       const Data &normWeight, float eps,
                                       Data &hiddenOut, Data &normOut);
 
+// Optional bounded lm_head (FASTLLM_SM70_BOUNDED_HEAD=1). Candidates use the original FP16 weights.
+// Slot 63 carries this rank's upper bound for omitted logits. The host checks the global top-k
+// threshold against these bounds and falls back to the full head when it cannot certify the result.
+bool IsSm70BoundedHeadEnabled();
+void PrewarmSm70BoundedHead(const Data &weight, int deviceId);
+bool TrySm70BoundedExactHeadTopK(
+    const Data &hidden,
+    const Data &weight,
+    void *outCandidates,
+    int rows,
+    int vocabShard,
+    int certK,
+    int deviceId);
+
 // SM70 TP4 1-hop NVLink broadcast of anchor + <=7 async proposal token IDs (replaces 3 serial P2P cudaMemcpyAsync + cross-GPU event waits).
 bool TrySm70PeerProposalTokensSync(
     int deviceId,

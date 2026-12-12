@@ -10472,7 +10472,570 @@ bool FastllmSm70DraftEmbedRmsNormBf16(const Data &tokenIds, const Data &embedWei
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+// =========================================================================
+// SM70 optional lm_head screening and FP16 candidate rescoring (2 kernels)
+// =========================================================================
 namespace {
+
+struct __align__(8) Sm70BoundedCand {
+    float score;
+    int token;
+};
+
+struct Sm70BoundedHeadScratch {
+    Sm70BoundedCand top8[8][160][8];
+    float prunedUb[8][160];
+    Sm70BoundedCand exactBuf[8][256];
+    float slicePrunedUb[8][16];
+    int arrive[8];
+};
+
+struct Sm70BoundedHeadPack {
+    uint4 *qPack = nullptr;
+    half *scPack = nullptr;
+    float *errNorm = nullptr;
+    Sm70BoundedHeadScratch *scratch = nullptr;
+};
+
+__device__ __forceinline__ uint64_t PackBoundedUbKey(float val, int tok) {
+    const uint32_t bits = __float_as_uint(val);
+    const uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return (uint64_t(ord) << 32) | uint32_t(0x7fffffff - tok);
+}
+
+__device__ __forceinline__ float UnpackBoundedUbVal(uint64_t key) {
+    const uint32_t ord = uint32_t(key >> 32);
+    const uint32_t bits = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ int UnpackBoundedUbTok(uint64_t key) {
+    return 0x7fffffff - int(uint32_t(key & 0xffffffffull));
+}
+
+// Pack the FP16 head into 32 groups of 64 weights per row for candidate screening.
+// For the Volta quad-pair layout, see 1Cat-vLLM's fp8_qpn8_sm70.cu and
+// third_party/licenses/v100-skinny.txt. Final candidate scores use the FP16 head.
+//   qPack: [numTiles, 32_ksteps, 32_lanes] uint4 (unsigned u = q + 128 in [1,255] -> ZERO xor in Stage1!)
+//   scPack: [numTiles, 32_ksteps, 8_rLanes] half  (stored_scale = maxAbs / 127 * 128)
+//   errNorm: [V] float  exact ||w_fp16 - (half(q * scPack) / 128)||_2 * 1.001
+__global__ void PackSm70BoundedHeadQ8Kernel(
+        const half * __restrict__ wFp16,
+        uint4 * __restrict__ qPack,
+        half * __restrict__ scPack,
+        float * __restrict__ errNormOut,
+        int V) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= V) return;
+    const half * __restrict__ wRow = wFp16 + size_t(row) * 2048;
+    const int tile = row >> 3;
+    const int rLane = row & 7;
+    const int lBase = (rLane & 3) | ((rLane & 4) << 2);
+    const int kStep = lane; // 0..31 -> group of 64 K-elements
+
+    float maxAbs = 0.0f;
+    uint4 rBuf[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        rBuf[i] = __ldg(reinterpret_cast<const uint4 *>(wRow + kStep * 64 + i * 8));
+        const half2 *h = reinterpret_cast<const half2 *>(&rBuf[i]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(h[j]);
+            maxAbs = fmaxf(maxAbs, fabsf(f.x));
+            maxAbs = fmaxf(maxAbs, fabsf(f.y));
+        }
+    }
+    const float sc = (maxAbs > 0.0f) ? (maxAbs / 127.0f) : 0.0f;
+    const float invSc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    const half sc128 = __float2half_rn(fminf(sc * 128.0f, 65504.0f));
+    scPack[(size_t(tile) * 32 + kStep) * 8 + rLane] = sc128;
+
+    float err2 = 0.0f;
+#pragma unroll
+    for (int qp = 0; qp < 4; ++qp) {
+        const half2 *h0 = reinterpret_cast<const half2 *>(&rBuf[qp * 2]);
+        const half2 *h1 = reinterpret_cast<const half2 *>(&rBuf[qp * 2 + 1]);
+        uint32_t packed[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const half2 ha = (g < 2) ? h0[g * 2] : h1[(g - 2) * 2];
+            const half2 hb = (g < 2) ? h0[g * 2 + 1] : h1[(g - 2) * 2 + 1];
+            const float2 fa = __half22float2(ha);
+            const float2 fb = __half22float2(hb);
+            auto qf = [&](float v) -> uint32_t {
+                int qi = __float2int_rn(v * invSc);
+                qi = max(-127, min(127, qi));
+                const half rep128 = __hmul(__int2half_rn(qi), sc128);
+                const float diff = v - __half2float(rep128) * (1.0f / 128.0f);
+                err2 = fmaf(diff, diff, err2);
+                return uint32_t((qi + 128) & 0xff);
+            };
+            packed[g] = qf(fa.x) | (qf(fa.y) << 8) | (qf(fb.x) << 16) | (qf(fb.y) << 24);
+        }
+        const int laneMma = lBase | (qp << 2);
+        qPack[(size_t(tile) * 32 + kStep) * 32 + laneMma] =
+            make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) err2 += __shfl_xor_sync(0xffffffffu, err2, d);
+    if (lane == 0) errNormOut[row] = sqrtf(err2) * 1.001f;
+}
+
+__global__ __launch_bounds__(256, 2)
+void Qwen4Sm70BoundedHeadStage1Kernel(
+        const float * __restrict__ xFp32,
+        const uint4 * __restrict__ qPack,
+        const half * __restrict__ scPack,
+        const float * __restrict__ errNorm,
+        Sm70BoundedHeadScratch * __restrict__ out,
+        int rows, int V) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid = blockIdx.x; // 0..159
+    const int qp = (lane >> 2) & 3;
+    const int rLane = (lane & 3) | ((lane & 16) >> 2);
+
+    __shared__ half sX[8][2048];
+    __shared__ float sXNorm[8];
+    __shared__ float sPassUb[8][64];
+    __shared__ int sPassCol[64];
+
+    {
+        float norm2 = 0.0f;
+        if (warp < rows) {
+            const float * __restrict__ xr = xFp32 + size_t(warp) * 2048;
+            for (int i = 0; i < 16; ++i) {
+                const int k = i * 128 + lane * 4;
+                const float4 fv = __ldg(reinterpret_cast<const float4 *>(xr + k));
+                const half2 h0 = __floats2half2_rn(fv.x, fv.y);
+                const half2 h1 = __floats2half2_rn(fv.z, fv.w);
+                *reinterpret_cast<half2 *>(&sX[warp][k]) = h0;
+                *reinterpret_cast<half2 *>(&sX[warp][k + 2]) = h1;
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                norm2 = fmaf(f0.x, f0.x, norm2);
+                norm2 = fmaf(f0.y, f0.y, norm2);
+                norm2 = fmaf(f1.x, f1.x, norm2);
+                norm2 = fmaf(f1.y, f1.y, norm2);
+            }
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) norm2 += __shfl_xor_sync(0xffffffffu, norm2, d);
+            if (lane == 0) sXNorm[warp] = sqrtf(norm2);
+        } else {
+            for (int i = 0; i < 16; ++i) {
+                const int k = i * 128 + lane * 4;
+                *reinterpret_cast<uint2 *>(&sX[warp][k]) = make_uint2(0, 0);
+            }
+            if (lane == 0) sXNorm[warp] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // Strided tile assignment (tile = bid + (p*8 + warp)*160) distributes clustered ASCII/BPE vocab 0..1000 across all 160 CTAs!
+    const int numTiles = (V + 7) >> 3;
+    const uint32_t halfSubVal = 0x64806480u;
+    uint64_t myRun = 0ull; // lanes 0..8 of warp r hold running top-9!
+
+    for (int tBase = bid; tBase < numTiles; tBase += 160 * 8) {
+        const int tile = tBase + warp * 160;
+        const int colBase = tile * 8;
+        if (lane < 8) sPassCol[warp * 8 + lane] = colBase + lane;
+        if (tile < numTiles && colBase < V) {
+            float acc[8] = {};
+            const uint4 * __restrict__ qTile = qPack + size_t(tile) * 32 * 32 + lane;
+            const half * __restrict__ scTile = scPack + size_t(tile) * 32 * 8 + rLane;
+            const half * __restrict__ sXRow = &sX[rLane][qp * 16];
+#pragma unroll 4
+            for (int ks = 0; ks < 32; ++ks) {
+                const uint4 qCur = LoadGlobalCsU4(qTile + ks * 32);
+                const uint16_t scCur = LoadGlobalCsU16(reinterpret_cast<const uint16_t *>(scTile + ks * 8));
+                const half2 sc2 = __half2half2(*reinterpret_cast<const half *>(&scCur));
+                const uint4 a0 = *reinterpret_cast<const uint4 *>(sXRow + ks * 64);
+                const uint4 a1 = *reinterpret_cast<const uint4 *>(sXRow + ks * 64 + 8);
+                auto mma4 = [&](uint32_t u4, uint32_t ax0, uint32_t ax1) {
+                    uint32_t b0 = __byte_perm(u4, 0x64646464u, 0x5140u);
+                    uint32_t b1 = __byte_perm(u4, 0x64646464u, 0x5342u);
+                    half2 bh0 = __hmul2(__hsub2(*reinterpret_cast<half2 *>(&b0), *reinterpret_cast<const half2 *>(&halfSubVal)), sc2);
+                    half2 bh1 = __hmul2(__hsub2(*reinterpret_cast<half2 *>(&b1), *reinterpret_cast<const half2 *>(&halfSubVal)), sc2);
+                    fp16sm70::Mma884(acc, ax0, ax1, *reinterpret_cast<uint32_t *>(&bh0), *reinterpret_cast<uint32_t *>(&bh1));
+                };
+                mma4(qCur.x, a0.x, a0.y);
+                mma4(qCur.y, a0.z, a0.w);
+                mma4(qCur.z, a1.x, a1.y);
+                mma4(qCur.w, a1.z, a1.w);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 4);
+                acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 8);
+            }
+            if (qp == 0) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                    const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+                    const int gCol = colBase + cc;
+                    float ub = -1e30f;
+                    if (gCol < V) {
+                        ub = fmaf(acc[i], (1.0f / 128.0f), sXNorm[rr] * __ldg(errNorm + gCol));
+                    }
+                    sPassUb[rr][warp * 8 + cc] = ub;
+                }
+            }
+        } else {
+            if (qp == 0) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                    const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+                    sPassUb[rr][warp * 8 + cc] = -1e30f;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (warp < rows) {
+            const int r = warp;
+            const int c0 = sPassCol[lane];
+            const int c1 = sPassCol[lane + 32];
+            uint64_t k0 = (c0 < V) ? PackBoundedUbKey(sPassUb[r][lane], c0) : 0ull;
+            uint64_t k1 = (c1 < V) ? PackBoundedUbKey(sPassUb[r][lane + 32], c1) : 0ull;
+            const uint64_t minRun = __shfl_sync(0xffffffffu, myRun, 8);
+            if (__any_sync(0xffffffffu, k0 > minRun || k1 > minRun)) {
+                uint64_t k2 = (lane < 9) ? myRun : 0ull;
+                if (k1 > k0) { const uint64_t t = k0; k0 = k1; k1 = t; }
+                if (k2 > k1) { const uint64_t t = k1; k1 = k2; k2 = t; }
+                if (k1 > k0) { const uint64_t t = k0; k0 = k1; k1 = t; }
+                uint64_t newRun = 0ull;
+#pragma unroll
+                for (int s = 0; s < 9; ++s) {
+                    uint64_t wK = k0;
+#pragma unroll
+                    for (int d = 16; d > 0; d >>= 1) {
+                        const uint64_t oK = __shfl_xor_sync(0xffffffffu, wK, d);
+                        if (oK > wK) wK = oK;
+                    }
+                    if (k0 == wK) { k0 = k1; k1 = k2; k2 = 0ull; }
+                    if (lane == s) newRun = wK;
+                }
+                myRun = newRun;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp < rows) {
+        if (lane < 8) {
+            out->top8[warp][bid][lane] = (myRun != 0ull)
+                ? Sm70BoundedCand{UnpackBoundedUbVal(myRun), UnpackBoundedUbTok(myRun)}
+                : Sm70BoundedCand{-1e30f, -1};
+        } else if (lane == 8) {
+            out->prunedUb[warp][bid] = (myRun != 0ull) ? UnpackBoundedUbVal(myRun) : -1e30f;
+        }
+    }
+#endif
+}
+
+__global__ __launch_bounds__(256, 3)
+void Qwen4Sm70BoundedHeadStage2Kernel(
+        const float * __restrict__ xFp32,
+        const half * __restrict__ wFp16,
+        Sm70BoundedHeadScratch * __restrict__ buf,
+        Sm70BoundedCand * __restrict__ outTop64,
+        int rows, int V) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    constexpr int kSlices = 16;
+    constexpr int kPerSlice = 12;
+    constexpr int kValidCand = 192;
+    constexpr int kTotalCand = 256;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x >> 4;
+    const int slice = blockIdx.x & 15;
+    if (row >= rows) return;
+
+    __shared__ half sX[2048];
+    __shared__ uint64_t sCand[128];
+    __shared__ int sCandTok[kPerSlice];
+    __shared__ float sPu;
+
+    for (int i = tid; i < 512; i += 256) {
+        const float4 fv = __ldg(reinterpret_cast<const float4 *>(xFp32 + size_t(row) * 2048 + i * 4));
+        *reinterpret_cast<half2 *>(&sX[i * 4])     = __floats2half2_rn(fv.x, fv.y);
+        *reinterpret_cast<half2 *>(&sX[i * 4 + 2]) = __floats2half2_rn(fv.z, fv.w);
+    }
+
+    // 10 Stage-1 CTAs per slice x 8 top = 80 candidates -> parallel 4-warp 128-elem bitonic sort!
+    if (tid < 80) {
+        const int c = slice + (tid >> 3) * kSlices;
+        const int slot = tid & 7;
+        const Sm70BoundedCand cp = buf->top8[row][c][slot];
+        sCand[tid] = (cp.token >= 0) ? PackBoundedUbKey(cp.score, cp.token) : 0ull;
+    } else if (tid < 128) {
+        sCand[tid] = 0ull;
+    }
+    if (warp == 4) {
+        float pu = (lane < 10) ? buf->prunedUb[row][slice + lane * kSlices] : -1e30f;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) pu = fmaxf(pu, __shfl_xor_sync(0xffffffffu, pu, d));
+        if (lane == 0) sPu = pu;
+    }
+    __syncthreads();
+
+    uint64_t cVal = (tid < 128) ? sCand[tid] : 0ull;
+    if (tid < 128) {
+#pragma unroll
+        for (int sz = 2; sz <= 32; sz <<= 1) {
+            const bool dir = ((tid & sz) == 0);
+#pragma unroll
+            for (int st = sz >> 1; st > 0; st >>= 1) {
+                const uint64_t o = __shfl_xor_sync(0xffffffffu, cVal, st);
+                const bool lo = ((tid & st) == 0);
+                cVal = (lo == dir) ? (cVal > o ? cVal : o) : (cVal < o ? cVal : o);
+            }
+        }
+        sCand[tid] = cVal;
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const bool dir = ((tid & 64) == 0);
+        const uint64_t o = sCand[tid ^ 32];
+        const bool lo = ((tid & 32) == 0);
+        cVal = (lo == dir) ? (cVal > o ? cVal : o) : (cVal < o ? cVal : o);
+#pragma unroll
+        for (int st = 16; st > 0; st >>= 1) {
+            const uint64_t ow = __shfl_xor_sync(0xffffffffu, cVal, st);
+            const bool low = ((tid & st) == 0);
+            cVal = (low == dir) ? (cVal > ow ? cVal : ow) : (cVal < ow ? cVal : ow);
+        }
+        sCand[tid] = cVal;
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const uint64_t o = sCand[tid ^ 64];
+        const bool lo = ((tid & 64) == 0);
+        cVal = lo ? (cVal > o ? cVal : o) : (cVal < o ? cVal : o);
+        sCand[tid] = cVal;
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const uint64_t o = sCand[tid ^ 32];
+        const bool lo = ((tid & 32) == 0);
+        cVal = lo ? (cVal > o ? cVal : o) : (cVal < o ? cVal : o);
+#pragma unroll
+        for (int st = 16; st > 0; st >>= 1) {
+            const uint64_t ow = __shfl_xor_sync(0xffffffffu, cVal, st);
+            const bool low = ((tid & st) == 0);
+            cVal = low ? (cVal > ow ? cVal : ow) : (cVal < ow ? cVal : ow);
+        }
+        if (tid < kPerSlice) {
+            sCandTok[tid] = (cVal != 0ull) ? UnpackBoundedUbTok(cVal) : -1;
+        } else if (tid == kPerSlice) {
+            const float ubNext = (cVal != 0ull) ? UnpackBoundedUbVal(cVal) : -1e30f;
+            buf->slicePrunedUb[row][slice] = fmaxf(sPu, ubNext);
+        }
+    }
+    __syncthreads();
+
+    // 8 warps compute 12 exact original-FP16 dot products (max 2/warp across 16 slices -> 192/rank = 768 globally!)
+    for (int idx = warp; idx < kPerSlice; idx += 8) {
+        const int tok = sCandTok[idx];
+        float dot = -1e30f;
+        if (tok >= 0 && tok < V) {
+            const half * __restrict__ wRow = wFp16 + size_t(tok) * 2048;
+            float acc = 0.0f;
+#pragma unroll 4
+            for (int k = lane * 8; k < 2048; k += 256) {
+                const uint4 wRaw = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wRow + k));
+                const uint4 xRaw = *reinterpret_cast<const uint4 *>(&sX[k]);
+                const half2 *wh = reinterpret_cast<const half2 *>(&wRaw);
+                const half2 *xh = reinterpret_cast<const half2 *>(&xRaw);
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float2 wf = __half22float2(wh[u]);
+                    const float2 xf = __half22float2(xh[u]);
+                    acc = fmaf(xf.x, wf.x, acc);
+                    acc = fmaf(xf.y, wf.y, acc);
+                }
+            }
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, d);
+            dot = acc;
+        }
+        if (lane == 0) {
+            buf->exactBuf[row][slice * kPerSlice + idx] = { dot, tok };
+        }
+    }
+
+    __syncthreads();
+
+    __shared__ int sArr;
+    if (tid == 0) {
+        FenceGpuSm70();
+        const int a = atomicAdd(&buf->arrive[row], 1) + 1;
+        sArr = a;
+        if (a == kSlices) atomicExch(&buf->arrive[row], 0);
+    }
+    __syncthreads();
+    if (sArr != kSlices) return;
+
+    __shared__ uint64_t sExact[kTotalCand];
+    if (tid < kValidCand) {
+        uint2 raw;
+        asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];\n"
+                     : "=r"(raw.x), "=r"(raw.y) : "l"(&buf->exactBuf[row][tid]));
+        const float sc = __uint_as_float(raw.x);
+        const int tk = int(raw.y);
+        sExact[tid] = (tk >= 0 && isfinite(sc)) ? PackBoundedUbKey(sc, tk) : 0ull;
+    } else {
+        sExact[tid] = 0ull;
+    }
+    __shared__ float sGlobalPruned;
+    if (warp == 0 && lane < kSlices) {
+        float p;
+        asm volatile("ld.global.cg.f32 %0, [%1];\n" : "=f"(p) : "l"(&buf->slicePrunedUb[row][lane]));
+#pragma unroll
+        for (int d = 8; d > 0; d >>= 1) p = fmaxf(p, __shfl_xor_sync(0xffffu, p, d));
+        if (lane == 0) sGlobalPruned = p;
+    }
+    __syncthreads();
+
+    // 8-warp register bitonic sort for 256 elements (only 6 __syncthreads()!)
+    {
+        uint64_t val = sExact[tid];
+        auto wstep = [&](int j, bool dir) {
+            const uint64_t o = __shfl_xor_sync(0xffffffffu, val, j);
+            const bool keepHi = (((lane & j) == 0) == dir);
+            val = (keepHi ? (val > o) : (val < o)) ? val : o;
+        };
+        wstep(1, (lane & 2) == 0);
+        wstep(2, (lane & 4) == 0); wstep(1, (lane & 4) == 0);
+        wstep(4, (lane & 8) == 0); wstep(2, (lane & 8) == 0); wstep(1, (lane & 8) == 0);
+        wstep(8, (lane & 16) == 0); wstep(4, (lane & 16) == 0); wstep(2, (lane & 16) == 0); wstep(1, (lane & 16) == 0);
+        const bool d32 = ((tid & 32) == 0);
+        wstep(16, d32); wstep(8, d32); wstep(4, d32); wstep(2, d32); wstep(1, d32);
+        sExact[tid] = val;
+    }
+    __syncthreads();
+    {
+        const int ixj = tid ^ 32;
+        const bool d64 = ((tid & 64) == 0);
+        const uint64_t a = sExact[tid], b = sExact[ixj];
+        const bool keepHi = ((tid < ixj) == d64);
+        uint64_t val = (keepHi ? (a > b) : (a < b)) ? a : b;
+        auto wstep = [&](int j, bool dir) {
+            const uint64_t o = __shfl_xor_sync(0xffffffffu, val, j);
+            const bool kh = (((lane & j) == 0) == dir);
+            val = (kh ? (val > o) : (val < o)) ? val : o;
+        };
+        wstep(16, d64); wstep(8, d64); wstep(4, d64); wstep(2, d64); wstep(1, d64);
+        sExact[tid] = val;
+    }
+    __syncthreads();
+    {
+        const int ixj = tid ^ 64;
+        const bool d128 = ((tid & 128) == 0);
+        const uint64_t a = sExact[tid], b = sExact[ixj];
+        const bool keepHi = ((tid < ixj) == d128);
+        sExact[tid] = (keepHi ? (a > b) : (a < b)) ? a : b;
+    }
+    __syncthreads();
+    {
+        const int ixj = tid ^ 32;
+        const bool d128 = ((tid & 128) == 0);
+        const uint64_t a = sExact[tid], b = sExact[ixj];
+        const bool keepHi = ((tid < ixj) == d128);
+        uint64_t val = (keepHi ? (a > b) : (a < b)) ? a : b;
+        auto wstep = [&](int j, bool dir) {
+            const uint64_t o = __shfl_xor_sync(0xffffffffu, val, j);
+            const bool kh = (((lane & j) == 0) == dir);
+            val = (kh ? (val > o) : (val < o)) ? val : o;
+        };
+        wstep(16, d128); wstep(8, d128); wstep(4, d128); wstep(2, d128); wstep(1, d128);
+        sExact[tid] = val;
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const uint64_t a = sExact[tid], b = sExact[tid + 128];
+        if (a < b) { sExact[tid] = b; sExact[tid + 128] = a; }
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const int ixj = tid ^ 64;
+        const uint64_t a = sExact[tid], b = sExact[ixj];
+        sExact[tid] = ((tid < ixj) ? (a > b) : (a < b)) ? a : b;
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const int ixj = tid ^ 32;
+        const uint64_t a = sExact[tid], b = sExact[ixj];
+        uint64_t val = ((tid < ixj) ? (a > b) : (a < b)) ? a : b;
+        auto wstep = [&](int j) {
+            const uint64_t o = __shfl_xor_sync(0xffffffffu, val, j);
+            val = (((lane & j) == 0) ? (val > o) : (val < o)) ? val : o;
+        };
+        wstep(16); wstep(8); wstep(4); wstep(2); wstep(1);
+        sExact[tid] = val;
+    }
+    __syncthreads();
+
+    // Output 63 exact FP16 candidates in slots 0..62, and the exact mathematical upper bound
+    // on EVERY non-returned token on this rank (max(sGlobalPruned, exact[63])) in slot 63 (token = -3)!
+    if (tid < 63) {
+        const uint64_t kv = sExact[tid];
+        Sm70BoundedCand res = (kv != 0ull)
+            ? Sm70BoundedCand{UnpackBoundedUbVal(kv), UnpackBoundedUbTok(kv)}
+            : Sm70BoundedCand{-1e30f, -1};
+        outTop64[row * 64 + tid] = res;
+    } else if (tid == 63) {
+        const uint64_t k63 = sExact[63];
+        const float sc63 = (k63 != 0ull) ? UnpackBoundedUbVal(k63) : -1e30f;
+        const float rankUb = fmaxf(sGlobalPruned, sc63);
+        outTop64[row * 64 + 63] = { rankUb, isfinite(rankUb) ? -3 : -2 };
+    }
+#endif
+}
+
+static bool Sm70BoundedHeadEnvEnabled() {
+    static bool enabled = []() {
+        const char *env = std::getenv("FASTLLM_SM70_BOUNDED_HEAD");
+        return (env && std::atoi(env) != 0);
+    }();
+    return enabled;
+}
+
+static Sm70BoundedHeadPack GetOrPackSm70BoundedHead(const Data &weight, int vocab, int device) {
+    if (!Sm70BoundedHeadEnvEnabled() || !weight.cudaData || vocab < 64 || device < 0 || device >= 8) return {};
+    auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
+    const size_t tiles = (size_t(vocab) + 7) / 8;
+    const size_t qBytes = align256(tiles * 32 * 32 * sizeof(uint4));
+    const size_t scaleBytes = align256(tiles * 32 * 8 * sizeof(half));
+    const size_t errorBytes = align256(size_t(vocab) * sizeof(float));
+    const size_t totalBytes = qBytes + scaleBytes + errorBytes + align256(sizeof(Sm70BoundedHeadScratch));
+    auto view = [&](void *storage) {
+        auto *base = static_cast<uint8_t *>(storage);
+        return Sm70BoundedHeadPack{
+            reinterpret_cast<uint4 *>(base), reinterpret_cast<half *>(base + qBytes),
+            reinterpret_cast<float *>(base + qBytes + scaleBytes),
+            reinterpret_cast<Sm70BoundedHeadScratch *>(base + qBytes + scaleBytes + errorBytes)};
+    };
+    const Sm70WeightPackKey key{Sm70PackKind::Head, device, {&weight}, {vocab}};
+    void *buffer = GetSm70WeightPack(key, totalBytes, [&](void *dst, cudaStream_t stream) {
+        auto out = view(dst);
+        if (cudaMemsetAsync(out.scratch, 0, sizeof(Sm70BoundedHeadScratch), stream) != cudaSuccess) return false;
+        PackSm70BoundedHeadQ8Kernel<<<tiles, 256, 0, stream>>>(
+            static_cast<const half *>(weight.cudaData), out.qPack, out.scPack, out.errNorm, vocab);
+        cudaFuncSetAttribute(Qwen4Sm70BoundedHeadStage1Kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        return cudaGetLastError() == cudaSuccess;
+    });
+    return buffer ? view(buffer) : Sm70BoundedHeadPack{};
+}
 
 __global__ __launch_bounds__(32)
 void Sm70BroadcastProposalTokensKernel(
@@ -10564,6 +11127,47 @@ bool TrySm70PeerProposalTokensSync(
             static_cast<int32_t *>(dstTokensCuda),
             sent, slots);
     }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool IsSm70BoundedHeadEnabled() {
+    return Sm70BoundedHeadEnvEnabled();
+}
+
+void PrewarmSm70BoundedHead(const Data &weight, int deviceId) {
+    if (!Sm70BoundedHeadEnvEnabled()) return;
+    if (FastllmCudaRuntimeArch() != 70) return;
+    if (weight.dataDevice != CUDA || weight.dataType != FLOAT16 || !weight.cudaData ||
+        weight.dims.size() != 2 || weight.dims[1] != 2048) return;
+    GetOrPackSm70BoundedHead(weight, weight.dims[0], deviceId);
+}
+
+bool TrySm70BoundedExactHeadTopK(
+        const Data &hidden,
+        const Data &weight,
+        void *outCandidates,
+        int rows,
+        int vocabShard,
+        int certK,
+        int deviceId) {
+    if (!Sm70BoundedHeadEnvEnabled()) return false;
+    if (FastllmCudaRuntimeArch() != 70) return false;
+    if (!outCandidates || rows < 1 || rows > 8 || vocabShard < 128 || certK < 1 || certK > 64) return false;
+    if (hidden.dataDevice != CUDA || hidden.dataType != FLOAT32 || !hidden.cudaData ||
+        weight.dataDevice != CUDA || weight.dataType != FLOAT16 || !weight.cudaData ||
+        weight.dims.size() != 2 || weight.dims[0] != vocabShard || weight.dims[1] != 2048 ||
+        hidden.dims.empty() || hidden.dims.back() != 2048 ||
+        hidden.Count(0) != uint64_t(rows) * 2048) return false;
+    const auto *xPtr = static_cast<const float *>(hidden.cudaData);
+    const auto *wPtr = static_cast<const half *>(weight.cudaData);
+    if ((uintptr_t(xPtr) & 15) || (uintptr_t(wPtr) & 15)) return false;
+    const auto pack = GetOrPackSm70BoundedHead(weight, vocabShard, deviceId);
+    if (!pack.qPack) return false;
+    cudaStream_t stream = cudaStreamPerThread;
+    Qwen4Sm70BoundedHeadStage1Kernel<<<160, 256, 0, stream>>>(
+        xPtr, pack.qPack, pack.scPack, pack.errNorm, pack.scratch, rows, vocabShard);
+    Qwen4Sm70BoundedHeadStage2Kernel<<<rows * 16, 256, 0, stream>>>(
+        xPtr, wPtr, pack.scratch, static_cast<Sm70BoundedCand *>(outCandidates), rows, vocabShard);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

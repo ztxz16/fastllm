@@ -1689,17 +1689,70 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #else
         Data &headInput = finalHidden, &output = logits;
 #endif
-const auto headType = weight["lm_head.weight"].dataType;
-if (headInput.dataType == FLOAT32 &&
-(headType == FLOAT16 || headType == BFLOAT16 || (allVerifying && headType == FP8_E4M3))) {
-ProjectTargetLogits(headInput, output, allVerifying);
-} else {
-Data projected;
-Linear(headInput, weight["lm_head.weight"], Data(), projected);
-ToDataType(projected, output, FLOAT32);
-}
-#ifdef USE_CUDA
+        bool boundedHeadDone = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (graph) {
+            graph->inGraphTopKValid = false;
+            graph->inGraphTopKBounded = false;
+            graph->inGraphTopKCertK = 0;
+            graph->inGraphTopKEventValid = false;
+            if (FastllmCudaRuntimeArch() == 70 &&
+                ((threadTpOwner && threadTpOwner->vocabSize > 0) ||
+                 (!threadTpOwner && qwen4::IsSm70BoundedHeadEnabled() && weight["lm_head.weight"].dims.size() == 2)) &&
+                allVerifying && rows >= 1 && rows <= 8 && !Qwen4TensorDumpDirectory() &&
+                headInput.dataType == FLOAT32 && weight["lm_head.weight"].dataType == FLOAT16 &&
+                output.dataDevice == CUDA && output.dataType == FLOAT32 && output.cudaData && !output.dims.empty()) {
+                const int width = threadTpOwner
+                    ? [&]() {
+                          const auto range = qwen4_tp::VocabRange(
+                              threadTpOwner->vocabSize, int(threadTpOwner->devices.size()), threadTpRank);
+                          return range.second - range.first;
+                      }()
+                    : weight["lm_head.weight"].dims[0];
+                const int capacity = FastllmCudaLogitsTopKCapacity;
+                const bool okIg = (width >= capacity && output.dims.back() == width &&
+                                   output.Count(0) == uint64_t(rows) * width);
+                const size_t igCandCount = size_t(rows) * capacity;
+                const size_t igCopyBytes = igCandCount * sizeof(FastllmCudaTopKCandidate);
+                auto &igSampling = graph->Sampling();
+                if (okIg && igSampling.candidates.cudaData &&
+                    igSampling.candidates.GetBytes() >= igCopyBytes &&
+                    igSampling.pinnedHost && igSampling.pinnedBytes >= igCopyBytes) {
+                    auto *igSel = static_cast<FastllmCudaTopKCandidate *>(igSampling.candidates.cudaData);
+                    constexpr int kCertK = 32;
+                    if (qwen4::IsSm70BoundedHeadEnabled() &&
+                        qwen4::TrySm70BoundedExactHeadTopK(headInput, weight["lm_head.weight"], igSel,
+                            rows, width, kCertK, graph->device) &&
+                        FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(igSampling.pinnedHost, igSel, igCopyBytes)) {
+                        graph->inGraphTopKValid = true;
+                        graph->inGraphTopKBounded = true;
+                        graph->inGraphTopKCertK = kCertK;
+                        graph->inGraphTopKInv = 1.0f;
+                        graph->inGraphTopKRows = rows;
+                        graph->inGraphTopKWidth = width;
+                        boundedHeadDone = true;
+                        if ((doPrecomputeDFlash || doTp4DFlashFc) && graph->inGraphTopKReadyEvent &&
+                            FastllmCudaEventRecordExternalCurrentThread(graph->inGraphTopKReadyEvent)) {
+                            graph->inGraphTopKEventValid = true;
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        if (!boundedHeadDone) {
+            const auto headType = weight["lm_head.weight"].dataType;
+            if (headInput.dataType == FLOAT32 &&
+                (headType == FLOAT16 || headType == BFLOAT16 || (allVerifying && headType == FP8_E4M3))) {
+                ProjectTargetLogits(headInput, output, allVerifying);
+            } else {
+                Data projected;
+                Linear(headInput, weight["lm_head.weight"], Data(), projected);
+                ToDataType(projected, output, FLOAT32);
+            }
+        }
+#ifdef USE_CUDA
+        if (graph && !boundedHeadDone) {
             graph->inGraphTopKValid = false;
             graph->inGraphTopKEventValid = false;
             if (FastllmCudaRuntimeArch() == 70 && threadTpOwner && threadTpOwner->vocabSize > 0 &&
@@ -1796,12 +1849,17 @@ ToDataType(projected, output, FLOAT32);
 #ifdef USE_CUDA
 #ifndef USE_ROCM
     if (graph && !graph->residentExec && FastllmCudaRuntimeArch() == 70 &&
-        threadTpOwner && threadTpOwner->vocabSize > 0 &&
+        ((threadTpOwner && threadTpOwner->vocabSize > 0) ||
+         (!threadTpOwner && qwen4::IsSm70BoundedHeadEnabled() && weight["lm_head.weight"].dims.size() == 2)) &&
         endLayer == block_cnt &&
         allVerifying && rows >= 1 && rows <= 8 && !Qwen4TensorDumpDirectory()) {
-        const auto range = qwen4_tp::VocabRange(
-            threadTpOwner->vocabSize, int(threadTpOwner->devices.size()), threadTpRank);
-        const int width = range.second - range.first;
+        const int width = threadTpOwner
+            ? [&]() {
+                  const auto range = qwen4_tp::VocabRange(
+                      threadTpOwner->vocabSize, int(threadTpOwner->devices.size()), threadTpRank);
+                  return range.second - range.first;
+              }()
+            : weight["lm_head.weight"].dims[0];
         const int capacity = FastllmCudaLogitsTopKCapacity;
         const size_t igScratchBytes = FastllmCudaLogitsTopKWorkspaceBytes(rows, width);
         const size_t igCandCount = size_t(rows) * capacity;
@@ -1891,6 +1949,9 @@ ToDataType(projected, output, FLOAT32);
                         weight[mixPfx + "input_mix_weight_down.weight"],
                         weight[mixPfx + "input_mix_weight_up.weight"],
                         nullptr, nullptr);
+                    if (weight["lm_head.weight"].dataType == FLOAT16 && qwen4::IsSm70BoundedHeadEnabled()) {
+                        qwen4::PrewarmSm70BoundedHead(weight["lm_head.weight"], dev);
+                    }
                 }
             }
             if ((wantIndirectQsa && (doneBits & 2u) == 0) || (!wantIndirectQsa && (doneBits & 4u) == 0)) {
@@ -1938,6 +1999,13 @@ ToDataType(projected, output, FLOAT32);
         });
     } else if (flatWholeGraph) {
         finishPendingDiskPle(true);
+#ifndef USE_ROCM
+        if (FastllmCudaRuntimeArch() == 70 && endLayer == block_cnt &&
+            weight["lm_head.weight"].dataType == FLOAT16 &&
+            qwen4::IsSm70BoundedHeadEnabled()) {
+            qwen4::PrewarmSm70BoundedHead(weight["lm_head.weight"], graph->device);
+        }
+#endif
         if (threadTpRank < 0) graph->PrepareCandidates(frames, weight["lm_head.weight"].dims.front());
         graph->Dense(0, [&] {
             embedGraphTokens();
@@ -2074,6 +2142,14 @@ ToDataType(projected, output, FLOAT32);
             Qwen4PrepareDecodeGraphWorkspace(sampling->candidates, INT32, {int(candCount * 2)}, device);
 
         bool sparseDone = false;
+        bool logitsMaterialized = !(graph && graph->inGraphTopKBounded);
+        auto ensureMaterializedLogits = [&]() {
+            if (!logitsMaterialized) {
+                Qwen4CudaDeviceGuard vguard({device});
+                ProjectTargetLogits(graph->layers[block_cnt - 1].readInput, logits, allVerifying);
+                logitsMaterialized = true;
+            }
+        };
         const bool doSparse = ThreadTpAllTrue(canSparse);
         if (doSparse || ThreadTpAllTrue(allVerifying)) {
             if (doSparse) {
@@ -2092,7 +2168,10 @@ ToDataType(projected, output, FLOAT32);
                         const size_t eosCount = 1 + this->eos_token_ids.size() + cfg.stop_token_ids.size();
                         const bool eosOk = (cfg.output_token_least <= 0) ||
                             (eosCount <= 16 && (greedy || (cfg.top_k > 0 && cfg.top_k + int(eosCount) <= capacity)));
-                        if (!eosOk || !std::isfinite(inv) || inv <= 0.0f) {
+                        const int needCert = greedy ? (cfg.output_token_least > 0 ? 1 + int(eosCount) : 1)
+                                                    : (cfg.top_k + (cfg.output_token_least > 0 ? int(eosCount) : 0));
+                        const bool certCapOk = !graph->inGraphTopKBounded || (needCert < capacity - 1);
+                        if (!eosOk || !certCapOk || !std::isfinite(inv) || inv <= 0.0f) {
                             match = false;
                         }
                     }
@@ -2100,6 +2179,7 @@ ToDataType(projected, output, FLOAT32);
                 }
                 bool usedInGraphAll = ThreadTpAllTrue(usedInGraphTopK);
                 bool commitPlanPrepared = false;
+                for (int sparseAttempt = 0; sparseAttempt < 2 && !sparseDone; ++sparseAttempt) {
                 bool okTopK = false;
                 std::vector<FastllmCudaTopKCandidate> fallbackHost;
                 if (usedInGraphAll) {
@@ -2119,13 +2199,27 @@ ToDataType(projected, output, FLOAT32);
                     } else {
                         FastllmCudaSyncCurrentThreadStream();
                     }
+                    bool localCertified = true;
                     auto *igHost = static_cast<FastllmCudaTopKCandidate *>(igSampling.pinnedHost);
-if (!tp.hasDFlash) qwen4DeferredPleCommit.Flush();
-tp.verifyTopKHostPtrs[threadTpRank] = igHost;
-tp.verifyTopKBaseOffsets[threadTpRank] = range.first;
-okTopK = true;
+                    if (graph->inGraphTopKBounded) {
+                        for (int r = 0; r < rows; ++r) {
+                            if (igHost[size_t(r) * capacity + capacity - 1].token != -3) {
+                                localCertified = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ThreadTpAllTrue(localCertified)) {
+                        if (!tp.hasDFlash) qwen4DeferredPleCommit.Flush();
+                        tp.verifyTopKHostPtrs[threadTpRank] = igHost;
+                        tp.verifyTopKBaseOffsets[threadTpRank] = range.first;
+                        okTopK = true;
+                    } else {
+                        usedInGraphAll = false;
+                    }
                 }
                 if (!okTopK) {
+                ensureMaterializedLogits();
                 for (size_t i = 0; i < frames.size(); ++i) {
                     auto &f = *frames[i]->work;
                     const auto &cfg = f.generationConfig;
@@ -2293,6 +2387,15 @@ okTopK = true;
                                     }
                                     // The dense argmax has its own tie order. Replay it for ambiguous rows.
                                     if (!exactOk || bestTok < 0 || tied) { exactOk = false; break; }
+                                    if (usedInGraphAll && graph->inGraphTopKBounded) {
+                                        float maxPrunedUb = -std::numeric_limits<float>::infinity();
+                                        for (int r = 0; r < worldSize; ++r) {
+                                            const auto &meta = tp.verifyTopKHostPtrs[r][rIdx + capacity - 1];
+                                            if (meta.token != -3 || !std::isfinite(meta.score)) { exactOk = false; break; }
+                                            maxPrunedUb = std::max(maxPrunedUb, meta.score);
+                                        }
+                                        if (!exactOk || bestScore < maxPrunedUb + 1e-3f) { exactOk = false; break; }
+                                    }
                                     tp.sharedVerifiedTokens[b][step] = bestTok;
                                 }
                             } else {
@@ -2411,6 +2514,15 @@ okTopK = true;
                                             }
                                         }
                                         if (tieOverflow || validK < k) { exactOk = false; break; }
+                                        if (usedInGraphAll && graph->inGraphTopKBounded) {
+                                            float maxPrunedUb = -std::numeric_limits<float>::infinity();
+                                            for (int r = 0; r < worldSize; ++r) {
+                                                const auto &meta = tp.verifyTopKHostPtrs[r][rIdx + capacity - 1];
+                                                if (meta.token != -3 || !std::isfinite(meta.score)) { exactOk = false; break; }
+                                                maxPrunedUb = std::max(maxPrunedUb, scaledScore(meta.score));
+                                            }
+                                            if (!exactOk || cutS < maxPrunedUb + 1e-3f * scoreScale) { exactOk = false; break; }
+                                        }
                                         const float maxS = mScore[0];
                                         if (!std::isfinite(maxS) || !std::isfinite(cutS)) { exactOk = false; break; }
                                         for (int i = 0; i < validK; ++i) keptTok[step][i] = mTok[i];
@@ -2449,6 +2561,15 @@ okTopK = true;
                                     }
                                     const float maxS = merged[0].first;
                                     const float cutS = merged[k - 1].first;
+                                    if (usedInGraphAll && graph->inGraphTopKBounded) {
+                                        float maxPrunedUb = -std::numeric_limits<float>::infinity();
+                                        for (int r = 0; r < worldSize; ++r) {
+                                            const auto &meta = tp.verifyTopKHostPtrs[r][rIdx + capacity - 1];
+                                            if (meta.token != -3 || !std::isfinite(meta.score)) { exactOk = false; break; }
+                                            maxPrunedUb = std::max(maxPrunedUb, scaledScore(meta.score));
+                                        }
+                                        if (!exactOk || cutS < maxPrunedUb + 1e-3f * scoreScale) { exactOk = false; break; }
+                                    }
                                     if (!std::isfinite(maxS) || !std::isfinite(cutS)) { exactOk = false; break; }
                                     int validK = k;
                                     while (validK < sortN && merged[validK].first == cutS) ++validK;
@@ -2480,10 +2601,17 @@ okTopK = true;
                             f.verificationPrecomputed = true;
                         }
                         sparseDone = true;
+                    } else if (usedInGraphAll && graph->inGraphTopKBounded && sparseAttempt == 0) {
+                        // Retry with exact dense Top-K before falling back to full GatherLogits.
+                        usedInGraphAll = false;
+                        continue;
                     }
+                }
+                break;
                 }
             }
             if (!sparseDone) {
+                ensureMaterializedLogits();
                 qwen4DeferredPleCommit.Flush();
                 tp.GatherLogits(threadTpRank, logits, [&] {
                     tp.sharedVerifiedTokens.assign(frames.size(), std::vector<int>(commonSeq, -1));
@@ -2563,6 +2691,203 @@ okTopK = true;
                 }
                 tp.Barrier();
             }
+        } else {
+            ensureMaterializedLogits();
+        }
+    } else if (graph && graph->inGraphTopKBounded && logits.dataDevice == CUDA && logits.cudaData) {
+        bool singleSparseDone = false;
+#if !defined(USE_ROCM)
+        if (!threadTpOwner && graph->inGraphTopKValid && !frames.empty() &&
+            frames.front()->work->verificationCapture && !Qwen4TensorDumpDirectory()) {
+            const int commonSeq = frames[0]->work->inputIds.dims[1];
+            const int capacity = FastllmCudaLogitsTopKCapacity;
+            const int width = graph->inGraphTopKWidth;
+            auto &igSampling = graph->Sampling();
+            bool canSingleSparse = (commonSeq > 1 && commonSeq <= 32 &&
+                rows == int(frames.size()) * commonSeq &&
+                graph->inGraphTopKRows == rows && width >= capacity &&
+                logits.dims.back() == width && igSampling.pinnedHost != nullptr &&
+                igSampling.pinnedBytes >= size_t(rows) * capacity * sizeof(FastllmCudaTopKCandidate));
+            for (size_t b = 0; b < frames.size() && canSingleSparse; ++b) {
+                const auto &f = *frames[b]->work;
+                const auto &cfg = f.generationConfig;
+                const bool greedy = cfg.IsSimpleGreedy();
+                const float inv = greedy ? 1.0f : (1.0f / cfg.temperature);
+                const size_t eosCount = 1 + this->eos_token_ids.size() + cfg.stop_token_ids.size();
+                if (f.inputIds.dims[1] != commonSeq || starts[b] != int(b) * commonSeq ||
+                    (cfg.output_token_least > 0 && eosCount > 16) ||
+                    !f.allVerificationTokens || !f.hostInputTokens || int(f.hostInputTokens->size()) != commonSeq ||
+                    !f.requestState || !f.requestState->mtpState ||
+                    cfg.output_logits || !std::isfinite(inv) || inv <= 0.0f ||
+                    std::fabs(cfg.repeat_penalty - 1.0f) > 1e-6f ||
+                    cfg.tool_call_token_mask || !cfg.tool_call_allowed_token_ids.empty() ||
+                    (!greedy && (cfg.top_k <= 0 || cfg.top_k > capacity || !f.verificationAccepted ||
+                                 !dflash || !f.requestState->mtpState->dflashSession))) {
+                    canSingleSparse = false;
+                }
+            }
+            if (canSingleSparse) {
+                Qwen4CudaDeviceGuard vguard({graph->device});
+                for (size_t b = 0; b < frames.size(); ++b) {
+                    auto &f = *frames[b]->work;
+                    if (f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
+                    if (f.samplingSubmitted) { f.samplingSubmitted(); f.samplingSubmitted = {}; }
+                }
+                if (graph->inGraphTopKEventValid && graph->inGraphTopKReadyEvent) {
+                    FastllmCudaEventSynchronize(graph->inGraphTopKReadyEvent);
+                } else {
+                    FastllmCudaSyncCurrentThreadStream();
+                }
+                const auto *hostCands = static_cast<const FastllmCudaTopKCandidate *>(igSampling.pinnedHost);
+                bool exactOk = true;
+                std::vector<std::vector<int>> verifiedToks(frames.size(), std::vector<int>(commonSeq, -1));
+                std::vector<std::vector<unsigned char>> acceptedFlags(frames.size());
+                static thread_local std::mt19937_64 s1Rng([] {
+                    std::random_device rd;
+                    return (uint64_t(rd()) << 32) ^ uint64_t(rd());
+                }());
+                std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+                const int draftTokens = commonSeq - 1;
+                const int selectorTopK = dflash ? dflash->SelectorTopK() : 0;
+                for (size_t b = 0; b < frames.size() && exactOk; ++b) {
+                    const auto &f = *frames[b]->work;
+                    const auto &cfg = f.generationConfig;
+                    uint32_t cpuEosRowMask = 0u;
+                    int cpuEosIds[16];
+                    int cpuEosCnt = 0;
+                    if (cfg.output_token_least > 0) {
+                        for (int r = 0; r < commonSeq; ++r) {
+                            const int rowCacheLength = f.qsaPreviousLength + r + 1;
+                            if (cfg.output_token_least - rowCacheLength + cfg.input_token_length > 0) {
+                                cpuEosRowMask |= (1u << r);
+                            }
+                        }
+                        if (cpuEosRowMask != 0u) {
+                            auto addEos = [&](int id) {
+                                if (id < 0 || cpuEosCnt >= 16) return;
+                                for (int e = 0; e < cpuEosCnt; ++e) if (cpuEosIds[e] == id) return;
+                                cpuEosIds[cpuEosCnt++] = id;
+                            };
+                            addEos(this->eos_token_id);
+                            for (int id : this->eos_token_ids) addEos(id);
+                            for (int id : cfg.stop_token_ids) addEos(id);
+                        }
+                    }
+                    auto isCpuEosMasked = [&](int step, int tok) -> bool {
+                        if (!(cpuEosRowMask & (1u << step))) return false;
+                        for (int e = 0; e < cpuEosCnt; ++e) if (cpuEosIds[e] == tok) return true;
+                        return false;
+                    };
+                    if (cfg.IsSimpleGreedy()) {
+                        for (int step = 0; step < commonSeq; ++step) {
+                            const size_t rIdx = size_t(starts[b] + step) * capacity;
+                            const auto *sh = hostCands + rIdx;
+                            int j = 0;
+                            while (j < capacity - 1 && sh[j].token >= 0 && isCpuEosMasked(step, sh[j].token)) ++j;
+                            if (j >= capacity - 1 || sh[j].token < 0 || !std::isfinite(sh[j].score)) { exactOk = false; break; }
+                            const int bestTok = sh[j].token;
+                            const float bestScore = sh[j].score;
+                            int j2 = j + 1;
+                            while (j2 < capacity - 1 && sh[j2].token >= 0 && isCpuEosMasked(step, sh[j2].token)) ++j2;
+                            const bool tied = (j2 < capacity - 1 && sh[j2].token >= 0 && sh[j2].score == bestScore);
+                            const auto &meta = sh[capacity - 1];
+                            if (tied || meta.token != -3 || !std::isfinite(meta.score) ||
+                                bestScore < meta.score + 1e-3f) { exactOk = false; break; }
+                            verifiedToks[b][step] = bestTok;
+                        }
+                    } else {
+                        auto &q = f.requestState->mtpState->dflashSession->proposal;
+                        if (dflash) {
+                            const auto pv = dflash->PendingProposal(*f.requestState->mtpState->dflashSession);
+                            if (pv.pending) {
+                                if (pv.hostTokens && pv.hostIds && pv.hostProbs &&
+                                    pv.slots == draftTokens && pv.topK == selectorTopK) {
+                                    if (pv.readyEvent) FastllmCudaEventSynchronize(pv.readyEvent);
+                                    q.proposalTokens.assign(pv.hostTokens, pv.hostTokens + pv.slots);
+                                    q.proposalCandidateIds.assign(pv.hostIds, pv.hostIds + size_t(pv.slots) * pv.topK);
+                                    q.proposalCandidateProbs.assign(pv.hostProbs, pv.hostProbs + size_t(pv.slots) * pv.topK);
+                                    if (f.hostInputTokens && int(f.hostInputTokens->size()) == pv.slots + 1) {
+                                        auto &mutToks = const_cast<std::vector<int> &>(*f.hostInputTokens);
+                                        for (int kk = 0; kk < pv.slots; ++kk) mutToks[kk + 1] = pv.hostTokens[kk];
+                                    }
+                                } else {
+                                    exactOk = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (selectorTopK <= 0 || q.proposalTokens.size() < size_t(draftTokens) ||
+                            q.proposalCandidateIds.size() < size_t(draftTokens) * selectorTopK ||
+                            q.proposalCandidateProbs.size() != q.proposalCandidateIds.size() ||
+                            !std::equal(q.proposalTokens.begin(), q.proposalTokens.begin() + draftTokens, f.hostInputTokens->begin() + 1)) {
+                            exactOk = false;
+                            break;
+                        }
+                        const int k = std::max(1, std::min(cfg.top_k, capacity - 1));
+                        const float topP = std::max(1.0e-6f, std::min(1.0f, cfg.top_p));
+                        const float scoreScale = 1.0f / cfg.temperature;
+                        int keptCount[32];
+                        int keptTok[32][FastllmCudaLogitsTopKCapacity];
+                        float keptProb[32][FastllmCudaLogitsTopKCapacity];
+                        for (int step = 0; step < commonSeq; ++step) {
+                            const size_t rIdx = size_t(starts[b] + step) * capacity;
+                            const auto *sh = hostCands + rIdx;
+                            const auto &meta = sh[capacity - 1];
+                            if (meta.token != -3 || !std::isfinite(meta.score)) { exactOk = false; break; }
+                            float mScore[FastllmCudaLogitsTopKCapacity];
+                            int mTok[FastllmCudaLogitsTopKCapacity];
+                            int validK = 0;
+                            float cutS = -std::numeric_limits<float>::infinity();
+                            bool tieOverflow = false;
+                            for (int j = 0; j < capacity - 1; ++j) {
+                                const auto &c = sh[j];
+                                if (c.token < 0) break;
+                                if (isCpuEosMasked(step, c.token)) continue;
+                                const float cs = c.score * scoreScale;
+                                if (!std::isfinite(cs)) continue;
+                                if (validK >= k && cs < cutS) break;
+                                if (validK >= capacity - 1) { tieOverflow = true; break; }
+                                mScore[validK] = cs;
+                                mTok[validK] = c.token;
+                                ++validK;
+                                if (validK == k) cutS = cs;
+                            }
+                            if (tieOverflow || validK < k || !std::isfinite(mScore[0]) || !std::isfinite(cutS) ||
+                                cutS < meta.score * scoreScale + 1e-3f * scoreScale) {
+                                exactOk = false;
+                                break;
+                            }
+                            for (int i = 0; i < validK; ++i) keptTok[step][i] = mTok[i];
+                            keptCount[step] = fastllm::dflash::FilterTopP(validK, topP,
+                                [&](int i) { return mScore[i]; }, keptProb[step]);
+                            if (!keptCount[step]) { exactOk = false; break; }
+                        }
+                        if (!exactOk) break;
+                        const int length = fastllm::dflash::RejectProposals(draftTokens, selectorTopK,
+                            q.proposalTokens.data(), q.proposalCandidateIds.data(),
+                            q.proposalCandidateProbs.data(), keptCount, keptTok, keptProb,
+                            verifiedToks[b].data(), [&]() { return uniform(s1Rng); });
+                        acceptedFlags[b].assign(draftTokens, 0);
+                        std::fill_n(acceptedFlags[b].begin(), length, 1);
+                    }
+                }
+                if (exactOk) {
+                    for (size_t b = 0; b < frames.size(); ++b) {
+                        auto &f = *frames[b]->work;
+                        *f.allVerificationTokens = std::move(verifiedToks[b]);
+                        if (f.verificationAccepted && !f.generationConfig.IsSimpleGreedy()) {
+                            *f.verificationAccepted = std::move(acceptedFlags[b]);
+                        }
+                        f.verificationPrecomputed = true;
+                    }
+                    singleSparseDone = true;
+                }
+            }
+        }
+#endif
+        if (!singleSparseDone) {
+            Qwen4CudaDeviceGuard vguard({graph->device});
+            ProjectTargetLogits(graph->layers[block_cnt - 1].readInput, logits, false);
         }
     }
     if (!(threadTpOwner && threadTpOwner->hasDFlash)) qwen4DeferredPleCommit.Flush();

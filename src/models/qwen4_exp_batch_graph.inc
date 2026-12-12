@@ -118,6 +118,8 @@ struct Qwen4ExpModel::BatchGraph {
     std::vector<int> indirectSpecQsaCaps;
     bool indirectSpecValid = false;
     bool inGraphTopKValid = false;
+    bool inGraphTopKBounded = false;
+    int inGraphTopKCertK = 0;
     bool inGraphTopKEventValid = false;
     void *inGraphTopKReadyEvent = nullptr;
     float inGraphTopKInv = 0.0f;
@@ -282,6 +284,8 @@ struct Qwen4ExpModel::BatchGraph {
         handles.clear(); children.clear();
         recorder.Reset(device);
         inGraphTopKValid = false;
+        inGraphTopKBounded = false;
+        inGraphTopKCertK = 0;
         inGraphTopKEventValid = false;
         if (inGraphTopKReadyEvent) {
             Qwen4CudaDeviceGuard g({device});
