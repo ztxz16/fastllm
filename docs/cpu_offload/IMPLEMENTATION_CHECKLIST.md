@@ -5,14 +5,16 @@
 | 部分 | 范围 |
 | --- | --- |
 | [第一部分：初始化时的权重放置与测试用例](INITIALIZATION_AND_TEST_CASES.md) | 已整理命令行、预算与筛选、分组选层、各 rank 的权重归属、单卡专家分页与重启恢复，以及 [PD 两端独立配置与启动校验](INITIALIZATION_AND_TEST_CASES.md#pd-offload) |
-| [第二部分：推理时使用 CPU 常驻权重](#runtime) | 通用读取方式包括预取和 UVA 直读，覆盖单卡、多卡并行和 PD 分离部署 |
+| [第二部分：推理时使用 CPU 常驻权重](#runtime) | 读取方式包括预取、UVA 直读和按需复制，覆盖单卡、多卡并行和 PD 分离部署 |
 
 | 编号 | 功能 | 适用场景 |
 | --- | --- | --- |
 | [LOAD-01](#load-01) | 初始化时多线程读取 safetensors 权重分片 | 单卡启动，部分参数常驻 CPU，其余常驻 GPU |
 | [LOAD-02](#load-02) | CPU 权重卸载总开关 | 启动时选择是否启用权重常驻 CPU 的策略 |
 | [LOAD-03](#load-03) | 按 vLLM 规则分组选层 | 初始化时，每组选择末尾指定位置上的层 |
-| [LOAD-20](#group-prefetch) | 分组卸载默认使用预取，步长对齐 vLLM | 推理时按实际卸载层的顺序提前准备 GPU 权重 |
+| [LOAD-20](#group-prefetch) | 分组卸载的默认预取、步长和触发时机对齐 vLLM | 首批预取在初始化结束时发起，后续由参与卸载的层触发 |
+| [LOAD-21](#budget-uva) | 普通卸载显式指定 UVA 后端 | 按预算卸载，可选参数名筛选。UVA 启用失败时启动报错退出 |
+| [LOAD-22](#budget-copy) | 普通卸载显式指定 copy 后端 | 在调用当前模块时，将其 CPU 常驻权重复制到 GPU 后计算 |
 
 <a id="load-01"></a>
 
@@ -73,9 +75,9 @@
 
 ## 第二部分　推理时使用 CPU 常驻权重
 
-**已确认的首期需求**　FastLLM 在推理时提供两种读取 CPU 常驻权重的方式。预取将即将用到的权重提前复制到显存，供 GPU 计算时读取。UVA 直读由 GPU 在计算时直接访问映射到其地址空间的主机内存。该需求适用于单卡、多卡并行（TP、DP、Attention DP/EP）以及 PD 分离部署。
+**已确认的首期需求**　FastLLM 在推理时支持预取、UVA 直读和按需复制。预取提前将权重复制到显存。UVA 直读由 GPU 在计算时访问映射到其地址空间的主机内存。按需复制在调用当前模块时才将其所需的 CPU 常驻权重复制到显存。该需求适用于单卡、多卡并行（TP、DP、Attention DP/EP）以及 PD 分离部署。
 
-以第一部分记录的各 rank 权重位置和内容为基线，后续讨论两种读取方式的硬件条件、显式选择方式和推理验证。
+以第一部分记录的各 rank 权重位置和内容为基线，检查推理时实际使用的读取方式。分组卸载的默认行为见 [LOAD-20](#group-prefetch)，普通卸载显式选择的后端见 [UVA 直读](#budget-uva)和[按需复制](#budget-copy)。
 
 <a id="group-prefetch"></a>
 
@@ -83,4 +85,29 @@
 
 开启总开关 `--enable-cpu-weight-offload` 并启用分组卸载后，默认使用预取。可选参数 `--offload-prefetch-step S` 控制沿**实际卸载层序列**提前多少步准备权重，默认值为 1。分组预取启用时，S 必须为正整数。CPU 常驻哪些层仍由分组参数决定。[vLLM 步长默认值，offload.py:66](https://github.com/vllm-project/vllm/blob/81444e56e051fa540c533d01841c09a9f826c3c0/vllm/config/offload.py#L66) · [启用时的校验，offload.py:107](https://github.com/vllm-project/vllm/blob/81444e56e051fa540c533d01841c09a9f826c3c0/vllm/config/offload.py#L107)
 
-例如，12 层模型设置 `--offload-group-size 4 --offload-num-in-group 1`，卸载层依次为 3、7、11。验收时比较省略步长、显式设为 1 和设为 2 三种配置：前两者都先准备第 3 层，第 3 层计算完后发起第 7 层的预取；步长为 2 时先准备第 3、7 层，第 3 层计算完后发起第 11 层的预取。三种配置的 CPU 常驻权重清单相同。步长为 0 或负数时，分组预取配置应在加载权重前报错。[vLLM 首批预取，prefetch.py:390](https://github.com/vllm-project/vllm/blob/81444e56e051fa540c533d01841c09a9f826c3c0/vllm/model_executor/offloader/prefetch.py#L390) · [后续预取，prefetch.py:248](https://github.com/vllm-project/vllm/blob/81444e56e051fa540c533d01841c09a9f826c3c0/vllm/model_executor/offloader/prefetch.py#L248)
+**触发时机与 vLLM 对齐。** 设本 rank 有 K 个实际卸载层。权重和 GPU 缓冲区准备好后，初始化流程发起前 `min(S, K)` 层的预取。每个卸载层在计算前等待自己的权重就绪，在该层的前向调用返回时，按步长发起后续预取。未参与卸载的层不推进预取序列。序列末端按 GPU 缓冲槽的归属为下一轮前向准备权重，复用槽前须等此前读取完成。[实际卸载层，prefetch.py:212](https://github.com/vllm-project/vllm/blob/9514440d4bf4d21cc298be91c129a650a9f0bb80/vllm/model_executor/offloader/prefetch.py#L212) · [首批预取，prefetch.py:390](https://github.com/vllm-project/vllm/blob/9514440d4bf4d21cc298be91c129a650a9f0bb80/vllm/model_executor/offloader/prefetch.py#L390) · [计算前等待和后续预取，prefetch.py:239](https://github.com/vllm-project/vllm/blob/9514440d4bf4d21cc298be91c129a650a9f0bb80/vllm/model_executor/offloader/prefetch.py#L239) · [跨轮选槽，prefetch.py:127](https://github.com/vllm-project/vllm/blob/9514440d4bf4d21cc298be91c129a650a9f0bb80/vllm/model_executor/offloader/prefetch.py#L127)
+
+**验收示例**　12 层模型设置 `--offload-group-size 4 --offload-num-in-group 1`，卸载层依次为 3、7、11。记录连续两轮前向中实际发起复制的时机和目标层，并核对 GPU 读到的权重内容。
+
+| 步长 | 首批预取 | 第 3 层前向返回时 | 跨轮检查 |
+| --- | --- | --- | --- |
+| 省略或显式设为 1 | 第 3 层 | 发起第 7 层预取 | 第 7 层触发第 11 层，第 11 层触发下一轮第 3 层 |
+| 2 | 第 3、7 层 | 发起第 11 层预取 | 第 7 层使用独立的槽；第 11 层用完与第 3 层共用的槽后，触发下一轮第 3 层预取 |
+
+上述配置应有相同的 CPU 常驻权重清单。步长为 0 或负数时，分组预取配置应在加载权重前报错。
+
+<a id="budget-uva"></a>
+
+### LOAD-21｜普通卸载显式指定 UVA 后端
+
+开启总开关后，`--cpu-offload-gb G` 可搭配 `--offload-backend uva`，也可同时用 `--cpu-offload-params` 筛选权重。例如 `--enable-cpu-weight-offload --cpu-offload-gb 20 --cpu-offload-params experts --offload-backend uva` 要求 GPU 通过 UVA 直读本次卸载的专家权重。
+
+显式指定 UVA 后，只有成功启用 UVA 并为所选权重建立 GPU 可读映射，实例才能就绪。如果平台不支持、运行环境禁用 UVA，或初始化时映射失败，程序须报告 `--offload-backend uva` 及具体失败原因，以非零状态退出。自动改用预取或计算前拷贝并继续启动，验收判为失败。
+
+<a id="budget-copy"></a>
+
+### LOAD-22｜普通卸载显式指定 copy 后端
+
+开启总开关后，`--cpu-offload-gb G` 可搭配 `--offload-backend copy`，并可用 `--cpu-offload-params` 筛选权重。进入当前模块时，先将该模块所需的已卸载权重从 CPU 复制到 GPU。GPU 在复制完成后使用显存副本计算，CPU 原件保留供后续调用。
+
+例如设置 `--enable-cpu-weight-offload --cpu-offload-gb 20 --offload-backend copy`，且第 7 层的权重 A 被选中卸载。验收时记录第 7 层的调用、A 的复制及算子实际读取的位置：复制在进入第 7 层时发起，算子从显存读取与 CPU 原件内容一致的 A。20 GiB 是常驻预算，每次复制量由当前模块实际需要的已卸载权重决定。

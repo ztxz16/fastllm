@@ -342,13 +342,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-11](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-disk) | 磁盘层开启时的初始专家放置 | 已记录需求 | 待验证 | 未验收 | 对比 CPU 能容纳全部或部分专家时的 CPU 和磁盘内容 |
 | [LOAD-12](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-restart) | 原模型重启复用专家磁盘缓存 | 已记录需求 | 待验证 | 未验收 | 确认缓存命中并核对实际恢复的专家内容 |
 | [LOAD-13](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-stale) | 替换源权重后的专家缓存失效 | 已记录需求 | 待验证 | 未验收 | 原路径重启并核对实际加载的新专家权重 |
-| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 首期支持预取和 UVA 直读的需求已确认，方案讨论中 | 待验证 | 未验收 | 明确两种方式的硬件条件，并按模型、GPU 和推理阶段比较延迟与显存占用 |
+| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 首期支持预取、UVA 直读和按需复制的需求已确认，方案讨论中 | 待验证 | 未验收 | 明确各方式的硬件条件，并按模型、GPU 和推理阶段比较延迟与显存占用 |
 | [LOAD-15](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-prefill-only) | PD 仅 P 开启专家分页 | 用例设计已确认 | 待验证 | 未验收 | 核对 P 单卡分页及 D 两个 TP rank 的默认放置 |
 | [LOAD-16](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-decode-only) | PD 仅 D 开启分组卸载 | 用例设计已确认 | 待验证 | 未验收 | 核对 D 卸载第 3 层及 P 的默认放置 |
 | [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 用例设计已确认 | 待验证 | 未验收 | 用第 0 层专家和第 3 层 Attention 权重核对两端各自的放置 |
 | [LOAD-18](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-missing-switch) | P 开启卸载时 D 缺少总开关 | 用例设计已确认 | 待验证 | 未验收 | 核对 D 读取权重前报错及 PD 未就绪 |
 | [LOAD-19](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-paging-topology) | PD 专家分页按开启端校验单卡限制 | 用例设计已确认 | 待验证 | 未验收 | 与 LOAD-15 对照，核对 D 因本端 TP=2 拒绝分页及 PD 未就绪 |
-| [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取及 `--offload-prefetch-step` 步长对齐 vLLM | 设计已确认，待实现 | 待验证 | 未验收 | 比较默认步长、步长 1 和 2 的实际预取顺序，核对分组预取拒绝非正步长 |
+| [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取、`--offload-prefetch-step` 步长和触发时机对齐 vLLM | 设计已确认，待实现 | 待验证 | 未验收 | 对照首批预取、卸载层计算前等待、前向返回触发及跨轮缓冲槽复用，覆盖默认步长、1、2 和非法值 |
+| [LOAD-21](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva) | 普通卸载显式指定 UVA 时的启动校验 | 设计已确认，待实现 | 待验证 | 未验收 | 覆盖仅预算、预算加名称筛选；核对可用时的直读路径，以及启用失败时的错误原因与非零退出码 |
+| [LOAD-22](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy) | 普通卸载显式指定 copy 后端 | 设计已确认，待实现 | 待验证 | 未验收 | 核对模块调用时的 CPU 到 GPU 复制、显存副本的实际读取及 CPU 原件保留 |
 
 ### 通用 KV 与实例路由
 

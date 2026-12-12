@@ -7,7 +7,7 @@
 | 模式 | 参数 | 含义 |
 | --- | --- | --- |
 | 总开关 | `--enable-cpu-weight-offload` | 默认关闭。省略全部卸载选项时沿用原加载方式 |
-| 普通卸载 | `--cpu-offload-gb G`、可选的 `--cpu-offload-params` | 每张 GPU 的预算为 G GiB。按名称筛选时，只考虑匹配的参数 |
+| 普通卸载 | `--cpu-offload-gb G`，可选 `--cpu-offload-params`，可显式指定 `--offload-backend uva` 或 `--offload-backend copy` | 每张 GPU 的预算为 G GiB。名称筛选限定候选权重。显式选 UVA 时启用失败须报错退出，选 copy 时在调用模块时复制所需权重。[UVA 启动规则](IMPLEMENTATION_CHECKLIST.md#budget-uva) · [按需复制](IMPLEMENTATION_CHECKLIST.md#budget-copy) |
 | 分组卸载 | `--offload-group-size N`、`--offload-num-in-group M`、可选的 `--offload-prefetch-step S` | N、M 决定选层，默认分别为 0、1。启用分组后默认预取，S 默认为 1，按实际卸载层计步。[预取步长与示例](IMPLEMENTATION_CHECKLIST.md#group-prefetch) |
 | 专家分页 | `--enable-paged-experts`、可选的 `--paged-experts-enable-disk` | 单卡 MoE 的路由专家分页；磁盘开关依赖分页开关 |
 
