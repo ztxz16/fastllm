@@ -43,6 +43,9 @@ struct FastllmDFlashSelection {
     float *probabilities;
     float temperature, uniforms[16];
     int anchor, vocab;
+    float topP;
+    int topK;
+    int flags; // bit 0: Bellman DP in greedy; bit 1: align draft top_k/top_p in sampled
 };
 
 void FastllmCudaDFlashSelect(const float *candidates, const float *hidden,

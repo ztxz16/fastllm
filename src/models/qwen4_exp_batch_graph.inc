@@ -80,7 +80,10 @@ struct Qwen4ExpModel::BatchGraph {
     // TP top-k is submitted after graph execution. Candidate readback finishes
     // before the next batch, so its scratch and output may span all shapes.
     SamplerWorkspace &Sampling() { return targetWorkspace ? targetWorkspace->sampler : sampler; }
-    PinnedInputStaging pleUpload, decodeUpload, tokenUpload, pleHistoryUpload;
+    Data samplingScratch, samplingTopK;
+    Data draftTokenIds, draftOutId, draftOutFloat;
+    Data draftSampleCtrl, draftSamplePartial, draftSampleScratch;
+    PinnedInputStaging pleUpload, decodeUpload, tokenUpload, pleHistoryUpload, draftTokenUpload, draftSampleCtrlUpload;
     bool usePinnedPle = false;
     bool capturedPinnedPle = false;
     bool usePackedDiskPle = false;
@@ -261,12 +264,13 @@ struct Qwen4ExpModel::BatchGraph {
         recorder.Reset(device);
     }
     void Begin(int warmups = 1) { children.clear(); ready = true; minWarmups = std::max(1, warmups); }
-    template<class F> void Dense(int key, F &&body) {
+    template<class F> void Dense(int key, F &&body, bool sp5LaunchBarrier = false) {
         auto &segment = recorder.segments[key];
         // Rank zero pins scratch on behalf of all TP participants.
         const void *family = tpModel && tpModel->threadTpOwner
             ? static_cast<const void *>(tpModel->threadTpOwner) : targetWorkspace.get();
-        recorder.RunPrefix(segment, body, true, tpModel, minWarmups, reuseLayerScratch ? family : nullptr);
+        recorder.RunPrefix(segment, body, true, tpModel, minWarmups, reuseLayerScratch ? family : nullptr,
+                           sp5LaunchBarrier);
         ready &= segment.captured;
         if (segment.captured) children.push_back(segment.graph);
     }

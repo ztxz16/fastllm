@@ -2,6 +2,35 @@
 #include "qwen4_exp_execution.h"
 #include "qwen_dflash_runtime.h"
 #include "qwen4_exp_tp.h"
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+bool FastllmCudaQwen4TpNGatherLogitsP2P(
+        int rank, int worldSize, const int *devices, const void *localSrc, void *rank0Dst,
+        int rows, int fullVocab, int offset, int width,
+        void (*barrierFn)(void *), void *barrierCtx);
+#endif
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+bool FastllmCudaQwen4Tp4P2PAllReduce(int rank, const int *devices4, void *data, int count, int dataType,
+                                     void (*barrierFn)(void *), void *barrierCtx);
+bool FastllmCudaQwen4Tp4P2PBroadcastFromRank(
+        int rank, int srcRank, const int *devices4, const void *srcPtr, void *dstPtr, size_t bytes,
+        void (*barrierFn)(void *), void *barrierCtx);
+void FastllmCudaQwen4Tp4P2PResetSlots();
+bool FastllmCudaCustomPushAllReduce4(void *data, void *dest, int count, int dataType, int deviceId);
+bool FastllmCudaCustomPush16BReady4(int deviceId);
+void *FastllmCudaQwen4PinSharedHostBuffer(void *cpuPtr, size_t bytes);
+void *FastllmCudaQwen4AllocSharedPeerBuffer(int peerDev, const int *tpDevs, int tpCount,
+                                            const void *cpuPtr, size_t bytes, size_t reserveBytes);
+bool FastllmCudaRegisterDualFp16Weight(int dev, const void *fp8Src, int k, int m);
+bool FastllmCudaRegisterDualFp16Packed4(
+        int dev,
+        const void *src0, bool isFp8_0, int k0,
+        const void *src1, bool isFp8_1, int k1,
+        const void *src2, bool isFp8_2, int k2,
+        const void *src3, bool isFp8_3, int k3,
+        int m, int paddedTotalK, bool registerSubSlices);
+void FastllmCudaFinalizeDualFp16Cache(int dev);
+size_t FastllmCudaDualFp16CacheBytes(int dev, int *singleCountOut, int *packedCountOut);
+#endif
 #include "qwen4_exp_graph.h"
 #include "qwen4_exp_qsa.h"
 #include "qwen4_tp_sampling.h"
@@ -27,21 +56,91 @@
 #include <malloc.h>
 #endif
 namespace fastllm {
+    void Qwen4ExpModel::ThreadTpState::FlushPendingDFlash(int rank) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!pendingDFlashActive.load(std::memory_order_acquire)) return;
+        if (rank == 0 && !ranks.empty() && ranks[0] && ranks[0]->dflash && pendingDFlashDraft) {
+            auto *asyncPtr = static_cast<QwenDFlashRuntime::DraftBatchAsync *>(pendingDFlashDraft.get());
+            if (asyncPtr->active) {
+                sharedBatchProposals = ranks[0]->dflash->FinishDraftBatch(*asyncPtr);
+            }
+            pendingDFlashDraft.reset();
+        }
+        Barrier();
+        if (rank >= 0 && rank < 8 && rank < int(ranks.size()) && ranks[rank]) {
+            auto &model = *ranks[rank];
+            const auto &keys = pendingDFlashRankKeys[rank];
+            const size_t n = std::min(keys.size(), sharedBatchProposals.size());
+            std::lock_guard<std::mutex> lock(model.stateMutex);
+            for (size_t k = 0; k < n; ++k) {
+                auto it = model.requestStates.find(keys[k]);
+                if (it != model.requestStates.end() && it->second.mtpState) {
+                    it->second.mtpState->proposals = sharedBatchProposals[k];
+                }
+            }
+            pendingDFlashRankKeys[rank].clear();
+        }
+        if (rank == 0) {
+            pendingDFlashActive.store(false, std::memory_order_release);
+        }
+        Barrier();
+#else
+        (void)rank;
+#endif
+    }
+
+    void Qwen4ExpModel::ThreadTpState::FlushPendingDFlashFromHost() {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!pendingDFlashActive.load(std::memory_order_acquire)) return;
+        const int prevDev = FastllmCudaGetDevice();
+        if (!ranks.empty() && ranks[0] && ranks[0]->dflash && pendingDFlashDraft) {
+            auto *asyncPtr = static_cast<QwenDFlashRuntime::DraftBatchAsync *>(pendingDFlashDraft.get());
+            if (asyncPtr->active) {
+                sharedBatchProposals = ranks[0]->dflash->FinishDraftBatch(*asyncPtr);
+            }
+            pendingDFlashDraft.reset();
+        }
+        for (size_t r = 0; r < ranks.size() && r < 8; ++r) {
+            if (!ranks[r]) continue;
+            auto &model = *ranks[r];
+            const auto &keys = pendingDFlashRankKeys[r];
+            const size_t n = std::min(keys.size(), sharedBatchProposals.size());
+            std::lock_guard<std::mutex> lock(model.stateMutex);
+            for (size_t k = 0; k < n; ++k) {
+                auto it = model.requestStates.find(keys[k]);
+                if (it != model.requestStates.end() && it->second.mtpState) {
+                    it->second.mtpState->proposals = sharedBatchProposals[k];
+                }
+            }
+            pendingDFlashRankKeys[r].clear();
+        }
+        pendingDFlashActive.store(false, std::memory_order_release);
+        if (prevDev >= 0) FastllmCudaSetDevice(prevDev);
+#endif
+    }
+
     void Qwen4ExpModel::ThreadTpState::ReleaseCache(const Data *key,
                                                     std::unique_ptr<RequestCache> &cache) {
         if (!cache)
             return;
+        FlushPendingDFlashFromHost();
+#ifdef USE_CUDA
+        const int prevDevice = FastllmCudaGetDevice();
+#endif
         for (size_t r = 0; r < ranks.size(); ++r) {
 #ifdef USE_CUDA
-            Qwen4CudaDeviceGuard deviceGuard({devices[r]});
+            if (r < devices.size()) FastllmCudaSetDevice(devices[r]);
 #endif
             const Data *localKey =
                 r == 0 && !cache->ownsRankZero ? key : &cache->ranks[r].front().first;
             ranks[r]->InvalidateServingBatchGraphs(localKey);
             ranks[r]->decodeCudaGraphStates.erase(localKey);
             ranks[r]->requestStates.erase(localKey);
-            cache->ranks[r].clear();
+            if (r < cache->ranks.size()) cache->ranks[r].clear();
         }
+#ifdef USE_CUDA
+        if (prevDevice >= 0) FastllmCudaSetDevice(prevDevice);
+#endif
         cache.reset();
         if (caches.empty()) {
             for (auto &rankModel : ranks) rankModel->peakVerifyBatch.store(0, std::memory_order_relaxed);
@@ -49,7 +148,51 @@ namespace fastllm {
     }
 
     Qwen4ExpModel::ThreadTpState::~ThreadTpState() {
+        FlushPendingDFlashFromHost();
         workers.Stop();
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (splitPlane5 && devices.size() >= 5) {
+            const int prevDev = FastllmCudaGetDevice();
+            FastllmCudaSetDevice(devices[4]);
+            rank4Graphs.clear();
+            if (spPrefill.rank4InBuf) { FastllmCudaFree(spPrefill.rank4InBuf); spPrefill.rank4InBuf = nullptr; }
+            if (spPrefill.rank4OutBuf) { FastllmCudaFree(spPrefill.rank4OutBuf); spPrefill.rank4OutBuf = nullptr; }
+            if (spPrefill.rank4FinalInBuf) { FastllmCudaFree(spPrefill.rank4FinalInBuf); spPrefill.rank4FinalInBuf = nullptr; }
+            if (spPrefill.dmaOutStream) { FastllmCudaStreamDestroy(spPrefill.dmaOutStream); spPrefill.dmaOutStream = nullptr; }
+            for (int s = 0; s < 2; ++s) {
+                if (spPrefill.rank4IdxBuf[s]) { FastllmCudaFree(spPrefill.rank4IdxBuf[s]); spPrefill.rank4IdxBuf[s] = nullptr; }
+                if (spPrefill.rank4ScoreBuf[s]) { FastllmCudaFree(spPrefill.rank4ScoreBuf[s]); spPrefill.rank4ScoreBuf[s] = nullptr; }
+                for (int t = 0; t < 2; ++t) {
+                    if (spPrefill.evOutQuant[s][t]) { FastllmCudaEventDestroy(spPrefill.evOutQuant[s][t]); spPrefill.evOutQuant[s][t] = nullptr; }
+                    if (spPrefill.evInConsumed[s][t]) { FastllmCudaEventDestroy(spPrefill.evInConsumed[s][t]); spPrefill.evInConsumed[s][t] = nullptr; }
+                }
+                for (int r = 0; r < 4; ++r) {
+                    if (spPrefill.rank4InInt8[s][r]) { FastllmCudaFree(spPrefill.rank4InInt8[s][r]); spPrefill.rank4InInt8[s][r] = nullptr; }
+                    if (spPrefill.rank4OutInt8[s][r]) { FastllmCudaFree(spPrefill.rank4OutInt8[s][r]); spPrefill.rank4OutInt8[s][r] = nullptr; }
+                    if (spPrefill.evOut[s][r]) { FastllmCudaEventDestroy(spPrefill.evOut[s][r]); spPrefill.evOut[s][r] = nullptr; }
+                }
+            }
+            for (int r = 0; r < 4; ++r) {
+                FastllmCudaSetDevice(devices[r]);
+                if (spPrefill.quarterInBuf[r]) { FastllmCudaFree(spPrefill.quarterInBuf[r]); spPrefill.quarterInBuf[r] = nullptr; }
+                if (spPrefill.dmaInStream[r]) { FastllmCudaStreamDestroy(spPrefill.dmaInStream[r]); spPrefill.dmaInStream[r] = nullptr; }
+                if (spPrefill.evInQuant[r]) { FastllmCudaEventDestroy(spPrefill.evInQuant[r]); spPrefill.evInQuant[r] = nullptr; }
+                if (spPrefill.evRouteReady[r]) { FastllmCudaEventDestroy(spPrefill.evRouteReady[r]); spPrefill.evRouteReady[r] = nullptr; }
+                for (int s = 0; s < 2; ++s) {
+                    if (spPrefill.quarterOutBuf[s][r]) { FastllmCudaFree(spPrefill.quarterOutBuf[s][r]); spPrefill.quarterOutBuf[s][r] = nullptr; }
+                    if (spPrefill.evIn[s][r]) { FastllmCudaEventDestroy(spPrefill.evIn[s][r]); spPrefill.evIn[s][r] = nullptr; }
+                    if (spPrefill.evRoute[s][r]) { FastllmCudaEventDestroy(spPrefill.evRoute[s][r]); spPrefill.evRoute[s][r] = nullptr; }
+                    if (spPrefill.evOutConsumed[s][r]) { FastllmCudaEventDestroy(spPrefill.evOutConsumed[s][r]); spPrefill.evOutConsumed[s][r] = nullptr; }
+                }
+            }
+            if (spPrefill.evFinalIn) {
+                FastllmCudaSetDevice(devices[0]);
+                FastllmCudaEventDestroy(spPrefill.evFinalIn);
+                spPrefill.evFinalIn = nullptr;
+            }
+            if (prevDev >= 0) FastllmCudaSetDevice(prevDev);
+        }
+#endif
         for (auto &item : caches)
             ReleaseCache(item.first, item.second);
         ReleaseCache(nullptr, idleCache);
@@ -67,9 +210,11 @@ namespace fastllm {
             // apart. Avoid a scheduler round trip while retaining the
             // blocking wait for long prefill and host-expert work.
             lock.unlock();
-            for (int spin = 0; spin < 2048; ++spin) {
+            for (int spin = 0; spin < 16384; ++spin) {
                 if (generation.load(std::memory_order_acquire) != previous)
                     return;
+                if (rankFailed.load(std::memory_order_acquire))
+                    break;
 #if defined(__x86_64__) || defined(__i386__)
                 __builtin_ia32_pause();
 #elif defined(__aarch64__)
@@ -81,7 +226,8 @@ namespace fastllm {
                     return generation.load(std::memory_order_acquire) != previous ||
                            rankFailed.load(std::memory_order_acquire);
                 })) {
-                std::fprintf(stderr, "Qwen4 TP rank rendezvous timed out.\n");
+                std::fprintf(stderr, "Qwen4 TP rank rendezvous timed out (arrived=%d/%zu gen=%u).\n",
+                             arrived, devices.size(), previous);
                 std::abort();
             }
             if (rankFailed.load(std::memory_order_acquire) &&
@@ -94,9 +240,36 @@ namespace fastllm {
 #ifdef USE_CUDA
     static DivisionScheme Qwen4ExpertTpDivision(const Data &source, const Data &down,
                                                 const std::vector<int> &devices, int axis,
-                                                int layer, int expert, bool useEp2) {
+                                                int layer, int expert, bool useEp2,
+                                                bool useRot4of5 = false) {
         const int count = devices.size();
         const int width = axis == 0 ? source.dims[0] / 2 : source.dims[1];
+        if (useRot4of5) {
+            AssertInFastLLM(count == 5 &&
+                                source.dataType == DataType::NVFP4_BLOCK_16_E4M3 &&
+                                down.dataType == DataType::NVFP4_BLOCK_16_E4M3 &&
+                                width > 0 && (width % 4) == 0,
+                            "Qwen4 Split-Plane 5-GPU Rotating-4-of-5 requires NVFP4 experts with width % 4 == 0.");
+            const int skip = (expert + layer) % 5;
+            const int quarter = width / 4;
+            DivisionScheme scheme;
+            int q = 0;
+            for (int r = 0; r < 5; ++r) {
+                if (r == skip) {
+                    scheme[devices[r]] = {{0, 0}};
+                    if (axis == 0)
+                        scheme[devices[r]].push_back({width, width});
+                } else {
+                    const int s = q * quarter;
+                    const int e = s + quarter;
+                    scheme[devices[r]] = {{s, e}};
+                    if (axis == 0)
+                        scheme[devices[r]].push_back({width + s, width + e});
+                    ++q;
+                }
+            }
+            return scheme;
+        }
         if (useEp2) {
             AssertInFastLLM(source.dataType == DataType::NVFP4_BLOCK_16_E4M3 &&
                                 down.dataType == DataType::NVFP4_BLOCK_16_E4M3,
@@ -137,10 +310,47 @@ namespace fastllm {
 #endif
 
 #ifdef USE_CUDA
-    static void Qwen4CopyTpReplica(const Data &source, Data &local, int device) {
+    static bool Qwen4UseFp8DenseTp4() {
+#if !defined(USE_ROCM)
+        const char *env = std::getenv("FASTLLM_QWEN4_FP8_DENSE");
+        if (env && env[0] != '\0') return env[0] != '0';
+        return FastllmCudaRuntimeArch() == 75;
+#else
+        return false;
+#endif
+    }
+
+    static bool Qwen4ShouldQuantizeDenseWeightFp8(const std::string &name) {
+        if (name == "lm_head.weight") return true;
+        if (name.rfind("mtp.", 0) == 0) {
+            static const bool fp8MtpDense = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_FP8_MTP_DENSE");
+                return !(e && e[0] == '0');
+            }();
+            if (!fp8MtpDense) return false;
+            if (name == "mtp.fc_embedding.weight" || name == "mtp.fc_hidden.weight") return true;
+        }
+        return name.find("linear_attn.in_proj_qkv.weight") != std::string::npos ||
+               name.find("linear_attn.in_proj_z.weight") != std::string::npos ||
+               name.find("linear_attn.out_proj.weight") != std::string::npos ||
+               name.find("self_attn.q_proj.weight") != std::string::npos ||
+               name.find("self_attn.k_proj.weight") != std::string::npos ||
+               name.find("self_attn.v_proj.weight") != std::string::npos ||
+               name.find("self_attn.o_proj.weight") != std::string::npos ||
+               name.find("self_attn.indexer.index_qk_proj.weight") != std::string::npos ||
+               name.find(".input_mix_weight_down.weight") != std::string::npos ||
+               name.find(".input_mix_weight_up.weight") != std::string::npos ||
+               name.find(".shared_expert.gateup_proj.weight") != std::string::npos ||
+               name.find(".shared_expert.down_proj.weight") != std::string::npos ||
+               name.find(".ple.key_proj.weight") != std::string::npos ||
+               name.find(".ple.value_proj.weight") != std::string::npos;
+    }
+
+    static void Qwen4CopyTpReplica(const Data &source, Data &local, int device, bool directMem = false) {
         FastllmCudaSetDevice(device);
         local.CopyFrom(source);
         local.isModelWeight = true;
+        local.directMemory = directMem;
         local.weightType = source.weightType;
         local.scales = source.scales;
         local.blockK = source.blockK;
@@ -250,9 +460,11 @@ namespace fastllm {
                         "Qwen4 TP streaming replica has an invalid source: " + source.name);
         // Own each completed replica even if a later allocation fails.
         source.multiDeviceData = true;
+        const bool directMem = (devices.size() == 4 || devices.size() == 5) && source.dataType == DataType::FLOAT16 &&
+            Qwen4UseFp8DenseTp4() && Qwen4ShouldQuantizeDenseWeightFp8(source.name);
         for (int device : devices) {
             auto local = std::make_unique<Data>();
-            Qwen4CopyTpReplica(source, *local, device);
+            Qwen4CopyTpReplica(source, *local, device, directMem);
             source.multiDeviceDatas.emplace(device, local.get());
             local.release();
         }
@@ -283,16 +495,66 @@ namespace fastllm {
 #endif
     }
 
+    static int Qwen4TpShardedHcLayerLimit() {
+        static const int limit = []() {
+            const char *env = std::getenv("FASTLLM_QWEN4_TP_SHARD_HC_LAYERS");
+            if (env && env[0] != '\0') return std::max(0, atoi(env));
+            // Default: shard first 13 decoder layers (26/82 HC modules -> ~1.068M FP8 KV on --mtp 3, safely >1M!)
+            // while keeping layers 13..39 + final + MTP draft HC unsharded (eliminates 68% of HC weight AG & decode HC syncs).
+            return 13;
+        }();
+        return limit;
+    }
+
+    bool Qwen4ExpModel::ShouldShardHcTp4() const {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!threadTpState || threadTpState->AttnWidth() != 4 || threadTpState->hybrid.hostMoe)
+            return false;
+        if (hcCount != 4 || (embed_dim % 4) != 0 || ((embed_dim / 4) % 32) != 0)
+            return false;
+        if (FastllmCudaRuntimeArch() != 75)
+            return false;
+        const char *env = std::getenv("FASTLLM_QWEN4_TP_SHARD_HC");
+        if (env && env[0] == '0') return false;
+        if (Qwen4UseFp8DenseTp4() && !(env && env[0] == '1')) return false;
+        return Qwen4TpShardedHcLayerLimit() > 0;
+#else
+        return false;
+#endif
+    }
+
+    bool Qwen4ExpModel::ShouldShardHcWeightName(const std::string &name) const {
+        if (!ShouldShardHcTp4()) return false;
+        const int limit = Qwen4TpShardedHcLayerLimit();
+        if (limit <= 0) return false;
+        if (limit >= block_cnt + 10) return true;
+        const std::string prefix = languagePrefix + "layers.";
+        if (!Qwen4StartsWith(name, prefix)) return false;
+        const int layer = std::atoi(name.c_str() + prefix.size());
+        return layer >= 0 && layer < limit;
+    }
+
+    bool Qwen4ExpModel::IsHcPrefixSharded(const std::string &prefix) const {
+        if (!tpShardedHc || tpShardedHcLayers <= 0 || threadTpRank < 0 || !threadTpOwner)
+            return false;
+        if (tpShardedHcLayers >= block_cnt + 10) return true;
+        const std::string layerPrefix = languagePrefix + "layers.";
+        if (!Qwen4StartsWith(prefix, layerPrefix)) return false;
+        const int layer = std::atoi(prefix.c_str() + layerPrefix.size());
+        return layer >= 0 && layer < tpShardedHcLayers;
+    }
+
     int Qwen4ExpModel::StreamingThreadTpReplicaLayer(const std::string &name) const {
 #ifdef USE_CUDA
         if (!threadTpState || threadTpRank >= 0 ||
             (!Qwen4StartsWith(name, languagePrefix) && !Qwen4StartsWith(name, "mtp.")))
             return -1;
+        const bool shardHc = ShouldShardHcWeightName(name);
         // These projections are replicated unchanged on every TP rank. Keep
         // norms and lookup tables on the host for PrepareWeights and sharing.
-        if (!Qwen4EndsWith(name, ".input_mix_weight_down.weight") &&
-            !Qwen4EndsWith(name, ".input_mix_weight_up.weight") &&
-            !Qwen4EndsWith(name, ".block_inject_weight.weight") &&
+        if ((shardHc || !Qwen4EndsWith(name, ".input_mix_weight_down.weight")) &&
+            (shardHc || !Qwen4EndsWith(name, ".input_mix_weight_up.weight")) &&
+            (shardHc || !Qwen4EndsWith(name, ".block_inject_weight.weight")) &&
             !Qwen4EndsWith(name, ".mlp.gate.weight") &&
             !Qwen4EndsWith(name, ".ple.key_proj.weight") &&
             !Qwen4EndsWith(name, ".ple.value_proj.weight") && name != "mtp.fc_embedding.weight" &&
@@ -364,13 +626,16 @@ namespace fastllm {
         std::vector<std::string> replicas;
         replicas.swap(threadTpState->loadingReplicas);
         auto &devices = threadTpState->devices;
+        std::vector<int> attnDevices(devices.begin(), devices.begin() + threadTpState->AttnWidth());
         Qwen4CudaDeviceGuard deviceGuard;
         // The loader has joined all readers and finished gate/up merging.
         // Upload one layer before reading the next; the parent owns the shards
         // until PrepareThreadTp transfers them to rank models. Splitting again
         // there reuses these shards without retaining or rereading CPU payloads.
+        const bool isTargetRot5 = (layer >= 0 && layer < block_cnt && threadTpState->splitPlane5);
+        auto &expertDevs = (layer == block_cnt && threadTpState->splitPlane5) ? attnDevices : devices;
         bool handledPackedLayer = false;
-        if (layer >= 0) {
+        if (layer >= 0 && !isTargetRot5) {
             const std::string layerPrefix =
                 layer == block_cnt
                     ? kQwen4MtpExpertPrefix
@@ -381,7 +646,7 @@ namespace fastllm {
                 AssertInFastLLM(packedGateIt != weight.weight.end() &&
                                 packedDownIt != weight.weight.end(),
                                 "Qwen4 TP packed expert layer is missing gate_up_proj or down_proj.");
-                Qwen4StreamPackedTpExperts(packedGateIt->second, packedDownIt->second, devices,
+                Qwen4StreamPackedTpExperts(packedGateIt->second, packedDownIt->second, expertDevs,
                                            layer, block_cnt, num_experts,
                                            layer < block_cnt && threadTpState->routedExpertEp2);
                 handledPackedLayer = true;
@@ -403,17 +668,20 @@ namespace fastllm {
                 // allocations separate from other layers and permanent weights.
                 if (source.dataType == DataType::NVFP4_BLOCK_16_E4M3)
                     source.cudaRepackSource = true;
-                auto scheme = Qwen4ExpertTpDivision(source, down, devices, axis,
+                auto scheme = Qwen4ExpertTpDivision(source, down, expertDevs, axis,
                                                     std::min(layer, block_cnt - 1), expert,
-                                                    layer < block_cnt && threadTpState->routedExpertEp2);
+                                                    layer < block_cnt && threadTpState->routedExpertEp2,
+                                                    isTargetRot5);
                 Data bias;
-                AssertInFastLLM(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true),
+                AssertInFastLLM(SplitMultiCudaWeight(source, bias, expertDevs, scheme, axis, true),
                                 "Qwen4 TP failed to stream " + source.name);
             }
         }
         for (const std::string &name : replicas) {
             Data &source = weight.weight.at(name);
-            Qwen4StreamTpReplica(source, devices);
+            const bool needRank4 = threadTpState->splitPlane5 &&
+                Qwen4EndsWith(name, ".mlp.gate.weight") && !Qwen4StartsWith(name, "mtp.");
+            Qwen4StreamTpReplica(source, needRank4 ? devices : attnDevices);
         }
 #if defined(__GLIBC__)
         malloc_trim(0);
@@ -460,13 +728,21 @@ namespace fastllm {
             return;
         AssertInFastLLM(Qwen4CudaOnlyDeviceMap(deviceMap), "Qwen4 TP requires CUDA dense weights.");
         const int count = devices.size();
-        AssertInFastLLM(num_k_heads % count == 0 && num_v_heads % count == 0 &&
-                            num_attention_heads % count == 0 &&
-                            (num_key_value_heads % count == 0 || count % num_key_value_heads == 0),
+        const char *sp5Env = std::getenv("FASTLLM_QWEN4_SPLIT_PLANE_5");
+        const bool allowSp5 = !(sp5Env && sp5Env[0] == '0');
+        const bool useSplitPlane5 = allowSp5 && count == 5 && !ep2 &&
+            (num_attention_heads % 4) == 0 && (num_attention_heads % 5) != 0 &&
+            (num_k_heads % 4) == 0 && (num_v_heads % 4) == 0 &&
+            (num_key_value_heads % 4 == 0 || 4 % num_key_value_heads == 0);
+        const int attnCount = useSplitPlane5 ? 4 : count;
+        AssertInFastLLM(num_k_heads % attnCount == 0 && num_v_heads % attnCount == 0 &&
+                            num_attention_heads % attnCount == 0 &&
+                            (num_key_value_heads % attnCount == 0 || attnCount % num_key_value_heads == 0),
                         "Qwen4 TP degree must divide query and linear attention heads.");
         AssertInFastLLM(!GetKVCacheInCPU(), "Qwen4 TP requires CUDA KV caches.");
         threadTpState.reset(new ThreadTpState());
         threadTpState->devices = std::move(devices);
+        threadTpState->splitPlane5 = useSplitPlane5;
         threadTpState->hybrid.Init(*this, threadTpState->devices);
         if (ep2 && (threadTpState->hybrid.hostMoe || num_experts % 2))
             throw std::invalid_argument("Qwen4 --ep 2 requires an even number of routed experts, all on GPU");
@@ -487,6 +763,8 @@ namespace fastllm {
         auto &tp = *threadTpState;
         auto &devices = tp.devices;
         const int count = devices.size();
+        const int attnCount = tp.AttnWidth();
+        std::vector<int> attnDevices(devices.begin(), devices.begin() + attnCount);
         constexpr char expertTag[] = ".mlp.experts.";
         const size_t expertPos = name.find(expertTag);
         const bool expertWeight = expertPos != std::string::npos;
@@ -496,17 +774,18 @@ namespace fastllm {
         const int expertLayer = expertWeight ? (mtpExpert ? block_cnt - 1 :
             std::atoi(name.c_str() + name.find("layers.") + 7)) : -1;
         auto equalScheme = [&](int width, int parts = 1) {
-            AssertInFastLLM(width % count == 0, "Qwen4 TP weight dimension is not divisible.");
+            AssertInFastLLM(width % attnCount == 0, "Qwen4 TP weight dimension is not divisible.");
             DivisionScheme result;
-            for (int r = 0; r < count; ++r) {
+            for (int r = 0; r < attnCount; ++r) {
                 for (int part = 0; part < parts; ++part)
-                    result[devices[r]].push_back(
-                        {part * width + width * r / count, part * width + width * (r + 1) / count});
+                    result[attnDevices[r]].push_back(
+                        {part * width + width * r / attnCount, part * width + width * (r + 1) / attnCount});
             }
             return result;
         };
         DivisionScheme scheme;
         int axis = -1;
+        bool useAllDevices = false;
         const bool linear = name.find(".linear_attn.") != std::string::npos;
         const bool full = name.find(".self_attn.") != std::string::npos &&
                           name.find(".indexer.") == std::string::npos;
@@ -544,6 +823,7 @@ namespace fastllm {
             // Row sharding preserves each logit's native GEMV arithmetic,
             // including packed GGUF rows, without replicating the head.
             axis = 0;
+            useAllDevices = true;
             tp.vocabSize = source.dims[0];
             tp.topCandidates.resize(count);
 #ifdef USE_CUDA
@@ -564,10 +844,10 @@ namespace fastllm {
             if (name.find("in_proj_qkv.weight") != std::string::npos ||
                 name.find("conv1d.weight") != std::string::npos) {
                 const int kd = num_k_heads * head_k_dim;
-                for (int r = 0; r < count; ++r) {
-                    scheme[devices[r]] = {{kd * r / count, kd * (r + 1) / count},
-                                         {kd + kd * r / count, kd + kd * (r + 1) / count},
-                                         {2 * kd + vd * r / count, 2 * kd + vd * (r + 1) / count}};
+                for (int r = 0; r < attnCount; ++r) {
+                    scheme[attnDevices[r]] = {{kd * r / attnCount, kd * (r + 1) / attnCount},
+                                              {kd + kd * r / attnCount, kd + kd * (r + 1) / attnCount},
+                                              {2 * kd + vd * r / attnCount, 2 * kd + vd * (r + 1) / attnCount}};
                 }
                 axis = 0;
             } else if (name.find("out_proj.weight") != std::string::npos) {
@@ -589,7 +869,44 @@ namespace fastllm {
                 axis = 0;
             }
         } else if (full) {
-            if (name.find("q_proj.weight") != std::string::npos) {
+            const bool splitTargetQsa = qsaLayerSplitTp4 && name.rfind("mtp.", 0) != 0 &&
+                name.find("layers.") != std::string::npos;
+            if (splitTargetQsa) {
+                const int attnLayer = std::atoi(name.c_str() + name.find("layers.") + 7);
+                const int group = FullAttentionLayerOrdinal(attnLayer) & 1;
+                const int activeDevs[2] = {attnDevices[group * 2], attnDevices[group * 2 + 1]};
+                auto activeScheme = [&](int width) {
+                    AssertInFastLLM(width % 2 == 0, "Qwen4 QSA Layer-Split weight dimension is not even.");
+                    DivisionScheme result;
+                    result[activeDevs[0]].push_back({0, width / 2});
+                    result[activeDevs[1]].push_back({width / 2, width});
+                    return result;
+                };
+                if (name.find("q_proj.weight") != std::string::npos) {
+                    scheme = activeScheme(num_attention_heads * head_dim * 2);
+                    axis = 0;
+                } else if (name.find("o_proj.weight") != std::string::npos) {
+                    scheme = activeScheme(num_attention_heads * head_dim);
+                    axis = 1;
+                } else if (name.find("k_proj.weight") != std::string::npos ||
+                           name.find("v_proj.weight") != std::string::npos) {
+                    scheme = activeScheme(num_key_value_heads * head_dim);
+                    axis = 0;
+                }
+                if (axis >= 0) {
+                    if (source.dims.size() != 2)
+                        source.Reshape({source.dims[0], (int)source.Count(1)});
+                    Data bias;
+                    std::vector<int> activeVec{activeDevs[0], activeDevs[1]};
+                    bool compact = source.dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                        (attnCount == 4 && !tp.hybrid.hostMoe && Qwen4UseFp8DenseTp4() &&
+                         source.dataType == DataType::FLOAT16 && Qwen4ShouldQuantizeDenseWeightFp8(name));
+                    AssertInFastLLM(
+                        SplitMultiCudaWeight(source, bias, activeVec, scheme, axis, true, compact),
+                        "Qwen4 QSA Layer-Split TP failed to split " + name);
+                    return axis;
+                }
+            } else if (name.find("q_proj.weight") != std::string::npos) {
                 scheme = equalScheme(num_attention_heads * head_dim * 2);
                 axis = 0;
             } else if (name.find("o_proj.weight") != std::string::npos) {
@@ -597,11 +914,11 @@ namespace fastllm {
                 axis = 1;
             } else if (name.find("k_proj.weight") != std::string::npos ||
                        name.find("v_proj.weight") != std::string::npos) {
-                for (int r = 0; r < count; ++r) {
-                    int first = r * num_attention_heads / count /
+                for (int r = 0; r < attnCount; ++r) {
+                    int first = r * num_attention_heads / attnCount /
                                 (num_attention_heads / num_key_value_heads);
-                    int heads = std::max(1, num_key_value_heads / count);
-                    scheme[devices[r]] = {{first * head_dim, (first + heads) * head_dim}};
+                    int heads = std::max(1, num_key_value_heads / attnCount);
+                    scheme[attnDevices[r]] = {{first * head_dim, (first + heads) * head_dim}};
                 }
                 axis = 0;
             }
@@ -618,20 +935,40 @@ namespace fastllm {
                                                    std::string("gateup_proj.weight").size()) +
                                     "down_proj.weight";
                 const int expertId = std::atoi(name.c_str() + expertPos + sizeof(expertTag) - 1);
-                scheme = Qwen4ExpertTpDivision(source, weight.weight.at(downName), devices,
+                const bool rot5 = !mtpExpert && tp.splitPlane5;
+                useAllDevices = !mtpExpert;
+                scheme = Qwen4ExpertTpDivision(source, weight.weight.at(downName),
+                                               useAllDevices ? devices : attnDevices,
                                                axis, expertLayer, expertId,
-                                               !mtpExpert && tp.routedExpertEp2);
+                                               !mtpExpert && tp.routedExpertEp2, rot5);
             } else if (axis >= 0) {
                 scheme = axis == 0 ? equalScheme(source.dims[0] / 2, 2)
                                    : equalScheme(source.dims[1]);
+            }
+        } else if (ShouldShardHcWeightName(name) && source.dataType == DataType::FLOAT16 && source.dims.size() == 2) {
+            if (Qwen4EndsWith(name, ".input_mix_weight_down.weight") &&
+                source.dims[1] == hcCount * embed_dim) {
+                scheme = equalScheme(embed_dim, hcCount);
+                axis = 1;
+            } else if (Qwen4EndsWith(name, ".block_inject_weight.weight") &&
+                       source.dims[1] == hcCount * embed_dim) {
+                scheme = equalScheme(embed_dim, hcCount);
+                axis = 1;
+            } else if (Qwen4EndsWith(name, ".input_mix_weight_up.weight") &&
+                       source.dims[0] == hcCount * embed_dim) {
+                scheme = equalScheme(embed_dim, hcCount);
+                axis = 0;
             }
         }
         if (axis >= 0) {
             if (source.dims.size() != 2)
                 source.Reshape({source.dims[0], (int)source.Count(1)});
             Data bias;
+            auto &targetDevs = useAllDevices ? devices : attnDevices;
             // Explicit head ranges must not be rotated by layer balancing.
-            bool direct = source.dataType == DataType::NVFP4_BLOCK_16_E4M3;
+            bool direct = source.dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                (attnCount == 4 && !tp.hybrid.hostMoe && Qwen4UseFp8DenseTp4() &&
+                 source.dataType == DataType::FLOAT16 && Qwen4ShouldQuantizeDenseWeightFp8(name));
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
             // These short-lived source shards will be replaced by contiguous
             // slices. Mixing them into permanent weight slabs would pin both.
@@ -642,7 +979,7 @@ namespace fastllm {
                            Qwen4EndsWith(name, ".k_proj.weight") || Qwen4EndsWith(name, ".v_proj.weight"))));
 #endif
             AssertInFastLLM(
-                SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, direct),
+                SplitMultiCudaWeight(source, bias, targetDevs, scheme, axis, true, direct),
                 "Qwen4 TP failed to split " + name);
         }
         return axis;
@@ -667,6 +1004,7 @@ namespace fastllm {
             return;
         auto &devices = tp.devices;
         const int count = devices.size();
+        const int attnCount = tp.AttnWidth();
         PrepareWeights();
         tp.hybrid.workerCpus = HybridWorkerCpuSets(devices);
         tp.votes.resize(count);
@@ -686,10 +1024,31 @@ namespace fastllm {
         tp.bf16MoeReduce = canReduceBF16 && (useCustomMoeAtype ? moeAtype : dataType) == BFLOAT16;
         // The prefill merge accumulates in FP32 and rounds once for transport.
         tp.bf16PrefillMoeReduce = canReduceBF16 && (!useCustomMoeAtype || moeAtype == BFLOAT16);
+        const char *qsaPairEnv = std::getenv("FASTLLM_QWEN4_QSA_PAIR_SPLIT_KV");
+        const char *qsaSplitEnv = std::getenv("FASTLLM_QWEN4_QSA_LAYER_SPLIT");
+        const bool canPairSplit = attnCount == 4 && num_key_value_heads == 2 &&
+            (num_attention_heads % 4) == 0 && (std::max(1, GetPageLen()) % 8) == 0 &&
+            !tp.hybrid.hostMoe && FastllmCudaRuntimeArch() == 75;
+        const bool explicitLayerSplit = (qsaSplitEnv && qsaSplitEnv[0] == '1');
+        const bool enableQsaPairSplit = canPairSplit &&
+            ((qsaPairEnv && qsaPairEnv[0] != '\0') ? (qsaPairEnv[0] != '0') : !explicitLayerSplit);
+        const bool enableQsaLayerSplit = !enableQsaPairSplit && attnCount == 4 && num_key_value_heads == 2 &&
+            (num_attention_heads % 2) == 0 && !tp.hybrid.hostMoe &&
+            FastllmCudaRuntimeArch() == 75 && !(qsaSplitEnv && qsaSplitEnv[0] == '0');
+        this->qsaPairSplitKvTp4 = enableQsaPairSplit;
+        this->qsaLayerSplitTp4 = enableQsaLayerSplit;
+        const bool enableHcShard = ShouldShardHcTp4();
+        const int hcShardLayers = enableHcShard ? Qwen4TpShardedHcLayerLimit() : 0;
+        this->tpShardedHc = enableHcShard;
+        this->tpShardedHcLayers = hcShardLayers;
         for (int rank = 0; rank < count; ++rank) {
             auto model = std::unique_ptr<Qwen4ExpModel>(new Qwen4ExpModel());
             model->threadTpRank = rank;
             model->threadTpOwner = &tp;
+            model->qsaPairSplitKvTp4 = enableQsaPairSplit;
+            model->qsaLayerSplitTp4 = enableQsaLayerSplit;
+            model->tpShardedHc = enableHcShard;
+            model->tpShardedHcLayers = hcShardLayers;
             model->weight.dicts = weight.dicts;
             model->InitParams();
             // The loader also reads stop IDs from generation/tokenizer config.
@@ -701,11 +1060,19 @@ namespace fastllm {
             model->maxBatch = maxBatch;
             model->max_positions = max_positions;
             model->kvMemConfig = kvMemConfig;
-            const int attnWidth = tp.attentionDp2 ? 1 : count;
+            const int attnWidth = tp.attentionDp2 ? 1 : attnCount;
             model->num_k_heads = num_k_heads / attnWidth;
             model->num_v_heads = num_v_heads / attnWidth;
-            model->num_attention_heads = num_attention_heads / attnWidth;
+            model->num_attention_heads = enableQsaLayerSplit ? (num_attention_heads / 2) : (num_attention_heads / attnWidth);
             model->num_key_value_heads = std::max(1, num_key_value_heads / attnWidth);
+            if (enableQsaLayerSplit) {
+                for (int l = 0; l < model->block_cnt; ++l) {
+                    if (!model->IsLinearAttentionLayer(l) && model->IsActiveFullAttentionLayer(l)) {
+                        model->kvCacheId = l;
+                        break;
+                    }
+                }
+            }
             model->deviceMap = {{"cuda:" + std::to_string(devices[rank]), 1}};
             // Preserve the layer boundaries, but execute every CUDA expert
             // shard on its own rank's device. Host layers retain their policy.
@@ -779,6 +1146,7 @@ namespace fastllm {
             tp.ranks.push_back(std::move(model));
         }
         bool tp2DraftHead = false;
+        int dflashDraftDev = devices[0];
         if (dflash) {
             tp.hasDFlash = true;
             tp.dflashLookahead = dflash->Lookahead();
@@ -787,14 +1155,33 @@ namespace fastllm {
             if (!tp.ranks[0]->dflash) {
                 tp.ranks[0]->dflash = std::move(this->dflash);
             }
+            if (const char *env = std::getenv("FASTLLM_DFLASH_DRAFT_DEVICE"); env && env[0] != '\0') {
+                char *end = nullptr;
+                long parsed = std::strtol(env, &end, 10);
+                if (end != env && parsed >= 0 && parsed < 64) {
+                    dflashDraftDev = int(parsed);
+                }
+            }
             const size_t draftRows = size_t(std::max(1, maxBatch)) * tp.dflashLookahead;
-            tp2DraftHead = devices.size() == 2 && FastllmInitTP2DraftHead(
-                devices[0], devices[1], draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
-            tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0], tp2DraftHead);
-            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d, tp2_head=%d).\n",
-                        devices[0], tp.dflashLookahead, tp2DraftHead ? 1 : 0);
+            if (dflashDraftDev == devices[0]) {
+                if (devices.size() == 2) {
+                    tp2DraftHead = FastllmInitTP2DraftHead(
+                        devices[0], devices[1], draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
+                } else if (devices.size() == 4 || devices.size() == 5) {
+                    tp2DraftHead = FastllmInitTPDraftHead(
+                        devices, draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
+                }
+            }
+            tp.ranks[0]->dflash->BindForTpRank0(*this, dflashDraftDev, tp2DraftHead);
+            FastllmCudaSetDevice(devices[0]);
+            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (draft cuda:%d, lookahead=%d, tp_head=%d).\n",
+                        dflashDraftDev, tp.dflashLookahead, tp2DraftHead ? int(devices.size()) : 0);
             std::fflush(stdout);
         }
+        const bool enableFp8Dense = (attnCount == 4 && !tp.hybrid.hostMoe && Qwen4UseFp8DenseTp4());
+        size_t fp8DenseOrigBytesRank0 = 0, fp8DenseNewBytesRank0 = 0;
+        int fp8DenseCountRank0 = 0;
+        bool boundTpDraftHeads = false;
         std::map<int, int> compactLayerCounts;
         // WeightMap uses an unordered_map. Sorting is essential for the per-layer
         // consolidation below to bound the number of live source allocations.
@@ -843,6 +1230,39 @@ namespace fastllm {
                 }
                 continue;
             }
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (name == languagePrefix + "embed_tokens.weight" &&
+                source.dataType != DataType::DATA_GGUF_FORMAT) {
+                const char *pinEmbEnv = std::getenv("FASTLLM_QWEN4_PINNED_EMBED");
+                const char *peerEnv = std::getenv("FASTLLM_QWEN4_NGRAM_PEER_DEVICE");
+                const bool defaultPinEmb = (attnCount == 4 && FastllmCudaRuntimeArch() == 75) ||
+                    (peerEnv && peerEnv[0] != '\0');
+                const bool wantPinnedEmb = (pinEmbEnv && pinEmbEnv[0] == '1') ||
+                    ((!pinEmbEnv || pinEmbEnv[0] != '0') && defaultPinEmb);
+                if (wantPinnedEmb) {
+                    source.ToDevice(DataDevice::CPU);
+                    void *dEmb = FastllmCudaQwen4PinSharedHostBuffer(source.cpuData, source.GetBytes());
+                    if (dEmb != nullptr) {
+                        const double embMiB = double(source.GetBytes()) / (1024.0 * 1024.0);
+                        for (int r = 0; r < count; ++r) {
+                            Data &local = tp.ranks[r]->weight[name];
+                            local = source;
+                            local.cpuData = nullptr;
+                            local.cudaData = dEmb;
+                            local.dataDevice = DataDevice::CUDA;
+                            local.dataDeviceIds = {devices[r]};
+                            local.isFake = true;
+                            local.isModelWeight = true;
+                            local.lockInCPU = false;
+                        }
+                        std::printf("[Qwen4 TP] Shared pinned GPU-direct embed_tokens.weight (%.2f MiB, 0 MiB TP VRAM) ready!\n",
+                                    embMiB);
+                        std::fflush(stdout);
+                        continue;
+                    }
+                }
+            }
+#endif
             const std::vector<int> originalDims = source.dims;
             int packedExpertLayer = -1;
             bool packedExpertIsGate = false;
@@ -853,7 +1273,9 @@ namespace fastllm {
                 // Both split weights and streamed replicas transfer their
                 // allocations to ranks without a CPU round trip.
                 for (int r = 0; r < count; ++r) {
-                    Data *shard = source.multiDeviceDatas.at(devices[r]);
+                    auto shardIt = source.multiDeviceDatas.find(devices[r]);
+                    if (shardIt == source.multiDeviceDatas.end()) continue;
+                    Data *shard = shardIt->second;
                     Data &local = tp.ranks[r]->weight[name];
                     local = *shard; // Transfer allocation ownership to the rank.
                     shard->isFake = true;
@@ -890,27 +1312,106 @@ namespace fastllm {
                     }
                 }
             } else {
+                int activeGroup = -1;
+                if (enableQsaLayerSplit && name.find(".self_attn.") != std::string::npos &&
+                    name.rfind("mtp.", 0) != 0 && name.find("layers.") != std::string::npos) {
+                    const int attnLayer = std::atoi(name.c_str() + name.find("layers.") + 7);
+                    activeGroup = FullAttentionLayerOrdinal(attnLayer) & 1;
+                }
+                const bool fp8DirectReplica = enableFp8Dense && source.dataType == DataType::FLOAT16 &&
+                    Qwen4ShouldQuantizeDenseWeightFp8(name);
+                const bool needRank4Replica = !tp.splitPlane5 ||
+                    (Qwen4EndsWith(name, ".mlp.gate.weight") && !Qwen4StartsWith(name, "mtp."));
                 source.ToDevice(DataDevice::CPU);
                 for (int r = 0; r < count; ++r) {
-                    Qwen4CopyTpReplica(source, tp.ranks[r]->weight[name], devices[r]);
+                    if (tp.splitPlane5 && r == 4 && !needRank4Replica) continue;
+                    if (activeGroup >= 0 && (r >> 1) != activeGroup) continue;
+                    Qwen4CopyTpReplica(source, tp.ranks[r]->weight[name], devices[r], fp8DirectReplica);
                 }
                 // Rank-local copies own their CUDA storage. Host lookup tables
                 // shared by reference took the early continue above; no rank
                 // needs this replicated weight's parent CPU payload anymore.
                 source.FreeSpace();
             }
-            const bool residentFp8 = !mtpExpert && source.dataType == FP8_E4M3 && dataType == FLOAT16 &&
+            static const bool dflashNativeHead = []() {
+                const char *e = std::getenv("FASTLLM_DFLASH_NATIVE_HEAD");
+                return !(e && e[0] == '0');
+            }();
+            if (!dflashNativeHead && name == "lm_head.weight" && tp.hasDFlash && tp.ranks[0]->dflash && tp2DraftHead && !boundTpDraftHeads) {
+                std::vector<Data*> headShards;
+                headShards.reserve(devices.size());
+                for (size_t r = 0; r < devices.size(); ++r) {
+                    headShards.push_back(&tp.ranks[r]->weight["lm_head.weight"]);
+                }
+                tp.ranks[0]->dflash->BindTp2DraftHeads(devices, headShards);
+                boundTpDraftHeads = tp.ranks[0]->dflash->HasTp2DraftHeads();
+                AssertInFastLLM(boundTpDraftHeads, "Qwen4 TP DFlash2 sharded draft head binding failed.");
+            }
+            if (name == "lm_head.weight" && !tp.hasDFlash && HasMtpWeights() &&
+                Qwen4MtpDraftsPerStep() > 0) {
+                for (int r = 0; r < count; ++r) {
+                    FastllmCudaSetDevice(devices[r]);
+                    tp.ranks[r]->PrepareMtpDraftLmHeadWeight();
+                }
+                FastllmCudaSetDevice(devices.front());
+            }
+            if (enableFp8Dense && Qwen4ShouldQuantizeDenseWeightFp8(name)) {
+                for (int r = 0; r < count; ++r) {
+                    auto it = tp.ranks[r]->weight.weight.find(name);
+                    if (it == tp.ranks[r]->weight.weight.end()) continue;
+                    Data &local = it->second;
+                    if (local.dataDevice != DataDevice::CUDA || local.cudaData == nullptr ||
+                        local.isFake || local.dataType != DataType::FLOAT16 ||
+                        local.dims.size() != 2 || local.dims[0] <= 0 ||
+                        local.dims[1] <= 0 || (local.dims[1] % 128) != 0) {
+                        continue;
+                    }
+                    const size_t origBytes = local.GetBytes();
+                    Data q;
+                    if (FastllmCudaQuantizeLinearWeightFP8E4M3Block128(local, q)) {
+                        q.name = local.name;
+                        q.weightType = local.weightType;
+                        q.isModelWeight = local.isModelWeight;
+                        const size_t newBytes = q.GetBytes();
+                        local.FreeSpace();
+                        local = q;
+                        q.isFake = true;
+                        if (r == 0) {
+                            fp8DenseOrigBytesRank0 += origBytes;
+                            fp8DenseNewBytesRank0 += newBytes;
+                            fp8DenseCountRank0 += 1;
+                        }
+                    }
+                }
+            }
+            if (dflashNativeHead && name == "lm_head.weight" && tp.hasDFlash && tp.ranks[0]->dflash && tp2DraftHead && !boundTpDraftHeads) {
+                std::vector<Data*> headShards;
+                headShards.reserve(devices.size());
+                for (size_t r = 0; r < devices.size(); ++r) {
+                    headShards.push_back(&tp.ranks[r]->weight["lm_head.weight"]);
+                }
+                tp.ranks[0]->dflash->BindTp2DraftHeads(devices, headShards);
+                boundTpDraftHeads = tp.ranks[0]->dflash->HasTp2DraftHeads();
+                AssertInFastLLM(boundTpDraftHeads, "Qwen4 TP DFlash2 native sharded draft head binding failed.");
+            }
+            static const bool enableFp8MarlinMoe = []() {
+                const char *v = std::getenv("FASTLLM_QWEN4_FP8_MARLIN_MOE");
+                return v != nullptr && v[0] == '1';
+            }();
+            const bool residentFp8 = enableFp8MarlinMoe && !mtpExpert && source.dataType == FP8_E4M3 && dataType == FLOAT16 &&
                 !tp.hybrid.hostMoe && !tp.routedExpertEp2;
             if (expertWeight && (source.dataType == NVFP4_BLOCK_16_E4M3 || residentFp8)) {
                 const int layer = mtpExpert ? block_cnt : expertLayer;
                 if (++compactLayerCounts[layer] == num_experts * 2) {
                     // Repack each layer immediately to release small source
                     // allocations before their CUDA page overhead exhausts memory.
-                    for (int r = 0; r < count; ++r) {
+                    const int expertRankLimit = (mtpExpert && tp.splitPlane5) ? attnCount : count;
+                    for (int r = 0; r < expertRankLimit; ++r) {
                         FastllmCudaSetDevice(devices[r]);
                         auto &experts =
                             mtpExpert ? tp.ranks[r]->mtpMoeWeights : tp.ranks[r]->weights[layer];
-                        if (experts[2]->dims[0] == 0)
+                        if (experts[2]->dims[0] == 0 &&
+                            (experts.size() < 6 || !experts[4] || experts[4]->dims[0] == 0))
                             continue;
                         if (residentFp8) {
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
@@ -930,7 +1431,7 @@ namespace fastllm {
         if (tp.hasDFlash && !tp.hybrid.hostMoe && GetFastllmEnv().cudaGraph) {
             // Keep the same FP16 shards for single projections and packed GEMM.
             // The parent's shard descriptors are non-owning aliases of the ranks.
-            for (int r = 0; r < count; ++r) {
+            for (int r = 0; r < attnCount; ++r) {
                 const int device = devices[r];
                 FastllmCudaSetDevice(device);
                 auto pack = [&](const std::string &prefix, std::initializer_list<const char *> names) {
@@ -968,10 +1469,16 @@ namespace fastllm {
             }
             std::printf("[Qwen4 DP2/EP2] DFlash2 on both attention owners, lookahead=%d.\n", tp.dflashLookahead);
         } else if (tp.hasDFlash && tp.ranks[0]->dflash) {
-            tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], devices[0]);
-            if (tp2DraftHead) {
-                tp.ranks[0]->dflash->BindTp2DraftHeads(
-                    devices, {&tp.ranks[0]->weight["lm_head.weight"], &tp.ranks[1]->weight["lm_head.weight"]});
+            tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], dflashDraftDev);
+            if (tp2DraftHead && !boundTpDraftHeads) {
+                std::vector<Data*> headShards;
+                headShards.reserve(devices.size());
+                for (size_t r = 0; r < devices.size(); ++r) {
+                    headShards.push_back(&tp.ranks[r]->weight["lm_head.weight"]);
+                }
+                tp.ranks[0]->dflash->BindTp2DraftHeads(devices, headShards);
+                AssertInFastLLM(tp.ranks[0]->dflash->HasTp2DraftHeads(),
+                                "Qwen4 TP DFlash2 sharded draft head binding failed.");
             }
         }
         for (auto &rank : tp.ranks) {
@@ -983,15 +1490,191 @@ namespace fastllm {
                 rank->threadTpRank = -1; // Rank-local dense layers and request state.
             }
         }
+        if (enableFp8Dense && fp8DenseCountRank0 > 0) {
+            FastllmCudaClearBigBufferAll();
+            for (int d : devices) {
+                FastllmCudaSetDevice(d);
+                FastllmCudaReleaseIdleCachedBuffers(d);
+            }
+        }
+#if !defined(USE_ROCM)
+        if (FastllmCudaRuntimeArch() == 75 && enableFp8Dense && fp8DenseCountRank0 > 0 && attnCount == 4) {
+            const char *dualEnv = std::getenv("FASTLLM_SM75_DUAL_FP16_CACHE");
+            const auto freeSizes = FastllmCudaGetFreeSizes();
+            const long long free0 = (devices[0] >= 0 && devices[0] < (int)freeSizes.size()) ? freeSizes[devices[0]] : 0;
+            const bool wantDualFp16 = (dualEnv && dualEnv[0] != '\0')
+                ? (dualEnv[0] != '0')
+                : (free0 >= (7680LL << 20)); // Auto-enable on NVFP4 (>=7.5 GiB free); skip on tight-VRAM FP8 (~5.5 GiB)
+            if (wantDualFp16) {
+                for (int r = 0; r < count; ++r) {
+                    const int dev = devices[r];
+                    FastllmCudaSetDevice(dev);
+                    auto &wmap = tp.ranks[r]->weight.weight;
+                    if (tp.splitPlane5 && r == 4) {
+                        const char *lmMultiEnv = std::getenv("FASTLLM_SM75_LMHEAD_W8A16_MULTI");
+                        const bool useLmHeadMulti = !(lmMultiEnv && lmMultiEnv[0] == '0');
+                        const bool wantLmHeadDualFp16 = !useLmHeadMulti && (free0 >= (8192LL << 20));
+                        if (wantLmHeadDualFp16) {
+                            auto it = wmap.find("lm_head.weight");
+                            if (it != wmap.end()) {
+                                Data &w = it->second;
+                                if (w.dataDevice == DataDevice::CUDA && w.cudaData && !w.isFake &&
+                                    w.dataType == DataType::FP8_E4M3_BLOCK_128 && w.dims.size() == 2 &&
+                                    w.dims[0] > 0 && w.dims[1] > 0 && (w.dims[1] % 128) == 0) {
+                                    FastllmCudaRegisterDualFp16Weight(dev, w.cudaData, w.dims[0], w.dims[1]);
+                                }
+                            }
+                        }
+                        FastllmCudaFinalizeDualFp16Cache(dev);
+                        continue;
+                    }
+                    auto findW = [&](const std::string &k) -> Data * {
+                        auto it = wmap.find(k);
+                        if (it == wmap.end() || it->second.dataDevice != DataDevice::CUDA ||
+                            !it->second.cudaData || it->second.dims.size() != 2) return nullptr;
+                        return &it->second;
+                    };
+                    auto regRouterShared = [&](const std::string &mlp) {
+                        Data *rt = findW(mlp + "gate.weight");
+                        Data *gu = findW(mlp + "shared_expert.gateup_proj.weight");
+                        Data *gt = findW(mlp + "shared_expert_gate.weight");
+                        if (rt && gu && gt && rt->dataType == DataType::FLOAT16 &&
+                            gu->dataType == DataType::FP8_E4M3_BLOCK_128 && gt->dataType == DataType::FLOAT16 &&
+                            rt->dims[1] == gu->dims[1] && rt->dims[1] == gt->dims[1] && (rt->dims[1] % 128) == 0) {
+                            const int padK = (rt->dims[0] + gu->dims[0] + gt->dims[0] + 7) & ~7;
+                            FastllmCudaRegisterDualFp16Packed4(
+                                dev,
+                                rt->cudaData, false, rt->dims[0],
+                                gu->cudaData, true, gu->dims[0],
+                                gt->cudaData, false, gt->dims[0],
+                                nullptr, false, 0,
+                                rt->dims[1], padK, true);
+                        }
+                    };
+                    auto regGdnPacked = [&](const std::string &lin) {
+                        Data *qkv = findW(lin + "in_proj_qkv.weight");
+                        Data *z = findW(lin + "in_proj_z.weight");
+                        Data *b = findW(lin + "in_proj_b.weight");
+                        Data *a = findW(lin + "in_proj_a.weight");
+                        if (qkv && z && b && a &&
+                            qkv->dataType == DataType::FP8_E4M3_BLOCK_128 && z->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                            b->dataType == DataType::FLOAT16 && a->dataType == DataType::FLOAT16 &&
+                            qkv->dims[1] == z->dims[1] && qkv->dims[1] == b->dims[1] && qkv->dims[1] == a->dims[1] &&
+                            (qkv->dims[1] % 128) == 0) {
+                            const int totK = qkv->dims[0] + z->dims[0] + b->dims[0] + a->dims[0];
+                            FastllmCudaRegisterDualFp16Packed4(
+                                dev,
+                                qkv->cudaData, true, qkv->dims[0],
+                                z->cudaData, true, z->dims[0],
+                                b->cudaData, false, b->dims[0],
+                                a->cudaData, false, a->dims[0],
+                                qkv->dims[1], totK, true);
+                        }
+                    };
+                    auto regQsaPacked = [&](const std::string &attn) {
+                        Data *qw = findW(attn + "q_proj.weight");
+                        Data *kw = findW(attn + "k_proj.weight");
+                        Data *vw = findW(attn + "v_proj.weight");
+                        Data *iw = findW(attn + "indexer.index_qk_proj.weight");
+                        if (qw && kw && vw &&
+                            qw->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                            kw->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                            vw->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                            qw->dims[1] == kw->dims[1] && qw->dims[1] == vw->dims[1] && (qw->dims[1] % 128) == 0) {
+                            if (iw && iw->dataType == DataType::FP8_E4M3_BLOCK_128 && iw->dims[1] == qw->dims[1]) {
+                                const int totK = qw->dims[0] + kw->dims[0] + vw->dims[0] + iw->dims[0];
+                                FastllmCudaRegisterDualFp16Packed4(
+                                    dev,
+                                    qw->cudaData, true, qw->dims[0],
+                                    kw->cudaData, true, kw->dims[0],
+                                    vw->cudaData, true, vw->dims[0],
+                                    iw->cudaData, true, iw->dims[0],
+                                    qw->dims[1], totK, true);
+                            } else {
+                                const int totK = qw->dims[0] + kw->dims[0] + vw->dims[0];
+                                FastllmCudaRegisterDualFp16Packed4(
+                                    dev,
+                                    qw->cudaData, true, qw->dims[0],
+                                    kw->cudaData, true, kw->dims[0],
+                                    vw->cudaData, true, vw->dims[0],
+                                    nullptr, false, 0,
+                                    qw->dims[1], totK, true);
+                            }
+                        }
+                    };
+                    auto regHcDownInject = [&](const std::string &hc) {
+                        Data *dn = findW(hc + "input_mix_weight_down.weight");
+                        Data *inj = findW(hc + "block_inject_weight.weight");
+                        if (dn && inj && dn->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+                            inj->dataType == DataType::FLOAT16 && dn->dims[1] == inj->dims[1] &&
+                            (dn->dims[1] % 128) == 0) {
+                            const int padK = (dn->dims[0] + inj->dims[0] + 7) & ~7;
+                            FastllmCudaRegisterDualFp16Packed4(
+                                dev,
+                                dn->cudaData, true, dn->dims[0],
+                                inj->cudaData, false, inj->dims[0],
+                                nullptr, false, 0,
+                                nullptr, false, 0,
+                                dn->dims[1], padK, true);
+                        }
+                    };
+                    for (int l = 0; l < block_cnt; ++l) {
+                        const std::string lp = languagePrefix + "layers." + std::to_string(l) + ".";
+                        regRouterShared(lp + "mlp.");
+                        regHcDownInject(lp + "attn_hyper_connection.");
+                        regHcDownInject(lp + "mlp_hyper_connection.");
+                        if (IsLinearAttentionLayer(l)) regGdnPacked(lp + "linear_attn.");
+                        else regQsaPacked(lp + "self_attn.");
+                    }
+                    regRouterShared("mtp.layers.0.mlp.");
+                    regHcDownInject("mtp.layers.0.attn_hyper_connection.");
+                    regHcDownInject("mtp.layers.0.mlp_hyper_connection.");
+                    regQsaPacked("mtp.layers.0.self_attn.");
+                    // Register remaining FP8 dense weights (out_proj, o_proj, shared down_proj, HC down/up, PLE, mtp.fc_*).
+                    // Wave 4C-2c: skip lm_head.weight when Sm75W8A16TcSmemBSplit2MultiRowKernel is enabled
+                    // (faster on M=17..64 via 2x lower HBM traffic AND frees 194-243 MiB/GPU for +70K..88K KV tokens!).
+                    const char *lmMultiEnv = std::getenv("FASTLLM_SM75_LMHEAD_W8A16_MULTI");
+                    const bool useLmHeadMulti = !(lmMultiEnv && lmMultiEnv[0] == '0');
+                    const bool wantLmHeadDualFp16 = !useLmHeadMulti && (free0 >= (8192LL << 20));
+                    for (auto &kv : wmap) {
+                        if (kv.first == "lm_head.weight" && !wantLmHeadDualFp16) continue;
+                        Data &w = kv.second;
+                        if (w.dataDevice != DataDevice::CUDA || !w.cudaData || w.isFake ||
+                            w.dataType != DataType::FP8_E4M3_BLOCK_128 || w.dims.size() != 2 ||
+                            w.dims[0] <= 0 || w.dims[1] <= 0 || (w.dims[1] % 128) != 0) {
+                            continue;
+                        }
+                        FastllmCudaRegisterDualFp16Weight(dev, w.cudaData, w.dims[0], w.dims[1]);
+                    }
+                    FastllmCudaFinalizeDualFp16Cache(dev);
+                }
+                int nSingle = 0, nPacked = 0;
+                const size_t bytes0 = FastllmCudaDualFp16CacheBytes(devices[0], &nSingle, &nPacked);
+                const auto freeAfter = FastllmCudaGetFreeSizes();
+                const long long free0After = (devices[0] >= 0 && devices[0] < (int)freeAfter.size()) ? freeAfter[devices[0]] : 0;
+                std::printf("[Qwen4 TP] Dual-Format Persistent FP16 Cache: %d singles, %d packed, %.1f MiB/GPU (free: %.2f -> %.2f GiB).\n",
+                            nSingle, nPacked, bytes0 / (1024.0 * 1024.0),
+                            free0 / (1024.0 * 1024.0 * 1024.0),
+                            free0After / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+#endif
         FastllmCudaSetDevice(devices.front());
 #if defined(__GLIBC__)
         // Return released TP source allocations before prefill warmup peaks.
         malloc_trim(0);
 #endif
         const auto &rank = *tp.ranks.front();
-        std::printf("[Qwen4 %s] %d ranks ready (linear heads %d/%d, Q/KV heads %d/%d per rank).\n",
-                    tp.attentionDp2 ? "DP2/EP2" : "TP", count, rank.num_k_heads, rank.num_v_heads,
-                    rank.num_attention_heads, rank.num_key_value_heads);
+        std::printf("[Qwen4 %s] %d ranks ready%s (linear heads %d/%d, Q/KV heads %d/%d per rank, qsaLayerSplit=%d, qsaPairSplitKv=%d, hcShard=%d, fp8Dense=%d [%d tensors: %.1f->%.1f MiB, saved %.1f MiB/GPU]).\n",
+                    tp.attentionDp2 ? "DP2/EP2" : (tp.splitPlane5 ? "SplitPlane5" : "TP"), count,
+                    tp.splitPlane5 ? " [4-Attn + 5-Rot4of5-MoE + 5-way lm_head]" : "",
+                    rank.num_k_heads, rank.num_v_heads,
+                    rank.num_attention_heads, rank.num_key_value_heads, enableQsaLayerSplit ? 1 : 0,
+                    enableQsaPairSplit ? 1 : 0, enableHcShard ? 1 : 0,
+                    enableFp8Dense ? 1 : 0, fp8DenseCountRank0,
+                    fp8DenseOrigBytesRank0 / (1024.0 * 1024.0),
+                    fp8DenseNewBytesRank0 / (1024.0 * 1024.0),
+                    (fp8DenseOrigBytesRank0 - fp8DenseNewBytesRank0) / (1024.0 * 1024.0));
         std::fflush(stdout);
 #endif
     }
@@ -1000,13 +1683,17 @@ namespace fastllm {
 
     int Qwen4ExpModel::ThreadTpWorldSize() const {
         return (threadTpRank >= 0 && threadTpOwner != nullptr)
-            ? (int)threadTpOwner->devices.size() : 0;
+            ? threadTpOwner->AttnWidth() : 0;
+    }
+
+    bool Qwen4ExpModel::IsSplitPlane5Rank4() const {
+        return threadTpRank == 4 && threadTpOwner != nullptr && threadTpOwner->splitPlane5;
     }
 
     bool Qwen4ExpModel::ThreadTpExchangeQsaSlices(Data &selected, const std::vector<int> &rowStarts,
                                                   const std::vector<int> &rowCounts) {
 #ifdef USE_CUDA
-        if (threadTpRank < 0 || !threadTpOwner) return false;
+        if (threadTpRank < 0 || !threadTpOwner || threadTpOwner->splitPlane5) return false;
         const int tpSize = (int)threadTpOwner->devices.size();
         if (tpSize < 2 || (int)rowStarts.size() != tpSize || (int)rowCounts.size() != tpSize ||
             selected.dataDevice != DataDevice::CUDA || selected.cudaData == nullptr ||
@@ -1130,6 +1817,17 @@ namespace fastllm {
     void Qwen4ExpModel::ThreadTpBroadcastFromRank(Data &data, int rootRank) {
 #ifdef USE_CUDA
         if (threadTpRank < 0 || !threadTpOwner) return;
+#ifndef USE_ROCM
+        if (threadTpOwner->splitPlane5) {
+            auto attnBar = [](void *p) { static_cast<ThreadTpState *>(p)->AttnBarrier(); };
+            AssertInFastLLM(FastllmCudaQwen4Tp4P2PBroadcastFromRank(
+                threadTpRank, rootRank, threadTpOwner->devices.data(),
+                data.cudaData, data.cudaData, data.GetBytes(),
+                attnBar, threadTpOwner),
+                "Qwen4 SplitPlane5 P2P broadcast from rank failed.");
+            return;
+        }
+#endif
         const int device = threadTpOwner->devices[threadTpRank];
         const int rootDevice = threadTpOwner->devices[rootRank];
         FastllmNcclBroadcast(data.cudaData, (int)data.Count(0), data.dataType, rootDevice, device);
@@ -1162,8 +1860,32 @@ namespace fastllm {
                                        device)) {
             return;
         }
-        if ((qwen4IndependentDecode || qwen4MtpDecodeEquivalentTarget) &&
-            !threadTpOwner->hybrid.hostMoe &&
+        const bool isSp5 = threadTpOwner->splitPlane5;
+        if (allowDeferPrefillAllReduce && !threadTpOwner->hybrid.hostMoe &&
+            threadTpOwner->AttnWidth() == 4 &&
+            (FastllmCudaGraphIsCapturingFast() || (isSp5 && inTargetBatchForward)) &&
+            data.dataType == DataType::FLOAT16 && data.Count(0) >= 2048 &&
+            data.Count(0) <= 131072 && (data.Count(0) % 2048) == 0 &&
+            !Qwen4TensorDumpDirectory() && FastllmCudaCustomPush16BReady4(device)) {
+            deferredPrefillAllReduceData = &data;
+            return;
+        }
+        if (isSp5 && deferredPrefillAllReduceIsMoe && !threadTpOwner->hybrid.hostMoe &&
+            data.dataType == DataType::FLOAT16 && data.Count(0) >= 2048 &&
+            data.Count(0) <= 131072 && (data.Count(0) % 2048) == 0) {
+            deferredPrefillAllReduceIsMoe = false;
+            const int rows = int(data.Count(0) / 2048);
+            if (FastllmCudaCustomPush16BMoeReduce5to4(data.cudaData, rows, device)) {
+                return;
+            }
+        }
+        deferredPrefillAllReduceIsMoe = false;
+        if (isSp5 && !threadTpOwner->hybrid.hostMoe &&
+            data.dataType == DataType::FLOAT16 && data.Count(0) <= 131072 &&
+            FastllmCudaCustomPushAllReduceAttn4(data.cudaData, data.cudaData, int(data.Count(0)), int(data.dataType), device)) {
+            return;
+        }
+        if (!threadTpOwner->hybrid.hostMoe && !isSp5 &&
             (threadTpOwner->devices.size() == 2 || threadTpOwner->devices.size() == 4) &&
             FastllmCudaGraphIsCapturingFast()) {
             // All ranks capture the same segment concurrently. Bind this
@@ -1179,6 +1901,37 @@ namespace fastllm {
             return;
         }
 #ifndef USE_ROCM
+        if (allowDeferPrefillAllReduce && !threadTpOwner->hybrid.hostMoe &&
+            threadTpOwner->AttnWidth() == 4 && !FastllmCudaGraphIsCapturingFast() &&
+            data.dataType == DataType::FLOAT16 && data.Count(0) >= 2097152 &&
+            (data.Count(0) % 2048) == 0 && !Qwen4TensorDumpDirectory()) {
+            static const bool enableOverlap = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_AR_HC_OVERLAP");
+                return !(e && e[0] == '0');
+            }();
+            static const bool int8Ar = []() {
+                const char *e = std::getenv("FASTLLM_QWEN4_INT8_AR");
+                return !(e && e[0] == '0');
+            }();
+            if (enableOverlap && int8Ar) {
+                deferredPrefillAllReduceData = &data;
+                return;
+            }
+        }
+        if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->AttnWidth() == 4 &&
+            !FastllmCudaGraphIsCapturingFast() &&
+            data.dataType == DataType::FLOAT16 && data.Count(0) <= 131072 &&
+            FastllmCudaCustomPushAllReduceAttn4(data.cudaData, data.cudaData, int(data.Count(0)), int(data.dataType), device)) {
+            return;
+        }
+        if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->AttnWidth() == 4 &&
+            !FastllmCudaGraphIsCapturingFast() &&
+            FastllmCudaQwen4Tp4P2PAllReduce(
+                threadTpRank, threadTpOwner->devices.data(), data.cudaData,
+                int(data.Count(0)), int(data.dataType),
+                [](void *p) { static_cast<ThreadTpState *>(p)->AttnBarrier(); }, threadTpOwner)) {
+            return;
+        }
         if (!threadTpOwner->hybrid.hostMoe && qwen4::TryLargePeerReduction(
                 data.cudaData, data.cudaData, data.Count(0), data.dataType, device)) return;
         if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->devices.size() == 2 &&
@@ -1190,6 +1943,13 @@ namespace fastllm {
         // them during capture. Repeating those waits here adds another rank
         // wakeup without extending the protected submission interval.
         // Other capture modes and unsupported eager peer paths use NCCL.
+        if (isSp5) {
+            std::fprintf(stderr, "[SP5-ERR] ThreadTpAllReduce fell through to 5-rank NCCL on rank=%d dtype=%d count=%llu cap=%d!\n",
+                         threadTpRank, int(data.dataType), (unsigned long long)data.Count(0),
+                         int(FastllmCudaGraphIsCapturingFast()));
+            std::fflush(stderr);
+            AssertInFastLLM(false, "Qwen4 SplitPlane5 ThreadTpAllReduce must never call 5-rank NCCL.");
+        }
         FastllmNcclAllReduceNoCustom(data.cudaData, data.cudaData, data.Count(0), data.dataType,
                                      device);
 #endif
@@ -1199,6 +1959,12 @@ namespace fastllm {
         if (threadTpRank < 0)
             return value;
         return threadTpOwner->AllTrue(threadTpRank, value);
+    }
+
+    bool Qwen4ExpModel::ThreadTpAttnAllTrue(bool value) {
+        if (threadTpRank < 0)
+            return value;
+        return threadTpOwner->AttnAllTrue(threadTpRank, value);
     }
 
     bool Qwen4ExpModel::ThreadTpState::AllTrue(int rank, bool value) {
@@ -1286,6 +2052,30 @@ namespace fastllm {
                         "Qwen4 TP sampling needs contiguous vocabulary shards.");
         const int rows = int(logits.Count(0) / width);
         shardLogits[rank] = &logits;
+#if !defined(USE_ROCM)
+        if ((devices.size() == 4 || devices.size() == 5) && rows > 0 && (vocabSize & 3) == 0 && (range.first & 3) == 0 && (width & 3) == 0) {
+            if (rank == 0) {
+                auto dims = logits.dims;
+                dims.back() = vocabSize;
+                AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(gatheredLogits, DataType::FLOAT32,
+                                                                 dims, devices[0]),
+                                "Qwen4 TP could not allocate full sampling logits.");
+            }
+            Barrier();
+            if (gatheredLogits.cudaData &&
+                FastllmCudaQwen4TpNGatherLogitsP2P(
+                    rank, int(devices.size()), devices.data(), logits.cudaData, gatheredLogits.cudaData,
+                    rows, vocabSize, range.first, width,
+                    [](void *p) { static_cast<ThreadTpState *>(p)->Barrier(); }, this)) {
+                if (rank == 0 && consume) {
+                    Qwen4CudaDeviceGuard deviceGuard({devices.front()});
+                    consume();
+                }
+                Barrier();
+                return;
+            }
+        }
+#endif
         if (rank != 0) FastllmCudaSyncCurrentThreadStream();
         Barrier();
         if (rank == 0) {
@@ -1441,12 +2231,18 @@ namespace fastllm {
                 if (syncStreams) FastllmCudaSyncCurrentThreadStream();
             } catch (const std::exception &e) {
                 std::fprintf(stderr, "[Qwen4 TP rank %d error]: %s\n", r, e.what());
-                rankFailed.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(barrierMutex);
+                    rankFailed.store(true, std::memory_order_release);
+                }
                 barrierCv.notify_all();
                 throw;
             } catch (...) {
                 std::fprintf(stderr, "[Qwen4 TP rank %d error]: unknown exception\n", r);
-                rankFailed.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(barrierMutex);
+                    rankFailed.store(true, std::memory_order_release);
+                }
                 barrierCv.notify_all();
                 throw;
             }
@@ -1461,6 +2257,11 @@ namespace fastllm {
             arrived = 0;
             generation.fetch_add(1, std::memory_order_release);
             rankFailed.store(false, std::memory_order_release);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (AttnWidth() == 4) {
+                FastllmCudaQwen4Tp4P2PResetSlots();
+            }
+#endif
         }
         for (const auto &error : errors) if (error) std::rethrow_exception(error);
     }
@@ -1470,7 +2271,7 @@ namespace fastllm {
         int batch, const Data &inputIds, const Data &attentionMask, const Data &positionIds,
         std::vector<std::pair<Data, Data>> &pastKeyValues, const GenerationConfig &generationConfig,
         const LastTokensManager &lastTokens, std::vector<std::vector<float> *> *logits,
-        const Data *precomputedEmbedding) {
+        const Data *precomputedEmbedding, const Qwen4VisualPatch *visualPatch) {
 #ifdef USE_CUDA
         ThreadTpState &tp = *threadTpState;
         if (tp.attentionDp2) {
@@ -1480,11 +2281,13 @@ namespace fastllm {
                 {inputIds.dims.at(1)}, {&pastKeyValues}, {generationConfig}, lastTokens, logits);
         }
         const Data *key = &pastKeyValues[0].first;
-        bool hasMultimodalInput = precomputedEmbedding != nullptr;
+        const bool hasVisualPatch = (visualPatch != nullptr && !visualPatch->tokenOffsets.empty());
+        bool hasMultimodalInput = (precomputedEmbedding != nullptr || hasVisualPatch);
         std::vector<ResponseContext::PrefixImage> prefixImages;
         int mediaEnd = 0;
         int kvMemTokens = 0;
         std::string prefixSessionKey;
+        float mropePositionDelta = 0.0f;
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             const auto found = requestStates.find(key);
@@ -1492,14 +2295,15 @@ namespace fastllm {
                 const auto &state = found->second;
                 prefixSessionKey = state.prefixSessionKey;
                 kvMemTokens = state.kvMemTokens;
+                hasMultimodalInput |= state.hasMultimodalInput;
                 if (hasMultimodalInput) {
                     prefixImages = state.prefixImages;
                     mediaEnd = state.mediaEnd;
+                    mropePositionDelta = state.mropePositionDelta;
                 }
-                hasMultimodalInput |= state.hasMultimodalInput;
             }
         }
-        if (!precomputedEmbedding && batch == 1 &&
+        if (!precomputedEmbedding && !hasVisualPatch && batch == 1 &&
             inputIds.dims == std::vector<int>({1, 1}) && !pastKeyValues.front().first.dims.empty()) {
             const auto output = tp.ReadMtpOutput(key, true);
             if (output.pendingToken >= 0) return {output.pendingToken};
@@ -1512,7 +2316,105 @@ namespace fastllm {
             if (TryForwardDecodeBatch(inputIds, attentionMask, positionIds, pastKeyValues, *state,
                                       generationConfig, lastTokens, logits, token)) return {token};
         }
+        // Keep unsharded / final TP4 prefill chunks <= 2048 tokens so targetMultiHidden
+        // and non-multiple-of-8 chunks never exceed the prefill reservation after bs=1..4
+        // CUDA graphs are cached, while routing the aligned prefix through SP4-TwoHalf.
+        // When SSD persistent prefix cache is active, also align the penultimate text
+        // boundary to an exact multiple of pageLen so every prompt persists cleanly.
+        const bool persistSplitEligible = false;
+        if (!autoWarmupRunning.load() && precomputedEmbedding == nullptr &&
+            batch == 1 && (tp.AttnWidth() == 4 || persistSplitEligible) && attentionMask.dims.empty() &&
+            inputIds.dataDevice == DataDevice::CPU && inputIds.dataType == DataType::FLOAT32 &&
+            inputIds.cpuData != nullptr && inputIds.dims.size() == 2 && inputIds.dims[0] == 1 &&
+            (inputIds.dims[1] > 2048 || (persistSplitEligible && inputIds.dims[1] > 1)) &&
+            positionIds.dataDevice == DataDevice::CPU && positionIds.dataType == DataType::FLOAT32 &&
+            positionIds.cpuData != nullptr && positionIds.dims.size() == 2 &&
+            positionIds.dims[1] == inputIds.dims[1]) {
+            const int seqLen = inputIds.dims[1];
+            int pastLen = 0;
+            {
+                std::lock_guard<std::mutex> guard(tp.forwardMutex);
+        tp.FlushPendingDFlashFromHost();
+                auto it = tp.caches.find(key);
+                if (it != tp.caches.end() && it->second && !it->second->ranks.empty()) {
+                    const auto &r0Cache = it->second->ownsRankZero ? it->second->ranks[0] : pastKeyValues;
+                    if (this->kvCacheId >= 0 && this->kvCacheId < int(r0Cache.size()) &&
+                        r0Cache[this->kvCacheId].first.dims.size() >= 2) {
+                        pastLen = r0Cache[this->kvCacheId].first.dims[1];
+                    }
+                } else if (this->kvCacheId >= 0 && this->kvCacheId < int(pastKeyValues.size()) &&
+                           pastKeyValues[this->kvCacheId].first.dims.size() >= 2) {
+                    pastLen = pastKeyValues[this->kvCacheId].first.dims[1];
+                }
+            }
+            const bool isFinalChunk = (generationConfig.input_token_length <= 0) ||
+                                      (pastLen + seqLen >= generationConfig.input_token_length);
+            int headLen = 0;
+            if (persistSplitEligible && isFinalChunk) {
+                const int pageLen = std::max(1, GetPageLen());
+                const int alignedTotal = ((pastLen + seqLen - 1) / pageLen) * pageLen;
+                if (alignedTotal > pastLen && alignedTotal < pastLen + seqLen) {
+                    headLen = alignedTotal - pastLen;
+                }
+            } else if (tp.AttnWidth() == 4 && seqLen > 2048 && (isFinalChunk || (seqLen % 8) != 0)) {
+                const int candidate = ((seqLen - 1) / 256) * 256;
+                if (candidate >= 2048 && candidate < seqLen) {
+                    headLen = candidate;
+                }
+            }
+            if (headLen > 0 && headLen < seqLen) {
+                    auto slice2d = [](const Data &src, int s, int e, Data &dst) {
+                        const int rows = src.dims[0], cols = src.dims[1], w = e - s;
+                        dst.FreeSpace();
+                        dst.dataType = DataType::FLOAT32;
+                        dst.UpdateUnitSize();
+                        dst.Resize({rows, w});
+                        dst.Allocate();
+                        const float *in = reinterpret_cast<const float *>(src.cpuData);
+                        float *out = reinterpret_cast<float *>(dst.cpuData);
+                        for (int r = 0; r < rows; ++r) {
+                            std::memcpy(out + size_t(r) * w, in + size_t(r) * cols + s, size_t(w) * sizeof(float));
+                        }
+                    };
+                    Data headIds, headPos, tailIds, tailPos;
+                    slice2d(inputIds, 0, headLen, headIds);
+                    slice2d(positionIds, 0, headLen, headPos);
+                    slice2d(inputIds, headLen, seqLen, tailIds);
+                    slice2d(positionIds, headLen, seqLen, tailPos);
+                    GenerationConfig headConfig = generationConfig;
+                    headConfig.top_k = 1;
+                    headConfig.temperature = 1.0f;
+                    headConfig.output_logits = false;
+                    if (headConfig.input_token_length <= pastLen + headLen) {
+                        headConfig.input_token_length = pastLen + seqLen;
+                    }
+                    Qwen4VisualPatch headPatch, tailPatch;
+                    if (hasVisualPatch) {
+                        const int hdim = visualPatch->hiddenSize;
+                        headPatch.hiddenSize = hdim;
+                        tailPatch.hiddenSize = hdim;
+                        for (size_t vi = 0; vi < visualPatch->tokenOffsets.size(); ++vi) {
+                            const int off = visualPatch->tokenOffsets[vi];
+                            const float *srcRow = visualPatch->visualFp32.data() + vi * size_t(hdim);
+                            if (off < headLen) {
+                                headPatch.tokenOffsets.push_back(off);
+                                headPatch.visualFp32.insert(headPatch.visualFp32.end(), srcRow, srcRow + hdim);
+                            } else {
+                                tailPatch.tokenOffsets.push_back(off - headLen);
+                                tailPatch.visualFp32.insert(tailPatch.visualFp32.end(), srcRow, srcRow + hdim);
+                            }
+                        }
+                    }
+                    ForwardThreadTp(1, headIds, attentionMask, headPos, pastKeyValues,
+                                    headConfig, lastTokens, nullptr, nullptr,
+                                    headPatch.tokenOffsets.empty() ? nullptr : &headPatch);
+                    return ForwardThreadTp(1, tailIds, attentionMask, tailPos, pastKeyValues,
+                                           generationConfig, lastTokens, logits, nullptr,
+                                           tailPatch.tokenOffsets.empty() ? nullptr : &tailPatch);
+            }
+        }
         std::lock_guard<std::mutex> guard(tp.forwardMutex);
+        tp.FlushPendingDFlashFromHost();
         // Prefix lookup also takes this mutex: publish the rank vector only
         // after its weights and workers are fully initialized.
         PrepareThreadTp();
@@ -1528,7 +2430,7 @@ namespace fastllm {
                 !GetKVCacheInCPU() && !saveHistoryChat && !PrefixCacheEnabled() &&
                 !hasMultimodalInput && generationConfig.IsSimpleGreedy() &&
                 generationConfig.input_token_length >= indexerBudget &&
-                std::all_of(tp.ranks.begin(), tp.ranks.end(),
+                std::all_of(tp.ranks.begin(), tp.ranks.begin() + tp.AttnWidth(),
                     [](const auto &rank) { return rank->servingCache != nullptr; });
             const bool reusable = !(kvMemConfig.enabled && maxBatch > 1) &&
                 ((Qwen4MtpDraftsPerStep() == 0 && !tp.hasDFlash) || reuseMtpGraphs) &&
@@ -1545,7 +2447,7 @@ namespace fastllm {
                 // must not pin a long-context KV allocation through its own
                 // prefill, cancellation or admission of a concurrent request.
                 for (int layer = 0; layer < block_cnt; ++layer) {
-                    if (!IsLinearAttentionLayer(layer) &&
+                    if (!IsLinearAttentionLayer(layer) && tp.ranks[0]->IsActiveFullAttentionLayer(layer) &&
                         Qwen4AxisCapacity(tp.idleCache->ranks[0][layer].first, 1) >
                             2LL * Qwen4RoundUpCacheCapacity(generationConfig.input_token_length,
                                                             128)) {
@@ -1567,6 +2469,8 @@ namespace fastllm {
                 }
             }
         }
+        const bool allowMmMtp = Qwen4MmMtpEnabled() &&
+            (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash) && !kvMemConfig.enabled && !GetKVCacheInCPU();
         auto &caches = entry->ranks;
         std::vector<int> hostInputTokens;
         if (batch == 1 && inputIds.dims.size() == 2 && inputIds.dims[0] == 1 &&
@@ -1645,32 +2549,78 @@ namespace fastllm {
                 if (entry->reuseMtpGraphs) {
                     model.requestStates[&cache.front().first].reusableGraphRequest = true;
                 }
+                if (r == 0) {
+                    // M13-A: Transfer pending outer HintPrefillTokens + async SSD ticket into rank 0 state!
+                    std::vector<int> hintToks;
+                    int hintChunk = 0;
+                    size_t hintCursor = 0;
+                    DiskEmbeddingRowReader::Ticket hintTicket;
+                    {
+                        std::lock_guard<std::mutex> outerGuard(this->stateMutex);
+                        auto itHint = this->requestStates.find(key);
+                        if (itHint != this->requestStates.end() && !itHint->second.prefillHintTokens.empty()) {
+                            hintToks = std::move(itHint->second.prefillHintTokens);
+                            hintChunk = itHint->second.prefillHintChunkSize;
+                            hintCursor = itHint->second.prefillHintCursor;
+                            hintTicket = std::move(itHint->second.nextChunkPlePrefetch);
+                        }
+                    }
+                    if (!hintToks.empty()) {
+                        std::lock_guard<std::mutex> rGuard(model.stateMutex);
+                        auto &rState = model.requestStates[&cache.front().first];
+                        rState.prefillHintTokens = std::move(hintToks);
+                        rState.prefillHintChunkSize = hintChunk;
+                        rState.prefillHintCursor = hintCursor;
+                        rState.nextChunkPlePrefetch = std::move(hintTicket);
+                    }
+                }
                 if (hasMultimodalInput) {
                     auto &state = model.requestStates[&cache.front().first];
                     state.hasMultimodalInput = true;
-                    if (precomputedEmbedding) {
-                        state.prefixImages = prefixImages;
-                        state.mediaEnd = mediaEnd;
+                    if (!allowMmMtp) {
+                        state.mtpDisabled = true;
+                        state.mtpState.reset();
+                    } else if (precomputedEmbedding || hasVisualPatch) {
+                        state.mtpDisabled = false;
+                    }
+                    if (precomputedEmbedding || hasVisualPatch || mediaEnd > 0 || mropePositionDelta != 0.0f) {
+                        if (!prefixImages.empty()) state.prefixImages = prefixImages;
+                        if (mediaEnd > 0) state.mediaEnd = mediaEnd;
+                        if (mropePositionDelta != 0.0f) state.mropePositionDelta = mropePositionDelta;
                     }
                 }
                 // Every rank runs the same proposal/acceptance state machine.
                 // Global vocabulary sampling keeps rollback and collectives aligned.
+                const bool useMtpPath = (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash) &&
+                    (!hasMultimodalInput || allowMmMtp);
+                struct MmTlsGuard {
+                    ~MmTlsGuard() {
+                        g_qwen4MmPrecomputedEmbed = nullptr;
+                        g_qwen4MmVisualPatch = nullptr;
+                    }
+                } mmTlsGuard;
+                if (useMtpPath) {
+                    g_qwen4MmPrecomputedEmbed = precomputedEmbedding ? &embedding : nullptr;
+                }
+                g_qwen4MmVisualPatch = hasVisualPatch ? visualPatch : nullptr;
                 auto tokens =
-                    (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash)
+                    useMtpPath
                         ? model.ForwardPrepared(batch, ids, mask, positions, cache, generationConfig,
                             lastTokens, r == 0 ? logits : nullptr, precomputedEmbedding ? &embedding : nullptr)
                         : model.ForwardTarget(batch, ids, mask, positions, cache, generationConfig,
                                               lastTokens, r == 0 ? logits : nullptr, nullptr,
-                                              nullptr, nullptr, nullptr, !hasMultimodalInput || precomputedEmbedding,
+                                              nullptr, nullptr, nullptr, !hasMultimodalInput || precomputedEmbedding || hasVisualPatch || inputIds.dims[1] > 1,
                                               !hasMultimodalInput, false, hostInputTokens.empty() ? nullptr : &hostInputTokens,
                                               false, precomputedEmbedding ? &embedding : nullptr);
+                g_qwen4MmPrecomputedEmbed = nullptr;
+                g_qwen4MmVisualPatch = nullptr;
                 if (r == 0)
                     result = std::move(tokens);
             });
-            if (std::any_of(tp.ranks.begin(), tp.ranks.end(),
+            if (std::any_of(tp.ranks.begin(), tp.ranks.begin() + tp.AttnWidth(),
                 [](const auto &rank) { return bool(rank->stagedTpPrompt.snapshot); })) {
                 std::vector<Qwen4ExpModel *> models;
-                for (auto &rank : tp.ranks) models.push_back(rank.get());
+                for (int ri = 0; ri < tp.AttnWidth(); ++ri) models.push_back(tp.ranks[ri].get());
                 PublishTpPrompt(models);
             }
         } catch (...) {
@@ -1683,6 +2633,7 @@ namespace fastllm {
             // in the TP slot until graphs are destroyed or the slot is reused.
             for (int layer = 0; layer < block_cnt; ++layer) {
                 const bool linear = IsLinearAttentionLayer(layer);
+                if (!linear && !tp.ranks[0]->IsActiveFullAttentionLayer(layer)) continue;
                 Qwen4BorrowCudaTensor(caches[0][layer].first, pastKeyValues[layer].first, linear,
                                       false);
                 Qwen4BorrowCudaTensor(caches[0][layer].second, pastKeyValues[layer].second, linear,
@@ -1690,12 +2641,22 @@ namespace fastllm {
             }
         }
         entry->startupReserved = true;
-        for (size_t rank = 0; rank < tp.ranks.size(); ++rank) {
+        for (size_t rank = 0; rank < size_t(tp.AttnWidth()); ++rank) {
             const Data *localKey =
                 rank == 0 && !entry->ownsRankZero ? key : &caches[rank].front().first;
             const auto state = tp.ranks[rank]->requestStates.find(localKey);
             if (state == tp.ranks[rank]->requestStates.end() || !state->second.servingCache) {
                 entry->startupReserved = false;
+            }
+        }
+        if (hasMultimodalInput) {
+            const Data *rank0Key = !entry->ownsRankZero ? key : &caches[0].front().first;
+            auto it0 = tp.ranks[0]->requestStates.find(rank0Key);
+            if (it0 != tp.ranks[0]->requestStates.end()) {
+                if (it0->second.scalarMediaDecode) {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    requestStates[key].scalarMediaDecode = true;
+                }
             }
         }
         return result;
@@ -1709,6 +2670,7 @@ namespace fastllm {
             return;
         ThreadTpState &tp = *threadTpState;
         std::lock_guard<std::mutex> guard(tp.forwardMutex);
+        tp.FlushPendingDFlashFromHost();
         if (tp.attentionDp2) {
             auto owner = tp.dpOwners.find(key);
             if (owner != tp.dpOwners.end()) {

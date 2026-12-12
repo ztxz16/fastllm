@@ -14,7 +14,14 @@ std::vector <long long> FastllmCudaGetFreeSizes();
 std::vector <long long> FastllmCudaGetTotalSizes();
 
 bool FastllmTryTP2HostAllReduce(void *data, void *dest, int count, int dataType, int deviceId);
+bool FastllmInitTPDraftHead(const std::vector<int> &devices,
+                            size_t maxRows = 0, int hiddenSize = 0, int topK = 0);
+bool FastllmTPDraftHeadSend(const void *hiddenFp16, size_t bytes);
+bool FastllmTPDraftHeadRecv(void *packedDstAllPeers, size_t bytesPerPeer);
+bool FastllmTPDraftHeadPeerWaitLoad(int peerIdx, void *hiddenDst, size_t bytes);
+bool FastllmTPDraftHeadPeerPublish(int peerIdx, const void *packedSrc, size_t bytes);
 bool FastllmInitTP2DraftHead(int dev0, int dev1, size_t maxRows, int hiddenSize, int topK);
+bool FastllmInitTP2DraftHead(int dev0, int dev1);
 bool FastllmTP2DraftHeadSend(const void *hiddenFp16, size_t bytes);
 bool FastllmTP2DraftHeadRecv(void *packedDst, size_t bytes);
 bool FastllmTP2DraftHeadPeerWaitLoad(void *hiddenDst, size_t bytes);
@@ -31,6 +38,19 @@ extern "C" {
 using DivisionScheme = std::map <int, std::vector <std::pair <int, int> > >;
 
 bool FastllmInitNccl(const std::vector<int>& devices);
+// Independent NCCL group used by PP stages. The legacy functions above keep
+// their process-global communicator for existing models; Qwen4 PP binds every
+// stage to one of these opaque contexts so creating Stage 1 cannot replace
+// Stage 0's communicator.
+struct FastllmNcclGroup;
+FastllmNcclGroup *FastllmCreateNcclGroup(const std::vector<int> &devices);
+void FastllmDestroyNcclGroup(FastllmNcclGroup *group);
+bool FastllmNcclGroupAllReduce(FastllmNcclGroup *group, void *data, void *dest,
+                               int count, int dataType, int deviceId);
+bool FastllmNcclGroupBroadcast(FastllmNcclGroup *group, void *data, void *recv,
+                               int count, int dataType, int root, int deviceId);
+bool FastllmNcclGroupAllGather(FastllmNcclGroup *group, const void *data, void *dest,
+                               int count, int dataType, int deviceId);
 // Monotonically identifies the currently initialized global NCCL communicator
 // group. Custom collective state must match this generation before it can run.
 uint64_t FastllmGetNcclGeneration();
@@ -199,6 +219,7 @@ bool FastllmInitNcclGraphPeer(int srcDevice, int dstDevice);
 bool FastllmNcclGraphPeerCopy(int dstDevice, void *dst,
                               int srcDevice, const void *src, size_t bytes);
 void FastllmNcclBroadcast(void* data, int count, int dataType, int root, int deviceId);
+bool FastllmCudaCustomP2PBroadcast4(void *data, int count, int dataType, int rootDevice, int deviceId);
 void FastllmNcclBroadcastFrom(void* send, void* recv, int count, int dataType, int root, int deviceId);
 // Stop waiting ranks after a thread-TP forward fails. The group is unusable afterwards.
 void FastllmNcclAbort(const char *reason);

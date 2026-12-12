@@ -388,6 +388,21 @@ static KernelFn PickFp4SwigluKernel(int stages) {
 
 static bool SelectTile(int sizeM, int sizeN, int sizeK, int deviceArch, int groupBlocks,
                        int &threadK, int &threadN) {
+    // On Turing (SM75), (64, 256) substantially outperforms (128, 128) across M=16..64
+    // for all K>=2048 projections (and M=16..48 for small-K projections).
+    if (deviceArch == 75 && groupBlocks == 8 && sizeM > 8 && sizeM <= 64 &&
+        sizeN >= 3072 && sizeN % 256 == 0 && sizeK >= 1024 && sizeK % 64 == 0 &&
+        (sizeK >= 2048 || sizeM <= 48)) {
+        static const bool allowSm75Wide64 = []() {
+            const char *e = std::getenv("FASTLLM_SM75_MARLIN_WIDE64");
+            return !(e && e[0] == '0');
+        }();
+        if (allowSm75Wide64) {
+            threadK = 64;
+            threadN = 256;
+            return true;
+        }
+    }
     // Deep K tiles amortize the reduction for medium-width Turing projections.
     if (deviceArch == 75 && groupBlocks == 8 && sizeM > 8 && sizeM <= 64 && sizeN >= 4096 &&
         sizeN < 8192 && sizeK >= 2048 && sizeN % 128 == 0 && sizeK % 128 == 0) {
@@ -486,7 +501,7 @@ static bool TuneSm75Nvfp4DecodeLaunch(
         int device, int arch, int sizeM, int sizeN, int sizeK,
         int sms, bool swiglu, KernelFn &kernel, int &threads,
         int &blocks, int &shared) {
-    if (arch != 75 || sms != 68 ||
+    if (arch != 75 || (sms != 68 && sms != 56) ||
         !Sm75Nvfp4DecodeTuneShape(sizeM, sizeN, sizeK, swiglu)) return false;
 
     int tunedThreads = threads;
@@ -535,28 +550,33 @@ static bool TuneSm75Nvfp4SmallMLaunch(
         int device, int arch, int sizeM, int sizeN, int sizeK,
         int sms, int maxShared, KernelFn &kernel, int &threads,
         int &blocks, int &shared) {
-    if (arch != 75 || sms != 68 || sizeM < 1 || sizeM > 32 ||
+    if (arch != 75 || (sms != 68 && sms != 56) || sizeM < 1 || sizeM > 64 ||
         sizeK % 128 != 0 || sizeN % 64 != 0) {
         return false;
     }
     int wantK = 0, wantN = 0, wantBlocks = 0, wantShared = maxShared;
     if (sizeN == 512 && sizeK == 2048) {
         wantK = 128; wantN = 64; wantBlocks = 32;
-        wantShared = (sizeM <= 16) ? maxShared : 32 * 1024;
-    } else if (sizeN == 124160 && sizeK == 2048) {
+        wantShared = (sizeM <= 16 || sizeM > 32) ? maxShared : 32 * 1024;
+    } else if (sizeN >= 32768 && (sizeN % 64) == 0 && sizeK == 2048) {
         if (sizeM <= 16) {
-            wantK = 128; wantN = 128; wantBlocks = 128; wantShared = 32 * 1024;
+            wantK = 128; wantN = 128; wantBlocks = std::min(128, 2 * sms); wantShared = 32 * 1024;
+        } else if (sizeM <= 32) {
+            wantK = 128; wantN = 64; wantBlocks = std::min(136, 2 * sms); wantShared = 32 * 1024;
         } else {
-            wantK = 128; wantN = 64; wantBlocks = 136; wantShared = 32 * 1024;
+            wantK = 128; wantN = 64; wantBlocks = sms; wantShared = maxShared;
         }
     } else if ((sizeN == 2048 && (sizeK == 2048 || sizeK == 6144 || sizeK == 10240)) ||
                ((sizeN == 2560 || sizeN == 12288) && sizeK == 2048)) {
         wantK = 128; wantN = 64;
-        if (sizeN == 2048 && sizeK == 2048 && sizeM <= 8) {
-            wantBlocks = 64; wantShared = maxShared;
+        if (sizeM > 32) {
+            wantBlocks = sms;
+            wantShared = maxShared;
+        } else if (sizeN == 2048 && sizeK == 2048 && sizeM <= 8) {
+            wantBlocks = std::min(64, sms); wantShared = maxShared;
         } else {
-            wantBlocks = (sizeM > 16 && (sizeN == 2048 || sizeN == 2560) && sizeK != 6144)
-                ? 136 : 128;
+            wantBlocks = std::min((sizeM > 16 && (sizeN == 2048 || sizeN == 2560) && sizeK != 6144)
+                ? 136 : 128, 2 * sms);
             wantShared = 32 * 1024;
         }
     } else {
@@ -619,6 +639,7 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
 
     const int tile64 = blockIdx.x;
     const int skIdx = (SPLIT_K > 1) ? blockIdx.y : 0;
+    const int mBase = blockIdx.z * BM;
     const int nBase = tile64 * BN;
 
     const int tid = threadIdx.x;
@@ -642,7 +663,7 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
     const half *xRowPtr[NT];
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
-        int r = nt * 8 + groupID;
+        int r = mBase + nt * 8 + groupID;
         xRowPtr[nt] = X + (size_t)(r < M ? r : 0) * K;
     }
 
@@ -717,7 +738,7 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
             int col0 = nBase + s * 16 + groupID, col1 = col0 + 8;
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
-                int r0 = nt * 8 + tidInGroup * 2, r1 = r0 + 1;
+                int r0 = mBase + nt * 8 + tidInGroup * 2, r1 = r0 + 1;
                 if (r0 < M) {
                     C[(size_t)r0 * N + col0] = __float2half_rn(d0[s][nt] * gs);
                     C[(size_t)r0 * N + col1] = __float2half_rn(d2[s][nt] * gs);
@@ -744,11 +765,12 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
             __syncthreads();
             constexpr int ELEMS = 16 * BM;
             for (int idx = tid; idx < ELEMS; idx += THREADS) {
-                int tok = idx >> 4, nLoc = idx & 15;
+                int localTok = idx >> 4, nLoc = idx & 15;
+                int tok = mBase + localTok;
                 if (tok < M) {
                     float sum = 0.0f;
 #pragma unroll
-                    for (int k = 0; k < K_WARPS; ++k) sum += red[k][nLoc][tok];
+                    for (int k = 0; k < K_WARPS; ++k) sum += red[k][nLoc][localTok];
                     size_t off = (size_t)tok * N + nBase + s * 16 + nLoc;
                     if constexpr (SPLIT_K == 1) {
                         C[off] = __float2half_rn(sum * gs);
@@ -782,7 +804,8 @@ static bool LaunchSm75Nvfp4(const half *input, const uint32_t *weight,
     if constexpr (Splits > 1) {
         if (!workspace.Allocate((size_t)Splits * count)) return false;
     }
-    Sm75Nvfp4MarlinDirectSw4Kernel<Tiles, Warps, Splits><<<dim3(columns / 64, Splits), Warps * 32, 0, cudaStreamPerThread>>>(
+    const int mBlocks = (rows + Tiles * 8 - 1) / (Tiles * 8);
+    Sm75Nvfp4MarlinDirectSw4Kernel<Tiles, Warps, Splits><<<dim3(columns / 64, Splits, mBlocks), Warps * 32, 0, cudaStreamPerThread>>>(
         input, weight, scales, globalScale, output, workspace.Get(), rows, columns, inner);
     if constexpr (Splits > 1) {
         if (cudaGetLastError() != cudaSuccess) return false;
@@ -797,7 +820,11 @@ static bool TrySm75Nvfp4DirectGemm(
         const void *a, const uint32_t *b_q_weight, const void *b_scales,
         const float *global_scale, void *c,
         int size_m, int size_n, int size_k) {
-    if (arch != 75 || sms != 68 || size_m < 1 || size_m > 32 ||
+    static const int directMaxM = []() {
+        const char *e = std::getenv("FASTLLM_SM75_NVFP4_DIRECT_MAX_M");
+        return (e && e[0]) ? std::clamp(std::atoi(e), 0, 64) : 64;
+    }();
+    if (arch != 75 || (sms != 68 && sms != 56) || size_m < 1 || size_m > directMaxM ||
         (size_n % 64) != 0 || (size_k % 64) != 0 ||
         (uintptr_t(a) & 15) != 0 || (uintptr_t(b_q_weight) & 15) != 0 ||
         (uintptr_t(b_scales) & 7) != 0) {
@@ -808,16 +835,18 @@ static bool TrySm75Nvfp4DirectGemm(
     if (size_n == 512 && size_k == 2048) {
         kw = 4; sk = 8;
     } else if ((size_n == 2048 || size_n == 2560) && size_k == 2048) {
-        if (size_m > 24) return false;
-        kw = 4; sk = 4;
+        if (directMaxM <= 32 && size_m > 24) return false;
+        kw = 4; sk = (size_m <= 32) ? 4 : 4;
+    } else if (size_n == 5120 && size_k == 2048 && directMaxM > 32) {
+        kw = 4; sk = 1;
     } else if (size_n == 2048 && size_k == 6144) {
         kw = 4; sk = (size_m <= 8) ? 8 : 4;
     } else if (size_n == 2048 && size_k == 10240) {
-        if (size_m > 24) return false;
+        if (directMaxM <= 32 && size_m > 24) return false;
         kw = 4; sk = (size_m <= 16) ? 8 : 4;
     } else if (size_n == 12288 && size_k == 2048) {
         kw = 4; sk = 1;
-    } else if (size_n == 124160 && size_k == 2048) {
+    } else if (size_n >= 32768 && (size_n % 64) == 0 && size_k == 2048) {
         sk = 1;
         if (size_m <= 8) kw = 2;
         else if (size_m <= 16) kw = 1;
@@ -844,6 +873,8 @@ static bool TrySm75Nvfp4DirectGemm(
     if (size_m <= 8)       return launch(std::integral_constant<int, 1>{});
     if (size_m <= 16)      return launch(std::integral_constant<int, 2>{});
     if (size_m <= 24)      return launch(std::integral_constant<int, 3>{});
+    if (size_m <= 32)      return launch(std::integral_constant<int, 4>{});
+    if (size_m <= 48)      return launch(std::integral_constant<int, 3>{});
     return launch(std::integral_constant<int, 4>{});
 }
 
@@ -977,7 +1008,7 @@ extern "C" bool FastllmCudaMarlinNVFP4DecodeTuneEnabled(
         int arch = 0, sms = 0;
         bool supported = DeviceOk(&arch) && arch == 75 &&
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
-            sms == 68;
+            (sms == 68 || sms == 56);
         it = devices.emplace(device, supported).first;
     }
     return it->second;
@@ -1249,7 +1280,7 @@ extern "C" bool FastllmCudaMarlinHalfNVFP4Gemm(
     if (sms <= 0 || maxShared <= 0) return false;
 
     const int arch = DeviceArch();
-    if (arch == 75 && size_m <= 32 &&
+    if (arch == 75 && size_m <= 64 &&
         TrySm75Nvfp4DirectGemm(arch, sms, a, b_q_weight, b_scales,
                                global_scale, c, size_m, size_n, size_k)) {
         return true;
@@ -1298,7 +1329,7 @@ extern "C" bool FastllmCudaMarlinHalfNVFP4Gemm(
                 device, arch, chunkM, size_n, size_k, sms, false,
                 kernel, threads, blocks, launchShared);
         }
-        if (!tunedSm75 && arch == 75 && size_m <= 32) {
+        if (!tunedSm75 && arch == 75 && size_m <= 64) {
             TuneSm75Nvfp4SmallMLaunch(
                 device, arch, chunkM, size_n, size_k, sms, maxShared,
                 kernel, threads, blocks, launchShared);

@@ -199,6 +199,70 @@ __global__ void FinishDraftKernel(const Partial *partials, float *lse, int *outp
         if (row == 0) ++*counter;
     }
 }
+struct FastllmMtpSampleShardCtrl {
+    float *rank0SavedRow;
+    float *rank0LseOut;
+    int32_t *rank0TokOut;
+    float temperature;
+    int32_t _pad;
+};
+__global__ void DraftShardKernel(
+        const float * __restrict__ logits,
+        const FastllmMtpSampleShardCtrl * __restrict__ ctrl,
+        Partial * __restrict__ partials,
+        int shardVocab, int vocabOffset, int blocks,
+        unsigned long long seed, const unsigned long long * __restrict__ counter) {
+    const int tile = blockIdx.x, tid = threadIdx.x;
+    float *savedRow = ctrl->rank0SavedRow + vocabOffset;
+    const float t = ctrl->temperature;
+    curandStatePhilox4_32_10_t rng;
+    curand_init(seed, (unsigned long long)tile * Threads + tid, *counter * 4, &rng);
+    const uint4 noise = curand4(&rng);
+    const unsigned int randoms[4] = {noise.x, noise.y, noise.z, noise.w};
+    Partial local{-INFINITY, 0.0f, -INFINITY, 0x7fffffff};
+    float values[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int id = tile * Tile + tid + i * Threads;
+        const float x = (id < shardVocab) ? (logits[id] / t) : -INFINITY;
+        values[i] = x;
+        if (id < shardVocab) savedRow[id] = x;
+        local.max = fmaxf(local.max, x);
+        const float score = x + Gumbel(randoms[i]);
+        const int globalId = vocabOffset + id;
+        if (id < shardVocab && Better(score, globalId, local.best, local.token)) {
+            local.best = score;
+            local.token = globalId;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (isfinite(local.max)) local.sum += expf(values[i] - local.max);
+    }
+    __shared__ Partial shared[Threads];
+    const Partial reduced = Reduce(local, shared);
+    if (tid == 0) partials[tile] = reduced;
+}
+__global__ void FinishDraftShardKernel(
+        const Partial * __restrict__ partials,
+        Partial * __restrict__ outPartial,
+        int blocks, unsigned long long * __restrict__ counter) {
+    const int tid = threadIdx.x;
+    Partial v{-INFINITY, 0.0f, -INFINITY, 0x7fffffff};
+    for (int b = tid; b < blocks; b += Threads) {
+        const Partial p = partials[b];
+        const float m = fmaxf(v.max, p.max);
+        v.sum = isfinite(m) ? (v.sum * expf(v.max - m) + p.sum * expf(p.max - m)) : 0.0f;
+        v.max = m;
+        if (Better(p.best, p.token, v.best, v.token)) { v.best = p.best; v.token = p.token; }
+    }
+    __shared__ Partial shared[Threads];
+    const Partial reduced = Reduce(v, shared);
+    if (tid == 0) {
+        *outPartial = reduced;
+        ++*counter;
+    }
+}
 // Small host token batches travel in the launch packet. CUDA copies kernel
 // arguments before returning; no asynchronous reference to caller storage.
 struct HostDraftIds { int values[64]{}; };
@@ -626,6 +690,26 @@ bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *saved, float *l
         temperatures[0], vocab, blocks, ws.seed, ws.counter);
     FinishDraftKernel<false><<<batch, Threads, 0, cudaStreamPerThread>>>(
         ws.partials, lse, output, floatOutput, blocks, ws.counter, nullptr, peakProbability);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool FastllmCudaMtpReserveDraftCounter() {
+    return GetWorkspace().Prepare(0, 0);
+}
+
+bool FastllmCudaMtpSampleDraftShard(const float *logits, const void *ctrlDevice,
+        void *scratchPartials, void *outPartial16B, int shardVocab, int vocabOffset) {
+    if (!logits || !ctrlDevice || !scratchPartials || !outPartial16B || shardVocab <= 0 || vocabOffset < 0)
+        return false;
+    auto &ws = GetWorkspace();
+    if (!ws.counter && !ws.Prepare(0, 0)) return false;
+    const int blocks = (shardVocab + Tile - 1) / Tile;
+    auto *partials = static_cast<Partial *>(scratchPartials);
+    DraftShardKernel<<<blocks, Threads, 0, cudaStreamPerThread>>>(
+        logits, static_cast<const FastllmMtpSampleShardCtrl *>(ctrlDevice),
+        partials, shardVocab, vocabOffset, blocks, ws.seed, ws.counter);
+    FinishDraftShardKernel<<<1, Threads, 0, cudaStreamPerThread>>>(
+        partials, static_cast<Partial *>(outPartial16B), blocks, ws.counter);
     return cudaGetLastError() == cudaSuccess;
 }
 
