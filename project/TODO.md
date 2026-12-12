@@ -363,6 +363,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-32](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-waves) | 同批命中的专家数超过 GPU 槽数时分轮计算 | 设计已确认，待实现 | 待验证 | 未验收 | 两槽服务三个专家，核对各轮路由覆盖和逐请求合并输出 |
 | [LOAD-33](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-hit) | 磁盘分页的 CPU 缓存命中 | 设计已确认，待实现 | 待验证 | 未验收 | 核对从 CPU 换入目标专家，目标步骤对该专家的磁盘补读为零 |
 | [LOAD-34](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-replace) | 磁盘分页双未命中时按 LRU 复用 CPU 满槽 | 设计已确认，待实现 | 待验证 | 未验收 | 核对磁盘到 CPU 再到 GPU 的权重内容、CPU 淘汰对象及下一步 GPU 命中 |
+| [LOAD-35](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#batch-weight-reuse) | 普通 copy 与分组预取在同一批内共用稠密层 GPU 权重副本 | 设计已确认，待实现 | 待验证 | 未验收 | 单卡 Eager 分别核对 Decode 合批与逐请求、Prefill 单块与分块时的实际复制字节数及逐请求输出 |
 
 ### 通用 KV 与实例路由
 

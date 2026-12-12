@@ -27,6 +27,7 @@
 | [LOAD-32](#paged-waves) | 无磁盘层，命中专家数超过 GPU 槽数 | 分轮执行并合并每个请求的输出 |
 | [LOAD-33](#paged-host-hit) | 有磁盘层，CPU 命中免读盘 | 只从 CPU 将缺失专家换入 GPU |
 | [LOAD-34](#paged-host-replace) | 有磁盘层，GPU、CPU 双未命中 | 从磁盘按需补读，CPU 缓存满时按 LRU 原址替换 |
+| [LOAD-35](#batch-weight-reuse) | 普通 copy 与分组预取在批内共用 GPU 权重副本 | 单卡 Eager，同一 Decode 批次或同一 Prefill 块中的 token 共用一份稠密层权重 |
 
 <a id="load-01"></a>
 
@@ -158,6 +159,21 @@
 开启总开关后，`--cpu-offload-gb G` 可搭配 `--offload-backend copy`，并可用 `--cpu-offload-params` 筛选权重。进入当前模块时，先将该模块所需的已卸载权重从 CPU 复制到 GPU。GPU 在复制完成后使用显存副本计算，CPU 原件保留供后续调用。
 
 显存充足时，设置 `--enable-cpu-weight-offload --cpu-offload-gb 20 --offload-backend copy`，令第 7 层的权重 A 被选中卸载。记录该层调用、A 的复制和算子实际读取的位置，确认复制在进入该层时发起，算子从显存读取与 CPU 原件一致的 A，再逐请求比较全显存 Eager 基线。20 GiB 是常驻预算，每次复制量由当前模块实际需要的已卸载权重决定。
+
+<a id="batch-weight-reuse"></a>
+
+### LOAD-35｜同一批 token 共用一份 GPU 权重副本
+
+普通 `copy` 在进入模块时复制权重，分组预取在该层计算前提前复制。两种方式都应让同一批次中使用该稠密层的所有 token 共用这份副本，直到本批最后一次读取完成。
+
+**单卡 Eager 对照。** 两种模式分别从正式入口运行，选定同一个 1 GiB 的 CPU 常驻权重 W。构造每次独立前向都需要重新搬入 W 的条件，例如分组预取用步长 1，让另一层的同布局权重复用同一槽。各组分别按推理用例的共同判据逐请求对照全显存 Eager 输出。
+
+| 场景 | 实际执行方式 | 供这些前向使用的 W 从 CPU 复制到 GPU 的总量 |
+| --- | --- | --- |
+| Decode，同一组 8 个请求，每个请求执行一步 | 合成 1 个批次 / 分开执行 8 次 | 1 GiB / 8 GiB |
+| Prefill，同一段 1024 个输入 token | 1 个块 / 4 个各含 256 个 token 的块 | 1 GiB / 4 GiB |
+
+记录实际层调用、请求或块的归属、W 的复制字节数及 GPU 副本的读取。预取按消费 W 的前向归账，包含提前为本批发起的复制，为下一批准备的复制归入下一批。默认批量前向有逐请求调用模型的路径，因此还须核对 8 个请求实际共用一份 W。若调度日志显示 `batch=8`，实际却逐请求各搬一份，则合批用例失败。[basellm.cpp:1238](../../src/models/basellm.cpp#L1238) · [basellm.cpp:1249](../../src/models/basellm.cpp#L1249)
 
 ### 普通卸载在显存不足时的行为
 
