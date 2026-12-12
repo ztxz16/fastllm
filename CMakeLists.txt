@@ -42,6 +42,22 @@ option(BUILD_LINGBOT_WORLD "build native LingBot-World 2.0" OFF)
 option(BUILD_MINIMAX_H3 "build native MiniMax-H3" OFF)
 option(BUILD_DUO "build native Duo streaming realization backend" OFF)
 option(FASTLLM_MERGE_MEDIA "Link all media inference backends into the Linux CUDA wheel core" OFF)
+# ---- Persistent SSD prefix cache dependencies (enabled on Linux/Unix when OpenSSL + SQLite3 exist) ----
+find_package(OpenSSL QUIET)
+find_package(SQLite3 QUIET HINTS "$ENV{CONDA_PREFIX}")
+if (NOT SQLite3_FOUND)
+    find_path(SQLite3_INCLUDE_DIR sqlite3.h HINTS "$ENV{CONDA_PREFIX}/include")
+    find_library(SQLite3_LIBRARY sqlite3 HINTS "$ENV{CONDA_PREFIX}/lib")
+    find_package(SQLite3 QUIET)
+endif()
+if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+    message(STATUS "SSD prefix cache: OpenSSL + SQLite3 found -> disk_prefix_cache enabled")
+    add_compile_definitions(FASTLLM_DISK_PREFIX_CACHE)
+    list(APPEND FASTLLM_LINKED_LIBS OpenSSL::Crypto SQLite::SQLite3)
+else()
+    message(STATUS "SSD prefix cache: OpenSSL/SQLite3 unavailable or unsupported OS -> disk_prefix_cache disabled")
+endif()
+
 if(FASTLLM_MERGE_MEDIA)
     if(NOT (MAKE_WHL_X86 AND USE_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         message(FATAL_ERROR "FASTLLM_MERGE_MEDIA requires a Linux x86 CUDA wheel build")
@@ -296,6 +312,18 @@ set(FASTLLM_CXX_SOURCES src/exl3.cpp src/fastllm.cpp src/pd.cpp src/models/naive
         ${CPU_DEVICE_FILES}
         ${BLOCK_FILES}
         ${GRAPH_MODEL_FILES})
+
+if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_cache.cpp)
+    # SSD prefix cache V5 is the default store; FASTLLM_PREFIX_V5=0 selects V4.
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_v5.cpp)
+    # Storage configuration and capability negotiation.
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_storage_config.cpp)
+    # V4 record/object-table/manifest node encoding.
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_format_v4.cpp)
+    # Non-blocking write coordinator with bounded budget and lifecycle control.
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_write_coordinator.cpp)
+endif()
 
 include_directories(include)
 include_directories(include/utils)
@@ -1425,7 +1453,7 @@ add_library(fastllm OBJECT
             )
 # Compile the core once for executables and the Python shared library.
 set_target_properties(fastllm PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_link_libraries(fastllm PUBLIC ${FASTLLM_LINKED_LIBS})
+target_link_libraries(fastllm PUBLIC ${FASTLLM_LINKED_LIBS} ${CMAKE_DL_LIBS})
 if (TARGET fastllm_naive_indexer_sm100)
     target_link_libraries(fastllm INTERFACE ${FASTLLM_NAIVE_INDEXER_OBJECTS})
 endif()

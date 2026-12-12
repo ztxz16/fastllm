@@ -3,6 +3,11 @@
 //
 
 #include "model.h"
+#include "utils/prefix_cache_logging.h"
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+#include "utils/disk_prefix_cache.h"
+#include "utils/disk_prefix_storage_config.h"
+#endif
 #include "models/mimo_tool_grammar.h"
 #include "models/naive_n05_flash.h"
 #include "models/clover.h"
@@ -1190,6 +1195,101 @@ extern "C" {
     DLL_EXPORT void abort_response_llm_model(int modelId, int handleId) {
         auto model = models.GetModel(modelId);
         model->AbortResponse(handleId);
+    }
+
+    DLL_EXPORT int set_persistent_prefix_manifest(const char *manifest) {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        try {
+            if (manifest == nullptr) {
+                fastllm::DiskPrefixCache::SetStartupManifest("");
+                return 1;
+            }
+            const size_t bytes = strnlen(manifest, fastllm::DiskPrefixCache::MaxMetadataBytes + 1);
+            if (bytes > fastllm::DiskPrefixCache::MaxMetadataBytes) return 0;
+            std::string error, value(manifest, bytes);
+            auto parsed = json11::Json::parse(value, error);
+            if (!error.empty() || !parsed.is_object()) return 0;
+            fastllm::DiskPrefixCache::SetStartupManifest(value);
+            return 1;
+        } catch (...) { return 0; }
+#else
+        return manifest == nullptr ? 1 : 0;
+#endif
+    }
+
+    DLL_EXPORT int get_persistent_prefix_cache_version() {
+#if defined(FASTLLM_DISK_PREFIX_CACHE) && defined(USE_CUDA)
+        return 4;
+#else
+        return 0;
+#endif
+    }
+
+    // Persistent prefix cache version negotiation contract.
+    // Retained symbol for ABI compatibility; this v4-only build reports 4.
+    static thread_local std::string persistentPrefixStorageConfigError;
+
+    DLL_EXPORT uint32_t get_persistent_prefix_cache_storage_capabilities() {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        return fastllm::PersistentPrefixStorageCapabilities();
+#else
+        return 0;
+#endif
+    }
+
+    // 返回 1 表示配置已被接受；返回 0 时用下面的 error getter 取原因。
+    // 所有校验都在 native 创建任何 writer/打开任何目录之前完成。
+    DLL_EXPORT int set_persistent_prefix_cache_storage_config(const char *json) {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+        persistentPrefixStorageConfigError.clear();
+        try {
+            if (json == nullptr) {
+                persistentPrefixStorageConfigError = "storage_config_null";
+                return 0;
+            }
+            const size_t bytes = strnlen(json, (1u << 20));
+            if (bytes >= (1u << 20)) {
+                persistentPrefixStorageConfigError = "storage_config_too_large";
+                return 0;
+            }
+            std::string error, text(json, bytes);
+            fastllm::PersistentPrefixStorageConfig config;
+            if (!fastllm::ParsePersistentPrefixStorageConfig(text, config, error)) {
+                persistentPrefixStorageConfigError = error;
+                return 0;
+            }
+            if (!fastllm::SetPersistentPrefixStorageConfig(config, error)) {
+                persistentPrefixStorageConfigError = error;
+                return 0;
+            }
+            return 1;
+        } catch (...) {
+            persistentPrefixStorageConfigError = "storage_config_exception";
+            return 0;
+        }
+#else
+        return json == nullptr ? 1 : 0;
+#endif
+    }
+
+    // 诊断扩展（非协商合同必需）：最近一次 storage-config 失败的原因。
+    DLL_EXPORT const char *get_persistent_prefix_cache_storage_config_error() {
+        return persistentPrefixStorageConfigError.c_str();
+    }
+
+    // §13 第 2 条：关闭新准入（排空之前调用），不改动在途作业。
+    DLL_EXPORT void close_persistent_prefix_admission(int modelId) {
+        models.GetModel(modelId)->ClosePersistentPrefixAdmission();
+    }
+
+    DLL_EXPORT bool wait_persistent_prefix_cache(int modelId, int timeoutMs) {
+        return models.GetModel(modelId)->WaitPersistentPrefixCache(timeoutMs);
+    }
+
+    DLL_EXPORT const char *get_persistent_prefix_cache_statistics(int modelId) {
+        static thread_local std::string result;
+        result = models.GetModel(modelId)->PersistentPrefixCacheStatistics();
+        return result.c_str();
     }
 
     DLL_EXPORT char *fetch_response_str_llm_model(int modelId, int handleId) {

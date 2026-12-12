@@ -26,10 +26,10 @@ except ImportError:
 
 try:
     from . import async_output
-    from .generation_errors import PromptTooLongError
+    from .generation_errors import PromptTooLongError, CapacityUnavailableError
 except ImportError:
     import async_output
-    from generation_errors import PromptTooLongError
+    from generation_errors import PromptTooLongError, CapacityUnavailableError
 
 try:
     from .gguf_metadata import get_gguf_model_config, try_load_gguf_tokenizer
@@ -3319,6 +3319,14 @@ class model:
             "output_tokens": output_tokens.value,
         }
     
+    def _raise_capacity_unavailable(self, handle):
+        self.abort_handle(handle)
+        raise CapacityUnavailableError()
+
+    def _raise_native_forward_failed(self, handle):
+        self.abort_handle(handle)
+        raise RuntimeError("Native model forward failed for request handle.")
+
     def _raise_prompt_too_long(self, handle):
         if self.save_history:
             self.current_tokenizer_cache.pop(handle, None)
@@ -3336,7 +3344,11 @@ class model:
                 if (cur <= -1):
                     if (cur == -2):
                         self._raise_prompt_too_long(handle)
-                    if cur == -3:
+                    if (cur == -3):
+                        self._raise_capacity_unavailable(handle)
+                    if (cur == -4):
+                        self._raise_native_forward_failed(handle)
+                    if (cur == -5):
                         raise RuntimeError("Native model generation failed; see server log for details")
                     break
                 tokens.append(cur)
@@ -3360,6 +3372,10 @@ class model:
                 if token == -2:
                     self._raise_prompt_too_long(handle)
                 if token == -3:
+                    self._raise_capacity_unavailable(handle)
+                if token == -4:
+                    self._raise_native_forward_failed(handle)
+                if token == -5:
                     raise RuntimeError("Native model generation failed; see server log for details")
                 if (self.save_history and handle in self.current_tokenizer_cache):
                     if (token <= -1):
@@ -3754,8 +3770,34 @@ class model:
             raise RuntimeError(error.decode("utf-8", errors="replace"))
         self._refresh_context_config()
 
+    def persistent_prefix_cache_statistics(self):
+        get_stats = getattr(fastllm_lib, "get_persistent_prefix_cache_statistics", None)
+        if get_stats is None:
+            raise RuntimeError("Loaded native library lacks persistent-cache statistics")
+        get_stats.argtypes = [ctypes.c_int]
+        get_stats.restype = ctypes.c_char_p
+        return json.loads(get_stats(self.model).decode("utf-8"))
+
     def set_moe_experts(self, experts: int):
         fastllm_lib.set_moe_experts(self.model, experts)
+
+    def close_persistent_prefix_admission(self):
+        # §13 第 2 条：关闭新准入（在排空之前调用），在途作业不受影响。
+        close = getattr(fastllm_lib, "close_persistent_prefix_admission", None)
+        if close is not None:
+            close.argtypes = [ctypes.c_int]
+            close.restype = None
+            close(self.model)
+
+    def wait_persistent_prefix_cache(self, timeout = 30.0):
+        # §13 第 3/4/6 条：排空后台提交；native 侧已包含 GPU lease 与 host 信用
+        # 归零判定，超时会显式失败并打印原因（这里只如实返回结果）。
+        wait = getattr(fastllm_lib, "wait_persistent_prefix_cache", None)
+        if wait is None:
+            return True
+        wait.argtypes = [ctypes.c_int, ctypes.c_int]
+        wait.restype = ctypes.c_bool
+        return bool(wait(self.model, int(timeout * 1000)))
     
     def set_cuda_shared_expert(self, cuda_shared_expert: bool):
         fastllm_lib.set_cuda_shared_expert(cuda_shared_expert)
