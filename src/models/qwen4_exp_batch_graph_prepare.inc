@@ -8,9 +8,8 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState || (attentionDpRank >= 0 && !dpVerify) ||
         (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu && !(executionMode == ExecutionMode::Hybrid && hybridEpWorld > 1)) ||
         kvMemConfig.enabled || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
-    const bool exchangeGraph = !weights.empty() && weights[0].size() > 2 && IsMoeExchangeWeight(weights[0][2]);
     const bool fullHybridGraph = executionMode == ExecutionMode::Hybrid &&
-        ((threadTpRank >= 0 && hybridEpWorld > 1) || exchangeGraph);
+        ((threadTpRank >= 0 && hybridEpWorld > 1) || Qwen4HasExchangeExperts(weights));
     if (executionMode == ExecutionMode::Hybrid) {
 #ifdef USE_ROCM
         // Batched hybrid graphs require the CUDA native expert child graph.
@@ -87,22 +86,22 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     if (!owned) owned = std::make_shared<BatchGraph>();
     auto &g = *owned;
     using TargetWorkspace = BatchGraph::TargetWorkspace;
-    if (g.requests.size() != count) {
-        g.Reset(); g.requests.clear(); g.signature.clear();
-        g.convSpecOffsets.clear(); g.gdnSpecOffsets.clear(); g.qsaPackOffsets.clear(); g.qsaMaxCaps.clear();
-        g.indirectSpecTotalBytes = 0; g.indirectSpecCount = 0;
-        for (size_t i = 0; i < count; ++i) g.requests.emplace_back(new BatchGraph::Request);
-    }
-    g.device = device; g.recorder.device = device;
-    const int64_t plannedRows = servingCache ? int64_t(maxBatch) * (1LL + servingCache->verifyLookahead) : 0;
-    g.reuseLayerScratch = indirectVerify && (embedTokens || (threadTpRank >= 0 && attentionDpRank < 0 && packedVerify)) && !draft && hasDFlash &&
-        plannedRows > 0 && plannedRows <= INT_MAX && count * hidden.front()->dims[1] <= size_t(plannedRows);
-    g.firstLayer = firstLayer; g.endLayer = endLayer;
-    if (g.indirectVerify != indirectVerify) {
+    const bool countChanged = g.requests.size() != count;
+    if (countChanged || g.indirectVerify != indirectVerify) {
         g.Reset(); g.signature.clear(); g.indirectVerify = indirectVerify;
         g.convSpecOffsets.clear(); g.gdnSpecOffsets.clear(); g.qsaPackOffsets.clear(); g.qsaMaxCaps.clear();
         g.indirectSpecTotalBytes = 0; g.indirectSpecCount = 0;
+        if (countChanged) {
+            g.requests.clear();
+            for (size_t i = 0; i < count; ++i) g.requests.emplace_back(new BatchGraph::Request);
+        }
     }
+    g.device = device; g.recorder.device = device;
+    const int64_t plannedRows = servingCache ? int64_t(maxBatch) * (1LL + servingCache->verifyLookahead) : 0;
+    const bool stagedVerify = attentionDpRank < 0 && packedVerify && (threadTpRank >= 0 || fullHybridGraph);
+    g.reuseLayerScratch = indirectVerify && (embedTokens || stagedVerify) && !draft && hasDFlash &&
+        plannedRows > 0 && plannedRows <= INT_MAX && count * hidden.front()->dims[1] <= size_t(plannedRows);
+    g.firstLayer = firstLayer; g.endLayer = endLayer;
     std::vector<uint64_t> signature;
     signature.reserve(160);
     signature = {uint64_t(device), uint64_t(count), uint64_t(draft), uint64_t(firstLayer), uint64_t(endLayer), uint64_t(embedTokens), uint64_t(packedVerify), uint64_t(indirectVerify)};

@@ -27,6 +27,12 @@
     }
 
 namespace {
+#ifdef USE_CUDA
+    bool Qwen4HasExchangeExperts(const std::vector<std::vector<Data *>> &weights) {
+        return !weights.empty() && weights.front().size() > 2 && IsMoeExchangeWeight(weights.front()[2]);
+    }
+#endif
+
     std::vector<int> Qwen4HostInts(const Data &input) {
         Data converted;
         const Data *host = &input;
@@ -363,7 +369,7 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
         threadTpState && threadTpState->hybrid.hybridEp;
     const bool ppExchangeSingleGraph = executionMode == ExecutionMode::Hybrid &&
         !threadTpState && threadTpRank < 0 && hybridOwnedPp &&
-        !weights.empty() && weights[0].size() > 2 && IsMoeExchangeWeight(weights[0][2]);
+        Qwen4HasExchangeExperts(weights);
     if ((executionMode != ExecutionMode::Gpu && !tpHybridSingleGraph && !ppExchangeSingleGraph) || !GetFastllmEnv().cudaGraph ||
         threadTpRank >= 0 || kvMemConfig.enabled ||
         state.UsesMediaPositions() || GetKVCacheInCPU() ||
@@ -632,36 +638,33 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     if (!packedEmbedding) Qwen4BatchPack(initial, hidden[0]);
     HybridMoeDecodeGroup expertSteps;
 #ifdef USE_CUDA
-    const bool independentDecode = !frames.empty() && rows == int(frames.size()) &&
+    const bool independentDecode = rows == int(frames.size()) &&
         std::all_of(frames.begin(), frames.end(), [](auto *frame) {
             return frame->work->inputIds.dims[1] == 1 && !frame->work->verificationCapture;
         });
     BatchGraph *lastGraph = nullptr;
-    // PrepareBatchGraph copies the already embedded residual into graph-owned
-    // storage before each replay when TP keeps its embedding table on the host.
-    const bool stagedTpVerify = !independentDecode && threadTpRank >= 0 && attentionDpRank < 0 &&
+    const int uniformVerifyRows = frames.front()->work->inputIds.dims[1];
+    const bool verifyShape = uniformVerifyRows >= 2 && qwen4MtpDecodeEquivalentTarget &&
+        uniformVerifyRows <= (UsesNativeMtpServingGraphs() ? 9 : 8);
+    // TP with host embeddings and single-device Exchange can both stage the
+    // residual before replay and bind request state independently of the graph.
+    const bool stagedTpVerify = verifyShape && threadTpRank >= 0 && attentionDpRank < 0 &&
         threadTpOwner && threadTpOwner->hasDFlash && !decodeEmbedding.weight;
-    int uniformVerifyRows = (!frames.empty() ? frames.front()->work->inputIds.dims[1] : 0);
-    const bool tpHybridRankGraph = executionMode == ExecutionMode::Hybrid &&
-        threadTpRank >= 0 && hybridEpWorld > 1;
-    bool useIndirectVerifyGraph = (executionMode == ExecutionMode::Gpu || tpHybridRankGraph) &&
-        !GetKVCacheInCPU() && !kvMemConfig.enabled && (dataType == FLOAT16 || (executionMode == ExecutionMode::Gpu && dataType == BFLOAT16)) &&
+    const bool exchangeVerify = verifyShape && executionMode == ExecutionMode::Hybrid && dflash &&
+        threadTpRank < 0 && attentionDpRank < 0 && deviceMap.size() == 1 && Qwen4HasExchangeExperts(weights);
+    const bool tpHybridRankGraph = executionMode == ExecutionMode::Hybrid && threadTpRank >= 0 && hybridEpWorld > 1;
+    bool useIndirectVerifyGraph = (independentDecode ||
+        (verifyShape && (decodeEmbedding.weight || dpVerify || stagedTpVerify || exchangeVerify))) &&
+        (executionMode == ExecutionMode::Gpu || tpHybridRankGraph || exchangeVerify) &&
+        !GetKVCacheInCPU() && !kvMemConfig.enabled &&
+        (dataType == FLOAT16 || (executionMode == ExecutionMode::Gpu && dataType == BFLOAT16)) &&
         linearConvKernel == 4 && head_k_dim == 128 && head_v_dim == 128 &&
-        !frames.empty() && frames.size() <= 65535 &&
-        Qwen4CudaOnlyDeviceMap(deviceMap) &&
-        ((!independentDecode && (decodeEmbedding.weight != nullptr || dpVerify || stagedTpVerify) && qwen4MtpDecodeEquivalentTarget &&
-          uniformVerifyRows >= 2 && uniformVerifyRows <= (UsesNativeMtpServingGraphs() ? 9 : 8)) ||
-         (independentDecode && uniformVerifyRows == 1));
+        frames.size() <= 65535 && Qwen4CudaOnlyDeviceMap(deviceMap);
     for (size_t i = 0; useIndirectVerifyGraph && i < frames.size(); ++i) {
         const auto &f = *frames[i]->work;
-        if (f.inputIds.dims[1] != uniformVerifyRows ||
-            !f.qsaDeviceCompatibleMask || f.pastKeyValues.size() < size_t(block_cnt)) {
-            useIndirectVerifyGraph = false;
-        }
-        if (!independentDecode && (!f.verificationCapture || !f.verificationCapture->runtimeCheckpoint)) {
-            useIndirectVerifyGraph = false;
-        }
-        if (independentDecode && f.verificationCapture) {
+        if (f.inputIds.dims[1] != uniformVerifyRows || !f.qsaDeviceCompatibleMask ||
+            f.pastKeyValues.size() < size_t(block_cnt) ||
+            (!independentDecode && (!f.verificationCapture || !f.verificationCapture->runtimeCheckpoint))) {
             useIndirectVerifyGraph = false;
         }
     }
