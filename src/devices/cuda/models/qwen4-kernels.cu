@@ -22323,6 +22323,8 @@ struct Qwen4Tp4P2PState {
     cudaEvent_t evPairQPush[4][4] = {};
     cudaEvent_t evPairOReady[4][4] = {};
     cudaEvent_t evPairOPush[4][4] = {};
+    int pairOk[4][4] = {};
+    unsigned pairVoteEpoch[4] = {};
 };
 static Qwen4Tp4P2PState g_qwen4Tp4P2P;
 
@@ -23761,10 +23763,13 @@ bool FastllmCudaQwen4PairExchangeBuffers(
         err = cudaMemcpyPeerAsync(g_qwen4Tp4P2P.pairPeerDst1[peer], peerDev, send1, myDev, bytes1, dmaStream);
     }
     cudaEventRecord(g_qwen4Tp4P2P.evPairPush[rank], dmaStream);
+    const unsigned voteSlot = g_qwen4Tp4P2P.pairVoteEpoch[rank]++ & 3u;
+    g_qwen4Tp4P2P.pairOk[voteSlot][rank] = (err == cudaSuccess && cudaPeekAtLastError() == cudaSuccess) ? 1 : 0;
     pairBarrierFn(pairBarrierCtx);
     cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairPush[peer], 0);
     cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairPush[rank], 0);
-    return err == cudaSuccess && cudaPeekAtLastError() == cudaSuccess;
+    return g_qwen4Tp4P2P.pairOk[voteSlot][rank] && g_qwen4Tp4P2P.pairOk[voteSlot][peer] &&
+           cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool FastllmCudaQwen4GatherKVPairSplit(
@@ -23877,7 +23882,39 @@ bool FastllmCudaQwen4PairSplitSparsePrefill(
         size_t planAvail = 0;
         bool ownPlan = false;
         void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
-        if (!planScratch || planAvail < planNeed) {
+        const bool planOk = (planScratch != nullptr && planAvail >= planNeed);
+        Data peerQ(FLOAT16, {4, rows, 256});
+        Data localO(FLOAT16, {8, rows, 256}), localLse(FLOAT32, {8, rows, 2});
+        Data peerO(FLOAT16, {4, rows, 256}), peerLse(FLOAT32, {4, rows, 2});
+        cudaStream_t stream = cudaStreamPerThread;
+        cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
+        cudaStream_t dmaOStream = g_qwen4Tp4P2P.dmaAgStream[rank];
+        if (planOk) {
+            peerQ.cudaWorkspace = query.cudaWorkspace; peerQ.ToDevice(CUDA, {dev}, false); peerQ.Allocate(false);
+            localO.cudaWorkspace = query.cudaWorkspace; localO.ToDevice(CUDA, {dev}, false); localO.Allocate(false);
+            localLse.cudaWorkspace = query.cudaWorkspace; localLse.ToDevice(CUDA, {dev}, false); localLse.Allocate(false);
+            peerO.cudaWorkspace = query.cudaWorkspace; peerO.ToDevice(CUDA, {dev}, false); peerO.Allocate(false);
+            peerLse.cudaWorkspace = query.cudaWorkspace; peerLse.ToDevice(CUDA, {dev}, false); peerLse.Allocate(false);
+            if (gate) {
+                Qwen4AttentionAllocate(output, *gate, gate->dims, false);
+            } else {
+                output.dataType = FLOAT16;
+                output.UpdateUnitSize();
+                output.cudaWorkspace = query.cudaWorkspace;
+                output.Resize(query.dims);
+                output.ToDevice(CUDA, {dev}, false);
+                output.Allocate(false);
+            }
+            cudaEventRecord(g_qwen4Tp4P2P.evPairReady[rank], stream);
+            cudaStreamWaitEvent(dmaStream, g_qwen4Tp4P2P.evPairReady[rank], 0);
+            g_qwen4Tp4P2P.pairPeerDst0[rank] = peerQ.cudaData;
+            g_qwen4Tp4P2P.pairPeerDst1[rank] = peerO.cudaData;
+            g_qwen4Tp4P2P.pairPeerDst2[rank] = peerLse.cudaData;
+        }
+        const unsigned planVoteSlot = g_qwen4Tp4P2P.pairVoteEpoch[rank]++ & 3u;
+        g_qwen4Tp4P2P.pairOk[planVoteSlot][rank] = planOk ? 1 : 0;
+        pairBarrierFn(pairBarrierCtx);
+        if (!g_qwen4Tp4P2P.pairOk[planVoteSlot][rank] || !g_qwen4Tp4P2P.pairOk[planVoteSlot][peer]) {
             if (planScratch) FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
             return false;
         }
@@ -23885,35 +23922,6 @@ bool FastllmCudaQwen4PairSplitSparsePrefill(
         auto *planPages = reinterpret_cast<int32_t *>(base);
         auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);
         auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes);
-
-        Data peerQ(FLOAT16, {4, rows, 256});
-        Data localO(FLOAT16, {8, rows, 256}), localLse(FLOAT32, {8, rows, 2});
-        Data peerO(FLOAT16, {4, rows, 256}), peerLse(FLOAT32, {4, rows, 2});
-        peerQ.cudaWorkspace = query.cudaWorkspace; peerQ.ToDevice(CUDA, {dev}, false); peerQ.Allocate(false);
-        localO.cudaWorkspace = query.cudaWorkspace; localO.ToDevice(CUDA, {dev}, false); localO.Allocate(false);
-        localLse.cudaWorkspace = query.cudaWorkspace; localLse.ToDevice(CUDA, {dev}, false); localLse.Allocate(false);
-        peerO.cudaWorkspace = query.cudaWorkspace; peerO.ToDevice(CUDA, {dev}, false); peerO.Allocate(false);
-        peerLse.cudaWorkspace = query.cudaWorkspace; peerLse.ToDevice(CUDA, {dev}, false); peerLse.Allocate(false);
-        if (gate) {
-            Qwen4AttentionAllocate(output, *gate, gate->dims, false);
-        } else {
-            output.dataType = FLOAT16;
-            output.UpdateUnitSize();
-            output.cudaWorkspace = query.cudaWorkspace;
-            output.Resize(query.dims);
-            output.ToDevice(CUDA, {dev}, false);
-            output.Allocate(false);
-        }
-
-        cudaStream_t stream = cudaStreamPerThread;
-        cudaStream_t dmaStream = g_qwen4Tp4P2P.dmaStream[rank];
-        cudaStream_t dmaOStream = g_qwen4Tp4P2P.dmaAgStream[rank];
-        cudaEventRecord(g_qwen4Tp4P2P.evPairReady[rank], stream);
-        cudaStreamWaitEvent(dmaStream, g_qwen4Tp4P2P.evPairReady[rank], 0);
-        g_qwen4Tp4P2P.pairPeerDst0[rank] = peerQ.cudaData;
-        g_qwen4Tp4P2P.pairPeerDst1[rank] = peerO.cudaData;
-        g_qwen4Tp4P2P.pairPeerDst2[rank] = peerLse.cudaData;
-        pairBarrierFn(pairBarrierCtx);
         cudaStreamWaitEvent(dmaStream, g_qwen4Tp4P2P.evPairReady[peer], 0);
         cudaStreamWaitEvent(dmaOStream, g_qwen4Tp4P2P.evPairReady[peer], 0);
 
@@ -24007,7 +24015,10 @@ bool FastllmCudaQwen4PairSplitSparsePrefill(
         const auto errFinal = cudaGetLastError();
         if (ownPlan) DeviceSync();
         FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
-        return errP2p == cudaSuccess && errFinal == cudaSuccess;
+        const unsigned finalVoteSlot = g_qwen4Tp4P2P.pairVoteEpoch[rank]++ & 3u;
+        g_qwen4Tp4P2P.pairOk[finalVoteSlot][rank] = (errP2p == cudaSuccess && errFinal == cudaSuccess) ? 1 : 0;
+        pairBarrierFn(pairBarrierCtx);
+        return g_qwen4Tp4P2P.pairOk[finalVoteSlot][rank] && g_qwen4Tp4P2P.pairOk[finalVoteSlot][peer];
     }
 
     const size_t qHalfBytes = size_t(4) * rows * 256 * sizeof(half);
@@ -24040,42 +24051,39 @@ bool FastllmCudaQwen4PairSplitSparsePrefill(
     size_t planAvail = 0;
     bool ownPlan = false;
     void *planScratch = FastllmBorrowCudaTempBuffer(planNeed, &planAvail, &ownPlan);
-    if (!planScratch || planAvail < planNeed) {
-        pairBarrierFn(pairBarrierCtx);
-        cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairPush[peer], 0);
-        cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairPush[rank], 0);
-        if (planScratch) FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
-        return false;
-    }
+    const bool planOk = (planScratch != nullptr && planAvail >= planNeed);
     auto *base = static_cast<uint8_t *>(planScratch);
-    auto *planPages = reinterpret_cast<int32_t *>(base);
-    auto *planMasks = reinterpret_cast<uint32_t *>(base + pagesBytes);
-    auto *planCounts = reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes);
+    auto *planPages = planOk ? reinterpret_cast<int32_t *>(base) : nullptr;
+    auto *planMasks = planOk ? reinterpret_cast<uint32_t *>(base + pagesBytes) : nullptr;
+    auto *planCounts = planOk ? reinterpret_cast<int32_t *>(base + pagesBytes + masksBytes) : nullptr;
 
     Data localO(FLOAT16, {8, rows, 256}), localLse(FLOAT32, {8, rows, 2});
-    localO.cudaWorkspace = query.cudaWorkspace; localO.ToDevice(CUDA, {dev}, false); localO.Allocate(false);
-    localLse.cudaWorkspace = query.cudaWorkspace; localLse.ToDevice(CUDA, {dev}, false); localLse.Allocate(false);
-
-    if (useBq4) {
-        Qwen4SparsePage4PlanHashBq4<<<numGroups, 128, 0, stream>>>(
-            static_cast<const int32_t *>(indices.cudaData),
-            planPages, planMasks, planCounts,
-            rows, width, key.dims[1], maxPlanPages,
-            address.kvShardHalf, address.pageLen);
-    } else {
-        Qwen4SparsePage4PlanHashBq2<<<numGroups, 64, 0, stream>>>(
-            static_cast<const int32_t *>(indices.cudaData),
-            planPages, planMasks, planCounts,
-            rows, width, key.dims[1], maxPlanPages,
-            address.kvShardHalf, address.pageLen);
+    if (planOk) {
+        localO.cudaWorkspace = query.cudaWorkspace; localO.ToDevice(CUDA, {dev}, false); localO.Allocate(false);
+        localLse.cudaWorkspace = query.cudaWorkspace; localLse.ToDevice(CUDA, {dev}, false); localLse.Allocate(false);
+        if (useBq4) {
+            Qwen4SparsePage4PlanHashBq4<<<numGroups, 128, 0, stream>>>(
+                static_cast<const int32_t *>(indices.cudaData),
+                planPages, planMasks, planCounts,
+                rows, width, key.dims[1], maxPlanPages,
+                address.kvShardHalf, address.pageLen);
+        } else {
+            Qwen4SparsePage4PlanHashBq2<<<numGroups, 64, 0, stream>>>(
+                static_cast<const int32_t *>(indices.cudaData),
+                planPages, planMasks, planCounts,
+                rows, width, key.dims[1], maxPlanPages,
+                address.kvShardHalf, address.pageLen);
+        }
     }
 
+    const unsigned stage1VoteSlot = g_qwen4Tp4P2P.pairVoteEpoch[rank]++ & 3u;
+    g_qwen4Tp4P2P.pairOk[stage1VoteSlot][rank] = (planOk && errQPush == cudaSuccess) ? 1 : 0;
     pairBarrierFn(pairBarrierCtx);
     cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairPush[peer], 0);
     cudaStreamWaitEvent(stream, g_qwen4Tp4P2P.evPairPush[rank], 0);
-    if (errQPush != cudaSuccess) {
-        if (ownPlan) DeviceSync();
-        FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
+    if (!g_qwen4Tp4P2P.pairOk[stage1VoteSlot][rank] || !g_qwen4Tp4P2P.pairOk[stage1VoteSlot][peer]) {
+        if (planOk && ownPlan) DeviceSync();
+        if (planScratch) FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
         return false;
     }
     const float roundedScale = __half2float(__float2half_rn(scale));
@@ -24118,7 +24126,10 @@ bool FastllmCudaQwen4PairSplitSparsePrefill(
     if (ownPlan) DeviceSync();
     FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
     fullQ.FreeSpace();
-    if (errFlash != cudaSuccess) return false;
+    const unsigned flashVoteSlot = g_qwen4Tp4P2P.pairVoteEpoch[rank]++ & 3u;
+    g_qwen4Tp4P2P.pairOk[flashVoteSlot][rank] = (errFlash == cudaSuccess) ? 1 : 0;
+    pairBarrierFn(pairBarrierCtx);
+    if (!g_qwen4Tp4P2P.pairOk[flashVoteSlot][rank] || !g_qwen4Tp4P2P.pairOk[flashVoteSlot][peer]) return false;
 
     const size_t oHalfBytes = size_t(4) * rows * 256 * sizeof(half);
     const size_t lseHalfBytes = size_t(4) * rows * sizeof(float2);
@@ -24152,7 +24163,10 @@ bool FastllmCudaQwen4PairSplitSparsePrefill(
         reinterpret_cast<const float2 *>(peerLse.cudaData),
         gatePtr, static_cast<half *>(output.cudaData),
         rows, localHalf);
-    return cudaGetLastError() == cudaSuccess;
+    const unsigned mergeVoteSlot = g_qwen4Tp4P2P.pairVoteEpoch[rank]++ & 3u;
+    g_qwen4Tp4P2P.pairOk[mergeVoteSlot][rank] = (cudaGetLastError() == cudaSuccess) ? 1 : 0;
+    pairBarrierFn(pairBarrierCtx);
+    return g_qwen4Tp4P2P.pairOk[mergeVoteSlot][rank] && g_qwen4Tp4P2P.pairOk[mergeVoteSlot][peer];
 #endif
 }
 
@@ -24458,7 +24472,10 @@ bool FastllmCudaQwen4PairSplitSparsePrefillFromQsaAsync(
     const auto errFinal = cudaGetLastError();
     if (ownPlan) DeviceSync();
     FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
-    return errP2p == cudaSuccess && errFinal == cudaSuccess;
+    const unsigned asyncVoteSlot = g_qwen4Tp4P2P.pairVoteEpoch[rank]++ & 3u;
+    g_qwen4Tp4P2P.pairOk[asyncVoteSlot][rank] = (errP2p == cudaSuccess && errFinal == cudaSuccess) ? 1 : 0;
+    pairBarrierFn(pairBarrierCtx);
+    return g_qwen4Tp4P2P.pairOk[asyncVoteSlot][rank] && g_qwen4Tp4P2P.pairOk[asyncVoteSlot][peer];
 #endif
 }
 
@@ -24485,7 +24502,8 @@ bool FastllmCudaQwen4PairSplitDenseCausalPrefill(
     return false;
 #else
     using namespace fastllm;
-    if (FastllmCudaRuntimeArch() != 75 || FastllmCudaGraphIsCapturingFast() ||
+    if (!devices4 || !pairBarrierFn || rank < 0 || rank >= 4 ||
+        FastllmCudaRuntimeArch() != 75 || FastllmCudaGraphIsCapturingFast() ||
         query.dataDevice != CUDA || key.dataDevice != CUDA || value.dataDevice != CUDA ||
         query.dims.size() != 3 || key.dims.size() != 3 || query.dims[0] != 4 ||
         query.dims[2] != 256 || key.dims[0] != 1 || key.dims[2] != 256 ||
@@ -24493,6 +24511,8 @@ bool FastllmCudaQwen4PairSplitDenseCausalPrefill(
         key.dims[1] <= 0 || key.dims[1] > 2052 || query.dims[1] < 32) {
         return false;
     }
+    if (!EnsureQwen4Tp4P2PInit(devices4)) return false;
+    const int peer = rank ^ 1;
     const int dev = devices4[rank];
     cudaSetDevice(dev);
     const int rows = query.dims[1];
@@ -24505,7 +24525,10 @@ bool FastllmCudaQwen4PairSplitDenseCausalPrefill(
     const int blocks = int(std::min<size_t>(1024, (total + 255) / 256));
     Qwen4FillDenseCausalIndicesKernel<<<blocks, 256, 0, cudaStreamPerThread>>>(
         static_cast<int32_t *>(denseIdx.cudaData), rows, previousLength, totalLen);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    const unsigned denseVoteSlot = g_qwen4Tp4P2P.pairVoteEpoch[rank]++ & 3u;
+    g_qwen4Tp4P2P.pairOk[denseVoteSlot][rank] = (cudaGetLastError() == cudaSuccess) ? 1 : 0;
+    pairBarrierFn(pairBarrierCtx);
+    if (!g_qwen4Tp4P2P.pairOk[denseVoteSlot][rank] || !g_qwen4Tp4P2P.pairOk[denseVoteSlot][peer]) return false;
     return FastllmCudaQwen4PairSplitSparsePrefill(
         rank, devices4, query, key, value, denseIdx, gate, output, scale,
         pairBarrierFn, pairBarrierCtx);
@@ -25409,6 +25432,7 @@ void FastllmCudaQwen4Tp4P2PResetSlots() {
                 g_qwen4Tp4P2P.smallGen[r] = 0;
                 g_qwen4Tp4P2P.largeGen[r] = 0;
                 g_qwen4Tp4P2P.qsaUsedOnce[r] = false;
+                g_qwen4Tp4P2P.pairVoteEpoch[r] = 0;
                 for (int sl = 0; sl < Qwen4Tp4P2PState::kLargeSlots; ++sl) {
                     g_qwen4Tp4P2P.largeSlotUsed[sl][r].store(false, std::memory_order_release);
                 }

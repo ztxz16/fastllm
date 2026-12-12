@@ -227,8 +227,11 @@ namespace fastllm {
     void Qwen4ExpModel::ThreadTpState::Barrier() {
         std::unique_lock<std::mutex> lock(barrierMutex);
         unsigned previous = generation.load(std::memory_order_acquire);
+        const int curRank = qwen4ThreadTpRank;
+        if (curRank >= 0 && curRank < 32) arrivedMask |= (1u << curRank);
         if (++arrived == (int)devices.size()) {
             arrived = 0;
+            arrivedMask = 0;
             generation.fetch_add(1, std::memory_order_release);
             barrierCv.notify_all();
         } else {
@@ -252,8 +255,9 @@ namespace fastllm {
                     return generation.load(std::memory_order_acquire) != previous ||
                            rankFailed.load(std::memory_order_acquire);
                 })) {
-                std::fprintf(stderr, "Qwen4 TP rank rendezvous timed out (arrived=%d/%zu gen=%u).\n",
-                             arrived, devices.size(), previous);
+                std::fprintf(stderr,
+                             "Qwen4 TP rank rendezvous timed out (arrived=%d/%zu mask=0x%x rank=%d gen=%u).\n",
+                             arrived, devices.size(), arrivedMask, curRank, previous);
                 std::abort();
             }
             if (rankFailed.load(std::memory_order_acquire) &&
@@ -2312,15 +2316,18 @@ namespace fastllm {
             struct Restore {
                 void *old;
                 bool oldTp;
+                int oldRank;
                 bool oldCaptureMode;
                 ~Restore() {
                     SetCurrentThreadExecutor(old);
                     qwen4ThreadTpExecution = oldTp;
+                    qwen4ThreadTpRank = oldRank;
                     FastllmCudaGraphSetManagedCaptureOnly(oldCaptureMode);
                 }
-            } restore{GetExecutor(), qwen4ThreadTpExecution,
+            } restore{GetExecutor(), qwen4ThreadTpExecution, qwen4ThreadTpRank,
                       FastllmCudaGraphSetManagedCaptureOnly(true)};
             qwen4ThreadTpExecution = true;
+            qwen4ThreadTpRank = r;
             SetCurrentThreadExecutor(&executor);
             executor.SetFirstDevice("cuda:" + std::to_string(devices[r]));
             try {
@@ -2361,7 +2368,14 @@ namespace fastllm {
             }
             std::lock_guard<std::mutex> lock(barrierMutex);
             arrived = 0;
+            arrivedMask = 0;
             generation.fetch_add(1, std::memory_order_release);
+            attnArrived.store(0, std::memory_order_relaxed);
+            attnGen.fetch_add(1, std::memory_order_release);
+            for (int g = 0; g < 2; ++g) {
+                pairArrived[g].store(0, std::memory_order_relaxed);
+                pairGen[g].fetch_add(1, std::memory_order_release);
+            }
             rankFailed.store(false, std::memory_order_release);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (AttnWidth() == 4) {

@@ -289,6 +289,7 @@ namespace fastllm {
     const std::string Qwen4ExpModel::languagePrefix = "model.language_model.";
     const std::string Qwen4ExpModel::visualPrefix = "model.visual.";
     thread_local bool qwen4ThreadTpExecution = false;
+    thread_local int qwen4ThreadTpRank = -1;
 
     // Attention projections only read these activations. Borrow a dense tensor
     // already in the requested dtype instead of replacing a cast with a copy.
@@ -5832,7 +5833,7 @@ namespace fastllm {
                 if (!active || dev < 0) return;
                 Qwen4CudaDeviceGuard g({dev});
                 FastllmCudaSyncCurrentThreadStream();
-                FastllmCudaTrimBigBufferCurrentDevice();
+                FastllmCudaClearBigBufferCurrentDevice();
             }
         } ephemeralCleanup{false, gpu};
         bool evictedMultiBatchForVision = false;
@@ -5840,15 +5841,40 @@ namespace fastllm {
             if (!ephemeralVisionGpu || gpu < 0) return;
             ephemeralCleanup.active = true;
             if (evictedMultiBatchForVision) return;
+            static const uint64_t minFreeBytes = []() -> uint64_t {
+                const char *e = std::getenv("FASTLLM_QWEN4_VISION_EVICT_MIN_FREE_MB");
+                if (e && *e) {
+                    long long mb = std::atoll(e);
+                    return mb > 0 ? uint64_t(mb) * 1024ULL * 1024ULL : 0ULL;
+                }
+                return 384ULL * 1024ULL * 1024ULL;
+            }();
+            if (minFreeBytes == 0) return;
+            uint64_t freeBytes = 0, totalBytes = 0;
+            if (FastllmCudaGetMemoryInfo(gpu, freeBytes, totalBytes) && freeBytes >= minFreeBytes) {
+                return;
+            }
+            {
+                Qwen4CudaDeviceGuard g({gpu});
+                FastllmCudaSyncCurrentThreadStream();
+                FastllmCudaClearBigBufferAll();
+            }
+            if (FastllmCudaGetMemoryInfo(gpu, freeBytes, totalBytes) && freeBytes >= minFreeBytes) {
+                return;
+            }
             evictedMultiBatchForVision = true;
             if (threadTpState) {
                 std::lock_guard<std::mutex> tpGuard(threadTpState->forwardMutex);
+                // Evict all TP ranks symmetrically: rank 0 owns the shared graph
+                // memory pool pin reservations for every peer GPU, and peer ranks
+                // must never diverge in captured graph residency.
                 for (size_t ri = 0; ri < threadTpState->ranks.size(); ++ri) {
-                    if (ri < threadTpState->devices.size() && threadTpState->devices[ri] == gpu &&
-                        threadTpState->ranks[ri]) {
+                    if (threadTpState->ranks[ri]) {
                         threadTpState->ranks[ri]->EvictMultiBatchServingGraphs();
                     }
                 }
+                Qwen4CudaDeviceGuard g({gpu});
+                FastllmCudaClearBigBufferAll();
             } else {
                 EvictMultiBatchServingGraphs();
             }

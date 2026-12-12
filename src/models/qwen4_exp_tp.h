@@ -1,5 +1,8 @@
 #pragma once
+#include <chrono>
+#include <cstdio>
 #include "qwen4_exp.h"
+#include "qwen4_exp_execution.h"
 #include "qwen4_tp_sampling.h"
 #include "qwen4_exp_hybrid.h"
 #include "utils/persistent_worker_group.h"
@@ -164,6 +167,7 @@ namespace fastllm {
         std::condition_variable barrierCv;
         std::atomic<unsigned> generation{0};
         int arrived = 0;
+        unsigned arrivedMask = 0;
         // Destroy workers before the rank models and synchronization state.
         PersistentWorkerGroup workers;
 
@@ -195,9 +199,17 @@ namespace fastllm {
                 attnArrived.store(0, std::memory_order_relaxed);
                 attnGen.store(g + 1, std::memory_order_release);
             } else {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                unsigned spins = 0;
                 while (attnGen.load(std::memory_order_acquire) == g) {
                     if (rankFailed.load(std::memory_order_acquire)) {
                         throw std::runtime_error("Qwen4 TP peer rank failed");
+                    }
+                    if ((++spins & 4095u) == 0 && std::chrono::steady_clock::now() >= deadline) {
+                        std::fprintf(stderr,
+                                     "Qwen4 TP attn barrier timed out (arrived=%d/4 rank=%d gen=%u).\n",
+                                     attnArrived.load(std::memory_order_acquire), qwen4ThreadTpRank, g);
+                        std::abort();
                     }
 #if defined(__x86_64__) || defined(__i386__)
                     __builtin_ia32_pause();
@@ -301,7 +313,25 @@ namespace fastllm {
                 pairArrived[group].store(0, std::memory_order_relaxed);
                 pairGen[group].store(g + 1, std::memory_order_release);
             } else {
-                while (pairGen[group].load(std::memory_order_acquire) == g) {}
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                unsigned spins = 0;
+                while (pairGen[group].load(std::memory_order_acquire) == g) {
+                    if (rankFailed.load(std::memory_order_acquire)) {
+                        throw std::runtime_error("Qwen4 TP peer rank failed");
+                    }
+                    if ((++spins & 4095u) == 0 && std::chrono::steady_clock::now() >= deadline) {
+                        std::fprintf(stderr,
+                                     "Qwen4 TP pair barrier timed out (group=%d arrived=%d/2 rank=%d gen=%u).\n",
+                                     group, pairArrived[group].load(std::memory_order_acquire),
+                                     qwen4ThreadTpRank, g);
+                        std::abort();
+                    }
+#if defined(__x86_64__) || defined(__i386__)
+                    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                    asm volatile("yield");
+#endif
+                }
             }
         }
         uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
