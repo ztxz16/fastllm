@@ -1,3 +1,4 @@
+#include "../moe/fastllm-moe-gguf-resident.h"
 //
 // Created by huangyuyang on 2/6/26.
 //
@@ -3298,9 +3299,8 @@ void FastllmGemmFp16OutProjStreamSm120Kernel(
 // SM120 B1/small-batch (n <= 8) exact FP32xFP16 fused 256-expert top-8 router.
 // grid = 128 CTAs (< 170 SMs = 1 SINGLE WAVE!), 2 experts/CTA, 128 threads/CTA
 // (each thread processes both experts reusing A once -> 2x less A traffic + half atomics!).
-template <int R_MAX, bool PDL>
-__global__ __launch_bounds__(128)
-void Qwen4FusedRouter256Top8StreamSm120Kernel(
+template <int R_MAX, bool PDL, int Pairs>
+__device__ __forceinline__ void Qwen4RouterPairs(int tile,
         const float * __restrict__ A,
         const half * __restrict__ W,
         float * __restrict__ logitsBuf,
@@ -3308,10 +3308,11 @@ void Qwen4FusedRouter256Top8StreamSm120Kernel(
         int32_t * __restrict__ outIndex,
         float * __restrict__ outScore,
         int N, int M, float routeScale) {
-    const int tid = threadIdx.x;
+    const int tid = threadIdx.x % 128;
+    const int pair = threadIdx.x / 128;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int eid0 = blockIdx.x * 2;
+    const int eid0 = (tile * Pairs + pair) * 2;
     const int eid1 = eid0 + 1;
 
     const half * __restrict__ wRow0 = W + (size_t)eid0 * M;
@@ -3351,8 +3352,10 @@ void Qwen4FusedRouter256Top8StreamSm120Kernel(
         }
     }
 
-    __shared__ float sWarp0[4][R_MAX];
-    __shared__ float sWarp1[4][R_MAX];
+    __shared__ float warp0[Pairs][4][R_MAX];
+    __shared__ float warp1[Pairs][4][R_MAX];
+    auto *sWarp0 = warp0[pair];
+    auto *sWarp1 = warp1[pair];
 #pragma unroll
     for (int r = 0; r < R_MAX; ++r) {
         const float s0 = FastllmWarpSum(acc0[r]);
@@ -3373,14 +3376,14 @@ void Qwen4FusedRouter256Top8StreamSm120Kernel(
     __threadfence();
 
     __shared__ int sIsLast;
-    if (tid == 0) {
+    if (threadIdx.x == 0) {
         const int arr = atomicAdd(arriveCounter, 1) + 1;
-        sIsLast = (arr == 128) ? 1 : 0;
+        sIsLast = (arr == 128 / Pairs) ? 1 : 0;
         if (sIsLast) atomicExch(arriveCounter, 0);
     }
     __syncthreads();
     if (sIsLast) {
-        for (int r = warp; r < N; r += 4) {
+        for (int r = threadIdx.x >> 5; r < N; r += 4 * Pairs) {
             FastllmRouterTC256Top8WarpSelect(
                 logitsBuf + (size_t)r * 256,
                 outIndex + (size_t)r * 8,
@@ -3393,6 +3396,19 @@ void Qwen4FusedRouter256Top8StreamSm120Kernel(
 #endif
 }
 
+
+template <int R_MAX, bool PDL>
+__global__ __launch_bounds__(128)
+void Qwen4FusedRouter256Top8StreamSm120Kernel(
+        const float * __restrict__ A,
+        const half * __restrict__ W,
+        float * __restrict__ logitsBuf,
+        int * __restrict__ arriveCounter,
+        int32_t * __restrict__ outIndex,
+        float * __restrict__ outScore,
+        int N, int M, float routeScale) {
+    Qwen4RouterPairs<R_MAX, PDL, 1>(blockIdx.x, A, W, logitsBuf, arriveCounter, outIndex, outScore, N, M, routeScale);
+}
 
 // SM120 single-row (n == 1, m == 2048) exact FP32xFP16 fused 256-expert top-8 router.
 // 128 CTAs x 128 threads (2 experts/CTA), 1 single 256-bit v8.b32 weight load per expert
@@ -5814,89 +5830,55 @@ void LaunchFastllmGemmFp32Fp16(float *input, half *weight, float *output, float 
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 namespace {
-__device__ __forceinline__ void FastllmSharedMmaM16N8K16(
-        float &d0, float &d1, float &d2, float &d3,
-        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-        uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(b0));
-    asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a2), "r"(a3), "r"(b1));
-#endif
-}
+#include "fastllm-qwen4-shared-down.cuh"
 
-// General SM75+ Tensor Core small-row (1..8) GEMM:
-//   output[rows, K] = input[rows, M] @ weight[K, M]^T
-// Optional HAS_GATE extra CTA computes gateOut[rows] = input[rows, M] @ gateW[1, M]^T in parallel.
-// Optional APPLY_SIGMOID scales output[r, :] by sigmoid(gateBuf[r]) before storing.
-template <typename InT, typename OutT, int WARPS, bool HAS_GATE, bool APPLY_SIGMOID>
-__global__ __launch_bounds__(WARPS * 32)
-void FastllmQwen4SharedTCKernel(
-        const InT * __restrict__ input,
+// Eight-row shared expert. Each MMA computes matched gate/up channels.
+// Both the standalone and router-fused launches use the same rounding.
+__device__ __forceinline__ void Qwen4SharedTile(
+        const float * __restrict__ input,
         const half * __restrict__ weight,
-        OutT * __restrict__ output,
+        half * __restrict__ output,
         const half * __restrict__ gateW,
         float * __restrict__ gateBuf,
-        int rows, int M, int K) {
+        int rows, int M, int K, int tile) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr int WARPS = 8;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int ctaOut = blockIdx.x * 16;
+    const int ctaOut = tile * 16;
     const int rowBase = blockIdx.y * 8;
     if (rowBase >= rows) return;
     const int rowN = (rows - rowBase < 8) ? (rows - rowBase) : 8;
 
-    if constexpr (HAS_GATE) {
-        if (ctaOut >= K) {
-            __shared__ float sGate[WARPS][8];
-            float acc[8] = {0.f};
-            for (int k = tid * 4; k < M; k += WARPS * 32 * 4) {
-                const half2 w0 = *reinterpret_cast<const half2 *>(gateW + k);
-                const half2 w1 = *reinterpret_cast<const half2 *>(gateW + k + 2);
-                const float2 wf0 = __half22float2(w0), wf1 = __half22float2(w1);
-                for (int r = 0; r < rowN; ++r) {
-                    if constexpr (sizeof(InT) == 4) {
-                        const float4 a = *reinterpret_cast<const float4 *>(input + size_t(rowBase + r) * M + k);
-                        const float2 a0 = __half22float2(__halves2half2(__float2half_rn(a.x), __float2half_rn(a.y)));
-                        const float2 a1 = __half22float2(__halves2half2(__float2half_rn(a.z), __float2half_rn(a.w)));
-                        acc[r] += a0.x * wf0.x + a0.y * wf0.y + a1.x * wf1.x + a1.y * wf1.y;
-                    } else {
-                        const half2 a0 = *reinterpret_cast<const half2 *>(input + size_t(rowBase + r) * M + k);
-                        const half2 a1 = *reinterpret_cast<const half2 *>(input + size_t(rowBase + r) * M + k + 2);
-                        const float2 af0 = __half22float2(a0), af1 = __half22float2(a1);
-                        acc[r] += af0.x * wf0.x + af0.y * wf0.y + af1.x * wf1.x + af1.y * wf1.y;
-                    }
-                }
-            }
+    if (ctaOut >= K) {
+        __shared__ float sGate[WARPS][8];
+        float acc[8] = {0.f};
+        for (int k = tid * 4; k < M; k += WARPS * 32 * 4) {
+            const half2 w0 = *reinterpret_cast<const half2 *>(gateW + k);
+            const half2 w1 = *reinterpret_cast<const half2 *>(gateW + k + 2);
+            const float2 wf0 = __half22float2(w0), wf1 = __half22float2(w1);
             for (int r = 0; r < rowN; ++r) {
-                float v = acc[r];
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
-                if (lane == 0) sGate[warp][r] = v;
+                const float4 a = *reinterpret_cast<const float4 *>(input + size_t(rowBase + r) * M + k);
+                const float2 a0 = __half22float2(__halves2half2(__float2half_rn(a.x), __float2half_rn(a.y)));
+                const float2 a1 = __half22float2(__halves2half2(__float2half_rn(a.z), __float2half_rn(a.w)));
+                acc[r] += a0.x * wf0.x + a0.y * wf0.y + a1.x * wf1.x + a1.y * wf1.y;
             }
-            __syncthreads();
-            if (tid < rowN) {
-                float sum = 0.f;
-#pragma unroll
-                for (int w = 0; w < WARPS; ++w) sum += sGate[w][tid];
-                gateBuf[rowBase + tid] = sum;
-            }
-            return;
         }
+        for (int r = 0; r < rowN; ++r) {
+            float v = acc[r];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) sGate[warp][r] = v;
+        }
+        __syncthreads();
+        if (tid < rowN) {
+            float sum = 0.f;
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) sum += sGate[w][tid];
+            gateBuf[rowBase + tid] = sum;
+        }
+        return;
     }
 
     constexpr int K_STEP = WARPS * 16;
@@ -5910,6 +5892,11 @@ void FastllmQwen4SharedTCKernel(
     __shared__ __align__(16) half smemA[W_BUFS][8][SMEM_STRIDE];
     __shared__ float smemRed[WARPS][16][8];
 
+    // Pair eight gate rows with their matching up rows in the same MMA.
+    // Both sums retain the original half rounding before the SwiGLU epilogue.
+    auto weightRow = [&](int r) {
+        return ctaOut / 2 + (r & 7) + (r >= 8 ? K / 2 : 0);
+    };
     const int nSteps = M / K_STEP;
     auto loadStage = [&](int stage, int step) {
         const int kBase = step * K_STEP;
@@ -5917,33 +5904,20 @@ void FastllmQwen4SharedTCKernel(
         for (int idx = tid; idx < W_VECS; idx += WARPS * 32) {
             const int r = idx / (K_STEP / 8);
             const int c = (idx % (K_STEP / 8)) * 8;
-            FastllmStage16Cg(&smemW[stage][r][c], weight + size_t(ctaOut + r) * M + kBase + c);
+            FastllmStage16Cg(&smemW[stage][r][c], weight + size_t(weightRow(r)) * M + kBase + c);
         }
-        if constexpr (sizeof(InT) == 2) {
-            constexpr int A_VECS = (8 * K_STEP) / 8;
-            for (int idx = tid; idx < A_VECS; idx += WARPS * 32) {
-                const int r = idx / (K_STEP / 8);
-                const int c = (idx % (K_STEP / 8)) * 8;
-                if (r < rowN) {
-                    FastllmStage16Ca(&smemA[stage][r][c], input + size_t(rowBase + r) * M + kBase + c);
-                } else {
-                    *reinterpret_cast<int4 *>(&smemA[stage][r][c]) = {0, 0, 0, 0};
-                }
-            }
-        } else {
-            constexpr int A_VECS = (8 * K_STEP) / 4;
-            for (int idx = tid; idx < A_VECS; idx += WARPS * 32) {
-                const int r = idx / (K_STEP / 4);
-                const int c = (idx % (K_STEP / 4)) * 4;
-                if (r < rowN) {
-                    const float4 v = *reinterpret_cast<const float4 *>(input + size_t(rowBase + r) * M + kBase + c);
-                    *reinterpret_cast<half2 *>(&smemA[stage][r][c]) =
-                        __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
-                    *reinterpret_cast<half2 *>(&smemA[stage][r][c + 2]) =
-                        __halves2half2(__float2half_rn(v.z), __float2half_rn(v.w));
-                } else {
-                    *reinterpret_cast<uint2 *>(&smemA[stage][r][c]) = {0u, 0u};
-                }
+        constexpr int A_VECS = (8 * K_STEP) / 4;
+        for (int idx = tid; idx < A_VECS; idx += WARPS * 32) {
+            const int r = idx / (K_STEP / 4);
+            const int c = (idx % (K_STEP / 4)) * 4;
+            if (r < rowN) {
+                const float4 v = *reinterpret_cast<const float4 *>(input + size_t(rowBase + r) * M + kBase + c);
+                *reinterpret_cast<half2 *>(&smemA[stage][r][c]) =
+                    __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
+                *reinterpret_cast<half2 *>(&smemA[stage][r][c + 2]) =
+                    __halves2half2(__float2half_rn(v.z), __float2half_rn(v.w));
+            } else {
+                *reinterpret_cast<uint2 *>(&smemA[stage][r][c]) = {0u, 0u};
             }
         }
 #if __CUDA_ARCH__ >= 800
@@ -5988,7 +5962,6 @@ void FastllmQwen4SharedTCKernel(
     for (int step = 0; step < nSteps; ++step) {
         const int cur = step & 1, nxt = cur ^ 1;
         int4 wPref[W_ITERS];
-        int4 aPrefH = {0, 0, 0, 0};
         half2 aPrefF0 = __float22half2_rn(make_float2(0.f, 0.f)), aPrefF1 = aPrefF0;
         if (step + 1 < nSteps) {
             const int nkBase = (step + 1) * K_STEP;
@@ -5997,23 +5970,14 @@ void FastllmQwen4SharedTCKernel(
                 const int idx = tid + it * WARPS * 32;
                 const int r = idx / (K_STEP / 8);
                 const int c = (idx % (K_STEP / 8)) * 8;
-                wPref[it] = *reinterpret_cast<const int4 *>(weight + size_t(ctaOut + r) * M + nkBase + c);
+                wPref[it] = *reinterpret_cast<const int4 *>(weight + size_t(weightRow(r)) * M + nkBase + c);
             }
-            if constexpr (sizeof(InT) == 2) {
-                constexpr int A_VECS = (8 * K_STEP) / 8;
-                if (tid < A_VECS) {
-                    const int r = tid / (K_STEP / 8);
-                    const int c = (tid % (K_STEP / 8)) * 8;
-                    if (r < rowN) aPrefH = *reinterpret_cast<const int4 *>(input + size_t(rowBase + r) * M + nkBase + c);
-                }
-            } else {
-                const int r = tid / (K_STEP / 4);
-                const int c = (tid % (K_STEP / 4)) * 4;
-                if (r < rowN) {
-                    const float4 v = *reinterpret_cast<const float4 *>(input + size_t(rowBase + r) * M + nkBase + c);
-                    aPrefF0 = __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
-                    aPrefF1 = __halves2half2(__float2half_rn(v.z), __float2half_rn(v.w));
-                }
+            const int r = tid / (K_STEP / 4);
+            const int c = (tid % (K_STEP / 4)) * 4;
+            if (r < rowN) {
+                const float4 v = *reinterpret_cast<const float4 *>(input + size_t(rowBase + r) * M + nkBase + c);
+                aPrefF0 = __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
+                aPrefF1 = __halves2half2(__float2half_rn(v.z), __float2half_rn(v.w));
             }
         }
         const uint32_t wAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smemW[cur][wRow][kOff + wCol]));
@@ -6033,19 +5997,10 @@ void FastllmQwen4SharedTCKernel(
                 const int c = (idx % (K_STEP / 8)) * 8;
                 *reinterpret_cast<int4 *>(&smemW[nxt][r][c]) = wPref[it];
             }
-            if constexpr (sizeof(InT) == 2) {
-                constexpr int A_VECS = (8 * K_STEP) / 8;
-                if (tid < A_VECS) {
-                    const int r = tid / (K_STEP / 8);
-                    const int c = (tid % (K_STEP / 8)) * 8;
-                    *reinterpret_cast<int4 *>(&smemA[nxt][r][c]) = aPrefH;
-                }
-            } else {
-                const int r = tid / (K_STEP / 4);
-                const int c = (tid % (K_STEP / 4)) * 4;
-                *reinterpret_cast<half2 *>(&smemA[nxt][r][c]) = aPrefF0;
-                *reinterpret_cast<half2 *>(&smemA[nxt][r][c + 2]) = aPrefF1;
-            }
+            const int r = tid / (K_STEP / 4);
+            const int c = (tid % (K_STEP / 4)) * 4;
+            *reinterpret_cast<half2 *>(&smemA[nxt][r][c]) = aPrefF0;
+            *reinterpret_cast<half2 *>(&smemA[nxt][r][c + 2]) = aPrefF1;
             __syncthreads();
         }
     }
@@ -6058,23 +6013,48 @@ void FastllmQwen4SharedTCKernel(
     smemRed[warp][g + 8][t * 2 + 1] = d3;
     __syncthreads();
 
-    if (tid < 128) {
+    if (tid < 64) {
         const int oc = tid >> 3, r = tid & 7;
         if (r < rowN) {
             float sum = 0.f;
 #pragma unroll
             for (int w = 0; w < WARPS; ++w) sum += smemRed[w][oc][r];
-            if constexpr (APPLY_SIGMOID) {
-                sum *= (1.0f / (1.0f + expf(-gateBuf[rowBase + r])));
-            }
-            if constexpr (sizeof(OutT) == 4) {
-                output[size_t(rowBase + r) * K + ctaOut + oc] = sum;
-            } else {
-                output[size_t(rowBase + r) * K + ctaOut + oc] = __float2half_rn(sum);
-            }
+            float up = 0.0f;
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) up += smemRed[w][oc + 8][r];
+            const float x = __half2float(__float2half_rn(sum));
+            const float y = __half2float(__float2half_rn(up));
+            output[size_t(rowBase + r) * (K / 2) + ctaOut / 2 + oc] =
+                __float2half_rz((x / (1.0f + expf(-x))) * y);
         }
     }
 #endif
+}
+
+__global__ __launch_bounds__(256)
+void FastllmQwen4SharedTCKernel(
+        const float * __restrict__ input,
+        const half * __restrict__ weight,
+        half * __restrict__ output,
+        const half * __restrict__ gateW,
+        float * __restrict__ gateBuf,
+        int rows, int M, int K) {
+    Qwen4SharedTile(
+        input, weight, output, gateW, gateBuf, rows, M, K, blockIdx.x);
+}
+
+// Independent work from the same FP32 input. The router uses four warps per
+// pair of experts, unchanged from the standalone FP32 top-8 projection.
+__global__ __launch_bounds__(256) void Qwen4RouteSharedUp(
+        const float *input, const half *router, const half *up, const half *gate,
+        half *hidden, float *gates, float *logits, int *counter, int *ids, float *scores,
+        int inter, float scale) {
+    if (blockIdx.x < 64) {
+        Qwen4RouterPairs<8, false, 2>(blockIdx.x, input, router, logits, counter, ids, scores, 8, 2048, scale);
+    } else {
+        Qwen4SharedTile(
+            input, up, hidden, gate, gates, 8, 2048, 2 * inter, blockIdx.x - 64);
+    }
 }
 
 template <typename InT, typename OutT, int WARPS, bool HAS_GATE, bool APPLY_SIGMOID>
@@ -6347,66 +6327,8 @@ FastllmQwen4SharedDownDirectKernel(
         float * __restrict__ output,
         const float * __restrict__ gateBuf,
         int rows, int M, int K) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ float red[Warps][RowTiles][4][32];
-    const int ctaOut = blockIdx.x * 16;
-    const int lane = threadIdx.x;
-    const int warp = threadIdx.z;
-    const int row0 = lane >> 2;
-    const int row1 = row0 + 8;
-    const int kWord = lane & 3;
-    const uint32_t *w0Base = reinterpret_cast<const uint32_t *>(weight + size_t(ctaOut + row0) * M);
-    const uint32_t *w1Base = reinterpret_cast<const uint32_t *>(weight + size_t(ctaOut + row1) * M);
-
-    float d0[RowTiles], d1[RowTiles], d2[RowTiles], d3[RowTiles];
-#pragma unroll
-    for (int rt = 0; rt < RowTiles; ++rt) d0[rt] = d1[rt] = d2[rt] = d3[rt] = 0.f;
-
-    for (int k = warp * 16; k < M; k += Warps * 16) {
-        const int kw = k >> 1;
-        const uint32_t a0 = __ldg(w0Base + kw + kWord);
-        const uint32_t a2 = __ldg(w0Base + kw + 4 + kWord);
-        const uint32_t a1 = __ldg(w1Base + kw + kWord);
-        const uint32_t a3 = __ldg(w1Base + kw + 4 + kWord);
-#pragma unroll
-        for (int rt = 0; rt < RowTiles; ++rt) {
-            const int rIn = rt * 8 + row0;
-            uint32_t b0 = 0u, b1 = 0u;
-            if (rIn < rows) {
-                const uint32_t *inP = reinterpret_cast<const uint32_t *>(input + size_t(rIn) * M + k);
-                b0 = __ldg(inP + kWord);
-                b1 = __ldg(inP + 4 + kWord);
-            }
-            FastllmSharedMmaM16N8K16(d0[rt], d1[rt], d2[rt], d3[rt], a0, a1, a2, a3, b0, b1);
-        }
-    }
-
-#pragma unroll
-    for (int rt = 0; rt < RowTiles; ++rt) {
-        red[warp][rt][0][lane] = d0[rt];
-        red[warp][rt][1][lane] = d1[rt];
-        red[warp][rt][2][lane] = d2[rt];
-        red[warp][rt][3][lane] = d3[rt];
-    }
-    __syncthreads();
-
-    if (warp < 4) {
-        const int el = warp;
-        const int outCol = ctaOut + (lane >> 2) + (el >= 2 ? 8 : 0);
-        const int jOff = (lane & 3) * 2 + (el & 1);
-#pragma unroll
-        for (int rt = 0; rt < RowTiles; ++rt) {
-            const int r = rt * 8 + jOff;
-            if (r < rows) {
-                float tot = red[0][rt][el][lane];
-#pragma unroll
-                for (int w = 1; w < Warps; ++w) tot += red[w][rt][el][lane];
-                const float g = gateBuf[r];
-                output[size_t(r) * K + outCol] = tot * (1.f / (1.f + __expf(-g)));
-            }
-        }
-    }
-#endif
+    Qwen4SharedDownTile<Warps, RowTiles>(input, weight, output, gateBuf, rows, M, K,
+                                         blockIdx.x, threadIdx.x, threadIdx.z);
 }
 
 // Preserve the conversion used by the corresponding unfused GEMM.
@@ -6544,6 +6466,31 @@ static void ReleaseSharedWeightFp16(const fastllm::Data *weight) {
     }
 }
 #endif
+namespace fastllm {
+bool LaunchGgufRouterShared(const Data &input, const Data &router, const Data &up, const Data &down,
+                             const Data &gate, float scale, Data &ids, Data &scores, Data &hidden,
+                             Data &gates, const void *&downPtr) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    const int device = input.dataDeviceIds.front();
+    const half *w13, *w2;
+    if (!GetOrDequantSharedWeightFp16(device, up, w13) ||
+        !GetOrDequantSharedWeightFp16(device, down, w2)) return false;
+    SplitKWorkspace sc;
+    if (!sc.PrepareRaw(8 * 256, 1)) return false;
+    downPtr = w2;
+    const int inter = down.dims[1];
+    Qwen4RouteSharedUp<<<64 + inter / 8 + 1, 256, 0, cudaStreamPerThread>>>(
+        static_cast<const float *>(input.cudaData), static_cast<const half *>(router.cudaData),
+        w13, static_cast<const half *>(gate.cudaData), static_cast<half *>(hidden.cudaData),
+        static_cast<float *>(gates.cudaData), sc.partials, sc.counters, static_cast<int *>(ids.cudaData),
+        static_cast<float *>(scores.cudaData), inter, scale);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    return false;
+#endif
+}
+}
+
 bool FastllmCudaQwen4SharedExpert(
         const fastllm::Data &input, fastllm::Data &gateUpWeight,
         fastllm::Data &downWeight, fastllm::Data &gateWeight,
@@ -6653,12 +6600,20 @@ bool FastllmCudaQwen4SharedExpert(
         gateUpFp16 = static_cast<const half *>(gateUpWeight.cudaData);
         downFp16 = static_cast<const half *>(downWeight.cudaData);
     }
+    const bool useSharedTc = rows >= sharedMinRows && rows <= sharedMaxRows && FastllmCudaRuntimeArch() >= 75 &&
+        inputWidth >= 1024 && (inputWidth % 128) == 0 && (intermediate % 64) == 0 &&
+        ((reinterpret_cast<uintptr_t>(gateUpFp16) |
+          reinterpret_cast<uintptr_t>(downFp16) |
+          reinterpret_cast<uintptr_t>(gateWeight.cudaData)) & 15) == 0;
+    const bool fusedSwiGlu = useSharedTc && rows <= 16 && FastllmCudaRuntimeArch() >= 120;
 #else
     if (isGgufShared) return false;
+    constexpr bool fusedSwiGlu = false;
 #endif
     Data *outputs[] = {&gateUp, &hidden, &gate, &output};
     const int widths[] = {2 * intermediate, intermediate, 1, inputWidth};
-    for (int i = 0; i < 4; ++i) {
+    // The fused projection writes hidden directly, without a gate/up tensor.
+    for (int i = fusedSwiGlu ? 1 : 0; i < 4; ++i) {
         outputs[i]->ToDevice(DataDevice::CUDA, input.dataDeviceIds, false);
         auto dims = input.dims;
         dims.back() = widths[i];
@@ -6666,11 +6621,7 @@ bool FastllmCudaQwen4SharedExpert(
         outputs[i]->Allocate(false);
     }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-    if (rows >= sharedMinRows && rows <= sharedMaxRows && FastllmCudaRuntimeArch() >= 75 &&
-        inputWidth >= 1024 && (inputWidth % 128) == 0 && (intermediate % 64) == 0 &&
-        ((reinterpret_cast<uintptr_t>(gateUpFp16) |
-          reinterpret_cast<uintptr_t>(downFp16) |
-          reinterpret_cast<uintptr_t>(gateWeight.cudaData)) & 15) == 0) {
+    if (useSharedTc) {
         if (FastllmCudaRuntimeArch() == 75) {
             static std::atomic<uint64_t> sharedCarveoutMask{0};
             const int dev = FastllmCudaGetDevice();
@@ -6681,8 +6632,6 @@ bool FastllmCudaQwen4SharedExpert(
                         cudaGetLastError();
                     }
                 };
-                setMax((const void*)FastllmQwen4SharedTCKernel<float, half, 8, true, false>);
-                setMax((const void*)FastllmQwen4SharedTCKernel<half, float, 4, false, true>);
                 setMax((const void*)FastllmQwen4SharedTC16Kernel<float, half, 8, true, false>);
                 setMax((const void*)FastllmQwen4SharedTC16Kernel<half, float, 4, false, true>);
                 setMax((const void*)FastllmGemmFp32Fp16RouterTCKernel<4, 4, 1, 8, false>);
@@ -6690,15 +6639,13 @@ bool FastllmCudaQwen4SharedExpert(
                 sharedCarveoutMask.fetch_or(1ULL << dev, std::memory_order_relaxed);
             }
         }
-        if (rows <= 16 && FastllmCudaRuntimeArch() >= 120) {
+        if (fusedSwiGlu) {
             const unsigned nTiles8 = (unsigned)((rows + 7) / 8);
-            FastllmQwen4SharedTCKernel<float, half, 8, true, false>
+            FastllmQwen4SharedTCKernel
                 <<<dim3((2 * intermediate) / 16 + 1, nTiles8), 256, 0, cudaStreamPerThread>>>(
                     (const float *)input.cudaData, gateUpFp16,
-                    (half *)gateUp.cudaData, (const half *)gateWeight.cudaData,
+                    (half *)hidden.cudaData, (const half *)gateWeight.cudaData,
                     (float *)gate.cudaData, (int)rows, inputWidth, 2 * intermediate);
-            SharedSwigluToHalf<<<dim3((intermediate + 255) / 256, (unsigned)rows), 256, 0, cudaStreamPerThread>>>(
-                (const half *)gateUp.cudaData, (half *)hidden.cudaData, intermediate);
             if (rows <= 8) {
                 FastllmQwen4SharedDownDirectKernel<8, 1>
                     <<<dim3(inputWidth / 16, 1), dim3(32, 1, 8), 0, cudaStreamPerThread>>>(

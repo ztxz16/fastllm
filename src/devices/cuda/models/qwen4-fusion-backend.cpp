@@ -18,6 +18,7 @@
 #include "devices/cuda/qwen4-decode-fusion.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
+#include "../moe/fastllm-moe-gguf-resident.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "utils/kernel_registry.h"
@@ -111,6 +112,8 @@ bool TryDecodeExpertsWithShared(const Data &input, const Data &index, const Data
                                 const Data &shared, Data &output, Data &gateUp, Data &middle, Data &metadata,
                                 std::vector<Data *> &weights, int layer, bool halfReduction) {
     const int count = int(weights.size());
+    if (!halfReduction && count > 2 && weights[2] && weights[2]->dataType == DATA_GGUF_FORMAT)
+        return TryGgufExpertsWithShared(input, index, score, shared, output, middle, weights.data(), count, layer);
     return (halfReduction && FastllmCudaTryNvfp4MarlinAddShared(
                 input, index, score, shared, output, gateUp, middle, weights.data(), count, layer, true)) ||
            FastllmCudaTrySm70DecodeAddShared(

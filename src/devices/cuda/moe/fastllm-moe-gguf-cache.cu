@@ -9,6 +9,8 @@
 #include "fastllm-cuda.cuh"
 #include "fastllm-moe-stages.cuh"
 #include "fastllm-moe-gguf-common.cuh"
+#include "fastllm-moe-gguf-resident.h"
+#include "../linear/fastllm-qwen4-shared-down.cuh"
 #include "../gguf_mmq/fastllm-gguf-moe-glm5.h"
 #include "fastllm-moe-gguf-q8.cuh"
 #include "fastllm-moe-route-groups.cuh"
@@ -238,13 +240,11 @@ __device__ __forceinline__ const uint8_t *ExpertWeight(
 }
 
 template<typename T>
-__global__ void QuantizeQ8(const T *input, block_q8_1 *output, int columns,
-                          const int32_t *activeRoutes = nullptr) {
-    if (activeRoutes && blockIdx.y >= *activeRoutes) return;
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+__device__ __forceinline__ void QuantizeQ8Tile(const T *input, block_q8_1 *output, int columns,
+                                               int row, int c) {
     // A complete warp owns a Q8_1 block. columns is divisible by 32.
     if (c >= columns) return;
-    const float x = float(input[size_t(blockIdx.y)*columns + c]);
+    const float x = float(input[size_t(row)*columns + c]);
     float maximum = fabsf(x), sum = x;
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) {
@@ -252,9 +252,16 @@ __global__ void QuantizeQ8(const T *input, block_q8_1 *output, int columns,
         sum += __shfl_xor_sync(0xffffffff, sum, mask);
     }
     const float scale = maximum / 127.0f;
-    auto &q = output[size_t(blockIdx.y)*(columns/32) + c/32];
+    auto &q = output[size_t(row)*(columns/32) + c/32];
     q.qs[c%32] = maximum == 0 ? 0 : int8_t(roundf(x / scale));
     if (c%32 == 0) q.ds = __floats2half2_rn(scale, sum);
+}
+
+template<typename T>
+__global__ void QuantizeQ8(const T *input, block_q8_1 *output, int columns,
+                          const int32_t *activeRoutes = nullptr) {
+    if (activeRoutes && blockIdx.y >= *activeRoutes) return;
+    QuantizeQ8Tile(input, output, columns, blockIdx.y, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
 template<ggml_type Type, typename T, bool IsGate, typename View, int ThreadsPerRow = 32, bool ExactWarp = false>
@@ -363,7 +370,7 @@ void LaunchQ8Down(const block_q8_1 *input, T *gate, float *partial,
 
 template<typename T>
 __global__ void Q8Reduce(const float *partial, T *output, const float *scores,
-                         int hidden, int topk) {
+                         int hidden, int topk, const float *shared = nullptr) {
     const int row = blockIdx.x*blockDim.x + threadIdx.x;
     if (row >= hidden) return;
     float sum = 0;
@@ -371,7 +378,9 @@ __global__ void Q8Reduce(const float *partial, T *output, const float *scores,
     const int firstRoute = blockIdx.y * topk;
     for (int route = firstRoute; route < firstRoute + topk; ++route)
         sum += partial[size_t(route)*hidden + row]*scores[route];
-    output[size_t(blockIdx.y)*hidden + row] = DequantizeCast<T>::cast(sum);
+    const size_t dst = size_t(blockIdx.y) * hidden + row;
+    if (shared) sum += shared[dst];
+    output[dst] = DequantizeCast<T>::cast(sum);
 }
 
 template<ggml_type type, typename T>
@@ -1521,6 +1530,87 @@ void FastllmCudaReleaseMoeGGUFResident(const fastllm::Data *weight) {
     // cudaFree runs outside the registry lock, on the allocation's own GPU.
 }
 
+static bool TryResidentKBatch(const fastllm::Data &input, fastllm::Data &output, fastllm::Data &workspace,
+                              const ResidentLayer &layer, const int32_t *indices, const float *scores,
+                              int topk, int device, const float *shared = nullptr, int region = -1) {
+    using fastllm_gguf_moe::AllocateTensor;
+    const int rows = input.dims[0];
+    if (!kbatch_moe::IsKBatchSupported(layer.gateType, layer.downType, layer.hidden, layer.inter)) return false;
+    const size_t bytes = kbatch_moe::KBatchWorkspaceBytes(rows, layer.hidden, layer.inter, topk);
+    if (!bytes || bytes > size_t(INT32_MAX)) return false;
+    AllocateTensor(output, input.dataType, {rows, layer.hidden}, device);
+    AllocateTensor(workspace, fastllm::INT8, {int(bytes)}, device);
+    const ResidentView view{static_cast<const uint8_t *const *>(layer.table), indices,
+        layer.experts, layer.gateType, layer.downType, layer.hidden, layer.inter, workspace.cudaData, bytes};
+    switch (input.dataType) {
+        case fastllm::FLOAT32: return kbatch_moe::TryRunKBatch<float>(input, output, view, scores, rows, topk, shared, region);
+        case fastllm::FLOAT16: return kbatch_moe::TryRunKBatch<half>(input, output, view, scores, rows, topk);
+        case fastllm::BFLOAT16: return kbatch_moe::TryRunKBatch<__nv_bfloat16>(input, output, view, scores, rows, topk);
+        default: return false;
+    }
+}
+
+bool fastllm::TryGgufRoutedMoe(const Data &input, const Data &router, const Data &up, const Data &down,
+                      const Data &gate, Data **weights, int count, float scale,
+                      Data &ids, Data &scores, Data &output, Data &workspace, Data &shared) {
+    using fastllm_gguf_moe::AllocateTensor;
+    // The packed path keeps the same FP32 router, FP16 shared expert, Q8_1
+    // activations and top-k accumulation as the unfused resident implementation.
+    if (count != 514 || !weights || !weights[2] || weights[2]->dataType != DATA_GGUF_FORMAT ||
+        input.dataType != FLOAT32 || input.dims != std::vector<int>{8, 2048} ||
+        weights[0] || weights[1] || !weights[3] || router.dataType != FLOAT16 || gate.dataType != FLOAT16 ||
+        router.dims != std::vector<int>{256, 2048} || gate.dims != std::vector<int>{1, 2048} ||
+        down.dims.size() != 2 || down.dims[0] != 2048 || down.dims[1] <= 0 || down.dims[1] % 64 ||
+        up.dims != std::vector<int>{2 * down.dims[1], 2048}) return false;
+    const int device = FastllmCudaGetDevice();
+    for (const Data *d : {&input, &router, &gate, &up, &down}) {
+        if (d->dataDevice != CUDA || !d->cudaData || d->multiDeviceData || d->dataDeviceIds.size() != 1 ||
+            d->dataDeviceIds.front() != device || (uintptr_t(d->cudaData) & 15)) return false;
+    }
+    auto layer = GetResidentLayer(weights, count, device);
+    if (!layer || layer->hidden != 2048 || layer->inter != 512 || layer->experts != 256 ||
+        !kbatch_moe::IsKBatchSupported(layer->gateType, layer->downType, 2048, layer->inter)) return false;
+    const size_t bytes = kbatch_moe::KBatchWorkspaceBytes(8, 2048, layer->inter, 8, true);
+    if (!bytes || bytes > INT32_MAX) return false;
+    Data hidden, gates;
+    AllocateTensor(hidden, FLOAT16, {8, down.dims[1]}, device);
+    AllocateTensor(gates, FLOAT32, {8}, device);
+    AllocateTensor(ids, INT32, {8, 8}, device);
+    AllocateTensor(scores, FLOAT32, {8, 8}, device);
+    AllocateTensor(output, FLOAT32, input.dims, device);
+    AllocateTensor(shared, FLOAT32, input.dims, device);
+    AllocateTensor(workspace, INT8, {int(bytes)}, device);
+    const void *w2 = nullptr;
+    if (!LaunchGgufRouterShared(input, router, up, down, gate, scale, ids, scores, hidden, gates, w2)) return false;
+    const ResidentView view{static_cast<const uint8_t *const *>(layer->table), static_cast<const int *>(ids.cudaData),
+        layer->experts, layer->gateType, layer->downType, 2048, layer->inter, workspace.cudaData, bytes};
+    const kbatch_moe::SharedDown branch{static_cast<const half *>(hidden.cudaData), static_cast<const half *>(w2),
+        static_cast<float *>(shared.cudaData), static_cast<const float *>(gates.cudaData), down.dims[1]};
+    return kbatch_moe::TryRunKBatch<float>(input, output, view, static_cast<const float *>(scores.cudaData),
+                                            8, 8, nullptr, -1, branch);
+}
+
+bool fastllm::TryGgufExpertsWithShared(const Data &input, const Data &index, const Data &score,
+                                      const Data &shared, Data &output, Data &workspace,
+                                      Data **weights, int count, int region) {
+    if (count < 4 || count % 2 || !weights || weights[0] || weights[1] || !weights[2] || !weights[3] ||
+        weights[2]->dataType != DATA_GGUF_FORMAT || weights[2]->dims.size() != 2 ||
+        input.dims.size() != 2 || input.dims[0] <= 0 || input.dims[0] > 32 ||
+        input.dims[1] != weights[2]->dims[1] || shared.Count(0) != input.Count(0) ||
+        index.dims.size() != 2 || index.dims[0] != input.dims[0] || score.dims != index.dims ||
+        index.dims[1] < 1 || index.dims[1] > 32) return false;
+    const int device = FastllmCudaGetDevice();
+    auto local = [&](const Data &d, DataType type) {
+        return d.dataType == type && d.dataDevice == CUDA && d.cudaData && !d.multiDeviceData &&
+               d.dataDeviceIds.size() == 1 && d.dataDeviceIds.front() == device;
+    };
+    if (!local(input, FLOAT32) || !local(shared, FLOAT32) || !local(index, INT32) ||
+        !local(score, FLOAT32) || !local(*weights[2], DATA_GGUF_FORMAT)) return false;
+    auto layer = GetResidentLayer(weights, count, device);
+    return layer && TryResidentKBatch(input, output, workspace, *layer, static_cast<const int32_t *>(index.cudaData),
+        static_cast<const float *>(score.cudaData), index.dims[1], device, static_cast<const float *>(shared.cudaData), region);
+}
+
 bool FastllmCudaMergeMOEGGUFResidentIndexed(
         const fastllm::Data &input, fastllm::Data &gate,
         fastllm::Data &workspace, fastllm::Data &output,
@@ -1576,24 +1666,7 @@ bool FastllmCudaMergeMOEGGUFResidentIndexed(
         }
         return true;
     }
-    if (kbatch_moe::IsKBatchSupported(layer->gateType, layer->downType, layer->hidden, layer->inter)) {
-        const size_t kbBytes = kbatch_moe::KBatchWorkspaceBytes(rows, layer->hidden, layer->inter, topk);
-        if (kbBytes && kbBytes <= size_t(INT32_MAX)) {
-            AllocateTensor(output, input.dataType, {rows, layer->hidden}, device);
-            AllocateTensor(workspace, fastllm::INT8, {int(kbBytes)}, device);
-            const ResidentView view{static_cast<const uint8_t *const *>(layer->table), indices,
-                layer->experts, layer->gateType, layer->downType, layer->hidden, layer->inter,
-                workspace.cudaData, kbBytes};
-            bool ok = false;
-            switch (input.dataType) {
-                case fastllm::FLOAT32: ok = kbatch_moe::TryRunKBatch<float>(input, output, view, scores, rows, topk); break;
-                case fastllm::FLOAT16: ok = kbatch_moe::TryRunKBatch<half>(input, output, view, scores, rows, topk); break;
-                case fastllm::BFLOAT16: ok = kbatch_moe::TryRunKBatch<__nv_bfloat16>(input, output, view, scores, rows, topk); break;
-                default: break;
-            }
-            if (ok) return true;
-        }
-    }
+    if (TryResidentKBatch(input, output, workspace, *layer, indices, scores, topk, device)) return true;
     const int routes = rows * topk;
     AllocateTensor(gate, input.dataType, {routes, layer->inter}, device);
     AllocateTensor(output, input.dataType, {rows, layer->hidden}, device);

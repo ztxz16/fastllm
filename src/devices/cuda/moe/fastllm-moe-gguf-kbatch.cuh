@@ -1,12 +1,7 @@
 #pragma once
 
-// Grouped small-batch (rows 1..32) Q4_K / Q5_K / Q6_K / IQ3_S / IQ4_XS MoE kernels
-// with cross-route expert weight reuse and fused Gate+Up+SwiGLU -> Q8_1 output.
-// Uses coalesced 128-bit weight loads (KBlockDecoded32V2, zero smem copy) for
-// SingleGateQuant, SingleDown, and GroupedDown (REG<=64, STACK=0), and
-// shared-memory broadcast + compact decoder for GroupedGateQuant.
-// 100% device-side & CUDA-Graph capture safe; preserves original GGUF buffers.
-
+// Resident K/IQ experts. Group routes on the device, reuse each packed
+// weight tile across tokens, and feed SwiGLU directly to the Q8_1 down path.
 namespace kbatch_moe {
 
 static __device__ __forceinline__ uint4 load_u4_b4(const uint8_t *p) {
@@ -84,78 +79,22 @@ static __device__ __forceinline__ int2 UnpackIQ4Const(int q4) {
     return make_int2(__byte_perm(v3, v4, 0x6420), __byte_perm(v3, v4, 0x7531));
 }
 
-// Compact 10-register decoder for multi-token GroupedGateQuant with shared Q8_1 inputs.
+// Decode one 32-element sub-block of an IQ superblock.
 template<ggml_type Type>
-struct KBlockDecoded32 {
+struct IQBlock32 {
     int values[8];
     float scale;
-    float extra;
 
-    __device__ __forceinline__ KBlockDecoded32(const void *weight, int k, const uint32_t *sGrid = nullptr) {
+    __device__ __forceinline__ IQBlock32(const void *weight, int blk, int sub, const uint32_t *sGrid) {
         using namespace gguf_cache_q8;
-        const int blk = k >> 3;
-        const int sub = k & 7;
-        if constexpr (Type == GGML_TYPE_Q4_K) {
-            const auto &q = static_cast<const block_q4_K *>(weight)[blk];
-            const int chunk = sub >> 1;
-            const int shift = (sub & 1) * 4;
-            const uint8_t *qs = q.qs + chunk * 32;
-            uint8_t sc, m;
-            get_scale_min_k4(sub, q.scales, sc, m);
-            const float2 dm = __half22float2(__ldg(&q.dm));
-            scale = dm.x * float(sc);
-            extra = dm.y * float(m);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                values[j] = (get_int_b4(qs, j) >> shift) & 0x0F0F0F0Fu;
-            }
-        } else if constexpr (Type == GGML_TYPE_Q5_K) {
-            const auto &q = static_cast<const block_q5_K *>(weight)[blk];
-            const int chunk = sub >> 1;
-            const int shift = (sub & 1) * 4;
-            const uint8_t *qs = q.qs + chunk * 32;
-            uint8_t sc, m;
-            get_scale_min_k4(sub, q.scales, sc, m);
-            const float2 dm = __half22float2(__ldg(&q.dm));
-            scale = dm.x * float(sc);
-            extra = dm.y * float(m);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uint32_t lo = (get_int_b4(qs, j) >> shift) & 0x0F0F0F0Fu;
-                const uint32_t hi = ((get_int_b4(q.qh, j) >> sub) & 0x01010101u) << 4;
-                values[j] = int(lo | hi);
-            }
-        } else if constexpr (Type == GGML_TYPE_Q6_K) {
-            const auto &q = static_cast<const block_q6_K *>(weight)[blk];
-            const int half128 = sub >> 2;
-            const int quarter = sub & 3;
-            const uint8_t *qlSrc = q.ql + half128 * 64 + (quarter & 1) * 32;
-            const uint8_t *qhSrc = q.qh + half128 * 32;
-            const int qlShift = (quarter & 2) * 2;
-            const int qhShift = quarter * 2;
-            const float d = __half2float(__ldg(&q.d));
-            scale = d * float(__ldg(&q.scales[2 * sub + 0]));
-            extra = d * float(__ldg(&q.scales[2 * sub + 1]));
-            const uint4 ql0 = load_u4_b2(qlSrc);
-            const uint4 ql1 = load_u4_b2(qlSrc + 16);
-            const uint4 qh0 = load_u4_b2(qhSrc);
-            const uint4 qh1 = load_u4_b2(qhSrc + 16);
-            const uint32_t wl[8] = {ql0.x, ql0.y, ql0.z, ql0.w, ql1.x, ql1.y, ql1.z, ql1.w};
-            const uint32_t wh[8] = {qh0.x, qh0.y, qh0.z, qh0.w, qh1.x, qh1.y, qh1.z, qh1.w};
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uint32_t vl = (wl[j] >> qlShift) & 0x0F0F0F0Fu;
-                const uint32_t vh = ((wh[j] >> qhShift) & 0x03030303u) << 4;
-                values[j] = __vsubss4(int(vl | vh), 0x20202020);
-            }
-        } else if constexpr (Type == GGML_TYPE_IQ3_S) {
+        static_assert(Type == GGML_TYPE_IQ3_S || Type == GGML_TYPE_IQ3_XXS || Type == GGML_TYPE_IQ4_XS);
+        if constexpr (Type == GGML_TYPE_IQ3_S) {
             const auto &q = static_cast<const block_iq3_s *>(weight)[blk];
             const uint2 idx2 = load_u2_b2(q.qs + 8 * sub);
             const uint32_t signs = load_u1_b2(q.signs + 4 * sub);
             const uint32_t high = uint32_t(__ldg(&q.qh[sub]));
             const int lo = 1 + 2 * ((__ldg(&q.scales[sub >> 1]) >> (4 * (sub & 1))) & 15);
             scale = __half2float(__ldg(&q.d)) * float(lo);
-            extra = 0.0f;
             const uint32_t *g = sGrid ? sGrid : iq3s_grid;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -174,7 +113,6 @@ struct KBlockDecoded32 {
             const uint2 idx2 = load_u2_b2(q.qs + 8 * sub);
             const uint32_t aux = load_u1_b2(q.qs + 64 + 4 * sub);
             scale = __half2float(__ldg(&q.d)) * (0.5f + float(aux >> 28)) * 0.5f;
-            extra = 0.0f;
             const uint32_t *g = sGrid ? sGrid : iq3xxs_grid;
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
@@ -192,7 +130,6 @@ struct KBlockDecoded32 {
             const int sc = (((__ldg(&q.scales_l[sub >> 1]) >> (4 * (sub & 1))) & 15) |
                             (((__ldg(&q.scales_h) >> (2 * sub)) & 3) << 4)) - 32;
             scale = __half2float(__ldg(&q.d)) * float(sc);
-            extra = 0.0f;
             const uint4 qv = load_u4_b8(q.qs + 16 * sub);
             const uint32_t w[4] = {qv.x, qv.y, qv.z, qv.w};
 #pragma unroll
@@ -203,81 +140,45 @@ struct KBlockDecoded32 {
             }
         }
     }
-
-    __device__ __forceinline__ float Dot(const block_q8_1 &x) const {
-        using namespace gguf_cache_q8;
-        if constexpr (Type == GGML_TYPE_Q6_K) {
-            int a = 0, b = 0;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) a = ggml_cuda_dp4a(values[j], get_int_b4(x.qs, j), a);
-#pragma unroll
-            for (int j = 4; j < 8; ++j) b = ggml_cuda_dp4a(values[j], get_int_b4(x.qs, j), b);
-            return __low2float(x.ds) * (scale * float(a) + extra * float(b));
-        } else if constexpr (Type == GGML_TYPE_IQ3_S || Type == GGML_TYPE_IQ3_XXS || Type == GGML_TYPE_IQ4_XS) {
-            int sumi = 0;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(values[j], get_int_b4(x.qs, j), sumi);
-            return (scale * __low2float(x.ds)) * float(sumi);
-        } else {
-            int sumi = 0;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(values[j], get_int_b4(x.qs, j), sumi);
-            const float2 ds = __half22float2(x.ds);
-            return (scale * ds.x) * float(sumi) - extra * ds.y;
-        }
-    }
 };
 
-// Coalesced 8-lane 128-bit superblock decoder (zero redundant nibble loads,
-// 100% coalesced 128B transactions) for Down & Single kernels.
+// Eight lanes cooperate on each 256-element weight block.
 template<ggml_type Type>
-struct KBlockDecoded32V2 {
+struct KBlockLane {
     int lo[4];
     int hi[4];
     float dLo, dHi;
     float mLo, mHi;
     int subLo, subHi, half16;
 
-    __device__ __forceinline__ KBlockDecoded32V2(const void *weight, int blk, int lane, const uint32_t *sGrid = nullptr) {
+    __device__ __forceinline__ KBlockLane(const void *weight, int blk, int lane, const uint32_t *sGrid = nullptr) {
         using namespace gguf_cache_q8;
-        if constexpr (Type == GGML_TYPE_Q4_K) {
-            const auto &q = static_cast<const block_q4_K *>(weight)[blk];
-            const int chunk = lane >> 1;
+        if constexpr (Type == GGML_TYPE_Q4_K || Type == GGML_TYPE_Q5_K) {
+            using Block = std::conditional_t<Type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
+            const auto &q = static_cast<const Block *>(weight)[blk];
+            // Both formats start with the same 16-byte header. Decode the
+            // scales/minima for two adjacent sub-blocks in parallel.
+            static_assert(offsetof(Block, scales) == 4);
+            const uint4 header = load_u4_b4(reinterpret_cast<const uint8_t *>(&q));
+            const float2 dm = __half22float2(__halves2half2(__ushort_as_half(header.x & 0xffffu),
+                                                            __ushort_as_half(header.x >> 16)));
             half16 = lane & 1;
-            subLo = chunk << 1;
+            subLo = lane & 6;
             subHi = subLo + 1;
-            uint8_t sc0, mn0, sc1, mn1;
-            get_scale_min_k4(subLo, q.scales, sc0, mn0);
-            get_scale_min_k4(subHi, q.scales, sc1, mn1);
-            const float2 dm = __half22float2(__ldg(&q.dm));
-            dLo = dm.x * float(sc0);
-            dHi = dm.x * float(sc1);
-            mLo = half16 == 0 ? (dm.y * float(mn0)) : 0.0f;
-            mHi = half16 == 0 ? (dm.y * float(mn1)) : 0.0f;
+            const int shift = (lane & 2) * 8;
+            const uint32_t loS = header.y >> shift, loM = header.z >> shift, high = header.w >> shift;
+            const uint32_t scales = lane < 4 ? loS & 0x3f3fu :
+                (high & 0x0f0fu) | ((loS >> 2) & 0x3030u);
+            const uint32_t mins = lane < 4 ? loM & 0x3f3fu :
+                ((high >> 4) & 0x0f0fu) | ((loM >> 2) & 0x3030u);
+            dLo = dm.x * float(scales & 63);
+            dHi = dm.x * float(scales >> 8);
+            mLo = half16 ? 0.0f : dm.y * float(mins & 63);
+            mHi = half16 ? 0.0f : dm.y * float(mins >> 8);
             const uint4 qv = load_u4_b4(q.qs + lane * 16);
             const uint32_t w[4] = {qv.x, qv.y, qv.z, qv.w};
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                lo[j] = int(w[j] & 0x0F0F0F0Fu);
-                hi[j] = int((w[j] >> 4) & 0x0F0F0F0Fu);
-            }
-        } else if constexpr (Type == GGML_TYPE_Q5_K) {
-            const auto &q = static_cast<const block_q5_K *>(weight)[blk];
-            const int chunk = lane >> 1;
-            half16 = lane & 1;
-            subLo = chunk << 1;
-            subHi = subLo + 1;
-            uint8_t sc0, mn0, sc1, mn1;
-            get_scale_min_k4(subLo, q.scales, sc0, mn0);
-            get_scale_min_k4(subHi, q.scales, sc1, mn1);
-            const float2 dm = __half22float2(__ldg(&q.dm));
-            dLo = dm.x * float(sc0);
-            dHi = dm.x * float(sc1);
-            mLo = half16 == 0 ? (dm.y * float(mn0)) : 0.0f;
-            mHi = half16 == 0 ? (dm.y * float(mn1)) : 0.0f;
-            const uint4 qv = load_u4_b4(q.qs + lane * 16);
-            const uint4 hv = load_u4_b4(q.qh + half16 * 16);
-            const uint32_t w[4] = {qv.x, qv.y, qv.z, qv.w};
+            uint4 hv{};
+            if constexpr (Type == GGML_TYPE_Q5_K) hv = load_u4_b4(q.qh + half16 * 16);
             const uint32_t h[4] = {hv.x, hv.y, hv.z, hv.w};
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -311,8 +212,7 @@ struct KBlockDecoded32V2 {
                 hi[j] = __vsubss4(int(v1), 0x20202020);
             }
         } else {
-            // IQ3_S and IQ4_XS are already 100% coalesced across lane 0..7 in KBlockDecoded32.
-            KBlockDecoded32<Type> dec(weight, (blk << 3) + lane, sGrid);
+            IQBlock32<Type> dec(weight, blk, lane, sGrid);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 lo[j] = dec.values[j];
@@ -333,13 +233,13 @@ struct KBlockDecoded32V2 {
         if constexpr (Type == GGML_TYPE_IQ3_S || Type == GGML_TYPE_IQ3_XXS || Type == GGML_TYPE_IQ4_XS) {
             const block_q8_1 &x0 = xBase[subLo];
             const int *xq = reinterpret_cast<const int *>(x0.qs);
-            int sumi = 0;
+            int a = 0, b = 0;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                sumi = ggml_cuda_dp4a(lo[j], __ldg(xq + j), sumi);
-                sumi = ggml_cuda_dp4a(hi[j], __ldg(xq + 4 + j), sumi);
+                a = ggml_cuda_dp4a(lo[j], __ldg(xq + j), a);
+                b = ggml_cuda_dp4a(hi[j], __ldg(xq + 4 + j), b);
             }
-            return (dLo * __low2float(__ldg(&x0.ds))) * float(sumi);
+            return (dLo * __low2float(__ldg(&x0.ds))) * float(a + b);
         } else {
             const block_q8_1 &x0 = xBase[subLo];
             const block_q8_1 &x1 = xBase[subHi];
@@ -365,6 +265,77 @@ struct KBlockDecoded32V2 {
     }
 };
 
+struct SharedDown {
+    const half *hidden, *weight;
+    float *output;
+    const float *gate;
+    int width;
+};
+
+// Resident weights have dense expert IDs. Build the entire CSR map in one
+// CTA alongside the independent input quantization CTAs. The two consumers
+// scatter by route ID, so reduction still runs in the original top-k order.
+template<typename T, bool WithShared = false>
+__global__ void KBatchPrepare(const T *input, block_q8_1 *qInput, ResidentView view,
+                              float *partial, fastllm::moe_routes::Plan plan, int routes, int tileLog2, SharedDown shared = {}) {
+    constexpr int Threads = fastllm::moe_routes::GroupThreads;
+    const int i = threadIdx.x;
+    if constexpr (WithShared) {
+        const int first = gridDim.x - view.hidden / 16;
+        if (blockIdx.x >= first) {
+            Qwen4SharedDownTile<8, 1>(shared.hidden, shared.weight, shared.output, shared.gate, 8, shared.width,
+                                      view.hidden, blockIdx.x - first, i & 31, i >> 5);
+            return;
+        }
+    }
+    if (blockIdx.x) {
+        const int tile = blockIdx.x - 1;
+        const int width = (view.hidden + Threads - 1) / Threads;
+        QuantizeQ8Tile(input, qInput, view.hidden, tile / width, tile % width * Threads + i);
+        return;
+    }
+
+    using Scan = cub::BlockScan<int, Threads>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ int offsets[Threads], ids[Threads];
+    offsets[i] = 0;
+    const int id = i < routes && ExpertWeight<true>(view, i) ? view.indices[i] : -1;
+    ids[i] = id;
+    __syncthreads();
+    if (id >= 0) atomicAdd(offsets + id, 1);
+    __syncthreads();
+    // Assign one CTA per token tile instead of serializing all tiles of a
+    // hot expert. Dispatch repeated experts before the cheaper singletons.
+    // The scan packs three disjoint counters, each bounded by GroupThreads.
+    constexpr int bits = 9, mask = (1 << bits) - 1;
+    static_assert(Threads <= mask);
+    const int count = offsets[i];
+    const int repeated = count > 1 ? count : 0;
+    const int tileSize = 1 << tileLog2;
+    const int tiles = (repeated + tileSize - 1) >> tileLog2;
+    int prefix, total;
+    Scan(scan).ExclusiveSum(repeated | (tiles << bits) | ((count == 1) << (2 * bits)), prefix, total);
+    const int groupedRows = total & mask, groupedTiles = (total >> bits) & mask;
+    const int priorSingles = prefix >> (2 * bits);
+    const int offset = count == 1 ? groupedRows + priorSingles : (prefix & mask);
+    const int tile = count == 1 ? groupedTiles + priorSingles : ((prefix >> bits) & mask);
+    offsets[i] = offset;
+    for (int j = 0; j < count; j += tileSize) plan.starts[tile + (j >> tileLog2)] = offset + j;
+    if (!i) {
+        const int singles = total >> (2 * bits);
+        *plan.groups = groupedTiles + singles;
+        plan.starts[groupedTiles + singles] = groupedRows + singles;
+    }
+    __syncthreads();
+    if (id >= 0) {
+        int pos = offsets[id];
+        for (int j = 0; j < i; ++j) pos += ids[j] == id;
+        plan.entries[pos] = i;
+    } else if (partial && i < routes) {
+        for (int c = 0; c < view.hidden; ++c) partial[size_t(i) * view.hidden + c] = 0.0f;
+    }
+}
+
 template<typename View>
 __global__ void BindKBatchGroups(View view, float *partial, uint64_t *keys, int *entries, int first) {
     const int r = first + blockIdx.x;
@@ -380,7 +351,7 @@ __global__ void BindKBatchGroups(View view, float *partial, uint64_t *keys, int 
 }
 
 // Parallel Gate||Up (512 threads = 16 threads/row: lanes 0..7 do gate, lanes 8..15 do up).
-// Uses direct L1/L2 __ldg on Q8_1 inputs (<=72 KB across all 32 tokens), KBlockDecoded32V2
+// Uses direct L1/L2 __ldg on Q8_1 inputs (<=72 KB across all 32 tokens), KBlockLane
 // coalesced loads, dedicated nTok==1 fast path, and zero stack frame (REG<=52, STK=0).
 template<ggml_type Type, typename T, typename View, int Tile>
 __global__ void KBatchGroupedGateQuant(
@@ -429,7 +400,7 @@ __global__ void KBatchGroupedGateQuant(
             float acc = 0.0f;
             const block_q8_1 *x0 = input + size_t(sToks[0]) * blocksPerRow;
             for (int b = 0; b < kBlocks; ++b) {
-                KBlockDecoded32V2<Type> dw(wPtr, b, lane, gridPtr);
+                KBlockLane<Type> dw(wPtr, b, lane, gridPtr);
                 acc += dw.Dot(x0 + (b << 3));
             }
 #pragma unroll
@@ -446,7 +417,7 @@ __global__ void KBatchGroupedGateQuant(
             float acc[Tile]{};
             for (int b = 0; b < kBlocks; ++b) {
                 const int bOff = b << 3;
-                KBlockDecoded32V2<Type> dw(wPtr, b, lane, gridPtr);
+                KBlockLane<Type> dw(wPtr, b, lane, gridPtr);
 #pragma unroll
                 for (int j = 0; j < Tile; ++j) {
                     if (j < nTok) acc[j] += dw.Dot(input + size_t(sToks[j]) * blocksPerRow + bOff);
@@ -531,14 +502,14 @@ __global__ void KBatchGroupedDown(
             float a0 = 0.0f;
             const block_q8_1 *x0 = qGate + size_t(sRoutes[0]) * blocksPerRow;
             for (int b = 0; b < kBlocks; ++b) {
-                KBlockDecoded32V2<Type> dd(downPtr, b, lane, gridPtr);
+                KBlockLane<Type> dd(downPtr, b, lane, gridPtr);
                 a0 += dd.Dot(x0 + (b << 3));
             }
             acc[0] = a0;
         } else {
             for (int b = 0; b < kBlocks; ++b) {
                 const int bOff = b << 3;
-                KBlockDecoded32V2<Type> dd(downPtr, b, lane, gridPtr);
+                KBlockLane<Type> dd(downPtr, b, lane, gridPtr);
 #pragma unroll
                 for (int j = 0; j < Tile; ++j) {
                     if (j < nTok) acc[j] += dd.Dot(qGate + size_t(sRoutes[j]) * blocksPerRow + bOff);
@@ -561,6 +532,42 @@ __global__ void KBatchGroupedDown(
             }
         }
         if (first + Tile < end) __syncthreads();
+    }
+}
+
+// One warp per expert and four output columns. Each lane group keeps
+// the grouped down dot order; lane 0 of each group publishes the partial.
+// Avoid a global partial matrix and preserve the exact top-8 sum order.
+template<ggml_type Type>
+__global__ void KBatchDownTop8(const block_q8_1 *__restrict__ input, ResidentView view,
+                               const float *scores, const float *shared, float *output, size_t rowBytes) {
+    const int route = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 7;
+    const int col = (threadIdx.x & 31) >> 3;
+    const int token = blockIdx.y;
+    const int id = 8 * token + route;
+    const auto *weight = ExpertWeight<false>(view, id);
+    float dot = 0;
+    if (weight) {
+        const auto *w = weight + size_t(blockIdx.x * 4 + col) * rowBytes;
+        const auto *x = input + id * 16;
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            KBlockLane<Type> block(w, b, lane, nullptr);
+            dot += block.Dot(x + b * 8);
+        }
+#pragma unroll
+        for (int d = 4; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d, 8);
+    }
+    __shared__ float partial[8][4];
+    if (!lane) partial[route][col] = dot;
+    __syncthreads();
+    if (threadIdx.x < 4) {
+        float sum = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sum += partial[k][threadIdx.x] * scores[token * 8 + k];
+        const int dst = token * view.hidden + blockIdx.x * 4 + threadIdx.x;
+        output[dst] = sum + shared[dst];
     }
 }
 
@@ -594,7 +601,7 @@ __global__ void KBatchSingleGateQuant(
         const uint8_t *wPtr = record + size_t(row + isUp * view.inter) * rowBytes;
         const int kBlocks = view.hidden >> 8;
         for (int b = 0; b < kBlocks; ++b) {
-            KBlockDecoded32V2<Type> dw(wPtr, b, lane, gridPtr);
+            KBlockLane<Type> dw(wPtr, b, lane, gridPtr);
             acc += dw.Dot(input + (b << 3));
         }
 #pragma unroll
@@ -649,7 +656,7 @@ __global__ void KBatchSingleDown(
         const uint8_t *downPtr = record + size_t(row) * rowBytes;
         const int kBlocks = view.inter >> 8;
         for (int b = 0; b < kBlocks; ++b) {
-            KBlockDecoded32V2<Type> dd(downPtr, b, lane, gridPtr);
+            KBlockLane<Type> dd(downPtr, b, lane, gridPtr);
             acc += dd.Dot(x + (b << 3));
         }
 #pragma unroll
@@ -663,9 +670,21 @@ __global__ void KBatchSingleDown(
     }
 }
 
+template<class Fn>
+static bool DispatchKBatchType(int type, Fn fn) {
+    switch (type) {
+        case GGML_TYPE_Q4_K: fn(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{}); return true;
+        case GGML_TYPE_Q5_K: fn(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{}); return true;
+        case GGML_TYPE_Q6_K: fn(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}); return true;
+        case GGML_TYPE_IQ3_S: fn(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{}); return true;
+        case GGML_TYPE_IQ3_XXS: fn(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{}); return true;
+        case GGML_TYPE_IQ4_XS: fn(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{}); return true;
+        default: return false;
+    }
+}
+
 static bool IsKBatchType(int type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
-           type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ4_XS;
+    return DispatchKBatchType(type, [](auto) {});
 }
 
 static bool IsKBatchSupported(int gateType, int downType, int hidden, int inter) {
@@ -673,118 +692,125 @@ static bool IsKBatchSupported(int gateType, int downType, int hidden, int inter)
            hidden > 0 && inter > 0 && (hidden % 256) == 0 && (inter % 256) == 0;
 }
 
-static size_t KBatchWorkspaceBytes(int rows, int hidden, int inter, int topk) {
-    const int routes = rows * topk;
-    const size_t base = (Q8WorkspaceBytes(rows, hidden, inter, topk) + 255) & ~size_t(255);
+// The fused down projection reduces all routes in the CTA. Only the
+// general path needs one FP32 partial per route and hidden channel.
+static size_t KBatchPlanOffset(int rows, int hidden, int inter, int topk, bool direct) {
+    const size_t bytes = direct ? Q8Bytes(rows, hidden) + Q8Bytes(rows * topk, inter)
+                                : Q8WorkspaceBytes(rows, hidden, inter, topk);
+    return (bytes + 255) & ~size_t(255);
+}
+
+static size_t KBatchWorkspaceBytes(int rows, int hidden, int inter, int topk, bool direct = false) {
+    const size_t base = KBatchPlanOffset(rows, hidden, inter, topk, direct);
     if (rows <= 1) return base;
-    const size_t temp = fastllm::moe_routes::Plan::TemporaryBytes(routes);
-    if (!temp) return 0;
-    const size_t planBytes = fastllm::moe_routes::Plan(nullptr, routes, temp).bytes;
-    return base + planBytes;
+    const size_t plan = fastllm::moe_routes::Plan::WorkspaceBytes(rows * topk);
+    return plan ? base + plan : 0;
 }
 
 template<typename T, typename View>
 bool TryRunKBatch(const fastllm::Data &input, fastllm::Data &output,
-                  const View &view, const float *scores, int rows, int topk) {
+                  const View &view, const float *scores, int rows, int topk,
+                  const float *shared = nullptr, int region = -1, SharedDown branch = {}) {
     if (!IsKBatchSupported(view.gateType, view.downType, view.hidden, view.inter) || !view.workspace)
         return false;
     const int routes = rows * topk;
-    const size_t needed = KBatchWorkspaceBytes(rows, view.hidden, view.inter, topk);
+    const bool direct = branch.output != nullptr;
+    const size_t needed = KBatchWorkspaceBytes(rows, view.hidden, view.inter, topk, direct);
     if (!needed || needed > view.workspaceBytes) return false;
 
     const auto stream = cudaStreamPerThread;
     auto *qInput = static_cast<block_q8_1 *>(view.workspace);
     auto *qGate = reinterpret_cast<block_q8_1 *>(static_cast<uint8_t *>(view.workspace) + Q8Bytes(rows, view.hidden));
-    auto *partial = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(qGate) + Q8Bytes(routes, view.inter));
+    auto *partial = direct ? nullptr : reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(qGate) + Q8Bytes(routes, view.inter));
 
-    QuantizeQ8<<<dim3((view.hidden + 255) / 256, rows), 256, 0, stream>>>(
-        static_cast<const T *>(input.cudaData), qInput, view.hidden);
+    constexpr int threads = fastllm::moe_routes::GroupThreads;
+    const bool compact = rows > 1 && routes <= threads && view.experts <= threads;
+    if (direct && (!compact || topk != 8 || view.inter != 512 || !std::is_same_v<T, float>)) return false;
+    if (!compact) {
+        QuantizeQ8<<<dim3((view.hidden + 255) / 256, rows), 256, 0, stream>>>(
+            static_cast<const T *>(input.cudaData), qInput, view.hidden);
+    }
 
+    auto reduce = [&] {
+        if (shared) FastllmCudaGraphMarkParallelJoin(region);
+        Q8Reduce<<<dim3((view.hidden + 255) / 256, rows), 256, 0, stream>>>(
+            partial, static_cast<T *>(output.cudaData), scores, view.hidden, topk, shared);
+        return cudaGetLastError() == cudaSuccess;
+    };
     const size_t gateRowBytes = ggml_row_size(static_cast<ggml_type>(view.gateType), view.hidden);
     const size_t downRowBytes = ggml_row_size(static_cast<ggml_type>(view.downType), view.inter);
 
     if (rows == 1) {
         const dim3 gGrid(view.inter / 32, routes);
         const dim3 dGrid(view.hidden / 32, routes);
-        switch (view.gateType) {
-            case GGML_TYPE_Q4_K:   KBatchSingleGateQuant<GGML_TYPE_Q4_K, T><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, gateRowBytes); break;
-            case GGML_TYPE_Q5_K:   KBatchSingleGateQuant<GGML_TYPE_Q5_K, T><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, gateRowBytes); break;
-            case GGML_TYPE_Q6_K:   KBatchSingleGateQuant<GGML_TYPE_Q6_K, T><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, gateRowBytes); break;
-            case GGML_TYPE_IQ3_S:   KBatchSingleGateQuant<GGML_TYPE_IQ3_S, T><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, gateRowBytes); break;
-            case GGML_TYPE_IQ3_XXS: KBatchSingleGateQuant<GGML_TYPE_IQ3_XXS, T><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, gateRowBytes); break;
-            case GGML_TYPE_IQ4_XS:  KBatchSingleGateQuant<GGML_TYPE_IQ4_XS, T><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, gateRowBytes); break;
-            default: return false;
-        }
-        switch (view.downType) {
-            case GGML_TYPE_Q4_K:   KBatchSingleDown<GGML_TYPE_Q4_K, T><<<dGrid, 256, 0, stream>>>(qGate, partial, view, downRowBytes); break;
-            case GGML_TYPE_Q5_K:   KBatchSingleDown<GGML_TYPE_Q5_K, T><<<dGrid, 256, 0, stream>>>(qGate, partial, view, downRowBytes); break;
-            case GGML_TYPE_Q6_K:   KBatchSingleDown<GGML_TYPE_Q6_K, T><<<dGrid, 256, 0, stream>>>(qGate, partial, view, downRowBytes); break;
-            case GGML_TYPE_IQ3_S:   KBatchSingleDown<GGML_TYPE_IQ3_S, T><<<dGrid, 256, 0, stream>>>(qGate, partial, view, downRowBytes); break;
-            case GGML_TYPE_IQ3_XXS: KBatchSingleDown<GGML_TYPE_IQ3_XXS, T><<<dGrid, 256, 0, stream>>>(qGate, partial, view, downRowBytes); break;
-            case GGML_TYPE_IQ4_XS:  KBatchSingleDown<GGML_TYPE_IQ4_XS, T><<<dGrid, 256, 0, stream>>>(qGate, partial, view, downRowBytes); break;
-            default: return false;
-        }
-        Q8Reduce<<<dim3((view.hidden + 255) / 256, rows), 256, 0, stream>>>(
-            partial, static_cast<T *>(output.cudaData), scores, view.hidden, topk);
-        return cudaGetLastError() == cudaSuccess;
+        DispatchKBatchType(view.gateType, [&](auto type) {
+            KBatchSingleGateQuant<decltype(type)::value, T><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, gateRowBytes);
+        });
+        DispatchKBatchType(view.downType, [&](auto type) {
+            KBatchSingleDown<decltype(type)::value, T><<<dGrid, 256, 0, stream>>>(qGate, partial, view, downRowBytes);
+        });
+        return reduce();
     }
 
-    const size_t offset = (Q8WorkspaceBytes(rows, view.hidden, view.inter, topk) + 255) & ~size_t(255);
+    const size_t offset = KBatchPlanOffset(rows, view.hidden, view.inter, topk, direct);
     const size_t temp = fastllm::moe_routes::Plan::TemporaryBytes(routes);
     fastllm::moe_routes::Plan plan(static_cast<uint8_t *>(view.workspace) + offset, routes, temp);
-    for (int first = 0; first < routes; first += 65535)
-        BindKBatchGroups<<<std::min(routes - first, 65535), 128, 0, stream>>>(
-            view, partial, plan.keys, plan.routes, first);
-    if (!plan.Build(stream)) return false;
-
-    const int maxGroups = std::min(routes, view.experts);
-    auto launchGate = [&](auto tileTag) -> bool {
-        constexpr int Tile = decltype(tileTag)::value;
-        for (int first = 0; first < maxGroups; first += 65535) {
-            const dim3 gGrid(view.inter / 32, std::min(maxGroups - first, 65535));
-            switch (view.gateType) {
-                case GGML_TYPE_Q4_K:    KBatchGroupedGateQuant<GGML_TYPE_Q4_K, T, View, Tile><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, topk, plan, gateRowBytes, first); break;
-                case GGML_TYPE_Q5_K:    KBatchGroupedGateQuant<GGML_TYPE_Q5_K, T, View, Tile><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, topk, plan, gateRowBytes, first); break;
-                case GGML_TYPE_Q6_K:    KBatchGroupedGateQuant<GGML_TYPE_Q6_K, T, View, Tile><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, topk, plan, gateRowBytes, first); break;
-                case GGML_TYPE_IQ3_S:   KBatchGroupedGateQuant<GGML_TYPE_IQ3_S, T, View, Tile><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, topk, plan, gateRowBytes, first); break;
-                case GGML_TYPE_IQ3_XXS: KBatchGroupedGateQuant<GGML_TYPE_IQ3_XXS, T, View, Tile><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, topk, plan, gateRowBytes, first); break;
-                case GGML_TYPE_IQ4_XS:  KBatchGroupedGateQuant<GGML_TYPE_IQ4_XS, T, View, Tile><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, topk, plan, gateRowBytes, first); break;
-                default: return false;
+    // Small tiles limit IQ register pressure. Larger K tiles amortize weight
+    // loads when many tokens select the same expert. Preserve the original
+    // tiling of the general route planner.
+    auto isIQ = [](int type) {
+        return type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ4_XS;
+    };
+    const bool gateT4 = rows <= 8 || (compact && isIQ(view.gateType));
+    const bool downT4 = gateT4 || isIQ(view.downType);
+    if (compact) {
+        const int blocks = 1 + rows * ((view.hidden + threads - 1) / threads);
+        if constexpr (std::is_same_v<T, float>) {
+            if (direct) {
+                KBatchPrepare<T, true><<<blocks + view.hidden / 16, threads, 0, stream>>>(
+                    static_cast<const T *>(input.cudaData), qInput, view, partial, plan, routes, gateT4 ? 2 : 3, branch);
             }
         }
-        return true;
-    };
-    auto launchDown = [&](auto tileTag) -> bool {
-        constexpr int Tile = decltype(tileTag)::value;
-        for (int first = 0; first < maxGroups; first += 65535) {
-            const dim3 dGrid(view.hidden / 32, std::min(maxGroups - first, 65535));
-            switch (view.downType) {
-                case GGML_TYPE_Q4_K:    KBatchGroupedDown<GGML_TYPE_Q4_K, T, View, Tile><<<dGrid, 256, 0, stream>>>(qGate, partial, view, plan, downRowBytes, first); break;
-                case GGML_TYPE_Q5_K:    KBatchGroupedDown<GGML_TYPE_Q5_K, T, View, Tile><<<dGrid, 256, 0, stream>>>(qGate, partial, view, plan, downRowBytes, first); break;
-                case GGML_TYPE_Q6_K:    KBatchGroupedDown<GGML_TYPE_Q6_K, T, View, Tile><<<dGrid, 256, 0, stream>>>(qGate, partial, view, plan, downRowBytes, first); break;
-                case GGML_TYPE_IQ3_S:   KBatchGroupedDown<GGML_TYPE_IQ3_S, T, View, Tile><<<dGrid, 256, 0, stream>>>(qGate, partial, view, plan, downRowBytes, first); break;
-                case GGML_TYPE_IQ3_XXS: KBatchGroupedDown<GGML_TYPE_IQ3_XXS, T, View, Tile><<<dGrid, 256, 0, stream>>>(qGate, partial, view, plan, downRowBytes, first); break;
-                case GGML_TYPE_IQ4_XS:  KBatchGroupedDown<GGML_TYPE_IQ4_XS, T, View, Tile><<<dGrid, 256, 0, stream>>>(qGate, partial, view, plan, downRowBytes, first); break;
-                default: return false;
-            }
+        if (!direct) {
+            KBatchPrepare<T><<<blocks, threads, 0, stream>>>(
+                static_cast<const T *>(input.cudaData), qInput, view, partial, plan, routes, gateT4 ? 2 : 3);
         }
-        return true;
-    };
+    } else {
+        for (int first = 0; first < routes; first += 65535)
+            BindKBatchGroups<<<std::min(routes - first, 65535), 128, 0, stream>>>(
+                view, partial, plan.keys, plan.routes, first);
+        if (!plan.Build(stream)) return false;
+    }
 
-    // IQ3_S/IQ3_XXS/IQ4_XS Down (small kBlocks) gain 1.5x-2.0x SM120 occupancy at Tile=4 (REG<=40, 100% occ);
-    // keep Gate at Tile=8 for rows>8 so skewed hot experts reuse kBlocks=8 weights.
-    const bool gateT4 = (rows <= 8);
-    const bool downT4 = (rows <= 8) || (view.downType == GGML_TYPE_IQ3_S ||
-                                        view.downType == GGML_TYPE_IQ3_XXS ||
-                                        view.downType == GGML_TYPE_IQ4_XS);
-    const bool ok = (gateT4 ? launchGate(std::integral_constant<int, 4>{})
-                            : launchGate(std::integral_constant<int, 8>{})) &&
-                    (downT4 ? launchDown(std::integral_constant<int, 4>{})
-                            : launchDown(std::integral_constant<int, 8>{}));
-    if (!ok) return false;
-    Q8Reduce<<<dim3((view.hidden + 255) / 256, rows), 256, 0, stream>>>(
-        partial, static_cast<T *>(output.cudaData), scores, view.hidden, topk);
-    return cudaGetLastError() == cudaSuccess;
+    const int maxGroups = compact ? routes : std::min(routes, view.experts);
+    auto grouped = [&](int type, bool tile4, auto launch) {
+        DispatchKBatchType(type, [&](auto tag) {
+            for (int first = 0; first < maxGroups; first += 65535) {
+                const int count = std::min(maxGroups - first, 65535);
+                if (tile4) launch(tag, std::integral_constant<int, 4>{}, first, count);
+                else launch(tag, std::integral_constant<int, 8>{}, first, count);
+            }
+        });
+        return cudaGetLastError() == cudaSuccess;
+    };
+    if (!grouped(view.gateType, gateT4, [&](auto type, auto tile, int first, int count) {
+        KBatchGroupedGateQuant<decltype(type)::value, T, View, decltype(tile)::value>
+            <<<dim3(view.inter / 32, count), 512, 0, stream>>>(qInput, qGate, view, topk, plan, gateRowBytes, first);
+    })) return false;
+
+    if constexpr (std::is_same_v<T, float>) {
+        if (direct) {
+            DispatchKBatchType(view.downType, [&](auto type) {
+                KBatchDownTop8<decltype(type)::value><<<dim3(view.hidden / 4, rows), 256, 0, stream>>>(
+                    qGate, view, scores, branch.output, static_cast<float *>(output.cudaData), downRowBytes);
+            });
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
+    return grouped(view.downType, downT4, [&](auto type, auto tile, int first, int count) {
+        KBatchGroupedDown<decltype(type)::value, T, View, decltype(tile)::value>
+            <<<dim3(view.hidden / 32, count), 256, 0, stream>>>(qGate, partial, view, plan, downRowBytes, first);
+    }) && reduce();
 }
 
 } // namespace kbatch_moe

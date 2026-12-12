@@ -1,3 +1,4 @@
+#include "../moe/fastllm-moe-gguf-resident.h"
 // SM70 and SM120 fused CUDA kernels for Qwen4-35B-A3B speculative decoding and verification.
 // Design references: 1CatAI/1Cat-vLLM v1.6.1, csrc/sm70_turbomind/ops (Apache-2.0).
 // See sm70_router.cuh and qwen38_gdn_input_batch_sm70.cu for warp scans and
@@ -3379,6 +3380,12 @@ bool TryFusedDecodeMoe(
     gSm70W2PrepushedRows = 0;
     const int arch = FastllmCudaRuntimeArch();
     if (arch != 70 && arch != 120) return false;
+    if (arch == 120 && !wantDirectPush && normalize && topK == 8 && expertWeightCount == 514 &&
+        expertWeights && expertWeights[2] && expertWeights[2]->dataType == DATA_GGUF_FORMAT) {
+        return TryGgufRoutedMoe(input, routerWeight, sharedGateUpWeight, sharedDownWeight, sharedGateWeight,
+                                expertWeights, expertWeightCount, routeScale, indexOut, scoreOut,
+                                output, activationWorkspace, metaWorkspace);
+    }
     if (!normalize || topK != 8 || !expertWeights || expertWeightCount < 4 ||
         expertWeights[0] != nullptr || !expertWeights[2] || !expertWeights[3] ||
         (expertWeights[2]->dataType != NVFP4_BLOCK_16_S884 &&
