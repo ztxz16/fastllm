@@ -158,7 +158,12 @@ struct MappedNVFP4Source {
             return;
         }
         size_t page = 0;
-        const size_t budget = std::min(limit, fastllm::HostExpertPinBudget(props.luid, props.luidDeviceNodeMask, page));
+        size_t budget = fastllm::HostExpertPinBudget(props.luid, props.luidDeviceNodeMask, page);
+#if defined(__linux__)
+        // Exchange must map every host home. Preserve the low-memory guard.
+        if (group.exchange && budget) budget = LinuxExpertPinBudget(budget);
+#endif
+        budget = std::min(limit, budget);
         if (!budget || !page) {
             std::fprintf(stderr, "[Fastllm] NVFP4 host mapping: zero budget, using staged uploads.\n");
             return;

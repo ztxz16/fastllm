@@ -95,6 +95,25 @@ __global__ void CopyRawMappedExperts(const void *const *sources, uint8_t *destin
     }
 }
 
+#if defined(__linux__)
+// Keep at least half of available host memory pageable. A cold model load
+// can leave most reclaimable memory in the kernel's file cache.
+static size_t LinuxExpertPinBudget(size_t fallback = 0) {
+    FILE *memory = std::fopen("/proc/meminfo", "r");
+    if (!memory) return fallback;
+    char line[256];
+    unsigned long long kib;
+    while (std::fgets(line, sizeof(line), memory)) {
+        if (std::sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
+            fallback = size_t(kib) * 1024 / 2;
+            break;
+        }
+    }
+    std::fclose(memory);
+    return fallback;
+}
+#endif
+
 #include "fastllm-moe-raw-dma.cuh"
 #ifndef USE_ROCM
 #include "fastllm-moe-nvfp4-mapped.cuh"
@@ -124,19 +143,9 @@ struct PageableExpertSource {
     bool InitDirect(int device) {
 #if defined(__linux__)
         if (group.rawHostWeights.empty()) return false;
-        // Keep at least half of currently available host memory pageable.
-        // Reading MemAvailable also accounts for reclaimable file cache.
-        size_t available = 0;
-        FILE *memory = std::fopen("/proc/meminfo", "r");
-        if (!memory) return false;
-        char line[256];
-        while (std::fgets(line, sizeof(line), memory)) {
-            unsigned long long kib = 0;
-            if (std::sscanf(line, "MemAvailable: %llu kB", &kib) == 1) available = size_t(kib) * 1024;
-        }
-        std::fclose(memory);
+        const size_t budget = LinuxExpertPinBudget();
         const long pageValue = sysconf(_SC_PAGESIZE);
-        if (!available || pageValue <= 0) return false;
+        if (!budget || pageValue <= 0) return false;
         const size_t page = size_t(pageValue);
         struct Range { uintptr_t begin, end, mapped = 0; };
         std::vector<Range> ranges;
@@ -155,7 +164,7 @@ struct PageableExpertSource {
         }
         size_t bytes = 0;
         for (const auto &v : merged) bytes += v.end - v.begin;
-        if (bytes > available / 2) return false;
+        if (bytes > budget) return false;
         // A registration must contain each complete matrix so its CUDA mapping
         // remains contiguous. Adjacent allocations share one page registration.
         for (auto &v : merged) {
