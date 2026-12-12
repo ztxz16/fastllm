@@ -458,7 +458,9 @@ int main(int argc, char **argv) {
         Sparse(32, 1, 1, 16, 1, 37, 3);
         Sparse(33, 2, 7, 48, 129, 171, 3);
         // Exercise both page-plan and repeated-index groups in the same launch.
-        if (arch == 70) Sparse(33, 2, 8, 256, 129, 511, 2, false, true);
+        if (arch == 70) {
+            for (int group : {4, 8}) Sparse(33, 2, group, 256, 129, 511, 2, false, true);
+        }
         Sparse(65, 2, 24, 128, 257, 1024, 3);
         // Partial GQA head and index tiles, with independently permuted K/V pages.
         Sparse(1024, 1, 12, 256, 2051, 8192, 2);

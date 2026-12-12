@@ -3,6 +3,7 @@
 #include "qwen4-kernel-image.cuh"
 #include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-sm70-fusion.h"
 #include "devices/cuda/attention/fastllm-fp4-kv.cuh"
 #include "devices/cuda/qwen4-qsa-workspace.h"
 #include "devices/cuda/fastllm-cuda-hybrid-dsa.h"
@@ -13044,6 +13045,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
             cudaFuncSetAttribute(Qwen4SparseFlashSm70<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(Qwen4SparsePage4PlanSm70, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(Qwen4SparsePage4PlanSm70, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+            cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm70<false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm70<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(Qwen4SparseFlashPage4Sm70<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaGetLastError();
@@ -13052,7 +13054,8 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
         output.Resize(query.dims);
         output.Allocate(false);
         const float roundedScale = __half2float(__float2half_rn(scale));
-        auto launchSm70 = [&](auto fp8Tag) {
+        auto launchSm70 = [&](auto fp8Tag, auto groupTag) {
+            constexpr int pageGroups = decltype(groupTag)::value;
             constexpr bool isFp8 = decltype(fp8Tag)::value;
             auto launchRows = [&](const int32_t *pagePlanCounts) {
                 Qwen4SparseFlashSm70<isFp8><<<dim3(rows, int(headTiles)), 256, 0, cudaStreamPerThread>>>(
@@ -13062,7 +13065,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
                     roundedScale, address, pagePlanCounts);
             };
             const int numPages = (key.dims[1] + 3) / 4;
-            if (groups == 8 && rows >= 16 && numPages > 0 && numPages <= 16384) {
+            if (groups == pageGroups && rows >= 16 && numPages > 0 && numPages <= 16384) {
                 const int numGroups = (rows + 7) / 8;
                 const size_t pagesBytes = (size_t(numGroups) * numPages * sizeof(int32_t) + 255) & ~size_t(255);
                 const size_t masksBytes = (size_t(numGroups) * numPages * sizeof(uint32_t) + 255) & ~size_t(255);
@@ -13084,13 +13087,12 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
                         pageShift = __builtin_ctz(address.pageLen);
                         pageMask = address.pageLen - 1;
                     }
-                    Qwen4SparseFlashPage4Sm70<isFp8><<<dim3(numGroups, int(key.dims[0])), 256, 0, cudaStreamPerThread>>>(
+                    const dim3 grid(numGroups, int(key.dims[0]));
+                    Qwen4SparseFlashPage4Sm70<isFp8, pageGroups><<<grid, 256, 0, cudaStreamPerThread>>>(
                         static_cast<const half *>(query.cudaData), keyData, valueData,
-                        planPages, planMasks, planCounts,
-                        static_cast<half *>(output.cudaData),
-                        rows, heads, key.dims[1], numPages,
-                        key.strides[0], value.strides[0], roundedScale, address,
-                        pageShift, pageMask);
+                        planPages, planMasks, planCounts, static_cast<half *>(output.cudaData),
+                        rows, heads, numPages, key.strides[0], value.strides[0],
+                        roundedScale, address, pageShift, pageMask);
                     launchRows(planCounts);
                     const auto err = cudaGetLastError();
                     if (ownPlan) DeviceSync();
@@ -13102,8 +13104,13 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
             launchRows(nullptr);
             AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 SM70 fused sparse prefill launch failed.");
         };
-        if (address.fp8 || address.fp4Blocks) launchSm70(std::true_type{});
-        else launchSm70(std::false_type{});
+        if (address.fp8 || address.fp4Blocks) {
+            launchSm70(std::true_type{}, std::integral_constant<int, 8>{});
+        } else if (groups == 4 && !fastllm::qwen4::Sm70StrictReduction()) {
+            launchSm70(std::false_type{}, std::integral_constant<int, 4>{});
+        } else {
+            launchSm70(std::false_type{}, std::integral_constant<int, 8>{});
+        }
         return true;
     }
 
