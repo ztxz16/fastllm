@@ -495,6 +495,8 @@ namespace fastllm {
         std::map<int, int> dflashTpPreparedRatios;
         int dflashCheckpointBlockSize = 0;
         int dflashRuntimeBlockSize = 0;
+        bool dflashExplicitBlockSize = false;
+        int EffectiveDFlashBlockSize(int batch) const;
         int dflashLayers = 0;
         int dflashHeads = 0;
         int dflashKvHeads = 0;
@@ -643,12 +645,16 @@ namespace fastllm {
                 const std::vector<int> &anchorTokens,
                 const std::vector<const GenerationConfig*> &generationConfigs,
                 const std::vector<DFlashContext*> &contexts,
-                DFlashDraftBatchAsync *asyncOut = nullptr);
+                DFlashDraftBatchAsync *asyncOut = nullptr,
+                const std::function<void()> &beforeLaunch = {});
+        bool HasDFlashDraftBatchExec(int device, int batch) const;
         void PrepareDFlashTp2DraftHeads(
                 const std::vector<int> &devices,
                 const std::vector<Data*> &lmHeadShards);
         int DFlashTp2HeadRows(int device) const;
-        void LaunchDFlashTp2PeerDraftHead(int peerDevice, int rows);
+        bool HasDFlashTp2PeerDraftHeadExec(int peerDevice, int rows) const;
+        void CaptureDFlashTp2PeerDraftHeadOnly(int peerDevice, int rows);
+        void LaunchDFlashTp2PeerDraftHead(int peerDevice, int rows, bool allowCapture = true);
         void RunDFlashTp2HostDraftHead(
                 int device, Data &slotHidden, int rows, bool inGraph, bool peerActive,
                 Data &candidateTopK, const std::function<void()> &onRank0AfterHead);

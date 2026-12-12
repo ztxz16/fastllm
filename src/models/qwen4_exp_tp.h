@@ -6,10 +6,46 @@
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-sampling.h"
+#if !defined(USE_ROCM)
+bool FastllmCudaCustomPushAllReduceAttn4(void *data, void *dest, int count, int dataType, int deviceId);
+bool FastllmCudaCustomPush16BReady4(int deviceId);
+bool FastllmCudaCustomPush16BReady5to4(int deviceId);
+bool FastllmCudaCustomPush16BCombineRmsNorm4(
+        const void *blockIn, const void *hyperInput, const void *injection,
+        const void *normWeight, void *residualOut, void *normalizedOut,
+        void *normalizedHalfOut, int rows, int groups, int groupChannels,
+        float eps, int shardRank, int deviceId);
+bool FastllmCudaCustomPush16BCombineRmsNorm5to4(
+        const void *blockIn, const void *hyperInput, const void *injection,
+        const void *normWeight, void *residualOut, void *normalizedOut,
+        void *normalizedHalfOut, int rows, int groups, int groupChannels,
+        float eps, int shardRank, int deviceId);
+bool FastllmCudaCustomPush16BMoeReduce5to4(void *blockInOut, int rows, int deviceId);
+bool FastllmCudaCustomPush16BMoeRank4(const void *blockIn, int rows, int deviceId);
+bool FastllmCudaCustomScatter4to1(const void *src, void *dstRank4, int rows, int cols,
+                                  int dataType, int deviceId);
+bool FastllmCudaCustomScatter4to1Fp32ToFp16(const void *srcFp32, void *dstRank4Fp16,
+                                           int rows, int cols, int deviceId);
+bool FastllmCudaCustomPushRoute0to4(const void *idxSrc, const void *scoreSrc,
+                                    void *idxDstRank4, void *scoreDstRank4,
+                                    int rows, int deviceId);
+bool FastllmCudaCustomPushTop1Merge5Ready(int deviceId);
+bool FastllmCudaCustomPushFastTop1Verify5(const float *logits, int width, int vocabOffset, int rows,
+                                          void *partialsBuf, void *outTokenIds, int deviceId,
+                                          void *outTokenFloats = nullptr);
+bool FastllmCudaSplitPlaneAddFp16(void *dst, const void *src, size_t count);
+bool FastllmCudaSplitPlaneMemcpyPeerAsync(
+        int dstDev, void *dst, int srcDev, const void *src, size_t bytes, void *stream);
+bool FastllmCudaSplitPlaneQuantGroup128(const void *srcFp16, void *dstPackedInt8, int rows, int hidden);
+bool FastllmCudaSplitPlaneDequantGroup128(const void *srcPackedInt8, void *dstFp16, int rows, int hidden);
+bool FastllmCudaSplitPlaneDequantInt8AddFp16(void *dstInOutFp16, const void *srcPackedInt8, int rows, int hidden);
+#endif
 #endif
 namespace fastllm {
     struct Qwen4ExpModel::ThreadTpState {
         std::vector<int> devices;
+        bool splitPlane5 = false;
+        int AttnWidth() const { return splitPlane5 ? 4 : int(devices.size()); }
         HybridTpState hybrid;
         bool routedExpertEp2 = false;
         bool attentionDp2 = false;
@@ -32,10 +68,20 @@ namespace fastllm {
         std::vector<DraftCandidate> draftCandidates;
         std::vector<const Data *> shardLogits;
         Data gatheredLogits;
+        float *sharedProposalLogitsPtr = nullptr;
+        float *sharedProposalLsePtr = nullptr;
+        int32_t *sharedSampledTokPtr = nullptr;
+        int32_t *sharedSparseIdsPtr = nullptr;
+        float *sharedSparseProbsPtr = nullptr;
         std::vector<int> sharedProposals;
         std::vector<std::vector<int>> sharedVerifiedTokens;
         std::vector<std::vector<unsigned char>> sharedAcceptedFlags;
         std::vector<std::vector<int>> sharedBatchProposals;
+        std::atomic<bool> pendingDFlashActive{false};
+        std::shared_ptr<void> pendingDFlashDraft;
+        std::vector<const Data *> pendingDFlashRankKeys[8];
+        void FlushPendingDFlash(int rank);
+        void FlushPendingDFlashFromHost();
 #ifdef USE_CUDA
         std::vector<const FastllmCudaTopKCandidate *> verifyTopKHostPtrs;
         std::vector<int> verifyTopKBaseOffsets;
@@ -96,6 +142,128 @@ namespace fastllm {
 
         void Barrier();
         bool AllTrue(int rank, bool value);
+        std::atomic<int> attnArrived{0};
+        std::atomic<unsigned> attnGen{0};
+        int attnVotes[4] = {};
+        void AttnBarrier() {
+            if (!splitPlane5) {
+                Barrier();
+                return;
+            }
+            const unsigned g = attnGen.load(std::memory_order_acquire);
+            if (attnArrived.fetch_add(1, std::memory_order_acq_rel) == 3) {
+                attnArrived.store(0, std::memory_order_relaxed);
+                attnGen.store(g + 1, std::memory_order_release);
+            } else {
+                while (attnGen.load(std::memory_order_acquire) == g) {
+                    if (rankFailed.load(std::memory_order_acquire)) {
+                        throw std::runtime_error("Qwen4 TP peer rank failed");
+                    }
+#if defined(__x86_64__) || defined(__i386__)
+                    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                    asm volatile("yield");
+#endif
+                }
+            }
+        }
+        bool AttnAllTrue(int rank, bool value) {
+            if (!splitPlane5) return AllTrue(rank, value);
+            attnVotes[rank] = value ? 1 : 0;
+            AttnBarrier();
+            const bool result = (attnVotes[0] && attnVotes[1] && attnVotes[2] && attnVotes[3]);
+            AttnBarrier();
+            return result;
+        }
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        struct SplitPlanePrefillSync {
+            enum Cmd : int { NONE = 0, MOE = 1, LM_HEAD = 2, DONE = 3, MOE_INT8_2TILE = 4 };
+            Cmd cmd = NONE;
+            int layer = 0;
+            int rows = 0;
+            int dataType = 0;
+            int topk = 8;
+            int activeSlot = 0;
+            bool verifying = false;
+            int finalCacheLen = 0;
+            void *dmaInStream[4]{};
+            void *dmaOutStream = nullptr;
+            void *quarterInBuf[4]{};
+            size_t quarterInCap[4]{};
+            void *quarterOutBuf[2][4]{};
+            size_t quarterOutCap[2][4]{};
+            void *evInQuant[4]{};
+            void *evIn[2][4]{};
+            void *evRouteReady[4]{};
+            void *evRoute[2][4]{};
+            void *evOutQuant[2][2]{};
+            void *evOut[2][4]{};
+            void *evInConsumed[2][2]{};
+            void *evOutConsumed[2][4]{};
+            bool inConsumedReady[2]{};
+            bool outConsumedReady[2][4]{};
+            // Per-rank deferred fold handoff into RunSpHcSingleHalf (after 4-GPU RS completes).
+            int deferFoldSlot[4] = {-1, -1, -1, -1};
+            const void *deferFoldParentPtr[4]{};
+            const void *pendingFoldBlock[4][2]{};
+            int pendingFoldRows[4][2]{};
+            bool pendingFoldInt8[4][2]{};
+            void *rank4InBuf = nullptr;
+            size_t rank4InCap = 0;
+            void *rank4OutBuf = nullptr;
+            size_t rank4OutCap = 0;
+            void *rank4InInt8[2][4]{};
+            void *rank4OutInt8[2][4]{};
+            size_t rank4Int8QuarterCap = 0;
+            void *rank4IdxBuf[2]{};
+            void *rank4ScoreBuf[2]{};
+            size_t rank4RouteCap = 0;
+            void *rank4FinalInBuf = nullptr;
+            size_t rank4FinalInCap = 0;
+            void *evFinalIn = nullptr;
+            int finalRows = 0;
+            int finalDataType = 0;
+        } spPrefill;
+
+        struct Rank4GraphEntry {
+            void *exec = nullptr;
+            void *graph = nullptr;
+            std::vector<void *> reserved;
+            std::vector<size_t> allocs;
+            Data mlpIn;
+            Data mlpOut;
+            Data routeIdx;
+            Data routeScore;
+            Data headIn;
+            Data logits;
+            Data samplingTopK;
+            Data samplingScratch;
+            Data sparseScratch;
+            Data sparseCandidates;
+            int rows = 0;
+            bool verifying = false;
+            int warmups = 0;
+            bool failed = false;
+            ~Rank4GraphEntry() {
+                if (exec) { FastllmCudaGraphExecDestroy(exec); exec = nullptr; }
+                if (graph) { FastllmCudaGraphDestroy(graph); graph = nullptr; }
+                if (!reserved.empty()) { FastllmCudaGraphMemoryPoolRelease(reserved); reserved.clear(); }
+            }
+        };
+        std::map<std::pair<int, int>, std::unique_ptr<Rank4GraphEntry>> rank4Graphs;
+        std::atomic<uint64_t> sp5RouteSeq{0};
+#endif
+        std::atomic<int> pairArrived[2] = {{0}, {0}};
+        std::atomic<unsigned> pairGen[2] = {{0}, {0}};
+        void PairBarrier(int group) {
+            const unsigned g = pairGen[group].load(std::memory_order_acquire);
+            if (pairArrived[group].fetch_add(1, std::memory_order_acq_rel) == 1) {
+                pairArrived[group].store(0, std::memory_order_relaxed);
+                pairGen[group].store(g + 1, std::memory_order_release);
+            } else {
+                while (pairGen[group].load(std::memory_order_acquire) == g) {}
+            }
+        }
         std::shared_ptr<PinnedInputStaging> prefillPleUpload;
         uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
         bool dpVerifyWave = false;
@@ -106,5 +274,9 @@ namespace fastllm {
         };
         std::vector<VisionRank> visionRanks;
 #endif
+        const uint8_t *sharedPleRawHost = nullptr;
     };
+    extern thread_local const Data *g_qwen4MmPrecomputedEmbed;
+    extern thread_local const Qwen4VisualPatch *g_qwen4MmVisualPatch;
+    bool Qwen4MmMtpEnabled();
 } // namespace fastllm

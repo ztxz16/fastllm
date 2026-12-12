@@ -38,6 +38,11 @@ namespace fastllm {
     class CudaChunkedPrefillPipeline;
     class HybridMoePeerRuntime;
     class HybridMoeBatch;
+    struct Qwen4VisualPatch {
+        std::vector<int32_t> tokenOffsets;
+        std::vector<float> visualFp32;
+        int hiddenSize = 0;
+    };
     struct HybridMoeRemoteWorkspace;
     struct MoeExchangeLoad;
     struct Qwen4RuntimeTensorCopies;
@@ -114,6 +119,8 @@ namespace fastllm {
                 const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                 std::vector<float> *logits, int &outputToken) override;
 
+        bool NeedAttentionMask(int qlen, int klen) override;
+
         void WarmUp() override;
         void ConfigureAttentionParallel(int size) override;
         const char *AttentionParallelMediaError() const override;
@@ -186,6 +193,7 @@ namespace fastllm {
         void RemoveDecodeServingRequest(const Data *key, bool reusable);
         void InvalidateServingBatchGraphs(const Data *key);
         void ClearServingBatchGraphs();
+        void EvictMultiBatchServingGraphs();
         bool HasCapturedIndirectGraph(int batch, int rowsPerRequest, bool draft = false) const;
         bool HasPendingOutputTokens(const Data *cacheKey) const;
         void PreCaptureServingGraphs();
@@ -222,6 +230,17 @@ namespace fastllm {
             const std::vector<DpCache*> &caches, const std::vector<GenerationConfig> &configs,
             const LastTokensManager &last, std::vector<std::vector<float>*> *logits);
         void RunDpExperts(int layer, const Data *input, Data &output);
+        bool qsaLayerSplitTp4 = false;
+        bool qsaPairSplitKvTp4 = false;
+        bool tpShardedHc = false;
+        int tpShardedHcLayers = 0;
+        bool ShouldShardHcTp4() const;
+        bool ShouldShardHcWeightName(const std::string &name) const;
+        bool IsHcPrefixSharded(const std::string &prefix) const;
+        bool allowDeferPrefillAllReduce = false;
+        bool deferredPrefillAllReduceIsMoe = false;
+        bool inTargetBatchForward = false;
+        Data *deferredPrefillAllReduceData = nullptr;
         void InitThreadTp();
         int StreamingThreadTpExpertLayer(const std::string &weightName) const;
         int StreamingThreadTpReplicaLayer(const std::string &weightName) const;
@@ -245,6 +264,8 @@ namespace fastllm {
         void ThreadTpBroadcastFromRank(Data &data, int rootRank);
         int ThreadTpWorldSize() const;
         bool ThreadTpAllTrue(bool value);
+        bool ThreadTpAttnAllTrue(bool value);
+        bool IsSplitPlane5Rank4() const;
         void RemoveThreadTpRequest(const Data *key, bool completed = false);
         std::vector<int> ForwardThreadTp(
                 int batch, const Data &inputIds, const Data &attentionMask,
@@ -253,7 +274,8 @@ namespace fastllm {
                 const GenerationConfig &generationConfig,
                 const LastTokensManager &lastTokens,
                 std::vector<std::vector<float> *> *logits,
-                const Data *precomputedEmbedding = nullptr);
+                const Data *precomputedEmbedding = nullptr,
+                const Qwen4VisualPatch *visualPatch = nullptr);
 
         struct ForwardState;
         struct ForwardWorkspace;
@@ -324,12 +346,15 @@ namespace fastllm {
             bool hasMultimodalInput = false;
             bool scalarMediaDecode = false;
             bool UsesMediaPositions() const { return hasMultimodalInput && !scalarMediaDecode; }
+            float mropePositionDelta = 0.0f;
             std::vector<ResponseContext::PrefixImage> prefixImages;
             int mediaEnd = 0;
             std::vector<int> processedTokens;
             std::string prefixSessionKey;
             int prefixRequestId = 0;
             int lastPrefixSnapshotLen = 0;
+            int lastPersistedPrefixLen = 0;
+            ResponseContext *responseContext = nullptr;
             // Keeps snapshot storage alive while restoring fixed linear slots
             // and request-local QSA state. Nonlinear KV retains page references
             // and detaches only a shared partial page before append.
@@ -524,10 +549,15 @@ namespace fastllm {
             // Actual temperature-scaled draft distribution, as in Qwen3.5.
             Data proposalLogits;
             Data proposalLogsumexp;
+            Data proposalSparseIds;
+            Data proposalSparseProbs;
+            std::vector<int> sparseProposalIds;
+            std::vector<float> sparseProposalProbs;
             Data proposalPeakProbability;
             float proposalTemperature = 1.0f;
             float proposalMinProbability = 0.0f;
             bool sampleProposal = false;
+            bool sparseProposal = false;
             int proposalCount = 0;
             std::shared_ptr<MtpDraftCudaGraphState> draftGraphState;
             std::shared_ptr<void> verificationSampler;
@@ -639,6 +669,8 @@ namespace fastllm {
         std::vector<int> mropeSections = {11, 11, 10};
 
         bool visionPrepared = false;
+        bool visionWeightsPinned = false;
+        std::set<const void *> pinnedVisionHostPtrs;
         std::shared_ptr<CudaWorkspace> visionWorkspace;
         int visionWorkspaceMaxPatches = 0;
         bool visionCudaWarmed = false;
@@ -715,12 +747,32 @@ namespace fastllm {
         bool mtpDraftSubsetAttempted = false;
         bool mtpDraftLmHeadReady = false;
         bool mtpDraftLmHeadAttempted = false;
+        bool cachedAllDraftHeadReady = false;
+        bool cachedAllDraftHeadChecked = false;
 
         void PrepareWeights();
         void PrepareMtpDraftLmHeadWeight();
         void ProjectMtpDraftLogits(Data &hidden, bool useSubset, Data &logits);
         void PrepareMtpDraftSubsetHead();
         bool IsLinearAttentionLayer(int layer) const;
+        int FullAttentionLayerOrdinal(int layer) const {
+            int ord = 0;
+            for (int l = 0; l < layer && l < block_cnt; ++l) {
+                if (!IsLinearAttentionLayer(l)) ++ord;
+            }
+            return ord;
+        }
+        bool IsActiveFullAttentionLayer(int layer) const {
+            if (!qsaLayerSplitTp4 || threadTpRank < 0 || layer >= block_cnt || IsLinearAttentionLayer(layer))
+                return true;
+            return (FullAttentionLayerOrdinal(layer) & 1) == (threadTpRank >> 1);
+        }
+        int FirstGlobalFullAttentionLayer() const {
+            for (int l = 0; l < block_cnt; ++l) {
+                if (!IsLinearAttentionLayer(l)) return l;
+            }
+            return kvCacheId;
+        }
         void PrepareVision();
         std::string VisionDevice() const;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -757,6 +809,8 @@ namespace fastllm {
             Data &adjustedPositionIds);
 
         void GroupedRMSNorm(const Data &input, Data &normWeight, Data &output);
+        void HcGroupedRMSNorm(const Data &input, Data &normWeight, Data &output,
+                              bool shardedHc = false);
         void HyperRead(const Data &input, const std::string &prefix,
                        Data &mixedInput, Data *injectionWeights,
                        const Data *blockOutput = nullptr,
@@ -776,7 +830,9 @@ namespace fastllm {
                                  Data &normWeight,
                                  Data &output,
                                  Data &normalized,
-                                 Data *normalizedStorage = nullptr);
+                                 Data *normalizedStorage = nullptr,
+                                 bool shardedHc = false,
+                                 bool skipFp32Norm = false);
 
         void AppendPLEDiskRows(int token, int &previous1, int &previous2, std::vector<int32_t> &rows) const;
         int64_t PLEHashRow(const int *shifted, int head) const;
@@ -821,7 +877,8 @@ namespace fastllm {
                           Data &qsaMask, Data &qsaIndices,
                           Data *rawKeyCapture = nullptr,
                           bool fixedCausalWidth = false,
-                          const Data *preprojectedIndexQk = nullptr);
+                          const Data *preprojectedIndexQk = nullptr,
+                          bool skipSelection = false);
         void MaterializeQsaHostHistory(int layer, int length,
                                        RequestState &state);
         struct FullAttentionProjections { Data *queryGate, *key, *value; };
@@ -893,7 +950,8 @@ namespace fastllm {
                               Data *qsaRawKeyCapture = nullptr,
                               int decodeReserveTokens = 0,
                               const FullAttentionProjections *projections = nullptr,
-                              Data *outputProjectionInput = nullptr);
+                              Data *outputProjectionInput = nullptr,
+                              bool skipOutput = false);
         void RunLinearAttention(int layer, const Data &input, Data &pastConv, Data &pastRecurrent,
                                 Data &output, TargetVerificationCapture *capture = nullptr,
                                 bool saveRecurrentState = false,
@@ -1043,6 +1101,12 @@ namespace fastllm {
         void ProjectTargetLogits(Data &hidden, Data &logits, bool verifying);
         std::vector<std::vector<int>> ForwardTargetBatch(const std::vector<ForwardState*> &frames,
             const std::function<void()> &publishKv);
+        std::vector<std::vector<int>> ForwardTargetBatchRank4(const std::vector<ForwardState*> &frames);
+        std::vector<int> ForwardGpuRank4(
+            const Data &inputIds,
+            const GenerationConfig &generationConfig,
+            std::vector<int> *allVerificationTokens,
+            bool decodeEquivalentGdn);
         std::vector<int> RunMtpDraftBatch(const std::vector<BatchedRequest*> &requests,
                                         const std::vector<Data*> &hidden,
                                         std::vector<Data> &nextHidden, std::vector<float> &probabilities,
@@ -1117,7 +1181,9 @@ namespace fastllm {
         void RunGpuMoE(const MoEExecutionPlan &plan,
             const Data &input, Data &output, bool reduceOutput, PrefillStageContext *prefill,
             MoEPrepared *prepared, const std::function<void()> &sharedGraph,
-            const Data *precomputedHalfInput = nullptr);
+            const Data *precomputedHalfInput = nullptr,
+            const Data *externalIndex = nullptr,
+            const Data *externalScore = nullptr);
         void RunHybridMoE(const MoEExecutionPlan &plan,
             const Data &input, Data &output, bool reduceOutput, PrefillStageContext *prefill,
             MoEPrepared *prepared, const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace);
@@ -1195,6 +1261,8 @@ namespace fastllm {
             const std::shared_ptr<PrefixSnapshot> &snapshot);
 
         void DumpTensorIfRequested(const std::string &name, const Data &data) const;
+        bool sp5PushRoute = false;
+        bool sp5PushRouteLockstep = false;
     };
 }
 

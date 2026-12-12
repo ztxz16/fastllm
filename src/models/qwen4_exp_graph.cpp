@@ -15,6 +15,10 @@
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "fastllm-cuda-mtp.cuh"
 #endif
+#if !defined(USE_ROCM)
+extern bool FastllmCudaHasDualFp16Cache(int dev);
+#endif
+
 namespace fastllm {
 #ifdef USE_CUDA
     void FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
@@ -178,35 +182,77 @@ namespace fastllm {
             if (!Qwen4PrepareDecodeGraphWorkspace(*pagedBatchMeta, INT32, {int(batch.size()), FastllmQwen4PagedDecodeMeta::batchStride},
                     FastllmCudaGetDevice())) return false;
         } else pagedBatchMeta = nullptr;
-        if (indirectQsaPack && !projectionsReady) {
+        const int layerQHeads = (layer == block_cnt && qsaLayerSplitTp4)
+            ? (num_attention_heads / 2) : num_attention_heads;
+        bool fusedQsa4 = false;
+#if !defined(USE_ROCM)
+        static const bool enableQsaFuse4 = []() {
+            const char *e = std::getenv("FASTLLM_SM75_QSA_FUSE4_PREP");
+            return !(e && e[0] == '0');
+        }();
+        if (enableQsaFuse4 && !projectionsReady && FastllmCudaRuntimeArch() == 75 &&
+            typed.dataDevice == DataDevice::CUDA && typed.dataType == DataType::FLOAT16 &&
+            typed.cudaData != nullptr && !typed.multiDeviceData &&
+            typed.dims.size() >= 2) {
+            const int qsaRows = int(typed.Count(0) / typed.dims.back());
+            const int dev = typed.dataDeviceIds.empty() ? FastllmCudaGetDevice() : typed.dataDeviceIds[0];
+            const int maxFusedQsaRows = FastllmCudaHasDualFp16Cache(dev) ? 64 : 8;
+            if (qsaRows >= 1 && qsaRows <= maxFusedQsaRows) {
+                Data &qW = weight[attention + "q_proj.weight"];
+                Data &kW = weight[attention + "k_proj.weight"];
+                Data &vW = weight[attention + "v_proj.weight"];
+                Data &iW = weight[indexer + "index_qk_proj.weight"];
+                const Data *ws[4] = {&qW, &kW, &vW, &iW};
+                Data *os[4] = {projections.queryGate, projections.key, projections.value, &projected};
+                bool okPrep = true;
+                for (int wi = 0; wi < 4; ++wi) {
+                    if (ws[wi]->dataDevice != DataDevice::CUDA || ws[wi]->cudaData == nullptr ||
+                        ws[wi]->dims.size() != 2 || ws[wi]->dims[1] != typed.dims.back() ||
+                        (ws[wi]->dataType != DataType::FLOAT16 && ws[wi]->dataType != DataType::FP8_E4M3_BLOCK_128)) {
+                        okPrep = false; break;
+                    }
+                    auto od = typed.dims; od.back() = ws[wi]->dims[0];
+                    if (!qwen4::PrepareOutput(*os[wi], DataType::FLOAT16, od, dev)) {
+                        okPrep = false; break;
+                    }
+                }
+                if (okPrep) {
+                    fusedQsa4 = FastllmCudaHalfMultiLinear(typed, ws, os, 4);
+                }
+            }
+        }
+#endif
+        if (!fusedQsa4 && indirectQsaPack && !projectionsReady) {
             return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
                 *projections.value, projected, qn, kn, iqn, ikn, unprojected,
-                num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
+                layerQHeads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
                 indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
                 indirectQsaPack, indirectQsaMaxCap,
                 [&]() { Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected); },
                 [&]() { ProjectFullAttention(attention, typed, projections); });
         }
-        // The two projections read the same packed input and have disjoint outputs.
-        // Their scratch lifetimes are recorded by the common graph scheduler.
-        const int projectionRegion = projectionsReady ? 0 : FastllmCudaGraphBeginIndependentRegion();
-        Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected);
-        if (projectionRegion) {
-            FastllmCudaGraphMarkParallelFirstDone(projectionRegion);
-            FastllmCudaGraphMarkParallelSecondBegin(projectionRegion);
+        if (!fusedQsa4) {
+            // The two projections read the same packed input and have disjoint outputs.
+            // Their scratch lifetimes are recorded by the common graph scheduler.
+            const int projectionRegion = projectionsReady ? 0 : FastllmCudaGraphBeginIndependentRegion();
+            Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected);
+            if (projectionRegion) {
+                FastllmCudaGraphMarkParallelFirstDone(projectionRegion);
+                FastllmCudaGraphMarkParallelSecondBegin(projectionRegion);
+            }
+            if (!projectionsReady) ProjectFullAttention(attention, typed, projections);
+            if (projectionRegion) FastllmCudaGraphMarkParallelJoin(projectionRegion);
         }
-        if (!projectionsReady) ProjectFullAttention(attention, typed, projections);
-        if (projectionRegion) FastllmCudaGraphMarkParallelJoin(projectionRegion);
         if (indirectQsaPack) {
             return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
                 *projections.value, projected, qn, kn, iqn, ikn, unprojected,
-                num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
+                layerQHeads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
                 indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
                 indirectQsaPack, indirectQsaMaxCap);
         }
         return FastllmCudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
             *projections.value, projected, qn, kn, iqn, ikn, unprojected,
-            num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
+            layerQHeads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
             indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta);
     }
 
@@ -217,9 +263,21 @@ namespace fastllm {
             bool wholeDenseGraph, bool mtpTargetGraph,
             TargetVerificationCapture *verificationCapture, Data &output,
             const FullAttentionProjections *projections, Data *outputProjectionInput) {
+        if (!IsActiveFullAttentionLayer(layer)) {
+            if (!outputProjectionInput) {
+                AssertInFastLLM(qwen4::PrepareOutput(output, dataType, {1, input.dims[1], embed_dim}, device),
+                    "Qwen4 QSA Layer-Split graph zero stub allocation failed.");
+                FastllmCudaMemset0(output.cudaData, output.GetBytes());
+                if (threadTpOwner && !FastllmCudaGraphIsCapturingFast()) threadTpOwner->AttnBarrier();
+                ThreadTpAllReduce(output);
+            }
+            return true;
+        }
         // The same operator handles one request, concurrent target verification
         // and the draft. Unsupported storage/geometry keeps the original path.
-        if (!wholeDenseGraph && threadTpRank < 0) {
+        const bool pairSplitKv = Qwen4IsPagedKV(pastKey) && pastKey.pagedKVCacheData &&
+            pastKey.pagedKVCacheData->kvShardHalf >= 0;
+        if (pairSplitKv || (!wholeDenseGraph && threadTpRank < 0)) {
             Data q, k, v, localContext;
             Data &context = outputProjectionInput ? *outputProjectionInput : localContext;
             FullAttentionProjections prepared{&q,&k,&v};
@@ -228,10 +286,12 @@ namespace fastllm {
                     projections ? *projections : prepared, context, projections != nullptr)) {
                 if (!outputProjectionInput) {
                     Linear(context, weight[attention + "o_proj.weight"], Data(), output);
+                    if (qsaLayerSplitTp4 && threadTpOwner && !FastllmCudaGraphIsCapturingFast()) threadTpOwner->AttnBarrier();
                     ThreadTpAllReduce(output);
                 }
                 return true;
             }
+            AssertInFastLLM(!pairSplitKv, "Qwen4 Pair-Split-KV graph attention failed.");
         }
         const std::string indexer = attention + "indexer.";
         constexpr int batch = 1;
@@ -473,6 +533,7 @@ namespace fastllm {
         }
         Linear(fusedOutput ? gatedContext : context, this->weight[attention + "o_proj.weight"],
                Data(), output);
+        if (qsaLayerSplitTp4 && threadTpOwner && !FastllmCudaGraphIsCapturingFast()) threadTpOwner->AttnBarrier();
         ThreadTpAllReduce(output);
         return true;
     }
@@ -561,7 +622,9 @@ namespace fastllm {
                               {ratio, this->indexerHeadDim}) ||
             !prepareFixedTail(tailPositions, {oldTailCount}, {ratio}) ||
             blockCache == nullptr || !sameCudaDevice(*blockCache) ||
-            blockCache->dataType != DataType::FLOAT32 ||
+            (blockCache->dataType != DataType::FLOAT32 &&
+             !(Qwen4IsPagedIndex(*blockCache) &&
+               (blockCache->dataType == DataType::FLOAT16 || blockCache->dataType == DataType::INT8))) ||
             blockCache->dims != std::vector<int>({oldBlocks, this->indexerHeadDim})) {
             return false;
         }
@@ -649,7 +712,7 @@ namespace fastllm {
               (graphStartLayer < this->pleLayer && graphEndLayer > this->pleLayer && !pleEmbedding)))) {
             return false;
         }
-        int firstFullAttentionLayer = this->kvCacheId;
+        int firstFullAttentionLayer = this->FirstGlobalFullAttentionLayer();
         if (boundedStage) {
             firstFullAttentionLayer = graphStartLayer;
             while (firstFullAttentionLayer < graphEndLayer &&
@@ -797,7 +860,7 @@ namespace fastllm {
 
         if (wholeGraphReady) {
             for (int layer = fullAttentionCacheStartLayer; layer < graphEndLayer; layer++) {
-                if (this->IsLinearAttentionLayer(layer)) {
+                if (this->IsLinearAttentionLayer(layer) || !this->IsActiveFullAttentionLayer(layer)) {
                     continue;
                 }
                 graphFullLayerCount++;
@@ -827,7 +890,7 @@ namespace fastllm {
             ? Qwen4DenseGraphWidth(decodePreviousLength + graphSequence,
                                   indexerBudget + indexerCompressRatio - 1)
             : requestState.denseGraphWidth > 0 ? requestState.denseGraphWidth
-            : Qwen4AxisCapacity(pastKeyValues[fullAttentionCacheStartLayer].first, 1);
+            : Qwen4AxisCapacity(pastKeyValues[this->kvCacheId].first, 1);
         const bool hybridEagerAttention =
             hybridDenseGraph && !fullHybrid && (wholeDenseGraph || preserveVerifierAttention);
         wholeGraphReady =
@@ -974,7 +1037,7 @@ namespace fastllm {
                 }
             }
             for (int layer = fullAttentionCacheStartLayer; layer < graphEndLayer; layer++) {
-                if (this->IsLinearAttentionLayer(layer)) {
+                if (this->IsLinearAttentionLayer(layer) || !this->IsActiveFullAttentionLayer(layer)) {
                     continue;
                 }
                 auto blockCacheIt = requestState.indexerBlockKeyTensors.find(layer);
@@ -1129,7 +1192,10 @@ namespace fastllm {
             }
             ++capturesAttempted;
 
-            FastllmCudaGraphScratchGroup scratchGroup(graphState);
+            FastllmCudaGraphScratchGroup scratchGroup(
+                threadTpOwner
+                    ? static_cast<const void *>(threadTpOwner)
+                    : static_cast<const void *>(graphState));
             void *capturedGraph = nullptr;
             void *capturedExec = nullptr;
             bool poolActive = false;
@@ -1323,7 +1389,7 @@ namespace fastllm {
         if (wholeGraphReady) {
             if (mtpTargetGraph && !hybridEagerAttention) {
                 for (int layer = fullAttentionCacheStartLayer; layer < graphEndLayer; layer++) {
-                    if (!this->IsLinearAttentionLayer(layer)) {
+                    if (!this->IsLinearAttentionLayer(layer) && this->IsActiveFullAttentionLayer(layer)) {
                         verificationCapture->qsaRawKeys[layer].Resize(
                             {graphSequence, this->indexerHeadDim});
                     }
@@ -1343,7 +1409,7 @@ namespace fastllm {
                 ((oldTailCount + graphSequence) / this->indexerCompressRatio) *
                 this->indexerCompressRatio;
             for (int layer = fullAttentionCacheStartLayer; layer < graphEndLayer; layer++) {
-                if (this->IsLinearAttentionLayer(layer) || hybridEagerAttention) {
+                if (this->IsLinearAttentionLayer(layer) || !this->IsActiveFullAttentionLayer(layer) || hybridEagerAttention) {
                     continue;
                 }
                 Data &pastKey = pastKeyValues[layer].first;
@@ -1418,7 +1484,7 @@ namespace fastllm {
                     if (verificationCapture->linearUpdates[layer].dims.size() == 4)
                         publish(callerVerification->linearUpdates[layer], verificationCapture->linearUpdates[layer]);
                     else callerVerification->linearUpdates[layer].Resize({0});
-                } else {
+                } else if (this->IsActiveFullAttentionLayer(layer)) {
                     publish(callerVerification->qsaRawKeys[layer],
                             verificationCapture->qsaRawKeys[layer]);
                 }
