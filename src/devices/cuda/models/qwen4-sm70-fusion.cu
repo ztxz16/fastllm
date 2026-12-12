@@ -56,6 +56,11 @@ __device__ __forceinline__ void project32(float *d, const uint4 *w, uint4 x) {
 }
 }
 namespace fastllm::qwen4 {
+
+bool DecodeFusion::parallelPrefill() const {
+    return arch == 70 && !Sm70StrictReduction();
+}
+
 namespace {
 
 // Keep older allocations alive for captured shapes until the inference

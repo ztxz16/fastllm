@@ -15,6 +15,7 @@ public:
     bool hasLocalKernels() const { return arch == 70 || arch == 75 || arch == 120; }
 
     // Only the peer transport needs agreement across ranks before launching.
+    bool parallelPrefill() const;
     bool peerTransport() const { return arch == 70 || arch == 75; }
     bool peerPrepack(int rows, int hidden) const {
         return peerTransport() && rows > 0 && rows <= 8 && hidden == 2048;

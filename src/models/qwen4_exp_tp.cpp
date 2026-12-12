@@ -685,10 +685,15 @@ namespace fastllm {
         bool canReduceBF16 = count == 2 || count == 4;
 #ifndef USE_ROCM
         if (!tp.hybrid.hostMoe) qwen4::PrepareLargePeerReduction(devices);
+        tp.sm70Prefill = (count == 2 || count == 4) && !tp.hybrid.hostMoe && !tp.attentionDp2 &&
+                         dataType == FLOAT16;
 #endif
         for (int device : devices) {
             FastllmCudaSetDevice(device);
             canReduceBF16 = canReduceBF16 && qwen4::SupportsBFloat16Reduction();
+#ifndef USE_ROCM
+            tp.sm70Prefill = tp.sm70Prefill && qwen4::DecodeFusion::Current().parallelPrefill();
+#endif
             AssertInFastLLM(FastllmCudaGraphPrepareCaptureDevice(),
                             "Qwen4 TP could not prepare CUDA graph device storage.");
         }
@@ -1058,7 +1063,8 @@ namespace fastllm {
 #ifdef USE_CUDA
         if (threadTpRank < 0 || !threadTpOwner) return false;
         const int tpSize = (int)threadTpOwner->devices.size();
-        if (tpSize != 2 || data.dataDevice != DataDevice::CUDA || data.cudaData == nullptr ||
+        if ((tpSize != 2 && !(tpSize == 4 && threadTpOwner->sm70Prefill && !combine)) ||
+            data.dataDevice != DataDevice::CUDA || data.cudaData == nullptr ||
             data.dims.size() != 3 || data.dims[0] != 1 || (data.dims[1] % tpSize) != 0) {
             return false;
         }
@@ -1077,8 +1083,10 @@ namespace fastllm {
 #ifndef USE_ROCM
         if (!threadTpOwner->hybrid.hostMoe &&
             !(threadTpOwner->dpVerifyWave && FastllmCudaGraphIsCapturingFast())) {
-            ok = FastllmTryTP2DirectP2PCombineReduceScatter(
-                data.cudaData, local.cudaData, (int)data.Count(0), data.dataType, device, combine);
+            ok = tpSize == 4
+                ? FastllmTryTP4DirectP2PReduceScatter(data.cudaData, local.cudaData, (int)data.Count(0), data.dataType, device)
+                : FastllmTryTP2DirectP2PCombineReduceScatter(data.cudaData, local.cudaData, (int)data.Count(0),
+                                                             data.dataType, device, combine);
         }
 #endif
         if (!ok) {
@@ -1110,7 +1118,8 @@ namespace fastllm {
 #ifdef USE_CUDA
         if (threadTpRank < 0 || !threadTpOwner) return false;
         const int tpSize = (int)threadTpOwner->devices.size();
-        if (tpSize != 2 || local.dataDevice != DataDevice::CUDA || local.cudaData == nullptr ||
+        if ((tpSize != 2 && !(tpSize == 4 && threadTpOwner->sm70Prefill)) ||
+            local.dataDevice != DataDevice::CUDA || local.cudaData == nullptr ||
             local.dims.size() != 3 || local.dims[0] != 1) {
             return false;
         }
@@ -1132,8 +1141,9 @@ namespace fastllm {
 #ifndef USE_ROCM
         if (!threadTpOwner->hybrid.hostMoe &&
             !(threadTpOwner->dpVerifyWave && FastllmCudaGraphIsCapturingFast())) {
-            ok = FastllmTryTP2DirectP2PAllGather(
-                local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device);
+            ok = tpSize == 4
+                ? FastllmTryTP4DirectP2PAllGather(local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device)
+                : FastllmTryTP2DirectP2PAllGather(local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device);
         }
 #endif
         if (!ok) {

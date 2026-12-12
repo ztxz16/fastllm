@@ -433,7 +433,8 @@ namespace fastllm {
         }
         if (deferSharedGate) SigmoidMulTo(sharedOutput, sharedGate);
         TpPrefillCombine combine;
-        const bool scatter = qwen4SpReduceScatter && fp16Reduction && input.dims[0] == 1;
+        // The fused partial-sum callback produces two halves, not arbitrary rank slices.
+        const bool scatter = qwen4SpReduceScatter && fp16Reduction && input.dims[0] == 1 && ThreadTpWorldSize() == 2;
         if (direct && !prepared && !(qwen4IndependentDecode && bf16Reduction) && !qwen4MtpDecodeEquivalentTarget &&
             executionMode == ExecutionMode::Gpu &&
             expertPrefill.TryMerge(expertInput, index, score, sharedOutput, moeWeights,

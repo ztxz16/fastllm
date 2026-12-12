@@ -1833,9 +1833,49 @@ namespace fastllm {
             inputIds.dims[1] > 1 && inputIds.dims[1] <= 65535 &&
             hyperInput.dataDevice == DataDevice::CUDA && !hyperInput.multiDeviceData) {
             const int myDev = threadTpOwner->devices[threadTpRank];
+            const int seq = inputIds.dims[1];
+            const bool parallelHistory = threadTpOwner->sm70Prefill &&
+                                         state.processedTokens.size() == state.parallelPlePrefillLength;
+            auto finishPrefill = [&](Data &embedding, const std::vector<int> &tokens, int p1, int p2) {
+                state.previousToken1 = p1;
+                state.previousToken2 = p2;
+                state.processedTokens.insert(state.processedTokens.end(), tokens.begin(), tokens.begin() + seq);
+                if (parallelHistory) state.parallelPlePrefillLength = state.processedTokens.size();
+                RunPLEProjection(embedding, hyperInput, state, output, nullptr);
+            };
+            // Every rank tracks the full history. Partition the lookups by row,
+            // then gather the decoded vectors before the PLE projection.
+            const int tpWorld = ThreadTpWorldSize();
+            if (threadTpOwner->sm70Prefill && !pleDiskReader && seq >= 256 && seq % tpWorld == 0) {
+                std::vector<int> extractedTokens;
+                const auto *tokens = PrefillHostTokens(inputIds, hostInputTokens, extractedTokens);
+                Data localEmbedding;
+                int p1 = state.previousToken1 < 0 ? eosToken : state.previousToken1;
+                int p2 = state.previousToken2 < 0 ? eosToken : state.previousToken2;
+                bool staged = false;
+                if (tokens && parallelHistory) {
+                    const int rows = seq / tpWorld;
+                    const int first = threadTpRank * rows;
+                    std::vector<std::array<int, 3>> keys;
+                    keys.reserve(rows);
+                    for (int i = 0; i < seq; ++i) {
+                        const int token = (*tokens)[i];
+                        if (i >= first && i < first + rows) keys.push_back({token, p1, p2});
+                        AdvancePLEHistory(token, eosToken, p1, p2);
+                    }
+                    FastllmCudaSetDevice(myDev);
+                    auto &stage = PinnedInputStaging::ForDevice(threadTpOwner->prefillPleUpload[threadTpRank], myDev);
+                    staged = StagePackedPLE(keys, stage, localEmbedding, {1, rows, pleEmbedDim}, myDev, true);
+                }
+                if (ThreadTpAllTrue(staged)) {
+                    Data embedding;
+                    AssertInFastLLM(ThreadTpAllGatherRows(localEmbedding, embedding), "Qwen4 TP PLE gather failed.");
+                    finishPrefill(embedding, *tokens, p1, p2);
+                    return;
+                }
+            }
             const bool readyLocal = EnsurePinnedPleContext(myDev);
             if (ThreadTpAllTrue(readyLocal)) {
-                const int seq = inputIds.dims[1];
                 std::vector<int> extractedTokens;
                 const auto *tokPtr = PrefillHostTokens(inputIds, hostInputTokens, extractedTokens);
                 if (tokPtr) {
@@ -1857,11 +1897,7 @@ namespace fastllm {
                     if (FastllmCudaQwen4GatherPinnedPle(pinnedPleCtx, tokDev.cudaData, histDev.cudaData,
                             embedding.cudaData, seq)) {
                         for (int i = 0; i < seq; ++i) AdvancePLEHistory((*tokPtr)[i], eosToken, p1, p2);
-                        state.previousToken1 = p1;
-                        state.previousToken2 = p2;
-                        state.processedTokens.insert(state.processedTokens.end(),
-                            tokPtr->begin(), tokPtr->begin() + seq);
-                        RunPLEProjection(embedding, hyperInput, state, output, nullptr);
+                        finishPrefill(embedding, *tokPtr, p1, p2);
                         return;
                     }
                 }
@@ -11822,8 +11858,9 @@ namespace fastllm {
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-            if (threadTpRank >= 0 && threadTpOwner != nullptr &&
-                threadTpOwner->devices.size() == 2 && !threadTpOwner->hybrid.hostMoe &&
+            const int tpWorld = ThreadTpWorldSize();
+            if ((tpWorld == 2 || (tpWorld == 4 && threadTpOwner->sm70Prefill)) &&
+                !threadTpOwner->hybrid.hostMoe &&
                 executionMode == ExecutionMode::Gpu &&
                 !f.prefill && !verificationCapture && !targetMultiHidden && !f.allVerificationTokens &&
                 !qwen4MtpDecodeEquivalentTarget && !qwen4IndependentDecode &&
@@ -11831,10 +11868,10 @@ namespace fastllm {
                 hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
                 hiddenStates->dataType == DataType::FLOAT32 &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
-                hiddenStates->dims[1] >= 256 && (hiddenStates->dims[1] % 2) == 0 &&
+                hiddenStates->dims[1] >= 256 && (hiddenStates->dims[1] % tpWorld) == 0 &&
                 this->hcCount == 4 && (this->embed_dim % 4) == 0) {
                 const int fullRows = hiddenStates->dims[1];
-                const int halfRows = fullRows / 2;
+                const int localRows = fullRows / tpWorld;
                 const int fullWidth = hiddenStates->dims[2];
                 const int dev = threadTpOwner->devices[threadTpRank];
                 nextHiddenStates->FreeSpace();
@@ -11842,14 +11879,14 @@ namespace fastllm {
                 nextHiddenStates->UpdateUnitSize();
                 nextHiddenStates->dataDevice = DataDevice::CUDA;
                 nextHiddenStates->dataDeviceIds = {dev};
-                nextHiddenStates->Resize({1, halfRows, fullWidth});
+                nextHiddenStates->Resize({1, localRows, fullWidth});
                 nextHiddenStates->Allocate(false);
-                const size_t halfBytes = (size_t)halfRows * fullWidth * sizeof(float);
-                const size_t offsetBytes = (size_t)threadTpRank * halfBytes;
+                const size_t localBytes = (size_t)localRows * fullWidth * sizeof(float);
+                const size_t offsetBytes = (size_t)threadTpRank * localBytes;
                 FastllmCudaCopyFromDeviceToDevice(
                     nextHiddenStates->cudaData,
                     static_cast<uint8_t *>(hiddenStates->cudaData) + offsetBytes,
-                    halfBytes);
+                    localBytes);
                 std::swap(hiddenStates, nextHiddenStates);
                 nextHiddenStates->FreeSpace();
                 f.hcSeqParallel = true;

@@ -114,6 +114,7 @@ namespace fastllm {
         float sharedPleScale = 1.0f;
         uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
         bool dpVerifyWave = false;
+        bool sm70Prefill = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         struct VisionRank {
             std::unordered_map<std::string, Data> weights;
