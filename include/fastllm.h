@@ -574,6 +574,7 @@ namespace fastllm {
         // route-table registry, so ordinary temporary tensors can skip the
         // registry mutex in their destructor.
         bool hasDeepSeekV4RouteTableCache = false;
+        mutable bool hasSm70PackedWeights = false;
         std::vector <void*> extraCudaData;
         std::vector <void*> extraCudaHalfData;
 

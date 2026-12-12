@@ -590,7 +590,8 @@ if (USE_CUDA)
         src/devices/cuda/models/clover-kernels.cu
         src/devices/cuda/models/clover-attention.cu
         src/devices/cuda/models/qwen4-hc-q8.cu
-        src/devices/cuda/models/qwen4-kernels.cu)
+        src/devices/cuda/models/qwen4-kernels.cu
+        src/devices/cuda/models/qwen4-sm70-fusion.cu)
 
     # The published E4M3 checkpoint uses cuda_fp8.h from CUDA 11.8.
     if (NOT USE_ROCM AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.8)

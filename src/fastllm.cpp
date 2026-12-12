@@ -68,7 +68,17 @@ namespace py = pybind11;
 #include "gguf.h"
 #include "basalt-i8.h"
 
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+#include "devices/cuda/qwen4-sm70-fusion.h"
+#endif
+
 namespace fastllm {
+    static inline void RetireSm70WeightPacks(Data &tensor) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (tensor.hasSm70PackedWeights) qwen4::ReleaseSm70PackedWeights(tensor);
+#endif
+    }
+
 #ifdef USE_NUMAS
     void ReleaseNumasMoeWeightArena(Data *weight);
 #endif
@@ -1200,6 +1210,7 @@ namespace fastllm {
     }
 
     void Data::FakeFrom(const Data &ori, size_t offset) {
+        RetireSm70WeightPacks(*this);
         if (ori.kvMemConfig || kvMemConfig || ori.kvStorageOwner || kvStorageOwner) {
             throw std::runtime_error("KVMem cache views require an explicit backend implementation");
         }
@@ -1232,6 +1243,7 @@ namespace fastllm {
     void Data::CopyFrom(const Data &ori) {
         if (this == &ori) return;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        RetireSm70WeightPacks(*this);
         if (dataType == NVFP4_BLOCK_16_E4M3_PACKED && !isFake) ReleaseCudaPackedNvfp4Slots(*this);
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
@@ -2136,6 +2148,7 @@ namespace fastllm {
     }
 
     void Data::Resize(const std::vector<int> &dims) {
+        if (hasSm70PackedWeights && this->dims != dims) RetireSm70WeightPacks(*this);
 #ifdef USE_CUDA
         if (this->cudaNativeNvfp4Layout && this->dims != dims) FastllmCudaRestoreNativeNvfp4(*this);
 #endif
@@ -2207,6 +2220,7 @@ namespace fastllm {
     }
 
     void Data::Reshape(const std::vector<int> &dims) {
+        if (hasSm70PackedWeights && this->dims != dims) RetireSm70WeightPacks(*this);
         if (this->dims == dims) {
             return;
         }
@@ -2375,6 +2389,7 @@ namespace fastllm {
     }
 
     void Data::MallocSpace(uint64_t size, bool zero) {
+        RetireSm70WeightPacks(*this);
         this->expansionSize = size;
         if (dataType == DataType::EXL3) {
             expansionBytes = Exl3StorageBytes(*this);
@@ -2436,6 +2451,7 @@ namespace fastllm {
     }
 
     void Data::FreeSpace() {
+        RetireSm70WeightPacks(*this);
         if (isFake)
             return;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -2494,6 +2510,7 @@ namespace fastllm {
     }
 
     void Data::Allocate(float v) {
+        RetireSm70WeightPacks(*this);
         AssertInFastLLM(this->dataType == DataType::FLOAT32
                         || this->dataType == DataType::FLOAT16
                         || this->dataType == DataType::BFLOAT16, "Allocate error: Data's type should be float32, float16 or bfloat16.\n");
@@ -2541,6 +2558,7 @@ namespace fastllm {
     }
 
     void Data::Expansion(const std::vector<int> &dims) {
+        RetireSm70WeightPacks(*this);
 #ifdef USE_CUDA
         if (this->cudaNativeNvfp4Layout) FastllmCudaRestoreNativeNvfp4(*this);
 #endif
@@ -2626,6 +2644,7 @@ namespace fastllm {
     }
 
     Data::~Data() {
+        RetireSm70WeightPacks(*this);
 #ifdef FASTLLM_ENABLE_BASALT_I8_SM120
         if (isBasaltWeight) ForgetBasaltI8Projection(*this);
 #endif
@@ -3054,6 +3073,7 @@ namespace fastllm {
             FastllmCudaReleasePackedHalfWeights(this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
+        RetireSm70WeightPacks(*this);
         RetireCudaNvfp4ExpertTable(*this);
 #endif
 

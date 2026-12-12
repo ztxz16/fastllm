@@ -1,3 +1,4 @@
+#include "devices/cuda/qwen4-sm70-fusion.h"
 //
 // FP8 MoE CUDA kernels and runtime helpers.
 //
@@ -6652,6 +6653,11 @@ void ReleaseCudaNvfp4ExpertTables(const Data *weight, int device) {
         }
         const int previous = FastllmCudaGetDevice();
         if (previous != device) FastllmCudaSetDevice(device);
+#ifndef USE_ROCM
+        if (it->second.weightType == NVFP4_BLOCK_16_S884) {
+            qwen4::RetireSm70ScaleTables(it->second.gateWeights, it->second.downWeights);
+        }
+#endif
         FastllmCudaFree(it->second.gateWeights);
         if (it->second.gateOperands) FastllmCudaFree(it->second.gateOperands);
         if (previous != device) FastllmCudaSetDevice(previous);
