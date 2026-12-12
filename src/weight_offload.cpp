@@ -181,8 +181,10 @@ WeightOffload::WeightOffload(const std::string &config, const std::vector<Offloa
         Check(
             cudaHostAlloc(&entry.host, entry.bytes, s.mode == "uva" ? cudaHostAllocMapped : cudaHostAllocDefault),
             (s.mode == "uva" ? "--offload-backend uva" : s.mode) + " host allocation: " + p.name);
-        if (s.mode == "uva")
+        if (s.mode == "uva") {
             Check(cudaHostGetDevicePointer(&entry.gpu, entry.host, 0), "--offload-backend uva: " + p.name);
+            s.Log("mapped", p.name, entry, entry.gpu);
+        }
         if (s.mode == "prefetch") {
             auto pos = p.name.find("." + std::to_string(layer) + ".");
             entry.slotKey = p.name.substr(pos + std::to_string(layer).size() + 2) + ":" + p.layout + ":" +
@@ -208,6 +210,9 @@ WeightOffload::WeightOffload(const std::string &config, const std::vector<Offloa
             throw std::runtime_error("prefetch GPU slot: out of memory");
         slotBytes += layout.second;
     }
+    if (s.trace)
+        std::fprintf(stderr, "[weight-capacity] rank=%d mode=prefetch step=%zu slot_bytes=%zu free=%zu\n",
+                     s.rank, s.step, slotBytes, freeBytes);
     if (slotBytes && s.step > freeBytes / slotBytes)
         throw std::runtime_error("prefetch GPU slots: out of memory for step=" + std::to_string(s.step));
 
@@ -220,6 +225,9 @@ WeightOffload::WeightOffload(const std::string &config, const std::vector<Offloa
             s.poolBytes += layout.second;
         }
     }
+    if (s.trace)
+        std::fprintf(stderr, "[weight-pool] rank=%d bytes=%llu\n", s.rank,
+                     static_cast<unsigned long long>(s.poolBytes));
 }
 
 WeightOffload::~WeightOffload() = default;
@@ -253,13 +261,24 @@ void *WeightOffload::Acquire(const std::string &name) {
         return nullptr;
     auto &e = it->second;
     void *ptr = e.gpu;
+    // 仅在诊断时采集当前模块的实际余量，包含此前已分配的常驻权重和工作区。
+    if (s.trace && (s.mode == "uva" || (s.mode == "copy" && !ptr))) {
+        size_t freeBytes = 0, totalBytes = 0;
+        Check(cudaMemGetInfo(&freeBytes, &totalBytes), "weight capacity: " + name);
+        std::fprintf(stderr, "[weight-capacity] rank=%d mode=%s name=%s bytes=%zu free=%zu\n",
+                     s.rank, s.mode.c_str(), name.c_str(), e.bytes, freeBytes);
+    }
     if (s.mode == "prefetch") {
         auto &slot = s.slots[s.indices.at(Layer(name)) % s.step];
         if (slot.layer != Layer(name))
             throw std::logic_error("wrong prefetch slot: " + name);
         ptr = slot.buffers.at(e.slotKey);
     } else if (s.mode == "copy" && !ptr) {
-        Check(cudaMalloc(&e.gpu, e.bytes), "copy GPU allocation: " + name);
+        const auto allocated = cudaMalloc(&e.gpu, e.bytes);
+        if (s.trace)
+            std::fprintf(stderr, "[weight-allocation] rank=%d name=%s bytes=%zu result=%d\n",
+                         s.rank, name.c_str(), e.bytes, static_cast<int>(allocated));
+        Check(allocated, "copy GPU allocation: " + name);
         const auto copied = cudaMemcpyAsync(e.gpu, e.host, e.bytes, cudaMemcpyHostToDevice, s.compute);
         if (copied != cudaSuccess) {
             cudaFree(e.gpu);
