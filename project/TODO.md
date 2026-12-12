@@ -343,11 +343,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-12](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-restart) | 原模型重启复用专家磁盘缓存 | 已接入原子发布与重启恢复 | [用户回传](#load-v100-tp4)重启命中、未重读源专家、磁盘内容及生成对照通过 | 部分验收 | 逐项核对恢复到 CPU 的权重内容 |
 | [LOAD-13](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-stale) | 替换源权重后的专家缓存失效 | 已接入源文件版本校验 | [用户回传](#load-v100-tp4)替换 E2 后重建、磁盘内容及新基线生成对照通过 | 部分验收 | 补实际装入的 E2 权重读回 |
 | [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 已接入 Qwen 进程 Eager 和单卡稠密 Qwen3 线程 Eager | [用户回传](#load-v100-tp4)单卡、TP4、EP4 生成对照及 TP4 预取复核通过，[普通 DP](#load-v100-dp) 两种拓扑通过，[线程 Eager](#load-v100-batch-retry) 12/12 | 部分验收 | 补 PD 实际前向及各路径缺少的取证 |
-| [LOAD-15](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-prefill-only) | PD 仅 P 开启专家分页 | 已接入按 P/D 各自配置启动 | [首轮失败](#load-v100-pd) P 启动时页池检查报错，D 未启动 | 未验收 | 核对 P 单卡分页及 D 两个 TP rank 的默认放置 |
-| [LOAD-16](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-decode-only) | PD 仅 D 开启分组卸载 | 已接入按 P/D 各自配置启动 | [首轮失败](#load-v100-pd) P 健康探测超时，D 未启动 | 未验收 | 核对 D 卸载第 3 层及 P 的默认放置 |
-| [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 已接入 P/D 独立模式 | [首轮失败](#load-v100-pd) P 健康探测超时，D 未启动 | 未验收 | 用第 0 层专家和第 3 层 Attention 权重核对两端各自的放置 |
-| [LOAD-18](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-missing-switch) | P 开启卸载时 D 缺少总开关 | 已接入服务本地开关校验 | [首轮失败](#load-v100-pd) P 健康探测超时，未执行 D 拒绝检查 | 未验收 | 核对 D 读取权重前报错及 PD 未就绪 |
-| [LOAD-19](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-paging-topology) | PD 专家分页按开启端校验单卡限制 | 已接入服务本地拓扑校验 | [首轮失败](#load-v100-pd) P 启动时页池检查报错，未执行 D 拒绝检查 | 未验收 | 与 LOAD-15 对照，核对 D 因本端 TP=2 拒绝分页及 PD 未就绪 |
+| [LOAD-15](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-prefill-only) | PD 仅 P 开启专家分页 | 已接入按 P/D 各自配置启动 | [用户回传复测](#load-v100-pd-retry) P 单卡分页、D 双 rank 默认放置，两端就绪 | 验收成功 | 限两处代表权重，完整清单见 LOAD-17A |
+| [LOAD-16](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-decode-only) | PD 仅 D 开启分组卸载 | 已接入按 P/D 各自配置启动 | [用户回传复测](#load-v100-pd-retry) D 第 3 层 Attention 权重在 CPU，P 默认放置，两端就绪 | 验收成功 | 限两处代表权重，完整清单见 LOAD-17A |
+| [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 已接入 P/D 独立模式 | [用户回传复测](#load-v100-pd-retry) 第 0 层目标专家仅 P 卸载，第 3 层目标 Attention 仅 D 卸载 | 验收成功 | 限两处代表权重，完整清单见 LOAD-17A |
+| [LOAD-17A](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-offload) | PD 三种正常启动配置的完整权重清单 | 已支持指定权重读回 | 本轮按端和 rank 核对两处代表权重 | 未验收 | 按端和 rank 对照全部权重的位置及内容，独立于 V100 的 91 项 |
+| [LOAD-18](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-missing-switch) | P 开启卸载时 D 缺少总开关 | 已接入服务本地开关校验 | [用户回传复测](#load-v100-pd-retry) D 因缺少总开关在读取权重前非零退出，未就绪 | 验收成功 | 限 D 显式传分组参数、仅 P 开启总开关 |
+| [LOAD-19](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-paging-topology) | PD 专家分页按开启端校验单卡限制 | 已接入服务本地拓扑校验 | [用户回传复测](#load-v100-pd-retry) P 单卡分页就绪，D 因 TP=2 在读取权重前拒绝分页 | 验收成功 | 与 LOAD-15 的 D 默认模式对照 |
 | [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取、`--offload-prefetch-step` 步长和触发时机对齐 vLLM | 已接入按实际卸载层推进预取 | [用户回传](#load-v100-tp4)单卡步长 1/2 通过，TP4 按 rank 复核两项顺序和槽地址均通过 | 部分验收 | 补 12 层、显式步长 1 和负数拒绝 |
 | [LOAD-21](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva) | 普通卸载显式指定 UVA 时的启动校验 | 已接入严格 UVA 设备及映射检查 | [用户回传](#load-v100-tp4)单卡及 TP4 的 UVA 读取、零 H2D 和 EP4 筛选生成通过 | 部分验收 | 补设备不支持或映射失败时的报错和非零退出码 |
 | [LOAD-22](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy) | 普通卸载显式指定 copy 后端 | 已接入按模块复制及回收 | 已静态检查，待服务器验证 | 未验收 | 单卡及四种并行配置逐 rank 核对复制、显存副本与 CPU 原件，逐请求比较同拓扑全显存 Eager 基线 |
@@ -379,7 +380,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-V12](#load-v100-batch) | 单卡批内复用的目标权重搬运量 | copy 与分组预取各 4 种形状 | 用户回传原日志复核 8/8，字节数与前向次数均匹配 | 验收成功 | 仅计目标权重，不计为 8 个完整用例通过 |
 | [LOAD-V13](#load-v100-batch) | 批内复用报告区分基线失效、生成异常、搬运失败 | Python 分开取证，失败返回非零 | 本地合成报告逻辑检查 36/36 | 验收成功 | 仅检查报告逻辑，不计入 91 项服务器用例 |
 | [LOAD-V14](#load-v100-batch-retry) | V100 真实模型单卡批内复用回归 | Qwen3-0.6B，FP16，线程 Eager | 用户回传汇总 PASS，12/12，退出码 0 | 验收成功 | 全显存、copy、预取各 4 项，首轮与复测不重复计数 |
-| [LOAD-V15](../docs/cpu_offload/V100_TEST_PLAN.md#现有脚本与执行顺序) | 4 × V100 首轮功能测试计划 | 7 组运行，91 个用例，按用例去重 | 用户回传 86/91 通过，含参数 23、初始化 18、TP/EP 等推理 25、DP 8、批内复用 12 | 部分验收 | [PD 首轮](#load-v100-pd) 0/5，修复后复测原 5 项 |
+| [LOAD-V15](../docs/cpu_offload/V100_TEST_PLAN.md#现有脚本与执行顺序) | 4 × V100 首轮功能测试计划 | 7 组运行，按用例去重 | 用户回传累计 **91/91 通过**，参数 23、初始化 18、TP/EP 等推理 25、DP 8、批内复用 12、[PD 启动隔离 5](#load-v100-pd-retry) | 验收成功 | 按各阶段实际版本汇总，复核与复测不重复计数 |
 | [LOAD-V16](#load-v100-pd) | V100 进程 PD 扩展构建及加载 | C++ / CUDA，SM70 | 用户回传 worker、生成器及 PD 扩展构建通过，Python 实际加载指定构建目录的扩展 | 验收成功 | 仅涵盖构建与加载 |
 | [LOAD-V17](#load-v100-pd) | PD 启动健康探测 | Python 使用正式控制客户端 | 本地 P/D 回环 HTTP 接口及错误分支通过 | 验收成功 | 仅限探测逻辑，未在本地启动原生模型 |
 | [LOAD-V18](#load-v100-pd) | 进程会话启动和卸载的 KV 页池校验 | Python 区分预留容量与页面占用 | 本地合成状态复现旧错误，空池就绪、占用拒绝和卸载残留检查通过 | 验收成功 | 仅限状态校验，V100 专家分页见 LOAD-15、19 |
@@ -472,7 +473,20 @@ copy 和分组预取共 68 步均选中本步最高分，但缺少有效的全�
 
 本地 `test/distributed/results/20261212T144506Z_offload_pd_static_43a60898/` 共 38 项 Python 检查通过。
 使用正式 HTTP 处理器和模拟健康状态复现 401，分别核对 P、D 带认证请求。页池证据使用合成数据。
-未本地编译或执行 GPU 推理。保留原始报告，复测仍需核对原 5 项的权重位置、内容和 D 端拒绝原因。
+未本地编译或执行 GPU 推理。首轮失败报告保留，服务器复测记录见下方。
+
+<a id="load-v100-pd-retry"></a>
+
+**2026-12-12，V100 PD 卸载启动复测。** 用户回传服务器更新至 `origin/master` 的 `b5b317ad`，
+P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端该合并提交与 `sk` 的 `005c41e4` 文件树相同。
+本次回传未附复测目录名。按[原用例矩阵 run_weight_offload_pd.py:146](../test/distributed/run_weight_offload_pd.py#L146)核对范围如下。
+
+- `p_paging`、`d_group`、`independent_modes` 核对两端就绪及模型标识一致。
+  [逐 rank 校验 run_weight_offload_pd.py:35](../test/distributed/run_weight_offload_pd.py#L35)覆盖第 0 层专家 0 的 Down 权重和第 3 层 Attention 输出投影的放置、字节数与内容摘要。
+- `d_missing_switch` 和 `d_paging_tp2` 分别验证 D 缺少总开关和 TP=2 开启专家分页时按预期拒绝。
+  [拒绝检查 run_weight_offload_pd.py:106](../test/distributed/run_weight_offload_pd.py#L106)要求 D 非零退出、错误原因匹配，且无就绪、读权重或原生 worker 日志。
+
+本组覆盖启动隔离。完整 P→D 请求生成、显存压力和性能测量均在本轮 91 项范围之外。
 
 ### 通用 KV 与实例路由
 
