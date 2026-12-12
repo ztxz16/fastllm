@@ -11314,7 +11314,8 @@ void Sm70DraftEmbedRmsNormBf16Kernel(
 bool FastllmSm70DraftEmbedRmsNormBf16(const Data &tokenIds, const Data &embedWeight,
                                       const Data &normWeight, float eps,
                                       Data &hiddenOut, Data &normOut) {
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
+    const int arch = FastllmCudaRuntimeArch();
+    if (arch != 70 && arch != 120) return false;
     if (tokenIds.dataDevice != CUDA || !tokenIds.cudaData || tokenIds.dataType != FLOAT32 ||
         embedWeight.dataDevice != CUDA || !embedWeight.cudaData || embedWeight.dataType != BFLOAT16 ||
         embedWeight.multiDeviceData || embedWeight.dims.size() != 2 ||
@@ -11324,7 +11325,8 @@ bool FastllmSm70DraftEmbedRmsNormBf16(const Data &tokenIds, const Data &embedWei
     const int hiddenSize = embedWeight.dims[1];
     if (vocabSize <= 0 || hiddenSize != 2048 || normWeight.Count(0) != uint64_t(hiddenSize)) return false;
     const uint64_t rows64 = tokenIds.Count(0);
-    if (rows64 < 1 || rows64 > 64) return false;
+    // One independent CTA per embedding; no cross-request scratch.
+    if (rows64 < 1 || rows64 > INT_MAX || (rows64 > 64 && arch != 120)) return false;
     const int rows = int(rows64);
     const int deviceId = embedWeight.dataDeviceIds.empty() ? FastllmCudaGetDevice() : embedWeight.dataDeviceIds.front();
     if ((!tokenIds.dataDeviceIds.empty() && tokenIds.dataDeviceIds.front() != deviceId) ||
@@ -12055,6 +12057,8 @@ bool TrySm70BoundedExactHeadTopK(
         int certK,
         int deviceId) {
     if (!Sm70BoundedHeadEnvEnabled()) return false;
+    // Once wider GEMMs are enabled, do not rescan the head in eight-row tiles.
+    if (PreferWideVerifyGemm(rows)) return false;
     if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
     if (!outCandidates || rows < 1 || (rows > 8 && FastllmCudaRuntimeArch() != 120) || vocabShard < 128 || certK < 1 || certK > 64) return false;
     if (hidden.dataDevice != CUDA || hidden.dataType != FLOAT32 || !hidden.cudaData ||

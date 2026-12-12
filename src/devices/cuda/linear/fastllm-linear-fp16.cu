@@ -7297,10 +7297,11 @@ bool fastllm::qwen4::TryVerifyHead(const Data &input, Data &weight, Data &output
         weight.dims.size() != 2 || !DenseOn(input, devices) || !DenseOn(weight, devices) ||
         input.dims.back() != weight.dims[1] || devices.front() != FastllmCudaGetDevice()) return false;
     const int width = weight.dims[1], vocab = weight.dims[0];
+    if (width <= 0 || vocab <= 0) return false;
     const auto elements = input.Count(0), rows = elements / width;
-    // Count target token positions across all sequences. For 8-32 positions,
-    // pack the activations as FP16 and keep both accumulation and logits in FP32.
-    if (rows < 8 || rows > 32 || elements > INT_MAX) return false;
+    // A wider verifier can have cuBLAS write the FP32 logits directly.
+    if (rows < 8 || rows > 256 || (rows > 32 && FastllmCudaRuntimeArch() != 120) || elements > INT_MAX)
+        return false;
     auto *x = static_cast<float *>(input.cudaData);
     auto *w = static_cast<half *>(weight.cudaData);
     if (width % 4 == 0 && ((uintptr_t(x) & 15) || (uintptr_t(w) & 7))) return false;
@@ -7318,6 +7319,7 @@ bool fastllm::qwen4::TryVerifyHead(const Data &input, Data &weight, Data &output
         ErrorInFastLLM("Qwen4 verifier could not prepare its projection workspace.");
     }
     if (!workspace) {
+        if (rows > 32) return false;
         // Keep FP32 inputs and results when the pool cannot fit the conversion.
         if (rows == 8 && CanUseVocabGemv8(x, w, width, vocab)) {
             LaunchVocabGemv8(x, w, y, nullptr, width, vocab);
