@@ -719,6 +719,9 @@ namespace fastllm {
 
         virtual void UpdateToolCallConstraintState(ResponseContext *context, int tokenId);
 
+        virtual void PreencodeMultimodalInput(
+            const std::map<std::string, std::vector<Data *>> &multimodalInput) {}
+
         virtual void OnResponseContextCreated(ResponseContext *context) {}
 
         virtual void OnResponseContextRemoved(ResponseContext *context) {}

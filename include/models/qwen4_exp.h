@@ -142,6 +142,8 @@ namespace fastllm {
         bool HasKVForNextStep() const override;
         bool CanAdmitResponseContext(const ResponseContext *context) const override;
         bool TryAdmitResponseContext(ResponseContext *context) override;
+        void PreencodeMultimodalInput(
+            const std::map<std::string, std::vector<Data *>> &multimodalInput) override;
         void OnResponseContextCreated(ResponseContext *context) override;
         std::vector<int> ForwardRequests(
                 const Data &inputIds, const std::vector<Data*> &attentionMasks,
@@ -686,6 +688,8 @@ namespace fastllm {
         std::shared_ptr<CudaWorkspace> visionWorkspace;
         int visionWorkspaceMaxPatches = 0;
         bool visionCudaWarmed = false;
+        mutable std::recursive_mutex visionEncodeMutex;
+        std::shared_ptr<void> dedicatedVisionExecutor;
         void WarmVisionCudaWeights(int device);
         size_t VisionWorkspaceBytes(int patches, bool primaryRank = true) const;
         int visionDepth = 0;
@@ -802,7 +806,8 @@ namespace fastllm {
             bool isVideo,
             Data &features,
             std::vector<std::vector<int>> &gridThwList,
-            const Data *imageKeys = nullptr, int cachedRows = 0, bool warming = false);
+            const Data *imageKeys = nullptr, int cachedRows = 0, bool warming = false,
+            bool callerHoldsVisionLock = false);
         void BuildMultimodalPositionData(
             const Data &inputIds,
             const std::vector<std::vector<int>> &imageGridThwList,

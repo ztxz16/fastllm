@@ -5479,7 +5479,17 @@ namespace fastllm {
                 const int gpu = device == "cuda" ? FastllmCudaGetDevice() : std::stoi(device.substr(5));
                 FastllmCudaSetDevice(gpu);
                 WarmVisionCudaWeights(gpu);
+                if (!imageEmbeddingCache) {
+                    imageEmbeddingCache = std::make_unique<ImageEmbeddingCache>();
+                }
                 printf("[Vision] Eagerly warmed vision weights on cuda:%d at startup.\n", gpu);
+#if !defined(USE_ROCM)
+                if (threadTpState && threadTpState->visionRanks.empty() && gpu >= 0 &&
+                    std::find(threadTpState->devices.begin(), threadTpState->devices.end(), gpu) ==
+                        threadTpState->devices.end()) {
+                    printf("[Vision] Dedicated async pre-encoding pipeline ready on non-TP cuda:%d.\n", gpu);
+                }
+#endif
                 fflush(stdout);
             }
             return;
@@ -5733,12 +5743,98 @@ namespace fastllm {
         }
     }
 
+    void Qwen4ExpModel::PreencodeMultimodalInput(
+            const std::map<std::string, std::vector<Data *>> &multimodalInput) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        static const bool enableAsyncVision = []() {
+            const char *e = std::getenv("FASTLLM_QWEN4_ASYNC_VISION");
+            return !(e && e[0] == '0');
+        }();
+        if (!enableAsyncVision || threadTpRank >= 0 || !threadTpState ||
+            !threadTpState->visionRanks.empty() || visionDepth <= 0 || !visionCudaWarmed ||
+            !imageEmbeddingCache || imageEmbeddingCache->Capacity() == 0) {
+            return;
+        }
+        const char *ephemeralEnv = std::getenv("FASTLLM_QWEN4_VISION_EPHEMERAL");
+        if (ephemeralEnv && ephemeralEnv[0] == '1') {
+            return;
+        }
+        const std::string visionDevice = VisionDevice();
+        if (!Qwen4StartsWith(visionDevice, "cuda:")) {
+            return;
+        }
+        const int gpu = std::stoi(visionDevice.substr(5));
+        if (gpu < 0 || std::find(threadTpState->devices.begin(),
+                                 threadTpState->devices.end(), gpu) != threadTpState->devices.end()) {
+            return;
+        }
+        if (multimodalInput.count("mrope_position_delta") != 0) {
+            return;
+        }
+        auto imageFrames = multimodalInput.find("image_frames");
+        auto imageGrid = multimodalInput.find("image_grid_thw");
+        auto keys = multimodalInput.find("image_cache_keys");
+        if (imageFrames == multimodalInput.end() || imageFrames->second.empty() ||
+            imageGrid == multimodalInput.end() || imageGrid->second.empty() || !imageGrid->second[0] ||
+            keys == multimodalInput.end() || keys->second.size() != 1 || !keys->second[0]) {
+            return;
+        }
+        const Data *imageKeys = keys->second[0];
+        const int nImages = (int)imageFrames->second.size();
+        if (!imageKeys->cpuData || imageKeys->dataType != INT32 ||
+            imageKeys->dims != std::vector<int>({nImages, 8})) {
+            return;
+        }
+        const DataType visionDataType = this->dataType;
+        bool anyMissing = false;
+        for (int media = 0; media < nImages; ++media) {
+            std::string cacheKey((const char *)imageKeys->cpuData + 32 * media, 32);
+            cacheKey += std::to_string((int)visionDataType);
+            if (!imageEmbeddingCache->Contains(cacheKey)) {
+                anyMissing = true;
+                break;
+            }
+        }
+        if (!anyMissing) {
+            return;
+        }
+        std::lock_guard<std::recursive_mutex> lock(visionEncodeMutex);
+        if (!dedicatedVisionExecutor) {
+            dedicatedVisionExecutor = std::make_shared<Executor>();
+        }
+        Executor *execPtr = static_cast<Executor *>(dedicatedVisionExecutor.get());
+        Qwen4CudaDeviceGuard devGuard({gpu});
+        struct Restore {
+            void *oldExec;
+            ~Restore() {
+                FastllmCudaSyncCurrentThreadStream();
+                SetCurrentThreadExecutor(oldExec);
+            }
+        } restore{GetExecutor()};
+        SetCurrentThreadExecutor(execPtr);
+        execPtr->SetFirstDevice("cuda:" + std::to_string(gpu));
+        try {
+            Data tmpFeatures;
+            std::vector<std::vector<int>> tmpGrids;
+            EncodeVisualItems(imageFrames->second, imageGrid->second[0], false,
+                              tmpFeatures, tmpGrids, imageKeys, 0, false, true);
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "[Vision] Async pre-encode fallback to sync path: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[Vision] Async pre-encode fallback to sync path: unknown error\n");
+        }
+#else
+        (void)multimodalInput;
+#endif
+    }
+
     void Qwen4ExpModel::EncodeVisualItems(
             const std::vector<Data *> &rawInputs,
             const Data *gridThwData, bool isVideo,
             Data &features,
             std::vector<std::vector<int>> &gridThwList,
-            const Data *imageKeys, int cachedRows, bool warming) {
+            const Data *imageKeys, int cachedRows, bool warming,
+            bool callerHoldsVisionLock) {
         gridThwList.clear();
         features = Data();
         if (rawInputs.empty()) {
@@ -5775,13 +5871,75 @@ namespace fastllm {
                 : reinterpret_cast<int *>(gridCpu.cpuData)[index];
         };
 
+        const std::string visionDevice = VisionDevice();
+        // CPU LayerNorm and the vision nonlinearities consume FP32. Keep
+        // checkpoint weights in their original representation, but do not
+        // pass half-sized activation storage to those host operators.
+        const DataType visionDataType = visionDevice == "cpu"
+            ? DataType::FLOAT32 : this->dataType;
+        const bool keyed = !isVideo && imageKeys && imageKeys->cpuData && imageKeys->dataType == INT32 &&
+            imageKeys->dims == std::vector<int>({(int)rawInputs.size(), 8});
+        // Lock-free (w.r.t. visionEncodeMutex) RAM-cache fast path: lets the LLM scheduler
+        // consume pre-encoded embeddings in <0.1ms without stalling behind concurrent GPU vision work.
+        if (!warming && keyed && imageEmbeddingCache && imageEmbeddingCache->Capacity() > 0) {
+            std::vector<std::vector<int>> fastGrids;
+            fastGrids.reserve(rawInputs.size());
+            std::vector<float> fastFeatures;
+            int fastFeatureCount = 0;
+            int fastCached = cachedRows;
+            bool allHit = true;
+            for (int media = 0; media < (int)rawInputs.size(); ++media) {
+                AssertInFastLLM(rawInputs[media] != nullptr,
+                                "Qwen4-Exp multimodal media contains a null tensor.");
+                const std::vector<int> grid = {
+                    gridValue(media * 3), gridValue(media * 3 + 1), gridValue(media * 3 + 2)};
+                if (grid[0] <= 0 || grid[1] <= 0 || grid[2] <= 0 ||
+                    (int64_t)grid[0] * grid[1] > INT_MAX / grid[2]) {
+                    throw std::runtime_error("Invalid visual patch grid.");
+                }
+                const int patchCount = grid[0] * grid[1] * grid[2];
+                fastGrids.push_back(grid);
+                const int rows = patchCount / (visionSpatialMergeSize * visionSpatialMergeSize);
+                if (fastCached >= rows && rows > 0) {
+                    fastCached -= rows;
+                    continue;
+                }
+                if (fastCached != 0) {
+                    allHit = false;
+                    break;
+                }
+                std::string cacheKey((const char *)imageKeys->cpuData + 32 * media, 32);
+                cacheKey += std::to_string((int)visionDataType);
+                const size_t count = imageEmbeddingCache->Append(cacheKey, fastFeatures);
+                if (count == 0) {
+                    allHit = false;
+                    break;
+                }
+                fastFeatureCount += int(count / visionOutHiddenSize);
+            }
+            if (allHit) {
+                gridThwList = std::move(fastGrids);
+                if (fastFeatureCount > 0) {
+                    features.CopyFrom(Data(
+                        DataType::FLOAT32,
+                        {1, fastFeatureCount, this->visionOutHiddenSize},
+                        fastFeatures));
+                }
+                return;
+            }
+        }
+
+        std::unique_lock<std::recursive_mutex> visionEncodeGuard;
+        if (!callerHoldsVisionLock) {
+            visionEncodeGuard = std::unique_lock<std::recursive_mutex>(visionEncodeMutex);
+        }
+
         const std::string patchWeightName =
             visualPrefix + "patch_embed.proj.weight";
         const std::string patchBiasName =
             visualPrefix + "patch_embed.proj.bias";
         const float attentionScale =
             std::pow((float)this->visionHeadDim, -0.5f);
-        const std::string visionDevice = VisionDevice();
         Executor *visionExec = static_cast<Executor *>(GetExecutor());
         const std::string savedVisionFirstDevice = visionExec ? visionExec->firstDevice : std::string();
         struct VisionFirstDeviceRestore {
@@ -5803,11 +5961,6 @@ namespace fastllm {
                 if (Qwen4StartsWith(entry.first, visualPrefix))
                     entry.second.ToDevice(DataDevice::CPU);
         }
-        // CPU LayerNorm and the vision nonlinearities consume FP32. Keep
-        // checkpoint weights in their original representation, but do not
-        // pass half-sized activation storage to those host operators.
-        const DataType visionDataType = visionDevice == "cpu"
-            ? DataType::FLOAT32 : this->dataType;
         std::vector<float> allFeatures;
         int featureCount = 0;
 
@@ -5911,8 +6064,6 @@ namespace fastllm {
         const bool ephemeralVisionGpu = false;
         auto stageVisionWeight = [&](Data &src, Data &) -> Data & { return src; };
 #endif
-        const bool keyed = !isVideo && imageKeys && imageKeys->cpuData && imageKeys->dataType == INT32 &&
-            imageKeys->dims == std::vector<int>({(int)rawInputs.size(), 8});
         if (keyed && !imageEmbeddingCache) imageEmbeddingCache = std::make_unique<ImageEmbeddingCache>();
         for (int media = 0; media < (int)rawInputs.size(); media++) {
             AssertInFastLLM(
