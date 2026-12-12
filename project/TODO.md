@@ -356,6 +356,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-25](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 单卡专家分页按 CPU 总预算确定每层缓存容量 | 设计已确认，待实现 | 待验证 | 未验收 | 核对显式 `--paged-experts-host-memory-gb` 和缺省自动估算、容器限额、逐层驻留数及磁盘开关对应的容量边界 |
 | [LOAD-26](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy-oom) | 普通卸载 copy 权重副本分配失败时上报 OOM | 设计已确认，待实现 | 待验证 | 未验收 | 对照 6 GiB 权重和 4 GiB 可分配显存，核对失败阶段、CPU 原件和其他权重的位置 |
 | [LOAD-27](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva-capacity) | 显存容不下整块权重时通过 UVA 直读计算 | 设计已确认，待实现 | 待验证 | 未验收 | 核对设备映射、显存分配记录、计算输出及工作区不足时的错误 |
+| [LOAD-28](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-pool) | 分组预取按步长预分配 GPU 缓冲槽 | 设计已确认，待实现 | 待验证 | 未验收 | 对照两个 3 GiB 槽在显存充足时建池成功、仅有 4 GiB 时启动报 OOM |
+| [LOAD-29](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-reuse) | 分组预取跨层、跨轮复用固定 GPU 槽位 | 设计已确认，待实现 | 待验证 | 未验收 | 步长 1 时核对两层共用同一地址、复制与读取的顺序及两轮输出 |
 
 ### 通用 KV 与实例路由
 

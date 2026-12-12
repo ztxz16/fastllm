@@ -20,6 +20,8 @@
 | [LOAD-25](INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 分页专家的 CPU 总预算 `--paged-experts-host-memory-gb` 对齐 SGLang | 支持显式预算和磁盘模式下自动估算，按层预算计算可驻留的完整专家数 |
 | [LOAD-26](#budget-copy-oom) | 普通卸载的 GPU 权重副本分配失败 | `copy` 将显存不足错误返回给本次前向调用 |
 | [LOAD-27](#budget-uva-capacity) | 显存放不下整块权重时通过 UVA 计算 | 已映射的 CPU 权重可供算子直接读取，激活、输出和工作区仍需显存 |
+| [LOAD-28](#group-prefetch-pool) | 分组预取在初始化时分配固定 GPU 缓冲槽 | 按预取步长建槽，分配失败时报告显存不足并终止启动 |
+| [LOAD-29](#group-prefetch-reuse) | 分组预取在推理时复用固定槽位 | 复制流等上一层读完再覆盖，计算流等新权重就绪再读取 |
 
 <a id="load-01"></a>
 
@@ -100,6 +102,23 @@
 | 2 | 第 3、7 层 | 发起第 11 层预取 | 第 7 层使用独立的槽；第 11 层用完与第 3 层共用的槽后，触发下一轮第 3 层预取 |
 
 上述配置应有相同的 CPU 常驻权重清单。步长为 0 或负数时，分组预取配置应在加载权重前报错。
+
+### 分组预取的显存分配与复用
+
+<a id="group-prefetch-pool"></a>
+
+**LOAD-28　初始化建槽。** 每个 rank 在本地权重布局确定后、首批预取前建池。按层内参数名、形状、步幅和数据类型区分权重，每种组合分配 `--offload-prefetch-step S` 个 GPU 缓冲槽。若分配器最终报告 OOM，实例启动失败。自动缩短步长、换出其他常驻权重或切换 UVA 继续启动，均判失败。[vLLM 槽位分配，prefetch.py:94](https://github.com/vllm-project/vllm/blob/c6a0f5563f33f071335ab1956f5b27dbfa4b9102/vllm/model_executor/offloader/prefetch.py#L94) · [步长与池容量，prefetch.py:365](https://github.com/vllm-project/vllm/blob/c6a0f5563f33f071335ab1956f5b27dbfa4b9102/vllm/model_executor/offloader/prefetch.py#L365)
+
+<a id="group-prefetch-reuse"></a>
+
+**LOAD-29　运行时复用。** 按实际卸载层从 0 开始编号，第 i 个卸载层使用槽 `i % S`。复制流等计算流完成对该槽的最后一次读取，再把下一份 CPU 权重写入原地址。下一层计算等复制完成后再读该槽，跨轮前向同样遵守这两个顺序。[vLLM 写槽前等待，prefetch.py:549](https://github.com/vllm-project/vllm/blob/c6a0f5563f33f071335ab1956f5b27dbfa4b9102/vllm/model_executor/offloader/prefetch.py#L549) · [计算前等待，prefetch.py:288](https://github.com/vllm-project/vllm/blob/c6a0f5563f33f071335ab1956f5b27dbfa4b9102/vllm/model_executor/offloader/prefetch.py#L288)
+
+**验收用例。** 单卡 8 层，设置 `--enable-cpu-weight-offload --offload-group-size 4 --offload-num-in-group 1`。第 3、7 层各有一个待预取的 3 GiB 连续权重，两者层内同名、布局相同、内容不同。为激活、KV 和工作区留足空间后，可供预取池分配的显存为 4 GiB。
+
+| 验收对象 | 配置与判据 |
+| --- | --- |
+| LOAD-28 建槽失败 | 步长 2 需要两个槽，合计 6 GiB。应在初始化建池时报告 OOM，以非零状态退出。用足够容纳两个槽的显存作对照，核对启动成功且确实分配了两个槽。 |
+| LOAD-29 同槽复用 | 步长 1 只建一个 3 GiB 槽，应能启动。连续运行两轮前向，核对第 3、7 层使用同一设备地址、复制和读取的先后顺序，以及两轮计算结果。若后续预取再次申请 3 GiB 权重副本，或因提前覆盖读到错误权重，均判失败。 |
 
 <a id="budget-uva"></a>
 
