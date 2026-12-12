@@ -3745,7 +3745,10 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
     }
     bool batchDraft = !threadTpOwner;
 #ifdef USE_CUDA
-    if (threadTpOwner && drafts.size() > 1) {
+    // A single request can reuse the batch graph's indirect KV and position uploads.
+    const bool singleTpDraft = drafts.size() == 1 && threadTpOwner && threadTpOwner->fusedMtp &&
+        UsesNativeMtpServingGraphs() && GetFastllmEnv().cudaGraph;
+    if (threadTpOwner && (drafts.size() > 1 || singleTpDraft)) {
         batchDraft = ThreadTpAllTrue(executionMode == ExecutionMode::Gpu && !threadTpOwner->hybrid.hostMoe &&
             std::all_of(drafts.begin(), drafts.end(), [](const auto *r) {
                 return !r->config->IsSimpleGreedy() && r->positions.size() == r->tokens.size() &&
@@ -3830,17 +3833,35 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         }
     }
     if (!graph) Qwen4BatchPack(hidden, targetHidden);
-    if (deviceIds) {
-        AssertInFastLLM(deviceIds->Count(0) == rows, "Qwen MTP device token shape mismatch");
-        RunMtpEmbedding(*deviceIds, localEmbeddings);
-    } else {
-        Data tokenIds(FLOAT32, {1, rows}, tokens);
-        RunMtpEmbedding(tokenIds, localEmbeddings);
-    }
-#ifdef USE_CUDA
-    if (graph) AssertInFastLLM(Qwen4PrepareDecodeGraphTensor(embeddings, localEmbeddings, graph->device),
-        "Qwen batch draft embedding staging failed");
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    const bool fusedDraft = graph && threadTpOwner && threadTpOwner->fusedMtp && requests.size() == 1;
+    const bool peerDraft = fusedDraft && threadTpOwner->peerMtp;
+    const auto *table = fusedDraft && !deviceIds && GetCudaEmbedding() && !GetLowMemMode()
+        ? &weight[languagePrefix + "embed_tokens.weight"] : nullptr;
+    const bool captureEmbedding = table && !table->lockInCPU && !table->multiDeviceData &&
+        table->dataDevice == CUDA && table->cudaData && table->dataType == BFLOAT16 &&
+        table->dataDeviceIds == std::vector<int>{graph->device};
+    if (captureEmbedding) {
+        auto &upload = graph->tokenUpload;
+        upload.device = graph->device;
+        AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(upload.storage, FLOAT32, {1, rows}, graph->device),
+            "Qwen draft token staging failed");
+        upload.Upload(upload.storage, tokens.data(), rows * sizeof(float));
+    } else
 #endif
+    {
+        if (deviceIds) {
+            AssertInFastLLM(deviceIds->Count(0) == rows, "Qwen MTP device token shape mismatch");
+            RunMtpEmbedding(*deviceIds, localEmbeddings);
+        } else {
+            Data tokenIds(FLOAT32, {1, rows}, tokens);
+            RunMtpEmbedding(tokenIds, localEmbeddings);
+        }
+#ifdef USE_CUDA
+        if (graph) AssertInFastLLM(Qwen4PrepareDecodeGraphTensor(embeddings, localEmbeddings, graph->device),
+            "Qwen batch draft embedding staging failed");
+#endif
+    }
     Data localAfter, localInput, localInjection, localOutput, localMultiHidden, localLogits;
 #ifdef USE_CUDA
     auto &afterAttention = graph ? graph->layers[block_cnt].afterAttention : localAfter;
@@ -3865,9 +3886,21 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     {
 #ifdef USE_CUDA
     if (graph) graph->Begin();
+#ifndef USE_ROCM
+    const bool fuseDraftHc = fusedDraft &&
+        qwen4::CanFuseDecodeHyperMix(graph->device, dataType, rows, hcCount, embed_dim, hcLowRank, true);
+#endif
 #endif
     auto prefixBody = [&] {
     Data normalizedEmbeds, projectedEmbeds, normalizedHidden, projectedHidden;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (!(captureEmbedding && peerDraft && rows == 1 && hcCount == 4 &&
+          qwen4::TryFusedMtpInput(graph->tokenUpload.storage, *table, targetHidden,
+              weight["mtp.pre_fc_norm_embedding.weight"], weight["mtp.pre_fc_norm_hidden.weight"],
+              weight["mtp.fc_embedding.weight"], weight["mtp.fc_hidden.weight"], rms_norm_eps,
+              normalizedHidden, projectedHidden))) {
+    if (captureEmbedding) RunMtpEmbedding(graph->tokenUpload.storage, embeddings);
+#endif
     RMSNorm(embeddings, weight["mtp.pre_fc_norm_embedding.weight"], rms_norm_eps, normalizedEmbeds);
     Linear(normalizedEmbeds, weight["mtp.fc_embedding.weight"], Data(), projectedEmbeds);
     RMSNorm(targetHidden, weight["mtp.pre_fc_norm_hidden.weight"], rms_norm_eps, normalizedHidden);
@@ -3878,9 +3911,20 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     Qwen4CastLike(projectedEmbeds, projectedHidden);
     RepeatAddTo(projectedHidden, projectedEmbeds, 2, hcCount);
     projectedHidden.Reshape({1, rows, hcCount * embed_dim});
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    }
+#endif
     const std::string prefix = "mtp.layers.0.";
     Data attentionInput, attentionInjection;
-    HyperRead(projectedHidden,prefix+"attn_hyper_connection.",attentionInput,&attentionInjection,nullptr,nullptr,nullptr,dataType);
+    const std::string attnHc = prefix + "attn_hyper_connection.";
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (!fuseDraftHc || !qwen4::TryFusedDecodeHyperMix(
+            projectedHidden, nullptr, nullptr, nullptr,
+            weight[attnHc + "hc_norm.weight"], weight[attnHc + "input_mix_weight_down.weight"],
+            weight[attnHc + "input_mix_weight_up.weight"], &weight[attnHc + "block_inject_weight.weight"],
+            nullptr, attentionInput, &attentionInjection, dataType, hcCount, rms_norm_eps, graph->device, true))
+#endif
+        HyperRead(projectedHidden, attnHc, attentionInput, &attentionInjection, nullptr, nullptr, nullptr, dataType);
     Data typedAttention, projectionValues[3];
     Qwen4AttentionInput(attentionInput, typedAttention, dataType);
     FullAttentionProjections projections{&projectionValues[0], &projectionValues[1], &projectionValues[2]};
@@ -3942,6 +3986,14 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         RunFullAttentionWithPrefix(block_cnt, prefix + "self_attn.", part, mask, position,
             true, mtp.key, mtp.value, mtp.attentionState, output, nullptr, 0, &prepared, &unprojected);
 #ifdef USE_CUDA
+#ifndef USE_ROCM
+        if (fusedDraft && sequence == 1 && batchedQsa) {
+            // A continuation has no padding. All three owners live through the pack below.
+            Qwen4BatchView(projectedParts[i], projectedHidden, starts[i], 1);
+            Qwen4BatchView(injectionParts[i], attentionInjection, starts[i], 1);
+            Qwen4BatchView(attentionParts[i], packedAttention, starts[i], 1);
+        } else
+#endif
         if (graph) {
             const auto *validRows = (const int32_t*)graph->requests[i]->attention.decodeMeta.cudaData + 1;
             Data projectedView, injectionView;
@@ -3966,11 +4018,22 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     Qwen4BatchPack(projectedPointers, projected);
     Data unprojected;
     Qwen4BatchPack(attentionPointers, unprojected);
-    Linear(unprojected, weight[prefix + "self_attn.o_proj.weight"], Data(), attention);
-    ThreadTpAllReduce(attention);
-    Qwen4BatchPack(injectionPointers, injection);
-    HyperRead(projected,prefix+"mlp_hyper_connection.",mlpInput,&mlpInjection,
-        &attention,&injection,&afterAttention);
+    Data &outProj = weight[prefix + "self_attn.o_proj.weight"];
+    const std::string mlpHc = prefix + "mlp_hyper_connection.";
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (fuseDraftHc) Qwen4BatchPack(injectionPointers, injection);
+    if (!fuseDraftHc || !qwen4::TryFusedDecodeHyperMix(
+            projected, &unprojected, &outProj, &injection,
+            weight[mlpHc + "hc_norm.weight"], weight[mlpHc + "input_mix_weight_down.weight"],
+            weight[mlpHc + "input_mix_weight_up.weight"], &weight[mlpHc + "block_inject_weight.weight"],
+            &afterAttention, mlpInput, &mlpInjection, FLOAT32, hcCount, rms_norm_eps, graph->device, true))
+#endif
+    {
+        Linear(unprojected, outProj, Data(), attention);
+        ThreadTpAllReduce(attention);
+        if (injection.dims.empty()) Qwen4BatchPack(injectionPointers, injection);
+        HyperRead(projected, mlpHc, mlpInput, &mlpInjection, &attention, &injection, &afterAttention);
+    }
 #ifdef USE_CUDA
     if (graph) graph->Route(*this, draftMoePlan, graph->layers[block_cnt]);
 #endif
@@ -3994,8 +4057,15 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     if (graph) graph->Join(graph->layers[block_cnt]);
 #endif
     Data sampleHidden;
-    HyperRead(afterAttention,"mtp.hyper_connection_mixer.",sampleHidden,nullptr,
-        &mlpOutput,&mlpInjection,&multiHidden);
+    const std::string mixer = "mtp.hyper_connection_mixer.";
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (!fuseDraftHc || mlpOutput.dataType != FLOAT32 || !qwen4::TryFusedDecodeHyperMix(
+            afterAttention, &mlpOutput, nullptr, &mlpInjection,
+            weight[mixer + "hc_norm.weight"], weight[mixer + "input_mix_weight_down.weight"],
+            weight[mixer + "input_mix_weight_up.weight"], nullptr, &multiHidden,
+            sampleHidden, nullptr, FLOAT32, hcCount, rms_norm_eps, graph->device, false))
+#endif
+        HyperRead(afterAttention, mixer, sampleHidden, nullptr, &mlpOutput, &mlpInjection, &multiHidden);
     ProjectMtpDraftLogits(sampleHidden, false, logits);
     };
 #ifdef USE_CUDA
@@ -4005,6 +4075,12 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     }
 #ifdef USE_CUDA
     if (graph) FinishBatchGraph(*graph, {}, requests);
+#ifndef USE_ROCM
+    if (peerDraft && graph->indirectVerify && UsesNativeMtpServingGraphs() &&
+        requests[0]->state->mtpState->proposalCount == 0 && requests[0]->state->mtpState->proposalMinProbability == 0.f &&
+        Qwen4MtpDraftsPerStep() >= 3 &&
+        threadTpOwner->TryDraftChain(*this, requests, *graph, Qwen4MtpDraftsPerStep())) return {};
+#endif
 #endif
     nextHidden.resize(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -4050,6 +4126,133 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
 #endif
     return result;
 }
+
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+// The first proposal consumes all accepted rows and establishes the rollback
+// checkpoint. The remaining proposals share one single-row QSA graph. Reserve
+// the full suffix once so no page table or graph input moves between launches.
+bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
+        const std::vector<BatchedRequest*> &requests, BatchGraph &first, int count) {
+    auto &r = *requests.front();
+    auto &mtp = *r.state->mtpState;
+    const int rank = model.threadTpRank, device = devices[rank], layer = model.block_cnt;
+    auto &pool = *r.state->batchState;
+    auto &owned = pool.Select(0, RequestBatchState::IndirectKey(1, 1), model.maxBatch);
+    const int world = int(devices.size());
+    const auto range = qwen4_tp::VocabRange(vocabSize, world, rank);
+    const auto blocks = mtp.attentionState.indexerBlockKeyTensors.find(layer);
+    auto eligible = [&] {
+        if (!owned || !owned->complete || !owned->indirectVerify || owned->device != device ||
+            owned->requests.size() != 1 || !owned->tokenUpload.storage.cudaData ||
+            owned->tokenUpload.storage.Count(0) != 1 || owned->logits.dataType != FLOAT32 ||
+            owned->logits.Count(0) != size_t(range.second - range.first) || !owned->logits.cudaData ||
+            !first.complete || first.logits.dims != owned->logits.dims || first.logits.dataType != FLOAT32 ||
+            !mtp.sampleProposal || !mtp.proposals.empty() || r.positions.empty() ||
+            r.tokens.size() != r.positions.size() || mtp.attentionState.UsesMediaPositions() ||
+            !Qwen4IsPagedKV(mtp.key) || !Qwen4IsPagedKV(mtp.value) ||
+            blocks == mtp.attentionState.indexerBlockKeyTensors.end() || !blocks->second ||
+            !Qwen4IsPagedIndex(*blocks->second) || mtp.key.dims.size() != 3 ||
+            int64_t(mtp.key.dims[1]) + count - 1 > int64_t(Qwen4AxisCapacity(*blocks->second, 0)) * model.indexerCompressRatio)
+            return false;
+        return qwen4::CanSampleMtpShards(devices, rank);
+    };
+    if (!AllTrue(rank, eligible())) return false;
+
+    const int previous = mtp.key.dims[1];
+    const int position = r.positions.back();
+    // Reserve the proposal slots before staging the continuation. DraftGraphRows
+    // uses an empty proposal vector to identify a padded first step.
+    mtp.proposals.resize(count);
+    r.position.CopyFrom(Data(FLOAT32, {1, 1}, {float(position + 1)}));
+    auto &g = *owned;
+    if (!AllTrue(rank, model.PrepareBatchGraph(owned, {}, requests, {&first.finalHidden}, 0, -1, nullptr, false, true) &&
+                       !g.changed && g.complete && g.finalHidden.dims == g.hidden.dims &&
+                       g.requests[0]->attention.decodeMeta.Count(0) == 2)) {
+        mtp.proposals.clear();
+        g.Reset();
+        return false;
+    }
+    Qwen4ReservePagedAppend(mtp.key, previous + count - 1);
+    Qwen4ReservePagedAppend(mtp.value, previous + count - 1);
+    // Paged QSA writes full blocks only beyond the committed prefix. Only
+    // the incomplete block needs a backup. Its logical length stays fixed.
+    auto &attn = g.requests[0]->attention;
+    const int tail = previous % model.indexerCompressRatio;
+    auto copyTail = [&](bool save) {
+        if (!tail) return;
+        auto transfer = [&](Data &backup, Data &live, int width) {
+            if (save) AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(backup, FLOAT32,
+                {model.indexerCompressRatio, width}, device), "Qwen4 MTP tail allocation failed.");
+            AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                save ? backup.cudaData : live.cudaData, save ? live.cudaData : backup.cudaData,
+                size_t(tail) * width * sizeof(float)), "Qwen4 MTP tail transfer failed.");
+        };
+        transfer(attn.qsaTailKeySnapshots[layer], *mtp.attentionState.indexerTailKeyTensors.at(layer),
+                 model.indexerHeadDim);
+        transfer(attn.qsaTailPositionSnapshots[layer], *mtp.attentionState.indexerTailPositionTensors.at(layer), 1);
+    };
+    copyTail(true);
+    if (!g.draftReady) g.draftReady = FastllmCudaEventCreate();
+    draftGraphs[rank] = &g;
+    shardLogits[rank] = &first.logits;
+    Barrier();
+
+    if (rank == 0) {
+        for (int i = 0; i < world; ++i) {
+            auto &other = *draftGraphs[i];
+            auto &attention = other.requests.front()->attention;
+            draftShards[i] = {nullptr, qwen4_tp::VocabRange(vocabSize, world, i).first,
+                static_cast<float *>(other.tokenUpload.storage.cudaData),
+                static_cast<float *>(attention.positionIds.cudaData),
+                static_cast<int *>(attention.decodeMeta.cudaData)};
+        }
+    }
+    for (int step = 0; step < count; ++step) {
+        if (step > 1) {
+            AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                g.hidden.cudaData, g.finalHidden.cudaData, g.hidden.GetBytes()), "Qwen4 MTP hidden feedback failed.");
+        }
+        if (step > 0) AssertInFastLLM(g.complete.Launch(), "Qwen4 MTP continuation graph replay failed.");
+        // Barriers order event submissions only. GPU 0 reads every completed
+        // shard, then publishes the token and the next QSA coordinates to all peers.
+        if (rank != 0) FastllmCudaEventRecordCurrentThread(g.draftReady);
+        Barrier();
+        if (rank == 0) {
+            for (int i = 0; i < world; ++i) {
+                if (i) FastllmCudaCurrentThreadStreamWaitEvent(draftGraphs[i]->draftReady);
+                draftShards[i].logits = static_cast<const float *>(step ? draftGraphs[i]->logits.cudaData : shardLogits[i]->cudaData);
+            }
+            const auto out = mtp.PrepareDraftOutput(vocabSize, device);
+            const FastllmMtpDraftStep next{position + step + 1, previous + step};
+            AssertInFastLLM(FastllmCudaMtpSampleDraftShards(draftShards.data(), world, out,
+                mtp.proposalTemperature, vocabSize, nullptr, step + 1 < count ? &next : nullptr),
+                "Qwen4 MTP chained sampling failed.");
+            if (step + 1 < count) FastllmCudaEventRecordCurrentThread(g.draftReady);
+        }
+        ++mtp.proposalCount;
+        if (step + 1 < count) {
+            Barrier();
+            if (rank != 0) FastllmCudaCurrentThreadStreamWaitEvent(draftGraphs[0]->draftReady);
+        }
+    }
+    // Suffix KV was never published to the logical cache. Retire extra pages
+    // only once all peer reads and writes have completed.
+    copyTail(false);
+    if (rank == 0) {
+        sharedProposals.resize(count);
+        FastllmCudaCopyFromDeviceToHost(sharedProposals.data(), mtp.sampledTokenIds.cudaData, count * sizeof(int));
+    }
+    Barrier();
+    mtp.proposals = sharedProposals;
+    r.tokens = {mtp.proposals.back()};
+    r.positions = {position + count};
+    Qwen4ResizeKVCache(mtp.key, previous);
+    Qwen4ResizeKVCache(mtp.value, previous);
+    draftGraphs[rank] = nullptr;
+    Barrier();
+    return true;
+}
+#endif
 
 void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> &requests) {
     const int count = Qwen4MtpDraftsPerStep();
@@ -4115,6 +4318,12 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         }
         auto tokens = RunMtpDraftBatch(active, hidden, next, probabilities,
             deviceTokens && step > 0 ? &inputIds : nullptr, nextIds, peaks);
+        // A chained TP draft has already committed the complete proposal vector.
+        if (tokens.empty()) {
+            AssertInFastLLM(step == 0 && active.size() == 1 &&
+                active.front()->state->mtpState->proposals.size() == size_t(count), "Qwen4 incomplete draft chain.");
+            return;
+        }
         bool stop = false;
 #ifdef USE_CUDA
         if (minP > 0.f) {

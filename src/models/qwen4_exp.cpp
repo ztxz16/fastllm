@@ -1834,7 +1834,7 @@ namespace fastllm {
             hyperInput.dataDevice == DataDevice::CUDA && !hyperInput.multiDeviceData) {
             const int myDev = threadTpOwner->devices[threadTpRank];
             const int seq = inputIds.dims[1];
-            const bool parallelHistory = threadTpOwner->sm70Prefill &&
+            const bool parallelHistory = threadTpOwner->parallelPrefill &&
                                          state.processedTokens.size() == state.parallelPlePrefillLength;
             auto finishPrefill = [&](Data &embedding, const std::vector<int> &tokens, int p1, int p2) {
                 state.previousToken1 = p1;
@@ -1846,7 +1846,7 @@ namespace fastllm {
             // Every rank tracks the full history. Partition the lookups by row,
             // then gather the decoded vectors before the PLE projection.
             const int tpWorld = ThreadTpWorldSize();
-            if (threadTpOwner->sm70Prefill && !pleDiskReader && seq >= 256 && seq % tpWorld == 0) {
+            if (threadTpOwner->parallelPrefill && !pleDiskReader && seq >= 256 && seq % tpWorld == 0) {
                 std::vector<int> extractedTokens;
                 const auto *tokens = PrefillHostTokens(inputIds, hostInputTokens, extractedTokens);
                 Data localEmbedding;
@@ -7252,6 +7252,24 @@ namespace fastllm {
             AssertInFastLLM(FastllmCudaMtpSampleDraftLogitsBatch(static_cast<const float*>(tp.gatheredLogits.cudaData),
                 outputs.data(), temperatures.data(), tp.sharedProposals.data(), int(states.size()), tp.vocabSize),
                 "Qwen4 TP batched MTP proposal sampling failed.");
+        }, [&] {
+#ifndef USE_ROCM
+            if (!tp.peerMtp || states.size() != 1 || !qwen4::CanSampleMtpShards(tp.devices, 0)) return false;
+            const int world = int(tp.devices.size());
+            for (int r = 0; r < world; ++r) {
+                const auto range = qwen4_tp::VocabRange(tp.vocabSize, world, r);
+                if (tp.shardLogits[r]->Count(0) != size_t(range.second - range.first)) return false;
+                tp.draftShards[r] = {static_cast<const float *>(tp.shardLogits[r]->cudaData), range.first};
+            }
+            const auto out = states.front()->PrepareDraftOutput(tp.vocabSize, tp.devices.front(), peaks);
+            tp.sharedProposals.resize(1);
+            AssertInFastLLM(FastllmCudaMtpSampleDraftShards(tp.draftShards.data(), world, out,
+                states.front()->proposalTemperature, tp.vocabSize, tp.sharedProposals.data()),
+                "Qwen4 TP MTP peer sampling failed.");
+            return true;
+#else
+            return false;
+#endif
         });
         for (auto *state : states) ++state->proposalCount;
         auto result = tp.sharedProposals;
@@ -10993,7 +11011,7 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             const int tileRowsCfg = qwen4::HyperPrefillTileRows;
             if (qwen4MtpDecodeEquivalentTarget ||
-                verificationCapture != nullptr || targetMultiHidden != nullptr ||
+                verificationCapture != nullptr || (targetMultiHidden && !hcSeqParallel) ||
                 !hiddenStates || hiddenStates->dataDevice != DataDevice::CUDA ||
                 hiddenStates->dataType != DataType::FLOAT32 ||
                 hiddenStates->dims.size() != 3 || hiddenStates->dims[0] != 1) {
@@ -11859,10 +11877,11 @@ namespace fastllm {
             hasCarriedAttentionProjection = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             const int tpWorld = ThreadTpWorldSize();
-            if ((tpWorld == 2 || (tpWorld == 4 && threadTpOwner->sm70Prefill)) &&
+            if ((tpWorld == 2 || (tpWorld == 4 && threadTpOwner->parallelPrefill)) &&
                 !threadTpOwner->hybrid.hostMoe &&
                 executionMode == ExecutionMode::Gpu &&
-                !f.prefill && !verificationCapture && !targetMultiHidden && !f.allVerificationTokens &&
+                !f.prefill && !verificationCapture && !f.allVerificationTokens &&
+                (!targetMultiHidden || (threadTpOwner->parallelPrefill && threadTpOwner->fusedMtp)) &&
                 !qwen4MtpDecodeEquivalentTarget && !qwen4IndependentDecode &&
                 !FastllmCudaGraphIsCapturingFast() && !Qwen4TensorDumpDirectory() &&
                 hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
@@ -12242,7 +12261,7 @@ namespace fastllm {
                                        this->block_cnt)) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (!qwen4MtpDecodeEquivalentTarget &&
-                f.verificationCapture == nullptr && f.targetMultiHidden == nullptr &&
+                f.verificationCapture == nullptr && (!f.targetMultiHidden || f.hcSeqParallel) &&
                 Qwen4TensorDumpDirectory() == nullptr &&
                 hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
                 hiddenStates->dataType == DataType::FLOAT32 &&
@@ -12371,6 +12390,12 @@ namespace fastllm {
             AssertInFastLLM(hasFinalHyperNorm,
                             "Qwen4-Exp final hyper norm was not produced.");
             if (f.hcSeqParallel) {
+                // Native MTP needs every final residual row to seed its shifted
+                // prompt KV. Intermediate HC layers can stay sequence-sharded.
+                if (targetMultiHidden) {
+                    AssertInFastLLM(ThreadTpAllGatherRows(*hiddenStates, *targetMultiHidden),
+                                    "Qwen4 HC-SP MTP hidden AllGather failed.");
+                }
                 const int ownerRank = (int)threadTpOwner->devices.size() - 1;
                 if (threadTpRank == ownerRank) {
                     Data finalHidden;

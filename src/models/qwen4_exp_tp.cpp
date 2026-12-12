@@ -717,14 +717,19 @@ namespace fastllm {
         bool canReduceBF16 = count == 2 || count == 4;
 #ifndef USE_ROCM
         if (!tp.hybrid.hostMoe) qwen4::PrepareLargePeerReduction(devices);
-        tp.sm70Prefill = (count == 2 || count == 4) && !tp.hybrid.hostMoe && !tp.attentionDp2 &&
-                         dataType == FLOAT16;
+        const bool denseTp = !tp.hybrid.hostMoe && !tp.attentionDp2 && dataType == FLOAT16;
+        tp.parallelPrefill = denseTp;
+        tp.fusedMtp = denseTp && tp.mtpGpuExperts;
+        tp.peerMtp = tp.fusedMtp;
 #endif
         for (int device : devices) {
             FastllmCudaSetDevice(device);
             canReduceBF16 = canReduceBF16 && qwen4::SupportsBFloat16Reduction();
 #ifndef USE_ROCM
-            tp.sm70Prefill = tp.sm70Prefill && qwen4::DecodeFusion::Current().parallelPrefill(count);
+            const auto policy = qwen4::DecodeFusion::Current();
+            tp.parallelPrefill = tp.parallelPrefill && policy.parallelPrefill(count);
+            tp.fusedMtp = tp.fusedMtp && policy.fusedMtp(count);
+            tp.peerMtp = tp.peerMtp && tp.fusedMtp && policy.peerMtpSampling(count);
 #endif
             AssertInFastLLM(FastllmCudaGraphPrepareCaptureDevice(),
                             "Qwen4 TP could not prepare CUDA graph device storage.");
@@ -823,6 +828,10 @@ namespace fastllm {
             }
             if (rank > 0 && !tp.attentionDp2) model->dflash.reset();
             tp.ranks.push_back(std::move(model));
+        }
+        if (tp.peerMtp) {
+            tp.draftGraphs.resize(count);
+            tp.draftShards.resize(count);
         }
         bool tp2DraftHead = false;
         if (dflash) {
@@ -1095,7 +1104,7 @@ namespace fastllm {
 #ifdef USE_CUDA
         if (threadTpRank < 0 || !threadTpOwner) return false;
         const int tpSize = (int)threadTpOwner->devices.size();
-        if ((tpSize != 2 && !(tpSize == 4 && threadTpOwner->sm70Prefill && !combine)) ||
+        if ((tpSize != 2 && !(tpSize == 4 && threadTpOwner->parallelPrefill && !combine)) ||
             data.dataDevice != DataDevice::CUDA || data.cudaData == nullptr ||
             data.dims.size() != 3 || data.dims[0] != 1 || (data.dims[1] % tpSize) != 0) {
             return false;
@@ -1150,7 +1159,7 @@ namespace fastllm {
 #ifdef USE_CUDA
         if (threadTpRank < 0 || !threadTpOwner) return false;
         const int tpSize = (int)threadTpOwner->devices.size();
-        if ((tpSize != 2 && !(tpSize == 4 && threadTpOwner->sm70Prefill)) ||
+        if ((tpSize != 2 && !(tpSize == 4 && threadTpOwner->parallelPrefill)) ||
             local.dataDevice != DataDevice::CUDA || local.cudaData == nullptr ||
             local.dims.size() != 3 || local.dims[0] != 1) {
             return false;
@@ -1340,7 +1349,8 @@ namespace fastllm {
 
 #ifdef USE_CUDA
     void Qwen4ExpModel::ThreadTpState::GatherLogits(int rank, const Data &logits,
-                                                    const std::function<void()> &consume) {
+                                                    const std::function<void()> &consume,
+                                                    const std::function<bool()> &tryConsumeShards) {
         const auto range = qwen4_tp::VocabRange(vocabSize, devices.size(), rank);
         const int width = range.second - range.first;
         AssertInFastLLM(width > 0 && logits.dataDevice == CUDA && logits.dataType == FLOAT32 &&
@@ -1352,6 +1362,11 @@ namespace fastllm {
         Barrier();
         if (rank == 0) {
             Qwen4CudaDeviceGuard deviceGuard({devices.front()});
+            // A direct consumer finishes all peer reads before releasing the shards.
+            if (tryConsumeShards && tryConsumeShards()) {
+                Barrier();
+                return;
+            }
             auto dims = logits.dims;
             dims.back() = vocabSize;
             AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(gatheredLogits, DataType::FLOAT32,

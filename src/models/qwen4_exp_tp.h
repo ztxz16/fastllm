@@ -5,6 +5,7 @@
 #include "utils/persistent_worker_group.h"
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "devices/cuda/fastllm-cuda-sampling.h"
 #endif
 namespace fastllm {
@@ -55,7 +56,13 @@ namespace fastllm {
 #endif
         std::atomic<bool> rankFailed{false};
 #ifdef USE_CUDA
-        void GatherLogits(int rank, const Data &shard, const std::function<void()> &consume = {});
+        // Per-rank graph references are borrowed only for a synchronous draft chain.
+        std::vector<BatchGraph *> draftGraphs;
+        std::vector<FastllmMtpDraftShard> draftShards;
+        bool TryDraftChain(Qwen4ExpModel &model, const std::vector<BatchedRequest*> &requests,
+                           BatchGraph &first, int count);
+        void GatherLogits(int rank, const Data &shard, const std::function<void()> &consume = {},
+                          const std::function<bool()> &tryConsumeShards = {});
 #endif
         int BroadcastToken(int rank, int token);
         void ShareVerification(int rank, std::vector<int> &tokens, std::vector<unsigned char> &accepted);
@@ -114,7 +121,9 @@ namespace fastllm {
         float sharedPleScale = 1.0f;
         uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
         bool dpVerifyWave = false;
-        bool sm70Prefill = false;
+        bool parallelPrefill = false;
+        bool fusedMtp = false;
+        bool peerMtp = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         struct VisionRank {
             std::unordered_map<std::string, Data> weights;
