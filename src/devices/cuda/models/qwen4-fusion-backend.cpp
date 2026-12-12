@@ -1,3 +1,6 @@
+#ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
+#include "../moe/fastllm-nvfp4-s884-prefill.h"
+#endif
 #ifdef FASTLLM_ENABLE_BASALT_I8_SM120
 #include "basalt-i8.h"
 #endif
@@ -204,6 +207,11 @@ bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const
     }
     const Data &sh = terms.gate.cudaData ? terms.down : shared;
     const Data *sg = terms.gate.cudaData ? &terms.gate : nullptr;
+#ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
+    if (!combine && outputType == FLOAT32 &&
+        cuda::nvfp4_tma_moe::TryPackedPrefill(input, index, score, sh, sg, experts.data(), experts.size(),
+                                              output, gateUp)) return true;
+#endif
     if (FastllmCudaTryMarlinPrefillCombineRows(halfInput.cudaData ? halfInput : input, index, score,
             sh, output, gateUp, middle, experts.data(), experts.size(), outputType, sg, combine)) {
         return true;

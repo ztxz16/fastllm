@@ -2,6 +2,9 @@
 // device allocation in TurboMind layout, including during decode graph replay.
 #pragma once
 
+#ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
+#include "fastllm-nvfp4-s884-prefill.h"
+#endif
 #include "../linear/fastllm-nvfp4-gate-sm70.cuh"
 #include "devices/cuda/qwen4-sm120-mma.cuh"
 
@@ -308,8 +311,6 @@ void Sm70GateUpSwigluE4M3IndexedKernel(
     const int warp = threadIdx.x >> 5;
     const int side = Gate ? (warp >> 2) : 0;
     const int split = warp & 3;
-    const int owner = (lane & 3) + ((lane & 16) >> 2);
-    const int col = (lane & 12) * 2 + owner;
     const int tile = blockIdx.x + side * (outCols / 32);
 #if __CUDA_ARCH__ == 1200
     float acc[8]={};
@@ -334,6 +335,8 @@ void Sm70GateUpSwigluE4M3IndexedKernel(
         for(int j=0;j<4;j++)partial[side][split][(lane>>2)+8*j]=acc[2*j];
     }
 #else
+    const int owner = (lane & 3) + ((lane & 16) >> 2);
+    const int col = (lane & 12) * 2 + owner;
     const half2 gPow8 = __float2half2_rn(__ldg(globalPerTile + tile) * 256.0f);
     const half2 kPow14 = __float2half2_rn(16384.0f);
 
@@ -522,6 +525,56 @@ void Sm70GroupedE4M3Kernel(
 #endif
 }
 }
+
+#ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
+// Borrow the same resident pointer table and scratch slot as the W4A16 path.
+bool cuda::nvfp4_tma_moe::TryPackedPrefill(const Data &input, const Data &ids, const Data &scores,
+                                          const Data &shared, const Data *gate, Data **weights, int count,
+                                          Data &output, Data &workspace) {
+    if (!IsOptInW4A4Active() || count != 514 || !weights || !weights[2] ||
+        weights[2]->dataType != NVFP4_BLOCK_16_S884_E4M3 || input.dims.size() != 2 ||
+        input.dims[0] < MinW4A4Rows || input.dims[1] != 2048 || (input.dataType != FLOAT16 && input.dataType != FLOAT32) ||
+        ids.dims != std::vector<int>{input.dims[0], 8} || scores.dims != ids.dims ||
+        ids.dataType != INT32 || scores.dataType != FLOAT32 || shared.dims != input.dims ||
+        shared.dataType != (gate ? FLOAT16 : FLOAT32) || input.dataDeviceIds.size() != 1 ||
+        output.isFake || output.cudaDataBorrowed || workspace.isFake || workspace.cudaDataBorrowed ||
+        &workspace == &output || (output.cudaData && workspace.cudaData == output.cudaData) ||
+        (gate && (gate->dataType != FLOAT16 || gate->Count(0) != input.dims[0])) ||
+        FastllmCudaRuntimeArch() != 120 || FastllmCudaGraphIsCapturingFast()) return false;
+    for (const Data *d : {&input, &ids, &scores, &shared, gate}) {
+        if (d && (d->dataDevice != CUDA || !d->cudaData || d->dataDeviceIds != input.dataDeviceIds ||
+                  (uintptr_t(d->cudaData) & 15) || d->cudaData == output.cudaData ||
+                  d->cudaData == workspace.cudaData)) return false;
+    }
+    PrefillParams p;
+    p.device = FastllmCudaGetDevice();
+    if (input.dataDeviceIds[0] != p.device ||
+        cudaDeviceGetAttribute(&p.sms, cudaDevAttrMultiProcessorCount, p.device) != cudaSuccess) return false;
+    FastllmMoeNVFP4ExpertTable *table = nullptr;
+    if (!FastllmGetMoeNVFP4ExpertTable(weights, count, 2048, 512, table, true)) return false;
+    if (output.expansionSize && (output.dataType != FLOAT32 || output.dataDeviceIds != input.dataDeviceIds))
+        output.FreeSpace();
+    output.dataDevice = CUDA;
+    output.dataDeviceIds = input.dataDeviceIds;
+    output.dataType = FLOAT32;
+    output.Resize(input.dims);
+    output.Allocate(false);
+    p.weights.experts = table->experts;
+    p.weights.hidden = table->hidden;
+    p.weights.intermediate = table->inter;
+    p.batch = input.dims[0];
+    p.topk = 8;
+    p.input = input.cudaData;
+    p.floatInput = input.dataType == FLOAT32;
+    p.indices = static_cast<const int *>(ids.cudaData);
+    p.scores = static_cast<const float *>(scores.cudaData);
+    p.shared = shared.cudaData;
+    p.sharedGate = gate ? gate->cudaData : nullptr;
+    p.output = static_cast<float *>(output.cudaData);
+    p.stream = cudaStreamPerThread;
+    return ExecutePackedPrefill(p, table->gateWeights, table->downWeights, workspace);
+}
+#endif
 
 static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &scores, Data &output,
                                      Data &activation, Data &projected, Data &metadata, Data **weights, int count,

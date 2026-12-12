@@ -756,6 +756,7 @@ if (USE_CUDA)
                 src/devices/cuda/models/qwen4-fusion-backend.cpp
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_FP8_SMALL_SM120)
             set_property(SOURCE src/devices/cuda/moe/fastllm-moe-vllm-marlin.cu
+                src/devices/cuda/moe/fastllm-moe-fp8.cu src/devices/cuda/models/qwen4-fusion-backend.cpp
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120)
             set_property(SOURCE src/devices/cuda/gguf_mmq/fastllm-gguf-moe-grouped.cu
                 src/devices/cuda/gguf_mmq/fastllm-gguf-mmq.cu

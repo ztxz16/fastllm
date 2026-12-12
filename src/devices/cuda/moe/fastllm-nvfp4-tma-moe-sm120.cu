@@ -1,4 +1,4 @@
-#include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
+#include "fastllm-nvfp4-s884-prefill.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 
@@ -62,6 +62,19 @@ __device__ __forceinline__ void tma_load_2d(void *dst, const CUtensorMap *map, i
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
                  "[%0], [%1, {%2, %3}], [%4];\n"
                  :: "r"(smem_u32(dst)), "l"(map), "r"(x), "r"(y), "r"(smem_u32(bar)) : "memory");
+}
+
+__device__ __forceinline__ void load_packed_tile(void *dst, const void *src, int bytes, uint64_t *bar) {
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                 :: "r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)) : "memory");
+}
+
+// S884 stores eight E2M1 values in even-then-odd order. Apply that permutation
+// once to A within each scale group so all experts can use B without repacking.
+__device__ __forceinline__ uint32_t packed_order(uint32_t x) {
+    const uint32_t t = ((x >> 4) ^ x) & 0x00f000f0u;
+    x ^= t ^ (t << 4);
+    return __byte_perm(x, 0, 0x3120);
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *ptr) {
@@ -257,7 +270,7 @@ __global__ void PackRoutesKernel(const int *indices, const int *hist, RouteGroup
 #endif
 }
 
-template <int H, int TopK, bool FloatInput, bool LargeSlice>
+template <int H, int TopK, bool FloatInput, bool LargeSlice, bool Packed>
 __global__ void PrepareA4InputKernel(
         const void *__restrict__ x,
         const int *__restrict__ packedOf,
@@ -340,6 +353,11 @@ __global__ void PrepareA4InputKernel(
         if ((tid & 3) == 0) scales[pass * 32 + (tid >> 2)] = sc;
     }
     __syncthreads();
+    if constexpr (Packed) {
+        const uint2 pair = codes[tid];
+        codes[tid] = make_uint2(packed_order(pair.x), packed_order(pair.y));
+        __syncthreads();
+    }
     if constexpr (LargeSlice) {
         reinterpret_cast<uint2 *>(outCodes + size_t(tok) * (H / 2))[tid] = codes[tid];
         if (tid < 32) {
@@ -445,10 +463,10 @@ struct TmaSmem {
     float weights[C::gate ? 1 : C::cols];
 };
 
-template <class C>
+template <class C, bool Packed = false>
 __global__ __launch_bounds__(C::threads, C::atomicDown ? 1 : C::blocks_per_sm)
 void TmaNvfp4MoeKernel(
-        const __grid_constant__ TmaMaps maps,
+        const __grid_constant__ TmaMaps maps, const uint8_t *const *packedExperts,
         RouteGroups g,
         const float *__restrict__ gateGlobal,
         const float *__restrict__ upGlobal,
@@ -544,13 +562,27 @@ void TmaNvfp4MoeKernel(
         const int cols = min(C::cols, count - rel);
         const int packed = g.offsets[e] + rel;
         const int rowBegin = firstFeature + rt * C::feats;
+        constexpr int expertRows = C::rows * C::branches;
+        constexpr int weightBytes = expertRows * C::k / 2;
+        constexpr int scaleBytes = expertRows * C::k / 16;
+        const uint8_t *expert = Packed ? packedExperts[e] : nullptr;
+        auto globalScale = [&](int row) {
+            if constexpr (Packed) {
+                const auto *scales = reinterpret_cast<const float *>(expert + weightBytes + scaleBytes);
+                return scales[row / 32];
+            } else if constexpr (C::gate) {
+                return row >= C::rows ? upGlobal[e] : gateGlobal[e];
+            } else {
+                return gateGlobal[e];
+            }
+        };
 
         if (warp == 0) {
             if (lane == 0) {
                 const int bCodeBase = e * (C::rows * C::branches);
                 const int bScaleBase = e * ((C::rows * C::branches) / 128) * (C::k / 64) * 32;
                 constexpr uint32_t baseBytes = (C::cols + C::branches * C::feats) * C::code_bytes +
-                                               C::branches * C::scale_box_bytes;
+                                               C::branches * (Packed ? C::feats * C::step_k / 16 : C::scale_box_bytes);
 #pragma unroll 1
                 for (int kt = 0; kt < C::steps; ++kt) {
                     const int step = epoch * C::steps + kt;
@@ -566,9 +598,21 @@ void TmaNvfp4MoeKernel(
 #pragma unroll
                     for (int br = 0; br < C::branches; ++br) {
                         const int r = rowBegin + br * C::rows;
-                        tma_load_2d(tile.b[stage][br], &maps.bCodes, kt * C::code_bytes, bCodeBase + r, &tile.full[stage]);
-                        const int sRow = ((r >> 7) * (C::k >> 6) + kt * C::scale_step) * 32;
-                        tma_load_2d(tile.bScales[stage][br], &maps.bScales, 0, bScaleBase + sRow, &tile.full[stage]);
+                        if constexpr (Packed) {
+                            // One contiguous strip of K for each group of 32 output features.
+                            constexpr int bytes = 32 * C::code_bytes;
+#pragma unroll
+                            for (int t = 0; t < C::feats / 32; ++t) {
+                                const int off = (r + t * 32) * (C::k / 2) + kt * bytes;
+                                load_packed_tile(tile.b[stage][br] + t * bytes, expert + off, bytes, &tile.full[stage]);
+                                load_packed_tile(tile.bScales[stage][br] + t * (bytes / 32),
+                                                 expert + weightBytes + off / 8, bytes / 8, &tile.full[stage]);
+                            }
+                        } else {
+                            tma_load_2d(tile.b[stage][br], &maps.bCodes, kt * C::code_bytes, bCodeBase + r, &tile.full[stage]);
+                            const int sRow = ((r >> 7) * (C::k >> 6) + kt * C::scale_step) * 32;
+                            tma_load_2d(tile.bScales[stage][br], &maps.bScales, 0, bScaleBase + sRow, &tile.full[stage]);
+                        }
                     }
                     if (readScales) {
                         tma_load_2d(tile.aScales[sSlot], &maps.aScales,
@@ -628,6 +672,17 @@ void TmaNvfp4MoeKernel(
 #pragma unroll
                     for (int br = 0; br < C::branches; ++br) {
                         auto loadB = [&](int n) -> uint3 {
+                            if constexpr (Packed) {
+                                static_assert(C::warp_feats == 32);
+                                // The four consecutive words belong to rows r, r+8, r+16, r+24.
+                                const int pair = wn * (C::step_k / 32) + 2 * half;
+                                auto *b = reinterpret_cast<const uint32_t *>(tile.b[stage][br])
+                                          + pair * 128 + (lane >> 2) * 16 + (lane & 3) * 4;
+                                const auto *s = tile.bScales[stage][br] + pair * 16 + (lane >> 2) * 2;
+                                const uint32_t s0 = __byte_perm(s[0], s[1], 0x40 + n * 0x11);
+                                const uint32_t s1 = __byte_perm(s[16], s[17], 0x40 + n * 0x11);
+                                return make_uint3(b[n], b[128 + n], __byte_perm(s0, s1, 0x5410));
+                            }
                             const int fBase = wn * C::warp_feats + n * 8;
                             uint32_t b0, b1;
                             ldmatrix_x2(b0, b1,
@@ -660,9 +715,9 @@ void TmaNvfp4MoeKernel(
 
         if constexpr (C::gate) {
             if (colBegin < cols) {
-                const float gGlob = gateGlobal[e];
-                const float uGlob = upGlobal[e];
                 const int featBase = rowBegin + wn * C::warp_feats;
+                const float gGlob = globalScale(featBase);
+                const float uGlob = globalScale(featBase + C::rows);
                 const int grpLane = lane & 3;
                 const int tokOff = lane >> 2;
 #pragma unroll
@@ -712,7 +767,8 @@ void TmaNvfp4MoeKernel(
                                 const uint32_t hi = (pair >> 16) | (other & 0xffff0000u);
                                 const int grp = (featBase + n * 8) >> 4;
                                 const size_t pIdx = size_t(packed + cIdx) * (C::inter >> 4) + grp;
-                                reinterpret_cast<uint2 *>(prodCodes)[pIdx] = make_uint2(lo, hi);
+                                reinterpret_cast<uint2 *>(prodCodes)[pIdx] = Packed ?
+                                    make_uint2(packed_order(lo), packed_order(hi)) : make_uint2(lo, hi);
                                 prodScales[pIdx] = sc;
                             }
                         };
@@ -728,7 +784,7 @@ void TmaNvfp4MoeKernel(
             float *scratch = reinterpret_cast<float *>(smemRaw + sizeof(TmaSmem<C>)) + cw * 8 * stride;
             const int feature = rowBegin + wn * C::warp_feats;
             if (colBegin < cols) {
-                const float scale = kInvProductDivisor * gateGlobal[e];
+                const float scale = kInvProductDivisor * globalScale(feature);
 #pragma unroll
                 for (int m = 0; m < C::mmas_m; ++m) {
                     const int base = colBegin + m * 16;
@@ -762,7 +818,7 @@ void TmaNvfp4MoeKernel(
             asm volatile("bar.sync 1, %0;" :: "r"(cThreads) : "memory");
         } else {
             if (colBegin < cols) {
-                const float dFactor = kInvProductDivisor * gateGlobal[e];
+                const float dFactor = kInvProductDivisor * globalScale(rowBegin + wn * C::warp_feats);
                 const int featBase = rowBegin + wn * C::warp_feats;
                 #pragma unroll
                 for (int m = 0; m < C::mmas_m; ++m) {
@@ -853,37 +909,11 @@ __global__ void WriteExpertOutput(const float4 *partials, float4 *output, int fi
     *dst = sum;
 }
 
-// Gate/up and down use different token tiles; keep the packed assignments and
-// rebuild just the small work list after gate/up has retired.
-__global__ void RetileExpertJobs(RouteGroups g, int experts, int tile) {
-    __shared__ int offsets[kMaxExperts];
-    const int expert = threadIdx.x;
-    if (expert < experts) offsets[expert] = (g.counts[expert] + tile - 1) / tile;
-    __syncthreads();
-    if (expert == 0) {
-        int total = 0;
-        for (int e = 0; e < experts; ++e) {
-            const int count = offsets[e];
-            offsets[e] = total;
-            total += count;
-        }
-        *g.numJobs = total;
-    }
-    __syncthreads();
-    if (expert < experts) {
-        int job = offsets[expert];
-        for (int col = 0; col < g.counts[expert]; col += tile, ++job) {
-            g.jobExperts[job] = expert;
-            g.jobCols[job] = col;
-        }
-    }
-}
-
-template <class C>
+template <class C, bool Packed = false>
 static bool LaunchTmaStage(
         const void *aCodes, const void *aScales,
         const void *bCodes, const void *bScales,
-        RouteGroups g, const float *gGlob, const float *uGlob,
+        const uint8_t *const *packedExperts, RouteGroups g, const float *gGlob, const float *uGlob,
         const float *rowSc, const float *scores,
         uint8_t *prodCodes, uint8_t *prodScales, float *outF32,
         int aRows, int experts, int sms, float limit, cudaStream_t stream,
@@ -892,19 +922,20 @@ static bool LaunchTmaStage(
     constexpr auto l2 = C::gate ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE;
     TmaMaps maps{};
     if (!MakeMap2D(maps.aCodes, aCodes, C::k / 2, aRows, C::code_bytes, C::cols, sw) ||
-        !MakeMap2D(maps.bCodes, bCodes, C::k / 2, uint64_t(experts) * C::rows * C::branches, C::code_bytes, C::feats, sw, l2) ||
-        !MakeMap2D(maps.aScales, aScales, C::a_scale_stride, aRows, 16, C::cols, CU_TENSOR_MAP_SWIZZLE_NONE) ||
-        !MakeMap2D(maps.bScales, bScales, 16, uint64_t(experts) * ((C::rows * C::branches) / 128) * (C::k / 64) * 32,
-                   16, C::scale_box_rows, CU_TENSOR_MAP_SWIZZLE_NONE, l2)) {
+        !MakeMap2D(maps.aScales, aScales, C::a_scale_stride, aRows, 16, C::cols, CU_TENSOR_MAP_SWIZZLE_NONE)) {
         return false;
+    }
+    if constexpr (!Packed) {
+        const uint64_t rows = uint64_t(experts) * C::rows * C::branches;
+        if (!MakeMap2D(maps.bCodes, bCodes, C::k / 2, rows, C::code_bytes, C::feats, sw, l2) ||
+            !MakeMap2D(maps.bScales, bScales, 16, (rows / 128) * (C::k / 64) * 32,
+                       16, C::scale_box_rows, CU_TENSOR_MAP_SWIZZLE_NONE, l2)) return false;
     }
     const int smem = KernelSmemBytes<C>();
     const int grid = sms * C::blocks_per_sm;
     constexpr int width = C::gate || C::atomicDown ? C::rows : C::downStripWidth;
     if constexpr (C::atomicDown) {
-        if constexpr (C::cols != GateC128::cols) {
-            RetileExpertJobs<<<1, kMaxExperts, 0, stream>>>(g, experts, C::cols);
-        }
+        static_assert(C::cols == GateC128::cols, "Atomic down reuses the gate/up job list");
         // When shared expert already preinitialized outF32 in-place (shared == outF32 && !gate),
         // WriteExpertOutput is an exact no-op self-copy; skipping it also enables direct Gate->Down PDL.
         if (shared != static_cast<const void *>(outF32) || gate != nullptr) {
@@ -913,8 +944,8 @@ static bool LaunchTmaStage(
         }
     }
     for (int first = 0; first < C::rows; first += width) {
-        LaunchMoePdl(TmaNvfp4MoeKernel<C>, dim3(grid), dim3(C::threads), size_t(smem), stream, true,
-            maps, g, gGlob, uGlob, rowSc, scores, prodCodes, prodScales, (C::gate || C::atomicDown) ? outF32 : partials, limit, first, tokens);
+        LaunchMoePdl(TmaNvfp4MoeKernel<C, Packed>, dim3(grid), dim3(C::threads), size_t(smem), stream, true,
+            maps, packedExperts, g, gGlob, uGlob, rowSc, scores, prodCodes, prodScales, (C::gate || C::atomicDown) ? outF32 : partials, limit, first, tokens);
         if constexpr (!C::gate && !C::atomicDown) {
             WriteExpertOutput<C><<<(tokens * (width / 4) + 255) / 256, 256, 0, stream>>>(
                 reinterpret_cast<const float4 *>(partials), reinterpret_cast<float4 *>(outF32), first, tokens, shared, gate);
@@ -1018,17 +1049,19 @@ static bool PrepareTmaKernel(Kernel fn, int smem) {
 }
 
 // An optional specialization must never disable the ordered fallback.
+template<bool Packed>
 static bool AtomicDownSupported(int device) {
     static thread_local int lastDevice = -1;
     static thread_local bool ready = false;
     if (lastDevice != device) {
-        ready = PrepareTmaKernel(TmaNvfp4MoeKernel<DownAtomic>, KernelSmemBytes<DownAtomic>());
+        ready = PrepareTmaKernel(TmaNvfp4MoeKernel<DownAtomic, Packed>, KernelSmemBytes<DownAtomic>());
         lastDevice = device;
     }
     return ready;
 }
 
-bool Supported(int device) {
+template<bool Packed>
+static bool CheckKernels(int device) {
     static std::mutex mu;
     static std::map<int, bool> cache;
     std::lock_guard<std::mutex> lock(mu);
@@ -1042,12 +1075,12 @@ bool Supported(int device) {
               cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess &&
               maxOptin >= KernelSmemBytes<DownC128>();
     if (ok) {
-        ok = PrepareTmaKernel(TmaNvfp4MoeKernel<GateC128>, KernelSmemBytes<GateC128>()) &&
-             PrepareTmaKernel(TmaNvfp4MoeKernel<DownC128>, KernelSmemBytes<DownC128>()) &&
-             PrepareTmaKernel(TmaNvfp4MoeKernel<GateC64>,  KernelSmemBytes<GateC64>()) &&
-             PrepareTmaKernel(TmaNvfp4MoeKernel<DownC64>,  KernelSmemBytes<DownC64>()) &&
-             PrepareTmaKernel(TmaNvfp4MoeKernel<GateC32>,  KernelSmemBytes<GateC32>()) &&
-             PrepareTmaKernel(TmaNvfp4MoeKernel<DownC32>,  KernelSmemBytes<DownC32>());
+        ok = PrepareTmaKernel(TmaNvfp4MoeKernel<GateC128, Packed>, KernelSmemBytes<GateC128>()) &&
+             PrepareTmaKernel(TmaNvfp4MoeKernel<DownC128, Packed>, KernelSmemBytes<DownC128>()) &&
+             PrepareTmaKernel(TmaNvfp4MoeKernel<GateC64, Packed>,  KernelSmemBytes<GateC64>()) &&
+             PrepareTmaKernel(TmaNvfp4MoeKernel<DownC64, Packed>,  KernelSmemBytes<DownC64>()) &&
+             PrepareTmaKernel(TmaNvfp4MoeKernel<GateC32, Packed>,  KernelSmemBytes<GateC32>()) &&
+             PrepareTmaKernel(TmaNvfp4MoeKernel<DownC32, Packed>,  KernelSmemBytes<DownC32>());
     }
     cache[device] = ok;
     return ok;
@@ -1205,7 +1238,9 @@ bool SwizzleExpertScales(const uint8_t *src, uint8_t *dst, int rows, int k, void
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-static bool EnqueuePrefill(const PrefillParams &p, WorkspaceView &ws) {
+template<bool Packed = false>
+static bool EnqueuePrefill(const PrefillParams &p, WorkspaceView &ws,
+                           const uint8_t *const *gateTable = nullptr, const uint8_t *const *downTable = nullptr) {
     const auto &w = p.weights;
     bool joined = false;
     const RouteGroups &g = ws.groups;
@@ -1262,21 +1297,21 @@ static bool EnqueuePrefill(const PrefillParams &p, WorkspaceView &ws) {
         float *rowScale = streamOut ? reinterpret_cast<float *>(codes + size_t(sliceBatch) * (w.hidden / 2)) : ws.rowScale;
         if (p.floatInput) {
             if (streamOut) {
-                PrepareA4InputKernel<2048, 8, true, true><<<sliceBatch, 128, 0, mainStream>>>(
+                PrepareA4InputKernel<2048, 8, true, true, Packed><<<sliceBatch, 128, 0, mainStream>>>(
                     sliceIn, g.packedOf,
                     codes, scales, rowScale, sliceBatch);
             } else {
-                PrepareA4InputKernel<2048, 8, true, false><<<sliceBatch, 128, 0, mainStream>>>(
+                PrepareA4InputKernel<2048, 8, true, false, Packed><<<sliceBatch, 128, 0, mainStream>>>(
                     sliceIn, g.packedOf,
                     ws.inCodes, ws.inScales, ws.rowScale, sliceBatch);
             }
         } else {
             if (streamOut) {
-                PrepareA4InputKernel<2048, 8, false, true><<<sliceBatch, 128, 0, mainStream>>>(
+                PrepareA4InputKernel<2048, 8, false, true, Packed><<<sliceBatch, 128, 0, mainStream>>>(
                     sliceIn, g.packedOf,
                     codes, scales, rowScale, sliceBatch);
             } else {
-                PrepareA4InputKernel<2048, 8, false, false><<<sliceBatch, 128, 0, mainStream>>>(
+                PrepareA4InputKernel<2048, 8, false, false, Packed><<<sliceBatch, 128, 0, mainStream>>>(
                     sliceIn, g.packedOf,
                     ws.inCodes, ws.inScales, ws.rowScale, sliceBatch);
             }
@@ -1292,50 +1327,52 @@ static bool EnqueuePrefill(const PrefillParams &p, WorkspaceView &ws) {
         }
         if (cudaPeekAtLastError() != cudaSuccess) return false;
 
-        bool ok = false;
+        const auto launch = [&](auto gate, auto down) {
+            return gate(ws.inCodes, ws.inScales, w.gateUpCodes, w.gateUpScales,
+                        gateTable, g, w.gateGlobal, w.upGlobal, ws.rowScale, sliceScores,
+                        ws.prodCodes, ws.prodScales, sliceOut,
+                        ws.maxRoutes, w.experts, p.sms, p.swigluLimit, mainStream, nullptr, 0, nullptr, nullptr) &&
+                   down(ws.prodCodes, ws.prodScales, w.downCodes, w.downScales,
+                        downTable, g, w.downGlobal, nullptr, nullptr, sliceScores,
+                        nullptr, nullptr, sliceOut, ws.maxRoutes, w.experts, p.sms, 0.0f, mainStream,
+                        reinterpret_cast<float *>(ws.inCodes), sliceBatch, sliceShared, sliceGate);
+        };
+        bool ok;
         if (cols == 128) {
-            const bool atomicDown = GetW4A4Mode() == Nvfp4PrefillMode::Fast && AtomicDownSupported(p.device);
-            auto down = atomicDown ? LaunchTmaStage<DownAtomic> : LaunchTmaStage<DownC128>;
-            ok = LaunchTmaStage<GateC128>(
-                     ws.inCodes, ws.inScales, w.gateUpCodes, w.gateUpScales,
-                     g, w.gateGlobal, w.upGlobal, ws.rowScale, sliceScores,
-                     ws.prodCodes, ws.prodScales, sliceOut,
-                     ws.maxRoutes, w.experts, p.sms, p.swigluLimit, static_cast<cudaStream_t>(p.stream)) &&
-                 down(
-                     ws.prodCodes, ws.prodScales, w.downCodes, w.downScales,
-                     g, w.downGlobal, nullptr, nullptr, sliceScores,
-                     nullptr, nullptr, sliceOut,
-                     ws.maxRoutes, w.experts, p.sms, 0.0f, static_cast<cudaStream_t>(p.stream),
-                     reinterpret_cast<float *>(ws.inCodes), sliceBatch, sliceShared, sliceGate);
+            const bool atomic = GetW4A4Mode() == Nvfp4PrefillMode::Fast && AtomicDownSupported<Packed>(p.device);
+            ok = launch(LaunchTmaStage<GateC128, Packed>,
+                        atomic ? LaunchTmaStage<DownAtomic, Packed> : LaunchTmaStage<DownC128, Packed>);
         } else if (cols == 64) {
-            ok = LaunchTmaStage<GateC64>(
-                     ws.inCodes, ws.inScales, w.gateUpCodes, w.gateUpScales,
-                     g, w.gateGlobal, w.upGlobal, ws.rowScale, sliceScores,
-                     ws.prodCodes, ws.prodScales, sliceOut,
-                     ws.maxRoutes, w.experts, p.sms, p.swigluLimit, static_cast<cudaStream_t>(p.stream)) &&
-                 LaunchTmaStage<DownC64>(
-                     ws.prodCodes, ws.prodScales, w.downCodes, w.downScales,
-                     g, w.downGlobal, nullptr, nullptr, sliceScores,
-                     nullptr, nullptr, sliceOut,
-                     ws.maxRoutes, w.experts, p.sms, 0.0f, static_cast<cudaStream_t>(p.stream),
-                     reinterpret_cast<float *>(ws.inCodes), sliceBatch, sliceShared, sliceGate);
+            ok = launch(LaunchTmaStage<GateC64, Packed>, LaunchTmaStage<DownC64, Packed>);
         } else {
-            ok = LaunchTmaStage<GateC32>(
-                     ws.inCodes, ws.inScales, w.gateUpCodes, w.gateUpScales,
-                     g, w.gateGlobal, w.upGlobal, ws.rowScale, sliceScores,
-                     ws.prodCodes, ws.prodScales, sliceOut,
-                     ws.maxRoutes, w.experts, p.sms, p.swigluLimit, static_cast<cudaStream_t>(p.stream)) &&
-                 LaunchTmaStage<DownC32>(
-                     ws.prodCodes, ws.prodScales, w.downCodes, w.downScales,
-                     g, w.downGlobal, nullptr, nullptr, sliceScores,
-                     nullptr, nullptr, sliceOut,
-                     ws.maxRoutes, w.experts, p.sms, 0.0f, static_cast<cudaStream_t>(p.stream),
-                     reinterpret_cast<float *>(ws.inCodes), sliceBatch, sliceShared, sliceGate);
+            ok = launch(LaunchTmaStage<GateC32, Packed>, LaunchTmaStage<DownC32, Packed>);
         }
         if (!ok) return false;
     }
     return true;
 }
+
+bool ExecutePackedPrefill(const PrefillParams &p, const uint8_t *const *gate, const uint8_t *const *down,
+                          Data &workspace) {
+    if (!gate || !down || !p.input || !p.output || !p.indices || !p.scores || p.sms <= 0 ||
+        p.batch < MinW4A4Rows || p.topk != 8 || p.weights.hidden != 2048 || p.weights.intermediate != 512 ||
+        p.weights.experts < p.topk || p.weights.experts > kMaxExperts || !CheckKernels<true>(p.device)) return false;
+    WorkspaceView ws;
+    const int routes = std::min(p.batch, kMaxSliceBatch) * p.topk;
+    const size_t bytes = ws.Layout(nullptr, routes);
+    if (workspace.expansionSize && (workspace.dataType != INT8 || !workspace.cudaData ||
+        workspace.dataDeviceIds.size() != 1 || workspace.dataDeviceIds[0] != p.device)) workspace.FreeSpace();
+    workspace.dataDevice = CUDA;
+    workspace.dataDeviceIds = {p.device};
+    workspace.dataType = INT8;
+    workspace.Resize({int(bytes)});
+    workspace.Allocate(false);
+    if (!workspace.cudaData) return false;
+    ws.Layout(workspace.cudaData, routes);
+    return EnqueuePrefill<true>(p, ws, gate, down);
+}
+
+bool Supported(int device) { return CheckKernels<false>(device); }
 
 bool ExecutePrefill(const PrefillParams &p) {
     const auto &w = p.weights;
