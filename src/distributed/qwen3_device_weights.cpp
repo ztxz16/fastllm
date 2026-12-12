@@ -1,4 +1,5 @@
 #include "distributed/qwen3_device_weights.h"
+#include "weight_trace.h"
 
 #include <cuda_fp16.h>
 #include "distributed/qwen3_limits.h"
@@ -11,7 +12,6 @@
 #include <cstdlib>
 #include <limits>
 #include <sstream>
-#include <cstdio>
 #include <stdexcept>
 
 namespace fastllm {
@@ -215,9 +215,9 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
                     offset += bytes;
                 }
                 const char *placement = tensor->data ? "gpu" : (paging ? "paged" : "cpu");
-                std::fprintf(stderr, "[weight-check] rank=%d name=%s place=%s bytes=%llu fnv1a=%016llx\n",
-                             plan.rank, name.c_str(), placement, static_cast<unsigned long long>(tensor->bytes),
-                             static_cast<unsigned long long>(digest));
+                WriteWeightTrace("[weight-check] rank=%d name=%s place=%s bytes=%llu fnv1a=%016llx\n",
+                                 plan.rank, name.c_str(), placement, static_cast<unsigned long long>(tensor->bytes),
+                                 static_cast<unsigned long long>(digest));
             }
         }
     } catch (...) {
