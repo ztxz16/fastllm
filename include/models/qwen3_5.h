@@ -21,6 +21,18 @@
 #include <vector>
 
 namespace fastllm {
+    inline bool Qwen35DFlashDraftFitsContext(
+            int maxPositions, int checkpointBlockSize,
+            int64_t committedTokens) {
+        // The checkpoint always evaluates its full trained block, even when
+        // the runtime exposes fewer draft slots. Rotary therefore needs room
+        // for checkpointBlockSize positions, not only the visible drafts.
+        return committedTokens >= 0 &&
+            checkpointBlockSize > 0 &&
+            maxPositions >= committedTokens &&
+            checkpointBlockSize <= maxPositions - committedTokens;
+    }
+
     class CudaWorkspace;
     int Qwen35ConfiguredMtpDrafts();
     int Qwen35MtpProfileInterval();

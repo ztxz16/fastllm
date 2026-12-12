@@ -3327,11 +3327,19 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                                       tp.ranks[0]->dflash &&
                                       tp.ranks[0]->dflash->UsesTp2PeerDraftHead(verifyConfigs) &&
                                       !tp.ranks[0]->dflash->UsesGraphTpBackbone();
-            const bool useWorkerSplitPeers =
+            const bool canUseWorkerSplitPeers =
                 tp.sharedSplitPeerDraftReady && verifyReqs.size() == 1 &&
                 !verifyConfigs.empty() && verifyConfigs[0] && !verifyConfigs[0]->IsSimpleGreedy() &&
                 !tp2DraftHead && tp.ranks[0]->dflash &&
                 tp.ranks[0]->dflash->UsesGraphTpBackbone();
+            // Terminal lanes no longer launch a draft. Publish the same active
+            // count to every peer before launching either split graph.
+            int draftable = 0;
+            if (tp2DraftHead || canUseWorkerSplitPeers) {
+                const int count = threadTpRank == 0 ? dflash->DraftableAfterCommit(verifySessions, verifyCommitted) : 0;
+                draftable = tp.BroadcastToken(threadTpRank, count);
+            }
+            const bool useWorkerSplitPeers = canUseWorkerSplitPeers && draftable > 0;
             if (!useWorkerSplitPeers) {
                 for (auto *rp : verifyReqs) {
                     rp->state->mtpState->targetCheckpoint.transfer->MarkVerifyReady(commonDev);
@@ -3349,7 +3357,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                     } draftRel{useWorkerSplitPeers ? &tp.draftLaunchEpoch : nullptr, nextDraftEpoch};
                     Qwen4DraftCaptureScope allowDraft;
                     const int dflashDev = dflash->AppendBatch(*this, verifySessions, verifyCommitted);
-                    dflash->SetTp2PeerHeadActive(tp2DraftHead);
+                    dflash->SetTp2PeerHeadActive(tp2DraftHead && draftable > 0);
                     dflash->SetSplitPeersLaunched(useWorkerSplitPeers);
                     batchProposals = dflash->DraftBatch(*this, dflashDev, verifySessions, verifyAnchors, verifyConfigs, &asyncDraft);
                     dflash->SetSplitPeersLaunched(false);
@@ -3360,8 +3368,8 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                         rp->state->mtpState->targetCheckpoint.transfer->MarkVerifyReady(commonDev);
                     }
                 }
-            } else if (threadTpRank > 0 && tp2DraftHead) {
-                const int totalRows = int(verifyReqs.size()) * tp.ranks[0]->dflash->Lookahead();
+            } else if (threadTpRank > 0 && tp2DraftHead && draftable > 0) {
+                const int totalRows = draftable * tp.ranks[0]->dflash->Lookahead();
                 tp.ranks[0]->dflash->LaunchTp2PeerDraftHead(tp.devices[threadTpRank], totalRows);
             } else if (threadTpRank > 0 && useWorkerSplitPeers) {
                 // Launch peer Draft graph immediately on peerStream (ordered after peer's target

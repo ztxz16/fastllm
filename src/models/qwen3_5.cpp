@@ -1623,18 +1623,6 @@ namespace fastllm {
                 (size_t)model.max_positions;
     }
 
-    static bool Qwen35DFlashDraftFitsContext(
-            int maxPositions, int checkpointBlockSize,
-            int committedTokens) {
-        // The checkpoint always evaluates its full trained block, even when
-        // the runtime exposes fewer draft slots. Rotary therefore needs room
-        // for checkpointBlockSize positions, not only the visible drafts.
-        return committedTokens >= 0 &&
-            checkpointBlockSize > 0 &&
-            maxPositions >= committedTokens &&
-            checkpointBlockSize <= maxPositions - committedTokens;
-    }
-
     static bool Qwen35MtpSupportsGenerationConfig(
             const GenerationConfig &config) {
         if (config.output_logits ||
@@ -34332,6 +34320,36 @@ namespace fastllm {
             batch > 0 && (int)anchorTokens.size() == batch &&
                 (int)generationConfigs.size() == batch,
             "DFlash batched draft input size mismatch.\n");
+        // A terminal request can still emit target tokens after its last complete
+        // draft block. Keep the other batch lanes eligible and preserve their order.
+        if (std::any_of(contexts.begin(), contexts.end(), [&](const DFlashContext *ctx) {
+                return ctx && !Qwen35DFlashDraftFitsContext(max_positions, dflashCheckpointBlockSize, ctx->committedTokens);
+            })) {
+            std::vector<int> lanes, activeAnchors;
+            std::vector<const GenerationConfig*> activeConfigs;
+            std::vector<DFlashContext*> activeContexts;
+            std::vector<std::vector<int>> proposals(batch);
+            for (int b = 0; b < batch; ++b) {
+                auto *ctx = contexts[b];
+                AssertInFastLLM(ctx && generationConfigs[b], "DFlash batch has a missing request.");
+                if (!Qwen35DFlashDraftFitsContext(max_positions, dflashCheckpointBlockSize, ctx->committedTokens)) {
+                    ctx->proposalTokens.clear();
+                    ctx->proposalCandidateIds.clear();
+                    ctx->proposalCandidateProbs.clear();
+                    ClearDFlashDeviceProposalPending(*ctx);
+                    continue;
+                }
+                lanes.push_back(b);
+                activeAnchors.push_back(anchorTokens[b]);
+                activeConfigs.push_back(generationConfigs[b]);
+                activeContexts.push_back(ctx);
+            }
+            if (!lanes.empty()) {
+                auto active = RunDFlashDraftBatch(device, devices, activeAnchors, activeConfigs, activeContexts);
+                for (size_t i = 0; i < lanes.size(); ++i) proposals[lanes[i]] = std::move(active[i]);
+            }
+            return proposals;
+        }
         const auto embedItEarly = weight.weight.find(language_prefix + "embed_tokens.weight");
         const bool peerCudaEmbedEarly = embedItEarly != weight.weight.end() &&
             embedItEarly->second.dataDevice == DataDevice::CUDA &&
