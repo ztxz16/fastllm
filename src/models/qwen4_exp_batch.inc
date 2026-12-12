@@ -361,9 +361,13 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
     // Resident decode previously missed that entry; share the batch backend.
     const bool tpHybridSingleGraph = executionMode == ExecutionMode::Hybrid &&
         threadTpState && threadTpState->hybrid.hybridEp;
+#ifndef USE_ROCM
     const bool ppExchangeSingleGraph = executionMode == ExecutionMode::Hybrid &&
         !threadTpState && threadTpRank < 0 && hybridOwnedPp &&
         !weights.empty() && weights[0].size() > 2 && IsMoeExchangeWeight(weights[0][2]);
+#else
+    const bool ppExchangeSingleGraph = false;
+#endif
     if ((executionMode != ExecutionMode::Gpu && !tpHybridSingleGraph && !ppExchangeSingleGraph) || !GetFastllmEnv().cudaGraph ||
         threadTpRank >= 0 || kvMemConfig.enabled ||
         state.UsesMediaPositions() || GetKVCacheInCPU() ||
@@ -2205,7 +2209,11 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 
         }
     }
+#ifndef USE_ROCM
     const bool canAsyncSingleDFlash = pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim);
+#else
+    const bool canAsyncSingleDFlash = false;
+#endif
     if (!ranBatchedDFlash && !threadTpOwner && dflash &&
         (requests.size() > 1 || (requests.size() == 1 && !canAsyncSingleDFlash))) {
         std::vector<BatchedRequest*> verifyReqs;

@@ -7139,9 +7139,9 @@ static void FastllmCudaClearBigBufferWithRetain(
         return;
     }
     int id = -1;
-    cudaGetDevice(&id);
     std::vector<FastllmCudaMemPoolView> views;
     if (currentDeviceOnly) {
+        cudaGetDevice(&id);
         views.push_back(FastllmGetCudaMemPoolView(id));
     } else {
         views = FastllmSnapshotCudaMemPoolViews();
@@ -7149,27 +7149,13 @@ static void FastllmCudaClearBigBufferWithRetain(
     if (views.empty())
         return;
     cudaError_t state = cudaSuccess;
+    bool switchedDevice = false;
     // 逐设备各自加锁清理：cudaSetDevice/cudaFree 只在对应设备锁内进行，
     // 不会同时持有多把设备锁，避免跨设备阻塞。
     for (auto &view : views) {
         std::lock_guard<std::mutex> lock(*view.lock);
-        state = cudaSetDevice(view.device);
-        checkCudaErrors(
-            "Error: CUDA error when switching device to clear big buffers!",
-            state);
         auto &bigBuffers = *view.bigBuffers;
-        std::vector <CudaMemoryBuffer> temp;
-        size_t littleMemSum = 0;
         size_t littleMemSumLimit = retainBytes; // 留一小部分复用
-        size_t idleBytes = 0;
-        std::vector <std::pair <std::size_t, int > > v;
-        for (int i = 0; i < bigBuffers.size(); i++) {
-            if (!bigBuffers[i].busy && bigBuffers[i].graphPins == 0 &&
-                FastllmCudaBufferReadyForReuseLocked(bigBuffers[i])) {
-                v.push_back(std::make_pair(bigBuffers[i].size, i));
-                idleBytes += bigBuffers[i].size;
-            }
-        }
         if (boundedRetain) {
             // Device capacity is constant; keep this cache local to callers
             // that opt into reuse, without extending every pool view.
@@ -7185,8 +7171,34 @@ static void FastllmCudaClearBigBufferWithRetain(
             // query free memory on every forward: that may wait for queued GPU
             // work. Allocation pressure is handled by the idle-pool OOM retry.
             littleMemSumLimit = capacity / 4;
-            if (idleBytes <= littleMemSumLimit) continue;
+            size_t potentialIdleBytes = 0;
+            for (const auto &buf : bigBuffers) {
+                if (!buf.busy && buf.graphPins == 0) {
+                    potentialIdleBytes += buf.size;
+                }
+            }
+            if (potentialIdleBytes <= littleMemSumLimit) continue;
         }
+        if (id < 0) {
+            cudaGetDevice(&id);
+        }
+        state = cudaSetDevice(view.device);
+        checkCudaErrors(
+            "Error: CUDA error when switching device to clear big buffers!",
+            state);
+        switchedDevice = true;
+        std::vector <CudaMemoryBuffer> temp;
+        size_t littleMemSum = 0;
+        size_t idleBytes = 0;
+        std::vector <std::pair <std::size_t, int > > v;
+        for (int i = 0; i < bigBuffers.size(); i++) {
+            if (!bigBuffers[i].busy && bigBuffers[i].graphPins == 0 &&
+                FastllmCudaBufferReadyForReuseLocked(bigBuffers[i])) {
+                v.push_back(std::make_pair(bigBuffers[i].size, i));
+                idleBytes += bigBuffers[i].size;
+            }
+        }
+        if (boundedRetain && idleBytes <= littleMemSumLimit) continue;
         std::sort(v.begin(), v.end());
         std::set <int> littleMemIds;
         for (int i = 0; i < v.size(); i++) {
@@ -7215,7 +7227,9 @@ static void FastllmCudaClearBigBufferWithRetain(
         bigBuffers.clear();
         bigBuffers = temp;
     }
-    cudaSetDevice(id);
+    if (switchedDevice && id >= 0) {
+        cudaSetDevice(id);
+    }
 }
 
 void FastllmCudaClearBigBuffer() {

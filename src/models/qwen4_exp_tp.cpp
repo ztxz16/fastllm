@@ -68,7 +68,7 @@ namespace fastllm {
             // apart. Avoid a scheduler round trip while retaining the
             // blocking wait for long prefill and host-expert work.
             lock.unlock();
-            for (int spin = 0; spin < 2048; ++spin) {
+            for (int spin = 0; spin < 65536; ++spin) {
                 if (generation.load(std::memory_order_acquire) != previous)
                     return;
 #if defined(__x86_64__) || defined(__i386__)
