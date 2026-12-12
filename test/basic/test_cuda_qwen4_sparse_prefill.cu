@@ -1,4 +1,5 @@
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/qwen4-sm70-fusion.h"
 #include "fastllm.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -445,6 +446,20 @@ int main(int argc, char **argv) {
         }
         FastllmCudaSetDevice(0);
         SetThreads(2);
+        const auto policy = qwen4::DecodeFusion::Current();
+        const bool strict = qwen4::Sm70StrictReduction();
+        Check(!strict || arch == 70, "SM70 reduction policy leaked to another architecture");
+        Check(!qwen4::DecodeFusion::NeedsHalfProjections({}, FP8_E4M3) &&
+              !qwen4::DecodeFusion::NeedsHalfProjections({0}, FLOAT16), "invalid projection layout override");
+        Check(qwen4::DecodeFusion::NeedsHalfProjections({0}, FP8_E4M3) == (arch == 70),
+              "unexpected FP8 projection layout");
+        for (int world : {1, 2, 3, 4}) {
+            const bool supported = arch == 70 && (world == 2 || world == 4);
+            Check(policy.parallelPrefill(world) == (supported && !strict), "wrong prefill dispatch");
+            Check(policy.fusedMtp(world) == (supported && !strict), "wrong MTP dispatch");
+            Check(policy.peerDraftHead(world) == supported, "wrong draft head transport");
+            Check(policy.peerMtpSampling(world) == (arch == 70 && world == 4), "wrong peer sampling dispatch");
+        }
         if (argc > 1 && std::string(argv[1]) == "--causal-only") {
             CausalSplit(0, 8192);
             CausalSplit(1024, 4097);
