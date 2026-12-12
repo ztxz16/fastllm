@@ -3,7 +3,7 @@
 // Gate/up retains the ordinary compact arithmetic. Down uses the same
 // independent-expert kernel as scalar decode, including its exact reduction.
 // Route remapping and device active counts are shared by verification/draft.
-template<typename T, int Warps = 4>
+template<typename T, int Warps, bool Vector2048x512>
 __global__ void NVFP4BatchGate(const T *input, T *activation,
         FastllmCudaMoeGGUFCacheView view, int topk, int scaleCols,
         size_t scalesOffset, int firstRoute) {
@@ -20,11 +20,21 @@ __global__ void NVFP4BatchGate(const T *input, T *activation,
     const float *scales = reinterpret_cast<const float *>(record + scalesOffset);
     const T *x = input + size_t(original / topk) * view.hidden;
     float low = 0, high = 0, upLow = 0, upHigh = 0;
-    for (int word = lane; word < view.hidden / 8; word += 32) {
-        AccumulateCompactE4M3WordPair(x, word, record, row,
-            2 * view.inter, view.hidden, scaleCols, scales[0], low, high);
-        AccumulateCompactE4M3WordPair(x, word, record, row + view.inter,
-            2 * view.inter, view.hidden, scaleCols, scales[1], upLow, upHigh);
+    const int hidden = Vector2048x512 ? 2048 : view.hidden;
+    const int inter = Vector2048x512 ? 512 : view.inter;
+    if constexpr (Vector2048x512) scaleCols = 128;
+    auto accumulate = [&](int word) {
+        const auto values = LoadCompactNVFP4Activations<Vector2048x512>(x, word);
+        AccumulateCompactE4M3Values<T>(values, word, record, row,
+            2 * inter, hidden, scaleCols, scales[0], low, high);
+        AccumulateCompactE4M3Values<T>(values, word, record, row + inter,
+            2 * inter, hidden, scaleCols, scales[1], upLow, upHigh);
+    };
+    if constexpr (Vector2048x512) {
+#pragma unroll 2
+        for (int word = lane; word < hidden / 8; word += 32) accumulate(word);
+    } else {
+        for (int word = lane; word < hidden / 8; word += 32) accumulate(word);
     }
     const float value = ActivationTraits<T>::ToFloat(
         ActivationTraits<T>::FromFloat(ReduceVirtual64(low, high)));
@@ -34,13 +44,14 @@ __global__ void NVFP4BatchGate(const T *input, T *activation,
         ActivationTraits<T>::FromFloat(value / (1.0f + expf(-value)) * up);
 }
 
-template<typename T>
+template<typename T, bool Vector2048x512 = false>
 bool LaunchNVFP4Batch(const fastllm::Data &input, fastllm::Data &activation,
         const OffloadLayout &layout, const FastllmCudaMoeGGUFCacheView &view,
         int topk, float *partial) {
     for (int first = 0; first < view.routeCount; ) {
         const int count = std::min(65535, view.routeCount - first);
-        NVFP4BatchGate<T><<<dim3((layout.inter+3)/4,count),128,0,cudaStreamPerThread>>>(
+        constexpr int warps = Vector2048x512 ? 8 : 4;
+        NVFP4BatchGate<T, warps, Vector2048x512><<<dim3((layout.inter+warps-1)/warps,count),warps*32,0,cudaStreamPerThread>>>(
             static_cast<const T *>(input.cudaData),static_cast<T *>(activation.cudaData),
             view,topk,layout.gateScaleCols,layout.scalesOffset,first);
         first += count;
@@ -48,7 +59,7 @@ bool LaunchNVFP4Batch(const fastllm::Data &input, fastllm::Data &activation,
     for (int first = 0; first < view.routeCount; ) {
         const int count = std::min(65535, view.routeCount - first);
         constexpr int outputRows = 16;
-        FastllmNVFP4DownExpertsKernel<T, outputRows>
+        FastllmNVFP4DownExpertsKernel<T, outputRows, Vector2048x512>
             <<<dim3((layout.hidden + outputRows - 1) / outputRows, count),
                outputRows * 16, 0, cudaStreamPerThread>>>(
                 static_cast<const T *>(activation.cudaData), view.routeSlots,
@@ -67,7 +78,11 @@ bool ComputeNVFP4Batch(const fastllm::Data &input, fastllm::Data &activation,
     if (!SupportsNVFP4WideDecode(layout) || !partial || !view.records ||
             !view.routeSlots || view.routeCount < 1) return false;
     switch (input.dataType) {
-    case fastllm::FLOAT32: return LaunchNVFP4Batch<float>(input,activation,layout,view,topk,partial);
+    case fastllm::FLOAT32:
+            if (layout.hidden == 2048 && layout.inter == 512 && layout.gateScaleCols == 128 &&
+                    layout.downScaleCols == 32 && !((uintptr_t(input.cudaData) | uintptr_t(activation.cudaData)) & 31))
+                return LaunchNVFP4Batch<float,true>(input,activation,layout,view,topk,partial);
+            return LaunchNVFP4Batch<float>(input,activation,layout,view,topk,partial);
     case fastllm::FLOAT16: return LaunchNVFP4Batch<half>(input,activation,layout,view,topk,partial);
     case fastllm::BFLOAT16: return LaunchNVFP4Batch<__nv_bfloat16>(input,activation,layout,view,topk,partial);
     default: return false;
