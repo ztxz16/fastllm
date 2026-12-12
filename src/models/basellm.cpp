@@ -4558,8 +4558,18 @@ namespace fastllm {
                                                             *positionIds[0],
                                                             generationConfigs[0], tokensManager, &logits);
                                     } else {
-                                        if (isSingleText && seqLens[0] >= 64 && !pastKeyValue1->empty()) {
-                                            model->HintPrefillTokens(&(*pastKeyValue1)[0].first, inputIds, part);
+                                        if (isSingleText && !pastKeyValue1->empty()) {
+                                            const bool diskNgram = model->ngramDevice == "disk";
+                                            const auto &tokens = singleContext->currentTokens;
+                                            if (diskNgram && singleContext->prefillOffset == 0 &&
+                                                seqLens[0] > 1 && tokens.size() > (size_t)seqLens[0]) {
+                                                Data fullInputIds(DataType::FLOAT32, {1, (int)tokens.size()});
+                                                fullInputIds.Allocate(false);
+                                                std::copy(tokens.begin(), tokens.end(), reinterpret_cast<float *>(fullInputIds.cpuData));
+                                                model->HintPrefillTokens(&(*pastKeyValue1)[0].first, fullInputIds, part);
+                                            } else if (seqLens[0] >= 64 && (!diskNgram || singleContext->prefillOffset == 0)) {
+                                                model->HintPrefillTokens(&(*pastKeyValue1)[0].first, inputIds, part);
+                                            }
                                         }
                                         ret = std::vector <int> {model->Forward(inputIds,
                                                                         attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],

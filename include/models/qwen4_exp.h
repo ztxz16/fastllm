@@ -355,6 +355,8 @@ namespace fastllm {
             size_t prefillHintCursor = 0;
             DiskEmbeddingRowReader::Ticket nextChunkPlePrefetch;
             std::shared_ptr<PinnedInputStaging> pleRawFp8Staging;
+            // Peer convolution history is valid across consecutive parallel prefill chunks.
+            size_t parallelPlePrefillLength = 0;
         };
 
         struct PrefillStageContext {
@@ -788,6 +790,9 @@ namespace fastllm {
         void PreparePLEEmbedding(const Data &hyperInput, const Data &inputIds,
             RequestState &state, Data &embedding, const std::vector<int> *hostInputTokens,
             const DiskEmbeddingRowReader::Ticket *prefetched);
+        bool TryPrepareDiskPrefillPLE(const Data &hyperInput, const Data &inputIds,
+            RequestState &state, Data &embedding, const std::vector<int> *hostInputTokens,
+            const DiskEmbeddingRowReader::Ticket *prefetched, bool parallel);
         std::vector<float> PLEEmbeddingRows(const Data &inputIds, RequestState &state,
             const std::vector<int> *tokens, const DiskEmbeddingRowReader::Ticket *prefetched);
         void ProjectPLEInputs(const std::string &prefix, Data &embedding, const Data &residual,

@@ -96,7 +96,9 @@ namespace fastllm {
 
         void Barrier();
         bool AllTrue(int rank, bool value);
-        std::shared_ptr<PinnedInputStaging> prefillPleUpload;
+        std::vector<std::shared_ptr<PinnedInputStaging>> prefillPleUpload;
+        const uint8_t *sharedPleRawPtr = nullptr;
+        float sharedPleScale = 1.0f;
         uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
         bool dpVerifyWave = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)

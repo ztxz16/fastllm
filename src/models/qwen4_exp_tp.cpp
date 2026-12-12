@@ -480,6 +480,7 @@ namespace fastllm {
         AssertInFastLLM(!GetKVCacheInCPU(), "Qwen4 TP requires CUDA KV caches.");
         threadTpState.reset(new ThreadTpState());
         threadTpState->devices = std::move(devices);
+        threadTpState->prefillPleUpload.resize(threadTpState->devices.size());
         threadTpState->hybrid.Init(*this, threadTpState->devices);
         if (ep2 && (threadTpState->hybrid.hostMoe || num_experts % 2))
             throw std::invalid_argument("Qwen4 --ep 2 requires an even number of routed experts, all on GPU");
@@ -1656,6 +1657,18 @@ namespace fastllm {
                 if (kvMemTokens) model.requestStates[&cache.front().first].kvMemTokens = kvMemTokens;
                 if (generationConfig.causalServingCache)
                     model.requestStates[&cache.front().first].prefixSessionKey = prefixSessionKey;
+                if (r == 0 && pleDiskReader && inputIds.Count(0) > 1) {
+                    std::scoped_lock lock(stateMutex, model.stateMutex);
+                    auto it = requestStates.find(key);
+                    if (it != requestStates.end() && !it->second.prefillHintTokens.empty()) {
+                        auto &src = it->second;
+                        auto &dst = model.requestStates[&cache.front().first];
+                        dst.prefillHintTokens = std::move(src.prefillHintTokens);
+                        dst.prefillHintChunkSize = src.prefillHintChunkSize;
+                        dst.prefillHintCursor = src.prefillHintCursor;
+                        dst.nextChunkPlePrefetch = std::move(src.nextChunkPlePrefetch);
+                    }
+                }
                 if (entry->reuseMtpGraphs) {
                     model.requestStates[&cache.front().first].reusableGraphRequest = true;
                 }
