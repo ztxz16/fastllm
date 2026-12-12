@@ -1,5 +1,6 @@
 #ifndef USE_ROCM
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-sm70-fusion.h"
 #endif
 /* #include <thrust/device_vector.h>
 #include <thrust/sort.h>
@@ -21051,11 +21052,6 @@ static __global__ void FastllmDFlashGatherHalfScores(const half *logits, int *id
     ids[i] = id + globalOffset;
 }
 
-namespace fastllm { namespace qwen4 {
-bool TrySm70DFlashTopK1(const void *logitsHalf, int *outIds, float *outScores,
-                        int rows, int channels, int topk, int globalIdOffset, int deviceId);
-} }
-
 bool FastllmCudaDFlashTopK(
         const fastllm::Data &logits,
         fastllm::Data &packedCandidates,
@@ -21090,16 +21086,17 @@ bool FastllmCudaDFlashTopK(
 
     int *candidateIds = (int*)packedCandidates.cudaData;
     float *candidateScores = (float*)(candidateIds + (size_t)rows * topk);
-    if (logits.dataType == fastllm::DataType::FLOAT16 &&
-        fastllm::qwen4::TrySm70DFlashTopK1(logits.cudaData, candidateIds, candidateScores,
-                                          rows, channels, topk, globalIdOffset, device)) {
-        return true;
-    }
     auto *rowStates =
         (flashinfer::sampling::RadixRowState*)scratch.cudaData;
     cudaError_t state = cudaMemsetAsync(
         scratch.cudaData, 0, scratchBytes, cudaStreamPerThread);
     if (state == cudaSuccess && logits.dataType == fastllm::DataType::FLOAT16) {
+#ifndef USE_ROCM
+        if (fastllm::qwen4::TrySm70DFlashTopK1(logits.cudaData, candidateIds, candidateScores,
+                                              rows, channels, topk, globalIdOffset, scratch.cudaData, scratchBytes)) {
+            return true;
+        }
+#endif
         auto *input = static_cast<half *>(logits.cudaData);
         using namespace flashinfer::sampling;
         if (ShouldUseFilteredTopK<float>(rows, topk, channels, true, TopKTieBreak::None)) return false;

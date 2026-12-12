@@ -53,9 +53,10 @@ bool FastllmSm70Tp4DraftRootWaitSumConvAddRmsNorm(const Data &localPartial, Data
                                                   bool doHeadBroadcast,
                                                   Data *headFp16Out = nullptr);
 
-// Single-kernel SM70 exact FP16 DFlash TopK (replaces Memset + RadixTopK + StableSort + GatherHalfScores).
+// Exact FP16 DFlash TopK. The caller supplies zeroed, stream-local scratch.
 bool TrySm70DFlashTopK1(const void *logitsHalf, int *outIds, float *outScores,
-                        int rows, int channels, int topk, int globalIdOffset, int deviceId);
+                        int rows, int channels, int topk, int globalIdOffset,
+                        void *scratch, size_t scratchBytes);
 
 // Fused SM70 BF16 x (FP16|BF16) -> FP32 (BF16-rounded) small-row Linear for DFlash candidate selector projection.
 bool TrySm70LinearBf16Fp16ToFp32(const Data &input, const Data &weight, Data &output, int deviceId);

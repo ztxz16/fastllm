@@ -11178,13 +11178,16 @@ void Qwen4Sm70DFlashTopK32Kernel(
 } // namespace
 
 bool TrySm70DFlashTopK1(const void *logitsHalf, int *outIds, float *outScores,
-                        int rows, int channels, int topk, int globalIdOffset, int deviceId) {
+                        int rows, int channels, int topk, int globalIdOffset,
+                        void *scratch, size_t scratchBytes) {
     if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (!logitsHalf || !outIds || !outScores) return false;
     if (rows < 1 || rows > INT_MAX / 16 || topk < 1 || topk > 32) return false;
     if (channels < 256 || (channels & 7) != 0 || (reinterpret_cast<uintptr_t>(logitsHalf) & 15) != 0) return false;
-    Sm70DFlashTopKRowScratch *ws = VerifyTiles<Sm70DFlashTopKRowScratch>(deviceId, rows);
-    if (!ws) return false;
+    // The peer wait may already be queued. Never grow a tile pool here.
+    if (!scratch || reinterpret_cast<uintptr_t>(scratch) % alignof(Sm70DFlashTopKRowScratch) ||
+        scratchBytes < sizeof(Sm70DFlashTopKRowScratch) * size_t(rows)) return false;
+    auto *ws = static_cast<Sm70DFlashTopKRowScratch *>(scratch);
     if (channels <= 65536 && topk <= 16) {
         Qwen4Sm70DFlashTopK32Kernel<<<16 * rows, 256, 0, cudaStreamPerThread>>>(
             static_cast<const half *>(logitsHalf), outIds, outScores, ws, channels, topk, globalIdOffset);

@@ -32370,7 +32370,10 @@ namespace fastllm {
             books->device = device;
             books->PrepareSelectorBooks(pred, succ, vocab, rank, k);
             if (!books->selectorBooks) {
-                FastllmCudaClearBigBuffer();
+                // A peer may already be waiting on this rank's draft head.
+                // Freeing its buffers here would synchronize that wait.
+                FastllmCudaSetDevice(device);
+                FastllmCudaClearBigBufferCurrentDevice();
                 books->PrepareSelectorBooks(pred, succ, vocab, rank, k);
             }
         }
