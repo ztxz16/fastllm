@@ -103,7 +103,7 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     // Let a configured kernel policy evaluate its FP32 projection candidates.
     if (!halfNormalized && kernels::Enabled()) return false;
     const uint64_t tcMaxN = (arch == 75) ? 32ULL : (uint64_t)HyperProjectTcMaxN();
-    if (count <= tcMaxN) {
+    if (!scales && count <= tcMaxN) {
         const bool tcReady = arch >= 75 && count >= 2 && (width & 7) == 0 && (rank & 7) == 0 &&
                              ((rank + 15) / 16 + (groups + 15) / 16) <= 64;
         if (scales || count == 0 || groups != 4 ||

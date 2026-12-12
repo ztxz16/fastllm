@@ -231,6 +231,13 @@ namespace fastllm {
                 downWeight, weight[prefix + "block_inject_weight.weight"], upWeight, hcCount,
                 mixedInput, *injectionWeights, prefillOutputType)) return;
 #endif
+        bool factoredStillUnmaterialized = factored;
+        auto ensureMaterializedNormalized = [&]() {
+            if (factoredStillUnmaterialized) {
+                GroupedRMSNorm(*prefillResidual, this->weight[prefix + "hc_norm.weight"], normalized);
+                factoredStillUnmaterialized = false;
+            }
+        };
         if (injectionWeights != nullptr) {
             Data &injectionWeight =
                 this->weight[prefix + "block_inject_weight.weight"];
@@ -260,6 +267,7 @@ namespace fastllm {
                     this->hcCount, lowRank, *injectionWeights,
                     DataType::FLOAT32);
             } else {
+                ensureMaterializedNormalized();
                 Linear(normalized, downWeight, Data(), lowRank);
                 Linear(normalized, injectionWeight,
                        Data(), *injectionWeights);
@@ -269,17 +277,19 @@ namespace fastllm {
                     *injectionWeights, this->hcCount, *injectionWeights);
             }
         } else {
+            ensureMaterializedNormalized();
             Linear(normalized, downWeight, Data(), lowRank);
             Mul(lowRank, 1.0f / (float)this->hcCount, lowRank);
             Silu(lowRank, lowRank);
         }
 #ifdef USE_CUDA
 #ifndef USE_ROCM
-        if (factored) {
+        if (factoredStillUnmaterialized) {
             auto &affine = weight[prefix + "hc_norm.weight"];
             if (qwen4::TryFactoredMix(*prefillResidual, normalized, affine, lowRank, upWeight, hcCount, mixedInput))
                 return;
             GroupedRMSNorm(*prefillResidual, affine, normalized);
+            factoredStillUnmaterialized = false;
         }
 #endif
         const uint64_t hcRows = !normalized.dims.empty() && normalized.dims.back() > 0
