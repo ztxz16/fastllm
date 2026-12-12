@@ -46,8 +46,8 @@ __device__ __forceinline__ half ApplyGdnAlphaGate(float v, float aLogVal, float 
 }
 
 // Portable SM75+ block-128 FP8 MultiLinear (2..4 outputs)
-template <int KW, int MTiles, int SubsW, bool HasMarlin, bool FuseGdnGates, bool Stream2048 = false>
-__global__ __launch_bounds__(KW * 32, 2)
+template <int KW, int MTiles, int SubsW, bool HasMarlin, bool FuseGdnGates, bool Stream2048 = false, bool PackedSingle = false>
+__global__ __launch_bounds__(KW * 32, (Stream2048 && KW == 4 && SubsW == 1 ? 8 : 2))
 void Fp8Block128MultiLinearKernel(
     const half *__restrict__ x, Fp8MultiSpec spec,
     const float *__restrict__ aLog, const float *__restrict__ dtBias,
@@ -58,18 +58,24 @@ void Fp8Block128MultiLinearKernel(
     if constexpr (Stream2048) m = 2048;
     const int tileId = blockIdx.y;
     int job = 0;
+    if constexpr (PackedSingle) {
+        static_assert(SubsW == 1 && KW == 16 && MTiles == 1 && Stream2048);
+        n = 8;
+    } else {
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        if (job + 1 < spec.count && tileId >= spec.tileOff[job + 1]) ++job;
+        for (int j = 0; j < 3; ++j) {
+            if (job + 1 < spec.count && tileId >= spec.tileOff[job + 1]) ++job;
+        }
     }
-    const int baseRow = (tileId - spec.tileOff[job]) * (SubsW * 16);
+    const int baseRow = (PackedSingle ? tileId : tileId - spec.tileOff[job]) * (SubsW * 16);
     const int k = spec.k[job];
     if (baseRow >= k) return;
 
     const float *scales = spec.scales[job];
     half *output = spec.out[job];
-    const int blockK = spec.blockK[job];
-    const int isMarlin = HasMarlin ? spec.isMarlin[job] : 0;
+    const int blockK = PackedSingle ? 128 : spec.blockK[job];
+    // Single-projection verification is dispatched from the packed Marlin path.
+    const int isMarlin = PackedSingle || (HasMarlin && spec.isMarlin[job]);
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -91,16 +97,20 @@ void Fp8Block128MultiLinearKernel(
 
     float sum[SubsW][MTiles][4]{};
 
+    // SM75 output projection: cover all four 8-byte pieces of each
+    // 32-byte Marlin sector in one warp. Only permute weight columns,
+    // leaving the activation rows and FP32 reduction order unchanged.
+    const int subBase = PackedSingle ? (g & 3) : ((baseRow >> 4) & 3);
+    const int weightGroup = PackedSingle ? ((g >> 2) | ((baseRow >> 3) & 6)) : g;
     if (isMarlin) {
         const uint32_t *wMarlin = static_cast<const uint32_t *>(spec.w[job]);
         const int nTiles = k >> 6;
         const int nTile = baseRow >> 6;
-        const int subBase = (baseRow >> 4) & 3;
         for (int kb = warp; kb < numKBlocks; kb += KW) {
             const float sc = __ldg(scales + scaleRowOff + kb) * scaleMult;
             float acc[SubsW][MTiles][4]{};
             DotMarlinBlock128Half<half, MTiles, SubsW>(
-                wMarlin, nTiles, nTile, subBase, x, tok, m, kb, g, t, acc);
+                wMarlin, nTiles, nTile, subBase, x, tok, m, kb, weightGroup, t, acc);
 #pragma unroll
             for (int s = 0; s < SubsW; ++s) {
 #pragma unroll
@@ -189,7 +199,9 @@ void Fp8Block128MultiLinearKernel(
             const int s = task / SlabMT;
             const int lm = task - s * SlabMT;
             const int mt = mtOff + lm;
-            const int feat0 = baseRow + s * 16 + g;
+            const int feat0 = PackedSingle ?
+                (baseRow & ~63) + subBase * 16 + weightGroup :
+                baseRow + s * 16 + g;
             const int feat1 = feat0 + 8;
             if (feat0 >= k) continue;
 
@@ -531,14 +543,15 @@ struct Fp8GdnSeqConvSpecPtr {
     __device__ __forceinline__ FastllmCudaGdnSeqConvItem Item(int i) const { return items[i]; }
 };
 
-template <int KW, int MTiles, bool HasMarlin, typename ConvSpecArg>
-__global__ __launch_bounds__(KW * 32, 2)
+template <int KW, int MTiles, bool HasMarlin, typename ConvSpecArg, bool Verify8 = false>
+__global__ __launch_bounds__(KW * 32, Verify8 ? 8 : 2)
 void Fp8Block128GdnFusedConvSeqKernel(
     const half *__restrict__ x, Fp8MultiSpec spec,
     const float *__restrict__ convWeight, ConvSpecArg convSpec,
     float *__restrict__ convOut, int n, int m)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    if constexpr (Verify8) { n = 8; m = 2048; }
     const int tileId = blockIdx.x;
     int job = 0;
 #pragma unroll
@@ -594,7 +607,7 @@ void Fp8Block128GdnFusedConvSeqKernel(
         const bool valid1[1] = {r1 < k};
         const uint8_t *w0[1] = {weight + size_t(valid0[0] ? r0 : 0) * m};
         const uint8_t *w1[1] = {weight + size_t(valid1[0] ? r1 : 0) * m};
-        if (warp < numKBlocks) {
+        if (!Verify8 && warp < numKBlocks) {
             if (valid0[0]) {
                 PrefetchGlobalL1(w0[0] + warp * 128 + offset);
                 PrefetchGlobalL1(w0[0] + warp * 128 + 64 + offset);
@@ -605,7 +618,7 @@ void Fp8Block128GdnFusedConvSeqKernel(
             }
         }
         for (int kb = warp; kb < numKBlocks; kb += KW) {
-            if (kb + KW < numKBlocks) {
+            if (!Verify8 && kb + KW < numKBlocks) {
                 if (valid0[0]) {
                     PrefetchGlobalL1(w0[0] + (kb + KW) * 128 + offset);
                     PrefetchGlobalL1(w0[0] + (kb + KW) * 128 + 64 + offset);
@@ -617,7 +630,7 @@ void Fp8Block128GdnFusedConvSeqKernel(
             }
             const float sc = __ldg(scales + scaleRowOff + kb) * scaleMult;
             float acc[1][MTiles][4]{};
-            DotRowMajorBlock128Half<half, MTiles, 1>(
+            DotRowMajorBlock128Half<half, MTiles, 1, Verify8>(
                 w0, w1, valid0, valid1, x, tok, m, kb * 128, offset, acc);
 #pragma unroll
             for (int mt = 0; mt < MTiles; ++mt) {
@@ -656,6 +669,40 @@ void Fp8Block128GdnFusedConvSeqKernel(
         }
         __syncthreads();
 
+        if constexpr (Verify8) {
+            // One CTA owns all eight samples for 16 channels. Load the old
+            // history before any thread publishes its replacement.
+            static_assert(KW == 4 && MTiles == 1);
+            const auto it = convSpec.Item(0);
+            const int c = threadIdx.x & 15, step = threadIdx.x >> 4;
+            const int ch = baseRow + c;
+            float4 *history = reinterpret_cast<float4 *>(it.state) + ch;
+            __shared__ float samples[12][16];
+            if (step == 0) {
+                const float4 prev = *history;
+                samples[0][c] = prev.x; samples[1][c] = prev.y;
+                samples[2][c] = prev.z; samples[3][c] = prev.w;
+            }
+            if (step < it.seqLen) {
+                const half raw = sQkv[it.startRow + step][c];
+                if (it.captureOut) static_cast<half *>(it.captureOut)[step * k + ch] = raw;
+                samples[4 + step][c] = __half2float(raw);
+            }
+            __syncthreads();
+            if (step >= it.seqLen) return;
+            const float4 w = __ldg(reinterpret_cast<const float4 *>(convWeight) + ch);
+            float v = fastllm::cuda_conv::Accumulate<half, false>(0.f, samples[step + 1][c], w.x);
+            v = fastllm::cuda_conv::Accumulate<half, false>(v, samples[step + 2][c], w.y);
+            v = fastllm::cuda_conv::Accumulate<half, false>(v, samples[step + 3][c], w.z);
+            v = fastllm::cuda_conv::Accumulate<half, false>(v, samples[step + 4][c], w.w);
+            convOut[(it.startRow + step) * k + ch] = fastllm::cuda_conv::SiluPromoted(v);
+            if (step == 0) {
+                const int nvalid = it.seqLen;
+                *history = make_float4(samples[nvalid][c], samples[nvalid + 1][c],
+                                       samples[nvalid + 2][c], samples[nvalid + 3][c]);
+            }
+            return;
+        }
         const int reqCount = convSpec.Count();
         const int totalWork = reqCount * 16;
         for (int work = threadIdx.x; work < totalWork; work += KW * 32) {
@@ -722,7 +769,7 @@ bool TryFastllmCudaFp8MultiLinear(
 {
     if (fusedGatesDone) *fusedGatesDone = false;
     if (!Fp8FusedImageSupports()) return false;
-    if (!weights || !outputs || count < 2 || count > 4 ||
+    if (!weights || !outputs || count < 1 || count > 4 ||
         input.dataType != DataType::FLOAT16 || input.dims.empty()) {
         return false;
     }
@@ -734,6 +781,9 @@ bool TryFastllmCudaFp8MultiLinear(
     const uint64_t n64 = input.Count(0) / m;
     if (n64 == 0 || n64 > 64) return false;
     const int n = static_cast<int>(n64);
+
+    if (count == 1 && (n != 8 || m != 2048 || FastllmCudaRuntimeArch() != 75 ||
+                       !weights[0] || weights[0]->dims != std::vector<int>({2048, 2048}))) return false;
 
     constexpr int subtiles = 2;
     constexpr int tileRows = 16 * subtiles;
@@ -784,6 +834,14 @@ bool TryFastllmCudaFp8MultiLinear(
     const float *dtBiasPtr = fuseGates ? static_cast<const float *>(dtBias->cudaData) : nullptr;
 
     cudaStream_t stream = cudaStreamPerThread;
+    if (count == 1) {
+        if (!anyMarlin) return false;
+        // 16 columns per CTA, one 128-wide K group per warp.
+        Fp8Block128MultiLinearKernel<16, 1, 1, true, false, true, true>
+            <<<dim3(1, spec.k[0] / 16), 512, 0, stream>>>(
+                static_cast<const half *>(input.cudaData), spec, nullptr, nullptr, n, m);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
     auto dispatchKernel = [&](auto mtTag, auto marlinTag, auto fuseTag) -> bool {
         constexpr int MT = decltype(mtTag)::value;
         constexpr bool HM = decltype(marlinTag)::value;
@@ -792,6 +850,18 @@ bool TryFastllmCudaFp8MultiLinear(
         if constexpr (!HM && !FG) {
             // Reserve L1 for activations when the weight tiles are read only once.
             if (n <= 32 && m == 2048 && FastllmCudaRuntimeArch() == 75) {
+                // For one row tile, halve the per-warp weight footprint. Keep the same
+                // four-way K reduction, including for narrow side projections.
+                if constexpr (MT == 1) {
+                    if (n == 8 && spec.tileOff[count] >= 128 && FastllmCudaGraphIsCapturingFast()) {
+                        for (int j = 0; j < count; ++j)
+                            spec.tileOff[j + 1] = spec.tileOff[j] + (spec.k[j] + 15) / 16;
+                        Fp8Block128MultiLinearKernel<4, 1, 1, false, false, true>
+                            <<<dim3(1, spec.tileOff[count]), 128, 0, stream>>>(
+                                static_cast<const half *>(input.cudaData), spec, nullptr, nullptr, n, m);
+                        return cudaGetLastError() == cudaSuccess;
+                    }
+                }
                 Fp8Block128MultiLinearKernel<4, MT, subtiles, false, false, true><<<grid, 128, 0, stream>>>(
                     static_cast<const half *>(input.cudaData), spec, nullptr, nullptr, n, m);
                 return cudaGetLastError() == cudaSuccess;
@@ -1071,6 +1141,15 @@ bool TryFastllmCudaFp8GdnFusedConvSeq(
     }
 
     cudaStream_t stream = cudaStreamPerThread;
+    if (indirectSpec && reqCount == 1 && n == 8 && m == 2048 && !anyMarlin &&
+        channels % 16 == 0 && FastllmCudaRuntimeArch() == 75) {
+        Fp8GdnSeqConvSpecPtr specPtr{static_cast<const FastllmCudaGdnSeqConvItem *>(indirectSpec), 1};
+        Fp8Block128GdnFusedConvSeqKernel<4, 1, false, Fp8GdnSeqConvSpecPtr, true>
+            <<<spec.tileOff[4], 128, 0, stream>>>(static_cast<const half *>(input.cudaData), spec,
+                static_cast<const float *>(convWeight.cudaData), specPtr,
+                static_cast<float *>(convOutput.cudaData), n, m);
+        return cudaGetLastError() == cudaSuccess;
+    }
     auto launchSpec = [&](auto convArg) -> bool {
         using CArg = decltype(convArg);
         auto launchMt = [&](auto mtTag, auto marlinTag) -> bool {

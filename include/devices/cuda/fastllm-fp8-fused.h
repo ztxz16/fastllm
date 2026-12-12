@@ -7,6 +7,7 @@
 namespace fastllm {
 
 // Portable SM75+ block-128 FP8_E4M3 W8A16 shared-input multi-linear (2..4 outputs).
+// A single output is also supported for the SM75 8 x 2048 x 2048 verification tile.
 // Supports both row-major and Marlin-packed block-128 FP8 weights per tensor.
 // When count == 4 and aLog/dtBias/fusedGatesDone are provided, optionally fuses
 // exact Sigmoid(beta) on output[2] and MambaSoftplus(alpha, aLog, dtBias) on output[3].

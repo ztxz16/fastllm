@@ -271,9 +271,27 @@ __global__ void Fp8HcUpMix(const float *normalized, const float *lowRank, FloatP
 
 // The last reduction produces both the FP32 low-rank state and the exact
 // operand fragments consumed by the up projection.
-template<bool UpMarlin>
+template<bool UpMarlin, bool Sm75Verify = false>
 __global__ void FinishFloatHcDown(const float *parts, float *low, FloatTile *tiles,
-        float *injection, int rows, int rank, int groups, int splits) {
+        float *injection, int rows, int rank, int groups, int splits,
+        const uint32_t *up = nullptr) {
+    if constexpr (Sm75Verify) {
+        // Only 12 CTAs finish the 8x256 result. Fetch the following 2 MiB
+        // projection into L2 with independent CTAs while the SiLU runs.
+        if (blockIdx.x >= 3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+            const int line = (blockIdx.y * 32 + blockIdx.x - 3) * 64 + threadIdx.x;
+#pragma unroll
+            for (int i = line; i < 16384; i += 8192)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(up + i * 32));
+#endif
+            return;
+        }
+        rows = 8;
+        rank = 256;
+        groups = 4;
+        splits = 8;
+    }
     const int kb = blockIdx.x, rb = blockIdx.y * 2;
     if (kb == rank / 128) {
         const int r = rb + threadIdx.x / groups, g = threadIdx.x % groups;
@@ -330,6 +348,43 @@ __global__ void FloatTileHcMix(const float *norm, const float *low, const FloatT
             mixed[size_t(rb + rt * 8 + rr) * width + cb + cc] = static_cast<Out>(0.25f *
                     ((term[rt][0][rr][cc] + term[rt][1][rr][cc]) + (term[rt][2][rr][cc] + term[rt][3][rr][cc])));
     }
+}
+
+// Eight verifier rows, four channels and two 128-wide K blocks. Assign a
+// warp to each (channel, K block) so both halves of the FP32 projection
+// can read concurrently. Keep the three-plane input and outlier correction.
+template<typename Out>
+__global__ void Sm75HcMix8(const float *norm, const float *low, const FloatTile *tiles,
+                           FloatProjectionWeight up, Out *mixed) {
+    const int lane = threadIdx.x % 32;
+    const int kb = threadIdx.x / 128;
+    const int channel = threadIdx.x / 32 % 4;
+    const int first = blockIdx.x * 16;
+    float sum[1][4]{};
+    up.inner = 256;
+    up.columns = 8192;
+    FloatTileDotRows<1, false>(up, low, tiles + kb, 0, channel * 2048 + first, kb, 8, sum);
+
+    __shared__ float4 parts[2][128];
+    parts[kb][threadIdx.x % 128] = make_float4(sum[0][0], sum[0][1], sum[0][2], sum[0][3]);
+    __syncthreads();
+
+    const int j = threadIdx.x / 32 % 4;
+    const int row = lane % 4 * 2 + j % 2;
+    const int col = first + lane / 4 + j / 2 * 8;
+    float term[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int group = kb * 2 + i;
+        const int idx = group * 32 + lane;
+        const float a = reinterpret_cast<const float *>(&parts[0][idx])[j] +
+                        reinterpret_cast<const float *>(&parts[1][idx])[j];
+        term[i] = norm[row * 8192 + group * 2048 + col] / (1.f + expf(-a));
+    }
+    __shared__ float partial[128];
+    if (kb) partial[threadIdx.x % 128] = term[0] + term[1];
+    __syncthreads();
+    if (!kb) mixed[row * 2048 + col] = static_cast<Out>(0.25f * ((term[0] + term[1]) + partial[threadIdx.x]));
 }
 
 static bool RunFp8HcPipeline(
@@ -448,6 +503,8 @@ static bool RunFp8HcPipeline(
     const auto downWeight = FloatWeight(down, downScales);
     const auto upWeight = FloatWeight(up, upScales);
     const auto injectWeight = inject ? FloatWeight(*inject, injScales) : FloatProjectionWeight{};
+    const bool sm75Verify = rows == 8 && width == 2048 && rank == 256 && inject &&
+        !downMarlin && !upMarlin && FastllmCudaRuntimeArch() == 75 && FastllmCudaGraphIsCapturingFast();
     const int splits = (rows <= 32 && D >= 2048) ? 8 : 1;
     const size_t packedBytes = FloatTileCount(tileRows, std::max(D, rank)) * sizeof(FloatTile);
     void *tcScratch = nullptr;
@@ -519,6 +576,12 @@ static bool RunFp8HcPipeline(
                 LaunchFloatTileLinear(normTileF, tiles, downWeight, downMarlin, parts, cnt, nullptr, splits);
             }
             auto launchMix = [&](auto *base, auto tag) {
+                if (sm75Verify) {
+                    FinishFloatHcDown<false, true><<<dim3(3 + 32, 4), 64, 0, stream>>>(
+                        parts, lowRank, tiles, injTile, cnt, rank, groups, splits, upWeight.words);
+                    Sm75HcMix8<<<128, 256, 0, stream>>>(normTileF, lowRank, tiles, upWeight, base);
+                    return;
+                }
                 FinishFloatHcDown<decltype(tag)::value>
                     <<<dim3(rank / 128 + (inject ? 1 : 0), 4 * ((cnt + 7) / 8)), 64, 0, stream>>>(
                         parts, lowRank, tiles, injTile, cnt, rank, groups, splits);
